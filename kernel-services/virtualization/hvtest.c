@@ -711,6 +711,9 @@ struct smp_pio_dev {
     struct vm_device dev;
     spinlock_t lock;
     uint32_t writes[2], other;
+    uint32_t last[2];            /* each vCPU's last loop count (0: none yet) */
+    uint32_t repeated[2];        /* the same word twice: a write executed again */
+    uint32_t rose[2];            /* a count above the last: the guest's state disturbed */
     uint32_t inside, overlapped;
 };
 
@@ -722,12 +725,16 @@ static int smp_pio(struct vm_device *d, uint16_t port, bool write, unsigned size
     if (__atomic_add_fetch(&p->inside, 1, __ATOMIC_ACQ_REL) > 1)
         __atomic_store_n(&p->overlapped, 1, __ATOMIC_RELAXED);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    if (write) {
-        uint32_t who = *value & 0xFF;
-        if (who < 2)
-            p->writes[who]++;
-        else
-            p->other++;
+    if (write && size == 2) {
+        uint32_t who = (*value >> 15) & 1u, count = *value & 0x7FFFu;
+        p->writes[who]++;
+        if (p->last[who] != 0 && count == p->last[who])
+            p->repeated[who]++;
+        else if (p->last[who] != 0 && count > p->last[who])
+            p->rose[who]++;
+        p->last[who] = count;
+    } else if (write) {
+        p->other++;
     } else {
         *value = 0;
     }
@@ -799,10 +806,12 @@ bool selftest_hv_guest_smp_pio(const char **reason)
     CHECK(t0 != NULL && t1 != NULL);
     thread_join(t0);
     thread_join(t1);
-    kinfo("selftest: hv-smp-pio: %u and %u writes, %u other, accesses %s (%s host CPUs)", p.writes[0], p.writes[1],
-          p.other, p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one");
+    kinfo("selftest: hv-smp-pio: %u and %u writes (repeated %u/%u, count rose %u/%u), %u other, accesses %s "
+          "(%s host CPUs)", p.writes[0], p.writes[1], p.repeated[0], p.repeated[1], p.rose[0], p.rose[1], p.other,
+          p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one");
     CHECK(r0.rc == 0 && r0.kind == COSMO_VM_EXIT_HLT);
     CHECK(r1.rc == 0 && r1.kind == COSMO_VM_EXIT_HLT);
+    CHECK(p.repeated[0] == 0 && p.repeated[1] == 0 && p.rose[0] == 0 && p.rose[1] == 0);
     CHECK(p.writes[0] == 2000 && p.writes[1] == 2000 && p.other == 0);
     kobject_put(&v1->obj);
     drop_guest(vm, v0);
