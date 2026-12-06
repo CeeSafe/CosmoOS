@@ -40,8 +40,48 @@ static inline uint64_t rdtsc_ordered(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
+/* Hyper-V (CPUID 0x40000000 "Microsoft Hv") states the TSC and LAPIC timer
+ * frequencies in MSRs when CPUID 0x40000003 EAX bit 11 (AccessFrequencyMsrs)
+ * is set. Its generation-2 VMs have no PIT: port 0x61 reads with OUT2 high, so
+ * the PIT calibration below would end at once and measure nonsense. */
+#define HV_CPUID_VENDOR        0x40000000u
+#define HV_CPUID_FEATURES      0x40000003u
+#define HV_ACCESS_FREQUENCY    (1u << 11)
+#define HV_MSR_TSC_FREQUENCY   0x40000022u
+#define HV_MSR_APIC_FREQUENCY  0x40000023u
+
+static bool hyperv_frequencies(uint64_t *tsc_hz, uint64_t *apic_hz)
+{
+    struct cpuid_regs r;
+    cpuid(1, 0, &r);
+    if ((r.ecx & (1u << 31)) == 0)
+        return false; /* no hypervisor */
+    cpuid(HV_CPUID_VENDOR, 0, &r);
+    if (r.ebx != 0x7263694Du || r.ecx != 0x666F736Fu || r.edx != 0x76482074u || r.eax < HV_CPUID_FEATURES)
+        return false; /* not "Microsoft Hv" */
+    cpuid(HV_CPUID_FEATURES, 0, &r);
+    if ((r.eax & HV_ACCESS_FREQUENCY) == 0)
+        return false;
+    *tsc_hz = rdmsr(HV_MSR_TSC_FREQUENCY);
+    *apic_hz = rdmsr(HV_MSR_APIC_FREQUENCY);
+    return *tsc_hz != 0 && *apic_hz != 0;
+}
+
 void arch_timer_calibrate(void)
 {
+    uint64_t hv_tsc = 0, hv_apic = 0;
+    if (hyperv_frequencies(&hv_tsc, &hv_apic)) {
+        g_tsc_hz = hv_tsc;
+        g_lapic_hz = hv_apic / 16u; /* the LAPIC timer runs divided by 16 */
+        kdebug("timer: Hyper-V states TSC %llu Hz, LAPIC timer %llu Hz (/16)", (unsigned long long)g_tsc_hz,
+               (unsigned long long)g_lapic_hz);
+        int hv = arch_vector_alloc();
+        if (hv < 0)
+            panic("timer: no vector for the tick");
+        g_tick_vector = hv;
+        return;
+    }
+
     /* Gate channel 2 off, speaker off. */
     uint8_t gate = inb(PIT_GATE);
     outb(PIT_GATE, (uint8_t)((gate & ~0x03u) | 0x01u)); /* gate on, speaker off */

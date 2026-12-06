@@ -6,7 +6,9 @@
  *   cpuid 1          -> writes bit 31 of ecx ('1' if the hypervisor bit is set) to 0xE9
  *   rdmsr EFER       -> writes '0' + (SVME bit) to 0xE9 (must be '0': hidden)
  *   wrmsr EFER(SCE)  -> then rdmsr again, writes '0' + SCE bit ('1')
- *   vmmcall          -> HYPERCALL exit with eax 7, ebx 0x11, ecx 0x22, edx 0x33, esi 0x44
+ *   the hypercall    -> HYPERCALL exit with eax 7, ebx 0x11, ecx 0x22, edx 0x33, esi 0x44: vmcall on
+ *                       an Intel CPU (cpuid 0 says GenuineIntel; the VMX backend), vmmcall otherwise
+ *                       (SVM), as design.md's COSMO_VM_EXIT_HYPERCALL says; the other vendor's raises #UD
  *   hlt
  */
     .code16
@@ -46,12 +48,19 @@ _start:
     addb $'0', %al
     outb %al, $0xE9
 
+    xorl %eax, %eax
+    cpuid
+    movl %ebx, %edi                  /* "Genu" on an Intel CPU */
     movl $7, %eax
     movl $0x11, %ebx
     movl $0x22, %ecx
     movl $0x33, %edx
     movl $0x44, %esi
+    cmpl $0x756E6547, %edi
+    je 2f
     vmmcall
+    hlt
+2:  vmcall
     hlt
 1:  hlt
     jmp 1b
