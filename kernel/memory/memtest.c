@@ -1656,3 +1656,104 @@ bool selftest_asid_paranoid(const char **reason)
     kinfo("selftest: asid-paranoid: isolation holds with every switch flushing too");
     return true;
 }
+
+/*
+ * A shootdown across address spaces (MEM-7; roadmap 1.2 C1's acceptance).
+ *
+ * The case tags create and nothing above reaches: a CPU that switched
+ * *away* from a space still holds its translations under the space's tag
+ * (that is what `tlb_cpus` keeps its bit for). When another CPU changes
+ * the space's page table, the shootdown must reach those entries though
+ * the space is not current there. On x86, INVLPG in the IPI handler would
+ * reach only the PCID the target is running -- the kernel's -- and the
+ * reader below would see the old frame when it switched back.
+ *
+ * The reader runs on CPU 1: it switches into A, reads VA (0xAA, cached
+ * under A's tag), and switches back to the kernel's space. The writer, on
+ * CPU 0, replaces VA's page with one holding 0xCC through
+ * `vm_user_map_anon_replace`, whose shootdown targets A's `tlb_cpus`.
+ * The reader then switches into A again -- no flush: same tag, same
+ * generation -- and must read 0xCC.
+ */
+struct asid_shoot {
+    struct vm_space *a;
+    uint64_t va;
+    volatile unsigned step;
+    uint8_t first, second;
+    size_t faults;
+    int replace_rc;
+    unsigned reader_cpu, writer_cpu;
+};
+
+static void asid_shoot_read(struct asid_shoot *t, uint8_t *out)
+{
+    arch_irq_state_t s = arch_irq_save();
+    struct vm_space *restore = this_cpu()->cur_space ? this_cpu()->cur_space : &kernel_space;
+    vm_space_switch(restore, t->a);
+    t->faults += user_read_byte(out, t->va);
+    vm_space_switch(t->a, restore);
+    arch_irq_restore(s);
+}
+
+static void asid_shoot_reader(void *arg)
+{
+    struct asid_shoot *t = arg;
+    t->reader_cpu = arch_cpu_id();
+    asid_shoot_read(t, &t->first);
+    __atomic_store_n(&t->step, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&t->step, __ATOMIC_ACQUIRE) != 2u)
+        sched_yield();
+    asid_shoot_read(t, &t->second);
+    thread_exit(0);
+}
+
+static void asid_shoot_writer(void *arg)
+{
+    struct asid_shoot *t = arg;
+    t->writer_cpu = arch_cpu_id();
+    while (__atomic_load_n(&t->step, __ATOMIC_ACQUIRE) != 1u)
+        sched_yield();
+    t->replace_rc = vm_user_map_anon_replace(t->a, t->va, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-b");
+    paddr_t pa;
+    if (t->replace_rc == 0 && arch_mmu_query(&t->a->mmu, t->va, &pa, NULL, NULL, NULL))
+        memset(phys_to_virt(pa), 0xCC, PAGE_SIZE);
+    __atomic_store_n(&t->step, 2u, __ATOMIC_RELEASE);
+    thread_exit(0);
+}
+
+bool selftest_asid_shootdown(const char **reason)
+{
+    if (arch_mmu_asid_bits() == 0) {
+        kinfo("selftest: asid-shootdown: no address-space tags on this machine; skipping");
+        return true;
+    }
+    if ((cpu_online_mask() & 3u) != 3u) {
+        kinfo("selftest: asid-shootdown: needs CPUs 0 and 1; skipping");
+        return true;
+    }
+    static struct asid_shoot t;
+    memset(&t, 0, sizeof(t));
+    t.va = 0x0000300000000000ULL;
+    CHECK(vm_space_create_user(&t.a) == 0);
+    CHECK(vm_user_map_anon(t.a, t.va, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-a") == 0);
+    paddr_t pa;
+    CHECK(arch_mmu_query(&t.a->mmu, t.va, &pa, NULL, NULL, NULL));
+    memset(phys_to_virt(pa), 0xAA, PAGE_SIZE);
+
+    struct thread *r = thread_create_on(asid_shoot_reader, &t, "asid-shoot-r", SCHED_PRIO_DEFAULT, CPUMASK_OF(1));
+    struct thread *w = thread_create_on(asid_shoot_writer, &t, "asid-shoot-w", SCHED_PRIO_DEFAULT, CPUMASK_OF(0));
+    CHECK(r != NULL && w != NULL);
+    thread_join(r);
+    thread_join(w);
+    vm_space_destroy(t.a);
+    kinfo("selftest: asid-shootdown: CPU %u read 0x%02x, CPU %u replaced the page, CPU %u then read 0x%02x",
+          t.reader_cpu, t.first, t.writer_cpu, t.reader_cpu, t.second);
+    CHECK(t.replace_rc == 0 && t.faults == 0);
+    CHECK(t.reader_cpu == 1 && t.writer_cpu == 0);
+    CHECK(t.first == 0xAA);
+    if (t.second != 0xCC) {
+        *reason = "a CPU that had switched away kept the space's old translation through the shootdown";
+        return false;
+    }
+    return true;
+}
