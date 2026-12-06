@@ -147,6 +147,10 @@ struct arch_hv_vm {
 
 struct arch_hv_vcpu {
     struct arch_hv_vm *vm;
+    /* An instruction was skipped since the last entry: the guest's interrupt
+     * shadow ends, written at the next entry (load_guest_state, IRQs off, on
+     * the CPU that holds the VMCS). */
+    bool clear_shadow;
     paddr_t vmcs_pa;
     void *vmcs;
     struct vmx_gprs gprs;
@@ -745,9 +749,12 @@ static void vmx_be_vcpu_write_rax(struct arch_hv_vcpu *v, uint64_t value, unsign
  * SVM: the shadow is a VMCS field written at the next entry. */
 static void skip_instruction(struct arch_hv_vcpu *v, unsigned len)
 {
+    /* No VMCS write here: the caller may be preemptible (the generic run
+     * loop's advance_rip), so "is the VMCS loaded on this CPU" could change
+     * between the question and the write (C1, the first SMP run: percpu's
+     * check stopped it). */
     v->st.rip += len;
-    if (v->loaded_cpu == (int)this_cpu()->cpu_id)
-        vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
+    v->clear_shadow = true;
 }
 
 static void vmx_be_vcpu_advance_rip(struct arch_hv_vcpu *v, unsigned bytes)
@@ -863,6 +870,10 @@ static void write_controls(struct arch_hv_vcpu *v)
 static void load_guest_state(struct arch_hv_vcpu *v)
 {
     const struct vmx_state *s = &v->st;
+    if (v->clear_shadow) {
+        vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
+        v->clear_shadow = false;
+    }
     write_seg(VMCS_GUEST_CS_SEL, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR, &s->cs);
     write_seg(VMCS_GUEST_DS_SEL, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR, &s->ds);
     write_seg(VMCS_GUEST_ES_SEL, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR, &s->es);
