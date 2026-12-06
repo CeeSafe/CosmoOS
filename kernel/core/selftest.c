@@ -531,6 +531,7 @@ static const struct selftest tests[] = {
     { "asid-destroy-reuse", selftest_asid_destroy_reuse },
     { "asid-race",       selftest_asid_race },
     { "asid-quiet",      selftest_asid_quiet },
+    { "asid-shootdown",  selftest_asid_shootdown },
     { "acpi",            selftest_acpi },
     { "timer",           selftest_timer },
     { "irq-route",       selftest_irq_route },
