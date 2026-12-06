@@ -876,8 +876,13 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, 0);
     vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, 0);
     /* The guest owns every CR0/CR4 bit except the ones that would make
-     * it a hypervisor or break the host's view of it. */
-    vmwrite(VMCS_CR0_MASK, CR0_PG | CR0_PE);
+     * it a hypervisor or break the host's view of it. CR0: the bits the
+     * guest may not change (its fixed-1 set, which holds PE and PG only
+     * without unrestricted guest, and the fixed-0 ones); a write that keeps
+     * them as the read shadow has them does not exit. With PE|PG always
+     * masked, every mode switch exited as a CR access, which nothing
+     * emulates: a guest turning paging on ended its run (C1, hv-guest-string). */
+    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1) & 0xFFFFFFFFull);
     vmwrite(VMCS_CR4_MASK, CR4_VMXE);
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
