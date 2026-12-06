@@ -776,6 +776,24 @@ static void smp_pio_runner(void *arg)
     thread_exit(0);
 }
 
+/*
+ * QEMU's TCG (CPUID 0x40000000 "TCGTCGTCGTCG"). Its multi-threaded TCG
+ * corrupts nested SVM when two CPUs run guests at once: a VMRUN sometimes
+ * enters the guest with the host's own state (host CS, CR0, CR3, and the
+ * RIP after the VMRUN), though VM_HSAVE_PA and every VMCB checked distinct
+ * just before it; with thread=single it never did (C1, 2026-12-07; 6 of 8
+ * boots against 0 of 4). docs/testing/flakes.md.
+ */
+static bool under_tcg(void)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
+    if ((c & (1u << 31)) == 0)
+        return false;                                   /* no hypervisor */
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000000u), "c"(0u));
+    return b == 0x54474354u && c == 0x43544743u && d == 0x47435447u;   /* "TCGT" "CGTC" "GTCG" */
+}
+
 static bool smp_pio_round(unsigned round, bool two_cpus, const char **reason)
 {
     struct vm *vm;
@@ -818,7 +836,10 @@ static bool smp_pio_round(unsigned round, bool two_cpus, const char **reason)
               "registers disturbed %u/%u, %u other, accesses %s (%s host CPUs)",
               round, p.writes[0], p.writes[1], (unsigned long long)g0.rsi, (unsigned long long)g1.rsi, p.lost[0],
               p.lost[1], p.repeated[0], p.repeated[1], p.disturbed[0], p.disturbed[1], p.other,
-              p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one");
+              p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one (QEMU TCG: see under_tcg)");
+    if (!clean)
+        kwarn("selftest: hv-smp-pio: round %u: exits %u (rc %d, rip %llx) and %u (rc %d, rip %llx)", round, r0.kind, r0.rc,
+              (unsigned long long)g0.rip, r1.kind, r1.rc, (unsigned long long)g1.rip);
     for (unsigned k = 0; k < 2; k++)
         if (p.first_bad[k] != 0)
             kwarn("selftest: hv-smp-pio: round %u vCPU %u: first anomaly ESI %u CX %u after ESI %u CX %u", round, k,
@@ -848,7 +869,10 @@ bool selftest_hv_guest_smp_pio(const char **reason)
 #else
     if (skip_without_backend(reason))
         return true;
-    bool two_cpus = (cpu_online_mask() & 3u) == 3u;
+    /* Two host CPUs where they are real; one under QEMU's TCG, whose
+     * parallel nested SVM is broken (under_tcg): the vCPUs still interleave
+     * through one device, without two VMRUNs at once. */
+    bool two_cpus = (cpu_online_mask() & 3u) == 3u && !under_tcg();
     for (unsigned round = 0; round < 4; round++)
         if (!smp_pio_round(round, two_cpus, reason))
             return false;
