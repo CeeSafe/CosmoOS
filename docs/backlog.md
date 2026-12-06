@@ -230,7 +230,7 @@ Open lines (struck lines are not counted):
 - **MEM-4** nice-to-have, L. User huge pages.
 - **MEM-5** nice-to-have, L. NUMA: topology (SRAT), node-aware allocation and placement.
 - **MEM-6** nice-to-have, L. Swap, compression and deduplication.
-- **MEM-7** nice-to-have, M. x86-64 PCID, once a test path exists (TCG has none).
+- ~~**MEM-7** nice-to-have, M. x86-64 PCID, once a test path exists (TCG has none).~~ Done by roadmap 1.2 C1: PCID with INVPCID, 12-bit tags; the `asid-*` tests and `asid-shootdown` (a CPU that switched away) pass on the Intel host; TCG keeps the untagged path (MEM-13 follows).
 - **MEM-8** nice-to-have, S. Thread guard page by map-then-protect instead of reserve-and-replace (no benefit shown).
 - **MEM-10** nice-to-have, S. There is no swap; when there is, it should be encrypted (an encrypted root's pages would otherwise reach the disk in the clear; out of roadmap 1.2 B5's scope).
 - ~~**MEM-9** correctness, M. Dirty page-cache pages are not bounded by memory or by the filesystem's free space: `dd` to a file on a 256 MiB root wrote ~470 MB before it was killed by a fault, and every spawn after was `ENOMEM` (test-pkgtx's first fill, 2026-10-20). A write should meet `ENOSPC` when the pool cannot hold it, and writeback should throttle a writer. It also costs time: 1 GiB written to an encrypted root with one `sync` at the end took 1275 s on x86-64 under QEMU (256 MiB of memory), against 386 s with a `sync` after each 32 MiB (2026-10-24; test-encrypt now syncs every 32 MiB).~~ Done in v1.0.14: dirty pages of reclaimable mounts are bounded at an eighth of RAM, a writer at the bound writes its own file back and sleeps holding no lock (V40), and a page of a regular file is charged at the write against the pool's free blocks above the reserve, so a full pool refuses the write `ENOSPC` with no page lost (CF34): `make test-fill` (512 MiB with no sync on a 256 MiB guest, nothing killed; one `dd` filling a 256 MiB root stopped by `ENOSPC` after 170 MiB with 16 KiB left), both architectures, 2026-10-25.
@@ -394,9 +394,9 @@ Open lines (struck lines are not counted):
 
 ## Virtualisation
 
-- **VIRT-1** correctness, M. The VMX backend has never executed; it needs Intel hardware or nested KVM.
-- **VIRT-2** correctness, M. x86 guest fidelity: MOV-DR and RDPMC exits enabled and unhandled, WBINVD a no-op, string I/O, TSC, CPUID pass-through.
-- **VIRT-3** correctness, M. The device models are tested with one guest vCPU only.
+- ~~**VIRT-1** correctness, M. The VMX backend has never executed; it needs Intel hardware or nested KVM.~~ Done by roadmap 1.2 C1: executed on an Intel i7-4700HQ under Hyper-V's nested VT-x (`tools/hyperv-vmx-run.sh`), with five bring-up fixes (`docs/audit/2026-12-07-c1-vmx-report.md`).
+- ~~**VIRT-2** correctness, M. x86 guest fidelity: MOV-DR and RDPMC exits enabled and unhandled, WBINVD a no-op, string I/O, TSC, CPUID pass-through.~~ Done by roadmap 1.2 C1: MOV-DR emulated, RDPMC `#GP` on both backends, WBINVD a no-op, RDTSCP passed through when CPUID offers it, string I/O one element at a time through the guest's paging, the CPUID leaves and the TSC checked (`hv-guest-dr`, `hv-guest-string`, `hv-guest-leaves`).
+- ~~**VIRT-3** correctness, M. The device models are tested with one guest vCPU only.~~ Done by roadmap 1.2 C1: `hv-guest-smp-pio`, two vCPUs of one VM on two host CPUs through one kernel device model, every write checked (one host CPU under TCG: VIRT-11).
 - **VIRT-4** nice-to-have, L. Dirty tracking and ballooning.
 - **VIRT-5** nice-to-have, L. Full vCPU and device state in the UAPI, then VM snapshots and live migration.
 - **VIRT-6** nice-to-have, L. Device passthrough, with IOMMU DMA and interrupt isolation, assignment lifetime and reset.

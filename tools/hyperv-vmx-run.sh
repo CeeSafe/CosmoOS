@@ -1,6 +1,6 @@
 #!/bin/bash
 # hyperv-vmx-run.sh - Build CosmoOS x86-64, boot it in Hyper-V with nested VT-x, and check what only an Intel host
-# runs: the VMX backend's guest self-tests and PCID (roadmap 1.2 C1; docs/build/testing.md, "VMX on Hyper-V").
+# runs: the VMX backend's guest self-tests and PCID (roadmap 1.2 C1; docs/kernel-services/virtualization/testing.md, "VMX on an Intel host").
 #
 # Run inside WSL on a Windows host with Hyper-V, from the repository's root, as a user whose Windows side may manage
 # Hyper-V (an administrator, or a member of "Hyper-V Administrators"):
@@ -13,8 +13,8 @@
 #
 # Passes when the backend is VMX, every hv-* and asid-* self-test reports ok, PCID tags are on when the CPU offers
 # them (asid: 12-bit tags) and the run reached the self-tests' verdict. Other failed self-tests are listed, not
-# judged: several fail on Hyper-V for want of a device QEMU's machine has (docs/backlog.md: DRV-20, DRV-21, BLK-12,
-# NET-26, NET-27, USR-14); compare with that list before calling one new.
+# judged: six fail on Hyper-V generation 2, which has no PCI devices, PIT or NIC (docs/backlog.md: DRV-20, DRV-21,
+# BLK-12, NET-27, USR-14); compare with that list before calling one new.
 set -euo pipefail
 
 dir='C:\cosmoos-hyperv'

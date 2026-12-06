@@ -3997,3 +3997,28 @@ See the [history index](README.md).
     rewrite is `upgrade_parts.cee`'s, with the boot archive's ustar fields
     moved there from `cosmo-upgrade.c`; `test_upgrade_parts`).
   - Report: `docs/audit/2026-11-21-ceesafe-addresses-report.md`.
+- **Roadmap 1.2 C1: the VMX backend executed, guest fidelity, two vCPUs, PCID (2026-12-07).**
+  - The VMX backend ran for the first time, on an Intel i7-4700HQ as a
+    Hyper-V generation 2 guest with nested VT-x (`tools/hyperv-vmx-run.sh`;
+    no hosted runner offers nested VT-x, so this run stands in for a CI
+    job, as the owner chose). Bring-up fixes: the guest's CR0 fixed-1 set
+    without PE/PG under unrestricted guest, no `ACK_INTR_ON_EXIT`, VMCALL
+    in the Intel guests, the interrupt shadow cleared at the next entry
+    rather than from `skip_instruction`, a CR0 guest/host mask of only the
+    bits a guest may not change. Hyper-V also needed the loader to hand
+    the kernel `EfiLoaderData` (its firmware fails ExitBootServices on
+    OS-defined memory types), the TSC and APIC frequencies from its MSRs
+    (no PIT), and the AP trampoline's GDT descriptors marked accessed.
+  - VIRT-2: MOV-DR, RDPMC (`#GP`, both backends), WBINVD, RDTSCP, string
+    I/O one element at a time through the guest's paging, no error code
+    on exceptions injected into real mode; `hv-guest-dr`,
+    `hv-guest-leaves`, `hv-guest-string`.
+  - VIRT-3: `hv-guest-smp-pio`, two vCPUs of one VM on two host CPUs.
+    QEMU 11.1's multi-threaded TCG corrupts two parallel VMRUNs (flakes.md,
+    VIRT-11), so under TCG both run on one host CPU.
+  - MEM-7: PCID with INVPCID (12-bit tags) where the CPU has both;
+    `asid-shootdown` checks that a shootdown reaches a CPU that switched
+    away from the space (an INVLPG-only handler fails it).
+  - Backlog: DRV-20, DRV-21, BLK-12, NET-27, USR-14 and MEM-12 (failures
+    seen only under Hyper-V), NET-26, MEM-13, VIRT-11.
+  - Report: `docs/audit/2026-12-07-c1-vmx-report.md`.

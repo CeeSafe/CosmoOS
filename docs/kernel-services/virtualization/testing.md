@@ -22,7 +22,8 @@ CPU model carries AMD-V with nested paging.
 `QEMU_CPU=...`; use `host` with `QEMU_ACCEL=kvm` or `hvf` on a machine
 with nested virtualization). TCG emulates SVM and NPT but not NRIP-save
 or decode assists, and **not VT-x at all** (`vmx: false` for every model,
-which is why the VMX backend is never exercised here); the SVM backend
+which is why no boot test exercises the VMX backend: an Intel host with
+Hyper-V does, below); the SVM backend
 relies on neither optional feature (the I/O exit's next RIP comes from
 EXITINFO2, which is architectural). Without
 `+svm,+npt` the kernel logs `hv: no hardware virtualization backend on
@@ -35,8 +36,8 @@ the boot test rather than skipping it.
 
 ## Host unit tests: `tests/host/test_hv.c` and `test_vmx.c` (`make host-test`)
 
-`test_vmx.c` is the VMX backend's only executable evidence in this
-repository (see "What is not tested yet"): `vmx_fix_ctls` against
+`test_vmx.c` is the VMX backend's evidence that runs everywhere (its
+execution is "VMX on an Intel host", below): `vmx_fix_ctls` against
 synthetic capability MSRs (a required bit is added, a forbidden one is
 dropped, and `vmx_ctls_ok` reports the difference), `vmx_decode_io` on
 the exit qualifications the SDM tabulates, `vmx_eptp`'s memory type and
@@ -310,22 +311,45 @@ window is short and always exercised.
   first run, `-EEXIST` on overlap) is unexercised.
 - The `-EPERM` refusal of `vm_create` with a handle that is not
   `/dev/vmm`, and a non-root caller (rc.test runs as uid 0).
-- String I/O (`INS`/`OUTS`) exits, `vm_mem_rw` across several regions,
-  and the 16-region and 8-VM limits. Concurrent vCPU runs are covered
-  only in AArch64 machine mode (the peak-concurrency marker above).
-- **The VMX backend is never executed here.** QEMU's TCG emulates AMD-V
-  and reports `vmx: false` for every CPU model
-  (`query-cpu-model-expansion` on `max`), and the development host is
-  AArch64, so VMXON, the VMCS writes, `VMLAUNCH` and the exit path have
-  run nowhere. What carries evidence is the pure logic
-  (`tests/host/test_vmx.c`: control fixing against capability MSR
-  values, the I/O exit qualification, the EPT pointer and builder) and
-  the fact that adding the backend left every SVM test passing; the
-  rest is compiled, statically analysed, and reviewed against the SDM.
-  A green chain says nothing about VMX working, and invariant V17 says
-  so as well. First contact with real hardware should expect the usual
-  bring-up failures — a control the CPU refuses, a VMCS field written in
-  the wrong order, a host-state field that does not describe the CPU.
-- Nothing runs on hardware SVM either.
+- `vm_mem_rw` across several regions, and the 16-region and 8-VM
+  limits. An `INS`/`OUTS` whose address the guest's paging does not map
+  is `#GP(0)`, not the `#PF` real hardware raises; nothing tests that.
+- **No CI job executes the VMX backend.** QEMU's TCG reports `vmx:
+  false`, so the boot test runs the `hv` self-tests on SVM. The VMX run
+  is `tools/hyperv-vmx-run.sh` on an Intel host with Hyper-V (below), by
+  hand, before a PR that touches `vmx*.c`. A green chain alone says
+  nothing about VMX.
+- **SVM's two vCPUs in two VMRUNs at once runs nowhere.** QEMU's
+  multi-threaded TCG corrupts that case (flakes.md, 2026-12-07; VIRT-11),
+  so `hv-guest-smp-pio` keeps both vCPUs on one host CPU under TCG; on
+  the Intel host they run on two.
+- Nothing runs on hardware SVM.
 - No timer or interrupt controller model exists to test; guests are
   driven by the owner's injections.
+
+## VMX on an Intel host (`tools/hyperv-vmx-run.sh`)
+
+Roadmap 1.2's C1. No hosted CI runner offers nested VT-x, so the VMX
+backend is executed on an Intel machine running Hyper-V: from WSL on that
+host, `tools/hyperv-vmx-run.sh [--dir 'C:\cosmoos-hyperv'] [--cpus 2]`
+builds the x86-64 image, converts it to a VHDX, boots it in a generation
+2 VM with nested virtualisation exposed (`tools/hyperv-vmx-run.ps1`:
+Secure Boot off, static memory, no network adapter, COM1 on a named pipe
+with the firmware's console on it) and keeps the serial log as
+`out/x86_64-debug/hyperv-serial.log`. It passes when the log says `hv:
+backend vmx`, every `hv-*` and `asid-*` self-test is ok, tags are 12-bit
+where the CPU has PCID and INVPCID, and the self-tests finished. Other
+failures are listed, not judged: six self-tests fail on Hyper-V
+generation 2, which has no PCI devices, PIT or NIC (`pci`, `irq-route`,
+`blk-submit-unregister`, `net-firewall`, `net-tap-release-order`,
+`signal-async`: DRV-20, DRV-21, BLK-12, NET-27, USR-14), and
+`vm-replace-race` sometimes does (MEM-12).
+
+What it covers that QEMU cannot: VMXON, the VMCS and EPT, every exit the
+guests drive (I/O, string I/O, CPUID, MSR, HLT, MOV-DR, RDPMC, WBINVD,
+RDTSCP, VMCALL), two vCPUs of one VM on two host CPUs
+(`hv-guest-smp-pio`), and PCID with its shootdown (`asid-shootdown`,
+which skips under TCG for want of tags). The first runs, their fixes and
+the per-run results are in
+[the C1 report](../../audit/2026-12-07-c1-vmx-report.md).
+
