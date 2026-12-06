@@ -1,5 +1,5 @@
 # hyperv-vmx-run.ps1 - Boot a CosmoOS x86-64 disk in a Hyper-V VM with nested VT-x and keep its COM1 log
-# (roadmap 1.2 C1: the VMX backend executed on an Intel host; docs/build/testing.md, "VMX on Hyper-V").
+# (roadmap 1.2 C1: the VMX backend executed on an Intel host; docs/kernel-services/virtualization/testing.md, "VMX on an Intel host").
 #
 # Run on a Windows host with Hyper-V, as an administrator (usually through tools/hyperv-vmx-run.sh from WSL):
 #
