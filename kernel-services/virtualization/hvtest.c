@@ -615,6 +615,36 @@ bool selftest_hv_guest_dr(const char **reason)
 #endif
 }
 
+/*
+ * The CPUID leaves and the TSC a guest sees (roadmap C1, VIRT-2): the
+ * standard leaves end at 0xD, VMX, SVM and MONITOR are hidden, the initial
+ * APIC id is the vCPU's index, the TSC advances, and IA32_TSC agrees with it.
+ */
+bool selftest_hv_guest_leaves(const char **reason)
+{
+#if !defined(ARCH_X86_64)
+    (void)reason;
+    kinfo("selftest: hv-leaves: an x86 guest; skipping");
+    return true;
+#else
+    if (skip_without_backend(reason))
+        return true;
+    struct vm *vm;
+    struct vcpu *v;
+    CHECK(make_guest("tests/hv/guest_leaves.bin", &vm, &v) == 0);
+    struct cosmo_vm_exit x;
+    memset(&x, 0, sizeof(x));
+    CHECK(vcpu_run(v, &x) == 0);
+    bool console_ok = console_is(vm, "MVNASTR");   /* says what the guest printed when it differs */
+    if (x.kind != COSMO_VM_EXIT_HLT)
+        kwarn("selftest: hv-leaves: the run ended with exit kind %u at pc 0x%llx", x.kind, (unsigned long long)x.rip);
+    CHECK(x.kind == COSMO_VM_EXIT_HLT);
+    CHECK(console_ok);
+    drop_guest(vm, v);
+    return true;
+#endif
+}
+
 bool selftest_hv_guest_pm(const char **reason)
 {
 #if !defined(ARCH_X86_64)
