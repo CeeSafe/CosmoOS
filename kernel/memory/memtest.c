@@ -1670,8 +1670,8 @@ bool selftest_asid_paranoid(const char **reason)
  *
  * The reader runs on CPU 1: it switches into A, reads VA (0xAA, cached
  * under A's tag), and switches back to the kernel's space. The writer, on
- * CPU 0, replaces VA's page with one holding 0xCC through
- * `vm_user_map_anon_replace`, whose shootdown targets A's `tlb_cpus`.
+ * CPU 0, unmaps VA -- `vm_user_unmap`, whose shootdown targets A's
+ * `tlb_cpus` -- and maps a fresh page there holding 0xCC.
  * The reader then switches into A again -- no flush: same tag, same
  * generation -- and must read 0xCC.
  */
@@ -1682,6 +1682,8 @@ struct asid_shoot {
     uint8_t first, second;
     size_t faults;
     int replace_rc;
+    paddr_t old_pa, new_pa;
+    struct page *held;           /* the old frame, kept so the new mapping cannot be given it back */
     unsigned reader_cpu, writer_cpu;
 };
 
@@ -1713,10 +1715,18 @@ static void asid_shoot_writer(void *arg)
     t->writer_cpu = arch_cpu_id();
     while (__atomic_load_n(&t->step, __ATOMIC_ACQUIRE) != 1u)
         sched_yield();
-    t->replace_rc = vm_user_map_anon_replace(t->a, t->va, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-b");
-    paddr_t pa;
-    if (t->replace_rc == 0 && arch_mmu_query(&t->a->mmu, t->va, &pa, NULL, NULL, NULL))
-        memset(phys_to_virt(pa), 0xCC, PAGE_SIZE);
+    /* Unmap (the shootdown) and map a fresh frame: replace would not
+     * populate. The allocator would most likely hand the unmapped frame
+     * straight back, and a stale entry would then read the new byte
+     * through the old mapping: the first test of this passed with no
+     * invalidation at all. So the old frame is taken first and held. */
+    t->replace_rc = vm_user_unmap(t->a, t->va, PAGE_SIZE, 0);
+    if (t->replace_rc == 0) {
+        t->held = pmm_alloc_page(0);
+        t->replace_rc = vm_user_map_anon(t->a, t->va, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-b");
+    }
+    if (t->replace_rc == 0 && arch_mmu_query(&t->a->mmu, t->va, &t->new_pa, NULL, NULL, NULL))
+        memset(phys_to_virt(t->new_pa), 0xCC, PAGE_SIZE);
     __atomic_store_n(&t->step, 2u, __ATOMIC_RELEASE);
     thread_exit(0);
 }
@@ -1739,6 +1749,7 @@ bool selftest_asid_shootdown(const char **reason)
     paddr_t pa;
     CHECK(arch_mmu_query(&t.a->mmu, t.va, &pa, NULL, NULL, NULL));
     memset(phys_to_virt(pa), 0xAA, PAGE_SIZE);
+    t.old_pa = pa;
 
     struct thread *r = thread_create_on(asid_shoot_reader, &t, "asid-shoot-r", SCHED_PRIO_DEFAULT, CPUMASK_OF(1));
     struct thread *w = thread_create_on(asid_shoot_writer, &t, "asid-shoot-w", SCHED_PRIO_DEFAULT, CPUMASK_OF(0));
@@ -1746,10 +1757,16 @@ bool selftest_asid_shootdown(const char **reason)
     thread_join(r);
     thread_join(w);
     vm_space_destroy(t.a);
-    kinfo("selftest: asid-shootdown: CPU %u read 0x%02x, CPU %u replaced the page, CPU %u then read 0x%02x",
-          t.reader_cpu, t.first, t.writer_cpu, t.reader_cpu, t.second);
+    bool held_old = t.held != NULL && page_to_phys(t.held) == t.old_pa;
+    if (t.held != NULL)
+        pmm_free_page(t.held);
+    kinfo("selftest: asid-shootdown: CPU %u read 0x%02x, CPU %u replaced the page (%d), CPU %u then read 0x%02x "
+          "(%zu faulted)", t.reader_cpu, t.first, t.writer_cpu, t.replace_rc, t.reader_cpu, t.second, t.faults);
     CHECK(t.replace_rc == 0 && t.faults == 0);
     CHECK(t.reader_cpu == 1 && t.writer_cpu == 0);
+    CHECK(t.new_pa != t.old_pa);   /* else a stale entry would read the new byte */
+    if (!held_old)
+        kinfo("selftest: asid-shootdown: the held frame was not the old one; the new mapping still differs");
     CHECK(t.first == 0xAA);
     if (t.second != 0xCC) {
         *reason = "a CPU that had switched away kept the space's old translation through the shootdown";
