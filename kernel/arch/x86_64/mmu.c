@@ -221,11 +221,20 @@ int arch_mmu_context_init_user(struct arch_mmu_context *ctx, const struct arch_m
 
 void arch_mmu_invalidate_asid(const struct arch_mmu_context *ctx, cpumask_t cpus)
 {
-    (void)cpus;
-    /* Nothing to do while this architecture has no tags: every switch
-     * away from a space already dropped its translations, so no CPU
-     * holds any of a space that is not running anywhere. */
-    KASSERT(ctx->asid == 0);
+    if (!x86_cpu_info()->pcide) {
+        /* No tags: every switch away from a space already dropped its
+         * translations, so no CPU holds any of a space running nowhere. */
+        KASSERT(ctx->asid == 0);
+        (void)cpus;
+        return;
+    }
+    if (ctx->asid == 0)
+        return;   /* never tagged: nothing was cached under a tag of its own */
+    /* The whole tag on every CPU that ran the space (INVPCID reaches only
+     * its own CPU, unlike AArch64's broadcast TLBI). The current tag is the
+     * right one after a rollover too: see the AArch64 note -- a CPU still
+     * holding an older tag of this space would still be running it. */
+    arch_mmu_shootdown_cpus(ctx, 0, ~(size_t)0 & ~(size_t)(PAGE_SIZE - 1), cpus);
 }
 
 int arch_mmu_prepopulate(struct arch_mmu_context *ctx, vaddr_t va, size_t len)
@@ -258,7 +267,7 @@ static void free_table_tree(paddr_t table_pa, unsigned level)
 void arch_mmu_context_destroy(struct arch_mmu_context *ctx)
 {
     KASSERT(ctx->root != 0);
-    KASSERT(read_cr3() != ctx->root);
+    KASSERT((read_cr3() & CR3_ADDR_MASK) != ctx->root);
 
     /* Lower half only: the upper-half PDPTs belong to the kernel. */
     pte_t *pml4 = table_at(ctx->root);
@@ -281,6 +290,7 @@ void arch_mmu_context_destroy(struct arch_mmu_context *ctx)
 static spinlock_t g_shootdown_lock = SPINLOCK_INIT("shootdown");
 static vaddr_t g_shootdown_va;
 static size_t g_shootdown_len;
+static uint16_t g_shootdown_tag;   /* the space's PCID; 0: the kernel's, or no tags */
 /* Who has acknowledged, a bit per CPU rather than a count: when the
  * deadline passes, the panic can name the CPUs that did not and say what
  * each was doing (docs/testing/flakes.md, "the TLB shootdown deadline"). */
@@ -305,8 +315,15 @@ void arch_mmu_shootdown_ipi_handler(void)
 {
     vaddr_t va = g_shootdown_va;
     size_t len = g_shootdown_len;
+    uint16_t tag = g_shootdown_tag;
     barrier();
-    arch_mmu_invalidate(NULL, va, len);
+    if (tag != 0) {
+        struct arch_mmu_context c = { 0 };
+        c.asid = tag;   /* only the tag is read: a CPU not running the space still holds its entries */
+        arch_mmu_invalidate(&c, va, len);
+    } else {
+        arch_mmu_invalidate(NULL, va, len);
+    }
     unsigned me = arch_cpu_id();
     g_shootdown_stats[me].handled++;
 #if CONFIG_DEBUG
@@ -391,6 +408,7 @@ void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, siz
     spin_lock(&g_shootdown_lock); /* preemption off, interrupts on */
     g_shootdown_va = va;
     g_shootdown_len = len;
+    g_shootdown_tag = (x86_cpu_info()->pcide && ctx != NULL) ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
     __atomic_store_n(&g_shootdown_acked, 0, __ATOMIC_RELEASE);
     g_shootdown_stats[arch_cpu_id()].initiated++;
 
@@ -591,26 +609,37 @@ bool arch_mmu_query(const struct arch_mmu_context *ctx, vaddr_t va, paddr_t *pa,
 }
 
 /*
- * No address-space tags on x86-64 yet, whatever the CPU reports.
+ * Address-space tags are PCIDs (12 bits) where the CPU has PCID and
+ * INVPCID (cpu.c sets CR4.PCIDE on every CPU then); none otherwise, and
+ * the generic path is "no tag, flush on every switch" -- what TCG, which
+ * implements neither, has always run.
  *
- * PCID gives 12 bits and INVPCID makes them cheap to invalidate, and
- * `x86_cpu_info()` reports both -- but **TCG implements neither**, on
- * any CPU model (`-cpu max` does not offer PCID; a model that requests
- * it is refused with "TCG doesn't support requested feature"). Every
- * environment this tree is tested in is TCG: the boot test, the whole
- * verification chain, and CI. Writing the tagged switch path here would
- * be writing a page of untestable code in the one place where a mistake
- * is a silent loss of isolation between processes, so it is not written.
- *
- * Returning 0 is not a stub: it is the same answer a real machine
- * without PCID gives, and the generic path it selects -- allocate no
- * tag, flush on every switch -- is the path this architecture has
- * always taken. It is therefore exercised on every x86-64 boot rather
- * than being dead code waiting for hardware.
+ * What changes with tags (MEM-7, roadmap C1):
+ * - A switch keeps the incoming tag's entries (CR3 bit 63) unless the
+ *   allocator says this CPU must drop every tag first (a rollover).
+ * - A user invalidation names the space's tag with INVPCID, so a CPU that
+ *   switched away from the space -- and still holds it, which `tlb_cpus`
+ *   records -- loses the entries too. INVLPG would reach only the PCID
+ *   that CPU is running.
+ * - A kernel invalidation drops everything on the CPU, global entries
+ *   and every PCID: not all kernel mappings are global (the trampoline's,
+ *   for one), and a non-global one is cached once per PCID that ran with
+ *   it. Coarser than it need be (MEM-13); no coarser than the untagged
+ *   path's flush on every switch.
  */
 unsigned arch_mmu_asid_bits(void)
 {
-    return 0;
+    return x86_cpu_info()->pcide ? 12u : 0u;
+}
+
+enum { INVPCID_ADDRESS = 0, INVPCID_CONTEXT = 1, INVPCID_ALL = 2, INVPCID_ALL_NONGLOBAL = 3 };
+
+static inline void invpcid(unsigned type, uint64_t pcid, uint64_t va)
+{
+    struct {
+        uint64_t pcid, va;
+    } d = { pcid, va };
+    __asm__ volatile("invpcid %0, %1" : : "m"(d), "r"((uint64_t)type) : "memory");
 }
 
 static uint64_t g_activate_flushes[CONFIG_MAX_CPUS];
@@ -622,18 +651,46 @@ uint64_t arch_mmu_activate_flushes(void)
 
 void arch_mmu_activate(const struct arch_mmu_context *ctx, bool flush)
 {
-    /* CR4.PCIDE is clear (see arch_mmu_asid_bits), so CR3[11:0] must be
-     * zero and a load flushes every non-global translation -- which is
-     * what `flush` asks for and this architecture cannot yet avoid. */
-    KASSERT(ctx->asid == 0);
-    (void)flush;
-    g_activate_flushes[arch_cpu_id()]++;   /* a CR3 load always flushes here */
-    __asm__ volatile("mov %0, %%cr3" : : "r"(ctx->root) : "memory");
+    if (!x86_cpu_info()->pcide) {
+        /* CR3[11:0] must be zero and a load flushes every non-global
+         * translation -- which is what `flush` asks for and this machine
+         * cannot avoid. */
+        KASSERT(ctx->asid == 0);
+        (void)flush;
+        g_activate_flushes[arch_cpu_id()]++;
+        __asm__ volatile("mov %0, %%cr3" : : "r"(ctx->root) : "memory");
+        return;
+    }
+    KASSERT(ctx->asid < 4096u);
+    if (flush) {
+        /* Every tag on this CPU, before it uses one of the new generation;
+         * global (kernel) entries stay, as they would across a CR3 load. */
+        invpcid(INVPCID_ALL_NONGLOBAL, 0, 0);
+        g_activate_flushes[arch_cpu_id()]++;
+    }
+    __asm__ volatile("mov %0, %%cr3" : : "r"(ctx->root | ctx->asid | CR3_NOFLUSH) : "memory");
 }
 
 void arch_mmu_invalidate(const struct arch_mmu_context *ctx, vaddr_t va, size_t len)
 {
-    (void)ctx; /* only the active context can be invalidated on x86 */
+    if (x86_cpu_info()->pcide) {
+        uint16_t tag = ctx != NULL ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
+        if (tag != 0) {
+            /* A user space's tag, current on this CPU or not. */
+            if (len <= 64 * PAGE_SIZE) {
+                for (vaddr_t v = page_align_down(va); v < va + len; v += PAGE_SIZE)
+                    invpcid(INVPCID_ADDRESS, tag, v);
+            } else {
+                invpcid(INVPCID_CONTEXT, tag, 0);
+            }
+            return;
+        }
+        /* The kernel's (or an untagged space's, which has run nowhere):
+         * every PCID and the global entries (see arch_mmu_asid_bits). */
+        invpcid(INVPCID_ALL, 0, 0);
+        return;
+    }
+    (void)ctx; /* untagged: only the active context can be invalidated on x86 */
 
     if (len <= 64 * PAGE_SIZE) {
         for (vaddr_t v = page_align_down(va); v < va + len; v += PAGE_SIZE)

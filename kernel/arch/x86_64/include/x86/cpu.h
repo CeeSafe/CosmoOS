@@ -30,8 +30,9 @@ struct x86_cpu_info {
     bool has_x2apic;
     bool has_fsgsbase;
     bool has_invariant_tsc;
-    bool has_pcid;       /* CPUID.1:ECX[17]; reported only, CR4.PCIDE is never set (cpu.c) */
+    bool has_pcid;       /* CPUID.1:ECX[17] */
     bool has_invpcid;    /* CPUID.7:EBX[10]: invalidate a PCID that is not current */
+    bool pcide;          /* CR4.PCIDE set on every CPU: needs both of the above (cpu.c, mmu.c) */
 };
 
 /* Boot CPU once: identify the processor into the shared info block and
@@ -125,6 +126,11 @@ static inline uint64_t read_cr3(void)
     __asm__ volatile("mov %%cr3, %0" : "=r"(v));
     return v;
 }
+
+/* CR3's table address; with CR4.PCIDE bits 11:0 are the PCID. */
+#define CR3_ADDR_MASK 0x000FFFFFFFFFF000ULL
+/* With CR4.PCIDE, a MOV to CR3 with bit 63 set keeps the new PCID's entries. */
+#define CR3_NOFLUSH   (1ULL << 63)
 
 static inline uint64_t read_cr4(void)
 {
