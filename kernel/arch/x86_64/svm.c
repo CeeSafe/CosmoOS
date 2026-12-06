@@ -108,6 +108,7 @@ struct svm_cpu {
 static struct hv_caps g_caps = { .present = false, .name = "none" };
 static paddr_t g_iopm_pa, g_msrpm_pa;
 static uint64_t g_asid_used;               /* bit i: ASID i in use (bit 0 always set) */
+static bool g_decode_assists;              /* IOIO's EXITINFO1 names the segment of OUTS */
 static spinlock_t g_asid_lock = SPINLOCK_INIT("svm-asid");
 static struct svm_cpu g_cpus[CONFIG_MAX_CPUS];
 
@@ -162,6 +163,7 @@ static int svm_be_probe(struct hv_caps *out)
     g_caps.large_pages = true;
     g_caps.max_vcpus = 0;            /* no backend limit below the manager's */
     g_caps.inject_irq = true;        /* event injection at VM entry */
+    g_decode_assists = (r.edx & CPUID_SVM_EDX_DECODE) != 0;
     kinfo("svm: AMD-V with nested paging, %u ASIDs usable%s%s", g_caps.max_asids - 1,
           (r.edx & CPUID_SVM_EDX_NRIP) ? ", nrip" : "", (r.edx & CPUID_SVM_EDX_DECODE) ? ", decode-assists" : "");
     *out = g_caps;
@@ -731,6 +733,9 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->io.write = !io.in;
         out->io.string = io.string;
         out->io.rep = io.rep;
+        uint64_t info = b->control.exitinfo1;
+        out->io.addr_bytes = (info & SVM_IOIO_A64) ? 8 : (info & SVM_IOIO_A32) ? 4 : (info & SVM_IOIO_A16) ? 2 : 0;
+        out->io.seg = g_decode_assists ? (uint8_t)((info >> SVM_IOIO_SEG_SHIFT) & 7u) : 0xFF;
         out->io.next_rip = b->control.exitinfo2;   /* architectural for IOIO, NRIP or not */
         return 0;
     }

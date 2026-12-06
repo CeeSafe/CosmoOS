@@ -139,6 +139,10 @@
 #define SVM_IOIO_SZ8     (1u << 4)
 #define SVM_IOIO_SZ16    (1u << 5)
 #define SVM_IOIO_SZ32    (1u << 6)
+#define SVM_IOIO_A16     (1u << 7)
+#define SVM_IOIO_A32     (1u << 8)
+#define SVM_IOIO_A64     (1u << 9)
+#define SVM_IOIO_SEG_SHIFT 10   /* bits 12:10, with decode assists */
 #define SVM_IOIO_PORT_SHIFT 16
 
 /* NPF EXITINFO1 */
