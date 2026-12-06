@@ -68,6 +68,7 @@ Open lines (struck lines are not counted):
 - **BLK-9** nice-to-have, M. No NVMe namespace management (create, attach, delete namespaces); a controller's namespaces are what it reports at probe (out of roadmap 1.2 B3's scope).
 - **BLK-10** usability, S. `cosmo-grow --table` (roadmap 1.3 R2) moves only a table exactly as `gpt_build` writes it, and grows the root only when it is the last partition: a grown disk partitioned by another tool keeps its table short of the end (the kernel accepts it) and its root its size.
 - **BLK-11** robustness, M. The GPT parser takes a table only whole, with no recovery from one copy (gpt.h): a crash while `cosmo-grow` writes the primary (header and entries, 33 sectors) on a grown disk's first boot can leave a primary the kernel refuses beside a valid backup on the last sector, and no root. UEFI's rule (use the backup when the primary fails) and a primary rewritten from it would close it.
+- **BLK-12** correctness, S. `blk-submit-unregister` fails under Hyper-V generation 2 (`threads_settle_blk(threads0)`), with no block device present. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).
 
 ## Boot chain and verified boot
 
@@ -166,6 +167,8 @@ Open lines (struck lines are not counted):
 - **DRV-17** nice-to-have, M. Hot-removal of a device that is not on PCIe (a USB disk under a mounted pool is handled by its own driver's disconnect only); roadmap 1.2 B3 did PCIe (out of its scope).
 - **DRV-18** correctness, M. x86-64 under QEMU `-accel kvm` with the emulated VT-d (`QEMU_IOMMU=1`, the default): the virtio block driver's first interrupt-driven queue never completes and the boot stops there (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established; real hardware has a VT-d.
 - **DRV-19** correctness, S. The framebuffer console ignores `ESC [ J` and `ESC [ 1J` (`kernel/core/fbrules.cee` clears only for `2J`/`3J`), so BusyBox `clear` (`ESC [ H ESC [ J`) homes the cursor and erases nothing on a virtual machine's window; seen on Parallels 2026-11-15. `cosmo-welcome` clears with `2J` and is unaffected.
+- **DRV-20** usability, L. Hyper-V generation-2 VMs: no PCI devices (storage and network are on VMBus), so `pci` fails (`pci_device_count() >= 1`) and there is no disk or NIC; VMBus storvsc/netvsc drivers would be needed. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).
+- **DRV-21** correctness, S. `irq-route` fails under Hyper-V generation 2 ("did not deliver five interrupts before its deadline"); the machine has no PIT and no PCI devices, so the route it tests may not exist there. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).
 
 ## Kernel modules
 
@@ -260,6 +263,8 @@ Open lines (struck lines are not counted):
 - **NET-23** correctness, S. `net-tcp-delack` asserts no retransmission with the host-wide `tcp_get_stats` counter, so another pcb's retransmission fails it (AArch64 SMP4, 2026-10-24, flakes.md); count the client pcb's own.
 - **NET-24** usability, S. The kernel returns `ENETUNREACH` (101) and `ENOBUFS` (105) to user space, but neither `uapi/cosmo/syscall.h` nor `libc/include/errno.h` names them.
 - **NET-25** correctness, M. On the target, OpenSSH's `/usr/bin/scp` of a 200000-byte file to the same system's sshd over loopback (127.0.0.1) stalls at 0% and does not end: ssh logs in, `sshd-session` runs `sftp-server`, `sftp-server` exits with status 0, and the client waits on (x86-64 debug, `make test-ports` draft, roadmap 1.3 R3, 2026-11-19). The same sshd and `sftp-server` copied the same file both ways with the host over QEMU's user network, and `ssh 127.0.0.1 'echo ...'` on the target worked there, but on CI it did not end (run 44620425095, AArch64: the remote `sh` printed and exited, then neither `sshd-session` nor `ssh` exited). Not yet reduced: loopback TCP with both ends on CosmoOS, or the client's handling of the server's end.
+- **NET-26** correctness, S. `net-accept-race` waits forever in `accept` when fewer than its 64 connections reach the listener (its client had exited); a deadline would fail the test instead of hanging the boot. Seen once, with one vCPU under Hyper-V (2026-12-06); not with two.
+- **NET-27** correctness, S. Under Hyper-V generation 2 (no NIC): `net-firewall` ("A -> the world is accepted") and `net-tap-release-order` (`before > 0`) fail. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).
 
 ## Observability
 
@@ -369,6 +374,7 @@ Open lines (struck lines are not counted):
 - **USR-11** usability, S. On the live image the console shell is `cosmo-sh`, which does not run a `#!` script: `cosmo-welcome` typed there fails `Exec format error` (status 126), though v1.1.1's notes say it shows the welcome again (true on an installed system, whose shell is BusyBox `sh`). Seen 2026-11-15.
 - **USR-12** usability, S. `/bin/scp` is dropbear's, there for the classic protocol's remote end (`scp -t`/`-f`); run as a client it execs `/usr/bin/dbclient`, which the base system does not ship, and fails (`/usr/bin/dbclient: No such file or directory`, `lost connection`). `/bin` precedes `/usr/bin` in the PATH, so after `pkg install openssh-client` a bare `scp` is still that one; OpenSSH's is `/usr/bin/scp` (`make test-ports`, roadmap 1.3 R3, 2026-11-19).
 - **USR-13** usability, S. An installed system has no `/var/run` (only `/run`), so sshd logs `Couldn't create pid file "/var/run/sshd.pid": No such file or directory` at every start (v1.1.2-rc2 on the Parallels VM); it runs on under `svc`. Make `/var/run` a link to `/run`, or set `PidFile` in the package's `sshd_config`.
+- **USR-14** correctness, S. `signal-async` fails under Hyper-V generation 2 with two vCPUs ("the signal probe reported a failure"). Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).
 
 ## VFS
 
