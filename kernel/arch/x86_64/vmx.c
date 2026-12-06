@@ -190,6 +190,7 @@ static uint64_t g_cr0_fixed0, g_cr0_fixed1, g_cr4_fixed0, g_cr4_fixed1;
  * CPU (or a nested hypervisor: Hyper-V) whose FIXED0 has PG set would
  * otherwise force paging on a paging-off guest. */
 static uint64_t g_guest_cr0_fixed0;
+static bool g_ins_outs_info;   /* VMX_BASIC[54]: INS/OUTS exits report their address size and segment */
 static uint32_t g_vpid_used = 1;   /* bit i: VPID i taken; 0 is the host's */
 static bool g_invept_single;       /* the CPU has single-context INVEPT */
 static spinlock_t g_vpid_lock = SPINLOCK_INIT("vmx-vpid");
@@ -327,6 +328,7 @@ static int vmx_be_probe(struct hv_caps *out)
     }
 
     uint64_t basic = rdmsr(MSR_IA32_VMX_BASIC);
+    g_ins_outs_info = (basic & (1ull << 54)) != 0;   /* the instruction information of INS/OUTS */
     g_revision = VMX_BASIC_REVISION(basic);
     g_true_ctls = (basic & VMX_BASIC_TRUE_CTLS) != 0;
     if (VMX_BASIC_SIZE(basic) > PAGE_SIZE || VMX_BASIC_MEMTYPE(basic) != 6) {
@@ -1074,6 +1076,16 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->io.write = !io.in;
         out->io.string = io.string;
         out->io.rep = io.rep;
+        out->io.addr_bytes = 0;
+        out->io.seg = 0xFF;
+        if (io.string && g_ins_outs_info) {
+            /* VM-exit instruction information: bits 9:7 the address size
+             * (0 16-bit, 1 32-bit, 2 64-bit), bits 17:15 the segment. */
+            uint32_t info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);
+            unsigned as = (info >> 7) & 7u;
+            out->io.addr_bytes = as == 0 ? 2 : as == 1 ? 4 : as == 2 ? 8 : 0;
+            out->io.seg = (uint8_t)((info >> 15) & 7u);
+        }
         out->io.next_rip = v->st.rip + v->exit_instr_len;
         return 0;
     }

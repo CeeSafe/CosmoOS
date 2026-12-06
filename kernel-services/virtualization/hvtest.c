@@ -645,6 +645,64 @@ bool selftest_hv_guest_leaves(const char **reason)
 #endif
 }
 
+/*
+ * INS/OUTS one element at a time (roadmap C1, VIRT-2; design.md "Exits"):
+ * a real-mode guest's REP OUTSB forward and backward to a kernel device, and
+ * REP INSB from a port no device claims, each element an exit whose value
+ * the owner gives; then a 32-bit paged guest's OUTS from an address only its
+ * paging maps.
+ */
+bool selftest_hv_guest_string(const char **reason)
+{
+#if !defined(ARCH_X86_64)
+    (void)reason;
+    kinfo("selftest: hv-string: an x86 guest; skipping");
+    return true;
+#else
+    if (skip_without_backend(reason))
+        return true;
+    struct vm *vm;
+    struct vcpu *v;
+    CHECK(make_guest("tests/hv/guest_string.bin", &vm, &v) == 0);
+    struct cosmo_vm_exit x;
+    memset(&x, 0, sizeof(x));
+    static const char owner[2] = { 'x', 'y' };
+    for (int i = 0; i < 2; i++) {
+        CHECK(vcpu_run(v, &x) == 0);
+        if (x.kind != COSMO_VM_EXIT_IO)
+            kwarn("selftest: hv-string: element %d: exit kind %u at pc 0x%llx", i, x.kind, (unsigned long long)x.rip);
+        CHECK(x.kind == COSMO_VM_EXIT_IO && x.io.port == 0x80 && !x.io.write && x.io.string && x.io.rep &&
+              x.io.size == 1);
+        x.io.value = (uint32_t)owner[i];
+    }
+    CHECK(vcpu_run(v, &x) == 0);
+    bool console_ok = console_is(vm, "STRbaxy");
+    CHECK(x.kind == COSMO_VM_EXIT_HLT);
+    CHECK(console_ok);
+    drop_guest(vm, v);
+
+    CHECK(make_guest("tests/hv/guest_string_pg.bin", &vm, &v) == 0);
+    struct cosmo_vcpu_regs regs;
+    CHECK(vcpu_get_regs(v, &regs) == 0);
+    regs.cr0 = 0x11;                                    /* PE | ET */
+    regs.cs.selector = 0x8;  regs.cs.attrib = 0xC09B; regs.cs.limit = 0xFFFFFFFF; regs.cs.base = 0;
+    regs.ds.selector = 0x10; regs.ds.attrib = 0xC093; regs.ds.limit = 0xFFFFFFFF; regs.ds.base = 0;
+    regs.es = regs.ss = regs.fs = regs.gs = regs.ds;
+    regs.rsp = 0x8000;
+    CHECK(vcpu_set_regs(v, &regs) == 0);
+    memset(&x, 0, sizeof(x));
+    CHECK(vcpu_run(v, &x) == 0);
+    console_ok = console_is(vm, "PAGE");
+    if (x.kind != COSMO_VM_EXIT_HLT)
+        kwarn("selftest: hv-string: the paged guest ended with exit kind %u at pc 0x%llx", x.kind,
+              (unsigned long long)x.rip);
+    CHECK(x.kind == COSMO_VM_EXIT_HLT);
+    CHECK(console_ok);
+    drop_guest(vm, v);
+    return true;
+#endif
+}
+
 bool selftest_hv_guest_pm(const char **reason)
 {
 #if !defined(ARCH_X86_64)
