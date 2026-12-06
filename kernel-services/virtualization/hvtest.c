@@ -820,8 +820,11 @@ static bool smp_pio_round(unsigned round, bool two_cpus, const char **reason)
         t0 = thread_create_on(smp_pio_runner, &r0, "hv-smp-vcpu0", SCHED_PRIO_DEFAULT, 1u);
         t1 = thread_create_on(smp_pio_runner, &r1, "hv-smp-vcpu1", SCHED_PRIO_DEFAULT, 2u);
     } else {
-        t0 = thread_create(smp_pio_runner, &r0, "hv-smp-vcpu0", SCHED_PRIO_DEFAULT);
-        t1 = thread_create(smp_pio_runner, &r1, "hv-smp-vcpu1", SCHED_PRIO_DEFAULT);
+        /* Both on CPU 0: unpinned, the scheduler is free to run them on
+         * two CPUs at once, which under TCG is the case to avoid (the
+         * matrix's QEMU_SMP=2 and 4 boots did, 2026-12-07). */
+        t0 = thread_create_on(smp_pio_runner, &r0, "hv-smp-vcpu0", SCHED_PRIO_DEFAULT, CPUMASK_OF(0));
+        t1 = thread_create_on(smp_pio_runner, &r1, "hv-smp-vcpu1", SCHED_PRIO_DEFAULT, CPUMASK_OF(0));
     }
     CHECK(t0 != NULL && t1 != NULL);
     thread_join(t0);
