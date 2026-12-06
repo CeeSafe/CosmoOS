@@ -704,16 +704,20 @@ bool selftest_hv_guest_string(const char **reason)
 }
 
 #if defined(ARCH_X86_64)
-/* VIRT-3's device: counts the writes of each vCPU (the byte written is its
- * index) under its own lock, as a device model's state is, and notes whether
- * two accesses were ever inside it at once. */
+/* VIRT-3's device: checks the doublewords each vCPU writes (guest_smp_pio.S)
+ * under its own lock, as a device model's state is, and notes whether two
+ * accesses were ever inside it at once. */
 struct smp_pio_dev {
     struct vm_device dev;
     spinlock_t lock;
     uint32_t writes[2], other;
-    uint32_t last[2];            /* each vCPU's last loop count (0: none yet) */
-    uint32_t repeated[2];        /* the same word twice: a write executed again */
-    uint32_t rose[2];            /* a count above the last: the guest's state disturbed */
+    bool seen[2];
+    uint32_t last_si[2], last_cx[2];
+    uint32_t lost[2];            /* ESI skipped: guest writes that never reached the device */
+    uint32_t repeated[2];        /* ESI repeated: one write delivered twice */
+    uint32_t disturbed[2];       /* CX off while ESI in step: the guest's registers changed under it */
+    uint32_t first_bad[2];       /* the first anomaly's word, and the one before it */
+    uint32_t before_bad[2];
     uint32_t inside, overlapped;
 };
 
@@ -721,18 +725,31 @@ static int smp_pio(struct vm_device *d, uint16_t port, bool write, unsigned size
 {
     struct smp_pio_dev *p = d->priv;
     (void)port;
-    (void)size;
     if (__atomic_add_fetch(&p->inside, 1, __ATOMIC_ACQ_REL) > 1)
         __atomic_store_n(&p->overlapped, 1, __ATOMIC_RELAXED);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    if (write && size == 2) {
-        uint32_t who = (*value >> 15) & 1u, count = *value & 0x7FFFu;
-        p->writes[who]++;
-        if (p->last[who] != 0 && count == p->last[who])
+    if (write && size == 4) {
+        uint32_t w = *value, who = w >> 31, si = (w >> 16) & 0x7FFFu, cx = w & 0xFFFFu;
+        uint32_t esi = p->seen[who] ? p->last_si[who] + 1 : 0, ecx = p->seen[who] ? p->last_cx[who] - 1 : 2000;
+        bool bad = false;
+        if (si > esi) {
+            p->lost[who] += si - esi;
+            bad = true;
+        } else if (si < esi) {
             p->repeated[who]++;
-        else if (p->last[who] != 0 && count > p->last[who])
-            p->rose[who]++;
-        p->last[who] = count;
+            bad = true;
+        } else if (cx != ecx) {
+            p->disturbed[who]++;
+            bad = true;
+        }
+        if (bad && p->first_bad[who] == 0) {
+            p->first_bad[who] = w | 0x40000000u;     /* never 0 once set: bit 30 is otherwise ESI's 15th */
+            p->before_bad[who] = (p->last_si[who] << 16) | p->last_cx[who];
+        }
+        p->writes[who]++;
+        p->seen[who] = true;
+        p->last_si[who] = si;
+        p->last_cx[who] = cx;
     } else if (write) {
         p->other++;
     } else {
@@ -758,22 +775,9 @@ static void smp_pio_runner(void *arg)
     r->kind = x.kind;
     thread_exit(0);
 }
-#endif
 
-/*
- * Two vCPUs of one VM at once (roadmap C1, VIRT-3): each on its own host
- * CPU where there are two, both driving one kernel device model through
- * port I/O. Every write of each lands exactly once, and both halt.
- */
-bool selftest_hv_guest_smp_pio(const char **reason)
+static bool smp_pio_round(unsigned round, bool two_cpus, const char **reason)
 {
-#if !defined(ARCH_X86_64)
-    (void)reason;
-    kinfo("selftest: hv-smp-pio: an x86 guest; skipping");
-    return true;
-#else
-    if (skip_without_backend(reason))
-        return true;
     struct vm *vm;
     struct vcpu *v0, *v1;
     CHECK(make_guest("tests/hv/guest_smp_pio.bin", &vm, &v0) == 0);
@@ -782,7 +786,7 @@ bool selftest_hv_guest_smp_pio(const char **reason)
     spinlock_init(&p.lock, "hv-smp-pio");
     p.dev.name = "smp-pio";
     p.dev.pio_base = 0x90;
-    p.dev.pio_count = 1;
+    p.dev.pio_count = 4;
     p.dev.pio = smp_pio;
     p.dev.priv = &p;
     CHECK(vm_device_register(vm, &p.dev) == 0);
@@ -792,8 +796,6 @@ bool selftest_hv_guest_smp_pio(const char **reason)
     regs.rip = 0x1000;                                  /* the same code as vCPU 0 */
     CHECK(vcpu_set_regs(v1, &regs) == 0);
 
-    cpumask_t online = cpu_online_mask();
-    bool two_cpus = (online & 3u) == 3u;
     struct smp_pio_run r0 = { v0, -1, 0 }, r1 = { v1, -1, 0 };
     struct thread *t0, *t1;
     if (two_cpus) {
@@ -806,15 +808,50 @@ bool selftest_hv_guest_smp_pio(const char **reason)
     CHECK(t0 != NULL && t1 != NULL);
     thread_join(t0);
     thread_join(t1);
-    kinfo("selftest: hv-smp-pio: %u and %u writes (repeated %u/%u, count rose %u/%u), %u other, accesses %s "
-          "(%s host CPUs)", p.writes[0], p.writes[1], p.repeated[0], p.repeated[1], p.rose[0], p.rose[1], p.other,
-          p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one");
+    struct cosmo_vcpu_regs g0, g1;
+    CHECK(vcpu_get_regs(v0, &g0) == 0 && vcpu_get_regs(v1, &g1) == 0);
+    bool clean = r0.rc == 0 && r0.kind == COSMO_VM_EXIT_HLT && r1.rc == 0 && r1.kind == COSMO_VM_EXIT_HLT &&
+                 p.writes[0] == 2000 && p.writes[1] == 2000 && p.other == 0 && g0.rsi == 2000 && g1.rsi == 2000 &&
+                 p.first_bad[0] == 0 && p.first_bad[1] == 0;
+    if (!clean || round == 0)
+        kinfo("selftest: hv-smp-pio: round %u: writes %u/%u, guest iterations %llu/%llu, lost %u/%u, repeated %u/%u, "
+              "registers disturbed %u/%u, %u other, accesses %s (%s host CPUs)",
+              round, p.writes[0], p.writes[1], (unsigned long long)g0.rsi, (unsigned long long)g1.rsi, p.lost[0],
+              p.lost[1], p.repeated[0], p.repeated[1], p.disturbed[0], p.disturbed[1], p.other,
+              p.overlapped ? "overlapped" : "never overlapped", two_cpus ? "two" : "one");
+    for (unsigned k = 0; k < 2; k++)
+        if (p.first_bad[k] != 0)
+            kwarn("selftest: hv-smp-pio: round %u vCPU %u: first anomaly ESI %u CX %u after ESI %u CX %u", round, k,
+                  (p.first_bad[k] >> 16) & 0x3FFFu, p.first_bad[k] & 0xFFFFu, p.before_bad[k] >> 16,
+                  p.before_bad[k] & 0xFFFFu);
     CHECK(r0.rc == 0 && r0.kind == COSMO_VM_EXIT_HLT);
     CHECK(r1.rc == 0 && r1.kind == COSMO_VM_EXIT_HLT);
-    CHECK(p.repeated[0] == 0 && p.repeated[1] == 0 && p.rose[0] == 0 && p.rose[1] == 0);
-    CHECK(p.writes[0] == 2000 && p.writes[1] == 2000 && p.other == 0);
+    CHECK(clean);
     kobject_put(&v1->obj);
     drop_guest(vm, v0);
+    return true;
+}
+#endif
+
+/*
+ * Two vCPUs of one VM at once (roadmap C1, VIRT-3): each on its own host
+ * CPU where there are two, both driving one kernel device model through
+ * port I/O. Every write of each lands exactly once, in order, the guests'
+ * own iteration counts agree, and both halt. Four rounds, each a new VM.
+ */
+bool selftest_hv_guest_smp_pio(const char **reason)
+{
+#if !defined(ARCH_X86_64)
+    (void)reason;
+    kinfo("selftest: hv-smp-pio: an x86 guest; skipping");
+    return true;
+#else
+    if (skip_without_backend(reason))
+        return true;
+    bool two_cpus = (cpu_online_mask() & 3u) == 3u;
+    for (unsigned round = 0; round < 4; round++)
+        if (!smp_pio_round(round, two_cpus, reason))
+            return false;
     return true;
 #endif
 }
