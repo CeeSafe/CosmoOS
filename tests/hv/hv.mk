@@ -7,7 +7,7 @@ HV_TEST_OUT := $(OUT)/tests/hv
 # A guest is written for the architecture that will run it, so the images
 # live in tests/hv/$(ARCH)/ and only that set is built.
 ifeq ($(ARCH),x86_64)
-HV_GUESTS := guest_pio guest_irq guest_cpuid guest_pm guest_shutdown guest_spin guest_fpu guest_dr
+HV_GUESTS := guest_pio guest_irq guest_cpuid guest_pm guest_shutdown guest_spin guest_fpu guest_dr guest_leaves
 else
 HV_GUESTS := guest_wfi guest_hvc guest_mmio guest_sysreg guest_idreg guest_spi guest_spin guest_irq guest_irq_exit guest_irq_hb guest_timer guest_ctimer guest_gicd guest_gicc guest_gic guest_sgi guest_mmio_widths guest_uart guest_uart_rx guest_uart_wfi guest_uart_poll guest_ptimer guest_timer_wfi guest_offspin guest_psci_race
 endif
