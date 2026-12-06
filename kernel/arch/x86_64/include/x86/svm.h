@@ -70,6 +70,7 @@
 #define SVM_INTERCEPT_SMI       (1u << 2)
 #define SVM_INTERCEPT_INIT      (1u << 3)
 #define SVM_INTERCEPT_VINTR     (1u << 4)
+#define SVM_INTERCEPT_RDPMC     (1u << 15)
 #define SVM_INTERCEPT_CPUID     (1u << 18)
 #define SVM_INTERCEPT_INVD      (1u << 22)
 #define SVM_INTERCEPT_HLT       (1u << 24)
@@ -99,6 +100,7 @@
 #define SVM_EXIT_SMI         0x62u
 #define SVM_EXIT_INIT        0x63u
 #define SVM_EXIT_VINTR       0x64u
+#define SVM_EXIT_RDPMC       0x6Fu
 #define SVM_EXIT_CPUID       0x72u
 #define SVM_EXIT_INVD        0x76u
 #define SVM_EXIT_HLT         0x78u

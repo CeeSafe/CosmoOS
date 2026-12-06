@@ -584,6 +584,37 @@ bool selftest_hv_guest_cpuid(const char **reason)
 #endif
 }
 
+/*
+ * The instructions a guest kernel uses that only VMX traps (roadmap C1,
+ * VIRT-2): MOV to and from the debug registers round-trips, RDPMC is #GP(0)
+ * on both backends (no PMU is offered), WBINVD is a no-op, and RDTSCP runs
+ * (CPUID tells the guest it has it).
+ */
+bool selftest_hv_guest_dr(const char **reason)
+{
+#if !defined(ARCH_X86_64)
+    (void)reason;
+    kinfo("selftest: hv-dr: an x86 guest; skipping");
+    return true;
+#else
+    if (skip_without_backend(reason))
+        return true;
+    struct vm *vm;
+    struct vcpu *v;
+    CHECK(make_guest("tests/hv/guest_dr.bin", &vm, &v) == 0);
+    struct cosmo_vm_exit x;
+    memset(&x, 0, sizeof(x));
+    CHECK(vcpu_run(v, &x) == 0);
+    bool console_ok = console_is(vm, "11GWT");   /* says what the guest printed when it differs */
+    if (x.kind != COSMO_VM_EXIT_HLT)
+        kwarn("selftest: hv-dr: the run ended with exit kind %u at pc 0x%llx", x.kind, (unsigned long long)x.rip);
+    CHECK(x.kind == COSMO_VM_EXIT_HLT);
+    CHECK(console_ok);
+    drop_guest(vm, v);
+    return true;
+#endif
+}
+
 bool selftest_hv_guest_pm(const char **reason)
 {
 #if !defined(ARCH_X86_64)

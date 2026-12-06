@@ -151,6 +151,9 @@ struct arch_hv_vcpu {
      * shadow ends, written at the next entry (load_guest_state, IRQs off, on
      * the CPU that holds the VMCS). */
     bool clear_shadow;
+    /* The guest's DR0-DR3 (MOV-DR exits; DR6 and DR7 are in st): kept, read
+     * back and reset, not loaded into the hardware. */
+    uint64_t dr[4];
     paddr_t vmcs_pa;
     void *vmcs;
     struct vmx_gprs gprs;
@@ -361,6 +364,11 @@ static int vmx_be_probe(struct hv_caps *out)
 
     uint64_t cpu2_cap = rdmsr(MSR_IA32_VMX_PROCBASED_CTLS2);
     uint32_t cpu2_want = CPU2_ENABLE_EPT | CPU2_UNRESTRICTED | CPU2_WBINVD_EXITING | CPU2_DESC_TABLE_EXITING;
+    /* RDTSCP for a guest that CPUID tells it has (leaf 0x80000001 passes
+     * the host's bit through); without it RDTSCP is #UD, as SVM never is.
+     * Optional: a CPU without it keeps the #UD. */
+    if (vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_RDTSCP))
+        cpu2_want |= CPU2_ENABLE_RDTSCP;
     uint64_t ept_cap = rdmsr(MSR_IA32_VMX_EPT_VPID_CAP);
     if (!vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_EPT) || !(ept_cap & VMX_EPT_PAGE_WALK_4) ||
         !(ept_cap & VMX_EPT_MEMTYPE_WB)) {
@@ -967,6 +975,51 @@ static void inject_pending(struct arch_hv_vcpu *v)
     v->irq_taken = true;
 }
 
+/* A guest GPR by its encoding (the SDM's order: rax rcx rdx rbx rsp rbp rsi
+ * rdi r8..r15); rsp lives in the saved state. */
+static uint64_t *gpr_by_number(struct arch_hv_vcpu *v, unsigned n)
+{
+    struct vmx_gprs *g = &v->gprs;
+    switch (n) {
+    case 0: return &g->rax;   case 1: return &g->rcx;   case 2: return &g->rdx;   case 3: return &g->rbx;
+    case 4: return &v->st.rsp; case 5: return &g->rbp;  case 6: return &g->rsi;   case 7: return &g->rdi;
+    case 8: return &g->r8;    case 9: return &g->r9;    case 10: return &g->r10;  case 11: return &g->r11;
+    case 12: return &g->r12;  case 13: return &g->r13;  case 14: return &g->r14;  default: return &g->r15;
+    }
+}
+
+/* MOV to or from DR0-DR7 (exit qualification: bits 2:0 the DR, bit 4 from
+ * the DR, bits 11:8 the GPR). DR4/DR5 are DR6/DR7 while CR4.DE is clear,
+ * else #UD. Values written read back; DR6 and DR7 keep their fixed bits. */
+static void mov_dr(struct arch_hv_vcpu *v)
+{
+    unsigned dr = (unsigned)(v->exit_qual & 7u);
+    bool from = (v->exit_qual & (1u << 4)) != 0;
+    uint64_t *reg = gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u));
+    bool long_mode = (v->st.efer & EFER_LMA) != 0 && (v->st.cs.attrib & COSMO_SEG_L) != 0;
+    if (dr == 4 || dr == 5) {
+        if (v->st.cr4 & (1ull << 3)) {           /* CR4.DE */
+            vmx_be_vcpu_inject_exception(v, 6, false, 0);
+            return;
+        }
+        dr += 2;
+    }
+    if (from) {
+        uint64_t value = dr < 4 ? v->dr[dr] : dr == 6 ? v->st.dr6 : v->st.dr7;
+        *reg = long_mode ? value : (value & 0xFFFFFFFFull);
+    } else {
+        uint64_t value = long_mode ? *reg : (*reg & 0xFFFFFFFFull);
+        if (dr < 4) {
+            v->dr[dr] = value;
+        } else if (dr == 6) {
+            v->st.dr6 = (value & 0xF00Full) | 0xFFFF0FF0ull;
+        } else {
+            v->st.dr7 = (value & 0xFFFFFFFFull & ~0xD800ull) | 0x400ull;
+        }
+    }
+    skip_instruction(v, v->exit_instr_len);
+}
+
 static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
     uint32_t reason = v->exit_reason & VMX_EXIT_REASON_MASK;
@@ -993,6 +1046,15 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         return 0;
     case VMX_EXIT_CPUID:
         out->kind = HV_EXIT_CPUID;
+        return 0;
+    case VMX_EXIT_RDPMC:
+        /* No PMU is offered to a guest: #GP(0), as on SVM. */
+        vmx_be_vcpu_inject_exception(v, 13, true, 0);
+        out->kind = HV_EXIT_INTR;
+        return 0;
+    case VMX_EXIT_DR_ACCESS:
+        mov_dr(v);
+        out->kind = HV_EXIT_INTR;
         return 0;
     case VMX_EXIT_INVD:
     case VMX_EXIT_WBINVD:
