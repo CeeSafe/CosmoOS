@@ -178,6 +178,11 @@ static uint32_t g_revision;
 static bool g_true_ctls;
 static uint32_t g_pin_ctls, g_cpu_ctls, g_cpu_ctls2, g_exit_ctls, g_entry_ctls;
 static uint64_t g_cr0_fixed0, g_cr0_fixed1, g_cr4_fixed0, g_cr4_fixed1;
+/* The CR0 bits a guest must have set: FIXED0, less PE and PG with unrestricted
+ * guest (SDM 26.3.1.1), which exists to let a guest run with them clear. A
+ * CPU (or a nested hypervisor: Hyper-V) whose FIXED0 has PG set would
+ * otherwise force paging on a paging-off guest. */
+static uint64_t g_guest_cr0_fixed0;
 static uint32_t g_vpid_used = 1;   /* bit i: VPID i taken; 0 is the host's */
 static bool g_invept_single;       /* the CPU has single-context INVEPT */
 static spinlock_t g_vpid_lock = SPINLOCK_INIT("vmx-vpid");
@@ -334,8 +339,14 @@ static int vmx_be_probe(struct hv_caps *out)
     uint32_t cpu_want = CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_USE_MSR_BITMAPS | CPU_SECONDARY_CTLS |
                         CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING |
                         CPU_INVLPG_EXITING;
+    /* No EXIT_CTL_ACK_INTR: an external interrupt that ends the guest's run
+     * stays pending in the LAPIC and is taken by the host's own handler when
+     * the run loop re-enables interrupts, as on SVM. Acknowledged on exit, its
+     * vector would be consumed with nothing to dispatch it or send its EOI,
+     * and the host's tick would stop for good after the first (C1, the first
+     * execution under Hyper-V: hv-guest-spin never ended). */
     uint32_t exit_want = EXIT_CTL_HOST_ADDR_SPACE | EXIT_CTL_SAVE_EFER | EXIT_CTL_LOAD_EFER | EXIT_CTL_SAVE_PAT |
-                         EXIT_CTL_LOAD_PAT | EXIT_CTL_ACK_INTR;
+                         EXIT_CTL_LOAD_PAT;
     uint32_t entry_want = ENTRY_CTL_LOAD_EFER | ENTRY_CTL_LOAD_PAT;
     if (!vmx_ctls_ok(pin_cap, pin_want) || !vmx_ctls_ok(cpu_cap, cpu_want) || !vmx_ctls_ok(exit_cap, exit_want) ||
         !vmx_ctls_ok(entry_cap, entry_want)) {
@@ -378,6 +389,9 @@ static int vmx_be_probe(struct hv_caps *out)
     g_cr0_fixed1 = rdmsr(MSR_IA32_VMX_CR0_FIXED1);
     g_cr4_fixed0 = rdmsr(MSR_IA32_VMX_CR4_FIXED0);
     g_cr4_fixed1 = rdmsr(MSR_IA32_VMX_CR4_FIXED1);
+    g_guest_cr0_fixed0 = g_cr0_fixed0;
+    if (g_cpu_ctls2 & CPU2_UNRESTRICTED)
+        g_guest_cr0_fixed0 &= ~(uint64_t)(CR0_PE | CR0_PG);
 
     g_msr_bitmap_pa = alloc_page_filled(0xFF);   /* every MSR exits, as SVM's MSRPM */
     if (g_msr_bitmap_pa == 0)
@@ -863,7 +877,7 @@ static void load_guest_state(struct arch_hv_vcpu *v)
     vmwrite(VMCS_GUEST_IDTR_LIMIT, s->idtr.limit);
     /* CR0 and CR4 must satisfy the fixed-bit MSRs; the guest sees what
      * it wrote through the read shadows. */
-    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_cr0_fixed0) & g_cr0_fixed1);
+    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_guest_cr0_fixed0) & g_cr0_fixed1);
     vmwrite(VMCS_CR0_READ_SHADOW, s->cr0);
     vmwrite(VMCS_GUEST_CR3, s->cr3);
     vmwrite(VMCS_GUEST_CR4, (s->cr4 | g_cr4_fixed0) & g_cr4_fixed1);
