@@ -7,8 +7,9 @@
  *   mov to/from DR7  -> '1' when 0x401 reads back as 0x401 (bit 10 is fixed), else '0'
  *   rdpmc            -> 'G' from the #GP handler: no PMU is offered to a guest
  *   wbinvd           -> 'W' after it: a no-op for the guest
- *   rdtscp           -> 'T' after it, or 'U' from the #UD handler if the backend
- *                       does not let a guest have it (it is told it has it)
+ *   rdtscp           -> run only when CPUID 0x80000001 EDX[27] says the guest has it
+ *                       (QEMU's qemu64 has not); 'T' after it, or 'U' from the #UD
+ *                       handler if the backend withholds what CPUID offers
  *   hlt
  *
  * The #UD and #GP handlers print, then step over the faulting instruction
@@ -55,8 +56,12 @@ _start:
     movb $'W', %al
     outb %al, $0xE9
 
+    movl $0x80000001, %eax
+    cpuid
+    btl $27, %edx              /* RDTSCP offered? */
+    jnc 2f
     rdtscp                     /* #UD (handler prints 'U') where it is withheld */
-    movb $'T', %al
+2:  movb $'T', %al
     outb %al, $0xE9
     hlt
 1:  hlt
