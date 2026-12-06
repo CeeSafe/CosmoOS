@@ -287,6 +287,7 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     struct vmcb_control *c = &b->control;
     c->intercept_misc1 = SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_SMI | SVM_INTERCEPT_INIT |
                          SVM_INTERCEPT_CPUID | SVM_INTERCEPT_INVD | SVM_INTERCEPT_HLT | SVM_INTERCEPT_INVLPGA |
+                         SVM_INTERCEPT_RDPMC |
                          SVM_INTERCEPT_IOIO | SVM_INTERCEPT_MSR | SVM_INTERCEPT_SHUTDOWN;
     c->intercept_misc2 = SVM_INTERCEPT_VMRUN | SVM_INTERCEPT_VMMCALL | SVM_INTERCEPT_VMLOAD | SVM_INTERCEPT_VMSAVE |
                          SVM_INTERCEPT_STGI | SVM_INTERCEPT_CLGI | SVM_INTERCEPT_SKINIT | SVM_INTERCEPT_MONITOR |
@@ -707,6 +708,12 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         return 0;
     case SVM_EXIT_CPUID:
         out->kind = HV_EXIT_CPUID;
+        return 0;
+    case SVM_EXIT_RDPMC:
+        /* No PMU is offered to a guest (no CPUID leaf 0xA): #GP(0), as on
+         * VMX, rather than the host's own counters. */
+        svm_be_vcpu_inject_exception(v, 13, true, 0);
+        out->kind = HV_EXIT_INTR;
         return 0;
     case SVM_EXIT_INVD:
         svm_be_vcpu_advance_rip(v, 2);                 /* treated as a no-op (caches are coherent for the guest) */
