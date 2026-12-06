@@ -799,6 +799,11 @@ static int vmx_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 
 static void vmx_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)
 {
+    /* A real-mode guest's exceptions push no error code, and an entry that
+     * delivers one with CR0.PE clear fails (SDM 26.2.1.3): an injected #GP
+     * there ended the run as an entry failure (C1, hv-guest-dr). */
+    if ((v->st.cr0 & CR0_PE) == 0)
+        has_error = false;
     v->pending_event = VMX_ENTRY_INTR_VALID | VMX_ENTRY_INTR_TYPE_HW | vector |
                        (has_error ? VMX_ENTRY_INTR_ERR_VALID : 0);
     v->pending_error = error;
