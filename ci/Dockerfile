@@ -29,8 +29,8 @@ RUN apt-get update \
 # (build/cee.mk). Its Linux x64 release archive (github.com/CeeSafe/CeeSafe), checked against the release's SHA256SUMS;
 # one native executable built from C, needing glibc 2.35 or newer, which the image has. A bump changes this file, so
 # the image is rebuilt.
-ARG CEESAFEC_VERSION=0.95.65
-ARG CEESAFEC_SHA256=509bab30a2950393c71ba396aafdeb8185b32b1a71f1036d335c7d1638bc4fc0
+ARG CEESAFEC_VERSION=0.95.67
+ARG CEESAFEC_SHA256=662a62ba20c684b8fc9338d354c95e2ca7c05bf18340b6fc5471aac488db5823
 # fetch-ceesafec.py downloads it through the GitHub API, then the download URL, retrying, and checks the SHA-256; the
 # API token is a build secret (scripts/ci-image.sh), in no layer.
 COPY fetch-ceesafec.py /tmp/fetch-ceesafec.py

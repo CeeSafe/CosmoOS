@@ -4028,6 +4028,15 @@ See the [history index](README.md).
     `display_pick` ported (the loader's first CeeSafe, with its panic hook
     in `FLOOR`). ceesafec pinned at 0.95.65.
   - Report: `docs/audit/2026-12-07-c1-vmx-report.md`.
+- **ceesafec pinned at 0.95.67 (2026-12-07).**
+  - From 0.95.65, at the owner's request for the latest release; 0.95.67
+    adds CeeSafe's `--target uefi` and imports of C-reserved names, both
+    raised by the kernel's CeeSafe port. No `.cee` source changed; the
+    kernel's generated C differs from 0.95.65's only in comments and in
+    hosted-only runtime code under `!CEE_FREESTANDING`.
+  - Backlog: BUILD-12 (Homebrew clang 23's new warning) and BUILD-13 (no
+    analysis baseline for the Mac's current Apple clang).
+  - Report: `docs/audit/2026-12-07-ceesafec-0.95.67-report.md`.
 - **CeeSafe port, first batch: cred, extable, modsig and ksym (2026-12-07).**
   - The owner's porting unit, its "pure-logic batch": four kernel C files
     (307 lines) become `cred.cee`, `extable.cee`, `modsig.cee` and
