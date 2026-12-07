@@ -112,7 +112,7 @@ lower. Not exported but
 enforced: 16 memory regions per VM, a 4 GiB guest-physical window, a 4 KiB
 console ring.
 
-## UAPI: system calls (native personality, numbers 43–49; `SYS_COUNT` 50)
+## UAPI: system calls (native personality, numbers 43–49, 88, 113–117)
 
 | nr | name | arguments | result | errors |
 |---|---|---|---|---|
@@ -124,6 +124,17 @@ console ring.
 | 48 | `vcpu_run` | `int vcpu, struct cosmo_vm_exit *exit` | 0, `*exit` filled | `EFAULT`, `EBADF` (WRITE), `ENOTSUP`, `EIO` (the vCPU is dead), `EINTR` (the calling process is being killed), `ENOMEM` (per-CPU backend state) |
 | 49 | `vcpu_irq` | `int vcpu, unsigned vector` | 0 | `EBADF` (WRITE), `EINVAL` (vector < 32 or > 255) |
 | 88 | `vcpu_stop` | `int vcpu` | 0 | `EBADF` (the handle, or no RUN right) |
+| 113 | `vm_mem_file` | `int vm, uint64_t gpa, int fd, uint64_t off, uint64_t len` | 0: guest memory whose pages are the file's page-cache pages from `off` (VM0) | `EBADF`, `EPERM` (no VM_MAP), `EINVAL` (not a regular file read and written on a mount whose cache is its store, `off` unaligned, the ranges of `vm_mem`), `ETXTBSY` (cannot hold the file), `ENOMEM`, `EFBIG`-as-`ENOMEM` (past the file's size) |
+| 114 | `vm_msi` | `int vm, uint64_t address, uint64_t data` | 0: the vector pending on the vCPU the address names, which is nudged out of a guest (VM0) | `EBADF`, `EPERM` (no VM_IRQ), `EINVAL` (not 0xFEExxxxx, a delivery mode other than fixed or lowest priority, vector < 32), `ENOENT` (no such vCPU), `ENOTSUP` (AArch64: no GIC ITS) |
+| 115 | `vm_ioevent` | `int vm, unsigned kind, uint64_t addr, uint64_t len, int efd` | 0: a guest write to the ports (`kind` 0) or guest-physical range (1) adds 1 to `efd`, with no exit; a read is 0 (VM0) | `EBADF`, `EPERM` (no VM_MAP), `EINVAL`, `EBUSY` (the VM has run), `EEXIST` (overlaps a device), `ENOMEM` |
+| 116 | `vm_irqfd` | `int vm, int efd, unsigned vcpu, unsigned vector` | 0: each signal of `efd` makes `vector` pending on the vCPU and nudges it (VM0) | `EBADF`, `EPERM` (no VM_IRQ), `EINVAL` (not a pollable object, vector outside 32..255), `ENOENT` (no such vCPU), `ENOMEM` |
+| 117 | `eventfd` | `unsigned initval` | a handle to a new eventfd (READ, WRITE, the owner's rights): counting, blocking | `ENOMEM`, `EMFILE` |
+
+A file given to `vm_mem_file` cannot be truncated (`ETXTBSY`) while a VM's
+region holds it: the guest holds its pages, and a truncate would leave the
+guest and the file's mappings on different memory. Size it by writing it
+(the native personality has no `ftruncate`). ioevents and irqfds live as
+long as the VM; an irqfd also ends when its vCPU does.
 
 `vcpu_stop` makes a *running* vCPU leave its run, which is the one thing an
 owner with a thread per vCPU cannot do for itself: a thread inside
