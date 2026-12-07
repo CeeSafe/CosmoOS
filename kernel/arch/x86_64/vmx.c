@@ -147,13 +147,6 @@ struct arch_hv_vm {
 
 struct arch_hv_vcpu {
     struct arch_hv_vm *vm;
-    /* An instruction was skipped since the last entry: the guest's interrupt
-     * shadow ends, written at the next entry (load_guest_state, IRQs off, on
-     * the CPU that holds the VMCS). */
-    bool clear_shadow;
-    /* The guest's DR0-DR3 (MOV-DR exits; DR6 and DR7 are in st): kept, read
-     * back and reset, not loaded into the hardware. */
-    uint64_t dr[4];
     paddr_t vmcs_pa;
     void *vmcs;
     struct vmx_gprs gprs;
@@ -185,12 +178,6 @@ static uint32_t g_revision;
 static bool g_true_ctls;
 static uint32_t g_pin_ctls, g_cpu_ctls, g_cpu_ctls2, g_exit_ctls, g_entry_ctls;
 static uint64_t g_cr0_fixed0, g_cr0_fixed1, g_cr4_fixed0, g_cr4_fixed1;
-/* The CR0 bits a guest must have set: FIXED0, less PE and PG with unrestricted
- * guest (SDM 26.3.1.1), which exists to let a guest run with them clear. A
- * CPU (or a nested hypervisor: Hyper-V) whose FIXED0 has PG set would
- * otherwise force paging on a paging-off guest. */
-static uint64_t g_guest_cr0_fixed0;
-static bool g_ins_outs_info;   /* VMX_BASIC[54]: INS/OUTS exits report their address size and segment */
 static uint32_t g_vpid_used = 1;   /* bit i: VPID i taken; 0 is the host's */
 static bool g_invept_single;       /* the CPU has single-context INVEPT */
 static spinlock_t g_vpid_lock = SPINLOCK_INIT("vmx-vpid");
@@ -328,7 +315,6 @@ static int vmx_be_probe(struct hv_caps *out)
     }
 
     uint64_t basic = rdmsr(MSR_IA32_VMX_BASIC);
-    g_ins_outs_info = (basic & (1ull << 54)) != 0;   /* the instruction information of INS/OUTS */
     g_revision = VMX_BASIC_REVISION(basic);
     g_true_ctls = (basic & VMX_BASIC_TRUE_CTLS) != 0;
     if (VMX_BASIC_SIZE(basic) > PAGE_SIZE || VMX_BASIC_MEMTYPE(basic) != 6) {
@@ -348,14 +334,8 @@ static int vmx_be_probe(struct hv_caps *out)
     uint32_t cpu_want = CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_USE_MSR_BITMAPS | CPU_SECONDARY_CTLS |
                         CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING |
                         CPU_INVLPG_EXITING;
-    /* No EXIT_CTL_ACK_INTR: an external interrupt that ends the guest's run
-     * stays pending in the LAPIC and is taken by the host's own handler when
-     * the run loop re-enables interrupts, as on SVM. Acknowledged on exit, its
-     * vector would be consumed with nothing to dispatch it or send its EOI,
-     * and the host's tick would stop for good after the first (C1, the first
-     * execution under Hyper-V: hv-guest-spin never ended). */
     uint32_t exit_want = EXIT_CTL_HOST_ADDR_SPACE | EXIT_CTL_SAVE_EFER | EXIT_CTL_LOAD_EFER | EXIT_CTL_SAVE_PAT |
-                         EXIT_CTL_LOAD_PAT;
+                         EXIT_CTL_LOAD_PAT | EXIT_CTL_ACK_INTR;
     uint32_t entry_want = ENTRY_CTL_LOAD_EFER | ENTRY_CTL_LOAD_PAT;
     if (!vmx_ctls_ok(pin_cap, pin_want) || !vmx_ctls_ok(cpu_cap, cpu_want) || !vmx_ctls_ok(exit_cap, exit_want) ||
         !vmx_ctls_ok(entry_cap, entry_want)) {
@@ -366,11 +346,6 @@ static int vmx_be_probe(struct hv_caps *out)
 
     uint64_t cpu2_cap = rdmsr(MSR_IA32_VMX_PROCBASED_CTLS2);
     uint32_t cpu2_want = CPU2_ENABLE_EPT | CPU2_UNRESTRICTED | CPU2_WBINVD_EXITING | CPU2_DESC_TABLE_EXITING;
-    /* RDTSCP for a guest that CPUID tells it has (leaf 0x80000001 passes
-     * the host's bit through); without it RDTSCP is #UD, as SVM never is.
-     * Optional: a CPU without it keeps the #UD. */
-    if (vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_RDTSCP))
-        cpu2_want |= CPU2_ENABLE_RDTSCP;
     uint64_t ept_cap = rdmsr(MSR_IA32_VMX_EPT_VPID_CAP);
     if (!vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_EPT) || !(ept_cap & VMX_EPT_PAGE_WALK_4) ||
         !(ept_cap & VMX_EPT_MEMTYPE_WB)) {
@@ -403,9 +378,6 @@ static int vmx_be_probe(struct hv_caps *out)
     g_cr0_fixed1 = rdmsr(MSR_IA32_VMX_CR0_FIXED1);
     g_cr4_fixed0 = rdmsr(MSR_IA32_VMX_CR4_FIXED0);
     g_cr4_fixed1 = rdmsr(MSR_IA32_VMX_CR4_FIXED1);
-    g_guest_cr0_fixed0 = g_cr0_fixed0;
-    if (g_cpu_ctls2 & CPU2_UNRESTRICTED)
-        g_guest_cr0_fixed0 &= ~(uint64_t)(CR0_PE | CR0_PG);
 
     g_msr_bitmap_pa = alloc_page_filled(0xFF);   /* every MSR exits, as SVM's MSRPM */
     if (g_msr_bitmap_pa == 0)
@@ -759,12 +731,9 @@ static void vmx_be_vcpu_write_rax(struct arch_hv_vcpu *v, uint64_t value, unsign
  * SVM: the shadow is a VMCS field written at the next entry. */
 static void skip_instruction(struct arch_hv_vcpu *v, unsigned len)
 {
-    /* No VMCS write here: the caller may be preemptible (the generic run
-     * loop's advance_rip), so "is the VMCS loaded on this CPU" could change
-     * between the question and the write (C1, the first SMP run: percpu's
-     * check stopped it). */
     v->st.rip += len;
-    v->clear_shadow = true;
+    if (v->loaded_cpu == (int)this_cpu()->cpu_id)
+        vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
 }
 
 static void vmx_be_vcpu_advance_rip(struct arch_hv_vcpu *v, unsigned bytes)
@@ -801,11 +770,6 @@ static int vmx_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 
 static void vmx_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)
 {
-    /* A real-mode guest's exceptions push no error code, and an entry that
-     * delivers one with CR0.PE clear fails (SDM 26.2.1.3): an injected #GP
-     * there ended the run as an entry failure (C1, hv-guest-dr). */
-    if ((v->st.cr0 & CR0_PE) == 0)
-        has_error = false;
     v->pending_event = VMX_ENTRY_INTR_VALID | VMX_ENTRY_INTR_TYPE_HW | vector |
                        (has_error ? VMX_ENTRY_INTR_ERR_VALID : 0);
     v->pending_error = error;
@@ -876,13 +840,8 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, 0);
     vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, 0);
     /* The guest owns every CR0/CR4 bit except the ones that would make
-     * it a hypervisor or break the host's view of it. CR0: the bits the
-     * guest may not change (its fixed-1 set, which holds PE and PG only
-     * without unrestricted guest, and the fixed-0 ones); a write that keeps
-     * them as the read shadow has them does not exit. With PE|PG always
-     * masked, every mode switch exited as a CR access, which nothing
-     * emulates: a guest turning paging on ended its run (C1, hv-guest-string). */
-    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1) & 0xFFFFFFFFull);
+     * it a hypervisor or break the host's view of it. */
+    vmwrite(VMCS_CR0_MASK, CR0_PG | CR0_PE);
     vmwrite(VMCS_CR4_MASK, CR4_VMXE);
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
@@ -890,10 +849,6 @@ static void write_controls(struct arch_hv_vcpu *v)
 static void load_guest_state(struct arch_hv_vcpu *v)
 {
     const struct vmx_state *s = &v->st;
-    if (v->clear_shadow) {
-        vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
-        v->clear_shadow = false;
-    }
     write_seg(VMCS_GUEST_CS_SEL, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR, &s->cs);
     write_seg(VMCS_GUEST_DS_SEL, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR, &s->ds);
     write_seg(VMCS_GUEST_ES_SEL, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR, &s->es);
@@ -908,7 +863,7 @@ static void load_guest_state(struct arch_hv_vcpu *v)
     vmwrite(VMCS_GUEST_IDTR_LIMIT, s->idtr.limit);
     /* CR0 and CR4 must satisfy the fixed-bit MSRs; the guest sees what
      * it wrote through the read shadows. */
-    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_guest_cr0_fixed0) & g_cr0_fixed1);
+    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_cr0_fixed0) & g_cr0_fixed1);
     vmwrite(VMCS_CR0_READ_SHADOW, s->cr0);
     vmwrite(VMCS_GUEST_CR3, s->cr3);
     vmwrite(VMCS_GUEST_CR4, (s->cr4 | g_cr4_fixed0) & g_cr4_fixed1);
@@ -987,51 +942,6 @@ static void inject_pending(struct arch_hv_vcpu *v)
     v->irq_taken = true;
 }
 
-/* A guest GPR by its encoding (the SDM's order: rax rcx rdx rbx rsp rbp rsi
- * rdi r8..r15); rsp lives in the saved state. */
-static uint64_t *gpr_by_number(struct arch_hv_vcpu *v, unsigned n)
-{
-    struct vmx_gprs *g = &v->gprs;
-    switch (n) {
-    case 0: return &g->rax;   case 1: return &g->rcx;   case 2: return &g->rdx;   case 3: return &g->rbx;
-    case 4: return &v->st.rsp; case 5: return &g->rbp;  case 6: return &g->rsi;   case 7: return &g->rdi;
-    case 8: return &g->r8;    case 9: return &g->r9;    case 10: return &g->r10;  case 11: return &g->r11;
-    case 12: return &g->r12;  case 13: return &g->r13;  case 14: return &g->r14;  default: return &g->r15;
-    }
-}
-
-/* MOV to or from DR0-DR7 (exit qualification: bits 2:0 the DR, bit 4 from
- * the DR, bits 11:8 the GPR). DR4/DR5 are DR6/DR7 while CR4.DE is clear,
- * else #UD. Values written read back; DR6 and DR7 keep their fixed bits. */
-static void mov_dr(struct arch_hv_vcpu *v)
-{
-    unsigned dr = (unsigned)(v->exit_qual & 7u);
-    bool from = (v->exit_qual & (1u << 4)) != 0;
-    uint64_t *reg = gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u));
-    bool long_mode = (v->st.efer & EFER_LMA) != 0 && (v->st.cs.attrib & COSMO_SEG_L) != 0;
-    if (dr == 4 || dr == 5) {
-        if (v->st.cr4 & (1ull << 3)) {           /* CR4.DE */
-            vmx_be_vcpu_inject_exception(v, 6, false, 0);
-            return;
-        }
-        dr += 2;
-    }
-    if (from) {
-        uint64_t value = dr < 4 ? v->dr[dr] : dr == 6 ? v->st.dr6 : v->st.dr7;
-        *reg = long_mode ? value : (value & 0xFFFFFFFFull);
-    } else {
-        uint64_t value = long_mode ? *reg : (*reg & 0xFFFFFFFFull);
-        if (dr < 4) {
-            v->dr[dr] = value;
-        } else if (dr == 6) {
-            v->st.dr6 = (value & 0xF00Full) | 0xFFFF0FF0ull;
-        } else {
-            v->st.dr7 = (value & 0xFFFFFFFFull & ~0xD800ull) | 0x400ull;
-        }
-    }
-    skip_instruction(v, v->exit_instr_len);
-}
-
 static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
     uint32_t reason = v->exit_reason & VMX_EXIT_REASON_MASK;
@@ -1059,15 +969,6 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
     case VMX_EXIT_CPUID:
         out->kind = HV_EXIT_CPUID;
         return 0;
-    case VMX_EXIT_RDPMC:
-        /* No PMU is offered to a guest: #GP(0), as on SVM. */
-        vmx_be_vcpu_inject_exception(v, 13, true, 0);
-        out->kind = HV_EXIT_INTR;
-        return 0;
-    case VMX_EXIT_DR_ACCESS:
-        mov_dr(v);
-        out->kind = HV_EXIT_INTR;
-        return 0;
     case VMX_EXIT_INVD:
     case VMX_EXIT_WBINVD:
         skip_instruction(v, v->exit_instr_len);   /* a no-op: the guest's caches are coherent */
@@ -1081,16 +982,6 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->io.write = !io.in;
         out->io.string = io.string;
         out->io.rep = io.rep;
-        out->io.addr_bytes = 0;
-        out->io.seg = 0xFF;
-        if (io.string && g_ins_outs_info) {
-            /* VM-exit instruction information: bits 9:7 the address size
-             * (0 16-bit, 1 32-bit, 2 64-bit), bits 17:15 the segment. */
-            uint32_t info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);
-            unsigned as = (info >> 7) & 7u;
-            out->io.addr_bytes = as == 0 ? 2 : as == 1 ? 4 : as == 2 ? 8 : 0;
-            out->io.seg = (uint8_t)((info >> 15) & 7u);
-        }
         out->io.next_rip = v->st.rip + v->exit_instr_len;
         return 0;
     }

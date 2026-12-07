@@ -6012,20 +6012,3 @@ CPU) and the Parallels VM ran (87 %); the load average read 11.75 / 65.28 / 77.7
 Run again alone at 21:23 with the one-minute load at 6.96, on the same tree: PASS in 209.3 s, `process-user` 6770 ms.
 The load, as in the entries of 2026-10-25, 2026-11-11 and 2026-11-12; the change does not reach `process-user`'s
 path (the GPT parser, the partition scan and init's root mount). Nothing was changed.
-
-
-## Nested SVM under QEMU's multi-threaded TCG: a VMRUN enters the guest with the host's state, x86-64, 2026-12-07
-
-Roadmap C1's VIRT-3 test (`hv-guest-smp-pio`: two vCPUs of one VM on host CPUs 0 and 1, each writing 2000 port
-words) failed in 6 of 8 x86-64 boots under QEMU 11.1.3 (TCG, `qemu64,+svm,+npt`). vCPU 0 either started its guest over
-(its own iteration count back to 0 after 291 or 1330 writes, with the loop count back to 2000) or ended in an NPF at
-RIP `0xffffffff80234255`, the instruction after `vmrun` in `svm_run.S`. Debug logging on the run path showed the
-second case's exit came from one VMRUN entered at guest RIP `0x1032` with the guest's state, exiting with the host's
-CS 8, CR0 `0x80010033`, the kernel's CR3 and that RIP: what VMRUN would load if it saved the host state into the page
-it then loaded the guest from. Just before that VMRUN the kernel checked that `MSR_VM_HSAVE_PA` held the CPU's own
-host-save page and that the VMCB was no CPU's host-save or host-VMCB page; neither check ever fired. With
-`-accel tcg,thread=single` the test passed in 4 of 4 boots (16 rounds) with no host-state exit; those boots failed
-only `sched-migrate-stress`, which needs parallel CPUs (and once `lockup-hard`). Under Hyper-V's nested VMX on an Intel
-laptop the same test, on two host CPUs, has passed every run. A defect in QEMU's parallel nested-SVM emulation, not
-in this tree, as far as these checks reach; no AMD host was available to settle it. The test now runs its two vCPUs
-on one host CPU under TCG (CPUID 0x40000000 "TCGTCGTCGTCG", `under_tcg` in `hvtest.c`) and on two elsewhere; VIRT-11.

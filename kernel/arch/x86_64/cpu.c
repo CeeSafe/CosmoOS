@@ -138,23 +138,12 @@ void x86_cpu_enable_features(void)
     if (g_cpu.has_umip)
         cr4 |= CR4_UMIP;
     /*
-     * PCID, when INVPCID is there too (the shootdown names a PCID that is
-     * not current; mmu.c). The boot CPU decides, before vmm_init asks
-     * arch_mmu_asid_bits(); every other CPU follows it, so a tag means the
-     * same on all of them. Setting PCIDE needs CR3[11:0] zero, which the
-     * kernel's root (and the trampoline's) is. TCG offers neither feature,
-     * so a QEMU boot keeps the untagged path; the C1 laptop (Hyper-V,
-     * Intel) is where the tagged one runs.
+     * PCID is detected and reported but deliberately not enabled: see
+     * arch_mmu_asid_bits() in mmu.c. Setting CR4.PCIDE would change how
+     * this CPU reads every CR3 it is given, and the code that would make
+     * use of that cannot be tested in this tree's environment -- so the
+     * bit stays clear until it can be.
      */
-    static bool pcid_decided;   /* by the first caller: the boot CPU, before any AP starts */
-    if (!pcid_decided) {
-        pcid_decided = true;
-        g_cpu.pcide = g_cpu.has_pcid && g_cpu.has_invpcid && (read_cr3() & 0xFFFu) == 0;
-    }
-    if (g_cpu.pcide) {
-        KASSERT((read_cr3() & 0xFFFu) == 0);
-        cr4 |= CR4_PCIDE;
-    }
     /* The paranoid entry (isr.S) recognises the kernel's GS base by its
      * sign bit; that is sound only while user mode cannot choose a GS base
      * (no FSGSBASE, no ARCH_SET_GS). Assert the first half here. */

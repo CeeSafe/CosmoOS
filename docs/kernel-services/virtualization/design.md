@@ -1231,9 +1231,9 @@ backend's structure so the two can be read side by side.
 
 QEMU's TCG emulates AMD SVM and reports `vmx: false` for every CPU model
 (`query-cpu-model-expansion` on `max`), and the development host is
-AArch64, so **no boot test and no CI job executes a VMX instruction.**
-When this unit was written that meant the backend had run nowhere, and
-it was verified as follows:
+AArch64, so **no VMX instruction in this unit is ever executed by any
+test in this repository.** That is stated here rather than discovered
+later, and it decides how the backend is verified:
 
 - Everything that is pure logic is factored so that it can run on the
   host and is covered by `tests/host/test_vmx.c`: control fixing against
@@ -1242,24 +1242,15 @@ it was verified as follows:
   builder (the same treatment `svm_npt.c` already gets, over the
   harness's arena), and the EPT entry encoding (memory type, permission
   bits, large-page bit).
-- The rest — VMXON, VMCS field writes, `VMLAUNCH`, the exit path — was
-  compiled for the target and reviewed against the SDM.
-
-Roadmap 1.2's C1 (2026-12-06/07) executed it: CosmoOS booted on an Intel
-Haswell (i7-4700HQ) as a Hyper-V generation 2 guest with nested VT-x,
-two vCPUs, and every `hv` self-test ran on the VMX backend
-(`tools/hyperv-vmx-run.sh`; [the report](../../audit/2026-12-07-c1-vmx-report.md)).
-First contact found what this section predicted — a control the CPU
-refused (`CR0.PE`/`PG` in the guest's fixed-1 set under unrestricted
-guest), an exit-control bit that must not be set (`ACK_INTR_ON_EXIT`
-without posted interrupts), VMCALL rather than VMMCALL in the guests, a
-VMCS write from a CPU the VMCS was not current on, a CR0 guest/host mask
-that turned every paging switch into an unhandled exit — and each fix has
-a guest test. That run is the VMX evidence; it is not a CI job (no hosted
-runner offers nested VT-x), so a change to `vmx*.c` is checked by running
-the tool on an Intel host with Hyper-V before its PR, and the boot test
-keeps exercising SVM. A machine with neither extension still reports
-`none`.
+- The rest — VMXON, VMCS field writes, `VMLAUNCH`, the exit path — is
+  compiled for the target and reviewed against the SDM, and runs the
+  first time on Intel hardware. `hv_caps.present` is false on every
+  machine the tests run on, so the backend is inert here: the `hv`
+  self-tests keep exercising SVM exactly as before, and a machine with
+  neither extension keeps reporting `none`.
+- `docs/kernel-services/virtualization/testing.md` says the same thing
+  in the gap list, so nobody reads a green chain as evidence that VMX
+  works.
 
 ### 7. Not done
 
@@ -1267,8 +1258,8 @@ keeps exercising SVM. A machine with neither extension still reports
   interrupts, VPID beyond a single tag per VM, TSC offsetting and
   scaling, dirty tracking (the EPT dirty bit is present but unused),
   large pages above 2 MiB, MSR pass-through for performance.
-- A CI job for the VMX backend: its evidence is `tools/hyperv-vmx-run.sh`
-  on an Intel host with Hyper-V (§6), run by hand.
+- The VMX backend's own instruction-level verification, for want of
+  hardware.
 
 ## The AArch64 EL2 backend
 

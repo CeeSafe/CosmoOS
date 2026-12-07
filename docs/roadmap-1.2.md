@@ -393,22 +393,13 @@ TCG emulates; nothing has ever entered a guest through VMX). Fixes what
 the first execution finds, then VIRT-2's gaps. Absorbs VIRT-1, VIRT-2,
 VIRT-3 (two guest vCPUs) and MEM-7 (PCID, testable under KVM).
 
-- [x] **Acceptance:** a CI job `vmx` (x86-64) runs the hypervisor's guest
+- [ ] **Acceptance:** a CI job `vmx` (x86-64) runs the hypervisor's guest
   self-tests on the VMX backend; the MOV-DR, RDPMC, WBINVD and RDTSCP
   exits, string I/O, the guest's TSC and the CPUID leaves it sees are each
   checked by a guest test; the virtio device models are driven by a guest
   with two vCPUs at once (VIRT-3); and with PCID enabled under KVM the
   TLB tests pass and a shootdown across address spaces is checked
   (MEM-7).
-  **Done 2026-12-07, as the owner chose (2026-12-06), with two
-  differences.** No hosted runner offers nested VT-x and no KVM host was
-  available, so the run is not a CI job: `tools/hyperv-vmx-run.sh` boots
-  CosmoOS on an Intel i7-4700HQ under Hyper-V's nested VT-x, and its
-  recorded results are the evidence. VIRT-3's two vCPUs drive a kernel
-  device model through port I/O (`hv-guest-smp-pio`) rather than a virtio
-  model under a guest OS, which x86 cannot run without a virtual LAPIC.
-  PCID was enabled under Hyper-V, not KVM. Report:
-  [`docs/audit/2026-12-07-c1-vmx-report.md`](audit/2026-12-07-c1-vmx-report.md).
 
 ### C2 KASLR
 

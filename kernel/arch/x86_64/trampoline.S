@@ -91,16 +91,10 @@ tr_lm64:
     /* --- GDT for the transition --- */
     .balign 8
 tr_gdt:
-    /* Each descriptor's Accessed bit is set already (type 0x9B, 0x93): loading a
-     * selector whose bit is clear makes the CPU write it into this GDT, and the
-     * 64-bit selector is loaded after paging is on, where this page is mapped
-     * read-only (RX) and CR0.WP is set -- a page fault with no IDT, a triple
-     * fault. QEMU's emulation never wrote it; an Intel CPU under Hyper-V does
-     * (roadmap C1: the second CPU of a generation-2 VM reset the VM). */
     .quad 0x0000000000000000    /* null */
-    .quad 0x00CF9B000000FFFF    /* 0x08: 32-bit code, base 0, 4 GiB */
-    .quad 0x00CF93000000FFFF    /* 0x10: 32-bit data, base 0, 4 GiB */
-    .quad 0x00AF9B000000FFFF    /* 0x18: 64-bit code */
+    .quad 0x00CF9A000000FFFF    /* 0x08: 32-bit code, base 0, 4 GiB */
+    .quad 0x00CF92000000FFFF    /* 0x10: 32-bit data, base 0, 4 GiB */
+    .quad 0x00AF9A000000FFFF    /* 0x18: 64-bit code */
 tr_gdt_end:
 tr_gdtr:
     .word tr_gdt_end - tr_gdt - 1

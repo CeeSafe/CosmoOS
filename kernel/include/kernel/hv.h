@@ -109,14 +109,6 @@ struct vcpu {
     int offered;                         /* vector offered to the backend for this entry, -1 none */
     bool in_completion;                  /* an IN waits for its value */
     uint8_t in_size;
-    /* An INS element waits for its value (string I/O, x86): where it goes in
-     * the guest, and how the registers then move. */
-    struct {
-        bool pending;
-        bool rep, down;
-        uint8_t size, addr_bytes;
-        uint64_t lin, next_rip;
-    } ins;
     struct {                             /* an MMIO read the owner is answering */
         bool pending;
         uint8_t size, reg, insn_len;
