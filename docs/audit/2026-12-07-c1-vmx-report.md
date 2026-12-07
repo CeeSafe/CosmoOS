@@ -145,6 +145,40 @@ convert than main. On the laptop at `0bf76085` (ceesafec 0.95.65): backend
 VMX, the 17 `hv-*` and eight `asid-*` self-tests ok, 12-bit tags, and the
 six Hyper-V failures plus `vm-replace-race` (MEM-12).
 
+## Review of #550, and a VMCS cleared on the wrong CPU
+
+Codex's review of #550 found five defects, each fixed (`8bcb6008`):
+
+- `save_guest_state` took CR0 and CR4 from the read shadows only. With PE
+  and PG the guest's since `e80bf6c6` (and every CR4 bit but VMXE always),
+  a mode change the guest made without an exit was lost at the next one.
+  Each is now the guest field's bits where the mask is clear and the
+  shadow's where it is set; `hv-guest-string` checks that the CR0 read back
+  after its paged guest has PG.
+- The exit's instruction information (and the VM-instruction error) were
+  read in `decode_exit`, after interrupts came back, when another VMCS may
+  be current; they are read with the other exit fields.
+- PCID: a CPU that has not switched since a rollover runs a space under
+  its old tag while the space has a new one elsewhere, so a tagged
+  invalidation also reaches the current PCID (INVLPG, or a CR3 reload)
+  when this CPU runs the space.
+- `strio.cee` did not pass a REP INS/OUTS whose count was 0 (the guest
+  exited at it forever); `guest_string.S` does one first.
+- `hyperv-vmx-run.sh` wrote its build log before `out/x86_64-debug` existed.
+
+The laptop runs that checked those fixes found a defect older than this
+unit: `pmm: use after free` while the user tests ran, in four of seven
+boots (with PCID on and off: not the TLB). The freed frame was overwritten
+in full, with the same structured bytes each time: a VMCS written back by
+the processor. VMCLEAR acts on the processor where the VMCS is current;
+`vmx_be_vcpu_destroy`, and the run path when a vCPU moved, ran it wherever
+the caller was, so the other CPU kept its copy and wrote it into the region
+later, after the page was freed. `hv-guest-smp-pio` made it common: its
+vCPUs run on CPUs 0 and 1 and are destroyed from the test's thread. The
+VMCS is now cleared on its CPU (`vmcs_clear`, by
+`smp_call_function_single`), before a move and before the page is freed
+(`647b1790`). Four boots after: no use after free.
+
 ## Validation
 
 The matrix on the Mac (QEMU 11.1.3, TCG) at `0bf76085`, ceesafec 0.95.65,
