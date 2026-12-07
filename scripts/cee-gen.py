@@ -67,6 +67,7 @@ CEESAFEC_VERSION = "0.57.1"
 # when the port's header is hand-written C, imported by the source), and whether it uses CeeSafe's kernel library
 # (lib/kernel: locks, per-CPU values, kernel objects; ceesafec --kernel cosmoos).
 PORTS = [
+    ("boot/uefi/display_pick.cee", "boot/uefi/display_pick.c", "The loader's display mode decisions (display_pick.h)", None, False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),
     ("kernel/block/blk.cee", "kernel/block/blk.c",
      "The block layer: the registry, bio checks, the pending queue, timeouts, resets, unregistration, the flush "

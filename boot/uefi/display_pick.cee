@@ -1,0 +1,198 @@
+// display_pick.cee - The display mode decisions that need no firmware (display_pick.h): the loader's first CeeSafe,
+// and the CeeSafe rule's offset for roadmap 1.2 C1's loader fix (memory.c). display_pick.c, ported as it was;
+// tests/host/test_display.c holds it to the same answers.
+//
+// The EDID block is bytes the firmware hands over from the monitor: a slice of exactly the 128 bytes checked, so no
+// read leaves it. A failed CeeSafe check stops the boot (boot/uefi/ceesafe_panic.c), never a read past the block.
+
+@header("display_pick.h")
+extern "C" {
+    @ctype("EFI_PIXEL_BITMASK")
+    struct PixelBitmask {
+        RedMask: u32;
+        GreenMask: u32;
+        BlueMask: u32;
+        ReservedMask: u32;
+    }
+    @ctype("EFI_GRAPHICS_OUTPUT_MODE_INFORMATION")
+    struct ModeInfo {
+        HorizontalResolution: u32;
+        VerticalResolution: u32;
+        PixelInformation: PixelBitmask;
+    }
+    /// The pixel format, an enum whose signedness differs between the loader's target and the host's: read as the
+    /// 32-bit word it is, at its offset.
+    @cvalue(
+        "offsetof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION, PixelFormat) == 12 && sizeof(EFI_GRAPHICS_PIXEL_FORMAT) == 4",
+    )
+    const PIXEL_FORMAT_OK: bool = true;
+    struct display_format {
+        red_shift: u8;
+        red_bits: u8;
+        green_shift: u8;
+        green_bits: u8;
+        blue_shift: u8;
+        blue_bits: u8;
+        bpp: u32;
+    }
+}
+
+// efi.h's EFI_GRAPHICS_PIXEL_FORMAT.
+const PIXEL_RGB8: u32 = 0;
+const PIXEL_BGR8: u32 = 1;
+const PIXEL_BIT_MASK: u32 = 2;
+struct Size {
+    w: u32;
+    h: u32;
+}
+
+struct Field {
+    shift: u8;
+    bits: u8;
+}
+
+const EDID_MAGIC: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+
+/// EDID 1.3/1.4: bytes 0-7 the header, 18 and 19 the version and revision, 24 the feature support byte (bit 1: the
+/// first detailed timing is the preferred one, which 1.3 requires and 1.4 assumes), 54-71 the first detailed timing:
+/// horizontal active pixels in byte 56 and the high nibble of 58, vertical in 59 and the high nibble of 61.
+fn edidPreferred(e: Slice<u8>) -> Size? {
+    for (i in 0..8usize) {
+        if (e[i] != EDID_MAGIC[i]) {
+            return null;
+        }
+    }
+    var sum: u8 = 0;
+    for (i in 0..128usize) {
+        sum = sum.wrappingAdd(e[i]);
+    }
+    if (sum != 0) {
+        return null;
+    }
+    if (e[18] != 1) {
+        return null; // EDID 2.0 and unknown versions: another layout
+    }
+    if (e[19] < 3 && (e[24] & 0x02) == 0) {
+        return null; // 1.0-1.2: the first timing is merely a timing
+    }
+    if (e[54] == 0 && e[55] == 0) {
+        return null; // not a timing: a display descriptor
+    }
+    let w = (e[56] as u32) | (((e[58] >> 4) as u32) << 8);
+    let h = (e[59] as u32) | (((e[61] >> 4) as u32) << 8);
+    return Some(Size { w: w, h: h });
+}
+
+/// Safety: `e` is null or points to `len` readable bytes; `w` and `h` point to u32s.
+@export("edid_preferred")
+unsafe fn edidPreferredC(e: *u8, len: usize, w: *mut u32, h: *mut u32) -> bool {
+    if (e.isNull() || len < 128) {
+        return false;
+    }
+    let size = edidPreferred(Slice.fromRaw(e, 128)) ?? { return false; };
+    w.write(size.w);
+    h.write(size.h);
+    return size.w != 0 && size.h != 0;
+}
+
+/// One channel of a PixelBitMask format: the position of the lowest set bit and the number of contiguous bits above
+/// it. A mask with holes in it is not a channel, and is refused by returning 0 bits.
+fn maskToField(mask: u32) -> Field {
+    if (mask == 0) {
+        return Field { shift: 0, bits: 0 };
+    }
+    var m = mask;
+    var sh: u8 = 0;
+    while ((m & 1) == 0) {
+        m >>= 1;
+        sh += 1;
+    }
+    var n: u8 = 0;
+    while ((m & 1) != 0) {
+        m >>= 1;
+        n += 1;
+    }
+    if (m != 0) {
+        return Field { shift: 0, bits: 0 }; // not contiguous
+    }
+    return Field { shift: sh, bits: n };
+}
+
+/// Safety: `mi` is a whole EFI_GRAPHICS_OUTPUT_MODE_INFORMATION, so its PixelFormat word (offset 12, checked by
+/// PIXEL_FORMAT_OK) is inside it.
+fn format(mi: borrow ModeInfo, f: borrow mut display_format) -> bool {
+    f.red_shift = 0;
+    f.red_bits = 0;
+    f.green_shift = 0;
+    f.green_bits = 0;
+    f.blue_shift = 0;
+    f.blue_bits = 0;
+    f.bpp = 32;
+    let pf = unsafe { ((mi as *ModeInfo as usize + 12) as *u32).read() };
+    if (pf == PIXEL_RGB8) {
+        f.red_shift = 0;
+        f.green_shift = 8;
+        f.blue_shift = 16;
+        f.red_bits = 8;
+        f.green_bits = 8;
+        f.blue_bits = 8;
+        return true;
+    }
+    if (pf == PIXEL_BGR8) {
+        f.blue_shift = 0;
+        f.green_shift = 8;
+        f.red_shift = 16;
+        f.red_bits = 8;
+        f.green_bits = 8;
+        f.blue_bits = 8;
+        return true;
+    }
+    if (pf != PIXEL_BIT_MASK) {
+        return false;
+    }
+    let p = borrow mi.PixelInformation;
+    let r = maskToField(p.RedMask);
+    let g = maskToField(p.GreenMask);
+    let b = maskToField(p.BlueMask);
+    f.red_shift = r.shift;
+    f.red_bits = r.bits;
+    f.green_shift = g.shift;
+    f.green_bits = g.bits;
+    f.blue_shift = b.shift;
+    f.blue_bits = b.bits;
+    if (r.bits == 0 || g.bits == 0 || b.bits == 0) {
+        return false;
+    }
+    let all = p.RedMask | p.GreenMask | p.BlueMask | p.ReservedMask;
+    var top: u32 = 0;
+    for (i in 0..32u32) {
+        if ((all & (1u32 << i)) != 0) {
+            top = i + 1;
+        }
+    }
+    f.bpp = (top + 7) & (7u32 ^ 0xFFFFFFFF);
+    return true;
+}
+
+/// Safety: `mi` and `f` point to a live mode information and a display_format.
+@export("display_format")
+unsafe fn displayFormat(mi: *ModeInfo, f: *mut display_format) -> bool => format(Ptr.toBorrow(mi), Ptr.toBorrowMut(f));
+
+/// The first of `n` modes at `wantW` x `wantH` whose pixel format is one the kernel draws, or UINT32_MAX.
+/// Safety: `modes` points to `n` pointers, each null or a live mode information.
+@export("display_pick")
+unsafe fn displayPick(modes: **ModeInfo, n: u32, wantW: u32, wantH: u32) -> u32 {
+    var slot = [0u32; 3]; // a struct display_format: six bytes, padding, and a u32 (display_pick.h)
+    let f = Ptr.toBorrowMut(borrow mut slot as *mut [u32; 3] as *mut display_format);
+    let list = Slice.fromRaw(modes, n as usize);
+    for (m in 0..n) {
+        let p = list[m as usize];
+        if (!p.isNull()) {
+            let mi = Ptr.toBorrow(p);
+            if (mi.HorizontalResolution == wantW && mi.VerticalResolution == wantH && format(mi, f)) {
+                return m;
+            }
+        }
+    }
+    return 0xFFFFFFFF;
+}

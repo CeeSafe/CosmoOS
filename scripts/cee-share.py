@@ -40,6 +40,7 @@ USERLAND = ("libc", "userland", "pkg")
 FLOOR = (
     "kernel/ceesafe/ceesafe_panic.c",     # CeeSafe's runtime shim; the rest of it (ceesafe_rt_core.c, rt.h) is generated
     "userland/lib/ceesafe_panic.c",       # the same shim for the user programs (roadmap 1.3 R2)
+    "boot/uefi/ceesafe_panic.c",          # the same shim for the loader (roadmap 1.2 C1's offset, display_pick.cee)
 )
 
 GENERATED = re.compile(rb"GENERATED: do not edit")

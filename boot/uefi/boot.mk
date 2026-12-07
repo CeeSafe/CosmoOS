@@ -13,6 +13,7 @@ LOADER_SRCS := \
 	boot/uefi/firmware.c \
 	boot/uefi/display.c \
 	boot/uefi/display_pick.c \
+	boot/uefi/ceesafe_panic.c \
 	boot/uefi/console.c \
 	boot/uefi/string.c \
 	boot/uefi/memory.c \
@@ -30,6 +31,17 @@ LOADER_OBJS := $(call objs_of,$(LOADER_SRCS))
 LOADER_ASM_OBJS := $(call objs_of,$(LOADER_ASM_SRCS))
 
 $(eval $(call compile_rules,$(LOADER_OBJS),LOADER_CFLAGS))
+
+# The loader's CeeSafe (display_pick.cee, generated into out/cee) and its runtime: CeeSafe's core built with the
+# loader's flags into an object of its own (the kernel's has the kernel's), and the loader's panic hook
+# (ceesafe_panic.c). Both, and the generated file, include CeeSafe's ceesafe/rt.h.
+LOADER_CEE_RT_OBJ := $(OUT)/boot/cee/ceesafe_rt_core.o
+$(OUT)/boot/uefi/display_pick.o $(OUT)/boot/uefi/display_pick.analyzed \
+$(OUT)/boot/uefi/ceesafe_panic.o $(OUT)/boot/uefi/ceesafe_panic.analyzed: EXTRA_CFLAGS += $(CEE_CFLAGS)
+$(LOADER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)
+	$(call log,CC,$<)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(CC) $(LOADER_CFLAGS) $(CEE_CFLAGS) $(CEE_PREFIX_MAP) -MMD -MP -c $< -o $@
 $(eval $(call assemble_rules,$(LOADER_ASM_OBJS),LOADER_CFLAGS))
 
 # Verified boot (boot/uefi/verify.c, docs/boot/design.md "Verified boot"):
@@ -78,17 +90,17 @@ $(OUT)/boot/uefi/verify.analyzed: $(ROOT)/boot/uefi/verify.c analyze-force
 
 LOADER_ANALYZE := $(patsubst %.o,%.analyzed,$(LOADER_OBJS)) $(OUT)/boot/uefi/verify.analyzed
 
-$(LOADER_EFI): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_VERIFY_LINK)
+$(LOADER_EFI): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_VERIFY_LINK)
 	$(call log,LINK,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(LDLINK) $(LOADER_LDFLAGS) /out:$@ $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_VERIFY_LINK)
+	$(Q)$(LDLINK) $(LOADER_LDFLAGS) /out:$@ $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_VERIFY_LINK)
 
-$(LOADER_EFI_NOVERIFY): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_NOVERIFY_OBJ)
+$(LOADER_EFI_NOVERIFY): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_NOVERIFY_OBJ)
 	$(call log,LINK,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(LDLINK) $(LOADER_LDFLAGS) /out:$@ $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_NOVERIFY_OBJ)
+	$(Q)$(LDLINK) $(LOADER_LDFLAGS) /out:$@ $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_NOVERIFY_OBJ)
 
 boot: $(LOADER_EFI)
 
--include $(LOADER_OBJS:.o=.d) $(LOADER_VERIFY_OBJ:.o=.d) $(LOADER_NOVERIFY_OBJ:.o=.d) \
+-include $(LOADER_OBJS:.o=.d) $(LOADER_CEE_RT_OBJ:.o=.d) $(LOADER_VERIFY_OBJ:.o=.d) $(LOADER_NOVERIFY_OBJ:.o=.d) \
 	$(patsubst %.o,%.d,$(filter-out %/keyring_builtin.o,$(LOADER_KCRYPTO_OBJS)))
