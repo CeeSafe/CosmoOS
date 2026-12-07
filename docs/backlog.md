@@ -300,6 +300,7 @@ Open lines (struck lines are not counted):
 - **QUI-1** nice-to-have, M. Measure grace periods at 16-256 CPUs and find long preemption-disabled sections.
 - **QUI-2** nice-to-have, S. Widen the straggler-kick sample and attribute its publications; then delete, bound or prove it.
 - **QUI-3** nice-to-have, M. The idle-CPU tick floor on grace-period latency (needs a quiescent-point design).
+- **QUI-4** nice-to-have, S. `quiesce-straggler` can fail `kicks >= 1` under host load (2026-09-24 in a chaos boot; 2026-12-07 in AArch64 `test-harness-retry`, 31 ms for the whole test): the waiter kicks only once it has waited over 8 ms (2 ticks) and finds the reader still pending, and it checks every 2 ms, so a waiting vCPU the host does not run for the ~22 ms between that threshold and the reader's fixed 30 ms finds the period already over, with no kick sent. No quiescence defect. Fix: the reader holds until a kick has been sent (`straggler_ipis` past its value at the start), at least 30 ms and at most a second or two, rather than a fixed 30 ms (docs/testing/flakes.md).
 
 ## Scheduler and SMP
 

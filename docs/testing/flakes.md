@@ -6049,3 +6049,18 @@ only `sched-migrate-stress`, which needs parallel CPUs (and once `lockup-hard`).
 laptop the same test, on two host CPUs, has passed every run. A defect in QEMU's parallel nested-SVM emulation, not
 in this tree, as far as these checks reach; no AMD host was available to settle it. The test now runs its two vCPUs
 on one host CPU under TCG (CPUID 0x40000000 "TCGTCGTCGTCG": `x86_cpu_info()->tcg`, read by `hvtest_x86.cee`) and on two elsewhere; VIRT-11.
+
+## `quiesce-straggler`: a second sighting, AArch64 `test-harness-retry`, 2026-12-07
+
+The Hyper-V tests unit's matrix (`hv-tests` at `4f87b90c`, QEMU 11.1.3 on
+the Mac, ceesafec 0.95.65, one-minute load 7.98 at the step's start):
+`quiesce-straggler ... FAIL: check failed: kicks >= 1 at line 176 (31 ms)`
+in the AArch64 `test-harness-retry` boot; every other step of both
+architectures passed. As in the first sighting (2026-09-24): no kick means
+the reader was done before the waiter's wait began, a waiter delayed past the
+reader's 30 ms by the host. The unit changes no quiescence code (it is six
+self-tests' assumptions about the machine). The whole test took 31 ms: the
+waiter, which kicks only after 8 ms with the reader still pending and checks
+every 2 ms, did not run between that threshold and the reader's end at
+30 ms. The step run again alone (load 5.6) passed, `quiesce-straggler ... ok
+(40 ms)`. Attributed to the test's fixed 30 ms hold: QUI-4.
