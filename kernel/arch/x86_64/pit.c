@@ -29,7 +29,15 @@ int arch_test_periodic_irq_start(unsigned hz)
     outb(PIT_CMD, 0x34);
     outb(PIT_CH0_DATA, (uint8_t)(divisor & 0xFF));
     outb(PIT_CH0_DATA, (uint8_t)(divisor >> 8));
-    return 0; /* ISA IRQ 0 */
+    /* No PIT (Hyper-V generation 2: DRV-21): its data port floats to 0xFF, a count no channel loaded with `divisor`
+     * holds. A real one is within it once it reloads, which is the next of its 1.19 MHz ticks. */
+    for (unsigned i = 0; i < 1000; i++) {
+        outb(PIT_CMD, 0x00);   /* latch channel 0 */
+        unsigned count = inb(PIT_CH0_DATA);
+        if ((count | (unsigned)inb(PIT_CH0_DATA) << 8) <= divisor)
+            return 0;   /* ISA IRQ 0 */
+    }
+    return -1;
 }
 
 void arch_test_periodic_irq_stop(void)
