@@ -1,0 +1,268 @@
+// pipetest.cee - Self-test of anonymous pipes between kernel threads (docs/kernel/ipc/testing.md), in CeeSafe: the
+// CeeSafe rule's offset for roadmap 1.2 C1's x86 C (its VMX, PCID and Hyper-V fixes). pipetest.c, ported as it was.
+//
+// A stream of 1 MiB through mismatched chunk sizes then EOF; no reader is -EPIPE; fstat's shape and byte count; and
+// writes no larger than PIPE_BUF from two writers never interleave. The objects' read, write and stat are C function
+// pointers in their kobject_io_type, called through. The buffers are statics, each used by one thread at a time.
+
+@header("kernel/errno.h", "kernel/object.h", "kernel/pipe.h", "kernel/selftest.h", "kernel/thread.h")
+extern "C" {
+    struct thread;
+    struct cosmo_stat {
+        @cname("type")
+        kind: u32;
+        size: u64;
+    }
+    struct kobject_io_type {
+        read: extern "C" fn(*mut kobject, *mut void, usize) -> i64;
+        write: extern "C" fn(*mut kobject, *void, usize) -> i64;
+        stat: extern "C" fn(*mut kobject, *mut cosmo_stat) -> i32;
+    }
+    struct pipe_stats {
+        created: u64;
+        alive: u64;
+        bytes: u64;
+    }
+    fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
+    fn pipe_create(readEnd: *mut *mut kobject, writeEnd: *mut *mut kobject) -> i32;
+    fn pipe_get_stats(out: *mut pipe_stats);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+}
+
+const EIO: i64 = 5;
+const EPIPE: i64 = 32;
+const COSMO_DT_FIFO: u32 = 4;
+/// struct cosmo_stat is 64 bytes (syscall.h checks it).
+const STAT_WORDS: usize = 8;
+const STREAM_BYTES: u32 = 1 << 20;
+const RECORD_LEN: usize = 1000;
+const RECORDS: u32 = 200;
+const CHUNK: usize = 9000;
+const READ_BUF: usize = 7000;
+
+static mut CHUNK_BUF: [u8; 9000] = [0; 9000];
+static mut READ_BYTES: [u8; 7000] = [0; 7000];
+static mut REC: [u8; 1000] = [0; 1000];
+static mut S0: pipe_stats = pipe_stats { created: 0, alive: 0, bytes: 0 };
+static mut S1: pipe_stats = pipe_stats { created: 0, alive: 0, bytes: 0 };
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// Safety: `o` is a live object with an io type.
+unsafe fn objRead(o: *mut kobject, b: *mut void, n: usize) -> i64 {
+    let f = Ptr.toBorrow(kobject_io_of(o as *kobject)).read;
+    return f(o, b, n);
+}
+
+/// Safety: as objRead.
+unsafe fn objWrite(o: *mut kobject, b: *void, n: usize) -> i64 {
+    let f = Ptr.toBorrow(kobject_io_of(o as *kobject)).write;
+    return f(o, b, n);
+}
+
+fn pattern(i: u32) -> u8 => truncate<u8>(i.wrappingMul(7).wrappingAdd(i >> 8));
+
+struct Writer {
+    wr: *mut kobject;
+    result: i64;
+}
+
+/// Safety: `arg` is a Writer the test joins before reading; the writer owns one reference to `wr`.
+@callback
+unsafe fn streamWriter(arg: *mut void) {
+    let w = Ptr.toBorrowMut(arg as *mut Writer);
+    var sent: u32 = 0;
+    var step: u32 = 1;
+    w.result = 0;
+    while (sent < STREAM_BYTES) {
+        var n = (step * 613) % 9000 + 1;
+        if (n > STREAM_BYTES - sent) {
+            n = STREAM_BYTES - sent;
+        }
+        for (i in 0..n) {
+            CHUNK_BUF[i as usize] = pattern(sent + i);
+        }
+        let rc = objWrite(w.wr, borrow CHUNK_BUF as *[u8; 9000] as *void, n as usize);
+        if (rc != n as i64) {
+            w.result = if (rc < 0) rc else -EIO;
+            break;
+        }
+        sent += n;
+        step += 1;
+    }
+    kobject_put(w.wr); // EOF for the reader
+}
+
+struct RecordWriter {
+    wr: *mut kobject;
+    value: u8;
+    result: i64;
+}
+
+/// Safety: as streamWriter.
+@callback
+unsafe fn recordWriter(arg: *mut void) {
+    let w = Ptr.toBorrowMut(arg as *mut RecordWriter);
+    var rec: [u8; 1000] = [0; 1000];
+    for (i in 0..RECORD_LEN) {
+        rec[i] = w.value;
+    }
+    w.result = 0;
+    for (i in 0..RECORDS) {
+        if (objWrite(w.wr, borrow rec as *[u8; 1000] as *void, RECORD_LEN) != 1000) {
+            w.result = -EIO;
+            break;
+        }
+    }
+    kobject_put(w.wr);
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_ipc_pipe")
+unsafe fn selftestIpcPipe(reason: *mut *CChar) -> bool {
+    pipe_get_stats(borrow mut S0 as *mut pipe_stats);
+    var rd: *mut kobject = 0 as *mut kobject;
+    var wr: *mut kobject = 0 as *mut kobject;
+
+    // A stream through mismatched chunk sizes, then EOF.
+    if (pipe_create(borrow mut rd as *mut *mut kobject, borrow mut wr as *mut *mut kobject) != 0) {
+        return failed(reason, "pipe: pipe_create(&rd, &wr) == 0\0");
+    }
+    var w = Writer { wr: wr, result: 0 };
+    let t = thread_create(streamWriter, borrow mut w as *mut Writer as *mut void, "pipe-writer\0".ptr as *CChar, 32);
+    if (t.isNull()) {
+        return failed(reason, "pipe: t != NULL\0");
+    }
+    var got: u32 = 0;
+    var step: u32 = 3;
+    var ok = true;
+    loop {
+        let want = (step * 331) % 7000 + 1;
+        let n = objRead(rd, borrow mut READ_BYTES as *mut [u8; 7000] as *mut void, want as usize);
+        if (n == 0) {
+            break;
+        }
+        if (n < 0 || n > want as i64) {
+            ok = false;
+            break;
+        }
+        for (i in 0..truncate<u32>(n)) {
+            if (READ_BYTES[i as usize] != pattern(got + i)) {
+                ok = false;
+            }
+        }
+        got += truncate<u32>(n);
+        step += 1;
+    }
+    thread_join(t);
+    if (!(ok && got == STREAM_BYTES && w.result == 0)) {
+        return failed(reason, "pipe: ok && got == STREAM_BYTES && w.result == 0\0");
+    }
+    if (objRead(rd, borrow mut READ_BYTES as *mut [u8; 7000] as *mut void, 0) != 0) {
+        return failed(reason, "pipe: obj_read(rd, buf, 0) == 0\0");
+    }
+    kobject_put(rd);
+
+    // No reader: -EPIPE.
+    if (pipe_create(borrow mut rd as *mut *mut kobject, borrow mut wr as *mut *mut kobject) != 0) {
+        return failed(reason, "pipe: pipe_create(&rd, &wr) == 0\0");
+    }
+    kobject_put(rd);
+    if (objWrite(wr, "x".ptr as *void, 1) != -EPIPE) {
+        return failed(reason, "pipe: obj_write(wr, \"x\", 1) == -EPIPE\0");
+    }
+    kobject_put(wr);
+
+    // fstat shape and the byte count.
+    if (pipe_create(borrow mut rd as *mut *mut kobject, borrow mut wr as *mut *mut kobject) != 0) {
+        return failed(reason, "pipe: pipe_create(&rd, &wr) == 0\0");
+    }
+    if (objWrite(wr, "abc".ptr as *void, 3) != 3) {
+        return failed(reason, "pipe: obj_write(wr, \"abc\", 3) == 3\0");
+    }
+    var slot = [0u64; STAT_WORDS];
+    let sp = borrow mut slot as *mut [u64; STAT_WORDS] as *mut cosmo_stat;
+    let statFn = Ptr.toBorrow(kobject_io_of(rd as *kobject)).stat;
+    if (statFn(rd, sp) != 0) {
+        return failed(reason, "pipe: stat(rd, &st) == 0\0");
+    }
+    let st = Ptr.toBorrow(sp as *cosmo_stat);
+    if (!(st.kind == COSMO_DT_FIFO && st.size == 3)) {
+        return failed(reason, "pipe: st.type == COSMO_DT_FIFO && st.size == 3\0");
+    }
+    var small: [u8; 8] = [0; 8];
+    if (!(objRead(rd, borrow mut small as *mut [u8; 8] as *mut void, 8) == 3 && small[..3] == "abc".bytes())) {
+        return failed(reason, "pipe: obj_read(rd, small, 8) == 3 && memcmp(small, \"abc\", 3) == 0\0");
+    }
+    kobject_put(wr);
+    if (objRead(rd, borrow mut small as *mut [u8; 8] as *mut void, 8) != 0) {
+        return failed(reason, "pipe: obj_read(rd, small, 8) == 0\0"); // EOF
+    }
+    kobject_put(rd);
+
+    // Writes no larger than PIPE_BUF from two writers never interleave.
+    if (pipe_create(borrow mut rd as *mut *mut kobject, borrow mut wr as *mut *mut kobject) != 0) {
+        return failed(reason, "pipe: pipe_create(&rd, &wr) == 0\0");
+    }
+    var a = RecordWriter { wr: wr, value: 0x11, result: 0 };
+    var b = RecordWriter { wr: wr, value: 0x22, result: 0 };
+    kobject_get(wr); // two writer references
+    let ta = thread_create(recordWriter, borrow mut a as *mut RecordWriter as *mut void, "pipe-wa\0".ptr as *CChar, 32);
+    let tb = thread_create(recordWriter, borrow mut b as *mut RecordWriter as *mut void, "pipe-wb\0".ptr as *CChar, 32);
+    if (ta.isNull() || tb.isNull()) {
+        return failed(reason, "pipe: ta && tb\0");
+    }
+    var records: u32 = 0;
+    var bad: u32 = 0;
+    loop {
+        var have: usize = 0;
+        var n: i64 = 0;
+        while (have < RECORD_LEN) {
+            n = objRead(rd, (borrow mut REC as *mut [u8; 1000] as usize + have) as *mut void, RECORD_LEN - have);
+            if (n <= 0) {
+                break;
+            }
+            have += truncate<usize>(n);
+        }
+        if (have == 0 && n == 0) {
+            break;
+        }
+        if (have != RECORD_LEN) {
+            bad += 1;
+            break;
+        }
+        for (i in 1..RECORD_LEN) {
+            if (REC[i] != REC[0]) {
+                bad += 1;
+            }
+        }
+        records += 1;
+    }
+    thread_join(ta);
+    thread_join(tb);
+    if (!(bad == 0 && records == 2 * RECORDS && a.result == 0 && b.result == 0)) {
+        return failed(reason, "pipe: bad == 0 && records == 2 * RECORDS && a.result == 0 && b.result == 0\0");
+    }
+    kobject_put(rd);
+
+    pipe_get_stats(borrow mut S1 as *mut pipe_stats);
+    if (!(S1.created == S0.created + 4 && S1.alive == S0.alive)) {
+        return failed(reason, "pipe: s1.created == s0.created + 4 && s1.alive == s0.alive\0");
+    }
+    var out: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: ipc-pipe: ");
+    line.decimal((STREAM_BYTES >> 10) as u64);
+    line.text(" KiB streamed, ");
+    line.decimal(records as u64);
+    line.text(" records");
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}

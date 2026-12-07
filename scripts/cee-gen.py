@@ -122,6 +122,7 @@ PORTS = [
      "kernel/include/kernel/mutex_types.h", False),
     ("kernel/core/quiesce.cee", "kernel/core/quiesce.c", "Quiescence: epoch-based reclamation (quiesce.h)",
      "kernel/include/kernel/quiesce_types.h", False),
+    ("kernel/ipc/pipetest.cee", "kernel/ipc/pipetest.c", "The self-test ipc-pipe", None, True),
     ("kernel/ipc/pipe.cee", "kernel/ipc/pipe.c", "The pipe's ring, and anonymous pipes over it (pipe.h)",
      "kernel/include/kernel/pipe_types.h", False),
     ("kernel/ipc/fifo.cee", "kernel/ipc/fifo.c", "Named pipes: the pipe's ring behind a filesystem node (fifo.h)",
