@@ -45,5 +45,21 @@ hold under host load, is in flakes.md and QUI-4, which this unit then fixed (abo
 locally (no reviewed baseline for the Mac's clang): CI's analysis jobs are
 the verdict.
 
+## The CeeSafe rule's offset
+
+The unit adds C to `kernel/` (+20 lines: `pit.c`'s PIT check, the blk tests'
+moved baseline, `quiesce-straggler`'s hold). With #550 merged it offsets
+them itself: `kernel/iommu/pt.c`, the IOMMU page-table walker, is ported to
+`kernel/iommu/pt.cee` with the same exports and entry orderings (acquire
+loads, release stores). Every default QEMU boot exercises it: each device's
+DMA is mapped through it under VT-d and SMMUv3.
+
+Validation of the offset (`04b444df`; `b0936109` only moves its line in
+`cee-gen.py`'s list so that it merges cleanly beside #551's): the whole
+matrix again, load-gated. Every step passed on both architectures but x86-64
+`test-chaos` (`process-user`'s 15 s bound, 18 s at a load of 7.2), which
+passed run again alone. On the C1 laptop under Hyper-V, twice:
+`SELFTEST: PASS (534 tests)`.
+
 `scripts/cee-share.py --gate origin/main`: no tree has more C to convert
 than main.
