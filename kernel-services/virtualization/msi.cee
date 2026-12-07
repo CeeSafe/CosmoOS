@@ -1,0 +1,145 @@
+// msi.cee - Message-signalled interrupts (docs/kernel-services/virtualization/design.md, "/dev/vmm for a VM engine";
+// roadmap 2.0 VM0).
+//
+// SYS_vm_msi(vm, address, data): a device model in the owner raises an MSI as a PCI device writes one. On x86 the
+// address (0xFEExxxxx) carries the destination APIC id in bits 19:12 and the data the vector in bits 7:0 and the
+// delivery mode in bits 10:8; the destination is the vCPU whose index is that id (CPUID 1 reports a vCPU's index as
+// its initial APIC id), and the vector is made pending there as SYS_vcpu_irq makes it. Fixed and lowest-priority
+// delivery only (one destination either way). The vCPU is nudged out of a guest it is in -- the stop handshake's IPI,
+// without the stop -- so the vector is offered at its next entry rather than its next exit. AArch64 needs the GIC
+// ITS: -ENOTSUP.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/object.h",
+    "kernel/process.h", "kernel/syscall.h", "arch/hv.h",
+)
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    @cvalue("HV_VCPUS_MAX")
+    const VCPUS_MAX: usize = 4;
+    struct hv_kick {
+        stop: u32;
+        in_guest: u32;
+    }
+    struct vcpu {
+        obj: kobject;
+        kick: hv_kick;
+    }
+    struct vm {
+        obj: kobject;
+        lock: mutex;
+        vcpus: [*mut vcpu; VCPUS_MAX];
+    }
+    struct hv_caps {
+        present: bool;
+        name: *CChar;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    @cvalue("HANDLE_RIGHT_VM_IRQ")
+    const HANDLE_RIGHT_VM_IRQ: u32 = 262144;
+    @cvalue("HV_IN_GUEST")
+    const HV_IN_GUEST: u32 = 0x80000000;
+    @cvalue("IPI_RESCHEDULE")
+    const IPI_RESCHEDULE: u32 = 0;
+    fn process_current() -> *mut process;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn kobject_tryget(obj: *mut kobject) -> bool;
+    fn vcpu_inject(v: *mut vcpu, vector: u32) -> i32;
+    fn ipi_send(cpu: u32, kind: u32);
+}
+
+const EBADF: i32 = 9;
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+const ENOENT: i32 = 2;
+const ENOTSUP: i32 = 95;
+
+/// An x86 MSI's destination and vector, or null for one this cannot deliver.
+struct Msi {
+    dest: usize;
+    vector: u32;
+}
+
+fn decode(address: u64, data: u64) -> Msi? {
+    if ((address >> 20) != 0xFEE) {
+        return null; // not the interrupt range
+    }
+    let mode = (data >> 8) & 7;
+    if (mode != 0 && mode != 1) {
+        return null; // SMI, NMI, INIT, ExtINT: not a vector
+    }
+    let vector = truncate<u32>(data & 0xFF);
+    if (vector < 32) {
+        return null;
+    }
+    return Some(Msi { dest: truncate<usize>((address >> 12) & 0xFF), vector: vector });
+}
+
+/// Out of the guest if it is in one: an IPI to its CPU exits it, and the next entry offers what is pending.
+/// Safety: `v` is a live vCPU (held).
+unsafe fn nudge(v: *mut vcpu) {
+    let word = borrow mut Ptr.toBorrowMut(v).kick.in_guest as *mut u32;
+    let g = Ptr.toBorrow(word as *AtomicU32).load(); // sequentially consistent, as vcpu_stop reads it (hvkick.h)
+    if ((g & HV_IN_GUEST) != 0) {
+        ipi_send(g & (HV_IN_GUEST ^ 0xFFFFFFFF), IPI_RESCHEDULE);
+    }
+}
+
+/// An MSI to `vm`: 0, -EINVAL for one this cannot deliver, -ENOENT for no such vCPU, -ENOTSUP without x86.
+/// Safety: `vm` is a live VM (held).
+@export("vm_msi")
+unsafe fn vmMsi(vm: *mut vm, address: u64, data: u64) -> i32 {
+    let name = Ptr.toBorrow(hvCaps()).name;
+    if (!Ptr.toBorrow(hvCaps()).present || Ptr.toBorrow(name as *u8) == 'e') {
+        return -ENOTSUP; // no backend, or AArch64's EL2: the GIC ITS is not there
+    }
+    let m = decode(address, data) ?? { return -EINVAL; };
+    // The destination, held: the table is weak (a vCPU references its VM), so one in its release is skipped.
+    var v: *mut vcpu = 0 as *mut vcpu;
+    if (m.dest < VCPUS_MAX) {
+        let w = Ptr.toBorrowMut(vm);
+        mutex_lock(borrow mut w.lock as *mut mutex);
+        let c = w.vcpus[m.dest];
+        if (!c.isNull() && kobject_tryget(c as *mut kobject)) {
+            v = c;
+        }
+        mutex_unlock(borrow mut w.lock as *mut mutex);
+    }
+    if (v.isNull()) {
+        return -ENOENT;
+    }
+    let rc = vcpu_inject(v, m.vector);
+    if (rc == 0) {
+        nudge(v);
+    }
+    kobject_put(v as *mut kobject);
+    return rc;
+}
+
+/// SYS_vm_msi(vm, address, data) -> 0.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_msi")
+unsafe fn sysVmMsi(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    var noRights = false;
+    let obj = handle_lookup_rights(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]),
+        HANDLE_RIGHT_VM_IRQ, borrow mut noRights as *mut bool,
+    );
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = vm_from_kobject(obj);
+    let rc = if (vm.isNull()) -EBADF else vmMsi(vm, args.a[1], args.a[2]);
+    kobject_put(obj);
+    return rc as i64;
+}

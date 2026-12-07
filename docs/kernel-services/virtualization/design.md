@@ -1470,6 +1470,57 @@ means a guest really ran from userland on both machines; with
 the harness checks too. The host test gains the stage-2 builder next to
 NPT and EPT.
 
+## `/dev/vmm` for a VM engine (roadmap 2.0 VM0)
+
+A VM engine in user space (CeeVM's, ported) emulates devices on guest
+memory it reads and writes all the time, and raises interrupts from its
+own threads. Copying through `SYS_vm_mem_rw` and taking every doorbell as
+an exit to the owner is too slow for that, and an MSI has no system call.
+VM0 adds three things; the new kernel code is CeeSafe.
+
+### Guest memory from a memory file
+
+`SYS_vm_mem_file(vm, gpa, fd, offset, len)` adds a region whose pages are
+the page-cache pages of a file the engine opened, from a mount whose cache
+is its store (ramfs: `MOUNT_CACHE_IS_STORE`), so nothing evicts them. Each
+page is taken with `pagecache_fault_page(dirty)` -- one reference for the
+guest -- and mapped into the guest's nested tables; the engine maps the
+same file `MAP_SHARED`, so one frame is the guest's and the engine's at
+once, with no copy. A region's frames are released with `pmm_page_put`
+(for an anonymous region the last reference, so the free it always was).
+
+- **The file stays whole while a VM maps it.** Truncating or shrinking it
+  would drop cache entries the guest still holds, and the guest and the
+  engine would then see different memory. It is refused while a region
+  holds the file (`-ETXTBSY`, as for a running program's text), the vnode
+  carrying a count of the regions that hold it.
+- **Other mounts are refused** (`-EINVAL`): a cache that is not its store
+  can write a page back and drop it.
+- The VM's memory limit counts a file region as it counts an anonymous one.
+
+### Event channels
+
+- **ioevent:** `SYS_vm_ioevent(vm, kind, addr, len, efd)` claims a port
+  (x86) or a guest-physical range: a guest write there adds 1 to the
+  eventfd and completes in the kernel, with no exit to the owner; a read
+  returns 0. A kernel device on the range comes first; ioevents come before
+  the owner's exit. Registered only before the first run, as devices are.
+- **irqfd:** `SYS_vm_irqfd(vm, efd, vcpu, vector)` hangs a callback on the
+  eventfd's wait queue (`waitqueue_add_callback`, as epoll does). A signal
+  makes `vector` pending on that vCPU (VirtualInterrupt) and nudges it out
+  of the guest if it is in one (the stop handshake's IPI, without the
+  stop), so the vector is offered at the next entry. The callback takes the
+  vCPU's `irq_lock` only.
+
+### Message-signalled interrupts
+
+`SYS_vm_msi(vm, address, data)`: on x86 an MSI's address carries the
+destination APIC id in bits 19:12 and its data the vector in bits 7:0;
+the destination is the vCPU whose index is that id (CPUID 1 reports a
+vCPU's index as its initial APIC id), and the vector is made pending
+there as `SYS_vcpu_irq` makes it. Fixed delivery mode only; a vector below
+32 is `-EINVAL`. AArch64 needs the GIC ITS and refuses with `-ENOTSUP`.
+
 ## Testing strategy
 
 Specified in full in `testing.md`; in outline:

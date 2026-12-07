@@ -1,0 +1,143 @@
+// memfile.cee - Guest memory from a memory file (docs/kernel-services/virtualization/design.md, "/dev/vmm for a VM
+// engine"; roadmap 2.0 VM0).
+//
+// SYS_vm_mem_file gives a guest the page-cache pages of a file its owner opened, on a mount whose cache is its store
+// (ramfs), so nothing evicts them; the owner maps the same file shared, and one frame is the guest's and the owner's
+// at once. guestmem.c keeps the region (vm_mem_add_from): its limits, its place in the list, its rollback; this file
+// is the file's side -- the hold that keeps the file whole while a region has it, and each page, taken from the cache
+// with one reference for the guest.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/object.h", "kernel/pagecache.h", "kernel/process.h", "kernel/syscall.h",
+    "kernel/vfs.h", "hv_internal.h",
+)
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct mount {
+        flags: u32;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        @cname("type")
+        kind: u32;
+        guest_maps: u32;
+        lock: mutex;
+    }
+    struct file {
+        vn: *mut vnode;
+    }
+    struct vm;
+    struct page;
+    const MOUNT_CACHE_IS_STORE: u32 = 2;
+    const VNODE_REG: u32 = 1;
+    const HANDLE_RIGHT_READ: u32 = 1;
+    const HANDLE_RIGHT_WRITE: u32 = 2;
+    @cvalue("HANDLE_RIGHT_VM_MAP")
+    const HANDLE_RIGHT_VM_MAP: u32 = 65536;
+    fn process_current() -> *mut process;
+    fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn vnode_put(vn: *mut vnode);
+    fn pagecache_lock(vn: *mut vnode);
+    fn pagecache_unlock(vn: *mut vnode);
+    fn pagecache_fault_page(vn: *mut vnode, index: u64, dirty: bool, out: *mut *mut page) -> i32;
+    fn vm_mem_add_from(vm: *mut vm, gpa: u64, len: u64, vn: *mut vnode, off: u64) -> i32;
+}
+
+const EBADF: i32 = 9;
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+const PAGE_SIZE: u64 = 4096;
+
+/// The vnode's lock, as a pointer for mutex_lock.
+/// Safety: `vn` is a live vnode.
+unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn).lock as *mut mutex;
+
+/// A region takes the file: one more region holding it (no truncate while any does, vfs_dir.cee and vfs_walk.cee),
+/// and a reference. Under the vnode's lock, which a truncate holds while it asks, so none is between the two.
+/// Safety: `vn` is a live vnode the caller holds a reference to.
+@export("vm_file_hold")
+unsafe fn hold(vn: *mut vnode) -> bool {
+    mutex_lock(lockOf(vn));
+    let v = Ptr.toBorrowMut(vn);
+    v.guest_maps = v.guest_maps.saturatingAdd(1);
+    mutex_unlock(lockOf(vn));
+    kobject_get(vn as *mut kobject);
+    return true;
+}
+
+/// The region is gone: one fewer, and its reference.
+/// Safety: `vn` was held by vm_file_hold.
+@export("vm_file_release")
+unsafe fn release(vn: *mut vnode) {
+    mutex_lock(lockOf(vn));
+    let v = Ptr.toBorrowMut(vn);
+    v.guest_maps = v.guest_maps.saturatingSub(1);
+    mutex_unlock(lockOf(vn));
+    vnode_put(vn);
+}
+
+/// The file's page at byte `off`, with one reference for the guest, or null (past the file's size, or no memory).
+/// Safety: `vn` is held by vm_file_hold.
+@export("vm_file_page")
+unsafe fn filePage(vn: *mut vnode, off: u64) -> *mut page {
+    var p: *mut page = 0 as *mut page;
+    pagecache_lock(vn);
+    let rc = pagecache_fault_page(vn, off / PAGE_SIZE, true, borrow mut p as *mut *mut page);
+    pagecache_unlock(vn);
+    return if (rc == 0) p else 0 as *mut page;
+}
+
+/// SYS_vm_mem_file(vm, gpa, fd, offset, len): guest memory at `gpa`, the pages of the file `fd` from `offset`.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_mem_file")
+unsafe fn sysVmMemFile(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    let table = borrow mut p.handles as *mut handle_table;
+    // Giving the guest memory is VM_MAP, as for SYS_vm_mem.
+    var noRights = false;
+    let vmObj = handle_lookup_rights(
+        table, truncate<i32>(args.a[0]), HANDLE_RIGHT_VM_MAP,
+        borrow mut noRights as *mut bool,
+    );
+    if (vmObj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = vm_from_kobject(vmObj);
+    if (vm.isNull()) {
+        kobject_put(vmObj);
+        return -EBADF as i64;
+    }
+    // The file: read and written, a regular file on a mount whose cache is its store.
+    let fObj = handle_lookup(table, truncate<i32>(args.a[2]), HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
+    if (fObj.isNull()) {
+        kobject_put(vmObj);
+        return -EBADF as i64;
+    }
+    let f = file_from_kobject(fObj);
+    var rc: i32 = 0;
+    if (f.isNull()) {
+        rc = -EBADF;
+    } else {
+        let vn = Ptr.toBorrow(f as *file).vn;
+        let v = Ptr.toBorrow(vn as *vnode);
+        if (v.kind != VNODE_REG || (Ptr.toBorrow(v.mnt as *mount).flags & MOUNT_CACHE_IS_STORE) == 0 ||
+            (args.a[3] & (PAGE_SIZE - 1)) != 0) {
+            rc = -EINVAL;
+        } else {
+            rc = vm_mem_add_from(vm, args.a[1], args.a[4], vn, args.a[3]);
+        }
+    }
+    kobject_put(fObj);
+    kobject_put(vmObj);
+    return rc as i64;
+}

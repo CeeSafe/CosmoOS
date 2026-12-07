@@ -15,7 +15,7 @@
 
 @header(
     "kernel/hv.h", "kernel/bootarchive.h", "kernel/object.h", "kernel/thread.h", "kernel/percpu.h", "kernel/selftest.h",
-    "arch/hv.h", "x86/cpu.h",
+    "arch/hv.h", "x86/cpu.h", "kernel/eventfd.h", "hv_internal.h",
 )
 extern "C" {
     struct vm {
@@ -80,6 +80,15 @@ extern "C" {
     ) -> *mut thread;
     fn thread_join(t: *mut thread) -> i32;
     fn cpu_online_mask() -> u64;
+    fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
+    fn eventfd_obj_create(initval: u64, semaphore: bool, out: *mut *mut kobject) -> i32;
+    fn vm_ioevent(vm: *mut vm, kind: u32, addr: u64, len: u64, efd: *mut kobject) -> i32;
+    fn vm_irqfd(vm: *mut vm, efd: *mut kobject, index: u32, vector: u32) -> i32;
+    struct kobject_io_type {
+        read: extern "C" fn(*mut kobject, *mut void, usize) -> i64;
+        write: extern "C" fn(*mut kobject, *void, usize) -> i64;
+    }
+    fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
 }
 
 const LOAD_GPA: u64 = 0x1000;
@@ -564,6 +573,105 @@ unsafe fn guestSmpPio(reason: *mut *CChar) -> bool {
             return false;
         }
         round += 1;
+    }
+    return true;
+}
+
+/// hv-guest-msi (VM0): the guest halts with interrupts on; an MSI for vector 0x40 to vCPU 0 (address 0xFEE00000,
+/// destination 0) is pending at its next entry, and its handler prints 'M'. One to a vCPU that does not exist is
+/// -ENOENT, one outside the interrupt range -EINVAL.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_msi")
+unsafe fn guestMsi(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_msi.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var e = Exit.create();
+    let first = run(g.v, mut e) && e.kind() == EXIT_HLT;
+    let toNobody = vm_msi(g.vm, 0xFEE05000, 0x40);
+    let outside = vm_msi(g.vm, 0x12345000, 0x40);
+    let sent = vm_msi(g.vm, 0xFEE00000, 0x40);
+    let second = run(g.v, mut e) && e.kind() == EXIT_HLT;
+    let consoleOk = consoleIs(g.vm, "hv-msi", "M");
+    if (!second) {
+        endedAt("hv-msi", e);
+    }
+    dropGuest(g);
+    if (!first) {
+        return failed(reason, "the guest did not halt waiting\0");
+    }
+    if (toNobody != -2 || outside != -22) {
+        return failed(reason, "an MSI to no vCPU is -ENOENT, one outside 0xFEExxxxx -EINVAL\0");
+    }
+    if (sent != 0) {
+        return failed(reason, "vm_msi refused an MSI to vCPU 0\0");
+    }
+    if (!second || !consoleOk) {
+        return failed(reason, "the guest's handler did not take the MSI\0");
+    }
+    return true;
+}
+
+/// An eventfd's count (a read resets it), or -1.
+/// Safety: `efd` is a live eventfd.
+unsafe fn efdTake(efd: *mut kobject) -> i64 {
+    var n: u64 = 0;
+    let read = Ptr.toBorrow(kobject_io_of(efd as *kobject)).read;
+    return if (read(efd, borrow mut n as *mut u64 as *mut void, 8) == 8) truncate<i64>(n) else -1;
+}
+
+/// hv-guest-evchan (VM0): the guest's doorbell (a write to port 0x92) is an ioevent -- its eventfd counts 1 and the
+/// run did not exit for it -- and an irqfd's signal makes vector 0x41 pending, which the guest's handler takes.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_evchan")
+unsafe fn guestEvchan(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    var bell = 0 as *mut kobject;
+    var irq = 0 as *mut kobject;
+    if (eventfd_obj_create(0, false, borrow mut bell as *mut *mut kobject) != 0 ||
+        eventfd_obj_create(0, false, borrow mut irq as *mut *mut kobject) != 0) {
+        return failed(reason, "check failed: eventfd_obj_create\0");
+    }
+    var ok = false;
+    var why: StringView = "\0";
+    let made = makeGuest("tests/hv/guest_evchan.bin\0");
+    if (made.isNull()) {
+        why = "the guest could not be made\0";
+    } else {
+        let g = made ?? { return false; };
+        var e = Exit.create();
+        if (vm_ioevent(g.vm, 0, 0x92, 1, bell) != 0) {
+            why = "vm_ioevent refused port 0x92\0";
+        } else if (vm_irqfd(g.vm, irq, 0, 0x41) != 0) {
+            why = "vm_irqfd refused vector 0x41 on vCPU 0\0";
+        } else if (!run(g.v, mut e) || e.kind() != EXIT_HLT) {
+            endedAt("hv-evchan", e);
+            why = "the doorbell exited, or the guest did not halt waiting\0";
+        } else if (efdTake(bell) != 1) {
+            why = "the doorbell's eventfd did not count the write\0";
+        } else {
+            let one: u64 = 1;
+            let write = Ptr.toBorrow(kobject_io_of(irq as *kobject)).write;
+            write(irq, borrow one as *u64 as *void, 8); // the irqfd: vector 0x41 pending on vCPU 0
+            let ran = run(g.v, mut e) && e.kind() == EXIT_HLT;
+            if (!ran) {
+                endedAt("hv-evchan", e);
+            }
+            if (ran && consoleIs(g.vm, "hv-evchan", "E")) {
+                ok = true;
+            } else {
+                why = "the guest's handler did not take the irqfd's vector\0";
+            }
+        }
+        dropGuest(g); // the VM's release drops the ioevent and the irqfd
+    }
+    kobject_put(bell);
+    kobject_put(irq);
+    if (!ok) {
+        return failed(reason, why);
     }
     return true;
 }
