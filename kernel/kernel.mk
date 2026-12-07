@@ -129,6 +129,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/vcpu.c \
 	kernel-services/virtualization/memfile.c \
 	kernel-services/virtualization/memfiletest.c \
+	kernel-services/virtualization/msi.c \
 	kernel-services/virtualization/hvsys.c \
 	kernel-services/virtualization/hvtest.c \
 	kernel/process/elf.c \

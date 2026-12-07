@@ -80,6 +80,7 @@ extern "C" {
     ) -> *mut thread;
     fn thread_join(t: *mut thread) -> i32;
     fn cpu_online_mask() -> u64;
+    fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
 }
 
 const LOAD_GPA: u64 = 0x1000;
@@ -564,6 +565,42 @@ unsafe fn guestSmpPio(reason: *mut *CChar) -> bool {
             return false;
         }
         round += 1;
+    }
+    return true;
+}
+
+/// hv-guest-msi (VM0): the guest halts with interrupts on; an MSI for vector 0x40 to vCPU 0 (address 0xFEE00000,
+/// destination 0) is pending at its next entry, and its handler prints 'M'. One to a vCPU that does not exist is
+/// -ENOENT, one outside the interrupt range -EINVAL.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_msi")
+unsafe fn guestMsi(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_msi.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var e = Exit.create();
+    let first = run(g.v, mut e) && e.kind() == EXIT_HLT;
+    let toNobody = vm_msi(g.vm, 0xFEE05000, 0x40);
+    let outside = vm_msi(g.vm, 0x12345000, 0x40);
+    let sent = vm_msi(g.vm, 0xFEE00000, 0x40);
+    let second = run(g.v, mut e) && e.kind() == EXIT_HLT;
+    let consoleOk = consoleIs(g.vm, "hv-msi", "M");
+    if (!second) {
+        endedAt("hv-msi", e);
+    }
+    dropGuest(g);
+    if (!first) {
+        return failed(reason, "the guest did not halt waiting\0");
+    }
+    if (toNobody != -2 || outside != -22) {
+        return failed(reason, "an MSI to no vCPU is -ENOENT, one outside 0xFEExxxxx -EINVAL\0");
+    }
+    if (sent != 0) {
+        return failed(reason, "vm_msi refused an MSI to vCPU 0\0");
+    }
+    if (!second || !consoleOk) {
+        return failed(reason, "the guest's handler did not take the MSI\0");
     }
     return true;
 }

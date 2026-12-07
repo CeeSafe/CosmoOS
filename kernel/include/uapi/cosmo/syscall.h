@@ -180,7 +180,8 @@
 #define SYS_umask     111 /* (uint32_t mask) -> the old mask; applied to every creation, native or Linux */
 #define SYS_chroot    112 /* (const char *path) -> 0; PRIV_MOUNT; the working directory moves to it */
 #define SYS_vm_mem_file 113 /* (int vm, uint64_t gpa, int fd, uint64_t offset, uint64_t len) -> 0: guest memory, a ramfs file's pages (VM0) */
-#define SYS_COUNT     114
+#define SYS_vm_msi    114 /* (int vm, uint64_t address, uint64_t data) -> 0: an MSI, x86: to the vCPU the address names (VM0) */
+#define SYS_COUNT     115
 #define COSMO_ID_KEEP   0xffffffffu
 #define COSMO_UTIME_NOW (~(uint64_t)0)
 

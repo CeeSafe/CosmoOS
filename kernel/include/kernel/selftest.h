@@ -601,6 +601,7 @@ bool selftest_hv_guest_dr(const char **reason);
 bool selftest_hv_guest_leaves(const char **reason);
 bool selftest_hv_guest_string(const char **reason);
 bool selftest_hv_mem_file(const char **reason);   /* memfiletest.cee (VM0) */
+bool selftest_hv_guest_msi(const char **reason);  /* hvtest_x86.cee (VM0) */
 bool selftest_hv_guest_smp_pio(const char **reason);
 bool selftest_hv_guest_pm(const char **reason);
 bool selftest_hv_guest_shutdown(const char **reason);
