@@ -91,6 +91,8 @@ PORTS = [
     ("kernel/block/bootvol.cee", "kernel/block/bootvol.c",
      "The boot volume in the boot archive: the installer ISO's copy of the boot partition, a read-only block device "
      "(bootvol.h)", "kernel/include/kernel/bootvol.h", True),
+    ("kernel/memory/asidtest.cee", "kernel/memory/asidtest.c",
+     "The self-test asid-shootdown: a shootdown reaches a CPU that switched away (MEM-7)", None, True),
     ("kernel/memory/bootframes.cee", "kernel/memory/bootframes.c",
      "The physical memory manager's walks of the boot memory map: the deferred frames, and the frames where "
      "boot-time code ran written in place (bootframes.h)", "kernel/include/kernel/bootframes.h", True),
