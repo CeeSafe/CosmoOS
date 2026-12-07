@@ -1,0 +1,67 @@
+// shutdown.cee - Orderly kernel termination. Ported from shutdown.c (roadmap 2.0 VM0, the CeeSafe rule's offset).
+//
+// kernel/shutdown.h declares both functions __noreturn for their C callers; neither returns here, since each ends in
+// arch_cpu_halt_forever(). The header is not included: its enums are taken as the u32s they are passed as.
+
+@header("arch/cpu.h", "arch/irq.h", "arch/shutdown.h", "kernel/smp.h")
+extern "C" {
+    fn smp_stop_others();
+    fn arch_irq_disable();
+    fn arch_emulator_exit(code: u32);
+    fn arch_power_off();
+    fn arch_restart();
+    fn arch_cpu_halt_forever();
+    @cvalue("ARCH_EMULATOR_EXIT_SUCCESS")
+    const ARCH_EMULATOR_EXIT_SUCCESS: u32 = 0x10;
+    @cvalue("ARCH_EMULATOR_EXIT_FAILURE")
+    const ARCH_EMULATOR_EXIT_FAILURE: u32 = 0x11;
+}
+
+/// enum kernel_exit_status and enum kernel_reboot_cmd (kernel/shutdown.h).
+const KERNEL_EXIT_SUCCESS: u32 = 0;
+const KERNEL_REBOOT_RESTART: u32 = 0;
+const KERNEL_REBOOT_POWER_OFF: u32 = 2;
+
+fn say(level: LogLevel, text: StringView) {
+    var out: [u8; 48] = [0; 48];
+    var line = TextWriter.create(mut out[..]);
+    line.text(text);
+    KernelLog.send(level, line);
+}
+
+/// Stops the machine with `status`. Never returns.
+/// Safety: the end of the kernel; any context.
+@export("kernel_shutdown")
+unsafe fn kernelShutdown(status: u32) {
+    var out: [u8; 48] = [0; 48];
+    var line = TextWriter.create(mut out[..]);
+    line.text("shutdown: exit status ");
+    line.decimal(status as u64);
+    KernelLog.send(LogLevel.Info, line);
+    smp_stop_others();
+    arch_irq_disable();
+    // An emulator's exit carries the status to the test harness; it returns where there is none (hardware, Parallels
+    // Desktop, a QEMU without the device). Then the firmware's power-off, and the halt below only where there is
+    // neither.
+    arch_emulator_exit(if (status == KERNEL_EXIT_SUCCESS) ARCH_EMULATOR_EXIT_SUCCESS else ARCH_EMULATOR_EXIT_FAILURE);
+    arch_power_off();
+    say(LogLevel.Info, "shutdown: halting CPU");
+    arch_cpu_halt_forever();
+}
+
+/// Restarts, halts or powers off the machine. Never returns.
+/// Safety: the end of the kernel; any context.
+@export("kernel_reboot")
+unsafe fn kernelReboot(cmd: u32) {
+    if (cmd == KERNEL_REBOOT_POWER_OFF) {
+        kernelShutdown(KERNEL_EXIT_SUCCESS);
+    }
+    say(LogLevel.Info, if (cmd == KERNEL_REBOOT_RESTART) "reboot: restarting system" else "reboot: system halted");
+    smp_stop_others();
+    arch_irq_disable();
+    if (cmd == KERNEL_REBOOT_RESTART) {
+        arch_restart();
+        say(LogLevel.Error, "reboot: no way to restart this machine; halting");
+    }
+    arch_cpu_halt_forever();
+}

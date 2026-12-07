@@ -448,6 +448,7 @@ $(OUT)/kernel-services/vfs/vfs_walk.o $(OUT)/kernel-services/vfs/vfs_walk.analyz
 $(OUT)/kernel-services/virtualization/strio.o $(OUT)/kernel-services/virtualization/strio.analyzed \
 $(OUT)/kernel-services/virtualization/vintr.o $(OUT)/kernel-services/virtualization/vintr.analyzed \
 $(OUT)/kernel-services/virtualization/memfile.o $(OUT)/kernel-services/virtualization/memfile.analyzed \
+$(OUT)/kernel-services/virtualization/vm.o $(OUT)/kernel-services/virtualization/vm.analyzed \
 $(OUT)/kernel-services/virtualization/memfiletest.o $(OUT)/kernel-services/virtualization/memfiletest.analyzed \
 $(OUT)/kernel-services/virtualization/evchan.o $(OUT)/kernel-services/virtualization/evchan.analyzed \
 $(OUT)/kernel-services/virtualization/hvtest_x86.o $(OUT)/kernel-services/virtualization/hvtest_x86.analyzed: \
