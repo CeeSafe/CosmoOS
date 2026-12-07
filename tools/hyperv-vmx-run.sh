@@ -21,12 +21,14 @@ dir='C:\cosmoos-hyperv'
 name=CosmoOS-VMX
 cpus=2
 build=1
+until=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) dir="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
         --cpus) cpus="$2"; shift 2 ;;
         --no-build) build=0; shift ;;
+        --until) until="$2"; shift 2 ;;   # a regular expression the run ends at, as well as the self-tests' verdict
         *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--no-build]" >&2; exit 2 ;;
     esac
 done
@@ -46,7 +48,7 @@ cp tools/hyperv-vmx-run.ps1 "$wdir/"
 # The VM must be off before its disk is replaced: the script turns it off first, so stop it through a short run.
 powershell.exe -NoProfile -Command "Stop-VM -Name '$name' -TurnOff -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$out/cosmoos.img" "$wdir/cosmoos.vhdx"
-ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus"
+ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus" ${until:+-Until "$until"} ${until:+-TimeoutSec 600}
 
 log="$out/hyperv-serial.log"
 tr -d '\r' < "$wdir/serial.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -av '^\s*$' > "$log" || true

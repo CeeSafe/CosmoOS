@@ -553,6 +553,10 @@ THREAD_MARKERS = [
 HVTEST_MARKERS = [
     r"^HVTEST: PASS$",
 ]
+# /dev/vmm for a VM engine (roadmap 2.0 VM0): userland/system/vmmtest.cee maps a guest's memory, takes its
+# doorbell as an ioevent and delivers an MSI. x86-64 only: the guest is x86's, and AArch64 has no GIC ITS yet.
+if ARCH == "x86_64":
+    HVTEST_MARKERS += [r"^HVTEST: vmm ok$"]
 # Machine mode (docs/audit/next-subsystem-machine.md, and the vCPU-threads
 # unit): vmctl builds the device tree, loads by the Image header, answers
 # PSCI and runs each vCPU on its own thread; the C guest reports the machine

@@ -14,7 +14,7 @@
 // (vm_evchan_vcpu_gone), and vm_release every record (vm_evchan_release), so no callback outlives what it touches.
 
 @header(
-    "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/kmalloc.h",
+    "kernel/errno.h", "kernel/eventfd.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/kmalloc.h",
     "kernel/object.h", "kernel/process.h", "kernel/syscall.h", "kernel/wait.h", "arch/hv.h", "hv_internal.h",
 )
 extern "C" {
@@ -72,6 +72,7 @@ extern "C" {
     const IPI_RESCHEDULE: u32 = 0;
     @cvalue("WAIT_CB_FREED")
     const WAIT_CB_FREED: u32 = 1;
+    const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const COSMO_IO_READABLE: u32 = 1;
     fn process_current() -> *mut process;
@@ -81,6 +82,10 @@ extern "C" {
     fn kobject_tryget(obj: *mut kobject) -> bool;
     fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
     fn kobject_poll_wq(obj: *mut kobject, events: u32) -> *mut waitqueue;
+    fn eventfd_obj_create(initval: u64, semaphore: bool, out: *mut *mut kobject) -> i32;
+    fn handle_install(t: *mut handle_table, obj: *mut kobject, rights: u32) -> i32;
+    @cvalue("HANDLE_RIGHT_OWNER")
+    const HANDLE_RIGHT_OWNER: u32 = 28;
     fn kzalloc(size: usize) -> *mut void;
     fn vm_device_register(vm: *mut vm, dev: *mut vm_device) -> i32;
     fn wait_entry_init(e: *mut wait_entry);
@@ -390,3 +395,22 @@ unsafe fn sysIrqfd(a: *mut syscall_args) -> i64 {
     kobject_put(vmObj);
     return r as i64;
 }
+
+/// SYS_eventfd(initval) -> a handle to a new eventfd, read and written: an engine's ioevents and irqfds are eventfds,
+/// and the native API had none (the Linux personality's eventfd2 is its own). No flags yet: blocking, counting.
+/// Safety: the syscall layer's arguments.
+@export("sys_eventfd")
+unsafe fn sysEventfd(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    var obj = 0 as *mut kobject;
+    let rc = eventfd_obj_create(args.a[0] & 0xFFFFFFFF, false, borrow mut obj as *mut *mut kobject);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let p = Ptr.toBorrowMut(process_current());
+    let h = handle_install(borrow mut p.handles as *mut handle_table, obj, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE |
+        HANDLE_RIGHT_OWNER);
+    kobject_put(obj); // the handle's reference, or none
+    return h as i64;
+}
+

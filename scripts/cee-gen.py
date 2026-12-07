@@ -516,6 +516,8 @@ PORTS = [
      "cosmo-seed: the SSH key, the host name and the network from a NoCloud seed (roadmap 1.3 R2)", None, False),
     ("userland/coreutils/sync.cee", "userland/coreutils/sync.c",
      "sync: commit every filesystem to its disk, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
+    ("userland/system/vmmtest.cee", "userland/system/vmmtest.c",
+     "vmmtest: /dev/vmm as a VM engine uses it (roadmap 2.0 VM0's acceptance), a whole user program", None, False),
     ("userland/system/hostname.cee", "userland/system/hostname.c",
      "hostname: print or set the machine's name, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("pkg/pkgparse.cee", "pkg/pkgparse.c",

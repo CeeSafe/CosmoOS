@@ -179,6 +179,9 @@ umount /tmp/snapmnt 2> /tmp/shtest/snap.err2
 vmctl probe || echo "HVTEST: skipped"
 ls /boot/tests/hv/guest_pio.bin > /tmp/shtest/hv.probe 2>&1 && vmctl probe && vmctl run /boot/tests/hv/guest_pio.bin > /tmp/shtest/hv.out && cat /tmp/shtest/hv.out && echo "HVTEST: PASS"
 ls /boot/tests/hv/guest_hvc.bin > /tmp/shtest/hv.probe 2>&1 && vmctl probe && vmctl run /boot/tests/hv/guest_hvc.bin > /tmp/shtest/hv.out && cat /tmp/shtest/hv.out && echo "HVTEST: PASS"
+# /dev/vmm as a VM engine uses it (roadmap 2.0 VM0): guest memory from a memory file the program maps, the
+# guest's doorbell as an ioevent, an MSI; vmmtest prints "HVTEST: vmm ok" (x86-64; it says why elsewhere).
+vmctl probe && vmmtest
 # The machine a guest is handed: vmctl builds the device tree, loads the C
 # guest by its Image header, answers its PSCI, runs the second vCPU it
 # asks for, and stops when it powers off. Every line below came from the
