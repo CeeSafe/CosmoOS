@@ -27,6 +27,11 @@ struct ex_entry {
     int32_t fixup;   /* relative to &entry->fixup */
 };
 
+/* The table's bounds, from the linker scripts (an unreserved name, which
+ * CeeSafe can import: extable.cee). */
+extern const struct ex_entry kernel_ex_table_start[];
+extern const struct ex_entry kernel_ex_table_end[];
+
 /* The fixup address for a faulting PC, or 0 when the PC has none. */
 uintptr_t extable_fixup(uintptr_t pc);
 

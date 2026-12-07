@@ -5809,6 +5809,26 @@ what took the CPUs is not known. The screen-colours matrix's four-CPU
 boot on the same machine that morning passed in 241.3 s. Nothing was
 changed.
 
+A third sighting, 2026-12-07: the CeeSafe port of `cred`, `extable`,
+`modsig` and `ksym` (`1511e885`, ceesafec 0.95.65), its matrix on the
+same machine and container: `test-chaos-x86_64` (23:36-23:41)
+`boot-test: FAIL after 305.5s` and `test-harness-retry-x86_64`
+(23:41-23:46) `FAIL after 305.0s`, `timeout`, all 534 self-tests ok in
+both. Their self-tests took 222102 and 223890 ms (`cosmofs-replay` 37111
+and 38401 ms, `lockdep-graph-bench` 10562 and 10237 ms). The five other
+x86-64 boots of that matrix passed (264.9 to 290.2 s), as did the same
+two boots in the ceesafec 0.95.67 pin's matrix there that evening
+(292.7 and 290.7 s). Just after the failures the host's load was 5.1 on
+8 CPUs, with two `nats-ceesafe-s5` processes outside the container at
+100 % CPU each. The same branch's two boots on a CI-equivalent machine
+(Debian 13, clang 19.1.7, QEMU 10.0.13, i7-8700B, idle) passed in 203.0
+and 203.1 s: 159813 and 159467 ms of self-tests, `cosmofs-replay` 21873
+and 21360 ms, `lockdep-graph-bench` 7235 and 7299 ms. The one-CPU
+`lockdep-graph-bench` was 41 % slower on the shared machine as well,
+so every test was slower there, not only those on several CPUs: the
+host's CPU time, not the four-CPU slow mode (TEST-28, fixed), and not
+the port. Nothing was changed.
+
 ## `rr_dequeue` assertions on two CPUs as the console's session started, AArch64 `test-be`, 2026-11-14
 
 Not a flake: a defect, fixed (S36). Main's run 43523266637 on `24421af8` (the v1.1.1 notes, documentation only),

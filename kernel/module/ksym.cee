@@ -1,0 +1,155 @@
+// ksym.cee - The kernel's exported symbol table and the sorted lookup shared with module export tables, in CeeSafe:
+// the source of kernel/module/ksym.c, which `make cee` generates (docs/kernel/module/design.md; scripts/cee-gen.py).
+// .ksymtab (EXPORT_SYMBOL's entries, between the linker scripts' kernel_ksymtab_start and kernel_ksymtab_end) is
+// read-only, so the index is an array of pointers sorted by name: heap sort, no recursion, no allocation beyond the
+// array. ksym_init builds it once, at boot on one CPU, before any module loads; lookups only read it after. The API
+// is kernel/include/kernel/ksym.h, imported; `unsafe` appears only where its pointers become slices and references.
+
+@header("kernel/ksym.h")
+extern "C" {
+    struct ksym {
+        name: *CChar;
+        addr: usize;
+    }
+    @cvalue("sizeof(struct ksym)")
+    const KSYM_SIZE: usize = 16;
+    /// module.h's, bumped by every ABI change: C's value, not restated here.
+    const COSMO_MODULE_ABI_VERSION: u32;
+    @cname("kernel_ksymtab_start")
+    static TABLE_START: ksym;
+    @cname("kernel_ksymtab_end")
+    static TABLE_END: ksym;
+}
+
+@header("kernel/kmalloc.h", "kernel/log.h", "kernel/panic.h", "kernel/string.h")
+extern "C" {
+    fn kmalloc(size: usize, flags: u32) -> *mut void;
+    fn klog(level: u32, format: *CChar, ...);
+    fn panic(fmt: *CChar, ...); // _Noreturn in C
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    @cvalue("KLOG_INFO")
+    const KLOG_INFO: i32 = 1;
+}
+
+/// The sorted index and its length, written once by ksym_init.
+static mut INDEX: *mut *ksym = 0 as *mut *ksym;
+static mut COUNT: usize = 0;
+
+/// strcmp of two entries' names.
+/// Safety: both point to live entries, whose names are NUL-terminated (ksym_init and module.c check them non-NULL).
+unsafe fn compare(a: *ksym, b: *ksym) -> i32 => strcmp(Ptr.toBorrow(a).name, Ptr.toBorrow(b).name);
+
+/// Safety: every element of `v` points to a live entry with a name.
+unsafe fn siftDown(v: SliceMut<*ksym>, start: usize, end: usize) {
+    var root = start;
+    // 2 * root + 1 < end, written so that it cannot overflow: root < end / 2 and end is a slice length.
+    while (root < end / 2) {
+        var child = 2 * root + 1;
+        if (child + 1 < end && compare(v[child], v[child + 1]) < 0) { child = child + 1; }
+        if (compare(v[root], v[child]) >= 0) { return; }
+        v.swap(root, child);
+        root = child;
+    }
+}
+
+/// Heap sort by name.
+/// Safety: siftDown's.
+unsafe fn sort(v: SliceMut<*ksym>) {
+    let n = v.length;
+    if (n < 2) { return; }
+    var i = n / 2;
+    while (i > 0) {
+        i = i - 1;
+        siftDown(v, i, n);
+    }
+    var end = n - 1;
+    while (end > 0) {
+        v.swap(0, end);
+        siftDown(v, 0, end);
+        end = end - 1;
+    }
+}
+
+/// Binary search of a sorted index: the address, or 0 when no entry has the name.
+/// Safety: every element of `v` points to a live entry with a name, and `name` is NUL-terminated.
+unsafe fn search(v: Slice<*ksym>, name: *CChar) -> usize {
+    var lo: usize = 0;
+    var hi = v.length;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let e = Ptr.toBorrow(v[mid]);
+        let c = strcmp(e.name, name);
+        if (c == 0) { return e.addr; }
+        if (c < 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    return 0;
+}
+
+/// Safety: ksym.h's contract: `v` points to `n` writable pointers to live entries with names.
+@export("ksym_sort")
+unsafe fn sortC(v: *mut *ksym, n: usize) {
+    if (n < 2) { return; }
+    sort(SliceMut.fromRaw(v, n));
+}
+
+/// Safety: `v` points to `n` pointers to live entries with names, sorted by ksym_sort; `name` is NUL-terminated.
+@export("ksym_search")
+unsafe fn searchC(v: **ksym, n: usize, name: *CChar) -> usize {
+    if (n == 0) { return 0; }
+    return search(Slice.fromRaw(v, n), name);
+}
+
+/// Safety: called once, at boot on one CPU, before any module loads (module_init); the linker scripts place whole
+/// entries between the two bounds.
+@export("ksym_init")
+unsafe fn initC() {
+    if (!INDEX.isNull()) { panic("ksym: ksym_init called twice\0".ptr as *CChar); }
+    let start = borrow TABLE_START as *ksym;
+    let bytes = (borrow TABLE_END as *ksym as usize) - (start as usize);
+    let n = bytes / KSYM_SIZE;
+    // n entries of KSYM_SIZE bytes fit in the image, so n pointers' size cannot overflow.
+    let idx = kmalloc(n * 8, 0) as *mut *ksym;
+    if (idx.isNull()) { panic("ksym: cannot allocate export index for %zu symbols\0".ptr as *CChar, n); }
+    let v = SliceMut.fromRaw(idx, n);
+    var i: usize = 0;
+    while (i < n) {
+        let e = start.offset(truncate<isize>(i));
+        if (Ptr.toBorrow(e).name.isNull() || Ptr.toBorrow(e).addr == 0) {
+            panic("ksym: export %zu is malformed\0".ptr as *CChar, i);
+        }
+        v[i] = e;
+        i = i + 1;
+    }
+    sort(v);
+    i = 1;
+    while (i < n) {
+        if (compare(v[i - 1], v[i]) == 0) {
+            panic("ksym: symbol %s exported twice\0".ptr as *CChar, Ptr.toBorrow(v[i]).name);
+        }
+        i = i + 1;
+    }
+    INDEX = idx;
+    COUNT = n;
+    klog(
+        truncate<u32>(KLOG_INFO), "ksym: %zu exported symbols (module ABI v%u)\0".ptr as *CChar, n,
+        COSMO_MODULE_ABI_VERSION,
+    );
+}
+
+/// Safety: `name` is NUL-terminated; INDEX is written only by ksym_init, before any lookup.
+@export("ksym_lookup")
+unsafe fn lookupC(name: *CChar) -> usize {
+    if (INDEX.isNull()) { return 0; }
+    return search(Slice.fromRaw(INDEX as **ksym, COUNT), name);
+}
+
+/// Safety: COUNT is written only by ksym_init, before any reader.
+@export("ksym_count")
+unsafe fn countC() -> usize => COUNT;
+
+/// Safety: INDEX holds COUNT pointers once ksym_init has run; before, COUNT is 0.
+@export("ksym_entry")
+unsafe fn entryC(sortedIndex: usize) -> *ksym {
+    if (sortedIndex >= COUNT) { return 0 as *ksym; }
+    return SliceMut.fromRaw(INDEX, COUNT)[sortedIndex];
+}

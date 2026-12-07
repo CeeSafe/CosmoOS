@@ -58,7 +58,7 @@ struct ksym { const char *name; uintptr_t addr; };
 ```
 
 The kernel linker script keeps `.ksymtab` (with `KEEP`) between
-`__ksymtab_start` and `__ksymtab_end` inside the read-only segment.
+`kernel_ksymtab_start` and `kernel_ksymtab_end` inside the read-only segment.
 `ksym_init()` builds a sorted pointer index over it (heap sort; the
 table itself is read-only) for binary search. A module's `.ksymtab`
 section, if present, becomes that module's export table after

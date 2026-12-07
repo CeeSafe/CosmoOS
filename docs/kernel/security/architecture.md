@@ -11,7 +11,7 @@ primitives that make module signing possible. Everything else section
 ## Where it sits
 
 ```text
-    kernel/module/modsig.c  ──►  keyring_find()  ──►  ed25519_verify()  ──►  sha512()
+    kernel/module/modsig.cee ─►  keyring_find()  ──►  ed25519_verify()  ──►  sha512()
                                  kernel/security/keyring.c   ed25519.c        sha512.c
                                         ▲
                                         │ generated at build

@@ -62,7 +62,7 @@ not declare.
 Purpose: make a function or object visible to modules by name. Emits a
 `static const struct ksym { const char *name; uintptr_t addr; }` into
 section `.ksymtab`. In the kernel the linker script keeps the section
-between `__ksymtab_start`/`__ksymtab_end` in the read-only segment; in
+between `kernel_ksymtab_start`/`kernel_ksymtab_end` in the read-only segment; in
 a module it becomes that module's export table. On non-ELF hosts (the
 macOS host tests) the macro degrades to a `STATIC_ASSERT`.
 Rules: a module's export may not repeat and may not shadow a kernel
@@ -291,7 +291,7 @@ rodata), `exports`/`nr_exports`, `deps[]`/`nr_deps`, `refs`,
 private continuation `struct module_priv` holds the sorted export
 index.
 
-## Export table (`kernel/include/kernel/ksym.h`, `kernel/module/ksym.c`)
+## Export table (`kernel/include/kernel/ksym.h`, `kernel/module/ksym.cee`)
 
 ### `void ksym_init(void)`
 
@@ -314,7 +314,7 @@ The sort and search shared with module export tables: in-place heap
 sort of pointers by name; binary search returning the address or 0.
 Pure.
 
-## Signatures (`kernel/include/kernel/modsig.h`, `kernel/module/modsig.c`)
+## Signatures (`kernel/include/kernel/modsig.h`, `kernel/module/modsig.cee`)
 
 ### `struct modsig_trailer`
 

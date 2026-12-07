@@ -309,7 +309,7 @@ described where the native object it reaches is:
 | `mount`, `umount2` | `vfs_mount_at`/`vfs_umount_at`: `docs/kernel-services/vfs/api.md` |
 | `reboot`, `settimeofday`, `clock_settime` | `SYS_reboot` and the wall clock, under privileges: `design.md` here, `docs/kernel/security/design.md` |
 | `getrlimit`, `setrlimit`, `prlimit64` | rlimits: `docs/kernel/process/api.md`, `docs/kernel/security/api.md` |
-| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `getresuid`, `setresgid`, `getresgid`, `getgroups`, `setgroups` | credentials (`kernel/process/cred.c`): `docs/kernel/process/api.md`, `docs/kernel/security/` |
+| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `getresuid`, `setresgid`, `getresgid`, `getgroups`, `setgroups` | credentials (`kernel/process/cred.cee`): `docs/kernel/process/api.md`, `docs/kernel/security/` |
 
 ### Explicit `-ENOSYS`
 

@@ -4037,3 +4037,16 @@ See the [history index](README.md).
   - Backlog: BUILD-12 (Homebrew clang 23's new warning) and BUILD-13 (no
     analysis baseline for the Mac's current Apple clang).
   - Report: `docs/audit/2026-12-07-ceesafec-0.95.67-report.md`.
+- **CeeSafe port, first batch: cred, extable, modsig and ksym (2026-12-07).**
+  - The owner's porting unit, its "pure-logic batch": four kernel C files
+    (307 lines) become `cred.cee`, `extable.cee`, `modsig.cee` and
+    `ksym.cee`, unchanged in behaviour, their C layouts checked by
+    `@cvalue`. The linker scripts' reserved `__ex_table_*` and
+    `__ksymtab_*` bounds are renamed `kernel_ex_table_*` and
+    `kernel_ksymtab_*`.
+  - Raised CeeSafe ADRs 0327 (`--target uefi`) and 0328 (imports of
+    reserved C names), released in ceesafec 0.95.67.
+  - Backlog: BOOT-11 (`keyring.c`, compiled into the UEFI loader, stays
+    C). Flakes: a third sighting of the shared Linux host's x86-64 300 s
+    timeouts.
+  - Report: `docs/audit/2026-12-07-cee-port-cred-extable-modsig-ksym-report.md`.
