@@ -75,6 +75,8 @@ PORTS = [
      "The block layer's self-tests: blk-queue, blk-segments, blk-timeout, blk-timeout-skew", None, True),
     ("kernel/block/parttest.cee", "kernel/block/parttest.c",
      "The partitions' self-test: blk-gpt", None, True),
+    ("kernel-services/virtualization/vintr.cee", "kernel-services/virtualization/vintr.c",
+     "VirtualInterrupt: the per-vCPU pending vector set (hv_internal.h)", None, True),
     ("kernel-services/virtualization/strio.cee", "kernel-services/virtualization/strio.c",
      "x86 string I/O, one element at a time (hv_internal.h)", None, False),
     ("kernel-services/virtualization/hvtest_x86.cee", "kernel-services/virtualization/hvtest_x86.c",
