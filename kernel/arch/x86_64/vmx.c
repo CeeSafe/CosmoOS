@@ -169,8 +169,8 @@ struct arch_hv_vcpu {
     unsigned unknown_exits;
     void *fpu, *fpu_raw;
     /* the last exit, cached for the decoder */
-    uint32_t exit_reason, exit_intr_info, exit_instr_len;
-    uint64_t exit_qual, exit_gpa;
+    uint32_t exit_reason, exit_intr_info, exit_instr_len, exit_instr_info;
+    uint64_t exit_qual, exit_gpa, exit_vm_error;
 };
 
 struct vmx_cpu {
@@ -948,9 +948,11 @@ static void save_guest_state(struct arch_hv_vcpu *v)
     s->gdtr.limit = (uint32_t)vmread(VMCS_GUEST_GDTR_LIMIT);
     s->idtr.base = vmread(VMCS_GUEST_IDTR_BASE);
     s->idtr.limit = (uint32_t)vmread(VMCS_GUEST_IDTR_LIMIT);
-    s->cr0 = vmread(VMCS_CR0_READ_SHADOW);
+    /* A bit the guest owns (clear in the mask) is the guest's field; a masked bit is the shadow's (what it was let see). */
+    uint64_t m0 = vmread(VMCS_CR0_MASK), m4 = vmread(VMCS_CR4_MASK);
+    s->cr0 = (vmread(VMCS_GUEST_CR0) & ~m0) | (vmread(VMCS_CR0_READ_SHADOW) & m0);
     s->cr3 = vmread(VMCS_GUEST_CR3);
-    s->cr4 = vmread(VMCS_CR4_READ_SHADOW);
+    s->cr4 = (vmread(VMCS_GUEST_CR4) & ~m4) | (vmread(VMCS_CR4_READ_SHADOW) & m4);
     s->dr7 = vmread(VMCS_GUEST_DR7);
     s->rsp = vmread(VMCS_GUEST_RSP);
     s->rip = vmread(VMCS_GUEST_RIP);
@@ -1039,7 +1041,7 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->kind = HV_EXIT_FAIL;
         out->fail.code = reason;
         out->fail.info1 = v->exit_qual;
-        out->fail.info2 = vmread(VMCS_INSTRUCTION_ERROR);
+        out->fail.info2 = v->exit_vm_error;
         return 0;
     }
     switch (reason) {
@@ -1086,7 +1088,7 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         if (io.string && g_ins_outs_info) {
             /* VM-exit instruction information: bits 9:7 the address size
              * (0 16-bit, 1 32-bit, 2 64-bit), bits 17:15 the segment. */
-            uint32_t info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);
+            uint32_t info = v->exit_instr_info;
             unsigned as = (info >> 7) & 7u;
             out->io.addr_bytes = as == 0 ? 2 : as == 1 ? 4 : as == 2 ? 8 : 0;
             out->io.seg = (uint8_t)((info >> 15) & 7u);
@@ -1242,6 +1244,8 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     v->exit_instr_len = (uint32_t)vmread(VMCS_EXIT_INSTR_LEN);
     v->exit_intr_info = (uint32_t)vmread(VMCS_EXIT_INTR_INFO);
     v->exit_gpa = vmread(VMCS_GUEST_PHYS_ADDR);
+    v->exit_instr_info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);   /* the decoder runs after the restore: */
+    v->exit_vm_error = vmread(VMCS_INSTRUCTION_ERROR);            /* no VMREAD there (another VMCS may be current) */
     save_guest_state(v);
     /* An external interrupt exits with the host's IDT not yet consulted:
      * restoring the flags below runs the host handler. */

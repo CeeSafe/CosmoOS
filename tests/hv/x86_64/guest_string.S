@@ -3,6 +3,8 @@
  * (docs/kernel-services/virtualization/testing.md; roadmap C1, VIRT-2). Loaded
  * at 0x1000.
  *
+ *   rep outsb with CX 0: no element, and the guest goes on (it would exit at the
+ *       same instruction forever if RIP did not pass it)
  *   rep outsb "STR" forward to 0xE9 (the kernel's console device: done in the kernel)
  *   rep outsb "ab" backward (DF set) to 0xE9: "ba"
  *   rep insb 2 bytes from port 0x80, which no device claims: each element exits to
@@ -23,6 +25,9 @@ _start:
     movw $0xE9, %dx
 
     cld
+    movw $msg, %si
+    xorw %cx, %cx
+    rep outsb                          /* nothing: CX is 0 */
     movw $msg, %si
     movw $3, %cx
     rep outsb

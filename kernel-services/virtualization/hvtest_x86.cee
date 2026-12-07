@@ -336,6 +336,10 @@ unsafe fn guestString(reason: *mut *CChar) -> bool {
     var f = Exit.create();
     let pran = run(p.v, mut f);
     let pageOk = consoleIs(p.vm, "hv-string", "PAGE");
+    // The guest turned paging on itself (no exit: PG is the guest's under unrestricted guest), so the CR0 its owner
+    // reads back has PG: a backend that kept only what the owner set (the read shadow) would say paging is off.
+    let regsOk = vcpu_get_regs(p.v, rp) == 0;
+    let pagingSeen = regsOk && (Ptr.toBorrow(rp as *cosmo_vcpu_regs).cr0 & 0x80000000) != 0;
     if (f.kind() != EXIT_HLT) {
         endedAt("hv-string: the paged guest", f);
     }
@@ -345,6 +349,9 @@ unsafe fn guestString(reason: *mut *CChar) -> bool {
     }
     if (!pageOk) {
         return failed(reason, "the paged guest printed something else\0");
+    }
+    if (!pagingSeen) {
+        return failed(reason, "the CR0 read back lost the guest's own CR0.PG\0");
     }
     return true;
 }

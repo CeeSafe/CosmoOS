@@ -291,6 +291,7 @@ static spinlock_t g_shootdown_lock = SPINLOCK_INIT("shootdown");
 static vaddr_t g_shootdown_va;
 static size_t g_shootdown_len;
 static uint16_t g_shootdown_tag;   /* the space's PCID; 0: the kernel's, or no tags */
+static paddr_t g_shootdown_root;   /* and its tables: a CPU running it may hold it under an older tag */
 /* Who has acknowledged, a bit per CPU rather than a count: when the
  * deadline passes, the panic can name the CPUs that did not and say what
  * each was doing (docs/testing/flakes.md, "the TLB shootdown deadline"). */
@@ -319,7 +320,8 @@ void arch_mmu_shootdown_ipi_handler(void)
     barrier();
     if (tag != 0) {
         struct arch_mmu_context c = { 0 };
-        c.asid = tag;   /* only the tag is read: a CPU not running the space still holds its entries */
+        c.asid = tag;   /* the tag: a CPU not running the space still holds its entries */
+        c.root = g_shootdown_root;
         arch_mmu_invalidate(&c, va, len);
     } else {
         arch_mmu_invalidate(NULL, va, len);
@@ -409,6 +411,7 @@ void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, siz
     g_shootdown_va = va;
     g_shootdown_len = len;
     g_shootdown_tag = (x86_cpu_info()->pcide && ctx != NULL) ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
+    g_shootdown_root = ctx != NULL ? ctx->root : 0;
     __atomic_store_n(&g_shootdown_acked, 0, __ATOMIC_RELEASE);
     g_shootdown_stats[arch_cpu_id()].initiated++;
 
@@ -676,12 +679,23 @@ void arch_mmu_invalidate(const struct arch_mmu_context *ctx, vaddr_t va, size_t 
     if (x86_cpu_info()->pcide) {
         uint16_t tag = ctx != NULL ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
         if (tag != 0) {
-            /* A user space's tag, current on this CPU or not. */
+            /* A user space's tag, current on this CPU or not -- and, when this
+             * CPU runs the space, whatever tag it runs it under: a CPU that has
+             * not switched since a rollover runs it under the old generation's
+             * tag while the space already has a new one elsewhere (the only
+             * space such a CPU holds anything of: asid.h). INVLPG reaches the
+             * current PCID. */
+            bool here = ctx->root != 0 && (read_cr3() & CR3_ADDR_MASK) == ctx->root;
             if (len <= 64 * PAGE_SIZE) {
-                for (vaddr_t v = page_align_down(va); v < va + len; v += PAGE_SIZE)
+                for (vaddr_t v = page_align_down(va); v < va + len; v += PAGE_SIZE) {
                     invpcid(INVPCID_ADDRESS, tag, v);
+                    if (here)
+                        __asm__ volatile("invlpg (%0)" : : "r"(v) : "memory");
+                }
             } else {
                 invpcid(INVPCID_CONTEXT, tag, 0);
+                if (here)
+                    __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");   /* the current PCID */
             }
             return;
         }

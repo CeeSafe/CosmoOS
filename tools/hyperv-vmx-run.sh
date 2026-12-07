@@ -35,7 +35,7 @@ command -v qemu-img >/dev/null || { echo "hyperv-vmx-run: needs qemu-img (apt in
 
 out=out/x86_64-debug
 wdir=$(wslpath -u "$dir")
-mkdir -p "$wdir"
+mkdir -p "$wdir" "$out"   # $out for the build's log, before a first build makes it
 if [ "$build" = 1 ]; then
     make -j"$(nproc)" ARCH=x86_64 image > "$out/hyperv-build.log" 2>&1 || { tail -30 "$out/hyperv-build.log"; exit 1; }
 fi

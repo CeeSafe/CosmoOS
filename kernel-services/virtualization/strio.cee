@@ -268,7 +268,9 @@ unsafe fn stringIo(
             return 1;
         }
     }
-    if (count == 0 && !rep) {
+    if (count == 0) {
+        // Done -- including a REP whose count was 0 to begin with: no element, and the instruction is passed, as the
+        // CPU passes it. (Where an element ended it, RIP is already past; setting it again changes nothing.)
         arch_hv_vcpu_set_rip(arch, nextRip);
     }
     return 0;
