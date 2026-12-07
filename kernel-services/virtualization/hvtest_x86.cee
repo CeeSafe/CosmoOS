@@ -1,0 +1,562 @@
+// hvtest_x86.cee - the x86 guest tests of roadmap 1.2 C1 (docs/kernel-services/virtualization/testing.md):
+//
+//   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
+//   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASTR")
+//   hv-guest-string   INS/OUTS element by element, the owner answering two INS elements, and a 32-bit paged guest's
+//                     OUTS from an address only its paging maps (guest_string.S "STRbaxy", guest_string_pg.S "PAGE")
+//   hv-guest-smp-pio  two vCPUs of one VM at once, each on its own host CPU where they are real, writing 2000 words
+//                     to one kernel device model; every write lands once, in order (VIRT-3)
+//
+// Built on x86-64 only (kernel/arch/x86_64/arch.mk). A guest is made from the public API as hvtest.c's make_guest
+// makes one: 1 MiB at 0, the image at 0x1000, vCPU 0 entering there. The vCPU's registers and an exit are C state:
+// they live in zeroed slots of words the size of struct cosmo_vcpu_regs (448 bytes) and struct cosmo_vm_exit (64),
+// reached through their pointers. An exit's `io` is in an anonymous union CeeSafe cannot name, so it is read at its
+// uapi offsets (syscall.h: kind at 0, rip at 8, io.port at 16, size 18, write 19, string 20, rep 21, value at 24).
+
+@header(
+    "kernel/hv.h", "kernel/bootarchive.h", "kernel/object.h", "kernel/thread.h", "kernel/percpu.h", "kernel/selftest.h",
+    "arch/hv.h", "x86/cpu.h",
+)
+extern "C" {
+    struct vm {
+        obj: kobject;
+    }
+    struct vcpu {
+        obj: kobject;
+    }
+    struct thread;
+    struct cosmo_vm_exit;
+    struct hv_caps {
+        present: bool;
+    }
+    struct x86_cpu_info {
+        tcg: bool;
+    }
+    struct cosmo_vcpu_seg {
+        selector: u16;
+        attrib: u16;
+        limit: u32;
+        base: u64;
+    }
+    struct cosmo_vcpu_regs {
+        rsp: u64;
+        rip: u64;
+        cs: cosmo_vcpu_seg;
+        ds: cosmo_vcpu_seg;
+        es: cosmo_vcpu_seg;
+        fs: cosmo_vcpu_seg;
+        gs: cosmo_vcpu_seg;
+        ss: cosmo_vcpu_seg;
+        cr0: u64;
+    }
+    struct vm_device {
+        name: *CChar;
+        pio_base: u16;
+        pio_count: u16;
+        pio: extern "C" fn(*mut vm_device, u16, bool, u32, *mut u32) -> i32;
+        priv: *mut void;
+    }
+
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    @cname("x86_cpu_info")
+    fn cpuInfo() -> *x86_cpu_info;
+    fn bootarchive_find(name: *CChar, data: *mut *void, size: *mut usize) -> bool;
+    fn vm_create(ownerUid: u32, memLimit: u64, out: *mut *mut vm) -> i32;
+    fn vm_mem_add(vm: *mut vm, gpa: u64, len: u64) -> i32;
+    fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
+    fn vm_console_read(vm: *mut vm, buf: *mut void, len: usize) -> usize;
+    fn vm_device_register(vm: *mut vm, dev: *mut vm_device) -> i32;
+    fn vcpu_create(vm: *mut vm, index: u32, out: *mut *mut vcpu) -> i32;
+    fn vcpu_get_regs(v: *mut vcpu, out: *mut cosmo_vcpu_regs) -> i32;
+    fn vcpu_set_regs(v: *mut vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn vcpu_run(v: *mut vcpu, exit: *mut cosmo_vm_exit) -> i32;
+    fn thread_create_on(
+        entry: extern "C" fn(*mut void),
+        arg: *mut void,
+        name: *CChar,
+        priority: i32,
+        affinity: u64,
+    ) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    fn cpu_online_mask() -> u64;
+}
+
+const LOAD_GPA: u64 = 0x1000;
+const MEM_LEN: u64 = 1 << 20;
+const HV_VM_MEM_MAX: u64 = 1 << 40; // no limit beyond the VM's own regions: what make_guest asks for
+const EXIT_HLT: u32 = 1;
+const EXIT_IO: u32 = 2;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const REGS_WORDS: usize = 56;
+const EXIT_WORDS: usize = 8;
+const SMP_PORT: u16 = 0x90;
+const SMP_WRITES: u32 = 2000;
+const ROUNDS: u32 = 4;
+
+/// A failed check: its reason, for the runner's report, and false.
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        put(Ptr.toBorrowMut(reason), why.ptr as *CChar);
+    }
+    return false;
+}
+
+fn put(slot: borrow mut *CChar, why: *CChar) {
+    slot = why;
+}
+
+fn info(text: StringView) {
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text(text);
+    KernelLog.send(LogLevel.Info, line);
+}
+
+/// No backend: the test passes, saying so, as hvtest.c's skip_without_backend does.
+/// Safety: hv_caps() is the boot's probe, never null; `reason` is the runner's.
+fn noBackend(reason: *mut *CChar) -> bool {
+    let present = unsafe { Ptr.toBorrow(hvCaps()).present };
+    if (!present) {
+        info("selftest: hv: skipped: no backend");
+        unsafe {
+            put(Ptr.toBorrowMut(reason), 0 as *CChar);
+        }
+    }
+    return !present;
+}
+
+/// A guest made as hvtest.c's make_guest makes one.
+struct Guest {
+    vm: *mut vm;
+    v: *mut vcpu;
+}
+
+/// Safety: `image` is zero-terminated.
+unsafe fn makeGuest(image: StringView) -> Guest? {
+    var data: *void = 0 as *void;
+    var size: usize = 0;
+    if (!bootarchive_find(image.ptr as *CChar, borrow mut data as *mut *void, borrow mut size as *mut usize)) {
+        return null;
+    }
+    var vm: *mut vm = 0 as *mut vm;
+    if (vm_create(0, HV_VM_MEM_MAX, borrow mut vm as *mut *mut vm) != 0) {
+        return null;
+    }
+    var v: *mut vcpu = 0 as *mut vcpu;
+    var rc = vm_mem_add(vm, 0, MEM_LEN);
+    if (rc == 0) {
+        rc = vm_mem_write(vm, LOAD_GPA, data, size);
+    }
+    if (rc == 0) {
+        rc = vcpu_create(vm, 0, borrow mut v as *mut *mut vcpu);
+    }
+    if (rc == 0) {
+        rc = setRip(v, LOAD_GPA);
+    }
+    if (rc != 0) {
+        if (!v.isNull()) {
+            kobject_put(borrow mut Ptr.toBorrowMut(v).obj as *mut kobject);
+        }
+        kobject_put(borrow mut Ptr.toBorrowMut(vm).obj as *mut kobject);
+        return null;
+    }
+    return Some(Guest { vm: vm, v: v });
+}
+
+/// Safety: `g` came from makeGuest and is dropped once.
+unsafe fn dropGuest(g: Guest) {
+    kobject_put(borrow mut Ptr.toBorrowMut(g.v).obj as *mut kobject);
+    kobject_put(borrow mut Ptr.toBorrowMut(g.vm).obj as *mut kobject);
+}
+
+/// Safety: `v` is a live vCPU not running.
+unsafe fn setRip(v: *mut vcpu, rip: u64) -> i32 {
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    let rc = vcpu_get_regs(v, rp);
+    if (rc != 0) {
+        return rc;
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.rip = rip;
+    return vcpu_set_regs(v, rp as *cosmo_vcpu_regs);
+}
+
+/// An exit's slot and its fields at their uapi offsets.
+struct Exit {
+    w: [u64; EXIT_WORDS];
+}
+
+impl Exit {
+    fn create() -> Exit => Exit { w: [0u64; EXIT_WORDS] };
+    fn kind(borrow this) -> u32 => truncate<u32>(this.w[0]);
+    fn rip(borrow this) -> u64 => this.w[1];
+    fn port(borrow this) -> u16 => truncate<u16>(this.w[2]);
+    fn size(borrow this) -> u8 => truncate<u8>(this.w[2] >> 16);
+    fn write(borrow this) -> bool => truncate<u8>(this.w[2] >> 24) != 0;
+    fn string(borrow this) -> bool => truncate<u8>(this.w[2] >> 32) != 0;
+    fn rep(borrow this) -> bool => truncate<u8>(this.w[2] >> 40) != 0;
+    fn setValue(borrow mut this, value: u32) {
+        this.w[3] = (this.w[3] & 0xFFFFFFFF00000000) | (value as u64);
+    }
+}
+
+/// Safety: `v` is a live vCPU; `e` is its exit slot.
+unsafe fn run(v: *mut vcpu, e: borrow mut Exit) -> bool =>
+    vcpu_run(v, borrow mut e.w as *mut [u64; EXIT_WORDS] as *mut cosmo_vm_exit) == 0;
+
+/// Whether the guest's console holds exactly `expect`; a warning with what it holds when not.
+/// Safety: `vm` is live.
+unsafe fn consoleIs(vm: *mut vm, test: StringView, expect: StringView) -> bool {
+    var buf: [u8; 64] = [0; 64];
+    let n = vm_console_read(vm, borrow mut buf as *mut [u8; 64] as *mut void, 63);
+    let got = buf[..n];
+    if (got == expect.bytes()) {
+        return true;
+    }
+    var out: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: ");
+    line.text(test);
+    line.text(": console \"");
+    line.bytes(got);
+    line.text("\", expected \"");
+    line.text(expect);
+    line.text("\"");
+    KernelLog.send(LogLevel.Warn, line);
+    return false;
+}
+
+/// The run ended other than at HLT: say how, for the report.
+fn endedAt(test: StringView, e: borrow Exit) {
+    var out: [u8; 128] = [0; 128];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: ");
+    line.text(test);
+    line.text(": the run ended with exit kind ");
+    line.decimal(e.kind() as u64);
+    line.text(" at pc 0x");
+    line.hex(e.rip(), 1);
+    KernelLog.send(LogLevel.Warn, line);
+}
+
+/// One guest run to HLT, its console then exactly `expect`.
+/// Safety: `reason` is the runner's; `image` is zero-terminated.
+unsafe fn haltsPrinting(reason: *mut *CChar, test: StringView, image: StringView, expect: StringView) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest(image) ?? { return failed(reason, "the guest could not be made\0"); };
+    var e = Exit.create();
+    let ran = run(g.v, mut e);
+    let consoleOk = consoleIs(g.vm, test, expect);
+    if (e.kind() != EXIT_HLT) {
+        endedAt(test, e);
+    }
+    dropGuest(g);
+    if (!ran) {
+        return failed(reason, "vcpu_run refused the guest\0");
+    }
+    if (e.kind() != EXIT_HLT) {
+        return failed(reason, "the guest did not halt\0");
+    }
+    if (!consoleOk) {
+        return failed(reason, "the guest printed something else\0");
+    }
+    return true;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_dr")
+unsafe fn guestDr(reason: *mut *CChar) -> bool =>
+    haltsPrinting(reason, "hv-dr", "tests/hv/guest_dr.bin\0", "11GWT");
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_leaves")
+unsafe fn guestLeaves(reason: *mut *CChar) -> bool =>
+    haltsPrinting(reason, "hv-leaves", "tests/hv/guest_leaves.bin\0", "MVNASTR");
+
+/// REP INSB answered by the test element by element, then a 32-bit paged guest (PE, flat segments; its page tables
+/// alias 4 MiB to 0) whose OUTS reads through its paging.
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_string")
+unsafe fn guestString(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_string.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var e = Exit.create();
+    let owner: [u32; 2] = ['x' as u32, 'y' as u32];
+    var answered: u32 = 0;
+    while (answered < 2) {
+        if (!run(g.v, mut e)) {
+            dropGuest(g);
+            return failed(reason, "vcpu_run refused the guest\0");
+        }
+        if (!(e.kind() == EXIT_IO && e.port() == 0x80 && !e.write() && e.string() && e.rep() && e.size() == 1)) {
+            endedAt("hv-string", e);
+            dropGuest(g);
+            return failed(reason, "an INS element did not come to the owner\0");
+        }
+        e.setValue(owner[answered as usize]);
+        answered += 1;
+    }
+    let ran = run(g.v, mut e);
+    let consoleOk = consoleIs(g.vm, "hv-string", "STRbaxy");
+    dropGuest(g);
+    if (!ran || e.kind() != EXIT_HLT) {
+        return failed(reason, "the guest did not halt after its INS\0");
+    }
+    if (!consoleOk) {
+        return failed(reason, "the guest printed something else\0");
+    }
+
+    let p = makeGuest("tests/hv/guest_string_pg.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    if (vcpu_get_regs(p.v, rp) != 0) {
+        dropGuest(p);
+        return failed(reason, "vcpu_get_regs failed\0");
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.cr0 = 0x11; // PE | ET
+    flat(mut r.cs, 0x8, 0xC09B);
+    flat(mut r.ds, 0x10, 0xC093);
+    flat(mut r.es, 0x10, 0xC093);
+    flat(mut r.ss, 0x10, 0xC093);
+    flat(mut r.fs, 0x10, 0xC093);
+    flat(mut r.gs, 0x10, 0xC093);
+    r.rsp = 0x8000;
+    if (vcpu_set_regs(p.v, rp as *cosmo_vcpu_regs) != 0) {
+        dropGuest(p);
+        return failed(reason, "vcpu_set_regs refused protected mode\0");
+    }
+    var f = Exit.create();
+    let pran = run(p.v, mut f);
+    let pageOk = consoleIs(p.vm, "hv-string", "PAGE");
+    if (f.kind() != EXIT_HLT) {
+        endedAt("hv-string: the paged guest", f);
+    }
+    dropGuest(p);
+    if (!pran || f.kind() != EXIT_HLT) {
+        return failed(reason, "the paged guest did not halt\0");
+    }
+    if (!pageOk) {
+        return failed(reason, "the paged guest printed something else\0");
+    }
+    return true;
+}
+
+/// A flat 4 GiB segment.
+fn flat(s: borrow mut cosmo_vcpu_seg, selector: u16, attrib: u16) {
+    s.selector = selector;
+    s.attrib = attrib;
+    s.limit = 0xFFFFFFFF;
+    s.base = 0;
+}
+
+// --- hv-guest-smp-pio (VIRT-3) ---
+//
+// The device checks the doublewords each vCPU writes (guest_smp_pio.S): bit 31 the vCPU's index, bits 30:16 its own
+// iteration count (ESI), bits 15:0 the loop count (CX). Each vCPU's entries are touched by that vCPU's writes only;
+// what both touch is atomic. The device lives in a static slot as C state (struct vm_device, under 256 bytes).
+
+static mut DEV_SLOT: [u64; 32] = [0; 32];
+static INSIDE: AtomicU32 = AtomicU32.constant(0);
+static OVERLAPPED: AtomicU32 = AtomicU32.constant(0);
+static OTHER: AtomicU32 = AtomicU32.constant(0);
+static mut WRITES: [u32; 2] = [0; 2];
+static mut SEEN: [bool; 2] = [false; 2];
+static mut LAST_SI: [u32; 2] = [0; 2];
+static mut LAST_CX: [u32; 2] = [0; 2];
+static mut LOST: [u32; 2] = [0; 2];
+static mut REPEATED: [u32; 2] = [0; 2];
+static mut DISTURBED: [u32; 2] = [0; 2];
+static mut FIRST_BAD: [u32; 2] = [0; 2];
+static mut BEFORE_BAD: [u32; 2] = [0; 2];
+
+/// Safety: called by vmdev_pio for port 0x90 of the VM the device is registered with.
+@callback
+unsafe fn smpPio(d: *mut vm_device, port: u16, write: bool, size: u32, value: *mut u32) -> i32 {
+    if (INSIDE.fetchAdd(1) > 0) {
+        OVERLAPPED.storeWith(1, StoreOrdering.Release);
+    }
+    if (write && size == 4) {
+        let w = Ptr.toBorrow(value as *u32);
+        let who = (w >> 31) as usize;
+        let si = (w >> 16) & 0x7FFF;
+        let cx = w & 0xFFFF;
+        let esi = if (SEEN[who]) LAST_SI[who].wrappingAdd(1) else 0;
+        let ecx = if (SEEN[who]) LAST_CX[who].wrappingSub(1) else SMP_WRITES;
+        var bad = false;
+        if (si > esi) {
+            LOST[who] = LOST[who].saturatingAdd(si - esi);
+            bad = true;
+        } else if (si < esi) {
+            REPEATED[who] = REPEATED[who].saturatingAdd(1);
+            bad = true;
+        } else if (cx != ecx) {
+            DISTURBED[who] = DISTURBED[who].saturatingAdd(1);
+            bad = true;
+        }
+        if (bad && FIRST_BAD[who] == 0) {
+            FIRST_BAD[who] = w | 0x40000000; // never 0 once set: bit 30 is otherwise ESI's 15th
+            BEFORE_BAD[who] = (LAST_SI[who] << 16) | LAST_CX[who];
+        }
+        WRITES[who] = WRITES[who].saturatingAdd(1);
+        SEEN[who] = true;
+        LAST_SI[who] = si;
+        LAST_CX[who] = cx;
+    } else if (write) {
+        OTHER.fetchAdd(1);
+    } else {
+        put32(Ptr.toBorrowMut(value), 0);
+    }
+    INSIDE.fetchSub(1);
+    return 0;
+}
+
+fn put32(slot: borrow mut u32, v: u32) {
+    slot = v;
+}
+
+/// A runner's vCPU, its result and its exit.
+struct Runner {
+    v: *mut vcpu;
+    ok: bool;
+    e: Exit;
+}
+
+/// Safety: `arg` is a live Runner the test joins before reading.
+@callback
+unsafe fn runnerMain(arg: *mut void) {
+    let r = Ptr.toBorrowMut(arg as *mut Runner);
+    r.ok = run(r.v, mut r.e);
+}
+
+/// Safety: no runner thread is alive, so nothing else touches the device's statics.
+fn resetDevice() {
+    unsafe {
+        DEV_SLOT = [0; 32];
+        WRITES = [0; 2];
+        SEEN = [false; 2];
+        LAST_SI = [0; 2];
+        LAST_CX = [0; 2];
+        LOST = [0; 2];
+        REPEATED = [0; 2];
+        DISTURBED = [0; 2];
+        FIRST_BAD = [0; 2];
+        BEFORE_BAD = [0; 2];
+    }
+    INSIDE.storeWith(0, StoreOrdering.Release);
+    OVERLAPPED.storeWith(0, StoreOrdering.Release);
+    OTHER.storeWith(0, StoreOrdering.Release);
+}
+
+/// One round: a new VM, the device, vCPU 1 at vCPU 0's code, both run to HLT on host CPUs 0 and 1 (both on CPU 0
+/// under TCG, whose parallel nested SVM is broken: flakes.md, 2026-12-07; VIRT-11).
+/// Safety: the runner's `reason`.
+unsafe fn smpRound(reason: *mut *CChar, round: u32, twoCpus: bool) -> bool {
+    resetDevice();
+    let g = makeGuest("tests/hv/guest_smp_pio.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    let d = borrow mut DEV_SLOT as *mut [u64; 32] as *mut vm_device;
+    let dev = Ptr.toBorrowMut(d);
+    dev.name = "smp-pio\0".ptr as *CChar;
+    dev.pio_base = SMP_PORT;
+    dev.pio_count = 4;
+    dev.pio = smpPio;
+    if (vm_device_register(g.vm, d) != 0) {
+        dropGuest(g);
+        return failed(reason, "the device could not be registered\0");
+    }
+    var v1: *mut vcpu = 0 as *mut vcpu;
+    if (vcpu_create(g.vm, 1, borrow mut v1 as *mut *mut vcpu) != 0) {
+        dropGuest(g);
+        return failed(reason, "vCPU 1 could not be made\0");
+    }
+    if (setRip(v1, LOAD_GPA) != 0) {
+        kobject_put(borrow mut Ptr.toBorrowMut(v1).obj as *mut kobject);
+        dropGuest(g);
+        return failed(reason, "vCPU 1's registers could not be set\0");
+    }
+    var r0 = Runner { v: g.v, ok: false, e: Exit.create() };
+    var r1 = Runner { v: v1, ok: false, e: Exit.create() };
+    let m1: u64 = if (twoCpus) 2 else 1;
+    let t0 = thread_create_on(
+        runnerMain, borrow mut r0 as *mut Runner as *mut void, "hv-smp-vcpu0\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT, 1,
+    );
+    let t1 = thread_create_on(
+        runnerMain, borrow mut r1 as *mut Runner as *mut void, "hv-smp-vcpu1\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT, m1,
+    );
+    if (t0.isNull() || t1.isNull()) {
+        return failed(reason, "a runner thread could not be made\0"); // a runner may still be in its vCPU: leaked
+    }
+    thread_join(t0);
+    thread_join(t1);
+    let writes0 = WRITES[0];
+    let writes1 = WRITES[1];
+    let clean = r0.ok && r1.ok && r0.e.kind() == EXIT_HLT && r1.e.kind() == EXIT_HLT && writes0 == SMP_WRITES &&
+        writes1 == SMP_WRITES && OTHER.loadWith(LoadOrdering.Acquire) == 0 && FIRST_BAD[0] == 0 && FIRST_BAD[1] == 0;
+    if (!clean || round == 0) {
+        var out: [u8; 224] = [0; 224];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hv-smp-pio: round ");
+        line.decimal(round as u64);
+        line.text(": writes ");
+        line.decimal(writes0 as u64);
+        line.text("/");
+        line.decimal(writes1 as u64);
+        line.text(", lost ");
+        line.decimal(LOST[0] as u64);
+        line.text("/");
+        line.decimal(LOST[1] as u64);
+        line.text(", repeated ");
+        line.decimal(REPEATED[0] as u64);
+        line.text("/");
+        line.decimal(REPEATED[1] as u64);
+        line.text(", registers disturbed ");
+        line.decimal(DISTURBED[0] as u64);
+        line.text("/");
+        line.decimal(DISTURBED[1] as u64);
+        line.text(", exits ");
+        line.decimal(r0.e.kind() as u64);
+        line.text("/");
+        line.decimal(r1.e.kind() as u64);
+        line.text(
+            if (OVERLAPPED.loadWith(LoadOrdering.Acquire) != 0) ", accesses overlapped" else ", never overlapped",
+        );
+        line.text(if (twoCpus) " (two host CPUs)" else " (one host CPU)");
+        KernelLog.send(if (clean) LogLevel.Info else LogLevel.Warn, line);
+    }
+    kobject_put(borrow mut Ptr.toBorrowMut(v1).obj as *mut kobject);
+    dropGuest(g);
+    if (!r0.ok || !r1.ok || r0.e.kind() != EXIT_HLT || r1.e.kind() != EXIT_HLT) {
+        return failed(reason, "a vCPU did not run to its HLT\0");
+    }
+    if (!clean) {
+        return failed(reason, "a write was lost, repeated or out of step\0");
+    }
+    return true;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_smp_pio")
+unsafe fn guestSmpPio(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let tcg = Ptr.toBorrow(cpuInfo()).tcg;
+    let twoCpus = (cpu_online_mask() & 3) == 3 && !tcg;
+    var round: u32 = 0;
+    while (round < ROUNDS) {
+        if (!smpRound(reason, round, twoCpus)) {
+            return false;
+        }
+        round += 1;
+    }
+    return true;
+}

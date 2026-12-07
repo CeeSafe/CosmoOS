@@ -1009,10 +1009,12 @@ static const struct selftest tests[] = {
     { "hv-guest-pio",    selftest_hv_guest_pio },
     { "hv-guest-irq",    selftest_hv_guest_irq },
     { "hv-guest-cpuid",  selftest_hv_guest_cpuid },
+#if defined(ARCH_X86_64)   /* hvtest_x86.cee */
     { "hv-guest-dr",     selftest_hv_guest_dr },
     { "hv-guest-leaves", selftest_hv_guest_leaves },
     { "hv-guest-string", selftest_hv_guest_string },
     { "hv-guest-smp-pio", selftest_hv_guest_smp_pio },
+#endif
     { "hv-guest-pm",     selftest_hv_guest_pm },
     { "hv-guest-shutdown", selftest_hv_guest_shutdown },
     { "hv-guest-spin",   selftest_hv_guest_spin },

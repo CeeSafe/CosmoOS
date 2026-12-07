@@ -2,6 +2,7 @@
 
 KERNEL_ARCH_SRCS := \
 	kernel-services/virtualization/strio.c \
+	kernel-services/virtualization/hvtest_x86.c \
 	kernel/arch/x86_64/entry.S \
 	kernel/arch/x86_64/isr.S \
 	kernel/arch/x86_64/uaccess.S \

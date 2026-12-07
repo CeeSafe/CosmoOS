@@ -72,6 +72,11 @@ void x86_cpu_init(void)
         g_cpu.has_apic = (r.edx & (1u << 9)) != 0;
         g_cpu.has_x2apic = (r.ecx & (1u << 21)) != 0;
         g_cpu.has_pcid = (r.ecx & (1u << 17)) != 0;
+        if (r.ecx & (1u << 31)) {   /* a hypervisor: TCG's leaf is "TCGTCGTCGTCG" */
+            struct cpuid_regs h;
+            cpuid(0x40000000u, 0, &h);
+            g_cpu.tcg = h.ebx == 0x54474354u && h.ecx == 0x43544743u && h.edx == 0x47435447u;
+        }
     }
     if (g_cpu.max_basic_leaf >= 7) {
         cpuid(7, 0, &r);

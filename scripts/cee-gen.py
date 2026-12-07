@@ -77,6 +77,8 @@ PORTS = [
      "The partitions' self-test: blk-gpt", None, True),
     ("kernel-services/virtualization/strio.cee", "kernel-services/virtualization/strio.c",
      "x86 string I/O, one element at a time (hv_internal.h)", None, False),
+    ("kernel-services/virtualization/hvtest_x86.cee", "kernel-services/virtualization/hvtest_x86.c",
+     "The x86 guest tests of roadmap 1.2 C1", None, True),
     ("kernel-services/storage/pool.cee", "kernel-services/storage/pool.c",
      "The storage pool: members, mirror copies and their states, the missed-region bitmaps, spares, the I/O "
      "(storage.h)", None, True),

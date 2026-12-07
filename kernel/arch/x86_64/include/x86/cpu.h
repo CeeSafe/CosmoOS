@@ -33,6 +33,7 @@ struct x86_cpu_info {
     bool has_pcid;       /* CPUID.1:ECX[17] */
     bool has_invpcid;    /* CPUID.7:EBX[10]: invalidate a PCID that is not current */
     bool pcide;          /* CR4.PCIDE set on every CPU: needs both of the above (cpu.c, mmu.c) */
+    bool tcg;            /* QEMU's TCG (hypervisor leaf "TCGTCGTCGTCG"): its parallel nested SVM is broken (VIRT-11) */
 };
 
 /* Boot CPU once: identify the processor into the shared info block and
