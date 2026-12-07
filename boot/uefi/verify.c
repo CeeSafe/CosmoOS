@@ -9,8 +9,8 @@
  * reads anything else, then checks each file against its entry as soon as
  * the file is in memory. Any failure is fatal and names the file; there is
  * no runtime switch. The hashing and the signature check are the kernel's
- * own sources (kernel/security/sha512.c, ed25519.c, keyring.c), built
- * freestanding for the loader by boot.mk.
+ * own sources (kernel/security/sha512.c, ed25519.c, and keyring.cee's
+ * generated C), built freestanding for the loader by boot.mk.
  *
  * A loader built with VERIFY_BOOT=0 (CONFIG_VERIFY_BOOT 0) compiles none
  * of the checks: verify_manifest() says so on the console and the boot

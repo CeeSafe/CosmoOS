@@ -1,0 +1,80 @@
+// keyring.cee - Lookup over the built-in trusted key table, in CeeSafe: the source of kernel/security/keyring.c,
+// which `make cee` generates (docs/kernel/module/design.md; scripts/cee-gen.py). The table itself is C data that
+// scripts/gen-keyring.py writes from the trusted public keys (out/<config>/gen/keyring_builtin.c): read-only, built
+// in, never changed. The API is kernel/include/kernel/keyring.h, imported; `unsafe` appears only where keyring.h's
+// pointers become references and slices.
+
+@header("kernel/keyring.h")
+extern "C" {
+    struct trusted_key {
+        id: [u8; 8];
+        pub: [u8; 32];
+        name: *CChar;
+    }
+    @cvalue("KEYRING_ID_SIZE")
+    const KEYRING_ID_SIZE: usize = 8;
+    @cvalue("ED25519_PUBLIC_KEY_SIZE")
+    const ED25519_PUBLIC_KEY_SIZE: usize = 32;
+    @cvalue("SHA512_DIGEST_SIZE")
+    const SHA512_DIGEST_SIZE: usize = 64;
+    /// The built-in table, `keyring_builtin_count` entries (gen-keyring.py).
+    @cname("keyring_builtin")
+    static BUILTIN: trusted_key;
+    @cname("keyring_builtin_count")
+    static BUILTIN_COUNT: u32;
+    fn sha512(data: *void, len: usize, out: *mut u8);
+}
+
+/// The entry at `index`, or null past the table.
+/// Safety: the table holds BUILTIN_COUNT entries and `index` is below that when the offset is taken; a count of 32
+/// bits always fits an isize.
+fn entry(index: usize) -> *trusted_key {
+    if (index >= BUILTIN_COUNT as usize) { return 0 as *trusted_key; }
+    return unsafe { (borrow BUILTIN as *trusted_key).offset(truncate<isize>(index)) };
+}
+
+/// Whether `key`'s id is `id`: all KEYRING_ID_SIZE bytes.
+fn idMatches(key: borrow trusted_key, id: Slice<u8>) -> bool {
+    var i: usize = 0;
+    while (i < KEYRING_ID_SIZE) {
+        if (key.id[i] != id[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The entry whose id is `id`, or null when none is.
+/// Safety: `id` holds KEYRING_ID_SIZE bytes; every entry below BUILTIN_COUNT is live, read-only data.
+unsafe fn find(id: Slice<u8>) -> *trusted_key {
+    var i: usize = 0;
+    while (i < BUILTIN_COUNT as usize) {
+        let key = entry(i);
+        if (idMatches(Ptr.toBorrow(key), id)) { return key; }
+        i = i + 1;
+    }
+    return 0 as *trusted_key;
+}
+
+/// Safety: keyring.h's contract: `pub` points to ED25519_PUBLIC_KEY_SIZE bytes and `id` to KEYRING_ID_SIZE writable
+/// bytes.
+@export("keyring_key_id")
+unsafe fn keyIdC(pub: *u8, id: *mut u8) {
+    var digest: [u8; 64] = [0; 64];
+    sha512(pub as *void, ED25519_PUBLIC_KEY_SIZE, borrow mut digest[0] as *mut u8);
+    let out = SliceMut.fromRaw(id, KEYRING_ID_SIZE);
+    var i: usize = 0;
+    while (i < KEYRING_ID_SIZE) {
+        out[i] = digest[i];
+        i = i + 1;
+    }
+}
+
+/// Safety: `id` points to KEYRING_ID_SIZE bytes.
+@export("keyring_find")
+unsafe fn findC(id: *u8) -> *trusted_key => find(Slice.fromRaw(id, KEYRING_ID_SIZE));
+
+@export("keyring_count")
+fn countC() -> u32 => BUILTIN_COUNT;
+
+@export("keyring_entry")
+fn entryC(index: u32) -> *trusted_key => entry(index as usize);

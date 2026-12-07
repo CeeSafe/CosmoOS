@@ -48,16 +48,23 @@ $(eval $(call assemble_rules,$(LOADER_ASM_OBJS),LOADER_CFLAGS))
 # the kernel's own SHA-512, Ed25519 and key-ring sources, built freestanding
 # for the loader into objects of its own, and the ring generated from
 # KEYRING_PUBS (kernel/kernel.mk) -- the keys the kernel trusts for modules
-# are the keys the loader trusts for the manifest.
+# are the keys the loader trusts for the manifest. The key ring's lookup is
+# CeeSafe (kernel/security/keyring.cee): its generated C, the kernel's, built
+# with the loader's flags, beside the loader's CeeSafe runtime above.
 LOADER_KCFLAGS = $(LOADER_CFLAGS) -I$(ROOT)/kernel/include
 LOADER_KCRYPTO_OBJS := $(addprefix $(OUT)/boot/kcrypto/,sha512.o ed25519.o keyring.o keyring_builtin.o)
 LOADER_VERIFY_OBJ := $(OUT)/boot/uefi/verify.o
 LOADER_NOVERIFY_OBJ := $(OUT)/boot/noverify/verify.o
 
-$(filter-out %/keyring_builtin.o,$(LOADER_KCRYPTO_OBJS)): $(OUT)/boot/kcrypto/%.o: $(ROOT)/kernel/security/%.c
+$(filter-out %/keyring.o %/keyring_builtin.o,$(LOADER_KCRYPTO_OBJS)): $(OUT)/boot/kcrypto/%.o: $(ROOT)/kernel/security/%.c
 	$(call log,CC,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CC) $(LOADER_KCFLAGS) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
+
+$(OUT)/boot/kcrypto/keyring.o: $(call src_paths,kernel/security/keyring.c) | $(CEE_STAMP)
+	$(call log,CC,$<)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(CC) $(LOADER_KCFLAGS) $(CEE_CFLAGS) $(CEE_PREFIX_MAP) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT)/boot/kcrypto/keyring_builtin.o: $(KEYRING_SRC)
 	$(call log,CC,$<)

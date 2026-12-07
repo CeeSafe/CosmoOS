@@ -8,7 +8,7 @@ Violating any of these requires changing this file, the code, and
 No loader source includes a kernel header and no kernel source includes
 a loader header, with one exception made by roadmap M5: the loader
 compiles the kernel's `kernel/security/sha512.c`, `ed25519.c`,
-`keyring.c` and the generated key ring, and `verify.c` includes
+`keyring.cee`'s generated C and the generated key ring, and `verify.c` includes
 `<kernel/crypto.h>` and `<kernel/keyring.h>`, which include only standard
 headers for that reason. The manifest layout is a second shared header,
 `cosmomanifest.h`, between the build and the loader. The protocol header itself contains no pointers, enums

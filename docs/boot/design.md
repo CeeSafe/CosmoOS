@@ -106,8 +106,9 @@ other mismatch.
 The loader (`boot/uefi/verify.c`) carries the key ring the kernel uses
 for modules: `KEYRING_PUBS` through `scripts/gen-keyring.py`, compiled a
 second time for the loader, together with the kernel's own
-`kernel/security/sha512.c`, `ed25519.c` and `keyring.c` (there is no
-second implementation; `boot/uefi/boot.mk`). In order:
+`kernel/security/sha512.c`, `ed25519.c` and the C generated from
+`keyring.cee`, the loader's second CeeSafe source after `display_pick.cee`
+(there is no second implementation; `boot/uefi/boot.mk`). In order:
 
 1. Read `\cosmo\manifest`. Missing, the wrong size, no trailer, a key id
    the ring does not hold, a signature that does not verify, or a payload

@@ -111,6 +111,8 @@ PORTS = [
      False),
     ("kernel/module/ksym.cee", "kernel/module/ksym.c", "The exported symbol table and sorted lookup (ksym.h)", None,
      False),
+    ("kernel/security/keyring.cee", "kernel/security/keyring.c", "The trusted key ring's lookup (keyring.h)", None,
+     False),
     ("kernel/core/fwcfg.cee", "kernel/core/fwcfg.c", "Boot parameters from the firmware configuration (fwcfg.h)", None,
      False),
     ("kernel/scheduler/fair.cee", "kernel/scheduler/fair.c",

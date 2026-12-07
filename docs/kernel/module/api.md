@@ -455,7 +455,7 @@ duplicate, absolute, or `..` names.
 ### `scripts/gen-keyring.py OUTPUT.c KEY.pub ...`
 
 Emits `keyring_builtin[]`/`keyring_builtin_count` for
-`kernel/security/keyring.c`; the key name is the file's basename.
+`kernel/security/keyring.cee`; the key name is the file's basename.
 Deterministic.
 
 ### `scripts/check-module-elf.py module.ko`

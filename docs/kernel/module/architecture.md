@@ -17,7 +17,7 @@ module dependencies, module signing.
                             ksym.cee   the kernel's exported symbol table (CeeSafe)
                     │                         │
                     ▼                         ▼
-    kernel/security/        sha512.c, ed25519.c, keyring.c (built-in trusted keys)
+    kernel/security/        sha512.c, ed25519.c, keyring.cee (built-in trusted keys)
     kernel/memory/          vm_kernel_alloc(VM_KALLOC_NEAR_KERNEL), vm_kernel_protect
 ```
 
