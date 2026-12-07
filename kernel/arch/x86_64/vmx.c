@@ -592,12 +592,30 @@ static int vmx_be_vcpu_create(struct arch_hv_vm *vm, unsigned index, struct arch
     return 0;
 }
 
+/* VMCLEAR acts on the processor where the VMCS is active: run anywhere else it leaves
+ * that processor's copy, which it writes back into the region later -- into a freed
+ * page, once the vCPU is gone (a whole page of VMCS data, pmm's use-after-free, under
+ * Hyper-V with hv-guest-smp-pio's vCPUs on CPUs 0 and 1: C1, 2026-12-07). */
+static void vmcs_clear_here(void *arg)
+{
+    struct arch_hv_vcpu *v = arg;
+    vmclear(v->vmcs_pa);
+    v->loaded_cpu = -1;
+    v->launched = false;
+}
+
+/* Interrupts on, no spin lock held (smp_call_function_single), the vCPU not running. */
+static void vmcs_clear(struct arch_hv_vcpu *v)
+{
+    if (v->loaded_cpu >= 0)
+        smp_call_function_single((unsigned)v->loaded_cpu, vmcs_clear_here, v);
+}
+
 static void vmx_be_vcpu_destroy(struct arch_hv_vcpu *v)
 {
     if (v == NULL)
         return;
-    if (v->loaded_cpu >= 0)
-        vmclear(v->vmcs_pa);
+    vmcs_clear(v);
     pmm_free_page(phys_to_page(v->vmcs_pa));
     kfree(v->fpu_raw);
     kfree(v);
@@ -1170,19 +1188,28 @@ static void vmx_be_vcpu_set_kick(struct arch_hv_vcpu *v, struct hv_kick *k)
 static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
     const struct x86_fpu_info *fi = x86_fpu_info();
-    arch_irq_state_t s = arch_irq_save();
+    arch_irq_state_t s;
+    int cpu;
+    for (;;) {
+        /* A VMCS current on another CPU is cleared there first (vmcs_clear), with
+         * interrupts on; and again if this thread moved before they went off. */
+        if (v->loaded_cpu >= 0 && v->loaded_cpu != (int)raw_cpu_id())
+            vmcs_clear(v);
+        s = arch_irq_save();
+        cpu = (int)this_cpu()->cpu_id;
+        if (v->loaded_cpu < 0 || v->loaded_cpu == cpu)
+            break;
+        arch_irq_restore(s);
+    }
     struct vmx_cpu *c = enable_this_cpu();
     if (c == NULL) {
         arch_irq_restore(s);
         return -ENOMEM;
     }
-    int cpu = (int)this_cpu()->cpu_id;
     __atomic_or_fetch(&v->vm->ran_on, CPUMASK_OF(cpu), __ATOMIC_RELEASE);
     if (v->loaded_cpu != cpu) {
-        /* Moving a VMCS between CPUs: clear it where it was current, and
-         * launch rather than resume on the new one. */
-        if (v->loaded_cpu >= 0)
-            vmclear(v->vmcs_pa);
+        /* A VMCS new to this CPU (cleared where it was current, above):
+         * launch rather than resume. */
         if (!vmptrld(v->vmcs_pa)) {
             arch_irq_restore(s);
             kerror("vmx: VMPTRLD refused on CPU %d", cpu);
