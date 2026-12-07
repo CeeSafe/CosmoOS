@@ -21,6 +21,8 @@
     "kernel/wait.h",
 )
 extern "C" {
+    /// The interface of the default IPv4 route (the uplink), or null.
+    fn netif_default_ipv4() -> *mut netif;
     struct mbuf;
     struct netif_ip4 {
         addr: u32;
@@ -1564,6 +1566,15 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
 @export("selftest_net_firewall")
 unsafe fn firewall(reason: *mut *CChar) -> bool {
     put(Ptr.toBorrowMut(reason), 0 as *CChar);
+    if (netif_default_ipv4().isNull()) {
+        // "A -> the world" leaves by the uplink: a machine without one (Hyper-V generation 2 has no NIC: NET-27)
+        // has no verdict to give it.
+        var out: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: net-firewall: no uplink (no default route); skipping");
+        KernelLog.send(LogLevel.Info, line);
+        return true;
+    }
     fw_flush();
     nat_flush();
     FA = 0 as *mut file;

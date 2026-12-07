@@ -4,6 +4,7 @@
  * the virtio console sink.
  */
 
+#include <kernel/acpi.h>
 #include <kernel/compiler.h>
 #include <kernel/blk.h>
 #include <kernel/console.h>
@@ -175,6 +176,10 @@ bool selftest_device(const char **reason)
 
 bool selftest_pci(const char **reason)
 {
+    if (pci_device_count() == 0 && acpi_find_table("MCFG") == NULL) {   /* Hyper-V generation 2: VMBus (DRV-20) */
+        kinfo("selftest: pci: no MCFG and no device: a machine without PCI; skipping");
+        return true;
+    }
     CHECK(pci_device_count() >= 1);
     struct pci_device *host = pci_device_at(0);
     CHECK(host != NULL && host->bus == 0 && host->slot == 0 && host->func == 0);
@@ -1023,7 +1028,6 @@ static bool selftest_blk_submit_unregister_pinned(const char **reason)
     kinfo("selftest: blk-submit-unregister: no test hooks in this build; skipping");
     return true;
 #else
-    unsigned threads0 = thread_count();
     unsigned cpu = other_cpu_for_blk();
     if (cpu == arch_cpu_id()) {   /* none other: pinned, so a claim */
         kinfo("selftest: blk-submit-unregister: one CPU, no submitter to race");
@@ -1039,6 +1043,7 @@ static bool selftest_blk_submit_unregister_pinned(const char **reason)
     f.bd.max_sectors = 8;
     f.bd.priv = &f;
     CHECK(blk_register(&f.bd, "rz") == 0);
+    unsigned threads0 = thread_count();   /* after: a first registration starts blk-timeout (BLK-12, no disk before) */
 
     void *buf = kmalloc(512, 0);
     CHECK(buf != NULL);
@@ -1143,7 +1148,6 @@ static bool selftest_blk_unregister_drain_pinned(const char **reason)
     kinfo("selftest: blk-unregister-drain: no test hooks in this build; skipping");
     return true;
 #else
-    unsigned threads0 = thread_count();
     unsigned cpu = other_cpu_for_blk();
     if (cpu == arch_cpu_id()) {   /* none other: pinned, so a claim */
         kinfo("selftest: blk-unregister-drain: one CPU, nothing to park");
@@ -1159,6 +1163,7 @@ static bool selftest_blk_unregister_drain_pinned(const char **reason)
     f.bd.max_sectors = 8;
     f.bd.priv = &f;
     CHECK(blk_register(&f.bd, "dz") == 0);
+    unsigned threads0 = thread_count();   /* after the registration, as blk-submit-unregister's (BLK-12) */
 
     void *buf = kmalloc(512, 0);
     CHECK(buf != NULL);

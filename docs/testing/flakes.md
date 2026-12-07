@@ -3466,6 +3466,21 @@ before it, `process-reaped`, had returned with its process still held by
 the reaper, which released it inside `signal-group`'s window. See
 "`run_module`'s process count: the previous test's process" below.
 
+## `quiesce-straggler`: a second sighting, AArch64 `test-harness-retry`, 2026-12-07
+
+The Hyper-V tests unit's matrix (`hv-tests` at `4f87b90c`, QEMU 11.1.3 on
+the Mac, ceesafec 0.95.65, one-minute load 7.98 at the step's start):
+`quiesce-straggler ... FAIL: check failed: kicks >= 1 at line 176 (31 ms)`
+in the AArch64 `test-harness-retry` boot; every other step of both
+architectures passed. As in the first sighting (2026-09-24): no kick means
+the reader was done before the waiter's wait began, a waiter delayed past the
+reader's 30 ms by the host. The unit changes no quiescence code (it is six
+self-tests' assumptions about the machine). The whole test took 31 ms: the
+waiter, which kicks only after 8 ms with the reader still pending and checks
+every 2 ms, did not run between that threshold and the reader's end at
+30 ms. The step run again alone (load 5.6) passed, `quiesce-straggler ... ok
+(40 ms)`. Attributed to the test's fixed 30 ms hold: QUI-4, fixed in the same unit (the reader holds until a kick has been sent, 30 ms to 2 s).
+
 ## Under the chaos migrator: `sched-balance-pull` on CI, three times on 2026-09-23, and twice on the 24th
 
 `SELFTEST: sched-balance-pull ... FAIL: runnable threads stayed on the
