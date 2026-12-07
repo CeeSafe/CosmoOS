@@ -390,7 +390,7 @@ Details per call:
   handler, and a signal with one runs it; the sentence below describes
   what happens when it has not.* The caller's real or effective uid
 must match the target's real or saved uid, or the caller must hold
-`PRIV_PROC` (`cred_may_signal`, `kernel/process/cred.c`). A zombie is a
+`PRIV_PROC` (`cred_may_signal`, `kernel/process/cred.cee`). A zombie is a
   valid target (nothing happens). A user-mode CPU exception now ends the
   process with `128 + its own signal` (`SIGILL` 132, `SIGFPE` 136,
   `SIGTRAP` 133, `SIGSEGV` 139), not 139 for all.

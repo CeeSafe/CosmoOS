@@ -291,7 +291,7 @@ rodata), `exports`/`nr_exports`, `deps[]`/`nr_deps`, `refs`,
 private continuation `struct module_priv` holds the sorted export
 index.
 
-## Export table (`kernel/include/kernel/ksym.h`, `kernel/module/ksym.c`)
+## Export table (`kernel/include/kernel/ksym.h`, `kernel/module/ksym.cee`)
 
 ### `void ksym_init(void)`
 
@@ -314,7 +314,7 @@ The sort and search shared with module export tables: in-place heap
 sort of pointers by name; binary search returning the address or 0.
 Pure.
 
-## Signatures (`kernel/include/kernel/modsig.h`, `kernel/module/modsig.c`)
+## Signatures (`kernel/include/kernel/modsig.h`, `kernel/module/modsig.cee`)
 
 ### `struct modsig_trailer`
 

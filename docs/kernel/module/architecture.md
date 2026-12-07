@@ -11,10 +11,10 @@ module dependencies, module signing.
     boot archive (boot.tar, untrusted bytes)      kernel/core/bootarchive.c
                     │
                     ▼
-    kernel/module/          modsig.c   signature trailer, key lookup, Ed25519
+    kernel/module/          modsig.cee signature trailer, key lookup, Ed25519 (CeeSafe)
                             modelf.cee ET_REL validation and layout (CeeSafe; pure, host-testable)
                             module.c   load pipeline, symbol tables, dependencies, unload
-                            ksym.c     the kernel's exported symbol table
+                            ksym.cee   the kernel's exported symbol table (CeeSafe)
                     │                         │
                     ▼                         ▼
     kernel/security/        sha512.c, ed25519.c, keyring.c (built-in trusted keys)

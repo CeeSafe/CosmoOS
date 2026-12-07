@@ -661,7 +661,7 @@ read. Native system calls 50-55 (`SYS_setresuid` ... `SYS_getgroups`);
 the Linux personality maps `setuid`, `setgid`, `setreuid`, `setregid`,
 `setresuid`, `setresgid`, `getresuid`, `getresgid`, `getgroups`,
 `setgroups` onto them and its `get*id` calls return the matching id.
-The rules are pure functions in `kernel/process/cred.c`, tested on the
+The rules are pure functions in `kernel/process/cred.cee` (CeeSafe), tested on the
 host (`tests/host/test_cred.c`); the boundary is tested by
 `init --unpriv-test` (`docs/kernel-services/vfs/invariants.md` V14).
 
