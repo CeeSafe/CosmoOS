@@ -75,6 +75,8 @@ PORTS = [
      "The block layer's self-tests: blk-queue, blk-segments, blk-timeout, blk-timeout-skew", None, True),
     ("kernel/block/parttest.cee", "kernel/block/parttest.c",
      "The partitions' self-test: blk-gpt", None, True),
+    ("kernel-services/virtualization/strio.cee", "kernel-services/virtualization/strio.c",
+     "x86 string I/O, one element at a time (hv_internal.h)", None, False),
     ("kernel-services/storage/pool.cee", "kernel-services/storage/pool.c",
      "The storage pool: members, mirror copies and their states, the missed-region bitmaps, spares, the I/O "
      "(storage.h)", None, True),

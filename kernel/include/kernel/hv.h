@@ -111,7 +111,7 @@ struct vcpu {
     uint8_t in_size;
     /* An INS element waits for its value (string I/O, x86): where it goes in
      * the guest, and how the registers then move. */
-    struct {
+    struct vcpu_ins {
         bool pending;
         bool rep, down;
         uint8_t size, addr_bytes;

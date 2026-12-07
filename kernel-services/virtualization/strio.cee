@@ -1,0 +1,303 @@
+// strio.cee - x86 string I/O, INS and OUTS, one element at a time (docs/kernel-services/virtualization/design.md,
+// "Exits"; roadmap 1.2 C1, VIRT-2).
+//
+// The run loop hands an INS/OUTS exit here. The elements whose port a kernel device claims are done here, up to 4096
+// a run; an element for a port no device claims goes to the owner: OUTS with the element's bytes read from the guest,
+// INS with its value written to the guest by hv_ins_complete when the owner runs the vCPU again. rSI or rDI, and rCX
+// for REP, move element by element, and RIP passes the instruction only after the last, so the guest executes it again
+// for the next element. Linear addresses go through the guest's own paging (none, 32-bit with PSE, PAE, 4-level). A
+// source or destination the guest's paging does not map is #GP(0): a #PF with its error code and CR2 is not built.
+//
+// The vCPU's registers are C state: a CeeSafe local cannot hold them, so they are read into a zeroed slot of words the
+// size of struct cosmo_vcpu_regs (448 bytes) and reached through its pointer, as cosmofs_check.cee's slots are.
+
+@header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct vm {
+        id: u32;
+    }
+    struct arch_hv_vcpu {}
+    struct cosmo_vcpu_seg {
+        selector: u16;
+        attrib: u16;
+        limit: u32;
+        base: u64;
+    }
+    struct cosmo_vcpu_regs {
+        rcx: u64;
+        rsi: u64;
+        rdi: u64;
+        rflags: u64;
+        cs: cosmo_vcpu_seg;
+        ds: cosmo_vcpu_seg;
+        es: cosmo_vcpu_seg;
+        fs: cosmo_vcpu_seg;
+        gs: cosmo_vcpu_seg;
+        ss: cosmo_vcpu_seg;
+        cr0: u64;
+        cr3: u64;
+        cr4: u64;
+        efer: u64;
+    }
+    /// The INS element the owner is to answer (kernel/hv.h, struct vcpu's `ins`).
+    struct vcpu_ins {
+        pending: bool;
+        rep: bool;
+        down: bool;
+        size: u8;
+        addr_bytes: u8;
+        lin: u64;
+        next_rip: u64;
+    }
+
+    fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
+    fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
+    fn arch_hv_vcpu_set_rip(v: *mut arch_hv_vcpu, rip: u64);
+    fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
+    fn vm_mem_read(vm: *mut vm, gpa: u64, buf: *mut void, len: usize) -> i32;
+    fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
+    fn vmdev_pio(vm: *mut vm, port: u16, write: bool, size: u32, value: *mut u32) -> i32;
+}
+
+// arch/hv.h's register numbers, and the architecture's bits.
+const HV_GPR_RCX: u32 = 1;
+const HV_GPR_RSI: u32 = 6;
+const HV_GPR_RDI: u32 = 7;
+const VECTOR_GP: u8 = 13;
+const COSMO_SEG_L: u16 = 0x2000;
+const COSMO_SEG_DB: u16 = 0x4000;
+const CR0_WP: u64 = 1 << 16;
+const CR0_PG: u64 = 1 << 31;
+const CR4_PSE: u64 = 1 << 4;
+const CR4_PAE: u64 = 1 << 5;
+const EFER_LMA: u64 = 1 << 10;
+const RFLAGS_DF: u64 = 1 << 10;
+const ADDR: u64 = 0x000FFFFFFFFFF000;
+const MAX_ELEMENTS: u32 = 4096;
+/// struct cosmo_vcpu_regs is 448 bytes (its uapi header checks it).
+const REGS_WORDS: usize = 56;
+
+/// A failed walk or access: the guest gets #GP(0).
+struct Fault {}
+
+/// `len` bytes of guest-physical memory at `gpa` into `buf`, or a fault.
+/// Safety: `vm` is the vCPU's VM, referenced by the vCPU for the whole run.
+unsafe fn readGpa(vm: *mut vm, gpa: u64, buf: *mut void, len: usize) -> Result<void, Fault> {
+    if (vm_mem_read(vm, gpa, buf, len) != 0) {
+        return Err(Fault {});
+    }
+    return Ok();
+}
+
+/// One paging entry of `bytes` (4 or 8) at `gpa`, present (bit 0) and, for a write under CR0.WP, writable (bit 1).
+/// Safety: as readGpa.
+unsafe fn entry(vm: *mut vm, gpa: u64, bytes: usize, write: bool, wp: bool) -> Result<u64, Fault> {
+    var e: u64 = 0;
+    readGpa(vm, gpa, borrow mut e as *mut u64 as *mut void, bytes)?;
+    if ((e & 1) == 0 || (write && wp && (e & 2) == 0)) {
+        return Err(Fault {});
+    }
+    return Ok(e);
+}
+
+/// The guest-physical address of `lin` through the guest's own paging. The accessed and dirty bits are not set.
+/// Safety: as readGpa.
+unsafe fn walk(vm: *mut vm, r: borrow cosmo_vcpu_regs, lin: u64, write: bool) -> Result<u64, Fault> {
+    let wp = (r.cr0 & CR0_WP) != 0;
+    if ((r.cr0 & CR0_PG) == 0) {
+        return Ok(lin & 0xFFFFFFFF);
+    }
+    if ((r.efer & EFER_LMA) != 0) {
+        // Four levels; a large page at the PDPT (1 GiB) or the PD (2 MiB).
+        var table = r.cr3 & ADDR;
+        var level: u32 = 4;
+        while (level > 0) {
+            level -= 1;
+            let shift = 12 + 9 * level;
+            let e = entry(vm, table + ((lin >> shift) & 511) * 8, 8, write, wp)?;
+            if ((level == 1 || level == 2) && (e & 0x80) != 0) {
+                let span = (1u64 << shift) - 1;
+                return Ok((e & ADDR & notBits(span)) | (lin & span));
+            }
+            table = e & ADDR;
+        }
+        return Ok(table | (lin & 0xFFF));
+    }
+    if ((r.cr4 & CR4_PAE) != 0) {
+        let pdpte = entry(vm, (r.cr3 & 0xFFFFFFE0) + ((lin >> 30) & 3) * 8, 8, false, false)?;
+        let pde = entry(vm, (pdpte & ADDR) + ((lin >> 21) & 511) * 8, 8, write, wp)?;
+        if ((pde & 0x80) != 0) {
+            return Ok((pde & ADDR & notBits(0x1FFFFF)) | (lin & 0x1FFFFF));
+        }
+        let pte = entry(vm, (pde & ADDR) + ((lin >> 12) & 511) * 8, 8, write, wp)?;
+        return Ok((pte & ADDR) | (lin & 0xFFF));
+    }
+    // 32-bit paging; a 4 MiB page when CR4.PSE.
+    let pde = entry(vm, (r.cr3 & 0xFFFFF000) + ((lin >> 22) & 1023) * 4, 4, write, wp)?;
+    if ((pde & 0x80) != 0 && (r.cr4 & CR4_PSE) != 0) {
+        return Ok((pde & 0xFFC00000) | (lin & 0x3FFFFF));
+    }
+    let pte = entry(vm, (pde & 0xFFFFF000) + ((lin >> 12) & 1023) * 4, 4, write, wp)?;
+    return Ok((pte & 0xFFFFF000) | (lin & 0xFFF));
+}
+
+/// `n` (1, 2 or 4) bytes at the guest's linear address `lin`, read into or written from `value` (its low bytes, in
+/// memory order), a byte at a time, each through the guest's paging: an element may cross a page.
+/// Safety: as readGpa.
+unsafe fn linear(
+    vm: *mut vm,
+    r: borrow cosmo_vcpu_regs,
+    lin: u64,
+    value: borrow mut u32,
+    n: u64,
+    write: bool,
+) -> Result<void, Fault> {
+    var i: u64 = 0;
+    while (i < n) {
+        let gpa = walk(vm, r, lin.wrappingAdd(i), write)?;
+        let shift = truncate<u32>(8 * i);
+        var byte: u8 = if (write) truncate<u8>(value >> shift) else 0;
+        let rc = if (write) vm_mem_write(vm, gpa, borrow byte as *u8 as *void, 1)
+            else vm_mem_read(vm, gpa, borrow mut byte as *mut u8 as *mut void, 1);
+        if (rc != 0) {
+            return Err(Fault {});
+        }
+        if (!write) {
+            value = (value & ((0xFF << shift) ^ 0xFFFFFFFF)) | ((byte as u32) << shift);
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// Every bit of `x` flipped.
+fn notBits(x: u64) -> u64 => x ^ 0xFFFFFFFFFFFFFFFF;
+
+fn addrMask(bytes: u8) -> u64 => if (bytes == 8) 0xFFFFFFFFFFFFFFFF else if (bytes == 4) 0xFFFFFFFF else 0xFFFF;
+
+/// rSI or rDI moved by one element within the address size: a 16-bit index keeps its upper bits, a 32-bit one in long
+/// mode is zero-extended.
+fn stepIndex(reg: u64, addrBytes: u8, down: bool, size: u64) -> u64 {
+    let mask = addrMask(addrBytes);
+    let moved = (if (down) reg.wrappingSub(size) else reg.wrappingAdd(size)) & mask;
+    return if (addrBytes == 2) (reg & notBits(mask)) | moved else moved;
+}
+
+fn segBase(r: borrow cosmo_vcpu_regs, seg: u8) -> u64 => match (seg) {
+    0 => r.es.base,
+    1 => r.cs.base,
+    2 => r.ss.base,
+    4 => r.fs.base,
+    5 => r.gs.base,
+    _ => r.ds.base,
+};
+
+/// One INS/OUTS exit. Returns 1 when the element goes to the owner (an OUTS's bytes in `*value`; an INS's destination
+/// in `ins`, pending), 0 when the guest runs again: done, 4096 elements done, or #GP(0) injected.
+/// Safety: `vm`, `arch` and `ins` are the running vCPU's, under its run lock; `value` points to a u32.
+@export("hv_string_io")
+unsafe fn stringIo(
+    vm: *mut vm, arch: *mut arch_hv_vcpu, ins: *mut vcpu_ins, port: u16, size: u8, write: bool, rep: bool,
+    addrBytes: u8, seg: u8, nextRip: u64, value: *mut u32,
+) -> i32 {
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    arch_hv_vcpu_get_state(arch, rp);
+    let r = Ptr.toBorrowMut(rp);
+    let lm = (r.efer & EFER_LMA) != 0 && (r.cs.attrib & COSMO_SEG_L) != 0;
+    let ab: u8 = if (addrBytes != 0) addrBytes else if (lm) 8 else if ((r.cs.attrib & COSMO_SEG_DB) != 0) 4 else 2;
+    let mask = addrMask(ab);
+    let down = (r.rflags & RFLAGS_DF) != 0;
+    let n = size as u64;
+    var count: u64 = if (rep) r.rcx & mask else 1;
+    let segno: u8 = if (!write) 0 else if (seg <= 5) seg else 3; // INS writes ES:rDI; OUTS reads DS unless told
+    let base: u64 = if (lm && segno < 4) 0 else segBase(r, segno);
+    let out = Ptr.toBorrowMut(value);
+    var done: u32 = 0;
+    while (count > 0 && done < MAX_ELEMENTS) {
+        done += 1;
+        let index = if (write) r.rsi else r.rdi;
+        var lin = base.wrappingAdd(index & mask);
+        if (!lm) {
+            lin &= 0xFFFFFFFF;
+        }
+        var element: u32 = 0;
+        var claimed = false;
+        if (write) {
+            if (linear(vm, r, lin, mut element, n, false).isErr()) {
+                arch_hv_vcpu_inject_exception(arch, VECTOR_GP, true, 0);
+                return 0;
+            }
+            claimed = vmdev_pio(vm, port, true, size as u32, borrow mut element as *mut u32) == 0;
+        } else {
+            claimed = vmdev_pio(vm, port, false, size as u32, borrow mut element as *mut u32) == 0;
+            if (claimed && linear(vm, r, lin, mut element, n, true).isErr()) {
+                arch_hv_vcpu_inject_exception(arch, VECTOR_GP, true, 0);
+                return 0;
+            }
+        }
+        if (!claimed && !write) {
+            // The owner's value lands at `lin` when it runs the guest again.
+            let p = Ptr.toBorrowMut(ins);
+            p.pending = true;
+            p.rep = rep;
+            p.down = down;
+            p.size = size;
+            p.addr_bytes = ab;
+            p.lin = lin;
+            p.next_rip = nextRip;
+        } else {
+            if (write) {
+                r.rsi = stepIndex(r.rsi, ab, down, n);
+            } else {
+                r.rdi = stepIndex(r.rdi, ab, down, n);
+            }
+            count -= 1;
+            if (rep) {
+                r.rcx = (r.rcx & notBits(mask)) | (count & mask);
+            }
+            arch_hv_vcpu_write_gpr(arch, HV_GPR_RSI, r.rsi);
+            arch_hv_vcpu_write_gpr(arch, HV_GPR_RDI, r.rdi);
+            arch_hv_vcpu_write_gpr(arch, HV_GPR_RCX, r.rcx);
+            if (count == 0) {
+                arch_hv_vcpu_set_rip(arch, nextRip);
+            }
+        }
+        if (!claimed) {
+            out = if (write) element else 0;
+            return 1;
+        }
+    }
+    if (count == 0 && !rep) {
+        arch_hv_vcpu_set_rip(arch, nextRip);
+    }
+    return 0;
+}
+
+/// The owner's value for a pending INS element: written to the guest, and the registers moved as stringIo would have.
+/// Safety: as stringIo; `ins` is pending.
+@export("hv_ins_complete")
+unsafe fn insComplete(vm: *mut vm, arch: *mut arch_hv_vcpu, ins: *mut vcpu_ins, value: u32) {
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    arch_hv_vcpu_get_state(arch, rp);
+    let r = Ptr.toBorrowMut(rp);
+    let p = Ptr.toBorrowMut(ins);
+    p.pending = false;
+    var element = value;
+    if (linear(vm, r, p.lin, mut element, p.size as u64, true).isErr()) {
+        arch_hv_vcpu_inject_exception(arch, VECTOR_GP, true, 0);
+        return;
+    }
+    let mask = addrMask(p.addr_bytes);
+    r.rdi = stepIndex(r.rdi, p.addr_bytes, p.down, p.size as u64);
+    arch_hv_vcpu_write_gpr(arch, HV_GPR_RDI, r.rdi);
+    var count: u64 = 0;
+    if (p.rep) {
+        count = (r.rcx & mask).wrappingSub(1) & mask;
+        arch_hv_vcpu_write_gpr(arch, HV_GPR_RCX, (r.rcx & notBits(mask)) | count);
+    }
+    if (count == 0) {
+        arch_hv_vcpu_set_rip(arch, p.next_rip);
+    }
+}

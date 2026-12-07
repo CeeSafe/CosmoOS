@@ -1,6 +1,7 @@
 # x86-64 architecture sources. Paths are relative to $(ROOT).
 
 KERNEL_ARCH_SRCS := \
+	kernel-services/virtualization/strio.c \
 	kernel/arch/x86_64/entry.S \
 	kernel/arch/x86_64/isr.S \
 	kernel/arch/x86_64/uaccess.S \

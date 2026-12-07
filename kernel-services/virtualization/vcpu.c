@@ -238,225 +238,6 @@ int vcpu_emulate_msr(struct vcpu *v, uint32_t index, bool write)
     return 0;
 }
 
-/* --- string I/O (x86): INS/OUTS, one element at a time --- */
-
-static void fill_common(struct vcpu *v, struct cosmo_vm_exit *x, uint32_t kind);
-
-#if defined(ARCH_X86_64)
-/* The guest-physical address of `lin` through the guest's own paging (none,
- * 32-bit with PSE, PAE, 4-level), or a negative errno when an entry is not
- * present, or not writable for a write while CR0.WP is set. The accessed
- * and dirty bits are not set. */
-static int guest_walk(struct vm *vm, const struct cosmo_vcpu_regs *r, uint64_t lin, bool write, uint64_t *gpa)
-{
-    const uint64_t addr = 0x000FFFFFFFFFF000ull;
-    bool wp = (r->cr0 & (1ull << 16)) != 0;
-    if ((r->cr0 & (1ull << 31)) == 0) {
-        *gpa = lin & 0xFFFFFFFFull;
-        return 0;
-    }
-    if (r->efer & (1ull << 10)) {                         /* LMA: four levels */
-        uint64_t table = r->cr3 & addr;
-        for (int level = 3; level >= 0; level--) {
-            uint64_t e;
-            if (vm_mem_read(vm, table + ((lin >> (12 + 9 * level)) & 511u) * 8u, &e, 8) || !(e & 1))
-                return -EFAULT;
-            if (write && wp && !(e & 2))
-                return -EACCES;
-            if ((level == 1 || level == 2) && (e & 0x80)) {   /* 2 MiB or 1 GiB */
-                uint64_t span = (1ull << (12 + 9 * level)) - 1;
-                *gpa = (e & addr & ~span) | (lin & span);
-                return 0;
-            }
-            table = e & addr;
-        }
-        *gpa = table | (lin & 0xFFF);
-        return 0;
-    }
-    if (r->cr4 & (1ull << 5)) {                           /* PAE */
-        uint64_t e;
-        if (vm_mem_read(vm, (r->cr3 & 0xFFFFFFE0ull) + ((lin >> 30) & 3u) * 8u, &e, 8) || !(e & 1))
-            return -EFAULT;
-        if (vm_mem_read(vm, (e & addr) + ((lin >> 21) & 511u) * 8u, &e, 8) || !(e & 1))
-            return -EFAULT;
-        if (write && wp && !(e & 2))
-            return -EACCES;
-        if (e & 0x80) {
-            *gpa = (e & addr & ~0x1FFFFFull) | (lin & 0x1FFFFF);
-            return 0;
-        }
-        if (vm_mem_read(vm, (e & addr) + ((lin >> 12) & 511u) * 8u, &e, 8) || !(e & 1))
-            return -EFAULT;
-        if (write && wp && !(e & 2))
-            return -EACCES;
-        *gpa = (e & addr) | (lin & 0xFFF);
-        return 0;
-    }
-    uint32_t pde, pte;                                    /* 32-bit paging */
-    if (vm_mem_read(vm, (r->cr3 & 0xFFFFF000ull) + ((lin >> 22) & 1023u) * 4u, &pde, 4) || !(pde & 1))
-        return -EFAULT;
-    if (write && wp && !(pde & 2))
-        return -EACCES;
-    if ((pde & 0x80) && (r->cr4 & (1ull << 4))) {         /* a 4 MiB page (PSE) */
-        *gpa = (pde & 0xFFC00000u) | (lin & 0x3FFFFF);
-        return 0;
-    }
-    if (vm_mem_read(vm, (pde & 0xFFFFF000u) + ((lin >> 12) & 1023u) * 4u, &pte, 4) || !(pte & 1))
-        return -EFAULT;
-    if (write && wp && !(pte & 2))
-        return -EACCES;
-    *gpa = (pte & 0xFFFFF000u) | (lin & 0xFFF);
-    return 0;
-}
-
-/* `n` bytes at the guest's linear address `lin`, read or written, a page at a time. */
-static int guest_linear_rw(struct vm *vm, const struct cosmo_vcpu_regs *r, uint64_t lin, void *buf, unsigned n,
-                           bool write)
-{
-    uint8_t *b = buf;
-    while (n > 0) {
-        unsigned chunk = 4096u - (unsigned)(lin & 0xFFF);
-        if (chunk > n)
-            chunk = n;
-        uint64_t gpa;
-        int rc = guest_walk(vm, r, lin, write, &gpa);
-        if (rc == 0)
-            rc = write ? vm_mem_write(vm, gpa, b, chunk) : vm_mem_read(vm, gpa, b, chunk);
-        if (rc)
-            return rc;
-        lin += chunk;
-        b += chunk;
-        n -= chunk;
-    }
-    return 0;
-}
-
-static bool guest_long_mode(const struct cosmo_vcpu_regs *r)
-{
-    return (r->efer & (1ull << 10)) != 0 && (r->cs.attrib & COSMO_SEG_L) != 0;
-}
-
-static uint64_t addr_mask(unsigned bytes)
-{
-    return bytes == 8 ? ~0ull : bytes == 4 ? 0xFFFFFFFFull : 0xFFFFull;
-}
-
-/* rSI or rDI moved by one element, within the address size (the upper bits
- * of a 16-bit index stay; a 32-bit one in long mode is zero-extended). */
-static uint64_t step_index(uint64_t reg, unsigned addr_bytes, bool down, unsigned size)
-{
-    uint64_t mask = addr_mask(addr_bytes);
-    uint64_t moved = (down ? reg - size : reg + size) & mask;
-    return addr_bytes == 2 ? (reg & ~mask) | moved : moved;
-}
-
-/*
- * INS/OUTS (design.md, "Exits"): the elements whose port a kernel device
- * claims are done here, up to 4096 per run; an element for a port no device
- * claims exits to the owner -- OUTS with the element's bytes read from the
- * guest in `io.value`, INS with its value written to the guest when the run
- * after it completes. rSI or rDI, and rCX for REP, move element by element,
- * and RIP passes the instruction only after the last, so the guest executes
- * it again for the next element. A source or destination the guest's paging
- * does not map is #GP(0) (a #PF with its error code and CR2 is not built).
- * Returns 1 when `x` holds an exit for the owner, 0 to run the guest again.
- */
-static int string_io(struct vcpu *v, const struct hv_exit *e, struct cosmo_vm_exit *x)
-{
-    struct cosmo_vcpu_regs r;
-    arch_hv_vcpu_get_state(v->arch, &r);
-    bool lm = guest_long_mode(&r);
-    unsigned ab = e->io.addr_bytes ? e->io.addr_bytes : lm ? 8u : (r.cs.attrib & COSMO_SEG_DB) ? 4u : 2u;
-    uint64_t mask = addr_mask(ab);
-    bool down = (r.rflags & (1ull << 10)) != 0;             /* DF */
-    unsigned size = e->io.size;
-    uint64_t count = e->io.rep ? (r.rcx & mask) : 1;
-    unsigned segno = e->io.write ? (e->io.seg <= 5 ? e->io.seg : 3u) : 0u;   /* INS: ES */
-    const struct cosmo_vcpu_seg *seg = segno == 0 ? &r.es : segno == 1 ? &r.cs : segno == 2 ? &r.ss
-                                     : segno == 3 ? &r.ds : segno == 4 ? &r.fs : &r.gs;
-    uint64_t base = (lm && segno < 4) ? 0 : seg->base;
-    for (unsigned done = 0; count > 0 && done < 4096; done++) {
-        uint64_t index = e->io.write ? r.rsi : r.rdi;
-        uint64_t lin = base + (index & mask);
-        if (!lm)
-            lin &= 0xFFFFFFFFull;
-        uint32_t value = 0;
-        bool claimed;
-        if (e->io.write) {
-            if (guest_linear_rw(v->vm, &r, lin, &value, size, false)) {
-                arch_hv_vcpu_inject_exception(v->arch, 13, true, 0);
-                return 0;
-            }
-            claimed = vmdev_pio(v->vm, e->io.port, true, size, &value) == 0;
-        } else {
-            claimed = vmdev_pio(v->vm, e->io.port, false, size, &value) == 0;
-            if (claimed && guest_linear_rw(v->vm, &r, lin, &value, size, true)) {
-                arch_hv_vcpu_inject_exception(v->arch, 13, true, 0);
-                return 0;
-            }
-        }
-        if (!claimed && !e->io.write) {
-            /* The owner's value lands at `lin` when it runs the guest again. */
-            v->ins.pending = true;
-            v->ins.rep = e->io.rep;
-            v->ins.down = down;
-            v->ins.size = (uint8_t)size;
-            v->ins.addr_bytes = (uint8_t)ab;
-            v->ins.lin = lin;
-            v->ins.next_rip = e->io.next_rip;
-        } else {
-            if (e->io.write)
-                r.rsi = step_index(r.rsi, ab, down, size);
-            else
-                r.rdi = step_index(r.rdi, ab, down, size);
-            count--;
-            if (e->io.rep)
-                r.rcx = (r.rcx & ~mask) | (count & mask);
-            arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RSI, r.rsi);
-            arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RDI, r.rdi);
-            arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RCX, r.rcx);
-            if (count == 0)
-                arch_hv_vcpu_set_rip(v->arch, e->io.next_rip);
-        }
-        if (!claimed) {
-            fill_common(v, x, COSMO_VM_EXIT_IO);
-            x->io.port = e->io.port;
-            x->io.size = (uint8_t)size;
-            x->io.write = e->io.write;
-            x->io.string = 1;
-            x->io.rep = e->io.rep;
-            x->io.value = e->io.write ? value : 0;
-            return 1;
-        }
-    }
-    if (count == 0 && !e->io.rep)
-        arch_hv_vcpu_set_rip(v->arch, e->io.next_rip);
-    return 0;   /* done, or 4096 elements: the guest runs the instruction again for the rest */
-}
-
-/* The owner's value for a pending INS element: written to the guest, and the
- * registers moved as string_io would have. */
-static void ins_complete(struct vcpu *v, uint32_t value)
-{
-    struct cosmo_vcpu_regs r;
-    arch_hv_vcpu_get_state(v->arch, &r);
-    v->ins.pending = false;
-    if (guest_linear_rw(v->vm, &r, v->ins.lin, &value, v->ins.size, true)) {
-        arch_hv_vcpu_inject_exception(v->arch, 13, true, 0);
-        return;
-    }
-    uint64_t mask = addr_mask(v->ins.addr_bytes);
-    r.rdi = step_index(r.rdi, v->ins.addr_bytes, v->ins.down, v->ins.size);
-    arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RDI, r.rdi);
-    uint64_t count = 0;
-    if (v->ins.rep) {
-        count = ((r.rcx & mask) - 1) & mask;
-        arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RCX, (r.rcx & ~mask) | count);
-    }
-    if (count == 0)
-        arch_hv_vcpu_set_rip(v->arch, v->ins.next_rip);
-}
-#endif
 
 /* --- the run loop --- */
 
@@ -559,7 +340,7 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
     }
 #if defined(ARCH_X86_64)
     if (v->ins.pending)
-        ins_complete(v, x->kind == COSMO_VM_EXIT_IO ? x->io.value : 0xFFFFFFFFu);
+        hv_ins_complete(v->vm, v->arch, &v->ins, x->kind == COSMO_VM_EXIT_IO ? x->io.value : 0xFFFFFFFFu);
 #endif
     if (v->mmio_completion.pending) {
         /* The owner answered an MMIO read: the value it left in the exit
@@ -646,9 +427,18 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
         }
 #if defined(ARCH_X86_64)
         if (e.kind == HV_EXIT_IO && e.io.string) {
-            if (string_io(v, &e, x))
-                break;
-            continue;
+            uint32_t value = 0;
+            if (!hv_string_io(v->vm, v->arch, &v->ins, e.io.port, e.io.size, e.io.write, e.io.rep, e.io.addr_bytes,
+                              e.io.seg, e.io.next_rip, &value))
+                continue;
+            fill_common(v, x, COSMO_VM_EXIT_IO);
+            x->io.port = e.io.port;
+            x->io.size = e.io.size;
+            x->io.write = e.io.write;
+            x->io.string = 1;
+            x->io.rep = e.io.rep;
+            x->io.value = e.io.write ? value : 0;
+            break;
         }
 #endif
         if (e.kind == HV_EXIT_IO) {
