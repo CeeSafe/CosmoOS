@@ -4021,4 +4021,10 @@ See the [history index](README.md).
     away from the space (an INVLPG-only handler fails it).
   - Backlog: DRV-20, DRV-21, BLK-12, NET-27, USR-14 and MEM-12 (failures
     seen only under Hyper-V), NET-26, MEM-13, VIRT-11.
+  - First pushed with its new code in C, which the CeeSafe rule forbids
+    (CI's `cee-share`); reverted and redone: string I/O, the x86 guest
+    tests and `asid-shootdown` in CeeSafe, and for the arch and loader C
+    that stays, `pipetest`, `hidtest`, `vintr` and the loader's
+    `display_pick` ported (the loader's first CeeSafe, with its panic hook
+    in `FLOOR`). ceesafec pinned at 0.95.65.
   - Report: `docs/audit/2026-12-07-c1-vmx-report.md`.

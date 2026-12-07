@@ -108,6 +108,43 @@ USR-14). `vm-replace-race` (MEM-12) failed in two of about ten boots on
 2026-12-06 and in one of three with PCID on 2026-12-07. A boot and the
 full self-test run take about 140 s there.
 
+## Pushed, reverted, redone in CeeSafe
+
+The unit was first pushed straight to main at `713183cd` (the owner's
+choice, without the PR the scope rules ask for), and CI's `cee-share`
+failed (run 47748867767): `kernel/` +387, `kernel-services/` +531 and
+`boot/` +21 lines of C to convert. The CeeSafe rule (roadmap 2.0, point 1)
+allows no new C. Main was reverted (`cdf70ded`, a revert commit; its tree
+is `ea055b5b`'s), and the unit was redone on `c1-cee` from there: C1's
+commits again, then
+
+- **its new code in CeeSafe:** string I/O and the guest page walk
+  (`kernel-services/virtualization/strio.cee`, out of `vcpu.c`); the four
+  x86 guest tests (`hvtest_x86.cee`, out of `hvtest.c`; built on x86-64
+  only); `asid-shootdown` (`kernel/memory/asidtest.cee`, out of
+  `memtest.c`). TCG is told by `x86_cpu_info()->tcg`, which `cpu.c` sets
+  from the hypervisor leaf, since CeeSafe has no CPUID.
+- **offsets for the C that stays** (the VMX, SVM and PCID changes, the
+  Hyper-V timer, the loader's `EfiLoaderData`): `ipc-pipe`'s and the
+  keyboard's self-tests (`kernel/ipc/pipetest.cee`,
+  `kernel/device/hidtest.cee`), VirtualInterrupt
+  (`kernel-services/virtualization/vintr.cee`), and the loader's display
+  decisions (`boot/uefi/display_pick.cee`), the loader's first CeeSafe:
+  CeeSafe's core built with the loader's flags, and a panic hook
+  (`boot/uefi/ceesafe_panic.c`, `die` with CeeSafe's reason) named in
+  `FLOOR` as the kernel's and userland's shims are. Each was ported as it
+  was: the same checks, in the same order, with the same reasons.
+- **the compiler pinned at the latest release** (the owner's request):
+  ceesafec 0.95.65 for 0.57.1 (`cee-gen.py`, CI's checksum,
+  `ci/Dockerfile`, the install lines). All 193 sources compile unchanged;
+  the generated C differs in 216 files (135,242 lines), 38 releases of
+  code generation, held to the same behaviour by the matrix below.
+
+`python3 scripts/cee-share.py --gate origin/main`: no tree has more C to
+convert than main. On the laptop at `0bf76085` (ceesafec 0.95.65): backend
+VMX, the 17 `hv-*` and eight `asid-*` self-tests ok, 12-bit tags, and the
+six Hyper-V failures plus `vm-replace-race` (MEM-12).
+
 ## Validation
 
 The matrix on the Mac (QEMU 11.1.3, TCG), at `ba323cdb`, 2026-12-07
