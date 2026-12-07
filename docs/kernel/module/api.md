@@ -62,7 +62,7 @@ not declare.
 Purpose: make a function or object visible to modules by name. Emits a
 `static const struct ksym { const char *name; uintptr_t addr; }` into
 section `.ksymtab`. In the kernel the linker script keeps the section
-between `__ksymtab_start`/`__ksymtab_end` in the read-only segment; in
+between `kernel_ksymtab_start`/`kernel_ksymtab_end` in the read-only segment; in
 a module it becomes that module's export table. On non-ELF hosts (the
 macOS host tests) the macro degrades to a `STATIC_ASSERT`.
 Rules: a module's export may not repeat and may not shadow a kernel

@@ -36,7 +36,12 @@ STATIC_ASSERT(sizeof(struct modsig_trailer) == 88, "modsig trailer is 88 bytes")
  * receives an immortal string. Pure apart from the CPU time. */
 int modsig_check(const void *file, size_t size, size_t *payload_size, const char **why);
 
-/* Build-time policy: CONFIG_MODULE_SIG_ENFORCE. */
+/* Build-time policy: CONFIG_MODULE_SIG_ENFORCE (build/config.mk; 1 when
+ * unset). MODSIG_ENFORCE() is the constant modsig.cee reads. */
+#ifndef CONFIG_MODULE_SIG_ENFORCE
+#define CONFIG_MODULE_SIG_ENFORCE 1
+#endif
+#define MODSIG_ENFORCE() (CONFIG_MODULE_SIG_ENFORCE != 0)
 bool modsig_enforced(void);
 
 #endif /* KERNEL_MODSIG_H */

@@ -529,7 +529,7 @@ struct ex_entry { int32_t insn; int32_t fixup; };   /* offsets from the entry it
 ```
 
 The entries live in `.ex_table` (`KEEP`, between `.rodata` and
-`.ksymtab`, bounded by `__ex_table_start/end`). The copy primitive is
+`.ksymtab`, bounded by `kernel_ex_table_start/end`). The copy primitive is
 `arch_copy_user_raw(dst, src, n)`: it returns the number of bytes **not**
 copied, 0 on success. On x86-64 it is `rep movsb` with one table entry:
 the fixup returns the remaining count from `rcx`. On AArch64 it is an

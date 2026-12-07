@@ -45,17 +45,17 @@ SECTIONS
     /* Exception fixup table (kernel/extable.h). KEEP: only the fault
      * handler's runtime scan references the entries. */
     . = ALIGN(4);
-    __ex_table_start = .;
+    kernel_ex_table_start = .;
     .ex_table : {
         KEEP(*(.ex_table))
     } :rodata
-    __ex_table_end = .;
+    kernel_ex_table_end = .;
     . = ALIGN(16);
-    __ksymtab_start = .;
+    kernel_ksymtab_start = .;
     .ksymtab : {
         KEEP(*(.ksymtab))
     } :rodata
-    __ksymtab_end = .;
+    kernel_ksymtab_end = .;
     .note.cosmoboot : {
         KEEP(*(.note.cosmoboot))
     } :rodata :notes

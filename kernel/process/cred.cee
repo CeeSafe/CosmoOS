@@ -1,0 +1,172 @@
+// cred.cee - Credential rules in CeeSafe: the source of kernel/process/cred.c, which `make cee` generates
+// (docs/kernel/process/design.md, "Credentials"; scripts/cee-gen.py). Pure functions over struct credentials: no
+// locking and no process access, so the rules are host-testable (tests/host/test_cred.c). The current process's
+// credentials are reached through cred_current() in process.c. The API and the struct are
+// kernel/include/kernel/cred.h, imported; `unsafe` appears only where cred.h's pointers become references.
+
+@header("kernel/cred.h")
+extern "C" {
+    struct credentials {
+        ruid: u32;
+        euid: u32;
+        suid: u32;
+        rgid: u32;
+        egid: u32;
+        sgid: u32;
+        ngroups: u32;
+        groups: [u32; 16];
+        privs: u32;
+    }
+    @cvalue("CRED_NGROUPS_MAX")
+    const CRED_NGROUPS_MAX: u32 = 16;
+    @cvalue("CRED_ROOT_UID")
+    const CRED_ROOT_UID: u32 = 0;
+    @cvalue("PRIV_PROC")
+    const PRIV_PROC: u32 = 8;
+    @cvalue("PRIV_CRED")
+    const PRIV_CRED: u32 = 16;
+    @cvalue("PRIV_ALL")
+    const PRIV_ALL: u32 = 63;
+}
+
+@header("kernel/errno.h")
+extern "C" {
+    @cvalue("EPERM")
+    const EPERM: i32 = 1;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+}
+
+/// The kernel's own identity: root, no supplementary groups, every privilege (cred.h).
+@export("cred_kernel")
+static CRED_KERNEL: credentials = credentials {
+    ruid: 0, euid: 0, suid: 0, rgid: 0, egid: 0, sgid: 0, ngroups: 0, groups: [0; 16], privs: PRIV_ALL,
+};
+
+/// cred.h's cred_has: the bit is held and the effective uid is 0.
+fn has(c: borrow credentials, priv: u32) -> bool => (c.privs & priv) == priv && priv != 0 && c.euid == CRED_ROOT_UID;
+
+/// Credentials that held a 0 among their real, effective and saved uids and hold none now lose every privilege.
+fn idsChanged(c: borrow mut credentials, oldR: u32, oldE: u32, oldS: u32) {
+    let hadRoot = oldR == CRED_ROOT_UID || oldE == CRED_ROOT_UID || oldS == CRED_ROOT_UID;
+    let hasRoot = c.ruid == CRED_ROOT_UID || c.euid == CRED_ROOT_UID || c.suid == CRED_ROOT_UID;
+    if (hadRoot && !hasRoot) { c.privs = 0; }
+}
+
+fn inGroup(c: borrow credentials, gid: u32) -> bool {
+    if (c.egid == gid) { return true; }
+    var i: u32 = 0;
+    while (i < c.ngroups && i < CRED_NGROUPS_MAX) {
+        if (c.groups[i as usize] == gid) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// An unprivileged process may pick, for each of the three ids, only a value it already holds in one of them.
+fn oneOfOwn(want: u32, r: u32, e: u32, s: u32) -> bool => want == r || want == e || want == s;
+
+/// -1 keeps the current id, 0 to 2^32 - 1 names a new one; anything else is out of range.
+fn inRange(v: i64) -> bool => v >= -1 && v <= 0xFFFFFFFF;
+
+fn pick(v: i64, current: u32) -> u32 {
+    if (v == -1) { return current; }
+    return truncate<u32>(v);
+}
+
+/// POSIX setres*id over one triple, all or nothing: the new values, or the refusal.
+fn setresIds(c: borrow mut credentials, gid: bool, nr: i64, ne: i64, ns: i64, privileged: bool) -> i32 {
+    if (!inRange(nr) || !inRange(ne) || !inRange(ns)) { return -EINVAL; }
+    var r = c.ruid;
+    var e = c.euid;
+    var s = c.suid;
+    if (gid) {
+        r = c.rgid;
+        e = c.egid;
+        s = c.sgid;
+    }
+    let wr = pick(nr, r);
+    let we = pick(ne, e);
+    let ws = pick(ns, s);
+    if (!privileged && (!oneOfOwn(wr, r, e, s) || !oneOfOwn(we, r, e, s) || !oneOfOwn(ws, r, e, s))) {
+        return -EPERM;
+    }
+    if (gid) {
+        c.rgid = wr;
+        c.egid = we;
+        c.sgid = ws;
+    } else {
+        c.ruid = wr;
+        c.euid = we;
+        c.suid = ws;
+    }
+    return 0;
+}
+
+/// Privilege is judged before the change: a PRIV_CRED process may move to any ids in one call; one without it may
+/// only shuffle its own.
+fn setresuid(c: borrow mut credentials, ruid: i64, euid: i64, suid: i64) -> i32 {
+    let r = c.ruid;
+    let e = c.euid;
+    let s = c.suid;
+    let privileged = has(c, PRIV_CRED);
+    let rc = setresIds(mut c, false, ruid, euid, suid, privileged);
+    if (rc == 0) { idsChanged(mut c, r, e, s); }
+    return rc;
+}
+
+fn setresgid(c: borrow mut credentials, rgid: i64, egid: i64, sgid: i64) -> i32 {
+    let privileged = has(c, PRIV_CRED);
+    return setresIds(mut c, true, rgid, egid, sgid, privileged);
+}
+
+fn setgroups(c: borrow mut credentials, groups: Slice<u32>) -> i32 {
+    if (groups.length > CRED_NGROUPS_MAX as usize) { return -EINVAL; }
+    if (!has(c, PRIV_CRED)) { return -EPERM; }
+    c.ngroups = truncate<u32>(groups.length);
+    var i: usize = 0;
+    while (i < groups.length) {
+        c.groups[i] = groups[i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// POSIX kill permission: PRIV_PROC, or the sender's real or effective uid is the target's real or saved uid.
+fn maySignal(sender: borrow credentials, target: borrow credentials) -> bool {
+    if (has(sender, PRIV_PROC)) { return true; }
+    return sender.ruid == target.ruid || sender.ruid == target.suid || sender.euid == target.ruid ||
+        sender.euid == target.suid;
+}
+
+/// Safety: cred.h's contract: `c` points to live credentials the caller may write (its own, under process->lock).
+@export("cred_ids_changed")
+unsafe fn idsChangedC(c: *mut credentials, oldR: u32, oldE: u32, oldS: u32) =>
+    idsChanged(Ptr.toBorrowMut(c), oldR, oldE, oldS);
+
+/// Safety: `c` points to live credentials.
+@export("cred_in_group")
+unsafe fn inGroupC(c: *credentials, gid: u32) -> bool => inGroup(Ptr.toBorrow(c), gid);
+
+/// Safety: `c` points to live credentials the caller may write.
+@export("cred_setresuid")
+unsafe fn setresuidC(c: *mut credentials, ruid: i64, euid: i64, suid: i64) -> i32 =>
+    setresuid(Ptr.toBorrowMut(c), ruid, euid, suid);
+
+/// Safety: `c` points to live credentials the caller may write.
+@export("cred_setresgid")
+unsafe fn setresgidC(c: *mut credentials, rgid: i64, egid: i64, sgid: i64) -> i32 =>
+    setresgid(Ptr.toBorrowMut(c), rgid, egid, sgid);
+
+/// Safety: `c` points to live credentials the caller may write; `groups` points to `n` ids when `n` is at most
+/// CRED_NGROUPS_MAX (a larger `n` is refused before `groups` is read).
+@export("cred_setgroups")
+unsafe fn setgroupsC(c: *mut credentials, groups: *u32, n: u32) -> i32 {
+    if (n > CRED_NGROUPS_MAX) { return -EINVAL; }
+    return setgroups(Ptr.toBorrowMut(c), Slice.fromRaw(groups, n as usize));
+}
+
+/// Safety: `sender` and `target` point to live credentials (read without a lock: cred.h, "Ownership").
+@export("cred_may_signal")
+unsafe fn maySignalC(sender: *credentials, target: *credentials) -> bool =>
+    maySignal(Ptr.toBorrow(sender), Ptr.toBorrow(target));

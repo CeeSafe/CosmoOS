@@ -1,0 +1,122 @@
+// modsig.cee - Module signature trailer verification in CeeSafe: the source of kernel/module/modsig.c, which `make
+// cee` generates (docs/kernel/module/design.md; scripts/cee-gen.py). A module file ends in an 88-byte trailer
+// (modsig.h): the Ed25519 signature over everything before it, the signing key's id, a version, an algorithm and the
+// magic "COSMOSIG". The file is untrusted input, so every refusal is a result with its reason, never a failing check.
+// The API is kernel/include/kernel/modsig.h, imported; `unsafe` appears only where its pointers become slices.
+
+@header("kernel/modsig.h")
+extern "C" {
+    @cvalue("sizeof(struct modsig_trailer)")
+    const TRAILER_SIZE: usize = 88;
+    @cvalue("__builtin_offsetof(struct modsig_trailer, sig)")
+    const OFF_SIG: usize = 0;
+    @cvalue("__builtin_offsetof(struct modsig_trailer, key_id)")
+    const OFF_KEY_ID: usize = 64;
+    @cvalue("__builtin_offsetof(struct modsig_trailer, version)")
+    const OFF_VERSION: usize = 72;
+    @cvalue("__builtin_offsetof(struct modsig_trailer, algo)")
+    const OFF_ALGO: usize = 76;
+    @cvalue("__builtin_offsetof(struct modsig_trailer, magic)")
+    const OFF_MAGIC: usize = 80;
+    @cvalue("MODSIG_VERSION")
+    const MODSIG_VERSION: u32 = 1;
+    @cvalue("MODSIG_ALGO_ED25519")
+    const MODSIG_ALGO_ED25519: u32 = 1;
+    /// modsig.h: CONFIG_MODULE_SIG_ENFORCE != 0.
+    @constant
+    fn MODSIG_ENFORCE() -> bool;
+    struct trusted_key {
+        id: [u8; 8];
+        pub: [u8; 32];
+        name: *CChar;
+    }
+    fn keyring_find(id: *u8) -> *trusted_key;
+    fn ed25519_verify(sig: *u8, msg: *void, len: usize, pub: *u8) -> bool;
+}
+
+@header("kernel/errno.h")
+extern "C" {
+    @cvalue("ENOKEY")
+    const ENOKEY: i32 = 126;
+    @cvalue("EKEYREJECTED")
+    const EKEYREJECTED: i32 = 129;
+}
+
+static ENFORCED: bool = MODSIG_ENFORCE();
+
+/// MODSIG_MAGIC, "COSMOSIG" without its NUL.
+const MAGIC: [u8; 8] = [0x43, 0x4F, 0x53, 0x4D, 0x4F, 0x53, 0x49, 0x47];
+
+enum Verdict {
+    Ok,
+    Short,
+    NoTrailer,
+    Version,
+    Algorithm,
+    UnknownKey,
+    BadSignature,
+}
+
+fn reasonText(v: Verdict) -> StringView => match (v) {
+    Verdict.Ok => "ok\0",
+    Verdict.Short => "file shorter than a signature trailer\0",
+    Verdict.NoTrailer => "no signature trailer\0",
+    Verdict.Version => "unsupported signature version\0",
+    Verdict.Algorithm => "unsupported signature algorithm\0",
+    Verdict.UnknownKey => "signing key not in the kernel key ring\0",
+    Verdict.BadSignature => "signature does not verify\0",
+};
+
+/// ENOKEY when no key could be named (no trailer, or a key the ring lacks); EKEYREJECTED when a named check failed.
+fn errorOf(v: Verdict) -> i32 => match (v) {
+    Verdict.Ok => 0,
+    Verdict.Short => -ENOKEY,
+    Verdict.NoTrailer => -ENOKEY,
+    Verdict.UnknownKey => -ENOKEY,
+    Verdict.Version => -EKEYREJECTED,
+    Verdict.Algorithm => -EKEYREJECTED,
+    Verdict.BadSignature => -EKEYREJECTED,
+};
+
+/// A trailer's u32 field at `off`, in the CPU's order as the C struct holds it (both architectures are little-endian).
+fn u32At(t: Slice<u8>, off: usize) -> u32 =>
+    (t[off] as u32) | ((t[off + 1] as u32) << 8) | ((t[off + 2] as u32) << 16) | ((t[off + 3] as u32) << 24);
+
+/// The trailer's checks, in modsig.c's order; the signature last, over the `file.length - TRAILER_SIZE` bytes before
+/// the trailer.
+/// Safety: keyring_find reads the trailer's KEYRING_ID_SIZE-byte key id; ed25519_verify reads its 64-byte signature,
+/// the file's first `payload` bytes and a live key's 32-byte public key: all inside the slices or the key table.
+fn check(file: Slice<u8>) -> Verdict {
+    if (file.length < TRAILER_SIZE) { return Verdict.Short; }
+    let payload = file.length - TRAILER_SIZE;
+    let t = file[payload..];
+    var i: usize = 0;
+    while (i < 8) {
+        if (t[OFF_MAGIC + i] != MAGIC[i]) { return Verdict.NoTrailer; }
+        i = i + 1;
+    }
+    if (u32At(t, OFF_VERSION) != MODSIG_VERSION) { return Verdict.Version; }
+    if (u32At(t, OFF_ALGO) != MODSIG_ALGO_ED25519) { return Verdict.Algorithm; }
+    let key = unsafe { keyring_find(borrow t[OFF_KEY_ID] as *u8) };
+    if (key.isNull()) { return Verdict.UnknownKey; }
+    let ok = unsafe { ed25519_verify(
+        borrow t[OFF_SIG] as *u8, borrow file[0] as *u8 as *void, payload,
+        borrow Ptr.toBorrow(key).pub[0] as *u8,
+    ) };
+    if (!ok) { return Verdict.BadSignature; }
+    return Verdict.Ok;
+}
+
+@export("modsig_enforced")
+fn enforcedC() -> bool => ENFORCED;
+
+/// Safety: modsig.h's contract: `file` points to `size` readable bytes; `payload_size` and `why` are each NULL or
+/// point to a writable word.
+@export("modsig_check")
+unsafe fn checkC(file: *void, size: usize, payloadSize: *mut usize, why: *mut *CChar) -> i32 {
+    var v = Verdict.Short;
+    if (size >= TRAILER_SIZE) { v = check(Slice.fromRaw(file as *u8, size)); }
+    if (v == Verdict.Ok && !payloadSize.isNull()) { payloadSize.write(size - TRAILER_SIZE); }
+    if (!why.isNull()) { why.write(reasonText(v).ptr as *CChar); }
+    return errorOf(v);
+}

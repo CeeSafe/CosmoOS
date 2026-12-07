@@ -1,0 +1,72 @@
+// extable.cee - Exception fixup table lookup in CeeSafe: the source of kernel/core/extable.c, which `make cee`
+// generates (docs/kernel/memory/design.md §6.1; scripts/cee-gen.py). The table is small (one entry per faulting
+// instruction in the user copy primitives, and AArch64's semihosting exit), so a linear scan on the fault path costs
+// less than keeping it sorted at link time would be worth. The linker scripts bound it (kernel_ex_table_start and
+// kernel_ex_table_end); the API and the entry are kernel/include/kernel/extable.h, imported. extable_fixup runs in
+// the fault handler, so nothing here can fail on any table: the relative offsets wrap as C's address arithmetic does.
+
+@header("kernel/extable.h")
+extern "C" {
+    struct ex_entry {
+        insn: i32;
+        fixup: i32;
+    }
+    @cvalue("sizeof(struct ex_entry)")
+    const ENTRY_SIZE: usize = 8;
+    @cname("kernel_ex_table_start")
+    static TABLE_START: ex_entry;
+    @cname("kernel_ex_table_end")
+    static TABLE_END: ex_entry;
+}
+
+/// The number of entries: the linker places whole entries between the two bounds.
+@context(irq)
+fn count() -> usize {
+    let start = borrow TABLE_START as *ex_entry as usize;
+    let end = borrow TABLE_END as *ex_entry as usize;
+    if (end <= start) { return 0; }
+    return (end - start) / ENTRY_SIZE;
+}
+
+/// Entry `i`'s address, for `i` below count().
+/// Safety: the linker scripts place count() entries at TABLE_START, read-only for the kernel's life.
+@context(irq)
+unsafe fn at(i: usize) -> *ex_entry => (borrow TABLE_START as *ex_entry).offset(truncate<isize>(i));
+
+/// A field's address plus its signed offset, as C's `(uintptr_t)&field + (intptr_t)field`.
+@context(irq)
+fn target(field: *i32, rel: i32) -> usize => (field as usize).wrappingAdd(truncate<usize>(rel as i64));
+
+@context(irq)
+fn insnOf(e: borrow ex_entry) -> usize => target(borrow e.insn as *i32, e.insn);
+
+@context(irq)
+fn fixupOf(e: borrow ex_entry) -> usize => target(borrow e.fixup as *i32, e.fixup);
+
+/// The fixup address for a faulting PC, or 0 when the PC has none.
+/// Safety: at()'s: every index below count() names a live entry.
+@export("extable_fixup")
+@context(irq)
+fn fixupC(pc: usize) -> usize {
+    let n = count();
+    var i: usize = 0;
+    while (i < n) {
+        let e = unsafe { Ptr.toBorrow(at(i)) };
+        if (insnOf(e) == pc) { return fixupOf(e); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+@export("extable_count")
+fn countC() -> u32 => truncate<u32>(count());
+
+/// Safety: extable.h's contract: `insn` and `fixup` point to writable words.
+@export("extable_entry")
+unsafe fn entryC(i: u32, insn: *mut usize, fixup: *mut usize) -> bool {
+    if (i as usize >= count()) { return false; }
+    let e = Ptr.toBorrow(at(i as usize));
+    insn.write(insnOf(e));
+    fixup.write(fixupOf(e));
+    return true;
+}

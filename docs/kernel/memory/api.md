@@ -540,7 +540,7 @@ target `tlb_cpus` plus the caller (design.md §6.4).
 ## `kernel/extable.h`
 
 `struct ex_entry { int32_t insn, fixup; }` (offsets from their own
-position) in `.ex_table` between `__ex_table_start` and `__ex_table_end`.
+position) in `.ex_table` between `kernel_ex_table_start` and `kernel_ex_table_end`.
 `uintptr_t extable_fixup(uintptr_t pc)`: the fixup for a faulting PC or
 0. `extable_count()`, `extable_entry(i, &insn, &fixup)`: enumeration
 for tests. Entries are written by the assembly of `arch_copy_user_raw`

@@ -2,7 +2,7 @@
  * ksym.h - The kernel's exported symbol table.
  *
  * EXPORT_SYMBOL() records land in .ksymtab, which the linker script
- * keeps between __ksymtab_start and __ksymtab_end in the read-only
+ * keeps between kernel_ksymtab_start and kernel_ksymtab_end in the read-only
  * segment. ksym_init() builds a sorted index for binary search. Lookups
  * are lock-free and usable from the panic path.
  */
@@ -12,6 +12,11 @@
 
 #include <kernel/module.h>
 #include <kernel/types.h>
+
+/* The exported symbols' bounds, from the linker scripts (an unreserved
+ * name, which CeeSafe can import: ksym.cee). */
+extern const struct ksym kernel_ksymtab_start[];
+extern const struct ksym kernel_ksymtab_end[];
 
 void ksym_init(void);
 uintptr_t ksym_lookup(const char *name);
