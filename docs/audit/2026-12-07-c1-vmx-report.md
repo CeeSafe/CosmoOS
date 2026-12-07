@@ -147,8 +147,8 @@ six Hyper-V failures plus `vm-replace-race` (MEM-12).
 
 ## Validation
 
-The matrix on the Mac (QEMU 11.1.3, TCG), at `ba323cdb`, 2026-12-07
-01:00-02:10:
+The matrix on the Mac (QEMU 11.1.3, TCG) at `0bf76085`, ceesafec 0.95.65,
+2026-12-07 08:08-09:18:
 
 | Step | x86-64 | AArch64 |
 |---|---|---|
@@ -156,20 +156,22 @@ The matrix on the Mac (QEMU 11.1.3, TCG), at `ba323cdb`, 2026-12-07
 | `make fuzz` | pass | pass |
 | `make analyze` | refused to judge (below) | refused to judge (below) |
 | `make test`, `QEMU_SMP=1` | pass | pass |
-| `make test`, `QEMU_SMP=2` | fail, then pass | pass |
-| `make test`, `QEMU_SMP=4` | fail, then pass | pass |
-| `make test-smp2` | fail, then pass | pass |
-| `make test-chaos` | fail, then pass | pass |
-| `make test-harness-retry` | fail, then pass | pass |
+| `make test`, `QEMU_SMP=2` | pass | pass |
+| `make test`, `QEMU_SMP=4` | pass | pass |
+| `make test-smp2` | pass | pass |
+| `make test-chaos` | pass | pass |
+| `make test-harness-retry` | pass | pass |
 | `make BUILD=release test` | pass | pass |
 
-Every x86-64 boot with more than one CPU failed `hv-guest-smp-pio`, with
-the TCG signature above (vCPU 1 ended at the host's RIP after `vmrun`;
-another round restarted vCPU 0): under TCG the test ran its two vCPU
-threads unpinned, and the scheduler ran them on two CPUs at once. They
-are now both pinned to CPU 0 there (`617795a9`), and the six x86-64 boots
-were run again at that commit, 02:11-02:29: all passed. The change is
-inside `#if defined(ARCH_X86_64)`, so the AArch64 boots stand.
+`make cee-check` passed: the 217 generated files match their sources,
+and the negative source is refused.
+
+An earlier run of the matrix, before the redo (at `ba323cdb`, all C,
+ceesafec 0.57.1), failed `hv-guest-smp-pio` in every x86-64 boot with
+more than one CPU, with the TCG signature above: under TCG the test ran
+its two vCPU threads unpinned, and the scheduler ran them on two CPUs at
+once. Both are pinned to CPU 0 there since (`617795a9`, carried into
+`hvtest_x86.cee`).
 
 `make analyze` refused on both architectures before analysing anything:
 `no reviewed baseline for compiler: Apple clang version 21.0.0
@@ -179,6 +181,7 @@ has moved on, and the laptop's WSL has Ubuntu clang 21.1.8, refused the
 same way. Branch CI's `analyze` jobs, on the baselined Debian clang, are
 this PR's static analysis.
 
-The laptop, with `tools/hyperv-vmx-run.sh` at `0f082631`, is under
-"Results on the laptop" above; `asid-shootdown` was proven there against
-an INVLPG-only shootdown handler (a throwaway commit, not kept).
+The laptop, with `tools/hyperv-vmx-run.sh` (ceesafec 0.95.65, at
+`0bf76085`), is under "Pushed, reverted, redone in CeeSafe" above;
+`asid-shootdown` was proven there against an INVLPG-only shootdown
+handler (a throwaway commit, not kept).
