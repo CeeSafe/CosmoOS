@@ -399,7 +399,7 @@ Applies one RELA section to a section mapped read-write at `target`.
 afterwards. An AArch64 implementation is a new file with the same
 signature.
 
-## Boot archive (`kernel/include/kernel/bootarchive.h`, `kernel/core/bootarchive.c`)
+## Boot archive (`kernel/include/kernel/bootarchive.h`, `kernel/core/bootarchive.cee`)
 
 ### `void bootarchive_init(void)`
 

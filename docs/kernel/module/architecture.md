@@ -8,7 +8,7 @@ module dependencies, module signing.
 ## Where it sits
 
 ```text
-    boot archive (boot.tar, untrusted bytes)      kernel/core/bootarchive.c
+    boot archive (boot.tar, untrusted bytes)      kernel/core/bootarchive.cee
                     │
                     ▼
     kernel/module/          modsig.cee signature trailer, key lookup, Ed25519 (CeeSafe)

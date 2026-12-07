@@ -113,6 +113,8 @@ PORTS = [
      False),
     ("kernel/security/keyring.cee", "kernel/security/keyring.c", "The trusted key ring's lookup (keyring.h)", None,
      False),
+    ("kernel/core/bootarchive.cee", "kernel/core/bootarchive.c", "The boot archive's ustar parsing (bootarchive.h)",
+     None, False),
     ("kernel/core/fwcfg.cee", "kernel/core/fwcfg.c", "Boot parameters from the firmware configuration (fwcfg.h)", None,
      False),
     ("kernel/scheduler/fair.cee", "kernel/scheduler/fair.c",

@@ -1,0 +1,269 @@
+// bootarchive.cee - The boot archive's ustar parsing, in CeeSafe: the source of kernel/core/bootarchive.c, which `make
+// cee` generates (scripts/cee-gen.py). One of the parsers of input the kernel does not trust: the loader hands over the
+// archive's bytes, and every header is validated against the archive's bounds before anything is read through it.
+//
+// Format as written by scripts/mkbootarchive.py: 512-byte headers, octal ASCII sizes, data padded to 512, two zero
+// blocks at the end, regular files and symbolic links only, no prefix field. A header is read as the bytes of its
+// block at ustar's field offsets (POSIX, fixed), never through a cast. The checks, their order and their panic
+// messages are bootarchive.c's. The API is kernel/include/kernel/bootarchive.h.
+
+@header("kernel/bootarchive.h")
+extern "C" {
+    struct bootarchive_entry {
+        name: [u8; 101];
+        data: *void;
+        size: usize;
+        link: [u8; 101];
+    }
+    @cvalue("BOOTARCHIVE_MAX_ENTRIES")
+    const MAX_ENTRIES: usize = 1024;
+    @cvalue("BOOTARCHIVE_NAME_MAX")
+    const NAME_MAX: usize = 100;
+}
+
+@header("kernel/bootinfo.h")
+extern "C" {
+    /// boot/protocol/cosmoboot.h: where the loader put the archive.
+    struct cosmoboot_info {
+        archive_phys: u64;
+        archive_size: u64;
+    }
+    fn bootinfo_get() -> *cosmoboot_info;
+    fn bootinfo_phys_to_virt(phys: u64) -> *mut void;
+}
+
+@header("kernel/log.h", "kernel/panic.h", "kernel/string.h")
+extern "C" {
+    fn klog(level: u32, format: *CChar, ...);
+    fn panic(fmt: *CChar, ...); // _Noreturn in C
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    @cvalue("KLOG_DEBUG")
+    const KLOG_DEBUG: i32 = 0;
+    @cvalue("KLOG_INFO")
+    const KLOG_INFO: i32 = 1;
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: i32 = 2;
+}
+
+/// One ustar block, and the header's fields: offset and length within it (POSIX ustar).
+const BLOCK: usize = 512;
+const NAME: usize = 0;
+const SIZE: usize = 124;
+const SIZE_LEN: usize = 12;
+const CHKSUM: usize = 148;
+const CHKSUM_LEN: usize = 8;
+const TYPEFLAG: usize = 156;
+const LINKNAME: usize = 157;
+const MAGIC: usize = 257;
+const PREFIX: usize = 345;
+
+static mut ENTRIES: [bootarchive_entry; 1024] =
+    [bootarchive_entry { name: [0; 101], data: 0 as *void, size: 0, link: [0; 101] }; 1024];
+static mut COUNT: usize = 0;
+static mut INITIALIZED: bool = false;
+
+/// An octal field: optional leading spaces, then digits, ended by a NUL, a space or the field's end. Null on junk:
+/// an empty field, a digit outside 0-7, or a value past 64 bits.
+fn parseOctal(field: Slice<u8>) -> u64? {
+    var i: usize = 0;
+    while (i < field.length && field[i] == ' ') { i = i + 1; }
+    if (i == field.length || field[i] == 0) { return null; }
+    var v: u64 = 0;
+    while (i < field.length && field[i] != 0 && field[i] != ' ') {
+        let c = field[i];
+        if (c < '0' || c > '7') { return null; }
+        if (v > (18446744073709551615 >> 3)) { return null; }
+        v = (v << 3) | (c - '0') as u64;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn blockIsZero(block: Slice<u8>) -> bool {
+    var i: usize = 0;
+    while (i < BLOCK) {
+        if (block[i] != 0) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The header's checksum: the sum of its bytes with the checksum field counted as spaces.
+fn checksumOk(block: Slice<u8>) -> bool {
+    let Some(want) = parseOctal(block[CHKSUM..CHKSUM + CHKSUM_LEN]) else { return false; };
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < BLOCK) {
+        let inChksum = i >= CHKSUM && i < CHKSUM + CHKSUM_LEN;
+        sum = sum + (if (inChksum) ' ' as u64 else block[i] as u64);
+        i = i + 1;
+    }
+    return sum == want;
+}
+
+/// Whether the field holds a NUL: a C string ends inside it.
+fn hasNul(field: Slice<u8>) -> bool {
+    var i: usize = 0;
+    while (i < field.length) {
+        if (field[i] == 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Whether the C string in `field` (NUL inside it) contains "..".
+fn hasDotDot(field: Slice<u8>) -> bool {
+    var i: usize = 0;
+    while (i + 1 < field.length && field[i] != 0) {
+        if (field[i] == '.' && field[i + 1] == '.') { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Copy the C string in `field` (NUL inside it, so at most NAME_MAX bytes) into `out`, NUL-terminated.
+fn copyName(field: Slice<u8>, out: borrow mut [u8; 101]) {
+    var i: usize = 0;
+    while (i < field.length && field[i] != 0) {
+        out[i] = field[i];
+        i = i + 1;
+    }
+    out[i] = 0;
+}
+
+/// The address of byte `at` of `block`, for C.
+/// Safety: `at` is below `block.length`, so the pointer stays inside live memory.
+unsafe fn cstr(block: Slice<u8>, at: usize) -> *CChar => block.ptr.offset(truncate<isize>(at)) as *CChar;
+
+/// An entry's name, for C: a NUL-terminated array.
+/// Safety: the array lives as long as the table, which is static.
+unsafe fn nameOf(e: borrow bootarchive_entry) -> *CChar => borrow e.name[0] as *u8 as *CChar;
+
+/// Safety: called once, at boot on one CPU, after bootinfo_init and before any lookup; the archive is reserved memory
+/// the boot info names, mapped for the kernel's lifetime.
+@export("bootarchive_init")
+unsafe fn initC() {
+    if (INITIALIZED) { panic("bootarchive: bootarchive_init called twice\0".ptr as *CChar); }
+    let info = Ptr.toBorrow(bootinfo_get());
+    INITIALIZED = true;
+
+    if (info.archive_size == 0) {
+        klog(truncate<u32>(KLOG_WARN), "bootarchive: no boot archive\0".ptr as *CChar);
+        return;
+    }
+    if (info.archive_size % BLOCK as u64 != 0) {
+        panic("bootarchive: size %llu is not a multiple of %u\0".ptr as *CChar, info.archive_size, truncate<u32>(BLOCK));
+    }
+    let Some(size) = checkedTruncate<usize>(info.archive_size) else {
+        panic("bootarchive: size %llu is past the address space\0".ptr as *CChar, info.archive_size);
+        return;
+    };
+    let archive = Slice.fromRaw(bootinfo_phys_to_virt(info.archive_phys) as *u8, size);
+    var off: usize = 0;
+
+    while (BLOCK <= size - off) {
+        let block = archive[off..off + BLOCK];
+        if (blockIsZero(block)) { break; }
+
+        if (!checksumOk(block)) {
+            panic("bootarchive: bad header checksum at offset %zu\0".ptr as *CChar, off);
+        }
+        if (block[MAGIC] != 'u' || block[MAGIC + 1] != 's' || block[MAGIC + 2] != 't' || block[MAGIC + 3] != 'a'
+            || block[MAGIC + 4] != 'r') {
+            panic("bootarchive: not a ustar header at offset %zu\0".ptr as *CChar, off);
+        }
+        let name = block[NAME..NAME + NAME_MAX];
+        if (!hasNul(name)) {
+            panic("bootarchive: unterminated name at offset %zu\0".ptr as *CChar, off);
+        }
+        let namePtr = cstr(block, NAME);
+        if (block[PREFIX] != 0) {
+            panic("bootarchive: prefix field unsupported (entry %s)\0".ptr as *CChar, namePtr);
+        }
+        let Some(fsize) = parseOctal(block[SIZE..SIZE + SIZE_LEN]) else {
+            panic("bootarchive: bad size field (entry %s)\0".ptr as *CChar, namePtr);
+            return;
+        };
+        if (fsize > (size - off - BLOCK) as u64) {
+            panic("bootarchive: entry %s runs past the archive end\0".ptr as *CChar, namePtr);
+        }
+        let typeflag = block[TYPEFLAG];
+        let isLink = typeflag == '2';
+        if (typeflag != '0' && typeflag != 0 && !isLink) {
+            panic(
+                "bootarchive: entry %s is neither a regular file nor a symbolic link (type %c)\0".ptr as *CChar,
+                namePtr, typeflag as i32,
+            );
+        }
+        let linkname = block[LINKNAME..LINKNAME + NAME_MAX];
+        if (isLink && (fsize != 0 || linkname[0] == 0 || !hasNul(linkname))) {
+            panic("bootarchive: symbolic link %s malformed\0".ptr as *CChar, namePtr);
+        }
+        if (name[0] == 0 || name[0] == '/' || hasDotDot(name)) {
+            panic("bootarchive: entry name '%s' rejected\0".ptr as *CChar, namePtr);
+        }
+        if (COUNT == MAX_ENTRIES) {
+            panic("bootarchive: more than %u entries\0".ptr as *CChar, truncate<u32>(MAX_ENTRIES));
+        }
+        var i: usize = 0;
+        while (i < COUNT) {
+            if (strcmp(nameOf(borrow ENTRIES[i]), namePtr) == 0) {
+                panic("bootarchive: duplicate entry %s\0".ptr as *CChar, namePtr);
+            }
+            i = i + 1;
+        }
+
+        // fsize fits: it is at most size - off - BLOCK, a usize.
+        let n = truncate<usize>(fsize);
+        let e = borrow mut ENTRIES[COUNT];
+        COUNT = COUNT + 1;
+        copyName(name, borrow mut e.name);
+        // The data begins after the header: at most at the archive's end, as fsize's check showed.
+        e.data = archive.ptr.offset(truncate<isize>(off + BLOCK)) as *void;
+        e.size = n;
+        if (isLink) { copyName(linkname, borrow mut e.link); } else { e.link[0] = 0; }
+        klog(truncate<u32>(KLOG_DEBUG), "bootarchive: %-24s %zu bytes\0".ptr as *CChar, nameOf(e), n);
+
+        // The data and its padding to a block lie inside the archive (checked above, and the size is a multiple of
+        // BLOCK), so the next offset is at most size.
+        off = off + BLOCK + (n + BLOCK - 1) / BLOCK * BLOCK;
+    }
+
+    klog(
+        truncate<u32>(KLOG_INFO), "bootarchive: %u entries in %llu KiB\0".ptr as *CChar, truncate<u32>(COUNT),
+        info.archive_size >> 10,
+    );
+}
+
+/// Safety: `name` is NUL-terminated; `data` and `size` are null or writable; the table is written only by
+/// bootarchive_init, before any lookup.
+@export("bootarchive_find")
+unsafe fn findC(name: *CChar, data: *mut *void, size: *mut usize) -> bool {
+    if (!INITIALIZED) { panic("bootarchive: bootarchive_find before bootarchive_init\0".ptr as *CChar); }
+    var i: usize = 0;
+    while (i < COUNT) {
+        let e = borrow ENTRIES[i];
+        if (strcmp(nameOf(e), name) == 0) {
+            if (!data.isNull()) { data.write(e.data); }
+            if (!size.isNull()) { size.write(e.size); }
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Safety: COUNT is written only by bootarchive_init, before any reader.
+@export("bootarchive_count")
+unsafe fn countC() -> u32 {
+    if (!INITIALIZED) { panic("bootarchive: bootarchive_count before bootarchive_init\0".ptr as *CChar); }
+    return truncate<u32>(COUNT);
+}
+
+/// Safety: the table is written only by bootarchive_init, before any reader.
+@export("bootarchive_entry")
+unsafe fn entryC(index: u32) -> *bootarchive_entry {
+    if (!INITIALIZED) { panic("bootarchive: bootarchive_entry before bootarchive_init\0".ptr as *CChar); }
+    if (index as usize >= COUNT) { return 0 as *bootarchive_entry; }
+    return borrow ENTRIES[index as usize] as *bootarchive_entry;
+}
