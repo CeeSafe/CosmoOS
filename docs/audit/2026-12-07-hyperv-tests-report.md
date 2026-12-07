@@ -22,6 +22,7 @@ holds (each C fix moves or edits lines, or adds a comment to one).
 | `blk-submit-unregister` (BLK-12) | Logged at the failure: 10 threads for 9, the extra `blk-timeout`, which the first block device's registration starts; with no disk, that was this test's own device | Both blk tests take their thread baseline after their registration |
 | `net-firewall`, `net-tap-release-order` (NET-27) | Both send to 10.0.2.2 through the uplink (QEMU's NIC); generation 2 gives the VM none, so there is no route | Both skip without a default route; under QEMU the uplink's route is up long before them |
 | `signal-async` (USR-14) | The parent spins at most 4e7 iterations for a signal the child sends after a 20 ms sleep; at native speed the spin ends in about 15-20 ms. The child then died of its own late signal (status 138). Any fast CPU, not Hyper-V alone | The bound is 1e9: under a second at native speed when nothing comes, and the loop still leaves as the signal arrives |
+| `quiesce-straggler` (QUI-4; found by this unit's matrix) | The reader held a fixed 30 ms and the waiter kicks only after 8 ms with it still pending: a waiting vCPU the host did not run for those 22 ms found the period over with no kick (the failing run took 31 ms in all) | The reader holds at least 30 ms and on until a kick has been sent (`straggler_ipis` moves), at most 2 s |
 | `vm-replace-race` (MEM-12) | On a fast CPU the hole replacer could finish before the filler thread ran, failing "the filler actually ran" | The replacer goes on until the filler has run, bounded at 100 times its rounds |
 
 ## Results
@@ -40,7 +41,7 @@ the release boot passed on both architectures, and x86-64's
 `test-harness-retry`. AArch64's `test-harness-retry` failed once on
 `quiesce-straggler` (`kicks >= 1`), a test this unit does not touch, and
 passed run again alone; its second sighting, attributed to the test's fixed
-hold under host load, is in flakes.md and QUI-4. `make analyze` refused
+hold under host load, is in flakes.md and QUI-4, which this unit then fixed (above); the fix's boots: `make test` and `test-harness-retry` on both architectures passed, `quiesce-straggler` with 4 to 6 kicks over 30-31 ms (AArch64's `test-harness-retry` once failed `process-user`'s 15 s bound at a load of 95, the known load flake, and passed run again at 5.5). `make analyze` refused
 locally (no reviewed baseline for the Mac's clang): CI's analysis jobs are
 the verdict.
 

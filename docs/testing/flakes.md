@@ -6063,4 +6063,4 @@ self-tests' assumptions about the machine). The whole test took 31 ms: the
 waiter, which kicks only after 8 ms with the reader still pending and checks
 every 2 ms, did not run between that threshold and the reader's end at
 30 ms. The step run again alone (load 5.6) passed, `quiesce-straggler ... ok
-(40 ms)`. Attributed to the test's fixed 30 ms hold: QUI-4.
+(40 ms)`. Attributed to the test's fixed 30 ms hold: QUI-4, fixed in the same unit (the reader holds until a kick has been sent, 30 ms to 2 s).
