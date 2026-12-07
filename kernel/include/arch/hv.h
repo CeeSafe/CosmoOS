@@ -72,6 +72,12 @@ struct hv_exit {
             uint8_t write;       /* OUT */
             uint8_t string;      /* INS/OUTS */
             uint8_t rep;
+            /* INS/OUTS: the address size in bytes (2, 4, 8; 0 when the
+             * backend cannot say: the generic layer takes CS's), and the
+             * segment of OUTS's source (0 ES, 1 CS, 2 SS, 3 DS, 4 FS, 5 GS;
+             * 0xFF unknown: DS). INS always writes ES:rDI. */
+            uint8_t addr_bytes;
+            uint8_t seg;
             uint64_t next_rip;   /* the instruction after the I/O */
         } io;
         struct {

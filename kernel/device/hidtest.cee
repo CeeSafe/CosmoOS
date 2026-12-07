@@ -1,0 +1,229 @@
+// hidtest.cee - The keyboard, end to end: keys typed outside the machine arrive as a line on the console tty
+// (docs/drivers/usb/testing.md, "The keyboard"). In CeeSafe: the CeeSafe rule's offset for roadmap 1.2 C1's x86 C;
+// hidtest.c, ported as it was.
+//
+// The harness types over QEMU's monitor protocol (tests/boot/keytest.py), which is as close to a person at a keyboard
+// as a test can get: the key events go into the emulated device, the device reports them on its interrupt endpoint,
+// the driver translates and calls tty_input, and this test reads the line back out of the tty the shell reads.
+//
+// The guest cannot know by itself whether anything will type, so the harness says so through fw_cfg
+// (opt/cosmo/keytest, as the network test does). Without it the test skips; with it, silence is a failure.
+
+@header(
+    "kernel/console.h", "kernel/fwcfg.h", "kernel/selftest.h", "kernel/thread.h", "kernel/timer.h", "kernel/tty.h",
+)
+extern "C" {
+    struct tty;
+    struct tty_stats {
+        rx_bytes: u64;
+        lines_in: u64;
+        lines_read: u64;
+        dropped_lines: u64;
+        dropped_bytes: u64;
+        eofs: u64;
+    }
+    struct cosmo_termios {
+        modes: u32;
+        vmin: u8;
+        vtime: u8;
+        reserved: u16;
+    }
+    fn tty_console() -> *mut tty;
+    fn tty_has_line(t: *mut tty) -> bool;
+    fn tty_read(t: *mut tty, buf: *mut void, len: usize) -> i64;
+    fn tty_get_stats(t: *mut tty, out: *mut tty_stats);
+    fn tty_get_termios(t: *mut tty, out: *mut cosmo_termios);
+    fn tty_set_termios(t: *mut tty, input: *cosmo_termios);
+    fn fwcfg_get_string(key: *CChar, buf: *mut CChar, len: usize) -> bool;
+    fn console_puts(s: *CChar);
+    fn clock_now_ns() -> u64;
+    fn clock_since_ns(stamp: u64) -> u64;
+    fn thread_sleep_ms(ms: u64);
+}
+
+/// What tests/boot/keytest.py types, and what the tty must hand back.
+const KEYTEST_LINE: StringView = "cosmo Types 42!";
+/// The second line is typed with the keys overlapping -- x down, y down, x up, y up -- which is the case a boot report
+/// cannot describe as events: with both keys held the report says "x and y" twice over. A driver that types what the
+/// report holds instead of what changed in it sends "xxyy".
+const KEYTEST_ROLLOVER: StringView = "xy";
+/// One deadline for the whole check, not one per line. The harness types over a socket into an emulated machine on a
+/// build runner, so the gap between the first line and the second is the runner's to decide: on AArch64 CI the second
+/// line arrived 5.0 s after the first, against a five-second-per-line bound, and the test failed by a hair for no
+/// reason of its own. Everything here has already arrived on any machine that is not loaded; this bound is what a real
+/// failure costs to report. Bounded by the clock and not by a count of sleeps: on that runner a thread_sleep_ms(1) is
+/// worth several milliseconds, and the first version of this waited 20 s where it meant to wait 5.
+const KEYTEST_WAIT_NS: u64 = 25 * 1000 * 1000 * 1000;
+const COSMO_TTY_ECHO: u32 = 1;
+
+static mut DEADLINE: u64 = 0;
+static mut ARMED: bool = false;
+static mut BEFORE: tty_stats = tty_stats {
+    rx_bytes: 0, lines_in: 0, lines_read: 0, dropped_lines: 0, dropped_bytes: 0,
+    eofs: 0,
+};
+static mut NOW: tty_stats = tty_stats {
+    rx_bytes: 0, lines_in: 0, lines_read: 0, dropped_lines: 0, dropped_bytes: 0,
+    eofs: 0,
+};
+static mut MODES: cosmo_termios = cosmo_termios { modes: 0, vmin: 0, vtime: 0, reserved: 0 };
+static mut QUIET: cosmo_termios = cosmo_termios { modes: 0, vmin: 0, vtime: 0, reserved: 0 };
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// A line from the console tty into `buf`, its newline dropped; its length, or -1 at the deadline.
+/// Safety: the console tty exists for the whole boot.
+unsafe fn readALine(buf: borrow mut [u8; 64]) -> i64 {
+    loop {
+        if (tty_has_line(tty_console())) {
+            let got = tty_read(tty_console(), buf as *mut [u8; 64] as *mut void, 63);
+            if (got > 0 && buf[truncate<usize>(got) - 1] == '\n') {
+                return got - 1;
+            }
+            return got;
+        }
+        if (clock_now_ns() >= DEADLINE) {
+            return -1;
+        }
+        thread_sleep_ms(1);
+    }
+}
+
+/// Ask for the keys, and return. The harness types over a socket into an emulated device in a machine emulated on a
+/// loaded build runner, so how long that takes is not this machine's business and must not be one test's duration: the
+/// check runs at the end of the self-tests, by which time the lines have long arrived (hid-keyboard, below).
+/// Safety: the runner's `reason`.
+@export("selftest_hid_arm")
+unsafe fn hidArm(reason: *mut *CChar) -> bool {
+    var want: [u8; 8] = [0; 8];
+    // The driver lives in a module and the kernel does not call into modules, so what says a keyboard is there is the
+    // harness: it sets this only when it has attached one and will type at it.
+    if (!fwcfg_get_string("keytest\0".ptr as *CChar, borrow mut want as *mut [u8; 8] as *mut CChar, 8)) {
+        var out: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hid-keyboard: nothing will type at this machine; skipped");
+        KernelLog.send(LogLevel.Info, line);
+        return true;
+    }
+    tty_get_stats(tty_console(), borrow mut BEFORE as *mut tty_stats);
+    // Echo off while the harness types: the keys arrive over the whole self-test run, and echoed characters in the
+    // middle of a line the harness parses are a flaky boot, not a test.
+    tty_get_termios(tty_console(), borrow mut MODES as *mut cosmo_termios);
+    tty_get_termios(tty_console(), borrow mut QUIET as *mut cosmo_termios);
+    QUIET.modes = QUIET.modes & (COSMO_TTY_ECHO ^ 0xFFFFFFFF); // echo only: the line discipline stays canonical
+    tty_set_termios(tty_console(), borrow QUIET as *cosmo_termios);
+    ARMED = true;
+    // The harness waits for this line before it starts typing, so that the keys cannot arrive while an earlier test
+    // still owns the tty.
+    console_puts("HID-KEYTEST-READY\n\0".ptr as *CChar);
+    return true;
+}
+
+/// What the tty took while the test waited, for a report.
+/// Safety: as readALine.
+unsafe fn took(line: borrow mut TextWriter) {
+    tty_get_stats(tty_console(), borrow mut NOW as *mut tty_stats);
+    line.text("the tty took ");
+    line.decimal(NOW.rx_bytes.wrappingSub(BEFORE.rx_bytes));
+    line.text(" bytes and ");
+    line.decimal(NOW.lines_in.wrappingSub(BEFORE.lines_in));
+    line.text(" lines");
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hid_keyboard")
+unsafe fn hidKeyboard(reason: *mut *CChar) -> bool {
+    if (!ARMED) {
+        return true; // nothing typed at this machine; hid-arm said so
+    }
+    tty_set_termios(tty_console(), borrow MODES as *cosmo_termios); // the shell wants its echo back
+    let started = clock_now_ns();
+    DEADLINE = started + KEYTEST_WAIT_NS;
+
+    var first: [u8; 64] = [0; 64];
+    let got = readALine(mut first);
+    if (got <= 0) {
+        var out: [u8; 160] = [0; 160];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hid-keyboard: nothing arrived (");
+        took(mut line);
+        line.text(" while waiting)");
+        KernelLog.send(LogLevel.Error, line);
+        return failed(reason, "hid: got > 0\0");
+    }
+    let text = first[..truncate<usize>(got)];
+    if (text != KEYTEST_LINE.bytes()) {
+        var out: [u8; 160] = [0; 160];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hid-keyboard: read \"");
+        line.bytes(text);
+        line.text("\", expected \"");
+        line.text(KEYTEST_LINE);
+        line.text("\"");
+        KernelLog.send(LogLevel.Error, line);
+        return failed(reason, "hid: strcmp(line, KEYTEST_LINE) == 0\0");
+    }
+
+    // The overlapping pair: exactly two characters, in order, however many reports the two keys' four transitions
+    // produced.
+    var second: [u8; 64] = [0; 64];
+    let got2 = readALine(mut second);
+    let pair = if (got2 > 0) second[..truncate<usize>(got2)] else second[..0];
+    if (got2 <= 0 || pair != KEYTEST_ROLLOVER.bytes()) {
+        var out: [u8; 224] = [0; 224];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hid-keyboard: keys held together read \"");
+        line.bytes(pair);
+        line.text("\" (");
+        line.signed(got2);
+        line.text(" bytes), expected \"");
+        line.text(KEYTEST_ROLLOVER);
+        line.text("\"; ");
+        took(mut line);
+        line.text(" in ");
+        line.decimal(clock_since_ns(started) / 1000000);
+        line.text(" ms of waiting");
+        KernelLog.send(LogLevel.Error, line);
+        return failed(reason, "hid: got2 > 0 && strcmp(rollover, KEYTEST_ROLLOVER) == 0\0");
+    }
+
+    // Every character of the line, plus its newline, came in through tty_input while this test waited -- so the bytes
+    // are the keyboard's and not something left in the ring by an earlier test.
+    tty_get_stats(tty_console(), borrow mut NOW as *mut tty_stats);
+    let bytes = NOW.rx_bytes.wrappingSub(BEFORE.rx_bytes);
+    let lines = NOW.lines_in.wrappingSub(BEFORE.lines_in);
+    if (bytes < (KEYTEST_LINE.length + KEYTEST_ROLLOVER.length + 2) as u64) {
+        return failed(
+            reason,
+            "hid: after.rx_bytes - before.rx_bytes >= strlen(KEYTEST_LINE) + strlen(KEYTEST_ROLLOVER) + 2\0",
+        );
+    }
+    if (lines < 2) {
+        return failed(reason, "hid: after.lines_in >= before.lines_in + 2\0");
+    }
+    if (NOW.dropped_lines != BEFORE.dropped_lines || NOW.dropped_bytes != BEFORE.dropped_bytes) {
+        return failed(
+            reason,
+            "hid: after.dropped_lines == before.dropped_lines && after.dropped_bytes == before.dropped_bytes\0",
+        );
+    }
+    var out: [u8; 192] = [0; 192];
+    var line = TextWriter.create(mut out[..]);
+    line.text("selftest: hid-keyboard: \"");
+    line.text(KEYTEST_LINE);
+    line.text("\" and \"");
+    line.text(KEYTEST_ROLLOVER);
+    line.text("\" (typed with the keys overlapping) reached the tty (");
+    line.decimal(bytes);
+    line.text(" bytes, ");
+    line.decimal(lines);
+    line.text(" lines)");
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}

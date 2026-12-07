@@ -584,6 +584,7 @@ bool selftest_hv_guest_cpuid(const char **reason)
 #endif
 }
 
+
 bool selftest_hv_guest_pm(const char **reason)
 {
 #if !defined(ARCH_X86_64)

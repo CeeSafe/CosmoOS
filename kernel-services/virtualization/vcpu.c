@@ -95,6 +95,7 @@ int vcpu_set_regs(struct vcpu *v, const struct cosmo_vcpu_regs *in)
     int rc = arch_hv_vcpu_set_state(v->arch, in);
     if (rc == 0) {
         v->in_completion = false;                /* the owner rewrote rax itself */
+        v->ins.pending = false;                  /* and an INS element's destination with it */
         v->mmio_completion.pending = false;      /* and the register an MMIO read was waiting for */
     }
     mutex_unlock(&v->run_lock);
@@ -237,6 +238,7 @@ int vcpu_emulate_msr(struct vcpu *v, uint32_t index, bool write)
     return 0;
 }
 
+
 /* --- the run loop --- */
 
 void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, unsigned reg, uint64_t value)
@@ -336,6 +338,10 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
         arch_hv_vcpu_write_rax(v->arch, value, v->in_size);
         v->in_completion = false;
     }
+#if defined(ARCH_X86_64)
+    if (v->ins.pending)
+        hv_ins_complete(v->vm, v->arch, &v->ins, x->kind == COSMO_VM_EXIT_IO ? x->io.value : 0xFFFFFFFFu);
+#endif
     if (v->mmio_completion.pending) {
         /* The owner answered an MMIO read: the value it left in the exit
          * lands in the guest's register by the same rules a device's
@@ -419,6 +425,22 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
             vcpu_emulate_msr(v, e.msr.index, e.msr.write);
             continue;
         }
+#if defined(ARCH_X86_64)
+        if (e.kind == HV_EXIT_IO && e.io.string) {
+            uint32_t value = 0;
+            if (!hv_string_io(v->vm, v->arch, &v->ins, e.io.port, e.io.size, e.io.write, e.io.rep, e.io.addr_bytes,
+                              e.io.seg, e.io.next_rip, &value))
+                continue;
+            fill_common(v, x, COSMO_VM_EXIT_IO);
+            x->io.port = e.io.port;
+            x->io.size = e.io.size;
+            x->io.write = e.io.write;
+            x->io.string = 1;
+            x->io.rep = e.io.rep;
+            x->io.value = e.io.write ? value : 0;
+            break;
+        }
+#endif
         if (e.kind == HV_EXIT_IO) {
             uint32_t value = 0;
             if (e.io.write)

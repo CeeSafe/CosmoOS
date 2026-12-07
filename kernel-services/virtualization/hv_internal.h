@@ -16,6 +16,10 @@ void guestmem_release(struct vm *vm);
 void vmdev_init(struct vm *vm);
 /* 0 handled, -ENODEV no device claims the port. */
 int vmdev_pio(struct vm *vm, uint16_t port, bool write, unsigned size, uint32_t *value);
+/* strio.cee: x86 INS/OUTS, element by element (1: an element for the owner, OUTS's bytes in *value). */
+int hv_string_io(struct vm *vm, struct arch_hv_vcpu *arch, struct vcpu_ins *ins, uint16_t port, uint8_t size, bool write,
+                 bool rep, uint8_t addr_bytes, uint8_t seg, uint64_t next_rip, uint32_t *value);
+void hv_ins_complete(struct vm *vm, struct arch_hv_vcpu *arch, struct vcpu_ins *ins, uint32_t value);
 /* 0 when a device completed the access (a read's result in *value), -ENODEV when none claims the address. */
 int vmdev_mmio(struct vm *vm, uint64_t gpa, bool write, unsigned size, uint64_t *value);
 /* The one place a read's result becomes a register: zero-extended to

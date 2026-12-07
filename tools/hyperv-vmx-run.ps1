@@ -1,0 +1,64 @@
+# hyperv-vmx-run.ps1 - Boot a CosmoOS x86-64 disk in a Hyper-V VM with nested VT-x and keep its COM1 log
+# (roadmap 1.2 C1: the VMX backend executed on an Intel host; docs/kernel-services/virtualization/testing.md, "VMX on an Intel host").
+#
+# Run on a Windows host with Hyper-V, as an administrator (usually through tools/hyperv-vmx-run.sh from WSL):
+#
+#   powershell -ExecutionPolicy Bypass -File hyperv-vmx-run.ps1 -Vhdx C:\cosmoos-hyperv\cosmoos.vhdx `
+#       -Log C:\cosmoos-hyperv\serial.log [-Name CosmoOS-VMX] [-Cpus 2] [-MemoryGB 2] [-TimeoutSec 400]
+#
+# The VM is a Generation 2 machine with Secure Boot off (the loader is not signed), static memory, no network
+# adapter, nested virtualisation exposed (Set-VMProcessor -ExposeVirtualizationExtensions) and COM1 on a named
+# pipe; it is created when missing and otherwise reused, its processor count set each run. The firmware's console
+# goes to COM1 too (Set-VMFirmware -ConsoleMode COM1), so the log starts at the loader. The run ends at the
+# self-tests' verdict line (SELFTEST: PASS|FAIL (...)), at "halting.", after 120 s without output, or at the
+# timeout; the VM is then turned off. Hyper-V needs the VM's memory free: other VMs may have to be stopped.
+param(
+    [Parameter(Mandatory = $true)][string]$Vhdx,
+    [Parameter(Mandatory = $true)][string]$Log,
+    [string]$Name = 'CosmoOS-VMX',
+    [int]$Cpus = 2,
+    [int]$MemoryGB = 2,
+    [int]$TimeoutSec = 400
+)
+$ErrorActionPreference = 'Stop'
+$pipeName = ($Name -replace '[^A-Za-z0-9-]', '') + '-com1'
+
+$vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
+if ($vm -and $vm.State -ne 'Off') { Stop-VM -Name $Name -TurnOff -Force }
+if (-not $vm) {
+    New-VM -Name $Name -Generation 2 -MemoryStartupBytes ($MemoryGB * 1GB) -VHDPath $Vhdx `
+        -Path (Split-Path -Parent $Vhdx) | Out-Null
+    Set-VMFirmware -VMName $Name -EnableSecureBoot Off
+    Set-VMMemory -VMName $Name -DynamicMemoryEnabled $false
+    Get-VMNetworkAdapter -VMName $Name | Remove-VMNetworkAdapter
+    Set-VMComPort -VMName $Name -Number 1 -Path "\\.\pipe\$pipeName"
+    Set-VM -Name $Name -AutomaticCheckpointsEnabled $false
+    "created $Name"
+}
+Set-VMProcessor -VMName $Name -Count $Cpus -ExposeVirtualizationExtensions $true
+Set-VMFirmware -VMName $Name -ConsoleMode COM1
+
+Remove-Item $Log -ErrorAction SilentlyContinue
+Start-VM -Name $Name
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)
+$pipe.Connect(20000)
+$buf = New-Object byte[] 65536
+$text = New-Object System.Text.StringBuilder
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
+$quiet = (Get-Date).AddSeconds(120)
+$done = $false
+$read = $pipe.ReadAsync($buf, 0, $buf.Length)
+while (-not $done -and (Get-Date) -lt $deadline -and (Get-Date) -lt $quiet) {
+    if ($read.Wait(1000)) {
+        if ($read.Result -le 0) { break }
+        [void]$text.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $read.Result))
+        $quiet = (Get-Date).AddSeconds(120)
+        $s = $text.ToString()
+        if ($s -match 'SELFTEST: (PASS|FAIL) \(' -or $s -match 'halting\.') { Start-Sleep 2; $done = $true }
+        else { $read = $pipe.ReadAsync($buf, 0, $buf.Length) }
+    }
+}
+[System.IO.File]::WriteAllText($Log, $text.ToString())
+Stop-VM -Name $Name -TurnOff -Force
+$pipe.Dispose()
+"bytes: " + $text.Length + "  finished: " + $done

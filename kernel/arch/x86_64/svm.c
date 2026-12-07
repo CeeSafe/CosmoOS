@@ -108,6 +108,7 @@ struct svm_cpu {
 static struct hv_caps g_caps = { .present = false, .name = "none" };
 static paddr_t g_iopm_pa, g_msrpm_pa;
 static uint64_t g_asid_used;               /* bit i: ASID i in use (bit 0 always set) */
+static bool g_decode_assists;              /* IOIO's EXITINFO1 names the segment of OUTS */
 static spinlock_t g_asid_lock = SPINLOCK_INIT("svm-asid");
 static struct svm_cpu g_cpus[CONFIG_MAX_CPUS];
 
@@ -162,6 +163,7 @@ static int svm_be_probe(struct hv_caps *out)
     g_caps.large_pages = true;
     g_caps.max_vcpus = 0;            /* no backend limit below the manager's */
     g_caps.inject_irq = true;        /* event injection at VM entry */
+    g_decode_assists = (r.edx & CPUID_SVM_EDX_DECODE) != 0;
     kinfo("svm: AMD-V with nested paging, %u ASIDs usable%s%s", g_caps.max_asids - 1,
           (r.edx & CPUID_SVM_EDX_NRIP) ? ", nrip" : "", (r.edx & CPUID_SVM_EDX_DECODE) ? ", decode-assists" : "");
     *out = g_caps;
@@ -287,6 +289,7 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     struct vmcb_control *c = &b->control;
     c->intercept_misc1 = SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_SMI | SVM_INTERCEPT_INIT |
                          SVM_INTERCEPT_CPUID | SVM_INTERCEPT_INVD | SVM_INTERCEPT_HLT | SVM_INTERCEPT_INVLPGA |
+                         SVM_INTERCEPT_RDPMC |
                          SVM_INTERCEPT_IOIO | SVM_INTERCEPT_MSR | SVM_INTERCEPT_SHUTDOWN;
     c->intercept_misc2 = SVM_INTERCEPT_VMRUN | SVM_INTERCEPT_VMMCALL | SVM_INTERCEPT_VMLOAD | SVM_INTERCEPT_VMSAVE |
                          SVM_INTERCEPT_STGI | SVM_INTERCEPT_CLGI | SVM_INTERCEPT_SKINIT | SVM_INTERCEPT_MONITOR |
@@ -632,6 +635,10 @@ static int svm_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 static void svm_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)
 {
     uint64_t e = vector | SVM_EVTINJ_TYPE_EXCP | SVM_EVTINJ_VALID;
+    /* A real-mode guest's exceptions push no error code (APM 15.20: EV with
+     * CR0.PE clear is not delivered as one), as on VMX. */
+    if ((v->vmcb->save.cr0 & CR0_PE) == 0)
+        has_error = false;
     if (has_error)
         e |= SVM_EVTINJ_EV | ((uint64_t)error << 32);
     v->vmcb->control.eventinj = e;
@@ -708,6 +715,12 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     case SVM_EXIT_CPUID:
         out->kind = HV_EXIT_CPUID;
         return 0;
+    case SVM_EXIT_RDPMC:
+        /* No PMU is offered to a guest (no CPUID leaf 0xA): #GP(0), as on
+         * VMX, rather than the host's own counters. */
+        svm_be_vcpu_inject_exception(v, 13, true, 0);
+        out->kind = HV_EXIT_INTR;
+        return 0;
     case SVM_EXIT_INVD:
         svm_be_vcpu_advance_rip(v, 2);                 /* treated as a no-op (caches are coherent for the guest) */
         out->kind = HV_EXIT_INTR;
@@ -720,6 +733,9 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->io.write = !io.in;
         out->io.string = io.string;
         out->io.rep = io.rep;
+        uint64_t info = b->control.exitinfo1;
+        out->io.addr_bytes = (info & SVM_IOIO_A64) ? 8 : (info & SVM_IOIO_A32) ? 4 : (info & SVM_IOIO_A16) ? 2 : 0;
+        out->io.seg = g_decode_assists ? (uint8_t)((info >> SVM_IOIO_SEG_SHIFT) & 7u) : 0xFF;
         out->io.next_rip = b->control.exitinfo2;   /* architectural for IOIO, NRIP or not */
         return 0;
     }

@@ -531,6 +531,7 @@ static const struct selftest tests[] = {
     { "asid-destroy-reuse", selftest_asid_destroy_reuse },
     { "asid-race",       selftest_asid_race },
     { "asid-quiet",      selftest_asid_quiet },
+    { "asid-shootdown",  selftest_asid_shootdown },
     { "acpi",            selftest_acpi },
     { "timer",           selftest_timer },
     { "irq-route",       selftest_irq_route },
@@ -1008,6 +1009,12 @@ static const struct selftest tests[] = {
     { "hv-guest-pio",    selftest_hv_guest_pio },
     { "hv-guest-irq",    selftest_hv_guest_irq },
     { "hv-guest-cpuid",  selftest_hv_guest_cpuid },
+#if defined(ARCH_X86_64)   /* hvtest_x86.cee */
+    { "hv-guest-dr",     selftest_hv_guest_dr },
+    { "hv-guest-leaves", selftest_hv_guest_leaves },
+    { "hv-guest-string", selftest_hv_guest_string },
+    { "hv-guest-smp-pio", selftest_hv_guest_smp_pio },
+#endif
     { "hv-guest-pm",     selftest_hv_guest_pm },
     { "hv-guest-shutdown", selftest_hv_guest_shutdown },
     { "hv-guest-spin",   selftest_hv_guest_spin },

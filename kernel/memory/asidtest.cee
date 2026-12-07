@@ -1,0 +1,249 @@
+// asidtest.cee - asid-shootdown: a shootdown across address spaces (MEM-7; roadmap 1.2 C1's acceptance).
+//
+// The case tags create and the other asid-* tests do not reach: a CPU that switched *away* from a space still holds
+// its translations under the space's tag (which is why `tlb_cpus` keeps its bit). When another CPU changes the space's
+// page table, the shootdown must reach those entries though the space is not current there. On x86, INVLPG in the IPI
+// handler would reach only the PCID the target is running -- the kernel's -- and the reader would read the old frame
+// when it switched back (an INVLPG-only handler read 0x72, the old frame reused, on the C1 laptop, 2026-12-07).
+//
+// The reader runs on CPU 1: it switches into A, reads VA (0xAA, cached under A's tag) and switches back to the
+// kernel's space. The writer, on CPU 0, unmaps VA -- vm_user_unmap, whose shootdown targets A's `tlb_cpus` -- and maps
+// a fresh page there holding 0xCC. The allocator would most likely hand the unmapped frame straight back, and a stale
+// entry would then read the new byte through the old mapping (the first version of this test passed with no
+// invalidation at all), so the writer takes a page first and holds it, and the test checks the frames differ. The
+// reader then switches into A again -- no flush: same tag, same generation -- and must read 0xCC.
+
+@header(
+    "arch/mmu.h", "arch/user.h", "kernel/page.h", "kernel/pmm.h", "kernel/percpu.h", "kernel/sched.h",
+    "kernel/selftest.h", "kernel/string.h", "kernel/thread.h", "kernel/vmm.h",
+)
+extern "C" {
+    struct vm_space;
+    struct arch_mmu_context;
+    struct thread;
+    struct page;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    struct percpu {
+        cur_space: *mut vm_space;
+    }
+    const VM_PROT_RW: u32 = 3;
+    const VM_REGION_POPULATED: u32 = 4;
+    /// vm_space's page tables are its first member: a space's address is its mmu context's.
+    @cvalue("offsetof(struct vm_space, mmu)")
+    const MMU_AT: usize = 0;
+    static kernel_space: vm_space;
+    fn arch_mmu_asid_bits() -> u32;
+    fn cpu_online_mask() -> u64;
+    @effects()
+    fn this_cpu() -> *mut percpu;
+    @effects()
+    fn arch_user_access_begin();
+    @effects()
+    fn arch_user_access_end();
+    @effects()
+    fn arch_copy_user_raw(dst: *mut void, src: *void, n: usize) -> usize;
+    fn vm_space_create_user(out: *mut *mut vm_space) -> i32;
+    fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
+    fn vm_user_unmap(space: *mut vm_space, base: u64, size: usize, flags: u32) -> i32;
+    /// Sleeps nowhere: the switch path calls it with interrupts off.
+    @effects()
+    fn vm_space_switch(from: *mut vm_space, to: *mut vm_space);
+    fn vm_space_destroy(space: *mut vm_space);
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context,
+        va: usize,
+        pa: *mut u64,
+        prot: *mut u32,
+        cache: *mut vm_cache_t,
+        pageSize: *mut usize,
+    ) -> bool;
+    fn phys_to_virt(pa: u64) -> *mut void;
+    fn memset(dst: *mut void, c: i32, n: usize) -> *mut void;
+    fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
+    fn pmm_free_pages(p: *mut page, order: u32);
+    fn page_to_phys(p: *page) -> u64;
+    fn thread_create_on(
+        entry: extern "C" fn(*mut void),
+        arg: *mut void,
+        name: *CChar,
+        priority: i32,
+        affinity: u64,
+    ) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    fn sched_yield();
+}
+
+/// Far from anything a process maps; the other asid-* tests use it too.
+const VA: u64 = 0x0000300000000000;
+const PAGE_SIZE: usize = 4096;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+
+/// The test's state, shared by the reader and the writer; each field is written by one of them, ordered by STEP.
+static STEP: AtomicU32 = AtomicU32.constant(0);
+static mut SPACE: *mut vm_space = 0 as *mut vm_space;
+static mut FIRST: u8 = 0;
+static mut SECOND: u8 = 0;
+static mut FAULTS: usize = 0;
+static mut RC: i32 = 0;
+static mut OLD_PA: u64 = 0;
+static mut NEW_PA: u64 = 0;
+static mut HELD: *mut page = 0 as *mut page;
+static mut READER_CPU: u32 = 0;
+static mut WRITER_CPU: u32 = 0;
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// A space's page tables, for arch_mmu_query.
+fn mmuOf(s: *mut vm_space) -> *arch_mmu_context => (s as usize + MMU_AT) as *arch_mmu_context;
+
+/// One byte at VA of the active space, read the way the kernel reads user memory: inside the guard bracket.
+/// Safety: a user space is active on this CPU, with interrupts off.
+unsafe fn userReadByte(out: *mut u8) -> usize {
+    arch_user_access_begin();
+    let left = arch_copy_user_raw(out as *mut void, VA as usize as *void, 1);
+    arch_user_access_end();
+    return left;
+}
+
+/// Into A, VA read, and back to the space this CPU had, interrupts off throughout (the switch reads this CPU's state).
+/// Safety: SPACE is set and lives until the test destroys it after joining both threads.
+unsafe fn readThroughA() -> u8 {
+    var v: u8 = 0;
+    let off = IrqGuard.enter();
+    let here = Ptr.toBorrow(this_cpu()).cur_space;
+    let restore = if (here.isNull()) (borrow kernel_space as *vm_space) as *mut vm_space else here;
+    vm_space_switch(restore, SPACE);
+    FAULTS += userReadByte(borrow mut v as *mut u8);
+    vm_space_switch(SPACE, restore);
+    return v;
+}
+
+/// Safety: the statics are set before the thread is created and read after it is joined.
+@callback
+unsafe fn readerMain(arg: *mut void) {
+    READER_CPU = arch_cpu_id();
+    FIRST = readThroughA();
+    STEP.storeWith(1, StoreOrdering.Release);
+    while (STEP.loadWith(LoadOrdering.Acquire) != 2) {
+        sched_yield();
+    }
+    SECOND = readThroughA();
+}
+
+/// Safety: as readerMain.
+@callback
+unsafe fn writerMain(arg: *mut void) {
+    WRITER_CPU = arch_cpu_id();
+    while (STEP.loadWith(LoadOrdering.Acquire) != 1) {
+        sched_yield();
+    }
+    RC = vm_user_unmap(SPACE, VA, PAGE_SIZE, 0);
+    if (RC == 0) {
+        HELD = pmm_alloc_pages(0, 0);
+        RC = vm_user_map_anon(SPACE, VA, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-b\0".ptr as *CChar);
+    }
+    var pa: u64 = 0;
+    if (RC == 0 && arch_mmu_query(
+        mmuOf(SPACE), VA as usize, borrow mut pa as *mut u64, 0 as *mut u32,
+        0 as *mut vm_cache_t, 0 as *mut usize,
+    )) {
+        NEW_PA = pa;
+        memset(phys_to_virt(pa), 0xCC, PAGE_SIZE);
+    }
+    STEP.storeWith(2, StoreOrdering.Release);
+}
+
+/// Safety: the runner's `reason`; a kernel thread.
+@export("selftest_asid_shootdown")
+unsafe fn asidShootdown(reason: *mut *CChar) -> bool {
+    var buffer: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut buffer[..]);
+    if (arch_mmu_asid_bits() == 0) {
+        line.text("selftest: asid-shootdown: no address-space tags on this machine; skipping");
+        KernelLog.send(LogLevel.Info, line);
+        return true;
+    }
+    if ((cpu_online_mask() & 3) != 3) {
+        line.text("selftest: asid-shootdown: needs CPUs 0 and 1; skipping");
+        KernelLog.send(LogLevel.Info, line);
+        return true;
+    }
+    STEP.storeWith(0, StoreOrdering.Release);
+    FIRST = 0;
+    SECOND = 0;
+    FAULTS = 0;
+    RC = 0;
+    NEW_PA = 0;
+    HELD = 0 as *mut page;
+    var space: *mut vm_space = 0 as *mut vm_space;
+    if (vm_space_create_user(borrow mut space as *mut *mut vm_space) != 0) {
+        return failed(reason, "check failed: vm_space_create_user\0");
+    }
+    SPACE = space;
+    if (vm_user_map_anon(space, VA, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "asid-shoot-a\0".ptr as *CChar) != 0) {
+        vm_space_destroy(space);
+        return failed(reason, "check failed: vm_user_map_anon\0");
+    }
+    var pa: u64 = 0;
+    if (!arch_mmu_query(
+        mmuOf(space), VA as usize, borrow mut pa as *mut u64, 0 as *mut u32, 0 as *mut vm_cache_t,
+        0 as *mut usize,
+    )) {
+        vm_space_destroy(space);
+        return failed(reason, "check failed: arch_mmu_query\0");
+    }
+    memset(phys_to_virt(pa), 0xAA, PAGE_SIZE);
+    OLD_PA = pa;
+    let r = thread_create_on(readerMain, 0 as *mut void, "asid-shoot-r\0".ptr as *CChar, SCHED_PRIO_DEFAULT, 2);
+    let w = thread_create_on(writerMain, 0 as *mut void, "asid-shoot-w\0".ptr as *CChar, SCHED_PRIO_DEFAULT, 1);
+    if (r.isNull() || w.isNull()) {
+        return failed(reason, "check failed: thread_create_on\0"); // a thread may wait for its step: leaked
+    }
+    thread_join(r);
+    thread_join(w);
+    vm_space_destroy(space);
+    let heldOld = !HELD.isNull() && page_to_phys(HELD as *page) == OLD_PA;
+    if (!HELD.isNull()) {
+        pmm_free_pages(HELD, 0);
+    }
+    line.text("selftest: asid-shootdown: CPU ");
+    line.decimal(READER_CPU as u64);
+    line.text(" read 0x");
+    line.hex(FIRST as u64, 2);
+    line.text(", CPU ");
+    line.decimal(WRITER_CPU as u64);
+    line.text(" replaced the page (");
+    line.signed(RC as i64);
+    line.text(if (heldOld) "; the old frame held" else "; another frame held");
+    line.text("), CPU ");
+    line.decimal(READER_CPU as u64);
+    line.text(" then read 0x");
+    line.hex(SECOND as u64, 2);
+    line.text(" (");
+    line.decimal(FAULTS as u64);
+    line.text(" faulted)");
+    KernelLog.send(LogLevel.Info, line);
+    if (RC != 0 || FAULTS != 0) {
+        return failed(reason, "check failed: the replace and the reads succeed\0");
+    }
+    if (READER_CPU != 1 || WRITER_CPU != 0) {
+        return failed(reason, "check failed: the reader on CPU 1, the writer on CPU 0\0");
+    }
+    if (NEW_PA == OLD_PA) {
+        return failed(reason, "check failed: the new page is another frame (else a stale entry reads the new byte)\0");
+    }
+    if (FIRST != 0xAA) {
+        return failed(reason, "check failed: the first read is the first page's byte\0");
+    }
+    if (SECOND != 0xCC) {
+        return failed(reason, "a CPU that had switched away kept the space's old translation through the shootdown\0");
+    }
+    return true;
+}

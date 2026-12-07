@@ -1,0 +1,104 @@
+// vintr.cee - VirtualInterrupt: the per-vCPU pending vector set (docs/kernel-services/virtualization/design.md,
+// "VirtualInterrupt"). vintr.c, ported as it was: the CeeSafe rule's offset for roadmap 1.2 C1's C in
+// kernel-services/.
+//
+// Stage 1 has no emulated interrupt controller: the owner makes a vector pending, the lowest one is offered to the
+// backend before each entry and the hardware delivers it when the guest is interruptible. The set is the vCPU's
+// `pending` words under its `irq_lock` (an interrupt-safe spin lock: an owner may inject from any context).
+
+@header("kernel/errno.h", "kernel/hv.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    @cvalue("VINTR_WORDS")
+    const VINTR_WORDS: usize = 16;
+    struct vcpu {
+        irq_lock: spinlock_t;
+        pending: [u64; VINTR_WORDS];
+        offered: i32;
+    }
+    struct hv_caps {
+        inject_irq: bool;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    fn arch_hv_vintr_range(lo: *mut u32, hi: *mut u32);
+}
+
+const EINVAL: i32 = 22;
+const ENOTSUP: i32 = 95;
+
+/// Safety: `v` is a vCPU being made, not yet visible to anyone else.
+@export("vintr_init")
+unsafe fn vintrInit(v: *mut vcpu) {
+    let p = Ptr.toBorrowMut(v);
+    spinlock_init(borrow mut p.irq_lock as *mut spinlock_t, "vcpu-irq\0".ptr as *CChar);
+    for (i in 0..VINTR_WORDS) {
+        p.pending[i] = 0;
+    }
+    p.offered = -1;
+}
+
+/// A backend that cannot raise an interrupt in a guest says so rather than reporting success for nothing. Checked
+/// before the range, so a caller learns "this machine cannot" instead of "that number is wrong".
+/// Safety: `v` is a live vCPU.
+@export("vcpu_inject")
+unsafe fn vcpuInject(v: *mut vcpu, vector: u32) -> i32 {
+    if (!Ptr.toBorrow(hvCaps()).inject_irq) {
+        return -ENOTSUP;
+    }
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    arch_hv_vintr_range(borrow mut lo as *mut u32, borrow mut hi as *mut u32);
+    if (vector < lo || vector > hi || (vector / 64) as usize >= VINTR_WORDS) {
+        return -EINVAL;
+    }
+    let p = Ptr.toBorrowMut(v);
+    let lock = borrow mut p.irq_lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    p.pending[(vector / 64) as usize] |= 1u64 << (vector % 64);
+    spin_unlock_irqrestore(lock, s);
+    return 0;
+}
+
+/// The vector to offer: the lowest pending, or -1 when none (not cleared).
+/// Safety: `v` is a live vCPU.
+@export("vintr_take_lowest")
+unsafe fn takeLowest(v: *mut vcpu) -> i32 {
+    let p = Ptr.toBorrowMut(v);
+    let lock = borrow mut p.irq_lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    var r: i32 = -1;
+    for (w in 0..VINTR_WORDS) {
+        let bits = p.pending[w];
+        if (bits != 0) {
+            r = truncate<i32>(w * 64 + bits.trailingZeros() as usize);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(lock, s);
+    return r;
+}
+
+/// Safety: `v` is a live vCPU.
+@export("vcpu_lowest_pending")
+unsafe fn lowestPending(v: *mut vcpu) -> i32 => takeLowest(v);
+
+/// Safety: `v` is a live vCPU; `vector` is one takeLowest returned, or negative.
+@export("vintr_clear")
+unsafe fn vintrClear(v: *mut vcpu, vector: i32) {
+    if (vector < 0) {
+        return;
+    }
+    let u = truncate<u32>(vector); // not negative
+    if ((u / 64) as usize >= VINTR_WORDS) {
+        return;
+    }
+    let p = Ptr.toBorrowMut(v);
+    let lock = borrow mut p.irq_lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    p.pending[(u / 64) as usize] &= (1u64 << (u % 64)) ^ 0xFFFFFFFFFFFFFFFF;
+    spin_unlock_irqrestore(lock, s);
+}
+
+/// Safety: `v` is a live vCPU.
+@export("vintr_any")
+unsafe fn vintrAny(v: *mut vcpu) -> bool => takeLowest(v) >= 0;

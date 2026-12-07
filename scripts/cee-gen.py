@@ -61,12 +61,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CEESAFEC_VERSION = "0.57.1"
+CEESAFEC_VERSION = "0.95.65"
 
 # Each port: its CeeSafe source, the C it generates, what that C is, the header ceesafec generates for it (None
 # when the port's header is hand-written C, imported by the source), and whether it uses CeeSafe's kernel library
 # (lib/kernel: locks, per-CPU values, kernel objects; ceesafec --kernel cosmoos).
 PORTS = [
+    ("boot/uefi/display_pick.cee", "boot/uefi/display_pick.c", "The loader's display mode decisions (display_pick.h)", None, False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),
     ("kernel/block/blk.cee", "kernel/block/blk.c",
      "The block layer: the registry, bio checks, the pending queue, timeouts, resets, unregistration, the flush "
@@ -75,6 +76,12 @@ PORTS = [
      "The block layer's self-tests: blk-queue, blk-segments, blk-timeout, blk-timeout-skew", None, True),
     ("kernel/block/parttest.cee", "kernel/block/parttest.c",
      "The partitions' self-test: blk-gpt", None, True),
+    ("kernel-services/virtualization/vintr.cee", "kernel-services/virtualization/vintr.c",
+     "VirtualInterrupt: the per-vCPU pending vector set (hv_internal.h)", None, True),
+    ("kernel-services/virtualization/strio.cee", "kernel-services/virtualization/strio.c",
+     "x86 string I/O, one element at a time (hv_internal.h)", None, False),
+    ("kernel-services/virtualization/hvtest_x86.cee", "kernel-services/virtualization/hvtest_x86.c",
+     "The x86 guest tests of roadmap 1.2 C1", None, True),
     ("kernel-services/storage/pool.cee", "kernel-services/storage/pool.c",
      "The storage pool: members, mirror copies and their states, the missed-region bitmaps, spares, the I/O "
      "(storage.h)", None, True),
@@ -87,6 +94,8 @@ PORTS = [
     ("kernel/block/bootvol.cee", "kernel/block/bootvol.c",
      "The boot volume in the boot archive: the installer ISO's copy of the boot partition, a read-only block device "
      "(bootvol.h)", "kernel/include/kernel/bootvol.h", True),
+    ("kernel/memory/asidtest.cee", "kernel/memory/asidtest.c",
+     "The self-test asid-shootdown: a shootdown reaches a CPU that switched away (MEM-7)", None, True),
     ("kernel/memory/bootframes.cee", "kernel/memory/bootframes.c",
      "The physical memory manager's walks of the boot memory map: the deferred frames, and the frames where "
      "boot-time code ran written in place (bootframes.h)", "kernel/include/kernel/bootframes.h", True),
@@ -116,6 +125,8 @@ PORTS = [
      "kernel/include/kernel/mutex_types.h", False),
     ("kernel/core/quiesce.cee", "kernel/core/quiesce.c", "Quiescence: epoch-based reclamation (quiesce.h)",
      "kernel/include/kernel/quiesce_types.h", False),
+    ("kernel/device/hidtest.cee", "kernel/device/hidtest.c", "The self-tests hid-arm and hid-keyboard", None, True),
+    ("kernel/ipc/pipetest.cee", "kernel/ipc/pipetest.c", "The self-test ipc-pipe", None, True),
     ("kernel/ipc/pipe.cee", "kernel/ipc/pipe.c", "The pipe's ring, and anonymous pipes over it (pipe.h)",
      "kernel/include/kernel/pipe_types.h", False),
     ("kernel/ipc/fifo.cee", "kernel/ipc/fifo.c", "Named pipes: the pipe's ring behind a filesystem node (fifo.h)",
