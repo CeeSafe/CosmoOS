@@ -2362,11 +2362,13 @@ eventfd's signal makes a vector pending, an irqfd), and message-signalled
 interrupts (`SYS_vm_msi`: on x86 the address's destination and the data's
 vector, to that vCPU; the GIC ITS later). New code in CeeSafe.
 
-- [ ] **Acceptance:** a CeeSafe program on CosmoOS backs a guest with a
+- [x] **Acceptance:** a CeeSafe program on CosmoOS backs a guest with a
   memory file it maps, writes the guest's code through that mapping, takes
   the guest's doorbell as an ioevent with no exit to it, and delivers an
   MSI that the guest's handler receives; on the VMX host and under QEMU's
   SVM.
+  **Done 2026-12-07** (`userland/system/vmmtest.cee`, `HVTEST: vmm ok`):
+  [`docs/audit/2026-12-07-vm0-report.md`](audit/2026-12-07-vm0-report.md).
 
 ### VM1 The x86 hypervisor on Intel, and SMP guests
 
