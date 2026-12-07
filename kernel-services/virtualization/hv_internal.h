@@ -25,6 +25,11 @@ int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn,
 bool vm_file_hold(struct vnode *vn);
 void vm_file_release(struct vnode *vn);
 struct page *vm_file_page(struct vnode *vn, uint64_t off);
+/* evchan.cee: ioevents and irqfds (VM0). */
+int vm_ioevent(struct vm *vm, unsigned kind, uint64_t addr, uint64_t len, struct kobject *efd);
+int vm_irqfd(struct vm *vm, struct kobject *efd, unsigned index, unsigned vector);
+void vm_evchan_release(struct vm *vm);
+void vm_evchan_vcpu_gone(struct vm *vm, struct vcpu *v);
 /* 0 when a device completed the access (a read's result in *value), -ENODEV when none claims the address. */
 int vmdev_mmio(struct vm *vm, uint64_t gpa, bool write, unsigned size, uint64_t *value);
 /* The one place a read's result becomes a register: zero-extended to

@@ -1,0 +1,392 @@
+// evchan.cee - Event channels between a VM and its owner (docs/kernel-services/virtualization/design.md, "/dev/vmm for
+// a VM engine"; roadmap 2.0 VM0).
+//
+// ioevent: a guest write to a port or guest-physical range the owner chose adds 1 to an eventfd and completes in the
+// kernel -- a kernel device (vm_device) whose handler signals it, so the owner's device thread wakes with no exit to
+// the vCPU's thread. Registered before the first run, as devices are.
+//
+// irqfd: an eventfd's signal makes a vector pending on a vCPU and nudges it out of a guest it is in. A callback entry
+// on the eventfd's wait queue (waitqueue_add_callback, as epoll's), run by the signal's wake under the queue's lock:
+// it takes the vCPU's irq_lock and sends an IPI, nothing that sleeps.
+//
+// Both are records on the VM's `evchan` list, under the VM's lock, each holding its eventfd. An irqfd holds its vCPU
+// weakly (a vCPU references its VM, and the VM its records): vcpu_release drops the irqfds aimed at it
+// (vm_evchan_vcpu_gone), and vm_release every record (vm_evchan_release), so no callback outlives what it touches.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/kmalloc.h",
+    "kernel/object.h", "kernel/process.h", "kernel/syscall.h", "kernel/wait.h", "arch/hv.h", "hv_internal.h",
+)
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct waitqueue;
+    struct wait_entry;
+    struct vm_evchan;
+    @cvalue("HV_VCPUS_MAX")
+    const VCPUS_MAX: usize = 4;
+    struct hv_kick {
+        stop: u32;
+        in_guest: u32;
+    }
+    struct vcpu {
+        obj: kobject;
+        index: u32;
+        kick: hv_kick;
+    }
+    struct vm {
+        obj: kobject;
+        lock: mutex;
+        vcpus: [*mut vcpu; VCPUS_MAX];
+        evchan: *mut vm_evchan;
+    }
+    struct vm_device {
+        name: *CChar;
+        pio_base: u16;
+        pio_count: u16;
+        mmio_base: u64;
+        mmio_len: u64;
+        pio: extern "C" fn(*mut vm_device, u16, bool, u32, *mut u32) -> i32;
+        mmio: extern "C" fn(*mut vm_device, u64, bool, u32, *mut u64) -> i32;
+        priv: *mut void;
+    }
+    struct kobject_io_type {
+        write: extern "C" fn(*mut kobject, *void, usize) -> i64;
+    }
+    @cvalue("sizeof(struct vm_device) / sizeof(uint64_t) + 1")
+    const DEV_WORDS: usize = 12;
+    @cvalue("sizeof(struct wait_entry) == 4 * sizeof(uint64_t)")
+    const ENTRY_IS_FOUR_WORDS: bool = true;
+    @cvalue("HANDLE_RIGHT_VM_MAP")
+    const HANDLE_RIGHT_VM_MAP: u32 = 65536;
+    @cvalue("HANDLE_RIGHT_VM_IRQ")
+    const HANDLE_RIGHT_VM_IRQ: u32 = 262144;
+    @cvalue("HV_IN_GUEST")
+    const HV_IN_GUEST: u32 = 0x80000000;
+    @cvalue("IPI_RESCHEDULE")
+    const IPI_RESCHEDULE: u32 = 0;
+    @cvalue("WAIT_CB_FREED")
+    const WAIT_CB_FREED: u32 = 1;
+    const HANDLE_RIGHT_WRITE: u32 = 2;
+    const COSMO_IO_READABLE: u32 = 1;
+    fn process_current() -> *mut process;
+    fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn kobject_tryget(obj: *mut kobject) -> bool;
+    fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
+    fn kobject_poll_wq(obj: *mut kobject, events: u32) -> *mut waitqueue;
+    fn kzalloc(size: usize) -> *mut void;
+    fn vm_device_register(vm: *mut vm, dev: *mut vm_device) -> i32;
+    fn wait_entry_init(e: *mut wait_entry);
+    fn waitqueue_add_callback(wq: *mut waitqueue, e: *mut wait_entry, f: extern "C" fn(*mut wait_entry, u32));
+    fn waitqueue_remove_callback(wq: *mut waitqueue, e: *mut wait_entry);
+    /// The vCPU's irq_lock, a spin lock: callable under the queue's lock.
+    @effects()
+    fn vcpu_inject(v: *mut vcpu, vector: u32) -> i32;
+    @effects()
+    fn ipi_send(cpu: u32, kind: u32);
+}
+
+const EBADF: i32 = 9;
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+const ENOENT: i32 = 2;
+const ENOMEM: i32 = 12;
+const KIND_PIO: u32 = 0;
+const KIND_MMIO: u32 = 1;
+const KIND_IRQFD: u32 = 2;
+
+/// One ioevent or irqfd. `entry` first: the wait queue's callback is handed its address, which is the record's.
+@repr(C)
+struct EvRec {
+    entry: [u64; 4];
+    next: *mut EvRec;
+    kind: u32;
+    vector: u32;
+    efd: *mut kobject;
+    wq: *mut waitqueue;
+    v: *mut vcpu;
+    dev: [u64; DEV_WORDS];
+}
+
+/// An EvRec's size: the fields above, none padded (8-byte aligned throughout).
+const EVREC_BYTES: usize = 72 + DEV_WORDS * 8;
+
+/// Safety: `vm` is live.
+unsafe fn lockOf(vm: *mut vm) -> *mut mutex => borrow mut Ptr.toBorrowMut(vm).lock as *mut mutex;
+
+/// The VM's list head.
+/// Safety: `vm` is live; the VM's lock is held, or the VM is being released.
+unsafe fn headOf(vm: *mut vm) -> *mut EvRec => Ptr.toBorrow(vm as *vm).evchan as *mut EvRec;
+
+/// Safety: as headOf.
+unsafe fn setHead(vm: *mut vm, r: *mut EvRec) {
+    let w = Ptr.toBorrowMut(vm);
+    w.evchan = r as *mut vm_evchan;
+}
+
+/// The ioevent's handler: a write signals the eventfd (add 1); a read is 0. Completed here, no exit.
+/// Safety: called by vmdev_pio/vmdev_mmio for a device this file registered, whose priv is its record.
+unsafe fn signal(d: *mut vm_device) {
+    let r = Ptr.toBorrow(Ptr.toBorrow(d as *vm_device).priv as *EvRec);
+    let one: u64 = 1;
+    let write = Ptr.toBorrow(kobject_io_of(r.efd as *kobject)).write;
+    write(r.efd, borrow one as *u64 as *void, 8); // blocks only at a counter of 2^64 - 2
+}
+
+/// Safety: as signal.
+@callback
+unsafe fn ioPio(d: *mut vm_device, port: u16, write: bool, size: u32, value: *mut u32) -> i32 {
+    if (write) {
+        signal(d);
+    } else {
+        value.write(0);
+    }
+    return 0;
+}
+
+/// Safety: as signal.
+@callback
+unsafe fn ioMmio(d: *mut vm_device, gpa: u64, write: bool, size: u32, value: *mut u64) -> i32 {
+    if (write) {
+        signal(d);
+    } else {
+        value.write(0);
+    }
+    return 0;
+}
+
+/// The irqfd's wake: the vector pending on its vCPU, and the vCPU nudged out of a guest it is in.
+/// Safety: run by a wake of the eventfd's queue under its lock; the record is linked until waitqueue_remove_callback.
+@callback
+unsafe fn irqWake(e: *mut wait_entry, flags: u32) {
+    if ((flags & WAIT_CB_FREED) != 0) {
+        return; // the queue is going (the record's reference keeps it, so not while the record lives)
+    }
+    let r = Ptr.toBorrow(e as *EvRec);
+    if (vcpu_inject(r.v, r.vector) == 0) {
+        let word = borrow mut Ptr.toBorrowMut(r.v).kick.in_guest as *mut u32;
+        let g = Ptr.toBorrow(word as *AtomicU32).load();
+        if ((g & HV_IN_GUEST) != 0) {
+            ipi_send(g & (HV_IN_GUEST ^ 0xFFFFFFFF), IPI_RESCHEDULE);
+        }
+    }
+}
+
+/// Unlinks nothing: the record's callback off its queue (an irqfd), its eventfd's reference, and its memory.
+/// Safety: `r` is a record off every list; no device of the VM runs (the VM is being released) or it is an irqfd.
+unsafe fn destroy(r: *mut EvRec) {
+    let rec = Ptr.toBorrowMut(r);
+    if (rec.kind == KIND_IRQFD) {
+        waitqueue_remove_callback(rec.wq, borrow mut rec.entry as *mut [u64; 4] as *mut wait_entry);
+    }
+    kobject_put(rec.efd);
+    kfree(r as *mut void);
+}
+
+/// Every record, at the VM's release (vm.c).
+/// Safety: `vm` is being released: no vCPU, no run, no other reference.
+@export("vm_evchan_release")
+unsafe fn release(vm: *mut vm) {
+    var r = headOf(vm);
+    setHead(vm, 0 as *mut EvRec);
+    while (!r.isNull()) {
+        let next = Ptr.toBorrow(r as *EvRec).next;
+        destroy(r);
+        r = next;
+    }
+}
+
+/// The irqfds aimed at `v`, at its release (vcpu.c): their callbacks never touch it again.
+/// Safety: `v` is being released; its VM is live (`v` references it).
+@export("vm_evchan_vcpu_gone")
+unsafe fn vcpuGone(vm: *mut vm, v: *mut vcpu) {
+    var gone = 0 as *mut EvRec;
+    var keep = 0 as *mut EvRec;
+    mutex_lock(lockOf(vm));
+    var r = headOf(vm);
+    while (!r.isNull()) {
+        let rec = Ptr.toBorrowMut(r);
+        let next = rec.next;
+        if (rec.kind == KIND_IRQFD && rec.v == v) {
+            rec.next = gone;
+            gone = r;
+        } else {
+            rec.next = keep;
+            keep = r;
+        }
+        r = next;
+    }
+    setHead(vm, keep); // the order of the records does not matter
+    mutex_unlock(lockOf(vm));
+    while (!gone.isNull()) {
+        let next = Ptr.toBorrow(gone as *EvRec).next;
+        destroy(gone);
+        gone = next;
+    }
+}
+
+/// A new record holding `efd` (one reference, taken here), or null.
+/// Safety: `efd` is a live object.
+unsafe fn newRecord(kind: u32, efd: *mut kobject) -> *mut EvRec {
+    let r = kzalloc(EVREC_BYTES) as *mut EvRec;
+    if (!r.isNull()) {
+        let rec = Ptr.toBorrowMut(r);
+        rec.kind = kind;
+        rec.efd = efd;
+        kobject_get(efd);
+    }
+    return r;
+}
+
+/// Safety: `vm` is live; `r` a new record, not yet linked.
+unsafe fn link(vm: *mut vm, r: *mut EvRec) {
+    mutex_lock(lockOf(vm));
+    let rec = Ptr.toBorrowMut(r);
+    rec.next = headOf(vm);
+    setHead(vm, r);
+    mutex_unlock(lockOf(vm));
+}
+
+/// An ioevent: `kind` 0 a port range, 1 a guest-physical range; `efd` an object the kernel can write 8 bytes to.
+/// Safety: `vm` and `efd` are live.
+@export("vm_ioevent")
+unsafe fn ioevent(vm: *mut vm, kind: u32, addr: u64, len: u64, efd: *mut kobject) -> i32 {
+    if (len == 0 || (kind == KIND_PIO && (addr > 0xFFFF || len > 0x10000 - addr)) || kind > KIND_MMIO) {
+        return -EINVAL;
+    }
+    if (kobject_io_of(efd as *kobject).isNull()) {
+        return -EINVAL;
+    }
+    let r = newRecord(kind, efd);
+    if (r.isNull()) {
+        return -ENOMEM;
+    }
+    let rec = Ptr.toBorrowMut(r);
+    let d = Ptr.toBorrowMut(borrow mut rec.dev as *mut [u64; DEV_WORDS] as *mut vm_device);
+    d.name = "ioevent\0".ptr as *CChar;
+    if (kind == KIND_PIO) {
+        d.pio_base = truncate<u16>(addr);
+        d.pio_count = truncate<u16>(len);
+        d.pio = ioPio;
+    } else {
+        d.mmio_base = addr;
+        d.mmio_len = len;
+        d.mmio = ioMmio;
+    }
+    d.priv = r as *mut void;
+    let rc = vm_device_register(vm, borrow mut rec.dev as *mut [u64; DEV_WORDS] as *mut vm_device);
+    if (rc != 0) {
+        kobject_put(efd);
+        kfree(r as *mut void);
+        return rc;
+    }
+    link(vm, r);
+    return 0;
+}
+
+/// An irqfd: `efd`'s signal makes `vector` pending on vCPU `index`.
+/// Safety: `vm` and `efd` are live.
+@export("vm_irqfd")
+unsafe fn irqfd(vm: *mut vm, efd: *mut kobject, index: u32, vector: u32) -> i32 {
+    let wq = kobject_poll_wq(efd, COSMO_IO_READABLE);
+    if (wq.isNull() || vector < 32 || vector > 255 || index as usize >= VCPUS_MAX) {
+        return -EINVAL;
+    }
+    // The vCPU, held while the record is made: weak from then on (vm_evchan_vcpu_gone).
+    var v = 0 as *mut vcpu;
+    mutex_lock(lockOf(vm));
+    let c = Ptr.toBorrow(vm as *vm).vcpus[index as usize];
+    if (!c.isNull() && kobject_tryget(c as *mut kobject)) {
+        v = c;
+    }
+    mutex_unlock(lockOf(vm));
+    if (v.isNull()) {
+        return -ENOENT;
+    }
+    let r = newRecord(KIND_IRQFD, efd);
+    if (r.isNull()) {
+        kobject_put(v as *mut kobject);
+        return -ENOMEM;
+    }
+    let rec = Ptr.toBorrowMut(r);
+    rec.v = v;
+    rec.vector = vector;
+    rec.wq = wq;
+    link(vm, r);
+    let e = borrow mut rec.entry as *mut [u64; 4] as *mut wait_entry;
+    wait_entry_init(e);
+    waitqueue_add_callback(wq, e, irqWake);
+    kobject_put(v as *mut kobject);
+    return 0;
+}
+
+/// The VM and the eventfd from a call's handles, or an errno.
+/// Safety: the syscall layer's arguments.
+unsafe fn handles(vmh: u64, fdh: u64, right: u32, vmOut: *mut *mut kobject, efdOut: *mut *mut kobject) -> i32 {
+    let p = Ptr.toBorrowMut(process_current());
+    let table = borrow mut p.handles as *mut handle_table;
+    var noRights = false;
+    let vmObj = handle_lookup_rights(table, truncate<i32>(vmh), right, borrow mut noRights as *mut bool);
+    if (vmObj.isNull()) {
+        return if (noRights) -EPERM else -EBADF;
+    }
+    if (vm_from_kobject(vmObj).isNull()) {
+        kobject_put(vmObj);
+        return -EBADF;
+    }
+    let efd = handle_lookup(table, truncate<i32>(fdh), HANDLE_RIGHT_WRITE);
+    if (efd.isNull()) {
+        kobject_put(vmObj);
+        return -EBADF;
+    }
+    vmOut.write(vmObj);
+    efdOut.write(efd);
+    return 0;
+}
+
+/// SYS_vm_ioevent(vm, kind, addr, len, fd) -> 0.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_ioevent")
+unsafe fn sysIoevent(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    var vmObj = 0 as *mut kobject;
+    var efd = 0 as *mut kobject;
+    let rc = handles(
+        args.a[0], args.a[4], HANDLE_RIGHT_VM_MAP, borrow mut vmObj as *mut *mut kobject,
+        borrow mut efd as *mut *mut kobject,
+    );
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let r = ioevent(vm_from_kobject(vmObj), truncate<u32>(args.a[1]), args.a[2], args.a[3], efd);
+    kobject_put(efd);
+    kobject_put(vmObj);
+    return r as i64;
+}
+
+/// SYS_vm_irqfd(vm, fd, vcpu, vector) -> 0.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_irqfd")
+unsafe fn sysIrqfd(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    var vmObj = 0 as *mut kobject;
+    var efd = 0 as *mut kobject;
+    let rc = handles(
+        args.a[0], args.a[1], HANDLE_RIGHT_VM_IRQ, borrow mut vmObj as *mut *mut kobject,
+        borrow mut efd as *mut *mut kobject,
+    );
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let r = irqfd(vm_from_kobject(vmObj), efd, truncate<u32>(args.a[2]), truncate<u32>(args.a[3]));
+    kobject_put(efd);
+    kobject_put(vmObj);
+    return r as i64;
+}

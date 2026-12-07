@@ -80,6 +80,7 @@ struct vm {
     uint64_t mem_limit;                  /* bytes of guest memory this VM may hold (the creator's rlimit) */
     uint64_t mem_bytes;
     struct vcpu *vcpus[HV_VCPUS_MAX];    /* weak: a vcpu references its vm */
+    struct vm_evchan *evchan;            /* ioevents and irqfds (evchan.cee), under `lock` */
     unsigned nr_vcpus;
     bool started;                        /* a vCPU has run: the device table is frozen */
     struct list_node devices;

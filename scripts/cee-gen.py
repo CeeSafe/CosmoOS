@@ -78,6 +78,8 @@ PORTS = [
      "The partitions' self-test: blk-gpt", None, True),
     ("kernel-services/virtualization/memfile.cee", "kernel-services/virtualization/memfile.c",
      "Guest memory from a memory file (hv_internal.h)", None, True),
+    ("kernel-services/virtualization/evchan.cee", "kernel-services/virtualization/evchan.c",
+     "Event channels: ioevents and irqfds (VM0)", "kernel/include/kernel/evchan_types.h", True),
     ("kernel-services/virtualization/msi.cee", "kernel-services/virtualization/msi.c",
      "Message-signalled interrupts (VM0)", None, True),
     ("kernel-services/virtualization/memfiletest.cee", "kernel-services/virtualization/memfiletest.c",

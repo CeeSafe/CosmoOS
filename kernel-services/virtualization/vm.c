@@ -86,6 +86,7 @@ int vm_create(uint32_t owner_uid, uint64_t mem_limit, struct vm **out)
 static void vm_release(struct kobject *obj)
 {
     struct vm *vm = container_of(obj, struct vm, obj);
+    vm_evchan_release(vm);   /* before the devices' VM goes: ioevents are devices */
     hv_unregister_vm(vm);
     guestmem_release(vm);
     arch_hv_vm_destroy(vm->arch);
