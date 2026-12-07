@@ -137,7 +137,7 @@ struct vnode {
     enum vnode_type type;
     uint32_t mode;
     uint32_t uid, gid;
-    uint32_t nlink;
+    uint32_t nlink, guest_maps;   /* guest_maps: VM regions backed by this file (VM0); while not 0 it is not truncated */
     uint64_t size;
     uint64_t mtime_ns, ctime_ns;
     const struct vnode_ops *ops;

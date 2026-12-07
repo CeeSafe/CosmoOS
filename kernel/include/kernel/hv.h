@@ -41,7 +41,8 @@ struct page;
 struct guest_region {
     struct list_node link;
     uint64_t gpa, len;                   /* page aligned */
-    struct page **pages;                 /* len / PAGE_SIZE order-0 pages */
+    struct page **pages;                 /* len / PAGE_SIZE order-0 pages, each held by reference */
+    struct vnode *vn;                    /* the memory file they are the pages of (VM0), or NULL: anonymous */
 };
 
 /* A device backend: claims ports and/or a memory range of one VM. */

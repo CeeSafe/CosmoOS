@@ -127,6 +127,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/vuart.c \
 	kernel-services/virtualization/vintr.c \
 	kernel-services/virtualization/vcpu.c \
+	kernel-services/virtualization/memfile.c \
+	kernel-services/virtualization/memfiletest.c \
 	kernel-services/virtualization/hvsys.c \
 	kernel-services/virtualization/hvtest.c \
 	kernel/process/elf.c \
@@ -442,7 +444,9 @@ $(OUT)/kernel-services/vfs/vfs_walk.o $(OUT)/kernel-services/vfs/vfs_walk.analyz
 # kernel-services/virtualization/strio.c and vintr.c are generated from their .cee into out/cee, away from the
 # hv_internal.h they include by name: their objects, and their analyses, look in the virtualization directory too.
 $(OUT)/kernel-services/virtualization/strio.o $(OUT)/kernel-services/virtualization/strio.analyzed \
-$(OUT)/kernel-services/virtualization/vintr.o $(OUT)/kernel-services/virtualization/vintr.analyzed: \
+$(OUT)/kernel-services/virtualization/vintr.o $(OUT)/kernel-services/virtualization/vintr.analyzed \
+$(OUT)/kernel-services/virtualization/memfile.o $(OUT)/kernel-services/virtualization/memfile.analyzed \
+$(OUT)/kernel-services/virtualization/memfiletest.o $(OUT)/kernel-services/virtualization/memfiletest.analyzed: \
 	EXTRA_CFLAGS += -I$(ROOT)/kernel-services/virtualization
 # kernel-services/filesystem/cosmofs/cfsparse.c, cosmofs_reach.c, cosmofs_clone.c, cosmofs_rollback.c, cosmofs_scrub.c, cosmofs_crypt.c, cosmofs_resilver.c, cosmofs_member.c, cosmofs_check.c, cosmofs_snap.c, cosmofs_buf.c, cosmofs_alloc.c, cosmofs_commit.c, cosmofs_format.c, cosmofs_corrupt.c, cosmofs_hooks.c, cosmofs_core.c, cosmofs_snapctl.c, cosmofs_csum.c, cosmofs_data.c, cosmofs_file.c, cosmofs_vnode.c, cosmofs.c, cosmofs_dir.c, cosmofs_keytest.c, cosmofscrash.c, cosmofstest_lib.c, cosmofstest_media.c, cosmofstest_extent.c, cosmofstest_rollback.c, cosmofstest_b2.c, cosmofstest_basic.c, cosmofstest_copies.c, cosmofstest_freelog.c, cosmofstest_names.c, cosmofstest_check.c and cosmofstest_orphan.c are generated from their .cee into out/cee (scripts/cee-gen.py), away
 # from the cosmofs_internal.h they include by name: their objects, and their analyses, look in the cosmofs directory too.

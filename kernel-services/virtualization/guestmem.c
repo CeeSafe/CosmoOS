@@ -48,16 +48,19 @@ static void region_free(struct vm *vm, struct guest_region *r, size_t mapped_pag
              * allocator would hand a running guest whatever gets them
              * next, so they are lost for this boot instead. */
             if (revoked)
-                pmm_free_page(r->pages[i]);
+                pmm_page_put(r->pages[i]);   /* the last reference, or a file's page: the cache keeps its own */
         }
     if (!revoked)
         kerror("hv: vm%u: %zu page(s) leaked: the backend did not revoke the guest's translations", vm->id,
                pages);
+    if (r->vn)
+        vm_file_release(r->vn);
     kfree(r->pages);
     kfree(r);
 }
 
-int vm_mem_add(struct vm *vm, uint64_t gpa, uint64_t len)
+/* Anonymous zeroed pages, or (vn) the pages of a memory file from `off` (memfile.cee). */
+int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn, uint64_t off)
 {
     if (len == 0 || (gpa | len) & (PAGE_SIZE - 1))
         return -EINVAL;
@@ -82,6 +85,12 @@ int vm_mem_add(struct vm *vm, uint64_t gpa, uint64_t len)
     r->gpa = gpa;
     r->len = len;
     list_init(&r->link);
+    if (vn && vm_file_hold(vn))
+        r->vn = vn;   /* held from here: no truncate drops a page the guest is given */
+    else if (vn) {
+        region_free(vm, r, 0);
+        return -ETXTBSY;
+    }
 
     mutex_lock(&vm->lock);
     int rc = 0;
@@ -98,7 +107,7 @@ int vm_mem_add(struct vm *vm, uint64_t gpa, uint64_t len)
     }
     size_t mapped = 0;
     for (size_t i = 0; i < pages; i++) {
-        r->pages[i] = pmm_alloc_page(PMM_FLAGS_ZERO);
+        r->pages[i] = vn ? vm_file_page(vn, off + i * PAGE_SIZE) : pmm_alloc_page(PMM_FLAGS_ZERO);
         if (r->pages[i] == NULL) {
             rc = -ENOMEM;
             break;
@@ -122,6 +131,11 @@ int vm_mem_add(struct vm *vm, uint64_t gpa, uint64_t len)
     vm->mem_bytes += len;
     mutex_unlock(&vm->lock);
     return 0;
+}
+
+int vm_mem_add(struct vm *vm, uint64_t gpa, uint64_t len)
+{
+    return vm_mem_add_from(vm, gpa, len, NULL, 0);
 }
 
 bool vm_mem_lookup(struct vm *vm, uint64_t gpa, struct page **page, size_t *offset)

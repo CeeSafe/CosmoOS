@@ -20,6 +20,11 @@ int vmdev_pio(struct vm *vm, uint16_t port, bool write, unsigned size, uint32_t 
 int hv_string_io(struct vm *vm, struct arch_hv_vcpu *arch, struct vcpu_ins *ins, uint16_t port, uint8_t size, bool write,
                  bool rep, uint8_t addr_bytes, uint8_t seg, uint64_t next_rip, uint32_t *value);
 void hv_ins_complete(struct vm *vm, struct arch_hv_vcpu *arch, struct vcpu_ins *ins, uint32_t value);
+/* memfile.cee: guest memory from a memory file (VM0). */
+int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn, uint64_t off);
+bool vm_file_hold(struct vnode *vn);
+void vm_file_release(struct vnode *vn);
+struct page *vm_file_page(struct vnode *vn, uint64_t off);
 /* 0 when a device completed the access (a read's result in *value), -ENODEV when none claims the address. */
 int vmdev_mmio(struct vm *vm, uint64_t gpa, bool write, unsigned size, uint64_t *value);
 /* The one place a read's result becomes a register: zero-extended to

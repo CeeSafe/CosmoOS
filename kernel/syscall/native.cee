@@ -139,7 +139,8 @@ extern "C" {
     const SYS_utimes: u16 = 110;
     const SYS_umask: u16 = 111;
     const SYS_chroot: u16 = 112;
-    const SYS_COUNT: u16 = 113;
+    const SYS_vm_mem_file: u16 = 113;
+    const SYS_COUNT: u16 = 114;
     fn native_claims_elf(info: *elf_info) -> bool;
     fn native_auxv(p: *mut process, info: *elf_info, x: *personality_auxv_args, w: *mut u64, max: u32) -> u32;
     fn native_signal_frame(
@@ -261,6 +262,7 @@ extern "C" {
     fn sys_utimes(a: *mut syscall_args) -> i64;
     fn sys_umask(a: *mut syscall_args) -> i64;
     fn sys_chroot(a: *mut syscall_args) -> i64;
+    fn sys_vm_mem_file(a: *mut syscall_args) -> i64;
 }
 
 /// The table's length: SYS_COUNT, so a number added to the header without a call here is a null entry, which the
@@ -382,6 +384,7 @@ static TABLE: [extern "C" fn(*mut syscall_args) -> i64; CALLS] = [
     SYS_utimes: sys_utimes,
     SYS_umask: sys_umask,
     SYS_chroot: sys_chroot,
+    SYS_vm_mem_file: sys_vm_mem_file,
 ];
 
 /// What a system-call filter may never deny.
