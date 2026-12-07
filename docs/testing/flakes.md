@@ -6049,3 +6049,20 @@ only `sched-migrate-stress`, which needs parallel CPUs (and once `lockup-hard`).
 laptop the same test, on two host CPUs, has passed every run. A defect in QEMU's parallel nested-SVM emulation, not
 in this tree, as far as these checks reach; no AMD host was available to settle it. The test now runs its two vCPUs
 on one host CPU under TCG (CPUID 0x40000000 "TCGTCGTCGTCG": `x86_cpu_info()->tcg`, read by `hvtest_x86.cee`) and on two elsewhere; VIRT-11.
+
+## `net-firewall` "from B": four AArch64 boots in a row, 2026-12-07
+
+VM0's matrix after its CeeSafe offsets (`vm0-vmm` at `e459b596`, QEMU 11.1.3
+on the Mac, ceesafec 0.95.65): AArch64 `QEMU_SMP=1`, `2`, `4` and
+`test-smp2` all failed `net-firewall ... FAIL: check failed: net-firewall:
+from B` (379-405 ms, against about 1.8 s for a pass), consecutively between
+20:21 and 20:30 at loads of 2.6 to 4.1. The check is step (4): B's reply to
+A's accepted flow reached A's tap (`fwtRecv` skips everything but IPv4), but
+the first IPv4 datagram read there was not from B. The firewall's drop of
+the previous step's udp/7002 sends no ICMP, and the log shows nothing else
+on the taps. The next two boots of the same build passed (`ok`, 1772 and
+1764 ms), as did that build's AArch64 `test-chaos` and `test-harness-retry`
+right after, and main's CI. VM0 changes no network code. Recorded, not
+attributed: a sender of IPv4 to A's tap in that window is the thing to find.
+Its x86-64 `test-harness-retry` failed `process-user`'s 15 s bound (17.9 s)
+at a load of 8.5, the known host-load flake.
