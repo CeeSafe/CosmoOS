@@ -1,0 +1,202 @@
+// vmmtest.cee - roadmap 2.0 VM0's acceptance, as a VM engine would use /dev/vmm: guest memory backed by a memory file
+// the program maps, the guest's code written through that mapping, the guest's doorbell taken as an ioevent with no
+// exit, and an MSI the guest's handler receives. Run by rc.test; prints "HVTEST: vmm ok" (tests/boot/run_boot_test.py
+// requires it on x86-64). AArch64 has no x86 guest to run and no MSI without the GIC ITS: it says so and passes.
+//
+// The guest is tests/hv/x86_64/guest_evchan.S: it writes its handler into IVT[0x41], rings port 0x92, and halts with
+// interrupts on; its handler writes 'E' to the debug console and halts.
+
+@header("cosmo/syscall.h", "cosmo/hv.h", "unistd.h", "sys/mman.h", "stdio.h")
+extern "C" {
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn mmap(hint: *mut void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut void;
+    fn munmap(addr: *mut void, len: usize) -> i32;
+    fn puts(s: *CChar) -> i32;
+    @cvalue("SYS_open")
+    const SYS_OPEN: i64 = 11;
+    @cvalue("SYS_mkdir")
+    const SYS_MKDIR: i64 = 15;
+    @cvalue("SYS_unlink")
+    const SYS_UNLINK: i64 = 16;
+    @cvalue("SYS_umount")
+    const SYS_UMOUNT: i64 = 22;
+    @cvalue("SYS_mount")
+    const SYS_MOUNT: i64 = 21;
+    @cvalue("SYS_vm_create")
+    const SYS_VM_CREATE: i64 = 43;
+    @cvalue("SYS_vcpu_create")
+    const SYS_VCPU_CREATE: i64 = 46;
+    @cvalue("SYS_vcpu_regs")
+    const SYS_VCPU_REGS: i64 = 47;
+    @cvalue("SYS_vcpu_run")
+    const SYS_VCPU_RUN: i64 = 48;
+    @cvalue("SYS_vm_mem_file")
+    const SYS_VM_MEM_FILE: i64 = 113;
+    @cvalue("SYS_vm_msi")
+    const SYS_VM_MSI: i64 = 114;
+    @cvalue("SYS_vm_ioevent")
+    const SYS_VM_IOEVENT: i64 = 115;
+    @cvalue("SYS_eventfd")
+    const SYS_EVENTFD: i64 = 117;
+    @cvalue("COSMO_O_RDWR")
+    const O_RDWR: i64 = 2;
+    @cvalue("COSMO_O_CREAT")
+    const O_CREAT: i64 = 64;
+    @cvalue("COSMO_O_RDONLY")
+    const O_RDONLY: i64 = 0;
+    @cvalue("COSMO_PROT_READ | COSMO_PROT_WRITE")
+    const PROT_RW: i32 = 3;
+    @cvalue("COSMO_MAP_SHARED")
+    const MAP_SHARED: i32 = 8;
+    /// A slot that holds either architecture's struct cosmo_vcpu_regs (x86-64 56 words, AArch64 62).
+    @cvalue("sizeof(struct cosmo_vcpu_regs) <= 64 * 8")
+    const REGS_FIT: bool = true;
+}
+
+const MEM: usize = 1 << 20;
+const REGS_WORDS: usize = 64;
+/// x86-64's rip: after the sixteen general registers (syscall.h). Used only where the x86 guest runs.
+const RIP_WORD: usize = 16;
+const DIR: StringView = "/tmp/vmmtest\0";
+const FILE: StringView = "/tmp/vmmtest/mem\0";
+const IMAGE: StringView = "/boot/tests/hv/guest_evchan.bin\0";
+const EXIT_HLT: u64 = 1;
+
+/// Safety: a raw system call; each use passes what that call takes (valid pointers to the program's own memory).
+fn sys(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 =>
+    unsafe { cosmo_syscall6(nr, a1, a2, a3, a4, a5, 0) };
+
+fn ptr(s: StringView) -> i64 => truncate<i64>(s.ptr as usize);
+
+fn addr(p: usize) -> i64 => truncate<i64>(p);
+
+/// Safety: writes `text`, which is the program's own, to standard output.
+fn say(text: StringView) {
+    unsafe {
+        let _ = write(1, text.ptr as *void, text.length);
+    }
+}
+
+/// A failed step: its reason on standard output (rc.test shows it), and 1.
+fn fail(why: StringView) -> i32 {
+    say("vmmtest: FAIL: ");
+    say(why);
+    say("\n");
+    return 1;
+}
+
+/// The checks, once the ramfs is mounted; the caller unmounts it.
+/// Safety: the program's own handles and mapping.
+unsafe fn checks() -> i32 {
+    let fd = truncate<i32>(sys(SYS_OPEN, ptr(FILE), O_RDWR + O_CREAT, 0o600, 0, 0));
+    if (fd < 0) {
+        return fail("the memory file could not be made");
+    }
+    // 1 MiB of zeros: the file's size is what the guest's region may take.
+    var zero: [u8; 4096] = [0; 4096];
+    for (i in 0..256) {
+        if (write(fd, borrow zero as *[u8; 4096] as *void, 4096) != 4096) {
+            return fail("the memory file could not be sized");
+        }
+    }
+    let mem = mmap(0 as *mut void, MEM, PROT_RW, MAP_SHARED, fd, 0);
+    if (mem as usize == 0 || mem as usize > 0xFFFFFFFFFFFFF000) { // null, or an error (-4095..-1)
+        return fail("the memory file could not be mapped");
+    }
+    // The guest's code goes in through the mapping, not through SYS_vm_mem_rw.
+    let img = truncate<i32>(sys(SYS_OPEN, ptr(IMAGE), O_RDONLY, 0, 0, 0));
+    if (img < 0) {
+        return fail("no guest image (/boot/tests/hv/guest_evchan.bin)");
+    }
+    let got = read(img, (mem as usize + 0x1000) as *mut void, 0x8000);
+    close(img);
+    if (got <= 0) {
+        return fail("the guest image could not be read into the mapping");
+    }
+    let vmm = truncate<i32>(sys(SYS_OPEN, ptr("/dev/vmm\0"), O_RDWR, 0, 0, 0));
+    let vm = truncate<i32>(sys(SYS_VM_CREATE, vmm as i64, 0, 0, 0, 0));
+    if (vmm < 0 || vm < 0) {
+        return fail("no VM (/dev/vmm)");
+    }
+    if (sys(SYS_VM_MEM_FILE, vm as i64, 0, fd as i64, 0, addr(MEM)) != 0) {
+        return fail("SYS_vm_mem_file refused the memory file");
+    }
+    let efd = truncate<i32>(sys(SYS_EVENTFD, 0, 0, 0, 0, 0));
+    if (efd < 0 || sys(SYS_VM_IOEVENT, vm as i64, 0, 0x92, 1, efd as i64) != 0) {
+        return fail("no ioevent on port 0x92");
+    }
+    let vcpu = truncate<i32>(sys(SYS_VCPU_CREATE, vm as i64, 0, 0, 0, 0));
+    var regs = [0u64; REGS_WORDS];
+    if (vcpu < 0 || sys(
+        SYS_VCPU_REGS,
+        vcpu as i64,
+        addr(borrow mut regs as *mut [u64; REGS_WORDS] as usize),
+        0,
+        0,
+        0,
+    ) != 0) {
+        return fail("no vCPU");
+    }
+    regs[RIP_WORD] = 0x1000;
+    if (sys(SYS_VCPU_REGS, vcpu as i64, addr(borrow mut regs as *mut [u64; REGS_WORDS] as usize), 1, 0, 0) != 0) {
+        return fail("the vCPU's entry could not be set");
+    }
+    var exit = [0u64; 8];
+    let exitp = addr(borrow mut exit as *mut [u64; 8] as usize);
+    if (sys(SYS_VCPU_RUN, vcpu as i64, exitp, 0, 0, 0) != 0 || (exit[0] & 0xFFFFFFFF) != EXIT_HLT) {
+        return fail("the guest's first run did not end at its HLT (the doorbell exited, or the guest failed)");
+    }
+    var count: u64 = 0;
+    if (read(efd, borrow mut count as *mut u64 as *mut void, 8) != 8 || count != 1) {
+        return fail("the doorbell's eventfd did not count one write");
+    }
+    // The guest wrote its handler's address into IVT[0x41] (0x104): the program sees it through its own mapping.
+    let ivt = Ptr.toBorrow((mem as usize + 0x104) as *u16);
+    if (ivt == 0) {
+        return fail("the guest's write did not appear in the program's mapping");
+    }
+    if (sys(SYS_VM_MSI, vm as i64, 0xFEE00000, 0x41, 0, 0) != 0) {
+        return fail("SYS_vm_msi refused an MSI to vCPU 0");
+    }
+    if (sys(SYS_VCPU_RUN, vcpu as i64, exitp, 0, 0, 0) != 0 || (exit[0] & 0xFFFFFFFF) != EXIT_HLT) {
+        return fail("the guest's second run did not end at its handler's HLT");
+    }
+    var console: [u8; 8] = [0; 8];
+    let n = read(vm, borrow mut console as *mut [u8; 8] as *mut void, 8);
+    if (n != 1 || console[0] != 'E') {
+        return fail("the guest's handler did not take the MSI");
+    }
+    close(vcpu);
+    close(efd);
+    close(vm);
+    close(vmm);
+    munmap(mem, MEM);
+    close(fd);
+    sys(SYS_UNLINK, ptr(FILE), 0, 0, 0, 0);
+    return 0;
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    var image: [u8; 1] = [0];
+    let probe = truncate<i32>(sys(SYS_OPEN, ptr(IMAGE), O_RDONLY, 0, 0, 0));
+    if (probe < 0) {
+        say("HVTEST: vmm: no x86 guest on this architecture\n");
+        return 0;
+    }
+    close(probe);
+    sys(SYS_MKDIR, ptr(DIR), 0o755, 0, 0, 0);
+    if (sys(SYS_MOUNT, ptr("none\0"), ptr(DIR), ptr("ramfs\0"), 0, 0) != 0) {
+        return fail("no ramfs for the memory file");
+    }
+    let rc = checks();
+    sys(SYS_UMOUNT, ptr(DIR), 0, 0, 0, 0);
+    if (rc == 0) {
+        say("HVTEST: vmm ok\n");
+    }
+    return rc;
+}

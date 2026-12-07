@@ -761,7 +761,7 @@ static void repl_protector(void *arg)
 static void repl_hole_replacer(void *arg)
 {
     struct repl_racer *r = arg;
-    for (unsigned i = 0; i < REPL_ROUNDS; i++) {
+    for (unsigned i = 0; i < REPL_ROUNDS || (r->probes == 0 && i < 100 * REPL_ROUNDS); i++) {   /* until the filler ran (MEM-12) */
         vm_user_unmap(r->sp, r->base + 2 * PAGE_SIZE, r->size - 4 * PAGE_SIZE, 0);
         if (vm_user_map_anon_replace(r->sp, r->base, r->size, VM_PROT_RW, 0, "race") != 0)
             r->bad++;

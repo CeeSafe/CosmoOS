@@ -109,7 +109,8 @@ static bool threads_settle(unsigned expected)
  */
 
 struct straggler_reader {
-    unsigned hold_ms;
+    unsigned hold_ms;          /* at least this long, and on until a kick went out (QUI-4) */
+    uint64_t ipis0;            /* straggler_ipis before the wait: a kick moves it */
     volatile unsigned entered;
     volatile unsigned done;
 };
@@ -122,9 +123,14 @@ static void straggler_main(void *arg)
     struct straggler_reader *r = arg;
     quiesce_read_lock();
     __atomic_store_n(&r->entered, 1u, __ATOMIC_RELEASE);
-    uint64_t end = clock_now_ns() + MS(r->hold_ms);
-    while (clock_now_ns() < end)
+    /* Not a fixed hold: a waiter the host left unscheduled past it found the period over with no kick (QUI-4). */
+    uint64_t start = clock_now_ns();
+    struct quiesce_stats s;
+    for (quiesce_get_stats(&s); clock_since_ns(start) < MS(2000); quiesce_get_stats(&s)) {
+        if (clock_since_ns(start) >= MS(r->hold_ms) && s.straggler_ipis != r->ipis0)
+            break;
         arch_cpu_relax();
+    }
     __atomic_store_n(&r->done, 1u, __ATOMIC_RELEASE);
     quiesce_read_unlock();
 }
@@ -155,6 +161,7 @@ static bool selftest_quiesce_straggler_pinned(const char **reason)
     struct straggler_reader r = { .hold_ms = 30 };
     struct quiesce_stats before, after;
     quiesce_get_stats(&before);
+    r.ipis0 = before.straggler_ipis;
 
     struct thread *t = thread_create_on(straggler_main, &r, "qstrag", SCHED_PRIO_DEFAULT, CPUMASK_OF(cpu));
     CHECK(t != NULL);

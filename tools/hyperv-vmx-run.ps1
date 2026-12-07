@@ -10,15 +10,17 @@
 # adapter, nested virtualisation exposed (Set-VMProcessor -ExposeVirtualizationExtensions) and COM1 on a named
 # pipe; it is created when missing and otherwise reused, its processor count set each run. The firmware's console
 # goes to COM1 too (Set-VMFirmware -ConsoleMode COM1), so the log starts at the loader. The run ends at the
-# self-tests' verdict line (SELFTEST: PASS|FAIL (...)), at "halting.", after 120 s without output, or at the
-# timeout; the VM is then turned off. Hyper-V needs the VM's memory free: other VMs may have to be stopped.
+# self-tests' verdict line (SELFTEST: PASS|FAIL (...)) or another regular expression given as -Until (the shell's
+# tests come after the self-tests), at "halting.", after 120 s without output, or at the timeout; the VM is then
+# turned off. Hyper-V needs the VM's memory free: other VMs may have to be stopped.
 param(
     [Parameter(Mandatory = $true)][string]$Vhdx,
     [Parameter(Mandatory = $true)][string]$Log,
     [string]$Name = 'CosmoOS-VMX',
     [int]$Cpus = 2,
     [int]$MemoryGB = 2,
-    [int]$TimeoutSec = 400
+    [int]$TimeoutSec = 400,
+    [string]$Until = 'SELFTEST: (PASS|FAIL) \('
 )
 $ErrorActionPreference = 'Stop'
 $pipeName = ($Name -replace '[^A-Za-z0-9-]', '') + '-com1'
@@ -54,7 +56,7 @@ while (-not $done -and (Get-Date) -lt $deadline -and (Get-Date) -lt $quiet) {
         [void]$text.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $read.Result))
         $quiet = (Get-Date).AddSeconds(120)
         $s = $text.ToString()
-        if ($s -match 'SELFTEST: (PASS|FAIL) \(' -or $s -match 'halting\.') { Start-Sleep 2; $done = $true }
+        if ($s -match $Until -or $s -match 'halting\.') { Start-Sleep 2; $done = $true }
         else { $read = $pipe.ReadAsync($buf, 0, $buf.Length) }
     }
 }

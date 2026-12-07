@@ -56,6 +56,7 @@ extern "C" {
         mode: u32;
         uid: u32;
         nlink: u32;
+        guest_maps: u32;
         ops: *vnode_ops;
         lock: mutex;
         flags: u32;
@@ -371,7 +372,8 @@ unsafe fn isAncestor(anc: *mut vnode, vn: *mut vnode) -> bool {
 unsafe fn truncateLocked(vn: *mut vnode, size: u64) -> i32 {
     mutex_lock(lockOf(vn));
     let ops = opsOf(vn);
-    let rc = if (vfs_text_busy_locked(vn)) -ETXTBSY
+    // A file backing a VM's memory keeps its pages: the guest holds them (VM0, design.md).
+    let rc = if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));

@@ -179,7 +179,12 @@
 #define SYS_utimes    110 /* (const char *path, uint64_t mtime_ns) -> 0; COSMO_UTIME_NOW is the clock */
 #define SYS_umask     111 /* (uint32_t mask) -> the old mask; applied to every creation, native or Linux */
 #define SYS_chroot    112 /* (const char *path) -> 0; PRIV_MOUNT; the working directory moves to it */
-#define SYS_COUNT     113
+#define SYS_vm_mem_file 113 /* (int vm, uint64_t gpa, int fd, uint64_t offset, uint64_t len) -> 0: guest memory, a ramfs file's pages (VM0) */
+#define SYS_vm_msi    114 /* (int vm, uint64_t address, uint64_t data) -> 0: an MSI, x86: to the vCPU the address names (VM0) */
+#define SYS_vm_ioevent 115 /* (int vm, unsigned kind, uint64_t addr, uint64_t len, int efd) -> 0: a guest write there signals efd (VM0) */
+#define SYS_vm_irqfd  116 /* (int vm, int efd, unsigned vcpu, unsigned vector) -> 0: efd's signal makes vector pending (VM0) */
+#define SYS_eventfd   117 /* (unsigned initval) -> a handle to a new eventfd, read and written (VM0) */
+#define SYS_COUNT     118
 #define COSMO_ID_KEEP   0xffffffffu
 #define COSMO_UTIME_NOW (~(uint64_t)0)
 

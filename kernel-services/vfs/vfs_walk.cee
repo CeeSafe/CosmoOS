@@ -41,6 +41,8 @@ extern "C" {
         ops: *vnode_ops;
         lock: mutex;
         flags: u32;
+        nlink: u32;
+        guest_maps: u32;
     }
     struct credentials {
         euid: u32;
@@ -1104,7 +1106,7 @@ unsafe fn openWalk(
         mutex_lock(lockOf(vn));
         // Truncating a running program removes the pages it is executing: the same harm the write refuses.
         let ops = Ptr.toBorrow(vn as *vnode).ops;
-        rc = if (vfs_text_busy_locked(vn)) -ETXTBSY
+        rc = if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY // or a VM's memory
             else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
             else Ptr.toBorrow(ops).truncate(vn, 0);
         mutex_unlock(lockOf(vn));

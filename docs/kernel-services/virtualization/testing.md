@@ -353,3 +353,26 @@ which skips under TCG for want of tags). The first runs, their fixes and
 the per-run results are in
 [the C1 report](../../audit/2026-12-07-c1-vmx-report.md).
 
+
+## `/dev/vmm` for a VM engine (roadmap 2.0 VM0)
+
+- **`hv-mem-file`** (`memfiletest.cee`, both architectures): a ramfs file of
+  the test's own given to a VM as guest memory; the guest side reads what the
+  file side wrote and the file side what the guest side wrote (one frame, not
+  a copy); a truncate is `-ETXTBSY` while the VM holds the file and succeeds
+  once it is gone.
+- **`hv-guest-msi`** (`hvtest_x86.cee`, `guest_msi.S`): a guest halted with
+  interrupts on takes an MSI for vector 0x40 to vCPU 0; one to a vCPU that
+  does not exist is `-ENOENT`, one outside 0xFEExxxxx `-EINVAL`.
+- **`hv-guest-evchan`** (`hvtest_x86.cee`, `guest_evchan.S`): the guest's
+  doorbell (a write to port 0x92) is an ioevent, counted 1 on its eventfd
+  with the run not exiting for it; an irqfd's signal reaches the guest's
+  handler for vector 0x41.
+- **`vmmtest`** (`userland/system/vmmtest.cee`, run by `rc.test`; the boot
+  harness requires `HVTEST: vmm ok` on x86-64): the acceptance, through the
+  system calls as an engine makes them -- a ramfs file it maps backs the
+  guest, the guest's code is read into the mapping, the doorbell is an
+  ioevent on a native eventfd, the guest's own write to its interrupt table
+  appears in the mapping, and an MSI reaches the guest's handler. On AArch64
+  it says there is no x86 guest and passes. On the Intel host,
+  `tools/hyperv-vmx-run.sh --until 'HVTEST: vmm'` runs on to it.

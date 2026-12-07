@@ -41,7 +41,8 @@ struct page;
 struct guest_region {
     struct list_node link;
     uint64_t gpa, len;                   /* page aligned */
-    struct page **pages;                 /* len / PAGE_SIZE order-0 pages */
+    struct page **pages;                 /* len / PAGE_SIZE order-0 pages, each held by reference */
+    struct vnode *vn;                    /* the memory file they are the pages of (VM0), or NULL: anonymous */
 };
 
 /* A device backend: claims ports and/or a memory range of one VM. */
@@ -79,10 +80,11 @@ struct vm {
     uint64_t mem_limit;                  /* bytes of guest memory this VM may hold (the creator's rlimit) */
     uint64_t mem_bytes;
     struct vcpu *vcpus[HV_VCPUS_MAX];    /* weak: a vcpu references its vm */
+    struct vm_evchan *evchan;            /* ioevents and irqfds (evchan.cee), under `lock` */
     unsigned nr_vcpus;
     bool started;                        /* a vCPU has run: the device table is frozen */
     struct list_node devices;
-    struct {
+    struct vm_console {                  /* named for vm.cee, which takes its lock */
         spinlock_t lock;                 /* producer is the run loop, consumer the owner */
         uint8_t buf[HV_CONSOLE_SIZE];
         unsigned head, tail;             /* head: next write; tail: next read */

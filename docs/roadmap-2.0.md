@@ -2351,6 +2351,60 @@ Size: about 2.0x.
 
 ## VM. Virtualization
 
+### VM0 `/dev/vmm` for a VM engine
+
+What a user-space VM engine (CeeVM's, ported: the owner's type-1 plan,
+2026-12-06) needs from `/dev/vmm` beyond copying memory and taking exits:
+guest memory the engine maps (a region backed by a memory file, its pages
+the guest's and the engine's at once), event channels (a guest write to a
+chosen port or address signals an eventfd in the kernel, an ioevent; an
+eventfd's signal makes a vector pending, an irqfd), and message-signalled
+interrupts (`SYS_vm_msi`: on x86 the address's destination and the data's
+vector, to that vCPU; the GIC ITS later). New code in CeeSafe.
+
+- [x] **Acceptance:** a CeeSafe program on CosmoOS backs a guest with a
+  memory file it maps, writes the guest's code through that mapping, takes
+  the guest's doorbell as an ioevent with no exit to it, and delivers an
+  MSI that the guest's handler receives; on the VMX host and under QEMU's
+  SVM.
+  **Done 2026-12-07** (`userland/system/vmmtest.cee`, `HVTEST: vmm ok`):
+  [`docs/audit/2026-12-07-vm0-report.md`](audit/2026-12-07-vm0-report.md).
+
+### VM3 CeeVM's engine on CosmoOS, an x86 guest
+
+The type-1 plan's phase 3, first unit (the owner's choice, 2026-12-07): CeeVM's
+VM engine runs on CosmoOS over VM0's `/dev/vmm`. In CeeVM: `cosmovmm`, the
+safe layer over `/dev/vmm` beside its Hypervisor.framework one, and
+`cosmoengine`, a small x86 VMM (guest memory it maps, one vCPU, COM1 as a
+16550). It is a hosted CeeSafe program built with CosmoOS's own flags, crt0
+and libc, which took CeeSafe ADR 0330 (its hosted runtime compiling for
+CosmoOS again).
+
+- [x] **Acceptance:** CeeVM's engine on CosmoOS runs an x86 guest that
+  writes a line to COM1, in QEMU and under Hyper-V with nested VT-x.
+  **Done 2026-12-08**: `COSMOENGINE: PASS` in both (CeeVM
+  `research/RESEARCH-PLAN.md` §6v, `tools/test-cosmoos.py`).
+
+### VM4 The x86 guest platform, and a Linux guest
+
+A guest's local APIC and its TSC-deadline timer in the kernel (in CeeSafe;
+the owner's choice, 2026-12-07, as KVM's split irqchip); the IOAPIC, PIT,
+HPET, RTC and ACPI tables in the engine. Found by VM3: an x86 MMIO exit
+carries no decoded access (the engine, or the kernel, decodes the
+instruction), and an MSR the kernel does not model is `#GP`, not an exit.
+CeeVM's device models (virtio, NVMe, xHCI) shared by its two engines.
+
+- [ ] **Acceptance:** a Linux x86-64 guest boots to a shell on CosmoOS over
+  PCI with virtio, in QEMU and on the VMX host.
+
+### VM5 UEFI and ACPI, then Windows 11
+
+OVMF, the x86 UEFI firmware; full ACPI; the TPM, Secure Boot variables and
+the rest of what Windows 11 asks for.
+
+- [ ] **Acceptance:** a Linux guest boots through UEFI with ACPI; then
+  Windows 11 x64 installs and runs.
+
 ### VM1 The x86 hypervisor on Intel, and SMP guests
 
 1.2's C1: the VMX backend executed (VIRT-1, VIRT-2), then more than one

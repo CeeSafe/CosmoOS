@@ -74,6 +74,7 @@ static void vcpu_release(struct kobject *obj)
     vm->vcpus[v->index] = NULL;
     vm->nr_vcpus--;
     mutex_unlock(&vm->lock);
+    vm_evchan_vcpu_gone(vm, v);   /* no irqfd's callback touches it after this */
     arch_hv_vcpu_destroy(v->arch);
     kfree(v);
     kobject_put(&vm->obj);

@@ -2442,7 +2442,7 @@ static int install(int sig, unsigned flags)
  * count bounds the wait, so a signal that never arrives fails the probe
  * rather than hanging the test.
  */
-#define SIG_SPIN_MAX 40000000u
+#define SIG_SPIN_MAX 1000000000u   /* not 40M: at native speed that spun out before the child's 20 ms sleep (USR-14) */
 #define SIG_SPIN_MIN (SIG_SPIN_MAX - 1000u)   /* iterations that prove the loop was running */
 
 static int spin_until_signalled(volatile int *flag)

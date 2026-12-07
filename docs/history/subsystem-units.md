@@ -4050,6 +4050,17 @@ See the [history index](README.md).
     C). Flakes: a third sighting of the shared Linux host's x86-64 300 s
     timeouts.
   - Report: `docs/audit/2026-12-07-cee-port-cred-extable-modsig-ksym-report.md`.
+- **Roadmap 2.0 VM0: `/dev/vmm` for a VM engine (2026-12-07).**
+  - What a user-space engine (CeeVM's, to be ported; the owner's type-1
+    plan) needs beyond copies and exits, all in CeeSafe: guest memory
+    backed by a memory file the engine maps (`SYS_vm_mem_file`,
+    `memfile.cee`: ramfs page-cache pages, the file held against
+    truncation), ioevents and irqfds (`SYS_vm_ioevent`, `SYS_vm_irqfd`,
+    `evchan.cee`), MSIs (`SYS_vm_msi`, `msi.cee`), and a native
+    `SYS_eventfd`.
+  - Self-tests `hv-mem-file`, `hv-guest-msi`, `hv-guest-evchan`; the
+    acceptance is `vmmtest`, a CeeSafe user program (`HVTEST: vmm ok`).
+  - Report: `docs/audit/2026-12-07-vm0-report.md`.
 - **CeeSafe port: keyring in the loader, and bootarchive** (2026-12-08,
   `cee-port-2`, the porting unit's third PR):
   - `keyring.c` becomes `keyring.cee`, and the UEFI loader compiles its
