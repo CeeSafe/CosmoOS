@@ -35,7 +35,7 @@ Open lines (struck lines are not counted):
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 2 | 4 | 9 |
 | Boot chain and verified boot | 0 | 6 | 3 | 1 | 10 |
-| Build and tooling | 1 | 2 | 0 | 6 | 9 |
+| Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 6 | 2 | 9 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 3 | 0 | 0 | 6 | 9 |
-| **all** | **48** | **23** | **50** | **106** | **227** |
+| **all** | **48** | **23** | **50** | **108** | **229** |
 
 ## Block devices
 
@@ -96,6 +96,8 @@ Open lines (struck lines are not counted):
 - **BUILD-9** nice-to-have, S. `make BUILD=release SELFTEST=1` does not compile: `kernel/timer/timer.c:721` reads `g_test_cpu_offset_ns`, which only a debug build declares (main at `bf595f3a`; `docs/audit/2026-11-13-quiet-screen-report.md`). No target or CI job builds that pair.
 - **BUILD-10** correctness, S. A release run's package-repository job (`release.yml` calls `repository.yml`) gets an empty key since the key became the `release` environment's secret (BUILD-2): `release-key: KEY is empty or not hex` in the v1.1.0-rc2 and v1.1.0 runs (43386772777, 43411375903), where v1.0.14's passed. The scheduled and dispatched runs read it; v1.1.0's index was published by a dispatch (43415063246). The same in the v1.1.1-rc1 and v1.1.1 runs (43616661364, 43620685693), v1.1.1's index published by a dispatch (43638206066).
 - **BUILD-11** nice-to-have, S. Regenerating `ports/busybox/busybox.config` by its README's recipe from the built source gives `CONFIG_BZIP2_SMALL=8` and `CONFIG_FEATURE_SYSLOG_INFO=y` where the checked-in file has 0 and unset: the file was made from another defconfig. The landing terminal's second PR kept them as they were.
+- **BUILD-12** nice-to-have, S. Homebrew's clang 23 (23.1.5) warns `-Wunused-but-set-global`, an error under `-Werror`, for `g_present` in `drivers/iommu/arm_smmuv3.c` and `g_finds` and `g_after_purge` in `tests/host/test_tap.c`; Apple clang 21 and Debian clang 19 do not, so the tree builds only with those (seen 2026-12-07, an AArch64 build with `/opt/homebrew/opt/llvm/bin` first on the PATH).
+- **BUILD-13** nice-to-have, S. `make analyze` refuses the Mac's Apple clang 21.0.0 (clang-2100.4.1.1): `tools/analysis/*.json` has a reviewed baseline only for clang-2100.3.34.2 and Debian clang 19.1.7, so the analysis runs only on Linux until a baseline for the new build is reviewed (seen 2026-12-07).
 
 ## cosmofs and storage
 
@@ -324,7 +326,7 @@ Open lines (struck lines are not counted):
 - **SEC-12** nice-to-have, S. No supplementary groups at login (`initgroups`).
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
 - **SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).
-- **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1 and 0.57.1 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
+- **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1 and 0.95.67 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
 
 ## Testing and CI
 
