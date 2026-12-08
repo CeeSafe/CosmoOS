@@ -4167,4 +4167,11 @@ See the [history index](README.md).
   - CPUID's emulation moves to `cpuid.cee` (with the APIC's bits) and
     `kernel/core/utsns.c` becomes `utsns.cee`: the CeeSafe rule's offsets.
   - Self-test `hv-guest-lapic`.
+  - What Linux in CeeVM's engine needed: a ramfs mount with no page
+    budget, `cpu MHz` in x86 `/proc/cpuinfo`, CPUID without MCE/MCA or
+    the speculation controls and with leaf 0xD's component sub-leaves,
+    the APIC timer's re-arm; and under Hyper-V, four VMX defects older
+    than VM4: descriptor-table and INVLPG exiting, INVPCID off, and the
+    guest's SYSCALL MSRs never loaded. Alpine boots to a shell in QEMU
+    and on the VMX host.
   - Report: `docs/audit/2026-12-08-vm4-lapic-report.md`.

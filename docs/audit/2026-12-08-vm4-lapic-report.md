@@ -60,7 +60,8 @@ FLUSH_CMD or the capability MSRs, and Linux writes PRED_CMD with no
 fault handler. QEMU's nested SVM, with only x87 and SSE state and an AMD
 CPU, meets none of these.
 
-The branch was rebased onto `1638f83f` (#561) before its final matrix.
+The branch was rebased onto `1638f83f` (#561) before its final matrix,
+then onto `ad27447d` (#563, ports outside the hypervisor) before merging.
 
 ## Tests
 
@@ -95,9 +96,9 @@ behaviour:
   boot namespace a static C record as before. The `utsns` self-test
   passes.
 
-On `1638f83f`, with the VMX fixes (`vmx.c` grows by the
+On `ad27447d`, with the VMX fixes (`vmx.c` grows by the
 SYSCALL MSRs' swap and INVPCID, less the two exiting controls) and the cpu
-MHz change (-2): `kernel/` 89631 -> 89560, `kernel-services/` 7793 ->
+MHz change (-2): `kernel/` 88873 -> 88802, `kernel-services/` 7793 ->
 7728 lines of C to convert.
 
 `scripts/cee-share.py --gate origin/main`: no tree has more C to convert
