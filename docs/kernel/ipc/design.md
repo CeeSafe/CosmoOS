@@ -107,6 +107,17 @@ Waking after the decrement lets a blocked reader see `writers == 0`
 
 `type = COSMO_DT_FIFO`, `size = used`, mode 0600, `nlink` 1.
 
+## System V shared memory (kernel/ipc/shm.cee)
+
+The segment registry behind the Linux personality's `shmget`, `shmat`,
+`shmdt` and `shmctl` (`compat/linux/lxmem.cee`) is CeeSafe since
+2026-12-08. The segment record is the file's own; C sees only `struct
+shm_segment *`. One spinlock guards the list and every record, and
+nothing under it blocks, allocates or fails. The backing file is made
+before the lock is taken and a record freed after it is dropped. The
+counts and the next id wrap, as the C's did. A reference dropped below
+zero panics with the C's assertion text.
+
 ## Named pipes (kernel/ipc/fifo.cee)
 
 `fifo.cee` is CeeSafe (roadmap 2.0 SA3): `make cee` generates `fifo.c` and

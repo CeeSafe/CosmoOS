@@ -303,7 +303,7 @@ described where the native object it reaches is:
 | `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` | the epoll kobject over `io_poll`: `docs/kernel/io/design.md` |
 | `eventfd`, `eventfd2`, `signalfd`, `signalfd4`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime` | kobjects on the aio-timer template: `docs/kernel/io/design.md`, `docs/kernel/object/api.md` |
 | `memfd_create`, `ftruncate` | memfd objects and file truncation: `docs/kernel/object/api.md` |
-| `shmget`, `shmat`, `shmdt`, `shmctl` | System V shared memory on memfd segments (`kernel/ipc/shm.c`): `design.md` here, `docs/kernel/memory/design.md` |
+| `shmget`, `shmat`, `shmdt`, `shmctl` | System V shared memory on memfd segments (`kernel/ipc/shm.cee`): `design.md` here, `docs/kernel/memory/design.md` |
 | `statx`, `statfs`, `fstatfs` | VFS `stat` (`struct cosmo_stat`) and `vnode_statfs` (`put_statfs`: the fsid is the mount's id) |
 | `chown`, `lchown`, `fchown`, `fchownat`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`, `chroot` | the native ownership calls 108-112: `design.md` here, `docs/kernel-services/vfs/design.md`, `docs/kernel/security/design.md` |
 | `mount`, `umount2` | `vfs_mount_at`/`vfs_umount_at`: `docs/kernel-services/vfs/api.md` |

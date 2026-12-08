@@ -388,6 +388,8 @@ PORTS = [
     ("kernel/timer/rtcdev.cee", "kernel/timer/rtcdev.c", "/dev/rtc0, the real-time clock as Linux's RTC device (vfs.h)", None, False),
     ("kernel/io/signalfd.cee", "kernel/io/signalfd.c", "A signalfd as an I/O object (signalfd.h)", None, False),
     ("kernel/io/timerobj.cee", "kernel/io/timerobj.c", "A timer as a submittable I/O object, a timerfd (timerobj.h)", None, False),
+    ("kernel/tty/ttydev.cee", "kernel/tty/ttydev.c", "/dev/console and /dev/tty (tty.h)", None, False),
+    ("kernel/ipc/shm.cee", "kernel/ipc/shm.c", "The System V shared-memory segment registry (shm.h)", None, True),
     ("kernel-services/network/cksum.cee", "kernel-services/network/cksum.c",
      "The Internet checksum over buffers and mbuf chains (cksum.h)", None, False),
     ("kernel-services/network/inet.cee", "kernel-services/network/inet.c",
