@@ -1190,8 +1190,16 @@ backend's structure so the two can be read side by side.
 - **Entry and exit.** `vmx_run.S` saves the host GPRs, loads the guest's,
   issues `VMLAUNCH` the first time and `VMRESUME` afterwards, and on exit
   saves the guest GPRs and restores the host's. RSP/RIP for both sides
-  are VMCS fields, so there is no host VMCB analogue; what SVM does with
-  `VMSAVE`/`VMLOAD` the VMCS host-state area does declaratively.
+  are VMCS fields, so there is no host VMCB analogue. Of what SVM does
+  with `VMSAVE`/`VMLOAD`, the VMCS has the segment bases and SYSENTER
+  MSRs; STAR, LSTAR, CSTAR, SFMASK and KERNEL_GS_BASE have no field, so
+  the run swaps the guest's into the CPU with interrupts off and reads
+  them back after the exit (until VM4 they were kept and never loaded: a
+  guest's SYSCALL entered the host's entry point).
+- **Controls a guest's own kernel needs off or on.** No
+  descriptor-table or INVLPG exiting (a guest's LGDT/LIDT/LLDT/LTR and
+  INVLPG are its own under EPT, as on SVM); RDTSCP and INVPCID enabled
+  when the CPU has the controls, since CPUID passes those bits through.
 - **Interrupts.** SVM's `CLGI` + `sti` trick has no VMX form. Instead
   pin-based "external-interrupt exiting" is set: a host interrupt causes
   an exit with reason 1, the backend re-enables interrupts so the host
