@@ -1,0 +1,179 @@
+// /dev/rtc0, the real-time clock as Linux's RTC device (shell completeness S5: BusyBox `hwclock`), in CeeSafe.
+//
+// Two of Linux's requests through the character device's ioctl hook, which only the Linux personality calls:
+// RTC_RD_TIME reads the clock (arch_rtc_read_epoch) and RTC_SET_TIME sets it (arch_rtc_write_epoch), both as a
+// struct rtc_time in UTC. Setting needs PRIV_SYS_ADMIN, the privilege that sets the system clock, and is -EACCES
+// without it, as Linux's CAP_SYS_TIME check is. The node exists where there is an RTC (arch_rtc_present), whatever
+// date it holds, so an RTC reading an invalid date can still be set (found in review): QEMU's q35 and virt; not
+// Parallels Desktop's AArch64 machine, whose wall clock comes from the firmware.
+//
+// The struct rtc_time a caller sets comes from user space: its fields are checked in safe code, in the C's order,
+// before any of them reaches the clock. `unsafe` is only the C calls and the ops table's callbacks.
+
+@header("kernel/vfs.h")
+extern "C" {
+    struct vnode;
+    struct file;
+    struct chrdev_ops {
+        read: extern "C" fn(*mut vnode, u64, *mut void, usize) -> i64;
+        write: extern "C" fn(*mut vnode, u64, *void, usize) -> i64;
+        ioctl: extern "C" fn(*mut vnode, *mut file, u32, u64) -> i64;
+    }
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+}
+
+@header("kernel/cred.h", "kernel/uaccess.h", "kernel/timer.h", "arch/timer.h")
+extern "C" {
+    struct credentials;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    @cvalue("PRIV_SYS_ADMIN")
+    const PRIV_SYS_ADMIN: u32 = 2;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn time_days_from_civil(y: i64, m: u32, d: u32) -> i64;
+    fn time_civil_from_days(days: i64, y: *mut i64, m: *mut u32, d: *mut u32);
+    fn arch_rtc_read_epoch(seconds: *mut u64) -> bool;
+    fn arch_rtc_write_epoch(seconds: u64) -> i32;
+    fn arch_rtc_present() -> bool;
+}
+
+@header("kernel/errno.h", "kernel/log.h")
+extern "C" {
+    @cvalue("EACCES")
+    const EACCES: i32 = 13;
+    @cvalue("EFAULT")
+    const EFAULT: i32 = 14;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENOTTY")
+    const ENOTTY: i32 = 25;
+    fn klog(level: u32, format: *CChar, ...);
+    @cvalue("KLOG_INFO")
+    const KLOG_INFO: i32 = 1;
+    @cvalue("KLOG_ERROR")
+    const KLOG_ERROR: i32 = 3;
+}
+
+// Linux's struct rtc_time: nine ints, sec, min, hour, mday, mon, year, wday, yday, isdst (36 bytes, the size both
+// request numbers encode). Kept as an array so its layout is the C's by construction.
+const TM_SEC: usize = 0;
+const TM_MIN: usize = 1;
+const TM_HOUR: usize = 2;
+const TM_MDAY: usize = 3;
+const TM_MON: usize = 4;
+const TM_YEAR: usize = 5;
+const TM_WDAY: usize = 6;
+const TM_YDAY: usize = 7;
+const TM_WORDS: usize = 9;
+const TM_BYTES: usize = 36;
+
+const LX_RTC_RD_TIME: u32 = 0x80247009;
+const LX_RTC_SET_TIME: u32 = 0x4024700a;
+
+fn leap(y: i64) -> bool {
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/// The days in month `m` (1..12) of year `y`.
+fn daysInMonth(y: i64, m: u32) -> u32 {
+    if (m == 2 && leap(y)) { return 29; }
+    return DAYS[(m - 1) as usize];
+}
+
+/// The clock's time as a struct rtc_time, or -EINVAL when it holds no valid date (as Linux's rtc_read_time says).
+/// Safety: the C calls are given pointers to this function's own locals, which outlive them.
+fn rtcGet(tm: borrow mut [i32; 9]) -> i32 {
+    var s: u64 = 0;
+    if (!unsafe { arch_rtc_read_epoch(borrow mut s as *mut u64) }) { return -EINVAL; }
+    let days = truncate<i64>(s / 86400);
+    let rem = truncate<u32>(s % 86400);
+    var y: i64 = 0;
+    var m: u32 = 0;
+    var d: u32 = 0;
+    unsafe { time_civil_from_days(days, borrow mut y as *mut i64, borrow mut m as *mut u32, borrow mut d as *mut u32); }
+    for (i in 0..TM_WORDS) { tm[i] = 0; }
+    tm[TM_SEC] = truncate<i32>(rem % 60);
+    tm[TM_MIN] = truncate<i32>(rem / 60 % 60);
+    tm[TM_HOUR] = truncate<i32>(rem / 3600);
+    tm[TM_MDAY] = truncate<i32>(d);
+    tm[TM_MON] = truncate<i32>(m) - 1;
+    tm[TM_YEAR] = truncate<i32>(y - 1900);
+    tm[TM_WDAY] = truncate<i32>((days + 4) % 7); // 1970-01-01 was a Thursday
+    tm[TM_YDAY] = truncate<i32>(days - unsafe { time_days_from_civil(y, 1, 1) });
+    return 0;
+}
+
+/// Set the clock from a struct rtc_time the caller supplied: -EINVAL for any field out of range, the C's checks in
+/// the C's order, so a month is valid before it indexes the month table.
+/// Safety: the C calls take values only, checked above.
+fn rtcSet(tm: borrow [i32; 9]) -> i32 {
+    let y = (tm[TM_YEAR] as i64) + 1900;
+    if (tm[TM_YEAR] < 70 || tm[TM_MON] < 0 || tm[TM_MON] > 11 || tm[TM_MDAY] < 1 ||
+        truncate<u32>(tm[TM_MDAY]) > daysInMonth(y, truncate<u32>(tm[TM_MON]) + 1) || tm[TM_HOUR] < 0 ||
+        tm[TM_HOUR] > 23 || tm[TM_MIN] < 0 || tm[TM_MIN] > 59 || tm[TM_SEC] < 0 || tm[TM_SEC] > 59) {
+        return -EINVAL;
+    }
+    // Every field is now in range and the year at least 1970, so the day count is not negative and the sum fits.
+    let days = unsafe {
+        time_days_from_civil(y, truncate<u32>(tm[TM_MON]) + 1, truncate<u32>(tm[TM_MDAY]))
+    };
+    let s = truncate<u64>(days) * 86400 + truncate<u64>(tm[TM_HOUR]) * 3600 + truncate<u64>(tm[TM_MIN]) * 60 +
+        truncate<u64>(tm[TM_SEC]);
+    return unsafe { arch_rtc_write_epoch(s) };
+}
+
+/// Safety: the ops table's ioctl hook: `arg` is the caller's user-space address, which copy_to_user and
+/// copy_from_user check.
+@callback
+unsafe fn rtcIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
+    var tm: [i32; 9] = [0; 9];
+    if (req == LX_RTC_RD_TIME) {
+        let rc = rtcGet(mut tm);
+        if (rc != 0) { return rc as i64; }
+        if (copy_to_user(arg, borrow tm as *[i32; 9] as *void, TM_BYTES) != 0) { return -(EFAULT as i64); }
+        return 0;
+    }
+    if (req == LX_RTC_SET_TIME) {
+        if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) { return -(EACCES as i64); }
+        if (copy_from_user(borrow mut tm as *mut [i32; 9] as *mut void, arg, TM_BYTES) != 0) {
+            return -(EFAULT as i64);
+        }
+        return rtcSet(tm) as i64;
+    }
+    return -(ENOTTY as i64);
+}
+
+/// Safety: the ops table's read hook. Linux's RTC device reads update interrupts, which this one has none of: a
+/// read is refused rather than left to wait for one.
+@callback
+unsafe fn rtcRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 => -(EINVAL as i64);
+
+/// Safety: the ops table's write hook, which refuses every write.
+@callback
+unsafe fn rtcWrite(vn: *mut vnode, off: u64, buf: *void, len: usize) -> i64 => -(EINVAL as i64);
+
+static mut RTC_OPS: chrdev_ops = chrdev_ops {
+    read: rtcRead,
+    write: rtcWrite,
+    ioctl: rtcIoctl,
+};
+
+/// rtcdev_init: /dev/rtc0 where boot found a real-time clock (vfs.h).
+/// Safety: boot, thread context; the path and format strings are NUL-terminated literals and RTC_OPS is static.
+@export("rtcdev_init")
+fn init() {
+    unsafe {
+        if (!arch_rtc_present()) { return; } // no RTC: no node, and hwclock says it cannot open one
+        let rc = ramfs_mkchr(
+            "/dev/rtc0\0".ptr as *CChar, 384, borrow RTC_OPS as *chrdev_ops, 0 as *mut void, 0 as *mut *mut vnode,
+        );
+        if (rc != 0) {
+            klog(truncate<u32>(KLOG_ERROR), "rtc: /dev/rtc0: %d\0".ptr as *CChar, rc);
+        } else {
+            klog(truncate<u32>(KLOG_INFO), "rtc: /dev/rtc0 ready (0600)\0".ptr as *CChar);
+        }
+    }
+}

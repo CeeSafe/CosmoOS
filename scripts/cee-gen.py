@@ -384,6 +384,8 @@ PORTS = [
      "font's scale; the self-test console-log-floor (fbcon.h, console.h)", None, False),
     ("kernel/core/cmdline.cee", "kernel/core/cmdline.c", "The kernel command line (cmdline.h)", None, False),
     ("kernel/core/lz4_decode.cee", "kernel/core/lz4_decode.c", "The LZ4 block decoder (lz4.h)", None, False),
+    ("kernel/core/lz4.cee", "kernel/core/lz4.c", "The LZ4 block compressor (lz4.h)", None, False),
+    ("kernel/timer/rtcdev.cee", "kernel/timer/rtcdev.c", "/dev/rtc0, the real-time clock as Linux's RTC device (vfs.h)", None, False),
     ("kernel-services/network/cksum.cee", "kernel-services/network/cksum.c",
      "The Internet checksum over buffers and mbuf chains (cksum.h)", None, False),
     ("kernel-services/network/inet.cee", "kernel-services/network/inet.c",
