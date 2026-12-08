@@ -74,7 +74,40 @@ against 324). The owner accepted the slowdown (2026-12-08).
 
 ## Validation
 
-MATRIX_TABLE
+On the owner's Intel Mac mini (Debian 13 under WSL, CI's toolchain), at
+`01b451a6`, one step per ssh call, in `scripts/matrix.sh`'s order, plus
+`make BUILD=release test-install`, `test-entropy` and `test-net-login` on
+each architecture (`test-net-login` runs `hwclock` against `/dev/rtc0`).
+
+The mini dropped off the network partway through. The nine steps that had
+passed before the drop were kept. After the drop, `out/` was wiped, the
+builds were redone, and every remaining step ran against those new builds.
+The first `test-net-login` runs failed with exit 2, before the SSH stage:
+the mini lacked `ssh-keygen`. After `openssh-client` was installed, both
+architectures passed. Their stage `j.` reports that `date -s`,
+`hwclock -w` and a reboot leave the restarted system reading the RTC's time.
+
+| Step | x86-64 | AArch64 |
+|---|---|---|
+| Builds: debug, release, chaos (`SCHED_CHAOS=1`), harness-break (`HARNESS_BREAK=1`) | PASS | PASS |
+| `make cee-check` | PASS (both) | |
+| `make host-test` | PASS (usertest-sections 34 checks) | PASS (34 checks) |
+| `make fuzz` | PASS (20000 mutations, no failure) | PASS (20000 mutations, no failure) |
+| `make analyze` | clean (13 baselined, 0 unexpected, 0 stale) | clean (13 baselined, 0 unexpected, 0 stale) |
+| `make QEMU_SMP=1 test` | PASS 191.1 s | PASS 218.6 s |
+| `make QEMU_SMP=2 test` | PASS 197.7 s | PASS 229.5 s |
+| `make QEMU_SMP=4 test` | PASS 203.1 s | PASS 251.6 s |
+| `make test-smp2` | PASS 197.3 s | PASS 226.2 s |
+| `make test-chaos` | PASS 198.5 s | PASS 257.7 s |
+| `make test-harness-retry` | PASS 210.9 s | PASS 248.0 s |
+| `make BUILD=release test` | PASS 17.7 s | PASS 23.8 s |
+| `make test-security` | PASS 857.9 s | PASS 1046.8 s |
+| `make BUILD=release test-install` | PASS 224.9 s | PASS 321.9 s |
+| `make BUILD=release test-entropy` | PASS 17.6 s | PASS 24.1 s |
+| `make BUILD=release test-net-login` | PASS 88.1 s | PASS 117.2 s |
+
+The PR is merged on this matrix, as the owner asked ("Test on mini
+instead of pr"). Branch CI runs with the `full-ci` label.
 
 ## Main's CI, and the flake recorded
 
