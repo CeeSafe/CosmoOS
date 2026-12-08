@@ -2,7 +2,8 @@
 // guest platform", §2). vcpu.c's vcpu_emulate_msr, ported as it was: the CeeSafe rule's offset for roadmap 2.0 VM4's
 // new lines in the run loop, and where the local APIC's MSRs go.
 //
-// RDMSR and WRMSR exit. EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
+// RDMSR and WRMSR exit. A vCPU with a local APIC (vlapic.cee) has it answer APIC_BASE, TSC_DEADLINE and the x2APIC
+// MSRs. Otherwise: EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
 // host's and not writable; APIC_BASE says an enabled local APIC at the default address, the bootstrap processor for
 // vCPU 0; MISC_ENABLE, MTRRcap, MTRRdefType and the microcode revision read as 0. The backend owns the segment bases,
 // the SYSCALL MSRs and PAT. Any other MSR is #GP, as on a CPU that does not have it; the first eight are logged.
@@ -27,6 +28,7 @@ extern "C" {
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
     fn arch_hv_host_tsc() -> u64;
+    fn vlapic_msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32;
 }
 
 // arch/hv.h's register numbers.
@@ -43,6 +45,7 @@ const MSR_UCODE_REV: u32 = 0x8B;
 const VECTOR_GP: u8 = 13;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
+const ENODEV: i32 = 19;
 /// How many #GPs a vCPU logs.
 const GP_LOGGED: u32 = 8;
 
@@ -75,7 +78,10 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         value = (arch_hv_vcpu_read_gpr(arch, HV_GPR_RDX) << 32) | (arch_hv_vcpu_read_gpr(arch, HV_GPR_RAX) & 0xFFFFFFFF);
     }
     var rc: i32 = 0;
-    if (index == MSR_EFER) {
+    let apic = vlapic_msr(v, index, write, borrow mut value as *mut u64); // APIC_BASE, TSC_DEADLINE, x2APIC
+    if (apic != -ENODEV) {
+        rc = apic;
+    } else if (index == MSR_EFER) {
         if (write) {
             rc = arch_hv_vcpu_set_guest_efer(arch, value);
         } else {

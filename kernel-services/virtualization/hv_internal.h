@@ -52,6 +52,12 @@ int64_t vuart_write(struct vuart *u, const void *buf, size_t len);
 /* Before an entry: every device whose line is up raises it, so level lines stay delivered. */
 void vmdev_reassert(struct vm *vm);
 
+/* vlapic.cee: a vCPU's local APIC (VM4). */
+int vlapic_create(struct vm *vm, struct vcpu *v);
+void vlapic_destroy(struct vcpu *v);
+int vlapic_mmio(struct vcpu *v, uint64_t gpa, bool write, unsigned size, uint64_t *value);
+bool vlapic_halt(struct vcpu *v);
+int vm_irqchip(struct vm *vm);
 /* vintr.c */
 void vintr_init(struct vcpu *v);
 int vintr_take_lowest(struct vcpu *v);        /* the vector to offer, -1 none (not cleared) */

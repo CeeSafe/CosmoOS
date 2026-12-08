@@ -4156,3 +4156,15 @@ See the [history index](README.md).
     200000 host cases per architecture; mutants gave 2984 and 73131.
     Speed 0.93x of the C.
   - Report: `docs/audit/2026-12-08-cee-abi-native-signal-report.md`.
+- **VM4, second PR: the local APIC in the kernel** (2026-12-08,
+  `vm4-lapic`; roadmap 2.0 VM4):
+  - `vlapic.cee`: a VM whose owner asks (`SYS_vm_irqchip`, before its
+    first vCPU) gives each vCPU a local APIC: the xAPIC page and the
+    x2APIC MSRs, TPR/PPR and IRR/ISR/TMR, the one-shot, periodic and
+    TSC-deadline timer on a host timer, fixed IPIs; the run loop offers
+    the APIC's highest vector above PPR, and HLT waits in the kernel.
+    A VM without one keeps the flat pending set.
+  - CPUID's emulation moves to `cpuid.cee` (with the APIC's bits) and
+    `kernel/core/utsns.c` becomes `utsns.cee`: the CeeSafe rule's offsets.
+  - Self-test `hv-guest-lapic`.
+  - Report: `docs/audit/2026-12-08-vm4-lapic-report.md`.

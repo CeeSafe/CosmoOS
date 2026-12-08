@@ -184,7 +184,8 @@
 #define SYS_vm_ioevent 115 /* (int vm, unsigned kind, uint64_t addr, uint64_t len, int efd) -> 0: a guest write there signals efd (VM0) */
 #define SYS_vm_irqfd  116 /* (int vm, int efd, unsigned vcpu, unsigned vector) -> 0: efd's signal makes vector pending (VM0) */
 #define SYS_eventfd   117 /* (unsigned initval) -> a handle to a new eventfd, read and written (VM0) */
-#define SYS_COUNT     118
+#define SYS_vm_irqchip 118 /* (int vm) -> 0: before any vCPU, x86: each vCPU gets a local APIC in the kernel (VM4) */
+#define SYS_COUNT     119
 #define COSMO_ID_KEEP   0xffffffffu
 #define COSMO_UTIME_NOW (~(uint64_t)0)
 

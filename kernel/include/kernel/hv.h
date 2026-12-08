@@ -15,6 +15,8 @@
 #include <kernel/hvkick.h>
 #include <kernel/object.h>
 #include <kernel/spinlock.h>
+#include <kernel/timer.h>
+#include <kernel/wait.h>
 #include <kernel/types.h>
 #include <uapi/cosmo/syscall.h>
 #include <uapi/cosmo/hv_machine.h>
@@ -83,6 +85,7 @@ struct vm {
     struct vm_evchan *evchan;            /* ioevents and irqfds (evchan.cee), under `lock` */
     unsigned nr_vcpus;
     bool started;                        /* a vCPU has run: the device table is frozen */
+    bool irqchip;                        /* x86: vCPUs get local APICs (SYS_vm_irqchip; vlapic.cee) */
     struct list_node devices;
     struct vm_console {                  /* named for vm.cee, which takes its lock */
         spinlock_t lock;                 /* producer is the run loop, consumer the owner */
@@ -128,6 +131,9 @@ struct vcpu {
     struct hv_kick kick;                 /* the stop handshake; kernel/hvkick.h */
     uint64_t exits, entries;
     unsigned msr_gp;                     /* #GP injected for unmodelled MSRs */
+    void *lapic;                         /* the local APIC (vlapic.cee), under irq_lock; NULL without the irqchip */
+    struct timer lapic_timer;            /* its timer */
+    struct waitqueue halt_wq;            /* a halted vCPU with an APIC waits here */
 };
 
 /* Boot: probe the backend, create /dev/vmm. After vfs_init and the ramfs population. */

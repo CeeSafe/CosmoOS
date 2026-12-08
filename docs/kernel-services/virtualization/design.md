@@ -1591,7 +1591,72 @@ and leave it undecoded (a backlog line, VIRT-12).
 
 `vcpu_emulate_msr` moves from `vcpu.c` to CeeSafe unchanged, the CeeSafe
 rule's offset for the run loop's new lines; the local APIC's MSRs
-(x2APIC, TSC_DEADLINE) join it there.
+(x2APIC, TSC_DEADLINE) join it there (§3). CPUID's emulation follows it
+to `cpuid.cee` with §3's bits.
+
+### 3. The local APIC (`vlapic.cee`)
+
+**Opt-in, per VM.** `SYS_vm_irqchip(vm)` before the first vCPU is made
+gives each vCPU made after it a local APIC in the kernel (KVM's split
+irqchip); `-EBUSY` once a vCPU exists, `-ENOTSUP` off x86. A VM without
+one keeps the flat pending set (`vintr.cee`) and every test and owner
+written for it behaves as before.
+
+**State.** Per vCPU, in a CeeSafe record the vCPU points to (`lapic`),
+under the vCPU's `irq_lock` (an interrupt-safe spin lock, as the pending
+set's): the ID (the vCPU's index), APIC_BASE (enable, x2APIC mode, the
+BSP bit for vCPU 0; the base fixed at 0xFEE00000), TPR, SVR, LDR, DFR,
+ESR, the ICR's high half, the six LVT entries (timer, thermal, PMC,
+LINT0, LINT1, error, reset masked), the timer's initial count, divide
+configuration, start and the TSC deadline, and the IRR, ISR and TMR as
+eight 32-bit words each. The host timer and the halt wait queue are C
+state in `struct vcpu` (`lapic_timer`, `halt_wq`).
+
+**Access.** xAPIC: the page at 0xFEE00000 is claimed in the run loop
+before the VM's devices, for the vCPU that touches it -- decoded MMIO
+(§1), 32-bit accesses to 16-byte-aligned registers; others read 0 and
+are dropped. x2APIC: MSRs 0x800-0x8FF once APIC_BASE.EXTD is set
+(#GP before, as on hardware; the xAPIC page then reads as nothing), the
+ICR one 64-bit MSR, SELF_IPI at 0x83F. TSC_DEADLINE is MSR 0x6E0.
+CPUID 1 reports the APIC (EDX 9), x2APIC (ECX 21) and TSC-deadline
+(ECX 24) for a VM with the irqchip.
+
+**Delivery.** An interrupt -- the owner's `SYS_vcpu_irq`, an MSI, the
+timer, an IPI -- sets its IRR bit (the TMR bit for a level-triggered
+MSI). Before each entry the run loop offers, instead of the pending
+set's lowest vector, the APIC's highest IRR vector whose priority class
+is above PPR (TPR's class or the highest ISR vector's, whichever is
+higher), and only while SVR's software enable is set. The vector the
+guest took moves from IRR to ISR (`vintr_clear`'s place). An EOI write
+clears the highest ISR bit. The offer, the acceptance and the "anything
+pending" question stay `vintr.cee`'s entry points, which ask the APIC
+when the vCPU has one.
+
+**The timer.** One-shot and periodic count down from the initial count
+at the bus clock divided by the divide configuration, the bus clock 1
+GHz (one count a nanosecond, as KVM's); current count is computed from
+the start time, not ticked. TSC-deadline mode arms at the deadline
+(guest TSC is the host's, `arch_clock_hz` its rate); 0 disarms. The
+host timer's callback, in interrupt context, sets the LVT's vector in
+IRR, re-arms a periodic timer, wakes a halted vCPU and nudges a running
+one out of the guest (the MSI's IPI).
+
+**HLT.** A vCPU with an APIC halts in the kernel, as on hardware: HLT
+waits on `halt_wq` until the APIC has a vector to offer, the owner stops
+the vCPU (a `STOPPED` exit), or the process is killed -- not an exit per
+idle period. A guest that halts with nothing that could wake it stays
+until its owner stops it.
+
+**IPIs.** ICR fixed and lowest-priority (taken as fixed) interrupts, by
+physical destination or the self, all and all-but-self shorthands, to
+the VM's vCPUs. INIT, SIPI and NMI are VM1's (more than one vCPU
+booting); here they set ESR's illegal-vector bit and do nothing.
+
+**Not here.** The IOAPIC, the PIT and the PIC are the engine's; an EOI
+of a level-triggered vector (TMR set) will be reported to the owner for
+its IOAPIC (VM4's next PR, with what Linux needs). Logical destination
+mode, APIC base relocation, LINT0/LINT1 delivery and the thermal and
+PMC LVTs are kept as registers and never fire.
 
 ## Testing strategy
 

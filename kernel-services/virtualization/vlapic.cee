@@ -1,0 +1,760 @@
+// vlapic.cee - a guest's local APIC and its timer, in the kernel (docs/kernel-services/virtualization/design.md, "The
+// x86 guest platform", §3; roadmap 2.0 VM4).
+//
+// A VM whose owner asked for it (SYS_vm_irqchip, before its first vCPU) gives each vCPU an APIC: the xAPIC page at
+// 0xFEE00000 and, once APIC_BASE.EXTD is set, the x2APIC MSRs; the timer in one-shot, periodic and TSC-deadline
+// modes; IRR, ISR and TMR with TPR and PPR; fixed IPIs. Interrupts (the owner's, MSIs, the timer's, IPIs) set IRR;
+// vintr.cee's offer, acceptance and "anything pending" ask this file when the vCPU has an APIC, so the run loop offers
+// the highest vector above PPR and the guest's acceptance moves it to ISR. A vCPU with an APIC halts in the kernel
+// (vlapic_halt) until it has something to take.
+//
+// The state is a CeeSafe record the vCPU points to (`lapic`), under the vCPU's irq_lock (interrupt-safe: the timer's
+// callback runs in interrupt context). The host timer and the halt queue are C state in struct vcpu. A vCPU's lock is
+// never held while another's is taken: an IPI is decided under the sender's lock and delivered after it.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/kmalloc.h",
+    "kernel/object.h", "kernel/process.h", "kernel/syscall.h", "kernel/timer.h", "kernel/wait.h", "arch/hv.h",
+    "arch/timer.h", "hv_internal.h",
+)
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct timer {
+        expires_ns: u64;
+    }
+    struct waitqueue;
+    struct hv_kick {
+        stop: u32;
+        in_guest: u32;
+    }
+    @cvalue("HV_VCPUS_MAX")
+    const VCPUS_MAX: usize = 4;
+    struct vcpu {
+        obj: kobject;
+        vm: *mut vm;
+        index: u32;
+        irq_lock: spinlock_t;
+        kick: hv_kick;
+        lapic: *mut void;
+        lapic_timer: timer;
+        halt_wq: waitqueue;
+    }
+    struct vm {
+        obj: kobject;
+        lock: mutex;
+        vcpus: [*mut vcpu; VCPUS_MAX];
+        nr_vcpus: u32;
+        irqchip: bool;
+    }
+    struct hv_caps {
+        present: bool;
+        name: *CChar;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    @cvalue("HANDLE_RIGHT_VM_IRQ")
+    const HANDLE_RIGHT_VM_IRQ: u32 = 262144;
+    @cvalue("HV_IN_GUEST")
+    const HV_IN_GUEST: u32 = 0x80000000;
+    @cvalue("IPI_RESCHEDULE")
+    const IPI_RESCHEDULE: u32 = 0;
+    fn kzalloc(size: usize) -> *mut void;
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn timer_cancel(t: *mut timer) -> bool;
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+    fn clock_now_ns() -> u64;
+    fn arch_clock_hz() -> u64;
+    fn arch_hv_host_tsc() -> u64;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until_killable_timeout(
+        wq: *mut waitqueue,
+        cond: extern "C" fn(*mut void) -> bool,
+        arg: *mut void,
+        ns: u64,
+    ) -> i32;
+    fn process_current() -> *mut process;
+    fn process_kill_pending() -> bool;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn kobject_tryget(obj: *mut kobject) -> bool;
+    fn ipi_send(cpu: u32, kind: u32);
+}
+
+const EBADF: i32 = 9;
+const EPERM: i32 = 1;
+const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
+const ENOMEM: i32 = 12;
+const ENOTSUP: i32 = 95;
+
+/// The xAPIC page, and APIC_BASE's bits.
+const APIC_PAGE: u64 = 0xFEE00000;
+const BASE_BSP: u64 = 1 << 8;
+const BASE_EXTD: u64 = 1 << 10;
+const BASE_EN: u64 = 1 << 11;
+/// The version register: version 0x14, six LVT entries (the highest index, 5, in bits 23:16).
+const VERSION: u32 = 0x00050014;
+const SVR_ENABLE: u32 = 1 << 8;
+const LVT_MASKED: u32 = 1 << 16;
+const TIMER_PERIODIC: u32 = 1;
+const TIMER_TSC_DEADLINE: u32 = 2;
+/// ESR: send illegal vector (an IPI this APIC does not send).
+const ESR_SEND_ILLEGAL: u32 = 1 << 5;
+const MSR_TSC_DEADLINE: u32 = 0x6E0;
+const MSR_X2APIC_FIRST: u32 = 0x800;
+const MSR_X2APIC_LAST: u32 = 0x8FF;
+/// A halted vCPU looks again this often for a stop, which does not wake its queue.
+const HALT_SLICE_NS: u64 = 10000000;
+
+// The LVT entries' order in `lvt`, by register: 0x320 timer, 0x330 thermal, 0x340 PMC, 0x350 LINT0, 0x360 LINT1,
+// 0x370 error.
+const LVT_TIMER: usize = 0;
+const LVT_COUNT: usize = 6;
+
+/// One vCPU's APIC (design.md, VM4 §3), under the vCPU's irq_lock.
+struct Lapic {
+    id: u32;
+    base: u64;
+    tpr: u32;
+    svr: u32;
+    ldr: u32;
+    dfr: u32;
+    esr: u32;
+    icrLow: u32;
+    icrHigh: u32;
+    lvt: [u32; LVT_COUNT];
+    initial: u32;
+    divide: u32;
+    /// When the count started (one-shot, periodic), and when the armed timer is due; `armed` false: not armed.
+    startNs: u64;
+    dueNs: u64;
+    armed: bool;
+    tscDeadline: u64;
+    irr: [u32; 8];
+    isr: [u32; 8];
+    tmr: [u32; 8];
+}
+
+/// Who an IPI goes to, decided under the sender's lock and delivered after it.
+struct Ipi {
+    vector: u32;
+    shorthand: u32;
+    dest: u32;
+    logical: bool;
+    send: bool;
+}
+
+// --- the bit sets ---
+
+fn testBit(bits: borrow [u32; 8], v: u32) -> bool => (bits[(v / 32) as usize] & (1u32 << (v % 32))) != 0;
+
+fn setBit(bits: borrow mut [u32; 8], v: u32) {
+    bits[(v / 32) as usize] |= 1u32 << (v % 32);
+}
+
+fn clearBit(bits: borrow mut [u32; 8], v: u32) {
+    bits[(v / 32) as usize] &= (1u32 << (v % 32)) ^ 0xFFFFFFFF;
+}
+
+/// The highest vector set, or -1.
+fn highest(bits: borrow [u32; 8]) -> i32 {
+    var w: usize = 8;
+    while (w > 0) {
+        w -= 1;
+        let b = bits[w];
+        if (b != 0) {
+            return truncate<i32>(w * 32 + 31 - b.leadingZeros() as usize);
+        }
+    }
+    return -1;
+}
+
+// --- priorities and delivery, under the lock ---
+
+/// PPR: TPR, or the highest in-service vector's class when that is higher (SDM 11.8.3.1).
+fn ppr(l: borrow Lapic) -> u32 {
+    let isrv = highest(l.isr);
+    let isrClass: u32 = if (isrv < 0) 0 else truncate<u32>(isrv) & 0xF0;
+    return if ((l.tpr & 0xF0) >= isrClass) l.tpr & 0xFF else isrClass;
+}
+
+fn enabled(l: borrow Lapic) -> bool => (l.base & BASE_EN) != 0 && (l.svr & SVR_ENABLE) != 0;
+
+/// The vector to offer: the highest requested whose class is above PPR's, or -1.
+fn deliverable(l: borrow Lapic) -> i32 {
+    if (!enabled(l)) {
+        return -1;
+    }
+    let v = highest(l.irr);
+    if (v < 0 || (truncate<u32>(v) >> 4) <= (ppr(l) >> 4)) {
+        return -1;
+    }
+    return v;
+}
+
+fn x2(l: borrow Lapic) -> bool => (l.base & BASE_EXTD) != 0;
+
+/// The x2APIC logical ID: the cluster (ID bits 19:4) in bits 31:16, one bit for the ID's low four.
+fn x2Ldr(id: u32) -> u32 => ((id >> 4) << 16) | (1u32 << (id & 0xF));
+
+/// The timer's divisor: the divide configuration's bits 3, 1 and 0 (SDM 11.5.4).
+fn divisor(divide: u32) -> u64 {
+    let idx = ((divide >> 1) & 4) | (divide & 3);
+    return if (idx == 7) 1 else 2u64 << idx as u64;
+}
+
+fn timerMode(l: borrow Lapic) -> u32 => (l.lvt[LVT_TIMER] >> 17) & 3;
+
+/// The current count: what the initial count has come down to at one count a nanosecond over the divisor.
+fn currentCount(l: borrow Lapic, now: u64) -> u32 {
+    if (!l.armed || timerMode(l) == TIMER_TSC_DEADLINE || l.initial == 0) {
+        return 0;
+    }
+    let elapsed = if (now > l.startNs) (now - l.startNs) / divisor(l.divide) else 0;
+    return if (elapsed >= l.initial as u64) 0 else l.initial - truncate<u32>(elapsed);
+}
+
+/// Nanoseconds to a TSC deadline (at least 1), from the host's TSC and its rate (the guest's TSC is the host's).
+fn tscToNs(deadline: u64, now: u64, hz: u64) -> u64 {
+    if (deadline <= now || hz == 0) {
+        return 1;
+    }
+    let delta = deadline - now;
+    let ns = (delta / hz) * 1000000000 + (delta % hz) * 1000000000 / hz;
+    return if (ns == 0) 1 else ns;
+}
+
+// --- the record, the lock and the vCPU ---
+
+/// Safety: `v` is a live vCPU with an APIC.
+unsafe fn apic(v: *mut vcpu) -> *mut Lapic => Ptr.toBorrow(v).lapic as *mut Lapic;
+
+/// Safety: `v` is a live vCPU.
+unsafe fn lockOf(v: *mut vcpu) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(v).irq_lock as *mut spinlock_t;
+
+/// Safety: `v` is a live vCPU.
+unsafe fn timerOf(v: *mut vcpu) -> *mut timer => borrow mut Ptr.toBorrowMut(v).lapic_timer as *mut timer;
+
+/// Safety: `v` is a live vCPU.
+unsafe fn haltQueue(v: *mut vcpu) -> *mut waitqueue => borrow mut Ptr.toBorrowMut(v).halt_wq as *mut waitqueue;
+
+/// Out of the guest if it is in one (the stop handshake's IPI, without the stop), and awake if halted: the next entry
+/// offers what is now requested.
+/// Safety: `v` is a live vCPU.
+unsafe fn kick(v: *mut vcpu) {
+    let word = borrow mut Ptr.toBorrowMut(v).kick.in_guest as *mut u32;
+    let g = Ptr.toBorrow(word as *AtomicU32).load(); // sequentially consistent, as vcpu_stop reads it (hvkick.h)
+    if ((g & HV_IN_GUEST) != 0) {
+        ipi_send(g & (HV_IN_GUEST ^ 0xFFFFFFFF), IPI_RESCHEDULE);
+    }
+    waitqueue_wake_all(haltQueue(v));
+}
+
+/// Arm the host timer `ns` from now (the lock held).
+/// Safety: `v` is a live vCPU with an APIC, its lock held.
+unsafe fn arm(v: *mut vcpu, l: borrow mut Lapic, now: u64, ns: u64) {
+    l.armed = true;
+    l.dueNs = now + ns;
+    timer_start(timerOf(v), ns);
+}
+
+/// Disarm (the lock held). A callback already running finds `armed` false and does nothing.
+/// Safety: as arm.
+unsafe fn disarm(v: *mut vcpu, l: borrow mut Lapic) {
+    l.armed = false;
+    let _ = timer_cancel(timerOf(v));
+}
+
+/// The timer's expiry, in interrupt context: its vector requested unless masked, a periodic timer re-armed.
+/// Safety: `arg` is the vCPU the timer was set up for; vlapic_destroy cancels it synchronously before the vCPU goes.
+@callback
+unsafe fn expire(t: *mut timer, arg: *mut void) {
+    let v = arg as *mut vcpu;
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    var fired = false;
+    if (l.armed) {
+        let now = clock_now_ns();
+        if (now < l.dueNs) {
+            timer_start(t, l.dueNs - now); // early: the rest of the wait
+        } else {
+            let entry = l.lvt[LVT_TIMER];
+            if ((entry & LVT_MASKED) == 0) {
+                setBit(mut l.irr, entry & 0xFF);
+                clearBit(mut l.tmr, entry & 0xFF);
+                fired = true;
+            }
+            let mode = timerMode(l);
+            if (mode == TIMER_PERIODIC && l.initial != 0) {
+                let period = l.initial as u64 * divisor(l.divide);
+                l.startNs = l.dueNs;
+                l.dueNs += period;
+                timer_start(t, if (l.dueNs > now) l.dueNs - now else 1);
+            } else {
+                l.armed = false;
+                if (mode == TIMER_TSC_DEADLINE) {
+                    l.tscDeadline = 0;
+                }
+            }
+        }
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    if (fired) {
+        kick(v);
+    }
+}
+
+// --- interrupts in ---
+
+/// Request `vector` at `v` (level-triggered: its TMR bit), and wake or nudge the vCPU.
+/// Safety: `v` is a live vCPU with an APIC; its lock not held.
+@export("vlapic_set_irr")
+unsafe fn setIrr(v: *mut vcpu, vector: u32, level: bool) {
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    setBit(mut l.irr, vector & 0xFF);
+    if (level) {
+        setBit(mut l.tmr, vector & 0xFF);
+    } else {
+        clearBit(mut l.tmr, vector & 0xFF);
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    kick(v);
+}
+
+/// The vector to offer at the next entry, or -1 (vintr.cee's offer for a vCPU with an APIC).
+/// Safety: `v` is a live vCPU with an APIC.
+@export("vlapic_offer")
+unsafe fn offer(v: *mut vcpu) -> i32 {
+    let s = spin_lock_irqsave(lockOf(v));
+    let r = deliverable(Ptr.toBorrow(apic(v) as *Lapic));
+    spin_unlock_irqrestore(lockOf(v), s);
+    return r;
+}
+
+/// The guest took `vector`: from IRR to ISR.
+/// Safety: as offer.
+@export("vlapic_accept")
+unsafe fn accept(v: *mut vcpu, vector: i32) {
+    if (vector < 0 || vector > 255) {
+        return;
+    }
+    let u = truncate<u32>(vector);
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    clearBit(mut l.irr, u);
+    setBit(mut l.isr, u);
+    spin_unlock_irqrestore(lockOf(v), s);
+}
+
+// --- registers ---
+
+/// The IPI an ICR write asks for, if it is one this APIC sends; ESR's send-illegal bit otherwise.
+fn icrIpi(l: borrow mut Lapic, low: u32, dest: u32) -> Ipi {
+    let mode = (low >> 8) & 7;
+    let vector = low & 0xFF;
+    if ((mode != 0 && mode != 1) || vector < 16) {
+        l.esr |= ESR_SEND_ILLEGAL; // NMI, INIT, SIPI: VM1's
+        return Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    }
+    return Ipi { vector: vector, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0, send: true };
+}
+
+/// No register at that offset (readReg's answer).
+const NO_REG: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// One register read, by its xAPIC offset; NO_REG for none there.
+fn readReg(l: borrow Lapic, off: u32, now: u64) -> u64 {
+    let ext = x2(l);
+    if (off >= 0x100 && off < 0x280) {
+        let i = ((off - 0x100) >> 4) as usize;
+        return (if (i < 8) l.isr[i] else if (i < 16) l.tmr[i - 8] else l.irr[i - 16]) as u64;
+    }
+    if (off >= 0x320 && off <= 0x370) {
+        return l.lvt[((off - 0x320) >> 4) as usize] as u64;
+    }
+    let known = off == 0x20 || off == 0x30 || off == 0x80 || off == 0xA0 || off == 0xD0 || (off == 0xE0 && !ext) ||
+        off == 0xF0 || off == 0x280 || off == 0x300 || (off == 0x310 && !ext) || off == 0x380 || off == 0x390 ||
+        off == 0x3E0;
+    if (!known) {
+        return NO_REG;
+    }
+    let r: u32 = if (off == 0x20) (if (ext) l.id else l.id << 24)
+        else if (off == 0x30) VERSION
+        else if (off == 0x80) l.tpr
+        else if (off == 0xA0) ppr(l)
+        else if (off == 0xD0) (if (ext) x2Ldr(l.id) else l.ldr)
+        else if (off == 0xE0 && !ext) l.dfr
+        else if (off == 0xF0) l.svr
+        else if (off == 0x280) l.esr
+        else if (off == 0x300) l.icrLow
+        else if (off == 0x310 && !ext) l.icrHigh
+        else if (off == 0x380) l.initial
+        else if (off == 0x390) currentCount(l, now)
+        else l.divide;
+    return r as u64;
+}
+
+/// One register write, by its xAPIC offset (the lock held). False for none there, or one that is read-only. An ICR
+/// write's IPI goes into `ipi`, for the caller to send once the lock is dropped.
+/// Safety: `v` is a live vCPU with an APIC, its lock held.
+unsafe fn writeReg(v: *mut vcpu, l: borrow mut Lapic, off: u32, value: u32, icrDest: u32, now: u64, ipi: borrow mut Ipi) -> bool {
+    let ext = x2(l);
+    if (off == 0x80) {
+        l.tpr = value & 0xFF;
+    } else if (off == 0xB0) {
+        let top = highest(l.isr);
+        if (top >= 0) {
+            clearBit(mut l.isr, truncate<u32>(top)); // a level vector's EOI to the owner's IOAPIC: VM4's next PR
+        }
+    } else if (off == 0xD0 && !ext) {
+        l.ldr = value & 0xFF000000;
+    } else if (off == 0xE0 && !ext) {
+        l.dfr = value | 0x0FFFFFFF;
+    } else if (off == 0xF0) {
+        l.svr = value & 0x13FF;
+        if ((l.svr & SVR_ENABLE) == 0) {
+            var i: usize = 0;
+            while (i < LVT_COUNT) {
+                l.lvt[i] |= LVT_MASKED; // software disable masks every LVT entry
+                i += 1;
+            }
+        }
+    } else if (off == 0x280) {
+        l.esr = 0;
+    } else if (off == 0x300) {
+        l.icrLow = value & 0x000CDFFF; // delivery status (bit 12) always idle
+        ipi = icrIpi(l, value, icrDest);
+    } else if (off == 0x310 && !ext) {
+        l.icrHigh = value & 0xFF000000;
+    } else if (off >= 0x320 && off <= 0x370) {
+        let i = ((off - 0x320) >> 4) as usize;
+        var keep: u32 = if (i == LVT_TIMER) 0x000710FF else 0x000117FF;
+        if (i == 3 || i == 4) {
+            keep = 0x0001F7FF; // LINT0, LINT1: polarity, remote IRR, trigger
+        }
+        var entry = value & keep;
+        if ((l.svr & SVR_ENABLE) == 0) {
+            entry |= LVT_MASKED;
+        }
+        let oldMode = timerMode(l);
+        l.lvt[i] = entry;
+        if (i == LVT_TIMER && timerMode(l) != oldMode) {
+            disarm(v, l); // a mode change stops the timer
+            l.initial = 0;
+            l.tscDeadline = 0;
+        }
+    } else if (off == 0x380) {
+        if (timerMode(l) != TIMER_TSC_DEADLINE) {
+            l.initial = value;
+            l.startNs = now;
+            if (value == 0) {
+                disarm(v, l);
+            } else {
+                arm(v, l, now, value as u64 * divisor(l.divide));
+            }
+        }
+    } else if (off == 0x3E0) {
+        l.divide = value & 0xB;
+    } else if (off == 0x3F0 && ext) {
+        ipi = Ipi { vector: value & 0xFF, shorthand: 1, dest: 0, logical: false, send: (value & 0xFF) >= 16 };
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/// Whether the APIC with ID `id` and logical ID `ldr` (DFR `dfr`) is an IPI's destination.
+fn targets(ipi: borrow Ipi, isSelf: bool, ext: bool, id: u32, ldr: u32, dfr: u32) -> bool {
+    if (ipi.shorthand == 1) {
+        return isSelf;
+    }
+    if (ipi.shorthand == 2) {
+        return true;
+    }
+    if (ipi.shorthand == 3) {
+        return !isSelf;
+    }
+    if (!ipi.logical) {
+        return if (ext) ipi.dest == 0xFFFFFFFF || ipi.dest == id else ipi.dest == 0xFF || ipi.dest == id;
+    }
+    if (ext) {
+        return (ipi.dest >> 16) == (ldr >> 16) && (ipi.dest & ldr & 0xFFFF) != 0; // cluster
+    }
+    if ((dfr >> 28) == 0xF) {
+        return ((ipi.dest & 0xFF) & (ldr >> 24)) != 0; // flat
+    }
+    return (ipi.dest >> 4) == (ldr >> 28) && ((ipi.dest & 0xF) & ((ldr >> 24) & 0xF)) != 0; // cluster
+}
+
+/// Send an IPI from `from` to the VM's vCPUs it targets (no vCPU's lock held). Each target is held while it is used.
+/// Safety: `from` is a live vCPU with an APIC.
+unsafe fn sendIpi(from: *mut vcpu, ipi: borrow Ipi) {
+    if (!ipi.send) {
+        return;
+    }
+    let vm = Ptr.toBorrow(from).vm;
+    var held: [*mut vcpu; VCPUS_MAX] = [0 as *mut vcpu; VCPUS_MAX];
+    let w = Ptr.toBorrowMut(vm);
+    mutex_lock(borrow mut w.lock as *mut mutex);
+    var i: usize = 0;
+    while (i < VCPUS_MAX) {
+        let c = w.vcpus[i];
+        if (!c.isNull() && !Ptr.toBorrow(c).lapic.isNull() && kobject_tryget(c as *mut kobject)) {
+            held[i] = c;
+        }
+        i += 1;
+    }
+    mutex_unlock(borrow mut w.lock as *mut mutex);
+    i = 0;
+    while (i < VCPUS_MAX) {
+        let c = held[i];
+        if (!c.isNull()) {
+            let s = spin_lock_irqsave(lockOf(c));
+            let l = Ptr.toBorrowMut(apic(c));
+            let hit = targets(ipi, c == from, x2(l), l.id, if (x2(l)) x2Ldr(l.id) else l.ldr, l.dfr);
+            spin_unlock_irqrestore(lockOf(c), s);
+            if (hit) {
+                setIrr(c, ipi.vector, false);
+            }
+            kobject_put(c as *mut kobject);
+        }
+        i += 1;
+    }
+}
+
+/// An access to the xAPIC page: 0 handled (a read's value in `*value`), -ENODEV for the owner (no APIC, not this page,
+/// or the APIC disabled or in x2APIC mode). A register is a 32-bit access at a 16-byte boundary; anything else reads 0
+/// and is dropped.
+/// Safety: `v` is the running vCPU, under its run lock; `value` points to a u64.
+@export("vlapic_mmio")
+unsafe fn mmio(v: *mut vcpu, gpa: u64, write: bool, size: u32, value: *mut u64) -> i32 {
+    if (Ptr.toBorrow(v).lapic.isNull() || (gpa & 0xFFFFFFFFFFFFF000) != APIC_PAGE) {
+        return -ENODEV;
+    }
+    let off = truncate<u32>(gpa & 0xFFF);
+    let now = clock_now_ns();
+    var ipi = Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    if ((l.base & BASE_EN) == 0 || x2(l)) {
+        spin_unlock_irqrestore(lockOf(v), s);
+        return -ENODEV;
+    }
+    let aligned = size == 4 && (off & 0xF) == 0;
+    if (write) {
+        if (aligned) {
+            let _ = writeReg(v, l, off, truncate<u32>(value.read()), l.icrHigh >> 24, now, mut ipi);
+        }
+    } else {
+        let r = if (aligned) readReg(l, off, now) else 0;
+        value.write(if (r == NO_REG) 0 else r);
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    sendIpi(v, ipi);
+    return 0;
+}
+
+/// An MSR the APIC owns: APIC_BASE, TSC_DEADLINE and, in x2APIC mode, 0x800-0x8FF. 0 handled (a read's value in
+/// `*value`), -ENODEV for an MSR that is not the APIC's (or no APIC), -EINVAL for #GP.
+/// Safety: `v` is the running vCPU, under its run lock; `value` points to a u64.
+@export("vlapic_msr")
+unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        return -ENODEV;
+    }
+    let isApic = index == 0x1B || index == MSR_TSC_DEADLINE || (index >= MSR_X2APIC_FIRST && index <= MSR_X2APIC_LAST);
+    if (!isApic) {
+        return -ENODEV;
+    }
+    let now = clock_now_ns();
+    var ipi = Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    var rc: i32 = 0;
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    let w = if (write) value.read() else 0;
+    if (index == 0x1B) {
+        if (!write) {
+            value.write(l.base);
+        } else {
+            let next = (w & (BASE_EN | BASE_EXTD)) | (l.base & (0xFFFFF000 | BASE_BSP));
+            let illegal = (next & BASE_EXTD) != 0 && (next & BASE_EN) == 0 ||
+                x2(l) && (next & BASE_EN) != 0 && (next & BASE_EXTD) == 0;
+            if (illegal) {
+                rc = -22; // x2APIC to xAPIC goes through disabled (SDM 11.12.5)
+            } else {
+                l.base = next;
+            }
+        }
+    } else if (index == MSR_TSC_DEADLINE) {
+        if (!write) {
+            value.write(l.tscDeadline);
+        } else if (timerMode(l) == TIMER_TSC_DEADLINE) {
+            l.tscDeadline = w;
+            if (w == 0) {
+                disarm(v, l);
+            } else {
+                arm(v, l, now, tscToNs(w, arch_hv_host_tsc(), arch_clock_hz()));
+            }
+        }
+    } else if (!x2(l)) {
+        rc = -22;
+    } else {
+        let off = (index - MSR_X2APIC_FIRST) << 4;
+        if (write) {
+            if (off == 0x300) {
+                l.icrLow = truncate<u32>(w) & 0x000CDFFF;
+                ipi = icrIpi(l, truncate<u32>(w), truncate<u32>(w >> 32));
+            } else if (off == 0x20 || off == 0x30 || off == 0xA0 || off == 0xD0 || off == 0x390 ||
+                       (off >= 0x100 && off < 0x280)) {
+                rc = -22; // read-only
+            } else if (!writeReg(v, l, off, truncate<u32>(w), 0, now, mut ipi)) {
+                rc = -22;
+            }
+        } else if (off == 0xB0 || off == 0x3F0) {
+            rc = -22; // write-only
+        } else if (off == 0x300) {
+            value.write(l.icrLow as u64);
+        } else {
+            let r = readReg(l, off, now);
+            if (r == NO_REG) {
+                rc = -22;
+            } else {
+                value.write(r);
+            }
+        }
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    sendIpi(v, ipi);
+    return rc;
+}
+
+// --- halting ---
+
+/// What wakes a halted vCPU: something to offer, or its owner's stop.
+/// Safety: `arg` is a live vCPU with an APIC.
+@callback
+unsafe fn wakes(arg: *mut void) -> bool {
+    let v = arg as *mut vcpu;
+    if (offer(v) >= 0) {
+        return true;
+    }
+    let stop = borrow mut Ptr.toBorrowMut(v).kick.stop as *mut u32;
+    return Ptr.toBorrow(stop as *AtomicU32).load() != 0;
+}
+
+/// HLT on a vCPU with an APIC: wait in the kernel until it has a vector to offer (true: run again), or until its owner
+/// stops it or the process is killed (false: the run loop takes those). Without an APIC, false at once.
+/// Safety: `v` is the running vCPU, under its run lock.
+@export("vlapic_halt")
+unsafe fn halt(v: *mut vcpu) -> bool {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        return false;
+    }
+    while (true) {
+        if (offer(v) >= 0) {
+            return true;
+        }
+        if (wakes(v as *mut void) || process_kill_pending()) {
+            return false;
+        }
+        if (wait_floor_until_killable_timeout(haltQueue(v), wakes, v as *mut void, HALT_SLICE_NS) < 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// --- lifetime ---
+
+/// The power-on state (SDM 11.4.7.1): enabled at the default base, BSP for vCPU 0; software-disabled, every LVT masked.
+fn reset(l: borrow mut Lapic, index: u32) {
+    l.id = index;
+    l.base = APIC_PAGE | BASE_EN | (if (index == 0) BASE_BSP else 0u64);
+    l.svr = 0xFF;
+    l.dfr = 0xFFFFFFFF;
+    var i: usize = 0;
+    while (i < LVT_COUNT) {
+        l.lvt[i] = LVT_MASKED;
+        i += 1;
+    }
+}
+
+/// A vCPU's APIC, for a VM with the irqchip; 0 (and no APIC) for one without. The halt queue and the timer are set up
+/// either way, so the run loop's paths need not ask.
+/// Safety: `v` is a vCPU being made, not yet visible to anyone else; `vm` its VM.
+@export("vlapic_create")
+unsafe fn create(vm: *mut vm, v: *mut vcpu) -> i32 {
+    let p = Ptr.toBorrowMut(v);
+    waitqueue_init(haltQueue(v), "vcpu-halt\0".ptr as *CChar);
+    timer_setup(timerOf(v), expire, v as *mut void);
+    p.lapic = 0 as *mut void;
+    if (!Ptr.toBorrow(vm).irqchip) {
+        return 0;
+    }
+    let l = kzalloc(layoutOf<Lapic>().size) as *mut Lapic;
+    if (l.isNull()) {
+        return -ENOMEM;
+    }
+    reset(Ptr.toBorrowMut(l), p.index);
+    p.lapic = l as *mut void;
+    return 0;
+}
+
+/// The APIC gone with its vCPU: the timer cancelled synchronously first, so no callback touches either afterwards.
+/// Safety: `v` is being released; nothing runs it.
+@export("vlapic_destroy")
+unsafe fn destroy(v: *mut vcpu) {
+    let _ = timer_cancel_sync(timerOf(v));
+    let p = Ptr.toBorrowMut(v);
+    if (!p.lapic.isNull()) {
+        kfree(p.lapic);
+        p.lapic = 0 as *mut void;
+    }
+}
+
+/// The VM's vCPUs get APICs: 0, -EBUSY once a vCPU exists, -ENOTSUP without an x86 backend.
+/// Safety: `vm` is a live VM (held).
+@export("vm_irqchip")
+unsafe fn vmIrqchip(vm: *mut vm) -> i32 {
+    let caps = Ptr.toBorrow(hvCaps());
+    if (!caps.present || Ptr.toBorrow(caps.name as *u8) == 'e') {
+        return -ENOTSUP; // no backend, or AArch64's EL2, whose guests have the GIC
+    }
+    let w = Ptr.toBorrowMut(vm);
+    mutex_lock(borrow mut w.lock as *mut mutex);
+    let rc = if (w.nr_vcpus != 0) -EBUSY else 0;
+    if (rc == 0) {
+        w.irqchip = true;
+    }
+    mutex_unlock(borrow mut w.lock as *mut mutex);
+    return rc;
+}
+
+/// SYS_vm_irqchip(vm) -> 0.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_irqchip")
+unsafe fn sysVmIrqchip(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    var noRights = false;
+    let obj = handle_lookup_rights(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]),
+        HANDLE_RIGHT_VM_IRQ, borrow mut noRights as *mut bool,
+    );
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = vm_from_kobject(obj);
+    let rc = if (vm.isNull()) -EBADF else vmIrqchip(vm);
+    kobject_put(obj);
+    return rc as i64;
+}

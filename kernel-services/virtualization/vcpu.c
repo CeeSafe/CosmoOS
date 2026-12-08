@@ -39,7 +39,9 @@ int vcpu_create(struct vm *vm, unsigned index, struct vcpu **out)
     mutex_init(&v->run_lock, "vcpu");
     vintr_init(v);
     v->index = index;
-    int rc = arch_hv_vcpu_create(vm->arch, index, &v->arch);
+    int rc = vlapic_create(vm, v);   /* the local APIC, for a VM with the irqchip (vlapic.cee) */
+    if (rc == 0 && (rc = arch_hv_vcpu_create(vm->arch, index, &v->arch)) != 0)
+        vlapic_destroy(v);
     if (rc) {
         kobject_discard(&v->obj);   /* never published */
         kfree(v);
@@ -75,6 +77,7 @@ static void vcpu_release(struct kobject *obj)
     vm->nr_vcpus--;
     mutex_unlock(&vm->lock);
     vm_evchan_vcpu_gone(vm, v);   /* no irqfd's callback touches it after this */
+    vlapic_destroy(v);            /* nor the APIC timer's */
     arch_hv_vcpu_destroy(v->arch);
     kfree(v);
     kobject_put(&vm->obj);
@@ -103,84 +106,7 @@ int vcpu_set_regs(struct vcpu *v, const struct cosmo_vcpu_regs *in)
     return rc;
 }
 
-/* --- CPUID --- */
-
-void vcpu_emulate_cpuid(struct vcpu *v)
-{
-    uint32_t leaf = (uint32_t)arch_hv_vcpu_read_gpr(v->arch, HV_GPR_RAX);
-    uint32_t sub = (uint32_t)arch_hv_vcpu_read_gpr(v->arch, HV_GPR_RCX);
-    struct { uint32_t eax, ebx, ecx, edx; } r = { 0, 0, 0, 0 };
-    if (leaf >= 0x40000000u && leaf <= 0x400000FFu) {
-        if (leaf == 0x40000000u) {
-            r.eax = 0x40000000u;
-            memcpy(&r.ebx, "Cosm", 4);
-            memcpy(&r.ecx, "oOSC", 4);
-            memcpy(&r.edx, "osmo", 4);
-        }
-    } else if (leaf == 6 || leaf == 0xB || (leaf == 0xD && sub > 1)) {
-        /* thermal/power, extended topology, per-component XSAVE sub-leaves: none */
-    } else if (leaf == 0x8000000Au) {
-        /* SVM features: the guest is not a hypervisor */
-    } else if (leaf == 0xD) {
-        /* Extended state: exactly the components the host holds for the
-         * guest (arch_hv_host_xstate), the area size for all of them, and
-         * of the sub-leaf 1 instruction forms only XSAVEOPT (XSAVEC,
-         * XGETBV with ECX=1, XSAVES need state the backend does not keep). */
-        uint64_t xs = arch_hv_host_xstate();
-        if (xs != 0) {
-            arch_hv_host_cpuid(0xD, sub, &r.eax, &r.ebx, &r.ecx, &r.edx);
-            if (sub == 0) {
-                r.eax = (uint32_t)xs;
-                r.edx = (uint32_t)(xs >> 32);
-                r.ecx = r.ebx;            /* max size == size for everything we enable */
-            } else {
-                r.eax &= 1u;              /* XSAVEOPT only */
-                r.ebx = r.ecx = r.edx = 0;
-            }
-        }
-    } else {
-        arch_hv_host_cpuid(leaf, sub, &r.eax, &r.ebx, &r.ecx, &r.edx);
-        if (leaf == 1) {
-            r.ecx &= ~((1u << 3) | (1u << 5) | (1u << 6));    /* MONITOR, VMX, SMX */
-            r.ecx |= 1u << 31;                                /* hypervisor present */
-            r.ebx = (r.ebx & 0x00FFFFFFu) | ((uint32_t)v->index << 24);   /* initial APIC id */
-            /* OSXSAVE reflects the guest's own CR4, and XSAVE is offered
-             * only when the host keeps extended state for guests. */
-            r.ecx &= ~(1u << 27);
-            if (arch_hv_host_xstate() == 0)
-                r.ecx &= ~(1u << 26);
-            else if (arch_hv_vcpu_xstate_enabled(v->arch))
-                r.ecx |= 1u << 27;
-            if (!(arch_hv_host_xstate() & (1ull << 2)))
-                r.ecx &= ~(1u << 28);                             /* AVX needs the AVX state component */
-        } else if (leaf == 7 && sub == 0) {
-            /* Instruction-set bits whose state the host does not hold for
-             * the guest would only lead it to an XSETBV #GP: AVX2 needs
-             * AVX state, AVX-512 needs the opmask/ZMM components. */
-            uint64_t xs = arch_hv_host_xstate();
-            if (!(xs & (1ull << 2)))
-                r.ebx &= ~(1u << 5);                              /* AVX2 */
-            if (!(xs & (1ull << 5))) {
-                r.ebx &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) |
-                           (1u << 30) | (1u << 31));              /* AVX512 F/DQ/IFMA/PF/ER/CD/BW/VL */
-                r.ecx &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));   /* VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ */
-                r.edx &= ~((1u << 2) | (1u << 3) | (1u << 8) | (1u << 23));                 /* 4VNNIW, 4FMAPS, VP2INTERSECT, FP16 */
-            }
-        } else if (leaf == 0x80000001u) {
-            r.ecx &= ~(1u << 2);                              /* SVM */
-        } else if (leaf == 0) {
-            if (r.eax > 0x0D)
-                r.eax = 0x0D;
-        }
-    }
-    arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RAX, r.eax);
-    arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RBX, r.ebx);
-    arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RCX, r.ecx);
-    arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RDX, r.edx);
-    arch_hv_vcpu_advance_rip(v->arch, 2);
-}
-
-/* --- MSRs: msr.cee --- */
+/* --- CPUID: cpuid.cee; MSRs: msr.cee --- */
 
 /* --- the run loop --- */
 
@@ -417,6 +343,8 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
             break;
         }
         if (e.kind == HV_EXIT_HLT) {
+            if (vlapic_halt(v) || v->lapic != NULL)
+                continue;   /* an APIC halts here until it has something, or the top takes the stop or kill */
             fill_common(v, x, COSMO_VM_EXIT_HLT);
             break;
         }
@@ -486,7 +414,8 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
                 hv_x86_mmio_decode(vm, v->arch, &e.mmio);   /* the instruction, decoded (mmiodec.cee) */
 #endif
             uint64_t value = e.mmio.value;
-            if (e.mmio.size && vmdev_mmio(vm, e.mmio.gpa, e.mmio.write, e.mmio.size, &value) == 0) {
+            if (e.mmio.size && (vlapic_mmio(v, e.mmio.gpa, e.mmio.write, e.mmio.size, &value) == 0 ||
+                                vmdev_mmio(vm, e.mmio.gpa, e.mmio.write, e.mmio.size, &value) == 0)) {
                 if (!e.mmio.write)
                     hv_mmio_complete_read(v, e.mmio.size, e.mmio.sse, e.mmio.sf, e.mmio.dst, e.mmio.reg, value);
                 arch_hv_vcpu_advance_rip(v->arch, e.mmio.insn_len);
