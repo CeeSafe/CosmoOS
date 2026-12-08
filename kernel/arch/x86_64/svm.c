@@ -55,7 +55,6 @@ struct arch_hv_vcpu {
     struct svm_gprs gprs;
     struct arch_hv_vm *vm;
     struct hv_kick *kick;     /* the owner's stop handshake, or NULL (kernel/hvkick.h) */
-    uint64_t guest_efer;      /* the guest's view: never SVME */
     uint64_t guest_xcr0;      /* the guest's XCR0, installed around every VMRUN (XSETBV is intercepted) */
     void *fpu_raw;            /* kmalloc block behind `fpu` */
     uint8_t *fpu;             /* the guest's x87/SSE/AVX state, x86_fpu_info()->area_size bytes, 64-aligned */
@@ -321,7 +320,6 @@ static void vmcb_reset(struct arch_hv_vcpu *v)
     s->dr6 = 0xFFFF0FF0ull;
     s->dr7 = 0x400;
     s->g_pat = PAT_DEFAULT;
-    v->guest_efer = 0;
     memset(&v->gprs, 0, sizeof(v->gprs));
     v->offered = -1;
     /* Reset: x87 and SSE state components enabled (the architectural
@@ -437,7 +435,7 @@ static void svm_be_vcpu_get_state(struct arch_hv_vcpu *v, struct cosmo_vcpu_regs
     seg_out(&o->gdtr, &s->gdtr); seg_out(&o->idtr, &s->idtr);
     o->cr0 = s->cr0; o->cr2 = s->cr2; o->cr3 = s->cr3; o->cr4 = s->cr4;
     o->cr8 = v->vmcb->control.v_tpr & 0xF;
-    o->efer = v->guest_efer;
+    o->efer = v->vmcb->save.efer & ~EFER_SVME;   /* the CPU's: LMA set when the guest turned paging on */
     o->dr6 = s->dr6; o->dr7 = s->dr7;
     o->pending_irq = ~0ull;
 }
@@ -491,14 +489,13 @@ static int svm_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu
     uint64_t efer = i->efer & ~EFER_SVME & ~EFER_LMA;
     if ((efer & EFER_LME) && (i->cr0 & CR0_PG))
         efer |= EFER_LMA;
-    v->guest_efer = efer;
     s->efer = efer | EFER_SVME;
     return 0;
 }
 
 static uint64_t svm_be_vcpu_guest_efer(struct arch_hv_vcpu *v)
 {
-    return v->guest_efer;
+    return v->vmcb->save.efer & ~EFER_SVME;
 }
 
 static int svm_be_vcpu_set_guest_efer(struct arch_hv_vcpu *v, uint64_t efer)
@@ -510,7 +507,6 @@ static int svm_be_vcpu_set_guest_efer(struct arch_hv_vcpu *v, uint64_t efer)
     efer &= ~EFER_LMA;
     if ((efer & EFER_LME) && (v->vmcb->save.cr0 & CR0_PG))
         efer |= EFER_LMA;
-    v->guest_efer = efer;
     v->vmcb->save.efer = efer | EFER_SVME;
     return 0;
 }
