@@ -1,0 +1,300 @@
+// `/dev/console` and `/dev/tty` (kernel/include/kernel/tty.h; docs/kernel/tty/design.md, "The terminal as a file"),
+// in CeeSafe.
+//
+// Until this file the console was reachable only as an inherited handle: a process that closed handle 0 could never
+// get it back, and nothing could open the terminal by name. Two character nodes fix that, on the mechanism `/dev/vmm`
+// already uses.
+//
+// The two are not the same node, and the difference is the whole reason `/dev/tty` exists:
+//
+//   /dev/console  the machine's console, to whoever opens it. It is a particular device.
+//   /dev/tty      *the caller's controlling terminal*, which is a different thing for different callers and nothing
+//                 at all for a process whose session has no terminal -- -ENXIO, as POSIX says. That question is only
+//                 answerable because the signals unit built sessions.
+//
+// Every operation is a call into the terminal layer (tty.c, pty.c) with the caller's open file; this file holds no
+// lock and keeps one reference rule: a controlling terminal looked up for a call is put before the call returns, and
+// the one an open pins in `f->priv` is put by its release.
+
+@header(
+    "kernel/console.h",
+    "kernel/errno.h",
+    "kernel/log.h",
+    "kernel/printf.h",
+    "kernel/process.h",
+    "kernel/pty.h",
+    "kernel/tty.h",
+    "kernel/vfs.h",
+)
+extern "C" {
+    struct waitqueue;
+    struct kobject;
+    struct vnode;
+    struct tty {
+        readers: waitqueue;
+    }
+    struct file {
+        vn: *mut vnode;
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        ready: extern "C" fn(*mut vnode, *mut file) -> u32;
+        poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+    }
+
+    fn tty_console() -> *mut tty;
+    fn tty_controlling(sid: u32) -> *mut tty;
+    fn tty_put(t: *mut tty);
+    fn tty_read_nb(t: *mut tty, buf: *mut void, len: usize, nonblock: bool) -> i64;
+    fn tty_read_ready(t: *mut tty) -> bool;
+    fn tty_write(t: *mut tty, buf: *void, len: usize, nonblock: bool) -> i64;
+    fn tty_of_object(obj: *mut kobject) -> *mut tty;
+    fn pty_tty_of_file(f: *mut file) -> *mut tty;
+    fn pty_name_of_file(f: *mut file, buf: *mut CChar, n: usize) -> bool;
+    fn pty_init();
+    fn process_current_sid() -> u32;
+    fn file_nonblocking(f: *file) -> bool;
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    fn ksnprintf(buf: *mut CChar, size: usize, format: *CChar, ...) -> i32;
+    fn klog(level: u32, format: *CChar, ...);
+
+    @cvalue("ENXIO")
+    const ENXIO: i64 = 6;
+    @cvalue("COSMO_IO_READABLE")
+    const COSMO_IO_READABLE: u32 = 1;
+    @cvalue("COSMO_IO_WRITABLE")
+    const COSMO_IO_WRITABLE: u32 = 2;
+    @cvalue("COSMO_IO_ERROR")
+    const COSMO_IO_ERROR: u32 = 8;
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: i32 = 2;
+}
+
+static mut g_console_vnode: *mut vnode = 0 as *mut vnode;
+static mut g_tty_vnode: *mut vnode = 0 as *mut vnode;
+
+/// The readers' queue of `t`.
+/// Safety: `t` is a live terminal.
+unsafe fn readersOf(t: *mut tty) -> *mut waitqueue => borrow mut Ptr.toBorrowMut(t).readers as *mut waitqueue;
+
+/// The caller's controlling terminal, referenced, or null when its session has none: the console or a pty slave
+/// (tty_controlling).
+/// Safety: the caller is a process's thread.
+unsafe fn controlling() -> *mut tty => tty_controlling(process_current_sid());
+
+// --- /dev/console ----------------------------------------------------------------------------------------------------
+
+/// Safety: `f` is the open file.
+@callback
+unsafe fn consoleRead(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 =>
+    tty_read_nb(tty_console(), buf, len, file_nonblocking(f as *file));
+
+/// Readiness (the device-readiness unit): what the terminal answers, asked through the file -- readable when a read
+/// would return, always writable, the readers' queue the thing to wait on. The non-blocking bit is the open file's,
+/// per open, which the console object never had (it is shared by every process that inherited it).
+/// Safety: `t` is a live terminal.
+unsafe fn readyOf(t: *mut tty) -> u32 => COSMO_IO_WRITABLE | (if (tty_read_ready(t)) COSMO_IO_READABLE else 0);
+
+/// Safety: none beyond the chrdev contract.
+@callback
+unsafe fn consoleReady(vn: *mut vnode, f: *mut file) -> u32 => readyOf(tty_console());
+
+/// Safety: none beyond the chrdev contract.
+@callback
+unsafe fn consolePollQueue(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue =>
+    if ((events & COSMO_IO_READABLE) != 0) readersOf(tty_console()) else 0 as *mut waitqueue; // always writable
+
+/// Safety: `f` is the open file.
+@callback
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 => file_set_nonblock(f, on);
+
+/// TOSTOP's SIGTTOU, then the sinks (tty_write).
+/// Safety: `f` is the open file and `buf` holds `len` bytes.
+@callback
+unsafe fn consoleWrite(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 =>
+    tty_write(tty_console(), buf, len, file_nonblocking(f as *file));
+
+// --- /dev/tty --------------------------------------------------------------------------------------------------------
+
+/// Safety: `f` is the open file, and the caller a process's thread.
+@callback
+unsafe fn ttyRead(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let t = controlling();
+    if (t.isNull()) {
+        return -ENXIO;
+    }
+    let rc = tty_read_nb(t, buf, len, file_nonblocking(f as *file));
+    tty_put(t);
+    return rc;
+}
+
+/// No controlling terminal: a read would be -ENXIO, which to a poller is an error condition and no queue to wait on.
+/// Safety: the caller is a process's thread.
+@callback
+unsafe fn ttyReady(vn: *mut vnode, f: *mut file) -> u32 {
+    let t = controlling();
+    if (t.isNull()) {
+        return COSMO_IO_ERROR;
+    }
+    let r = readyOf(t);
+    tty_put(t);
+    return r;
+}
+
+/// A waiter stays on the queue after this returns, so the queue must outlive it: the console's does, and a pty
+/// slave's does while this open file pins it (ttyOpen). A terminal the session took after the open is not pinned here;
+/// its readiness is still answered, but there is no queue to sleep on.
+/// Safety: `f` is the open file, and the caller a process's thread.
+@callback
+unsafe fn ttyPollQueue(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue {
+    let t = controlling();
+    if (t.isNull()) {
+        return 0 as *mut waitqueue;
+    }
+    var wq = 0 as *mut waitqueue;
+    if ((events & COSMO_IO_READABLE) != 0 &&
+        (t == tty_console() || t as *mut void == Ptr.toBorrow(f as *file).priv))
+    {
+        wq = readersOf(t);
+    }
+    tty_put(t);
+    return wq;
+}
+
+/// Pins the terminal the opener's session controls now, if any, for the life of the open (the poll queue above); the
+/// open succeeds either way -- a process without a terminal is told so by each call.
+/// Safety: `f` is the file being opened, and the caller a process's thread.
+@callback
+unsafe fn ttyOpen(vn: *mut vnode, f: *mut file) -> i32 {
+    let o = Ptr.toBorrowMut(f);
+    o.priv = controlling() as *mut void;
+    return 0;
+}
+
+/// Safety: `f` is the file being released, its `priv` what ttyOpen pinned.
+@callback
+unsafe fn ttyRelease(vn: *mut vnode, f: *mut file) {
+    let pinned = Ptr.toBorrow(f as *file).priv;
+    if (!pinned.isNull()) {
+        tty_put(pinned as *mut tty);
+    }
+}
+
+/// Safety: `f` is the open file, `buf` holds `len` bytes, and the caller is a process's thread.
+@callback
+unsafe fn ttyWrite(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let t = controlling();
+    if (t.isNull()) {
+        return -ENXIO;
+    }
+    let rc = tty_write(t, buf, len, file_nonblocking(f as *file));
+    tty_put(t);
+    return rc;
+}
+
+static CONSOLE_OPS: chrdev_ops = chrdev_ops {
+    read_file: consoleRead,
+    write_file: consoleWrite,
+    ready: consoleReady,
+    poll_wq: consolePollQueue,
+    set_nonblock: setNonblock,
+};
+static TTY_OPS: chrdev_ops = chrdev_ops {
+    open: ttyOpen,
+    release: ttyRelease,
+    read_file: ttyRead,
+    write_file: ttyWrite,
+    ready: ttyReady,
+    poll_wq: ttyPollQueue,
+    set_nonblock: setNonblock,
+};
+
+// --- the terminal behind a vnode or a handle -------------------------------------------------------------------------
+
+/// The tty behind one of these nodes, for the terminal system calls, referenced; null when the vnode is some other
+/// character device. `/dev/tty` resolves per caller, so a process with no controlling terminal is told the node is not
+/// a terminal for it.
+/// Safety: the caller is a process's thread.
+@export("tty_of_vnode")
+unsafe fn ofVnode(vn: *vnode) -> *mut tty {
+    if (vn == g_console_vnode as *vnode) {
+        return tty_console();
+    }
+    if (vn == g_tty_vnode as *vnode) {
+        return controlling();
+    }
+    return 0 as *mut tty;
+}
+
+/// The tty behind whatever a handle holds. There are two ways to hold a terminal -- the console kobject that init
+/// inherits as handles 0, 1 and 2, and an open file on `/dev/console` or `/dev/tty` -- and every caller that asks a
+/// handle "are you a terminal" has to accept both. One function so that adding a third way changes one place, and so
+/// that the native and Linux system calls cannot answer differently.
+///
+/// `file_from_kobject` converts without taking a reference: the caller's reference on `obj` is what keeps the file
+/// alive.
+/// Safety: `obj` is a live object the caller holds a reference on.
+@export("tty_of_open")
+unsafe fn ofOpen(obj: *mut kobject) -> *mut tty {
+    let t = tty_of_object(obj);
+    if (!t.isNull()) {
+        return t; // the console: static, its reference a no-op
+    }
+    let f = file_from_kobject(obj);
+    if (f.isNull()) {
+        return 0 as *mut tty;
+    }
+    let p = pty_tty_of_file(f); // a pty's master or slave
+    return if (!p.isNull()) p else ofVnode(Ptr.toBorrow(f as *file).vn as *vnode);
+}
+
+/// The terminal's name, into `buf` of `n` bytes (truncated as ksnprintf does); false when `obj` is not a terminal.
+/// Safety: `obj` is a live object the caller holds a reference on, and `buf` has room for `n` bytes.
+@export("tty_name_of_open")
+unsafe fn nameOfOpen(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool {
+    if (!tty_of_object(obj).isNull()) {
+        ksnprintf(buf, n, "/dev/console\0".ptr as *CChar);
+        return true;
+    }
+    let f = file_from_kobject(obj);
+    if (f.isNull()) {
+        return false;
+    }
+    if (pty_name_of_file(f, buf, n)) {
+        return true;
+    }
+    let vn = Ptr.toBorrow(f as *file).vn;
+    if (vn == g_console_vnode) {
+        ksnprintf(buf, n, "/dev/console\0".ptr as *CChar);
+        return true;
+    }
+    if (vn == g_tty_vnode) {
+        ksnprintf(buf, n, "/dev/tty\0".ptr as *CChar);
+        return true;
+    }
+    return false;
+}
+
+/// Makes the two nodes, then the pty devices.
+/// Safety: called once at start-up, before any open.
+@export("tty_dev_init")
+unsafe fn init() {
+    var rc = ramfs_mkchr("/dev/console\0".ptr as *CChar, 384, borrow CONSOLE_OPS as *chrdev_ops, 0 as *mut void,
+                         borrow mut g_console_vnode as *mut *mut vnode);
+    if (rc != 0) {
+        klog(truncate<u32>(KLOG_WARN), "tty: /dev/console: %d\0".ptr as *CChar, rc);
+    }
+    rc = ramfs_mkchr("/dev/tty\0".ptr as *CChar, 438, borrow TTY_OPS as *chrdev_ops, 0 as *mut void,
+                     borrow mut g_tty_vnode as *mut *mut vnode);
+    if (rc != 0) {
+        klog(truncate<u32>(KLOG_WARN), "tty: /dev/tty: %d\0".ptr as *CChar, rc);
+    }
+    pty_init(); // /dev/ptmx and the pts filesystem (roadmap M4)
+}

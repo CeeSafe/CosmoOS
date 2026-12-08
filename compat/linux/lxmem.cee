@@ -543,7 +543,7 @@ unsafe fn mremap(a: *mut syscall_args) -> i64 {
     return if (rc != 0) rc as i64 else truncate<i64>(oldAddr);
 }
 
-/// System V shared memory (shmget/shmat/shmdt/shmctl). A segment is an anonymous ramfs file (kernel/ipc/shm.c) that
+/// System V shared memory (shmget/shmat/shmdt/shmctl). A segment is an anonymous ramfs file (kernel/ipc/shm.cee) that
 /// shmat maps MAP_SHARED. See docs/audit/next-subsystem-shm.md.
 ///
 /// Safety: the dispatcher's.

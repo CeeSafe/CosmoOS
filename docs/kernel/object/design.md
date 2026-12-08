@@ -79,7 +79,7 @@ job check, then `console_write`), `ready` reports `WRITABLE` plus
 `READABLE` when `tty_read_ready` says a line is there, and `poll_wq`
 returns `&tty_console()->readers` for `READABLE` and NULL otherwise.
 `tty_of_object` maps the console object to `tty_console()` and every
-other object to NULL; `kernel/tty/ttydev.c` uses it to tell whether a
+other object to NULL; `kernel/tty/ttydev.cee` uses it to tell whether a
 handle names a terminal.
 
 ## Ownership and lifetime

@@ -13,7 +13,7 @@ untrusted input; here: bytes from the wire).
    user process    read(0, ...) on a standard handle   open("/dev/tty")
         │          native.c → handle table            native.c → VFS
         ▼                                                   ▼
-   kernel/object/console_obj.c                     kernel/tty/ttydev.c
+   kernel/object/console_obj.c                     kernel/tty/ttydev.cee
    the console kobject: write → console_write      the two character nodes:
    read → tty_read                                 /dev/console is the machine's,
         │                                          /dev/tty is the caller's
@@ -79,7 +79,8 @@ implemented and are described in `design.md` and `api.md`: modes and
 (`tty_set_size`/`tty_get_size`), sessions and the foreground process
 group (`tty_set_pgrp`; `^C`, `^\` and `^Z` send `SIGINT`, `SIGQUIT`
 and `SIGTSTP`, `tty.c`), pseudo-terminals (`kernel/tty/pty.c`,
-`/dev/ptmx` and `/dev/pts/N`), the character nodes (`ttydev.c`), and the
+`/dev/ptmx` and `/dev/pts/N`), the character nodes (`ttydev.cee`, CeeSafe
+since 2026-12-08: calls into `tty.c` and `pty.c` with no lock of its own), and the
 USB HID keyboard as a producer (`drivers/usb/usb_hid.c` →
 `tty_input`). What the tty still does not do:
 

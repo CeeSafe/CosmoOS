@@ -211,7 +211,7 @@ struct kobject;
 struct tty *tty_of_object(struct kobject *obj);
 /* And behind an open file's vnode: `/dev/console` is the console,
  * `/dev/tty` is the caller's controlling terminal (NULL when it has
- * none), anything else is not a terminal (kernel/tty/ttydev.c). */
+ * none), anything else is not a terminal (kernel/tty/ttydev.cee). */
 struct vnode;
 struct tty *tty_of_vnode(const struct vnode *vn);
 /* The tty behind whatever a handle holds -- the console object, an open
