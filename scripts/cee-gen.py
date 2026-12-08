@@ -92,6 +92,8 @@ PORTS = [
      "x86 string I/O, one element at a time (hv_internal.h)", None, False),
     ("kernel-services/virtualization/mmiodec.cee", "kernel-services/virtualization/mmiodec.c",
      "x86 MMIO exits described (VM4; hv_internal.h)", None, False),
+    ("kernel-services/virtualization/crwrite.cee", "kernel-services/virtualization/crwrite.c",
+     "A guest's control-register access under VMX (VM5)", None, False),
     ("kernel-services/virtualization/msr.cee", "kernel-services/virtualization/msr.c",
      "MSR emulation for a vCPU (VM4; hv_internal.h)", None, True),
     ("kernel-services/virtualization/cpuid.cee", "kernel-services/virtualization/cpuid.c",
