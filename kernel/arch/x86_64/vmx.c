@@ -365,7 +365,8 @@ static int vmx_be_probe(struct hv_caps *out)
     }
 
     uint64_t cpu2_cap = rdmsr(MSR_IA32_VMX_PROCBASED_CTLS2);
-    uint32_t cpu2_want = CPU2_ENABLE_EPT | CPU2_UNRESTRICTED | CPU2_WBINVD_EXITING | CPU2_DESC_TABLE_EXITING;
+    /* No descriptor-table exiting: a guest's LGDT, LIDT, LLDT and LTR are its own, as on SVM. */
+    uint32_t cpu2_want = CPU2_ENABLE_EPT | CPU2_UNRESTRICTED | CPU2_WBINVD_EXITING;
     /* RDTSCP for a guest that CPUID tells it has (leaf 0x80000001 passes
      * the host's bit through); without it RDTSCP is #UD, as SVM never is.
      * Optional: a CPU without it keeps the #UD. */
@@ -1160,8 +1161,6 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
     case VMX_EXIT_INVEPT:
     case VMX_EXIT_MWAIT:
     case VMX_EXIT_MONITOR:
-    case VMX_EXIT_GDTR_IDTR:
-    case VMX_EXIT_LDTR_TR:
         /* The guest is not a hypervisor and has no MONITOR: #UD. */
         vmx_be_vcpu_inject_exception(v, 6, false, 0);
         out->kind = HV_EXIT_INTR;
