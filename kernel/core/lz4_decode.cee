@@ -1,6 +1,6 @@
 // The LZ4 block decoder (kernel/include/kernel/lz4.h), in CeeSafe: roadmap 2.0 SA5's last family, a parser of bytes
 // that came off a disk (cosmofs's compressed blocks). The compressor, which only reads the filesystem's own data, is
-// lz4.c, which also describes the format: a token byte (high nibble the literal length, low nibble the match length
+// lz4.cee, which also describes the format: a token byte (high nibble the literal length, low nibble the match length
 // less 4; 15 means "more", continued in bytes while each is 255), the literals, a two-byte little-endian offset back
 // into the output, and a match copied from there, which may overlap what it writes.
 //

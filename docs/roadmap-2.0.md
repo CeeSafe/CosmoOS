@@ -555,8 +555,9 @@ the version loop were no faster. `version_cmp` runs once a dependency
 check; the 1.25x was accepted by the owner (2026-11-01), as the rule allows.
 LZ4 (2026-11-01): `kernel/core/lz4_decode.cee` -- the block decoder that
 reads cosmofs's compressed blocks off the disk, whole; the compressor,
-which reads only the filesystem's own data, stays C in `lz4.c` (the C
-step moved the decoder into `lz4_decode.c` unchanged). Digest
+which reads only the filesystem's own data, stayed C in `lz4.c` (the C
+step moved the decoder into `lz4_decode.c` unchanged) until the CeeSafe
+porting unit made it `lz4.cee` (2026-12-08). Digest
 `0xcd72ee02e42e9ec3` over 20,000 rounds of valid, cut, padded and
 damaged streams, built streams and noise, of the result and the whole
 output buffer: the C's, with clang and gcc. `LZ4_BENCH=1`, the median
@@ -564,6 +565,13 @@ of nine runs: 1.045x the C on arm64 (3,146 ns a 4 KiB block against
 3,000) and 1.039x on x86-64 (Rosetta). The framebuffer validator was
 already CeeSafe (`kernel/core/fbvalid.cee`, SA1), so `fuzz_lz4` and
 `fuzz_fbvalid` drive no C decoder.
+The compressor's port (2026-12-08) writes the C's bytes: 0 mismatches
+over 200,000 inputs of output, partial output and match table. Its
+benchmark, the median of nine alternated runs on 4 KiB blocks with clang
+-O2: 1.10x the C on arm64 for random and text data (18,107 ns a block
+against 16,478), 1.06x mixed, 1.02x runs; 0.90-0.97x on x86-64
+(Rosetta). Removing the generated C's index, range and overflow checks
+and its polls does not narrow the arm64 gap. The owner accepted it (2026-12-08), as the rule allows.
 
 Size: about 3.0x.
 

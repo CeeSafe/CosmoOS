@@ -3101,6 +3101,20 @@ disassembly and data as 0.48.1's
 three sightings, all AArch64, and this one under a plain debug kernel, so
 "a test-only variant" no longer describes them.
 
+**Fourth sighting, 2026-12-07:** CI on main, `entropy boots (aarch64)` at
+`bf424dc5` (#553's merge, the ceesafec 0.95.67 pin; run 47921257196, job
+146985848615), in `test-entropy`'s second boot, the jitter-only one
+(`boot-test-jitter`): the same line, `status 8960`, after `lxpty: pty ok`.
+The session child (pid 643) forked the job twice: 644 exited 130, and 645
+-- stopped, continued and killed -- exited 0 after 5 system calls. All
+530 self-tests ran and none failed; `SHTEST: FAIL 1` and the two missing
+`lxpty` markers are this one check. The job's first boot of the same
+image (`boot-test-noentropy`) passed it, and the next merge on main
+(`e624aa6b`, run 47921447267) passed the whole workflow. Not attributed;
+four sightings, all AArch64; in each the job stopped by ^Z and continued
+exited 0 instead of dying of the `SIGKILL`, and in the last three, whose
+process lines were kept, after 5 system calls.
+
 ## `sched-restore-loop`: one trip short, 2026-10-13
 
 `SELFTEST: sched-restore-loop ... FAIL: check failed: runs ==

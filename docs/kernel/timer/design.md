@@ -71,7 +71,7 @@ while the fields are written in status B's encoding, under the
 index write then a data access, and without a century register refusing
 a year past 2069, which the read would take for 19xx; AArch64: the PL031's load register
 `RTCLR`, 32 bits of seconds), which `/dev/rtc0`'s `RTC_SET_TIME`
-(`kernel/timer/rtcdev.c`) calls for `hwclock -w`; the century is written
+(`kernel/timer/rtcdev.cee`) calls for `hwclock -w`; the century is written
 only to the register the FADT names. `/dev/rtc0` exists where
 `arch_rtc_present` says there is an RTC (x86-64 unless the FADT's
 `IAPC_BOOT_ARCH` says "CMOS RTC not present"; AArch64 where the PL031 is
