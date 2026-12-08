@@ -390,6 +390,8 @@ PORTS = [
     ("kernel/io/timerobj.cee", "kernel/io/timerobj.c", "A timer as a submittable I/O object, a timerfd (timerobj.h)", None, False),
     ("kernel/tty/ttydev.cee", "kernel/tty/ttydev.c", "/dev/console and /dev/tty (tty.h)", None, False),
     ("kernel/ipc/shm.cee", "kernel/ipc/shm.c", "The System V shared-memory segment registry (shm.h)", None, True),
+    ("kernel/process/native_signal.cee", "kernel/process/native_signal.c",
+     "The native personality's signal ABI: the frame, sigaction, sigprocmask, sigpending, sigreturn (syscall.h)", None, False),
     ("kernel-services/network/cksum.cee", "kernel-services/network/cksum.c",
      "The Internet checksum over buffers and mbuf chains (cksum.h)", None, False),
     ("kernel-services/network/inet.cee", "kernel-services/network/inet.c",

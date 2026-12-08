@@ -1,0 +1,426 @@
+// The native personality's signal ABI (kernel/include/kernel/syscall.h; docs/kernel/process/design.md, "The native
+// signal ABI"), in CeeSafe.
+//
+// The core above this file decides everything about a signal except one thing: the shape of the frame a handler runs
+// on. That belongs to the personality, and where the Linux personality inherits Linux's layout bit for bit, this one is
+// free to choose -- so it chooses the smallest frame `sigreturn` can restore exactly:
+//
+//     magic | mask | registers | FP/SIMD image | siginfo
+//
+// pushed on the thread's own stack. There is no alternate signal stack, so there is no choice to make about where it
+// goes: a handler that overflows the stack it was called on belongs to a program that was already out of stack.
+//
+// The frame is opaque. No uapi struct describes it, so nothing outside this file can depend on the layout; a handler is
+// handed the signal number, a `struct cosmo_siginfo *`, and the frame's address only so that it has one to pass back.
+// `sigreturn` finds it from the stack pointer, as Linux does, and trusts none of it: a program can point its stack
+// pointer at bytes it wrote itself, so the magic is checked and the registers go through the core's sanitiser before
+// they are loaded.
+//
+// Not carried, and named here so that the omissions are visible: real-time signals, a queue of siginfo per signal, and
+// the alternate stack. Nothing in the native userland wants them yet.
+//
+// The frame is `Frame`, laid out as the C's struct native_sigframe was: the registers are the architecture's struct
+// arch_user_regs as words (REGS_WORDS, checked against the C's size and alignment), so the bytes a handler's stack
+// gets are the C's. A system call's argument and siginfo records are CeeSafe structs of the uapi layouts, checked
+// by the C compiler (the extern block).
+
+@header(
+    "arch/user.h",
+    "kernel/errno.h",
+    "kernel/log.h",
+    "kernel/process.h",
+    "kernel/signal.h",
+    "kernel/syscall.h",
+    "kernel/thread.h",
+    "kernel/uaccess.h",
+    "uapi/cosmo/syscall.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+        frame: *mut void;
+    }
+    struct thread {
+        syscall_nr: u64;
+    }
+    struct process;
+    struct arch_user_regs {}
+    struct signal_info;
+    struct sigaction_k;
+
+    fn thread_current() -> *mut thread;
+    fn process_current() -> *mut process;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn signal_set_action(p: *mut process, sig: i32, act: *sigaction_k, old: *mut sigaction_k) -> i32;
+    fn signal_get_action(p: *mut process, sig: i32, out: *mut sigaction_k);
+    fn signal_blocked() -> u64;
+    fn signal_set_blocked(mask: u64);
+    fn signal_pending_set() -> u64;
+    fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
+    fn signal_return(syscallFrame: *mut void, regs: *arch_user_regs, blocked: u64);
+    fn arch_user_regs_from_syscall(frame: *void, r: *mut arch_user_regs);
+    fn arch_user_regs_result(r: *arch_user_regs) -> i64;
+    fn arch_user_fpu_image_size() -> usize;
+    fn arch_user_fpu_image_save(buf: *mut void) -> bool;
+    fn arch_user_fpu_image_restore(buf: *void) -> bool;
+    fn arch_sigframe_place(r: *arch_user_regs, size: usize) -> u64;
+    fn arch_sigframe_enter(r: *mut arch_user_regs, frame: u64, handler: u64, restorer: u64, arg0: u64, arg1: u64) -> i32;
+    fn arch_sigreturn_frame(r: *arch_user_regs) -> u64;
+    fn klog(level: u32, format: *CChar, ...);
+
+    @cvalue("EFAULT")
+    const EFAULT: i32 = 14;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: i32 = 2;
+    @cvalue("SIGKILL")
+    const SIGKILL: i32 = 9;
+    @cvalue("SIGSTOP")
+    const SIGSTOP: i32 = 19;
+    @cvalue("SIGSEGV")
+    const SIGSEGV: i32 = 11;
+    @cvalue("SIGNAL_NO_RESTART")
+    const SIGNAL_NO_RESTART: u64 = 0xFFFFFFFFFFFFFFFF;
+    @cvalue("SIGSRC_USER")
+    const SIGSRC_USER: u32 = 0;
+    @cvalue("SIGSRC_TKILL")
+    const SIGSRC_TKILL: u32 = 1;
+    @cvalue("SIGSRC_FAULT")
+    const SIGSRC_FAULT: u32 = 2;
+    @cvalue("SIGSRC_CHILD")
+    const SIGSRC_CHILD: u32 = 4;
+    @cvalue("COSMO_NSIG")
+    const COSMO_NSIG: i32 = 32;
+    @cvalue("COSMO_SIG_DFL")
+    const COSMO_SIG_DFL: u64 = 0;
+    @cvalue("COSMO_SIG_IGN")
+    const COSMO_SIG_IGN: u64 = 1;
+    @cvalue("COSMO_SA_NODEFER")
+    const COSMO_SA_NODEFER: u32 = 0x40000000;
+    @cvalue("COSMO_SA_RESETHAND")
+    const COSMO_SA_RESETHAND: u32 = 0x80000000;
+    @cvalue("COSMO_SA_RESTART")
+    const COSMO_SA_RESTART: u32 = 0x10000000;
+    @cvalue("COSMO_SIG_BLOCK")
+    const COSMO_SIG_BLOCK: i32 = 0;
+    @cvalue("COSMO_SIG_UNBLOCK")
+    const COSMO_SIG_UNBLOCK: i32 = 1;
+    @cvalue("COSMO_SIG_SETMASK")
+    const COSMO_SIG_SETMASK: i32 = 2;
+    @cvalue("COSMO_SI_USER")
+    const COSMO_SI_USER: i32 = 0;
+    @cvalue("COSMO_SI_KERNEL")
+    const COSMO_SI_KERNEL: i32 = 1;
+    @cvalue("COSMO_SI_FAULT")
+    const COSMO_SI_FAULT: i32 = 2;
+    @cvalue("COSMO_SI_CHILD")
+    const COSMO_SI_CHILD: i32 = 3;
+
+    // The architecture's registers fit the frame's words (REGS_MAX), and the records are as `Info`, `Act`, `UserAct`
+    // and the frame's words lay them out.
+    @cvalue("sizeof(struct arch_user_regs) % 8 == 0 && _Alignof(struct arch_user_regs) == 8 && sizeof(struct arch_user_regs) <= 34 * 8")
+    const REGS_FIT: bool = true;
+    @cvalue(
+        "sizeof(struct signal_info) == 32 && offsetof(struct signal_info, sig) == 0 && offsetof(struct signal_info, source) == 4 && offsetof(struct signal_info, fault_addr) == 8 && offsetof(struct signal_info, code) == 16 && offsetof(struct signal_info, sender_pid) == 20 && offsetof(struct signal_info, sender_uid) == 24 && offsetof(struct signal_info, status) == 28 && sizeof(enum signal_source) == 4",
+    )
+    const SIGNAL_INFO_LAYOUT: bool = true;
+    @cvalue(
+        "sizeof(struct sigaction_k) == 32 && offsetof(struct sigaction_k, handler) == 0 && offsetof(struct sigaction_k, flags) == 8 && offsetof(struct sigaction_k, restorer) == 16 && offsetof(struct sigaction_k, mask) == 24",
+    )
+    const SIGACTION_K_LAYOUT: bool = true;
+    @cvalue(
+        "sizeof(struct cosmo_sigaction) == 32 && offsetof(struct cosmo_sigaction, handler) == 0 && offsetof(struct cosmo_sigaction, mask) == 8 && offsetof(struct cosmo_sigaction, flags) == 16 && offsetof(struct cosmo_sigaction, reserved) == 20 && offsetof(struct cosmo_sigaction, restorer) == 24",
+    )
+    const COSMO_SIGACTION_LAYOUT: bool = true;
+    @cvalue(
+        "sizeof(struct cosmo_siginfo) == 24 && offsetof(struct cosmo_siginfo, sig) == 0 && offsetof(struct cosmo_siginfo, code) == 4 && offsetof(struct cosmo_siginfo, pid) == 8 && offsetof(struct cosmo_siginfo, detail) == 12 && offsetof(struct cosmo_siginfo, addr) == 16",
+    )
+    const COSMO_SIGINFO_LAYOUT: bool = true;
+}
+
+/// "CosmoSig".
+const FRAME_MAGIC: u64 = 0x436f736d6f536967;
+
+/// Room for the FP/SIMD image the architecture hands out (x86-64: the 512-byte FXSAVE area; AArch64: 32 vector
+/// registers plus FPSR and FPCR), with headroom for a wider one. The frame records the length it actually carries
+/// rather than assuming the size here, because getting that wrong costs a handler the interrupted code's vector
+/// registers and says nothing while it does it -- so the one case the length cannot express, an image too large to
+/// fit, is reported.
+const FPU_MAX: usize = 640;
+
+/// A struct signal_info (SIGNAL_INFO_LAYOUT).
+struct Info {
+    sig: i32;
+    source: u32;
+    faultAddr: u64;
+    code: u32;
+    senderPid: u32;
+    senderUid: u32;
+    status: i32;
+}
+
+/// A struct cosmo_siginfo (COSMO_SIGINFO_LAYOUT): what a handler is told.
+struct SigInfo {
+    sig: i32;
+    code: i32;
+    pid: i32;
+    detail: u32;
+    addr: u64;
+}
+
+/// A struct sigaction_k (SIGACTION_K_LAYOUT).
+struct Act {
+    handler: u64;
+    flags: u64;
+    restorer: u64;
+    mask: u64;
+}
+
+/// A struct cosmo_sigaction (COSMO_SIGACTION_LAYOUT): what sigaction takes and gives.
+struct UserAct {
+    handler: u64;
+    mask: u64;
+    flags: u32;
+    reserved: u32;
+    restorer: u64;
+}
+
+/// The most registers an architecture has, in words (AArch64's 31 + sp, pc, pstate; REGS_FIT).
+const REGS_MAX: usize = 34;
+/// The FP/SIMD image's words.
+const FPU_WORDS: usize = FPU_MAX / 8;
+/// The largest frame, in words: magic, mask, the registers, fpu_len with its pad, the image, the siginfo.
+const FRAME_MAX: usize = 2 + REGS_MAX + 1 + FPU_WORDS + 3;
+
+/// The frame's layout on this architecture, as the C's struct native_sigframe: words 0 and 1 the magic and the
+/// blocked set the return restores; then what the signal interrupted, a struct arch_user_regs (`regs` words); then
+/// fpu_len (0: the thread owns no FP/SIMD state) in the low half of a word whose high half is padding; then the image;
+/// then the struct cosmo_siginfo. Both architectures are little-endian, so a word's low half is the first of two
+/// 32-bit fields.
+struct Layout {
+    regs: usize; // the registers' words
+    fpuLenAt: usize; // the word holding fpu_len
+    fpuAt: usize; // the image's first word
+    infoAt: usize; // the siginfo's first word
+    words: usize; // the frame's words
+}
+
+fn layout() -> Layout {
+    let regs = layoutOf<arch_user_regs>().size / 8;
+    let fpuLenAt = 2 + regs;
+    let fpuAt = fpuLenAt + 1;
+    let infoAt = fpuAt + FPU_WORDS;
+    return Layout { regs: regs, fpuLenAt: fpuLenAt, fpuAt: fpuAt, infoAt: infoAt, words: infoAt + 3 };
+}
+
+static mut g_warned: bool = false;
+
+/// What a handler is told about `info`.
+fn sigInfo(info: borrow Info) -> SigInfo {
+    var si = SigInfo { sig: info.sig, code: COSMO_SI_KERNEL, pid: 0, detail: 0, addr: 0 };
+    if (info.source == SIGSRC_USER || info.source == SIGSRC_TKILL) {
+        si.code = COSMO_SI_USER;
+        si.pid = truncate<i32>(info.senderPid);
+    } else if (info.source == SIGSRC_FAULT) {
+        si.code = COSMO_SI_FAULT;
+        si.detail = info.code;
+        si.addr = info.faultAddr;
+    } else if (info.source == SIGSRC_CHILD) {
+        si.code = COSMO_SI_CHILD;
+        si.pid = truncate<i32>(info.senderPid);
+        si.detail = truncate<u32>(info.status); // exit code, or the signal
+    }
+    return si;
+}
+
+/// Writes a handler's siginfo into the frame's three words at `at`.
+fn putInfo(w: SliceMut<u64>, at: usize, si: SigInfo) {
+    w[at] = (truncate<u32>(si.sig) as u64) | ((truncate<u32>(si.code) as u64) << 32);
+    w[at + 1] = (truncate<u32>(si.pid) as u64) | ((si.detail as u64) << 32);
+    w[at + 2] = si.addr;
+}
+
+/// Fills everything that does not depend on the architecture into `w` (zeroed), laid out as `l`.
+/// Safety: `r` is the interrupted registers and `info` a signal's record.
+unsafe fn fillFrame(w: SliceMut<u64>, l: borrow Layout, r: *arch_user_regs, info: *Info, blockedBefore: u64) {
+    w[0] = FRAME_MAGIC;
+    w[1] = blockedBefore;
+    let words = r as *u64;
+    var i: usize = 0;
+    while (i < l.regs) {
+        w[2 + i] = words.add(i).read();
+        i += 1;
+    }
+    let fpuLen = arch_user_fpu_image_size();
+    if (fpuLen > FPU_MAX) {
+        if (!g_warned) {
+            g_warned = true;
+            klog(truncate<u32>(KLOG_WARN),
+                 "signal: the FP/SIMD image is %zu bytes and the frame holds %zu; handlers will clobber it\0".ptr
+                     as *CChar,
+                 fpuLen, FPU_MAX);
+        }
+    } else if (fpuLen > 0) {
+        let image = w[l.fpuAt..l.fpuAt + FPU_WORDS].ptr;
+        if (arch_user_fpu_image_save(image as *mut void)) {
+            w[l.fpuLenAt] = fpuLen as u64;
+        }
+    }
+    putInfo(w, l.infoAt, sigInfo(Ptr.toBorrow(info)));
+}
+
+/// The frame goes below the interrupted stack pointer, and the handler is entered with the return path the
+/// architecture's calling convention expects (arch_sigframe_enter in kernel/arch/<arch>/user.c: the restorer's address
+/// as a return address on x86-64, a frame record and the link register on AArch64), so a handler that simply returns
+/// lands in the restorer, whose `sigreturn` finds the frame again (arch_sigreturn_frame).
+/// Safety: `r` is the interrupted registers, `act` the handler's action and `info` the signal's record.
+@export("native_signal_frame")
+unsafe fn frame(r: *mut arch_user_regs, act: *sigaction_k, info: *signal_info, blockedBefore: u64) -> i32 {
+    let a = Ptr.toBorrow(act as *Act);
+    if (a.restorer == 0) {
+        return -EFAULT; // nothing to return through; the libc always sets one
+    }
+    let l = layout();
+    var buf = [0u64; FRAME_MAX];
+    let w = borrow mut buf[0..l.words];
+    fillFrame(w, borrow l, r as *arch_user_regs, info as *Info, blockedBefore);
+    let size = l.words * 8;
+    let at = arch_sigframe_place(r as *arch_user_regs, size);
+    if (copy_to_user(at, w.ptr as *void, size) != 0) {
+        return -EFAULT;
+    }
+    let sig = Ptr.toBorrow(info as *Info).sig;
+    return arch_sigframe_enter(r, at, a.handler, a.restorer, truncate<u64>(sig as i64), at.wrappingAdd((l.infoAt * 8) as u64));
+}
+
+// --- the system calls ------------------------------------------------------------------------------------------------
+
+fn validSig(sig: i32) -> bool => sig >= 1 && sig < COSMO_NSIG;
+
+/// Safety: the dispatcher's: `a` is the call's arguments.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// sigaction(sig, new, old).
+/// Safety: the dispatcher's.
+@export("sys_sigaction")
+unsafe fn sigaction(a: *mut syscall_args) -> i64 {
+    let sig = truncate<i32>(arg(a, 0));
+    if (!validSig(sig)) {
+        return -EINVAL as i64;
+    }
+    let p = process_current();
+    var old = Act { handler: 0, flags: 0, restorer: 0, mask: 0 };
+    if (arg(a, 1) != 0) {
+        // The two a process may not take: a target that could block or catch SIGKILL could not be killed, and one
+        // that caught SIGSTOP could not be stopped.
+        if (sig == SIGKILL || sig == SIGSTOP) {
+            return -EINVAL as i64;
+        }
+        var u = UserAct { handler: 0, mask: 0, flags: 0, reserved: 0, restorer: 0 };
+        if (copy_from_user(borrow mut u as *mut UserAct as *mut void, arg(a, 1), layoutOf<UserAct>().size) != 0) {
+            return -EFAULT as i64;
+        }
+        if (u.reserved != 0 || (u.flags & ~(COSMO_SA_NODEFER | COSMO_SA_RESETHAND | COSMO_SA_RESTART)) != 0) {
+            return -EINVAL as i64;
+        }
+        if (u.handler != COSMO_SIG_DFL && u.handler != COSMO_SIG_IGN && u.restorer == 0) {
+            return -EINVAL as i64; // a handler with no way back
+        }
+        let act = Act { handler: u.handler, flags: u.flags as u64, restorer: u.restorer, mask: u.mask };
+        signal_set_action(p, sig, borrow act as *Act as *sigaction_k, borrow mut old as *mut Act as *mut sigaction_k);
+    } else {
+        signal_get_action(p, sig, borrow mut old as *mut Act as *mut sigaction_k);
+    }
+    if (arg(a, 2) != 0) {
+        let u = UserAct {
+            handler: old.handler, mask: old.mask, flags: truncate<u32>(old.flags), reserved: 0, restorer: old.restorer,
+        };
+        if (copy_to_user(arg(a, 2), borrow u as *UserAct as *void, layoutOf<UserAct>().size) != 0) {
+            return -EFAULT as i64;
+        }
+    }
+    return 0;
+}
+
+/// sigprocmask(how, set, old).
+/// Safety: the dispatcher's.
+@export("sys_sigprocmask")
+unsafe fn sigprocmask(a: *mut syscall_args) -> i64 {
+    var old = signal_blocked();
+    if (arg(a, 1) != 0) {
+        var set: u64 = 0;
+        if (copy_from_user(borrow mut set as *mut u64 as *mut void, arg(a, 1), 8) != 0) {
+            return -EFAULT as i64;
+        }
+        let how = truncate<i32>(arg(a, 0));
+        if (how == COSMO_SIG_BLOCK) {
+            signal_set_blocked(old | set);
+        } else if (how == COSMO_SIG_UNBLOCK) {
+            signal_set_blocked(old & ~set);
+        } else if (how == COSMO_SIG_SETMASK) {
+            signal_set_blocked(set);
+        } else {
+            return -EINVAL as i64;
+        }
+    }
+    if (arg(a, 2) != 0 && copy_to_user(arg(a, 2), borrow old as *u64 as *void, 8) != 0) {
+        return -EFAULT as i64;
+    }
+    return 0;
+}
+
+/// sigpending(set).
+/// Safety: the dispatcher's.
+@export("sys_sigpending")
+unsafe fn sigpending(a: *mut syscall_args) -> i64 {
+    let set = signal_pending_set() & signal_blocked();
+    return if (copy_to_user(arg(a, 0), borrow set as *u64 as *void, 8) != 0) -EFAULT as i64 else 0;
+}
+
+/// A frame the magic does not vouch for: the program pointed its stack pointer somewhere else, and gets the SIGSEGV it
+/// asked for.
+/// Safety: `t` is the current thread.
+unsafe fn badFrame(t: *mut thread, addr: u64) -> i64 {
+    let info = Info { sig: SIGSEGV, source: SIGSRC_FAULT, faultAddr: addr, code: 1, senderPid: 0, senderUid: 0, status: 0 };
+    signal_send_thread(t, SIGSEGV, borrow info as *Info as *signal_info);
+    let th = Ptr.toBorrowMut(t);
+    th.syscall_nr = SIGNAL_NO_RESTART;
+    return -EFAULT as i64;
+}
+
+/// sigreturn(): the frame below the stack pointer, checked, then the interrupted registers back.
+/// Safety: the dispatcher's.
+@export("sys_sigreturn")
+unsafe fn sigreturn(a: *mut syscall_args) -> i64 {
+    let t = thread_current();
+    let sysFrame = Ptr.toBorrow(a as *syscall_args).frame;
+    let l = layout();
+    var buf = [0u64; FRAME_MAX];
+    let w = borrow mut buf[0..l.words];
+    // The registers of the call go where the frame's will: only arch_sigreturn_frame reads them, before the frame is
+    // copied over them.
+    arch_user_regs_from_syscall(sysFrame as *void, w.ptr as *mut arch_user_regs);
+    let addr = arch_sigreturn_frame(w.ptr as *arch_user_regs);
+    if (copy_from_user(w.ptr as *mut void, addr, l.words * 8) != 0 || w[0] != FRAME_MAGIC) {
+        return badFrame(t, addr);
+    }
+    // The FP/SIMD image goes back only if the frame still carries one -- a handler is free to have used vector
+    // registers of its own, and the interrupted code's are what it must find on return. An image larger than the
+    // frame's room was never saved (fillFrame), and restoring one would read past the frame: the C did, for an
+    // architecture no build has (x86-64's image is 512 bytes, AArch64's 520).
+    let fpuLen = w[l.fpuLenAt] & 0xFFFFFFFF;
+    if (fpuLen != 0 && fpuLen == arch_user_fpu_image_size() as u64 && fpuLen <= FPU_MAX as u64) {
+        arch_user_fpu_image_restore(w[l.fpuAt..l.fpuAt + FPU_WORDS].ptr as *void);
+    }
+    // The core sanitises the flag register and marks the frame for a full restore, which is also what catches a
+    // program-chosen program counter the fast return path could not load.
+    let regs = w[2..2 + l.regs].ptr as *arch_user_regs;
+    signal_return(sysFrame, regs, w[1]);
+    // The restored result register belongs to the interrupted code; it is not this call's result and must not be
+    // restarted over.
+    let th = Ptr.toBorrowMut(t);
+    th.syscall_nr = SIGNAL_NO_RESTART;
+    return arch_user_regs_result(regs);
+}

@@ -830,7 +830,7 @@ struct process { ... struct sigaction_k *sigactions; uint64_t shared_pending; ..
   no frame builder: a handler can never run there, so every non-ignored
   signal terminates, as before.
 
-### The native signal ABI (`kernel/process/native_signal.c`)
+### The native signal ABI (`kernel/process/native_signal.cee`)
 
 The signal core above decides everything about a signal except the shape
 of the frame a handler runs on; that belongs to the personality. Where
@@ -847,6 +847,12 @@ struct native_sigframe {
     struct cosmo_siginfo info;      /* what the handler is told */
 };
 ```
+
+The file is CeeSafe since 2026-12-08. It writes and reads this frame as
+words, with the register area `sizeof(struct arch_user_regs)` long, so
+the bytes on a handler's stack are those of the C struct above; the C
+compiler checks the size and alignment of the registers and the layout
+of every record the calls take.
 
 - **Where it goes.** On the thread's own stack, below the red zone the
   ABI grants leaf functions, 16-byte aligned. There is no alternate
@@ -871,7 +877,7 @@ struct native_sigframe {
   and fails with `-EFAULT` leaving the registers alone) and
   `arch_sigreturn_frame(r)` (where `sigreturn` finds the frame: `rsp`
   on x86-64, `sp + 16` on AArch64), in `kernel/arch/<arch>/user.c`.
-  `native_signal.c` has no architecture conditional.
+  `native_signal.cee` has no architecture conditional.
 - **The FP/SIMD image.** Carried, and the frame records the length it
   carries rather than assuming it: a handler compiled by an ordinary
   toolchain uses vector registers, so without the image the interrupted
@@ -885,7 +891,10 @@ struct native_sigframe {
   pointer at bytes it wrote itself, so the magic is checked (a mismatch
   is `SIGSEGV` on the thread) and the registers go through the core's
   `signal_return`, which sanitises the flag register and marks the frame
-  for a full restore. The thread's `syscall_nr` is set to
+  for a full restore. The image goes back only if the frame's length is
+  the architecture's and fits the frame's 640 bytes; the C version
+  checked only the first, and would have read past the frame for an
+  image no architecture has. The thread's `syscall_nr` is set to
   `SIGNAL_NO_RESTART` so the restored result register is never mistaken
   for an `-EINTR` to restart.
 - **Opaque by design.** No uapi structure describes the frame, so

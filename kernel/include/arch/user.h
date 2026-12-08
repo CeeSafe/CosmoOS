@@ -112,7 +112,7 @@ void arch_user_regs_init_thread(struct arch_user_regs *r, uintptr_t entry, uintp
 /*
  * Entering a native signal handler (docs/kernel/process/design.md, "The
  * native signal ABI"). What the frame holds is generic
- * (kernel/process/native_signal.c); where it goes, how the handler gets
+ * (kernel/process/native_signal.cee); where it goes, how the handler gets
  * back, and which registers carry its arguments are the architecture's.
  *
  * arch_sigframe_place: the address a frame of `size` bytes is written at,

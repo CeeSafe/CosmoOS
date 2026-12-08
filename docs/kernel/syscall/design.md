@@ -19,7 +19,7 @@ subsystems they translate to; the rules are in `invariants.md`.
 | `kernel/syscall/uaccess.cee` | `user_range_ok`, `copy_from_user`, `copy_to_user`, `strncpy_from_user` |
 | `kernel/syscall/uaccesstest.cee` | self-tests `uaccess`, `uaccess-guard` |
 | `kernel-services/virtualization/hvsys.c` | the ten native virtualization handlers (`sys_vm_*`, `sys_vcpu_*`) |
-| `kernel/process/native_signal.c` | the four native signal handlers and `native_signal_frame` |
+| `kernel/process/native_signal.cee` | the four native signal handlers and `native_signal_frame` |
 | `compat/linux/syscalls.c` | `personality_linux` and its table (`docs/compat/linux/`) |
 
 The native table has an entry for every number below `SYS_COUNT` (106
@@ -60,7 +60,7 @@ through `arch_user_regs_*` (`arch_user_regs_set_result_in_frame`,
 dispatcher before the handler, read by `signal_deliver` to restart the
 call. `SIGNAL_NO_RESTART` (`~0`) in `syscall_nr` marks a call whose
 result register is not a result (`sigreturn`, `rt_sigreturn`, set in
-`kernel/process/native_signal.c` and `compat/linux/signal.c`).
+`kernel/process/native_signal.cee` and `compat/linux/sigcalls.cee`).
 
 **Per-process filter**: `struct process.syscall_mask[
 COSMO_SYSCALL_MASK_WORDS]` (8 words, 512 bits), bit N allowing call N in
