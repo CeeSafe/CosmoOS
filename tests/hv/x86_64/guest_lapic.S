@@ -11,7 +11,7 @@
  *   T  a one-shot timer (1 ms, divide by 1) through HLT (the handler)
  *   c  the current count of a 1 s timer is below its initial count
  *   x  x2APIC mode (APIC_BASE.EXTD): its ID MSR reads 0
- *   D  a TSC-deadline timer 2^21 TSC ticks out, through HLT (the handler)
+ *   D  a TSC-deadline timer 2^21 TSC ticks out, written over a pending far one, through HLT (the handler)
  * then OUT 0x80 to its owner, which sends an MSI for 0x50:
  *   M  the handler (EOI by the x2APIC MSR)
  * then OUT 0x81, done. A wrong value prints 'X' and does OUT 0x81.
@@ -104,6 +104,11 @@ _start:
     movl $0x832, %ecx                   /* LVT timer: TSC-deadline, vector 0x42 */
     movl $0x40042, %eax
     xorl %edx, %edx
+    wrmsr
+    rdtsc                               /* a deadline far out first, then the near one over it: */
+    addl $0x40000000, %eax              /* re-arming a pending timer (Linux does; it once panicked */
+    adcl $1, %edx                       /* the host: timer_start on a pending timer) */
+    movl $0x6E0, %ecx
     wrmsr
     rdtsc
     addl $0x200000, %eax

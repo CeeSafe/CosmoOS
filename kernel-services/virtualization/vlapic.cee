@@ -258,12 +258,21 @@ unsafe fn kick(v: *mut vcpu) {
     waitqueue_wake_all(haltQueue(v));
 }
 
+/// The host timer started `ns` from now, whether or not it is pending: timer_start on a pending timer is a kernel
+/// panic (timer.h), and the guest re-arms at will (a TSC deadline written over a pending one). Under the vCPU's lock,
+/// as every start here is, so the cancel and the start are one step for the callback too.
+/// Safety: `v` is a live vCPU, its lock held.
+unsafe fn restart(v: *mut vcpu, ns: u64) {
+    let _ = timer_cancel(timerOf(v));
+    timer_start(timerOf(v), ns);
+}
+
 /// Arm the host timer `ns` from now (the lock held).
 /// Safety: `v` is a live vCPU with an APIC, its lock held.
 unsafe fn arm(v: *mut vcpu, l: borrow mut Lapic, now: u64, ns: u64) {
     l.armed = true;
     l.dueNs = now + ns;
-    timer_start(timerOf(v), ns);
+    restart(v, ns);
 }
 
 /// Disarm (the lock held). A callback already running finds `armed` false and does nothing.
@@ -284,7 +293,7 @@ unsafe fn expire(t: *mut timer, arg: *mut void) {
     if (l.armed) {
         let now = clock_now_ns();
         if (now < l.dueNs) {
-            timer_start(t, l.dueNs - now); // early: the rest of the wait
+            restart(v, l.dueNs - now); // early: the rest of the wait
         } else {
             let entry = l.lvt[LVT_TIMER];
             if ((entry & LVT_MASKED) == 0) {
@@ -297,7 +306,7 @@ unsafe fn expire(t: *mut timer, arg: *mut void) {
                 let period = l.initial as u64 * divisor(l.divide);
                 l.startNs = l.dueNs;
                 l.dueNs += period;
-                timer_start(t, if (l.dueNs > now) l.dueNs - now else 1);
+                restart(v, if (l.dueNs > now) l.dueNs - now else 1);
             } else {
                 l.armed = false;
                 if (mode == TIMER_TSC_DEADLINE) {
