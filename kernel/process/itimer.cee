@@ -1,0 +1,147 @@
+// itimer.cee - ITIMER_REAL: SIGALRM after a delay, and again every interval (setitimer, alarm;
+// docs/kernel/process/design.md, "Interval timer"). itimer.c, ported as it was: the CeeSafe rule's offset for roadmap
+// 2.0 VM4's lines in kernel/.
+//
+// One kernel timer per process. The callback runs in interrupt context, re-arms itself by the interval and sends
+// SIGALRM -- signal_send takes only the process's spinlock and wakes, which the terminal's ^C already does from
+// interrupt context (tty_input). The setters hold itimer_lock and cancel synchronously before re-arming, so a start
+// never meets a pending timer, and exit cancels synchronously, so no callback can touch a process after it is freed.
+// The deadline and the interval are read and written atomically (relaxed), as the C did.
+
+@header("kernel/process.h", "kernel/signal.h", "kernel/timer.h")
+extern "C" {
+    struct timer {
+        expires_ns: u64;
+    }
+    struct process {
+        itimer: timer;
+        itimer_lock: mutex;
+        itimer_expires_ns: u64;
+        itimer_interval_ns: u64;
+    }
+    struct signal_info;
+    @cvalue("SIGALRM")
+    const SIGALRM: i32 = 14;
+    @cvalue("SIGSRC_KERNEL")
+    const SIGSRC_KERNEL: u32 = 3;
+    @cvalue(
+        "sizeof(struct signal_info) == 32 && offsetof(struct signal_info, sig) == 0 && offsetof(struct signal_info, source) == 4 && offsetof(struct signal_info, fault_addr) == 8 && offsetof(struct signal_info, code) == 16 && offsetof(struct signal_info, sender_pid) == 20 && offsetof(struct signal_info, sender_uid) == 24 && offsetof(struct signal_info, status) == 28 && sizeof(enum signal_source) == 4",
+    )
+    const SIGNAL_INFO_LAYOUT: bool = true;
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+    fn clock_deadline_ns(budgetNs: u64) -> u64;
+    fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
+}
+
+/// A struct signal_info (SIGNAL_INFO_LAYOUT).
+struct Info {
+    sig: i32;
+    source: u32;
+    faultAddr: u64;
+    code: u32;
+    senderPid: u32;
+    senderUid: u32;
+    status: i32;
+}
+
+/// Safety: `p` is a live process.
+unsafe fn timerOf(p: *mut process) -> *mut timer => borrow mut Ptr.toBorrowMut(p).itimer as *mut timer;
+
+/// Safety: `p` is a live process.
+unsafe fn lockOf(p: *mut process) -> *mut mutex => borrow mut Ptr.toBorrowMut(p).itimer_lock as *mut mutex;
+
+/// The deadline's word (0 disarmed) or the interval's.
+/// Safety: `p` is a live process.
+unsafe fn expiresWord(p: *mut process) -> *mut u64 => borrow mut Ptr.toBorrowMut(p).itimer_expires_ns as *mut u64;
+
+/// Safety: `p` is a live process.
+unsafe fn intervalWord(p: *mut process) -> *mut u64 => borrow mut Ptr.toBorrowMut(p).itimer_interval_ns as *mut u64;
+
+/// A relaxed atomic load, and store, of one of those words.
+/// Safety: `w` is a live process's word.
+unsafe fn load(w: *mut u64) -> u64 => Ptr.toBorrow(w as *AtomicU64).loadWith(LoadOrdering.Relaxed);
+
+/// Safety: as load.
+unsafe fn store(w: *mut u64, v: u64) {
+    Ptr.toBorrow(w as *AtomicU64).storeWith(v, StoreOrdering.Relaxed);
+}
+
+/// The timer's callback, in interrupt context: re-arm by the interval, or disarm; then SIGALRM.
+/// Safety: `arg` is the process the timer was set up for, alive until its exit cancels the timer synchronously.
+@callback
+unsafe fn fire(t: *mut timer, arg: *mut void) {
+    let p = arg as *mut process;
+    let iv = load(intervalWord(p));
+    if (iv != 0) {
+        store(expiresWord(p), clock_deadline_ns(iv));
+        timer_start(t, iv);
+    } else {
+        store(expiresWord(p), 0);
+    }
+    let info = Info { sig: SIGALRM, source: SIGSRC_KERNEL, faultAddr: 0, code: 0, senderPid: 0, senderUid: 0, status: 0 };
+    let _ = signal_send(p, SIGALRM, borrow info as *Info as *signal_info);
+}
+
+/// Safety: `p` is a process being made.
+@export("process_itimer_init")
+unsafe fn init(p: *mut process) {
+    timer_setup(timerOf(p), fire, p as *mut void);
+    mutex_init(lockOf(p), "itimer\0".ptr as *CChar);
+}
+
+/// The time left, never 0 for an armed timer whose callback has not run. The deadline is in clock_deadline_ns's
+/// domain (timer.h), which a migration between arming and asking does not change; "now" is read in the same domain,
+/// as clock_deadline_ns(0).
+/// Safety: `p` is a live process.
+unsafe fn remaining(p: *mut process) -> u64 {
+    let exp = load(expiresWord(p));
+    if (exp == 0) {
+        return 0;
+    }
+    let now = clock_deadline_ns(0);
+    return if (exp > now) exp - now else 1;
+}
+
+/// setitimer(ITIMER_REAL): `valueNs` 0 disarms; the old setting into `oldValue` and `oldInterval` when not null.
+/// Safety: `p` is a live process; the out-pointers are null or writable.
+@export("process_itimer_set")
+unsafe fn set(p: *mut process, valueNs: u64, intervalNs: u64, oldValue: *mut u64, oldInterval: *mut u64) {
+    mutex_lock(lockOf(p));
+    let _ = timer_cancel_sync(timerOf(p)); // re-cancels if the callback re-armed meanwhile
+    if (!oldValue.isNull()) {
+        oldValue.write(remaining(p));
+    }
+    if (!oldInterval.isNull()) {
+        oldInterval.write(load(intervalWord(p)));
+    }
+    if (valueNs != 0) {
+        store(intervalWord(p), intervalNs);
+        store(expiresWord(p), clock_deadline_ns(valueNs));
+        timer_start(timerOf(p), valueNs);
+    } else {
+        store(intervalWord(p), 0);
+        store(expiresWord(p), 0);
+    }
+    mutex_unlock(lockOf(p));
+}
+
+/// getitimer(ITIMER_REAL).
+/// Safety: `p` is a live process; `value` and `iv` are writable.
+@export("process_itimer_get")
+unsafe fn get(p: *mut process, value: *mut u64, iv: *mut u64) {
+    mutex_lock(lockOf(p));
+    value.write(remaining(p));
+    iv.write(load(intervalWord(p)));
+    mutex_unlock(lockOf(p));
+}
+
+/// At exit: cancelled synchronously, so no callback touches the process after it is freed.
+/// Safety: `p` is a live process.
+@export("process_itimer_stop")
+unsafe fn stop(p: *mut process) {
+    let _ = timer_cancel_sync(timerOf(p));
+    store(intervalWord(p), 0);
+    store(expiresWord(p), 0);
+}

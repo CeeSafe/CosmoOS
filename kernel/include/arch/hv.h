@@ -80,7 +80,7 @@ struct hv_exit {
             uint8_t seg;
             uint64_t next_rip;   /* the instruction after the I/O */
         } io;
-        struct {
+        struct hv_exit_mmio {
             uint64_t gpa;
             uint64_t value;      /* a write's value, masked to size */
             uint8_t size;        /* 1, 2, 4, 8 -- or 0: the backend could not describe the access */
@@ -89,6 +89,7 @@ struct hv_exit {
             bool write;
             bool sse;            /* a read sign-extends (ldrsb/ldrsh/ldrsw) */
             bool sf;             /* the destination is the full register; clear: its low 32 bits, upper zeroed */
+            uint8_t dst;         /* x86: the destination's bytes (MOVZX/MOVSX extend `size` to it; mmiodec.cee) */
         } mmio;
         struct {
             uint32_t index;

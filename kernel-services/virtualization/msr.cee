@@ -1,0 +1,111 @@
+// msr.cee - MSR emulation for a vCPU (docs/kernel-services/virtualization/design.md, "The run loop" and "The x86
+// guest platform", §2). vcpu.c's vcpu_emulate_msr, ported as it was: the CeeSafe rule's offset for roadmap 2.0 VM4's
+// new lines in the run loop, and where the local APIC's MSRs go.
+//
+// RDMSR and WRMSR exit. EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
+// host's and not writable; APIC_BASE says an enabled local APIC at the default address, the bootstrap processor for
+// vCPU 0; MISC_ENABLE, MTRRcap, MTRRdefType and the microcode revision read as 0. The backend owns the segment bases,
+// the SYSCALL MSRs and PAT. Any other MSR is #GP, as on a CPU that does not have it; the first eight are logged.
+
+@header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct vm {
+        id: u32;
+    }
+    struct arch_hv_vcpu {}
+    struct vcpu {
+        vm: *mut vm;
+        index: u32;
+        arch: *mut arch_hv_vcpu;
+        msr_gp: u32;
+    }
+    fn arch_hv_vcpu_read_gpr(v: *mut arch_hv_vcpu, index: u32) -> u64;
+    fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
+    fn arch_hv_vcpu_guest_efer(v: *mut arch_hv_vcpu) -> u64;
+    fn arch_hv_vcpu_set_guest_efer(v: *mut arch_hv_vcpu, efer: u64) -> i32;
+    fn arch_hv_vcpu_msr(v: *mut arch_hv_vcpu, index: u32, write: bool, value: *mut u64) -> i32;
+    fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
+    fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
+    fn arch_hv_host_tsc() -> u64;
+}
+
+// arch/hv.h's register numbers.
+const HV_GPR_RAX: u32 = 0;
+const HV_GPR_RCX: u32 = 1;
+const HV_GPR_RDX: u32 = 2;
+const MSR_EFER: u32 = 0xC0000080;
+const MSR_TSC: u32 = 0x10;
+const MSR_APIC_BASE: u32 = 0x1B;
+const MSR_MISC_ENABLE: u32 = 0x1A0;
+const MSR_MTRRCAP: u32 = 0xFE;
+const MSR_MTRR_DEF_TYPE: u32 = 0x2FF;
+const MSR_UCODE_REV: u32 = 0x8B;
+const VECTOR_GP: u8 = 13;
+const EINVAL: i32 = 22;
+const ENOENT: i32 = 2;
+/// How many #GPs a vCPU logs.
+const GP_LOGGED: u32 = 8;
+
+/// #GP for an MSR the vCPU does not have; the first few logged, with the MSR's number.
+/// Safety: `p` is the running vCPU's.
+unsafe fn gp(p: borrow mut vcpu) {
+    if (p.msr_gp < GP_LOGGED) {
+        var buffer: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("hv: vm");
+        line.decimal(Ptr.toBorrow(p.vm).id as u64);
+        line.text(" vcpu");
+        line.decimal(p.index as u64);
+        line.text(": #GP for msr 0x");
+        line.hex(arch_hv_vcpu_read_gpr(p.arch, HV_GPR_RCX) & 0xFFFFFFFF, 1);
+        KernelLog.send(LogLevel.Debug, line);
+    }
+    p.msr_gp += 1;
+    arch_hv_vcpu_inject_exception(p.arch, VECTOR_GP, true, 0);
+}
+
+/// One RDMSR or WRMSR: 0 and the instruction passed, or -ENOENT and #GP injected.
+/// Safety: `v` is the running vCPU, under its run lock.
+@export("vcpu_emulate_msr")
+unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
+    let p = Ptr.toBorrowMut(v);
+    let arch = p.arch;
+    var value: u64 = 0;
+    if (write) {
+        value = (arch_hv_vcpu_read_gpr(arch, HV_GPR_RDX) << 32) | (arch_hv_vcpu_read_gpr(arch, HV_GPR_RAX) & 0xFFFFFFFF);
+    }
+    var rc: i32 = 0;
+    if (index == MSR_EFER) {
+        if (write) {
+            rc = arch_hv_vcpu_set_guest_efer(arch, value);
+        } else {
+            value = arch_hv_vcpu_guest_efer(arch);
+        }
+    } else if (index == MSR_TSC) {
+        if (write) {
+            rc = -EINVAL;
+        } else {
+            value = arch_hv_host_tsc();
+        }
+    } else if (index == MSR_APIC_BASE) {
+        if (!write) {
+            value = 0xFEE00800 | (if (p.index == 0) 0x100u64 else 0u64);
+        }
+    } else if (index == MSR_MISC_ENABLE || index == MSR_MTRRCAP || index == MSR_MTRR_DEF_TYPE || index == MSR_UCODE_REV) {
+        if (!write) {
+            value = 0;
+        }
+    } else {
+        rc = arch_hv_vcpu_msr(arch, index, write, borrow mut value as *mut u64);
+    }
+    if (rc != 0) {
+        gp(p);
+        return -ENOENT;
+    }
+    if (!write) {
+        arch_hv_vcpu_write_gpr(arch, HV_GPR_RAX, value & 0xFFFFFFFF);
+        arch_hv_vcpu_write_gpr(arch, HV_GPR_RDX, value >> 32);
+    }
+    arch_hv_vcpu_advance_rip(arch, 2);
+    return 0;
+}

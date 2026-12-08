@@ -307,7 +307,7 @@ struct process {
      * names nothing. Under `lock`; set by chroot, cleared by exec,
      * inherited by fork. */
     bool chrooted_since_exec;
-    /* ITIMER_REAL (setitimer, alarm; kernel/process/itimer.c): SIGALRM at
+    /* ITIMER_REAL (setitimer, alarm; kernel/process/itimer.cee): SIGALRM at
      * expiry, re-armed by the interval. itimer_lock serialises the setters;
      * the callback reads the two words atomically. A fork starts disarmed;
      * exec keeps it, as POSIX does; exit cancels it before the process can
@@ -754,7 +754,7 @@ void process_last_thread_gone(struct process *p);
 unsigned process_count(void);
 /* The pid most recently given out (/proc/loadavg); 0 before the first. */
 pid_t process_last_pid(void);
-/* ITIMER_REAL (kernel/process/itimer.c). set: `value` 0 disarms (and the
+/* ITIMER_REAL (kernel/process/itimer.cee). set: `value` 0 disarms (and the
  * interval with it); the previous remaining time and interval come back in
  * `old_value`/`old_interval` when non-NULL. get: the remaining time (0 when
  * disarmed) and the interval. stop: at exit, synchronously. */

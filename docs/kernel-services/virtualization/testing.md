@@ -368,6 +368,18 @@ the per-run results are in
   doorbell (a write to port 0x92) is an ioevent, counted 1 on its eventfd
   with the run not exiting for it; an irqfd's signal reaches the guest's
   handler for vector 0x41.
+- **`hv-guest-mmio`** (`hvtest_x86.cee`, `guest_mmio.S`; VM4): the decoder
+  alone (`hv_x86_decode`) on 26 encodings -- each MOV form, the prefixes,
+  REX, 16/32/64-bit addressing with SIB, displacements and RIP-relative,
+  and five that must stay undecoded (REP MOVSD, OR, a register operand, a
+  cut-short instruction, `40` in 32-bit code) -- even without a backend;
+  then a 32-bit guest running from an address only its paging maps: its
+  MOVs to a kernel device at 0x10000000 complete with no exit (the
+  device records a register's and an immediate's write; reads land in
+  EBX, CX, DH, by MOVSX and by MOVZX as x86 lands them), a read and a
+  write at 0x20000000 come to the owner described (size 4, then size 2
+  with 0xBEEF) and the owner's answer reaches EAX, and an `OR` there
+  comes with size 0. Console `abcdefgh`.
 - **`vmmtest`** (`userland/system/vmmtest.cee`, run by `rc.test`; the boot
   harness requires `HVTEST: vmm ok` on x86-64): the acceptance, through the
   system calls as an engine makes them -- a ramfs file it maps backs the

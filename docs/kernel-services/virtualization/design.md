@@ -480,8 +480,8 @@ destination width if the load was `ldrsb`/`ldrsh`/`ldrsw` (`ISS.SSE`),
 the upper 32 bits cleared for a `W` destination (`ISS.SF` clear),
 discarded for register 31 -- and steps over the instruction; the run goes
 on with no exit. An access the hardware did not describe (`size` 0: a
-pair, an exclusive; and every x86 MMIO exit, since neither x86 backend
-decodes the instruction) goes to the owner as it always did. A read the
+pair, an exclusive; on x86, an instruction `mmiodec.cee` does not decode,
+VM4 §1) goes to the owner as it always did. A read the
 owner answers -- `x->mmio.value` set, then `vcpu_run` again -- is
 completed by the same function, so the two paths cannot disagree; an
 owner that sets the registers itself instead cancels the completion with
@@ -1520,6 +1520,78 @@ the destination is the vCPU whose index is that id (CPUID 1 reports a
 vCPU's index as its initial APIC id), and the vector is made pending
 there as `SYS_vcpu_irq` makes it. Fixed delivery mode only; a vector below
 32 is `-EINVAL`. AArch64 needs the GIC ITS and refuses with `-ENOTSUP`.
+
+## The x86 guest platform (roadmap 2.0 VM4)
+
+What a stock x86 guest kernel needs of the machine, split as KVM's split
+irqchip splits it (the owner's choice, 2026-12-07): the guest's **local
+APIC and its TSC-deadline timer in the kernel**, in CeeSafe, because they
+are per-vCPU and on the hot path of every interrupt and every timer; the
+**IOAPIC, PIT, HPET, RTC and the ACPI tables in the engine** (CeeVM's
+`cosmoengine`), which reach a local APIC as MSIs (`SYS_vm_msi`). The
+acceptance: a Linux x86-64 guest boots to a shell over PCI with virtio,
+in QEMU and on the VMX host.
+
+### 1. Decoded MMIO exits (`mmiodec.cee`)
+
+An x86 nested page fault names the guest-physical address and the
+direction, nothing else: neither SVM (whose decode assists' instruction
+bytes are not relied on, VMX has none) nor VMX says the width, the
+register or a write's value. Until VM4 every x86 MMIO exit went to the
+owner with `size` 0, and no device in the kernel could take one. A local
+APIC in the kernel needs them described, and so does every owner device
+model, so the kernel describes them -- once, for both.
+
+**Where.** The run loop, on an `HV_EXIT_MMIO` with `size` 0 on x86-64,
+calls `hv_x86_mmio_decode`, which fills in the exit as the AArch64
+backend fills it from `ESR_EL2`. From there the path is the one AArch64
+has: a kernel device may complete it (`vmdev_mmio`), or it goes to the
+owner described, and the owner's answer to a read is completed on its
+next `vcpu_run`.
+
+**The fetch.** The instruction is read at `CS.base + RIP` (RIP alone in
+64-bit mode) through the guest's own paging -- `strio.cee`'s walk, none,
+32-bit, PAE and 4-level, exported as `hv_x86_read_linear` -- up to 15
+bytes, stopping at the first byte the walk cannot reach (an instruction
+that ends before it decodes; one that does not stays undecoded).
+
+**What is decoded.** The forms compilers emit for device registers:
+`MOV r/m,r` (88, 89), `MOV r,r/m` (8A, 8B), `MOV r/m,imm` (C6 /0, C7 /0),
+`MOV` with a memory offset (A0-A3), `MOVZX` (0F B6, 0F B7) and `MOVSX`
+(0F BE, 0F BF); with the operand- and address-size prefixes, segment
+overrides, LOCK, and REX in 64-bit mode, and the 16-, 32- and 64-bit
+ModRM, SIB and displacement forms (RIP-relative included). The operand
+and address sizes default from the mode: 64-bit (EFER.LMA and CS.L),
+CS.D, or 16-bit. Everything else -- `REP MOVS`/`STOS`, a read-modify-write
+(`OR`, `XCHG`, `CMPXCHG`), an SSE move -- keeps `size` 0 and is the
+owner's, as before. So does a decoded direction that disagrees with the
+fault's, which only a guest rewriting its code under the vCPU can cause.
+
+**The fields.** `size` the access (1, 2, 4, 8), `write`, `value` a
+write's value (the register's low bytes, or the immediate, sign-extended
+from 32 bits for a 64-bit `MOV r/m64,imm32`), `insn_len` the length,
+`sse` a `MOVSX`, `reg` the register in x86's numbering (0 rAX to 15 r15;
+16 to 19 are AH, CH, DH and BH, an 8-bit operand's registers 4 to 7
+without REX), and `dst` the destination's width (`MOVZX`/`MOVSX` extend
+from `size` to it). `sf` is set for a 64-bit destination, for owners
+that read it as AArch64's.
+
+**Completing a read** (`hv_x86_mmio_load`), by x86's rules: an 8- or
+16-bit destination keeps the rest of the register (AH..BH: bits 15:8), a
+32-bit one zeroes the upper half, a 64-bit one is whole; `MOVSX` extends
+the sign, everything else zero-extends.
+
+**Not done.** A fault taken on the guest's own page-table walk (SVM's
+EXITINFO1 bit 33, VMX's exit qualification bit 8 clear) is decoded as if
+the faulting instruction's operand were at that address: a guest whose
+page tables are in MMIO. No guest does that; the backends could say so
+and leave it undecoded (a backlog line, VIRT-12).
+
+### 2. MSRs in CeeSafe (`msr.cee`)
+
+`vcpu_emulate_msr` moves from `vcpu.c` to CeeSafe unchanged, the CeeSafe
+rule's offset for the run loop's new lines; the local APIC's MSRs
+(x2APIC, TSC_DEADLINE) join it there.
 
 ## Testing strategy
 

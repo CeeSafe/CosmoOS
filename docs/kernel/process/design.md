@@ -1057,7 +1057,7 @@ Invariant P-S1 records the guard.
 
 ### Interval timer
 
-`ITIMER_REAL` (`kernel/process/itimer.c`), what `setitimer`, `getitimer`
+`ITIMER_REAL` (`kernel/process/itimer.cee`), what `setitimer`, `getitimer`
 and `alarm` reach (the ping unit: BusyBox `ping` sends every echo after
 the first from `SIGALRM`, and stopped after one reply while they were
 `-ENOSYS`). One kernel `struct timer` per process: its callback runs in

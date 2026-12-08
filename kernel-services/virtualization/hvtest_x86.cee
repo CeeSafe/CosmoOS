@@ -6,6 +6,9 @@
 //                     OUTS from an address only its paging maps (guest_string.S "STRbaxy", guest_string_pg.S "PAGE")
 //   hv-guest-smp-pio  two vCPUs of one VM at once, each on its own host CPU where they are real, writing 2000 words
 //                     to one kernel device model; every write lands once, in order (VIRT-3)
+//   hv-guest-mmio     MMIO exits described (VM4, mmiodec.cee): the decoder on 26 encodings in the three modes, then a
+//                     paged 32-bit guest's MOVs to a kernel device and to the owner, and one the kernel leaves to the
+//                     owner undecoded (guest_mmio.S prints "abcdefgh")
 //
 // Built on x86-64 only (kernel/arch/x86_64/arch.mk). A guest is made from the public API as hvtest.c's make_guest
 // makes one: 1 MiB at 0, the image at 0x1000, vCPU 0 entering there. The vCPU's registers and an exit are C state:
@@ -53,9 +56,23 @@ extern "C" {
         name: *CChar;
         pio_base: u16;
         pio_count: u16;
+        mmio_base: u64;
+        mmio_len: u64;
         pio: extern "C" fn(*mut vm_device, u16, bool, u32, *mut u32) -> i32;
+        mmio: extern "C" fn(*mut vm_device, u64, bool, u32, *mut u64) -> i32;
         priv: *mut void;
     }
+    /// An MMIO exit's description (arch/hv.h).
+    struct hv_exit_mmio {
+        value: u64;
+        size: u8;
+        reg: u8;
+        insn_len: u8;
+        write: bool;
+        sse: bool;
+        dst: u8;
+    }
+    fn hv_x86_decode(code: *u8, avail: usize, opDefault: u32, addrDefault: u32, out: *mut hv_exit_mmio) -> bool;
 
     @cname("hv_caps")
     fn hvCaps() -> *hv_caps;
@@ -96,6 +113,7 @@ const MEM_LEN: u64 = 1 << 20;
 const HV_VM_MEM_MAX: u64 = 1 << 40; // no limit beyond the VM's own regions: what make_guest asks for
 const EXIT_HLT: u32 = 1;
 const EXIT_IO: u32 = 2;
+const EXIT_MMIO: u32 = 3;
 const SCHED_PRIO_DEFAULT: i32 = 32;
 const REGS_WORDS: usize = 56;
 const EXIT_WORDS: usize = 8;
@@ -209,6 +227,14 @@ impl Exit {
     fn rep(borrow this) -> bool => truncate<u8>(this.w[2] >> 40) != 0;
     fn setValue(borrow mut this, value: u32) {
         this.w[3] = (this.w[3] & 0xFFFFFFFF00000000) | (value as u64);
+    }
+    // An MMIO exit: gpa at 16, write at 24, size 28, reg 29, sse 30, sf 31, value at 32.
+    fn gpa(borrow this) -> u64 => this.w[2];
+    fn mmioWrite(borrow this) -> bool => truncate<u32>(this.w[3]) != 0;
+    fn mmioSize(borrow this) -> u8 => truncate<u8>(this.w[3] >> 32);
+    fn mmioValue(borrow this) -> u64 => this.w[4];
+    fn setMmioValue(borrow mut this, value: u64) {
+        this.w[4] = value;
     }
 }
 
@@ -672,6 +698,220 @@ unsafe fn guestEvchan(reason: *mut *CChar) -> bool {
     kobject_put(irq);
     if (!ok) {
         return failed(reason, why);
+    }
+    return true;
+}
+
+// --- hv-guest-mmio (VM4) ---
+
+/// What hv_x86_decode must say of the `n` bytes packed little-endian in `lo` and `hi`, in a mode (default operand and
+/// address sizes); `len` 0: that it does not decode them. A write's value is checked for an immediate (reg 31).
+struct Case {
+    lo: u64;
+    hi: u64;
+    n: usize;
+    op: u32;
+    addr: u32;
+    len: u8;
+    size: u8;
+    dst: u8;
+    reg: u8;
+    write: bool;
+    sse: bool;
+    value: u64;
+}
+
+const LM: u32 = 8; // 64-bit mode: operand 4, address 8
+const PM: u32 = 4; // 32-bit code: 4, 4
+const RM: u32 = 2; // 16-bit code: 2, 2
+
+fn c(lo: u64, hi: u64, n: usize, addr: u32, len: u8, size: u8, dst: u8, reg: u8, write: bool, sse: bool, value: u64) -> Case =>
+    Case { lo: lo, hi: hi, n: n, op: if (addr == RM) 2 else 4, addr: addr, len: len, size: size, dst: dst, reg: reg,
+           write: write, sse: sse, value: value };
+
+/// Not decoded.
+fn no(lo: u64, n: usize, addr: u32) -> Case => c(lo, 0, n, addr, 0, 0, 0, 0, false, false, 0);
+
+/// Safety: none beyond hv_x86_decode's, which reads `n` (at most 15) bytes of a local.
+unsafe fn decodesAs(k: borrow Case) -> bool {
+    var code = [0u8; 16];
+    var i: usize = 0;
+    while (i < 16) {
+        let word = if (i < 8) k.lo else k.hi;
+        code[i] = truncate<u8>(word >> (8 * (i % 8) as u64));
+        i += 1;
+    }
+    var slot = [0u64; 4];
+    let out = borrow mut slot as *mut [u64; 4] as *mut hv_exit_mmio;
+    let ok = hv_x86_decode(borrow code as *[u8; 16] as *u8, k.n, k.op, k.addr, out);
+    if (k.len == 0) {
+        return !ok;
+    }
+    let d = Ptr.toBorrow(out as *hv_exit_mmio);
+    return ok && d.insn_len == k.len && d.size == k.size && d.dst == k.dst && d.reg == k.reg && d.write == k.write &&
+        d.sse == k.sse && (k.reg != 31 || d.value == k.value);
+}
+
+/// The decoder alone, on encodings of each form, prefix and addressing in the three modes. The index of the first case
+/// it gets wrong, or -1.
+/// Safety: as decodesAs.
+unsafe fn decoderWrong() -> i32 {
+    let cases: [Case; 26] = [
+        c(0x0789, 0, 2, LM, 2, 4, 4, 0, true, false, 0),                       // mov [rdi], eax
+        c(0x078948, 0, 3, LM, 3, 8, 8, 0, true, false, 0),                     // mov [rdi], rax
+        c(0x08244C8944, 0, 5, LM, 5, 4, 4, 9, true, false, 0),                 // mov [rsp+8], r9d: REX.R, SIB, disp8
+        c(0x00001000058B, 0, 6, LM, 6, 4, 4, 0, false, false, 0),              // mov eax, [rip+0x1000]
+        c(0x04508966, 0, 4, LM, 4, 2, 2, 2, true, false, 0),                   // mov [rax+4], dx
+        c(0x016088, 0, 3, LM, 3, 1, 1, 16, true, false, 0),                    // mov [rax+1], ah
+        c(0x01708840, 0, 4, LM, 4, 1, 1, 6, true, false, 0),                   // mov [rax+1], sil: REX makes 6 SIL
+        c(0x208A, 0, 2, LM, 2, 1, 1, 16, false, false, 0),                     // mov ah, [rax]
+        c(0x08B60F, 0, 3, LM, 3, 1, 4, 1, false, false, 0),                    // movzx ecx, byte [rax]
+        c(0x10BF0F48, 0, 4, LM, 4, 2, 8, 2, false, true, 0),                   // movsx rdx, word [rax]
+        c(0x1234567800C7, 0, 6, LM, 6, 4, 4, 31, true, false, 0x12345678),     // mov dword [rax], 0x12345678
+        c(0xFFFFFFFF00C748, 0, 7, LM, 7, 8, 8, 31, true, false, 0xFFFFFFFFFFFFFFFF), // mov qword [rax], -1
+        c(0x7F0000010080C6, 0, 7, LM, 7, 1, 1, 31, true, false, 0x7F),         // mov byte [rax+0x100], 0x7f: disp32
+        c(0x00000010000000A1, 0, 9, LM, 9, 4, 4, 0, false, false, 0),          // mov eax, [moffs64]
+        c(0x10000000A167, 0, 6, LM, 6, 4, 4, 0, false, false, 0),              // 67: mov eax, [moffs32]
+        no(0xA5F3, 2, LM),                                                     // rep movsd
+        no(0x010883, 3, LM),                                                   // or dword [rax], 1
+        no(0xC08B, 2, LM),                                                     // mov eax, eax: no memory
+        no(0x1000058B, 4, LM),                                                 // cut short
+        c(0x100000000589, 0, 6, PM, 6, 4, 4, 0, true, false, 0),               // mov [0x10000000], eax
+        no(0x078940, 3, PM),                                                   // 40 is INC there, not REX
+        c(0x123403C766, 0, 5, PM, 5, 2, 2, 31, true, false, 0x1234),           // mov word [ebx], 0x1234
+        c(0x0789, 0, 2, RM, 2, 2, 2, 0, true, false, 0),                       // mov [bx], ax
+        c(0x1000A3, 0, 3, RM, 3, 2, 2, 0, true, false, 0),                     // mov [0x1000], ax
+        c(0x1000068966, 0, 5, RM, 5, 4, 4, 0, true, false, 0),                 // mov [0x1000], eax: disp16
+        c(0x24048967, 0, 4, RM, 4, 2, 2, 0, true, false, 0),                   // 67: mov [esp], ax with a SIB
+    ];
+    var i: usize = 0;
+    while (i < 26) {
+        if (!decodesAs(cases[i])) {
+            return truncate<i32>(i);
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// The kernel device at 0x10000000: reads give a pattern, writes are recorded (the first two).
+static mut MMIO_SLOT: [u64; 32] = [0; 32];
+static mut MMIO_WRITES: [u64; 6] = [0; 6]; // (gpa, size, value) twice
+static mut MMIO_NWRITES: u32 = 0;
+const MMIO_DEV: u64 = 0x10000000;
+const MMIO_OWNER: u64 = 0x20000000;
+const MMIO_PATTERN: u64 = 0xF1E2D3C4B5A69788;
+
+/// Safety: called by vmdev_mmio for the test VM's device range, one vCPU, under its run lock.
+@callback
+unsafe fn mmioDevice(d: *mut vm_device, gpa: u64, write: bool, size: u32, value: *mut u64) -> i32 {
+    if (write) {
+        if (MMIO_NWRITES < 2) {
+            let at = (MMIO_NWRITES * 3) as usize;
+            MMIO_WRITES[at] = gpa;
+            MMIO_WRITES[at + 1] = size as u64;
+            MMIO_WRITES[at + 2] = Ptr.toBorrow(value as *u64);
+        }
+        MMIO_NWRITES += 1;
+    } else {
+        put64(Ptr.toBorrowMut(value), MMIO_PATTERN);
+    }
+    return 0;
+}
+
+fn put64(slot: borrow mut u64, v: u64) {
+    slot = v;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_mmio")
+unsafe fn guestMmio(reason: *mut *CChar) -> bool {
+    let wrong = decoderWrong();
+    if (wrong >= 0) {
+        var out: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hv-mmio: the decoder got case ");
+        line.decimal(truncate<u64>(wrong));
+        line.text(" wrong");
+        KernelLog.send(LogLevel.Warn, line);
+        return failed(reason, "the decoder described an encoding wrongly\0");
+    }
+    if (noBackend(reason)) {
+        return true;
+    }
+    MMIO_SLOT = [0; 32];
+    MMIO_WRITES = [0; 6];
+    MMIO_NWRITES = 0;
+    let g = makeGuest("tests/hv/guest_mmio.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    let d = borrow mut MMIO_SLOT as *mut [u64; 32] as *mut vm_device;
+    let dev = Ptr.toBorrowMut(d);
+    dev.name = "mmio-test\0".ptr as *CChar;
+    dev.mmio_base = MMIO_DEV;
+    dev.mmio_len = 0x1000;
+    dev.mmio = mmioDevice;
+    if (vm_device_register(g.vm, d) != 0) {
+        dropGuest(g);
+        return failed(reason, "the device could not be registered\0");
+    }
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    if (vcpu_get_regs(g.v, rp) != 0) {
+        dropGuest(g);
+        return failed(reason, "vcpu_get_regs failed\0");
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.cr0 = 0x11; // PE | ET
+    flat(mut r.cs, 0x8, 0xC09B);
+    flat(mut r.ds, 0x10, 0xC093);
+    flat(mut r.es, 0x10, 0xC093);
+    flat(mut r.ss, 0x10, 0xC093);
+    flat(mut r.fs, 0x10, 0xC093);
+    flat(mut r.gs, 0x10, 0xC093);
+    r.rsp = 0x8000;
+    if (vcpu_set_regs(g.v, rp as *cosmo_vcpu_regs) != 0) {
+        dropGuest(g);
+        return failed(reason, "vcpu_set_regs refused protected mode\0");
+    }
+    var e = Exit.create();
+    // 1. The owner's read: described, answered, completed into EAX by the kernel on the next run.
+    let read = run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == MMIO_OWNER && !e.mmioWrite() &&
+        e.mmioSize() == 4;
+    if (!read) {
+        endedAt("hv-mmio: the owner's read", e);
+    }
+    e.setMmioValue(0xCAFEF00D);
+    // 2. The owner's write: described with its value; the next run passes it.
+    let wrote = read && run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == MMIO_OWNER + 4 && e.mmioWrite() &&
+        e.mmioSize() == 2 && e.mmioValue() == 0xBEEF;
+    if (read && !wrote) {
+        endedAt("hv-mmio: the owner's write", e);
+    }
+    // 3. OR is not decoded: size 0, and the owner steps over it itself.
+    let undescribed = wrote && run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == MMIO_OWNER + 8 &&
+        e.mmioSize() == 0;
+    if (wrote && !undescribed) {
+        endedAt("hv-mmio: the undecoded OR", e);
+    }
+    let skipped = undescribed && setRip(g.v, e.rip() + 7) == 0;
+    let halted = skipped && run(g.v, mut e) && e.kind() == EXIT_HLT;
+    if (skipped && !halted) {
+        endedAt("hv-mmio", e);
+    }
+    let consoleOk = consoleIs(g.vm, "hv-mmio", "abcdefgh");
+    dropGuest(g);
+    if (!read || !wrote) {
+        return failed(reason, "an access to no device did not come to the owner described\0");
+    }
+    if (!undescribed || !halted) {
+        return failed(reason, "the undecoded OR did not come to the owner with size 0\0");
+    }
+    if (!consoleOk) {
+        return failed(reason, "a read landed in its register wrongly\0");
+    }
+    let recorded = MMIO_NWRITES == 2 && MMIO_WRITES[0] == MMIO_DEV && MMIO_WRITES[1] == 4 &&
+        MMIO_WRITES[2] == 0x12345678 && MMIO_WRITES[3] == MMIO_DEV + 1 && MMIO_WRITES[4] == 1 && MMIO_WRITES[5] == 0x5A;
+    if (!recorded) {
+        return failed(reason, "the kernel device did not get the two writes as decoded\0");
     }
     return true;
 }

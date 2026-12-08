@@ -180,70 +180,17 @@ void vcpu_emulate_cpuid(struct vcpu *v)
     arch_hv_vcpu_advance_rip(v->arch, 2);
 }
 
-/* --- MSRs --- */
-
-#define MSR_EFER_ 0xC0000080u
-
-static void gp(struct vcpu *v)
-{
-    if (v->msr_gp++ < 8)
-        kdebug("hv: vm%u vcpu%u: #GP for msr 0x%x", v->vm->id, v->index,
-               (uint32_t)arch_hv_vcpu_read_gpr(v->arch, HV_GPR_RCX));
-    arch_hv_vcpu_inject_exception(v->arch, 13, true, 0);
-}
-
-int vcpu_emulate_msr(struct vcpu *v, uint32_t index, bool write)
-{
-    uint64_t value = 0;
-    if (write)
-        value = (arch_hv_vcpu_read_gpr(v->arch, HV_GPR_RDX) << 32) |
-                (arch_hv_vcpu_read_gpr(v->arch, HV_GPR_RAX) & 0xFFFFFFFFull);
-    int rc = 0;
-    switch (index) {
-    case MSR_EFER_:
-        if (write)
-            rc = arch_hv_vcpu_set_guest_efer(v->arch, value);
-        else
-            value = arch_hv_vcpu_guest_efer(v->arch);
-        break;
-    case 0x10:                                /* TSC: the host's */
-        if (write)
-            rc = -EINVAL;
-        else
-            value = arch_hv_host_tsc();
-        break;
-    case 0x1B:                                /* APIC_BASE: enabled, default address, BSP for vcpu 0 */
-        if (!write)
-            value = 0xFEE00800ull | (v->index == 0 ? 0x100 : 0);
-        break;
-    case 0x1A0:                               /* MISC_ENABLE */
-    case 0xFE:                                /* MTRRcap */
-    case 0x2FF:                               /* MTRRdefType */
-    case 0x8B:                                /* microcode revision */
-        if (!write)
-            value = 0;
-        break;
-    default:
-        rc = arch_hv_vcpu_msr(v->arch, index, write, &value);
-        break;
-    }
-    if (rc) {
-        gp(v);
-        return -ENOENT;
-    }
-    if (!write) {
-        arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RAX, value & 0xFFFFFFFFull);
-        arch_hv_vcpu_write_gpr(v->arch, HV_GPR_RDX, value >> 32);
-    }
-    arch_hv_vcpu_advance_rip(v->arch, 2);
-    return 0;
-}
-
+/* --- MSRs: msr.cee --- */
 
 /* --- the run loop --- */
 
-void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, unsigned reg, uint64_t value)
+void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, unsigned dst, unsigned reg, uint64_t value)
 {
+#if defined(ARCH_X86_64)
+    (void)sf;
+    hv_x86_mmio_load(v->arch, size, sse, dst, reg, value);   /* x86's rules (mmiodec.cee) */
+#else
+    (void)dst;
     if (reg >= 31)
         return;   /* XZR: the load had no destination */
     if (size < 8)
@@ -256,6 +203,7 @@ void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, uns
     if (!sf)
         value &= 0xFFFFFFFFull;   /* a write to Wt zeroes the upper half */
     arch_hv_vcpu_write_gpr(v->arch, reg, value);
+#endif
 }
 
 static void fill_common(struct vcpu *v, struct cosmo_vm_exit *x, uint32_t kind)
@@ -350,7 +298,7 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
          * the registers itself instead cancelled this in vcpu_set_regs. */
         uint64_t value = x->kind == COSMO_VM_EXIT_MMIO ? x->mmio.value : 0;
         hv_mmio_complete_read(v, v->mmio_completion.size, v->mmio_completion.sse, v->mmio_completion.sf,
-                              v->mmio_completion.reg, value);
+                              v->mmio_completion.dst, v->mmio_completion.reg, value);
         arch_hv_vcpu_advance_rip(v->arch, v->mmio_completion.insn_len);
         v->mmio_completion.pending = false;
     }
@@ -533,10 +481,14 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
              * run goes on: no exit. An access no device claims -- or one
              * with size 0, which nothing here can complete -- goes to the
              * owner, now carrying everything it needs to be the device. */
+#if defined(ARCH_X86_64)
+            if (e.mmio.size == 0)
+                hv_x86_mmio_decode(vm, v->arch, &e.mmio);   /* the instruction, decoded (mmiodec.cee) */
+#endif
             uint64_t value = e.mmio.value;
             if (e.mmio.size && vmdev_mmio(vm, e.mmio.gpa, e.mmio.write, e.mmio.size, &value) == 0) {
                 if (!e.mmio.write)
-                    hv_mmio_complete_read(v, e.mmio.size, e.mmio.sse, e.mmio.sf, e.mmio.reg, value);
+                    hv_mmio_complete_read(v, e.mmio.size, e.mmio.sse, e.mmio.sf, e.mmio.dst, e.mmio.reg, value);
                 arch_hv_vcpu_advance_rip(v->arch, e.mmio.insn_len);
                 continue;
             }
@@ -563,6 +515,7 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
                 v->mmio_completion.reg = e.mmio.write ? 31u : e.mmio.reg;
                 v->mmio_completion.sse = e.mmio.sse;
                 v->mmio_completion.sf = e.mmio.sf;
+                v->mmio_completion.dst = e.mmio.dst;
                 v->mmio_completion.insn_len = e.mmio.insn_len;
             }
             break;
