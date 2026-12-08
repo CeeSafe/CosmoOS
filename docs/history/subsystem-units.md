@@ -4114,3 +4114,15 @@ See the [history index](README.md).
   - flakes.md: the fourth sighting of `lxpty` check 35, on main's
     `bf424dc5`.
   - Report: `docs/audit/2026-12-08-cee-port-lz4-rtcdev-report.md`.
+- **CeeSafe port, user-facing ABI: the signalfd and the timer object**
+  (2026-12-08, `cee-abi-1`; the second porting unit's first PR, the
+  unit the owner chose after the first used its five):
+  - `kernel/io/signalfd.c` becomes `signalfd.cee`. Its read fills
+    `signalfd_siginfo` records through a bounds-checked slice of the
+    read buffer. `kernel/io/timerobj.c` (the timerfd's object) becomes
+    `timerobj.cee`, with its expiry callback `@context(irq)`.
+  - The C spinlocks and mutex stay, taken as before.
+  - Behaviour unchanged: 0 mismatches against `main`'s C on 200000 host
+    cases each. A one-constant mutant gave 22820 mismatches for the
+    signalfd and 25417 for the timer object.
+  - Report: `docs/audit/2026-12-08-cee-abi-signalfd-timerobj-report.md`.

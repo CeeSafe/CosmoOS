@@ -189,7 +189,7 @@ unsafe fn eventfd2(a: *mut syscall_args) -> i64 => eventfdCommon(argU32(a, 0), a
 @export("lx_eventfd")
 unsafe fn eventfd(a: *mut syscall_args) -> i64 => eventfdCommon(argU32(a, 0), 0);
 
-/// signalfd: a signal-reading fd on the signalfd kobject (kernel/io/signalfd.c). See
+/// signalfd: a signal-reading fd on the signalfd kobject (kernel/io/signalfd.cee). See
 /// docs/audit/next-subsystem-signalfd.md.
 ///
 /// Safety: in a process's thread.
@@ -237,7 +237,7 @@ unsafe fn signalfd4(a: *mut syscall_args) -> i64 => signalfdCommon(arg32(a, 0), 
 @export("lx_signalfd")
 unsafe fn signalfd(a: *mut syscall_args) -> i64 => signalfdCommon(arg32(a, 0), arg(a, 1), arg(a, 2), 0);
 
-/// timerfd: a waitable timer fd on the timer kobject (kernel/io/timerobj.c). See
+/// timerfd: a waitable timer fd on the timer kobject (kernel/io/timerobj.cee). See
 /// docs/audit/next-subsystem-timerfd.md.
 ///
 /// Safety: the dispatcher's.
