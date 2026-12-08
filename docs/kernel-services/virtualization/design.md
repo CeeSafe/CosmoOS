@@ -1195,7 +1195,17 @@ backend's structure so the two can be read side by side.
   MSRs; STAR, LSTAR, CSTAR, SFMASK and KERNEL_GS_BASE have no field, so
   the run swaps the guest's into the CPU with interrupts off and reads
   them back after the exit (until VM4 they were kept and never loaded: a
-  guest's SYSCALL entered the host's entry point).
+  guest's SYSCALL entered the host's entry point). TSC_AUX joins them
+  where the CPU has RDTSCP (VM5).
+- **Control registers.** The CR0 guest/host mask holds the fixed bits
+  and PE and PG; CR4's holds VMXE. So every mode switch exits (reason
+  28) and `crwrite.cee` does it: MOV to and from CR0, CR3 and CR4, CLTS
+  and LMSW, EFER.LMA following LME and PG, and the next entry's IA-32e
+  control following LMA, as KVM does. Before VM5 nothing handled the
+  exit (UEFI firmware's reset vector, setting CR0.NE, was the first
+  guest to switch modes itself), and a guest turning paging on with LME
+  entered long mode without the entry control: under Hyper-V's nested
+  VT-x the host wedged.
 - **Controls a guest's own kernel needs off or on.** No
   descriptor-table or INVLPG exiting (a guest's LGDT/LIDT/LLDT/LTR and
   INVLPG are its own under EPT, as on SVM); RDTSCP and INVPCID enabled
@@ -1207,7 +1217,10 @@ backend's structure so the two can be read side by side.
   already handles.
 - **Exits.** Reason codes map to `hv_exit`: 10 CPUID, 12 HLT, 30 IO
   (with the exit qualification decoded into port/size/direction/string/
-  rep), 31/32 MSR, 48 EPT violation → `HV_EXIT_MMIO`, 18 VMCALL →
+  rep; for INS/OUTS the instruction information's address size and
+  segment, except a 16-bit size in 64-bit mode, which Hyper-V reports
+  for every one: string I/O then takes the mode's), 28 CR access, 31/32
+  MSR, 48 EPT violation → `HV_EXIT_MMIO`, 18 VMCALL →
   `HV_EXIT_HYPERCALL`, 1 external interrupt → `HV_EXIT_INTR`, 2 triple
   fault → `HV_EXIT_SHUTDOWN`, everything else → `HV_EXIT_FAIL` with the
   reason and both qualification fields, as SVM reports unknown exits.
