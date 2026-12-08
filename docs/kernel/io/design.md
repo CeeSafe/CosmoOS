@@ -388,6 +388,18 @@ entry per object, parked for the call's duration): both are one call over
 a few objects named by the caller, the shape thread entries serve, and
 neither would be simpler as a persistent interest set.
 
+## Sources in CeeSafe
+
+The timer object (`kernel/io/timerobj.cee`, the timerfd) and the signalfd
+(`kernel/io/signalfd.cee`) are CeeSafe since 2026-12-08, with the same
+operations, locks and lock order as the C they replaced. Each takes its C
+spinlock around its own fields only, and nothing under it blocks,
+allocates or fails. The timer's expiry callback is `@context(irq)`, and
+its count and deadline arithmetic wraps as the C's did. Their killable
+waits go through `wait_floor_until_killable` (`wait_floor.c`). A
+signalfd record is a CeeSafe struct whose layout the C compiler checks
+against `struct lx_signalfd_siginfo`.
+
 ## What this gives the rest of the system
 
 - **Files, sockets, pipes, the console** work today through the two

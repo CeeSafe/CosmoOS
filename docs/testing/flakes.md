@@ -4861,6 +4861,28 @@ Provisional: a scheduling delay of the parent longer than the child's 20
 ms sleep. Watch for a second sighting; with one, have the probe report
 how long `spawnve` took to return and when the child sent its signal.
 
+Second to fifth sightings, 2026-12-08, all on hosts slower than this
+entry's: the owner's laptop (i7-4700HQ, WSL Debian 13 with CI's clang
+19.1.7 and QEMU 10.0.13). They came from the AArch64 debug boots at four
+CPUs of #561's matrix (`cee-abi-1` at `2c8e9487`): `QEMU_SMP=4 test`,
+`test-chaos` and `test-security`'s signed boot. Each failed status 52 in
+119-132 ms, with `process-user` over its 15 s bound (19.4-19.9 s) in the
+same boot. The control is main's `38fdfb4f`, the branch's base, on the
+same laptop with nothing else running: `QEMU_SMP=4 test` failed the same
+two, status 52 in 132 ms and `process-user` in 19,569 ms. Those boots
+ran their 531 self-tests in 241-256 s, against 146 s on the Mac. A
+Xeon D-2123IT server, timed in a capped container, took 268 s and failed
+`process-user` (21.1 s) but passed `signal-async`. The mechanism stands:
+on a host that slow, the parent does not reach its loop within the
+child's 20 ms. Two-CPU and one-CPU boots on the laptop passed. Not
+widened. The instrumentation this entry asked for is backlog TEST-33.
+
+Sixth sighting, the same day, on this Mac under load: `test-security`'s
+unverified boot of `2c8e9487` at four CPUs, status 52 in 279 ms. In that
+boot `process-user` took 14,435 ms, against 9,501 ms in the same run's
+signed boot. The load average was 13-14, from another job's Android NDK
+build and Spotlight indexing. The rerun passed (55 and 57 ms).
+
 ## `blk-irq-budget`: the device never had the next completion ready, 2026-10-13
 
 `SELFTEST: blk-irq-budget ... FAIL: check failed: the device had the next

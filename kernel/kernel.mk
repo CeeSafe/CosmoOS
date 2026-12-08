@@ -406,6 +406,9 @@ $(OUT)/compat/linux/lxstat.o $(OUT)/compat/linux/lxstat.analyzed: EXTRA_CFLAGS +
 $(OUT)/compat/linux/lxfd.o $(OUT)/compat/linux/lxfd.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxdir.o $(OUT)/compat/linux/lxdir.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxhooks.o $(OUT)/compat/linux/lxhooks.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
+# kernel/io/signalfd.c is generated from signalfd.cee the same way and includes linux_abi.h by name for the
+# signalfd_siginfo record.
+$(OUT)/kernel/io/signalfd.o $(OUT)/kernel/io/signalfd.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 
 # drivers/acpi/acpi_parse.c likewise, from acpi_parse.cee, away from the acpi_internal.h it includes.
 $(OUT)/drivers/acpi/acpi_parse.o $(OUT)/drivers/acpi/acpi_parse.analyzed: EXTRA_CFLAGS += -I$(ROOT)/drivers/acpi

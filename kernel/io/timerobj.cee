@@ -1,0 +1,351 @@
+// A timer as a submittable I/O object (a timerfd; kernel/include/kernel/timerobj.h), in CeeSafe.
+//
+// The object owns a kernel timer. Each expiry bumps a count and wakes the object's wait queue; if an interval was set,
+// the callback re-arms. A read returns the count since the last read and resets it, blocking until the first expiry
+// unless the caller (or the I/O ring) asked not to. Because it is a kobject with `ready`/`poll_wq`/`read`, it is
+// submittable to the ring as POLL or READ with no new op, and serves poll/select and a blocking read for free.
+//
+// Lifetime: `release` marks the object dying so the callback cannot re-arm, then `timer_cancel_sync` cancels the
+// pending timer and waits out a callback in flight before the object is freed -- the tcp-pcb-timer-free hazard
+// (docs/audit/next-subsystem-lifetime-windows.md). While an entry is parked in a ring the ring holds a reference, so
+// the object cannot be freed under it (docs/audit/next-subsystem-aio-timer.md).
+//
+// The locks are C's, taken and released here as in the C: `lock` (a spinlock, also taken by the expiry callback in
+// interrupt context) guards the count, the times and the flags, and nothing under it blocks, allocates or fails;
+// `op_lock` (a mutex the callback never takes) serialises settime's cancel and re-arm. The callback's arithmetic
+// wraps, as the C's unsigned arithmetic did. The killable wait goes through wait_floor.c.
+
+@header(
+    "kernel/errno.h",
+    "kernel/kmalloc.h",
+    "kernel/mutex.h",
+    "kernel/object.h",
+    "kernel/spinlock.h",
+    "kernel/string.h",
+    "kernel/timer.h",
+    "kernel/timerobj.h",
+    "kernel/wait.h",
+    "uapi/cosmo/syscall.h",
+)
+extern "C" {
+    @ctype("spinlock_t")
+    struct spinlock_t;
+    struct waitqueue;
+    struct mutex;
+    struct timer;
+    struct kobject_type {
+        name: *CChar;
+        release: extern "C" fn(*mut kobject);
+        flags: u32;
+    }
+    struct kobject {
+        @cname("type")
+        type_: *kobject_type;
+    }
+    struct kobject_io_type {
+        base: kobject_type;
+        read: extern "C" fn(*mut kobject, *mut void, usize) -> i64;
+        ready: extern "C" fn(*mut kobject) -> u32;
+        set_nonblock: extern "C" fn(*mut kobject, i32) -> i32;
+        poll_wq: extern "C" fn(*mut kobject, u32) -> *mut waitqueue;
+    }
+
+    fn spinlock_init(lock: *mut spinlock_t, name: *CChar);
+    @effects() // called by the expiry callback, in interrupt context
+    fn spin_lock_irqsave(lock: *mut spinlock_t) -> usize;
+    @effects() // called by the expiry callback, in interrupt context
+    fn spin_unlock_irqrestore(lock: *mut spinlock_t, state: usize);
+    fn mutex_init(m: *mut mutex, name: *CChar);
+    fn mutex_lock(m: *mut mutex);
+    fn mutex_unlock(m: *mut mutex);
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    @effects() // called by the expiry callback, in interrupt context
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn io_nonblocking(nonblock: bool) -> bool;
+    fn kobject_init(obj: *mut kobject, t: *kobject_type);
+    fn kzalloc(size: usize) -> *mut void;
+    fn kfree(p: *mut void);
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    @effects() // called by the expiry callback, in interrupt context
+    fn clock_now_ns() -> u64;
+    fn timer_setup(t: *mut timer, fn_: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    @effects() // called by the expiry callback, in interrupt context
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+
+    @cvalue("KOBJECT_TYPE_IO")
+    const KOBJECT_TYPE_IO: u32 = 1;
+    @cvalue("COSMO_IO_READABLE")
+    const COSMO_IO_READABLE: u32 = 1;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EAGAIN")
+    const EAGAIN: i64 = 11;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+}
+
+/// The object: a kobject, its timer and wait queue, `op_lock`, then `lock` and what it guards.
+struct timer_obj {
+    obj: kobject;
+    timer: timer;
+    wq: waitqueue;
+    op_lock: mutex; // serialises settime's cancel+re-arm (not taken by the callback)
+    lock: spinlock_t; // count, interval_ns, deadline_ns, armed, dying
+    count: u64; // expirations since the last read
+    interval_ns: u64; // 0 = one-shot
+    deadline_ns: u64; // monotonic time of the next expiry while armed
+    armed: bool; // a timer is pending (settime/gettime remaining)
+    dying: bool; // release in progress: the callback must not re-arm
+    nonblock: bool; // the object's non-blocking mode (set_nonblock)
+    realtime: bool; // the fd's clock is the wall clock (timerfd abs settime)
+}
+
+/// container_of(obj, struct timer_obj, obj).
+/// Safety: `obj` is a live timer object's.
+unsafe fn toOf(obj: *mut kobject) -> *mut timer_obj => (obj as *mut u8).sub(offsetOf<timer_obj>(obj)) as *mut timer_obj;
+
+/// Safety: `to` is a live timer object.
+unsafe fn lockOf(to: *mut timer_obj) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(to).lock as *mut spinlock_t;
+
+/// Safety: `to` is a live timer object.
+unsafe fn timerOf(to: *mut timer_obj) -> *mut timer => borrow mut Ptr.toBorrowMut(to).timer as *mut timer;
+
+/// Safety: `to` is a live timer object.
+unsafe fn queueOf(to: *mut timer_obj) -> *mut waitqueue => borrow mut Ptr.toBorrowMut(to).wq as *mut waitqueue;
+
+/// Safety: `to` is a live timer object.
+unsafe fn opLockOf(to: *mut timer_obj) -> *mut mutex => borrow mut Ptr.toBorrowMut(to).op_lock as *mut mutex;
+
+/// The time left until `o`'s next expiry at `now`, 0 when disarmed or due.
+fn remaining(o: borrow timer_obj, now: u64) -> u64 => if (o.armed && o.deadline_ns > now) o.deadline_ns - now else 0;
+
+/// The timer's expiry, in interrupt context.
+/// Safety: `arg` is the timer object the timer was set up with, live until release has waited this callback out.
+@callback
+@context(irq)
+unsafe fn fired(t: *mut timer, arg: *mut void) {
+    let to = arg as *mut timer_obj;
+    let s = spin_lock_irqsave(lockOf(to));
+    let o = Ptr.toBorrowMut(to);
+    if (o.dying) { // being released: do not touch a dying object
+        spin_unlock_irqrestore(lockOf(to), s);
+        return;
+    }
+    o.count = o.count.wrappingAdd(1);
+    if (o.interval_ns != 0) {
+        // Re-arm from the callback, and record the same now+interval the timer is armed for, so gettime's remaining
+        // cannot drift from it.
+        o.deadline_ns = clock_now_ns().wrappingAdd(o.interval_ns);
+        timer_start(timerOf(to), o.interval_ns);
+    } else {
+        o.armed = false; // a one-shot has fired: nothing pending
+    }
+    spin_unlock_irqrestore(lockOf(to), s);
+    waitqueue_wake_all(queueOf(to));
+}
+
+/// Safety: `obj` is a live timer object's.
+@callback
+unsafe fn ready(obj: *mut kobject) -> u32 {
+    let to = toOf(obj);
+    let s = spin_lock_irqsave(lockOf(to));
+    let r = if (Ptr.toBorrow(to as *timer_obj).count != 0) COSMO_IO_READABLE else 0;
+    spin_unlock_irqrestore(lockOf(to), s);
+    return r;
+}
+
+/// Safety: `obj` is a live timer object's.
+@callback
+unsafe fn pollQueue(obj: *mut kobject, events: u32) -> *mut waitqueue => queueOf(toOf(obj)); // only ever readable
+
+/// The wait's condition: an expiry since the last read.
+/// Safety: `arg` is a live timer object.
+@callback
+unsafe fn expired(arg: *mut void) -> bool => Ptr.toBorrow(arg as *timer_obj).count != 0;
+
+/// The expirations since the last read, as eight bytes; blocks for one unless non-blocking.
+/// Safety: `obj` is a live timer object's, `buf` a kernel buffer of `len` bytes, and unless non-blocking the caller
+/// may sleep.
+@callback
+unsafe fn read(obj: *mut kobject, buf: *mut void, len: usize) -> i64 {
+    let to = toOf(obj);
+    if (len < 8) {
+        return -EINVAL as i64;
+    }
+    let nb = io_nonblocking(Ptr.toBorrow(to as *timer_obj).nonblock);
+    var rc: i32 = 0;
+    while (rc == 0) {
+        let s = spin_lock_irqsave(lockOf(to));
+        let o = Ptr.toBorrowMut(to);
+        let c = o.count;
+        o.count = 0;
+        spin_unlock_irqrestore(lockOf(to), s);
+        if (c != 0) {
+            memcpy(buf, borrow c as *u64 as *void, 8);
+            return 8;
+        }
+        if (nb) {
+            return -EAGAIN;
+        }
+        rc = wait_floor_until_killable(queueOf(to), expired, to as *mut void);
+    }
+    return rc as i64; // killed while waiting
+}
+
+/// The mode before; `on` other than 0 or 1 only asks.
+/// Safety: `obj` is a live timer object's.
+@callback
+unsafe fn setNonblock(obj: *mut kobject, on: i32) -> i32 {
+    let to = toOf(obj);
+    let s = spin_lock_irqsave(lockOf(to));
+    let o = Ptr.toBorrowMut(to);
+    let prev: i32 = if (o.nonblock) 1 else 0;
+    if (on == 0 || on == 1) {
+        o.nonblock = on == 1;
+    }
+    spin_unlock_irqrestore(lockOf(to), s);
+    return prev;
+}
+
+/// Safety: `obj` is a timer object's whose last reference is gone; the caller may sleep.
+@callback
+unsafe fn release(obj: *mut kobject) {
+    let to = toOf(obj);
+    // Stop the callback re-arming, then cancel and wait out one in flight: after this the timer is disarmed and its
+    // callback is not running, so the object can be freed without a timer firing into freed memory.
+    let s = spin_lock_irqsave(lockOf(to));
+    let o = Ptr.toBorrowMut(to);
+    o.dying = true;
+    spin_unlock_irqrestore(lockOf(to), s);
+    timer_cancel_sync(timerOf(to));
+    kfree(to as *mut void);
+}
+
+static TIMER_TYPE: kobject_io_type = kobject_io_type {
+    base: kobject_type { name: "timer\0".ptr as *CChar, release: release, flags: KOBJECT_TYPE_IO },
+    read: read,
+    ready: ready,
+    set_nonblock: setNonblock,
+    poll_wq: pollQueue,
+};
+
+/// A zeroed object with its kobject, locks, queue and timer set up, not started; null when out of memory.
+/// Safety: the caller may allocate.
+unsafe fn alloc() -> *mut timer_obj {
+    let to = kzalloc(layoutOf<timer_obj>().size) as *mut timer_obj;
+    if (to.isNull()) {
+        return to;
+    }
+    let o = Ptr.toBorrowMut(to);
+    kobject_init(borrow mut o.obj as *mut kobject, borrow TIMER_TYPE.base as *kobject_type);
+    spinlock_init(lockOf(to), "timer\0".ptr as *CChar);
+    mutex_init(opLockOf(to), "timer-op\0".ptr as *CChar);
+    waitqueue_init(queueOf(to), "timer\0".ptr as *CChar);
+    return to;
+}
+
+/// Creates a timer armed to first expire after `initial_ns` (non-zero) and, if `interval_ns` is non-zero, to re-arm
+/// for that interval after each expiry. On success *out owns one reference; -EINVAL if `initial_ns` is zero.
+/// Safety: `out` is writable, and the caller may allocate.
+@export("timer_obj_create")
+unsafe fn create(initial_ns: u64, interval_ns: u64, out: *mut *mut kobject) -> i32 {
+    if (initial_ns == 0) {
+        return -EINVAL; // a timer must be armed; re-arm at create time
+    }
+    let to = alloc();
+    if (to.isNull()) {
+        return -ENOMEM;
+    }
+    let o = Ptr.toBorrowMut(to);
+    o.interval_ns = interval_ns;
+    timer_setup(timerOf(to), fired, to as *mut void);
+    o.deadline_ns = clock_now_ns().wrappingAdd(initial_ns);
+    o.armed = true;
+    timer_start(timerOf(to), initial_ns);
+    out.write(borrow mut o.obj as *mut kobject);
+    return 0;
+}
+
+/// Creates a disarmed timer object (a timerfd starts disarmed). On success *out owns one reference.
+/// Safety: `out` is writable, and the caller may allocate.
+@export("timer_obj_create_disarmed")
+unsafe fn createDisarmed(nonblock: bool, realtime: bool, out: *mut *mut kobject) -> i32 {
+    let to = alloc();
+    if (to.isNull()) {
+        return -ENOMEM;
+    }
+    let o = Ptr.toBorrowMut(to);
+    o.nonblock = nonblock;
+    o.realtime = realtime;
+    timer_setup(timerOf(to), fired, to as *mut void); // set up but not started
+    out.write(borrow mut o.obj as *mut kobject);
+    return 0;
+}
+
+/// Re-arms (`initial_ns` non-zero) or disarms an existing timer object, resetting its expiration count, and reports
+/// the previous remaining time and interval through the out-parameters (either may be null).
+/// Safety: `obj` is a live timer object's, the out-parameters null or writable, and the caller may sleep.
+@export("timer_obj_settime")
+unsafe fn settime(obj: *mut kobject, initial_ns: u64, interval_ns: u64, old_remaining_ns: *mut u64,
+                  old_interval_ns: *mut u64) {
+    let to = toOf(obj);
+    // Serialise the whole cancel-and-re-arm against another settime on the same fd: two could each finish
+    // timer_cancel_sync and then both call timer_start, and timer_start panics on an already-pending timer. The
+    // op_lock is a mutex the fire callback never takes, so cancelling under it cannot deadlock (the callback uses
+    // `lock`).
+    mutex_lock(opLockOf(to));
+    // Cancel any pending expiry *before* taking the spinlock: the fire callback takes that lock, so cancelling under
+    // it would deadlock (the release path cancels outside the lock for the same reason). After this the callback is
+    // neither pending nor running, so nothing re-arms the timer until the timer_start below.
+    timer_cancel_sync(timerOf(to));
+    let s = spin_lock_irqsave(lockOf(to));
+    let o = Ptr.toBorrowMut(to);
+    let now = clock_now_ns();
+    if (!old_remaining_ns.isNull()) {
+        old_remaining_ns.write(remaining(o, now));
+    }
+    if (!old_interval_ns.isNull()) {
+        old_interval_ns.write(o.interval_ns);
+    }
+    o.count = 0; // settime resets the expiration count (Linux)
+    o.interval_ns = interval_ns; // stored even when disarming: gettime reports it (Linux)
+    if (initial_ns != 0) {
+        o.deadline_ns = now.wrappingAdd(initial_ns);
+        o.armed = true;
+        timer_start(timerOf(to), initial_ns);
+    } else {
+        o.armed = false;
+    }
+    spin_unlock_irqrestore(lockOf(to), s);
+    mutex_unlock(opLockOf(to));
+}
+
+/// The remaining time until the next expiry (0 if disarmed) and the interval.
+/// Safety: `obj` is a live timer object's, and both outputs are writable.
+@export("timer_obj_gettime")
+unsafe fn gettime(obj: *mut kobject, remaining_ns: *mut u64, interval_ns: *mut u64) {
+    let to = toOf(obj);
+    let s = spin_lock_irqsave(lockOf(to));
+    let o = Ptr.toBorrow(to as *timer_obj);
+    let now = clock_now_ns();
+    remaining_ns.write(remaining(o, now));
+    interval_ns.write(o.interval_ns);
+    spin_unlock_irqrestore(lockOf(to), s);
+}
+
+/// Whether the fd's clock is the wall clock, for the absolute settime path.
+/// Safety: `obj` is a live timer object's.
+@export("timer_obj_is_realtime")
+unsafe fn isRealtime(obj: *mut kobject) -> bool => Ptr.toBorrow(toOf(obj) as *timer_obj).realtime;
+
+/// `obj` iff it is a timer object, else null: a Linux door confirms an fd is a timerfd before a settime/gettime.
+/// Safety: `obj` is null or a live object.
+@export("timer_obj_from_kobject")
+unsafe fn fromKobject(obj: *mut kobject) -> *mut kobject {
+    if (obj.isNull() || Ptr.toBorrow(obj as *kobject).type_ != borrow TIMER_TYPE.base as *kobject_type) {
+        return 0 as *mut kobject;
+    }
+    return obj;
+}

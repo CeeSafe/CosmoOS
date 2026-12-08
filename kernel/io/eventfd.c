@@ -6,7 +6,7 @@
  * resets it (or returns 1 and decrements, in semaphore mode) and wakes
  * writers; both block (or return -EAGAIN) when they cannot proceed. As a
  * kobject with read/write/ready/poll_wq it serves poll/select and blocking
- * read/write -- the same template as the timer object (kernel/io/timerobj.c).
+ * read/write -- the same template as the timer object (kernel/io/timerobj.cee).
  * See docs/audit/next-subsystem-eventfd.md.
  *
  * A note on the async I/O ring: readiness and reads ride it cleanly (a set
