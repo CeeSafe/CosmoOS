@@ -74,9 +74,9 @@ before the rebase onto #561's merge. Its code is the same; the rebase added only
 | `make host-test` (laptop) | PASS (34 checks) | PASS (34 checks) |
 | `make fuzz` (laptop) | PASS | PASS |
 | `make analyze` (laptop) | clean (13 baselined, 0 unexpected) | clean (13 baselined, 0 unexpected) |
-| Debug `make test`, `QEMU_SMP=1` | PASS 215.5 s (laptop) | PASS 177.5 s (Mac, before the rebase) |
+| Debug `make test`, `QEMU_SMP=1` | PASS 215.5 s (laptop) | not run |
 | Debug `make test`, `QEMU_SMP=2` (laptop) | PASS 227.1 s | not run |
-| Debug `make test`, `QEMU_SMP=4` | PASS 248.7 s (laptop; a firmware stall, retried by the harness) | PASS 197.8 s (Mac) |
+| Debug `make test`, `QEMU_SMP=4` (the default) | PASS 248.7 s (laptop; a firmware stall, retried by the harness) | PASS 197.8 s (Mac), and 177.5 s before the rebase |
 | `make test-smp2` (laptop) | PASS 229.8 s | not run |
 | `make test-chaos` | PASS 243.8 s (laptop) | PASS 213.5 s (Mac) |
 | `make test-harness-retry` | PASS 239.4 s (laptop) | PASS 207.8 s (Mac) |
