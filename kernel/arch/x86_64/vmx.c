@@ -372,6 +372,11 @@ static int vmx_be_probe(struct hv_caps *out)
      * Optional: a CPU without it keeps the #UD. */
     if (vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_RDTSCP))
         cpu2_want |= CPU2_ENABLE_RDTSCP;
+    /* INVPCID likewise: CPUID 7 passes the host's bit, and Linux uses it
+     * to flush its TLB; disabled, it is #UD in early boot, where nothing
+     * reports it. */
+    if (vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_INVPCID))
+        cpu2_want |= CPU2_ENABLE_INVPCID;
     uint64_t ept_cap = rdmsr(MSR_IA32_VMX_EPT_VPID_CAP);
     if (!vmx_ctls_ok(cpu2_cap, CPU2_ENABLE_EPT) || !(ept_cap & VMX_EPT_PAGE_WALK_4) ||
         !(ept_cap & VMX_EPT_MEMTYPE_WB)) {
@@ -704,8 +709,8 @@ static int vmx_be_vcpu_set_guest_efer(struct arch_hv_vcpu *v, uint64_t efer)
 }
 
 /* The MSRs this backend keeps for the guest. On VMX these live in VMCS
- * fields or the entry/exit MSR lists rather than in a save area, which
- * is exactly why the interface names MSRs and not a save area. */
+ * fields, or are swapped into the CPU around each run (vmx_be_vcpu_run),
+ * rather than in a save area: why the interface names MSRs. */
 static int vmx_be_vcpu_msr(struct arch_hv_vcpu *v, uint32_t index, bool write, uint64_t *value)
 {
     uint64_t *slot;
@@ -1244,7 +1249,22 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     x86_fpu_area_restore(v->fpu);
     if (fi->xsave)
         xsetbv(0, v->guest_xcr0);
+    /* The SYSCALL MSRs and KERNEL_GS_BASE have no VMCS fields: the guest's
+     * go into the CPU for the run and come back out after it (its SWAPGS
+     * changes KERNEL_GS_BASE in place). Left as the host's, the guest's
+     * first SYSCALL entered CosmoOS's own entry point. */
+    static const uint32_t swapped[] = { MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK, MSR_KERNEL_GS_BASE };
+    uint64_t *const slots[] = { &v->st.star, &v->st.lstar, &v->st.cstar, &v->st.sfmask, &v->st.kernel_gs_base };
+    uint64_t host_msrs[5];
+    for (int i = 0; i < 5; i++) {
+        host_msrs[i] = rdmsr(swapped[i]);
+        wrmsr(swapped[i], *slots[i]);
+    }
     uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
+    for (int i = 0; i < 5; i++) {
+        *slots[i] = rdmsr(swapped[i]);
+        wrmsr(swapped[i], host_msrs[i]);
+    }
     if (fi->xsave)
         xsetbv(0, fi->xcr0);
     x86_fpu_area_save(v->fpu);
