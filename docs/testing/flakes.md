@@ -461,6 +461,16 @@ between, `thread_reaper_idle()` is true with a reap still to come, so
 `start_spinner` can start a masked spinner just before a racer's stack
 is freed. Backlog TEST-30.
 
+**A sighting on a loaded host, 2026-12-08, local** (VM4's `vm4-lapic`
+at `a162c068`, x86-64 debug in CeeVM's `tools/test-cosmoos.py --linux`,
+QEMU TCG on a Mac whose load average was 115-118 from an unrelated
+build): `KERNEL PANIC: mmu: TLB shootdown of 0xffffc0001154d000+0x4000
+acknowledged by 2 of 3 CPUs; not by cpu 0`, 45 s in, during the
+self-tests after `mutex-handoff`. The serial log was overwritten by the
+re-run before the per-CPU lines were kept; the re-run passed (530 s).
+On an overloaded host this is the same family as the rows above, and it
+adds nothing about TEST-30's cause.
+
 **Observed once, not yet on the list: `timer-cancel-sync`'s lower
 bound.** `kernel/core/quiescetest.c:960` asserts that a `timer_cancel_sync`
 against a callback holding for 20 ms on another CPU took at least

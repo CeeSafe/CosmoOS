@@ -97,7 +97,10 @@ The mini (i7-8700B, Windows 11, WSL Debian 13 with CI's toolchain), at
 
 After the rebase onto `ad27447d` (a history-file conflict only): the
 x86-64 debug boot passes on the Mac (`boot-test: PASS in 180.8s`, 539
-self-tests), and the CeeSafe gate passes.
+self-tests), and the CeeSafe gate passes. CeeVM's QEMU Linux test, re-run
+on that commit because the CPUID changes apply under SVM too, passed on
+its second run (530 s); its first panicked on the TLB shootdown deadline
+with the Mac's load average at 118 (`flakes.md`, recorded there).
 
 ## The CeeSafe rule's offset
 
