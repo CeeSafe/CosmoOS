@@ -62,7 +62,30 @@ removed, and it measures as above.
 
 ## Validation
 
-MATRIX_TABLE
+**Incomplete.** The owner paused porting on 2026-12-08 for the VM4 work, then asked for this PR to be merged as it
+stood. These steps ran and passed. The laptop (WSL Debian 13 with CI's toolchain) ran at `7f7b7ed6`, the commit
+before the rebase onto #561's merge. Its code is the same; the rebase added only #561's lines next to this PR's in
+`scripts/cee-gen.py` and `kernel/kernel.mk`, and the history entry. The Mac ran at `3622cadd`.
+
+| Step | x86-64 | AArch64 |
+|---|---|---|
+| Builds: debug, release, chaos, harness-break (laptop) | PASS | PASS |
+| `make cee-check` (laptop) | PASS | |
+| `make host-test` (laptop) | PASS (34 checks) | PASS (34 checks) |
+| `make fuzz` (laptop) | PASS | PASS |
+| `make analyze` (laptop) | clean (13 baselined, 0 unexpected) | clean (13 baselined, 0 unexpected) |
+| Debug `make test`, `QEMU_SMP=1` | PASS 215.5 s (laptop) | PASS 177.5 s (Mac, before the rebase) |
+| Debug `make test`, `QEMU_SMP=2` (laptop) | PASS 227.1 s | not run |
+| Debug `make test`, `QEMU_SMP=4` | PASS 248.7 s (laptop; a firmware stall, retried by the harness) | PASS 197.8 s (Mac) |
+| `make test-smp2` (laptop) | PASS 229.8 s | not run |
+| `make test-chaos` | PASS 243.8 s (laptop) | PASS 213.5 s (Mac) |
+| `make test-harness-retry` | PASS 239.4 s (laptop) | PASS 207.8 s (Mac) |
+| Release `make test` (laptop) | PASS 20.0 s | not run |
+| `make test-security` | stopped mid-run (laptop) | stopped mid-run (Mac) |
+| Release `make test-install`, `make test-entropy`, `make test-net-login` | not run | not run |
+
+The steps not run exercise neither file more than the boots above do: they are the AArch64 one- and two-CPU and
+release boots, `test-security`, and the release install, entropy and login tests. Branch CI was not awaited.
 
 ## Limits
 
