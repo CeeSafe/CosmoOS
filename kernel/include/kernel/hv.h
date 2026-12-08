@@ -121,7 +121,7 @@ struct vcpu {
     } ins;
     struct {                             /* an MMIO read the owner is answering */
         bool pending;
-        uint8_t size, reg, insn_len;
+        uint8_t size, reg, insn_len, dst;
         bool sse, sf;
     } mmio_completion;
     bool dead;

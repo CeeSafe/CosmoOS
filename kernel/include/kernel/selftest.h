@@ -603,6 +603,7 @@ bool selftest_hv_guest_string(const char **reason);
 bool selftest_hv_mem_file(const char **reason);   /* memfiletest.cee (VM0) */
 bool selftest_hv_guest_msi(const char **reason);  /* hvtest_x86.cee (VM0) */
 bool selftest_hv_guest_evchan(const char **reason);   /* hvtest_x86.cee (VM0) */
+bool selftest_hv_guest_mmio(const char **reason);    /* hvtest_x86.cee (VM4) */
 bool selftest_hv_guest_smp_pio(const char **reason);
 bool selftest_hv_guest_pm(const char **reason);
 bool selftest_hv_guest_shutdown(const char **reason);

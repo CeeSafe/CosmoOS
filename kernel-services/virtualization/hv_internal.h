@@ -33,9 +33,14 @@ void vm_evchan_vcpu_gone(struct vm *vm, struct vcpu *v);
 /* 0 when a device completed the access (a read's result in *value), -ENODEV when none claims the address. */
 int vmdev_mmio(struct vm *vm, uint64_t gpa, bool write, unsigned size, uint64_t *value);
 /* The one place a read's result becomes a register: zero-extended to
- * `size`, sign-extended to the destination width if `sse`, the upper 32
- * bits cleared if not `sf`, discarded for register 31. */
-void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, unsigned reg, uint64_t value);
+ * `size`, sign-extended if `sse`; AArch64 clears the upper 32 bits if not
+ * `sf`, x86 writes a `dst`-byte destination by its rules; 31 discards. */
+void hv_mmio_complete_read(struct vcpu *v, unsigned size, bool sse, bool sf, unsigned dst, unsigned reg, uint64_t value);
+/* mmiodec.cee: x86 MMIO exits described (VM4); a read completed by x86's rules; the decoder; strio.cee's fetch. */
+void hv_x86_mmio_decode(struct vm *vm, struct arch_hv_vcpu *arch, struct hv_exit_mmio *m);
+void hv_x86_mmio_load(struct arch_hv_vcpu *arch, unsigned size, bool sse, unsigned dst, unsigned reg, uint64_t value);
+bool hv_x86_decode(const uint8_t *code, size_t avail, unsigned op_default, unsigned addr_default, struct hv_exit_mmio *out);
+size_t hv_x86_read_linear(struct vm *vm, const struct cosmo_vcpu_regs *regs, uint64_t lin, uint8_t *buf, size_t len);
 void vm_console_put(struct vm *vm, const uint8_t *bytes, size_t n);
 
 /* The PL011 (vuart.c): created per VM on AArch64 and registered as `dev`. */
@@ -56,6 +61,6 @@ bool vintr_any(struct vcpu *v);
 /* vcpu.c */
 void vcpu_emulate_cpuid(struct vcpu *v);
 /* 0 handled (rip advanced), -ENOENT: #GP was injected. */
-int vcpu_emulate_msr(struct vcpu *v, uint32_t index, bool write);
+int vcpu_emulate_msr(struct vcpu *v, uint32_t index, bool write);   /* msr.cee */
 
 #endif /* HV_INTERNAL_H */

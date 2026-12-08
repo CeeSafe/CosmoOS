@@ -170,6 +170,30 @@ unsafe fn linear(
     return Ok();
 }
 
+/// Up to `len` bytes at the guest's linear address `lin` into `buf`, a byte at a time through the guest's paging, as
+/// an instruction fetch reads them (mmiodec.cee): how many were read before the first the walk or the memory could
+/// not give.
+/// Safety: `vm` is the running vCPU's VM; `regs` its state; `buf` has room for `len` bytes.
+@export("hv_x86_read_linear")
+unsafe fn readLinear(vm: *mut vm, regs: *cosmo_vcpu_regs, lin: u64, buf: *mut u8, len: usize) -> usize {
+    let r = Ptr.toBorrow(regs);
+    let lm = (r.efer & EFER_LMA) != 0;
+    var i: usize = 0;
+    while (i < len) {
+        var at = lin.wrappingAdd(i as u64);
+        if (!lm) {
+            at &= 0xFFFFFFFF;
+        }
+        var byte: u32 = 0;
+        if (linear(vm, r, at, mut byte, 1, false).isErr()) {
+            break;
+        }
+        buf.add(i).write(truncate<u8>(byte));
+        i += 1;
+    }
+    return i;
+}
+
 /// Every bit of `x` flipped.
 fn notBits(x: u64) -> u64 => x ^ 0xFFFFFFFFFFFFFFFF;
 
