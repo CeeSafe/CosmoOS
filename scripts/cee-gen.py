@@ -130,6 +130,7 @@ PORTS = [
      "ITIMER_REAL: SIGALRM after a delay, and every interval (process.h)", None, True),
     ("kernel/core/extable.cee", "kernel/core/extable.c", "The exception fixup table (extable.h)", None, False),
     ("kernel/core/utsns.cee", "kernel/core/utsns.c", "The uts namespace (utsns.h)", None, True),
+    ("kernel/object/console_obj.cee", "kernel/object/console_obj.c", "The console kobject (object.h, tty.h)", None, True),
     ("kernel/module/modsig.cee", "kernel/module/modsig.c", "Module signature trailer verification (modsig.h)", None,
      False),
     ("kernel/module/ksym.cee", "kernel/module/ksym.c", "The exported symbol table and sorted lookup (ksym.h)", None,
