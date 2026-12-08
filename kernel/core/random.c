@@ -122,7 +122,7 @@ static void cpu_collect_locked(unsigned want)
 }
 
 /*
- * The source of last resort (jitter.c): only when the CPU credited nothing
+ * The source of last resort (jitter.cee): only when the CPU credited nothing
  * (no random instruction, or one whose every read failed) and the firmware
  * gave no seed -- an entropy device may still
  * come, but nothing says it will. Batches until the pool can seed or

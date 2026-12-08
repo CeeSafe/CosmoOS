@@ -4080,3 +4080,15 @@ See the [history index](README.md).
   - Validated on the owner's Mac mini on both architectures and under
     Hyper-V; merged on that validation, as the owner asked.
   - Report: `docs/audit/2026-12-08-ceesafec-0.95.69-report.md`.
+- **CeeSafe port: bootfs and jitter** (2026-12-08, `cee-port-3`, the
+  porting unit's fourth PR):
+  - `bootfs.c`, the kernel's `root=` resolution and root mount, becomes
+    `bootfs.cee`; `jitter.c`, the jitter entropy source's estimators
+    (MCV, lag, the repetition-count test) and sampler, becomes
+    `jitter.cee`. Behaviour unchanged: the estimators matched `main`'s C
+    on 200000 host inputs, and 13 `root=` command lines gave the same
+    `root:` line on both.
+  - Validated on the owner's Mac mini on both architectures,
+    `test-security`, `test-install` and `test-entropy` included; merged
+    on that validation, as the owner asked.
+  - Report: `docs/audit/2026-12-08-cee-port-bootfs-jitter-report.md`.

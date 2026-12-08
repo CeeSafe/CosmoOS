@@ -1,0 +1,230 @@
+// jitter.cee - CPU timing jitter as an entropy source of last resort (docs/kernel/security/design.md §6, "Timing
+// jitter"), in CeeSafe: the source of kernel/core/jitter.c, which `make cee` generates (scripts/cee-gen.py). The API is
+// kernel/include/kernel/jitter.h.
+//
+// A machine with no CPU random instruction, no firmware seed and no entropy device -- Parallels Desktop on Apple
+// Silicon -- otherwise never seeds. The source times a short memory-walking workload on the monotonic counter; caches,
+// TLBs, interrupts and the host's scheduling make the time vary. How much it varies is measured, not assumed: each
+// batch is estimated (the lower of SP 800-90B's most-common-value and lag-prediction estimates over the low byte of
+// each time) and health-tested (the repetition count test, its run carried across batches), and credited at most an
+// eighth of a bit per sample.
+//
+// The estimator is pure and host-tested (tests/host/test_jitter.c, built with JITTER_HOST_TEST); the collector,
+// jitter_sample, reads the clock and exists only in the kernel.
+
+@header("kernel/jitter.h")
+extern "C" {
+    struct jitter_rct {
+        run: u32; // 0: nothing seen yet
+        last: u8;
+    }
+    @cvalue("JITTER_BATCH")
+    const BATCH: u32 = 1024;
+    @cvalue("JITTER_RCT_CUTOFF")
+    const RCT_CUTOFF: u32 = 32;
+    @cvalue("JITTER_MIN_H_Q16")
+    const MIN_H_Q16: u32 = 4096;
+    @cvalue("JITTER_SAFETY")
+    const SAFETY: u32 = 8;
+    @cvalue("JITTER_LAG_MAX")
+    const LAG_MAX: u32 = 256;
+    /// arch/timer.h, which jitter.h includes outside the host test.
+    @cfg("!JITTER_HOST_TEST")
+    fn arch_clock_read() -> u64;
+}
+
+// --- the estimator: pure, host-tested ---
+
+fn isqrt64(x0: u64) -> u64 {
+    var x = x0;
+    var r: u64 = 0;
+    var bit: u64 = 1 << 62;
+    while (bit > x) { bit = bit >> 2; }
+    while (bit != 0) {
+        if (x >= r + bit) {
+            x = x - (r + bit);
+            r = (r >> 1) + bit;
+        } else {
+            r = r >> 1;
+        }
+        bit = bit >> 2;
+    }
+    return r;
+}
+
+/// log2(x) in Q16 for 1 <= x < 2^63: the integer part from the top bit, the fraction by repeated squaring of the
+/// normalised mantissa.
+fn log2Q16(x: u64) -> u32 {
+    let ip: u32 = 63 - x.leadingZeros();
+    // Mantissa in Q31: x / 2^ip, in [1, 2).
+    var m: u64 = if (ip >= 31) x >> (ip - 31) else x << (31 - ip);
+    var frac: u32 = 0;
+    var i: u32 = 0;
+    while (i < 16) {
+        m = (m * m) >> 31; // square: [1, 4) in Q31
+        frac = frac << 1;
+        if (m >= (2 << 31)) {
+            m = m >> 1;
+            frac = frac | 1;
+        }
+        i = i + 1;
+    }
+    return (ip << 16) | frac;
+}
+
+/// -log2 of the 99% upper bound on a probability estimated as hits / n (SP 800-90B: p + 2.576 sqrt(p (1 - p) /
+/// (n - 1))), in bits as Q16; floor is the smallest probability the samples allow (1/256 for bytes). n >= 2.
+fn hFromRate(hits: u32, n: u32, floorQ32: u64) -> u32 {
+    let one: u64 = 1 << 32;
+    let p = (hits as u64 << 32) / n as u64;
+    let variance = ((p * (one - p)) >> 32) / (n - 1) as u64; // Q32
+    // sqrt of a Q32 value, in Q32: isqrt(var << 32). var <= 2^30, so the shift fits.
+    let sd = isqrt64(variance << 32);
+    var pu = p + (sd * 2576) / 1000;
+    if (pu < floorQ32) { pu = floorQ32; }
+    if (pu >= one) { return 0; }
+    // H = -log2(pu / 2^32) = 32 - log2(pu).
+    let l = log2Q16(pu);
+    return if (l >= (32 << 16)) 0 else (32 << 16) - l;
+}
+
+fn mcvH(s: Slice<u8>) -> u32 {
+    let n = truncate<u32>(s.length);
+    if (n < 2) { return 0; }
+    var count: [u32; 256] = [0; 256];
+    var mode: u32 = 0;
+    for (b in s) {
+        count[b as usize] = count[b as usize] + 1;
+        if (count[b as usize] > mode) { mode = count[b as usize]; }
+    }
+    return hFromRate(mode, n, 0);
+}
+
+fn lagH(s: Slice<u8>) -> u32 {
+    let n = truncate<u32>(s.length);
+    if (n < 3) { return 0; }
+    // Each sample is predicted to equal the one `winner` lags back, the lag that has predicted best so far; every
+    // lag's score is kept.
+    var score: [u32; 256] = [0; 256];
+    var winner: u32 = 0;
+    var predictions: u32 = 0;
+    var correct: u32 = 0;
+    var run: u32 = 0;
+    var longest: u32 = 0;
+    var i: u32 = 1;
+    while (i < n) {
+        let lag = winner + 1;
+        if (i >= lag) {
+            predictions = predictions + 1;
+            if (s[i as usize] == s[(i - lag) as usize]) {
+                correct = correct + 1;
+                run = run + 1;
+                if (run > longest) { longest = run; }
+            } else {
+                run = 0;
+            }
+        }
+        let dmax = if (i < LAG_MAX) i else LAG_MAX;
+        var d: u32 = 1;
+        while (d <= dmax) {
+            if (s[i as usize] == s[(i - d) as usize]) {
+                score[(d - 1) as usize] = score[(d - 1) as usize] + 1;
+                if (score[(d - 1) as usize] >= score[winner as usize]) { winner = d - 1; }
+            }
+            d = d + 1;
+        }
+        i = i + 1;
+    }
+    if (predictions < 2) { return 0; }
+    // Global: the rate of correct predictions over the batch.
+    let global = hFromRate(correct, predictions, (1 << 32) / 256);
+    // Local: the longest run of correct predictions. A run of r among n predictions is about what a success
+    // probability p with p^(r + 1) = 1/n would give, so H = log2(n) / (r + 1). It catches a pattern the predictor
+    // locked onto late in the batch, which the global rate dilutes (SP 800-90B §6.3.8's local estimate, solved here in
+    // this closed form rather than its series).
+    let local = log2Q16(predictions as u64) / (longest + 1);
+    return if (local < global) local else global;
+}
+
+fn rctOk(rct: borrow mut jitter_rct, s: Slice<u8>, cutoff: u32) -> bool {
+    var ok = true;
+    for (b in s) {
+        rct.run = if (rct.run != 0 && b == rct.last) rct.run + 1 else 1;
+        rct.last = b;
+        if (rct.run >= cutoff) { ok = false; }
+    }
+    return ok;
+}
+
+/// Safety: `samples` points to `n` readable bytes.
+@export("jitter_mcv_h_q16")
+unsafe fn mcvHC(samples: *u8, n: u32) -> u32 => mcvH(Slice.fromRaw(samples, n as usize));
+
+/// Safety: `samples` points to `n` readable bytes.
+@export("jitter_lag_h_q16")
+unsafe fn lagHC(samples: *u8, n: u32) -> u32 => lagH(Slice.fromRaw(samples, n as usize));
+
+/// Safety: `rct` points to a writable jitter_rct.
+@export("jitter_rct_init")
+unsafe fn rctInitC(rct: *mut jitter_rct) {
+    let r = Ptr.toBorrowMut(rct);
+    r.run = 0;
+    r.last = 0;
+}
+
+/// Safety: `rct` points to a writable jitter_rct; `samples` to `n` readable bytes.
+@export("jitter_rct_ok")
+unsafe fn rctOkC(rct: *mut jitter_rct, samples: *u8, n: u32, cutoff: u32) -> bool =>
+    rctOk(Ptr.toBorrowMut(rct), Slice.fromRaw(samples, n as usize), cutoff);
+
+/// Safety: `rct` points to a writable jitter_rct; `samples` to `n` readable bytes.
+@export("jitter_batch_credit")
+unsafe fn batchCreditC(rct: *mut jitter_rct, samples: *u8, n: u32) -> u32 {
+    let s = Slice.fromRaw(samples, n as usize);
+    if (!rctOk(Ptr.toBorrowMut(rct), s, RCT_CUTOFF)) { return 0; }
+    // The lower of two estimates: the most common value's (the spread) and the lag predictor's (catches a cycle or a
+    // repeating pattern, which the histogram cannot see).
+    var h = mcvH(s);
+    let hl = lagH(s);
+    if (hl < h) { h = hl; }
+    if (h < MIN_H_Q16) { return 0; }
+    if (h > (1 << 16)) { h = 1 << 16; } // at most one bit per sample, whatever the estimate
+    return truncate<u32>((n as u64 * h as u64) >> 16) / SAFETY;
+}
+
+// --- the collector: kernel only ---
+
+const WALK_BYTES: u32 = 65536;
+static mut WALK: [u8; 65536] = [0; 65536];
+
+/// Safety: `deltas` and `low` point to JITTER_BATCH writable elements; one caller at a time (the walk buffer is
+/// shared, and racing on it would only add noise, but CeeSafe's `static mut` asks for one writer).
+@cfg("!JITTER_HOST_TEST")
+@export("jitter_sample")
+unsafe fn sampleC(deltas: *mut u64, low: *mut u8) {
+    if (cfg("!JITTER_HOST_TEST")) {
+        let ds = SliceMut.fromRaw(deltas, BATCH as usize);
+        let ls = SliceMut.fromRaw(low, BATCH as usize);
+        var prev: u64 = 0;
+        var idx: u32 = 0;
+        var i: usize = 0;
+        while (i < BATCH as usize) {
+            let t0 = arch_clock_read();
+            // A walk whose stride depends on the previous time, so cache and TLB state differ run to run; the stores
+            // keep it from being folded away. 256 steps over 64 KiB: with 64 over 16 KiB, QEMU's TCG made the times
+            // regular enough that the lag predictor refused most batches on x86-64; with 256 a boot seeds in 8-17
+            // batches there.
+            var k: u32 = 0;
+            while (k < 256) {
+                idx = (idx + 64 * (1 + (truncate<u32>(prev) & 7)) + k) & (WALK_BYTES - 1);
+                WALK[idx as usize] = WALK[idx as usize].wrappingAdd(truncate<u8>(k)).wrappingAdd(truncate<u8>(prev));
+                k = k + 1;
+            }
+            let d = arch_clock_read().wrappingSub(t0);
+            ds[i] = d;
+            ls[i] = truncate<u8>(d);
+            prev = d;
+            i = i + 1;
+        }
+    }
+}

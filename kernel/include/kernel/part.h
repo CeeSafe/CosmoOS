@@ -77,7 +77,7 @@ struct blkdev *blk_find_partuuid(const uint8_t *uuid);
  * such partition, no partition `uuid` or more than one (a cloned disk:
  * which disk is meant is unknown), or more than one of `type` there.
  * *matches (if not NULL) receives how many of `type` the disk has (0 when
- * `uuid` is unknown). root=boot-disk's resolution (bootfs.c). Sleeps. */
+ * `uuid` is unknown). root=boot-disk's resolution (bootfs.cee). Sleeps. */
 struct blkdev *blk_find_sibling_typed(const uint8_t *uuid, const uint8_t *type, unsigned *matches);
 
 #endif /* KERNEL_PART_H */
