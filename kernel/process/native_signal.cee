@@ -242,15 +242,16 @@ fn putInfo(w: SliceMut<u64>, at: usize, si: SigInfo) {
     w[at + 2] = si.addr;
 }
 
-/// Fills everything that does not depend on the architecture into `w` (zeroed), laid out as `l`.
-/// Safety: `r` is the interrupted registers and `info` a signal's record.
-unsafe fn fillFrame(w: SliceMut<u64>, l: borrow Layout, r: *arch_user_regs, info: *Info, blockedBefore: u64) {
+/// Fills everything that does not depend on the architecture into `w` (zeroed), laid out as `l`: `regs` is the
+/// interrupted registers as words, `info` the signal's record.
+/// Safety: none beyond the calls into the architecture's FP/SIMD save and the log, which take no pointer of the
+/// caller's but the frame's own image.
+unsafe fn fillFrame(w: SliceMut<u64>, l: borrow Layout, regs: Slice<u64>, info: borrow Info, blockedBefore: u64) {
     w[0] = FRAME_MAGIC;
     w[1] = blockedBefore;
-    let words = r as *u64;
     var i: usize = 0;
     while (i < l.regs) {
-        w[2 + i] = words.add(i).read();
+        w[2 + i] = regs[i];
         i += 1;
     }
     let fpuLen = arch_user_fpu_image_size();
@@ -268,7 +269,7 @@ unsafe fn fillFrame(w: SliceMut<u64>, l: borrow Layout, r: *arch_user_regs, info
             w[l.fpuLenAt] = fpuLen as u64;
         }
     }
-    putInfo(w, l.infoAt, sigInfo(Ptr.toBorrow(info)));
+    putInfo(w, l.infoAt, sigInfo(info));
 }
 
 /// The frame goes below the interrupted stack pointer, and the handler is entered with the return path the
@@ -283,15 +284,17 @@ unsafe fn frame(r: *mut arch_user_regs, act: *sigaction_k, info: *signal_info, b
         return -EFAULT; // nothing to return through; the libc always sets one
     }
     let l = layout();
+    let regs = Slice.fromRaw(r as *u64, l.regs);
+    let sigInfoRec = Ptr.toBorrow(info as *Info);
     var buf = [0u64; FRAME_MAX];
     let w = borrow mut buf[0..l.words];
-    fillFrame(w, borrow l, r as *arch_user_regs, info as *Info, blockedBefore);
+    fillFrame(w, borrow l, regs, sigInfoRec, blockedBefore);
     let size = l.words * 8;
     let at = arch_sigframe_place(r as *arch_user_regs, size);
     if (copy_to_user(at, w.ptr as *void, size) != 0) {
         return -EFAULT;
     }
-    let sig = Ptr.toBorrow(info as *Info).sig;
+    let sig = sigInfoRec.sig;
     return arch_sigframe_enter(r, at, a.handler, a.restorer, truncate<u64>(sig as i64), at.wrappingAdd((l.infoAt * 8) as u64));
 }
 
@@ -299,27 +302,25 @@ unsafe fn frame(r: *mut arch_user_regs, act: *sigaction_k, info: *signal_info, b
 
 fn validSig(sig: i32) -> bool => sig >= 1 && sig < COSMO_NSIG;
 
-/// Safety: the dispatcher's: `a` is the call's arguments.
-unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
-
 /// sigaction(sig, new, old).
 /// Safety: the dispatcher's.
 @export("sys_sigaction")
 unsafe fn sigaction(a: *mut syscall_args) -> i64 {
-    let sig = truncate<i32>(arg(a, 0));
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let sig = truncate<i32>(args.a[0]);
     if (!validSig(sig)) {
         return -EINVAL as i64;
     }
     let p = process_current();
     var old = Act { handler: 0, flags: 0, restorer: 0, mask: 0 };
-    if (arg(a, 1) != 0) {
+    if (args.a[1] != 0) {
         // The two a process may not take: a target that could block or catch SIGKILL could not be killed, and one
         // that caught SIGSTOP could not be stopped.
         if (sig == SIGKILL || sig == SIGSTOP) {
             return -EINVAL as i64;
         }
         var u = UserAct { handler: 0, mask: 0, flags: 0, reserved: 0, restorer: 0 };
-        if (copy_from_user(borrow mut u as *mut UserAct as *mut void, arg(a, 1), layoutOf<UserAct>().size) != 0) {
+        if (copy_from_user(borrow mut u as *mut UserAct as *mut void, args.a[1], layoutOf<UserAct>().size) != 0) {
             return -EFAULT as i64;
         }
         if (u.reserved != 0 || (u.flags & ~(COSMO_SA_NODEFER | COSMO_SA_RESETHAND | COSMO_SA_RESTART)) != 0) {
@@ -333,11 +334,11 @@ unsafe fn sigaction(a: *mut syscall_args) -> i64 {
     } else {
         signal_get_action(p, sig, borrow mut old as *mut Act as *mut sigaction_k);
     }
-    if (arg(a, 2) != 0) {
+    if (args.a[2] != 0) {
         let u = UserAct {
             handler: old.handler, mask: old.mask, flags: truncate<u32>(old.flags), reserved: 0, restorer: old.restorer,
         };
-        if (copy_to_user(arg(a, 2), borrow u as *UserAct as *void, layoutOf<UserAct>().size) != 0) {
+        if (copy_to_user(args.a[2], borrow u as *UserAct as *void, layoutOf<UserAct>().size) != 0) {
             return -EFAULT as i64;
         }
     }
@@ -348,13 +349,14 @@ unsafe fn sigaction(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("sys_sigprocmask")
 unsafe fn sigprocmask(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
     var old = signal_blocked();
-    if (arg(a, 1) != 0) {
+    if (args.a[1] != 0) {
         var set: u64 = 0;
-        if (copy_from_user(borrow mut set as *mut u64 as *mut void, arg(a, 1), 8) != 0) {
+        if (copy_from_user(borrow mut set as *mut u64 as *mut void, args.a[1], 8) != 0) {
             return -EFAULT as i64;
         }
-        let how = truncate<i32>(arg(a, 0));
+        let how = truncate<i32>(args.a[0]);
         if (how == COSMO_SIG_BLOCK) {
             signal_set_blocked(old | set);
         } else if (how == COSMO_SIG_UNBLOCK) {
@@ -365,7 +367,7 @@ unsafe fn sigprocmask(a: *mut syscall_args) -> i64 {
             return -EINVAL as i64;
         }
     }
-    if (arg(a, 2) != 0 && copy_to_user(arg(a, 2), borrow old as *u64 as *void, 8) != 0) {
+    if (args.a[2] != 0 && copy_to_user(args.a[2], borrow old as *u64 as *void, 8) != 0) {
         return -EFAULT as i64;
     }
     return 0;
@@ -375,19 +377,17 @@ unsafe fn sigprocmask(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("sys_sigpending")
 unsafe fn sigpending(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
     let set = signal_pending_set() & signal_blocked();
-    return if (copy_to_user(arg(a, 0), borrow set as *u64 as *void, 8) != 0) -EFAULT as i64 else 0;
+    return if (copy_to_user(args.a[0], borrow set as *u64 as *void, 8) != 0) -EFAULT as i64 else 0;
 }
 
 /// A frame the magic does not vouch for: the program pointed its stack pointer somewhere else, and gets the SIGSEGV it
 /// asked for.
-/// Safety: `t` is the current thread.
-unsafe fn badFrame(t: *mut thread, addr: u64) -> i64 {
+/// Safety: `t` is the current thread, handed back to the signal core.
+unsafe fn badFrame(t: *mut thread, addr: u64) {
     let info = Info { sig: SIGSEGV, source: SIGSRC_FAULT, faultAddr: addr, code: 1, senderPid: 0, senderUid: 0, status: 0 };
     signal_send_thread(t, SIGSEGV, borrow info as *Info as *signal_info);
-    let th = Ptr.toBorrowMut(t);
-    th.syscall_nr = SIGNAL_NO_RESTART;
-    return -EFAULT as i64;
 }
 
 /// sigreturn(): the frame below the stack pointer, checked, then the interrupted registers back.
@@ -404,7 +404,10 @@ unsafe fn sigreturn(a: *mut syscall_args) -> i64 {
     arch_user_regs_from_syscall(sysFrame as *void, w.ptr as *mut arch_user_regs);
     let addr = arch_sigreturn_frame(w.ptr as *arch_user_regs);
     if (copy_from_user(w.ptr as *mut void, addr, l.words * 8) != 0 || w[0] != FRAME_MAGIC) {
-        return badFrame(t, addr);
+        badFrame(t, addr);
+        let th = Ptr.toBorrowMut(t);
+        th.syscall_nr = SIGNAL_NO_RESTART;
+        return -EFAULT as i64;
     }
     // The FP/SIMD image goes back only if the frame still carries one -- a handler is free to have used vector
     // registers of its own, and the interrupted code's are what it must find on return. An image larger than the
