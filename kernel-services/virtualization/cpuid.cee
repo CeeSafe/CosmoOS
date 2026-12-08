@@ -1,13 +1,15 @@
 // cpuid.cee - CPUID emulation for a vCPU (docs/kernel-services/virtualization/design.md, "The run loop" and "The x86
-// guest platform", §2 and §3). vcpu.c's vcpu_emulate_cpuid, ported as it was -- the CeeSafe rule's offset for VM4's
-// local APIC lines in the run loop -- with one addition: a vCPU with a local APIC (vlapic.cee) is told it has one,
-// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24).
+// guest platform", §2 and §3). vcpu.c's vcpu_emulate_cpuid, ported -- the CeeSafe rule's offset for VM4's local APIC
+// lines in the run loop -- with what booting Linux needed: a vCPU with a local APIC (vlapic.cee) is told it has one,
+// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are hidden; leaf 0xD
+// describes each extended-state component.
 //
 // The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power, extended topology and the SVM leaf are
-// empty; leaf 0xD gives exactly the extended state the host keeps for guests, and of sub-leaf 1 only XSAVEOPT. Every
-// other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX, SVM, MCE and MCA; the hypervisor bit set; the
-// initial APIC ID the vCPU's index; OSXSAVE the guest's own CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only
-// with the state they need; the highest basic leaf at most 0xD.
+// empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
+// and of sub-leaf 1 only XSAVEOPT. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
+// SVM, MCE, MCA and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
+// CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only with the state they need; the highest basic leaf at most
+// 0xD.
 
 @header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
 extern "C" {
@@ -63,16 +65,21 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
         if (leaf == 0x40000000) {
             r = Regs { eax: 0x40000000, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
         }
-    } else if (leaf == 6 || leaf == 0xB || (leaf == 0xD && sub > 1)) {
-        // thermal/power, extended topology, per-component XSAVE sub-leaves: none
+    } else if (leaf == 6 || leaf == 0xB) {
+        // thermal/power, extended topology: none
     } else if (leaf == 0x8000000A) {
         // SVM features: the guest is not a hypervisor
     } else if (leaf == 0xD) {
-        // Extended state: exactly the components the host holds for the guest, the area size for all of them, and of
-        // the sub-leaf 1 instruction forms only XSAVEOPT (XSAVEC, XGETBV with ECX=1 and XSAVES need state the backend
+        // Extended state: exactly the components the host holds for the guest, the area size for all of them, each
+        // of those components' size and offset (sub-leaves 2-63: Linux checks the area against them), and of the
+        // sub-leaf 1 instruction forms only XSAVEOPT (XSAVEC, XGETBV with ECX=1 and XSAVES need state the backend
         // does not keep).
         let xs = arch_hv_host_xstate();
-        if (xs != 0) {
+        if (sub > 1) {
+            if (sub < 64 && (xs >> sub as u64) & 1 != 0) {
+                r = host(0xD, sub);
+            }
+        } else if (xs != 0) {
             r = host(0xD, sub);
             if (sub == 0) {
                 r.eax = truncate<u32>(xs);
@@ -119,8 +126,15 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
                 r.ecx = clear(r.ecx, (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14)); // VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ
                 r.edx = clear(r.edx, (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23)); // 4VNNIW, 4FMAPS, VP2INTERSECT, FP16
             }
+            // The speculation controls and the capability MSRs they come with: no vCPU has SPEC_CTRL, PRED_CMD,
+            // FLUSH_CMD, ARCH_CAPABILITIES or CORE_CAPABILITIES, and Linux writes PRED_CMD with no fault handler.
+            r.edx = clear(r.edx, (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1u32 << 31));
         } else if (leaf == 0x80000001) {
             r.ecx = clear(r.ecx, 1 << 2); // SVM
+        } else if (leaf == 0x80000008) {
+            // AMD's names for the same controls: IBPB, IBRS, STIBP, their always-on forms, SSBD, VIRT_SSBD.
+            r.ebx = clear(r.ebx, (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 24) |
+                (1 << 25));
         } else if (leaf == 0) {
             if (r.eax > 0x0D) {
                 r.eax = 0x0D;
