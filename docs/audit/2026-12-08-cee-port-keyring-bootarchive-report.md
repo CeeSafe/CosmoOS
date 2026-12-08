@@ -77,7 +77,10 @@ build; the table is that run.
 
 On the Mac (Apple clang 21, QEMU 11.1.3), the same branch: AArch64
 release `make test` PASS in 22.5 s and debug PASS in 188.6 s (530
-self-tests). No budget was changed and no assertion weakened. As the
+self-tests). After merging main at `1069260d` (VM0, the Hyper-V tests
+and the VM3 roadmap, validated in their own PRs), the merge `3febc7e8`
+passed `make cee-check`, the gate, and debug `make test` on the Mac on
+both architectures (x86-64 177.0 s, AArch64 179.9 s). No budget was changed and no assertion weakened. As the
 owner asked, the pull request is merged on this validation rather than
 on its own CI run.
 
