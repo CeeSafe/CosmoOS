@@ -4103,3 +4103,14 @@ See the [history index](README.md).
     `kernel/process/itimer.c` becomes `itimer.cee`.
   - Self-test `hv-guest-mmio`; backlog VIRT-12.
   - Report: `docs/audit/2026-12-08-vm4-mmio-decode-report.md`.
+- **CeeSafe port: the LZ4 compressor and /dev/rtc0** (2026-12-08,
+  `cee-port-4`, the porting unit's fifth and last PR):
+  - `lz4.c` becomes `lz4.cee`, so LZ4 is all CeeSafe; `rtcdev.c`, whose
+    `RTC_SET_TIME` takes a struct rtc_time from user space, becomes
+    `rtcdev.cee`. Behaviour unchanged: 0 mismatches against `main`'s C
+    over 200000 compressor inputs and 1000000 rtc ioctls.
+  - The compressor is 1.10x the C on arm64 (0.90-0.97x on x86-64 under
+    Rosetta); the owner accepted it, and roadmap-2.0 records the numbers.
+  - flakes.md: the fourth sighting of `lxpty` check 35, on main's
+    `bf424dc5`.
+  - Report: `docs/audit/2026-12-08-cee-port-lz4-rtcdev-report.md`.
