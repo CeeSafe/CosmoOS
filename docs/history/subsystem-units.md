@@ -4139,3 +4139,20 @@ See the [history index](README.md).
     host cases for the terminal nodes and 50000 call sequences for shm.
     Mutants gave 12491 and 41618.
   - Report: `docs/audit/2026-12-08-cee-abi-ttydev-shm-report.md`.
+- **CeeSafe port, user-facing ABI: the native signal ABI** (2026-12-08,
+  `cee-abi-3`; the unit's third PR):
+  - `kernel/process/native_signal.c` becomes `native_signal.cee`: the
+    frame a handler runs on, `sigaction`, `sigprocmask`, `sigpending`
+    and `sigreturn`. The frame keeps the C's layout byte for byte, with
+    the register area `sizeof(struct arch_user_regs)` from the C
+    compiler.
+  - One difference no build can reach: `sigreturn` restores an FP/SIMD
+    image only if it fits the frame's 640 bytes. The C would have read
+    past the frame for an image larger than any architecture has.
+  - Codex's review held the first version to "`unsafe` only at the
+    boundary". The registers, the signal record and the call's
+    arguments now become slices and borrows in the exported functions.
+  - Behaviour otherwise unchanged: 0 mismatches against `main`'s C over
+    200000 host cases per architecture; mutants gave 2984 and 73131.
+    Speed 0.93x of the C.
+  - Report: `docs/audit/2026-12-08-cee-abi-native-signal-report.md`.

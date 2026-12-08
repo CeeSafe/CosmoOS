@@ -80,7 +80,17 @@ new generated C, gave 73131 mismatches. The times are the last two rows above.
 
 ## Validation
 
-MATRIX_TABLE
+**The full matrix was not run.** The owner paused porting on 2026-12-08 for the VM4 work, then asked for this PR to
+be merged. What ran:
+
+- The checks and boots in the Proof table, on this Mac, at the commits named there.
+- After the rebase onto #562's merge (`1fb96eb2`), with all three of the unit's ports together at `4acffc8c`:
+  - the generated files matched (244), `make cee-check` passed, the gate passed and `make host-test` passed;
+  - debug `make test` (four CPUs, the default) passed on x86-64 in 202.2 s and on AArch64 in 206.5 s. The Mac's load
+    average was 12-16 from another job.
+
+Not run: the release, chaos, harness-retry, `test-smp2`, security, install, entropy and login steps, and the one- and
+two-CPU boots. Branch CI was not awaited.
 
 ## Limits
 
