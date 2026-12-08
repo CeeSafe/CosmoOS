@@ -549,7 +549,7 @@ unsafe fn futex(a: *mut syscall_args) -> i64 {
     return -ENOSYS as i64;
 }
 
-// --- interval timers (kernel/process/itimer.c, cpu_account.c) --------------------------------------------------------
+// --- interval timers (kernel/process/itimer.cee, cpu_account.c) ------------------------------------------------------
 
 /// A struct lx_timeval's two words as nanoseconds: -EINVAL in `rc` only for a negative field or tv_usec of 10^6 or
 /// more, as Linux checks; a time beyond 2^62 ns (about 146 years) clamps there, as nanosleep's does -- "never", not

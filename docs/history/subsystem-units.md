@@ -4092,3 +4092,14 @@ See the [history index](README.md).
     `test-security`, `test-install` and `test-entropy` included; merged
     on that validation, as the owner asked.
   - Report: `docs/audit/2026-12-08-cee-port-bootfs-jitter-report.md`.
+- **VM4, first PR: x86 MMIO exits described in the kernel** (2026-12-08,
+  `vm4-mmio-decode`; roadmap 2.0 VM4, the x86 guest platform):
+  - `mmiodec.cee` reads the instruction at CS:RIP through the guest's
+    paging and decodes the MOV forms, so an x86 MMIO exit carries its
+    size, register and value as AArch64's do; kernel devices (VM4's
+    local APIC next) can complete them, and the owner gets the rest
+    described. The rest keeps size 0, as before.
+  - The CeeSafe rule's offsets: `vcpu_emulate_msr` moves to `msr.cee`,
+    `kernel/process/itimer.c` becomes `itimer.cee`.
+  - Self-test `hv-guest-mmio`; backlog VIRT-12.
+  - Report: `docs/audit/2026-12-08-vm4-mmio-decode-report.md`.
