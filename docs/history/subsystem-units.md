@@ -4061,3 +4061,13 @@ See the [history index](README.md).
   - Self-tests `hv-mem-file`, `hv-guest-msi`, `hv-guest-evchan`; the
     acceptance is `vmmtest`, a CeeSafe user program (`HVTEST: vmm ok`).
   - Report: `docs/audit/2026-12-07-vm0-report.md`.
+- **CeeSafe port: keyring in the loader, and bootarchive** (2026-12-08,
+  `cee-port-2`, the porting unit's third PR):
+  - `keyring.c` becomes `keyring.cee`, and the UEFI loader compiles its
+    generated C beside the kernel's (BOOT-11 struck); `bootarchive.c`,
+    the boot archive's ustar parser, becomes `bootarchive.cee`, reading
+    each header as bytes at ustar's offsets. Behaviour unchanged.
+  - Validated on the owner's Mac mini (Debian 13, CI's toolchain) on
+    both architectures, `make test-security` included; merged on that
+    validation, as the owner asked, without waiting for PR CI.
+  - Report: `docs/audit/2026-12-08-cee-port-keyring-bootarchive-report.md`.

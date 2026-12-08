@@ -73,7 +73,7 @@ first entry into user mode via IRETQ, SMAP-aware user access windows.
 personality's table; argument validation; `copy_from_user`/
 `copy_to_user` against the process's regions; errno return convention.
 
-**Boot archive** (`boot/`, `kernel/core/bootarchive.c`): protocol
+**Boot archive** (`boot/`, `kernel/core/bootarchive.cee`): protocol
 version 3 carries one ustar archive (`\cosmo\boot.tar`) read from the
 boot volume; memory type `ARCHIVE` keeps it reserved. `init` is the
 archive entry named `init` (`bootarchive_find("init", ...)`). Version 2

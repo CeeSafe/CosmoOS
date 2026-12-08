@@ -2,7 +2,7 @@
 
 ## Data structures
 
-### The boot archive (`kernel/core/bootarchive.c`)
+### The boot archive (`kernel/core/bootarchive.cee`)
 
 A plain ustar archive as `scripts/mkbootarchive.py` writes it: 512-byte
 headers, file data padded to 512, two zero blocks at the end, regular
@@ -82,7 +82,7 @@ in the ring, verifies, and returns the ELF length without the trailer.
 The signing tool never alters the ELF; verification of an unsigned
 module is impossible by construction (no trailer means `-ENOKEY`).
 
-### The key ring (`kernel/security/keyring.c`)
+### The key ring (`kernel/security/keyring.cee`)
 
 `scripts/gen-keyring.py` turns `KEYRING_PUBS` (32-byte hex `.pub` files)
 into a generated C array of `{key_id[8], pub[32], name}` at build time.

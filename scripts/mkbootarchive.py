@@ -2,7 +2,7 @@
 """mkbootarchive.py OUTPUT.tar NAME=PATH|NAME@TARGET|NAME/=DIR ...
 
 Write a reproducible ustar archive for the kernel's boot archive parser
-(kernel/core/bootarchive.c). Entries are written in the order given, so
+(kernel/core/bootarchive.cee). Entries are written in the order given, so
 the caller controls module load order. Every field that could vary
 between builds is fixed: mode 0644, uid/gid 0, mtime 0, no user or group
 names, no prefix. Names are limited to 100 bytes. NAME=PATH is a regular
