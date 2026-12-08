@@ -9,6 +9,9 @@
 //   hv-guest-mmio     MMIO exits described (VM4, mmiodec.cee): the decoder on 26 encodings in the three modes, then a
 //                     paged 32-bit guest's MOVs to a kernel device and to the owner, and one the kernel leaves to the
 //                     owner undecoded (guest_mmio.S prints "abcdefgh")
+//   hv-guest-lapic    the local APIC in the kernel (VM4, vlapic.cee): a VM with the irqchip; the xAPIC's registers,
+//                     TPR holding a self-IPI back, the one-shot timer through a halt in the kernel, the current count,
+//                     x2APIC, the TSC-deadline timer, and an owner's MSI (guest_lapic.S prints "vtiTcxD", then "M")
 //
 // Built on x86-64 only (kernel/arch/x86_64/arch.mk). A guest is made from the public API as hvtest.c's make_guest
 // makes one: 1 MiB at 0, the image at 0x1000, vCPU 0 entering there. The vCPU's registers and an exit are C state:
@@ -98,6 +101,7 @@ extern "C" {
     fn thread_join(t: *mut thread) -> i32;
     fn cpu_online_mask() -> u64;
     fn vm_msi(vm: *mut vm, address: u64, data: u64) -> i32;
+    fn vm_irqchip(vm: *mut vm) -> i32;
     fn eventfd_obj_create(initval: u64, semaphore: bool, out: *mut *mut kobject) -> i32;
     fn vm_ioevent(vm: *mut vm, kind: u32, addr: u64, len: u64, efd: *mut kobject) -> i32;
     fn vm_irqfd(vm: *mut vm, efd: *mut kobject, index: u32, vector: u32) -> i32;
@@ -912,6 +916,89 @@ unsafe fn guestMmio(reason: *mut *CChar) -> bool {
         MMIO_WRITES[2] == 0x12345678 && MMIO_WRITES[3] == MMIO_DEV + 1 && MMIO_WRITES[4] == 1 && MMIO_WRITES[5] == 0x5A;
     if (!recorded) {
         return failed(reason, "the kernel device did not get the two writes as decoded\0");
+    }
+    return true;
+}
+
+// --- hv-guest-lapic (VM4) ---
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_lapic")
+unsafe fn guestLapic(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    var data: *void = 0 as *void;
+    var size: usize = 0;
+    if (!bootarchive_find("tests/hv/guest_lapic.bin\0".ptr as *CChar, borrow mut data as *mut *void,
+                          borrow mut size as *mut usize)) {
+        return failed(reason, "the guest is not in the boot archive\0");
+    }
+    var vm: *mut vm = 0 as *mut vm;
+    if (vm_create(0, HV_VM_MEM_MAX, borrow mut vm as *mut *mut vm) != 0) {
+        return failed(reason, "vm_create failed\0");
+    }
+    let chip = vm_irqchip(vm);
+    var v: *mut vcpu = 0 as *mut vcpu;
+    var rc = vm_mem_add(vm, 0, MEM_LEN);
+    if (rc == 0) {
+        rc = vm_mem_write(vm, LOAD_GPA, data, size);
+    }
+    if (rc == 0) {
+        rc = vcpu_create(vm, 0, borrow mut v as *mut *mut vcpu);
+    }
+    let late = if (rc == 0) vm_irqchip(vm) else 0;
+    let g = Guest { vm: vm, v: v };
+    if (rc != 0 || chip != 0) {
+        if (!v.isNull()) {
+            dropGuest(g);
+        } else {
+            kobject_put(borrow mut Ptr.toBorrowMut(vm).obj as *mut kobject);
+        }
+        return failed(reason, "a VM with the irqchip could not be made\0");
+    }
+    if (late != -16) {
+        dropGuest(g);
+        return failed(reason, "vm_irqchip after a vCPU was not -EBUSY\0");
+    }
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    if (vcpu_get_regs(v, rp) != 0) {
+        dropGuest(g);
+        return failed(reason, "vcpu_get_regs failed\0");
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.rip = LOAD_GPA;
+    r.cr0 = 0x11; // PE | ET
+    flat(mut r.cs, 0x8, 0xC09B);
+    flat(mut r.ds, 0x10, 0xC093);
+    flat(mut r.es, 0x10, 0xC093);
+    flat(mut r.ss, 0x10, 0xC093);
+    flat(mut r.fs, 0x10, 0xC093);
+    flat(mut r.gs, 0x10, 0xC093);
+    r.rsp = 0x8000;
+    if (vcpu_set_regs(v, rp as *cosmo_vcpu_regs) != 0) {
+        dropGuest(g);
+        return failed(reason, "vcpu_set_regs refused protected mode\0");
+    }
+    var e = Exit.create();
+    let first = run(v, mut e) && e.kind() == EXIT_IO && e.port() == 0x80;
+    if (!first) {
+        endedAt("hv-lapic", e);
+    }
+    let firstOk = consoleIs(vm, "hv-lapic", "vtiTcxD");
+    let msi = if (first) vm_msi(vm, 0xFEE00000, 0x50) else -1;
+    let second = first && msi == 0 && run(v, mut e) && e.kind() == EXIT_IO && e.port() == 0x81;
+    if (first && !second) {
+        endedAt("hv-lapic: after the MSI", e);
+    }
+    let secondOk = second && consoleIs(vm, "hv-lapic", "M");
+    dropGuest(g);
+    if (!first || !firstOk) {
+        return failed(reason, "the guest's APIC checks failed\0");
+    }
+    if (!second || !secondOk) {
+        return failed(reason, "the owner's MSI did not reach the guest's handler through its APIC\0");
     }
     return true;
 }

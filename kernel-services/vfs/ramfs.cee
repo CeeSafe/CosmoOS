@@ -158,6 +158,8 @@ extern "C" {
     const VNODE_NESTED_CHILD: u32 = 2;
     const MOUNT_CACHE_IS_STORE: u32 = 2;
     const MOUNT_SCRATCH: u32 = 4;
+    @cvalue("MOUNT_NOBUDGET")
+    const MOUNT_NOBUDGET: u32 = 32;
     const VFS_NAME_MAX: usize = 255;
     const VFS_PATH_MAX: usize = 1024;
     const CRED_ROOT_UID: u32 = 0;
@@ -1041,7 +1043,9 @@ unsafe fn mountFs(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mou
     // process fills RAM through /tmp (docs/kernel/security/design.md §3).
     let m = Ptr.toBorrowMut(mnt);
     m.flags = m.flags | MOUNT_CACHE_IS_STORE;
-    m.cache_limit_pages = RAMFS_MAX_PAGES;
+    // A privileged mount may opt out (COSMO_MOUNT_NOBUDGET): a VM engine's guest memory files are as large as the guest's
+    // RAM, and the VM's own memory limit bounds what it is given (VM4; design.md, "Guest memory from a memory file").
+    m.cache_limit_pages = if ((flags & MOUNT_NOBUDGET) != 0) 0 else RAMFS_MAX_PAGES;
     // MOUNT_SCRATCH: everyone's scratch space, a /tmp (init's on a disk root, roadmap 1.1's index-expiry PR); the
     // sticky bit is recorded.
     let mode = if ((flags & MOUNT_SCRATCH) != 0) MODE_TMP else MODE_EXEC;

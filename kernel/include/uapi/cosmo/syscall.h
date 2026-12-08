@@ -184,7 +184,8 @@
 #define SYS_vm_ioevent 115 /* (int vm, unsigned kind, uint64_t addr, uint64_t len, int efd) -> 0: a guest write there signals efd (VM0) */
 #define SYS_vm_irqfd  116 /* (int vm, int efd, unsigned vcpu, unsigned vector) -> 0: efd's signal makes vector pending (VM0) */
 #define SYS_eventfd   117 /* (unsigned initval) -> a handle to a new eventfd, read and written (VM0) */
-#define SYS_COUNT     118
+#define SYS_vm_irqchip 118 /* (int vm) -> 0: before any vCPU, x86: each vCPU gets a local APIC in the kernel (VM4) */
+#define SYS_COUNT     119
 #define COSMO_ID_KEEP   0xffffffffu
 #define COSMO_UTIME_NOW (~(uint64_t)0)
 
@@ -700,6 +701,7 @@ struct cosmo_dirent {
 #define COSMO_MOUNT_RDONLY  (1u << 0)
 #define COSMO_MOUNT_SCRATCH (1u << 1)
 #define COSMO_MOUNT_GROW    (1u << 2)   /* a writable cosmofs mount's: the pool grows to its device (R2) */
+#define COSMO_MOUNT_NOBUDGET (1u << 3)  /* ramfs: no page budget -- a VM engine's guest memory files (VM4) */
 
 /* umount() flags. FORCE skips the final commit and drops the open
  * transaction (recovery when a commit keeps failing). */

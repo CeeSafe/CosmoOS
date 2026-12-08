@@ -1,0 +1,159 @@
+// utsns.cee - The uts namespace (docs/kernel/security/design.md §1e, invariant S13). utsns.c, ported as it was: the
+// CeeSafe rule's offset for roadmap 2.0 VM4's local APIC lines in kernel/ (the irqchip system call, struct vcpu's
+// APIC state, the self-test's entries).
+//
+// The namespace the system boots in is static and never freed: it outlives every process, and its reference count is
+// only ever a formality. Others are counted atomically rather than under a lock, because a child takes its parent's
+// namespace while the parent's spinlock is held, where a mutex may not be taken. The name is copied under the
+// namespace's spinlock, which is held for nothing else.
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/string.h", "kernel/utsns.h")
+extern "C" {
+    @cvalue("COSMO_HOST_NAME_MAX")
+    const HOST_NAME_MAX: usize = 64;
+    struct uts_ns {
+        refs: u32;
+        lock: spinlock_t;
+        name: [u8; HOST_NAME_MAX];
+    }
+    struct process {
+        utsns: *mut uts_ns;
+    }
+    fn process_current() -> *mut process;
+    fn kzalloc(size: usize) -> *mut void;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+}
+
+const ENOMEM: i32 = 12;
+const EINVAL: i32 = 22;
+
+/// The namespace the system boots in, named "cosmo".
+static mut INITIAL: uts_ns = uts_ns {
+    refs: 1,
+    lock: SPINLOCK_INIT("utsns\0".ptr as *CChar),
+    name: [
+        0x63, 0x6F, 0x73, 0x6D, 0x6F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+};
+
+/// A broken invariant (the C's KASSERT): the kernel stops.
+fn assertFailed(what: StringView) {
+    var buffer = [0u8; 128];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("assertion failed: ");
+    line.text(what);
+    line.text(" (kernel/core/utsns.cee)");
+    KernelLog.panic(line);
+}
+
+/// Safety: `ns` is a live namespace.
+unsafe fn refsOf(ns: *mut uts_ns) -> borrow(static) AtomicU32 =>
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(ns).refs as *mut u32 as *AtomicU32);
+
+/// Safety: `ns` is a live namespace.
+unsafe fn lockOf(ns: *mut uts_ns) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(ns).lock as *mut spinlock_t;
+
+/// Safety: none: the initial namespace is static.
+@export("utsns_initial")
+unsafe fn initial() -> *mut uts_ns => borrow mut INITIAL as *mut uts_ns;
+
+/// The caller's namespace: its process's, or the initial one for a thread with none.
+/// Safety: called in thread context.
+@export("utsns_current")
+unsafe fn current() -> *mut uts_ns {
+    let p = process_current();
+    if (p.isNull() || Ptr.toBorrow(p).utsns.isNull()) {
+        return initial();
+    }
+    return Ptr.toBorrow(p).utsns;
+}
+
+/// A new namespace holding a copy of `parent`'s name as it is now -- what the parent is called at the moment of the
+/// split, not whatever it is called later.
+/// Safety: `parent` is a live namespace; `out` is writable.
+@export("utsns_create")
+unsafe fn create(parent: *mut uts_ns, out: *mut *mut uts_ns) -> i32 {
+    let ns = kzalloc(layoutOf<uts_ns>().size) as *mut uts_ns;
+    if (ns.isNull()) {
+        return -ENOMEM;
+    }
+    let fresh = Ptr.toBorrowMut(ns);
+    fresh.refs = 1;
+    spinlock_init(lockOf(ns), "utsns\0".ptr as *CChar);
+    let _ = getHostname(parent, borrow mut Ptr.toBorrowMut(ns).name as *mut [u8; HOST_NAME_MAX] as *mut CChar,
+                        HOST_NAME_MAX);
+    out.write(ns);
+    return 0;
+}
+
+/// One more holder. Lock-free on purpose: a child takes its parent's namespace while the parent's spinlock is held.
+/// Safety: `ns` is null or a live namespace.
+@export("utsns_get")
+unsafe fn get(ns: *mut uts_ns) -> *mut uts_ns {
+    if (ns.isNull()) {
+        return ns;
+    }
+    if (refsOf(ns).fetchAdd(1) == 0) {
+        assertFailed("utsns_get: a namespace with no holders");
+    }
+    return ns;
+}
+
+/// One holder fewer; the last frees it. The initial namespace is never freed.
+/// Safety: `ns` is null or a namespace the caller holds.
+@export("utsns_put")
+unsafe fn put(ns: *mut uts_ns) {
+    if (ns.isNull() || ns == initial()) {
+        return;
+    }
+    let old = refsOf(ns).fetchSub(1);
+    if (old == 0) {
+        assertFailed("utsns_put: a namespace with no holders");
+    }
+    if (old == 1) {
+        kfree(ns as *mut void);
+    }
+}
+
+/// The name into `out` (`n` bytes), NUL-terminated and cut to fit; its length as copied.
+/// Safety: `ns` is a live namespace; `out` has room for `n` bytes.
+@export("utsns_gethostname")
+unsafe fn getHostname(ns: *mut uts_ns, out: *mut CChar, n: usize) -> usize {
+    if (n == 0) {
+        return 0;
+    }
+    let s = spin_lock_irqsave(lockOf(ns));
+    let len = strlcpy(out, borrow Ptr.toBorrow(ns).name as *[u8; HOST_NAME_MAX] as *CChar, n);
+    spin_unlock_irqrestore(lockOf(ns), s);
+    return if (len < n) len else n - 1;
+}
+
+/// A new name of `len` bytes. A name reaches log lines, `uname` and whatever a peer is told: one that can hold a
+/// newline can forge a log line, and one that can hold a NUL is not the string the setter thinks it set, so both are
+/// refused rather than trimmed -- a name that arrives different from how it was sent is worse than one refused.
+/// Safety: `ns` is a live namespace; `name` holds `len` bytes.
+@export("utsns_sethostname")
+unsafe fn setHostname(ns: *mut uts_ns, name: *CChar, len: usize) -> i32 {
+    if (len == 0 || len >= HOST_NAME_MAX) {
+        return -EINVAL;
+    }
+    var i: usize = 0;
+    while (i < len) {
+        let c = (name as *u8).add(i).read();
+        if (c < 0x20 || c == 0x7F) {
+            return -EINVAL;
+        }
+        i += 1;
+    }
+    let s = spin_lock_irqsave(lockOf(ns));
+    let dst = Ptr.toBorrowMut(ns);
+    i = 0;
+    while (i < len) {
+        dst.name[i] = (name as *u8).add(i).read();
+        i += 1;
+    }
+    dst.name[len] = 0;
+    spin_unlock_irqrestore(lockOf(ns), s);
+    return 0;
+}

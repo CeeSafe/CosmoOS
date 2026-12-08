@@ -127,6 +127,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/vuart.c \
 	kernel-services/virtualization/vintr.c \
 	kernel-services/virtualization/msr.c \
+	kernel-services/virtualization/cpuid.c \
+	kernel-services/virtualization/vlapic.c \
 	kernel-services/virtualization/vcpu.c \
 	kernel-services/virtualization/memfile.c \
 	kernel-services/virtualization/memfiletest.c \
@@ -449,11 +451,13 @@ $(OUT)/kernel-services/vfs/fsctl.o $(OUT)/kernel-services/vfs/fsctl.analyzed: EX
 $(OUT)/kernel-services/vfs/vfs_mount.o $(OUT)/kernel-services/vfs/vfs_mount.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/vfs_walk.o $(OUT)/kernel-services/vfs/vfs_walk.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 
-# kernel-services/virtualization/strio.c, mmiodec.c, msr.c and vintr.c are generated from their .cee into out/cee, away from the
+# kernel-services/virtualization/strio.c, mmiodec.c, msr.c, cpuid.c, vlapic.c and vintr.c are generated from their .cee into out/cee, away from the
 # hv_internal.h they include by name: their objects, and their analyses, look in the virtualization directory too.
 $(OUT)/kernel-services/virtualization/strio.o $(OUT)/kernel-services/virtualization/strio.analyzed \
 $(OUT)/kernel-services/virtualization/mmiodec.o $(OUT)/kernel-services/virtualization/mmiodec.analyzed \
 $(OUT)/kernel-services/virtualization/msr.o $(OUT)/kernel-services/virtualization/msr.analyzed \
+$(OUT)/kernel-services/virtualization/cpuid.o $(OUT)/kernel-services/virtualization/cpuid.analyzed \
+$(OUT)/kernel-services/virtualization/vlapic.o $(OUT)/kernel-services/virtualization/vlapic.analyzed \
 $(OUT)/kernel-services/virtualization/vintr.o $(OUT)/kernel-services/virtualization/vintr.analyzed \
 $(OUT)/kernel-services/virtualization/memfile.o $(OUT)/kernel-services/virtualization/memfile.analyzed \
 $(OUT)/kernel-services/virtualization/vm.o $(OUT)/kernel-services/virtualization/vm.analyzed \

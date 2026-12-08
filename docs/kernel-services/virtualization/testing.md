@@ -380,6 +380,16 @@ the per-run results are in
   write at 0x20000000 come to the owner described (size 4, then size 2
   with 0xBEEF) and the owner's answer reaches EAX, and an `OR` there
   comes with size 0. Console `abcdefgh`.
+- **`hv-guest-lapic`** (`hvtest_x86.cee`, `guest_lapic.S`; VM4): a VM with
+  the irqchip (`vm_irqchip` 0 before its vCPU, `-EBUSY` after); a 32-bit
+  guest with its own GDT and IDT enables its xAPIC (SVR), reads ID 0 and
+  version 0x50014 and CPUID 1's APIC, x2APIC and TSC-deadline bits (`v`);
+  with TPR 0x50 a self-IPI for 0x41 stays in IRR (`t`) and is taken when
+  TPR drops to 0 (`i`); a 1 ms one-shot timer wakes it from HLT, halted
+  in the kernel (`T`); a 1 s timer's current count is below its initial
+  count (`c`); x2APIC mode's ID MSR reads 0 (`x`); a TSC-deadline timer
+  wakes it from HLT (`D`). At its `OUT 0x80` the owner sends an MSI for
+  0x50, which its handler takes and ends with an x2APIC EOI (`M`).
 - **`vmmtest`** (`userland/system/vmmtest.cee`, run by `rc.test`; the boot
   harness requires `HVTEST: vmm ok` on x86-64): the acceptance, through the
   system calls as an engine makes them -- a ramfs file it maps backs the

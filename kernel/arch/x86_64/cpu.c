@@ -11,6 +11,7 @@
 
 #include <arch/cpu.h>
 #include <arch/irq.h>
+#include <arch/timer.h>
 
 #include <x86/cpu.h>
 #include <x86/fpu.h>
@@ -194,17 +195,15 @@ void arch_cpu_brand_string(char *buf, size_t len)
     strlcpy(buf, g_cpu.brand[0] ? g_cpu.brand : "(unidentified)", len);
 }
 
-/* Linux's x86 names for what CPUID leaves 0, 1 and 0x80000002-4 said. */
+/* Linux's x86 names for what CPUID leaves 0, 1 and 0x80000002-4 said, and the
+ * TSC's measured rate as `cpu MHz` (to the kHz: a VM engine hands it to a guest). */
 int arch_cpu_info(char *buf, size_t len)
 {
-    return ksnprintf(buf, len,
-                     "vendor_id\t: %s\n"
-                     "cpu family\t: %u\n"
-                     "model\t\t: %u\n"
-                     "model name\t: %s\n"
-                     "stepping\t: %u\n",
-                     g_cpu.vendor, (unsigned)g_cpu.family, (unsigned)g_cpu.model,
-                     g_cpu.brand[0] ? g_cpu.brand : "(unidentified)", (unsigned)g_cpu.stepping);
+    uint64_t khz = arch_clock_hz() / 1000;
+    return ksnprintf(buf, len, "vendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\nmodel name\t: %s\nstepping\t: %u\n"
+                     "cpu MHz\t\t: %llu.%03llu\n", g_cpu.vendor, (unsigned)g_cpu.family, (unsigned)g_cpu.model,
+                     g_cpu.brand[0] ? g_cpu.brand : "(unidentified)", (unsigned)g_cpu.stepping,
+                     (unsigned long long)(khz / 1000), (unsigned long long)(khz % 1000));
 }
 
 /* arch_cpu_id lives in percpu.c: it reads the per-CPU block through GS. */

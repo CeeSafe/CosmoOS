@@ -1,0 +1,149 @@
+// cpuid.cee - CPUID emulation for a vCPU (docs/kernel-services/virtualization/design.md, "The run loop" and "The x86
+// guest platform", §2 and §3). vcpu.c's vcpu_emulate_cpuid, ported -- the CeeSafe rule's offset for VM4's local APIC
+// lines in the run loop -- with what booting Linux needed: a vCPU with a local APIC (vlapic.cee) is told it has one,
+// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are hidden; leaf 0xD
+// describes each extended-state component.
+//
+// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power, extended topology and the SVM leaf are
+// empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
+// and of sub-leaf 1 only XSAVEOPT. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
+// SVM, MCE, MCA and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
+// CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only with the state they need; the highest basic leaf at most
+// 0xD.
+
+@header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct arch_hv_vcpu {}
+    struct vcpu {
+        index: u32;
+        arch: *mut arch_hv_vcpu;
+        lapic: *mut void;
+    }
+    fn arch_hv_vcpu_read_gpr(v: *mut arch_hv_vcpu, index: u32) -> u64;
+    fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
+    fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
+    fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
+    fn arch_hv_host_xstate() -> u64;
+    fn arch_hv_vcpu_xstate_enabled(v: *mut arch_hv_vcpu) -> bool;
+}
+
+const HV_GPR_RAX: u32 = 0;
+const HV_GPR_RCX: u32 = 1;
+const HV_GPR_RDX: u32 = 2;
+const HV_GPR_RBX: u32 = 3;
+
+struct Regs {
+    eax: u32;
+    ebx: u32;
+    ecx: u32;
+    edx: u32;
+}
+
+/// The host's leaf.
+/// Safety: none beyond the instruction's.
+unsafe fn host(leaf: u32, sub: u32) -> Regs {
+    var r = Regs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    arch_hv_host_cpuid(
+        leaf, sub, borrow mut r.eax as *mut u32, borrow mut r.ebx as *mut u32, borrow mut r.ecx as *mut u32,
+        borrow mut r.edx as *mut u32,
+    );
+    return r;
+}
+
+fn clear(x: u32, bits: u32) -> u32 => x & (bits ^ 0xFFFFFFFF);
+
+/// One CPUID: the answer in EAX, EBX, ECX and EDX, and the instruction passed.
+/// Safety: `v` is the running vCPU, under its run lock.
+@export("vcpu_emulate_cpuid")
+unsafe fn emulateCpuid(v: *mut vcpu) {
+    let p = Ptr.toBorrow(v);
+    let arch = p.arch;
+    let leaf = truncate<u32>(arch_hv_vcpu_read_gpr(arch, HV_GPR_RAX));
+    let sub = truncate<u32>(arch_hv_vcpu_read_gpr(arch, HV_GPR_RCX));
+    var r = Regs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    if (leaf >= 0x40000000 && leaf <= 0x400000FF) {
+        if (leaf == 0x40000000) {
+            r = Regs { eax: 0x40000000, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
+        }
+    } else if (leaf == 6 || leaf == 0xB) {
+        // thermal/power, extended topology: none
+    } else if (leaf == 0x8000000A) {
+        // SVM features: the guest is not a hypervisor
+    } else if (leaf == 0xD) {
+        // Extended state: exactly the components the host holds for the guest, the area size for all of them, each
+        // of those components' size and offset (sub-leaves 2-63: Linux checks the area against them), and of the
+        // sub-leaf 1 instruction forms only XSAVEOPT (XSAVEC, XGETBV with ECX=1 and XSAVES need state the backend
+        // does not keep).
+        let xs = arch_hv_host_xstate();
+        if (sub > 1) {
+            if (sub < 64 && (xs >> sub as u64) & 1 != 0) {
+                r = host(0xD, sub);
+            }
+        } else if (xs != 0) {
+            r = host(0xD, sub);
+            if (sub == 0) {
+                r.eax = truncate<u32>(xs);
+                r.edx = truncate<u32>(xs >> 32);
+                r.ecx = r.ebx; // max size == size for everything enabled
+            } else {
+                r.eax &= 1; // XSAVEOPT only
+                r.ebx = 0;
+                r.ecx = 0;
+                r.edx = 0;
+            }
+        }
+    } else {
+        r = host(leaf, sub);
+        if (leaf == 1) {
+            r.ecx = clear(r.ecx, (1 << 3) | (1 << 5) | (1 << 6)); // MONITOR, VMX, SMX
+            r.ecx |= 1u32 << 31; // hypervisor present
+            r.edx = clear(r.edx, (1 << 7) | (1 << 14)); // MCE, MCA: no machine-check MSRs (MCG_CAP would #GP)
+            r.ebx = (r.ebx & 0x00FFFFFF) | (p.index << 24); // initial APIC ID
+            // OSXSAVE reflects the guest's own CR4, and XSAVE is offered only when the host keeps extended state.
+            r.ecx = clear(r.ecx, 1 << 27);
+            if (arch_hv_host_xstate() == 0) {
+                r.ecx = clear(r.ecx, 1 << 26);
+            } else if (arch_hv_vcpu_xstate_enabled(arch)) {
+                r.ecx |= 1 << 27;
+            }
+            if ((arch_hv_host_xstate() & (1 << 2)) == 0) {
+                r.ecx = clear(r.ecx, 1 << 28); // AVX needs the AVX state component
+            }
+            if (!p.lapic.isNull()) {
+                r.edx |= 1 << 9; // the APIC (vlapic.cee)
+                r.ecx |= (1 << 21) | (1 << 24); // x2APIC, TSC-deadline
+            }
+        } else if (leaf == 7 && sub == 0) {
+            // Instruction-set bits whose state the host does not hold for the guest would only lead it to an XSETBV
+            // #GP: AVX2 needs AVX state, AVX-512 the opmask and ZMM components.
+            let xs = arch_hv_host_xstate();
+            if ((xs & (1 << 2)) == 0) {
+                r.ebx = clear(r.ebx, 1 << 5); // AVX2
+            }
+            if ((xs & (1 << 5)) == 0) {
+                r.ebx = clear(r.ebx, (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) |
+                    (1u32 << 31)); // AVX512 F/DQ/IFMA/PF/ER/CD/BW/VL
+                r.ecx = clear(r.ecx, (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14)); // VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ
+                r.edx = clear(r.edx, (1 << 2) | (1 << 3) | (1 << 8) | (1 << 23)); // 4VNNIW, 4FMAPS, VP2INTERSECT, FP16
+            }
+            // The speculation controls and the capability MSRs they come with: no vCPU has SPEC_CTRL, PRED_CMD,
+            // FLUSH_CMD, ARCH_CAPABILITIES or CORE_CAPABILITIES, and Linux writes PRED_CMD with no fault handler.
+            r.edx = clear(r.edx, (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1u32 << 31));
+        } else if (leaf == 0x80000001) {
+            r.ecx = clear(r.ecx, 1 << 2); // SVM
+        } else if (leaf == 0x80000008) {
+            // AMD's names for the same controls: IBPB, IBRS, STIBP, their always-on forms, SSBD, VIRT_SSBD.
+            r.ebx = clear(r.ebx, (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 24) |
+                (1 << 25));
+        } else if (leaf == 0) {
+            if (r.eax > 0x0D) {
+                r.eax = 0x0D;
+            }
+        }
+    }
+    arch_hv_vcpu_write_gpr(arch, HV_GPR_RAX, r.eax as u64);
+    arch_hv_vcpu_write_gpr(arch, HV_GPR_RBX, r.ebx as u64);
+    arch_hv_vcpu_write_gpr(arch, HV_GPR_RCX, r.ecx as u64);
+    arch_hv_vcpu_write_gpr(arch, HV_GPR_RDX, r.edx as u64);
+    arch_hv_vcpu_advance_rip(arch, 2);
+}

@@ -1018,6 +1018,7 @@ static const struct selftest tests[] = {
     { "hv-guest-msi",    selftest_hv_guest_msi },
     { "hv-guest-evchan", selftest_hv_guest_evchan },
     { "hv-guest-mmio",   selftest_hv_guest_mmio },
+    { "hv-guest-lapic",  selftest_hv_guest_lapic },
 #endif
     { "hv-guest-pm",     selftest_hv_guest_pm },
     { "hv-guest-shutdown", selftest_hv_guest_shutdown },
