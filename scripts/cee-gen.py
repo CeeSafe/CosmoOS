@@ -132,6 +132,8 @@ PORTS = [
      "ITIMER_REAL: SIGALRM after a delay, and every interval (process.h)", None, True),
     ("kernel/core/extable.cee", "kernel/core/extable.c", "The exception fixup table (extable.h)", None, False),
     ("kernel/core/utsns.cee", "kernel/core/utsns.c", "The uts namespace (utsns.h)", None, True),
+    ("kernel/arch/x86_64/pit.cee", "kernel/arch/x86_64/pit.c", "The 8254 PIT as a test interrupt source (testhooks.h)",
+     None, False),
     ("kernel/object/console_obj.cee", "kernel/object/console_obj.c", "The console kobject (object.h, tty.h)", None, True),
     ("kernel/module/modsig.cee", "kernel/module/modsig.c", "Module signature trailer verification (modsig.h)", None,
      False),

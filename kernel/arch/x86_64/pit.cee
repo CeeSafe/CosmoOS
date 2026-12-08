@@ -1,0 +1,53 @@
+// pit.cee - The 8254 programmable interval timer as a test interrupt source.
+//
+// The PIT is not the system tick (the LAPIC timer is). Channel 0 is used here only to exercise the IOAPIC routing path
+// in the self-tests: ISA IRQ 0 in rate-generator mode. Channel 2 is the calibration reference in timer.c.
+
+@header("arch/testhooks.h", "x86/io.h")
+extern "C" {
+    fn outb(port: u16, v: u8);
+    fn inb(port: u16) -> u8;
+}
+
+const PIT_HZ: u32 = 1193182;
+const PIT_CH0_DATA: u16 = 0x40;
+const PIT_CMD: u16 = 0x43;
+
+/// Channel 0 at `hz` (100 when 0) in rate-generator mode: 0, ISA IRQ 0, or -1 when there is no PIT.
+/// Safety: x86 port I/O; the self-tests own the PIT's channel 0 while they run.
+@export("arch_test_periodic_irq_start")
+unsafe fn periodicIrqStart(hz: u32) -> i32 {
+    let rate = if (hz == 0) 100 else hz;
+    var divisor = PIT_HZ / rate;
+    if (divisor == 0) {
+        divisor = 1;
+    }
+    if (divisor > 0xFFFF) {
+        divisor = 0xFFFF;
+    }
+    // Channel 0, lobyte/hibyte, mode 2 (rate generator), binary.
+    outb(PIT_CMD, 0x34);
+    outb(PIT_CH0_DATA, truncate<u8>(divisor));
+    outb(PIT_CH0_DATA, truncate<u8>(divisor >> 8));
+    // No PIT (Hyper-V generation 2: DRV-21): its data port floats to 0xFF, a count no channel loaded with `divisor`
+    // holds. A real one is within it once it reloads, which is the next of its 1.19 MHz ticks.
+    for (i in 0..1000) {
+        outb(PIT_CMD, 0x00); // latch channel 0
+        let lo = inb(PIT_CH0_DATA) as u32;
+        let hi = inb(PIT_CH0_DATA) as u32;
+        if ((lo | (hi << 8)) <= divisor) {
+            return 0; // ISA IRQ 0
+        }
+    }
+    return -1;
+}
+
+/// Mode 0 with a count of 0 fires once after 65536 ticks and then stays quiet; the IOAPIC entry is masked by the caller
+/// anyway.
+/// Safety: as periodicIrqStart.
+@export("arch_test_periodic_irq_stop")
+unsafe fn periodicIrqStop() {
+    outb(PIT_CMD, 0x30);
+    outb(PIT_CH0_DATA, 0);
+    outb(PIT_CH0_DATA, 0);
+}
