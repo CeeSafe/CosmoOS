@@ -146,7 +146,7 @@ test-security`; it is never put in an image unless the build says
 the installer, after the build, but the command line naming it is signed
 by the build. The signed command line therefore names it relative to the
 loader: `root=boot-disk` is the one partition of the CosmoOS root type on
-the disk the loader was read from (`boot_partuuid`; `bootfs.c`,
+the disk the loader was read from (`boot_partuuid`; `bootfs.cee`,
 `blk_find_sibling_typed`). The live image's disk has only its ESP, so
 the live root stays (`root: root=boot-disk: the boot disk has no CosmoOS
 root partition; the live root stays`); the installed disk has exactly

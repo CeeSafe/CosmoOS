@@ -13,6 +13,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* The collector's clock (jitter.cee imports arch_clock_read from here); the
+ * host test builds the estimator alone. */
+#ifndef JITTER_HOST_TEST
+#include <arch/timer.h>
+#endif
+
 #define JITTER_BATCH        1024u   /* samples per batch */
 #define JITTER_RCT_CUTOFF   32u     /* the same value this many times in a row fails the batch */
 #define JITTER_MIN_H_Q16    4096u   /* below 1/16 bit per sample the batch is not credited */

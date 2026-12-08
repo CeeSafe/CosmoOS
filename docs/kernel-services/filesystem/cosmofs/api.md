@@ -46,7 +46,7 @@ Common to every kernel entry point below:
 
 ### `void cosmofs_init(void)`
 Registers `cosmofs_fs_type` with `vfs_register_fs`. Called once from
-`bootfs_init` (`kernel/core/bootfs.c`). Panics if registration fails.
+`bootfs_init` (`kernel/core/bootfs.cee`). Panics if registration fails.
 
 ### `cosmofs_mount(fst, bdev, flags, mnt)` (static; via `vfs_mount`)
 - Purpose: assemble the pool from `bdev` (members past the first are

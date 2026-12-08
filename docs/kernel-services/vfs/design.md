@@ -462,7 +462,7 @@ native `SYS_link` ask.
 
 Roadmap M2 moved two decisions out of the VFS (`vfs_*.cee` name no
 filesystem): which filesystems exist, and which is the root. Both are
-made in `kernel/core/bootfs.c`, called from `kernel_main`:
+made in `kernel/core/bootfs.cee`, called from `kernel_main`:
 
 1. `vfs_init` -- the VFS alone.
 2. `bootfs_init` -- register ramfs, procfs, cosmofs; `vfs_mount_root

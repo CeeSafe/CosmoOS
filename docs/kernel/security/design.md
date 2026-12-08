@@ -555,7 +555,7 @@ and only for a read that reported success:
 | AArch64 `RNDR` (same field) | same | 4 bits per successful read (`NZCV` = `0000`) |
 | virtio-rng (`drivers/virtio/virtio_rng.c`) | `random_add_entropy` | 4 bits per byte the device wrote |
 | the firmware's seed (`EFI_RNG_PROTOCOL`, boot protocol v10) | `random_init` | 4 bits per byte, 256 for its 64 bytes; none with `random.firmware=off` |
-| timing jitter (`kernel/core/jitter.c`), only when the CPU credited nothing and there is no firmware seed | `random_init` | per batch of 1024 samples, `1024 × min(H, 1) / 8` bits, H the lower of the batch's two min-entropy estimates per sample; 0 for a batch that fails its health test or estimates under 1/16 bit; none with `random.jitter=off` |
+| timing jitter (`kernel/core/jitter.cee`), only when the CPU credited nothing and there is no firmware seed | `random_init` | per batch of 1024 samples, `1024 × min(H, 1) / 8` bits, H the lower of the batch's two min-entropy estimates per sample; 0 for a batch that fails its health test or estimates under 1/16 bit; none with `random.jitter=off` |
 
 The fractions are the conservative part. The reseeding sources
 (`RDSEED`, `RNDRRS`) are conditioned entropy and are credited half their

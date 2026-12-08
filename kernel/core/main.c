@@ -254,7 +254,7 @@ void kernel_main(const struct cosmoboot_info *info)
 
     /* The namespace: the VFS, then boot composition's choice of
      * filesystems and root -- a ramfs root with the boot archive under
-     * /boot, and /proc (kernel/core/bootfs.c). */
+     * /boot, and /proc (kernel/core/bootfs.cee). */
     vfs_init();
     bootfs_init();
     /* The terminal as a file: /dev/console and /dev/tty. After the
@@ -290,7 +290,7 @@ void kernel_main(const struct cosmoboot_info *info)
      * (which load and unload their own fixtures) and before init. */
     int failed = (int)module_load_boot();
     /* The disk drivers are in: partitions, then what root= names
-     * (kernel/core/bootfs.c). */
+     * (kernel/core/bootfs.cee). */
     bootfs_disks_ready();
     /* The drivers that feed the entropy pool have loaded: wait (5 s at
      * most) for it to seed before the self-tests and the first user

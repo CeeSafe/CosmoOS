@@ -109,7 +109,7 @@ filesystem instance attached nowhere and on no list (the anonymous-file
 ramfs). `-ENODEV` for an unknown name.
 
 **`void bootfs_init(void)`** (`kernel/include/kernel/bootfs.h`,
-`kernel/core/bootfs.c`) Boot composition: registers ramfs, procfs and
+`kernel/core/bootfs.cee`) Boot composition: registers ramfs, procfs and
 cosmofs, mounts the ramfs root, populates it from the boot archive,
 mounts `/proc`. Panics when the root cannot be mounted.
 

@@ -15,6 +15,12 @@
 
 #include <stddef.h>
 
+/* The file system types the boot registers, defined by ramfs and procfs;
+ * declared here because bootfs is their one user outside those files. */
+struct fs_type;
+extern struct fs_type ramfs_fs_type;
+extern struct fs_type procfs_fs_type;
+
 /* After vfs_init and bootarchive_init: register the filesystems, mount
  * the ramfs root, populate it from the boot archive, mount /proc. */
 void bootfs_init(void);

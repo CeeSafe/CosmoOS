@@ -226,7 +226,7 @@ unsafe fn value(name: Slice<u8>, cname: *CChar, out: *mut u8) -> i32 {
         let _ = utsns_gethostname(utsns_current(), hp, COSMO_HOST_NAME_MAX);
         return string(out, hp as *CChar);
     }
-    // The command line and what its root= names (kernel/core/bootfs.c): init reads these to decide whether to switch
+    // The command line and what its root= names (kernel/core/bootfs.cee): init reads these to decide whether to switch
     // to a disk root. kernel.rootdev is resolved at the read, "" when root= names nothing registered (or there is no
     // root=).
     if (isName(name, "kernel.cmdline")) {
