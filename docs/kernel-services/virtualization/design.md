@@ -1499,6 +1499,23 @@ own threads. Copying through `SYS_vm_mem_rw` and taking every doorbell as
 an exit to the owner is too slow for that, and an MSI has no system call.
 VM0 adds three things; the new kernel code is CeeSafe.
 
+### What the guest may do with its memory (VM5)
+
+`SYS_vm_mem_protect(vm, gpa, len, prot)` (`memprot.cee`) remaps pages the
+VM already has: `COSMO_VM_PROT_READ | COSMO_VM_PROT_EXEC`, so the guest
+reads and fetches them as memory and each write exits to the owner as an
+MMIO write, decoded (`mmiodec.cee`); 0, so every access exits; or all
+three again. The pages stay the region's: `vm_mem_rw` and a memory file's
+shared mapping reach them whatever the guest may do. Unmapping
+invalidates the backend's cached translations (VMX's INVEPT; SVM flushes
+the guest's ASID at every VMRUN), so a vCPU that exits on the change sees
+it on its next entry. The range must be whole pages of the VM's memory
+(`-EINVAL` otherwise, and nothing changes); read-only needs a backend
+with `map_prot` (`-ENOTSUP`). It is VM_MAP, as giving memory is. The use
+is a NOR flash: UEFI's variables, read as memory in read-array mode and as
+a device in any other, as Hypervisor.framework's `hv_vm_protect` serves
+CeeVM's macOS engine.
+
 ### Guest memory from a memory file
 
 `SYS_vm_mem_file(vm, gpa, fd, offset, len)` adds a region whose pages are

@@ -4188,3 +4188,11 @@ See the [history index](README.md).
   - Under Hyper-V, OVMF boots Alpine through fw_cfg with ACPI to its
     shell.
   - Report: `docs/audit/2026-12-08-vm5-uefi-report.md`.
+- **VM5, second PR: a guest's access to its own memory** (2026-12-09,
+  `vm5-flash`; roadmap 2.0 VM5):
+  - `SYS_vm_mem_protect` (`memprot.cee`): pages a VM has, remapped for
+    the guest read and execute only, not at all, or everything again;
+    what a NOR flash holding UEFI's variables needs (CeeVM's
+    cosmoengine), as `hv_vm_protect` serves CeeVM's macOS engine.
+  - Self-test `hv-mem-protect` (`guest_rom.S`).
+  - Report: `docs/audit/2026-12-09-vm5-flash-report.md`.

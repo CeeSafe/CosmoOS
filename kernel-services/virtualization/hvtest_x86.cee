@@ -85,6 +85,8 @@ extern "C" {
     fn vm_create(ownerUid: u32, memLimit: u64, out: *mut *mut vm) -> i32;
     fn vm_mem_add(vm: *mut vm, gpa: u64, len: u64) -> i32;
     fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
+    fn vm_mem_read(vm: *mut vm, gpa: u64, buf: *mut void, len: usize) -> i32;
+    fn vm_mem_protect(vm: *mut vm, gpa: u64, len: u64, prot: u32) -> i32;
     fn vm_console_read(vm: *mut vm, buf: *mut void, len: usize) -> usize;
     fn vm_device_register(vm: *mut vm, dev: *mut vm_device) -> i32;
     fn vcpu_create(vm: *mut vm, index: u32, out: *mut *mut vcpu) -> i32;
@@ -916,6 +918,89 @@ unsafe fn guestMmio(reason: *mut *CChar) -> bool {
         MMIO_WRITES[2] == 0x12345678 && MMIO_WRITES[3] == MMIO_DEV + 1 && MMIO_WRITES[4] == 1 && MMIO_WRITES[5] == 0x5A;
     if (!recorded) {
         return failed(reason, "the kernel device did not get the two writes as decoded\0");
+    }
+    return true;
+}
+
+// --- hv-mem-protect (VM5) ---
+
+/// The page guest_rom.S finds protected, and what the test fills it with.
+const ROM_PAGE: u64 = 0x9000;
+const ROM_WORD: u32 = 0x4D4F5221;
+/// COSMO_VM_PROT_READ | EXEC, and all three.
+const PROT_RX: u32 = 5;
+const PROT_RWX: u32 = 7;
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_mem_protect")
+unsafe fn memProtect(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_rom.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    // The page: the word, and a RET at 0x10. Then read and execute only.
+    var fill: [u32; 5] = [ROM_WORD, 0, 0, 0, 0xC3];
+    var rc = vm_mem_write(g.vm, ROM_PAGE, borrow fill as *[u32; 5] as *void, 20);
+    if (rc == 0) {
+        rc = vm_mem_protect(g.vm, ROM_PAGE, 0x1000, PROT_RX);
+    }
+    if (rc == -95) { // ENOTSUP: a backend that maps everything RWX
+        dropGuest(g);
+        info("selftest: hv-mem-protect: skipped: the backend cannot map a page read-only");
+        return true;
+    }
+    // A hole, a half page and a write-only protection are refused.
+    let refuses = vm_mem_protect(g.vm, 0x200000, 0x1000, PROT_RX) == -22 &&
+        vm_mem_protect(g.vm, ROM_PAGE, 0x800, PROT_RX) == -22 && vm_mem_protect(g.vm, ROM_PAGE, 0x1000, 2) == -22;
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    if (rc != 0 || vcpu_get_regs(g.v, rp) != 0) {
+        dropGuest(g);
+        return failed(reason, "the page could not be protected\0");
+    }
+    let r = Ptr.toBorrowMut(rp);
+    r.cr0 = 0x11; // PE | ET
+    flat(mut r.cs, 0x8, 0xC09B);
+    flat(mut r.ds, 0x10, 0xC093);
+    flat(mut r.es, 0x10, 0xC093);
+    flat(mut r.ss, 0x10, 0xC093);
+    flat(mut r.fs, 0x10, 0xC093);
+    flat(mut r.gs, 0x10, 0xC093);
+    r.rsp = 0x8000;
+    if (vcpu_set_regs(g.v, rp as *cosmo_vcpu_regs) != 0) {
+        dropGuest(g);
+        return failed(reason, "vcpu_set_regs refused protected mode\0");
+    }
+    var e = Exit.create();
+    // 1. The write to the read-only page: the owner's, described. The owner takes the page away.
+    let wrote = run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == ROM_PAGE && e.mmioWrite() &&
+        e.mmioSize() == 4 && e.mmioValue() == 0x11223344 && vm_mem_protect(g.vm, ROM_PAGE, 0x1000, 0) == 0;
+    if (!wrote) {
+        endedAt("hv-mem-protect: the write", e);
+    }
+    // 2. A read of the page with none: the owner's too. It answers and gives the page back.
+    let read = wrote && run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == ROM_PAGE + 4 && !e.mmioWrite() &&
+        vm_mem_protect(g.vm, ROM_PAGE, 0x1000, PROT_RWX) == 0;
+    if (wrote && !read) {
+        endedAt("hv-mem-protect: the read", e);
+    }
+    e.setMmioValue(0xCAFEF00D);
+    let halted = read && run(g.v, mut e) && e.kind() == EXIT_HLT;
+    if (read && !halted) {
+        endedAt("hv-mem-protect", e);
+    }
+    let consoleOk = consoleIs(g.vm, "hv-mem-protect", "abcde");
+    var word: u32 = 0;
+    let kept = vm_mem_read(g.vm, ROM_PAGE, borrow mut word as *mut u32 as *mut void, 4) == 0 && word == ROM_WORD;
+    dropGuest(g);
+    if (!refuses) {
+        return failed(reason, "a range with a hole, a half page or a write-only protection was accepted\0");
+    }
+    if (!wrote || !read || !halted) {
+        return failed(reason, "an access the page's protection forbids did not come to the owner\0");
+    }
+    if (!consoleOk || !kept) {
+        return failed(reason, "the guest saw the page wrongly, or the refused write landed\0");
     }
     return true;
 }
