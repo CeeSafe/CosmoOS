@@ -79,7 +79,25 @@ MOVs); the guest now loads the register with a MOV first.
 
 ## Results
 
-RESULTS
+The mini (i7-8700B, Windows 11, WSL Debian 13 with CI's toolchain), at
+`b626e56d` (the branch on `1638f83f`, code as merged):
+
+- `MATRIX_JOBS=12 sh scripts/matrix.sh`: **PASS**, every step: the four
+  builds per architecture, `cee-check`, host tests, fuzzing and static
+  analysis on both, and the debug boots (SMP 1, 2 and 4, `smp2`, chaos,
+  harness retry) and release boots on x86-64 and AArch64.
+- `tools/hyperv-vmx-run.sh` (Hyper-V, nested VT-x): `SELFTEST: PASS (539
+  tests)`, `hv-guest-lapic` and `hv-guest-mmio` among them. Before the
+  VMX fixes the same run failed `hv-guest-lapic` (1 of 539).
+- VM4's acceptance on the VMX host: CeeVM's image (`tools/cosmoos-image.py
+  --linux`, built against this branch) under Hyper-V boots Alpine's
+  7.3.7-virt in cosmoengine to its shell on hvc0 over virtio-pci, which
+  answers `busybox uname -sm` with `Linux x86_64`. In QEMU (TCG, nested
+  SVM) the same image passes CeeVM's `tools/test-cosmoos.py --linux`.
+
+After the rebase onto `ad27447d` (a history-file conflict only): the
+x86-64 debug boot passes on the Mac (`boot-test: PASS in 180.8s`, 539
+self-tests), and the CeeSafe gate passes.
 
 ## The CeeSafe rule's offset
 
