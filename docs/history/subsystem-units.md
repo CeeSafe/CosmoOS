@@ -4175,3 +4175,16 @@ See the [history index](README.md).
     guest's SYSCALL MSRs never loaded. Alpine boots to a shell in QEMU
     and on the VMX host.
   - Report: `docs/audit/2026-12-08-vm4-lapic-report.md`.
+- **VM5, first PR: UEFI firmware in CeeVM's engine** (2026-12-08,
+  `vm5-uefi`; roadmap 2.0 VM5):
+  - What OVMF (UEFI on QEMU's Q35, in CeeVM's cosmoengine) found, none
+    of it reachable by a directly booted Linux: SVM reported a cached
+    EFER without LMA; VMX had no control-register exit handler and let
+    a guest enter long mode itself (which wedged Hyper-V); Hyper-V's
+    INS/OUTS information is 0; TSC_AUX had no home on VMX; PLATFORM_ID
+    and FEATURE_CONTROL #GP'd.
+  - `crwrite.cee` (CR accesses), and `console_obj.c` becomes
+    `console_obj.cee`: the CeeSafe rule's offset.
+  - Under Hyper-V, OVMF boots Alpine through fw_cfg with ACPI to its
+    shell.
+  - Report: `docs/audit/2026-12-08-vm5-uefi-report.md`.

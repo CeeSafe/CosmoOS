@@ -1,0 +1,47 @@
+// crwrite.cee - A guest's control-register access, by VMX's exit qualification (exit 28): MOV to and from CR0, CR3
+// and CR4, CLTS and LMSW (docs/kernel-services/virtualization/design.md, "The VMX backend"). The VMX backend owns CR0's
+// PE and PG and its fixed bits, and CR4.VMXE, so each mode switch exits here: the write is the guest's, EFER.LMA follows
+// LME and PG as the CPU's would, and the backend's next entry adds the fixed bits and the IA-32e control (roadmap 2.0
+// VM5: UEFI firmware's reset vector is the first guest to switch modes itself).
+
+const CR0_TS: u64 = 1 << 3;
+const CR0_PG: u64 = 1 << 31;
+const CR4_VMXE: u64 = 1 << 13;
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
+
+fn notBits(x: u64) -> u64 => x ^ 0xFFFFFFFFFFFFFFFF;
+
+/// Qualification bits 3:0 the register, 5:4 the kind (0 a MOV to it, 1 a MOV from it, 2 CLTS, 3 LMSW), 31:16 LMSW's
+/// source; `reg` is the instruction's general register (bits 11:8, chosen by the caller). Returns 0, the instruction
+/// done, or -1 for #GP(0): CR4.VMXE set, which would make the guest a hypervisor.
+/// Safety: every pointer is to a live u64 of the exiting vCPU's state, under its run lock.
+@export("hv_x86_cr_access")
+unsafe fn crAccess(qual: u64, reg: *mut u64, cr0: *mut u64, cr3: *mut u64, cr4: *mut u64, efer: *mut u64) -> i32 {
+    let cr = qual & 15;
+    let kind = (qual >> 4) & 3;
+    if (kind == 1) {
+        reg.write(if (cr == 3) cr3.read() else if (cr == 4) cr4.read() else cr0.read());
+        return 0;
+    }
+    if (kind == 0 && cr == 4) {
+        if ((reg.read() & CR4_VMXE) != 0) {
+            return -1;
+        }
+        cr4.write(reg.read());
+        return 0;
+    }
+    if (kind == 0 && cr == 3) {
+        cr3.write(reg.read());
+        return 0;
+    }
+    // CR0: a MOV, CLTS, or LMSW (which sets PE but never clears it).
+    let old = cr0.read();
+    let v = if (kind == 0) reg.read()
+        else if (kind == 2) old & notBits(CR0_TS)
+        else (old & notBits(0xE)) | ((qual >> 16) & 0xF) | (old & 1);
+    cr0.write(v);
+    let e = efer.read();
+    efer.write(if ((v & CR0_PG) != 0 && (e & EFER_LME) != 0) e | EFER_LMA else e & notBits(EFER_LMA));
+    return 0;
+}

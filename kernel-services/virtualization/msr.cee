@@ -42,6 +42,8 @@ const MSR_MISC_ENABLE: u32 = 0x1A0;
 const MSR_MTRRCAP: u32 = 0xFE;
 const MSR_MTRR_DEF_TYPE: u32 = 0x2FF;
 const MSR_UCODE_REV: u32 = 0x8B;
+const MSR_PLATFORM_ID: u32 = 0x17; // Intel's microcode matching reads it (OVMF's CpuMpPei)
+const MSR_FEATURE_CONTROL: u32 = 0x3A;
 const VECTOR_GP: u8 = 13;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
@@ -97,7 +99,8 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         if (!write) {
             value = 0xFEE00800 | (if (p.index == 0) 0x100u64 else 0u64);
         }
-    } else if (index == MSR_MISC_ENABLE || index == MSR_MTRRCAP || index == MSR_MTRR_DEF_TYPE || index == MSR_UCODE_REV) {
+    } else if (index == MSR_MISC_ENABLE || index == MSR_MTRRCAP || index == MSR_MTRR_DEF_TYPE || index == MSR_UCODE_REV ||
+        index == MSR_PLATFORM_ID || index == MSR_FEATURE_CONTROL) {
         if (!write) {
             value = 0;
         }

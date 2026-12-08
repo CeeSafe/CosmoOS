@@ -61,6 +61,7 @@
 #define MSR_FS_BASE        0xC0000100u
 #define MSR_GS_BASE        0xC0000101u
 #define MSR_KERNEL_GS_BASE 0xC0000102u
+#define MSR_TSC_AUX        0xC0000103u
 #define MSR_SYSENTER_CS    0x174u
 #define MSR_SYSENTER_ESP   0x175u
 #define MSR_SYSENTER_EIP   0x176u
@@ -136,7 +137,7 @@ struct vmx_state {
     struct cosmo_vcpu_seg cs, ds, es, fs, gs, ss, ldtr, tr, gdtr, idtr;
     uint64_t cr0, cr2, cr3, cr4, dr6, dr7, rflags, rip, rsp;
     uint64_t efer, pat, sysenter_cs, sysenter_esp, sysenter_eip;
-    uint64_t star, lstar, cstar, sfmask, kernel_gs_base;
+    uint64_t star, lstar, cstar, sfmask, kernel_gs_base, tsc_aux;
 };
 
 struct arch_hv_vm {
@@ -720,6 +721,7 @@ static int vmx_be_vcpu_msr(struct arch_hv_vcpu *v, uint32_t index, bool write, u
     case MSR_CSTAR: slot = &v->st.cstar; break;
     case MSR_SFMASK: slot = &v->st.sfmask; break;
     case MSR_KERNEL_GS_BASE: slot = &v->st.kernel_gs_base; break;
+    case MSR_TSC_AUX: slot = &v->st.tsc_aux; break;   /* RDTSCP's, with RDTSCP enabled */
     case MSR_FS_BASE: slot = &v->st.fs.base; break;
     case MSR_GS_BASE: slot = &v->st.gs.base; break;
     case MSR_PAT: slot = &v->st.pat; break;
@@ -899,14 +901,11 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_EXIT_MSR_STORE_COUNT, 0);
     vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, 0);
     vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, 0);
-    /* The guest owns every CR0/CR4 bit except the ones that would make
-     * it a hypervisor or break the host's view of it. CR0: the bits the
-     * guest may not change (its fixed-1 set, which holds PE and PG only
-     * without unrestricted guest, and the fixed-0 ones); a write that keeps
-     * them as the read shadow has them does not exit. With PE|PG always
-     * masked, every mode switch exited as a CR access, which nothing
-     * emulates: a guest turning paging on ended its run (C1, hv-guest-string). */
-    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1) & 0xFFFFFFFFull);
+    /* The guest owns every CR0/CR4 bit but its fixed ones, CR4.VMXE, and
+     * CR0's PE and PG: mode switches are cr_access's, which sets LMA for the
+     * IA-32e entry control, as KVM does (left to the CPU, long mode without
+     * that control wedged Hyper-V's nested VT-x: VM5). */
+    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1 | CR0_PG | 1ull /* PE */) & 0xFFFFFFFFull);
     vmwrite(VMCS_CR4_MASK, CR4_VMXE);
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
@@ -1058,6 +1057,19 @@ static void mov_dr(struct arch_hv_vcpu *v)
     skip_instruction(v, v->exit_instr_len);
 }
 
+/* MOV to or from a control register, CLTS and LMSW (exit 28): crwrite.cee. */
+int hv_x86_cr_access(uint64_t qual, uint64_t *reg, uint64_t *cr0, uint64_t *cr3, uint64_t *cr4, uint64_t *efer);
+static void cr_access(struct arch_hv_vcpu *v)
+{
+    struct vmx_state *s = &v->st;
+    if (hv_x86_cr_access(v->exit_qual, gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u)), &s->cr0, &s->cr3,
+                         &s->cr4, &s->efer))
+        vmx_be_vcpu_inject_exception(v, 13, true, 0);
+    else
+        skip_instruction(v, v->exit_instr_len);
+}
+
+
 static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
     uint32_t reason = v->exit_reason & VMX_EXIT_REASON_MASK;
@@ -1090,6 +1102,10 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         vmx_be_vcpu_inject_exception(v, 13, true, 0);
         out->kind = HV_EXIT_INTR;
         return 0;
+    case VMX_EXIT_CR_ACCESS:
+        cr_access(v);
+        out->kind = HV_EXIT_INTR;
+        return 0;
     case VMX_EXIT_DR_ACCESS:
         mov_dr(v);
         out->kind = HV_EXIT_INTR;
@@ -1116,6 +1132,12 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
             unsigned as = (info >> 7) & 7u;
             out->io.addr_bytes = as == 0 ? 2 : as == 1 ? 4 : as == 2 ? 8 : 0;
             out->io.seg = (uint8_t)((info >> 15) & 7u);
+            /* 16-bit in 64-bit mode is impossible (Hyper-V leaves the field
+             * 0): string I/O then takes the mode's own size (VM5). */
+            if (as == 0 && (v->st.efer & EFER_LMA) && (v->st.cs.attrib & COSMO_SEG_L)) {
+                out->io.addr_bytes = 0;
+                out->io.seg = 0xFF;
+            }
         }
         out->io.next_rip = v->st.rip + v->exit_instr_len;
         return 0;
@@ -1249,19 +1271,21 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     x86_fpu_area_restore(v->fpu);
     if (fi->xsave)
         xsetbv(0, v->guest_xcr0);
-    /* The SYSCALL MSRs and KERNEL_GS_BASE have no VMCS fields: the guest's
+    /* The SYSCALL MSRs, KERNEL_GS_BASE and TSC_AUX have no VMCS fields: the guest's
      * go into the CPU for the run and come back out after it (its SWAPGS
      * changes KERNEL_GS_BASE in place). Left as the host's, the guest's
      * first SYSCALL entered CosmoOS's own entry point. */
-    static const uint32_t swapped[] = { MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK, MSR_KERNEL_GS_BASE };
-    uint64_t *const slots[] = { &v->st.star, &v->st.lstar, &v->st.cstar, &v->st.sfmask, &v->st.kernel_gs_base };
-    uint64_t host_msrs[5];
-    for (int i = 0; i < 5; i++) {
+    static const uint32_t swapped[] = { MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK, MSR_KERNEL_GS_BASE, MSR_TSC_AUX };
+    uint64_t *const slots[] = { &v->st.star, &v->st.lstar, &v->st.cstar, &v->st.sfmask, &v->st.kernel_gs_base,
+                                &v->st.tsc_aux };
+    uint64_t host_msrs[6];
+    int swaps = (g_cpu_ctls2 & CPU2_ENABLE_RDTSCP) ? 6 : 5;   /* TSC_AUX exists where RDTSCP does */
+    for (int i = 0; i < swaps; i++) {
         host_msrs[i] = rdmsr(swapped[i]);
         wrmsr(swapped[i], *slots[i]);
     }
     uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < swaps; i++) {
         *slots[i] = rdmsr(swapped[i]);
         wrmsr(swapped[i], host_msrs[i]);
     }

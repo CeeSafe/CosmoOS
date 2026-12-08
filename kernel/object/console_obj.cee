@@ -1,0 +1,125 @@
+// console_obj.cee - The console kobject: writes go to the console sinks, reads come from the console tty
+// (docs/kernel/tty/). Installed as handles 0, 1, 2 of kernel-created processes; children get it only by inheritance
+// through spawn. console_obj.c, ported as it was: the CeeSafe rule's offset for VM5's VMX lines (roadmap 2.0).
+
+@header("kernel/object.h", "kernel/panic.h", "kernel/tty.h", "uapi/cosmo/syscall.h")
+extern "C" {
+    struct waitqueue;
+    struct kobject_type {
+        name: *CChar;
+        release: extern "C" fn(*mut kobject);
+        flags: u32;
+    }
+    struct kobject {
+        @cname("type")
+        kind: *kobject_type;
+        refcount: u32;
+    }
+    struct kobject_io_type {
+        base: kobject_type;
+        read: extern "C" fn(*mut kobject, *mut void, usize) -> i64;
+        write: extern "C" fn(*mut kobject, *void, usize) -> i64;
+        stat: extern "C" fn(*mut kobject, *mut cosmo_stat) -> i32;
+        ready: extern "C" fn(*mut kobject) -> u32;
+        poll_wq: extern "C" fn(*mut kobject, u32) -> *mut waitqueue;
+    }
+    struct cosmo_stat {
+        ino: u64;
+        @cname("type")
+        kind: u32;
+        mode: u32;
+        nlink: u32;
+        uid: u32;
+        gid: u32;
+        dev: u32;
+        size: u64;
+        mtime_ns: u64;
+        ctime_ns: u64;
+    }
+    struct tty {
+        readers: waitqueue;
+    }
+
+    fn tty_console() -> *mut tty;
+    fn tty_read(t: *mut tty, buf: *mut void, len: usize) -> i64;
+    fn tty_write(t: *mut tty, buf: *void, len: usize, nonblock: bool) -> i64;
+    fn tty_read_ready(t: *mut tty) -> bool;
+    @cname("panic")
+    fn kernelPanic(fmt: *CChar, ...); // _Noreturn in C
+
+    @cvalue("KOBJECT_TYPE_IO")
+    const KOBJECT_TYPE_IO: u32 = 1;
+    @cvalue("COSMO_IO_READABLE")
+    const COSMO_IO_READABLE: u32 = 1;
+    @cvalue("COSMO_IO_WRITABLE")
+    const COSMO_IO_WRITABLE: u32 = 2;
+    @cvalue("COSMO_DT_CHR")
+    const COSMO_DT_CHR: u32 = 3;
+}
+
+/// Safety: `buf` is a kernel buffer of `len` bytes.
+@callback
+unsafe fn read(obj: *mut kobject, buf: *mut void, len: usize) -> i64 => tty_read(tty_console(), buf, len);
+
+/// TOSTOP's SIGTTOU (roadmap M4), then the sinks.
+/// Safety: `buf` is a kernel buffer of `len` bytes.
+@callback
+unsafe fn write(obj: *mut kobject, buf: *void, len: usize) -> i64 => tty_write(tty_console(), buf, len, false);
+
+/// Safety: `st` is a writable struct cosmo_stat.
+@callback
+unsafe fn stat(obj: *mut kobject, st: *mut cosmo_stat) -> i32 {
+    let s = Ptr.toBorrowMut(st);
+    s.ino = 0;
+    s.kind = COSMO_DT_CHR;
+    s.mode = 0o620;
+    s.nlink = 1;
+    s.uid = 0;
+    s.gid = 0;
+    s.dev = 0;
+    s.size = 0;
+    s.mtime_ns = 0;
+    s.ctime_ns = 0;
+    return 0;
+}
+
+/// Safety: never called while the kernel runs: the console object outlives it.
+@callback
+unsafe fn release(obj: *mut kobject) {
+    kernelPanic("console object %p released; it must outlive the kernel\0".ptr as *CChar, obj);
+}
+
+/// Safety: any context; the console tty exists from boot.
+@callback
+unsafe fn ready(obj: *mut kobject) -> u32 =>
+    COSMO_IO_WRITABLE | (if (tty_read_ready(tty_console())) COSMO_IO_READABLE else 0);
+
+/// Readers wait on the tty's queue; the console is always writable.
+/// Safety: as ready.
+@callback
+unsafe fn pollQueue(obj: *mut kobject, events: u32) -> *mut waitqueue =>
+    if ((events & COSMO_IO_READABLE) != 0) borrow mut Ptr.toBorrowMut(tty_console()).readers as *mut waitqueue
+    else 0 as *mut waitqueue;
+
+static CONSOLE_TYPE: kobject_io_type = kobject_io_type {
+    base: kobject_type { name: "console\0".ptr as *CChar, release: release, flags: KOBJECT_TYPE_IO },
+    read: read,
+    write: write,
+    stat: stat,
+    ready: ready,
+    poll_wq: pollQueue,
+};
+
+static mut CONSOLE: kobject = kobject { kind: borrow CONSOLE_TYPE.base as *kobject_type, refcount: 1 };
+
+/// The console object.
+/// Safety: returns the address of the one static console object, which is never freed.
+@export("console_object")
+unsafe fn consoleObject() -> *mut kobject => borrow mut CONSOLE as *mut kobject;
+
+/// The console object is the one terminal there is, so this is the whole of "which tty is behind this handle". A
+/// second tty would put a tty pointer in the object instead.
+/// Safety: `obj` is any object pointer; only compared.
+@export("tty_of_object")
+unsafe fn ttyOfObject(obj: *mut kobject) -> *mut tty =>
+    if (obj == borrow mut CONSOLE as *mut kobject) tty_console() else 0 as *mut tty;
