@@ -1497,6 +1497,12 @@ once, with no copy. A region's frames are released with `pmm_page_put`
 - **Other mounts are refused** (`-EINVAL`): a cache that is not its store
   can write a page back and drop it.
 - The VM's memory limit counts a file region as it counts an anonymous one.
+- **No page budget for guest memory** (VM4). A ramfs mount has a page budget
+  (16384 pages, 64 MiB) so no process fills RAM through `/tmp`; a guest's
+  RAM is larger (a Linux guest needs more than 64 MiB before its
+  initramfs). A privileged mount may say `COSMO_MOUNT_NOBUDGET` (ramfs:
+  no budget), as the engine's memory-file mount does; mounting is already
+  privileged, and the VM's memory limit bounds what the VM is given.
 
 ### Event channels
 

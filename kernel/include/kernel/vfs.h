@@ -228,6 +228,7 @@ struct fs_type {
 #define MOUNT_SCRATCH (1u << 2)          /* ramfs: the root is 01777 (COSMO_MOUNT_SCRATCH, a /tmp) */
 #define MOUNT_DETACHED (1u << 3)         /* vfs_mount_detached's: no namespace sees it, no autonomous commit (kernel only) */
 #define MOUNT_GROW (1u << 4)             /* cosmofs: the pool's last member grows to its device (COSMO_MOUNT_GROW) */
+#define MOUNT_NOBUDGET (1u << 5)         /* ramfs: no page budget (COSMO_MOUNT_NOBUDGET; guest memory, VM4) */
 
 #define MOUNT_HELD_MAX 12                /* devices a mount holds beyond its own (a pool: copies and spares) */
 #define MOUNT_STATE_DEGRADED (1u << 0)   /* a mirrored pool runs without one of its copies: /proc/mounts says so */

@@ -701,6 +701,7 @@ struct cosmo_dirent {
 #define COSMO_MOUNT_RDONLY  (1u << 0)
 #define COSMO_MOUNT_SCRATCH (1u << 1)
 #define COSMO_MOUNT_GROW    (1u << 2)   /* a writable cosmofs mount's: the pool grows to its device (R2) */
+#define COSMO_MOUNT_NOBUDGET (1u << 3)  /* ramfs: no page budget -- a VM engine's guest memory files (VM4) */
 
 /* umount() flags. FORCE skips the final commit and drops the open
  * transaction (recovery when a commit keeps failing). */

@@ -28,10 +28,14 @@ extern "C" {
     const COSMO_MOUNT_RDONLY: u32 = 1;
     const COSMO_MOUNT_SCRATCH: u32 = 2;
     const COSMO_MOUNT_GROW: u32 = 4;
+    @cvalue("COSMO_MOUNT_NOBUDGET")
+    const COSMO_MOUNT_NOBUDGET: u32 = 8;
     const COSMO_UMOUNT_FORCE: u32 = 1;
     const MOUNT_RDONLY: u32 = 1;
     const MOUNT_SCRATCH: u32 = 4;
     const MOUNT_GROW: u32 = 16;
+    @cvalue("MOUNT_NOBUDGET")
+    const MOUNT_NOBUDGET: u32 = 32;
     const VFS_UMOUNT_FORCE: u32 = 1;
     const EPERM: i32 = 1;
     const ENOENT: i32 = 2;
@@ -140,12 +144,13 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
         return -EPERM as i64;
     }
     let cflags = truncate<u32>(arg(a, 3));
-    if ((cflags & ((COSMO_MOUNT_RDONLY | COSMO_MOUNT_SCRATCH | COSMO_MOUNT_GROW) ^ 0xFFFFFFFF)) != 0) {
+    if ((cflags & ((COSMO_MOUNT_RDONLY | COSMO_MOUNT_SCRATCH | COSMO_MOUNT_GROW | COSMO_MOUNT_NOBUDGET) ^ 0xFFFFFFFF)) != 0) {
         return -EINVAL as i64; // an unknown flag bit: see sys_mmap
     }
     let flags = (if ((cflags & COSMO_MOUNT_RDONLY) != 0) MOUNT_RDONLY else 0) |
         (if ((cflags & COSMO_MOUNT_SCRATCH) != 0) MOUNT_SCRATCH else 0) |
-        (if ((cflags & COSMO_MOUNT_GROW) != 0) MOUNT_GROW else 0);
+        (if ((cflags & COSMO_MOUNT_GROW) != 0) MOUNT_GROW else 0) |
+        (if ((cflags & COSMO_MOUNT_NOBUDGET) != 0) MOUNT_NOBUDGET else 0);
     var source = [0u8; 16];
     var target = [0u8; 1024];
     var fstype = [0u8; 16];
