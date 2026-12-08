@@ -4126,3 +4126,16 @@ See the [history index](README.md).
     cases each. A one-constant mutant gave 22820 mismatches for the
     signalfd and 25417 for the timer object.
   - Report: `docs/audit/2026-12-08-cee-abi-signalfd-timerobj-report.md`.
+- **CeeSafe port, user-facing ABI: /dev/console, /dev/tty and System V
+  shared memory** (2026-12-08, `cee-abi-2`; the unit's second PR):
+  - `kernel/tty/ttydev.c` becomes `ttydev.cee`: the two terminal nodes
+    and the "which terminal is this handle" answers the native and
+    Linux calls share.
+  - `kernel/ipc/shm.c` becomes `shm.cee`. The segment record is
+    private to the file, and C sees only `struct shm_segment *`. Its
+    list walks compare against the head as `list_for_each_entry` does,
+    after the library's `List.next` cost 1.10x on x86-64.
+  - Behaviour unchanged: 0 mismatches against `main`'s C over 200000
+    host cases for the terminal nodes and 50000 call sequences for shm.
+    Mutants gave 12491 and 41618.
+  - Report: `docs/audit/2026-12-08-cee-abi-ttydev-shm-report.md`.
