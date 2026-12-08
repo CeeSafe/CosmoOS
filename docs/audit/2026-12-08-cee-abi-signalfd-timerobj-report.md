@@ -69,7 +69,44 @@ investigated.
 
 ## Validation
 
-MATRIX_TABLE
+The full matrix ran on both architectures at `2c8e9487`. It ran on the owner's laptop (i7-4700HQ, WSL Debian 13 with
+the mini's and CI's toolchain: clang 19.1.7, QEMU 10.0.13, ceesafec 0.95.69), with four AArch64 debug steps run on
+this Mac. Those four failed on the laptop for its speed alone (below). The run was stopped once, when the laptop moved
+networks, and resumed: the steps that had passed were not rerun.
+
+| Step | x86-64 | AArch64 |
+|---|---|---|
+| Builds: debug, release, chaos, harness-break | PASS | PASS |
+| `make cee-check` | PASS | |
+| `make host-test` | PASS (34 checks) | PASS (34 checks) |
+| `make fuzz` | PASS | PASS |
+| `make analyze` | clean (13 baselined, 0 unexpected) | clean (13 baselined, 0 unexpected) |
+| Debug `make test`, `QEMU_SMP=1` (network harness included) | PASS 215.3 s | PASS 269.5 s |
+| Debug `make test`, `QEMU_SMP=2` | PASS 226.3 s | PASS 281.2 s |
+| Debug `make test`, `QEMU_SMP=4` | PASS 240.8 s | PASS 202.7 s (Mac) |
+| `make test-smp2` | PASS 230.1 s | PASS 282.0 s |
+| `make test-chaos` | PASS 240.5 s | PASS 185.5 s (Mac) |
+| `make test-harness-retry` | PASS 242.0 s | PASS 217.9 s (Mac) |
+| Release `make test` | PASS 19.8 s | PASS 31.4 s |
+| `make test-security` | PASS 1025.2 s | PASS 915.1 s (Mac, second run) |
+| Release `make test-install` | PASS 311.5 s | PASS 516.0 s |
+| Release `make test-entropy` | PASS 19.9 s | PASS 31.7 s |
+| Release `make test-net-login` | PASS 113.0 s | PASS 163.8 s |
+
+The laptop's AArch64 runs of the four steps marked "Mac" failed on two self-tests. Neither involves signalfd or the
+timer object:
+- `process-user` failed its 15 s hang bound (19.4-22.6 s).
+- `signal-async` returned status 52: the child's signal came before the parent's spin loop.
+
+Main's `38fdfb4f`, this branch's base, failed the laptop's `QEMU_SMP=4` boot the same way (19,569 ms, status 52). On
+that host, emulated AArch64 runs the self-tests in 241-256 s, against 146 s on the Mac.
+
+The Mac's first `test-security` failed `signal-async` (status 52, 279 ms) in its unverified boot. In that boot
+`process-user` took 14.4 s, against 9.5 s in the same run's signed boot. The Mac's load average was 13-14 from an
+Android NDK build and Spotlight, neither of them this work's. The rerun passed, with `signal-async` at 57 and 55 ms.
+
+`docs/testing/flakes.md` records the sightings under `signal-async`, and backlog TEST-33 the probe's missing timing
+report. No bound was widened. Branch CI was not awaited, as the owner asked (2026-12-08).
 
 ## Limits
 
