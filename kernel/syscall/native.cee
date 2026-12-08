@@ -145,7 +145,8 @@ extern "C" {
     const SYS_vm_irqfd: u16 = 116;
     const SYS_eventfd: u16 = 117;
     const SYS_vm_irqchip: u16 = 118;
-    const SYS_COUNT: u16 = 119;
+    const SYS_vm_mem_protect: u16 = 119;
+    const SYS_COUNT: u16 = 120;
     fn native_claims_elf(info: *elf_info) -> bool;
     fn native_auxv(p: *mut process, info: *elf_info, x: *personality_auxv_args, w: *mut u64, max: u32) -> u32;
     fn native_signal_frame(
@@ -273,6 +274,7 @@ extern "C" {
     fn sys_vm_irqfd(a: *mut syscall_args) -> i64;
     fn sys_eventfd(a: *mut syscall_args) -> i64;
     fn sys_vm_irqchip(a: *mut syscall_args) -> i64;
+    fn sys_vm_mem_protect(a: *mut syscall_args) -> i64;
 }
 
 /// The table's length: SYS_COUNT, so a number added to the header without a call here is a null entry, which the
@@ -400,6 +402,7 @@ static TABLE: [extern "C" fn(*mut syscall_args) -> i64; CALLS] = [
     SYS_vm_irqfd: sys_vm_irqfd,
     SYS_eventfd: sys_eventfd,
     SYS_vm_irqchip: sys_vm_irqchip,
+    SYS_vm_mem_protect: sys_vm_mem_protect,
 ];
 
 /// What a system-call filter may never deny.

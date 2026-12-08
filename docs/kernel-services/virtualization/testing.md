@@ -380,6 +380,16 @@ the per-run results are in
   write at 0x20000000 come to the owner described (size 4, then size 2
   with 0xBEEF) and the owner's answer reaches EAX, and an `OR` there
   comes with size 0. Console `abcdefgh`.
+- **`hv-mem-protect`** (`hvtest_x86.cee`, `guest_rom.S`; VM5): a page
+  made read and execute only (`vm_mem_protect`) after the owner filled
+  it; a range with a hole, a half page and write-only are refused. A
+  32-bit guest reads it and calls a RET in it with no exit; its write
+  comes to the owner described (size 4, 0x11223344) and the owner takes
+  the page away; the guest's next read comes to the owner too, whose
+  answer reaches ECX, and the owner gives the page back read-write; the
+  guest writes and reads it as memory, and the refused write never
+  landed (the guest and `vm_mem_read` both see the fill). Console
+  `abcde`. Skipped on a backend without `map_prot`.
 - **`hv-guest-lapic`** (`hvtest_x86.cee`, `guest_lapic.S`; VM4): a VM with
   the irqchip (`vm_irqchip` 0 before its vCPU, `-EBUSY` after); a 32-bit
   guest with its own GDT and IDT enables its xAPIC (SVR), reads ID 0 and

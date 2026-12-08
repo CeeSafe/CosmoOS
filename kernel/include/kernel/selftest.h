@@ -605,6 +605,7 @@ bool selftest_hv_guest_msi(const char **reason);  /* hvtest_x86.cee (VM0) */
 bool selftest_hv_guest_evchan(const char **reason);   /* hvtest_x86.cee (VM0) */
 bool selftest_hv_guest_mmio(const char **reason);    /* hvtest_x86.cee (VM4) */
 bool selftest_hv_guest_lapic(const char **reason);   /* hvtest_x86.cee (VM4) */
+bool selftest_hv_mem_protect(const char **reason);   /* hvtest_x86.cee (VM5) */
 bool selftest_hv_guest_smp_pio(const char **reason);
 bool selftest_hv_guest_pm(const char **reason);
 bool selftest_hv_guest_shutdown(const char **reason);

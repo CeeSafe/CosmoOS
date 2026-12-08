@@ -1,0 +1,127 @@
+// memprot.cee - What a guest may do with its own memory, page by page (docs/kernel-services/virtualization/design.md,
+// "/dev/vmm for a VM engine"; roadmap 2.0 VM5).
+//
+// SYS_vm_mem_protect changes how pages of guest memory the VM already has are mapped for the guest: read and execute
+// only, so the guest's writes exit to the owner as MMIO while its reads and fetches run at memory speed; not at all, so
+// every access exits; or everything again. The pages stay the region's (guestmem.c): the owner's vm_mem_rw and a
+// memory file's shared mapping see them whatever the guest may do. A NOR flash is the use: UEFI's variables, read as
+// memory in its read-array mode and as a device in any other (CeeVM's pflash, as Hypervisor.framework's
+// hv_vm_protect serves the macOS engine).
+
+@header("kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/page.h", "kernel/process.h", "kernel/syscall.h",
+    "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct arch_hv_vm;
+    struct page;
+    struct vm {
+        lock: mutex;
+        arch: *mut arch_hv_vm;
+    }
+    struct hv_caps {
+        map_prot: bool;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    fn process_current() -> *mut process;
+    fn handle_lookup_rights(t: *mut handle_table, h: i32, rightsNeeded: u32, missingRights: *mut bool) -> *mut kobject;
+    fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
+    fn vm_mem_lookup(vm: *mut vm, gpa: u64, page: *mut *mut page, offset: *mut usize) -> bool;
+    fn page_to_phys(p: *page) -> u64;
+    fn arch_hv_vm_map(vm: *mut arch_hv_vm, gpa: u64, hpa: u64, len: usize, prot: u32) -> i32;
+    fn arch_hv_vm_unmap(vm: *mut arch_hv_vm, gpa: u64, len: usize) -> i32;
+
+    @cvalue("HANDLE_RIGHT_VM_MAP")
+    const HANDLE_RIGHT_VM_MAP: u32 = 65536;
+    @cvalue("HV_MAP_READ")
+    const HV_MAP_READ: u32 = 1;
+    @cvalue("HV_MAP_WRITE")
+    const HV_MAP_WRITE: u32 = 2;
+    @cvalue("HV_MAP_EXEC")
+    const HV_MAP_EXEC: u32 = 4;
+    @cvalue("COSMO_VM_PROT_READ")
+    const COSMO_VM_PROT_READ: u32 = 1;
+    @cvalue("COSMO_VM_PROT_WRITE")
+    const COSMO_VM_PROT_WRITE: u32 = 2;
+    @cvalue("COSMO_VM_PROT_EXEC")
+    const COSMO_VM_PROT_EXEC: u32 = 4;
+    @cvalue("ENOTSUP")
+    const ENOTSUP: i32 = 95;
+}
+
+const EPERM: i32 = 1;
+const EBADF: i32 = 9;
+const EINVAL: i32 = 22;
+const PAGE_SIZE: u64 = 4096;
+
+/// The protections a guest page can have: everything, read and execute, or none. Write without read is no mapping
+/// x86's EPT can hold, and read without execute buys a flash nothing.
+fn validProt(prot: u32) -> bool =>
+    prot == 0 || prot == (COSMO_VM_PROT_READ | COSMO_VM_PROT_EXEC) ||
+    prot == (COSMO_VM_PROT_READ | COSMO_VM_PROT_WRITE | COSMO_VM_PROT_EXEC);
+
+/// Maps `len` bytes of `vm`'s memory from `gpa` for the guest with `prot` (COSMO_VM_PROT_*; 0, none). Every page must
+/// be the VM's already. Under the VM's lock, so two calls do not interleave their pages.
+/// Safety: `vm` is a live VM the caller holds a reference to.
+@export("vm_mem_protect")
+unsafe fn vmMemProtect(vm: *mut vm, gpa: u64, len: u64, prot: u32) -> i32 {
+    if (len == 0 || ((gpa | len) & (PAGE_SIZE - 1)) != 0 || gpa.checkedAdd(len).isNull() || !validProt(prot)) {
+        return -EINVAL;
+    }
+    // A read-only page is a protection the backend must honour; none and everything any backend can map.
+    if (prot != 0 && (prot & COSMO_VM_PROT_WRITE) == 0 && !Ptr.toBorrow(hvCaps()).map_prot) {
+        return -ENOTSUP;
+    }
+    let hv = if (prot == 0) 0
+        else if ((prot & COSMO_VM_PROT_WRITE) != 0) HV_MAP_READ | HV_MAP_WRITE | HV_MAP_EXEC
+        else HV_MAP_READ | HV_MAP_EXEC;
+    let w = Ptr.toBorrowMut(vm);
+    let lock = borrow mut w.lock as *mut mutex;
+    mutex_lock(lock);
+    // Every page first, so a range with a hole changes nothing.
+    var at: u64 = 0;
+    while (at < len) {
+        if (!vm_mem_lookup(vm, gpa + at, 0 as *mut *mut page, 0 as *mut usize)) {
+            mutex_unlock(lock);
+            return -EINVAL;
+        }
+        at += PAGE_SIZE;
+    }
+    // Unmapping invalidates the backend's cached translations; mapping again needs none (vmx.c, svm.c).
+    var rc = arch_hv_vm_unmap(w.arch, gpa, len as usize);
+    at = 0;
+    while (rc == 0 && hv != 0 && at < len) {
+        var pg: *mut page = 0 as *mut page;
+        vm_mem_lookup(vm, gpa + at, borrow mut pg as *mut *mut page, 0 as *mut usize);
+        rc = arch_hv_vm_map(w.arch, gpa + at, page_to_phys(pg as *page), PAGE_SIZE as usize, hv);
+        at += PAGE_SIZE;
+    }
+    mutex_unlock(lock);
+    return rc;
+}
+
+/// SYS_vm_mem_protect(vm, gpa, len, prot) -> 0. What the guest may do with its memory is VM_MAP, as giving it is.
+/// Safety: the syscall layer's arguments.
+@export("sys_vm_mem_protect")
+unsafe fn sysVmMemProtect(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let p = Ptr.toBorrowMut(process_current());
+    var noRights = false;
+    let obj = handle_lookup_rights(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]),
+        HANDLE_RIGHT_VM_MAP, borrow mut noRights as *mut bool,
+    );
+    if (obj.isNull()) {
+        return (if (noRights) -EPERM else -EBADF) as i64;
+    }
+    let vm = vm_from_kobject(obj);
+    let rc = if (vm.isNull()) -EBADF else vmMemProtect(vm, args.a[1], args.a[2], truncate<u32>(args.a[3]));
+    kobject_put(obj);
+    return rc as i64;
+}

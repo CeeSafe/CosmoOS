@@ -185,7 +185,11 @@
 #define SYS_vm_irqfd  116 /* (int vm, int efd, unsigned vcpu, unsigned vector) -> 0: efd's signal makes vector pending (VM0) */
 #define SYS_eventfd   117 /* (unsigned initval) -> a handle to a new eventfd, read and written (VM0) */
 #define SYS_vm_irqchip 118 /* (int vm) -> 0: before any vCPU, x86: each vCPU gets a local APIC in the kernel (VM4) */
-#define SYS_COUNT     119
+#define SYS_vm_mem_protect 119 /* (int vm, uint64_t gpa, uint64_t len, unsigned prot) -> 0: COSMO_VM_PROT_*, 0 none: the guest's access to its memory (VM5) */
+#define SYS_COUNT     120
+#define COSMO_VM_PROT_READ  1u
+#define COSMO_VM_PROT_WRITE 2u
+#define COSMO_VM_PROT_EXEC  4u
 #define COSMO_ID_KEEP   0xffffffffu
 #define COSMO_UTIME_NOW (~(uint64_t)0)
 

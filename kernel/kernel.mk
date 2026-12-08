@@ -131,6 +131,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/vlapic.c \
 	kernel-services/virtualization/vcpu.c \
 	kernel-services/virtualization/memfile.c \
+	kernel-services/virtualization/memprot.c \
 	kernel-services/virtualization/memfiletest.c \
 	kernel-services/virtualization/msi.c \
 	kernel-services/virtualization/evchan.c \
@@ -460,6 +461,7 @@ $(OUT)/kernel-services/virtualization/cpuid.o $(OUT)/kernel-services/virtualizat
 $(OUT)/kernel-services/virtualization/vlapic.o $(OUT)/kernel-services/virtualization/vlapic.analyzed \
 $(OUT)/kernel-services/virtualization/vintr.o $(OUT)/kernel-services/virtualization/vintr.analyzed \
 $(OUT)/kernel-services/virtualization/memfile.o $(OUT)/kernel-services/virtualization/memfile.analyzed \
+$(OUT)/kernel-services/virtualization/memprot.o $(OUT)/kernel-services/virtualization/memprot.analyzed \
 $(OUT)/kernel-services/virtualization/vm.o $(OUT)/kernel-services/virtualization/vm.analyzed \
 $(OUT)/kernel-services/virtualization/memfiletest.o $(OUT)/kernel-services/virtualization/memfiletest.analyzed \
 $(OUT)/kernel-services/virtualization/evchan.o $(OUT)/kernel-services/virtualization/evchan.analyzed \
