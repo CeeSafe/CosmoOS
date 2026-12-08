@@ -4071,3 +4071,12 @@ See the [history index](README.md).
     both architectures, `make test-security` included; merged on that
     validation, as the owner asked, without waiting for PR CI.
   - Report: `docs/audit/2026-12-08-cee-port-keyring-bootarchive-report.md`.
+- **ceesafec pinned at 0.95.69 (2026-12-08).**
+  - From 0.95.67; 0.95.69 carries CeeSafe's ADR 0330 (its hosted runtime
+    compiles against CosmoOS's libc again, for CeeVM's `cosmoengine`,
+    roadmap 2.0 VM3). No `.cee` source changed; the kernel's generated C
+    differs only in comments and in `CEE_COSMOOS` branches this tree does
+    not define.
+  - Validated on the owner's Mac mini on both architectures and under
+    Hyper-V; merged on that validation, as the owner asked.
+  - Report: `docs/audit/2026-12-08-ceesafec-0.95.69-report.md`.
