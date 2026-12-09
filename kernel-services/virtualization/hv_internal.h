@@ -5,6 +5,16 @@
 
 #include <kernel/hv.h>
 
+/* The guest-physical window (guestmem.c): 64 GiB on x86, where EPT and NPT
+ * walk four levels and a 4 GiB guest has RAM above the PCI hole (roadmap 2.0
+ * VM5); 4 GiB on AArch64, whose stage-2 walker does not check a CPU's
+ * narrower IPA range. */
+#if defined(__x86_64__)
+#define HV_GPA_LIMIT    (1ull << 36)
+#else
+#define HV_GPA_LIMIT    (1ull << 32)
+#endif
+
 /* vmm.c */
 int hv_register_vm(struct vm *vm);
 void hv_unregister_vm(struct vm *vm);

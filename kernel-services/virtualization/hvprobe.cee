@@ -1,0 +1,63 @@
+// hvprobe.cee - hv-probe: what the backend says it can do (docs/kernel-services/virtualization/testing.md). Without
+// one, a VM cannot be made; with one, it is SVM, VMX or EL2, with nested paging, at least two ASIDs, and the
+// architectural reset state runnable (a backend that could not run it, VMX without unrestricted guest, has no business
+// creating vCPUs with it). Ported from hvtest.c (roadmap 2.0 VM5, the CeeSafe rule's offset).
+
+@header("kernel/errno.h", "kernel/hv.h", "kernel/selftest.h", "kernel/string.h", "arch/hv.h", "hv_internal.h")
+extern "C" {
+    struct vm;
+    struct hv_caps {
+        present: bool;
+        name: *CChar;
+        max_asids: u32;
+        nested_paging: bool;
+        real_mode_guest: bool;
+    }
+    @cname("hv_caps")
+    fn hvCaps() -> *hv_caps;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn vm_create(ownerUid: u32, memLimit: u64, out: *mut *mut vm) -> i32;
+    @cvalue("HV_VM_MEM_MAX")
+    const HV_VM_MEM_MAX: u64 = 536870912;
+    @cvalue("ENOTSUP")
+    const ENOTSUP: i32 = 95;
+}
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_hv_probe")
+unsafe fn probe(reason: *mut *CChar) -> bool {
+    let c = Ptr.toBorrow(hvCaps());
+    if (!c.present) {
+        var line: [u8; 64] = [0; 64];
+        var w = TextWriter.create(mut line[..]);
+        w.text("selftest: hv-probe: no backend");
+        KernelLog.send(LogLevel.Info, w);
+        var vm = 0 as *mut vm;
+        if (vm_create(0, HV_VM_MEM_MAX, borrow mut vm as *mut *mut vm) != -ENOTSUP) {
+            return failed(reason, "check failed: a VM was made with no backend\0");
+        }
+        return true;
+    }
+    if (strcmp(c.name, "svm\0".ptr as *CChar) != 0 && strcmp(c.name, "vmx\0".ptr as *CChar) != 0 &&
+        strcmp(c.name, "el2\0".ptr as *CChar) != 0) {
+        return failed(reason, "check failed: the backend is SVM, VMX or EL2\0");
+    }
+    if (!c.nested_paging) {
+        return failed(reason, "check failed: nested paging\0");
+    }
+    if (c.max_asids < 2) {
+        return failed(reason, "check failed: at least two ASIDs\0");
+    }
+    if (!c.real_mode_guest) {
+        return failed(reason, "check failed: the reset state runs\0");
+    }
+    return true;
+}

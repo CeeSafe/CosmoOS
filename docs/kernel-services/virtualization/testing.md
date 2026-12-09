@@ -394,6 +394,9 @@ the per-run results are in
   guest writes and reads it as memory, and the refused write never
   landed (the guest and `vm_mem_read` both see the fill). Console
   `abcde`. Skipped on a backend without `map_prot`.
+  Then memory above 4 GiB (VM5): regions at 4 GiB and just under the
+  64 GiB window are added, written and read back, unmapped and mapped
+  again for the guest; a region across the window is refused.
 - **`hv-guest-lapic`** (`hvtest_x86.cee`, `guest_lapic.S`; VM4): a VM with
   the irqchip (`vm_irqchip` 0 before its vCPU, `-EBUSY` after); a 32-bit
   guest with its own GDT and IDT enables its xAPIC (SVR), reads ID 0 and
