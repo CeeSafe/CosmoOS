@@ -38,6 +38,7 @@ if (-not $vm) {
     "created $Name"
 }
 Set-VMProcessor -VMName $Name -Count $Cpus -ExposeVirtualizationExtensions $true
+if ($PSBoundParameters.ContainsKey('MemoryGB')) { Set-VMMemory -VMName $Name -StartupBytes ($MemoryGB * 1GB) }
 Set-VMFirmware -VMName $Name -ConsoleMode COM1
 
 Remove-Item $Log -ErrorAction SilentlyContinue

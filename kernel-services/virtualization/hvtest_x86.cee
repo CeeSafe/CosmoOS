@@ -314,6 +314,38 @@ unsafe fn haltsPrinting(reason: *mut *CChar, test: StringView, image: StringView
 unsafe fn guestDr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-dr", "tests/hv/guest_dr.bin\0", "11GWT");
 
+/// Guest memory above 4 GiB, part of hv-mem-protect (roadmap 2.0 VM5: a 4 GiB guest has RAM above the PCI hole).
+/// Regions at 4 GiB and just under HV_GPA_LIMIT (64 GiB on x86) are added, written and read back, and unmapped and
+/// mapped again for the guest (the second-level tables at those addresses); one across the limit is refused.
+/// Safety: the runner's `reason`; a backend is present.
+unsafe fn memHigh(reason: *mut *CChar) -> bool {
+    var vm = 0 as *mut vm;
+    if (vm_create(0, HV_VM_MEM_MAX, borrow mut vm as *mut *mut vm) != 0) {
+        return failed(reason, "no VM\0");
+    }
+    let limit: u64 = 1 << 36;
+    let low: u64 = 1 << 32;
+    var ok = vm_mem_add(vm, low, 0x2000) == 0 && vm_mem_add(vm, limit - 0x2000, 0x2000) == 0 &&
+        vm_mem_add(vm, limit - 0x1000, 0x2000) == -22;
+    var word: u64 = 0x4849474844415441; // "ATADHGIH"
+    var back: u64 = 0;
+    for (gpa in [low + 0x1FF8, limit - 0x8]) {
+        ok = ok && vm_mem_write(vm, gpa, borrow word as *u64 as *void, 8) == 0 &&
+            vm_mem_read(vm, gpa, borrow mut back as *mut u64 as *mut void, 8) == 0 && back == word;
+        back = 0;
+    }
+    let protects = vm_mem_protect(vm, low, 0x2000, 0) == 0 && vm_mem_protect(vm, low, 0x2000, PROT_RWX) == 0 &&
+        vm_mem_protect(vm, limit - 0x2000, 0x2000, 0) == 0 && vm_mem_protect(vm, limit - 0x2000, 0x2000, PROT_RWX) == 0;
+    ok = ok && protects && vm_mem_read(vm, low + 0x1FF8, borrow mut back as *mut u64 as *mut void, 8) == 0 &&
+        back == word;
+    kobject_put(borrow mut Ptr.toBorrowMut(vm).obj as *mut kobject);
+    if (!ok) {
+        return failed(reason, "memory above 4 GiB was refused or did not read back\0");
+    }
+    info("selftest: hv-mem-protect: regions at 4 GiB and under 64 GiB written, read, unmapped and mapped again");
+    return true;
+}
+
 /// hv-guest-mtrr: the MTRRs a guest sees (guest_mtrr.S prints "MCDVFZ"; roadmap 2.0 VM5).
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_mtrr")
@@ -1008,7 +1040,7 @@ unsafe fn memProtect(reason: *mut *CChar) -> bool {
     if (!consoleOk || !kept) {
         return failed(reason, "the guest saw the page wrongly, or the refused write landed\0");
     }
-    return true;
+    return memHigh(reason);
 }
 
 // --- hv-guest-lapic (VM4) ---

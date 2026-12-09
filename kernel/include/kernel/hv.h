@@ -27,7 +27,6 @@
 #define HV_VCPUS_MAX    COSMO_HV_VCPUS_MAX
 #define HV_VM_MEM_MAX   COSMO_HV_VM_MEM_MAX
 #define HV_REGIONS_MAX  16u
-#define HV_GPA_LIMIT    (1ull << 32)     /* stage 1: a 4 GiB guest-physical window */
 #define HV_CONSOLE_SIZE 4096u
 /* The guest's console UART, from the uapi's one description of the
  * machine (cosmo/hv_machine.h): where the kernel implements it and where

@@ -32,6 +32,7 @@ struct pc_entry {
 
 struct pagecache {
     struct pc_entry *buckets[PC_HASH];
+    struct pc_entry **table; unsigned nbuckets;   /* the grown heads, once `buckets` is outgrown (pagecache.cee) */
     unsigned nr_pages;
     unsigned nr_dirty;
     struct mutex lock;

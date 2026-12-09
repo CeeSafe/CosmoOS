@@ -133,6 +133,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/memfile.c \
 	kernel-services/virtualization/memprot.c \
 	kernel-services/virtualization/memfiletest.c \
+	kernel-services/virtualization/hvprobe.c \
 	kernel-services/virtualization/msi.c \
 	kernel-services/virtualization/evchan.c \
 	kernel-services/virtualization/hvsys.c \
@@ -464,6 +465,7 @@ $(OUT)/kernel-services/virtualization/memfile.o $(OUT)/kernel-services/virtualiz
 $(OUT)/kernel-services/virtualization/memprot.o $(OUT)/kernel-services/virtualization/memprot.analyzed \
 $(OUT)/kernel-services/virtualization/vm.o $(OUT)/kernel-services/virtualization/vm.analyzed \
 $(OUT)/kernel-services/virtualization/memfiletest.o $(OUT)/kernel-services/virtualization/memfiletest.analyzed \
+$(OUT)/kernel-services/virtualization/hvprobe.o $(OUT)/kernel-services/virtualization/hvprobe.analyzed \
 $(OUT)/kernel-services/virtualization/evchan.o $(OUT)/kernel-services/virtualization/evchan.analyzed \
 $(OUT)/kernel-services/virtualization/hvtest_x86.o $(OUT)/kernel-services/virtualization/hvtest_x86.analyzed: \
 	EXTRA_CFLAGS += -I$(ROOT)/kernel-services/virtualization
