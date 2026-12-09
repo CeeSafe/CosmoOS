@@ -6,9 +6,10 @@
 //                     OUTS from an address only its paging maps (guest_string.S "STRbaxy", guest_string_pg.S "PAGE")
 //   hv-guest-smp-pio  two vCPUs of one VM at once, each on its own host CPU where they are real, writing 2000 words
 //                     to one kernel device model; every write lands once, in order (VIRT-3)
-//   hv-guest-mmio     MMIO exits described (VM4, mmiodec.cee): the decoder on 26 encodings in the three modes, then a
-//                     paged 32-bit guest's MOVs to a kernel device and to the owner, and one the kernel leaves to the
-//                     owner undecoded (guest_mmio.S prints "abcdefgh")
+//   hv-guest-mmio     MMIO exits described (VM4, mmiodec.cee): the backend's sixteen registers by number, the decoder
+//                     on 26 encodings in the three modes, then a paged 32-bit guest's MOVs to a kernel device and to
+//                     the owner, one the kernel leaves to the owner undecoded, and the same guest in long mode through
+//                     r8-r15 (guest_mmio.S prints "abcdefghijklmnopqrs"; VIRT-13)
 //   hv-guest-lapic    the local APIC in the kernel (VM4, vlapic.cee): a VM with the irqchip; the xAPIC's registers,
 //                     TPR holding a self-IPI back, the one-shot timer through a halt in the kernel, the current count,
 //                     x2APIC, the TSC-deadline timer, and an owner's MSI (guest_lapic.S prints "vtiTcxD", then "M");
@@ -245,6 +246,7 @@ impl Exit {
     fn mmioWrite(borrow this) -> bool => truncate<u32>(this.w[3]) != 0;
     fn mmioSize(borrow this) -> u8 => truncate<u8>(this.w[3] >> 32);
     fn mmioValue(borrow this) -> u64 => this.w[4];
+    fn mmioReg(borrow this) -> u8 => truncate<u8>(this.w[3] >> 40);
     fn setMmioValue(borrow mut this, value: u64) {
         this.w[4] = value;
     }
@@ -846,7 +848,7 @@ unsafe fn decoderWrong() -> i32 {
 
 /// The kernel device at 0x10000000: reads give a pattern, writes are recorded (the first two).
 static mut MMIO_SLOT: [u64; 32] = [0; 32];
-static mut MMIO_WRITES: [u64; 6] = [0; 6]; // (gpa, size, value) twice
+static mut MMIO_WRITES: [u64; 12] = [0; 12]; // (gpa, size, value), four times
 static mut MMIO_NWRITES: u32 = 0;
 const MMIO_DEV: u64 = 0x10000000;
 const MMIO_OWNER: u64 = 0x20000000;
@@ -856,7 +858,7 @@ const MMIO_PATTERN: u64 = 0xF1E2D3C4B5A69788;
 @callback
 unsafe fn mmioDevice(d: *mut vm_device, gpa: u64, write: bool, size: u32, value: *mut u64) -> i32 {
     if (write) {
-        if (MMIO_NWRITES < 2) {
+        if (MMIO_NWRITES < 4) {
             let at = (MMIO_NWRITES * 3) as usize;
             MMIO_WRITES[at] = gpa;
             MMIO_WRITES[at + 1] = size as u64;
@@ -927,7 +929,7 @@ unsafe fn guestMmio(reason: *mut *CChar) -> bool {
         return true;
     }
     MMIO_SLOT = [0; 32];
-    MMIO_WRITES = [0; 6];
+    MMIO_WRITES = [0; 12];
     MMIO_NWRITES = 0;
     let g = makeGuest("tests/hv/guest_mmio.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
     let gpr = gprsWrong(g.v);
@@ -991,25 +993,53 @@ unsafe fn guestMmio(reason: *mut *CChar) -> bool {
         endedAt("hv-mmio: the undecoded OR", e);
     }
     let skipped = undescribed && setRip(g.v, e.rip() + 7) == 0;
-    let halted = skipped && run(g.v, mut e) && e.kind() == EXIT_HLT;
-    if (skipped && !halted) {
+    // 4. In long mode, the owner's read into r12d (register 12), completed by the kernel as Linux's HPET ID read is.
+    let read64 = skipped && run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == MMIO_OWNER + 0x10 &&
+        !e.mmioWrite() && e.mmioSize() == 4 && e.mmioReg() == 12;
+    if (skipped && !read64) {
+        endedAt("hv-mmio: the owner's read into r12d", e);
+    }
+    e.setMmioValue(0x80862001);
+    // 5. And a write from r13d: its value is r13's.
+    let wrote64 = read64 && run(g.v, mut e) && e.kind() == EXIT_MMIO && e.gpa() == MMIO_OWNER + 0x14 &&
+        e.mmioWrite() && e.mmioSize() == 4 && e.mmioValue() == 0x13579BDF;
+    if (read64 && !wrote64) {
+        endedAt("hv-mmio: the owner's write from r13d", e);
+    }
+    let halted = wrote64 && run(g.v, mut e) && e.kind() == EXIT_HLT;
+    if (wrote64 && !halted) {
         endedAt("hv-mmio", e);
     }
-    let consoleOk = consoleIs(g.vm, "hv-mmio", "abcdefgh");
+    let consoleOk = consoleIs(g.vm, "hv-mmio", "abcdefghijklmnopqrs");
     dropGuest(g);
     if (!read || !wrote) {
         return failed(reason, "an access to no device did not come to the owner described\0");
     }
-    if (!undescribed || !halted) {
+    if (!undescribed || !skipped) {
         return failed(reason, "the undecoded OR did not come to the owner with size 0\0");
+    }
+    if (!read64 || !wrote64 || !halted) {
+        return failed(reason, "a long-mode access through r12d or r13d did not come to the owner described\0");
     }
     if (!consoleOk) {
         return failed(reason, "a read landed in its register wrongly\0");
     }
-    let recorded = MMIO_NWRITES == 2 && MMIO_WRITES[0] == MMIO_DEV && MMIO_WRITES[1] == 4 &&
-        MMIO_WRITES[2] == 0x12345678 && MMIO_WRITES[3] == MMIO_DEV + 1 && MMIO_WRITES[4] == 1 && MMIO_WRITES[5] == 0x5A;
+    let recorded = MMIO_NWRITES == 4 && MMIO_WRITES[0] == MMIO_DEV && MMIO_WRITES[1] == 4 &&
+        MMIO_WRITES[2] == 0x12345678 && MMIO_WRITES[3] == MMIO_DEV + 1 && MMIO_WRITES[4] == 1 && MMIO_WRITES[5] == 0x5A &&
+        MMIO_WRITES[6] == MMIO_DEV + 16 && MMIO_WRITES[7] == 8 && MMIO_WRITES[8] == 0x0123456789ABCDEF &&
+        MMIO_WRITES[9] == MMIO_DEV + 24 && MMIO_WRITES[10] == 2 && MMIO_WRITES[11] == 0x7A5B;
     if (!recorded) {
-        return failed(reason, "the kernel device did not get the two writes as decoded\0");
+        var out: [u8; 200] = [0; 200];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hv-mmio: ");
+        line.decimal(MMIO_NWRITES as u64);
+        line.text(" device writes; (gpa, size, value):");
+        for (i in 0..12usize) {
+            line.text(" ");
+            line.hex(MMIO_WRITES[i], 1);
+        }
+        KernelLog.send(LogLevel.Warn, line);
+        return failed(reason, "the kernel device did not get the four writes as decoded (r14 and r10w the last two)\0");
     }
     return true;
 }
