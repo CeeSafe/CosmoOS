@@ -4205,3 +4205,14 @@ See the [history index](README.md).
   - Self-test `hv-guest-mtrr` (`guest_mtrr.S`).
   - AArch64's `pci.c` ported (the CeeSafe rule's offset).
   - Report: `docs/audit/2026-12-09-vm5-mtrr-report.md`.
+- **VM5, fourth PR: guest memory above 4 GiB** (2026-12-09, `vm5-memory`;
+  roadmap 2.0 VM5):
+  - `HV_GPA_LIMIT` 64 GiB on x86 (EPT and NPT walk four levels), 4 GiB on
+    AArch64 still; moved to `hv_internal.h`, its only users' header.
+  - `hv-mem-protect` also checks regions at 4 GiB and under 64 GiB.
+  - `hv-probe` ported to CeeSafe (`hvprobe.cee`).
+  - `hyperv-vmx-run.sh --memory GiB`.
+  - The page cache's hash grows with the file (a 2 GiB memory file filled
+    in quadratic time with 32 buckets).
+  - Backlog VIRT-13: the intermittent Linux stall under Hyper-V.
+  - Report: `docs/audit/2026-12-09-vm5-memory-report.md`.
