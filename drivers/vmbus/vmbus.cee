@@ -1,0 +1,1137 @@
+// vmbus.cee - Hyper-V's VMBus and the SCSI disks on it (storvsc): DRV-20, docs/drivers/vmbus/.
+//
+// A Hyper-V generation-2 machine has no PCI devices: its disks and network adapters are synthetic devices on VMBus, a
+// channel protocol over the hypervisor's synthetic interrupt controller (SynIC). This file is the guest's side, on
+// x86-64 (bootfs_disks_ready calls vmbus_init before the disks are scanned):
+//
+//   - Hyper-V is found by CPUID (0x40000000, "Microsoft Hv"); the hypercall page, CPUID and the MSRs are
+//     kernel/arch/x86_64/hvcall.S (an AArch64 kernel has stubs there and finds no Hyper-V).
+//   - The SynIC of the CPU vmbus_init runs on (pinned there while it works): its message page (SIMP), its event-flags
+//     page (SIEFP) and SINT2, whose vector irq_request_msi gives. Every channel is opened to that CPU.
+//   - Connection: INITIATE_CONTACT (protocol 5.x), REQUESTOFFERS, the offers up to ALLOFFERS_DELIVERED. Messages
+//     are read by polling the SIMP slot from vmbus_init; once it returns the host's later messages (a rescinded or
+//     added channel) wait unread: hot-plug is not handled.
+//   - A channel: a ring-buffer pair in one DMA allocation, described to the host by a GPADL, then OPENCHANNEL. The host
+//     signals a channel by its relid's bit in the event-flags page (then SINT2's interrupt); the guest signals the host
+//     with HvSignalEvent on the offer's connection id.
+//   - storvsc: every SCSI controller offer (class ba6163d9-04a1-4d29-b605-72e2ffb1dc7f) is opened and initialised
+//     (protocol 6.2, 6.0 or 5.1), LUNs 0-63 of target 0 are probed with INQUIRY and READ CAPACITY, and each disk or
+//     CD-ROM becomes a blkdev `sd<letter>`. Requests are SCSI READ/WRITE/SYNCHRONIZE CACHE through 32 slots, each
+//     with a 64 KiB bounce buffer (physically contiguous, so one page-number range describes it); completions arrive
+//     on SINT2 and complete the bio from the interrupt.
+//
+// The protocol's constants and layouts are Hyper-V's (its Top Level Functional Specification and the open VMBus
+// headers); nothing here is specific to one host build. Network adapters (netvsc) are not handled yet.
+
+@header("kernel/vmm.h", "kernel/dma.h", "kernel/timer.h", "kernel/thread.h", "kernel/percpu.h")
+extern "C" {
+    struct device;
+    @ctype("vm_cache_t")
+    struct vm_cache;
+    fn vm_query(va: usize, pa: *mut u64, prot: *mut u32, cache: *mut vm_cache, pageSize: *mut usize) -> bool;
+    fn dma_alloc(dev: *mut device, size: usize, dmaOut: *mut u64, flags: u32) -> *mut void;
+    fn dma_free(dev: *mut device, size: usize, va: *mut void, dma: u64);
+    fn clock_now_ns() -> u64;
+    fn thread_sleep_ns(ns: u64);
+    fn thread_pin_self() -> u64;
+    fn thread_set_affinity_self(affinity: u64);
+    fn raw_cpu_id() -> u32;
+}
+
+@header("kernel/irq.h", "kernel/interrupt.h")
+extern "C" {
+    struct arch_trap_frame;
+    struct irq_msi_msg {
+        addr: u64;
+        data: u32;
+    }
+    fn irq_request_msi(
+        handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar, cpu: u32,
+        devid: u32, msg: *mut irq_msi_msg,
+    ) -> i32;
+}
+
+@header("kernel/blk.h")
+extern "C" {
+    struct blkdev_ops {
+        submit: extern "C" fn(*mut blkdev, *mut bio) -> i32;
+        release: extern "C" fn(*mut blkdev);
+    }
+    struct blkdev {
+        obj: kobject;
+        name: [u8; 16];
+        ops: *blkdev_ops;
+        sector_size: u32;
+        capacity: u64;
+        max_sectors: u32;
+        read_only: bool;
+        priv: *mut void;
+        max_segments: u32;
+    }
+    struct bio {
+        dev: *mut blkdev;
+        sector: u64;
+        nsectors: u32;
+        dir: u32;
+        buf: *mut void;
+    }
+    fn blk_register(bd: *mut blkdev, prefix: *CChar) -> i32;
+    fn blk_read(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *mut void) -> i32;
+    fn blk_write(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *void) -> i32;
+    fn blk_flush(bd: *mut blkdev) -> i32;
+    // Callable from an interrupt (blk.h: a bio's done may run in interrupt context).
+    @effects()
+    fn bio_complete(b: *mut bio, status: i32);
+    fn kzalloc(size: usize) -> *mut void;
+}
+
+// The assembly of kernel/arch/*/hvcall.S: on x86-64 the instructions, on AArch64 stubs (CPUID answers zeros, so no
+// Hyper-V is found and nothing else is called).
+extern "C" {
+    @effects()
+    fn hv_cpuid(leaf: u32, regs: *mut u32);
+    @effects()
+    fn hv_rdmsr(msr: u32) -> u64;
+    @effects()
+    fn hv_wrmsr(msr: u32, v: u64);
+    // A call into the hypervisor: it returns when the call is done, and never sleeps.
+    @effects()
+    fn hv_hypercall(control: u64, input: u64, output: u64) -> u64;
+    fn hv_hypercall_page() -> u64;
+}
+
+const KLOG_INFO: u32 = 1;
+const KLOG_WARN: u32 = 2;
+const EAGAIN: i32 = 11;
+const EIO: i32 = 5;
+const BIO_READ: u32 = 0;
+const BIO_WRITE: u32 = 1;
+const BIO_FLUSH: u32 = 2;
+const DMA_ZERO: u32 = 1;
+const PAGE: usize = 4096;
+
+// ---- Hyper-V: MSRs, CPUID, hypercalls ----
+
+const MSR_GUEST_OS_ID: u32 = 0x40000000;
+const MSR_HYPERCALL: u32 = 0x40000001;
+const MSR_VP_INDEX: u32 = 0x40000002;
+const MSR_SCONTROL: u32 = 0x40000080;
+const MSR_SIEFP: u32 = 0x40000082;
+const MSR_SIMP: u32 = 0x40000083;
+const MSR_EOM: u32 = 0x40000084;
+const MSR_SINT0: u32 = 0x40000090;
+/// The open-source form of the guest OS id (TLFS 2.6): bit 63 set; an OS type (bits 62:56) no other system uses.
+const GUEST_OS_ID: u64 = 0x8000000000000000 | (0x43u64 << 56);
+/// CPUID 0x40000003 EAX: the SynIC's, the hypercall and the VP-index MSRs are available.
+const FEATURES_NEEDED: u32 = (1u32 << 2) | (1u32 << 5) | (1u32 << 6);
+const CALL_POST_MESSAGE: u64 = 0x005C;
+const CALL_SIGNAL_EVENT: u64 = 0x005D;
+const CALL_FAST: u64 = 1u64 << 16;
+const STATUS_INSUFFICIENT_MEMORY: u64 = 0x000B;
+const STATUS_INSUFFICIENT_BUFFERS: u64 = 0x0013;
+
+/// The SINT VMBus uses for its messages and events.
+const VMBUS_SINT: u32 = 2;
+/// Each SINT's slot in the message page and in the event-flags page.
+const SINT_SLOT: usize = 256;
+
+// ---- VMBus channel messages ----
+
+const MSG_OFFERCHANNEL: u32 = 1;
+const MSG_REQUESTOFFERS: u32 = 3;
+const MSG_ALLOFFERS_DELIVERED: u32 = 4;
+const MSG_OPENCHANNEL: u32 = 5;
+const MSG_OPENCHANNEL_RESULT: u32 = 6;
+const MSG_GPADL_HEADER: u32 = 8;
+const MSG_GPADL_CREATED: u32 = 10;
+const MSG_INITIATE_CONTACT: u32 = 14;
+const MSG_VERSION_RESPONSE: u32 = 15;
+/// The protocol versions tried, newest first: 5.3 to 5.0 (Windows 10 version 1809 and later), whose INITIATE_CONTACT
+/// names the SINT rather than an interrupt page.
+const VERSIONS: [u32; 4] = [0x00050003, 0x00050002, 0x00050001, 0x00050000];
+const CONNECTION_ID_4: u32 = 4;
+const MESSAGE_TIMEOUT_NS: u64 = 5000000000;
+/// The most offers kept; the relids looked up in the event flags.
+const MAX_OFFERS: usize = 32;
+const MAX_RELID: usize = 256;
+
+// ---- Ring buffers ----
+
+const RING_PAGES: usize = 8; // each direction: a header page and 28 KiB of data
+const PKT_DATA_INBAND: u16 = 6;
+const PKT_DATA_GPA_DIRECT: u16 = 9;
+const PKT_COMPLETION: u16 = 11;
+const PKT_FLAG_COMPLETION_REQUESTED: u16 = 1;
+
+// ---- storvsc ----
+
+/// The SCSI controller's class, as its GUID's bytes (ba6163d9-04a1-4d29-b605-72e2ffb1dc7f).
+const SCSI_CLASS: [u8; 16] = [0xd9, 0x63, 0x61, 0xba, 0xa1, 0x04, 0x29, 0x4d, 0xb6, 0x05, 0x72, 0xe2, 0xff, 0xb1, 0xdc, 0x7f];
+const VSTOR_COMPLETE_IO: u32 = 1;
+const VSTOR_EXECUTE_SRB: u32 = 3;
+const VSTOR_BEGIN_INITIALIZATION: u32 = 7;
+const VSTOR_END_INITIALIZATION: u32 = 8;
+const VSTOR_QUERY_PROTOCOL_VERSION: u32 = 9;
+const VSTOR_QUERY_PROPERTIES: u32 = 10;
+const VSTOR_REQUEST_COMPLETION: u32 = 1;
+/// The storage protocol versions tried, newest first (6.2, 6.0, 5.1): each has the 52-byte SCSI request.
+const VSTOR_VERSIONS: [u16; 3] = [0x0602, 0x0600, 0x0501];
+/// A storage packet: operation, flags, status and the 52-byte SCSI request.
+const VSTOR_PACKET: usize = 64;
+const SRB_LENGTH: u16 = 52;
+const SENSE_LENGTH: u8 = 20;
+const SRB_SUCCESS: u8 = 0x01;
+const SRB_DATA_OVERRUN: u8 = 0x12; // with a read shorter than asked for: the data that came is good
+const SRB_FLAGS_DISABLE_SYNCH_TRANSFER: u32 = 0x08;
+const SRB_FLAGS_DATA_IN: u32 = 0x40;
+const SRB_FLAGS_DATA_OUT: u32 = 0x80;
+const DATA_WRITE: u8 = 0;
+const DATA_READ: u8 = 1;
+const DATA_NONE: u8 = 2;
+const LUNS: u32 = 64;
+/// The requests a controller has in flight at once, each with its bounce buffer.
+const SLOTS: usize = 32;
+const BOUNCE: usize = 65536;
+/// The transaction id of the one synchronous request (initialisation and probing, from vmbus_init alone).
+const SYNC_ID: u64 = 0x10000;
+const SYNC_TIMEOUT_NS: u64 = 10000000000;
+
+// ---- State ----
+
+/// One channel offer, as the host made it.
+struct Offer {
+    class: [u8; 16];
+    instance: [u8; 16];
+    relid: u32;
+    connection: u32;
+}
+
+/// The connection's state: written by vmbus_init on its CPU before any channel is opened, read after.
+struct Bus {
+    simp: *mut u8;
+    siefp: *mut u8;
+    post: *mut u8; // the HvPostMessage parameter page
+    postPa: u64;
+    cpu: u32;
+    vp: u32;
+    messageConnection: u32;
+    nextGpadl: u32;
+    offers: [Offer; 32];
+    nOffers: usize;
+}
+
+static mut BUS: Bus = Bus {
+    simp: 0 as *mut u8,
+    siefp: 0 as *mut u8,
+    post: 0 as *mut u8,
+    postPa: 0,
+    cpu: 0,
+    vp: 0,
+    messageConnection: CONNECTION_ID_4,
+    nextGpadl: 0xE1E10,
+    offers: [Offer { class: [0; 16], instance: [0; 16], relid: 0, connection: 0 }; 32],
+    nOffers: 0,
+};
+
+/// The open storage controllers by relid, for the interrupt: set before a channel is opened, never cleared.
+static mut CONTROLLERS: [*mut Controller; 256] = [0 as *mut Controller; 256];
+
+static mut MSI: irq_msi_msg = irq_msi_msg { addr: 0, data: 0 };
+/// CPUID's EAX, EBX, ECX and EDX, for hypervPresent.
+static mut CPUID: [u32; 4] = [0; 4];
+
+/// One request slot of a controller.
+@repr(C)
+struct Slot {
+    b: *mut bio;
+    bounce: *mut u8;
+    bouncePa: u64;
+    reading: bool;
+    length: u32;
+}
+
+/// A storage controller: its channel, its rings, its request slots, and the synchronous request's answer.
+@repr(C)
+struct Controller {
+    relid: u32;
+    connection: u32;
+    ring: *mut u8; // the outbound ring's pages, then the inbound ring's
+    lock: spinlock_t; // the outbound ring and the slots
+    slots: [Slot; 32];
+    syncDone: AtomicU32;
+    syncAnswer: [u8; 64];
+    syncBuffer: *mut u8; // a page for the synchronous request's data
+    syncPa: u64;
+    disks: u32;
+}
+
+/// One disk: its blkdev first (the block layer's handle), its controller and LUN.
+@repr(C)
+struct Disk {
+    bd: blkdev;
+    ctl: *mut Controller;
+    lun: u8;
+    blockSize: u32;
+}
+
+static mut DISK_OPS: blkdev_ops = blkdev_ops { submit: submit, release: release };
+
+// ---- Little-endian fields in byte buffers ----
+
+fn get16(b: Slice<u8>, at: usize) -> u16 => (b[at] as u16) | ((b[at + 1] as u16) << 8);
+
+fn get32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+fn get64(b: Slice<u8>, at: usize) -> u64 => (get32(b, at) as u64) | ((get32(b, at + 4) as u64) << 32);
+
+fn put16(b: SliceMut<u8>, at: usize, v: u16) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+}
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    for (i in 0..4usize) {
+        b[at + i] = truncate<u8>(v >> (8 * truncate<u32>(i)));
+    }
+}
+
+fn put64(b: SliceMut<u8>, at: usize, v: u64) {
+    put32(b, at, truncate<u32>(v));
+    put32(b, at + 4, truncate<u32>(v >> 32));
+}
+
+fn be32(b: Slice<u8>, at: usize) -> u32 =>
+    ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
+
+fn be64(b: Slice<u8>, at: usize) -> u64 => ((be32(b, at) as u64) << 32) | (be32(b, at + 4) as u64);
+
+// ---- Hyper-V ----
+
+/// Whether this is a Hyper-V guest with the SynIC, the hypercall page and VP indexes.
+/// Safety: CPUID has no effect but its result.
+unsafe fn hypervPresent() -> bool {
+    hv_cpuid(1, borrow mut CPUID[0] as *mut u32);
+    if ((CPUID[2] & (1u32 << 31)) == 0) {
+        return false; // no hypervisor
+    }
+    hv_cpuid(0x40000000, borrow mut CPUID[0] as *mut u32);
+    // "Microsoft Hv"
+    if (CPUID[1] != 0x7263694D || CPUID[2] != 0x666F736F || CPUID[3] != 0x76482074 || CPUID[0] < 0x40000005) {
+        return false;
+    }
+    hv_cpuid(0x40000001, borrow mut CPUID[0] as *mut u32);
+    if (CPUID[0] != 0x31237648) {
+        return false; // "Hv#1": the Microsoft hypervisor interface
+    }
+    hv_cpuid(0x40000003, borrow mut CPUID[0] as *mut u32);
+    return (CPUID[0] & FEATURES_NEEDED) == FEATURES_NEEDED;
+}
+
+/// A page of DMA memory below 4 GiB, zeroed, and its physical address; null when memory is short.
+/// Safety: thread context.
+unsafe fn pages(count: usize, pa: *mut u64) -> *mut u8 => dma_alloc(0 as *mut device, count * PAGE, pa, DMA_ZERO) as *mut u8;
+
+/// Enables the hypercall page; false if the hypervisor does not take it.
+/// Safety: thread context, once.
+unsafe fn enableHypercalls() -> bool {
+    var pa: u64 = 0;
+    if (!vm_query(hv_hypercall_page() as usize, borrow mut pa as *mut u64, 0 as *mut u32, 0 as *mut vm_cache, 0 as *mut usize)) {
+        return false;
+    }
+    hv_wrmsr(MSR_GUEST_OS_ID, GUEST_OS_ID);
+    hv_wrmsr(MSR_HYPERCALL, (hv_rdmsr(MSR_HYPERCALL) & 0xFFE) | (pa & ~0xFFFu64) | 1);
+    return (hv_rdmsr(MSR_HYPERCALL) & 1) != 0;
+}
+
+/// Sets up this CPU's SynIC: the message and event-flags pages, SINT2 on `vector`, and the SynIC itself.
+/// Safety: on the CPU that is to take VMBus's interrupts, pinned there; the BUS pages are allocated.
+unsafe fn enableSynic(simpPa: u64, siefpPa: u64, vector: u32) {
+    hv_wrmsr(MSR_SIMP, (hv_rdmsr(MSR_SIMP) & 0xFFE) | simpPa | 1);
+    hv_wrmsr(MSR_SIEFP, (hv_rdmsr(MSR_SIEFP) & 0xFFE) | siefpPa | 1);
+    // The vector, unmasked (bit 16 clear), without auto-EOI (bit 17 clear): the local APIC's EOI ends it.
+    hv_wrmsr(MSR_SINT0 + VMBUS_SINT, (hv_rdmsr(MSR_SINT0 + VMBUS_SINT) & ~0x300FFu64) | (vector as u64));
+    hv_wrmsr(MSR_SCONTROL, hv_rdmsr(MSR_SCONTROL) | 1);
+}
+
+/// Posts one VMBus message to the host (HvPostMessage), retrying while the host's buffers are full; the status.
+/// Safety: from vmbus_init only (the parameter page is not shared); `payload` at most 240 bytes.
+unsafe fn postMessage(payload: Slice<u8>) -> u64 {
+    let bus = borrow mut BUS;
+    let page = SliceMut.fromRaw(bus.post, 256);
+    page.fill(0);
+    put32(page, 0, bus.messageConnection);
+    put32(page, 8, 1); // the message type VMBus's channel messages use
+    put32(page, 12, truncate<u32>(payload.length));
+    page[16..16 + payload.length].copyFrom(payload);
+    var status = hv_hypercall(CALL_POST_MESSAGE, bus.postPa, 0) & 0xFFFF;
+    var tries = 0;
+    while ((status == STATUS_INSUFFICIENT_BUFFERS || status == STATUS_INSUFFICIENT_MEMORY) && tries < 100) {
+        tries += 1;
+        thread_sleep_ns(1000000);
+        status = hv_hypercall(CALL_POST_MESSAGE, bus.postPa, 0) & 0xFFFF;
+    }
+    return status;
+}
+
+/// Tells the host that a channel has something for it (HvSignalEvent on the channel's connection id).
+/// Safety: hypercalls are enabled.
+@context(irq)
+unsafe fn signal(connection: u32) {
+    let _ = hv_hypercall(CALL_SIGNAL_EVENT | CALL_FAST, connection as u64, 0);
+}
+
+/// Waits for the next VMBus message in SINT2's slot and copies its payload (at most 240 bytes) into `out`: its type,
+/// or 0 when none came within the timeout.
+/// Safety: from vmbus_init, on the SynIC's CPU (the end-of-message MSR is that CPU's).
+unsafe fn receive(out: SliceMut<u8>) -> u32 {
+    let slot = BUS.simp.add(VMBUS_SINT as usize * SINT_SLOT);
+    let deadline = clock_now_ns() + MESSAGE_TIMEOUT_NS;
+    while (Ptr.toBorrow(slot as *AtomicU32).loadWith(LoadOrdering.Acquire) == 0) {
+        if (clock_now_ns() > deadline) {
+            return 0;
+        }
+        thread_sleep_ns(100000);
+    }
+    let size = slot.add(4).readVolatile() as usize;
+    let n = if (size > 240) 240 else size;
+    out.fill(0);
+    out[0..n].copyFrom(Slice.fromRaw(slot.add(16) as *u8, n));
+    let pending = (slot.add(5).readVolatile() & 1) != 0;
+    // Free the slot, then ask for the next message if the host has one queued.
+    Ptr.toBorrow(slot as *AtomicU32).storeWith(0, StoreOrdering.SequentiallyConsistent);
+    if (pending) {
+        hv_wrmsr(MSR_EOM, 0);
+    }
+    return if (n >= 4) get32(out, 0) else 0;
+}
+
+/// Waits for a message of type `kind`, setting aside offers that come meanwhile; false on timeout.
+/// Safety: as receive.
+unsafe fn expect(kind: u32, out: SliceMut<u8>) -> bool {
+    var got = receive(out);
+    while (got != 0 && got != kind) {
+        if (got == MSG_OFFERCHANNEL) {
+            keepOffer(out);
+        }
+        got = receive(out);
+    }
+    return got != 0;
+}
+
+/// Records an offer (OFFERCHANNEL's payload: the interface's class and instance at 8 and 24, the relid at 184 and the
+/// connection id at 192).
+/// Safety: from vmbus_init.
+unsafe fn keepOffer(m: Slice<u8>) {
+    let bus = borrow mut BUS;
+    if (bus.nOffers == MAX_OFFERS) {
+        return;
+    }
+    let o = borrow mut bus.offers[bus.nOffers];
+    o.class[..].copyFrom(m.slice(8, 24));
+    o.instance[..].copyFrom(m.slice(24, 40));
+    o.relid = get32(m, 184);
+    o.connection = get32(m, 192);
+    bus.nOffers += 1;
+}
+
+/// Connects to the host: the newest protocol it takes, then every offer. False if it answers none.
+/// Safety: from vmbus_init, on the SynIC's CPU; the monitor pages are given.
+unsafe fn connect(monitor1: u64, monitor2: u64) -> bool {
+    var m: [u8; 240] = [0; 240];
+    var accepted = 0u32;
+    for (version in VERSIONS) {
+        var c: [u8; 40] = [0; 40];
+        put32(mut c[..], 0, MSG_INITIATE_CONTACT);
+        put32(mut c[..], 8, version);
+        put32(mut c[..], 12, BUS.vp);
+        c[16] = truncate<u8>(VMBUS_SINT);
+        put64(mut c[..], 24, monitor1);
+        put64(mut c[..], 32, monitor2);
+        BUS.messageConnection = CONNECTION_ID_4;
+        if (postMessage(c[..]) != 0 || !expect(MSG_VERSION_RESPONSE, mut m[..])) {
+            return false;
+        }
+        if (m[8] != 0) {
+            accepted = version;
+            let connection = get32(m[..], 12);
+            if (connection != 0) {
+                BUS.messageConnection = connection;
+            }
+            break;
+        }
+    }
+    if (accepted == 0) {
+        klog(KLOG_WARN, "vmbus: the host takes no protocol from 5.0 to 5.3\0".ptr as *CChar);
+        return false;
+    }
+    klog(KLOG_INFO, "vmbus: connected, protocol %u.%u\0".ptr as *CChar, accepted >> 16, accepted & 0xFFFF);
+    var request: [u8; 8] = [0; 8];
+    put32(mut request[..], 0, MSG_REQUESTOFFERS);
+    if (postMessage(request[..]) != 0) {
+        return false;
+    }
+    while (true) {
+        let kind = receive(mut m[..]);
+        if (kind == 0 || kind == MSG_ALLOFFERS_DELIVERED) {
+            break;
+        }
+        if (kind == MSG_OFFERCHANNEL) {
+            keepOffer(m[..]);
+        }
+    }
+    klog(KLOG_INFO, "vmbus: %u channels offered\0".ptr as *CChar, BUS.nOffers);
+    return true;
+}
+
+/// Gives the host `count` pages from `pa` as one GPADL (at most 26: they fit GPADL_HEADER alone) and opens channel
+/// `relid` on them, the first `outbound` pages the guest's ring; false if the host refuses either.
+/// Safety: from vmbus_init, on the SynIC's CPU.
+unsafe fn openChannel(relid: u32, pa: u64, count: usize, outbound: usize) -> bool {
+    let gpadl = BUS.nextGpadl;
+    BUS.nextGpadl += 1;
+    var h: [u8; 240] = [0; 240];
+    put32(mut h[..], 0, MSG_GPADL_HEADER);
+    put32(mut h[..], 8, relid);
+    put32(mut h[..], 12, gpadl);
+    put16(mut h[..], 16, truncate<u16>(8 + 8 * count)); // the range's length in bytes
+    put16(mut h[..], 18, 1); // one range
+    put32(mut h[..], 20, truncate<u32>(count * PAGE));
+    put32(mut h[..], 24, 0);
+    for (i in 0..count) {
+        put64(mut h[..], 28 + 8 * i, (pa >> 12) + i as u64);
+    }
+    if (postMessage(h[0..28 + 8 * count]) != 0) {
+        return false;
+    }
+    var m: [u8; 240] = [0; 240];
+    if (!expect(MSG_GPADL_CREATED, mut m[..]) || get32(m[..], 12) != gpadl || get32(m[..], 16) != 0) {
+        klog(KLOG_WARN, "vmbus: channel %u: the host refused its ring's GPADL\0".ptr as *CChar, relid);
+        return false;
+    }
+    var o: [u8; 148] = [0; 148];
+    put32(mut o[..], 0, MSG_OPENCHANNEL);
+    put32(mut o[..], 8, relid);
+    put32(mut o[..], 12, relid); // the open id
+    put32(mut o[..], 16, gpadl);
+    put32(mut o[..], 20, BUS.vp);
+    put32(mut o[..], 24, truncate<u32>(outbound)); // the page the host's ring starts at
+    if (postMessage(o[..]) != 0) {
+        return false;
+    }
+    if (!expect(MSG_OPENCHANNEL_RESULT, mut m[..]) || get32(m[..], 8) != relid || get32(m[..], 16) != 0) {
+        klog(KLOG_WARN, "vmbus: channel %u: the host refused to open it\0".ptr as *CChar, relid);
+        return false;
+    }
+    return true;
+}
+
+// ---- Ring buffers ----
+//
+// A ring: a page of header (write index at 0, read index at 4, interrupt mask at 8, the writer's pending-send size at
+// 12) and then the data, a circle of packets. A packet: a 16-byte descriptor (type, data offset and length in 8-byte
+// units, flags, transaction id), its data, padding to 8 bytes, then 8 bytes giving where it started.
+
+/// Copies `src` into the circle `data` of `size` bytes at `at`, wrapping; the position after it.
+/// Safety: `data` has `size` bytes; `src.length` <= `size`.
+unsafe fn ringPut(data: *mut u8, size: usize, at: usize, src: Slice<u8>) -> usize {
+    let first = if (src.length < size - at) src.length else size - at;
+    SliceMut.fromRaw(data.add(at), first).copyFrom(src[0..first]);
+    if (first < src.length) {
+        SliceMut.fromRaw(data, src.length - first).copyFrom(src[first..src.length]);
+    }
+    return (at + src.length) % size;
+}
+
+/// Copies `out.length` bytes of the circle `data` of `size` bytes from `at`, wrapping.
+/// Safety: `data` has `size` bytes; `out.length` <= `size`; `at` < `size`.
+@context(irq)
+unsafe fn ringGet(data: *u8, size: usize, at: usize, out: SliceMut<u8>) {
+    let first = if (out.length < size - at) out.length else size - at;
+    let n = out.length;
+    out[0..first].copyFrom(Slice.fromRaw(data.add(at), first));
+    if (first < n) {
+        out[first..n].copyFrom(Slice.fromRaw(data, n - first));
+    }
+}
+
+/// Writes one packet (`packet`, a multiple of 8 bytes) to the controller's outbound ring and signals the host; false
+/// if the ring has no room.
+/// Safety: `c` is a live controller whose lock the caller holds.
+@context(atomic)
+unsafe fn ringWrite(c: *mut Controller, packet: Slice<u8>) -> bool {
+    let ctl = Ptr.toBorrow(c as *Controller);
+    let header = ctl.ring;
+    let data = header.add(PAGE);
+    let size = (RING_PAGES - 1) * PAGE;
+    let write = Ptr.toBorrow(header as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
+    let read = Ptr.toBorrow(header.add(4) as *AtomicU32).loadWith(LoadOrdering.Acquire) as usize;
+    if (write >= size || read >= size) {
+        return false;
+    }
+    let free = if (write >= read) size - (write - read) else read - write;
+    if (packet.length + 8 >= free) {
+        return false;
+    }
+    var at = ringPut(data, size, write, packet);
+    var trailer: [u8; 8] = [0; 8];
+    put64(mut trailer[..], 0, (write as u64) << 32);
+    at = ringPut(data, size, at, trailer[..]);
+    Ptr.toBorrow(header as *AtomicU32).storeWith(truncate<u32>(at), StoreOrdering.SequentiallyConsistent);
+    signal(ctl.connection);
+    return true;
+}
+
+/// A packet's descriptor: `kind` (the packet type), data offset `offset8` and length `len8` in 8-byte units.
+fn descriptor(out: SliceMut<u8>, kind: u16, offset8: u16, len8: u16, flags: u16, id: u64) {
+    put16(out, 0, kind);
+    put16(out, 2, offset8);
+    put16(out, 4, len8);
+    put16(out, 6, flags);
+    put64(out, 8, id);
+}
+
+/// Sends a storage packet in-band, asking for a completion; false if the ring is full.
+/// Safety: `c` is a live controller whose lock the caller holds.
+@context(atomic)
+unsafe fn sendInband(c: *mut Controller, vstor: Slice<u8>, id: u64) -> bool {
+    var p: [u8; 80] = [0; 80];
+    descriptor(mut p[..], PKT_DATA_INBAND, 2, 10, PKT_FLAG_COMPLETION_REQUESTED, id);
+    p[16..80].copyFrom(vstor);
+    return ringWrite(c, p[..]);
+}
+
+/// Sends a storage packet with a data buffer of `length` bytes at physical `pa` (page aligned, contiguous), as one
+/// range of page numbers; false if the ring is full.
+/// Safety: `c` is a live controller whose lock the caller holds; `length` <= BOUNCE.
+@context(atomic)
+unsafe fn sendWithData(c: *mut Controller, vstor: Slice<u8>, id: u64, pa: u64, length: u32) -> bool {
+    let pages = (length as usize + PAGE - 1) / PAGE;
+    let head = 32 + 8 * pages; // descriptor, range count, the range's length and offset, its page numbers
+    var p: [u8; 256] = [0; 256];
+    descriptor(mut p[..], PKT_DATA_GPA_DIRECT, truncate<u16>(head / 8), truncate<u16>((head + 64) / 8),
+        PKT_FLAG_COMPLETION_REQUESTED, id);
+    put32(mut p[..], 20, 1); // one range
+    put32(mut p[..], 24, length);
+    put32(mut p[..], 28, 0);
+    for (i in 0..pages) {
+        put64(mut p[..], 32 + 8 * i, (pa >> 12) + i as u64);
+    }
+    p[head..head + 64].copyFrom(vstor);
+    return ringWrite(c, p[0..head + 64]);
+}
+
+// ---- storvsc ----
+
+/// A storage packet for operation `op`.
+fn vstor(op: u32) -> [u8; 64] {
+    var v: [u8; 64] = [0; 64];
+    put32(mut v[..], 0, op);
+    put32(mut v[..], 4, VSTOR_REQUEST_COMPLETION);
+    return v;
+}
+
+/// A SCSI request packet: `cdb` to LUN `lun` of target 0, moving `length` bytes in `direction`.
+fn scsi(lun: u8, cdb: Slice<u8>, direction: u8, length: u32) -> [u8; 64] {
+    var v = vstor(VSTOR_EXECUTE_SRB);
+    put16(mut v[..], 12, SRB_LENGTH);
+    v[19] = lun;
+    v[20] = truncate<u8>(cdb.length);
+    v[21] = SENSE_LENGTH;
+    v[22] = direction;
+    put32(mut v[..], 24, length);
+    v[28..28 + cdb.length].copyFrom(cdb);
+    var flags = SRB_FLAGS_DISABLE_SYNCH_TRANSFER;
+    if (direction == DATA_READ) {
+        flags |= SRB_FLAGS_DATA_IN;
+    } else if (direction == DATA_WRITE) {
+        flags |= SRB_FLAGS_DATA_OUT;
+    }
+    put32(mut v[..], 52, flags);
+    put32(mut v[..], 56, 60); // its timeout, in seconds
+    return v;
+}
+
+/// The synchronous request: sends `v` (with the controller's page as its data when `length` > 0) and waits for its
+/// completion, whose packet is then in syncAnswer; false on a full ring or a timeout.
+/// Safety: `c` is a live controller; from vmbus_init only (one synchronous request at a time).
+unsafe fn ask(c: *mut Controller, v: Slice<u8>, length: u32) -> bool {
+    let ctl = Ptr.toBorrowMut(c);
+    ctl.syncDone.storeWith(0, StoreOrdering.SequentiallyConsistent);
+    let s = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
+    let sent = if (length > 0) sendWithData(c, v, SYNC_ID, ctl.syncPa, length) else sendInband(c, v, SYNC_ID);
+    spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+    if (!sent) {
+        return false;
+    }
+    let deadline = clock_now_ns() + SYNC_TIMEOUT_NS;
+    while (ctl.syncDone.loadWith(LoadOrdering.Acquire) == 0) {
+        if (clock_now_ns() > deadline) {
+            return false;
+        }
+        thread_sleep_ns(50000);
+    }
+    return true;
+}
+
+/// A storage operation without data that must succeed (initialisation).
+/// Safety: as ask.
+unsafe fn operation(c: *mut Controller, op: u32) -> bool {
+    let v = vstor(op);
+    if (!ask(c, v[..], 0)) {
+        return false;
+    }
+    let ctl = Ptr.toBorrow(c as *Controller);
+    let a = ctl.syncAnswer[..];
+    return get32(a, 0) == VSTOR_COMPLETE_IO && get32(a, 8) == 0;
+}
+
+/// Runs `cdb` on LUN `lun` with `length` bytes of the controller's page; the SRB status (its low 6 bits), or 0 when
+/// the request was not answered.
+/// Safety: as ask.
+unsafe fn command(c: *mut Controller, lun: u8, cdb: Slice<u8>, direction: u8, length: u32) -> u8 {
+    let v = scsi(lun, cdb, direction, length);
+    if (!ask(c, v[..], length)) {
+        return 0;
+    }
+    let ctl = Ptr.toBorrow(c as *Controller);
+    let a = ctl.syncAnswer[..];
+    if (get32(a, 0) != VSTOR_COMPLETE_IO) {
+        return 0;
+    }
+    if (a[15] != 0) {
+        return 0x04; // a SCSI status other than GOOD: an error
+    }
+    return a[14] & 0x3F;
+}
+
+/// Negotiates the storage protocol and learns the controller's properties; false if the host takes none.
+/// Safety: as ask.
+unsafe fn initController(c: *mut Controller) -> bool {
+    if (!operation(c, VSTOR_BEGIN_INITIALIZATION)) {
+        return false;
+    }
+    var agreed = false;
+    for (version in VSTOR_VERSIONS) {
+        var v = vstor(VSTOR_QUERY_PROTOCOL_VERSION);
+        put16(mut v[..], 12, version);
+        if (!ask(c, v[..], 0)) {
+            return false;
+        }
+        let ctl = Ptr.toBorrow(c as *Controller);
+        let a = ctl.syncAnswer[..];
+        if (get32(a, 0) == VSTOR_COMPLETE_IO && get32(a, 8) == 0) {
+            agreed = true;
+            break;
+        }
+    }
+    return agreed && operation(c, VSTOR_QUERY_PROPERTIES) && operation(c, VSTOR_END_INITIALIZATION);
+}
+
+/// Probes LUN `lun`: a disk or a CD-ROM with its block size and capacity, registered as a blkdev.
+/// Safety: as ask.
+unsafe fn probeLun(c: *mut Controller, lun: u8) {
+    let page = Ptr.toBorrow(c as *Controller).syncBuffer;
+    let inquiry: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
+    if (command(c, lun, inquiry[..], DATA_READ, 36) != SRB_SUCCESS) {
+        return;
+    }
+    let kind = page.readVolatile();
+    if ((kind >> 5) != 0 || ((kind & 0x1F) != 0 && (kind & 0x1F) != 5)) {
+        return; // not present, or neither a disk nor a CD-ROM
+    }
+    let cdrom = (kind & 0x1F) == 5;
+    // READ CAPACITY: a new disk or a changed medium answers "unit attention" first, so ask a few times.
+    var blocks: u64 = 0;
+    var blockSize: u32 = 0;
+    for (attempt in 0..4) {
+        let capacity10: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if (command(c, lun, capacity10[..], DATA_READ, 8) == SRB_SUCCESS) {
+            let a = Slice.fromRaw(page as *u8, 32);
+            blockSize = be32(a, 4);
+            if (be32(a, 0) != 0xFFFFFFFF) {
+                blocks = be32(a, 0) as u64 + 1;
+            } else {
+                let capacity16: [u8; 16] = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0];
+                if (command(c, lun, capacity16[..], DATA_READ, 32) == SRB_SUCCESS) {
+                    blocks = be64(a, 0) + 1;
+                    blockSize = be32(a, 8);
+                }
+            }
+            break;
+        }
+    }
+    if (blocks == 0 || blockSize < 512 || blockSize > 4096 || (blockSize & (blockSize - 1)) != 0) {
+        klog(KLOG_INFO, "storvsc: LUN %u: no medium or no capacity\0".ptr as *CChar, lun as u32);
+        return;
+    }
+    let d = kzalloc(layoutOf<Disk>().size) as *mut Disk;
+    if (d.isNull()) {
+        return;
+    }
+    let disk = Ptr.toBorrowMut(d);
+    disk.bd.priv = d as *mut void;
+    disk.ctl = c;
+    disk.lun = lun;
+    disk.blockSize = blockSize;
+    disk.bd.ops = borrow DISK_OPS as *blkdev_ops;
+    disk.bd.sector_size = blockSize;
+    disk.bd.capacity = blocks;
+    disk.bd.max_sectors = truncate<u32>(BOUNCE) / blockSize;
+    disk.bd.read_only = cdrom;
+    if (blk_register(borrow mut disk.bd as *mut blkdev, "sd\0".ptr as *CChar) != 0) {
+        kfree(d as *mut void);
+        return;
+    }
+    let ctl = Ptr.toBorrowMut(c);
+    ctl.disks += 1;
+    klog(
+        KLOG_INFO, "storvsc: LUN %u: %s %s, %llu blocks of %u bytes\0".ptr as *CChar, lun as u32,
+        if (cdrom) "CD-ROM\0".ptr as *CChar else "disk\0".ptr as *CChar, borrow disk.bd.name[0] as *u8 as *CChar,
+        blocks, blockSize,
+    );
+    harnessCheck(d);
+}
+
+// ---- The acceptance test's disks ----
+//
+// tools/hyperv-vmbus-test.sh attaches disks whose first block begins with a marker; nothing else is touched. A data
+// disk ("COSMOOS VMBUS DATA") has the FNV-1a hash of its first 4 MiB logged, which the harness compares with the
+// file's; a scratch disk ("COSMOOS VMBUS SCRATCH") has 256 KiB written in four 64 KiB requests, flushed, read back
+// and compared.
+
+const DATA_MARK: StringView = "COSMOOS VMBUS DATA";
+const SCRATCH_MARK: StringView = "COSMOOS VMBUS SCRATCH";
+const CHECK_BYTES: u64 = 4194304;
+
+fn fnv(hash: u64, bytes: Slice<u8>) -> u64 {
+    var h = hash;
+    for (b in bytes) {
+        h = (h ^ (b as u64)).wrappingMul(0x100000001b3);
+    }
+    return h;
+}
+
+/// The test pattern's byte `i` of request `round`.
+fn pattern(round: usize, i: usize) -> u8 => truncate<u8>(i * 7 + round * 13 + (i >> 9));
+
+/// Runs the harness's check on disk `d` when its first block carries a marker.
+/// Safety: `d` is a registered storvsc disk; thread context (vmbus_init).
+unsafe fn harnessCheck(d: *mut Disk) {
+    var pa: u64 = 0;
+    let buf = pages(BOUNCE / PAGE, borrow mut pa as *mut u64);
+    if (buf.isNull()) {
+        return;
+    }
+    let disk = Ptr.toBorrowMut(d);
+    let bd = borrow mut disk.bd as *mut blkdev;
+    let name = borrow disk.bd.name[0] as *u8 as *CChar;
+    let per = truncate<u32>(BOUNCE) / disk.blockSize;
+    let data = SliceMut.fromRaw(buf, BOUNCE);
+    if (blk_read(bd, 0, 1, buf as *mut void) == 0) {
+        let head = Slice.fromRaw(buf as *u8, 32);
+        if (head.startsWith(DATA_MARK.bytes()) && disk.bd.capacity * disk.blockSize as u64 >= CHECK_BYTES) {
+            var h: u64 = 0xcbf29ce484222325;
+            var ok = true;
+            for (chunk in 0..(CHECK_BYTES / BOUNCE as u64)) {
+                if (blk_read(bd, chunk * per as u64, per, buf as *mut void) != 0) {
+                    ok = false;
+                    break;
+                }
+                h = fnv(h, Slice.fromRaw(buf as *u8, BOUNCE));
+            }
+            if (ok) {
+                klog(KLOG_INFO, "storvsc: %s: data disk: 4 MiB read, FNV-1a %llx\0".ptr as *CChar, name, h);
+            } else {
+                klog(KLOG_WARN, "storvsc: %s: data disk: a read failed\0".ptr as *CChar, name);
+            }
+        } else if (head.startsWith(SCRATCH_MARK.bytes()) && !disk.bd.read_only) {
+            var ok = true;
+            for (round in 0..4usize) {
+                for (i in 0..BOUNCE) {
+                    data[i] = pattern(round, i);
+                }
+                if (blk_write(bd, 8 + (round as u64) * (per as u64), per, buf as *void) != 0) {
+                    ok = false;
+                }
+            }
+            ok = ok && blk_flush(bd) == 0;
+            for (round in 0..4usize) {
+                data.fill(0);
+                if (!ok || blk_read(bd, 8 + (round as u64) * (per as u64), per, buf as *mut void) != 0) {
+                    ok = false;
+                    break;
+                }
+                for (i in 0..BOUNCE) {
+                    if (data[i] != pattern(round, i)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                klog(KLOG_INFO, "storvsc: %s: scratch disk: 256 KiB written, flushed and read back\0".ptr as *CChar, name);
+            } else {
+                klog(KLOG_WARN, "storvsc: %s: scratch disk: the data read back differs or a request failed\0".ptr as *CChar, name);
+            }
+        }
+    }
+    dma_free(0 as *mut device, BOUNCE, buf as *mut void, pa);
+}
+
+/// Opens a SCSI controller's channel, initialises it and registers its disks.
+/// Safety: from vmbus_init, on the SynIC's CPU.
+unsafe fn startController(o: borrow Offer) {
+    let c = kzalloc(layoutOf<Controller>().size) as *mut Controller;
+    if (c.isNull()) {
+        return;
+    }
+    let ctl = Ptr.toBorrowMut(c);
+    var ringPa: u64 = 0;
+    ctl.ring = pages(2 * RING_PAGES, borrow mut ringPa as *mut u64);
+    ctl.syncBuffer = pages(1, borrow mut ctl.syncPa as *mut u64);
+    if (ctl.ring.isNull() || ctl.syncBuffer.isNull()) {
+        return; // kept: a few pages, at boot
+    }
+    for (i in 0..SLOTS) {
+        let slot = borrow mut ctl.slots[i];
+        slot.bounce = pages(BOUNCE / PAGE, borrow mut slot.bouncePa as *mut u64);
+        if (slot.bounce.isNull()) {
+            return;
+        }
+    }
+    spinlock_init(borrow mut ctl.lock as *mut spinlock_t, "storvsc\0".ptr as *CChar);
+    ctl.relid = o.relid;
+    ctl.connection = o.connection;
+    if (o.relid as usize >= MAX_RELID) {
+        return;
+    }
+    CONTROLLERS[o.relid as usize] = c;
+    if (!openChannel(o.relid, ringPa, 2 * RING_PAGES, RING_PAGES)) {
+        return;
+    }
+    if (!initController(c)) {
+        klog(KLOG_WARN, "storvsc: channel %u: the controller did not initialise\0".ptr as *CChar, o.relid);
+        return;
+    }
+    for (lun in 0..LUNS) {
+        probeLun(c, truncate<u8>(lun));
+    }
+    klog(KLOG_INFO, "storvsc: channel %u: %u disks\0".ptr as *CChar, o.relid, ctl.disks);
+}
+
+/// The interrupt: for each channel the host has signalled (its bit in SINT2's event flags), its completions.
+/// Safety: registered with irq_request_msi on the SynIC's CPU, whose event-flags page BUS.siefp is.
+@callback
+@context(irq)
+unsafe fn interrupt(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let flags = BUS.siefp.add(VMBUS_SINT as usize * SINT_SLOT);
+    for (word in 0..(MAX_RELID / 64)) {
+        let bits = Ptr.toBorrow(flags.add(word * 8) as *AtomicU64).swap(0);
+        if (bits == 0) {
+            continue;
+        }
+        for (bit in 0..64usize) {
+            if (((bits >> truncate<u32>(bit)) & 1) != 0) {
+                let c = CONTROLLERS[word * 64 + bit];
+                if (!c.isNull()) {
+                    drain(c);
+                }
+            }
+        }
+    }
+}
+
+/// Reads every packet the host has put on a controller's inbound ring and completes what they answer.
+/// Safety: `c` is a live controller; from the interrupt (one CPU, so one reader).
+@context(irq)
+unsafe fn drain(c: *mut Controller) {
+    let header = Ptr.toBorrow(c as *Controller).ring.add(RING_PAGES * PAGE);
+    let data = header.add(PAGE) as *u8;
+    let size = (RING_PAGES - 1) * PAGE;
+    var read = Ptr.toBorrow(header.add(4) as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
+    while (true) {
+        let write = Ptr.toBorrow(header as *AtomicU32).loadWith(LoadOrdering.Acquire) as usize;
+        if (read == write || read >= size || write >= size) {
+            break;
+        }
+        var d: [u8; 16] = [0; 16];
+        ringGet(data, size, read, mut d[..]);
+        let offset = get16(d[..], 2) as usize * 8;
+        let total = get16(d[..], 4) as usize * 8;
+        if (total < 16 || total + 8 > size || offset > total) {
+            break; // a malformed packet: stop reading this ring
+        }
+        var v: [u8; 64] = [0; 64];
+        let n = if (total - offset > 64) 64 else total - offset;
+        ringGet(data, size, (read + offset) % size, mut v[0..n]);
+        if (get16(d[..], 0) == PKT_COMPLETION) {
+            complete(c, get64(d[..], 8), v[..]);
+        }
+        read = (read + total + 8) % size;
+        Ptr.toBorrow(header.add(4) as *AtomicU32).storeWith(truncate<u32>(read), StoreOrdering.SequentiallyConsistent);
+    }
+    if (Ptr.toBorrow(header.add(12) as *AtomicU32).loadWith(LoadOrdering.Acquire) != 0) {
+        signal(Ptr.toBorrow(c as *Controller).connection); // the host waits for room on this ring
+    }
+}
+
+/// One completion: the synchronous request's, or a slot's bio, finished from its bounce buffer.
+/// Safety: `c` is a live controller; from the interrupt.
+@context(irq)
+unsafe fn complete(c: *mut Controller, id: u64, v: Slice<u8>) {
+    let ctl = Ptr.toBorrowMut(c);
+    if (id == SYNC_ID) {
+        ctl.syncAnswer[..].copyFrom(v);
+        ctl.syncDone.storeWith(1, StoreOrdering.Release);
+        return;
+    }
+    if (id == 0 || id > SLOTS as u64) {
+        return;
+    }
+    let s = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
+    let slot = borrow mut ctl.slots[truncate<usize>(id) - 1];
+    let b = slot.b;
+    slot.b = 0 as *mut bio;
+    let reading = slot.reading;
+    let length = slot.length as usize;
+    let bounce = slot.bounce;
+    spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+    if (b.isNull()) {
+        return;
+    }
+    let srb = v[14] & 0x3F;
+    let ok = get32(v, 0) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading));
+    if (ok && reading) {
+        let buf = Ptr.toBorrow(b as *bio).buf as *mut u8;
+        SliceMut.fromRaw(buf, length).copyFrom(Slice.fromRaw(bounce as *u8, length));
+    }
+    bio_complete(b, if (ok) 0 else -EIO);
+}
+
+/// The disks' submit: a free slot, the data copied into its bounce buffer for a write, and the SCSI request sent.
+/// -EAGAIN while every slot is taken (the block layer submits it again when one completes).
+/// Safety: `bd` is a storvsc disk's blkdev; `b` a single-buffer bio the block layer checked against it.
+@callback
+unsafe fn submit(bd: *mut blkdev, b: *mut bio) -> i32 {
+    let d = Ptr.toBorrow(Ptr.toBorrow(bd as *blkdev).priv as *Disk);
+    let c = d.ctl;
+    let r = Ptr.toBorrow(b as *bio);
+    let length = r.nsectors * d.blockSize;
+    var cdb: [u8; 16] = [0; 16];
+    var cdbLength: usize = 10;
+    var direction = DATA_NONE;
+    if (r.dir == BIO_FLUSH) {
+        cdb[0] = 0x35; // SYNCHRONIZE CACHE (10)
+    } else {
+        direction = if (r.dir == BIO_READ) DATA_READ else DATA_WRITE;
+        if (r.sector <= 0xFFFFFFFF && r.nsectors <= 0xFFFF) {
+            cdb[0] = if (r.dir == BIO_READ) 0x28 else 0x2A; // READ (10), WRITE (10)
+            for (i in 0..4usize) {
+                cdb[2 + i] = truncate<u8>(r.sector >> (24 - 8 * truncate<u32>(i)));
+            }
+            cdb[7] = truncate<u8>(r.nsectors >> 8);
+            cdb[8] = truncate<u8>(r.nsectors);
+        } else {
+            cdbLength = 16;
+            cdb[0] = if (r.dir == BIO_READ) 0x88 else 0x8A; // READ (16), WRITE (16)
+            for (i in 0..8usize) {
+                cdb[2 + i] = truncate<u8>(r.sector >> (56 - 8 * truncate<u32>(i)));
+            }
+            for (i in 0..4usize) {
+                cdb[10 + i] = truncate<u8>(r.nsectors >> (24 - 8 * truncate<u32>(i)));
+            }
+        }
+    }
+    let ctl = Ptr.toBorrowMut(c);
+    let s = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
+    var free = SLOTS;
+    for (i in 0..SLOTS) {
+        if (ctl.slots[i].b.isNull()) {
+            free = i;
+            break;
+        }
+    }
+    if (free == SLOTS) {
+        spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+        return -EAGAIN;
+    }
+    let slot = borrow mut ctl.slots[free];
+    if (r.dir == BIO_WRITE) {
+        SliceMut.fromRaw(slot.bounce, length as usize).copyFrom(Slice.fromRaw(r.buf as *u8, length as usize));
+    }
+    let v = scsi(d.lun, cdb[0..cdbLength], direction, if (r.dir == BIO_FLUSH) 0 else length);
+    let id = free as u64 + 1;
+    let sent = if (r.dir == BIO_FLUSH) sendInband(c, v[..], id) else sendWithData(c, v[..], id, slot.bouncePa, length);
+    if (!sent) {
+        spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+        return -EAGAIN;
+    }
+    slot.b = b;
+    slot.reading = r.dir == BIO_READ;
+    slot.length = length;
+    spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+    return 0;
+}
+
+/// The disk's release: the last reference to its blkdev is gone.
+/// Safety: `bd` is a storvsc disk's blkdev, used by nothing after this.
+@callback
+unsafe fn release(bd: *mut blkdev) {
+    kfree(Ptr.toBorrow(bd as *blkdev).priv);
+}
+
+// ---- The entry ----
+
+/// vmbus_init: on a Hyper-V guest, connect to VMBus and register the SCSI controllers' disks. Elsewhere it returns at
+/// once. Called once, from thread context at boot, before the disks are scanned (bootfs_disks_ready).
+/// Safety: thread context, once.
+@export("vmbus_init")
+unsafe fn init() {
+    if (!hypervPresent()) {
+        return;
+    }
+    let affinity = thread_pin_self(); // the SynIC set up here is this CPU's
+    start();
+    thread_set_affinity_self(affinity);
+}
+
+/// The work of vmbus_init on its pinned CPU.
+/// Safety: as init, pinned.
+unsafe fn start() {
+    if (!enableHypercalls()) {
+        klog(KLOG_WARN, "vmbus: Hyper-V did not take the hypercall page\0".ptr as *CChar);
+        return;
+    }
+    var simpPa: u64 = 0;
+    var siefpPa: u64 = 0;
+    var monitor1: u64 = 0;
+    var monitor2: u64 = 0;
+    let bus = borrow mut BUS;
+    bus.simp = pages(1, borrow mut simpPa as *mut u64);
+    bus.siefp = pages(1, borrow mut siefpPa as *mut u64);
+    bus.post = pages(1, borrow mut bus.postPa as *mut u64);
+    let m1 = pages(1, borrow mut monitor1 as *mut u64);
+    let m2 = pages(1, borrow mut monitor2 as *mut u64);
+    if (bus.simp.isNull() || bus.siefp.isNull() || bus.post.isNull() || m1.isNull() || m2.isNull()) {
+        return;
+    }
+    bus.cpu = raw_cpu_id();
+    bus.vp = truncate<u32>(hv_rdmsr(MSR_VP_INDEX));
+    let vector = irq_request_msi(interrupt, 0 as *mut void, "vmbus\0".ptr as *CChar, bus.cpu, 0, borrow mut MSI as *mut irq_msi_msg);
+    if (vector < 0) {
+        klog(KLOG_WARN, "vmbus: no interrupt vector\0".ptr as *CChar);
+        return;
+    }
+    enableSynic(simpPa, siefpPa, truncate<u32>(vector));
+    klog(KLOG_INFO, "vmbus: Hyper-V; SynIC on CPU %u (VP %u), vector %d\0".ptr as *CChar, bus.cpu, bus.vp, vector);
+    if (!connect(monitor1, monitor2)) {
+        return;
+    }
+    for (i in 0..bus.nOffers) {
+        let o = borrow bus.offers[i];
+        if (o.class == SCSI_CLASS) {
+            startController(o);
+        }
+    }
+}

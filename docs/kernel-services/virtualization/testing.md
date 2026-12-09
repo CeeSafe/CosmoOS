@@ -354,6 +354,11 @@ the per-run results are in
 [the C1 report](../../audit/2026-12-07-c1-vmx-report.md).
 
 
+
+`--disk VHDX` (repeatable) and `--dvd ISO` put more drives on the VM's
+SCSI controller, which CosmoOS reaches through VMBus
+(`drivers/vmbus/vmbus.cee`). `tools/hyperv-vmbus-test.sh` is that
+driver's acceptance test (`docs/drivers/vmbus/design.md`).
 ## `/dev/vmm` for a VM engine (roadmap 2.0 VM0)
 
 - **`hv-mem-file`** (`memfiletest.cee`, both architectures): a ramfs file of
