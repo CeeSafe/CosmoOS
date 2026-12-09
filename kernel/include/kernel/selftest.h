@@ -599,6 +599,7 @@ bool selftest_hv_guest_irq(const char **reason);
 bool selftest_hv_guest_cpuid(const char **reason);
 bool selftest_hv_guest_dr(const char **reason);
 bool selftest_hv_guest_leaves(const char **reason);
+bool selftest_hv_guest_mtrr(const char **reason);
 bool selftest_hv_guest_string(const char **reason);
 bool selftest_hv_mem_file(const char **reason);   /* memfiletest.cee (VM0) */
 bool selftest_hv_guest_msi(const char **reason);  /* hvtest_x86.cee (VM0) */

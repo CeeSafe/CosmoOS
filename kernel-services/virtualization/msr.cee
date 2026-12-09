@@ -5,8 +5,12 @@
 // RDMSR and WRMSR exit. A vCPU with a local APIC (vlapic.cee) has it answer APIC_BASE, TSC_DEADLINE and the x2APIC
 // MSRs. Otherwise: EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
 // host's and not writable; APIC_BASE says an enabled local APIC at the default address, the bootstrap processor for
-// vCPU 0; MISC_ENABLE, MTRRcap, MTRRdefType and the microcode revision read as 0. The backend owns the segment bases,
-// the SYSCALL MSRs and PAT. Any other MSR is #GP, as on a CPU that does not have it; the first eight are logged.
+// vCPU 0; MISC_ENABLE and the microcode revision read as 0. The MTRRs (roadmap 2.0 VM5) are the vCPU's own: MTRRcap
+// says 8 variable ranges, fixed ranges and write-combining, and MTRRdefType, the fixed ranges and the variable pairs
+// keep what the guest writes, its memory types and reserved bits checked as the CPU checks them. They change nothing
+// in how the guest's memory is mapped (the second-level tables decide that); a guest needs them to be there: UEFI's
+// CpuDxe sets a cache type (OVMF's runtime MMIO) only where MTRRs are. The backend owns the segment bases, the SYSCALL
+// MSRs and PAT. Any other MSR is #GP, as on a CPU that does not have it; the first eight are logged.
 
 @header("kernel/hv.h", "arch/hv.h", "hv_internal.h")
 extern "C" {
@@ -19,6 +23,7 @@ extern "C" {
         index: u32;
         arch: *mut arch_hv_vcpu;
         msr_gp: u32;
+        mtrr: [u64; 28];
     }
     fn arch_hv_vcpu_read_gpr(v: *mut arch_hv_vcpu, index: u32) -> u64;
     fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
@@ -42,6 +47,13 @@ const MSR_MISC_ENABLE: u32 = 0x1A0;
 const MSR_MTRRCAP: u32 = 0xFE;
 const MSR_MTRR_DEF_TYPE: u32 = 0x2FF;
 const MSR_UCODE_REV: u32 = 0x8B;
+const MSR_MTRR_PHYS_BASE0: u32 = 0x200; // to 0x20F: base and mask, 8 pairs
+const MSR_MTRR_FIX64K: u32 = 0x250;
+const MSR_MTRR_FIX16K_80000: u32 = 0x258;
+const MSR_MTRR_FIX16K_A0000: u32 = 0x259;
+const MSR_MTRR_FIX4K_C0000: u32 = 0x268; // to 0x26F
+/// MTRRcap: VCNT 8, FIX, WC; no SMRR.
+const MTRRCAP: u64 = 0x508;
 const MSR_PLATFORM_ID: u32 = 0x17; // Intel's microcode matching reads it (OVMF's CpuMpPei)
 const MSR_FEATURE_CONTROL: u32 = 0x3A;
 const VECTOR_GP: u8 = 13;
@@ -67,6 +79,50 @@ unsafe fn gp(p: borrow mut vcpu) {
     }
     p.msr_gp += 1;
     arch_hv_vcpu_inject_exception(p.arch, VECTOR_GP, true, 0);
+}
+
+/// Where MTRR `index` is kept in `vcpu.mtrr`: MTRRdefType at 0, the fixed ranges at 1 to 11, the variable pairs at 12
+/// to 27; null for an MSR that is not one.
+fn mtrrSlot(index: u32) -> usize? {
+    if (index == MSR_MTRR_DEF_TYPE) {
+        return Some(0);
+    }
+    if (index == MSR_MTRR_FIX64K) {
+        return Some(1);
+    }
+    if (index == MSR_MTRR_FIX16K_80000 || index == MSR_MTRR_FIX16K_A0000) {
+        return Some(2 + (index - MSR_MTRR_FIX16K_80000) as usize);
+    }
+    if (index >= MSR_MTRR_FIX4K_C0000 && index < MSR_MTRR_FIX4K_C0000 + 8) {
+        return Some(4 + (index - MSR_MTRR_FIX4K_C0000) as usize);
+    }
+    if (index >= MSR_MTRR_PHYS_BASE0 && index < MSR_MTRR_PHYS_BASE0 + 16) {
+        return Some(12 + (index - MSR_MTRR_PHYS_BASE0) as usize);
+    }
+    return null;
+}
+
+/// A memory type an MTRR may hold: UC, WC, WT, WP or WB.
+fn mtrrType(t: u64) -> bool => t == 0 || t == 1 || t == 4 || t == 5 || t == 6;
+
+/// `value` is one the CPU takes for MTRR `index` (slot `slot`): valid types, no reserved bits set (those above the
+/// physical address width are not checked: the guest's width is the host's).
+fn mtrrValid(slot: usize, value: u64) -> bool {
+    if (slot == 0) {
+        return (value & ~0xCFFu64) == 0 && mtrrType(value & 0xFF); // E (11), FE (10), the default type
+    }
+    if (slot < 12) {
+        for (i in 0..8u64) {
+            if (!mtrrType((value >> (8 * i)) & 0xFF)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ((slot - 12) % 2 == 0) {
+        return (value & 0xF00) == 0 && mtrrType(value & 0xFF); // PhysBase: the type, then the base from bit 12
+    }
+    return (value & 0x7FF) == 0; // PhysMask: V (11), then the mask from bit 12
 }
 
 /// One RDMSR or WRMSR: 0 and the instruction passed, or -ENOENT and #GP injected.
@@ -99,8 +155,23 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         if (!write) {
             value = 0xFEE00800 | (if (p.index == 0) 0x100u64 else 0u64);
         }
-    } else if (index == MSR_MISC_ENABLE || index == MSR_MTRRCAP || index == MSR_MTRR_DEF_TYPE || index == MSR_UCODE_REV ||
-        index == MSR_PLATFORM_ID || index == MSR_FEATURE_CONTROL) {
+    } else if (index == MSR_MTRRCAP) {
+        if (write) {
+            rc = -EINVAL;
+        } else {
+            value = MTRRCAP;
+        }
+    } else if (mtrrSlot(index).isSome()) {
+        let slot = mtrrSlot(index) ?? 0;
+        if (!write) {
+            value = p.mtrr[slot];
+        } else if (mtrrValid(slot, value)) {
+            p.mtrr[slot] = value;
+        } else {
+            rc = -EINVAL;
+        }
+    } else if (index == MSR_MISC_ENABLE || index == MSR_UCODE_REV || index == MSR_PLATFORM_ID ||
+        index == MSR_FEATURE_CONTROL) {
         if (!write) {
             value = 0;
         }

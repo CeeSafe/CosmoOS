@@ -131,6 +131,7 @@ struct vcpu {
     struct hv_kick kick;                 /* the stop handshake; kernel/hvkick.h */
     uint64_t exits, entries;
     unsigned msr_gp;                     /* #GP injected for unmodelled MSRs */
+    uint64_t mtrr[28];                   /* MTRRdefType, the 11 fixed, the 8 variable pairs (msr.cee) */
     void *lapic;                         /* the local APIC (vlapic.cee), under irq_lock; NULL without the irqchip */
     struct timer lapic_timer;            /* its timer */
     struct waitqueue halt_wq;            /* a halted vCPU with an APIC waits here */

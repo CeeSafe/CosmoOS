@@ -314,6 +314,12 @@ unsafe fn haltsPrinting(reason: *mut *CChar, test: StringView, image: StringView
 unsafe fn guestDr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-dr", "tests/hv/guest_dr.bin\0", "11GWT");
 
+/// hv-guest-mtrr: the MTRRs a guest sees (guest_mtrr.S prints "MCDVFZ"; roadmap 2.0 VM5).
+/// Safety: the runner's `reason`.
+@export("selftest_hv_guest_mtrr")
+unsafe fn guestMtrr(reason: *mut *CChar) -> bool =>
+    haltsPrinting(reason, "hv-mtrr", "tests/hv/guest_mtrr.bin\0", "MCDVFZ");
+
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_leaves")
 unsafe fn guestLeaves(reason: *mut *CChar) -> bool =>
