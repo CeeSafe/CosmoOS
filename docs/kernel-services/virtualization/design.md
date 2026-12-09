@@ -1228,6 +1228,28 @@ backend's structure so the two can be read side by side.
   an exit with reason 1, the backend re-enables interrupts so the host
   handler runs, and reports `HV_EXIT_INTR` — the same shape the manager
   already handles.
+- **An event an exit cut short** (the IDT-vectoring information valid,
+  SDM 27.2.4) was not delivered. The interrupt the manager offered stays
+  requested (not counted as taken, so vlapic does not move it to ISR);
+  anything else -- an exception, an NMI, a guest's software interrupt --
+  is injected again at the next entry with its error code and, for a
+  software event, the exit's instruction length. SVM does the same from
+  EXITINTINFO: the offered vector's V_IRQ is set again, so it reads as
+  not taken. A vector of 32 or more is an interrupt whatever EXITINTINFO's
+  type says: QEMU's SVM records a cut-short interrupt as an exception,
+  leaves V_IRQ set, and refuses at VMRUN an exception above 31, so
+  injecting it back as it came shut the guest down. Until VIRT-13 VMX ignored the field: an interrupt whose
+  delivery exited would reach ISR and never the guest, no EOI would
+  come, and its vector would hold off every one at or below its class
+  (`hv-guest-lapic`'s `R` shows it on Hyper-V's nested VT-x).
+- **Registers by number** (`gpr_slot`: rax rcx rdx rbx rsp rbp rsi rdi
+  r8..r15, as `HV_GPR_*` and `mmiodec.cee` number them) cover all
+  sixteen, as SVM's do. Until VIRT-13 VMX's stopped at rdi: an MMIO read
+  the kernel decoded into r8-r15 was dropped and a write from one sent
+  0. Linux reads the HPET's ID into r12d, so a stale r12 gave it 1 to 32
+  channels; with 25 or more it took a channel past the 1 KiB block (all
+  ones, so FSB-capable) as a per-CPU timer that never fires, and the
+  guest's tick stopped -- about one boot in four.
 - **Exits.** Reason codes map to `hv_exit`: 10 CPUID, 12 HLT, 30 IO
   (with the exit qualification decoded into port/size/direction/string/
   rep; for INS/OUTS the instruction information's address size and

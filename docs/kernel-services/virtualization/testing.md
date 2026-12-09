@@ -368,7 +368,11 @@ the per-run results are in
   doorbell (a write to port 0x92) is an ioevent, counted 1 on its eventfd
   with the run not exiting for it; an irqfd's signal reaches the guest's
   handler for vector 0x41.
-- **`hv-guest-mmio`** (`hvtest_x86.cee`, `guest_mmio.S`; VM4): the decoder
+- **`hv-guest-mmio`** (`hvtest_x86.cee`, `guest_mmio.S`; VM4): first the
+  backend's registers by number, all sixteen both ways -- what
+  `arch_hv_vcpu_write_gpr` writes is what the register state shows, and
+  what the state sets is what `arch_hv_vcpu_read_gpr` reads (VIRT-13:
+  VMX's stopped at rdi); then the decoder
   alone (`hv_x86_decode`) on 26 encodings -- each MOV form, the prefixes,
   REX, 16/32/64-bit addressing with SIB, displacements and RIP-relative,
   and five that must stay undecoded (REP MOVSD, OR, a register operand, a
@@ -379,7 +383,14 @@ the per-run results are in
   EBX, CX, DH, by MOVSX and by MOVZX as x86 lands them), a read and a
   write at 0x20000000 come to the owner described (size 4, then size 2
   with 0xBEEF) and the owner's answer reaches EAX, and an `OR` there
-  comes with size 0. Console `abcdefgh`.
+  comes with size 0. The guest then enters long mode (PAE tables,
+  EFER.LME, a 64-bit code segment) and does it again through the
+  registers only REX names: each of r8-r15 loaded from the device at
+  8, 16, 32 and 64 bits and by MOVZX and MOVSX (r12d by `44 8b 20`, as
+  Linux reads the HPET's ID), r14 and r10w written to it, and a read of
+  the owner's into r12d (the exit names register 12; the answer lands
+  with the upper half cleared) and a write from r13d (VIRT-13). Console
+  `abcdefghijklmnopqrs`.
 - **`hv-guest-mtrr`** (`hvtest_x86.cee`, `guest_mtrr.S`; VM5): a
   real-mode guest finds MTRRs in CPUID, MTRRcap 0x508, and MTRRdefType, a
   variable pair and a fixed range that read back what it wrote, with an
@@ -406,7 +417,13 @@ the per-run results are in
   in the kernel (`T`); a 1 s timer's current count is below its initial
   count (`c`); x2APIC mode's ID MSR reads 0 (`x`); a TSC-deadline timer
   wakes it from HLT (`D`). At its `OUT 0x80` the owner sends an MSI for
-  0x50, which its handler takes and ends with an x2APIC EOI (`M`).
+  0x50, which its handler takes and ends with an x2APIC EOI (`M`). At its
+  `OUT 0x81` the owner makes the stack's page read-only and sends an MSI
+  for 0x51: the delivery's push exits to the owner (an MMIO write in that
+  page), which gives the page back; on the next run the handler takes
+  0x51 (`R`) and the guest's countdown, kept in registers, ends in
+  `OUT 0x82` (`OUT 0x83` had the interrupt been lost; VIRT-13). Skipped on
+  a backend that cannot map a page read-only.
 - **`vmmtest`** (`userland/system/vmmtest.cee`, run by `rc.test`; the boot
   harness requires `HVTEST: vmm ok` on x86-64): the acceptance, through the
   system calls as an engine makes them -- a ramfs file it maps backs the
