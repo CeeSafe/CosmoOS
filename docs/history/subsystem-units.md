@@ -4196,3 +4196,12 @@ See the [history index](README.md).
     cosmoengine), as `hv_vm_protect` serves CeeVM's macOS engine.
   - Self-test `hv-mem-protect` (`guest_rom.S`).
   - Report: `docs/audit/2026-12-09-vm5-flash-report.md`.
+- **VM5, third PR: a guest's MTRRs** (2026-12-09, `vm5-mtrr`; roadmap
+  2.0 VM5):
+  - `msr.cee`: MTRRcap (8 variable ranges, fixed, WC), MTRRdefType, the
+    fixed ranges and the variable pairs, kept per vCPU (`vcpu.mtrr`).
+    UEFI's CpuDxe sets cache types only where MTRRs are; OVMF's runtime
+    MMIO (CeeVM's host-kept UEFI variables) needs one.
+  - Self-test `hv-guest-mtrr` (`guest_mtrr.S`).
+  - AArch64's `pci.c` ported (the CeeSafe rule's offset).
+  - Report: `docs/audit/2026-12-09-vm5-mtrr-report.md`.

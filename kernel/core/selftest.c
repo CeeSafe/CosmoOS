@@ -1013,6 +1013,7 @@ static const struct selftest tests[] = {
 #if defined(ARCH_X86_64)   /* hvtest_x86.cee */
     { "hv-guest-dr",     selftest_hv_guest_dr },
     { "hv-guest-leaves", selftest_hv_guest_leaves },
+    { "hv-guest-mtrr",   selftest_hv_guest_mtrr },
     { "hv-guest-string", selftest_hv_guest_string },
     { "hv-guest-smp-pio", selftest_hv_guest_smp_pio },
     { "hv-guest-msi",    selftest_hv_guest_msi },

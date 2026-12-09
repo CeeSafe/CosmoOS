@@ -400,8 +400,18 @@ SVME forced on; `STAR`, `LSTAR`, `CSTAR`, `SFMASK`, `FS_BASE`, `GS_BASE`,
 `KERNEL_GS_BASE`, `SYSENTER_CS/ESP/EIP`, `PAT` live in the VMCB save area
 (`arch_hv_vcpu_msr`); `TSC` (0x10) reads the host TSC and refuses writes;
 `APIC_BASE` (0x1B) reads 0xFEE00800 plus the BSP bit for vCPU 0, writes
-are ignored; `MISC_ENABLE` (0x1A0), `MTRRcap` (0xFE), `MTRRdefType`
-(0x2FF) and the microcode revision (0x8B) read 0 and ignore writes. Any
+are ignored; `MISC_ENABLE` (0x1A0) and the microcode revision (0x8B)
+read 0 and ignore writes. The MTRRs are the vCPU's own (`vcpu.mtrr`,
+roadmap 2.0 VM5): `MTRRcap` (0xFE) reads 0x508 (8 variable ranges,
+fixed ranges, write-combining) and refuses writes; `MTRRdefType` (0x2FF),
+the fixed ranges (0x250, 0x258, 0x259, 0x268-0x26F) and the variable
+pairs (0x200-0x20F) keep what the guest writes, with #GP for a memory
+type that is not UC, WC, WT, WP or WB and for reserved bits below the
+physical address width. They do not change how guest memory is mapped,
+the second-level tables decide that; a guest needs them present: UEFI's
+CpuDxe sets a cache type only on a CPU with MTRRs, and OVMF's runtime
+MMIO (the host's variable service) needs one, else Linux is never given
+the page and faults on it at its first SetVariable. Any
 other MSR injects `#GP(0)` without advancing RIP, like a CPU that lacks
 it; the vCPU's `msr_gp` counter grows and the first eight are logged at
 debug level.

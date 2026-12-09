@@ -1,0 +1,26 @@
+// pci.cee - No legacy PCI configuration mechanism on AArch64; ECAM from the MCFG only. And no PCI I/O space: its window
+// is in the DSDT only.
+
+@header("arch/pci.h")
+extern "C" {}
+
+@export("arch_pci_legacy_available")
+fn legacyAvailable() -> bool => false;
+
+@export("arch_pci_legacy_read")
+fn legacyRead(bus: u8, slot: u8, func: u8, off: u16, width: u32) -> u32 => 0xFFFFFFFF;
+
+@export("arch_pci_legacy_write")
+fn legacyWrite(bus: u8, slot: u8, func: u8, off: u16, width: u32, v: u32) {}
+
+@export("arch_pci_io_available")
+fn ioAvailable() -> bool => false;
+
+@export("arch_pci_io_limit")
+fn ioLimit() -> u32 => 0;
+
+@export("arch_pci_io_read")
+fn ioRead(port: u32, width: u32) -> u32 => 0xFFFFFFFF;
+
+@export("arch_pci_io_write")
+fn ioWrite(port: u32, width: u32, v: u32) {}

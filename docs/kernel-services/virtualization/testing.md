@@ -380,6 +380,10 @@ the per-run results are in
   write at 0x20000000 come to the owner described (size 4, then size 2
   with 0xBEEF) and the owner's answer reaches EAX, and an `OR` there
   comes with size 0. Console `abcdefgh`.
+- **`hv-guest-mtrr`** (`hvtest_x86.cee`, `guest_mtrr.S`; VM5): a
+  real-mode guest finds MTRRs in CPUID, MTRRcap 0x508, and MTRRdefType, a
+  variable pair and a fixed range that read back what it wrote, with an
+  unwritten pair still 0 ("MCDVFZ").
 - **`hv-mem-protect`** (`hvtest_x86.cee`, `guest_rom.S`; VM5): a page
   made read and execute only (`vm_mem_protect`) after the owner filled
   it; a range with a hole, a half page and write-only are refused. A
