@@ -691,9 +691,24 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         hv_kick_left(v->kick);
     arch_irq_restore(s);
 
-    /* An event that was being delivered when the exit happened is redelivered. */
-    if (b->control.exitintinfo & SVM_EVTINJ_VALID)
-        b->control.eventinj = b->control.exitintinfo;
+    /* An event that was being delivered when the exit happened (APM 15.7.2)
+     * was not delivered. The vector this entry offered stays requested: V_IRQ
+     * set again reads as not taken, so the next entry offers it again, as VMX
+     * does (VIRT-13). Anything else is injected again. QEMU's SVM records a
+     * cut-short interrupt as an exception (type 3) and leaves V_IRQ set, and
+     * its VMRUN refuses an exception above 31: a vector of 32 or more is an
+     * interrupt whatever its type says. */
+    uint64_t cut = b->control.exitintinfo;
+    if (cut & SVM_EVTINJ_VALID) {
+        uint64_t type = cut & (7ull << 8);
+        bool irq = type == SVM_EVTINJ_TYPE_INTR || (type == SVM_EVTINJ_TYPE_EXCP && (cut & 0xFF) >= 32);
+        if (irq && v->offered >= 0 && (cut & 0xFF) == (uint64_t)v->offered)
+            b->control.v_irq |= 1;
+        else if (irq)
+            b->control.eventinj = (cut & 0xFF) | SVM_EVTINJ_TYPE_INTR | SVM_EVTINJ_VALID;
+        else
+            b->control.eventinj = cut;
+    }
 
     uint64_t code = b->control.exitcode;
     memset(out, 0, sizeof(*out));

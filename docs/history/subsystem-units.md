@@ -4216,3 +4216,17 @@ See the [history index](README.md).
     in quadratic time with 32 buckets).
   - Backlog VIRT-13: the intermittent Linux stall under Hyper-V.
   - Report: `docs/audit/2026-12-09-vm5-memory-report.md`.
+- **VM5, fifth PR: VMX's registers r8-r15, and an interrupt an exit cut
+  short** (2026-12-09, `vm5-redeliver`; roadmap 2.0 VM5; VIRT-13 closed):
+  - `vmx.c`: the registers by number cover r8-r15. A decoded MMIO read
+    into them was dropped; Linux's HPET ID read into r12d then gave it
+    up to 32 channels, one a phantom per-CPU timer that never fired,
+    and the guest's tick stopped (about one boot in four under Hyper-V).
+  - `vmx.c`: an event whose delivery an exit cut short (IDT-vectoring
+    information) is delivered again, as SVM's EXITINTINFO already was.
+  - Self-tests: `hv-guest-mmio` checks the sixteen registers both ways,
+    and its guest goes on in long mode (the first 64-bit test guest)
+    through r8-r15; `hv-guest-lapic` cuts an MSI's delivery short (`R`).
+  - The 8259 PICs ported to CeeSafe (`pic.cee`; the CeeSafe rule's
+    offset).
+  - Report: `docs/audit/2026-12-09-virt13-redeliver-report.md`.

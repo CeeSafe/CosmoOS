@@ -1,0 +1,71 @@
+// pic.cee - The legacy 8259A PICs: remapped above the exceptions and masked (the APICs deliver interrupts), and the
+// spurious-IRQ and end-of-interrupt rules for a line that still comes through them.
+
+@header("x86/pic.h", "x86/io.h")
+extern "C" {
+    fn outb(port: u16, v: u8);
+    fn inb(port: u16) -> u8;
+    fn io_wait();
+}
+
+const PIC1_CMD: u16 = 0x20;
+const PIC1_DATA: u16 = 0x21;
+const PIC2_CMD: u16 = 0xA0;
+const PIC2_DATA: u16 = 0xA1;
+const ICW1_INIT_ICW4: u8 = 0x11; // start initialisation, expect ICW4
+const ICW4_8086: u8 = 0x01;
+const OCW3_READ_ISR: u8 = 0x0B;
+const PIC_EOI: u8 = 0x20;
+/// X86_VECTOR_IRQ_BASE (x86/idt.h): IRQ 0 is vector 32.
+const IRQ_BASE: u8 = 32;
+
+/// One initialisation word to each PIC, each followed by the bus's settle delay.
+/// Safety: x86 port I/O to the PICs, during their initialisation.
+unsafe fn both(command: bool, master: u8, slave: u8) {
+    outb(if (command) PIC1_CMD else PIC1_DATA, master);
+    io_wait();
+    outb(if (command) PIC2_CMD else PIC2_DATA, slave);
+    io_wait();
+}
+
+/// ICW1-4 (vectors from IRQ_BASE, the slave on the master's IRQ 2, 8086 mode), then every line masked.
+/// Safety: x86 port I/O; called once at boot, before interrupts are enabled.
+@export("pic_init_masked")
+unsafe fn initMasked() {
+    both(true, ICW1_INIT_ICW4, ICW1_INIT_ICW4);
+    both(false, IRQ_BASE, IRQ_BASE + 8);
+    both(false, 0x04, 0x02);
+    both(false, ICW4_8086, ICW4_8086);
+    outb(PIC1_DATA, 0xFF);
+    outb(PIC2_DATA, 0xFF);
+}
+
+/// IRQ 7 or 15 with its in-service bit clear: a spurious interrupt, not to be acknowledged.
+/// Safety: x86 port I/O to the PICs.
+@export("pic_is_spurious")
+unsafe fn isSpurious(irq: u32) -> bool {
+    if (irq != 7 && irq != 15) {
+        return false;
+    }
+    let cmd = if (irq == 7) PIC1_CMD else PIC2_CMD;
+    outb(cmd, OCW3_READ_ISR);
+    return (inb(cmd) & 0x80) == 0;
+}
+
+/// End of interrupt: a slave line needs the slave acknowledged (unless spurious) and the master for the cascade
+/// either way; a spurious IRQ 7 is not acknowledged.
+/// Safety: as isSpurious.
+@export("pic_eoi")
+unsafe fn eoi(irq: u32) {
+    if (irq >= 8) {
+        if (!isSpurious(irq)) {
+            outb(PIC2_CMD, PIC_EOI);
+        }
+        outb(PIC1_CMD, PIC_EOI);
+        return;
+    }
+    if (irq == 7 && isSpurious(irq)) {
+        return;
+    }
+    outb(PIC1_CMD, PIC_EOI);
+}

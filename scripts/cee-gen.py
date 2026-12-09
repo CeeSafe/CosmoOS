@@ -138,6 +138,8 @@ PORTS = [
      None, False),
     ("kernel/arch/x86_64/pit.cee", "kernel/arch/x86_64/pit.c", "The 8254 PIT as a test interrupt source (testhooks.h)",
      None, False),
+    ("kernel/arch/x86_64/pic.cee", "kernel/arch/x86_64/pic.c", "The legacy 8259A PICs, remapped and masked (x86/pic.h)",
+     None, False),
     ("kernel/object/console_obj.cee", "kernel/object/console_obj.c", "The console kobject (object.h, tty.h)", None, True),
     ("kernel/module/modsig.cee", "kernel/module/modsig.c", "Module signature trailer verification (modsig.h)", None,
      False),
