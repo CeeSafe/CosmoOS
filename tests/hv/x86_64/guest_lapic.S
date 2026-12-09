@@ -14,7 +14,12 @@
  *   D  a TSC-deadline timer 2^21 TSC ticks out, written over a pending far one, through HLT (the handler)
  * then OUT 0x80 to its owner, which sends an MSI for 0x50:
  *   M  the handler (EOI by the x2APIC MSR)
- * then OUT 0x81, done. A wrong value prints 'X' and does OUT 0x81.
+ * then OUT 0x81 to its owner, which makes the stack's page read-only and
+ * sends an MSI for 0x51. Its delivery pushes onto that page and exits; the
+ * owner gives the page back and runs the guest again:
+ *   R  the handler: an interrupted delivery is delivered again (VIRT-13)
+ * then OUT 0x82, done. A wrong value prints 'X' and does OUT 0x81; a 0x51
+ * never delivered, counting down only registers, ends in OUT 0x83.
  */
     .code32
     .globl _start
@@ -32,6 +37,9 @@ _start:
     call gate
     movl $h50, %eax
     movl $(0x4000 + 0x50 * 8), %edi
+    call gate
+    movl $h51, %eax
+    movl $(0x4000 + 0x51 * 8), %edi
     call gate
     lidt idtr
     cli
@@ -124,7 +132,21 @@ _start:
     outb %al, $0x80                     /* the owner sends an MSI for 0x50 */
     nop
     cli
-    outb %al, $0x81
+    outb %al, $0x81                     /* the owner: the stack read-only, an MSI for 0x51 */
+
+    /* R: registers only while waiting, so nothing here is a memory access */
+    xorl %ebx, %ebx
+    movl $200000000, %ecx
+    sti
+3:  testl %ebx, %ebx
+    jnz 4f
+    decl %ecx
+    jnz 3b
+    cli
+    outb %al, $0x83                     /* 0x51 never came */
+    jmp 1f
+4:  cli
+    outb %al, $0x82
 1:  hlt
     jmp 1b
 
@@ -164,6 +186,11 @@ h42:
     outb %al, $0xE9
     popl %eax
     jmp x2eoi
+h51:
+    movb $'R', %al
+    outb %al, $0xE9
+    movl $1, %ebx                       /* seen by the loop it returns to */
+    jmp x2eoi
 h50:
     pushl %eax
     movb $'M', %al
@@ -191,5 +218,5 @@ gdtr:
     .word 23
     .long gdt
 idtr:
-    .word 0x50 * 8 + 7
+    .word 0x51 * 8 + 7
     .long 0x4000
