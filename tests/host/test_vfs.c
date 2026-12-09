@@ -43,8 +43,10 @@ void free(void *p);
 int printf(const char *fmt, ...);
 
 /* The digest of the C (vfs.c, 2026-11-08) was 0x4170262f9ea8d3cf, which the CeeSafe port gave. This one is the
- * port's with the two bugs this test found fixed: an old root's unmount, and orphans that wait for their users. */
-#define VFS_DIGEST 0x45371c2423e2e476ull
+ * port's with the two bugs this test found fixed: an old root's unmount, and orphans that wait for their users
+ * (0x45371c2423e2e476). The digest also moves with struct vnode's size: struct pagecache's grown table (VM5, #569)
+ * made it this, with the VFS unchanged. */
+#define VFS_DIGEST 0x420c9cece2df3c86ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
