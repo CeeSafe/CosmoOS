@@ -189,9 +189,16 @@ unsafe fn rootDeviceC(out: *mut CChar, len: usize) -> i32 {
     return 0;
 }
 
+// The disks that are not boot modules: a Hyper-V guest's, on VMBus (drivers/vmbus/vmbus.cee; it returns at once on
+// any other machine).
+extern "C" {
+    fn vmbus_init();
+}
+
 /// Safety: called once, at boot on one CPU, when the disks are registered and before init reads root=.
 @export("bootfs_disks_ready")
 unsafe fn disksReadyC() {
+    vmbus_init();
     blk_part_scan_all();
     cmdline_log();
     let rc = cmdline_get("root\0".ptr as *CChar, borrow mut ROOT_SPEC[0] as *mut u8 as *mut CChar, ROOT_SPEC_LEN);

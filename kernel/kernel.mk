@@ -317,6 +317,7 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi.c \
 	drivers/acpi/acpi_parse.c \
 	drivers/pci/pci.c \
+	drivers/vmbus/vmbus.c \
 	kernel/iommu/iommu.c \
 	kernel/iommu/pt.c \
 	kernel/iommu/iommutest.c \

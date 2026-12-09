@@ -4230,3 +4230,14 @@ See the [history index](README.md).
   - The 8259 PICs ported to CeeSafe (`pic.cee`; the CeeSafe rule's
     offset).
   - Report: `docs/audit/2026-12-09-virt13-redeliver-report.md`.
+- **DRV-20: Hyper-V's VMBus and its SCSI disks** (2026-12-09,
+  `drv20-vmbus`; for roadmap 2.0 VM5's Windows work):
+  - `drivers/vmbus/vmbus.cee`: VMBus (SynIC, protocol 5.x, offers,
+    GPADLs, rings) and storvsc (disks and CD-ROMs as `sd<letter>`),
+    CeeSafe in the kernel image, started by `bootfs_disks_ready`.
+  - `hvcall.S` per architecture: the hypercall page, CPUID and MSRs on
+    x86-64; stubs on AArch64.
+  - `hyperv-vmx-run.sh --disk/--dvd`; acceptance test
+    `tools/hyperv-vmbus-test.sh`.
+  - Backlog DRV-20 closed for storage; DRV-22 (netvsc) filed.
+  - Report: `docs/audit/2026-12-09-drv20-vmbus-report.md`.

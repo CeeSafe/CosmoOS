@@ -23,6 +23,7 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/x86_64/irqc.c \
 	kernel/arch/x86_64/timer.c \
 	kernel/arch/x86_64/pit.c \
+	kernel/arch/x86_64/hvcall.S \
 	kernel/arch/x86_64/switch.S \
 	kernel/arch/x86_64/context.c \
 	kernel/arch/x86_64/trampoline.S \

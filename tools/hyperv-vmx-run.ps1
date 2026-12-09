@@ -4,7 +4,8 @@
 # Run on a Windows host with Hyper-V, as an administrator (usually through tools/hyperv-vmx-run.sh from WSL):
 #
 #   powershell -ExecutionPolicy Bypass -File hyperv-vmx-run.ps1 -Vhdx C:\cosmoos-hyperv\cosmoos.vhdx `
-#       -Log C:\cosmoos-hyperv\serial.log [-Name CosmoOS-VMX] [-Cpus 2] [-MemoryGB 2] [-TimeoutSec 400]
+#       -Log C:\cosmoos-hyperv\serial.log [-Name CosmoOS-VMX] [-Cpus 2] [-MemoryGB 2] [-TimeoutSec 400] `
+#       [-Disks C:\a.vhdx,C:\b.vhdx] [-Dvd C:\x.iso]
 #
 # The VM is a Generation 2 machine with Secure Boot off (the loader is not signed), static memory, no network
 # adapter, nested virtualisation exposed (Set-VMProcessor -ExposeVirtualizationExtensions) and COM1 on a named
@@ -13,6 +14,10 @@
 # self-tests' verdict line (SELFTEST: PASS|FAIL (...)) or another regular expression given as -Until (the shell's
 # tests come after the self-tests), at "halting.", after 120 s without output, or at the timeout; the VM is then
 # turned off. Hyper-V needs the VM's memory free: other VMs may have to be stopped.
+#
+# -Disks and -Dvd put more drives on the VM's SCSI controller (VMBus's storvsc, DRV-20): the disks at locations 1, 2,
+# ... and the DVD after them. Every run first takes off the drives an earlier run added; the boot disk (location 0)
+# stays first in the firmware's boot order.
 param(
     [Parameter(Mandatory = $true)][string]$Vhdx,
     [Parameter(Mandatory = $true)][string]$Log,
@@ -20,7 +25,9 @@ param(
     [int]$Cpus = 2,
     [int]$MemoryGB = 2,
     [int]$TimeoutSec = 400,
-    [string]$Until = 'SELFTEST: (PASS|FAIL) \('
+    [string]$Until = 'SELFTEST: (PASS|FAIL) \(',
+    [string]$Disks = '',
+    [string]$Dvd = ''
 )
 $ErrorActionPreference = 'Stop'
 $pipeName = ($Name -replace '[^A-Za-z0-9-]', '') + '-com1'
@@ -40,6 +47,16 @@ if (-not $vm) {
 Set-VMProcessor -VMName $Name -Count $Cpus -ExposeVirtualizationExtensions $true
 if ($PSBoundParameters.ContainsKey('MemoryGB')) { Set-VMMemory -VMName $Name -StartupBytes ($MemoryGB * 1GB) }
 Set-VMFirmware -VMName $Name -ConsoleMode COM1
+Get-VMHardDiskDrive -VMName $Name | Where-Object { $_.ControllerNumber -ne 0 -or $_.ControllerLocation -ne 0 } |
+    Remove-VMHardDiskDrive
+Get-VMDvdDrive -VMName $Name | Remove-VMDvdDrive
+$location = 1
+foreach ($disk in ($Disks -split ',' | Where-Object { $_ })) {
+    Add-VMHardDiskDrive -VMName $Name -ControllerType SCSI -ControllerNumber 0 -ControllerLocation $location -Path $disk
+    $location++
+}
+if ($Dvd) { Add-VMDvdDrive -VMName $Name -ControllerNumber 0 -ControllerLocation $location -Path $Dvd }
+Set-VMFirmware -VMName $Name -FirstBootDevice (Get-VMHardDiskDrive -VMName $Name -ControllerNumber 0 -ControllerLocation 0)
 
 Remove-Item $Log -ErrorAction SilentlyContinue
 Start-VM -Name $Name
