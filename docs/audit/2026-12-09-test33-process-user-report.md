@@ -34,7 +34,13 @@ Same number of C lines (`scripts/cee-share.py --gate origin/main`).
 
 ## Tests
 
-RESULTS
+| Check | Where | Result |
+|---|---|---|
+| `make ARCH=aarch64 test` at 37b5314f (the bound): `process-user ... ok (17560 ms)`, the suite 17.3 s, a run the 15 s bound failed | laptop (i7-4700HQ, WSL, QEMU TCG) | process-user PASS; `signal-async` FAIL (TEST-33's other half, as on main there) |
+| The same at 3f3f1a3d (and the budget): `budgets ... process-user=60000`, `process-user ... ok (16711 ms)` | laptop | process-user PASS; `signal-async` FAIL as above |
+| `scripts/matrix.sh` (29 targets) at 37b5314f | mini, Debian | 28 PASS; `test-harness-retry-aarch64` failed on `signal-async` (TEST-33's other half), `process-user` ok there (14.5 s); `test-chaos-aarch64`, which failed on `process-user` twice before, PASS |
+| `test-harness-retry-aarch64` again at 3f3f1a3d: `budgets ... process-user=60000`, `process-user ... ok (14430 ms)` | mini | PASS (531) |
+| `scripts/cee-share.py --gate origin/main` | Mac | PASS |
 
 ## Not done
 
