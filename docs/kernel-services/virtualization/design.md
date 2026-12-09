@@ -938,8 +938,11 @@ raw/packet sockets for general userland; DHCPv6 and DNS-over-TCP/DNSSEC.
 
 ### Guest memory (`guestmem.c`)
 
-`vm_mem_add(vm, gpa, len)`: page-aligned, non-zero, within the 4 GiB
-guest-physical window of stage 1 (`gpa + len <= 1 << 32`), non-overlapping,
+`vm_mem_add(vm, gpa, len)`: page-aligned, non-zero, within the
+guest-physical window (`gpa + len <= HV_GPA_LIMIT`: 64 GiB on x86 since
+roadmap 2.0 VM5, where a 4 GiB guest has RAM above the PCI hole and the
+four-level EPT and NPT tables reach far beyond; 4 GiB on AArch64, whose
+stage-2 walker does not check a CPU's narrower IPA range), non-overlapping,
 under the per-VM byte limit; allocates `len / PAGE_SIZE` order-0 pages
 with `PMM_ZERO`, records them, and maps each with `arch_hv_vm_map`. A
 failure midway unmaps and frees what was done and leaves the VM as it was.

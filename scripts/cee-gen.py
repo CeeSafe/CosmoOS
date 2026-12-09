@@ -86,6 +86,8 @@ PORTS = [
      "struct vm: lifetime, the kobject, the owner's view (hv.h)", None, True),
     ("kernel-services/virtualization/msi.cee", "kernel-services/virtualization/msi.c",
      "Message-signalled interrupts (VM0)", None, True),
+    ("kernel-services/virtualization/hvprobe.cee", "kernel-services/virtualization/hvprobe.c",
+     "The self-test hv-probe (testing.md)", None, True),
     ("kernel-services/virtualization/memfiletest.cee", "kernel-services/virtualization/memfiletest.c",
      "The self-test hv-mem-file (VM0)", None, True),
     ("kernel-services/virtualization/vintr.cee", "kernel-services/virtualization/vintr.c",

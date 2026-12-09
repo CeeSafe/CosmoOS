@@ -26,6 +26,7 @@
 #include <arch/testhooks.h>
 #include <arch/el2.h>
 #include <arch/timer.h>
+#include "hv_internal.h"   /* HV_GPA_LIMIT */
 
 #define CHECK(c)                                                    \
     do {                                                            \
@@ -355,25 +356,6 @@ static __maybe_unused bool console_is(struct vm *vm, const char *expect)
         kwarn("selftest: hv: console \"%s\", expected \"%s\"", buf, expect);
         return false;
     }
-    return true;
-}
-
-bool selftest_hv_probe(const char **reason)
-{
-    const struct hv_caps *c = hv_caps();
-    if (!c->present) {
-        kinfo("selftest: hv-probe: no backend (%s)", c->name);
-        struct vm *vm;
-        CHECK(vm_create(0, HV_VM_MEM_MAX, &vm) == -ENOTSUP);
-        return true;
-    }
-    CHECK(strcmp(c->name, "svm") == 0 || strcmp(c->name, "vmx") == 0 || strcmp(c->name, "el2") == 0);
-    CHECK(c->nested_paging);
-    CHECK(c->max_asids >= 2);
-    /* A backend that cannot run the architectural reset state has no
-     * business creating vCPUs with it (nothing here reports that today;
-     * VMX without unrestricted guest would). */
-    CHECK(c->real_mode_guest);
     return true;
 }
 
