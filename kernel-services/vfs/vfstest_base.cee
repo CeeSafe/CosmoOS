@@ -15,6 +15,7 @@ extern "C" {
         truncate: extern "C" fn(*mut vnode, u64) -> i32;
     }
     struct pagecache {
+        nbuckets: u32;
         nr_pages: u32;
         nr_dirty: u32;
     }
@@ -336,12 +337,42 @@ unsafe fn selftestPagecache(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: buf[10] == 0 && buf[99] == 0 && buf[100] == 'Z' at line 296\0");
     }
 
+    // A large file's cache grows its hash (roadmap 2.0 VM5: a guest's memory file has hundreds of thousands of pages,
+    // which 32 chains made quadratic to fill): a byte in each of GROWN pages, each read back through the grown table,
+    // then a truncate that walks it.
+    for (i in 0..GROWN) {
+        let mark = truncate<u8>(i) | 1;
+        if (file_pwrite(f, borrow mark as *u8 as *void, 1, (i * PAGE) as u64) != 1) {
+            return failed(reason, "check failed: a byte into each page of a large file\0");
+        }
+    }
+    if (!(Ptr.toBorrow(vn as *vnode).pc.nr_pages == truncate<u32>(GROWN) &&
+          Ptr.toBorrow(vn as *vnode).pc.nbuckets >= 256)) {
+        return failed(reason, "check failed: the large file's cache grew its hash\0");
+    }
+    for (i in 0..GROWN) {
+        var got: u8 = 0;
+        if (file_pread(f, borrow mut got as *mut u8 as *mut void, 1, (i * PAGE) as u64) != 1 ||
+            got != (truncate<u8>(i) | 1)) {
+            return failed(reason, "check failed: each page read back through the grown table\0");
+        }
+    }
+    mutex_lock(lock);
+    let cut = Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).ops).truncate(vn, (3 * PAGE) as u64);
+    mutex_unlock(lock);
+    if (!(cut == 0 && Ptr.toBorrow(vn as *vnode).pc.nr_pages == 3)) {
+        return failed(reason, "check failed: truncating the large file left 3 pages\0");
+    }
+
     filePut(f);
     if (!(vfs_unlink(0 as *mut vnode, c("/tmp/pc-test\0")) == 0)) {
         return failed(reason, "check failed: vfs_unlink(NULL, \"/tmp/pc-test\") == 0 at line 301\0");
     }
     return true;
 }
+
+/// Pages the large-file part of selftest_pagecache writes: past 32 heads times the load, so the table grows twice.
+const GROWN: usize = 2100;
 
 /// Counts the entries readdir gives.
 /// Safety: `arg` is a u32 counter.

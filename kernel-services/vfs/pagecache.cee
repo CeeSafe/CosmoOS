@@ -31,6 +31,8 @@ extern "C" {
     }
     struct pagecache {
         // buckets, struct pc_entry *[PC_HASH] at offset 0 (which C checks): reached through bucket()
+        table: *mut *mut pc_entry;
+        nbuckets: u32;
         nr_pages: u32;
         nr_dirty: u32;
         lock: mutex;
@@ -512,12 +514,65 @@ unsafe fn init(pc: *mut pagecache) {
     fields.trim_bound = U64_MAX;
 }
 
-fn bucketOf(index: u64) -> usize => truncate<usize>(index % PC_HASH);
+/// The most heads a grown table has: 4 MiB of them, kmalloc's largest allocation; past it chains lengthen again.
+const PC_HASH_MAX: u64 = 1 << 19;
+/// A table grows once it holds this many entries per head on average, eightfold each time.
+const PC_LOAD: u64 = 4;
+const PC_GROWTH: u64 = 8;
 
-/// The head of bucket `b`, a struct pc_entry * in the array the cache starts with.
-/// Safety: `pc` is a live cache; `b` < PC_HASH.
-unsafe fn bucket(pc: *mut pagecache, b: usize) -> *mut *mut pc_entry =>
-    (pc as *mut u8).add(b * layoutOf<usize>().size) as *mut *mut pc_entry;
+/// How many heads the cache has: the PC_HASH the cache starts with, or its grown table's (a guest's memory file has
+/// hundreds of thousands of pages, which 32 chains made quadratic to fill: VM5).
+/// Safety: `pc` is a live cache, its lock held.
+unsafe fn width(pc: *mut pagecache) -> u64 {
+    let c = Ptr.toBorrow(pc as *pagecache);
+    return if (c.table.isNull()) PC_HASH else c.nbuckets as u64;
+}
+
+/// Safety: as width.
+unsafe fn bucketOf(pc: *mut pagecache, index: u64) -> usize => truncate<usize>(index % width(pc));
+
+/// The head of bucket `b`: in the array the cache starts with, or in its grown table.
+/// Safety: `pc` is a live cache, its lock held; `b` < width(pc).
+unsafe fn bucket(pc: *mut pagecache, b: usize) -> *mut *mut pc_entry {
+    let table = Ptr.toBorrow(pc as *pagecache).table;
+    let base = if (table.isNull()) pc as *mut u8 else table as *mut u8;
+    return base.add(b * layoutOf<usize>().size) as *mut *mut pc_entry;
+}
+
+/// Rehash into a table PC_GROWTH times wider once the entries average PC_LOAD a head. Without the memory, the cache
+/// stays as it is: slower, still right.
+/// Safety: `pc` is a live cache, its lock held.
+unsafe fn growIfLoaded(pc: *mut pagecache) {
+    let w = width(pc);
+    if (w >= PC_HASH_MAX || (Ptr.toBorrow(pc as *pagecache).nr_pages as u64) <= w * PC_LOAD) {
+        return;
+    }
+    let nw = if (w * PC_GROWTH > PC_HASH_MAX) PC_HASH_MAX else w * PC_GROWTH;
+    let fresh = kzalloc(truncate<usize>(nw) * layoutOf<usize>().size) as *mut *mut pc_entry;
+    if (fresh.isNull()) {
+        return;
+    }
+    for (b in 0..w) {
+        var e = headOf(pc, truncate<usize>(b));
+        setHead(pc, truncate<usize>(b), 0 as *mut pc_entry);
+        while (!e.isNull()) {
+            let after = Ptr.toBorrow(e as *pc_entry).next;
+            let slot = Ptr.toBorrowMut((fresh as *mut u8).add(truncate<usize>(Ptr.toBorrow(e as *pc_entry).index % nw) *
+                                                              layoutOf<usize>().size) as *mut *mut pc_entry);
+            let entry = Ptr.toBorrowMut(e);
+            entry.next = *slot;
+            *slot = e;
+            e = after;
+        }
+    }
+    let c = Ptr.toBorrowMut(pc);
+    let old = c.table;
+    c.table = fresh;
+    c.nbuckets = truncate<u32>(nw);
+    if (!old.isNull()) {
+        kfree(old as *mut void);
+    }
+}
 
 /// Safety: as bucket.
 unsafe fn headOf(pc: *mut pagecache, b: usize) -> *mut pc_entry => *Ptr.toBorrow(bucket(pc, b) as **mut pc_entry);
@@ -530,7 +585,7 @@ unsafe fn setHead(pc: *mut pagecache, b: usize, e: *mut pc_entry) {
 
 /// Safety: the cache's lock held.
 unsafe fn find(pc: *mut pagecache, index: u64) -> *mut pc_entry {
-    var e = headOf(pc, bucketOf(index));
+    var e = headOf(pc, bucketOf(pc, index));
     while (!e.isNull()) {
         if (Ptr.toBorrow(e as *pc_entry).index == index) {
             return e;
@@ -600,11 +655,12 @@ unsafe fn get(vn: *mut vnode, index: u64, err: borrow mut i32) -> *mut pc_entry 
             return 0 as *mut pc_entry;
         }
     }
-    let b = bucketOf(index);
+    let b = bucketOf(pc, index);
     let cache = Ptr.toBorrowMut(pc);
     fields.next = headOf(pc, b);
     setHead(pc, b, e);
     cache.nr_pages += 1;
+    growIfLoaded(pc);
     statAdd(Stat.Pages, 1);
     lruAdd(e); // clean until written
     return e;
@@ -614,7 +670,7 @@ unsafe fn get(vn: *mut vnode, index: u64, err: borrow mut i32) -> *mut pc_entry 
 unsafe fn removeEntry(pc: *mut pagecache, e: *mut pc_entry) {
     let entry = Ptr.toBorrow(e as *pc_entry);
     let cache = Ptr.toBorrowMut(pc);
-    let b = bucketOf(entry.index);
+    let b = bucketOf(pc, entry.index);
     var at = headOf(pc, b);
     if (at == e) {
         setHead(pc, b, entry.next);
@@ -1007,7 +1063,7 @@ unsafe fn truncateTo(vn: *mut vnode, size: u64) {
         vm_file_map_truncate(mapOfLink(node), keep);
         node = List.next(maps as *list_node, node);
     }
-    for (b in 0..32) {
+    for (b in 0..width(pc)) {
         var e = headOf(pc, truncate<usize>(b));
         while (!e.isNull()) {
             let after = Ptr.toBorrow(e as *pc_entry).next;
@@ -1038,7 +1094,7 @@ unsafe fn dropAll(vn: *mut vnode, countLost: bool) -> u32 {
     // A mapping holds a reference to the vnode, so a vnode being dropped has none; a forced unmount reaches here only
     // through the same release. The frames below are therefore at reference 1.
     check(List.isEmpty(mappingsOf(pc) as *list_node), "list_empty(&pc->mappings)");
-    for (b in 0..32) {
+    for (b in 0..width(pc)) {
         var e = headOf(pc, truncate<usize>(b));
         setHead(pc, truncate<usize>(b), 0 as *mut pc_entry);
         let cache = Ptr.toBorrowMut(pc);
@@ -1056,6 +1112,12 @@ unsafe fn dropAll(vn: *mut vnode, countLost: bool) -> u32 {
             freeFrame(e);
             e = after;
         }
+    }
+    let grown = Ptr.toBorrowMut(pc);
+    if (!grown.table.isNull()) {
+        kfree(grown.table as *mut void);
+        grown.table = 0 as *mut *mut pc_entry;
+        grown.nbuckets = 0;
     }
     if (lost != 0 && countLost) {
         statAdd(Stat.DroppedDirty, lost as u64);
