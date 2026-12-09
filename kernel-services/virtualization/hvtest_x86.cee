@@ -31,7 +31,9 @@ extern "C" {
     }
     struct vcpu {
         obj: kobject;
+        arch: *mut arch_hv_vcpu;
     }
+    struct arch_hv_vcpu;
     struct thread;
     struct cosmo_vm_exit;
     struct hv_caps {
@@ -94,6 +96,8 @@ extern "C" {
     fn vcpu_create(vm: *mut vm, index: u32, out: *mut *mut vcpu) -> i32;
     fn vcpu_get_regs(v: *mut vcpu, out: *mut cosmo_vcpu_regs) -> i32;
     fn vcpu_set_regs(v: *mut vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn arch_hv_vcpu_read_gpr(v: *mut arch_hv_vcpu, index: u32) -> u64;
+    fn arch_hv_vcpu_write_gpr(v: *mut arch_hv_vcpu, index: u32, value: u64);
     fn vcpu_run(v: *mut vcpu, exit: *mut cosmo_vm_exit) -> i32;
     fn thread_create_on(
         entry: extern "C" fn(*mut void),
@@ -869,6 +873,43 @@ fn put64(slot: borrow mut u64, v: u64) {
     slot = v;
 }
 
+/// Where x86 register number n (rax rcx rdx rbx rsp rbp rsi rdi r8..r15) is in struct cosmo_vcpu_regs's words.
+const REGS_WORD_OF: [usize; 16] = [0, 2, 3, 1, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// A value for register `n` that no other register has.
+fn gprMark(n: u32, round: u64) -> u64 => 0x5A00000000000000 | (round << 32) | 0x01010101 * n as u64;
+
+/// The backend's registers by number, both ways, for all sixteen: what arch_hv_vcpu_write_gpr writes is what the
+/// register state shows, and what the state sets is what arch_hv_vcpu_read_gpr reads. VMX knew only rax..rdi, so an
+/// MMIO read the kernel decoded into r8-r15 was dropped (Linux's HPET ID into r12d; VIRT-13). The first wrong
+/// register's number, 16 when the state could not be read or set, or -1.
+/// Safety: `v` is a live vCPU not running.
+unsafe fn gprsWrong(v: *mut vcpu) -> i32 {
+    let arch = Ptr.toBorrow(v).arch;
+    for (n in 0..16u32) {
+        arch_hv_vcpu_write_gpr(arch, n, gprMark(n, 1));
+    }
+    var slot = [0u64; REGS_WORDS];
+    if (vcpu_get_regs(v, borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs) != 0) {
+        return 16;
+    }
+    for (n in 0..16u32) {
+        if (slot[REGS_WORD_OF[n as usize]] != gprMark(n, 1)) {
+            return truncate<i32>(n);
+        }
+        slot[REGS_WORD_OF[n as usize]] = gprMark(n, 2);
+    }
+    if (vcpu_set_regs(v, borrow slot as *[u64; REGS_WORDS] as *cosmo_vcpu_regs) != 0) {
+        return 16;
+    }
+    for (n in 0..16u32) {
+        if (arch_hv_vcpu_read_gpr(arch, n) != gprMark(n, 2)) {
+            return truncate<i32>(n);
+        }
+    }
+    return -1;
+}
+
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_mmio")
 unsafe fn guestMmio(reason: *mut *CChar) -> bool {
@@ -889,6 +930,17 @@ unsafe fn guestMmio(reason: *mut *CChar) -> bool {
     MMIO_WRITES = [0; 6];
     MMIO_NWRITES = 0;
     let g = makeGuest("tests/hv/guest_mmio.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    let gpr = gprsWrong(g.v);
+    if (gpr >= 0) {
+        var out: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut out[..]);
+        line.text("selftest: hv-mmio: the backend's register ");
+        line.decimal(truncate<u64>(gpr));
+        line.text(" by number is not the register state's");
+        KernelLog.send(LogLevel.Warn, line);
+        dropGuest(g);
+        return failed(reason, "a register by number is not the one the state holds\0");
+    }
     let d = borrow mut MMIO_SLOT as *mut [u64; 32] as *mut vm_device;
     let dev = Ptr.toBorrowMut(d);
     dev.name = "mmio-test\0".ptr as *CChar;
