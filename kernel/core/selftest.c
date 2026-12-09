@@ -65,8 +65,8 @@ static const struct selftest_budget {
      * fpu, trap, priv and svc check init makes, and a spawn per tool), so
      * it grows whenever userland gains a test. It stood at 7129 ms of 8000
      * on CI before docs/audit/next-subsystem-fsctl.md gave it its own
-     * budget; the harness names its slowest section. */
-    { "process-user",   20000 },
+     * budget (60 s since TEST-33: 17-22 s on slow TCG hosts). */
+    { "process-user",   60000 },
     /* net-nicbench had 20 s here from 2026-10-04 to 2026-10-06, when its
      * UDP phase was a count (10,000 sends) whose time was the host's
      * per-datagram cost times 10,000 -- 21.5 s on a slow afternoon. The

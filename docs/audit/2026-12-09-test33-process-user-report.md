@@ -26,6 +26,7 @@ before `process_put`, so the runner then reported `process-user left pid
 | Change | Where |
 |---|---|
 | The bound is 60 s: three to four times the suite on the slowest host measured, still a hang; the boot harness's own timeout is longer | `kernel/process/proctest.c` |
+| Its budget is 60 s too: the runner arms the hang watchdog at a test's budget and the boot harness fails a test over it, so the 20 s budget was the next limit a slow host hit (docs/verification/design.md, "Per-test timing") | `kernel/core/selftest.c` |
 | The process's reference is dropped before the check, so a slow run fails alone | `kernel/process/proctest.c` |
 | TEST-33's `process-user` half marked done (`signal-async` stays open) | `docs/backlog.md` |
 
