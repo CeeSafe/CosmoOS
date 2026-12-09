@@ -252,16 +252,16 @@ static bool run_module_hooked(const char *const argv[], int *status_out, void (*
         after_spawn(arg);
 
     /*
-     * The bound catches a hang, not slowness: init's self-test now
-     * supervises services, which means spawning processes and waiting
-     * out real restart backoffs, and it runs on an emulated machine
-     * that may be several times slower than this one. Fifteen seconds
-     * still says "stuck" and no longer says "busy".
+     * The bound catches a hang, not slowness (TEST-33): init's self-test
+     * spawns services and waits out real restart backoffs, on emulated
+     * machines up to several times slower than a Mac's TCG, where it
+     * passed 15 s (15.1 s of sections alone on AArch64, 2026-12-09).
+     * Sixty seconds still says "stuck"; the reference goes either way.
      */
     uint64_t t0 = clock_now_ns();
-    int status = process_wait_exit(p);
-    CHECK(clock_since_ns(t0) < 15000000000ULL);
+    int status = process_wait_exit(p), in_time = clock_since_ns(t0) < 60000000000ULL;
     process_put(p);
+    CHECK(in_time);
 
     /*
      * The process object is released once its last reference drops,
