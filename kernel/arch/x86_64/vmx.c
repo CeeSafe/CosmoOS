@@ -165,7 +165,7 @@ struct arch_hv_vcpu {
     int offered;           /* the vector the manager offered, -1 for none */
     bool irq_taken;
     uint32_t pending_event;   /* VM-entry interruption information, 0 = none */
-    uint32_t pending_error;
+    uint32_t pending_error, pending_len;   /* its error code; a software event's instruction length */
     uint64_t guest_xcr0;
     unsigned unknown_exits;
     void *fpu, *fpu_raw;
@@ -995,6 +995,7 @@ static void inject_pending(struct arch_hv_vcpu *v)
         vmwrite(VMCS_ENTRY_INTR_INFO, v->pending_event);
         if (v->pending_event & VMX_ENTRY_INTR_ERR_VALID)
             vmwrite(VMCS_ENTRY_EXCEPTION_ERR, v->pending_error);
+        vmwrite(VMCS_ENTRY_INSTR_LEN, v->pending_len);
         v->pending_event = 0;
         return;
     }
@@ -1316,6 +1317,16 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     v->exit_gpa = vmread(VMCS_GUEST_PHYS_ADDR);
     v->exit_instr_info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);   /* the decoder runs after the restore: */
     v->exit_vm_error = vmread(VMCS_INSTRUCTION_ERROR);            /* no VMREAD there (another VMCS may be current) */
+    /* An event whose delivery the exit cut short (SDM 27.2.4) was not
+     * delivered: the vector offered stays requested, anything else goes in again. */
+    uint32_t cut = (uint32_t)vmread(VMCS_IDT_VECTORING_INFO);
+    if ((cut & VMX_ENTRY_INTR_VALID) && v->irq_taken && (cut & 0x7FFu) == (uint32_t)v->offered) {
+        v->irq_taken = false;
+    } else if (cut & VMX_ENTRY_INTR_VALID) {
+        v->pending_event = cut & 0x80000FFFu;
+        v->pending_error = (uint32_t)vmread(VMCS_IDT_VECTORING_ERROR);
+        v->pending_len = v->exit_instr_len;
+    }
     save_guest_state(v);
     /* An external interrupt exits with the host's IDT not yet consulted:
      * restoring the flags below runs the host handler. */
