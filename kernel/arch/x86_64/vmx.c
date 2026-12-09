@@ -347,8 +347,8 @@ static int vmx_be_probe(struct hv_caps *out)
      * backend is not used, as SVM refuses a CPU without nested paging. */
     uint32_t pin_want = PIN_EXT_INTR_EXITING | PIN_NMI_EXITING;
     uint32_t cpu_want = CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_USE_MSR_BITMAPS | CPU_SECONDARY_CTLS |
-                        CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING;
-    /* No INVLPG exiting: under EPT a guest's INVLPG is its own, as on SVM. */
+                        CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING | CPU_CR8_EXITING;
+    /* No INVLPG exiting: under EPT a guest's INVLPG is its own. CR8 exits: unshadowed, it is the host's TPR (VM5). */
     /* No EXIT_CTL_ACK_INTR: an external interrupt that ends the guest's run
      * stays pending in the LAPIC and is taken by the host's own handler when
      * the run loop re-enables interrupts, as on SVM. Acknowledged on exit, its
@@ -1101,7 +1101,13 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         vmx_be_vcpu_inject_exception(v, 13, true, 0);
         out->kind = HV_EXIT_INTR;
         return 0;
-    case VMX_EXIT_CR_ACCESS:
+    case VMX_EXIT_CR_ACCESS:   /* CR8 is the guest's TPR: msr.cee's pseudo-MSR (CR8_ACCESS), length and GPR in it */
+        if ((v->exit_qual & 15u) == 8) {
+            out->kind = HV_EXIT_MSR;
+            out->msr.index = 0xC8C80000u | (v->exit_instr_len << 4) | (unsigned)((v->exit_qual >> 8) & 15u);
+            out->msr.write = (v->exit_qual & 0x30u) == 0;
+            return 0;
+        }
         cr_access(v);
         out->kind = HV_EXIT_INTR;
         return 0;

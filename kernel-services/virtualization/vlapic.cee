@@ -660,6 +660,28 @@ unsafe fn wakes(arg: *mut void) -> bool {
     return Ptr.toBorrow(stop as *AtomicU32).load() != 0;
 }
 
+/// CR8, the guest's TPR bits 7:4 (SDM 10.8.6.1): a MOV to CR8 sets them (bits 3:0 cleared), a MOV from it reads
+/// them. A guest's IRQL on Windows is CR8, and its interrupts are offered by the PPR this makes. Without an APIC, reads
+/// give 0 and writes are dropped.
+/// Safety: `v` is the running vCPU, under its run lock; `value` points to a u64.
+@export("vlapic_cr8")
+unsafe fn cr8(v: *mut vcpu, write: bool, value: *mut u64) {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        if (!write) {
+            value.write(0);
+        }
+        return;
+    }
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    if (write) {
+        l.tpr = truncate<u32>((value.read() & 0xF) << 4);
+    } else {
+        value.write(((l.tpr >> 4) & 0xF) as u64);
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+}
+
 /// HLT on a vCPU with an APIC: wait in the kernel until it has a vector to offer (true: run again), or until its owner
 /// stops it or the process is killed (false: the run loop takes those). Without an APIC, false at once.
 /// Safety: `v` is the running vCPU, under its run lock.

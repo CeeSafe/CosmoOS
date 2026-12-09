@@ -34,7 +34,12 @@ extern "C" {
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
     fn arch_hv_host_tsc() -> u64;
     fn vlapic_msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32;
+    fn vlapic_cr8(v: *mut vcpu, write: bool, value: *mut u64);
 }
+
+/// A MOV to or from CR8, which the VMX backend reports as this pseudo-MSR (vmx.c): bits 7:4 the instruction's length,
+/// 3:0 its general register. No real MSR is in 0xC8C80000-0xC8C8FFFF.
+const CR8_ACCESS: u32 = 0xC8C80000;
 
 // arch/hv.h's register numbers.
 const HV_GPR_RAX: u32 = 0;
@@ -131,6 +136,18 @@ fn mtrrValid(slot: usize, value: u64) -> bool {
 unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
     let p = Ptr.toBorrowMut(v);
     let arch = p.arch;
+    if ((index & 0xFFFF0000) == CR8_ACCESS) {
+        // CR8 is the guest's own TPR (vlapic.cee), never the host's: unshadowed, a guest's IRQL would mask the host
+        // CPU's interrupts (roadmap 2.0 VM5: Windows' kernel raising IRQL silenced its host CPU's tick for good).
+        let gpr = index & 15;
+        var cr: u64 = if (write) arch_hv_vcpu_read_gpr(arch, gpr) else 0;
+        vlapic_cr8(v, write, borrow mut cr as *mut u64);
+        if (!write) {
+            arch_hv_vcpu_write_gpr(arch, gpr, cr);
+        }
+        arch_hv_vcpu_advance_rip(arch, (index >> 4) & 15);
+        return 0;
+    }
     var value: u64 = 0;
     if (write) {
         value = (arch_hv_vcpu_read_gpr(arch, HV_GPR_RDX) << 32) | (arch_hv_vcpu_read_gpr(arch, HV_GPR_RAX) & 0xFFFFFFFF);
