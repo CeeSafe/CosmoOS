@@ -743,6 +743,9 @@ static bool vmx_be_vcpu_xstate_enabled(struct arch_hv_vcpu *v)
     return (v->st.cr4 & CR4_OSXSAVE_) != 0;
 }
 
+/* A guest GPR by its x86 number (rax rcx rdx rbx rsp rbp rsi rdi r8..r15),
+ * NULL past r15; rsp lives in the saved state. All sixteen: a decoded MMIO
+ * access names r8-r15 as often as the others (VIRT-13). */
 static uint64_t *gpr_slot(struct arch_hv_vcpu *v, unsigned index)
 {
     struct vmx_gprs *g = &v->gprs;
@@ -755,6 +758,8 @@ static uint64_t *gpr_slot(struct arch_hv_vcpu *v, unsigned index)
     case HV_GPR_RBP: return &g->rbp;
     case HV_GPR_RSI: return &g->rsi;
     case HV_GPR_RDI: return &g->rdi;
+    case 8: return &g->r8;    case 9: return &g->r9;    case 10: return &g->r10;  case 11: return &g->r11;
+    case 12: return &g->r12;  case 13: return &g->r13;  case 14: return &g->r14;  case 15: return &g->r15;
     default: return NULL;
     }
 }
@@ -1013,17 +1018,10 @@ static void inject_pending(struct arch_hv_vcpu *v)
     v->irq_taken = true;
 }
 
-/* A guest GPR by its encoding (the SDM's order: rax rcx rdx rbx rsp rbp rsi
- * rdi r8..r15); rsp lives in the saved state. */
+/* A guest GPR by a 4-bit encoding field (an exit qualification's). */
 static uint64_t *gpr_by_number(struct arch_hv_vcpu *v, unsigned n)
 {
-    struct vmx_gprs *g = &v->gprs;
-    switch (n) {
-    case 0: return &g->rax;   case 1: return &g->rcx;   case 2: return &g->rdx;   case 3: return &g->rbx;
-    case 4: return &v->st.rsp; case 5: return &g->rbp;  case 6: return &g->rsi;   case 7: return &g->rdi;
-    case 8: return &g->r8;    case 9: return &g->r9;    case 10: return &g->r10;  case 11: return &g->r11;
-    case 12: return &g->r12;  case 13: return &g->r13;  case 14: return &g->r14;  default: return &g->r15;
-    }
+    return gpr_slot(v, n & 15u);
 }
 
 /* MOV to or from DR0-DR7 (exit qualification: bits 2:0 the DR, bit 4 from
