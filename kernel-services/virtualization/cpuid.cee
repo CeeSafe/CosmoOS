@@ -92,6 +92,13 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
             // AccessFrequencyMsrs; EDX: the frequency MSRs are there.
             r.eax = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11);
             r.edx = 1 << 8;
+            if (!p.lapic.isNull()) {
+                // With a local APIC (vlapic.cee): AccessSynicRegs, AccessSyntheticTimerRegs, and the timers' direct
+                // mode (EDX bit 19), each raising an APIC vector. Windows' clock interrupt is then one of these, not
+                // the emulated HPET's comparator (an exit to the owner at each arming).
+                r.eax |= (1 << 2) | (1 << 3);
+                r.edx |= 1 << 19;
+            }
         } else if (leaf == 0x40000004) {
             // Recommendations: relaxed timing (no watchdog timeouts: a nested guest's vCPU can be slow); spin locks
             // never notify.

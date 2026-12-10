@@ -111,6 +111,11 @@ unsafe fn tscScale() -> u64 {
     return (high << 32) | ((rest << 32) / hz);
 }
 
+/// The partition's reference time, 100 ns units of the TSC (the TSC page's formula); vlapic.cee's synthetic timers'.
+/// Safety: none.
+@export("hv_reference_time")
+unsafe fn referenceTime() -> u64 => mulHigh(arch_hv_host_tsc(), tscScale());
+
 /// Hyper-V's partition MSRs (TLFS 3.13, 12.4, 12.7): the guest OS id; the hypercall page, filled with VMCALL (VMMCALL
 /// on AMD) and RET, so every hypercall exits to the owner; the reference counter, the TSC in 100 ns; its TSC page, the
 /// counter's scale and offset in guest memory (sequence 1, never changed: the TSC's rate is constant); the TSC's and
@@ -165,7 +170,7 @@ unsafe fn hypervMsr(p: borrow mut vcpu, index: u32, write: bool, value: borrow m
         if (write) {
             return -EINVAL;
         }
-        value = if (index == HV_MSR_TIME_REF_COUNT) mulHigh(arch_hv_host_tsc(), tscScale())
+        value = if (index == HV_MSR_TIME_REF_COUNT) referenceTime()
             else if (index == HV_MSR_TSC_FREQUENCY) arch_clock_hz()
             else if (index == HV_MSR_VP_INDEX) p.index as u64 else APIC_HZ;
     } else {

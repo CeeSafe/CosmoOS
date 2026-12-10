@@ -21,6 +21,7 @@ extern "C" {
     }
     fn vlapic_set_irr(v: *mut vcpu, vector: u32, level: bool);
     fn vlapic_offer(v: *mut vcpu) -> i32;
+    fn vlapic_post(v: *mut vcpu);
     fn vlapic_accept(v: *mut vcpu, vector: i32);
     struct hv_caps {
         inject_irq: bool;
@@ -79,6 +80,7 @@ unsafe fn vcpuInject(v: *mut vcpu, vector: u32) -> i32 {
 @export("vintr_take_lowest")
 unsafe fn takeLowest(v: *mut vcpu) -> i32 {
     if (hasApic(v)) {
+        vlapic_post(v); // Hyper-V's synthetic timers' messages, in thread context (vlapic.cee)
         return vlapic_offer(v); // the APIC's choice: its highest above PPR
     }
     let p = Ptr.toBorrowMut(v);
