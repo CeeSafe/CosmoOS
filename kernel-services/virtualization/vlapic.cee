@@ -11,6 +11,12 @@
 // The state is a CeeSafe record the vCPU points to (`lapic`), under the vCPU's irq_lock (interrupt-safe: the timer's
 // callback runs in interrupt context). The host timer and the halt queue are C state in struct vcpu. A vCPU's lock is
 // never held while another's is taken: an IPI is decided under the sender's lock and delivered after it.
+//
+// Where the backend has VMX's TPR shadow, the TPR lives in the vCPU's virtual-APIC page (arch_hv_vcpu_vapic): the
+// guest's MOV to and from CR8 -- Windows' IRQL, tens of thousands a second -- reads and writes it there with no exit,
+// and this file takes it from the page before it looks at it and puts it back after it changes it. Before each entry
+// offer leaves the TPR threshold in the page for the backend: the class of the highest request the TPR holds back, so
+// the guest's lowering of its TPR below it exits and the request is offered (roadmap 2.0 VM5).
 
 @header(
     "kernel/errno.h", "kernel/handle.h", "kernel/hv.h", "kernel/hvkick.h", "kernel/ipi.h", "kernel/kmalloc.h",
@@ -35,8 +41,10 @@ extern "C" {
     }
     @cvalue("HV_VCPUS_MAX")
     const VCPUS_MAX: usize = 4;
+    struct arch_hv_vcpu {}
     struct vcpu {
         obj: kobject;
+        arch: *mut arch_hv_vcpu;
         vm: *mut vm;
         index: u32;
         irq_lock: spinlock_t;
@@ -65,6 +73,7 @@ extern "C" {
     @cvalue("IPI_RESCHEDULE")
     const IPI_RESCHEDULE: u32 = 0;
     fn kzalloc(size: usize) -> *mut void;
+    fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
     fn timer_cancel(t: *mut timer) -> bool;
@@ -153,6 +162,10 @@ struct Lapic {
     id: u32;
     base: u64;
     tpr: u32;
+    /// The virtual-APIC page as 32-bit words, its TPR the guest's own (TPR shadow); null without one, or not yet
+    /// asked for (page).
+    vapic: *mut u32;
+    vapicAsked: bool;
     svr: u32;
     ldr: u32;
     dfr: u32;
@@ -218,6 +231,52 @@ fn highest(bits: borrow [u32; 8]) -> i32 {
 }
 
 // --- priorities and delivery, under the lock ---
+
+/// The virtual-APIC page's TPR (offset 0x80), and the word the backend takes the TPR threshold from (offset 0xFF0, which
+/// a CPU with only the TPR shadow never reads).
+const VAPIC_TPR: usize = 0x80 / 4;
+const VAPIC_THRESHOLD: usize = 0xFF0 / 4;
+
+/// The vCPU's virtual-APIC page, asked of the backend once its vCPU exists (null: no TPR shadow; the lock held).
+/// Safety: `v` is a live vCPU with an APIC, `l` its APIC, its lock held.
+unsafe fn page(v: *mut vcpu, l: borrow mut Lapic) -> *mut u32 {
+    let arch = Ptr.toBorrow(v).arch;
+    if (!l.vapicAsked && !arch.isNull()) {
+        l.vapic = arch_hv_vcpu_vapic(arch);
+        l.vapicAsked = true;
+    }
+    return l.vapic;
+}
+
+/// The TPR from the page, where the guest's MOV to CR8 left it (the lock held).
+/// Safety: as page.
+unsafe fn pullTpr(v: *mut vcpu, l: borrow mut Lapic) {
+    let at = page(v, l);
+    if (!at.isNull()) {
+        l.tpr = at.add(VAPIC_TPR).read() & 0xFF;
+    }
+}
+
+/// The TPR into the page, for the guest's next MOV from CR8 (the lock held).
+/// Safety: as page.
+unsafe fn pushTpr(v: *mut vcpu, l: borrow mut Lapic) {
+    let at = page(v, l);
+    if (!at.isNull()) {
+        at.add(VAPIC_TPR).write(l.tpr & 0xFF);
+    }
+}
+
+/// The TPR threshold (SDM 29.1.2): the class of the highest request when the TPR holds it back, so lowering the TPR
+/// below it exits and it is offered; 0 when there is none, or PPR's in-service part holds it (an EOI exits anyway).
+/// Never above the TPR's class, as VM entry requires.
+fn threshold(l: borrow Lapic) -> u32 {
+    let v = highest(l.irr);
+    if (!enabled(l) || v < 0) {
+        return 0;
+    }
+    let class = truncate<u32>(v) >> 4;
+    return if (class <= ((l.tpr >> 4) & 0xF)) class else 0;
+}
 
 /// PPR: TPR, or the highest in-service vector's class when that is higher (SDM 11.8.3.1).
 fn ppr(l: borrow Lapic) -> u32 {
@@ -545,7 +604,13 @@ unsafe fn setIrr(v: *mut vcpu, vector: u32, level: bool) {
 @export("vlapic_offer")
 unsafe fn offer(v: *mut vcpu) -> i32 {
     let s = spin_lock_irqsave(lockOf(v));
-    let r = deliverable(Ptr.toBorrow(apic(v) as *Lapic));
+    let l = Ptr.toBorrowMut(apic(v));
+    pullTpr(v, l);
+    let r = deliverable(l);
+    let at = page(v, l);
+    if (!at.isNull()) {
+        at.add(VAPIC_THRESHOLD).write(threshold(l));
+    }
     spin_unlock_irqrestore(lockOf(v), s);
     return r;
 }
@@ -759,6 +824,7 @@ unsafe fn mmio(v: *mut vcpu, gpa: u64, write: bool, size: u32, value: *mut u64) 
         spin_unlock_irqrestore(lockOf(v), s);
         return -ENODEV;
     }
+    pullTpr(v, l);
     let aligned = size == 4 && (off & 0xF) == 0;
     if (write) {
         if (aligned) {
@@ -768,6 +834,7 @@ unsafe fn mmio(v: *mut vcpu, gpa: u64, write: bool, size: u32, value: *mut u64) 
         let r = if (aligned) readReg(l, off, now) else 0;
         value.write(if (r == NO_REG) 0 else r);
     }
+    pushTpr(v, l);
     spin_unlock_irqrestore(lockOf(v), s);
     sendIpi(v, ipi);
     return 0;
@@ -792,6 +859,7 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
     var rc: i32 = 0;
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
+    pullTpr(v, l);
     let w = if (write) value.read() else 0;
     var logged = false;
     if (isHyperv) {
@@ -851,6 +919,7 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
             }
         }
     }
+    pushTpr(v, l);
     spin_unlock_irqrestore(lockOf(v), s);
     sendIpi(v, ipi);
     if (logged) {
@@ -869,12 +938,23 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
 
 // --- halting ---
 
-/// What wakes a halted vCPU: something to offer, or its owner's stop.
+/// Whether a message-mode synthetic timer has expired and its message is still to be written (post, at the next entry,
+/// which requests its SINT's vector).
+/// Safety: `v` is a live vCPU with an APIC; its lock not held.
+unsafe fn messagesDue(v: *mut vcpu) -> bool {
+    let s = spin_lock_irqsave(lockOf(v));
+    let due = Ptr.toBorrow(apic(v) as *Lapic).stPending != 0;
+    spin_unlock_irqrestore(lockOf(v), s);
+    return due;
+}
+
+/// What wakes a halted vCPU: something to offer, a timer message to post (its vector is requested only by post, at
+/// the next entry: a halt that waited for the vector alone would sleep through the guest's clock), or its owner's stop.
 /// Safety: `arg` is a live vCPU with an APIC.
 @callback
 unsafe fn wakes(arg: *mut void) -> bool {
     let v = arg as *mut vcpu;
-    if (offer(v) >= 0) {
+    if (offer(v) >= 0 || messagesDue(v)) {
         return true;
     }
     let stop = borrow mut Ptr.toBorrowMut(v).kick.stop as *mut u32;
@@ -895,11 +975,13 @@ unsafe fn cr8(v: *mut vcpu, write: bool, value: *mut u64) {
     }
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
+    pullTpr(v, l);
     if (write) {
         l.tpr = truncate<u32>((value.read() & 0xF) << 4);
     } else {
         value.write(((l.tpr >> 4) & 0xF) as u64);
     }
+    pushTpr(v, l);
     spin_unlock_irqrestore(lockOf(v), s);
 }
 
@@ -912,8 +994,8 @@ unsafe fn halt(v: *mut vcpu) -> bool {
         return false;
     }
     while (true) {
-        if (offer(v) >= 0) {
-            return true;
+        if (offer(v) >= 0 || messagesDue(v)) {
+            return true; // run again: the entry posts the messages and offers what they request
         }
         if (wakes(v as *mut void) || process_kill_pending()) {
             return false;
