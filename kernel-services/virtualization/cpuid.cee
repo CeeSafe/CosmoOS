@@ -5,7 +5,7 @@
 // answers the machine-check MSRs: Windows' kernel stops with UNSUPPORTED_PROCESSOR without them, VM5); leaf 0xD
 // describes each extended-state component.
 //
-// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power has only ARAT (with a local APIC), and
+// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS and give Hyper-V's interface (msr.cee's part of it); thermal/power has only ARAT (with a local APIC), and
 // extended topology and the SVM leaf are empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
 // and of sub-leaf 1 only XSAVEOPT; on a Hyper-V host that states its TSC's frequency, 0x80000007 says the TSC is
 // invariant. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
@@ -78,8 +78,25 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
     let sub = truncate<u32>(arch_hv_vcpu_read_gpr(arch, HV_GPR_RCX));
     var r = Regs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
     if (leaf >= 0x40000000 && leaf <= 0x400000FF) {
+        // Hyper-V's interface (its Top Level Functional Specification, "Hv#1"), as far as msr.cee keeps it: the
+        // reference counter and TSC page, the hypercall MSRs (every hypercall answered invalid by the owner) and the
+        // frequency MSRs. A Windows guest takes its clock from the TSC page, no exit a read, and not the raw TSC,
+        // which it never uses under a hypervisor (roadmap 2.0 VM5). The vendor stays CosmoOS's, so a Linux guest
+        // starts none of its Hyper-V drivers.
         if (leaf == 0x40000000) {
-            r = Regs { eax: 0x40000000, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
+            r = Regs { eax: 0x40000005, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
+        } else if (leaf == 0x40000001) {
+            r.eax = 0x31237648; // "Hv#1"
+        } else if (leaf == 0x40000003) {
+            // AccessPartitionReferenceCounter, AccessHypercallMsrs, AccessVpIndex, AccessPartitionReferenceTsc,
+            // AccessFrequencyMsrs; EDX: the frequency MSRs are there.
+            r.eax = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11);
+            r.edx = 1 << 8;
+        } else if (leaf == 0x40000004) {
+            // Recommendations: relaxed timing (no watchdog timeouts: a nested guest's vCPU can be slow); spin locks
+            // never notify.
+            r.eax = 1 << 5;
+            r.ebx = 0xFFFFFFFF;
         }
     } else if (leaf == 6 || leaf == 0xB) {
         // Thermal/power: only ARAT (EAX bit 2), the APIC timer always running, for a vCPU with a local APIC -- the

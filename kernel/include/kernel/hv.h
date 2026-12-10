@@ -84,7 +84,7 @@ struct vm {
     struct vm_evchan *evchan;            /* ioevents and irqfds (evchan.cee), under `lock` */
     unsigned nr_vcpus;
     bool started;                        /* a vCPU has run: the device table is frozen */
-    bool irqchip;                        /* x86: vCPUs get local APICs (SYS_vm_irqchip; vlapic.cee) */
+    bool irqchip; uint64_t hyperv[3];    /* x86: local APICs (SYS_vm_irqchip; vlapic.cee); Hyper-V's MSRs (msr.cee) */
     struct list_node devices;
     struct vm_console {                  /* named for vm.cee, which takes its lock */
         spinlock_t lock;                 /* producer is the run loop, consumer the owner */
