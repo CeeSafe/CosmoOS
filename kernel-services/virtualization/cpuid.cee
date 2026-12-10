@@ -5,8 +5,8 @@
 // answers the machine-check MSRs: Windows' kernel stops with UNSUPPORTED_PROCESSOR without them, VM5); leaf 0xD
 // describes each extended-state component.
 //
-// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power, extended topology and the SVM leaf are
-// empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
+// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power has only ARAT (with a local APIC), and
+// extended topology and the SVM leaf are empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
 // and of sub-leaf 1 only XSAVEOPT. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
 // SVM and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
 // CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only with the state they need; the highest basic leaf at most
@@ -67,7 +67,13 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
             r = Regs { eax: 0x40000000, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
         }
     } else if (leaf == 6 || leaf == 0xB) {
-        // thermal/power, extended topology: none
+        // Thermal/power: only ARAT (EAX bit 2), the APIC timer always running, for a vCPU with a local APIC -- the
+        // vlapic's timer runs from the host's clock and never stops in a C-state. Windows' HAL takes no APIC timer
+        // without it as its clock, and with no other timer that interrupts stops with HAL_INITIALIZATION_FAILED
+        // (roadmap 2.0 VM5). Extended topology: none.
+        if (leaf == 6 && !p.lapic.isNull()) {
+            r.eax = 1 << 2;
+        }
     } else if (leaf == 0x8000000A) {
         // SVM features: the guest is not a hypervisor
     } else if (leaf == 0xD) {
