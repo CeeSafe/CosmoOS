@@ -155,8 +155,9 @@ struct arch_hv_vcpu {
     /* The guest's DR0-DR3 (MOV-DR exits; DR6 and DR7 are in st): kept, read
      * back and reset, not loaded into the hardware. */
     uint64_t dr[4];
-    paddr_t vmcs_pa;
+    paddr_t vmcs_pa, vapic_pa;
     void *vmcs;
+    uint32_t *vapic;       /* the virtual-APIC page: vlapic.cee's TPR (0x80) and TPR threshold (0xFF0) */
     struct vmx_gprs gprs;
     struct vmx_state st;
     bool launched;         /* VMLAUNCH once, VMRESUME after */
@@ -401,6 +402,10 @@ static int vmx_be_probe(struct hv_caps *out)
     if (!unrestricted)
         cpu2_want &= ~(uint32_t)CPU2_UNRESTRICTED;
 
+    /* 21: the TPR shadow, where the CPU has it, for 19 and 20: a MOV to or from CR8 (Windows' IRQL) is the virtual-APIC
+     * page's TPR (vlapic.cee), with no exit; one below the threshold exits (43). Roadmap 2.0 VM5. */
+    if (vmx_ctls_ok(cpu_cap, (cpu_want & ~(3u << 19)) | CPU_USE_TPR_SHADOW))
+        cpu_want = (cpu_want & ~(3u << 19)) | CPU_USE_TPR_SHADOW;
     g_pin_ctls = vmx_fix_ctls(pin_cap, pin_want);
     g_cpu_ctls = vmx_fix_ctls(cpu_cap, cpu_want);
     g_cpu_ctls2 = vmx_fix_ctls(cpu2_cap, cpu2_want);
@@ -581,10 +586,12 @@ static int vmx_be_vcpu_create(struct arch_hv_vm *vm, unsigned index, struct arch
     if (v == NULL)
         return -ENOMEM;
     v->fpu_raw = kmalloc(x86_fpu_info()->area_size + 64, 0);
-    struct page *pg = pmm_alloc_page(PMM_FLAGS_ZERO);
-    if (v->fpu_raw == NULL || pg == NULL) {
+    struct page *pg = pmm_alloc_page(PMM_FLAGS_ZERO), *ap = pmm_alloc_page(PMM_FLAGS_ZERO);
+    if (v->fpu_raw == NULL || pg == NULL || ap == NULL) {
         if (pg)
             pmm_free_page(pg);
+        if (ap)
+            pmm_free_page(ap);
         kfree(v->fpu_raw);
         kfree(v);
         return -ENOMEM;
@@ -593,6 +600,8 @@ static int vmx_be_vcpu_create(struct arch_hv_vm *vm, unsigned index, struct arch
     v->vm = vm;
     v->vmcs_pa = page_to_phys(pg);
     v->vmcs = page_to_virt(pg);
+    v->vapic_pa = page_to_phys(ap);
+    v->vapic = page_to_virt(ap);
     *(uint32_t *)v->vmcs = g_revision;   /* the VMCS revision identifier */
     vmx_state_reset(v);
     *out = v;
@@ -624,6 +633,7 @@ static void vmx_be_vcpu_destroy(struct arch_hv_vcpu *v)
         return;
     vmcs_clear(v);
     pmm_free_page(phys_to_page(v->vmcs_pa));
+    pmm_free_page(phys_to_page(v->vapic_pa));
     kfree(v->fpu_raw);
     kfree(v);
 }
@@ -825,6 +835,11 @@ static bool vmx_be_vcpu_timer_deadline(struct arch_hv_vcpu *v, uint64_t *host_ti
     return false;
 }
 
+static uint32_t *vmx_be_vcpu_vapic(struct arch_hv_vcpu *v)
+{
+    return (g_cpu_ctls & CPU_USE_TPR_SHADOW) ? v->vapic : NULL;
+}
+
 static int vmx_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 {
     return v->irq_taken ? v->offered : -1;
@@ -896,6 +911,8 @@ static void write_controls(struct arch_hv_vcpu *v)
     vmwrite(VMCS_EXIT_CTLS, g_exit_ctls);
     vmwrite(VMCS_ENTRY_CTLS, g_entry_ctls);
     vmwrite(VMCS_MSR_BITMAP, g_msr_bitmap_pa);
+    if (g_cpu_ctls & CPU_USE_TPR_SHADOW)
+        vmwrite(VMCS_VIRTUAL_APIC_ADDR, v->vapic_pa);
     vmwrite(VMCS_EPT_POINTER, vmx_eptp(v->vm->eptp_root, false));
     vmwrite(VMCS_VPID, v->vm->vpid);
     vmwrite(VMCS_LINK_POINTER, ~0ull);
@@ -996,6 +1013,10 @@ static void save_guest_state(struct arch_hv_vcpu *v)
 static void inject_pending(struct arch_hv_vcpu *v)
 {
     v->irq_taken = false;
+    if (g_cpu_ctls & CPU_USE_TPR_SHADOW) {   /* vlapic.cee's, at most the TPR's class as entry requires */
+        uint32_t thr = v->vapic[0xFF0 / 4] & 15u, cls = (v->vapic[0x80 / 4] >> 4) & 15u;
+        vmwrite(VMCS_TPR_THRESHOLD, thr < cls ? thr : cls);
+    }
     if (v->pending_event) {
         vmwrite(VMCS_ENTRY_INTR_INFO, v->pending_event);
         if (v->pending_event & VMX_ENTRY_INTR_ERR_VALID)
@@ -1088,6 +1109,7 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
     case VMX_EXIT_INTR_WINDOW:
     case VMX_EXIT_NMI_WINDOW:
     case VMX_EXIT_PAUSE:
+    case VMX_EXIT_TPR_BELOW:   /* the TPR fell below a held-back request: the next entry offers it */
         out->kind = HV_EXIT_INTR;
         return 0;
     case VMX_EXIT_HLT:
@@ -1348,6 +1370,7 @@ const struct hv_backend vmx_backend = {
     .vcpu_run = vmx_be_vcpu_run,
     .vcpu_set_kick = vmx_be_vcpu_set_kick,
     .vcpu_set_irq = vmx_be_vcpu_set_irq,
+    .vcpu_vapic = vmx_be_vcpu_vapic,
     .vcpu_irq_delivered = vmx_be_vcpu_irq_delivered,
     .vcpu_timer_deadline = vmx_be_vcpu_timer_deadline,
     .vcpu_inject_exception = vmx_be_vcpu_inject_exception,

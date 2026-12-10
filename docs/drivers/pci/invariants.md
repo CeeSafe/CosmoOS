@@ -4,7 +4,7 @@
 capability walking, MSI/MSI-X programming and command-register bits are
 in `pci.c`; a driver uses `struct pci_device` fields and `pci_*`
 services. Check: review (no file outside `drivers/pci/` and
-`kernel/arch/x86_64/pci_legacy.c` uses `PCI_*` register offsets or
+`kernel/arch/x86_64/pci_legacy.cee` uses `PCI_*` register offsets or
 `0xCF8`). Gap: none.
 
 **P2. BAR sizes are derived by probing, never trusted from a table, and

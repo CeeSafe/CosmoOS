@@ -66,6 +66,7 @@
 #define CPU_RDTSC_EXITING    (1u << 12)
 #define CPU_CR3_LOAD_EXITING (1u << 15)
 #define CPU_CR3_STORE_EXITING (1u << 16)
+#define CPU_USE_TPR_SHADOW   (1u << 21)
 #define CPU_MOV_DR_EXITING   (1u << 23)
 #define CPU_UNCOND_IO_EXITING (1u << 24)
 #define CPU_USE_IO_BITMAPS   (1u << 25)
@@ -126,6 +127,7 @@
 #define VMCS_EXIT_MSR_LOAD_ADDR   0x2008u
 #define VMCS_ENTRY_MSR_LOAD_ADDR  0x200Au
 #define VMCS_TSC_OFFSET           0x2010u
+#define VMCS_VIRTUAL_APIC_ADDR    0x2012u
 #define VMCS_EPT_POINTER          0x201Au
 #define VMCS_GUEST_PHYS_ADDR      0x2400u
 #define VMCS_LINK_POINTER         0x2800u
@@ -150,6 +152,7 @@
 #define VMCS_ENTRY_INTR_INFO      0x4016u
 #define VMCS_ENTRY_EXCEPTION_ERR  0x4018u
 #define VMCS_ENTRY_INSTR_LEN      0x401Au
+#define VMCS_TPR_THRESHOLD        0x401Cu
 #define VMCS_CPU_CTLS2            0x401Eu
 
 /* 32-bit read-only */
@@ -263,6 +266,7 @@
 #define VMX_EXIT_MONITOR          39u
 #define VMX_EXIT_PAUSE            40u
 #define VMX_EXIT_ENTRY_MCE        41u
+#define VMX_EXIT_TPR_BELOW        43u
 #define VMX_EXIT_APIC_ACCESS      44u
 #define VMX_EXIT_GDTR_IDTR        46u
 #define VMX_EXIT_LDTR_TR          47u

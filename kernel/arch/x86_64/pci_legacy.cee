@@ -1,0 +1,86 @@
+// pci_legacy.cee - PCI configuration mechanism #1 (ports 0xCF8/0xCFC), and PCI I/O space: the ports themselves.
+//
+// Mechanism #1 reaches the first 256 bytes of each function's configuration space. The address/data pair is one shared
+// register, hence the spinlock.
+
+@header("kernel/spinlock.h", "arch/pci.h", "x86/io.h")
+extern "C" {
+    fn outb(port: u16, v: u8);
+    fn outw(port: u16, v: u16);
+    fn outl(port: u16, v: u32);
+    fn inb(port: u16) -> u8;
+    fn inw(port: u16) -> u16;
+    fn inl(port: u16) -> u32;
+}
+
+const PCI_CONFIG_ADDR: u16 = 0xCF8;
+const PCI_CONFIG_DATA: u16 = 0xCFC;
+
+static mut g_lock: spinlock_t = SPINLOCK_INIT("pci-legacy\0".ptr as *CChar);
+
+/// The address register's value for a function's dword at `off`.
+fn address(bus: u8, slot: u8, func: u8, off: u16) -> u32 =>
+    0x80000000 | ((bus as u32) << 16) | (((slot & 0x1F) as u32) << 11) | (((func & 7) as u32) << 8) |
+        ((off & 0xFC) as u32);
+
+@export("arch_pci_legacy_available")
+fn legacyAvailable() -> bool => true;
+
+/// A `width`-byte read at `off`; all ones past the first 256 bytes.
+/// Safety: x86 port I/O, under the mechanism's lock.
+@export("arch_pci_legacy_read")
+unsafe fn legacyRead(bus: u8, slot: u8, func: u8, off: u16, width: u32) -> u32 {
+    if (off >= 256) {
+        return 0xFFFFFFFF;
+    }
+    let s = spin_lock_irqsave(borrow mut g_lock as *mut spinlock_t);
+    outl(PCI_CONFIG_ADDR, address(bus, slot, func, off));
+    let v = inl(PCI_CONFIG_DATA) >> (8 * (off & 3) as u32);
+    spin_unlock_irqrestore(borrow mut g_lock as *mut spinlock_t, s);
+    return if (width == 1) v & 0xFF else if (width == 2) v & 0xFFFF else v;
+}
+
+/// A `width`-byte write at `off`; dropped past the first 256 bytes.
+/// Safety: as legacyRead.
+@export("arch_pci_legacy_write")
+unsafe fn legacyWrite(bus: u8, slot: u8, func: u8, off: u16, width: u32, v: u32) {
+    if (off >= 256) {
+        return;
+    }
+    let s = spin_lock_irqsave(borrow mut g_lock as *mut spinlock_t);
+    outl(PCI_CONFIG_ADDR, address(bus, slot, func, off));
+    if (width == 4) {
+        outl(PCI_CONFIG_DATA, v);
+    } else if (width == 2) {
+        outw(PCI_CONFIG_DATA + (off & 2), truncate<u16>(v));
+    } else {
+        outb(PCI_CONFIG_DATA + (off & 3), truncate<u8>(v));
+    }
+    spin_unlock_irqrestore(borrow mut g_lock as *mut spinlock_t, s);
+}
+
+@export("arch_pci_io_available")
+fn ioAvailable() -> bool => true;
+
+@export("arch_pci_io_limit")
+fn ioLimit() -> u32 => 0x10000;
+
+/// Safety: x86 port I/O at a port the caller's device owns.
+@export("arch_pci_io_read")
+unsafe fn ioRead(port: u32, width: u32) -> u32 {
+    let p = truncate<u16>(port);
+    return if (width == 1) inb(p) as u32 else if (width == 2) inw(p) as u32 else inl(p);
+}
+
+/// Safety: as ioRead.
+@export("arch_pci_io_write")
+unsafe fn ioWrite(port: u32, width: u32, v: u32) {
+    let p = truncate<u16>(port);
+    if (width == 1) {
+        outb(p, truncate<u8>(v));
+    } else if (width == 2) {
+        outw(p, truncate<u16>(v));
+    } else {
+        outl(p, v);
+    }
+}

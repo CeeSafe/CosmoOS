@@ -31,6 +31,7 @@ struct hv_backend {
     int (*vcpu_run)(struct arch_hv_vcpu *v, struct hv_exit *out);
     void (*vcpu_set_kick)(struct arch_hv_vcpu *v, struct hv_kick *k);
     void (*vcpu_set_irq)(struct arch_hv_vcpu *v, int vector);
+    uint32_t *(*vcpu_vapic)(struct arch_hv_vcpu *v);   /* VMX's TPR shadow page, or NULL (may be unset) */
     int (*vcpu_irq_delivered)(struct arch_hv_vcpu *v);
     bool (*vcpu_timer_deadline)(struct arch_hv_vcpu *v, uint64_t *host_ticks);
     void (*vcpu_inject_exception)(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error);

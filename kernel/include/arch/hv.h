@@ -161,6 +161,8 @@ void arch_hv_vcpu_set_kick(struct arch_hv_vcpu *v, struct hv_kick *k);
 /* VirtualInterrupt: offer one vector (-1: none) for delivery when the
  * guest is interruptible. */
 void arch_hv_vcpu_set_irq(struct arch_hv_vcpu *v, int vector);
+/* The vCPU's virtual-APIC page as 32-bit words (VMX's TPR shadow: the TPR at 0x80), or NULL (vlapic.cee). */
+uint32_t *arch_hv_vcpu_vapic(struct arch_hv_vcpu *v);
 
 /* The interrupt numbers a guest of this architecture can be given,
  * inclusive. x86-64 starts at 32 because 0..31 are exceptions and

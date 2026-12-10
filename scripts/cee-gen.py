@@ -138,6 +138,8 @@ PORTS = [
      None, False),
     ("kernel/arch/x86_64/pit.cee", "kernel/arch/x86_64/pit.c", "The 8254 PIT as a test interrupt source (testhooks.h)",
      None, False),
+    ("kernel/arch/x86_64/pci_legacy.cee", "kernel/arch/x86_64/pci_legacy.c",
+     "PCI configuration mechanism #1 and PCI I/O space (arch/pci.h)", None, True),
     ("drivers/vmbus/vmbus.cee", "drivers/vmbus/vmbus.c",
      "Hyper-V's VMBus and the SCSI disks on it (DRV-20; vmbus_init, called by bootfs.cee)",
      "kernel/include/kernel/vmbus_types.h", True),

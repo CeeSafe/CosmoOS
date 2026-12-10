@@ -86,6 +86,6 @@ and never re-parse configuration space.
 ### Architecture side (`kernel/include/arch/pci.h`)
 `arch_pci_legacy_available()`, `arch_pci_legacy_read(bus, slot, func, off, width)`,
 `arch_pci_legacy_write(...)`: mechanism #1 on x86
-(`kernel/arch/x86_64/pci_legacy.c`), spinlocked; used only without an
+(`kernel/arch/x86_64/pci_legacy.cee`), spinlocked; used only without an
 MCFG. An architecture without such ports returns false and the core
 runs without PCI.
