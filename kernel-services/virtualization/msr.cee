@@ -61,6 +61,12 @@ const MSR_MTRR_FIX4K_C0000: u32 = 0x268; // to 0x26F
 const MTRRCAP: u64 = 0x508;
 const MSR_PLATFORM_ID: u32 = 0x17; // Intel's microcode matching reads it (OVMF's CpuMpPei)
 const MSR_FEATURE_CONTROL: u32 = 0x3A;
+/// Machine check (SDM 15.3): MCG_CAP, MCG_STATUS, and the banks' CTL, STATUS, ADDR and MISC from 0x400.
+const MSR_MCG_CAP: u32 = 0x179;
+const MSR_MCG_STATUS: u32 = 0x17A;
+const MSR_MC0_CTL: u32 = 0x400;
+/// MCG_CAP: 10 banks (as QEMU), no MCG_CTL, no extended or corrected-error features.
+const MCA_BANKS: u32 = 10;
 const VECTOR_GP: u8 = 13;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
@@ -185,6 +191,21 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         } else if (mtrrValid(slot, value)) {
             p.mtrr[slot] = value;
         } else {
+            rc = -EINVAL;
+        }
+    } else if (index == MSR_MCG_CAP) {
+        if (write) {
+            rc = -EINVAL;
+        } else {
+            value = MCA_BANKS as u64;
+        }
+    } else if (index == MSR_MCG_STATUS || (index >= MSR_MC0_CTL && index < MSR_MC0_CTL + 4 * MCA_BANKS)) {
+        // A machine that never has a machine check: every bank enabled (CTL all ones) and empty. CTL takes any write;
+        // the rest take 0 only, as the hardware's status registers do (SDM 15.3.2.2).
+        let ctl = index >= MSR_MC0_CTL && (index - MSR_MC0_CTL) % 4 == 0;
+        if (!write) {
+            value = if (ctl) 0xFFFFFFFFFFFFFFFF else 0;
+        } else if (!ctl && value != 0) {
             rc = -EINVAL;
         }
     } else if (index == MSR_MISC_ENABLE || index == MSR_UCODE_REV || index == MSR_PLATFORM_ID ||

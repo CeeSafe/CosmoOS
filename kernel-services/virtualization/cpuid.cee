@@ -1,13 +1,14 @@
 // cpuid.cee - CPUID emulation for a vCPU (docs/kernel-services/virtualization/design.md, "The run loop" and "The x86
 // guest platform", §2 and §3). vcpu.c's vcpu_emulate_cpuid, ported -- the CeeSafe rule's offset for VM4's local APIC
 // lines in the run loop -- with what booting Linux needed: a vCPU with a local APIC (vlapic.cee) is told it has one,
-// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are hidden; leaf 0xD
+// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are the host's (msr.cee
+// answers the machine-check MSRs: Windows' kernel stops with UNSUPPORTED_PROCESSOR without them, VM5); leaf 0xD
 // describes each extended-state component.
 //
 // The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power, extended topology and the SVM leaf are
 // empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
 // and of sub-leaf 1 only XSAVEOPT. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
-// SVM, MCE, MCA and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
+// SVM and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
 // CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only with the state they need; the highest basic leaf at most
 // 0xD.
 
@@ -97,7 +98,6 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
         if (leaf == 1) {
             r.ecx = clear(r.ecx, (1 << 3) | (1 << 5) | (1 << 6)); // MONITOR, VMX, SMX
             r.ecx |= 1u32 << 31; // hypervisor present
-            r.edx = clear(r.edx, (1 << 7) | (1 << 14)); // MCE, MCA: no machine-check MSRs (MCG_CAP would #GP)
             r.ebx = (r.ebx & 0x00FFFFFF) | (p.index << 24); // initial APIC ID
             // OSXSAVE reflects the guest's own CR4, and XSAVE is offered only when the host keeps extended state.
             r.ecx = clear(r.ecx, 1 << 27);
