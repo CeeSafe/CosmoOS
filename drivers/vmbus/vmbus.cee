@@ -120,6 +120,11 @@ const MSR_SIEFP: u32 = 0x40000082;
 const MSR_SIMP: u32 = 0x40000083;
 const MSR_EOM: u32 = 0x40000084;
 const MSR_SINT0: u32 = 0x40000090;
+/// HV_X64_MSR_TSC_INVARIANT_CONTROL: bit 0 makes CPUID 0x80000007 EDX bit 8 (invariant TSC) visible, for the whole
+/// partition (TLFS 2.4.9, AccessTscInvariantControls).
+const MSR_TSC_INVARIANT_CONTROL: u32 = 0x40000118;
+/// CPUID 0x40000003 EAX bit 15: the MSR above is there.
+const ACCESS_TSC_INVARIANT: u32 = 1u32 << 15;
 /// The open-source form of the guest OS id (TLFS 2.6): bit 63 set; an OS type (bits 62:56) no other system uses.
 const GUEST_OS_ID: u64 = 0x8000000000000000 | (0x43u64 << 56);
 /// CPUID 0x40000003 EAX: the SynIC's, the hypercall and the VP-index MSRs are available.
@@ -326,6 +331,19 @@ unsafe fn hypervPresent() -> bool {
     }
     hv_cpuid(0x40000003, borrow mut CPUID[0] as *mut u32);
     return (CPUID[0] & FEATURES_NEEDED) == FEATURES_NEEDED;
+}
+
+/// Makes Hyper-V show the TSC as invariant, which it is (Hyper-V keeps a guest's TSC at a constant rate, and hides the
+/// bit until a guest says it will not migrate to a host with another rate): a CosmoOS host's own guests then see it in
+/// their CPUID 0x80000007 (cpuid.cee passes it on), and Windows' clock reads the TSC instead of an emulated HPET, one
+/// exit a read (roadmap 2.0 VM5). Linux does the same (ms_hyperv_init_platform).
+/// Safety: thread context, once.
+unsafe fn exposeInvariantTsc() {
+    hv_cpuid(0x40000003, borrow mut CPUID[0] as *mut u32);
+    if ((CPUID[0] & ACCESS_TSC_INVARIANT) != 0) {
+        hv_wrmsr(MSR_TSC_INVARIANT_CONTROL, 1);
+        klog(KLOG_INFO, "vmbus: Hyper-V's TSC exposed as invariant\0".ptr as *CChar);
+    }
 }
 
 /// A page of DMA memory below 4 GiB, zeroed, and its physical address; null when memory is short.
@@ -1091,6 +1109,7 @@ unsafe fn init() {
     if (!hypervPresent()) {
         return;
     }
+    exposeInvariantTsc();
     let affinity = thread_pin_self(); // the SynIC set up here is this CPU's
     start();
     thread_set_affinity_self(affinity);
