@@ -681,7 +681,15 @@ fn readReg(l: borrow Lapic, off: u32, now: u64) -> u64 {
 /// One register write, by its xAPIC offset (the lock held). False for none there, or one that is read-only. An ICR
 /// write's IPI goes into `ipi`, for the caller to send once the lock is dropped.
 /// Safety: `v` is a live vCPU with an APIC, its lock held.
-unsafe fn writeReg(v: *mut vcpu, l: borrow mut Lapic, off: u32, value: u32, icrDest: u32, now: u64, ipi: borrow mut Ipi) -> bool {
+unsafe fn writeReg(
+    v: *mut vcpu,
+    l: borrow mut Lapic,
+    off: u32,
+    value: u32,
+    icrDest: u32,
+    now: u64,
+    ipi: borrow mut Ipi,
+) -> bool {
     let ext = x2(l);
     if (off == 0x80) {
         l.tpr = value & 0xFF;
@@ -901,7 +909,7 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
                 l.icrLow = truncate<u32>(w) & 0x000CDFFF;
                 ipi = icrIpi(l, truncate<u32>(w), truncate<u32>(w >> 32));
             } else if (off == 0x20 || off == 0x30 || off == 0xA0 || off == 0xD0 || off == 0x390 ||
-                       (off >= 0x100 && off < 0x280)) {
+                (off >= 0x100 && off < 0x280)) {
                 rc = -22; // read-only
             } else if (!writeReg(v, l, off, truncate<u32>(w), 0, now, mut ipi)) {
                 rc = -22;
