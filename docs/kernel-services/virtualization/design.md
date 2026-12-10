@@ -1329,6 +1329,25 @@ its own interrupts through the PPR. Every IRQL change is an exit until a
 TPR shadow is used. SVM's `V_INTR_MASKING` already kept a guest's CR8 off
 the host; its `V_TPR` is not yet the vlapic's TPR.
 
+Hyper-V's interface (roadmap 2.0 VM5). Windows' HAL takes no raw TSC
+as its performance counter and no local APIC timer as its clock while
+CPUID says a hypervisor is present; it wants Hyper-V's. `cpuid.cee`
+answers `Hv#1` at 0x40000001 (the vendor at 0x40000000 stays CosmoOS's,
+so a Linux guest starts none of its Hyper-V drivers) and grants the
+reference counter and TSC page, the hypercall, VP-index and frequency
+MSRs and relaxed timing, and with a local APIC the SynIC and synthetic
+timers. `msr.cee` keeps the partition's guest OS id, hypercall page
+(VMCALL; RET, so every hypercall exits to the owner) and reference TSC
+page (the TSC page's scale from the host's TSC frequency) in struct vm's
+`hyperv[]`. `vlapic.cee` keeps each vCPU's SynIC registers and four
+synthetic timers on the APIC's host timer: a direct-mode timer raises its
+own vector; a message-mode one writes HvMessageTimerExpired into its
+SINT's slot of the SIMP page before the vCPU's next entry (`vlapic_post`,
+from `vintr_take_lowest`, in thread context) and raises the SINT's
+vector. Windows 11's clock is synthetic timer 0 in message mode on SINT
+3. On a Hyper-V host that states its TSC's frequency, CPUID 0x80000007
+also says the TSC is invariant.
+
 ### 7. Not done
 
 - Nested virtualization on either vendor, APICv/AVIC, posted
