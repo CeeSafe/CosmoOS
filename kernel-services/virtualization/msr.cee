@@ -37,7 +37,7 @@ extern "C" {
     fn vlapic_cr8(v: *mut vcpu, write: bool, value: *mut u64);
 }
 
-/// A MOV to or from CR8, which the VMX backend reports as this pseudo-MSR (vmx.c): bits 7:4 the instruction's length,
+/// A MOV to or from CR8, which the VMX backend reports as this pseudo-MSR (crwrite.cee): bits 7:4 the instruction's length,
 /// 3:0 its general register. No real MSR is in 0xC8C80000-0xC8C8FFFF.
 const CR8_ACCESS: u32 = 0xC8C80000;
 

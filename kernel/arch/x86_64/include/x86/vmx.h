@@ -66,7 +66,6 @@
 #define CPU_RDTSC_EXITING    (1u << 12)
 #define CPU_CR3_LOAD_EXITING (1u << 15)
 #define CPU_CR3_STORE_EXITING (1u << 16)
-#define CPU_CR8_EXITING      ((1u << 19) | (1u << 20))   /* CR8-load and CR8-store exiting */
 #define CPU_MOV_DR_EXITING   (1u << 23)
 #define CPU_UNCOND_IO_EXITING (1u << 24)
 #define CPU_USE_IO_BITMAPS   (1u << 25)

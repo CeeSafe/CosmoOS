@@ -9,17 +9,29 @@ const CR0_PG: u64 = 1 << 31;
 const CR4_VMXE: u64 = 1 << 13;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
+/// msr.cee's pseudo-MSR for a MOV to or from CR8: bits 7:4 the instruction's length, 3:0 its general register.
+const CR8_ACCESS: u32 = 0xC8C80000;
 
 fn notBits(x: u64) -> u64 => x ^ 0xFFFFFFFFFFFFFFFF;
 
 /// Qualification bits 3:0 the register, 5:4 the kind (0 a MOV to it, 1 a MOV from it, 2 CLTS, 3 LMSW), 31:16 LMSW's
-/// source; `reg` is the instruction's general register (bits 11:8, chosen by the caller). Returns 0, the instruction
-/// done, or -1 for #GP(0): CR4.VMXE set, which would make the guest a hypervisor.
-/// Safety: every pointer is to a live u64 of the exiting vCPU's state, under its run lock.
+/// source, and from the caller 35:32 the instruction's length; `reg` is the instruction's general register (bits 11:8,
+/// chosen by the caller). Returns 0, the instruction done, or -1 for #GP(0): CR4.VMXE set, which would make the guest
+/// a hypervisor; or 1 for CR8, the guest's TPR, which belongs to its local APIC (vlapic.cee): `msr` and `write` are
+/// then the MSR exit the caller reports, msr.cee's pseudo-MSR CR8_ACCESS with the length and the register in it.
+/// Without CR8 exits a guest's MOV to CR8 sets the host CPU's own TPR (roadmap 2.0 VM5: Windows' IRQL masked its host
+/// CPU's interrupts for good).
+/// Safety: every pointer is to a live value of the exiting vCPU's state or exit, under its run lock.
 @export("hv_x86_cr_access")
-unsafe fn crAccess(qual: u64, reg: *mut u64, cr0: *mut u64, cr3: *mut u64, cr4: *mut u64, efer: *mut u64) -> i32 {
+unsafe fn crAccess(qual: u64, reg: *mut u64, cr0: *mut u64, cr3: *mut u64, cr4: *mut u64, efer: *mut u64, msr: *mut u32,
+                   write: *mut bool) -> i32 {
     let cr = qual & 15;
     let kind = (qual >> 4) & 3;
+    if (cr == 8) {
+        msr.write(CR8_ACCESS | truncate<u32>(((qual >> 32) & 15) << 4) | truncate<u32>((qual >> 8) & 15));
+        write.write(kind == 0);
+        return 1;
+    }
     if (kind == 1) {
         reg.write(if (cr == 3) cr3.read() else if (cr == 4) cr4.read() else cr0.read());
         return 0;
