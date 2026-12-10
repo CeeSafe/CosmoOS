@@ -1,13 +1,15 @@
 // cpuid.cee - CPUID emulation for a vCPU (docs/kernel-services/virtualization/design.md, "The run loop" and "The x86
 // guest platform", §2 and §3). vcpu.c's vcpu_emulate_cpuid, ported -- the CeeSafe rule's offset for VM4's local APIC
 // lines in the run loop -- with what booting Linux needed: a vCPU with a local APIC (vlapic.cee) is told it has one,
-// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are hidden; leaf 0xD
+// with x2APIC and the TSC-deadline timer (CPUID 1: EDX bit 9, ECX bits 21 and 24); MCE and MCA are the host's (msr.cee
+// answers the machine-check MSRs: Windows' kernel stops with UNSUPPORTED_PROCESSOR without them, VM5); leaf 0xD
 // describes each extended-state component.
 //
-// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS; thermal/power, extended topology and the SVM leaf are
-// empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
-// and of sub-leaf 1 only XSAVEOPT. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
-// SVM, MCE, MCA and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
+// The hypervisor leaves (0x40000000-0x400000FF) name CosmoOS and give Hyper-V's interface (msr.cee's part of it); thermal/power has only ARAT (with a local APIC), and
+// extended topology and the SVM leaf are empty; leaf 0xD gives exactly the extended state the host keeps for guests, those components' sizes and offsets,
+// and of sub-leaf 1 only XSAVEOPT; on a Hyper-V host that states its TSC's frequency, 0x80000007 says the TSC is
+// invariant. Every other leaf is the host's, less what the guest cannot have: MONITOR, VMX, SMX,
+// SVM and the speculation controls; the hypervisor bit set; the initial APIC ID the vCPU's index; OSXSAVE the guest's own
 // CR4.OSXSAVE; XSAVE, AVX, AVX2 and the AVX-512 family only with the state they need; the highest basic leaf at most
 // 0xD.
 
@@ -50,6 +52,20 @@ unsafe fn host(leaf: u32, sub: u32) -> Regs {
     return r;
 }
 
+/// Whether the host is Hyper-V and states its TSC's frequency (CPUID 0x40000003 EAX bit 11, AccessFrequencyMsrs), as
+/// CosmoOS's own timer finds it (kernel/arch/x86_64/timer.c): its TSC then runs at that constant rate.
+/// Safety: none beyond the instruction's.
+unsafe fn hypervConstantTsc() -> bool {
+    if ((host(1, 0).ecx & (1u32 << 31)) == 0) {
+        return false; // no hypervisor under the host
+    }
+    let v = host(0x40000000, 0);
+    if (v.ebx != 0x7263694D || v.ecx != 0x666F736F || v.edx != 0x76482074 || v.eax < 0x40000003) {
+        return false; // not "Microsoft Hv"
+    }
+    return (host(0x40000003, 0).eax & (1u32 << 11)) != 0;
+}
+
 fn clear(x: u32, bits: u32) -> u32 => x & (bits ^ 0xFFFFFFFF);
 
 /// One CPUID: the answer in EAX, EBX, ECX and EDX, and the instruction passed.
@@ -62,11 +78,41 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
     let sub = truncate<u32>(arch_hv_vcpu_read_gpr(arch, HV_GPR_RCX));
     var r = Regs { eax: 0, ebx: 0, ecx: 0, edx: 0 };
     if (leaf >= 0x40000000 && leaf <= 0x400000FF) {
+        // Hyper-V's interface (its Top Level Functional Specification, "Hv#1"), as far as msr.cee keeps it: the
+        // reference counter and TSC page, the hypercall MSRs (every hypercall answered invalid by the owner) and the
+        // frequency MSRs. A Windows guest takes its clock from the TSC page, no exit a read, and not the raw TSC,
+        // which it never uses under a hypervisor (roadmap 2.0 VM5). The vendor stays CosmoOS's, so a Linux guest
+        // starts none of its Hyper-V drivers.
         if (leaf == 0x40000000) {
-            r = Regs { eax: 0x40000000, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
+            r = Regs { eax: 0x40000005, ebx: 0x6D736F43, ecx: 0x43534F6F, edx: 0x6F6D736F }; // "CosmoOSCosmo"
+        } else if (leaf == 0x40000001) {
+            r.eax = 0x31237648; // "Hv#1"
+        } else if (leaf == 0x40000003) {
+            // AccessPartitionReferenceCounter, AccessHypercallMsrs, AccessVpIndex, AccessPartitionReferenceTsc,
+            // AccessFrequencyMsrs; EDX: the frequency MSRs are there.
+            r.eax = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11);
+            r.edx = 1 << 8;
+            if (!p.lapic.isNull()) {
+                // With a local APIC (vlapic.cee): AccessSynicRegs, AccessSyntheticTimerRegs, and the timers' direct
+                // mode (EDX bit 19), each raising an APIC vector. Windows' clock interrupt is then one of these, not
+                // the emulated HPET's comparator (an exit to the owner at each arming).
+                r.eax |= (1 << 2) | (1 << 3);
+                r.edx |= 1 << 19;
+            }
+        } else if (leaf == 0x40000004) {
+            // Recommendations: relaxed timing (no watchdog timeouts: a nested guest's vCPU can be slow); spin locks
+            // never notify.
+            r.eax = 1 << 5;
+            r.ebx = 0xFFFFFFFF;
         }
     } else if (leaf == 6 || leaf == 0xB) {
-        // thermal/power, extended topology: none
+        // Thermal/power: only ARAT (EAX bit 2), the APIC timer always running, for a vCPU with a local APIC -- the
+        // vlapic's timer runs from the host's clock and never stops in a C-state. Windows' HAL takes no APIC timer
+        // without it as its clock, and with no other timer that interrupts stops with HAL_INITIALIZATION_FAILED
+        // (roadmap 2.0 VM5). Extended topology: none.
+        if (leaf == 6 && !p.lapic.isNull()) {
+            r.eax = 1 << 2;
+        }
     } else if (leaf == 0x8000000A) {
         // SVM features: the guest is not a hypervisor
     } else if (leaf == 0xD) {
@@ -97,7 +143,6 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
         if (leaf == 1) {
             r.ecx = clear(r.ecx, (1 << 3) | (1 << 5) | (1 << 6)); // MONITOR, VMX, SMX
             r.ecx |= 1u32 << 31; // hypervisor present
-            r.edx = clear(r.edx, (1 << 7) | (1 << 14)); // MCE, MCA: no machine-check MSRs (MCG_CAP would #GP)
             r.ebx = (r.ebx & 0x00FFFFFF) | (p.index << 24); // initial APIC ID
             // OSXSAVE reflects the guest's own CR4, and XSAVE is offered only when the host keeps extended state.
             r.ecx = clear(r.ecx, 1 << 27);
@@ -131,6 +176,12 @@ unsafe fn emulateCpuid(v: *mut vcpu) {
             r.edx = clear(r.edx, (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1u32 << 31));
         } else if (leaf == 0x80000001) {
             r.ecx = clear(r.ecx, 1 << 2); // SVM
+        } else if (leaf == 0x80000007 && hypervConstantTsc()) {
+            // Invariant TSC (EDX bit 8): a guest reads the host's TSC, and under Hyper-V that runs at the rate Hyper-V
+            // states, synchronized across its processors, though Hyper-V hides the bit from a VM it may migrate to
+            // another rate (and offers this Windows 11 host's VMs no AccessTscInvariantControls to show it). Without
+            // it Windows' clock reads the emulated HPET instead, an exit a read (roadmap 2.0 VM5).
+            r.edx |= 1 << 8;
         } else if (leaf == 0x80000008) {
             // AMD's names for the same controls: IBPB, IBRS, STIBP, their always-on forms, SSBD, VIRT_SSBD.
             r.ebx = clear(r.ebx, (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 24) |

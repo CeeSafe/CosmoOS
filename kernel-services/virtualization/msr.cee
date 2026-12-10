@@ -3,7 +3,7 @@
 // new lines in the run loop, and where the local APIC's MSRs go.
 //
 // RDMSR and WRMSR exit. A vCPU with a local APIC (vlapic.cee) has it answer APIC_BASE, TSC_DEADLINE and the x2APIC
-// MSRs. Otherwise: EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
+// MSRs, and Hyper-V's synthetic MSRs are the partition's (hypervMsr, with cpuid.cee's 0x40000003). Otherwise: EFER is the guest's own (the backend keeps it apart from what the hardware runs); the TSC is the
 // host's and not writable; APIC_BASE says an enabled local APIC at the default address, the bootstrap processor for
 // vCPU 0; MISC_ENABLE and the microcode revision read as 0. The MTRRs (roadmap 2.0 VM5) are the vCPU's own: MTRRcap
 // says 8 variable ranges, fixed ranges and write-combining, and MTRRdefType, the fixed ranges and the variable pairs
@@ -16,6 +16,7 @@
 extern "C" {
     struct vm {
         id: u32;
+        hyperv: [u64; 3];
     }
     struct arch_hv_vcpu {}
     struct vcpu {
@@ -33,8 +34,16 @@ extern "C" {
     fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn arch_hv_vcpu_advance_rip(v: *mut arch_hv_vcpu, bytes: u32);
     fn arch_hv_host_tsc() -> u64;
+    fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
+    fn arch_clock_hz() -> u64;
+    fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
     fn vlapic_msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32;
+    fn vlapic_cr8(v: *mut vcpu, write: bool, value: *mut u64);
 }
+
+/// A MOV to or from CR8, which the VMX backend reports as this pseudo-MSR (crwrite.cee): bits 7:4 the instruction's length,
+/// 3:0 its general register. No real MSR is in 0xC8C80000-0xC8C8FFFF.
+const CR8_ACCESS: u32 = 0xC8C80000;
 
 // arch/hv.h's register numbers.
 const HV_GPR_RAX: u32 = 0;
@@ -56,12 +65,119 @@ const MSR_MTRR_FIX4K_C0000: u32 = 0x268; // to 0x26F
 const MTRRCAP: u64 = 0x508;
 const MSR_PLATFORM_ID: u32 = 0x17; // Intel's microcode matching reads it (OVMF's CpuMpPei)
 const MSR_FEATURE_CONTROL: u32 = 0x3A;
+/// Machine check (SDM 15.3): MCG_CAP, MCG_STATUS, and the banks' CTL, STATUS, ADDR and MISC from 0x400.
+const MSR_MCG_CAP: u32 = 0x179;
+const MSR_MCG_STATUS: u32 = 0x17A;
+const MSR_MC0_CTL: u32 = 0x400;
+/// MCG_CAP: 10 banks (as QEMU), no MCG_CTL, no extended or corrected-error features.
+const MCA_BANKS: u32 = 10;
+/// Hyper-V's synthetic MSRs (TLFS), partition-wide, kept in struct vm's `hyperv`: [0] the guest OS id, [1] the
+/// hypercall page's, [2] the reference TSC page's.
+const HV_MSR_GUEST_OS_ID: u32 = 0x40000000;
+const HV_MSR_HYPERCALL: u32 = 0x40000001;
+const HV_MSR_VP_INDEX: u32 = 0x40000002;
+const HV_MSR_TIME_REF_COUNT: u32 = 0x40000020;
+const HV_MSR_REFERENCE_TSC: u32 = 0x40000021;
+const HV_MSR_TSC_FREQUENCY: u32 = 0x40000022;
+const HV_MSR_APIC_FREQUENCY: u32 = 0x40000023;
+/// The local APIC's timer (vlapic.cee) counts nanoseconds.
+const APIC_HZ: u64 = 1000000000;
 const VECTOR_GP: u8 = 13;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const ENODEV: i32 = 19;
 /// How many #GPs a vCPU logs.
 const GP_LOGGED: u32 = 8;
+
+/// The high 64 bits of a × b.
+fn mulHigh(a: u64, b: u64) -> u64 {
+    let al = a & 0xFFFFFFFF;
+    let ah = a >> 32;
+    let bl = b & 0xFFFFFFFF;
+    let bh = b >> 32;
+    let mid = (al * bl >> 32) + (ah * bl & 0xFFFFFFFF) + (al * bh & 0xFFFFFFFF);
+    return ah * bh + (ah * bl >> 32) + (al * bh >> 32) + (mid >> 32);
+}
+
+/// The reference TSC page's scale: 2^64 × 10^7 / the TSC's frequency, so that (TSC × scale) >> 64 counts 100 ns.
+/// Safety: none.
+unsafe fn tscScale() -> u64 {
+    let hz = arch_clock_hz();
+    if (hz <= 10000000) {
+        return 0;
+    }
+    let high = (10000000u64 << 32) / hz;
+    let rest = (10000000u64 << 32) % hz;
+    return (high << 32) | ((rest << 32) / hz);
+}
+
+/// The partition's reference time, 100 ns units of the TSC (the TSC page's formula); vlapic.cee's synthetic timers'.
+/// Safety: none.
+@export("hv_reference_time")
+unsafe fn referenceTime() -> u64 => mulHigh(arch_hv_host_tsc(), tscScale());
+
+/// Hyper-V's partition MSRs (TLFS 3.13, 12.4, 12.7): the guest OS id; the hypercall page, filled with VMCALL (VMMCALL
+/// on AMD) and RET, so every hypercall exits to the owner; the reference counter, the TSC in 100 ns; its TSC page, the
+/// counter's scale and offset in guest memory (sequence 1, never changed: the TSC's rate is constant); the TSC's and
+/// the APIC timer's frequencies; and the vCPU's own VP index, its index (Windows reads it whatever CPUID grants).
+/// -ENODEV for any other MSR, -EINVAL for one refused (#GP).
+/// Safety: `p` is the running vCPU's.
+unsafe fn hypervMsr(p: borrow mut vcpu, index: u32, write: bool, value: borrow mut u64) -> i32 {
+    let vm = p.vm;
+    let state = borrow mut Ptr.toBorrowMut(vm).hyperv;
+    if (index == HV_MSR_GUEST_OS_ID) {
+        if (!write) {
+            value = state[0];
+        } else {
+            state[0] = value;
+            if (value == 0) {
+                state[1] = state[1] & ~1u64; // no hypercalls without a guest OS id
+            }
+        }
+    } else if (index == HV_MSR_HYPERCALL) {
+        if (!write) {
+            value = state[1];
+            return 0;
+        }
+        var page = value & ~0xFFFu64;
+        var enable = (value & 1) != 0 && state[0] != 0;
+        if (enable) {
+            var vendor = [0u32; 4];
+            arch_hv_host_cpuid(0, 0, borrow mut vendor[0] as *mut u32, borrow mut vendor[1] as *mut u32,
+                borrow mut vendor[2] as *mut u32, borrow mut vendor[3] as *mut u32);
+            // VMCALL; RET on Intel ("Genu"), VMMCALL; RET on AMD.
+            let code: u32 = if (vendor[1] == 0x756E6547) 0xC3C1010F else 0xC3D9010F;
+            if (vm_mem_write(vm, page, borrow code as *u32 as *void, 4) != 0) {
+                return -EINVAL;
+            }
+        }
+        state[1] = page | (if (enable) 1u64 else 0u64);
+    } else if (index == HV_MSR_REFERENCE_TSC) {
+        if (!write) {
+            value = state[2];
+            return 0;
+        }
+        if ((value & 1) != 0) {
+            // TscSequence 1, reserved, TscScale, TscOffset 0.
+            let tsc = [1u64, tscScale(), 0u64];
+            if (vm_mem_write(vm, value & ~0xFFFu64, borrow tsc as *[u64; 3] as *void, 24) != 0) {
+                return -EINVAL;
+            }
+        }
+        state[2] = value & (~0xFFFu64 | 1);
+    } else if (index == HV_MSR_TIME_REF_COUNT || index == HV_MSR_TSC_FREQUENCY || index == HV_MSR_APIC_FREQUENCY ||
+        index == HV_MSR_VP_INDEX) {
+        if (write) {
+            return -EINVAL;
+        }
+        value = if (index == HV_MSR_TIME_REF_COUNT) referenceTime()
+            else if (index == HV_MSR_TSC_FREQUENCY) arch_clock_hz()
+            else if (index == HV_MSR_VP_INDEX) p.index as u64 else APIC_HZ;
+    } else {
+        return -ENODEV;
+    }
+    return 0;
+}
 
 /// #GP for an MSR the vCPU does not have; the first few logged, with the MSR's number.
 /// Safety: `p` is the running vCPU's.
@@ -131,14 +247,29 @@ fn mtrrValid(slot: usize, value: u64) -> bool {
 unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
     let p = Ptr.toBorrowMut(v);
     let arch = p.arch;
+    if ((index & 0xFFFF0000) == CR8_ACCESS) {
+        // CR8 is the guest's own TPR (vlapic.cee), never the host's: unshadowed, a guest's IRQL would mask the host
+        // CPU's interrupts (roadmap 2.0 VM5: Windows' kernel raising IRQL silenced its host CPU's tick for good).
+        let gpr = index & 15;
+        var cr: u64 = if (write) arch_hv_vcpu_read_gpr(arch, gpr) else 0;
+        vlapic_cr8(v, write, borrow mut cr as *mut u64);
+        if (!write) {
+            arch_hv_vcpu_write_gpr(arch, gpr, cr);
+        }
+        arch_hv_vcpu_advance_rip(arch, (index >> 4) & 15);
+        return 0;
+    }
     var value: u64 = 0;
     if (write) {
         value = (arch_hv_vcpu_read_gpr(arch, HV_GPR_RDX) << 32) | (arch_hv_vcpu_read_gpr(arch, HV_GPR_RAX) & 0xFFFFFFFF);
     }
     var rc: i32 = 0;
     let apic = vlapic_msr(v, index, write, borrow mut value as *mut u64); // APIC_BASE, TSC_DEADLINE, x2APIC
+    let hyperv = if (apic == -ENODEV) hypervMsr(p, index, write, mut value) else -ENODEV;
     if (apic != -ENODEV) {
         rc = apic;
+    } else if (hyperv != -ENODEV) {
+        rc = hyperv;
     } else if (index == MSR_EFER) {
         if (write) {
             rc = arch_hv_vcpu_set_guest_efer(arch, value);
@@ -168,6 +299,21 @@ unsafe fn emulateMsr(v: *mut vcpu, index: u32, write: bool) -> i32 {
         } else if (mtrrValid(slot, value)) {
             p.mtrr[slot] = value;
         } else {
+            rc = -EINVAL;
+        }
+    } else if (index == MSR_MCG_CAP) {
+        if (write) {
+            rc = -EINVAL;
+        } else {
+            value = MCA_BANKS as u64;
+        }
+    } else if (index == MSR_MCG_STATUS || (index >= MSR_MC0_CTL && index < MSR_MC0_CTL + 4 * MCA_BANKS)) {
+        // A machine that never has a machine check: every bank enabled (CTL all ones) and empty. CTL takes any write;
+        // the rest take 0 only, as the hardware's status registers do (SDM 15.3.2.2).
+        let ctl = index >= MSR_MC0_CTL && (index - MSR_MC0_CTL) % 4 == 0;
+        if (!write) {
+            value = if (ctl) 0xFFFFFFFFFFFFFFFF else 0;
+        } else if (!ctl && value != 0) {
             rc = -EINVAL;
         }
     } else if (index == MSR_MISC_ENABLE || index == MSR_UCODE_REV || index == MSR_PLATFORM_ID ||

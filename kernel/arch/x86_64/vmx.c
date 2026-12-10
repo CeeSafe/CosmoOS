@@ -347,8 +347,8 @@ static int vmx_be_probe(struct hv_caps *out)
      * backend is not used, as SVM refuses a CPU without nested paging. */
     uint32_t pin_want = PIN_EXT_INTR_EXITING | PIN_NMI_EXITING;
     uint32_t cpu_want = CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_USE_MSR_BITMAPS | CPU_SECONDARY_CTLS |
-                        CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING;
-    /* No INVLPG exiting: under EPT a guest's INVLPG is its own, as on SVM. */
+                        CPU_MWAIT_EXITING | CPU_MONITOR_EXITING | CPU_RDPMC_EXITING | CPU_MOV_DR_EXITING | (3u << 19);
+    /* 19, 20: CR8 load and store exit (unshadowed, CR8 is the host's TPR). No INVLPG exiting: EPT's guest owns it. */
     /* No EXIT_CTL_ACK_INTR: an external interrupt that ends the guest's run
      * stays pending in the LAPIC and is taken by the host's own handler when
      * the run loop re-enables interrupts, as on SVM. Acknowledged on exit, its
@@ -1056,18 +1056,19 @@ static void mov_dr(struct arch_hv_vcpu *v)
     skip_instruction(v, v->exit_instr_len);
 }
 
-/* MOV to or from a control register, CLTS and LMSW (exit 28): crwrite.cee. */
-int hv_x86_cr_access(uint64_t qual, uint64_t *reg, uint64_t *cr0, uint64_t *cr3, uint64_t *cr4, uint64_t *efer);
-static void cr_access(struct arch_hv_vcpu *v)
+/* MOV to or from a control register, CLTS and LMSW (exit 28): crwrite.cee, which makes CR8 an MSR exit (its TPR). */
+int hv_x86_cr_access(uint64_t, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, bool *);
+static enum hv_exit_kind cr_access(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
-    struct vmx_state *s = &v->st;
-    if (hv_x86_cr_access(v->exit_qual, gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u)), &s->cr0, &s->cr3,
-                         &s->cr4, &s->efer))
+    int rc = hv_x86_cr_access(v->exit_qual | (uint64_t)v->exit_instr_len << 32,
+                              gpr_by_number(v, (unsigned)((v->exit_qual >> 8) & 15u)), &v->st.cr0, &v->st.cr3, &v->st.cr4,
+                              &v->st.efer, &out->msr.index, &out->msr.write);
+    if (rc < 0)
         vmx_be_vcpu_inject_exception(v, 13, true, 0);
-    else
+    else if (rc == 0)
         skip_instruction(v, v->exit_instr_len);
+    return rc > 0 ? HV_EXIT_MSR : HV_EXIT_INTR;
 }
-
 
 static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
 {
@@ -1102,8 +1103,7 @@ static int decode_exit(struct arch_hv_vcpu *v, struct hv_exit *out)
         out->kind = HV_EXIT_INTR;
         return 0;
     case VMX_EXIT_CR_ACCESS:
-        cr_access(v);
-        out->kind = HV_EXIT_INTR;
+        out->kind = cr_access(v, out);
         return 0;
     case VMX_EXIT_DR_ACCESS:
         mov_dr(v);

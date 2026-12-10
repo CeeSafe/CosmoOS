@@ -72,6 +72,9 @@ extern "C" {
     fn clock_now_ns() -> u64;
     fn arch_clock_hz() -> u64;
     fn arch_hv_host_tsc() -> u64;
+    fn hv_reference_time() -> u64;
+    fn vm_mem_read(vm: *mut vm, gpa: u64, buf: *mut void, len: usize) -> i32;
+    fn vm_mem_write(vm: *mut vm, gpa: u64, buf: *void, len: usize) -> i32;
     fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
     fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
     fn wait_floor_until_killable_timeout(
@@ -111,6 +114,32 @@ const ESR_SEND_ILLEGAL: u32 = 1 << 5;
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
 const MSR_X2APIC_FIRST: u32 = 0x800;
 const MSR_X2APIC_LAST: u32 = 0x8FF;
+/// Hyper-V's SynIC (TLFS 11): SCONTROL, SVERSION, SIEFP, SIMP, EOM at 0x40000080-84, SINT0-15 at 0x40000090-9F;
+/// its synthetic timers' config and count, 0x400000B0-B7. The SynIC's registers are kept and read back (nothing posts
+/// messages); the timers run in direct mode only, each raising its own APIC vector.
+const HV_SYNIC_FIRST: u32 = 0x40000080;
+const HV_SYNIC_LAST: u32 = 0x4000009F;
+const HV_SVERSION: u32 = 0x40000081;
+const HV_EOM: u32 = 0x40000084;
+const HV_SINT0: u32 = 0x40000090;
+const HV_SIMP: u32 = 0x40000083;
+/// A SINT register: masked; its vector in bits 7:0.
+const SINT_MASKED: u64 = 1 << 16;
+/// HvMessageTimerExpired, and its payload's size (TLFS 11.10.4): the timer's index, its expiration and delivery times.
+const HV_MESSAGE_TIMER_EXPIRED: u64 = 0x80000010;
+const HV_TIMER_PAYLOAD: u64 = 24;
+/// The guest's SynIC writes logged per vCPU.
+const HV_LOGGED: u32 = 24;
+const HV_STIMER_FIRST: u32 = 0x400000B0;
+const HV_STIMER_LAST: u32 = 0x400000B7;
+const STIMERS: usize = 4;
+/// A synthetic timer's config: enabled, periodic, auto-enabled by a count write, direct mode; the vector in 11:4.
+const ST_ENABLE: u64 = 1;
+const ST_PERIODIC: u64 = 2;
+const ST_AUTO_ENABLE: u64 = 8;
+const ST_DIRECT: u64 = 1 << 12;
+/// A one-shot's wait is at most this many 100 ns (about 3 years), so that ×100 stays in a u64.
+const ST_LONGEST: u64 = 1u64 << 50;
 /// A halted vCPU looks again this often for a stop, which does not wake its queue.
 const HALT_SLICE_NS: u64 = 10000000;
 
@@ -141,6 +170,17 @@ struct Lapic {
     irr: [u32; 8];
     isr: [u32; 8];
     tmr: [u32; 8];
+    /// The SynIC's MSRs by number - 0x40000080, and the synthetic timers' config, count (100 ns), due time and
+    /// whether armed; the APIC's host timer serves both (reschedule).
+    synic: [u64; 32];
+    stConfig: [u64; STIMERS];
+    stCount: [u64; STIMERS];
+    stDueNs: [u64; STIMERS];
+    stArmed: [bool; STIMERS];
+    /// Message-mode timers that expired and wait for their message (post), as bits; each one's expiration time.
+    stPending: u32;
+    stExpiry: [u64; STIMERS];
+    hvLogged: u32;
 }
 
 /// Who an IPI goes to, decided under the sender's lock and delivered after it.
@@ -267,19 +307,98 @@ unsafe fn restart(v: *mut vcpu, ns: u64) {
     timer_start(timerOf(v), ns);
 }
 
-/// Arm the host timer `ns` from now (the lock held).
+/// The host timer set for the earliest of the APIC timer's and the synthetic timers' due times, or stopped when none is
+/// armed (the lock held).
+/// Safety: `v` is a live vCPU with an APIC, its lock held.
+unsafe fn reschedule(v: *mut vcpu, l: borrow Lapic, now: u64) {
+    var due: u64 = 0xFFFFFFFFFFFFFFFF;
+    if (l.armed) {
+        due = l.dueNs;
+    }
+    for (i in 0..STIMERS) {
+        if (l.stArmed[i] && l.stDueNs[i] < due) {
+            due = l.stDueNs[i];
+        }
+    }
+    if (due == 0xFFFFFFFFFFFFFFFF) {
+        let _ = timer_cancel(timerOf(v));
+    } else {
+        restart(v, if (due > now) due - now else 1);
+    }
+}
+
+/// Arm the APIC timer `ns` from now (the lock held).
 /// Safety: `v` is a live vCPU with an APIC, its lock held.
 unsafe fn arm(v: *mut vcpu, l: borrow mut Lapic, now: u64, ns: u64) {
     l.armed = true;
     l.dueNs = now + ns;
-    restart(v, ns);
+    reschedule(v, l, now);
 }
 
-/// Disarm (the lock held). A callback already running finds `armed` false and does nothing.
+/// Disarm the APIC timer (the lock held). A callback already running finds `armed` false and does nothing for it.
 /// Safety: as arm.
 unsafe fn disarm(v: *mut vcpu, l: borrow mut Lapic) {
     l.armed = false;
-    let _ = timer_cancel(timerOf(v));
+    reschedule(v, l, clock_now_ns());
+}
+
+/// Synthetic timer `i` started from its config and count, or stopped (TLFS 11.10): in direct mode it raises its own
+/// vector, otherwise its SINT gets a timer message (post), and SINT 0 without direct mode is no timer; a one-shot's
+/// count is the reference time it is due at, a periodic one's its period, both in 100 ns. The lock held.
+/// Safety: as arm.
+unsafe fn stimerSet(v: *mut vcpu, l: borrow mut Lapic, i: usize, now: u64) {
+    let config = l.stConfig[i];
+    let count = l.stCount[i];
+    let sint = (config >> 16) & 0xF;
+    l.stArmed[i] = (config & ST_ENABLE) != 0 && ((config & ST_DIRECT) != 0 || sint != 0) && count != 0;
+    if (l.stArmed[i]) {
+        var wait = count;
+        if ((config & ST_PERIODIC) == 0) {
+            let ref = hv_reference_time();
+            wait = if (count > ref) count - ref else 0;
+        }
+        l.stDueNs[i] = now + (if (wait > ST_LONGEST) ST_LONGEST else wait) * 100;
+    }
+    reschedule(v, l, now);
+}
+
+/// The SynIC's and the synthetic timers' MSRs: 0, or -EINVAL (#GP) for a read-only one written or the write-only EOM
+/// read. The lock held.
+/// Safety: as arm.
+unsafe fn hypervMsr(v: *mut vcpu, l: borrow mut Lapic, index: u32, write: bool, value: *mut u64, now: u64) -> i32 {
+    let w = if (write) value.read() else 0;
+    if (index >= HV_STIMER_FIRST) {
+        let i = ((index - HV_STIMER_FIRST) / 2) as usize;
+        let isCount = (index & 1) != 0;
+        if (!write) {
+            value.write(if (isCount) l.stCount[i] else l.stConfig[i]);
+            return 0;
+        }
+        if (isCount) {
+            l.stCount[i] = w;
+            if (w == 0) {
+                l.stConfig[i] = l.stConfig[i] & ~ST_ENABLE;
+            } else if ((l.stConfig[i] & ST_AUTO_ENABLE) != 0) {
+                l.stConfig[i] = l.stConfig[i] | ST_ENABLE;
+            }
+        } else {
+            l.stConfig[i] = w;
+        }
+        stimerSet(v, l, i, now);
+        return 0;
+    }
+    let at = (index - HV_SYNIC_FIRST) as usize;
+    if (!write) {
+        if (index == HV_EOM) {
+            return -22;
+        }
+        value.write(if (index == HV_SVERSION) 1u64 else l.synic[at]);
+    } else if (index == HV_SVERSION) {
+        return -22;
+    } else if (index != HV_EOM) {
+        l.synic[at] = w;
+    }
+    return 0;
 }
 
 /// The timer's expiry, in interrupt context: its vector requested unless masked, a periodic timer re-armed.
@@ -290,35 +409,117 @@ unsafe fn expire(t: *mut timer, arg: *mut void) {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     var fired = false;
-    if (l.armed) {
-        let now = clock_now_ns();
-        if (now < l.dueNs) {
-            restart(v, l.dueNs - now); // early: the rest of the wait
+    let now = clock_now_ns();
+    if (l.armed && now >= l.dueNs) {
+        let entry = l.lvt[LVT_TIMER];
+        if ((entry & LVT_MASKED) == 0) {
+            setBit(mut l.irr, entry & 0xFF);
+            clearBit(mut l.tmr, entry & 0xFF);
+            fired = true;
+        }
+        let mode = timerMode(l);
+        if (mode == TIMER_PERIODIC && l.initial != 0) {
+            let period = l.initial as u64 * divisor(l.divide);
+            l.startNs = l.dueNs;
+            l.dueNs += period;
         } else {
-            let entry = l.lvt[LVT_TIMER];
-            if ((entry & LVT_MASKED) == 0) {
-                setBit(mut l.irr, entry & 0xFF);
-                clearBit(mut l.tmr, entry & 0xFF);
-                fired = true;
-            }
-            let mode = timerMode(l);
-            if (mode == TIMER_PERIODIC && l.initial != 0) {
-                let period = l.initial as u64 * divisor(l.divide);
-                l.startNs = l.dueNs;
-                l.dueNs += period;
-                restart(v, if (l.dueNs > now) l.dueNs - now else 1);
-            } else {
-                l.armed = false;
-                if (mode == TIMER_TSC_DEADLINE) {
-                    l.tscDeadline = 0;
-                }
+            l.armed = false;
+            if (mode == TIMER_TSC_DEADLINE) {
+                l.tscDeadline = 0;
             }
         }
     }
+    for (i in 0..STIMERS) {
+        if (l.stArmed[i] && now >= l.stDueNs[i]) {
+            if ((l.stConfig[i] & ST_DIRECT) != 0) {
+                let vector = truncate<u32>((l.stConfig[i] >> 4) & 0xFF);
+                if (vector >= 16) {
+                    setBit(mut l.irr, vector);
+                    clearBit(mut l.tmr, vector);
+                }
+            } else {
+                // Its message is written before the next entry, in thread context (post).
+                l.stPending |= 1u32 << truncate<u32>(i);
+                l.stExpiry[i] = if ((l.stConfig[i] & ST_PERIODIC) == 0) l.stCount[i] else hv_reference_time();
+            }
+            fired = true;
+            if ((l.stConfig[i] & ST_PERIODIC) != 0) {
+                let period = (if (l.stCount[i] > ST_LONGEST) ST_LONGEST else l.stCount[i]) * 100;
+                l.stDueNs[i] = if (l.stDueNs[i] + period > now) l.stDueNs[i] + period else now + period;
+            } else {
+                l.stArmed[i] = false;
+                l.stConfig[i] = l.stConfig[i] & ~ST_ENABLE;
+            }
+        }
+    }
+    reschedule(v, l, now);
     spin_unlock_irqrestore(lockOf(v), s);
     if (fired) {
         kick(v);
     }
+}
+
+/// The message-mode synthetic timers' messages, each written to its SINT's slot of the SIMP page and its vector
+/// requested (TLFS 11.10.4); a slot still holding a message gets MessagePending set and the timer waits for the next
+/// entry (the guest writes EOM once it has emptied the slot). Dropped while the SIMP page or the SINT is off.
+/// Safety: `v` is a live vCPU, its run lock held (thread context: guest memory is read and written); its lock not held.
+@export("vlapic_post")
+unsafe fn post(v: *mut vcpu) {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        return;
+    }
+    let vm = Ptr.toBorrow(v).vm;
+    var s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    let pending = l.stPending;
+    l.stPending = 0;
+    let simp = l.synic[(HV_SIMP - HV_SYNIC_FIRST) as usize];
+    var sints = [0u64; STIMERS];
+    var expiry = [0u64; STIMERS];
+    for (i in 0..STIMERS) {
+        let sint = ((l.stConfig[i] >> 16) & 0xF) as usize;
+        sints[i] = (sint as u64) << 32 | l.synic[(HV_SINT0 - HV_SYNIC_FIRST) as usize + sint];
+        expiry[i] = l.stExpiry[i];
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    if (pending == 0) {
+        return;
+    }
+    var retry: u32 = 0;
+    var raise = [0u32; STIMERS];
+    for (i in 0..STIMERS) {
+        if ((pending & (1u32 << truncate<u32>(i))) == 0 || (simp & 1) == 0 || (sints[i] & SINT_MASKED) != 0) {
+            continue;
+        }
+        let slot = (simp & ~0xFFFu64) + (sints[i] >> 32) * 256;
+        var head: u64 = 0;
+        if (vm_mem_read(vm, slot, borrow mut head as *mut u64 as *mut void, 8) != 0) {
+            continue;
+        }
+        if ((head & 0xFFFFFFFF) != 0) {
+            head = head | (1u64 << 40); // MessageFlags.MessagePending
+            let _ = vm_mem_write(vm, slot, borrow head as *u64 as *void, 8);
+            retry |= 1u32 << truncate<u32>(i);
+            continue;
+        }
+        // The payload first, the header (its type, which makes the slot full) last.
+        let body = [0u64, i as u64, expiry[i], hv_reference_time()];
+        let header = HV_MESSAGE_TIMER_EXPIRED | (HV_TIMER_PAYLOAD << 32);
+        if (vm_mem_write(vm, slot + 8, borrow body as *[u64; 4] as *void, 32) == 0 &&
+            vm_mem_write(vm, slot, borrow header as *u64 as *void, 8) == 0) {
+            raise[i] = truncate<u32>(sints[i] & 0xFF);
+        }
+    }
+    s = spin_lock_irqsave(lockOf(v));
+    let after = Ptr.toBorrowMut(apic(v));
+    after.stPending |= retry;
+    for (i in 0..STIMERS) {
+        if (raise[i] >= 16) {
+            setBit(mut after.irr, raise[i]);
+            clearBit(mut after.tmr, raise[i]);
+        }
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
 }
 
 // --- interrupts in ---
@@ -581,7 +782,9 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
         return -ENODEV;
     }
     let isApic = index == 0x1B || index == MSR_TSC_DEADLINE || (index >= MSR_X2APIC_FIRST && index <= MSR_X2APIC_LAST);
-    if (!isApic) {
+    let isHyperv = (index >= HV_SYNIC_FIRST && index <= HV_SYNIC_LAST && (index <= HV_EOM || index >= HV_SINT0)) ||
+        (index >= HV_STIMER_FIRST && index <= HV_STIMER_LAST);
+    if (!isApic && !isHyperv) {
         return -ENODEV;
     }
     let now = clock_now_ns();
@@ -590,7 +793,14 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     let w = if (write) value.read() else 0;
-    if (index == 0x1B) {
+    var logged = false;
+    if (isHyperv) {
+        rc = hypervMsr(v, l, index, write, value, now);
+        logged = write && index != HV_EOM && (index & 0xFFFFFFF1) != 0x400000B1 && l.hvLogged < HV_LOGGED;
+        if (logged) {
+            l.hvLogged += 1;
+        }
+    } else if (index == 0x1B) {
         if (!write) {
             value.write(l.base);
         } else {
@@ -643,6 +853,17 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
     }
     spin_unlock_irqrestore(lockOf(v), s);
     sendIpi(v, ipi);
+    if (logged) {
+        var buffer: [u8; 96] = [0; 96];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("hv: vcpu");
+        line.decimal(Ptr.toBorrow(v).index as u64);
+        line.text(": synic msr 0x");
+        line.hex(index as u64, 1);
+        line.text(" = 0x");
+        line.hex(value.read(), 1);
+        KernelLog.send(LogLevel.Debug, line);
+    }
     return rc;
 }
 
@@ -658,6 +879,28 @@ unsafe fn wakes(arg: *mut void) -> bool {
     }
     let stop = borrow mut Ptr.toBorrowMut(v).kick.stop as *mut u32;
     return Ptr.toBorrow(stop as *AtomicU32).load() != 0;
+}
+
+/// CR8, the guest's TPR bits 7:4 (SDM 10.8.6.1): a MOV to CR8 sets them (bits 3:0 cleared), a MOV from it reads
+/// them. A guest's IRQL on Windows is CR8, and its interrupts are offered by the PPR this makes. Without an APIC, reads
+/// give 0 and writes are dropped.
+/// Safety: `v` is the running vCPU, under its run lock; `value` points to a u64.
+@export("vlapic_cr8")
+unsafe fn cr8(v: *mut vcpu, write: bool, value: *mut u64) {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        if (!write) {
+            value.write(0);
+        }
+        return;
+    }
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    if (write) {
+        l.tpr = truncate<u32>((value.read() & 0xF) << 4);
+    } else {
+        value.write(((l.tpr >> 4) & 0xF) as u64);
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
 }
 
 /// HLT on a vCPU with an APIC: wait in the kernel until it has a vector to offer (true: run again), or until its owner
@@ -694,6 +937,9 @@ fn reset(l: borrow mut Lapic, index: u32) {
     while (i < LVT_COUNT) {
         l.lvt[i] = LVT_MASKED;
         i += 1;
+    }
+    for (n in 0..16usize) {
+        l.synic[(HV_SINT0 - HV_SYNIC_FIRST) as usize + n] = 1u64 << 16; // masked
     }
 }
 

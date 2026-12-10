@@ -1317,6 +1317,37 @@ the tool on an Intel host with Hyper-V before its PR, and the boot test
 keeps exercising SVM. A machine with neither extension still reports
 `none`.
 
+CR8 exits (roadmap 2.0 VM5). Without a TPR shadow, a guest's `MOV` to
+CR8 in non-root operation writes the processor's own TPR: Windows'
+kernel raising its IRQL to 15 early in boot left the host CPU taking
+NMIs only, its tick and every IPI masked for good, which looked like a
+hard lockup of whichever CPU ran the vCPU. CR8-load and CR8-store exiting
+are on: `crwrite.cee` turns the access into an MSR exit, the pseudo-MSR
+`0xC8C8_0000 | length << 4 | GPR`, and `msr.cee` reads or writes TPR
+bits 7:4 of the vCPU's local APIC (`vlapic_cr8`), so a guest's IRQL masks
+its own interrupts through the PPR. Every IRQL change is an exit until a
+TPR shadow is used. SVM's `V_INTR_MASKING` already kept a guest's CR8 off
+the host; its `V_TPR` is not yet the vlapic's TPR.
+
+Hyper-V's interface (roadmap 2.0 VM5). Windows' HAL takes no raw TSC
+as its performance counter and no local APIC timer as its clock while
+CPUID says a hypervisor is present; it wants Hyper-V's. `cpuid.cee`
+answers `Hv#1` at 0x40000001 (the vendor at 0x40000000 stays CosmoOS's,
+so a Linux guest starts none of its Hyper-V drivers) and grants the
+reference counter and TSC page, the hypercall, VP-index and frequency
+MSRs and relaxed timing, and with a local APIC the SynIC and synthetic
+timers. `msr.cee` keeps the partition's guest OS id, hypercall page
+(VMCALL; RET, so every hypercall exits to the owner) and reference TSC
+page (the TSC page's scale from the host's TSC frequency) in struct vm's
+`hyperv[]`. `vlapic.cee` keeps each vCPU's SynIC registers and four
+synthetic timers on the APIC's host timer: a direct-mode timer raises its
+own vector; a message-mode one writes HvMessageTimerExpired into its
+SINT's slot of the SIMP page before the vCPU's next entry (`vlapic_post`,
+from `vintr_take_lowest`, in thread context) and raises the SINT's
+vector. Windows 11's clock is synthetic timer 0 in message mode on SINT
+3. On a Hyper-V host that states its TSC's frequency, CPUID 0x80000007
+also says the TSC is invariant.
+
 ### 7. Not done
 
 - Nested virtualization on either vendor, APICv/AVIC, posted
