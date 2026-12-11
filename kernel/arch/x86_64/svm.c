@@ -630,7 +630,7 @@ static int svm_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 
 static void svm_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)
 {
-    uint64_t e = vector | SVM_EVTINJ_TYPE_EXCP | SVM_EVTINJ_VALID;
+    uint64_t e = vector | (vector == 2 ? SVM_EVTINJ_TYPE_NMI : SVM_EVTINJ_TYPE_EXCP) | SVM_EVTINJ_VALID;
     /* A real-mode guest's exceptions push no error code (APM 15.20: EV with
      * CR0.PE clear is not delivered as one), as on VMX. */
     if ((v->vmcb->save.cr0 & CR0_PE) == 0)

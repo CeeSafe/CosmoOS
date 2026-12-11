@@ -81,6 +81,7 @@ extern "C" {
     fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
     fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
     fn arch_hv_vcpu_set_state(v: *mut arch_hv_vcpu, regs: *cosmo_vcpu_regs) -> i32;
+    fn arch_hv_vcpu_inject_exception(v: *mut arch_hv_vcpu, vector: u8, hasError: bool, error: u32);
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
     fn timer_cancel(t: *mut timer) -> bool;
@@ -131,6 +132,7 @@ const ESR_SEND_ILLEGAL: u32 = 1 << 5;
 const MODE_FIXED: u32 = 0;
 const MODE_INIT: u32 = 5;
 const MODE_STARTUP: u32 = 6;
+const MODE_NMI: u32 = 4;
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
 const MSR_X2APIC_FIRST: u32 = 0x800;
 const MSR_X2APIC_LAST: u32 = 0x8FF;
@@ -208,6 +210,7 @@ struct Lapic {
     /// Wait-for-SIPI: an INIT not yet acted on, and a start-up IPI's vector (-1 none) for the run loop (startup).
     waitSipi: bool;
     initPending: bool;
+    nmi: bool; // an NMI to deliver at the next entry (startup)
     sipi: i32;
 }
 
@@ -662,8 +665,13 @@ fn icrIpi(l: borrow mut Lapic, low: u32, dest: u32) -> Ipi {
             mode: mode, vector: at, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0, send: true,
         };
     }
+    if (mode == MODE_NMI) {
+        return Ipi {
+            mode: mode, vector: 2, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0, send: true,
+        };
+    }
     if ((mode != MODE_FIXED && mode != 1) || vector < 16) {
-        l.esr |= ESR_SEND_ILLEGAL; // NMI, SMI: VM1's
+        l.esr |= ESR_SEND_ILLEGAL; // SMI and the reserved modes
         return Ipi { mode: 0, vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
     }
     return Ipi {
@@ -843,7 +851,7 @@ unsafe fn sendIpi(from: *mut vcpu, ipi: borrow Ipi) {
             spin_unlock_irqrestore(lockOf(c), s);
             if (hit && ipi.mode == MODE_FIXED) {
                 setIrr(c, ipi.vector, false);
-            } else if (hit && c != from) {
+            } else if (hit && (c != from || ipi.mode == MODE_NMI)) {
                 startupIpi(c, ipi);
             }
             kobject_put(c as *mut kobject);
@@ -1062,9 +1070,12 @@ unsafe fn halt(v: *mut vcpu) -> bool {
 unsafe fn startupIpi(v: *mut vcpu, ipi: borrow Ipi) {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
-    if (ipi.mode == MODE_INIT) {
+    if (ipi.mode == MODE_NMI) {
+        l.nmi = !l.waitSipi; // wait-for-SIPI ignores it, as hardware does
+    } else if (ipi.mode == MODE_INIT) {
         l.waitSipi = true;
         l.initPending = true;
+        l.nmi = false;
         l.sipi = -1;
     } else if (l.waitSipi && l.sipi < 0) {
         l.sipi = truncate<i32>(ipi.vector);
@@ -1073,11 +1084,11 @@ unsafe fn startupIpi(v: *mut vcpu, ipi: borrow Ipi) {
     kick(v);
 }
 
-/// Whether `v` is in wait-for-SIPI.
+/// Whether `v` is in wait-for-SIPI, or has an NMI to take: either takes it out of a halt.
 /// Safety: `v` is a live vCPU with an APIC.
 unsafe fn parked(v: *mut vcpu) -> bool {
     let s = spin_lock_irqsave(lockOf(v));
-    let r = Ptr.toBorrow(apic(v)).waitSipi;
+    let r = Ptr.toBorrow(apic(v)).waitSipi || Ptr.toBorrow(apic(v)).nmi;
     spin_unlock_irqrestore(lockOf(v), s);
     return r;
 }
@@ -1177,7 +1188,13 @@ unsafe fn startup(v: *mut vcpu) -> i32 {
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     if (!l.waitSipi) {
+        let nmi = l.nmi;
+        l.nmi = false;
         spin_unlock_irqrestore(lockOf(v), s);
+        if (nmi) {
+            // Vector 2 is the NMI: the backend injects it as one, once the guest does not block NMIs.
+            arch_hv_vcpu_inject_exception(Ptr.toBorrow(v).arch, 2, false, 0);
+        }
         return 0;
     }
     if (l.initPending) {

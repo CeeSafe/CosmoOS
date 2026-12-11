@@ -288,10 +288,12 @@
 /* Interruptibility state (VMCS_GUEST_INTERRUPTIBILITY) */
 #define VMX_INTR_SHADOW_STI       (1u << 0)
 #define VMX_INTR_SHADOW_MOVSS     (1u << 1)
+#define VMX_INTR_BLOCK_NMI        (1u << 3)
 
 /* VM-entry interruption information */
 #define VMX_ENTRY_INTR_VALID      (1u << 31)
 #define VMX_ENTRY_INTR_TYPE_EXT   (0u << 8)
+#define VMX_ENTRY_INTR_TYPE_NMI   (2u << 8)
 #define VMX_ENTRY_INTR_TYPE_HW    (3u << 8)   /* hardware exception */
 #define VMX_ENTRY_INTR_ERR_VALID  (1u << 11)
 
