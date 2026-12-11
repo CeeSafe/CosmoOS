@@ -847,12 +847,10 @@ static int vmx_be_vcpu_irq_delivered(struct arch_hv_vcpu *v)
 
 static void vmx_be_vcpu_inject_exception(struct arch_hv_vcpu *v, uint8_t vector, bool has_error, uint32_t error)
 {
-    /* A real-mode guest's exceptions push no error code, and an entry that
-     * delivers one with CR0.PE clear fails (SDM 26.2.1.3): an injected #GP
-     * there ended the run as an entry failure (C1, hv-guest-dr). */
+    /* Real mode: no error code; an entry delivering one fails (SDM 26.2.1.3; C1, hv-guest-dr). */
     if ((v->st.cr0 & CR0_PE) == 0)
         has_error = false;
-    v->pending_event = VMX_ENTRY_INTR_VALID | VMX_ENTRY_INTR_TYPE_HW | vector |
+    v->pending_event = VMX_ENTRY_INTR_VALID | (vector == 2 ? VMX_ENTRY_INTR_TYPE_NMI : VMX_ENTRY_INTR_TYPE_HW) | vector |
                        (has_error ? VMX_ENTRY_INTR_ERR_VALID : 0);
     v->pending_error = error;
 }
@@ -1017,7 +1015,9 @@ static void inject_pending(struct arch_hv_vcpu *v)
         uint32_t thr = v->vapic[0xFF0 / 4] & 15u, cls = (v->vapic[0x80 / 4] >> 4) & 15u;
         vmwrite(VMCS_TPR_THRESHOLD, thr < cls ? thr : cls);
     }
-    if (v->pending_event) {
+    /* An NMI waits while the guest blocks NMIs (SDM 26.3.1.5; no virtual-NMI control here). */
+    if (v->pending_event && ((v->pending_event & 0x700u) != VMX_ENTRY_INTR_TYPE_NMI ||
+        !(vmread(VMCS_GUEST_INTERRUPTIBILITY) & (VMX_INTR_SHADOW_STI | VMX_INTR_SHADOW_MOVSS | VMX_INTR_BLOCK_NMI)))) {
         vmwrite(VMCS_ENTRY_INTR_INFO, v->pending_event);
         if (v->pending_event & VMX_ENTRY_INTR_ERR_VALID)
             vmwrite(VMCS_ENTRY_EXCEPTION_ERR, v->pending_error);
@@ -1337,8 +1337,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     v->exit_gpa = vmread(VMCS_GUEST_PHYS_ADDR);
     v->exit_instr_info = (uint32_t)vmread(VMCS_EXIT_INSTR_INFO);   /* the decoder runs after the restore: */
     v->exit_vm_error = vmread(VMCS_INSTRUCTION_ERROR);            /* no VMREAD there (another VMCS may be current) */
-    /* An event whose delivery the exit cut short (SDM 27.2.4) was not
-     * delivered: the vector offered stays requested, anything else goes in again. */
+    /* A delivery the exit cut short (SDM 27.2.4): the offered vector stays requested, anything else goes in again. */
     uint32_t cut = (uint32_t)vmread(VMCS_IDT_VECTORING_INFO);
     if ((cut & VMX_ENTRY_INTR_VALID) && v->irq_taken && (cut & 0x7FFu) == (uint32_t)v->offered) {
         v->irq_taken = false;
@@ -1348,8 +1347,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         v->pending_len = v->exit_instr_len;
     }
     save_guest_state(v);
-    /* An external interrupt exits with the host's IDT not yet consulted:
-     * restoring the flags below runs the host handler. */
+    /* An external interrupt exits with the host's IDT not yet consulted: restoring the flags runs its handler. */
     arch_irq_restore(s);
     return decode_exit(v, out);
 }
