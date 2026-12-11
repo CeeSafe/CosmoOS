@@ -3,10 +3,14 @@
 //
 // A VM whose owner asked for it (SYS_vm_irqchip, before its first vCPU) gives each vCPU an APIC: the xAPIC page at
 // 0xFEE00000 and, once APIC_BASE.EXTD is set, the x2APIC MSRs; the timer in one-shot, periodic and TSC-deadline
-// modes; IRR, ISR and TMR with TPR and PPR; fixed IPIs. Interrupts (the owner's, MSIs, the timer's, IPIs) set IRR;
+// modes; IRR, ISR and TMR with TPR and PPR; fixed, INIT and start-up IPIs. Interrupts (the owner's, MSIs, the timer's, IPIs) set IRR;
 // vintr.cee's offer, acceptance and "anything pending" ask this file when the vCPU has an APIC, so the run loop offers
 // the highest vector above PPR and the guest's acceptance moves it to ISR. A vCPU with an APIC halts in the kernel
 // (vlapic_halt) until it has something to take.
+//
+// An application processor (every vCPU but 0) starts in wait-for-SIPI, as an INIT puts any vCPU back in it: its run loop
+// parks it (vlapic_startup) until a start-up IPI, which starts it in real mode at the vector's page (SDM 10.4.4; roadmap
+// 2.0 VM5, the guest's own CPUs started as on hardware).
 //
 // The state is a CeeSafe record the vCPU points to (`lapic`), under the vCPU's irq_lock (interrupt-safe: the timer's
 // callback runs in interrupt context). The host timer and the halt queue are C state in struct vcpu. A vCPU's lock is
@@ -35,6 +39,7 @@ extern "C" {
         expires_ns: u64;
     }
     struct waitqueue;
+    struct cosmo_vcpu_regs;
     struct hv_kick {
         stop: u32;
         in_guest: u32;
@@ -74,6 +79,8 @@ extern "C" {
     const IPI_RESCHEDULE: u32 = 0;
     fn kzalloc(size: usize) -> *mut void;
     fn arch_hv_vcpu_vapic(v: *mut arch_hv_vcpu) -> *mut u32;
+    fn arch_hv_vcpu_get_state(v: *mut arch_hv_vcpu, out: *mut cosmo_vcpu_regs);
+    fn arch_hv_vcpu_set_state(v: *mut arch_hv_vcpu, regs: *cosmo_vcpu_regs) -> i32;
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
     fn timer_cancel(t: *mut timer) -> bool;
@@ -120,6 +127,10 @@ const TIMER_PERIODIC: u32 = 1;
 const TIMER_TSC_DEADLINE: u32 = 2;
 /// ESR: send illegal vector (an IPI this APIC does not send).
 const ESR_SEND_ILLEGAL: u32 = 1 << 5;
+/// The ICR's delivery modes this APIC sends.
+const MODE_FIXED: u32 = 0;
+const MODE_INIT: u32 = 5;
+const MODE_STARTUP: u32 = 6;
 const MSR_TSC_DEADLINE: u32 = 0x6E0;
 const MSR_X2APIC_FIRST: u32 = 0x800;
 const MSR_X2APIC_LAST: u32 = 0x8FF;
@@ -194,10 +205,16 @@ struct Lapic {
     stPending: u32;
     stExpiry: [u64; STIMERS];
     hvLogged: u32;
+    /// Wait-for-SIPI: an INIT not yet acted on, and a start-up IPI's vector (-1 none) for the run loop (startup).
+    waitSipi: bool;
+    initPending: bool;
+    sipi: i32;
 }
 
 /// Who an IPI goes to, decided under the sender's lock and delivered after it.
 struct Ipi {
+    /// The delivery mode: MODE_FIXED, MODE_INIT or MODE_STARTUP.
+    mode: u32;
     vector: u32;
     shorthand: u32;
     dest: u32;
@@ -636,11 +653,23 @@ unsafe fn accept(v: *mut vcpu, vector: i32) {
 fn icrIpi(l: borrow mut Lapic, low: u32, dest: u32) -> Ipi {
     let mode = (low >> 8) & 7;
     let vector = low & 0xFF;
-    if ((mode != 0 && mode != 1) || vector < 16) {
-        l.esr |= ESR_SEND_ILLEGAL; // NMI, INIT, SIPI: VM1's
-        return Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    if (mode == MODE_INIT && (low & (1 << 15)) != 0 && (low & (1 << 14)) == 0) {
+        return Ipi { mode: 0, vector: 0, shorthand: 0, dest: 0, logical: false, send: false }; // INIT level de-assert
     }
-    return Ipi { vector: vector, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0, send: true };
+    if (mode == MODE_INIT || mode == MODE_STARTUP) {
+        let at = if (mode == MODE_STARTUP) vector else 0;
+        return Ipi {
+            mode: mode, vector: at, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0, send: true,
+        };
+    }
+    if ((mode != MODE_FIXED && mode != 1) || vector < 16) {
+        l.esr |= ESR_SEND_ILLEGAL; // NMI, SMI: VM1's
+        return Ipi { mode: 0, vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    }
+    return Ipi {
+        mode: MODE_FIXED, vector: vector, shorthand: (low >> 18) & 3, dest: dest, logical: (low & (1 << 11)) != 0,
+        send: true,
+    };
 }
 
 /// No register at that offset (readReg's answer).
@@ -748,7 +777,14 @@ unsafe fn writeReg(
     } else if (off == 0x3E0) {
         l.divide = value & 0xB;
     } else if (off == 0x3F0 && ext) {
-        ipi = Ipi { vector: value & 0xFF, shorthand: 1, dest: 0, logical: false, send: (value & 0xFF) >= 16 };
+        ipi = Ipi {
+            mode: MODE_FIXED,
+            vector: value & 0xFF,
+            shorthand: 1,
+            dest: 0,
+            logical: false,
+            send: (value & 0xFF) >= 16,
+        };
     } else {
         return false;
     }
@@ -805,8 +841,10 @@ unsafe fn sendIpi(from: *mut vcpu, ipi: borrow Ipi) {
             let l = Ptr.toBorrowMut(apic(c));
             let hit = targets(ipi, c == from, x2(l), l.id, if (x2(l)) x2Ldr(l.id) else l.ldr, l.dfr);
             spin_unlock_irqrestore(lockOf(c), s);
-            if (hit) {
+            if (hit && ipi.mode == MODE_FIXED) {
                 setIrr(c, ipi.vector, false);
+            } else if (hit && c != from) {
+                startupIpi(c, ipi);
             }
             kobject_put(c as *mut kobject);
         }
@@ -825,7 +863,7 @@ unsafe fn mmio(v: *mut vcpu, gpa: u64, write: bool, size: u32, value: *mut u64) 
     }
     let off = truncate<u32>(gpa & 0xFFF);
     let now = clock_now_ns();
-    var ipi = Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    var ipi = Ipi { mode: MODE_FIXED, vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
     if ((l.base & BASE_EN) == 0 || x2(l)) {
@@ -863,7 +901,7 @@ unsafe fn msr(v: *mut vcpu, index: u32, write: bool, value: *mut u64) -> i32 {
         return -ENODEV;
     }
     let now = clock_now_ns();
-    var ipi = Ipi { vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
+    var ipi = Ipi { mode: MODE_FIXED, vector: 0, shorthand: 0, dest: 0, logical: false, send: false };
     var rc: i32 = 0;
     let s = spin_lock_irqsave(lockOf(v));
     let l = Ptr.toBorrowMut(apic(v));
@@ -962,7 +1000,7 @@ unsafe fn messagesDue(v: *mut vcpu) -> bool {
 @callback
 unsafe fn wakes(arg: *mut void) -> bool {
     let v = arg as *mut vcpu;
-    if (offer(v) >= 0 || messagesDue(v)) {
+    if (offer(v) >= 0 || messagesDue(v) || parked(v)) {
         return true;
     }
     let stop = borrow mut Ptr.toBorrowMut(v).kick.stop as *mut u32;
@@ -1002,8 +1040,8 @@ unsafe fn halt(v: *mut vcpu) -> bool {
         return false;
     }
     while (true) {
-        if (offer(v) >= 0 || messagesDue(v)) {
-            return true; // run again: the entry posts the messages and offers what they request
+        if (offer(v) >= 0 || messagesDue(v) || parked(v)) {
+            return true; // run again: the entry posts the messages and offers what they request, or startup parks it
         }
         if (wakes(v as *mut void) || process_kill_pending()) {
             return false;
@@ -1013,6 +1051,151 @@ unsafe fn halt(v: *mut vcpu) -> bool {
         }
     }
     return false;
+}
+
+// --- wait-for-SIPI ---
+
+/// An INIT or a start-up IPI arriving at `v` (no other vCPU's lock held): an INIT parks it, to be reset at its next
+/// look (startup); a start-up IPI starts one that is parked, and is ignored otherwise, as hardware ignores the second of
+/// the pair a starting processor gets. Either one takes the vCPU out of the guest, or out of its halt.
+/// Safety: `v` is a live vCPU with an APIC, held.
+unsafe fn startupIpi(v: *mut vcpu, ipi: borrow Ipi) {
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    if (ipi.mode == MODE_INIT) {
+        l.waitSipi = true;
+        l.initPending = true;
+        l.sipi = -1;
+    } else if (l.waitSipi && l.sipi < 0) {
+        l.sipi = truncate<i32>(ipi.vector);
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    kick(v);
+}
+
+/// Whether `v` is in wait-for-SIPI.
+/// Safety: `v` is a live vCPU with an APIC.
+unsafe fn parked(v: *mut vcpu) -> bool {
+    let s = spin_lock_irqsave(lockOf(v));
+    let r = Ptr.toBorrow(apic(v)).waitSipi;
+    spin_unlock_irqrestore(lockOf(v), s);
+    return r;
+}
+
+/// An INIT's APIC (SDM 10.4.7.3): as at power-on but for the ID and APIC_BASE, its timer stopped.
+/// Safety: `v` is a live vCPU with an APIC, its lock held.
+unsafe fn initApic(v: *mut vcpu, l: borrow mut Lapic) {
+    disarm(v, l);
+    l.tpr = 0;
+    l.svr = 0xFF;
+    l.ldr = 0;
+    l.dfr = 0xFFFFFFFF;
+    l.esr = 0;
+    l.icrLow = 0;
+    l.icrHigh = 0;
+    for (i in 0..LVT_COUNT) {
+        l.lvt[i] = LVT_MASKED;
+    }
+    l.initial = 0;
+    l.divide = 0;
+    l.tscDeadline = 0;
+    l.irr = [0u32; 8];
+    l.isr = [0u32; 8];
+    l.tmr = [0u32; 8];
+    pushTpr(v, l);
+}
+
+/// What ends a parked vCPU's wait: a start-up IPI, or its owner's stop.
+/// Safety: `arg` is a live vCPU with an APIC.
+@callback
+unsafe fn sipiWakes(arg: *mut void) -> bool {
+    let v = arg as *mut vcpu;
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrow(apic(v));
+    let started = l.sipi >= 0 || !l.waitSipi;
+    spin_unlock_irqrestore(lockOf(v), s);
+    let stop = borrow mut Ptr.toBorrowMut(v).kick.stop as *mut u32;
+    return started || Ptr.toBorrow(stop as *AtomicU32).load() != 0;
+}
+
+/// struct cosmo_vcpu_regs (x86-64) as 56 words (its 448 bytes, which the UAPI header asserts): the general registers,
+/// RIP and RFLAGS, then two words a segment (selector, attributes and limit; base), CS, DS, ES, FS, GS, SS, LDTR, TR,
+/// GDTR and IDTR, then CR0, CR2, CR3, CR4, CR8, EFER, DR6 and DR7.
+const REGS_WORDS: usize = 56;
+const REG_RIP: usize = 16;
+const REG_SEGS: usize = 18;
+const REG_CR0: usize = 38;
+
+/// A segment's two words: real mode's, a 64 KiB limit and the given selector, attributes and base.
+fn realSeg(r: borrow mut [u64; REGS_WORDS], at: usize, selector: u64, attrib: u64, base: u64) {
+    r[at] = selector | (attrib << 16) | (0xFFFFu64 << 32);
+    r[at + 1] = base;
+}
+
+/// The vCPU started by a start-up IPI with `vector`: the state after INIT (SDM table 9-1), in real mode at CS
+/// vector << 8, IP 0.
+/// Safety: `v` is the running vCPU, under its run lock.
+unsafe fn startAt(v: *mut vcpu, vector: u64) {
+    if (cfg("ARCH_X86_64")) {
+        let arch = Ptr.toBorrow(v).arch;
+        var r = [0u64; REGS_WORDS];
+        arch_hv_vcpu_get_state(arch, (borrow mut r[0] as *mut u64) as *mut cosmo_vcpu_regs);
+        for (i in 0..REG_RIP) {
+            r[i] = 0;
+        }
+        r[REG_RIP] = 0;
+        r[REG_RIP + 1] = 2;                                        // RFLAGS
+        let data: u64 = 0x93;                                      // present, read/write, accessed
+        realSeg(mut r, REG_SEGS, vector << 8, 0x9B, vector << 12); // CS: present, execute/read, accessed
+        for (n in 1..6usize) {
+            realSeg(mut r, REG_SEGS + 2 * n, 0, data, 0); // DS, ES, FS, GS, SS
+        }
+        realSeg(mut r, REG_SEGS + 12, 0, 0x82, 0); // LDTR
+        realSeg(mut r, REG_SEGS + 14, 0, 0x8B, 0); // TR: a busy 32-bit TSS
+        realSeg(mut r, REG_SEGS + 16, 0, 0, 0);    // GDTR
+        realSeg(mut r, REG_SEGS + 18, 0, 0, 0);    // IDTR
+        r[REG_CR0] = 0x60000010;                   // CD, NW, ET
+        r[REG_CR0 + 1] = 0;                        // CR2
+        r[REG_CR0 + 2] = 0;                        // CR3
+        r[REG_CR0 + 3] = 0;                        // CR4
+        r[REG_CR0 + 4] = 0;                        // CR8
+        r[REG_CR0 + 5] = 0;                        // EFER
+        r[REG_CR0 + 6] = 0xFFFF0FF0;               // DR6
+        r[REG_CR0 + 7] = 0x400;                    // DR7
+        let _ = arch_hv_vcpu_set_state(arch, (borrow r[0] as *u64) as *cosmo_vcpu_regs);
+    }
+}
+
+/// Wait-for-SIPI, at the top of the run loop: 0 to enter the guest; 1 to look again (the loop takes a stop or a kill
+/// first) after a slice parked here. A pending INIT resets the APIC; a start-up IPI starts the vCPU (startAt).
+/// Safety: `v` is the running vCPU, under its run lock.
+@export("vlapic_startup")
+unsafe fn startup(v: *mut vcpu) -> i32 {
+    if (Ptr.toBorrow(v).lapic.isNull()) {
+        return 0;
+    }
+    let s = spin_lock_irqsave(lockOf(v));
+    let l = Ptr.toBorrowMut(apic(v));
+    if (!l.waitSipi) {
+        spin_unlock_irqrestore(lockOf(v), s);
+        return 0;
+    }
+    if (l.initPending) {
+        l.initPending = false;
+        initApic(v, l);
+    }
+    let vector = l.sipi;
+    if (vector >= 0) {
+        l.waitSipi = false;
+        l.sipi = -1;
+    }
+    spin_unlock_irqrestore(lockOf(v), s);
+    if (vector >= 0) {
+        startAt(v, truncate<u64>(vector));
+        return 0;
+    }
+    let _ = wait_floor_until_killable_timeout(haltQueue(v), sipiWakes, v as *mut void, HALT_SLICE_NS);
+    return 1;
 }
 
 // --- lifetime ---
@@ -1050,6 +1233,9 @@ unsafe fn create(vm: *mut vm, v: *mut vcpu) -> i32 {
         return -ENOMEM;
     }
     reset(Ptr.toBorrowMut(l), p.index);
+    let fresh = Ptr.toBorrowMut(l);
+    fresh.waitSipi = p.index != 0; // an application processor
+    fresh.sipi = -1;
     p.lapic = l as *mut void;
     return 0;
 }

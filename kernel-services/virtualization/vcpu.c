@@ -244,6 +244,8 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
             fill_common(v, x, COSMO_VM_EXIT_STOPPED);
             break;
         }
+        if (vlapic_startup(v))
+            continue;   /* parked in wait-for-SIPI (vlapic.cee), and looks again */
         /* Level lines first: a device whose line is still up after the
          * guest acknowledged raises it again, here, before the offer. */
         vmdev_reassert(vm);
@@ -275,13 +277,10 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
             break;
         }
         if (e.kind == HV_EXIT_INTR) {
-            /* A host interrupt is what a kick's IPI looks like from here.
-             * Nothing to do about it *here*, though: `continue` returns to
-             * the top of this loop, which takes a pending stop before the
-             * next entry. An earlier version checked in this branch too and
-             * a bug-proof showed the check was redundant -- removing it
-             * changed nothing, because the top of the loop had already
-             * covered every path that reaches an entry. */
+            /* A host interrupt is what a kick's IPI looks like from here: the
+             * top of this loop takes a pending stop before the next entry,
+             * on every path that reaches one (a bug-proof showed a check
+             * here redundant). */
             if (max_intr && ++intr >= max_intr) {
                 if (preempt) {
                     fill_common(v, x, COSMO_VM_EXIT_PREEMPTED);

@@ -67,6 +67,7 @@ int vlapic_create(struct vm *vm, struct vcpu *v);
 void vlapic_destroy(struct vcpu *v);
 int vlapic_mmio(struct vcpu *v, uint64_t gpa, bool write, unsigned size, uint64_t *value);
 bool vlapic_halt(struct vcpu *v);
+int vlapic_startup(struct vcpu *v);
 int vm_irqchip(struct vm *vm);
 /* vintr.c */
 void vintr_init(struct vcpu *v);
