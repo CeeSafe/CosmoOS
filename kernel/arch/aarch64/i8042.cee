@@ -1,0 +1,5 @@
+// i8042.cee - No PS/2 controller on AArch64: input_dev_init's call finds none (kernel/arch/x86_64/i8042.cee).
+
+/// Nothing to find.
+@export("i8042_init")
+fn init() {}
