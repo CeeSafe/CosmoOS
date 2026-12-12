@@ -1,0 +1,1797 @@
+// alx.cee - Qualcomm Atheros AR816x/AR817x and Killer E2200/E2400/E2500 gigabit Ethernet (PCI 1969:xxxx), module
+// `alx` (scripts/cee-gen.py's MODULES; drivers/network/README.md). The first PCI NIC written in CeeSafe, for the built-in
+// Ethernet of laptops such as the MSI GE60 (Killer E2200, 1969:E091).
+//
+// The hardware's behaviour -- registers, the reset and bring-up sequence, the PHY's debug and extended registers, the
+// descriptor formats -- is taken from FreeBSD's alc(4) (sys/dev/alc/if_alc.c, if_alcreg.h, if_alcvar.h; BSD-2-Clause,
+// Pyun YongHyeon) and its PHY driver atphy(4) (sys/dev/mii/atphy.c), cross-checked against OpenBSD's if_alc. The
+// code is this tree's own; every sequence below names the BSD function it follows. Linux's GPL driver was not read.
+//
+// What it does, and no more (what SSH over a LAN needs):
+//   - probe: PCIe set-up (alc_init_pcie), PHY reset (alc_phy_reset_816x), MAC reset (alc_reset), the station
+//     address reloaded from the EEPROM/flash (alc_get_macaddr_816x), single-message MSI;
+//   - one transmit ring (256 descriptors, at most 64 frames in flight, each copied into its own DMA buffer) and one
+//     receive ring (256 descriptors with fixed 2 KiB DMA buffers, each frame copied into a fresh mbuf cluster) with
+//     its return ring; no offloads, no jumbo frames (a frame the device splits over several buffers is dropped);
+//   - the PHY autonegotiates 1000/100/10 (atphy_reset, atphy_setmedia); a worker thread polls it once a second and
+//     programs the MAC for the resolved speed and duplex (alc_miibus_statchg), and every 100 ms takes what an
+//     interrupt may have left in the rings, reclaims transmitted descriptors and restarts a hung device;
+//   - no Wake-on-LAN, no power management: PCIe ASPM stays off (the BSDs turn L0s/L1 on with the link).
+//
+// Memory is coherent DMA from dma_alloc below 4 GiB (dma_set_mask 32), so the rings' shared high address registers
+// are 0 and no buffer is ever mapped or unmapped while the device runs. A device's state is one CeeSafe value in a
+// KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv, and the interface's
+// release callback drops it once the last reference to the interface is gone (as e1000e.c frees its state).
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+
+// ---- Devices (if_alcreg.h's DEVICEID_ATHEROS_*; the AR816x family of alc_attach) ----
+
+const VENDOR_ATHEROS: u16 = 0x1969;
+const AR8161: u16 = 0x1091;
+const AR8162: u16 = 0x1090; // fast Ethernet
+const AR8171: u16 = 0x10A1;
+const AR8172: u16 = 0x10A0; // fast Ethernet
+const E2200: u16 = 0xE091;
+const E2400: u16 = 0xE0A1;
+const E2500: u16 = 0xE0B1;
+
+/// AR816X_REV: the PCI revision's bits 7:3. Revision 0x13 (the GE60's E2200) is B0.
+const REV_SHIFT: u32 = 3;
+const REV_A1: u8 = 1;
+const REV_B0: u8 = 2;
+
+// ---- Registers (if_alcreg.h; offsets from BAR0, 32 bits unless noted) ----
+
+const PEX_UNC_ERR_SEV: usize = 0x10C; // PCIe configuration space, mirrored in BAR0
+const PEX_UNC_ERR_SEV_DLP: u32 = 0x00000010;
+const PEX_UNC_ERR_SEV_FCP: u32 = 0x00002000;
+const EEPROM_LD: usize = 0x204;
+const EEPROM_LD_START: u32 = 0x00000001;
+const EEPROM_LD_PROGRESS: u32 = 0x00000020;
+const EEPROM_LD_EEPROM_EXIST: u32 = 0x00000200;
+const EEPROM_LD_FLASH_EXIST: u32 = 0x00000400;
+const SLD: usize = 0x218;
+const SLD_START: u32 = 0x00000800;
+const SLD_PROGRESS: u32 = 0x00001000;
+const PDLL_TRNS1: usize = 0x1104;
+const PDLL_TRNS1_D3PLLOFF_ENB: u32 = 0x00000800;
+
+const PM_CFG: usize = 0x12F8;
+const PM_CFG_SERDES_L1_ENB: u32 = 0x00000010;
+const PM_CFG_SERDES_PLL_L1_ENB: u32 = 0x00000020;
+const PM_CFG_SERDES_PD_EX_L1: u32 = 0x00000040;
+const PM_CFG_SERDES_BUDS_RX_L1_ENB: u32 = 0x00000080;
+const PM_CFG_RX_L1_AFTER_L0S: u32 = 0x00000800;
+const PM_CFG_ASPM_L0S_ENB: u32 = 0x00001000;
+const PM_CFG_ASPM_L1_ENB: u32 = 0x00000008;
+const PM_CFG_CLK_SWH_L1: u32 = 0x00002000;
+const PM_CFG_PCIE_RECV: u32 = 0x00008000;
+const PM_CFG_L1_ENTRY_TIMER_816X_MASK: u32 = 0x00070000;
+const PM_CFG_TX_L1_AFTER_L0S: u32 = 0x00080000;
+const PM_CFG_PM_REQ_TIMER_MASK: u32 = 0x00F00000;
+const PM_CFG_LCKDET_TIMER_MASK: u32 = 0x0F000000;
+const PM_CFG_SA_DLY_ENB: u32 = 0x20000000;
+const PM_CFG_MAC_ASPM_CHK: u32 = 0x40000000;
+const PM_CFG_HOTRST: u32 = 0x80000000;
+/// What alc_aspm_816x ORs in for the three timer fields: their defaults (4, 15 and 12) unshifted, as both BSDs write
+/// them, so the fields stay zero and bits 0-3 are set (bit 3, ASPM L1, is cleared again after). This driver writes the
+/// same value as the drivers proven on this hardware.
+const PM_CFG_BSD_TIMER_BITS: u32 = 4 | 15 | 12;
+
+const MASTER_CFG: usize = 0x1400;
+const MASTER_RESET: u32 = 0x00000001;
+const MASTER_WAKEN_25M: u32 = 0x00000020;
+const MASTER_OOB_DIS_OFF: u32 = 0x00000040;
+const MASTER_SA_TIMER_ENB: u32 = 0x00000080;
+const MASTER_IM_TX_TIMER_ENB: u32 = 0x00000400;
+const MASTER_IM_RX_TIMER_ENB: u32 = 0x00000800;
+const MASTER_CLK_SEL_DIS: u32 = 0x00001000;
+const MASTER_CHIP_REV_SHIFT: u32 = 16;
+const IM_TIMER: usize = 0x1408;
+const IM_TIMER_RX_SHIFT: u32 = 16;
+const GPHY_CFG: usize = 0x140C;
+const GPHY_CFG_EXT_RESET: u32 = 0x0001;
+const GPHY_CFG_LED_MODE: u32 = 0x0004;
+const GPHY_CFG_GATE_25M_ENB: u32 = 0x0020;
+const GPHY_CFG_PHY_IDDQ: u32 = 0x0080;
+const GPHY_CFG_HIB_EN: u32 = 0x0400;
+const GPHY_CFG_HIB_PULSE: u32 = 0x0800;
+const GPHY_CFG_SEL_ANA_RESET: u32 = 0x1000;
+const GPHY_CFG_PHY_PLL_ON: u32 = 0x2000;
+const GPHY_CFG_PWDOWN_HW: u32 = 0x4000;
+const GPHY_CFG_100AB_ENB: u32 = 0x00020000;
+const IDLE_STATUS: usize = 0x1410;
+const IDLE_STATUS_RXMAC: u32 = 0x00000001;
+const IDLE_STATUS_TXMAC: u32 = 0x00000002;
+const IDLE_STATUS_RXQ: u32 = 0x00000004;
+const IDLE_STATUS_TXQ: u32 = 0x00000008;
+const MDIO: usize = 0x1414;
+const MDIO_DATA_MASK: u32 = 0x0000FFFF;
+const MDIO_REG_ADDR_MASK: u32 = 0x001F0000;
+const MDIO_OP_READ: u32 = 0x00200000;
+const MDIO_SUP_PREAMBLE: u32 = 0x00400000;
+const MDIO_OP_EXECUTE: u32 = 0x00800000;
+const MDIO_CLK_25_4: u32 = 0x00000000;
+const MDIO_CLK_25_128: u32 = 0x07000000;
+const MDIO_OP_BUSY: u32 = 0x08000000;
+const MDIO_MODE_EXT: u32 = 0x40000000;
+const SERDES_LOCK: usize = 0x1424;
+const SERDES_MAC_CLK_SLOWDOWN: u32 = 0x00020000;
+const SERDES_PHY_CLK_SLOWDOWN: u32 = 0x00040000;
+const LPI_CTL: usize = 0x1440;
+const LPI_CTL_ENB: u32 = 0x00000001;
+const EXT_MDIO: usize = 0x1448;
+const IDLE_DECISN_TIMER: usize = 0x1474;
+const IDLE_DECISN_TIMER_DEFAULT_1MS: u32 = 0x400;
+
+const MAC_CFG: usize = 0x1480;
+const MAC_CFG_TX_ENB: u32 = 0x00000001;
+const MAC_CFG_RX_ENB: u32 = 0x00000002;
+const MAC_CFG_TX_FC: u32 = 0x00000004;
+const MAC_CFG_RX_FC: u32 = 0x00000008;
+const MAC_CFG_FULL_DUPLEX: u32 = 0x00000020;
+const MAC_CFG_TX_CRC_ENB: u32 = 0x00000040;
+const MAC_CFG_TX_AUTO_PAD: u32 = 0x00000080;
+const MAC_CFG_PREAMBLE_MASK: u32 = 0x00003C00;
+const MAC_CFG_PREAMBLE_DEFAULT: u32 = 7;
+const MAC_CFG_PREAMBLE_SHIFT: u32 = 10;
+const MAC_CFG_VLAN_TAG_STRIP: u32 = 0x00004000;
+const MAC_CFG_PROMISC: u32 = 0x00008000;
+const MAC_CFG_SPEED_MASK: u32 = 0x00300000;
+const MAC_CFG_SPEED_10_100: u32 = 0x00100000;
+const MAC_CFG_SPEED_1000: u32 = 0x00200000;
+const MAC_CFG_ALLMULTI: u32 = 0x02000000;
+const MAC_CFG_BCAST: u32 = 0x04000000;
+const MAC_CFG_HASH_ALG_CRC32: u32 = 0x20000000;
+const MAC_CFG_SPEED_MODE_SW: u32 = 0x40000000;
+const PAR0: usize = 0x1488;
+const PAR1: usize = 0x148C;
+const MAR0: usize = 0x1490;
+const MAR1: usize = 0x1494;
+const FRAME_SIZE: usize = 0x149C;
+const WOL_CFG: usize = 0x14A0;
+
+const SRAM_RX_FIFO_LEN: usize = 0x1524;
+const SRAM_RX_FIFO_LEN_MASK: u32 = 0x00000FFF;
+const SRAM_TX_FIFO_LEN: usize = 0x152C;
+const DMA_BLOCK: usize = 0x1534;
+const DMA_BLOCK_LOAD: u32 = 0x00000001;
+const RX_BASE_ADDR_HI: usize = 0x1540;
+const TX_BASE_ADDR_HI: usize = 0x1544;
+const SMB_BASE_ADDR_HI: usize = 0x1548;
+const SMB_BASE_ADDR_LO: usize = 0x154C;
+const RD0_HEAD_ADDR_LO: usize = 0x1550;
+const RD_RING_CNT: usize = 0x1560;
+const RX_BUF_SIZE: usize = 0x1564;
+/// if_alcreg.h: a larger receive buffer size than 1536 locks the controller up.
+const RX_BUF_SIZE_MAX: u32 = 1536;
+const RRD0_HEAD_ADDR_LO: usize = 0x1568;
+const RRD_RING_CNT: usize = 0x1578;
+const TDH_HEAD_ADDR_LO: usize = 0x157C;
+const TDL_HEAD_ADDR_LO: usize = 0x1580;
+const TD_RING_CNT: usize = 0x1584;
+const CMB_BASE_ADDR_LO: usize = 0x1588;
+const TXQ_CFG: usize = 0x1590;
+const TXQ_CFG_TD_BURST_DEFAULT: u32 = 5;
+const TXQ_CFG_IP_OPTION_ENB: u32 = 0x00000010;
+const TXQ_CFG_ENB: u32 = 0x00000020;
+const TXQ_CFG_ENHANCED_MODE: u32 = 0x00000040;
+const TXQ_CFG_8023_ENB: u32 = 0x00000080;
+const TXQ_CFG_TX_FIFO_BURST_MASK: u32 = 0xFFFF0000;
+const TXQ_CFG_TX_FIFO_BURST_SHIFT: u32 = 16;
+const TSO_OFFLOAD_THRESH: usize = 0x1594;
+const TSO_OFFLOAD_THRESH_MASK: u32 = 0x000007FF;
+const TSO_OFFLOAD_ERRLGPKT_DROP_ENB: u32 = 0x00000800;
+const RXQ_CFG: usize = 0x15A0;
+const RXQ_CFG_ASPM_THROUGHPUT_LIMIT_100M: u32 = 0x00000003;
+const RXQ_CFG_RD_BURST_MASK: u32 = 0x03F00000;
+const RXQ_CFG_RD_BURST_DEFAULT: u32 = 8;
+const RXQ_CFG_RD_BURST_SHIFT: u32 = 20;
+const RXQ_CFG_816X_IDT_TBL_SIZE_MASK: u32 = 0x0001FF00;
+const RXQ_CFG_816X_IDT_TBL_SIZE_DEFAULT: u32 = 0x100;
+const RXQ_CFG_816X_IDT_TBL_SIZE_SHIFT: u32 = 8;
+const RXQ_CFG_QUEUE0_ENB: u32 = 0x80000000;
+const RX_FIFO_PAUSE_THRESH: usize = 0x15A8;
+const RX_FIFO_PAUSE_THRESH_LO_MASK: u32 = 0x00000FFF;
+const RX_FIFO_PAUSE_THRESH_HI_MASK: u32 = 0x0FFF0000;
+const RX_FIFO_PAUSE_THRESH_HI_SHIFT: u32 = 16;
+const RX_FIFO_PAUSE_816X_RSVD: u32 = 3212;
+const DMA_CFG: usize = 0x15C0;
+const DMA_CFG_OUT_ORDER: u32 = 0x00000004;
+const DMA_CFG_RD_REQ_PRI: u32 = 0x00000400;
+const DMA_CFG_RD_DELAY_CNT_MASK: u32 = 0x0000F800;
+const DMA_CFG_WR_DELAY_CNT_MASK: u32 = 0x000F0000;
+const DMA_CFG_CMB_ENB: u32 = 0x00100000;
+const DMA_CFG_SMB_ENB: u32 = 0x00200000;
+const DMA_CFG_SMB_DIS: u32 = 0x01000000;
+const DMA_CFG_RD_CHNL_SEL_2: u32 = 0x04000000;
+const DMA_CFG_RD_CHNL_SEL_4: u32 = 0x0C000000;
+const DMA_CFG_RD_BURST_SHIFT: u32 = 4;
+const DMA_CFG_WR_BURST_SHIFT: u32 = 7;
+const DMA_CFG_RD_DELAY_CNT_DEFAULT: u32 = 15;
+const DMA_CFG_RD_DELAY_CNT_SHIFT: u32 = 11;
+const DMA_CFG_WR_DELAY_CNT_DEFAULT: u32 = 4;
+const DMA_CFG_WR_DELAY_CNT_SHIFT: u32 = 16;
+const SMB_STAT_TIMER: usize = 0x15C4;
+const CMB_TD_THRESH: usize = 0x15C8;
+const CMB_TX_TIMER: usize = 0x15CC;
+const MBOX_RD0_PROD_IDX: usize = 0x15E0;     // written 16 bits wide on AR816x
+const MBOX_TD_PRI0_PROD_IDX: usize = 0x15F2; // 16 bits
+const MBOX_TD_PRI0_CONS_IDX: usize = 0x15F6; // 16 bits
+const INTR_STATUS: usize = 0x1600;
+const INTR_RX_FIFO_OFLOW: u32 = 0x00000008;
+const INTR_RD0_UNDERRUN: u32 = 0x00000010;
+const INTR_TX_FIFO_UNDERRUN: u32 = 0x00000100;
+const INTR_DMA_RD_TO_RST: u32 = 0x00000200;
+const INTR_DMA_WR_TO_RST: u32 = 0x00000400;
+const INTR_TXQ_TO_RST: u32 = 0x00004000;
+const INTR_TX_PKT0: u32 = 0x00008000;
+const INTR_RX_PKT0: u32 = 0x00010000;
+const INTR_DIS_INT: u32 = 0x80000000;
+/// ALC_INTRS: the causes alc(4) unmasks.
+const INTRS: u32 = INTR_DMA_RD_TO_RST | INTR_DMA_WR_TO_RST | INTR_TXQ_TO_RST | INTR_RX_PKT0 | INTR_TX_PKT0 |
+    INTR_RX_FIFO_OFLOW | INTR_RD0_UNDERRUN | INTR_TX_FIFO_UNDERRUN;
+const INTR_FATAL: u32 = INTR_DMA_RD_TO_RST | INTR_DMA_WR_TO_RST | INTR_TXQ_TO_RST;
+const INTR_MASK: usize = 0x1604;
+const INTR_RETRIG_TIMER: usize = 0x1608;
+const CLK_GATING_CFG: usize = 0x1814;
+const CLK_GATING_ALL: u32 = 0x3F; // DMAW, DMAR, TXQ, RXQ, TXMAC, RXMAC
+const MSI_RETRANS_TIMER: usize = 0x1920;
+const MSI_RETRANS_TIMER_MASK: u32 = 0x0000FFFF;
+const MSI_RETRANS_MASK_SEL_LINE: u32 = 0x00010000;
+const WRR: usize = 0x1938;
+const WRR_PRI_RESTRICT_NONE: u32 = 0x60000000;
+const WRR_PRI_DEFAULT: u32 = 4;
+const HQTD_CFG: usize = 0x193C;
+const HQTD_CFG_BURST_ENB: u32 = 0x80000000;
+const MISC: usize = 0x19C0;
+const MISC_INTNLOSC_OPEN: u32 = 0x00000008;
+const MISC_ISO_ENB: u32 = 0x00001000;
+const MISC_PSW_OCP_MASK: u32 = 0x00E00000;
+const MISC_PSW_OCP_DEFAULT: u32 = 7;
+const MISC_PSW_OCP_SHIFT: u32 = 21;
+const MISC2: usize = 0x19C8;
+const MISC2_CALB_START: u32 = 0x00000001;
+const MISC3: usize = 0x19CC;
+const MISC3_25M_NOTO_INTNL: u32 = 0x00000001;
+const MISC3_25M_BY_SW: u32 = 0x00000002;
+
+/// ALC_USECS: the moderation timers count 2 us ticks.
+const TICK_USECS: u32 = 2;
+const IM_RX_USECS: u32 = 100;  // ALC_IM_RX_TIMER_DEFAULT
+const IM_TX_USECS: u32 = 1000; // ALC_IM_TX_TIMER_DEFAULT
+/// alc_ident's max_framelen for the AR816x family (9 KiB): the MAC accepts any frame up to it, and one bigger than a
+/// receive buffer is split over several, which this driver drops.
+const MAX_FRAMELEN: u32 = 9 * 1024;
+const RESET_TIMEOUT: u32 = 100; // ALC_RESET_TIMEOUT, in 10 us steps
+const TIMEOUT: u32 = 1000;      // ALC_TIMEOUT, in 10 us steps
+const PHY_TIMEOUT: u32 = 10000; // ALC_PHY_TIMEOUT, in 5 us steps
+
+// ---- The PHY (IEEE 802.3 clause 22; if_alcreg.h's debug and extended registers; atphyreg.h) ----
+
+const MII_BMCR: u32 = 0x00;
+const BMCR_RESET: u32 = 0x8000;
+const BMCR_AUTOEN: u32 = 0x1000;
+const BMCR_STARTNEG: u32 = 0x0200;
+const MII_BMSR: u32 = 0x01;
+const BMSR_LINK: u32 = 0x0004;
+const BMSR_MEDIA_MASK: u32 = 0x7800; // 100TX FD, 100TX, 10 FD, 10
+const MII_ANAR: u32 = 0x04;
+const ANAR_CSMA: u32 = 0x0001;
+const MII_100T2CR: u32 = 0x09;
+const GTCR_ADV_1000: u32 = 0x0300; // 1000BASE-T full and half duplex
+const ATPHY_SCR: u32 = 0x10;
+const ATPHY_SCR_POLARITY_REVERSAL: u32 = 0x0002;
+const ATPHY_SCR_MAC_PDOWN: u32 = 0x0008;
+const ATPHY_SCR_AUTO_X_MODE: u32 = 0x0060;
+const ATPHY_SCR_ASSERT_CRS_ON_TX: u32 = 0x0800;
+const ATPHY_SSR: u32 = 0x11;
+const ATPHY_SSR_SPD_DPLX_RESOLVED: u32 = 0x0800;
+const ATPHY_SSR_DUPLEX: u32 = 0x2000;
+const ATPHY_SSR_SPEED_MASK: u32 = 0xC000;
+const ATPHY_SSR_1000MBS: u32 = 0x8000;
+const ATPHY_SSR_100MBS: u32 = 0x4000;
+const MII_DBG_ADDR: u32 = 0x1D;
+const MII_DBG_DATA: u32 = 0x1E;
+const MII_DBG_ANACTL: u32 = 0x00;
+const DBG_ANACTL_DEFAULT: u32 = 0x02EF;
+const MII_DBG_SRDSYSMOD: u32 = 0x05;
+const DBG_SRDSYSMOD_DEFAULT: u32 = 0x2C46;
+const MII_DBG_HIBNEG: u32 = 0x0B;
+const DBG_HIBNEG_HIB_PULSE: u32 = 0x1000;
+const DBG_HIBNEG_PSHIB_EN: u32 = 0x8000;
+const DBG_HIBNEG_DEFAULT: u32 = 0xBC40;
+const MII_DBG_TST10BTCFG: u32 = 0x12;
+const DBG_TST10BTCFG_DEFAULT: u32 = 0x4C04;
+const MII_DBG_LEGCYPS: u32 = 0x29;
+const DBG_LEGCYPS_ENB: u32 = 0x8000;
+const DBG_LEGCYPS_DEFAULT: u32 = 0x129D;
+const MII_DBG_TST100BTCFG: u32 = 0x36;
+const DBG_TST100BTCFG_DEFAULT: u32 = 0xE12C;
+const MII_DBG_GREENCFG: u32 = 0x3B;
+const DBG_GREENCFG_DEFAULT: u32 = 0x7078;
+const MII_DBG_GREENCFG2: u32 = 0x3D;
+const DBG_GREENCFG2_GATE_DFSE_EN: u32 = 0x0080;
+const DBG_GREENCFG2_BP_GREEN: u32 = 0x8000;
+const MII_EXT_PCS: u32 = 3;
+const MII_EXT_CLDCTL3: u32 = 0x8003;
+const EXT_CLDCTL3_BP_CABLE1TH_DET_GT: u32 = 0x8000;
+const MII_EXT_CLDCTL5: u32 = 0x8005;
+const EXT_CLDCTL5_BP_VD_HLFBIAS: u32 = 0x4000;
+const MII_EXT_ANEG: u32 = 7;
+const MII_EXT_ANEG_LOCAL_EEEADV: u32 = 0x3C;
+const MII_EXT_ANEG_S3DIG10: u32 = 0x8023;
+const ANEG_S3DIG10_DEFAULT: u32 = 0;
+const MII_EXT_ANEG_NLP78: u32 = 0x8027;
+const ANEG_NLP78_120M_DEFAULT: u32 = 0x8A05;
+
+// ---- Descriptors and memory ----
+
+/// Descriptors per ring, as alc(4) has them (ALC_TX_RING_CNT, ALC_RX_RING_CNT, ALC_RR_RING_CNT).
+const RING: u32 = 256;
+/// Frames in flight at once: each has its own 2 KiB transmit buffer, descriptor i using buffer i % TX_SLOTS (256 is a
+/// multiple, so the two never disagree across a wrap).
+const TX_SLOTS: u32 = 64;
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: u32 = 16;
+const RX_CHUNKS: usize = 16;
+const TX_CHUNKS: usize = 4;
+/// The longest frame sent: an Ethernet frame with a VLAN tag and the 1500-byte MTU, rounded up.
+const TX_MAX: u32 = 1536;
+/// One allocation for the rings and the message blocks: TX ring (256 x 16 bytes), return ring (256 x 16), RX free
+/// ring (256 x 8), the CMB (8 bytes, unused: alc(4)'s ALC_FLAG_CMB_BUG) and the SMB (unused: ALC_FLAG_SMB_BUG).
+const TX_RING_OFF: usize = 0;
+const RR_RING_OFF: usize = 4096;
+const RX_RING_OFF: usize = 8192;
+const CMB_OFF: usize = 10240;
+const SMB_OFF: usize = 10304;
+const BLOCK: usize = 12288;
+/// struct tx_desc: len (TD_BUFLEN 13:0), flags (TD_EOP 31), addr. struct rx_rdesc: rdinfo (RRD_RD_CNT 19:16,
+/// RRD_RD_IDX 31:20), rss, vtag, status (RRD_LEN 13:0, errors, RRD_VALID 31).
+const TD_BUFLEN_MASK: u32 = 0x00003FFF;
+const TD_EOP: u32 = 0x80000000;
+const RRD_LEN_MASK: u32 = 0x00003FFF;
+const RRD_ERR_SUM: u32 = 0x00100000;
+const RRD_ERR_CRC: u32 = 0x00200000;
+const RRD_ERR_ALIGN: u32 = 0x00400000;
+const RRD_ERR_TRUNC: u32 = 0x00800000;
+const RRD_ERR_RUNT: u32 = 0x01000000;
+const RRD_ERR_LENGTH: u32 = 0x40000000;
+const RRD_VALID: u32 = 0x80000000;
+const ETHER_CRC_LEN: u32 = 4;
+/// Return descriptors taken per pass, so one interrupt cannot hold the CPU for a whole ring (ALC_PROC_DEFAULT).
+const RX_BUDGET: u32 = 64;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const LINK_POLLS: u32 = 10;      // the PHY is read every tenth pass: once a second
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding (ALC_TX_TIMEOUT)
+const LINK_WAIT_POLLS: u32 = 50; // probe waits up to 5 s for autonegotiation before registering
+
+/// Why the worker restarts the device.
+const RESET_RX_SEGS: u32 = 1;
+const RESET_DMA_READ: u32 = 2;
+const RESET_DMA_WRITE: u32 = 3;
+const RESET_TXQ: u32 = 4;
+const RESET_TX_HUNG: u32 = 5;
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is programmed and its rings may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// The MAC is programmed for a link (alc(4)'s ALC_FLAG_LINK): transmit only then.
+    link: bool;
+    speed: u32;
+    fullDuplex: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    txProd: u32;
+    txCons: u32;
+    txUsed: u32;
+    txStalled: u32;
+    rrCons: u32;
+    rxProd: u32;
+}
+
+/// One device. Everything but the lock's contents is set by probe before the interrupt or the worker can run, and
+/// only read after.
+struct Alx {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar: usize;
+    rev: u8;
+    fastEther: bool;
+    linkWar: bool;
+    /// alc(4)'s alc_dma_rd_burst: the PCIe maximum read request size's code, at most 3 (1024 bytes).
+    rdBurst: u32;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 16];
+    rxDma: [u64; 16];
+    txBuf: [*mut u8; 4];
+    txDma: [u64; 4];
+    vector: i32;
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+/// The PHY's view of the link (atphy_status).
+struct Link {
+    up: bool;
+    speed: u32;
+    fullDuplex: bool;
+}
+
+// ---- Registers ----
+
+/// A 32-bit register.
+/// Safety: `a.bar` is BAR0, mapped by probe before any caller can run and unmapped only after the
+/// worker, the interrupt and the interface are gone; `off` is a register of if_alcreg.h, inside the BAR.
+@context(irq)
+fn rd32(a: borrow Alx, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Alx, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// A 16-bit register (the AR816x's ring mailboxes).
+/// Safety: as rd32.
+@context(irq)
+fn rd16(a: borrow Alx, off: usize) -> u16 => unsafe { ((a.bar + off) as *u16).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr16(a: borrow Alx, off: usize, v: u16) {
+    unsafe { ((a.bar + off) as *mut u16).writeVolatile(v); }
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+fn usecs(us: u32) -> u32 => us / TICK_USECS;
+
+fn revision(a: borrow Alx) -> u8 => a.rev >> REV_SHIFT;
+
+/// Revision A0/A1 parts with an odd PCI revision, which alc(4) gives extra clock and ASPM treatment.
+fn oddRevA(a: borrow Alx) -> bool => revision(a) <= REV_A1 && (a.rev & 1) != 0;
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+// ---- MDIO (alc_mii_readreg_816x, alc_mii_writereg_816x, alc_miidbg_*, alc_miiext_*) ----
+
+/// The MDIO clock: 25 MHz / 128 while the link is up, / 4 otherwise, as alc(4) chooses it.
+fn mdioClock(linked: bool) -> u32 => if (linked) MDIO_CLK_25_128 else MDIO_CLK_25_4;
+
+/// Starts an MDIO operation and waits for it: the register's final value, or null on a timeout (logged).
+/// Safety: klog copies its arguments, a static format and the device name (device.h, always terminated).
+fn mdioRun(a: borrow Alx, command: u32) -> u32? {
+    wr32(a, MDIO, command);
+    for (i in 0..PHY_TIMEOUT) {
+        delay(5);
+        let v = rd32(a, MDIO);
+        if ((v & MDIO_OP_BUSY) == 0) {
+            return Some(v);
+        }
+    }
+    unsafe { klog(KLOG_WARN, "alx: %s: PHY access 0x%08x timed out\0".ptr as *CChar, Pci.nameOf(a.pdev), command); }
+    return null;
+}
+
+fn phyRead(a: borrow Alx, reg: u32, linked: bool) -> u32 {
+    let v = mdioRun(a, MDIO_OP_EXECUTE | MDIO_OP_READ | MDIO_SUP_PREAMBLE | mdioClock(linked) |
+        ((reg << 16) & MDIO_REG_ADDR_MASK)) ?? 0;
+    return v & MDIO_DATA_MASK;
+}
+
+fn phyWrite(a: borrow Alx, reg: u32, value: u32, linked: bool) {
+    let _ = mdioRun(a, MDIO_OP_EXECUTE | (value & MDIO_DATA_MASK) | ((reg << 16) & MDIO_REG_ADDR_MASK) |
+        MDIO_SUP_PREAMBLE | mdioClock(linked));
+}
+
+fn dbgRead(a: borrow Alx, reg: u32, linked: bool) -> u32 {
+    phyWrite(a, MII_DBG_ADDR, reg, linked);
+    return phyRead(a, MII_DBG_DATA, linked);
+}
+
+fn dbgWrite(a: borrow Alx, reg: u32, value: u32, linked: bool) {
+    phyWrite(a, MII_DBG_ADDR, reg, linked);
+    phyWrite(a, MII_DBG_DATA, value, linked);
+}
+
+fn extRead(a: borrow Alx, device: u32, reg: u32, linked: bool) -> u32 {
+    wr32(a, EXT_MDIO, (reg & 0xFFFF) | ((device << 16) & 0x001F0000));
+    let v = mdioRun(a, MDIO_OP_EXECUTE | MDIO_OP_READ | MDIO_SUP_PREAMBLE | mdioClock(linked) | MDIO_MODE_EXT) ?? 0;
+    return v & MDIO_DATA_MASK;
+}
+
+fn extWrite(a: borrow Alx, device: u32, reg: u32, value: u32, linked: bool) {
+    wr32(a, EXT_MDIO, (reg & 0xFFFF) | ((device << 16) & 0x001F0000));
+    let _ = mdioRun(a, MDIO_OP_EXECUTE | (value & MDIO_DATA_MASK) | MDIO_SUP_PREAMBLE | mdioClock(linked) |
+        MDIO_MODE_EXT);
+}
+
+// ---- Bring-up ----
+
+/// alc_init_pcie, the AR816x branch: clear the data-link and flow-control protocol errors' severity, keep the PLL on
+/// in D3, and set up the 25 MHz clock; then the power-management register (alc_aspm_816x, ASPM off).
+fn initPcie(a: borrow Alx) {
+    wr32(a, PEX_UNC_ERR_SEV, rd32(a, PEX_UNC_ERR_SEV) & ~(PEX_UNC_ERR_SEV_DLP | PEX_UNC_ERR_SEV_FCP));
+    wr32(a, PDLL_TRNS1, rd32(a, PDLL_TRNS1) & ~PDLL_TRNS1_D3PLLOFF_ENB);
+    var master = rd32(a, MASTER_CFG);
+    if (oddRevA(a)) {
+        if ((master & MASTER_WAKEN_25M) == 0 || (master & MASTER_CLK_SEL_DIS) == 0) {
+            master |= MASTER_WAKEN_25M | MASTER_CLK_SEL_DIS;
+            wr32(a, MASTER_CFG, master);
+        }
+    } else if ((master & MASTER_WAKEN_25M) == 0 || (master & MASTER_CLK_SEL_DIS) != 0) {
+        master |= MASTER_WAKEN_25M;
+        master &= ~MASTER_CLK_SEL_DIS;
+        wr32(a, MASTER_CFG, master);
+    }
+    pmConfig(a);
+}
+
+/// alc_aspm_816x without its last step: the same PM_CFG value the BSDs write, but L0s, L1 and the MAC's ASPM check
+/// stay off whatever the link (no power management in this driver).
+fn pmConfig(a: borrow Alx) {
+    var pm = rd32(a, PM_CFG);
+    pm &= ~(PM_CFG_L1_ENTRY_TIMER_816X_MASK | PM_CFG_PM_REQ_TIMER_MASK | PM_CFG_LCKDET_TIMER_MASK);
+    pm |= PM_CFG_BSD_TIMER_BITS;
+    pm |= PM_CFG_SERDES_PD_EX_L1 | PM_CFG_CLK_SWH_L1 | PM_CFG_PCIE_RECV;
+    pm &= ~(PM_CFG_RX_L1_AFTER_L0S | PM_CFG_TX_L1_AFTER_L0S | PM_CFG_ASPM_L1_ENB | PM_CFG_ASPM_L0S_ENB |
+        PM_CFG_SERDES_L1_ENB | PM_CFG_SERDES_PLL_L1_ENB | PM_CFG_SERDES_BUDS_RX_L1_ENB | PM_CFG_SA_DLY_ENB |
+        PM_CFG_MAC_ASPM_CHK | PM_CFG_HOTRST);
+    if (oddRevA(a)) {
+        pm |= PM_CFG_SERDES_L1_ENB | PM_CFG_SERDES_PLL_L1_ENB;
+    }
+    wr32(a, PM_CFG, pm);
+}
+
+/// alc_phy_reset_816x: reset the PHY with hibernation off, then the vendor's analog settings, EEE off.
+fn phyReset(a: borrow Alx) {
+    var g = rd32(a, GPHY_CFG);
+    g &= ~(GPHY_CFG_EXT_RESET | GPHY_CFG_LED_MODE | GPHY_CFG_GATE_25M_ENB | GPHY_CFG_PHY_IDDQ | GPHY_CFG_PHY_PLL_ON |
+        GPHY_CFG_PWDOWN_HW | GPHY_CFG_100AB_ENB);
+    g |= GPHY_CFG_SEL_ANA_RESET;
+    g &= ~(GPHY_CFG_HIB_PULSE | GPHY_CFG_HIB_EN);
+    wr32(a, GPHY_CFG, g);
+    delay(10);
+    wr32(a, GPHY_CFG, g | GPHY_CFG_EXT_RESET);
+    delay(800);
+
+    dbgWrite(a, MII_DBG_LEGCYPS, DBG_LEGCYPS_DEFAULT & ~DBG_LEGCYPS_ENB, false);
+    dbgWrite(a, MII_DBG_HIBNEG, DBG_HIBNEG_DEFAULT & ~(DBG_HIBNEG_PSHIB_EN | DBG_HIBNEG_HIB_PULSE), false);
+    dbgWrite(a, MII_DBG_GREENCFG, DBG_GREENCFG_DEFAULT, false);
+    wr32(a, LPI_CTL, rd32(a, LPI_CTL) & ~LPI_CTL_ENB);
+    extWrite(a, MII_EXT_ANEG, MII_EXT_ANEG_LOCAL_EEEADV, 0, false);
+    dbgWrite(a, MII_DBG_TST10BTCFG, DBG_TST10BTCFG_DEFAULT, false);
+    dbgWrite(a, MII_DBG_SRDSYSMOD, DBG_SRDSYSMOD_DEFAULT, false);
+    dbgWrite(a, MII_DBG_TST100BTCFG, DBG_TST100BTCFG_DEFAULT, false);
+    dbgWrite(a, MII_DBG_ANACTL, DBG_ANACTL_DEFAULT, false);
+    dbgWrite(a, MII_DBG_GREENCFG2, dbgRead(a, MII_DBG_GREENCFG2, false) & ~DBG_GREENCFG2_GATE_DFSE_EN, false);
+    extWrite(a, MII_EXT_ANEG, MII_EXT_ANEG_NLP78, ANEG_NLP78_120M_DEFAULT, false);
+    extWrite(a, MII_EXT_ANEG, MII_EXT_ANEG_S3DIG10, ANEG_S3DIG10_DEFAULT, false);
+    if (a.linkWar) {
+        extWrite(
+            a, MII_EXT_PCS, MII_EXT_CLDCTL3,
+            extRead(a, MII_EXT_PCS, MII_EXT_CLDCTL3, false) | EXT_CLDCTL3_BP_CABLE1TH_DET_GT, false,
+        );
+        dbgWrite(a, MII_DBG_GREENCFG2, dbgRead(a, MII_DBG_GREENCFG2, false) | DBG_GREENCFG2_BP_GREEN, false);
+        extWrite(
+            a, MII_EXT_PCS, MII_EXT_CLDCTL5,
+            extRead(a, MII_EXT_PCS, MII_EXT_CLDCTL5, false) | EXT_CLDCTL5_BP_VD_HLFBIAS, false,
+        );
+    }
+}
+
+/// atphy_reset and atphy_setmedia for IFM_AUTO: crossover and polarity correction on, then advertise what the PHY
+/// can do (1000BASE-T unless the part is fast Ethernet) and restart autonegotiation.
+fn phyAutoneg(a: borrow Alx) {
+    dbgWrite(a, MII_DBG_LEGCYPS, 0, false); // atphy_reset: "take PHY out of power down mode"
+    var scr = phyRead(a, ATPHY_SCR, false);
+    scr |= ATPHY_SCR_AUTO_X_MODE | ATPHY_SCR_ASSERT_CRS_ON_TX | ATPHY_SCR_POLARITY_REVERSAL;
+    scr &= ~ATPHY_SCR_MAC_PDOWN;
+    phyWrite(a, ATPHY_SCR, scr, false);
+    let bmsr = phyRead(a, MII_BMSR, false);
+    phyWrite(a, MII_ANAR, ((bmsr & BMSR_MEDIA_MASK) >> 6) | ANAR_CSMA, false);
+    phyWrite(a, MII_100T2CR, if (a.fastEther) 0 else GTCR_ADV_1000, false);
+    phyWrite(a, MII_BMCR, BMCR_RESET | BMCR_AUTOEN | BMCR_STARTNEG, false);
+    for (i in 0..1000u32) {
+        delay(1);
+        if ((phyRead(a, MII_BMCR, false) & BMCR_RESET) == 0) {
+            break;
+        }
+    }
+}
+
+/// alc_stop_queue: receive and transmit queues off, then wait for them to go idle.
+/// Safety: as mdioRun.
+fn stopQueue(a: borrow Alx) {
+    let rxq = rd32(a, RXQ_CFG);
+    if ((rxq & RXQ_CFG_QUEUE0_ENB) != 0) {
+        wr32(a, RXQ_CFG, rxq & ~RXQ_CFG_QUEUE0_ENB);
+    }
+    let txq = rd32(a, TXQ_CFG);
+    if ((txq & TXQ_CFG_ENB) != 0) {
+        wr32(a, TXQ_CFG, txq & ~TXQ_CFG_ENB);
+    }
+    delay(40);
+    for (i in 0..TIMEOUT) {
+        if ((rd32(a, IDLE_STATUS) & (IDLE_STATUS_RXQ | IDLE_STATUS_TXQ)) == 0) {
+            return;
+        }
+        delay(10);
+    }
+    unsafe {
+        klog(
+            KLOG_WARN, "alx: %s: RxQ/TxQ did not stop (idle 0x%08x)\0".ptr as *CChar, Pci.nameOf(a.pdev),
+            rd32(a, IDLE_STATUS),
+        );
+    }
+}
+
+/// alc_stop_mac: the queues, then the MACs, then wait for the MACs to go idle.
+/// Safety: as mdioRun.
+fn stopMac(a: borrow Alx) {
+    stopQueue(a);
+    let mac = rd32(a, MAC_CFG);
+    if ((mac & (MAC_CFG_TX_ENB | MAC_CFG_RX_ENB)) != 0) {
+        wr32(a, MAC_CFG, mac & ~(MAC_CFG_TX_ENB | MAC_CFG_RX_ENB));
+    }
+    for (i in 0..TIMEOUT) {
+        if ((rd32(a, IDLE_STATUS) & (IDLE_STATUS_RXMAC | IDLE_STATUS_TXMAC)) == 0) {
+            return;
+        }
+        delay(10);
+    }
+    unsafe {
+        klog(
+            KLOG_WARN, "alx: %s: Rx/Tx MAC did not stop (idle 0x%08x)\0".ptr as *CChar, Pci.nameOf(a.pdev),
+            rd32(a, IDLE_STATUS),
+        );
+    }
+}
+
+/// alc_start_queue for the AR816x: receive queue 0 and the transmit queue on.
+fn startQueue(a: borrow Alx) {
+    wr32(a, RXQ_CFG, rd32(a, RXQ_CFG) | RXQ_CFG_QUEUE0_ENB);
+    wr32(a, TXQ_CFG, rd32(a, TXQ_CFG) | TXQ_CFG_ENB);
+}
+
+/// alc_stop's hardware part: interrupts masked, the message blocks' DMA off, the MACs stopped. Whether the receive and
+/// transmit engines then report idle (if not, their DMA may still run: remove keeps the memory).
+fn hwStop(a: borrow Alx) -> bool {
+    wr32(a, INTR_MASK, 0);
+    wr32(a, INTR_STATUS, 0xFFFFFFFF);
+    wr32(a, DMA_CFG, (rd32(a, DMA_CFG) & ~(DMA_CFG_CMB_ENB | DMA_CFG_SMB_ENB)) | DMA_CFG_SMB_DIS);
+    delay(1000);
+    stopMac(a);
+    wr32(a, INTR_STATUS, 0xFFFFFFFF);
+    let busy = IDLE_STATUS_RXMAC | IDLE_STATUS_TXMAC | IDLE_STATUS_RXQ | IDLE_STATUS_TXQ;
+    return (rd32(a, IDLE_STATUS) & busy) == 0;
+}
+
+/// alc_osc_reset.
+fn oscReset(a: borrow Alx) {
+    wr32(a, MISC3, (rd32(a, MISC3) & ~MISC3_25M_BY_SW) | MISC3_25M_NOTO_INTNL);
+    var misc = rd32(a, MISC);
+    if (revision(a) >= REV_B0) {
+        // Restore the over-current protection default, which a MAC reset may clear; recalibrate the oscillator.
+        misc &= ~MISC_PSW_OCP_MASK;
+        misc |= MISC_PSW_OCP_DEFAULT << MISC_PSW_OCP_SHIFT;
+        misc &= ~MISC_INTNLOSC_OPEN;
+        wr32(a, MISC, misc);
+        wr32(a, MISC, misc | MISC_INTNLOSC_OPEN);
+        let misc2 = rd32(a, MISC2) & ~MISC2_CALB_START;
+        wr32(a, MISC2, misc2);
+        wr32(a, MISC2, misc2 | MISC2_CALB_START);
+    } else {
+        misc &= ~MISC_INTNLOSC_OPEN;
+        if (revision(a) <= REV_A1) {
+            misc &= ~MISC_ISO_ENB;
+        }
+        wr32(a, MISC, misc | MISC_INTNLOSC_OPEN);
+        wr32(a, MISC, misc);
+    }
+    delay(20);
+}
+
+/// alc_reset for the AR816x: the MAC's master reset, its completion through the RD0 mailbox and MASTER_CFG, the
+/// engines idle, the oscillator, the SERDES clocks. False when a step timed out (logged; probe carries on, as alc(4)).
+/// Safety: as mdioRun.
+fn hwReset(a: borrow Alx) -> bool {
+    var ok = true;
+    var pm: u32 = 0;
+    wr32(a, MBOX_RD0_PROD_IDX, 1); // the reset workaround: the mailbox reads 0 once the reset is done
+    if (oddRevA(a)) {
+        pm = rd32(a, PM_CFG);
+        if ((pm & (PM_CFG_ASPM_L0S_ENB | PM_CFG_ASPM_L1_ENB)) != 0) {
+            wr32(a, PM_CFG, pm & ~(PM_CFG_ASPM_L0S_ENB | PM_CFG_ASPM_L1_ENB));
+        }
+    }
+    wr32(a, MASTER_CFG, rd32(a, MASTER_CFG) | MASTER_OOB_DIS_OFF | MASTER_RESET);
+    if (!waitFor(a, MBOX_RD0_PROD_IDX, 0xFFFFFFFF, 0)) {
+        unsafe { klog(KLOG_WARN, "alx: %s: MAC reset timeout\0".ptr as *CChar, Pci.nameOf(a.pdev)); }
+        ok = false;
+    }
+    if (!waitFor(a, MASTER_CFG, MASTER_RESET, 0)) {
+        unsafe { klog(KLOG_WARN, "alx: %s: master reset timeout\0".ptr as *CChar, Pci.nameOf(a.pdev)); }
+        ok = false;
+    }
+    let busy = IDLE_STATUS_RXMAC | IDLE_STATUS_TXMAC | IDLE_STATUS_RXQ | IDLE_STATUS_TXQ;
+    if (!waitFor(a, IDLE_STATUS, busy, 0)) {
+        unsafe {
+            klog(
+                KLOG_WARN, "alx: %s: reset timeout (idle 0x%08x)\0".ptr as *CChar, Pci.nameOf(a.pdev),
+                rd32(a, IDLE_STATUS),
+            );
+        }
+        ok = false;
+    }
+    if (oddRevA(a)) {
+        wr32(a, MASTER_CFG, rd32(a, MASTER_CFG) | MASTER_CLK_SEL_DIS);
+        if ((pm & (PM_CFG_ASPM_L0S_ENB | PM_CFG_ASPM_L1_ENB)) != 0) {
+            wr32(a, PM_CFG, pm);
+        }
+    }
+    oscReset(a);
+    wr32(a, MISC3, (rd32(a, MISC3) & ~MISC3_25M_BY_SW) | MISC3_25M_NOTO_INTNL);
+    var misc = rd32(a, MISC) & ~MISC_INTNLOSC_OPEN;
+    if (revision(a) <= REV_A1) {
+        misc &= ~MISC_ISO_ENB;
+    }
+    wr32(a, MISC, misc);
+    delay(20);
+    wr32(a, SERDES_LOCK, rd32(a, SERDES_LOCK) | SERDES_MAC_CLK_SLOWDOWN | SERDES_PHY_CLK_SLOWDOWN);
+    return ok;
+}
+
+/// Polls a register every 10 us, RESET_TIMEOUT times, until `(value & mask) == want`.
+fn waitFor(a: borrow Alx, off: usize, mask: u32, want: u32) -> bool {
+    for (i in 0..RESET_TIMEOUT) {
+        delay(10);
+        if ((rd32(a, off) & mask) == want) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// alc_get_macaddr_816x: reload the station address through TWSI, else from the EEPROM or flash, then read it from
+/// PAR0/PAR1 (alc_get_macaddr_par).
+fn readMac(a: borrow Alx, mac: SliceMut<u8>) {
+    var reloaded = false;
+    var idle = false;
+    var sld: u32 = 0;
+    for (i in 0..100u32) {
+        sld = rd32(a, SLD);
+        if ((sld & (SLD_PROGRESS | SLD_START)) == 0) {
+            idle = true;
+            break;
+        }
+        delay(1000);
+    }
+    if (idle) {
+        wr32(a, SLD, sld | SLD_START);
+        for (i in 0..100u32) {
+            delay(1000);
+            if ((rd32(a, SLD) & SLD_START) == 0) {
+                reloaded = true;
+                break;
+            }
+        }
+    }
+    if (!reloaded) {
+        var ld = rd32(a, EEPROM_LD);
+        if ((ld & (EEPROM_LD_EEPROM_EXIST | EEPROM_LD_FLASH_EXIST)) != 0) {
+            var ready = false;
+            for (i in 0..100u32) {
+                ld = rd32(a, EEPROM_LD);
+                if ((ld & (EEPROM_LD_PROGRESS | EEPROM_LD_START)) == 0) {
+                    ready = true;
+                    break;
+                }
+                delay(1000);
+            }
+            if (ready) {
+                wr32(a, EEPROM_LD, ld | EEPROM_LD_START);
+                for (i in 0..100u32) {
+                    delay(1000);
+                    if ((rd32(a, EEPROM_LD) & EEPROM_LD_START) == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let p0 = rd32(a, PAR0);
+    let p1 = rd32(a, PAR1);
+    mac[0] = truncate<u8>(p1 >> 8);
+    mac[1] = truncate<u8>(p1);
+    mac[2] = truncate<u8>(p0 >> 24);
+    mac[3] = truncate<u8>(p0 >> 16);
+    mac[4] = truncate<u8>(p0 >> 8);
+    mac[5] = truncate<u8>(p0);
+}
+
+/// A unicast address that is not all zeros.
+fn usableMac(mac: Slice<u8>) -> bool {
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        any |= mac[i];
+    }
+    return any != 0 && (mac[0] & 1) == 0;
+}
+
+/// The rings as alc_init_tx_ring, alc_init_rx_ring and alc_init_rr_ring leave them: transmit and return rings zero,
+/// every receive descriptor given its buffer, the indexes at their start. Called with the device stopped.
+/// Safety: the block and the receive buffers were allocated by allocDma (BLOCK bytes, CHUNK bytes each) and live
+/// until remove frees them; the device is stopped, so nothing else writes the rings.
+fn ringsInit(a: borrow Alx, r: borrow mut Rings) {
+    unsafe {
+        SliceMut.fromRaw(a.block.add(TX_RING_OFF), RX_RING_OFF - TX_RING_OFF).fill(0); // TX and return rings
+        for (i in 0..RING) {
+            let k = i as usize;
+            let dma = a.rxDma[k / SLOTS_PER_CHUNK as usize] + ((k % SLOTS_PER_CHUNK as usize) * SLOT) as u64;
+            (a.block.add(RX_RING_OFF + k * 8) as *mut u64).writeVolatile(dma);
+        }
+        SliceMut.fromRaw(a.block.add(CMB_OFF), BLOCK - CMB_OFF).fill(0);
+    }
+    r.txProd = 0;
+    r.txCons = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.rrCons = 0;
+    r.rxProd = RING - 1; // alc_init_rx_ring: the last descriptor filled
+}
+
+/// alc_init_locked's programming, after alc_reset: clocks, station address, ring addresses and sizes, moderation, the
+/// queues, flow-control thresholds, DMA, the MAC (not yet enabled: that waits for a link) and the receive filter.
+/// Interrupts stay masked; `enableInterrupts` unmasks them.
+fn hwProgram(a: borrow Alx, rxProd: u32) {
+    let m = a.nif.mac;
+    wr32(a, CLK_GATING_CFG, CLK_GATING_ALL);
+    if (revision(a) >= REV_B0) {
+        wr32(a, IDLE_DECISN_TIMER, IDLE_DECISN_TIMER_DEFAULT_1MS);
+    }
+    wr32(a, PAR0, ((m[2] as u32) << 24) | ((m[3] as u32) << 16) | ((m[4] as u32) << 8) | (m[5] as u32));
+    wr32(a, PAR1, ((m[0] as u32) << 8) | (m[1] as u32));
+    let _ = rd32(a, WOL_CFG); // clear the Wake-on-LAN status, then every Wake-on-LAN feature off
+    wr32(a, WOL_CFG, 0);
+
+    let base = a.blockDma;
+    wr32(a, TX_BASE_ADDR_HI, hi32(base));
+    wr32(a, TDL_HEAD_ADDR_LO, lo32(base + TX_RING_OFF as u64));
+    wr32(a, TDH_HEAD_ADDR_LO, 0); // the high-priority ring is not used
+    wr32(a, TD_RING_CNT, RING);
+    wr32(a, RX_BASE_ADDR_HI, hi32(base));
+    wr32(a, RD0_HEAD_ADDR_LO, lo32(base + RX_RING_OFF as u64));
+    wr32(a, RD_RING_CNT, RING);
+    wr32(a, RX_BUF_SIZE, RX_BUF_SIZE_MAX);
+    wr32(a, RRD0_HEAD_ADDR_LO, lo32(base + RR_RING_OFF as u64));
+    wr32(a, RRD_RING_CNT, RING);
+    wr32(a, CMB_BASE_ADDR_LO, lo32(base + CMB_OFF as u64));
+    wr32(a, SMB_BASE_ADDR_HI, hi32(base + SMB_OFF as u64));
+    wr32(a, SMB_BASE_ADDR_LO, lo32(base + SMB_OFF as u64));
+    wr32(a, DMA_BLOCK, DMA_BLOCK_LOAD);
+    wr16(a, MBOX_RD0_PROD_IDX, truncate<u16>(rxProd)); // alc_init_rx_ring: the buffers are there
+
+    wr32(a, IM_TIMER, usecs(IM_RX_USECS) << IM_TIMER_RX_SHIFT);
+    var master = rd32(a, MASTER_CFG) & ~(MASTER_IM_RX_TIMER_ENB | MASTER_IM_TX_TIMER_ENB);
+    master |= MASTER_SA_TIMER_ENB | MASTER_IM_RX_TIMER_ENB;
+    wr32(a, MASTER_CFG, master);
+    wr32(a, INTR_RETRIG_TIMER, 0);
+    wr32(a, CMB_TD_THRESH, RING / 3);
+    wr32(a, CMB_TX_TIMER, usecs(IM_TX_USECS));
+    wr32(a, SMB_STAT_TIMER, 0);
+    wr32(a, FRAME_SIZE, MAX_FRAMELEN);
+    wr32(a, TSO_OFFLOAD_THRESH, ((MAX_FRAMELEN >> 3) & TSO_OFFLOAD_THRESH_MASK) | TSO_OFFLOAD_ERRLGPKT_DROP_ENB);
+
+    let burstBytes: u32 = 128u32 << a.rdBurst; // alc_dma_burst[]
+    wr32(a, TXQ_CFG, ((burstBytes << TXQ_CFG_TX_FIFO_BURST_SHIFT) & TXQ_CFG_TX_FIFO_BURST_MASK) |
+        TXQ_CFG_TD_BURST_DEFAULT | TXQ_CFG_IP_OPTION_ENB | TXQ_CFG_8023_ENB | TXQ_CFG_ENHANCED_MODE);
+    wr32(a, HQTD_CFG, TXQ_CFG_TD_BURST_DEFAULT | (TXQ_CFG_TD_BURST_DEFAULT << 4) | (TXQ_CFG_TD_BURST_DEFAULT << 8) |
+        HQTD_CFG_BURST_ENB);
+    wr32(a, WRR, WRR_PRI_RESTRICT_NONE | WRR_PRI_DEFAULT | (WRR_PRI_DEFAULT << 8) | (WRR_PRI_DEFAULT << 16) |
+        (WRR_PRI_DEFAULT << 24));
+
+    // Flow-control thresholds: XOFF when the receive FIFO has less than a round trip's room left.
+    var fifo = (rd32(a, SRAM_RX_FIFO_LEN) & SRAM_RX_FIFO_LEN_MASK) * 8;
+    fifo = if (fifo > 8 * 1024) fifo.saturatingSub(RX_FIFO_PAUSE_816X_RSVD) else fifo.saturatingSub(RX_BUF_SIZE_MAX);
+    fifo /= 8;
+    wr32(a, RX_FIFO_PAUSE_THRESH, (fifo & RX_FIFO_PAUSE_THRESH_LO_MASK) |
+        (((RX_FIFO_PAUSE_816X_RSVD / 8) << RX_FIFO_PAUSE_THRESH_HI_SHIFT) & RX_FIFO_PAUSE_THRESH_HI_MASK));
+
+    var rxq = (RXQ_CFG_RD_BURST_DEFAULT << RXQ_CFG_RD_BURST_SHIFT) & RXQ_CFG_RD_BURST_MASK; // RSS off
+    rxq |= (RXQ_CFG_816X_IDT_TBL_SIZE_DEFAULT << RXQ_CFG_816X_IDT_TBL_SIZE_SHIFT) & RXQ_CFG_816X_IDT_TBL_SIZE_MASK;
+    if (!a.fastEther) {
+        rxq |= RXQ_CFG_ASPM_THROUGHPUT_LIMIT_100M;
+    }
+    wr32(a, RXQ_CFG, rxq);
+
+    // DMA: out-of-order completions, 64-byte read completion boundary, no CMB or SMB (silicon bugs), the read burst
+    // from the PCIe maximum read request, a 128-byte write burst (alc(4): larger ones give DMA write errors on these).
+    var dma = DMA_CFG_OUT_ORDER | DMA_CFG_RD_REQ_PRI | DMA_CFG_SMB_DIS;
+    dma |= (a.rdBurst & 7) << DMA_CFG_RD_BURST_SHIFT;
+    dma |= (0u32 & 7) << DMA_CFG_WR_BURST_SHIFT;
+    dma |= (DMA_CFG_RD_DELAY_CNT_DEFAULT << DMA_CFG_RD_DELAY_CNT_SHIFT) & DMA_CFG_RD_DELAY_CNT_MASK;
+    dma |= (DMA_CFG_WR_DELAY_CNT_DEFAULT << DMA_CFG_WR_DELAY_CNT_SHIFT) & DMA_CFG_WR_DELAY_CNT_MASK;
+    dma |= if (revision(a) <= REV_A1) DMA_CFG_RD_CHNL_SEL_2 else DMA_CFG_RD_CHNL_SEL_4;
+    wr32(a, DMA_CFG, dma);
+
+    // The MAC: CRC and padding generated, full duplex and gigabit until the link says otherwise (alc_mac_config);
+    // broadcast and every multicast received (IPv6 neighbour discovery needs multicast); no VLAN tag stripping.
+    var mac = MAC_CFG_TX_CRC_ENB | MAC_CFG_TX_AUTO_PAD | MAC_CFG_FULL_DUPLEX |
+        ((MAC_CFG_PREAMBLE_DEFAULT << MAC_CFG_PREAMBLE_SHIFT) & MAC_CFG_PREAMBLE_MASK) | MAC_CFG_HASH_ALG_CRC32 |
+        MAC_CFG_SPEED_MODE_SW;
+    mac |= if (a.fastEther) MAC_CFG_SPEED_10_100 else MAC_CFG_SPEED_1000;
+    mac &= ~(MAC_CFG_PROMISC | MAC_CFG_VLAN_TAG_STRIP);
+    mac |= MAC_CFG_BCAST | MAC_CFG_ALLMULTI;
+    wr32(a, MAR0, 0xFFFFFFFF);
+    wr32(a, MAR1, 0xFFFFFFFF);
+    wr32(a, MAC_CFG, mac);
+    wr32(a, INTR_MASK, 0);
+    wr32(a, INTR_STATUS, 0xFFFFFFFF);
+}
+
+/// alc_config_msi for single-message MSI: the moderation timer drives MSI retransmission, masked per line.
+fn configMsi(a: borrow Alx) {
+    var ctl = rd32(a, MSI_RETRANS_TIMER) & ~(MSI_RETRANS_TIMER_MASK | MSI_RETRANS_MASK_SEL_LINE);
+    let m = usecs(IM_RX_USECS);
+    ctl |= if (m == 0) 1 else m;
+    wr32(a, MSI_RETRANS_TIMER, ctl | MSI_RETRANS_MASK_SEL_LINE);
+}
+
+/// alc_init_locked's last steps: the causes unmasked, anything pending acknowledged.
+fn enableInterrupts(a: borrow Alx) {
+    wr32(a, INTR_MASK, INTRS);
+    wr32(a, INTR_STATUS, 0xFFFFFFFF);
+    wr32(a, INTR_STATUS, 0);
+}
+
+// ---- The link ----
+
+/// atphy_status: link from BMSR (read twice: its link bit latches low), speed and duplex once the PHY has resolved
+/// them. A fast-Ethernet part that reports gigabit has no usable link (alc_miibus_statchg).
+fn phyLink(a: borrow Alx, linked: bool) -> Link {
+    let down = Link { up: false, speed: 0, fullDuplex: false };
+    let bmsr = phyRead(a, MII_BMSR, linked) | phyRead(a, MII_BMSR, linked);
+    if ((bmsr & BMSR_LINK) == 0) {
+        return down;
+    }
+    let ssr = phyRead(a, ATPHY_SSR, linked);
+    if ((ssr & ATPHY_SSR_SPD_DPLX_RESOLVED) == 0) {
+        return down;
+    }
+    let speed: u32 = match (ssr & ATPHY_SSR_SPEED_MASK) {
+        ATPHY_SSR_1000MBS => 1000,
+        ATPHY_SSR_100MBS => 100,
+        0 => 10,
+        _ => 0,
+    };
+    if (speed == 0 || (speed == 1000 && a.fastEther)) {
+        return down;
+    }
+    return Link { up: true, speed: speed, fullDuplex: (ssr & ATPHY_SSR_DUPLEX) != 0 };
+}
+
+/// alc_miibus_statchg and alc_mac_config: on a change, stop the MAC; with a link, start the queues, program the speed
+/// and duplex and enable the MACs. Returns whether the link changed. From probe (before the worker exists) and the
+/// worker, never both at once.
+fn linkUpdate(a: borrow Alx) -> bool {
+    var linked = false;
+    var speed: u32 = 0;
+    var fdx = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        linked = r.link;
+        speed = r.speed;
+        fdx = r.fullDuplex;
+    }
+    let l = phyLink(a, linked);
+    if (l.up == linked && (!l.up || (l.speed == speed && l.fullDuplex == fdx))) {
+        return false;
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.link = false; // no transmit while the MAC is reprogrammed
+    }
+    stopMac(a);
+    if (l.up) {
+        startQueue(a);
+        var mac = rd32(a, MAC_CFG) & ~(MAC_CFG_FULL_DUPLEX | MAC_CFG_TX_FC | MAC_CFG_RX_FC | MAC_CFG_SPEED_MASK);
+        mac |= MAC_CFG_HASH_ALG_CRC32 | MAC_CFG_SPEED_MODE_SW;
+        mac |= if (l.speed == 1000) MAC_CFG_SPEED_1000 else MAC_CFG_SPEED_10_100;
+        if (l.fullDuplex) {
+            mac |= MAC_CFG_FULL_DUPLEX; // no pause frames: none is advertised
+        }
+        wr32(a, MAC_CFG, mac | MAC_CFG_TX_ENB | MAC_CFG_RX_ENB);
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.link = true;
+        r.speed = l.speed;
+        r.fullDuplex = l.fullDuplex;
+        r.txStalled = 0;
+    } else {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.speed = 0;
+        r.fullDuplex = false;
+    }
+    return true;
+}
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Alx) {
+    var up = false;
+    var speed: u32 = 0;
+    var fdx = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        up = r.link;
+        speed = r.speed;
+        fdx = r.fullDuplex;
+    }
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    if (up) {
+        unsafe {
+            klog(
+                KLOG_INFO, "alx: %s: link up, %u Mb/s, %s duplex\0".ptr as *CChar, name, speed,
+                (if (fdx) "full\0" else "half\0").ptr as *CChar,
+            );
+        }
+    } else {
+        unsafe { klog(KLOG_INFO, "alx: %s: link down\0".ptr as *CChar, name); }
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Receive buffer `i`.
+/// Safety: `i` < RING, so the chunk index is below RX_CHUNKS and the offset inside its CHUNK bytes.
+fn rxSlot(a: borrow Alx, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { a.rxBuf[k / SLOTS_PER_CHUNK as usize].add((k % SLOTS_PER_CHUNK as usize) * SLOT) };
+}
+
+/// Transmit buffer of descriptor `i`.
+/// Safety: i % TX_SLOTS is below TX_SLOTS, so the chunk index is below TX_CHUNKS and the offset inside its CHUNK bytes.
+fn txSlot(a: borrow Alx, i: u32) -> *mut u8 {
+    let k = (i % TX_SLOTS) as usize;
+    return unsafe { a.txBuf[k / SLOTS_PER_CHUNK as usize].add((k % SLOTS_PER_CHUNK as usize) * SLOT) };
+}
+
+fn txSlotDma(a: borrow Alx, i: u32) -> u64 {
+    let k = (i % TX_SLOTS) as usize;
+    return a.txDma[k / SLOTS_PER_CHUNK as usize] + ((k % SLOTS_PER_CHUNK as usize) * SLOT) as u64;
+}
+
+/// One received frame (alc_rxeof): `segments` receive buffers from descriptor `first`, `status` its return
+/// descriptor's status. A good single-buffer frame is copied into a fresh cluster and handed up (without its CRC: the
+/// controller cannot strip it); the buffers stay where they are.
+/// Safety: `first` < RING (rxProcess checks it) and a buffer holds RX_BUF_SIZE_MAX bytes, at least `length`; a cluster
+/// has MCLBYTES - NET_HEADROOM bytes after its data pointer; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Alx, open: bool, first: u32, segments: u32, status: u32) {
+    let stats = borrow a.nif.stats;
+    if ((status & (RRD_ERR_SUM | RRD_ERR_LENGTH)) != 0 &&
+        (status & (RRD_ERR_CRC | RRD_ERR_ALIGN | RRD_ERR_TRUNC | RRD_ERR_RUNT)) != 0) {
+        stats.rx_errors.fetchAdd(1);
+        return;
+    }
+    let bytes = status & RRD_LEN_MASK;
+    if (!open || segments != 1 || bytes < ETH_HLEN + ETHER_CRC_LEN || bytes > RX_BUF_SIZE_MAX) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame split over buffers (no jumbo frames)
+        return;
+    }
+    let length = bytes - ETHER_CRC_LEN;
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize).copyFrom(Slice.fromRaw(rxSlot(a, first) as *u8, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// alc_rxintr: the return ring's valid descriptors, oldest first, at most RX_BUDGET; then the receive descriptors
+/// they used go back to the device. A descriptor naming no buffer, or one past the ring, makes the worker restart the
+/// device (alc(4) resets on it too).
+/// Safety: the return ring lies in the block at RR_RING_OFF, RING descriptors of 16 bytes, and rrCons < RING.
+@context(irq)
+fn rxProcess(a: borrow Alx, r: borrow mut Rings) {
+    var n: u32 = 0;
+    var moved = false;
+    while (n < RX_BUDGET) {
+        let rrd = unsafe { a.block.add(RR_RING_OFF + r.rrCons as usize * 16) };
+        let statusWord = unsafe { Ptr.toBorrow(rrd.add(12) as *AtomicU32) };
+        let status = statusWord.loadWith(LoadOrdering.Acquire);
+        if ((status & RRD_VALID) == 0) {
+            break;
+        }
+        let info = unsafe { (rrd as *u32).readVolatile() };
+        let segments = (info >> 16) & 0xF;
+        let first = (info >> 20) & 0xFFF;
+        if (segments == 0 || first >= RING) {
+            r.reset = RESET_RX_SEGS;
+            break;
+        }
+        deliver(a, r.rxOpen, first, segments, status);
+        statusWord.storeWith(0, StoreOrdering.SequentiallyConsistent); // the return descriptor is the device's again
+        r.rrCons = (r.rrCons + 1) % RING;
+        r.rxProd = (r.rxProd + segments) % RING;
+        moved = true;
+        n += 1;
+    }
+    if (moved) {
+        wr16(a, MBOX_RD0_PROD_IDX, truncate<u16>(r.rxProd));
+    }
+}
+
+/// alc_txeof: descriptors up to the device's consumer index are done. A transmit buffer is reused, never freed.
+@context(irq)
+fn txReclaim(a: borrow Alx, r: borrow mut Rings) {
+    if (r.txUsed == 0) {
+        return;
+    }
+    let hw = rd16(a, MBOX_TD_PRI0_CONS_IDX) as u32;
+    if (hw >= RING) {
+        return; // not an index: a device that has gone away reads all ones
+    }
+    while (r.txCons != hw && r.txUsed > 0) {
+        r.txCons = (r.txCons + 1) % RING;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// The interface's transmit: the frame is copied into its descriptor's buffer and the producer index moved
+/// (alc_encap, alc_start_tx). Consumes the packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Alx, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn alxTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Alx) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            txReclaim(a, r);
+            if (r.txUsed >= TX_SLOTS - 1) {
+                rc = -ENOBUFS;
+            } else {
+                let i = r.txProd;
+                let slot = txSlot(a, i);
+                var at: usize = 0;
+                var c = m;
+                while (!c.isNull()) {
+                    let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+                    let n = part.len as usize;
+                    if (n > 0) {
+                        unsafe { SliceMut.fromRaw(slot.add(at), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+                        at += n;
+                    }
+                    c = part.next;
+                }
+                unsafe {
+                    let d = a.block.add(TX_RING_OFF + i as usize * 16);
+                    (d.add(8) as *mut u64).writeVolatile(txSlotDma(a, i));
+                    (d as *mut u32).writeVolatile(total & TD_BUFLEN_MASK);
+                    // The flags word last, with a full fence: the descriptor is complete before the index moves.
+                    Ptr.toBorrow(d.add(4) as *AtomicU32).storeWith(TD_EOP, StoreOrdering.SequentiallyConsistent);
+                }
+                r.txProd = (i + 1) % RING;
+                r.txUsed += 1;
+                wr16(a, MBOX_TD_PRI0_PROD_IDX, truncate<u16>(r.txProd));
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn alxRelease(nif: *mut netif) {
+    let state: Box<Alx, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Alx) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_SLOTS (a statistic).
+/// Safety: as alxTransmit; `capacity` is the caller's.
+@callback
+fn alxTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Alx) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_SLOTS); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: alxTransmit, release: alxRelease, tx_pending: alxTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// The MSI handler (alc_intr and alc_int_task): acknowledge with interrupts held off, take the rings, look again,
+/// then interrupts on. A DMA or transmit-queue error leaves them off and the worker restarts the device.
+/// Safety: registered by probe with the device's Alx, which outlives the vector (remove disables MSI and waits for
+/// the handler before the state can go).
+@callback
+@context(irq)
+fn alxIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Alx) };
+    var status = rd32(a, INTR_STATUS);
+    if ((status & INTRS) == 0) {
+        return;
+    }
+    var fatal = false;
+    var rounds: u32 = 0;
+    while ((status & INTRS) != 0 && rounds < 4) {
+        wr32(a, INTR_STATUS, status | INTR_DIS_INT);
+        {
+            var guard = a.state.lock();
+            let r = guard.data();
+            if (r.running) {
+                rxProcess(a, r);
+                txReclaim(a, r);
+                if ((status & INTR_FATAL) != 0 && r.reset == 0) {
+                    r.reset = if ((status & INTR_DMA_RD_TO_RST) != 0) RESET_DMA_READ
+                        else if ((status & INTR_DMA_WR_TO_RST) != 0) RESET_DMA_WRITE
+                        else RESET_TXQ;
+                }
+                fatal = r.reset != 0;
+            }
+        }
+        if (fatal) {
+            return; // interrupts stay disabled until the worker has restarted the device
+        }
+        status = rd32(a, INTR_STATUS);
+        rounds += 1;
+    }
+    wr32(a, INTR_STATUS, 0x7FFFFFFF);
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_RX_SEGS => "a receive descriptor named no buffer\0",
+        RESET_DMA_READ => "DMA read error\0",
+        RESET_DMA_WRITE => "DMA write error\0",
+        RESET_TXQ => "transmit queue reset\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device after an error (alc_init_locked from alc_int_task or alc_watchdog): stopped, reset, the rings
+/// started over (what was queued to send is lost), programmed again, the link found again.
+/// Safety: from the worker; `a.vector` is the device.s MSI vector, which probe got.
+fn restart(a: borrow Alx, reason: u32) {
+    unsafe {
+        klog(
+            KLOG_WARN, "alx: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+            resetReason(reason),
+        );
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.link = false;
+        r.speed = 0;
+    }
+    let _ = hwStop(a);
+    unsafe { synchronize_irq(truncate<u32>(a.vector)); }
+    let _ = hwReset(a);
+    configMsi(a);
+    var prod: u32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        ringsInit(a, r);
+        r.reset = 0;
+        prod = r.rxProd;
+    }
+    hwProgram(a, prod);
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    enableInterrupts(a);
+    if (linkUpdate(a)) {
+        logLink(a);
+    }
+}
+
+/// One pass of the worker: the rings (an interrupt that was not delivered loses nothing for longer than a pass), the
+/// transmit watchdog, a restart owed, and every LINK_POLLS passes the PHY.
+fn poll(a: borrow Alx, pass: u32) {
+    var reset: u32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+                if (r.txStalled >= TX_HUNG_POLLS && r.reset == 0) {
+                    r.reset = RESET_TX_HUNG;
+                }
+            }
+            reset = r.reset;
+        }
+    }
+    if (reset != 0) {
+        restart(a, reset);
+        return;
+    }
+    if (pass % LINK_POLLS == 0 && linkUpdate(a)) {
+        logLink(a);
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Alx, which remove keeps until thread_join has returned.
+@callback
+fn alxWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Alx) };
+    var pass: u32 = 0;
+    while (a.stopping.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopping.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        pass = pass.wrappingAdd(1);
+        poll(a, pass);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's name and abilities from its id (alc_attach's switch).
+fn model(device: u16) -> *CChar {
+    let text = match (device) {
+        AR8161 => "Atheros AR8161\0",
+        AR8162 => "Atheros AR8162 (fast Ethernet)\0",
+        AR8171 => "Atheros AR8171\0",
+        AR8172 => "Atheros AR8172 (fast Ethernet)\0",
+        E2200 => "Killer E2200\0",
+        E2400 => "Killer E2400\0",
+        E2500 => "Killer E2500\0",
+        _ => "AR816x\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// The device's state, with nothing allocated yet.
+fn makeAlx(pdev: *mut pci_device) -> Result<Box<Alx, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("alx\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        speed: 0,
+        fullDuplex: false,
+        reset: 0,
+        txProd: 0,
+        txCons: 0,
+        txUsed: 0,
+        txStalled: 0,
+        rrCons: 0,
+        rxProd: 0,
+    })?;
+    return Box.createIn(KernelHeap {}, Alx {
+        pdev: pdev,
+        bar: 0,
+        rev: 0,
+        fastEther: false,
+        linkWar: false,
+        rdBurst: 0,
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 16],
+        rxDma: [0; 16],
+        txBuf: [0 as *mut u8; 4],
+        txDma: [0; 4],
+        vector: -1,
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The rings' memory: the descriptor block and the buffers, every piece below 4 GiB. False when any is missing.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocDma(a: borrow mut Alx) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(dev, BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    if (a.block.isNull()) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (its engines stopped, or never started).
+fn freeDma(a: borrow mut Alx) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Alx) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Alx) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let p = Ptr.toBorrow(pdev as *pci_device);
+    let name = Pci.nameOf(pdev);
+    a.rev = p.revision;
+    a.fastEther = p.device == AR8162 || p.device == AR8172;
+    a.linkWar = p.device == AR8161 && p.subsys_vendor == VENDOR_ATHEROS && p.subsys_id == 0x0091 && p.revision == 0;
+
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 32) != 0) {
+        klog(KLOG_ERROR, "alx: %s: cannot limit DMA to 32 bits\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.bar = pci_map_bar(pdev, 0);
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "alx: %s: cannot map BAR0\0".ptr as *CChar, name);
+        return -EIO;
+    }
+
+    // The PCIe maximum read request size sets the DMA read burst (alc_attach), at most 1024 bytes.
+    let exp = pci_find_capability(pdev as *pci_device, PCI_CAP_ID_EXP, 0);
+    if (exp != 0) {
+        let ctl = pci_cfg_read16(pdev as *pci_device, exp as u16 + 8) as u32;
+        let rd = (ctl & 0x7000) >> 12;
+        a.rdBurst = if (rd > 3) 3 else rd;
+    }
+    initPcie(a);
+    phyReset(a);
+    stopMac(a);
+    let _ = hwReset(a);
+    var mac: [u8; 6] = [0; 6];
+    readMac(a, mut mac[..]);
+    klog(
+        KLOG_INFO, "alx: %s: %s, PCI rev 0x%02x, chip rev 0x%x, FIFO %u/%u bytes, read request %u bytes\0".ptr as *CChar,
+        name, model(p.device), p.revision as u32, rd32(a, MASTER_CFG) >> MASTER_CHIP_REV_SHIFT,
+        rd32(a, SRAM_TX_FIFO_LEN) * 8, rd32(a, SRAM_RX_FIFO_LEN) * 8, 128u32 << a.rdBurst,
+    );
+    if (!usableMac(mac[..])) {
+        klog(
+            KLOG_ERROR, "alx: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "alx: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+
+    // One MSI message. AR816x parts do not raise MSI while PCI_COMMAND's interrupt-disable bit is set (alc_attach's
+    // comment; FreeBSD's pci(4) leaves it clear for them), and pci_msi_enable sets it: clear it again.
+    a.vector = pci_msi_enable(pdev, alxIrq, raw as *mut void, "alx\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        klog(KLOG_ERROR, "alx: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, a.vector);
+        return a.vector;
+    }
+    let command = pci_cfg_read16(pdev as *pci_device, PCI_COMMAND);
+    pci_cfg_write16(pdev as *pci_device, PCI_COMMAND, command & ~PCI_COMMAND_INTX_OFF);
+    configMsi(a);
+
+    // alc_init_locked: stop, reset, rings, program; then the PHY's autonegotiation (alc_mediachange_locked).
+    let a2 = Ptr.toBorrow(raw as *Alx);
+    let _ = hwStop(a2);
+    let _ = hwReset(a2);
+    var prod: u32 = 0;
+    {
+        var guard = a2.state.lock();
+        let r = guard.data();
+        ringsInit(a2, r);
+        prod = r.rxProd;
+    }
+    hwProgram(a2, prod);
+    phyAutoneg(a2);
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    var polls: u32 = 0;
+    while (polls < LINK_WAIT_POLLS) {
+        let _ = linkUpdate(a2);
+        {
+            var guard = a2.state.lock();
+            if (guard.data().link) {
+                break;
+            }
+        }
+        thread_sleep_ns(POLL_NS);
+        polls += 1;
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;               // no offloads
+    {
+        var guard = b.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    let a3 = Ptr.toBorrow(raw as *Alx);
+    enableInterrupts(a3);
+    klog(
+        KLOG_INFO, "alx: %s: %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar, name,
+        borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        mac[4] as u32, mac[5] as u32, a3.vector,
+    );
+    logLink(a3);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "alx: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        let _ = hwStop(a3);
+        {
+            var guard = a3.state.lock();
+            let r = guard.data();
+            r.running = false;
+        }
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(alxWorker, raw as *mut void, "alx\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "alx: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Alx) {
+    let a = Ptr.toBorrowMut(raw);
+    var idle = true;
+    if (a.bar != 0) {
+        idle = hwStop(Ptr.toBorrow(raw as *Alx));
+    }
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        freeDma(a);
+    } else {
+        device_retain_dma(Pci.deviceOf(pdev)); // the engines did not stop: never probe it again (U14)
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn alxProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeAlx(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Alx, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (alxRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Alx.
+@callback
+fn alxRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Alx;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Alx) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    a.stopping.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    let idle = hwStop(a);
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // Engines still running: the memory stays theirs, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "alx: %s: retaining RX/TX DMA: the engines did not stop\0".ptr as *CChar,
+                Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    freeDma(unsafe { Ptr.toBorrowMut(raw) });
+    unsafe {
+        device_unmap_mmio(a.bar);
+        // The creator's reference; alxRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+/// The AR816x family alc(4) drives with the same code: the E2200 first.
+static IDS: [pci_id; 8] = [
+    pci_id { vendor: VENDOR_ATHEROS, device: E2200 },
+    pci_id { vendor: VENDOR_ATHEROS, device: E2400 },
+    pci_id { vendor: VENDOR_ATHEROS, device: E2500 },
+    pci_id { vendor: VENDOR_ATHEROS, device: AR8161 },
+    pci_id { vendor: VENDOR_ATHEROS, device: AR8162 },
+    pci_id { vendor: VENDOR_ATHEROS, device: AR8171 },
+    pci_id { vendor: VENDOR_ATHEROS, device: AR8172 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "alx\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: alxProbe,
+    remove: alxRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("alx_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("alx_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

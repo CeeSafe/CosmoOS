@@ -1,0 +1,69 @@
+// The network device API for CeeSafe drivers (roadmap 2.0 SA4; kernel/include/kernel/netif.h, mbuf.h). A NIC driver
+// embeds a struct netif by value in its state (made zero-filled in a KernelHeap box, never moved), fills its name,
+// address, MTU, operations and `priv` before netif_register, and hands received frames to netif_rx. The operations
+// table is a read-only static (CeeSafe ADR 0091); its release callback frees the state once the last reference to the
+// interface is gone. Every function here is exported by the kernel.
+
+@header("kernel/netif.h", "kernel/mbuf.h")
+extern "C" {
+    public struct netif_stats {
+        rx_dropped: AtomicU64;
+        rx_errors: AtomicU64;
+        tx_dropped: AtomicU64;
+        tx_errors: AtomicU64;
+    }
+    public struct netif_ops {
+        transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
+        release: extern "C" fn(*mut netif);
+        tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
+    }
+    public struct netif {
+        obj: kobject;
+        name: [u8; 8];
+        mac: [u8; 6];
+        mtu: u32;
+        flags: u32;
+        ops: *netif_ops;
+        priv: *mut void;
+        caps: u32;
+        stats: netif_stats;
+    }
+    public struct mbuf_pkt {
+        len: u32;
+    }
+    public struct mbuf {
+        next: *mut mbuf;
+        data: *mut u8;
+        len: u32;
+        size: u32;
+        pkt: mbuf_pkt;
+    }
+
+    // Registration configures the interface (DHCP), which may sleep; so does unregistering.
+    @effects(sleep)
+    fn netif_register(nif: *mut netif) -> i32;
+    @effects(sleep)
+    fn netif_unregister(nif: *mut netif);
+    @effects(sleep)
+    fn netif_set_up(nif: *mut netif, up: bool);
+    // A referenced interface by name, or null; the reference is dropped with kobject_put (netif.h's netif_put).
+    @effects(sleep)
+    fn netif_find(name: *CChar) -> *mut netif;
+    // Driver to stack: takes the packet, any context (netif.h).
+    @effects()
+    fn netif_rx(nif: *mut netif, m: *mut mbuf);
+    // The mbuf pool is a slab cache under an irqsave lock: taking a cluster or freeing a chain never sleeps, and
+    // e1000e.c does both from its interrupt handler.
+    @effects()
+    fn m_getcl() -> *mut mbuf;
+    @effects()
+    fn m_freem(m: *mut mbuf);
+}
+
+/// netif.h's NETIF_AUTOCONF: a NIC driver's interface, IPv4 from fw_cfg or DHCP at registration.
+public const NETIF_AUTOCONF: u32 = 128;
+/// mbuf.h's MCLBYTES, and the headroom m_getcl leaves before a cluster's data (NET_HEADROOM).
+public const MCLBYTES: u32 = 2048;
+public const NET_HEADROOM: u32 = 128;
+/// ether.h's ETH_HLEN.
+public const ETH_HLEN: u32 = 14;
