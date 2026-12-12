@@ -6,10 +6,11 @@
 // back (fbcon_detach repaints the console's text). A panic meanwhile still shows: in panic mode fbcon calls the surface's
 // panic_flush, which copies the rows it drew onto the real screen.
 //
-// A read at offset 0 returns the screen's shape, 16 bytes (uapi/cosmo/input.h): width, height and pitch (u32 each,
-// little-endian), then the red, green and blue fields' shifts (u8 each) and a zero byte; pixels are 32 bits. A write
-// at offset N puts its bytes at byte N of the screen (row y, column x is N = y * pitch + x * 4); it must lie inside
-// pitch * height bytes. The boot framebuffer only: with a display driver's surface (virtio-gpu) the device refuses to
+// A read returns the screen's shape, 16 bytes: width, height and pitch (u32 each, little-endian), then the red, green
+// and blue fields' shifts (u8 each) and a zero byte; pixels are 32 bits. A write is a byte offset N into the screen
+// (u64, little-endian; row y, column x is N = y * pitch + x * 4), then the bytes that go there; they must lie inside
+// pitch * height bytes. Nothing here depends on the file's position: a device is not seekable, and a program whose
+// libc has no pread (CosmoOS's) uses plain reads and writes. The boot framebuffer only: with a display driver's surface (virtio-gpu) the device refuses to
 // open (ENODEV), and with no screen at all.
 
 @header("kernel/bootinfo.h", "kernel/console.h", "kernel/cred.h", "kernel/errno.h", "kernel/fbcon.h", "kernel/kmalloc.h",
@@ -215,15 +216,13 @@ unsafe fn release(vn: *mut vnode, f: *mut file) {
     spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
 }
 
-/// The screen's shape at offset 0; nothing after it.
+/// The screen's shape, whatever the offset.
 /// Safety: `buf` is `len` writable kernel bytes.
 @export("display_read_file")
 unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
     let _ = vn;
     let _ = f;
-    if (off != 0) {
-        return 0;
-    }
+    let _ = off;
     if (len < SHAPE) {
         return -EINVAL;
     }
@@ -241,16 +240,26 @@ unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: 
     return truncate<i64>(SHAPE);
 }
 
-/// Pixels, at a byte offset into the screen.
+/// A byte offset into the screen (u64, little-endian), then pixels for it.
 /// Safety: `buf` is `len` readable kernel bytes; the opener's file (SCREEN is mapped while OPEN).
 @export("display_write_file")
 unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
     let _ = vn;
     let _ = f;
-    if (SCREEN.isNull() || off > BYTES as u64 || len > BYTES - off as usize) {
+    let _ = off;
+    if (SCREEN.isNull() || len < 8) {
         return -EINVAL;
     }
-    let _ = memcpy((SCREEN as usize + off as usize) as *mut void, buf, len);
+    let head = Ptr.toBorrow(buf as *[u8; 8]);
+    var at: u64 = 0;
+    for (i in 0..8) {
+        at = at | ((head[i] as u64) << truncate<u64>(i as u64 * 8));
+    }
+    let n = len - 8;
+    if (at > BYTES as u64 || n > BYTES - at as usize) {
+        return -EINVAL;
+    }
+    let _ = memcpy((SCREEN as usize + at as usize) as *mut void, (buf as usize + 8) as *void, n);
     return truncate<i64>(len);
 }
 
