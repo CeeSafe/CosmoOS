@@ -29,6 +29,7 @@ links its own copy of the runtime, built with the module flags, and the
 driver floor (drivers/ceesafe/driver_floor.c, which has its ceesafe_panic):
 
   drivers/virtio/virtio_rng.cee     -> drivers/virtio/virtio_rng.c   (module virtio_rng)
+  drivers/network/alx.cee           -> drivers/network/alx.c         (module alx)
   (every module)                    -> drivers/ceesafe/ceesafe_rt_core.c
 
 The compiler is pinned (CEESAFEC_VERSION): generated C is a pure function of
@@ -599,7 +600,8 @@ RUNTIME = [("ceesafe/rt.h", "kernel/include/ceesafe/rt.h"), ("ceesafe/foreign.h"
 ASYNC_RUNTIME = ("ceesafe_rt_async.c", "kernel/ceesafe/ceesafe_rt_async.c")
 
 # The device API every CeeSafe driver module is compiled with (drivers/ceesafe/README.md).
-DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee"]
+DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee", "drivers/ceesafe/pci.cee",
+              "drivers/ceesafe/netif.cee"]
 
 # Each CeeSafe driver module: its name, its driver source, the C it generates, what it is, and its COSMO_MODULE
 # entry (kernel/include/kernel/module.h): version, dependencies (comma separated) and capabilities. The source exports
@@ -607,6 +609,8 @@ DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee"]
 MODULES = [
     ("virtio_rng", "drivers/virtio/virtio_rng.cee", "drivers/virtio/virtio_rng.c",
      "The virtio entropy device (module virtio_rng)", "1.0", "virtio", "MODULE_CAP_DRIVER"),
+    ("alx", "drivers/network/alx.cee", "drivers/network/alx.c",
+     "Qualcomm Atheros AR816x and Killer E2200/E2400/E2500 Ethernet (module alx)", "1.0", "", "MODULE_CAP_DRIVER"),
 ]
 MODULE_RUNTIME = ("ceesafe_rt_core.c", "drivers/ceesafe/ceesafe_rt_core.c")
 # The driver template (drivers/ceesafe/README.md): never built, but checked with the device API on every run but the
@@ -615,7 +619,7 @@ TEMPLATE = "drivers/ceesafe-template/template.cee"
 
 MODULE_BANNER = """/*
  * {name} - {title}, generated from {source}
- * and the device API (drivers/ceesafe/driver.cee, virtio.cee).
+ * and the device API (drivers/ceesafe/driver.cee, virtio.cee, pci.cee, netif.cee).
  *
  * GENERATED: do not edit. Change {source} and run `make cee`
  * (scripts/cee-gen.py), which compiles it with the pinned ceesafec. The

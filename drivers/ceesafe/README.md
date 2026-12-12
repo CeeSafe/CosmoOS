@@ -1,14 +1,17 @@
 # Driver modules in CeeSafe
 
 Roadmap 2.0 SA4: drivers are written in CeeSafe and built as ordinary
-signed modules. The first is `virtio_rng` (`drivers/virtio/virtio_rng.cee`).
+signed modules. The first is `virtio_rng` (`drivers/virtio/virtio_rng.cee`);
+the first PCI one is `alx` (`drivers/network/alx.cee`), an Ethernet
+driver. A PCI driver's registration is a `static mut pci_driver` whose
+initialiser names its `@callback` probe and remove and its id table.
 
 ## What a CeeSafe module is made of
 
 | Part | Where | What it is |
 |---|---|---|
 | The driver | `drivers/<bus>/<name>.cee` | probe, remove, the device's state, and two exports: `<name>_module_init` and `<name>_module_shutdown` |
-| The device API | `drivers/ceesafe/driver.cee`, `virtio.cee` | the kernel's structs and functions a driver uses, imported from its headers (never redefined), with the safe wrappers over them |
+| The device API | `drivers/ceesafe/driver.cee`, `virtio.cee`, `pci.cee`, `netif.cee` | the kernel's structs and functions a driver uses, imported from its headers (never redefined), with the safe wrappers over them: the device core, virtio, the PCI bus (driver registration, BARs, configuration space, MSI, DMA) and network interfaces (`netif`, mbufs) |
 | The kernel library | in ceesafec (`--kernel cosmoos`) | `KernelHeap`, `SpinLock`, `IrqSpinLock`, `Mutex`, `KRef` and the rest (`docs/build/ceesafe.md`) |
 | The module entry | generated | `scripts/cee-gen.py` compiles the driver with the device API into one C file and appends its `COSMO_MODULE` line from `MODULES` |
 | The runtime | generated | `drivers/ceesafe/ceesafe_rt_core.c`, CeeSafe's runtime, compiled once with the module flags and linked into every CeeSafe module |
