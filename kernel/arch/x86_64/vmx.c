@@ -1011,6 +1011,7 @@ static void save_guest_state(struct arch_hv_vcpu *v)
 static void inject_pending(struct arch_hv_vcpu *v)
 {
     v->irq_taken = false;
+    vmwrite(VMCS_ENTRY_INTR_INFO, 0);   /* none left by an entry abandoned for a stop */
     if (g_cpu_ctls & CPU_USE_TPR_SHADOW) {   /* vlapic.cee's, at most the TPR's class as entry requires */
         uint32_t thr = v->vapic[0xFF0 / 4] & 15u, cls = (v->vapic[0x80 / 4] >> 4) & 15u;
         vmwrite(VMCS_TPR_THRESHOLD, thr < cls ? thr : cls);
@@ -1022,8 +1023,7 @@ static void inject_pending(struct arch_hv_vcpu *v)
         if (v->pending_event & VMX_ENTRY_INTR_ERR_VALID)
             vmwrite(VMCS_ENTRY_EXCEPTION_ERR, v->pending_error);
         vmwrite(VMCS_ENTRY_INSTR_LEN, v->pending_len);
-        v->pending_event = 0;
-        return;
+        return;   /* kept until an entry delivers it: an abandoned one does not */
     }
     if (v->offered < 0)
         return;
@@ -1270,8 +1270,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     load_guest_state(v);
     inject_pending(v);
 
-    /*
-     * The stop handshake, inside IRQs-off and immediately around the entry
+    /* The stop handshake, inside IRQs-off and immediately around the entry
      * (kernel/hvkick.h): publish that this CPU is entering, then look once
      * more for a stop. A stop set before that look means we do not enter at
      * all; one set after it leaves the IPI pending, and PIN_EXT_INTR_EXITING
@@ -1306,6 +1305,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         wrmsr(swapped[i], *slots[i]);
     }
     uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
+    v->pending_event = 0;   /* delivered, or cut short and read back below */
     for (int i = 0; i < swaps; i++) {
         *slots[i] = rdmsr(swapped[i]);
         wrmsr(swapped[i], host_msrs[i]);

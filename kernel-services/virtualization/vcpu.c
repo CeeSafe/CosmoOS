@@ -257,11 +257,11 @@ static int vcpu_run_bounded(struct vcpu *v, struct cosmo_vm_exit *x, unsigned ma
         if (rc)
             break;
         v->exits++;
-        /* What the guest took, which need not be what this entry
-         * offered: a controller that holds an interrupt across entries
-         * can deliver one offered several entries ago. */
+        /* What the guest took, which need not be what this entry offered (a controller
+         * that holds an interrupt across entries can deliver one offered entries ago);
+         * nothing, from an entry abandoned for a stop (roadmap 2.0 VM5: a lost vector). */
         int delivered = arch_hv_vcpu_irq_delivered(v->arch);
-        if (delivered >= 0)
+        if (delivered >= 0 && e.kind != HV_EXIT_STOPPED)
             vintr_clear(v, delivered);
 
         /* The backend answered the access itself -- a guest talking to
