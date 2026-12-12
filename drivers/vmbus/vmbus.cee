@@ -248,6 +248,8 @@ struct Slot {
     bouncePa: u64;
     reading: bool;
     length: u32;
+    /// Its answer is being copied out of the bounce buffer: the slot is not free yet (complete).
+    completing: bool;
 }
 
 /// A storage controller: its channel, its rings, its request slots, and the synchronous request's answer.
@@ -989,23 +991,33 @@ unsafe fn complete(c: *mut Controller, id: u64, v: Slice<u8>) {
     if (id == 0 || id > SLOTS as u64) {
         return;
     }
+    // The slot is given back only after its data is out of the bounce buffer: freed first, a submit on another CPU
+    // took it and wrote the next request's data into that buffer (or the host DMAed the next read into it) under
+    // the copy, and a read got another request's bytes (roadmap 2.0 VM5: Windows Setup's corrupted files).
+    let k = truncate<usize>(id) - 1;
     let s = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
-    let slot = borrow mut ctl.slots[truncate<usize>(id) - 1];
+    let slot = borrow mut ctl.slots[k];
     let b = slot.b;
-    slot.b = 0 as *mut bio;
+    if (b.isNull() || slot.completing) {
+        spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
+        return;
+    }
+    slot.completing = true;
     let reading = slot.reading;
     let length = slot.length as usize;
     let bounce = slot.bounce;
     spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
-    if (b.isNull()) {
-        return;
-    }
     let srb = v[14] & 0x3F;
     let ok = get32(v, 0) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading));
     if (ok && reading) {
         let buf = Ptr.toBorrow(b as *bio).buf as *mut u8;
         SliceMut.fromRaw(buf, length).copyFrom(Slice.fromRaw(bounce as *u8, length));
     }
+    let s2 = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
+    let done = borrow mut ctl.slots[k];
+    done.b = 0 as *mut bio;
+    done.completing = false;
+    spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s2);
     bio_complete(b, if (ok) 0 else -EIO);
 }
 
@@ -1047,7 +1059,7 @@ unsafe fn submit(bd: *mut blkdev, b: *mut bio) -> i32 {
     let s = spin_lock_irqsave(borrow mut ctl.lock as *mut spinlock_t);
     var free = SLOTS;
     for (i in 0..SLOTS) {
-        if (ctl.slots[i].b.isNull()) {
+        if (ctl.slots[i].b.isNull() && !ctl.slots[i].completing) {
             free = i;
             break;
         }
