@@ -97,6 +97,9 @@ size_t strlen(const char *s);
  * EFI memory type. Falls back to EfiLoaderData if the firmware rejects a
  * loader-defined type; `*fallback_used` is set in that case. */
 EFI_STATUS alloc_pages_low(UINTN pages, uint32_t type, EFI_PHYSICAL_ADDRESS *out, bool *fallback_used);
+/* Whether the firmware named `vendor` (FirmwareVendor) must not be given the
+ * loader-defined memory types: all but EDK II (memory_types.cee). */
+bool firmware_breaks_on_os_types(const CHAR16 *vendor);
 
 /* elf.c */
 #define ELF_MAX_SEGMENTS 8

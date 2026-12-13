@@ -51,6 +51,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/memory/buddy.c \
 	kernel/memory/pmm.c \
 	kernel/memory/bootframes.c \
+	kernel/memory/directmap.c \
 	kernel/memory/vmm.c \
 	kernel/memory/slab.c \
 	kernel/memory/kmalloc.c \
@@ -212,6 +213,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/vfs_dir.c \
 	kernel-services/vfs/fsctl.c \
 	kernel-services/vfs/blkctl.c \
+	kernel-services/input/input.c \
+	kernel-services/input/display.c \
 	kernel-services/vfs/mountns.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/vfs/pagecache.c \
@@ -317,6 +320,7 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi.c \
 	drivers/acpi/acpi_parse.c \
 	drivers/pci/pci.c \
+	drivers/pci/pch_usb.c \
 	drivers/vmbus/vmbus.c \
 	kernel/iommu/iommu.c \
 	kernel/iommu/pt.c \

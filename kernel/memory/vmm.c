@@ -8,6 +8,7 @@
 
 #include <kernel/asid.h>
 #include <kernel/bootinfo.h>
+#include <kernel/directmap.h>
 #include <kernel/completion.h>
 #include <kernel/errno.h>
 #include <kernel/futex.h>
@@ -177,20 +178,9 @@ static void map_kernel_image(const struct cosmoboot_info *info)
 
 static void map_direct_map(const struct cosmoboot_info *info)
 {
-    uint32_t n;
-    const struct cosmoboot_mem_entry *map = bootinfo_mem_map(&n);
     paddr_t limit = page_align_up(bootinfo_phys_limit());
 
-    for (uint32_t i = 0; i < n; i++) {
-        if (!bootinfo_mem_type_is_ram(map[i].type))
-            continue;
-        int rc = arch_mmu_map(&kernel_space.mmu, (vaddr_t)info->hhdm_base + map[i].base, map[i].base,
-                              map[i].length, VM_PROT_RW, VM_CACHE_WB,
-                              ARCH_MMU_MAP_LARGE | ARCH_MMU_MAP_GLOBAL);
-        if (rc)
-            panic("vmm: cannot map direct map for 0x%llx+0x%llx (%d)",
-                  (unsigned long long)map[i].base, (unsigned long long)map[i].length, rc);
-    }
+    vmm_map_direct_map(info->hhdm_base, info->hhdm_size);   /* RAM and the framebuffer (directmap.cee) */
 
     struct vm_region *r = region_new((vaddr_t)info->hhdm_base, (size_t)limit, VM_PROT_RW, VM_CACHE_WB,
                                      VM_REGION_PHYS, 0, 0, "direct-map");

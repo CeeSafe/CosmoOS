@@ -1,0 +1,154 @@
+// modreloc.cee - x86-64 relocations for ET_REL kernel modules (arch/module.h), in CeeSafe.
+//
+// Modules are compiled like the kernel (-mcmodel=kernel, non-PIC) and live inside the top 2 GiB, so clang emits only
+// R_X86_64_64, PC32, PLT32 (a direct call; there is no PLT), 32 and 32S. GOT-relative forms never appear for non-PIC
+// code and are refused, as is anything else. Every write goes through the read-write mapping of the target section
+// while it is still RW; the caller flips protections afterwards. The section is a slice of its size, so a relocation
+// can write nowhere else; module.c's caller checks nothing more.
+
+@header("arch/module.h")
+extern "C" {
+    struct elf64_rela {
+        r_offset: u64;
+        r_info: u64;
+        r_addend: i64;
+    }
+    /// An entry is three 64-bit words, read as such below: the ELF64 layout, checked against the C compiler's.
+    @cvalue("sizeof(struct elf64_rela)")
+    const RELA_SIZE: usize = 24;
+    @cvalue("offsetof(struct elf64_rela, r_info)")
+    const INFO_AT: usize = 8;
+    @cvalue("offsetof(struct elf64_rela, r_addend)")
+    const ADDEND_AT: usize = 16;
+}
+
+/// One relocation entry, from its three words.
+struct Rela {
+    offset: u64;
+    info: u64;
+    addend: i64;
+}
+
+const EINVAL: i32 = 22;
+const ENOEXEC: i32 = 8;
+const ERANGE: i32 = 34;
+
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_PLT32: u32 = 4;
+const R_X86_64_32: u32 = 10;
+const R_X86_64_32S: u32 = 11;
+
+/// Why a relocation was refused: arch_module_reloc's `why`, an immortal C string.
+enum Refusal {
+    SymbolOutOfRange,
+    OffsetOutside,
+    Overflow32S,
+    Overflow32,
+    Unsupported,
+}
+
+fn errorOf(r: Refusal) -> i32 => match (r) {
+    Refusal.SymbolOutOfRange => -EINVAL,
+    Refusal.OffsetOutside => -EINVAL,
+    Refusal.Overflow32S => -ERANGE,
+    Refusal.Overflow32 => -ERANGE,
+    Refusal.Unsupported => -ENOEXEC,
+};
+
+fn textOf(r: Refusal) -> StringView => match (r) {
+    Refusal.SymbolOutOfRange => "relocation symbol index out of range\0",
+    Refusal.OffsetOutside => "relocation offset outside its section\0",
+    Refusal.Overflow32S => "relocation overflow (32S/PC32)\0",
+    Refusal.Overflow32 => "relocation overflow (32)\0",
+    Refusal.Unsupported => "unsupported relocation type\0",
+};
+
+/// `value` into four bytes at `at`, little-endian as x86's memory; out of range for its kind is an overflow.
+fn put32(section: SliceMut<u8>, at: usize, value: i64, signed: bool) -> Refusal? {
+    if (signed) {
+        if (value < -2147483648 || value > 2147483647) {
+            return Some(Refusal.Overflow32S);
+        }
+    } else if (value < 0 || value > 4294967295) {
+        return Some(Refusal.Overflow32);
+    }
+    let v = truncate<u32>(truncate<u64>(value));
+    section[at] = truncate<u8>(v);
+    section[at + 1] = truncate<u8>(v >> 8);
+    section[at + 2] = truncate<u8>(v >> 16);
+    section[at + 3] = truncate<u8>(v >> 24);
+    return null;
+}
+
+/// Applies the relocations in `words` (three to an entry) to `section`, mapped at `base`; `symbols[i]` is symbol i's resolved address. The first refusal
+/// stops it; what earlier entries wrote stays, as the caller frees the module then.
+fn apply(section: SliceMut<u8>, base: u64, words: Slice<u64>, symbols: Slice<usize>) -> Refusal? {
+    for (i in 0..words.length / 3) {
+        let rela = Rela { offset: words[3 * i], info: words[3 * i + 1], addend: truncate<i64>(words[3 * i + 2]) };
+        let kind = truncate<u32>(rela.info);
+        let sym = rela.info >> 32;
+        let width: u64 = if (kind == R_X86_64_64) 8 else 4;
+        if (kind == R_X86_64_NONE) {
+            continue;
+        }
+        if (sym >= symbols.length as u64) {
+            return Some(Refusal.SymbolOutOfRange);
+        }
+        let size = section.length as u64;
+        if (rela.offset > size || size - rela.offset < width) {
+            return Some(Refusal.OffsetOutside);
+        }
+        let at = truncate<usize>(rela.offset);
+        // The C's int64 sums: addresses in the top 2 GiB and small addends, so a wrap would be a bad module's,
+        // refused below by the range checks or written as the C wrote it.
+        let s = truncate<i64>(symbols[truncate<usize>(sym)] as u64);
+        let sa = s.wrappingAdd(rela.addend);
+        let refused = if (kind == R_X86_64_64) {
+            let v = truncate<u64>(sa);
+            for (k in 0..8) {
+                section[at + k] = truncate<u8>(v >> (8 * k as u64));
+            }
+            null
+        } else if (kind == R_X86_64_PC32 || kind == R_X86_64_PLT32) {
+            put32(section, at, sa.wrappingSub(truncate<i64>(base.wrappingAdd(rela.offset))), true)
+        } else if (kind == R_X86_64_32) {
+            put32(section, at, sa, false)
+        } else if (kind == R_X86_64_32S) {
+            put32(section, at, sa, true)
+        } else {
+            Some(Refusal.Unsupported)
+        };
+        if (refused.isSome()) {
+            return refused;
+        }
+    }
+    return null;
+}
+
+/// Applies `count` RELA entries to the section mapped read-write at `target` (`target_size` bytes); `sym_addr[i]` is
+/// symbol i's address (`nr_syms` of them). 0, or -EINVAL, -ERANGE or -ENOEXEC with `*why` an immortal string.
+/// Safety: module.c hands the section's read-write mapping, its relocations and its symbol table, each of the length
+/// given, for the call only.
+@export("arch_module_reloc")
+unsafe fn moduleReloc(
+    target: usize,
+    target_size: usize,
+    rela: *elf64_rela,
+    count: usize,
+    sym_addr: *usize,
+    nr_syms: usize,
+    why: *mut *CChar,
+) -> i32 {
+    let section = SliceMut.fromRaw(target as *mut u8, target_size);
+    let words = Slice.fromRaw(rela as *u64, count * 3);
+    let symbols = Slice.fromRaw(sym_addr, nr_syms);
+    match (apply(section, target as u64, words, symbols)) {
+        Some(r) => {
+            why.write(textOf(r).bytes().ptr as *CChar);
+            return errorOf(r);
+        }
+        null => { return 0; }
+    }
+}

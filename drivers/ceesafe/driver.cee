@@ -14,7 +14,9 @@ extern "C" {
 
 @header("kernel/device.h", "kernel/dma.h")
 extern "C" {
-    public struct device;
+    public struct device {
+        drvdata: *mut void; // the bound driver's, from probe to remove
+    }
     // dma_alloc may take the page allocator's lock but never sleeps (dma.h); DMA_ZERO zero-fills.
     @effects(alloc)
     fn dma_alloc(dev: *mut device, size: usize, dmaOut: *mut u64, flags: u32) -> *mut void;

@@ -148,6 +148,10 @@ struct arch_hv_vm {
 
 struct arch_hv_vcpu {
     struct arch_hv_vm *vm;
+    /* The guest's translations changed where a real CPU flushes its TLB
+     * (a mode switch through cr_access, an INIT or SIPI through set_state):
+     * the next entry flushes the VPID's. */
+    bool flush_tlb;
     /* An instruction was skipped since the last entry: the guest's interrupt
      * shadow ends, written at the next entry (load_guest_state, IRQs off, on
      * the CPU that holds the VMCS). */
@@ -178,6 +182,14 @@ struct arch_hv_vcpu {
 struct vmx_cpu {
     bool enabled;
     paddr_t vmxon_pa;
+    /* The vCPU that last entered here, and its VPID: the TLB may hold its
+     * translations, tagged with a VPID its VM's other vCPUs share. */
+    const struct arch_hv_vcpu *last_vcpu;
+    uint16_t last_vpid;
+    /* The VMCS VMPTRLD last made current here (0: none). A VMCS stays active
+     * on this CPU (loaded_cpu) after another vCPU's VMPTRLD here, but is no
+     * longer current, and VMRESUME acts on the current one. */
+    paddr_t current_vmcs;
 };
 
 static struct hv_caps g_caps = { .present = false, .name = "none" };
@@ -615,7 +627,10 @@ static int vmx_be_vcpu_create(struct arch_hv_vm *vm, unsigned index, struct arch
 static void vmcs_clear_here(void *arg)
 {
     struct arch_hv_vcpu *v = arg;
+    struct vmx_cpu *c = &g_cpus[this_cpu()->cpu_id];
     vmclear(v->vmcs_pa);
+    if (c->current_vmcs == v->vmcs_pa)
+        c->current_vmcs = 0;   /* VMCLEAR of the current VMCS leaves none current */
     v->loaded_cpu = -1;
     v->launched = false;
 }
@@ -697,6 +712,7 @@ static int vmx_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu
     v->st.rsp = i->rsp;
     v->st.rip = i->rip;
     v->st.rflags = i->rflags | 0x2;   /* bit 1 reads as one */
+    v->flush_tlb = true;
     v->st.cs = i->cs; v->st.ds = i->ds; v->st.es = i->es; v->st.fs = i->fs;
     v->st.gs = i->gs; v->st.ss = i->ss; v->st.ldtr = i->ldtr; v->st.tr = i->tr;
     v->st.gdtr = i->gdtr; v->st.idtr = i->idtr;
@@ -925,7 +941,9 @@ static void write_controls(struct arch_hv_vcpu *v)
      * CR0's PE and PG: mode switches are cr_access's, which sets LMA for the
      * IA-32e entry control, as KVM does (left to the CPU, long mode without
      * that control wedged Hyper-V's nested VT-x: VM5). */
-    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1 | CR0_PG | 1ull /* PE */) & 0xFFFFFFFFull);
+    /* CD and NW are the host's too, as KVM's KVM_VM_CR0_ALWAYS_OFF: the guest
+     * sees them in the read shadow, the hardware never runs it with them. */
+    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1 | CR0_PG | 1ull /* PE */ | CR0_CD | CR0_NW) & 0xFFFFFFFFull);
     vmwrite(VMCS_CR4_MASK, CR4_VMXE);
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
@@ -951,7 +969,13 @@ static void load_guest_state(struct arch_hv_vcpu *v)
     vmwrite(VMCS_GUEST_IDTR_LIMIT, s->idtr.limit);
     /* CR0 and CR4 must satisfy the fixed-bit MSRs; the guest sees what
      * it wrote through the read shadows. */
-    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_guest_cr0_fixed0) & g_cr0_fixed1);
+    /*
+     * Never CD or NW: with them the CPU really runs the guest uncached, every
+     * fetch and access, while Windows reprograms its MTRRs (which exit and are
+     * kept virtual) -- on a laptop both vCPUs then crawled for minutes. EPT's
+     * memory types decide caching; a guest's CD has no other effect to keep.
+     */
+    vmwrite(VMCS_GUEST_CR0, ((s->cr0 & ~(CR0_CD | CR0_NW)) | g_guest_cr0_fixed0) & g_cr0_fixed1);
     vmwrite(VMCS_CR0_READ_SHADOW, s->cr0);
     vmwrite(VMCS_GUEST_CR3, s->cr3);
     vmwrite(VMCS_GUEST_CR4, (s->cr4 | g_cr4_fixed0) & g_cr4_fixed1);
@@ -1088,6 +1112,7 @@ static enum hv_exit_kind cr_access(struct arch_hv_vcpu *v, struct hv_exit *out)
         vmx_be_vcpu_inject_exception(v, 13, true, 0);
     else if (rc == 0)
         skip_instruction(v, v->exit_instr_len);
+    v->flush_tlb = true;   /* CR0.PE/PG or CR4.VMXE: a real CPU flushes on a paging-mode change */
     return rc > 0 ? HV_EXIT_MSR : HV_EXIT_INTR;
 }
 
@@ -1262,9 +1287,38 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
             kerror("vmx: VMPTRLD refused on CPU %d", cpu);
             return -EIO;
         }
+        c->current_vmcs = v->vmcs_pa;
         v->loaded_cpu = cpu;
         v->launched = false;
         write_controls(v);
+        v->flush_tlb = true;   /* its guest's INVLPGs since it last ran here reached another CPU */
+    }
+    /*
+     * Active here but not current: another vCPU's VMPTRLD (or VMCLEAR) came
+     * between. Without this VMRESUME ran on that vCPU's VMCS, or on none
+     * ("VM-instruction error 0": a laptop's 2 vCPUs on one of its 8 CPUs,
+     * and nested Hyper-V's with --cpus 4). VMPTRLD keeps the launch state.
+     */
+    if (c->current_vmcs != v->vmcs_pa) {
+        if (!vmptrld(v->vmcs_pa)) {
+            arch_irq_restore(s);
+            kerror("vmx: VMPTRLD refused on CPU %d", cpu);
+            return -EIO;
+        }
+        c->current_vmcs = v->vmcs_pa;
+    }
+    /*
+     * One VPID serves all of a VM's vCPUs, and an entry flushes nothing: what
+     * another vCPU left in this CPU's TLB, or this one before a mode switch,
+     * would translate for it. A laptop's AP (Windows' start-up code, paging
+     * just on) fetched through a stale entry and triple-faulted; nested
+     * Hyper-V hid it. Flush when the vCPU changes and when it asked to.
+     */
+    if (v->vm->vpid && (v->flush_tlb || c->last_vcpu != v || c->last_vpid != v->vm->vpid)) {
+        invvpid(2 /* all contexts */, v->vm->vpid);
+        c->last_vcpu = v;
+        c->last_vpid = v->vm->vpid;
+        v->flush_tlb = false;
     }
     write_host_state();   /* the CPU may have changed CR3 or a base since the last run */
     load_guest_state(v);

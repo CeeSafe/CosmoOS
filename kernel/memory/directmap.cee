@@ -1,0 +1,117 @@
+// directmap.cee - The kernel's direct map of physical memory (vmm.c's map_direct_map; docs/kernel/memory/), in
+// CeeSafe. Its C interface, kernel/include/kernel/directmap.h, is ceesafec's. vmm_init calls it once, on the boot CPU,
+// before it switches to the kernel's own tables; vmm.c then records the region.
+//
+// Two kinds of range go in, at hhdm_base plus the physical address: every RAM range of the boot memory map,
+// write-back and in large pages where aligned; and the boot framebuffer, uncached. The early screen console (a
+// computer with no serial line) draws through the framebuffer's direct-map address from the first line, so it must
+// stay mapped across the switch. AArch64's map_early_devices then finds it mapped and leaves it.
+
+@header("arch/mmu.h", "kernel/bootinfo.h", "kernel/vmm.h")
+extern "C" {
+    struct vm_space;
+    struct arch_mmu_context;
+    struct cosmoboot_mem_entry {
+        base: u64;
+        length: u64;
+        @cname("type") kind: u32;
+    }
+    struct bootinfo_framebuffer {
+        phys: u64;
+        size: u64;
+    }
+    /// vm_space's page tables are its first member: a space's address is its mmu context's.
+    @cvalue("offsetof(struct vm_space, mmu)")
+    const MMU_AT: usize = 0;
+    static kernel_space: vm_space;
+    fn bootinfo_mem_map(count: *mut u32) -> *cosmoboot_mem_entry;
+    fn bootinfo_mem_type_is_ram(kind: u32) -> bool;
+    @cname("bootinfo_framebuffer")
+    fn bootFramebuffer() -> *bootinfo_framebuffer;
+    fn arch_mmu_map(
+        ctx: *mut arch_mmu_context,
+        va: usize,
+        pa: u64,
+        len: usize,
+        prot: u32,
+        cache: u32,
+        flags: u32,
+    ) -> i32;
+
+    // The values the C compiler checks (ADR 0080 §3.1).
+    const VM_PROT_RW: u32 = 3;
+    const VM_CACHE_WB: u32 = 0;
+    const VM_CACHE_UC: u32 = 2;
+    const ARCH_MMU_MAP_LARGE: u32 = 1;
+    const ARCH_MMU_MAP_GLOBAL: u32 = 2;
+    const PAGE_SIZE: u64 = 4096;
+}
+
+/// Stops the boot: the direct map could not be built.
+fn cannotMap(what: StringView, base: u64, length: u64, rc: i32) {
+    var buffer: [u8; 128] = [0; 128];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("vmm: cannot map ");
+    line.text(what);
+    line.text(" at 0x");
+    line.hex(base, 0);
+    line.text("+0x");
+    line.hex(length, 0);
+    line.text(" into the direct map (");
+    line.signed(rc as i64);
+    line.text(")");
+    KernelLog.panic(line);
+}
+
+/// Maps the boot memory map's RAM and the boot framebuffer into the kernel's tables at `hhdmBase` plus each physical
+/// address; a framebuffer past `hhdmSize`, the direct map's extent, is left out. Stops the boot on a failed mapping.
+/// Safety: vmm_init's, once, on the boot CPU, before the switch to the kernel's tables and before any other user of
+/// them.
+@export("vmm_map_direct_map")
+unsafe fn mapDirectMap(hhdmBase: u64, hhdmSize: u64) {
+    let ctx = (borrow kernel_space as *vm_space as usize + MMU_AT) as *mut arch_mmu_context;
+    var n: u32 = 0;
+    let map = bootinfo_mem_map(borrow mut n as *mut u32);
+    for (i in 0..n) {
+        let e = Ptr.toBorrow(map.add(i as usize));
+        if (!bootinfo_mem_type_is_ram(e.kind)) {
+            continue;
+        }
+        let flags = ARCH_MMU_MAP_LARGE | ARCH_MMU_MAP_GLOBAL;
+        let rc = arch_mmu_map(
+            ctx,
+            (hhdmBase + e.base) as usize,
+            e.base,
+            e.length as usize,
+            VM_PROT_RW,
+            VM_CACHE_WB,
+            flags,
+        );
+        if (rc != 0) {
+            cannotMap("RAM", e.base, e.length, rc);
+            return;
+        }
+    }
+    let fb = bootFramebuffer();
+    if (fb.isNull()) {
+        return;
+    }
+    let f = Ptr.toBorrow(fb);
+    if (f.phys + f.size > hhdmSize) {
+        return;
+    }
+    let lo = f.phys & ~(PAGE_SIZE - 1);
+    let hi = (f.phys + f.size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    let rc = arch_mmu_map(
+        ctx,
+        (hhdmBase + lo) as usize,
+        lo,
+        (hi - lo) as usize,
+        VM_PROT_RW,
+        VM_CACHE_UC,
+        ARCH_MMU_MAP_GLOBAL,
+    );
+    if (rc != 0) {
+        cannotMap("the framebuffer", lo, hi - lo, rc);
+    }
+}

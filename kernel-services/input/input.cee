@@ -1,0 +1,255 @@
+// input.cee - /dev/input: the keyboard and the pointer, for one program (a VM engine showing its guest; roadmap 2.0 VM5).
+//
+// The keyboards and pointers hand every event here first (input_key, input_pointer, input_hid_report). While no program
+// holds /dev/input open the answer is false and the driver does what it always did (the console tty's characters).
+// While one does, the event is queued for it and the console sees nothing: the person at the machine is typing into
+// that program's guest, not at the shell.
+//
+// A read returns whole events, as many as are queued and fit, and 0 when none is (it never blocks: the reader polls
+// from a thread of its own). An event is eight bytes (uapi/cosmo/input.h):
+//
+//   kind 1, a key:      byte 1 the key's USB HID usage (page 7: 0x04 'a' ... 0xe7 right GUI), byte 2 1 down, 0 up
+//   kind 2, a pointer:  byte 1 the buttons held (bit 0 left, 1 right, 2 middle), byte 3 the wheel (i8),
+//                       bytes 4-5 and 6-7 the motion (i16, little-endian; x right, y down)
+//
+// The queue holds QUEUE events; one that finds it full is dropped and counted. Interrupt context puts, thread context
+// takes, under one IRQ-safe lock. One opener at a time (EBUSY); the root of PRIV_SYS_ADMIN only, as /dev/blkctl.
+
+@header("kernel/cred.h", "kernel/errno.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h")
+extern "C" {
+    struct credentials;
+    struct vnode;
+    struct file {
+        priv: *mut void;
+    }
+    /// vfs.h's character device operations, the members this device sets.
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+    }
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+
+    const EPERM: i64 = 1;
+    const EBUSY: i64 = 16;
+    const EINVAL: i64 = 22;
+    const PRIV_SYS_ADMIN: u32 = 2;
+}
+
+const EVENT: usize = 8;
+const QUEUE: usize = 512;
+const KIND_KEY: u8 = 1;
+const KIND_POINTER: u8 = 2;
+/// rw-------
+const MODE: u32 = 0x180;
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("input\0".ptr as *CChar);
+static mut OPEN: bool = false;
+static mut EVENTS: [u8; 4096] = [0; 4096]; // QUEUE * EVENT
+static mut HEAD: usize = 0; // the next event to read
+static mut COUNT: usize = 0;
+static mut DROPPED: u64 = 0;
+static mut NODE: *mut vnode = 0 as *mut vnode;
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: openFile,
+    release: release,
+    read_file: readFile,
+    write_file: writeFile,
+};
+
+/// Queue one event when a program holds the device: whether it did.
+/// Safety: any context; takes the IRQ-safe lock.
+unsafe fn put(e: [u8; 8]) -> bool {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    if (!OPEN) {
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+        return false;
+    }
+    if (COUNT == QUEUE) {
+        DROPPED += 1;
+    } else {
+        let at = ((HEAD + COUNT) % QUEUE) * EVENT;
+        for (i in 0..EVENT) {
+            EVENTS[at + i] = e[i];
+        }
+        COUNT += 1;
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return true;
+}
+
+/// A key went down or up (its HID usage): true when /dev/input took it, false when the console should have it.
+/// Safety: any context.
+@export("input_key")
+unsafe fn inputKey(usage: u8, down: bool) -> bool {
+    return put([KIND_KEY, usage, if (down) 1 else 0, 0, 0, 0, 0, 0]);
+}
+
+/// The pointer moved, or its buttons or wheel changed: true when /dev/input took it (else nobody wants it).
+/// Safety: any context.
+@export("input_pointer")
+unsafe fn inputPointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool {
+    let x = truncate<u16>(dx);
+    let y = truncate<u16>(dy);
+    return put([
+        KIND_POINTER, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(x >> 8), truncate<u8>(y), truncate<u8>(y >> 8),
+    ]);
+}
+
+/// A USB keyboard's boot report (8 bytes: modifiers, reserved, six usages) after `previous`: its changes as key
+/// events, true when /dev/input took them (the caller then gives the console nothing).
+/// Safety: `report` and `previous` are 8 readable bytes; any context.
+@export("input_hid_report")
+unsafe fn inputHidReport(report: *u8, previous: *u8) -> bool {
+    let now = Ptr.toBorrow(report as *[u8; 8]);
+    let was = Ptr.toBorrow(previous as *[u8; 8]);
+    if (!put([0, 0, 0, 0, 0, 0, 0, 0])) {
+        return false; // nobody holds the device (the probe event was not queued)
+    }
+    dropLast(); // the probe
+    for (bit in 0..8) {
+        let m = (1 as u8) << truncate<u8>(bit);
+        if ((now[0] & m) != (was[0] & m)) {
+            let _ = inputKey(0xe0 + truncate<u8>(bit), (now[0] & m) != 0);
+        }
+    }
+    for (i in 2..8) {
+        let u = was[i];
+        if (u > 3 && !holds(now, u)) {
+            let _ = inputKey(u, false);
+        }
+    }
+    for (i in 2..8) {
+        let u = now[i];
+        if (u > 3 && !holds(was, u)) {
+            let _ = inputKey(u, true);
+        }
+    }
+    return true;
+}
+
+/// Whether a boot report's key slots hold `usage`.
+fn holds(r: borrow [u8; 8], usage: u8) -> bool {
+    for (i in 2..8) {
+        if (r[i] == usage) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Take back the newest event (inputHidReport's probe).
+/// Safety: any context.
+unsafe fn dropLast() {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    if (COUNT > 0) {
+        COUNT -= 1;
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// Safety: `f` is the file being opened.
+@export("input_open_file")
+unsafe fn openFile(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return truncate<i32>(-EPERM);
+    }
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    if (OPEN) {
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+        return truncate<i32>(-EBUSY);
+    }
+    OPEN = true;
+    HEAD = 0;
+    COUNT = 0;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return 0;
+}
+
+/// The last close: the keys are the console's again.
+/// Safety: `f` is a file of the node, closed for the last time.
+@export("input_release")
+unsafe fn release(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let _ = f;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    OPEN = false;
+    COUNT = 0;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// Whole events, as many as are queued and fit in `len`; 0 when none is.
+/// Safety: `buf` is `len` writable kernel bytes.
+@export("input_read_file")
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = f;
+    let _ = off;
+    if (len < EVENT) {
+        return -EINVAL;
+    }
+    var out: [u8; 512] = [0; 512]; // copied out after the lock: up to 64 events a read
+    var room = len / EVENT;
+    if (room > 64) {
+        room = 64;
+    }
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    var n: usize = 0;
+    while (n < room && COUNT > 0) {
+        let at = HEAD * EVENT;
+        for (i in 0..EVENT) {
+            out[n * EVENT + i] = EVENTS[at + i];
+        }
+        HEAD = (HEAD + 1) % QUEUE;
+        COUNT -= 1;
+        n += 1;
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (n > 0) {
+        let _ = memcpy(buf, borrow out as *[u8; 512] as *u8 as *void, n * EVENT);
+    }
+    return truncate<i64>(n * EVENT);
+}
+
+/// Nothing is written to the keyboard.
+/// Safety: as read.
+@export("input_write_file")
+unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = f;
+    let _ = off;
+    let _ = buf;
+    let _ = len;
+    return -EINVAL;
+}
+
+/// /dev/input, /dev/display and the PS/2 controller (vfs.h).
+/// Safety: called once the ramfs root exists.
+@export("input_dev_init")
+unsafe fn devInit() {
+    let rc = ramfs_mkchr(
+        "/dev/input\0".ptr as *CChar, MODE, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, 0 as *mut void,
+        borrow mut NODE as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        var buffer: [u8; 64] = [0; 64];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("input: /dev/input: ");
+        line.signed(rc as i64);
+        KernelLog.send(LogLevel.Error, line);
+    }
+    display_dev_init();
+    i8042_init();
+}
+
+extern "C" {
+    fn display_dev_init();
+    fn i8042_init();
+}

@@ -200,7 +200,7 @@ void kernel_main(const struct cosmoboot_info *info)
     bootinfo_init(info);
     /* No serial console (the firmware names none: boot protocol v9): the
      * framebuffer is the console from this line on, so a boot that fails
-     * is seen. x86-64 always has COM1 by now and never takes this. */
+     * is seen. x86-64 takes it when COM1 is absent (a laptop). */
     if (!console_any_sink())
         fbcon_early_init();
     print_banner();
@@ -275,7 +275,7 @@ void kernel_main(const struct cosmoboot_info *info)
     hv_init();
     tap_dev_init();   /* /dev/net/tap: the owner's bridge to the host stack */
     fsctl_dev_init(); /* /dev/fsctl: the operator's channel to a filesystem's passes */
-    blkctl_dev_init(); /* /dev/blkctl: the operator's channel to block devices (the installer) */
+    blkctl_dev_init(); input_dev_init(); /* /dev/blkctl (the installer); /dev/input, /dev/display (a VM engine) */
     arch_console_input_init();
 
     /* Bring up the other CPUs now that this one can take interrupts:

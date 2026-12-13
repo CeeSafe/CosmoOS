@@ -1,20 +1,12 @@
-/*
- * usb_hid.c - A USB keyboard, in the boot protocol
- * (docs/drivers/usb/design.md, "The keyboard").
+/* usb_hid.c - A USB keyboard, in the boot protocol (docs/drivers/usb/design.md, "The keyboard").
  *
- * The first periodic transfer in the tree: one interrupt IN endpoint with
- * a request resubmitted from its own completion, forever. Each report is
- * eight bytes -- modifiers, a reserved byte, and six keycodes -- which is
- * what a device sends after SET_PROTOCOL(boot), so there is no report
- * descriptor parser here. A device that speaks only the report protocol
- * gets one log line and no driver; the parser waits for a device that
- * needs one (constitution section 21).
+ * The first periodic transfer in the tree: one interrupt IN endpoint with a request resubmitted from its own
+ * completion, forever. Each report is eight bytes -- modifiers, a reserved byte, and six keycodes -- which is what a
+ * device sends after SET_PROTOCOL(boot), so there is no report descriptor parser here. A device that speaks only the
+ * report protocol gets one log line and no driver; the parser waits for a device that needs one (constitution §21).
  *
- * Keys go to the console tty through tty_input, in interrupt context,
- * which is exactly what the two UART drivers do: a key from here and a
- * byte from a serial line arrive by the same door, so the shell needs to
- * know nothing about either.
- */
+ * A report goes first to /dev/input (input.cee), which takes it while a program holds the device; otherwise keys go
+ * to the console tty through tty_input, in interrupt context, exactly as the UART drivers' bytes do. */
 
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
@@ -25,6 +17,7 @@
 #include <kernel/tty.h>
 
 #include <drivers/usb.h>
+bool input_hid_report(const uint8_t *report, const uint8_t *previous);   /* input.cee: /dev/input's, when open */
 
 #define HID_SUBCLASS_BOOT   0x01
 #define HID_PROTOCOL_KEYBOARD 0x01
@@ -154,7 +147,10 @@ static void report_done(struct usb_request *r)
     if (r->status == 0) {
         if (r->actual >= HID_REPORT_LEN) {
             k->reports++;
-            report_keys(k);
+            if (input_hid_report(k->report, k->previous))
+                memcpy(k->previous, k->report, HID_REPORT_LEN);   /* a program has the keys */
+            else
+                report_keys(k);
         } else {
             k->errors++;   /* a short report says nothing; ask again */
         }

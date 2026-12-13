@@ -1,0 +1,287 @@
+// display.cee - /dev/display: the screen the firmware lit, for one program (a VM engine showing its guest; roadmap 2.0
+// VM5).
+//
+// While a program holds it open the kernel's console draws into memory of this device's that nobody sees (fbcon_attach
+// with an off-screen surface), so its log lines do not land on the program's picture; the last close gives the screen
+// back (fbcon_detach repaints the console's text). A panic meanwhile still shows: in panic mode fbcon calls the surface's
+// panic_flush, which copies the rows it drew onto the real screen.
+//
+// A read returns the screen's shape, 16 bytes: width, height and pitch (u32 each, little-endian), then the red, green
+// and blue fields' shifts (u8 each) and a zero byte; pixels are 32 bits. A write is a byte offset N into the screen
+// (u64, little-endian; row y, column x is N = y * pitch + x * 4), then the bytes that go there; they must lie inside
+// pitch * height bytes. Nothing here depends on the file's position: a device is not seekable, and a program whose
+// libc has no pread (CosmoOS's) uses plain reads and writes. The boot framebuffer only: with a display driver's surface (virtio-gpu) the device refuses to
+// open (ENODEV), and with no screen at all.
+
+@header("kernel/bootinfo.h", "kernel/console.h", "kernel/cred.h", "kernel/errno.h", "kernel/fbcon.h", "kernel/kmalloc.h",
+    "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h", "kernel/vmm.h")
+extern "C" {
+    struct credentials;
+    struct vnode;
+    struct file {
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+    }
+    /// fbcon.h's; its first member, `volatile void *base`, is read through the struct's address (FACT_BASE).
+    struct fbcon_geometry {
+        pitch: u32;
+        bytes_pp: u32;
+        width: u32;
+        height: u32;
+        surface: bool;
+    }
+    struct fbcon_surface {
+        base: *mut void;
+        width: u32;
+        height: u32;
+        pitch: u32;
+        bpp: u32;
+        red_shift: u8;
+        red_bits: u8;
+        green_shift: u8;
+        green_bits: u8;
+        blue_shift: u8;
+        blue_bits: u8;
+        panic_flush: extern "C" fn(*mut void, u32, u32) -> bool;
+        arg: *mut void;
+    }
+    struct bootinfo_framebuffer {
+        width: u32;
+        height: u32;
+        pitch: u32;
+        bpp: u32;
+        red_shift: u8;
+        red_bits: u8;
+        green_shift: u8;
+        green_bits: u8;
+        blue_shift: u8;
+        blue_bits: u8;
+    }
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
+    @cname("fbcon_geometry")
+    fn fbconGeometry(out: *mut fbcon_geometry) -> bool;
+    fn fbcon_attach(s: *fbcon_surface) -> i32;
+    fn fbcon_detach(s: *fbcon_surface);
+    @cname("bootinfo_framebuffer")
+    fn bootFramebuffer() -> *bootinfo_framebuffer;
+    fn console_in_panic_mode() -> bool;
+    fn vm_kernel_alloc(size: usize, flags: u32, prot: u32) -> usize;
+    fn vm_kernel_free(base: usize);
+    const VM_KALLOC_POPULATE: u32 = 2;
+    const VM_PROT_RW: u32 = 3;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+
+    const EPERM: i64 = 1;
+    const ENOMEM: i64 = 12;
+    const EBUSY: i64 = 16;
+    const ENODEV: i64 = 19;
+    const EINVAL: i64 = 22;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    /// display.cee reads fbcon_geometry's base at offset 0
+    @cvalue("offsetof(struct fbcon_geometry, base) == 0 && sizeof(((struct fbcon_geometry *)0)->base) == sizeof(void *)")
+    const FACT_BASE: bool = true;
+}
+
+/// rw-------
+const MODE: u32 = 0x180;
+const SHAPE: usize = 16;
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("display\0".ptr as *CChar);
+static mut OPEN: bool = false;
+static mut SCREEN: *mut u8 = 0 as *mut u8; // the boot framebuffer's mapping, never freed
+static mut SHADOW: *mut u8 = 0 as *mut u8; // the console's off-screen surface while the device is open
+static mut BYTES: usize = 0; // pitch * height
+static mut SURFACE: fbcon_surface = fbcon_surface {
+    base: 0 as *mut void,
+    width: 0,
+    height: 0,
+    pitch: 0,
+    bpp: 32,
+    red_shift: 0,
+    red_bits: 0,
+    green_shift: 0,
+    green_bits: 0,
+    blue_shift: 0,
+    blue_bits: 0,
+    panic_flush: panicFlush,
+    arg: 0 as *mut void,
+};
+static mut NODE: *mut vnode = 0 as *mut vnode;
+static mut GEOMETRY: fbcon_geometry = fbcon_geometry {
+    pitch: 0, bytes_pp: 0, width: 0, height: 0, surface: false,
+};
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: openFile,
+    release: release,
+    read_file: readFile,
+    write_file: writeFile,
+};
+
+/// In panic mode, the console's rows [y0, y1) onto the real screen: a panic shows over the program's picture.
+/// Safety: panic context, no lock (fbcon.h); SHADOW and SCREEN are pitch * height bytes while attached.
+@export("display_panic_flush")
+unsafe fn panicFlush(arg: *mut void, y0: u32, y1: u32) -> bool {
+    let _ = arg;
+    let pitch = SURFACE.pitch as usize;
+    let last = if (y1 > SURFACE.height) SURFACE.height else y1;
+    if (SHADOW.isNull() || SCREEN.isNull() || y0 >= last) {
+        return true;
+    }
+    let from = y0 as usize * pitch;
+    let n = (last - y0) as usize * pitch;
+    let _ = memcpy((SCREEN as usize + from) as *mut void, (SHADOW as usize + from) as *void, n);
+    return true;
+}
+
+/// Safety: `f` is the file being opened.
+@export("display_open_file")
+unsafe fn openFile(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return truncate<i32>(-EPERM);
+    }
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    if (OPEN) {
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+        return truncate<i32>(-EBUSY);
+    }
+    OPEN = true;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    let rc = attach();
+    if (rc != 0) {
+        let s2 = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+        OPEN = false;
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s2);
+    }
+    return rc;
+}
+
+/// Move the console off the boot framebuffer onto an off-screen copy of its shape.
+/// Safety: thread context, OPEN held by this opener.
+unsafe fn attach() -> i32 {
+    let fb = bootFramebuffer();
+    if (!fbconGeometry(borrow mut GEOMETRY as *mut fbcon_geometry) || GEOMETRY.surface || GEOMETRY.bytes_pp != 4 || fb.isNull()) {
+        return truncate<i32>(-ENODEV);
+    }
+    let info = Ptr.toBorrow(fb);
+    let bytes = GEOMETRY.pitch as usize * GEOMETRY.height as usize;
+    // A 1920x1080 screen is 8100 KiB, past kmalloc's 4 MiB page path (a laptop: ENOMEM). Mapped now and zeroed: the
+    // console draws into it with interrupts off, where no page fault may come.
+    let shadow = vm_kernel_alloc((bytes + 4095) & ~4095usize, VM_KALLOC_POPULATE, VM_PROT_RW) as *mut u8;
+    if (shadow.isNull()) {
+        return truncate<i32>(-ENOMEM);
+    }
+    let _ = memset(shadow as *mut void, 0, bytes);
+    SCREEN = *Ptr.toBorrow(borrow GEOMETRY as *fbcon_geometry as *void as **mut u8); // `base` (FACT_BASE)
+    SHADOW = shadow;
+    BYTES = bytes;
+    SURFACE.base = shadow as *mut void;
+    SURFACE.width = GEOMETRY.width;
+    SURFACE.height = GEOMETRY.height;
+    SURFACE.pitch = GEOMETRY.pitch;
+    SURFACE.red_shift = info.red_shift;
+    SURFACE.red_bits = info.red_bits;
+    SURFACE.green_shift = info.green_shift;
+    SURFACE.green_bits = info.green_bits;
+    SURFACE.blue_shift = info.blue_shift;
+    SURFACE.blue_bits = info.blue_bits;
+    let rc = fbcon_attach(borrow SURFACE as *fbcon_surface);
+    if (rc != 0) {
+        SHADOW = 0 as *mut u8;
+        vm_kernel_free(shadow as usize);
+        return rc;
+    }
+    return 0;
+}
+
+/// The last close: the console's text goes back on the screen.
+/// Safety: `f` is a file of the node, closed for the last time.
+@export("display_release")
+unsafe fn release(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let _ = f;
+    fbcon_detach(borrow SURFACE as *fbcon_surface);
+    // A panic's writer takes no lock and may still draw on the surface: in panic mode it is kept (fbcon.h).
+    if (!console_in_panic_mode()) {
+        let shadow = SHADOW;
+        SHADOW = 0 as *mut u8;
+        vm_kernel_free(shadow as usize);
+    }
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    OPEN = false;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// The screen's shape, whatever the offset.
+/// Safety: `buf` is `len` writable kernel bytes.
+@export("display_read_file")
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = f;
+    let _ = off;
+    if (len < SHAPE) {
+        return -EINVAL;
+    }
+    var shape: [u8; 16] = [0; 16];
+    let words = [SURFACE.width, SURFACE.height, SURFACE.pitch];
+    for (w in 0..3) {
+        for (b in 0..4) {
+            shape[w * 4 + b] = truncate<u8>(words[w] >> truncate<u32>(b as u64 * 8));
+        }
+    }
+    shape[12] = SURFACE.red_shift;
+    shape[13] = SURFACE.green_shift;
+    shape[14] = SURFACE.blue_shift;
+    let _ = memcpy(buf, borrow shape as *[u8; 16] as *u8 as *void, SHAPE);
+    return truncate<i64>(SHAPE);
+}
+
+/// A byte offset into the screen (u64, little-endian), then pixels for it.
+/// Safety: `buf` is `len` readable kernel bytes; the opener's file (SCREEN is mapped while OPEN).
+@export("display_write_file")
+unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = f;
+    let _ = off;
+    if (SCREEN.isNull() || len < 8) {
+        return -EINVAL;
+    }
+    let head = Ptr.toBorrow(buf as *[u8; 8]);
+    var at: u64 = 0;
+    for (i in 0..8) {
+        at = at | ((head[i] as u64) << truncate<u64>(i as u64 * 8));
+    }
+    let n = len - 8;
+    if (at > BYTES as u64 || n > BYTES - at as usize) {
+        return -EINVAL;
+    }
+    let _ = memcpy((SCREEN as usize + at as usize) as *mut void, (buf as usize + 8) as *void, n);
+    return truncate<i64>(len);
+}
+
+/// /dev/display (input_dev_init calls it).
+/// Safety: called once the ramfs root exists.
+@export("display_dev_init")
+unsafe fn devInit() {
+    let rc = ramfs_mkchr(
+        "/dev/display\0".ptr as *CChar, MODE, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, 0 as *mut void,
+        borrow mut NODE as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        var buffer: [u8; 64] = [0; 64];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("display: /dev/display: ");
+        line.signed(rc as i64);
+        KernelLog.send(LogLevel.Error, line);
+    }
+}

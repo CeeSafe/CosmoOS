@@ -1,0 +1,349 @@
+// i8042.cee - The PS/2 controller: a laptop's built-in keyboard and touchpad (roadmap 2.0 VM5).
+//
+// The 8042 at ports 0x60 (data) and 0x64 (status and commands), ISA IRQ 1 for the keyboard and 12 for the auxiliary
+// port. The controller translates the keyboard to scan code set 1 (its configuration's bit 6, which the firmware sets
+// and this keeps), so a byte is a key's make code, or its break code (bit 7), after 0xe0 for the extended keys. The
+// auxiliary device is driven as a plain PS/2 mouse (set defaults, enable reporting): three-byte packets of buttons and
+// 9-bit motion; a touchpad starts in that compatibility mode and stays in it (no vendor protocol here).
+//
+// A key becomes its USB HID usage (input.cee's currency) and goes to /dev/input when a program holds it, else to the
+// console tty as the character a US layout gives it, as usb_hid.c does; the pointer goes to /dev/input only. No
+// controller (Hyper-V generation 2, most servers): the status port floats to 0xff or the self-test does not answer 0x55,
+// and the driver says so once and does nothing.
+
+@header("x86/io.h", "kernel/irq.h", "kernel/tty.h")
+extern "C" {
+    struct tty;
+    struct arch_trap_frame;
+    fn outb(port: u16, v: u8);
+    fn inb(port: u16) -> u8;
+    fn irq_legacy_to_gsi(isa: u32, flags: *mut u32) -> u32;
+    fn irq_request(
+        irq: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar, flags: u32,
+        cpu: u32,
+    ) -> i32;
+    fn irq_enable(irq: u32) -> i32;
+    fn tty_console() -> *mut tty;
+    fn tty_input(t: *mut tty, buf: *u8, len: usize);
+    fn input_key(usage: u8, down: bool) -> bool;
+    fn input_pointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool;
+}
+
+const DATA: u16 = 0x60;
+const STATUS: u16 = 0x64; // read: status; write: a controller command
+const OUT_FULL: u8 = 0x01;
+const IN_FULL: u8 = 0x02;
+const AUX_DATA: u8 = 0x20;
+const CONFIG_KBD_IRQ: u8 = 0x01;
+const CONFIG_AUX_IRQ: u8 = 0x02;
+const CONFIG_TRANSLATE: u8 = 0x40;
+/// The ports' clocks off: 0xad and 0xa7 set these in the configuration byte, 0xae and 0xa8 clear them.
+const CONFIG_KBD_OFF: u8 = 0x10;
+const CONFIG_AUX_OFF: u8 = 0x20;
+const WAIT: u32 = 200000; // status polls before a command is given up (a few tens of milliseconds)
+
+// Scan code set 1 to HID usages: index the make code (0x00-0x58); 0 is a key with no usage here.
+const SET1: [u8; 89] = [
+    0x00, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b, // 00-0f
+    0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16, // 10-1f
+    0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33, 0x34, 0x35, 0xe1, 0x31, 0x1d, 0x1b, 0x06, 0x19, // 20-2f
+    0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, // 30-3f
+    0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59, // 40-4f
+    0x5a, 0x5b, 0x62, 0x63, 0x00, 0x00, 0x64, 0x44, 0x45, // 50-58
+];
+
+// The US layout's characters for usages 0x00-0x38, plain and shifted (usb_hid.c's tables); 0: none.
+const PLAIN: [u8; 57] = [
+    0, 0, 0, 0, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, // 00-0f
+    0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x31, 0x32, // 10-1f
+    0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x2d, 0x3d, 0x5b, // 20-2f
+    0x5d, 0x5c, 0, 0x3b, 0x27, 0x60, 0x2c, 0x2e, 0x2f, // 30-38
+];
+const SHIFTED: [u8; 57] = [
+    0, 0, 0, 0, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, // 00-0f
+    0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x21, 0x40, // 10-1f
+    0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x5f, 0x2b, 0x7b, // 20-2f
+    0x7d, 0x7c, 0, 0x3a, 0x22, 0x7e, 0x3c, 0x3e, 0x3f, // 30-38
+];
+
+static mut PRESENT: bool = false;
+static mut EXTENDED: bool = false; // the last byte was 0xe0
+static mut PAUSE: u32 = 0; // bytes of the Pause key's 0xe1 sequence still to skip
+static mut SHIFT: u32 = 0; // shift keys held (console characters only)
+static mut CTRL: u32 = 0;
+static mut PACKET: [u8; 3] = [0; 3];
+static mut PACKET_AT: usize = 0;
+
+/// The usage of an extended (0xe0) make code, or 0.
+fn extendedUsage(code: u8) -> u8 {
+    return match (code) {
+        0x1c => 0x58, // keypad enter
+        0x1d => 0xe4, // right control
+        0x35 => 0x54, // keypad /
+        0x37 => 0x46, // print screen
+        0x38 => 0xe6, // right alt
+        0x47 => 0x4a, // home
+        0x48 => 0x52, // up
+        0x49 => 0x4b, // page up
+        0x4b => 0x50, // left
+        0x4d => 0x4f, // right
+        0x4f => 0x4d, // end
+        0x50 => 0x51, // down
+        0x51 => 0x4e, // page down
+        0x52 => 0x49, // insert
+        0x53 => 0x4c, // delete
+        0x5b => 0xe3, // left GUI
+        0x5c => 0xe7, // right GUI
+        0x5d => 0x65, // application
+        _ => 0,
+    };
+}
+
+/// Wait until the controller takes a byte; false when it never does.
+/// Safety: port I/O.
+unsafe fn waitWrite() -> bool {
+    for (i in 0..WAIT) {
+        let _ = i;
+        if ((inb(STATUS) & IN_FULL) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The next byte the controller has, or -1 when none comes.
+/// Safety: port I/O, before the interrupts are on.
+unsafe fn readByte() -> i32 {
+    for (i in 0..WAIT) {
+        let _ = i;
+        if ((inb(STATUS) & OUT_FULL) != 0) {
+            return inb(DATA) as i32;
+        }
+    }
+    return -1;
+}
+
+/// A controller command, and its argument when `arg` is 0 to 255.
+/// Safety: port I/O.
+unsafe fn command(c: u8, arg: i32) -> bool {
+    if (!waitWrite()) {
+        return false;
+    }
+    outb(STATUS, c);
+    if (arg >= 0) {
+        if (!waitWrite()) {
+            return false;
+        }
+        outb(DATA, truncate<u8>(arg));
+    }
+    return true;
+}
+
+/// A byte for the auxiliary device, and whether it acknowledged it (0xfa).
+/// Safety: port I/O, before the interrupts are on.
+unsafe fn auxCommand(b: u8) -> bool {
+    if (!command(0xd4, b as i32)) {
+        return false;
+    }
+    return readByte() == 0xfa;
+}
+
+/// Drop whatever the controller holds.
+/// Safety: port I/O.
+unsafe fn drain() {
+    for (i in 0..64) {
+        let _ = i;
+        if ((inb(STATUS) & OUT_FULL) == 0) {
+            return;
+        }
+        let _ = inb(DATA);
+    }
+}
+
+/// A key's usage went down or up: /dev/input's, or the console's character.
+/// Safety: interrupt context.
+unsafe fn key(usage: u8, down: bool) {
+    if (usage == 0 || input_key(usage, down)) {
+        return;
+    }
+    if (usage == 0xe1 || usage == 0xe5) {
+        SHIFT = if (down) SHIFT + 1 else if (SHIFT > 0) SHIFT - 1 else 0;
+        return;
+    }
+    if (usage == 0xe0 || usage == 0xe4) {
+        CTRL = if (down) CTRL + 1 else if (CTRL > 0) CTRL - 1 else 0;
+        return;
+    }
+    if (!down || usage as usize >= PLAIN.length) {
+        return;
+    }
+    var c = if (SHIFT > 0) SHIFTED[usage as usize] else PLAIN[usage as usize];
+    if (c == 0) {
+        return;
+    }
+    if (CTRL > 0) {
+        // Control-letter is the tty's control byte (^C, ^D, ^U); anything else with control held is dropped.
+        if (c >= 0x61 && c <= 0x7a) {
+            c = c - 0x60;
+        } else if (c >= 0x41 && c <= 0x5a) {
+            c = c - 0x40;
+        } else {
+            return;
+        }
+    }
+    let byte = [c];
+    tty_input(tty_console(), borrow byte as *[u8; 1] as *u8, 1);
+}
+
+/// A keyboard byte (scan code set 1).
+/// Safety: interrupt context.
+unsafe fn keyboardByte(b: u8) {
+    if (PAUSE > 0) {
+        PAUSE -= 1;
+        return;
+    }
+    if (b == 0xe0) {
+        EXTENDED = true;
+        return;
+    }
+    if (b == 0xe1) {
+        PAUSE = 5; // Pause: e1 1d 45 e1 9d c5, no break; not a key a guest needs
+        return;
+    }
+    if (b == 0xfa || b == 0xfe || b == 0x00 || b == 0xff) {
+        EXTENDED = false; // an acknowledgement, a resend request or an overrun: not a key
+        return;
+    }
+    let down = (b & 0x80) == 0;
+    let code = b & 0x7f;
+    let usage = if (EXTENDED) {
+        // 0xe0 0x2a and 0xe0 0x36 are the fake shifts some keyboards wrap extended keys in: not keys.
+        if (code == 0x2a || code == 0x36) 0 else extendedUsage(code)
+    } else if ((code as usize) < SET1.length) {
+        SET1[code as usize]
+    } else {
+        0
+    };
+    EXTENDED = false;
+    key(usage, down);
+}
+
+/// An auxiliary byte: a mouse packet's (buttons and signs, x, y).
+/// Safety: interrupt context.
+unsafe fn auxByte(b: u8) {
+    if (PACKET_AT == 0 && (b & 0x08) == 0) {
+        return; // the first byte always has bit 3 set: resynchronise on it
+    }
+    PACKET[PACKET_AT] = b;
+    PACKET_AT += 1;
+    if (PACKET_AT < 3) {
+        return;
+    }
+    PACKET_AT = 0;
+    let flags = PACKET[0];
+    if ((flags & 0xc0) != 0) {
+        return; // an overflow says nothing usable
+    }
+    var dx = PACKET[1] as i32;
+    var dy = PACKET[2] as i32;
+    if ((flags & 0x10) != 0) {
+        dx -= 256;
+    }
+    if ((flags & 0x20) != 0) {
+        dy -= 256;
+    }
+    // PS/2's y grows upward; input.cee's downward.
+    let _ = input_pointer(flags & 0x07, truncate<i16>(dx), truncate<i16>(0 - dy), 0);
+}
+
+/// IRQ 1 and 12 share this: every byte the controller holds, by the port it came from.
+/// Safety: registered with irq_request.
+@export("i8042_irq")
+unsafe fn irq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let _ = vector;
+    let _ = frame;
+    let _ = arg;
+    for (i in 0..32) {
+        let _ = i;
+        let s = inb(STATUS);
+        if ((s & OUT_FULL) == 0) {
+            return;
+        }
+        let b = inb(DATA);
+        if ((s & AUX_DATA) != 0) {
+            auxByte(b);
+        } else {
+            keyboardByte(b);
+        }
+    }
+}
+
+/// Find the controller, set it up and take its interrupts (input_dev_init calls this, x86 only).
+/// Safety: thread context at boot, once.
+@export("i8042_init")
+unsafe fn init() {
+    if (inb(STATUS) == 0xff) {
+        KernelLog.write(LogLevel.Info, "i8042: no PS/2 controller");
+        return;
+    }
+    let _ = command(0xad, -1); // keyboard port off
+    let _ = command(0xa7, -1); // auxiliary port off
+    drain();
+    if (!command(0x20, -1)) {
+        KernelLog.write(LogLevel.Info, "i8042: the controller does not answer; no PS/2");
+        return;
+    }
+    let read = readByte();
+    if (read < 0) {
+        KernelLog.write(LogLevel.Info, "i8042: no configuration byte; no PS/2");
+        return;
+    }
+    var config = truncate<u8>(read);
+    config = (config & ~(CONFIG_KBD_IRQ | CONFIG_AUX_IRQ)) | CONFIG_TRANSLATE;
+    let _ = command(0x60, config as i32);
+    if (!command(0xaa, -1) || readByte() != 0x55) {
+        KernelLog.write(LogLevel.Info, "i8042: the controller's self-test failed; no PS/2");
+        return;
+    }
+    let _ = command(0x60, config as i32); // the self-test may reset it
+    let _ = command(0xae, -1); // keyboard port on
+    drain();
+    // The keyboard: scanning on (it acknowledges; nothing to do if it does not).
+    if (waitWrite()) {
+        outb(DATA, 0xf4);
+        let _ = readByte();
+    }
+    // The auxiliary port: on, then defaults and reporting.
+    var aux = false;
+    if (command(0xa8, -1)) {
+        aux = auxCommand(0xf6) && auxCommand(0xf4);
+    }
+    drain();
+    var flags: u32 = 0;
+    let kbd = irq_legacy_to_gsi(1, borrow mut flags as *mut u32);
+    if (irq_request(kbd, irq, 0 as *mut void, "i8042-kbd\0".ptr as *CChar, flags, 0) != 0) {
+        KernelLog.write(LogLevel.Warn, "i8042: cannot take IRQ 1; no PS/2 keyboard");
+        return;
+    }
+    config = config | CONFIG_KBD_IRQ;
+    if (aux) {
+        var auxFlags: u32 = 0;
+        let mouse = irq_legacy_to_gsi(12, borrow mut auxFlags as *mut u32);
+        if (irq_request(mouse, irq, 0 as *mut void, "i8042-aux\0".ptr as *CChar, auxFlags, 0) == 0) {
+            config = config | CONFIG_AUX_IRQ;
+            let _ = irq_enable(mouse);
+        } else {
+            aux = false;
+        }
+    }
+    // The byte was read with both ports off (0xad, 0xa7): written back as read, it turned them off again, and a
+    // laptop's keyboard and touchpad said nothing (Linux clears the same bits, I8042_CTR_KBDDIS and AUXDIS).
+    config = config & ~CONFIG_KBD_OFF;
+    config = if (aux) config & ~CONFIG_AUX_OFF else config | CONFIG_AUX_OFF;
+    let _ = command(0x60, config as i32);
+    let _ = irq_enable(kbd);
+    PRESENT = true;
+    KernelLog.write(
+        LogLevel.Info, if (aux) "i8042: PS/2 keyboard and pointer (IRQ 1, 12)" else "i8042: PS/2 keyboard (IRQ 1), no pointer",
+    );
+}

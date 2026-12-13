@@ -24,7 +24,7 @@ $(MODSIGN_KEY) $(SIGNING_PUB) &: $(ROOT)/scripts/devkey.sh $(ROOT)/scripts/modsi
 	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure $(COSMO_KEYDIR)
 endif
 
-MODULES := hello virtio virtio_blk virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e xhci usb_storage usb_hid usb_hub ahci cosmotest cosmotest_dep cosmotest_fail
+MODULES := hello virtio virtio_blk virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx xhci usb_storage usb_hid usb_hub ahci cosmotest cosmotest_dep cosmotest_fail
 
 MODULE_hello_SRCS          := modules/hello/hello.c
 MODULE_virtio_SRCS         := drivers/virtio/virtio.c drivers/virtio/virtqueue.c drivers/virtio/virtq_used.c drivers/virtio/virtio_pci.c
@@ -35,7 +35,8 @@ MODULE_virtio_net_SRCS     := drivers/virtio/virtio_net.c
 MODULE_virtio_gpu_SRCS     := drivers/virtio/virtio_gpu.c
 MODULE_nvme_SRCS           := drivers/nvme/nvme.c
 MODULE_e1000e_SRCS         := drivers/network/e1000e.c
-MODULE_xhci_SRCS           := drivers/usb/usb.c drivers/usb/usb_desc.c drivers/usb/xhci.c
+MODULE_alx_SRCS            := drivers/network/alx.c   # generated from alx.cee (scripts/cee-gen.py)
+MODULE_xhci_SRCS           := drivers/usb/usb.c drivers/usb/usb_desc.c drivers/usb/xhci.c drivers/usb/xhci_handoff.c
 MODULE_usb_storage_SRCS    := drivers/usb/usb_storage.c
 MODULE_usb_hid_SRCS        := drivers/usb/usb_hid.c
 MODULE_usb_hub_SRCS        := drivers/usb/usb_hub.c
@@ -55,6 +56,7 @@ MODULE_ARCHIVE_ENTRIES := \
 	modules/virtio_gpu.ko=$(MODULE_OUT)/virtio_gpu.ko \
 	modules/nvme.ko=$(MODULE_OUT)/nvme.ko \
 	modules/e1000e.ko=$(MODULE_OUT)/e1000e.ko \
+	modules/alx.ko=$(MODULE_OUT)/alx.ko \
 	modules/xhci.ko=$(MODULE_OUT)/xhci.ko \
 	modules/usb_storage.ko=$(MODULE_OUT)/usb_storage.ko \
 	modules/usb_hid.ko=$(MODULE_OUT)/usb_hid.ko \
@@ -67,7 +69,7 @@ MODULE_ARCHIVE_ENTRIES := \
 # Driver modules written in CeeSafe (roadmap 2.0 SA4; drivers/ceesafe/README.md): their C is generated
 # (scripts/cee-gen.py's MODULES), and each also links CeeSafe's runtime and the driver floor, compiled once here with
 # the module flags.
-CEE_MODULES := virtio_rng
+CEE_MODULES := virtio_rng alx
 CEE_MODULE_COMMON_OBJS := $(call objs_of,drivers/ceesafe/ceesafe_rt_core.c drivers/ceesafe/driver_floor.c)
 $(eval $(call compile_rules,$(CEE_MODULE_COMMON_OBJS),MODULE_CFLAGS))
 $(foreach m,$(CEE_MODULES),$(eval MODULE_$(m)_LINK := $(CEE_MODULE_COMMON_OBJS)))

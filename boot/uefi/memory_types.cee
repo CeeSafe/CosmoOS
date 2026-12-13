@@ -1,0 +1,34 @@
+// memory_types.cee - Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low), in
+// CeeSafe: the loader's second CeeSafe, beside display_pick.cee.
+//
+// The loader-defined EFI memory types let the kernel see kernel, boot info and page-table ranges by type. Hyper-V's
+// UEFI firmware (FirmwareVendor "Microsoft ...") accepts them in AllocatePages and then takes a fault inside
+// ExitBootServices, in its own handlers walking the memory map (a garbage index read: a Hyper-V generation-2 VM reset
+// in a loop, roadmap C1's first run, 2026-12-06). An MSI laptop's AMI Aptio (2014) hangs in GetMemoryMap once the map
+// holds one (2026-12-13). So the types are used only on EDK II (OVMF, QEMU, CeeVM's own firmware), where they have
+// always worked; every other firmware gets EfiLoaderData from the start, as one that refuses the types does, and the
+// kernel relies on the explicit ranges in cosmoboot_info.
+
+// loader.h declares firmware_breaks_on_os_types for memory.c: the generated definition is checked against it.
+@header("loader.h")
+extern "C" {}
+
+/// "EDK II", as the UTF-16 code units FirmwareVendor starts with.
+const EDK2: [u16; 6] = [0x45, 0x44, 0x4B, 0x20, 0x49, 0x49];
+
+/// Whether the firmware named `vendor` must not be given the loader-defined memory types: true unless `vendor`
+/// starts with "EDK II", and for no name at all. It reads `vendor` no further than its first difference, so never
+/// past its terminating zero.
+/// Safety: `vendor` is null or the system table's FirmwareVendor, a zero-terminated UTF-16 string.
+@export("firmware_breaks_on_os_types")
+unsafe fn breaksOnOsTypes(vendor: *u16) -> bool {
+    if (vendor.isNull()) {
+        return true;
+    }
+    for (i in 0..EDK2.length) {
+        if (*Ptr.toBorrow(vendor.add(i)) != EDK2[i]) {
+            return true;
+        }
+    }
+    return false;
+}

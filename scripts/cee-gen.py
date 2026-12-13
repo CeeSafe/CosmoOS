@@ -29,6 +29,7 @@ links its own copy of the runtime, built with the module flags, and the
 driver floor (drivers/ceesafe/driver_floor.c, which has its ceesafe_panic):
 
   drivers/virtio/virtio_rng.cee     -> drivers/virtio/virtio_rng.c   (module virtio_rng)
+  drivers/network/alx.cee           -> drivers/network/alx.c         (module alx)
   (every module)                    -> drivers/ceesafe/ceesafe_rt_core.c
 
 The compiler is pinned (CEESAFEC_VERSION): generated C is a pure function of
@@ -68,6 +69,8 @@ CEESAFEC_VERSION = "0.95.69"
 # (lib/kernel: locks, per-CPU values, kernel objects; ceesafec --kernel cosmoos).
 PORTS = [
     ("boot/uefi/display_pick.cee", "boot/uefi/display_pick.c", "The loader's display mode decisions (display_pick.h)", None, False),
+    ("boot/uefi/memory_types.cee", "boot/uefi/memory_types.c",
+     "Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low)", None, False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),
     ("kernel/block/blk.cee", "kernel/block/blk.c",
      "The block layer: the registry, bio checks, the pending queue, timeouts, resets, unregistration, the flush "
@@ -120,6 +123,9 @@ PORTS = [
      "(bootvol.h)", "kernel/include/kernel/bootvol.h", True),
     ("kernel/memory/asidtest.cee", "kernel/memory/asidtest.c",
      "The self-test asid-shootdown: a shootdown reaches a CPU that switched away (MEM-7)", None, True),
+    ("kernel/memory/directmap.cee", "kernel/memory/directmap.c",
+     "The kernel's direct map of the boot memory's RAM and the boot framebuffer (directmap.h; vmm.c's map_direct_map)",
+     "kernel/include/kernel/directmap.h", True),
     ("kernel/memory/bootframes.cee", "kernel/memory/bootframes.c",
      "The physical memory manager's walks of the boot memory map: the deferred frames, and the frames where "
      "boot-time code ran written in place (bootframes.h)", "kernel/include/kernel/bootframes.h", True),
@@ -145,6 +151,18 @@ PORTS = [
      "kernel/include/kernel/vmbus_types.h", True),
     ("kernel/arch/x86_64/pic.cee", "kernel/arch/x86_64/pic.c", "The legacy 8259A PICs, remapped and masked (x86/pic.h)",
      None, False),
+    ("kernel/arch/x86_64/modreloc.cee", "kernel/arch/x86_64/modreloc.c",
+     "x86-64 relocations for ET_REL kernel modules (arch/module.h)", None, False),
+    ("kernel/arch/x86_64/i8042.cee", "kernel/arch/x86_64/i8042.c",
+     "The PS/2 controller: a laptop's keyboard and touchpad (i8042_init, called by input.cee)", None, True),
+    ("kernel/arch/aarch64/i8042.cee", "kernel/arch/aarch64/i8042.c", "No PS/2 controller on AArch64 (i8042_init)", None,
+     False),
+    ("drivers/pci/pch_usb.cee", "drivers/pci/pch_usb.c",
+     "Intel's switchable USB ports routed to the xHCI controller (pci_route_usb3_ports, called by pci_init)", None, True),
+    ("kernel-services/input/input.cee", "kernel-services/input/input.c",
+     "/dev/input: the keyboard and the pointer for one program (vfs.h)", None, True),
+    ("kernel-services/input/display.cee", "kernel-services/input/display.c",
+     "/dev/display: the boot framebuffer for one program (display_dev_init, called by input.cee)", None, True),
     ("kernel/object/console_obj.cee", "kernel/object/console_obj.c", "The console kobject (object.h, tty.h)", None, True),
     ("kernel/module/modsig.cee", "kernel/module/modsig.c", "Module signature trailer verification (modsig.h)", None,
      False),
@@ -546,6 +564,9 @@ PORTS = [
      None, True),
     ("drivers/virtio/virtq_used.cee", "drivers/virtio/virtq_used.c",
      "The virtqueue's decoder of used elements (virtio.h; linked into the virtio module)", None, False),
+    ("drivers/usb/xhci_handoff.cee", "drivers/usb/xhci_handoff.c",
+     "Taking an xHCI controller from the firmware: USB Legacy Support (xhci_handoff.h; linked into the xhci module)",
+     "kernel/include/kernel/xhci_handoff.h", False),
     ("drivers/usb/usb_desc.cee", "drivers/usb/usb_desc.c",
      "The USB configuration descriptor decoder (usb.h; linked into the xhci module)", None, False),
     ("drivers/acpi/acpi_parse.cee", "drivers/acpi/acpi_parse.c",
@@ -589,7 +610,8 @@ RUNTIME = [("ceesafe/rt.h", "kernel/include/ceesafe/rt.h"), ("ceesafe/foreign.h"
 ASYNC_RUNTIME = ("ceesafe_rt_async.c", "kernel/ceesafe/ceesafe_rt_async.c")
 
 # The device API every CeeSafe driver module is compiled with (drivers/ceesafe/README.md).
-DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee"]
+DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee", "drivers/ceesafe/pci.cee",
+              "drivers/ceesafe/netif.cee"]
 
 # Each CeeSafe driver module: its name, its driver source, the C it generates, what it is, and its COSMO_MODULE
 # entry (kernel/include/kernel/module.h): version, dependencies (comma separated) and capabilities. The source exports
@@ -597,6 +619,8 @@ DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee"]
 MODULES = [
     ("virtio_rng", "drivers/virtio/virtio_rng.cee", "drivers/virtio/virtio_rng.c",
      "The virtio entropy device (module virtio_rng)", "1.0", "virtio", "MODULE_CAP_DRIVER"),
+    ("alx", "drivers/network/alx.cee", "drivers/network/alx.c",
+     "Qualcomm Atheros AR816x and Killer E2200/E2400/E2500 Ethernet (module alx)", "1.0", "", "MODULE_CAP_DRIVER"),
 ]
 MODULE_RUNTIME = ("ceesafe_rt_core.c", "drivers/ceesafe/ceesafe_rt_core.c")
 # The driver template (drivers/ceesafe/README.md): never built, but checked with the device API on every run but the
@@ -605,7 +629,7 @@ TEMPLATE = "drivers/ceesafe-template/template.cee"
 
 MODULE_BANNER = """/*
  * {name} - {title}, generated from {source}
- * and the device API (drivers/ceesafe/driver.cee, virtio.cee).
+ * and the device API (drivers/ceesafe/driver.cee, virtio.cee, pci.cee, netif.cee).
  *
  * GENERATED: do not edit. Change {source} and run `make cee`
  * (scripts/cee-gen.py), which compiles it with the pinned ceesafec. The

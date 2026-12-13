@@ -1,14 +1,12 @@
-/*
- * pci.c - PCI configuration access, enumeration, and MSI/MSI-X.
+/* pci.c - PCI configuration access, enumeration, and MSI/MSI-X.
  *
- * Configuration space is reached through ECAM (the MCFG table's segment 0
- * window, mapped once, uncached) when ACPI provides it, otherwise through
- * the architecture's legacy mechanism. Enumeration is a depth-first walk
- * from bus 0 across bridges; every function found becomes a struct
- * pci_device on the "pci" bus. Nothing here knows any device class.
- */
+ * Configuration space is reached through ECAM (the MCFG table's segment 0 window, mapped once, uncached) when ACPI
+ * provides it, otherwise through the architecture's legacy mechanism. Enumeration is a depth-first walk from bus 0
+ * across bridges; every function found becomes a struct pci_device on the "pci" bus. Nothing here knows any device
+ * class (pch_usb.cee's Intel USB port routing, after the walk, is the one exception). */
 
 #include <kernel/acpi.h>
+void pci_route_usb3_ports(void);   /* pch_usb.cee: Intel's switchable USB ports to xHCI */
 #include <kernel/errno.h>
 #include <kernel/irq.h>
 #include <kernel/kmalloc.h>
@@ -403,6 +401,7 @@ void pci_init(void)
     }
     scan_bus(0, NULL, 0);
     kinfo("pci: %u device(s) enumerated", g_count);
+    pci_route_usb3_ports();   /* before the xHCI driver arrives as a boot module */
     pciehp_init();
 }
 
