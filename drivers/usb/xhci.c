@@ -22,6 +22,7 @@
 #include <kernel/irqpoll.h>
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
+#include <kernel/xhci_handoff.h>
 #include <kernel/module.h>
 #include <kernel/mutex.h>
 #include <kernel/page.h>
@@ -1836,6 +1837,7 @@ static int xhci_probe(struct pci_device *pdev, const struct pci_id *id)
     if (rc)
         goto fail_unmap;
 
+    xhci_bios_handoff(x->bar, hcc1, pdev->dev.name);   /* xhci_handoff.cee */
     rc = xhci_halt_and_reset(x);
     if (rc)
         goto fail_unmap;

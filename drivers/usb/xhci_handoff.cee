@@ -1,0 +1,87 @@
+// xhci_handoff.cee - Take an xHCI controller from the firmware (xHCI 1.x section 7.1, "USB Legacy Support
+// Capability"), in CeeSafe; linked into the xhci module. Its C interface, kernel/include/kernel/xhci_handoff.h, is
+// ceesafec's. xhci_probe calls it before it halts and resets the controller.
+//
+// A PC's firmware drives USB keyboards and disks through SMM until the operating system sets OS Owned and the
+// firmware clears BIOS Owned. Skipped, the firmware's SMI handler and this driver both drive the controller once a
+// device is attached, and the machine stops (an MSI laptop, 2026-12-13). The SMIs the firmware enabled are turned off
+// either way, as Linux does. pch_usb.cee does the same for Intel's EHCI functions.
+
+@header("drivers/ceesafe_driver.h", "kernel/wait.h")
+extern "C" {
+    @effects()
+    fn cosmo_drv_klog(level: u32, fmt: *CChar, s: *CChar, value: u64);
+    fn thread_sleep_ns(ns: u64);
+}
+
+/// enum klog_level (kernel/log.h).
+const KLOG_INFO: u32 = 1;
+const KLOG_WARN: u32 = 2;
+
+const XECP_ID_LEGACY: u32 = 1;
+const BIOS_OWNED: u32 = 1 << 16;
+const OS_OWNED: u32 = 1 << 24;
+/// USBLEGCTLSTS: the reserved bits, kept; every SMI enable cleared.
+const SMI_KEEP: u32 = (0x7 << 1) | (0xff << 5) | (0x7 << 17);
+/// USBLEGCTLSTS: the SMI events, write 1 to clear.
+const SMI_EVENTS: u32 = 0x7 << 29;
+
+/// Safety: `at` is a register in the controller's mapped BAR.
+fn rd32(at: usize) -> u32 => unsafe { (at as *u32).readVolatile() };
+
+/// Safety: as rd32.
+fn wr32(at: usize, v: u32) {
+    unsafe { (at as *mut u32).writeVolatile(v); }
+}
+
+/// Whether the firmware let go of the controller (BIOS Owned clear) within 1 s.
+/// Safety: as rd32; thread context, as it sleeps.
+fn firmwareLetGo(cap: usize) -> bool {
+    for (waited in 0..1000) {
+        if ((rd32(cap) & BIOS_OWNED) == 0) {
+            return true;
+        }
+        unsafe { thread_sleep_ns(1000000); }
+    }
+    return (rd32(cap) & BIOS_OWNED) == 0;
+}
+
+/// Takes the controller at `bar` from the firmware and turns its SMIs off: the USB Legacy Support capability, found
+/// by walking the extended capabilities from HCCPARAMS1 (`hcc1`); nothing where the controller has none. `name` is
+/// the device's, for the log.
+/// Safety: xhci_probe's, in thread context, with `bar` the controller's mapped registers and `name` a terminated
+/// string; before the controller is reset.
+@export("xhci_bios_handoff")
+unsafe fn biosHandoff(bar: usize, hcc1: u32, name: *CChar) {
+    var off = (((hcc1 >> 16) & 0xffff) << 2) as usize;
+    var guard: u32 = 0;
+    while (off != 0 && guard < 64) {
+        let cap = bar + off;
+        let v = rd32(cap);
+        if ((v & 0xff) == XECP_ID_LEGACY) {
+            if ((v & BIOS_OWNED) != 0) {
+                wr32(cap, v | OS_OWNED);
+                if (firmwareLetGo(cap)) {
+                    cosmo_drv_klog(KLOG_INFO, "xhci: %s: taken from the firmware\0".ptr as *CChar, name, 0);
+                } else {
+                    cosmo_drv_klog(
+                        KLOG_WARN,
+                        "xhci: %s: the firmware kept the controller for 1 s; taken\0".ptr as *CChar,
+                        name,
+                        0,
+                    );
+                    wr32(cap, (rd32(cap) & ~BIOS_OWNED) | OS_OWNED);
+                }
+            }
+            let ctl = rd32(cap + 4);
+            wr32(cap + 4, (ctl & SMI_KEEP) | SMI_EVENTS);
+            return;
+        }
+        let next = (v >> 8) & 0xff;
+        if (next == 0) {
+            return;
+        }
+        off += (next << 2) as usize;
+        guard += 1;
+    }
+}
