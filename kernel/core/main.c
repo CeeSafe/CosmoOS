@@ -200,7 +200,7 @@ void kernel_main(const struct cosmoboot_info *info)
     bootinfo_init(info);
     /* No serial console (the firmware names none: boot protocol v9): the
      * framebuffer is the console from this line on, so a boot that fails
-     * is seen. x86-64 always has COM1 by now and never takes this. */
+     * is seen. x86-64 takes it when COM1 is absent (a laptop). */
     if (!console_any_sink())
         fbcon_early_init();
     print_banner();

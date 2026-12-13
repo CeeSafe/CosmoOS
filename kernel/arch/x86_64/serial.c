@@ -98,8 +98,8 @@ static struct console_sink g_serial_sink = {
 
 __no_stack_protector void arch_console_early_init(void)   /* before the per-CPU block (BUILD-1) */
 {
-    serial_init();
-    console_register(&g_serial_sink);
+    if (serial_init())   /* no UART (a laptop): no sink, so the framebuffer is the console at once */
+        console_register(&g_serial_sink);
 }
 
 /* --- receive: the console tty's input (docs/kernel/tty/) --- */
