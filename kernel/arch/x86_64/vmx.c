@@ -148,6 +148,10 @@ struct arch_hv_vm {
 
 struct arch_hv_vcpu {
     struct arch_hv_vm *vm;
+    /* The guest's translations changed where a real CPU flushes its TLB
+     * (a mode switch through cr_access, an INIT or SIPI through set_state):
+     * the next entry flushes the VPID's. */
+    bool flush_tlb;
     /* An instruction was skipped since the last entry: the guest's interrupt
      * shadow ends, written at the next entry (load_guest_state, IRQs off, on
      * the CPU that holds the VMCS). */
@@ -178,6 +182,10 @@ struct arch_hv_vcpu {
 struct vmx_cpu {
     bool enabled;
     paddr_t vmxon_pa;
+    /* The vCPU that last entered here, and its VPID: the TLB may hold its
+     * translations, tagged with a VPID its VM's other vCPUs share. */
+    const struct arch_hv_vcpu *last_vcpu;
+    uint16_t last_vpid;
 };
 
 static struct hv_caps g_caps = { .present = false, .name = "none" };
@@ -697,6 +705,7 @@ static int vmx_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu
     v->st.rsp = i->rsp;
     v->st.rip = i->rip;
     v->st.rflags = i->rflags | 0x2;   /* bit 1 reads as one */
+    v->flush_tlb = true;
     v->st.cs = i->cs; v->st.ds = i->ds; v->st.es = i->es; v->st.fs = i->fs;
     v->st.gs = i->gs; v->st.ss = i->ss; v->st.ldtr = i->ldtr; v->st.tr = i->tr;
     v->st.gdtr = i->gdtr; v->st.idtr = i->idtr;
@@ -1088,6 +1097,7 @@ static enum hv_exit_kind cr_access(struct arch_hv_vcpu *v, struct hv_exit *out)
         vmx_be_vcpu_inject_exception(v, 13, true, 0);
     else if (rc == 0)
         skip_instruction(v, v->exit_instr_len);
+    v->flush_tlb = true;   /* CR0.PE/PG or CR4.VMXE: a real CPU flushes on a paging-mode change */
     return rc > 0 ? HV_EXIT_MSR : HV_EXIT_INTR;
 }
 
@@ -1265,6 +1275,20 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         v->loaded_cpu = cpu;
         v->launched = false;
         write_controls(v);
+        v->flush_tlb = true;   /* its guest's INVLPGs since it last ran here reached another CPU */
+    }
+    /*
+     * One VPID serves all of a VM's vCPUs, and an entry flushes nothing: what
+     * another vCPU left in this CPU's TLB, or this one before a mode switch,
+     * would translate for it. A laptop's AP (Windows' start-up code, paging
+     * just on) fetched through a stale entry and triple-faulted; nested
+     * Hyper-V hid it. Flush when the vCPU changes and when it asked to.
+     */
+    if (v->vm->vpid && (v->flush_tlb || c->last_vcpu != v || c->last_vpid != v->vm->vpid)) {
+        invvpid(2 /* all contexts */, v->vm->vpid);
+        c->last_vcpu = v;
+        c->last_vpid = v->vm->vpid;
+        v->flush_tlb = false;
     }
     write_host_state();   /* the CPU may have changed CR3 or a base since the last run */
     load_guest_state(v);
