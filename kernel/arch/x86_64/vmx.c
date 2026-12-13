@@ -186,6 +186,10 @@ struct vmx_cpu {
      * translations, tagged with a VPID its VM's other vCPUs share. */
     const struct arch_hv_vcpu *last_vcpu;
     uint16_t last_vpid;
+    /* The VMCS VMPTRLD last made current here (0: none). A VMCS stays active
+     * on this CPU (loaded_cpu) after another vCPU's VMPTRLD here, but is no
+     * longer current, and VMRESUME acts on the current one. */
+    paddr_t current_vmcs;
 };
 
 static struct hv_caps g_caps = { .present = false, .name = "none" };
@@ -623,7 +627,10 @@ static int vmx_be_vcpu_create(struct arch_hv_vm *vm, unsigned index, struct arch
 static void vmcs_clear_here(void *arg)
 {
     struct arch_hv_vcpu *v = arg;
+    struct vmx_cpu *c = &g_cpus[this_cpu()->cpu_id];
     vmclear(v->vmcs_pa);
+    if (c->current_vmcs == v->vmcs_pa)
+        c->current_vmcs = 0;   /* VMCLEAR of the current VMCS leaves none current */
     v->loaded_cpu = -1;
     v->launched = false;
 }
@@ -1272,10 +1279,25 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
             kerror("vmx: VMPTRLD refused on CPU %d", cpu);
             return -EIO;
         }
+        c->current_vmcs = v->vmcs_pa;
         v->loaded_cpu = cpu;
         v->launched = false;
         write_controls(v);
         v->flush_tlb = true;   /* its guest's INVLPGs since it last ran here reached another CPU */
+    }
+    /*
+     * Active here but not current: another vCPU's VMPTRLD (or VMCLEAR) came
+     * between. Without this VMRESUME ran on that vCPU's VMCS, or on none
+     * ("VM-instruction error 0": a laptop's 2 vCPUs on one of its 8 CPUs,
+     * and nested Hyper-V's with --cpus 4). VMPTRLD keeps the launch state.
+     */
+    if (c->current_vmcs != v->vmcs_pa) {
+        if (!vmptrld(v->vmcs_pa)) {
+            arch_irq_restore(s);
+            kerror("vmx: VMPTRLD refused on CPU %d", cpu);
+            return -EIO;
+        }
+        c->current_vmcs = v->vmcs_pa;
     }
     /*
      * One VPID serves all of a VM's vCPUs, and an entry flushes nothing: what
