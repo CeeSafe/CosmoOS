@@ -151,6 +151,8 @@ PORTS = [
      "kernel/include/kernel/vmbus_types.h", True),
     ("kernel/arch/x86_64/pic.cee", "kernel/arch/x86_64/pic.c", "The legacy 8259A PICs, remapped and masked (x86/pic.h)",
      None, False),
+    ("kernel/arch/x86_64/modreloc.cee", "kernel/arch/x86_64/modreloc.c",
+     "x86-64 relocations for ET_REL kernel modules (arch/module.h)", None, False),
     ("kernel/arch/x86_64/i8042.cee", "kernel/arch/x86_64/i8042.c",
      "The PS/2 controller: a laptop's keyboard and touchpad (i8042_init, called by input.cee)", None, True),
     ("kernel/arch/aarch64/i8042.cee", "kernel/arch/aarch64/i8042.c", "No PS/2 controller on AArch64 (i8042_init)", None,
