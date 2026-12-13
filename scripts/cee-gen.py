@@ -69,6 +69,8 @@ CEESAFEC_VERSION = "0.95.69"
 # (lib/kernel: locks, per-CPU values, kernel objects; ceesafec --kernel cosmoos).
 PORTS = [
     ("boot/uefi/display_pick.cee", "boot/uefi/display_pick.c", "The loader's display mode decisions (display_pick.h)", None, False),
+    ("boot/uefi/memory_types.cee", "boot/uefi/memory_types.c",
+     "Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low)", None, False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),
     ("kernel/block/blk.cee", "kernel/block/blk.c",
      "The block layer: the registry, bio checks, the pending queue, timeouts, resets, unregistration, the flush "

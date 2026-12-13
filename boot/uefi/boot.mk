@@ -13,6 +13,7 @@ LOADER_SRCS := \
 	boot/uefi/firmware.c \
 	boot/uefi/display.c \
 	boot/uefi/display_pick.c \
+	boot/uefi/memory_types.c \
 	boot/uefi/ceesafe_panic.c \
 	boot/uefi/console.c \
 	boot/uefi/string.c \
@@ -32,11 +33,12 @@ LOADER_ASM_OBJS := $(call objs_of,$(LOADER_ASM_SRCS))
 
 $(eval $(call compile_rules,$(LOADER_OBJS),LOADER_CFLAGS))
 
-# The loader's CeeSafe (display_pick.cee, generated into out/cee) and its runtime: CeeSafe's core built with the
+# The loader's CeeSafe (display_pick.cee and memory_types.cee, generated into out/cee) and its runtime: CeeSafe's core built with the
 # loader's flags into an object of its own (the kernel's has the kernel's), and the loader's panic hook
 # (ceesafe_panic.c). Both, and the generated file, include CeeSafe's ceesafe/rt.h.
 LOADER_CEE_RT_OBJ := $(OUT)/boot/cee/ceesafe_rt_core.o
 $(OUT)/boot/uefi/display_pick.o $(OUT)/boot/uefi/display_pick.analyzed \
+$(OUT)/boot/uefi/memory_types.o $(OUT)/boot/uefi/memory_types.analyzed \
 $(OUT)/boot/uefi/ceesafe_panic.o $(OUT)/boot/uefi/ceesafe_panic.analyzed: EXTRA_CFLAGS += $(CEE_CFLAGS)
 $(LOADER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)
 	$(call log,CC,$<)
