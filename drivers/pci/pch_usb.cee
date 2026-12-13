@@ -8,7 +8,7 @@
 // Without it a USB stick, keyboard or mouse in such a laptop's ports is invisible. pci_init calls this once the bus is
 // enumerated, before the xHCI driver arrives as a boot module.
 
-@header("drivers/pci.h")
+@header("drivers/pci.h", "kernel/wait.h")
 extern "C" {
     struct pci_device {
         vendor: u16;
@@ -21,12 +21,54 @@ extern "C" {
     fn pci_device_at(index: u32) -> *mut pci_device;
     fn pci_cfg_read32(pdev: *pci_device, off: u16) -> u32;
     fn pci_cfg_write32(pdev: *pci_device, off: u16, v: u32);
+    fn thread_sleep_ns(ns: u64);
 }
 
 const XUSB2PR: u16 = 0xd0;
 const XUSB2PRM: u16 = 0xd4;
 const USB3_PSSEN: u16 = 0xd8;
 const USB3PRM: u16 = 0xdc;
+
+// The EHCI controllers' legacy support (Intel's datasheets: USB_LEGSUP at 0x68, USB_LEGCTLSTS at 0x6c in
+// configuration space; EHCI 1.0 section 5.1): the firmware keeps them, and its SMIs on, until the operating system
+// asks. CosmoOS drives no EHCI, but the firmware's SMI handler still answers for every port left there and for
+// every port moved away, and an MSI laptop stopped once xHCI had a device. Linux hands them over the same way.
+const EHCI_LEGSUP: u16 = 0x68;
+const EHCI_LEGCTLSTS: u16 = 0x6c;
+const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
+const LEGSUP_OS_OWNED: u32 = 1 << 24;
+
+/// Take one Intel EHCI function from the firmware and turn its SMIs off.
+/// Safety: thread context at boot, after PCI enumeration; `p` is an enumerated device.
+unsafe fn ehciHandoff(p: *pci_device, device: u16) {
+    let legsup = pci_cfg_read32(p, EHCI_LEGSUP);
+    if ((legsup & 0xff) != 1) {
+        return;   // not the legacy support capability: leave the function alone
+    }
+    var line_buffer: [u8; 128] = [0; 128];
+    var line = TextWriter.create(mut line_buffer[..]);
+    line.text("pci: Intel EHCI 8086:");
+    line.hex(device as u64, 4);
+    if ((legsup & LEGSUP_BIOS_OWNED) != 0) {
+        pci_cfg_write32(p, EHCI_LEGSUP, legsup | LEGSUP_OS_OWNED);
+        var waited: u32 = 0;
+        while (waited < 1000 && (pci_cfg_read32(p, EHCI_LEGSUP) & LEGSUP_BIOS_OWNED) != 0) {
+            thread_sleep_ns(1000000);
+            waited += 1;
+        }
+        if ((pci_cfg_read32(p, EHCI_LEGSUP) & LEGSUP_BIOS_OWNED) != 0) {
+            pci_cfg_write32(p, EHCI_LEGSUP, (pci_cfg_read32(p, EHCI_LEGSUP) & ~LEGSUP_BIOS_OWNED) | LEGSUP_OS_OWNED);
+            line.text(": the firmware kept it for 1 s; taken");
+        } else {
+            line.text(": taken from the firmware");
+        }
+    } else {
+        line.text(": not the firmware's");
+    }
+    pci_cfg_write32(p, EHCI_LEGCTLSTS, 0);   // no SMI from it again
+    line.text(", its SMIs off");
+    KernelLog.send(LogLevel.Info, line);
+}
 
 /// Whether an Intel xHCI function is one of the switchable chipsets'.
 fn switchable(device: u16) -> bool => device == 0x1e31 || device == 0x8c31 || device == 0x9c31 || device == 0x9cb1;
@@ -41,6 +83,10 @@ unsafe fn routeUsb3Ports() {
             continue;
         }
         let d = Ptr.toBorrow(p as *pci_device);
+        if (d.vendor == 0x8086 && d.class == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20) {
+            ehciHandoff(p as *pci_device, d.device);
+            continue;
+        }
         if (d.vendor != 0x8086 || d.class != 0x0c || d.subclass != 0x03 || d.prog_if != 0x30 || !switchable(d.device)) {
             continue;
         }
