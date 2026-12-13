@@ -14,7 +14,7 @@
 // open (ENODEV), and with no screen at all.
 
 @header("kernel/bootinfo.h", "kernel/console.h", "kernel/cred.h", "kernel/errno.h", "kernel/fbcon.h", "kernel/kmalloc.h",
-    "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h")
+    "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h", "kernel/vmm.h")
 extern "C" {
     struct credentials;
     struct vnode;
@@ -73,6 +73,10 @@ extern "C" {
     @cname("bootinfo_framebuffer")
     fn bootFramebuffer() -> *bootinfo_framebuffer;
     fn console_in_panic_mode() -> bool;
+    fn vm_kernel_alloc(size: usize, flags: u32, prot: u32) -> usize;
+    fn vm_kernel_free(base: usize);
+    const VM_KALLOC_POPULATE: u32 = 2;
+    const VM_PROT_RW: u32 = 3;
     fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
 
     const EPERM: i64 = 1;
@@ -171,7 +175,9 @@ unsafe fn attach() -> i32 {
     }
     let info = Ptr.toBorrow(fb);
     let bytes = GEOMETRY.pitch as usize * GEOMETRY.height as usize;
-    let shadow = kmalloc(bytes, 0) as *mut u8;
+    // A 1920x1080 screen is 8100 KiB, past kmalloc's 4 MiB page path (a laptop: ENOMEM). Mapped now and zeroed: the
+    // console draws into it with interrupts off, where no page fault may come.
+    let shadow = vm_kernel_alloc((bytes + 4095) & ~4095usize, VM_KALLOC_POPULATE, VM_PROT_RW) as *mut u8;
     if (shadow.isNull()) {
         return truncate<i32>(-ENOMEM);
     }
@@ -192,7 +198,7 @@ unsafe fn attach() -> i32 {
     let rc = fbcon_attach(borrow SURFACE as *fbcon_surface);
     if (rc != 0) {
         SHADOW = 0 as *mut u8;
-        kfree(shadow as *mut void);
+        vm_kernel_free(shadow as usize);
         return rc;
     }
     return 0;
@@ -209,7 +215,7 @@ unsafe fn release(vn: *mut vnode, f: *mut file) {
     if (!console_in_panic_mode()) {
         let shadow = SHADOW;
         SHADOW = 0 as *mut u8;
-        kfree(shadow as *mut void);
+        vm_kernel_free(shadow as usize);
     }
     let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
     OPEN = false;
