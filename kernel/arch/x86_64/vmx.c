@@ -941,7 +941,9 @@ static void write_controls(struct arch_hv_vcpu *v)
      * CR0's PE and PG: mode switches are cr_access's, which sets LMA for the
      * IA-32e entry control, as KVM does (left to the CPU, long mode without
      * that control wedged Hyper-V's nested VT-x: VM5). */
-    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1 | CR0_PG | 1ull /* PE */) & 0xFFFFFFFFull);
+    /* CD and NW are the host's too, as KVM's KVM_VM_CR0_ALWAYS_OFF: the guest
+     * sees them in the read shadow, the hardware never runs it with them. */
+    vmwrite(VMCS_CR0_MASK, (g_guest_cr0_fixed0 | ~g_cr0_fixed1 | CR0_PG | 1ull /* PE */ | CR0_CD | CR0_NW) & 0xFFFFFFFFull);
     vmwrite(VMCS_CR4_MASK, CR4_VMXE);
     vmwrite(VMCS_CR4_READ_SHADOW, 0);
 }
@@ -967,7 +969,13 @@ static void load_guest_state(struct arch_hv_vcpu *v)
     vmwrite(VMCS_GUEST_IDTR_LIMIT, s->idtr.limit);
     /* CR0 and CR4 must satisfy the fixed-bit MSRs; the guest sees what
      * it wrote through the read shadows. */
-    vmwrite(VMCS_GUEST_CR0, (s->cr0 | g_guest_cr0_fixed0) & g_cr0_fixed1);
+    /*
+     * Never CD or NW: with them the CPU really runs the guest uncached, every
+     * fetch and access, while Windows reprograms its MTRRs (which exit and are
+     * kept virtual) -- on a laptop both vCPUs then crawled for minutes. EPT's
+     * memory types decide caching; a guest's CD has no other effect to keep.
+     */
+    vmwrite(VMCS_GUEST_CR0, ((s->cr0 & ~(CR0_CD | CR0_NW)) | g_guest_cr0_fixed0) & g_cr0_fixed1);
     vmwrite(VMCS_CR0_READ_SHADOW, s->cr0);
     vmwrite(VMCS_GUEST_CR3, s->cr3);
     vmwrite(VMCS_GUEST_CR4, (s->cr4 | g_cr4_fixed0) & g_cr4_fixed1);
