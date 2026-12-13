@@ -37,6 +37,9 @@ const AUX_DATA: u8 = 0x20;
 const CONFIG_KBD_IRQ: u8 = 0x01;
 const CONFIG_AUX_IRQ: u8 = 0x02;
 const CONFIG_TRANSLATE: u8 = 0x40;
+/// The ports' clocks off: 0xad and 0xa7 set these in the configuration byte, 0xae and 0xa8 clear them.
+const CONFIG_KBD_OFF: u8 = 0x10;
+const CONFIG_AUX_OFF: u8 = 0x20;
 const WAIT: u32 = 200000; // status polls before a command is given up (a few tens of milliseconds)
 
 // Scan code set 1 to HID usages: index the make code (0x00-0x58); 0 is a key with no usage here.
@@ -333,6 +336,10 @@ unsafe fn init() {
             aux = false;
         }
     }
+    // The byte was read with both ports off (0xad, 0xa7): written back as read, it turned them off again, and a
+    // laptop's keyboard and touchpad said nothing (Linux clears the same bits, I8042_CTR_KBDDIS and AUXDIS).
+    config = config & ~CONFIG_KBD_OFF;
+    config = if (aux) config & ~CONFIG_AUX_OFF else config | CONFIG_AUX_OFF;
     let _ = command(0x60, config as i32);
     let _ = irq_enable(kbd);
     PRESENT = true;
