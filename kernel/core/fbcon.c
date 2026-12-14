@@ -435,7 +435,6 @@ static bool fbcon_setup(struct fbcon *c, const struct bootinfo_framebuffer *fb, 
     return true;
 }
 
-
 /*
  * The early console (docs/kernel/diagnostics/design.md, "The framebuffer
  * console"): when the machine has no serial console, kernel_main calls
@@ -560,7 +559,6 @@ uint32_t fbcon_switches(void)
 {
     return __atomic_load_n(&g_switches, __ATOMIC_ACQUIRE);
 }
-
 
 void fbcon_cursor(uint32_t *col, uint32_t *row)
 {
