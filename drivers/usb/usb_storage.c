@@ -328,7 +328,7 @@ static void usbs_csw_done(struct usb_request *r)
             status = -EIO;   /* the device moved less than the command asked */
         break;
     case 1:
-        status = -EIO;       /* command failed; REQUEST SENSE would say why, and needs a thread */
+        status = s->cbw->cb[0] == SCSI_SYNC_CACHE_10 ? 0 : -EIO; /* failed; a refused flush: no cache (as sd.c) */
         break;
     default:
         s->broken = true;    /* phase error */
