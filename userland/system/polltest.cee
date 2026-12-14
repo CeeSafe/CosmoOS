@@ -1,0 +1,111 @@
+// polltest.cee - SYS_poll from userland, as an event loop uses it: an empty pipe is not readable and a timeout passes,
+// a written one is, a write end is writable, a negative handle is skipped, and a handle that names nothing reads
+// COSMO_IO_ERROR at once even with no timeout. Run by rc.test; prints "POLLTEST: PASS" (tests/boot/run_boot_test.py
+// requires it) or "POLLTEST: FAIL" and the check that failed.
+
+@header("cosmo/syscall.h", "unistd.h", "stdio.h")
+extern "C" {
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn puts(s: *CChar) -> i32;
+    @cvalue("SYS_pipe")
+    const SYS_PIPE: i64 = 35;
+    @cvalue("SYS_clock_ns")
+    const SYS_CLOCK_NS: i64 = 6;
+    @cvalue("SYS_poll")
+    const SYS_POLL: i64 = 120;
+    @cvalue("COSMO_IO_READABLE")
+    const READABLE: u16 = 1;
+    @cvalue("COSMO_IO_WRITABLE")
+    const WRITABLE: u16 = 2;
+    @cvalue("COSMO_IO_ERROR")
+    const ERROR: u16 = 8;
+    @cvalue("sizeof(struct cosmo_pollfd) == 8")
+    const POLLFD_LAYOUT: bool = true;
+}
+
+/// A struct cosmo_pollfd (POLLFD_LAYOUT).
+struct PollFd {
+    handle: i32;
+    events: u16;
+    revents: u16;
+}
+
+const FOREVER: i64 = -1; // u64 max: no timeout
+const MS: i64 = 1000000;
+
+/// Safety: a raw system call; each use passes what that call takes (valid pointers to the program's own memory).
+fn sys(nr: i64, a1: i64, a2: i64, a3: i64) -> i64 => unsafe { cosmo_syscall6(nr, a1, a2, a3, 0, 0, 0) };
+
+fn now() -> i64 => sys(SYS_CLOCK_NS, 0, 0, 0);
+
+fn poll(fds: borrow mut [PollFd; 2], n: i64, timeout: i64) -> i64 =>
+    sys(SYS_POLL, truncate<i64>(fds as *mut [PollFd; 2] as usize), n, timeout);
+
+/// Safety: `why` ends with a NUL.
+unsafe fn fail(why: StringView) -> i32 {
+    unsafe {
+        let _ = puts("POLLTEST: FAIL\0".ptr as *CChar);
+        let _ = puts(why.ptr as *CChar);
+    }
+    return 1;
+}
+
+/// Safety: crt0's call; the arguments are not used.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let _ = argc;
+    let _ = argv;
+    var pipe = [0i32; 2];
+    if (sys(SYS_PIPE, truncate<i64>(borrow mut pipe as *mut [i32; 2] as usize), 0, 0) != 0) {
+        return fail("pipe\0");
+    }
+    var fds = [PollFd { handle: pipe[0], events: READABLE, revents: 0 }, PollFd { handle: -1, events: 0, revents: 0 }];
+
+    // An empty pipe: not readable, at once and after a timeout of 50 ms.
+    if (poll(mut fds, 1, 0) != 0 || fds[0].revents != 0) {
+        return fail("an empty pipe read as ready\0");
+    }
+    let began = now();
+    if (poll(mut fds, 1, 50 * MS) != 0) {
+        return fail("an empty pipe became ready\0");
+    }
+    if (now() - began < 40 * MS) {
+        return fail("the timeout did not pass\0");
+    }
+
+    // A byte written: readable.
+    let byte = [0x2Au8; 1];
+    if (unsafe { write(pipe[1], borrow byte as *[u8; 1] as *void, 1) } != 1) {
+        return fail("write\0");
+    }
+    if (poll(mut fds, 1, FOREVER) != 1 || (fds[0].revents & READABLE) == 0) {
+        return fail("a written pipe was not readable\0");
+    }
+    var got = [0u8; 1];
+    if (unsafe { read(pipe[0], borrow mut got as *mut [u8; 1] as *mut void, 1) } != 1) {
+        return fail("read\0");
+    }
+
+    // A negative handle is skipped; the write end is writable.
+    fds[0] = PollFd { handle: -1, events: READABLE, revents: 0 };
+    fds[1] = PollFd { handle: pipe[1], events: WRITABLE, revents: 0 };
+    if (poll(mut fds, 2, FOREVER) != 1 || fds[0].revents != 0 || (fds[1].revents & WRITABLE) == 0) {
+        return fail("a skipped handle, or a write end that was not writable\0");
+    }
+
+    // A handle that names nothing: COSMO_IO_ERROR, and no sleep though no timeout was given.
+    fds[0] = PollFd { handle: 4000, events: READABLE, revents: 0 };
+    fds[1] = PollFd { handle: pipe[0], events: READABLE, revents: 0 };
+    if (poll(mut fds, 2, FOREVER) != 1 || fds[0].revents != ERROR || fds[1].revents != 0) {
+        return fail("an unknown handle did not read as an error\0");
+    }
+    unsafe {
+        let _ = close(pipe[0]);
+        let _ = close(pipe[1]);
+        let _ = puts("POLLTEST: PASS\0".ptr as *CChar);
+    }
+    return 0;
+}

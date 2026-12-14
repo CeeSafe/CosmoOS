@@ -6,10 +6,33 @@
 // layout, which the C compiler checks (the extern block).
 
 @header(
-    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/object.h", "kernel/process.h", "kernel/syscall.h",
-    "kernel/tty.h", "kernel/uaccess.h", "uapi/cosmo/syscall.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/poll.h",
+    "kernel/process.h", "kernel/syscall.h", "kernel/tty.h", "kernel/uaccess.h", "uapi/cosmo/syscall.h",
 )
 extern "C" {
+    struct io_pollfd {
+        obj: *mut kobject;
+        events: u32;
+        revents: u32;
+    }
+    struct cosmo_pollfd {
+        handle: i32;
+        events: u16;
+        revents: u16;
+    }
+    @cvalue(
+        "sizeof(struct io_pollfd) == 16 && offsetof(struct io_pollfd, events) == 8 && offsetof(struct io_pollfd, revents) == 12",
+    )
+    const IO_POLLFD_LAYOUT: bool = true;
+    @cvalue(
+        "sizeof(struct cosmo_pollfd) == 8 && offsetof(struct cosmo_pollfd, events) == 4 && offsetof(struct cosmo_pollfd, revents) == 6",
+    )
+    const COSMO_POLLFD_LAYOUT: bool = true;
+    const COSMO_IO_ERROR: u32 = 8;
+    const ENOMEM: i32 = 12;
+    fn io_poll(fds: *mut io_pollfd, n: u32, timeoutNs: u64) -> i32;
+    fn kmalloc(size: usize, flags: u32) -> *mut void;
+    fn kfree(p: *mut void);
     struct syscall_args {
         a: [u64; 6];
     }
@@ -76,6 +99,9 @@ extern "C" {
     fn tty_set_termios(t: *mut tty, tio: *cosmo_termios);
     fn tty_get_size(t: *mut tty, out: *mut cosmo_ttysize);
 }
+
+/// SYS_poll's most entries a call (uapi/cosmo/syscall.h).
+const COSMO_POLL_MAX: u32 = 1024;
 
 /// A struct cosmo_termios (TERMIOS_LAYOUT).
 struct Termios {
@@ -346,6 +372,73 @@ unsafe fn ioready(a: *mut syscall_args) -> i64 {
     let r = kobject_ready(obj);
     kobject_put(obj);
     return r as i64;
+}
+
+/// Readiness of up to COSMO_POLL_MAX handles at once: io_poll (docs/kernel/io/design.md, "Polling") over the caller's
+/// struct cosmo_pollfd array, whose revents it fills. A negative handle is skipped; one that names nothing reads
+/// COSMO_IO_ERROR, as Linux's POLLNVAL does, so a caller waiting on it is not left asleep. The result is how many
+/// entries have a bit set, 0 when `timeout_ns` (u64 max: none) passed, or -errno.
+/// Safety: the dispatcher's.
+@export("sys_poll")
+unsafe fn poll(a: *mut syscall_args) -> i64 {
+    let user = arg(a, 0);
+    let n = truncate<u32>(arg(a, 1));
+    if (n > COSMO_POLL_MAX) {
+        return -EINVAL as i64;
+    }
+    if (n == 0) {
+        return io_poll(0 as *mut io_pollfd, 0, arg(a, 2)) as i64;
+    }
+    let count = n as usize;
+    let entries = kmalloc(count * 8, 0) as *mut cosmo_pollfd;
+    let fds = kmalloc(count * 16, 0) as *mut io_pollfd;
+    if (entries.isNull() || fds.isNull()) {
+        if (!entries.isNull()) {
+            kfree(entries as *mut void);
+        }
+        if (!fds.isNull()) {
+            kfree(fds as *mut void);
+        }
+        return -ENOMEM as i64;
+    }
+    if (copy_from_user(entries as *mut void, user, count * 8) != 0) {
+        kfree(entries as *mut void);
+        kfree(fds as *mut void);
+        return -EFAULT as i64;
+    }
+    var bad: i64 = 0;
+    for (i in 0..count) {
+        let e = Ptr.toBorrowMut(entries.add(i));
+        let f = Ptr.toBorrowMut(fds.add(i));
+        e.revents = 0;
+        f.events = e.events as u32;
+        f.revents = 0;
+        f.obj = if (e.handle < 0) 0 as *mut kobject else handle_lookup(handles(), e.handle, 0);
+        if (e.handle >= 0 && f.obj.isNull()) {
+            e.revents = truncate<u16>(COSMO_IO_ERROR);
+            bad += 1;
+        }
+    }
+    // An unknown handle is an answer already: look, but do not sleep.
+    let rc = io_poll(fds, n, if (bad > 0) 0 else arg(a, 2));
+    for (i in 0..count) {
+        let e = Ptr.toBorrowMut(entries.add(i));
+        let f = Ptr.toBorrow(fds.add(i) as *io_pollfd);
+        if (!f.obj.isNull()) {
+            e.revents = truncate<u16>(f.revents);
+            kobject_put(f.obj);
+        }
+    }
+    kfree(fds as *mut void);
+    let copied = copy_to_user(user, entries as *void, count * 8);
+    kfree(entries as *mut void);
+    if (rc < 0) {
+        return rc as i64;
+    }
+    if (copied != 0) {
+        return -EFAULT as i64;
+    }
+    return rc as i64 + bad;
 }
 
 /// Making an object non-blocking changes how it behaves rather than what it holds, which is what MANAGE is for.

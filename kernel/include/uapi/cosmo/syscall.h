@@ -186,7 +186,8 @@
 #define SYS_eventfd   117 /* (unsigned initval) -> a handle to a new eventfd, read and written (VM0) */
 #define SYS_vm_irqchip 118 /* (int vm) -> 0: before any vCPU, x86: each vCPU gets a local APIC in the kernel (VM4) */
 #define SYS_vm_mem_protect 119 /* (int vm, uint64_t gpa, uint64_t len, unsigned prot) -> 0: COSMO_VM_PROT_*, 0 none: the guest's access to its memory (VM5) */
-#define SYS_COUNT     120
+#define SYS_poll      120 /* (struct cosmo_pollfd *fds, unsigned n <= 1024, uint64_t timeout_ns, ~0: none) -> entries with revents set */
+#define SYS_COUNT     121
 #define COSMO_VM_PROT_READ  1u
 #define COSMO_VM_PROT_WRITE 2u
 #define COSMO_VM_PROT_EXEC  4u
@@ -607,6 +608,7 @@ struct cosmo_ucred {
 #define COSMO_IO_WRITABLE 2
 #define COSMO_IO_HANGUP   4
 #define COSMO_IO_ERROR    8
+struct cosmo_pollfd { int32_t handle; uint16_t events; uint16_t revents; }; /* SYS_poll's entry; handle < 0 skipped */
 
 /* The asynchronous I/O ring (docs/kernel/io/design.md). */
 #define COSMO_AIO_MAX_ENTRIES 1024
