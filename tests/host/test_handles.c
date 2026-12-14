@@ -29,6 +29,17 @@
 
 /* --- what the layer calls outside itself ----------------------------------- */
 
+/* A table past its inline slots moves them to the heap (handle.cee's grow). */
+void *kzalloc(size_t size)
+{
+    return calloc(1, size);
+}
+
+void kfree(void *ptr)
+{
+    free(ptr);
+}
+
 struct module *module_owner_of(uintptr_t addr)
 {
     (void)addr;
@@ -191,10 +202,14 @@ static void test_table(void)
 #define TRACE_OPS 10000
 #define HELD_MAX 256
 #define TRACE_SEED 0x5A2C0FFEE2026ull
-/* The digest of the C implementation's trace (2026-10-30). An
- * implementation that disagrees changes it: find the first differing line
- * with HANDLES_TRACE_DUMP=1 against the C. */
-#define TRACE_DIGEST 0xfd5772457a0ad4a1ull
+/* The digest of the C implementation's trace (2026-10-30), as the table
+ * that grows changed it (2026-12-14, roadmap 2.0 MS1's first step): the
+ * trace is the C's line for line up to step 1297, where an install_at at
+ * h64 -- out of range then, -EBADF -- now grows the table and succeeds;
+ * every later difference is that handle's (one more count, one more
+ * close-on-exec). An implementation that disagrees changes it: find the
+ * first differing line with HANDLES_TRACE_DUMP=1 against the C. */
+#define TRACE_DIGEST 0x6d7543e441280731ull
 
 static uint64_t g_rng;
 static uint64_t g_digest;
@@ -310,7 +325,7 @@ static void test_trace(void)
         unsigned ti = pick(TABLES);
         struct handle_table *t = tables[ti];
         /* Installs take the lowest free slot, so the low ones are where the handles are; a quarter of the
-         * picks range over -2..65, out of range too. */
+         * picks range over -2..65, across the inline slots' end (64, where a table grows) and below 0. */
         int h = pick(4) == 0 ? (int)pick(HANDLE_TABLE_SIZE + 4) - 2 : (int)pick(8);
         unsigned op = pick(19);
         int o = -1;

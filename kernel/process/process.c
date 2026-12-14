@@ -50,7 +50,7 @@ const struct rlimits rlimits_default = {
     .v = {
         [COSMO_RLIMIT_AS] = 2ull << 30,
         [COSMO_RLIMIT_MEM] = 128ull << 20,
-        [COSMO_RLIMIT_NOFILE] = HANDLE_TABLE_SIZE,
+        [COSMO_RLIMIT_NOFILE] = HANDLE_TABLE_MAX,
         [COSMO_RLIMIT_NPROC] = 128,
         [COSMO_RLIMIT_VMEM] = COSMO_HV_VM_MEM_MAX,
         [COSMO_RLIMIT_NICE] = 0,   /* Linux's default: no lowering without PRIV_PROC */
@@ -972,8 +972,8 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     }
     if (attr)
         cred_drop(&p->cred, attr->priv_drop);   /* COSMO_SPAWN_DROPPRIV: privileges only shrink */
-    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_SIZE ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
-                                                                        : HANDLE_TABLE_SIZE;
+    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_MAX ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
+                                                                        : HANDLE_TABLE_MAX;
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
     /* The domain: the one the caller allocated, else the parent's.
@@ -1171,7 +1171,7 @@ fail:
  * handle like any other (a pipe's writers, epoll's last close). */
 static int dup_handles(struct process *p, struct process *parent)
 {
-    for (int h = 0; h < HANDLE_TABLE_SIZE; h++) {
+    for (int h = 0; h < HANDLE_TABLE_MAX; h++) {
         unsigned rights, flags;
         struct kobject *obj = handle_get_flags(&parent->handles, h, &rights, &flags);
         if (obj == NULL)
@@ -1218,8 +1218,8 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->exec_rec = exec_record_get(parent->exec_rec);   /* shared, never copied: nothing writes one */
     p->chrooted_since_exec = parent->chrooted_since_exec;
     spin_unlock_irqrestore(&parent->lock, s);
-    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_SIZE ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
-                                                                        : HANDLE_TABLE_SIZE;
+    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_MAX ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
+                                                                        : HANDLE_TABLE_MAX;
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
     inherit_syscall_mask(p, parent);
@@ -2413,7 +2413,7 @@ int process_setrlimit(unsigned resource, uint64_t value)
     struct process *p = process_current();
     if (resource >= COSMO_RLIMIT_COUNT)
         return -EINVAL;
-    if (resource == COSMO_RLIMIT_NOFILE && value > HANDLE_TABLE_SIZE)
+    if (resource == COSMO_RLIMIT_NOFILE && value > HANDLE_TABLE_MAX)
         return -EINVAL;
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     if (value > p->rlim.v[resource] && !cred_has(&p->cred, PRIV_PROC)) {

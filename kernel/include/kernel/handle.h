@@ -14,7 +14,8 @@
 #include <kernel/spinlock.h>
 #include <uapi/cosmo/syscall.h>
 
-#define HANDLE_TABLE_SIZE 64
+#define HANDLE_TABLE_SIZE 64    /* slots inline in every table */
+#define HANDLE_TABLE_MAX  1024  /* slots a table grows to, on the heap: every handle is below it */
 
 /*
  * A handle is a capability: what a process may do with an object is what
@@ -78,12 +79,10 @@
 #define HANDLE_FLAG_CLOEXEC 1u
 
 /*
- * struct handle_entry { obj (NULL = free), rights, flags } and
- * struct handle_table { lock, entries[HANDLE_TABLE_SIZE], count, limit
- * (COSMO_RLIMIT_NOFILE: an install refuses at or above it), exiting (set
- * before the table is torn down) } are defined in CeeSafe
- * (kernel/object/handle.cee) and generated into handle_types.h, with the
- * functions below (roadmap 2.0 SA2; CeeSafe ADR 0029).
+ * struct handle_entry { obj (NULL = free), rights, flags } and struct handle_table { lock, entries[HANDLE_TABLE_SIZE],
+ * more (the heap array once it grows), capacity, count, limit (COSMO_RLIMIT_NOFILE: an install refuses at or above it),
+ * exiting (set before the table is torn down) } are defined in CeeSafe (kernel/object/handle.cee) and generated into
+ * handle_types.h, with the functions below (roadmap 2.0 SA2; CeeSafe ADR 0029).
  */
 #include <kernel/handle_types.h>
 

@@ -102,7 +102,7 @@ kernel-created process (init) starts with: 2 GiB, 128 MiB, 64, 128,
 
 ### `int process_getrlimit(unsigned resource, uint64_t *value)`, `int process_setrlimit(unsigned resource, uint64_t value)`
 The calling process's limits. `-EINVAL` for an unknown resource or a
-`NOFILE` value above `HANDLE_TABLE_SIZE`; `-EPERM` for raising without
+`NOFILE` value above `HANDLE_TABLE_MAX` (1024, also the default); `-EPERM` for raising without
 privilege. Setting `AS`/`MEM` calls `vm_space_set_limits`, `NOFILE`
 writes `handles.limit`; `NPROC` and `VMEM` are read at spawn and at
 `vm_create`.

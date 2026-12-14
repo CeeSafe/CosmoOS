@@ -34,7 +34,7 @@ extern "C" {
     const SIZES: bool = true;
     const VFS_PATH_MAX: usize = 1024;
     const VNODE_DIR: u32 = 2;
-    const HANDLE_TABLE_SIZE: i32 = 64;
+    const HANDLE_TABLE_MAX: i32 = 1024;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const HANDLE_RIGHT_OWNER: u32 = 28;
@@ -351,7 +351,7 @@ unsafe fn dup(a: *mut syscall_args) -> i64 {
 
 /// Safety: in a process's thread.
 unsafe fn dupTo(h: i32, target: i32, flags: u32) -> i64 {
-    if (target < 0 || target >= HANDLE_TABLE_SIZE) {
+    if (target < 0 || target >= HANDLE_TABLE_MAX) {
         return -EBADF as i64;
     }
     let t = handles();
@@ -467,7 +467,7 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
         let min = arg32(a, 2);
         rc = -EMFILE as i64;
         var i = if (min < 0) 0 else min;
-        while (i < HANDLE_TABLE_SIZE) {
+        while (i < HANDLE_TABLE_MAX) {
             let r = handle_install_at_flags(
                 t,
                 i,

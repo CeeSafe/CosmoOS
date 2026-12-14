@@ -209,11 +209,14 @@ the type's function pointer), the last close's fence before it reads
 `watched`, and the assertion's panic, and checks the constants
 `handle.cee` copies. The C interface is unchanged.
 
-`struct handle_table`: spinlock, `HANDLE_TABLE_SIZE` (64) entries of
+`struct handle_table`: spinlock, `HANDLE_TABLE_SIZE` (64) inline entries of
 `{ struct kobject *obj; unsigned rights; unsigned flags; }` with `NULL`
-meaning free, a live count, `limit` (the process's
-`COSMO_RLIMIT_NOFILE`, at most 64, honoured by `handle_install` and
-`handle_install_flags`) and the `exiting` flag. Embedded in `struct process`. `flags`
+meaning free, `more` and `capacity` (the heap array the slots move to when the
+table grows, up to `HANDLE_TABLE_MAX`, 1024), a live count, `limit` (the
+process's `COSMO_RLIMIT_NOFILE`, at most 1024, honoured by `handle_install` and
+`handle_install_flags`) and the `exiting` flag. A handle is valid below
+`HANDLE_TABLE_MAX`; an install that has to grow the table and cannot allocate
+returns `-ENOMEM`. Embedded in `struct process`. `flags`
 belong to the slot, not the object (POSIX's descriptor flags): since
 roadmap M3 the one flag is `HANDLE_FLAG_CLOEXEC`, which exec closes; a
 dup or an install at a slot starts without it, fork copies it.

@@ -75,7 +75,8 @@ of the two sides sees the other. Check: `make litmus`
 (`tests/litmus/epoll/watched.litmus`); `epoll-close`.
 
 **OB6. `count` is the number of non-empty slots and never exceeds
-`HANDLE_TABLE_SIZE`; `handle_install*` refuses at `limit`.**
+`capacity`, which never exceeds `HANDLE_TABLE_MAX`; `handle_install*` refuses
+at `limit`.**
 `install_slot` and `handle_close` change `count` with the slot, under
 the lock; `handle_table_destroy` asserts it reaches 0 (`KASSERT`).
 `limit` is honoured by `handle_install` and `handle_install_flags`

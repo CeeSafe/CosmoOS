@@ -59,7 +59,7 @@ the 2026-10-28 tree.
 | Performance | Not measured against Linux or FreeBSD | Within 15% of the better of Linux and FreeBSD on the benchmark set, same VM and hardware; no worse than 1.5x on any one | `make bench-compare` (PF1), dated reports |
 | Scale | 64 CPUs, no NUMA, no huge pages, no swap | 256 CPUs, two NUMA nodes, huge pages, swap | PF3's tests on QEMU and HW3's machines |
 | Linux programs | musl static/PIE/dynamic; glibc untested; about 20 common calls missing | glibc programs from a mainstream distribution's packages run; the Linux Test Project's chosen subset passes | LX1's test lists |
-| Connections | 64 handles per process (`HANDLE_TABLE_SIZE`); TCP connections in 256 buckets keyed by local port; per-CPU timer queues with a sorted-list insert | 2,000,000 persistent TCP connections in one guest, held by an Erlang messaging server | MS6's load test, in `make bench-compare` |
+| Connections | 1024 handles per process (`HANDLE_TABLE_MAX`); TCP connections in 256 buckets keyed by local port; per-CPU timer queues with a sorted-list insert | 2,000,000 persistent TCP connections in one guest, held by an Erlang messaging server | MS6's load test, in `make bench-compare` |
 | Server software | BusyBox, dropbear, tcc; A4-A6 (curl, OpenSSH, git, Python) in progress | Also nginx, PostgreSQL, Redis, a Go and a Rust toolchain, an OCI container runtime | Each port's own test suite |
 | Security | Verified boot, signed modules, user ASLR, privileges | Also KASLR, Secure Boot, measured boot, verified root, capability-based sandboxing, syscall filtering, multiple users | SE1-SE2's acceptance tests |
 | Observability | lockdep, self-tests, serial logs | Tracing with programmable probes, performance counters, a kernel debugger workflow | OB1-OB2 |
@@ -2096,8 +2096,9 @@ FreeBSD (and Linux) mechanism each follows and where it differs.
 
 Today (measured on main at `4b1c55ec`):
 
-- a process has at most 64 handles: `HANDLE_TABLE_SIZE` in
-  `kernel/include/kernel/handle.h` sizes a fixed array;
+- a process has at most 1024 handles: `HANDLE_TABLE_MAX` in
+  `kernel/include/kernel/handle.h`; the first 64 are inline and the table
+  moves them to a heap array that doubles as it fills (MS1's first step);
 - TCP connections sit in `TCP_HASH_SIZE` (256) buckets keyed by the local
   port alone (`kernel/include/kernel/net/tcp.h`), so every connection to a
   server's one port is in one bucket;
@@ -2122,6 +2123,13 @@ made, and returned when they drain, so an idle connection costs its pcb,
 its socket and its handle. The table, its growth and its lookup are in
 CeeSafe (SA2's allocation and object lifetimes; the socket-buffer part on
 SA6's converted stack).
+
+First step (2026-12-14): the table grows. Its first 64 slots stay inline;
+past them `handle.cee` moves the slots to a heap array that doubles up to
+`HANDLE_TABLE_MAX` (1024), which is also `RLIMIT_NOFILE`'s default and
+ceiling, so a process opens as many handles as Linux's default soft limit
+(CeeVM's NAT, one socket per guest connection, needed more than 64). The
+two-level table, the 16 million and the per-connection memory remain.
 
 - [ ] **Acceptance:** one process holds 1,000,000 established TCP
   connections over loopback (clients bound to 16 local addresses); a

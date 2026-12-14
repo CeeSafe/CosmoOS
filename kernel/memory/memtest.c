@@ -993,7 +993,7 @@ bool selftest_rlimit(const char **reason)
     /* Handles: the table refuses at its limit and again at the table size. */
     struct handle_table t;
     handle_table_init(&t);
-    CHECK(t.limit == HANDLE_TABLE_SIZE);
+    CHECK(t.limit == HANDLE_TABLE_MAX);
     struct kobject *con = console_object();
     t.limit = 2;
     int h0 = handle_install(&t, con, HANDLE_RIGHT_READ);
@@ -1002,8 +1002,8 @@ bool selftest_rlimit(const char **reason)
     CHECK(handle_install(&t, con, HANDLE_RIGHT_READ) == -EMFILE);
     CHECK(handle_close(&t, h0) == 0);
     CHECK(handle_install(&t, con, HANDLE_RIGHT_READ) == 0);
-    t.limit = HANDLE_TABLE_SIZE;
-    for (int i = 2; i < HANDLE_TABLE_SIZE; i++)
+    t.limit = HANDLE_TABLE_MAX;
+    for (int i = 2; i < HANDLE_TABLE_MAX; i++)
         CHECK(handle_install(&t, con, HANDLE_RIGHT_READ) == i);
     CHECK(handle_install(&t, con, HANDLE_RIGHT_READ) == -EMFILE);
     handle_table_destroy(&t);
