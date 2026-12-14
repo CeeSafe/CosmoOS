@@ -43,7 +43,7 @@
                                         * key and the slots user space sealed it in for that uuid. The key is loaded on success */
 
 /* The most data one READ or WRITE carries. */
-#define COSMO_BLKCTL_IO_MAX (32u * 1024u)
+#define COSMO_BLKCTL_IO_MAX (64u * 1024u)
 
 #define COSMO_BLKCTL_NAME 16u
 #define COSMO_BLKCTL_LABEL 16u

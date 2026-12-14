@@ -109,7 +109,7 @@ extern "C" {
     @cvalue("COSMO_BLKCTL_RESCAN")
     const OP_RESCAN: u16 = 5;
     @cvalue("COSMO_BLKCTL_IO_MAX")
-    const IO_MAX: usize = 32768;
+    const IO_MAX: usize = 65536;
     @cvalue("COSMO_BLKCTL_PART")
     const FLAG_PART: u32 = 1;
     @cvalue("GPT_OK")
@@ -140,7 +140,7 @@ const DEVS_MAX: usize = 128;
 
 /// The program's buffers: the channel's command and result, the device list, the regions compared and written.
 struct State {
-    io: [u8; 32832]; // a command (struct cosmo_blkctl, 48 bytes) and IO_MAX bytes of data, rounded up
+    io: [u8; 65600]; // a command (struct cosmo_blkctl, 48 bytes) and IO_MAX bytes of data, rounded up
     res: [u8; 65536];
     devs: [cosmo_blkctl_dev; 128];
     ndevs: usize;
@@ -158,7 +158,7 @@ struct State {
 static mut FD: i32 = -1;
 
 static mut STATE: State = State {
-    io: [0; 32832],
+    io: [0; 65600],
     res: [0; 65536],
     devs: [cosmo_blkctl_dev {
         name: [0; 16],
@@ -234,7 +234,7 @@ unsafe fn ctl(op: u16, name: Slice<u8>, sector: u64, count: u32, data: Slice<u8>
     }
     let size = layoutOf<cosmo_blkctl>().size;
     s.io[..size + data.length].fill(0);
-    let cmd = Ptr.toBorrowMut(borrow mut s.io as *mut [u8; 32832] as *mut cosmo_blkctl);
+    let cmd = Ptr.toBorrowMut(borrow mut s.io as *mut [u8; 65600] as *mut cosmo_blkctl);
     cmd.version = BLKCTL_VERSION;
     cmd.op = op;
     cmd.sector = sector;
@@ -242,7 +242,7 @@ unsafe fn ctl(op: u16, name: Slice<u8>, sector: u64, count: u32, data: Slice<u8>
     let n = if (name.length < 15) name.length else 15;
     cmd.name[..n].copyFrom(name[..n]);
     s.io[size..size + data.length].copyFrom(data);
-    if (write(FD, borrow s.io as *[u8; 32832] as *void, size + data.length) < 0) {
+    if (write(FD, borrow s.io as *[u8; 65600] as *void, size + data.length) < 0) {
         return -1;
     }
     return read(FD, borrow mut s.res as *mut [u8; 65536] as *mut void, RESULT_MAX);

@@ -119,7 +119,7 @@ extern "C" {
     const ERANGE: i32 = 34;
     const EMSGSIZE: i32 = 90;
     const IO_CHUNK: usize = 1024;
-    const IO_BOUNCE_MAX: usize = 65536;
+    const IO_BOUNCE_MAX: usize = 69632;
     @cvalue("COSMO_O_RDONLY")
     const O_RDONLY: u32 = 0x0000;
     @cvalue("COSMO_O_WRONLY")
