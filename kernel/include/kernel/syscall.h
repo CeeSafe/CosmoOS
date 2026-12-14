@@ -43,7 +43,7 @@ int64_t syscall_obj_write(struct kobject *obj, uint64_t ubuf, size_t len);
  * read/write/pread/pwrite and the private file mapping's fill).
  */
 #define IO_CHUNK      1024u              /* on the stack: a console line, a small read */
-#define IO_BOUNCE_MAX (64u * 1024u)      /* from the heap: the ceiling of one object call */
+#define IO_BOUNCE_MAX (68u * 1024u)      /* from the heap: the ceiling of one object call (a 64 KiB blkctl WRITE) */
 struct io_bounce {
     char *buf;
     size_t cap;

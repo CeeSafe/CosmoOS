@@ -103,7 +103,7 @@ extern "C" {
     @cvalue("COSMO_BLKCTL_READ")
     const OP_READ: u16 = 2;
     @cvalue("COSMO_BLKCTL_IO_MAX")
-    const IO_MAX: usize = 32768;
+    const IO_MAX: usize = 65536;
     @cvalue("COSMO_BLKCTL_MOUNTED")
     const FLAG_MOUNTED: u32 = 8;
     @cvalue("COSMO_BLKCTL_BOOT")
@@ -178,7 +178,7 @@ const DEVS_MAX: usize = 128;
 
 /// The program's buffers and records.
 struct State {
-    io: [u8; 32832]; // a command (struct cosmo_blkctl, 48 bytes) and IO_MAX bytes of data, rounded up
+    io: [u8; 65600]; // a command (struct cosmo_blkctl, 48 bytes) and IO_MAX bytes of data, rounded up
     res: [u8; 65536];
     devs: [cosmo_blkctl_dev; 128];
     ndevs: usize;
@@ -196,7 +196,7 @@ struct State {
 }
 
 static mut STATE: State = State {
-    io: [0; 32832],
+    io: [0; 65600],
     res: [0; 65536],
     devs: [cosmo_blkctl_dev {
         name: [0; 16],
@@ -288,14 +288,14 @@ unsafe fn ctl(op: u16, name: Slice<u8>, sector: u64, count: u32) -> isize {
     }
     let size = layoutOf<cosmo_blkctl>().size;
     s.io[..size].fill(0);
-    let cmd = Ptr.toBorrowMut(borrow mut s.io as *mut [u8; 32832] as *mut cosmo_blkctl);
+    let cmd = Ptr.toBorrowMut(borrow mut s.io as *mut [u8; 65600] as *mut cosmo_blkctl);
     cmd.version = BLKCTL_VERSION;
     cmd.op = op;
     cmd.sector = sector;
     cmd.count = count;
     let n = if (name.length < 15) name.length else 15;
     cmd.name[..n].copyFrom(name[..n]);
-    if (write(FD, borrow s.io as *[u8; 32832] as *void, size) < 0) {
+    if (write(FD, borrow s.io as *[u8; 65600] as *void, size) < 0) {
         return -1;
     }
     return read(FD, borrow mut s.res as *mut [u8; 65536] as *mut void, 65536);

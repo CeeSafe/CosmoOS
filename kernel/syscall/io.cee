@@ -34,7 +34,7 @@ extern "C" {
     @cvalue("IO_CHUNK == 1024 && sizeof(struct io_bounce) <= 3 * sizeof(uint64_t)")
     const CHUNK_IS_1024: bool = true;
     const IO_CHUNK: usize = 1024;
-    const IO_BOUNCE_MAX: usize = 65536;
+    const IO_BOUNCE_MAX: usize = 69632;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const EIO: i32 = 5;
