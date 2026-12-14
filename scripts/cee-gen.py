@@ -588,6 +588,8 @@ PORTS = [
      "sync: commit every filesystem to its disk, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("userland/system/vmmtest.cee", "userland/system/vmmtest.c",
      "vmmtest: /dev/vmm as a VM engine uses it (roadmap 2.0 VM0's acceptance), a whole user program", None, False),
+    ("userland/system/polltest.cee", "userland/system/polltest.c",
+     "polltest: SYS_poll as an event loop uses it, a whole user program (rc.test; POLLTEST: PASS)", None, False),
     ("userland/system/hostname.cee", "userland/system/hostname.c",
      "hostname: print or set the machine's name, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("pkg/pkgparse.cee", "pkg/pkgparse.c",
