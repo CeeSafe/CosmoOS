@@ -134,6 +134,12 @@ unsafe fn grow(t: *mut handle_table, h: i32) -> bool {
     table.capacity = cap;
     if (!was.isNull()) {
         kfree(was as *mut void);
+    } else {
+        // The slots have left the inline array: empty it, or the references in it would come back when
+        // handle_table_destroy returns the table to its inline slots, and a second destroy would close them again.
+        for (k in 0..table.entries.length) {
+            table.entries[k] = handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 };
+        }
     }
     return true;
 }

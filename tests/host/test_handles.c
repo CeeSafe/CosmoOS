@@ -496,11 +496,50 @@ static void test_trace(void)
     EXPECT(g_digest == TRACE_DIGEST);
 }
 
+/* A table that grows: past the 64 inline slots to HANDLE_TABLE_MAX, and destroyed twice, as a process's is (at its
+ * last thread, then again at process_release). The second destroy sees the inline slots the first returned the table
+ * to, which must be empty: the handles there moved to the heap when it grew. */
+static void test_grow(void)
+{
+    struct handle_table *t = calloc(1, sizeof(*t));
+    handle_table_init(t);
+    make_object(2);
+    struct counted *c = &g_objects[2];
+    for (int i = 0; i < HANDLE_TABLE_MAX; i++)
+        EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == i);   /* 64 inline, then 128 .. 1024 on the heap */
+    EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == -EMFILE);
+    EXPECT(handle_install_at(t, HANDLE_TABLE_MAX, &c->obj, HANDLE_RIGHT_READ) == -EBADF);
+    EXPECT(c->obj.handles == HANDLE_TABLE_MAX && kobject_refcount(&c->obj) == 1 + HANDLE_TABLE_MAX);
+    EXPECT(handle_close(t, 3) == 0 && handle_install(t, &c->obj, HANDLE_RIGHT_READ) == 3);   /* lowest free */
+    struct kobject *o = handle_lookup(t, HANDLE_TABLE_MAX - 1, HANDLE_RIGHT_READ);
+    EXPECT(o == &c->obj);
+    kobject_put(o);
+    handle_table_destroy(t);
+    EXPECT(handle_table_count(t) == 0 && c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    handle_table_destroy(t);
+    EXPECT(handle_table_count(t) == 0 && c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    free(t);
+
+    /* An install at a slot far past the capacity grows the table to it in one step. */
+    t = calloc(1, sizeof(*t));
+    handle_table_init(t);
+    EXPECT(handle_install_at(t, 700, &c->obj, HANDLE_RIGHT_READ) == 700);
+    EXPECT(handle_table_count(t) == 1 && handle_lookup(t, 699, 0) == NULL);
+    EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == 0);
+    handle_table_destroy(t);
+    handle_table_destroy(t);
+    EXPECT(c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    free(t);
+    kobject_put(&c->obj);
+    EXPECT(c->released == 1);
+}
+
 static const struct host_test tests[] = {
     { "object-refcount", test_refcount },
     { "object-discard", test_discard },
     { "object-put-and-lock", test_put_and_lock },
     { "handle-table", test_table },
+    { "handle-grow", test_grow },
     { "handle-trace", test_trace },
 };
 
