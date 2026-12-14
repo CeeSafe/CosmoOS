@@ -40,8 +40,12 @@ int printf(const char *fmt, ...);
 extern struct fs_type procfs_fs_type;
 unsigned procfs_texts_live(void);
 
-/* The digest of the C (procfs.c, 2026-11-07), which the CeeSafe port gives. */
-#define PROCFS_DIGEST 0x750297368390729dull
+/* The digest of the C (procfs.c, 2026-11-07), which the CeeSafe port gave, as
+ * handles up to HANDLE_TABLE_MAX changed it (2026-12-14): a process's fd
+ * directory is walked to 1024, not 64 (a handle_get per slot, noted), its
+ * listing ends at offset 1026, not 66, and the walk's later picks follow
+ * from those offsets. */
+#define PROCFS_DIGEST 0xc6a3a05e2ed18d67ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -209,7 +213,7 @@ struct fake_proc {
     struct process p;
     struct thread t[NTHREAD];
     bool visible, exists;
-    struct fake_obj *fds[HANDLE_TABLE_SIZE];
+    struct fake_obj *fds[HANDLE_TABLE_MAX];
     struct exec_record *rec;
 };
 
@@ -399,7 +403,7 @@ struct kobject *handle_get(struct handle_table *t, int h, unsigned *rights_out)
         if (&g_procs[i]->p.handles == t)
             f = g_procs[i];
     EXPECT(f != NULL);
-    EXPECT(h >= 0 && h < HANDLE_TABLE_SIZE);
+    EXPECT(h >= 0 && h < HANDLE_TABLE_MAX);
     struct fake_obj *o = f->fds[h];
     if (o == NULL || chance(30))
         return NULL;   /* closed, or closed since it was listed */
@@ -662,7 +666,7 @@ static void free_world(void)
             EXPECT(f->rec->refs == 1);
             free(f->rec);
         }
-        for (unsigned h = 0; h < HANDLE_TABLE_SIZE; h++) {
+        for (unsigned h = 0; h < HANDLE_TABLE_MAX; h++) {
             EXPECT(f->fds[h] == NULL || f->fds[h]->obj.refcount == 1);   /* every handle_get's reference put */
             free(f->fds[h]);
         }

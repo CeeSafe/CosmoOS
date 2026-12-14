@@ -1,7 +1,9 @@
 // The per-process handle table (kernel/include/kernel/handle.h; docs/kernel/object/), in CeeSafe (roadmap 2.0 SA2). The
 // table is CeeSafe's type: `struct handle_table` and `struct handle_entry` are defined here and generated into
 // kernel/include/kernel/handle_types.h, which handle.h includes, so C embeds the table by value as before (CeeSafe ADR
-// 0029). The table's spin lock (irqsave) protects every slot. handle_floor.c keeps a call through a function pointer
+// 0029). The table's spin lock (irqsave) protects every slot. A table holds its first HANDLE_TABLE_SIZE slots inline;
+// past them it moves every slot to an array on the heap, doubling up to HANDLE_TABLE_MAX, so a process that opens
+// few handles costs no more than before and one that needs many (a NAT's sockets) can have them. handle_floor.c keeps a call through a function pointer
 // (the flush), the fenced last-close check, which CeeSafe has no fence for, and the assertion's panic.
 
 @header("kernel/spinlock.h", "kernel/object.h")
@@ -17,6 +19,8 @@ extern "C" {
     fn spin_unlock_irqrestore(lock: *mut spinlock_t, state: usize);
     fn kobject_get(obj: *mut kobject);
     fn kobject_put(obj: *mut kobject);
+    fn kzalloc(size: usize) -> *mut void; // kmalloc.h: non-blocking and interrupt-safe, so callable under the lock
+    fn kfree(p: *mut void);
 
     // handle_floor.c
     fn handle_floor_flush(obj: *mut kobject) -> i32;
@@ -24,8 +28,12 @@ extern "C" {
     fn handle_floor_fatal(what: *CChar);
 }
 
-/// Slots per table (HANDLE_TABLE_SIZE in handle.h, which checks it).
+/// Slots inline in every table (HANDLE_TABLE_SIZE in handle.h, which checks it).
 const HANDLE_TABLE_SIZE: i32 = 64;
+/// Slots a table may grow to: every handle is below it (HANDLE_TABLE_MAX in handle.h), and it is the default limit.
+const HANDLE_TABLE_MAX: i32 = 1024;
+/// sizeof(struct handle_entry): a pointer and two u32s.
+const ENTRY_BYTES: usize = 16;
 /// HANDLE_RIGHT_TRANSFER and COSMO_RIGHTS_SAME (handle.h, uapi/cosmo/syscall.h; handle_floor.c checks them).
 const RIGHT_TRANSFER: u32 = 8;
 const RIGHTS_SAME: u32 = 0;
@@ -35,6 +43,7 @@ const FLAG_CLOEXEC: u32 = 1;
 const EPERM: i32 = 1;
 const EBADF: i32 = 9;
 const EBUSY: i32 = 16;
+const ENOMEM: i32 = 12;
 const EMFILE: i32 = 24;
 
 @repr(C)
@@ -47,7 +56,9 @@ struct handle_entry {
 @repr(C)
 struct handle_table {
     lock: spinlock_t;
-    entries: [handle_entry; 64];
+    entries: [handle_entry; 64]; // the slots while `more` is null
+    more: *mut handle_entry; // null, or `capacity` slots on the heap, which then hold every handle
+    capacity: u32; // the slots there are: HANDLE_TABLE_SIZE inline, or more's length
     count: u32;
     limit: u32; // COSMO_RLIMIT_NOFILE: an install refuses at or above it
     // Set before the table is torn down. A lookup or install after this would hand out a reference to an object the
@@ -72,10 +83,75 @@ unsafe fn handlesOf(obj: *mut kobject) -> borrow(static) AtomicU32 {
     return Ptr.toBorrow(borrow mut o.handles as *mut u32 as *AtomicU32);
 }
 
-fn inRange(h: i32) -> bool => h >= 0 && h < HANDLE_TABLE_SIZE;
+fn inRange(h: i32) -> bool => h >= 0 && h < HANDLE_TABLE_MAX;
 
 /// The slot of a handle that inRange accepted.
 fn slot(h: i32) -> usize => truncate<usize>(h);
+
+/// Whether slot `h` exists yet: a handle at or past the capacity is free.
+/// Safety: the caller holds `t`'s lock; `h` is in range.
+unsafe fn exists(t: *mut handle_table, h: i32) -> bool => truncate<u32>(h) < Ptr.toBorrow(t as *handle_table).capacity;
+
+/// Slot `h`, inline or on the heap.
+/// Safety: the caller holds `t`'s lock; exists(t, h).
+unsafe fn at(t: *mut handle_table, h: i32) -> *mut handle_entry {
+    let table = Ptr.toBorrowMut(t);
+    if (table.more.isNull()) {
+        return borrow mut table.entries[slot(h)] as *mut handle_entry;
+    }
+    return table.more.add(slot(h));
+}
+
+/// The object in slot `h`, null when free or not there yet.
+/// Safety: the caller holds `t`'s lock; `h` is in range.
+unsafe fn objAt(t: *mut handle_table, h: i32) -> *mut kobject =>
+    if (exists(t, h)) at(t, h).read().obj else 0 as *mut kobject;
+
+/// Grows the table until slot `h` exists: false when out of memory. The slots move to a new heap array twice as large
+/// (or as large as `h` needs, at most HANDLE_TABLE_MAX); the old one, if on the heap, is freed.
+/// Safety: the caller holds `t`'s lock; `h` is in range and does not exist yet.
+unsafe fn grow(t: *mut handle_table, h: i32) -> bool {
+    let old = Ptr.toBorrow(t as *handle_table).capacity;
+    var cap = old;
+    while (cap <= truncate<u32>(h)) {
+        cap = cap * 2;
+    }
+    if (cap > truncate<u32>(HANDLE_TABLE_MAX)) {
+        cap = truncate<u32>(HANDLE_TABLE_MAX);
+    }
+    let fresh = kzalloc((cap as usize) * ENTRY_BYTES) as *mut handle_entry;
+    if (fresh.isNull()) {
+        return false;
+    }
+    var i: u32 = 0;
+    while (i < old) {
+        fresh.add(i as usize).write(at(t, truncate<i32>(i)).read());
+        i += 1;
+    }
+    let table = Ptr.toBorrowMut(t);
+    let was = table.more;
+    table.more = fresh;
+    table.capacity = cap;
+    if (!was.isNull()) {
+        kfree(was as *mut void);
+    } else {
+        // The slots have left the inline array: empty it, or the references in it would come back when
+        // handle_table_destroy returns the table to its inline slots, and a second destroy would close them again.
+        for (k in 0..table.entries.length) {
+            table.entries[k] = handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 };
+        }
+    }
+    return true;
+}
+
+/// The table's capacity, read under its lock.
+/// Safety: `t` is an initialised table.
+unsafe fn capacityOf(t: *mut handle_table) -> i32 {
+    let s = lock(t);
+    let n = Ptr.toBorrow(t as *handle_table).capacity;
+    unlock(t, s);
+    return truncate<i32>(n);
+}
 
 /// Safety: `t` points to storage for a table that nothing uses yet.
 @export("handle_table_init")
@@ -86,8 +162,10 @@ fn tableInit(t: *mut handle_table) {
         for (i in 0..table.entries.length) {
             table.entries[i] = handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 };
         }
+        table.more = 0 as *mut handle_entry;
+        table.capacity = truncate<u32>(HANDLE_TABLE_SIZE);
         table.count = 0;
-        table.limit = truncate<u32>(HANDLE_TABLE_SIZE);
+        table.limit = truncate<u32>(HANDLE_TABLE_MAX);
         table.exiting = false;
     }
 }
@@ -103,22 +181,32 @@ fn tableDestroy(t: *mut handle_table) {
         let table = Ptr.toBorrowMut(t);
         table.exiting = true;
         unlock(t, s);
+        let n = capacityOf(t); // fixed now: nothing installs into an exiting table
         var h: i32 = 0;
-        while (h < HANDLE_TABLE_SIZE) {
+        while (h < n) {
             close(t, h); // a flush's error has no reader here: counted by the page cache
             h += 1;
         }
         if (Ptr.toBorrow(t as *handle_table).count != 0) {
             handle_floor_fatal("handle_table_destroy left handles open\0".ptr as *CChar);
         }
+        let s2 = lock(t);
+        let done = Ptr.toBorrowMut(t);
+        let more = done.more;
+        done.more = 0 as *mut handle_entry;
+        done.capacity = truncate<u32>(HANDLE_TABLE_SIZE);
+        unlock(t, s2);
+        if (!more.isNull()) {
+            kfree(more as *mut void);
+        }
     }
 }
 
 /// Fills slot `h`; the caller holds the lock and the reference it stores.
-/// Safety: `t` is locked, `h` is in range and free, and `obj` is live.
+/// Safety: `t` is locked, slot `h` exists and is free, and `obj` is live.
 unsafe fn installSlot(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u32, flags: u32) -> i32 {
+    at(t, h).write(handle_entry { obj: obj, rights: rights, flags: flags });
     let table = Ptr.toBorrowMut(t);
-    table.entries[slot(h)] = handle_entry { obj: obj, rights: rights, flags: flags };
     table.count += 1;
     // One more descriptor to the object, in some process (the count is per object, across every table).
     handlesOf(obj).fetchAddWith(1, Ordering.AcquireRelease);
@@ -129,7 +217,8 @@ unsafe fn installSlot(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u
 @export("handle_install")
 fn install(t: *mut handle_table, obj: *mut kobject, rights: u32) -> i32 => installFlags(t, obj, rights, 0);
 
-/// A reference to `obj` in the lowest free slot: the handle, or -EMFILE, or -EBADF once the table is exiting.
+/// A reference to `obj` in the lowest free slot: the handle, or -EMFILE, -ENOMEM when the table cannot grow, or -EBADF
+/// once the table is exiting.
 /// Safety: `t` is an initialised table and `obj` a live object the caller holds a reference to.
 @export("handle_install_flags")
 fn installFlags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32) -> i32 {
@@ -150,18 +239,25 @@ fn installFlags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32
             kobject_put(obj);
             return -EMFILE;
         }
+        let n = truncate<i32>(table.capacity);
         var h: i32 = 0;
-        while (h < HANDLE_TABLE_SIZE) {
-            if (table.entries[slot(h)].obj.isNull()) {
+        while (h < n) {
+            if (at(t, h).read().obj.isNull()) {
                 let r = installSlot(t, h, obj, rights, flags);
                 unlock(t, s);
                 return r;
             }
             h += 1;
         }
+        // Every slot there is is taken, and the limit allows one more: the table grows by the next one.
+        if (n >= HANDLE_TABLE_MAX || !grow(t, n)) {
+            unlock(t, s);
+            kobject_put(obj);
+            return if (n >= HANDLE_TABLE_MAX) -EMFILE else -ENOMEM;
+        }
+        let r = installSlot(t, n, obj, rights, flags);
         unlock(t, s);
-        kobject_put(obj);
-        return -EMFILE;
+        return r;
     }
 }
 
@@ -170,7 +266,8 @@ fn installFlags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32
 fn installAt(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u32) -> i32 =>
     installAtFlags(t, h, obj, rights, 0);
 
-/// A reference to `obj` in slot `h`: -EBADF out of range or once exiting, -EBUSY if the slot is taken.
+/// A reference to `obj` in slot `h`: -EBADF out of range or once exiting, -EBUSY if the slot is taken, -ENOMEM when the
+/// table cannot grow to it.
 /// Safety: as handle_install_flags.
 @export("handle_install_at_flags")
 fn installAtFlags(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u32, flags: u32) -> i32 {
@@ -189,10 +286,15 @@ fn installAtFlags(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u32, 
             kobject_put(obj);
             return -EBADF;
         }
-        if (!table.entries[slot(h)].obj.isNull()) {
+        if (!objAt(t, h).isNull()) {
             unlock(t, s);
             kobject_put(obj);
             return -EBUSY;
+        }
+        if (!exists(t, h) && !grow(t, h)) {
+            unlock(t, s);
+            kobject_put(obj);
+            return -ENOMEM;
         }
         installSlot(t, h, obj, rights, flags);
         unlock(t, s);
@@ -214,8 +316,8 @@ fn lookupRights(t: *mut handle_table, h: i32, needed: u32, missing: *mut bool) -
         }
         let s = lock(t);
         let table = Ptr.toBorrow(t as *handle_table);
-        var obj = if (table.exiting) 0 as *mut kobject else table.entries[slot(h)].obj;
-        if (!obj.isNull() && (table.entries[slot(h)].rights & needed) != needed) {
+        var obj = if (table.exiting) 0 as *mut kobject else objAt(t, h);
+        if (!obj.isNull() && (at(t, h).read().rights & needed) != needed) {
             // The handle is real and does not carry what was asked for: a different answer than "no such handle",
             // and one the caller is entitled to tell apart.
             if (!missing.isNull()) {
@@ -242,12 +344,13 @@ unsafe fn getWith(t: *mut handle_table, h: i32, rights: *mut u32, flags: *mut u3
     }
     let s = lock(t);
     let table = Ptr.toBorrow(t as *handle_table);
-    let obj = if (table.exiting) 0 as *mut kobject else table.entries[slot(h)].obj;
+    let obj = if (table.exiting) 0 as *mut kobject else objAt(t, h);
     if (!obj.isNull()) {
         kobject_get(obj);
-        rights.write(table.entries[slot(h)].rights);
+        let entry = at(t, h).read();
+        rights.write(entry.rights);
         if (!flags.isNull()) {
-            flags.write(table.entries[slot(h)].flags);
+            flags.write(entry.flags);
         }
     }
     unlock(t, s);
@@ -273,13 +376,13 @@ fn close(t: *mut handle_table, h: i32) -> i32 {
     }
     unsafe {
         let s = lock(t);
-        let table = Ptr.toBorrowMut(t);
-        let obj = table.entries[slot(h)].obj;
+        let obj = objAt(t, h);
         if (obj.isNull()) {
             unlock(t, s);
             return -EBADF;
         }
-        table.entries[slot(h)] = handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 };
+        at(t, h).write(handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 });
+        let table = Ptr.toBorrowMut(t);
         table.count -= 1;
         let left = handlesOf(obj).fetchSubWith(1, Ordering.AcquireRelease) - 1;
         unlock(t, s);
@@ -307,10 +410,13 @@ fn setFlags(t: *mut handle_table, h: i32, flags: u32) -> i32 {
     }
     unsafe {
         let s = lock(t);
-        let table = Ptr.toBorrowMut(t);
+        let table = Ptr.toBorrow(t as *handle_table);
         var rc = -EBADF;
-        if (!table.exiting && !table.entries[slot(h)].obj.isNull()) {
-            table.entries[slot(h)].flags = flags;
+        if (!table.exiting && !objAt(t, h).isNull()) {
+            let e = at(t, h);
+            var entry = e.read();
+            entry.flags = flags;
+            e.write(entry);
             rc = 0;
         }
         unlock(t, s);
@@ -323,10 +429,10 @@ fn setFlags(t: *mut handle_table, h: i32, flags: u32) -> i32 {
 @export("handle_close_on_exec")
 fn closeOnExec(t: *mut handle_table) {
     var h: i32 = 0;
-    while (h < HANDLE_TABLE_SIZE) {
+    while (h < unsafe { capacityOf(t) }) {
         unsafe {
             let s = lock(t);
-            let entry = Ptr.toBorrow(t as *handle_table).entries[slot(h)];
+            let entry = at(t, h).read();
             unlock(t, s);
             if (!entry.obj.isNull() && (entry.flags & FLAG_CLOEXEC) != 0) {
                 close(t, h); // exec has no reader for a flush's error

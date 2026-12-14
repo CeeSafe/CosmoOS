@@ -1610,13 +1610,13 @@ static int probe(const char *kind)
         uint64_t v;
         if (cosmo_getrlimit(COSMO_RLIMIT_AS, &v) != 0 || v != (2ull << 30))
             return 10;
-        if (cosmo_getrlimit(COSMO_RLIMIT_NOFILE, &v) != 0 || v != 64)
+        if (cosmo_getrlimit(COSMO_RLIMIT_NOFILE, &v) != 0 || v != 1024)
             return 11;
         if (cosmo_getrlimit(COSMO_RLIMIT_NPROC, &v) != 0 || v != 128)
             return 12;
         if (cosmo_getrlimit(99, &v) != -COSMO_EINVAL || cosmo_setrlimit(99, 1) != -COSMO_EINVAL)
             return 13;
-        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 65) != -COSMO_EINVAL)
+        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 1025) != -COSMO_EINVAL)
             return 14;
         /* Address space: 16 MiB caps the mappings (the stack alone is 8). */
         if (cosmo_setrlimit(COSMO_RLIMIT_AS, 16ull << 20) != 0)
@@ -1634,7 +1634,7 @@ static int probe(const char *kind)
         int h[2];
         if (cosmo_pipe(h) != -COSMO_EMFILE)
             return 20;
-        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 64) != 0 || cosmo_pipe(h) != 0)
+        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 1024) != 0 || cosmo_pipe(h) != 0)
             return 21;
         cosmo_close(h[0]);
         cosmo_close(h[1]);

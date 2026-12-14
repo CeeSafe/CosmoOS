@@ -52,14 +52,23 @@ defaults listed in `api.md`.
 | Field | Meaning |
 |---|---|
 | `lock` | spinlock `"handles"`, taken `irqsave` |
-| `entries[HANDLE_TABLE_SIZE]` | 64 `struct handle_entry { obj, rights, flags }`; `obj == NULL` is free |
+| `entries[HANDLE_TABLE_SIZE]` | 64 `struct handle_entry { obj, rights, flags }`, the slots while `more` is null; `obj == NULL` is free |
+| `more` | null, or the slots on the heap once the table has grown (`capacity` of them, which then hold every handle) |
+| `capacity` | the slots there are: 64 inline, then 128, 256, 512 or 1024 (`HANDLE_TABLE_MAX`); a handle at or past it is free |
 | `count` | non-empty slots |
 | `limit` | `COSMO_RLIMIT_NOFILE`; `handle_install*` refuses at or above it |
 | `exiting` | set by `handle_table_destroy` before the slots are emptied |
 
-An entry is 16 bytes, so the slot array is 1 KiB. The table is embedded
+An entry is 16 bytes, so the inline slots are 1 KiB. The table is embedded
 in `struct process` as `handles`; it is never allocated separately
-(tests allocate one with `kmalloc` or put it in static storage).
+(tests allocate one with `kmalloc` or put it in static storage). A table
+grows when an install finds every slot taken (and the limit allows one
+more) or an install at a slot names one past its capacity: under the
+table's lock, `grow` allocates the next power of two of slots that covers
+it (`kzalloc`, which is non-blocking and interrupt-safe), copies them and
+frees the previous heap array. A table never shrinks; `handle_table_destroy`
+frees the heap array. A process with at most 64 handles costs what it did
+before; one with 1024 costs 16 KiB more.
 
 `rights` is a 32-bit capability mask: bits 0..15 generic
 (`HANDLE_RIGHT_READ` 1, `WRITE` 2, `DUP` 4, `TRANSFER` 8, `MANAGE` 16),
@@ -101,9 +110,9 @@ handle names a terminal.
 - The console object is never released: nothing puts its static
   reference, and `console_obj_release` panics.
 - A table's life: `handle_table_init` when the process is built;
-  `limit` set from the process's `COSMO_RLIMIT_NOFILE`, capped at
-  `HANDLE_TABLE_SIZE` (`kernel/process/process.c`, at process creation
-  and in the setrlimit path, where a value above 64 is `-EINVAL`);
+  `limit` set from the process's `COSMO_RLIMIT_NOFILE` (1024 by default),
+  capped at `HANDLE_TABLE_MAX` (`kernel/process/process.c`, at process
+  creation and in the setrlimit path, where a value above 1024 is `-EINVAL`);
   `handle_close_on_exec` in `process_exec_images` after the point where only
   the exec'ing thread is left; `handle_table_destroy` from
   `process_last_thread_gone` (handles close at exit, not at reaping),
@@ -224,8 +233,9 @@ drop from 1. No measurement of these paths is recorded in this tree.
 
 Not implemented today:
 
-- Growth of a table beyond `HANDLE_TABLE_SIZE` (64): the slot array is
-  fixed and `COSMO_RLIMIT_NOFILE` above 64 is `-EINVAL`.
+- Growth of a table beyond `HANDLE_TABLE_MAX` (1024): a flat array that
+  doubles stops there, and `COSMO_RLIMIT_NOFILE` above 1024 is `-EINVAL`.
+  Roadmap 2.0 MS1's two-level table is the way past it.
 - An open-file-description layer between a handle and its object:
   non-blocking mode is a property of the object (`set_nonblock`); a
   `struct file` per open is how per-open state exists today.

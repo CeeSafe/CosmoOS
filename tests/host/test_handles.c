@@ -29,6 +29,17 @@
 
 /* --- what the layer calls outside itself ----------------------------------- */
 
+/* A table past its inline slots moves them to the heap (handle.cee's grow). */
+void *kzalloc(size_t size)
+{
+    return calloc(1, size);
+}
+
+void kfree(void *ptr)
+{
+    free(ptr);
+}
+
 struct module *module_owner_of(uintptr_t addr)
 {
     (void)addr;
@@ -191,10 +202,14 @@ static void test_table(void)
 #define TRACE_OPS 10000
 #define HELD_MAX 256
 #define TRACE_SEED 0x5A2C0FFEE2026ull
-/* The digest of the C implementation's trace (2026-10-30). An
- * implementation that disagrees changes it: find the first differing line
- * with HANDLES_TRACE_DUMP=1 against the C. */
-#define TRACE_DIGEST 0xfd5772457a0ad4a1ull
+/* The digest of the C implementation's trace (2026-10-30), as the table
+ * that grows changed it (2026-12-14, roadmap 2.0 MS1's first step): the
+ * trace is the C's line for line up to step 1297, where an install_at at
+ * h64 -- out of range then, -EBADF -- now grows the table and succeeds;
+ * every later difference is that handle's (one more count, one more
+ * close-on-exec). An implementation that disagrees changes it: find the
+ * first differing line with HANDLES_TRACE_DUMP=1 against the C. */
+#define TRACE_DIGEST 0x6d7543e441280731ull
 
 static uint64_t g_rng;
 static uint64_t g_digest;
@@ -310,7 +325,7 @@ static void test_trace(void)
         unsigned ti = pick(TABLES);
         struct handle_table *t = tables[ti];
         /* Installs take the lowest free slot, so the low ones are where the handles are; a quarter of the
-         * picks range over -2..65, out of range too. */
+         * picks range over -2..65, across the inline slots' end (64, where a table grows) and below 0. */
         int h = pick(4) == 0 ? (int)pick(HANDLE_TABLE_SIZE + 4) - 2 : (int)pick(8);
         unsigned op = pick(19);
         int o = -1;
@@ -481,11 +496,50 @@ static void test_trace(void)
     EXPECT(g_digest == TRACE_DIGEST);
 }
 
+/* A table that grows: past the 64 inline slots to HANDLE_TABLE_MAX, and destroyed twice, as a process's is (at its
+ * last thread, then again at process_release). The second destroy sees the inline slots the first returned the table
+ * to, which must be empty: the handles there moved to the heap when it grew. */
+static void test_grow(void)
+{
+    struct handle_table *t = calloc(1, sizeof(*t));
+    handle_table_init(t);
+    make_object(2);
+    struct counted *c = &g_objects[2];
+    for (int i = 0; i < HANDLE_TABLE_MAX; i++)
+        EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == i);   /* 64 inline, then 128 .. 1024 on the heap */
+    EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == -EMFILE);
+    EXPECT(handle_install_at(t, HANDLE_TABLE_MAX, &c->obj, HANDLE_RIGHT_READ) == -EBADF);
+    EXPECT(c->obj.handles == HANDLE_TABLE_MAX && kobject_refcount(&c->obj) == 1 + HANDLE_TABLE_MAX);
+    EXPECT(handle_close(t, 3) == 0 && handle_install(t, &c->obj, HANDLE_RIGHT_READ) == 3);   /* lowest free */
+    struct kobject *o = handle_lookup(t, HANDLE_TABLE_MAX - 1, HANDLE_RIGHT_READ);
+    EXPECT(o == &c->obj);
+    kobject_put(o);
+    handle_table_destroy(t);
+    EXPECT(handle_table_count(t) == 0 && c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    handle_table_destroy(t);
+    EXPECT(handle_table_count(t) == 0 && c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    free(t);
+
+    /* An install at a slot far past the capacity grows the table to it in one step. */
+    t = calloc(1, sizeof(*t));
+    handle_table_init(t);
+    EXPECT(handle_install_at(t, 700, &c->obj, HANDLE_RIGHT_READ) == 700);
+    EXPECT(handle_table_count(t) == 1 && handle_lookup(t, 699, 0) == NULL);
+    EXPECT(handle_install(t, &c->obj, HANDLE_RIGHT_READ) == 0);
+    handle_table_destroy(t);
+    handle_table_destroy(t);
+    EXPECT(c->obj.handles == 0 && kobject_refcount(&c->obj) == 1);
+    free(t);
+    kobject_put(&c->obj);
+    EXPECT(c->released == 1);
+}
+
 static const struct host_test tests[] = {
     { "object-refcount", test_refcount },
     { "object-discard", test_discard },
     { "object-put-and-lock", test_put_and_lock },
     { "handle-table", test_table },
+    { "handle-grow", test_grow },
     { "handle-trace", test_trace },
 };
 

@@ -588,7 +588,7 @@ Unix systems that cache the path; recorded).
 ### dup
 
 `dup(h, target)`: `target == -1` → lowest free slot; otherwise `target`
-must be `< HANDLE_TABLE_SIZE`, an existing object there is closed first
+must be `< HANDLE_TABLE_MAX`, an existing object there is closed first
 (after the source has been looked up, so `dup(h, h)` returns `h`
 unchanged). Rights are copied. `-EMFILE` when the table is full.
 

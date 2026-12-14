@@ -96,7 +96,7 @@ extern "C" {
     const COSMO_RIGHTS_SAME: u32 = 0;
     const COSMO_SYSCALL_MASK_WORDS: usize = 8;
     const COSMO_HOST_NAME_MAX: usize = 64;
-    const HANDLE_TABLE_SIZE: i32 = 64;
+    const HANDLE_TABLE_MAX: i32 = 1024;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const HANDLE_RIGHT_DUP: u32 = 4;
@@ -761,7 +761,7 @@ unsafe fn dup(a: *mut syscall_args) -> i64 {
     let h = arg32(a, 0);
     let target = arg32(a, 1);
     let want = argU32(a, 2);
-    if (target < -1 || target >= HANDLE_TABLE_SIZE) {
+    if (target < -1 || target >= HANDLE_TABLE_MAX) {
         return -EINVAL as i64;
     }
     let t = handles();

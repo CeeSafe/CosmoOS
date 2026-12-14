@@ -88,7 +88,7 @@ bool selftest_objects(const char **reason)
     CHECK(handle_lookup(t, h, HANDLE_RIGHT_WRITE) == NULL);   /* lacks the right */
     CHECK(handle_lookup(t, 5, HANDLE_RIGHT_READ) == NULL);    /* empty */
     CHECK(handle_lookup(t, -1, 0) == NULL);
-    CHECK(handle_lookup(t, HANDLE_TABLE_SIZE, 0) == NULL);
+    CHECK(handle_lookup(t, HANDLE_TABLE_MAX, 0) == NULL);
 
     /* Rights distinguish "no such handle" from "not through this
      * handle": a caller that wants to answer -EPERM can tell them
@@ -115,8 +115,8 @@ bool selftest_objects(const char **reason)
         }
         installed++;
     }
-    CHECK(installed == HANDLE_TABLE_SIZE - 1);
-    CHECK(handle_table_count(t) == HANDLE_TABLE_SIZE);
+    CHECK(installed == HANDLE_TABLE_MAX - 1);
+    CHECK(handle_table_count(t) == HANDLE_TABLE_MAX);
 
     handle_table_destroy(t);
     CHECK(handle_table_count(t) == 0);
