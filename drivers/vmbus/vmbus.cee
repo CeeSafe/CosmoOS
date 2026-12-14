@@ -181,7 +181,7 @@ const VSTOR_PACKET: usize = 64;
 const SRB_LENGTH: u16 = 52;
 const SENSE_LENGTH: u8 = 20;
 const SRB_SUCCESS: u8 = 0x01;
-const SRB_DATA_OVERRUN: u8 = 0x12; // with a read shorter than asked for: the data that came is good
+const SRB_DATA_OVERRUN: u8 = 0x12; // with a read shorter than asked for: only the bytes the host says came are good
 const SRB_FLAGS_DISABLE_SYNCH_TRANSFER: u32 = 0x08;
 const SRB_FLAGS_DATA_IN: u32 = 0x40;
 const SRB_FLAGS_DATA_OUT: u32 = 0x80;
@@ -239,6 +239,8 @@ static mut CONTROLLERS: [*mut Controller; 256] = [0 as *mut Controller; 256];
 static mut MSI: irq_msi_msg = irq_msi_msg { addr: 0, data: 0 };
 /// CPUID's EAX, EBX, ECX and EDX, for hypervPresent.
 static mut CPUID: [u32; 4] = [0; 4];
+/// Reads the host ended before their length (complete): logged, and failed.
+static SHORT_READS: AtomicU64 = AtomicU64.constant(0);
 
 /// One request slot of a controller.
 @repr(C)
@@ -1008,7 +1010,24 @@ unsafe fn complete(c: *mut Controller, id: u64, v: Slice<u8>) {
     let bounce = slot.bounce;
     spin_unlock_irqrestore(borrow mut ctl.lock as *mut spinlock_t, s);
     let srb = v[14] & 0x3F;
-    let ok = get32(v, 0) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading));
+    // A read the host ended early (SRB_DATA_OVERRUN with fewer bytes than asked for at offset 24) fails: the rest of
+    // the bounce buffer still holds an earlier request's data, which the bio would otherwise take for its own.
+    let came = get32(v, 24) as usize;
+    let short = reading && srb == SRB_DATA_OVERRUN && came < length;
+    if (short) {
+        let n = SHORT_READS.fetchAddWith(1, Ordering.Relaxed);
+        if (n < 16 || n % 1024 == 0) {
+            klog(
+                KLOG_WARN,
+                "storvsc: a read of %u bytes ended after %u (%u so far)\0".ptr as *CChar,
+                truncate<u32>(length),
+                truncate<u32>(came),
+                truncate<u32>(n + 1),
+            );
+        }
+    }
+    let ok = get32(v, 0) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading)) &&
+        !short;
     if (ok && reading) {
         let buf = Ptr.toBorrow(b as *bio).buf as *mut u8;
         SliceMut.fromRaw(buf, length).copyFrom(Slice.fromRaw(bounce as *u8, length));
