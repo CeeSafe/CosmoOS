@@ -610,9 +610,10 @@ children waiting to be accepted; a completing ACK beyond it is dropped
 (the client retransmits the ACK, or its data, and the pcb is created when
 the queue drains). Each queued child holds its two 64 KiB rings, so a
 full queue holds 16 MiB; a size the administrator sets is MS2's. Closing
-a listener takes its whole queue under the listener's lock and resets
-the children after it, 16 (a segment batch) at a time; `tcp_accept`
-puts ended children 16 a pass the same way. A flood of SYNs therefore costs the listener at most
+a listener sets its backlog to 0, so no child joins, and resets its
+children 16 (a segment batch) a pass under its lock, sending each batch
+after it; the listener ends with its last child. `tcp_accept` puts ended
+children 16 a pass the same way. A flood of SYNs therefore costs the listener at most
 64 × 64 bytes and no memory per spoofed source, and a legitimate client
 still connects through a cookie. `SYN_RCVD` remains only for the
 simultaneous-open path of `SYN_SENT`. New counters: `syn_cached`,
