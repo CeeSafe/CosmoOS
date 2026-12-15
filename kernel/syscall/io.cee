@@ -33,8 +33,11 @@ extern "C" {
 
     @cvalue("IO_CHUNK == 1024 && sizeof(struct io_bounce) <= 3 * sizeof(uint64_t)")
     const CHUNK_IS_1024: bool = true;
+    @cvalue("IO_BOUNCE_MAX == 266240 && IO_BOUNCE_STEP == 69632")
+    const BOUNCE_SIZES: bool = true;
     const IO_CHUNK: usize = 1024;
-    const IO_BOUNCE_MAX: usize = 69632;
+    const IO_BOUNCE_MAX: usize = 266240;
+    const IO_BOUNCE_STEP: usize = 69632;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const EIO: i32 = 5;
@@ -80,7 +83,9 @@ unsafe fn handles() -> *mut handle_table {
 }
 
 /// The bounce for a copy of `len` bytes: `stack` (IO_CHUNK bytes) for a kilobyte and less, the heap above it up to
-/// IO_BOUNCE_MAX, and the stack chunk again when that allocation fails -- never an error.
+/// IO_BOUNCE_MAX; when the heap refuses that, IO_BOUNCE_STEP (a request that large was the most before 256 KiB blkctl
+/// commands, and a short heap should cost those, not every big read down to a kilobyte a call), and the stack chunk
+/// again when that fails too -- never an error.
 /// Safety: `b` is writable; `stack` holds IO_CHUNK bytes and outlives the bounce.
 @export("syscall_bounce_get")
 unsafe fn bounceGet(b: *mut io_bounce, stack: *mut CChar, len: usize) {
@@ -89,8 +94,12 @@ unsafe fn bounceGet(b: *mut io_bounce, stack: *mut CChar, len: usize) {
     bounce.cap = IO_CHUNK;
     bounce.heap = false;
     if (len > IO_CHUNK) {
-        let want = if (len < IO_BOUNCE_MAX) len else IO_BOUNCE_MAX;
-        let p = kmalloc(want, 0) as *mut CChar; // the page path above the largest slab class
+        var want = if (len < IO_BOUNCE_MAX) len else IO_BOUNCE_MAX;
+        var p = kmalloc(want, 0) as *mut CChar; // the page path above the largest slab class
+        if (p.isNull() && want > IO_BOUNCE_STEP) {
+            want = IO_BOUNCE_STEP;
+            p = kmalloc(want, 0) as *mut CChar;
+        }
         if (!p.isNull()) {
             bounce.buf = p;
             bounce.cap = want;

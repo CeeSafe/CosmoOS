@@ -38,12 +38,13 @@ int64_t syscall_obj_write(struct kobject *obj, uint64_t ubuf, size_t len);
  * (docs/kernel/syscall/architecture.md, "The bounce"): the caller's stack chunk
  * for a kilobyte and less, the heap above it up to IO_BOUNCE_MAX -- one
  * object call for a big read, where a 64 KiB read used to be sixty-four
- * -- and a heap allocation that fails degrades to the stack chunk, never
- * to an error. Both personalities use it (native read/write, Linux
+ * -- and a heap allocation that fails degrades, to IO_BOUNCE_STEP and
+ * then to the stack chunk, never to an error. Both personalities use it (native read/write, Linux
  * read/write/pread/pwrite and the private file mapping's fill).
  */
 #define IO_CHUNK      1024u              /* on the stack: a console line, a small read */
-#define IO_BOUNCE_MAX (68u * 1024u)      /* from the heap: the ceiling of one object call (a 64 KiB blkctl WRITE) */
+#define IO_BOUNCE_MAX (260u * 1024u)     /* from the heap: the ceiling of one object call (a 256 KiB blkctl WRITE) */
+#define IO_BOUNCE_STEP (68u * 1024u)     /* the heap's second try when it refuses IO_BOUNCE_MAX */
 struct io_bounce {
     char *buf;
     size_t cap;

@@ -360,10 +360,20 @@ within noise of the two DMA-queue devices: the cost of a request here
 is the device model's, not the transport's. What the numbers decide
 (`docs/audit/next-subsystem-usb.md`, "Benchmarks"): `max_sectors` stays
 at 128 (64 KiB) — a bigger command cannot move the per-request cost
-that dominates; the chained-TRB multi-segment path stays (it is the
+that dominates (revised since: see below); the chained-TRB multi-segment path stays (it is the
 correct shape and costs nothing measurable); no further scatter-gather
 work is warranted; and one command in flight, which bulk-only transport
 requires, is not what limits this path on this device model.
+
+Revised for real hardware (roadmap 2.0 VM5): the model above answers a
+command at memory speed, so its per-request cost is QEMU's. A real
+USB stick pays its own latency on every command, three bulk exchanges
+and the device's turnaround, and a VM engine's disk on it (the laptop's
+Windows install, 6-7 MB/s written) moved its guest's 128 KiB and larger
+commands as 64 KiB pieces, one after another. `max_sectors` is now
+256 KiB a command (`USBS_MAX_BYTES`), `COSMO_BLKCTL_IO_MAX` 256 KiB to
+match, and the syscall bounce 260 KiB; one 256 KiB command is one
+contiguous buffer, at most five TRBs in its TD.
 
 ## Not covered
 

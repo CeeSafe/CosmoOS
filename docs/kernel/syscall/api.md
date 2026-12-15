@@ -166,11 +166,12 @@ Details per call:
 - **write**: `[buf, buf+len)` must lie inside `[0x400000,
   0x00007FFFFFFFF000)` (`EFAULT` before the handle lookup otherwise);
   the copy is done in chunks of the bounce (`syscall_bounce_get`: up to
-  `IO_BOUNCE_MAX` = 64 KiB, 1024 bytes when the request is that small or
-  the heap refuses), so a fault in a later chunk returns the bytes
+  `IO_BOUNCE_MAX` = 260 KiB, `IO_BOUNCE_STEP` = 68 KiB when the heap
+  refuses that, 1024 bytes when the request is that small or the heap
+  refuses both), so a fault in a later chunk returns the bytes
   written so far. `len` 0 returns 0
   after the handle check. The console object accepts every byte.
-- **read**: one object call of at most 64 KiB (`IO_BOUNCE_MAX`; the
+- **read**: one object call of at most 260 KiB (`IO_BOUNCE_MAX`; the
   architecture document's "The bounce"). The console blocks until a line
   has been typed and returns at most one line (`docs/kernel/tty/api.md`);
   a pipe returns what is buffered or 0 when every write end is gone.
@@ -579,7 +580,8 @@ M3 `exec` may run the new image under another personality.
 The bodies of the native `read`, `write` and `fstat` (handle lookup
 with the right, the copy through the bounce sized to the request
 (`syscall_bounce_get`: the stack chunk up to `IO_CHUNK`, the heap up to
-`IO_BOUNCE_MAX` = 64 KiB, the stack chunk when the heap refuses), the
+`IO_BOUNCE_MAX` = 260 KiB, then `IO_BOUNCE_STEP` = 68 KiB and the stack
+chunk when the heap refuses), the
 object's `read`/`write`/`stat` operation), exported so the Linux
 personality's `read`, `write`, `pread`, `pwrite` and the private file
 mapping's fill use the same bounce and the same limit, and the Linux

@@ -315,8 +315,8 @@ Bring-up on probe: `INQUIRY` (vendor, product, revision for the log);
 accepted; anything else refused); `MODE SENSE (6)` for the write-protect
 bit, tolerated if the device refuses it (many do). Then a
 `struct blkdev` registered under the prefix `sd` with `sector_size`,
-`capacity`, `max_sectors` 128 (a 64 KiB command, the size the benchmark
-decides on), `max_segments` from what one TD can chain (`XHCI_TD_MAX`),
+`capacity`, `max_sectors` for 256 KiB a command (`USBS_MAX_BYTES` over the
+sector size), `max_segments` from what one TD can chain (`XHCI_TD_MAX`),
 `timeout_ns` 10 s.
 
 The data path is asynchronous and serial: `submit` refuses with
