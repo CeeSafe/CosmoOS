@@ -158,6 +158,7 @@ const AF_INET6: u16 = 10;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SHUT_RD: i32 = 0;
+const SHUT_WR: i32 = 1;
 const IO_READABLE: u32 = 1;
 const IO_WRITABLE: u32 = 2;
 const IO_HANGUP: u32 = 4;
@@ -1792,11 +1793,55 @@ unsafe fn nonblockPipe(reason: *mut *CChar) -> bool {
     return true;
 }
 
+/// A non-blocking connect that finished, which nothing settled since (no second connect, no send or receive), still
+/// sends its FIN on shutdown(SHUT_WR): the peer reads EOF. CeeSafe's async connect polls for writable and goes on, so
+/// its shutdownWrite was once ignored and the peer's read waited forever.
+/// Safety: the runner's `reason`.
+unsafe fn nonblockShutdown(reason: *mut *CChar) -> bool {
+    let addr = v4addr(LOOPBACK_N, 6029);
+    let ls = socketOf(SOCK_STREAM);
+    if (ls.isNull() || ksock_bind(ls, na(borrow addr)) != 0 || ksock_listen(ls, 2) != 0) {
+        return failed(reason, "check failed: net-nonblock: a second listener\0");
+    }
+    let c = socketOf(SOCK_STREAM);
+    if (c.isNull()) {
+        return failed(reason, "check failed: net-nonblock: a second client\0");
+    }
+    ksock_set_nonblock(c, true);
+    let rc = ksock_connect(c, na(borrow addr));
+    if (rc != 0 && rc != -EINPROGRESS) {
+        return failed(reason, "check failed: net-nonblock: the second connect is done or in progress\0");
+    }
+    if (!waitUntil(Pred.Ready(c, IO_WRITABLE), 5000)) {
+        return failed(reason, "check failed: net-nonblock: the second client becomes writable\0");
+    }
+    var a = 0 as *mut socket;
+    if (nettest_ksock_accept(ls, borrow mut a as *mut *mut socket, 0 as *mut netaddr) != 0) {
+        return failed(reason, "check failed: net-nonblock: the second accept\0");
+    }
+    if (ksock_shutdown(c, SHUT_WR) != 0) {
+        return failed(reason, "check failed: net-nonblock: shutdown(SHUT_WR) after a non-blocking connect\0");
+    }
+    if (!waitUntil(Pred.Ready(a, IO_READABLE | IO_HANGUP), 5000)) {
+        return failed(reason, "check failed: net-nonblock: the peer sees the FIN of a non-blocking connect\0");
+    }
+    if (recvN(a, 4096) != 0) {
+        return failed(reason, "check failed: net-nonblock: and reads EOF\0");
+    }
+    nettest_ksock_put(a);
+    nettest_ksock_put(c);
+    nettest_ksock_put(ls);
+    return true;
+}
+
 /// net-nonblock: sockets, datagrams and pipe ends report readiness and never block.
 /// Safety: the runner's `reason`.
 @export("selftest_net_nonblock")
 unsafe fn nonblock(reason: *mut *CChar) -> bool {
     if (!nonblockStream(reason)) {
+        return false;
+    }
+    if (!nonblockShutdown(reason)) {
         return false;
     }
     // Datagrams.

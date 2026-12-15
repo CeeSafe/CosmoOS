@@ -939,6 +939,9 @@ unsafe fn shutdown(s: *mut socket, how: i32) -> i32 {
     if (how < SHUT_RD || how > SHUT_RDWR) {
         return -EINVAL;
     }
+    if (Ptr.toBorrowMut(s).state == SS_CONNECTING) {
+        settleConnecting(s); // a non-blocking connect that finished: its FIN must go out
+    }
     mutex_lock(lockOf(s));
     var rc: i32 = 0;
     let shut = borrow Ptr.toBorrow(s as *socket).shut;
@@ -991,6 +994,9 @@ unsafe fn getPeerName(s: *mut socket, out: *mut netaddr) -> i32 {
         return -EAFNOSUPPORT; // unix_getpeername
     }
     let kind = Ptr.toBorrowMut(s).kind;
+    if (Ptr.toBorrowMut(s).state == SS_CONNECTING) {
+        settleConnecting(s);
+    }
     if (kind == SOCK_RAW || Ptr.toBorrowMut(s).state != SS_CONNECTED) {
         return -ENOTCONN;
     }
