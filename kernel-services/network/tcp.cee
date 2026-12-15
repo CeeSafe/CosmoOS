@@ -2180,15 +2180,15 @@ unsafe fn close(p: *mut tcp_pcb) {
     putKids(mut kids);
     // A queue longer than a batch: 16 more a pass, the listener ended with its last.
     while (more) {
-        var b2 = EMPTY_BATCH;
+        b = EMPTY_BATCH; // one batch on the stack: a second would pass the debug build's 2 KiB frame
         let s3 = spin_lock_irqsave(lockOf(p));
-        takeKids(p, borrow mut b2, mut kids);
+        takeKids(p, borrow mut b, mut kids);
         if (List.isEmpty(borrow Ptr.toBorrow(p as *tcp_pcb).accept_queue as *list_node)) {
             killed = killLocked(p);
             more = false;
         }
         spin_unlock_irqrestore(lockOf(p), s3);
-        sendBatch(borrow mut b2);
+        sendBatch(borrow mut b);
         putKids(mut kids);
     }
     if (killed) {
