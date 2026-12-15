@@ -785,6 +785,17 @@ that mutex cannot be taken. The one thing behind `SYS_getsockopt`'s
 `COSMO_SO_ERROR`, and what `COSMO_IO_ERROR` could never say — that bit
 reports *that* a socket is broken and never which way.
 
+**`int ksock_setopt(s, level, opt, value)`, `int ksock_getopt(s, level,
+opt, *value)`** `SYS_setsockopt`'s options and their values
+(`uapi/cosmo/syscall.h`; the Linux door's `setsockopt` and `getsockopt`
+reach the same two). A value is an `int`, except `SO_LINGER`'s: -1 off,
+else its seconds, of which only 0 is taken. The TCP options are the
+connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
+`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` (off, or on with 0 seconds: `close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (taken; the buffers stay 64 KiB, which is what reads back), `TCP_NODELAY` (kept: no send is delayed either way), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger and nodelay
+settings when the handshake completes, as Linux's do. Any other option,
+and any option on a datagram, raw or unix socket, is `-ENOPROTOOPT`; a
+value out of range is `-EINVAL`. Nothing is taken and then ignored.
+
 **`void sock_wake(s)`, `void sock_set_error(s, err)`** Protocol side,
 any context: wake all waiters (and record `err`, atomically — see
 `ksock_error` and N21). `sock_set_error`'s callers today are

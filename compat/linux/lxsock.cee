@@ -133,6 +133,8 @@ extern "C" {
     fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
     fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
     fn ksock_shutdown(s: *mut socket, how: i32) -> i32;
+    fn ksock_setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32;
+    fn ksock_getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32;
     fn ksock_getsockname(s: *mut socket, out: *mut netaddr) -> i32;
     fn ksock_getpeername(s: *mut socket, out: *mut netaddr) -> i32;
     fn ksock_set_nonblock(s: *mut socket, on: bool);
@@ -708,15 +710,21 @@ unsafe fn getsockname(a: *mut syscall_args) -> i64 => nameCall(a, false);
 @export("lx_getpeername")
 unsafe fn getpeername(a: *mut syscall_args) -> i64 => nameCall(a, true);
 
+/// Linux's SO_LINGER, whose value is a struct linger (two ints); the other options this stack has are ints. Their
+/// numbers are Linux's and SYS_setsockopt's alike (uapi/cosmo/syscall.h), so they pass through as they are.
+const LX_SO_LINGER: i32 = 13;
+
+/// SO_LINGER's struct linger (8 bytes), every other option's an int.
+fn optSize(level: i32, opt: i32) -> u32 => if (level == LX_SOL_SOCKET && opt == LX_SO_LINGER) 8 else 4;
+
 /// Changing how a socket behaves is what MANAGE means, and it was asking for nothing
 /// (docs/kernel/object/architecture.md, "Rights").
 ///
-/// This used to return 0 for every SOL_SOCKET option while doing nothing, which is worse than refusing: a program that
-/// sets SO_RCVTIMEO was told it took effect and then blocked forever, and one that sets SO_REUSEADDR believed in an
-/// address reuse this stack does not implement -- failing its next bind with -EADDRINUSE and no way to connect the two.
-/// -ENOPROTOOPT is what Linux itself returns for an option a protocol does not implement, so a program's existing
-/// error path handles it (docs/audit/next-subsystem-socket-verdict.md, Design 4). Nothing about a socket is settable
-/// here yet, so the implemented set is empty.
+/// The options are the native SYS_setsockopt's (ksock_setopt): each either takes effect or is refused. This used to
+/// return 0 for every SOL_SOCKET option while doing nothing, which is worse than refusing: a program that sets
+/// SO_RCVTIMEO was told it took effect and then blocked forever. -ENOPROTOOPT is what Linux itself returns for an
+/// option a protocol does not implement, so a program's existing error path handles the rest
+/// (docs/audit/next-subsystem-socket-verdict.md, Design 4).
 /// Safety: the dispatcher's.
 @export("lx_setsockopt")
 unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
@@ -724,8 +732,57 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
     if (s.isNull()) {
         return -EBADF as i64;
     }
+    let level = arg32(a, 1);
+    let opt = arg32(a, 2);
+    let size = optSize(level, opt);
+    var words = [0i32; 2];
+    var rc: i32 = 0;
+    if (truncate<u32>(arg(a, 4)) < size) {
+        rc = -EINVAL;
+    } else if (copy_from_user(borrow mut words as *mut [i32; 2] as *mut void, arg(a, 3), size as usize) != 0) {
+        rc = -EFAULT;
+    } else if (size == 8 && words[0] != 0 && words[1] < 0) {
+        rc = -EINVAL;
+    } else {
+        let value: i64 = if (size == 8) (if (words[0] == 0) -1 else words[1] as i64) else words[0] as i64;
+        rc = ksock_setopt(s, level, opt, value);
+    }
     sockPut(s);
-    return -ENOPROTOOPT as i64;
+    return rc as i64;
+}
+
+/// getsockopt of an option setsockopt takes: the value copied out in Linux's shape, with its length (a socklen_t).
+/// Safety: the dispatcher's; `s` is a live socket.
+unsafe fn optOut(a: *mut syscall_args, s: *mut socket) -> i32 {
+    let level = arg32(a, 1);
+    let opt = arg32(a, 2);
+    var v: i64 = 0;
+    let rc = ksock_getopt(s, level, opt, borrow mut v as *mut i64);
+    if (rc != 0) {
+        return rc;
+    }
+    let size = optSize(level, opt);
+    let ulen = arg(a, 4);
+    var room: u32 = size;
+    if (ulen != 0 && copy_from_user(borrow mut room as *mut u32 as *mut void, ulen, 4) != 0) {
+        return -EFAULT;
+    }
+    if (room < size) {
+        return -EINVAL;
+    }
+    var words = [0i32; 2];
+    if (size == 8) {
+        words[0] = if (v < 0) 0 else 1;
+        words[1] = if (v < 0) 0 else saturatingTruncate<i32>(v);
+    } else {
+        words[0] = saturatingTruncate<i32>(v);
+    }
+    var len: u32 = size;
+    if (copy_to_user(arg(a, 3), borrow words as *[i32; 2] as *void, size as usize) != 0 ||
+        (ulen != 0 && copy_to_user(ulen, borrow len as *u32 as *void, 4) != 0)) {
+        return -EFAULT;
+    }
+    return 0;
 }
 
 /// SO_PEERCRED's answer: a struct lx_ucred, which has struct cosmo_ucred's shape (UCRED_SHAPES_AGREE).
@@ -770,7 +827,7 @@ unsafe fn getsockopt(a: *mut syscall_args) -> i64 {
     if (arg32(a, 1) == LX_SOL_SOCKET && arg32(a, 2) == LX_SO_PEERCRED) {
         rc = peerCred(a, s);
     } else if (arg32(a, 1) != LX_SOL_SOCKET || arg32(a, 2) != LX_SO_ERROR) {
-        rc = -ENOPROTOOPT;
+        rc = optOut(a, s); // setsockopt's options, read back
     } else {
         var room: u32 = 4; // Linux's socklen_t is 32 bits
         if (ulen != 0 && copy_from_user(borrow mut room as *mut u32 as *mut void, ulen, 4) != 0) {

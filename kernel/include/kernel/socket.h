@@ -76,6 +76,8 @@ int ksock_connect(struct socket *s, const struct netaddr *addr);               /
 int64_t ksock_sendto(struct socket *s, const void *buf, size_t len, const struct netaddr *to);
 int64_t ksock_recvfrom(struct socket *s, void *buf, size_t len, struct netaddr *from);   /* blocks */
 int ksock_shutdown(struct socket *s, int how);
+int ksock_setopt(struct socket *s, int level, int opt, int64_t value);   /* COSMO_SO_*; SO_LINGER: -1 off, else seconds */
+int ksock_getopt(struct socket *s, int level, int opt, int64_t *value);  /* the same encoding */
 int ksock_getsockname(struct socket *s, struct netaddr *out);
 int ksock_getpeername(struct socket *s, struct netaddr *out);
 /* Non-blocking mode: accept -EAGAIN, connect -EINPROGRESS, recv -EAGAIN,

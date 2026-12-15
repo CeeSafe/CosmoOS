@@ -107,6 +107,8 @@ extern "C" {
     fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
     fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
     fn ksock_shutdown(s: *mut socket, how: i32) -> i32;
+    fn ksock_setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32;
+    fn ksock_getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32;
     fn ksock_getsockname(s: *mut socket, out: *mut netaddr) -> i32;
     fn ksock_set_nonblock(s: *mut socket, on: bool);
     fn ksock_ready(s: *mut socket) -> u32;
@@ -149,6 +151,8 @@ const EDESTADDRREQ: i32 = 89;
 const EPROTONOSUPPORT: i32 = 93;
 const EOPNOTSUPP: i32 = 95;
 const ECONNRESET: i32 = 104;
+const EINVAL: i32 = 22;
+const ENOPROTOOPT: i32 = 92;
 const EISCONN: i32 = 106;
 const ETIMEDOUT: i32 = 110;
 const EALREADY: i32 = 114;
@@ -162,6 +166,7 @@ const SHUT_WR: i32 = 1;
 const IO_READABLE: u32 = 1;
 const IO_WRITABLE: u32 = 2;
 const IO_HANGUP: u32 = 4;
+const IO_ERROR: u32 = 8;
 const TH_SYN: u8 = 0x02;
 const TH_RST: u8 = 0x04;
 const TH_ACK: u8 = 0x10;
@@ -1907,6 +1912,95 @@ unsafe fn nonblockBacklog(reason: *mut *CChar) -> bool {
     return true;
 }
 
+/// SYS_setsockopt's levels and options (uapi/cosmo/syscall.h).
+const LEVEL_SOCKET: i32 = 1;
+const LEVEL_TCP: i32 = 6;
+const LEVEL_IPV6: i32 = 41;
+const OPT_REUSEADDR: i32 = 2;
+const OPT_SNDBUF: i32 = 7;
+const OPT_KEEPALIVE: i32 = 9;
+const OPT_LINGER: i32 = 13;
+const OPT_NODELAY: i32 = 1;
+const OPT_KEEPIDLE: i32 = 4;
+const OPT_KEEPINTVL: i32 = 5;
+const OPT_KEEPCNT: i32 = 6;
+const OPT_V6ONLY: i32 = 26;
+
+/// Does the option read `want`?
+/// Safety: `s` is a socket of the test's.
+unsafe fn optIs(s: *mut socket, level: i32, opt: i32, want: i64) -> bool {
+    var v: i64 = -12345;
+    return ksock_getopt(s, level, opt, borrow mut v as *mut i64) == 0 && v == want;
+}
+
+/// Socket options: a TCP socket's defaults, the values refused, a child taking its listener's options, and
+/// SO_LINGER 0, whose close resets the peer.
+/// Safety: the runner's `reason`.
+unsafe fn nonblockOptions(reason: *mut *CChar) -> bool {
+    let addr = v4addr(LOOPBACK_N, 6032);
+    let ls = socketOf(SOCK_STREAM);
+    if (ls.isNull() || ksock_bind(ls, na(borrow addr)) != 0 || ksock_listen(ls, 4) != 0) {
+        return failed(reason, "check failed: net-nonblock: a listener for the options\0");
+    }
+    if (!optIs(ls, LEVEL_SOCKET, OPT_KEEPALIVE, 1) || !optIs(ls, LEVEL_SOCKET, OPT_LINGER, -1) ||
+        !optIs(ls, LEVEL_SOCKET, OPT_SNDBUF, 65536) || !optIs(ls, LEVEL_SOCKET, OPT_REUSEADDR, 1) ||
+        !optIs(ls, LEVEL_TCP, OPT_NODELAY, 0)) {
+        return failed(reason, "check failed: net-nonblock: a TCP socket's default options\0");
+    }
+    var refused = ksock_setopt(ls, LEVEL_SOCKET, OPT_LINGER, 5) == -EINVAL; // a close that waits
+    refused = refused && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPIDLE, 0) == -EINVAL;
+    refused = refused && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPCNT, 128) == -EINVAL;
+    refused = refused && ksock_setopt(ls, LEVEL_IPV6, OPT_V6ONLY, 1) == -ENOPROTOOPT; // an IPv4 socket
+    refused = refused && ksock_setopt(ls, LEVEL_SOCKET, 99, 1) == -ENOPROTOOPT;
+    if (!refused) {
+        return failed(reason, "check failed: net-nonblock: options out of range or not this socket's are refused\0");
+    }
+    let u = socketOf(SOCK_DGRAM);
+    if (u.isNull() || ksock_setopt(u, LEVEL_SOCKET, OPT_KEEPALIVE, 1) != -ENOPROTOOPT) {
+        return failed(reason, "check failed: net-nonblock: a datagram socket has no TCP options\0");
+    }
+    nettest_ksock_put(u);
+    var set = ksock_setopt(ls, LEVEL_SOCKET, OPT_KEEPALIVE, 0) == 0;
+    set = set && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPIDLE, 30) == 0;
+    set = set && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPINTVL, 7) == 0;
+    set = set && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPCNT, 3) == 0;
+    set = set && ksock_setopt(ls, LEVEL_TCP, OPT_NODELAY, 1) == 0;
+    if (!set) {
+        return failed(reason, "check failed: net-nonblock: the listener's options are set\0");
+    }
+    let c = socketOf(SOCK_STREAM);
+    if (c.isNull()) {
+        return failed(reason, "check failed: net-nonblock: a client for the options\0");
+    }
+    ksock_set_nonblock(c, true);
+    let rc = ksock_connect(c, na(borrow addr));
+    if ((rc != 0 && rc != -EINPROGRESS) || !waitUntil(Pred.Ready(c, IO_WRITABLE), 5000) ||
+        !waitUntil(Pred.Ready(ls, IO_READABLE), 5000)) {
+        return failed(reason, "check failed: net-nonblock: the options' client connects\0");
+    }
+    var a = 0 as *mut socket;
+    if (nettest_ksock_accept(ls, borrow mut a as *mut *mut socket, 0 as *mut netaddr) != 0) {
+        return failed(reason, "check failed: net-nonblock: the options' accept\0");
+    }
+    var taken = optIs(a, LEVEL_SOCKET, OPT_KEEPALIVE, 0) && optIs(a, LEVEL_TCP, OPT_KEEPIDLE, 30);
+    taken = taken && optIs(a, LEVEL_TCP, OPT_KEEPINTVL, 7) && optIs(a, LEVEL_TCP, OPT_KEEPCNT, 3);
+    taken = taken && optIs(a, LEVEL_TCP, OPT_NODELAY, 1);
+    if (!taken) {
+        return failed(reason, "check failed: net-nonblock: an accepted connection has its listener's options\0");
+    }
+    if (ksock_setopt(c, LEVEL_SOCKET, OPT_LINGER, 0) != 0 || !optIs(c, LEVEL_SOCKET, OPT_LINGER, 0)) {
+        return failed(reason, "check failed: net-nonblock: SO_LINGER 0 is taken\0");
+    }
+    nettest_ksock_put(c);
+    ksock_set_nonblock(a, true);
+    if (!waitUntil(Pred.Ready(a, IO_ERROR), 5000) || recvN(a, 4096) != -(ECONNRESET as i64)) {
+        return failed(reason, "check failed: net-nonblock: a SO_LINGER 0 close resets the peer\0");
+    }
+    nettest_ksock_put(a);
+    nettest_ksock_put(ls);
+    return true;
+}
+
 /// net-nonblock: sockets, datagrams and pipe ends report readiness and never block.
 /// Safety: the runner's `reason`.
 @export("selftest_net_nonblock")
@@ -1918,6 +2012,9 @@ unsafe fn nonblock(reason: *mut *CChar) -> bool {
         return false;
     }
     if (!nonblockBacklog(reason)) {
+        return false;
+    }
+    if (!nonblockOptions(reason)) {
         return false;
     }
     // Datagrams.

@@ -142,6 +142,7 @@ struct tcp_pcb {
 #endif
     uint64_t last_rx_ns;           /* last acceptable segment; keepalive idles from here */
     unsigned keep_probes;          /* unanswered keepalive probes */
+    uint32_t keep_idle_s, keep_intvl_s, keep_cnt, opts;   /* setsockopt's (tcp.cee): 0 the default */
     bool delack_pending, fin_queued, fin_sent, fin_rcvd;
     bool killed;                   /* pcb_kill_locked ran: the state machine's reference is spoken for */
     bool ack_now;                  /* a pure acknowledgement is wanted on the next output (not merely owed to the timer) */
@@ -224,6 +225,8 @@ enum tcp_state tcp_state_of(struct tcp_pcb *pcb);
 uint32_t tcp_recv_avail(struct tcp_pcb *pcb);
 /* COSMO_IO_* bits for the pcb alone (the socket layer adds its shutdown state). */
 unsigned tcp_ready(struct tcp_pcb *pcb);
+int tcp_setopt(struct tcp_pcb *pcb, int level, int opt, int64_t value);   /* ksock_setopt's TCP half */
+int64_t tcp_getopt(struct tcp_pcb *pcb, int level, int opt);              /* the value, or -errno */
 
 void tcp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, const struct ipv6_hdr *ip6);
 /* An ICMP "fragmentation needed" quoting a segment of ours: lower the

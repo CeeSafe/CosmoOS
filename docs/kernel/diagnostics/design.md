@@ -65,7 +65,7 @@ that fails before `vmm_init` is then visible on the screen.
 The face is 8x16 cells, the proportions of a PC or Linux text console:
 glyphs 7 pixels wide in rows 2 to 14 (capitals 10 rows, lowercase 7,
 two-row descenders), so a column and three rows are the spacing. It is
-drawn in the tree (`tools/mkfont.py` generates `kernel/core/font8x16.c`
+drawn in the tree (`tools/mkfont.py` generates `kernel/core/font8x16.cee`
 from glyph art in the script); until v1.0.2 it was 5x7 glyphs in 8x8
 cells, a dot-matrix look that scaled up badly on Parallels Desktop's
 screen; copying a font table in is the borrowed artifact "a new

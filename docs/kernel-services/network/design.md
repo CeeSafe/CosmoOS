@@ -199,7 +199,7 @@ need BusyBox patched.
   fragmentation, so beyond the path MTU `ipv4_output` refuses.
 - **Not built:** `bind`, `connect` and `listen` (`-EOPNOTSUPP`), so
   `ping -I`; `IP_HDRINCL`, `ICMP_FILTER`, `IP_TTL` and the other socket
-  options (`setsockopt` is `-ENOPROTOOPT` for every option, as before);
+  options (a raw socket has none: `setsockopt` is `-ENOPROTOOPT` there);
   raw IPv6 (`ping6` also needs `recvmsg` ancillary data).
 
 The Linux door now reads `socket`'s protocol argument: 0 or the type's

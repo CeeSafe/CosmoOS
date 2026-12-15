@@ -162,7 +162,7 @@ static FBCON_DRAW void fbcon_draw_clear_rows(struct fbcon *c, uint32_t first, ui
 static FBCON_DRAW void fbcon_draw_glyph(struct fbcon *c, uint32_t col, uint32_t row, unsigned char ch, uint8_t attr)
 {
     uint32_t fg = c->palette[attr & 15], bg = c->palette[attr >> 4];
-    const uint8_t *glyph = font8x16[font_index(ch)];
+    const uint8_t *glyph = font_glyph(font_index(ch));
     uint32_t s = c->scale;
     uint32_t x0 = col * c->cell_w;
     uint32_t y = row * c->cell_h;

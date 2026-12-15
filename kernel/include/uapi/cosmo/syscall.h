@@ -187,7 +187,8 @@
 #define SYS_vm_irqchip 118 /* (int vm) -> 0: before any vCPU, x86: each vCPU gets a local APIC in the kernel (VM4) */
 #define SYS_vm_mem_protect 119 /* (int vm, uint64_t gpa, uint64_t len, unsigned prot) -> 0: COSMO_VM_PROT_*, 0 none: the guest's access to its memory (VM5) */
 #define SYS_poll      120 /* (struct cosmo_pollfd *fds, unsigned n <= 1024, uint64_t timeout_ns, ~0: none) -> entries with revents set */
-#define SYS_COUNT     121
+#define SYS_setsockopt 121 /* (int h, int level, int opt, const void *val, size_t len) -> 0: an option below (NT1) */
+#define SYS_COUNT     122
 #define COSMO_VM_PROT_READ  1u
 #define COSMO_VM_PROT_WRITE 2u
 #define COSMO_VM_PROT_EXEC  4u
@@ -592,6 +593,23 @@ struct cosmo_ucred {
  * exactly one caller -- the answer SYS_ioready's COSMO_IO_ERROR cannot give,
  * since that bit says a socket is broken and never which way. */
 #define COSMO_SO_ERROR   1
+/* SYS_setsockopt's, read back by SYS_getsockopt: Linux's numbers, an int unless named, on TCP sockets.
+ * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF are taken and stay 64 KiB;
+ * SO_LINGER is on with 0 seconds (close resets the connection) or off; TCP_NODELAY is kept (no send is delayed);
+ * keepalive, on by default, and its timings are each connection's, a child taking its listener's; IPV6_V6ONLY reads 1. */
+#define COSMO_SO_REUSEADDR 2
+#define COSMO_SO_SNDBUF    7
+#define COSMO_SO_RCVBUF    8
+#define COSMO_SO_KEEPALIVE 9
+#define COSMO_SO_LINGER    13  /* struct cosmo_linger */
+struct cosmo_linger { int32_t onoff, seconds; };
+#define COSMO_IPPROTO_TCP  6
+#define COSMO_TCP_NODELAY  1
+#define COSMO_TCP_KEEPIDLE 4   /* seconds, 1..32767 */
+#define COSMO_TCP_KEEPINTVL 5  /* seconds, 1..32767 */
+#define COSMO_TCP_KEEPCNT  6   /* 1..127 */
+#define COSMO_IPPROTO_IPV6 41
+#define COSMO_IPV6_V6ONLY  26
 
 /* Clocks (SYS_clock_ns). */
 #define COSMO_CLOCK_MONOTONIC 0
