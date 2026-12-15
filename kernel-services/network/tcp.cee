@@ -317,7 +317,7 @@ const TCP_RTO_MAX_NS: u64 = 60000000000;
 const TCP_RTO_INIT_NS: u64 = 1000000000;
 const TCP_DELACK_NS: u64 = 40000000;
 const TCP_TIMEWAIT_NS: u64 = 2000000000;
-const TCP_MAX_BACKLOG: u32 = 16;
+const TCP_MAX_BACKLOG: u32 = 128;
 const TCP_MAX_WINDOW: u32 = 65535;
 const TCP_HASH_SIZE: usize = 256;
 const TCP_SYNCACHE_SIZE: usize = 64;
@@ -1848,43 +1848,51 @@ unsafe fn listen(p: *mut tcp_pcb, backlog: u32) -> i32 {
 @export("tcp_accept")
 unsafe fn accept(p: *mut tcp_pcb, owner: *mut socket) -> *mut tcp_pcb {
     var dead: [*mut tcp_pcb; 16] = [0 as *mut tcp_pcb; 16];
-    var ndead: usize = 0;
     var child = 0 as *mut tcp_pcb;
-    let s = spin_lock_irqsave(lockOf(p));
-    let head = borrow mut Ptr.toBorrowMut(p).accept_queue as *mut list_node;
-    var node = linkAfter(head);
-    while (node != head) {
-        let c = ofAccept(node);
-        node = linkAfter(node);
-        if (stateOf(c) == TCP_CLOSED) {
-            let link = borrow mut Ptr.toBorrowMut(c).accept_link as *mut list_node;
+    var scanning = true;
+    while (scanning) {
+        // At most 16 ended children a pass: they are put after the lock, and a longer queue takes another pass.
+        var ndead: usize = 0;
+        scanning = false;
+        let s = spin_lock_irqsave(lockOf(p));
+        let head = borrow mut Ptr.toBorrowMut(p).accept_queue as *mut list_node;
+        var node = linkAfter(head);
+        while (node != head) {
+            let c = ofAccept(node);
+            node = linkAfter(node);
+            if (stateOf(c) == TCP_CLOSED) {
+                if (ndead == 16) {
+                    scanning = true;
+                    break;
+                }
+                let link = borrow mut Ptr.toBorrowMut(c).accept_link as *mut list_node;
+                List.remove(link);
+                List.init(link);
+                let w_nr_queued = Ptr.toBorrowMut(p);
+                w_nr_queued.nr_queued -= 1;
+                dead[ndead] = c;
+                ndead += 1;
+                continue;
+            }
+            child = c;
+            break;
+        }
+        if (!child.isNull()) {
+            let link = borrow mut Ptr.toBorrowMut(child).accept_link as *mut list_node;
             List.remove(link);
             List.init(link);
             let w_nr_queued = Ptr.toBorrowMut(p);
             w_nr_queued.nr_queued -= 1;
-            check(ndead < 16, "nr_queued never exceeds the backlog");
-            dead[ndead] = c;
-            ndead += 1;
-            continue;
+            let s2 = spin_lock_irqsave_nested(lockOf(child), 1);
+            let cb = Ptr.toBorrowMut(child);
+            cb.listener = 0 as *mut tcp_pcb;
+            cb.sock = owner;
+            spin_unlock_irqrestore(lockOf(child), s2);
         }
-        child = c;
-        break;
-    }
-    if (!child.isNull()) {
-        let link = borrow mut Ptr.toBorrowMut(child).accept_link as *mut list_node;
-        List.remove(link);
-        List.init(link);
-        let w_nr_queued = Ptr.toBorrowMut(p);
-        w_nr_queued.nr_queued -= 1;
-        let s2 = spin_lock_irqsave_nested(lockOf(child), 1);
-        let cb = Ptr.toBorrowMut(child);
-        cb.listener = 0 as *mut tcp_pcb;
-        cb.sock = owner;
-        spin_unlock_irqrestore(lockOf(child), s2);
-    }
-    spin_unlock_irqrestore(lockOf(p), s);
-    for (i in 0..ndead) {
-        pcbPut(dead[i]);
+        spin_unlock_irqrestore(lockOf(p), s);
+        for (i in 0..ndead) {
+            pcbPut(dead[i]);
+        }
     }
     return child;
 }
@@ -2135,9 +2143,8 @@ unsafe fn ready(p: *mut tcp_pcb) -> u32 {
 @export("tcp_close")
 unsafe fn close(p: *mut tcp_pcb) {
     var b = EMPTY_BATCH;
-    var kids: [*mut tcp_pcb; 16] = [0 as *mut tcp_pcb; 16];
-    var kidKilled: [bool; 16] = [false; 16];
-    var nkids: usize = 0;
+    var kids = Kids { pcb: [0 as *mut tcp_pcb; 16], killed: [false; 16], n: 0 };
+    var more = false;
     var killed = false;
     let s = spin_lock_irqsave(lockOf(p));
     let pb = Ptr.toBorrowMut(p);
@@ -2146,34 +2153,13 @@ unsafe fn close(p: *mut tcp_pcb) {
     if (st == TCP_CLOSED || st == TCP_SYN_SENT) {
         killed = killLocked(p);
     } else if (st == TCP_LISTEN) {
-        let head = borrow mut pb.accept_queue as *mut list_node;
-        var node = linkAfter(head);
-        while (node != head) {
-            let c = ofAccept(node);
-            node = linkAfter(node);
-            let link = borrow mut Ptr.toBorrowMut(c).accept_link as *mut list_node;
-            List.remove(link);
-            List.init(link);
-            let s2 = spin_lock_irqsave_nested(lockOf(c), 1);
-            let w_listener = Ptr.toBorrowMut(c);
-            w_listener.listener = 0 as *mut tcp_pcb;
-            var ck = false;
-            if (stateOf(c) != TCP_CLOSED) {
-                // A reset carrying the child's own sequence number: buildRst takes the peer's view, whose ack is our
-                // snd_nxt.
-                let cl = localOf(c);
-                let cr = remoteOf(c);
-                buildRst(borrow mut b, borrow cl, borrow cr, TH_ACK, 0, Ptr.toBorrow(c as *tcp_pcb).snd_nxt, 0);
-                ck = killLocked(c);
-            }
-            spin_unlock_irqrestore(lockOf(c), s2);
-            check(nkids < 16, "a listener's queue holds at most its backlog");
-            kids[nkids] = c;
-            kidKilled[nkids] = ck;
-            nkids += 1;
+        pb.backlog = 0; // no child joins the queue from here
+        takeKids(p, borrow mut b, mut kids);
+        if (List.isEmpty(borrow Ptr.toBorrow(p as *tcp_pcb).accept_queue as *list_node)) {
+            killed = killLocked(p);
+        } else {
+            more = true;
         }
-        pb.nr_queued = 0;
-        killed = killLocked(p);
     } else if (st == TCP_SYN_RCVD || st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT) {
         if (pb.rcvbuf.len > 0 || pb.ooo_n > 0) {
             // Unread data: the peer learns through a reset (RFC 2525 2.17).
@@ -2191,16 +2177,74 @@ unsafe fn close(p: *mut tcp_pcb) {
     // Otherwise already closing: it ends on its own (FIN_WAIT_2 arms its timeout when reached).
     spin_unlock_irqrestore(lockOf(p), s);
     sendBatch(borrow mut b);
-    for (i in 0..nkids) {
-        if (kidKilled[i]) {
-            pcbPut(kids[i]); // the child's state machine
+    putKids(mut kids);
+    // A queue longer than a batch: 16 more a pass, the listener ended with its last.
+    while (more) {
+        b = EMPTY_BATCH; // one batch on the stack: a second would pass the debug build's 2 KiB frame
+        let s3 = spin_lock_irqsave(lockOf(p));
+        takeKids(p, borrow mut b, mut kids);
+        if (List.isEmpty(borrow Ptr.toBorrow(p as *tcp_pcb).accept_queue as *list_node)) {
+            killed = killLocked(p);
+            more = false;
         }
-        pcbPut(kids[i]); // the queue's
+        spin_unlock_irqrestore(lockOf(p), s3);
+        sendBatch(borrow mut b);
+        putKids(mut kids);
     }
     if (killed) {
         pcbPut(p); // the state machine's
     }
     pcbPut(p); // the caller's (the socket's)
+}
+
+/// A closing listener's children taken off its queue in one pass: at most 16, a segment batch's worth of resets.
+struct Kids {
+    pcb: [*mut tcp_pcb; 16];
+    /// Each child's state machine reference is the caller's to put as well.
+    killed: [bool; 16];
+    n: usize;
+}
+
+/// Listener lock held: up to 16 children off its queue, each reset (into `b`) and ended unless it already was.
+/// Safety: `p` is a live listener, locked; `kids` is empty.
+unsafe fn takeKids(p: *mut tcp_pcb, b: borrow mut Batch, kids: borrow mut Kids) {
+    let head = borrow mut Ptr.toBorrowMut(p).accept_queue as *mut list_node;
+    while (kids.n < 16 && !List.isEmpty(head as *list_node)) {
+        let link = linkAfter(head);
+        let c = ofAccept(link);
+        List.remove(link);
+        List.init(link);
+        let w_nr_queued = Ptr.toBorrowMut(p);
+        w_nr_queued.nr_queued -= 1;
+        let s2 = spin_lock_irqsave_nested(lockOf(c), 1);
+        let w_listener = Ptr.toBorrowMut(c);
+        w_listener.listener = 0 as *mut tcp_pcb;
+        var ck = false;
+        if (stateOf(c) != TCP_CLOSED) {
+            // A reset carrying the child's own sequence number: buildRst takes the peer's view, whose ack is our
+            // snd_nxt.
+            let cl = localOf(c);
+            let cr = remoteOf(c);
+            buildRst(b, borrow cl, borrow cr, TH_ACK, 0, Ptr.toBorrow(c as *tcp_pcb).snd_nxt, 0);
+            ck = killLocked(c);
+        }
+        spin_unlock_irqrestore(lockOf(c), s2);
+        kids.pcb[kids.n] = c;
+        kids.killed[kids.n] = ck;
+        kids.n += 1;
+    }
+}
+
+/// No lock held: the taken children's references given back, and `kids` empty again.
+/// Safety: `kids` holds what takeKids took.
+unsafe fn putKids(kids: borrow mut Kids) {
+    for (i in 0..kids.n) {
+        if (kids.killed[i]) {
+            pcbPut(kids.pcb[i]); // the child's state machine
+        }
+        pcbPut(kids.pcb[i]); // the queue's
+    }
+    kids.n = 0;
 }
 
 // ---- The SYN cache and cookies ----

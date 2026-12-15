@@ -59,7 +59,7 @@ enum tcp_state {
 #define TCP_RTO_INIT_NS (1000ull * 1000000ull)
 #define TCP_DELACK_NS   (40ull * 1000000ull)
 #define TCP_TIMEWAIT_NS (2ull * 1000000000ull)
-#define TCP_MAX_BACKLOG 16u
+#define TCP_MAX_BACKLOG 128u
 #define TCP_MAX_WINDOW  65535u                   /* no window scaling: the largest window either end can offer */
 #define TCP_HASH_SIZE   256u                     /* table buckets, keyed by local port */
 #define TCP_SYNCACHE_SIZE   64u                  /* half-open connections remembered per listener */

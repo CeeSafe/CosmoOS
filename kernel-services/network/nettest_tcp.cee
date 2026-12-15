@@ -1834,6 +1834,79 @@ unsafe fn nonblockShutdown(reason: *mut *CChar) -> bool {
     return true;
 }
 
+/// Clients past the old cap of 16 a listener queued: all accepted, and, on a second listener, all reset when it closes
+/// unaccepted (its queue is ended 16 at a time).
+const MANY_QUEUED: usize = 40;
+
+/// `n` non-blocking clients of `addr`, each writable (its handshake answered); false when one step failed.
+/// Safety: `cs` holds `n` slots the caller puts.
+unsafe fn connectMany(addr: borrow TcpTestAddr, cs: borrow mut [*mut socket; 40], n: usize) -> bool {
+    for (i in 0..n) {
+        let c = socketOf(SOCK_STREAM);
+        if (c.isNull()) {
+            return false;
+        }
+        cs[i] = c;
+        ksock_set_nonblock(c, true);
+        let rc = ksock_connect(c, na(addr));
+        if (rc != 0 && rc != -EINPROGRESS) {
+            return false;
+        }
+    }
+    for (i in 0..n) {
+        if (!waitUntil(Pred.Ready(cs[i], IO_WRITABLE), 5000)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Safety: the runner's `reason`.
+unsafe fn nonblockBacklog(reason: *mut *CChar) -> bool {
+    var cs: [*mut socket; 40] = [0 as *mut socket; 40];
+    let addr = v4addr(LOOPBACK_N, 6030);
+    let ls = socketOf(SOCK_STREAM);
+    if (ls.isNull() || ksock_bind(ls, na(borrow addr)) != 0 || ksock_listen(ls, 1000) != 0) {
+        return failed(reason, "check failed: net-nonblock: a listener asking for a backlog of 1000\0");
+    }
+    ksock_set_nonblock(ls, true);
+    if (!connectMany(borrow addr, mut cs, MANY_QUEUED)) {
+        return failed(reason, "check failed: net-nonblock: 40 clients connect before any accept\0");
+    }
+    var accepted: usize = 0;
+    while (accepted < MANY_QUEUED) {
+        var a = 0 as *mut socket;
+        let rc = nettest_ksock_accept(ls, borrow mut a as *mut *mut socket, 0 as *mut netaddr);
+        if (rc == 0) {
+            nettest_ksock_put(a);
+            accepted += 1;
+        } else if (rc != -EAGAIN || !waitUntil(Pred.Ready(ls, IO_READABLE), 5000)) {
+            return failed(reason, "check failed: net-nonblock: all 40 queued clients are accepted\0");
+        }
+    }
+    for (i in 0..MANY_QUEUED) {
+        nettest_ksock_put(cs[i]);
+    }
+    nettest_ksock_put(ls);
+    // A listener closed with all of them queued: every client is reset.
+    let addr2 = v4addr(LOOPBACK_N, 6031);
+    let ls2 = socketOf(SOCK_STREAM);
+    if (ls2.isNull() || ksock_bind(ls2, na(borrow addr2)) != 0 || ksock_listen(ls2, 1000) != 0) {
+        return failed(reason, "check failed: net-nonblock: a second listener\0");
+    }
+    if (!connectMany(borrow addr2, mut cs, MANY_QUEUED)) {
+        return failed(reason, "check failed: net-nonblock: 40 clients of the second listener connect\0");
+    }
+    nettest_ksock_put(ls2);
+    for (i in 0..MANY_QUEUED) {
+        if (!waitUntil(Pred.Ready(cs[i], IO_HANGUP), 5000)) {
+            return failed(reason, "check failed: net-nonblock: each queued client is reset when its listener closes\0");
+        }
+        nettest_ksock_put(cs[i]);
+    }
+    return true;
+}
+
 /// net-nonblock: sockets, datagrams and pipe ends report readiness and never block.
 /// Safety: the runner's `reason`.
 @export("selftest_net_nonblock")
@@ -1842,6 +1915,9 @@ unsafe fn nonblock(reason: *mut *CChar) -> bool {
         return false;
     }
     if (!nonblockShutdown(reason)) {
+        return false;
+    }
+    if (!nonblockBacklog(reason)) {
         return false;
     }
     // Datagrams.

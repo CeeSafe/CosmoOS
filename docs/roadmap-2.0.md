@@ -2102,7 +2102,7 @@ Today (measured on main at `4b1c55ec`):
 - TCP connections sit in `TCP_HASH_SIZE` (256) buckets keyed by the local
   port alone (`kernel/include/kernel/net/tcp.h`), so every connection to a
   server's one port is in one bucket;
-- the listen backlog is at most 16 (`TCP_MAX_BACKLOG`) and the window at
+- the listen backlog is at most 128 (`TCP_MAX_BACKLOG`, a constant) and the window at
   most 65,535 bytes (no window scaling, which NT1 adds);
 - each CPU's timer queue is a list kept sorted on insert
   (`kernel/timer/timer.c`), so arming a timer walks the CPU's other
