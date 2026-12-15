@@ -185,8 +185,9 @@ architecture. There is no `-ERESTART*` family: any call that returns
 - The dispatcher allocates nothing.
 - `syscall_bounce_get` uses the caller's 1 KiB stack chunk (`IO_CHUNK`)
   for requests up to 1 KiB, and `kmalloc(min(len, IO_BOUNCE_MAX), 0)`
-  (64 KiB, the page path of `kmalloc`) above it; a failed allocation
-  falls back to the stack chunk and counts `g_bounce_fallback`, so a
+  (260 KiB, the page path of `kmalloc`) above it; a failed allocation
+  above `IO_BOUNCE_STEP` (68 KiB) tries that size once more, and one that
+  still fails falls back to the stack chunk and counts `g_bounce_fallback`, so a
   large `read` under memory pressure is shorter, not `-ENOMEM`.
   `syscall_obj_read` makes one object call; `syscall_obj_write` loops
   the bounce until the request is done, a short write, or an error.

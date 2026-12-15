@@ -34,7 +34,7 @@
 #define USBS_CSW_SIG      0x53425355u   /* "USBS" */
 #define USBS_CBW_LEN      31u
 #define USBS_CSW_LEN      13u
-#define USBS_MAX_SECTORS  128u          /* 64 KiB per command at 512-byte sectors; the benchmark's decision */
+#define USBS_MAX_BYTES    (256u * 1024u) /* per command: a real stick's cost is per command (docs/drivers/usb/design.md) */
 #define USBS_MAX_SEGS     16u
 #define USBS_TIMEOUT_NS   (10ull * 1000 * 1000 * 1000)
 #define USBS_SYNC_NS      (3ull * 1000 * 1000 * 1000)
@@ -694,7 +694,7 @@ static int usbs_probe(struct usb_device *udev, struct usb_interface *intf, const
     s->bd.ops = &usbs_ops;
     s->bd.sector_size = bs;
     s->bd.capacity = capacity;
-    s->bd.max_sectors = USBS_MAX_SECTORS;
+    s->bd.max_sectors = USBS_MAX_BYTES / s->bd.sector_size;
     s->bd.max_segments = USBS_MAX_SEGS;
     s->bd.timeout_ns = USBS_TIMEOUT_NS;
     s->bd.read_only = wp;

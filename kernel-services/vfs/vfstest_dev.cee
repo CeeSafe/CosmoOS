@@ -119,7 +119,8 @@ extern "C" {
     const ERANGE: i32 = 34;
     const EMSGSIZE: i32 = 90;
     const IO_CHUNK: usize = 1024;
-    const IO_BOUNCE_MAX: usize = 69632;
+    const IO_BOUNCE_MAX: usize = 266240;
+    const IO_BOUNCE_STEP: usize = 69632;
     @cvalue("COSMO_O_RDONLY")
     const O_RDONLY: u32 = 0x0000;
     @cvalue("COSMO_O_WRONLY")
@@ -181,8 +182,21 @@ unsafe fn bounceFallback(reason: *mut *CChar) -> bool {
         if (!ok) {
             let why = "check failed: the bounce fell back to the stack chunk once, under FI_KMALLOC\0";
             reason.write(why.ptr as *CChar);
+            return false;
         }
-        return ok;
+        // A request above IO_BOUNCE_STEP whose full size the heap refuses: IO_BOUNCE_STEP from the heap, not the
+        // stack chunk, and not counted as a fallback.
+        var s: io_bounce;
+        faultinject_set(FI_KMALLOC, 1, 1, thread_current());
+        syscall_bounce_get(borrow mut s as *mut io_bounce, sp, 200000);
+        faultinject_clear(FI_KMALLOC);
+        let stepped = s.heap && s.cap == IO_BOUNCE_STEP && s.buf != sp && syscall_bounce_fallback_count() == fb0 + 1;
+        syscall_bounce_put(borrow mut s as *mut io_bounce);
+        if (!stepped) {
+            let why = "check failed: a refused large bounce stepped down to IO_BOUNCE_STEP from the heap\0";
+            reason.write(why.ptr as *CChar);
+        }
+        return stepped;
     }
     KernelLog.write(
         LogLevel.Info,
@@ -871,8 +885,14 @@ unsafe fn selftestReadBounce(reason: *mut *CChar) -> bool {
     syscall_bounce_put(b);
     syscall_bounce_get(b, sp, 100000);
     let v4 = Ptr.toBorrow(b as *io_bounce);
-    if (!(v4.heap && v4.cap == IO_BOUNCE_MAX)) {
-        return failed(reason, "check failed: b.heap && b.cap == IO_BOUNCE_MAX at line 752\0");
+    if (!(v4.heap && v4.cap == 100000)) {
+        return failed(reason, "check failed: b.heap && b.cap == 100000 at line 752\0");
+    }
+    syscall_bounce_put(b);
+    syscall_bounce_get(b, sp, 1000000);
+    let v5 = Ptr.toBorrow(b as *io_bounce);
+    if (!(v5.heap && v5.cap == IO_BOUNCE_MAX)) {
+        return failed(reason, "check failed: b.heap && b.cap == IO_BOUNCE_MAX for a 1 MB request\0");
     }
     syscall_bounce_put(b);
 

@@ -139,11 +139,13 @@ Gap: a copy that is never reached in a test is never checked.
 its count bounds the copy out.** `syscall_obj_read` offers
 `min(len, b.cap)`; `syscall_obj_write` offers at most `b.cap` per
 round; a returned count larger than offered is a `KASSERT`. A failed
-heap bounce falls back to the 1 KiB stack chunk and never returns
+heap bounce steps down to `IO_BOUNCE_STEP` (68 KiB) when it asked for
+more, then falls back to the 1 KiB stack chunk, and never returns
 `-ENOMEM`. Check: `read-bounce` (the sizing: the stack chunk up to
-1 KiB, a 64 KiB heap bounce above it, capped at `IO_BOUNCE_MAX`; an
-injected heap refusal takes the stack chunk with
-`syscall_bounce_fallback_count` up by one; a ramfs file answers one
+1 KiB, a heap bounce the request's size above it, capped at
+`IO_BOUNCE_MAX`; an injected heap refusal takes the stack chunk with
+`syscall_bounce_fallback_count` up by one, and one refusal of a request
+above `IO_BOUNCE_STEP` takes `IO_BOUNCE_STEP` from the heap; a ramfs file answers one
 64 KiB object call with 64 KiB and a pipe holding 300 bytes answers
 300). Gap: no test makes an object over-report, so the `KASSERT` is
 checked by review.

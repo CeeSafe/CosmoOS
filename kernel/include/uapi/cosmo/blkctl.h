@@ -42,8 +42,11 @@
                                         * of a mirror ("" for none), the label, the pool's uuid, the master
                                         * key and the slots user space sealed it in for that uuid. The key is loaded on success */
 
-/* The most data one READ or WRITE carries. */
-#define COSMO_BLKCTL_IO_MAX (64u * 1024u)
+/* The most data one READ or WRITE carries: 256 KiB, four times what it was, so a USB stick's
+ * command (usb-storage moves up to 256 KiB in one) is not cut in four on its way. A client that
+ * cannot get a command this large through (the syscall's bounce is smaller when the heap is short)
+ * sends smaller ones; every size up to this is taken. */
+#define COSMO_BLKCTL_IO_MAX (256u * 1024u)
 
 #define COSMO_BLKCTL_NAME 16u
 #define COSMO_BLKCTL_LABEL 16u

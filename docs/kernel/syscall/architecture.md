@@ -152,9 +152,10 @@ console line, `IO_CHUNK` = 1 KiB, so a `read` returned at most a
 kilobyte whatever was asked (the audit's 4.2 MEDIUM; the unit
 `docs/audit/next-subsystem-file-path.md`). Now `syscall_bounce_get`
 sizes it to the request: the caller's stack chunk for a kilobyte and
-less, the heap above it up to `IO_BOUNCE_MAX` = 64 KiB (the page path of
-`kmalloc`), and a heap allocation that fails degrades to the stack chunk
--- a read under memory pressure is slow, never `-ENOMEM`. One object
+less, the heap above it up to `IO_BOUNCE_MAX` = 260 KiB (the page path of
+`kmalloc`; one 256 KiB blkctl WRITE, its header and room), and a heap
+allocation that fails degrades to `IO_BOUNCE_STEP` = 68 KiB and then to
+the stack chunk -- a read under memory pressure is slow, never `-ENOMEM`. One object
 call per `read`: what the object returns is what the read returns, so a
 pipe or a tty keeps its semantics and a file fills up to 64 KiB. `write`
 loops the bounce. Both personalities use it (`native.c`, the Linux
