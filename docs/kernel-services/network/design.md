@@ -604,10 +604,15 @@ pool seeds, if it was drawn before: NET-6), `mss_index` into the table
 (`ack - 1 == iss`) is checked against the cache first, then against the
 cookies of the current and previous slot; only then is a pcb allocated,
 already `ESTABLISHED`, inserted in the table and queued for `accept`.
-`backlog` (1..`TCP_MAX_BACKLOG` 16) now bounds established children
-waiting to be accepted; a completing ACK beyond it is dropped (the
-client retransmits the ACK, or its data, and the pcb is created when
-the queue drains). A flood of SYNs therefore costs the listener at most
+`backlog` (1..`TCP_MAX_BACKLOG` 128, the `SOMAXCONN` that CeeSafe's
+runtime asks for; Linux's default until 5.4) now bounds established
+children waiting to be accepted; a completing ACK beyond it is dropped
+(the client retransmits the ACK, or its data, and the pcb is created when
+the queue drains). Each queued child holds its two 64 KiB rings, so a
+full queue holds 16 MiB; a size the administrator sets is MS2's. Closing
+a listener takes its whole queue under the listener's lock and resets
+the children after it, 16 (a segment batch) at a time; `tcp_accept`
+puts ended children 16 a pass the same way. A flood of SYNs therefore costs the listener at most
 64 × 64 bytes and no memory per spoofed source, and a legitimate client
 still connects through a cookie. `SYN_RCVD` remains only for the
 simultaneous-open path of `SYN_SENT`. New counters: `syn_cached`,

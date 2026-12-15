@@ -540,7 +540,7 @@ def stage_inspect(b, results):
     need(out, r"^0\.0\.0\.0\s+10\.0\.2\.2\s+0\.0\.0\.0\s+UG\s+0\s+0\s+0\s+eth0$", "route -n: the default")
     need(out, r"^10\.0\.2\.0\s+0\.0\.0\.0\s+255\.255\.255\.0\s+U\s+0\s+0\s+0\s+eth0$", "route -n: the subnet")
     out = b.run("netstat -tuln")
-    # A listener's Send-Q is its backlog, as Linux shows it (16, TCP_MAX_BACKLOG).
+    # A listener's Send-Q is its backlog, as Linux shows it (at most TCP_MAX_BACKLOG, 128).
     need(out, r"^tcp\s+0\s+\d+\s+0\.0\.0\.0:22\s+0\.0\.0\.0:\*\s+LISTEN\s*$", "netstat -tuln: dropbear on :22")
     need(out, r"^tcp\s+0\s+\d+\s+:::22\s+:::\*\s+LISTEN\s*$", "netstat -tuln: dropbear on [::]:22 (/proc/net/tcp6)")
     if "bogus data" in out or "can't open" in out:
