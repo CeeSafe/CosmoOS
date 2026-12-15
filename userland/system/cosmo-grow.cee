@@ -108,8 +108,8 @@ extern "C" {
     const OP_FLUSH: u16 = 4;
     @cvalue("COSMO_BLKCTL_RESCAN")
     const OP_RESCAN: u16 = 5;
-    @cvalue("COSMO_BLKCTL_IO_MAX")
-    const IO_MAX: usize = 65536;
+    @cvalue("COSMO_BLKCTL_IO_MAX >= 65536")
+    const IO_MAX_FITS: bool = true;
     @cvalue("COSMO_BLKCTL_PART")
     const FLAG_PART: u32 = 1;
     @cvalue("GPT_OK")
@@ -127,6 +127,10 @@ extern "C" {
     @cvalue("GPT_BUILD_ENTRY_SIZE")
     const BUILD_ENTRY_SIZE: u32 = 128;
 }
+
+/// The most one READ or WRITE carries here: 64 KiB, within blkctl's COSMO_BLKCTL_IO_MAX (256 KiB since usb-storage's
+/// larger commands; IO_MAX_FITS checks it); this tool's buffers are sized for it.
+const IO_MAX: usize = 65536;
 
 /// gpt.h's GPT_BUILD_HEAD_SECTORS and GPT_BUILD_TAIL_SECTORS: the protective MBR, a header and 16 KiB of entries;
 /// the entries again and a header.

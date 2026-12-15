@@ -102,8 +102,8 @@ extern "C" {
     const OP_LIST: u16 = 1;
     @cvalue("COSMO_BLKCTL_READ")
     const OP_READ: u16 = 2;
-    @cvalue("COSMO_BLKCTL_IO_MAX")
-    const IO_MAX: usize = 65536;
+    @cvalue("COSMO_BLKCTL_IO_MAX >= 65536")
+    const IO_MAX_FITS: bool = true;
     @cvalue("COSMO_BLKCTL_MOUNTED")
     const FLAG_MOUNTED: u32 = 8;
     @cvalue("COSMO_BLKCTL_BOOT")
@@ -147,6 +147,10 @@ extern "C" {
     @cvalue("offsetof(struct cosmo_netctl_if, mac)")
     const IF_MAC_AT: usize = 20;
 }
+
+/// The most one READ or WRITE carries here: 64 KiB, within blkctl's COSMO_BLKCTL_IO_MAX (256 KiB since usb-storage's
+/// larger commands; IO_MAX_FITS checks it); this tool's buffers are sized for it.
+const IO_MAX: usize = 65536;
 
 // seed.cee's exports.
 extern "C" {
