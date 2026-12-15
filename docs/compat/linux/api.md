@@ -288,8 +288,8 @@ as Linux does.
 | 45 | `recvfrom` | `ksock_recvfrom` into a buffer of at most 64 KiB; source address out when asked | flags ignored |
 | 48 | `shutdown` | `ksock_shutdown` (`SHUT_*` coincide) | |
 | 51, 52 | `getsockname`, `getpeername` | `ksock_getsockname`/`ksock_getpeername` | |
-| 54 | `setsockopt` | 0 for `SOL_SOCKET` (1), `-ENOPROTOOPT` otherwise | nothing stored |
-| 55 | `getsockopt` | `-ENOPROTOOPT` | |
+| 54 | `setsockopt` | 0, or `-EINVAL`/`-ENOPROTOOPT`: the native `SYS_setsockopt`'s options (`ksock_setopt`) | `MANAGE` right |
+| 55 | `getsockopt` | `SO_ERROR`, `SO_PEERCRED`, and the options `setsockopt` takes; `-ENOPROTOOPT` otherwise | |
 
 ### Calls without a row above
 

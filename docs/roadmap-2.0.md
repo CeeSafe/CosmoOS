@@ -1987,6 +1987,13 @@ the options server software sets (LX-8: `SO_REUSEADDR`, `SO_REUSEPORT`,
 `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`, `TCP_NODELAY`, `IPV6_V6ONLY`).
 The option parsers are written in CeeSafe as part of SA5's network family.
 
+First step (done): `SYS_setsockopt` (121) and the native and Linux
+`getsockopt` take `SO_REUSEADDR`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`,
+`TCP_NODELAY`, `IPV6_V6ONLY`, the keepalive timings and `SO_LINGER` 0, in
+CeeSafe (`ksock_setopt`, `tcp_setopt`); each takes effect or is refused.
+Left: `SO_REUSEPORT` (MS2 distributes by it), buffer sizes that change,
+dual-stack IPv6 sockets, and a lingering close that waits.
+
 - [ ] **Acceptance:** a harness against a Linux peer checks each TCP option
   on the wire (window scale, SACK blocks after injected loss, timestamps);
   a guest reaches an IPv6 address beyond its link through a QEMU router;

@@ -52,7 +52,7 @@ static uint32_t read_pixel(const struct fbcon_geometry *g, uint32_t x, uint32_t 
 /* Every pixel of one cell against the glyph the font says it should be. */
 static bool cell_is(const struct fbcon_geometry *g, uint32_t col, uint32_t row, unsigned char ch)
 {
-    const uint8_t *glyph = font8x16[font_index(ch)];
+    const uint8_t *glyph = font_glyph(font_index(ch));
     uint32_t s = g->scale, w = FONT_WIDTH * s, h = FONT_HEIGHT * s;
     for (uint32_t y = 0; y < h; y++) {
         for (uint32_t x = 0; x < w; x++) {

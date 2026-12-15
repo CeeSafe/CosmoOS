@@ -189,7 +189,7 @@ Open lines (struck lines are not counted):
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
-- **LX-8** usability, M. `setsockopt` is `-ENOPROTOOPT` for everything; `getsockopt` answers `SO_ERROR` and `SO_PEERCRED` only.
+- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` at their fixed 64 KiB, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
 - **LX-9** usability, M. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases; a `MAP_SHARED|MAP_ANONYMOUS` mapping is `-EINVAL`.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
 - **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).

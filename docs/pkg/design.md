@@ -294,8 +294,9 @@ subsystem `sftp-server` from the base system.
 lacks is found by running it. `lx_unknown` logs the first eight
 unimplemented calls of each process, and `make test-ports` fails on
 those lines. Each call added is listed in R3's report with its PR. Known
-before any build: `setsockopt` refuses every option (backlog LX-8), and
-curl and OpenSSH both set `TCP_NODELAY` and `SO_KEEPALIVE`. New kernel
+before any build: curl and OpenSSH both set `TCP_NODELAY` and
+`SO_KEEPALIVE`, which `setsockopt` takes since NT1's options (backlog
+LX-8 lists what it still refuses). New kernel
 code is CeeSafe (roadmap 1.3).
 
 **The acceptance test (`make test-ports`).**

@@ -135,6 +135,8 @@ extern "C" {
     fn tcp_state_of(pcb: *mut tcp_pcb) -> u32;
     fn tcp_shutdown_write(pcb: *mut tcp_pcb) -> i32;
     fn tcp_ready(pcb: *mut tcp_pcb) -> u32;
+    fn tcp_setopt(pcb: *mut tcp_pcb, level: i32, opt: i32, value: i64) -> i32;
+    fn tcp_getopt(pcb: *mut tcp_pcb, level: i32, opt: i32) -> i64;
     fn unix_create(s: *mut socket) -> i32;
     fn unix_release(s: *mut socket);
     fn unix_listen(s: *mut socket, backlog: i32) -> i32;
@@ -162,6 +164,9 @@ const AF_INET6: i32 = 10;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
+/// SYS_setsockopt's IPv6 level and its one option (uapi/cosmo/syscall.h).
+const IPPROTO_IPV6: i32 = 41;
+const IPV6_V6ONLY: i32 = 26;
 const SHUT_RD: i32 = 0;
 const SHUT_WR: i32 = 1;
 const SHUT_RDWR: i32 = 2;
@@ -191,6 +196,7 @@ const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 const EPIPE: i32 = 32;
+const ENOPROTOOPT: i32 = 92;
 const EPROTONOSUPPORT: i32 = 93;
 const ESOCKTNOSUPPORT: i32 = 94;
 const EOPNOTSUPP: i32 = 95;
@@ -962,6 +968,46 @@ unsafe fn shutdown(s: *mut socket, how: i32) -> i32 {
     }
     wake(s);
     return rc;
+}
+
+/// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
+/// The TCP ones are the connection's (tcp_setopt); IPV6_V6ONLY is a fact of this stack, whose IPv6 sockets never
+/// carry IPv4, so 1 is taken and 0 refused. Any other option, or one on a socket it does not apply to, is
+/// -ENOPROTOOPT: an option taken and then ignored would be worse than a refusal (lx_setsockopt's reasoning).
+/// Safety: `s` is a live socket.
+@export("ksock_setopt")
+unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
+    let family = Ptr.toBorrowMut(s).family;
+    if (level == IPPROTO_IPV6) {
+        if (family != AF_INET6 || opt != IPV6_V6ONLY) {
+            return -ENOPROTOOPT;
+        }
+        return if (value != 0) 0 else -EINVAL;
+    }
+    if (family == AF_UNIX || Ptr.toBorrowMut(s).kind != SOCK_STREAM || Ptr.toBorrowMut(s).tcp.isNull()) {
+        return -ENOPROTOOPT;
+    }
+    return tcp_setopt(Ptr.toBorrowMut(s).tcp, level, opt, value);
+}
+
+/// socket.h's ksock_getopt: an option ksock_setopt takes, read back in its encoding into `value`; 0 or -errno.
+/// Safety: `s` is a live socket; `value` is writable.
+@export("ksock_getopt")
+unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
+    let family = Ptr.toBorrowMut(s).family;
+    var v: i64 = -(ENOPROTOOPT as i64);
+    if (level == IPPROTO_IPV6) {
+        if (family == AF_INET6 && opt == IPV6_V6ONLY) {
+            v = 1;
+        }
+    } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {
+        v = tcp_getopt(Ptr.toBorrowMut(s).tcp, level, opt);
+    }
+    if (v == -(ENOPROTOOPT as i64)) {
+        return -ENOPROTOOPT;
+    }
+    value.write(v);
+    return 0;
 }
 
 /// socket.h's ksock_getsockname.
