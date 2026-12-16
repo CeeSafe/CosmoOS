@@ -127,7 +127,7 @@ static uint64_t tss_base(void)
  * the contract with vmx_run.S. */
 struct vmx_gprs {
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15, cr2;   /* CR2 has no VMCS field: the stub carries it */
 };
 
 /* Everything generic code may read or write between runs. The VMCS is
@@ -135,7 +135,7 @@ struct vmx_gprs {
  * is the source of truth and is written in at entry. */
 struct vmx_state {
     struct cosmo_vcpu_seg cs, ds, es, fs, gs, ss, ldtr, tr, gdtr, idtr;
-    uint64_t cr0, cr2, cr3, cr4, dr6, dr7, rflags, rip, rsp;
+    uint64_t cr0, cr3, cr4, dr6, dr7, rflags, rip, rsp;
     uint64_t efer, pat, sysenter_cs, sysenter_esp, sysenter_eip;
     uint64_t star, lstar, cstar, sfmask, kernel_gs_base, tsc_aux;
 };
@@ -667,7 +667,7 @@ static void vmx_be_vcpu_get_state(struct arch_hv_vcpu *v, struct cosmo_vcpu_regs
     o->cs = v->st.cs; o->ds = v->st.ds; o->es = v->st.es; o->fs = v->st.fs;
     o->gs = v->st.gs; o->ss = v->st.ss; o->ldtr = v->st.ldtr; o->tr = v->st.tr;
     o->gdtr = v->st.gdtr; o->idtr = v->st.idtr;
-    o->cr0 = v->st.cr0; o->cr2 = v->st.cr2; o->cr3 = v->st.cr3; o->cr4 = v->st.cr4;
+    o->cr0 = v->st.cr0; o->cr2 = g->cr2; o->cr3 = v->st.cr3; o->cr4 = v->st.cr4;
     o->efer = v->st.efer;
     o->dr6 = v->st.dr6; o->dr7 = v->st.dr7;
     o->pending_irq = v->offered < 0 ? ~0ull : (uint64_t)v->offered;
@@ -716,7 +716,7 @@ static int vmx_be_vcpu_set_state(struct arch_hv_vcpu *v, const struct cosmo_vcpu
     v->st.cs = i->cs; v->st.ds = i->ds; v->st.es = i->es; v->st.fs = i->fs;
     v->st.gs = i->gs; v->st.ss = i->ss; v->st.ldtr = i->ldtr; v->st.tr = i->tr;
     v->st.gdtr = i->gdtr; v->st.idtr = i->idtr;
-    v->st.cr0 = i->cr0; v->st.cr2 = i->cr2; v->st.cr3 = i->cr3; v->st.cr4 = i->cr4;
+    v->st.cr0 = i->cr0; g->cr2 = i->cr2; v->st.cr3 = i->cr3; v->st.cr4 = i->cr4;
     v->st.efer = i->efer;
     v->st.dr6 = i->dr6; v->st.dr7 = i->dr7;
     return 0;

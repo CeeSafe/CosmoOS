@@ -17,6 +17,13 @@
  * fields; every other GPR is carried in *gprs, whose layout is fixed:
  *   0 rax   8 rbx  16 rcx  24 rdx  32 rsi  40 rdi  48 rbp
  *  56 r8   64 r9   72 r10  80 r11  88 r12  96 r13 104 r14 112 r15
+ * 120 cr2
+ *
+ * CR2 has no VMCS field and no exit or entry touches it. A guest whose
+ * page fault is delivered and then cut short by an interrupt, before its
+ * handler reads CR2, would read the host's last fault address instead:
+ * Windows raised access violations at CosmoOS's own user addresses. So the
+ * guest's goes in here and comes out here, with interrupts off.
  */
 
 #define VMCS_HOST_RSP 0x6C14
@@ -42,6 +49,8 @@ vmx_run:
     vmwrite %rbx, %rax
 
     /* Guest registers. rdi is loaded last because it is the pointer. */
+    mov 120(%rdi), %rax
+    mov %rax, %cr2
     mov  %esi, %ebx             /* `launched` survives in ebx until the test below */
     mov   0(%rdi), %rax
     mov  16(%rdi), %rcx
@@ -83,6 +92,8 @@ vmx_run:
     mov %r13,  96(%rdi)
     mov %r14, 104(%rdi)
     mov %r15, 112(%rdi)
+    mov %cr2, %rax              /* before anything here can fault */
+    mov %rax, 120(%rdi)
     pop %rax                    /* the guest's rdi, pushed on arrival */
     mov %rax,  40(%rdi)
     xor %eax, %eax              /* 0: a normal exit */
