@@ -400,6 +400,9 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   real-mode guest finds MTRRs in CPUID, MTRRcap 0x508, and MTRRdefType, a
   variable pair and a fixed range that read back what it wrote, with an
   unwritten pair still 0 ("MCDVFZ").
+- **CR2 across exits**, in `hv-guest-dr` (`hvtest_x86.cee`,
+  `guest_cr2.S`): the CR2 a guest writes is the one its owner reads at the
+  next exit, and the one the owner writes is the one the guest reads.
 - **`hv-mem-protect`** (`hvtest_x86.cee`, `guest_rom.S`; VM5): a page
   made read and execute only (`vm_mem_protect`) after the owner filled
   it; a range with a hole, a half page and write-only are refused. A

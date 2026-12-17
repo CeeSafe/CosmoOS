@@ -59,6 +59,7 @@ extern "C" {
         gs: cosmo_vcpu_seg;
         ss: cosmo_vcpu_seg;
         cr0: u64;
+        cr2: u64;
     }
     struct vm_device {
         name: *CChar;
@@ -320,7 +321,38 @@ unsafe fn haltsPrinting(reason: *mut *CChar, test: StringView, image: StringView
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_dr")
 unsafe fn guestDr(reason: *mut *CChar) -> bool =>
-    haltsPrinting(reason, "hv-dr", "tests/hv/guest_dr.bin\0", "11GWT");
+    haltsPrinting(reason, "hv-dr", "tests/hv/guest_dr.bin\0", "11GWT") && cr2Kept(reason);
+
+/// The guest's CR2, part of hv-guest-dr: what the guest wrote is what its owner reads, and what the owner wrote is what
+/// the guest reads (guest_cr2.S). VT-x switches no CR2: without vmx_run.S carrying it, a page fault in the host between
+/// a guest's own fault and its handler gave the guest the host's address.
+/// Safety: the runner's `reason`.
+unsafe fn cr2Kept(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_cr2.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var slot = [0u64; REGS_WORDS];
+    let rp = borrow mut slot as *mut [u64; REGS_WORDS] as *mut cosmo_vcpu_regs;
+    var e = Exit.create();
+    var ok = run(g.v, mut e) && e.kind() == EXIT_IO && e.port() == 0x80 && vcpu_get_regs(g.v, rp) == 0;
+    let out = ok && Ptr.toBorrow(rp as *cosmo_vcpu_regs).cr2 == 0x5A5A1000;
+    let r = Ptr.toBorrowMut(rp);
+    r.cr2 = 0x12345000;
+    ok = ok && vcpu_set_regs(g.v, rp as *cosmo_vcpu_regs) == 0 && run(g.v, mut e) && e.kind() == EXIT_IO;
+    let back = ok && truncate<u32>(e.w[3]) == 0x12345000;
+    dropGuest(g);
+    if (!ok) {
+        return failed(reason, "the CR2 guest did not write its ports\0");
+    }
+    if (!out) {
+        return failed(reason, "the owner does not read the CR2 the guest wrote\0");
+    }
+    if (!back) {
+        return failed(reason, "the guest does not read the CR2 its owner wrote\0");
+    }
+    return true;
+}
 
 /// Guest memory above 4 GiB, part of hv-mem-protect (roadmap 2.0 VM5: a 4 GiB guest has RAM above the PCI hole).
 /// Regions at 4 GiB and just under HV_GPA_LIMIT (64 GiB on x86) are added, written and read back, and unmapped and

@@ -1209,7 +1209,12 @@ backend's structure so the two can be read side by side.
   the run swaps the guest's into the CPU with interrupts off and reads
   them back after the exit (until VM4 they were kept and never loaded: a
   guest's SYSCALL entered the host's entry point). TSC_AUX joins them
-  where the CPU has RDTSCP (VM5).
+  where the CPU has RDTSCP (VM5). CR2 has no field either, and no entry or
+  exit touches it: `vmx_run.S` loads the guest's last before the entry and
+  reads it back first after the exit. Until then the guest ran with the
+  host's: an interrupt between a guest's page fault and its handler's read
+  of CR2, and a host page fault in that time, gave the guest the host's
+  address (Windows 11 Setup's random 0xC0000005).
 - **Control registers.** The CR0 guest/host mask holds the fixed bits
   and PE and PG; CR4's holds VMXE. So every mode switch exits (reason
   28) and `crwrite.cee` does it: MOV to and from CR0, CR3 and CR4, CLTS
