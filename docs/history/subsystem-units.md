@@ -4241,3 +4241,11 @@ See the [history index](README.md).
     `tools/hyperv-vmbus-test.sh`.
   - Backlog DRV-20 closed for storage; DRV-22 (netvsc) filed.
   - Report: `docs/audit/2026-12-09-drv20-vmbus-report.md`.
+- **VMX: the guest's CR2 is the guest's** (2026-12-17, `vmx-cr2`; for
+  roadmap 2.0 VM5's Windows work):
+  - `vmx_run.S` carries CR2, which has no VMCS field. A guest could read
+    the host's last fault address as its own: Windows 11 Setup's random
+    0xC0000005.
+  - `hv-guest-dr` checks CR2 both ways.
+  - Backlog TEST-34 filed: two tests expect the 64-handle table.
+  - Report: `docs/audit/2026-12-17-vmx-cr2-report.md`.
