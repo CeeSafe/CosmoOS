@@ -25,6 +25,7 @@ param(
     [int]$Cpus = 2,
     [int]$MemoryGB = 2,
     [int]$TimeoutSec = 400,
+    [int]$QuietSec = 120,   # the run ends after this long with no output
     [string]$Until = 'SELFTEST: (PASS|FAIL) \(',
     [string]$Disks = '',
     [string]$Dvd = ''
@@ -63,22 +64,26 @@ Start-VM -Name $Name
 $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::In)
 $pipe.Connect(20000)
 $buf = New-Object byte[] 65536
-$text = New-Object System.Text.StringBuilder
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
-$quiet = (Get-Date).AddSeconds(120)
+$quiet = (Get-Date).AddSeconds($QuietSec)
 $done = $false
+$length = 0
+$recent = ''   # the end of the output, which -Until is matched against: a long run's whole log is not searched each read
+[System.IO.File]::WriteAllText($Log, '')
 $read = $pipe.ReadAsync($buf, 0, $buf.Length)
 while (-not $done -and (Get-Date) -lt $deadline -and (Get-Date) -lt $quiet) {
     if ($read.Wait(1000)) {
         if ($read.Result -le 0) { break }
-        [void]$text.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $read.Result))
-        $quiet = (Get-Date).AddSeconds(120)
-        $s = $text.ToString()
-        if ($s -match $Until -or $s -match 'halting\.') { Start-Sleep 2; $done = $true }
+        $chunk = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read.Result)
+        [System.IO.File]::AppendAllText($Log, $chunk)   # as it comes, so a long run can be watched
+        $length += $chunk.Length
+        $quiet = (Get-Date).AddSeconds($QuietSec)
+        $recent = $recent + $chunk
+        if ($recent.Length -gt 8192) { $recent = $recent.Substring($recent.Length - 8192) }
+        if ($recent -match $Until -or $recent -match 'halting\.') { Start-Sleep 2; $done = $true }
         else { $read = $pipe.ReadAsync($buf, 0, $buf.Length) }
     }
 }
-[System.IO.File]::WriteAllText($Log, $text.ToString())
 Stop-VM -Name $Name -TurnOff -Force
 $pipe.Dispose()
-"bytes: " + $text.Length + "  finished: " + $done
+"bytes: " + $length + "  finished: " + $done

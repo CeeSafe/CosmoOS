@@ -6,7 +6,7 @@
 # Hyper-V (an administrator, or a member of "Hyper-V Administrators"):
 #
 #   tools/hyperv-vmx-run.sh [--dir 'C:\cosmoos-hyperv'] [--name CosmoOS-VMX] [--cpus 2] [--memory GiB] [--no-build]
-#       [--disk 'D:\x.vhdx']... [--dvd 'D:\x.iso']
+#       [--disk 'D:\x.vhdx']... [--dvd 'D:\x.iso'] [--until REGEX] [--timeout SECONDS] [--quiet SECONDS]
 #
 # Needs qemu-img (qemu-utils) in WSL. The image (out/x86_64-debug/cosmoos.img) is converted to a dynamic VHDX in
 # --dir, which must be on a Windows drive; tools/hyperv-vmx-run.ps1 boots it and keeps COM1's log; the log, without
@@ -24,6 +24,8 @@ cpus=2
 memory=''
 build=1
 until=''
+timeout=''
+quiet=''
 disks=''
 dvd=''
 while [ $# -gt 0 ]; do
@@ -33,12 +35,15 @@ while [ $# -gt 0 ]; do
         --cpus) cpus="$2"; shift 2 ;;
         --memory) memory="$2"; shift 2 ;;   # GiB, kept by the VM: a large guest of its own needs more
         --no-build) build=0; shift ;;
+        --timeout) timeout="$2"; shift 2 ;;   # seconds the VM may run (400, or 600 with --until)
+        --quiet) quiet="$2"; shift 2 ;;   # seconds without output that end the run (120)
         --until) until="$2"; shift 2 ;;   # a regular expression the run ends at, as well as the self-tests' verdict
         --disk) disks="${disks:+$disks,}$2"; shift 2 ;;   # a VHDX (Windows path) on the SCSI controller: storvsc (DRV-20)
         --dvd) dvd="$2"; shift 2 ;;   # an ISO (Windows path) in a SCSI DVD drive
-        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO] [--until REGEX] [--timeout S] [--quiet S]" >&2; exit 2 ;;
     esac
 done
+[ -n "$until" ] && [ -z "$timeout" ] && timeout=600
 command -v powershell.exe >/dev/null || { echo "hyperv-vmx-run: run this inside WSL on the Hyper-V host" >&2; exit 2; }
 command -v qemu-img >/dev/null || { echo "hyperv-vmx-run: needs qemu-img (apt install qemu-utils)" >&2; exit 2; }
 
@@ -55,7 +60,7 @@ cp tools/hyperv-vmx-run.ps1 "$wdir/"
 # The VM must be off before its disk is replaced: the script turns it off first, so stop it through a short run.
 powershell.exe -NoProfile -Command "Stop-VM -Name '$name' -TurnOff -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$out/cosmoos.img" "$wdir/cosmoos.vhdx"
-ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus" ${memory:+-MemoryGB "$memory"} ${until:+-Until "$until"} ${until:+-TimeoutSec 600} \
+ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus" ${memory:+-MemoryGB "$memory"} ${until:+-Until "$until"} ${timeout:+-TimeoutSec "$timeout"} ${quiet:+-QuietSec "$quiet"} \
     ${disks:+-Disks "$disks"} ${dvd:+-Dvd "$dvd"}
 
 log="$out/hyperv-serial.log"
