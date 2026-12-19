@@ -3701,6 +3701,18 @@ int main(int argc, char **argv)
     CHECKV(nopen >= 1 && emfile >= 1, nopen);   /* EMFILE at the eighth handle */
     for (int i = 0; i < nopen; i++)
         sc1(LX_close, opened[i]);
+    /* LX-4: handle numbers are bounded by the limit too, as Linux's: dup3 to a slot at or above it is EBADF, F_DUPFD
+     * from one EINVAL, and F_DUPFD below it finds a slot below it. */
+    long lfd = sc4(LX_openat, LX_AT_FDCWD, "/etc/rc", LX_O_RDONLY, 0);
+    CHECKV(lfd >= 0 && lfd < 8, lfd);
+    CHECKV(sc3(LX_dup3, lfd, 8, 0) == -9, 8);
+    CHECKV(sc3(LX_dup3, lfd, 1000, 0) == -9, 1000);
+    CHECKV(sc3(LX_fcntl, lfd, LX_F_DUPFD, 8) == -22, 8);
+    CHECKV(sc3(LX_fcntl, lfd, LX_F_DUPFD, -1) == -22, 0);
+    long nfd = sc3(LX_fcntl, lfd, LX_F_DUPFD, 0);
+    CHECKV(nfd >= 0 && nfd < 8, nfd);
+    sc1(LX_close, nfd);
+    sc1(LX_close, lfd);
     struct lx_rlimit many = { 1024, 1024 };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &many) == 0, 0);   /* root raises it back */
     struct lx_rlimit bad = { 10, 5 };
