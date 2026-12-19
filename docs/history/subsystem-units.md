@@ -4271,3 +4271,13 @@ See the [history index](README.md).
     before the controller raises them, and the buffer is drained after.
   - Its build met NET-28's window in `net-nonblock` every time; fixed by #595.
   - Report: `docs/audit/2026-12-19-i8042-retry-report.md`.
+- **NET-29: a full accept queue leaves a SYN unanswered** (2026-12-19,
+  `net29-full-queue`):
+  - A SYN that finds the queue full goes unanswered and the client's SYN
+    retransmit gets it in later; a completing ACK that finds it full is
+    reset, as a closing listener's are (NET-28). A closing listener resets
+    a SYN at once.
+  - `net-nonblock` and `net-accept-order` check both; `test_tcp`'s digest
+    recorded again.
+  - Backlog NET-29 closed; TEST-35 filed (`test_socket` does not link).
+  - Report: `docs/audit/2026-12-19-net29-full-queue-report.md`.

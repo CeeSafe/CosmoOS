@@ -49,6 +49,7 @@ extern "C" {
     fn ksock_bind(s: *mut socket, addr: *netaddr) -> i32;
     fn ksock_listen(s: *mut socket, backlog: i32) -> i32;
     fn ksock_connect(s: *mut socket, addr: *netaddr) -> i32;
+    fn ksock_set_nonblock(s: *mut socket, on: bool);
     fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
     fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
     fn ksock_shutdown(s: *mut socket, how: i32) -> i32;
@@ -93,9 +94,12 @@ fn skipLine(text: StringView) -> bool {
 // ---- errno.h, syscall.h, inet.h, thread.h and time values (asserted in nettest_floor.c) ----
 
 const EINVAL: i32 = 22;
+const EINPROGRESS: i32 = 115;
 const AF_INET: u16 = 2;
 const SOCK_STREAM: i32 = 1;
 const IO_READABLE: u32 = 1;
+const IO_WRITABLE: u32 = 2;
+const IO_HANGUP: u32 = 4;
 const NET_EPHEMERAL_LO: u16 = 49152;
 const SCHED_PRIO_DEFAULT: i32 = 32;
 const MS: u64 = 1000000;
@@ -659,9 +663,54 @@ unsafe fn acceptOrder(reason: *mut *CChar) -> bool {
     if (first) { // completion order: the held client is accepted second
         return failed(reason, "check failed: !accepted_first\0");
     }
+    if (!fullQueueAck(reason, 6006)) {
+        return false;
+    }
     sleepMs(50);
     if (socket_count() != socks0) {
         return failed(reason, "check failed: socket_count() == socks0\0");
     }
+    return true;
+}
+
+/// A handshake whose last ACK reaches a full accept queue (NET-29): the client was answered while there was room and
+/// is connected on its side, so it is reset, not left established with nothing here and nothing it will resend. The
+/// listener on 127.0.0.1:`port` takes one; client `a`, bound to `port` + 1, has its ACK held until `b` fills the queue.
+/// Safety: the runner's `reason`; the debug build's hooks.
+unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
+    let ls = listener(port, 1);
+    if (ls.isNull()) {
+        return failed(reason, "check failed: a listener with a backlog of one\0");
+    }
+    ackHooks(HOOK_HOLD, port as u32);
+    if (!selftest_defer(ackRelease, 0 as *mut void)) {
+        ackRelease(0 as *mut void);
+        return failed(reason, "its release list was full\0");
+    }
+    let a = stream();
+    let b = stream();
+    let la = v4addr(LOOPBACK_N, port);
+    let aa = v4addr(LOOPBACK_N, port + 1);
+    if (a.isNull() || b.isNull() || ksock_bind(a, na(borrow aa)) != 0) {
+        return failed(reason, "check failed: two clients, the first on port + 1\0");
+    }
+    ksock_set_nonblock(a, true);
+    let ra = ksock_connect(a, na(borrow la));
+    if ((ra != 0 && ra != -EINPROGRESS) || !waitUntil(Pred.Ready(a, IO_WRITABLE), 2000, ackHooks) ||
+        ackHooks(HOOK_HELD, 0) == 0) {
+        return failed(reason, "check failed: the first client connected, its last ACK held\0");
+    }
+    if (ksock_connect(b, na(borrow la)) != 0 || !waitUntil(Pred.Ready(ls, IO_READABLE), 2000, ackHooks)) {
+        return failed(reason, "check failed: the second client fills the queue\0");
+    }
+    if (ackHooks(HOOK_DELIVER, 0) == 0) {
+        return failed(reason, "check failed: the held ACK is delivered\0");
+    }
+    if (!waitUntil(Pred.Ready(a, IO_HANGUP), 3000, ackHooks)) {
+        return failed(reason, "check failed: a handshake completing at a full accept queue is reset\0");
+    }
+    nettest_ksock_put(a);
+    nettest_ksock_put(b);
+    nettest_ksock_put(ls);
     return true;
 }

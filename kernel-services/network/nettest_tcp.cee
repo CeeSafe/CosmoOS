@@ -1941,6 +1941,46 @@ unsafe fn nonblockBacklog(reason: *mut *CChar) -> bool {
             nettest_ksock_put(cs[i]);
         }
     }
+    // A full accept queue (NET-29): a second client's SYN goes unanswered, so it does not believe itself connected
+    // with nowhere on this side to go, and its SYN retransmit gets it in once an accept has made room.
+    let addr4 = v4addr(LOOPBACK_N, 6050);
+    let ls4 = socketOf(SOCK_STREAM);
+    if (ls4.isNull() || ksock_bind(ls4, na(borrow addr4)) != 0 || ksock_listen(ls4, 1) != 0) {
+        return failed(reason, "check failed: net-nonblock: a listener with a backlog of one\0");
+    }
+    ksock_set_nonblock(ls4, true);
+    let q1 = socketOf(SOCK_STREAM);
+    let q2 = socketOf(SOCK_STREAM);
+    if (q1.isNull() || q2.isNull()) {
+        return failed(reason, "check failed: net-nonblock: two clients of a full queue\0");
+    }
+    ksock_set_nonblock(q1, true);
+    ksock_set_nonblock(q2, true);
+    let r1 = ksock_connect(q1, na(borrow addr4));
+    if ((r1 != 0 && r1 != -EINPROGRESS) || !waitUntil(Pred.Ready(ls4, IO_READABLE), 5000)) {
+        return failed(reason, "check failed: net-nonblock: the first client fills the queue\0");
+    }
+    let r2 = ksock_connect(q2, na(borrow addr4));
+    if (r2 != 0 && r2 != -EINPROGRESS) {
+        return failed(reason, "check failed: net-nonblock: the second client connects\0");
+    }
+    sleepMs(300);
+    if ((ksock_ready(q2) & IO_WRITABLE) != 0) {
+        return failed(reason, "check failed: net-nonblock: a SYN to a full accept queue goes unanswered\0");
+    }
+    var a4 = 0 as *mut socket;
+    if (nettest_ksock_accept(ls4, borrow mut a4 as *mut *mut socket, 0 as *mut netaddr) != 0) {
+        return failed(reason, "check failed: net-nonblock: the first client is accepted\0");
+    }
+    nettest_ksock_put(a4);
+    if (!waitUntil(Pred.Ready(q2, IO_WRITABLE), 5000) || !waitUntil(Pred.Ready(ls4, IO_READABLE), 5000) ||
+        nettest_ksock_accept(ls4, borrow mut a4 as *mut *mut socket, 0 as *mut netaddr) != 0) {
+        return failed(reason, "check failed: net-nonblock: the second client gets in once an accept made room\0");
+    }
+    nettest_ksock_put(a4);
+    nettest_ksock_put(q1);
+    nettest_ksock_put(q2);
+    nettest_ksock_put(ls4);
     return true;
 }
 
