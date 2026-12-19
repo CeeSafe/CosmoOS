@@ -4264,3 +4264,10 @@ See the [history index](README.md).
   - `net-nonblock` closes listeners mid-handshake, eight rounds of 40.
   - Backlog NET-28 closed; NET-29 filed (a full queue drops the same ACK).
   - Report: `docs/audit/2026-12-19-net28-close-race-report.md`.
+- **i8042: the touchpad is asked again** (2026-12-19, `i8042-retry`; for
+  roadmap 2.0 VM5's laptop host):
+  - The pointer's answers come from its own port; a resend is honoured,
+    and a silent pointer is reset and asked again. The interrupts are on
+    before the controller raises them, and the buffer is drained after.
+  - Its build met NET-28's window in `net-nonblock` every time; fixed by #595.
+  - Report: `docs/audit/2026-12-19-i8042-retry-report.md`.
