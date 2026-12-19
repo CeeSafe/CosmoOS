@@ -448,5 +448,9 @@ jobs:
     uses: ./.github/workflows/repository.yml
     with:
       tag: ${{ !contains(github.ref_name, '-') && github.ref_name || '' }}
-    # No secrets: an environment's secret cannot be passed to a called
-    # workflow; repository.yml's job names the environment and reads it.
+    # The release key is the `release` environment's secret, which
+    # repository.yml's job names. With no secrets handed to it, that job's
+    # key was empty in every release run from v1.1.0-rc2 on, though its
+    # environment deployment was made; before BUILD-2 this job handed the
+    # key on explicitly (BUILD-10). The called file is this tag's own.
+    secrets: inherit
