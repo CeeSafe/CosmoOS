@@ -297,8 +297,9 @@ on a socket with unread data sends RST (RFC 2525 2.17); closing a
 listener resets its unaccepted children. Listening pcbs answer SYNs
 from a SYN cache or with SYN cookies and allocate a child only for the
 ACK that completes the handshake; the accept queue holds established
-children up to `backlog` (1..16), and a completing ACK beyond it is
-dropped so the client retransmits.
+children up to `backlog` (1..16). A SYN that finds the queue full goes
+unanswered, so the client's SYN retransmit tries again; a completing ACK
+that finds it full is reset (NET-29).
 
 Locking: one spinlock per pcb and one for the hashed table; segments
 are built under the pcb lock into a `struct tcp_batch` of at most 16
@@ -606,9 +607,15 @@ cookies of the current and previous slot; only then is a pcb allocated,
 already `ESTABLISHED`, inserted in the table and queued for `accept`.
 `backlog` (1..`TCP_MAX_BACKLOG` 128, the `SOMAXCONN` that CeeSafe's
 runtime asks for; Linux's default until 5.4) now bounds established
-children waiting to be accepted; a completing ACK beyond it is dropped
-(the client retransmits the ACK, or its data, and the pcb is created when
-the queue drains). Each queued child holds its two 64 KiB rings, so a
+children waiting to be accepted. A SYN that finds the queue full goes
+unanswered, as Linux leaves it: the client's SYN retransmit, backing off
+from 1 s, gets it in once an accept has made room. Answered, its
+handshake would complete on the client's side with nowhere here to go,
+and a client with nothing to send (one waiting for the server to speak)
+never sends the completing ACK again; the SYN cache answers once. So a
+completing ACK that still finds the queue full (it filled after the
+SYN-ACK) is reset and its entry retired (NET-29), as one reaching a
+closing listener is (NET-28). Each queued child holds its two 64 KiB rings, so a
 full queue holds 16 MiB; a size the administrator sets is MS2's. Closing
 a listener sets its backlog to 0, so no child joins, and resets its
 children 16 (a segment batch) a pass under its lock, sending each batch

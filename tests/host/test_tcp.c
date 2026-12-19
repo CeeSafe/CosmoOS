@@ -49,8 +49,11 @@
 #include "netpkt.h"
 #include "shim_net.h"
 
-/* The digest of the C (tcp.c, 2026-11-03), which the CeeSafe port gives. */
-#define TCP_DIGEST 0x62a476ae9c5d6fbdull
+/* The digest of the C (tcp.c, 2026-11-03), which the CeeSafe port gave
+ * (0x62a476ae9c5d6fbd), until NET-29 (2026-12-19): a SYN that finds the
+ * accept queue full goes unanswered, and a completing ACK that does is
+ * reset, so the histories' listeners that never accept send other frames. */
+#define TCP_DIGEST 0x3799ad4bcf171c0bull
 #define HISTORIES 4u
 #define OPS 1500u
 #define SEED 0xC05F5FA2026B001Cull
