@@ -4295,3 +4295,10 @@ See the [history index](README.md).
     v1.1.0-rc2. The next release run confirms it.
   - Backlog BUILD-10 closed.
   - Report: `docs/audit/2026-12-19-build10-release-key-report.md`.
+- **LX-4: dup2, dup3 and F_DUPFD are bounded by RLIMIT_NOFILE** (2026-12-19,
+  `lx4-dup2-rlimit`):
+  - The Linux personality's `dup2`/`dup3` to a target at or above the limit
+    are `EBADF`, `F_DUPFD` from one `EINVAL`, its search below the limit.
+  - lxtest checks each with the limit at 8.
+  - Backlog LX-4 closed.
+  - Report: `docs/audit/2026-12-19-lx4-dup-rlimit-report.md`.
