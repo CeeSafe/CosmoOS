@@ -28,7 +28,9 @@
 # release.yml). Here it signs each INDEX and nothing else, and it never
 # leaves the job's filesystem. The environment admits a run from main or a
 # `v*` tag only, so a dispatch from another branch cannot read it, and each
-# run waits for the owner's approval -- the weekly one too.
+# run waits for the owner's approval -- the weekly one too. Called from
+# release.yml, it reads the key only because release.yml passes
+# `secrets: inherit` (BUILD-10).
 
 name: Package repository
 

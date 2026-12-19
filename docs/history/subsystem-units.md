@@ -4288,3 +4288,10 @@ See the [history index](README.md).
     commits that moved them: socket (`46890969`), blkctl (#582, #588).
   - Backlog TEST-35 closed.
   - Report: `docs/audit/2026-12-19-test35-host-tests-report.md`.
+- **BUILD-10: a release run's repository job gets the release key** (2026-12-19,
+  `build10-release-key`):
+  - `release.yml`'s `repository` job hands `repository.yml` `secrets: inherit`:
+    handed none since BUILD-2, it read an empty key in every release since
+    v1.1.0-rc2. The next release run confirms it.
+  - Backlog BUILD-10 closed.
+  - Report: `docs/audit/2026-12-19-build10-release-key-report.md`.
