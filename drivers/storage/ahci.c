@@ -1241,11 +1241,11 @@ static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
     wr32(h->abar + AHCI_GHC, rd32(h->abar + AHCI_GHC) | GHC_AE);
 
     uint32_t cap = rd32(h->abar + AHCI_CAP);
-    h->nports = CAP_NP(cap) + 1;
     h->nslots = CAP_NCS(cap) + 1;
     h->s64 = (cap & CAP_S64A) != 0;
     h->sncq = (cap & CAP_SNCQ) != 0;
-    h->pi = rd32(h->abar + AHCI_PI);
+    h->pi = rd32(h->abar + AHCI_PI); /* sparse: CAP.NP counts ports, PI's bits name them (0x31 on Lynx Point) */
+    h->nports = h->pi != 0 ? 32u - (unsigned)__builtin_clz(h->pi) : CAP_NP(cap) + 1;
     uint32_t vs = rd32(h->abar + AHCI_VS);
     h->version = (uint16_t)(((vs >> 16) & 0xff) << 8 | ((vs >> 8) & 0xff));
     dma_set_mask(&pdev->dev, h->s64 ? 64 : 32);

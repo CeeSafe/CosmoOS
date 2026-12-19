@@ -62,8 +62,11 @@ outlive `remove`, which has freed the port and controller by then.
    the probe rather than sharing the controller.
 3. `GHC.AE`, then an HBA reset: `GHC.HR`, wait for it to clear (1 s),
    `GHC.AE` again (reset clears it).
-4. `CAP`: `NP` + 1 ports, `NCS` + 1 slots, `S64A` (→ `dma_set_mask(64)`,
-   else 32), `SNCQ`; `PI` for the ports implemented; `VS` for the log.
+4. `CAP`: `NCS` + 1 slots, `S64A` (→ `dma_set_mask(64)`, else 32),
+   `SNCQ`; `PI` for the ports implemented; `VS` for the log. `NP` + 1
+   counts the ports and does not bound their numbers: PI may be sparse
+   (an MSI GE60's Lynx Point: `NP` 3, `PI` 0x31, disks on ports 4 and
+   5), so the ports scanned run to PI's highest bit (`NP` + 1 if PI is 0).
 5. One interrupt: MSI-X entry 0 where the function has MSI-X, else a
    single-message MSI (the ICH9's); on CPU 0. No INTx path: a controller
    with neither is refused and says so.
