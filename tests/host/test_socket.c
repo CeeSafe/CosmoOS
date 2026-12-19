@@ -358,6 +358,20 @@ unsigned tcp_ready(struct tcp_pcb *pcb)
     return r;
 }
 
+/* ksock_setopt's and ksock_getopt's TCP half (since sockopts): no history
+ * here sets an option, so the stub models none and refuses every one. */
+int tcp_setopt(struct tcp_pcb *pcb, int level, int opt, int64_t value)
+{
+    (void)pcb, (void)level, (void)opt, (void)value;
+    return -ENOPROTOOPT;
+}
+
+int64_t tcp_getopt(struct tcp_pcb *pcb, int level, int opt)
+{
+    (void)pcb, (void)level, (void)opt;
+    return -ENOPROTOOPT;
+}
+
 int udp_pcb_init(struct udp_pcb *pcb, uint16_t family)
 {
     memset(pcb, 0, sizeof(*pcb));
