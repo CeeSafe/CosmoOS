@@ -696,8 +696,9 @@ unsafe fn acceptOrder(reason: *mut *CChar) -> bool {
     return true;
 }
 
-/// A handshake whose last ACK reaches a full accept queue (NET-29): the client was answered while there was room and
-/// is connected on its side, so it is reset, not left established with nothing here and nothing it will resend. The
+/// A handshake whose last ACK reaches a full accept queue: the client was answered from the SYN cache while there was
+/// room and is connected on its side, so it is admitted past the backlog (NET-30), not reset (NET-29's first answer)
+/// nor left established with nothing here. As the order of two clients' packets on two CPUs' workers can make it. The
 /// listener on 127.0.0.1:`port` takes one; client `a`, bound to `port` + 1, has its ACK held until `b` fills the queue.
 /// Safety: the runner's `reason`; the debug build's hooks.
 unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
@@ -729,8 +730,21 @@ unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
     if (ackHooks(HOOK_DELIVER, 0) == 0) {
         return failed(reason, "check failed: the held ACK is delivered\0");
     }
-    if (!waitUntil(Pred.Ready(a, IO_HANGUP), 3000, ackHooks)) {
-        return failed(reason, "check failed: a handshake completing at a full accept queue is reset\0");
+    var peer = none();
+    var seenA = false;
+    for (k in 0..2) {
+        if (!waitUntil(Pred.Ready(ls, IO_READABLE), 3000, ackHooks)) {
+            return failed(reason, "check failed: a cached handshake completing at a full accept queue is admitted\0");
+        }
+        let c = accept(ls, mut peer);
+        if (c.isNull()) {
+            return failed(reason, "check failed: both clients accepted\0");
+        }
+        seenA = seenA || portOf(borrow peer) == port + 1;
+        nettest_ksock_put(c);
+    }
+    if (!seenA || (ksock_ready(a) & IO_HANGUP) != 0) {
+        return failed(reason, "check failed: the first client accepted, not reset\0");
     }
     nettest_ksock_put(a);
     nettest_ksock_put(b);

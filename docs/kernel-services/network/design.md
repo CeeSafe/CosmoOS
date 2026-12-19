@@ -299,7 +299,8 @@ from a SYN cache or with SYN cookies and allocate a child only for the
 ACK that completes the handshake; the accept queue holds established
 children up to `backlog` (1..16). A SYN that finds the queue full goes
 unanswered, so the client's SYN retransmit tries again; a completing ACK
-that finds it full is reset (NET-29).
+for a handshake the SYN cache answered is admitted even if the queue has
+filled since (NET-30), and one for a cookie's is reset (NET-29).
 
 Locking: one spinlock per pcb and one for the hashed table; segments
 are built under the pcb lock into a `struct tcp_batch` of at most 16
@@ -612,10 +613,14 @@ unanswered, as Linux leaves it: the client's SYN retransmit, backing off
 from 1 s, gets it in once an accept has made room. Answered, its
 handshake would complete on the client's side with nowhere here to go,
 and a client with nothing to send (one waiting for the server to speak)
-never sends the completing ACK again; the SYN cache answers once. So a
-completing ACK that still finds the queue full (it filled after the
-SYN-ACK) is reset and its entry retired (NET-29), as one reaching a
-closing listener is (NET-28). Each queued child holds its two 64 KiB rings, so a
+never sends the completing ACK again; the SYN cache answers once. A
+completing ACK that finds the queue full after all (it filled after the
+SYN-ACK: packets of two clients handled by two CPUs' workers can put
+one client's ACK after the next one's SYN) is admitted when the SYN
+cache answered it, since there was room then; the queue passes the
+backlog by at most the cache's live entries (NET-30). One for a cookie's
+handshake, answered with nothing remembered, is reset (NET-29), as one
+reaching a closing listener is (NET-28). Each queued child holds its two 64 KiB rings, so a
 full queue holds 16 MiB; a size the administrator sets is MS2's. Closing
 a listener sets its backlog to 0, so no child joins, and resets its
 children 16 (a segment batch) a pass under its lock, sending each batch
