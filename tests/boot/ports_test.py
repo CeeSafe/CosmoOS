@@ -31,8 +31,8 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      dropbear's. A key login from the host; a forward through it refused
      (`ssh -W`), as dropbear refuses one; `scp` both ways, byte for byte
      (the sftp subsystem: the base system's sftp-server); then, on the
-     target, its own ssh-keygen and ssh -V (not ssh or scp to its own sshd:
-     over loopback the session does not end, backlog NET-25).
+     target, its own ssh-keygen and ssh -V, and its own ssh and scp (200000
+     bytes there and back) to its own sshd over loopback (backlog NET-25).
   z. No program a port installs met a system call the Linux personality
      lacks: the kernel's log (a debug kernel's: the lines are DEBUG) has
      no `unimplemented system call` line naming one. A probe compiled on
@@ -337,21 +337,35 @@ def stage_openssh(work, b, results, port):
         raise Fail(f"scp from the target: status {rc}: {out.strip()[-400:]}")
     if open(down, "rb").read() != open(up, "rb").read():
         raise Fail("scp: the file that came back differs from the one sent")
-    # The target's own clients: ssh-keygen makes a key, and ssh runs. Not ssh
-    # or scp to the target's own sshd: over loopback the session does not end
-    # after its command (backlog NET-25; CI run 44620425095, AArch64: the
-    # command's output, then neither sshd-session nor ssh exited). A bare
-    # `scp` is dropbear's and needs a dbclient the base system does not have
-    # (backlog USR-12). The login and scp both ways are the host's, above.
+    # The target's own clients: ssh-keygen makes a key, ssh -V runs, and ssh
+    # and scp reach the target's own sshd over loopback, both ends on this
+    # system. Each in a 90 s timeout, so a session that does not end (backlog
+    # NET-25: the command's output, then neither sshd-session nor ssh exited;
+    # CI run 44620425095, AArch64) fails here as 124 rather than at the
+    # command's budget. A bare `scp` is dropbear's and needs a dbclient the
+    # base system does not have (backlog USR-12): /usr/bin/scp is OpenSSH's.
     out = b.status("rm -f /root/ports-key /root/ports-key.pub && "
                    "ssh-keygen -q -t ed25519 -N '' -f /root/ports-key && "
                    "ssh-keygen -l -f /root/ports-key.pub && ssh -V 2>&1", "own")
     need(out, r"^own=0$", "the target's ssh-keygen and ssh -V")
     need(out, r"^256 SHA256:\S+ .* \(ED25519\)$", "the target's ssh-keygen made an Ed25519 key")
     need(out, r"^OpenSSH_10\.6", "the target's ssh runs")
+    loop = ("-i /root/ports-key -o BatchMode=yes -o StrictHostKeyChecking=no "
+            "-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR")
+    out = b.status("mkdir -p /root/.ssh && cat /root/ports-key.pub >> /root/.ssh/authorized_keys", "auth")
+    need(out, r"^auth=0$", "the target's own key authorized")
+    out = b.status(f"timeout 90 ssh {loop} root@127.0.0.1 'echo loop-ok; id -u'", "loopssh")
+    need(out, r"^loopssh=0$", "the target's ssh to its own sshd ends (NET-25)")
+    need(out, r"^loop-ok$", "the target's ssh to its own sshd ran the command")
+    out = b.status("dd if=/dev/urandom of=/root/loop-up.bin bs=1000 count=200 2>/dev/null && "
+                   f"timeout 90 /usr/bin/scp {loop} /root/loop-up.bin root@127.0.0.1:/root/loop-there.bin && "
+                   f"timeout 90 /usr/bin/scp {loop} root@127.0.0.1:/root/loop-there.bin /root/loop-back.bin && "
+                   "cmp /root/loop-up.bin /root/loop-back.bin && rm -f /root/loop-*.bin", "loopscp")
+    need(out, r"^loopscp=0$", "the target's scp of 200000 bytes to its own sshd and back, byte for byte (NET-25)")
     results.append(f"s. pkg install openssh-server (openssh-client with it); svc start sshd: port 22 went from "
                    f"{before!r} to {now!r}; a key login ({waited:.1f} s), root; ssh -W refused; scp of 200000 bytes there and back "
-                   f"byte for byte; the target's own ssh-keygen and ssh -V")
+                   f"byte for byte; the target's own ssh-keygen and ssh -V; the target's ssh and scp (200000 bytes both ways) "
+                   f"to its own sshd over loopback")
 
 
 def stage_ports(args, results, inst):
