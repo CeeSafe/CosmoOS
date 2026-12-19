@@ -4253,5 +4253,7 @@ See the [history index](README.md).
   `test34-handles`):
   - `objects` and init's suite still probed #584's old 64-handle bound;
     they now probe `HANDLE_TABLE_MAX`, and main reaches `SELFTEST: PASS`.
+  - Follow-up `test34-lxtest`: the Linux suite expected `RLIMIT_NOFILE`
+    to be 64; it expects 1024, and QEMU's `make test` passes again.
   - Backlog TEST-34 closed.
   - Report: `docs/audit/2026-12-19-test34-handles-report.md`.
