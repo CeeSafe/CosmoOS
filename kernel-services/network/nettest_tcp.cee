@@ -1909,6 +1909,38 @@ unsafe fn nonblockBacklog(reason: *mut *CChar) -> bool {
         }
         nettest_ksock_put(cs[i]);
     }
+    // Listeners closed while half their clients are still completing the handshake (NET-28): a client's last ACK can
+    // reach the listener while tcp_close is between passes over its queue, and that client must be reset like the
+    // queued ones, not left established with no one to end it.
+    for (round in 0..8) {
+        let addr3 = v4addr(LOOPBACK_N, truncate<u16>(6040 + round));
+        let ls3 = socketOf(SOCK_STREAM);
+        if (ls3.isNull() || ksock_bind(ls3, na(borrow addr3)) != 0 || ksock_listen(ls3, 1000) != 0) {
+            return failed(reason, "check failed: net-nonblock: a listener closed mid-handshake\0");
+        }
+        for (i in 0..MANY_QUEUED) {
+            let c = socketOf(SOCK_STREAM);
+            if (c.isNull()) {
+                return failed(reason, "check failed: net-nonblock: a client of a listener closed mid-handshake\0");
+            }
+            cs[i] = c;
+            ksock_set_nonblock(c, true);
+            let rc = ksock_connect(c, na(borrow addr3));
+            if (rc != 0 && rc != -EINPROGRESS) {
+                return failed(reason, "check failed: net-nonblock: a client of a listener closed mid-handshake\0");
+            }
+        }
+        if (!waitUntil(Pred.Ready(cs[MANY_QUEUED / 2], IO_WRITABLE), 5000)) {
+            return failed(reason, "check failed: net-nonblock: half the clients connect before the close\0");
+        }
+        nettest_ksock_put(ls3);
+        for (i in 0..MANY_QUEUED) {
+            if (!waitUntil(Pred.Ready(cs[i], IO_HANGUP), 5000)) {
+                return failed(reason, "check failed: net-nonblock: a client mid-handshake when its listener closes is reset\0");
+            }
+            nettest_ksock_put(cs[i]);
+        }
+    }
     return true;
 }
 
