@@ -3684,7 +3684,7 @@ int main(int argc, char **argv)
 
     /* --- rlimits (milestone 6): one value, reported as cur == max --- */
     struct lx_rlimit rl;
-    CHECKV(sc2(LX_getrlimit, LX_RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 64 && rl.rlim_max == 64, rl.rlim_cur);
+    CHECKV(sc2(LX_getrlimit, LX_RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 1024 && rl.rlim_max == 1024, rl.rlim_cur);
     CHECKV(sc4(LX_prlimit64, 0, LX_RLIMIT_AS, 0, &rl) == 0 && rl.rlim_cur == (2ull << 30), rl.rlim_cur);
     CHECKV(sc2(LX_getrlimit, LX_RLIMIT_STACK, &rl) == 0 && rl.rlim_cur == LX_RLIM_INFINITY, 0);   /* not bounded here */
     struct lx_rlimit few = { 8, 8 };
@@ -3701,7 +3701,7 @@ int main(int argc, char **argv)
     CHECKV(nopen >= 1 && emfile >= 1, nopen);   /* EMFILE at the eighth handle */
     for (int i = 0; i < nopen; i++)
         sc1(LX_close, opened[i]);
-    struct lx_rlimit many = { 64, 64 };
+    struct lx_rlimit many = { 1024, 1024 };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &many) == 0, 0);   /* root raises it back */
     struct lx_rlimit bad = { 10, 5 };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &bad) == -22, 0);
