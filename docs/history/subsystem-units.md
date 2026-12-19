@@ -4311,3 +4311,12 @@ See the [history index](README.md).
     `net-accept-order` checks it.
   - Backlog NET-26 and NET-30 closed.
   - Report: `docs/audit/2026-12-19-net26-accept-race-report.md`.
+- **NET-25: ssh and scp to the system's own sshd over loopback** (2026-12-20,
+  `net25-loopback-ssh`):
+  - `test-ports` step s runs the target's own `ssh` and `scp` (200000 bytes
+    both ways) to its own sshd, each in a 90 s timeout; both end on main, on
+    x86-64 and AArch64.
+  - Also found: every install failed at the ESP copy since #588 (ERANGE), fixed
+    by #601.
+  - Backlog NET-25 closed.
+  - Report: `docs/audit/2026-12-20-net25-loopback-ssh-report.md`.
