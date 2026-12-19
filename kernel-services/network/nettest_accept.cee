@@ -238,6 +238,7 @@ unsafe fn waitUntil(p: Pred, budgetMs: u32, hooks: extern "C" fn(u32, u32) -> u3
 // The racing client (the C's static struct race_client): its rounds, failures and server, written before its thread
 // is created; its stop flag (its release: finish the round and leave); its thread, which the release joins.
 const RACE_ROUNDS: u32 = 64;
+const RACE_WAIT_MS: u32 = 5000; // for each connection to be queued
 static mut RACE_FAILURES: u32 = 0;
 static mut RACE_SERVER: [u32; 5] = [0; 5];
 static RACE_STOP: AtomicU32 = AtomicU32.constant(0);
@@ -306,6 +307,20 @@ unsafe fn acceptRace(reason: *mut *CChar) -> bool {
     }
     var accepted: u32 = 0;
     for (i in 0..RACE_ROUNDS) {
+        // A deadline, not a blocking accept: a connection that never reaches the listener (a client that failed or was
+        // reset before it was queued) failed the test by hanging the boot (NET-26). Each one is queued well within it.
+        if (!waitUntil(Pred.Ready(ls, IO_READABLE), RACE_WAIT_MS, noHooks)) {
+            var buffer: [u8; 112] = [0; 112];
+            var line = TextWriter.create(mut buffer[..]);
+            line.text("selftest: net-accept-race: ");
+            line.decimal(accepted as u64);
+            line.text(" of ");
+            line.decimal(RACE_ROUNDS as u64);
+            line.text(" connections accepted, the client's failures ");
+            line.decimal(RACE_FAILURES as u64);
+            KernelLog.send(LogLevel.Info, line);
+            return failed(reason, "check failed: every connection reaches the listener within 5 s\0");
+        }
         var peer = none();
         let c = accept(ls, mut peer);
         if (c.isNull()) {
