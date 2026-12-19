@@ -4257,3 +4257,10 @@ See the [history index](README.md).
     to be 64; it expects 1024, and QEMU's `make test` passes again.
   - Backlog TEST-34 closed.
   - Report: `docs/audit/2026-12-19-test34-handles-report.md`.
+- **NET-28: a closing listener resets a handshake's last ACK** (2026-12-19,
+  `net28-close-race`):
+  - An ACK reaching a listener between `tcp_close`'s passes was dropped as
+    if its queue were full, leaving the client established; it is reset.
+  - `net-nonblock` closes listeners mid-handshake, eight rounds of 40.
+  - Backlog NET-28 closed; NET-29 filed (a full queue drops the same ACK).
+  - Report: `docs/audit/2026-12-19-net28-close-race-report.md`.
