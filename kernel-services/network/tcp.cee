@@ -2627,10 +2627,15 @@ unsafe fn listenInput(
         return 0 as *mut tcp_pcb; // a new connection the host firewall refused: no entry, no answer
     }
     let lq = Ptr.toBorrow(l as *tcp_pcb);
+    if (lq.backlog == 0) {
+        // The listener is closing (tcp_close sets 0; listen never does): refused now, as the closed port will.
+        buildRst(b, local, remote, g.flags, g.seq, g.ack, g.len);
+        return 0 as *mut tcp_pcb;
+    }
     if (lq.nr_queued >= lq.backlog) {
-        // The accept queue is full (or the listener closing): unanswered, as Linux leaves it. The client's SYN
-        // retransmit tries again, and gets in once an accept has made room; answered, its handshake would complete
-        // with nowhere on this side to go (NET-29).
+        // The accept queue is full: unanswered, as Linux leaves it. The client's SYN retransmit tries again, and gets
+        // in once an accept has made room; answered, its handshake would complete with nowhere on this side to go
+        // (NET-29).
         return 0 as *mut tcp_pcb;
     }
     // A SYN: remembered, or answered statelessly.
