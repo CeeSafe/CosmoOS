@@ -603,7 +603,7 @@ static void proc_selftest(void)
     CHECK(close(p[1]) == 0);
     CHECK(write(d, "z", 1) == 1);                       /* the copy keeps the end alive */
     CHECK(dup2(d, 40) == 40 && write(40, "y", 1) == 1);
-    CHECK(dup2(d, 64) < 0 && errno == EINVAL);
+    CHECK(dup2(d, 1024) < 0 && errno == EINVAL);        /* HANDLE_TABLE_MAX */
     CHECK(close(d) == 0 && close(40) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 2 && memcmp(buf, "zy", 2) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 0);           /* EOF: every write end is gone */

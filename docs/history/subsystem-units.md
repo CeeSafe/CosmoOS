@@ -4249,3 +4249,9 @@ See the [history index](README.md).
   - `hv-guest-dr` checks CR2 both ways.
   - Backlog TEST-34 filed: two tests expect the 64-handle table.
   - Report: `docs/audit/2026-12-17-vmx-cr2-report.md`.
+- **TEST-34: the self-tests probe the 1024-handle bound** (2026-12-19,
+  `test34-handles`):
+  - `objects` and init's suite still probed #584's old 64-handle bound;
+    they now probe `HANDLE_TABLE_MAX`, and main reaches `SELFTEST: PASS`.
+  - Backlog TEST-34 closed.
+  - Report: `docs/audit/2026-12-19-test34-handles-report.md`.

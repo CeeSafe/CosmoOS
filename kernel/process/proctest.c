@@ -101,7 +101,7 @@ bool selftest_objects(const char **reason)
 
     CHECK(handle_install_at(t, 3, &d.obj, HANDLE_RIGHT_ALL) == 3);
     CHECK(handle_install_at(t, 3, &d.obj, HANDLE_RIGHT_ALL) == -EBUSY);
-    CHECK(handle_install_at(t, 99, &d.obj, HANDLE_RIGHT_ALL) == -EBADF);
+    CHECK(handle_install_at(t, HANDLE_TABLE_MAX, &d.obj, HANDLE_RIGHT_ALL) == -EBADF);
     CHECK(handle_close(t, 3) == 0);
     CHECK(handle_close(t, 3) == -EBADF);
 
