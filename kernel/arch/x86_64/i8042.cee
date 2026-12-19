@@ -139,13 +139,72 @@ unsafe fn command(c: u8, arg: i32) -> bool {
     return true;
 }
 
-/// A byte for the auxiliary device, and whether it acknowledged it (0xfa).
+/// The next byte from the auxiliary port, or -1 when none comes in `waits` times WAIT polls. A keyboard's byte met on the
+/// way (a late acknowledgement, a key) is dropped: taken for the pointer's answer, it lost a laptop's touchpad.
+/// Safety: port I/O, before the interrupts are on.
+unsafe fn readAux(waits: u32) -> i32 {
+    for (i in 0..WAIT * waits) {
+        let _ = i;
+        let s = inb(STATUS);
+        if ((s & OUT_FULL) != 0) {
+            let b = inb(DATA);
+            if ((s & AUX_DATA) != 0) {
+                return b as i32;
+            }
+        }
+    }
+    return -1;
+}
+
+/// A byte for the auxiliary device, sent again when it asks (0xfe), and whether it acknowledged it (0xfa).
 /// Safety: port I/O, before the interrupts are on.
 unsafe fn auxCommand(b: u8) -> bool {
-    if (!command(0xd4, b as i32)) {
-        return false;
+    for (attempt in 0..3) {
+        let _ = attempt;
+        if (!command(0xd4, b as i32)) {
+            return false;
+        }
+        var again = false;
+        for (i in 0..16) {
+            let _ = i;
+            let answer = readAux(1);
+            if (answer == 0xfa) {
+                return true;
+            }
+            if (answer < 0) {
+                return false;
+            }
+            if (answer == 0xfe) {
+                again = true;
+                break;
+            }
+            // Anything else is older than the command (motion, a reset's 0xaa 0x00): read past it.
+        }
+        if (!again) {
+            return false;
+        }
     }
-    return readByte() == 0xfa;
+    return false;
+}
+
+/// Start the auxiliary device: defaults, then reporting. One that does not answer is reset and asked again, twice.
+/// Safety: port I/O, before the interrupts are on.
+unsafe fn auxStart() -> bool {
+    for (attempt in 0..3) {
+        if (attempt > 0 && auxCommand(0xff)) {
+            // The reset's self-test takes up to about a second; then 0xaa and the device's id, 0x00.
+            if (readAux(8) == 0xaa) {
+                let _ = readAux(1);
+            }
+        }
+        if (auxCommand(0xf6) && auxCommand(0xf4)) {
+            if (attempt > 0) {
+                KernelLog.write(LogLevel.Info, "i8042: the pointer answered only after a retry");
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Drop whatever the controller holds.
@@ -316,7 +375,7 @@ unsafe fn init() {
     // The auxiliary port: on, then defaults and reporting.
     var aux = false;
     if (command(0xa8, -1)) {
-        aux = auxCommand(0xf6) && auxCommand(0xf4);
+        aux = auxStart();
     }
     drain();
     var flags: u32 = 0;
@@ -340,8 +399,11 @@ unsafe fn init() {
     // laptop's keyboard and touchpad said nothing (Linux clears the same bits, I8042_CTR_KBDDIS and AUXDIS).
     config = config & ~CONFIG_KBD_OFF;
     config = if (aux) config & ~CONFIG_AUX_OFF else config | CONFIG_AUX_OFF;
-    let _ = command(0x60, config as i32);
     let _ = irq_enable(kbd);
+    let _ = command(0x60, config as i32);
+    // The interrupts are edges, and the controller raises the next only when its byte has been read: a byte that came
+    // before they were on (a late acknowledgement, a key held down) would silence both ports until the next boot.
+    drain();
     PRESENT = true;
     KernelLog.write(
         LogLevel.Info, if (aux) "i8042: PS/2 keyboard and pointer (IRQ 1, 12)" else "i8042: PS/2 keyboard (IRQ 1), no pointer",
