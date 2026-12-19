@@ -32,8 +32,11 @@ int printf(const char *fmt, ...);
 
 void blkctl_dev_init(void);
 
-/* The digest of the C (blkctl.c, 2026-11-07), which the CeeSafe port gives. */
-#define BLKCTL_DIGEST 0xa8eae3202115e31full
+/* The digest of the C (blkctl.c, 2026-11-07), which the CeeSafe port gave
+ * (0xa8eae3202115e31f), until a READ or WRITE grew to 64 KiB (691a1bf0,
+ * #582: 0x8a811f01a576c63c) and then to 256 KiB (c423d30b, #588). Recorded
+ * again with TEST-35 (2026-12-19). */
+#define BLKCTL_DIGEST 0x761f0305569976f2ull
 #define ROUNDS 20000u
 #define SEED 0xB1C7C0DE20261107ull
 #define NDEV 6u
