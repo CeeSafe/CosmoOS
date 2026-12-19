@@ -77,7 +77,7 @@
 
 static int g_ctl = -1;
 static uint8_t g_io[sizeof(struct cosmo_blkctl) + CHUNK];
-static uint8_t g_res[64 * 1024];
+static uint8_t g_res[COSMO_BLKCTL_IO_MAX];   /* a CHUNK's READ (and the list): 256 KiB since c423d30b */
 
 /* --- the channel ----------------------------------------------------------- */
 

@@ -13,7 +13,7 @@ unsigned g_nblkdevs;
 
 static int g_ctl = -1;
 static uint8_t g_io[sizeof(struct cosmo_blkctl) + COSMO_BLKCTL_IO_MAX];   /* a FORMAT's label, a WRITE's data */
-static uint8_t g_res[64 * 1024];
+static uint8_t g_res[COSMO_BLKCTL_IO_MAX];   /* a READ's data (and the list): IO_MAX since c423d30b */
 
 /* One command, its data after the struct; its result into g_res. The
  * result's length or -errno. /dev/blkctl is opened by the first command,
