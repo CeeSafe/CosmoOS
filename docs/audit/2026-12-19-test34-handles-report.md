@@ -44,3 +44,17 @@ than main.
 
 - AArch64 and QEMU (SVM) were not booted: both tests are
   architecture-independent and the change touches only their constants.
+
+## Follow-up: the Linux suite (`test34-lxtest`)
+
+QEMU's `make test`, which the Hyper-V run above does not cover, still
+failed after #592: `tests/linux/lxtest.c` expected `getrlimit
+(RLIMIT_NOFILE)` to report 64, and set the limit back to 64 after lowering
+it to 8. `LINUXTEST` failed, and `SHTEST` with it, since `rc.test` runs
+the Linux suite as one of its checks (`|| FAILS=1`). The test now expects
+1024 and restores 1024.
+
+| Run | Result |
+|---|---|
+| `make ARCH=x86_64 BUILD=debug QEMU_SMP=2 test` on main, `1005b10c` | `SELFTEST: PASS` (541); `LINUXTEST: FAIL` (`rlim_cur == 64`, got 1024); `SHTEST: FAIL 1` |
+| The same at `86a2089d` (this change) | `boot-test: PASS` |
