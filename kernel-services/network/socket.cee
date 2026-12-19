@@ -519,6 +519,13 @@ unsafe fn acceptCond(arg: *mut void) -> bool {
     return tcp_accept_ready(Ptr.toBorrowMut(s).tcp) || errorPending(s) || (shutOf(s) & 1) != 0;
 }
 
+/// Whether the listening socket `s` has a connection to accept (or an error, or is shut down), waiting up to `ns` on
+/// its wait queue: a self-test's accept with a deadline that does not poll (net-accept-race, NET-26).
+/// Safety: `s` is a live listening stream socket; the caller may sleep.
+@export("ksock_wait_acceptable")
+unsafe fn waitAcceptable(s: *mut socket, ns: u64) -> bool =>
+    wait_floor_until_timeout(waitOf(s), acceptCond, s as *mut void, ns);
+
 /// Safety: `arg` is a live stream socket.
 @callback
 unsafe fn connectCond(arg: *mut void) -> bool {
