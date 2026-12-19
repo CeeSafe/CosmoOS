@@ -2569,19 +2569,18 @@ unsafe fn listenInput(
             return 0 as *mut tcp_pcb;
         }
         let lb = Ptr.toBorrowMut(l);
-        if (lb.backlog == 0) {
-            // The listener is closing (tcp_close sets 0; listen never does) and between passes over its queue: the
-            // handshake is complete on the client's side, and a client with nothing to send never sends this ACK
-            // again. It is reset, as the queued ones were and as the closed listener's lookup will (NET-28).
+        if (lb.nr_queued >= lb.backlog) {
+            // No room: the queue filled after this client's SYN was answered, or the listener is closing (tcp_close
+            // sets a backlog of 0 and resets its queue 16 a pass, unlocking between passes). The handshake is complete
+            // on the client's side, and a client with nothing to send never sends this ACK again, nor does the SYN
+            // cache answer twice: it is reset, and its entry retired (NET-28, NET-29). A SYN that finds the queue
+            // full goes unanswered instead, below.
             if (!e.isNull()) {
                 let eb = Ptr.toBorrowMut(e);
                 eb.ts_ns = 0;
             }
             buildRst(b, local, remote, g.flags, g.seq, g.ack, g.len);
             return 0 as *mut tcp_pcb;
-        }
-        if (lb.nr_queued >= lb.backlog) {
-            return 0 as *mut tcp_pcb; // accept queue full: the client retransmits
         }
         let c = pcbNew(local.family);
         if (c.isNull()) {
@@ -2626,6 +2625,13 @@ unsafe fn listenInput(
     }
     if (b.quiet) {
         return 0 as *mut tcp_pcb; // a new connection the host firewall refused: no entry, no answer
+    }
+    let lq = Ptr.toBorrow(l as *tcp_pcb);
+    if (lq.nr_queued >= lq.backlog) {
+        // The accept queue is full (or the listener closing): unanswered, as Linux leaves it. The client's SYN
+        // retransmit tries again, and gets in once an accept has made room; answered, its handshake would complete
+        // with nowhere on this side to go (NET-29).
+        return 0 as *mut tcp_pcb;
     }
     // A SYN: remembered, or answered statelessly.
     let pathMssValue = if (g.viaLo) truncate<u16>(TCP_MSS_LO) else familyMss(local.family);
