@@ -4302,3 +4302,12 @@ See the [history index](README.md).
   - lxtest checks each with the limit at 8.
   - Backlog LX-4 closed.
   - Report: `docs/audit/2026-12-19-lx4-dup-rlimit-report.md`.
+- **NET-26 and NET-30: net-accept-race fails instead of hanging; a cached
+  handshake at a full queue is admitted** (2026-12-19, `net26-race-deadline`):
+  - `net-accept-race` waits at most 5 s for each connection, on the listener's
+    queue (`ksock_wait_acceptable`), and reports the counts on a miss.
+  - The deadline found NET-30: NET-29 reset a cached handshake whose ACK a
+    CPU's worker handled after the next client's SYN. It is admitted now;
+    `net-accept-order` checks it.
+  - Backlog NET-26 and NET-30 closed.
+  - Report: `docs/audit/2026-12-19-net26-accept-race-report.md`.
