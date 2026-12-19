@@ -212,8 +212,7 @@ static void port_start(struct ahci_port *p)
     pwr(p, PX_CMD, prd(p, PX_CMD) | PXCMD_ST);
 }
 
-/* COMRESET (§10.4.2): the link is re-established and the device answers
- * with its signature; true when a device is present afterwards. */
+/* COMRESET (§10.4.2): the link is re-established and the device answers with its signature; true if one is present. */
 static bool port_comreset(struct ahci_port *p)
 {
 #if CONFIG_FAULTINJECT
@@ -615,12 +614,15 @@ static bool disk_detach(struct ahci_port *p, int status)
     return stopped;
 }
 
-/* What is on the port now: a signature, or 0 for nothing usable. */
+/* What is on the port now: a signature, or 0 for nothing usable. A disk still spinning up has sent no signature
+ * (all ones) and is busy: it is waited for, as ATA allows, up to 31 s (an HGST laptop disk needs a few). */
 static uint32_t port_signature(struct ahci_port *p)
 {
     uint32_t ssts = prd(p, PX_SSTS);
     if (PXSSTS_DET(ssts) != DET_PRESENT || PXSSTS_IPM(ssts) != IPM_ACTIVE)
         return 0;
+    if (prd(p, PX_SIG) == 0xffffffffu)
+        (void)wait_bits(p->regs + PX_TFD, ATA_STS_BSY | ATA_STS_DRQ, 0, 31 * AHCI_RESET_MS);
     return prd(p, PX_SIG);
 }
 
