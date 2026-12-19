@@ -35,6 +35,7 @@ extern "C" {
     const VFS_PATH_MAX: usize = 1024;
     const VNODE_DIR: u32 = 2;
     const HANDLE_TABLE_MAX: i32 = 1024;
+    const COSMO_RLIMIT_NOFILE: u32 = 2;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const HANDLE_RIGHT_OWNER: u32 = 28;
@@ -80,6 +81,7 @@ extern "C" {
     fn handle_install_at_flags(t: *mut handle_table, h: i32, obj: *mut kobject, rights: u32, flags: u32) -> i32;
     fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
     fn handle_close(t: *mut handle_table, h: i32) -> i32;
+    fn process_getrlimit(resource: u32, value: *mut u64) -> i32;
     fn kobject_set_nonblock(obj: *mut kobject, on: i32) -> i32;
     fn pipe_create(readEnd: *mut *mut kobject, writeEnd: *mut *mut kobject) -> i32;
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
@@ -349,9 +351,21 @@ unsafe fn dup(a: *mut syscall_args) -> i64 {
     return rc as i64;
 }
 
+/// The process's RLIMIT_NOFILE as a bound on handle numbers, as Linux reads it for dup2, dup3 and F_DUPFD: at most
+/// HANDLE_TABLE_MAX, which every handle is below.
+/// Safety: in a process's thread.
+unsafe fn nofileBound() -> i32 {
+    var v: u64 = 0;
+    if (process_getrlimit(COSMO_RLIMIT_NOFILE, borrow mut v as *mut u64) != 0 || v >= truncate<u64>(HANDLE_TABLE_MAX)) {
+        return HANDLE_TABLE_MAX;
+    }
+    return truncate<i32>(v);
+}
+
+/// A target at or above RLIMIT_NOFILE is EBADF, as Linux's (LX-4), not only one past the table.
 /// Safety: in a process's thread.
 unsafe fn dupTo(h: i32, target: i32, flags: u32) -> i64 {
-    if (target < 0 || target >= HANDLE_TABLE_MAX) {
+    if (target < 0 || target >= nofileBound()) {
         return -EBADF as i64;
     }
     let t = handles();
@@ -464,10 +478,17 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
             rc += LX_O_NONBLOCK as i64; // a bit the access mode never holds
         }
     } else if (cmd == LX_F_DUPFD || cmd == LX_F_DUPFD_CLOEXEC) {
+        // Linux's: a lowest slot at or above RLIMIT_NOFILE (or negative, which is above it as unsigned) is EINVAL, and
+        // no free slot below the limit EMFILE (LX-4).
         let min = arg32(a, 2);
+        let bound = nofileBound();
+        if (min < 0 || min >= bound) {
+            kobject_put(obj);
+            return -EINVAL as i64;
+        }
         rc = -EMFILE as i64;
-        var i = if (min < 0) 0 else min;
-        while (i < HANDLE_TABLE_MAX) {
+        var i = min;
+        while (i < bound) {
             let r = handle_install_at_flags(
                 t,
                 i,
