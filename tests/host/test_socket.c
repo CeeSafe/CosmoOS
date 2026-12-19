@@ -44,8 +44,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The digest of the C (socket.c, 2026-11-03), which the CeeSafe port gives. */
-#define SOCKET_DIGEST 0xc27cb34a9bd69c1dull
+/* The digest of the C (socket.c, 2026-11-03), which the CeeSafe port gave
+ * (0xc27cb34a9bd69c1d), until 46890969 (2026-12-15): shutdown and
+ * getpeername settle a finished non-blocking connect first, so a shutdown
+ * after one sends the FIN. Recorded again with TEST-35 (2026-12-19). */
+#define SOCKET_DIGEST 0x76a3fcfb0029219bull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B001Bull
 #define NSOCK 8u
