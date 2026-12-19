@@ -4281,3 +4281,10 @@ See the [history index](README.md).
     recorded again.
   - Backlog NET-29 closed; TEST-35 filed (`test_socket` does not link).
   - Report: `docs/audit/2026-12-19-net29-full-queue-report.md`.
+- **TEST-35: the host tests run to the end again** (2026-12-19,
+  `test35-socket-stubs`):
+  - `test_socket` stubs `tcp_setopt` and `tcp_getopt`, and links again.
+  - Two digests gone stale while nothing ran recorded again, with the
+    commits that moved them: socket (`46890969`), blkctl (#582, #588).
+  - Backlog TEST-35 closed.
+  - Report: `docs/audit/2026-12-19-test35-host-tests-report.md`.

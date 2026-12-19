@@ -44,8 +44,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The digest of the C (socket.c, 2026-11-03), which the CeeSafe port gives. */
-#define SOCKET_DIGEST 0xc27cb34a9bd69c1dull
+/* The digest of the C (socket.c, 2026-11-03), which the CeeSafe port gave
+ * (0xc27cb34a9bd69c1d), until 46890969 (2026-12-15): shutdown and
+ * getpeername settle a finished non-blocking connect first, so a shutdown
+ * after one sends the FIN. Recorded again with TEST-35 (2026-12-19). */
+#define SOCKET_DIGEST 0x76a3fcfb0029219bull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B001Bull
 #define NSOCK 8u
@@ -356,6 +359,20 @@ unsigned tcp_ready(struct tcp_pcb *pcb)
     if (pcb->error)
         r |= COSMO_IO_ERROR;
     return r;
+}
+
+/* ksock_setopt's and ksock_getopt's TCP half (since sockopts): no history
+ * here sets an option, so the stub models none and refuses every one. */
+int tcp_setopt(struct tcp_pcb *pcb, int level, int opt, int64_t value)
+{
+    (void)pcb, (void)level, (void)opt, (void)value;
+    return -ENOPROTOOPT;
+}
+
+int64_t tcp_getopt(struct tcp_pcb *pcb, int level, int opt)
+{
+    (void)pcb, (void)level, (void)opt;
+    return -ENOPROTOOPT;
 }
 
 int udp_pcb_init(struct udp_pcb *pcb, uint16_t family)
