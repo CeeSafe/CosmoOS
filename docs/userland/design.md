@@ -833,7 +833,8 @@ follow, with the ESP and root at their entry numbers. `--free` takes
 
 The installed copy boots when the firmware starts its loader: on a disk
 whose other ESP holds the firmware's default loader (Windows'), that
-needs a boot entry, which nothing writes yet (backlog BOOT-12). A disk
+needs a boot entry, which the loader writes the next time it starts from
+the live stick or the copy (`docs/boot/design.md`, "The boot entry"). A disk
 with no free stretch gets one from `cosmo-shrink` (below), which
 `--free`'s refusal names.
 

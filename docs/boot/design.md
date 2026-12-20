@@ -173,10 +173,57 @@ the EFI System Partition from LBA 2048 for exactly the 64 MiB of the FAT
 image, backup table on the last sectors. Firmware boots it as it booted
 the "superfloppy" before; the GUIDs are derived from the FAT image's
 contents so the disk is a function of its inputs. The loader reports
-the partition it was read from (`boot_partuuid`), which is how the
-installer finds the ESP to copy (roadmap M2), and the kernel registers
-it as a block device like any other partition (`ahci0p0p1` on q35,
-`vdb1` on virt; `docs/kernel/device/design.md`, "Partitions").
+the partition it was read from (`boot_partuuid`, from the hard-drive node
+of its device's path: `boot_partition_guid`, `boot/uefi/boot_entry.cee`),
+which is how the installer finds the ESP to copy (roadmap M2), and the
+kernel registers it as a block device like any other partition
+(`ahci0p0p1` on q35, `vdb1` on virt; `docs/kernel/device/design.md`,
+"Partitions").
+
+## The boot entry (`boot/uefi/boot_entry.cee`)
+
+Backlog BOOT-12 (the owner's plan, 2026-12-20). A copy installed beside
+Windows (`cosmo-install --free`) has an ESP of its own on a disk whose
+first ESP holds Windows' boot manager, which the firmware starts by
+default; the copy starts only from the firmware's boot menu until a UEFI
+boot entry names it. The kernel never calls the firmware's runtime
+services, so the loader writes the entry, in boot services, just after it
+has read its files and reported its partition:
+
+1. Its own file on its volume: the file-path nodes of its loaded image's
+   path (`\EFI\BOOT\BOOTX64.EFI`, `BOOTAA64.EFI`). It is the file every
+   CosmoOS ESP holds, since the installer copies the boot ESP's bytes.
+2. `BootCurrent`, logged as `boot entry: started from BootXXXX`.
+3. Every handle with a file system (`LocateHandleBuffer`). One whose
+   device path has a GPT hard-drive node and passes through no USB or SD
+   node, and whose volume holds that file and `\cosmo\kernel.elf`, is a
+   CosmoOS copy on a fixed disk: the live stick never is.
+4. For each copy, `BootOrder`'s entries are read, then every `Boot####`
+   from 0000 up to the first free number. One whose device path names the
+   copy's partition (that hard-drive node's GUID, whatever nodes come
+   before it) and that file, in any case, is its entry, whatever its
+   description or attributes: `boot entry: CosmoOS on partition GUID is
+   BootXXXX` (`, which started this boot` when it is BootCurrent). It is
+   left where `BootOrder` has it: the owner may have put Windows first.
+5. A copy with none gets the first free number: an active load option
+   described `CosmoOS`, its device path the firmware's own hard-drive
+   node for the partition, one file-path node and the end node, stored
+   non-volatile; then `BootOrder` with it first and nowhere else. `boot
+   entry: BootXXXX added: CosmoOS on partition GUID, first in BootOrder`.
+   When `BootOrder` cannot be written the entry is deleted again.
+
+So the live stick, started once more after an install, gives the
+installed copy its entry, and an installed copy started once from the
+firmware's menu gives itself one. Every failure is one `boot entry:`
+line, and the boot goes on. A live system or whole-disk install on a
+fixed disk gets an entry too, which is harmless: the firmware's own
+entries for the disk start the same file. The bytes (device paths, load
+options, `BootOrder`) are `load_option.cee`'s, which calls no firmware
+and has a host test (`test_load_option`); `boot_entry.cee` fetches and
+stores them through `efi.h`'s tables (`EFI_RUNTIME_SERVICES_HEAD` now
+reaches `SetVariable`). Under QEMU a firmware variable store is a second
+flash device (`QEMU_VARS`); without one, OVMF keeps the variables in
+`\NvVars` on the ESP, and AAVMF for the boot only.
 
 ## The installer ISO
 
@@ -375,6 +422,9 @@ address and no calling convention across the boundary.
    for the kernel's tar parser (`bootarchive_init`), whose entries are
    in turn opaque bytes for the ELF validators (`elf_validate` for
    `init`, `modelf_validate` for modules).
+3b. `boot_partition_guid()` and `boot_entry_register()` ("The boot
+   entry", above): the boot partition, then a boot entry for each
+   CosmoOS copy that has none. Neither failure is fatal.
 4. `elf_load()` (below). Produces `struct elf_image`.
 5. Allocations that must precede ExitBootServices, in order: a snapshot
    of the memory map, bootinfo (`BOOTINFO_PAGES` = 6 pages, type

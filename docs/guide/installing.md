@@ -245,8 +245,14 @@ hibernated, used with Fast Startup, or left needing a check, and one
 encrypted with BitLocker. At its next start Windows checks the volume
 once. Nothing on the disk may be in use while either command writes (a
 virtual machine running from it included).
-The firmware starts the new copy from its ESP: on a disk whose other ESP
-holds Windows' boot manager, choose CosmoOS in the firmware's boot menu.
+The firmware starts Windows by default until a boot entry names the new
+copy, and the CosmoOS loader writes that entry: start the live stick once
+more after installing (or CosmoOS from the firmware's boot menu once), and
+its loader adds `CosmoOS` first in the boot order (`boot entry: Boot0003
+added: CosmoOS on partition ...` on the console). From then on the disk
+starts CosmoOS; Windows is in the firmware's boot menu, or first again
+when you move it there in the firmware's setup -- the loader leaves an
+entry it finds where it is. The stick itself is never given one.
 
 ## The disk layout
 

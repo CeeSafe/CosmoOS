@@ -4366,3 +4366,16 @@ See the [history index](README.md).
     same code shrank.
   - Backlog USR-15 closed.
   - Report: `docs/audit/2026-12-20-ntfs-shrink-report.md`.
+- **BOOT-12: the loader's boot entry** (2026-12-20, `boot-entry`):
+  - The UEFI loader, in boot services, gives each CosmoOS ESP on a fixed
+    disk that no `Boot####` names an entry, `CosmoOS`, first in
+    `BootOrder`. So the live stick registers the copy it installed beside
+    Windows, and an installed copy started once from the firmware's menu
+    registers itself. CeeSafe: `boot/uefi/boot_entry.cee` (the firmware
+    calls, and the boot partition's GUID, moved from `main.c`) and
+    `load_option.cee` (the bytes).
+  - `test_load_option`; test-install's `alongside` stage with a firmware
+    variable store (`QEMU_VARS`): the stick's loader adds the entry, and
+    the disk alone starts from it.
+  - Backlog BOOT-12 closed.
+  - Report: `docs/audit/2026-12-20-boot-entry-report.md`.
