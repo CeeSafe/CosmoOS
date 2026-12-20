@@ -1,0 +1,1124 @@
+// ntfs_shrink.cee - cosmo-shrink's NTFS, in CeeSafe as new user code is (docs/build/ceesafe.md, "User programs";
+// docs/userland/design.md, "Shrinking an NTFS partition"): what an NTFS volume can give up, and the writes that make
+// it smaller in place, so cosmo-install --free has a stretch to install into beside Windows.
+//
+// No data moves. A volume shrinks only past its last cluster in use, as $Bitmap records it: every cluster from the
+// new end on is free. Then the volume's own record of its size changes and nothing else: the boot sector's sector
+// count (and its backup, at the volume's new last sector), $Bitmap's length (the padding bits past the new end set,
+// as Windows and ntfsresize leave them, and the clusters it no longer needs freed), $BadClus's $Bad stream (one hole
+// the new length), and $Volume's dirty flag, so Windows runs chkdsk at its next start, which also brings the root
+// directory's cached sizes of $Bitmap and $BadClus up to date. ntfsresize's shrink without relocation does the same.
+//
+// It refuses what it cannot shrink safely: a BitLocker volume (its sectors are ciphertext), one marked dirty, one whose
+// journal ($LogFile) is not clean -- Windows hibernated, or shut down with Fast Startup, or crashed: a replay of that
+// journal at Windows' next start would write over what changed here -- one with a hiberfil.sys that says
+// hibernated, recorded bad clusters, a $Bitmap or $BadClus spread over more than one record, and anything it does
+// not read. Every write is planned (and every sector it changes read) before the first one; the dirty flag is
+// written first and the boot sector's count last.
+//
+// Linked into cosmo-shrink and into tests/host/test_ntfs_shrink.c, which declare the exports themselves. The volume's
+// sectors are read and written through the caller's callbacks: this file makes no system call.
+
+@header("string.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+}
+
+const HOLE: u64 = 0xFFFFFFFFFFFFFFFF;
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF;
+const RUNS_MAX: usize = 1024;
+const IO_BYTES: usize = 65536;
+const PATCHES_MAX: usize = 256;
+/// The new end, as partitions here are laid out: on 1 MiB.
+const ALIGN_BYTES: u64 = 1048576;
+/// The most index blocks of the root directory read looking for hiberfil.sys.
+const BLOCKS_MAX: u64 = 16384;
+/// Attribute types.
+const AT_ATTRIBUTE_LIST: u32 = 0x20;
+const AT_VOLUME_INFORMATION: u32 = 0x70;
+const AT_DATA: u32 = 0x80;
+const AT_INDEX_ROOT: u32 = 0x90;
+const AT_INDEX_ALLOCATION: u32 = 0xA0;
+
+/// A run of an attribute's data: `len` clusters from virtual cluster `vcn` at logical cluster `lcn` (HOLE: sparse).
+struct Run {
+    vcn: u64;
+    lcn: u64;
+    len: u64;
+}
+
+/// One sector of the planned writes: its number in the volume, and where its bytes are in `pbuf`.
+struct Patch {
+    lba: u64;
+    at: usize;
+}
+
+struct Ntfs {
+    ss: u64;
+    sectors: u64;
+    spc: u64;
+    cs: u64;
+    nos: u64;
+    nrc: u64;
+    recSize: usize;
+    ibSize: usize;
+    mft: [Run; 1024];
+    nMft: usize;
+    mirr: [Run; 1024];
+    nMirr: usize;
+    bmp: [Run; 1024];
+    nBmp: usize;
+    tmp: [Run; 1024];
+    nTmp: usize;
+    boot: [u8; 4096];
+    rec: [u8; 4096];
+    vol: [u8; 4096];
+    bmr: [u8; 4096];
+    bad: [u8; 4096];
+    blk: [u8; 4096];
+    io: [u8; 65536];
+    chunk: [u8; 65536];
+    pbuf: [u8; 1048576];
+    patches: [Patch; 256];
+    np: usize;
+    used: u64;
+    last: u64;
+    logLcn: u64;
+    ready: bool;
+    why: [u8; 256];
+}
+
+static mut NTFS: Ntfs = Ntfs {
+    ss: 512,
+    sectors: 0,
+    spc: 1,
+    cs: 512,
+    nos: 0,
+    nrc: 0,
+    recSize: 1024,
+    ibSize: 4096,
+    mft: [Run { vcn: 0, lcn: 0, len: 0 }; 1024],
+    nMft: 0,
+    mirr: [Run { vcn: 0, lcn: 0, len: 0 }; 1024],
+    nMirr: 0,
+    bmp: [Run { vcn: 0, lcn: 0, len: 0 }; 1024],
+    nBmp: 0,
+    tmp: [Run { vcn: 0, lcn: 0, len: 0 }; 1024],
+    nTmp: 0,
+    boot: [0; 4096],
+    rec: [0; 4096],
+    vol: [0; 4096],
+    bmr: [0; 4096],
+    bad: [0; 4096],
+    blk: [0; 4096],
+    io: [0; 65536],
+    chunk: [0; 65536],
+    pbuf: [0; 1048576],
+    patches: [Patch { lba: 0, at: 0 }; 256],
+    np: 0,
+    used: 0,
+    last: 0,
+    logLcn: 0,
+    ready: false,
+    why: [0; 256],
+};
+
+/// The reader the plan was given, and its context; until a plan, a reader that fails.
+/// Safety: none needed: it reads nothing.
+@callback
+unsafe fn noRead(ctx: *mut void, lba: u64, count: u32, buf: *mut void) -> i32 => -1;
+static mut READ: extern "C" fn(*mut void, u64, u32, *mut void) -> i32 = noRead;
+static mut CTX: *mut void = 0 as *mut void;
+
+/// Safety: the program is one thread; nothing else holds the state.
+unsafe fn nt() -> borrow mut(static) Ntfs => Ptr.toBorrowMut(borrow mut NTFS as *mut Ntfs);
+
+// ---- Bytes ----
+
+fn le16(b: Slice<u8>, at: usize) -> u32 => (b[at] as u32) | ((b[at + 1] as u32) << 8);
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+fn le64(b: Slice<u8>, at: usize) -> u64 => (le32(b, at) as u64) | ((le32(b, at + 4) as u64) << 32);
+
+fn put16(b: SliceMut<u8>, at: usize, v: u32) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+}
+
+fn put64(b: SliceMut<u8>, at: usize, v: u64) {
+    for (i in 0..8) {
+        b[at + i] = truncate<u8>(v >> truncate<u32>(8 * i));
+    }
+}
+
+fn alignUp(v: u64, a: u64) -> u64 => (v + a - 1) / a * a;
+
+/// How many bytes `v` takes as a signed little-endian number, as a mapping pair stores its length and offset.
+fn signedBytes(v: u64) -> usize {
+    var n: usize = 1;
+    while (n < 8) {
+        let hi = v >> truncate<u32>(8 * n - 1);
+        if (hi == 0 || hi == U64_MAX >> truncate<u32>(8 * n - 1)) {
+            return n;
+        }
+        n += 1;
+    }
+    return 8;
+}
+
+// ---- Refusals ----
+
+/// Safety: as nt.
+unsafe fn refuse(text: borrow TextWriter) -> i32 {
+    let s = nt();
+    let w = text.written();
+    let n = if (w.length < 255) w.length else 255;
+    s.why[..n].copyFrom(w[..n]);
+    s.why[n] = 0;
+    return 3;
+}
+
+/// ntfs_shrink_why: why the last plan refused, terminated text that follows the volume's name ("is ...").
+/// Safety: as nt.
+@export("ntfs_shrink_why")
+unsafe fn shrinkWhy() -> *CChar => borrow nt().why as *[u8; 256] as *CChar;
+
+// ---- Reading ----
+
+/// `into.length` bytes of the volume from byte `off`, in reads of at most IO_BYTES.
+/// Safety: as nt; `into` is not the state's `io`.
+unsafe fn readAt(off: u64, into: SliceMut<u8>) -> bool {
+    let s = nt();
+    let ss = truncate<usize>(s.ss);
+    var done: usize = 0;
+    while (done < into.length) {
+        let pos = off + done as u64;
+        let lba = pos / s.ss;
+        let skip = truncate<usize>(pos % s.ss);
+        let want = into.length - done;
+        var count = (skip + want + ss - 1) / ss;
+        if (count > IO_BYTES / ss) {
+            count = IO_BYTES / ss;
+        }
+        if (lba + count as u64 > s.sectors) {
+            return false;
+        }
+        let rd = READ;
+        if (rd(CTX, lba, truncate<u32>(count as u64), borrow mut s.io as *mut [u8; 65536] as *mut void) != 0) {
+            return false;
+        }
+        var take = count * ss - skip;
+        if (take > want) {
+            take = want;
+        }
+        into[done..done + take].copyFrom(s.io[skip..skip + take]);
+        done += take;
+    }
+    return true;
+}
+
+/// The run holding virtual cluster `vcn`, by index.
+fn runOf(runs: Slice<Run>, vcn: u64) -> usize? {
+    for (i in 0..runs.length) {
+        if (vcn >= runs[i].vcn && vcn < runs[i].vcn + runs[i].len) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Where byte `off` of an attribute's data is in the volume, or null in a hole or past its runs.
+/// Safety: as nt.
+unsafe fn diskOffset(runs: Slice<Run>, off: u64) -> u64? {
+    let cs = nt().cs;
+    let vcn = off / cs;
+    match (runOf(runs, vcn)) {
+        Some(r) => {
+            if (runs[r].lcn == HOLE) {
+                return null;
+            }
+            return (runs[r].lcn + vcn - runs[r].vcn) * cs + off % cs;
+        }
+        null => { return null; }
+    }
+}
+
+/// `into.length` bytes of an attribute's data from byte `off`, through its runs; a hole reads as zeros.
+/// Safety: as readAt.
+unsafe fn readRuns(runs: Slice<Run>, off: u64, into: SliceMut<u8>) -> bool {
+    let cs = nt().cs;
+    var done: usize = 0;
+    while (done < into.length) {
+        let pos = off + done as u64;
+        let vcn = pos / cs;
+        match (runOf(runs, vcn)) {
+            Some(r) => {
+                let left = (runs[r].vcn + runs[r].len - vcn) * cs - pos % cs;
+                var take = into.length - done;
+                if (take as u64 > left) {
+                    take = truncate<usize>(left);
+                }
+                if (runs[r].lcn == HOLE) {
+                    into[done..done + take].fill(0);
+                } else if (!readAt((runs[r].lcn + vcn - runs[r].vcn) * cs + pos % cs, mut into[done..done + take])) {
+                    return false;
+                }
+                done += take;
+            }
+            null => { return false; }
+        }
+    }
+    return true;
+}
+
+/// A multi-sector record (`len` bytes) as read: its update sequence checked and undone. False when torn or not one.
+fn fixup(rec: borrow mut [u8; 4096], len: usize) -> bool {
+    let ofs = le16(rec[..], 4) as usize;
+    let cnt = le16(rec[..], 6) as usize;
+    if (cnt < 2 || (cnt - 1) * 512 != len || ofs < 8 || ofs + 2 * cnt > 512) {
+        return false;
+    }
+    let u0 = rec[ofs];
+    let u1 = rec[ofs + 1];
+    for (i in 1..cnt) {
+        let p = i * 512 - 2;
+        if (rec[p] != u0 || rec[p + 1] != u1) {
+            return false;
+        }
+        rec[p] = rec[ofs + 2 * i];
+        rec[p + 1] = rec[ofs + 2 * i + 1];
+    }
+    return true;
+}
+
+/// A record as written: the next update sequence number at the end of each 512 bytes, the bytes it covers saved.
+fn protect(rec: borrow mut [u8; 4096]) {
+    let ofs = le16(rec[..], 4) as usize;
+    let cnt = le16(rec[..], 6) as usize;
+    var usn = le16(rec[..], ofs) + 1;
+    if (usn >= 0xFFFF) {
+        usn = 1;
+    }
+    put16(mut rec[..], ofs, usn);
+    for (i in 1..cnt) {
+        let p = i * 512 - 2;
+        rec[ofs + 2 * i] = rec[p];
+        rec[ofs + 2 * i + 1] = rec[p + 1];
+        rec[p] = truncate<u8>(usn);
+        rec[p + 1] = truncate<u8>(usn >> 8);
+    }
+}
+
+/// MFT record `r` into `into`, fixed up. False when it cannot be read, is not mapped, or is not a record.
+/// Safety: as readAt.
+unsafe fn readRecord(r: u64, into: borrow mut [u8; 4096]) -> bool {
+    let s = nt();
+    let rs = s.recSize;
+    if (!readRuns(s.mft[..s.nMft], r * rs as u64, mut into[..rs])) {
+        return false;
+    }
+    return into[0..4] == "FILE".bytes() && fixup(into, rs);
+}
+
+/// Where MFT record `r` is in the volume, through `runs` ($MFT's or $MFTMirr's), when it is in one run.
+/// Safety: as nt.
+unsafe fn recordOffset(runs: Slice<Run>, r: u64) -> u64? {
+    let s = nt();
+    let size = s.recSize as u64;
+    let off = r * size;
+    match (diskOffset(runs, off)) {
+        Some(o) => {
+            match (diskOffset(runs, off + size - 1)) {
+                Some(e) => {
+                    if (e == o + size - 1) {
+                        return o;
+                    }
+                    return null;
+                }
+                null => { return null; }
+            }
+        }
+        null => { return null; }
+    }
+}
+
+/// The offset of attribute `kind` named `name` (ASCII; empty for none) in a record of `len` bytes, or null.
+fn findAttr(rec: borrow [u8; 4096], len: usize, kind: u32, name: Slice<u8>) -> usize? {
+    var off = le16(rec[..], 20) as usize;
+    let inUse = le32(rec[..], 24) as usize;
+    let end = if (inUse < len) inUse else len;
+    while (off + 16 <= end) {
+        let t = le32(rec[..], off);
+        if (t == 0xFFFFFFFF) {
+            return null;
+        }
+        let alen = le32(rec[..], off + 4) as usize;
+        if (alen < 24 || off + alen > end) {
+            return null;
+        }
+        if (t == kind) {
+            let nl = rec[off + 9] as usize;
+            let no = le16(rec[..], off + 10) as usize;
+            if (nl == name.length && no + 2 * nl <= alen) {
+                var same = true;
+                for (i in 0..nl) {
+                    if (rec[off + no + 2 * i] != name[i] || rec[off + no + 2 * i + 1] != 0) {
+                        same = false;
+                    }
+                }
+                if (same) {
+                    return off;
+                }
+            }
+        }
+        off += alen;
+    }
+    return null;
+}
+
+/// Whether a record of `len` bytes has attribute `kind` (any name).
+fn hasAttr(rec: borrow [u8; 4096], len: usize, kind: u32) -> bool {
+    var off = le16(rec[..], 20) as usize;
+    let inUse = le32(rec[..], 24) as usize;
+    let end = if (inUse < len) inUse else len;
+    while (off + 16 <= end) {
+        let t = le32(rec[..], off);
+        if (t == 0xFFFFFFFF) {
+            return false;
+        }
+        if (t == kind) {
+            return true;
+        }
+        let alen = le32(rec[..], off + 4) as usize;
+        if (alen < 24 || off + alen > end) {
+            return true; // unreadable: as good as there, for a refusal
+        }
+        off += alen;
+    }
+    return false;
+}
+
+/// A non-resident attribute's runs (at `at` in `rec`) into `runs`: how many, or null when resident or malformed.
+fn decodeRuns(rec: borrow [u8; 4096], at: usize, runs: borrow mut [Run; 1024]) -> usize? {
+    if (rec[at + 8] == 0) {
+        return null;
+    }
+    let end = at + le32(rec[..], at + 4) as usize;
+    var pos = at + le16(rec[..], at + 32) as usize;
+    var vcn = le64(rec[..], at + 16);
+    var lcn: u64 = 0;
+    var n: usize = 0;
+    while (pos < end && rec[pos] != 0) {
+        let h = rec[pos];
+        let lb = (h & 15) as usize;
+        let ob = (h >> 4) as usize;
+        if (lb == 0 || lb > 8 || ob > 8 || pos + 1 + lb + ob > end || n >= RUNS_MAX) {
+            return null;
+        }
+        var length: u64 = 0;
+        for (i in 0..lb) {
+            length = length | ((rec[pos + 1 + i] as u64) << truncate<u32>(8 * i));
+        }
+        var at2 = HOLE;
+        if (ob != 0) {
+            var delta: u64 = 0;
+            for (i in 0..ob) {
+                delta = delta | ((rec[pos + 1 + lb + i] as u64) << truncate<u32>(8 * i));
+            }
+            if (ob < 8 && (rec[pos + lb + ob] & 0x80) != 0) {
+                delta = delta | (U64_MAX << truncate<u32>(8 * ob));
+            }
+            lcn = lcn.wrappingAdd(delta);
+            at2 = lcn;
+        }
+        if (length == 0) {
+            return null;
+        }
+        runs[n] = Run { vcn: vcn, lcn: at2, len: length };
+        n += 1;
+        vcn += length;
+        pos += 1 + lb + ob;
+    }
+    return n;
+}
+
+/// `runs` as mapping pairs, into the attribute at `at` in `rec`, its bytes past them zeroed. False if they do not
+/// fit in the attribute as it is.
+fn encodeRuns(rec: borrow mut [u8; 4096], at: usize, runs: Slice<Run>) -> bool {
+    let end = at + le32(rec[..], at + 4) as usize;
+    var pos = at + le16(rec[..], at + 32) as usize;
+    var prev: u64 = 0;
+    for (k in 0..runs.length) {
+        let len = runs[k].len;
+        let lb = signedBytes(len);
+        var ob: usize = 0;
+        var delta: u64 = 0;
+        if (runs[k].lcn != HOLE) {
+            delta = runs[k].lcn.wrappingSub(prev);
+            ob = signedBytes(delta);
+            prev = runs[k].lcn;
+        }
+        if (pos + 1 + lb + ob >= end) {
+            return false;
+        }
+        rec[pos] = truncate<u8>(((ob as u64) << 4) | lb as u64);
+        for (i in 0..lb) {
+            rec[pos + 1 + i] = truncate<u8>(len >> truncate<u32>(8 * i));
+        }
+        for (i in 0..ob) {
+            rec[pos + 1 + lb + i] = truncate<u8>(delta >> truncate<u32>(8 * i));
+        }
+        pos += 1 + lb + ob;
+    }
+    while (pos < end) {
+        rec[pos] = 0;
+        pos += 1;
+    }
+    return true;
+}
+
+// ---- The journal and hibernation ----
+
+/// Whether $LogFile says the volume was left clean: 0 clean (or never used: all 0xFF, as mkntfs leaves it), 1 not
+/// clean (a client still in its restart area and no clean flag, or chkdsk's mark), 2 not one this file reads.
+/// Safety: as readAt.
+unsafe fn logClean() -> i32 {
+    let s = nt();
+    if (!readRecord(2, mut s.rec)) {
+        return 2;
+    }
+    match (findAttr(borrow s.rec, s.recSize, AT_DATA, "".bytes())) {
+        Some(a) => {
+            if (s.rec[a + 8] == 0 || le64(s.rec[..], a + 48) < 8192) {
+                return 2;
+            }
+            match (decodeRuns(borrow s.rec, a, mut s.tmp)) {
+                Some(n) => { s.nTmp = n; }
+                null => { return 2; }
+            }
+            s.logLcn = s.tmp[0].lcn;
+            if (!readRuns(s.tmp[..s.nTmp], 0, mut s.chunk[..8192])) {
+                return 2;
+            }
+        }
+        null => { return 2; }
+    }
+    var empty = true;
+    for (i in 0..8192) {
+        if (s.chunk[i] != 0xFF) {
+            empty = false;
+        }
+    }
+    if (empty) {
+        return 0;
+    }
+    var found = false;
+    var bestLsn: u64 = 0;
+    var bestClean = false;
+    var at: usize = 0;
+    while (at < 8192) {
+        s.blk.copyFrom(s.chunk[at..at + 4096]);
+        if (s.blk[0..4] == "CHKD".bytes()) {
+            return 1;
+        }
+        if (s.blk[0..4] == "RSTR".bytes() && le32(s.blk[..], 16) == 4096 && fixup(mut s.blk, 4096)) {
+            let ra = le16(s.blk[..], 24) as usize;
+            if (ra + 16 <= 4096) {
+                let lsn = le64(s.blk[..], ra);
+                let clean = le16(s.blk[..], ra + 12) == 0xFFFF || (le16(s.blk[..], ra + 14) & 2) != 0;
+                if (!found || lsn >= bestLsn) {
+                    found = true;
+                    bestLsn = lsn;
+                    bestClean = clean;
+                }
+            }
+        }
+        at += 4096;
+    }
+    if (!found) {
+        return 2;
+    }
+    return if (bestClean) 0 else 1;
+}
+
+/// In the index entries of `b` from `from` to `end`: the MFT record of the one whose name is `name` (lower case
+/// ASCII; matched without case), or null.
+fn scanEntries(b: borrow [u8; 4096], from: usize, end: usize, name: Slice<u8>) -> u64? {
+    var at = from;
+    while (at + 16 <= end) {
+        let elen = le16(b[..], at + 8) as usize;
+        let klen = le16(b[..], at + 10) as usize;
+        if (elen < 16 || at + elen > end || (le32(b[..], at + 12) & 2) != 0) {
+            return null;
+        }
+        if (klen >= 66 && at + 16 + klen <= end) {
+            let k = at + 16;
+            let nl = b[k + 64] as usize;
+            if (nl == name.length && 66 + 2 * nl <= klen) {
+                var same = true;
+                for (i in 0..nl) {
+                    let c = b[k + 66 + 2 * i];
+                    let lc = if (c >= 65 && c <= 90) c + 32 else c;
+                    if (lc != name[i] || b[k + 67 + 2 * i] != 0) {
+                        same = false;
+                    }
+                }
+                if (same) {
+                    return le64(b[..], at) & 0xFFFFFFFFFFFF;
+                }
+            }
+        }
+        at += elen;
+    }
+    return null;
+}
+
+/// Whether the root directory's hiberfil.sys says Windows is hibernated (its first bytes "hibr", in either case,
+/// as ntfs-3g reads it): 0 no (or no such file), 1 yes, 2 cannot tell.
+/// Safety: as readAt.
+unsafe fn hibernated() -> i32 {
+    let s = nt();
+    let rs = s.recSize;
+    let name = "hiberfil.sys".bytes();
+    if (!readRecord(5, mut s.rec)) {
+        return 2;
+    }
+    var have = false;
+    var rec: u64 = 0;
+    match (findAttr(borrow s.rec, rs, AT_INDEX_ROOT, "$I30".bytes())) {
+        Some(a) => {
+            if (s.rec[a + 8] != 0) {
+                return 2;
+            }
+            let vo = a + le16(s.rec[..], a + 20) as usize;
+            let vl = le32(s.rec[..], a + 16) as usize;
+            let ih = vo + 16;
+            if (ih + 8 > vo + vl || vo + vl > rs) {
+                return 2;
+            }
+            let from = ih + le32(s.rec[..], ih) as usize;
+            let end = ih + le32(s.rec[..], ih + 4) as usize;
+            if (end > vo + vl) {
+                return 2;
+            }
+            match (scanEntries(borrow s.rec, from, end, name)) {
+                Some(r) => {
+                    have = true;
+                    rec = r;
+                }
+                null => {}
+            }
+        }
+        null => { return 2; }
+    }
+    if (!have) {
+        match (findAttr(borrow s.rec, rs, AT_INDEX_ALLOCATION, "$I30".bytes())) {
+            Some(a) => {
+                let size = le64(s.rec[..], a + 48);
+                match (decodeRuns(borrow s.rec, a, mut s.tmp)) {
+                    Some(n) => { s.nTmp = n; }
+                    null => { return 2; }
+                }
+                let ib = s.ibSize as u64;
+                var b: u64 = 0;
+                while (!have && b * ib < size && b < BLOCKS_MAX) {
+                    if (!readRuns(s.tmp[..s.nTmp], b * ib, mut s.blk[..s.ibSize])) {
+                        return 2;
+                    }
+                    if (s.blk[0..4] == "INDX".bytes() && fixup(mut s.blk, s.ibSize)) {
+                        let from = 24 + le32(s.blk[..], 24) as usize;
+                        var end = 24 + le32(s.blk[..], 28) as usize;
+                        if (end > s.ibSize) {
+                            end = s.ibSize;
+                        }
+                        match (scanEntries(borrow s.blk, from, end, name)) {
+                            Some(r) => {
+                                have = true;
+                                rec = r;
+                            }
+                            null => {}
+                        }
+                    }
+                    b += 1;
+                }
+            }
+            null => {}
+        }
+    }
+    if (!have) {
+        return 0;
+    }
+    if (!readRecord(rec, mut s.rec)) {
+        return 2;
+    }
+    if ((le16(s.rec[..], 22) & 1) == 0) {
+        return 0;
+    }
+    var head = [0u8; 4];
+    match (findAttr(borrow s.rec, rs, AT_DATA, "".bytes())) {
+        Some(a) => {
+            if (s.rec[a + 8] == 0) {
+                let vo = a + le16(s.rec[..], a + 20) as usize;
+                if (le32(s.rec[..], a + 16) < 4 || vo + 4 > rs) {
+                    return 0;
+                }
+                head.copyFrom(s.rec[vo..vo + 4]);
+            } else {
+                if (le64(s.rec[..], a + 48) < 4) {
+                    return 0;
+                }
+                match (decodeRuns(borrow s.rec, a, mut s.tmp)) {
+                    Some(n) => { s.nTmp = n; }
+                    null => { return 2; }
+                }
+                if (!readRuns(s.tmp[..s.nTmp], 0, mut head[..])) {
+                    return 2;
+                }
+            }
+        }
+        null => { return 0; }
+    }
+    for (i in 0..4) {
+        if (head[i] >= 65 && head[i] <= 90) {
+            head[i] = head[i] + 32;
+        }
+    }
+    return if (head[..] == "hibr".bytes()) 1 else 0;
+}
+
+// ---- The planned writes ----
+
+/// The planned sector `lba`: the one already planned, or the volume's sector read as the start of a new one.
+/// Safety: as readAt.
+unsafe fn sectorPatch(lba: u64) -> usize? {
+    let s = nt();
+    for (i in 0..s.np) {
+        if (s.patches[i].lba == lba) {
+            return i;
+        }
+    }
+    if (s.np >= PATCHES_MAX) {
+        return null;
+    }
+    let ss = truncate<usize>(s.ss);
+    let at = s.np * ss;
+    if (!readAt(lba * s.ss, mut s.pbuf[at..at + ss])) {
+        return null;
+    }
+    s.patches[s.np] = Patch { lba: lba, at: at };
+    s.np += 1;
+    return s.np - 1;
+}
+
+/// `data` planned at byte `off` of the volume.
+/// Safety: as readAt; `data` is not the state's `pbuf`.
+unsafe fn addBytes(off: u64, data: Slice<u8>) -> bool {
+    let s = nt();
+    var done: usize = 0;
+    while (done < data.length) {
+        let pos = off + done as u64;
+        let within = truncate<usize>(pos % s.ss);
+        var take = truncate<usize>(s.ss) - within;
+        if (take > data.length - done) {
+            take = data.length - done;
+        }
+        match (sectorPatch(pos / s.ss)) {
+            Some(p) => {
+                let at = s.patches[p].at + within;
+                s.pbuf[at..at + take].copyFrom(data[done..done + take]);
+            }
+            null => { return false; }
+        }
+        done += take;
+    }
+    return true;
+}
+
+/// Cluster `bit`'s bit of $Bitmap planned set or clear.
+/// Safety: as readAt.
+unsafe fn setBit(bit: u64, value: bool) -> bool {
+    let s = nt();
+    var o: u64 = 0;
+    match (diskOffset(s.bmp[..s.nBmp], bit / 8)) {
+        Some(x) => { o = x; }
+        null => { return false; }
+    }
+    match (sectorPatch(o / s.ss)) {
+        Some(p) => {
+            let at = s.patches[p].at + truncate<usize>(o % s.ss);
+            let mask = truncate<u8>((1 as u64) << truncate<u32>(bit % 8));
+            if (value) {
+                s.pbuf[at] = s.pbuf[at] | mask;
+            } else {
+                s.pbuf[at] = s.pbuf[at] & (mask ^ 0xFF);
+            }
+        }
+        null => { return false; }
+    }
+    return true;
+}
+
+// ---- The plan ----
+
+/// ntfs_shrink_plan: read the NTFS volume of `sectors` sectors of `ss` bytes (a partition, through `read`) and say
+/// what it can give up; with `want` (not 0), plan it shrunk to a partition of `want` sectors. `info` gets 8 words:
+/// the cluster size, the volume's clusters, those in use, the smallest partition it fits (sectors, on 1 MiB), the
+/// new cluster count, $LogFile's first cluster, the new $Bitmap length, and the sectors planned. 0, ready for
+/// ntfs_shrink_write when `want` was given; 3 refused (ntfs_shrink_why says why).
+/// Safety: `read` reads the volume, and `info` holds 8 words.
+@export("ntfs_shrink_plan")
+unsafe fn shrinkPlan(
+    read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, ss: u32, sectors: u64, want: u64,
+    info: *mut u64,
+) -> i32 {
+    let s = nt();
+    READ = read;
+    CTX = ctx;
+    s.ready = false;
+    s.np = 0;
+    let inf = SliceMut.fromRaw(info, 8);
+    inf.fill(0);
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    if (ss != 512 && ss != 4096) {
+        line.text("has a sector size other than 512 or 4096");
+        return refuse(borrow line);
+    }
+    s.ss = ss as u64;
+    s.sectors = sectors;
+    let ssz = ss as usize;
+    if (!readAt(0, mut s.boot[..ssz])) {
+        line.text("cannot be read");
+        return refuse(borrow line);
+    }
+    if (s.boot[3..11] == "-FVE-FS-".bytes()) {
+        line.text("is encrypted with BitLocker; turn BitLocker off for it in Windows first");
+        return refuse(borrow line);
+    }
+    if (s.boot[3..11] != "NTFS    ".bytes() || s.boot[510] != 0x55 || s.boot[511] != 0xAA) {
+        line.text("is not an NTFS volume");
+        return refuse(borrow line);
+    }
+    if (le16(s.boot[..], 11) as u64 != s.ss) {
+        line.text("has NTFS sectors of ");
+        line.decimal(le16(s.boot[..], 11) as u64);
+        line.text(" bytes on a disk of ");
+        line.decimal(s.ss);
+        return refuse(borrow line);
+    }
+    let spcRaw = s.boot[13] as u32;
+    s.spc = if (spcRaw <= 128) spcRaw as u64 else (1 as u64) << (256 - spcRaw);
+    s.cs = s.spc * s.ss;
+    s.nos = le64(s.boot[..], 40);
+    let cpr = s.boot[64] as u32;
+    let cpi = s.boot[68] as u32;
+    let recBytes = if (cpr < 128) cpr as u64 * s.cs else (1 as u64) << (256 - cpr);
+    let ibBytes = if (cpi < 128) cpi as u64 * s.cs else (1 as u64) << (256 - cpi);
+    if (s.spc == 0 || s.cs > 2097152 || s.nos == 0 || recBytes < 1024 || recBytes > 4096 || ibBytes < 1024 ||
+        ibBytes > 4096) {
+        line.text("has a boot sector this tool does not read (its cluster or record size)");
+        return refuse(borrow line);
+    }
+    if (s.nos + 1 > sectors) {
+        line.text("holds a volume of ");
+        line.decimal(s.nos);
+        line.text(" sectors, more than its partition");
+        return refuse(borrow line);
+    }
+    s.recSize = truncate<usize>(recBytes);
+    s.ibSize = truncate<usize>(ibBytes);
+    s.nrc = s.nos / s.spc;
+    let mftLcn = le64(s.boot[..], 48);
+    let rs = s.recSize;
+
+    // $MFT, from its first record; then $MFTMirr's runs, from record 1.
+    if (mftLcn >= s.nrc || !readAt(mftLcn * s.cs, mut s.rec[..rs]) || s.rec[0..4] != "FILE".bytes() ||
+        !fixup(mut s.rec, rs)) {
+        line.text("has an MFT this tool cannot read");
+        return refuse(borrow line);
+    }
+    s.nMft = 0;
+    match (findAttr(borrow s.rec, rs, AT_DATA, "".bytes())) {
+        Some(a) => {
+            match (decodeRuns(borrow s.rec, a, mut s.mft)) {
+                Some(n) => { s.nMft = n; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    var mirrOk = false;
+    if (s.nMft > 0 && readRecord(1, mut s.rec)) {
+        match (findAttr(borrow s.rec, rs, AT_DATA, "".bytes())) {
+            Some(a) => {
+                match (decodeRuns(borrow s.rec, a, mut s.mirr)) {
+                    Some(n) => {
+                        s.nMirr = n;
+                        mirrOk = true;
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+    if (!mirrOk) {
+        line.text("has an MFT this tool cannot read");
+        return refuse(borrow line);
+    }
+
+    // $Volume: NTFS 3, and not marked dirty; the journal clean; Windows not hibernated.
+    var volAt: usize = 0;
+    var flags: u32 = 0;
+    var volOk = false;
+    if (readRecord(3, mut s.vol)) {
+        match (findAttr(borrow s.vol, rs, AT_VOLUME_INFORMATION, "".bytes())) {
+            Some(a) => {
+                if (s.vol[a + 8] == 0 && le32(s.vol[..], a + 16) >= 12) {
+                    volAt = a + le16(s.vol[..], a + 20) as usize;
+                    volOk = volAt + 12 <= rs;
+                }
+            }
+            null => {}
+        }
+    }
+    if (!volOk) {
+        line.text("has a $Volume record this tool cannot read");
+        return refuse(borrow line);
+    }
+    if (s.vol[volAt + 8] != 3) {
+        line.text("is NTFS version ");
+        line.decimal(s.vol[volAt + 8] as u64);
+        line.text(", not 3");
+        return refuse(borrow line);
+    }
+    flags = le16(s.vol[..], volAt + 10);
+    if ((flags & 1) != 0) {
+        line.text("is marked dirty (a check is due); start Windows, let it check the volume, and shut it down");
+        return refuse(borrow line);
+    }
+    let lc = logClean();
+    if (lc == 1) {
+        line.text("was not shut down cleanly (its journal is in use): Windows is hibernated, used Fast Startup, or ");
+        line.text("crashed; shut Windows down fully (shutdown /s /t 0)");
+        return refuse(borrow line);
+    }
+    if (lc == 2) {
+        line.text("has a journal ($LogFile) this tool does not read");
+        return refuse(borrow line);
+    }
+    let hib = hibernated();
+    if (hib == 1) {
+        line.text("belongs to a hibernated Windows (hiberfil.sys); turn Fast Startup off and shut Windows down");
+        return refuse(borrow line);
+    }
+    if (hib == 2) {
+        line.text("has a root directory this tool cannot read");
+        return refuse(borrow line);
+    }
+
+    // $Bitmap: one record, its data in runs; the clusters in use, and the last.
+    var bmAt: usize = 0;
+    s.nBmp = 0;
+    if (readRecord(6, mut s.bmr) && !hasAttr(borrow s.bmr, rs, AT_ATTRIBUTE_LIST)) {
+        match (findAttr(borrow s.bmr, rs, AT_DATA, "".bytes())) {
+            Some(a) => {
+                bmAt = a;
+                match (decodeRuns(borrow s.bmr, a, mut s.bmp)) {
+                    Some(n) => { s.nBmp = n; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+    let need = (s.nrc + 7) / 8;
+    if (s.nBmp == 0 || le16(s.bmr[..], bmAt + 12) != 0 || le64(s.bmr[..], bmAt + 16) != 0 ||
+        le64(s.bmr[..], bmAt + 24) + 1 != s.bmp[s.nBmp - 1].vcn + s.bmp[s.nBmp - 1].len ||
+        le64(s.bmr[..], bmAt + 48) < need) {
+        line.text("has a $Bitmap this tool does not read");
+        return refuse(borrow line);
+    }
+    s.used = 0;
+    s.last = 0;
+    var off: u64 = 0;
+    while (off < need) {
+        var n = need - off;
+        if (n > IO_BYTES as u64) {
+            n = IO_BYTES as u64;
+        }
+        let nb = truncate<usize>(n);
+        if (!readRuns(s.bmp[..s.nBmp], off, mut s.chunk[..nb])) {
+            line.text("has a $Bitmap that cannot be read");
+            return refuse(borrow line);
+        }
+        for (i in 0..nb) {
+            let b = s.chunk[i] as u32;
+            if (b != 0) {
+                var k: u32 = 0;
+                while (k < 8) {
+                    let c = (off + i as u64) * 8 + k as u64;
+                    if (c < s.nrc && ((b >> k) & 1) != 0) {
+                        s.used += 1;
+                        s.last = c;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        off += n;
+    }
+
+    // $BadClus's $Bad: one hole, or bad clusters this tool will not move.
+    var badAt: usize = 0;
+    var badOk = false;
+    if (readRecord(8, mut s.bad) && !hasAttr(borrow s.bad, rs, AT_ATTRIBUTE_LIST)) {
+        match (findAttr(borrow s.bad, rs, AT_DATA, "$Bad".bytes())) {
+            Some(a) => {
+                badAt = a;
+                match (decodeRuns(borrow s.bad, a, mut s.tmp)) {
+                    Some(n) => {
+                        badOk = le64(s.bad[..], a + 16) == 0;
+                        for (i in 0..n) {
+                            if (s.tmp[i].lcn != HOLE) {
+                                line.text("has bad clusters recorded; this tool does not move them");
+                                return refuse(borrow line);
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+    if (!badOk) {
+        line.text("has a $BadClus this tool does not read");
+        return refuse(borrow line);
+    }
+
+    let align = ALIGN_BYTES / s.ss;
+    let minPart = alignUp((s.last + 1) * s.spc + 1, align);
+    inf[0] = s.cs;
+    inf[1] = s.nrc;
+    inf[2] = s.used;
+    inf[3] = minPart;
+    inf[5] = s.logLcn;
+    if (want == 0) {
+        return 0;
+    }
+    if (want >= sectors || want < minPart) {
+        line.text("cannot shrink to ");
+        line.decimal(want * s.ss / ALIGN_BYTES);
+        line.text(" MiB: it can shrink to ");
+        line.decimal(minPart * s.ss / ALIGN_BYTES);
+        line.text(" MiB (where its last cluster in use ends), short of its ");
+        line.decimal(sectors * s.ss / ALIGN_BYTES);
+        line.text(" MiB");
+        return refuse(borrow line);
+    }
+    let newNos = want - 1;
+    let newNrc = newNos / s.spc;
+    if (newNrc >= s.nrc || newNrc <= s.last) {
+        line.text("would not shrink by a cluster");
+        return refuse(borrow line);
+    }
+    let nb = ((newNrc + 7) / 8 + 7) / 8 * 8;
+    let newAlloc = (nb + s.cs - 1) / s.cs;
+
+    // 1. $Volume's dirty flag, in $MFT and in $MFTMirr: from here on Windows checks the volume.
+    put16(mut s.vol[..], volAt + 10, flags | 1);
+    protect(mut s.vol);
+    var planned = true;
+    match (recordOffset(s.mft[..s.nMft], 3)) {
+        Some(o) => { planned = addBytes(o, s.vol[..rs]); }
+        null => { planned = false; }
+    }
+    match (recordOffset(s.mirr[..s.nMirr], 3)) {
+        Some(o) => { planned = planned && addBytes(o, s.vol[..rs]); }
+        null => { planned = false; }
+    }
+    // 2. The boot sector's backup, at the volume's new last sector (beyond its new last cluster, and free).
+    s.blk[..ssz].copyFrom(s.boot[..ssz]);
+    put64(mut s.blk[..], 40, newNos);
+    planned = planned && addBytes(newNos * s.ss, s.blk[..ssz]);
+    // 3. $Bitmap's bits: those past the new end, to its new length, set; the clusters it no longer needs, clear.
+    var bit = newNrc;
+    while (planned && bit < nb * 8) {
+        planned = setBit(bit, true);
+        bit += 1;
+    }
+    var kept: usize = 0;
+    for (r in 0..s.nBmp) {
+        let rv = s.bmp[r].vcn;
+        let rl = s.bmp[r].lcn;
+        let rn = s.bmp[r].len;
+        var k: u64 = 0;
+        if (rv < newAlloc) {
+            k = if (rv + rn > newAlloc) newAlloc - rv else rn;
+            s.tmp[kept] = Run { vcn: rv, lcn: rl, len: k };
+            kept += 1;
+        }
+        while (planned && rl != HOLE && k < rn) {
+            planned = setBit(rl + k, false);
+            k += 1;
+        }
+    }
+    // 4. $Bitmap's record: its length, its allocation and its runs.
+    put64(mut s.bmr[..], bmAt + 24, newAlloc - 1);
+    put64(mut s.bmr[..], bmAt + 40, newAlloc * s.cs);
+    put64(mut s.bmr[..], bmAt + 48, nb);
+    put64(mut s.bmr[..], bmAt + 56, nb);
+    planned = planned && encodeRuns(mut s.bmr, bmAt, s.tmp[..kept]);
+    protect(mut s.bmr);
+    match (recordOffset(s.mft[..s.nMft], 6)) {
+        Some(o) => { planned = planned && addBytes(o, s.bmr[..rs]); }
+        null => { planned = false; }
+    }
+    // 5. $BadClus's $Bad: one hole the new length.
+    let badBytes = newNrc * s.cs;
+    put64(mut s.bad[..], badAt + 24, newNrc - 1);
+    put64(mut s.bad[..], badAt + 40, badBytes);
+    put64(mut s.bad[..], badAt + 48, badBytes);
+    if (le64(s.bad[..], badAt + 56) > badBytes) {
+        put64(mut s.bad[..], badAt + 56, badBytes);
+    }
+    s.tmp[0] = Run { vcn: 0, lcn: HOLE, len: newNrc };
+    planned = planned && encodeRuns(mut s.bad, badAt, s.tmp[..1]);
+    protect(mut s.bad);
+    match (recordOffset(s.mft[..s.nMft], 8)) {
+        Some(o) => { planned = planned && addBytes(o, s.bad[..rs]); }
+        null => { planned = false; }
+    }
+    // 6. The boot sector, last.
+    planned = planned && addBytes(0, s.blk[..ssz]);
+    if (!planned) {
+        line.text("cannot be shrunk by this tool: its records are not where it can write them, or not read");
+        return refuse(borrow line);
+    }
+    inf[4] = newNrc;
+    inf[6] = nb;
+    inf[7] = s.np as u64;
+    s.ready = true;
+    return 0;
+}
+
+/// ntfs_shrink_write: the planned sectors onto the volume, in order: the dirty flag first, the boot sector last.
+/// 0, or -1 when a write failed (the volume is then marked dirty, or untouched) or nothing is planned.
+/// Safety: `write` writes `count` sectors of the volume from its buffer.
+@export("ntfs_shrink_write")
+unsafe fn shrinkWrite(write: extern "C" fn(*mut void, u64, u32, *void) -> i32, ctx: *mut void) -> i32 {
+    let s = nt();
+    if (!s.ready) {
+        return -1;
+    }
+    s.ready = false;
+    let base = borrow s.pbuf as *[u8; 1048576] as *u8;
+    for (i in 0..s.np) {
+        if (write(ctx, s.patches[i].lba, 1, base.add(s.patches[i].at) as *void) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}

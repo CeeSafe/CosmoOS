@@ -9,6 +9,8 @@
  * parser reads the result; --size takes the first part of the stretch; a
  * stretch too small, a full table and a disk without a table are refused;
  * and writing the old table back gives the disk as it was, byte for byte.
+ * cosmo-shrink's edit: partition 3 made to end earlier, both copies' entry
+ * changed in that field alone, the free stretch after it larger.
  * On 512- and 4096-byte sectors. Then --size's parser.
  */
 #include <stdbool.h>
@@ -25,6 +27,7 @@ int install_free_plan(uint32_t ss, uint64_t n, gpt_read_fn read, void *ctx, uint
 int install_free_write(int (*write)(void *, uint64_t, uint32_t, const void *), void *ctx, bool original);
 const char *install_free_why(void);
 uint64_t install_size_parse(const char *text);
+int install_shrink_plan(uint32_t ss, uint64_t n, gpt_read_fn read, void *ctx, uint32_t index, uint64_t new_last);
 
 static int g_fail;
 #define CHECK(c)                                                                          \
@@ -146,6 +149,50 @@ static void windows_disk(struct disk *d, uint32_t ss, uint64_t mib, uint64_t dat
         d->bytes[off] = (uint8_t)(off * 7);
 }
 
+/* cosmo-shrink's table edit: partition 3 ends at 130 MiB, and --free then
+ * finds 130 to 235 MiB; a new end past the old one, or before the start,
+ * is refused. */
+static void test_shrink(uint32_t ss)
+{
+    struct disk d;
+    windows_disk(&d, ss, 256, 150);
+    size_t total = (size_t)d.n * ss;
+    uint8_t *before = malloc(total);
+    memcpy(before, d.bytes, total);
+    uint64_t m = MIB / ss;
+    CHECK(install_shrink_plan(ss, d.n, disk_read, &d, 3, 150 * m) == 3);
+    CHECK(strstr(install_free_why(), "partition 3 cannot end at sector") != NULL);
+    CHECK(install_shrink_plan(ss, d.n, disk_read, &d, 3, 100 * m) == 3);
+    CHECK(install_shrink_plan(ss, d.n, disk_read, &d, 7, 100 * m) == 3);
+    CHECK(strstr(install_free_why(), "has no partition 7") != NULL);
+    CHECK(d.writes == 0);
+    CHECK(install_shrink_plan(ss, d.n, disk_read, &d, 3, 130 * m - 1) == 0);
+    CHECK(d.writes == 0);
+    CHECK(install_free_write(disk_write, &d, false) == 0);
+    static struct gpt_table t;
+    static uint8_t scratch[GPT_SCRATCH_BYTES];
+    const char *why = "";
+    CHECK(gpt_parse(ss, d.n, disk_read, &d, scratch, &t, &why) == GPT_OK && t.nparts == 4 &&
+          t.parts[2].last_lba == 130 * m - 1);
+    uint8_t *pent = d.bytes + 2 * ss, *opent = before + 2 * ss;
+    uint8_t *bent = d.bytes + (d.n - GPT_BUILD_TAIL_SECTORS(ss)) * ss;
+    for (int c = 0; c < 2; c++) {
+        uint8_t *ent = c ? bent : pent;
+        CHECK(memcmp(ent, opent, 2 * GPT_BUILD_ENTRY_SIZE + 40) == 0);
+        CHECK(le64(ent + 2 * GPT_BUILD_ENTRY_SIZE + 40) == 130 * m - 1);
+        CHECK(memcmp(ent + 2 * GPT_BUILD_ENTRY_SIZE + 48, opent + 2 * GPT_BUILD_ENTRY_SIZE + 48,
+                     2 * GPT_BUILD_ENTRY_SIZE - 48) == 0);
+    }
+    uint8_t uuids[32];
+    for (int i = 0; i < 32; i++)
+        uuids[i] = (uint8_t)(0xa0 + i);   /* not the fixture's 0x10 * (i + 1) + k */
+    uint64_t plan[6];
+    CHECK(install_free_plan(ss, d.n, disk_read, &d, 16 * m, 0, uuids, plan) == 0 && plan[1] == 130 * m &&
+          plan[5] == 235 * m - 1);
+    free(before);
+    free(d.bytes);
+}
+
 static void test_layout(uint32_t ss)
 {
     struct disk d;
@@ -226,6 +273,8 @@ int main(void)
 {
     test_layout(512);
     test_layout(4096);
+    test_shrink(512);
+    test_shrink(4096);
     CHECK(install_size_parse("20G") == 20ull << 30);
     CHECK(install_size_parse("512MiB") == 512ull << 20);
     CHECK(install_size_parse("1t") == 1ull << 40);

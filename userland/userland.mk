@@ -9,7 +9,7 @@ USER_LD := $(ROOT)/userland/user.ld
 # name := directory
 USER_BIN_PROGRAMS  := sh echo cat ls cp mv rm mkdir mkfifo rmdir pwd true false sleep sync
 USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg priv ip syslogd \
-	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-grow cosmo-seed
+	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-grow cosmo-seed cosmo-shrink
 
 PROG_DIR_sh     := shell
 PROG_DIR_echo   := coreutils
@@ -73,6 +73,9 @@ PROG_DIR_mkfs.cosmofs := system
 # Roadmap 1.3 R2: a copied image fitted to its disk (docs/userland/design.md, "First boot without a console").
 PROG_DIR_cosmo-grow := system
 PROG_EXTRA_SRCS_cosmo-grow := userland/system/install_gpt.c
+# Room beside Windows: an NTFS partition shrunk in place (docs/userland/design.md, "Shrinking an NTFS partition").
+PROG_DIR_cosmo-shrink := system
+PROG_EXTRA_SRCS_cosmo-shrink := userland/system/ntfs_shrink.c userland/system/install_table.c userland/system/install_gpt.c
 # Roadmap 1.3 R2: the SSH key, host name and network from a NoCloud seed.
 PROG_DIR_cosmo-seed := system
 PROG_EXTRA_SRCS_cosmo-seed := userland/system/seed.c
@@ -96,7 +99,7 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # runtime and the user programs' panic hook; freestanding CeeSafe has no main, so it exports cosmo_program_main and
 # the link names that main. A C program that links code generated from CeeSafe (install_gpt.c's GPT code) links the
 # same runtime and hook: USER_CEE_LINKED.
-USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed sync vmmtest polltest
+USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink sync vmmtest polltest
 USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1)) \
 	$(if $(filter $(1),$(USER_CEE_LINKED)),userland/lib/ceesafe_panic.c)
