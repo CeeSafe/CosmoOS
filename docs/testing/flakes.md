@@ -5501,6 +5501,10 @@ host-wide counter cannot tell apart from the client's. The client's own
 recorded in the backlog as NET-23 and not fixed in v1.0.14's unit,
 whose acceptance it does not block.
 
+Fixed 2026-12-20 (NET-23): the test counts the client pcb's own segments
+in and retransmissions, so neither another pcb's retransmission nor its
+segments can fail it (docs/audit/2026-12-20-net23-delack-own-counts-report.md).
+
 ## Debug boots slow throughout under another project's builds, 2026-10-25
 
 MEM-9's validation matrix on `ef4ecdb0` (14:47-18:55 local) failed four
