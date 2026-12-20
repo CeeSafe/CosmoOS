@@ -1,0 +1,855 @@
+// install_table.cee - cosmo-install's partition tables in CeeSafe, as new user code is (docs/build/ceesafe.md, "User
+// programs"; docs/userland/design.md, "The installer"): the device list --list prints, with each partition's type and
+// each disk's free space, and the two partitions --free adds to a disk's existing table, in its largest free stretch
+// (or one of the size --size gives), beside the partitions already there.
+//
+// --free edits the table in place rather than building a new one. gpt_parse's view of a table keeps no partition
+// names and no field it does not check, so a rebuilt table would lose them (cosmo-grow refuses a table gpt_build did
+// not write for the same reason). Two unused entries are filled -- the type, a new unique GUID, the range, a name --
+// and each copy's entry-array CRC and header CRC are computed again; no other byte of either copy changes. The edited
+// table is parsed by the kernel's parser, from memory, before a sector is written; the backup copy is written before
+// the primary, as cosmo-install writes a new table; and both old copies are kept, so a failed install puts them back
+// byte for byte, where a whole-disk install wipes its own table.
+//
+// Linked into cosmo-install and into tests/host/test_install_table.c, which both declare the exports themselves. The
+// sectors are read and written through the caller's callbacks: this file makes no system call but write(2) of the
+// list.
+
+@header("kernel/gpt.h", "uapi/cosmo/blkctl.h", "unistd.h", "string.h")
+extern "C" {
+    struct gpt_part {
+        index: u32;
+        first_lba: u64;
+        last_lba: u64;
+        @cname("type") kind: [u8; 16];
+        uuid: [u8; 16];
+        attrs: u64;
+    }
+    struct gpt_table {
+        disk_guid: [u8; 16];
+        first_usable: u64;
+        last_usable: u64;
+        nr_entries: u32;
+        entry_size: u32;
+        nparts: u32;
+        parts: [gpt_part; 32];
+        backup_lba: u64;
+    }
+    struct gpt_build_part {
+        index: u32;
+        first_lba: u64;
+        last_lba: u64;
+        @cname("type") kind: [u8; 16];
+        uuid: [u8; 16];
+    }
+    struct cosmo_blkctl_dev {
+        name: [u8; 16];
+        disk: [u8; 16];
+        sectors: u64;
+        sector_size: u32;
+        flags: u32;
+        start: u64;
+        index: u32;
+        reserved: u32;
+        uuid: [u8; 16];
+        @cname("type") kind: [u8; 16];
+    }
+
+    fn gpt_parse(
+        ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void,
+        scratch: *mut void, out: *mut gpt_table, why: *mut *CChar,
+    ) -> u32;
+    fn gpt_crc32(data: *void, len: usize) -> u32;
+    fn gpt_build(
+        ss: u32, n: u64, guid: *u8, parts: *gpt_build_part, nparts: u32, head: *mut u8, tail: *mut u8,
+    ) -> bool;
+    fn gpt_guid_format(guid: *u8, out: *mut CChar);
+    fn gpt_guid_parse(text: *CChar, guid: *mut u8) -> bool;
+    static gpt_type_esp: [u8; 16];
+    static gpt_type_cosmo_root: [u8; 16];
+
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+
+    @cvalue("COSMO_BLKCTL_PART")
+    const FLAG_PART: u32 = 1;
+    @cvalue("COSMO_BLKCTL_RDONLY")
+    const FLAG_RDONLY: u32 = 2;
+    @cvalue("COSMO_BLKCTL_BOOT")
+    const FLAG_BOOT: u32 = 4;
+    @cvalue("COSMO_BLKCTL_MOUNTED")
+    const FLAG_MOUNTED: u32 = 8;
+    @cvalue("COSMO_BLKCTL_TEST")
+    const FLAG_TEST: u32 = 16;
+    @cvalue("GPT_OK")
+    const GPT_OK: u32 = 0;
+    @cvalue("GPT_NONE")
+    const GPT_NONE: u32 = 1;
+    @cvalue("GPT_IO")
+    const GPT_IO: u32 = 3;
+    @cvalue("GPT_SCRATCH_BYTES")
+    const SCRATCH_BYTES: usize = 36864;
+    @cvalue("GPT_MAX_PARTS")
+    const MAX_PARTS: u32 = 32;
+    @cvalue("GPT_MAX_ENTRY_BYTES")
+    const ENTRY_BYTES_MAX: usize = 32768;
+    @cvalue("GPT_GUID_TEXT")
+    const GUID_TEXT: usize = 37;
+}
+
+/// Partitions start on 1 MiB, as cosmo-install's own (ALIGN_BYTES); a free stretch smaller than that is not listed.
+const ALIGN_BYTES: u64 = 1048576;
+/// The smallest root --free makes: cosmo-install's MIN_ROOT_BYTES.
+const MIN_ROOT_BYTES: u64 = 33554432;
+/// The largest sector this file reads into one of its sector buffers.
+const SECTOR_MAX: usize = 4096;
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// A table read for --free: where its two copies are, their bytes as edited, and as they were.
+struct Table {
+    ss: u32;
+    n: u64;
+    pEntLba: u64;
+    bLba: u64;
+    bEntLba: u64;
+    entSectors: u64;
+    entBytes: usize;
+    mbr: [u8; 4096];
+    pHdr: [u8; 4096];
+    pEnt: [u8; 32768];
+    bHdr: [u8; 4096];
+    bEnt: [u8; 32768];
+    oPHdr: [u8; 4096];
+    oPEnt: [u8; 32768];
+    oBHdr: [u8; 4096];
+    oBEnt: [u8; 32768];
+    scratch: [u8; 36864];
+    table: gpt_table;
+    check: gpt_table;
+    ready: bool;
+    why: [u8; 256];
+    whyLen: usize;
+}
+
+static mut TABLE: Table = Table {
+    ss: 512,
+    n: 0,
+    pEntLba: 0,
+    bLba: 0,
+    bEntLba: 0,
+    entSectors: 0,
+    entBytes: 0,
+    mbr: [0; 4096],
+    pHdr: [0; 4096],
+    pEnt: [0; 32768],
+    bHdr: [0; 4096],
+    bEnt: [0; 32768],
+    oPHdr: [0; 4096],
+    oPEnt: [0; 32768],
+    oBHdr: [0; 4096],
+    oBEnt: [0; 32768],
+    scratch: [0; 36864],
+    table: gpt_table {
+        disk_guid: [0; 16],
+        first_usable: 0,
+        last_usable: 0,
+        nr_entries: 0,
+        entry_size: 0,
+        nparts: 0,
+        parts: [gpt_part { index: 0, first_lba: 0, last_lba: 0, kind: [0; 16], uuid: [0; 16], attrs: 0 }; 32],
+        backup_lba: 0,
+    },
+    check: gpt_table {
+        disk_guid: [0; 16],
+        first_usable: 0,
+        last_usable: 0,
+        nr_entries: 0,
+        entry_size: 0,
+        nparts: 0,
+        parts: [gpt_part { index: 0, first_lba: 0, last_lba: 0, kind: [0; 16], uuid: [0; 16], attrs: 0 }; 32],
+        backup_lba: 0,
+    },
+    ready: false,
+    why: [0; 256],
+    whyLen: 0,
+};
+
+/// Safety: the program is one thread; nothing else holds the table.
+unsafe fn tb() -> borrow mut(static) Table => Ptr.toBorrowMut(borrow mut TABLE as *mut Table);
+
+// ---- Bytes ----
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+fn le64(b: Slice<u8>, at: usize) -> u64 => (le32(b, at) as u64) | ((le32(b, at + 4) as u64) << 32);
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+    b[at + 2] = truncate<u8>(v >> 16);
+    b[at + 3] = truncate<u8>(v >> 24);
+}
+
+fn put64(b: SliceMut<u8>, at: usize, v: u64) {
+    put32(b, at, truncate<u32>(v));
+    put32(b, at + 4, truncate<u32>(v >> 32));
+}
+
+fn alignUp(v: u64, a: u64) -> u64 => (v + a - 1) / a * a;
+
+/// The text of `n`'s digits into `buf`: its length.
+fn digits(n: u64, buf: borrow mut [u8; 24]) -> usize {
+    var line = TextWriter.create(mut buf[..]);
+    line.decimal(n);
+    return line.written().length;
+}
+
+/// `text`, then spaces to `width`.
+fn padRight(line: borrow mut TextWriter, text: Slice<u8>, width: usize) {
+    line.bytes(text);
+    var i = text.length;
+    while (i < width) {
+        line.text(" ");
+        i += 1;
+    }
+}
+
+/// Spaces, then `n`, to `width`.
+fn padLeft(line: borrow mut TextWriter, n: u64, width: usize) {
+    var d = [0u8; 24];
+    let len = digits(n, mut d);
+    var i = len;
+    while (i < width) {
+        line.text(" ");
+        i += 1;
+    }
+    line.bytes(d[..len]);
+}
+
+/// A device name as text: up to its NUL.
+fn nameOf(n: borrow [u8; 16]) -> Slice<u8> {
+    var len: usize = 0;
+    while (len < 16 && n[len] != 0) {
+        len += 1;
+    }
+    return n[..len];
+}
+
+/// Safety: writes to standard output.
+unsafe fn out(line: borrow TextWriter) {
+    let w = line.written();
+    let _ = write(1, w.ptr as *void, w.length);
+}
+
+// ---- Partition types ----
+
+/// Whether `kind` (on-disk order) is the type GUID `text` names (gpt.h's text form, 36 characters).
+/// Safety: `text` is terminated text of at least 36 characters.
+unsafe fn typeIs(kind: borrow [u8; 16], text: *CChar) -> bool {
+    var g = [0u8; 16];
+    return gpt_guid_parse(text, borrow mut g as *mut [u8; 16] as *mut u8) && g == *kind;
+}
+
+/// The name a partition type prints as in --list: the ones an installer meets beside its own, and "other".
+/// Safety: as typeIs.
+unsafe fn typeName(kind: borrow [u8; 16]) -> Slice<u8> {
+    if (*kind == gpt_type_cosmo_root) {
+        return "cosmo-root".bytes();
+    }
+    if (*kind == gpt_type_esp) {
+        return "esp".bytes();
+    }
+    if (typeIs(kind, "e3c9e316-0b5c-4db8-817d-f92df00215ae\0".ptr as *CChar)) {
+        return "ms-reserved".bytes();
+    }
+    if (typeIs(kind, "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\0".ptr as *CChar)) {
+        return "ms-basic-data".bytes();
+    }
+    if (typeIs(kind, "de94bba4-06d1-4d40-a16a-bfd50179d6ac\0".ptr as *CChar)) {
+        return "ms-recovery".bytes();
+    }
+    if (typeIs(kind, "0fc63daf-8483-4772-8e79-3d69d8477de4\0".ptr as *CChar)) {
+        return "linux".bytes();
+    }
+    if (typeIs(kind, "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f\0".ptr as *CChar)) {
+        return "linux-swap".bytes();
+    }
+    if (typeIs(kind, "e6d6d379-f507-44c2-a23c-238f2a3df928\0".ptr as *CChar)) {
+        return "linux-lvm".bytes();
+    }
+    return "other".bytes();
+}
+
+// ---- Free space ----
+
+/// A free stretch of a disk, aligned: its first and last sectors.
+struct Gap {
+    first: u64;
+    last: u64;
+}
+
+/// The free stretches of a parsed table at least ALIGN_BYTES long, each starting on ALIGN_BYTES, in disk order, into
+/// `gaps`: how many (at most 33: one before each of 32 partitions and one after the last).
+fn gapsOf(t: borrow gpt_table, ss: u32, gaps: borrow mut [Gap; 33]) -> usize {
+    let align = ALIGN_BYTES / ss as u64;
+    // The partitions' ranges, sorted by their first sector (at most 32: an insertion sort).
+    var firsts = [0u64; 32];
+    var lasts = [0u64; 32];
+    var n: usize = 0;
+    for (i in 0..t.nparts as usize) {
+        var j = n;
+        while (j > 0 && firsts[j - 1] > t.parts[i].first_lba) {
+            firsts[j] = firsts[j - 1];
+            lasts[j] = lasts[j - 1];
+            j -= 1;
+        }
+        firsts[j] = t.parts[i].first_lba;
+        lasts[j] = t.parts[i].last_lba;
+        n += 1;
+    }
+    var count: usize = 0;
+    var cursor = t.first_usable;
+    for (k in 0..n + 1) {
+        let end = if (k < n) firsts[k] else t.last_usable + 1; // the stretch is [cursor, end)
+        if (end > cursor) {
+            let first = alignUp(cursor, align);
+            if (first < end && end - first >= align) {
+                gaps[count] = Gap { first: first, last: end - 1 };
+                count += 1;
+            }
+        }
+        if (k < n && lasts[k] + 1 > cursor) {
+            cursor = lasts[k] + 1;
+        }
+    }
+    return count;
+}
+
+// ---- --free: the plan ----
+
+/// The reason the last plan was refused, as text.
+/// Safety: as tb.
+unsafe fn refuse(text: borrow TextWriter) -> i32 {
+    let t = tb();
+    let w = text.written();
+    let n = if (w.length < 255) w.length else 255;
+    t.why[..n].copyFrom(w[..n]);
+    t.why[n] = 0;
+    t.whyLen = n;
+    return 3;
+}
+
+/// install_free_why: the reason install_free_plan refused, terminated text.
+/// Safety: as tb.
+@export("install_free_why")
+unsafe fn freeWhy() -> *CChar => borrow tb().why as *[u8; 256] as *CChar;
+
+/// gpt_parse's reader over the table as edited, from memory: the protective MBR, each header and each entry array;
+/// any other sector reads as zeros (the parser reads no other).
+/// Safety: gpt_parse's contract: `buf` holds `count` sectors.
+@callback
+unsafe fn editedRead(ctx: *mut void, lba: u64, count: u32, buf: *mut void) -> i32 {
+    let t = tb();
+    let ss = t.ss as usize;
+    let to = SliceMut.fromRaw(buf as *mut u8, count as usize * ss);
+    for (i in 0..count as u64) {
+        let sec = lba + i;
+        let o = truncate<usize>(i) * ss;
+        if (sec == 0) {
+            to[o..o + ss].copyFrom(t.mbr[..ss]);
+        } else if (sec == 1) {
+            to[o..o + ss].copyFrom(t.pHdr[..ss]);
+        } else if (sec >= t.pEntLba && sec < t.pEntLba + t.entSectors) {
+            let from = truncate<usize>(sec - t.pEntLba) * ss;
+            to[o..o + ss].copyFrom(t.pEnt[from..from + ss]);
+        } else if (sec == t.bLba) {
+            to[o..o + ss].copyFrom(t.bHdr[..ss]);
+        } else if (sec >= t.bEntLba && sec < t.bEntLba + t.entSectors) {
+            let from = truncate<usize>(sec - t.bEntLba) * ss;
+            to[o..o + ss].copyFrom(t.bEnt[from..from + ss]);
+        } else {
+            to[o..o + ss].fill(0);
+        }
+    }
+    return 0;
+}
+
+/// One entry: the type, the unique GUID, the range, no attributes, and the name in UTF-16LE (ASCII here).
+fn entryInto(e: SliceMut<u8>, kind: borrow [u8; 16], uuid: Slice<u8>, first: u64, last: u64, name: Slice<u8>) {
+    e.fill(0);
+    e[0..16].copyFrom(kind[..]);
+    e[16..32].copyFrom(uuid);
+    put64(e, 32, first);
+    put64(e, 40, last);
+    var i: usize = 0;
+    while (i < name.length && 56 + 2 * i + 1 < e.length && i < 36) {
+        e[56 + 2 * i] = name[i];
+        i += 1;
+    }
+}
+
+/// The same entry of both arrays.
+/// Safety: as tb; `slot` is an entry of the arrays.
+unsafe fn fillEntry(slot: u32, kind: borrow [u8; 16], uuid: Slice<u8>, first: u64, last: u64, name: Slice<u8>) {
+    let t = tb();
+    let size = t.table.entry_size as usize;
+    let at = slot as usize * size;
+    entryInto(mut t.pEnt[at..at + size], kind, uuid, first, last, name);
+    entryInto(mut t.bEnt[at..at + size], kind, uuid, first, last, name);
+}
+
+/// A header's entry-array CRC and its own CRC, again.
+/// Safety: as tb.
+unsafe fn reseal(hdr: SliceMut<u8>, ent: Slice<u8>) {
+    put32(hdr, 88, gpt_crc32(ent.ptr as *void, ent.length));
+    let size = le32(hdr, 12) as usize;
+    put32(hdr, 16, 0);
+    let crc = gpt_crc32(hdr.ptr as *void, size);
+    put32(hdr, 16, crc);
+}
+
+/// `count` sectors from `lba` into `into`.
+/// Safety: `read` is a reader with gpt_parse's contract.
+unsafe fn readInto(
+    read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, lba: u64, count: u64,
+    into: SliceMut<u8>,
+) -> bool => read(ctx, lba, truncate<u32>(count), into.ptr as *mut void) == 0;
+
+/// install_free_plan: read disk's table (`n` sectors of `ss` bytes, through `read`) and plan the ESP of `espSectors`
+/// and the root in its largest free stretch, or in the first `wantSectors` of it (0: all of it). `uuids` is 32
+/// random bytes, the two partitions' unique GUIDs. On 0, `plan` holds the ESP's entry number, first and last sector,
+/// then the root's, and the edited table is ready for install_free_write; 1 the disk has no partition table; 3
+/// refused, install_free_why says why (an I/O error among the reasons).
+/// Safety: `read` reads the disk, `uuids` holds 32 bytes, and `plan` 6 words.
+@export("install_free_plan")
+unsafe fn freePlan(
+    ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, espSectors: u64,
+    wantSectors: u64, uuids: *u8, plan: *mut u64,
+) -> i32 {
+    let t = tb();
+    t.ready = false;
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    if (ss != 512 && ss != 4096) {
+        line.text("has a sector size other than 512 or 4096");
+        return refuse(borrow line);
+    }
+    t.ss = ss;
+    t.n = n;
+    var why = "\0".ptr as *CChar;
+    let r = gpt_parse(
+        ss, n, read, ctx, borrow mut t.scratch as *mut [u8; 36864] as *mut void, borrow mut t.table as *mut gpt_table,
+        borrow mut why as *mut *CChar,
+    );
+    if (r == GPT_NONE) {
+        line.text("has no partition table; install on the whole disk without --free");
+        refuse(borrow line);
+        return 1;
+    }
+    if (r != GPT_OK) {
+        line.text("its partition table is not one this system reads: ");
+        if (r == GPT_IO) {
+            line.text("an I/O error");
+        } else {
+            line.bytes(Slice.fromRaw(why as *u8, strlen(why)));
+        }
+        line.text("; it is left as it is");
+        return refuse(borrow line);
+    }
+    let ssz = ss as usize;
+    // The copies' bytes: the protective MBR, the primary header and entries, the backup header and entries.
+    t.entBytes = t.table.nr_entries as usize * t.table.entry_size as usize;
+    t.entSectors = ((t.entBytes + ssz - 1) / ssz) as u64;
+    let eb = truncate<usize>(t.entSectors) * ssz;
+    if (eb > ENTRY_BYTES_MAX || !readInto(read, ctx, 0, 1, mut t.mbr[..ssz]) ||
+        !readInto(read, ctx, 1, 1, mut t.pHdr[..ssz])) {
+        line.text("its partition table cannot be read again");
+        return refuse(borrow line);
+    }
+    t.pEntLba = le64(t.pHdr[..], 72);
+    t.bLba = t.table.backup_lba;
+    if (!readInto(read, ctx, t.pEntLba, t.entSectors, mut t.pEnt[..eb]) ||
+        !readInto(read, ctx, t.bLba, 1, mut t.bHdr[..ssz])) {
+        line.text("its partition table cannot be read again");
+        return refuse(borrow line);
+    }
+    t.bEntLba = le64(t.bHdr[..], 72);
+    if (!readInto(read, ctx, t.bEntLba, t.entSectors, mut t.bEnt[..eb])) {
+        line.text("its partition table cannot be read again");
+        return refuse(borrow line);
+    }
+    t.oPHdr.copyFrom(t.pHdr[..]);
+    t.oPEnt.copyFrom(t.pEnt[..]);
+    t.oBHdr.copyFrom(t.bHdr[..]);
+    t.oBEnt.copyFrom(t.bEnt[..]);
+
+    // The largest free stretch, and the two partitions in it.
+    var gaps = [Gap { first: 0, last: 0 }; 33];
+    let ng = gapsOf(borrow t.table, ss, mut gaps);
+    var best: usize? = null;
+    for (i in 0..ng) {
+        match (best) {
+            Some(b) => {
+                if (gaps[i].last - gaps[i].first > gaps[b].last - gaps[b].first) {
+                    best = i;
+                }
+            }
+            null => { best = i; }
+        }
+    }
+    let align = ALIGN_BYTES / ss as u64;
+    let minRoot = MIN_ROOT_BYTES / ss as u64;
+    var first: u64 = 0;
+    var last: u64 = 0;
+    match (best) {
+        Some(b) => {
+            first = gaps[b].first;
+            last = gaps[b].last;
+        }
+        null => {}
+    }
+    let need = alignUp(espSectors, align) + minRoot;
+    let have = if (last > first) last - first + 1 else 0;
+    if (have < need || (wantSectors != 0 && wantSectors > have)) {
+        line.text("has ");
+        line.decimal(have * ss as u64 / ALIGN_BYTES);
+        line.text(" MiB free in one stretch; the install needs ");
+        line.decimal((if (wantSectors > need) wantSectors else need) * ss as u64 / ALIGN_BYTES);
+        line.text(" MiB");
+        return refuse(borrow line);
+    }
+    if (wantSectors != 0 && wantSectors < need) {
+        line.text("--size is below the ");
+        line.decimal(need * ss as u64 / ALIGN_BYTES);
+        line.text(" MiB the install needs");
+        return refuse(borrow line);
+    }
+    if (t.table.nparts + 2 > MAX_PARTS) {
+        line.text("has ");
+        line.decimal(t.table.nparts as u64);
+        line.text(" partitions; this system reads tables of at most ");
+        line.decimal(MAX_PARTS as u64);
+        return refuse(borrow line);
+    }
+    let espFirst = first;
+    let espLast = first + espSectors - 1;
+    let rootFirst = alignUp(espLast + 1, align);
+    let rootLast = if (wantSectors != 0) first + wantSectors - 1 else last;
+
+    // Two unused entries: the first whose type is all zeros.
+    let size = t.table.entry_size as usize;
+    var slots = [0u32; 2];
+    var found: usize = 0;
+    var i: u32 = 0;
+    while (i < t.table.nr_entries && found < 2) {
+        let at = i as usize * size;
+        var used = false;
+        for (k in 0..16) {
+            if (t.pEnt[at + k] != 0) {
+                used = true;
+            }
+        }
+        if (!used) {
+            slots[found] = i;
+            found += 1;
+        }
+        i += 1;
+    }
+    if (found < 2) {
+        line.text("has no two unused entries in its partition table");
+        return refuse(borrow line);
+    }
+    let ids = Slice.fromRaw(uuids, 32);
+    fillEntry(slots[0], borrow gpt_type_esp, ids[0..16], espFirst, espLast, "EFI system partition".bytes());
+    fillEntry(slots[1], borrow gpt_type_cosmo_root, ids[16..32], rootFirst, rootLast, "CosmoOS root".bytes());
+    reseal(mut t.pHdr[..], t.pEnt[..t.entBytes]);
+    reseal(mut t.bHdr[..], t.bEnt[..t.entBytes]);
+
+    // The kernel's parser over the edited table: the old partitions exactly as they were, and the two new ones.
+    let r2 = gpt_parse(
+        ss, n, editedRead, 0 as *mut void, borrow mut t.scratch as *mut [u8; 36864] as *mut void,
+        borrow mut t.check as *mut gpt_table, borrow mut why as *mut *CChar,
+    );
+    var ok = r2 == GPT_OK && t.check.nparts == t.table.nparts + 2;
+    var seen: u32 = 0;
+    if (ok) {
+        var j: usize = 0;
+        for (k in 0..t.check.nparts as usize) {
+            let p = borrow t.check.parts[k];
+            if (p.index == slots[0] + 1 || p.index == slots[1] + 1) {
+                let esp = p.index == slots[0] + 1;
+                if (p.first_lba != (if (esp) espFirst else rootFirst) || p.last_lba != (if (esp) espLast else rootLast)) {
+                    ok = false;
+                }
+                seen += 1;
+                continue;
+            }
+            let q = borrow t.table.parts[j];
+            j += 1;
+            if (p.index != q.index || p.first_lba != q.first_lba || p.last_lba != q.last_lba || p.kind != q.kind ||
+                p.uuid != q.uuid || p.attrs != q.attrs) {
+                ok = false;
+            }
+        }
+    }
+    if (!ok || seen != 2) {
+        line.text("the edited partition table does not parse as planned");
+        if (r2 != GPT_OK) {
+            line.text(": ");
+            line.bytes(Slice.fromRaw(why as *u8, strlen(why)));
+        }
+        return refuse(borrow line);
+    }
+    let pl = SliceMut.fromRaw(plan, 6);
+    pl[0] = (slots[0] + 1) as u64;
+    pl[1] = espFirst;
+    pl[2] = espLast;
+    pl[3] = (slots[1] + 1) as u64;
+    pl[4] = rootFirst;
+    pl[5] = rootLast;
+    t.ready = true;
+    return 0;
+}
+
+/// install_free_write: the planned table onto the disk (`original` false), or the table as it was (true) -- the
+/// backup's entries and header first, the primary's last, so until the primary lands the disk's primary still
+/// matches the backup it had. 0, or -1 when a write failed or no plan is ready.
+/// Safety: `write` writes `count` sectors of the disk from its buffer.
+@export("install_free_write")
+unsafe fn freeWrite(write: extern "C" fn(*mut void, u64, u32, *void) -> i32, ctx: *mut void, original: bool) -> i32 {
+    let t = tb();
+    if (!t.ready) {
+        return -1;
+    }
+    let ss = t.ss as usize;
+    let eb = truncate<usize>(t.entSectors) * ss;
+    let es = truncate<u32>(t.entSectors);
+    let bEnt = if (original) t.oBEnt[..eb] else t.bEnt[..eb];
+    let bHdr = if (original) t.oBHdr[..ss] else t.bHdr[..ss];
+    let pEnt = if (original) t.oPEnt[..eb] else t.pEnt[..eb];
+    let pHdr = if (original) t.oPHdr[..ss] else t.pHdr[..ss];
+    if (write(ctx, t.bEntLba, es, bEnt.ptr as *void) != 0 || write(ctx, t.bLba, 1, bHdr.ptr as *void) != 0 ||
+        write(ctx, t.pEntLba, es, pEnt.ptr as *void) != 0 || write(ctx, 1, 1, pHdr.ptr as *void) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+// ---- A whole disk's new table ----
+
+/// The table install_whole_build checks: where gpt_build put it, and the disk's size.
+static mut BUILT_HEAD: *u8 = 0 as *u8;
+static mut BUILT_TAIL: *u8 = 0 as *u8;
+static mut BUILT_SS: u32 = 512;
+static mut BUILT_N: u64 = 0;
+/// The two partitions install_whole_build lays out.
+static mut BUILD_PARTS: [gpt_build_part; 2] =
+    [gpt_build_part { index: 0, first_lba: 0, last_lba: 0, kind: [0; 16], uuid: [0; 16] }; 2];
+
+/// gpt.h's GPT_BUILD_HEAD_SECTORS and GPT_BUILD_TAIL_SECTORS.
+fn headSectors(ss: u32) -> u64 => (2 + 16384 / ss) as u64;
+fn tailSectors(ss: u32) -> u64 => (16384 / ss + 1) as u64;
+
+/// gpt_parse's reader over a table gpt_build laid out, from memory: the head and the tail, zeros between.
+/// Safety: gpt_parse's contract; install_whole_build set the table.
+@callback
+unsafe fn builtRead(ctx: *mut void, lba: u64, count: u32, buf: *mut void) -> i32 {
+    let ss = BUILT_SS as usize;
+    let tail0 = BUILT_N - tailSectors(BUILT_SS);
+    let to = SliceMut.fromRaw(buf as *mut u8, count as usize * ss);
+    for (i in 0..count as u64) {
+        let sec = lba + i;
+        let o = truncate<usize>(i) * ss;
+        if (sec < headSectors(BUILT_SS)) {
+            to[o..o + ss].copyFrom(Slice.fromRaw(BUILT_HEAD.add(truncate<usize>(sec) * ss), ss));
+        } else if (sec >= tail0 && sec < BUILT_N) {
+            to[o..o + ss].copyFrom(Slice.fromRaw(BUILT_TAIL.add(truncate<usize>(sec - tail0) * ss), ss));
+        } else {
+            to[o..o + ss].fill(0);
+        }
+    }
+    return 0;
+}
+
+/// install_whole_build: a whole disk's table -- partition 1 the ESP, 2 the CosmoOS root, over `layout`'s four
+/// sectors (the ESP's first and last, the root's) -- laid out by gpt_build into `head` and `tail` and then read back
+/// by the parser the kernel will use, before cosmo-install writes a sector of it. `ids` is 48 random bytes: the
+/// disk's GUID and the two partitions'. The root's unique GUID as text into `rootUuid` (GPT_GUID_TEXT bytes). False
+/// when it cannot be laid out or does not parse as two partitions.
+/// Safety: `ids` holds 48 bytes, `layout` 4 words; `head` and `tail` gpt_build's regions; `rootUuid` 37 bytes.
+@export("install_whole_build")
+unsafe fn wholeBuild(ss: u32, n: u64, ids: *u8, layout: *u64, head: *mut u8, tail: *mut u8, rootUuid: *mut CChar) -> bool {
+    let id = Slice.fromRaw(ids, 48);
+    let lay = Slice.fromRaw(layout, 4);
+    let parts = Ptr.toBorrowMut(borrow mut BUILD_PARTS as *mut [gpt_build_part; 2]);
+    for (k in 0..2) {
+        let p = borrow mut parts[k];
+        p.index = truncate<u32>(k + 1);
+        p.first_lba = lay[2 * k];
+        p.last_lba = lay[2 * k + 1];
+        p.kind = if (k == 0) gpt_type_esp else gpt_type_cosmo_root;
+        p.uuid.copyFrom(id[16 + 16 * k..32 + 16 * k]);
+    }
+    if (!gpt_build(ss, n, ids, borrow BUILD_PARTS as *[gpt_build_part; 2] as *gpt_build_part, 2, head, tail)) {
+        return false;
+    }
+    BUILT_HEAD = head as *u8;
+    BUILT_TAIL = tail as *u8;
+    BUILT_SS = ss;
+    BUILT_N = n;
+    let t = tb();
+    var why = "\0".ptr as *CChar;
+    if (gpt_parse(
+        ss, n, builtRead, 0 as *mut void, borrow mut t.scratch as *mut [u8; 36864] as *mut void,
+        borrow mut t.check as *mut gpt_table, borrow mut why as *mut *CChar,
+    ) != GPT_OK || t.check.nparts != 2) {
+        return false;
+    }
+    gpt_guid_format(borrow parts[1].uuid as *[u8; 16] as *u8, rootUuid);
+    return true;
+}
+
+/// install_has_table: whether a disk (`n` sectors of `ss` bytes, through `read`) has a GPT header where either copy
+/// belongs -- a table cosmo-install's whole-disk install replaces only under --force.
+/// Safety: `read` has gpt_parse's contract.
+@export("install_has_table")
+unsafe fn hasTable(ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void) -> bool {
+    let t = tb();
+    let ssz = ss as usize;
+    if (ssz > SECTOR_MAX) {
+        return false;
+    }
+    for (k in 0..2) {
+        let lba = if (k == 0) 1 else n - 1;
+        if (readInto(read, ctx, lba, 1, mut t.mbr[..ssz]) && t.mbr[..8] == "EFI PART".bytes()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- --list ----
+
+/// install_list_print: --list. The devices' table as cosmo-install printed it -- name, disk, sectors, sector size and
+/// flags -- with each partition's type (type=...) among the flags, then each disk's free stretches of at least 1 MiB,
+/// indented, so a line that begins with a name is still a device. `read` reads a disk, its context the disk's record.
+/// Safety: `devs` holds `ndevs` records; `read` has gpt_parse's contract.
+@export("install_list_print")
+unsafe fn listPrint(devs: *mut cosmo_blkctl_dev, ndevs: u32, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32) {
+    var buffer = [0u8; 256];
+    var head = TextWriter.create(mut buffer[..]);
+    padRight(mut head, "NAME".bytes(), 12);
+    head.text(" ");
+    padRight(mut head, "DISK".bytes(), 10);
+    head.text("      SECTORS SECTOR  FLAGS\n");
+    out(borrow head);
+    for (i in 0..ndevs as usize) {
+        let d = Ptr.toBorrow(devs.add(i) as *cosmo_blkctl_dev);
+        var line = TextWriter.create(mut buffer[..]);
+        padRight(mut line, nameOf(borrow d.name), 12);
+        line.text(" ");
+        let disk = nameOf(borrow d.disk);
+        padRight(mut line, if (disk.length > 0) disk else "-".bytes(), 10);
+        line.text(" ");
+        padLeft(mut line, d.sectors, 12);
+        line.text(" ");
+        padLeft(mut line, d.sector_size as u64, 6);
+        line.text("  ");
+        if ((d.flags & FLAG_RDONLY) != 0) {
+            line.text("ro ");
+        }
+        if ((d.flags & FLAG_BOOT) != 0) {
+            line.text("boot ");
+        }
+        if ((d.flags & FLAG_MOUNTED) != 0) {
+            line.text("mounted ");
+        }
+        if ((d.flags & FLAG_TEST) != 0) {
+            line.text("test ");
+        }
+        if ((d.flags & FLAG_PART) != 0) {
+            line.text("type=");
+            line.bytes(typeName(borrow d.kind));
+            line.text(" partuuid=");
+            var text = [0u8; 37];
+            gpt_guid_format(borrow d.uuid as *[u8; 16] as *u8, borrow mut text as *mut [u8; 37] as *mut CChar);
+            line.bytes(text[..36]);
+        }
+        line.text("\n");
+        out(borrow line);
+    }
+    // The disks' free space, from their tables.
+    let t = tb();
+    for (i in 0..ndevs as usize) {
+        let d = Ptr.toBorrow(devs.add(i) as *cosmo_blkctl_dev);
+        if ((d.flags & FLAG_PART) != 0 || (d.sector_size != 512 && d.sector_size != 4096)) {
+            continue;
+        }
+        var why = "\0".ptr as *CChar;
+        let r = gpt_parse(
+            d.sector_size, d.sectors, read, (devs.add(i)) as *mut void,
+            borrow mut t.scratch as *mut [u8; 36864] as *mut void, borrow mut t.check as *mut gpt_table,
+            borrow mut why as *mut *CChar,
+        );
+        if (r != GPT_OK) {
+            continue;
+        }
+        var gaps = [Gap { first: 0, last: 0 }; 33];
+        let ng = gapsOf(borrow t.check, d.sector_size, mut gaps);
+        for (k in 0..ng) {
+            var line = TextWriter.create(mut buffer[..]);
+            line.text("  free on ");
+            line.bytes(nameOf(borrow d.name));
+            line.text(": sectors ");
+            line.decimal(gaps[k].first);
+            line.text("-");
+            line.decimal(gaps[k].last);
+            line.text(" (");
+            line.decimal((gaps[k].last - gaps[k].first + 1) * d.sector_size as u64 / ALIGN_BYTES);
+            line.text(" MiB)\n");
+            out(borrow line);
+        }
+    }
+}
+
+// ---- --size ----
+
+/// install_size_parse: a size as --size takes it -- digits, then K, M, G or T (powers of 1024), with or without a
+/// trailing "iB" or "B" -- in bytes; 0 for anything else, or a size that does not fit.
+/// Safety: `text` is terminated text.
+@export("install_size_parse")
+unsafe fn sizeParse(text: *CChar) -> u64 {
+    let s = Slice.fromRaw(text as *u8, strlen(text));
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < s.length && s[i] >= '0' as u8 && s[i] <= '9' as u8) {
+        let d = (s[i] - '0' as u8) as u64;
+        if (v > (U64_MAX - d) / 10) {
+            return 0;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    if (i == 0) {
+        return 0;
+    }
+    var shift: u32 = 0;
+    if (i < s.length) {
+        let c = s[i] | 0x20;
+        shift = if (c == 'k' as u8) 10 else if (c == 'm' as u8) 20 else if (c == 'g' as u8) 30
+            else if (c == 't' as u8) 40 else 99;
+        if (shift == 99) {
+            return 0;
+        }
+        i += 1;
+        let rest = s[i..];
+        if (!(rest.length == 0 || rest == "B".bytes() || rest == "iB".bytes())) {
+            return 0;
+        }
+    }
+    if (shift > 0 && v > (U64_MAX >> shift)) {
+        return 0;
+    }
+    return v << shift;
+}

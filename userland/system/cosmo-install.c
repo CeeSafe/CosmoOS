@@ -4,6 +4,11 @@
  *
  *   cosmo-install --list            the block devices, as /dev/blkctl sees them
  *   cosmo-install [--force] DEVICE  install on DEVICE (a whole disk)
+ *   cosmo-install --free [--size SIZE] DEVICE
+ *                                   install beside DEVICE's partitions: an ESP
+ *                                   and the root added to its table in its
+ *                                   largest free stretch, or SIZE of it
+ *                                   (install_table.cee)
  *   cosmo-install [--force] DEVICE --mirror DEVICE2
  *                                   the same on both disks, the root a two-way
  *                                   mirror of their root partitions (roadmap
@@ -76,6 +81,17 @@
 #define ROOT_LABEL "cosmo-root"            /* the root filesystem's name, as blkid prints it (S6) */
 
 static int g_ctl = -1;
+/* install_table.cee's exports. */
+int install_free_plan(uint32_t ss, uint64_t n, gpt_read_fn read, void *ctx, uint64_t esp_sectors,
+                      uint64_t want_sectors, const uint8_t *uuids, uint64_t *plan);
+int install_free_write(int (*write)(void *, uint64_t, uint32_t, const void *), void *ctx, bool original);
+const char *install_free_why(void);
+void install_list_print(struct cosmo_blkctl_dev *devs, uint32_t ndevs, gpt_read_fn read);
+uint64_t install_size_parse(const char *text);
+bool install_whole_build(uint32_t ss, uint64_t n, const uint8_t *ids, const uint64_t *layout, uint8_t *head,
+                         uint8_t *tail, char *root_uuid);
+bool install_has_table(uint32_t ss, uint64_t n, gpt_read_fn read, void *ctx);
+int install_copy_file(const char *src, const char *dst, uint32_t mode);   /* install_copy.cee */
 static uint8_t g_io[sizeof(struct cosmo_blkctl) + CHUNK];
 static uint8_t g_res[COSMO_BLKCTL_IO_MAX];   /* a CHUNK's READ (and the list): 256 KiB since c423d30b */
 
@@ -163,6 +179,19 @@ static int dev_read(const struct cosmo_blkctl_dev *d, uint64_t off, void *buf, s
     return 0;
 }
 
+/* Sectors of the disk `ctx` names, for install_table.cee. */
+static int disk_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
+{
+    const struct cosmo_blkctl_dev *d = ctx;
+    return dev_read(d, lba * d->sector_size, buf, (size_t)count * d->sector_size);
+}
+
+static int disk_write(void *ctx, uint64_t lba, uint32_t count, const void *buf)
+{
+    const struct cosmo_blkctl_dev *d = ctx;
+    return dev_write(d, lba * d->sector_size, buf, (size_t)count * d->sector_size);
+}
+
 /* --- GUIDs ------------------------------------------------------------------ */
 
 /* Random version-4 GUIDs from the 16 bytes the kernel put on this
@@ -189,47 +218,6 @@ static int new_guid(uint8_t out[16])
 
 /* --- copying the system ------------------------------------------------------- */
 
-static uint8_t g_buf[16384];
-
-static int copy_file(const char *src, const char *dst, uint32_t mode)
-{
-    int in = open(src, O_RDONLY);
-    if (in < 0) {
-        fprintf(stderr, "cosmo-install: %s: %s\n", src, strerror(errno));
-        return -1;
-    }
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 07777);
-    if (out < 0) {
-        fprintf(stderr, "cosmo-install: %s: %s\n", dst, strerror(errno));
-        close(in);
-        return -1;
-    }
-    int rc = 0;
-    for (;;) {
-        ssize_t n = read(in, g_buf, sizeof(g_buf));
-        if (n <= 0) {
-            if (n < 0)
-                rc = -1;
-            break;
-        }
-        for (ssize_t done = 0; done < n;) {
-            ssize_t w = write(out, g_buf + done, (size_t)(n - done));
-            if (w <= 0) {
-                rc = -1;
-                break;
-            }
-            done += w;
-        }
-        if (rc)
-            break;
-    }
-    if (rc)
-        fprintf(stderr, "cosmo-install: copying %s: %s\n", src, strerror(errno));
-    close(in);
-    close(out);
-    return rc;
-}
-
 static unsigned g_files, g_dirs;
 
 static int copy_tree(const char *src, const char *dst)
@@ -249,7 +237,11 @@ static int copy_tree(const char *src, const char *dst)
     }
     if (S_ISREG(st.st_type)) {
         g_files++;
-        return copy_file(src, dst, st.st_mode);
+        int rc = install_copy_file(src, dst, st.st_mode);
+        if (rc)
+            fprintf(stderr, "cosmo-install: %s %s: %s\n", rc == -2 ? "creating" : "copying", rc == -2 ? dst : src,
+                    strerror(errno));
+        return rc ? -1 : 0;
     }
     if (!S_ISDIR(st.st_type))
         return 0;   /* device nodes, FIFOs and sockets belong to a running system, not an installed one */
@@ -445,6 +437,7 @@ static int populate(void)
 /* --- the install ---------------------------------------------------------------- */
 
 static bool g_mounted;
+static bool g_free;   /* --free: a failure puts the disk's own table back */
 /* The disks being written (two for --mirror): a failure wipes the table of
  * each one written so far. */
 static bool g_table_written[2];
@@ -465,61 +458,24 @@ static int fail(const char *what, int err)
         const struct cosmo_blkctl_dev *t = g_target[k];
         if (!g_table_written[k] || t == NULL)
             continue;
-        /* No half-installed disk that looks like a system: the table goes. */
+        /* No half-installed disk that looks like a system: the table goes,
+         * or, beside other partitions, is the one the disk had. */
         uint32_t ss = t->sector_size;
+        if (g_free && install_free_write(disk_write, (void *)(uintptr_t)t, true) < 0)
+            fprintf(stderr, "cosmo-install: %s: its partition table could not be put back\n", t->name);
         memset(g_head, 0, sizeof(g_head));
-        dev_write(t, 0, g_head, (size_t)GPT_BUILD_HEAD_SECTORS(ss) * ss);
-        dev_write(t, (t->sectors - GPT_BUILD_TAIL_SECTORS(ss)) * ss, g_head, (size_t)GPT_BUILD_TAIL_SECTORS(ss) * ss);
+        for (int k2 = 0; !g_free && k2 < 2; k2++)
+            dev_write(t, k2 ? (t->sectors - GPT_BUILD_TAIL_SECTORS(ss)) * ss : 0, g_head,
+                      (size_t)(k2 ? GPT_BUILD_TAIL_SECTORS(ss) : GPT_BUILD_HEAD_SECTORS(ss)) * ss);
         ctl(COSMO_BLKCTL_FLUSH, t->name, 0, 0, NULL, 0, NULL);
         ctl(COSMO_BLKCTL_RESCAN, t->name, 0, 0, NULL, 0, NULL);
     }
     return 1;
 }
 
-/* gpt_parse over the table about to be written, from memory. */
-struct mem_disk {
-    uint32_t ss;
-    uint64_t n;
-};
-
-static int mem_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
-{
-    const struct mem_disk *d = ctx;
-    uint64_t head = GPT_BUILD_HEAD_SECTORS(d->ss), tail0 = d->n - GPT_BUILD_TAIL_SECTORS(d->ss);
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t *out = (uint8_t *)buf + (size_t)i * d->ss;
-        uint64_t s = lba + i;
-        if (s < head)
-            memcpy(out, g_head + s * d->ss, d->ss);
-        else if (s >= tail0 && s < d->n)
-            memcpy(out, g_tail + (s - tail0) * d->ss, d->ss);
-        else
-            memset(out, 0, d->ss);
-    }
-    return 0;
-}
-
-static bool has_table(const struct cosmo_blkctl_dev *d, uint8_t *sec)
-{
-    if (dev_read(d, d->sector_size, sec, d->sector_size) == 0 && memcmp(sec, "EFI PART", 8) == 0)
-        return true;
-    return dev_read(d, (d->sectors - 1) * d->sector_size, sec, d->sector_size) == 0 && memcmp(sec, "EFI PART", 8) == 0;
-}
-
 static void print_list(void)
 {
-    printf("%-12s %-10s %12s %6s  %s\n", "NAME", "DISK", "SECTORS", "SECTOR", "FLAGS");
-    for (unsigned i = 0; i < g_ndevs; i++) {
-        const struct cosmo_blkctl_dev *d = &g_devs[i];
-        char uuid[GPT_GUID_TEXT] = "";
-        if (d->flags & COSMO_BLKCTL_PART)
-            gpt_guid_format(d->uuid, uuid);
-        printf("%-12s %-10s %12llu %6u  %s%s%s%s%s%s\n", d->name, d->disk[0] ? d->disk : "-",
-               (unsigned long long)d->sectors, d->sector_size,
-               (d->flags & COSMO_BLKCTL_RDONLY) ? "ro " : "", (d->flags & COSMO_BLKCTL_BOOT) ? "boot " : "",
-               (d->flags & COSMO_BLKCTL_MOUNTED) ? "mounted " : "", (d->flags & COSMO_BLKCTL_TEST) ? "test " : "",
-               uuid[0] ? "partuuid=" : "", uuid);
-    }
+    install_list_print(g_devs, g_ndevs, disk_read);
 }
 
 /* One disk the install writes: checked, partitioned like the other, and
@@ -528,7 +484,7 @@ struct target {
     char name[COSMO_BLKCTL_NAME];
     uint32_t ss;
     uint64_t sectors;
-    uint64_t esp_first, esp_last, root_first, root_last;
+    uint64_t esp_first, esp_last, root_first, root_last, esp_index, root_index;
     char root[COSMO_BLKCTL_NAME];
     char root_uuid[GPT_GUID_TEXT];
 };
@@ -550,7 +506,7 @@ static const struct cosmo_blkctl_dev *boot_dev(void)
 }
 
 /* 0, or 3 with the reason said. */
-static int check_target(const char *name, bool force, struct target *out)
+static int check_target(const char *name, bool force, struct target *out, uint64_t want)
 {
     const struct cosmo_blkctl_dev *boot = boot_dev();
     const struct cosmo_blkctl_dev *t = find_dev(name);
@@ -576,6 +532,25 @@ static int check_target(const char *name, bool force, struct target *out)
     out->esp_last = out->esp_first + (esp_bytes + ss - 1) / ss - 1;
     out->root_first = (out->esp_last + 1 + align - 1) / align * align;
     out->root_last = t->sectors > GPT_BUILD_TAIL_SECTORS(ss) + 1 ? gpt_build_last_usable(ss, t->sectors) : 0;
+    out->esp_index = 1;
+    out->root_index = 2;
+    uint8_t ids[32];
+    uint64_t plan[6];
+    if (refuse == NULL && g_free) {
+        /* In use (a partition open, or the disk a VM's) if it cannot be rescanned now. */
+        if (ctl(COSMO_BLKCTL_RESCAN, t->name, 0, 0, NULL, 0, NULL) < 0 || list_devices() < 0 ||
+            (t = find_dev(name)) == NULL)
+            refuse = "is in use; nothing on it may be open";
+        else if (new_guid(ids) || new_guid(ids + 16) ||
+                 install_free_plan(ss, t->sectors, disk_read, (void *)(uintptr_t)t, out->esp_last - out->esp_first + 1,
+                                   want / ss, ids, plan) != 0)
+            refuse = install_free_why();
+        else {
+            out->esp_index = plan[0], out->esp_first = plan[1], out->esp_last = plan[2];
+            out->root_index = plan[3], out->root_first = plan[4], out->root_last = plan[5];
+            gpt_guid_format(ids + 16, out->root_uuid);
+        }
+    }
     if (refuse == NULL &&
         (out->root_last <= out->root_first || (out->root_last - out->root_first + 1) * ss < MIN_ROOT_BYTES))
         refuse = "is too small";
@@ -583,7 +558,7 @@ static int check_target(const char *name, bool force, struct target *out)
         fprintf(stderr, "cosmo-install: %s %s\n", t->name, refuse);
         return 3;
     }
-    if (has_table(t, g_buf) && !force) {
+    if (!g_free && install_has_table(ss, t->sectors, disk_read, (void *)(uintptr_t)t) && !force) {
         fprintf(stderr, "cosmo-install: %s already has a partition table; --force replaces it\n", t->name);
         return 3;
     }
@@ -597,35 +572,31 @@ static int check_target(const char *name, bool force, struct target *out)
  * the disk, then written (backup first, primary last: until the primary
  * lands the disk has no table the kernel accepts), rescanned, and the
  * boot ESP copied into partition 1. */
+static int place_target(struct target *tg, unsigned idx, int rc);
 static int prepare_target(struct target *tg, unsigned idx)
 {
-    uint8_t disk_guid[16];
-    struct gpt_build_part parts[2];
-    memset(parts, 0, sizeof(parts));
-    if (new_guid(disk_guid) || new_guid(parts[0].uuid) || new_guid(parts[1].uuid)) {
-        fprintf(stderr, "cosmo-install: no random bytes from the kernel (COSMO_AT_RANDOM)\n");
-        return 1;
-    }
-    parts[0].index = 1;
-    parts[0].first_lba = tg->esp_first;
-    parts[0].last_lba = tg->esp_last;
-    memcpy(parts[0].type, gpt_type_esp, 16);
-    parts[1].index = 2;
-    parts[1].first_lba = tg->root_first;
-    parts[1].last_lba = tg->root_last;
-    memcpy(parts[1].type, gpt_type_cosmo_root, 16);
+    if (g_free)
+        return place_target(tg, idx, install_free_write(disk_write, (void *)(uintptr_t)find_dev(tg->name), false));
+    uint8_t ids[48];
+    uint64_t layout[4] = { tg->esp_first, tg->esp_last, tg->root_first, tg->root_last };
     uint32_t ss = tg->ss;
-    if (!gpt_build(ss, tg->sectors, disk_guid, parts, 2, g_head, g_tail))
+    if (new_guid(ids) || new_guid(ids + 16) || new_guid(ids + 32) ||
+        !install_whole_build(ss, tg->sectors, ids, layout, g_head, g_tail, tg->root_uuid))
         return fail("cannot lay out the partition table", 0);
-    static uint8_t scratch[GPT_SCRATCH_BYTES];
-    static struct gpt_table check;
-    const char *why = "";
-    struct mem_disk md = { ss, tg->sectors };
-    if (gpt_parse(ss, tg->sectors, mem_read, &md, scratch, &check, &why) != GPT_OK || check.nparts != 2) {
-        fprintf(stderr, "cosmo-install: the table built does not parse: %s\n", why);
-        return 1;
-    }
-    gpt_guid_format(parts[1].uuid, tg->root_uuid);
+    const struct cosmo_blkctl_dev *t = find_dev(tg->name);
+    if (t == NULL)
+        return fail("the disk went away", 0);
+    int rc = dev_write(t, (tg->sectors - GPT_BUILD_TAIL_SECTORS(ss)) * ss, g_tail,
+                       (size_t)GPT_BUILD_TAIL_SECTORS(ss) * ss);
+    if (rc == 0)
+        rc = dev_write(t, 0, g_head, (size_t)GPT_BUILD_HEAD_SECTORS(ss) * ss);
+    return place_target(tg, idx, rc);
+}
+
+/* The table written (`rc` its result): flushed, rescanned, and the boot
+ * ESP copied into the new ESP. */
+static int place_target(struct target *tg, unsigned idx, int rc)
+{
     printf("cosmo-install: %s: esp sectors %llu-%llu, root sectors %llu-%llu\n", tg->name,
            (unsigned long long)tg->esp_first, (unsigned long long)tg->esp_last, (unsigned long long)tg->root_first,
            (unsigned long long)tg->root_last);
@@ -635,10 +606,6 @@ static int prepare_target(struct target *tg, unsigned idx)
         return fail("the disk went away", 0);
     g_target[idx] = t;
     g_table_written[idx] = true;
-    int rc = dev_write(t, (tg->sectors - GPT_BUILD_TAIL_SECTORS(ss)) * ss, g_tail,
-                       (size_t)GPT_BUILD_TAIL_SECTORS(ss) * ss);
-    if (rc == 0)
-        rc = dev_write(t, 0, g_head, (size_t)GPT_BUILD_HEAD_SECTORS(ss) * ss);
     if (rc == 0)
         rc = (int)ctl(COSMO_BLKCTL_FLUSH, t->name, 0, 0, NULL, 0, NULL);
     if (rc < 0)
@@ -648,11 +615,12 @@ static int prepare_target(struct target *tg, unsigned idx)
     if (n != (long)sizeof(rs))
         return fail("rescanning the partitions", n < 0 ? (int)n : EIO);
     memcpy(&rs, g_res, sizeof(rs));
-    if (rs.partitions != 2 || list_devices() < 0)
+    if (rs.partitions < 2 || list_devices() < 0)
         return fail("the new partitions did not appear", 0);
     for (unsigned k = 0; k <= idx; k++)
         g_target[k] = find_dev(k == idx ? tg->name : g_target_name[k]);   /* the list was re-read */
-    const struct cosmo_blkctl_dev *esp = find_part(tg->name, 1), *root = find_part(tg->name, 2);
+    const struct cosmo_blkctl_dev *esp = find_part(tg->name, (uint32_t)tg->esp_index);
+    const struct cosmo_blkctl_dev *root = find_part(tg->name, (uint32_t)tg->root_index);
     const struct cosmo_blkctl_dev *boot = boot_dev();
     if (g_target[idx] == NULL || esp == NULL || root == NULL || boot == NULL)
         return fail("the new partitions did not appear", 0);
@@ -752,7 +720,8 @@ static int key_file_write(const struct cosmo_blkctl_dev *esp, const struct crypt
     return rc;
 }
 
-static int install(const char *target_name, const char *mirror_name, bool force, bool encrypt, bool key_file)
+static int install(const char *target_name, const char *mirror_name, bool force, bool encrypt, bool key_file,
+                   uint64_t want)
 {
     if (list_devices() < 0)
         return fail("cannot list the block devices", errno);
@@ -773,9 +742,9 @@ static int install(const char *target_name, const char *mirror_name, bool force,
     }
     static struct target tg[2];
     unsigned n = mirror_name ? 2 : 1;
-    int rc = check_target(target_name, force, &tg[0]);
+    int rc = check_target(target_name, force, &tg[0], want);
     if (rc == 0 && mirror_name) {
-        rc = check_target(mirror_name, force, &tg[1]);
+        rc = check_target(mirror_name, force, &tg[1], want);
         if (rc == 0 && strcmp(tg[0].name, tg[1].name) == 0) {
             fprintf(stderr, "cosmo-install: --mirror names %s twice\n", tg[0].name);
             rc = 3;
@@ -813,7 +782,7 @@ static int install(const char *target_name, const char *mirror_name, bool force,
         rc = blkdevs_format_keyed(tg[0].root, n == 2 ? tg[1].root : NULL, "cosmofs", ROOT_LABEL, cr.uuid, cr.master,
                                   cr.slot);
         for (unsigned k = 0; k < n && rc == 0 && key_file; k++) {
-            const struct cosmo_blkctl_dev *esp = find_part(tg[k].name, 1);
+            const struct cosmo_blkctl_dev *esp = find_part(tg[k].name, (uint32_t)tg[k].esp_index);
             rc = esp == NULL ? -ENODEV : key_file_write(esp, &cr);
         }
         crypt_wipe(&cr);
@@ -833,7 +802,7 @@ static int install(const char *target_name, const char *mirror_name, bool force,
         return fail("copying the system", 0);
     /* The record is checked against the root's files, never trusted, and
      * cosmo-upgrade writes a missing one: an install without it is whole. */
-    const struct cosmo_blkctl_dev *esp = find_part(tg[0].name, 1);
+    const struct cosmo_blkctl_dev *esp = find_part(tg[0].name, (uint32_t)tg[0].esp_index);
     if (esp == NULL || write_root_set(esp) < 0)
         fprintf(stderr, "cosmo-install: the root's record of its base system was not written; cosmo-upgrade "
                         "writes it\n");
@@ -866,6 +835,7 @@ int main(int argc, char **argv)
 {
     bool force = false, list = false, bad = false, encrypt = false, key_file = false;
     const char *target = NULL, *mirror = NULL;
+    uint64_t want = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--force") == 0)
             force = true;
@@ -875,6 +845,10 @@ int main(int argc, char **argv)
             encrypt = true;
         else if (strcmp(argv[i], "--key-file") == 0)
             key_file = true;
+        else if (strcmp(argv[i], "--free") == 0)
+            g_free = true;
+        else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc && want == 0)
+            bad = (want = install_size_parse(argv[++i])) == 0;
         else if (strcmp(argv[i], "--mirror") == 0 && i + 1 < argc && mirror == NULL)
             mirror = argv[++i];
         else if (argv[i][0] != '-' && target == NULL)
@@ -882,9 +856,10 @@ int main(int argc, char **argv)
         else
             bad = true;
     }
-    if (bad || (!list && target == NULL) || (list && (target || mirror || encrypt)) || (key_file && !encrypt)) {
+    if (bad || (!list && target == NULL) || (list && (target || mirror || encrypt || g_free)) || (key_file && !encrypt) ||
+        (want && !g_free) || (g_free && (mirror || force))) {
         fprintf(stderr, "usage: cosmo-install --list | cosmo-install [--encrypt [--key-file]] [--force] DEVICE "
-                        "[--mirror DEVICE2]\n");
+                        "[--mirror DEVICE2] | cosmo-install [--encrypt [--key-file]] --free [--size SIZE] DEVICE\n");
         return 2;
     }
     g_ctl = open("/dev/blkctl", O_RDWR);
@@ -900,7 +875,7 @@ int main(int argc, char **argv)
         print_list();
         return 0;
     }
-    int rc = install(target, mirror, force, encrypt, key_file);
+    int rc = install(target, mirror, force, encrypt, key_file, want);
     close(g_ctl);
     return rc;
 }
