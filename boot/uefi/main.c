@@ -105,34 +105,6 @@ out:
     return st;
 }
 
-/*
- * The GPT partition the loader was read from: the hard-drive node of its
- * device's path (UEFI 2.10 §10.3.5.1). False for a volume that has no
- * partition table, or a partition table that is not GPT -- the kernel
- * then knows no boot partition, which is not an error.
- */
-static bool find_boot_partuuid(EFI_HANDLE device, uint8_t out[16])
-{
-    EFI_GUID dp_guid = EFI_DEVICE_PATH_PROTOCOL_GUID;
-    void *path = NULL;
-    if (EFI_ERROR(g_bs->HandleProtocol(device, &dp_guid, &path)) || path == NULL)
-        return false;
-    const uint8_t *node = path;
-    /* A path is short; the bound only stops a malformed one walking off. */
-    for (unsigned i = 0; i < 64; i++) {
-        uint16_t len = (uint16_t)(node[2] | (node[3] << 8));
-        if (node[0] == EFI_DP_TYPE_END || len < 4)
-            return false;
-        if (node[0] == EFI_DP_TYPE_MEDIA && node[1] == EFI_DP_MEDIA_HARDDRIVE && len >= EFI_DP_HD_LENGTH &&
-            node[EFI_DP_HD_MBRTYPE] == EFI_DP_HD_MBR_GPT && node[EFI_DP_HD_SIGTYPE] == EFI_DP_HD_SIG_GUID) {
-            memcpy(out, node + EFI_DP_HD_SIGNATURE, 16);
-            return true;
-        }
-        node += len;
-    }
-    return false;
-}
-
 static uint64_t find_acpi_rsdp(void)
 {
     EFI_GUID acpi20 = EFI_ACPI_20_TABLE_GUID;
@@ -508,8 +480,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         }
     }
     uint8_t boot_partuuid[16];
-    bool have_partuuid = find_boot_partuuid(self->DeviceHandle, boot_partuuid);
+    bool have_partuuid = boot_partition_guid(g_st, self->DeviceHandle, boot_partuuid);
     lputs(have_partuuid ? "boot volume: a GPT partition\n" : "boot volume: no GPT partition\n");
+    boot_entry_register(g_st, g_image);
 
     struct elf_image img;
     status = elf_load(file, file_size, &img, &type_fallback);

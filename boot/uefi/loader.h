@@ -100,6 +100,10 @@ EFI_STATUS alloc_pages_low(UINTN pages, uint32_t type, EFI_PHYSICAL_ADDRESS *out
 /* Whether the firmware named `vendor` (FirmwareVendor) must not be given the
  * loader-defined memory types: all but EDK II (memory_types.cee). */
 bool firmware_breaks_on_os_types(const CHAR16 *vendor);
+/* boot_entry.cee: the boot partition's GUID, and the firmware's boot entry
+ * for each CosmoOS copy (docs/boot/design.md, "The boot entry"). */
+bool boot_partition_guid(EFI_SYSTEM_TABLE *st, EFI_HANDLE device, uint8_t *out);
+void boot_entry_register(EFI_SYSTEM_TABLE *st, EFI_HANDLE image);
 
 /* elf.c */
 #define ELF_MAX_SEGMENTS 8
