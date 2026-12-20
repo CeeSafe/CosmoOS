@@ -757,7 +757,17 @@ and any readiness protocol.
 ## The installer (`userland/system/cosmo-install.c`)
 
 Roadmap M2. Non-interactive; everything through `/dev/blkctl`
-(`docs/kernel-services/vfs/design.md`, "The block-device channel").
+(`docs/kernel-services/vfs/design.md`, "The block-device channel"). Its
+partition tables are `install_table.cee`'s (CeeSafe, linked in and
+host-tested): `--list`, the whole disk's new table, and `--free`'s edit of
+an existing one; its file copy is `install_copy.cee`'s.
+
+`--list` prints each device's name, disk, sectors, sector size and flags,
+with each partition's type among the flags (`type=esp`, `ms-reserved`,
+`ms-basic-data`, `ms-recovery`, `linux`, `linux-swap`, `linux-lvm`,
+`cosmo-root` or `other`), then, indented, each disk's free stretches of at
+least 1 MiB (`  free on DISK: sectors A-B (N MiB)`), so a line that begins
+with a name is still a device.
 
 1. List the devices. The source ESP is the partition flagged `BOOT` (the
    one the loader was read from); without one there is nothing to copy
@@ -798,7 +808,33 @@ Roadmap M2. Non-interactive; everything through `/dev/blkctl`
 
 Any failure after the table was written unmounts what it mounted and
 wipes both copies of the table, so a failed install never leaves a disk
-that looks bootable. The installer writes no FAT, but for one file below:
+that looks bootable (`--free` puts the disk's own table back instead).
+
+**`--free [--size SIZE]`** installs beside a disk's partitions rather
+than over them (the owner's request, 2026-12-20: Windows on the same
+disk). The disk must have a table the kernel reads (one without a table
+is installed on whole, without `--free`); it must not be mounted, and is
+`RESCAN`ned first, so a disk with anything open on it is refused before a
+sector is written. `install_free_plan` reads both copies of the table raw
+and finds the largest free stretch, each starting on 1 MiB, between the
+usable range's ends and the partitions; the ESP (the boot ESP's size) goes
+at its start and the root from the next MiB to its end, or to `SIZE` (`K`,
+`M`, `G`, `T`, powers of 1024) from its start. Smaller than the ESP and a
+32 MiB root, or than `SIZE`, is refused with the stretch's size. The two
+partitions take the first two unused entries (their type all zeros), named
+`EFI system partition` and `CosmoOS root`; each copy's entry-array CRC and
+header CRC are computed again and no other byte of either copy changes,
+so names, attributes and fields the parser does not read are kept, which
+a rebuilt table (`gpt_build`) would lose. The edited table is parsed from
+memory, and must give the old partitions exactly and the two new ones,
+before the backup copy and then the primary are written. Steps 3 to 6
+follow, with the ESP and root at their entry numbers. `--free` takes
+`--encrypt`, not `--mirror` or `--force`.
+
+The installed copy boots when the firmware starts its loader: on a disk
+whose other ESP holds the firmware's default loader (Windows'), that
+needs a boot entry, which nothing writes yet (backlog BOOT-12); making a
+free stretch out of an existing partition is backlog USR-15. The installer writes no FAT, but for one file below:
 the ESP is the boot ESP's bytes.
 
 **`--encrypt`** (roadmap 1.2 B5; `docs/guide/encrypted-root.md`). Before

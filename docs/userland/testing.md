@@ -206,6 +206,19 @@ typed at the prompt, every serial log kept in `$(OUT)/test-install/`.
   the one printed, and partition 1 equal to the boot image's ESP in every
   sector (its signed command line says `root=boot-disk`; roadmap M5).
 
+- **alongside** (`--free`): a 512 MiB disk laid out on the host as
+  Windows lays one out -- an ESP-type partition without a file system, a
+  reserved partition, a data partition and a required recovery partition
+  at the end, every entry named, and 291 MiB free between the data and
+  the recovery partition. `--list` must show `type=ms-basic-data` and
+  `type=ms-recovery` and `free on DEV: sectors A-B (291 MiB)`;
+  `--free --size 300M` exits 3 with the stretch's size; `--free` exits 0
+  with the ESP and root as partitions 5 and 6. On the host: six
+  partitions, the new ones in the stretch, the four old entries' bytes
+  unchanged in both copies, no sector changed outside the table and the
+  new partitions, and partition 5 the boot ESP byte for byte. The disk
+  then boots alone, past the foreign ESP, into its root (`init: switched
+  to the disk root`).
 - **reboot**: the installed disk alone (`QEMU_DISKS=boot`: no scratch
   disk, no USB, the boot disk writable), the same release firmware. The
   log must show the kernel's `root: root=boot-disk is DEV` and `boot:

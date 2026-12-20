@@ -208,6 +208,31 @@ QEMU exits:
 cosmo$ exit
 ```
 
+## Installing beside another system
+
+A disk that already holds another system -- Windows, say -- keeps it:
+`--free` adds the ESP and the CosmoOS root to the disk's partition table
+in its largest free stretch and leaves every other partition and every
+byte of the table's other entries as they were. `--list` shows each
+partition's type and each disk's free space. On a laptop with Windows
+on its second disk:
+
+```text
+cosmo$ cosmo-install --list
+NAME         DISK            SECTORS SECTOR  FLAGS
+...
+ahci0p5p3    ahci0p5       248446976    512  type=ms-basic-data partuuid=...
+  free on ahci0p5: sectors ... (... MiB)
+cosmo$ cosmo-install --free ahci0p5
+```
+
+`--size 40G` takes only that much of the stretch. Make the free space
+first, from the other system (Windows: Disk Management, "Shrink Volume");
+the installer does not shrink a partition yet. Nothing on the disk may be
+in use while it installs (a virtual machine running from it included).
+The firmware starts the new copy from its ESP: on a disk whose other ESP
+holds Windows' boot manager, choose CosmoOS in the firmware's boot menu.
+
 ## The disk layout
 
 `disk.img` is now a GPT disk with two partitions:

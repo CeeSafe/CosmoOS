@@ -1,0 +1,61 @@
+// install_copy.cee - cosmo-install's copy of one file of the running system into the new root, in CeeSafe as new
+// user code is (docs/build/ceesafe.md, "User programs"; moved from cosmo-install.c). It imports the system's open flags
+// and so is built for CosmoOS only, as upgrade_conf.cee is; cosmo-install says what failed, with errno.
+
+@header("fcntl.h", "unistd.h")
+extern "C" {
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    @cvalue("O_RDONLY")
+    const O_RDONLY: u32 = 0;
+    @cvalue("O_WRONLY")
+    const O_WRONLY: u32 = 1;
+    @cvalue("O_CREAT")
+    const O_CREAT: u32 = 0x40;
+    @cvalue("O_TRUNC")
+    const O_TRUNC: u32 = 0x200;
+}
+
+/// The copy's buffer.
+static mut BUF: [u8; 16384] = [0; 16384];
+
+/// install_copy_file: the file at `src` to a new file at `dst` with `mode`'s permission bits. 0; -1 when `src` cannot
+/// be opened, -2 when `dst` cannot be created, -3 when a read or a write failed (errno says why, each time).
+/// Safety: `src` and `dst` are terminated strings; the caller is one thread (the buffer is a static).
+@export("install_copy_file")
+unsafe fn copyFile(src: *CChar, dst: *CChar, mode: u32) -> i32 {
+    let fin = open(src, truncate<i32>(O_RDONLY));
+    if (fin < 0) {
+        return -1;
+    }
+    let fout = open(dst, truncate<i32>(O_WRONLY | O_CREAT | O_TRUNC), mode & 0o7777);
+    if (fout < 0) {
+        let _ = close(fin);
+        return -2;
+    }
+    let buf = borrow mut BUF as *mut [u8; 16384] as *mut u8;
+    var rc: i32 = 0;
+    while (rc == 0) {
+        let n = read(fin, buf as *mut void, 16384);
+        if (n <= 0) {
+            if (n < 0) {
+                rc = -3;
+            }
+            break;
+        }
+        var done: isize = 0;
+        while (done < n) {
+            let w = write(fout, buf.add(truncate<usize>(done)) as *void, truncate<usize>(n - done));
+            if (w <= 0) {
+                rc = -3;
+                break;
+            }
+            done += w;
+        }
+    }
+    let _ = close(fin);
+    let _ = close(fout);
+    return rc;
+}

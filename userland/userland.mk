@@ -52,7 +52,8 @@ PROG_DIR_cosmo-key := system
 PROG_EXTRA_SRCS_cosmo-key := userland/lib/argon2.c userland/lib/blake2b.c userland/lib/chacha20.c userland/lib/keyslot.c \
 	userland/lib/fskey.c userland/lib/rootsnap.c userland/lib/secret.c userland/system/blkdevs.c userland/system/upgrade_fat.c
 PROG_DIR_cosmo-install := system
-PROG_EXTRA_SRCS_cosmo-install := userland/system/install_gpt.c userland/system/install_sha512.c \
+PROG_EXTRA_SRCS_cosmo-install := userland/system/install_gpt.c userland/system/install_table.c userland/system/install_copy.c \
+	userland/system/install_sha512.c \
 	userland/system/upgrade_fat.c userland/system/blkdevs.c userland/system/upgrade_be.c \
 	userland/lib/argon2.c userland/lib/blake2b.c userland/lib/chacha20.c userland/lib/keyslot.c userland/lib/secret.c
 PROG_DIR_cosmo-upgrade := system
