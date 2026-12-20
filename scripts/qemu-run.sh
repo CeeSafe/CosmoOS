@@ -39,6 +39,13 @@
 #               installer ISO: make test-images): on q35 the ICH9 AHCI's, on virt
 #               a virtio-SCSI CD drive
 #   OVMF_CODE   firmware image override
+#   QEMU_VARS   a firmware variable store, writable (the second flash
+#               device): Boot#### and BootOrder then last from one boot to
+#               the next (test-install's boot entry, backlog BOOT-12): on
+#               x86 a copy of the VARS template beside the firmware, on
+#               AArch64 64 MiB of zeros. Without it x86 firmware keeps
+#               its variables in \NvVars on the ESP and AArch64 firmware
+#               for the boot only.
 #
 # The isa-debug-exit device lets the kernel terminate QEMU with an exit
 # status: QEMU exits with (value << 1) | 1 for a write of `value`.
@@ -55,6 +62,8 @@ arch=${QEMU_ARCH:-x86_64}
 no_reboot="-no-reboot"
 [ "${QEMU_REBOOT:-0}" = "1" ] && no_reboot=""
 firmware=$("$here/find-firmware.sh" "$arch")
+vars_drive=""
+[ -n "${QEMU_VARS:-}" ] && vars_drive="-drive if=pflash,format=raw,file=$QEMU_VARS"
 
 # Every disk made here for the self-tests carries a serial beginning
 # "cosmo-test-" (virtio-blk's GET_ID, ATA IDENTIFY, NVMe Identify, the USB
@@ -346,6 +355,7 @@ if [ "$arch" = aarch64 ]; then
         -smp "${QEMU_SMP:-4}" \
         -m "${QEMU_MEM:-256M}" \
         -drive if=pflash,format=raw,readonly=on,file="$padded" \
+        $vars_drive \
         $test_devs \
         $a64_bus \
         -drive "$a64_drive,file=$image" \
@@ -382,6 +392,7 @@ exec ${QEMU_WRAP:-} qemu-system-x86_64 \
     -smp "${QEMU_SMP:-4}" \
     -m "${QEMU_MEM:-256M}" \
     -drive if=pflash,format=raw,readonly=on,file="$firmware" \
+    $vars_drive \
     -drive "$x86_drive,file=$image" \
     $test_devs \
     $nvme_devs \
