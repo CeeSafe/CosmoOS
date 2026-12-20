@@ -6,7 +6,7 @@ installer put on the disk.
 
     install_test.py --image cosmoos.img --workdir DIR [--stages install,...]
 
-Stages: `install`, then `reboot` (boot the installed disk alone -- no
+Stages: `install`, then `alongside` (see stage_alongside), then `reboot` (boot the installed disk alone -- no
 other disk attached -- check init switched to it, write /persist.txt,
 power off; boot it again, read the file back and `pkg install hello`), then `fallback` (a
 live image whose command line names the blank scratch disk as root=, and
@@ -383,6 +383,75 @@ def esp_of(image_bytes):
     raise Fail("boot image: no ESP as partition 1")
 
 
+# --- a disk laid out as Windows lays one out, on the host -----------------------------
+
+ALONG_MIB = 512
+MIB_S = (1 << 20) // SS
+WIN_PARTS = [   # (type, first MiB, last MiB or None for the last usable sector, name)
+    (ESP_TYPE, 1, 17, "EFI system partition"),
+    (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 17, 33, "Microsoft reserved partition"),
+    (uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), 33, 200, "Basic data partition"),
+    (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 491, None, ""),
+]
+
+
+def windows_disk(path, seed):
+    """A GPT disk of ALONG_MIB with WIN_PARTS (named, the recovery partition
+    required as Windows marks it), free between the data and the recovery
+    partition, every partition full of seeded bytes (the ESP no file
+    system: firmware boots past it). The table's entries' bytes."""
+    n = ALONG_MIB * MIB_S
+    data = bytearray(random_bytes(seed, ALONG_MIB << 20))
+    last_usable = n - 34
+    ents = bytearray(128 * 128)
+    for i, (typ, f, l, name) in enumerate(WIN_PARTS):
+        e = bytearray(128)
+        e[0:16] = typ.bytes_le
+        e[16:32] = uuid.UUID(int=(0x5eed << 96) + i).bytes_le
+        e[32:40] = (f * MIB_S).to_bytes(8, "little")
+        e[40:48] = ((l * MIB_S - 1) if l else last_usable).to_bytes(8, "little")
+        if i == 3:
+            e[48:56] = (1 | (1 << 63)).to_bytes(8, "little")
+        e[56:56 + 2 * len(name)] = name.encode("utf-16-le")
+        ents[i * 128:(i + 1) * 128] = e
+    data[0:SS] = bytes(SS)
+    mbr = bytearray(SS)
+    mbr[446:462] = bytes([0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF]) + (1).to_bytes(4, "little") + \
+        min(n - 1, 0xFFFFFFFF).to_bytes(4, "little")
+    mbr[510:512] = b"\x55\xaa"
+    data[0:SS] = mbr
+    disk_guid = uuid.UUID(int=0xd15c).bytes_le
+    for my, alt, elba in ((1, n - 1, 2), (n - 1, 1, n - 33)):
+        h = bytearray(SS)
+        h[0:8] = b"EFI PART"
+        h[8:12] = (0x10000).to_bytes(4, "little")
+        h[12:16] = (92).to_bytes(4, "little")
+        h[24:32] = my.to_bytes(8, "little")
+        h[32:40] = alt.to_bytes(8, "little")
+        h[40:48] = (34).to_bytes(8, "little")
+        h[48:56] = last_usable.to_bytes(8, "little")
+        h[56:72] = disk_guid
+        h[72:80] = elba.to_bytes(8, "little")
+        h[80:84] = (128).to_bytes(4, "little")
+        h[84:88] = (128).to_bytes(4, "little")
+        h[88:92] = (zlib.crc32(bytes(ents)) & 0xFFFFFFFF).to_bytes(4, "little")
+        h[16:20] = (zlib.crc32(bytes(h[:92])) & 0xFFFFFFFF).to_bytes(4, "little")
+        data[my * SS:(my + 1) * SS] = h
+        data[elba * SS:(elba + 32) * SS] = ents
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return bytes(ents)
+
+
+def random_bytes(seed, n):
+    out = bytearray()
+    block = 0
+    while len(out) < n:
+        out += zlib.compress(seed + block.to_bytes(8, "little"), 0)[-64:] * 1024
+        block += 1
+    return bytes(out[:n])
+
+
 # --- stages -----------------------------------------------------------------------
 
 def stage_install(args, results):
@@ -507,6 +576,91 @@ def stage_login_guard(b):
         b.wait_prompt("the login with root's password")
     finally:
         b.answers(True)
+
+
+def stage_alongside(args, results):
+    """`cosmo-install --free` beside Windows' partitions: on a disk laid out
+    as Windows lays one out (windows_disk), --list names the partitions'
+    types and the free stretch; --size larger than the stretch is refused
+    and leaves the disk as it was; --free adds the ESP and the root in the
+    stretch. On the host: the four old entries byte for byte (names,
+    attributes) in both copies, every sector outside the table and the new
+    partitions unchanged, the new ESP the boot ESP. Then the disk boots
+    alone into its new root, past the foreign ESP."""
+    work = args.workdir
+    # Its own live image: the scratch disks qemu-run.sh makes beside one
+    # are made once, and the kernel's tests want them as made.
+    live = os.path.join(work, "live-along")
+    os.makedirs(live, exist_ok=True)
+    image = os.path.join(live, "cosmoos.img")
+    shutil.copyfile(args.image, image)
+    target = os.path.join(work, "along.img")
+    ents0 = windows_disk(target, b"along")
+    before = open(target, "rb").read()
+    env = {
+        "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") +
+                       f" -drive if=none,id=along,format=raw,file={target} -device virtio-blk-pci,drive=along").strip(),
+    }
+    b = Boot("alongside", image, work, env, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        out = b.run("cosmo-install --list")
+        m = need(out, rf"^(\S+)\s+-\s+{ALONG_MIB * MIB_S}\s+{SS}\s", "cosmo-install --list")
+        dev = m.group(1)
+        need(out, rf"^{dev}p?3\s+{dev}\s+\d+\s+{SS}\s+type=ms-basic-data partuuid=", "--list's partition types")
+        need(out, rf"^{dev}p?4\s+{dev}\s+\d+\s+{SS}\s+type=ms-recovery ", "--list's partition types")
+        need(out, rf"^  free on {dev}: sectors {200 * MIB_S}-{491 * MIB_S - 1} \(291 MiB\)$", "--list's free space")
+        out = b.status(f"cosmo-install --free --size 300M {dev}", "big-status")
+        need(out, r"^big-status=3$", "--size beyond the free stretch")
+        need(out, rf"^cosmo-install: {dev} has 291 MiB free in one stretch; the install needs 300 MiB$",
+             "--size beyond the free stretch")
+        out = b.status(f"cosmo-install --free {dev}", "along-status")
+        need(out, r"^along-status=0$", "cosmo-install --free")
+        m = need(out, rf"^cosmo-install: installed on {dev}: esp ({dev}p?5), root ({dev}p?6), "
+                      r"partuuid ([0-9a-f-]{36})$", "cosmo-install --free")
+        partuuid = m.group(3)
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"alongside boot: QEMU exit code {rc}, expected {EXIT_SUCCESS}")
+    except Exception:
+        b.kill()
+        raise
+    data = open(target, "rb").read()
+    _, parts = parse_gpt(data)
+    if [p[0] for p in parts] != [1, 2, 3, 4, 5, 6]:
+        raise Fail(f"alongside: partitions {parts}")
+    _, t5, _, f5, l5 = parts[4]
+    _, t6, u6, f6, l6 = parts[5]
+    if (t5, t6, str(u6)) != (ESP_TYPE, ROOT_TYPE, partuuid) or f5 != 200 * MIB_S or l6 != 491 * MIB_S - 1:
+        raise Fail(f"alongside: the new partitions are {parts[4:]}")
+    n = len(data) // SS
+    for elba in (2, n - 33):
+        if data[elba * SS:elba * SS + 4 * 128] != ents0[:4 * 128]:
+            raise Fail(f"alongside: the old entries at LBA {elba} changed")
+    table = set(range(0, 34)) | set(range(n - 33, n))
+    changed = [s for s in range(n) if s not in table and not (f5 <= s <= l6) and
+               data[s * SS:(s + 1) * SS] != before[s * SS:(s + 1) * SS]]
+    if changed:
+        raise Fail(f"alongside: {len(changed)} sectors outside the table and the new partitions changed, "
+                   f"the first {changed[0]}")
+    esp_live = esp_of(open(image, "rb").read())
+    if data[f5 * SS:(l5 + 1) * SS] != esp_live:
+        raise Fail("alongside: partition 5 is not the boot ESP byte for byte")
+    results.append(f"alongside: PASS in {b.elapsed():.1f}s (--free on {dev}: esp {f5}-{l5}, root {f6}-{l6}, "
+                   "the old entries and data untouched; --size 300M refused)")
+    b = Boot("alongside-boot", target, work, {"QEMU_DISKS": "boot"}, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        log = b.text()
+        m = need(log, r"^init: switched to the disk root (\S+) \(root=boot-disk\)$", "the alongside boot")
+        need(log, r"^CosmoOS userland ready$", "the alongside boot")
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"alongside-boot: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    results.append(f"alongside: the disk boots alone into root {m.group(1)} in {b.elapsed():.1f}s")
 
 
 def stage_reboot(args, results, inst, nonce):
@@ -731,7 +885,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--stages", default="install,reboot,grow,fallback")
+    ap.add_argument("--stages", default="install,alongside,reboot,grow,fallback")
     ap.add_argument("--timeout", type=float, default=240.0, help="per boot")
     ap.add_argument("--key", help="the build's signing key (MODSIGN_KEY); the fallback stage alone needs it")
     args = ap.parse_args()
@@ -744,6 +898,8 @@ def main():
     try:
         stages = args.stages.split(",")
         inst = stage_install(args, results)
+        if "alongside" in stages:
+            stage_alongside(args, results)
         nonce = f"m2-persisted-{os.getpid()}-{int(time.time())}"
         # grow copies the disk reboot and persist wrote (it reads /persist.txt back): it runs them first.
         if "reboot" in stages or "grow" in stages:
