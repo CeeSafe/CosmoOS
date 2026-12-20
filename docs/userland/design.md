@@ -833,9 +833,12 @@ follow, with the ESP and root at their entry numbers. `--free` takes
 
 The installed copy boots when the firmware starts its loader: on a disk
 whose other ESP holds the firmware's default loader (Windows'), that
-needs a boot entry, which nothing writes yet (backlog BOOT-12); making a
-free stretch out of an existing partition is backlog USR-15. The installer writes no FAT, but for one file below:
-the ESP is the boot ESP's bytes.
+needs a boot entry, which nothing writes yet (backlog BOOT-12). A disk
+with no free stretch gets one from `cosmo-shrink` (below), which
+`--free`'s refusal names.
+
+The installer writes no FAT, but for one file below: the ESP is the boot
+ESP's bytes.
 
 **`--encrypt`** (roadmap 1.2 B5; `docs/guide/encrypted-root.md`). Before
 anything is written the installer asks for a passphrase twice on the
@@ -850,6 +853,52 @@ key file instead, sealed with BLAKE2b, and written as `\cosmo.key` at the
 root of every target's ESP (`fat_add_file`); the passphrase is slot 1.
 The installer's copies of the key and the passphrase are wiped once
 used.
+
+## Shrinking an NTFS partition (`userland/system/cosmo-shrink.cee`)
+
+Backlog USR-15 (the owner's plan, 2026-12-20): room for `cosmo-install
+--free` on a disk Windows fills, made from the live system rather than
+from Windows beforehand. `cosmo-shrink --check PARTITION` says what the
+partition's NTFS volume can give up, or why it cannot shrink;
+`cosmo-shrink --size SIZE PARTITION` shrinks the volume and its partition
+to SIZE (rounded up to 1 MiB). A whole user program in CeeSafe; the
+volume is `ntfs_shrink.cee`'s and the table `install_table.cee`'s
+(`install_shrink_plan`), both host-tested.
+
+No data moves. The volume shrinks only past its last cluster in use, as
+`$Bitmap` records it, so `--check`'s smallest size is that cluster's end
+rounded up to 1 MiB (a volume mkntfs made keeps `$MFTMirr` in its middle,
+and so shrinks to about half; one Windows made, to its last file). What
+changes is the volume's record of its own size, as ntfsresize changes it
+when nothing needs relocating:
+
+| Written, in this order | What |
+|---|---|
+| `$Volume` (record 3) in `$MFT` and in `$MFTMirr` | the dirty flag: Windows runs chkdsk at its next start, which also brings the root directory's cached sizes of `$Bitmap` and `$BadClus` up to date |
+| the sector after the new last cluster | the boot sector's backup, with the new sector count |
+| `$Bitmap`'s data | the bits past the new last cluster, to its new length, set (as Windows and ntfsresize leave them); the clusters `$Bitmap` no longer needs, clear |
+| `$Bitmap` (record 6) | its length, ((clusters + 7) / 8 rounded up to 8 bytes), its allocation and its runs, cut to the clusters it needs |
+| `$BadClus` (record 8) | `$Bad`: one hole the new length |
+| sector 0 | the boot sector's sector count (the partition's sectors, less one, as Windows formats) |
+
+Every sector is read and changed in memory, and the edited partition
+table parsed, before the first write; a record is written with its next
+update sequence number. Then the table: the partition's entry's last
+sector in both copies, both CRCs computed again, the backup copy first;
+then `RESCAN`.
+
+It refuses: a volume that is not NTFS, or BitLocker's (`-FVE-FS-`); NTFS
+other than version 3, or sectors other than the disk's; one marked
+dirty; one whose journal (`$LogFile`) is not clean -- a client still in
+its newest restart area without the clean flag, or chkdsk's `CHKD`;
+Windows' journal replayed at its next start would write over what changed
+-- which is Windows hibernated, shut down with Fast Startup, or crashed;
+a `hiberfil.sys` in the root directory whose first bytes say `hibr` (as
+ntfs-3g reads it); recorded bad clusters; a `$Bitmap` or `$BadClus` with
+an attribute list; records not in one run; a size below what the volume
+can give; and, for `--size`, a partition mounted, read-only or the boot
+partition, or a disk with anything open on it (the `RESCAN` before the
+plan is refused). Exit 0, 1 failed, 2 usage, 3 refused.
 
 ## First boot without a console (roadmap 1.3 R2)
 

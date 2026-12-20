@@ -390,16 +390,17 @@ MIB_S = (1 << 20) // SS
 WIN_PARTS = [   # (type, first MiB, last MiB or None for the last usable sector, name)
     (ESP_TYPE, 1, 17, "EFI system partition"),
     (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 17, 33, "Microsoft reserved partition"),
-    (uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), 33, 200, "Basic data partition"),
+    (uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), 33, 491, "Basic data partition"),
     (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 491, None, ""),
 ]
 
 
 def windows_disk(path, seed):
     """A GPT disk of ALONG_MIB with WIN_PARTS (named, the recovery partition
-    required as Windows marks it), free between the data and the recovery
-    partition, every partition full of seeded bytes (the ESP no file
-    system: firmware boots past it). The table's entries' bytes."""
+    required as Windows marks it), no free stretch, every partition full of
+    seeded bytes (the ESP no file system: firmware boots past it) but the
+    data partition, which ntfs_volume then makes NTFS. The table's
+    entries' bytes."""
     n = ALONG_MIB * MIB_S
     data = bytearray(random_bytes(seed, ALONG_MIB << 20))
     last_usable = n - 34
@@ -441,6 +442,29 @@ def windows_disk(path, seed):
     with open(path, "wb") as fh:
         fh.write(data)
     return bytes(ents)
+
+
+NTFS_TOOLS = ("mkntfs", "ntfscp", "ntfscat", "ntfsresize")
+
+
+def ntfs_volume(disk, work, first_mib, last_mib, payload):
+    """The data partition (first_mib to last_mib of `disk`) made NTFS by
+    mkntfs, as Windows' partition would be, with `payload` as /big.bin."""
+    vol = os.path.join(work, "ntfs.img")
+    with open(vol, "wb") as f:
+        f.truncate((last_mib - first_mib) << 20)
+    src = os.path.join(work, "big.bin")
+    with open(src, "wb") as f:
+        f.write(payload)
+    for cmd in (["mkntfs", "-F", "-f", "-q", "-s", str(SS), "-c", "4096", "-L", "win", vol],
+                ["ntfscp", "-f", vol, src, "/big.bin"]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail(f"alongside: {' '.join(cmd)}: {r.stdout}{r.stderr}")
+    data = open(vol, "rb").read()
+    with open(disk, "r+b") as f:
+        f.seek(first_mib << 20)
+        f.write(data)
 
 
 def random_bytes(seed, n):
@@ -579,14 +603,20 @@ def stage_login_guard(b):
 
 
 def stage_alongside(args, results):
-    """`cosmo-install --free` beside Windows' partitions: on a disk laid out
-    as Windows lays one out (windows_disk), --list names the partitions'
-    types and the free stretch; --size larger than the stretch is refused
-    and leaves the disk as it was; --free adds the ESP and the root in the
-    stretch. On the host: the four old entries byte for byte (names,
-    attributes) in both copies, every sector outside the table and the new
-    partitions unchanged, the new ESP the boot ESP. Then the disk boots
-    alone into its new root, past the foreign ESP."""
+    """Installing beside Windows on a disk with no free space: on a disk laid
+    out as Windows lays one out (windows_disk), its data partition NTFS
+    (ntfs_volume), `cosmo-install --free` is refused and names cosmo-shrink;
+    `cosmo-shrink --check` says what the volume can give; --size below that
+    is refused; `cosmo-shrink --size 300M` shrinks it; --list shows the free
+    stretch; --free adds the ESP and the root in it. On the host: the table's
+    entries as they were but partition 3's end, the ESP, reserved and
+    recovery partitions unchanged, the shrunk volume consistent to
+    ntfsresize --check and /big.bin read back by ntfscat, the new ESP the
+    boot ESP. Then the disk boots alone into its new root, past the foreign
+    ESP. Needs ntfs-3g's tools (ci/Dockerfile installs them)."""
+    missing = [t for t in NTFS_TOOLS if shutil.which(t) is None]
+    if missing:
+        raise Fail(f"alongside: {', '.join(missing)} not installed (ntfs-3g)")
     work = args.workdir
     # Its own live image: the scratch disks qemu-run.sh makes beside one
     # are made once, and the kernel's tests want them as made.
@@ -596,6 +626,8 @@ def stage_alongside(args, results):
     shutil.copyfile(args.image, image)
     target = os.path.join(work, "along.img")
     ents0 = windows_disk(target, b"along")
+    payload = random_bytes(b"payload", 8 << 20)
+    ntfs_volume(target, work, 33, 491, payload)
     before = open(target, "rb").read()
     env = {
         "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") +
@@ -607,13 +639,36 @@ def stage_alongside(args, results):
         out = b.run("cosmo-install --list")
         m = need(out, rf"^(\S+)\s+-\s+{ALONG_MIB * MIB_S}\s+{SS}\s", "cosmo-install --list")
         dev = m.group(1)
-        need(out, rf"^{dev}p?3\s+{dev}\s+\d+\s+{SS}\s+type=ms-basic-data partuuid=", "--list's partition types")
+        m = need(out, rf"^({dev}p?3)\s+{dev}\s+\d+\s+{SS}\s+type=ms-basic-data partuuid=", "--list's partition types")
+        data = m.group(1)
         need(out, rf"^{dev}p?4\s+{dev}\s+\d+\s+{SS}\s+type=ms-recovery ", "--list's partition types")
-        need(out, rf"^  free on {dev}: sectors {200 * MIB_S}-{491 * MIB_S - 1} \(291 MiB\)$", "--list's free space")
-        out = b.status(f"cosmo-install --free --size 300M {dev}", "big-status")
-        need(out, r"^big-status=3$", "--size beyond the free stretch")
-        need(out, rf"^cosmo-install: {dev} has 291 MiB free in one stretch; the install needs 300 MiB$",
-             "--size beyond the free stretch")
+        if re.search(rf"^  free on {dev}:", out, re.M):
+            raise Fail(f"alongside: --list shows free space on {dev}, which has none")
+        out = b.status(f"cosmo-install --free {dev}", "nofree-status")
+        need(out, r"^nofree-status=3$", "--free with no free stretch")
+        need(out, rf"^cosmo-install: {dev} has 0 MiB free in one stretch; the install needs \d+ MiB "
+                  r"\(cosmo-shrink --check PARTITION says what an NTFS partition can give\)$", "--free with no free stretch")
+        out = b.status(f"cosmo-shrink --check {data}", "check-status")
+        need(out, r"^check-status=0$", "cosmo-shrink --check")
+        m = need(out, rf"^cosmo-shrink: {data} is NTFS: 458 MiB, \d+ MiB in use; it can shrink to (\d+) MiB, "
+                      rf"freeing \d+ MiB \(cosmo-shrink --size SIZE {data}\)$", "cosmo-shrink --check")
+        smallest = int(m.group(1))
+        if not 200 <= smallest < 300:
+            raise Fail(f"alongside: cosmo-shrink says {data} can shrink to {smallest} MiB, expected 200 to 299")
+        out = b.status(f"cosmo-shrink --size 100M {data}", "small-status")
+        need(out, r"^small-status=3$", "cosmo-shrink below what the volume can give")
+        need(out, rf"^cosmo-shrink: {data} cannot shrink to 100 MiB: it can shrink to {smallest} MiB ",
+             "cosmo-shrink below what the volume can give")
+        out = b.status(f"cosmo-shrink --size 300M {data}", "shrink-status")
+        need(out, r"^shrink-status=0$", "cosmo-shrink --size 300M")
+        need(out, rf"^cosmo-shrink: {data} shrunk from 458 MiB to 300 MiB; Windows checks the volume at its next start$",
+             "cosmo-shrink --size 300M")
+        need(out, rf"^cosmo-shrink: {dev} has the room for cosmo-install --free {dev}$", "cosmo-shrink --size 300M")
+        out = b.status(f"cosmo-shrink --check {data}", "dirty-status")
+        need(out, r"^dirty-status=3$", "cosmo-shrink on the volume it shrank")
+        need(out, rf"^cosmo-shrink: {data} is marked dirty ", "cosmo-shrink on the volume it shrank")
+        out = b.run("cosmo-install --list")
+        need(out, rf"^  free on {dev}: sectors {333 * MIB_S}-{491 * MIB_S - 1} \(158 MiB\)$", "--list after the shrink")
         out = b.status(f"cosmo-install --free {dev}", "along-status")
         need(out, r"^along-status=0$", "cosmo-install --free")
         m = need(out, rf"^cosmo-install: installed on {dev}: esp ({dev}p?5), root ({dev}p?6), "
@@ -625,29 +680,45 @@ def stage_alongside(args, results):
     except Exception:
         b.kill()
         raise
-    data = open(target, "rb").read()
-    _, parts = parse_gpt(data)
+    disk = open(target, "rb").read()
+    _, parts = parse_gpt(disk)
     if [p[0] for p in parts] != [1, 2, 3, 4, 5, 6]:
         raise Fail(f"alongside: partitions {parts}")
+    _, _, _, f3, l3 = parts[2]
     _, t5, _, f5, l5 = parts[4]
     _, t6, u6, f6, l6 = parts[5]
-    if (t5, t6, str(u6)) != (ESP_TYPE, ROOT_TYPE, partuuid) or f5 != 200 * MIB_S or l6 != 491 * MIB_S - 1:
+    if (f3, l3) != (33 * MIB_S, 333 * MIB_S - 1):
+        raise Fail(f"alongside: partition 3 is sectors {f3}-{l3}, expected {33 * MIB_S}-{333 * MIB_S - 1}")
+    if (t5, t6, str(u6)) != (ESP_TYPE, ROOT_TYPE, partuuid) or f5 != 333 * MIB_S or l6 != 491 * MIB_S - 1:
         raise Fail(f"alongside: the new partitions are {parts[4:]}")
-    n = len(data) // SS
+    # The entries: byte for byte as they were, but partition 3's last sector.
+    n = len(disk) // SS
+    want = bytearray(ents0[:4 * 128])
+    want[2 * 128 + 40:2 * 128 + 48] = (333 * MIB_S - 1).to_bytes(8, "little")
     for elba in (2, n - 33):
-        if data[elba * SS:elba * SS + 4 * 128] != ents0[:4 * 128]:
-            raise Fail(f"alongside: the old entries at LBA {elba} changed")
-    table = set(range(0, 34)) | set(range(n - 33, n))
-    changed = [s for s in range(n) if s not in table and not (f5 <= s <= l6) and
-               data[s * SS:(s + 1) * SS] != before[s * SS:(s + 1) * SS]]
-    if changed:
-        raise Fail(f"alongside: {len(changed)} sectors outside the table and the new partitions changed, "
-                   f"the first {changed[0]}")
+        if disk[elba * SS:elba * SS + 4 * 128] != bytes(want):
+            raise Fail(f"alongside: the old entries at LBA {elba} changed beyond partition 3's end")
+    # The other partitions untouched.
+    for idx, first, last in ((1, 1, 17), (2, 17, 33), (4, 491, None)):
+        lo, hi = first * MIB_S * SS, (last * MIB_S * SS if last else (n - 33) * SS)
+        if disk[lo:hi] != before[lo:hi]:
+            raise Fail(f"alongside: partition {idx} changed")
+    # The shrunk volume, as its partition is now: consistent, and the file in it.
+    vol = os.path.join(work, "ntfs-after.img")
+    with open(vol, "wb") as f:
+        f.write(disk[33 << 20:333 << 20])
+    r = subprocess.run(["ntfsresize", "--check", "--force", "--no-progress-bar", vol], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail(f"alongside: ntfsresize --check on the shrunk volume: {r.stdout}{r.stderr}")
+    r = subprocess.run(["ntfscat", "-f", vol, "/big.bin"], capture_output=True)
+    if r.returncode != 0 or r.stdout != payload:
+        raise Fail("alongside: /big.bin does not read back from the shrunk volume")
     esp_live = esp_of(open(image, "rb").read())
-    if data[f5 * SS:(l5 + 1) * SS] != esp_live:
+    if disk[f5 * SS:(l5 + 1) * SS] != esp_live:
         raise Fail("alongside: partition 5 is not the boot ESP byte for byte")
-    results.append(f"alongside: PASS in {b.elapsed():.1f}s (--free on {dev}: esp {f5}-{l5}, root {f6}-{l6}, "
-                   "the old entries and data untouched; --size 300M refused)")
+    results.append(f"alongside: PASS in {b.elapsed():.1f}s (no free space: --free refused naming cosmo-shrink; "
+                   f"{data} NTFS 458 -> 300 MiB (it can go to {smallest}), consistent to ntfsresize, /big.bin intact; "
+                   f"--free on {dev}: esp {f5}-{l5}, root {f6}-{l6})")
     b = Boot("alongside-boot", target, work, {"QEMU_DISKS": "boot"}, args.timeout)
     try:
         b.wait_prompt("the first prompt")

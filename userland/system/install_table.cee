@@ -416,6 +416,70 @@ unsafe fn readInto(
     into: SliceMut<u8>,
 ) -> bool => read(ctx, lba, truncate<u32>(count), into.ptr as *mut void) == 0;
 
+/// Read the disk's table (`n` sectors of `ss` bytes, through `read`), and both copies' bytes twice: to edit, and as
+/// they were. 0; 1 no table; 3 refused, the reason in the state.
+/// Safety: as tb; `read` reads the disk.
+unsafe fn loadTable(
+    ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void,
+    line: borrow mut TextWriter,
+) -> i32 {
+    let t = tb();
+    t.ready = false;
+    if (ss != 512 && ss != 4096) {
+        line.text("has a sector size other than 512 or 4096");
+        return refuse(line);
+    }
+    t.ss = ss;
+    t.n = n;
+    var why = "\0".ptr as *CChar;
+    let r = gpt_parse(
+        ss, n, read, ctx, borrow mut t.scratch as *mut [u8; 36864] as *mut void, borrow mut t.table as *mut gpt_table,
+        borrow mut why as *mut *CChar,
+    );
+    if (r == GPT_NONE) {
+        line.text("has no partition table");
+        refuse(line);
+        return 1;
+    }
+    if (r != GPT_OK) {
+        line.text("its partition table is not one this system reads: ");
+        if (r == GPT_IO) {
+            line.text("an I/O error");
+        } else {
+            line.bytes(Slice.fromRaw(why as *u8, strlen(why)));
+        }
+        line.text("; it is left as it is");
+        return refuse(line);
+    }
+    let ssz = ss as usize;
+    // The copies' bytes: the protective MBR, the primary header and entries, the backup header and entries.
+    t.entBytes = t.table.nr_entries as usize * t.table.entry_size as usize;
+    t.entSectors = ((t.entBytes + ssz - 1) / ssz) as u64;
+    let eb = truncate<usize>(t.entSectors) * ssz;
+    if (eb > ENTRY_BYTES_MAX || !readInto(read, ctx, 0, 1, mut t.mbr[..ssz]) ||
+        !readInto(read, ctx, 1, 1, mut t.pHdr[..ssz])) {
+        line.text("its partition table cannot be read again");
+        return refuse(line);
+    }
+    t.pEntLba = le64(t.pHdr[..], 72);
+    t.bLba = t.table.backup_lba;
+    if (!readInto(read, ctx, t.pEntLba, t.entSectors, mut t.pEnt[..eb]) ||
+        !readInto(read, ctx, t.bLba, 1, mut t.bHdr[..ssz])) {
+        line.text("its partition table cannot be read again");
+        return refuse(line);
+    }
+    t.bEntLba = le64(t.bHdr[..], 72);
+    if (!readInto(read, ctx, t.bEntLba, t.entSectors, mut t.bEnt[..eb])) {
+        line.text("its partition table cannot be read again");
+        return refuse(line);
+    }
+    t.oPHdr.copyFrom(t.pHdr[..]);
+    t.oPEnt.copyFrom(t.pEnt[..]);
+    t.oBHdr.copyFrom(t.bHdr[..]);
+    t.oBEnt.copyFrom(t.bEnt[..]);
+    return 0;
+}
+
 /// install_free_plan: read disk's table (`n` sectors of `ss` bytes, through `read`) and plan the ESP of `espSectors`
 /// and the root in its largest free stretch, or in the first `wantSectors` of it (0: all of it). `uuids` is 32
 /// random bytes, the two partitions' unique GUIDs. On 0, `plan` holds the ESP's entry number, first and last sector,
@@ -427,62 +491,21 @@ unsafe fn freePlan(
     ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, espSectors: u64,
     wantSectors: u64, uuids: *u8, plan: *mut u64,
 ) -> i32 {
-    let t = tb();
-    t.ready = false;
     var buffer = [0u8; 256];
     var line = TextWriter.create(mut buffer[..]);
-    if (ss != 512 && ss != 4096) {
-        line.text("has a sector size other than 512 or 4096");
-        return refuse(borrow line);
-    }
-    t.ss = ss;
-    t.n = n;
-    var why = "\0".ptr as *CChar;
-    let r = gpt_parse(
-        ss, n, read, ctx, borrow mut t.scratch as *mut [u8; 36864] as *mut void, borrow mut t.table as *mut gpt_table,
-        borrow mut why as *mut *CChar,
-    );
-    if (r == GPT_NONE) {
-        line.text("has no partition table; install on the whole disk without --free");
-        refuse(borrow line);
+    let loaded = loadTable(ss, n, read, ctx, mut line);
+    if (loaded == 1) {
+        var buffer2 = [0u8; 256];
+        var l2 = TextWriter.create(mut buffer2[..]);
+        l2.text("has no partition table; install on the whole disk without --free");
+        refuse(borrow l2);
         return 1;
     }
-    if (r != GPT_OK) {
-        line.text("its partition table is not one this system reads: ");
-        if (r == GPT_IO) {
-            line.text("an I/O error");
-        } else {
-            line.bytes(Slice.fromRaw(why as *u8, strlen(why)));
-        }
-        line.text("; it is left as it is");
-        return refuse(borrow line);
+    if (loaded != 0) {
+        return loaded;
     }
-    let ssz = ss as usize;
-    // The copies' bytes: the protective MBR, the primary header and entries, the backup header and entries.
-    t.entBytes = t.table.nr_entries as usize * t.table.entry_size as usize;
-    t.entSectors = ((t.entBytes + ssz - 1) / ssz) as u64;
-    let eb = truncate<usize>(t.entSectors) * ssz;
-    if (eb > ENTRY_BYTES_MAX || !readInto(read, ctx, 0, 1, mut t.mbr[..ssz]) ||
-        !readInto(read, ctx, 1, 1, mut t.pHdr[..ssz])) {
-        line.text("its partition table cannot be read again");
-        return refuse(borrow line);
-    }
-    t.pEntLba = le64(t.pHdr[..], 72);
-    t.bLba = t.table.backup_lba;
-    if (!readInto(read, ctx, t.pEntLba, t.entSectors, mut t.pEnt[..eb]) ||
-        !readInto(read, ctx, t.bLba, 1, mut t.bHdr[..ssz])) {
-        line.text("its partition table cannot be read again");
-        return refuse(borrow line);
-    }
-    t.bEntLba = le64(t.bHdr[..], 72);
-    if (!readInto(read, ctx, t.bEntLba, t.entSectors, mut t.bEnt[..eb])) {
-        line.text("its partition table cannot be read again");
-        return refuse(borrow line);
-    }
-    t.oPHdr.copyFrom(t.pHdr[..]);
-    t.oPEnt.copyFrom(t.pEnt[..]);
-    t.oBHdr.copyFrom(t.bHdr[..]);
-    t.oBEnt.copyFrom(t.bEnt[..]);
+    let t = tb();
+    var why = "\0".ptr as *CChar;
 
     // The largest free stretch, and the two partitions in it.
     var gaps = [Gap { first: 0, last: 0 }; 33];
@@ -516,7 +539,7 @@ unsafe fn freePlan(
         line.decimal(have * ss as u64 / ALIGN_BYTES);
         line.text(" MiB free in one stretch; the install needs ");
         line.decimal((if (wantSectors > need) wantSectors else need) * ss as u64 / ALIGN_BYTES);
-        line.text(" MiB");
+        line.text(" MiB (cosmo-shrink --check PARTITION says what an NTFS partition can give)");
         return refuse(borrow line);
     }
     if (wantSectors != 0 && wantSectors < need) {
@@ -608,6 +631,84 @@ unsafe fn freePlan(
     pl[3] = (slots[1] + 1) as u64;
     pl[4] = rootFirst;
     pl[5] = rootLast;
+    t.ready = true;
+    return 0;
+}
+
+/// install_shrink_plan: read the disk's table (as install_free_plan) and plan partition `index` (its entry number)
+/// to end at sector `newLast`, before where it ends now: both copies of its entry changed in that one field, and
+/// the edit parsed to every partition as it was but that end. 0, the edited table ready for install_free_write; 3
+/// refused, install_free_why says why.
+/// Safety: `read` reads the disk.
+@export("install_shrink_plan")
+unsafe fn shrinkPlan(
+    ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, index: u32,
+    newLast: u64,
+) -> i32 {
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    let loaded = loadTable(ss, n, read, ctx, mut line);
+    if (loaded != 0) {
+        return 3;
+    }
+    let t = tb();
+    var k: usize? = null;
+    for (i in 0..t.table.nparts as usize) {
+        if (t.table.parts[i].index == index) {
+            k = i;
+        }
+    }
+    var first: u64 = 0;
+    var last: u64 = 0;
+    match (k) {
+        Some(i) => {
+            first = t.table.parts[i].first_lba;
+            last = t.table.parts[i].last_lba;
+        }
+        null => {
+            line.text("has no partition ");
+            line.decimal(index as u64);
+            return refuse(borrow line);
+        }
+    }
+    if (newLast < first || newLast >= last) {
+        line.text("partition ");
+        line.decimal(index as u64);
+        line.text(" cannot end at sector ");
+        line.decimal(newLast);
+        line.text(" (it is sectors ");
+        line.decimal(first);
+        line.text("-");
+        line.decimal(last);
+        line.text(")");
+        return refuse(borrow line);
+    }
+    let at = (index as usize - 1) * t.table.entry_size as usize;
+    put64(mut t.pEnt[..], at + 40, newLast);
+    put64(mut t.bEnt[..], at + 40, newLast);
+    reseal(mut t.pHdr[..], t.pEnt[..t.entBytes]);
+    reseal(mut t.bHdr[..], t.bEnt[..t.entBytes]);
+    var why = "\0".ptr as *CChar;
+    let r2 = gpt_parse(
+        ss, n, editedRead, 0 as *mut void, borrow mut t.scratch as *mut [u8; 36864] as *mut void,
+        borrow mut t.check as *mut gpt_table, borrow mut why as *mut *CChar,
+    );
+    var ok = r2 == GPT_OK && t.check.nparts == t.table.nparts;
+    if (ok) {
+        for (j in 0..t.check.nparts as usize) {
+            let p = borrow t.check.parts[j];
+            let q = borrow t.table.parts[j];
+            let end = if (q.index == index) newLast else q.last_lba;
+            if (p.index != q.index || p.first_lba != q.first_lba || p.last_lba != end || p.kind != q.kind ||
+                p.uuid != q.uuid || p.attrs != q.attrs) {
+                ok = false;
+            }
+        }
+    }
+    if (!ok) {
+        line.text("the edited partition table does not parse as planned");
+        return refuse(borrow line);
+    }
     t.ready = true;
     return 0;
 }

@@ -4353,3 +4353,16 @@ See the [history index](README.md).
   - Backlog USR-15 (shrinking a partition) and BOOT-12 (a boot entry)
     opened.
   - Report: `docs/audit/2026-12-20-install-free-report.md`.
+- **USR-15: room beside Windows, `cosmo-shrink`** (2026-12-20, `ntfs-shrink`):
+  - `cosmo-shrink --check|--size SIZE PARTITION` shrinks an NTFS volume in
+    place without moving data (past its last cluster in use) and its GPT
+    entry, so `cosmo-install --free` has room; it refuses BitLocker, a dirty
+    volume, an unclean journal and a hibernated Windows. CeeSafe throughout:
+    `cosmo-shrink.cee`, `ntfs_shrink.cee`, `install_table.cee`'s
+    `install_shrink_plan`.
+  - `test_ntfs_shrink` (mkntfs volumes: ntfsresize --check, files read
+    back, each refusal); test-install's `alongside` stage from a disk with
+    no free space; Windows' chkdsk clean on volumes Windows made and the
+    same code shrank.
+  - Backlog USR-15 closed.
+  - Report: `docs/audit/2026-12-20-ntfs-shrink-report.md`.
