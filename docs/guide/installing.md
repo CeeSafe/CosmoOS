@@ -226,10 +226,25 @@ ahci0p5p3    ahci0p5       248446976    512  type=ms-basic-data partuuid=...
 cosmo$ cosmo-install --free ahci0p5
 ```
 
-`--size 40G` takes only that much of the stretch. Make the free space
-first, from the other system (Windows: Disk Management, "Shrink Volume");
-the installer does not shrink a partition yet. Nothing on the disk may be
-in use while it installs (a virtual machine running from it included).
+`--size 40G` takes only that much of the stretch. A disk with no free
+stretch gets one by shrinking Windows' partition, from the live system:
+
+```text
+cosmo$ cosmo-shrink --check ahci0p5p3
+cosmo-shrink: ahci0p5p3 is NTFS: 121312 MiB, 41870 MiB in use; it can shrink to ... MiB, freeing ... MiB (cosmo-shrink --size SIZE ahci0p5p3)
+cosmo$ cosmo-shrink --size 70G ahci0p5p3
+cosmo-shrink: ahci0p5p3 shrunk from 121312 MiB to 71680 MiB; Windows checks the volume at its next start
+cosmo-shrink: ahci0p5 has the room for cosmo-install --free ahci0p5
+```
+
+It moves no data, so the volume shrinks only to where its last cluster in
+use ends; Windows' own "Shrink Volume" (Disk Management) moves files and
+can go further. Before shrinking, shut Windows down fully (`shutdown /s
+/t 0`, or Fast Startup off): `cosmo-shrink` refuses a volume Windows
+hibernated, used with Fast Startup, or left needing a check, and one
+encrypted with BitLocker. At its next start Windows checks the volume
+once. Nothing on the disk may be in use while either command writes (a
+virtual machine running from it included).
 The firmware starts the new copy from its ESP: on a disk whose other ESP
 holds Windows' boot manager, choose CosmoOS in the firmware's boot menu.
 

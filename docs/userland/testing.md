@@ -206,19 +206,25 @@ typed at the prompt, every serial log kept in `$(OUT)/test-install/`.
   the one printed, and partition 1 equal to the boot image's ESP in every
   sector (its signed command line says `root=boot-disk`; roadmap M5).
 
-- **alongside** (`--free`): a 512 MiB disk laid out on the host as
-  Windows lays one out -- an ESP-type partition without a file system, a
-  reserved partition, a data partition and a required recovery partition
-  at the end, every entry named, and 291 MiB free between the data and
-  the recovery partition. `--list` must show `type=ms-basic-data` and
-  `type=ms-recovery` and `free on DEV: sectors A-B (291 MiB)`;
-  `--free --size 300M` exits 3 with the stretch's size; `--free` exits 0
-  with the ESP and root as partitions 5 and 6. On the host: six
-  partitions, the new ones in the stretch, the four old entries' bytes
-  unchanged in both copies, no sector changed outside the table and the
-  new partitions, and partition 5 the boot ESP byte for byte. The disk
-  then boots alone, past the foreign ESP, into its root (`init: switched
-  to the disk root`).
+- **alongside** (`cosmo-shrink`, then `--free`): a 512 MiB disk laid out
+  on the host as Windows lays one out -- an ESP-type partition without a
+  file system, a reserved partition, a 458 MiB data partition that mkntfs
+  makes NTFS with 8 MiB in `/big.bin`, and a required recovery partition
+  at the end, every entry named, no free stretch. `--list` must show
+  `type=ms-basic-data` and `type=ms-recovery` and no free space; `--free`
+  exits 3 naming `cosmo-shrink`; `cosmo-shrink --check` says the volume
+  can shrink to between 200 and 299 MiB; `--size 100M` exits 3 with that
+  size; `--size 300M` exits 0 and says Windows checks the volume; a second
+  `--check` finds it dirty; `--list` shows 158 MiB free after it; `--free`
+  exits 0 with the ESP and root as partitions 5 and 6. On the host: six
+  partitions, partition 3 ending at 333 MiB and the new ones in the
+  stretch, the four old entries' bytes unchanged in both copies but
+  partition 3's end, the ESP, reserved and recovery partitions unchanged,
+  the shrunk volume consistent to `ntfsresize --check` and `/big.bin`
+  read back by `ntfscat`, and partition 5 the boot ESP byte for byte. The
+  disk then boots alone, past the foreign ESP, into its root (`init:
+  switched to the disk root`). It needs ntfs-3g's tools, which
+  `ci/Dockerfile` installs.
 - **reboot**: the installed disk alone (`QEMU_DISKS=boot`: no scratch
   disk, no USB, the boot disk writable), the same release firmware. The
   log must show the kernel's `root: root=boot-disk is DEV` and `boot:
