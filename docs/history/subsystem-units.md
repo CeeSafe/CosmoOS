@@ -4336,3 +4336,20 @@ See the [history index](README.md).
   - lxtest: 1 s sleeps stopped for 400 ms end at 1 s (1600 ms on main).
   - Backlog LX-3 closed.
   - Report: `docs/audit/2026-12-20-lx3-nanosleep-restart-report.md`.
+- **Installing beside another system: `cosmo-install --free`** (2026-12-20,
+  `install-free`):
+  - `cosmo-install --free [--size SIZE] DISK` adds the ESP and the root to
+    the disk's existing GPT in its largest free stretch, editing the two
+    entry arrays in place (names and attributes kept, CRCs recomputed) and
+    checking the edit parses to the old partitions and the two new ones;
+    a failure puts the original table back. `--list` names each
+    partition's type and each disk's free stretches.
+  - The tables are `userland/system/install_table.cee` (the free plan,
+    the list, the whole-disk build, the size parser) and the file copy
+    `install_copy.cee`: the installer has fewer C lines than before.
+  - `test_install_table` (host, 512- and 4096-byte sectors) and
+    test-install's `alongside` stage (a Windows-like disk: entries and
+    data byte for byte, the ESP the boot ESP, the disk boots alone).
+  - Backlog USR-15 (shrinking a partition) and BOOT-12 (a boot entry)
+    opened.
+  - Report: `docs/audit/2026-12-20-install-free-report.md`.
