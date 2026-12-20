@@ -4327,3 +4327,12 @@ See the [history index](README.md).
     host-wide counts, which another pcb's traffic also moves.
   - Backlog NET-23 closed.
   - Report: `docs/audit/2026-12-20-net23-delack-own-counts-report.md`.
+- **LX-3: a sleep that a stop interrupts ends at its own end** (2026-12-20,
+  `lx3-nanosleep-restart`):
+  - A relative `nanosleep` or `clock_nanosleep` interrupted with `-EINTR`
+    records its end in `thread.syscall_resume` and is restarted as Linux's
+    `restart_syscall`, which `lx_unknown` hands to `lx_restart_syscall`;
+    `rt_sigreturn` clears the record. No new C lines.
+  - lxtest: 1 s sleeps stopped for 400 ms end at 1 s (1600 ms on main).
+  - Backlog LX-3 closed.
+  - Report: `docs/audit/2026-12-20-lx3-nanosleep-restart-report.md`.
