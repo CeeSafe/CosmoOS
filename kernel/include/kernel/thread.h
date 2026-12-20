@@ -156,7 +156,7 @@ struct thread {
      * another path. Under proc->lock when restored. */
     uint64_t sigfd_undo_thread, sigfd_undo_shared;
     struct sigaltstack_k altstack;
-    uint64_t syscall_nr, syscall_arg0;  /* the call in progress, for SA_RESTART */
+    uint64_t syscall_nr, syscall_arg0, syscall_resume;  /* the call in progress, for SA_RESTART; Linux restart_syscall's sleep end */
     uint64_t clear_child_tid;           /* Linux: zeroed and futex-woken at exit */
     uint64_t set_child_tid;             /* Linux fork: the tid is written here before the first user instruction */
     uint32_t user_tid;                  /* the id userland sees, in either personality: the pid for a

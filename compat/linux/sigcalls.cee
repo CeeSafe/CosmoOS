@@ -30,6 +30,7 @@ extern "C" {
         clear_child_tid: u64;
         user_tid: u32;
         syscall_nr: u64;
+        syscall_resume: u64;
     }
     struct credentials {
         ruid: u32;
@@ -1095,9 +1096,22 @@ unsafe fn signalFrame(r: *mut arch_user_regs, act: *sigaction_k, info: *signal_i
     return signalFrameA64(r, act, info, blockedBefore);
 }
 
+/// Linux's restart_syscall number, which syscalls.c's table does not name: lx_unknown (lxhooks.cee) hands it to
+/// lxtime.cee's lx_restart_syscall, and an interrupted relative sleep is restarted as it (LX-3).
+@export("lx_restart_syscall_nr")
+fn restartSyscallNr() -> u64 {
+    if (cfg("LX_ABI_IS_X86_64")) {
+        return 219;
+    }
+    return 128;
+}
+
 /// Safety: the dispatcher's.
 @export("lx_rt_sigreturn")
 unsafe fn rtSigreturn(a: *mut syscall_args) -> i64 {
+    // A handler ran: an interrupted sleep's end is restart_syscall's no more, as Linux's restart block (LX-3).
+    let cur = Ptr.toBorrowMut(thread_current());
+    cur.syscall_resume = 0;
     if (cfg("LX_ABI_IS_X86_64")) {
         return rtSigreturnX86(a);
     }

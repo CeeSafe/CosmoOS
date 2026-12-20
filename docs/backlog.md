@@ -184,7 +184,7 @@ Open lines (struck lines are not counted):
 
 - ~~**LX-1** correctness, S. `waitpid(WCONTINUED)` can miss a continue when the child exits at once (`child_event_locked` tests EXITED first; flakes.md, three sightings).~~ Done by roadmap 1.2's first unit ("Always"), its second PR: the kernel's order is POSIX's and Linux's (an exited child reports its exit); `signal-stop`'s child now waits for its parent to see the continue, and `signal-stop-exit` pins the order.
 - **LX-2** correctness, S. Linux fork copies SysV shm attach records after the space; a concurrent `shmat`/`shmdt` can split record and mapping.
-- **LX-3** correctness, S. `nanosleep` restarted after a stop sleeps its whole duration again, not the remainder.
+- ~~**LX-3** correctness, S. `nanosleep` restarted after a stop sleeps its whole duration again, not the remainder.~~ Fixed 2026-12-20: a relative sleep a stop interrupts is restarted as `restart_syscall` and ends at its own end (docs/audit/2026-12-20-lx3-nanosleep-restart-report.md).
 - ~~**LX-4** correctness, S. `dup2` to a slot at or above `RLIMIT_NOFILE` succeeds where Linux returns `EBADF`.~~ Fixed 2026-12-19: `dup2`/`dup3` past the limit are `EBADF`, `F_DUPFD` from past it `EINVAL` (docs/audit/2026-12-19-lx4-dup-rlimit-report.md).
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.

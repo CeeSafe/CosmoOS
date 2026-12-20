@@ -1298,6 +1298,64 @@ static void ownership_tests(void)
     CHECKV(c > 0 && sc4(LX_wait4, c, &st, 0, 0) == c && st == 0, st);
 }
 
+/*
+ * LX-3: a relative sleep that a stop interrupts ends when it would have,
+ * not a whole request after the continue (Linux restarts it through
+ * restart_syscall with what is left). `how` 0 is nanosleep without a rem,
+ * 1 a relative clock_nanosleep with one. The child sleeps 1 s; the parent
+ * stops it 200 ms in and continues it 400 ms later, so it ends at 1 s, or
+ * at the continue if that came later. The child's status is the sleep's
+ * length in 20 ms units. The whole request again would be about 1.6 s.
+ */
+#if defined(__x86_64__)
+#define LX_NR_RESTART_SYSCALL 219
+#else
+#define LX_NR_RESTART_SYSCALL 128
+#endif
+static void stop_sleep_test(int how)
+{
+    int ready[2];
+    CHECKV(sc2(LX_pipe2, ready, 0) == 0, 0);
+    long c = fork_raw(LX_CLONE_EXIT_SIGCHLD, 0, 0);
+    if (c == 0) {
+        struct lx_timespec one = { 1, 0 }, rem = { 0, 0 };
+        char x = 'r';
+        CHILD_CHECK(sc3(LX_write, ready[1], &x, 1) == 1, 255);
+        uint64_t t0 = clock_ns(LX_CLOCK_MONOTONIC);
+        long r = how == 0 ? sc2(LX_nanosleep, &one, 0) : sc4(LX_clock_nanosleep, LX_CLOCK_MONOTONIC, 0, &one, &rem);
+        uint64_t ms = (clock_ns(LX_CLOCK_MONOTONIC) - t0) / 1000000;
+        CHILD_CHECK(r == 0, 254);
+        lx_exit((int)(ms / 20 > 250 ? 250 : ms / 20));
+    }
+    CHECKV(c > 0, c);
+    char x;
+    CHECKV(sc3(LX_read, ready[0], &x, 1) == 1, 0);
+    uint64_t t0 = clock_ns(LX_CLOCK_MONOTONIC);
+    struct lx_timespec nap = { 0, 200000000 };
+    sc2(LX_nanosleep, &nap, 0);
+    CHECKV(sc2(LX_kill, c, 19) == 0, 0);                                /* SIGSTOP */
+    nap.tv_nsec = 400000000;
+    sc2(LX_nanosleep, &nap, 0);
+    CHECKV(sc2(LX_kill, c, 18) == 0, 0);                                /* SIGCONT */
+    long cont_ms = (long)((clock_ns(LX_CLOCK_MONOTONIC) - t0) / 1000000);
+    int32_t st = -1;
+    CHECKV(sc4(LX_wait4, c, &st, 0, 0) == c && (st & 0x7f) == 0, st);
+    long ms = ((st >> 8) & 0xff) * 20;
+    long due = cont_ms > 1000 ? cont_ms : 1000;
+    CHECKV(ms >= 980 && ms <= due + 400, ms);
+    sc1(LX_close, ready[0]);
+    sc1(LX_close, ready[1]);
+}
+
+static void stop_sleep_tests(void)
+{
+    stop_sleep_test(0);
+    stop_sleep_test(1);
+    /* Nothing recorded (busybox_needs' handler-interrupted sleep's record
+     * went at its rt_sigreturn): EINTR, as Linux's. */
+    CHECKV(sc0(LX_NR_RESTART_SYSCALL) == -4, 0);
+}
+
 static void busybox_needs(long pid)
 {
     struct lx_sigaction h = { .handler = (uint64_t)(uintptr_t)usr1_handler, .flags = LX_SA_RESTORER,
@@ -3242,6 +3300,7 @@ int main(int argc, char **argv)
     exec_tests(pid);
     auxv_tests(argc, argv);
     busybox_needs(pid);
+    stop_sleep_tests();
     CHECKV(sc0(LX_sched_yield) == 0, 0);
 
     /* A handler through kill: siginfo names the sender, the signal is
