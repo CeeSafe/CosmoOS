@@ -27,6 +27,7 @@ extern "C" {
     }
     struct thread {
         syscall_nr: u64;
+        syscall_resume: u64;
     }
     struct nice_caller;
 
@@ -88,6 +89,7 @@ extern "C" {
     const SIGNAL_RESTART_NOHAND: u64 = 0x4000000000000000;
     fn process_current() -> *mut process;
     fn thread_current() -> *mut thread;
+    fn lx_restart_syscall_nr() -> u64;
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
@@ -410,19 +412,54 @@ unsafe fn noRestart(rc: i64) -> i64 {
 
 // --- sleeping --------------------------------------------------------------------------------------------------------
 
+/// syscall_resume's mark for clock_nanosleep, whose `rem` is its fourth argument (nanosleep's is its second); the
+/// end under it is clock_now_ns's, below 2^63 (a sleep clamps at 2^62 ns).
+const RESUME_REM_ARG3: u64 = 0x8000000000000000;
+const RESUME_END: u64 = 0x7FFFFFFFFFFFFFFF;
+
 /// An interrupted sleep reports what it did not sleep: a libc's sleep() and BusyBox's sleep go round again with
 /// exactly that (Linux's `rem`). It was written as 0, so a sleep a stop or a handler interrupted ended early (roadmap
 /// M3, found by BusyBox sleep under ^Z and fg).
 ///
+/// A relative sleep that a stop interrupted goes on to its end after the continue, not for its whole request again
+/// (LX-3): the core restarts a call with its own arguments, so it records its end in the thread and has itself
+/// restarted as restart_syscall, which sleeps what is left (Linux's ERESTART_RESTARTBLOCK). A handler does not
+/// restart it, as noRestart's mark says. An absolute sleep is restarted as itself: the same end.
+///
 /// Safety: in a thread that may sleep.
-unsafe fn sleepReportingRest(ns: u64, rem: u64) -> i64 {
+unsafe fn sleepReportingRest(ns: u64, rem: u64, relative: bool, remArg3: bool) -> i64 {
     let start = clock_now_ns();
     let rc = thread_sleep_ns_killable(ns);
     if (rc != 0 && rem != 0) {
         let slept = clock_now_ns().wrappingSub(start);
         putTimespec(rem, if (slept < ns) ns - slept else 0); // a fault here is not reported, as before
     }
+    if (rc == -EINTR && relative) {
+        let t = Ptr.toBorrowMut(thread_current());
+        t.syscall_resume = (start + ns) | (if (remArg3) RESUME_REM_ARG3 else 0);
+        t.syscall_nr = lx_restart_syscall_nr() | SIGNAL_RESTART_NOHAND;
+        return rc as i64;
+    }
     return noRestart(rc as i64);
+}
+
+/// restart_syscall: an interrupted relative sleep's rest, to the end it recorded, reporting what is left in its `rem`
+/// (still in its register: the core rewrites only the number and the first argument); -EINTR when none is recorded,
+/// as Linux's.
+///
+/// Safety: the dispatcher's.
+@export("lx_restart_syscall")
+unsafe fn restartSyscall(a: *mut syscall_args) -> i64 {
+    let t = Ptr.toBorrowMut(thread_current());
+    let r = t.syscall_resume;
+    t.syscall_resume = 0;
+    if (r == 0) {
+        return -EINTR as i64;
+    }
+    let remArg3 = (r & RESUME_REM_ARG3) != 0;
+    let end = r & RESUME_END;
+    let now = clock_now_ns();
+    return sleepReportingRest(if (end > now) end - now else 0, arg(a, if (remArg3) 3 else 1), true, remArg3);
 }
 
 /// Safety: the dispatcher's.
@@ -432,7 +469,7 @@ unsafe fn nanosleep(a: *mut syscall_args) -> i64 {
     if (ns.rc != 0) {
         return ns.rc as i64;
     }
-    return sleepReportingRest(ns.value, arg(a, 1));
+    return sleepReportingRest(ns.value, arg(a, 1), true, false);
 }
 
 /// Safety: the dispatcher's.
@@ -454,7 +491,7 @@ unsafe fn clockNanosleep(a: *mut syscall_args) -> i64 {
         let now = clockRead(clk);
         ns = if (ns > now) ns - now else 0;
     }
-    return sleepReportingRest(ns, if (absolute) 0 else arg(a, 3));
+    return sleepReportingRest(ns, if (absolute) 0 else arg(a, 3), !absolute, true);
 }
 
 /// Safety: the dispatcher's.

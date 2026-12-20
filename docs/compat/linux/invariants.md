@@ -82,7 +82,8 @@ result is restarted under `SA_RESTART`, except from the calls Linux never
 restarts (signal(7): `poll`, `ppoll`, `select`, `pselect6`, `epoll_wait`,
 `epoll_pwait`, `nanosleep`, `clock_nanosleep`, `rt_sigsuspend`, `pause`),
 which mark the call's number so the core restarts them after a stop and
-not after a handler (LX-29); an x86-64 handler without
+not after a handler (LX-29), a relative sleep as `restart_syscall` to the
+end it recorded (LX-3); an x86-64 handler without
 `SA_RESTORER` is refused with `SIGSEGV`, as Linux does. Check: `lxtest`
 (handler through `kill` with `SI_USER` and the sender's pid, through
 `tgkill` with `SI_TKILL`, a blocked signal stays pending and is delivered

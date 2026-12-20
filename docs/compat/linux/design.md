@@ -213,7 +213,13 @@ below), `gettimeofday` and `time` the wall clock; `nanosleep` and `clock_nanosle
 (relative; `TIMER_ABSTIME` against the monotonic clock) → the killable
 sleep, and an interrupted one writes the time it did not sleep into
 `rem` (roadmap M3: it wrote 0, and BusyBox `sleep`, which sleeps again
-for the remainder, ended early after `^Z` and `fg`); `getrandom` → `random_get_bytes` after waiting for a seeded pool, with Linux's `GRND_NONBLOCK`/`GRND_INSECURE`/`GRND_RANDOM` semantics (docs/kernel/security/design.md §6); `uname` fills
+for the remainder, ended early after `^Z` and `fg`). A relative one that a
+stop interrupted records its end in `thread.syscall_resume` and has the core
+restart it as Linux's `restart_syscall` (219 on x86-64, 128 on AArch64),
+which `lx_unknown` hands to `lx_restart_syscall` and which sleeps only to
+that end: restarted as itself, it slept its whole request again (LX-3). A
+handler's `rt_sigreturn` clears the record, so `restart_syscall` then
+returns `-EINTR`, as Linux's; `getrandom` → `random_get_bytes` after waiting for a seeded pool, with Linux's `GRND_NONBLOCK`/`GRND_INSECURE`/`GRND_RANDOM` semantics (docs/kernel/security/design.md §6); `uname` fills
 `struct utsname` (six 65-byte fields: `Linux`, the uts name, `6.0.0-cosmo`,
 the build id, `x86_64`, `(none)`); `sethostname` sets the uts name under
 `PRIV_SYS_ADMIN`, as the native call does (shell completeness S1:
