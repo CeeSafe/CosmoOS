@@ -4320,3 +4320,10 @@ See the [history index](README.md).
     by #601.
   - Backlog NET-25 closed.
   - Report: `docs/audit/2026-12-20-net25-loopback-ssh-report.md`.
+- **NET-23: `net-tcp-delack` counts the client's own segments** (2026-12-20,
+  `net23-delack-own-counts`):
+  - The acknowledgement is timed by the client pcb's own `segs_in` and a
+    retransmission checked by its own `retransmits`, not `tcp_get_stats`'s
+    host-wide counts, which another pcb's traffic also moves.
+  - Backlog NET-23 closed.
+  - Report: `docs/audit/2026-12-20-net23-delack-own-counts-report.md`.

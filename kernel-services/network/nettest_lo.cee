@@ -32,6 +32,8 @@ extern "C" {
     struct tcp_pcb {
         mss: u16;
         path_mss: u16;
+        retransmits: AtomicU64;
+        segs_in: AtomicU64;
     }
     struct socket {
         tcp: *mut tcp_pcb;
@@ -205,9 +207,6 @@ unsafe fn rstsIn(p: *mut tcp_stats) -> u64 => Ptr.toBorrow(p as *tcp_stats).rsts
 
 /// Safety: as rstsIn.
 unsafe fn retransmits(p: *mut tcp_stats) -> u64 => Ptr.toBorrow(p as *tcp_stats).retransmits;
-
-/// Safety: as rstsIn.
-unsafe fn segsOut(p: *mut tcp_stats) -> u64 => Ptr.toBorrow(p as *tcp_stats).segs_out;
 
 // ---- Addresses ----
 
@@ -819,14 +818,23 @@ unsafe fn quietMain(arg: *mut void) {
     serverDone(s);
 }
 
-/// Poll the host-wide segment count until it is `n` past `t0`'s, sleeping `stepMs` between at most `tries` looks;
-/// the clock when it was, or 0.
-/// Safety: `t0` and `t1` are tcpStats scratches.
-unsafe fn segsReached(t0: *mut tcp_stats, t1: *mut tcp_stats, tries: u32, stepMs: u64) -> u64 {
+/// The client pcb's own segments received and retransmissions, which the network worker writes, read atomically.
+/// net-tcp-delack counts these and not tcp_get_stats's host-wide totals, which another pcb's segment or retransmission
+/// also moves (NET-23).
+/// Safety: `p` is a live pcb of the test's.
+unsafe fn ownSegsIn(p: *mut tcp_pcb) -> u64 => Ptr.toBorrow(p as *tcp_pcb).segs_in.loadWith(LoadOrdering.Relaxed);
+
+/// Safety: as ownSegsIn.
+unsafe fn ownRetransmits(p: *mut tcp_pcb) -> u64 =>
+    Ptr.toBorrow(p as *tcp_pcb).retransmits.loadWith(LoadOrdering.Relaxed);
+
+/// Poll the client pcb's segments received until one has come past `base`, sleeping `stepMs` between at most `tries`
+/// looks; the clock when it had, or 0. Only the quiet server sends to the client, and only acknowledgements.
+/// Safety: as ownSegsIn.
+unsafe fn ackReached(p: *mut tcp_pcb, base: u64, tries: u32, stepMs: u64) -> u64 {
     var i: u32 = 0;
     while (i < tries) {
-        tcp_get_stats(t1);
-        if (segsOut(t1) >= segsOut(t0) + 2) {
+        if (ownSegsIn(p) > base) {
             return clock_now_ns();
         }
         sleepMs(stepMs);
@@ -859,24 +867,23 @@ unsafe fn tcpDelack(reason: *mut *CChar) -> bool {
     // The receiver acknowledges every second segment at once and arms the timer for the odd one; the handshake's last
     // segment counts as one, so the first data segment is acknowledged immediately and the second is the one the
     // timer acknowledges. Send one, wait for its acknowledgement, then send the second and time the acknowledgement
-    // that nothing but the timer can produce. Segments are counted host-wide: the data segment, then the
-    // acknowledgement.
-    var s0 = stats();
-    var s1 = stats();
-    var t0 = tcpStats(mut s0);
-    let t1 = statsAt(mut s1, layoutOf<tcp_stats>().size) as *mut tcp_stats;
+    // that nothing but the timer can produce. The acknowledgements are counted as the client pcb's own segments in,
+    // and a retransmission as its own: the host-wide counts move with other pcbs' traffic too (NET-23).
+    let cp = pcbOf(c);
+    let rx0 = ownRetransmits(cp);
+    var in0 = ownSegsIn(cp);
     if (sendLit(c, "a") != 1) {
         return failed(reason, "check failed: net-tcp-delack: the first byte is sent\0");
     }
-    if (segsReached(t0, t1, 200, 5) == 0) {
+    if (ackReached(cp, in0, 200, 5) == 0) {
         return failed(reason, "check failed: net-tcp-delack: the first byte is acknowledged\0");
     }
-    t0 = tcpStats(mut s0);
+    in0 = ownSegsIn(cp);
     let sentAt = clock_now_ns();
     if (sendLit(c, "b") != 1) {
         return failed(reason, "check failed: net-tcp-delack: the second byte is sent\0");
     }
-    let ackedAt = segsReached(t0, t1, 400, 2);
+    let ackedAt = ackReached(cp, in0, 400, 2);
     if (ackedAt == 0) {
         return failed(reason, "check failed: net-tcp-delack: the acknowledgement came within a second\0");
     }
@@ -884,7 +891,7 @@ unsafe fn tcpDelack(reason: *mut *CChar) -> bool {
     if (delayMs < TCP_DELACK_NS / 1000000 - 10) {
         return failed(reason, "check failed: net-tcp-delack: not before the timer could fire\0");
     }
-    if (retransmits(t1) != retransmits(t0)) {
+    if (ownRetransmits(cp) != rx0) {
         return failed(reason, "check failed: net-tcp-delack: nor as a retransmission\0");
     }
 
