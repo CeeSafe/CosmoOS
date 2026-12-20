@@ -183,7 +183,30 @@ modes ahead of it are passed over. The firmware calls around them
 (`display_gop`, `SetMode`, putting the firmware's mode back when the new
 one's memory does not fit) run only on firmware with an EDID.
 
+## The boot entry: host test `test_load_option`, and test-install
+
+`tests/host/test_load_option.c` runs `boot/uefi/load_option.c` natively
+under ASan/UBSan. Device paths: their length, a node shorter than its
+header and a path cut before its end refused; the GPT hard-drive node
+behind the controller's nodes, a path through USB removable, an MBR
+partition and a whole disk not partitions; one file-path node or two
+joined. Load options: the one built is active, described `CosmoOS`, the
+node then the file then the end; it, and another tool's entry for the
+same partition and file (inactive, the controller's nodes first, optional
+data after), match in any case; Windows' boot manager on that partition,
+another partition, a whole disk's entry and a cut option do not.
+`BootOrder`: the entry first and once.
+
+The firmware side runs in test-install's `alongside` stage
+(`docs/userland/testing.md`), with a variable store the stage's boots
+share: the live system started again with the installed disk attached
+must add an entry for the new ESP, and the disk alone must say the
+firmware started it from that entry, on x86-64 and AArch64.
+
 ## Not yet tested
+
+- The boot entry on real firmware (the laptop's, Hyper-V's): the code
+  asks nothing of a firmware's variable store that OVMF and AAVMF do not.
 
 - Host-side fuzzing of `elf_load()` and `parse_notes()` with malformed
   inputs. Both are pure functions of a byte buffer apart from the

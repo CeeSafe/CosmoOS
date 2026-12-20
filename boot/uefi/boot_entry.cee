@@ -1,0 +1,493 @@
+// boot_entry.cee - The firmware's boot entry for each CosmoOS copy on a fixed disk (backlog BOOT-12; docs/boot/design.md,
+// "The boot entry"), and the boot partition's GUID, in CeeSafe: the loader's calls into the firmware for them. The bytes
+// (device paths, load options, BootOrder) are load_option.cee's, which the host test checks; this file only fetches
+// and stores them, in boot services, before ExitBootServices.
+//
+// A copy installed beside Windows (cosmo-install --free) has its own ESP, which the firmware starts only when told
+// to: its default is Windows' boot manager. So the loader, wherever it runs from, looks at every ESP the firmware
+// mounts: one on a fixed disk (not behind USB or SD) that holds this loader's file and \cosmo\kernel.elf is a CosmoOS
+// copy, and one that no Boot#### names (its partition and that file) gets an entry, "CosmoOS", first in BootOrder. The
+// live stick thus registers the copy it installed the next time it starts, and an installed copy started once from
+// the firmware's menu registers itself. An entry that exists is left as it is, where BootOrder has it: the owner may
+// have put Windows first. A failure is logged and the boot goes on.
+
+@header("loader.h")
+extern "C" {
+    @ctype("EFI_GUID")
+    struct Guid {
+        Data1: u32;
+        Data2: u16;
+        Data3: u16;
+        Data4: [u8; 8];
+    }
+    @ctype("EFI_BOOT_SERVICES")
+    struct Boot {
+        FreePool: extern "C" fn(*mut void) -> u64;
+        HandleProtocol: extern "C" fn(*mut void, *mut Guid, *mut *mut void) -> u64;
+        LocateHandleBuffer: extern "C" fn(u32, *mut Guid, *mut void, *mut u64, *mut *mut *mut void) -> u64;
+    }
+    @ctype("EFI_RUNTIME_SERVICES_HEAD")
+    struct Runtime {
+        GetVariable: extern "C" fn(*mut u16, *mut Guid, *mut u32, *mut u64, *mut void) -> u64;
+        SetVariable: extern "C" fn(*mut u16, *mut Guid, u32, u64, *mut void) -> u64;
+    }
+    @ctype("EFI_SYSTEM_TABLE")
+    struct SystemTable {
+        RuntimeServices: *mut void;
+        BootServices: *mut Boot;
+    }
+    @ctype("EFI_LOADED_IMAGE_PROTOCOL")
+    struct LoadedImage {
+        DeviceHandle: *mut void;
+        FilePath: *mut void;
+    }
+    struct EFI_FILE_PROTOCOL {
+        Open: extern "C" fn(*mut EFI_FILE_PROTOCOL, *mut *mut EFI_FILE_PROTOCOL, *mut u16, u64, u64) -> u64;
+        Close: extern "C" fn(*mut EFI_FILE_PROTOCOL) -> u64;
+    }
+    struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+        OpenVolume: extern "C" fn(*mut EFI_SIMPLE_FILE_SYSTEM_PROTOCOL, *mut *mut EFI_FILE_PROTOCOL) -> u64;
+    }
+    fn lputs(s: *CChar);
+
+    // load_option.cee's.
+    fn load_option_path_length(p: *u8, cap: usize) -> usize;
+    fn load_option_disk(p: *u8, len: usize, hd: *mut u8) -> u32;
+    fn load_option_file(p: *u8, len: usize, out: *mut u16, cap: usize) -> usize;
+    fn load_option_starts(opt: *u8, len: usize, guid: *u8, file: *u16, n: usize) -> bool;
+    fn load_option_build(out: *mut u8, cap: usize, hd: *u8, file: *u16, n: usize) -> usize;
+    fn load_option_order(old: *u8, len: usize, num: u16, out: *mut u8, cap: usize) -> usize;
+}
+
+/// EFI_LOCATE_SEARCH_TYPE's ByProtocol.
+const BY_PROTOCOL: u32 = 2;
+const NOT_FOUND: u64 = 0x800000000000000E;
+/// EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS, as Boot#### and BootOrder are stored.
+const VAR_ATTRS: u32 = 7;
+const FILE_MODE_READ: u64 = 1;
+/// A device path is short; the bound only stops a malformed one from walking on.
+const PATH_CAP: usize = 1024;
+const FILE_CAP: usize = 255;
+const OPT_CAP: usize = 4096;
+/// BootOrder: up to 1024 entries, more than any firmware keeps.
+const ORDER_CAP: usize = 2048;
+
+static mut LOADED_IMAGE: Guid = Guid {
+    Data1: 0x5B1B31A1,
+    Data2: 0x9562,
+    Data3: 0x11d2,
+    Data4: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+static mut DEVICE_PATH: Guid = Guid {
+    Data1: 0x09576e91,
+    Data2: 0x6d3f,
+    Data3: 0x11d2,
+    Data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+static mut FILE_SYSTEM: Guid = Guid {
+    Data1: 0x0964e5b22,
+    Data2: 0x6459,
+    Data3: 0x11d2,
+    Data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+/// EFI_GLOBAL_VARIABLE: Boot####, BootOrder, BootCurrent.
+static mut GLOBAL: Guid = Guid {
+    Data1: 0x8BE4DF61,
+    Data2: 0x93CA,
+    Data3: 0x11d2,
+    Data4: [0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
+};
+
+struct State {
+    /// The log line being built, zero-terminated for lputs.
+    line: [u8; 160];
+    at: usize;
+    /// A variable's name, UTF-16, zero-terminated.
+    name: [u16; 16];
+    /// This loader's file on its volume (\EFI\BOOT\BOOTX64.EFI), zero-terminated, and its length.
+    file: [u16; 256];
+    fileLen: usize;
+    /// The hard-drive node of the ESP being looked at.
+    hd: [u8; 42];
+    opt: [u8; 4096];
+    order: [u8; 2048];
+    orderLen: usize;
+    size: usize;
+    newOrder: [u8; 2050];
+}
+
+static mut STATE: State = State {
+    line: [0u8; 160],
+    at: 0,
+    name: [0u16; 16],
+    file: [0u16; 256],
+    fileLen: 0,
+    hd: [0u8; 42],
+    opt: [0u8; 4096],
+    order: [0u8; 2048],
+    orderLen: 0,
+    size: 0,
+    newOrder: [0u8; 2050],
+};
+
+/// \cosmo\kernel.elf, zero-terminated: what makes an ESP a CosmoOS copy, with the loader's own file.
+static mut KERNEL: [u16; 18] = [
+    0x5C, 0x63, 0x6F, 0x73, 0x6D, 0x6F, 0x5C, 0x6B, 0x65, 0x72, 0x6E, 0x65, 0x6C, 0x2E, 0x65, 0x6C, 0x66, 0,
+];
+
+/// Safety: the loader runs on one processor, and nothing else touches STATE.
+unsafe fn st() -> borrow mut(static) State => Ptr.toBorrowMut(borrow mut STATE as *mut State);
+
+/// Safety: as st().
+unsafe fn say(text: Slice<u8>) {
+    let s = st();
+    var i: usize = 0;
+    while (i < text.length && s.at + 2 < s.line.length) {
+        s.line[s.at] = text[i];
+        s.at += 1;
+        i += 1;
+    }
+}
+
+/// Safety: as st().
+unsafe fn hex(v: u64, digits: u32, upper: bool) {
+    var d = digits;
+    while (d > 0) {
+        d -= 1;
+        let n = truncate<u8>((v >> (4 * (d as u64))) & 0xF);
+        var c = n + 0x30;
+        if (n >= 10) {
+            c = n - 10 + 0x61;
+            if (upper) {
+                c = n - 10 + 0x41;
+            }
+        }
+        let s = st();
+        if (s.at + 2 < s.line.length) {
+            s.line[s.at] = c;
+            s.at += 1;
+        }
+    }
+}
+
+/// The line built so far, with a newline, to the loader's log; a fresh line after.
+/// Safety: as st().
+unsafe fn flush() {
+    let s = st();
+    s.line[s.at] = 0x0A;
+    s.line[s.at + 1] = 0;
+    lputs(borrow s.line as *[u8; 160] as *CChar);
+    s.at = 0;
+}
+
+/// The partition GUID in the hard-drive node, as text (its first three fields little-endian, as GPT stores them).
+/// Safety: as st().
+unsafe fn guidText(hd: Slice<u8>) {
+    let g = hd[24..40];
+    let d1 = (g[0] as u64) | ((g[1] as u64) << 8) | ((g[2] as u64) << 16) | ((g[3] as u64) << 24);
+    hex(d1, 8, false);
+    say("-".bytes());
+    hex((g[4] as u64) | ((g[5] as u64) << 8), 4, false);
+    say("-".bytes());
+    hex((g[6] as u64) | ((g[7] as u64) << 8), 4, false);
+    say("-".bytes());
+    hex(((g[8] as u64) << 8) | (g[9] as u64), 4, false);
+    say("-".bytes());
+    var i: usize = 10;
+    while (i < 16) {
+        hex(g[i] as u64, 2, false);
+        i += 1;
+    }
+}
+
+/// The name "Boot" and `num` in four upper-case hex digits, or `text` when it is not empty, into STATE's name.
+/// Safety: as st().
+unsafe fn setName(text: Slice<u8>, num: u16) {
+    let s = st();
+    var n: usize = 0;
+    if (text.length > 0) {
+        while (n < text.length && n + 1 < s.name.length) {
+            s.name[n] = text[n] as u16;
+            n += 1;
+        }
+    } else {
+        let boot = "Boot".bytes();
+        while (n < 4) {
+            s.name[n] = boot[n] as u16;
+            n += 1;
+        }
+        var d: u32 = 4;
+        while (d > 0) {
+            d -= 1;
+            let v = truncate<u16>((num as u32 >> (4 * d)) & 0xF);
+            if (v < 10) {
+                s.name[n] = v + 0x30;
+            } else {
+                s.name[n] = v - 10 + 0x41;
+            }
+            n += 1;
+        }
+    }
+    s.name[n] = 0;
+}
+
+/// The global variable STATE's name names, into `into` (`cap` bytes): its status; STATE.size its length.
+/// Safety: `rt` is the firmware's runtime services table, in boot services; `into` points to `cap` writable bytes.
+unsafe fn getVar(rt: *mut Runtime, into: *mut u8, cap: usize) -> u64 {
+    let get = Ptr.toBorrow(rt).GetVariable;
+    var attrs: u32 = 0;
+    var size = cap as u64;
+    let rc = get(borrow mut st().name as *mut [u16; 16] as *mut u16, borrow mut GLOBAL as *mut Guid,
+                 borrow mut attrs as *mut u32, borrow mut size as *mut u64, into as *mut void);
+    let s = st();
+    s.size = truncate<usize>(size);
+    return rc;
+}
+
+/// Safety: as getVar; `from` points to `len` bytes.
+unsafe fn setVar(rt: *mut Runtime, from: *mut u8, len: usize) -> u64 {
+    let set = Ptr.toBorrow(rt).SetVariable;
+    return set(borrow mut st().name as *mut [u16; 16] as *mut u16, borrow mut GLOBAL as *mut Guid, VAR_ATTRS,
+               len as u64, from as *mut void);
+}
+
+/// Whether the Boot#### variable `num` exists and starts this loader's file from the partition STATE's node names.
+/// Safety: as getVar.
+unsafe fn isOurs(rt: *mut Runtime, num: u16) -> bool {
+    let s = st();
+    setName("".bytes(), num);
+    if (getVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, OPT_CAP) != 0) {
+        return false;
+    }
+    return load_option_starts(borrow s.opt as *[u8; 4096] as *u8, s.size,
+                              (borrow s.hd as *[u8; 42] as *u8).add(24), borrow s.file as *[u16; 256] as *u16,
+                              s.fileLen);
+}
+
+/// The ESP whose hard-drive node STATE holds: named by an entry already, or given one, first in BootOrder.
+/// `current` is BootCurrent, or 0x10000 for none.
+/// Safety: as getVar.
+unsafe fn registerOne(rt: *mut Runtime, current: u32) {
+    let s = st();
+    setName("BootOrder".bytes(), 0);
+    let rc = getVar(rt, borrow mut s.order as *mut [u8; 2048] as *mut u8, ORDER_CAP);
+    s.orderLen = 0;
+    if (rc == 0) {
+        s.orderLen = s.size - (s.size & 1);
+    } else if (rc != NOT_FOUND) {
+        say("boot entry: BootOrder unreadable (status 0x".bytes());
+        hex(rc, 16, false);
+        say("); none written for ".bytes());
+        guidText(s.hd[0..42]);
+        flush();
+        return;
+    }
+    // An entry in BootOrder, or any other one below the first free number (one the owner took out of the order).
+    var found: u32 = 0x10000;
+    var i: usize = 0;
+    while (i + 2 <= s.orderLen && found == 0x10000) {
+        let num = (s.order[i] as u16) | ((s.order[i + 1] as u16) << 8);
+        if (isOurs(rt, num)) {
+            found = num as u32;
+        }
+        i += 2;
+    }
+    var free: u32 = 0x10000;
+    var n: u32 = 0;
+    while (n < 0x10000 && found == 0x10000 && free == 0x10000) {
+        setName("".bytes(), truncate<u16>(n));
+        let r = getVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, OPT_CAP);
+        if (r == NOT_FOUND) {
+            free = n;
+        } else if (isOurs(rt, truncate<u16>(n))) {
+            found = n;
+        }
+        n += 1;
+    }
+    if (found != 0x10000) {
+        say("boot entry: CosmoOS on partition ".bytes());
+        guidText(s.hd[0..42]);
+        say(" is Boot".bytes());
+        hex(found as u64, 4, true);
+        if (found == current) {
+            say(", which started this boot".bytes());
+        }
+        flush();
+        return;
+    }
+    if (free == 0x10000) {
+        say("boot entry: no Boot#### free; none written for ".bytes());
+        guidText(s.hd[0..42]);
+        flush();
+        return;
+    }
+    let num = truncate<u16>(free);
+    let len = load_option_build(borrow mut s.opt as *mut [u8; 4096] as *mut u8, OPT_CAP, borrow s.hd as *[u8; 42] as *u8,
+                                borrow s.file as *[u16; 256] as *u16, s.fileLen);
+    let olen = load_option_order(borrow s.order as *[u8; 2048] as *u8, s.orderLen, num,
+                                 borrow mut s.newOrder as *mut [u8; 2050] as *mut u8, ORDER_CAP + 2);
+    if (len == 0 || olen == 0) {
+        say("boot entry: the entry does not fit; none written for ".bytes());
+        guidText(s.hd[0..42]);
+        flush();
+        return;
+    }
+    setName("".bytes(), num);
+    var w = setVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, len);
+    if (w == 0) {
+        setName("BootOrder".bytes(), 0);
+        w = setVar(rt, borrow mut s.newOrder as *mut [u8; 2050] as *mut u8, olen);
+        if (w != 0) {
+            setName("".bytes(), num); // an entry no order names helps nobody
+            setVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, 0);
+        }
+    }
+    if (w != 0) {
+        say("boot entry: Boot".bytes());
+        hex(num as u64, 4, true);
+        say(" for CosmoOS on partition ".bytes());
+        guidText(s.hd[0..42]);
+        say(" not written (status 0x".bytes());
+        hex(w, 16, false);
+        say(")".bytes());
+        flush();
+        return;
+    }
+    say("boot entry: Boot".bytes());
+    hex(num as u64, 4, true);
+    say(" added: CosmoOS on partition ".bytes());
+    guidText(s.hd[0..42]);
+    say(", first in BootOrder".bytes());
+    flush();
+}
+
+/// Whether `root` holds the file `path` (zero-terminated).
+/// Safety: `root` is an open directory of the firmware's; `path` a zero-terminated UTF-16 string.
+unsafe fn holds(root: *mut EFI_FILE_PROTOCOL, path: *mut u16) -> bool {
+    let open = Ptr.toBorrow(root).Open;
+    var f = 0 as *mut EFI_FILE_PROTOCOL;
+    if (open(root, borrow mut f as *mut *mut EFI_FILE_PROTOCOL, path, FILE_MODE_READ, 0) != 0 || f.isNull()) {
+        return false;
+    }
+    let close = Ptr.toBorrow(f).Close;
+    close(f);
+    return true;
+}
+
+/// Whether the volume on `h` holds this loader's file and \cosmo\kernel.elf.
+/// Safety: `bs` is the firmware's boot services; `h` one of its handles with a file system.
+unsafe fn isCopy(bs: *mut Boot, h: *mut void) -> bool {
+    let handle = Ptr.toBorrow(bs).HandleProtocol;
+    var p = 0 as *mut void;
+    if (handle(h, borrow mut FILE_SYSTEM as *mut Guid, borrow mut p as *mut *mut void) != 0 || p.isNull()) {
+        return false;
+    }
+    let fs = p as *mut EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+    let openVolume = Ptr.toBorrow(fs).OpenVolume;
+    var root = 0 as *mut EFI_FILE_PROTOCOL;
+    if (openVolume(fs, borrow mut root as *mut *mut EFI_FILE_PROTOCOL) != 0 || root.isNull()) {
+        return false;
+    }
+    let ok = holds(root, borrow mut st().file as *mut [u16; 256] as *mut u16)
+        && holds(root, borrow mut KERNEL as *mut [u16; 18] as *mut u16);
+    let close = Ptr.toBorrow(root).Close;
+    close(root);
+    return ok;
+}
+
+/// The device path on `h` and its length, or a null path.
+/// Safety: `bs` is the firmware's boot services.
+unsafe fn pathOf(bs: *mut Boot, h: *mut void, len: borrow mut usize) -> *u8 {
+    let handle = Ptr.toBorrow(bs).HandleProtocol;
+    var p = 0 as *mut void;
+    len = 0;
+    if (handle(h, borrow mut DEVICE_PATH as *mut Guid, borrow mut p as *mut *mut void) != 0 || p.isNull()) {
+        return 0 as *u8;
+    }
+    len = load_option_path_length(p as *u8, PATH_CAP);
+    return p as *u8;
+}
+
+/// The GPT partition `device` is (the loader's volume): its GUID into `out`, 16 bytes; false for a volume with no
+/// partition table, or one that is not GPT -- the kernel then knows no boot partition, which is not an error.
+/// Safety: `systab` is the firmware's system table, in boot services; `out` points to 16 writable bytes.
+@export("boot_partition_guid")
+unsafe fn bootPartitionGuid(systab: *mut SystemTable, device: *mut void, out: *mut u8) -> bool {
+    var len: usize = 0;
+    let p = pathOf(Ptr.toBorrow(systab).BootServices, device, mut len);
+    var hd = [0u8; 42];
+    if (p.isNull() || len == 0 || load_option_disk(p, len, borrow mut hd as *mut [u8; 42] as *mut u8) == 0) {
+        return false;
+    }
+    let o = SliceMut.fromRaw(out, 16);
+    var i: usize = 0;
+    while (i < 16) {
+        o[i] = hd[24 + i]; // not copyFrom: the loader has no memmove
+        i += 1;
+    }
+    return true;
+}
+
+/// Gives each CosmoOS copy on a fixed disk the firmware mounts a boot entry, when it has none (the file's comment).
+/// Safety: `systab` is the firmware's system table and `image` this loader's handle, in boot services.
+@export("boot_entry_register")
+unsafe fn register(systab: *mut SystemTable, image: *mut void) {
+    let bs = Ptr.toBorrow(systab).BootServices;
+    let rt = Ptr.toBorrow(systab).RuntimeServices as *mut Runtime;
+    let s = st();
+    s.at = 0;
+    let handle = Ptr.toBorrow(bs).HandleProtocol;
+    var lip = 0 as *mut void;
+    if (rt.isNull() || handle(image, borrow mut LOADED_IMAGE as *mut Guid, borrow mut lip as *mut *mut void) != 0
+        || lip.isNull()) {
+        say("boot entry: no loaded image or runtime services; none written".bytes());
+        flush();
+        return;
+    }
+    let li = Ptr.toBorrow(lip as *mut LoadedImage);
+    let fp = li.FilePath as *u8;
+    var flen: usize = 0;
+    if (!fp.isNull()) {
+        flen = load_option_path_length(fp, PATH_CAP);
+    }
+    s.fileLen = 0;
+    if (flen > 0) {
+        s.fileLen = load_option_file(fp, flen, borrow mut s.file as *mut [u16; 256] as *mut u16, FILE_CAP);
+    }
+    if (s.fileLen == 0) {
+        say("boot entry: the loader was not started from a file; none written".bytes());
+        flush();
+        return;
+    }
+    s.file[s.fileLen] = 0;
+    var current: u32 = 0x10000;
+    var cur = [0u8; 2];
+    setName("BootCurrent".bytes(), 0);
+    if (getVar(rt, borrow mut cur as *mut [u8; 2] as *mut u8, 2) == 0 && s.size == 2) {
+        current = (cur[0] as u32) | ((cur[1] as u32) << 8);
+        say("boot entry: started from Boot".bytes());
+        hex(current as u64, 4, true);
+        flush();
+    }
+    let locate = Ptr.toBorrow(bs).LocateHandleBuffer;
+    var count: u64 = 0;
+    var handles = 0 as *mut *mut void;
+    if (locate(BY_PROTOCOL, borrow mut FILE_SYSTEM as *mut Guid, 0 as *mut void,
+               borrow mut count as *mut u64, borrow mut handles as *mut *mut *mut void) != 0 || handles.isNull()) {
+        return;
+    }
+    let list = Slice.fromRaw(handles as **mut void, truncate<usize>(count));
+    var i: usize = 0;
+    while (i < list.length) {
+        let h = list[i];
+        var len: usize = 0;
+        let p = pathOf(bs, h, mut len);
+        if (!p.isNull() && len > 0 && load_option_disk(p, len, borrow mut s.hd as *mut [u8; 42] as *mut u8) == 1
+            && isCopy(bs, h)) {
+            registerOne(rt, current);
+        }
+        i += 1;
+    }
+    let free = Ptr.toBorrow(bs).FreePool;
+    free(handles as *mut void);
+}

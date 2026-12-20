@@ -223,8 +223,13 @@ typed at the prompt, every serial log kept in `$(OUT)/test-install/`.
   the shrunk volume consistent to `ntfsresize --check` and `/big.bin`
   read back by `ntfscat`, and partition 5 the boot ESP byte for byte. The
   disk then boots alone, past the foreign ESP, into its root (`init:
-  switched to the disk root`). It needs ntfs-3g's tools, which
-  `ci/Dockerfile` installs.
+  switched to the disk root`). The stage's boots share a firmware
+  variable store (`QEMU_VARS`): between the install and that boot the live
+  system starts again with the disk attached, and its loader must log
+  `boot entry: BootXXXX added: CosmoOS on partition P` for the new ESP;
+  the disk alone must log `started from BootXXXX` and `CosmoOS on
+  partition P is BootXXXX, which started this boot` (backlog BOOT-12). It
+  needs ntfs-3g's tools, which `ci/Dockerfile` installs.
 - **reboot**: the installed disk alone (`QEMU_DISKS=boot`: no scratch
   disk, no USB, the boot disk writable), the same release firmware. The
   log must show the kernel's `root: root=boot-disk is DEV` and `boot:

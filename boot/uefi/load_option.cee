@@ -1,0 +1,295 @@
+// load_option.cee - UEFI device paths and load options as bytes (UEFI 2.10 §3.1.3 and §10.3), for the loader's boot
+// entry (boot_entry.cee; docs/boot/design.md, "The boot entry"), in CeeSafe. Nothing here calls the firmware, so the
+// host test (tests/host/test_load_option.c) holds it to its answers; boot_entry.cee hands it the firmware's bytes.
+//
+// A device path is a run of nodes, each a type, a subtype and its whole length (16 bits, little-endian, at least the
+// 4-byte header), ended by a node of type 0x7F. A load option (a Boot#### variable) is its attributes (32 bits), its
+// device paths' length (16 bits), a description (UTF-16, zero-terminated), the device paths, then optional data.
+
+const MEDIA: u8 = 4;
+const HARDDRIVE: u8 = 1;
+const FILEPATH: u8 = 4;
+const MESSAGING: u8 = 3;
+const MSG_USB: u8 = 5;
+const MSG_USB_CLASS: u8 = 15;
+const MSG_USB_WWID: u8 = 16;
+const MSG_SD: u8 = 26;
+const END: u8 = 0x7F;
+/// The hard-drive node: 42 bytes; the partition's signature at 24 (16 bytes), MBRType at 40 (2: GPT) and SignatureType
+/// at 41 (2: a GUID).
+const HD_LEN: usize = 42;
+const HD_SIG: usize = 24;
+const LOAD_OPTION_ACTIVE: u8 = 1;
+const BACKSLASH: u16 = 0x5C;
+/// The entry's description, "CosmoOS".
+const DESCRIPTION: [u8; 7] = [0x43, 0x6F, 0x73, 0x6D, 0x6F, 0x4F, 0x53];
+
+fn le16(b: Slice<u8>, at: usize) -> usize => (b[at] as usize) | ((b[at + 1] as usize) << 8);
+
+/// `src` into the start of `dst`, byte by byte: copyFrom would call memmove, which the loader does not have.
+fn copy(dst: SliceMut<u8>, src: Slice<u8>) {
+    var i: usize = 0;
+    while (i < src.length) {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+fn put16(b: SliceMut<u8>, at: usize, v: usize) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+}
+
+/// The length of the device path at the start of `p`, its end node included; null when a node is shorter than its
+/// header or runs past `p`, or no end node comes.
+fn pathLength(p: Slice<u8>) -> usize? {
+    var at: usize = 0;
+    while (at + 4 <= p.length) {
+        let n = le16(p, at + 2);
+        if (n < 4 || at + n > p.length) {
+            return null;
+        }
+        if (p[at] == END) {
+            return Some(at + 4);
+        }
+        at += n;
+    }
+    return null;
+}
+
+/// The offset of the GPT hard-drive node in `p`, a whole device path (pathLength's), or null: the node that names a
+/// partition by its GUID, whatever nodes (the controller, the disk) come before it.
+fn hdNode(p: Slice<u8>) -> usize? {
+    var at: usize = 0;
+    while (at + 4 <= p.length && p[at] != END) {
+        let n = le16(p, at + 2);
+        if (p[at] == MEDIA && p[at + 1] == HARDDRIVE && n >= HD_LEN && p[at + 40] == 2 && p[at + 41] == 2) {
+            return Some(at);
+        }
+        at += n;
+    }
+    return null;
+}
+
+/// Whether `p` passes through USB or an SD card: removable media, the live stick among them, which is never given an
+/// entry (the stick is gone once the copy it installed starts).
+fn removable(p: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (at + 4 <= p.length && p[at] != END) {
+        let s = p[at + 1];
+        if (p[at] == MESSAGING && (s == MSG_USB || s == MSG_USB_CLASS || s == MSG_USB_WWID || s == MSG_SD)) {
+            return true;
+        }
+        at += le16(p, at + 2);
+    }
+    return false;
+}
+
+/// The file `p` names: its file-path nodes' text, each up to its zero, joined by a backslash where neither side has
+/// one, into `out`. Its length in UTF-16 units, or null when `p` has no file-path node or `out` is too short.
+fn fileText(p: Slice<u8>, out: SliceMut<u16>) -> usize? {
+    var n: usize = 0;
+    var any = false;
+    var at: usize = 0;
+    while (at + 4 <= p.length && p[at] != END) {
+        let len = le16(p, at + 2);
+        if (p[at] == MEDIA && p[at + 1] == FILEPATH) {
+            var c = at + 4;
+            if (any && c + 2 <= at + len && n > 0 && out[n - 1] != BACKSLASH && le16(p, c) != BACKSLASH as usize) {
+                if (n >= out.length) {
+                    return null;
+                }
+                out[n] = BACKSLASH;
+                n += 1;
+            }
+            while (c + 2 <= at + len && le16(p, c) != 0) {
+                if (n >= out.length) {
+                    return null;
+                }
+                out[n] = truncate<u16>(le16(p, c));
+                n += 1;
+                c += 2;
+            }
+            any = true;
+        }
+        at += len;
+    }
+    if (!any || n == 0) {
+        return null;
+    }
+    return Some(n);
+}
+
+/// A UTF-16 unit with ASCII's letters folded to upper case: FAT's names are not case-sensitive.
+fn fold(c: u16) -> u16 {
+    if (c >= 0x61 && c <= 0x7A) {
+        return c - 0x20;
+    }
+    return c;
+}
+
+fn sameName(a: Slice<u16>, b: Slice<u16>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.length) {
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Whether the load option `opt` starts `file` from the GPT partition whose GUID is `guid` (its 16 bytes as the
+/// partition table holds them): its device path names that partition and that file. Its attributes and description
+/// do not matter: an entry the owner renamed or turned off is still the copy's entry.
+fn starts(opt: Slice<u8>, guid: Slice<u8>, file: Slice<u16>) -> bool {
+    if (opt.length < 8 || guid.length != 16) {
+        return false;
+    }
+    let paths = le16(opt, 4);
+    var at: usize = 6;
+    while (at + 2 <= opt.length && le16(opt, at) != 0) {
+        at += 2;
+    }
+    at += 2;
+    if (at + paths > opt.length) {
+        return false;
+    }
+    let p = opt[at..at + paths];
+    let len = pathLength(p) ?? { return false; };
+    let whole = p[0..len];
+    let hd = hdNode(whole) ?? { return false; };
+    var k: usize = 0;
+    while (k < 16) {
+        if (whole[hd + HD_SIG + k] != guid[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    var text = [0u16; 256];
+    let n = fileText(whole, mut text[0..256]) ?? { return false; };
+    return sameName(text[0..n], file);
+}
+
+/// The load option for `file` on the partition the hard-drive node `hd` names, into `out`: active, described
+/// "CosmoOS", its device path that node (copied from the firmware's own path for the partition, so its partition
+/// number, start and size are the firmware's), one file-path node and the end. Its length, or null when `out` is too
+/// short or `hd` is not a GPT hard-drive node.
+fn build(out: SliceMut<u8>, hd: Slice<u8>, file: Slice<u16>) -> usize? {
+    if (hd.length != HD_LEN || hd[0] != MEDIA || hd[1] != HARDDRIVE || file.length == 0) {
+        return null;
+    }
+    let fileNode = 4 + 2 * (file.length + 1);
+    let paths = HD_LEN + fileNode + 4;
+    let desc = 2 * (DESCRIPTION.length + 1);
+    let total = 6 + desc + paths;
+    if (total > out.length || fileNode > 0xFFFF) {
+        return null;
+    }
+    out[0..total].fill(0);
+    out[0] = LOAD_OPTION_ACTIVE;
+    put16(out, 4, paths);
+    var at: usize = 6;
+    var i: usize = 0;
+    while (i < DESCRIPTION.length) {
+        out[at] = DESCRIPTION[i];
+        at += 2;
+        i += 1;
+    }
+    at += 2;
+    copy(mut out[at..at + HD_LEN], hd);
+    put16(out, at + 2, HD_LEN);
+    at += HD_LEN;
+    out[at] = MEDIA;
+    out[at + 1] = FILEPATH;
+    put16(out, at + 2, fileNode);
+    i = 0;
+    while (i < file.length) {
+        put16(out, at + 4 + 2 * i, file[i] as usize);
+        i += 1;
+    }
+    at += fileNode;
+    out[at] = END;
+    out[at + 1] = 0xFF;
+    put16(out, at + 2, 4);
+    return Some(total);
+}
+
+/// BootOrder `old` with `num` first and nowhere else, into `out`: its length, or null when `out` is too short or
+/// `old` is not whole 16-bit entries.
+fn orderFirst(old: Slice<u8>, num: u16, out: SliceMut<u8>) -> usize? {
+    if ((old.length & 1) != 0 || out.length < old.length + 2) {
+        return null;
+    }
+    put16(out, 0, num as usize);
+    var n: usize = 2;
+    var i: usize = 0;
+    while (i + 2 <= old.length) {
+        if (le16(old, i) != num as usize) {
+            out[n] = old[i];
+            out[n + 1] = old[i + 1];
+            n += 2;
+        }
+        i += 2;
+    }
+    return Some(n);
+}
+
+// The C entry points: boot_entry.cee's calls and the host test's. Each takes its buffers as a pointer and a length.
+
+/// The length of the device path at `p`, its end node included, read no further than `cap` bytes; 0 for a malformed
+/// one.
+/// Safety: `p` points to `cap` readable bytes, or to a device path that ends within them.
+@export("load_option_path_length")
+unsafe fn pathLengthC(p: *u8, cap: usize) -> usize {
+    if (p.isNull()) {
+        return 0;
+    }
+    return pathLength(Slice.fromRaw(p, cap)) ?? 0;
+}
+
+/// What the device path `p` (`len` bytes, pathLength's) is: 0 not a GPT partition, 1 a GPT partition on a fixed disk,
+/// 2 one on removable media. For 1 and 2, `hd` gets its 42-byte hard-drive node.
+/// Safety: `p` points to `len` bytes; `hd` to 42 writable bytes.
+@export("load_option_disk")
+unsafe fn diskC(p: *u8, len: usize, hd: *mut u8) -> u32 {
+    let path = Slice.fromRaw(p, len);
+    let at = hdNode(path) ?? { return 0; };
+    copy(SliceMut.fromRaw(hd, HD_LEN), path[at..at + HD_LEN]);
+    if (removable(path)) {
+        return 2;
+    }
+    return 1;
+}
+
+/// The file the device path `p` (`len` bytes) names, into `out` (`cap` units, not terminated): its length, 0 for none.
+/// Safety: `p` points to `len` bytes; `out` to `cap` writable units.
+@export("load_option_file")
+unsafe fn fileC(p: *u8, len: usize, out: *mut u16, cap: usize) -> usize {
+    return fileText(Slice.fromRaw(p, len), SliceMut.fromRaw(out, cap)) ?? 0;
+}
+
+/// Whether the load option `opt` (`len` bytes) starts `file` (`n` units) from the partition `guid` (16 bytes).
+/// Safety: the pointers point to as much as their lengths say.
+@export("load_option_starts")
+unsafe fn startsC(opt: *u8, len: usize, guid: *u8, file: *u16, n: usize) -> bool {
+    return starts(Slice.fromRaw(opt, len), Slice.fromRaw(guid, 16), Slice.fromRaw(file, n));
+}
+
+/// The load option for `file` (`n` units) on the partition the node `hd` (42 bytes) names, into `out` (`cap`
+/// bytes): its length, 0 when it does not fit.
+/// Safety: the pointers point to as much as their lengths say.
+@export("load_option_build")
+unsafe fn buildC(out: *mut u8, cap: usize, hd: *u8, file: *u16, n: usize) -> usize {
+    return build(SliceMut.fromRaw(out, cap), Slice.fromRaw(hd, HD_LEN), Slice.fromRaw(file, n)) ?? 0;
+}
+
+/// BootOrder `old` (`len` bytes) with `num` first, into `out` (`cap` bytes): its length, 0 when it does not fit.
+/// Safety: the pointers point to as much as their lengths say.
+@export("load_option_order")
+unsafe fn orderC(old: *u8, len: usize, num: u16, out: *mut u8, cap: usize) -> usize {
+    return orderFirst(Slice.fromRaw(old, len), num, SliceMut.fromRaw(out, cap)) ?? 0;
+}

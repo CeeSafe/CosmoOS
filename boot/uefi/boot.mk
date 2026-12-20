@@ -13,6 +13,8 @@ LOADER_SRCS := \
 	boot/uefi/firmware.c \
 	boot/uefi/display.c \
 	boot/uefi/display_pick.c \
+	boot/uefi/load_option.c \
+	boot/uefi/boot_entry.c \
 	boot/uefi/memory_types.c \
 	boot/uefi/ceesafe_panic.c \
 	boot/uefi/console.c \
@@ -39,6 +41,8 @@ $(eval $(call compile_rules,$(LOADER_OBJS),LOADER_CFLAGS))
 LOADER_CEE_RT_OBJ := $(OUT)/boot/cee/ceesafe_rt_core.o
 $(OUT)/boot/uefi/display_pick.o $(OUT)/boot/uefi/display_pick.analyzed \
 $(OUT)/boot/uefi/memory_types.o $(OUT)/boot/uefi/memory_types.analyzed \
+$(OUT)/boot/uefi/load_option.o $(OUT)/boot/uefi/load_option.analyzed \
+$(OUT)/boot/uefi/boot_entry.o $(OUT)/boot/uefi/boot_entry.analyzed \
 $(OUT)/boot/uefi/ceesafe_panic.o $(OUT)/boot/uefi/ceesafe_panic.analyzed: EXTRA_CFLAGS += $(CEE_CFLAGS)
 $(LOADER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)
 	$(call log,CC,$<)

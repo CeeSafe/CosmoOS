@@ -447,6 +447,26 @@ def windows_disk(path, seed):
 NTFS_TOOLS = ("mkntfs", "ntfscp", "ntfscat", "ntfsresize")
 
 
+def firmware_vars(path):
+    """A fresh firmware variable store at `path`, for QEMU_VARS (scripts/
+    qemu-run.sh): on x86 the VARS template beside the firmware's code
+    image, on AArch64 64 MiB of zeros, which the firmware formats."""
+    arch = os.environ.get("QEMU_ARCH", "x86_64")
+    if arch == "aarch64":
+        with open(path, "wb") as f:
+            f.truncate(64 << 20)
+        return
+    code = subprocess.run([os.path.join(ROOT, "scripts", "find-firmware.sh"), arch], capture_output=True,
+                          text=True).stdout.strip()
+    d, name = os.path.split(code)
+    for vars_name in (name.replace("CODE", "VARS"), name.replace("x86_64-code", "i386-vars"),
+                      name.replace("code", "vars")):
+        if vars_name != name and os.path.isfile(os.path.join(d, vars_name)):
+            shutil.copyfile(os.path.join(d, vars_name), path)
+            return
+    raise Fail(f"alongside: no variable store template beside {code}")
+
+
 def ntfs_volume(disk, work, first_mib, last_mib, payload):
     """The data partition (first_mib to last_mib of `disk`) made NTFS by
     mkntfs, as Windows' partition would be, with `payload` as /big.bin."""
@@ -613,7 +633,10 @@ def stage_alongside(args, results):
     recovery partitions unchanged, the shrunk volume consistent to
     ntfsresize --check and /big.bin read back by ntfscat, the new ESP the
     boot ESP. Then the disk boots alone into its new root, past the foreign
-    ESP. Needs ntfs-3g's tools (ci/Dockerfile installs them)."""
+    ESP. The stage's boots share a firmware variable store: the live
+    system started again with the disk attached gives the new ESP a boot
+    entry (backlog BOOT-12), and the disk alone starts from that entry.
+    Needs ntfs-3g's tools (ci/Dockerfile installs them)."""
     missing = [t for t in NTFS_TOOLS if shutil.which(t) is None]
     if missing:
         raise Fail(f"alongside: {', '.join(missing)} not installed (ntfs-3g)")
@@ -629,7 +652,10 @@ def stage_alongside(args, results):
     payload = random_bytes(b"payload", 8 << 20)
     ntfs_volume(target, work, 33, 491, payload)
     before = open(target, "rb").read()
+    nvram = os.path.join(work, "along-vars.fd")
+    firmware_vars(nvram)
     env = {
+        "QEMU_VARS": nvram,
         "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") +
                        f" -drive if=none,id=along,format=raw,file={target} -device virtio-blk-pci,drive=along").strip(),
     }
@@ -685,7 +711,7 @@ def stage_alongside(args, results):
     if [p[0] for p in parts] != [1, 2, 3, 4, 5, 6]:
         raise Fail(f"alongside: partitions {parts}")
     _, _, _, f3, l3 = parts[2]
-    _, t5, _, f5, l5 = parts[4]
+    _, t5, u5, f5, l5 = parts[4]
     _, t6, u6, f6, l6 = parts[5]
     if (f3, l3) != (33 * MIB_S, 333 * MIB_S - 1):
         raise Fail(f"alongside: partition 3 is sectors {f3}-{l3}, expected {33 * MIB_S}-{333 * MIB_S - 1}")
@@ -719,10 +745,26 @@ def stage_alongside(args, results):
     results.append(f"alongside: PASS in {b.elapsed():.1f}s (no free space: --free refused naming cosmo-shrink; "
                    f"{data} NTFS 458 -> 300 MiB (it can go to {smallest}), consistent to ntfsresize, /big.bin intact; "
                    f"--free on {dev}: esp {f5}-{l5}, root {f6}-{l6})")
-    b = Boot("alongside-boot", target, work, {"QEMU_DISKS": "boot"}, args.timeout)
+    # The live system again, the disk attached: its loader finds the new ESP
+    # and gives it an entry, first in BootOrder.
+    b = Boot("alongside-entry", image, work, env, args.timeout)
+    try:
+        b.wait_text(b"cmdline: ", 0, "the loader")
+        b.wait_text(f"on partition {u5}".encode(), 0, "the boot entry for the new ESP")
+        b.wait_text(b"\n", 0, "the boot entry's line")
+        time.sleep(0.5)
+        e = need(b.text(), rf"^boot entry: Boot([0-9A-F]{{4}}) added: CosmoOS on partition {u5}, first in BootOrder$",
+                 "the live system's boot entry for the installed copy")
+        entry = e.group(1)
+    finally:
+        b.kill()
+    b = Boot("alongside-boot", target, work, {"QEMU_DISKS": "boot", "QEMU_VARS": nvram}, args.timeout)
     try:
         b.wait_prompt("the first prompt")
         log = b.text()
+        need(log, rf"^boot entry: started from Boot{entry}$", "the alongside boot, from its entry")
+        need(log, rf"^boot entry: CosmoOS on partition {u5} is Boot{entry}, which started this boot$",
+             "the alongside boot, from its entry")
         m = need(log, r"^init: switched to the disk root (\S+) \(root=boot-disk\)$", "the alongside boot")
         need(log, r"^CosmoOS userland ready$", "the alongside boot")
         rc = b.finish()
@@ -731,7 +773,8 @@ def stage_alongside(args, results):
     except Exception:
         b.kill()
         raise
-    results.append(f"alongside: the disk boots alone into root {m.group(1)} in {b.elapsed():.1f}s")
+    results.append(f"alongside: the live system gives the new ESP Boot{entry}; the disk boots alone from it into root "
+                   f"{m.group(1)} in {b.elapsed():.1f}s")
 
 
 def stage_reboot(args, results, inst, nonce):

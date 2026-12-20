@@ -68,6 +68,8 @@ CEESAFEC_VERSION = "0.95.69"
 # when the port's header is hand-written C, imported by the source), and whether it uses CeeSafe's kernel library
 # (lib/kernel: locks, per-CPU values, kernel objects; ceesafec --kernel cosmoos).
 PORTS = [
+    ("boot/uefi/load_option.cee", "boot/uefi/load_option.c", "The loader's device paths and load options (boot_entry.cee)", None, False),
+    ("boot/uefi/boot_entry.cee", "boot/uefi/boot_entry.c", "The loader's boot entry (docs/boot/design.md)", None, False),
     ("boot/uefi/display_pick.cee", "boot/uefi/display_pick.c", "The loader's display mode decisions (display_pick.h)", None, False),
     ("boot/uefi/memory_types.cee", "boot/uefi/memory_types.c",
      "Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low)", None, False),
