@@ -109,10 +109,15 @@ pages, and "the domain leaked mappings" is a comparison against it.
 Check: the `iommu` self-test asks the unit for its ranges and requires
 each to be unmapped or identity-mapped as declared; interrupts arriving
 at all on AArch64 is the end-to-end check. The SMMU takes the frame's
-address from the MADT (the VT-d window is architectural). Gap: the
-DMAR's `RMRR` regions and the IORT's reserved memory ranges are not
-read — no test machine declares any, and a machine that did (a legacy
-USB controller, a graphics aperture) would have its device fault.
+address from the MADT (the VT-d window is architectural). The DMAR's
+`RMRR` regions are identity ranges of the units covering their devices,
+and those devices are attached before translation is on: the MSI GE60's
+graphics controller, which no driver claims, scans out of its stolen
+memory and went black without it. Gaps: a region is mapped in every
+domain of such a unit, not only in its own devices' (the catch-all unit
+covers every device, so they all reach it); QEMU declares no region, so
+only real hardware runs that path; the IORT's reserved memory ranges are
+not read.
 
 **IOM8. IOVA 0 is never a valid bus address, and every IOVA fits every
 device's DMA mask.** The window is `[1 MiB, 4 GiB)`: 0 stays the DMA

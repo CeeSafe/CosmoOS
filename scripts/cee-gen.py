@@ -200,6 +200,8 @@ PORTS = [
     ("kernel/scheduler/mutex.cee", "kernel/scheduler/mutex.c", "Sleeping mutexes with priority inheritance (mutex.h)",
      "kernel/include/kernel/mutex_types.h", False),
     ("kernel/iommu/pt.cee", "kernel/iommu/pt.c", "The IOMMU page-table walker (iommu_pt.h)", None, True),
+    ("drivers/iommu/dmar.cee", "drivers/iommu/dmar.c", "The DMAR table's device scopes and reserved memory regions",
+     None, True),
     ("kernel/core/quiesce.cee", "kernel/core/quiesce.c", "Quiescence: epoch-based reclamation (quiesce.h)",
      "kernel/include/kernel/quiesce_types.h", False),
     ("kernel/device/hidtest.cee", "kernel/device/hidtest.c", "The self-tests hid-arm and hid-keyboard", None, True),

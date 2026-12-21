@@ -156,7 +156,12 @@ table of 256 entries, context tables per bus allocated on the first
 attach (256 entries of 16 bytes: present, translation type 0, the
 domain's root, `AW = 010` for 48 bits, the domain id); `RTADDR` and
 `GCMD.SRTP` (wait `GSTS.RTPS`); the fault event MSI (`FEDATA`,
-`FEADDR`, `FEUADDR`, `FECTL.IM` cleared); `GCMD.TE` (wait `GSTS.TES`).
+`FEADDR`, `FEUADDR`, `FECTL.IM` cleared); the devices the `RMRR`
+regions name are attached to one domain per unit, which maps each region
+at its own address (`drivers/iommu/dmar.cee` reads the scopes and the
+regions); `GCMD.TE` (wait `GSTS.TES`). A region is also identity-mapped
+in every later domain of a unit that covers one of its devices, so a
+USB controller whose driver attaches it keeps the firmware's buffers.
 Invalidation is register based (`CCMD` context, `IOTLB_REG`
 domain-selective) — QEMU implements it and it needs no queue; the
 queued-invalidation interface is the follow-up for hardware that
