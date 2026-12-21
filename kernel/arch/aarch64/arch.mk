@@ -12,6 +12,7 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/aarch64/start.c \
 	kernel/arch/aarch64/platform.c \
 	kernel/arch/aarch64/cpu.c \
+	kernel/arch/aarch64/cacheflush.c \
 	kernel/arch/aarch64/rng.c \
 	kernel/arch/aarch64/el2.c \
 	kernel/arch/aarch64/hv_s2.c \

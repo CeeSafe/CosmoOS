@@ -2,7 +2,7 @@
 // CeeSafe rule's offset for the Hyper-V tests unit): a 4-level, 4 KiB-granule tree of 512-entry tables over 48 bits,
 // the entry encoding the unit driver's struct iommu_pt_fmt.
 
-@header("kernel/errno.h", "kernel/page.h", "kernel/pmm.h", "kernel/iommu_pt.h")
+@header("kernel/errno.h", "kernel/page.h", "kernel/pmm.h", "kernel/iommu_pt.h", "arch/cacheflush.h")
 extern "C" {
     struct page;
     struct iommu_pt_fmt {
@@ -16,6 +16,7 @@ extern "C" {
     fn page_to_phys(pg: *page) -> u64;
     fn pmm_alloc_page(flags: u32) -> *mut page;
     fn pmm_free_page(pg: *mut page);
+    fn arch_cache_flush_range(p: *void, len: usize);
     @cvalue("PMM_FLAGS_ZERO")
     const PMM_FLAGS_ZERO: u32 = 4;
     @cvalue("IOMMU_PT_LEVELS")
@@ -45,8 +46,10 @@ unsafe fn loadAcq(w: *mut u64) -> u64 => Ptr.toBorrow(w as *AtomicU64).loadWith(
 
 /// A table entry, written with release: the table or page it points to is ready first.
 /// Safety: `w` is a table entry, aligned and live.
+/// The entry is then written back to memory: a unit that does not snoop the caches (VT-d's ECAP.C = 0) reads it there.
 unsafe fn storeRel(w: *mut u64, v: u64) {
     Ptr.toBorrow(w as *AtomicU64).storeWith(v, StoreOrdering.Release);
+    arch_cache_flush_range(w as *void, 8);
 }
 
 /// The index of `iova` in a table at `level` (0 = top).
@@ -58,7 +61,12 @@ fn indexAt(iova: u64, level: u32) -> u32 =>
 @export("iommu_pt_alloc_table")
 unsafe fn allocTable() -> u64 {
     let pg = pmm_alloc_page(PMM_FLAGS_ZERO);
-    return if (pg.isNull()) 0 else page_to_phys(pg as *page);
+    if (pg.isNull()) {
+        return 0;
+    }
+    let pa = page_to_phys(pg as *page);
+    arch_cache_flush_range(phys_to_virt(pa) as *void, PAGE_SIZE as usize);   // the zeroes, for a unit that does not snoop
+    return pa;
 }
 
 /// The leaf table for `iova`, allocating the levels above when `alloc`; null when one is missing (or out of memory).

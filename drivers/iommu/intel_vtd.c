@@ -18,6 +18,7 @@
 #include <kernel/printf.h>
 #include <kernel/string.h>
 #include <kernel/vmm.h>
+#include <arch/cacheflush.h>
 #include <arch/cpu.h>
 
 #include <drivers/pci.h>
@@ -87,6 +88,12 @@ struct vtd_unit {
 
 static struct vtd_unit g_units[VTD_MAX_UNITS];
 static unsigned g_nunits;
+/* The DMAR's reserved memory regions, one entry per device each names (dmar.cee; IOM7). */
+static uint64_t g_rmrr_base[16], g_rmrr_limit[16];
+static uint32_t g_rmrr_sid[16];
+static unsigned g_nrmrr;
+unsigned dmar_scopes(const uint8_t *p, size_t len, uint32_t *sid, uint8_t *kind, unsigned max);
+unsigned dmar_rmrrs(const void *dmar, uint64_t *base, uint64_t *limit, uint32_t *sid, unsigned max);
 
 static inline uint32_t rd32(struct vtd_unit *u, unsigned off) { return *(volatile uint32_t *)(u->regs + off); }
 static inline uint64_t rd64(struct vtd_unit *u, unsigned off) { return *(volatile uint64_t *)(u->regs + off); }
@@ -180,11 +187,14 @@ static bool vtd_covers(struct iommu_unit *iu, uint32_t sid)
  * remapping hardware, not memory accesses: no IOVA may fall there. */
 static unsigned vtd_reserved(struct iommu_unit *iu, struct iommu_range *out, unsigned max)
 {
-    (void)iu;
-    if (max == 0)
-        return 0;
-    out[0] = (struct iommu_range){ .base = 0xFEE00000ull, .len = 0x100000, .identity = false };
-    return 1;
+    unsigned n = 0;
+    if (max > n)
+        out[n++] = (struct iommu_range){ .base = 0xFEE00000ull, .len = 0x100000, .identity = false };
+    /* A region the firmware's devices use is identity-mapped in every domain of a unit covering one (IOM7). */
+    for (unsigned i = 0; i < g_nrmrr && n < max; i++)
+        if (vtd_covers(iu, g_rmrr_sid[i]) && (i == 0 || g_rmrr_base[i] != g_rmrr_base[i - 1]))
+            out[n++] = (struct iommu_range){ g_rmrr_base[i], g_rmrr_limit[i] + 1 - g_rmrr_base[i], true };
+    return n;
 }
 
 static int vtd_domain_init(struct iommu_unit *iu, struct iommu_domain *d)
@@ -235,6 +245,7 @@ static int vtd_attach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
         uint64_t *root = phys_to_virt(u->root_table);
         root[bus * 2] = ct | 1;   /* present, context-table pointer */
         root[bus * 2 + 1] = 0;
+        arch_cache_flush_range(&root[bus * 2], 16);   /* a unit with ECAP.C = 0 reads its tables from memory */
     }
     uint64_t *ctx = phys_to_virt(u->ctx_table[bus]);
     /* Context entry: high = AW 010 (48-bit, 4-level) | domain id << 8;
@@ -242,7 +253,7 @@ static int vtd_attach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
     ctx[devfn * 2 + 1] = ((uint64_t)d->id << 8) | 2u;
     arch_dma_barrier();
     ctx[devfn * 2] = (d->root & VTD_ADDR_MASK) | 1u;
-    arch_dma_barrier();
+    arch_cache_flush_range(&ctx[devfn * 2], 16);
     arch_irq_state_t s = spin_lock_irqsave(&u->lock);
     bool ok = invalidate_context(u, VTD_CCMD_GLOBAL);
     ok = invalidate_iotlb(u, VTD_IOTLB_GLOBAL) && ok;
@@ -259,7 +270,7 @@ static int vtd_detach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
     uint64_t *ctx = phys_to_virt(u->ctx_table[bus]);
     ctx[devfn * 2] = 0;
     ctx[devfn * 2 + 1] = 0;
-    arch_dma_barrier();
+    arch_cache_flush_range(&ctx[devfn * 2], 16);
     arch_irq_state_t s = spin_lock_irqsave(&u->lock);
     bool ok = invalidate_context(u, VTD_CCMD_GLOBAL);
     ok = invalidate_iotlb(u, VTD_IOTLB_DOMAIN | ((uint64_t)d->id << 32)) && ok;
@@ -336,13 +347,6 @@ static void vtd_fault_irq(unsigned vector, struct arch_trap_frame *frame, void *
 
 /* --- DMAR parsing and bring-up --- */
 
-struct dmar_header {
-    struct acpi_sdt_header sdt;
-    uint8_t host_address_width;
-    uint8_t flags;
-    uint8_t reserved[10];
-} __packed;
-
 struct dmar_drhd {
     uint16_t type, length;
     uint8_t flags;
@@ -350,21 +354,6 @@ struct dmar_drhd {
     uint16_t segment;
     uint64_t base;
 } __packed;
-
-static void parse_scopes(struct vtd_unit *u, const uint8_t *p, const uint8_t *end)
-{
-    while (p + 6 <= end) {
-        uint8_t type = p[0], len = p[1], start_bus = p[5];
-        if (len < 6 || p + len > end)
-            break;
-        if ((type == 1 || type == 2) && len >= 8 && u->nr_scopes < 16) {
-            uint8_t dev = p[6], fn = p[7];   /* the first path entry names the device on start_bus */
-            u->scope_type[u->nr_scopes] = type;
-            u->scope_sid[u->nr_scopes++] = ((uint32_t)start_bus << 8) | ((uint32_t)dev << 3) | fn;
-        }
-        p += len;
-    }
-}
 
 static bool vtd_unit_init(struct vtd_unit *u, const struct dmar_drhd *drhd, const uint8_t *end)
 {
@@ -376,7 +365,8 @@ static bool vtd_unit_init(struct vtd_unit *u, const struct dmar_drhd *drhd, cons
     ksnprintf(u->unit.name, sizeof(u->unit.name), "intel-vtd%u", g_nunits);
     spinlock_init(&u->lock, "vtd");
     u->include_all = (drhd->flags & 1) != 0;
-    parse_scopes(u, (const uint8_t *)drhd + sizeof(*drhd), end);
+    u->nr_scopes = dmar_scopes((const uint8_t *)(drhd + 1), (size_t)(end - (const uint8_t *)(drhd + 1)), u->scope_sid,
+                               u->scope_type, 16);
     u->cap = rd64(u, VTD_CAP);
     u->ecap = rd64(u, VTD_ECAP);
     if (!(VTD_CAP_SAGAW(u->cap) & 4)) {
@@ -416,24 +406,33 @@ static bool vtd_unit_init(struct vtd_unit *u, const struct dmar_drhd *drhd, cons
         kwarn("iommu: %s: no vector for the fault event; faults are counted only when polled", u->unit.name);
     }
 
+    /* The devices the firmware left doing DMA to its reserved memory share a domain that maps it, from before
+     * translation is on: a graphics controller no driver claims keeps scanning out (IOM7). */
+    struct iommu_domain *rd = NULL;
+    for (unsigned i = 0; i < g_nrmrr; i++)
+        if (vtd_covers(&u->unit, g_rmrr_sid[i]) && (rd != NULL || (rd = iommu_domain_create(&u->unit)) != NULL))
+            kinfo("iommu: %s: requester %04x keeps its reserved memory at %#llx: %d", u->unit.name, g_rmrr_sid[i],
+                  (unsigned long long)g_rmrr_base[i], g_ops.attach(&u->unit, rd, g_rmrr_sid[i]));
     wr32(u, VTD_GCMD, VTD_GCMD_TE);
     if (!wait32(u, VTD_GSTS, VTD_GSTS_TES, true)) {
         kerror("iommu: %s: translation enable not acknowledged", u->unit.name);
         return false;
     }
-    kinfo("iommu: %s at %p: version %u.%u, %u domains, %u fault records, %s, coherent %u, caching %u; translation on",
+    kinfo("iommu: %s at %p: version %u.%u, %u domains, %u fault records, %s, coherent %u, caching %u, rwbf %u; "
+          "translation on",
           u->unit.name, (void *)(uintptr_t)drhd->base, rd32(u, VTD_VER) >> 4, rd32(u, VTD_VER) & 0xf, u->ndomains,
           u->nfr, u->include_all ? "all PCI devices" : "listed devices only", (unsigned)VTD_ECAP_C(u->ecap),
-          (unsigned)VTD_CAP_CM(u->cap));
+          (unsigned)VTD_CAP_CM(u->cap), (unsigned)((u->cap >> 4) & 1));
     return true;
 }
 
 void intel_vtd_init(void)
 {
-    const struct dmar_header *dmar = (const struct dmar_header *)acpi_find_table("DMAR");
+    const struct acpi_sdt_header *dmar = acpi_find_table("DMAR");
     if (dmar == NULL)
         return;
-    const uint8_t *p = (const uint8_t *)dmar + sizeof(*dmar), *end = (const uint8_t *)dmar + dmar->sdt.length;
+    g_nrmrr = dmar_rmrrs(dmar, g_rmrr_base, g_rmrr_limit, g_rmrr_sid, 16);
+    const uint8_t *p = (const uint8_t *)dmar + 48, *end = (const uint8_t *)dmar + dmar->length;   /* 48: the header */
     while (p + 4 <= end && g_nunits < VTD_MAX_UNITS) {
         const struct dmar_drhd *h = (const struct dmar_drhd *)p;
         if (h->length < 4 || p + h->length > end)

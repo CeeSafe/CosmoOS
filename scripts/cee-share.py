@@ -41,6 +41,9 @@ FLOOR = (
     "kernel/ceesafe/ceesafe_panic.c",     # CeeSafe's runtime shim; the rest of it (ceesafe_rt_core.c, rt.h) is generated
     "userland/lib/ceesafe_panic.c",       # the same shim for the user programs (roadmap 1.3 R2)
     "boot/uefi/ceesafe_panic.c",          # the same shim for the loader (roadmap 1.2 C1's offset, display_pick.cee)
+    "kernel/include/arch/cacheflush.h",   # clflush / dc cvac, which CeeSafe has no syntax for: an IOMMU that does not
+    "kernel/arch/x86_64/cacheflush.c",    # snoop the caches reads its tables from memory (the MSI GE60's VT-d units)
+    "kernel/arch/aarch64/cacheflush.c",
 )
 
 GENERATED = re.compile(rb"GENERATED: do not edit")

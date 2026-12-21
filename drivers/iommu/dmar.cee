@@ -1,0 +1,80 @@
+// dmar.cee - The ACPI DMAR table's device scopes and reserved memory regions, for the VT-d driver
+// (drivers/iommu/intel_vtd.c; docs/kernel/iommu/design.md §5, invariants.md IOM7): the source of drivers/iommu/dmar.c,
+// which `make cee` generates (scripts/cee-gen.py). The table comes from the firmware: every byte read is
+// bounds-checked against the length the caller gives, and a structure whose length does not fit ends the walk.
+// Multi-byte fields are little-endian and read byte by byte. The structures (VT-d specification §8): the table's
+// header is 48 bytes; each remapping structure starts with a 16-bit type and a 16-bit length; a device scope starts
+// with an 8-bit type and an 8-bit length, its start bus at byte 5, then (device, function) path entries.
+
+fn le16(b: Slice<u8>, at: usize) -> u32 => (b[at] as u32) | ((b[at + 1] as u32) << 8);
+
+fn le32(b: Slice<u8>, at: usize) -> u32 => le16(b, at) | (le16(b, at + 2) << 16);
+
+fn le64(b: Slice<u8>, at: usize) -> u64 => (le32(b, at) as u64) | ((le32(b, at + 4) as u64) << 32);
+
+/// The PCI devices a list of device scopes names: each endpoint (scope type 1) or bridge (type 2) whose first path
+/// entry is given, as a requester id (start bus, device, function) in `sid`, its scope type in `kind`; at most `max`.
+fn scopeList(b: Slice<u8>, sid: SliceMut<u32>, kind: SliceMut<u8>) -> usize {
+    var at: usize = 0;
+    var n: usize = 0;
+    while (at + 6 <= b.length) {
+        let t = b[at];
+        let len = b[at + 1] as usize;
+        if (len < 6 || at + len > b.length) {
+            break;
+        }
+        if ((t == 1 || t == 2) && len >= 8 && n < sid.length && n < kind.length) {
+            sid[n] = ((b[at + 5] as u32) << 8) | ((b[at + 6] as u32) << 3) | (b[at + 7] as u32);
+            kind[n] = t;
+            n += 1;
+        }
+        at += len;
+    }
+    return n;
+}
+
+/// A DRHD's device scopes, the `len` bytes at `p`: at most `max` of them into `sid` and `kind`; returns the count.
+/// Safety: `p` holds `len` readable bytes; `sid` and `kind` hold `max` writable entries.
+@export("dmar_scopes")
+unsafe fn scopes(p: *u8, len: usize, sid: *mut u32, kind: *mut u8, max: u32) -> u32 => truncate<u32>(
+    scopeList(Slice.fromRaw(p, len), SliceMut.fromRaw(sid, max as usize), SliceMut.fromRaw(kind, max as usize)),
+);
+
+/// The table's reserved memory regions (RMRR, type 1) on PCI segment 0, one entry for each device a region names:
+/// requester `sid[i]` must reach [`base[i]`, `limit[i]`] (both inclusive) at the same address from the moment
+/// translation is on, because the firmware left it doing DMA there (a graphics controller's stolen memory, a USB
+/// controller's legacy-keyboard buffers). At most `max` entries; returns the count.
+/// Safety: `dmar` is the whole table, its length field true; the three outputs hold `max` writable entries.
+@export("dmar_rmrrs")
+unsafe fn rmrrs(dmar: *u8, base: *mut u64, limit: *mut u64, sid: *mut u32, max: u32) -> u32 {
+    let head = Slice.fromRaw(dmar, 8);
+    let t = Slice.fromRaw(dmar, le32(head, 4) as usize);
+    let bases = SliceMut.fromRaw(base, max as usize);
+    let limits = SliceMut.fromRaw(limit, max as usize);
+    let sids = SliceMut.fromRaw(sid, max as usize);
+    var kinds = [0u8; 64];
+    var at: usize = 48;
+    var n: usize = 0;
+    while (at + 4 <= t.length) {
+        let kindOf = le16(t, at);
+        let len = le16(t, at + 2) as usize;
+        if (len < 4 || at + len > t.length) {
+            break;
+        }
+        if (kindOf == 1 && len >= 24 && le16(t, at + 6) == 0) {
+            let lo = le64(t, at + 8);
+            let hi = le64(t, at + 16);
+            let room = if (sids.length - n < kinds.length) sids.length - n else kinds.length;
+            let k = scopeList(t[at + 24..at + len], mut sids[n..n + room], mut kinds[..room]);
+            var j: usize = 0;
+            while (j < k) {
+                bases[n + j] = lo;
+                limits[n + j] = hi;
+                j += 1;
+            }
+            n += k;
+        }
+        at += len;
+    }
+    return truncate<u32>(n); // at most `max`
+}

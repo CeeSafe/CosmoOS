@@ -325,6 +325,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/iommu/iommu.c \
 	kernel/iommu/pt.c \
 	kernel/iommu/iommutest.c \
+	drivers/iommu/dmar.c \
 	drivers/iommu/intel_vtd.c \
 	drivers/iommu/arm_smmuv3.c
 
