@@ -18,6 +18,7 @@
 #include <kernel/printf.h>
 #include <kernel/string.h>
 #include <kernel/vmm.h>
+#include <arch/cacheflush.h>
 #include <arch/cpu.h>
 
 #include <drivers/pci.h>
@@ -244,6 +245,7 @@ static int vtd_attach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
         uint64_t *root = phys_to_virt(u->root_table);
         root[bus * 2] = ct | 1;   /* present, context-table pointer */
         root[bus * 2 + 1] = 0;
+        arch_cache_flush_range(&root[bus * 2], 16);   /* a unit with ECAP.C = 0 reads its tables from memory */
     }
     uint64_t *ctx = phys_to_virt(u->ctx_table[bus]);
     /* Context entry: high = AW 010 (48-bit, 4-level) | domain id << 8;
@@ -251,7 +253,7 @@ static int vtd_attach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
     ctx[devfn * 2 + 1] = ((uint64_t)d->id << 8) | 2u;
     arch_dma_barrier();
     ctx[devfn * 2] = (d->root & VTD_ADDR_MASK) | 1u;
-    arch_dma_barrier();
+    arch_cache_flush_range(&ctx[devfn * 2], 16);
     arch_irq_state_t s = spin_lock_irqsave(&u->lock);
     bool ok = invalidate_context(u, VTD_CCMD_GLOBAL);
     ok = invalidate_iotlb(u, VTD_IOTLB_GLOBAL) && ok;
@@ -268,7 +270,7 @@ static int vtd_detach(struct iommu_unit *iu, struct iommu_domain *d, uint32_t si
     uint64_t *ctx = phys_to_virt(u->ctx_table[bus]);
     ctx[devfn * 2] = 0;
     ctx[devfn * 2 + 1] = 0;
-    arch_dma_barrier();
+    arch_cache_flush_range(&ctx[devfn * 2], 16);
     arch_irq_state_t s = spin_lock_irqsave(&u->lock);
     bool ok = invalidate_context(u, VTD_CCMD_GLOBAL);
     ok = invalidate_iotlb(u, VTD_IOTLB_DOMAIN | ((uint64_t)d->id << 32)) && ok;
@@ -416,10 +418,11 @@ static bool vtd_unit_init(struct vtd_unit *u, const struct dmar_drhd *drhd, cons
         kerror("iommu: %s: translation enable not acknowledged", u->unit.name);
         return false;
     }
-    kinfo("iommu: %s at %p: version %u.%u, %u domains, %u fault records, %s, coherent %u, caching %u; translation on",
+    kinfo("iommu: %s at %p: version %u.%u, %u domains, %u fault records, %s, coherent %u, caching %u, rwbf %u; "
+          "translation on",
           u->unit.name, (void *)(uintptr_t)drhd->base, rd32(u, VTD_VER) >> 4, rd32(u, VTD_VER) & 0xf, u->ndomains,
           u->nfr, u->include_all ? "all PCI devices" : "listed devices only", (unsigned)VTD_ECAP_C(u->ecap),
-          (unsigned)VTD_CAP_CM(u->cap));
+          (unsigned)VTD_CAP_CM(u->cap), (unsigned)((u->cap >> 4) & 1));
     return true;
 }
 
