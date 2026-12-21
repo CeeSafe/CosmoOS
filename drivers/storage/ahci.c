@@ -907,7 +907,8 @@ static void ahci_irq(unsigned vector, struct arch_trap_frame *frame, void *arg)
         struct ahci_port *p = &h->ports[i];
         uint32_t pis = prd(p, PX_IS);
         pwr(p, PX_IS, pis);   /* write-one-to-clear, before the completions are read */
-        if (pis & (PXIS_PCS | PXIS_PRCS)) {
+        if (pis & (PXIS_PCS | PXIS_PRCS)) {   /* they mirror PxSERR.DIAG.X and .N: cleared only there (§3.3.5) */
+            pwr(p, PX_SERR, prd(p, PX_SERR) & ((1u << 26) | (1u << 16)));
             p->change = true;
             wake = true;
         }
