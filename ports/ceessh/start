@@ -1,0 +1,22 @@
+#!/bin/sh
+# /etc/ssh/ceesshd-start - the ceesshd service (/etc/svc/ceesshd), the ceessh
+# package's (ports/ceessh/README.md): ceesshd on port 22 in dropbear's place.
+#
+# pkg runs no scripts, so the host key is made here, once, and kept. It is
+# the file and the format the openssh-server package's sshd uses, so whoever
+# knows this system by that key goes on knowing it with either server.
+# Then dropbear and sshd are stopped, and ceesshd takes port 22 in the
+# foreground under svc's supervision, logging to stderr, which svc keeps in
+# /var/log/svc/ceesshd.
+key=/etc/ssh/ssh_host_ed25519_key
+if [ ! -s "$key" ]; then
+    rm -f "$key" "$key.pub"
+    /usr/sbin/ceesshd -K "$key" || exit 1
+    sync
+fi
+/usr/sbin/ceesshd -t -f /etc/ssh/ceesshd_config || exit 1
+# Neither may be running, or installed; either way port 22 is free once
+# these return.
+svc stop dropbear >/dev/null 2>&1
+svc stop sshd >/dev/null 2>&1
+exec /usr/sbin/ceesshd -D -e -f /etc/ssh/ceesshd_config

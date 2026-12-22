@@ -74,6 +74,7 @@ include $(ROOT)/ports/busybox/busybox.mk
 include $(ROOT)/ports/zlib/zlib.mk
 include $(ROOT)/ports/dropbear/dropbear.mk
 include $(ROOT)/ports/openssh/openssh.mk
+include $(ROOT)/ports/ceessh/ceessh.mk
 include $(ROOT)/ports/mbedtls/mbedtls.mk
 include $(ROOT)/ports/tcc/tcc.mk
 include $(ROOT)/ports/ncurses/ncurses.mk

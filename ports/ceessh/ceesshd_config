@@ -1,0 +1,18 @@
+# /etc/ssh/ceesshd_config, the ceessh package's (ports/ceessh/README.md).
+# The package owns this file and an upgrade replaces it.
+#
+# What the openssh-server package allows (ports/openssh/sshd_config), no
+# more: keys only, root by key, no forwarding, sftp built in. ceesshd stops
+# at a line it does not know.
+
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+
+DisableForwarding yes
+
+Subsystem sftp internal-sftp
