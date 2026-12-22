@@ -176,6 +176,8 @@ umount /tmp/snapmnt 2> /tmp/shtest/snap.err2
 /boot/tests/native/thrtest || FAILS=1
 # SYS_poll: several handles' readiness at once, a timeout, a skipped and an unknown handle.
 polltest || FAILS=1
+# SYS_ftruncate: a file grown, cut and grown again, and what the call refuses.
+trunctest || FAILS=1
 /boot/tests/native/cwdtest || FAILS=1
 
 vmctl probe || echo "HVTEST: skipped"

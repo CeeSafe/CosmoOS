@@ -86,6 +86,7 @@ extern "C" {
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
     fn file_readdir(f: *mut file, buf: *mut void, len: usize) -> i64;
     fn file_sync(f: *mut file) -> i32;
+    fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
     fn vnode_put(vn: *mut vnode);
     fn vfs_open_named(
         start: *mut vnode,
@@ -557,6 +558,26 @@ unsafe fn getdents(a: *mut syscall_args) -> i64 {
 unsafe fn sync(a: *mut syscall_args) -> i64 {
     let _ = a;
     return vfs_sync() as i64;
+}
+
+/// A file's length: ftruncate(fd, length). The handle must be open for writing. What the file grew by reads as
+/// zeros, and no file system stores it; what it was cut by is gone, from the page cache and from mappings too
+/// (vfs_ftruncate). -EINVAL for a negative length or what is not a regular file, -EISDIR, -ETXTBSY for a running
+/// program's text or a guest's memory, -EFBIG, -ENOTSUP where the file system cannot.
+/// Safety: the dispatcher's.
+@export("sys_ftruncate")
+unsafe fn ftruncate(a: *mut syscall_args) -> i64 {
+    let length = truncate<i64>(arg(a, 1));
+    if (length < 0) {
+        return -EINVAL as i64;
+    }
+    let f = fileOf(arg32(a, 0), HANDLE_RIGHT_WRITE);
+    if (f.isNull()) {
+        return -EBADF as i64;
+    }
+    let rc = vfs_ftruncate(Ptr.toBorrow(f as *file).vn, truncate<u64>(length));
+    file_put(f);
+    return rc as i64;
 }
 
 /// Commit one file, not every mount: fsync(fd). Unlike SYS_sync, a caller (e.g. a VM owner honouring a guest's

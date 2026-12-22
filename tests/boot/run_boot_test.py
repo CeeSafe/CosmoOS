@@ -548,6 +548,7 @@ EPOLL_MUSL_MARKER = r"^epoll musl: auto-removal ok$"
 # self-test cannot create a *user* thread (docs/kernel/process/testing.md).
 THREAD_MARKERS = [
     r"^THREADTEST: PASS$",
+    r"^TRUNCTEST: PASS$",  # SYS_ftruncate as a program calls it (userland/system/trunctest.cee)
     r"^POLLTEST: PASS$",   # SYS_poll, which a kernel self-test cannot call as a program does (userland/system/polltest.cee)
 ]
 

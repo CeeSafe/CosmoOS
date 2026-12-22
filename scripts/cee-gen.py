@@ -605,6 +605,8 @@ PORTS = [
      "vmmtest: /dev/vmm as a VM engine uses it (roadmap 2.0 VM0's acceptance), a whole user program", None, False),
     ("userland/system/polltest.cee", "userland/system/polltest.c",
      "polltest: SYS_poll as an event loop uses it, a whole user program (rc.test; POLLTEST: PASS)", None, False),
+    ("userland/system/trunctest.cee", "userland/system/trunctest.c",
+     "trunctest: SYS_ftruncate from a program: grown, cut, refused (rc.test; TRUNCTEST: PASS)", None, False),
     ("userland/system/hostname.cee", "userland/system/hostname.c",
      "hostname: print or set the machine's name, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("pkg/pkgparse.cee", "pkg/pkgparse.c",

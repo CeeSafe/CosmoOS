@@ -1,0 +1,145 @@
+// trunctest.cee - SYS_ftruncate from userland: a file grown reads as zeros past what was written, a file cut keeps
+// what is below the cut and nothing above it, a file grown again does not get the cut bytes back, and the call
+// refuses a negative length, a handle that is not open for writing, and one that names nothing. On /tmp, a ramfs:
+// the file systems' own truncation has kernel self-tests (vfs-truncate, the cosmofs suite). Run by rc.test; prints
+// "TRUNCTEST: PASS" (tests/boot/run_boot_test.py requires it) or "TRUNCTEST: FAIL" and the check that failed.
+
+@header("cosmo/syscall.h", "unistd.h", "fcntl.h", "errno.h", "stdio.h")
+extern "C" {
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn ftruncate(fd: i32, length: i64) -> i32;
+    fn close(fd: i32) -> i32;
+    fn unlink(path: *CChar) -> i32;
+    fn puts(s: *CChar) -> i32;
+    @cvalue("SYS_ftruncate")
+    const SYS_FTRUNCATE: i64 = 122;
+    @cvalue("SYS_open")
+    const SYS_OPEN: i64 = 11;
+    @cvalue("O_RDONLY")
+    const READ_ONLY: i32 = 0;
+    @cvalue("O_RDWR | O_CREAT | O_TRUNC")
+    const MAKE: i32 = 578;
+    @cvalue("SEEK_SET")
+    const FROM_START: i32 = 0;
+    @cvalue("SEEK_END")
+    const FROM_END: i32 = 2;
+    @cvalue("EBADF")
+    const EBADF: i64 = 9;
+    @cvalue("EINVAL")
+    const EINVAL: i64 = 22;
+}
+
+const GROWN: i64 = 3 * 4096 + 10; // past the pages written, and not at a page's edge
+const CUT: i64 = 5;
+
+/// Opens `path`: the handle, or a negated errno. (libc's open takes its mode as a variable argument.)
+/// Safety: `path` is a NUL-terminated literal of this program's.
+fn open(path: *CChar, flags: i32, mode: i32) -> i32 =>
+    truncate<i32>(
+        unsafe { cosmo_syscall6(SYS_OPEN, truncate<i64>(path as usize), flags as i64, mode as i64, 0, 0, 0) },
+    );
+
+/// Safety: a raw system call with a handle and a length: no pointers.
+fn truncateTo(fd: i32, length: i64) -> i64 => unsafe { cosmo_syscall6(SYS_FTRUNCATE, fd as i64, length, 0, 0, 0, 0) };
+
+/// The file's length.
+/// Safety: lseek takes a handle and numbers: no pointers.
+fn sizeOf(fd: i32) -> i64 => unsafe { lseek(fd, 0, FROM_END) };
+
+/// The byte at `at`, or -1 when there is none to read.
+/// Safety: read is given this function's own byte, and asks for one.
+fn byteAt(fd: i32, at: i64) -> i32 {
+    var got = [0xEEu8; 1];
+    unsafe {
+        if (lseek(fd, at, FROM_START) != at) {
+            return -2;
+        }
+        if (read(fd, borrow mut got as *mut [u8; 1] as *mut void, 1) != 1) {
+            return -1;
+        }
+    }
+    return got[0] as i32;
+}
+
+/// Safety: `why` ends with a NUL.
+unsafe fn fail(why: StringView) -> i32 {
+    unsafe {
+        let _ = puts("TRUNCTEST: FAIL\0".ptr as *CChar);
+        let _ = puts(why.ptr as *CChar);
+    }
+    return 1;
+}
+
+/// Safety: crt0's call; the arguments are not used.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let _ = argc;
+    let _ = argv;
+    let path = "/tmp/trunctest.tmp\0".ptr as *CChar;
+    let fd = open(path, MAKE, 0x180);
+    if (fd < 0) {
+        return fail("open\0");
+    }
+    let text = "0123456789";
+    if (unsafe { write(fd, text.ptr as *void, 10) } != 10) {
+        return fail("write\0");
+    }
+
+    // Grown: the length is the new one, what was written stays, and the rest reads as zeros.
+    if (truncateTo(fd, GROWN) != 0 || sizeOf(fd) != GROWN) {
+        return fail("a file did not grow\0");
+    }
+    if (byteAt(fd, 9) != 0x39 || byteAt(fd, 10) != 0 || byteAt(fd, 4096 + 7) != 0 || byteAt(fd, GROWN - 1) != 0) {
+        return fail("a grown file's bytes\0");
+    }
+    if (byteAt(fd, GROWN) != -1) {
+        return fail("a byte past a grown file's end\0");
+    }
+
+    // Cut: what is below stays, nothing is above.
+    if (truncateTo(fd, CUT) != 0 || sizeOf(fd) != CUT) {
+        return fail("a file was not cut\0");
+    }
+    if (byteAt(fd, 4) != 0x34 || byteAt(fd, 5) != -1) {
+        return fail("a cut file's bytes\0");
+    }
+
+    // Grown again, through libc's ftruncate: the bytes that were cut are zeros, not what they were.
+    if (unsafe { ftruncate(fd, 10) } != 0 || sizeOf(fd) != 10) {
+        return fail("libc's ftruncate\0");
+    }
+    if (byteAt(fd, 4) != 0x34 || byteAt(fd, 5) != 0 || byteAt(fd, 9) != 0) {
+        return fail("cut bytes came back\0");
+    }
+
+    // To nothing, and the refusals: the length is unchanged by each.
+    if (truncateTo(fd, 0) != 0 || sizeOf(fd) != 0) {
+        return fail("a file was not emptied\0");
+    }
+    if (truncateTo(fd, -1) != -EINVAL) {
+        return fail("a negative length was taken\0");
+    }
+    if (truncateTo(4000, 0) != -EBADF) {
+        return fail("an unknown handle was taken\0");
+    }
+    if (truncateTo(fd, 7) != 0) {
+        return fail("seven bytes\0");
+    }
+    let reader = open(path, READ_ONLY, 0);
+    if (reader < 0) {
+        return fail("open to read\0");
+    }
+    if (truncateTo(reader, 0) != -EBADF || sizeOf(reader) != 7) {
+        return fail("a handle not open for writing cut the file\0");
+    }
+    unsafe {
+        let _ = close(reader);
+        let _ = close(fd);
+        let _ = unlink(path);
+        let _ = puts("TRUNCTEST: PASS\0".ptr as *CChar);
+    }
+    return 0;
+}
