@@ -89,6 +89,9 @@ On an Apple silicon Mac under QEMU, 2026-12-22:
   is released as before.
 - `make cee-check` and `make check-docs`: PASS.
 - `scripts/cee-share.py --gate origin/main`: no tree has more C.
+- Under Hyper-V with nested VT-x on an Intel host, built there from this
+  branch (`tools/hyperv-vmx-run.sh --until 'LOCKTEST: (PASS|FAIL)'`,
+  2 CPUs): 541 self-tests PASS, `LOCKTEST: PASS`.
 
 Not run: the full matrix (the owner's instruction of 2026-12-09 puts the
 Hyper-V self-tests and the targeted QEMU boots in its place), so no
