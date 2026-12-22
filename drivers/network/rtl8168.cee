@@ -1,0 +1,1483 @@
+// rtl8168.cee - Realtek RTL8168/RTL8111 gigabit Ethernet (PCI 10ec:8168 and its relatives), module `rtl8168`
+// (scripts/cee-gen.py's MODULES; drivers/network/README.md). The PCI Express gigabit controller of a great many
+// boards and laptops; every revision from the 8168B to the 8168H, the 8411 card-reader combinations and the Killer
+// E2600 share one register file and one descriptor format.
+//
+// The hardware's behaviour -- registers, the revision codes and what each revision needs, the order of the bring-up,
+// how to stop the engines, the descriptor bits -- is taken from FreeBSD's re(4) (sys/dev/re/if_re.c,
+// sys/dev/rl/if_rlreg.h; BSD-4-Clause, Bill Paul) and its PHY driver rgephy(4) (sys/dev/mii/rgephy.c),
+// cross-checked against OpenBSD's re. The code is this tree's own; every sequence below names the BSD function it
+// follows. Linux's GPL driver was not read.
+//
+// What it does, and no more (as alx.cee, the driver it is modelled on):
+//   - probe: ASPM and CLKREQ off, the revision read from TXCFG, a reset, the PHY woken, the station address from the
+//     ID registers (loaded from the EEPROM or efuse at reset), one MSI;
+//   - one transmit ring (128 descriptors, each with its own DMA buffer the frame is copied into) and one receive ring
+//     (256 descriptors with fixed DMA buffers, each frame copied into a fresh mbuf cluster); no offloads, no jumbo
+//     frames (the device drops longer ones, and a frame split over buffers is dropped here);
+//   - the PHY autonegotiates 1000/100/10; the MAC follows it by itself (re_miibus_statchg: there is nothing to
+//     program). A worker thread reads the link every 100 ms from the PHYSTAT register, takes what an interrupt may
+//     have left in the rings, repeats a transmit request the device lost, and restarts a hung device;
+//   - no Wake-on-LAN, no power management, no PHY firmware patches (the BSDs load none).
+//
+// Memory is coherent DMA from dma_alloc below 4 GiB (dma_set_mask 32), and no buffer is mapped or unmapped while the
+// device runs. A device's state is one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's
+// drvdata and the interface's priv, and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+// ---- Devices (if_re.c's re_devs) ----
+
+const VENDOR_REALTEK: u16 = 0x10EC;
+const VENDOR_NCUBE: u16 = 0x10FF; // the TP-Link TG-3468 v2, an RTL8168 under another vendor's id
+const RTL8168: u16 = 0x8168;
+const RTL8161: u16 = 0x8161;
+const E2600: u16 = 0x2600; // Killer E2600
+
+// ---- Registers (if_rlreg.h; offsets from the memory BAR) ----
+
+const IDR0: usize = 0x00; // the station address, bytes 0-3
+const IDR4: usize = 0x04; // bytes 4-5
+const MAR0: usize = 0x08; // the multicast filter
+const MAR4: usize = 0x0C;
+const TXLIST_LO: usize = 0x20;
+const TXLIST_HI: usize = 0x24;
+const COMMAND: usize = 0x37; // 8 bits
+const CMD_TX_ENB: u8 = 0x04;
+const CMD_RX_ENB: u8 = 0x08;
+const CMD_RESET: u8 = 0x10;
+const CMD_STOPREQ: u8 = 0x80;
+const TXSTART: usize = 0x38; // RL_GTXSTART, 8 bits
+const TXSTART_START: u8 = 0x40;
+const IMR: usize = 0x3C; // 16 bits
+const ISR: usize = 0x3E; // 16 bits, a one clears
+const ISR_RX_OK: u16 = 0x0001;
+const ISR_RX_ERR: u16 = 0x0002;
+const ISR_TX_OK: u16 = 0x0004;
+const ISR_TX_ERR: u16 = 0x0008;
+const ISR_RX_OVERRUN: u16 = 0x0010; // no receive descriptor
+const ISR_FIFO_OFLOW: u16 = 0x0040;
+const ISR_SYSTEM_ERR: u16 = 0x8000;
+/// The causes unmasked: RL_INTRS_CPLUS without the timer (not used) and the link change (the worker reads the link).
+const INTRS: u16 = ISR_RX_OK | ISR_RX_ERR | ISR_TX_OK | ISR_TX_ERR | ISR_RX_OVERRUN | ISR_FIFO_OFLOW | ISR_SYSTEM_ERR;
+const TXCFG: usize = 0x40;
+const TXCFG_MAXDMA_2048: u32 = 0x00000700;
+const TXCFG_QUEUE_EMPTY: u32 = 0x00000800; // 8168E-VL and later
+const TXCFG_IFG: u32 = 0x03000000;
+const TXCFG_HWREV: u32 = 0x7CC00000;
+const RXCFG: usize = 0x44;
+const RXCFG_ACCEPT: u32 = 0x0000000F; // all physical, matching unicast, multicast, broadcast
+const RXCFG_INDIV: u32 = 0x00000002;
+const RXCFG_MULTI: u32 = 0x00000004;
+const RXCFG_BROAD: u32 = 0x00000008;
+/// RL_RXCFG_CONFIG: no FIFO threshold, unlimited DMA, and the bits the newer parts read as early receive off (the BSDs'
+/// RL_RXCFG_EARLYOFF and EARLYOFFV2 lie inside it).
+const RXCFG_CONFIG: u32 = 0x0000E000 | 0x00000700 | 0x00001800;
+const MISSEDPKT: usize = 0x4C;
+const EECMD: usize = 0x50; // 8 bits
+const EEMODE_OFF: u8 = 0x00;
+const EEMODE_WRITECFG: u8 = 0x80 | 0x40; // unlocks CFG0-5 and IDR0-5
+const CFG1: usize = 0x52;                // 8 bits, as CFG2-4
+const CFG1_DRVLOAD: u8 = 0x20;
+const CFG2: usize = 0x53;
+const CFG2_MSI: u8 = 0x20;
+const CFG3: usize = 0x54;
+const CFG3_JUMBO_EN0: u8 = 0x04;
+const CFG4: usize = 0x55;
+const CFG4_8168E_JUMBO_EN1: u8 = 0x01;
+const CFG4_JUMBO_EN1: u8 = 0x02;
+const TIMERINT: usize = 0x58; // RL_TIMERINT_8169
+const PHYAR: usize = 0x60;
+const PHYAR_DATA: u32 = 0x0000FFFF;
+const PHYAR_REG: u32 = 0x001F0000;
+const PHYAR_BUSY: u32 = 0x80000000; // set with a write's data, cleared when done; set when a read's data is there
+const PHYSTAT: usize = 0x6C;        // RL_GMEDIASTAT, 8 bits
+const PHYSTAT_FDX: u8 = 0x01;
+const PHYSTAT_LINK: u8 = 0x02;
+const PHYSTAT_10: u8 = 0x04;
+const PHYSTAT_100: u8 = 0x08;
+const PHYSTAT_1000: u8 = 0x10;
+const MACDBG: usize = 0x6D; // 8 bits, 8168C
+const GPIO: usize = 0x6E;   // 8 bits, 8168C
+const PMCH: usize = 0x6F;   // 8 bits
+const PMCH_PHY_ON: u8 = 0x80;
+const MCU_CMD: usize = 0xD3; // 8 bits, 8168G and later
+const MCU_FIFOS_EMPTY: u8 = 0x20 | 0x10;
+const MAXRXPKTLEN: usize = 0xDA; // 16 bits
+const CPLUS_CMD: usize = 0xE0;   // 16 bits
+const CPLUS_PCI_MRW: u16 = 0x0008;
+const CPLUS_MACSTAT_DIS: u16 = 0x0080;
+const CPLUS_MAGIC: u16 = 0x0001;    // re_init_locked: "XXX magic", with MACSTAT_DIS
+const INTRMOD: usize = 0xE2;        // 16 bits
+const INTRMOD_VENDOR: u16 = 0x5100; // re_init_locked: "Magic from vendor"
+const RXLIST_LO: usize = 0xE4;
+const RXLIST_HI: usize = 0xE8;
+const EARLY_TX_THRESH: usize = 0xEC; // 8 bits
+const MISC: usize = 0xF0;
+const MISC_RXDV_GATE: u32 = 0x00080000;
+
+const TIMEOUT: u32 = 1000;     // RL_TIMEOUT
+const PHY_TIMEOUT: u32 = 2000; // RL_PHY_TIMEOUT, in 25 us steps
+
+// ---- PCI configuration space (the PCI Express and power-management capabilities) ----
+
+const PCI_CAP_ID_PM: u8 = 0x01;
+const PM_CSR: u16 = 4;
+const PM_CSR_STATE: u16 = 0x0003;
+const EXP_DEVCTL: u16 = 8;
+const EXP_DEVCTL_MRRS: u16 = 0x7000;
+const EXP_DEVCTL_MRRS_4096: u16 = 0x5000;
+const EXP_LNKCTL: u16 = 16;
+const EXP_LNKCTL_ASPM: u16 = 0x0003;
+const EXP_LNKCTL_CLKREQ: u16 = 0x0100;
+
+// ---- The PHY (IEEE 802.3 clause 22; rgephyreg.h) ----
+
+const MII_BMCR: u32 = 0x00;
+const BMCR_RESET: u32 = 0x8000;
+const BMCR_AUTOEN: u32 = 0x1000;
+const BMCR_PDOWN: u32 = 0x0800;
+const BMCR_ISO: u32 = 0x0400;
+const BMCR_STARTNEG: u32 = 0x0200;
+const MII_BMSR: u32 = 0x01;
+const BMSR_MEDIA_MASK: u32 = 0x7800; // 100TX FD, 100TX, 10 FD, 10
+const MII_PHYIDR2: u32 = 0x03;
+const PHYIDR2_REV: u32 = 0x000F;
+const MII_ANAR: u32 = 0x04;
+const ANAR_CSMA: u32 = 0x0001;
+const MII_100T2CR: u32 = 0x09;
+const GTCR_ADV_1000: u32 = 0x0300; // 1000BASE-T full and half duplex
+const RGEPHY_PCR: u32 = 0x10;
+const RGEPHY_PCR_MDI_MASK: u32 = 0x0060;
+const RGEPHY_PCR_MDIX_AUTO: u32 = 0x0040;
+const RGEPHY_8211B: u32 = 2;
+const RGEPHY_8211F: u32 = 6;
+const RGEPHY_PAGE: u32 = 0x1F;
+
+// ---- Chips (if_re.c's re_hwrevs and re_attach's flags) ----
+
+/// One revision: its TXCFG code and what sets it apart.
+struct Chip {
+    code: u32;
+    /// How its engines are stopped (re_stop).
+    stop: u32;
+    /// CFG4's jumbo bit, cleared at bring-up (re_set_jumbo); 0 for none.
+    cfg4Jumbo: u8;
+    /// CFG3's jumbo bit is there to clear (RL_FLAG_JUMBOV2, but not the 8168E-VL).
+    cfg3Jumbo: bool;
+    /// PMCH powers the PHY (RL_FLAG_PHYWAKE_PM).
+    phyPower: bool;
+    /// 8168G and later: the receive gate, and the MACs enabled after they are configured.
+    gPlus: bool;
+}
+
+/// COMMAND written 0.
+const STOP_PLAIN: u32 = 0;
+/// COMMAND's stop request (RL_FLAG_CMDSTOP).
+const STOP_REQUEST: u32 = 1;
+/// The stop request, then the transmit queue empty (RL_FLAG_CMDSTOP_WAIT_TXQ).
+const STOP_REQUEST_TXQ: u32 = 2;
+/// The transmit request seen done, then COMMAND written 0 (RL_FLAG_WAIT_TXPOLL).
+const STOP_TXPOLL: u32 = 3;
+/// The receive gate shut, the queue and the FIFOs drained (RL_FLAG_8168G_PLUS).
+const STOP_DRAIN: u32 = 4;
+
+const CODE_8168C: u32 = 0x3C000000;
+const CODE_8168C_2: u32 = 0x3C400000;
+/// TXCFG's MAC revision, which tells the first 8168Cs with a deep sleep (rl_macrev).
+const TXCFG_MACREV: u32 = 0x00700000;
+
+static CHIPS: [Chip; 18] = [
+    Chip {
+        code: 0x30000000, stop: STOP_PLAIN, cfg4Jumbo: 0,
+        cfg3Jumbo: false, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x38000000, stop: STOP_PLAIN, cfg4Jumbo: 0,
+        cfg3Jumbo: false, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x38400000, stop: STOP_PLAIN, cfg4Jumbo: 0,
+        cfg3Jumbo: false, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: CODE_8168C, stop: STOP_REQUEST, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: CODE_8168C_2, stop: STOP_REQUEST, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x3C800000, stop: STOP_REQUEST, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x28000000, stop: STOP_REQUEST, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: true, gPlus: false,
+    },
+    Chip {
+        code: 0x28800000, stop: STOP_TXPOLL, cfg4Jumbo: 0,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x2C000000, stop: STOP_REQUEST, cfg4Jumbo: CFG4_8168E_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: true, gPlus: false,
+    },
+    Chip {
+        code: 0x2C800000, stop: STOP_REQUEST_TXQ, cfg4Jumbo: 0,
+        cfg3Jumbo: false, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x48000000, stop: STOP_REQUEST_TXQ, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x48800000, stop: STOP_REQUEST_TXQ, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: false,
+    },
+    Chip {
+        code: 0x4C000000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+    Chip {
+        code: 0x50000000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+    Chip {
+        code: 0x50800000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+    Chip {
+        code: 0x54000000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+    Chip {
+        code: 0x54800000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+    Chip {
+        code: 0x5C800000, stop: STOP_DRAIN, cfg4Jumbo: CFG4_JUMBO_EN1,
+        cfg3Jumbo: true, phyPower: false, gPlus: true,
+    },
+];
+
+/// The index in CHIPS of the chip a TXCFG value names (re_attach), or null for one this driver does not know.
+fn chipOf(txcfg: u32) -> usize? {
+    for (i in 0..CHIPS.length) {
+        if (CHIPS[i].code == (txcfg & TXCFG_HWREV)) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// Its name, for the log (re_hwrevs).
+fn chipName(code: u32) -> *CChar {
+    let text = match (code) {
+        0x30000000 | 0x38000000 | 0x38400000 => "RTL8168B/8111B\0",
+        CODE_8168C | CODE_8168C_2 => "RTL8168C/8111C\0",
+        0x3C800000 => "RTL8168CP/8111CP\0",
+        0x28000000 => "RTL8168D/8111D\0",
+        0x28800000 => "RTL8168DP/8111DP\0",
+        0x2C000000 => "RTL8168E/8111E\0",
+        0x2C800000 => "RTL8168E-VL/8111E-VL\0",
+        0x48000000 => "RTL8168F/8111F\0",
+        0x48800000 => "RTL8411\0",
+        0x4C000000 => "RTL8168G/8111G\0",
+        0x50000000 => "RTL8168EP/8111EP\0",
+        0x50800000 => "RTL8168GU/8111GU\0",
+        0x54000000 => "RTL8168H/8111H\0",
+        0x54800000 => "RTL8168FP/8111FP\0",
+        0x5C800000 => "RTL8411B\0",
+        _ => "RTL8168\0",
+    };
+    return text.ptr as *CChar;
+}
+
+// ---- Descriptors and memory (struct rl_desc: command/status, VLAN, the buffer's address; 16 bytes) ----
+
+/// Descriptors per ring. The device finds a ring's end by the EOR bit of its last descriptor.
+const RX_RING: u32 = 256;
+const TX_RING: u32 = 128;
+const DESC: usize = 16;
+const DESC_OWN: u32 = 0x80000000; // the device's
+const DESC_EOR: u32 = 0x40000000; // the ring's last
+const DESC_FS: u32 = 0x20000000;  // a frame's first descriptor
+const DESC_LS: u32 = 0x10000000;  // and its last
+const TX_ERRSUM: u32 = 0x00800000;
+const RX_LEN_MASK: u32 = 0x00003FFF;
+/// RL_RDESC_STAT_RXERRSUM, one bit up in the gigabit parts' status word (re_rxeof shifts the word right by one).
+const RX_ERRSUM: u32 = 0x00200000;
+const ETHER_CRC_LEN: u32 = 4;
+/// A receive buffer as the device sees it, also the longest frame it accepts (MAXRXPKTLEN): a 1500-byte MTU with a VLAN
+/// tag and the CRC, rounded up to the 8 bytes the buffers must be a multiple of. A cluster holds it.
+const RX_BUF: u32 = 1536;
+const TX_MAX: u32 = 1536;
+/// The shortest frame without its CRC. The driver pads: the BSDs found the hardware's padding unreliable on some parts.
+const TX_MIN: u32 = 60;
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: usize = 16;
+const RX_CHUNKS: usize = 16;
+const TX_CHUNKS: usize = 8;
+/// One allocation for both rings, page aligned (the device needs 256 bytes): receive, then transmit.
+const RX_RING_OFF: usize = 0;
+const TX_RING_OFF: usize = 4096;
+const BLOCK: usize = 8192;
+/// Descriptors taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding (rl_watchdog_timer)
+const LINK_WAIT_POLLS: u32 = 50; // probe waits up to 5 s for autonegotiation before registering
+const ANEG_POLLS: u32 = 170;     // 17 s without a link: negotiate again (MII_ANEGTICKS_GIGE)
+
+/// Why the worker restarts the device.
+const RESET_SYSTEM: u32 = 1;
+const RESET_TX_HUNG: u32 = 2;
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is programmed and its rings may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// The PHY has a link: transmit only then.
+    link: bool;
+    speed: u32;
+    fullDuplex: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    txProd: u32;
+    txCons: u32;
+    txUsed: u32;
+    txStalled: u32;
+    rxCons: u32;
+}
+
+/// One device. Everything but the lock's contents is set by probe before the interrupt or the worker can run, and
+/// only read after.
+struct Rtl {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar: usize;
+    /// Its index in CHIPS.
+    chip: usize;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 16];
+    rxDma: [u64; 16];
+    txBuf: [*mut u8; 8];
+    txDma: [u64; 8];
+    vector: i32;
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+struct Link {
+    up: bool;
+    speed: u32;
+    fullDuplex: bool;
+}
+
+// ---- Registers ----
+// tests/host/test_rtl8168.c runs this driver against a simulated device by taking the place of these six functions.
+
+/// A 32-bit register.
+/// Safety: `a.bar` is the memory BAR, mapped by probe before any caller can run and unmapped only after the worker, the
+/// interrupt and the interface are gone; `off` is a register of if_rlreg.h, inside the BAR's 256 bytes.
+@context(irq)
+fn rd32(a: borrow Rtl, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Rtl, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn rd16(a: borrow Rtl, off: usize) -> u16 => unsafe { ((a.bar + off) as *u16).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr16(a: borrow Rtl, off: usize, v: u16) {
+    unsafe { ((a.bar + off) as *mut u16).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn rd8(a: borrow Rtl, off: usize) -> u8 => unsafe { ((a.bar + off) as *u8).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr8(a: borrow Rtl, off: usize, v: u8) {
+    unsafe { ((a.bar + off) as *mut u8).writeVolatile(v); }
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+/// A warning naming the device.
+/// Safety: klog copies its arguments: `fmt` is a static format with one "%s", then one 32-bit value.
+fn warn(a: borrow Rtl, fmt: *CChar, value: u32) {
+    unsafe { klog(KLOG_WARN, fmt, Pci.nameOf(a.pdev), value); }
+}
+
+// ---- The PHY (re_gmii_readreg, re_gmii_writereg; rgephy.c) ----
+
+/// One PHY register; 0 on a timeout (logged).
+fn phyRead(a: borrow Rtl, reg: u32) -> u32 {
+    wr32(a, PHYAR, (reg << 16) & PHYAR_REG);
+    for (i in 0..PHY_TIMEOUT) {
+        let v = rd32(a, PHYAR);
+        if ((v & PHYAR_BUSY) != 0) {
+            delay(20); // "Controller requires a 20us delay to process next MDIO request"
+            return v & PHYAR_DATA;
+        }
+        delay(25);
+    }
+    warn(a, "rtl8168: %s: PHY register %u: read timed out\0".ptr as *CChar, reg);
+    return 0;
+}
+
+fn phyWrite(a: borrow Rtl, reg: u32, value: u32) {
+    wr32(a, PHYAR, PHYAR_BUSY | ((reg << 16) & PHYAR_REG) | (value & PHYAR_DATA));
+    for (i in 0..PHY_TIMEOUT) {
+        if ((rd32(a, PHYAR) & PHYAR_BUSY) == 0) {
+            delay(20);
+            return;
+        }
+        delay(25);
+    }
+    warn(a, "rtl8168: %s: PHY register %u: write timed out\0".ptr as *CChar, reg);
+}
+
+/// re_attach's "Take PHY out of power down mode": its power, then page 0 and register 14 cleared.
+fn phyWake(a: borrow Rtl) {
+    if (CHIPS[a.chip].phyPower) {
+        wr8(a, PMCH, rd8(a, PMCH) | PMCH_PHY_ON);
+    }
+    phyWrite(a, RGEPHY_PAGE, 0);
+    phyWrite(a, 0x0E, 0);
+}
+
+/// rgephy_reset and mii_phy_reset: automatic crossover on for the PHYs that have the control, then a reset, and power
+/// and isolation off.
+fn phyReset(a: borrow Rtl) {
+    let rev = phyRead(a, MII_PHYIDR2) & PHYIDR2_REV;
+    if (rev >= RGEPHY_8211B && rev < RGEPHY_8211F) {
+        let pcr = phyRead(a, RGEPHY_PCR);
+        if ((pcr & RGEPHY_PCR_MDIX_AUTO) == 0) {
+            phyWrite(a, RGEPHY_PCR, (pcr & ~RGEPHY_PCR_MDI_MASK) | RGEPHY_PCR_MDIX_AUTO);
+        }
+    }
+    phyWrite(a, MII_BMCR, BMCR_RESET);
+    var bmcr: u32 = BMCR_RESET;
+    for (i in 0..100u32) {
+        bmcr = phyRead(a, MII_BMCR);
+        if ((bmcr & BMCR_RESET) == 0) {
+            break;
+        }
+        sleepMs(1);
+    }
+    if ((bmcr & (BMCR_PDOWN | BMCR_ISO)) != 0) {
+        phyWrite(a, MII_BMCR, bmcr & ~(BMCR_RESET | BMCR_PDOWN | BMCR_ISO));
+    }
+    sleepMs(1);
+}
+
+/// rgephy_mii_phy_auto: advertise what the PHY can do and 1000BASE-T, no pause frames, and start autonegotiation.
+fn phyAutoneg(a: borrow Rtl) {
+    phyReset(a);
+    let bmsr = phyRead(a, MII_BMSR);
+    phyWrite(a, MII_ANAR, ((bmsr & BMSR_MEDIA_MASK) >> 6) | ANAR_CSMA);
+    sleepMs(1);
+    phyWrite(a, MII_100T2CR, GTCR_ADV_1000);
+    sleepMs(1);
+    phyWrite(a, MII_BMCR, BMCR_AUTOEN | BMCR_STARTNEG);
+}
+
+/// rgephy_linkup and rgephy_status, which read the MAC's copy of the PHY's state: one register, no MDIO.
+fn phyLink(a: borrow Rtl) -> Link {
+    let s = rd8(a, PHYSTAT);
+    let speed: u32 = if ((s & PHYSTAT_1000) != 0) 1000
+        else if ((s & PHYSTAT_100) != 0) 100
+        else if ((s & PHYSTAT_10) != 0) 10
+        else 0;
+    if (s == 0xFF || (s & PHYSTAT_LINK) == 0 || speed == 0) {
+        return Link { up: false, speed: 0, fullDuplex: false };
+    }
+    return Link { up: true, speed: speed, fullDuplex: (s & PHYSTAT_FDX) != 0 };
+}
+
+// ---- Bring-up ----
+
+/// re_reset: the software reset, which stops both engines. False when it never completed (logged).
+fn hwReset(a: borrow Rtl) -> bool {
+    wr8(a, COMMAND, CMD_RESET);
+    for (i in 0..TIMEOUT) {
+        delay(10);
+        if ((rd8(a, COMMAND) & CMD_RESET) == 0) {
+            return true;
+        }
+    }
+    warn(a, "rtl8168: %s: reset never completed (command 0x%02x)\0".ptr as *CChar, rd8(a, COMMAND) as u32);
+    return false;
+}
+
+/// Polls TXCFG until the transmit queue is empty, up to 100 ms.
+fn waitTxQueue(a: borrow Rtl) {
+    for (i in 0..TIMEOUT) {
+        if ((rd32(a, TXCFG) & TXCFG_QUEUE_EMPTY) != 0) {
+            return;
+        }
+        delay(100);
+    }
+    warn(a, "rtl8168: %s: the transmit queue did not empty (TXCFG 0x%08x)\0".ptr as *CChar, rd32(a, TXCFG));
+}
+
+/// re_stop's hardware part: interrupts masked, no frame accepted, the engines stopped the way this chip wants it, and a
+/// reset. Whether the reset completed: if not, DMA may still run, and remove keeps the memory.
+fn hwStop(a: borrow Rtl) -> bool {
+    wr16(a, IMR, 0);
+    wr32(a, RXCFG, rd32(a, RXCFG) & ~RXCFG_ACCEPT);
+    match (CHIPS[a.chip].stop) {
+        STOP_DRAIN => {
+            wr32(a, MISC, rd32(a, MISC) | MISC_RXDV_GATE);
+            delay(2000);
+            waitTxQueue(a);
+            wr8(a, COMMAND, rd8(a, COMMAND) & ~(CMD_TX_ENB | CMD_RX_ENB));
+            var drained = false;
+            for (i in 0..TIMEOUT * 3) {
+                if ((rd8(a, MCU_CMD) & MCU_FIFOS_EMPTY) == MCU_FIFOS_EMPTY) {
+                    drained = true;
+                    break;
+                }
+                delay(20);
+            }
+            if (!drained) {
+                warn(a, "rtl8168: %s: the FIFOs did not drain (MCU 0x%02x)\0".ptr as *CChar, rd8(a, MCU_CMD) as u32);
+            }
+        }
+        STOP_TXPOLL => {
+            for (i in 0..TIMEOUT) {
+                if ((rd8(a, TXSTART) & TXSTART_START) == 0) {
+                    break;
+                }
+                delay(20);
+            }
+            wr8(a, COMMAND, 0);
+        }
+        STOP_REQUEST => { wr8(a, COMMAND, CMD_STOPREQ | CMD_TX_ENB | CMD_RX_ENB); }
+        STOP_REQUEST_TXQ => {
+            wr8(a, COMMAND, CMD_STOPREQ | CMD_TX_ENB | CMD_RX_ENB);
+            waitTxQueue(a);
+        }
+        _ => { wr8(a, COMMAND, 0); }
+    }
+    delay(1000);
+    wr16(a, IMR, 0);
+    wr16(a, ISR, 0xFFFF);
+    return hwReset(a);
+}
+
+/// The rings as re_tx_list_init and re_rx_list_init leave them: transmit descriptors the driver's, every receive
+/// descriptor the device's with its buffer, each ring's last marked. Called with the device stopped.
+/// Safety: the block and the buffers were allocated by allocDma and live until remove frees them; the device is
+/// stopped, so nothing else writes the rings.
+fn ringsInit(a: borrow Rtl, r: borrow mut Rings) {
+    unsafe { SliceMut.fromRaw(a.block, BLOCK).fill(0); }
+    for (i in 0..RX_RING) {
+        unsafe { (rxDesc(a, i).add(8) as *mut u64).writeVolatile(slotDma(a.rxDma[..], i)); }
+        rxGive(a, i);
+    }
+    for (i in 0..TX_RING) {
+        unsafe { (txDesc(a, i).add(8) as *mut u64).writeVolatile(slotDma(a.txDma[..], i)); }
+    }
+    r.txProd = 0;
+    r.txCons = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.rxCons = 0;
+}
+
+/// re_init_locked's programming, after a reset, in its order. Interrupts stay masked; `enableInterrupts` unmasks them.
+/// Safety: `a.pdev` is the live device; configuration space may be reached from any context.
+fn hwProgram(a: borrow Rtl) {
+    let c = borrow CHIPS[a.chip];
+    let m = a.nif.mac;
+    // re_set_jumbo for a standard MTU, and the read request size it asks for.
+    wr8(a, EECMD, EEMODE_WRITECFG);
+    if (c.cfg3Jumbo) {
+        wr8(a, CFG3, rd8(a, CFG3) & ~CFG3_JUMBO_EN0);
+    }
+    if (c.cfg4Jumbo != 0) {
+        wr8(a, CFG4, rd8(a, CFG4) & ~c.cfg4Jumbo);
+    }
+    wr8(a, EECMD, EEMODE_OFF);
+    unsafe {
+        let p = a.pdev as *pci_device;
+        let exp = pci_find_capability(p, PCI_CAP_ID_EXP, 0) as u16;
+        if (exp != 0) {
+            let ctl = pci_cfg_read16(p, exp + EXP_DEVCTL);
+            pci_cfg_write16(p, exp + EXP_DEVCTL, (ctl & ~EXP_DEVCTL_MRRS) | EXP_DEVCTL_MRRS_4096);
+        }
+    }
+
+    wr16(a, CPLUS_CMD, CPLUS_PCI_MRW | CPLUS_MACSTAT_DIS | CPLUS_MAGIC); // before every other register
+    wr8(a, EECMD, EEMODE_WRITECFG);
+    wr32(a, IDR4, (m[4] as u32) | ((m[5] as u32) << 8)); // the high half first, as OpenBSD
+    wr32(a, IDR0, (m[0] as u32) | ((m[1] as u32) << 8) | ((m[2] as u32) << 16) | ((m[3] as u32) << 24));
+    wr8(a, CFG1, rd8(a, CFG1) | CFG1_DRVLOAD);
+    wr8(a, EECMD, EEMODE_OFF);
+
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+    wr32(a, RXLIST_HI, hi32(a.blockDma + RX_RING_OFF as u64));
+    wr32(a, RXLIST_LO, lo32(a.blockDma + RX_RING_OFF as u64));
+    wr32(a, TXLIST_HI, hi32(a.blockDma + TX_RING_OFF as u64));
+    wr32(a, TXLIST_LO, lo32(a.blockDma + TX_RING_OFF as u64));
+    wr16(a, MAXRXPKTLEN, truncate<u16>(RX_BUF));
+    if (c.gPlus) {
+        wr32(a, MISC, rd32(a, MISC) & ~MISC_RXDV_GATE);
+    } else {
+        wr8(a, COMMAND, CMD_TX_ENB | CMD_RX_ENB); // before TXCFG and RXCFG on these, after them on the 8168G and later
+    }
+    wr32(a, TXCFG, TXCFG_IFG | TXCFG_MAXDMA_2048);
+    wr8(a, EARLY_TX_THRESH, 16);
+    // Frames for this address, broadcast and every multicast (IPv6 neighbour discovery needs multicast).
+    wr32(a, MAR0, 0xFFFFFFFF);
+    wr32(a, MAR4, 0xFFFFFFFF);
+    wr32(a, RXCFG, RXCFG_CONFIG | RXCFG_INDIV | RXCFG_MULTI | RXCFG_BROAD);
+    wr16(a, INTRMOD, INTRMOD_VENDOR);
+    if (c.gPlus) {
+        wr8(a, COMMAND, CMD_TX_ENB | CMD_RX_ENB);
+    }
+    wr32(a, MISSEDPKT, 0);
+    wr32(a, TIMERINT, 0); // no timer interrupts
+}
+
+/// re_init_locked's "Enable interrupts".
+fn enableInterrupts(a: borrow Rtl) {
+    wr16(a, ISR, 0xFFFF);
+    wr16(a, IMR, INTRS);
+}
+
+// ---- The link ----
+
+/// Takes the PHY's state into the shared state. Returns whether it changed. From probe (before the worker exists) and
+/// the worker, never both at once.
+fn linkUpdate(a: borrow Rtl) -> bool {
+    let l = phyLink(a);
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (l.up == r.link && l.speed == r.speed && l.fullDuplex == r.fullDuplex) {
+        return false;
+    }
+    r.link = l.up;
+    r.speed = l.speed;
+    r.fullDuplex = l.fullDuplex;
+    r.txStalled = 0;
+    return true;
+}
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Rtl) {
+    var up = false;
+    var speed: u32 = 0;
+    var fdx = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        up = r.link;
+        speed = r.speed;
+        fdx = r.fullDuplex;
+    }
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    if (up) {
+        unsafe {
+            klog(
+                KLOG_INFO, "rtl8168: %s: link up, %u Mb/s, %s duplex\0".ptr as *CChar, name, speed,
+                (if (fdx) "full\0" else "half\0").ptr as *CChar,
+            );
+        }
+    } else {
+        unsafe { klog(KLOG_INFO, "rtl8168: %s: link down\0".ptr as *CChar, name); }
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Receive descriptor `i`.
+/// Safety: `i` < RX_RING, so the descriptor lies in the block's first 4096 bytes.
+@context(irq)
+fn rxDesc(a: borrow Rtl, i: u32) -> *mut u8 => unsafe { a.block.add(RX_RING_OFF + i as usize * DESC) };
+
+/// Transmit descriptor `i`.
+/// Safety: `i` < TX_RING, so the descriptor lies in the block after TX_RING_OFF.
+@context(irq)
+fn txDesc(a: borrow Rtl, i: u32) -> *mut u8 => unsafe { a.block.add(TX_RING_OFF + i as usize * DESC) };
+
+/// Buffer `i` of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn slot(chunks: Slice<*mut u8>, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { chunks[k / SLOTS_PER_CHUNK].add((k % SLOTS_PER_CHUNK) * SLOT) };
+}
+
+fn slotDma(chunks: Slice<u64>, i: u32) -> u64 {
+    let k = i as usize;
+    return chunks[k / SLOTS_PER_CHUNK] + ((k % SLOTS_PER_CHUNK) * SLOT) as u64;
+}
+
+/// Gives receive descriptor `i` (back) to the device (re_discard_rxbuf). Its buffer's address stays.
+/// Safety: rxDesc's; the command word is written last, with release ordering, after the VLAN word.
+@context(irq)
+fn rxGive(a: borrow Rtl, i: u32) {
+    let d = rxDesc(a, i);
+    let eor = if (i == RX_RING - 1) DESC_EOR else 0;
+    unsafe {
+        (d.add(4) as *mut u32).writeVolatile(0);
+        Ptr.toBorrow(d as *AtomicU32).storeWith(DESC_OWN | eor | RX_BUF, StoreOrdering.Release);
+    }
+}
+
+/// One received frame (re_rxeof): its descriptor's status. A good frame in one buffer is copied into a fresh cluster and
+/// handed up without its CRC; the buffer stays where it is.
+/// Safety: `i` < RX_RING and a buffer holds RX_BUF bytes, at least `length`; a cluster has MCLBYTES - NET_HEADROOM bytes
+/// after its data pointer, more than RX_BUF; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Rtl, open: bool, i: u32, status: u32) {
+    let stats = borrow a.nif.stats;
+    if ((status & RX_ERRSUM) != 0) {
+        stats.rx_errors.fetchAdd(1);
+        return;
+    }
+    let bytes = status & RX_LEN_MASK;
+    let whole = (status & (DESC_FS | DESC_LS)) == (DESC_FS | DESC_LS);
+    if (!open || !whole || bytes < ETH_HLEN + ETHER_CRC_LEN || bytes > RX_BUF) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame split over buffers (no jumbo frames)
+        return;
+    }
+    let length = bytes - ETHER_CRC_LEN;
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize)
+            .copyFrom(Slice.fromRaw(slot(a.rxBuf[..], i) as *u8, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// re_rxeof: the descriptors the device has finished, oldest first, at most RX_BUDGET, each given back at once. Whether
+/// it stopped at the budget, so there may be more.
+/// Safety: rxDesc's; rxCons < RX_RING.
+@context(irq)
+fn rxProcess(a: borrow Rtl, r: borrow mut Rings) -> bool {
+    for (n in 0..RX_BUDGET) {
+        let i = r.rxCons;
+        let status = unsafe { Ptr.toBorrow(rxDesc(a, i) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+        if ((status & DESC_OWN) != 0) {
+            return false;
+        }
+        deliver(a, r.rxOpen, i, status);
+        rxGive(a, i);
+        r.rxCons = (i + 1) % RX_RING;
+    }
+    return true;
+}
+
+/// re_txeof: descriptors the device has given back are done; their buffers are reused, never freed. If some are still
+/// its own, the transmit request is repeated: "a TxPoll request can be lost when Tx packets are queued too close
+/// together".
+/// Safety: txDesc's; txCons < TX_RING.
+@context(irq)
+fn txReclaim(a: borrow Rtl, r: borrow mut Rings) {
+    while (r.txUsed > 0) {
+        let status = unsafe { Ptr.toBorrow(txDesc(a, r.txCons) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+        if ((status & DESC_OWN) != 0) {
+            wr8(a, TXSTART, TXSTART_START);
+            return;
+        }
+        if ((status & TX_ERRSUM) != 0) {
+            let stats = borrow a.nif.stats;
+            stats.tx_errors.fetchAdd(1);
+        }
+        r.txCons = (r.txCons + 1) % TX_RING;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// The interface's transmit: the frame is copied into its descriptor's buffer, padded, and the descriptor given to the
+/// device (re_encap, re_start_tx). Consumes the packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Rtl, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn rtlTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Rtl) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (r.txUsed == TX_RING) {
+                txReclaim(a, r);
+            }
+            if (r.txUsed == TX_RING) {
+                rc = -ENOBUFS;
+            } else {
+                txPut(a, r.txProd, m, total);
+                r.txProd = (r.txProd + 1) % TX_RING;
+                r.txUsed += 1;
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into transmit buffer `i`, pads it with zeros, and gives descriptor `i` to the
+/// device.
+/// Safety: `total` <= TX_MAX, the sum of the chain's lengths, so the copies stay inside the SLOT-byte buffer; descriptor
+/// `i` is the driver's (the caller counts them).
+@context(irq)
+fn txPut(a: borrow Rtl, i: u32, m: *mut mbuf, total: u32) {
+    let buffer = slot(a.txBuf[..], i);
+    var at: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(at), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            at += n;
+        }
+        c = part.next;
+    }
+    var length = total;
+    if (length < TX_MIN) {
+        unsafe { SliceMut.fromRaw(buffer.add(at), (TX_MIN - length) as usize).fill(0); }
+        length = TX_MIN;
+    }
+    let d = txDesc(a, i);
+    let eor = if (i == TX_RING - 1) DESC_EOR else 0;
+    unsafe {
+        (d.add(4) as *mut u32).writeVolatile(0); // no VLAN tag, no checksum offload
+        Ptr.toBorrow(d as *AtomicU32)
+            .storeWith(DESC_OWN | eor | DESC_FS | DESC_LS | length, StoreOrdering.Release);
+        dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL);
+    }
+    wr8(a, TXSTART, TXSTART_START);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn rtlRelease(nif: *mut netif) {
+    let state: Box<Rtl, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Rtl) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_RING (a statistic).
+/// Safety: as rtlTransmit; `capacity` is the caller's.
+@callback
+fn rtlTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Rtl) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_RING); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: rtlTransmit, release: rtlRelease, tx_pending: rtlTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// The MSI handler (re_intr_msi): interrupts masked, the causes acknowledged, the rings taken, and again while there are
+/// more, then interrupts on. "These controllers do not re-assert the MSI for a status bit that is already set", so the
+/// status is read until it is clear before they are. A system error (a PCI error) leaves them masked and the worker
+/// restarts the device.
+/// Safety: registered by probe with the device's Rtl, which outlives the vector (remove disables MSI and waits for the
+/// handler before the state can go).
+@callback
+@context(irq)
+fn rtlIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Rtl) };
+    wr16(a, IMR, 0);
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted, which unmasks them again if it should
+    }
+    var more = false;
+    for (round in 0..IRQ_ROUNDS) {
+        let status = rd16(a, ISR);
+        if (status == 0xFFFF || ((status & INTRS) == 0 && !more)) {
+            break; // nothing left, or a device that has gone away
+        }
+        wr16(a, ISR, status);
+        if ((status & ISR_SYSTEM_ERR) != 0) {
+            r.reset = RESET_SYSTEM;
+            return;
+        }
+        more = rxProcess(a, r);
+        txReclaim(a, r);
+    }
+    wr16(a, IMR, INTRS);
+    let _ = rd16(a, ISR); // "Flush the posted IMR write"
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_SYSTEM => "PCI system error\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device after an error (re_init_locked from re_watchdog): stopped, reset, the rings started over (what was
+/// queued to send is lost), programmed again. The PHY keeps its link. A device that no longer answers ("fallen off the
+/// bus") is left stopped.
+/// Safety: from the worker; `a.vector` is the device's MSI vector, which probe got.
+fn restart(a: borrow Rtl, reason: u32) {
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.reset = 0;
+    }
+    if (rd32(a, TXCFG) == 0xFFFFFFFF) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "rtl8168: %s: %s, and the device does not answer; stopped\0".ptr as *CChar, name,
+                resetReason(reason),
+            );
+        }
+        return;
+    }
+    unsafe {
+        klog(KLOG_WARN, "rtl8168: %s: %s; restarting the device\0".ptr as *CChar, name, resetReason(reason));
+    }
+    let stopped = hwStop(a);
+    unsafe { synchronize_irq(truncate<u32>(a.vector)); }
+    if (!stopped) {
+        return; // its DMA may still run: the rings are left alone, and the device stopped (hwReset has logged it)
+    }
+    {
+        var guard = a.state.lock();
+        ringsInit(a, guard.data());
+    }
+    hwProgram(a);
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    enableInterrupts(a);
+}
+
+/// One pass of the worker: the link, the rings (an interrupt that was not delivered loses nothing for longer than a
+/// pass), the transmit watchdog and a restart owed. `down` counts passes without a link.
+fn poll(a: borrow Rtl, down: borrow mut u32) {
+    if (linkUpdate(a)) {
+        logLink(a);
+    }
+    var reset: u32 = 0;
+    var negotiate = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+                if (r.txStalled >= TX_HUNG_POLLS && r.reset == 0) {
+                    r.reset = RESET_TX_HUNG;
+                }
+            }
+            down = if (r.link) 0 else down.saturatingAdd(1);
+            negotiate = down >= ANEG_POLLS;
+        }
+        reset = r.reset;
+    }
+    if (reset != 0) {
+        restart(a, reset);
+    } else if (negotiate) {
+        down = 0;
+        phyAutoneg(a);
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Rtl, which remove keeps until thread_join has returned.
+@callback
+fn rtlWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Rtl) };
+    var down: u32 = 0;
+    while (a.stopping.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopping.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        poll(a, mut down);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeRtl(pdev: *mut pci_device) -> Result<Box<Rtl, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("rtl8168\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        speed: 0,
+        fullDuplex: false,
+        reset: 0,
+        txProd: 0,
+        txCons: 0,
+        txUsed: 0,
+        txStalled: 0,
+        rxCons: 0,
+    })?;
+    return Box.createIn(KernelHeap {}, Rtl {
+        pdev: pdev,
+        bar: 0,
+        chip: 0, // until start reads it
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 16],
+        rxDma: [0; 16],
+        txBuf: [0 as *mut u8; 8],
+        txDma: [0; 8],
+        vector: -1,
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The rings' memory: the descriptor block and the buffers, every piece below 4 GiB. False when any is missing.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocDma(a: borrow mut Rtl) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(dev, BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    if (a.block.isNull()) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (its engines stopped, or never started).
+fn freeDma(a: borrow mut Rtl) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Rtl) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Configuration space before anything else: the function in D0, and ASPM and CLKREQ off on its link ("ASPM is implicated
+/// in Tx stalls and watchdog timeouts on many chip revisions", re_attach).
+/// Safety: `pdev` is the live device being probed.
+unsafe fn setupPci(pdev: *mut pci_device) {
+    let p = pdev as *pci_device;
+    let pm = pci_find_capability(p, PCI_CAP_ID_PM, 0) as u16;
+    if (pm != 0) {
+        let csr = pci_cfg_read16(p, pm + PM_CSR);
+        if ((csr & PM_CSR_STATE) != 0) {
+            pci_cfg_write16(p, pm + PM_CSR, csr & ~PM_CSR_STATE);
+            sleepMs(10); // PCI power management: 10 ms from D3hot to D0
+        }
+    }
+    let exp = pci_find_capability(p, PCI_CAP_ID_EXP, 0) as u16;
+    if (exp != 0) {
+        let ctl = pci_cfg_read16(p, exp + EXP_LNKCTL);
+        pci_cfg_write16(p, exp + EXP_LNKCTL, ctl & ~(EXP_LNKCTL_ASPM | EXP_LNKCTL_CLKREQ));
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Rtl) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    setupPci(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 32) != 0) {
+        klog(KLOG_ERROR, "rtl8168: %s: cannot limit DMA to 32 bits\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    // BAR0 is the I/O window; the registers are BAR2 on the PCI Express parts, BAR1 on some older boards.
+    a.bar = pci_map_bar(pdev, 2);
+    if (a.bar == 0) {
+        a.bar = pci_map_bar(pdev, 1);
+    }
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "rtl8168: %s: no memory BAR to map\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    let txcfg = rd32(a, TXCFG);
+    if (chipOf(txcfg) is Some(chip)) {
+        a.chip = chip;
+    } else {
+        klog(KLOG_ERROR, "rtl8168: %s: unknown chip (TXCFG 0x%08x)\0".ptr as *CChar, name, txcfg);
+        // No reset was asked of it, so nothing of this driver's runs on it: undo must not touch the registers.
+        device_unmap_mmio(a.bar);
+        a.bar = 0;
+        return -ENODEV;
+    }
+    wr16(a, IMR, 0);
+    if (!hwReset(a)) {
+        return -EIO;
+    }
+    // re_attach: the 8168C out of deep sleep, then the PHY out of power down.
+    if (CHIPS[a.chip].code == CODE_8168C_2 ||
+        (CHIPS[a.chip].code == CODE_8168C && (txcfg & TXCFG_MACREV) == 0x00200000)) {
+        let gpio = rd8(a, GPIO);
+        wr8(a, GPIO, if ((rd8(a, MACDBG) & 0x80) != 0) gpio | 0x01 else gpio & ~0x01);
+    }
+    phyWake(a);
+
+    var mac: [u8; 6] = [0; 6];
+    for (i in 0..6usize) {
+        mac[i] = rd8(a, IDR0 + i); // the reset reloaded them
+    }
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        any |= mac[i];
+    }
+    if (any == 0 || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "rtl8168: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "rtl8168: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    a.vector = pci_msi_enable(pdev, rtlIrq, raw as *mut void, "rtl8168\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        klog(KLOG_ERROR, "rtl8168: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, a.vector);
+        return a.vector;
+    }
+    wr8(a, EECMD, EEMODE_WRITECFG);
+    wr8(a, CFG2, rd8(a, CFG2) | CFG2_MSI); // re_attach: "Explicitly set MSI enable bit"
+    wr8(a, EECMD, EEMODE_OFF);
+
+    let a2 = Ptr.toBorrow(raw as *Rtl);
+    {
+        var guard = a2.state.lock();
+        ringsInit(a2, guard.data());
+    }
+    hwProgram(a2);
+    phyAutoneg(a2);
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    for (i in 0..LINK_WAIT_POLLS) {
+        let _ = linkUpdate(a2);
+        {
+            var guard = a2.state.lock();
+            if (guard.data().link) {
+                break;
+            }
+        }
+        thread_sleep_ns(POLL_NS);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;               // no offloads
+    {
+        var guard = b.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    let a3 = Ptr.toBorrow(raw as *Rtl);
+    enableInterrupts(a3);
+    klog(
+        KLOG_INFO, "rtl8168: %s: %s (TXCFG 0x%08x) is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar,
+        name, chipName(
+            CHIPS[a3.chip].code,
+        ), txcfg, borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32,
+        mac[3] as u32, mac[4] as u32, mac[5] as u32, a3.vector,
+    );
+    logLink(a3);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "rtl8168: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(rtlWorker, raw as *mut void, "rtl8168\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "rtl8168: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Rtl) {
+    let a = Ptr.toBorrowMut(raw);
+    var idle = true;
+    if (a.bar != 0) {
+        idle = hwStop(Ptr.toBorrow(raw as *Rtl));
+    }
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        freeDma(a);
+    } else {
+        device_retain_dma(Pci.deviceOf(pdev)); // the engines did not stop: never probe it again (U14)
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn rtlProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeRtl(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Rtl, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (rtlRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Rtl.
+@callback
+fn rtlRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Rtl;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Rtl) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    a.stopping.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    let idle = hwStop(a);
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // Engines still running: the memory stays theirs, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "rtl8168: %s: retaining RX/TX DMA: the engines did not stop\0".ptr as *CChar,
+                Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    freeDma(unsafe { Ptr.toBorrowMut(raw) });
+    unsafe {
+        device_unmap_mmio(a.bar);
+        // The creator's reference; rtlRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+/// re_devs' PCI Express gigabit parts: the ids chipOf's revisions come under.
+static IDS: [pci_id; 5] = [
+    pci_id { vendor: VENDOR_REALTEK, device: RTL8168 },
+    pci_id { vendor: VENDOR_REALTEK, device: RTL8161 },
+    pci_id { vendor: VENDOR_REALTEK, device: E2600 },
+    pci_id { vendor: VENDOR_NCUBE, device: RTL8168 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "rtl8168\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: rtlProbe,
+    remove: rtlRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("rtl8168_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("rtl8168_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

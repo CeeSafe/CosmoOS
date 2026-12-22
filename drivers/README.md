@@ -16,7 +16,9 @@ framework in `kernel/device/`. Drivers contain no generic bus logic.
   modules written in CeeSafe share, and the template a new one starts
   from (roadmap 2.0 SA4). `ceesafe/README.md`.
 - `nvme/`: the `nvme` module (milestone 9). `docs/drivers/nvme/`.
-- `network/`: the `e1000e` module, the first NIC that is not virtio. `docs/drivers/e1000e/`.
+- `network/`: the `e1000e` module, the first NIC that is not virtio
+  (`docs/drivers/e1000e/`), and two gigabit cards in CeeSafe, `alx` (Killer
+  E2200) and `rtl8168` (Realtek). `network/README.md`.
 - `usb/`: the `xhci` module (USB core and controller driver) and the `usb_storage` module: the first bus whose devices arrive, leave and have a parent. `docs/drivers/usb/`.
 - `vmbus/`: Hyper-V's VMBus and its SCSI disks (storvsc), in CeeSafe, in the
   kernel image; `vmbus_init` runs at `bootfs_disks_ready`. `docs/drivers/vmbus/`.

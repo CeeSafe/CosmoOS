@@ -4379,3 +4379,11 @@ See the [history index](README.md).
     the disk alone starts from it.
   - Backlog BOOT-12 closed.
   - Report: `docs/audit/2026-12-20-boot-entry-report.md`.
+- **rtl8168: Realtek gigabit Ethernet** (2026-12-22, `rtl8168`):
+  - The module `rtl8168`, in CeeSafe on `alx`'s pattern, drives the PCI
+    Express RTL8168/RTL8111 from the 8168B to the 8168H and FP, the 8411
+    and Killer's E2600; the behaviour follows FreeBSD's and OpenBSD's `re`.
+  - `test_rtl8168` runs the whole driver against a simulated chip.
+  - Not run on real hardware: backlog DRV-24. Backlog DRV-23 (`alx`'s
+    barrier on AArch64) opened.
+  - Report: `docs/audit/2026-12-22-rtl8168-report.md`.
