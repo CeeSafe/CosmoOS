@@ -3780,6 +3780,13 @@ spinner not yet running at 1-7 of 100 of this test's checks, and at
 spinner's own `entered` flag, and this test's spinner outranks the
 reaper and `quiesce` (a spinner they preempt is refused as `preempted`).
 
+**Another of its checks, 2026-12-22.** `sched-migrate-refuses: the
+woken-before-blocked window: not-ready (state 1)` (40 ms), local x86-64
+chaos boot of the ceessh unit's branch, QEMU 10.2.1 beside another QEMU.
+The unit changes no scheduler code, and the test runs before any user
+process. An earlier chaos boot of the same tree passed the test, and so did
+the next one. First sighting of this check; not attributed.
+
 ## Four host-networking tests together, twice, 2026-09-28
 
 `net-hostinput`, `net-hoststate`, `net-flows-fw` and `net-output` failed

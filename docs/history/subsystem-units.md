@@ -4422,5 +4422,6 @@ See the [history index](README.md).
   - `make test-ports`, step t.
   - Two defects of the Linux personality it met, both fixed: LX-30
     (`-ENOTSOCK`) and LX-31 (a `ppoll` mask that outlived its call).
-  - Backlog LX-30 and LX-31 opened and closed.
+  - Backlog LX-30 and LX-31 opened and closed; DRV-25 (NVMe under Ubuntu's
+    QEMU) opened.
   - Report: `docs/audit/2026-12-22-ceessh-report.md`.
