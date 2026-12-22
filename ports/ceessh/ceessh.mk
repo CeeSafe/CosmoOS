@@ -6,11 +6,11 @@
 # builtins the BusyBox port builds, through its cc wrapper. It links nothing
 # else: the cryptography is CeeSafe's too. The source archive is pinned by
 # version and SHA-256 and fetched once into $(PORTS_CACHE) through
-# scripts/fetch-pinned.py.
+# scripts/fetch-pinned.py, from this repository's pinned-sources release
+# alone: ceessh's own repository is private.
 
 CEESSH_VERSION := 0.1.0
 CEESSH_SHA256  := bf5dd2cd5fb88dc29a2ca8af9097544b8b5fe316bdbc02cc4f3d4f1f686d38ce
-CEESSH_URL     := https://github.com/CeeSafe/ceessh/releases/download/v$(CEESSH_VERSION)/ceessh-$(CEESSH_VERSION).tar.gz
 CEESSH_TAR     := $(PORTS_CACHE)/ceessh-$(CEESSH_VERSION).tar.gz
 
 # One build per architecture beside $(OUT), shared by the build variants.
@@ -20,7 +20,7 @@ CEESSH_ELF     := $(CEESSH_STAGE)/usr/sbin/ceesshd
 CEESSH_FILES   := $(addprefix $(ROOT)/ports/ceessh/,package ceesshd.svc ceesshd_config start)
 
 $(CEESSH_TAR):
-	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(CEESSH_SHA256) $(CEESSH_URL) \
+	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(CEESSH_SHA256) \
 		$(PINNED_MIRROR)/$(notdir $(CEESSH_TAR))
 
 # -ffile-prefix-map keeps the build directory out of the binary (make

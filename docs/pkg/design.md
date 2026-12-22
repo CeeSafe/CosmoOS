@@ -231,6 +231,7 @@ are not packages of their own:
 | curl | `curl` | mbedTLS (`ports/mbedtls/`), zlib |
 | git | `git` (`git`, and `git-remote-https` under `/usr/libexec/git-core`) | curl's library, mbedTLS, zlib |
 | OpenSSH | `openssh-client` (`ssh`, `scp`, `sftp`, `ssh-keygen`); `openssh-server` (`sshd` and its helpers) | its own crypto (`--without-openssl`), zlib |
+| ceessh | `ceessh` (`ceesshd`, with its SFTP server and key generator) | nothing: its cryptography is CeeSafe's |
 
 TLS is mbedTLS, as it is for `wget` and `cosmo-fetch`. It checks against
 the same bundle, `/etc/ssl/certs/ca-certificates.crt`, so a port has no
@@ -289,6 +290,12 @@ the package does not stop a running sshd, which keeps port 22. Neither `pkg` nor
 key for this. `sshd_config` is the package's, written for this system:
 public-key logins only, root by key (as dropbear allows), and the `sftp`
 subsystem `sftp-server` from the base system.
+
+**ceesshd in place of dropbear.** The `ceessh` package holds an ssh
+server written in CeeSafe (`ports/ceessh/README.md`), built from the C
+its `ceesafec` generates. It takes port 22 as `openssh-server` does:
+`svc start ceesshd` stops dropbear and `sshd`. It has had no outside
+review, so dropbear stays the base system's server.
 
 **What the Linux personality lacks.** Anything a port needs that CosmoOS
 lacks is found by running it. `lx_unknown` logs the first eight

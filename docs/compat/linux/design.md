@@ -554,7 +554,10 @@ Both translate `struct pollfd` to the kernel's `io_poll`
 `POLLOUT` ↔ `WRITABLE`, `POLLHUP` ↔ `HANGUP`, `POLLERR` ↔ `ERROR`;
 `POLLNVAL` for a handle that is not an I/O object, a negative `fd` is
 skipped, the timeout is milliseconds (`-1` for ever) or a timespec.
-`ppoll`'s temporary mask is applied around the wait.
+`ppoll`'s temporary mask is applied around the wait. The old mask is back
+when the call returns, whether or not a signal ended the wait (LX-31): the
+return path (`kernel/syscall/syscall.cee`) puts it back when no signal is
+pending, as `signal_deliver` does when one is.
 
 ### `select` and `pselect6`
 

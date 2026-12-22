@@ -68,7 +68,7 @@ machine, not on a computer you depend on.
 - A firewall, masquerade NAT and port forwarding, and tap interfaces for
   guests.
 - `wget` and `curl` over HTTPS. ssh by key, with dropbear, or OpenSSH's
-  `sshd` as a package.
+  `sshd` or CeeSafe's `ceesshd` as a package.
 
 **Linux programs**
 - A Linux personality runs unmodified static, PIE and dynamically linked
