@@ -407,6 +407,7 @@ Open lines (struck lines are not counted):
 - **VFS-9** nice-to-have, M. A dentry cache and an `(ino, generation)` identity.
 - **VFS-10** nice-to-have, S. No access times; `/proc/<pid>/cwd` and `root` are `ENOENT` across roots.
 - **VFS-11** nice-to-have, M. A native `/sys` (deferred: sysctl holds it).
+- ~~**VFS-12** usability, S. The native ABI cannot set a file's length: a program makes a large file only by writing all of it (CeeVM's disk images; CeeSafe's `File.setLength` is `Unsupported`).~~ Done by the `native-ftruncate` unit: `SYS_ftruncate` (122) over `vfs_ftruncate`, which the Linux personality already called, and libc's `ftruncate` (`docs/kernel/syscall/api.md`).
 
 ## Virtualisation
 

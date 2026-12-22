@@ -132,8 +132,8 @@ console ring.
 
 A file given to `vm_mem_file` cannot be truncated (`ETXTBSY`) while a VM's
 region holds it: the guest holds its pages, and a truncate would leave the
-guest and the file's mappings on different memory. Size it by writing it
-(the native personality has no `ftruncate`). ioevents and irqfds live as
+guest and the file's mappings on different memory. Size it before the VM has
+it (`SYS_ftruncate`, 122). ioevents and irqfds live as
 long as the VM; an irqfd also ends when its vCPU does.
 
 `vcpu_stop` makes a *running* vCPU leave its run, which is the one thing an

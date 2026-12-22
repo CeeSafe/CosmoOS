@@ -155,7 +155,6 @@ static inline long cosmo_close(int h)
     return cosmo_syscall1(SYS_close, h);
 }
 
-
 /* Phase 7: files. */
 static inline long cosmo_open(const char *path, int flags, unsigned mode)
 {
@@ -272,7 +271,6 @@ static inline long cosmo_umount(const char *target)
 {
     return cosmo_umount2(target, 0);
 }
-
 
 /* Phase 8: sockets. */
 #define cosmo_syscall5(n, a, b, c, d, e) cosmo_syscall6((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), 0)

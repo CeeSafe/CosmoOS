@@ -4387,3 +4387,15 @@ See the [history index](README.md).
   - Not run on real hardware: backlog DRV-24. Backlog DRV-23 (`alx`'s
     barrier on AArch64) opened.
   - Report: `docs/audit/2026-12-22-rtl8168-report.md`.
+- **VFS-12: a file's length from a native program** (2026-12-22,
+  `native-ftruncate`):
+  - `SYS_ftruncate` (122): the handle must be open for writing; the rest is
+    `vfs_ftruncate`, which the Linux personality's `ftruncate` and shared
+    memory already called. ramfs and cosmofs keep what a file grew by as a
+    hole. libc: `ftruncate`.
+  - `trunctest` (CeeSafe, rc.test, `TRUNCTEST: PASS`): a file grown, cut
+    and grown again, and the refusals.
+  - Raised by CeeVM's fleet plan (F4): a VM's disk is made by setting its
+    length.
+  - Backlog VFS-12 opened and closed.
+  - Report: `docs/audit/2026-12-22-native-ftruncate-report.md`.

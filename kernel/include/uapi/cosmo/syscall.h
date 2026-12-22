@@ -188,7 +188,8 @@
 #define SYS_vm_mem_protect 119 /* (int vm, uint64_t gpa, uint64_t len, unsigned prot) -> 0: COSMO_VM_PROT_*, 0 none: the guest's access to its memory (VM5) */
 #define SYS_poll      120 /* (struct cosmo_pollfd *fds, unsigned n <= 1024, uint64_t timeout_ns, ~0: none) -> entries with revents set */
 #define SYS_setsockopt 121 /* (int h, int level, int opt, const void *val, size_t len) -> 0: an option below (NT1) */
-#define SYS_COUNT     122
+#define SYS_ftruncate 122 /* (int handle, uint64_t length) -> 0: the file's length; what it grew by reads as zeros */
+#define SYS_COUNT     123
 #define COSMO_VM_PROT_READ  1u
 #define COSMO_VM_PROT_WRITE 2u
 #define COSMO_VM_PROT_EXEC  4u
@@ -857,7 +858,6 @@ struct cosmo_dirent {
  * before the first user process wherever the machine has a source
  * (docs/kernel/security/design.md §6). */
 #define COSMO_AT_RANDOM 25
-
 
 /* --- virtualization (docs/kernel-services/virtualization/) --- */
 
