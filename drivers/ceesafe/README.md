@@ -3,7 +3,7 @@
 Roadmap 2.0 SA4: drivers are written in CeeSafe and built as ordinary
 signed modules. The first is `virtio_rng` (`drivers/virtio/virtio_rng.cee`);
 the first PCI one is `alx` (`drivers/network/alx.cee`), an Ethernet
-driver. A PCI driver's registration is a `static mut pci_driver` whose
+driver, and `rtl8168` (`drivers/network/rtl8168.cee`) follows its shape. A PCI driver's registration is a `static mut pci_driver` whose
 initialiser names its `@callback` probe and remove and its id table.
 
 ## What a CeeSafe module is made of

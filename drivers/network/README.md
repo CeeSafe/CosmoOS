@@ -29,3 +29,34 @@ It logs at probe, for example:
     alx: eth0: link up, 1000 Mb/s, full duplex
 
 It has not yet run on the hardware.
+
+## rtl8168: Realtek RTL8168/RTL8111, RTL8411 and Killer E2600
+
+`rtl8168.cee` is the module `rtl8168`, written in CeeSafe on the pattern of `alx.cee`. It is the PCI Express gigabit
+Ethernet of a great many boards and laptops, and it binds `10ec:8168`, `10ec:8161`, `10ec:2600` (Killer E2600) and
+`10ff:8168` (TP-Link TG-3468 v2). The chip's revision comes from its TXCFG register: the 8168B, C, CP, D, DP, E, E-VL, F,
+G, EP, GU, H and FP, the 8411 and the 8411B. Another revision is refused with its TXCFG value in the log and is not
+written to. The 2.5-gigabit RTL8125 (`10ec:8125`), the PCI RTL8169 and the fast-Ethernet RTL810x are other chips and are
+not driven.
+
+The hardware's behaviour comes from FreeBSD's `re(4)` and `rgephy(4)`, cross-checked against OpenBSD's `re`; the code
+cites the BSD function each step follows. Bring-up is D0 and ASPM off, a reset, the PHY woken, the station address from
+the ID registers, one MSI vector, then `re_init_locked`'s programming and 1000/100/10 autonegotiation. It has one transmit
+ring (128 descriptors, each with its own DMA buffer the frame is copied into and padded in) and one receive ring (256
+descriptors with fixed buffers, each frame copied into a fresh mbuf cluster); no offloads, jumbo frames, Wake-on-LAN,
+power management or PHY firmware patches. All its DMA memory is below 4 GiB. A worker thread reads the link and the rings
+every 100 ms, repeats a transmit request the chip lost, negotiates again after 17 s without a link, and restarts the
+device after a PCI error or a transmit hung for 5 s. Probe waits up to 5 s for a link, then registers the first free
+`ethN` with DHCP (`NETIF_AUTOCONF`).
+
+It logs at probe, for example:
+
+    rtl8168: pci:03:00.0: RTL8168H/8111H (TXCFG 0x...) is eth0, MAC xx:xx:xx:xx:xx:xx, MSI vector N
+    rtl8168: eth0: link up, 1000 Mb/s, full duplex
+
+QEMU has no model of the chip, so a QEMU boot loads the module and binds nothing. `make host-test` runs the whole driver
+against a simulated one (`tests/host/test_rtl8168.c`): every revision brought up, a frame each way and stopped its own
+way; both rings around several times; bad and split frames; a full ring; lost transmit requests, a hung transmitter, a
+PCI error, a device off the bus; the cable out and in; and every way probe can fail, with nothing left held.
+
+It has not yet run on the hardware.
