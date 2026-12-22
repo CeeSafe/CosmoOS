@@ -4399,3 +4399,18 @@ See the [history index](README.md).
     length.
   - Backlog VFS-12 opened and closed.
   - Report: `docs/audit/2026-12-22-native-ftruncate-report.md`.
+- **VFS-13: file locks** (2026-12-22, `file-locks`):
+  - `SYS_file_lock` (123) over `vfs_file_lock`: advisory locks on ranges of
+    a regular file's bytes, shared or exclusive, waited for or not, with a
+    test that changes nothing. The owner is the open file, so the last
+    close gives the locks up and a dead process holds none.
+  - One list under one leaf spinlock in `vfs_file.cee`; a waiter is woken
+    by whatever gave a lock up. No deadlock detection, no order among
+    waiters.
+  - `locktest` (CeeSafe, rc.test, `LOCKTEST: PASS`): two open files and
+    two processes on one file's bytes.
+  - Raised by CeeVM's fleet plan (F4): its host agent, catalogue and
+    running VMs each hold a lock file. The Linux personality's `flock`
+    and `fcntl` locks are not laid on it yet (backlog USR-10).
+  - Backlog VFS-13 opened and closed.
+  - Report: `docs/audit/2026-12-22-file-locks-report.md`.

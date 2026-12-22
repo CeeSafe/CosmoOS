@@ -532,6 +532,7 @@ int vfs_truncate(struct vnode *start, const char *path, uint64_t size);
  * proved the fd is writable, which is what ftruncate(2) gates on. -EISDIR for
  * a directory, -EINVAL for a non-regular vnode, -ETXTBSY, -ENOTSUP. */
 int vfs_ftruncate(struct vnode *vn, uint64_t size);
+int vfs_file_lock(struct file *f, unsigned op, uint64_t start, uint64_t length);   /* byte-range locks: vfs_file.cee */
 int vfs_stat(struct vnode *start, const char *path, struct cosmo_stat *st);
 /* statfs(2): about the filesystem `path` (or the held vnode `vn`) is on. */
 int vfs_statfs(struct vnode *start, const char *path, struct vfs_statfs *out);

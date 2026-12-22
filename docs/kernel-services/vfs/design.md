@@ -577,6 +577,65 @@ state lives and dies with its `struct file`, never with the vnode. Devices
 that set none of the hooks (console, tty, `/dev/vmm`) behave exactly as
 before; `/dev/net/tap` uses them to give each opener its own tap.
 
+## File locks
+
+Advisory locks on ranges of a regular file's bytes (`vfs_file_lock`,
+`SYS_file_lock`; `kernel-services/vfs/vfs_file.cee`). A shared lock
+coexists with other shared locks; an exclusive lock excludes every other
+owner's lock on any of its bytes. Nothing reads or writes differently
+for a lock: the programs that take them agree to.
+
+- **The owner is the open file** (`struct file`), as with Linux's
+  open-file-description locks, not the process: every handle that names one
+  open file (a duplicate, for one) holds its locks together, and a
+  second open of the same file is another owner, in the same process
+  too. A process therefore cannot lose a lock
+  by closing some other handle of the file, which is the trap of POSIX's
+  process-owned record locks.
+- **A lock ends** with an unlock of its bytes or with the file's last
+  put (`vfs_file_release`): a process that dies holds nothing once its
+  handles are closed. There is no lock that outlives its open file.
+- **Ranges.** `start` and `length` in bytes, a length of 0 for "to the
+  largest offset" (2^63 - 1); bytes past the file's end can be locked. A
+  lock by an owner replaces that owner's locks on those bytes (shared
+  made exclusive and back, in place and atomically: either the whole
+  range is had or nothing changes), and an unlock inside a lock cuts it
+  in two. One owner's records never overlap.
+- **Waiting.** A call with `FILE_LOCK_WAIT` sleeps until no other
+  owner's lock is in the way and takes its lock in the same step. It is
+  woken by every call that took any of its owner's locks off a byte (an
+  unlock, or a lock laid over an older one) and by every file release
+  that gave locks up, and ends with `-EINTR` only when its process is killed. Deadlock is
+  not detected: two owners that each wait for the other wait until one
+  is killed. Waiters are not queued in order, so a stream of shared
+  locks can starve an exclusive waiter.
+- **A test** (`FILE_LOCK_TEST`) answers whether the lock would have to
+  wait and for which kind of lock (exclusive if any in the way is, else
+  shared), and changes nothing. The asker's own locks never count.
+- **Rights.** The system call wants a handle open for reading for a
+  shared lock and one open for writing for an exclusive lock; unlocking
+  and testing need neither.
+
+The rules are safe CeeSafe over borrowed records: what stands in the way
+of a lock (`lockInTheWay`), what taking bytes off one record does to it
+(`lockCarveOne`: untouched, trimmed, split or gone), and which operations
+and ranges a call may name (`lockOpKnown`, `lockLast`). The `unsafe`
+functions around them walk and relink the list and call C.
+
+The records are one list for the whole system under one spinlock
+(`file-locks`), a leaf: nothing is taken and nothing is allocated or
+freed under it. A lock call allocates the two records it can need (the
+new lock, and the far part of a lock it cuts in two) before it takes the
+spinlock. A file's release looks at the list only when a counter says
+any lock exists. The list is walked whole by every call: locks are few
+and long-held (a lock file per service or per virtual machine); an index
+by vnode is the change to make when that stops being true.
+
+Not there: the Linux personality's `flock` and `fcntl` locks (classic
+`F_SETLK` locks are owned by the process, which these are not; backlog
+USR-10), mandatory locking, and locks on directories, devices and pipes
+(`-EINVAL`).
+
 ## Ownership and lifetime
 
 Mounts hold their root and mountpoint; a mount is freed at `umount`

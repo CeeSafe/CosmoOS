@@ -87,6 +87,7 @@ extern "C" {
     fn file_readdir(f: *mut file, buf: *mut void, len: usize) -> i64;
     fn file_sync(f: *mut file) -> i32;
     fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
+    fn vfs_file_lock(f: *mut file, op: u32, start: u64, length: u64) -> i32;
     fn vnode_put(vn: *mut vnode);
     fn vfs_open_named(
         start: *mut vnode,
@@ -576,6 +577,33 @@ unsafe fn ftruncate(a: *mut syscall_args) -> i64 {
         return -EBADF as i64;
     }
     let rc = vfs_ftruncate(Ptr.toBorrow(f as *file).vn, truncate<u64>(length));
+    file_put(f);
+    return rc as i64;
+}
+
+/// A lock on bytes of a regular file, the open file's own (vfs_file_lock): `op` 1 a shared lock, 2 an exclusive one,
+/// with 4 to wait for it or 8 only to ask whether it would have to; 0 unlocks. The bytes are `start` to
+/// `start + length - 1`, to the largest offset for a length of 0. A shared lock needs a handle open for reading, an
+/// exclusive one a handle open for writing; unlocking and asking need neither. -EAGAIN when another open file's lock
+/// stands in the way and the call does not wait; a test answers 0, or the kind in the way (1, 2); -EINTR, -EINVAL, -ENOMEM as vfs_file_lock.
+/// Safety: the dispatcher's.
+@export("sys_file_lock")
+unsafe fn fileLock(a: *mut syscall_args) -> i64 {
+    let op = truncate<u32>(arg(a, 1));
+    var rights: u32 = 0;
+    if ((op & 12) != 8) {
+        // Not a test: the lock's kind names the right. Another kind is refused by vfs_file_lock.
+        if ((op & 3) == 1) {
+            rights = HANDLE_RIGHT_READ;
+        } else if ((op & 3) == 2) {
+            rights = HANDLE_RIGHT_WRITE;
+        }
+    }
+    let f = fileOf(arg32(a, 0), rights);
+    if (f.isNull()) {
+        return -EBADF as i64;
+    }
+    let rc = vfs_file_lock(f, op, arg(a, 2), arg(a, 3));
     file_put(f);
     return rc as i64;
 }
