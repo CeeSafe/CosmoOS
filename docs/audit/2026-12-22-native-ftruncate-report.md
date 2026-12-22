@@ -48,6 +48,16 @@ On an Apple silicon Mac under QEMU, 2026-12-22:
   x86-64 release build): a CeeSafe program's `File.setLength` grows a file
   on /tmp to 100,000 bytes of zeros, cuts it and grows it again.
 
-Not run: the full matrix (SMP 2 and 4, the release builds' own tests), a
-Hyper-V or VMX host, and cosmofs through the new call (its `truncate` has
-its kernel self-tests; `trunctest` uses /tmp, a ramfs).
+- After main's `rtl8168` was merged into the branch: both boot tests again,
+  PASS; `make cee-check` and `make check-docs`, PASS.
+- Under Hyper-V with nested VT-x on an Intel host (`tools/hyperv-vmx-run.sh
+  --until 'TRUNCTEST: (PASS|FAIL)'`, 2 CPUs): the VMX backend, 541
+  self-tests PASS, `TRUNCTEST: PASS`.
+
+Not run: the full matrix (the owner's instruction of 2026-12-09 puts the
+Hyper-V self-tests and the targeted QEMU boots in its place), so no
+release build, no SMP 4, no fuzzing and no stress run of this branch;
+`make host-test` on the Mac, where `tests/host/test_ntfs_shrink.c` does
+not compile (`mkdtemp` is not declared there; not this change's file), so
+the host tests ran in CI alone; and cosmofs through the new call (its
+`truncate` has its kernel self-tests; `trunctest` uses /tmp, a ramfs).
