@@ -272,7 +272,8 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 Addresses are Linux `sockaddr_in` (16 bytes) or `sockaddr_in6` (28
 bytes) converted by `lx_sockaddr_to_netaddr`/`lx_sockaddr_from_netaddr`;
 output addresses honour the caller's length and report the full size,
-as Linux does.
+as Linux does. A socket call on a descriptor that is open but no socket is
+`-ENOTSOCK`, and on a closed one `-EBADF` (LX-30).
 
 | Nr | Call | Translation | Deviations |
 |---|---|---|---|

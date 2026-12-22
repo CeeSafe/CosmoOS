@@ -167,6 +167,9 @@ extern "C" {
 const SOCK_CHUNK: usize = 4096;
 const SOCK_MAX: usize = 65536;
 
+/// "Not a socket" at this door; the kernel's own errors have no such number.
+const ENOTSOCK: i32 = 88;
+
 /// The most elements a vector may have.
 const IOV_MAX: u64 = 1024;
 
@@ -296,6 +299,19 @@ unsafe fn sockOf(h: i32, rights: u32) -> *mut socket {
     return s;
 }
 
+/// Linux's reason for a descriptor `sockOf` found no socket behind: one open on something else is ENOTSOCK, by which a
+/// C library's or a runtime's write tells that `send` was the wrong call and `write` is the right one.
+/// Safety: in a process's thread.
+unsafe fn noSock(h: i32) -> i64 {
+    let obj = handle_lookup(handles(), h, 0);
+    if (obj.isNull()) {
+        return -EBADF as i64;
+    }
+    let s = socket_from_kobject(obj);
+    kobject_put(obj);
+    return (if (s.isNull()) -ENOTSOCK else -EBADF) as i64;
+}
+
 /// The same as the native side's (kernel/syscall/sockets.cee): the object's kind first, then the bits its kind
 /// defines. A handle is a capability whatever ABI asks about it, so a socket delegated with an operation removed must
 /// refuse that operation here too -- otherwise the restriction lasts exactly until the holder makes the Linux call.
@@ -309,7 +325,7 @@ unsafe fn sockOfErr(h: i32, rights: u32) -> Found {
     let s = socket_from_kobject(obj);
     if (s.isNull()) {
         kobject_put(obj);
-        return Found { s: 0 as *mut socket, err: -EBADF };
+        return Found { s: 0 as *mut socket, err: -ENOTSOCK };
     }
     if ((have & rights) != rights) {
         sockPut(s);
@@ -617,7 +633,7 @@ unsafe fn sendto(a: *mut syscall_args) -> i64 {
     }
     let s = sockOf(arg32(a, 0), HANDLE_RIGHT_WRITE);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     // MSG_NOSIGNAL means nothing more here: no socket write raises a signal on this system, it returns -EPIPE.
     let dest = if (haveTo) tp as *AnyAddr else 0 as *AnyAddr;
@@ -636,7 +652,7 @@ unsafe fn recvfrom(a: *mut syscall_args) -> i64 {
     }
     let s = sockOf(arg32(a, 0), HANDLE_RIGHT_READ);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     let cap = if (len >= SOCK_MAX) SOCK_MAX else if (len != 0) len else 1;
     let tmp = kmalloc(cap, 0);
@@ -685,7 +701,7 @@ unsafe fn shutdown(a: *mut syscall_args) -> i64 {
 unsafe fn nameCall(a: *mut syscall_args, peer: bool) -> i64 {
     let s = sockOf(arg32(a, 0), 0);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     var addr = noAddr();
     let ap = borrow mut addr as *mut AnyAddr;
@@ -730,7 +746,7 @@ fn optSize(level: i32, opt: i32) -> u32 => if (level == LX_SOL_SOCKET && opt == 
 unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
     let s = sockOf(arg32(a, 0), HANDLE_RIGHT_MANAGE);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     let level = arg32(a, 1);
     let opt = arg32(a, 2);
@@ -819,7 +835,7 @@ unsafe fn peerCred(a: *mut syscall_args, s: *mut socket) -> i32 {
 unsafe fn getsockopt(a: *mut syscall_args) -> i64 {
     let s = sockOf(arg32(a, 0), 0);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     let uval = arg(a, 3);
     let ulen = arg(a, 4);
@@ -1025,7 +1041,7 @@ unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
     }
     let s = sockOf(arg32(a, 0), HANDLE_RIGHT_WRITE);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     var words = [0u64; 49]; // a struct unix_handles, nr 0
     let hp = borrow mut words as *mut [u64; 49] as *mut unix_handles;
@@ -1072,7 +1088,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     }
     let s = sockOf(arg32(a, 0), HANDLE_RIGHT_READ);
     if (s.isNull()) {
-        return -EBADF as i64;
+        return noSock(arg32(a, 0));
     }
     let cap = if (total >= SOCK_MAX) SOCK_MAX else if (total != 0) total else 1;
     let tmp = kmalloc(cap, 0) as *mut u8;

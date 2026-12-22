@@ -3780,6 +3780,13 @@ spinner not yet running at 1-7 of 100 of this test's checks, and at
 spinner's own `entered` flag, and this test's spinner outranks the
 reaper and `quiesce` (a spinner they preempt is refused as `preempted`).
 
+**Another of its checks, 2026-12-22.** `sched-migrate-refuses: the
+woken-before-blocked window: not-ready (state 1)` (40 ms), local x86-64
+chaos boot of the ceessh unit's branch, QEMU 10.2.1 beside another QEMU.
+The unit changes no scheduler code, and the test runs before any user
+process. An earlier chaos boot of the same tree passed the test, and so did
+the next one. First sighting of this check; not attributed.
+
 ## Four host-networking tests together, twice, 2026-09-28
 
 `net-hostinput`, `net-hoststate`, `net-flows-fw` and `net-output` failed
@@ -5403,6 +5410,13 @@ request a 0-byte one; the queue idle (`inuse` 0, `last_avail_idx` =
 `0xf801000`), CPUs 1-3 halted at `0xeccf9e1`. The third sighting in one
 day, all three x86-64, all on that archive size. Still not attributed;
 the job was rerun.
+**Probably another, 2026-12-22:** CI, PR #613 at `426cd875` (run
+51109805121, job 157827180403, `net-login test (x86_64)`), the reboot
+stage: `no prompt after the first prompt before the deadline (301 s from
+launch; the last line at 2.7 s)`, after the net boot passed. The same
+message, at the same point of an x86-64 release boot. The serial log
+(artifact `test-net-login-x86_64`) was not read, so the last line is not
+confirmed. AArch64's job passed.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 

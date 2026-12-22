@@ -1,0 +1,6 @@
+# The ssh server in dropbear's place: ceesshd, the ceessh package's
+# (ports/ceessh/README.md). After dropbear, so at boot dropbear starts and
+# this then takes port 22 from it.
+exec /bin/sh /etc/ssh/ceesshd-start
+after dropbear
+restart on-failure

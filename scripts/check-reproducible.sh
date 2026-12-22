@@ -30,12 +30,12 @@ chmod +x "$noceesafec/ceesafec"
 # BusyBox, dropbear and OpenSSH's sftp-server too, in each tree (BB_DIR,
 # DB_DIR, OSSH_DIR, MBEDTLS_DIR: by default one per architecture, shared by both trees,
 # which would hide a build-path leak), and the ports repository's (R3: zlib,
-# ncurses, nano, curl, git, OpenSSH's packages), which the set carries as
+# ncurses, nano, curl, git, OpenSSH's packages, ceessh), which the set carries as
 # cosmoos-ARCH-ports.tar.
 for t in "$a" "$b"; do
     if [ "$t" = "$a" ]; then tree=$root; ceesafec=${CEESAFEC:-}; path=$PATH; else tree=$src; ceesafec=$noceesafec/ceesafec; path=$noceesafec:$PATH; fi
     PATH=$path CEESAFEC=$ceesafec ${MAKE:-make} -C "$tree" ARCH="$arch" BUILD="$build" OUT="$t" BB_DIR="$t/busybox" DB_DIR="$t/dropbear" OSSH_DIR="$t/openssh" MBEDTLS_DIR="$t/mbedtls" TCC_DIR="$t/tcc" \
-        ZLIB_DIR="$t/zlib" NC_DIR="$t/ncurses" NANO_DIR="$t/nano" CURL_DIR="$t/curl" GIT_DIR_="$t/git" OSSH_PKG_DIR="$t/openssh-pkg" \
+        ZLIB_DIR="$t/zlib" NC_DIR="$t/ncurses" NANO_DIR="$t/nano" CURL_DIR="$t/curl" GIT_DIR_="$t/git" OSSH_PKG_DIR="$t/openssh-pkg" CEESSH_DIR="$t/ceessh" \
         PORTS_CACHE="$root/.cache/ports" RELEASE_DIR="$t/release" all image release-set >/dev/null
 done
 

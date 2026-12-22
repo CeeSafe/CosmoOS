@@ -34,6 +34,7 @@ extern "C" {
     struct thread {
         syscall_nr: u64;
         syscall_arg0: u64;
+        sig_restore_blocked: bool;
     }
     // syscall.h's (uapi), errno.h's.
     const COSMO_SYSCALL_MASK_WORDS: u32 = 8;
@@ -237,8 +238,9 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
     var rc = handler(borrow mut a as *mut Args as *mut syscall_args);
     // A signal that arrived (or a kill, or an exiting process) is acted on here, on the system-call frame: a handler
     // frame, a restart of an interrupted call, or the end of the process. The result register is set first so the
-    // frame the handler returns into carries it.
-    if (signal_pending()) {
+    // frame the handler returns into carries it. A temporary mask (ppoll's) ends here too, whether or not a signal came:
+    // left for the next signal, it would be what that signal's handler returns to.
+    if (signal_pending() || t.sig_restore_blocked) {
         arch_user_regs_set_result_in_frame(frame, rc);
         signal_deliver(frame, true);
         rc = arch_user_regs_result_in_frame(frame as *void);

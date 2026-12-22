@@ -33,6 +33,12 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      (the sftp subsystem: the base system's sftp-server); then, on the
      target, its own ssh-keygen and ssh -V, and its own ssh and scp (200000
      bytes there and back) to its own sshd over loopback (backlog NET-25).
+  t. `pkg install ceessh`; `svc start ceesshd`: port 22 answers as ceessh,
+     with the host key sshd made, so the host's known_hosts still holds. A
+     key login, an exit status, a login shell on a terminal, a forward
+     refused, `scp` of 2000000 bytes both ways and an `sftp` batch (its own
+     sftp server), and the target's own ssh over loopback; then the package
+     removed and dropbear back on port 22.
   z. No program a port installs met a system call the Linux personality
      lacks: the kernel's log (a debug kernel's: the lines are DEBUG) has
      no `unimplemented system call` line naming one. A probe compiled on
@@ -66,7 +72,7 @@ DAY = 86400
 # The programs the ports install: a call the Linux personality lacks, made by
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
-                 "sshd", "sshd-session", "sshd-auth"}
+                 "sshd", "sshd-session", "sshd-auth", "ceesshd"}
 
 
 def utc(t):
@@ -368,6 +374,76 @@ def stage_openssh(work, b, results, port):
                    f"to its own sshd over loopback")
 
 
+def stage_ceessh(work, b, results, port):
+    """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
+    out = b.status("pkg install ceessh", "cinst")
+    need(out, r"^cinst=0$", "pkg install ceessh")
+    need(out, r"^pkg: installing ceessh-0\.1\.0 \(\d+ files?\)$", "ceessh installed")
+    out = b.status("svc start ceesshd", "cstart")
+    need(out, r"^cstart=0$", "svc start ceesshd")
+
+    def until(prefix, what):
+        t0, now = time.monotonic(), ""
+        while time.monotonic() - t0 < 60:
+            try:
+                now = banner(port)
+            except OSError as e:
+                now = f"({e})"
+            if now.startswith(prefix):
+                return now
+            time.sleep(1)
+        raise Fail(f"port 22 after {what}: {now!r}; the logs:\n"
+                   f"{b.run('tail -n 20 /var/log/svc/ceesshd /var/log/svc/sshd')[-1500:]}")
+
+    now = until("SSH-2.0-ceessh", "svc start ceesshd")
+    # The host key is sshd's: a client that knows it is not asked again.
+    waited = ssh_wait(work, port, strict=True)
+    rc, out = ssh_run(work, port, True, "id -u; echo $SSH_CONNECTION | wc -w; echo err >&2; exit 7")
+    if rc != 7 or out.split() != ["0", "4", "err"]:
+        raise Fail(f"ssh to ceesshd: status {rc}, output {out!r}")
+    # (What is typed is echoed, so the marker is split there.)
+    text = pty_keys(work, port, [(b"tty; stty size; echo ceesshd-t''ty\r", None)], "ceesshd-tty")
+    if not re.search(r"^/dev/\S+$", text, re.M) or f"\n{WIN_ROWS} {WIN_COLS}\n" not in text:
+        raise Fail(f"a login shell on a terminal through ceesshd: {text[-600:]!r}")
+    fwd = [("LogLevel=INFO" if a == "LogLevel=ERROR" else a) for a in ssh_base(work, port, True)]
+    p = subprocess.run(fwd[:-1] + ["-W", "127.0.0.1:22", fwd[-1]], stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=60)
+    said = (p.stdout + p.stderr).decode(errors="replace")
+    if p.returncode == 0 or "SSH-2.0-" in said or "administratively prohibited" not in said:
+        raise Fail(f"ssh -W through ceesshd: status {p.returncode}, output {said.strip()[-400:]!r}")
+    up, down = os.path.join(work, "cee-up.bin"), os.path.join(work, "cee-down.bin")
+    with open(up, "wb") as f:
+        f.write(os.urandom(2000000))
+    for argv in ([up, "root@127.0.0.1:/root/cee.bin"], ["root@127.0.0.1:/root/cee.bin", down]):
+        rc, out = xfer(xfer_base("scp", work, port) + argv)
+        if rc != 0:
+            raise Fail(f"scp through ceesshd ({argv[0]}): status {rc}: {out.strip()[-400:]}")
+    if open(down, "rb").read() != open(up, "rb").read():
+        raise Fail("scp through ceesshd: the file that came back differs from the one sent")
+    batch = os.path.join(work, "cee-sftp")
+    with open(batch, "w") as f:
+        f.write("mkdir /root/cee.d\nrename /root/cee.bin /root/cee.d/moved\nchmod 600 /root/cee.d/moved\n"
+                "symlink /root/cee.d/moved /root/cee.d/link\nls -l /root/cee.d\ndf /root\n"
+                "rm /root/cee.d/link\nrm /root/cee.d/moved\nrmdir /root/cee.d\n")
+    rc, out = xfer(xfer_base("sftp", work, port) + ["-b", batch, "root@127.0.0.1"])
+    if rc != 0 or not re.search(r"-rw-------.* 2000000 .*moved", out):
+        raise Fail(f"sftp through ceesshd: status {rc}: {out.strip()[-600:]}")
+    # The target's own ssh to it, over loopback.
+    loop = ("-i /root/ports-key -o BatchMode=yes -o StrictHostKeyChecking=no "
+            "-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR")
+    out = b.status(f"timeout 90 ssh {loop} root@127.0.0.1 'echo cee-loop; id -u'", "cloop")
+    need(out, r"^cloop=0$", "the target's ssh to its own ceesshd")
+    need(out, r"^cee-loop$", "the target's ssh to its own ceesshd ran the command")
+    # And back to dropbear.
+    out = b.status("svc stop ceesshd && pkg remove ceessh && svc start dropbear", "cback")
+    need(out, r"^cback=0$", "ceessh removed and dropbear started")
+    until("SSH-2.0-dropbear", "svc start dropbear")
+    results.append(f"t. pkg install ceessh; svc start ceesshd: port 22 answers {now!r} with sshd's host key; a key login "
+                   f"({waited:.1f} s), an exit status, a login shell on a terminal; ssh -W refused; scp of 2000000 bytes there "
+                   f"and back byte for byte; sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
+                   f"loopback; removed, and dropbear back on port 22")
+
+
 def stage_ports(args, results, inst):
     work = args.workdir
     tls, www = os.path.join(work, "tls"), os.path.join(work, "www")
@@ -411,6 +487,7 @@ def stage_ports(args, results, inst):
         results.append(f"ssh: key login as root in {waited:.1f} s")
         stage_nano(work, results, port)
         stage_openssh(work, b, results, port)
+        stage_ceessh(work, b, results, port)
 
         # z. What the Linux personality lacked. First a call it lacks on
         # purpose (inotify_init1, from a program the system's own tcc

@@ -4414,3 +4414,14 @@ See the [history index](README.md).
     and `fcntl` locks are not laid on it yet (backlog USR-10).
   - Backlog VFS-13 opened and closed.
   - Report: `docs/audit/2026-12-22-file-locks-report.md`.
+- **ceessh: an ssh server in CeeSafe, as a package** (2026-12-22, `ceessh`):
+  - `ports/ceessh/`: `ceesshd` with its own SFTP server and key generator,
+    built from the C that its `ceesafec` generates, as the optional package
+    `ceessh`. dropbear stays the base system's server: ceessh has had no
+    outside review.
+  - `make test-ports`, step t.
+  - Two defects of the Linux personality it met, both fixed: LX-30
+    (`-ENOTSOCK`) and LX-31 (a `ppoll` mask that outlived its call).
+  - Backlog LX-30 and LX-31 opened and closed; DRV-25 (NVMe under Ubuntu's
+    QEMU) opened.
+  - Report: `docs/audit/2026-12-22-ceessh-report.md`.

@@ -9,7 +9,9 @@ which each release republishes ([Network repositories](#network-repositories)
 below). A release after v1.1.1 adds the software a server needs to it:
 `openssh-client` and `openssh-server` (OpenSSH 10.6), `curl`, `git` and
 `nano`. `pkg install openssh-server`, then `svc start sshd`, puts OpenSSH's
-sshd on port 22 in dropbear's place. `pkg` checks every index and every package against the public
+sshd on port 22 in dropbear's place. `ceessh`, an ssh server written in
+CeeSafe, takes the port the same way (`pkg install ceessh`, then `svc
+start ceesshd`); it has had no outside review. `pkg` checks every index and every package against the public
 keys in `/etc/pkg/keys`, and refuses anything signed by another key or
 whose checksum does not match.
 

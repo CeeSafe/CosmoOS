@@ -3548,6 +3548,10 @@ int main(int argc, char **argv)
     CHECKV(sc6(LX_ppoll, pf, 1, 0, &none, 8, 0) == -4, 0);
     CHECKV(g_sig.count == before + 1, g_sig.count);
     CHECKV(sc4(LX_rt_sigprocmask, LX_SIG_BLOCK, 0, &oset, 8) == 0 && (oset & usr1) != 0, oset);
+    /* And when no signal ends the wait: the old mask is back at the return, not at some later signal's, whose frame
+     * would record it (OpenSSH's sshd then blocked SIGTERM for good, and `svc stop sshd` left it running). */
+    CHECKV(sc6(LX_ppoll, pf, 1, &pzero, &none, 8, 0) == 0, 0);
+    CHECKV(sc4(LX_rt_sigprocmask, LX_SIG_BLOCK, 0, &oset, 8) == 0 && (oset & usr1) != 0, oset);
     CHECKV(sc4(LX_rt_sigprocmask, LX_SIG_UNBLOCK, &usr1, 0, 8) == 0, 0);
     CHECKV(sc4(LX_rt_sigaction, 10, &dfl, 0, 8) == 0, 0);
     CHECKV(sc1(LX_close, g_pipe[1]) == 0, 0);
@@ -3873,6 +3877,19 @@ int main(int argc, char **argv)
     CHECKV(sc6(LX_getsockopt, ce, LX_SOL_SOCKET, LX_SO_ERROR, &err, &elen, 0) == 0, 0);
     CHECKV(err == 111, err);                                        /* positive, as POSIX asks */
     CHECKV(sc1(LX_close, ce) == 0, 0);
+    /* A socket call on a descriptor that is open but no socket is ENOTSOCK, not EBADF: a runtime that sends first and
+     * writes when told so (CeeSafe's File.write) could write to no file. */
+    {
+        long nf = sc4(LX_openat, LX_AT_FDCWD, "/", LX_O_RDONLY, 0);
+        char nfb[16] = { LX_AF_INET };
+        CHECKV(nf >= 3, nf);
+        CHECKV(sc6(LX_sendto, nf, nfb, 1, 0, 0, 0) == -88, 0);
+        CHECKV(sc6(LX_recvfrom, nf, nfb, 1, 0, 0, 0) == -88, 0);
+        CHECKV(sc3(LX_bind, nf, nfb, 16) == -88, 0);
+        CHECKV(sc3(LX_listen, nf, 1, 0) == -88, 0);
+        CHECKV(sc1(LX_close, nf) == 0, 0);
+        CHECKV(sc6(LX_sendto, nf, nfb, 1, 0, 0, 0) == -9, 0);      /* EBADF: closed */
+    }
     /* --- socket()'s protocol: 0 or the type's own, and raw ICMP over IPv4
      * (the ping unit; docs/kernel-services/network/design.md, "Raw ICMP
      * sockets"). A ping socket (DGRAM, ICMP) is not built and must not
