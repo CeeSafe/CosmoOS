@@ -14,8 +14,8 @@ roadmap milestone.
 - **Built from generated C.** ceessh needs ceesafec 0.95.118 and the
   kernel's pinned one is 0.95.69. Its archive holds the C that 0.95.118
   generates from ceessh, `ceetls` and CeeSafe's library, so the port is a
-  C build, as the other ports are. It comes from the `dist` branch of
-  ceessh's repository, by commit and SHA-256.
+  C build, as the other ports are. It comes from `dist/` in ceessh's
+  repository, by commit and SHA-256.
 
 ## What changed
 
@@ -25,7 +25,7 @@ roadmap milestone.
 | Its acceptance test, step t of `make test-ports` | `tests/boot/ports_test.py` |
 | LX-30: a socket call on an open descriptor that is no socket is `-ENOTSOCK`; on a closed one `-EBADF`, as before | `compat/linux/lxsock.cee` (`noSock`, `sockOfErr`) |
 | LX-31: the temporary mask of `ppoll` and `pselect6` ends with the call when no signal came | `kernel/syscall/syscall.cee` (`syscallDispatch`) |
-| Both checks | `tests/linux/lxtest.c` |
+| Both checks, and a probe that shows them fail without the fixes | `tests/linux/lxtest.c`, `tools/ceessh-linux-probe.py` |
 | The port in CI's cache key and in the reproducibility check | `.github/workflows/ci.yml`, `scripts/check-reproducible.sh` |
 
 ## The two defects
@@ -61,6 +61,8 @@ rest.
 |---|---|
 | `make test-ports` (steps a to z), x86-64 and AArch64 | PASS |
 | The checks alone, against main's kernel (`QEMU_SMP=2`, both architectures) | `LINUXTEST: FAIL (5 checks)`: the mask after the `ppoll`, and `sendto`, `recvfrom`, `bind` and `listen` on a directory |
+| `tools/ceessh-linux-probe.py --old`, both architectures | PASS: the same five checks fail, and no other |
+| `tools/ceessh-linux-probe.py`, both architectures | PASS: none fails |
 | `make host-test`, `make fuzz`, both architectures | PASS |
 | `make cee-check`, `cee-share.py --gate`, `make check-docs` | PASS |
 | Debug `make test`, x86-64 and AArch64, at `QEMU_SMP=1`, `2`, `4` | passes but for NVMe |
@@ -74,6 +76,19 @@ The first `test-harness-retry` and `test-chaos` runs, in a new output
 directory, had no package repository in the boot archive: its file list was
 read before the repository was built. With `boot.tar` made again they ran as
 above.
+
+Branch CI at `426cd875` (run 51109805121): the ports, boots, busybox,
+install, security and reproducible-release jobs passed on both
+architectures, so NVMe works there. Of the ten jobs that fail on main at
+`0d02069a`, eight failed again with the same message, and the two macOS
+guide jobs do not run on a pull request. `net-login test (x86_64)` failed
+too, with the message of the known stall in the firmware's RNG call
+(flakes.md).
+
+One x86-64 run of the probe stopped at `TLB shootdown ... acknowledged by 2
+of 3 CPUs` in the lockup self-tests, beside another QEMU and a build. That
+is the entry in flakes.md whose cause was a host that did not run the
+machine's CPUs. Run by itself the probe passed.
 
 ## Not done
 

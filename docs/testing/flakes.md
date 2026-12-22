@@ -5410,6 +5410,13 @@ request a 0-byte one; the queue idle (`inuse` 0, `last_avail_idx` =
 `0xf801000`), CPUs 1-3 halted at `0xeccf9e1`. The third sighting in one
 day, all three x86-64, all on that archive size. Still not attributed;
 the job was rerun.
+**Probably another, 2026-12-22:** CI, PR #613 at `426cd875` (run
+51109805121, job 157827180403, `net-login test (x86_64)`), the reboot
+stage: `no prompt after the first prompt before the deadline (301 s from
+launch; the last line at 2.7 s)`, after the net boot passed. The same
+message, at the same point of an x86-64 release boot. The serial log
+(artifact `test-net-login-x86_64`) was not read, so the last line is not
+confirmed. AArch64's job passed.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 

@@ -6,12 +6,12 @@
 # builtins the BusyBox port builds, through its cc wrapper. It links nothing
 # else: the cryptography is CeeSafe's too. The source archive is pinned by
 # version and SHA-256 and fetched once into $(PORTS_CACHE) through
-# scripts/fetch-pinned.py, from the `dist` branch of ceessh's repository, then
+# scripts/fetch-pinned.py, from `dist/` in ceessh's repository, then
 # from this repository's pinned-sources release.
 
 CEESSH_VERSION := 0.1.0
 CEESSH_SHA256  := b813fa0563ae0d143141ebaa6793ad2b2d91f97199f3a84c7080df133168f601
-CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/90b1740d67f31f1bab0f9bd8e7b9fcab95c01312/ceessh-$(CEESSH_VERSION).tar.gz
+CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/278c8a4d60fbc1dee9c67d14b7afc79463192999/dist/ceessh-$(CEESSH_VERSION).tar.gz
 CEESSH_TAR     := $(PORTS_CACHE)/ceessh-$(CEESSH_VERSION).tar.gz
 
 # One build per architecture beside $(OUT), shared by the build variants.

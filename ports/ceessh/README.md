@@ -13,7 +13,7 @@ system's ssh server stays dropbear (`ports/dropbear/`), and OpenSSH's `sshd` sta
 The archive holds the C that `ceesafec` generates from ceessh, `ceetls` (its cryptography) and CeeSafe's library. It is
 generated C and not CeeSafe because ceessh needs ceesafec 0.95.118, and the kernel's pinned one is older
 (`scripts/cee-gen.py`). The same sources and `ceesafec` give the same archive.
-It is fetched from the `dist` branch of ceessh's
+It is fetched from `dist/` in ceessh's
 repository, by commit, then from this repository's
 [`pinned-sources`](https://github.com/CeeSafe/CosmoOS/releases/tag/pinned-sources) release.
 
