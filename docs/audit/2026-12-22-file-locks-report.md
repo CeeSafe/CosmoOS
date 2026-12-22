@@ -96,7 +96,8 @@ On an Apple silicon Mac under QEMU, 2026-12-22:
 After the review of the first commit (the rules moved into safe functions
 over borrowed records, `unsafe` left around the list's links and the C
 calls): both boot tests and the VFS host test again, PASS, with
-`LOCKTEST: PASS`.
+`LOCKTEST: PASS`; and the Hyper-V run again, built there from that commit:
+541 self-tests PASS, `LOCKTEST: PASS`.
 
 Not run: the full matrix (the owner's instruction of 2026-12-09 puts the
 Hyper-V self-tests and the targeted QEMU boots in its place), so no
