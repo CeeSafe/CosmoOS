@@ -423,6 +423,19 @@ attempt's own or a neighbour's -- once, advancing `f->wb_seq_seen`
 and the once-per-file report, without `ops->sync`. Its result is
 `close`'s; the handle closes regardless.
 
+**`int vfs_file_lock(struct file *f, unsigned op, uint64_t start,
+uint64_t length)`** An advisory lock on bytes of a regular file, owned
+by the open file `f` (`design.md`, "File locks"). `op` is 1 for a shared
+lock or 2 for an exclusive one, with 4 added to wait for it or 8 only to
+ask whether it would have to wait; 0 unlocks. The bytes are `start` to
+`start + length - 1`, to the largest offset (2^63 - 1) for a `length` of
+0. Returns 0; for a test 0, or the kind of lock in the way (2 if any is
+exclusive, else 1); `-EAGAIN` when another open file's lock
+is in the way and the call does not wait; `-EINTR` when the process is
+killed while it waits; `-EINVAL` for another `op`, a file that is not a
+regular one or a range past the largest offset; `-ENOMEM`. May sleep
+(the wait, and the allocation). The file's last put gives its locks up.
+
 **`file_get` / `file_put`** The last put syncs dirty pages of a regular
 file (a failure is recorded like any other) and drops the vnode
 reference; the vnode's release makes one last attempt for a named

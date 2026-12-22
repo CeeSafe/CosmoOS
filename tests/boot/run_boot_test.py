@@ -549,6 +549,7 @@ EPOLL_MUSL_MARKER = r"^epoll musl: auto-removal ok$"
 THREAD_MARKERS = [
     r"^THREADTEST: PASS$",
     r"^TRUNCTEST: PASS$",  # SYS_ftruncate as a program calls it (userland/system/trunctest.cee)
+    r"^LOCKTEST: PASS$",   # SYS_file_lock between open files and between processes (userland/system/locktest.cee)
     r"^POLLTEST: PASS$",   # SYS_poll, which a kernel self-test cannot call as a program does (userland/system/polltest.cee)
 ]
 

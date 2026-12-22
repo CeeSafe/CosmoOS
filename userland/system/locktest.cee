@@ -1,0 +1,229 @@
+// locktest.cee - SYS_file_lock from userland: locks on bytes of a file are the open file's own. Two opens of one file
+// exclude each other where an exclusive lock is, share where both are shared, and do not meet on different bytes; a
+// duplicated handle is the same owner; a lock is cut by an unlock inside it; the last close gives the locks up, and so
+// does the end of a process that never unlocked; a call that waits gets the lock when its holder lets go. The waiter
+// and the process that ends are this program again, started with a word. On /tmp, a ramfs: the locks are the VFS's and
+// know no file system. Run by rc.test; prints "LOCKTEST: PASS" (tests/boot/run_boot_test.py requires it) or
+// "LOCKTEST: FAIL" and the check that failed.
+
+@header("cosmo/syscall.h", "unistd.h", "fcntl.h", "errno.h", "stdio.h", "spawn.h", "sys/wait.h")
+extern "C" {
+    struct spawn_handle;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn dup(fd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn unlink(path: *CChar) -> i32;
+    fn usleep(usec: usize) -> i32;
+    fn puts(s: *CChar) -> i32;
+    fn spawnvp(file: *CChar, argv: **CChar, h: *spawn_handle, nh: usize) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    @cvalue("SYS_file_lock")
+    const SYS_FILE_LOCK: i64 = 123;
+    @cvalue("SYS_open")
+    const SYS_OPEN: i64 = 11;
+    @cvalue("O_RDONLY")
+    const READ_ONLY: i32 = 0;
+    @cvalue("O_RDWR | O_CREAT")
+    const MAKE: i32 = 66;
+    @cvalue("WNOHANG")
+    const NO_WAIT: i32 = 1;
+    @cvalue("EBADF")
+    const EBADF: i64 = 9;
+    @cvalue("EAGAIN")
+    const EAGAIN: i64 = 11;
+    @cvalue("EINVAL")
+    const EINVAL: i64 = 22;
+}
+
+const UNLOCK: u32 = 0;
+const SHARED: u32 = 1;
+const EXCLUSIVE: u32 = 2;
+const WAIT: u32 = 4;
+const TEST: u32 = 8;
+/// What the child that waits ends with when it got its lock.
+const GOT_IT: i32 = 7;
+
+/// Opens `path`: the handle, or a negated errno. (libc's open takes its mode as a variable argument.)
+/// Safety: `path` is a NUL-terminated literal of this program's.
+fn open(path: *CChar, flags: i32, mode: i32) -> i32 =>
+    truncate<i32>(
+        unsafe { cosmo_syscall6(SYS_OPEN, truncate<i64>(path as usize), flags as i64, mode as i64, 0, 0, 0) },
+    );
+
+/// Safety: a raw system call with a handle and numbers: no pointers.
+fn lock(fd: i32, op: u32, start: i64, length: i64) -> i64 =>
+    unsafe { cosmo_syscall6(SYS_FILE_LOCK, fd as i64, op as i64, start, length, 0, 0) };
+
+/// Safety: `why` ends with a NUL.
+unsafe fn fail(why: StringView) -> i32 {
+    unsafe {
+        let _ = puts("LOCKTEST: FAIL\0".ptr as *CChar);
+        let _ = puts(why.ptr as *CChar);
+    }
+    return 1;
+}
+
+/// This program again, with `word`: its process id, or a negated errno.
+/// Safety: `word` ends with a NUL.
+unsafe fn again(word: StringView) -> i32 {
+    let argv: [*CChar; 3] = ["locktest\0".ptr as *CChar, word.ptr as *CChar, 0 as *CChar];
+    return unsafe { spawnvp(
+        "locktest\0".ptr as *CChar,
+        borrow argv as *[*CChar; 3] as **CChar,
+        0 as *spawn_handle,
+        0,
+    ) };
+}
+
+/// The child's part. "wait": an exclusive lock on the first byte, waited for, then the end with GOT_IT. "hold": the
+/// same lock, not waited for, and the end with it still held.
+/// Safety: `path` is NUL-terminated.
+unsafe fn child(path: *CChar, waits: bool) -> i32 {
+    let fd = open(path, MAKE, 0x180);
+    if (fd < 0) {
+        return 2;
+    }
+    if (waits) {
+        return if (lock(fd, EXCLUSIVE | WAIT, 0, 1) == 0) GOT_IT else 3;
+    }
+    return if (lock(fd, EXCLUSIVE, 0, 1) == 0) 0 else 3;
+}
+
+/// Safety: crt0's call; `argv` has `argc` NUL-terminated strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let path = "/tmp/locktest.tmp\0".ptr as *CChar;
+    if (argc > 1) {
+        // 'w' of "wait", or "hold".
+        let word = *Ptr.toBorrow(argv.add(1) as **mut CChar);
+        return child(path, *Ptr.toBorrow(word as *u8) == 0x77);
+    }
+    let a = open(path, MAKE, 0x180);
+    let b = open(path, MAKE, 0x180);
+    if (a < 0 || b < 0) {
+        return fail("open\0");
+    }
+    if (unsafe { write(a, "0123456789".ptr as *void, 10) } != 10) {
+        return fail("write\0");
+    }
+
+    // An exclusive lock keeps another open file out of its bytes, and only out of them.
+    if (lock(a, EXCLUSIVE, 0, 4) != 0) {
+        return fail("an exclusive lock\0");
+    }
+    if (lock(b, EXCLUSIVE, 3, 1) != -EAGAIN || lock(b, SHARED, 0, 1) != -EAGAIN) {
+        return fail("a locked byte was locked again\0");
+    }
+    if (lock(b, EXCLUSIVE | TEST, 3, 1) != 2 || lock(b, SHARED | TEST, 4, 1) != 0) {
+        return fail("a test\0");
+    }
+    if (lock(b, EXCLUSIVE, 4, 2) != 0) {
+        return fail("bytes beside a lock\0");
+    }
+    // The owner takes its own bytes again, and a test by the owner never waits.
+    if (lock(a, EXCLUSIVE, 1, 2) != 0 || lock(a, EXCLUSIVE | TEST, 0, 4) != 0) {
+        return fail("the owner's own bytes\0");
+    }
+
+    // An unlock in the middle cuts the lock in two.
+    if (lock(a, UNLOCK, 1, 2) != 0) {
+        return fail("an unlock\0");
+    }
+    if (lock(b, EXCLUSIVE | TEST, 0, 1) != 2 || lock(b, EXCLUSIVE | TEST, 1, 2) != 0 ||
+        lock(b, EXCLUSIVE | TEST, 3, 1) != 2) {
+        return fail("a lock cut in two\0");
+    }
+    if (lock(a, UNLOCK, 0, 0) != 0 || lock(b, UNLOCK, 0, 0) != 0 || lock(b, EXCLUSIVE | TEST, 0, 0) != 0) {
+        return fail("everything unlocked\0");
+    }
+
+    // Shared locks coexist; an exclusive one waits for all of them. A shared lock made exclusive in place.
+    if (lock(a, SHARED, 0, 0) != 0 || lock(b, SHARED, 0, 0) != 0) {
+        return fail("two shared locks\0");
+    }
+    // A test names the kind in the way: shared for an exclusive lock, nothing for another shared one.
+    if (lock(a, EXCLUSIVE | TEST, 2, 1) != 1 || lock(a, SHARED | TEST, 2, 1) != 0) {
+        return fail("a test met a shared lock\0");
+    }
+    if (lock(a, EXCLUSIVE, 2, 1) != -EAGAIN || lock(b, UNLOCK, 0, 0) != 0 || lock(a, EXCLUSIVE, 2, 1) != 0) {
+        return fail("a shared lock made exclusive\0");
+    }
+    if (lock(b, SHARED | TEST, 2, 1) != 2 || lock(b, SHARED, 0, 2) != 0 || lock(b, SHARED, 3, 0) != 0) {
+        return fail("shared beside exclusive\0");
+    }
+    if (lock(a, UNLOCK, 0, 0) != 0 || lock(b, UNLOCK, 0, 0) != 0) {
+        return fail("unlocked again\0");
+    }
+
+    // A duplicated handle is the same open file: it owns the lock too, and closing it gives nothing up.
+    let twin = unsafe { dup(a) };
+    if (twin < 0 || lock(a, EXCLUSIVE, 0, 1) != 0 || lock(twin, EXCLUSIVE, 0, 1) != 0) {
+        return fail("a duplicated handle\0");
+    }
+    unsafe {
+        let _ = close(twin);
+    }
+    if (lock(b, EXCLUSIVE, 0, 1) != -EAGAIN) {
+        return fail("a duplicate's close gave the lock up\0");
+    }
+
+    // The rights and the refusals.
+    let reader = open(path, READ_ONLY, 0);
+    if (reader < 0) {
+        return fail("open to read\0");
+    }
+    if (lock(reader, EXCLUSIVE, 8, 1) != -EBADF || lock(reader, SHARED, 8, 1) != 0 ||
+        lock(reader, EXCLUSIVE | TEST, 0, 1) != 2 || lock(reader, UNLOCK, 0, 0) != 0) {
+        return fail("a handle open for reading\0");
+    }
+    if (lock(a, 3, 0, 1) != -EINVAL || lock(a, 16 | EXCLUSIVE, 0, 1) != -EINVAL || lock(a, WAIT, 0, 1) != -EINVAL ||
+        lock(a, EXCLUSIVE | WAIT | TEST, 0, 1) != -EINVAL || lock(a, EXCLUSIVE, -1, 1) != -EINVAL ||
+        lock(a, EXCLUSIVE, 0x7FFFFFFFFFFFFFFF, 2) != -EINVAL || lock(4000, EXCLUSIVE, 0, 1) != -EBADF) {
+        return fail("a refusal\0");
+    }
+    // The console is no regular file (-EINVAL), or no file at all (-EBADF).
+    let console = lock(1, SHARED | TEST, 0, 1);
+    if (console != -EINVAL && console != -EBADF) {
+        return fail("a lock on the console\0");
+    }
+
+    // A call that waits: the child sleeps while this file holds the byte, and has the lock once it is unlocked.
+    var status: i32 = -1;
+    let waiter = again("wait\0");
+    if (waiter < 0) {
+        return fail("the waiter did not start\0");
+    }
+    unsafe {
+        let _ = usleep(300000);
+    }
+    if (unsafe { waitpid(waiter, borrow mut status as *mut i32, NO_WAIT) } != 0) {
+        return fail("the waiter did not wait\0");
+    }
+    if (lock(a, UNLOCK, 0, 1) != 0 || unsafe { waitpid(waiter, borrow mut status as *mut i32, 0) } != waiter ||
+        status != GOT_IT) {
+        return fail("the waiter did not get its lock\0");
+    }
+
+    // A process that ends with a lock held holds nothing afterwards; nor does a closed file.
+    let holder = again("hold\0");
+    if (holder < 0 || unsafe { waitpid(holder, borrow mut status as *mut i32, 0) } != holder || status != 0) {
+        return fail("the holder\0");
+    }
+    if (lock(b, EXCLUSIVE, 0, 1) != 0) {
+        return fail("an ended process kept its lock\0");
+    }
+    unsafe {
+        let _ = close(b);
+    }
+    if (lock(a, EXCLUSIVE, 0, 0) != 0) {
+        return fail("a closed file kept its lock\0");
+    }
+    unsafe {
+        let _ = close(reader);
+        let _ = close(a);
+        let _ = unlink(path);
+        let _ = puts("LOCKTEST: PASS\0".ptr as *CChar);
+    }
+    return 0;
+}

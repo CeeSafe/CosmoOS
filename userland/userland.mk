@@ -8,7 +8,7 @@ USER_LD := $(ROOT)/userland/user.ld
 
 # name := directory
 USER_BIN_PROGRAMS  := sh echo cat ls cp mv rm mkdir mkfifo rmdir pwd true false sleep sync
-USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest trunctest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg priv ip syslogd \
+USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg priv ip syslogd \
 	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-grow cosmo-seed cosmo-shrink
 
 PROG_DIR_sh     := shell
@@ -38,6 +38,7 @@ PROG_DIR_hostname := system
 PROG_DIR_vmmtest := system
 PROG_DIR_polltest := system
 PROG_DIR_trunctest := system
+PROG_DIR_locktest := system
 PROG_DIR_netcfg := system
 PROG_DIR_ip := system
 PROG_DIR_syslogd := system
@@ -100,7 +101,7 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # runtime and the user programs' panic hook; freestanding CeeSafe has no main, so it exports cosmo_program_main and
 # the link names that main. A C program that links code generated from CeeSafe (install_gpt.c's GPT code) links the
 # same runtime and hook: USER_CEE_LINKED.
-USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink sync vmmtest polltest trunctest
+USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink sync vmmtest polltest trunctest locktest
 USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1)) \
 	$(if $(filter $(1),$(USER_CEE_LINKED)),userland/lib/ceesafe_panic.c)

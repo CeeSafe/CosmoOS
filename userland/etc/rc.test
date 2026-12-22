@@ -178,6 +178,8 @@ umount /tmp/snapmnt 2> /tmp/shtest/snap.err2
 polltest || FAILS=1
 # SYS_ftruncate: a file grown, cut and grown again, and what the call refuses.
 trunctest || FAILS=1
+# SYS_file_lock: two open files and two processes on one file's bytes.
+locktest || FAILS=1
 /boot/tests/native/cwdtest || FAILS=1
 
 vmctl probe || echo "HVTEST: skipped"

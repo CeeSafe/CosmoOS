@@ -608,7 +608,6 @@ bool selftest_lockdep_contention(const char **reason)
     return r;
 }
 
-
 /*
  * Callback classes (design.md, "Callback classes"): a synchronous wait for
  * a timer callback is checked against every callback of that function the
@@ -1012,7 +1011,6 @@ bool selftest_lockdep_irq_pairing(const char **reason)
     thread_set_affinity_self(saved);
     return r;
 }
-
 
 /*
  * Completion waits (design.md, "Completion waits"): a wait that holds a
