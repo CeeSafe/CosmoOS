@@ -273,13 +273,27 @@ unsafe fn release(obj: *mut kobject) {
 //
 // One list for the whole system under one spinlock, a leaf: locks are few and held long, the list is walked by a lock
 // call and by the release of a file while any lock exists. Records are allocated before the spinlock is taken and
-// freed after it is dropped. A waiter sleeps on one queue, which every unlock and every such release wakes.
+// freed after it is dropped. A waiter sleeps on one queue, which every call that gave bytes up wakes.
+//
+// The rules are safe code over borrowed records (lockAsked, lockInTheWay, lockCarveOne, lockFill): what conflicts,
+// and what an unlock does to one record. The unsafe functions around them walk and relink the list, whose records
+// are the kernel heap's, and call C.
 
-/// One owner's lock on bytes `first` to `last` of a vnode's file.
+/// One owner's lock on bytes `first` to `last` of a file. The file and the owner are named by the addresses of their
+/// vnode and open file, which are compared and never followed.
 struct LockRec {
     next: *mut LockRec;
-    vn: *mut vnode;
-    owner: *mut file;
+    vn: usize;
+    owner: usize;
+    first: u64;
+    last: u64;
+    exclusive: bool;
+}
+
+/// What a call asks for: bytes of a file, for an owner.
+struct LockWant {
+    vn: usize;
+    owner: usize;
     first: u64;
     last: u64;
     exclusive: bool;
@@ -287,14 +301,18 @@ struct LockRec {
 
 /// A lock call's state, for the waiter's condition: what is asked, and the records it may use.
 struct LockAsk {
-    vn: *mut vnode;
-    owner: *mut file;
-    first: u64;
-    last: u64;
-    exclusive: bool;
+    want: LockWant;
     spare: *mut LockRec; // unused records, linked by `next`
     freed: *mut LockRec; // records taken off the list, to free with no lock held
     gaveUp: bool;        // the asker holds less than before on some byte: a waiter may have its turn
+}
+
+/// What taking bytes off one record did to it.
+enum Carved {
+    Untouched,
+    Trimmed,
+    Split,
+    Gone,
 }
 
 /// The largest offset a lock names: POSIX's off_t.
@@ -306,6 +324,84 @@ public const FILE_LOCK_SHARED: u32 = 1;
 public const FILE_LOCK_EXCLUSIVE: u32 = 2;
 public const FILE_LOCK_WAIT: u32 = 4;
 public const FILE_LOCK_TEST: u32 = 8;
+
+/// Whether `op` is one a lock call takes: unlock alone, or a kind of lock that may wait or test, not both.
+fn lockOpKnown(op: u32) -> bool {
+    let kind = op & 3;
+    let how = op & (FILE_LOCK_WAIT | FILE_LOCK_TEST);
+    if (op == FILE_LOCK_UNLOCK) {
+        return true;
+    }
+    return (kind == FILE_LOCK_SHARED || kind == FILE_LOCK_EXCLUSIVE) && (kind | how) == op &&
+        how != (FILE_LOCK_WAIT | FILE_LOCK_TEST);
+}
+
+/// The last byte of `length` bytes from `start`, to the largest offset for a length of 0; null when the range
+/// reaches past it.
+fn lockLast(start: u64, length: u64) -> u64? {
+    if (start > LOCK_LAST) {
+        return null;
+    }
+    if (length == 0) {
+        return Some(LOCK_LAST);
+    }
+    if (length - 1 > LOCK_LAST - start) {
+        return null;
+    }
+    return Some(start + (length - 1));
+}
+
+/// What record `x` puts in the way of `want`: 0 nothing, FILE_LOCK_EXCLUSIVE when it is another owner's exclusive
+/// lock on any of the bytes, FILE_LOCK_SHARED when it is another owner's shared lock and an exclusive one is wanted.
+@context(atomic)
+fn lockInTheWay(x: borrow LockRec, want: borrow LockWant) -> u32 {
+    if (x.vn != want.vn || x.owner == want.owner || x.first > want.last || want.first > x.last) {
+        return 0;
+    }
+    if (x.exclusive) {
+        return FILE_LOCK_EXCLUSIVE;
+    }
+    return if (want.exclusive) FILE_LOCK_SHARED else 0;
+}
+
+/// Takes `want`'s bytes off record `x` if it is the same owner's lock on the same file: a record inside the bytes is
+/// Gone (the caller unlinks it), one that reaches out on one side is Trimmed, and one that reaches out on both is
+/// Split: `x` keeps the part before, and `tail` is filled with the part after (the caller links it). The sums cannot
+/// overflow (a byte below `want.first` or above `want.last` exists in each case); they saturate all the same.
+@context(atomic)
+fn lockCarveOne(x: borrow mut LockRec, tail: borrow mut LockRec, want: borrow LockWant) -> Carved {
+    if (x.vn != want.vn || x.owner != want.owner || x.last < want.first || want.last < x.first) {
+        return Carved.Untouched;
+    }
+    if (x.first < want.first && x.last > want.last) {
+        tail.vn = x.vn;
+        tail.owner = x.owner;
+        tail.first = want.last.saturatingAdd(1);
+        tail.last = x.last;
+        tail.exclusive = x.exclusive;
+        x.last = want.first.saturatingSub(1);
+        return Carved.Split;
+    }
+    if (x.first < want.first) {
+        x.last = want.first.saturatingSub(1);
+        return Carved.Trimmed;
+    }
+    if (x.last > want.last) {
+        x.first = want.last.saturatingAdd(1);
+        return Carved.Trimmed;
+    }
+    return Carved.Gone;
+}
+
+/// Makes record `x` the lock `want` asks for.
+@context(atomic)
+fn lockFill(x: borrow mut LockRec, want: borrow LockWant) {
+    x.vn = want.vn;
+    x.owner = want.owner;
+    x.first = want.first;
+    x.last = want.last;
+    x.exclusive = want.exclusive;
+}
 
 static mut LOCKS_LOCK: spinlock_t = SPINLOCK_INIT("file-locks\0".ptr as *CChar);
 static mut LOCKS_WQ: waitqueue = waitqueue {};
@@ -320,91 +416,76 @@ unsafe fn locksLock() -> *mut spinlock_t => borrow mut LOCKS_LOCK as *mut spinlo
 /// Safety: ready once any lock call has run (locksQueue).
 unsafe fn locksWq() -> *mut waitqueue => borrow mut LOCKS_WQ as *mut waitqueue;
 
-/// What stands in the way of `ask`: 0 nothing, FILE_LOCK_EXCLUSIVE when another owner's exclusive lock does, else
-/// FILE_LOCK_SHARED when only other owners' shared locks do (the asker wants an exclusive one).
-/// Safety: under the list's lock.
-unsafe fn lockConflict(ask: *LockAsk) -> u32 {
-    let a = Ptr.toBorrow(ask);
+/// What stands in the way of `want`: 0 nothing, FILE_LOCK_EXCLUSIVE when another owner's exclusive lock does, else
+/// FILE_LOCK_SHARED when only other owners' shared locks do.
+/// Safety: under the list's lock, whose records are live.
+unsafe fn lockConflict(want: borrow LockWant) -> u32 {
     var found: u32 = 0;
     var r = LOCKS;
     while (!r.isNull()) {
         let x = Ptr.toBorrow(r as *LockRec);
-        if (x.vn == a.vn && x.owner != a.owner && x.first <= a.last && a.first <= x.last) {
-            if (x.exclusive) {
-                return FILE_LOCK_EXCLUSIVE;
-            }
-            if (a.exclusive) {
-                found = FILE_LOCK_SHARED;
-            }
+        let way = lockInTheWay(x, want);
+        if (way == FILE_LOCK_EXCLUSIVE) {
+            return way;
+        }
+        if (way != 0) {
+            found = way;
         }
         r = x.next;
     }
     return found;
 }
 
-/// Takes the asker's own locks off bytes `first` to `last`: a record inside is unlinked (onto `freed`), one that
-/// reaches out on one side is cut, one that reaches out on both is cut in two, with a spare record. `gaveUp` is set
-/// when any record was touched: what a lock call then takes may be weaker than what it replaced.
+/// Takes the asker's own locks off the bytes it names (lockCarveOne, a record at a time): a record that is gone is
+/// unlinked onto `freed`, and a split takes a spare record for the part after. `gaveUp` is set when any record was
+/// touched: what a lock call then takes may be weaker than what it replaced.
 /// Safety: under the list's lock; `ask` has a spare record.
-unsafe fn lockCarve(ask: *mut LockAsk) {
-    let a = Ptr.toBorrowMut(ask);
+unsafe fn lockCarve(ask: borrow mut LockAsk) {
     var link = borrow mut LOCKS as *mut *mut LockRec;
     while (!(*Ptr.toBorrow(link as **mut LockRec)).isNull()) {
         let r = *Ptr.toBorrow(link as **mut LockRec);
         let x = Ptr.toBorrowMut(r);
-        if (x.vn != a.vn || x.owner != a.owner || x.last < a.first || a.last < x.first) {
-            link = borrow mut x.next as *mut *mut LockRec;
-            continue;
-        }
-        a.gaveUp = true;
-        if (x.first < a.first && x.last > a.last) {
-            // A hole in the middle: the spare record is the part after it.
-            let tail = a.spare;
-            let t = Ptr.toBorrowMut(tail);
-            a.spare = t.next;
-            t.vn = x.vn;
-            t.owner = x.owner;
-            t.first = a.last + 1;
-            t.last = x.last;
-            t.exclusive = x.exclusive;
-            t.next = x.next;
-            x.last = a.first - 1;
-            x.next = tail;
-            let _ = LOCK_COUNT.fetchAdd(1);
-            return; // one owner's records do not overlap: nothing else lies in the range
-        }
-        if (x.first < a.first) {
-            x.last = a.first - 1;
-            link = borrow mut x.next as *mut *mut LockRec;
-        } else if (x.last > a.last) {
-            x.first = a.last + 1;
-            link = borrow mut x.next as *mut *mut LockRec;
-        } else {
-            let slot = Ptr.toBorrowMut(link);
-            *slot = x.next;
-            x.next = a.freed;
-            a.freed = r;
-            let _ = LOCK_COUNT.fetchSub(1);
+        let tail = ask.spare;
+        match (lockCarveOne(x, Ptr.toBorrowMut(tail), borrow ask.want)) {
+            Carved.Untouched => {
+                link = borrow mut x.next as *mut *mut LockRec;
+            }
+            Carved.Trimmed => {
+                ask.gaveUp = true;
+                link = borrow mut x.next as *mut *mut LockRec;
+            }
+            Carved.Split => {
+                let t = Ptr.toBorrowMut(tail);
+                ask.spare = t.next;
+                t.next = x.next;
+                x.next = tail;
+                ask.gaveUp = true;
+                let _ = LOCK_COUNT.fetchAdd(1);
+                return; // one owner's records do not overlap: nothing else lies in the range
+            }
+            Carved.Gone => {
+                let slot = Ptr.toBorrowMut(link);
+                *slot = x.next;
+                x.next = ask.freed;
+                ask.freed = r;
+                ask.gaveUp = true;
+                let _ = LOCK_COUNT.fetchSub(1);
+            }
         }
     }
 }
 
 /// Gives the asker its lock when no other owner's stands in the way: its own locks on those bytes are replaced.
 /// Safety: under the list's lock; `ask` has two spare records.
-unsafe fn lockTake(ask: *mut LockAsk) -> bool {
-    if (lockConflict(ask as *LockAsk) != 0) {
+unsafe fn lockTake(ask: borrow mut LockAsk) -> bool {
+    if (lockConflict(borrow ask.want) != 0) {
         return false;
     }
     lockCarve(ask);
-    let a = Ptr.toBorrowMut(ask);
-    let made = a.spare;
+    let made = ask.spare;
     let m = Ptr.toBorrowMut(made);
-    a.spare = m.next;
-    m.vn = a.vn;
-    m.owner = a.owner;
-    m.first = a.first;
-    m.last = a.last;
-    m.exclusive = a.exclusive;
+    ask.spare = m.next;
+    lockFill(m, borrow ask.want);
     m.next = LOCKS;
     LOCKS = made;
     let _ = LOCK_COUNT.fetchAdd(1);
@@ -412,11 +493,11 @@ unsafe fn lockTake(ask: *mut LockAsk) -> bool {
 }
 
 /// A waiter's condition: the lock, taken.
-/// Safety: `arg` is the waiter's LockAsk.
+/// Safety: `arg` is the waiter's LockAsk, which no one else uses while it waits.
 @callback
 unsafe fn lockTaken(arg: *mut void) -> bool {
     let s = spin_lock_irqsave(locksLock());
-    let got = lockTake(arg as *mut LockAsk);
+    let got = lockTake(Ptr.toBorrowMut(arg as *mut LockAsk));
     spin_unlock_irqrestore(locksLock(), s);
     return got;
 }
@@ -445,35 +526,32 @@ unsafe fn locksQueue() {
 /// FILE_LOCK_WAIT to sleep until the lock can be had or FILE_LOCK_TEST only to ask; or FILE_LOCK_UNLOCK. The bytes
 /// are `start` to `start + length - 1`, to the largest offset for a length of 0, and may lie past the file's end.
 /// 0; -EAGAIN when another owner's lock stands in the way and the call does not wait; for a test, 0, or the kind of
-/// lock in the way (FILE_LOCK_EXCLUSIVE if any is exclusive, else FILE_LOCK_SHARED); -EINTR when the process is killed while it waits; -EINVAL for another `op`, a file that is not a regular
-/// one or a range past the largest offset; -ENOMEM.
+/// lock in the way (FILE_LOCK_EXCLUSIVE if any is exclusive, else FILE_LOCK_SHARED); -EINTR when the process is
+/// killed while it waits; -EINVAL for another `op`, a file that is not a regular one or a range past the largest
+/// offset; -ENOMEM.
 /// Safety: `f` is live and referenced for the call.
 @export("vfs_file_lock")
 unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
     let vn = vnOf(f);
-    let kind = op & 3;
-    let unlock = op == FILE_LOCK_UNLOCK;
-    if (kindOf(vn) != VNODE_REG || kind == 3 || (op & (FILE_LOCK_WAIT | FILE_LOCK_TEST | 3)) != op ||
-        (kind == 0 && !unlock) || (op & (FILE_LOCK_WAIT | FILE_LOCK_TEST)) == (FILE_LOCK_WAIT | FILE_LOCK_TEST)) {
+    if (kindOf(vn) != VNODE_REG || !lockOpKnown(op)) {
         return -EINVAL;
     }
-    if (start > LOCK_LAST || (length != 0 && length - 1 > LOCK_LAST - start)) {
-        return -EINVAL;
-    }
+    let last = lockLast(start, length) ?? { return -EINVAL; };
     var ask = LockAsk {
-        vn: vn,
-        owner: f,
-        first: start,
-        last: if (length == 0) LOCK_LAST else start + length - 1,
-        exclusive: kind == FILE_LOCK_EXCLUSIVE,
+        want: LockWant {
+            vn: vn as usize,
+            owner: f as usize,
+            first: start,
+            last: last,
+            exclusive: (op & 3) == FILE_LOCK_EXCLUSIVE,
+        },
         spare: 0 as *mut LockRec,
         freed: 0 as *mut LockRec,
         gaveUp: false,
     };
-    let asked = borrow mut ask as *mut LockAsk;
     if ((op & FILE_LOCK_TEST) != 0) {
         let s = spin_lock_irqsave(locksLock());
-        let inTheWay = lockConflict(asked as *LockAsk);
+        let inTheWay = lockConflict(borrow ask.want);
         spin_unlock_irqrestore(locksLock(), s);
         return truncate<i32>(inTheWay);
     }
@@ -492,17 +570,18 @@ unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
     let s = spin_lock_irqsave(locksLock());
     locksQueue();
     var done = true;
-    if (unlock) {
-        lockCarve(asked);
+    if (op == FILE_LOCK_UNLOCK) {
+        lockCarve(borrow mut ask);
     } else {
-        done = lockTake(asked);
+        done = lockTake(borrow mut ask);
     }
     spin_unlock_irqrestore(locksLock(), s);
     if (!done) {
         if ((op & FILE_LOCK_WAIT) == 0) {
             rc = -EAGAIN;
         } else {
-            // Each unlock wakes the queue; the waiter also looks by itself now and then.
+            // Whatever gives bytes up wakes the queue; the waiter also looks by itself now and then.
+            let asked = borrow mut ask as *mut LockAsk;
             loop {
                 rc = wait_floor_until_killable_timeout(locksWq(), lockTaken, asked as *mut void, LOCK_LOOK_NS);
                 if (rc != -ETIMEDOUT) {
@@ -525,13 +604,14 @@ unsafe fn locksDrop(f: *mut file) {
     if (LOCK_COUNT.loadWith(LoadOrdering.Acquire) == 0) {
         return;
     }
+    let owner = f as usize;
     var freed = 0 as *mut LockRec;
     let s = spin_lock_irqsave(locksLock());
     var link = borrow mut LOCKS as *mut *mut LockRec;
     while (!(*Ptr.toBorrow(link as **mut LockRec)).isNull()) {
         let r = *Ptr.toBorrow(link as **mut LockRec);
         let x = Ptr.toBorrowMut(r);
-        if (x.owner == f) {
+        if (x.owner == owner) {
             let slot = Ptr.toBorrowMut(link);
             *slot = x.next;
             x.next = freed;

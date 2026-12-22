@@ -93,6 +93,11 @@ On an Apple silicon Mac under QEMU, 2026-12-22:
   branch (`tools/hyperv-vmx-run.sh --until 'LOCKTEST: (PASS|FAIL)'`,
   2 CPUs): 541 self-tests PASS, `LOCKTEST: PASS`.
 
+After the review of the first commit (the rules moved into safe functions
+over borrowed records, `unsafe` left around the list's links and the C
+calls): both boot tests and the VFS host test again, PASS, with
+`LOCKTEST: PASS`.
+
 Not run: the full matrix (the owner's instruction of 2026-12-09 puts the
 Hyper-V self-tests and the targeted QEMU boots in its place), so no
 release build, no SMP 4, no fuzzing and no stress run of this branch; the

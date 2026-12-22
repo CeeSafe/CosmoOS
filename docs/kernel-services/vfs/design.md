@@ -616,6 +616,12 @@ for a lock: the programs that take them agree to.
   shared lock and one open for writing for an exclusive lock; unlocking
   and testing need neither.
 
+The rules are safe CeeSafe over borrowed records: what stands in the way
+of a lock (`lockInTheWay`), what taking bytes off one record does to it
+(`lockCarveOne`: untouched, trimmed, split or gone), and which operations
+and ranges a call may name (`lockOpKnown`, `lockLast`). The `unsafe`
+functions around them walk and relink the list and call C.
+
 The records are one list for the whole system under one spinlock
 (`file-locks`), a leaf: nothing is taken and nothing is allocated or
 freed under it. A lock call allocates the two records it can need (the
