@@ -89,11 +89,17 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   large as the pool: on a 1 GiB pool the largest such file was 124 MiB
   on v1.0.13 and is 1016 MiB on v1.0.14, the pool full. A file written
   with an `fsync` after every 32 KiB, or one with a hole between every
-  two records, can still reach cosmofs's limit of 4096 runs per file;
-  the write that would cross it is refused (`File too large`) and
-  nothing already written is lost. Before v1.0.14 that write was not
+  two records (a sparse image, a virtual machine's disk), passes the
+  4096 runs a file's map holds as a list. From format version 16 its
+  map is then kept as a tree and the file goes on; the pool becomes
+  format 16 at that write, which CosmoOS 1.1.3 and older cannot mount
+  (the console says so, and on the root it ends a rollback to such a
+  release, as a name longer than 47 bytes does). On a pool that cannot
+  become format 16 (below format 11, or encrypted with a key block of
+  the first kind) the write is refused as before (`File too large`),
+  with nothing already written lost. Before v1.0.14 that write was not
   refused, and what was written past about 128 MiB was lost (backlog
-  CFS-32). Data that does not compress (already compressed, encrypted
+  CFS-32, CFS-40). Data that does not compress (already compressed, encrypted
   before it was written) has no such limit; with it a file can reach
   1000 GiB, 125 GiB on an [encrypted root](encrypted-root.md).
 - A read-only mount still writes the replay of an interrupted free or
