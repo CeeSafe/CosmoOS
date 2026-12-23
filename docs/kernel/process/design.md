@@ -466,14 +466,29 @@ sys_spawn(user struct cosmo_spawn *):
     first-stack-page limit) into one kzalloc'd struct spawn_copy
   copy the handle map (≤ HANDLE_TABLE_SIZE entries); each parent handle must exist
     (rights copied as-is), child numbers must be distinct and < HANDLE_TABLE_SIZE
-  open the path relative to cwd: regular file, mode & 0111 else -EACCES, size ≤ 16 MiB
-  read it fully into a kernel arena buffer (vm_kalloc); file_put
+  open the path relative to cwd: regular file, mode & 0111 else -EACCES
+  read what decides the loading ("Reading a program", below); file_put
   process_create_from_elf(image, size, basename, argv, envp, &attr, &p) with
     `struct process_spawn_attr { struct process *parent; const struct process_handle_map *handles;
     unsigned nr_handles; struct vnode *cwd; const char *cwd_path; }` (kernel creators pass NULL: console
     handles 0-2, root cwd, no parent); the child's credentials are the parent's
   free the buffer (vm_kernel_free); return pid (the creator's reference is dropped)
 ```
+
+**Reading a program** (`kernel/process/execread.cee`). `exec_image_read`
+makes a kernel buffer as long as the file and reads four things into it, at
+the offsets they have in the file: the ELF header, the program headers, the
+interpreter's path and the notes (1 MiB of them at most). The buffer's other
+pages are never touched, so they take addresses and no memory, and the
+validator (`elf_validate`) works as if it had the whole file. A read-only
+segment is then mapped from the file's page cache, and one that is written to
+is copied from there straight into the process (`exec_vnode_read`, elf.c).
+So an exec costs what the program touches: a 100 MB compiler starts as fast
+as a small tool. A file over 4 GiB is `-ENOEXEC`, which bounds the addresses.
+What a writer changes in the file meanwhile cannot make the validator walk
+more: the bound on the notes is checked once more on what the buffer ended up
+holding, and the loader goes by that same buffer. Until
+2026-12-23 the whole file was read, and one over 16 MiB refused.
 
 Handles are installed (from the parent's table with `handle_get`, same
 rights) before the main thread is enqueued, so the child never runs with

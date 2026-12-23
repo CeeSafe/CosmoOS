@@ -4526,3 +4526,16 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Large programs, and limits by the memory there is** (2026-12-23,
+  `program-size`):
+  - Exec and spawn read a program's headers and notes, and no longer the
+    whole file (`kernel/process/execread.cee`): no more 16 MiB at most.
+  - The first process's limits follow the memory
+    (`kernel/process/limits.cee`): no bound on addresses, three quarters of
+    the memory, a process for every 256 KiB; 1,024 open files, which a
+    process may raise itself to 65,536 on a machine of 4 GiB.
+  - A handle table of up to 65,536 slots, and a search that starts at the
+    lowest that may be free.
+  - `lxbig` (rc.linux), which passes on Linux too.
+  - Backlog MEM-11 closed.
+  - Report: `docs/audit/2026-12-23-program-size-report.md`.

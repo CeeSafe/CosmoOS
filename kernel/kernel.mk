@@ -152,6 +152,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/nice.c \
 	kernel/scheduler/fair.c \
 	kernel/process/spawn.c \
+	kernel/process/limits.c \
+	kernel/process/execread.c \
 	kernel/process/signal.c \
 	kernel/process/native_signal.c \
 	kernel/process/proctest.c \

@@ -603,7 +603,7 @@ static void proc_selftest(void)
     CHECK(close(p[1]) == 0);
     CHECK(write(d, "z", 1) == 1);                       /* the copy keeps the end alive */
     CHECK(dup2(d, 40) == 40 && write(40, "y", 1) == 1);
-    CHECK(dup2(d, 1024) < 0 && errno == EINVAL);        /* HANDLE_TABLE_MAX */
+    CHECK(dup2(d, 65536) < 0 && errno == EINVAL);       /* HANDLE_TABLE_MAX */
     CHECK(close(d) == 0 && close(40) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 2 && memcmp(buf, "zy", 2) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 0);           /* EOF: every write end is gone */
@@ -1608,15 +1608,15 @@ static int probe(const char *kind)
     }
     if (strcmp(kind, "rlimit-root") == 0) {
         uint64_t v;
-        if (cosmo_getrlimit(COSMO_RLIMIT_AS, &v) != 0 || v != (2ull << 30))
+        if (cosmo_getrlimit(COSMO_RLIMIT_AS, &v) != 0 || v != COSMO_RLIM_INFINITY)
             return 10;
         if (cosmo_getrlimit(COSMO_RLIMIT_NOFILE, &v) != 0 || v != 1024)
             return 11;
-        if (cosmo_getrlimit(COSMO_RLIMIT_NPROC, &v) != 0 || v != 128)
+        if (cosmo_getrlimit(COSMO_RLIMIT_NPROC, &v) != 0 || v < 128)
             return 12;
         if (cosmo_getrlimit(99, &v) != -COSMO_EINVAL || cosmo_setrlimit(99, 1) != -COSMO_EINVAL)
             return 13;
-        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 1025) != -COSMO_EINVAL)
+        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 65537) != -COSMO_EINVAL)
             return 14;
         /* Address space: 16 MiB caps the mappings (the stack alone is 8). */
         if (cosmo_setrlimit(COSMO_RLIMIT_AS, 16ull << 20) != 0)
@@ -1626,7 +1626,7 @@ static int probe(const char *kind)
         long m = cosmo_mmap(NULL, 1ull << 20, COSMO_PROT_READ | COSMO_PROT_WRITE, COSMO_MAP_ANONYMOUS);
         if (m <= 0)
             return 17;
-        if (cosmo_setrlimit(COSMO_RLIMIT_AS, 2ull << 30) != 0)   /* root raises it back */
+        if (cosmo_setrlimit(COSMO_RLIMIT_AS, COSMO_RLIM_INFINITY) != 0)   /* root raises it back */
             return 18;
         /* Handles: 0, 1, 2 are open; a limit of 4 leaves room for one. */
         if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 4) != 0)

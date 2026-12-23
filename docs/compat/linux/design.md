@@ -199,7 +199,9 @@ links").
 `getrlimit`, `setrlimit` and `prlimit64` (self only; another pid is
 `-EPERM`) map `RLIMIT_AS`, `RLIMIT_RSS` (→ `COSMO_RLIMIT_MEM`),
 `RLIMIT_NOFILE`, `RLIMIT_NPROC` and `RLIMIT_NICE` (roadmap 1.2 A5) onto the native limits
-(`docs/kernel/security/design.md` §2). The kernel keeps one value per
+(`docs/kernel/security/design.md` §2). `RLIMIT_NOFILE` has its two values: a
+process starts at 1,024 and may raise that itself up to the maximum. Of the
+others the kernel keeps one value per
 resource: a read reports `rlim_cur == rlim_max`; a write stores
 `rlim_max` (`cur > max` is `-EINVAL`; raising needs privilege, `-EPERM`).
 Every other Linux resource reads as infinity and accepts any value

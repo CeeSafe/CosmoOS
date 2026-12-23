@@ -417,7 +417,7 @@ int process_create_from_elf(const void *image, size_t size, const char *name, co
  * the process starts at the interpreter's entry when there is one. An
  * executable with PT_INTERP and no interpreter image is -ENOEXEC. */
 struct process_image {
-    const void *data;
+    const void *data;   /* the file whole, or with `vn` its headers and notes alone, at their places */
     size_t size;
     const char *path;
     /* The file's traversed name (vfs_lookup_named, P32), kmalloc'd by
@@ -461,6 +461,7 @@ bool process_filter_blocks_personality(struct process *p, bool child_is_native);
  * -EPERM for raising without privilege. */
 int process_getrlimit(unsigned resource, uint64_t *value);
 int process_setrlimit(unsigned resource, uint64_t value);
+int process_set_nofile(uint64_t limit, uint64_t most);
 /* Processes whose real uid is `ruid` (the NPROC count). */
 unsigned process_count_uid(uint32_t ruid);
 /* One sys_log line: always for a PRIV_SYS_ADMIN caller, else within the rate limit. */

@@ -356,6 +356,8 @@ PORTS = [
     ("kernel-services/filesystem/cosmofs/cfsparse.cee", "kernel-services/filesystem/cosmofs/cfsparse.c",
      "cosmofs's decoders of on-disk metadata (cosmofs_internal.h)", None, False),
     ("kernel/process/elfparse.cee", "kernel/process/elfparse.c", "The user executable validator (elf.h)", None, False),
+    ("kernel/process/execread.cee", "kernel/process/execread.c", "Reading a program from its file (elf.h)", None, True),
+    ("kernel/process/limits.cee", "kernel/process/limits.c", "Resource limits (rlimit.h, process.h)", None, True),
     ("kernel/syscall/personality.cee", "kernel/syscall/personality.c",
      "Which personality runs a program (process.h)", None, True),
     ("kernel/syscall/uaccess.cee", "kernel/syscall/uaccess.c", "Kernel access to user memory (uaccess.h)", None,
