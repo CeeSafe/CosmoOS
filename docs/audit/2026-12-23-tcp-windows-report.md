@@ -62,4 +62,14 @@ option, so in a boot only loopback uses them.
 
 ## Validation
 
-@@VALIDATION@@
+On this code (only documents changed after):
+
+| Check | Result |
+|---|---|
+| `make host-test`, with the sanitizers | pass |
+| `make test QEMU_SMP=4`, x86-64 | pass, 208.1 s |
+| Both architectures built | pass |
+| `tools/tcp-linux-peer.py`, against Linux's TCP | the table above |
+
+The AArch64 boot was last run on an earlier version of this branch, with the
+units above it, and passed. The checks of the pull request run it again.
