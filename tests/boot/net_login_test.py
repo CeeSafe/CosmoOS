@@ -986,14 +986,14 @@ def job_ran(b, results):
 def after_accounts(b):
     """l: on the next boot the log, the service and the account are there,
     and deluser takes the account away."""
-    out = b.run("grep -c 'alice: from my account' /var/log/messages; grep -c 'syslogd: started' /var/log/messages; "
-                "svc status crond")
-    need(out, r"^1\n[2-9]$", "the log kept from the boot before, and this boot's")
+    out = b.run("echo kept $(grep -c 'alice: from my account' /var/log/messages) "
+                "of $(grep -c 'syslogd: started' /var/log/messages); svc status crond")
+    need(out, r"^kept 1 of [2-9]$", "the log kept from the boot before, and this boot's")
     need(out, r"^crond\s+running \(supervisor \d+\)$", "crond started at boot")
     out = b.status("svc stop crond; crontab -u alice -r; deluser --remove-home alice", "du")
     need(out, r"^du=0$", "deluser")
-    out = b.run("grep -c alice /etc/passwd /etc/shadow /etc/group; ls /home; echo '~'")
-    need(out, r"^/etc/passwd:0\n/etc/shadow:0\n/etc/group:0\n~$", "nothing left of alice")
+    out = b.run("echo left $(cat /etc/passwd /etc/shadow /etc/group | grep -c alice) $(ls /home | wc -l)")
+    need(out, r"^left 0 0$", "nothing left of alice")
 
 
 def stage_reboot_ssh(args, results, inst, port):

@@ -484,33 +484,6 @@ bool signal_raise_stop_self(int sig, const struct signal_info *info)
     return !ignored;
 }
 
-int signal_send(struct process *p, int sig, const struct signal_info *info)
-{
-    if (sig < 1 || sig > SIG_MAX)
-        return -EINVAL;
-    bool woke_stopped = false;
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    signal_route_locked(p, NULL, sig, info, &woke_stopped);
-    spin_unlock_irqrestore(&p->lock, s);
-    signal_after_route(p, woke_stopped);
-    return 0;
-}
-
-int signal_send_thread(struct thread *t, int sig, const struct signal_info *info)
-{
-    if (sig < 1 || sig > SIG_MAX)
-        return -EINVAL;
-    struct process *p = t->proc;
-    if (p == NULL)
-        return -ESRCH;
-    bool woke_stopped = false;
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    signal_route_locked(p, t, sig, info, &woke_stopped);
-    spin_unlock_irqrestore(&p->lock, s);
-    signal_after_route(p, woke_stopped);
-    return 0;
-}
-
 /* --- delivery ------------------------------------------------------------------- */
 
 bool signal_pending(void)

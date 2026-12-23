@@ -50,4 +50,16 @@ Each is one `cp` and one `svc start`, on the guide's new page.
 
 ## Tests
 
-@@VALIDATION@@
+Under TCG:
+
+| What | x86-64 | AArch64 |
+|---|---|---|
+| `make test-smp4` | PASS, 267.0 s | PASS, 278.1 s |
+| `test-net-login`, on an installed release image | PASS, 169.4 s | not run |
+
+`test-net-login`'s step that asks a public server for the time was not run:
+the machine it ran on has no way to one. The step beside it, against a server
+of the test's own a day ahead, passes.
+
+`make host-test` and `check-docs` pass, and `cee-share`'s gate against
+`f3364261`, `origin/main` and `program-size`. Real hardware has not run it.

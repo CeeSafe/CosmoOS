@@ -152,6 +152,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/process.c \
 	kernel/process/itimer.c \
 	kernel/process/ptimer.c \
+	kernel/process/sigsend.c \
 	kernel/process/cpu_account.c \
 	kernel/process/cputime.c \
 	kernel/process/nice.c \

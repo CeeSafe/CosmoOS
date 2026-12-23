@@ -39,7 +39,19 @@ down 65,536 chunks for the two that were touched: on AArch64 under QEMU, with
 four CPUs, that took minutes, and `test-smp4` ran out of its time.
 `vm-teardown-absent` counts the shootdowns.
 
-@@PROGRAMS@@
+Real programs, on a release image installed to a disk (x86-64, 3 GiB, four CPUs,
+under TCG), the files as Ubuntu 24.04 or their makers ship them:
+
+| Program | Its file | What it did |
+|---|---|---|
+| GitHub's `gh` 2.89, Go | 40 MB | says its version |
+| clang 19.1.1 and `ld.lld` | libraries of 129 and 70 MB | compile and link a program |
+| `ceesafec` 0.95 | 17 MB | checks a source file |
+| Node 22.24 | 125 MB | starts and runs JavaScript, then aborts where V8 first compiles some: it asks for memory that is writable and executable at once, which this kernel refuses everybody (W^X) |
+
+The program that clang and lld made did not start: lld links one that is not
+position-independent at 2 MiB, below the 4 MiB where a program's addresses began.
+Both are units of their own, later.
 
 ## Not done
 
@@ -50,4 +62,12 @@ four CPUs, that took minutes, and `test-smp4` ran out of its time.
 
 ## Validation
 
-@@VALIDATION@@
+Under TCG:
+
+| What | x86-64 | AArch64 |
+|---|---|---|
+| `make test-smp4` | PASS, 235.1 s | PASS, 296.5 s |
+| the programs above | as said | not run |
+
+`make host-test` and `check-docs` pass, and `cee-share`'s gate against
+`f3364261`, `origin/main` and `linux-devices`. Real hardware has not run it.
