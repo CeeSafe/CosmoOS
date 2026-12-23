@@ -265,6 +265,27 @@ image): launch to `cosmoboot-uefi` took 6.06 to 6.29 s in four boots with
 the NIC and four without, so the NIC's option ROM costs no measurable
 time there and does not explain a stall past 30 s. Still unassigned.
 
+**Twelfth sighting, 2026-12-23, both attempts:** CI on main's merge of
+#614 (`f3364261`; run 51272341765, job 158380206055), `fsck test
+(x86_64)`, the release `test-fsck`'s `class-root-type` boot:
+`class-root-type: firmware stall, retried (no loader banner within
+30s)`, then `test-fsck: FAIL: class-root-type: the firmware did not hand
+over within 30s, twice (no loader banner)`. Both attempts' serial logs
+are kept (artifact `test-fsck-x86_64`, `boot-class-root-type-stall.log`
+and `boot-class-root-type.log`): 87 bytes each and the same bytes,
+screen-clear sequences only, no `BdsDxe:` line and no banner, as in the
+ninth sighting; the virtio console's file holds the same sequences (145
+bytes). QEMU's trace of each attempt holds 25 `virtio_rng_request` lines
+and 23 `virtio_rng_pushed` and nothing else. The install boot and the 21
+class boots before it in the same job passed. #614 changes what the
+kernel's CPUID answers tell a guest of `/dev/vmm`, which runs long after
+the loader's banner; its head `d466acf4` has the same tree as the merge
+commit and passed this job (run 51264163119), and the job's rerun on
+`f3364261` passed (job 158428780291). The first sighting of both
+attempts on a CI x86-64 runner (the seventh and eleventh were the macOS
+AArch64 guide jobs, the eighth to tenth local), and the first in
+`test-fsck`. Still unassigned.
+
  The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
 `run_boot_test.py` (which had its own copy) and `install_test.Boot`
