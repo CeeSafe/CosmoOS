@@ -1,7 +1,7 @@
 # Main's failing checks, 2026-12-23
 
 The owner asked for main's failing CI checks to be fixed. Backlog PKG-12,
-BOOT-13, TEST-36 and BUILD-14.
+BOOT-13, TEST-36, BUILD-14 and NET-31.
 
 ## Finding
 
@@ -44,6 +44,14 @@ rule that writes the archive's list expands `$(wildcard $(PKG_REPO)/*)`
 before the repository is built, and make keeps the empty listing. It
 stopped these tests in a new tree, so it is fixed here.
 
+**NET-31**: `net-accept-order`, a self-test, failed now and then on two or
+more CPUs and turned a boot job red. Its step for a full accept queue looked
+at the first client too early in one place and too late in another. The
+client is writable before the worker its flow hashes to has taken its last
+ACK, and the step asked once whether that ACK was held. At the end it closed
+the accepted socket and then looked for a reset at the client, which the FIN
+of that close can look like. TCP itself was right in both.
+
 ## What changed
 
 | Change | Where |
@@ -56,6 +64,8 @@ stopped these tests in a new tree, so it is fixed here.
 | The three analyzer reports, each with its reason | `tools/analysis/x86_64.json`, `aarch64.json` |
 | `cosmo-install --list`'s `type=esp`; sshd's listen queue of 128 (`2ee87b53`) | `docs/guide/installing.md`, `networking.md` |
 | The packages for the archive listed with `$(shell ls)` | `pkg/pkg.mk` |
+| The first client's check waits for the held ACK, and its accepted socket is closed after the client has been looked at | `kernel-services/network/nettest_accept.cee` |
+| A probe for the two | `tools/accept-hold-probe.py` |
 | The probe, `--case upgrade` and `--case mirror` | `tools/upgrade-mirror-probe.py` |
 
 The analyzer reports, read against the source:

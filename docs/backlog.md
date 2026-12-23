@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 7 | 0 | 11 | 6 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 1 | 7 | 9 |
-| Network | 4 | 3 | 8 | 7 | 22 |
+| Network | 3 | 3 | 8 | 7 | 21 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 6 | 2 | 9 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **47** | **23** | **50** | **108** | **228** |
+| **all** | **46** | **23** | **50** | **108** | **227** |
 
 ## Block devices
 
@@ -282,7 +282,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-28** correctness, M. `net-nonblock` failed "each queued client is reset when its listener closes" in some x86-64 debug builds (4 of 4 with `i8042-retry`, #594), and passed in others: a handshake's last ACK that reached a closing listener between `tcp_close`'s passes over its queue was dropped as if the queue were full, and its client stayed established.~~ Fixed 2026-12-19: the closing listener resets it (docs/audit/2026-12-19-net28-close-race-report.md).
 - ~~**NET-29** correctness, S. A listener whose accept queue is full drops the ACK that completes a handshake (`listenInput`: "the client retransmits"), but a client with nothing to send never sends it again, and the SYN cache does not resend its SYN-ACK: the client stays established with no server side until it sends. Linux keeps the request and resends the SYN-ACK. Found with NET-28.~~ Fixed 2026-12-19: a SYN that finds the queue full goes unanswered, and a completing ACK that does is reset (docs/audit/2026-12-19-net29-full-queue-report.md).
 - ~~**NET-30** correctness, S. NET-29 resets a completing ACK that finds the accept queue full, and per-CPU workers can handle one client's last ACK after the next client's SYN: the SYN finds room and is answered, and its ACK is reset. A sequential client saw ECONNRESET (`net-accept-race` under Hyper-V, one run in three; on main, a hang).~~ Fixed 2026-12-19: a handshake the SYN cache answered is admitted past the backlog (docs/audit/2026-12-19-net26-accept-race-report.md).
-- **NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).
+- ~~**NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).~~ (done 2026-12-23: the check waits for the held ACK, and the accepted end stays open until the client has been looked at; `tools/accept-hold-probe.py`, [report](audit/2026-12-23-main-checks-report.md))
 
 ## Observability
 

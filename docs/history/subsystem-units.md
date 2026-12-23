@@ -4456,7 +4456,9 @@ See the [history index](README.md).
     and a listen queue of 128.
   - BUILD-14, met on the way: a first image from a fresh `out/` lacked
     `/boot/repo` with GNU make 4.3.
+  - NET-31: two races of the self-test `net-accept-order` with itself.
   - `tools/upgrade-mirror-probe.py`, one case for each of PKG-12 and
-    BOOT-13.
-  - Backlog PKG-12, BOOT-13, TEST-36 and BUILD-14 opened and closed.
+    BOOT-13; `tools/accept-hold-probe.py` for NET-31.
+  - Backlog PKG-12, BOOT-13, TEST-36 and BUILD-14 opened and closed,
+    NET-31 closed.
   - Report: `docs/audit/2026-12-23-main-checks-report.md`.
