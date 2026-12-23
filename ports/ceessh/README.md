@@ -6,12 +6,12 @@ system's ssh server stays dropbear (`ports/dropbear/`), and OpenSSH's `sshd` sta
 
 | Source | Version | SHA-256 |
 |---|---|---|
-| ceessh, as generated C (`ceessh-0.1.0.tar.gz`, its `tools/dist.sh`) | 0.1.0 | `CEESSH_SHA256` in `ceessh.mk` |
+| ceessh, as generated C (`ceessh-0.1.1.tar.gz`, its `tools/dist.sh`) | 0.1.1 | `CEESSH_SHA256` in `ceessh.mk` |
 
 ## The build (`ceessh.mk`)
 
 The archive holds the C that `ceesafec` generates from ceessh, `ceetls` (its cryptography) and CeeSafe's library. It is
-generated C and not CeeSafe because ceessh needs ceesafec 0.95.118, and the kernel's pinned one is older
+generated C and not CeeSafe because ceessh needs ceesafec 0.95.120, and the kernel's pinned one is older
 (`scripts/cee-gen.py`). The same sources and `ceesafec` give the same archive.
 It is fetched from `dist/` in ceessh's
 repository, by commit, then from this repository's

@@ -378,7 +378,7 @@ def stage_ceessh(work, b, results, port):
     """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.0 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.1 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 

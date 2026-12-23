@@ -4478,6 +4478,12 @@ See the [history index](README.md).
     Ubuntu's packages. `lxlock` (rc.linux), which passes on Linux too.
   - Backlog USR-10 closed; LX-32, LX-33 and LX-34 opened.
   - Report: `docs/audit/2026-12-23-linux-locks-report.md`.
+- **ceessh 0.1.1** (2026-12-23, `ceessh-0.1.1`):
+  - `ports/ceessh/`: the package goes from 0.1.0 to 0.1.1. A file that was
+    open when `ceesshd` 0.1.0 was started stayed open in the programs of
+    everyone who logged in.
+  - `make test-ports`, step t, expects the new version.
+  - Report: `docs/audit/2026-12-23-ceessh-0.1.1-report.md`.
 - **A self-test's count of threads** (2026-12-23, `thread-baseline`):
   - TEST-18: `sched-restore-loop` five times, and `mutex` once, waited for the
     machine's thread count to come back to one that included a thread the test
