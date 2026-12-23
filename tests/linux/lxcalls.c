@@ -7,7 +7,7 @@
  *   copy    sendfile, copy_file_range, preadv, pwritev and their second forms
  *   size    fallocate, truncate, the advisory calls, syncfs
  *   names   faccessat, faccessat2, renameat2, close_range
- *   list    getdents64 of many short names, in buffers of several sizes
+ *   list    getdents64 of many short names and of /proc, in buffers of several sizes
  *   wait    wait4 for a process group, waitid, rt_sigtimedwait
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
@@ -477,11 +477,51 @@ static int number(const char *s)
 }
 
 /* Every name of a directory once, whatever the reader's buffer holds: a C library's 2048 bytes, two records, one. */
+enum { MANY = 300 };
+static const int g_sizes[] = { 32768, 2048, 500, 64, 24 };
+static char g_records[32768];
+
+/* What `size` bytes at a time say of the directory `path`, whose names are numbers: how often each is told. -1 when
+ * the reading ends in an error. */
+static int told(const char *path, int size, unsigned char *seen)
+{
+    int others = 0;
+    long n, d = sc4(LX_openat, -100, path, 0, 0);
+    for (int i = 0; i < MANY; i++)
+        seen[i] = 0;
+    while ((n = sc3(LX_getdents64, d, g_records, size)) > 0)
+        for (long at = 0; at < n; at += *(unsigned short *)(void *)(g_records + at + 16)) {
+            const char *name = g_records + at + 19;
+            if (name[0] == '.')
+                others++;
+            else if (number(name) < MANY)
+                seen[number(name)]++;
+        }
+    sc1(LX_close, d);
+    return n != 0 ? -1 : others;
+}
+
+/* /proc makes its entries as they are read, and says itself where a full buffer stopped it. */
+static void list_open_files(void)
+{
+    enum { OPEN = 60 };
+    static unsigned char seen[MANY];
+    long fds[OPEN];
+    for (int i = 0; i < OPEN; i++)
+        CHECK((fds[i] = sc4(LX_openat, -100, "/", 0, 0)) >= 0 && fds[i] < MANY);
+    for (unsigned k = 0; k < sizeof(g_sizes) / sizeof(g_sizes[0]); k++) {
+        int others = told("/proc/self/fd", g_sizes[k], seen), once = 0;
+        for (int i = 0; i < OPEN; i++)
+            once += seen[fds[i]] == 1;
+        CHECK(others == 2 && once == OPEN);
+    }
+    for (int i = 0; i < OPEN; i++)
+        sc1(LX_close, fds[i]);
+}
+
 static void list(void)
 {
-    enum { MANY = 300 };
-    static const int sizes[] = { 32768, 2048, 500, 64, 24 };
-    static char path[] = "/tmp/lxcalls.dir/000", buf[32768];
+    static char path[] = "/tmp/lxcalls.dir/000";
     char *digits = path + sizeof("/tmp/lxcalls.dir/") - 1;
     CHECK(sc3(LX_mkdirat, -100, "/tmp/lxcalls.dir", 0700) == 0);
     for (int i = 0; i < MANY; i++) {   /* 0 to 299: one, two and three letters */
@@ -490,34 +530,23 @@ static void list(void)
         CHECK(fd >= 0);
         sc1(LX_close, fd);
     }
-    for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+    for (unsigned k = 0; k < sizeof(g_sizes) / sizeof(g_sizes[0]); k++) {
         static unsigned char seen[MANY];
-        int others = 0, wrong = 0;
-        long n, d = sc4(LX_openat, -100, "/tmp/lxcalls.dir", 0, 0);
-        for (int i = 0; i < MANY; i++)
-            seen[i] = 0;
-        while ((n = sc3(LX_getdents64, d, buf, sizes[k])) > 0)
-            for (long at = 0; at < n; at += *(unsigned short *)(void *)(buf + at + 16)) {
-                const char *name = buf + at + 19;
-                if (name[0] == '.')
-                    others++;
-                else
-                    seen[number(name)]++;
-            }
-        sc1(LX_close, d);
+        int others = told("/tmp/lxcalls.dir", g_sizes[k], seen), wrong = 0;
         for (int i = 0; i < MANY; i++)
             wrong += seen[i] != 1;
-        CHECK(n == 0 && others == 2 && wrong == 0);
+        CHECK(others == 2 && wrong == 0);
     }
     /* One that does not fit is an error, and is still there for a larger buffer. */
     long d = sc4(LX_openat, -100, "/tmp/lxcalls.dir", 0, 0);
-    CHECK(sc3(LX_getdents64, d, buf, 16) == -E_INVAL && sc3(LX_getdents64, d, buf, 24) == 24);
+    CHECK(sc3(LX_getdents64, d, g_records, 16) == -E_INVAL && sc3(LX_getdents64, d, g_records, 24) == 24);
     sc1(LX_close, d);
     for (int i = 0; i < MANY; i++) {
         spell(digits, i);
         CHECK(sc3(LX_unlinkat, -100, path, 0) == 0);
     }
     CHECK(sc3(LX_unlinkat, -100, "/tmp/lxcalls.dir", 0x200) == 0);
+    list_open_files();
 }
 
 static void part(const char *name, void (*fn)(void))

@@ -1246,11 +1246,12 @@ unsafe fn readdirAs(f: *mut file, buf: *mut void, len: usize, header: usize) -> 
         borrow mut c as *mut ReaddirCtx as *mut void,
     );
     mutex_unlock(lockOf(vn));
-    if (rc == 0) {
+    // Above 0 is emit's own answer, which procfs hands on: the buffer is full, and `pos` is at what comes next.
+    if (rc >= 0) {
         setPos(f, pos);
     }
     mutex_unlock(fileLock(f));
-    if (rc != 0) {
+    if (rc < 0) {
         return rc as i64;
     }
     if (c.used == 0 && c.tooSmall) {

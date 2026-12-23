@@ -4545,6 +4545,7 @@ See the [history index](README.md).
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.
+  - A listing of `/proc` that fills its reader's buffer goes on; it came out empty.
   - `lxcalls`, part `list`; `tools/short-names-probe.py`.
-  - Backlog LX-43, filed and closed.
+  - Backlog LX-43 and LX-44, filed and closed.
   - Report: `docs/audit/2026-12-23-short-names-report.md`.
