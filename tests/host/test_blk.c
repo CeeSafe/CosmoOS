@@ -13,6 +13,10 @@
  * test's: the timeout thread runs one scan at a time, its sleep returning to the test.
  */
 
+#define sched_yield libc_sched_yield   /* the kernel's returns nothing */
+#include <pthread.h>
+#undef sched_yield
+
 #include "harness.h"
 
 #include <kernel/blk.h>
@@ -254,9 +258,14 @@ static void scan(void)
 
 /* sched_yield: time passes, and another CPU's submitter leaves the device the test named. */
 static struct blkdev *g_yield_bd;
+static void (*g_yield_hook)(void);
 
 void sched_yield(void)
 {
+    if (g_yield_hook != NULL) {
+        g_yield_hook();
+        return;
+    }
     note(11, 0);
     g_now += 1000000;
     if (g_yield_bd != NULL && g_yield_bd->submitting > 0)
@@ -891,15 +900,236 @@ static void test_digest(void)
     EXPECT(g_live == 0);
     harness_klog_hook = NULL;
     harness_klog_min = KLOG_WARN;
+    g_fi_pct[0] = g_fi_pct[1] = 0;
+    blk_test_set_issue_skew_ns(0);
     printf("  blk digest 0x%016llx over %u rounds, %u devices released\n", (unsigned long long)g_digest, ROUNDS,
            g_released);
     EXPECT(g_digest == BLK_DIGEST);
+}
+
+/*
+ * ---- a completion that resubmits while a thread removes or resets the device ----
+ *
+ * The other CPU is a pthread, and the two run one at a time: the remover starts where the test puts it, inside the
+ * driver's submit called by a completion's drain, and gives the turn back when it has to wait (sched_yield) or is done.
+ */
+static pthread_mutex_t g_turn_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_turn_cond = PTHREAD_COND_INITIALIZER;
+static bool g_turn_remover, g_remover_done;
+static pthread_t g_remover;
+
+static void turn_to(bool remover)
+{
+    pthread_mutex_lock(&g_turn_lock);
+    g_turn_remover = remover;
+    pthread_cond_broadcast(&g_turn_cond);
+    while (g_turn_remover == remover && !(remover && g_remover_done))
+        pthread_cond_wait(&g_turn_cond, &g_turn_lock);
+    pthread_mutex_unlock(&g_turn_lock);
+}
+
+static void remover_waits(void) { turn_to(false); }
+
+struct rdev {
+    struct blkdev bd;
+    struct bio *held[4];
+    unsigned nheld, limit;
+    bool inside;                 /* a submitter is in the driver */
+    bool queue_gone;             /* the driver freed its queue: a submit now is the kernel's page fault */
+    unsigned after_gone;         /* submits that came then */
+    void *(*race)(void *);       /* started from the next submit, which is then refused */
+};
+
+struct rbio {
+    struct bio bio;
+    int status;
+    unsigned done;
+};
+
+static void rbio_done(struct bio *b)
+{
+    struct rbio *r = (struct rbio *)b;
+    r->status = b->status;
+    r->done++;
+}
+
+static int rdev_submit(struct blkdev *bd, struct bio *b)
+{
+    struct rdev *d = (struct rdev *)bd;
+    if (d->queue_gone) {
+        d->after_gone++;
+        return -EIO;
+    }
+    if (d->race != NULL) {
+        void *(*race)(void *) = d->race;
+        d->race = NULL;
+        d->inside = true;
+        g_yield_hook = remover_waits;
+        g_remover_done = false;
+        g_turn_remover = true;
+        pthread_create(&g_remover, NULL, race, d);
+        turn_to(true);           /* until it waits for this submitter, or got past it */
+        d->inside = false;
+        return -EAGAIN;          /* the ring is full again: another CPU's submitter had the slot */
+    }
+    if (d->nheld >= d->limit)
+        return -EAGAIN;
+    d->held[d->nheld++] = b;
+    return 0;
+}
+
+static void rdev_release(struct blkdev *bd) { (void)bd; }
+static const struct blkdev_ops ops_race = { .submit = rdev_submit, .release = rdev_release };
+
+static void rdev_complete(struct rdev *d, unsigned i, int status)
+{
+    struct bio *b = d->held[i];
+    memmove(&d->held[i], &d->held[i + 1], (d->nheld - i - 1) * sizeof(d->held[0]));
+    d->nheld--;
+    bio_complete(b, status);
+}
+
+static void remover_end(void)
+{
+    pthread_mutex_lock(&g_turn_lock);
+    g_turn_remover = false;
+    g_remover_done = true;
+    pthread_cond_broadcast(&g_turn_cond);
+    pthread_mutex_unlock(&g_turn_lock);
+}
+
+/* A driver's remove: the unregister, the queue freed, then what was left in the slots (virtio_blk.c, vblk_remove). */
+static void *remover(void *arg)
+{
+    struct rdev *d = arg;
+    blk_unregister(&d->bd);
+    EXPECT(!d->inside);          /* the driver may free its queue now */
+    d->queue_gone = true;
+    while (d->nheld > 0)
+        rdev_complete(d, 0, -EIO);
+    remover_end();
+    return NULL;
+}
+
+static unsigned g_reinits;
+
+static int race_reinit(struct blkdev *bd)
+{
+    struct rdev *d = (struct rdev *)bd;
+    EXPECT(!d->inside);
+    g_reinits++;
+    while (d->nheld > 0)
+        rdev_complete(d, 0, -EIO);
+    return 0;
+}
+
+static void *resetter(void *arg)
+{
+    struct rdev *d = arg;
+    EXPECT(blk_reset(&d->bd, race_reinit) == 0);
+    remover_end();
+    return NULL;
+}
+
+static void remover_join(void)
+{
+    while (!g_remover_done)
+        turn_to(true);
+    pthread_join(g_remover, NULL);
+    g_yield_hook = NULL;
+}
+
+static void rdev_open(struct rdev *d, unsigned limit)
+{
+    memset(d, 0, sizeof(*d));
+    d->bd.ops = &ops_race;
+    d->bd.sector_size = 512;
+    d->bd.capacity = 64;
+    d->bd.max_sectors = 8;
+    d->limit = limit;
+    EXPECT(blk_register_named(&d->bd, "race0") == 0);
+}
+
+static uint8_t g_race_buf[4096] __attribute__((aligned(4096)));
+
+static void rbio_submit(struct rdev *d, struct rbio *r, unsigned flags)
+{
+    memset(r, 0, sizeof(*r));
+    r->bio = (struct bio){ .dev = &d->bd, .dir = flags != 0 ? BIO_WRITE : BIO_READ, .nsectors = 1, .flags = flags,
+                           .buf = g_race_buf, .done = rbio_done };
+    EXPECT(blk_submit(&r->bio) == 0);
+}
+
+/* The bio a completion took off the queue is refused while the device is removed: it goes back on the queue before
+ * the unregister empties it, and not after, when only the driver's last completions would find it. */
+static void test_drain_unregister(void)
+{
+    static struct rdev d;
+    struct rbio r[3];
+    harness_klog_min = KLOG_ERROR + 1;
+    rdev_open(&d, 2);
+    for (unsigned i = 0; i < 3; i++)
+        rbio_submit(&d, &r[i], 0);
+    d.race = remover;
+    rdev_complete(&d, 0, 0);     /* its slot is free: the third goes in, and meets the removal there */
+    remover_join();
+    EXPECT(d.after_gone == 0);
+    EXPECT(r[0].done == 1 && r[0].status == 0);
+    EXPECT(r[1].done == 1 && r[1].status == -EIO);
+    EXPECT(r[2].done == 1 && r[2].status == -ENODEV);
+    blkdev_put(&d.bd);
+    harness_klog_min = KLOG_WARN;
+}
+
+/* The same against a reset: the queue is not rebuilt under the submitter, and the bio goes in when it is. */
+static void test_drain_reset(void)
+{
+    static struct rdev d;
+    struct rbio r[3];
+    harness_klog_min = KLOG_ERROR + 1;
+    rdev_open(&d, 2);
+    for (unsigned i = 0; i < 3; i++)
+        rbio_submit(&d, &r[i], 0);
+    g_reinits = 0;
+    d.race = resetter;
+    rdev_complete(&d, 0, 0);
+    remover_join();
+    EXPECT(g_reinits == 1 && r[1].done == 1 && r[1].status == -EIO);
+    EXPECT(r[2].done == 0 && d.nheld == 1);
+    rdev_complete(&d, 0, 0);
+    EXPECT(r[2].done == 1 && r[2].status == 0);
+    blk_unregister(&d.bd);
+    blkdev_put(&d.bd);
+    harness_klog_min = KLOG_WARN;
+}
+
+/* A flagged write's flush is still at the device when it is removed: its write is refused, not sent after it. */
+static void test_sequence_unregister(void)
+{
+    static struct rdev d;
+    struct rbio before, after;
+    harness_klog_min = KLOG_ERROR + 1;
+    rdev_open(&d, 2);
+    rbio_submit(&d, &before, BIO_PREFLUSH);
+    rbio_submit(&d, &after, BIO_FUA);
+    blk_unregister(&d.bd);
+    d.queue_gone = true;
+    while (d.nheld > 0)
+        rdev_complete(&d, 0, 0);   /* done at the device before it went */
+    EXPECT(d.after_gone == 0);
+    EXPECT(before.done == 1 && before.status == -ENODEV);
+    EXPECT(after.done == 1 && after.status == -ENODEV);
+    blkdev_put(&d.bd);
+    harness_klog_min = KLOG_WARN;
 }
 
 int main(void)
 {
     static const struct host_test tests[] = {
         { "blk_digest", test_digest },
+        { "blk_drain_unregister", test_drain_unregister },
+        { "blk_drain_reset", test_drain_reset },
+        { "blk_sequence_unregister", test_sequence_unregister },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

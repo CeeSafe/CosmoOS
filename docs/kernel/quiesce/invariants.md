@@ -99,10 +99,13 @@ freed storage that `blk_find` holders could still name). Check:
 `blk-lifetime`, `net-netif-lifetime` refcount assertions (2 after
 register, 3 after find, 2 after unregister, release after both puts).
 
-**Q11. After `blk_unregister` no bio reaches the driver, and no
-`blk_submit` is inside the driver.** `gone` and `submitting` are
-`seq_cst` on both sides (Dekker); `blk_submit` returns `-ENODEV`. Check:
-`blk-lifetime`; `blk-submit-unregister` and `blk-unregister-drain` race
+**Q11. After `blk_unregister` no bio reaches the driver, and nothing is
+inside the driver's submit.** `gone` and `submitting` are `seq_cst` on
+both sides (Dekker); `blk_submit` returns `-ENODEV`. A completion that
+resubmits a waiting bio, and a flagged write's next step, count as
+submitters (BLK-13). Check: `test_blk`'s `blk_drain_unregister`,
+`blk_drain_reset` and `blk_sequence_unregister`, which put the removal
+inside a completion's submit; `blk-lifetime`; `blk-submit-unregister` and `blk-unregister-drain` race
 the window itself from a second CPU on a synthetic device; and
 `virtio-remove-inflight` runs the whole removal of a **real** virtio-blk
 with its slot table full — every accepted bio completed exactly once,

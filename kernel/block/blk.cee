@@ -797,6 +797,24 @@ unsafe fn unregister(bd: *mut blkdev) {
     kobject_put(objOf(bd)); // the registry's reference
 }
 
+/// Every way into the driver is inside `enter` and `leave`, a completion's as much as a caller's: until `submitting`
+/// falls, an unregister or a reset waits, and the driver keeps its queue. False, and nothing entered, once the device
+/// is unregistered.
+/// Safety: the caller holds a reference to `bd`, or a bio of it.
+unsafe fn enter(bd: *mut blkdev) -> bool {
+    submitting(bd).fetchAddWith(1, Ordering.SequentiallyConsistent);
+    if (gone(bd).loadWith(LoadOrdering.SequentiallyConsistent) == 0) {
+        return true;
+    }
+    leave(bd);
+    return false;
+}
+
+/// Safety: as enter, which answered true.
+unsafe fn leave(bd: *mut blkdev) {
+    submitting(bd).fetchSubWith(1, Ordering.SequentiallyConsistent);
+}
+
 /// blk.h's blk_submit: check the bio and hand it to the driver. Flagged writes become their flush sequence.
 /// Safety: `b` is a bio the caller owns until its done runs.
 @export("blk_submit")
@@ -805,9 +823,7 @@ unsafe fn submit(b: *mut bio) -> i32 {
     if (bd.isNull() || Ptr.toBorrow(b as *bio).done.isNull()) {
         return -EINVAL;
     }
-    submitting(bd).fetchAddWith(1, Ordering.SequentiallyConsistent);
-    if (gone(bd).loadWith(LoadOrdering.SequentiallyConsistent) != 0) {
-        submitting(bd).fetchSubWith(1, Ordering.SequentiallyConsistent);
+    if (!enter(bd)) {
         return -ENODEV;
     }
     var parked = false;
@@ -820,7 +836,7 @@ unsafe fn submit(b: *mut bio) -> i32 {
         // Stamped before the decrement: the unregister can return the moment `submitting` falls.
         TEST_LEFT_SEQ.storeWith(tick(), StoreOrdering.Release);
     }
-    submitting(bd).fetchSubWith(1, Ordering.SequentiallyConsistent);
+    leave(bd);
     return rc;
 }
 
@@ -834,39 +850,53 @@ unsafe fn submit(b: *mut bio) -> i32 {
 /// in-flight list is checked: empty means nothing can wake this queue, and the bio is tried again at once; otherwise a
 /// completion is still due and, the bio queued before the check, it is what the completion finds. Found by the USB
 /// storage driver, which refuses every bio while one exchange is in flight.
-/// Safety: `bd` is registered.
+///
+/// A completion may be the one to resubmit, on any CPU, while a thread removes the device or resets it. So each round is
+/// inside `enter` and `leave`: what this took off the queue is in the driver or back on the queue before the remover
+/// goes on, and after that nothing here reaches the driver. What still waits is blk_unregister's to complete.
+/// Safety: the caller holds a reference to `bd`, or a bio of it.
 unsafe fn drainPending(bd: *mut blkdev) {
-    while (true) {
-        // Nothing goes to a device the layer is recovering; the recovery drains the queue itself when it is done.
-        if (recovering(bd).loadWith(LoadOrdering.Acquire) != 0) {
+    while (enter(bd)) {
+        let more = drainOne(bd);
+        leave(bd);
+        if (!more) {
             return;
-        }
-        let s = qlock(bd);
-        let node = List.first(pendingOf(bd) as *list_node);
-        if (node.isNull()) {
-            qunlock(bd, s);
-            return;
-        }
-        List.remove(node);
-        qunlock(bd, s);
-        let b = bioOfLink(node);
-        let rc = toDriver(bd, b);
-        if (rc == -EAGAIN) {
-            let again = qlock(bd);
-            List.pushFront(pendingOf(bd), queueLinkOf(b));
-            let idle = List.isEmpty(inflightOf(bd) as *list_node);
-            qunlock(bd, again);
-            if (idle) {
-                let d = Ptr.toBorrowMut(bd);
-                d.redrained += 1;
-                continue; // nobody left to wake the queue: try again now
-            }
-            return;
-        }
-        if (rc != 0) {
-            bioComplete(b, rc); // the driver never owned it
         }
     }
+}
+
+/// One round of the drain: the first waiting bio to the driver. False when there is nothing more to do now.
+/// Safety: inside `enter` and `leave`.
+unsafe fn drainOne(bd: *mut blkdev) -> bool {
+    // Nothing goes to a device the layer is recovering; the recovery drains the queue itself when it is done.
+    if (recovering(bd).loadWith(LoadOrdering.SequentiallyConsistent) != 0) {
+        return false;
+    }
+    let s = qlock(bd);
+    let node = List.first(pendingOf(bd) as *list_node);
+    if (node.isNull()) {
+        qunlock(bd, s);
+        return false;
+    }
+    List.remove(node);
+    qunlock(bd, s);
+    let b = bioOfLink(node);
+    let rc = toDriver(bd, b);
+    if (rc == -EAGAIN) {
+        let again = qlock(bd);
+        List.pushFront(pendingOf(bd), queueLinkOf(b));
+        let idle = List.isEmpty(inflightOf(bd) as *list_node);
+        qunlock(bd, again);
+        if (idle) {
+            let d = Ptr.toBorrowMut(bd);
+            d.redrained += 1;
+        }
+        return idle; // nobody left to wake the queue: try again now
+    }
+    if (rc != 0) {
+        bioComplete(b, rc); // the driver never owned it
+    }
+    return true;
 }
 
 /// blk.h's blk_reset. BLK_LOCK is held across the whole reset, as the timeout thread holds it across its recovery:
@@ -910,7 +940,7 @@ unsafe fn toDriver(bd: *mut blkdev, b: *mut bio) -> i32 {
 unsafe fn driverSubmit(bd: *mut blkdev, b: *mut bio) -> i32 {
     List.init(inflightLinkOf(b));
     let s = qlock(bd);
-    let isRecovering = recovering(bd).loadWith(LoadOrdering.Acquire) != 0;
+    let isRecovering = recovering(bd).loadWith(LoadOrdering.SequentiallyConsistent) != 0;
     if (isRecovering) {
         let d = Ptr.toBorrowMut(bd);
         d.deferred += 1;
@@ -992,6 +1022,17 @@ unsafe fn seqPostFlushDone(b: *mut bio) {
     seqFinish(o.arg as *mut BioSeq, o.status);
 }
 
+/// A sequence's next bio, from the completion of the one before.
+/// Safety: as driverSubmit.
+unsafe fn submitNext(bd: *mut blkdev, b: *mut bio) -> i32 {
+    if (!enter(bd)) {
+        return -ENODEV;
+    }
+    let rc = driverSubmit(bd, b);
+    leave(bd);
+    return rc;
+}
+
 /// The write is done: with BIO_FUA, the flush after it.
 /// Safety: `b` is a sequence's user bio, completed.
 @callback
@@ -1005,7 +1046,7 @@ unsafe fn seqWriteDone(b: *mut bio) {
     let dev = Ptr.toBorrow(b as *bio).dev;
     memset(flushOf(seq) as *mut void, 0, layoutOf<bio>().size);
     setupFlush(seq, dev, seqPostFlushDone);
-    let rc = driverSubmit(dev, flushOf(seq));
+    let rc = submitNext(dev, flushOf(seq));
     if (rc != 0) {
         seqFinish(seq, rc);
     }
@@ -1024,7 +1065,7 @@ unsafe fn seqPreFlushDone(b: *mut bio) {
     let u = Ptr.toBorrow(seq as *BioSeq).user;
     let user = Ptr.toBorrowMut(u);
     user.status = -EAGAIN;
-    let rc = driverSubmit(Ptr.toBorrow(u as *bio).dev, u);
+    let rc = submitNext(Ptr.toBorrow(u as *bio).dev, u);
     if (rc != 0) {
         seqFinish(seq, rc);
     }
