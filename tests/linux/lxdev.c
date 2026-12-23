@@ -88,8 +88,13 @@ static char text[32768], other[4096];
 
 static void devices(void)
 {
-    static const char *const random[] = { "/dev/random", "/dev/urandom" };
-    for (int d = 0; d < 2; d++) {
+    static const char *const random[] = { "/dev/urandom", "/dev/random" };
+    /* A machine with nothing to seed the generator from (make test-entropy): /dev/random would be waited for for ever. */
+    long seeded = sc3(LX_getrandom, other, 1, 1 /* GRND_NONBLOCK */) == 1;
+    int nb = open_at(random[1], LX_O_RDONLY | LX_O_NONBLOCK);
+    CHECK(nb >= 0 && sc3(LX_read, nb, other, 16) == (seeded ? 16 : -11));
+    sc1(LX_close, nb);
+    for (int d = 0; d < 1 + seeded; d++) {
         int f = open_at(random[d], LX_O_RDWR), kinds = 0;
         uint64_t seen[4] = { 0, 0, 0, 0 };
         CHECK(f >= 0 && sc3(LX_read, f, text, 4096) == 4096);

@@ -6,12 +6,16 @@
 @header("kernel/errno.h", "kernel/log.h", "kernel/random.h", "kernel/string.h", "kernel/vfs.h")
 extern "C" {
     struct vnode;
+    struct file;
     /// vfs.h's character device operations, the members these devices set.
     struct chrdev_ops {
         read: extern "C" fn(*mut vnode, u64, *mut void, usize) -> i64;
         write: extern "C" fn(*mut vnode, u64, *void, usize) -> i64;
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
         fills: bool;
     }
+    const EAGAIN: i32 = 11;
     const ENOSPC: i32 = 28;
     const RANDOM_WAIT_FOREVER: u64 = 0xFFFFFFFFFFFFFFFF;
 
@@ -19,13 +23,23 @@ extern "C" {
     fn strlen(s: *CChar) -> usize;
     fn random_add_entropy(buf: *void, len: usize, bits: u32);
     fn random_get_bytes(buf: *mut void, len: usize);
+    @effects()
+    fn random_ready() -> bool;
     fn random_wait_ready(timeoutNs: u64) -> i32;
+    fn file_nonblocking(f: *file) -> bool;
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
     fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
     fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
     fn vfs_symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32;
 }
 
-static mut RANDOM_OPS: chrdev_ops = chrdev_ops { read: randomRead, write: randomWrite, fills: true };
+static mut RANDOM_OPS: chrdev_ops = chrdev_ops {
+    read: seededRead,
+    write: randomWrite,
+    read_file: randomRead,
+    set_nonblock: setNonblock,
+    fills: true,
+};
 static mut URANDOM_OPS: chrdev_ops = chrdev_ops { read: urandomRead, write: randomWrite, fills: true };
 static mut FULL_OPS: chrdev_ops = chrdev_ops { read: zeros, write: noRoom, fills: true };
 
@@ -51,12 +65,29 @@ unsafe fn urandomRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i
     return truncate<i64>(len);
 }
 
-/// /dev/random's read: the same, once the generator is seeded. A signal ends the wait.
+/// The same, once the generator is seeded. A signal ends the wait.
 /// Safety: as urandomRead, in thread context.
-@export("devnodes_random_read")
-unsafe fn randomRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
+@export("devnodes_seeded_read")
+unsafe fn seededRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
     let rc = random_wait_ready(RANDOM_WAIT_FOREVER);
     return if (rc != 0) rc as i64 else urandomRead(vn, off, buf, len);
+}
+
+/// /dev/random's read: a file opened not to wait gets -EAGAIN until then, as on Linux.
+/// Safety: as seededRead; `f` is the open file.
+@export("devnodes_random_read")
+unsafe fn randomRead(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    if (!random_ready() && file_nonblocking(f as *file)) {
+        return -EAGAIN as i64;
+    }
+    return seededRead(vn, off, buf, len);
+}
+
+/// Safety: `f` is an open file.
+@export("devnodes_set_nonblock")
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 {
+    let _ = vn;
+    return file_set_nonblock(f, on);
 }
 
 /// Both devices' write: mixed in and credited with nothing, whoever wrote it.
