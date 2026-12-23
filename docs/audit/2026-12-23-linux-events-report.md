@@ -35,4 +35,8 @@ attribute change until its last close.
 
 ## Tests
 
-@@VALIDATION@@
+`lxtimer` and `lxwatch` (`tests/linux/`, run by rc.linux) pass on Linux 6.18
+and here. The whole four-CPU boot passes on x86-64 and AArch64 under QEMU's
+emulation, and the host tests pass. The commit that merged
+`server-housekeeping`'s corrected platform test came after them and touches
+no code that a boot runs.
