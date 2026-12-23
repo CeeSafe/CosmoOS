@@ -1,7 +1,7 @@
 # Main's failing checks, 2026-12-23
 
 The owner asked for main's failing CI checks to be fixed. Backlog PKG-12,
-BOOT-13, TEST-36, BUILD-14 and NET-31.
+BOOT-13, TEST-36, BUILD-14, NET-31 and TEST-29.
 
 ## Finding
 
@@ -52,6 +52,13 @@ ACK, and the step asked once whether that ACK was held. At the end it closed
 the accepted socket and then looked for a reset at the client, which the FIN
 of that close can look like. TCP itself was right in both.
 
+**TEST-29**, open since November and not seen on CI's runners: four-CPU
+AArch64 debug boots on the machine these fixes were validated on ran
+`cosmofs-replay` over its 40 s bound, on every try. The mechanism is the
+backlog's: `crc32c` read a byte of the data, then a word of its table, and
+where the two pages share a slot of QEMU's direct-mapped software TLB each
+read evicts the other's entry, twice a byte.
+
 ## What changed
 
 | Change | Where |
@@ -65,7 +72,9 @@ of that close can look like. TCP itself was right in both.
 | `cosmo-install --list`'s `type=esp`; sshd's listen queue of 128 (`2ee87b53`) | `docs/guide/installing.md`, `networking.md` |
 | The packages for the archive listed with `$(shell ls)` | `pkg/pkg.mk` |
 | The first client's check waits for the held ACK, and its accepted socket is closed after the client has been looked at | `kernel-services/network/nettest_accept.cee` |
-| A probe for the two | `tools/accept-hold-probe.py` |
+| `crc32c` reads its data eight bytes at a time into a register: two evictions a word where there were sixteen, and fewer reads everywhere | `kernel/core/crc32c.cee` |
+| Every start within a word, every length up to 128 and every cut of it, against a checksum made a bit at a time | `tests/host/test_crypto.c` |
+| Probes for the two | `tools/accept-hold-probe.py`, `crc-slot-probe.py` |
 | The probe, `--case upgrade` and `--case mirror` | `tools/upgrade-mirror-probe.py` |
 
 The analyzer reports, read against the source:
@@ -80,7 +89,31 @@ The analyzer reports, read against the source:
 
 ## Tests
 
-@@TESTS@@
+On one shared machine with QEMU's own emulation, before the branch was moved
+onto today's main (#614 and #616 touch none of these files): debug boots on
+one, two and four CPUs, `test-smp2`, `test-chaos`, `test-harness-retry` and a
+release boot, on x86-64 and AArch64, all fourteen passed. Ten of them ran
+before `crc32c`'s change. The other four (AArch64's on four CPUs, chaos and
+harness-retry, and x86-64's `test-smp2`) ran with it, and so did a one-CPU
+debug boot on each in the probes. `make host-test` and `make fuzz` (fifteen
+targets) passed. `make analyze` gives only reports that the baselines have,
+on both.
+
+`make test-install` (`install`, `alongside`) passed on x86-64, and
+`test-mirror`'s `esp` stage and `test-upgrade` in the probes below.
+
+| Probe | Fixed | `--old` |
+|---|---|---|
+| `upgrade-mirror-probe.py --case upgrade`, x86-64 | `test-upgrade` passes | `reading the FAT: Invalid argument; nothing written` |
+| the same, AArch64 | `test-upgrade` passes | the same refusal |
+| `--case mirror`, x86-64 (AAVMF keeps no variables on the ESP) | the stage passes | the next boot starts from the other disk |
+| `accept-hold-probe.py`, x86-64, four CPUs | 0 of 300 rounds fail | 300 of 300 |
+| the same, AArch64 | 0 of 300 | 300 of 300 |
+| `crc-slot-probe.py`, x86-64: the slowest page against the median | 2.6 times | 8.5 times |
+| the same, AArch64 | 2.3 times | 10.2 times |
+
+The user guide's steps that reach the internet cannot run on that machine;
+CI runs them.
 
 ## Not done
 

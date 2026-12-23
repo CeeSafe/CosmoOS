@@ -4457,8 +4457,12 @@ See the [history index](README.md).
   - BUILD-14, met on the way: a first image from a fresh `out/` lacked
     `/boot/repo` with GNU make 4.3.
   - NET-31: two races of the self-test `net-accept-order` with itself.
+  - TEST-29: `crc32c` reads its data eight bytes at a time; a byte at a
+    time, the data and the table evicted each other from QEMU's TLB where
+    their pages share a slot, on AArch64 debug boots.
   - `tools/upgrade-mirror-probe.py`, one case for each of PKG-12 and
-    BOOT-13; `tools/accept-hold-probe.py` for NET-31.
+    BOOT-13; `tools/accept-hold-probe.py` for NET-31;
+    `tools/crc-slot-probe.py` for TEST-29.
   - Backlog PKG-12, BOOT-13, TEST-36 and BUILD-14 opened and closed,
-    NET-31 closed.
+    NET-31 and TEST-29 closed.
   - Report: `docs/audit/2026-12-23-main-checks-report.md`.
