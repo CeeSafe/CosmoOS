@@ -217,11 +217,12 @@ struct tcp_pcb {
     struct netaddr local, remote;                   /* family-tagged addresses */
     /* send */  uint32_t iss, snd_una, snd_nxt, snd_wnd, snd_wl1, snd_wl2, snd_max; uint16_t mss;
                 uint32_t max_sndwnd;                /* the largest window the peer has offered (N29) */
-    struct netbuf sndbuf;                           /* byte ring, TCP_SNDBUF 65536 */
-    /* receive */ uint32_t rcv_nxt, rcv_wnd, irs; struct netbuf rcvbuf;   /* TCP_RCVBUF 65536 */
-    /* congestion */ uint32_t cwnd, ssthresh; unsigned dupacks;
+    struct netbuf sndbuf;                           /* byte ring, 64 KiB to 4 MiB (tcp_ring.cee) */
+    uint32_t snd_most, rcv_most; uint8_t snd_scale, rcv_scale; bool scale_ok, sack_ok;
+    /* receive */ uint32_t rcv_nxt, rcv_wnd, irs; struct netbuf rcvbuf;   /* the same */
+    /* congestion */ uint32_t cwnd, ssthresh; unsigned dupacks; struct tcp_loss loss;   /* tcp_ranges.cee */
     /* RTO */ uint64_t srtt_ns, rttvar_ns, rto_ns; uint32_t rtt_seq; uint64_t rtt_start_ns;
-    struct tcp_ooo_seg ooo[TCP_OOO_MAX]; unsigned ooo_n; uint32_t ooo_bytes;   /* reassembly queue */
+    struct tcp_reasm ooo;                           /* what lies in rcvbuf beyond a hole */
     struct timer rexmit;  unsigned rexmit_count;  struct timer delack; struct timer timewait;
     struct timer keep; uint64_t last_rx_ns; unsigned keep_probes;   /* keepalive and orphaned FIN_WAIT_2 */
     struct net_work work; unsigned work_flags;      /* WORK_REXMIT/DELACK/TIMEWAIT/KEEP: timers -> worker */
@@ -237,16 +238,16 @@ struct tcp_pcb {
 Segments in: `tcp_input(nif, m, ip4, ip6)` looks up the pcb (exact 4-tuple, else
 a LISTEN pcb on the local port), validates the checksum and sequence
 window, and runs the state machine of RFC 793 section 3.9 with these
-simplifications: one SYN option (MSS), a bounded reassembly queue
-(out-of-order segments inside the window are kept, up to `TCP_OOO_MAX`,
-and delivered when the gap closes; each earns an immediate duplicate
-ACK), RST on segments to closed ports, RFC 5961 challenge ACKs for
+simplifications: three SYN options (the MSS, a window scale, selective
+acknowledgement permitted), reassembly in the receive buffer (data
+beyond a hole is kept and delivered when the hole is filled; each such
+segment earns an immediate duplicate ACK), RST on segments to closed ports, RFC 5961 challenge ACKs for
 blind resets, SYNs and out-of-range ACKs, ACK
 processing frees acknowledged bytes from `sndbuf`, updates the window,
 runs the RTT estimator (RFC 6298, one sample in flight at a time), and
 drives congestion control (slow start until `ssthresh`, then one MSS
-per RTT; three duplicate ACKs halve `ssthresh` and retransmit; an RTO
-sets `cwnd` to one MSS). Segments out: `tcp_output(pcb)` sends as much
+per RTT; a loss the peer's ACKs show halves it ("Buffers, windows and
+losses"); an RTO sets `cwnd` to one MSS). Segments out: `tcp_output(pcb)` sends as much
 of `sndbuf` beyond `snd_nxt` as `min(snd_wnd, cwnd)` allows in MSS-sized
 segments, piggybacking ACKs, and arms the retransmit timer; the timer
 handler sets `WORK_REXMIT` and queues `pcb->work` on the worker, which
@@ -669,20 +670,80 @@ A fourth timer, `keep`, serves two purposes:
 
 Both run on the worker through `WORK_KEEP` (timers never send, N4).
 
+### Buffers, windows and losses (2026-12-23)
+
+Until then a connection held 64 KiB each way, all a header's 16-bit window
+can offer without RFC 7323: one buffer a round trip, 1.6 MB/s over 40 ms
+whatever the line carried. A lost segment cost a whole timeout as soon as a
+second one was lost with it.
+
+**Rings** (`tcp_ring.cee`). A ring starts as one 64 KiB block and grows by
+doubling, to 4 MiB (or a 256th of the memory, 256 KiB at least). It is a
+table of blocks, so no growth needs a large allocation or copies more than
+one block, and the blocks are allocated before the pcb's lock is taken
+(`tcp_ring_spare`, then `tcp_ring_attach` under it). What all rings hold
+beyond their first blocks is counted, and bounded by an eighth of the
+memory: past that they stay as they are.
+`SO_SNDBUF` and `SO_RCVBUF` set how far a ring may grow; reading them gives
+its size now.
+
+- *The send ring* doubles when a write finds it full and the congestion
+  window has reached half of it: twice what the network takes in a round
+  trip keeps it busy.
+- *The receive ring* grows when the reader took more than half of it in one
+  round trip (`readerPace`), so that the window is not what holds back a
+  sender whose data is being read. The round trip is the handshake's: a
+  queue that builds up on the way does not count as distance, and a reader
+  that is slow keeps a small buffer.
+
+**Window scaling** (RFC 7323). A SYN offers a scale of 7, 4 MiB in 15 bits,
+and a SYN-ACK agrees to what the SYN offered; the SYN cache keeps the
+peer's. Without the option on both sides windows are the header's, and the
+receive ring does not grow. A window in a SYN is never scaled. No timestamp
+option: with 4 MiB windows a sequence number comes round again after 1,024
+of them.
+
+**Selective acknowledgement** (RFC 2018). Data beyond a hole goes into the
+receive ring's memory at its place, and its sequence numbers into a sorted
+set of at most 32 ranges (`tcp_ranges.cee`); no packet is held. The
+duplicate ACK it earns names up to four of the ranges, the latest first. The
+sender keeps the same kind of set of what its peer holds.
+
+**Recovery** (RFC 6675, `tcp_ranges_plan`). A byte is lost when more than two
+segments' bytes, or three ranges, arrived beyond it, or with the third
+duplicate ACK. The first missing segment is sent again at once, `ssthresh`
+and `cwnd` become half of what was in the network, and until everything sent
+before that moment is acknowledged each ACK sends the next holes, as many
+as leave `cwnd` bytes in the network by the peer's own account. So twenty
+segments lost in a row cost a round trip or two. With a peer that has no
+selective acknowledgement each partial ACK shows the next hole (RFC 6582).
+After a timeout the set is forgotten, as RFC 2018 asks, and rebuilt by the
+ACKs that follow; what it names is not sent again.
+
+Also: a connection starts with ten segments (RFC 6928); the window grows by
+bytes acknowledged, and only when it was what held the sender back; a sender
+that was silent for a timeout starts over; the first two duplicate ACKs each
+let one new segment out (RFC 3042); only data sent once is timed; the
+handshake is the first round trip sample; the retransmission timer runs from
+the last progress and not from the last ACK; and progress takes back a
+timeout's doublings, without which a tail of holes doubled the wait for each.
+
+Not done (backlog NET-8): timestamps, ECN, CUBIC, a sender's Nagle, and
+telling a reordered segment from a lost one (one segment in a hundred 3 ms
+late halves the window as a loss does).
+
 ### Out-of-order reassembly
 
-A segment inside the window but beyond `rcv_nxt` is queued on the pcb's
-`ooo` list (`struct tcp_ooo_seg { seq, len, mbuf }`, sorted, at most
-`TCP_OOO_MAX` 32 entries and never more bytes than the receive window)
-instead of being dropped. A new segment that overlaps a queued one is
-dropped unless it covers it entirely, in which case it replaces it;
-overlap with `rcv_nxt` is trimmed on delivery. After in-order data is
-stored, the queue is drained while its head is contiguous with
-`rcv_nxt`, and the ACK that follows covers everything delivered. A
-duplicate ACK still goes out for every out-of-order arrival so the
-sender's fast retransmit works. `out_of_order` keeps counting arrivals;
-`ooo_queued` counts what was kept and `ooo_dropped` what the bound
-refused. The queue is freed with the pcb and flushed on reset.
+A segment inside the window but beyond `rcv_nxt` is kept
+instead of being dropped, in the receive ring beyond what the reader may see
+(above). The set of ranges takes any overlap; a segment that adds nothing, or
+would be a 33rd range, is dropped. After in-order data is stored, a range
+that now follows `rcv_nxt` becomes the reader's with it, and the ACK that
+follows covers both. A FIN beyond a hole is noted too (`ooo.fin`), with or
+without data, and takes effect when `rcv_nxt` reaches it. A duplicate ACK
+still goes out for every out-of-order arrival, which the sender's recovery
+lives on. `out_of_order` keeps counting arrivals; `ooo_queued` counts what
+was kept and `ooo_dropped` what was not.
 
 ### ICMP rate limit
 
@@ -2216,8 +2277,8 @@ the multi-worker barrier.
 
 mbuf 240 bytes (inline 128), cluster object 2052 (refcount + 2048);
 caches grow on demand (`kmem_cache`). Receive queue 512 packets; UDP 64
-datagrams per socket; TCP 64 KiB send and 64 KiB receive rings per
-connection (`kmalloc`); virtio-net posts 32 clusters. ARP (64) and ND
+datagrams per socket; TCP a 64 KiB send and a 64 KiB receive ring per
+connection, each to 4 MiB in 64 KiB blocks (`kmalloc`); virtio-net posts 32 clusters. ARP (64) and ND
 (32) tables are static.
 
 ## Error handling
@@ -2284,8 +2345,7 @@ paths of the calls. Details in `testing.md`.
 
 ## Future extensibility
 
-Per-CPU receive queues and RSS; RCU routing table; SACK/window
-scaling/timestamps; `SO_KEEPALIVE` and per-socket keepalive
+Per-CPU receive queues and RSS; RCU routing table; TCP timestamps; `SO_KEEPALIVE` and per-socket keepalive
 parameters; IPv6 path MTU discovery; a `poll`/`select` built on the
 readiness operation; DHCP; DNS resolver in userland; zero-copy receive
 via page cache-style mappings; more NICs.

@@ -196,7 +196,7 @@ Open lines (struck lines are not counted):
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
-- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` at their fixed 64 KiB, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
+- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` as how far the buffers may grow, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
 - **LX-9** usability, M. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases; a `MAP_SHARED|MAP_ANONYMOUS` mapping is `-EINVAL`.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
 - **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).
@@ -267,7 +267,7 @@ Open lines (struck lines are not counted):
 - **NET-5** security, M. The filter does not inspect IPv6.
 - ~~**NET-6** security, S. The SYN-cookie secret is drawn once at `tcp_init`, possibly before the pool seeds; rekey at seeding.~~ Done by roadmap 1.2's first unit ("Always"), its third PR: the first cookie made or checked after the pool seeds draws the secret again (`cookie_secret`); `net-syncookie-seeded`.
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
-- **NET-8** usability, L. TCP window scaling, SACK, timestamps, ECN, fast recovery, sender Nagle.
+- **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, M. No IP fragmentation or reassembly (fragments dropped); with it, MTU change and per-interface MSS (`SIOCSIFMTU`, `SIOCSIFHWADDR` take the current value only).
 - **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.

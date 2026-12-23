@@ -4574,3 +4574,15 @@ See the [history index](README.md).
   - `make test-platforms` on x86-64: `acpi-exit`, `acpi-poweroff`.
   - DRV-4 narrowed: what is left of it for power off is `\_PTS`.
   - Report: `docs/audit/2026-12-23-power-off-report.md`.
+- **TCP over distance and loss** (2026-12-23, `tcp-windows`):
+  - Window scaling (RFC 7323), and rings that grow from 64 KiB to 4 MiB in
+    blocks under a bound for all of them (`tcp_ring.cee`).
+  - Selective acknowledgement (RFC 2018) and recovery by it (RFC 6675;
+    RFC 6582 with a peer that has none), `tcp_ranges.cee`; reassembly in the
+    receive ring instead of held packets.
+  - Ten segments to begin with, a window that grows only when it is the
+    limit, limited transmit, no timing of what was sent twice.
+  - `test_tcp_link` (host): transfers over simulated links;
+    `tools/tcp-linux-peer.py`: the same stack against Linux's.
+  - Backlog NET-8 narrowed to what is left.
+  - Report: `docs/audit/2026-12-23-tcp-windows-report.md`.

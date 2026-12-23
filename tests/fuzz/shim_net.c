@@ -18,6 +18,7 @@
 #include <kernel/net/udp.h>
 #include <kernel/object.h>
 #include <kernel/panic.h>
+#include <kernel/pmm.h>
 #include <kernel/random.h>
 #include <kernel/sched.h>
 #include <kernel/socket.h>
@@ -131,6 +132,13 @@ void kmem_cache_free(struct kmem_cache *cache, void *obj)
 size_t fz_allocs_live(void)
 {
     return g_live;
+}
+
+/* A machine of 1 GiB, for what is sized by the memory there is (TCP's buffers). */
+void pmm_get_stats(struct pmm_stats *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->total_pages = (1024ull << 20) / 4096;
 }
 
 /* --- kobjects: a plain count ------------------------------------------- */
