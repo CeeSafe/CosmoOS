@@ -6236,3 +6236,25 @@ right after, and main's CI. VM0 changes no network code. Recorded, not
 attributed: a sender of IPv4 to A's tap in that window is the thing to find.
 Its x86-64 `test-harness-retry` failed `process-user`'s 15 s bound (17.9 s)
 at a load of 8.5, the known host-load flake.
+
+## The x86-64 build job over its 60-minute limit, 2026-12-23
+
+CI, main at `25440519` (run 51322536864, job 158549371235) and at `02946b3f`
+(run 51344239527, job 158623369890): `build, boot, analyze (x86_64, build)`
+was cancelled by its 60-minute `timeout-minutes` with nothing failed, both
+times in its last long step, `Reproducible build check`, after 28.1 and 24.7
+minutes of it. Attributed: slow runners, and a job that has grown to within
+minutes of its limit. The step was not stuck: it had fetched the same sources
+in the same order as in passing runs, and what was left was the time those
+runs also spend after the last fetch, git's. From the step's start to that
+fetch took 10.7 and 12.2 minutes in two passing runs (51313926860,
+51332151058), whose whole step took 2.2 times that, 23.6 and 26.8 minutes. In
+`02946b3f`'s run it took 13.6, which puts its whole step at about 30 minutes
+and its job at about 66. Over the last 100 CI runs (from 2026-12-13) the 8
+passing x86-64 build jobs took 38.2-58.0 minutes, median 49.9, and the 12
+passing AArch64 ones at most 56.0, median 46.3. `02946b3f` has the same tree
+as PR #615's head `405120d3`, whose job passed in 58.0 minutes. **Widened and
+labelled:** the limit is 75 since this entry, a hang guard, as other jobs of
+this size have. The reproducible check prints little while it builds the
+ports: compare the times of its `fetch-pinned:` lines with a passing run's
+before calling it stuck.
