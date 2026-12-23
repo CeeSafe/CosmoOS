@@ -107,7 +107,7 @@ typedef int (*signal_frame_fn)(struct arch_user_regs *regs, const struct sigacti
 int signal_send(struct process *p, int sig, const struct signal_info *info);
 /* To one thread. */
 int signal_send_thread(struct thread *t, int sig, const struct signal_info *info);
-/* signal_send's two halves, for kernel/process/ptimer.cee: under p->lock (`t` NULL for the process), then after it. */
+/* signal_send's two halves, for sigsend.cee and ptimer.cee (kernel/process/): under p->lock (`t` NULL for the process), then after it. */
 bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped);
 void signal_after_route(struct process *p, bool woke_stopped);
 /* A fault on the calling thread, with the frame at hand: delivered before
