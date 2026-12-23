@@ -1,0 +1,319 @@
+// procmore.cee - The texts of /proc's newer files, for procfs.cee (docs/kernel-services/filesystem/procfs/design.md,
+// "The memory map" and "/proc/sys"), in CeeSafe: a process's memory map, and the values under /proc/sys that Linux
+// programs read before they start.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/random.h", "kernel/spinlock.h",
+    "kernel/string.h",
+    "kernel/utsns.h", "kernel/version.h", "kernel/vfs.h", "kernel/vmm.h",
+)
+extern "C" {
+    struct uts_ns;
+    struct mount {
+        id: u64;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+    }
+    struct vm_file_map {
+        vn: *mut vnode;
+        base: u64;
+        off: u64;
+        shared: bool;
+    }
+    struct vm_region {
+        link: list_node;
+        base: u64;
+        size: usize;
+        prot: u32;
+        fmap: *mut vm_file_map;
+        name: *CChar;
+    }
+    struct vm_space {
+        regions: list_node;
+        lock: spinlock_t;
+    }
+    struct process {
+        lock: spinlock_t;
+        space: *mut vm_space;
+    }
+    const EAGAIN: i32 = 11;
+    const ENOMEM: i32 = 12;
+    const ESRCH: i32 = 3;
+    @cvalue("VM_PROT_READ")
+    const PROT_READ: u32 = 1;
+    @cvalue("VM_PROT_WRITE")
+    const PROT_WRITE: u32 = 2;
+    @cvalue("VM_PROT_EXEC")
+    const PROT_EXEC: u32 = 4;
+    @cvalue("HANDLE_TABLE_MAX")
+    const OPEN_MAX: u32 = 1024;
+    @cvalue("COSMO_NGROUPS_MAX")
+    const GROUPS_MAX: u32 = 16;
+    const KERNEL_LINUX_RELEASE: *CChar;
+    const KERNEL_VERSION: *CChar;
+    fn strlen(s: *CChar) -> usize;
+    fn random_get_bytes(buf: *mut void, len: usize);
+    fn random_entropy_bits() -> u32;
+    fn utsns_current() -> *mut uts_ns;
+    fn utsns_gethostname(ns: *mut uts_ns, out: *mut CChar, n: usize) -> usize;
+}
+
+// --- a process's memory map ---
+
+/// One region, copied under the space's lock and written out with no lock held.
+struct Area {
+    base: u64;
+    end: u64;
+    off: u64;
+    ino: u64;
+    dev: u64;
+    prot: u32;
+    shared: bool;
+    kind: u8;
+}
+
+const KIND_PLAIN: u8 = 0;
+const KIND_STACK: u8 = 1;
+const KIND_HEAP: u8 = 2;
+const KIND_TRAMPOLINE: u8 = 3;
+
+/// What a region is, from the name its maker gave it.
+/// Safety: `name` is a NUL-terminated string.
+unsafe fn kindOf(name: *CChar) -> u8 {
+    let s = name as *u8;
+    if (s.read() == 98 && s.add(1).read() == 114) { // "brk"
+        return KIND_HEAP;
+    }
+    if (s.read() == 115 && s.add(1).read() == 116) { // "stack"
+        return KIND_STACK;
+    }
+    return if (s.read() == 115 && s.add(1).read() == 105) KIND_TRAMPOLINE else KIND_PLAIN; // "sigtramp"
+}
+
+/// Up to `room` of `p`'s regions into `out`, in address order: how many it has, or -ESRCH when its memory is gone.
+/// The space cannot go while the process's lock is held, nor a region while the space's is (process_space_usage).
+/// Safety: `p` is a live process; `out` holds `room` of them.
+unsafe fn collect(p: *mut process, out: *mut Area, room: usize) -> i64 {
+    let proc = Ptr.toBorrowMut(p);
+    let s = spin_lock_irqsave(borrow mut proc.lock as *mut spinlock_t);
+    var n: usize = 0;
+    let gone = proc.space.isNull();
+    if (!gone) {
+        let space = Ptr.toBorrowMut(proc.space);
+        let vs = spin_lock_irqsave(borrow mut space.lock as *mut spinlock_t);
+        let head = borrow mut space.regions as *mut list_node;
+        var at = Ptr.toBorrow(head as *list_node).next;
+        while (at != head) {
+            let r = Ptr.toBorrow(containerOf(at, offsetOf<vm_region>(link)) as *vm_region);
+            if (n < room) {
+                var a = Area {
+                    base: r.base, end: r.base + r.size as u64, off: 0, ino: 0, dev: 0, prot: r.prot, shared: false,
+                    kind: kindOf(r.name),
+                };
+                if (!r.fmap.isNull()) {
+                    let m = Ptr.toBorrow(r.fmap as *vm_file_map);
+                    let v = Ptr.toBorrow(m.vn as *vnode);
+                    a.off = m.off + (r.base - m.base);
+                    a.ino = v.ino;
+                    a.dev = Ptr.toBorrow(v.mnt as *mount).id;
+                    a.shared = m.shared;
+                }
+                out.add(n).write(a);
+            }
+            n += 1;
+            at = Ptr.toBorrow(at as *list_node).next;
+        }
+        spin_unlock_irqrestore(borrow mut space.lock as *mut spinlock_t, vs);
+    }
+    spin_unlock_irqrestore(borrow mut proc.lock as *mut spinlock_t, s);
+    return if (gone) -ESRCH as i64 else truncate<i64>(n as u64);
+}
+
+/// The longest line: two addresses, the modes, an offset, a device, an inode number and a name in brackets.
+const LINE: usize = 112;
+
+/// One line in Linux's form, its name at column 73.
+fn writeArea(w: borrow mut TextWriter, a: borrow Area) {
+    let start = w.wanted();
+    w.hex(a.base, 8);
+    w.byte(45);
+    w.hex(a.end, 8);
+    w.byte(32);
+    w.byte(if ((a.prot & PROT_READ) != 0) 114 else 45);
+    w.byte(if ((a.prot & PROT_WRITE) != 0) 119 else 45);
+    w.byte(if ((a.prot & PROT_EXEC) != 0) 120 else 45);
+    w.byte(if (a.shared) 115 else 112);
+    w.byte(32);
+    w.hex(a.off, 8);
+    w.text(" 00:");
+    w.hex(a.dev & 0xFF, 2);
+    w.byte(32);
+    w.decimal(a.ino);
+    w.byte(32);
+    if (a.kind != KIND_PLAIN) {
+        while (w.wanted() - start < 73) {
+            w.byte(32);
+        }
+        w.text(if (a.kind == KIND_STACK) "[stack]" else if (a.kind == KIND_HEAP) "[heap]" else "[sigpage]");
+    }
+    w.byte(10);
+}
+
+/// The memory map of `p` as Linux's /proc/<pid>/maps: its length, with the text (the caller's to kfree) in `out`; an
+/// errno. A file's mapping has its device and inode and no path, because a vnode keeps no name.
+/// Safety: `p` is a live process; `out` is writable; thread context.
+@export("procmore_maps")
+unsafe fn maps(p: *mut process, out: *mut *mut CChar) -> i32 {
+    var room: usize = 64;
+    for (attempt in 0..8) {
+        let _ = attempt;
+        let areas = kmalloc(room * layoutOf<Area>().size, 0) as *mut Area;
+        if (areas.isNull()) {
+            return -ENOMEM;
+        }
+        let found = collect(p, areas, room);
+        if (found < 0) {
+            kfree(areas as *mut void);
+            return truncate<i32>(found);
+        }
+        let n = truncate<usize>(found);
+        if (n > room) { // more than there was room for, or it grew: again, with some to spare
+            kfree(areas as *mut void);
+            room = n + 16;
+            continue;
+        }
+        let size = n * LINE + 1;
+        let text = kmalloc(size, 0) as *mut u8;
+        if (text.isNull()) {
+            kfree(areas as *mut void);
+            return -ENOMEM;
+        }
+        var w = TextWriter.create(SliceMut.fromRaw(text, size));
+        for (i in 0usize..n) {
+            writeArea(mut w, Ptr.toBorrow(areas.add(i) as *Area));
+        }
+        let len = w.wanted();
+        kfree(areas as *mut void);
+        out.write(text as *mut CChar);
+        return saturatingTruncate<i32>(len);
+    }
+    return -EAGAIN; // it grew under every attempt
+}
+
+// --- /proc/sys ---
+//
+// The names, each with the directory it is in: a directory's own number is its place in this table, and 0 is
+// /proc/sys itself. Nothing here can be written; what the kernel lets an operator change is `sysctl`'s.
+
+/// The first of them are the directories.
+const DIRS: u32 = 8;
+const NAMES: [StringView; 26] = [
+    "sys", "kernel", "vm", "fs", "net", "random", "core", "ipv4", "ostype", "osrelease", "version", "hostname",
+    "pid_max", "ngroups_max", "cap_last_cap", "boot_id", "uuid", "entropy_avail", "poolsize", "overcommit_memory",
+    "max_map_count", "file-max", "nr_open", "somaxconn", "ip_local_port_range", "tcp_syncookies",
+];
+const PARENTS: [u32; 26] = [0, 0, 0, 0, 0, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 2, 2, 3, 3, 6, 7, 7];
+
+/// How many names there are.
+@export("procsys_count")
+fn count() -> u32 => truncate<u32>(NAMES.length as u64);
+
+/// Whether name `i`, below the count, is a directory.
+@export("procsys_is_dir")
+fn isDir(i: u32) -> bool => i < DIRS;
+
+/// The directory name `i` is in.
+@export("procsys_parent")
+fn parentOf(i: u32) -> u32 => PARENTS[i as usize];
+
+/// Name `i` into `buf`, which holds 32 bytes, zero-terminated: its length.
+/// Safety: `buf` holds 32 bytes.
+@export("procsys_name")
+unsafe fn nameOf(i: u32, buf: *mut CChar) -> usize {
+    let b = NAMES[i as usize].bytes();
+    let out = SliceMut.fromRaw(buf as *mut u8, 32);
+    for (k in 0usize..b.length) {
+        out[k] = b[k];
+    }
+    out[b.length] = 0;
+    return b.length;
+}
+
+/// The bytes of a zero-terminated string.
+/// Safety: `s` is one, and outlives the use.
+unsafe fn cBytes(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+/// This boot's name, two halves, each made at the first read of it and then kept; 0 is a half not made yet.
+static BOOT_ID: [AtomicU64; 2] = [AtomicU64.constant(0), AtomicU64.constant(0)];
+
+/// A random word that is not 0.
+/// Safety: none.
+unsafe fn word() -> u64 {
+    var v: u64 = 0;
+    while (v == 0) {
+        random_get_bytes(borrow mut v as *mut u64 as *mut void, 8);
+    }
+    return v;
+}
+
+/// Half `i` of this boot's name.
+/// Safety: none.
+unsafe fn bootHalf(i: usize) -> u64 {
+    let _ = BOOT_ID[i].compareExchange(0, word()); // another reader's half, when one was first
+    return BOOT_ID[i].load();
+}
+
+/// Two random words as a UUID (version 4).
+fn writeId(w: borrow mut TextWriter, hi: u64, lo: u64) {
+    w.hex(hi >> 32, 8);
+    w.byte(45);
+    w.hex((hi >> 16) & 0xFFFF, 4);
+    w.byte(45);
+    w.hex((hi & 0x0FFF) | 0x4000, 4);
+    w.byte(45);
+    w.hex((lo >> 48 & 0x3FFF) | 0x8000, 4);
+    w.byte(45);
+    w.hex(lo & 0xFFFFFFFFFFFF, 12);
+}
+
+/// The text of file `i` into `buf`, `n` bytes: its length.
+/// Safety: `buf` holds `n` bytes; thread context.
+@export("procsys_render")
+unsafe fn render(i: u32, buf: *mut CChar, n: usize) -> i32 {
+    var w = TextWriter.create(SliceMut.fromRaw(buf as *mut u8, n));
+    if (i == 8) {
+        w.text("Linux");
+    } else if (i == 9) {
+        w.bytes(cBytes(KERNEL_LINUX_RELEASE));
+    } else if (i == 10) {
+        w.text("CosmoOS ");
+        w.bytes(cBytes(KERNEL_VERSION));
+    } else if (i == 11) {
+        var host: [u8; 64] = [0; 64];
+        let len = utsns_gethostname(utsns_current(), borrow mut host as *mut [u8; 64] as *mut CChar, 64);
+        w.bytes(host[0..if (len < 64) len else 63]);
+    } else if (i == 15) {
+        writeId(mut w, bootHalf(0), bootHalf(1));
+    } else if (i == 16) {
+        writeId(mut w, word(), word());
+    } else if (i == 24) {
+        w.text("49152\t65535");
+    } else {
+        w.decimal(
+            if (i == 12) 4294967295 // a pid is 32 bits and never used again
+                else if (i == 13) GROUPS_MAX as u64
+                else if (i == 14) 40
+                else if (i == 17) random_entropy_bits() as u64
+                else if (i == 18) 512
+                else if (i == 19) 1 // memory is taken as it is touched, never counted before
+                else if (i == 20) 2147483647
+                else if (i == 21 || i == 22) OPEN_MAX as u64
+                else if (i == 23) 128 // tcp.cee's TCP_MAX_BACKLOG
+                else 1,
+        );
+    }
+    w.byte(10);
+    return saturatingTruncate<i32>(w.wanted());
+}

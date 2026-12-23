@@ -2230,6 +2230,8 @@ static int trap_self(const char *kind)
         __asm__ volatile("xorl %%eax, %%eax\n\tdivl %%eax" ::: "eax", "edx", "cc");
     else if (strcmp(kind, "db") == 0)
         __asm__ volatile("pushfq\n\torq $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop" ::: "memory", "cc");   /* TF */
+    else if (strcmp(kind, "bp") == 0)
+        __asm__ volatile("int3");
     else if (strcmp(kind, "umip") == 0) {
         /* sgdt is user-legal without UMIP and #GP with it: 0 means the
          * CPU let it through, which is the control boot's answer. */
@@ -2238,46 +2240,6 @@ static int trap_self(const char *kind)
         return 0;
     }
     return 9;   /* reached only if the kernel let the fault pass */
-}
-
-static void trap_selftest(void)
-{
-    /* Each exception is its own signal (SIGILL 4, SIGSEGV 11, SIGFPE 8,
-     * SIGTRAP 5); an unhandled one ends the process with 128 + sig. */
-    static const struct { const char *kind; int status; } kinds[] = {
-        { "ud", 128 + 4 }, { "gp", 128 + 11 }, { "de", 128 + 8 }, { "db", 128 + 5 },
-    };
-    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
-        const char *argv[] = { "init", "--trap", kinds[i].kind, NULL };
-        pid_t pid = spawnve("/boot/init", argv, NULL, NULL, 0);
-        int status = -1;
-        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == kinds[i].status);
-    }
-    puts("usertest: user exceptions ok");
-    /* UMIP: a user `sgdt` is killed (128 + SIGSEGV) where the CPU has it
-     * and returns 0 where it does not; either is the truth about this
-     * CPU, and the guard boot's harness requires the first. */
-    {
-        const char *argv[] = { "init", "--trap", "umip", NULL };
-        pid_t pid = spawnve("/boot/init", argv, NULL, NULL, 0);
-        int status = -1;
-        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && (status == 128 + 11 || status == 0));
-        puts(status == 128 + 11 ? "usertest: umip: enforced" : "usertest: umip: absent");
-    }
-}
-
-static void fpu_selftest(void)
-{
-    const char *a_argv[] = { "init", "--fpu-partner", "17", NULL };
-    const char *b_argv[] = { "init", "--fpu-partner", "170", NULL };
-    pid_t a = spawnve("/boot/init", a_argv, NULL, NULL, 0);
-    pid_t b = spawnve("/boot/init", b_argv, NULL, NULL, 0);
-    CHECK(a > 0 && b > 0);
-    CHECK(fpu_hold(0x5A) == 0);
-    int status = -1;
-    CHECK(waitpid(a, &status, 0) == a && status == 0);
-    CHECK(waitpid(b, &status, 0) == b && status == 0);
-    puts("usertest: fpu isolation ok");
 }
 #else
 /* The same process rule on AArch64: each process holds its own pattern
@@ -2334,6 +2296,16 @@ static int fpu_hold(uint8_t seed)
     return 0;
 }
 
+static int trap_self(const char *kind)
+{
+    if (strcmp(kind, "ud") == 0)
+        __asm__ volatile("udf #0");
+    else if (strcmp(kind, "bp") == 0)
+        __asm__ volatile("brk #0");
+    return 9;
+}
+#endif
+
 static void fpu_selftest(void)
 {
     const char *a_argv[] = { "init", "--fpu-partner", "17", NULL };
@@ -2348,16 +2320,37 @@ static void fpu_selftest(void)
     puts("usertest: fpu isolation ok");
 }
 
-static int trap_self(const char *kind)
+static int trap_status(const char *kind)
 {
-    (void)kind;
-    return 9;
+    const char *argv[] = { "init", "--trap", kind, NULL };
+    pid_t pid = spawnve("/boot/init", argv, NULL, NULL, 0);
+    int status = -1;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    return status;
 }
 
 static void trap_selftest(void)
 {
-}
+    /* Each exception is its own signal (SIGILL 4, SIGSEGV 11, SIGFPE 8,
+     * SIGTRAP 5); an unhandled one ends the process with 128 + sig. */
+    static const struct { const char *kind; int status; } kinds[] = {
+        { "ud", 128 + 4 }, { "bp", 128 + 5 },
+#if defined(__x86_64__)
+        { "gp", 128 + 11 }, { "de", 128 + 8 }, { "db", 128 + 5 },
 #endif
+    };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
+        CHECK(trap_status(kinds[i].kind) == kinds[i].status);
+    puts("usertest: user exceptions ok");
+#if defined(__x86_64__)
+    /* UMIP: a user `sgdt` is killed (128 + SIGSEGV) where the CPU has it
+     * and returns 0 where it does not; either is the truth about this
+     * CPU, and the guard boot's harness requires the first. */
+    int status = trap_status("umip");
+    CHECK(status == 128 + 11 || status == 0);
+    puts(status == 128 + 11 ? "usertest: umip: enforced" : "usertest: umip: absent");
+#endif
+}
 
 /* --- the native signal ABI (docs/kernel/process/design.md) -------------------
  *
@@ -4231,7 +4224,7 @@ static void proc_fs_selftest(void)
     /* P2: nothing appears here that nobody added. */
     struct stat pst;
     CHECK(stat("/proc/kallsyms", &pst) < 0 && errno == ENOENT);
-    CHECK(stat("/proc/self/maps", &pst) < 0 && errno == ENOENT);
+    CHECK(stat("/proc/self/smaps", &pst) < 0 && errno == ENOENT);
     CHECK(stat("/proc/0", &pst) < 0 && errno == ENOENT);
     CHECK(stat("/proc/01", &pst) < 0 && errno == ENOENT);   /* not a pid, not rounded into one */
     CHECK(stat("/proc/99999", &pst) < 0 && errno == ENOENT);
@@ -4749,8 +4742,8 @@ static void syscalls_selftest(void)
  * plain calls by hand would have been a convention instead, and this
  * suite already had one of those -- each section printing a
  * `usertest: ... ok` line last -- which TWO of the nine had quietly
- * stopped honouring (`fs_selftest` runs a check after its line;
- * `trap_selftest` is an empty function on aarch64 and prints nothing).
+ * stopped honouring (`fs_selftest` ran a check after its line;
+ * `trap_selftest` was an empty function on aarch64 and printed nothing).
  *
  * The harness checks this list against the lines it sees, so a row
  * whose section compiles to nothing is visible rather than silent.

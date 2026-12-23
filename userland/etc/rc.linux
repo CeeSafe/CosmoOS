@@ -28,6 +28,10 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxpty || exit 1
 # File locks, FIONBIO and clock_getres: what databases and servers ask first (lxlock.c).
 /boot/tests/linux/lxlock || exit 1
+# sendfile, fallocate, waitid and the rest that everyday programs ask (lxcalls.c).
+/boot/tests/linux/lxcalls || exit 1
+# The files they open in /dev and /proc (lxdev.c).
+/boot/tests/linux/lxdev || exit 1
 # The musl programs, where the build had musl-gcc (both or neither): an
 # inner shell skips the section when the first is absent and fails it when
 # either program fails, the same shape rc.test uses to run this script.

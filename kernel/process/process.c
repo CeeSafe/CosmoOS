@@ -160,35 +160,33 @@ static const struct vm_user_hooks g_hooks = {
 };
 
 /*
- * CPU exceptions other than page faults: a user program that divides by
- * zero, executes an invalid opcode, violates protection or is single
- * stepping dies with COSMO_EXIT_FAULT; the same exception from kernel
- * mode is a kernel bug and panics through arch_trap_unhandled. The kill
- * is deferred (process_kill), not taken here: the exception may have
- * arrived on the paranoid path (#DB), which runs as interrupt context on
- * an IST stack, and the return-to-user hook or the next tick delivers it.
- * Status 128 + 11 is COSMO_EXIT_FAULT, the same as a fatal page fault.
+ * CPU exceptions other than page faults: each is a signal to a user
+ * program; the same exception from kernel mode is a kernel bug and panics
+ * through arch_trap_unhandled. An architecture reports the kinds it has
+ * more of there itself (process_user_trap).
  */
-#define PROCESS_FAULT_SIGNAL 11
+static const struct user_trap {
+    enum arch_trap_kind kind;
+    int sig;
+} g_user_traps[] = {
+    { ARCH_TRAP_DEBUG, SIGTRAP }, { ARCH_TRAP_DIVIDE_ERROR, SIGFPE }, { ARCH_TRAP_INVALID_OPCODE, SIGILL },
+    { ARCH_TRAP_GENERAL_PROTECTION, SIGSEGV },
+};
 
 #define LOG_BUCKET     64u   /* docs/kernel/security/design.md §1: sys_log rate limit */
 #define LOG_RATE_PER_S 16u
 
 static void user_exception_handler(unsigned vector, struct arch_trap_frame *frame, void *arg)
 {
-    (void)arg;
-    struct process *p = process_current();
-    if (p == NULL || !arch_trap_frame_is_user(frame)) {
+    if (process_current() == NULL || !arch_trap_frame_is_user(frame))
         arch_trap_unhandled(vector, frame);
-        return;
-    }
-    int sig = SIGSEGV;
-    if (vector == (unsigned)arch_trap_vector(ARCH_TRAP_DIVIDE_ERROR))
-        sig = SIGFPE;
-    else if (vector == (unsigned)arch_trap_vector(ARCH_TRAP_INVALID_OPCODE))
-        sig = SIGILL;
-    else if (vector == (unsigned)arch_trap_vector(ARCH_TRAP_DEBUG))
-        sig = SIGTRAP;
+    else
+        process_user_trap(vector, frame, (int)(uintptr_t)arg, 0);
+}
+
+void process_user_trap(unsigned vector, struct arch_trap_frame *frame, int sig, unsigned code)
+{
+    struct process *p = process_current();
     if (p->kill_sig == 0)
         kdebug("process: pid %u '%s' %s at %p: signal %d (detail 0x%llx)", p->pid, p->name,
                arch_trap_name(vector), (void *)arch_trap_frame_pc(frame), sig,
@@ -197,7 +195,7 @@ static void user_exception_handler(unsigned vector, struct arch_trap_frame *fram
      * paranoid path (#DB), interrupt context on an IST stack; the
      * return-to-user hook or the next tick delivers it (a handler, or the
      * default termination with 128 + sig; SIGSEGV's is COSMO_EXIT_FAULT). */
-    struct signal_info info = { .sig = sig, .source = SIGSRC_FAULT, .fault_addr = arch_trap_frame_pc(frame) };
+    struct signal_info info = { .sig = sig, .source = SIGSRC_FAULT, .fault_addr = arch_trap_frame_pc(frame), .code = code };
     signal_send_thread(thread_current(), sig, &info);
 }
 
@@ -208,13 +206,12 @@ void process_init(void)
         panic("process: cannot create process cache");
     vm_set_user_hooks(&g_hooks);
 
-    static const enum arch_trap_kind kinds[] = { ARCH_TRAP_DEBUG, ARCH_TRAP_DIVIDE_ERROR, ARCH_TRAP_INVALID_OPCODE,
-                                                 ARCH_TRAP_GENERAL_PROTECTION };
-    for (size_t i = 0; i < ARRAY_SIZE(kinds); i++) {
-        int vec = arch_trap_vector(kinds[i]);
+    for (size_t i = 0; i < ARRAY_SIZE(g_user_traps); i++) {
+        int vec = arch_trap_vector(g_user_traps[i].kind);
         if (vec < 0)
             continue;   /* the architecture reports these differently (AArch64 decodes ESR itself) */
-        int rc = interrupt_register((unsigned)vec, user_exception_handler, NULL, "user-exception");
+        int rc = interrupt_register((unsigned)vec, user_exception_handler, (void *)(uintptr_t)g_user_traps[i].sig,
+                                    "user-exception");
         if (rc && rc != -EBUSY)
             panic("process: cannot register the handler for trap %d (%d)", vec, rc);
     }
@@ -1803,13 +1800,10 @@ int process_wait_exit(struct process *p)
 /* Parent lock held. */
 /*
  * What `waitpid` reports about one child. A stop or a continue is
- * reported *without* reaping -- the child is still alive -- and each is
- * edge-triggered, so the flag is cleared as it is reported and a parent
- * polling with NOHANG does not see the same stop for ever.
- *
- * A stop is only reported once every thread has parked: reporting it
- * earlier would let a shell take the terminal back while a thread of
- * the job was still running.
+ * reported *without* reaping, and cleared as it is, so a parent polling
+ * with NOHANG does not see the same stop for ever; a stop only once
+ * every thread has parked, or a shell would take the terminal back
+ * while a thread of the job was still running.
  */
 enum wait_event_kind { WAIT_NONE, WAIT_EXITED, WAIT_STOPPED, WAIT_CONTINUED };
 
@@ -1834,7 +1828,8 @@ static struct process *find_reapable_locked(struct process *parent, int pid, uns
     *matched = false;
     *kind = WAIT_NONE;
     list_for_each_entry(c, &parent->children, sibling) {
-        if (pid > 0 && (int)c->pid != pid)
+        if (((flags & PROCESS_WAIT_GROUP) ? c->pgid != (pid_t)pid : pid > 0 && (int)c->pid != pid) ||
+            ((flags & PROCESS_WAIT_NOEXIT) && __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == PROCESS_EXITED))
             continue;
         *matched = true;
         enum wait_event_kind k = child_event_locked(c, flags);
@@ -1856,7 +1851,7 @@ static bool child_reapable(struct process *parent, int pid, unsigned flags)
     return c != NULL || !matched;
 }
 
-int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out, struct cputime_pair *usage)
+int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out, struct cputime_pair *usage)
 {
     struct process *cur = process_current();
     for (;;) {
@@ -1864,16 +1859,17 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
         enum wait_event_kind kind;
         arch_irq_state_t s = spin_lock_irqsave(&cur->lock);
         struct process *c = find_reapable_locked(cur, pid, flags, &matched, &kind);
-        if (c && kind != WAIT_EXITED) {
-            /* Alive: report the edge and leave the child where it is. */
+        if (c && (kind != WAIT_EXITED || (flags & PROCESS_WAIT_KEEP))) {
+            /* Alive, or to be kept: report it and leave the child where it is. */
             if (kind == WAIT_STOPPED) {
-                c->stop_reportable = false;
+                c->stop_reportable = (flags & PROCESS_WAIT_KEEP) != 0;
                 *status_out = COSMO_STATUS_STOPPED(c->stop_sig);
-            } else {
-                c->cont_reportable = false;
+            } else if (kind == WAIT_CONTINUED) {
+                c->cont_reportable = (flags & PROCESS_WAIT_KEEP) != 0;
                 *status_out = COSMO_STATUS_CONTINUED;
-            }
-            *pid_out = c->pid;
+            } else
+                *status_out = c->exit_status;
+            who[0] = c->pid, who[1] = c->cred.ruid;
             spin_unlock_irqrestore(&cur->lock, s);
             return 0;
         }
@@ -1882,7 +1878,7 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
             list_remove(&c->sibling);
             list_init(&c->sibling);
             spin_unlock_irqrestore(&cur->lock, s);
-            *pid_out = c->pid;
+            who[0] = c->pid, who[1] = c->cred.ruid;
             *status_out = c->exit_status;
             process_cputime_reap(cur, c, usage);   /* its CPU time becomes its parent's children's */
             process_put(c);   /* the table's reference: the zombie goes */
@@ -1892,7 +1888,7 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
         if (!matched)
             return -ECHILD;
         if (flags & PROCESS_WAIT_NOHANG) {
-            *pid_out = 0;
+            who[0] = 0;
             return 0;
         }
         int rc = wait_event_killable(&cur->child_wq, child_reapable(cur, pid, flags));

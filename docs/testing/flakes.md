@@ -6,6 +6,14 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
+an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
+every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three
+writes, and `process: pid 681 'lxlock' released` came between the first two.
+`lx_part_ok` (`tests/linux/lxabi.h`) writes the line whole, for `lxlock` and
+the programs written after its pattern. Of the class of "A console line split
+by a kernel log line" below.
+
 **Observed once, an AArch64 kernel crash as `offspin` starts (2026-12-23,
 `thread-baseline`):** a local `make ARCH=aarch64 test-chaos` (four CPUs,
 QEMU's TCG) passed its 531 self-tests and then stopped in `rc.test`, just
@@ -5294,6 +5302,24 @@ after it, five pairs, and no `BdsDxe` of a second boot. #545 changes
 `cosmo-upgrade`, the project's addresses and scripts; the kernel had
 written its last line and reset the machine. Five sightings, all x86-64,
 all a reset inside one QEMU (backlog TEST-21). Rerun.
+**Sixth sighting, 2026-12-23:** CI, PR #622 at `40110b61` (run 51384921174,
+job 158764380642, `encrypted root test (x86_64, snapshot pkgtx fsck)`),
+`test-snapshot`'s rollback: `no /etc/rc of the boot after the rollback before
+the deadline`. The PR changes Linux system calls, which nothing after the
+kernel's last line runs. Six sightings, all x86-64.
+
+**The harness recovers from it since 2026-12-23**
+(`docs/audit/2026-12-23-reset-stall-report.md`). `install_test.Boot`, which
+every multi-boot test uses, watches its own log: when the kernel's last line
+(`reboot: restart through ...`) is followed by nothing but escape sequences for
+30 s, the bound a launch has, it keeps the processors' registers in
+`boot-NAME-restart-stall.log`, resets the machine once more through QEMU's
+monitor, gives the test's deadline back the time that was lost, and prints
+`NAME: firmware stall after a restart, reset once more`. Once in a boot: a
+second stall fails the test as before. **What to look for in a new sighting:**
+that note in a job that passed. It gives each processor's program counter,
+which says where the firmware stands; the rest of the registers are in the
+file it names, which CI keeps only of a job that failed. The cause inside OVMF remains unassigned.
 
 
 ## ash history: the nested shell stopped, 2026-10-18 and 2026-10-20
@@ -5508,6 +5534,19 @@ queue idle at 29, CPU 0 at `0xeceb319` at both samples, CPUs 1-3 halted at
 `0xeccf9e1`. The PR changes no loader or kernel code, and its package is
 not in the boot archive. The rerun on the same commit (job 158519233510)
 passed that boot, with its root at `0xbed0000`. Still not attributed.
+**Twelfth sighting, 2026-12-23, by its last line:** CI on main, #623's merge
+commit `1f07f373` (run 51379752778, job 158773254392, `user guide commands
+(macos, x86_64)`, a `macos-15` runner), the boot at `packages.md:21`, the
+sixth session of the run, after `installing.md`, `shell.md`, `networking.md`
+and `ssh.md` had passed: up to `paging: root at 0x1bf0a000 (user root 0x0),
+9/14 pool pages used` (archive 24776704 bytes), then nothing (`no prompt
+'cosmo$ ' within 300s after the session's start`). In the same run's good
+boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
+(`session-4.log`, with its root at `0x1befd000`; artifact 17687091208,
+`guide-macos-x86_64`). `run_guide.py` keeps neither the virtio-rng trace nor
+the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
+a CI job's limit and this file only. The same job passed on main's next
+commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 

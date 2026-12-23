@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 14 | 6 | 27 |
+| Linux personality | 7 | 0 | 16 | 8 | 31 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 1 | 7 | 9 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -50,10 +50,10 @@ Open lines (struck lines are not counted):
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 11 | 1 | 2 | 14 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
-| Commands | 1 | 0 | 6 | 1 | 8 |
+| Commands | 1 | 0 | 5 | 1 | 7 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **53** | **107** | **227** |
+| **all** | **44** | **23** | **54** | **109** | **230** |
 
 ## Block devices
 
@@ -226,6 +226,10 @@ Open lines (struck lines are not counted):
 - **LX-32** usability, S. No `SIGIO`: `O_ASYNC` (`F_SETFL`), `FIOASYNC` and `F_SETOWN` are accepted without effect, so a program that waits for the signal alone waits for ever. nginx sets all three on its channel between processes and does not depend on the signal.
 - **LX-33** usability, S. No `EDEADLK`: two processes that wait for each other's record locks (`F_SETLKW`) wait until a signal or a kill, where Linux refuses the second.
 - **LX-34** usability, M. A unix socket cannot be sent in a message over a unix socket (`-EINVAL`, `kernel/ipc/unix.c`: two in each other's queues would never be freed, and Linux has a collector for that). nginx's master logs `sendmsg() failed (22: Invalid argument)` as it tells one worker of another's channel, and serves all the same.
+- **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
+- **LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.
+- **LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.
+- **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
 
 ## Lock validator and concurrency
 
@@ -350,6 +354,7 @@ Open lines (struck lines are not counted):
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
 - **SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).
 - **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1, 0.95.67 and 0.95.69 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
+- ~~**SEC-19** security, S. On AArch64 a program's `brk` instruction panicked the kernel: any user could stop the machine.~~ Found and fixed 2026-12-23 (docs/audit/2026-12-23-user-breakpoint-report.md).
 
 ## Testing and CI
 
@@ -373,7 +378,7 @@ Open lines (struck lines are not counted):
 - ~~**TEST-18** correctness, S. Self-tests that wait for the machine-wide thread count (`threads_settle`, `kernel/scheduler/schedtest.c`) fail when a thread elsewhere exits in the window, and the dump cannot name it; `sched-restore-loop` four times on AArch64 and once on x86-64, the last 2026-11-21 (docs/testing/flakes.md).~~ Fixed 2026-12-23: the thread was the test before's own, joined and not yet freed by the reaper when the next test took its count; the runner waits for the reaper before each test (docs/audit/2026-12-23-thread-baseline-report.md).
 - ~~**TEST-19** correctness, S. The guide test's `networking.md` fetches `http://example.com/` (and HTTPS), a public site that answered 503 to a CI runner twice on 2026-10-22 and failed main's run and the v1.0.10 release run (docs/testing/flakes.md); the guide can show the command while the test checks a site the project controls, or retries a 5xx.~~ Done by PR #438: the guide checks the project's own site (`https://vkuttyp.github.io/CosmoOS/releases/LATEST`), `example.com` is an `optional` block that only warns, and a 5xx answer is retried three times (5, 10, 20 s).
 - ~~**TEST-20** correctness, S. The boot harnesses (`install_test.Boot`, `platform_test.py`, `run_boot_test.py`) read QEMU's stderr into the serial stream, so a message QEMU prints inside a guest line splits it: main's `test-mirror` on `097b6a19` (run 40077407190) failed `pool: cosmo-root: member 0 copy 1 (vda2) MISSING` with `qemu-system-x86_64: wrong value for queue_enable 0`, from the hot unplug, written in its middle.~~ Done by the PR that found it (QEMU's stderr to `boot-<name>-qemu.log`; `tests/host/test_boot_harness.py`).
-- **TEST-21** correctness, S. x86-64 OVMF sometimes never reaches the loader after a guest-initiated reset inside one QEMU (`reboot: restart through the ACPI reset register`, then only screen clears; five sightings, the last 2026-11-21, flakes.md), and the boot harnesses retry a stalled firmware only at launch (`firmware_stall.py`).
+- **TEST-21** correctness, S. x86-64 OVMF sometimes never reaches the loader after a guest-initiated reset inside one QEMU (`reboot: restart through the ACPI reset register`, then only screen clears; six sightings, the last 2026-12-23, flakes.md). Since 2026-12-23 the multi-boot tests reset such a machine once more and go on, as they always did for a stall at launch, and keep the processors' registers (docs/audit/2026-12-23-reset-stall-report.md); left: why the firmware stops.
 - ~~**TEST-22** correctness, S. `ash.sh`'s `ps-nice` reads `$!` before the forked shell has run `nice` (main red, CI run 40703059019).~~ Fixed 2026-10-28: it waits until the process is `sleep` (`docs/audit/2026-10-28-ps-nice-report.md`).
 - **TEST-23** nice-to-have, M. `test-large` sets main's CI time: 32-80 min per architecture (every other job within about 35), the spread runner speed (run 40680963987: aarch64 40 min, x86-64 62, every stage scaling together). Its summary gives no time for the remount and old-kernel stages, about 60% of it; print each stage's time, then see whether a pool and file smaller than 1 GiB still prove CFS-32 (a file past the old run bound, about 128 MiB).
 - **TEST-25** nice-to-have, M. Under KVM (one CPU, no IOMMU) `vm-replace-race` fails (`e.probes > 0`, line 832) and the boot stops in `net-accept-race` with kmain blocked on a socket (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Neither diagnosed.
@@ -399,7 +404,7 @@ Open lines (struck lines are not counted):
 - **USR-4** usability, S. `/etc/fstab` cannot name `LABEL=` or `UUID=`.
 - **USR-5** nice-to-have, S. No `xz` compressor; `syslogd` keeps no file or ring; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
 - **USR-6** correctness, S. `cosmo-sh` hands the terminal to a foreground job as its last stage is spawned (COSMO_SPAWN_FOREGROUND), so the group holds every stage when it takes ^C; the earlier stages of a pipeline start in the background for the moment the spawns take, and one that checks the terminal at its first instruction can still stop itself. A start barrier (spawn stopped, continue the group) would close it (Codex on #424).
-- **USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).
+- ~~**USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).~~ Done 2026-12-23 (`kernel-services/vfs/devnodes.cee`; docs/audit/2026-12-23-linux-devices-report.md).
 - ~~**USR-8** correctness, S. On the installed system `/run/svc` is on the root disk and nothing clears it at boot, so a pid file outlives its service; `svc`'s `running()` trusts any pid `kill(p, 0)` can signal, and a boot where another process has that pid says `svc: dropbear is already running` and never starts it. Seen on the Parallels VM 2026-10-23: `dropbear.pid` held 13 from 2026-10-22, pid 13 was `syslogd` at every boot, and ssh was refused through several boots and upgrades (cleared by hand). Clear `/run` at boot (or mount a ramfs on it), or check the pid is the service's supervisor.~~ Done by #446 (a fresh ramfs on `/run` at every boot; a pid file records the start time and is checked against the supervisor's cmdline; U14).
 - **USR-9** usability, S. The quiet screen shows init's and the services' lines as they print them: there is no one line per service started or failed, as a Linux distribution's boot has.
 - ~~**USR-10** nice-to-have, S. BusyBox `passwd` warns `can't lock '/etc/shadow': Invalid argument` (and `/etc/passwd`), and syslogd logs it as `auth.err`: fcntl record locks are refused (EINVAL). The password is changed all the same (the landing terminal's second PR). The VFS has byte-range locks since VFS-13, owned by the open file: `F_OFD_SETLK` and `flock` can be laid on them; classic `F_SETLK` is owned by the process and needs its own owner rule (every lock of the process on the file gone at any close of it).~~ Done 2026-12-23: `F_SETLK` and its kin, `F_OFD_*` and `flock` (`compat/linux/lxlock.cee`; docs/audit/2026-12-23-linux-locks-report.md).

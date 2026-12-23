@@ -350,6 +350,7 @@ int vm_user_protect(struct vm_space *space, uint64_t base, size_t size, vm_prot_
  * query and the maintenance. Call from the owning process's context;
  * the range must be inside the user window. */
 void vm_user_sync_icache(struct vm_space *space, uint64_t base, size_t size);
+void user_shootdown(struct vm_space *space, vaddr_t va, size_t len);   /* PTEs changed; the lock is dropped */
 
 /* Number of regions in a user space (tests). */
 unsigned vm_user_region_count(struct vm_space *space);

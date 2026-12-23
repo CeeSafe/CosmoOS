@@ -304,11 +304,8 @@ static void part(const char *name, void (*fn)(void))
     int before = g_failed;
     g_failed = 0;
     fn();
-    if (!g_failed) {
-        lx_puts("lxlock: ");
-        lx_puts(name);
-        lx_puts(" ok\n");
-    }
+    if (!g_failed)
+        lx_part_ok("lxlock", name);
     g_failed |= before;
 }
 

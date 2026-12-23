@@ -12,6 +12,9 @@ A fake clock, fake QEMU processes and fake logs drive the rule:
 - nothing at all twice: both killed and FirmwareStall raised;
 - the banner arriving only after the bound is too late: a stall;
 - the banner arriving during the last sleep before the bound is in time.
+And AfterRestart's: no restart, or one that reaches the loader, is left
+alone; one that does not is reset once, after the bound; another restart
+starts the time again; a second stall is not reset.
 """
 import os
 import sys
@@ -70,6 +73,27 @@ def check(cond, what):
     print(f"ok: {what}")
 
 
+def resets(log_at, until=200):
+    """When AfterRestart asks for a reset, given `log_at(t)`, the log at second t."""
+    w = fs.AfterRestart(30.0)
+    return [t for t in range(until) if w.look(bytearray(log_at(t)), float(t))]
+
+
+def after_restart():
+    boot = b"firmware " + fs.BANNER + b" v1\nkernel\n"
+    down = boot + b"[INFO] " + fs.RESTART + b" the reset register\n" + b"\x1b[2J\x1b[01;01H\x1b[=3h\r\n" * 5
+    check(resets(lambda t: boot) == [], "no restart: nothing to watch")
+    check(resets(lambda t: down if t > 5 else boot) == [36], "a restart and then nothing: reset after the bound, once")
+    check(resets(lambda t: down + (boot if t >= 34 else b"") if t > 5 else boot) == [], "a slow one in time is left alone")
+    check(resets(lambda t: down + (boot if t >= 50 else b"") if t > 5 else boot) == [36],
+          "the loader after the reset ends it")
+    check(resets(lambda t: down + (boot if t >= 20 else b"") + (down if t >= 100 else b"") if t > 5 else boot) == [130],
+          "a later restart starts the time again")
+    check(resets(lambda t: down + (b"cosmo$ " if t >= 7 else b"") if t > 5 else boot) == [],
+          "the line in a log that a test prints is followed by a prompt: left alone")
+    check(resets(lambda t: down + (down if t >= 50 else b"") if t > 5 else boot) == [36], "a second stall is not reset")
+
+
 def main():
     check(run([(3.0, None)]) == ("ok", False, 1, [False], 0), "the banner in time: one launch, no retry")
     check(run([(None, 5.0)]) == ("ok", False, 1, [False], 0), "QEMU exiting in time: no retry")
@@ -82,6 +106,7 @@ def main():
     check(run([(29.75, None), (1.0, None)]) == ("ok", False, 1, [False], 0),
           "a banner during the last sleep before the bound is in time (a final look at the deadline)")
     check(run([(None, None), (None, None)], handover=10.0)[0] == "stall", "a caller's shorter bound is used")
+    after_restart()
     print("PASS: firmware-stall")
 
 

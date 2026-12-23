@@ -154,7 +154,8 @@ The sync handler classifies `ESR_EL1.EC`: SVC (0x15) → the syscall path
 enabled around `syscall_dispatch(x8, args, frame)`, result to the frame's
 `x0`; an SVC from EL1 panics); instruction abort (0x20 from EL0, 0x21
 from EL1) and data abort (0x24, 0x25) → `ARCH_TRAP_PAGE_FAULT`; BRK
-(0x3C), breakpoint and watchpoint → `ARCH_TRAP_BREAKPOINT`; software
+(0x3C), breakpoint and watchpoint → `ARCH_TRAP_BREAKPOINT` (a program's
+is its `SIGTRAP`, sent from `arch_trap_unhandled`); software
 step (0x32/0x33) → `ARCH_TRAP_DEBUG`; unknown (0x00), illegal execution
 state (0x0E), trapped FP/SIMD (0x07, which no longer happens: FPEN is
 0b11 at every CPU's bring-up, so the instructions are allowed at EL0 and

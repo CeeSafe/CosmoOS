@@ -62,6 +62,18 @@ static inline void lx_puts(const char *s)
     sc3(LX_write, 1, s, lx_strlen(s));
 }
 
+/* "PROGRAM: PART ok", in one write: the kernel's own messages go to the same console, between writes. */
+static inline void lx_part_ok(const char *program, const char *part)
+{
+    const char *const pieces[] = { program, ": ", part, " ok\n" };
+    char line[64];
+    long n = 0;
+    for (int i = 0; i < 4; i++)
+        for (const char *p = pieces[i]; *p && n < (long)sizeof(line); p++)
+            line[n++] = *p;
+    sc3(LX_write, 1, line, n);
+}
+
 static inline void lx_exit(int code)
 {
     for (;;)

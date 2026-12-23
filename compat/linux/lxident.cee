@@ -70,6 +70,9 @@ extern "C" {
     const PROCESS_WAIT_NOHANG: u32 = 1;
     const PROCESS_WAIT_UNTRACED: u32 = 2;
     const PROCESS_WAIT_CONTINUED: u32 = 4;
+    const PROCESS_WAIT_NOEXIT: u32 = 8;
+    const PROCESS_WAIT_KEEP: u32 = 16;
+    const PROCESS_WAIT_GROUP: u32 = 32;
     const PRIV_CRED: u32 = 16;
     const CRED_NGROUPS_MAX: usize = 16;
     const EPERM: i32 = 1;
@@ -94,7 +97,7 @@ extern "C" {
     fn process_setgroups(groups: *u32, n: u32) -> i32;
     fn process_getrlimit(resource: u32, value: *mut u64) -> i32;
     fn process_setrlimit(resource: u32, value: u64) -> i32;
-    fn process_wait_child(pid: i32, flags: u32, pidOut: *mut u32, statusOut: *mut i32, usage: *mut cputime_pair) -> i32;
+    fn process_wait_child(pid: i32, flags: u32, who: *mut u32, statusOut: *mut i32, usage: *mut cputime_pair) -> i32;
     fn process_cpu_times(p: *mut process, mine: *mut cputime_pair, children: *mut cputime_pair);
     fn thread_cpu_times(mine: *mut cputime_pair);
     fn arch_set_tls_base(base: usize);
@@ -423,20 +426,30 @@ unsafe fn archPrctl(a: *mut syscall_args) -> i64 {
     return -EINVAL as i64; // LX_ARCH_SET_GS, LX_ARCH_GET_GS and anything else
 }
 
+// waitid's ids and options, and SIGCHLD's codes (linux/wait.h, asm-generic/siginfo.h).
+const P_ALL: i32 = 0;
+const P_PID: i32 = 1;
+const P_PGID: i32 = 2;
+const WEXITED: u32 = 4;
+const WNOWAIT: u32 = 0x01000000;
+const SIGCHLD: i32 = 17;
+const SIGCONT: i32 = 18;
+const CLD_EXITED: i32 = 1;
+const CLD_KILLED: i32 = 2;
+const CLD_STOPPED: i32 = 5;
+const CLD_CONTINUED: i32 = 6;
+
 /// Safety: the dispatcher's.
 @export("lx_wait4")
 unsafe fn wait4(a: *mut syscall_args) -> i64 {
     let pid = arg32(a, 0);
     let options = argU32(a, 2);
-    // Waiting for a process group -- pid 0 or a negative pgid -- is not built. Process groups themselves exist (the
-    // signals unit), so this is a gap in wait4 rather than in the kernel; it is named in
-    // docs/compat/linux/invariants.md and in the job-control report.
-    if (pid == 0 || pid < -1) {
-        return -ECHILD as i64;
-    }
-    var got: u32 = 0;
+    // Any child, one child, or one of a process group.
+    let group = pid == 0 || pid < -1;
+    let whom = if (pid == 0) ownGroup() else if (group) 0i32.wrappingSub(pid) else pid;
+    var who = [0u32; 2]; // the child's pid and real uid
     var status: i32 = 0;
-    var wf: u32 = 0;
+    var wf: u32 = if (group) PROCESS_WAIT_GROUP else 0;
     if ((options & LX_WNOHANG) != 0) {
         wf = wf | PROCESS_WAIT_NOHANG;
     }
@@ -448,15 +461,16 @@ unsafe fn wait4(a: *mut syscall_args) -> i64 {
     }
     var usage = [0u64; 2]; // a struct cputime_pair: a stopped or continued child reports none
     let rc = process_wait_child(
-        pid,
+        whom,
         wf,
-        borrow mut got as *mut u32,
+        borrow mut who as *mut [u32; 2] as *mut u32,
         borrow mut status as *mut i32,
         borrow mut usage as *mut [u64; 2] as *mut cputime_pair,
     );
     if (rc != 0) {
         return rc as i64;
     }
+    let got = who[0];
     if (got != 0 && arg(a, 1) != 0) {
         var w: i32 = lx_wait_status(status);
         if (copy_to_user(arg(a, 1), borrow w as *i32 as *void, 4) != 0) {
@@ -467,6 +481,92 @@ unsafe fn wait4(a: *mut syscall_args) -> i64 {
         return if (putRusage(arg(a, 3), usage) != 0) -EFAULT as i64 else got as i64;
     }
     return got as i64;
+}
+
+/// The caller's process group.
+/// Safety: in a process's thread.
+unsafe fn ownGroup() -> i32 {
+    var pgid: u32 = 0;
+    process_getpgid(0, borrow mut pgid as *mut u32);
+    return truncate<i32>(pgid);
+}
+
+/// waitid: as wait4, with the events to wait for named one by one, a siginfo for the answer, and WNOWAIT to leave the
+/// child as it is. There are no pidfds (P_PIDFD is -EINVAL).
+///
+/// Safety: the dispatcher's.
+@export("lx_waitid")
+unsafe fn waitid(a: *mut syscall_args) -> i64 {
+    let kind = arg32(a, 0);
+    let id = arg32(a, 1);
+    let options = argU32(a, 3);
+    if ((options & ~(LX_WNOHANG | LX_WUNTRACED | WEXITED | LX_WCONTINUED | WNOWAIT)) != 0 ||
+        (options & (LX_WUNTRACED | WEXITED | LX_WCONTINUED)) == 0 || kind < P_ALL || kind > P_PGID) {
+        return -EINVAL as i64;
+    }
+    let whom = if (kind == P_ALL) -1 else if (kind == P_PGID && id == 0) ownGroup() else id;
+    if ((kind == P_PID && id <= 0) || (kind == P_PGID && id < 0)) {
+        return -EINVAL as i64;
+    }
+    var wf: u32 = if ((options & WEXITED) == 0) PROCESS_WAIT_NOEXIT else 0;
+    if (kind == P_PGID) {
+        wf = wf | PROCESS_WAIT_GROUP;
+    }
+    if ((options & LX_WNOHANG) != 0) {
+        wf = wf | PROCESS_WAIT_NOHANG;
+    }
+    if ((options & LX_WUNTRACED) != 0) {
+        wf = wf | PROCESS_WAIT_UNTRACED;
+    }
+    if ((options & LX_WCONTINUED) != 0) {
+        wf = wf | PROCESS_WAIT_CONTINUED;
+    }
+    if ((options & WNOWAIT) != 0) {
+        wf = wf | PROCESS_WAIT_KEEP;
+    }
+    var who = [0u32; 2]; // the child's pid and real uid
+    var status: i32 = 0;
+    var usage = [0u64; 2]; // a struct cputime_pair
+    let rc = process_wait_child(
+        whom,
+        wf,
+        borrow mut who as *mut [u32; 2] as *mut u32,
+        borrow mut status as *mut i32,
+        borrow mut usage as *mut [u64; 2] as *mut cputime_pair,
+    );
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let got = who[0];
+    if (arg(a, 2) != 0) {
+        var si = [0i32; 32]; // a siginfo: signo, errno, code, a pad; the child's pid, uid and status. Zeros for none
+        if (got != 0) {
+            let w = truncate<u32>(lx_wait_status(status));
+            si[0] = SIGCHLD;
+            si[4] = truncate<i32>(got);
+            si[5] = truncate<i32>(who[1]);
+            if (w == 0xFFFF) {
+                si[2] = CLD_CONTINUED;
+                si[6] = SIGCONT;
+            } else if ((w & 0xFF) == 0x7F) {
+                si[2] = CLD_STOPPED;
+                si[6] = truncate<i32>((w >> 8) & 0xFF);
+            } else if ((w & 0x7F) == 0) {
+                si[2] = CLD_EXITED;
+                si[6] = truncate<i32>((w >> 8) & 0xFF);
+            } else {
+                si[2] = CLD_KILLED;
+                si[6] = truncate<i32>(w & 0x7F);
+            }
+        }
+        if (copy_to_user(arg(a, 2), borrow si as *[i32; 32] as *void, 128) != 0) {
+            return -EFAULT as i64;
+        }
+    }
+    if (got != 0 && arg(a, 4) != 0 && putRusage(arg(a, 4), usage) != 0) {
+        return -EFAULT as i64;
+    }
+    return 0;
 }
 
 /// A user/system pair (a struct cputime_pair's two words) written to user memory as a struct lx_rusage: the times

@@ -4484,6 +4484,15 @@ See the [history index](README.md).
     everyone who logged in.
   - `make test-ports`, step t, expects the new version.
   - Report: `docs/audit/2026-12-23-ceessh-0.1.1-report.md`.
+- **A firmware that never comes back from a restart** (2026-12-23,
+  `reset-stall`):
+  - TEST-21: six CI and local runs failed where OVMF printed nothing after a
+    reboot inside one QEMU. The multi-boot tests reset such a machine once
+    more, as they did for a stall at launch, and keep its registers.
+  - `tests/boot/firmware_stall.py`, `stall_diag.py`, `install_test.py`;
+    `tools/restart-stall-probe.py`.
+  - Backlog TEST-21 narrowed to the firmware's own cause.
+  - Report: `docs/audit/2026-12-23-reset-stall-report.md`.
 - **A self-test's count of threads** (2026-12-23, `thread-baseline`):
   - TEST-18: `sched-restore-loop` five times, and `mutex` once, waited for the
     machine's thread count to come back to one that included a thread the test
@@ -4492,6 +4501,13 @@ See the [history index](README.md).
   - `tools/selftest-thread-baseline-probe.py`.
   - Backlog TEST-18 closed.
   - Report: `docs/audit/2026-12-23-thread-baseline-report.md`.
+- **A program's own breakpoint on AArch64** (2026-12-23, `user-breakpoint`):
+  - SEC-19: `brk` in a program reached `arch_trap_unhandled`, which panicked
+    for every exception on AArch64. It is `SIGTRAP`, as `int3` is on x86-64.
+  - The boot test's `trap` section runs on AArch64 too, and holds `ud` and
+    `bp` on both; `tools/user-breakpoint-probe.py`.
+  - Backlog SEC-19 opened and closed.
+  - Report: `docs/audit/2026-12-23-user-breakpoint-report.md`.
 - **A completion's drain against a disk's removal** (2026-12-23,
   `blk-remove-race`):
   - BLK-13: a completion gave the next waiting bio to the driver without
@@ -4502,6 +4518,30 @@ See the [history index](README.md).
     driver's submit; `tools/blk-drain-removal-probe.py`.
   - Backlog BLK-13 opened and closed.
   - Report: `docs/audit/2026-12-23-blk-drain-removal-report.md`.
+- **The everyday Linux calls** (2026-12-23, `linux-calls`):
+  - `sendfile`, `copy_file_range`, `preadv` and `pwritev` with their second
+    forms, `fallocate`, `truncate`, `fadvise64`, `readahead`,
+    `sync_file_range`, `syncfs` (`compat/linux/lxcopy.cee`).
+  - Scheduling policies, `getcpu`, `membarrier`'s query, `mlock`,
+    `personality`, `capget`, `capset`, `close_range`, the extended attribute
+    calls (`lxmore.cee`); `waitid` and `wait4` for a process group,
+    `rt_sigtimedwait`, `renameat2`, `faccessat2`, `prctl`'s names.
+  - `access` checks permissions; `MADV_DONTNEED` gives pages back as zeros.
+  - Native: `PROCESS_WAIT_NOEXIT`, `PROCESS_WAIT_KEEP`, a group in
+    `process_wait_child`; `vfs_grow`, `vfs_rename_new`.
+  - `lxcalls` (rc.linux), which passes on Linux too.
+  - Backlog LX-35, LX-36 and LX-37 opened.
+  - Report: `docs/audit/2026-12-23-linux-calls-report.md`.
+- **Device files, `/proc/self/maps` and `/proc/sys`** (2026-12-23,
+  `linux-devices`):
+  - `/dev/random`, `/dev/urandom`, `/dev/full`, `/dev/shm`, `/dev/fd` and the
+    standard descriptors' names (`kernel-services/vfs/devnodes.cee`);
+    `vfs_reopen`.
+  - `/proc/<pid>/maps`, `statm`, `comm` and `mounts`, and `/proc/sys`
+    (`kernel-services/filesystem/procfs/procmore.cee`), which revises P2.
+  - `lxdev` (rc.linux), which passes on Linux too.
+  - Backlog USR-7 closed; LX-38 opened.
+  - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
 - **Sequence numbers in two self-tests** (2026-12-23, `tcp-test-wrap`):
   - NET-33: `net-tcp-rfc5961` and `net-icmp-limit` did plain sums with TCP's
     sequence numbers, which begin at random and wrap. About one boot in 40,000

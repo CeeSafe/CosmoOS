@@ -50,6 +50,7 @@ extern "C" {
         cache_limit_pages: AtomicU64;
     }
     struct vnode {
+        size: u64;
         obj: kobject;
         mnt: *mut mount;
         @cname("type") kind: u32;
@@ -394,6 +395,21 @@ unsafe fn ftruncate(vn: *mut vnode, size: u64) -> i32 {
     return truncateLocked(vn, size);
 }
 
+/// Makes a regular file at least `size` bytes long, and never shorter: fallocate's growth, which must not cut what
+/// another writer added meanwhile. As vfs_ftruncate, a descriptor open for writing is the caller's leave.
+/// Safety: `vn` is a regular file's vnode the caller holds; no vnode lock held.
+@export("vfs_grow")
+unsafe fn grow(vn: *mut vnode, size: u64) -> i32 {
+    mutex_lock(lockOf(vn));
+    let ops = opsOf(vn);
+    let rc = if (Ptr.toBorrow(vn as *vnode).size >= size) 0
+        else if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
+        else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
+        else Ptr.toBorrow(ops).truncate(vn, size);
+    mutex_unlock(lockOf(vn));
+    return rc;
+}
+
 /// Safety: as vfs_mkdir.
 @export("vfs_truncate")
 unsafe fn truncate(start: *mut vnode, path: *CChar, size: u64) -> i32 {
@@ -430,7 +446,19 @@ unsafe fn rename(start: *mut vnode, oldpath: *CChar, newpath: *CChar) -> i32 => 
 /// however they were reached.
 /// Safety: each start null or a directory the caller holds; both paths NUL-terminated; no vnode lock held.
 @export("vfs_rename2")
-unsafe fn rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32 {
+unsafe fn rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32 =>
+    renameFrom(ostart, oldpath, nstart, newpath, false);
+
+/// vfs_rename2 that never replaces: -EEXIST when the new name is taken, whatever has it (Linux's RENAME_NOREPLACE).
+/// Safety: as vfs_rename2.
+@export("vfs_rename_new")
+unsafe fn renameNew(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32 =>
+    renameFrom(ostart, oldpath, nstart, newpath, true);
+
+/// Safety: as vfs_rename2.
+unsafe fn renameFrom(
+    ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar, onlyNew: bool,
+) -> i32 {
     var odir = 0 as *mut vnode;
     var ndir = 0 as *mut vnode;
     var olast: [u8; 256] = [0; 256];
@@ -463,7 +491,7 @@ unsafe fn rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpa
         let mnt = mountOf(odir);
         let renameLock = borrow mut Ptr.toBorrowMut(mnt).rename_lock as *mut mutex;
         mutex_lock(renameLock);
-        rc = renameLocked(odir, oname, olen, ndir, nname, nlen);
+        rc = renameLocked(odir, oname, olen, ndir, nname, nlen, onlyNew);
         mutex_unlock(renameLock);
     }
     vnode_put(ndir);
@@ -481,6 +509,7 @@ unsafe fn renameLocked(
     ndir: *mut vnode,
     nname: *CChar,
     nlen: usize,
+    onlyNew: bool,
 ) -> i32 {
     var rc: i32 = 0;
     var attempt: u32 = 0;
@@ -541,7 +570,9 @@ unsafe fn renameLocked(
             ) != 0) {
                 rc = -EACCES; // moving a directory rewrites its ".."
             } else if (opLookup(ndir, nname, nlen, borrow mut replaced as *mut *mut vnode) == 0) {
-                if (replaced == victim) {
+                if (onlyNew) {
+                    rc = -EEXIST;
+                } else if (replaced == victim) {
                     rc = 0; // same entry: nothing to do
                 } else if (kindOf(replaced) == VNODE_DIR && kindOf(victim) != VNODE_DIR) {
                     rc = -EISDIR;

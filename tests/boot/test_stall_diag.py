@@ -2,7 +2,9 @@
 """stall_diag.capture against a fake QMP server (docs/testing/flakes.md,
 "The kernel stopped in the firmware's RNG call"): the HMP commands it
 sends, the virtio-rng device it finds in `info virtio` and asks about, and
-that a missing socket is written down rather than raised. No QEMU runs.
+that a missing socket is written down rather than raised; and what
+install_test.Boot does with a firmware that stalls after a restart. No QEMU
+runs.
 """
 
 import json
@@ -11,8 +13,11 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import firmware_stall  # noqa: E402
+import install_test  # noqa: E402
 import stall_diag  # noqa: E402
 
 FAILURES = []
@@ -32,6 +37,7 @@ ANSWERS = {
     "info status": "VM status: running\n",
     "info cpus": "* CPU #0: thread_id=1\n  CPU #1: thread_id=2\n",
     "info virtio": f"/machine/peripheral-anon/device[1]/virtio-backend [virtio-serial]\n{RNG} [virtio-rng]\n",
+    "info registers -a": "CPU#0\nRIP=000000000013a0f4 RFL=00000012\nCPU#1\nRIP=000000003f1c2b10 RFL=00000046\n",
 }
 
 
@@ -47,10 +53,41 @@ def serve(listener, seen):
         else:
             cmd = req["arguments"]["command-line"]
             seen.append(cmd)
-            reply = {"return": ANSWERS.get(cmd, f"answer to {cmd}\n")}
+            reply = {"return": "" if cmd in ("system_reset", "cont") else ANSWERS.get(cmd, f"answer to {cmd}\n")}
         f.write(json.dumps(reply) + "\n")
         f.flush()
     conn.close()
+
+
+class Running:
+    def poll(self):
+        return None
+
+
+def restart_stall(d):
+    """A Boot whose log ends with the kernel's restart: the watch looks at the CPUs, resets the machine, and gives the
+    deadline back what it waited."""
+    sock = os.path.join(d, "qmp2")
+    out = os.path.join(d, "restart.log")
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(sock)
+    listener.listen(1)
+    first, second = [], []
+
+    def two():
+        serve(listener, first)
+        serve(listener, second)
+
+    threading.Thread(target=two, daemon=True).start()
+    b = install_test.Boot.__new__(install_test.Boot)
+    b.name, b.lock, b.qmp_path = "fake", threading.Lock(), sock
+    b.buf = bytearray(b"[INFO] " + firmware_stall.RESTART + b" the reset register\n\x1b[2J")
+    b.deadline = was = time.monotonic() + 100
+    b._watch_restarts(Running(), out, handover_s=0.3, poll_s=0.05)
+    check("info registers -a" in first and "=== info cpus" in open(out).read(), "what the CPUs did is written down first")
+    check(stall_diag.where(out)[:2] == ["000000000013a0f4", "000000003f1c2b10"], "and where they stood is in the job's log")
+    check(second == ["system_reset", "cont"], f"the machine is reset and runs ({second})")
+    check(b.deadline >= was + 0.3, "the deadline gets the wait back")
 
 
 def main():
@@ -79,6 +116,8 @@ def main():
     gone = os.path.join(d, "gone")
     stall_diag.capture(gone, out)
     check(open(out).read().startswith("capture failed:"), "no socket: written down, not raised")
+    check(not stall_diag.reset(gone), "no socket: no reset")
+    restart_stall(d)
     print(f"test_stall_diag: {CHECKS - len(FAILURES)} of {CHECKS} checks passed")
     return 1 if FAILURES else 0
 

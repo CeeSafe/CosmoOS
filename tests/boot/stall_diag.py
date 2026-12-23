@@ -15,6 +15,7 @@ the serial log. Shared by tests/boot/install_test.Boot's boots.
 """
 
 import json
+import re
 import socket
 import time
 
@@ -30,18 +31,41 @@ def _hmp(f, line):
             return f"(error: {reply['error'].get('desc', reply['error'])})\n"
 
 
+def _connect(sock_path, timeout):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    f = s.makefile("rw")
+    json.loads(f.readline())   # the greeting
+    f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n")
+    f.flush()
+    json.loads(f.readline())
+    return s, f
+
+
+def reset(sock_path, timeout=20):
+    """Reset the machine as its button does, and let it run if it was
+    stopped. True if QEMU took both."""
+    try:
+        s, f = _connect(sock_path, timeout)
+        said = _hmp(f, "system_reset") + _hmp(f, "cont")
+        s.close()
+        return said.strip() == ""
+    except (OSError, ValueError):
+        return False
+
+
+def where(out_path):
+    """Each processor's program counter in what capture() wrote, for one line of a log that a passing job keeps."""
+    with open(out_path) as f:
+        return re.findall(r"\b(?:RIP|EIP|PC)=([0-9a-f]+)", f.read())
+
+
 def capture(sock_path, out_path, timeout=20):
     """Best effort: any failure is written to `out_path` and swallowed."""
     with open(out_path, "w") as out:
         try:
-            s = socket.socket(socket.AF_UNIX)
-            s.settimeout(timeout)
-            s.connect(sock_path)
-            f = s.makefile("rw")
-            json.loads(f.readline())   # the greeting
-            f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n")
-            f.flush()
-            json.loads(f.readline())
+            s, f = _connect(sock_path, timeout)
             lines = ["info status", "info cpus", "info registers -a"]
             for line in lines:
                 out.write(f"=== {line}\n{_hmp(f, line)}\n")

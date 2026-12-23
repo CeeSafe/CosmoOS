@@ -103,9 +103,10 @@ static void handle_sync(struct arch_trap_frame *frame, bool from_user)
     uint64_t elr = frame->elr;
     interrupt_dispatch((unsigned)frame->vector, frame);
     /* BRK is a fault-class exception: ELR points at the instruction. The
-     * contract (x86's int3 is a trap) is that execution resumes after the
-     * breakpoint unless the handler moved the PC itself. */
-    if (ec == ESR_EC_BRK64 && frame->elr == elr)
+     * contract (x86's int3 is a trap) is that the kernel resumes after its
+     * breakpoint unless the handler moved the PC itself. A program's stays
+     * at the instruction, as Linux leaves it. */
+    if (!from_user && ec == ESR_EC_BRK64 && frame->elr == elr)
         frame->elr += 4;
     return_to_user_check(frame);
 }
@@ -258,6 +259,9 @@ void arch_trap_frame_dump(const struct arch_trap_frame *f)
 
 void arch_trap_unhandled(unsigned vector, struct arch_trap_frame *frame)
 {
+    /* A program's own BRK, the one kind of its exceptions that no handler claims (process.c). */
+    if (vector == VEC_SYNC_BASE + ARCH_TRAP_BREAKPOINT && arch_trap_frame_is_user(frame) && process_current() != NULL)
+        return process_user_trap(vector, frame, SIGTRAP, 1);
     if (arch_trap_is_exception(vector))
         panic_frame(frame, "unhandled exception %u (%s)", vector, arch_trap_name(vector));
     uint64_t count = __atomic_add_fetch(&g_unhandled, 1u, __ATOMIC_RELAXED);

@@ -540,6 +540,23 @@ LINUXTEST_MARKERS = [
     r"^lxlock: ioctl ok$",
     r"^lxlock: clock ok$",
     r"^lxlock: ok$",
+    # lxcalls: the calls everyday programs make past reading and writing.
+    r"^lxcalls: copy ok$",
+    r"^lxcalls: size ok$",
+    r"^lxcalls: names ok$",
+    r"^lxcalls: wait ok$",
+    r"^lxcalls: sched ok$",
+    r"^lxcalls: memory ok$",
+    r"^lxcalls: caps ok$",
+    r"^lxcalls: socket ok$",
+    r"^lxcalls: ok$",
+    # lxdev: the files programs open in /dev and /proc.
+    r"^lxdev: devices ok$",
+    r"^lxdev: shm ok$",
+    r"^lxdev: names ok$",
+    r"^lxdev: maps ok$",
+    r"^lxdev: settings ok$",
+    r"^lxdev: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves
@@ -1303,6 +1320,8 @@ def main():
     # kernel stack, roadmap M2): the check runs only when the scratch disk
     # holds the kernel tests' cosmofs, which it always does in a debug
     # boot, so its absence means it was skipped, not passed.
+    if want_selftest and "usertest: user exceptions ok" not in lines:
+        failures.append("missing marker: usertest: user exceptions ok")
     if want_selftest and not any(re.search(r"^usertest: cosmofs compressed a file committed from user mode$", ln)
                                  for ln in lines):
         failures.append("missing marker: usertest: cosmofs compressed a file committed from user mode")

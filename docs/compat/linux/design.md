@@ -289,6 +289,90 @@ the exclusive lock would otherwise wait for each other.
 - **Not built:** `EDEADLK` for processes that wait for each other
   (LX-33), and locks on a descriptor that is no file (`-EINVAL`).
 
+### Copies and sizes (`lxcopy.cee`)
+
+`sendfile` and `copy_file_range` read the source with `file_pread` into the
+syscall layer's bounce (64 KiB) and hand each piece to the target: the
+object's `write` for `sendfile`, so a socket, a pipe and a terminal do, and
+`file_pwrite` for `copy_file_range`. Nothing is shared or spliced; what the
+calls save a program is its own buffer and half the system calls. A write
+that takes less than it was given ends the copy with what went. An offset
+the program names is read first and written back after, and the file's
+position is then not touched.
+
+`copy_file_range` within one file refuses ranges that meet (`-EINVAL`), and
+bounds the count by what the source has left first, so a count of "all of
+it" is no overlap by itself.
+
+`fallocate` keeps no promise it cannot: cosmofs writes every block to a
+fresh place, so blocks set aside for a file would not be the ones a later
+write uses. What it does is what callers use it for: the file is at least
+that long afterwards (`vfs_grow`, never shorter), and a disk without the
+room says `-ENOSPC` now. `FALLOC_FL_PUNCH_HOLE` and
+`FALLOC_FL_ZERO_RANGE` write zeros: the bytes read as Linux's would, and the
+space is not given back (LX-35). Collapsing and inserting ranges are
+`-EOPNOTSUPP`, which programs take for a filesystem without them.
+
+`fadvise64`, `readahead` and `sync_file_range` check what they are given and
+do no more (the last, a whole `fsync`).
+
+### Smaller calls (`lxmore.cee`, `lxident.cee`, `sigcalls.cee`)
+
+`lx_more` takes the calls the C table has no line for, by number, from
+`lx_unknown`.
+
+- **Scheduling policies.** There is one, so `SCHED_OTHER`, `SCHED_BATCH` and
+  `SCHED_IDLE` are accepted at priority 0 and read back as `SCHED_OTHER`; a
+  real-time policy is `-EPERM`, what Linux answers a process without the
+  privilege, and programs go on without it.
+- **Capabilities.** The kernel has six privileges
+  (`docs/kernel/security/design.md`), and each stands for a set of Linux's
+  capabilities, whole. `capget` shows the sets of the privileges a process
+  has. `capset` refuses one it has not (`-EPERM`), and gives up for good every
+  privilege of which no capability stays permitted; one that keeps a part
+  keeps the whole, and `capget` says so. The process's threads share them,
+  where Linux has a set for each thread.
+- **`mlock` and its kin** check the range and agree: nothing is ever swapped.
+- **Extended attributes** are kept by no filesystem here: a list is empty and
+  the rest `-EOPNOTSUPP`, which `ls`, `cp` and `tar` take in their stride
+  where `-ENOSYS` made them complain.
+- **`waitid`** is `process_wait_child` with what the caller did not ask for
+  left out (`PROCESS_WAIT_NOEXIT`) and, for `WNOWAIT`, nothing collected
+  (`PROCESS_WAIT_KEEP`). The core gives back the child's real uid with its
+  pid, for `si_uid`.
+- **`rt_sigtimedwait`** takes a pending signal of its set as a signalfd does,
+  and otherwise waits for one until its time is out: one end for the whole
+  call, however often another thread takes the signal first.
+- **`preadv`, `pwritev` and their second forms** hold one file through the
+  whole vector and its sync, so a descriptor closed and used again meanwhile
+  splits no call in two. `sendfile` and `copy_file_range` without an offset
+  read the file's position at the start and set it at the end; two at once on
+  one open file may copy the same bytes, as on Linux, which takes no lock
+  there either (and a lock held while a slow socket takes the bytes would stop
+  every other reader of the file).
+- **`prctl(PR_SET_NAME)`** names the calling thread, and the process too when
+  that is its first thread: what `/proc` and `ps` show.
+- **`madvise(MADV_DONTNEED)`** on private anonymous memory takes the pages
+  out of the tables and gives them back, 32 at a time under the space's
+  lock; the next touch finds zeros. Allocators (jemalloc, Go's) count on
+  that instead of clearing memory themselves. The mappings are not touched,
+  so an `mprotect` or `munmap` by another thread meanwhile stands. Other
+  advice changes nothing.
+- **`faccessat` and `access`** check the permission bits against the real user
+  and group, `AT_EACCESS` against the effective ones. They answered 0 for any
+  name that resolved.
+
+### A descriptor by its name (`lxio.cee`)
+
+A shell hands a program `<(command)` as `/dev/fd/63`, and scripts write to
+`/dev/stderr`. The link in `/proc/self/fd` names a terminal or a directory
+by a path, and the walk takes it. What has no path is opened by `openOwn`,
+as Linux opens it: a regular file or a memory file again, from its start and
+with its permissions checked, its name gone or not (`vfs_reopen`); a pipe by
+the end the descriptor has, which must allow what is asked (`-EACCES`); a
+socket is `-ENXIO`. The name must be there: in a root without `/dev` it is
+not. Another process's `/proc/<pid>/fd` is walked as text only.
+
 ### Interface ioctls (`netioctl.cee`; shell completeness S1)
 
 BusyBox's `ifconfig` asks about interfaces through netdevice(7)'s

@@ -388,10 +388,7 @@ void arch_trap_unhandled(unsigned vector, struct arch_trap_frame *frame)
 {
     if (arch_trap_is_exception(vector)) {
         if (arch_trap_frame_is_user(frame) && process_current() != NULL) {
-            int sig = user_exception_signal(vector);
-            struct signal_info info = { .sig = sig, .source = SIGSRC_FAULT, .fault_addr = frame->rip, .code = 1 };
-            kdebug("x86: user %s at %p: signal %d", arch_trap_name(vector), (void *)frame->rip, sig);
-            signal_send_thread(thread_current(), sig, &info);
+            process_user_trap(vector, frame, user_exception_signal(vector), 1);
             return;
         }
         panic_frame(frame, "unhandled exception %u (%s)", vector, arch_trap_name(vector));

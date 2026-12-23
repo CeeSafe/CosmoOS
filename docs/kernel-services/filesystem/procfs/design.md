@@ -70,11 +70,14 @@ is readable by anything.
   /proc/<pid>/cmdline    argv, NUL-separated
   /proc/<pid>/environ    envp as exec gave it (shell completeness S3)
   /proc/<pid>/cwd, root, exe   links: where it stands and what it runs (S3)
+  /proc/<pid>/maps       its memory, a line per region (the linux-devices unit)
+  /proc/<pid>/statm, comm, mounts   its size in pages, its name, the mounts
   /proc/self             a link to the reader's own directory
   /proc/meminfo, stat, loadavg, uptime, mounts, version, cpuinfo
                          the system files (P4)
   /proc/net/dev, route, arp, tcp, tcp6, udp, udp6, if_inet6
                          the network stack's tables (P4, shell completeness S1)
+  /proc/sys/...          the few settings programs read before they start
 ```
 
 A file's text is at most a page, except a `/proc/net` file's: a line
@@ -222,6 +225,29 @@ Opening a file of a process that has already gone gives `ESRCH`: the
 path resolved, the process did not, and saying so is more useful than a
 zero-length read that looks like an idle process.
 
+## The memory map and `/proc/sys` (`procmore.cee`)
+
+Both were left out of the first design, and both came in on 2026-12-23 by
+P4's own rule: Linux programs open them by these paths and find the facts
+nowhere else. glibc reads `/proc/self/maps` for the main thread's stack
+(`pthread_getattr_np`), and collectors, sanitizers and debuggers for the
+rest; Python, Go, Java and Redis read files under `/proc/sys`.
+
+**The map** is copied region by region under the process's lock and its
+space's, as the sizes are, and written out with neither held; a map that
+outgrew the copy's room is copied again. The lock is held for a walk of the
+regions and never for a read. A line has Linux's columns. A file's mapping
+shows its device and inode and no path, because a vnode keeps no name; the
+stack, the heap and the signal trampoline are named. The addresses are what
+address-space randomisation hides, so the open has `environ`'s rule (P5).
+
+**`/proc/sys`** is a tree from one table of names. It is a second spelling
+of some of what `sysctl` says, which P2 is against, and is there for the
+programs that know no other: each file says this kernel's own value in
+Linux's words, or the nearest true one (`overcommit_memory` is 1, because
+memory is taken as it is touched and never counted before). Nothing in it
+can be written; an operator's settings stay `sysctl`'s.
+
 ## Not done here
 
 `/sys` is not added. Section 56 names it as possible, not required, and
@@ -229,6 +255,6 @@ there is nothing to put in it that `sysctl` does not already hold with a
 curated name list; a second empty namespace is not observability.
 
 Also absent, each because the kernel does not keep the fact or cannot
-read it safely: a process's memory map, and anything that would require
+read it safely: `smaps`, and anything that would require
 holding a lock across a read of user-controlled length. The argument vector is kept, cut at 256 bytes
 (`PROCESS_CMDLINE_MAX`), at spawn and exec, and inherited by a fork.
