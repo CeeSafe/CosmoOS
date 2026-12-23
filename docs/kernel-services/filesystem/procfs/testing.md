@@ -22,9 +22,14 @@ covers what the files say and what the namespace refuses:
   smaller than init's; `uptime` is a number; `mounts` has `/` and
   `/proc procfs`; `/proc` lists `meminfo` and `mounts`; `version` starts
   `Linux version 6.0.0-cosmo ` and `cpuinfo` with `processor\t: 0`.
-- `/proc/kallsyms`, `/proc/self/maps`, `/proc/0`, `/proc/01` and
+- `/proc/kallsyms`, `/proc/self/smaps`, `/proc/0`, `/proc/01` and
   `/proc/99999` are all `ENOENT`. `01` matters: a name that is not a
   pid must miss rather than be rounded into one.
+- `lxdev` (`docs/compat/linux/testing.md`) reads `maps`, `statm`, `comm`,
+  `mounts` and `/proc/sys` as a Linux program does: its own code, data and
+  stack are each in a line of the map with the right modes, and a range it
+  unmapped is in none. `tests/host/test_procfs.c` renders maps of random
+  address spaces, past the room a first copy has.
 - BusyBox's scripted test (`tests/busybox/ash.sh`) runs the programs
   that read these files: `free`, `df /`, `uptime`, `top -b -n 1`; and,
   since shell completeness S3, `ps` (a background `sleep` with its pid,

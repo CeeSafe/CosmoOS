@@ -220,9 +220,11 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/input/display.c \
 	kernel-services/vfs/mountns.c \
 	kernel-services/filesystem/procfs/procfs.c \
+	kernel-services/filesystem/procfs/procmore.c \
 	kernel-services/vfs/pagecache.c \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \
+	kernel-services/vfs/devnodes.c \
 	kernel-services/vfs/vfstest_base.c \
 	kernel-services/vfs/vfstest_mount.c \
 	kernel-services/vfs/vfstest_dev.c \

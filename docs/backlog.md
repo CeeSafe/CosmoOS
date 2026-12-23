@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 16 | 7 | 30 |
+| Linux personality | 7 | 0 | 16 | 8 | 31 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 1 | 7 | 9 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -50,10 +50,10 @@ Open lines (struck lines are not counted):
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 11 | 1 | 2 | 14 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
-| Commands | 1 | 0 | 6 | 1 | 8 |
+| Commands | 1 | 0 | 5 | 1 | 7 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **55** | **108** | **230** |
+| **all** | **44** | **23** | **54** | **109** | **230** |
 
 ## Block devices
 
@@ -229,6 +229,7 @@ Open lines (struck lines are not counted):
 - **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
 - **LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.
 - **LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.
+- **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
 
 ## Lock validator and concurrency
 
@@ -401,7 +402,7 @@ Open lines (struck lines are not counted):
 - **USR-4** usability, S. `/etc/fstab` cannot name `LABEL=` or `UUID=`.
 - **USR-5** nice-to-have, S. No `xz` compressor; `syslogd` keeps no file or ring; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
 - **USR-6** correctness, S. `cosmo-sh` hands the terminal to a foreground job as its last stage is spawned (COSMO_SPAWN_FOREGROUND), so the group holds every stage when it takes ^C; the earlier stages of a pipeline start in the background for the moment the spawns take, and one that checks the terminal at its first instruction can still stop itself. A start barrier (spawn stopped, continue the group) would close it (Codex on #424).
-- **USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).
+- ~~**USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).~~ Done 2026-12-23 (`kernel-services/vfs/devnodes.cee`; docs/audit/2026-12-23-linux-devices-report.md).
 - ~~**USR-8** correctness, S. On the installed system `/run/svc` is on the root disk and nothing clears it at boot, so a pid file outlives its service; `svc`'s `running()` trusts any pid `kill(p, 0)` can signal, and a boot where another process has that pid says `svc: dropbear is already running` and never starts it. Seen on the Parallels VM 2026-10-23: `dropbear.pid` held 13 from 2026-10-22, pid 13 was `syslogd` at every boot, and ssh was refused through several boots and upgrades (cleared by hand). Clear `/run` at boot (or mount a ramfs on it), or check the pid is the service's supervisor.~~ Done by #446 (a fresh ramfs on `/run` at every boot; a pid file records the start time and is checked against the supervisor's cmdline; U14).
 - **USR-9** usability, S. The quiet screen shows init's and the services' lines as they print them: there is no one line per service started or failed, as a Linux distribution's boot has.
 - ~~**USR-10** nice-to-have, S. BusyBox `passwd` warns `can't lock '/etc/shadow': Invalid argument` (and `/etc/passwd`), and syslogd logs it as `auth.err`: fcntl record locks are refused (EINVAL). The password is changed all the same (the landing terminal's second PR). The VFS has byte-range locks since VFS-13, owned by the open file: `F_OFD_SETLK` and `flock` can be laid on them; classic `F_SETLK` is owned by the process and needs its own owner rule (every lock of the process on the file gone at any close of it).~~ Done 2026-12-23: `F_SETLK` and its kin, `F_OFD_*` and `flock` (`compat/linux/lxlock.cee`; docs/audit/2026-12-23-linux-locks-report.md).

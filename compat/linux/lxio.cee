@@ -6,8 +6,9 @@
 // object's write is a C function pointer in its kobject_io_type, called through.
 
 @header(
-    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h", "kernel/syscall.h",
-    "kernel/uaccess.h", "kernel/vfs.h", "uapi/cosmo/syscall.h", "convert.h", "linux_abi.h", "linux_internal.h",
+    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h", "kernel/socket.h",
+    "kernel/string.h", "kernel/syscall.h", "kernel/tty.h", "kernel/uaccess.h", "kernel/vfs.h", "uapi/cosmo/syscall.h",
+    "convert.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
     struct syscall_args {
@@ -26,6 +27,7 @@ extern "C" {
         cap: usize;
         heap: bool;
     }
+    struct socket;
     struct vnode {
         @cname("type")
         kind: u32;
@@ -61,6 +63,10 @@ extern "C" {
     const EINVAL: i32 = 22;
     const ESPIPE: i32 = 29;
 
+    const ENOENT: i32 = 2;
+    const ENXIO: i32 = 6;
+    const EACCES: i32 = 13;
+    fn strlen(s: *CChar) -> usize;
     fn process_current() -> *mut process;
     fn user_range_ok(addr: u64, len: usize) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
@@ -74,6 +80,13 @@ extern "C" {
     fn handle_close(t: *mut handle_table, h: i32) -> i32;
     fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
     fn file_put(f: *mut file);
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn handle_get(t: *mut handle_table, h: i32, rightsOut: *mut u32) -> *mut kobject;
+    fn socket_from_kobject(obj: *mut kobject) -> *mut socket;
+    fn tty_name_of_open(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_reopen(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32;
+    fn vnode_get(vn: *mut vnode);
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
     fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
@@ -316,6 +329,96 @@ unsafe fn writev(a: *mut syscall_args) -> i64 {
     return if (g.done > 0) g.done else g.rc;
 }
 
+/// The descriptor of the caller's own that `path` names -- /dev/fd/N, /proc/self/fd/N, /dev/stdin, /dev/stdout or
+/// /dev/stderr -- or -1.
+/// Safety: `path` is NUL-terminated.
+unsafe fn ownNamed(path: *CChar) -> i32 {
+    let s = Slice.fromRaw(path as *u8, strlen(path));
+    let std: [StringView; 3] = ["/dev/stdin", "/dev/stdout", "/dev/stderr"];
+    for (i in 0usize..3) {
+        if (sameBytes(s, std[i].bytes())) {
+            return truncate<i32>(i as u64);
+        }
+    }
+    let dirs: [StringView; 2] = ["/dev/fd/", "/proc/self/fd/"];
+    for (d in 0usize..2) {
+        let dir = dirs[d].bytes();
+        if (s.length > dir.length && s.length <= dir.length + 4 && sameBytes(s[0..dir.length], dir)) {
+            var n: i32 = 0;
+            for (i in dir.length..s.length) {
+                if (s[i] < 48 || s[i] > 57) {
+                    return -1;
+                }
+                n = n * 10 + (s[i] - 48) as i32;
+            }
+            return n;
+        }
+    }
+    return -1;
+}
+
+fn sameBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// An open of one of the caller's own descriptors by its name. The link in /proc names a terminal or a directory by a
+/// path, which the walk takes; what has no path is opened here as Linux opens it: a file again, from the start and
+/// with its permissions checked, and a pipe by the end the descriptor has, which must allow what is asked. A socket
+/// is -ENXIO. False when the walk is to find the name after all, as when nothing has it (a root without /dev).
+/// Safety: in a process's thread; `path` is NUL-terminated; `rc` writable.
+unsafe fn openOwn(path: *CChar, lxflags: u32, flags: u32, rc: *mut i64) -> bool {
+    let fd = ownNamed(path);
+    var link = 0 as *mut vnode;
+    if (fd < 0 || vfs_lookup_nofollow(0 as *mut vnode, path, borrow mut link as *mut *mut vnode) != 0) {
+        return false;
+    }
+    vnode_put(link);
+    var have: u32 = 0;
+    let obj = handle_get(handles(), fd, borrow mut have as *mut u32);
+    if (obj.isNull()) {
+        rc.write(-ENOENT as i64);
+        return true;
+    }
+    var name: [u8; 64] = [0; 64];
+    let acc = flags & COSMO_O_ACCMODE;
+    let need = (if (acc != COSMO_O_WRONLY) HANDLE_RIGHT_READ else 0) | (if (acc != COSMO_O_RDONLY) HANDLE_RIGHT_WRITE else 0);
+    let mark = if ((lxflags & LX_O_CLOEXEC) != 0) HANDLE_FLAG_CLOEXEC else 0;
+    var walk = false;
+    let f = file_from_kobject(obj); // no reference of its own: `obj` holds it
+    if (tty_name_of_open(obj, borrow mut name as *mut [u8; 64] as *mut CChar, 64) ||
+        (!f.isNull() && Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind == VNODE_DIR)) {
+        walk = true;
+    } else if (!f.isNull()) {
+        let vn = Ptr.toBorrow(f as *file).vn;
+        vnode_get(vn);
+        var opened = 0 as *mut file;
+        let e = vfs_reopen(vn, flags & (COSMO_O_CREAT ^ NOT), borrow mut opened as *mut *mut file);
+        if (e != 0) {
+            rc.write(e as i64);
+        } else {
+            let o = borrow mut Ptr.toBorrowMut(opened).obj as *mut kobject;
+            rc.write(handle_install_flags(handles(), o, HANDLE_RIGHT_OWNER | need, mark) as i64);
+            file_put(opened);
+        }
+    } else if (!socket_from_kobject(obj).isNull()) {
+        rc.write(-ENXIO as i64);
+    } else if ((need & have) != need) {
+        rc.write(-EACCES as i64);
+    } else {
+        rc.write(handle_install_flags(handles(), obj, have & (need | HANDLE_RIGHT_OWNER), mark) as i64);
+    }
+    kobject_put(obj);
+    return !walk;
+}
+
 /// The open itself, the paths in `path` (three buffers of VFS_PATH_MAX: the path, the base's name and the name the
 /// walk took).
 ///
@@ -331,6 +434,10 @@ unsafe fn openIn(path: *mut u8, dirfd: i64, upath: u64, lxflags: u32, mode: u32)
     var flags: u32 = 0;
     if (lx_open_flags(lxflags, borrow mut flags as *mut u32) < 0) {
         return -EINVAL as i64;
+    }
+    var again: i64 = 0;
+    if (openOwn(name0 as *CChar, lxflags, flags, borrow mut again as *mut i64)) {
+        return again;
     }
     // Creating, truncating or opening for writing puts data in through the base: it needs WRITE, as an entry change
     // does.

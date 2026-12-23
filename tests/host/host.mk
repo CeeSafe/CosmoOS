@@ -104,6 +104,7 @@ HOST_VFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/vfs/vfs_dir.c kernel-servic
 # /proc: the process table, terminals, handles, scheduler, clocks, memory figures, mounts, the network stack's
 # tables and the vnode cache are the test's.
 HOST_PROCFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/procfs/procfs.c \
+	kernel-services/filesystem/procfs/procmore.c \
 	kernel/core/printf.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_procfs.c
 HOST_INET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/inet.c kernel/ceesafe/ceesafe_rt_core.c \
@@ -750,7 +751,7 @@ $(HOST_OUT)/test_tap: $(call src_paths,$(HOST_TAP_SRCS)) $(ROOT)/kernel/include/
 $(HOST_OUT)/test_procfs: $(call src_paths,$(HOST_PROCFS_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -D'PROCFS_COMPILER="host cc"' $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -D'PROCFS_COMPILER="host cc"' -I$(ROOT)/kernel-services/filesystem/procfs $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_memdev: $(call src_paths,$(HOST_MEMDEV_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)

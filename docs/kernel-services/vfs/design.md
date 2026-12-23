@@ -917,6 +917,20 @@ M3; CeeSafe since SA7) are character devices on the ramfs `/dev`, made at boot a
 terminal's: null reads end-of-file and swallows writes, zero reads zeros
 and swallows writes.
 
+**Devices without a driver** (`devnodes.cee`, 2026-12-23): `/dev/random`
+waits until the generator is seeded and then reads as `getrandom` gives,
+`/dev/urandom` never waits, and what is written to either is mixed in with
+no credit; `/dev/full` reads zeros and answers a write `-ENOSPC`. Beside
+them `/dev/shm`, a directory like `/tmp` that a libc's `shm_open` keeps its
+files in (they are the ramfs's: in memory, and gone at the reboot), and the
+links `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` to the
+reader's own `/proc/self/fd`.
+
+**`vfs_reopen`** opens a vnode again with the checks a walk that ended at it
+would make. The Linux personality's `open` uses it for a name under
+`/dev/fd` or `/proc/self/fd` whose file has no path to walk
+(`docs/compat/linux/design.md`, "A descriptor by its name").
+
 ## Testing strategy
 
 Self-tests: `vfs-ramfs` (create, write, read, stat, mkdir, readdir,

@@ -9,9 +9,9 @@ off one.
 
 | Path | Type | Contents |
 | --- | --- | --- |
-| `/proc` | dir | `.`, `..`, `self`, `net`, the system files, and one directory per visible pid |
+| `/proc` | dir | `.`, `..`, `self`, `net`, `sys`, the system files, and one directory per visible pid |
 | `/proc/self` | symbolic link | to the reading process's directory: `readlink` answers its pid, relative |
-| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root` |
+| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root`, `maps`, `statm`, `comm`, `mounts` |
 | `/proc/<pid>/fd` | dir, 0500 | one symbolic link per open handle, named by its number (roadmap M4) |
 | `/proc/<pid>/fd/<n>` | symbolic link | what the handle is: a terminal by its path (`/dev/console`, `/dev/tty`, `/dev/ptmx`, `/dev/pts/N`), a directory by the path it was opened by, else `file:[ino]` or `<kind>:[address]` |
 | `/proc/<pid>/status` | file, 0444 | Linux's `Key:\tvalue` lines, then this kernel's own, below |
@@ -22,6 +22,10 @@ off one.
 | `/proc/<pid>/cwd` | symbolic link | the working directory's path; under P5 (`EACCES`); `ENOENT` for an exited process or one whose root or mounts are not the reader's |
 | `/proc/<pid>/root` | symbolic link | `/`; the same rules |
 | `/proc/<pid>/exe` | symbolic link | the executable's traversed name from its exec (`/bin/sh` is `/bin/busybox`); the same rules, and `ENOENT` for an image from the boot archive |
+| `/proc/<pid>/maps` | file, 0444, opened only under P5 | Linux's line per region, by address: range, `rwx` and `p` or `s`, offset, device, inode, and `[stack]`, `[heap]` or `[sigpage]`; no file's path |
+| `/proc/<pid>/statm` | file, 0444 | the pages mapped and resident, then five zeros |
+| `/proc/<pid>/comm` | file, 0444 | the process's name |
+| `/proc/<pid>/mounts` | file, 0444 | as `/proc/mounts`, for the reader |
 | `/proc/meminfo` | file, 0444 | `MemTotal`, `MemFree`, `MemAvailable` (= MemFree), `Buffers` (0), `Cached` (the page cache), `SwapTotal`, `SwapFree` (0), `SReclaimable` (0), in kB |
 | `/proc/stat` | file, 0444 | `cpu` and `cpuN` lines (user = busy, idle; the other columns 0) in 1/100 s, `ctxt`, `btime`, `processes` (the last pid), `procs_running`, `procs_blocked` (0) |
 | `/proc/loadavg` | file, 0444 | the 1, 5 and 15 minute averages, `running/threads`, the last pid |
@@ -29,6 +33,7 @@ off one.
 | `/proc/version` | file, 0444 | `Linux version`, uname's release (`6.0.0-cosmo`), the compiler in parentheses, then uname's version (`CosmoOS`, its version, the build) (shell completeness S3) |
 | `/proc/cpuinfo` | file, 0444, beyond a page on a machine of more than a few dozen CPUs | a block per online CPU: `processor\t: N`, then the boot CPU's identification in Linux's names -- x86-64 `vendor_id`, `cpu family`, `model`, `model name`, `stepping`; AArch64 `CPU implementer`, `CPU architecture`, `CPU variant`, `CPU part`, `CPU revision` -- and a blank line |
 | `/proc/mounts` | file, 0444 | one line per mount the reader's namespace sees, root first: source (`/dev/<disk>` or the filesystem's name), path (space, tab, newline and backslash as `\ooo`), type, `rw` or `ro`, `0 0` |
+| `/proc/sys` | dir, 0555 | `kernel` (`ostype`, `osrelease`, `version`, `hostname`, `pid_max`, `ngroups_max`, `cap_last_cap`, `random/boot_id`, `random/uuid`, `random/entropy_avail`, `random/poolsize`), `vm` (`overcommit_memory`, `max_map_count`), `fs` (`file-max`, `nr_open`), `net` (`core/somaxconn`, `ipv4/ip_local_port_range`, `ipv4/tcp_syncookies`): directories, and files of one line, 0444 |
 | `/proc/net` | dir, 0555 | `.`, `..` (`/proc`), and the files below (shell completeness S1) |
 | `/proc/net/dev` | file, 0444 | Linux's two header lines, then one line per interface: received bytes, packets, errors, drops, then 0 for fifo, frame, compressed and multicast; the same for transmit (colls, carrier, compressed 0) |
 | `/proc/net/route` | file, 0444 | Linux's header and a line per IPv4 route (the default first), each padded to 127 characters: interface, destination, gateway and mask as native-endian hex, flags (`0001` up, `0003` up through a gateway), the rest 0 |
@@ -67,7 +72,7 @@ pid that fails it is `ENOENT` rather than `EACCES`.
 | --- | --- |
 | `ENOENT` | a name not in the table above; a pid that does not exist or that the caller may not see |
 | `ESRCH` | opening a file of a process that has already exited |
-| `EACCES` | opening `environ`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
+| `EACCES` | opening `environ` or `maps`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
 | `EINVAL` | mounting with a block device |
 | `ENOMEM` | no memory for a vnode or a listing |
 
@@ -79,5 +84,5 @@ the VFS.
 
 Anything system-wide not on P4's list: those are `sysctl` names, which
 is a curated list, and a second spelling of a fact is how a namespace
-rots (invariant P2). A process's memory map (`maps`, `smaps`): it would
-need a lock held across a read. `/sys` is not created.
+rots (invariant P2); `/proc/sys` has the few Linux programs read. `smaps`,
+which would count each region's pages. `/sys` is not created.
