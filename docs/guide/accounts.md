@@ -77,7 +77,7 @@ in `/var/log/messages`, across reboots. At a megabyte it becomes
 <!-- test: console -->
 ```console
 cosmo$ logger -t backup finished
-cosmo$ sleep 1; tail -n 1 /var/log/messages
+cosmo$ sleep 1; grep backup: /var/log/messages
 ...user.notice backup: finished
 ```
 
