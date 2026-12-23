@@ -46,6 +46,24 @@ and was not shown to be involved. The failed job's rerun passed, as did
 ten local AArch64 `test-smp2` boots of the M1 branch on this test. Treat
 a second sighting as a regression to diagnose, not a flake.
 
+**Second sighting, 2026-12-23 (so a regression to diagnose: VIRT-15):** CI
+on PR #619's head `645382b1` (docs only; merged for the run into main at
+`25440519`), run 51343672486, job 158621472358, `build, boot, analyze
+(aarch64, stress)`, `make ARCH=aarch64 BUILD=debug test-chaos`, 4 CPUs. The
+same place: `[WATCHDOG] no progress for 8000 ms` straight after `hv: vm14
+created`, the test after `el2-vcpu-run-tick` (ok, 29 ms; every `el2-*` test
+before it passed), and `boot-test: FAIL after 386.5s`, timed out at 380 s.
+The job's own symbols: `kmain` on CPU 2 in `selftest_el2_guest_hvc`
+(`hvtest.c:3080`) → `vcpu_run_bounded` (`vcpu.c:257`) → `el2_vcpu_run`
+(`hv_el2.c:1207`), all eight 250 µs samples at `arch_irq_restore_hw`
+(`irq.c:29`); CPUs 0, 1 and 3 idle in `arch_cpu_wait_for_interrupt`, every
+CPU's last tick 0 ms ago, no other thread runnable. So the host's ticks
+arrive and the loop turns: it is the guest that never reaches its HVC, as
+in October. Not rerun, not reproduced and not attributed here; the logs are
+the artifacts `serial-logs-aarch64-stress` and `debug-elfs-aarch64-stress`
+of that run. Two sightings in 75 days, both on docs-only changes, on
+AArch64 debug boots under CI's TCG.
+
 **Observed once, AArch64 `quiesce-kick-spinner` (2026-10-09, M1
 branch):** the tenth of ten local `make ARCH=aarch64 test-smp2` boots of
 `m1-randomness` (`872e0279` plus docs) failed `mid.straggler_ipis >
