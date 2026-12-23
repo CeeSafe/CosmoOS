@@ -1,7 +1,8 @@
 // hvtest_x86.cee - the x86 guest tests of roadmap 1.2 C1 (docs/kernel-services/virtualization/testing.md):
 //
 //   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
-//   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASTR")
+//   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASFTR", or "MVNASfTR"
+//                     where the guest is not told its TSC's rate in leaf 0x15)
 //   hv-guest-string   INS/OUTS element by element, the owner answering two INS elements, and a 32-bit paged guest's
 //                     OUTS from an address only its paging maps (guest_string.S "STRbaxy", guest_string_pg.S "PAGE")
 //   hv-guest-smp-pio  two vCPUs of one VM at once, each on its own host CPU where they are real, writing 2000 words
@@ -266,6 +267,12 @@ unsafe fn consoleIs(vm: *mut vm, test: StringView, expect: StringView) -> bool {
     if (got == expect.bytes()) {
         return true;
     }
+    wrongConsole(test, got, expect);
+    return false;
+}
+
+/// A warning with what the guest's console holds and what it should.
+fn wrongConsole(test: StringView, got: Slice<u8>, expect: StringView) {
     var out: [u8; 160] = [0; 160];
     var line = TextWriter.create(mut out[..]);
     line.text("selftest: ");
@@ -276,7 +283,6 @@ unsafe fn consoleIs(vm: *mut vm, test: StringView, expect: StringView) -> bool {
     line.text(expect);
     line.text("\"");
     KernelLog.send(LogLevel.Warn, line);
-    return false;
 }
 
 /// The run ended other than at HLT: say how, for the report.
@@ -392,10 +398,45 @@ unsafe fn memHigh(reason: *mut *CChar) -> bool {
 unsafe fn guestMtrr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-mtrr", "tests/hv/guest_mtrr.bin\0", "MCDVFZ");
 
+/// hv-guest-leaves: guest_leaves.S prints "MVNASFTR" where the guest is told its TSC's rate in CPUID leaf 0x15
+/// (cpuid.cee's statesTsc: an Intel host whose TSC runs at one rate), having checked the leaf against the rate the
+/// Hyper-V interface's MSR states, and "MVNASfTR" where it is not told. Which of the two is said in the log.
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_leaves")
-unsafe fn guestLeaves(reason: *mut *CChar) -> bool =>
-    haltsPrinting(reason, "hv-leaves", "tests/hv/guest_leaves.bin\0", "MVNASTR");
+unsafe fn guestLeaves(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let g = makeGuest("tests/hv/guest_leaves.bin\0") ?? { return failed(reason, "the guest could not be made\0"); };
+    var e = Exit.create();
+    let ran = run(g.v, mut e);
+    var buf: [u8; 64] = [0; 64];
+    let n = vm_console_read(g.vm, borrow mut buf as *mut [u8; 64] as *mut void, 63);
+    let got = buf[..n];
+    let stated = got == "MVNASFTR".bytes();
+    let consoleOk = stated || got == "MVNASfTR".bytes();
+    if (!consoleOk) {
+        wrongConsole("hv-leaves", got, "MVNASFTR\" or \"MVNASfTR");
+    }
+    if (e.kind() != EXIT_HLT) {
+        endedAt("hv-leaves", e);
+    }
+    dropGuest(g);
+    if (!ran) {
+        return failed(reason, "vcpu_run refused the guest\0");
+    }
+    if (e.kind() != EXIT_HLT) {
+        return failed(reason, "the guest did not halt\0");
+    }
+    if (!consoleOk) {
+        return failed(reason, "the guest printed something else\0");
+    }
+    info(
+        if (stated) "selftest: hv-leaves: the guest is told its TSC's rate (CPUID leaf 0x15)"
+        else "selftest: hv-leaves: the guest is not told its TSC's rate (no CPUID leaf 0x15)",
+    );
+    return true;
+}
 
 /// REP INSB answered by the test element by element, then a 32-bit paged guest (PE, flat segments; its page tables
 /// alias 4 MiB to 0) whose OUTS reads through its paging.
