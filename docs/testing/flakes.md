@@ -265,6 +265,18 @@ image): launch to `cosmoboot-uefi` took 6.06 to 6.29 s in four boots with
 the NIC and four without, so the NIC's option ROM costs no measurable
 time there and does not explain a stall past 30 s. Still unassigned.
 
+**Twelfth sighting, 2026-12-23, both attempts:** local x86-64 debug
+`make SELFTEST=0 test-ports`, its install boot, on the ceessh 0.1.1 unit's
+branch (QEMU 11.1.3, this developer's machine, its load average above 200
+from other work, AArch64's `test-ports` beside it): `firmware stall,
+retried`, then `FAIL: install: the firmware did not hand over within 30s,
+twice (no loader banner)`. Both serial logs were kept, 87 bytes each,
+screen-clear sequences only, as the ninth's. The virtio-rng traces have 28
+and 22 pops, each with its push. The unit changes no loader or kernel
+code. AArch64's run passed, and the x86-64 rerun of the same build, with
+no other QEMU of the unit's, passed (load average 242 at its start, 86 at
+its end). Still unassigned.
+
  The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
 `run_boot_test.py` (which had its own copy) and `install_test.Boot`

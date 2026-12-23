@@ -4443,3 +4443,9 @@ See the [history index](README.md).
     such host): `--old` fails `hv-guest-leaves` for the missing leaf.
   - Backlog VIRT-14 opened and closed.
   - Report: `docs/audit/2026-12-23-cpuid-tsc-report.md`.
+- **ceessh 0.1.1** (2026-12-23, `ceessh-0.1.1`):
+  - `ports/ceessh/`: the package goes from 0.1.0 to 0.1.1. A file that was
+    open when `ceesshd` 0.1.0 was started stayed open in the programs of
+    everyone who logged in.
+  - `make test-ports`, step t, expects the new version.
+  - Report: `docs/audit/2026-12-23-ceessh-0.1.1-report.md`.
