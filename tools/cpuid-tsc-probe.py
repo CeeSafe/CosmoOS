@@ -69,14 +69,16 @@ def main():
         if NOT_TOLD in log:
             print(f"PROBE: this host tells its guests nothing: nothing to prove here ({serial})")
             return 2
+        # The run ends as soon as the verdict's first words are in the log, so the verdict's line is not whole there:
+        # the tests that failed are counted from their own lines.
+        failed = re.findall(r"^SELFTEST: (\S+)\s+\.\.\. FAIL: (.*?) \(\d+ ms\)$", log, re.M)
         proof = TOLD in log
         if args.old:
             proof = proof and rc != 0 and 'hv-leaves: console "MVNASfTR", expected "MVNASFTR"' in log and \
-                re.search(r"SELFTEST: hv-guest-leaves\s+\.\.\. FAIL: the guest printed something else", log) \
-                is not None and re.search(r"SELFTEST: FAIL \(1 of \d+\)", log) is not None
+                failed == [("hv-guest-leaves", "the guest printed something else")] and "SELFTEST: FAIL" in log
         else:
-            proof = proof and rc == 0 and re.search(r"SELFTEST: hv-guest-leaves\s+\.\.\. ok", log) is not None and \
-                re.search(r"SELFTEST: PASS \(\d+ tests\)", log) is not None
+            proof = proof and rc == 0 and not failed and "SELFTEST: PASS" in log and \
+                re.search(r"^SELFTEST: hv-guest-leaves\s+\.\.\. ok", log, re.M) is not None
         print(f"PROBE: {'PASS' if proof else 'FAIL'} arch=x86_64 mode={mode} ({work})")
         if not proof:
             print(f"  hyperv-vmx-run exit={rc}; logs={result},{serial}")
