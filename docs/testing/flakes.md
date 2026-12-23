@@ -5302,6 +5302,24 @@ after it, five pairs, and no `BdsDxe` of a second boot. #545 changes
 `cosmo-upgrade`, the project's addresses and scripts; the kernel had
 written its last line and reset the machine. Five sightings, all x86-64,
 all a reset inside one QEMU (backlog TEST-21). Rerun.
+**Sixth sighting, 2026-12-23:** CI, PR #622 at `40110b61` (run 51384921174,
+job 158764380642, `encrypted root test (x86_64, snapshot pkgtx fsck)`),
+`test-snapshot`'s rollback: `no /etc/rc of the boot after the rollback before
+the deadline`. The PR changes Linux system calls, which nothing after the
+kernel's last line runs. Six sightings, all x86-64.
+
+**The harness recovers from it since 2026-12-23**
+(`docs/audit/2026-12-23-reset-stall-report.md`). `install_test.Boot`, which
+every multi-boot test uses, watches its own log: when the kernel's last line
+(`reboot: restart through ...`) is followed by nothing but escape sequences for
+30 s, the bound a launch has, it keeps the processors' registers in
+`boot-NAME-restart-stall.log`, resets the machine once more through QEMU's
+monitor, gives the test's deadline back the time that was lost, and prints
+`NAME: firmware stall after a restart, reset once more`. Once in a boot: a
+second stall fails the test as before. **What to look for in a new sighting:**
+that note in a job that passed. It gives each processor's program counter,
+which says where the firmware stands; the rest of the registers are in the
+file it names, which CI keeps only of a job that failed. The cause inside OVMF remains unassigned.
 
 
 ## ash history: the nested shell stopped, 2026-10-18 and 2026-10-20
