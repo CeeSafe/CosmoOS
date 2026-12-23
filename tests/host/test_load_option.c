@@ -23,7 +23,7 @@ uint32_t load_option_disk(const uint8_t *p, size_t len, uint8_t *hd);
 size_t load_option_file(const uint8_t *p, size_t len, uint16_t *out, size_t cap);
 bool load_option_starts(const uint8_t *opt, size_t len, const uint8_t *guid, const uint16_t *file, size_t n);
 size_t load_option_build(uint8_t *out, size_t cap, const uint8_t *hd, const uint16_t *file, size_t n);
-size_t load_option_order(const uint8_t *old, size_t len, uint16_t num, uint8_t *out, size_t cap);
+size_t load_option_order(const uint8_t *old, size_t len, uint16_t num, uint32_t after, uint8_t *out, size_t cap);
 
 static int failures;
 
@@ -254,17 +254,28 @@ static void test_order(void)
 {
     uint8_t out[16];
     const uint8_t abc[] = {1, 0, 2, 0, 3, 0};
-    size_t n = load_option_order(abc, sizeof(abc), 0x000b, out, sizeof(out));
+    size_t n = load_option_order(abc, sizeof(abc), 0x000b, 0x10000, out, sizeof(out));
     const uint8_t want1[] = {0x0b, 0, 1, 0, 2, 0, 3, 0};
     CHECK(n == sizeof(want1) && memcmp(out, want1, n) == 0, "the entry first, the rest as they were");
     const uint8_t has[] = {1, 0, 0x0b, 0, 2, 0};
-    n = load_option_order(has, sizeof(has), 0x000b, out, sizeof(out));
+    n = load_option_order(has, sizeof(has), 0x000b, 0x10000, out, sizeof(out));
     const uint8_t want2[] = {0x0b, 0, 1, 0, 2, 0};
     CHECK(n == sizeof(want2) && memcmp(out, want2, n) == 0, "and only once");
-    n = load_option_order(abc, 0, 0x1234, out, sizeof(out));
+    n = load_option_order(abc, 0, 0x1234, 0x10000, out, sizeof(out));
     CHECK(n == 2 && out[0] == 0x34 && out[1] == 0x12, "no BootOrder: the entry alone");
-    CHECK(load_option_order(abc, 5, 1, out, sizeof(out)) == 0, "an odd BootOrder is refused");
-    CHECK(load_option_order(abc, sizeof(abc), 9, out, 7) == 0, "one that does not fit is refused");
+    n = load_option_order(abc, sizeof(abc), 0x000b, 2, out, sizeof(out));
+    const uint8_t want3[] = {1, 0, 2, 0, 0x0b, 0, 3, 0};
+    CHECK(n == sizeof(want3) && memcmp(out, want3, n) == 0, "behind the entry named, the rest as they were");
+    n = load_option_order(has, sizeof(has), 0x000b, 2, out, sizeof(out));
+    const uint8_t want4[] = {1, 0, 2, 0, 0x0b, 0};
+    CHECK(n == sizeof(want4) && memcmp(out, want4, n) == 0, "moved there, and only once");
+    n = load_option_order(abc, sizeof(abc), 0x000b, 9, out, sizeof(out));
+    const uint8_t want5[] = {1, 0, 2, 0, 3, 0, 0x0b, 0};
+    CHECK(n == sizeof(want5) && memcmp(out, want5, n) == 0, "last when BootOrder lacks the one named");
+    n = load_option_order(abc, 0, 0x000b, 9, out, sizeof(out));
+    CHECK(n == 2 && out[0] == 0x0b && out[1] == 0, "no BootOrder, behind another: the entry alone");
+    CHECK(load_option_order(abc, 5, 1, 0x10000, out, sizeof(out)) == 0, "an odd BootOrder is refused");
+    CHECK(load_option_order(abc, sizeof(abc), 9, 0x10000, out, 7) == 0, "one that does not fit is refused");
 }
 
 int main(void)

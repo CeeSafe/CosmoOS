@@ -186,6 +186,37 @@ static bool blake2b_is(const void *key, size_t keylen, const void *msg, size_t l
     return memcmp(got, want, outlen) == 0;
 }
 
+/* The checksum a bit at a time, from the polynomial alone. */
+static uint32_t crc32c_bitwise(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int b = 0; b < 8; b++)
+            c = (c >> 1) ^ ((c & 1u) ? 0x82F63B78u : 0);
+    }
+    return ~c;
+}
+
+/* Every start within a word and every length around a few of them, whole
+ * and cut in two: the words read at once and the bytes around them. */
+static void test_crc32c_words(void)
+{
+    static uint8_t buf[128 + 16] __attribute__((aligned(16)));
+    for (size_t i = 0; i < sizeof(buf); i++)
+        buf[i] = (uint8_t)(i * 167 + (i >> 3));
+    unsigned bad = 0;
+    for (size_t at = 0; at < 16; at++) {
+        for (size_t n = 0; n <= 128; n++) {
+            uint32_t want = crc32c_bitwise(buf + at, n);
+            bad += crc32c(buf + at, n) != want;
+            for (size_t cut = 0; cut <= n; cut += 1 + n / 11)
+                bad += crc32c_update(crc32c(buf + at, cut), buf + at + cut, n - cut) != want;
+        }
+    }
+    EXPECT(bad == 0);
+}
+
 static void test_blake2b(void)
 {
     uint8_t key[64], msg[4096];
@@ -214,6 +245,7 @@ static void test_blake2b(void)
 static const struct host_test tests[] = {
     { "blake2b", test_blake2b },
     { "crc32c", test_crc32c },
+    { "crc32c-words", test_crc32c_words },
     { "sha512-vectors", test_sha512_vectors },
     { "ed25519-vectors", test_ed25519_vectors },
     { "ed25519-malleability", test_ed25519_malleability },

@@ -218,22 +218,38 @@ fn build(out: SliceMut<u8>, hd: Slice<u8>, file: Slice<u16>) -> usize? {
     return Some(total);
 }
 
-/// BootOrder `old` with `num` first and nowhere else, into `out`: its length, or null when `out` is too short or
-/// `old` is not whole 16-bit entries.
-fn orderFirst(old: Slice<u8>, num: u16, out: SliceMut<u8>) -> usize? {
+/// BootOrder `old` with `num` once, into `out`: first, or with `after` (another entry's number) right behind that
+/// entry, last when `old` does not hold it. Its length, or null when `out` is too short or `old` is not whole 16-bit
+/// entries.
+fn orderWith(old: Slice<u8>, num: u16, after: u32?, out: SliceMut<u8>) -> usize? {
     if ((old.length & 1) != 0 || out.length < old.length + 2) {
         return null;
     }
-    put16(out, 0, num as usize);
-    var n: usize = 2;
+    let behind = after ?? 0x10000;
+    var put = after == null;
+    var n: usize = 0;
+    if (put) {
+        put16(out, 0, num as usize);
+        n = 2;
+    }
     var i: usize = 0;
     while (i + 2 <= old.length) {
-        if (le16(old, i) != num as usize) {
-            out[n] = old[i];
-            out[n + 1] = old[i + 1];
-            n += 2;
-        }
+        let e = le16(old, i);
         i += 2;
+        if (e == num as usize) {
+            continue;
+        }
+        put16(out, n, e);
+        n += 2;
+        if (!put && e == behind as usize) {
+            put16(out, n, num as usize);
+            n += 2;
+            put = true;
+        }
+    }
+    if (!put) {
+        put16(out, n, num as usize);
+        n += 2;
     }
     return Some(n);
 }
@@ -287,9 +303,14 @@ unsafe fn buildC(out: *mut u8, cap: usize, hd: *u8, file: *u16, n: usize) -> usi
     return build(SliceMut.fromRaw(out, cap), Slice.fromRaw(hd, HD_LEN), Slice.fromRaw(file, n)) ?? 0;
 }
 
-/// BootOrder `old` (`len` bytes) with `num` first, into `out` (`cap` bytes): its length, 0 when it does not fit.
+/// BootOrder `old` (`len` bytes) with `num` first, or right behind the entry `after` when that is below 0x10000, into
+/// `out` (`cap` bytes): its length, 0 when it does not fit.
 /// Safety: the pointers point to as much as their lengths say.
 @export("load_option_order")
-unsafe fn orderC(old: *u8, len: usize, num: u16, out: *mut u8, cap: usize) -> usize {
-    return orderFirst(Slice.fromRaw(old, len), num, SliceMut.fromRaw(out, cap)) ?? 0;
+unsafe fn orderC(old: *u8, len: usize, num: u16, after: u32, out: *mut u8, cap: usize) -> usize {
+    var behind: u32? = null;
+    if (after < 0x10000) {
+        behind = Some(after);
+    }
+    return orderWith(Slice.fromRaw(old, len), num, behind, SliceMut.fromRaw(out, cap)) ?? 0;
 }

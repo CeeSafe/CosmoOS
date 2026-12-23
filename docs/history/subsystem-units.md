@@ -4443,3 +4443,26 @@ See the [history index](README.md).
     such host): `--old` fails `hv-guest-leaves` for the missing leaf.
   - Backlog VIRT-14 opened and closed.
   - Report: `docs/audit/2026-12-23-cpuid-tsc-report.md`.
+- **Main's failing checks** (2026-12-23, `fix-main-checks`):
+  - Ten CI jobs failed on every push to main, for four causes. Two were
+    defects:
+  - PKG-12: `cosmo-upgrade` runs on the release it replaces, whose kernel
+    takes at most 32 KiB a blkctl command (up to v1.1.3); `blkdevs.c` sent
+    this build's 256 KiB. It sends at most 32 KiB now.
+  - BOOT-13: the loader put a CosmoOS disk it newly met first in
+    `BootOrder`. Its entry goes right behind the running copy's now.
+  - The analyzer baseline has `alx.c`'s two `Box.create` reports and
+    `tcp.c`'s `putKids`, each reviewed; the guide shows a partition's type
+    and a listen queue of 128.
+  - BUILD-14, met on the way: a first image from a fresh `out/` lacked
+    `/boot/repo` with GNU make 4.3.
+  - NET-31: two races of the self-test `net-accept-order` with itself.
+  - TEST-29: `crc32c` reads its data eight bytes at a time; a byte at a
+    time, the data and the table evicted each other from QEMU's TLB where
+    their pages share a slot, on AArch64 debug boots.
+  - `tools/upgrade-mirror-probe.py`, one case for each of PKG-12 and
+    BOOT-13; `tools/accept-hold-probe.py` for NET-31;
+    `tools/crc-slot-probe.py` for TEST-29.
+  - Backlog PKG-12, BOOT-13, TEST-36 and BUILD-14 opened and closed,
+    NET-31 and TEST-29 closed.
+  - Report: `docs/audit/2026-12-23-main-checks-report.md`.

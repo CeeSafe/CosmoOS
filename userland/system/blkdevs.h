@@ -24,10 +24,10 @@ int blkdevs_list(void);
  * there is none. */
 const struct cosmo_blkctl_dev *blkdevs_find(const char *name);
 /* `count` sectors from `lba` into `buf`, in reads of at most
- * COSMO_BLKCTL_IO_MAX. 0 or -errno (-EINVAL past the device's end). */
+ * 32 KiB, which every released kernel takes. 0 or -errno (-EINVAL past the device's end). */
 int blkdevs_read(const struct cosmo_blkctl_dev *d, uint64_t lba, uint64_t count, void *buf);
 /* `count` sectors from `buf` at `lba`, in writes of at most
- * COSMO_BLKCTL_IO_MAX. 0 or -errno. */
+ * 32 KiB. 0 or -errno. */
 int blkdevs_write(const struct cosmo_blkctl_dev *d, uint64_t lba, uint64_t count, const void *buf);
 /* The device's volatile cache to stable media. 0 or -errno. */
 int blkdevs_flush(const struct cosmo_blkctl_dev *d);

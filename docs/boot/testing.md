@@ -195,13 +195,17 @@ node then the file then the end; it, and another tool's entry for the
 same partition and file (inactive, the controller's nodes first, optional
 data after), match in any case; Windows' boot manager on that partition,
 another partition, a whole disk's entry and a cut option do not.
-`BootOrder`: the entry first and once.
+`BootOrder`: the entry first, or right behind another one (last when that
+one is not there), and once.
 
 The firmware side runs in test-install's `alongside` stage
 (`docs/userland/testing.md`), with a variable store the stage's boots
 share: the live system started again with the installed disk attached
-must add an entry for the new ESP, and the disk alone must say the
-firmware started it from that entry, on x86-64 and AArch64.
+must add an entry for the new ESP behind its own, and the disk alone must
+say the firmware started it from that entry, on x86-64 and AArch64.
+test-mirror's `esp` stage boots two disks again and again and fails when
+a boot starts from the other one
+(`docs/kernel-services/filesystem/cosmofs/testing.md`).
 
 ## Not yet tested
 

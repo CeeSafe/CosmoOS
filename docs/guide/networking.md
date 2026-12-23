@@ -71,7 +71,7 @@ cosmo$ route -n
 Kernel IP routing table
 0.0.0.0         10.0.2.2        0.0.0.0         UG    0      0        0 eth0
 cosmo$ netstat -tln
-tcp        0     16 0.0.0.0:22              0.0.0.0:*               LISTEN...
+tcp        0    128 0.0.0.0:22              0.0.0.0:*               LISTEN...
 cosmo$ hostname
 cosmo
 ```
