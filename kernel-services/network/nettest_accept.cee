@@ -190,6 +190,7 @@ unsafe fn nameOf(s: *mut socket, out: borrow mut [u32; 5]) -> bool => ksock_gets
 enum Pred {
     Ready(*mut socket, u32),   // ready_has: every bit of the mask
     SecondQueued(*mut socket), // backlog_second_queued: the first's ACK held and the listener readable
+    AckHeld(*mut socket),      // the client connected on its side, and the worker its last ACK went to has held it
 }
 
 /// Safety: the predicate's socket is the test's; `hooks` is the backlog step's.
@@ -199,6 +200,8 @@ unsafe fn holds(p: borrow Pred, hooks: extern "C" fn(u32, u32) -> u32) -> bool =
         // Two fields, both monotone until the test acts: the ACK stays held until it is delivered, and nothing
         // accepts meanwhile, so the queue only grows (the wait's contract).
         Pred.SecondQueued(ls) => hooks(HOOK_HELD, 0) != 0 && (ksock_ready(ls) & IO_READABLE) != 0,
+        // The same: held until it is delivered, and a connected client stays writable.
+        Pred.AckHeld(c) => hooks(HOOK_HELD, 0) != 0 && (ksock_ready(c) & IO_WRITABLE) != 0,
     };
 
 /// Wait until `p` holds, or `budgetMs` passes: nettest.c's wait_until (docs/audit/next-subsystem-suite-waits.md). The
@@ -723,8 +726,7 @@ unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
     }
     ksock_set_nonblock(a, true);
     let ra = ksock_connect(a, na(borrow la));
-    if ((ra != 0 && ra != -EINPROGRESS) || !waitUntil(Pred.Ready(a, IO_WRITABLE), 2000, ackHooks) ||
-        ackHooks(HOOK_HELD, 0) == 0) {
+    if ((ra != 0 && ra != -EINPROGRESS) || !waitUntil(Pred.AckHeld(a), 2000, ackHooks)) {
         return failed(reason, "check failed: the first client connected, its last ACK held\0");
     }
     if (ksock_connect(b, na(borrow la)) != 0 || !waitUntil(Pred.Ready(ls, IO_READABLE), 2000, ackHooks)) {
@@ -735,6 +737,7 @@ unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
     }
     var peer = none();
     var seenA = false;
+    var first = 0 as *mut socket;
     for (k in 0..2) {
         if (!waitUntil(Pred.Ready(ls, IO_READABLE), 3000, ackHooks)) {
             return failed(reason, "check failed: a cached handshake completing at a full accept queue is admitted\0");
@@ -743,10 +746,17 @@ unsafe fn fullQueueAck(reason: *mut *CChar, port: u16) -> bool {
         if (c.isNull()) {
             return failed(reason, "check failed: both clients accepted\0");
         }
-        seenA = seenA || portOf(borrow peer) == port + 1;
-        nettest_ksock_put(c);
+        if (portOf(borrow peer) == port + 1) {
+            seenA = true;
+            first = c;
+        } else {
+            nettest_ksock_put(c);
+        }
     }
-    if (!seenA || (ksock_ready(a) & IO_HANGUP) != 0) {
+    // Its accepted end is still open: closed, its FIN would hang the client up as a reset does.
+    let whole = seenA && (ksock_ready(a) & IO_HANGUP) == 0;
+    nettest_ksock_put(first);
+    if (!whole) {
         return failed(reason, "check failed: the first client accepted, not reset\0");
     }
     nettest_ksock_put(a);
