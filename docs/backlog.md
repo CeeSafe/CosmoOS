@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 14 | 6 | 27 |
+| Linux personality | 7 | 0 | 16 | 7 | 30 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 1 | 7 | 9 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 6 | 1 | 8 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **53** | **107** | **227** |
+| **all** | **44** | **23** | **55** | **108** | **230** |
 
 ## Block devices
 
@@ -224,6 +224,9 @@ Open lines (struck lines are not counted):
 - **LX-32** usability, S. No `SIGIO`: `O_ASYNC` (`F_SETFL`), `FIOASYNC` and `F_SETOWN` are accepted without effect, so a program that waits for the signal alone waits for ever. nginx sets all three on its channel between processes and does not depend on the signal.
 - **LX-33** usability, S. No `EDEADLK`: two processes that wait for each other's record locks (`F_SETLKW`) wait until a signal or a kill, where Linux refuses the second.
 - **LX-34** usability, M. A unix socket cannot be sent in a message over a unix socket (`-EINVAL`, `kernel/ipc/unix.c`: two in each other's queues would never be freed, and Linux has a collector for that). nginx's master logs `sendmsg() failed (22: Invalid argument)` as it tells one worker of another's channel, and serves all the same.
+- **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
+- **LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.
+- **LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.
 
 ## Lock validator and concurrency
 

@@ -4502,3 +4502,17 @@ See the [history index](README.md).
     driver's submit; `tools/blk-drain-removal-probe.py`.
   - Backlog BLK-13 opened and closed.
   - Report: `docs/audit/2026-12-23-blk-drain-removal-report.md`.
+- **The everyday Linux calls** (2026-12-23, `linux-calls`):
+  - `sendfile`, `copy_file_range`, `preadv` and `pwritev` with their second
+    forms, `fallocate`, `truncate`, `fadvise64`, `readahead`,
+    `sync_file_range`, `syncfs` (`compat/linux/lxcopy.cee`).
+  - Scheduling policies, `getcpu`, `membarrier`'s query, `mlock`,
+    `personality`, `capget`, `capset`, `close_range`, the extended attribute
+    calls (`lxmore.cee`); `waitid` and `wait4` for a process group,
+    `rt_sigtimedwait`, `renameat2`, `faccessat2`, `prctl`'s names.
+  - `access` checks permissions; `MADV_DONTNEED` gives pages back as zeros.
+  - Native: `PROCESS_WAIT_NOEXIT`, `PROCESS_WAIT_KEEP`, a group in
+    `process_wait_child`; `vfs_grow`, `vfs_rename_new`.
+  - `lxcalls` (rc.linux), which passes on Linux too.
+  - Backlog LX-35, LX-36 and LX-37 opened.
+  - Report: `docs/audit/2026-12-23-linux-calls-report.md`.

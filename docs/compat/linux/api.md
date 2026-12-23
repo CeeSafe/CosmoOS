@@ -182,14 +182,14 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | 133 / —, 259 / 33 | `mknod`, `mknodat` | (the named-pipes unit) `S_IFIFO` → `vfs_mknod(start, path, mode & 07777, VNODE_FIFO)`, `start` the cwd for `mknod` and `at_base`'s directory (needing `WRITE`) for `mknodat`; `mknod` is x86-64's legacy form (AArch64 has only `mknodat`) | `S_IFSOCK` `-EINVAL` (a socket's name is made by `bind`); any other type `-EPERM`, Linux's answer to a caller without `CAP_MKNOD`; `dev` ignored; `mknodat` from `at_base` |
 | 84 | `rmdir` | `vfs_rmdir` | |
 | 87, 263 | `unlink`, `unlinkat` | `vfs_unlink`; `unlinkat` with `AT_REMOVEDIR` (0x200) → `vfs_rmdir` | `unlinkat` from `at_base` |
-| 82, 264 | `rename`, `renameat` | `vfs_rename`; `renameat` → `vfs_rename2(ostart, old, nstart, new)`, each start from `at_base` | the two names resolve from two directories (the dirfd unit) |
+| 82, 264, 316 (AArch64 38, 276) | `rename`, `renameat`, `renameat2` | `vfs_rename`; `renameat` → `vfs_rename2(ostart, old, nstart, new)`, each start from `at_base`; `renameat2` with `RENAME_NOREPLACE` → `vfs_rename_new` | the two names resolve from two directories (the dirfd unit); `RENAME_EXCHANGE` and `RENAME_WHITEOUT` `-EINVAL` |
 | 86, 265 | `link`, `linkat` | `vfs_link(ostart, old, nstart, new, follow)`; `linkat`'s two starts from `at_base` (`READ` for the old name's directory, `WRITE` for the new one's); `link` is `linkat(AT_FDCWD, old, AT_FDCWD, new, 0)` (x86-64 only, as Linux) | a final symbolic link is linked itself unless `AT_SYMLINK_FOLLOW`; `-EPERM` for a directory, `-EXDEV` across mounts (before any permission, as Linux), `-EEXIST`, `-EMLINK` at 65000 names; `AT_EMPTY_PATH` (Linux needs `CAP_DAC_READ_SEARCH`) leaves an empty path `-ENOENT`; another flag is `-EINVAL` (VFS-4; `docs/kernel-services/vfs/design.md`, "Hard links") |
 | 88, 266 | `symlink`, `symlinkat` | `vfs_symlink(start, path, target)`, `start` the cwd for `symlink` and `at_base`'s directory (needing `WRITE`) for `symlinkat` | the target is stored verbatim and resolved when the link is followed; `-EPERM` on a filesystem without links, `-EOPNOTSUPP` on a cosmofs older than format version 8 |
 | 89, 267 | `readlink`, `readlinkat` | `vfs_readlink` into a kernel buffer, then to the caller | the bytes are **not** terminated; `-EINVAL` if the last component is not a link; `readlinkat`: from `at_base` |
 | 80 | `chdir` | `process_chdir`: publishes the path the walk took (P32), so through a symbolic link `getcwd` answers the directory's own path, and `..` after it that directory's parent | |
 | 81 / 50 | `fchdir` | (the dirfd unit) `process_fchdir(f->vn, f->dir_path)`: the descriptor's directory and the name its file recorded at open, published together as `chdir` publishes them | `-EBADF`, `-ENOTDIR` (checked before the name), `-ENOENT` for a directory file with no recorded name rather than an invented one (since the cwd-name unit a directory opened through a symbolic link has one: its own path, P32); the name goes stale on a rename of the directory or any ancestor, as `chdir`'s does |
 | 79 | `getcwd` | copies `cwd_path` with its NUL; returns the length **including** the NUL (Linux's raw syscall behaviour) | `-ERANGE` when it does not fit |
-| 21, 269 | `access`, `faccessat` | existence only (`vfs_stat`) | mode ignored (no permission enforcement yet); `faccessat` from `at_base` |
+| 21, 269, 439 | `access`, `faccessat`, `faccessat2` | the name's permission bits against the real user and group, or with `AT_EACCESS` the effective ones; `F_OK` that it is there | `faccessat` from `at_base`; root needs an x bit for `X_OK` on a file, as on Linux; another mode bit or flag `-EINVAL` |
 | 74, 75 | `fsync`, `fdatasync` | `file_sync` | identical |
 | 162 | `sync` | `vfs_sync` | |
 | 95 | `umask` | returns 022 | nothing stored |
@@ -209,7 +209,7 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | 26 | `msync` | `vm_user_msync` over the page-rounded range with `MS_SYNC`: the dirty pages of every file mapped in it are written and waited for; `MS_ASYNC` returns at once (the cache already owns the pages), `MS_INVALIDATE` is nothing to do (the mapping is the cache); an anonymous range is skipped | `MS_SYNC|MS_ASYNC` or an undefined bit `-EINVAL`; `addr` unaligned `-EINVAL`; a page of the range unmapped `-ENOMEM`, before anything is written |
 | 11 | `munmap` | `vm_user_unmap` of the page-rounded range | `-EINVAL` unless `addr` is page aligned, `len` non-zero and the range is a user range |
 | 10 | `mprotect` | `vm_user_protect` | same W^X rules; `len` rounded up to a page (the native call requires a multiple); regions split and merge as needed and a hole is `-ENOMEM`, `-EBUSY` if a `MAP_FIXED` replacement holds part of the range; adding `PROT_EXEC` makes the kernel synchronise the instruction stream (invariant M41). This row used to say the range had to be exactly one region — that has not been true since `vm_user_protect` learned to split, and `design.md` said so while this row did not |
-| 28 | `madvise` | 0 | advice ignored |
+| 28 | `madvise` | `MADV_DONTNEED` on private anonymous memory: its pages are given back and read as zeros | other known advice 0, without effect; unknown advice and an unaligned address `-EINVAL`; a range with a hole `-ENOMEM`, the mapped parts done |
 
 ### Process, identity, signals
 
@@ -232,7 +232,8 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | 218 | `set_tid_address` | stores `thread->clear_child_tid`, returns the thread's tid | zeroed and `futex_wake`d (one waiter) when the thread exits (`linux_thread_exit`) |
 | 273 | `set_robust_list` | 0 | |
 | 158 | `arch_prctl` | `ARCH_SET_FS` (0x1002): `arch_set_tls_base(addr)`; `ARCH_GET_FS` (0x1003): copies `thread->tls_base` out | `SET_FS` with a non-zero address that is not 8 readable user bytes `-EPERM`; `ARCH_SET_GS`/`ARCH_GET_GS` and anything else `-EINVAL` |
-| 61 | `wait4` | `process_wait_child(pid, WNOHANG ? PROCESS_WAIT_NOHANG : 0)`; status through `lx_wait_status`; `rusage` when given: the collected child's user and system time with its own waited-for children's (0 for a stop or continue report), the other fields 0 | `pid == 0` or `pid < -1` `-ECHILD`: waiting for a process *group* is not built, though groups themselves are (a recorded gap, not a missing kernel feature); `-ECHILD` with no children |
+| 61 | `wait4` | `process_wait_child(pid, WNOHANG ? PROCESS_WAIT_NOHANG : 0)`; status through `lx_wait_status`; `rusage` when given: the collected child's user and system time with its own waited-for children's (0 for a stop or continue report), the other fields 0 | `pid == 0` waits for a child of the caller's process group and `pid < -1` for one of the group `-pid`; `-ECHILD` with no such child |
+| 247 (AArch64 95) | `waitid` | `process_wait_child` for `P_ALL`, `P_PID` and `P_PGID` (0: the caller's group); `WEXITED`, `WSTOPPED`, `WCONTINUED`, `WNOHANG`, `WNOWAIT`; the child's pid, uid, code and status in `siginfo_t`, and its times in `rusage` | nothing to report with `WNOHANG` is 0 with a pid and signal of 0; `P_PIDFD` and unknown options `-EINVAL` |
 | 62 | `kill` | `sig == 0`: existence and permission probe; else `signal_send(target, sig, SI_USER)` after `cred_may_signal`. `pid < -1` names a process group and `pid == 0` the caller's own; the group form succeeds if the signal reached anyone | `pid == -1` (every process) `-EINVAL`; `sig` outside `1..63` `-EINVAL`; another uid's process `-EPERM` unless the caller holds `PRIV_PROC` (M5); a group nobody in it may be signalled `-EPERM`, an empty one `-ESRCH`; a default-terminate signal ends the target with native status `128 + sig`, a handled one runs the handler, an ignored one is dropped |
 | 234 | `tgkill` | the thread of process `tgid` with that tid (`process_find_thread`): `signal_send_thread(SI_TKILL)` | `tgid`/`tid` ≤ 0 `-EINVAL`; unknown `-ESRCH`; `-EPERM` as `kill` |
 | 200 | `tkill` | the caller's own thread by tid, or another process's main thread by pid | as `tgkill` |
@@ -268,6 +269,32 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | 170 (AArch64 161) | `sethostname` | `utsns_sethostname` on the caller's uts namespace, the native call's rule: `PRIV_SYS_ADMIN` (shell completeness S1) | `-EPERM` without it; a length of 64 or more `-EINVAL` (Linux takes 64: this kernel keeps 63 and a NUL); there is no `gethostname` call on these architectures, musl reads `uname`'s `nodename` |
 | 63 | `uname` | `sysname "Linux"`, `nodename` (the caller's uts name, `cosmo` until set), `release "6.0.0-cosmo"`, `version "<KERNEL_NAME> <KERNEL_VERSION> <COSMO_BUILD_ID>"`, `machine "x86_64"`, `domainname "(none)"` (six 65-byte fields, 390 bytes) | a presentation decision so libcs' version checks pass |
 | 202 | `futex` | `FUTEX_WAIT` (0) → `futex_wait(space, uaddr, val, timeout, private)` (a relative `timespec`; zero becomes 1 ns so it still times out); `FUTEX_WAIT_BITSET` (9) with `FUTEX_BITSET_MATCH_ANY`: an absolute deadline on `CLOCK_MONOTONIC`, or `CLOCK_REALTIME` with `FUTEX_CLOCK_REALTIME` (256); `FUTEX_WAKE` (1) and `FUTEX_WAKE_BITSET` (10, all-ones) → `futex_wake(space, uaddr, val, private)`; `FUTEX_REQUEUE` (3) and `FUTEX_CMP_REQUEUE` (4) → `futex_requeue(space, uaddr, uaddr2, val, nr_requeue, cmp, val3, private)` (both return woken + requeued, as the Linux kernel does); `FUTEX_PRIVATE_FLAG` (128) honoured both ways since the shared-futex unit: set, the key is this process's with no lookup; clear, the word is classified by what it maps, so a word in a `MAP_SHARED` page is shared with every process mapping it (`docs/kernel/ipc/api.md`, I7) -- it used to be masked off and every futex was private | other operations, a real bitset, or `CLOCK_REALTIME` with plain `WAIT` `-ENOSYS`; `uaddr`/`uaddr2` must be 4 readable user bytes (`-EFAULT`) and 4-byte aligned (`-EINVAL`); a past absolute deadline `-ETIMEDOUT` (or `-EAGAIN` when the word differs) |
+
+### Copies, sizes and the smaller calls (`lxcopy.cee`, `lxmore.cee`)
+
+Reached through `lx_unknown`, which asks `lx_more` before it counts a number
+as unknown; the x86-64 and AArch64 numbers are there. `design.md`, "Copies and
+sizes" and "Smaller calls", has the rules.
+
+| Nr | Call | Translation | Deviations |
+|---|---|---|---|
+| 40 / 71 | `sendfile` | a regular file's bytes through the bounce to any descriptor open for writing | `-EINVAL` for a source that is no regular file |
+| 326 / 285 | `copy_file_range` | the same between two regular files | overlapping ranges of one file and any flag `-EINVAL`; a target opened `O_APPEND` `-EBADF` |
+| 295, 296 / 69, 70 | `preadv`, `pwritev` | each range as `pread64` and `pwrite64`, one after the other | not one atomic transfer |
+| 327, 328 / 286, 287 | `preadv2`, `pwritev2` | the same; an offset of -1 is the position; `RWF_DSYNC` and `RWF_SYNC` sync after a write | `RWF_NOWAIT`, `RWF_APPEND` and later flags `-EOPNOTSUPP` |
+| 285 / 47 | `fallocate` | mode 0 and `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE` | no space is set aside or given back (LX-35); other modes `-EOPNOTSUPP` |
+| 76 / 45 | `truncate` | `vfs_truncate` | |
+| 221 / 223, 187 / 213 | `fadvise64`, `readahead` | the arguments checked | no effect |
+| 277 / 84, 306 / 267 | `sync_file_range`, `syncfs` | an `fsync`; `vfs_sync` | every filesystem is synced, not the descriptor's alone |
+| 142 to 148 / 118 to 121, 125 to 127 | `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `_min`, `sched_rr_get_interval` | one policy, `SCHED_OTHER` at priority 0 | a real-time policy `-EPERM` |
+| 309 / 168 | `getcpu` | the CPU now, node 0 | |
+| 324 / 283 | `membarrier` | the query says none | every command `-EINVAL` |
+| 149 to 152, 325 / 228 to 231, 284 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` | the range checked: `-ENOMEM` for a hole | no `RLIMIT_MEMLOCK` |
+| 125, 126 / 90, 91 | `capget`, `capset` | the privileges as sets of capabilities | per process; no inheritable or ambient set |
+| 135 / 92 | `personality` | 0, Linux's own | another `-EINVAL` |
+| 436 | `close_range` | each descriptor closed, or with `CLOSE_RANGE_CLOEXEC` marked | `CLOSE_RANGE_UNSHARE` `-EINVAL` |
+| 188 to 199 / 5 to 16 | the extended attribute calls | the lists are empty | the rest `-EOPNOTSUPP` |
+| 128 / 137 | `rt_sigtimedwait` | a pending signal of the set, or one that comes in time | the sender's pid and uid as in a handler's `siginfo_t` |
 
 ### Sockets
 
@@ -442,7 +469,9 @@ loads the incoming one's (milestone 10). A clone's thread pointer is
 | `compat/linux/convert.h`, `lxconv.cee` | the pure conversions above, in CeeSafe |
 | `compat/linux/syscalls.c` | the table and `personality_linux` (C: an array of C functions, roadmap 1.3 K1's exception) |
 | `compat/linux/lxlock.cee` | the file locks: `flock` and `fcntl`'s lock commands |
-| `compat/linux/lxhooks.cee` | the hooks the record names, `prctl`, `lx_unknown`, which also hands on the calls the C table has no line for (`flock`, `clock_getres`); `struct linux_state` is in `linux_internal.h` |
+| `compat/linux/lxcopy.cee` | copies between descriptors, vectors at an offset, a file's size |
+| `compat/linux/lxmore.cee` | scheduling policies, `mlock`, capabilities, `close_range`, extended attributes, and `lx_more`, the calls by number |
+| `compat/linux/lxhooks.cee` | the hooks the record names, `prctl`, `lx_unknown`, which also hands on the calls the C table has no line for (`flock`, `clock_getres`, and `lx_more`'s); `struct linux_state` is in `linux_internal.h` |
 | `compat/linux/lxbase.cee`, `lxio.cee`, `lxstat.cee`, `lxdir.cee`, `lxname.cee`, `lxattr.cee`, `lxfd.cee`, `lxtty.cee`, `lxmount.cee` | the `lx_*` handlers on paths, files and descriptors, in CeeSafe |
 | `compat/linux/lxmem.cee`, `lxident.cee`, `lxproc.cee`, `lxtime.cee`, `lxpoll.cee`, `lxsys.cee`, `lxsock.cee` | the `lx_*` handlers on memory, identity, processes, clocks, waiting, the system and sockets, in CeeSafe |
 | `compat/linux/sigcalls.cee`, `linux_internal.h` | signals, in CeeSafe: the frame builders, `rt_sigreturn`, the trampoline page, the exit hook, `kill`/`tgkill`/`tkill`, `exit`/`exit_group`, `gettid`/`set_tid_address` (milestone 10) |

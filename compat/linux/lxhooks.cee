@@ -97,7 +97,7 @@ extern "C" {
     fn process_current() -> *mut process;
     fn thread_current() -> *mut thread;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
-    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, size: usize) -> i64;
+    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, size: usize) -> i32;
     fn lx_restart_syscall_nr() -> u64;
     fn lx_restart_syscall(a: *mut syscall_args) -> i64;
     fn kzalloc(size: usize) -> *mut void;
@@ -388,7 +388,7 @@ unsafe fn threadName(user: u64, setting: bool) -> i64 {
     let name = borrow mut Ptr.toBorrowMut(thread_current()).name;
     var comm = [0u8; COMM];
     if (setting) {
-        if (strncpy_from_user(borrow mut comm as *mut [u8; COMM] as *mut CChar, user, COMM) == -EFAULT as i64) {
+        if (strncpy_from_user(borrow mut comm as *mut [u8; COMM] as *mut CChar, user, COMM) == -EFAULT) {
             return -EFAULT as i64;
         }
         comm[COMM - 1] = 0;

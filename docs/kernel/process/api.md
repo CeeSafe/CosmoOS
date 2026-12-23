@@ -170,7 +170,10 @@ refused with `-EAGAIN` when its real uid already has
   freed after loading.
 
 ### `int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out, struct cputime_pair *usage)`
-- Purpose: collect an exited child. `pid > 0` names one child, `-1` any.
+- Purpose: collect an exited child. `pid > 0` names one child, `-1` any,
+  below -1 one of the process group `-pid`. `PROCESS_WAIT_NOEXIT` passes
+  over children that exited, and `PROCESS_WAIT_KEEP` reports without
+  collecting, so a later wait reports the same (Linux's `waitid`).
 - Outputs: 0 with `*pid_out` the reaped pid and `*status_out` its exit
   status (the table reference is dropped: the zombie is gone); the
   child's CPU time, its own waited-for children's included, is added to
