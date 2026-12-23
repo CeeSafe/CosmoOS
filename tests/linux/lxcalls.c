@@ -11,6 +11,7 @@
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
  *   caps    capget, capset
+ *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
  */
 
 #include "lxabi.h"
@@ -373,16 +374,40 @@ static void caps(void)
     CHECK(sc4(LX_wait4, c, &st, 0, 0) == c && st == 0);
 }
 
+static void sockets(void)
+{
+    static const struct { int family, type, protocol; } kinds[] = { { 1, 1, 0 }, { 2, 1, 6 }, { 10, 1, 6 }, { 2, 2, 17 }, { 10, 2, 17 } };
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        long s = sc3(LX_socket, kinds[i].family, kinds[i].type, 0);
+        if (kinds[i].family == 10 && s == -97)   /* a Linux built or booted without IPv6; CosmoOS's has lxtest's checks */
+            continue;
+        CHECK(s >= 0);
+        int want[4] = { kinds[i].type, kinds[i].family, kinds[i].protocol, 0 };
+        for (int listening = 0; listening < 2; listening++) {
+            for (int k = 0; k < 4; k++) {
+                static const int options[4] = { 3, 39, 38, 30 };
+                int v = -1;
+                unsigned n = 4;
+                CHECK(sc6(LX_getsockopt, s, 1, options[k], &v, &n, 0) == 0 && v == want[k] && n == 4);
+                CHECK(sc6(LX_setsockopt, s, 1, options[k], &v, 4, 0) == -92);   /* ENOPROTOOPT */
+            }
+            struct { unsigned short family, port; unsigned char rest[24]; } to = { (unsigned short)kinds[i].family, 0, { 0 } };
+            if (kinds[i].family == 1 || sc3(LX_bind, s, &to, kinds[i].family == 2 ? 16 : 28) != 0 || sc2(LX_listen, s, 1) != 0)
+                break;
+            want[3] = 1;
+        }
+        CHECK(want[3] == (kinds[i].family != 1 && kinds[i].type == 1));
+        sc1(LX_close, s);
+    }
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
     g_failed = 0;
     fn();
-    if (!g_failed) {
-        lx_puts("lxcalls: ");
-        lx_puts(name);
-        lx_puts(" ok\n");
-    }
+    if (!g_failed)
+        lx_part_ok("lxcalls", name);
     g_failed |= before;
 }
 
@@ -397,6 +422,7 @@ int main(int argc, char **argv)
     part("sched", sched);
     part("memory", memory);
     part("caps", caps);
+    part("socket", sockets);
     sc3(LX_unlinkat, -100, one, 0);
     sc3(LX_unlinkat, -100, two, 0);
     lx_puts(g_failed ? "lxcalls: FAIL\n" : "lxcalls: ok\n");

@@ -548,6 +548,7 @@ LINUXTEST_MARKERS = [
     r"^lxcalls: sched ok$",
     r"^lxcalls: memory ok$",
     r"^lxcalls: caps ok$",
+    r"^lxcalls: socket ok$",
     r"^lxcalls: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"

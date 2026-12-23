@@ -319,7 +319,7 @@ as Linux does. A socket call on a descriptor that is open but no socket is
 | 48 | `shutdown` | `ksock_shutdown` (`SHUT_*` coincide) | |
 | 51, 52 | `getsockname`, `getpeername` | `ksock_getsockname`/`ksock_getpeername` | |
 | 54 | `setsockopt` | 0, or `-EINVAL`/`-ENOPROTOOPT`: the native `SYS_setsockopt`'s options (`ksock_setopt`) | `MANAGE` right |
-| 55 | `getsockopt` | `SO_ERROR`, `SO_PEERCRED`, and the options `setsockopt` takes; `-ENOPROTOOPT` otherwise | |
+| 55 | `getsockopt` | `SO_ERROR`, `SO_PEERCRED`, what the socket is (`SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`), and the options `setsockopt` takes; `-ENOPROTOOPT` otherwise | |
 
 ### Calls without a row above
 
