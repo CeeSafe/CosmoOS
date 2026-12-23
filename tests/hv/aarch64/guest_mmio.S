@@ -14,5 +14,5 @@ _start:
     movz x1, #0xABCD
     str x1, [x0]                   /* MMIO exit: write */
     ldr x2, [x0]                   /* MMIO exit: read */
-    wfi
-1:  b 1b
+1:  wfi                            /* until it exits: see guest_wfi.S */
+    b 1b
