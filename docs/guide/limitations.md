@@ -127,7 +127,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   Linux personality; it is a subset of Linux's system calls, so a
   program that needs a missing one gets `ENOSYS`. Dynamically linked
   musl programs run through musl's own linker, `/lib/ld-musl-$ARCH.so.1`,
-  with `libc.so` and `dlopen`; glibc's has not been
-  tried. A library with text relocations is refused (W^X); build it
+  with `libc.so` and `dlopen`. Programs for glibc run once its linker and
+  libraries are on the disk, which no package here carries: Ubuntu 24.04's
+  SQLite, Redis, nginx and Python were tried on x86-64
+  (`docs/audit/2026-12-23-linux-locks-report.md`). A library with text relocations is refused (W^X); build it
   `-fPIC`. Native CosmoOS programs stay static.
   No containers or desktop software (`docs/plan.md`).

@@ -4466,3 +4466,15 @@ See the [history index](README.md).
   - Backlog PKG-12, BOOT-13, TEST-36 and BUILD-14 opened and closed,
     NET-31 and TEST-29 closed.
   - Report: `docs/audit/2026-12-23-main-checks-report.md`.
+- **Linux file locks, FIONBIO and clock_getres** (2026-12-23,
+  `linux-locks`):
+  - `fcntl`'s record locks (the process's and the open file's) and `flock`
+    over VFS-13's locks: `vfs_file_lock_as`, and `compat/linux/lxlock.cee`.
+    `handle_close` names its table to the object's flush, which ends a
+    process's locks on the file.
+  - `FIONBIO`, `FIOCLEX`, `FIONCLEX`, `FIOASYNC` (no effect), `clock_getres`,
+    and a second `listen`.
+  - SQLite, Redis, nginx with its workers and Python's `asyncio` run, from
+    Ubuntu's packages. `lxlock` (rc.linux), which passes on Linux too.
+  - Backlog USR-10 closed; LX-32, LX-33 and LX-34 opened.
+  - Report: `docs/audit/2026-12-23-linux-locks-report.md`.

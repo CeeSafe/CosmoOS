@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 11 | 6 | 24 |
+| Linux personality | 7 | 0 | 14 | 6 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 1 | 7 | 9 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -50,10 +50,10 @@ Open lines (struck lines are not counted):
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 11 | 1 | 2 | 14 |
 | Testing and CI | 8 | 0 | 0 | 12 | 20 |
-| Commands | 1 | 0 | 6 | 2 | 9 |
+| Commands | 1 | 0 | 6 | 1 | 8 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **45** | **23** | **50** | **108** | **226** |
+| **all** | **45** | **23** | **53** | **107** | **228** |
 
 ## Block devices
 
@@ -220,6 +220,9 @@ Open lines (struck lines are not counted):
 - ~~**LX-29** correctness, S. A handler with `SA_RESTART` restarted `poll`, `ppoll`, `select`, `pselect6`, `epoll_wait`, `epoll_pwait`, `nanosleep`, `clock_nanosleep`, `rt_sigsuspend` and `pause`, which Linux never restarts (signal(7)): dropbear's SIGTERM handler ran and its `select` blocked again, so `svc stop dropbear` left it holding port 22 and `svc start sshd` failed (v1.1.2-rc1 on the Parallels VM).~~ Fixed 2026-11-21: each of them marks the call's number on `-EINTR`, restarted after a stop and not after a handler (docs/audit/2026-11-21-lx29-eintr-norestart-report.md).
 - ~~**LX-30** correctness, S. A socket call on an open descriptor that is no socket was `-EBADF`, not Linux's `-ENOTSOCK`: a runtime that sends first and writes when told so (CeeSafe's `File.write`) could write to no file.~~ Done by the `ceessh` unit: every socket call of the personality tells the two apart (`compat/linux/lxsock.cee`).
 - ~~**LX-31** correctness, S. The temporary mask of a `ppoll` or `pselect6` that no signal ended stayed until the next signal, whose handler then returned to it: OpenSSH's `sshd` blocked SIGTERM for good, and `svc stop sshd` left it running.~~ Done by the `ceessh` unit: the mask ends with the call (`kernel/syscall/syscall.cee`).
+- **LX-32** usability, S. No `SIGIO`: `O_ASYNC` (`F_SETFL`), `FIOASYNC` and `F_SETOWN` are accepted without effect, so a program that waits for the signal alone waits for ever. nginx sets all three on its channel between processes and does not depend on the signal.
+- **LX-33** usability, S. No `EDEADLK`: two processes that wait for each other's record locks (`F_SETLKW`) wait until a signal or a kill, where Linux refuses the second.
+- **LX-34** usability, M. A unix socket cannot be sent in a message over a unix socket (`-EINVAL`, `kernel/ipc/unix.c`: two in each other's queues would never be freed, and Linux has a collector for that). nginx's master logs `sendmsg() failed (22: Invalid argument)` as it tells one worker of another's channel, and serves all the same.
 
 ## Lock validator and concurrency
 
@@ -394,7 +397,7 @@ Open lines (struck lines are not counted):
 - **USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).
 - ~~**USR-8** correctness, S. On the installed system `/run/svc` is on the root disk and nothing clears it at boot, so a pid file outlives its service; `svc`'s `running()` trusts any pid `kill(p, 0)` can signal, and a boot where another process has that pid says `svc: dropbear is already running` and never starts it. Seen on the Parallels VM 2026-10-23: `dropbear.pid` held 13 from 2026-10-22, pid 13 was `syslogd` at every boot, and ssh was refused through several boots and upgrades (cleared by hand). Clear `/run` at boot (or mount a ramfs on it), or check the pid is the service's supervisor.~~ Done by #446 (a fresh ramfs on `/run` at every boot; a pid file records the start time and is checked against the supervisor's cmdline; U14).
 - **USR-9** usability, S. The quiet screen shows init's and the services' lines as they print them: there is no one line per service started or failed, as a Linux distribution's boot has.
-- **USR-10** nice-to-have, S. BusyBox `passwd` warns `can't lock '/etc/shadow': Invalid argument` (and `/etc/passwd`), and syslogd logs it as `auth.err`: fcntl record locks are refused (EINVAL). The password is changed all the same (the landing terminal's second PR). The VFS has byte-range locks since VFS-13, owned by the open file: `F_OFD_SETLK` and `flock` can be laid on them; classic `F_SETLK` is owned by the process and needs its own owner rule (every lock of the process on the file gone at any close of it).
+- ~~**USR-10** nice-to-have, S. BusyBox `passwd` warns `can't lock '/etc/shadow': Invalid argument` (and `/etc/passwd`), and syslogd logs it as `auth.err`: fcntl record locks are refused (EINVAL). The password is changed all the same (the landing terminal's second PR). The VFS has byte-range locks since VFS-13, owned by the open file: `F_OFD_SETLK` and `flock` can be laid on them; classic `F_SETLK` is owned by the process and needs its own owner rule (every lock of the process on the file gone at any close of it).~~ Done 2026-12-23: `F_SETLK` and its kin, `F_OFD_*` and `flock` (`compat/linux/lxlock.cee`; docs/audit/2026-12-23-linux-locks-report.md).
 - **USR-11** usability, S. On the live image the console shell is `cosmo-sh`, which does not run a `#!` script: `cosmo-welcome` typed there fails `Exec format error` (status 126), though v1.1.1's notes say it shows the welcome again (true on an installed system, whose shell is BusyBox `sh`). Seen 2026-11-15.
 - **USR-12** usability, S. `/bin/scp` is dropbear's, there for the classic protocol's remote end (`scp -t`/`-f`); run as a client it execs `/usr/bin/dbclient`, which the base system does not ship, and fails (`/usr/bin/dbclient: No such file or directory`, `lost connection`). `/bin` precedes `/usr/bin` in the PATH, so after `pkg install openssh-client` a bare `scp` is still that one; OpenSSH's is `/usr/bin/scp` (`make test-ports`, roadmap 1.3 R3, 2026-11-19).
 - **USR-13** usability, S. An installed system has no `/var/run` (only `/run`), so sshd logs `Couldn't create pid file "/var/run/sshd.pid": No such file or directory` at every start (v1.1.2-rc2 on the Parallels VM); it runs on under `svc`. Make `/var/run` a link to `/run`, or set `PidFile` in the package's `sshd_config`.
