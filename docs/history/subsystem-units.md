@@ -4492,6 +4492,13 @@ See the [history index](README.md).
   - `tools/selftest-thread-baseline-probe.py`.
   - Backlog TEST-18 closed.
   - Report: `docs/audit/2026-12-23-thread-baseline-report.md`.
+- **A program's own breakpoint on AArch64** (2026-12-23, `user-breakpoint`):
+  - SEC-19: `brk` in a program reached `arch_trap_unhandled`, which panicked
+    for every exception on AArch64. It is `SIGTRAP`, as `int3` is on x86-64.
+  - The boot test's `trap` section runs on AArch64 too, and holds `ud` and
+    `bp` on both; `tools/user-breakpoint-probe.py`.
+  - Backlog SEC-19 opened and closed.
+  - Report: `docs/audit/2026-12-23-user-breakpoint-report.md`.
 - **A completion's drain against a disk's removal** (2026-12-23,
   `blk-remove-race`):
   - BLK-13: a completion gave the next waiting bio to the driver without

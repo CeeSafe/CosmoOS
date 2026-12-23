@@ -90,8 +90,7 @@ so a slow section is named instead of the whole suite (invariant
 is the point: the driver is the only caller, so a section cannot be
 added without a line. The `usertest: ... ok` prose lines the sections
 print are unchanged and are **not** boundaries -- two of them are
-followed by further checks, and `trap_selftest` is an empty function on
-aarch64 that prints none at all while still reporting `0 ms`. The user program's checks
+followed by further checks. The user program's checks
 (`userland/init/init.c`, `selftest()`: `fs_selftest()` for the Phase 7
 filesystem calls (`docs/kernel-services/vfs/testing.md`), `net_selftest()`
 for the Phase 8 sockets (`docs/kernel-services/network/testing.md`),

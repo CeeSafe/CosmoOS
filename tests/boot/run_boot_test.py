@@ -1303,6 +1303,8 @@ def main():
     # kernel stack, roadmap M2): the check runs only when the scratch disk
     # holds the kernel tests' cosmofs, which it always does in a debug
     # boot, so its absence means it was skipped, not passed.
+    if want_selftest and "usertest: user exceptions ok" not in lines:
+        failures.append("missing marker: usertest: user exceptions ok")
     if want_selftest and not any(re.search(r"^usertest: cosmofs compressed a file committed from user mode$", ln)
                                  for ln in lines):
         failures.append("missing marker: usertest: cosmofs compressed a file committed from user mode")
