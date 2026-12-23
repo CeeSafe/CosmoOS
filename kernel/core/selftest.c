@@ -1294,6 +1294,9 @@ int selftest_run_all(void)
     const char *slowest = "-";
     for (size_t i = 0; i < ARRAY_SIZE(tests); i++) {
         const char *reason = "";
+        /* The threads the test before joined are counted until the reaper has them: not in this one's thread_count(). */
+        for (uint64_t end = clock_now_ns() + 2000000000ull; !thread_reaper_idle() && clock_now_ns() < end;)
+            sched_yield();
         /* A test that hangs is worth more with a scheduler dump than as a
          * bare harness timeout. Armed, not kicked: an arming fires once, so
          * one armed for the whole run was spent by the first test to go
@@ -1310,12 +1313,11 @@ int selftest_run_all(void)
         kobject_census_by_type(objects_before);
         g_defer_overflow = false;
         bool ok = tests[i].fn(&reason);
-        unsigned released = run_defers();
+        run_defers();
         if (g_defer_overflow && ok) {
             ok = false;
             reason = "its release list overflowed";
         }
-        (void)released;
         {
             /* Counted in the test's time, so the budget sees the wait. */
             enum { LEFT_NAMED = 16 };
