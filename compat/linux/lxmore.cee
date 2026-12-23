@@ -1,0 +1,451 @@
+// lxmore.cee - The Linux personality's smaller calls (docs/compat/linux/design.md, "The calls by number"), in CeeSafe:
+// the scheduler's questions, getcpu and membarrier, the memory-locking family, personality, the capability sets, and
+// close_range. It also names the calls written since the C table was: lx_more is asked for every number the table has
+// no line for (lxhooks.cee's lx_unknown), so that a new call adds no line of C.
+
+@header(
+    "arch/cpu.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/percpu.h", "kernel/process.h",
+    "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h", "kernel/vmm.h", "linux_abi.h",
+    "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        nr: u64;
+        a: [u64; 6];
+    }
+    struct handle_table;
+    struct vm_space;
+    struct credentials {
+        ruid: u32;
+        euid: u32;
+        suid: u32;
+        privs: u32;
+    }
+    struct thread;
+    struct process {
+        pid: u32;
+        handles: handle_table;
+        space: *mut vm_space;
+        cred: credentials;
+        lock: spinlock_t;
+    }
+
+    const HANDLE_TABLE_MAX: u32 = 1024;
+    const HANDLE_FLAG_CLOEXEC: u32 = 1;
+    const PRIV_MOUNT: u32 = 1;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    const PRIV_NET: u32 = 4;
+    const PRIV_PROC: u32 = 8;
+    const PRIV_CRED: u32 = 16;
+    const PRIV_DEVICE: u32 = 32;
+    const EPERM: i32 = 1;
+    const ESRCH: i32 = 3;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
+
+    fn process_current() -> *mut process;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn process_find_thread(p: *mut process, tid: u32) -> *mut thread;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn handle_close(t: *mut handle_table, h: i32) -> i32;
+    fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
+    fn raw_cpu_id() -> u32;
+    fn page_align_up(x: u64) -> u64;
+    fn is_page_aligned(x: u64) -> bool;
+    fn user_range_ok(addr: u64, len: usize) -> bool;
+    fn vm_user_range_mapped(space: *mut vm_space, addr: u64, len: usize, prot: u32) -> bool;
+}
+
+// The calls named by number here and written in their own files.
+extern "C" {
+    fn lx_flock(a: *mut syscall_args) -> i64;
+    fn lx_clock_getres(a: *mut syscall_args) -> i64;
+    fn lx_sendfile(a: *mut syscall_args) -> i64;
+    fn lx_copy_file_range(a: *mut syscall_args) -> i64;
+    fn lx_preadv(a: *mut syscall_args) -> i64;
+    fn lx_pwritev(a: *mut syscall_args) -> i64;
+    fn lx_preadv2(a: *mut syscall_args) -> i64;
+    fn lx_pwritev2(a: *mut syscall_args) -> i64;
+    fn lx_fallocate(a: *mut syscall_args) -> i64;
+    fn lx_truncate(a: *mut syscall_args) -> i64;
+    fn lx_fadvise64(a: *mut syscall_args) -> i64;
+    fn lx_readahead(a: *mut syscall_args) -> i64;
+    fn lx_sync_file_range(a: *mut syscall_args) -> i64;
+    fn lx_syncfs(a: *mut syscall_args) -> i64;
+    fn lx_waitid(a: *mut syscall_args) -> i64;
+    fn lx_rt_sigtimedwait(a: *mut syscall_args) -> i64;
+    fn lx_faccessat2(a: *mut syscall_args) -> i64;
+    fn lx_renameat2(a: *mut syscall_args) -> i64;
+}
+
+/// Safety: the dispatcher's: `a` is the call's arguments.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// Safety: the dispatcher's.
+unsafe fn arg32(a: *mut syscall_args, i: usize) -> i32 => truncate<i32>(arg(a, i));
+
+/// Safety: the dispatcher's.
+unsafe fn argU32(a: *mut syscall_args, i: usize) -> u32 => truncate<u32>(arg(a, i));
+
+// --- the scheduler's questions ---
+//
+// Every thread here has one policy, Linux's SCHED_OTHER: a program may ask for it, or for the two that Linux ranks no
+// higher, and is refused the real-time ones (-EPERM, as an ordinary Linux user is).
+
+const SCHED_OTHER: u32 = 0;
+const SCHED_FIFO: u32 = 1;
+const SCHED_RR: u32 = 2;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+const RESET_ON_FORK: u32 = 0x40000000;
+const SLICE_NS: u64 = 4000000;
+
+fn ordinary(policy: u32) -> bool => policy == SCHED_OTHER || policy == SCHED_BATCH || policy == SCHED_IDLE;
+fn realTime(policy: u32) -> bool => policy == SCHED_FIFO || policy == SCHED_RR;
+
+/// 0 when `pid` is the caller (0), one of its threads or a live process; -EINVAL or -ESRCH.
+/// Safety: in a process's thread.
+unsafe fn target(pid: i32) -> i32 {
+    if (pid < 0) {
+        return -EINVAL;
+    }
+    let cur = process_current();
+    let id = truncate<u32>(pid);
+    if (id == 0 || id == Ptr.toBorrow(cur as *process).pid || !process_find_thread(cur, id).isNull()) {
+        return 0;
+    }
+    let p = process_lookup(id);
+    if (p.isNull()) {
+        return -ESRCH;
+    }
+    process_put(p);
+    return 0;
+}
+
+/// The priority in a struct sched_param at `user`: 0, or an errno; only 0 is one of these policies'.
+/// Safety: copy_from_user checks the address.
+unsafe fn plainParam(user: u64) -> i32 {
+    var prio: i32 = 0;
+    if (user == 0) {
+        return -EINVAL;
+    }
+    if (copy_from_user(borrow mut prio as *mut i32 as *mut void, user, 4) != 0) {
+        return -EFAULT;
+    }
+    return if (prio == 0) 0 else -EINVAL;
+}
+
+/// Safety: the dispatcher's.
+unsafe fn setScheduler(a: *mut syscall_args) -> i64 {
+    let policy = argU32(a, 1) & ~RESET_ON_FORK;
+    let found = target(arg32(a, 0));
+    if (found != 0 || truncate<i32>(policy) < 0) {
+        return (if (found != 0) found else -EINVAL) as i64;
+    }
+    return (if (realTime(policy)) -EPERM else if (!ordinary(policy)) -EINVAL else plainParam(arg(a, 2))) as i64;
+}
+
+/// Safety: the dispatcher's.
+unsafe fn getParam(a: *mut syscall_args) -> i64 {
+    let found = if (arg(a, 1) == 0) -EINVAL else target(arg32(a, 0));
+    var prio: i32 = 0;
+    if (found == 0 && copy_to_user(arg(a, 1), borrow mut prio as *mut i32 as *void, 4) != 0) {
+        return -EFAULT as i64;
+    }
+    return found as i64;
+}
+
+/// Safety: the dispatcher's.
+unsafe fn rrInterval(a: *mut syscall_args) -> i64 {
+    let found = target(arg32(a, 0));
+    var ts = [0 as u64, SLICE_NS];
+    if (found == 0 && copy_to_user(arg(a, 1), borrow mut ts as *mut [u64; 2] as *void, 16) != 0) {
+        return -EFAULT as i64;
+    }
+    return found as i64;
+}
+
+/// Safety: the dispatcher's.
+unsafe fn getcpu(a: *mut syscall_args) -> i64 {
+    var cpu = raw_cpu_id(); // the thread may move before it reads this, as on Linux
+    var node: u32 = 0;
+    if ((arg(a, 0) != 0 && copy_to_user(arg(a, 0), borrow mut cpu as *mut u32 as *void, 4) != 0) ||
+        (arg(a, 1) != 0 && copy_to_user(arg(a, 1), borrow mut node as *mut u32 as *void, 4) != 0)) {
+        return -EFAULT as i64;
+    }
+    return 0;
+}
+
+// --- memory that must not be swapped out ---
+//
+// Nothing is ever swapped out, so locking a mapped range changes nothing: the calls check it and agree.
+
+/// mlock, mlock2 and munlock.
+/// Safety: the dispatcher's.
+unsafe fn lockRange(a: *mut syscall_args, flags: u32) -> i64 {
+    if ((flags & ~1) != 0) {
+        return -EINVAL as i64;
+    }
+    let base = arg(a, 0) & ~4095;
+    let len = arg(a, 1).saturatingAdd(arg(a, 0) - base);
+    if (arg(a, 1) == 0) {
+        return 0;
+    }
+    if (len > 0x7FFFFFFFFFFFF000) {
+        return -ENOMEM as i64;
+    }
+    let size = truncate<usize>(page_align_up(len));
+    let space = Ptr.toBorrow(process_current() as *process).space;
+    return if (user_range_ok(base, size) && vm_user_range_mapped(space, base, size, 0)) 0 else -ENOMEM as i64;
+}
+
+// --- capabilities ---
+//
+// Privileges here are six bits (kernel/cred.h). Each stands for the Linux capabilities below, whole: a process that
+// keeps any of a privilege's capabilities keeps the privilege, and capget then shows all of them, so what it reads
+// back is what it has.
+
+const CAP_V1: u32 = 0x19980330;
+const CAP_V2: u32 = 0x20071026;
+const CAP_V3: u32 = 0x20080522;
+
+fn capsOf(privs: u32) -> u64 {
+    var c: u64 = 0;
+    if ((privs & PRIV_SYS_ADMIN) != 0) {
+        c |= 0x1FFFE70021F; // 0-4 and 9 (files), 20-22 (SYS_PACCT, SYS_ADMIN, SYS_BOOT), and 25 on
+    }
+    if ((privs & PRIV_MOUNT) != 0) {
+        c |= (1 << 18) | (1 << 21); // SYS_CHROOT, SYS_ADMIN
+    }
+    if ((privs & PRIV_NET) != 0) {
+        c |= (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13); // NET_BIND_SERVICE, _BROADCAST, _ADMIN, _RAW
+    }
+    if ((privs & PRIV_PROC) != 0) {
+        c |= (1 << 5) | (1 << 14) | (1 << 15) | (1 << 19) | (1 << 23) | (1 << 24); // KILL, IPC_*, PTRACE, NICE, RESOURCE
+    }
+    if ((privs & PRIV_CRED) != 0) {
+        c |= (1 << 6) | (1 << 7) | (1 << 8); // SETGID, SETUID, SETPCAP
+    }
+    if ((privs & PRIV_DEVICE) != 0) {
+        c |= (1 << 16) | (1 << 17); // SYS_MODULE, SYS_RAWIO
+    }
+    return c;
+}
+
+/// How many 32-bit halves a header's version has, or 0 for a version Linux does not know either.
+fn halves(version: u32) -> usize => if (version == CAP_V1) 1 else if (version == CAP_V2 || version == CAP_V3) 2 else 0;
+
+/// Safety: the dispatcher's.
+unsafe fn capget(a: *mut syscall_args) -> i64 {
+    var head = [0u32; 2]; // the version and the pid
+    if (copy_from_user(borrow mut head as *mut [u32; 2] as *mut void, arg(a, 0), 8) != 0) {
+        return -EFAULT as i64;
+    }
+    let n = halves(head[0]);
+    if (n == 0) {
+        var best = CAP_V3;
+        if (copy_to_user(arg(a, 0), borrow mut best as *mut u32 as *void, 4) != 0) {
+            return -EFAULT as i64;
+        }
+        return if (arg(a, 1) == 0) 0 else -EINVAL as i64;
+    }
+    let found = target(truncate<i32>(head[1]));
+    if (found != 0 || arg(a, 1) == 0) {
+        return found as i64;
+    }
+    var p = process_current();
+    let other = if (head[1] != 0) process_lookup(head[1]) else 0 as *mut process;
+    if (!other.isNull()) {
+        p = other;
+    }
+    let proc = Ptr.toBorrowMut(p);
+    let lock = borrow mut proc.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let c = borrow proc.cred;
+    let permitted = if (c.ruid == 0 || c.euid == 0 || c.suid == 0) capsOf(c.privs) else 0;
+    let effective = if (c.euid == 0) permitted else 0;
+    spin_unlock_irqrestore(lock, s);
+    if (!other.isNull()) {
+        process_put(other);
+    }
+    // Each half: effective, permitted, inheritable.
+    var data = [
+        truncate<u32>(effective), truncate<u32>(permitted), 0,
+        truncate<u32>(effective >> 32), truncate<u32>(permitted >> 32), 0,
+    ];
+    return if (copy_to_user(arg(a, 1), borrow mut data as *mut [u32; 6] as *void, n * 12) != 0) -EFAULT as i64 else 0;
+}
+
+/// capset, on the caller alone: a set it does not have is refused, and a privilege none of whose capabilities stay
+/// permitted is given up for good.
+/// Safety: the dispatcher's.
+unsafe fn capset(a: *mut syscall_args) -> i64 {
+    var head = [0u32; 2];
+    var data = [0u32; 6];
+    if (copy_from_user(borrow mut head as *mut [u32; 2] as *mut void, arg(a, 0), 8) != 0) {
+        return -EFAULT as i64;
+    }
+    let n = halves(head[0]);
+    if (n == 0) {
+        return -EINVAL as i64;
+    }
+    let p = process_current();
+    if (head[1] != 0 && head[1] != Ptr.toBorrow(p as *process).pid) {
+        return -EPERM as i64;
+    }
+    if (copy_from_user(borrow mut data as *mut [u32; 6] as *mut void, arg(a, 1), n * 12) != 0) {
+        return -EFAULT as i64;
+    }
+    let effective = (data[0] as u64) | ((data[3] as u64) << 32);
+    let permitted = (data[1] as u64) | ((data[4] as u64) << 32);
+    let proc = Ptr.toBorrowMut(p);
+    let lock = borrow mut proc.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let had = proc.cred.privs;
+    let caps = if (proc.cred.ruid == 0 || proc.cred.euid == 0 || proc.cred.suid == 0) capsOf(had) else 0;
+    let ok = (permitted & ~caps) == 0 && (effective & ~permitted) == 0;
+    if (ok) {
+        var bit: u32 = 1;
+        var keep: u32 = 0;
+        while (bit <= PRIV_DEVICE) {
+            if ((had & bit) != 0 && (capsOf(bit) & permitted) != 0) {
+                keep |= bit;
+            }
+            bit = bit << 1;
+        }
+        proc.cred.privs = keep;
+    }
+    spin_unlock_irqrestore(lock, s);
+    return if (ok) 0 else -EPERM as i64;
+}
+
+// --- descriptors ---
+
+const CLOSE_RANGE_CLOEXEC: u32 = 4;
+
+/// close_range: every descriptor from the first to the last closed, or marked to close at exec.
+/// Safety: the dispatcher's.
+unsafe fn closeRange(a: *mut syscall_args) -> i64 {
+    let first = argU32(a, 0);
+    let last = if (argU32(a, 1) < HANDLE_TABLE_MAX) argU32(a, 1) else HANDLE_TABLE_MAX - 1;
+    if (argU32(a, 1) < first || (argU32(a, 2) & ~CLOSE_RANGE_CLOEXEC) != 0) {
+        return -EINVAL as i64;
+    }
+    let table = borrow mut Ptr.toBorrowMut(process_current()).handles as *mut handle_table;
+    var h = first;
+    while (h <= last) {
+        if (argU32(a, 2) == CLOSE_RANGE_CLOEXEC) {
+            handle_set_flags(table, truncate<i32>(h), HANDLE_FLAG_CLOEXEC); // an empty slot is no error
+        } else {
+            handle_close(table, truncate<i32>(h));
+        }
+        h += 1;
+    }
+    return 0;
+}
+
+// --- the calls by number ---
+
+/// A call's number: `x86` in x86-64's table, `generic` in the one AArch64 shares (asm-generic/unistd.h).
+fn number(x86: u64, generic: u64) -> u64 {
+    if (cfg("LX_ABI_IS_X86_64")) {
+        return x86;
+    }
+    return generic;
+}
+
+const XATTR_LISTS: u64 = 3;
+
+/// The extended-attribute calls, of which no filesystem here keeps any: an empty list, no such support for the rest.
+fn xattr(nth: u64) -> i64 => if (nth >= 6 && nth < 6 + XATTR_LISTS) 0 else -EOPNOTSUPP as i64;
+
+/// The call of a number the C table has no line for: true with its answer in `rc`, or false for one not built.
+///
+/// Safety: the dispatcher's; `rc` is writable.
+@export("lx_more")
+unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
+    let nr = Ptr.toBorrow(a as *syscall_args).nr;
+    var r: i64 = 0;
+    if (nr == number(73, 32)) {
+        r = lx_flock(a);
+    } else if (nr == number(229, 114)) {
+        r = lx_clock_getres(a);
+    } else if (nr == number(40, 71)) {
+        r = lx_sendfile(a);
+    } else if (nr == number(326, 285)) {
+        r = lx_copy_file_range(a);
+    } else if (nr == number(295, 69)) {
+        r = lx_preadv(a);
+    } else if (nr == number(296, 70)) {
+        r = lx_pwritev(a);
+    } else if (nr == number(327, 286)) {
+        r = lx_preadv2(a);
+    } else if (nr == number(328, 287)) {
+        r = lx_pwritev2(a);
+    } else if (nr == number(285, 47)) {
+        r = lx_fallocate(a);
+    } else if (nr == number(76, 45)) {
+        r = lx_truncate(a);
+    } else if (nr == number(221, 223)) {
+        r = lx_fadvise64(a);
+    } else if (nr == number(187, 213)) {
+        r = lx_readahead(a);
+    } else if (nr == number(277, 84)) {
+        r = lx_sync_file_range(a);
+    } else if (nr == number(306, 267)) {
+        r = lx_syncfs(a);
+    } else if (nr == number(247, 95)) {
+        r = lx_waitid(a);
+    } else if (nr == number(128, 137)) {
+        r = lx_rt_sigtimedwait(a);
+    } else if (nr == number(439, 439)) {
+        r = lx_faccessat2(a);
+    } else if (nr == number(316, 276)) {
+        r = lx_renameat2(a);
+    } else if (nr == number(142, 118)) { // sched_setparam
+        let found = target(arg32(a, 0));
+        r = (if (found != 0) found else plainParam(arg(a, 1))) as i64;
+    } else if (nr == number(143, 121)) {
+        r = getParam(a);
+    } else if (nr == number(144, 119)) {
+        r = setScheduler(a);
+    } else if (nr == number(145, 120)) { // sched_getscheduler
+        r = target(arg32(a, 0)) as i64;
+    } else if (nr == number(146, 125)) { // sched_get_priority_max
+        r = if (realTime(argU32(a, 0))) 99 else if (ordinary(argU32(a, 0))) 0 else -EINVAL as i64;
+    } else if (nr == number(147, 126)) { // sched_get_priority_min
+        r = if (realTime(argU32(a, 0))) 1 else if (ordinary(argU32(a, 0))) 0 else -EINVAL as i64;
+    } else if (nr == number(148, 127)) {
+        r = rrInterval(a);
+    } else if (nr == number(309, 168)) {
+        r = getcpu(a);
+    } else if (nr == number(324, 283)) { // membarrier: none of its commands, which its query says
+        r = if (argU32(a, 0) == 0 && argU32(a, 1) == 0) 0 else -EINVAL as i64;
+    } else if (nr == number(149, 228) || nr == number(150, 229)) { // mlock, munlock
+        r = lockRange(a, 0);
+    } else if (nr == number(325, 284)) { // mlock2
+        r = lockRange(a, argU32(a, 2));
+    } else if (nr == number(151, 230)) { // mlockall
+        r = if (argU32(a, 0) == 0 || argU32(a, 0) > 7 || argU32(a, 0) == 4) -EINVAL as i64 else 0;
+    } else if (nr == number(152, 231)) { // munlockall
+        r = 0;
+    } else if (nr == number(135, 92)) { // personality: Linux's own, alone
+        r = if (argU32(a, 0) == 0 || argU32(a, 0) == 0xFFFFFFFF) 0 else -EINVAL as i64;
+    } else if (nr == number(125, 90)) {
+        r = capget(a);
+    } else if (nr == number(126, 91)) {
+        r = capset(a);
+    } else if (nr == number(436, 436)) {
+        r = closeRange(a);
+    } else if (nr >= number(188, 5) && nr < number(188, 5) + 12) { // setxattr to fremovexattr
+        r = xattr(nr - number(188, 5));
+    } else {
+        return false;
+    }
+    rc.write(r);
+    return true;
+}

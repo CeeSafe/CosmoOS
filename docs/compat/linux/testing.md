@@ -163,6 +163,15 @@ the ioctls any descriptor takes and a second `listen` (`ioctl ok`), and
 kernel's, so it also runs on Linux, where it must pass too:
 `clang -static -nostdlib -ffreestanding -o lxlock tests/linux/lxlock.c`.
 
+`lxcalls` (`tests/linux/lxcalls.c`), the same kind of program and run after
+it: `copy` (`sendfile` to a file, a pipe and a socket, `copy_file_range`,
+the vectors at an offset), `size` (`fallocate`, `truncate`, the advisory
+calls), `names` (`faccessat`, `renameat2`, `close_range`), `wait` (`wait4`
+for a group, `waitid` for an exit, a stop and a continue, kept and collected,
+`rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, beside a thread that
+changes the range's protection too, `mlock`) and `caps`,
+each an `ok` line, then `lxcalls: ok`. It too passes on Linux, as root.
+
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
 the same inode and `st_nlink` 2; again is `-EEXIST`, a directory `-EPERM`, an

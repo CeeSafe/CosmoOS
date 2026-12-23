@@ -341,6 +341,14 @@ no-op success. It is `vfs_rename2(start, oldpath, start, newpath)`.
 starts, for `renameat`'s two descriptors. Every check above is made on
 the two parents, however they were reached.
 
+**`int vfs_rename_new(struct vnode *ostart, const char *oldpath, struct vnode *nstart, const char *newpath)`**
+The same, and `-EEXIST` when the new name is taken, whatever has it (Linux's
+`RENAME_NOREPLACE`). The check and the rename are under one directory lock.
+
+**`int vfs_grow(struct vnode *vn, uint64_t size)`**
+Makes a regular file at least `size` bytes long and never shorter, the new
+bytes a hole; `-ETXTBSY` and `-ENOTSUP` as `vfs_ftruncate`.
+
 **`int vfs_lookup_named(struct vnode *start, const char *startname, const char *path, struct vnode **out, char *name, size_t n)`**
 (the cwd-name unit) `vfs_lookup`, and the **traversed name** of what it
 reached (P32): the walk seeds a name with `startname` for a relative

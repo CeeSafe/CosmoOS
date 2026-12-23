@@ -6,6 +6,14 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
+an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
+every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three
+writes, and `process: pid 681 'lxlock' released` came between the first two.
+`lx_part_ok` (`tests/linux/lxabi.h`) writes the line whole, for `lxlock` and
+the programs written after its pattern. Of the class of "A console line split
+by a kernel log line" below.
+
 **Observed once, an AArch64 kernel crash as `offspin` starts (2026-12-23,
 `thread-baseline`):** a local `make ARCH=aarch64 test-chaos` (four CPUs,
 QEMU's TCG) passed its 531 self-tests and then stopped in `rc.test`, just

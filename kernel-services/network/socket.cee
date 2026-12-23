@@ -167,6 +167,12 @@ const SOCK_RAW: i32 = 3;
 /// SYS_setsockopt's IPv6 level and its one option (uapi/cosmo/syscall.h).
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
+const SOL_SOCKET: i32 = 1;
+// What a socket is, read only, by Linux's numbers.
+const SO_TYPE: i32 = 3;
+const SO_ACCEPTCONN: i32 = 30;
+const SO_PROTOCOL: i32 = 38;
+const SO_DOMAIN: i32 = 39;
 const SHUT_RD: i32 = 0;
 const SHUT_WR: i32 = 1;
 const SHUT_RDWR: i32 = 2;
@@ -997,13 +1003,36 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
     return tcp_setopt(Ptr.toBorrowMut(s).tcp, level, opt, value);
 }
 
-/// socket.h's ksock_getopt: an option ksock_setopt takes, read back in its encoding into `value`; 0 or -errno.
+/// What a socket is, whatever its family: a program given one by its parent asks (Python's socket(fileno=...)). Null
+/// for any other option.
+/// Safety: `s` is a live socket.
+unsafe fn about(s: *mut socket, opt: i32) -> i64? {
+    let b = Ptr.toBorrow(s as *socket);
+    if (opt == SO_TYPE) {
+        return b.kind as i64;
+    }
+    if (opt == SO_DOMAIN) {
+        return b.family as i64;
+    }
+    if (opt == SO_ACCEPTCONN) {
+        return if (b.state == SS_LISTENING) 1 else 0;
+    }
+    if (opt == SO_PROTOCOL) {
+        return if (b.family == AF_UNIX) 0 else if (b.kind == SOCK_STREAM) 6 else if (b.kind == SOCK_DGRAM) 17 else 1;
+    }
+    return null;
+}
+
+/// socket.h's ksock_getopt: an option ksock_setopt takes, read back in its encoding, or what the socket is, into
+/// `value`; 0 or -errno.
 /// Safety: `s` is a live socket; `value` is writable.
 @export("ksock_getopt")
 unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
     let family = Ptr.toBorrowMut(s).family;
     var v: i64 = -(ENOPROTOOPT as i64);
-    if (level == IPPROTO_IPV6) {
+    if (level == SOL_SOCKET && about(s, opt) != null) {
+        v = about(s, opt) ?? 0;
+    } else if (level == IPPROTO_IPV6) {
         if (family == AF_INET6 && opt == IPV6_V6ONLY) {
             v = 1;
         }
