@@ -37,7 +37,9 @@ meet it; the design says what each costs.
 behaviour. `tests/host/test_procfs.c` lists, looks up and reads the new files
 in random worlds, with allocations failing, and nothing is left over.
 
-@@PROGRAMS@@
+Real programs were not run on this unit alone. In a system that has the later
+units of the same list too, SQLite's, Valkey's and OpenSSL's own checks pass
+from packages.
 
 ## Not done
 
@@ -46,4 +48,11 @@ in random worlds, with allocations failing, and nothing is left over.
 
 ## Validation
 
-@@VALIDATION@@
+On an x86-64 Linux host, QEMU's TCG, 2026-12-23:
+
+- Both architectures build. `make host-test`: passed.
+- `make test QEMU_SMP=4`, with `lxdev` in it: passed on both, 541 self-tests
+  on x86-64 and 531 on AArch64. On x86-64 a first run, beside another build,
+  missed a time limit; alone it passed.
+- `make check-docs`, and `scripts/cee-share.py --gate` against `f3364261` and
+  `origin/main`: passed.
