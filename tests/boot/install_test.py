@@ -169,6 +169,26 @@ class Boot:
                 launch, read_log, kill, on_retry, handover_s=min(firmware_stall.HANDOVER_S, timeout))
         except firmware_stall.FirmwareStall as e:
             raise Fail(f"{name}: {e}")
+        threading.Thread(target=self._watch_restarts, args=(self.proc, base + "-restart-stall.log"), daemon=True).start()
+
+    def _watch_restarts(self, proc, diag_path, handover_s=firmware_stall.HANDOVER_S, poll_s=1.0):
+        """A firmware that stalls after a restart the guest asked for is
+        reset once more (tests/boot/firmware_stall.py), whatever the test is
+        waiting for; the time it took is given back to the deadline, and
+        what the CPUs were doing is written down first."""
+        watch = firmware_stall.AfterRestart(handover_s)
+        while proc.poll() is None:
+            with self.lock:
+                stalled = watch.look(self.buf, time.monotonic())
+            if stalled:
+                stall_diag.capture(self.qmp_path, diag_path)
+                self.deadline += time.monotonic() - watch.since
+                done = stall_diag.reset(self.qmp_path)
+                print(f"{self.name}: {firmware_stall.RESTART_NOTE if done else 'firmware stall after a restart'} "
+                      f"(no loader banner within {handover_s:.0f}s; CPUs at {' '.join(stall_diag.where(diag_path))}; "
+                      f"{diag_path})", flush=True)
+                return
+            time.sleep(poll_s)
 
     def _read(self, proc, log, buf):
         partial = b""
