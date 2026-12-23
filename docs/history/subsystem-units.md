@@ -4425,3 +4425,21 @@ See the [history index](README.md).
   - Backlog LX-30 and LX-31 opened and closed; DRV-25 (NVMe under Ubuntu's
     QEMU) opened.
   - Report: `docs/audit/2026-12-22-ceessh-report.md`.
+- **VIRT-14: a guest is told its TSC's rate** (2026-12-23,
+  `vmm-cpuid-tsc`):
+  - `cpuid.cee`: on an Intel host whose TSC runs at one rate (its
+    invariant-TSC bit, or Hyper-V's statement) a guest's highest basic
+    CPUID leaf is 0x15, and leaf 0x15 gives the rate CosmoOS keeps time
+    by, as the local APIC timer's 1 GHz x EBX / EAX with EBX at most 4294
+    (what Linux can multiply in 32 bits). Leaves 0xE to 0x14 are empty
+    there. Nothing changes on any other host.
+  - A Linux guest that a boot loader starts could not measure its TSC
+    under a nested hypervisor and then waited for ever for a timer tick
+    (CeeVM's cosmoengine under Hyper-V: Alpine's ISO).
+  - `hv-guest-leaves` decides from the host's own leaves whether the
+    guest must find leaf 0x15, and the guest checks it against the
+    Hyper-V interface's frequency MSRs.
+  - `tools/cpuid-tsc-probe.py`, under Hyper-V (QEMU's emulation is no
+    such host): `--old` fails `hv-guest-leaves` for the missing leaf.
+  - Backlog VIRT-14 opened and closed.
+  - Report: `docs/audit/2026-12-23-cpuid-tsc-report.md`.
