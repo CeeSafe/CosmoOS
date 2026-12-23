@@ -59,4 +59,21 @@ QEMU (2 CPUs, 1 GiB), none of them changed:
 
 ## Validation
 
-@@VALIDATION@@
+On this commit, which stands on `fix-main-checks`:
+
+- Builds for both architectures; the documents check and the CeeSafe share
+  gate.
+- Host tests under ASan and UBSan.
+- Debug boots on four CPUs, `make test-chaos` and `make test-harness-retry`,
+  on both architectures. The first `test-chaos` on AArch64 failed:
+  `epoll-close-bench` took 9.0 s of its 8, with other boots and tests on the same
+  four-CPU host. Run alone it took 4.7 s and the boot passed.
+
+On the same code before `fix-main-checks` was under it: debug boots on one and
+two CPUs, `make test-smp2` and the release boot on both architectures, the
+fuzz targets, and the static analysis with nothing unexpected. The four-CPU,
+chaos and retry runs had failed there on main's own known failures (NET-31,
+TEST-29), which that branch fixes, and are the ones repeated above.
+
+The boots ran under emulation (TCG). GitHub's checks run the whole matrix
+again on the pull request.
