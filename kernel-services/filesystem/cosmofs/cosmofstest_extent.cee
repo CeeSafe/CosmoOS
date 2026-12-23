@@ -18,6 +18,7 @@ extern "C" {
     struct cosmofs_scrub_stats;
     struct pagecache_stats;
     struct vnode {
+        ino: u64;
         size: u64;
     }
     struct file {
@@ -29,6 +30,7 @@ extern "C" {
     struct cosmofs_check_report {
         alloc_not_seen: cosmofs_check_class;
         seen_not_alloc: cosmofs_check_class;
+        dir_bad: cosmofs_check_class;
         clean: bool;
     }
 
@@ -58,7 +60,12 @@ extern "C" {
     fn cosmofs_format_encrypted(bd: *mut blkdev, key: *void, len: usize) -> i32;
     fn cosmofs_test_set_writeback(mnt: *mut mount, on: bool);
     fn cosmofs_test_set_max_extents(mnt: *mut mount, n: u32);
+    fn cosmofs_test_set_map_tree(mnt: *mut mount, fanout: u32, noTree: bool);
     fn cosmofs_test_runs(vn: *mut vnode, n: *mut u32) -> i32;
+    fn cosmofs_test_map_levels(vn: *mut vnode, levels: *mut u32) -> i32;
+    fn cosmofs_test_corrupt(mnt: *mut mount, kind: u32, ino: u64, what: *mut u64) -> i32;
+    fn cosmofs_test_discard_on_unmount(mnt: *mut mount, discard: bool);
+    fn cfst_snapctl(op: u32, name: *CChar, out: *mut void, max: u32, count: *mut u32) -> i32;
     fn cosmofs_test_verify_file(vn: *mut vnode, bad: *mut u64) -> i32;
     fn cosmofs_test_unlock(mnt: *mut mount, key: *void, len: usize) -> i32;
     fn memcmp(a: *void, b: *void, n: usize) -> i32;
@@ -92,6 +99,7 @@ extern "C" {
 
     // The values and layout the C compiler checks (ADR 0080 §3.1), which the floor asserted.
     const EFBIG: i32 = 27;
+    const EIO: i32 = 5;
     const ENOMEM: i32 = 12;
     const EEXIST: i32 = 17;
     const VFS_UMOUNT_FORCE: u32 = 1;
@@ -300,6 +308,7 @@ unsafe fn extentBound(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) 
     }
     cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), EB_MAX);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, true); // the bound of a pool that holds no tree
     var pcs0 = [0u64; 16];
     var pcs1 = [0u64; 16];
     let pc0 = borrow mut pcs0 as *mut [u64; 16];
@@ -371,6 +380,7 @@ unsafe fn extentBound(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) 
     // And it is what the disk holds: after a remount the size ends at the last record accepted, and every record
     // reads back.
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), 0);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, false);
     if (vfs_umount2(eng(), 0) != 0) {
         return failed(reason, "check failed: vfs_umount(ENG) == 0 at line 303\0");
     }
@@ -515,6 +525,7 @@ unsafe fn extentRebuild(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar
     }
     cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), RB_MAX);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, true); // the bound of a pool that holds no tree
     var pcs0 = [0u64; 16];
     var pcs1 = [0u64; 16];
     let pc0 = borrow mut pcs0 as *mut [u64; 16];
@@ -638,6 +649,7 @@ unsafe fn extentRebuild(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar
 
     // And it is on the disk.
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), 0);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, false);
     if (vfs_umount2(eng(), 0) != 0) {
         return failed(reason, "check failed: vfs_umount(ENG) == 0 at line 556\0");
     }
@@ -751,6 +763,7 @@ unsafe fn extentRaw(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) ->
     }
     cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), ER_MAX);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, true); // the bound of a pool that holds no tree
     var pcs0 = [0u64; 16];
     var pcs1 = [0u64; 16];
     let pc0 = borrow mut pcs0 as *mut [u64; 16];
@@ -913,6 +926,7 @@ unsafe fn extentRaw(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) ->
     }
     close(h);
     cosmofs_test_set_max_extents(cfst_mount_of(eng()), 0);
+    cosmofs_test_set_map_tree(cfst_mount_of(eng()), 0, false);
     if (vfs_umount2(eng(), 0) != 0) {
         return failed(reason, "check failed: vfs_umount(ENG) == 0 at line 817\0");
     }
@@ -1542,5 +1556,367 @@ unsafe fn mapTree(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) -> b
     if (vfs_unlink(0 as *mut vnode, path) != 0) {
         return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/big\") == 0\0");
     }
+    return true;
+}
+
+// ---- cosmofs-map-deep ----
+
+/// The seams: a list of 40 runs, leaves of 32 (an index block then holds four), so that a file of 8 MiB has a tree of
+/// three levels and more.
+const MD_MAX: u32 = 40;
+const MD_FANOUT: u32 = 32;
+const MD_SPACE: u32 = 2048;
+const MD_DEVICE: u64 = 8192;
+const MD_SYNC_EVERY: u32 = 60;
+const SNAP_CREATE: u32 = 1;
+const SNAP_DELETE: u32 = 3;
+const CORRUPT_MAP_LEVEL: u32 = 24;
+const CORRUPT_MAP_ORDER: u32 = 25;
+
+/// What the test holds, and the file as it knows it: for each block what was last written there (0 nothing, 1 a page
+/// of noise, 2 a page of a compressible record) and how many times, in `st`'s first two quarters; the same as of the
+/// last commit in its last two.
+struct Deep {
+    f: *mut file;
+    page: *mut u8; // RLEN bytes: what is written, and what a read should give
+    back: *mut u8; // RLEN bytes: what is read
+    r: *mut u8;    // a struct cosmofs_check_report, REPORT_SIZE bytes
+    st: *mut u8;   // 4 * MD_SPACE bytes
+    rng: u64;
+    runs: u32;
+    levels: u32;
+    most: u32;
+    sampled: u32; // the times mdSample has run
+}
+
+/// Safety: `d.rng` is not 0.
+fn mdNext(d: borrow mut Deep) -> u32 {
+    d.rng ^= d.rng << 13;
+    d.rng ^= d.rng >> 7;
+    d.rng ^= d.rng << 17;
+    return truncate<u32>(d.rng >> 16);
+}
+
+/// Block `l`'s page when it is of `kind` in its `ver`th writing.
+/// Safety: `dst` PAGE writable bytes.
+unsafe fn mdFill(dst: *mut u8, l: u32, kind: u8, ver: u8) {
+    if (kind == 0) {
+        let _ = memset(dst as *mut void, 0, PAGE);
+    } else if (kind == 1) {
+        rbNoise(dst, PAGE, l.wrappingMul(251).wrappingAdd((ver as u32).wrappingMul(65537)).wrappingAdd(1));
+    } else {
+        for (i in 0usize..PAGE) {
+            dst.add(i).write(truncate<u8>((i / 16 + l as usize + ver as usize) % 61));
+        }
+    }
+}
+
+/// Block `l` is of `kind` now, written once more.
+/// Safety: `d.st` as Deep says; `l` below MD_SPACE.
+unsafe fn mdSet(d: borrow mut Deep, l: u32, kind: u8) {
+    let at = l as usize;
+    d.st.add(at).write(kind);
+    d.st.add(MD_SPACE as usize + at).write(d.st.add(MD_SPACE as usize + at).read().wrappingAdd(1));
+}
+
+/// One page of noise written at block `l`.
+/// Safety: `d.f` open for writing.
+unsafe fn mdWriteBlock(d: borrow mut Deep, l: u32) -> bool {
+    mdSet(mut d, l, 1);
+    mdFill(d.page, l, 1, d.st.add(MD_SPACE as usize + l as usize).read());
+    return file_pwrite(d.f, d.page as *void, PAGE, l as u64 * PAGE as u64) == PAGE_I64;
+}
+
+/// A compressible record written at the record's place `a`.
+/// Safety: `d.f` open for writing; `a` a multiple of 8 below MD_SPACE.
+unsafe fn mdWriteRecord(d: borrow mut Deep, a: u32) -> bool {
+    for (i in 0u32..8) {
+        mdSet(mut d, a + i, 2);
+        mdFill(d.page.add(i as usize * PAGE), a + i, 2, d.st.add(MD_SPACE as usize + (a + i) as usize).read());
+    }
+    return file_pwrite(d.f, d.page as *void, RLEN, a as u64 * PAGE as u64) == RLEN_I64;
+}
+
+/// Whether block `l` reads as the test knows it.
+/// Safety: `d.f` open.
+unsafe fn mdReads(d: borrow mut Deep, l: u32) -> bool {
+    mdFill(d.page, l, d.st.add(l as usize).read(), d.st.add(MD_SPACE as usize + l as usize).read());
+    return file_pread(d.f, d.back as *mut void, PAGE, l as u64 * PAGE as u64) == PAGE_I64 &&
+        memcmp(d.back as *void, d.page as *void, PAGE) == 0;
+}
+
+/// Every block of the file read.
+/// Safety: as mdReads.
+unsafe fn mdVerify(d: borrow mut Deep) -> bool {
+    for (l in 0u32..MD_SPACE) {
+        if (!mdReads(mut d, l)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// One block in four read, from a different one each time: where every block was read a moment ago, or is about to be.
+/// Safety: as mdReads.
+unsafe fn mdSample(d: borrow mut Deep) -> bool {
+    d.sampled += 1;
+    var l = d.sampled % 4;
+    while (l < MD_SPACE) {
+        if (!mdReads(mut d, l)) {
+            return false;
+        }
+        l += 4;
+    }
+    return true;
+}
+
+/// The file committed, and what the test knows of it remembered as committed.
+/// Safety: `d.f` open.
+unsafe fn mdCommit(d: borrow mut Deep) -> bool {
+    if (file_sync(d.f) != 0) {
+        return false;
+    }
+    let half = 2 * MD_SPACE as usize;
+    let _ = memcpy(d.st.add(half) as *mut void, d.st as *void, half);
+    var runs: u32 = 0;
+    var levels: u32 = 0;
+    let vn = Ptr.toBorrow(d.f as *file).vn;
+    if (cosmofs_test_runs(vn, borrow mut runs as *mut u32) != 0 ||
+        cosmofs_test_map_levels(vn, borrow mut levels as *mut u32) != 0) {
+        return false;
+    }
+    d.runs = runs;
+    d.levels = levels;
+    if (runs > d.most) {
+        d.most = runs;
+    }
+    return true;
+}
+
+/// `n` writes and reads where the generator says: mostly one page of noise, now and then a compressible record over
+/// eight blocks or a read. With `commits`, a commit every MD_SYNC_EVERY and at the end.
+/// Safety: `d.f` open for writing.
+unsafe fn mdOps(d: borrow mut Deep, n: u32, commits: bool) -> bool {
+    for (k in 0u32..n) {
+        let w = mdNext(mut d) % 100;
+        let l = mdNext(mut d) % MD_SPACE;
+        var ok = true;
+        if (w < 78) {
+            ok = mdWriteBlock(mut d, l);
+        } else if (w < 88) {
+            ok = mdWriteRecord(mut d, l - l % 8);
+        } else {
+            ok = mdReads(mut d, l);
+        }
+        if (ok && commits && k % MD_SYNC_EVERY == MD_SYNC_EVERY - 1) {
+            ok = mdCommit(mut d);
+        }
+        if (!ok) {
+            return false;
+        }
+    }
+    return !commits || mdCommit(mut d);
+}
+
+/// The mount's seams, which a mount starts without.
+/// Safety: /mnt/eng mounted.
+unsafe fn mdSeams() {
+    let mnt = cfst_mount_of(eng());
+    cosmofs_test_set_writeback(mnt, false);
+    cosmofs_test_set_max_extents(mnt, MD_MAX);
+    cosmofs_test_set_map_tree(mnt, MD_FANOUT, false);
+}
+
+/// The file closed, /mnt/eng unmounted (the open transaction dropped with `discard`, as a stop before the commit
+/// drops it) and mounted again with the seams, the file open again.
+/// Safety: `bd` the engine mount's device; `d.f` open.
+unsafe fn mdRemount(d: borrow mut Deep, bd: *mut blkdev, discard: bool) -> bool {
+    filePut(d.f);
+    d.f = 0 as *mut file;
+    if (discard) {
+        cosmofs_test_discard_on_unmount(cfst_mount_of(eng()), true);
+        // What the test knows is what was committed.
+        let half = 2 * MD_SPACE as usize;
+        let _ = memcpy(d.st as *mut void, d.st.add(half) as *void, half);
+    }
+    if (vfs_umount2(eng(), 0) != 0 || vfs_mount(eng(), p("cosmofs\0"), bd, 0) != 0) {
+        return false;
+    }
+    mdSeams();
+    var f = 0 as *mut file;
+    let rc = vfs_open(0 as *mut vnode, p("/mnt/eng/deep\0"), O_RDWR, 420, borrow mut f as *mut *mut file);
+    d.f = f;
+    return rc == 0;
+}
+
+/// Whether the check finds nothing.
+/// Safety: `d.r` REPORT_SIZE bytes.
+unsafe fn mdClean(d: borrow mut Deep) -> bool {
+    let rep = d.r as *mut cosmofs_check_report;
+    return cosmofs_check(cfst_mount_of(eng()), rep, 0) == 0 && Ptr.toBorrow(rep as *cosmofs_check_report).clean;
+}
+
+/// The root of the file's map broken as `kind` says (cosmofs_test_corrupt): a read through it is refused -EIO, the
+/// check says a block is not what it should be, and nothing of it reaches the disk: the transaction is dropped, and
+/// the file reads whole again.
+/// Safety: as mdRemount.
+unsafe fn mdDamage(d: borrow mut Deep, bd: *mut blkdev, kind: u32) -> bool {
+    // A mount that has read nothing of the file: the read below goes through the map.
+    if (!mdRemount(mut d, bd, false)) {
+        return false;
+    }
+    var what: u64 = 0;
+    let ino = Ptr.toBorrow(Ptr.toBorrow(d.f as *file).vn as *vnode).ino;
+    if (cosmofs_test_corrupt(cfst_mount_of(eng()), kind, ino, borrow mut what as *mut u64) != 0 || what == 0) {
+        return false;
+    }
+    if (file_pread(d.f, d.back as *mut void, PAGE, 0) != -EIO as i64) {
+        return false;
+    }
+    let rep = d.r as *mut cosmofs_check_report;
+    if (cosmofs_check(cfst_mount_of(eng()), rep, 0) != 0) {
+        return false;
+    }
+    let found = Ptr.toBorrow(rep as *cosmofs_check_report);
+    if (found.clean || found.dir_bad.count == 0) {
+        return false;
+    }
+    return mdRemount(mut d, bd, true) && mdSample(mut d) && mdClean(mut d);
+}
+
+/// CFS-40: a tree of several levels, through everything a file's map goes through. On a mount whose seams make a list
+/// of 40 runs, leaves of 32 and index blocks of 4, a file of 8 MiB is written in single pages and compressible records
+/// where a generator says, committed every 40 writes, and held to what the test knows of every block: after the
+/// writes, after a remount, with a snapshot holding the older tree while the file is written on, after a stop before a
+/// commit (the unmount drops the transaction: the file is the one last committed), after a cut in its middle, and with
+/// its root broken in two ways (-EIO, and the check names it). Emptied, no block of the tree is left.
+/// Safety: `reason` writable.
+@cfg("CONFIG_DEBUG")
+@export("selftest_cosmofs_map_deep")
+unsafe fn selftestMapDeep(reason: *mut *CChar) -> bool {
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, MD_DEVICE, reason)) {
+        return false;
+    }
+    var d = Deep {
+        f: 0 as *mut file, page: 0 as *mut u8, back: 0 as *mut u8, r: 0 as *mut u8, st: 0 as *mut u8,
+        rng: 0x40C0FFEE2026, runs: 0, levels: 0, most: 0, sampled: 0,
+    };
+    let ok = mapDeep(mut d, bd, reason);
+    kfree(d.st as *mut void);
+    if (!ok) {
+        release(d.f, [d.page, d.back, d.r], bd);
+        return false;
+    }
+    kfree(d.page as *mut void);
+    kfree(d.back as *mut void);
+    kfree(d.r as *mut void);
+    var buffer = [0u8; 240];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: cosmofs-map-deep: a tree of ");
+    line.decimal(d.levels as u64);
+    line.text(" levels over up to ");
+    line.decimal(d.most as u64);
+    line.text(" runs: held through a remount, a snapshot, a stop before a commit, a cut and a broken root");
+    KernelLog.send(LogLevel.Info, line);
+    return cfst_engine_unmount(bd, reason);
+}
+
+/// Safety: `bd` the engine mount's device; `reason` writable.
+unsafe fn mapDeep(d: borrow mut Deep, bd: *mut blkdev, reason: *mut *CChar) -> bool {
+    d.page = kmalloc(RLEN, 0) as *mut u8;
+    d.back = kmalloc(RLEN, 0) as *mut u8;
+    d.r = kmalloc(REPORT_SIZE, 0) as *mut u8;
+    d.st = kmalloc(4 * MD_SPACE as usize, 0) as *mut u8;
+    if (d.page.isNull() || d.back.isNull() || d.r.isNull() || d.st.isNull()) {
+        return failed(reason, "check failed: the buffers of cosmofs-map-deep allocated\0");
+    }
+    let _ = memset(d.st as *mut void, 0, 4 * MD_SPACE as usize);
+    mdSeams();
+    let path = p("/mnt/eng/deep\0");
+    var f = 0 as *mut file;
+    if (vfs_open(0 as *mut vnode, path, O_RDWR | O_CREAT | O_TRUNC, 420, borrow mut f as *mut *mut file) != 0) {
+        return failed(reason, "check failed: vfs_open(NULL, ENG \"/deep\", COSMO_O_RDWR | COSMO_O_CREAT, ...) == 0\0");
+    }
+    d.f = f;
+    // The last block first: the file's size is whole from here on.
+    if (!(mdWriteBlock(mut d, MD_SPACE - 1) && mdOps(mut d, 1000, true))) {
+        return failed(reason, "check failed: 1000 writes and reads where the generator says, a commit every 60\0");
+    }
+    let levels = d.levels;
+    if (!(levels >= 3 && d.runs > 16 * MD_FANOUT)) {
+        return failed(reason, "check failed: levels >= 3 && runs > 16 * MD_FANOUT after the writes\0");
+    }
+    if (!(mdSample(mut d) && mdClean(mut d))) {
+        return failed(reason, "check failed: the blocks read are as written and the check is clean, the map a tree\0");
+    }
+    if (!(mdRemount(mut d, bd, false) && mdVerify(mut d))) {
+        return failed(reason, "check failed: every block reads as written after a remount\0");
+    }
+
+    // A snapshot holds the tree as it is while the file is written on: no block of it is written again or freed.
+    var n: u32 = 0;
+    var info = [0u64; 13];
+    if (cfst_snapctl(
+        SNAP_CREATE, p("t\0"), borrow mut info as *mut [u64; 13] as *mut void, 1, borrow mut n as *mut u32,
+    ) != 0) {
+        return failed(reason, "check failed: cfst_snapctl(COSMOFS_SNAP_CREATE, \"t\", &info, 1, &n) == 0\0");
+    }
+    if (!(mdOps(mut d, 200, true) && mdSample(mut d) && mdClean(mut d))) {
+        return failed(
+            reason,
+            "check failed: 200 more writes under a snapshot, the blocks read as written, the check clean\0",
+        );
+    }
+    var scs = [0u64; 16];
+    let sc = borrow mut scs as *mut [u64; 16];
+    if (!(cosmofs_scrub(cfst_mount_of(eng()), sc as *mut cosmofs_scrub_stats, 0) == 0 &&
+        field64(sc, SC_UNRECOVERABLE) == 0)) {
+        return failed(reason, "check failed: cosmofs_scrub(mount_of(ENG), &sc, 0) == 0 && sc.unrecoverable == 0\0");
+    }
+    if (!(cfst_snapctl(SNAP_DELETE, p("t\0"), 0 as *mut void, 0, 0 as *mut u32) == 0 && erSettle() &&
+        mdClean(mut d))) {
+        return failed(reason, "check failed: the snapshot deleted, and the check clean\0");
+    }
+
+    // A stop before a commit: 100 changes reach the map and no root is written. The file is the one last committed.
+    if (!(mdOps(mut d, 100, false) && mdRemount(mut d, bd, true) && mdVerify(mut d) && mdClean(mut d))) {
+        return failed(reason, "check failed: after a transaction dropped at unmount the file is the one committed\0");
+    }
+
+    // A cut in the middle, inside a record's place; then the last block again, so that the size is whole.
+    let cut = MD_SPACE / 2 + 3;
+    if (vfs_truncate(0 as *mut vnode, path, cut as u64 * PAGE as u64) != 0) {
+        return failed(reason, "check failed: vfs_truncate(NULL, ENG \"/deep\", cut * 4096) == 0\0");
+    }
+    for (l in cut..MD_SPACE) {
+        d.st.add(l as usize).write(0);
+    }
+    if (!(mdWriteBlock(mut d, MD_SPACE - 1) && mdCommit(mut d) && mdSample(mut d) && mdOps(mut d, 120, true) &&
+        mdVerify(mut d) && mdClean(mut d))) {
+        return failed(reason, "check failed: after the cut and 120 more writes every block reads as written\0");
+    }
+
+    if (!mdDamage(mut d, bd, CORRUPT_MAP_LEVEL)) {
+        return failed(reason, "check failed: a root of the wrong level: -EIO, the check names a block, nothing kept\0");
+    }
+    if (!mdDamage(mut d, bd, CORRUPT_MAP_ORDER)) {
+        return failed(reason, "check failed: a root out of order: -EIO, the check names a block, nothing kept\0");
+    }
+
+    // Emptied: the map is a list of no runs, and the check finds no block of the tree left.
+    if (!(vfs_truncate(0 as *mut vnode, path, 0) == 0 && erSettle())) {
+        return failed(reason, "check failed: vfs_truncate(NULL, ENG \"/deep\", 0) == 0 && two commits\0");
+    }
+    var runs: u32 = 1;
+    var after: u32 = 1;
+    let vn = Ptr.toBorrow(d.f as *file).vn;
+    if (!(cosmofs_test_runs(vn, borrow mut runs as *mut u32) == 0 && runs == 0 &&
+        cosmofs_test_map_levels(vn, borrow mut after as *mut u32) == 0 && after == 0 && mdClean(mut d))) {
+        return failed(reason, "check failed: runs == 0 && levels == 0 && the check clean, the file emptied\0");
+    }
+    d.levels = levels;
+    filePut(d.f);
+    d.f = 0 as *mut file;
     return true;
 }

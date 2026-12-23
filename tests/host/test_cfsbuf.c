@@ -42,8 +42,11 @@ _Static_assert(offsetof(struct cfs_mhdr, magic) == 0 && offsetof(struct cfs_mhdr
 /* cosmofs_buf.cee keeps a struct cfs_mac in a stack slot of 5 words. */
 _Static_assert(sizeof(struct cfs_mac) <= 5 * 8, "cosmofs_buf.cee's stack slot");
 
-/* The digest of the C (cosmofs_buf.c, 2026-11-07), which the CeeSafe port gives. */
-#define BUF_DIGEST 0x42be94733b86cd16ull
+/* The digest of the C (cosmofs_buf.c, 2026-11-07), which the CeeSafe port gave at version 15.
+ * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
+ * only where a version is compared with the newest the kernel reads: with the constant put back to 15 and nothing
+ * else changed, the digest was still the C's (0x42be94733b86cd16). */
+#define BUF_DIGEST 0x659e9a6c31b18671ull
 #define ROUNDS 2000u
 #define SEED 0xB0F5CACE2026B0F5ull
 

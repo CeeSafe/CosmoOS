@@ -318,8 +318,11 @@ static int bench(void)
 
 #define MOUNT_ROUNDS 50000
 #define MOUNT_SEED 0xC05F5FA2026B0002ull
-/* The digest of the C decoders (cfsmount.c, 2026-11-01), which cfsparse.cee replaced. */
-#define MOUNT_DIGEST 0x5d91f9b738036dfeull
+/* The digest of the C decoders (cfsmount.c, 2026-11-01), which cfsparse.cee replaced, at version 15.
+ * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
+ * only where a version is compared with the newest the kernel reads: with the constant put back to 15 and nothing
+ * else changed, the digest was still the C's (0x5d91f9b738036dfe). */
+#define MOUNT_DIGEST 0xe31cf1428dd00498ull
 
 static uint64_t edge(void)
 {

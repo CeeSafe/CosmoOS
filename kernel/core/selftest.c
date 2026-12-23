@@ -820,6 +820,7 @@ static const struct selftest tests[] = {
     { "cosmofs-extent-raw", selftest_cosmofs_extent_raw },
     { "cosmofs-extent-fail", selftest_cosmofs_extent_fail },
     { "cosmofs-map-tree", selftest_cosmofs_map_tree },
+    { "cosmofs-map-deep", selftest_cosmofs_map_deep },
     { "cosmofs-ro-replay", selftest_cosmofs_ro_replay },
     { "cosmofs-version-compress", selftest_cosmofs_version_compress },
     { "cosmofs-scrub-counts", selftest_cosmofs_scrub_counts },

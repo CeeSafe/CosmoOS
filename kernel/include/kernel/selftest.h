@@ -425,6 +425,7 @@ bool selftest_cosmofs_extent_rebuild(const char **reason);        /* CFS-32: rec
 bool selftest_cosmofs_extent_raw(const char **reason);            /* CFS-32: plain records past the mark merge */
 bool selftest_cosmofs_extent_fail(const char **reason);           /* CF16: a failed mapping keeps the old checksum */
 bool selftest_cosmofs_map_tree(const char **reason);              /* CFS-40: a file of more runs than a list holds */
+bool selftest_cosmofs_map_deep(const char **reason);              /* CFS-40: a tree of several levels, through a file's life */
 bool selftest_cosmofs_ro_replay(const char **reason);             /* CFS-1: a read-only mount writes nothing */
 bool selftest_cosmofs_version_compress(const char **reason);      /* CFS-2: no records below format 6 */
 bool selftest_cosmofs_scrub_counts(const char **reason);          /* CFS-11: scrub's counts survive an unrecoverable block */

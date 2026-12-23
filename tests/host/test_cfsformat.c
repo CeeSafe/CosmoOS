@@ -33,7 +33,7 @@ _Static_assert(CFS_DVA_VDEV_SHIFT == 56 && CFS_DVA_BLK_MASK == 0x00FFFFFFFFFFFFF
                    CFS_MHDR_SIZE == 32 && CFS_BITS_PER_BITMAP == 32512 && CFS_PTRS_PER_BLOCK == 508 &&
                    CFS_INODE_SIZE == 256 && CFS_MIN_BLOCKS == 64 && CFS_MAX_BLOCKS == 16516096 &&
                    CFS_MAX_MEMBERS == 255 && CFS_MAX_COPIES == 4 && CFS_LABEL_MAX == 16 && CFS_FORMAT_VERSION == 11 &&
-                   CFS_VERSION_MIN == 2 && CFS_VERSION == 15 && CFS_SUPER_A == 0 && CFS_SUPER_B == 1 &&
+                   CFS_VERSION_MIN == 2 && CFS_VERSION == 16 && CFS_SUPER_A == 0 && CFS_SUPER_B == 1 &&
                    CFS_ROOT_INO == 1 && CFS_TYPE_DIR == 2 && CFS_MODE(CFS_TYPE_DIR, 0755) == ((2u << 12) | 493) &&
                    CFS_CSUM_CRC32C == 1 && CFS_CSUM_POLY1305 == 2 && CFS_COMPRESS_NONE == 0 &&
                    CFS_KEY_SLOTS == 8 && CFS_KEYSLOT_EMPTY == 0,
@@ -53,8 +53,11 @@ _Static_assert(offsetof(struct cfs_member_block, count) == 0 && offsetof(struct 
 /* cosmofs_format.cee keeps a struct cfs in a stack slot of 128 words (and refuses to format if it outgrew it). */
 _Static_assert(sizeof(struct cfs) <= 128 * 8, "cosmofs_format.cee's stack slot");
 
-/* The digest of the C (cosmofs_format.c, 2026-11-07), which the CeeSafe port gives. */
-#define FORMAT_DIGEST 0x4d8818e293f81719ull
+/* The digest of the C (cosmofs_format.c, 2026-11-07), which the CeeSafe port gave at version 15.
+ * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
+ * only where a version is compared with the newest the kernel reads: with the constant put back to 15 and nothing
+ * else changed, the digest was still the C's (0x4d8818e293f81719). */
+#define FORMAT_DIGEST 0x4e2b905a3d84e951ull
 #define ROUNDS 8000u
 #define SEED 0xF0F3A72026B0F0F0ull
 

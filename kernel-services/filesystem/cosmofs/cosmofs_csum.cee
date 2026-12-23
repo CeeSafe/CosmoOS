@@ -51,6 +51,8 @@ extern "C" {
     }
 
     fn cfs_snap_raise(fs: *mut cfs) -> i32;
+    /// cosmofs_internal.h: whether the pool is at 16 or can be raised to it (an inline function).
+    fn cfs_map_tree_possible(fs: *cfs) -> bool;
     fn cfs_buf_new(fs: *mut cfs, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_get(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
@@ -212,6 +214,29 @@ unsafe fn namesAllow(fs: *mut cfs, len: usize) -> i32 {
     }
     f.sb.version = 15;
     raised(was, 15, " (long names): a name of ", len, "1.0.14");
+    return 0;
+}
+
+/// A file's map is about to pass the runs a list holds (design.md, "Format version 16"): the format must say an inode
+/// may name a tree. Raised as 15 is, through 12; a pool that cannot be (cosmofs_internal.h's cfs_map_tree_possible)
+/// keeps the bound, and the write its -EFBIG. Under the tree's write lock.
+/// Safety: as csumRaise14.
+@export("cfs_map_raise")
+unsafe fn mapRaise(fs: *mut cfs) -> i32 {
+    let f = fsOf(fs);
+    if (!cfs_map_tree_possible(fs as *cfs)) {
+        return -EFBIG;
+    }
+    if (f.sb.version >= 16) {
+        return 0;
+    }
+    let was = f.sb.version;
+    let rc = cfs_snap_raise(fs);
+    if (rc != 0) {
+        return rc;
+    }
+    f.sb.version = 16;
+    raised(was, 16, " (a file's map as a tree): a file passed the runs a list holds", 0, "1.1.3");
     return 0;
 }
 

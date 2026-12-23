@@ -191,7 +191,7 @@ HOST_CFSROLLBACK_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/
 # cosmofs's scrub alone: the blocks and their copies, the lists, the trees, the lock and the clock are the test's.
 HOST_CFSSCRUB_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_scrub.c \
 	kernel/ceesafe/ceesafe_rt_core.c \
-	tests/host/ceesafe_panic.c tests/host/test_cfsscrub.c
+	tests/host/ceesafe_panic.c tests/host/test_cfsscrub.c tests/host/cfs_mapshape.c
 # cosmofs's keys with the real ciphers and hashes: the pool, the buffers, the transaction and the random source are the test's.
 HOST_CFSCRYPT_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_crypt.c \
 	kernel/security/chacha20.c \
@@ -207,7 +207,7 @@ HOST_CFSMEMBER_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/co
 # cosmofs's structural check with the real entry decoders: the blocks, the trees, the lists, the mount and the device are the test's.
 HOST_CFSCHECK_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_check.c \
 	kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c \
-	tests/host/ceesafe_panic.c tests/host/test_cfscheck.c
+	tests/host/ceesafe_panic.c tests/host/test_cfscheck.c tests/host/cfs_mapshape.c
 # cosmofs's snapshots with the real list decoders: the blocks, the buffers, the allocator, the transaction and the clones are the test's.
 HOST_CFSSNAP_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_snap.c \
 	kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c \
@@ -232,7 +232,7 @@ HOST_CFSFORMAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/co
 # cosmofs's corruption hook with the real DVA mapping and entry and list decoders: the inodes, directories, buffers and allocators are the test's.
 HOST_CFSCORRUPT_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_corrupt.c \
 	kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c \
-	tests/host/ceesafe_panic.c tests/host/test_cfscorrupt.c
+	tests/host/ceesafe_panic.c tests/host/test_cfscorrupt.c tests/host/cfs_mapshape.c
 # cosmofs's stats, key operations and test hooks: the filesystem and everything it calls are the test's.
 HOST_CFSHOOKS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_hooks.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfshooks.c
@@ -244,14 +244,18 @@ HOST_CFSSNAPCTL_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/c
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfssnapctl.c
 # cosmofs's file checksums with the real CRC32C: the buffer cache, the copies, the cipher and the codec are the test's.
 HOST_CFSCSUM_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_csum.c kernel/core/crc32c.c \
-	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfscsum.c
+	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfscsum.c tests/host/cfs_mapshape.c
 # a cosmofs file's blocks with the real DVA and run checks and CRC32C: the cache, allocator, entries, cipher and codec are the test's.
 HOST_CFSDATA_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_data.c \
 	kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_cfsdata.c
+# a cosmofs file's map as a list and as a tree against a model, with the self-test seams that lower their bounds.
+HOST_CFSMAP_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_data.c \
+	kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c \
+	tests/host/ceesafe_panic.c tests/host/test_cfsmap.c
 # a cosmofs regular file's vnode operations: the map, reads, writes, inode, locks and commit are the test's.
 HOST_CFSFILE_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_file.c \
-	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfsfile.c
+	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfsfile.c tests/host/cfs_mapshape.c
 # cosmofs's vnodes: the cache, the inodes and the operation tables are the test's.
 HOST_CFSVNODE_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cosmofs_vnode.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cfsvnode.c
@@ -272,7 +276,7 @@ HOST_JITTER_SRCS := $(HOST_COMMON_SRCS) kernel/core/jitter.c kernel/ceesafe/cees
 
 HOST_NETCFG_SRCS := $(HOST_COMMON_SRCS) userland/system/netcfg.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_netcfg.c
-HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_acpi $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_sync
+HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsmap $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_acpi $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_sync
 
 $(HOST_OUT)/test_fbvalid: $(call src_paths,$(HOST_FBVALID_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -638,7 +642,13 @@ $(HOST_OUT)/test_cfsdata: $(call src_paths,$(HOST_CFSDATA_SRCS)) $(ROOT)/kernel-
 	$(ROOT)/kernel-services/filesystem/cosmofs/cosmofs_format.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/kernel-services/filesystem/cosmofs $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -UCONFIG_SELFTEST -DCONFIG_SELFTEST=1 -D_DEFAULT_SOURCE -I$(ROOT)/kernel-services/filesystem/cosmofs $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_cfsmap: $(call src_paths,$(HOST_CFSMAP_SRCS)) $(ROOT)/kernel-services/filesystem/cosmofs/cosmofs_internal.h \
+	$(ROOT)/kernel-services/filesystem/cosmofs/cosmofs_format.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -UCONFIG_SELFTEST -DCONFIG_SELFTEST=1 -D_DEFAULT_SOURCE -I$(ROOT)/kernel-services/filesystem/cosmofs $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_cfscsum: $(call src_paths,$(HOST_CFSCSUM_SRCS)) $(ROOT)/kernel-services/filesystem/cosmofs/cosmofs_internal.h \
 	$(ROOT)/kernel-services/filesystem/cosmofs/cosmofs_format.h | $(CEE_STAMP)

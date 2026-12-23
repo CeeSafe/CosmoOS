@@ -15,7 +15,7 @@
 
 #define CFS_BLOCK        4096u
 #define CFS_MAGIC        "COSMOFS1"
-#define CFS_VERSION      15u  /* the newest this kernel reads: version 15, long names (roadmap 1.2 A2) */
+#define CFS_VERSION      16u  /* the newest this kernel reads: version 16, a file's map as a tree (CFS-40) */
 /* What a format writes. A pool is raised to 12 by the first operation that
  * needs it (a snapshot taken or rolled back to), not before: a kernel of
  * v1.0.7 or older reads 11 at most, and a pool nobody asked to change
@@ -48,6 +48,7 @@ enum cfs_kind {
     CFS_KIND_ROLLBACK = 16, /* v12: a pending rollback or the hold after one (struct cfs_rollback) */
     CFS_KIND_COPYSTATE = 17,/* v13: a mirrored member's copies and what each missed (struct cfs_copystate) */
     CFS_KIND_CSUMIDX2 = 18, /* v14: a two-level checksum index: 508 pointers to CSUMIDX blocks */
+    CFS_KIND_EXTIDX = 19,   /* v16: an index block of a file's map kept as a tree (struct cfs_extidx_block) */
 };
 
 /* --- device-virtual addresses --------------------------------------------
@@ -118,7 +119,7 @@ struct cfs_mhdr {
 #define CFS_BITS_PER_BITMAP  (CFS_PAYLOAD * 8u)           /* 32512 */
 #define CFS_EXTENTS_PER_BLOCK ((CFS_PAYLOAD - 8u) / 16u)  /* 253: after the chain pointer */
 #define CFS_DIRECT           10u
-#define CFS_MAX_EXTENTS      4096u   /* runs per inode the implementation will load (a fragmentation bound, not a format limit) */
+#define CFS_MAX_EXTENTS      4096u   /* runs an inode's map holds as a list: past it the map is made a tree (v16), or the write refused */
 #define CFS_CSUMS_PER_BLOCK  (CFS_PAYLOAD / 4u)           /* 1016 */
 /* One authenticated entry per logical block. The generation is here
  * because a data block carries no header to hold it, and the nonce
@@ -217,12 +218,19 @@ static inline uint32_t cfs_ext_pack(unsigned algo, uint32_t psize, uint32_t coun
            (((psize - 1u) & CFS_EXT_PSIZE_MASK) << CFS_EXT_PSIZE_SHIFT) | (count & CFS_EXT_COUNT_MASK);
 }
 
-/* Payload of a CFS_KIND_EXTENTS block: the chain continues at `next` (0 ends it). */
+/* Payload of a CFS_KIND_EXTENTS block: the chain continues at `next` (0 ends it; 0 in a tree's leaf). */
 struct cfs_extent_block {
     uint64_t next;
     struct cfs_extent ext[CFS_EXTENTS_PER_BLOCK];
 };
 
+/* A file's map as a tree (version 16; design.md, "Format version 16"): an inode with no first `direct` run and an
+ * `indirect` names the root. Entries are sorted and end at the first `child` of 0; entry i's child has the logical
+ * blocks from its `lblk` (a multiple of CFS_RECORD_BLOCKS; the block's own start for entry 0, whose `lblk` is not
+ * used) up to entry i+1's. `level` is 1 over leaves (CFS_KIND_EXTENTS), and CFS_MAP_LEVELS at most. */
+#define CFS_MAP_LEVELS 6u
+struct cfs_extidx_entry { uint64_t child; uint32_t lblk, pad; };
+struct cfs_extidx_block { uint32_t level, pad; struct cfs_extidx_entry ent[CFS_EXTENTS_PER_BLOCK]; };
 #define CFS_SNAP_NAME_MAX 31u
 
 /* A snapshot is the tuple a commit publishes, kept: every tree it names
@@ -367,7 +375,7 @@ struct cfs_inode {
     uint64_t generation;
     uint64_t ino;
     struct cfs_extent direct[CFS_DIRECT];
-    uint64_t indirect;     /* head of the CFS_KIND_EXTENTS chain, or 0 */
+    uint64_t indirect;     /* head of the CFS_KIND_EXTENTS chain, or 0; v16: or a tree's root (cfs_extidx_block) */
     uint64_t parent;       /* directories: parent inode number */
     uint32_t csum_algo;    /* CFS_CSUM_*: how data and directory blocks are checksummed */
     uint32_t csum_pad;
@@ -738,18 +746,6 @@ static inline int cfs_map_block(const struct cfs_extent *ext, unsigned n, uint64
             break;
     }
     return 0;
-}
-
-/* One past the highest mapped logical block (0 when nothing is mapped). */
-static inline uint64_t cfs_extent_blocks(const struct cfs_extent *ext, unsigned n)
-{
-    uint64_t end = 0;
-    for (unsigned i = 0; i < n; i++) {
-        uint64_t e = (uint64_t)ext[i].lblk + ext[i].count;
-        if (e > end)
-            end = e;
-    }
-    return end;
 }
 
 /* Where logical block `lblk`'s checksum lives: index slot and entry. */
