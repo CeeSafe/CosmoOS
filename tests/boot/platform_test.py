@@ -9,7 +9,8 @@ Boots the image under QEMU configured to differ from virt's defaults in
 every way QEMU allows (its memory layout is fixed): each variant must reach
 the shell and print the platform line with what that configuration has.
 The memory variants run on both architectures (x86-64 q35, AArch64 virt
-with highmem on, its default); the rest are AArch64's.
+with highmem on, its default), the acpi ones on x86-64; the rest are
+AArch64's.
 
   gicv2      gic-version=2: the platform line names a GICv2
   gicv3      gic-version=3: a GICv3 with its redistributors
@@ -19,6 +20,9 @@ with highmem on, its default); the rest are AArch64's.
   psci-exit  no semihosting: `exit` ends the boot with PSCI SYSTEM_OFF,
              and QEMU exits 0 by itself
   psci-poweroff  the same, ended by BusyBox `poweroff` (init's SIGUSR2)
+  acpi-exit  x86-64, no isa-debug-exit device: `exit` ends the boot with
+             the ACPI soft off (S5), and QEMU exits 0 by itself
+  acpi-poweroff  the same, ended by BusyBox `poweroff`
   noserial   -serial none and `serial=none` on the command line (the image
              signed again with the build's key, --key): QEMU's SPCR is
              always there, so the command line is what makes this the
@@ -34,8 +38,8 @@ with highmem on, its default); the rest are AArch64's.
 
 No variant passes fw_cfg options (opt/cosmo/*): absent configuration is the
 normal case. A serial variant ends by typing `exit` (or `poweroff`) and
-requires QEMU's clean-exit status -- the semihosting one, or 0 from a PSCI
-power-off without semihosting; noserial is stopped once the virtio
+requires QEMU's clean-exit status -- the emulator exit's, or 0 from a PSCI
+or ACPI power-off without one; noserial is stopped once the virtio
 console shows the userland. Exit 0 PASS, 1 FAIL; every boot's logs stay in DIR.
 """
 
@@ -72,6 +76,11 @@ VARIANTS = {
     "psci-poweroff": dict(env={"QEMU_SEMIHOSTING": "0"}, rc=0, end=b"poweroff\n",
                           want={"log": r"init: power off requested[\s\S]*shutdown: exit status 0[\s\S]*"
                                        r"shutdown: power off through PSCI SYSTEM_OFF \((HVC|SMC)\)"}),
+    "acpi-exit": dict(env={"QEMU_DEBUG_EXIT": "0"}, rc=0, arches=("x86_64",),
+                      want={"log": r"shutdown: exit status 0[\s\S]*shutdown: power off through ACPI S5 \(port 0x0604, type 0\)"}),
+    "acpi-poweroff": dict(env={"QEMU_DEBUG_EXIT": "0"}, rc=0, end=b"poweroff\n", arches=("x86_64",),
+                          want={"log": r"init: power off requested[\s\S]*shutdown: exit status 0[\s\S]*"
+                                       r"shutdown: power off through ACPI S5 \(port 0x0604, type 0\)"}),
     "noserial": dict(env={"QEMU_SERIAL": "none"}, serial=False, cmdline=b"root=boot-disk serial=none\n",
                      want={"log": r"fbcon: no serial console: the framebuffer is the console from the first line",
                            "console": r"^framebuffer only$"}),
@@ -228,8 +237,11 @@ def boot(name, image, work, spec, timeout, key, arch):
     if not serial and os.path.exists(vcon):
         klog = open(vcon, "rb").read().decode("utf-8", "replace")
     mem = check_memory(name, arch, spec["mem_gib"], klog) if "mem_gib" in spec else None
-    if mem and arch != "aarch64":
-        return mem   # the platform line below is AArch64's
+    if arch != "aarch64":   # the platform line below is AArch64's
+        for pat in spec["want"].values():
+            if not re.search(pat, klog, re.M):
+                raise Fail(f"{name}: expected {pat!r} in the kernel log")
+        return mem or f"{name}: PASS"
     # First, so an unusable GTDT is named as that rather than as a platform
     # line whose timer part ("timer: no usable GTDT (...)") does not parse.
     if re.search(r"timer: GTDT (absent|unusable)", klog):

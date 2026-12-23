@@ -4565,3 +4565,12 @@ See the [history index](README.md).
     test's probe calls `splice` now, which is still missing.
   - Backlog LX-28, LX-36 and LX-37 closed.
   - Report: `docs/audit/2026-12-23-linux-events-report.md`.
+- **Power off on x86-64** (2026-12-23, `power-off`):
+  - `poweroff`, and `exit` from a boot without a login, turn a PC off through
+    ACPI's soft-off state. The machine used to halt and stay on.
+  - `drivers/acpi/acpi_sleep.cee` reads the control registers from the FADT
+    and `\_S5` from the DSDT, or an SSDT, without an AML interpreter: it is a
+    package of constants. `kernel/arch/x86_64/poweroff.cee` writes them.
+  - `make test-platforms` on x86-64: `acpi-exit`, `acpi-poweroff`.
+  - DRV-4 narrowed: what is left of it for power off is `\_PTS`.
+  - Report: `docs/audit/2026-12-23-power-off-report.md`.
