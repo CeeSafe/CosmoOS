@@ -144,6 +144,7 @@ PORTS = [
      "ITIMER_REAL: SIGALRM after a delay, and every interval (process.h)", None, True),
     ("kernel/process/ptimer.cee", "kernel/process/ptimer.c", "POSIX timers (timer_create)",
      "kernel/include/kernel/ptimer_types.h", True),
+    ("kernel/process/sigsend.cee", "kernel/process/sigsend.c", "Sending a signal to a process or a thread (signal.h)", None, True),
     ("kernel/core/extable.cee", "kernel/core/extable.c", "The exception fixup table (extable.h)", None, False),
     ("kernel/core/utsns.cee", "kernel/core/utsns.c", "The uts namespace (utsns.h)", None, True),
     ("kernel/arch/aarch64/pci.cee", "kernel/arch/aarch64/pci.c", "No legacy PCI or PCI I/O on AArch64 (arch/pci.h)",
