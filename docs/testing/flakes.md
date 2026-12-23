@@ -176,6 +176,14 @@ into `pipe.cee`), the one-minute load average between 98 and 138 (other
 sessions' CeeSafe builds and applications). The next run of the same tree,
 the load at 38, passed. Nothing was changed.
 
+**Fixed (2026-12-23, the soak-test unit):** a fifth sighting, in a host-test
+that ran beside a boot and two builds, both lines again. The updater now
+waits, at generation `300 * (c + 1)`, until CPU *c* has come online: 300
+generations after it was due. A machine that schedules the readers in time
+does not wait at all, and on any other the run cannot end before all four
+have joined it, with 500 generations still to come. Run on one CPU, where
+the readers compete with the updater for it, the test passes.
+
 **Observed once, firmware handover in `test-harness-retry` (2026-10-09):**
 the first x86-64 QEMU process printed no `cosmoboot-uefi` banner during the
 30 s handover window, so `tests/boot/run_boot_test.py` killed it and

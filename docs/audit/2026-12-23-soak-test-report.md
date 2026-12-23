@@ -27,6 +27,8 @@ and a leak does as soon as it is larger than that spread.
 
 - `test_soak_verdict` (host): the arithmetic on made-up rounds, with a leak,
   without one, with a spike, and with a process kept.
+- `test_quiesce`'s `online-late` (host) no longer ends before its threads have
+  started on a busy machine (docs/testing/flakes.md).
 
 @@SOAK@@
 
