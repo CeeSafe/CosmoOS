@@ -5508,6 +5508,19 @@ queue idle at 29, CPU 0 at `0xeceb319` at both samples, CPUs 1-3 halted at
 `0xeccf9e1`. The PR changes no loader or kernel code, and its package is
 not in the boot archive. The rerun on the same commit (job 158519233510)
 passed that boot, with its root at `0xbed0000`. Still not attributed.
+**Twelfth sighting, 2026-12-23, by its last line:** CI on main, #623's merge
+commit `1f07f373` (run 51379752778, job 158773254392, `user guide commands
+(macos, x86_64)`, a `macos-15` runner), the boot at `packages.md:21`, the
+sixth session of the run, after `installing.md`, `shell.md`, `networking.md`
+and `ssh.md` had passed: up to `paging: root at 0x1bf0a000 (user root 0x0),
+9/14 pool pages used` (archive 24776704 bytes), then nothing (`no prompt
+'cosmo$ ' within 300s after the session's start`). In the same run's good
+boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
+(`session-4.log`, with its root at `0x1befd000`; artifact 17687091208,
+`guide-macos-x86_64`). `run_guide.py` keeps neither the virtio-rng trace nor
+the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
+a CI job's limit and this file only. The same job passed on main's next
+commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 
