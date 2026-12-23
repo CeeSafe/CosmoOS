@@ -58,4 +58,12 @@ one instruction:
 
 ## Validation
 
-@@VALIDATION@@
+Four processors, under TCG, debug builds:
+
+| What | x86-64 | AArch64 |
+|---|---|---|
+| the whole boot test, fixed (the probe runs it) | PASS, 236.0 s | PASS, 260.1 s |
+| the probe, `--old` | PASS | PASS (`KERNEL PANIC: unhandled exception 1024 (breakpoint)`) |
+
+`test_usertest_sections` and `check-docs` pass, and `cee-share`'s gate against
+`f3364261` and `origin/main`. Real hardware has not run it.
