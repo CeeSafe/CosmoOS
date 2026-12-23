@@ -108,11 +108,10 @@ limitations](docs/guide/limitations.md) has the details, and
 - **Scale.** No NUMA, no huge pages, no swap, and at most 64 CPUs. No
   CPU or memory hotplug, though PCIe disks can be added and removed.
 - **Security.** No KASLR. No UEFI Secure Boot signature. The root file
-  system is not verified, there is no TPM measurement, and only one user,
-  root, separated by privileges.
+  system is not verified, and there is no TPM measurement. An installed
+  system has one account, root, until you add another.
 - **Networking.** IPv6 is link-local only. No IP fragmentation, no TCP
-  window scaling or SACK, and no NTP daemon (the clock is stepped with
-  `ntpd -q`).
+  window scaling or SACK.
 - **Storage.** No RAID-Z. A mirror holds at most four copies, and a
   rollback takes effect at the next boot.
 - **Linux compatibility.** A subset of Linux's system calls: a program

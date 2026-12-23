@@ -4065,7 +4065,7 @@ static void svc_selftest(void)
     /* The image's own services, which `svc boot` above started: syslogd
      * (shell completeness S2) runs until stopped, and holds /dev/log's
      * socket; /etc/rc's `svc boot` starts it again for the real boot. */
-    static const char *const shipped[] = { "hello", "greeter", "syslogd" };
+    static const char *const shipped[] = { "hello", "greeter", "klogd", "syslogd" };
     for (size_t i = 0; i < sizeof(written) / sizeof(written[0]); i++)
         (void)svc_run("stop", written[i]);
     for (size_t i = 0; i < sizeof(shipped) / sizeof(shipped[0]); i++)

@@ -717,9 +717,20 @@ out-of-range fraction, or any other clock), then the privilege
 (`PRIV_SYS_ADMIN` in place of `CAP_SYS_TIME`, `-EPERM`). The monotonic
 clock does not move, nor does any deadline armed on it: an absolute
 `CLOCK_REALTIME` sleep or timer converted its deadline when armed
-(inventory). `adjtimex` and `clock_adjtime` stay `-ENOSYS`: BusyBox's
-`ntpd -q` steps the clock with `settimeofday` and exits before it would
-slew.
+(inventory).
+
+### Clock steering
+
+`adjtimex` and `clock_adjtime(CLOCK_REALTIME)` (`lxclock.cee`) carry a
+`struct timex` to and from the kernel's steered clock
+([timer](../../kernel/timer/design.md#steering-the-wall-clock)), which
+follows Linux's loop, so an NTP daemon made for Linux steers this clock as
+it would that one. Reading needs nothing; any mode but `ADJ_OFFSET_SS_READ`
+needs `PRIV_SYS_ADMIN` (`-EPERM`), checked before the values are, as Linux
+does. The answer is `TIME_OK`, or `TIME_ERROR` while the clock is not
+synchronized. Another clock is `-EOPNOTSUPP`, and an id that is none
+`-EINVAL`. The fields of a pulse-per-second source and `tai` read 0, and
+`STA_INS` and `STA_DEL` are kept but no leap second follows.
 
 `/dev/rtc0`, where boot found an RTC (QEMU's CMOS and PL031), answers
 two of Linux's requests through the character device's `ioctl` hook,

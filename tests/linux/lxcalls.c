@@ -12,6 +12,7 @@
  *   memory  madvise(MADV_DONTNEED), mlock and its family
  *   caps    capget, capset
  *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
+ *   clock   adjtimex, clock_adjtime
  */
 
 #include "lxabi.h"
@@ -64,6 +65,8 @@
 #define NR_getpid N(39, 172)
 #define NR_getuid N(102, 174)
 #define NR_socketpair N(53, 199)
+#define NR_adjtimex N(159, 171)
+#define NR_clock_adjtime N(305, 266)
 
 enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_BADF = 9, E_CHILD = 10, E_AGAIN = 11, E_NOMEM = 12, E_ACCES = 13,
        E_FAULT = 14, E_EXIST = 17, E_ISDIR = 21, E_INVAL = 22, E_SPIPE = 29, E_OPNOTSUPP = 95 };
@@ -457,6 +460,57 @@ static void sockets(void)
     }
 }
 
+struct timex {
+    unsigned modes;
+    long offset, freq, maxerror, esterror;
+    int status;
+    long constant, precision, tolerance, sec, usec, tick, pps[2];
+    int shift;
+    long stabil, counts[4];
+    int tai, zero[11];
+};
+
+/* The clock's steering is read, and written only with what it already is. */
+static void clocks(void)
+{
+    _Static_assert(sizeof(struct timex) == 208, "struct timex is 208 bytes");
+    struct timex t = { .modes = 0 }, u;
+    long ts[2];
+    long state = sc1(NR_adjtimex, &t);
+    CHECK(state >= 0 && state <= 5);
+    CHECK(((t.status & 0x40) != 0) == (state == 5));                       /* STA_UNSYNC, TIME_ERROR */
+    CHECK(t.tick >= 9000 && t.tick <= 11000 && t.precision == 1 && t.tolerance == 500 << 16);
+    CHECK(sc2(LX_clock_gettime, 0, ts) == 0 && ts[0] - t.sec >= 0 && ts[0] - t.sec <= 5);
+    u = (struct timex){ .modes = 0 };
+    CHECK(sc2(NR_clock_adjtime, 0, &u) == state && u.freq == t.freq);
+    CHECK(sc2(NR_clock_adjtime, 1, &u) == -E_OPNOTSUPP && sc1(NR_adjtimex, 8) == -E_FAULT);
+    u = (struct timex){ .modes = 0xa001 };                                 /* what adjtime has left */
+    CHECK(sc1(NR_adjtimex, &u) == state);
+    u = (struct timex){ .modes = 0x8000 };                                 /* half of adjtime's mode */
+    CHECK(sc1(NR_adjtimex, &u) == -E_INVAL);
+    u = (struct timex){ .modes = 2, .freq = t.freq };
+    long r = sc1(NR_adjtimex, &u);
+    CHECK(r == -E_PERM || (r == state && u.freq == t.freq));
+    u = (struct timex){ .modes = 0x4000, .tick = 1 };
+    r = sc1(NR_adjtimex, &u);
+    CHECK(r == -E_PERM || r == -E_INVAL);
+    long c = child();
+    if (c == 0) {
+        /* Without the privilege reading is all there is. */
+        unsigned h[2] = { 0x20080522, 0 }, none[6] = { 0 };
+        int ok = sc2(NR_capset, h, none) == 0;
+        u = (struct timex){ .modes = 0 };
+        ok = ok && sc1(NR_adjtimex, &u) == state;
+        u = (struct timex){ .modes = 2, .freq = t.freq };
+        ok = ok && sc1(NR_adjtimex, &u) == -E_PERM;
+        u = (struct timex){ .modes = 0x8001 };
+        ok = ok && sc1(NR_adjtimex, &u) == -E_PERM;
+        sc1(LX_exit_group, ok ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(sc4(LX_wait4, c, &st, 0, 0) == c && st == 0);
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -479,6 +533,7 @@ int main(int argc, char **argv)
     part("memory", memory);
     part("caps", caps);
     part("socket", sockets);
+    part("clock", clocks);
     sc3(LX_unlinkat, -100, one, 0);
     sc3(LX_unlinkat, -100, two, 0);
     lx_puts(g_failed ? "lxcalls: FAIL\n" : "lxcalls: ok\n");

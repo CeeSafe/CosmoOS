@@ -60,6 +60,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/memory/forktest.c \
 	kernel/timer/clocktest.c \
 	kernel/timer/rtcdev.c \
+	kernel/timer/wallclock.c \
 	kernel/timer/timer.c \
 	kernel/scheduler/thread.c \
 	kernel/scheduler/sched.c \
@@ -118,6 +119,7 @@ KERNEL_GENERIC_SRCS := \
 	compat/linux/lxlock.c \
 	compat/linux/lxcopy.c \
 	compat/linux/lxmore.c \
+	compat/linux/lxclock.c \
 	compat/linux/lxtty.c \
 	compat/linux/lxio.c \
 	compat/linux/lxstat.c \
@@ -400,7 +402,7 @@ $(OUT)/kernel/kernel.ship.elf: $(KERNEL_ELF)
 
 -include $(KERNEL_OBJS:.o=.d)
 
-# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
+# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
 # headers they include by name (convert.h, linux_abi.h, linux_internal.h): their objects and analyses look in
 # compat/linux too.
 $(OUT)/compat/linux/lxconv.o $(OUT)/compat/linux/lxconv.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
@@ -419,7 +421,8 @@ $(OUT)/compat/linux/lxattr.o $(OUT)/compat/linux/lxattr.analyzed: EXTRA_CFLAGS +
 $(OUT)/compat/linux/lxname.o $(OUT)/compat/linux/lxname.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxlock.o $(OUT)/compat/linux/lxlock.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxcopy.o $(OUT)/compat/linux/lxcopy.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
-$(OUT)/compat/linux/lxmore.o $(OUT)/compat/linux/lxmore.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
+$(OUT)/compat/linux/lxmore.o $(OUT)/compat/linux/lxmore.analyzed \
+$(OUT)/compat/linux/lxclock.o $(OUT)/compat/linux/lxclock.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxtty.o $(OUT)/compat/linux/lxtty.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxio.o $(OUT)/compat/linux/lxio.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxstat.o $(OUT)/compat/linux/lxstat.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
