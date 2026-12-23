@@ -6,6 +6,29 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Observed once, an AArch64 kernel crash as `offspin` starts (2026-12-23,
+`thread-baseline`):** a local `make ARCH=aarch64 test-chaos` (four CPUs,
+QEMU's TCG) passed its 531 self-tests and then stopped in `rc.test`, just
+after `vmctl run --machine -c 2 guest_offspin.bin` had printed the guest it
+was about to run. Two CPUs went wrong at one moment:
+
+- CPU 3, `vmctl` in `munmap`: `region_new` → `kmem_cache_alloc`, holding the
+  cache's lock (`vm_region`), interrupts masked. A PC alignment fault with
+  ELR and X30 both `0xffffffff800201f3`: a `ret` through a link register
+  that is no return address (`0xffffffff800201f0` is the middle of
+  `buddy_alloc_block`'s assertions). X29, SP and the callee-saved registers
+  were the function's own.
+- CPU 0, a kernel thread: a write at `0x3fe`.
+
+So something was wrong in more than one place at once, and the dump does not
+say what: the registers of CPU 0 are not in it. Not attributed. Tried since:
+the guest (and `guest_dtb.bin` beside it) 300 times over in one chaos boot of
+the same tree, no crash; the same `test-chaos` again, passed. The branch
+changes when a self-test starts and where `thread_exit` counts itself, and
+neither runs differently here. `main` was not shown to have it or not. Treat
+a second sighting as a regression to diagnose, not a flake; print CPU 0's
+registers first.
+
 **Observed once, AArch64 `el2-guest-hvc` hang (2026-10-09, main):** the
 merge of PR #339 (docs only; kernel as at PR #338, `8d16491d`), run
 37981337663, AArch64 `make test-smp2`: the hang watchdog fired 8003 ms
@@ -3273,6 +3296,30 @@ dump lists only the boot's resident threads (kmain, four idles, reaper,
 quiesce, four netrx, irqpoll/0 and /1 and the rest) -- the count below
 again. Five sightings, four AArch64 and now one x86-64; still not
 attributed (backlog TEST-18). The failed job was rerun.
+
+**Sixth sighting, 2026-12-23, and attributed:** local, x86-64 `make
+test-chaos`, another test: `SELFTEST: mutex ... FAIL: check failed:
+threads_settle(before) at line 1086 (323 ms)`; `threads_settle: 18 threads
+after 200 ms, expected 19`, the resident threads alone in the dump. The
+thread that went was not one from elsewhere: it was the test before's.
+`thread_join` returns when the thread has said it is done, before the
+reaper has freed it, and `thread_count` counts it until then. `mutex` runs
+after `wait-timeout`, and `sched-restore-loop` after `irqrestore-bench`,
+and both end on a join: a test that takes its count in that window waits for
+one thread too many. It was rare because the count passes that number on its
+way down while the reaper frees the test's own threads: only a test that
+looked after they were all gone failed. **Fixed 2026-12-23:** `thread_exit` counts itself before
+a join can return, so `thread_reaper_idle` is false until the reaper has freed
+the thread, and the runner waits for it before each test (2 s at most). A
+thread a test leaks is still counted and still fails it.
+`tools/selftest-thread-baseline-probe.py` holds the reaper for 20 ms and
+looks 100 ms later: `--old` fails `mutex` every time (backlog TEST-18).
+
+The other side of the same count showed in that probe's own boots, on a host
+busy with two of them: `mutex-wake-bench`, `threads_settle: 1304 threads
+after 200 ms, expected 18`, the reaper running throughout. The bench had
+joined about 3,000 threads, and freeing one costs a TLB shootdown on every
+CPU. The 200 ms now start when the reaper has nothing left, 5 s at most.
 
 ## `irqpoll-boost` over its gap bound, 2026-10-10
 
