@@ -143,9 +143,9 @@ struct kobject_io_type {
      * before the put, on the closer's thread: buffered state goes out and
      * a pending error comes back. Its result is close's result; the
      * handle is closed regardless (a file: write-back and the once-per-
-     * file error report, docs/kernel-services/vfs/design.md). NULL means
-     * nothing to flush and 0. */
-    int (*flush)(struct kobject *obj);
+     * file error report, docs/kernel-services/vfs/design.md). `closer` is
+     * the handle table, only a name. NULL means nothing to flush and 0. */
+    int (*flush)(struct kobject *obj, const void *closer);
     /* Optional. The wait queue a waiter for `events` (COSMO_IO_* bits)
      * should sleep on; it is woken whenever `ready` may have changed for
      * those bits. NULL means readiness never changes (a file). */

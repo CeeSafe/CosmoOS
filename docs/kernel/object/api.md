@@ -66,7 +66,7 @@ has them (a FIFO does; a device may) and are the defaults otherwise --
 and because each open of a node is its own `struct file`, a FIFO's
 non-blocking mode is per open, as POSIX has it. The
 asynchronous I/O ring (`docs/kernel/io/`) is built on `ready` and
-`poll_wq` alone. `int flush(obj)` is called by `handle_close` on the
+`poll_wq` alone. `int flush(obj, closer)` (`closer` the handle table, only a name: whose record locks on a file end) is called by `handle_close` on the
 object it is about to put, before the put, on the closer's thread:
 buffered state goes out and a pending error comes back; its result is
 `close`'s result and the handle is closed regardless. A file writes its

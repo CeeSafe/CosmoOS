@@ -432,9 +432,17 @@ ask whether it would have to wait; 0 unlocks. The bytes are `start` to
 0. Returns 0; for a test 0, or the kind of lock in the way (2 if any is
 exclusive, else 1); `-EAGAIN` when another open file's lock
 is in the way and the call does not wait; `-EINTR` when the process is
-killed while it waits; `-EINVAL` for another `op`, a file that is not a
+killed or has a signal to take while it waits; `-EINVAL` for another `op`, a file that is not a
 regular one or a range past the largest offset; `-ENOMEM`. May sleep
 (the wait, and the allocation). The file's last put gives its locks up.
+
+`vfs_file_lock_as(f, owner, pid, op, start, length, found)`, CeeSafe's only
+(no C calls it), is the same for the Linux personality: on a file of any
+kind; `owner` the calling process's handle table, or null for the open
+file; `pid` what a test names; `op` also with 16 for `flock`'s whole-file
+lock; and a test describes the lock in the way in the four words of
+`found`: its first byte, its length (0: to the largest offset), its kind and
+its process (0: an open file's).
 
 **`file_get` / `file_put`** The last put syncs dirty pages of a regular
 file (a failure is recorded like any other) and drops the vnode
