@@ -30,7 +30,8 @@ with highmem on, its default); the rest are AArch64's.
              or more the firmware loads the loader itself above it, so the
              AArch64 loader lost its own PC at the table switch: Parallels
              at its default 4 GB, docs/boot/design.md "The direct map"),
-             and `free` reports at least 95% of the RAM
+             and `free` reports at least 97% of the RAM, the boot archive
+             it holds counted with it
 
 No variant passes fw_cfg options (opt/cosmo/*): absent configuration is the
 normal case. A serial variant ends by typing `exit` (or `poweroff`) and
@@ -84,6 +85,7 @@ DIRECT_MAP = re.compile(r"direct map: 0x0-0x([0-9a-f]+) \((\d+) GiB\), to the en
 FREE_MEM = re.compile(r"^Mem:\s+(\d+)\s", re.M)
 # The kernel's banner: the top of RAM from its own reading of the memory
 # map (bootinfo_phys_limit), not from the loader's sizing.
+ARCHIVE = re.compile(r"^archive: (\d+) bytes read", re.M)
 RAM_ENDS = re.compile(r"RAM ends at (\d+) MiB")
 
 
@@ -256,8 +258,11 @@ def boot(name, image, work, spec, timeout, key, arch):
 def check_memory(name, arch, gib, klog):
     """The loader's direct map reaches the top of RAM -- as QEMU lays it
     out and as the kernel reads the map, neither of them the loader's own
-    figure -- and the kernel uses the RAM: `free`'s total is at least 95%
-    of it (the rest is firmware's, the kernel image and its page array).
+    figure -- and the kernel uses the RAM: `free`'s total and the boot
+    archive, which stays in memory as /boot and grows with every program the
+    image has, are at least 97% of it (the rest is firmware's, the kernel
+    image and its page array). Without the archive the bound, 95% then, was
+    one on what the image holds: it had 0.01% left at 1 GiB.
     `free` alone would not do: after vmm_init the kernel maps all RAM
     itself, so a loader map that stopped short would still show it."""
     m = DIRECT_MAP.search(klog)
@@ -279,9 +284,13 @@ def check_memory(name, arch, gib, klog):
     if not f:
         raise Fail(f"{name}: no 'Mem:' line from free")
     total_kib = int(f.group(1))
-    if total_kib < gib * (1 << 20) * 95 // 100:
-        raise Fail(f"{name}: free reports {total_kib} KiB of {gib} GiB")
-    return f"{name}: PASS (direct map {size >> 30} GiB to the end of {what}; free: {total_kib} KiB total)"
+    held = ARCHIVE.search(klog)
+    if not held:
+        raise Fail(f"{name}: no 'archive:' line from the loader")
+    archive_kib = int(held.group(1)) >> 10
+    if total_kib + archive_kib < gib * (1 << 20) * 97 // 100:
+        raise Fail(f"{name}: free reports {total_kib} KiB of {gib} GiB, beside a boot archive of {archive_kib} KiB")
+    return f"{name}: PASS (direct map {size >> 30} GiB to the end of {what}; free: {total_kib} KiB total, the boot archive {archive_kib} KiB)"
 
 
 def main():
