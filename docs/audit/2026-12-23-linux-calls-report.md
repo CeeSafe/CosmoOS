@@ -38,7 +38,9 @@ The last two are defects and not gaps: the answer was a promise not kept.
 passes on Linux (6.x, x86-64), so what it asserts is Linux's behaviour and
 not this kernel's.
 
-@@PROGRAMS@@
+Real programs were not run on this unit alone. In a system that has the later
+units of the same list too, SQLite's, Valkey's and OpenSSL's own checks pass
+from packages.
 
 ## Not done
 
@@ -49,4 +51,13 @@ not this kernel's.
 
 ## Validation
 
-@@VALIDATION@@
+On an x86-64 Linux host, QEMU's TCG, 2026-12-23:
+
+- Both architectures build. `make host-test`: passed.
+- `make test QEMU_SMP=4`, with `lxcalls` in it: passed on both, 541
+  self-tests on x86-64 and 531 on AArch64.
+- `tools/lx-silent-calls-probe.py`: on both architectures the kernel from before
+  this unit fails both of its questions (names, memory) with `--old`, and
+  this one passes both.
+- `make check-docs`, and `scripts/cee-share.py --gate` against `f3364261` and
+  `origin/main`: passed.
