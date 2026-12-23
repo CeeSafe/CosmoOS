@@ -39,4 +39,12 @@ Two functions moved from C to CeeSafe with it, `arch_power_off` and
 
 ## Tests
 
-@@VALIDATION@@
+`test_acpi` reads `\_S5` from tables of its own, good and bad ones.
+`platform_test.py`'s `acpi-exit` and `acpi-poweroff` boot x86-64 without the
+device that ends QEMU, and pass when the emulator exits by itself.
+
+Both passed on the q35 machine, and the `pc` machine was turned off by hand.
+The whole four-CPU boot passed on x86-64 and AArch64 under QEMU's emulation.
+After that boot the branch took `signal_send`'s move to CeeSafe from the one
+below, where the whole boots passed again; here the build on both processors
+and the host tests did.
