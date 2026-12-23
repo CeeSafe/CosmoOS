@@ -211,6 +211,13 @@ has read its files and reported its partition:
    non-volatile; then `BootOrder` with it first and nowhere else. `boot
    entry: BootXXXX added: CosmoOS on partition GUID, first in BootOrder`.
    When `BootOrder` cannot be written the entry is deleted again.
+6. The loader's own volume, when it is a copy, is looked at before the
+   others, and another copy's new entry goes right behind its entry, not
+   first: `..., behind BootXXXX in BootOrder`. So a boot that meets a
+   mirror's other disk, or a second CosmoOS disk, does not change which
+   disk the next one starts from. Before 2026-12-23 the last copy found
+   went first, and the boot after a mirror's disk came back started from
+   that disk, whose ESP may lag.
 
 So the live stick, started once more after an install, gives the
 installed copy its entry, and an installed copy started once from the
