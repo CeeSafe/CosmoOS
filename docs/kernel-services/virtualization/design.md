@@ -384,7 +384,8 @@ because INTR is intercepted).
 
 **CPUID emulation**: the host's values for the requested leaf/subleaf
 (through `arch_hv_host_cpuid`), then: leaf 0 caps the maximum basic leaf
-at 0xD; leaf 1 ECX clears MONITOR (bit 3), VMX (5), SMX (6) and sets the
+at 0xD (0x15 where the guest is told its TSC's rate: "The TSC's
+rate"); leaf 1 ECX clears MONITOR (bit 3), VMX (5), SMX (6) and sets the
 hypervisor bit (31); leaf 1 EBX reports the vCPU index as the initial
 APIC id; leaf 7 clears nothing; leaf 0x80000001 ECX clears SVM (bit 2);
 leaf 0x8000000A (SVM features) returns zeros; leaf 0x40000000 returns
@@ -1352,6 +1353,34 @@ from `vintr_take_lowest`, in thread context) and raises the SINT's
 vector. Windows 11's clock is synthetic timer 0 in message mode on SINT
 3. On a Hyper-V host that states its TSC's frequency, CPUID 0x80000007
 also says the TSC is invariant.
+
+**The TSC's rate** (`cpuid.cee`, `statesTsc`). On an Intel host whose TSC
+runs at one rate (CPUID 0x80000007 EDX bit 8, or Hyper-V's statement
+above) and whose own leaves reach 0xD, a guest's highest basic leaf is
+0x15 and leaf 0x15 gives the TSC's rate: ECX the "crystal" in Hz, and
+the rate that x EBX / EAX. The rate is the one CosmoOS keeps time by
+(`arch_clock_hz`: Hyper-V's statement, or the measurement against the
+PIT), which the guest's TSC-deadline timer and the frequency MSR above
+already go by. The crystal is the local APIC timer's 1 GHz
+(`vlapic.cee` counts nanoseconds), since Linux takes that timer's rate
+from it. EBX is at most 4294, since Linux multiplies the crystal's kHz
+by it in 32 bits; `tscRatio` picks the closest such fraction: exact for
+a whole number of MHz up to 4294, within 120 in a million for any rate
+from 1 to 5 GHz and for half of them within 1 in 5 million. Leaves 0xE
+to 0x14 are then empty: the host's describe what no guest has (resource
+monitoring and allocation, SGX, processor trace).
+
+Why: without the leaf Linux measures the TSC against the PIT, the HPET
+or the ACPI timer. Each read is an exit to the VM's owner, and under a
+nested hypervisor one takes longer than Linux allows (an HPET read
+inside 131072 TSC cycles), so it finds no rate; a PC with no 8259 PIC
+then gives it no timer tick to measure the local APIC timer by, and it
+waits for one for ever. Seen with CeeVM's cosmoengine under Hyper-V,
+2026-12-22: Alpine's kernel, started by OVMF and GRUB, stopped in its
+first second, and came to its login with the leaf. A Linux started
+with its rate on the command line (CeeVM's direct boot) never needed
+it. Only Intel: Linux reads the leaf on no other vendor's processor,
+and an AMD host's guests see what they saw.
 
 ### 7. Not done
 

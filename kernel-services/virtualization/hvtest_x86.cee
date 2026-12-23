@@ -1,7 +1,8 @@
 // hvtest_x86.cee - the x86 guest tests of roadmap 1.2 C1 (docs/kernel-services/virtualization/testing.md):
 //
 //   hv-guest-dr       the debug registers, RDPMC, WBINVD and RDTSCP (guest_dr.S prints "11GWT")
-//   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASTR")
+//   hv-guest-leaves   the CPUID leaves and the TSC a guest sees (guest_leaves.S prints "MVNASFTR" where the host is
+//                     one whose guests are told their TSC's rate in leaf 0x15, "MVNASfTR" on any other)
 //   hv-guest-string   INS/OUTS element by element, the owner answering two INS elements, and a 32-bit paged guest's
 //                     OUTS from an address only its paging maps (guest_string.S "STRbaxy", guest_string_pg.S "PAGE")
 //   hv-guest-smp-pio  two vCPUs of one VM at once, each on its own host CPU where they are real, writing 2000 words
@@ -87,6 +88,8 @@ extern "C" {
     fn hvCaps() -> *hv_caps;
     @cname("x86_cpu_info")
     fn cpuInfo() -> *x86_cpu_info;
+    fn arch_hv_host_cpuid(leaf: u32, sub: u32, eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32);
+    fn arch_clock_hz() -> u64;
     fn bootarchive_find(name: *CChar, data: *mut *void, size: *mut usize) -> bool;
     fn vm_create(ownerUid: u32, memLimit: u64, out: *mut *mut vm) -> i32;
     fn vm_mem_add(vm: *mut vm, gpa: u64, len: u64) -> i32;
@@ -392,10 +395,56 @@ unsafe fn memHigh(reason: *mut *CChar) -> bool {
 unsafe fn guestMtrr(reason: *mut *CChar) -> bool =>
     haltsPrinting(reason, "hv-mtrr", "tests/hv/guest_mtrr.bin\0", "MCDVFZ");
 
+/// One of the host's own CPUID leaves: EAX, EBX, ECX, EDX.
+/// Safety: none beyond the instruction's.
+unsafe fn hostLeaf(leaf: u32) -> [u32; 4] {
+    var r: [u32; 4] = [0; 4];
+    arch_hv_host_cpuid(
+        leaf, 0, borrow mut r[0] as *mut u32, borrow mut r[1] as *mut u32, borrow mut r[2] as *mut u32,
+        borrow mut r[3] as *mut u32,
+    );
+    return r;
+}
+
+/// Whether this host's guests are to be told their TSC's rate in CPUID leaf 0x15 (design.md, "The TSC's rate"), read
+/// here from the host's own leaves and clock and not from cpuid.cee: an Intel processor whose leaves reach 0xD; a
+/// TSC at one rate, by its invariant-TSC bit or, under Hyper-V, by that host stating the frequency
+/// (AccessFrequencyMsrs); and a rate that a numerator and a denominator of at most 4294 over the local APIC timer's
+/// 1 GHz can give (from 1 GHz / 8588 up, and under 4294.5 GHz).
+/// Safety: none beyond the instruction's.
+unsafe fn tscToBeStated() -> bool {
+    let l0 = hostLeaf(0);
+    if (l0[1] != 0x756E6547 || l0[3] != 0x49656E69 || l0[2] != 0x6C65746E || l0[0] < 0x0D) {
+        return false; // not "GenuineIntel", or an older one
+    }
+    var constant = hostLeaf(0x80000000)[0] >= 0x80000007 && (hostLeaf(0x80000007)[3] & (1 << 8)) != 0;
+    if (!constant && (hostLeaf(1)[2] & (1u32 << 31)) != 0) {
+        let hv = hostLeaf(0x40000000);
+        constant = hv[1] == 0x7263694D && hv[2] == 0x666F736F && hv[3] == 0x76482074 && hv[0] >= 0x40000003 &&
+            (hostLeaf(0x40000003)[0] & (1 << 11)) != 0; // "Microsoft Hv", AccessFrequencyMsrs
+    }
+    let hz = arch_clock_hz();
+    return constant && hz < 4294500000000 && hz * 8588 >= 1000000000;
+}
+
+/// hv-guest-leaves: guest_leaves.S prints "MVNASFTR" on a host whose guests are to be told their TSC's rate (the
+/// guest found leaf 0x15 and checked it against the Hyper-V interface's frequency MSRs), "MVNASfTR" on any other
+/// (it found no such leaf). Which host this is the test decides itself, and says in the log.
 /// Safety: the runner's `reason`.
 @export("selftest_hv_guest_leaves")
-unsafe fn guestLeaves(reason: *mut *CChar) -> bool =>
-    haltsPrinting(reason, "hv-leaves", "tests/hv/guest_leaves.bin\0", "MVNASTR");
+unsafe fn guestLeaves(reason: *mut *CChar) -> bool {
+    if (noBackend(reason)) {
+        return true;
+    }
+    let stated = tscToBeStated();
+    info(
+        if (stated) "selftest: hv-leaves: this host's guests are told their TSC's rate (CPUID leaf 0x15)"
+        else "selftest: hv-leaves: this host's guests are not told their TSC's rate (no CPUID leaf 0x15)",
+    );
+    return haltsPrinting(
+        reason, "hv-leaves", "tests/hv/guest_leaves.bin\0", if (stated) "MVNASFTR" else "MVNASfTR",
+    );
+}
 
 /// REP INSB answered by the test element by element, then a 32-bit paged guest (PE, flat segments; its page tables
 /// alias 4 MiB to 0) whose OUTS reads through its paging.
