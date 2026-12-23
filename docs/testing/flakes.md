@@ -286,6 +286,18 @@ attempts on a CI x86-64 runner (the seventh and eleventh were the macOS
 AArch64 guide jobs, the eighth to tenth local), and the first in
 `test-fsck`. Still unassigned.
 
+**Thirteenth sighting, 2026-12-23, both attempts:** local x86-64 debug
+`make SELFTEST=0 test-ports`, its install boot, on the ceessh 0.1.1 unit's
+branch (QEMU 11.1.3, this developer's machine, its load average above 200
+from other work, AArch64's `test-ports` beside it): `firmware stall,
+retried`, then `FAIL: install: the firmware did not hand over within 30s,
+twice (no loader banner)`. Both serial logs were kept, 87 bytes each,
+screen-clear sequences only, as the ninth's and the twelfth's. The
+virtio-rng traces have 28 and 22 pops, each with its push. The unit
+changes no loader or kernel code. AArch64's run passed, and the x86-64 rerun of the same build, with
+no other QEMU of the unit's, passed (load average 242 at its start, 86 at
+its end). Still unassigned.
+
  The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
 `run_boot_test.py` (which had its own copy) and `install_test.Boot`
@@ -5438,6 +5450,17 @@ launch; the last line at 2.7 s)`, after the net boot passed. The same
 message, at the same point of an x86-64 release boot. The serial log
 (artifact `test-net-login-x86_64`) was not read, so the last line is not
 confirmed. AArch64's job passed.
+**Eleventh sighting, 2026-12-23:** CI, PR #615 at `719c7317` (run
+51298922029, job 158468937810, `mirror test (x86_64)`), `test-mirror`'s
+`degraded` boot, after its five boots before it passed: up to `paging:
+root at 0xbee0000 (user root 0x0), 9/14 pool pages used` and the loader's
+warning that the firmware rejected its memory types (archive 24693760
+bytes), then nothing (`the last line at 3.3 s`). The same files as the
+sixth to tenth (artifact 17649601951): 32 requests and 29 pushes, the
+queue idle at 29, CPU 0 at `0xeceb319` at both samples, CPUs 1-3 halted at
+`0xeccf9e1`. The PR changes no loader or kernel code, and its package is
+not in the boot archive. The rerun on the same commit (job 158519233510)
+passed that boot, with its root at `0xbed0000`. Still not attributed.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 
