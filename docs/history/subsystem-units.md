@@ -4542,3 +4542,9 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Short names that a listing lost** (2026-12-23, `short-names`):
+  - `getdents64` counts the entries in the records that the caller will have
+    (`file_readdir_as`); it read more short names than fitted, and dropped them.
+  - `lxcalls`, part `list`; `tools/short-names-probe.py`.
+  - Backlog LX-43, filed and closed.
+  - Report: `docs/audit/2026-12-23-short-names-report.md`.
