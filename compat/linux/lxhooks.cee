@@ -6,7 +6,8 @@
 
 @header(
     "arch/cpu.h", "kernel/elf.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/process.h",
-    "kernel/random.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/vmm.h",
+    "kernel/random.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/syscall.h", "kernel/thread.h", "kernel/types.h",
+    "kernel/uaccess.h", "kernel/vmm.h",
     "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
@@ -36,6 +37,9 @@ extern "C" {
         space: *mut vm_space;
         linux: *mut linux_state;
         dumpable: AtomicU8;
+        name: [u8; 32];
+    }
+    struct thread {
         name: [u8; 32];
     }
     struct elf_info {
@@ -86,10 +90,14 @@ extern "C" {
     const LX_AT_HWCAP2: u64 = 26;
     const LX_AT_EXECFN: u64 = 31;
     const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
     const ENOSYS: i32 = 38;
 
     fn process_current() -> *mut process;
+    fn thread_current() -> *mut thread;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, size: usize) -> i64;
     fn lx_restart_syscall_nr() -> u64;
     fn lx_restart_syscall(a: *mut syscall_args) -> i64;
     fn kzalloc(size: usize) -> *mut void;
@@ -366,6 +374,44 @@ unsafe fn auxv(p: *mut process, info: *elf_info, x: *personality_auxv_args, w: *
 @export("linux_claims_elf")
 unsafe fn claimsElf(info: *elf_info) -> bool => true;
 
+const PR_SET_NAME: i32 = 15;
+const PR_GET_NAME: i32 = 16;
+const PR_SET_TIMERSLACK: i32 = 29;
+const PR_SET_NO_NEW_PRIVS: i32 = 38;
+const PR_GET_NO_NEW_PRIVS: i32 = 39;
+const PR_SET_THP_DISABLE: i32 = 41;
+const COMM: usize = 16; // Linux's TASK_COMM_LEN: fifteen bytes and a NUL
+
+/// The calling thread's name, set from or copied to `user`.
+/// Safety: in a process's thread.
+unsafe fn threadName(user: u64, setting: bool) -> i64 {
+    let name = borrow mut Ptr.toBorrowMut(thread_current()).name;
+    var comm = [0u8; COMM];
+    if (setting) {
+        if (strncpy_from_user(borrow mut comm as *mut [u8; COMM] as *mut CChar, user, COMM) == -EFAULT as i64) {
+            return -EFAULT as i64;
+        }
+        comm[COMM - 1] = 0;
+    }
+    var i: usize = 0;
+    while (i < COMM - 1) {
+        if (setting) {
+            name[i] = comm[i];
+        } else {
+            comm[i] = name[i];
+            if (name[i] == 0) {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if (setting) {
+        name[COMM - 1] = 0;
+        return 0;
+    }
+    return if (copy_to_user(user, borrow comm as *[u8; COMM] as *void, COMM) != 0) -EFAULT as i64 else 0;
+}
+
 /// prctl: PR_SET_DUMPABLE and PR_GET_DUMPABLE (OpenSSH's sftp-server makes itself undumpable and refuses to run when
 /// it cannot). The flag is kept on the process and reported back; nothing reads it, there being no core dumps or
 /// ptrace. Linux's answer for an option it does not know is -EINVAL, and so is this one's for every other option.
@@ -386,26 +432,30 @@ unsafe fn prctl(a: *mut syscall_args) -> i64 {
         p.dumpable.storeWith(truncate<u8>(args.a[1]), StoreOrdering.Relaxed);
         return 0;
     }
+    if (option == PR_SET_NAME || option == PR_GET_NAME) {
+        return threadName(args.a[1], option == PR_SET_NAME);
+    }
+    // No exec gives a program more than it had (setuid bits are ignored), so the promise not to always holds.
+    if (option == PR_SET_NO_NEW_PRIVS) {
+        return if (args.a[1] == 1 && args.a[2] == 0) 0 else -EINVAL as i64;
+    }
+    if (option == PR_GET_NO_NEW_PRIVS) {
+        return 1;
+    }
+    if (option == PR_SET_TIMERSLACK || option == PR_SET_THP_DISABLE) {
+        return 0; // timers fire on time and pages are 4 KiB, whatever is asked
+    }
     return -EINVAL as i64;
 }
 
-// Calls the C table has no line for, by their files: lxlock.cee's and lxtime.cee's.
+// The calls the C table has no line for, by their numbers (lxmore.cee).
 extern "C" {
-    fn lx_flock(a: *mut syscall_args) -> i64;
-    fn lx_clock_getres(a: *mut syscall_args) -> i64;
+    fn lx_more(a: *mut syscall_args, rc: *mut i64) -> bool;
 }
 
-/// A call's number: `x86` in x86-64's table, `generic` in the one AArch64 shares (asm-generic/unistd.h).
-fn number(x86: u64, generic: u64) -> u64 {
-    if (cfg("LX_ABI_IS_X86_64")) {
-        return x86;
-    }
-    return generic;
-}
-
-/// The handler of a number the C table has no line for. The calls written since the table was C's last are named here,
-/// so that it needs none for them. The rest are not built: -ENOSYS, the first eight of a process's said in the log
-/// with its name, so a test can tell which program wanted it (roadmap 1.3 R3, make test-ports).
+/// The handler of a number the C table has no line for. The calls written since the table was C's last are lxmore.cee's
+/// to find, so that it needs no line for them. The rest are not built: -ENOSYS, the first eight of a process's said in
+/// the log with its name, so a test can tell which program wanted it (roadmap 1.3 R3, make test-ports).
 ///
 /// Safety: the dispatcher's.
 @export("lx_unknown")
@@ -414,11 +464,9 @@ unsafe fn unknown(a: *mut syscall_args) -> i64 {
     if (nr == lx_restart_syscall_nr()) {
         return lx_restart_syscall(a); // lxtime.cee: an interrupted sleep's rest (LX-3)
     }
-    if (nr == number(73, 32)) {
-        return lx_flock(a);
-    }
-    if (nr == number(229, 114)) {
-        return lx_clock_getres(a);
+    var answer: i64 = 0;
+    if (lx_more(a, borrow mut answer as *mut i64)) {
+        return answer;
     }
     let cur = process_current() as *mut process;
     let p = Ptr.toBorrow(cur as *process);

@@ -540,6 +540,15 @@ LINUXTEST_MARKERS = [
     r"^lxlock: ioctl ok$",
     r"^lxlock: clock ok$",
     r"^lxlock: ok$",
+    # lxcalls: the calls everyday programs make past reading and writing.
+    r"^lxcalls: copy ok$",
+    r"^lxcalls: size ok$",
+    r"^lxcalls: names ok$",
+    r"^lxcalls: wait ok$",
+    r"^lxcalls: sched ok$",
+    r"^lxcalls: memory ok$",
+    r"^lxcalls: caps ok$",
+    r"^lxcalls: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

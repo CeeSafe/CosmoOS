@@ -1,0 +1,521 @@
+// lxcopy.cee - The Linux personality's calls that move a file's bytes without a program's buffer, or shape a file
+// (docs/compat/linux/design.md, "Copies and sizes"), in CeeSafe: sendfile, copy_file_range, preadv and pwritev with
+// their second forms, fallocate, truncate, and the calls on when bytes reach the disk (fadvise64, readahead,
+// sync_file_range, syncfs). The copies go through the syscall layer's bounce, 64 KiB at a time, as read and write do.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/process.h", "kernel/syscall.h",
+    "kernel/uaccess.h", "kernel/vfs.h", "convert.h", "linux_abi.h", "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct kobject_io_type {
+        write: extern "C" fn(*mut kobject, *void, usize) -> i64;
+    }
+    struct io_bounce {
+        buf: *mut CChar;
+        cap: usize;
+        heap: bool;
+    }
+    struct vnode {
+        size: u64;
+        @cname("type")
+        kind: u32;
+    }
+    struct file {
+        obj: kobject;
+        vn: *mut vnode;
+        flags: u32;
+    }
+    struct vfs_statfs {
+        bsize: u32;
+        bfree: u64;
+    }
+
+    @cvalue(
+        "IO_CHUNK == 1024 && sizeof(struct io_bounce) <= 3 * sizeof(uint64_t) && sizeof(struct lx_iovec) == 16 && VFS_PATH_MAX == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t) && sizeof(struct syscall_args) == 64 && offsetof(struct syscall_args, a) == 8 && sizeof(struct vfs_statfs) == 56",
+    )
+    const SIZES: bool = true;
+    const VFS_PATH_MAX: usize = 1024;
+    const VNODE_REG: u32 = 1;
+    const VNODE_DIR: u32 = 2;
+    const HANDLE_RIGHT_READ: u32 = 1;
+    const HANDLE_RIGHT_WRITE: u32 = 2;
+    const COSMO_O_APPEND: u32 = 0x0400;
+    const EBADF: i32 = 9;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EISDIR: i32 = 21;
+    const EINVAL: i32 = 22;
+    const EFBIG: i32 = 27;
+    const ENOSPC: i32 = 28;
+    const ESPIPE: i32 = 29;
+    const EOPNOTSUPP: i32 = 95;
+
+    fn process_current() -> *mut process;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn syscall_bounce_get(b: *mut io_bounce, stack: *mut CChar, len: usize);
+    fn syscall_bounce_put(b: *mut io_bounce);
+    fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_put(f: *mut file);
+    fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
+    fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
+    fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
+    fn file_sync(f: *mut file) -> i32;
+    fn vfs_sync() -> i32;
+    fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
+    fn vnode_statfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32;
+    fn lx_get_path(uptr: u64, buf: *mut CChar) -> i32;
+    fn lx_pread64(a: *mut syscall_args) -> i64;
+    fn lx_pwrite64(a: *mut syscall_args) -> i64;
+    fn lx_readv(a: *mut syscall_args) -> i64;
+    fn lx_writev(a: *mut syscall_args) -> i64;
+    fn lx_fsync(a: *mut syscall_args) -> i64;
+}
+
+// vfs_dir.cee's own.
+extern "C" {
+    fn vfs_grow(vn: *mut vnode, size: u64) -> i32;
+}
+
+const IOV_MAX: i64 = 1024;
+const RW_MAX: u64 = 0x7FFFF000; // Linux's MAX_RW_COUNT: the most one call moves
+const OFF_MAX: u64 = 0x7FFFFFFFFFFFFFFF;
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+
+// fallocate's modes (linux/falloc.h).
+const KEEP_SIZE: u32 = 0x01;
+const PUNCH_HOLE: u32 = 0x02;
+const ZERO_RANGE: u32 = 0x10;
+
+// preadv2's flags (linux/fs.h).
+const RWF_HIPRI: u32 = 0x01;
+const RWF_DSYNC: u32 = 0x02;
+const RWF_SYNC: u32 = 0x04;
+
+/// Safety: the dispatcher's: `a` is the call's arguments.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// Argument `i` as Linux's `int`.
+/// Safety: the dispatcher's.
+unsafe fn arg32(a: *mut syscall_args, i: usize) -> i32 => truncate<i32>(arg(a, i));
+
+/// The object descriptor `h` names through a handle with `rights`, referenced, or null.
+/// Safety: in a process's thread.
+unsafe fn objectOf(h: i32, rights: u32) -> *mut kobject {
+    let p = Ptr.toBorrowMut(process_current());
+    return handle_lookup(borrow mut p.handles as *mut handle_table, h, rights);
+}
+
+/// Safety: `f` is live and referenced.
+unsafe fn kindOf(f: *mut file) -> u32 => Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind;
+
+/// The regular file descriptor `h` names through a handle with `rights`, referenced; null with `rc` the reason:
+/// -EBADF for no such handle, -EINVAL for something that is not a regular file, or `forDir` for a directory.
+/// Safety: in a process's thread.
+unsafe fn regular(h: i32, rights: u32, forDir: i32, rc: borrow mut i32) -> *mut file {
+    let obj = objectOf(h, rights);
+    if (obj.isNull()) {
+        rc = -EBADF;
+        return 0 as *mut file;
+    }
+    let f = file_from_kobject(obj);
+    if (f.isNull()) {
+        kobject_put(obj);
+        rc = -EINVAL;
+        return f;
+    }
+    if (kindOf(f) != VNODE_REG) {
+        rc = if (kindOf(f) == VNODE_DIR) forDir else -EINVAL;
+        file_put(f);
+        return 0 as *mut file;
+    }
+    rc = 0;
+    return f;
+}
+
+/// Where a copy's end is: at the offset a program keeps (`user`, not 0), or at the file's own position.
+struct Place {
+    user: u64;
+    at: u64;
+    rc: i32;
+}
+
+/// Safety: `f` is live and referenced.
+unsafe fn placeOf(f: *mut file, user: u64) -> Place {
+    if (user != 0) {
+        var off: i64 = 0;
+        if (copy_from_user(borrow mut off as *mut i64 as *mut void, user, 8) != 0) {
+            return Place { user: user, at: 0, rc: -EFAULT };
+        }
+        return Place { user: user, at: truncate<u64>(off), rc: if (off < 0) -EINVAL else 0 };
+    }
+    let pos = file_seek(f, 0, SEEK_CUR);
+    return Place { user: 0, at: if (pos < 0) 0 else truncate<u64>(pos), rc: if (pos < 0) truncate<i32>(pos) else 0 };
+}
+
+/// The place moved on by `moved`: 0, or -EFAULT when the program's offset cannot be written.
+/// Safety: as placeOf.
+unsafe fn placeMoved(f: *mut file, p: borrow Place, moved: i64) -> i32 {
+    var off = truncate<i64>(p.at) + moved;
+    if (p.user != 0) {
+        return copy_to_user(p.user, borrow mut off as *mut i64 as *void, 8);
+    }
+    if (moved > 0) {
+        file_seek(f, off, SEEK_SET);
+    }
+    return 0;
+}
+
+/// Up to `count` bytes of `src` from `from`, each piece handed to `obj`'s write, or with `dst` written there at `to`:
+/// how many went, or the errno when none did. A write that takes less than it was given ends the copy.
+/// Safety: every object is referenced by the caller.
+unsafe fn copyLoop(src: *mut file, from: u64, obj: *mut kobject, dst: *mut file, to: u64, count: u64) -> i64 {
+    var stack = [0u8; 1024];
+    var words = [0u64; 3];
+    let bp = borrow mut words as *mut [u64; 3] as *mut io_bounce;
+    syscall_bounce_get(bp, borrow mut stack as *mut [u8; 1024] as *mut CChar, truncate<usize>(count));
+    let b = Ptr.toBorrow(bp as *io_bounce);
+    var done: u64 = 0;
+    var rc: i64 = 0;
+    while (done < count) {
+        let left = count - done;
+        let n = if (left < b.cap as u64) truncate<usize>(left) else b.cap;
+        let got = file_pread(src, b.buf as *mut void, n, from + done);
+        if (got <= 0) {
+            rc = got;
+            break;
+        }
+        let have = truncate<usize>(got);
+        if (dst.isNull()) {
+            rc = Ptr.toBorrow(kobject_io_of(obj as *kobject)).write(obj, b.buf as *void, have);
+        } else {
+            rc = file_pwrite(dst, b.buf as *void, have, to + done);
+        }
+        if (rc <= 0) {
+            break;
+        }
+        done += truncate<u64>(rc);
+        if (rc < got || have < n) {
+            break;
+        }
+    }
+    syscall_bounce_put(bp);
+    return if (done > 0) truncate<i64>(done) else rc;
+}
+
+/// sendfile: a regular file's bytes into any descriptor open for writing. The file's position moves only when no
+/// offset is given.
+///
+/// Safety: the dispatcher's.
+@export("lx_sendfile")
+unsafe fn sendfile(a: *mut syscall_args) -> i64 {
+    let count = if (arg(a, 3) < RW_MAX) arg(a, 3) else RW_MAX;
+    let out = objectOf(arg32(a, 0), HANDLE_RIGHT_WRITE);
+    if (out.isNull()) {
+        return -EBADF as i64;
+    }
+    let io = kobject_io_of(out as *kobject);
+    if (io.isNull() || Ptr.toBorrow(io).write.isNull()) {
+        kobject_put(out);
+        return -EBADF as i64;
+    }
+    var rc: i32 = 0;
+    let src = regular(arg32(a, 1), HANDLE_RIGHT_READ, -EINVAL, mut rc);
+    if (src.isNull()) {
+        kobject_put(out);
+        return rc as i64;
+    }
+    let from = placeOf(src, arg(a, 2));
+    var moved = from.rc as i64;
+    if (from.rc == 0 && count > 0) {
+        moved = copyLoop(src, from.at, out, 0 as *mut file, 0, count);
+        if (moved >= 0 && placeMoved(src, borrow from, moved) != 0) {
+            moved = -EFAULT as i64;
+        }
+    }
+    file_put(src);
+    kobject_put(out);
+    return moved;
+}
+
+/// copy_file_range: bytes from one regular file to another, or to another part of the same one. A copy that would
+/// read what it writes is refused, as Linux's.
+///
+/// Safety: the dispatcher's.
+@export("lx_copy_file_range")
+unsafe fn copyFileRange(a: *mut syscall_args) -> i64 {
+    if (truncate<u32>(arg(a, 5)) != 0) {
+        return -EINVAL as i64;
+    }
+    var count = if (arg(a, 4) < RW_MAX) arg(a, 4) else RW_MAX;
+    var rc: i32 = 0;
+    let src = regular(arg32(a, 0), HANDLE_RIGHT_READ, -EISDIR, mut rc);
+    if (src.isNull()) {
+        return rc as i64;
+    }
+    let dst = regular(arg32(a, 2), HANDLE_RIGHT_WRITE, -EISDIR, mut rc);
+    if (dst.isNull()) {
+        file_put(src);
+        return rc as i64;
+    }
+    let from = placeOf(src, arg(a, 1));
+    let to = placeOf(dst, arg(a, 3));
+    var moved: i64 = 0;
+    if ((Ptr.toBorrow(dst as *file).flags & COSMO_O_APPEND) != 0) {
+        moved = -EBADF as i64;
+    } else if (from.rc != 0 || to.rc != 0) {
+        moved = (if (from.rc != 0) from.rc else to.rc) as i64;
+    } else if (to.at > OFF_MAX - count) {
+        moved = -EFBIG as i64;
+    } else {
+        // What the source has left bounds the copy, so a whole-file count is no overlap by itself.
+        let size = Ptr.toBorrow(Ptr.toBorrow(src as *file).vn as *vnode).size;
+        let left = if (from.at < size) size - from.at else 0;
+        if (count > left) {
+            count = left;
+        }
+        if (Ptr.toBorrow(src as *file).vn == Ptr.toBorrow(dst as *file).vn && from.at < to.at + count &&
+            to.at < from.at + count) {
+            moved = -EINVAL as i64;
+        } else if (count > 0) {
+            moved = copyLoop(src, from.at, 0 as *mut kobject, dst, to.at, count);
+        }
+        if (moved >= 0 &&
+            (placeMoved(src, borrow from, moved) != 0 || placeMoved(dst, borrow to, moved) != 0)) {
+            moved = -EFAULT as i64;
+        }
+    }
+    file_put(dst);
+    file_put(src);
+    return moved;
+}
+
+/// preadv and pwritev: each of the vector's ranges in turn at the offset that follows the one before it. An offset of
+/// -1 (`here`) is preadv2's: the file's position, as readv and writev.
+/// Safety: the dispatcher's.
+unsafe fn vectorAt(a: *mut syscall_args, writing: bool, here: bool) -> i64 {
+    let off = truncate<i64>(arg(a, 3));
+    if (here && off == -1) {
+        return if (writing) lx_writev(a) else lx_readv(a);
+    }
+    let cnt = truncate<i64>(arg(a, 2));
+    if (off < 0 || cnt < 0 || cnt > IOV_MAX) {
+        return -EINVAL as i64;
+    }
+    var done: i64 = 0;
+    var i: i64 = 0;
+    while (i < cnt) {
+        var iov = [0u64; 2]; // a struct lx_iovec: the base and the length
+        if (copy_from_user(
+            borrow mut iov as *mut [u64; 2] as *mut void, arg(a, 1).wrappingAdd(truncate<u64>(i) * 16), 16,
+        ) != 0) {
+            return if (done != 0) done else -EFAULT as i64;
+        }
+        i += 1;
+        // A struct syscall_args of its own: the number, the arguments, the frame.
+        var one = [0 as u64, arg(a, 0), iov[0], iov[1], truncate<u64>(off + done), 0, 0, 0];
+        let p = borrow mut one as *mut [u64; 8] as *mut syscall_args;
+        let rc = if (writing) lx_pwrite64(p) else lx_pread64(p);
+        if (rc < 0) {
+            return if (done != 0) done else rc;
+        }
+        done += rc;
+        if (truncate<u64>(rc) < iov[1]) {
+            break;
+        }
+    }
+    return done;
+}
+
+/// Safety: the dispatcher's.
+@export("lx_preadv")
+unsafe fn preadv(a: *mut syscall_args) -> i64 => vectorAt(a, false, false);
+
+/// Safety: the dispatcher's.
+@export("lx_pwritev")
+unsafe fn pwritev(a: *mut syscall_args) -> i64 => vectorAt(a, true, false);
+
+/// preadv2: RWF_HIPRI is a hint; the flags that ask for something else are refused, as a filesystem without it does.
+///
+/// Safety: the dispatcher's.
+@export("lx_preadv2")
+unsafe fn preadv2(a: *mut syscall_args) -> i64 {
+    return if ((truncate<u32>(arg(a, 5)) & ~(RWF_HIPRI | RWF_DSYNC | RWF_SYNC)) != 0) -EOPNOTSUPP as i64
+        else vectorAt(a, false, true);
+}
+
+/// pwritev2: RWF_DSYNC and RWF_SYNC are a write and an fsync.
+///
+/// Safety: the dispatcher's.
+@export("lx_pwritev2")
+unsafe fn pwritev2(a: *mut syscall_args) -> i64 {
+    let flags = truncate<u32>(arg(a, 5));
+    if ((flags & ~(RWF_HIPRI | RWF_DSYNC | RWF_SYNC)) != 0) {
+        return -EOPNOTSUPP as i64;
+    }
+    let rc = vectorAt(a, true, true);
+    if (rc > 0 && (flags & (RWF_DSYNC | RWF_SYNC)) != 0) {
+        let synced = lx_fsync(a);
+        return if (synced < 0) synced else rc;
+    }
+    return rc;
+}
+
+/// Zeros over `f`'s bytes from `off`, `len` of them, in the bounce's pieces: 0 or an errno.
+/// Safety: `f` is a regular file, referenced.
+unsafe fn zeros(f: *mut file, off: u64, len: u64) -> i64 {
+    var stack = [0u8; 1024];
+    var words = [0u64; 3];
+    let bp = borrow mut words as *mut [u64; 3] as *mut io_bounce;
+    syscall_bounce_get(bp, borrow mut stack as *mut [u8; 1024] as *mut CChar, truncate<usize>(len));
+    let b = Ptr.toBorrow(bp as *io_bounce);
+    SliceMut.fromRaw(b.buf as *mut u8, b.cap).fill(0);
+    var done: u64 = 0;
+    var rc: i64 = 0;
+    while (done < len) {
+        let left = len - done;
+        rc = file_pwrite(f, b.buf as *void, if (left < b.cap as u64) truncate<usize>(left) else b.cap, off + done);
+        if (rc <= 0) {
+            break;
+        }
+        done += truncate<u64>(rc);
+    }
+    syscall_bounce_put(bp);
+    return if (done == len) 0 else if (rc < 0) rc else -ENOSPC as i64;
+}
+
+/// fallocate: with no mode the file is at least offset + length long after it, its new bytes a hole, and refused when
+/// the filesystem has not that much free now. The space is not set aside: on cosmofs a write goes to fresh blocks
+/// whatever was there. FALLOC_FL_KEEP_SIZE alone checks the space only; a punched hole and a zeroed range are zeros
+/// written, the hole's inside the file. The other modes are -EOPNOTSUPP.
+///
+/// Safety: the dispatcher's.
+@export("lx_fallocate")
+unsafe fn fallocate(a: *mut syscall_args) -> i64 {
+    let mode = truncate<u32>(arg(a, 1));
+    let off = arg(a, 2);
+    let len = arg(a, 3);
+    if (off > OFF_MAX || len == 0 || len > OFF_MAX) {
+        return -EINVAL as i64;
+    }
+    if (len > OFF_MAX - off) {
+        return -EFBIG as i64;
+    }
+    if (mode != 0 && mode != KEEP_SIZE && mode != (PUNCH_HOLE | KEEP_SIZE) && (mode & ~KEEP_SIZE) != ZERO_RANGE) {
+        return -EOPNOTSUPP as i64;
+    }
+    let obj = objectOf(arg32(a, 0), HANDLE_RIGHT_WRITE);
+    if (obj.isNull()) {
+        return -EBADF as i64;
+    }
+    let f = file_from_kobject(obj);
+    if (f.isNull()) {
+        kobject_put(obj);
+        return -ESPIPE as i64;
+    }
+    let vn = Ptr.toBorrow(f as *file).vn;
+    var rc: i64 = 0;
+    if (kindOf(f) != VNODE_REG) {
+        rc = (if (kindOf(f) == VNODE_DIR) -EISDIR else -ESPIPE) as i64;
+    } else {
+        let size = Ptr.toBorrow(vn as *vnode).size;
+        let end = off + len;
+        if (mode == 0 || mode == KEEP_SIZE) {
+            var words = [0u64; 7]; // a struct vfs_statfs
+            let space = borrow mut words as *mut [u64; 7] as *mut vfs_statfs;
+            let from = if (off > size) off else size;
+            if (end > from && vnode_statfs(vn, space) == 0) {
+                let st = Ptr.toBorrow(space as *vfs_statfs);
+                if (st.bsize != 0 && (end - from) / (st.bsize as u64) > st.bfree) {
+                    rc = -ENOSPC as i64;
+                }
+            }
+        } else {
+            let stop = if ((mode & KEEP_SIZE) != 0 && end > size) size else end;
+            if (stop > off) {
+                rc = zeros(f, off, stop - off);
+            }
+        }
+        if (rc == 0 && (mode & KEEP_SIZE) == 0) {
+            rc = vfs_grow(vn, end) as i64;
+        }
+    }
+    file_put(f);
+    return rc;
+}
+
+/// Safety: the dispatcher's.
+@export("lx_truncate")
+unsafe fn truncatePath(a: *mut syscall_args) -> i64 {
+    let len = truncate<i64>(arg(a, 1));
+    if (len < 0) {
+        return -EINVAL as i64;
+    }
+    let path = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
+    if (path.isNull()) {
+        return -ENOMEM as i64;
+    }
+    var rc = lx_get_path(arg(a, 0), path);
+    if (rc == 0) {
+        rc = vfs_truncate(0 as *mut vnode, path as *CChar, truncate<u64>(len));
+    }
+    kfree(path as *mut void);
+    return rc as i64;
+}
+
+/// What the advisory calls ask of their descriptor: 0 for a file, -EBADF for none, `other` for something else.
+/// Safety: in a process's thread.
+unsafe fn onFile(h: i32, rights: u32, other: i32) -> i32 {
+    let obj = objectOf(h, rights);
+    if (obj.isNull()) {
+        return -EBADF;
+    }
+    let rc = if (file_from_kobject(obj).isNull()) other else 0;
+    kobject_put(obj);
+    return rc;
+}
+
+/// fadvise64: the advice is checked and not taken; the page cache reads ahead by itself.
+///
+/// Safety: the dispatcher's.
+@export("lx_fadvise64")
+unsafe fn fadvise64(a: *mut syscall_args) -> i64 {
+    let rc = onFile(arg32(a, 0), 0, -ESPIPE);
+    return if (rc == 0 && (arg(a, 3) > 5 || truncate<i64>(arg(a, 2)) < 0)) -EINVAL as i64 else rc as i64;
+}
+
+/// Safety: the dispatcher's.
+@export("lx_readahead")
+unsafe fn readahead(a: *mut syscall_args) -> i64 => onFile(arg32(a, 0), HANDLE_RIGHT_READ, -EINVAL) as i64;
+
+/// sync_file_range: any flag is a whole fsync, which does what each asks and more.
+///
+/// Safety: the dispatcher's.
+@export("lx_sync_file_range")
+unsafe fn syncFileRange(a: *mut syscall_args) -> i64 {
+    if (truncate<i64>(arg(a, 1)) < 0 || truncate<i64>(arg(a, 2)) < 0 || (arg(a, 3) & ~7) != 0) {
+        return -EINVAL as i64;
+    }
+    let rc = onFile(arg32(a, 0), 0, -ESPIPE);
+    return if (rc != 0 || arg(a, 3) == 0) rc as i64 else lx_fsync(a);
+}
+
+/// syncfs: every filesystem, the descriptor's among them.
+///
+/// Safety: the dispatcher's.
+@export("lx_syncfs")
+unsafe fn syncfs(a: *mut syscall_args) -> i64 {
+    let rc = onFile(arg32(a, 0), 0, 0);
+    return if (rc != 0) rc as i64 else vfs_sync() as i64;
+}

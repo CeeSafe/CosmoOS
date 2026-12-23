@@ -12,8 +12,8 @@
 
 @header(
     "arch/mmu.h", "arch/user.h", "kernel/errno.h", "kernel/page.h", "kernel/process.h", "kernel/random.h",
-    "kernel/signal.h", "kernel/syscall.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vmm.h", "linux_abi.h",
-    "linux_internal.h",
+    "kernel/signal.h", "kernel/syscall.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vmm.h", "kernel/wait.h",
+    "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
     struct syscall_args {
@@ -43,7 +43,9 @@ extern "C" {
         pid: u32;
         cred: credentials;
         space: *mut vm_space;
+        signalfd_wqh: waitqueue;
     }
+    struct waitqueue;
     struct sigaction_k;
     struct signal_info;
     enum signal_source: u32;
@@ -243,6 +245,7 @@ extern "C" {
     const LX_MINSIGSTKSZ: u64 = 2048;
     const SIGKILL: i32 = 9;
     const SIGSTOP: i32 = 19;
+    const EAGAIN: i32 = 11;
     const EPERM: i32 = 1;
     const ESRCH: i32 = 3;
     const EINTR: i32 = 4;
@@ -262,6 +265,8 @@ extern "C" {
     fn signal_set_blocked_saved(saved: u64);
     fn signal_pending_set() -> u64;
     fn signal_wait() -> i32;
+    fn signal_consume_mask(mask: u64, out: *mut signal_info, fromShared: *mut bool) -> bool;
+    fn lx_ns_from_timespec(user: u64, ns: *mut u64) -> i32;
     fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
     fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
     fn process_may_signal(sender: *process, target: *process, sig: i32) -> bool;
@@ -441,6 +446,69 @@ unsafe fn rtSigsuspend(a: *mut syscall_args) -> i64 {
     signal_set_blocked(mask);
     signal_set_blocked_saved(old);
     return noRestart(signal_wait() as i64);
+}
+
+// wait_floor.c's.
+extern "C" {
+    fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn wait_floor_until_killable_timeout(
+        wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void, ns: u64,
+    ) -> i32;
+}
+
+/// Whether one of the signals waited for (`arg`, a u64) is pending.
+/// Safety: in a process's thread; `arg` is the caller's mask.
+@callback
+unsafe fn waitedFor(arg: *mut void) -> bool => (signal_pending_set() & (arg as *u64).read()) != 0;
+
+/// rt_sigtimedwait: the lowest pending signal of a set, taken without its handler, and its details; waited for until
+/// the time is up (-EAGAIN), or another signal's handler is to run (-EINTR).
+///
+/// Safety: the dispatcher's.
+@export("lx_rt_sigtimedwait")
+unsafe fn rtSigtimedwait(a: *mut syscall_args) -> i64 {
+    if (arg(a, 3) != 8) {
+        return -EINVAL as i64;
+    }
+    var mask: u64 = 0;
+    if (copy_from_user(borrow mut mask as *mut u64 as *mut void, arg(a, 0), 8) != 0) {
+        return -EFAULT as i64;
+    }
+    var ns: u64 = 0;
+    if (arg(a, 2) != 0) {
+        let rc = lx_ns_from_timespec(arg(a, 2), borrow mut ns as *mut u64);
+        if (rc != 0) {
+            return rc as i64;
+        }
+    }
+    let queue = borrow mut Ptr.toBorrowMut(process_current()).signalfd_wqh as *mut waitqueue;
+    var waited: i32 = 0;
+    while (true) {
+        var info = Info { sig: 0, source: 0, faultAddr: 0, code: 0, senderPid: 0, senderUid: 0, status: 0 };
+        var shared = false;
+        if (signal_consume_mask(
+            mask,
+            borrow mut info as *mut Info as *mut signal_info,
+            borrow mut shared as *mut bool,
+        )) {
+            if (arg(a, 1) != 0) {
+                var si = fillSiginfo(borrow info);
+                if (copy_to_user(arg(a, 1), borrow si as *SigInfo as *void, 128) != 0) {
+                    return -EFAULT as i64;
+                }
+            }
+            return info.sig as i64;
+        }
+        if (waited != 0 || (arg(a, 2) != 0 && ns == 0)) {
+            return (if (waited == -EINTR) -EINTR else -EAGAIN) as i64;
+        }
+        if (arg(a, 2) != 0) {
+            waited = wait_floor_until_killable_timeout(queue, waitedFor, borrow mut mask as *mut u64 as *mut void, ns);
+        } else {
+            waited = wait_floor_until_killable(queue, waitedFor, borrow mut mask as *mut u64 as *mut void);
+        }
+    }
+    return 0; // not reached
 }
 
 /// Safety: the dispatcher's.

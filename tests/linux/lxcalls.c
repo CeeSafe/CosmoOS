@@ -1,0 +1,404 @@
+/*
+ * lxcalls.c - The calls everyday programs make past reading and writing
+ * (docs/compat/linux/testing.md): web servers and file tools copy with
+ * sendfile and copy_file_range, databases set a file's size with
+ * fallocate, shells and init systems wait with waitid. Freestanding, and
+ * passes on Linux too.
+ *   copy    sendfile, copy_file_range, preadv, pwritev and their second forms
+ *   size    fallocate, truncate, the advisory calls, syncfs
+ *   names   faccessat, faccessat2, renameat2, close_range
+ *   wait    wait4 for a process group, waitid, rt_sigtimedwait
+ *   sched   sched_*, getcpu, membarrier's query, prctl's names
+ *   memory  madvise(MADV_DONTNEED), mlock and its family
+ *   caps    capget, capset
+ */
+
+#include "lxabi.h"
+
+#if defined(__x86_64__)
+#define N(x86, generic) x86
+#else
+#define N(x86, generic) generic
+#endif
+#define NR_sendfile N(40, 71)
+#define NR_copy_file_range N(326, 285)
+#define NR_preadv N(295, 69)
+#define NR_pwritev N(296, 70)
+#define NR_preadv2 N(327, 286)
+#define NR_pwritev2 N(328, 287)
+#define NR_fallocate N(285, 47)
+#define NR_truncate N(76, 45)
+#define NR_fadvise64 N(221, 223)
+#define NR_readahead N(187, 213)
+#define NR_sync_file_range N(277, 84)
+#define NR_syncfs N(306, 267)
+#define NR_faccessat N(269, 48)
+#define NR_faccessat2 439
+#define NR_renameat2 N(316, 276)
+#define NR_close_range 436
+#define NR_waitid N(247, 95)
+#define NR_rt_sigtimedwait N(128, 137)
+#define NR_sched_setparam N(142, 118)
+#define NR_sched_getparam N(143, 121)
+#define NR_sched_setscheduler N(144, 119)
+#define NR_sched_getscheduler N(145, 120)
+#define NR_sched_max N(146, 125)
+#define NR_sched_min N(147, 126)
+#define NR_sched_rr N(148, 127)
+#define NR_getcpu N(309, 168)
+#define NR_membarrier N(324, 283)
+#define NR_mlock N(149, 228)
+#define NR_munlock N(150, 229)
+#define NR_mlockall N(151, 230)
+#define NR_munlockall N(152, 231)
+#define NR_mlock2 N(325, 284)
+#define NR_capget N(125, 90)
+#define NR_capset N(126, 91)
+#define NR_personality N(135, 92)
+#define NR_madvise N(28, 233)
+#define NR_prctl N(157, 167)
+#define NR_getxattr N(191, 8)
+#define NR_setpgid N(109, 154)
+#define NR_kill N(62, 129)
+#define NR_getpid N(39, 172)
+#define NR_getuid N(102, 174)
+#define NR_socketpair N(53, 199)
+
+enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_BADF = 9, E_CHILD = 10, E_AGAIN = 11, E_NOMEM = 12, E_ACCES = 13,
+       E_FAULT = 14, E_EXIST = 17, E_ISDIR = 21, E_INVAL = 22, E_SPIPE = 29, E_OPNOTSUPP = 95 };
+
+static const char one[] = "/tmp/lxcalls.1", two[] = "/tmp/lxcalls.2";
+static int g_failed;
+
+static void check(int ok, const char *what)
+{
+    if (ok)
+        return;
+    g_failed = 1;
+    lx_puts("lxcalls: FAIL ");
+    lx_puts(what);
+    lx_puts("\n");
+}
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define CHECK(c) check((c), #c " (line " STR(__LINE__) ")")
+
+static int open_new(const char *path)
+{
+    return (int)sc4(LX_openat, -100, path, LX_O_RDWR | LX_O_CREAT | LX_O_TRUNC, 0644);
+}
+
+static long size_of(int f)
+{
+    long at = sc3(LX_lseek, f, 0, 1), end = sc3(LX_lseek, f, 0, 2);
+    sc3(LX_lseek, f, at, 0);
+    return end;
+}
+
+static int all(const char *p, long n, char c)
+{
+    for (long i = 0; i < n; i++)
+        if (p[i] != c)
+            return 0;
+    return 1;
+}
+
+static char big[200000], back[200000];
+
+static void copies(void)
+{
+    int a = open_new(one), b = open_new(two), p[2] = { -1, -1 }, s[2] = { -1, -1 };
+    long off = 100;
+    CHECK(a >= 0 && b >= 0);
+    for (unsigned long i = 0; i < sizeof(big); i++)
+        big[i] = (char)('a' + i % 23);
+    CHECK(sc3(LX_write, a, big, sizeof(big)) == sizeof(big));
+
+    /* A file to a file, at an offset of the program's: the position stays. */
+    CHECK(sc4(NR_sendfile, b, a, &off, 1000) == 1000 && off == 1100);
+    CHECK(sc3(LX_lseek, a, 0, 1) == sizeof(big) && size_of(b) == 1000);
+    CHECK(sc4(LX_pread64, b, back, 1000, 0) == 1000 && back[0] == big[100] && back[999] == big[1099]);
+    /* Without one the position is used and moves; at the end there is nothing. */
+    CHECK(sc4(NR_sendfile, b, a, 0, 10) == 0);
+    CHECK(sc3(LX_lseek, a, 5, 0) == 5 && sc4(NR_sendfile, b, a, 0, sizeof(big)) == (long)sizeof(big) - 5);
+    CHECK(sc3(LX_lseek, a, 0, 1) == sizeof(big) && size_of(b) == 1000 + (long)sizeof(big) - 5);
+    /* To a pipe and to a socket. */
+    CHECK(sc2(LX_pipe2, p, 0) == 0 && sc4(NR_socketpair, 1, 1, 0, s) == 0);
+    off = 0;
+    CHECK(sc4(NR_sendfile, p[1], a, &off, 300) == 300 && sc3(LX_read, p[0], back, 500) == 300 && back[299] == big[299]);
+    CHECK(sc4(NR_sendfile, s[0], a, &off, 300) == 300 && sc3(LX_read, s[1], back, 500) == 300 && back[0] == big[300]);
+    CHECK(off == 600);
+    CHECK(sc4(NR_sendfile, b, p[0], 0, 10) == -E_INVAL && sc4(NR_sendfile, b, 99, 0, 10) == -E_BADF);
+    CHECK(sc4(NR_sendfile, 99, a, 0, 10) == -E_BADF && sc4(NR_sendfile, b, a, 8, 10) == -E_FAULT);
+    off = -1;
+    CHECK(sc4(NR_sendfile, b, a, &off, 10) == -E_INVAL);
+
+    {
+        long in = 10, out = 5;
+        CHECK(sc2(LX_ftruncate, b, 0) == 0 && sc3(LX_lseek, b, 0, 0) == 0);
+        CHECK(sc6(NR_copy_file_range, a, &in, b, &out, 100, 0) == 100 && in == 110 && out == 105);
+        CHECK(sc4(LX_pread64, b, back, 200, 0) == 105 && all(back, 5, 0) && back[5] == big[10] && back[104] == big[109]);
+        in = 0, out = 50;
+        CHECK(sc6(NR_copy_file_range, a, &in, a, &out, 100, 0) == -E_INVAL);   /* it would read what it writes */
+        out = 100000;
+        CHECK(sc6(NR_copy_file_range, a, &in, a, &out, 100, 0) == 100);
+        in = sizeof(big);
+        CHECK(sc6(NR_copy_file_range, a, &in, b, &out, 100, 0) == 0);          /* the end */
+        CHECK(sc6(NR_copy_file_range, a, 0, b, 0, 100, 1) == -E_INVAL && sc6(NR_copy_file_range, p[0], 0, b, 0, 1, 0) == -E_INVAL);
+        /* Both positions move. */
+        CHECK(sc3(LX_lseek, a, 0, 0) == 0 && sc3(LX_lseek, b, 0, 0) == 0);
+        CHECK(sc6(NR_copy_file_range, a, 0, b, 0, 7, 0) == 7 && sc3(LX_lseek, a, 0, 1) == 7 && sc3(LX_lseek, b, 0, 1) == 7);
+    }
+    {
+        struct { const void *base; unsigned long len; } v[3] = { { "abc", 3 }, { "", 0 }, { "defg", 4 } },
+                                                         r[2] = { { back, 2 }, { back + 10, 9 } };
+        CHECK(sc2(LX_ftruncate, b, 0) == 0 && sc3(LX_lseek, b, 0, 0) == 0);
+        CHECK(sc5(NR_pwritev, b, v, 3, 4, 0) == 7 && size_of(b) == 11 && sc3(LX_lseek, b, 0, 1) == 0);
+        CHECK(sc5(NR_preadv, b, r, 2, 3, 0) == 8 && back[0] == 0 && back[1] == 'a' && back[10] == 'b' && back[15] == 'g');
+        CHECK(sc5(NR_preadv, b, r, 2, -1, 0) == -E_INVAL && sc5(NR_preadv, b, r, -1, 0, 0) == -E_INVAL);
+        /* -1 in the second forms is the position. */
+        CHECK(sc6(NR_pwritev2, b, v, 1, -1, 0, 0) == 3 && sc3(LX_lseek, b, 0, 1) == 3);
+        CHECK(sc6(NR_pwritev2, b, v, 1, 0, 0, 2) == 3 && sc6(NR_preadv2, b, r, 1, 0, 0, 0) == 2 && back[0] == 'a');
+        CHECK(sc6(NR_preadv2, b, r, 1, 0, 0, 0x8000) == -E_OPNOTSUPP);
+    }
+    for (int i = 0; i < 2; i++) {
+        sc1(LX_close, p[i]);
+        sc1(LX_close, s[i]);
+    }
+    sc1(LX_close, a);
+    sc1(LX_close, b);
+}
+
+static void sizes(void)
+{
+    int a = open_new(one), p[2] = { -1, -1 };
+    CHECK(sc3(LX_write, a, big, 10000) == 10000 && sc2(LX_pipe2, p, 0) == 0);
+    CHECK(sc4(NR_fallocate, a, 0, 5000, 100) == 0 && size_of(a) == 10000);      /* never shorter */
+    CHECK(sc4(NR_fallocate, a, 1, 0, 50000) == 0 && size_of(a) == 10000);       /* KEEP_SIZE */
+    CHECK(sc4(NR_fallocate, a, 0, 0, 50000) == 0 && size_of(a) == 50000);
+    CHECK(sc4(LX_pread64, a, back, 50000, 0) == 50000 && back[9999] == big[9999] && all(back + 10000, 40000, 0));
+    CHECK(sc4(NR_fallocate, a, 3, 4096, 4096) == 0 && size_of(a) == 50000);     /* PUNCH_HOLE */
+    CHECK(sc4(LX_pread64, a, back, 10000, 0) == 10000 && back[4095] == big[4095] && all(back + 4096, 4096, 0) &&
+          back[8192] == big[8192]);
+    CHECK(sc4(NR_fallocate, a, 0, -1, 10) == -E_INVAL && sc4(NR_fallocate, a, 0, 0, 0) == -E_INVAL);
+    CHECK(sc4(NR_fallocate, a, 2, 0, 10) == -E_OPNOTSUPP && sc4(NR_fallocate, p[1], 0, 0, 10) == -E_SPIPE);
+    CHECK(sc4(NR_fallocate, 99, 0, 0, 10) == -E_BADF);
+    CHECK(sc2(NR_truncate, one, 123) == 0 && size_of(a) == 123 && sc2(NR_truncate, one, 456) == 0 && size_of(a) == 456);
+    CHECK(sc2(NR_truncate, one, -1) == -E_INVAL && sc2(NR_truncate, "/tmp/lxcalls.none", 1) == -E_NOENT);
+    CHECK(sc2(NR_truncate, "/tmp", 1) == -E_ISDIR);
+    for (long i = 0; i <= 5; i++)
+        CHECK(sc4(NR_fadvise64, a, 0, 0, i) == 0);
+    CHECK(sc4(NR_fadvise64, a, 0, 0, 77) == -E_INVAL && sc4(NR_fadvise64, p[0], 0, 0, 0) == -E_SPIPE);
+    CHECK(sc4(NR_fadvise64, 99, 0, 0, 0) == -E_BADF);
+    CHECK(sc3(NR_readahead, a, 0, 4096) == 0 && sc3(NR_readahead, 99, 0, 4096) == -E_BADF);
+    CHECK(sc4(NR_sync_file_range, a, 0, 0, 7) == 0 && sc4(NR_sync_file_range, a, 0, 0, 8) == -E_INVAL);
+    CHECK(sc4(NR_sync_file_range, p[0], 0, 0, 0) == -E_SPIPE);
+    CHECK(sc1(NR_syncfs, a) == 0 && sc1(NR_syncfs, 99) == -E_BADF);
+    sc1(LX_close, a);
+    sc1(LX_close, p[0]);
+    sc1(LX_close, p[1]);
+}
+
+static void names(void)
+{
+    int a = open_new(one), b;
+    CHECK(sc3(NR_faccessat, -100, one, 0) == 0 && sc3(NR_faccessat, -100, one, 6) == 0);
+    CHECK(sc3(NR_faccessat, -100, one, 1) == -E_ACCES);       /* no x bit, for root too */
+    CHECK(sc3(NR_faccessat, -100, "/tmp", 7) == 0 && sc3(NR_faccessat, -100, "/tmp/lxcalls.none", 0) == -E_NOENT);
+    CHECK(sc3(NR_faccessat, -100, one, 8) == -E_INVAL);
+    CHECK(sc4(NR_faccessat2, -100, one, 4, 0x200) == 0 && sc4(NR_faccessat2, -100, one, 1, 0x200) == -E_ACCES);
+    CHECK(sc4(NR_faccessat2, -100, one, 4, 0x1) == -E_INVAL);
+
+    sc3(LX_unlinkat, -100, two, 0);
+    CHECK(sc5(NR_renameat2, -100, one, -100, two, 1) == 0 && sc3(NR_faccessat, -100, one, 0) == -E_NOENT);
+    b = open_new(one);
+    CHECK(sc5(NR_renameat2, -100, one, -100, two, 1) == -E_EXIST && sc3(NR_faccessat, -100, one, 0) == 0);
+    CHECK(sc5(NR_renameat2, -100, one, -100, two, 0) == 0 && sc3(NR_faccessat, -100, one, 0) == -E_NOENT);
+    CHECK(sc5(NR_renameat2, -100, two, -100, one, 8) == -E_INVAL);
+
+    /* Marked, then closed; the slots between need hold nothing. */
+    CHECK(sc3(LX_fcntl, a, LX_F_DUPFD, 40) == 40 && sc3(LX_fcntl, a, LX_F_DUPFD, 45) == 45);
+    CHECK(sc3(NR_close_range, 40, 45, 4) == 0 && sc3(LX_fcntl, 40, LX_F_GETFD, 0) == 1 && sc3(LX_fcntl, a, LX_F_GETFD, 0) == 0);
+    CHECK(sc3(NR_close_range, 41, 0xFFFFFFFF, 0) == 0 && sc3(LX_fcntl, 45, LX_F_GETFD, 0) == -E_BADF);
+    CHECK(sc3(LX_fcntl, 40, LX_F_GETFD, 0) == 1 && sc3(NR_close_range, 40, 39, 0) == -E_INVAL);
+    CHECK(sc3(NR_close_range, 40, 40, 0) == 0 && sc3(LX_fcntl, 40, LX_F_GETFD, 0) == -E_BADF);
+    CHECK(sc4(NR_getxattr, two, "user.x", back, 10) < 0);
+    sc1(LX_close, a);
+    sc1(LX_close, b);
+}
+
+static long child(void)
+{
+#if defined(__x86_64__)
+    return sc5(LX_clone, 17, 0, 0, 0, 0);
+#else
+    return sc5(LX_clone, 17, 0, 0, 0, 0);
+#endif
+}
+
+static void nap(long ms)
+{
+    struct lx_timespec t = { ms / 1000, ms % 1000 * 1000000 };
+    sc2(LX_nanosleep, &t, 0);
+}
+
+static void waits(void)
+{
+    int si[32], st = 0;
+    long own, grouped;
+    /* One of the caller's group, one of its own: each found by its group alone. */
+    own = child();
+    if (own == 0)
+        sc1(LX_exit_group, 5);
+    grouped = child();
+    if (grouped == 0) {
+        sc2(NR_setpgid, 0, 0);
+        nap(100);
+        sc1(LX_exit_group, 6);
+    }
+    sc2(NR_setpgid, grouped, grouped);
+    CHECK(sc4(LX_wait4, -grouped, &st, 0, 0) == grouped && st == 6 << 8);
+    CHECK(sc4(LX_wait4, -grouped, &st, 0, 0) == -E_CHILD);
+    CHECK(sc4(LX_wait4, 0, &st, 0, 0) == own && st == 5 << 8);
+    CHECK(sc4(LX_wait4, 0, &st, 0, 0) == -E_CHILD);
+
+    own = child();
+    if (own == 0) {
+        for (;;)
+            nap(1000);
+    }
+    si[0] = si[4] = 77;
+    CHECK(sc5(NR_waitid, 1, own, si, 4 | 1, 0) == 0 && si[0] == 0 && si[4] == 0);       /* WEXITED | WNOHANG: not yet */
+    sc2(NR_kill, own, 19);
+    CHECK(sc5(NR_waitid, 1, own, si, 2 | 0x1000000, 0) == 0 && si[0] == 17 && si[2] == 5 && si[4] == own && si[6] == 19);
+    CHECK(sc5(NR_waitid, 1, own, si, 2, 0) == 0 && si[2] == 5);                          /* WNOWAIT left the stop */
+    CHECK(sc5(NR_waitid, 1, own, si, 2 | 1, 0) == 0 && si[4] == 0);                      /* and this took it */
+    sc2(NR_kill, own, 18);
+    CHECK(sc5(NR_waitid, 1, own, si, 8, 0) == 0 && si[2] == 6 && si[6] == 18);
+    sc2(NR_kill, own, 9);
+    CHECK(sc5(NR_waitid, 0, 0, si, 4 | 0x1000000, 0) == 0 && si[2] == 2 && si[6] == 9 && si[4] == own);
+    CHECK(sc5(NR_waitid, 1, own, si, 2 | 1, 0) == -E_CHILD);                             /* it will not stop now */
+    CHECK(sc5(NR_waitid, 1, own, si, 4, 0) == 0 && si[2] == 2 && si[4] == own);
+    CHECK(sc5(NR_waitid, 1, own, si, 4, 0) == -E_CHILD);
+    CHECK(sc5(NR_waitid, 0, 0, si, 0, 0) == -E_INVAL && sc5(NR_waitid, 9, 0, si, 4, 0) == -E_INVAL);
+
+    {
+        uint64_t set = 1ull << (10 - 1), none = 0, old = 0;   /* SIGUSR1 */
+        struct lx_timespec zero = { 0, 0 }, some = { 0, 30000000 }, most = { 5, 0 };
+        CHECK(sc4(LX_rt_sigprocmask, 0, &set, &old, 8) == 0);
+        CHECK(sc4(NR_rt_sigtimedwait, &set, si, &zero, 8) == -E_AGAIN);
+        CHECK(sc4(NR_rt_sigtimedwait, &set, si, &some, 8) == -E_AGAIN);
+        sc2(NR_kill, sc1(NR_getpid, 0), 10);
+        CHECK(sc4(NR_rt_sigtimedwait, &set, si, &zero, 8) == 10 && si[0] == 10 && si[2] == 0 && si[4] == sc1(NR_getpid, 0));
+        CHECK(sc4(NR_rt_sigtimedwait, &set, 0, &zero, 8) == -E_AGAIN);
+        own = child();
+        if (own == 0) {
+            nap(50);
+            sc2(NR_kill, sc1(LX_getppid, 0), 10);
+            sc1(LX_exit_group, 0);
+        }
+        CHECK(sc4(NR_rt_sigtimedwait, &set, 0, &most, 8) == 10);   /* one that comes while it waits */
+        CHECK(sc4(LX_wait4, own, 0, 0, 0) == own);
+        CHECK(sc4(NR_rt_sigtimedwait, &set, 0, 0, 7) == -E_INVAL && sc4(NR_rt_sigtimedwait, 8, 0, 0, 8) == -E_FAULT);
+        CHECK(sc4(LX_rt_sigprocmask, 2, &old, 0, 8) == 0);
+        (void)none;
+    }
+}
+
+static void sched(void)
+{
+    int prio = 9, rt = 5;
+    unsigned cpu = 999, node = 999;
+    struct lx_timespec t = { 9, 9 };
+    char name[16];
+    prio = 9;
+    CHECK(sc1(NR_sched_getscheduler, 0) == 0 && sc2(NR_sched_getparam, 0, &prio) == 0 && prio == 0);
+    CHECK(sc2(NR_sched_setparam, 0, &prio) == 0 && sc2(NR_sched_setparam, 0, &rt) == -E_INVAL);
+    CHECK(sc3(NR_sched_setscheduler, 0, 0, &prio) == 0 && sc3(NR_sched_setscheduler, 0, 99, &prio) == -E_INVAL);
+    CHECK(sc1(NR_sched_getscheduler, 999999) == -E_SRCH && sc1(NR_sched_getscheduler, -1) == -E_INVAL);
+    CHECK(sc1(NR_sched_max, 1) == 99 && sc1(NR_sched_min, 1) == 1 && sc1(NR_sched_max, 0) == 0);
+    CHECK(sc1(NR_sched_max, 77) == -E_INVAL);
+    CHECK(sc2(NR_sched_rr, 0, &t) == 0 && t.tv_sec == 0 && t.tv_nsec >= 0);
+    CHECK(sc3(NR_getcpu, &cpu, &node, 0) == 0 && cpu < 256 && node == 0 && sc3(NR_getcpu, 0, 0, 0) == 0);
+    CHECK(sc3(NR_membarrier, 0, 0, 0) >= 0 && sc3(NR_membarrier, 0x40000000, 0, 0) == -E_INVAL);
+    CHECK(sc1(NR_personality, 0xFFFFFFFF) == 0);
+    CHECK(sc5(NR_prctl, 15, "a-name-longer-than-fifteen", 0, 0, 0) == 0);
+    CHECK(sc5(NR_prctl, 16, name, 0, 0, 0) == 0 && name[0] == 'a' && name[14] == 't' && name[15] == 0);
+    CHECK(sc5(NR_prctl, 38, 1, 0, 0, 0) == 0 && sc5(NR_prctl, 39, 0, 0, 0, 0) == 1 && sc5(NR_prctl, 38, 0, 0, 0, 0) == -E_INVAL);
+}
+
+static void memory(void)
+{
+    char *p = (char *)sc6(LX_mmap, 0, 0x10000, 3, 0x22, -1, 0);
+    for (int i = 0; i < 0x10000; i++)
+        p[i] = 'x';
+    CHECK(sc3(NR_madvise, p + 0x2000, 0x3000, 4) == 0);
+    CHECK(all(p, 0x2000, 'x') && all(p + 0x2000, 0x3000, 0) && all(p + 0x5000, 0xB000, 'x'));
+    p[0x3000] = 'y';
+    CHECK(p[0x3000] == 'y' && p[0x3001] == 0);
+    CHECK(sc3(NR_madvise, p + 1, 0x1000, 4) == -E_INVAL && sc3(NR_madvise, p, 0x1000, 77) == -E_INVAL);
+    CHECK(sc3(NR_madvise, p, 0, 4) == 0 && sc3(NR_madvise, p, 0x1000, 3) == 0);
+    CHECK(sc2(NR_mlock, p, 0x1000) == 0 && sc2(NR_munlock, p, 0x1000) == 0 && sc3(NR_mlock2, p, 0x1000, 1) == 0);
+    CHECK(sc2(NR_munlock, p, 0x1000) == 0);
+    CHECK(sc3(NR_mlock2, p, 0x1000, 2) == -E_INVAL);
+    CHECK(sc2(LX_munmap, p + 0x8000, 0x1000) == 0);
+    CHECK(sc3(NR_madvise, p, 0x10000, 4) == -E_NOMEM && p[0] == 0 && p[0xF000] == 0);     /* past the hole too */
+    CHECK(sc2(NR_mlock, p + 0x8000, 0x1000) == -E_NOMEM);
+    CHECK(sc1(NR_mlockall, 0) == -E_INVAL && sc1(NR_munlockall, 0) == 0);
+    sc2(LX_munmap, p, 0x10000);
+}
+
+static void caps(void)
+{
+    unsigned h[2] = { 0x20080522, 0 }, d[6] = { 9, 9, 9, 9, 9, 9 }, bad[2] = { 7, 0 };
+    CHECK(sc2(NR_capget, h, d) == 0 && (d[0] & ~d[1]) == 0 && d[2] == 0);
+    CHECK((d[1] & 1) == (sc1(NR_getuid, 0) == 0));
+    CHECK(sc2(NR_capget, bad, 0) == 0 && bad[0] == 0x20080522);
+    bad[0] = 7;
+    CHECK(sc2(NR_capget, bad, d) == -E_INVAL);
+    h[1] = 999999;
+    CHECK(sc2(NR_capget, h, d) == -E_SRCH);
+    h[1] = 0;
+    long c = child();
+    if (c == 0) {
+        /* What is given up does not come back. */
+        unsigned none[6] = { 0 }, was[6];
+        int ok = sc2(NR_capget, h, was) == 0 && sc2(NR_capset, h, was) == 0 && sc2(NR_capset, h, none) == 0 &&
+                 sc2(NR_capget, h, none) == 0 && none[0] == 0 && none[1] == 0 && none[3] == 0;
+        if (was[1] != 0)
+            ok = ok && sc2(NR_capset, h, was) == -E_PERM;
+        sc1(LX_exit_group, ok ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(sc4(LX_wait4, c, &st, 0, 0) == c && st == 0);
+}
+
+static void part(const char *name, void (*fn)(void))
+{
+    int before = g_failed;
+    g_failed = 0;
+    fn();
+    if (!g_failed) {
+        lx_puts("lxcalls: ");
+        lx_puts(name);
+        lx_puts(" ok\n");
+    }
+    g_failed |= before;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    part("copy", copies);
+    part("size", sizes);
+    part("names", names);
+    part("wait", waits);
+    part("sched", sched);
+    part("memory", memory);
+    part("caps", caps);
+    sc3(LX_unlinkat, -100, one, 0);
+    sc3(LX_unlinkat, -100, two, 0);
+    lx_puts(g_failed ? "lxcalls: FAIL\n" : "lxcalls: ok\n");
+    return g_failed;
+}

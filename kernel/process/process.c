@@ -1803,13 +1803,10 @@ int process_wait_exit(struct process *p)
 /* Parent lock held. */
 /*
  * What `waitpid` reports about one child. A stop or a continue is
- * reported *without* reaping -- the child is still alive -- and each is
- * edge-triggered, so the flag is cleared as it is reported and a parent
- * polling with NOHANG does not see the same stop for ever.
- *
- * A stop is only reported once every thread has parked: reporting it
- * earlier would let a shell take the terminal back while a thread of
- * the job was still running.
+ * reported *without* reaping, and cleared as it is, so a parent polling
+ * with NOHANG does not see the same stop for ever; a stop only once
+ * every thread has parked, or a shell would take the terminal back
+ * while a thread of the job was still running.
  */
 enum wait_event_kind { WAIT_NONE, WAIT_EXITED, WAIT_STOPPED, WAIT_CONTINUED };
 
@@ -1834,7 +1831,8 @@ static struct process *find_reapable_locked(struct process *parent, int pid, uns
     *matched = false;
     *kind = WAIT_NONE;
     list_for_each_entry(c, &parent->children, sibling) {
-        if (pid > 0 && (int)c->pid != pid)
+        if ((pid > 0 ? (int)c->pid != pid : pid < -1 && c->pgid != (pid_t)-pid) ||
+            ((flags & PROCESS_WAIT_NOEXIT) && __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == PROCESS_EXITED))
             continue;
         *matched = true;
         enum wait_event_kind k = child_event_locked(c, flags);
@@ -1864,15 +1862,16 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
         enum wait_event_kind kind;
         arch_irq_state_t s = spin_lock_irqsave(&cur->lock);
         struct process *c = find_reapable_locked(cur, pid, flags, &matched, &kind);
-        if (c && kind != WAIT_EXITED) {
-            /* Alive: report the edge and leave the child where it is. */
+        if (c && (kind != WAIT_EXITED || (flags & PROCESS_WAIT_KEEP))) {
+            /* Alive, or to be kept: report it and leave the child where it is. */
             if (kind == WAIT_STOPPED) {
-                c->stop_reportable = false;
+                c->stop_reportable = (flags & PROCESS_WAIT_KEEP) != 0;
                 *status_out = COSMO_STATUS_STOPPED(c->stop_sig);
-            } else {
-                c->cont_reportable = false;
+            } else if (kind == WAIT_CONTINUED) {
+                c->cont_reportable = (flags & PROCESS_WAIT_KEEP) != 0;
                 *status_out = COSMO_STATUS_CONTINUED;
-            }
+            } else
+                *status_out = c->exit_status;
             *pid_out = c->pid;
             spin_unlock_irqrestore(&cur->lock, s);
             return 0;

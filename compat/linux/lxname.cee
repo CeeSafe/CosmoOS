@@ -26,10 +26,9 @@ extern "C" {
         vn: *mut vnode;
         dir_path: *mut CChar;
     }
-    struct cosmo_stat;
 
     @cvalue(
-        "VFS_PATH_MAX == 1024 && sizeof(((struct process *)0)->cwd_path_locked) == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t) && sizeof(struct cosmo_stat) <= 256",
+        "VFS_PATH_MAX == 1024 && sizeof(((struct process *)0)->cwd_path_locked) == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t)",
     )
     const SIZES: bool = true;
     const VFS_PATH_MAX: usize = 1024;
@@ -92,7 +91,9 @@ extern "C" {
     fn vfs_sync() -> i32;
     fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
     fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
-    fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_permission(vn: *vnode, mask: u32) -> i32;
     fn vfs_link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar, follow: bool) -> i32;
     fn vfs_rename(start: *mut vnode, oldpath: *CChar, newpath: *CChar) -> i32;
     fn vfs_rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32;
@@ -109,8 +110,9 @@ extern "C" {
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
 }
 
-// lxlock.cee's.
+// vfs_dir.cee's, and lxlock.cee's.
 extern "C" {
+    fn vfs_rename_new(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32;
     fn lx_is_lock_cmd(cmd: u32) -> bool;
     fn lx_fcntl_lock(h: i32, obj: *mut kobject, rights: u32, cmd: u32, user: u64) -> i64;
 }
@@ -157,9 +159,11 @@ unsafe fn unlinkat(a: *mut syscall_args) -> i64 {
     return rc as i64;
 }
 
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_EACCESS: u32 = 0x200;
+
 /// Safety: the dispatcher's.
-@export("lx_faccessat")
-unsafe fn faccessat(a: *mut syscall_args) -> i64 {
+unsafe fn accessAt(a: *mut syscall_args, flags: u32) -> i64 {
     var path = [0u8; 1024];
     let p = borrow mut path as *mut [u8; 1024] as *mut u8 as *mut CChar;
     var rc = lx_get_path(arg(a, 1), p);
@@ -171,10 +175,42 @@ unsafe fn faccessat(a: *mut syscall_args) -> i64 {
     if (rc != 0) {
         return rc as i64;
     }
-    var st = [0u64; 32]; // room for a struct cosmo_stat (checked above); only whether the name resolves
-    rc = vfs_stat(start, p as *CChar, borrow mut st as *mut [u64; 32] as *mut cosmo_stat);
+    let mode = truncate<u32>(arg(a, 2));
+    if ((mode & (7 ^ NOT)) != 0) {
+        vnode_put(start);
+        return -EINVAL as i64;
+    }
+    var vn = 0 as *mut vnode;
+    if ((flags & AT_SYMLINK_NOFOLLOW) != 0) {
+        rc = vfs_lookup_nofollow(start, p as *CChar, borrow mut vn as *mut *mut vnode);
+    } else {
+        rc = vfs_lookup(start, p as *CChar, borrow mut vn as *mut *mut vnode);
+    }
     vnode_put(start);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    // R_OK, W_OK and X_OK are the VFS's bits; F_OK (0) asks only whether the name resolves.
+    if (mode != 0) {
+        rc = vfs_permission(vn as *vnode, mode);
+    }
+    vnode_put(vn);
     return rc as i64;
+}
+
+/// faccessat: may the caller read, write or search it. The check is made with the effective ids: the real ones, which
+/// Linux uses without AT_EACCESS, differ only in a program that changed one and not the other, setuid bits being
+/// ignored here.
+///
+/// Safety: the dispatcher's.
+@export("lx_faccessat")
+unsafe fn faccessat(a: *mut syscall_args) -> i64 => accessAt(a, 0);
+
+/// Safety: the dispatcher's.
+@export("lx_faccessat2")
+unsafe fn faccessat2(a: *mut syscall_args) -> i64 {
+    let flags = truncate<u32>(arg(a, 3));
+    return if ((flags & ((AT_SYMLINK_NOFOLLOW | AT_EACCESS) ^ NOT)) != 0) -EINVAL as i64 else accessAt(a, flags);
 }
 
 /// Two paths from user memory in one heap block of 2 * VFS_PATH_MAX (two would not fit the kernel stack's frame
@@ -262,7 +298,22 @@ unsafe fn link(a: *mut syscall_args) -> i64 => linkatCommon(CWD, arg(a, 0), CWD,
 
 /// Safety: the dispatcher's.
 @export("lx_renameat")
-unsafe fn renameat(a: *mut syscall_args) -> i64 {
+unsafe fn renameat(a: *mut syscall_args) -> i64 => moveAt(a, false);
+
+/// renameat2: RENAME_NOREPLACE; an exchange or a whiteout is no filesystem's here (-EINVAL, as Linux's answer for one
+/// that lacks them).
+///
+/// Safety: the dispatcher's.
+@export("lx_renameat2")
+unsafe fn renameat2(a: *mut syscall_args) -> i64 {
+    let flags = truncate<u32>(arg(a, 4));
+    return if (flags > RENAME_NOREPLACE) -EINVAL as i64 else moveAt(a, flags != 0);
+}
+
+const RENAME_NOREPLACE: u32 = 1;
+
+/// Safety: the dispatcher's.
+unsafe fn moveAt(a: *mut syscall_args, onlyNew: bool) -> i64 {
     let p = twoPaths(arg(a, 1), arg(a, 3));
     if (p.rc != 0) {
         return p.rc as i64;
@@ -284,7 +335,8 @@ unsafe fn renameat(a: *mut syscall_args) -> i64 {
             borrow mut nstart as *mut *mut vnode,
         );
         if (rc == 0) {
-            rc = vfs_rename2(ostart, p.old as *CChar, nstart, p.new as *CChar);
+            rc = if (onlyNew) vfs_rename_new(ostart, p.old as *CChar, nstart, p.new as *CChar)
+                else vfs_rename2(ostart, p.old as *CChar, nstart, p.new as *CChar);
         }
         vnode_put(ostart);
         if (!nstart.isNull()) {
