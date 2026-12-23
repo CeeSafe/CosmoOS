@@ -1330,3 +1330,217 @@ unsafe fn efCase(s: borrow mut Ef, kind: u32, layout: u32, reason: *mut *CChar) 
     }
     return true;
 }
+
+// ---- cosmofs-map-tree ----
+
+/// More runs than a list holds: one page at the start of every record's place. The list holds MT_LIST runs here and
+/// not the format's 4096, the one seam of this test: a change to a list costs as much as the list has runs (CFS-36),
+/// and the 4096 changes that fill one took 13 s of a debug boot (4400 pages with no seam: 15 s, x86-64 under QEMU,
+/// 2026-12-23). The leaves and the index blocks are the format's own, 253 to a block.
+const MT_PAGES: u32 = 1500;
+const MT_LIST: u32 = 256;
+const MT_DEVICE: u64 = 8192;
+const PAGE: usize = 4096;
+const PAGE_I64: i64 = 4096;
+
+/// Page `k` of the file as written the `ver`th time: noise from both.
+/// Safety: `dst` PAGE writable bytes.
+unsafe fn mtPage(dst: *mut u8, k: u32, ver: u32) {
+    rbNoise(dst, PAGE, k.wrappingMul(7).wrappingAdd(ver.wrappingMul(1000003)));
+}
+
+/// Where page `k` lies: no two pages are beside each other, so each is a run of its own.
+fn mtAt(k: u32) -> u64 => k as u64 * RLEN as u64;
+
+/// The pages written a second time.
+fn mtVer(k: u32) -> u32 => if (k % 13 == 5) 1 else 0;
+
+/// Every page written as its `ver`th writing, committed every 256 pages and at the end.
+/// Safety: `f` open for writing; `page` PAGE writable bytes.
+unsafe fn mtWrite(f: *mut file, page: *mut u8, ver: u32) -> bool {
+    for (k in 0u32..MT_PAGES) {
+        mtPage(page, k, ver);
+        if (file_pwrite(f, page as *void, PAGE, mtAt(k)) != PAGE_I64) {
+            return false;
+        }
+        if (k % 256 == 255 && file_sync(f) != 0) {
+            return false;
+        }
+    }
+    return file_sync(f) == 0;
+}
+
+/// Whether page `k` reads back as its `ver`th writing, `len` bytes of it.
+/// Safety: `f` open; `page` and `back` PAGE writable bytes.
+unsafe fn mtReads(f: *mut file, page: *mut u8, back: *mut u8, k: u32, ver: u32, len: usize) -> bool {
+    mtPage(page, k, ver);
+    return file_pread(f, back as *mut void, PAGE, mtAt(k)) == truncate<i64>(len) &&
+        memcmp(back as *void, page as *void, len) == 0;
+}
+
+/// CFS-40: a file is not stopped at the runs a list holds. One page at the start of every record's place is a run of
+/// its own, and the file has 1500 where a list holds 256: before format version 16 the write that would have passed
+/// the list was refused -EFBIG (a VM's disk, a sparse image, any file written in many places). The map is made a tree
+/// there, and the file is written over, read back after a remount, checked, scrubbed, cut in its middle, grown again
+/// and emptied, after which the check finds no block that nothing reaches.
+///
+/// The one seam is the runs a list holds (MT_LIST; cosmofs_test_set_max_extents, which was there before the tree).
+/// Safety: `reason` writable.
+@cfg("CONFIG_DEBUG")
+@export("selftest_cosmofs_map_tree")
+unsafe fn selftestMapTree(reason: *mut *CChar) -> bool {
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, MT_DEVICE, reason)) {
+        return false;
+    }
+    var h = held();
+    if (!mapTree(mut h, bd, reason)) {
+        release(h.f, [h.rec, h.back, h.r], bd);
+        return false;
+    }
+    kfree(h.rec as *mut void);
+    kfree(h.back as *mut void);
+    var buffer = [0u8; 200];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: cosmofs-map-tree: a file of ");
+    line.decimal(h.runs as u64);
+    line.text(" runs, past the 256 a list holds here: written over, read back after a remount, cut, grown and emptied");
+    KernelLog.send(LogLevel.Info, line);
+    return cfst_engine_unmount(bd, reason);
+}
+
+/// Safety: `bd` the engine mount's device; `reason` writable.
+unsafe fn mapTree(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) -> bool {
+    let page = kmalloc(PAGE, 0) as *mut u8;
+    let back = kmalloc(PAGE, 0) as *mut u8;
+    h.rec = page;
+    h.back = back;
+    if (page.isNull() || back.isNull()) {
+        return failed(reason, "check failed: page != NULL && back != NULL (cosmofs-map-tree)\0");
+    }
+    let path = p("/mnt/eng/big\0");
+    cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
+    cosmofs_test_set_max_extents(cfst_mount_of(eng()), MT_LIST);
+    if (!open(h, path, O_RDWR | O_CREAT | O_TRUNC)) {
+        return failed(reason, "check failed: vfs_open(NULL, ENG \"/big\", COSMO_O_RDWR | COSMO_O_CREAT, ...) == 0\0");
+    }
+    if (!mtWrite(h.f, page, 0)) {
+        return failed(
+            reason,
+            "check failed: each of 1500 pages, a run of its own, is written and committed (a list holds 256 here)\0",
+        );
+    }
+    var runs: u32 = 0;
+    if (!(cosmofs_test_runs(Ptr.toBorrow(h.f as *file).vn, borrow mut runs as *mut u32) == 0 && runs >= MT_PAGES)) {
+        return failed(reason, "check failed: cosmofs_test_runs(vn, &runs) == 0 && runs >= MT_PAGES\0");
+    }
+    h.runs = runs;
+    // Written over: each is a change to one run somewhere in the map.
+    for (k in 0u32..MT_PAGES) {
+        if (mtVer(k) != 0) {
+            mtPage(page, k, 1);
+            if (file_pwrite(h.f, page as *void, PAGE, mtAt(k)) != PAGE_I64) {
+                return failed(reason, "check failed: file_pwrite(f, page, 4096, at(k)) == 4096, over a page\0");
+            }
+        }
+    }
+    if (file_sync(h.f) != 0) {
+        return failed(reason, "check failed: file_sync(f) == 0 after the pages written over\0");
+    }
+    close(h);
+
+    // What the disk holds: the size, every page, and nothing between two pages.
+    if (!remount(bd)) {
+        return failed(reason, "check failed: /mnt/eng unmounted and mounted again (cosmofs-map-tree)\0");
+    }
+    if (!open(h, path, O_RDONLY)) {
+        return failed(reason, "check failed: vfs_open(NULL, ENG \"/big\", COSMO_O_RDONLY, 0, &f) == 0\0");
+    }
+    if (Ptr.toBorrow(Ptr.toBorrow(h.f as *file).vn as *vnode).size != mtAt(MT_PAGES - 1) + PAGE as u64) {
+        return failed(reason, "check failed: size == at(MT_PAGES - 1) + 4096 after the remount\0");
+    }
+    for (k in 0u32..MT_PAGES) {
+        if (!mtReads(h.f, page, back, k, mtVer(k), PAGE)) {
+            return failed(reason, "check failed: page k reads back as it was last written, after the remount\0");
+        }
+        if (k % 97 == 0) {
+            if (file_pread(h.f, back as *mut void, PAGE, mtAt(k) + PAGE as u64) != PAGE_I64) {
+                return failed(reason, "check failed: file_pread(f, back, 4096, at(k) + 4096) == 4096, a hole\0");
+            }
+            for (i in 0usize..PAGE) {
+                if (back.add(i).read() != 0) {
+                    return failed(reason, "check failed: a hole between two pages reads zeros\0");
+                }
+            }
+        }
+    }
+    close(h);
+    let r = kmalloc(REPORT_SIZE, 0) as *mut u8;
+    h.r = r;
+    let rep = r as *mut cosmofs_check_report;
+    if (!(!r.isNull() && cosmofs_check(cfst_mount_of(eng()), rep, 0) == 0 &&
+        Ptr.toBorrow(rep as *cosmofs_check_report).clean)) {
+        return failed(reason, "check failed: cosmofs_check(mount_of(ENG), &r, 0) == 0 && r.clean, the file a tree\0");
+    }
+    var scs = [0u64; 16];
+    let sc = borrow mut scs as *mut [u64; 16];
+    if (!(cosmofs_scrub(cfst_mount_of(eng()), sc as *mut cosmofs_scrub_stats, 0) == 0 &&
+        field64(sc, SC_UNRECOVERABLE) == 0)) {
+        return failed(reason, "check failed: cosmofs_scrub(mount_of(ENG), &sc, 0) == 0 && sc.unrecoverable == 0\0");
+    }
+
+    // Cut in the middle of a page in the middle of the map: the runs below stay, the page keeps its first half.
+    let cut = MT_PAGES / 2;
+    if (!(vfs_truncate(0 as *mut vnode, path, mtAt(cut) + (PAGE / 2) as u64) == 0 && vfs_sync() == 0)) {
+        return failed(
+            reason,
+            "check failed: vfs_truncate(NULL, ENG \"/big\", at(cut) + 2048) == 0 && vfs_sync() == 0\0",
+        );
+    }
+    if (!open(h, path, O_RDWR)) {
+        return failed(reason, "check failed: vfs_open(NULL, ENG \"/big\", COSMO_O_RDWR, 0, &f) == 0\0");
+    }
+    if (!(cosmofs_test_runs(Ptr.toBorrow(h.f as *file).vn, borrow mut runs as *mut u32) == 0 && runs == cut + 1)) {
+        return failed(reason, "check failed: cosmofs_test_runs(vn, &runs) == 0 && runs == cut + 1 after the cut\0");
+    }
+    if (!(mtReads(h.f, page, back, cut, mtVer(cut), PAGE / 2) && mtReads(
+        h.f,
+        page,
+        back,
+        cut - 1,
+        mtVer(cut - 1),
+        PAGE,
+    ))) {
+        return failed(reason, "check failed: the page cut keeps its first half, and the page below it is whole\0");
+    }
+    // And it grows again past the cut.
+    for (k in (cut + 1)..(cut + 200)) {
+        mtPage(page, k, 2);
+        if (file_pwrite(h.f, page as *void, PAGE, mtAt(k)) != PAGE_I64) {
+            return failed(reason, "check failed: file_pwrite(f, page, 4096, at(k)) == 4096, past the cut\0");
+        }
+    }
+    if (!(file_sync(h.f) == 0 &&
+        cosmofs_test_runs(Ptr.toBorrow(h.f as *file).vn, borrow mut runs as *mut u32) == 0 && runs == cut + 200)) {
+        return failed(reason, "check failed: file_sync(f) == 0 && runs == cut + 200 after it grew again\0");
+    }
+    if (!(mtReads(h.f, page, back, cut + 100, 2, PAGE) && mtReads(h.f, page, back, 7, mtVer(7), PAGE))) {
+        return failed(reason, "check failed: a page past the cut and one below it read back\0");
+    }
+
+    // Emptied: no run is left.
+    if (!(vfs_truncate(0 as *mut vnode, path, 0) == 0 && erSettle() &&
+        cosmofs_test_runs(Ptr.toBorrow(h.f as *file).vn, borrow mut runs as *mut u32) == 0 && runs == 0)) {
+        return failed(reason, "check failed: vfs_truncate(NULL, ENG \"/big\", 0) == 0 && runs == 0\0");
+    }
+    close(h);
+    if (!(cosmofs_check(cfst_mount_of(eng()), rep, 0) == 0 && Ptr.toBorrow(rep as *cosmofs_check_report).clean)) {
+        return failed(reason, "check failed: cosmofs_check(mount_of(ENG), &r, 0) == 0 && r.clean, the file emptied\0");
+    }
+    kfree(r as *mut void);
+    h.r = 0 as *mut u8;
+    if (vfs_unlink(0 as *mut vnode, path) != 0) {
+        return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/big\") == 0\0");
+    }
+    return true;
+}
