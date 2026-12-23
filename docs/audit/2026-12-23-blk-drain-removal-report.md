@@ -64,4 +64,13 @@ the unregister empties it, and it completes with `-ENODEV`.
 
 ## Validation
 
-@@VALIDATION@@
+On an x86-64 Linux host, QEMU's TCG, 2026-12-23:
+
+- Both architectures build. `make host-test`: passed.
+- `make test QEMU_SMP=4`, `make test-chaos` and `make test-harness-retry`: passed on
+  both, 541 self-tests on x86-64 and 531 on AArch64. The first x86-64
+  `test-chaos` failed `net-tcp-nagle-peer` (a median of 21.4 ms, limit 20 ms)
+  with two builds running beside it; it passed alone.
+- The probe above, four boots.
+- `make check-docs`, and `scripts/cee-share.py --gate` against `f3364261` and
+  `origin/main`: passed.
