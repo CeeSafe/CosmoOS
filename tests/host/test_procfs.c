@@ -22,12 +22,15 @@
 #include <kernel/pmm.h>
 #include <kernel/printf.h>
 #include <kernel/process.h>
+#include <kernel/random.h>
 #include <kernel/sched.h>
 #include <kernel/string.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
 #include <kernel/tty.h>
+#include <kernel/utsns.h>
 #include <kernel/vfs.h>
+#include <kernel/vmm.h>
 
 #include <arch/cpu.h>
 
@@ -44,8 +47,10 @@ unsigned procfs_texts_live(void);
  * handles up to HANDLE_TABLE_MAX changed it (2026-12-14): a process's fd
  * directory is walked to 1024, not 64 (a handle_get per slot, noted), its
  * listing ends at offset 1026, not 66, and the walk's later picks follow
- * from those offsets. */
-#define PROCFS_DIGEST 0xc6a3a05e2ed18d67ull
+ * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
+ * procmore.cee's files came: maps, statm, comm and mounts of a process, and
+ * /proc/sys. */
+#define PROCFS_DIGEST 0xd5bbdf92e24c6b59ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -209,12 +214,19 @@ struct fake_obj {
 
 static const struct kobject_type g_pipe_type = { .name = "pipe" }, g_anon_type = { .name = NULL };
 
+#define NREGION 90u   /* past the 64 a first look has room for */
+
 struct fake_proc {
     struct process p;
     struct thread t[NTHREAD];
     bool visible, exists;
     struct fake_obj *fds[HANDLE_TABLE_MAX];
     struct exec_record *rec;
+    struct vm_space space;
+    struct vm_region regions[NREGION];
+    struct vm_file_map fmap;
+    struct vnode mapped;
+    struct mount mnt;
 };
 
 static struct fake_proc *g_procs[NPROC];
@@ -543,7 +555,51 @@ int procnet_render(enum procnet_file f, char **out)
     return (int)len;
 }
 
+void random_get_bytes(void *buf, size_t len)
+{
+    note(53, len);
+    for (size_t i = 0; i < len; i++)
+        ((uint8_t *)buf)[i] = (uint8_t)(1 + i * 37 + len);
+}
+
+unsigned random_entropy_bits(void) { return 100 + pick(400); }
+
+struct uts_ns *utsns_current(void) { return NULL; }
+
+size_t utsns_gethostname(struct uts_ns *ns, char *out, size_t n)
+{
+    static const char *const hosts[] = { "", "cosmo", "a-host-name-of-sixty-three-bytes-which-is-all-that-the-kernel-keeps" };
+    EXPECT(ns == NULL);
+    ksnprintf(out, n, "%s", hosts[pick(3)]);
+    return strlen(out);
+}
+
 /* ---- a random world ---- */
+
+/* An address space of `n` regions, named and mapped as exec, brk, mmap and
+ * a file mapping leave them. */
+static void make_space(struct fake_proc *f, unsigned n)
+{
+    static const char *const makers[] = { "elf-text", "elf-segment", "brk", "mmap", "stack", "sigtramp", "shm" };
+    list_init(&f->space.regions);
+    f->mnt.id = pick(1000);
+    f->mapped.mnt = &f->mnt;
+    f->mapped.ino = next() >> pick(64);
+    uint64_t at = 0x400000;
+    f->fmap = (struct vm_file_map){ .vn = &f->mapped, .base = at, .off = (uint64_t)pick(50) << 12, .shared = pick(2) };
+    for (unsigned i = 0; i < n; i++) {
+        struct vm_region *r = &f->regions[i];
+        at += (uint64_t)pick(4) << (12 + pick(20));
+        r->base = at;
+        r->size = (size_t)(1 + pick(9)) << 12;
+        at += r->size;
+        r->prot = (vm_prot_t)pick(8);
+        r->name = makers[pick(7)];
+        r->fmap = pick(3) == 0 ? &f->fmap : NULL;
+        list_push_back(&f->space.regions, &r->link);
+    }
+    f->p.space = &f->space;
+}
 
 static void make_world(void)
 {
@@ -625,6 +681,8 @@ static void make_world(void)
             f->rec = r;
         }
         p->exec_rec = f->rec;
+        if (pick(5) != 0)
+            make_space(f, pick(4) == 0 ? NREGION - pick(30) : pick(12));
         for (unsigned h = 0; h < HANDLE_TABLE_SIZE; h++) {
             if (pick(4) != 0 && h > 3)
                 continue;
@@ -680,7 +738,7 @@ static void free_world(void)
 
 struct listing {
     unsigned n, stop_at;
-    char names[MAX_NAMES][16];
+    char names[MAX_NAMES][24];
 };
 
 static int on_dirent(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type)
@@ -799,7 +857,7 @@ static void explore(struct vnode *vn, unsigned depth)
     list_dir(vn, l);
     static const char *const extra[] = { "..", "", "0", "01", "1x", "1234567890", "999999999", "statu", "status",
                                          "limits", "stat", "cmdline", "fd", "environ", "cwd", "exe", "root", "self",
-                                         "net", "dev", "route", "meminfo", "mounts", "007", "63", "64", "100", "x",
+                                         "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "sys", "kernel", "007", "63", "64", "100", "x",
                                          ".x" };
     for (unsigned i = 0; i < l->n; i++)
         if (pick(4) != 0)

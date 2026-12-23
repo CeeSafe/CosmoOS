@@ -4516,3 +4516,13 @@ See the [history index](README.md).
   - `lxcalls` (rc.linux), which passes on Linux too.
   - Backlog LX-35, LX-36 and LX-37 opened.
   - Report: `docs/audit/2026-12-23-linux-calls-report.md`.
+- **Device files, `/proc/self/maps` and `/proc/sys`** (2026-12-23,
+  `linux-devices`):
+  - `/dev/random`, `/dev/urandom`, `/dev/full`, `/dev/shm`, `/dev/fd` and the
+    standard descriptors' names (`kernel-services/vfs/devnodes.cee`);
+    `vfs_reopen`.
+  - `/proc/<pid>/maps`, `statm`, `comm` and `mounts`, and `/proc/sys`
+    (`kernel-services/filesystem/procfs/procmore.cee`), which revises P2.
+  - `lxdev` (rc.linux), which passes on Linux too.
+  - Backlog USR-7 closed; LX-38 opened.
+  - Report: `docs/audit/2026-12-23-linux-devices-report.md`.

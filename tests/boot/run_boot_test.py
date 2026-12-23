@@ -550,6 +550,13 @@ LINUXTEST_MARKERS = [
     r"^lxcalls: caps ok$",
     r"^lxcalls: socket ok$",
     r"^lxcalls: ok$",
+    # lxdev: the files programs open in /dev and /proc.
+    r"^lxdev: devices ok$",
+    r"^lxdev: shm ok$",
+    r"^lxdev: names ok$",
+    r"^lxdev: maps ok$",
+    r"^lxdev: settings ok$",
+    r"^lxdev: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

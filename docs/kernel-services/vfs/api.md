@@ -345,6 +345,11 @@ the two parents, however they were reached.
 The same, and `-EEXIST` when the new name is taken, whatever has it (Linux's
 `RENAME_NOREPLACE`). The check and the rename are under one directory lock.
 
+**`int vfs_reopen(struct vnode *vn, unsigned flags, struct file **out)`**
+A new open file of a vnode whose reference it takes, after the checks an
+open by path makes on the file it reaches: its kind, its mount, its
+permissions, and `O_TRUNC`. `vfs_open_vnode` makes none.
+
 **`int vfs_grow(struct vnode *vn, uint64_t size)`**
 Makes a regular file at least `size` bytes long and never shorter, the new
 bytes a hole; `-ETXTBSY` and `-ENOTSUP` as `vfs_ftruncate`.

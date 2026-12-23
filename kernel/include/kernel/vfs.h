@@ -624,9 +624,9 @@ struct chrdev_ops {
     int64_t (*ioctl)(struct vnode *vn, struct file *f, unsigned req, uint64_t arg);
 };
 int ramfs_mkchr(const char *path, uint32_t mode, const struct chrdev_ops *ops, void *priv, struct vnode **out);
-/* /dev/null and /dev/zero (kernel-services/vfs/memdev.c), once the ramfs
- * root exists. */
+/* /dev/null and /dev/zero (memdev.cee), and the rest (devnodes.cee). */
 void memdev_init(void);
+void devnodes_init(void);
 /* /dev/rtc0 where boot found a real-time clock (kernel/timer/rtcdev.c). */
 void rtcdev_init(void);
 

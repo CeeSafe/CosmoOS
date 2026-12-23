@@ -171,6 +171,12 @@ for a group, `waitid` for an exit, a stop and a continue, kept and collected,
 `rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, `mlock`) and `caps`,
 each an `ok` line, then `lxcalls: ok`. It too passes on Linux, as root.
 
+`lxdev` (`tests/linux/lxdev.c`), after that: `devices` (`/dev/random`,
+`/dev/urandom`, `/dev/full`), `shm` (a file in `/dev/shm` that two processes
+map), `names` (a file, an unlinked one, a memory file and a pipe opened
+again by `/dev/fd/N`, and `/dev/stdout`), `maps` (`/proc/self/maps` and the
+files beside it) and `settings` (`/proc/sys`), then `lxdev: ok`; on Linux too.
+
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
 the same inode and `st_nlink` 2; again is `-EEXIST`, a directory `-EPERM`, an

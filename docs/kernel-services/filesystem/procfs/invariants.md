@@ -27,9 +27,11 @@ becomes the dumping ground section 56 forbids.
 
 Check: the filesystem synthesises exactly the names in the API's table,
 and the self-test requires an unknown name under `/proc` (`kallsyms`) and
-under `/proc/<pid>` (`maps`) to be `ENOENT`, so a file appears only
+under `/proc/<pid>` (`smaps`) to be `ENOENT`, so a file appears only
 when someone adds it deliberately. (They were `cpuinfo` and `environ`
-until shell completeness S3 added both.)
+until shell completeness S3 added both, and `maps` until the
+linux-devices unit did.) `/proc/sys` holds only what a Linux program reads
+there, and none of it can be written (P4).
 
 **P3. A file's length and its text come from the same rendering.** Each
 open renders once and every read of that handle returns that text. The
@@ -63,7 +65,7 @@ look like a measurement. `<pid>/stat`, `<pid>/status` (Linux's
 `<pid>/environ` hold the same promise for a process. The `/proc/net` files are a second fixed list
 (the network stack's `procnet_names`, shell completeness S1) under the
 same rule, rendered by the stack from its listings (the network
-invariants' N32).
+invariants' N32), and `/proc/sys`'s names (`procmore.cee`) a third.
 
 Check: the user-mode self-test reads each and requires Linux's shape --
 `MemTotal:` first, `cpu  ` then `cpu0 ` and `btime` in `stat`, three

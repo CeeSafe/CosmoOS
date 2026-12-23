@@ -1070,6 +1070,15 @@ unsafe fn openWalk(
         return rc;
     }
 
+    return openChecked(vn, flags, created, out);
+}
+
+/// The file for `vn`, whose reference it takes, if what it is, its mount and its permissions allow what `flags` ask;
+/// `created` says that this open made it, and its mode then does not count.
+/// Safety: `vn` is a vnode the caller holds a reference on, which it gives up; `out` writable; no vnode lock held.
+unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut file) -> i32 {
+    let acc = flags & COSMO_O_ACCMODE;
+    var rc: i32 = 0;
     if ((flags & COSMO_O_DIRECTORY) != 0 && Ptr.toBorrow(vn as *vnode).kind != VNODE_DIR) {
         vnode_put(vn);
         return -ENOTDIR;
@@ -1183,3 +1192,9 @@ unsafe fn openNamed(
 /// Safety: `vn` is a vnode the caller holds a reference on, which it gives up; `out` writable.
 @export("vfs_open_vnode")
 unsafe fn openVnode(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 => openVnodeAs(vn, flags, out);
+
+/// The same file opened again, as a walk that ended at it would: what /dev/fd and /proc/self/fd give for a file that
+/// has no name a walk could take (one unlinked, or a memory file).
+/// Safety: as vfs_open_vnode; no vnode lock held.
+@export("vfs_reopen")
+unsafe fn reopen(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 => openChecked(vn, flags, false, out);

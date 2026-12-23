@@ -261,7 +261,7 @@ void kernel_main(const struct cosmoboot_info *info)
      * ramfs root exists and after tty_init (docs/kernel/tty/design.md,
      * "The terminal as a file"). */
     tty_dev_init();
-    memdev_init();   /* /dev/null and /dev/zero */
+    memdev_init(); devnodes_init();   /* /dev/null and /dev/zero; /dev/random, /dev/full, /dev/shm, /dev/fd */
     rtcdev_init();   /* /dev/rtc0, where there is an RTC */
 
     /* The network stack: mbufs, the worker thread, loopback. NIC drivers

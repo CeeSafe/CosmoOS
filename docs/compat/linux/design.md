@@ -348,6 +348,17 @@ do no more (the last, a whole `fsync`).
   and group, `AT_EACCESS` against the effective ones. They answered 0 for any
   name that resolved.
 
+### A descriptor by its name (`lxio.cee`)
+
+A shell hands a program `<(command)` as `/dev/fd/63`, and scripts write to
+`/dev/stderr`. The link in `/proc/self/fd` names a terminal or a directory
+by a path, and the walk takes it. What has no path is opened by `openOwn`,
+as Linux opens it: a regular file or a memory file again, from its start and
+with its permissions checked, its name gone or not (`vfs_reopen`); a pipe by
+the end the descriptor has, which must allow what is asked (`-EACCES`); a
+socket is `-ENXIO`. The name must be there: in a root without `/dev` it is
+not. Another process's `/proc/<pid>/fd` is walked as text only.
+
 ### Interface ioctls (`netioctl.cee`; shell completeness S1)
 
 BusyBox's `ifconfig` asks about interfaces through netdevice(7)'s
