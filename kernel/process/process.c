@@ -1831,7 +1831,7 @@ static struct process *find_reapable_locked(struct process *parent, int pid, uns
     *matched = false;
     *kind = WAIT_NONE;
     list_for_each_entry(c, &parent->children, sibling) {
-        if ((pid > 0 ? (int)c->pid != pid : pid < -1 && c->pgid != (pid_t)-pid) ||
+        if (((flags & PROCESS_WAIT_GROUP) ? c->pgid != (pid_t)pid : pid > 0 && (int)c->pid != pid) ||
             ((flags & PROCESS_WAIT_NOEXIT) && __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == PROCESS_EXITED))
             continue;
         *matched = true;
@@ -1854,7 +1854,7 @@ static bool child_reapable(struct process *parent, int pid, unsigned flags)
     return c != NULL || !matched;
 }
 
-int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out, struct cputime_pair *usage)
+int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out, struct cputime_pair *usage)
 {
     struct process *cur = process_current();
     for (;;) {
@@ -1872,7 +1872,7 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
                 *status_out = COSMO_STATUS_CONTINUED;
             } else
                 *status_out = c->exit_status;
-            *pid_out = c->pid;
+            who[0] = c->pid, who[1] = c->cred.ruid;
             spin_unlock_irqrestore(&cur->lock, s);
             return 0;
         }
@@ -1881,7 +1881,7 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
             list_remove(&c->sibling);
             list_init(&c->sibling);
             spin_unlock_irqrestore(&cur->lock, s);
-            *pid_out = c->pid;
+            who[0] = c->pid, who[1] = c->cred.ruid;
             *status_out = c->exit_status;
             process_cputime_reap(cur, c, usage);   /* its CPU time becomes its parent's children's */
             process_put(c);   /* the table's reference: the zombie goes */
@@ -1891,7 +1891,7 @@ int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out,
         if (!matched)
             return -ECHILD;
         if (flags & PROCESS_WAIT_NOHANG) {
-            *pid_out = 0;
+            who[0] = 0;
             return 0;
         }
         int rc = wait_event_killable(&cur->child_wq, child_reapable(cur, pid, flags));

@@ -338,12 +338,26 @@ do no more (the last, a whole `fsync`).
   where `-ENOSYS` made them complain.
 - **`waitid`** is `process_wait_child` with what the caller did not ask for
   left out (`PROCESS_WAIT_NOEXIT`) and, for `WNOWAIT`, nothing collected
-  (`PROCESS_WAIT_KEEP`).
+  (`PROCESS_WAIT_KEEP`). The core gives back the child's real uid with its
+  pid, for `si_uid`.
 - **`rt_sigtimedwait`** takes a pending signal of its set as a signalfd does,
-  and otherwise waits for one until its time is out.
-- **`madvise(MADV_DONTNEED)`** on private anonymous memory gives the pages
-  back, and they read as zeros after it: allocators (jemalloc, Go's) count on
-  that instead of clearing memory themselves. Other advice changes nothing.
+  and otherwise waits for one until its time is out: one end for the whole
+  call, however often another thread takes the signal first.
+- **`preadv`, `pwritev` and their second forms** hold one file through the
+  whole vector and its sync, so a descriptor closed and used again meanwhile
+  splits no call in two. `sendfile` and `copy_file_range` without an offset
+  read the file's position at the start and set it at the end; two at once on
+  one open file may copy the same bytes, as on Linux, which takes no lock
+  there either (and a lock held while a slow socket takes the bytes would stop
+  every other reader of the file).
+- **`prctl(PR_SET_NAME)`** names the calling thread, and the process too when
+  that is its first thread: what `/proc` and `ps` show.
+- **`madvise(MADV_DONTNEED)`** on private anonymous memory takes the pages
+  out of the tables and gives them back, 32 at a time under the space's
+  lock; the next touch finds zeros. Allocators (jemalloc, Go's) count on
+  that instead of clearing memory themselves. The mappings are not touched,
+  so an `mprotect` or `munmap` by another thread meanwhile stands. Other
+  advice changes nothing.
 - **`faccessat` and `access`** check the permission bits against the real user
   and group, `AT_EACCESS` against the effective ones. They answered 0 for any
   name that resolved.

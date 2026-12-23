@@ -34,6 +34,7 @@ extern "C" {
     }
     struct process {
         pid: u32;
+        lock: spinlock_t;
         space: *mut vm_space;
         linux: *mut linux_state;
         dumpable: AtomicU8;
@@ -41,6 +42,7 @@ extern "C" {
     }
     struct thread {
         name: [u8; 32];
+        user_tid: u32;
     }
     struct elf_info {
         entry: u64;
@@ -382,7 +384,7 @@ const PR_GET_NO_NEW_PRIVS: i32 = 39;
 const PR_SET_THP_DISABLE: i32 = 41;
 const COMM: usize = 16; // Linux's TASK_COMM_LEN: fifteen bytes and a NUL
 
-/// The calling thread's name, set from or copied to `user`.
+/// The calling thread's name, set from or copied to `user`. /proc and ps show a process by its first thread's.
 /// Safety: in a process's thread.
 unsafe fn threadName(user: u64, setting: bool) -> i64 {
     let name = borrow mut Ptr.toBorrowMut(thread_current()).name;
@@ -407,6 +409,15 @@ unsafe fn threadName(user: u64, setting: bool) -> i64 {
     }
     if (setting) {
         name[COMM - 1] = 0;
+        let p = Ptr.toBorrowMut(process_current());
+        if (Ptr.toBorrow(thread_current() as *thread).user_tid == p.pid) { // the first thread's name is the process's
+            let lock = borrow mut p.lock as *mut spinlock_t;
+            let st = spin_lock_irqsave(lock);
+            for (k in 0..COMM) {
+                p.name[k] = comm[k];
+            }
+            spin_unlock_irqrestore(lock, st);
+        }
         return 0;
     }
     return if (copy_to_user(user, borrow comm as *[u8; COMM] as *void, COMM) != 0) -EFAULT as i64 else 0;

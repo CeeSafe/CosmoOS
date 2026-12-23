@@ -448,8 +448,10 @@ unsafe fn rtSigsuspend(a: *mut syscall_args) -> i64 {
     return noRestart(signal_wait() as i64);
 }
 
-// wait_floor.c's.
+// wait_floor.c's, and the clock.
+@header("kernel/timer.h")
 extern "C" {
+    fn clock_now_ns() -> u64;
     fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
     fn wait_floor_until_killable_timeout(
         wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void, ns: u64,
@@ -481,6 +483,8 @@ unsafe fn rtSigtimedwait(a: *mut syscall_args) -> i64 {
             return rc as i64;
         }
     }
+    // One end for every wait below: another thread may take the signal this one woke for.
+    let until = clock_now_ns().saturatingAdd(ns);
     let queue = borrow mut Ptr.toBorrowMut(process_current()).signalfd_wqh as *mut waitqueue;
     var waited: i32 = 0;
     while (true) {
@@ -499,11 +503,17 @@ unsafe fn rtSigtimedwait(a: *mut syscall_args) -> i64 {
             }
             return info.sig as i64;
         }
-        if (waited != 0 || (arg(a, 2) != 0 && ns == 0)) {
+        let now = clock_now_ns();
+        if (waited != 0 || (arg(a, 2) != 0 && now >= until)) {
             return (if (waited == -EINTR) -EINTR else -EAGAIN) as i64;
         }
         if (arg(a, 2) != 0) {
-            waited = wait_floor_until_killable_timeout(queue, waitedFor, borrow mut mask as *mut u64 as *mut void, ns);
+            waited = wait_floor_until_killable_timeout(
+                queue,
+                waitedFor,
+                borrow mut mask as *mut u64 as *mut void,
+                until - now,
+            );
         } else {
             waited = wait_floor_until_killable(queue, waitedFor, borrow mut mask as *mut u64 as *mut void);
         }

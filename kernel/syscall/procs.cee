@@ -123,7 +123,7 @@ extern "C" {
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
     fn process_may_signal(sender: *process, target: *process, sig: i32) -> bool;
     fn process_find_thread(p: *mut process, userTid: u32) -> *mut thread;
-    fn process_wait_child(pid: i32, flags: u32, pidOut: *mut u32, statusOut: *mut i32, usage: *mut cputime_pair) -> i32;
+    fn process_wait_child(pid: i32, flags: u32, who: *mut u32, statusOut: *mut i32, usage: *mut cputime_pair) -> i32;
     fn process_chdir(path: *CChar) -> i32;
     fn process_info(buf: *mut cosmo_procinfo, count: u32, viewer: *credentials) -> u32;
     fn process_spawn(
@@ -504,18 +504,19 @@ unsafe fn wait(a: *mut syscall_args) -> i64 {
     if ((flags & COSMO_WCONTINUED) != 0) {
         wf = wf | PROCESS_WAIT_CONTINUED;
     }
-    var got: u32 = 0;
+    var who = [0u32; 2]; // the child's pid and real uid
     var status: i32 = 0;
     let rc = process_wait_child(
         pid,
         wf,
-        borrow mut got as *mut u32,
+        borrow mut who as *mut [u32; 2] as *mut u32,
         borrow mut status as *mut i32,
         0 as *mut cputime_pair,
     );
     if (rc != 0) {
         return rc as i64;
     }
+    let got = who[0];
     if (got != 0 && arg(a, 1) != 0 && copy_to_user(arg(a, 1), borrow status as *i32 as *void, 4) != 0) {
         return -EFAULT as i64;
     }

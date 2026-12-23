@@ -466,11 +466,10 @@ unsigned process_count_uid(uint32_t ruid);
 /* One sys_log line: always for a PRIV_SYS_ADMIN caller, else within the rate limit. */
 bool process_log_permitted(void);
 
-/* Collect an exited child: pid > 0 for that child, -1 for any, below -1
- * for one of the process group -pid. Returns 0 with *pid_out (0 when
- * WNOHANG found none), -ECHILD, -EINTR. A collected child's CPU time, its
- * own children's included, is added to the caller's children's and, when
- * `usage` is non-NULL, written there (not when nothing was collected). */
+/* Collect an exited child: pid > 0 for that child, -1 for any. Returns 0
+ * with its pid (0 when WNOHANG found none) and real uid in `who`, -ECHILD
+ * or -EINTR. A collected child's CPU time, its own children's included, is
+ * added to the caller's children's and, with `usage`, written there. */
 #define PROCESS_WAIT_NOHANG (1u << 0)
 /* Report a child that stopped, or was continued, without reaping it
  * (docs/kernel/process/design.md, "Stopping"), once for each stop. */
@@ -478,7 +477,8 @@ bool process_log_permitted(void);
 #define PROCESS_WAIT_CONTINUED (1u << 2)
 #define PROCESS_WAIT_NOEXIT (1u << 3)   /* not one that exited (waitid without WEXITED) */
 #define PROCESS_WAIT_KEEP (1u << 4)     /* leave what is reported for a later wait (waitid's WNOWAIT) */
-int process_wait_child(int pid, unsigned flags, pid_t *pid_out, int *status_out, struct cputime_pair *usage);
+#define PROCESS_WAIT_GROUP (1u << 5)    /* one of the process group `pid` */
+int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out, struct cputime_pair *usage);
 
 /* Terminate `p` asynchronously with status 128 + sig. */
 void process_kill(struct process *p, int sig);
