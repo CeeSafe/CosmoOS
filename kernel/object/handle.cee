@@ -23,7 +23,7 @@ extern "C" {
     fn kfree(p: *mut void);
 
     // handle_floor.c
-    fn handle_floor_flush(obj: *mut kobject) -> i32;
+    fn handle_floor_flush(obj: *mut kobject, closer: *void) -> i32;
     fn handle_floor_last_closed(obj: *mut kobject);
     fn handle_floor_fatal(what: *CChar);
 }
@@ -57,8 +57,8 @@ struct handle_entry {
 struct handle_table {
     lock: spinlock_t;
     entries: [handle_entry; 64]; // the slots while `more` is null
-    more: *mut handle_entry; // null, or `capacity` slots on the heap, which then hold every handle
-    capacity: u32; // the slots there are: HANDLE_TABLE_SIZE inline, or more's length
+    more: *mut handle_entry;     // null, or `capacity` slots on the heap, which then hold every handle
+    capacity: u32;               // the slots there are: HANDLE_TABLE_SIZE inline, or more's length
     count: u32;
     limit: u32; // COSMO_RLIMIT_NOFILE: an install refuses at or above it
     // Set before the table is torn down. A lookup or install after this would hand out a reference to an object the
@@ -395,8 +395,9 @@ fn close(t: *mut handle_table, h: i32) -> i32 {
         }
 
         // The object's flush, before the put and outside the lock: its report is close's result, and the handle is
-        // gone either way (POSIX: close may fail with EIO; the descriptor is closed).
-        let rc = handle_floor_flush(obj);
+        // gone either way (POSIX: close may fail with EIO; the descriptor is closed). The table names the closing
+        // process, whose record locks on a file end here.
+        let rc = handle_floor_flush(obj, t as *void);
         kobject_put(obj); // outside the lock: release may block
         return rc;
     }

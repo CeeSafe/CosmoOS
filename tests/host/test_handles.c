@@ -83,8 +83,9 @@ static void counted_release(struct kobject *obj)
     g_releases++;
 }
 
-static int counted_flush(struct kobject *obj)
+static int counted_flush(struct kobject *obj, const void *closer)
 {
+    (void)closer;   /* the table: a file's record locks are what it names (vfs_file.cee) */
     struct counted *c = (struct counted *)obj;
     c->flushes++;
     return c->id % 3 == 0 ? -EIO : 0;   /* some objects report a write-back error at close */

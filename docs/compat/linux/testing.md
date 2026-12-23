@@ -156,6 +156,13 @@ against musl's `libc.so`, `PT_INTERP` `/lib/ld-musl-$ARCH.so.1`, run by
 rather than held to exit),
 `writev`, `exit_group`: the sequence a real Linux libc needs.
 
+`lxlock` (`tests/linux/lxlock.c`), freestanding, run by `/etc/rc.linux` in
+every debug boot: the file locks (`lxlock: posix ok`, `ofd ok`, `flock ok`),
+the ioctls any descriptor takes and a second `listen` (`ioctl ok`), and
+`clock_getres` (`clock ok`), then `lxlock: ok`. It needs nothing of this
+kernel's, so it also runs on Linux, where it must pass too:
+`clang -static -nostdlib -ffreestanding -o lxlock tests/linux/lxlock.c`.
+
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
 the same inode and `st_nlink` 2; again is `-EEXIST`, a directory `-EPERM`, an

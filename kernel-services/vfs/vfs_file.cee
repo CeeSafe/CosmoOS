@@ -105,7 +105,7 @@ extern "C" {
         write: extern "C" fn(*mut kobject, *void, usize) -> i64;
         ready: extern "C" fn(*mut kobject) -> u32;
         set_nonblock: extern "C" fn(*mut kobject, i32) -> i32;
-        flush: extern "C" fn(*mut kobject) -> i32;
+        flush: extern "C" fn(*mut kobject, *void) -> i32;
         poll_wq: extern "C" fn(*mut kobject, u32) -> *mut waitqueue;
         read_filled: extern "C" fn(*mut kobject, *mut void, usize, usize, extern "C" fn(*mut void, *void, usize) -> i32, *mut void) -> i64;
     }
@@ -258,7 +258,7 @@ unsafe fn release(obj: *mut kobject) {
     if (!x.dir_root.isNull()) {
         vnode_put(x.dir_root);
     }
-    locksDrop(f);
+    locksDrop(f as usize, 0);
     vnode_put(vn);
     kfree(f as *mut void);
 }
@@ -271,6 +271,10 @@ unsafe fn release(obj: *mut kobject) {
 // together, another open of the same file is another owner, and the file's last put gives its locks up -- so a
 // process that dies holds nothing. Nothing reads or writes differently for a lock: programs that take them agree to.
 //
+// The Linux personality asks for two more kinds (vfs_file_lock_as): POSIX's record locks, whose owner is a process,
+// named by its handle table, and which end at the process's first close of any handle of the file (the flush); and
+// flock's, on the whole file and apart from the ranges' -- the one never stands in the other's way.
+//
 // One list for the whole system under one spinlock, a leaf: locks are few and held long, the list is walked by a lock
 // call and by the release of a file while any lock exists. Records are allocated before the spinlock is taken and
 // freed after it is dropped. A waiter sleeps on one queue, which every call that gave bytes up wakes.
@@ -280,14 +284,17 @@ unsafe fn release(obj: *mut kobject) {
 // are the kernel heap's, and call C.
 
 /// One owner's lock on bytes `first` to `last` of a file. The file and the owner are named by the addresses of their
-/// vnode and open file, which are compared and never followed.
+/// vnode and open file (or handle table), which are compared and never followed. `pid` is the process that asked, for
+/// a test to name (0: the open file's lock, which no one process holds); `whole` marks flock's.
 struct LockRec {
     next: *mut LockRec;
     vn: usize;
     owner: usize;
     first: u64;
     last: u64;
+    pid: u32;
     exclusive: bool;
+    whole: bool;
 }
 
 /// What a call asks for: bytes of a file, for an owner.
@@ -296,7 +303,9 @@ struct LockWant {
     owner: usize;
     first: u64;
     last: u64;
+    pid: u32;
     exclusive: bool;
+    whole: bool;
 }
 
 /// A lock call's state, for the waiter's condition: what is asked, and the records it may use.
@@ -324,6 +333,8 @@ public const FILE_LOCK_SHARED: u32 = 1;
 public const FILE_LOCK_EXCLUSIVE: u32 = 2;
 public const FILE_LOCK_WAIT: u32 = 4;
 public const FILE_LOCK_TEST: u32 = 8;
+/// flock's lock, with a kind or alone to unlock (vfs_file_lock_as): on the whole file, whatever the bytes named.
+public const FILE_LOCK_WHOLE: u32 = 16;
 
 /// Whether `op` is one a lock call takes: unlock alone, or a kind of lock that may wait or test, not both.
 fn lockOpKnown(op: u32) -> bool {
@@ -355,7 +366,8 @@ fn lockLast(start: u64, length: u64) -> u64? {
 /// lock on any of the bytes, FILE_LOCK_SHARED when it is another owner's shared lock and an exclusive one is wanted.
 @context(atomic)
 fn lockInTheWay(x: borrow LockRec, want: borrow LockWant) -> u32 {
-    if (x.vn != want.vn || x.owner == want.owner || x.first > want.last || want.first > x.last) {
+    if (x.vn != want.vn || x.whole != want.whole || x.owner == want.owner || x.first > want.last ||
+        want.first > x.last) {
         return 0;
     }
     if (x.exclusive) {
@@ -370,7 +382,8 @@ fn lockInTheWay(x: borrow LockRec, want: borrow LockWant) -> u32 {
 /// overflow (a byte below `want.first` or above `want.last` exists in each case); they saturate all the same.
 @context(atomic)
 fn lockCarveOne(x: borrow mut LockRec, tail: borrow mut LockRec, want: borrow LockWant) -> Carved {
-    if (x.vn != want.vn || x.owner != want.owner || x.last < want.first || want.last < x.first) {
+    if (x.vn != want.vn || x.whole != want.whole || x.owner != want.owner || x.last < want.first ||
+        want.last < x.first) {
         return Carved.Untouched;
     }
     if (x.first < want.first && x.last > want.last) {
@@ -378,7 +391,9 @@ fn lockCarveOne(x: borrow mut LockRec, tail: borrow mut LockRec, want: borrow Lo
         tail.owner = x.owner;
         tail.first = want.last.saturatingAdd(1);
         tail.last = x.last;
+        tail.pid = x.pid;
         tail.exclusive = x.exclusive;
+        tail.whole = x.whole;
         x.last = want.first.saturatingSub(1);
         return Carved.Split;
     }
@@ -400,7 +415,9 @@ fn lockFill(x: borrow mut LockRec, want: borrow LockWant) {
     x.owner = want.owner;
     x.first = want.first;
     x.last = want.last;
+    x.pid = want.pid;
     x.exclusive = want.exclusive;
+    x.whole = want.whole;
 }
 
 static mut LOCKS_LOCK: spinlock_t = SPINLOCK_INIT("file-locks\0".ptr as *CChar);
@@ -475,10 +492,15 @@ unsafe fn lockCarve(ask: borrow mut LockAsk) {
     }
 }
 
-/// Gives the asker its lock when no other owner's stands in the way: its own locks on those bytes are replaced.
+/// Gives the asker its lock when no other owner's stands in the way: its own locks on those bytes are replaced. A
+/// flock that must wait or fail has given up what it held, as Linux's does: two holders of a shared lock that both ask
+/// for the exclusive one would wait for each other.
 /// Safety: under the list's lock; `ask` has two spare records.
 unsafe fn lockTake(ask: borrow mut LockAsk) -> bool {
     if (lockConflict(borrow ask.want) != 0) {
+        if (ask.want.whole) {
+            lockCarve(ask);
+        }
         return false;
     }
     lockCarve(ask);
@@ -522,28 +544,64 @@ unsafe fn locksQueue() {
     }
 }
 
+/// The first lock in the way of `want`, into `found`: its first byte, its length (0: to the largest offset), its kind
+/// (FILE_LOCK_SHARED or FILE_LOCK_EXCLUSIVE) and its process (0: an open file's lock).
+/// Safety: under the list's lock, whose records are live; `found` holds four words.
+unsafe fn lockFirst(want: borrow LockWant, found: *mut u64) {
+    var r = LOCKS;
+    while (!r.isNull()) {
+        let x = Ptr.toBorrow(r as *LockRec);
+        if (lockInTheWay(x, want) != 0) {
+            found.write(x.first);
+            found.add(1).write(if (x.last == LOCK_LAST) 0 else (x.last - x.first).saturatingAdd(1));
+            found.add(2).write(if (x.exclusive) FILE_LOCK_EXCLUSIVE as u64 else FILE_LOCK_SHARED as u64);
+            found.add(3).write(x.pid as u64);
+            return;
+        }
+        r = x.next;
+    }
+}
+
 /// A lock call on the open file `f` (the system call's work): `op` is FILE_LOCK_SHARED or FILE_LOCK_EXCLUSIVE, with
 /// FILE_LOCK_WAIT to sleep until the lock can be had or FILE_LOCK_TEST only to ask; or FILE_LOCK_UNLOCK. The bytes
 /// are `start` to `start + length - 1`, to the largest offset for a length of 0, and may lie past the file's end.
 /// 0; -EAGAIN when another owner's lock stands in the way and the call does not wait; for a test, 0, or the kind of
 /// lock in the way (FILE_LOCK_EXCLUSIVE if any is exclusive, else FILE_LOCK_SHARED); -EINTR when the process is
-/// killed while it waits; -EINVAL for another `op`, a file that is not a regular one or a range past the largest
-/// offset; -ENOMEM.
+/// killed or has a signal to take while it waits; -EINVAL for another `op`, a file that is not a regular one or a
+/// range past the largest offset; -ENOMEM.
 /// Safety: `f` is live and referenced for the call.
 @export("vfs_file_lock")
 unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
-    let vn = vnOf(f);
-    if (kindOf(vn) != VNODE_REG || !lockOpKnown(op)) {
+    if (kindOf(vnOf(f)) != VNODE_REG || (op & FILE_LOCK_WHOLE) != 0) {
         return -EINVAL;
     }
+    return fileLockAs(f, 0 as *void, 0, op, start, length, 0 as *mut u64);
+}
+
+/// vfs_file_lock for the Linux personality: on a file of any kind; for the owner `owner`, the caller's handle table,
+/// or null for the open file; asked by process `pid`; and, with FILE_LOCK_WHOLE, flock's lock. A test that finds a
+/// lock in the way describes one in `found`, when that is not null (lockFirst).
+/// Safety: `f` is live and referenced for the call; `owner` is null or the calling process's handle table; `found` is
+/// null or holds four words.
+@export("vfs_file_lock_as")
+unsafe fn fileLockAs(
+    f: *mut file, owner: *void, pid: u32, op: u32, start: u64, length: u64, found: *mut u64,
+) -> i32 {
+    let kindAndHow = op & (FILE_LOCK_WHOLE ^ 0xFFFFFFFF);
+    if (!lockOpKnown(kindAndHow)) {
+        return -EINVAL;
+    }
+    let whole = op != kindAndHow;
     let last = lockLast(start, length) ?? { return -EINVAL; };
     var ask = LockAsk {
         want: LockWant {
-            vn: vn as usize,
-            owner: f as usize,
-            first: start,
-            last: last,
+            vn: vnOf(f) as usize,
+            owner: if (owner.isNull()) f as usize else owner as usize,
+            first: if (whole) 0 else start,
+            last: if (whole) LOCK_LAST else last,
+            pid: pid,
             exclusive: (op & 3) == FILE_LOCK_EXCLUSIVE,
+            whole: whole,
         },
         spare: 0 as *mut LockRec,
         freed: 0 as *mut LockRec,
@@ -552,6 +610,9 @@ unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
     if ((op & FILE_LOCK_TEST) != 0) {
         let s = spin_lock_irqsave(locksLock());
         let inTheWay = lockConflict(borrow ask.want);
+        if (inTheWay != 0 && !found.isNull()) {
+            lockFirst(borrow ask.want, found);
+        }
         spin_unlock_irqrestore(locksLock(), s);
         return truncate<i32>(inTheWay);
     }
@@ -570,7 +631,7 @@ unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
     let s = spin_lock_irqsave(locksLock());
     locksQueue();
     var done = true;
-    if (op == FILE_LOCK_UNLOCK) {
+    if (kindAndHow == FILE_LOCK_UNLOCK) {
         lockCarve(borrow mut ask);
     } else {
         done = lockTake(borrow mut ask);
@@ -580,6 +641,9 @@ unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
         if ((op & FILE_LOCK_WAIT) == 0) {
             rc = -EAGAIN;
         } else {
+            if (ask.gaveUp) {
+                let _ = waitqueue_wake_all(locksWq()); // a flock given up for this wait
+            }
             // Whatever gives bytes up wakes the queue; the waiter also looks by itself now and then.
             let asked = borrow mut ask as *mut LockAsk;
             loop {
@@ -598,20 +662,20 @@ unsafe fn fileLockOp(f: *mut file, op: u32, start: u64, length: u64) -> i32 {
     return rc;
 }
 
-/// The file's locks, given up at its last put.
-/// Safety: `f` is at count zero: nothing takes a lock for it now.
-unsafe fn locksDrop(f: *mut file) {
+/// The locks of `owner` given up: on the file whose vnode is at `vn`, or on every file for 0. An open file's go at its
+/// last put, a process's on one file when it closes a handle of that file.
+/// Safety: nothing takes a lock for `owner` on the file that would have to outlive this call.
+unsafe fn locksDrop(owner: usize, vn: usize) {
     if (LOCK_COUNT.loadWith(LoadOrdering.Acquire) == 0) {
         return;
     }
-    let owner = f as usize;
     var freed = 0 as *mut LockRec;
     let s = spin_lock_irqsave(locksLock());
     var link = borrow mut LOCKS as *mut *mut LockRec;
     while (!(*Ptr.toBorrow(link as **mut LockRec)).isNull()) {
         let r = *Ptr.toBorrow(link as **mut LockRec);
         let x = Ptr.toBorrowMut(r);
-        if (x.owner == owner) {
+        if (x.owner == owner && (vn == 0 || x.vn == vn)) {
             let slot = Ptr.toBorrowMut(link);
             *slot = x.next;
             x.next = freed;
@@ -657,9 +721,16 @@ unsafe fn objRead(obj: *mut kobject, buf: *mut void, len: usize) -> i64 => read(
 @export("vfs_file_obj_write")
 unsafe fn objWrite(obj: *mut kobject, buf: *void, len: usize) -> i64 => write(obj as *mut file, buf, len);
 
-/// Safety: `obj` is a file's object.
+/// The close of a handle in the table `closer`: the file's flush, then the record locks of that table's process on the
+/// file, which POSIX ends at the process's close of any descriptor of it (vfs_file_lock_as).
+/// Safety: `obj` is a file's object; `closer` is only compared.
 @export("vfs_file_obj_flush")
-unsafe fn objFlush(obj: *mut kobject) -> i32 => flush(obj as *mut file);
+unsafe fn objFlush(obj: *mut kobject, closer: *void) -> i32 {
+    let f = obj as *mut file;
+    let rc = flush(f);
+    locksDrop(closer as usize, vnOf(f) as usize);
+    return rc;
+}
 
 /// Readiness through the vnode, when it has an opinion (a FIFO, a device that implements it); otherwise a file is
 /// always ready, never changes and cannot be made non-blocking, which is the truth of a regular file and was the file

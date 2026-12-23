@@ -21,17 +21,17 @@ _Static_assert(HANDLE_RIGHT_TRANSFER == 8u && COSMO_RIGHTS_SAME == 0u && HANDLE_
                "handle.cee's rights and flags");
 
 /* Declared for handle.cee only; not part of handle.h's interface. */
-int handle_floor_flush(struct kobject *obj);
+int handle_floor_flush(struct kobject *obj, const void *closer);
 void handle_floor_last_closed(struct kobject *obj);
 void handle_floor_fatal(const char *what);
 
 /* The object's flush: a file writes its dirty pages back and reports a
  * write-back failure once, and that report is close's result. */
-int handle_floor_flush(struct kobject *obj)
+int handle_floor_flush(struct kobject *obj, const void *closer)
 {
     const struct kobject_io_type *io = kobject_io_of(obj);
     if (io != NULL && io->flush != NULL)
-        return io->flush(obj);
+        return io->flush(obj, closer);
     return 0;
 }
 

@@ -1,4 +1,5 @@
-// lxtty.cee - The Linux personality's ioctl (docs/compat/linux/design.md), in CeeSafe (roadmap 1.3 K1): what a
+// lxtty.cee - The Linux personality's ioctl (docs/compat/linux/design.md), in CeeSafe (roadmap 1.3 K1): what any
+// descriptor takes (non-blocking mode, close-on-exec), what a
 // terminal needs, a character device's own requests, and on a socket the interface requests (netioctl.cee, shell
 // completeness S1). syscalls.c's table names it (linux_internal.h).
 //
@@ -68,6 +69,8 @@ extern "C" {
     const LX_TCIFLUSH: u64 = 0;
     const LX_TCOFLUSH: u64 = 1;
     const LX_TCIOFLUSH: u64 = 2;
+    const HANDLE_FLAG_CLOEXEC: u32 = 1;
+    const EOPNOTSUPP: i32 = 95;
     const EBADF: i32 = 9;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
@@ -77,6 +80,8 @@ extern "C" {
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
+    fn kobject_set_nonblock(obj: *mut kobject, on: i32) -> i32;
     fn kobject_put(obj: *mut kobject);
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn socket_from_kobject(obj: *mut kobject) -> *mut socket;
@@ -104,6 +109,12 @@ extern "C" {
     fn tty_set_pgrp(t: *mut tty, pgid: u32) -> i32;
     fn tty_get_sid(t: *mut tty, out: *mut u32) -> i32;
 }
+
+// The requests every descriptor takes (asm-generic/ioctls.h).
+const FIONBIO: u32 = 0x5421;
+const FIONCLEX: u32 = 0x5450;
+const FIOCLEX: u32 = 0x5451;
+const FIOASYNC: u32 = 0x5452;
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
@@ -279,6 +290,26 @@ unsafe fn ioctlTty(t: *mut tty, f: *mut file, req: u32, uarg: u64) -> i64 {
     return -ENOTTY as i64;
 }
 
+/// Whether `req` is one that any descriptor takes, answered before its object is asked.
+fn isDescriptorRequest(req: u32) -> bool =>
+    req == FIONBIO || req == FIONCLEX || req == FIOCLEX || req == FIOASYNC;
+
+/// FIONBIO: fcntl's O_NONBLOCK by another name; an object with no such mode takes it without effect, as F_SETFL does.
+/// FIOCLEX and FIONCLEX: FD_CLOEXEC. FIOASYNC: O_ASYNC, which is accepted and has no effect, as F_SETFL's is: no
+/// SIGIO is sent (backlog LX-32).
+/// Safety: in a process's thread; `obj` is descriptor `h`'s object, referenced.
+unsafe fn descriptorRequest(t: *mut handle_table, h: i32, obj: *mut kobject, req: u32, uarg: u64) -> i64 {
+    if (req == FIOCLEX || req == FIONCLEX) {
+        return handle_set_flags(t, h, if (req == FIOCLEX) HANDLE_FLAG_CLOEXEC else 0) as i64;
+    }
+    let on = getWord(uarg);
+    if (on.rc != 0 || req == FIOASYNC) {
+        return on.rc;
+    }
+    let was = kobject_set_nonblock(obj, if (on.value != 0) 1 else 0);
+    return if (was < 0 && was != -EOPNOTSUPP) was as i64 else 0;
+}
+
 /// Safety: the dispatcher's.
 @export("lx_ioctl")
 unsafe fn ioctl(a: *mut syscall_args) -> i64 {
@@ -287,6 +318,13 @@ unsafe fn ioctl(a: *mut syscall_args) -> i64 {
     let obj = handle_lookup(borrow mut p.handles as *mut handle_table, truncate<i32>(arg(a, 0)), 0);
     if (obj.isNull()) {
         return -EBADF as i64;
+    }
+    if (isDescriptorRequest(req)) {
+        let done = descriptorRequest(
+            borrow mut p.handles as *mut handle_table, truncate<i32>(arg(a, 0)), obj, req, arg(a, 2),
+        );
+        kobject_put(obj);
+        return done;
     }
     let t = tty_of_open(obj); // the console object, an open /dev/tty, a pty's master or slave
     let f = file_from_kobject(obj);

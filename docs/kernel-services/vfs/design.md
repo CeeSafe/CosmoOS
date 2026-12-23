@@ -605,7 +605,7 @@ for a lock: the programs that take them agree to.
   owner's lock is in the way and takes its lock in the same step. It is
   woken by every call that took any of its owner's locks off a byte (an
   unlock, or a lock laid over an older one) and by every file release
-  that gave locks up, and ends with `-EINTR` only when its process is killed. Deadlock is
+  that gave locks up, and ends with `-EINTR` when its process is killed or has a signal to take. Deadlock is
   not detected: two owners that each wait for the other wait until one
   is killed. Waiters are not queued in order, so a stream of shared
   locks can starve an exclusive waiter.
@@ -615,6 +615,15 @@ for a lock: the programs that take them agree to.
 - **Rights.** The system call wants a handle open for reading for a
   shared lock and one open for writing for an exclusive lock; unlocking
   and testing need neither.
+
+- **For the Linux personality** (`vfs_file_lock_as`;
+  `docs/compat/linux/design.md`, "File locks") a lock can have a process
+  for its owner, named by the address of its handle table: POSIX's rule,
+  whose locks on a file end when the process closes any handle of it
+  (`handle_close` gives the file's flush its table). And a lock with
+  `FILE_LOCK_WHOLE` is `flock`'s: on the whole file, of any kind, and never
+  in the way of the locks on ranges. A test can say which lock is in the
+  way: its bytes, its kind and the process that asked for it.
 
 The rules are safe CeeSafe over borrowed records: what stands in the way
 of a lock (`lockInTheWay`), what taking bytes off one record does to it
