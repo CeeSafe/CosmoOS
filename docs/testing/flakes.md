@@ -265,13 +265,35 @@ image): launch to `cosmoboot-uefi` took 6.06 to 6.29 s in four boots with
 the NIC and four without, so the NIC's option ROM costs no measurable
 time there and does not explain a stall past 30 s. Still unassigned.
 
-**Twelfth sighting, 2026-12-23, both attempts:** local x86-64 debug
+**Twelfth sighting, 2026-12-23, both attempts:** CI on main's merge of
+#614 (`f3364261`; run 51272341765, job 158380206055), `fsck test
+(x86_64)`, the release `test-fsck`'s `class-root-type` boot:
+`class-root-type: firmware stall, retried (no loader banner within
+30s)`, then `test-fsck: FAIL: class-root-type: the firmware did not hand
+over within 30s, twice (no loader banner)`. Both attempts' serial logs
+are kept (artifact `test-fsck-x86_64`, `boot-class-root-type-stall.log`
+and `boot-class-root-type.log`): 87 bytes each and the same bytes,
+screen-clear sequences only, no `BdsDxe:` line and no banner, as in the
+ninth sighting; the virtio console's file holds the same sequences (145
+bytes). QEMU's trace of each attempt holds 25 `virtio_rng_request` lines
+and 23 `virtio_rng_pushed` and nothing else. The install boot and the 21
+class boots before it in the same job passed. #614 changes what the
+kernel's CPUID answers tell a guest of `/dev/vmm`, which runs long after
+the loader's banner; its head `d466acf4` has the same tree as the merge
+commit and passed this job (run 51264163119), and the job's rerun on
+`f3364261` passed (job 158428780291). The first sighting of both
+attempts on a CI x86-64 runner (the seventh and eleventh were the macOS
+AArch64 guide jobs, the eighth to tenth local), and the first in
+`test-fsck`. Still unassigned.
+
+**Thirteenth sighting, 2026-12-23, both attempts:** local x86-64 debug
 `make SELFTEST=0 test-ports`, its install boot, on the ceessh 0.1.1 unit's
 branch (QEMU 11.1.3, this developer's machine, its load average above 200
 from other work, AArch64's `test-ports` beside it): `firmware stall,
 retried`, then `FAIL: install: the firmware did not hand over within 30s,
 twice (no loader banner)`. Both serial logs were kept, 87 bytes each,
-screen-clear sequences only, as the ninth's. The virtio-rng traces have 28
+screen-clear sequences only, as the ninth's
+and the twelfth's. The virtio-rng traces have 28
 and 22 pops, each with its push. The unit changes no loader or kernel
 code. AArch64's run passed, and the x86-64 rerun of the same build, with
 no other QEMU of the unit's, passed (load average 242 at its start, 86 at
