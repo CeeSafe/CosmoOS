@@ -1099,6 +1099,36 @@ ran), so no callback can reach a freed process. A time beyond 2^62 ns
 clamps there, as Linux accepts "never". `ITIMER_VIRTUAL` and
 `ITIMER_PROF` run on CPU time, not on a kernel timer: "CPU time" below.
 
+### POSIX timers
+
+`kernel/process/ptimer.cee`, what the Linux personality's `timer_create`
+and its family reach (LX-36): up to 1,024 timers a process, each with a
+clock, a signal and a value of its own. The set hangs off
+`struct process.ptimers` and is made with the first timer; a fork starts
+without one, and an exec (`ptimers_stop`) or the last thread's exit
+(`process_itimer_stop`) ends every timer in it, each cancelled
+synchronously before it is freed.
+
+- **One signal, and a count.** A signal number has one pending instance
+  (`signal.c`), so an expiry that finds its own still pending adds to that
+  instance's overruns, in place and under the process's lock, and one that
+  finds another sender's there waits a millisecond, then two, up to 64,
+  and tries again. So two timers on one signal, as a C library's
+  `SIGEV_THREAD` has them, are both heard, in turn. Expiries that pass
+  while the callback is late are overruns too: a timer of 100 ns costs no
+  interrupt per expiry.
+- **A thread's signal** is routed under the lock that guards the thread
+  list, to the thread that has the number then; with the thread gone the
+  expiry is dropped.
+- **CPU time.** Such a timer has no kernel timer. The tick of a running
+  thread (`process_cputime_tick`) looks at the process's timers on CPU
+  time, the process's and that thread's, against the exact run time: an
+  idle process costs nothing, and an expiry is seen within a tick (4 ms).
+- **Locks.** The set's spinlock is taken by the callbacks in interrupt
+  context; the process's lock and the run queue's nest inside it. The
+  calls hold a mutex besides, so that one of them can cancel a callback
+  with the spinlock free.
+
 ### CPU time
 
 `kernel/process/cpu_account.c`, with the arithmetic and the CPU-time

@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 15 | 8 | 30 |
+| Linux personality | 7 | 0 | 12 | 8 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **50** | **109** | **226** |
+| **all** | **44** | **23** | **47** | **109** | **223** |
 
 ## Block devices
 
@@ -217,7 +217,7 @@ Open lines (struck lines are not counted):
 - **LX-25** correctness, S. A process-directed signal whose default is to terminate kills a process whose live threads all block it, when a thread that has exited is still on `p->threads` (it leaves the list when the reaper frees it, after its joiner has been woken): `route_locked`'s loop in `kernel/process/signal.c` reads the dead thread's mask. lxtest died of signal 12 in `fork_tests` (block 12, `kill(pid, 12)`) after joining `t_flag_waiter` (flakes.md, 2026-11-14). Skip a thread that has left (`nr_live`'s accounting) in `route_locked`'s loop.
 - **LX-26** usability, S. `sendfile` is `-ENOSYS` (`lx_unknown`): BusyBox `cat` calls it and still copies (by read and write) (a debug kernel's log, `make test-ports`, roadmap 1.3 R3, 2026-11-19: `cat 40` on x86-64, `cat 71` on AArch64).
 - **LX-27** usability, S. `execveat` is `-ENOSYS` (`lx_unknown`): a process named dropbear makes it during an ssh session, and the session works (the same runs: `dropbear 322` on x86-64, `dropbear 281` on AArch64); which call in dropbear or musl, and what it does on the refusal, is not yet known.
-- **LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.
+- ~~**LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.~~ Done 2026-12-23: inotify is there (LX-37; docs/audit/2026-12-23-linux-events-report.md); git's daemon is not built with it yet.
 - ~~**LX-29** correctness, S. A handler with `SA_RESTART` restarted `poll`, `ppoll`, `select`, `pselect6`, `epoll_wait`, `epoll_pwait`, `nanosleep`, `clock_nanosleep`, `rt_sigsuspend` and `pause`, which Linux never restarts (signal(7)): dropbear's SIGTERM handler ran and its `select` blocked again, so `svc stop dropbear` left it holding port 22 and `svc start sshd` failed (v1.1.2-rc1 on the Parallels VM).~~ Fixed 2026-11-21: each of them marks the call's number on `-EINTR`, restarted after a stop and not after a handler (docs/audit/2026-11-21-lx29-eintr-norestart-report.md).
 - ~~**LX-30** correctness, S. A socket call on an open descriptor that is no socket was `-EBADF`, not Linux's `-ENOTSOCK`: a runtime that sends first and writes when told so (CeeSafe's `File.write`) could write to no file.~~ Done by the `ceessh` unit: every socket call of the personality tells the two apart (`compat/linux/lxsock.cee`).
 - ~~**LX-31** correctness, S. The temporary mask of a `ppoll` or `pselect6` that no signal ended stayed until the next signal, whose handler then returned to it: OpenSSH's `sshd` blocked SIGTERM for good, and `svc stop sshd` left it running.~~ Done by the `ceessh` unit: the mask ends with the call (`kernel/syscall/syscall.cee`).
@@ -225,8 +225,8 @@ Open lines (struck lines are not counted):
 - **LX-33** usability, S. No `EDEADLK`: two processes that wait for each other's record locks (`F_SETLKW`) wait until a signal or a kill, where Linux refuses the second.
 - **LX-34** usability, M. A unix socket cannot be sent in a message over a unix socket (`-EINVAL`, `kernel/ipc/unix.c`: two in each other's queues would never be freed, and Linux has a collector for that). nginx's master logs `sendmsg() failed (22: Invalid argument)` as it tells one worker of another's channel, and serves all the same.
 - **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
-- **LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.
-- **LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.
+- ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
+- ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
 
 ## Lock validator and concurrency

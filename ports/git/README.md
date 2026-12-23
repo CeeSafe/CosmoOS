@@ -30,7 +30,7 @@ which links statically.
   - OpenSSL: SHA-1 is git's collision-detecting implementation, SHA-256
     its own.
   - The file-system monitor daemon: Linux's backend is inotify, which
-    CosmoOS lacks (backlog LX-28).
+    CosmoOS has had since 2026-12-23; the daemon is not built yet.
 - **No dashed built-ins** (`SKIP_DASHED_BUILT_INS`) and no hard links
   (`NO_INSTALL_HARDLINKS`): packages carry regular files.
 

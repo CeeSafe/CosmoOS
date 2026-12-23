@@ -4553,3 +4553,15 @@ See the [history index](README.md).
     l of `make test-net-login`; a guide page, `accounts.md`.
   - Backlog LX-17, USR-2 and USR-3 closed, USR-5 narrowed.
   - Report: `docs/audit/2026-12-23-server-housekeeping-report.md`.
+- **Timers of a program's own, and watching files** (2026-12-23,
+  `linux-events`):
+  - `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun` and
+    `timer_delete` (`kernel/process/ptimer.cee`, `lxptimer.cee`), on the wall
+    clock, the monotonic one and CPU time, with a signal to the process or to
+    one thread; and the CPU-time clocks by a process's or a thread's id.
+  - `inotify` (`kernel-services/vfs/notify.cee`, `lxinotify.cee`): Linux's
+    events in Linux's order.
+  - `lxtimer` and `lxwatch` (rc.linux), which pass on Linux too. The ports
+    test's probe calls `splice` now, which is still missing.
+  - Backlog LX-28, LX-36 and LX-37 closed.
+  - Report: `docs/audit/2026-12-23-linux-events-report.md`.

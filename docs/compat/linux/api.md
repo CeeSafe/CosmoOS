@@ -252,9 +252,11 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 
 | Nr | Call | Translation | Deviations |
 |---|---|---|---|
-| 228 | `clock_gettime` | `CLOCK_REALTIME` (0) and `REALTIME_COARSE` (5): `clock_realtime_ns` (the RTC at boot plus the monotonic clock, milestone 10); `CLOCK_PROCESS_CPUTIME_ID` (2): `process_cpu_run_ns`, every thread the process has had; `CLOCK_THREAD_CPUTIME_ID` (3): `sched_thread_run_ns` of the caller (both exact; before roadmap 1.2 A5 they read the monotonic clock); every other id `0..7`: `clock_now_ns` | id above 7 `-EINVAL` |
+| 228 | `clock_gettime` | `CLOCK_REALTIME` (0) and `REALTIME_COARSE` (5): `clock_realtime_ns` (the RTC at boot plus the monotonic clock, milestone 10); `CLOCK_PROCESS_CPUTIME_ID` (2): `process_cpu_run_ns`, every thread the process has had; `CLOCK_THREAD_CPUTIME_ID` (3): `sched_thread_run_ns` of the caller (both exact; before roadmap 1.2 A5 they read the monotonic clock); a CPU-time clock named by a thread's id (of the calling process) or a process's; every other id `0..7`: `clock_now_ns` | any other id `-EINVAL` |
 | 159 / 171, 305 / 266 | `adjtimex`, `clock_adjtime` | `clock_adjust` over a `struct timex`: offset, frequency, tick, step, adjtime's offset, status, errors | any change without `PRIV_SYS_ADMIN` `-EPERM`; a clock but `CLOCK_REALTIME` `-EOPNOTSUPP`, no clock's id `-EINVAL` |
-| 229 | `clock_getres` | one nanosecond for each id `clock_gettime` reads; a null address only checks the id | id above 7 `-EINVAL` |
+| 222 / 107, 223 / 110, 224 / 108, 225 / 109, 226 / 111 | `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete` | `ptimers_create` and its family: `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD_ID`; the wall, monotonic and CPU-time clocks | past 1,024 a process `-EAGAIN`; the coarse, raw and alarm clocks `-EOPNOTSUPP`; a clock set later does not move an absolute time |
+| 294 / 26, 254 / 27, 255 / 28, 253 / none | `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `inotify_init` | `notify_open`, `notify_add`, `notify_remove` | a file with two names is told by the one it was opened by last; past 65,536 watches a watcher `-ENOSPC` |
+| 229 | `clock_getres` | one nanosecond for each id `clock_gettime` reads; a null address only checks the id | any other id `-EINVAL` |
 | 73 | `flock` | `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, with `LOCK_NB` → `vfs_file_lock_as` with `FILE_LOCK_WHOLE` | a pipe's or a socket's descriptor `-EINVAL` (Linux takes it) |
 | 96 | `gettimeofday` | wall-clock time as `timeval` | timezone argument ignored |
 | 201 | `time` | wall-clock seconds | |

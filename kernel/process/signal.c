@@ -282,8 +282,7 @@ static void drop_pending_locked(struct process *p, uint64_t mask)
 
 #define STOP_SIGNALS (SIGMASK(SIGSTOP) | SIGMASK(SIGTSTP) | SIGMASK(SIGTTIN) | SIGMASK(SIGTTOU))
 
-static bool route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info,
-                         bool *woke_stopped)
+bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped)
 {
     if (p->state != PROCESS_RUNNING)
         return true;
@@ -439,7 +438,7 @@ queue:
  * be done under the lock -- the first takes a wait queue's lock and the
  * second sends a signal to another process.
  */
-static void signal_after_route(struct process *p, bool woke_stopped)
+void signal_after_route(struct process *p, bool woke_stopped)
 {
     if (woke_stopped) {
         waitqueue_wake_all(&p->stopped_wq);
@@ -478,7 +477,7 @@ bool signal_raise_stop_self(int sig, const struct signal_info *info)
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     bool ignored = p->sigactions[sig - 1].handler == SIG_IGN || (t->sig_blocked & SIGMASK(sig)) != 0;
     if (!ignored)
-        route_locked(p, NULL, sig, info, &woke_stopped);
+        signal_route_locked(p, NULL, sig, info, &woke_stopped);
     spin_unlock_irqrestore(&p->lock, s);
     if (!ignored)
         signal_after_route(p, woke_stopped);
@@ -491,7 +490,7 @@ int signal_send(struct process *p, int sig, const struct signal_info *info)
         return -EINVAL;
     bool woke_stopped = false;
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    route_locked(p, NULL, sig, info, &woke_stopped);
+    signal_route_locked(p, NULL, sig, info, &woke_stopped);
     spin_unlock_irqrestore(&p->lock, s);
     signal_after_route(p, woke_stopped);
     return 0;
@@ -506,7 +505,7 @@ int signal_send_thread(struct thread *t, int sig, const struct signal_info *info
         return -ESRCH;
     bool woke_stopped = false;
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    route_locked(p, t, sig, info, &woke_stopped);
+    signal_route_locked(p, t, sig, info, &woke_stopped);
     spin_unlock_irqrestore(&p->lock, s);
     signal_after_route(p, woke_stopped);
     return 0;

@@ -186,6 +186,23 @@ both ends of 8 GiB of address space (`space`), and opens 3,000 descriptors
 and polls the last (`files`; skipped where the machine's maximum is lower),
 then `lxbig: ok`; on Linux too.
 
+`lxtimer` (`tests/linux/lxtimer.c`) makes timers and takes their signals:
+`value` (what the signal carries, by a handler, `rt_sigtimedwait` and a
+signalfd), `overrun` (expiries while it waits; a timer of 100 ns), `share`
+(three timers on one signal), `thread` (a signal to one thread, and a timer
+on another thread's CPU time), `read` (the time left, a timer without a
+signal, absolute times), `cpu` (nothing passes asleep) and `end` (deleted
+while they run, a fork, what is refused); then it runs itself again and finds
+none left, `lxtimer: ok`.
+
+`lxwatch` (`tests/linux/lxwatch.c`) watches with inotify and holds every
+event to its place in the order: `file`, `names` (entries made, moved with
+one cookie, removed; a file opened before the watch), `gone` (a file deleted
+while open, a directory, a file replaced), `masks` (a mask added to and
+replaced, one event only, what is refused) and `queue` (`ppoll`, a short
+buffer, repeats told once, the overflow after 16,384), then `lxwatch: ok`.
+Both pass on Linux too, which is where the expected order comes from.
+
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
 the same inode and `st_nlink` 2; again is `-EEXIST`, a directory `-EPERM`, an

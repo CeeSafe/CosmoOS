@@ -18,6 +18,7 @@
 #include <kernel/futex.h>
 #include <kernel/uaccess.h>
 #include <kernel/process.h>
+#include <kernel/ptimer_types.h>
 #include <kernel/random.h>
 #include <kernel/sched.h>
 #include <kernel/signal.h>
@@ -1406,6 +1407,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     process_vfork_release(p);
     handle_close_on_exec(&p->handles);
     signal_exec_reset(p, self);
+    ptimers_stop(p);
     rc = exec_personality(p, ib->pers, &ib->info);
 
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
