@@ -168,7 +168,8 @@ it: `copy` (`sendfile` to a file, a pipe and a socket, `copy_file_range`,
 the vectors at an offset), `size` (`fallocate`, `truncate`, the advisory
 calls), `names` (`faccessat`, `renameat2`, `close_range`), `wait` (`wait4`
 for a group, `waitid` for an exit, a stop and a continue, kept and collected,
-`rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, `mlock`) and `caps`,
+`rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, beside a thread that
+changes the range's protection too, `mlock`) and `caps`,
 each an `ok` line, then `lxcalls: ok`. It too passes on Linux, as root.
 
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link

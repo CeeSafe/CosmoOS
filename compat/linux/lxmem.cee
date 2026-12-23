@@ -6,7 +6,7 @@
 // local. The process's Linux state (struct linux_state, linux_internal.h) is syscalls.c's to make and release.
 
 @header(
-    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/object.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/object.h", "kernel/page.h", "kernel/pmm.h",
     "kernel/process.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h",
     "kernel/vfs.h", "kernel/vmm.h", "uapi/cosmo/syscall.h", "convert.h", "linux_abi.h", "linux_internal.h",
 )
@@ -25,11 +25,17 @@ extern "C" {
         size: usize;
         prot: u32;
         kind: u32;
-        name: *CChar;
+        flags: u32;
     }
+    struct arch_mmu_context;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    struct page;
     struct vm_space {
         regions: list_node;
         lock: spinlock_t;
+        mmu: arch_mmu_context;
+        anon_pages: u64;
     }
     struct shm_segment;
     struct lx_shm_attach {
@@ -109,6 +115,7 @@ extern "C" {
     @cvalue("offsetof(struct vm_region, link) == 0 && sizeof(vm_prot_t) == 4 && sizeof(enum vm_region_kind) == 4")
     const REGION_LAYOUT: bool = true;
     const VM_REGION_ANON: u32 = 1;
+    const VM_REGION_QUIESCED: u32 = 16;
     const LX_SHM_RDONLY: u32 = 0o10000;
     const LX_SHM_REMAP: u32 = 0o40000;
     const KLOG_INFO: u32 = 1;
@@ -136,6 +143,19 @@ extern "C" {
     fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
     fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
     fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context,
+        va: usize,
+        pa: *mut u64,
+        prot: *mut u32,
+        cache: *mut vm_cache_t,
+        pageSize: *mut usize,
+    ) -> bool;
+    fn arch_mmu_unmap(ctx: *mut arch_mmu_context, va: usize, len: usize) -> i32;
+    fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
+    fn user_shootdown(space: *mut vm_space, va: usize, len: usize);
+    fn phys_to_page(pa: u64) -> *mut page;
+    fn pmm_page_put(p: *mut page);
     fn vm_user_map_anon_replace(
         space: *mut vm_space,
         base: u64,
@@ -769,60 +789,91 @@ fn known(advice: u32) -> bool =>
     advice <= MADV_DONTNEED || advice == 8 || (advice > MADV_REMOVE && advice <= MADV_COLD + 1) ||
         advice == MADV_DONTNEED_LOCKED;
 
-/// A mapping of the caller's: where it is, what it allows, and whether it is anonymous memory. `end` is 0 for none.
-struct Mapping {
-    base: u64;
-    end: u64;
-    prot: u32;
-    anonymous: bool;
-    name: *CChar;
+/// How many pages go under one hold of the space's lock.
+const PIECE: u64 = 32;
+const PAGE: u64 = 4096;
+
+/// MADV_DONTNEED: the range's own memory reads as zeros from now on, and what held it is free. Its pages are taken out
+/// of the tables, a piece at a time, and the mappings stay as they are, so what another thread does to them meanwhile
+/// (its mprotect) stands. A file's pages stay: a shared mapping's are the file's, and a private one keeps what was
+/// written to it (Linux reads the file again). -ENOMEM when part of the range is not mapped, the rest done.
+/// Safety: `from` and `end` are page-aligned user addresses, in a process's thread.
+unsafe fn discard(from: u64, end: u64) -> i64 {
+    let sp = space();
+    let s = Ptr.toBorrowMut(sp);
+    let lock = borrow mut s.lock as *mut spinlock_t;
+    let mmu = borrow mut s.mmu as *mut arch_mmu_context;
+    var frames = [0 as *mut page; 32];
+    var at = from;
+    var whole = true;
+    while (at < end) {
+        var count: usize = 0;
+        let st = spin_lock_irqsave(lock);
+        let r = regionAbove(at);
+        if (r.isNull() || Ptr.toBorrow(r as *vm_region).base >= end) {
+            spin_unlock_irqrestore(lock, st);
+            return -ENOMEM as i64; // nothing mapped from here on
+        }
+        let m = Ptr.toBorrow(r as *vm_region);
+        if (m.base > at) {
+            whole = false;
+            at = m.base;
+        }
+        let last = m.base + m.size as u64;
+        var to = if (last < end) last else end;
+        let first = at;
+        // A mapping that is being replaced has its pages taken out by whoever replaces it.
+        if (m.kind == VM_REGION_ANON && (m.flags & VM_REGION_QUIESCED) == 0) {
+            let absent = arch_mmu_absent_span(mmu as *arch_mmu_context, truncate<usize>(at)) as u64;
+            if (absent > 0) {
+                to = if (absent < to - at) at + absent else to; // a table that was never made: gigabytes at a step
+            } else {
+                to = if (to - at > PIECE * PAGE) at + PIECE * PAGE else to;
+                var va = at;
+                while (va < to) {
+                    var pa: u64 = 0;
+                    if (arch_mmu_query(
+                        mmu as *arch_mmu_context,
+                        truncate<usize>(va),
+                        borrow mut pa as *mut u64,
+                        0 as *mut u32,
+                        0 as *mut vm_cache_t,
+                        0 as *mut usize,
+                    )) {
+                        frames[count] = phys_to_page(pa);
+                        count += 1;
+                    }
+                    va += PAGE;
+                }
+                if (count > 0) {
+                    let _ = arch_mmu_unmap(mmu, truncate<usize>(at), truncate<usize>(to - at));
+                    s.anon_pages -= count as u64;
+                }
+            }
+        }
+        spin_unlock_irqrestore(lock, st);
+        if (count > 0) {
+            user_shootdown(sp, truncate<usize>(first), truncate<usize>(to - first));
+            for (i in 0..count) {
+                pmm_page_put(frames[i]);
+            }
+        }
+        at = to;
+    }
+    return if (whole) 0 else -ENOMEM as i64;
 }
 
-/// The first mapping that ends above `at`. The list is in address order.
-/// Safety: in a process's thread.
-unsafe fn regionAt(at: u64) -> Mapping {
-    let s = Ptr.toBorrowMut(space());
-    let lock = borrow mut s.lock as *mut spinlock_t;
-    var found = Mapping { base: 0, end: 0, prot: 0, anonymous: false, name: 0 as *CChar };
-    let st = spin_lock_irqsave(lock);
-    let head = borrow mut s.regions as *mut list_node;
+/// The first of the caller's mappings that ends above `at`, or null. The list is in address order.
+/// Safety: the space's lock is held.
+unsafe fn regionAbove(at: u64) -> *mut vm_region {
+    let head = borrow mut Ptr.toBorrowMut(space()).regions as *mut list_node;
     var n = Ptr.toBorrow(head as *list_node).next;
     while (n != head) {
         let r = Ptr.toBorrow(n as *vm_region); // a region's link is its first member
-        let end = r.base + r.size as u64;
-        if (end > at) {
-            found = Mapping { base: r.base, end: end, prot: r.prot, anonymous: r.kind == VM_REGION_ANON, name: r.name };
-            break;
+        if (r.base + r.size as u64 > at) {
+            return n as *mut vm_region;
         }
         n = Ptr.toBorrow(n as *list_node).next;
     }
-    spin_unlock_irqrestore(lock, st);
-    return found;
-}
-
-/// MADV_DONTNEED: the range's own memory reads as zeros from now on, and what held it is free. Each anonymous mapping
-/// in it is replaced by a fresh one of the same kind, which the memory manager does in one step. A file's pages stay:
-/// a shared mapping's are the file's, and a private one keeps what was written to it (Linux reads the file again).
-/// -ENOMEM when part of the range is not mapped, the rest done.
-/// Safety: `at` and `end` are page-aligned user addresses.
-unsafe fn discard(at: u64, end: u64) -> i64 {
-    var pos = at;
-    var whole = true;
-    while (pos < end) {
-        let r = regionAt(pos);
-        if (r.end == 0 || r.base >= end) {
-            return -ENOMEM as i64; // nothing mapped from here on
-        }
-        whole = whole && r.base <= pos;
-        let from = if (r.base > pos) r.base else pos;
-        let to = if (r.end < end) r.end else end;
-        if (r.anonymous) {
-            let rc = vm_user_map_anon_replace(space(), from, truncate<usize>(to - from), r.prot, 0, r.name);
-            if (rc != 0) {
-                return rc as i64;
-            }
-        }
-        pos = to;
-    }
-    return if (whole) 0 else -ENOMEM as i64;
+    return 0 as *mut vm_region;
 }

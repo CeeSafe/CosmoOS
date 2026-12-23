@@ -75,8 +75,8 @@ extern "C" {
     fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
     fn vnode_statfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32;
     fn lx_get_path(uptr: u64, buf: *mut CChar) -> i32;
-    fn lx_pread64(a: *mut syscall_args) -> i64;
-    fn lx_pwrite64(a: *mut syscall_args) -> i64;
+    fn lx_file_of(h: i32, rights: u32) -> *mut file;
+    fn user_range_ok(uaddr: u64, len: usize) -> bool;
     fn lx_readv(a: *mut syscall_args) -> i64;
     fn lx_writev(a: *mut syscall_args) -> i64;
     fn lx_fsync(a: *mut syscall_args) -> i64;
@@ -301,32 +301,117 @@ unsafe fn copyFileRange(a: *mut syscall_args) -> i64 {
     return moved;
 }
 
-/// preadv and pwritev: each of the vector's ranges in turn at the offset that follows the one before it. An offset of
-/// -1 (`here`) is preadv2's: the file's position, as readv and writev.
-/// Safety: the dispatcher's.
-unsafe fn vectorAt(a: *mut syscall_args, writing: bool, here: bool) -> i64 {
-    let off = truncate<i64>(arg(a, 3));
-    if (here && off == -1) {
-        return if (writing) lx_writev(a) else lx_readv(a);
+/// `len` bytes between `ubuf` and `f` at `off`, the file's position left alone: how many went, or the errno when none
+/// did.
+/// Safety: `f` is referenced; `off` is not negative; `ubuf` is the program's.
+unsafe fn moveAt(f: *mut file, ubuf: u64, len: usize, off: i64, writing: bool) -> i64 {
+    // The syscall layer's bounce (kernel/syscall.h): up to 64 KiB per file call, the stack chunk when the heap
+    // refuses.
+    var stack = [0u8; 1024];
+    var words = [0u64; 3];
+    let bp = borrow mut words as *mut [u64; 3] as *mut io_bounce;
+    syscall_bounce_get(bp, borrow mut stack as *mut [u8; 1024] as *mut CChar, len);
+    let b = Ptr.toBorrow(bp as *io_bounce);
+    var done: i64 = 0;
+    var rc: i64 = 0;
+    while (truncate<usize>(done) < len) {
+        let left = len - truncate<usize>(done);
+        let n = if (left < b.cap) left else b.cap;
+        let at = truncate<u64>(off).wrappingAdd(truncate<u64>(done));
+        let uat = ubuf.wrappingAdd(truncate<u64>(done));
+        if (writing) {
+            if (copy_from_user(b.buf as *mut void, uat, n) != 0) {
+                rc = -EFAULT as i64;
+                break;
+            }
+            rc = file_pwrite(f, b.buf as *void, n, at);
+        } else {
+            rc = file_pread(f, b.buf as *mut void, n, at);
+            if (rc > 0 && copy_to_user(uat, b.buf as *void, truncate<usize>(rc)) != 0) {
+                rc = -EFAULT as i64;
+            }
+        }
+        if (rc <= 0) {
+            break;
+        }
+        done += rc;
+        if (truncate<usize>(rc) < n) {
+            break;
+        }
     }
-    let cnt = truncate<i64>(arg(a, 2));
-    if (off < 0 || cnt < 0 || cnt > IOV_MAX) {
+    syscall_bounce_put(bp);
+    return if (done > 0) done else rc;
+}
+
+/// pread64 and pwrite64: a file's bytes at an offset, the position left alone.
+///
+/// Safety: the dispatcher's.
+unsafe fn rwAt(a: *mut syscall_args, writing: bool) -> i64 {
+    let off = truncate<i64>(arg(a, 3));
+    let len = truncate<usize>(arg(a, 2));
+    if (off < 0) {
         return -EINVAL as i64;
     }
+    if (!user_range_ok(arg(a, 1), len)) {
+        return -EFAULT as i64;
+    }
+    let f = lx_file_of(arg32(a, 0), if (writing) HANDLE_RIGHT_WRITE else HANDLE_RIGHT_READ);
+    if (f.isNull()) {
+        return -EBADF as i64;
+    }
+    let rc = moveAt(f, arg(a, 1), len, off, writing);
+    file_put(f);
+    return rc;
+}
+
+/// Safety: the dispatcher's.
+@export("lx_pread64")
+unsafe fn pread64(a: *mut syscall_args) -> i64 => rwAt(a, false);
+
+/// Safety: the dispatcher's.
+@export("lx_pwrite64")
+unsafe fn pwrite64(a: *mut syscall_args) -> i64 => rwAt(a, true);
+
+/// preadv and pwritev: each of the vector's ranges in turn at the offset that follows the one before it, all of one
+/// file whatever happens to the descriptor meanwhile. An offset of -1 (`here`) is preadv2's: the file's position, as
+/// readv and writev. With `sync` what was written is on the disk before the answer.
+/// Safety: the dispatcher's.
+unsafe fn vectorAt(a: *mut syscall_args, writing: bool, here: bool, sync: bool) -> i64 {
+    let off = truncate<i64>(arg(a, 3));
+    let cnt = truncate<i64>(arg(a, 2));
+    let atPosition = here && off == -1;
+    if ((off < 0 && !atPosition) || cnt < 0 || cnt > IOV_MAX) {
+        return -EINVAL as i64;
+    }
+    if (atPosition && !sync) {
+        return if (writing) lx_writev(a) else lx_readv(a);
+    }
+    let f = lx_file_of(arg32(a, 0), if (writing) HANDLE_RIGHT_WRITE else HANDLE_RIGHT_READ);
+    if (f.isNull()) {
+        return -EBADF as i64;
+    }
+    var done = if (atPosition) (if (writing) lx_writev(a) else lx_readv(a)) else vector(f, a, off, cnt, writing);
+    if (sync && done > 0) {
+        let rc = file_sync(f);
+        done = if (rc != 0) rc as i64 else done;
+    }
+    file_put(f);
+    return done;
+}
+
+/// Safety: as vectorAt; `f` is referenced.
+unsafe fn vector(f: *mut file, a: *mut syscall_args, off: i64, cnt: i64, writing: bool) -> i64 {
     var done: i64 = 0;
     var i: i64 = 0;
     while (i < cnt) {
         var iov = [0u64; 2]; // a struct lx_iovec: the base and the length
         if (copy_from_user(
             borrow mut iov as *mut [u64; 2] as *mut void, arg(a, 1).wrappingAdd(truncate<u64>(i) * 16), 16,
-        ) != 0) {
+        ) != 0 || !user_range_ok(iov[0], truncate<usize>(iov[1]))) {
             return if (done != 0) done else -EFAULT as i64;
         }
         i += 1;
-        // A struct syscall_args of its own: the number, the arguments, the frame.
-        var one = [0 as u64, arg(a, 0), iov[0], iov[1], truncate<u64>(off + done), 0, 0, 0];
-        let p = borrow mut one as *mut [u64; 8] as *mut syscall_args;
-        let rc = if (writing) lx_pwrite64(p) else lx_pread64(p);
+        let rc = moveAt(f, iov[0], truncate<usize>(iov[1]), off + done, writing);
         if (rc < 0) {
             return if (done != 0) done else rc;
         }
@@ -340,11 +425,11 @@ unsafe fn vectorAt(a: *mut syscall_args, writing: bool, here: bool) -> i64 {
 
 /// Safety: the dispatcher's.
 @export("lx_preadv")
-unsafe fn preadv(a: *mut syscall_args) -> i64 => vectorAt(a, false, false);
+unsafe fn preadv(a: *mut syscall_args) -> i64 => vectorAt(a, false, false, false);
 
 /// Safety: the dispatcher's.
 @export("lx_pwritev")
-unsafe fn pwritev(a: *mut syscall_args) -> i64 => vectorAt(a, true, false);
+unsafe fn pwritev(a: *mut syscall_args) -> i64 => vectorAt(a, true, false, false);
 
 /// preadv2: RWF_HIPRI is a hint; the flags that ask for something else are refused, as a filesystem without it does.
 ///
@@ -352,7 +437,7 @@ unsafe fn pwritev(a: *mut syscall_args) -> i64 => vectorAt(a, true, false);
 @export("lx_preadv2")
 unsafe fn preadv2(a: *mut syscall_args) -> i64 {
     return if ((truncate<u32>(arg(a, 5)) & ~(RWF_HIPRI | RWF_DSYNC | RWF_SYNC)) != 0) -EOPNOTSUPP as i64
-        else vectorAt(a, false, true);
+        else vectorAt(a, false, true, false);
 }
 
 /// pwritev2: RWF_DSYNC and RWF_SYNC are a write and an fsync.
@@ -364,12 +449,7 @@ unsafe fn pwritev2(a: *mut syscall_args) -> i64 {
     if ((flags & ~(RWF_HIPRI | RWF_DSYNC | RWF_SYNC)) != 0) {
         return -EOPNOTSUPP as i64;
     }
-    let rc = vectorAt(a, true, true);
-    if (rc > 0 && (flags & (RWF_DSYNC | RWF_SYNC)) != 0) {
-        let synced = lx_fsync(a);
-        return if (synced < 0) synced else rc;
-    }
-    return rc;
+    return vectorAt(a, true, true, (flags & (RWF_DSYNC | RWF_SYNC)) != 0);
 }
 
 /// Zeros over `f`'s bytes from `off`, `len` of them, in the bounce's pieces: 0 or an errno.

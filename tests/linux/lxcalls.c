@@ -104,6 +104,14 @@ static int all(const char *p, long n, char c)
     return 1;
 }
 
+static int all_equal(const char *a, const char *b, long n)
+{
+    for (long i = 0; i < n; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
 static char big[200000], back[200000];
 
 static void copies(void)
@@ -281,6 +289,14 @@ static void waits(void)
     CHECK(sc5(NR_waitid, 1, own, si, 2 | 1, 0) == -E_CHILD);                             /* it will not stop now */
     CHECK(sc5(NR_waitid, 1, own, si, 4, 0) == 0 && si[2] == 2 && si[4] == own);
     CHECK(sc5(NR_waitid, 1, own, si, 4, 0) == -E_CHILD);
+    if (sc1(NR_getuid, 0) == 0) {   /* the uid reported is the child's own, not its parent's */
+        own = child();
+        if (own == 0) {
+            sc3(LX_setresuid, 1234, 1234, 1234);
+            sc1(LX_exit_group, 0);
+        }
+        CHECK(sc5(NR_waitid, 1, own, si, 4, 0) == 0 && si[4] == own && si[5] == 1234);
+    }
     CHECK(sc5(NR_waitid, 0, 0, si, 0, 0) == -E_INVAL && sc5(NR_waitid, 9, 0, si, 4, 0) == -E_INVAL);
 
     {
@@ -325,11 +341,51 @@ static void sched(void)
     CHECK(sc1(NR_personality, 0xFFFFFFFF) == 0);
     CHECK(sc5(NR_prctl, 15, "a-name-longer-than-fifteen", 0, 0, 0) == 0);
     CHECK(sc5(NR_prctl, 16, name, 0, 0, 0) == 0 && name[0] == 'a' && name[14] == 't' && name[15] == 0);
+    int f = (int)sc4(LX_openat, -100, "/proc/self/status", LX_O_RDONLY, 0);
+    CHECK(sc3(LX_read, f, back, 1000) > 30 && all_equal(back, "Name:\ta-name-longer-t\n", 22));   /* ps and top see it */
+    sc1(LX_close, f);
+    CHECK(sc5(NR_prctl, 15, "lxcalls", 0, 0, 0) == 0);
     CHECK(sc5(NR_prctl, 38, 1, 0, 0, 0) == 0 && sc5(NR_prctl, 39, 0, 0, 0, 0) == 1 && sc5(NR_prctl, 38, 0, 0, 0, 0) == -E_INVAL);
+}
+
+/* One thread gives memory back while another changes what may be done with it: the change stands. */
+static char g_stack[16384] __attribute__((aligned(16)));
+static char *volatile g_range;
+static volatile int g_stop;
+
+static int gives_back(void *arg)
+{
+    (void)arg;
+    while (!g_stop)
+        sc3(NR_madvise, g_range, 0x10000, 4);
+    return 0;
+}
+
+static void both(void)
+{
+    int tid = 1, zero = (int)sc4(LX_openat, -100, "/dev/zero", LX_O_RDONLY, 0), lost = 0;
+    struct lx_timespec pause = { 0, 20000 };
+    g_range = (char *)sc6(LX_mmap, 0, 0x10000, 3, 0x22, -1, 0);
+    CHECK(zero >= 0 && lx_clone(gives_back, g_stack + sizeof(g_stack), 0,
+                                LX_CLONE_VM | LX_CLONE_FS | LX_CLONE_FILES | LX_CLONE_SIGHAND | LX_CLONE_THREAD |
+                                LX_CLONE_CHILD_CLEARTID, 0, &tid, 0) > 0);
+    for (int i = 0; i < 400; i++) {
+        lost += sc3(LX_mprotect, g_range, 0x10000, 1) != 0;
+        sc2(LX_nanosleep, &pause, 0);
+        lost += sc3(LX_read, zero, g_range + 0x5000, 1) != -E_FAULT;
+        lost += sc3(LX_mprotect, g_range, 0x10000, 3) != 0 || sc3(LX_read, zero, g_range + 0x5000, 1) != 1;
+    }
+    CHECK(lost == 0);
+    g_stop = 1;
+    while (*(volatile int *)&tid != 0)
+        nap(1);
+    sc2(LX_munmap, g_range, 0x10000);
+    sc1(LX_close, zero);
 }
 
 static void memory(void)
 {
+    both();
     char *p = (char *)sc6(LX_mmap, 0, 0x10000, 3, 0x22, -1, 0);
     for (int i = 0; i < 0x10000; i++)
         p[i] = 'x';

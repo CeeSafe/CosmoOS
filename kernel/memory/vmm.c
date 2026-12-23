@@ -562,8 +562,6 @@ void vm_set_user_hooks(const struct vm_user_hooks *hooks)
     g_user_hooks = hooks;
 }
 
-static void user_shootdown(struct vm_space *space, vaddr_t va, size_t len);
-
 /* --- the debug seam: a FILE fault held between its two phases --- */
 
 #if CONFIG_DEBUG
@@ -1287,7 +1285,7 @@ static cpumask_t user_shootdown_targets(struct vm_space *space)
     return __atomic_load_n(&space->tlb_cpus, __ATOMIC_SEQ_CST) | CPUMASK_OF(arch_cpu_id());
 }
 
-static void user_shootdown(struct vm_space *space, vaddr_t va, size_t len)
+void user_shootdown(struct vm_space *space, vaddr_t va, size_t len)
 {
     /* Preemption off from the mask to the return: the mask names this
      * CPU as the one that flushes locally, and a sender that moved in
