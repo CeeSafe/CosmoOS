@@ -1,0 +1,230 @@
+// lxlock.cee - Linux's file locks (docs/compat/linux/design.md, "File locks"), in CeeSafe: fcntl's record locks, POSIX's
+// (F_SETLK, F_SETLKW, F_GETLK, owned by the process) and the open file's (F_OFD_*), and flock. The locks are the
+// VFS's (kernel-services/vfs/vfs_file.cee, vfs_file_lock_as); this file reads Linux's records and names the owner.
+//
+// POSIX's owner is the process, named by its handle table's address: the first close of any descriptor of the file
+// in the process ends its locks on it (handle_close's flush), exec keeps them, and a fork's child has none.
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/object.h", "kernel/process.h", "kernel/syscall.h",
+    "kernel/uaccess.h", "kernel/vfs.h", "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct kobject;
+    struct handle_table;
+    struct process {
+        pid: u32;
+        handles: handle_table;
+    }
+    struct vnode {
+        size: u64;
+    }
+    struct file {
+        vn: *mut vnode;
+    }
+
+    const HANDLE_RIGHT_READ: u32 = 1;
+    const HANDLE_RIGHT_WRITE: u32 = 2;
+    const EBADF: i32 = 9;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const EOVERFLOW: i32 = 75;
+
+    fn process_current() -> *mut process;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn handle_get(t: *mut handle_table, h: i32, rightsOut: *mut u32) -> *mut kobject;
+    fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn kobject_put(obj: *mut kobject);
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
+}
+
+// vfs_file.cee's own.
+extern "C" {
+    fn vfs_file_lock_as(
+        f: *mut file, owner: *void, pid: u32, op: u32, start: u64, length: u64, found: *mut u64,
+    ) -> i32;
+}
+
+/// vfs_file.cee's FILE_LOCK_* (uapi's SYS_file_lock operations, and flock's).
+const UNLOCK: u32 = 0;
+const SHARED: u32 = 1;
+const EXCLUSIVE: u32 = 2;
+const WAIT: u32 = 4;
+const TEST: u32 = 8;
+const WHOLE: u32 = 16;
+
+// fcntl's commands and struct flock (asm-generic/fcntl.h; the 64-bit architectures' one record): l_type and l_whence
+// in the first word, l_start, l_len, l_pid.
+const F_GETLK: u32 = 5;
+const F_SETLK: u32 = 6;
+const F_SETLKW: u32 = 7;
+const F_OFD_GETLK: u32 = 36;
+const F_OFD_SETLK: u32 = 37;
+const F_OFD_SETLKW: u32 = 38;
+const F_RDLCK: u16 = 0;
+const F_WRLCK: u16 = 1;
+const F_UNLCK: u16 = 2;
+const FLOCK_BYTES: usize = 32;
+
+// flock's operations.
+const LOCK_SH: u32 = 1;
+const LOCK_EX: u32 = 2;
+const LOCK_NB: u32 = 4;
+const LOCK_UN: u32 = 8;
+
+const SEEK_SET: u16 = 0;
+const SEEK_CUR: u16 = 1;
+const SEEK_END: u16 = 2;
+const OFF_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
+
+/// Whether `cmd` is one of fcntl's lock commands.
+@export("lx_is_lock_cmd")
+fn isLockCmd(cmd: u32) -> bool => (cmd >= F_GETLK && cmd <= F_SETLKW) || (cmd >= F_OFD_GETLK && cmd <= F_OFD_SETLKW);
+
+/// The bytes a struct flock names, from `base` (its l_whence's place): the first, and how many (0: to the largest
+/// offset); or an errno. A negative length names the bytes before the start, as POSIX.
+struct Range {
+    rc: i32;
+    start: u64;
+    length: u64;
+}
+
+fn refused(rc: i32) -> Range => Range { rc: rc, start: 0, length: 0 };
+
+fn rangeOf(base: i64, off: i64, len: i64) -> Range {
+    if (off > 0 && base > OFF_MAX - off) {
+        return refused(-EOVERFLOW);
+    }
+    let start = base.wrappingAdd(off);
+    if (start < 0) {
+        return refused(-EINVAL);
+    }
+    if (len > 0) {
+        return if (len - 1 > OFF_MAX - start) refused(-EOVERFLOW)
+            else Range { rc: 0, start: truncate<u64>(start), length: truncate<u64>(len) };
+    }
+    if (len == 0) {
+        return Range { rc: 0, start: truncate<u64>(start), length: 0 };
+    }
+    let first = start.saturatingAdd(len);
+    return if (first < 0) refused(-EINVAL)
+        else Range { rc: 0, start: truncate<u64>(first), length: truncate<u64>(start - first) };
+}
+
+/// Where a lock's offsets count from. The file's position is read without moving it.
+/// Safety: `f` is live and referenced.
+unsafe fn baseOf(f: *mut file, whence: u16) -> i64 {
+    if (whence == SEEK_CUR) {
+        let pos = file_seek(f, 0, 1);
+        return if (pos < 0) 0 else pos; // a stream has no position: Linux's f_pos is 0
+    }
+    return if (whence == SEEK_END) truncate<i64>(Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).size)
+        else 0;
+}
+
+/// One of fcntl's lock commands (isLockCmd) on descriptor `h`, whose object the caller holds with `rights`.
+/// Safety: in a process's thread; `obj` is referenced by the caller; `user` is the call's struct flock address.
+@export("lx_fcntl_lock")
+unsafe fn fcntlLock(h: i32, obj: *mut kobject, rights: u32, cmd: u32, user: u64) -> i64 {
+    let f = file_from_kobject(obj);
+    var w = [0u64; 4];
+    if (copy_from_user(borrow mut w as *mut [u64; 4] as *mut void, user, FLOCK_BYTES) != 0) {
+        return -EFAULT as i64;
+    }
+    let kind = truncate<u16>(w[0]);
+    let whence = truncate<u16>(w[0] >> 16);
+    let byFile = cmd >= F_OFD_GETLK;
+    let test = cmd == F_GETLK || cmd == F_OFD_GETLK;
+    // A pipe's or a socket's descriptor has no file here; Linux's locks on one meet no one, and are refused.
+    if (f.isNull() || kind > F_UNLCK || whence > SEEK_END || (test && kind == F_UNLCK)) {
+        return -EINVAL as i64;
+    }
+    if (byFile && truncate<u32>(w[3]) != 0) {
+        return -EINVAL as i64; // l_pid is no part of an open file's lock, and must be 0
+    }
+    let range = rangeOf(baseOf(f, whence), truncate<i64>(w[1]), truncate<i64>(w[2]));
+    if (range.rc != 0) {
+        return range.rc as i64;
+    }
+    let p = Ptr.toBorrowMut(process_current());
+    let table = borrow mut p.handles as *mut handle_table;
+    let owner = if (byFile) 0 as *void else table as *void;
+    let pid = if (byFile) 0u32 else p.pid;
+    let op = if (kind == F_RDLCK) SHARED else if (kind == F_WRLCK) EXCLUSIVE else UNLOCK;
+    if (test) {
+        var found = [0u64; 4];
+        let way = vfs_file_lock_as(
+            f, owner, pid, op | TEST, range.start, range.length, borrow mut found as *mut [u64; 4] as *mut u64,
+        );
+        if (way < 0) {
+            return way as i64;
+        }
+        if (way == 0) {
+            // Nothing in the way: the record comes back as it was, but for its kind.
+            w[0] = (w[0] & 0xFFFFFFFFFFFF0000) | F_UNLCK as u64;
+        } else {
+            let there = if (found[2] == EXCLUSIVE as u64) F_WRLCK as u64 else F_RDLCK as u64;
+            w[0] = there | (SEEK_SET as u64) << 16;
+            w[1] = found[0];
+            w[2] = found[1];
+            w[3] = if (found[3] != 0) found[3] else 0xFFFFFFFF; // an open file's lock is no process's: -1
+        }
+        return if (copy_to_user(user, borrow w as *[u64; 4] as *void, FLOCK_BYTES) != 0) -EFAULT as i64 else 0;
+    }
+    // A shared lock wants a descriptor open for reading, an exclusive one a descriptor open for writing.
+    if ((op == SHARED && (rights & HANDLE_RIGHT_READ) == 0) ||
+        (op == EXCLUSIVE && (rights & HANDLE_RIGHT_WRITE) == 0)) {
+        return -EBADF as i64;
+    }
+    let waits = op != UNLOCK && (cmd == F_SETLKW || cmd == F_OFD_SETLKW);
+    let rc = vfs_file_lock_as(
+        f, owner, pid, if (waits) op | WAIT else op, range.start, range.length, 0 as *mut u64,
+    );
+    if (rc == 0 && op != UNLOCK && !byFile) {
+        // Another thread may have closed the descriptor meanwhile, and its close found no lock to end: then this one
+        // would outlive the process's last descriptor of the file. Linux looks again too (fcntl_setlk).
+        let now = handle_lookup(table, h, 0);
+        let same = now == obj;
+        if (!now.isNull()) {
+            kobject_put(now);
+        }
+        if (!same) {
+            let _ = vfs_file_lock_as(f, owner, pid, UNLOCK, range.start, range.length, 0 as *mut u64);
+            return -EBADF as i64;
+        }
+    }
+    return rc as i64;
+}
+
+/// flock: a lock on the whole file, the open file's own, apart from fcntl's. Any descriptor will do, whatever it is
+/// open for, a directory's included.
+/// Safety: the dispatcher's.
+@export("lx_flock")
+unsafe fn flock(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let how = truncate<u32>(args.a[1]);
+    let kind = how & (LOCK_NB ^ 0xFFFFFFFF);
+    if (kind != LOCK_SH && kind != LOCK_EX && kind != LOCK_UN) {
+        return -EINVAL as i64;
+    }
+    let p = Ptr.toBorrowMut(process_current());
+    var rights: u32 = 0;
+    let obj = handle_get(
+        borrow mut p.handles as *mut handle_table, truncate<i32>(args.a[0]), borrow mut rights as *mut u32,
+    );
+    if (obj.isNull()) {
+        return -EBADF as i64;
+    }
+    let f = file_from_kobject(obj);
+    let op = if (kind == LOCK_UN) UNLOCK else if (kind == LOCK_SH) SHARED else EXCLUSIVE;
+    let waits = kind != LOCK_UN && (how & LOCK_NB) == 0;
+    let rc = if (f.isNull()) -EINVAL
+        else vfs_file_lock_as(f, 0 as *void, 0, op | WHOLE | (if (waits) WAIT else 0), 0, 0, 0 as *mut u64);
+    kobject_put(obj);
+    return rc as i64;
+}

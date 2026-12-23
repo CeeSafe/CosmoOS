@@ -32,6 +32,7 @@ extern "C" {
         family: i32;
         @cname("type")
         kind: i32;
+        state: u32;
     }
     struct netaddr;
     struct unix_addr;
@@ -97,6 +98,7 @@ extern "C" {
     const HANDLE_RIGHT_SOCK_ACCEPT: u32 = 0x20000;
     const HANDLE_RIGHT_SOCK_CONNECT: u32 = 0x40000;
     const HANDLE_RIGHT_SOCK_SHUTDOWN: u32 = 0x80000;
+    const SS_LISTENING: u32 = 2;
     const HANDLE_RIGHT_SOCK_ALL: u32 = 0xF001F;
     const HANDLE_RIGHT_SOCK_CONNECTED: u32 = 0x8001F;
     const EPERM: i32 = 1;
@@ -570,7 +572,10 @@ unsafe fn listen(a: *mut syscall_args) -> i64 {
     if (found.s.isNull()) {
         return found.err as i64;
     }
-    let rc = ksock_listen(found.s, arg32(a, 1));
+    var rc = ksock_listen(found.s, arg32(a, 1));
+    if (rc == -EINVAL && Ptr.toBorrow(found.s as *socket).state == SS_LISTENING) {
+        rc = 0; // Linux lets a listener listen again, for another backlog (nginx does); an inet one keeps its first here
+    }
     sockPut(found.s);
     return rc as i64;
 }

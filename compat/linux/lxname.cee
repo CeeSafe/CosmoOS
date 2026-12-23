@@ -109,7 +109,15 @@ extern "C" {
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
 }
 
+// lxlock.cee's.
+extern "C" {
+    fn lx_is_lock_cmd(cmd: u32) -> bool;
+    fn lx_fcntl_lock(h: i32, obj: *mut kobject, rights: u32, cmd: u32, user: u64) -> i64;
+}
+
 const NOT: u32 = 0xFFFFFFFF;
+const F_SETOWN: u32 = 8;
+const F_GETOWN: u32 = 9;
 const CWD: i64 = -100; // LX_AT_FDCWD as a register holds it
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
@@ -505,6 +513,11 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
             }
             i += 1;
         }
+    } else if (lx_is_lock_cmd(cmd)) {
+        rc = lx_fcntl_lock(h, obj, rights, cmd, arg(a, 2));
+    } else if (cmd == F_SETOWN || cmd == F_GETOWN) {
+        // Whom SIGIO goes to: nobody, as O_ASYNC has no effect (F_SETFL, and ioctl's FIOASYNC).
+        rc = 0;
     }
     kobject_put(obj);
     return rc;

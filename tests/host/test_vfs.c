@@ -1575,7 +1575,7 @@ static void op_file(void)
     }
     case 10: rc = io->read(&f->obj, buf, len); break;
     case 11: rc = io->write(&f->obj, buf, len); break;
-    case 12: rc = io->flush(&f->obj); break;
+    case 12: rc = io->flush(&f->obj, NULL); break;
     case 13: rc = io->ready(&f->obj); break;
     case 14: rc = io->poll_wq(&f->obj, pick(4)) != NULL; break;
     case 15: rc = io->set_nonblock(&f->obj, (int)pick(3) - 1); break;
