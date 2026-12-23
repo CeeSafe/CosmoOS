@@ -48,6 +48,7 @@ Remaining work is grouped in [`docs/plan.md`](../plan.md).
 | [`next-subsystem-condvar.md`](next-subsystem-condvar.md) | The wait, written once |
 | [`next-subsystem-console-rx.md`](next-subsystem-console-rx.md) | The console's receive interrupt is cleared after the drain |
 | [`next-subsystem-console.md`](next-subsystem-console.md) | The machine's own console: the framebuffer and a USB keyboard |
+| [`next-subsystem-cosmofs-file-map.md`](next-subsystem-cosmofs-file-map.md) | A file cosmofs cannot hold: a virtual machine's disk |
 | [`next-subsystem-cosmofs-metadata-csum-id.md`](next-subsystem-cosmofs-metadata-csum-id.md) | Cosmofs's metadata blocks cannot say how they are checksummed |
 | [`next-subsystem-cpu-clock.md`](next-subsystem-cpu-clock.md) | Two timestamps and no rule about subtracting them |
 | [`next-subsystem-cwd-hold.md`](next-subsystem-cwd-hold.md) | A held walk: the working-directory race becomes a proof |
