@@ -33,8 +33,9 @@ Two functions moved from C to CeeSafe with it, `arch_power_off` and
   on; the log then says `shutdown: the machine did not turn off`.
 - Hardware-reduced ACPI machines, which have a sleep control register
   instead of PM1, are not handled.
-- **It has not run on a physical PC.** QEMU's q35 is the only machine it
-  has turned off.
+- **It has not run on a physical PC.** It has turned off QEMU's two PC
+  machines, q35 (ICH9, control register at port 0x604) and `pc` (PIIX4, at
+  0xb004).
 
 ## Tests
 
