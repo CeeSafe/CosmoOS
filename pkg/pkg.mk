@@ -106,8 +106,10 @@ $(SERVER_INDEX): $(SERVER_PACKAGE_DEPS) $(ROOT)/tools/pkgbuild.py $(ROOT)/script
 server-ports: $(SERVER_INDEX)
 
 # Archive entries: every repository file as repo/<name>; the recipe list
-# is known only after the build, so the archive rule shells out for it.
-PKG_ARCHIVE_ENTRIES = $(foreach f,$(sort $(wildcard $(PKG_REPO)/*)),repo/$(notdir $(f))=$(f))
+# is known only after the build, so the archive rule shells out for it (not
+# $(wildcard): make keeps a directory's listing from the first look, which
+# in a fresh out/ is before the repository is there).
+PKG_ARCHIVE_ENTRIES = $(foreach f,$(sort $(shell ls $(PKG_REPO) 2>/dev/null)),repo/$(f)=$(PKG_REPO)/$(f))
 ifeq ($(SELFTEST),1)
 PKG_FIXTURE_ARCHIVE_ENTRIES := tests/pkg/libdemo-2.0.cpk=$(PKG_FIXTURE_DIR)/libdemo-2.0.cpk
 endif
