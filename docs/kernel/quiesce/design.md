@@ -252,6 +252,11 @@ another CPU without a lock is freed only from a kobject release or a
   and `blk_submit` fails with `-ENODEV` afterwards, so a holder
   (`pool_open`, the VFS) that still has the pointer gets an error, not a
   freed structure.
+  Every way into the driver counts itself in `submitting` first (`enter`
+  and `leave` in `blk.cee`): a caller's `blk_submit`, a completion that
+  gives the driver the next waiting bio, and the later steps of a flagged
+  write. The unregister waits for all of them before it empties the
+  pending queue, and `blk_reset` before the driver rebuilds its rings.
 - `struct netif` becomes a kobject: `netif_register` takes the
   registry's reference, `netif_default`/`netif_find`/`netif_loopback`
   return a referenced interface (callers put), `ipv4_route`/`ipv6_route`

@@ -4486,3 +4486,13 @@ See the [history index](README.md).
   - `tools/selftest-thread-baseline-probe.py`.
   - Backlog TEST-18 closed.
   - Report: `docs/audit/2026-12-23-thread-baseline-report.md`.
+- **A completion's drain against a disk's removal** (2026-12-23,
+  `blk-remove-race`):
+  - BLK-13: a completion gave the next waiting bio to the driver without
+    raising `submitting`, so `blk_unregister` and `blk_reset` did not wait
+    for it, and nor did they for the later steps of a flagged write. Every
+    way into the driver goes through `enter` and `leave` now.
+  - Three host tests that run the removal, or the reset, from inside the
+    driver's submit; `tools/blk-drain-removal-probe.py`.
+  - Backlog BLK-13 opened and closed.
+  - Report: `docs/audit/2026-12-23-blk-drain-removal-report.md`.
