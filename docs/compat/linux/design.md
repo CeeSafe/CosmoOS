@@ -172,8 +172,8 @@ does not).
 | `chown` and `lchown` (x86-64), `fchown`, `fchownat` (shell completeness S4) | `vfs_chown` on the node the path names (`AT_SYMLINK_NOFOLLOW`, and `lchown`, change a link itself) or on the descriptor's file (`fchown`; `fchownat` with `AT_EMPTY_PATH` and an empty path, the working directory for `AT_FDCWD`; a descriptor's handle needs `MANAGE`, `-EPERM` without it, and a pipe or socket is `-EBADF`); a successful chown clears a regular file's set-id bits whatever the ids, as Linux; a trailing slash follows a final link even with `AT_SYMLINK_NOFOLLOW`; -1 keeps an id; any other flag in the `int` flags (the register's upper half is not read, as Linux) is `-EINVAL` |
 | `chroot` (shell completeness S4) | `process_chroot` on the directory the path names: `PRIV_MOUNT`, search permission, and the working directory moves to the new root (Linux leaves it where it was); `-EINVAL` in a process of more than one thread; a directory descriptor opened under another root is then `-EACCES` as an `*at` base and to `fchdir` |
 | `utimensat` (roadmap M3) | the modification time, `times[1]`: no times or `UTIME_NOW` is now, `UTIME_OMIT` leaves it, a value sets it (the owner's); `times[0]`, the access time, is checked and not kept; a NULL path is the descriptor's own file (`futimens`); `AT_SYMLINK_NOFOLLOW` only |
-| `fcntl` | `F_GETFD`/`F_SETFD` read and replace the handle's close-on-exec flag (`FD_CLOEXEC`; 0 before roadmap M3), `F_GETFL` reconstructs the access mode and adds `O_NONBLOCK` when the object is non-blocking, `F_SETFL` sets or clears `O_NONBLOCK` on the object -- a FIFO's open file since the named-pipes unit, per open (other status flags dropped; objects that never block accept silently), `F_DUPFD` via `dup`, `F_DUPFD_CLOEXEC` the same with the flag set; others `-EINVAL` |
-| `ioctl` | On a terminal (the console, `/dev/tty`, a pty's master or slave): `TCGETS`, `TCSETS`/`TCSETSW`/`TCSETSF` (SETSF flushes input) translated through `lx_termios_*` (`OPOST|ONLCR` and `TOSTOP` are real modes since roadmap M4; `c_cflag` reads CS8, CREAD, B38400; `c_cc` carries Linux's default control characters, which are fixed here), `TIOCGWINSZ`/`TIOCSWINSZ` (SIGWINCH on a change), `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCGSID`, `FIONREAD` and `TIOCOUTQ` (the calling end's unread input and unread output: on a slave what the master has not read, on a master what the slave has not read; 0 on the console), `TCFLSH` (input and output as the calling end's), `TCSBRK` (tcdrain: on a slave, waits until the master has read its output, as `TCSETSW`/`TCSETSF` do; no break is sent) and `TCXONC` (no flow control); on a pty master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` -- musl's `posix_openpt`/`grantpt`/`unlockpt`/`ptsname`. `-ENOTTY` for anything else. It answered `-ENOTTY` for every request until the terminal-modes unit, and the cost was not fidelity but correctness: a libc told the console is not a terminal fully buffers its output, so a hosted program's prompt did not appear until something flushed it. This is the only place in the tree where a call's argument type depends on another argument -- a property of Linux's ABI, which this personality imitates, not one the native ABI adopts |
+| `fcntl` | `F_GETFD`/`F_SETFD` read and replace the handle's close-on-exec flag (`FD_CLOEXEC`; 0 before roadmap M3), `F_GETFL` reconstructs the access mode and adds `O_NONBLOCK` when the object is non-blocking, `F_SETFL` sets or clears `O_NONBLOCK` on the object -- a FIFO's open file since the named-pipes unit, per open (other status flags dropped; objects that never block accept silently), `F_DUPFD` via `dup`, `F_DUPFD_CLOEXEC` the same with the flag set, the lock commands ("File locks", below); others `-EINVAL` |
+| `ioctl` | On any descriptor: `FIONBIO`, `FIOCLEX`, `FIONCLEX` and `FIOASYNC`, answered before the object is asked (Redis, nginx and Python's `asyncio` make a socket non-blocking with `FIONBIO`, not `fcntl`). On a terminal (the console, `/dev/tty`, a pty's master or slave): `TCGETS`, `TCSETS`/`TCSETSW`/`TCSETSF` (SETSF flushes input) translated through `lx_termios_*` (`OPOST|ONLCR` and `TOSTOP` are real modes since roadmap M4; `c_cflag` reads CS8, CREAD, B38400; `c_cc` carries Linux's default control characters, which are fixed here), `TIOCGWINSZ`/`TIOCSWINSZ` (SIGWINCH on a change), `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCGSID`, `FIONREAD` and `TIOCOUTQ` (the calling end's unread input and unread output: on a slave what the master has not read, on a master what the slave has not read; 0 on the console), `TCFLSH` (input and output as the calling end's), `TCSBRK` (tcdrain: on a slave, waits until the master has read its output, as `TCSETSW`/`TCSETSF` do; no break is sent) and `TCXONC` (no flow control); on a pty master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` -- musl's `posix_openpt`/`grantpt`/`unlockpt`/`ptsname`. `-ENOTTY` for anything else. It answered `-ENOTTY` for every request until the terminal-modes unit, and the cost was not fidelity but correctness: a libc told the console is not a terminal fully buffers its output, so a hosted program's prompt did not appear until something flushed it. This is the only place in the tree where a call's argument type depends on another argument -- a property of Linux's ABI, which this personality imitates, not one the native ABI adopts |
 
 ### Processes and identity
 
@@ -207,7 +207,8 @@ without effect.
 
 ### Time and misc
 
-`clock_gettime(CLOCK_REALTIME | CLOCK_MONOTONIC | *_COARSE | BOOTTIME)`
+`clock_getres` answers one nanosecond for every clock: each is read from
+the CPU's counter, the coarse two too. `clock_gettime(CLOCK_REALTIME | CLOCK_MONOTONIC | *_COARSE | BOOTTIME)`
 reads the wall clock or the monotonic clock as named ("Wall clock"
 below), `gettimeofday` and `time` the wall clock; `nanosleep` and `clock_nanosleep`
 (relative; `TIMER_ABSTIME` against the monotonic clock) → the killable
@@ -255,6 +256,38 @@ take the native `SYS_setsockopt`'s options with the same numbers
 `epoll_*` are built since the epoll unit (`docs/kernel/io/design.md`), as are `poll`, `ppoll`, `select` and `pselect6`; `sendmsg`/`recvmsg`/`socketpair`
 are built since the unix-sockets unit (with `AF_UNIX` and `SCM_RIGHTS`).
 `getsockopt(SO_PEERCRED)` answers on a connected unix stream socket.
+
+### File locks (`lxlock.cee`)
+
+Linux has three kinds of advisory lock, and all are the VFS's
+(`docs/kernel-services/vfs/design.md`, "File locks"): this layer reads the
+record, resolves its bytes and names the owner.
+
+| Kind | Calls | Owner | Ends |
+|---|---|---|---|
+| POSIX record locks | `F_SETLK`, `F_SETLKW`, `F_GETLK` | the process, named by its handle table's address: threads share it, `exec` keeps it, a fork's child has its own and starts with none | an unlock, or the process's first close of any descriptor of the file |
+| open-file-description locks | `F_OFD_*` | the open file | an unlock, or the open file's last close |
+| `flock` | `flock` | the open file | the same |
+
+The first two meet each other on the same bytes. `flock`'s is on the
+whole file and meets only other `flock`s, as on Linux. A `flock` that asks
+for another kind than it holds gives the old one up before it waits or
+fails (flock(2), "converting a lock"): two sharers that both ask for
+the exclusive lock would otherwise wait for each other.
+
+- **Close.** `handle_close` hands the object's `flush` its table, and a
+  file's flush ends that owner's record locks on the file. A lock taken
+  while another thread closes the descriptor would miss that, so
+  `lx_fcntl_lock` looks the descriptor up again afterwards and gives the
+  lock back with `-EBADF` when it names another object, as Linux's
+  `fcntl_setlk` does.
+- **Waiting** ends with `-EINTR` at a signal, which is how `flock -w` and
+  a program with an alarm keep to a time limit.
+- **Rights.** A shared record lock wants a descriptor open for reading and
+  an exclusive one a descriptor open for writing (`-EBADF`); `flock` wants
+  neither, and takes a directory's descriptor.
+- **Not built:** `EDEADLK` for processes that wait for each other
+  (LX-33), and locks on a descriptor that is no file (`-EINVAL`).
 
 ### Interface ioctls (`netioctl.cee`; shell completeness S1)
 

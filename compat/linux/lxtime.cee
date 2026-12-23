@@ -241,6 +241,18 @@ unsafe fn clockGettime(a: *mut syscall_args) -> i64 {
     return putTimespec(arg(a, 1), clockRead(clk));
 }
 
+/// The resolution of a clock clock_gettime reads: a nanosecond, as Linux's with high-resolution timers, since every one
+/// is read from the CPU's counter, the coarse two included. A null address asks only whether the clock is known.
+///
+/// Safety: the dispatcher's.
+@export("lx_clock_getres")
+unsafe fn clockGetres(a: *mut syscall_args) -> i64 {
+    if (argU32(a, 0) > LX_CLOCK_BOOTTIME) {
+        return -EINVAL as i64;
+    }
+    return if (arg(a, 1) == 0) 0 else putTimespec(arg(a, 1), 1);
+}
+
 /// times(2): the same four times in USER_HZ ticks, and the monotonic clock in the same ticks as the result (Linux's
 /// is jiffies since an arbitrary point; only differences between two results mean anything). A NULL buffer asks for
 /// the result alone.

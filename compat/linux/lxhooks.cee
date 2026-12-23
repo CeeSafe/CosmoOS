@@ -389,15 +389,36 @@ unsafe fn prctl(a: *mut syscall_args) -> i64 {
     return -EINVAL as i64;
 }
 
-/// The handler of a number the table has no call for: -ENOSYS, the first eight of a process's said in the log with
-/// its name, so a test can tell which program wanted it (roadmap 1.3 R3, make test-ports). restart_syscall is the
-/// exception: it is lxtime.cee's lx_restart_syscall, reached from here so that the C table needs no line for it.
+// Calls the C table has no line for, by their files: lxlock.cee's and lxtime.cee's.
+extern "C" {
+    fn lx_flock(a: *mut syscall_args) -> i64;
+    fn lx_clock_getres(a: *mut syscall_args) -> i64;
+}
+
+/// A call's number: `x86` in x86-64's table, `generic` in the one AArch64 shares (asm-generic/unistd.h).
+fn number(x86: u64, generic: u64) -> u64 {
+    if (cfg("LX_ABI_IS_X86_64")) {
+        return x86;
+    }
+    return generic;
+}
+
+/// The handler of a number the C table has no line for. The calls written since the table was C's last are named here,
+/// so that it needs none for them. The rest are not built: -ENOSYS, the first eight of a process's said in the log
+/// with its name, so a test can tell which program wanted it (roadmap 1.3 R3, make test-ports).
 ///
 /// Safety: the dispatcher's.
 @export("lx_unknown")
 unsafe fn unknown(a: *mut syscall_args) -> i64 {
-    if (Ptr.toBorrow(a as *syscall_args).nr == lx_restart_syscall_nr()) {
+    let nr = Ptr.toBorrow(a as *syscall_args).nr;
+    if (nr == lx_restart_syscall_nr()) {
         return lx_restart_syscall(a); // lxtime.cee: an interrupted sleep's rest (LX-3)
+    }
+    if (nr == number(73, 32)) {
+        return lx_flock(a);
+    }
+    if (nr == number(229, 114)) {
+        return lx_clock_getres(a);
     }
     let cur = process_current() as *mut process;
     let p = Ptr.toBorrow(cur as *process);
