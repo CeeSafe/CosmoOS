@@ -489,6 +489,8 @@ void process_kill(struct process *p, int sig);
 void process_check_kill(void);
 struct arch_trap_frame;
 void process_return_to_user(struct arch_trap_frame *frame);
+/* An exception the current process raised in user mode: `sig` for its thread, delivered on the return. */
+void process_user_trap(unsigned vector, struct arch_trap_frame *frame, int sig, unsigned code);
 
 /* Working directory. */
 int process_chdir(const char *path);

@@ -620,16 +620,23 @@ Besides page faults, a user program can raise `#DE`, `#UD`, `#GP` and
 `#DB` (division by zero, an invalid or privileged instruction, single
 stepping). `process_init` registers `user_exception_handler` on those
 vectors (`arch_trap_vector` kinds; an architecture that decodes them
-itself returns -1 and is skipped). From user mode the handler
-`process_kill`s the process with signal 11, so it exits with
-`COSMO_EXIT_FAULT` (139) like a fatal page fault; the kill is deferred
-rather than taken in the handler because `#DB` arrives on the paranoid
-path (interrupt context, IST stack) and is delivered by the
-return-to-user hook or the next tick. From kernel mode the same
-exception is a kernel bug and panics through `arch_trap_unhandled`.
-`init --selftest` spawns `init --trap ud|gp|de|db` and requires status
-139 from each. Gap: `int3` from user mode still reaches an unregistered
-vector 3 (the `breakpoint-trap` self-test owns that vector temporarily).
+itself returns -1 and is skipped). From user mode the exception is a
+signal to its thread (`process_user_trap`): `SIGILL`, `SIGFPE`, `SIGTRAP`
+or `SIGSEGV`, for a handler, or the end with 128 + its number. It is queued
+rather than delivered in the handler, because `#DB` arrives on the paranoid
+path (interrupt context, IST stack); the return-to-user hook or the next
+tick delivers it. From kernel mode the same exception is a kernel bug and
+panics through `arch_trap_unhandled`.
+
+A breakpoint in a program (`int3`, `brk`) has no handler registered, because
+the `breakpoint-trap` self-test takes that vector for itself. It reaches
+`arch_trap_unhandled`, which sends the `SIGTRAP` on both architectures. On
+AArch64 it panicked there until 2026-12-23 (backlog SEC-19). The program
+counter a handler sees is the `brk` itself on AArch64 and the instruction
+after the `int3` on x86-64, as on Linux.
+
+`init --selftest` spawns `init --trap KIND` and requires each kind's own
+status: `ud` and `bp` on both, `gp`, `de` and `db` on x86-64.
 
 ### Credentials (Prompt #3 fix pass)
 

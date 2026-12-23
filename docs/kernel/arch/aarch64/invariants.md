@@ -135,7 +135,8 @@ harness: `qemu-run.sh` never passes `virtualization=on`.
 
 After the breakpoint handler returns, `trap.c` adds 4 to `ELR` unless the
 handler changed it, so `arch_debug_break()` behaves like x86's `int3`
-(trap semantics). **Checked by** the `breakpoint-trap` self-test
+(trap semantics). That is the kernel's own: a program's `brk` leaves `ELR`
+at the instruction and is a `SIGTRAP` (`init --trap bp`). **Checked by** the `breakpoint-trap` self-test
 completing (a re-fault would loop forever).
 
 ## A16: The module arena is within `CALL26` reach
