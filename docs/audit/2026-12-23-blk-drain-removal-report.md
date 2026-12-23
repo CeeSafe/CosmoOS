@@ -48,10 +48,13 @@ the unregister empties it, and it completes with `-ENODEV`.
   completion's drain made, and refuse the bio; `blk_sequence_unregister`
   removes a device whose flagged writes wait for a flush. All three fail on
   the code before. The recorded digest of 20,000 random rounds is unchanged.
-- `tools/blk-drain-removal-probe.py` puts a device of its own through that order in
-  a debug boot, on two CPUs.
+- `tools/blk-drain-removal-probe.py` puts a device of its own through that
+  order in a debug boot, on two CPUs:
 
-@@PROBE@@
+| | the unregister returned with the submit inside | bios given to a driver that had gone | the three bios |
+|---|---|---|---|
+| `--old`, x86-64 and AArch64 | yes | 1 | 0, `-EIO`, `-EIO` |
+| fixed, x86-64 and AArch64 | no | 0 | 0, `-EIO`, `-ENODEV` |
 
 ## Not done
 
