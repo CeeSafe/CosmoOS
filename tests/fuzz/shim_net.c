@@ -672,6 +672,17 @@ unsigned netif_list(struct netif_info *out, unsigned max)
     return count;
 }
 
+struct netif *netif_find_index(uint32_t index);
+struct netif *netif_find_index(uint32_t index)
+{
+    for (unsigned i = 0; i < g_nifs; i++)
+        if (g_ifs[i]->nif.index == index) {
+            netif_get(&g_ifs[i]->nif);
+            return &g_ifs[i]->nif;
+        }
+    return NULL;
+}
+
 struct netif *netif_connected(uint32_t dst)
 {
     struct netif *best = NULL;

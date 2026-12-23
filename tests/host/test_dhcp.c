@@ -166,6 +166,29 @@ static uint32_t g_arp_want[NIF];   /* the next hop an ARP request asked for, or 
 
 static unsigned index_of(const struct fz_netif *f) { return (unsigned)(f - g_f); }
 
+#define OPT_ROUTES 121   /* classless static routes (RFC 3442) */
+
+/* A frame into the digest. The C asked for seven options; the client asks for routes too, right after the netmask:
+ * folded without that byte, as the C sent it, so that all else is held to what was recorded. */
+static void mix_frame(const uint8_t *frame, uint32_t len)
+{
+    static const uint8_t asked[] = { OPT_PARAMS, 8, OPT_SUBNET, OPT_ROUTES, OPT_ROUTER };
+    static uint8_t b[2048];
+    memcpy(b, frame, len);
+    for (uint32_t at = NP_ETH + NP_IPV4 + NP_UDP + DHCP_FIXED; at + sizeof(asked) < len; at++)
+        if (memcmp(b + at, asked, sizeof(asked)) == 0) {
+            uint8_t *ip = b + NP_ETH, *uh = ip + NP_IPV4;
+            uint32_t src, dst;
+            memcpy(&src, ip + 12, 4);
+            memcpy(&dst, ip + 16, 4);
+            b[at + 1] = 7;
+            memmove(b + at + 3, b + at + 4, len - at - 4);   /* the last byte is padding, as its neighbour is */
+            np_l4_cksum4(uh, np_get16(uh + 4), src, dst, IPPROTO_UDP, 6);
+            break;
+        }
+    mix(b, len);
+}
+
 static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
 {
     unsigned i = index_of(f);
@@ -173,7 +196,7 @@ static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
         g_bad_frames++;
     note(1, ((uint64_t)i << 32) | len);
     if (!g_benching)
-        mix(frame, len);
+        mix_frame(frame, len);
     if (len < NP_ETH + 28)
         return;
     uint16_t type = np_get16(frame + 12);
@@ -646,10 +669,13 @@ static void op_boot_wait(void)
 
 /* A server's reply of type `mt` to what client `i` last sent: from server A, the address .10, a lease of
  * `lease` seconds, broadcast. */
+static uint8_t g_opt121[64];   /* reply_to's option 121, or none */
+static unsigned g_opt121_len;
+
 static size_t reply_to(unsigned i, uint8_t *f, uint8_t mt, uint32_t lease)
 {
     const struct seen *s = &g_seen[i];
-    uint8_t mac[6], smac[6], dh[300];
+    uint8_t mac[6], smac[6], dh[400];
     host_mac(i, mac);
     mac_of(server_a(i), smac);
     memset(dh, 0, sizeof(dh));
@@ -670,10 +696,17 @@ static size_t reply_to(unsigned i, uint8_t *f, uint8_t mt, uint32_t lease)
         o = opt32(o, OPT_LEASE, lease);
         o = opt32(o, OPT_SUBNET, 0xffffff00u);
         o = opt4(o, OPT_ROUTER, router(i));
-        o = opt4(o, OPT_DNS, server_a(i));
+        if (g_opt121_len != 0) {
+            *o++ = OPT_ROUTES;
+            *o++ = (uint8_t)g_opt121_len;
+            memcpy(o, g_opt121, g_opt121_len);
+            o += g_opt121_len;
+        } else
+            o = opt4(o, OPT_DNS, server_a(i));
     }
     *o++ = OPT_END;
-    return udp_frame(f, mac, smac, server_a(i), INADDR_BROADCAST_N, DHCP_SPORT, DHCP_CPORT, dh, 300, 20);
+    return udp_frame(f, mac, smac, server_a(i), INADDR_BROADCAST_N, DHCP_SPORT, DHCP_CPORT, dh,
+                     o - dh > 300 ? (size_t)(o - dh) : 300, 20);
 }
 
 /* Each history opens with a renewal that reaches its server: client 0 bound for an hour, T1, the ARP for the
@@ -887,9 +920,113 @@ static void test_stop_race(void)
     teardown(baseline);
 }
 
+/* One entry of option 121. */
+static void route121(unsigned bits, uint32_t dst, uint32_t gateway)
+{
+    uint8_t *o = g_opt121 + g_opt121_len;
+    unsigned n = (bits + 7) / 8;
+    o[0] = (uint8_t)bits;
+    memcpy(o + 1, &dst, n);
+    memcpy(o + 1 + n, &gateway, 4);
+    g_opt121_len += 5 + n;
+}
+
+/* A lease for client 0: the OFFER and the ACK, or past T2 of the one it holds the ACK to its broadcast REQUEST. The
+ * routes there are then, the default and the subnet left out. */
+static unsigned leased(struct ipv4_route_info *own, unsigned max)
+{
+    static uint8_t f[600];
+    if (g_f[0].nif.ip4.addr != 0) {
+        fz_clock_advance(3200000000000ull);
+        fz_run_work();
+    } else
+        fz_deliver(&g_f[0], f, (uint32_t)reply_to(0, f, DHCP_OFFER, 3600));
+    fz_run_work();
+    fz_deliver(&g_f[0], f, (uint32_t)reply_to(0, f, DHCP_ACK, 3600));
+    fz_run_work();
+    EXPECT(g_f[0].nif.ip4.addr == net_addr(0, 10));
+    static struct ipv4_route_info all[IPV4_ROUTES_MAX];
+    unsigned n = ipv4_route_list(all, IPV4_ROUTES_MAX), m = 0;
+    for (unsigned i = 0; i < n; i++)
+        if (all[i].mask != 0 && all[i].dst != net_addr(0, 0) && m < max)
+            own[m++] = all[i];
+    return m;
+}
+
+/* Option 121: its default in place of option 3's, a router reached by an on-link route, what is malformed, what is
+ * left when a lease without it follows, and when the client stops. */
+static void test_routes(void)
+{
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    g_benching = true;   /* the digest is not this test's */
+    setup(1);
+    struct ipv4_route_info r[IPV4_ROUTES_MAX];
+    const uint32_t gw = net_addr(0, 7), far_gw = IPV4_ADDR(172, 20, 0, 1);
+    fz_clock_advance(3600000000000ull);   /* the lease of setup's script ends */
+    fz_run_work();
+    EXPECT(g_f[0].nif.ip4.addr == 0);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 0 && g_f[0].nif.ip4.gateway == router(0));
+
+    /* The far router's own route comes last, and is needed first. */
+    route121(16, IPV4_ADDR(172, 30, 0, 0), far_gw);
+    route121(25, IPV4_ADDR(192, 168, 4, 128), gw);
+    route121(0, 0, gw);
+    route121(32, far_gw, 0);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 3 && g_f[0].nif.ip4.gateway == gw);
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        seen |= r[i].dst == far_gw && r[i].mask == 0xffffffffu && r[i].gateway == 0 ? 1 : 0;
+        seen |= r[i].dst == IPV4_ADDR(172, 30, 0, 0) && r[i].mask == htonl(0xffff0000u) && r[i].gateway == far_gw ? 2 : 0;
+        seen |= r[i].dst == IPV4_ADDR(192, 168, 4, 128) && r[i].mask == htonl(0xffffff80u) && r[i].gateway == gw ? 4 : 0;
+    }
+    EXPECT(seen == 7);
+
+    /* Bits past the prefix are dropped; no default in the option is no default at all. */
+    g_opt121_len = 0;
+    route121(20, IPV4_ADDR(172, 30, 31, 0), gw);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 1 && r[0].dst == IPV4_ADDR(172, 30, 16, 0) && g_f[0].nif.ip4.gateway == 0);
+    /* A route by a router on no link is not added; the lease is taken all the same. */
+    route121(8, IPV4_ADDR(11, 0, 0, 0), IPV4_ADDR(203, 0, 113, 1));
+    harness_klog_min = KLOG_ERROR + 1;
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 1);
+    /* Cut short, or longer than an address: option 3 stands, and no route is taken. */
+    g_opt121_len--;
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 0 && g_f[0].nif.ip4.gateway == router(0));
+    g_opt121_len = 0;
+    route121(24, IPV4_ADDR(172, 30, 1, 0), gw);
+    g_opt121[0] = 33;
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 0 && g_f[0].nif.ip4.gateway == router(0));
+    /* Nine: the first eight. */
+    g_opt121_len = 0;
+    for (unsigned k = 0; k < 9; k++)
+        route121(8, IPV4_ADDR(20 + k, 0, 0, 0), gw);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 8 && g_f[0].nif.ip4.gateway == 0);
+    /* A lease without them takes them away; so does the client's end. */
+    g_opt121_len = 0;
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 0 && g_f[0].nif.ip4.gateway == router(0));
+    route121(8, IPV4_ADDR(20, 0, 0, 0), gw);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 1);
+    fz_clock_advance(3600000000000ull);   /* past the lease's end, no server answering */
+    fz_run_work();
+    static struct ipv4_route_info all[IPV4_ROUTES_MAX];
+    EXPECT(g_f[0].nif.ip4.addr == 0 && ipv4_route_list(all, IPV4_ROUTES_MAX) == 0);
+    EXPECT(leased(r, IPV4_ROUTES_MAX) == 1);
+    dhcp_client_stop(&g_f[0].nif);
+    g_running[0] = false;
+    unsigned n = ipv4_route_list(all, IPV4_ROUTES_MAX);
+    for (unsigned i = 0; i < n; i++)
+        EXPECT(all[i].dst != IPV4_ADDR(20, 0, 0, 0));
+    g_opt121_len = 0;
+    teardown(baseline);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "dhcp digest", test_digest },
     { "dhcp stop race", test_stop_race },
+    { "dhcp routes", test_routes },
 };
 
 int main(void)

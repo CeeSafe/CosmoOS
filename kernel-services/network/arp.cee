@@ -46,6 +46,7 @@ extern "C" {
         mac: [u8; 6];
         complete: bool;
         ifname: [u8; 8];
+        fixed: bool;
     }
     struct arp_stats {
         requests_sent: u64;
@@ -105,6 +106,7 @@ const ARP_TABLE_SIZE: usize = 64;
 /// netif.h's NETIF_UP; errno.h's codes.
 const NETIF_UP: u32 = 1;
 const ENOMEM: i32 = 12;
+const ENOSPC: i32 = 28;
 const ENETUNREACH: i32 = 101;
 const EINPROGRESS: i32 = 115;
 /// INADDR_BROADCAST_N: 255.255.255.255, the same in either byte order.
@@ -129,6 +131,7 @@ struct Entry {
     ip: u32; // network order, as nif->ip4.addr
     mac: [u8; 6];
     state: u8;
+    fixed: bool; // set by hand (arp_set): it neither ages nor changes by what is heard, and is never evicted
     updatedNs: u64;
     pending: usize; // an mbuf the entry owns, parked until the neighbour answers; 0 for none
     tries: u32;
@@ -136,7 +139,8 @@ struct Entry {
 }
 
 @constant
-fn freeEntry() -> Entry => Entry { ip: 0, mac: [0; 6], state: FREE, updatedNs: 0, pending: 0, tries: 0, nif: 0 };
+fn freeEntry() -> Entry =>
+    Entry { ip: 0, mac: [0; 6], state: FREE, fixed: false, updatedNs: 0, pending: 0, tries: 0, nif: 0 };
 
 /// The counters the table's lock covers; the others are atomics, counted outside it (as the C's __atomic_fetch_add).
 struct Table {
@@ -183,6 +187,7 @@ unsafe fn clear(e: borrow mut Entry) {
     e.ip = 0;
     e.mac = [0; 6];
     e.state = FREE;
+    e.fixed = false;
     e.updatedNs = 0;
     e.pending = 0;
     e.tries = 0;
@@ -199,7 +204,7 @@ unsafe fn allocate(t: borrow mut Table, ip: u32, nif: usize, evict: bool) -> usi
             victim = i;
             break;
         }
-        if (!evict) {
+        if (!evict || t.entries[i].fixed) {
             continue;
         }
         match (victim) {
@@ -229,6 +234,11 @@ unsafe fn allocate(t: borrow mut Table, ip: u32, nif: usize, evict: bool) -> usi
     t.count = t.count.wrappingAdd(1);
     return v;
 }
+
+fn isFixed(t: borrow Table, at: usize?) -> bool => match (at) {
+    Some(i) => t.entries[i].fixed,
+    null => false,
+};
 
 // ---- Packets ----
 
@@ -318,7 +328,7 @@ unsafe fn resolve(nif: *mut netif, ip: u32, mac: *mut u8, packet: *mut mbuf) -> 
                     }
                 }
                 null => {
-                    at = allocate(t, ip, key, true); // with eviction there is always a slot
+                    at = allocate(t, ip, key, true); // with eviction there is a slot, set entries being fewer
                     send_ = true;
                 }
             }
@@ -424,7 +434,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
                 null => { at = allocate(t, spa, key, false); } // null when the table is full
             }
         }
-        if (learn) {
+        if (learn && !isFixed(t, at)) {
             match (at) {
                 Some(i) => {
                     let e = borrow mut t.entries[i];
@@ -491,6 +501,7 @@ unsafe fn list(out: *mut arp_info, max: u32) -> u32 {
             o.ip = e.ip;
             let complete = isState(e, REACHABLE);
             o.complete = complete;
+            o.fixed = e.fixed;
             o.mac = if (complete) e.mac else [0; 6];
             // strlcpy into the record: the name's bytes before its NUL, at most 7, then zeros.
             let name = Ptr.toBorrow(e.nif as *netif).name;
@@ -506,6 +517,47 @@ unsafe fn list(out: *mut arp_info, max: u32) -> u32 {
         n += 1;
     }
     return n;
+}
+
+/// How many entries may be set by hand: the rest stay for the neighbours that are asked for.
+const FIXED_MAX: u32 = 32;
+
+/// A neighbour set by hand (`arp -s`), for good or, without `fixed`, until it ages: -ENETUNREACH on an interface that is
+/// down, -ENOSPC past FIXED_MAX. What waited for it goes out.
+/// Safety: `nif` is a registered interface; `mac` points to ETH_ALEN bytes.
+@export("arp_set")
+unsafe fn set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32 {
+    var pending: usize = 0;
+    {
+        var guard = TABLE.lock();
+        let t = guard.data();
+        if (!isUp(nif as *netif)) {
+            return -ENETUNREACH;
+        }
+        var n: u32 = 0;
+        for (i in 0..ARP_TABLE_SIZE) {
+            n += if (t.entries[i].fixed) 1 else 0;
+        }
+        let key = nif as usize;
+        var at = find(t, key, ip);
+        if (fixed && n >= FIXED_MAX && !isFixed(t, at)) {
+            return -ENOSPC;
+        }
+        if (at == null) {
+            at = allocate(t, ip, key, true);
+        }
+        let e = borrow mut t.entries[at!];
+        e.mac[..].copyFrom(Slice.fromRaw(mac, ETH_ALEN));
+        e.state = REACHABLE;
+        e.fixed = fixed;
+        e.updatedNs = clock_now_ns();
+        pending = e.pending;
+        e.pending = 0;
+    }
+    if (pending != 0) {
+        ether_output(nif, pending as *mut mbuf, mac, ETH_P_IP);
+    }
+    return 0;
 }
 
 /// Safety: `nif` is a registered interface.
@@ -628,7 +680,7 @@ unsafe fn age(now: u64) {
                 continue;
             }
             if (isState(borrow t.entries[i], REACHABLE)) {
-                if (delta(now, t.entries[i].updatedNs) > ARP_REACHABLE_NS) {
+                if (!t.entries[i].fixed && delta(now, t.entries[i].updatedNs) > ARP_REACHABLE_NS) {
                     clear(mut t.entries[i]);
                     t.count = t.count.wrappingSub(1);
                 }

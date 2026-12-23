@@ -237,19 +237,20 @@ static int show_route(int family, const char *dev)
         const struct cosmo_netctl_route *r = &g_routes[i];
         if (dev != NULL && strncmp(r->ifname, dev, sizeof(r->ifname)) != 0)
             continue;
-        char d[16], g[16], s[16];
+        char d[24], g[16], s[16];
         inet_ntop(AF_INET, &r->dst, d, sizeof(d));
+        snprintf(d + strlen(d), sizeof(d) - strlen(d), "/%u", prefix_of(r->mask));
         inet_ntop(AF_INET, &r->gateway, g, sizeof(g));
         inet_ntop(AF_INET, &r->src, s, sizeof(s));
         if (r->flags & COSMO_NETCTL_RT_GATEWAY) {
             /* DHCP's while the interface holds the lease and the lease names this router. */
             const struct cosmo_netctl_if *f = if_named(r->ifname);
             const struct cosmo_netctl_lease *l = f ? lease_of(r->ifname, f->addr, f->mask) : NULL;
-            printf("default via %s dev %.8s proto %s src %s\n", g, r->ifname,
+            printf("%s via %s dev %.8s proto %s src %s\n", r->mask != 0 ? d : "default", g, r->ifname,
                    l != NULL && l->router == r->gateway ? "dhcp" : "static", s);
-        }
-        else
-            printf("%s/%u dev %.8s proto kernel scope link src %s\n", d, prefix_of(r->mask), r->ifname, s);
+        } else   /* the interface's own subnet, or one added by hand */
+            printf("%s dev %.8s proto %s scope link src %s\n", d, r->ifname,
+                   (r->src & r->mask) == r->dst ? "kernel" : "static", s);
     }
     return 0;
 }

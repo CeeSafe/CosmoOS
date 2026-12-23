@@ -433,7 +433,7 @@ at the system's first boot and kept; logins are root's, by public key alone
 with job control when the client asks for one. The live image runs no ssh
 server.
 
-## netcfg (`userland/system/netcfg.c`; roadmap M4)
+## netcfg (`userland/system/netcfg.cee`; roadmap M4)
 
 DNS for user space without a resolver in the kernel. The kernel's DHCP
 client holds each interface's lease (docs/kernel-services/network/design.md,
@@ -449,8 +449,16 @@ interface configured from fw_cfg, or no DHCP server) leaves the file as
 it was and exits 1. `netcfg show` prints the leases: state, address and
 prefix, gateway, server, lease, T1/T2 and the time left, DNS servers,
 and the host name a lease carries.
-The file is written once per boot: a renewal that changed the servers is
-picked up at the next boot (or another `netcfg`).
+
+**While the machine runs** (NET-13). The service `netcfg`
+(`/etc/svc/netcfg`: `netcfg --watch`, privileges `net sys_admin`) looks at
+the leases every 30 seconds (`--watch S`) and writes either file only when
+what the leases say has changed since it last looked, so that a file
+edited by hand keeps the edit until a server says something new. A lease
+that comes after `/etc/rc` stopped waiting is picked up the same way, and
+one that ends leaves the files as they are. It polls because the control
+device has nothing to wait on; a change of name servers is announced
+hours before the old ones go, and half a minute is soon enough.
 
 **The host name** (shell completeness S1). A lease whose server named the
 machine (DHCP option 12, netctl version 8; the kernel keeps only a name of

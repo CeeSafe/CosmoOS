@@ -1,0 +1,7 @@
+# /etc/resolv.conf and /etc/hostname kept in step with the DHCP leases: a
+# renewed lease can name other servers, and one can come after /etc/rc has
+# stopped waiting for it. net to read the leases, sys_admin to name the
+# machine.
+exec /sbin/netcfg --watch
+privileges net sys_admin
+restart always
