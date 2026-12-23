@@ -37,4 +37,7 @@ boot's TCP, not only the two tests, passes the place where the numbers wrap:
 
 ## Validation
 
-@@VALIDATION@@
+The four boots above ran whole, with every self-test, under QEMU's emulation. The
+host tests pass, `check-docs` passes and no tree gains a line of C. The change is
+to two self-tests and a tool, so the release image and the installed-system tests
+were left to CI.
