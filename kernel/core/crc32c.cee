@@ -39,18 +39,38 @@ const TABLE: [u32; 256] = [
     0x79B737BA, 0x8BDCB4B9, 0x988C474D, 0x6AE7C44E, 0xBE2DA0A5, 0x4C4623A6, 0x5F16D052, 0xAD7D5351,
 ];
 
-/// Continues a CRC over `len` more bytes; crc32c_update(0, ...) starts one.
+/// `n` bytes, the first in `v`'s low end, taken into the CRC in `v`'s low half: each step shifts one out and the table's
+/// word in.
+fn steps(v: u64, n: u32) -> u64 {
+    var c = v;
+    for (step in 0..n) {
+        c = TABLE[truncate<usize>(c & 0xff)] as u64 ^ (c >> 8);
+    }
+    return c;
+}
+
+/// Continues a CRC over `len` more bytes; crc32c_update(0, ...) starts one. The bytes are read eight at a time: one
+/// at a time, each byte's read and the table's evict each other where the two pages share a slot of a direct-mapped
+/// TLB, as QEMU's is (TEST-29), and the checksum took half as long again.
 /// Safety: `data` points to `len` readable bytes (any, when `len` is 0).
 @export("crc32c_update")
 unsafe fn update(crc: u32, data: *void, len: usize) -> u32 {
     let bytes = data as *u8;
-    var c = crc ^ 0xFFFFFFFF;
+    var c = (crc ^ 0xFFFFFFFF) as u64;
     var i: usize = 0;
-    while (i < len) {
-        c = TABLE[((c ^ bytes.add(i).read() as u32) & 0xff) as usize] ^ (c >> 8);
+    while (i < len && (bytes.add(i) as usize & 7) != 0) {
+        c = steps(c ^ bytes.add(i).read() as u64, 1);
         i += 1;
     }
-    return c ^ 0xFFFFFFFF;
+    while (len - i >= 8) {
+        c = steps(c ^ (bytes.add(i) as *u64).read(), 8); // little-endian, as both architectures are
+        i += 8;
+    }
+    while (i < len) {
+        c = steps(c ^ bytes.add(i).read() as u64, 1);
+        i += 1;
+    }
+    return truncate<u32>(c) ^ 0xFFFFFFFF;
 }
 
 /// Safety: as update.

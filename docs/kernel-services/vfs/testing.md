@@ -29,6 +29,8 @@ including the first inode of L1 index 1 and the last representable
 inode; `cfs_map_block` over three runs including the hole beyond them.
 `tests/host/test_crypto.c` gained `crc32c`: the `123456789` vector,
 the empty string, 32 zero bytes, and incremental equals one-shot.
+`crc32c-words` holds it to a checksum made a bit at a time, for every start
+within a word, every length up to 128 bytes and cuts of each.
 
 `tests/host/test_memdev.c` holds `/dev/null` and `/dev/zero` (`memdev.cee`, roadmap 2.0 SA7) to a digest
 recorded from the C it replaced: `memdev_init` with its `ramfs_mkchr` calls failing now and then and its warnings,

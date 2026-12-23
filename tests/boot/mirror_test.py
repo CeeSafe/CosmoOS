@@ -46,6 +46,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import install_test  # noqa: E402
 from install_test import Boot, Fail, need, EXIT_SUCCESS  # noqa: E402
 from pci_hotplug_test import Qmp, wait_line  # noqa: E402
 
@@ -108,10 +109,12 @@ def scrub_clean(b, what):
     return time.monotonic() - t0
 
 
-def boot(work, image, name, extra, timeout, qmp_path=None):
+def boot(work, image, name, extra, timeout, qmp_path=None, nvram=None):
     if qmp_path:
         extra += f" -qmp unix:{qmp_path},server=on,wait=off"
     env = {"QEMU_DISKS": "boot", "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") + " " + extra).strip()}
+    if nvram:
+        env["QEMU_VARS"] = nvram
     return Boot(name, image, work, env, timeout)
 
 
@@ -357,12 +360,22 @@ def booted_set(b, sizes, what):
 
 
 def esp_pair(work):
+    # f behind e in the firmware's own order: on q35's second SATA port (a
+    # virtio-blk disk comes before the SATA controller's), and on virt the
+    # second virtio-blk disk. The boot entries then decide between them.
     e, f = disk(work, "e"), disk(work, "f")
-    return e, f, f"-drive if=none,id=dx,format=raw,file={f} -device virtio-blk-pci,drive=dx"
+    dev = "ide-hd,bus=ide.1" if os.environ.get("QEMU_ARCH", "x86_64") == "x86_64" else "virtio-blk-pci"
+    return e, f, f"-drive if=none,id=dx,format=raw,file={f} -device {dev},drive=dx"
 
 
 def esp_boot(args, image, what, extra=""):
-    b = boot(args.workdir, image, what, extra, args.timeout)
+    # The firmware's variables last from boot to boot in one store, as a
+    # machine's do. Without it OVMF keeps them on each disk's own ESP
+    # (NvVars), and with two disks which one's it reads decides the boot.
+    nvram = os.path.join(args.workdir, "esp-vars.fd")
+    if not os.path.exists(nvram):
+        install_test.firmware_vars(nvram)
+    b = boot(args.workdir, image, what, extra, args.timeout, nvram=nvram)
     b.wait_prompt("the first prompt")
     root_checked(b, what)
     return b

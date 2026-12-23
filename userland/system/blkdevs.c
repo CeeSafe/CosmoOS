@@ -11,9 +11,9 @@
 struct cosmo_blkctl_dev g_blkdevs[BLKDEVS_MAX];
 unsigned g_nblkdevs;
 
+#define BLK_IO (32u * 1024u)   /* a command's most: cosmo-upgrade runs on the release it replaces; v1.1.3 takes no more */
 static int g_ctl = -1;
-static uint8_t g_io[sizeof(struct cosmo_blkctl) + COSMO_BLKCTL_IO_MAX];   /* a FORMAT's label, a WRITE's data */
-static uint8_t g_res[COSMO_BLKCTL_IO_MAX];   /* a READ's data (and the list): IO_MAX since c423d30b */
+static uint8_t g_io[sizeof(struct cosmo_blkctl) + BLK_IO], g_res[64 * 1024];   /* a command and its data; its result (the list) */
 
 /* One command, its data after the struct; its result into g_res. The
  * result's length or -errno. /dev/blkctl is opened by the first command,
@@ -75,10 +75,10 @@ const struct cosmo_blkctl_dev *blkdevs_find(const char *name)
 
 int blkdevs_read(const struct cosmo_blkctl_dev *d, uint64_t lba, uint64_t count, void *buf)
 {
-    if (d->sector_size == 0 || d->sector_size > COSMO_BLKCTL_IO_MAX || lba > d->sectors || count > d->sectors - lba)
+    if (d->sector_size == 0 || d->sector_size > BLK_IO || lba > d->sectors || count > d->sectors - lba)
         return -EINVAL;
     uint8_t *p = buf;
-    uint32_t per = COSMO_BLKCTL_IO_MAX / d->sector_size;   /* sectors a read may carry: fits the 32-bit count */
+    uint32_t per = BLK_IO / d->sector_size;   /* sectors a read may carry: fits the 32-bit count */
     while (count > 0) {
         uint32_t n = count < per ? (uint32_t)count : per;
         size_t bytes = (size_t)n * d->sector_size;
@@ -97,10 +97,10 @@ int blkdevs_read(const struct cosmo_blkctl_dev *d, uint64_t lba, uint64_t count,
 
 int blkdevs_write(const struct cosmo_blkctl_dev *d, uint64_t lba, uint64_t count, const void *buf)
 {
-    if (d->sector_size == 0 || d->sector_size > COSMO_BLKCTL_IO_MAX || lba > d->sectors || count > d->sectors - lba)
+    if (d->sector_size == 0 || d->sector_size > BLK_IO || lba > d->sectors || count > d->sectors - lba)
         return -EINVAL;
     const uint8_t *p = buf;
-    uint32_t per = COSMO_BLKCTL_IO_MAX / d->sector_size;
+    uint32_t per = BLK_IO / d->sector_size;
     while (count > 0) {
         uint32_t n = count < per ? (uint32_t)count : per;
         size_t bytes = (size_t)n * d->sector_size;

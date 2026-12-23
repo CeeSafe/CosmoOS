@@ -159,7 +159,7 @@ cosmo$ cosmo-install --list
 NAME         DISK            SECTORS SECTOR  FLAGS
 vda          -               2097152    512
 ahci0p0      -                135168    512
-ahci0p0p1    ahci0p0          131072    512  boot partuuid=...
+ahci0p0p1    ahci0p0          131072    512  boot type=esp partuuid=...
 ```
 
 and on AArch64:
@@ -170,7 +170,7 @@ cosmo$ cosmo-install --list
 NAME         DISK            SECTORS SECTOR  FLAGS
 vda          -                135168    512
 vdb          -               2097152    512
-vda1         vda              131072    512  boot partuuid=...
+vda1         vda              131072    512  boot type=esp partuuid=...
 ```
 
 The live image's disk is the one with the `boot` partition (on x86-64

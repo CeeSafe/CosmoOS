@@ -8,8 +8,10 @@
 // mounts: one on a fixed disk (not behind USB or SD) that holds this loader's file and \cosmo\kernel.elf is a CosmoOS
 // copy, and one that no Boot#### names (its partition and that file) gets an entry, "CosmoOS", first in BootOrder. The
 // live stick thus registers the copy it installed the next time it starts, and an installed copy started once from
-// the firmware's menu registers itself. An entry that exists is left as it is, where BootOrder has it: the owner may
-// have put Windows first. A failure is logged and the boot goes on.
+// the firmware's menu registers itself. When this loader's own volume is such a copy it goes first, and another copy's
+// new entry goes right behind its entry: seeing a mirror's other disk, or a second system's, does not change which one
+// the next boot starts. An entry that exists is left as it is, where BootOrder has it: the owner may have put Windows
+// first. A failure is logged and the boot goes on.
 
 @header("loader.h")
 extern "C" {
@@ -56,12 +58,14 @@ extern "C" {
     fn load_option_file(p: *u8, len: usize, out: *mut u16, cap: usize) -> usize;
     fn load_option_starts(opt: *u8, len: usize, guid: *u8, file: *u16, n: usize) -> bool;
     fn load_option_build(out: *mut u8, cap: usize, hd: *u8, file: *u16, n: usize) -> usize;
-    fn load_option_order(old: *u8, len: usize, num: u16, out: *mut u8, cap: usize) -> usize;
+    fn load_option_order(old: *u8, len: usize, num: u16, after: u32, out: *mut u8, cap: usize) -> usize;
 }
 
 /// EFI_LOCATE_SEARCH_TYPE's ByProtocol.
 const BY_PROTOCOL: u32 = 2;
 const NOT_FOUND: u64 = 0x800000000000000E;
+/// No Boot#### number.
+const NO_ENTRY: u32 = 0x10000;
 /// EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS, as Boot#### and BootOrder are stored.
 const VAR_ATTRS: u32 = 7;
 const FILE_MODE_READ: u64 = 1;
@@ -264,10 +268,11 @@ unsafe fn isOurs(rt: *mut Runtime, num: u16) -> bool {
                               s.fileLen);
 }
 
-/// The ESP whose hard-drive node STATE holds: named by an entry already, or given one, first in BootOrder.
-/// `current` is BootCurrent, or 0x10000 for none.
+/// The ESP whose hard-drive node STATE holds: named by an entry already, or given one, right behind the entry `after`
+/// in BootOrder, or first with NO_ENTRY. Its number, or NO_ENTRY when it has none. `current` is BootCurrent, or
+/// NO_ENTRY.
 /// Safety: as getVar.
-unsafe fn registerOne(rt: *mut Runtime, current: u32) {
+unsafe fn registerOne(rt: *mut Runtime, current: u32, after: u32) -> u32 {
     let s = st();
     setName("BootOrder".bytes(), 0);
     let rc = getVar(rt, borrow mut s.order as *mut [u8; 2048] as *mut u8, ORDER_CAP);
@@ -280,21 +285,21 @@ unsafe fn registerOne(rt: *mut Runtime, current: u32) {
         say("); none written for ".bytes());
         guidText(s.hd[0..42]);
         flush();
-        return;
+        return NO_ENTRY;
     }
     // An entry in BootOrder, or any other one below the first free number (one the owner took out of the order).
-    var found: u32 = 0x10000;
+    var found: u32 = NO_ENTRY;
     var i: usize = 0;
-    while (i + 2 <= s.orderLen && found == 0x10000) {
+    while (i + 2 <= s.orderLen && found == NO_ENTRY) {
         let num = (s.order[i] as u16) | ((s.order[i + 1] as u16) << 8);
         if (isOurs(rt, num)) {
             found = num as u32;
         }
         i += 2;
     }
-    var free: u32 = 0x10000;
+    var free: u32 = NO_ENTRY;
     var n: u32 = 0;
-    while (n < 0x10000 && found == 0x10000 && free == 0x10000) {
+    while (n < NO_ENTRY && found == NO_ENTRY && free == NO_ENTRY) {
         setName("".bytes(), truncate<u16>(n));
         let r = getVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, OPT_CAP);
         if (r == NOT_FOUND) {
@@ -304,7 +309,7 @@ unsafe fn registerOne(rt: *mut Runtime, current: u32) {
         }
         n += 1;
     }
-    if (found != 0x10000) {
+    if (found != NO_ENTRY) {
         say("boot entry: CosmoOS on partition ".bytes());
         guidText(s.hd[0..42]);
         say(" is Boot".bytes());
@@ -313,24 +318,24 @@ unsafe fn registerOne(rt: *mut Runtime, current: u32) {
             say(", which started this boot".bytes());
         }
         flush();
-        return;
+        return found;
     }
-    if (free == 0x10000) {
+    if (free == NO_ENTRY) {
         say("boot entry: no Boot#### free; none written for ".bytes());
         guidText(s.hd[0..42]);
         flush();
-        return;
+        return NO_ENTRY;
     }
     let num = truncate<u16>(free);
     let len = load_option_build(borrow mut s.opt as *mut [u8; 4096] as *mut u8, OPT_CAP, borrow s.hd as *[u8; 42] as *u8,
                                 borrow s.file as *[u16; 256] as *u16, s.fileLen);
-    let olen = load_option_order(borrow s.order as *[u8; 2048] as *u8, s.orderLen, num,
+    let olen = load_option_order(borrow s.order as *[u8; 2048] as *u8, s.orderLen, num, after,
                                  borrow mut s.newOrder as *mut [u8; 2050] as *mut u8, ORDER_CAP + 2);
     if (len == 0 || olen == 0) {
         say("boot entry: the entry does not fit; none written for ".bytes());
         guidText(s.hd[0..42]);
         flush();
-        return;
+        return NO_ENTRY;
     }
     setName("".bytes(), num);
     var w = setVar(rt, borrow mut s.opt as *mut [u8; 4096] as *mut u8, len);
@@ -351,14 +356,21 @@ unsafe fn registerOne(rt: *mut Runtime, current: u32) {
         hex(w, 16, false);
         say(")".bytes());
         flush();
-        return;
+        return NO_ENTRY;
     }
     say("boot entry: Boot".bytes());
     hex(num as u64, 4, true);
     say(" added: CosmoOS on partition ".bytes());
     guidText(s.hd[0..42]);
-    say(", first in BootOrder".bytes());
+    if (after == NO_ENTRY) {
+        say(", first in BootOrder".bytes());
+    } else {
+        say(", behind Boot".bytes());
+        hex(after as u64, 4, true);
+        say(" in BootOrder".bytes());
+    }
     flush();
+    return num as u32;
 }
 
 /// Whether `root` holds the file `path` (zero-terminated).
@@ -428,6 +440,15 @@ unsafe fn bootPartitionGuid(systab: *mut SystemTable, device: *mut void, out: *m
     return true;
 }
 
+/// Whether the volume on `h` is a CosmoOS copy on a fixed disk; its hard-drive node into STATE.
+/// Safety: as isCopy and st().
+unsafe fn fixedCopy(bs: *mut Boot, h: *mut void) -> bool {
+    var len: usize = 0;
+    let p = pathOf(bs, h, mut len);
+    return !p.isNull() && len > 0 && load_option_disk(p, len, borrow mut st().hd as *mut [u8; 42] as *mut u8) == 1 &&
+        isCopy(bs, h);
+}
+
 /// Gives each CosmoOS copy on a fixed disk the firmware mounts a boot entry, when it has none (the file's comment).
 /// Safety: `systab` is the firmware's system table and `image` this loader's handle, in boot services.
 @export("boot_entry_register")
@@ -460,7 +481,7 @@ unsafe fn register(systab: *mut SystemTable, image: *mut void) {
         return;
     }
     s.file[s.fileLen] = 0;
-    var current: u32 = 0x10000;
+    var current: u32 = NO_ENTRY;
     var cur = [0u8; 2];
     setName("BootCurrent".bytes(), 0);
     if (getVar(rt, borrow mut cur as *mut [u8; 2] as *mut u8, 2) == 0 && s.size == 2) {
@@ -476,15 +497,17 @@ unsafe fn register(systab: *mut SystemTable, image: *mut void) {
                borrow mut count as *mut u64, borrow mut handles as *mut *mut *mut void) != 0 || handles.isNull()) {
         return;
     }
+    // This loader's own volume first, when it is a copy: the others' entries go behind its.
     let list = Slice.fromRaw(handles as **mut void, truncate<usize>(count));
+    let home = li.DeviceHandle;
+    var mine = NO_ENTRY;
+    if (fixedCopy(bs, home)) {
+        mine = registerOne(rt, current, NO_ENTRY);
+    }
     var i: usize = 0;
     while (i < list.length) {
-        let h = list[i];
-        var len: usize = 0;
-        let p = pathOf(bs, h, mut len);
-        if (!p.isNull() && len > 0 && load_option_disk(p, len, borrow mut s.hd as *mut [u8; 42] as *mut u8) == 1
-            && isCopy(bs, h)) {
-            registerOne(rt, current);
+        if (list[i] != home && fixedCopy(bs, list[i])) {
+            registerOne(rt, current, mine);
         }
         i += 1;
     }

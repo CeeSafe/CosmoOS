@@ -746,14 +746,17 @@ def stage_alongside(args, results):
                    f"{data} NTFS 458 -> 300 MiB (it can go to {smallest}), consistent to ntfsresize, /big.bin intact; "
                    f"--free on {dev}: esp {f5}-{l5}, root {f6}-{l6})")
     # The live system again, the disk attached: its loader finds the new ESP
-    # and gives it an entry, first in BootOrder.
+    # and gives it an entry, behind the live disk's own: QEMU's is a fixed
+    # disk, so it is a copy too (a USB stick is not, and the new ESP's
+    # entry is then first).
     b = Boot("alongside-entry", image, work, env, args.timeout)
     try:
         b.wait_text(b"cmdline: ", 0, "the loader")
         b.wait_text(f"on partition {u5}".encode(), 0, "the boot entry for the new ESP")
         b.wait_text(b"\n", 0, "the boot entry's line")
         time.sleep(0.5)
-        e = need(b.text(), rf"^boot entry: Boot([0-9A-F]{{4}}) added: CosmoOS on partition {u5}, first in BootOrder$",
+        e = need(b.text(), rf"^boot entry: Boot([0-9A-F]{{4}}) added: CosmoOS on partition {u5}, "
+                           r"behind Boot[0-9A-F]{4} in BootOrder$",
                  "the live system's boot entry for the installed copy")
         entry = e.group(1)
     finally:
