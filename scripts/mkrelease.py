@@ -31,7 +31,7 @@ RELEASE_DIR deletes nothing:
                                checks against the key it shipped with
                                (docs/guide/upgrading.md)
     cosmoos-ARCH-ports.tar     the ports repository (PORTS, `make
-                               server-ports`: OpenSSH, curl, git, nano;
+                               server-ports`: OpenSSH, curl, git, nano, tmux...;
                                docs/pkg/design.md, "Cross-built ports"),
                                its INDEX and packages as a tar, which
                                scripts/publish-repo.py adds to the

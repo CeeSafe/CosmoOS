@@ -79,6 +79,10 @@ include $(ROOT)/ports/mbedtls/mbedtls.mk
 include $(ROOT)/ports/tcc/tcc.mk
 include $(ROOT)/ports/ncurses/ncurses.mk
 include $(ROOT)/ports/nano/nano.mk
+include $(ROOT)/ports/libevent/libevent.mk
+include $(ROOT)/ports/tmux/tmux.mk
+include $(ROOT)/ports/sqlite/sqlite.mk
+include $(ROOT)/ports/valkey/valkey.mk
 include $(ROOT)/ports/curl/curl.mk
 include $(ROOT)/ports/git/git.mk
 include $(ROOT)/tools/clang-eval/clang.mk

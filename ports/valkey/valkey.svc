@@ -1,0 +1,6 @@
+# The Valkey server (the valkey package's). Not started until it is a service
+# here: cp /usr/share/svc/valkey /etc/svc/ && svc start valkey
+exec /bin/sh /etc/valkey-start
+after syslogd
+privileges none
+restart on-failure

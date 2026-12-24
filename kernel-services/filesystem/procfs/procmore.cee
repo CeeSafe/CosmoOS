@@ -1,9 +1,9 @@
 // procmore.cee - The texts of /proc's newer files, for procfs.cee (docs/kernel-services/filesystem/procfs/design.md,
-// "The memory map" and "/proc/sys"), in CeeSafe: a process's memory map, and the values under /proc/sys that Linux
+// "The memory map" and "/proc/sys"), in CeeSafe: a process's memory map, what of it is in memory, and the values under /proc/sys that Linux
 // programs read before they start.
 
 @header(
-    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/random.h", "kernel/spinlock.h",
+    "arch/mmu.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/page.h", "kernel/process.h", "kernel/random.h", "kernel/spinlock.h",
     "kernel/string.h",
     "kernel/utsns.h", "kernel/version.h", "kernel/vfs.h", "kernel/vmm.h",
 )
@@ -30,7 +30,15 @@ extern "C" {
         fmap: *mut vm_file_map;
         name: *CChar;
     }
+    struct arch_mmu_context;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    struct page {
+        flags: u32;
+        refcount: AtomicU32;
+    }
     struct vm_space {
+        mmu: arch_mmu_context;
         regions: list_node;
         lock: spinlock_t;
     }
@@ -47,6 +55,13 @@ extern "C" {
     const PROT_WRITE: u32 = 2;
     @cvalue("VM_PROT_EXEC")
     const PROT_EXEC: u32 = 4;
+    @cvalue("PG_PAGECACHE")
+    const PG_PAGECACHE: u32 = 128;
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context, va: usize, pa: *mut u64, prot: *mut u32, cache: *mut vm_cache_t, size: *mut usize,
+    ) -> bool;
+    fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
+    fn phys_to_page(pa: u64) -> *mut page;
     @cvalue("HANDLE_TABLE_MAX")
     const OPEN_MAX: u32 = 65536;
     @cvalue("COSMO_NGROUPS_MAX")
@@ -161,11 +176,121 @@ fn writeArea(w: borrow mut TextWriter, a: borrow Area) {
     w.byte(10);
 }
 
-/// The memory map of `p` as Linux's /proc/<pid>/maps: its length, with the text (the caller's to kfree) in `out`; an
-/// errno. A file's mapping has its device and inode and no path, because a vnode keeps no name.
+/// What of an area is in memory, in pages: clean and dirty ones that somebody else has too, and those that are this
+/// process's alone; those of no file; and the sum of each page's share, in 4096ths, when all who have it divide it.
+struct Held {
+    sharedClean: u64;
+    sharedDirty: u64;
+    ownClean: u64;
+    ownDirty: u64;
+    plain: u64;
+    share: u64;
+}
+
+const PAGE: u64 = 4096;
+/// How many pages are looked at under the space's lock at once.
+const LOOK: u32 = 128;
+
+/// What of `p`'s memory from `base` to `end` is there. A page that only a fork left with two processes is shared until
+/// one of them writes it; a file's page is dirty once this mapping may write it, which its first write there is what
+/// allows. What has changed since the areas were copied is counted as it is now.
+/// Safety: `p` is a live process; thread context, no lock held.
+unsafe fn measure(p: *mut process, base: u64, end: u64) -> Held {
+    var h = Held { sharedClean: 0, sharedDirty: 0, ownClean: 0, ownDirty: 0, plain: 0, share: 0 };
+    let proc = Ptr.toBorrowMut(p);
+    var va = base;
+    while (va < end) {
+        let s = spin_lock_irqsave(borrow mut proc.lock as *mut spinlock_t);
+        if (proc.space.isNull()) {
+            spin_unlock_irqrestore(borrow mut proc.lock as *mut spinlock_t, s);
+            return h;
+        }
+        let space = Ptr.toBorrowMut(proc.space);
+        let vs = spin_lock_irqsave(borrow mut space.lock as *mut spinlock_t);
+        let mmu = borrow mut space.mmu as *mut arch_mmu_context as *arch_mmu_context;
+        var looked: u32 = 0;
+        while (va < end && looked < LOOK) {
+            looked += 1;
+            var pa: u64 = 0;
+            var prot: u32 = 0;
+            if (!arch_mmu_query(
+                mmu, truncate<usize>(va), borrow mut pa as *mut u64, borrow mut prot as *mut u32, 0 as *mut vm_cache_t,
+                0 as *mut usize,
+            )) {
+                let skip = arch_mmu_absent_span(mmu, truncate<usize>(va)) as u64;
+                va += if (skip < PAGE) PAGE else skip;
+                continue;
+            }
+            va += PAGE;
+            let frame = phys_to_page(pa);
+            if (frame.isNull()) {
+                continue;
+            }
+            let f = Ptr.toBorrow(frame as *page);
+            let file = (f.flags & PG_PAGECACHE) != 0;
+            let refs = f.refcount.load() - (if (file && f.refcount.load() > 1) 1 else 0); // the cache's own
+            let dirty = !file || (prot & PROT_WRITE) != 0;
+            if (refs > 1) {
+                if (dirty) { h.sharedDirty += 1; } else { h.sharedClean += 1; }
+            } else {
+                if (dirty) { h.ownDirty += 1; } else { h.ownClean += 1; }
+            }
+            h.plain += if (file) 0 else 1;
+            h.share += PAGE / (if (refs > 1) refs as u64 else 1);
+        }
+        spin_unlock_irqrestore(borrow mut space.lock as *mut spinlock_t, vs);
+        spin_unlock_irqrestore(borrow mut proc.lock as *mut spinlock_t, s);
+    }
+    return h;
+}
+
+/// The lines smaps has under one of maps' own.
+const DETAIL: usize = 12 * 28 + 64;
+
+/// Linux's names, each with its number in KiB in the same column.
+fn writeHeld(w: borrow mut TextWriter, a: borrow Area, h: borrow Held) {
+    let there = h.sharedClean + h.sharedDirty + h.ownClean + h.ownDirty;
+    writeSize(mut w, "Size:", (a.end - a.base) / 1024);
+    writeSize(mut w, "KernelPageSize:", 4);
+    writeSize(mut w, "MMUPageSize:", 4);
+    writeSize(mut w, "Rss:", there * 4);
+    writeSize(mut w, "Pss:", h.share / 1024);
+    writeSize(mut w, "Shared_Clean:", h.sharedClean * 4);
+    writeSize(mut w, "Shared_Dirty:", h.sharedDirty * 4);
+    writeSize(mut w, "Private_Clean:", h.ownClean * 4);
+    writeSize(mut w, "Private_Dirty:", h.ownDirty * 4);
+    writeSize(mut w, "Referenced:", there * 4);
+    writeSize(mut w, "Anonymous:", h.plain * 4);
+    w.text("VmFlags:");
+    w.text(if ((a.prot & PROT_READ) != 0) " rd" else "");
+    w.text(if ((a.prot & PROT_WRITE) != 0) " wr" else "");
+    w.text(if ((a.prot & PROT_EXEC) != 0) " ex" else "");
+    w.text(if (a.shared) " sh" else "");
+    w.text(" mr mw me\n");
+}
+
+fn writeSize(w: borrow mut TextWriter, name: StringView, kib: u64) {
+    let start = w.wanted();
+    w.text(name);
+    var digits: usize = 1;
+    var left = kib / 10;
+    while (left != 0) {
+        digits += 1;
+        left /= 10;
+    }
+    while (w.wanted() - start < 24 - (if (digits < 8) digits else 8)) {
+        w.byte(32);
+    }
+    w.decimal(kib);
+    w.text(" kB\n");
+}
+
+/// The memory map of `p` as Linux's /proc/<pid>/maps, or with `detail` as its smaps: its length, with the text (the
+/// caller's to kfree) in `out`; an errno. A file's mapping has its device and inode and no path, because a vnode keeps
+/// no name.
 /// Safety: `p` is a live process; `out` is writable; thread context.
 @export("procmore_maps")
-unsafe fn maps(p: *mut process, out: *mut *mut CChar) -> i32 {
+unsafe fn maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32 {
     var room: usize = 64;
     for (attempt in 0..8) {
         let _ = attempt;
@@ -184,7 +309,7 @@ unsafe fn maps(p: *mut process, out: *mut *mut CChar) -> i32 {
             room = n + 16;
             continue;
         }
-        let size = n * LINE + 1;
+        let size = n * (LINE + (if (detail) DETAIL else 0)) + 1;
         let text = kmalloc(size, 0) as *mut u8;
         if (text.isNull()) {
             kfree(areas as *mut void);
@@ -192,7 +317,12 @@ unsafe fn maps(p: *mut process, out: *mut *mut CChar) -> i32 {
         }
         var w = TextWriter.create(SliceMut.fromRaw(text, size));
         for (i in 0usize..n) {
-            writeArea(mut w, Ptr.toBorrow(areas.add(i) as *Area));
+            let a = Ptr.toBorrow(areas.add(i) as *Area);
+            writeArea(mut w, a);
+            if (detail) {
+                let h = measure(p, a.base, a.end);
+                writeHeld(mut w, a, borrow h);
+            }
         }
         let len = w.wanted();
         kfree(areas as *mut void);

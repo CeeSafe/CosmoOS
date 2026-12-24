@@ -1,0 +1,7 @@
+# tmux: the package (ports/tmux/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install tmux.mk makes, and are installed at the same path.
+# A package's version is dotted numbers, so tmux's 3.8a is 3.8.1 here.
+name: tmux
+version: 3.8.1
+summary: a terminal multiplexer: sessions that outlive the connection (tmux 3.8a)
+file: usr/bin/tmux 0755

@@ -241,6 +241,15 @@ shows its device and inode and no path, because a vnode keeps no name; the
 stack, the heap and the signal trampoline are named. The addresses are what
 address-space randomisation hides, so the open has `environ`'s rule (P5).
 
+`smaps` counts each region's pages besides, 128 at a time under the
+space's lock and stepping over what has no page table, so a reservation of
+terabytes costs no more than what is in it. A page is shared when another
+mapping holds its frame, which after a fork is until one of the two writes;
+one of no file is dirty by nature, and a file's is once this mapping may
+write it. Valkey and Redis read it before they start on ARM64: a kernel
+whose fork loses the dirty mark of a page would lose their data, and they
+refuse to run where they cannot find out.
+
 **`/proc/sys`** is a tree from one table of names. It is a second spelling
 of some of what `sysctl` says, which P2 is against, and is there for the
 programs that know no other: each file says this kernel's own value in
@@ -255,6 +264,6 @@ there is nothing to put in it that `sysctl` does not already hold with a
 curated name list; a second empty namespace is not observability.
 
 Also absent, each because the kernel does not keep the fact or cannot
-read it safely: `smaps`, and anything that would require
+read it safely: `pagemap`, and anything that would require
 holding a lock across a read of user-controlled length. The argument vector is kept, cut at 256 bytes
 (`PROCESS_CMDLINE_MAX`), at spawn and exec, and inherited by a fork.

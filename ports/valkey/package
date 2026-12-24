@@ -1,0 +1,11 @@
+# valkey: the package (ports/valkey/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install valkey.mk makes, and are installed at the same path.
+name: valkey
+version: 9.2.2
+summary: Valkey, the BSD-licensed server for Redis's protocol, and valkey-cli
+file: usr/bin/valkey-server 0755
+file: usr/bin/valkey-cli 0755
+file: usr/bin/valkey-benchmark 0755
+file: etc/valkey.conf 0644
+file: etc/valkey-start 0755
+file: usr/share/svc/valkey 0644

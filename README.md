@@ -51,7 +51,8 @@ machine, not on a computer you depend on.
   installs it beside the running one. A reboot runs it, and `--rollback`
   returns to the previous boot environment.
 - `pkg` installs signed packages from the project's repository. The
-  repository has OpenSSH 10.6, curl 8.23.0, git 2.56.1 and nano 9.3.
+  repository has OpenSSH 10.6, curl 8.23.0, git 2.56.1, nano 9.3,
+  tmux 3.8a, SQLite 3.55.0 and Valkey 9.2.2.
 - A C compiler on the system: `cc` is TinyCC with musl's headers and
   libraries, and builds static, dynamic and `dlopen` programs there.
 

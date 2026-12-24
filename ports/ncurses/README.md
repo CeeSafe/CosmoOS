@@ -21,15 +21,16 @@ A cross build in two passes over one source tree:
    installed or shipped.
 2. **For the target**, through BusyBox's `cc` wrapper: `configure
    --host=<arch>-linux-musl --enable-widec --disable-database
-   --with-fallbacks=xterm-256color,vt100,linux`, with no shared library,
+   --with-fallbacks=xterm-256color,tmux-256color,vt100,linux`, with no shared library,
    programs, tests, C++, Ada or manual pages, then `make libs`.
 
 There is no terminfo tree on the system. `--disable-database` with
-fallbacks compiles those three descriptions into the library
+fallbacks compiles those four descriptions into the library
 (`ncurses/fallback.c`, made by the first pass's `tic` and `infocmp`), and
 any other `TERM` is unknown to a program linked with it. `xterm-256color`
 is what an ssh client from macOS, Linux or Windows Terminal sends,
-`vt100` the least any terminal does, and `linux` the Linux console's.
+`tmux-256color` what tmux's panes are (`ports/tmux/`), `vt100` the least any
+terminal does, and `linux` the Linux console's.
 
 `libncursesw.a` and the public headers (`curses.h`, `term.h`,
 `termcap.h`, `unctrl.h`, `ncurses_dll.h`, and `ncurses.h` as a link to
