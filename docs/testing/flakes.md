@@ -5582,6 +5582,19 @@ boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
 the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
 a CI job's limit and this file only. The same job passed on main's next
 commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
+**Thirteenth sighting, 2026-12-24, and the cause:** CI, PR #631 at `41979770`
+(run 51510851083, job 159193095867, `encrypted root test (x86_64, snapshot
+pkgtx fsck)`), `test-fsck`'s `readonly-ro` boot, after 25 boots of that test
+had passed: `the last line at 2.5 s`. **Attributed:** two requests at once.
+edk2's virtio-rng driver waits until the ring's count of answers equals the
+one its request will have. The firmware's network code asks the same driver
+for four bytes from the functions of its timers. One that fires while the
+loader's 64 bytes are asked for moves the count past what the loader's
+request waits for, which then waits for ever: the last 4-byte request of
+every trace above is that one. The loader holds the timers off since
+`firmware-rng`; `tools/firmware-rng-probe.py --old` stops a loader this way
+in seconds ([report](../audit/2026-12-24-firmware-rng-report.md)). A stop
+here after that change is something else.
 
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 
