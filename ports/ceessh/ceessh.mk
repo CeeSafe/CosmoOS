@@ -9,9 +9,9 @@
 # scripts/fetch-pinned.py, from `dist/` in ceessh's repository, then
 # from this repository's pinned-sources release.
 
-CEESSH_VERSION := 0.1.1
-CEESSH_SHA256  := 180bc85b61edd530bc15dfe9d5601b4a3995db816ab13e8116cf56b7be50abed
-CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/08dd310bd14b0a2ed15beab5454f63acf0cbefa1/dist/ceessh-$(CEESSH_VERSION).tar.gz
+CEESSH_VERSION := 0.1.2
+CEESSH_SHA256  := c68fdbe2687ab12ad3e7dd34d6d6a5a2c8d59cf99125a38fe9aba49e5dffb733
+CEESSH_URL     := https://raw.githubusercontent.com/CeeSafe/ceessh/7513a34cbc94b7df8c3f33a97da1ec0c2ad74417/dist/ceessh-$(CEESSH_VERSION).tar.gz
 CEESSH_TAR     := $(PORTS_CACHE)/ceessh-$(CEESSH_VERSION).tar.gz
 
 # One build per architecture beside $(OUT), shared by the build variants.
