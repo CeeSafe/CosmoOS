@@ -343,7 +343,7 @@ unsafe fn ownNamed(path: *CChar) -> i32 {
     let dirs: [StringView; 2] = ["/dev/fd/", "/proc/self/fd/"];
     for (d in 0usize..2) {
         let dir = dirs[d].bytes();
-        if (s.length > dir.length && s.length <= dir.length + 4 && sameBytes(s[0..dir.length], dir)) {
+        if (s.length > dir.length && s.length <= dir.length + 5 && sameBytes(s[0..dir.length], dir)) {
             var n: i32 = 0;
             for (i in dir.length..s.length) {
                 if (s[i] < 48 || s[i] > 57) {

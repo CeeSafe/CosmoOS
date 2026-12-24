@@ -1,0 +1,453 @@
+// wallclock.cee - The wall clock: a base set by the RTC, settimeofday or an NTP step, and a rate that adjtimex steers.
+//
+// Wall time is a line through the last point the clock was set or steered at:
+//
+//     wall(m) = REAL_AT + (m - MONO_AT) * (1 + RATE / 2^32)
+//
+// with m the monotonic clock, which nothing here moves. RATE is 0 until something steers the clock. Readers take the
+// three words under a sequence count, lock-free and in any context; writers hold LOCK with interrupts off.
+//
+// Steering is Linux's (adjtimex(2), kernel/time/ntp.c), so that an NTP daemon made for it finds the loop it expects:
+//
+//   - a frequency correction, kept until changed;
+//   - an offset to work off: each second a fixed part of what is left (1 / 2^(2 + constant)), with the frequency
+//     learned from it by the phase-locked loop, or by the frequency-locked one when updates are far apart;
+//   - adjtime(3)'s offset, worked off at 500 us a second.
+//
+// While an offset is left, a timer moves the line's point once a second; without one the rate is constant and no timer
+// runs. The clock never goes backward by steering: the rate stays above zero. What Linux has and this has not: leap
+// seconds (STA_INS and STA_DEL are kept and nothing is inserted), a pulse-per-second source and a TAI offset that
+// CLOCK_TAI would use. tests/host/test_wallclock.c.
+
+@header("kernel/timer.h", "kernel/errno.h", "kernel/kmalloc.h")
+extern "C" {
+    struct timer;
+    @cvalue("sizeof(struct timer)")
+    const TIMER_SIZE: usize = 56;
+    fn clock_now_ns() -> u64;
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn kzalloc(size: usize) -> *mut void;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+}
+
+@header("arch/cpu.h")
+extern "C" {
+    fn arch_cpu_relax();
+}
+
+/// What adjtimex(2) reads and writes: struct timex's fields that mean something here, in its units.
+@repr(C)
+struct wallclock_adjust {
+    modes: u32;
+    status: u32;
+    /// us, or ns with STA_NANO.
+    offset: i64;
+    /// Parts per million, 16 bits below the point.
+    freq: i64;
+    maxerror: i64;
+    esterror: i64;
+    constant: i64;
+    tick: i64;
+    /// ADJ_SETOFFSET's step, in; the wall clock, out.
+    seconds: i64;
+    /// us, or ns with ADJ_NANO (in) or STA_NANO (out).
+    fraction: i64;
+}
+
+const SECOND: i64 = 1_000_000_000;
+
+// struct timex's modes and status bits (Linux's uapi/linux/timex.h).
+const ADJ_OFFSET: u32 = 0x0001;
+const ADJ_FREQUENCY: u32 = 0x0002;
+const ADJ_MAXERROR: u32 = 0x0004;
+const ADJ_ESTERROR: u32 = 0x0008;
+const ADJ_STATUS: u32 = 0x0010;
+const ADJ_TIMECONST: u32 = 0x0020;
+const ADJ_SETOFFSET: u32 = 0x0100;
+const ADJ_MICRO: u32 = 0x1000;
+const ADJ_NANO: u32 = 0x2000;
+const ADJ_TICK: u32 = 0x4000;
+const ADJ_ADJTIME: u32 = 0x8000;         // the call is adjtime(3)'s: with ADJ_OFFSET alone,
+const ADJ_OFFSET_READONLY: u32 = 0x2000; // or with this, which only reads what is left
+const STA_PLL: u32 = 0x0001;
+const STA_FLL: u32 = 0x0008;
+const STA_UNSYNC: u32 = 0x0040;
+const STA_FREQHOLD: u32 = 0x0080;
+const STA_NANO: u32 = 0x2000;
+const STA_MODE: u32 = 0x4000;
+const STA_READ_ONLY: u32 = 0xff00;
+
+const TIME_OK: i32 = 0;
+const TIME_ERROR: i32 = 5; // the clock is not synchronized
+
+const MAX_PHASE: i64 = 500_000_000;                 // ns: the most ADJ_OFFSET takes on
+const MAX_FREQUENCY: i64 = 500_000 * 0x1_0000_0000; // ns a second, 32 bits below the point: 500 ppm
+const MAX_ERROR: i64 = 16_000_000;                  // us: past it the clock is not synchronized
+const ERROR_GROWTH: i64 = 500;                      // us a second, the most the frequency can be wrong by
+const SMALLEST: i64 = 1000;                         // ns: less than adjtime's unit is nothing left
+const SINGLE_SHOT: i64 = 500_000;                   // ns a second: adjtime's rate
+const MAX_SINGLE: i64 = 1_000_000_000_000;          // us: adjtime's most, eleven days, far past what it is for
+const MAX_STEP: i64 = 0x2_0000_0000;                // s: what 64 bits of nanoseconds can hold
+const MAX_CONSTANT: i64 = 10;
+const PLL_SHIFT: i64 = 2;
+const FLL_SHIFT: i64 = 2;
+const FLL_MIN_SECONDS: i64 = 256;
+const PLL_MAX_SECONDS: i64 = 2048;
+const TICK: i64 = 10_000; // us in one tick at Linux's 100 Hz, the unit ADJ_TICK corrects
+
+/// The steering's state, under LOCK.
+struct Loop {
+    status: u32;
+    constant: i64;
+    offset: i64;    // ns still to work off
+    single: i64;    // ns still to work off for adjtime
+    part: i64;      // ns the line works off a second, of offset
+    once: i64;      // and of single
+    plannedAt: u64; // when it began to
+    frequency: i64; // ns a second, 32 bits below the point
+    tick: i64;      // us
+    maxError: i64;  // us, as of errorAt
+    estError: i64;
+    errorAt: u64;
+    updatedAt: u64; // the monotonic second of the last ADJ_OFFSET
+    ticking: bool;  // the timer is pending, or running and will be
+    ticker: *mut timer;
+}
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("wallclock\0".ptr as *CChar);
+static mut LOOP: Loop = Loop {
+    status: STA_UNSYNC,
+    constant: 2,
+    offset: 0,
+    single: 0,
+    part: 0,
+    once: 0,
+    plannedAt: 0,
+    frequency: 0,
+    tick: TICK,
+    maxError: MAX_ERROR,
+    estError: MAX_ERROR,
+    errorAt: 0,
+    updatedAt: 0,
+    ticking: false,
+    ticker: 0 as *mut timer,
+};
+
+// The line. SEQUENCE is odd while the other three change.
+static SEQUENCE: AtomicU64 = AtomicU64.constant(0);
+static MONO_AT: AtomicU64 = AtomicU64.constant(0);
+static REAL_AT: AtomicU64 = AtomicU64.constant(0);
+static RATE: AtomicU64 = AtomicU64.constant(0); // an i64's bits: 2^-32 ns a ns
+
+fn signed(v: u64) -> i64 => truncate<i64>(v);
+
+fn unsigned(v: i64) -> u64 => truncate<u64>(v);
+
+/// 2^n, for n from 0 to 32.
+fn power(n: i64) -> i64 => signed(1 as u64 << truncate<u32>(n));
+
+fn abs(v: i64) -> i64 => if (v < 0) -v else v;
+
+fn clamp(v: i64, most: i64) -> i64 => if (v > most) most else if (v < -most) -most else v;
+
+/// Wall time at monotonic `m` on the line through (`monoAt`, `realAt`). Unsigned: a wall time before the monotonic
+/// clock's zero wraps, and wraps back.
+fn along(m: u64, monoAt: u64, realAt: u64, rate: i64) -> u64 {
+    let run = m.wrappingSub(monoAt);
+    if (rate == 0) {
+        return realAt.wrappingAdd(run);
+    }
+    // A reading a few ns before the point (another CPU's counter): the line's own slope does not matter there.
+    if (signed(run) < 0) {
+        return realAt.wrappingAdd(run);
+    }
+    let slope = unsigned(abs(rate)); // below 2^30
+    let gain = (run >> 32) * slope + (((run & 0xffff_ffff) * slope) >> 32);
+    return if (rate < 0) realAt.wrappingAdd(run).wrappingSub(gain) else realAt.wrappingAdd(run).wrappingAdd(gain);
+}
+
+/// Safety: any context.
+@export("clock_realtime_ns")
+unsafe fn realtime() -> u64 {
+    loop {
+        let seq = SEQUENCE.load();
+        if ((seq & 1) == 0) {
+            let monoAt = MONO_AT.load();
+            let realAt = REAL_AT.load();
+            let rate = signed(RATE.load());
+            let m = clock_now_ns();
+            if (SEQUENCE.load() == seq) {
+                return along(m, monoAt, realAt, rate);
+            }
+        }
+        arch_cpu_relax();
+    }
+}
+
+/// The line through (`m`, `real`) with `rate` from here on. LOCK is held.
+fn setLine(m: u64, real: u64, rate: i64) {
+    let seq = SEQUENCE.load();
+    SEQUENCE.store(seq.wrappingAdd(1));
+    MONO_AT.store(m);
+    REAL_AT.store(real);
+    RATE.store(unsigned(rate));
+    SEQUENCE.store(seq.wrappingAdd(2));
+}
+
+/// The wall clock now, on the present line. LOCK is held.
+fn onLine(m: u64) -> u64 => along(m, MONO_AT.load(), REAL_AT.load(), signed(RATE.load()));
+
+/// What the line has worked off of the offsets since the last plan, taken from them. The timer may come late, so it is
+/// the time that passed that counts, not one second: what a late one worked off too much comes back in the next plan.
+fn settle(l: borrow mut Loop, now: u64) {
+    var passed = signed(now.wrappingSub(l.plannedAt));
+    passed = if (passed < 0) 0 else if (passed > 60 * SECOND) 60 * SECOND else passed;
+    // |part| is at most 2^27 and |once| 2^19: below 2^63 over a minute.
+    l.offset -= l.part * passed / SECOND;
+    l.single -= l.once * passed / SECOND;
+    l.plannedAt = now;
+}
+
+/// What the coming second works off, and the line's rate for it.
+fn plan(l: borrow mut Loop) -> i64 {
+    l.part = l.offset / power(PLL_SHIFT + l.constant);
+    if (l.part == 0) {
+        l.offset = 0;
+    }
+    l.once = if (abs(l.single) < SMALLEST) 0 else clamp(l.single, SINGLE_SHOT);
+    if (l.once == 0) {
+        l.single = 0;
+    }
+    let perSecond = (l.tick - TICK) * 100_000 + l.part + l.once; // us in 1/100 s: ns a second
+    // Into 2^-32 ns a ns; |perSecond| is at most 0.23 s and the sum below 2^60.
+    return (perSecond * power(32) + l.frequency) / SECOND;
+}
+
+/// The largest error the clock can have by now, in us.
+fn maxErrorAt(l: Loop, now: u64) -> i64 {
+    let seconds = signed((now.wrappingSub(l.errorAt)) / 1_000_000_000);
+    if (seconds >= MAX_ERROR / ERROR_GROWTH) {
+        return MAX_ERROR;
+    }
+    let e = l.maxError + seconds * ERROR_GROWTH;
+    return if (e > MAX_ERROR) MAX_ERROR else e;
+}
+
+/// The timer: the next second's rate, and itself again while an offset is left.
+/// Safety: the timer's callback; `t` is the loop's own.
+@callback
+unsafe fn tick(t: *mut timer, arg: *mut void) {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let m = clock_now_ns();
+    settle(borrow mut LOOP, m);
+    setLine(m, onLine(m), plan(borrow mut LOOP));
+    let more = LOOP.offset != 0 || LOOP.single != 0;
+    LOOP.ticking = more;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (more) {
+        timer_start(t, unsigned(SECOND));
+    }
+}
+
+/// Linux's ntp_clear: a clock just set is not synchronized, and what was left to work off is void.
+fn forget(l: borrow mut Loop) {
+    l.status |= STA_UNSYNC;
+    l.offset = 0;
+    l.single = 0;
+    l.maxError = MAX_ERROR;
+    l.estError = MAX_ERROR;
+}
+
+/// Sets the wall clock to `ns` since 1970. A frequency correction stays: it is the machine's, not the setting's.
+/// Safety: thread context, or boot; the caller checked its privilege.
+@export("clock_set_realtime_ns")
+unsafe fn setRealtime(ns: u64) {
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    forget(borrow mut LOOP);
+    let m = clock_now_ns();
+    LOOP.plannedAt = m;
+    setLine(m, ns, plan(borrow mut LOOP));
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// ADJ_OFFSET: `offset` in the caller's unit is where the reference stands from this clock. The loop works it off and
+/// learns the frequency from it, over the seconds since the last one.
+fn steer(l: borrow mut Loop, offset: i64, now: u64) {
+    if ((l.status & STA_PLL) == 0) {
+        return;
+    }
+    var ns = clamp(offset, MAX_PHASE);
+    if ((l.status & STA_NANO) == 0) {
+        ns = clamp(ns * 1000, MAX_PHASE);
+    }
+    let second = now / 1_000_000_000;
+    var seconds = signed(second.wrappingSub(l.updatedAt));
+    l.updatedAt = second;
+    if ((l.status & STA_FREQHOLD) != 0) {
+        seconds = 0;
+    }
+    l.status &= ~STA_MODE;
+    var learned: i64 = 0;
+    if (seconds >= FLL_MIN_SECONDS && ((l.status & STA_FLL) != 0 || seconds > PLL_MAX_SECONDS)) {
+        l.status |= STA_MODE;
+        learned = ns * power(32 - FLL_SHIFT) / seconds;
+    }
+    let longest: i64 = power(PLL_SHIFT + 1 + l.constant);
+    if (seconds > longest) {
+        seconds = longest;
+    }
+    // |ns| < 2^29, seconds <= 2^(3 + constant): below 2^60 at any constant.
+    learned += ns * seconds * power(32 - 2 * (PLL_SHIFT + 2 + l.constant));
+    l.frequency = clamp(l.frequency + learned, MAX_FREQUENCY);
+    l.offset = ns;
+}
+
+/// The modes of `a` that change the loop, in Linux's order.
+fn change(l: borrow mut Loop, a: borrow wallclock_adjust, now: u64) {
+    if ((a.modes & ADJ_STATUS) != 0) {
+        if ((l.status & STA_PLL) != 0 && (a.status & STA_PLL) == 0) {
+            l.status = STA_UNSYNC | (l.status & STA_READ_ONLY);
+        }
+        if ((l.status & STA_PLL) == 0 && (a.status & STA_PLL) != 0) {
+            l.updatedAt = now / 1_000_000_000;
+        }
+        l.status = (l.status & STA_READ_ONLY) | (a.status & ~STA_READ_ONLY);
+    }
+    if ((a.modes & ADJ_NANO) != 0) {
+        l.status |= STA_NANO;
+    }
+    if ((a.modes & ADJ_MICRO) != 0) {
+        l.status &= ~STA_NANO;
+    }
+    if ((a.modes & ADJ_FREQUENCY) != 0) {
+        l.frequency = clamp(clamp(a.freq, 500 * 65536) * 1000 * 65536, MAX_FREQUENCY);
+    }
+    if ((a.modes & ADJ_MAXERROR) != 0) {
+        l.maxError = if (a.maxerror < 0) 0 else if (a.maxerror > MAX_ERROR) MAX_ERROR else a.maxerror;
+        l.errorAt = now;
+    }
+    if ((a.modes & ADJ_ESTERROR) != 0) {
+        l.estError = if (a.esterror < 0) 0 else if (a.esterror > MAX_ERROR) MAX_ERROR else a.esterror;
+    }
+    if ((a.modes & ADJ_TIMECONST) != 0) {
+        var c = if (a.constant < 0) 0 else if (a.constant > MAX_CONSTANT) MAX_CONSTANT else a.constant;
+        if ((l.status & STA_NANO) == 0) {
+            c += 4;
+        }
+        l.constant = if (c > MAX_CONSTANT) MAX_CONSTANT else c;
+    }
+    if ((a.modes & ADJ_OFFSET) != 0) {
+        steer(l, a.offset, now);
+    }
+    if ((a.modes & ADJ_TICK) != 0) {
+        l.tick = a.tick;
+    }
+}
+
+/// The modes ask for what they may: EINVAL as Linux's timekeeping_validate_timex.
+fn valid(a: borrow wallclock_adjust) -> bool {
+    if ((a.modes & ADJ_ADJTIME) != 0) {
+        return (a.modes & ADJ_OFFSET) != 0;
+    }
+    if ((a.modes & ADJ_TICK) != 0 && (a.tick < 9 * TICK / 10 || a.tick > 11 * TICK / 10)) {
+        return false;
+    }
+    if ((a.modes & ADJ_SETOFFSET) != 0) {
+        let whole = if ((a.modes & ADJ_NANO) != 0) SECOND else 1_000_000;
+        if (a.fraction < 0 || a.fraction >= whole || a.seconds > MAX_STEP || a.seconds < -MAX_STEP) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `a` changes the clock, and so needs the privilege to set it.
+/// Safety: `a` is readable.
+@export("clock_adjust_changes")
+unsafe fn changes(a: *wallclock_adjust) -> bool {
+    let modes = Ptr.toBorrow(a).modes;
+    return if ((modes & ADJ_ADJTIME) != 0) (modes & ADJ_OFFSET_READONLY) == 0 else modes != 0;
+}
+
+/// adjtimex: what `a` asks for, and then the clock's state into it. TIME_OK, TIME_ERROR while the clock is not
+/// synchronized, or -errno. The caller checked the privilege (clock_adjust_changes).
+/// Safety: thread context; `a` is the caller's.
+@export("clock_adjust")
+unsafe fn adjust(a: *mut wallclock_adjust) -> i32 {
+    let x = Ptr.toBorrowMut(a);
+    if (!valid(x)) {
+        return -EINVAL;
+    }
+    // Before the lock: the timer is made at the first change, and never freed.
+    var spare: *mut timer = 0 as *mut timer;
+    if (changes(a as *wallclock_adjust)) {
+        spare = kzalloc(TIMER_SIZE) as *mut timer;
+        if (spare == 0 as *mut timer) {
+            return -ENOMEM;
+        }
+        timer_setup(spare, tick, 0 as *mut void);
+    }
+    var start = false;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    if (spare != 0 as *mut timer && LOOP.ticker == 0 as *mut timer) {
+        LOOP.ticker = spare;
+        spare = 0 as *mut timer;
+    }
+    let m = clock_now_ns();
+    var real = onLine(m);
+    settle(borrow mut LOOP, m);
+    var single = false;
+    if ((x.modes & ADJ_ADJTIME) != 0) {
+        // adjtime(3): the offset it replaces is what it answers.
+        single = true;
+        let left = LOOP.single;
+        if ((x.modes & ADJ_OFFSET_READONLY) == 0) {
+            LOOP.single = clamp(x.offset, MAX_SINGLE) * 1000;
+        }
+        x.offset = left / 1000;
+    } else {
+        if ((x.modes & ADJ_SETOFFSET) != 0) {
+            let part = if ((x.modes & ADJ_NANO) != 0) x.fraction else x.fraction * 1000;
+            real = real.wrappingAdd(unsigned(x.seconds * SECOND + part));
+            forget(borrow mut LOOP);
+        }
+        change(borrow mut LOOP, x, m);
+    }
+    setLine(m, real, plan(borrow mut LOOP));
+    if (!LOOP.ticking && (LOOP.offset != 0 || LOOP.single != 0)) {
+        LOOP.ticking = true;
+        start = true;
+    }
+
+    let maxError = maxErrorAt(LOOP, m);
+    if (maxError >= MAX_ERROR) {
+        LOOP.status |= STA_UNSYNC;
+    }
+    let nano = (LOOP.status & STA_NANO) != 0;
+    if (!single) {
+        x.offset = if (nano) LOOP.offset else LOOP.offset / 1000;
+    }
+    x.freq = LOOP.frequency / (1000 * 65536);
+    x.maxerror = maxError;
+    x.esterror = LOOP.estError;
+    x.status = LOOP.status;
+    x.constant = LOOP.constant;
+    x.tick = LOOP.tick;
+    x.seconds = signed(real / 1_000_000_000);
+    x.fraction = signed(real % 1_000_000_000);
+    if (!nano) {
+        x.fraction = x.fraction / 1000;
+    }
+    let state = if ((LOOP.status & STA_UNSYNC) != 0) TIME_ERROR else TIME_OK;
+    let ticker = LOOP.ticker;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (start) {
+        timer_start(ticker, unsigned(SECOND));
+    }
+    kfree(spare as *mut void);
+    return state;
+}

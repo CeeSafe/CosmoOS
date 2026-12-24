@@ -28,8 +28,10 @@ the pages in order: each one continues where the one before it stopped.
    passphrase at boot, key slots, a key file, and what it protects.
 11. [Privileges](privileges.md): the privilege set, dropping privileges,
    and what an ssh session holds.
-12. [Known limitations](limitations.md).
-13. [Tested platforms](platforms.md): QEMU, and Parallels Desktop on
+12. [Accounts, scheduled jobs, logs and the clock](accounts.md):
+   `adduser`, `crond`, `/var/log/messages`, `ntpd`.
+13. [Known limitations](limitations.md).
+14. [Tested platforms](platforms.md): QEMU, and Parallels Desktop on
    Apple Silicon.
 
 Commands for your computer are shown as plain blocks; commands typed on

@@ -403,6 +403,11 @@ static void test_online_late(void)
     uint64_t first = online_mask3(m);
     for (unsigned gen = 1; gen <= 2000; gen++) {
         atomic_store_explicit(&m->gen, gen, memory_order_release);
+        /* On a busy machine a reader's thread may not have run at all by
+         * now: the run goes on without it for 300 generations, no more. */
+        if (gen % 300 == 0 && gen / 300 >= 2 && gen / 300 <= LATE + 1)
+            while (!atomic_load_explicit(&m->online[gen / 300 - 1], memory_order_acquire))
+                sched_yield();
         struct obj *n = new_obj(gen);
         struct obj *old = atomic_exchange_explicit(&m->cur, n, memory_order_acq_rel);
         uint64_t target = quiesce_core_begin(&m->st);

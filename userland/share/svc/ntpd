@@ -1,0 +1,6 @@
+# The clock kept in step with the servers of /etc/ntp.conf: stepped when it
+# is more than a second off, slewed otherwise. Not started until it is a
+# service here: cp /usr/share/svc/ntpd /etc/svc/ && svc start ntpd
+exec /bin/ntpd -n
+privileges sys_admin
+restart always

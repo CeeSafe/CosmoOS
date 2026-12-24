@@ -356,13 +356,13 @@ struct cosmo_netctl_if {
 
 /*
  * The route section (version 8), after the interface section: IPv4's
- * routes as the stack decides them -- there is no routing table: the
- * default through the first up, addressed interface that is not lo or a
- * tap, to its gateway, then each up, addressed interface's subnet on the
- * link (docs/kernel-services/network/design.md, "Inspecting the stack").
+ * routes as the stack decides them: the default through the first up,
+ * addressed interface that is not lo or a tap, to its gateway, then each up,
+ * addressed interface's subnet on the link, then the routes added by hand or
+ * by a DHCP lease (docs/kernel-services/network/design.md, "Inspecting the stack").
  */
 #define COSMO_NETCTL_RT_GATEWAY 0x2    /* through `gateway` (Linux's RTF_GATEWAY) */
-#define COSMO_NETCTL_MAX_ROUTES 33     /* a default and one subnet per interface */
+#define COSMO_NETCTL_MAX_ROUTES 65     /* a default, a subnet per interface, 32 added */
 
 struct cosmo_netctl_route_list {
     uint16_t version;              /* COSMO_NETCTL_VERSION */

@@ -199,7 +199,9 @@ links").
 `getrlimit`, `setrlimit` and `prlimit64` (self only; another pid is
 `-EPERM`) map `RLIMIT_AS`, `RLIMIT_RSS` (→ `COSMO_RLIMIT_MEM`),
 `RLIMIT_NOFILE`, `RLIMIT_NPROC` and `RLIMIT_NICE` (roadmap 1.2 A5) onto the native limits
-(`docs/kernel/security/design.md` §2). The kernel keeps one value per
+(`docs/kernel/security/design.md` §2). `RLIMIT_NOFILE` has its two values: a
+process starts at 1,024 and may raise that itself up to the maximum. Of the
+others the kernel keeps one value per
 resource: a read reports `rlim_cur == rlim_max`; a write stores
 `rlim_max` (`cur > max` is `-EINVAL`; raising needs privilege, `-EPERM`).
 Every other Linux resource reads as infinity and accepts any value
@@ -404,9 +406,16 @@ never fragments (`output_on` refuses a datagram over the MTU) and TCP's
 segment size is a per-family constant, so a smaller MTU would fail every
 full-sized send instead of shrinking them. `SIOCSIFHWADDR` likewise: the
 address a NIC filters on is the device's, and the link-local address is
-derived from it at registration. Both are in the inventory. `route add`
-(`SIOCADDRT`) and `arp -s` (`SIOCSARP`) are `-ENOTTY`: there is no routing
-table and no static neighbour entry to put them in.
+derived from it at registration. Both are in the inventory.
+
+`route` and `arp` (NET-12) use `SIOCADDRT`, `SIOCDELRT`, `SIOCSARP`,
+`SIOCDARP` and `SIOCGARP` on any IPv4 socket. `struct rtentry` gives a
+destination, a mask (a host route has none), a gateway and a device name;
+the metric, MTU, window and `RTF_REJECT` are not kept: a reject route is
+`-EOPNOTSUPP`, the others are ignored. `struct arpreq` names a neighbour
+of an Ethernet interface: `ATF_PERM` makes it stay, and proxy ARP (`ATF_PUBL`) is `-EOPNOTSUPP`. The setters
+are `PRIV_NET`'s; `SIOCGARP` is anyone's. The table is the stack's
+(`docs/kernel-services/network/design.md`, "Routes added by hand").
 
 ## Stage 2 (audit milestone 10)
 
@@ -715,9 +724,49 @@ out-of-range fraction, or any other clock), then the privilege
 (`PRIV_SYS_ADMIN` in place of `CAP_SYS_TIME`, `-EPERM`). The monotonic
 clock does not move, nor does any deadline armed on it: an absolute
 `CLOCK_REALTIME` sleep or timer converted its deadline when armed
-(inventory). `adjtimex` and `clock_adjtime` stay `-ENOSYS`: BusyBox's
-`ntpd -q` steps the clock with `settimeofday` and exits before it would
-slew.
+(inventory).
+
+### Clock steering
+
+`adjtimex` and `clock_adjtime(CLOCK_REALTIME)` (`lxclock.cee`) carry a
+`struct timex` to and from the kernel's steered clock
+([timer](../../kernel/timer/design.md#steering-the-wall-clock)), which
+follows Linux's loop, so an NTP daemon made for Linux steers this clock as
+it would that one. Reading needs nothing; any mode but `ADJ_OFFSET_SS_READ`
+needs `PRIV_SYS_ADMIN` (`-EPERM`), checked before the values are, as Linux
+does. The answer is `TIME_OK`, or `TIME_ERROR` while the clock is not
+synchronized. Another clock is `-EOPNOTSUPP`, and an id that is none
+`-EINVAL`. The fields of a pulse-per-second source and `tai` read 0, and
+`STA_INS` and `STA_DEL` are kept but no leap second follows.
+
+### POSIX timers
+
+`timer_create` and its family (`lxptimer.cee`) decode the `sigevent` and the
+times for the kernel's timers
+([process](../../kernel/process/design.md#posix-timers)): `SIGEV_SIGNAL`,
+`SIGEV_NONE`, `SIGEV_THREAD_ID`, and `SIGEV_THREAD`, which is the C
+library's business and a signal here, as on Linux. The clocks are
+`CLOCK_REALTIME`, `MONOTONIC`, `BOOTTIME`, `TAI` and the CPU-time clocks;
+the coarse, raw and alarm clocks are `-EOPNOTSUPP`. An absolute time of day
+is turned into a time from now when it is set, as a timerfd's is: a clock
+set later does not move it. The signal's `si_code` is `SI_TIMER`, with the
+timer's id, its overruns and its value, in a handler's `siginfo`, from
+`rt_sigtimedwait` and in a signalfd's record.
+
+The CPU-time clocks can be named by an id as well, as
+`pthread_getcpuclockid` and `clock_getcpuclockid` make them:
+`clock_gettime`, `clock_getres` and `timer_create` take a thread's of the
+calling process, and `clock_gettime` any process's.
+
+### Watching files
+
+`inotify_init1`, `inotify_add_watch` and `inotify_rm_watch`
+(`lxinotify.cee`), and x86-64's `inotify_init`, over the VFS's watchers
+([vfs](../../kernel-services/vfs/design.md#watching-files)): Linux's events,
+in Linux's order, and its flags (`IN_ONLYDIR`, `IN_DONT_FOLLOW`,
+`IN_EXCL_UNLINK`, `IN_MASK_ADD`, `IN_MASK_CREATE`, `IN_ONESHOT`). The
+caller must be allowed to read the file. A watcher holds 65,536 watches at
+most (`-ENOSPC`). `FIONREAD` gives the bytes a read would.
 
 `/dev/rtc0`, where boot found an RTC (QEMU's CMOS and PL031), answers
 two of Linux's requests through the character device's `ioctl` hook,

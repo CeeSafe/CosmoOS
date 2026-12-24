@@ -607,7 +607,8 @@ the user window. Under `space->lock`:
 
 The frames of an unmapped range are released after the lock is dropped,
 by address range (`user_range_teardown(space, va, len)`: query the frame
-of each page, unmap the chunk, shoot down, free), with the regions
+of each page, unmap the chunk, shoot down, free; what has no table is
+stepped over), with the regions
 already unlinked or shrunk. A fault in the range during that window
 finds no region and is fatal or `-EFAULT`; it cannot repopulate a page
 that is about to be freed (audit 5.2 MEDIUM, closed).

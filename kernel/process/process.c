@@ -18,6 +18,7 @@
 #include <kernel/futex.h>
 #include <kernel/uaccess.h>
 #include <kernel/process.h>
+#include <kernel/ptimer_types.h>
 #include <kernel/random.h>
 #include <kernel/sched.h>
 #include <kernel/signal.h>
@@ -45,24 +46,6 @@ static struct kmem_cache *g_process_cache;
 static void inherit_syscall_mask(struct process *p, struct process *parent);
 static LIST_HEAD(g_processes);
 
-/* docs/kernel/security/design.md §2. */
-const struct rlimits rlimits_default = {
-    .v = {
-        [COSMO_RLIMIT_AS] = 2ull << 30,
-        [COSMO_RLIMIT_MEM] = 128ull << 20,
-        [COSMO_RLIMIT_NOFILE] = HANDLE_TABLE_MAX,
-        [COSMO_RLIMIT_NPROC] = 128,
-        [COSMO_RLIMIT_VMEM] = COSMO_HV_VM_MEM_MAX,
-        [COSMO_RLIMIT_NICE] = 0,   /* Linux's default: no lowering without PRIV_PROC */
-    },
-};
-
-static void apply_space_limits(struct vm_space *space, const struct rlimits *rlim)
-{
-    uint64_t as = rlim->v[COSMO_RLIMIT_AS], mem = rlim->v[COSMO_RLIMIT_MEM];
-    vm_space_set_limits(space, as == COSMO_RLIM_INFINITY ? UINT64_MAX : as / PAGE_SIZE,
-                        mem == COSMO_RLIM_INFINITY ? UINT64_MAX : mem / PAGE_SIZE);
-}
 static spinlock_t g_process_table_lock = SPINLOCK_INIT("process_table");
 static pid_t g_next_pid = 2;   /* 1 is init's (process_spawn_attr.init) */
 static bool g_pid1_taken;
@@ -571,7 +554,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
     if (rc)
         return rc;
     struct vm_space *space = ib->space;
-    apply_space_limits(space, &p->rlim);
+    rlimits_apply(space, &p->rlim);
     space->mmap_base = mmap_base;
     ib->interp_base = 0;
     rc = elf_load_into(space, exe->data, info, exe->vn);
@@ -953,7 +936,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
         p->umask = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
     } else {
         p->cred = cred_kernel;   /* a kernel-created process -- init -- starts with every privilege */
-        p->rlim = rlimits_default;
+        rlimits_initial(&p->rlim);
     }
     if (attr && attr->rlim)
         p->rlim = *attr->rlim;   /* a kernel creator naming the child's limits (tests, a future service manager) */
@@ -969,8 +952,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     }
     if (attr)
         cred_drop(&p->cred, attr->priv_drop);   /* COSMO_SPAWN_DROPPRIV: privileges only shrink */
-    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_MAX ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
-                                                                        : HANDLE_TABLE_MAX;
+    rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
     /* The domain: the one the caller allocated, else the parent's.
@@ -1168,7 +1150,7 @@ fail:
  * handle like any other (a pipe's writers, epoll's last close). */
 static int dup_handles(struct process *p, struct process *parent)
 {
-    for (int h = 0; h < HANDLE_TABLE_MAX; h++) {
+    for (int h = 0, n = handle_table_slots(&parent->handles); h < n; h++) {
         unsigned rights, flags;
         struct kobject *obj = handle_get_flags(&parent->handles, h, &rights, &flags);
         if (obj == NULL)
@@ -1215,8 +1197,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->exec_rec = exec_record_get(parent->exec_rec);   /* shared, never copied: nothing writes one */
     p->chrooted_since_exec = parent->chrooted_since_exec;
     spin_unlock_irqrestore(&parent->lock, s);
-    p->handles.limit = p->rlim.v[COSMO_RLIMIT_NOFILE] < HANDLE_TABLE_MAX ? (unsigned)p->rlim.v[COSMO_RLIMIT_NOFILE]
-                                                                        : HANDLE_TABLE_MAX;
+    rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
     inherit_syscall_mask(p, parent);
@@ -1423,6 +1404,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     process_vfork_release(p);
     handle_close_on_exec(&p->handles);
     signal_exec_reset(p, self);
+    ptimers_stop(p);
     rc = exec_personality(p, ib->pers, &ib->info);
 
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -2394,35 +2376,6 @@ unsigned process_count_uid(uint32_t ruid)
             n++;
     spin_unlock_irqrestore(&g_process_table_lock, ts);
     return n;
-}
-
-int process_getrlimit(unsigned resource, uint64_t *value)
-{
-    if (resource >= COSMO_RLIMIT_COUNT)
-        return -EINVAL;
-    *value = process_current()->rlim.v[resource];
-    return 0;
-}
-
-int process_setrlimit(unsigned resource, uint64_t value)
-{
-    struct process *p = process_current();
-    if (resource >= COSMO_RLIMIT_COUNT)
-        return -EINVAL;
-    if (resource == COSMO_RLIMIT_NOFILE && value > HANDLE_TABLE_MAX)
-        return -EINVAL;
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    if (value > p->rlim.v[resource] && !cred_has(&p->cred, PRIV_PROC)) {
-        spin_unlock_irqrestore(&p->lock, s);
-        return -EPERM;   /* raising a limit is a privileged act */
-    }
-    p->rlim.v[resource] = value;
-    if (resource == COSMO_RLIMIT_NOFILE)
-        p->handles.limit = (unsigned)value;
-    spin_unlock_irqrestore(&p->lock, s);
-    if (resource == COSMO_RLIMIT_AS || resource == COSMO_RLIMIT_MEM)
-        apply_space_limits(p->space, &p->rlim);
-    return 0;
 }
 
 void process_nice_caller(struct nice_caller *caller)

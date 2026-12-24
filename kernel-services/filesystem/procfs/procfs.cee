@@ -199,7 +199,8 @@ extern "C" {
     const VNODE_PINNED: u32 = 1;
     const PAGE_SIZE: usize = 4096;
     const VFS_PATH_MAX: usize = 1024;
-    const HANDLE_TABLE_MAX: i32 = 1024;
+    const HANDLE_TABLE_MAX: i32 = 65536;
+    fn handle_table_slots(t: *mut handle_table) -> i32;
     const CONFIG_MAX_CPUS: u32 = 64;
     const PROCESS_EXITED: u32 = 2;
     const THREAD_READY: u32 = 0;
@@ -1570,7 +1571,7 @@ unsafe fn fdLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vno
     if (isDotDot(s)) {
         return pidDir(d.mnt, pid, out);
     }
-    if (len == 0 || len > 3 || (len > 1 && s[0] == 48)) {
+    if (len == 0 || len > 5 || (len > 1 && s[0] == 48)) {
         return -ENOENT;
     }
     var fd: i32 = 0;
@@ -1634,7 +1635,8 @@ unsafe fn fdReaddir(
     }
     var rc: i32 = 0;
     var fd = truncate<i32>(pos.read() - 2);
-    while (fd < HANDLE_TABLE_MAX) {
+    let slots = handle_table_slots(borrow mut Ptr.toBorrowMut(p).handles as *mut handle_table);
+    while (fd < slots) {
         var rights: u32 = 0;
         let obj = handle_get(
             borrow mut Ptr.toBorrowMut(p).handles as *mut handle_table, fd,

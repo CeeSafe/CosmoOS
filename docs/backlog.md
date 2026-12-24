@@ -40,20 +40,20 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 16 | 8 | 31 |
+| Linux personality | 7 | 0 | 12 | 8 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
-| Memory | 1 | 0 | 1 | 7 | 9 |
-| Network | 3 | 3 | 8 | 7 | 21 |
+| Memory | 1 | 0 | 0 | 7 | 8 |
+| Network | 3 | 3 | 7 | 7 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 11 | 1 | 2 | 14 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
-| Commands | 1 | 0 | 5 | 1 | 7 |
+| Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **54** | **109** | **230** |
+| **all** | **44** | **23** | **46** | **109** | **222** |
 
 ## Block devices
 
@@ -160,7 +160,7 @@ Open lines (struck lines are not counted):
 - **DRV-1** correctness, M. Non-coherent DMA: the virtqueue's used-ring reads, and e1000e, AHCI and xHCI in both directions, have no `dma_sync_*`.
 - **DRV-2** correctness, M. Device interrupts and every AArch64 exception run on the thread stack; separate interrupt stacks.
 - **DRV-3** correctness, S. PCI enumeration turns memory decoding off while sizing BARs; a console write then stalls on Parallels' framebuffer.
-- **DRV-4** usability, L. No AML interpreter: Parallels' platform AHCI (SATA), x86-64 ACPI S5 power-off and the DSDT-described RTC are unreachable.
+- **DRV-4** usability, L. No AML interpreter: Parallels' platform AHCI (SATA) and the DSDT-described RTC are unreachable, and power-off on x86-64 (which reads `\_S5` without one since 2026-12-23) does not run the firmware's `\_PTS`.
 - **DRV-5** usability, L. No device-tree discovery on AArch64 (ACPI only).
 - **DRV-6** nice-to-have, M. PCI rescan and runtime PCI hot-removal beyond the test hooks; device power management (suspend/resume). Roadmap 1.2 B3's third PR did PCIe native hot-removal and hot-add through a port's slot capability (attention button, presence, link; BARs assigned in the port's windows); left: a rescan of a bus that is not a hot-plug slot, bridges below a slot, ACPI hotplug, and suspend/resume.
 - **DRV-7** nice-to-have, M. Per-device bind/unbind exists only in debug builds.
@@ -198,7 +198,7 @@ Open lines (struck lines are not counted):
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
-- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` at their fixed 64 KiB, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
+- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` as how far the buffers may grow, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
 - **LX-9** usability, M. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases; a `MAP_SHARED|MAP_ANONYMOUS` mapping is `-EINVAL`.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
 - **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).
@@ -207,7 +207,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-14** usability, S. `ITIMER_VIRTUAL` and `ITIMER_PROF` are `-EINVAL`.~~ Done by roadmap 1.2 A5's first PR (CPU time split into user and system time by the tick's samples; both timers, `getrusage`, `times`, the CPU-time clocks; the arithmetic in CeeSafe, `kernel/process/cputime.c`).
 - **LX-15** usability, S. A fork-like `clone` takes only `SIGCHLD` as exit signal (`__WCLONE` not built).
 - **LX-16** usability, S. `fchownat`/`fchmodat` through a dirfd need the handle's write right; Linux needs none.
-- **LX-17** usability, M. `adjtimex`/`clock_adjtime` are `-ENOSYS`: no slewing, `ntpd` runs only with `-q`.
+- ~~**LX-17** usability, M. `adjtimex`/`clock_adjtime` are `-ENOSYS`: no slewing, `ntpd` runs only with `-q`.~~ Done 2026-12-23 (`server-housekeeping`): both calls, over a clock that follows Linux's loop, and an `ntpd` service.
 - **LX-18** nice-to-have, M. SysV shm: `SHM_RND`/`REMAP`, `IPC_SET`, lock/info operations, owner/creator ids, huge pages, IPC namespaces.
 - **LX-19** nice-to-have, S. `rseq` is `-ENOSYS`.
 - **LX-20** nice-to-have, S. `prctl` is the dumpable flag alone.
@@ -219,7 +219,7 @@ Open lines (struck lines are not counted):
 - **LX-25** correctness, S. A process-directed signal whose default is to terminate kills a process whose live threads all block it, when a thread that has exited is still on `p->threads` (it leaves the list when the reaper frees it, after its joiner has been woken): `route_locked`'s loop in `kernel/process/signal.c` reads the dead thread's mask. lxtest died of signal 12 in `fork_tests` (block 12, `kill(pid, 12)`) after joining `t_flag_waiter` (flakes.md, 2026-11-14). Skip a thread that has left (`nr_live`'s accounting) in `route_locked`'s loop.
 - **LX-26** usability, S. `sendfile` is `-ENOSYS` (`lx_unknown`): BusyBox `cat` calls it and still copies (by read and write) (a debug kernel's log, `make test-ports`, roadmap 1.3 R3, 2026-11-19: `cat 40` on x86-64, `cat 71` on AArch64).
 - **LX-27** usability, S. `execveat` is `-ENOSYS` (`lx_unknown`): a process named dropbear makes it during an ssh session, and the session works (the same runs: `dropbear 322` on x86-64, `dropbear 281` on AArch64); which call in dropbear or musl, and what it does on the refusal, is not yet known.
-- **LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.
+- ~~**LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.~~ Done 2026-12-23: inotify is there (LX-37; docs/audit/2026-12-23-linux-events-report.md); git's daemon is not built with it yet.
 - ~~**LX-29** correctness, S. A handler with `SA_RESTART` restarted `poll`, `ppoll`, `select`, `pselect6`, `epoll_wait`, `epoll_pwait`, `nanosleep`, `clock_nanosleep`, `rt_sigsuspend` and `pause`, which Linux never restarts (signal(7)): dropbear's SIGTERM handler ran and its `select` blocked again, so `svc stop dropbear` left it holding port 22 and `svc start sshd` failed (v1.1.2-rc1 on the Parallels VM).~~ Fixed 2026-11-21: each of them marks the call's number on `-EINTR`, restarted after a stop and not after a handler (docs/audit/2026-11-21-lx29-eintr-norestart-report.md).
 - ~~**LX-30** correctness, S. A socket call on an open descriptor that is no socket was `-EBADF`, not Linux's `-ENOTSOCK`: a runtime that sends first and writes when told so (CeeSafe's `File.write`) could write to no file.~~ Done by the `ceessh` unit: every socket call of the personality tells the two apart (`compat/linux/lxsock.cee`).
 - ~~**LX-31** correctness, S. The temporary mask of a `ppoll` or `pselect6` that no signal ended stayed until the next signal, whose handler then returned to it: OpenSSH's `sshd` blocked SIGTERM for good, and `svc stop sshd` left it running.~~ Done by the `ceessh` unit: the mask ends with the call (`kernel/syscall/syscall.cee`).
@@ -227,8 +227,8 @@ Open lines (struck lines are not counted):
 - **LX-33** usability, S. No `EDEADLK`: two processes that wait for each other's record locks (`F_SETLKW`) wait until a signal or a kill, where Linux refuses the second.
 - **LX-34** usability, M. A unix socket cannot be sent in a message over a unix socket (`-EINVAL`, `kernel/ipc/unix.c`: two in each other's queues would never be freed, and Linux has a collector for that). nginx's master logs `sendmsg() failed (22: Invalid argument)` as it tells one worker of another's channel, and serves all the same.
 - **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
-- **LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.
-- **LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.
+- ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
+- ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
 - ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
@@ -258,7 +258,7 @@ Open lines (struck lines are not counted):
 - **MEM-8** nice-to-have, S. Thread guard page by map-then-protect instead of reserve-and-replace (no benefit shown).
 - **MEM-10** nice-to-have, S. There is no swap; when there is, it should be encrypted (an encrypted root's pages would otherwise reach the disk in the clear; out of roadmap 1.2 B5's scope).
 - ~~**MEM-9** correctness, M. Dirty page-cache pages are not bounded by memory or by the filesystem's free space: `dd` to a file on a 256 MiB root wrote ~470 MB before it was killed by a fault, and every spawn after was `ENOMEM` (test-pkgtx's first fill, 2026-10-20). A write should meet `ENOSPC` when the pool cannot hold it, and writeback should throttle a writer. It also costs time: 1 GiB written to an encrypted root with one `sync` at the end took 1275 s on x86-64 under QEMU (256 MiB of memory), against 386 s with a `sync` after each 32 MiB (2026-10-24; test-encrypt now syncs every 32 MiB).~~ Done in v1.0.14: dirty pages of reclaimable mounts are bounded at an eighth of RAM, a writer at the bound writes its own file back and sleeps holding no lock (V40), and a page of a regular file is charged at the write against the pool's free blocks above the reserve, so a full pool refuses the write `ENOSPC` with no page lost (CF34): `make test-fill` (512 MiB with no sync on a 256 MiB guest, nothing killed; one `dd` filling a 256 MiB root stopped by `ENOSPC` after 170 MiB with 16 KiB left), both architectures, 2026-10-25.
-- **MEM-11** usability, M. Exec reads the whole program into kernel memory (`vm_kernel_alloc` populated) and refuses one over 16 MiB (`SPAWN_IMAGE_MAX`, `kernel/process/spawn.c`) with an `-ENOEXEC` it does not log, so a shell then runs the ELF as a script: a static clang (79-84 MB) and lld (47-50 MB) cannot run, and every exec costs its size in kernel memory and time. Map the PT_LOAD segments from the page cache, as a file `mmap` is (A1's clang evaluation, `docs/audit/2026-10-27-a1-clang-eval-report.md`).
+- ~~**MEM-11** usability, M. Exec reads the whole program into kernel memory (`vm_kernel_alloc` populated) and refuses one over 16 MiB (`SPAWN_IMAGE_MAX`, `kernel/process/spawn.c`) with an `-ENOEXEC` it does not log, so a shell then runs the ELF as a script: a static clang (79-84 MB) and lld (47-50 MB) cannot run, and every exec costs its size in kernel memory and time. Map the PT_LOAD segments from the page cache, as a file `mmap` is (A1's clang evaluation, `docs/audit/2026-10-27-a1-clang-eval-report.md`).~~ (done 2026-12-23, `program-size`: only the headers are read into the kernel, the segments come from the page cache; [report](audit/2026-12-23-program-size-report.md))
 - ~~**MEM-12** correctness, S. `vm-replace-race` sometimes fails under Hyper-V generation 2 (`e.probes > 0`, line 832), seen in two of about ten boots on 2026-12-06 (roadmap C1's runs, one and two vCPUs), never in QEMU.~~ Fixed by the Hyper-V tests unit (2026-12-07): on a fast CPU the hole replacer could finish before the filler ran; it now goes on until the filler has (bounded).
 - **MEM-13** performance, S. With PCID on (MEM-7), a kernel TLB invalidation drops every PCID and the global entries on each CPU (`arch_mmu_invalidate`), because some kernel mappings are not global (the AP trampoline's, `vmm.c` `map_flags`) and INVLPG reaches only the current PCID. Make every upper-half kernel mapping global and invalidate the lower-half ones under PCID 0 only, then measure kernel shootdowns per second on the laptop.
 
@@ -271,12 +271,12 @@ Open lines (struck lines are not counted):
 - **NET-5** security, M. The filter does not inspect IPv6.
 - ~~**NET-6** security, S. The SYN-cookie secret is drawn once at `tcp_init`, possibly before the pool seeds; rekey at seeding.~~ Done by roadmap 1.2's first unit ("Always"), its third PR: the first cookie made or checked after the pool seeds draws the secret again (`cookie_secret`); `net-syncookie-seeded`.
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
-- **NET-8** usability, L. TCP window scaling, SACK, timestamps, ECN, fast recovery, sender Nagle.
+- **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, M. No IP fragmentation or reassembly (fragments dropped); with it, MTU change and per-interface MSS (`SIOCSIFMTU`, `SIOCSIFHWADDR` take the current value only).
 - **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
-- **NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.
-- **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE, option 121; `resolv.conf` not rewritten on renewal.
+- ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
+- **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)
 - **NET-14** usability, S. The control channel cannot set forwarding, masquerade, the resolver or tap up/down.
 - **NET-15** usability, S. `ip` needs `PRIV_NET` (`/dev/net/tapctl`); Linux's `ip a` is unprivileged.
 - **NET-16** nice-to-have, M. Filter: per-interface host chains, rate-limit and log targets, full TCP state tracking.
@@ -400,10 +400,10 @@ Open lines (struck lines are not counted):
 ## Commands
 
 - **USR-1** usability, S. The live image's native shell expands `$?` for a whole line before running it.
-- **USR-2** usability, S. `/dev/log` is root-writable only (no native `chmod` for `syslogd`).
-- **USR-3** usability, S. No `useradd`; a second user is made by editing `/etc/passwd`.
+- ~~**USR-2** usability, S. `/dev/log` is root-writable only (no native `chmod` for `syslogd`).~~ Done 2026-12-23 (`server-housekeeping`).
+- ~~**USR-3** usability, S. No `useradd`; a second user is made by editing `/etc/passwd`.~~ Done 2026-12-23 (`server-housekeeping`): `adduser`, `addgroup`, `deluser`, `delgroup`.
 - **USR-4** usability, S. `/etc/fstab` cannot name `LABEL=` or `UUID=`.
-- **USR-5** nice-to-have, S. No `xz` compressor; `syslogd` keeps no file or ring; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
+- **USR-5** nice-to-have, S. No `xz` compressor; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
 - **USR-6** correctness, S. `cosmo-sh` hands the terminal to a foreground job as its last stage is spawned (COSMO_SPAWN_FOREGROUND), so the group holds every stage when it takes ^C; the earlier stages of a pipeline start in the background for the moment the spawns take, and one that checks the terminal at its first instruction can still stop itself. A start barrier (spawn stopped, continue the group) would close it (Codex on #424).
 - ~~**USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).~~ Done 2026-12-23 (`kernel-services/vfs/devnodes.cee`; docs/audit/2026-12-23-linux-devices-report.md).
 - ~~**USR-8** correctness, S. On the installed system `/run/svc` is on the root disk and nothing clears it at boot, so a pid file outlives its service; `svc`'s `running()` trusts any pid `kill(p, 0)` can signal, and a boot where another process has that pid says `svc: dropbear is already running` and never starts it. Seen on the Parallels VM 2026-10-23: `dropbear.pid` held 13 from 2026-10-22, pid 13 was `syslogd` at every boot, and ssh was refused through several boots and upgrades (cleared by hand). Clear `/run` at boot (or mount a ramfs on it), or check the pid is the service's supervisor.~~ Done by #446 (a fresh ramfs on `/run` at every boot; a pid file records the start time and is checked against the supervisor's cmdline; U14).

@@ -15,9 +15,16 @@
 
 struct rlimits {
     uint64_t v[COSMO_RLIMIT_COUNT];
+    uint64_t nofile_max;   /* how far the process may raise COSMO_RLIMIT_NOFILE itself: Linux's hard limit */
 };
 
-/* The limits a process created by the kernel (init) starts with. */
-extern const struct rlimits rlimits_default;
+struct vm_space;
+struct handle_table;
+
+/* The limits a process created by the kernel (init) starts with, by the
+ * memory there is; and the copies its space and handle table enforce. */
+void rlimits_initial(struct rlimits *out);
+void rlimits_apply(struct vm_space *space, const struct rlimits *rlim);
+void rlimits_apply_files(struct handle_table *t, const struct rlimits *rlim);
 
 #endif /* KERNEL_RLIMIT_H */

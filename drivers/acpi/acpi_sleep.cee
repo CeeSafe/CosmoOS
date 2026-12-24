@@ -1,0 +1,305 @@
+// acpi_sleep.cee - Soft off (ACPI S5): what the firmware's tables say of it, read once at boot.
+//
+// Turning a PC off takes three things: the power-management control registers' ports, which the FADT gives; the value
+// that means "off" to them, which is the \_S5 object of the DSDT (or of an SSDT); and the port and value that put the
+// machine in ACPI mode, where firmware left it in legacy mode. The first and last are fixed fields. \_S5 is AML, but
+// the one form of AML that needs no interpreter: a name defined as a package of constants,
+//
+//     08 [5c] 5f 53 35 5f 12 PkgLength NumElements integer...
+//
+// so it is found by those bytes and read by that grammar, and anything else (a method, a package whose elements are
+// names) is no soft off. The interpreter that would run \_PTS first is DRV-4.
+//
+// acpi_init calls acpi_sleep_init with the tables it checked, while the DSDT can still be mapped;
+// kernel/arch/x86_64/poweroff.cee writes the registers. tests/host/test_acpi.c tests the decoders.
+
+@header("kernel/acpi.h")
+extern "C" {
+    struct acpi_sdt_header {
+        signature: [u8; 4];
+        length: u32;
+    }
+    fn acpi_map(pa: u64, len: usize) -> *void;
+    fn acpi_rsdp_oem(out: *mut CChar) -> bool;
+}
+
+/// How to turn this machine off. Ports are 0 where the machine has none.
+@repr(C)
+struct acpi_soft_off {
+    /// The FADT gave a control register in I/O space and \_S5 was read.
+    usable: bool;
+    /// SLP_TYP for the A and the B control register.
+    type_a: u8;
+    type_b: u8;
+    /// Written to smi_cmd to enter ACPI mode, 0 where the machine is always in it.
+    acpi_enable: u8;
+    smi_cmd: u16;
+    pm1a_control: u16;
+    pm1b_control: u16;
+    /// The event blocks: a status register of half the length, then an enable register.
+    pm1a_event: u16;
+    pm1b_event: u16;
+    gpe0: u16;
+    gpe1: u16;
+    pm1_event_length: u8;
+    gpe0_length: u8;
+    gpe1_length: u8;
+}
+
+const HEADER: usize = 36;        // sizeof(struct acpi_sdt_header)
+const FADT_V1: usize = 116;      // the ACPI 1.0 FADT: everything but the extended addresses
+const HW_REDUCED: u32 = 1 << 20; // FADT flags: no PM1 registers at all
+const IO_SPACE: u8 = 1;          // a generic address's space id
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    b[at] as u32 | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24;
+
+fn le64(b: Slice<u8>, at: usize) -> u64 => le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32;
+
+/// The integer constant at `at` in `b`, its length in `next`: false for anything that is not one.
+fn constant(b: Slice<u8>, at: usize, value: borrow mut u32, next: borrow mut usize) -> bool {
+    if (at >= b.length) {
+        return false;
+    }
+    let op = b[at];
+    if (op == 0x00 || op == 0x01) { // ZeroOp, OneOp
+        value = op as u32;
+        next = at + 1;
+        return true;
+    }
+    if (op == 0xff) { // OnesOp
+        value = 0xffff_ffff;
+        next = at + 1;
+        return true;
+    }
+    let bytes: usize = if (op == 0x0a) 1 else if (op == 0x0b) 2 else if (op == 0x0c) 4 else 0;
+    if (bytes == 0 || b.length - at <= bytes) {
+        return false;
+    }
+    var v: u32 = 0;
+    for (i in 0..bytes) {
+        v |= (b[at + 1 + i] as u32) << truncate<u32>(8 * i);
+    }
+    value = v;
+    next = at + 1 + bytes;
+    return true;
+}
+
+/// The package of \_S5 whose PackageOp is at `at`: its first two constants as the two SLP_TYP values. A package of one
+/// constant holds both, in its low two bytes.
+fn package(b: Slice<u8>, at: usize, a: borrow mut u8, bType: borrow mut u8) -> bool {
+    if (b.length - at < 4 || b[at] != 0x12) {
+        return false;
+    }
+    // PkgLength: the lead byte's top two bits say how many bytes follow it; it counts itself.
+    let lead = b[at + 1];
+    let more = (lead >> 6) as usize;
+    if (b.length - at < 3 + more) {
+        return false;
+    }
+    var length: usize = (lead & (if (more == 0) 0x3f else 0x0f)) as usize;
+    for (i in 0..more) {
+        length |= (b[at + 2 + i] as usize) << truncate<u32>(4 + 8 * i);
+    }
+    if (length < 2 + more || length > b.length - at - 1) {
+        return false;
+    }
+    let body = b[at + 2 + more..at + 1 + length];
+    let count = body[0];
+    var first: u32 = 0;
+    var second: u32 = 0;
+    var pos: usize = 0;
+    var end: usize = 0;
+    if (count == 0 || !constant(body, 1, mut first, mut pos)) {
+        return false;
+    }
+    if (count == 1) {
+        second = first >> 8;
+    } else if (!constant(body, pos, mut second, mut end)) {
+        return false;
+    }
+    a = truncate<u8>(first) & 7;
+    bType = truncate<u8>(second) & 7;
+    return true;
+}
+
+/// \_S5 in the AML `b`: its SLP_TYP values, or false when it is not there or is not a package of constants.
+fn findS5(b: Slice<u8>, a: borrow mut u8, bType: borrow mut u8) -> bool {
+    if (b.length < 9) {
+        return false;
+    }
+    for (i in 1..b.length - 4) {
+        if (b[i] != 0x5f || b[i + 1] != 0x53 || b[i + 2] != 0x35 || b[i + 3] != 0x5f) {
+            continue;
+        }
+        let named = b[i - 1] == 0x08 || (i >= 2 && b[i - 1] == 0x5c && b[i - 2] == 0x08);
+        if (named && package(b, i + 4, mut a, mut bType)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A register block's port: the extended generic address at `ext` where the table has one in I/O space, or else the
+/// 32-bit address at `old`. 0 for none, or for one that is not a port.
+fn port(t: Slice<u8>, old: usize, ext: usize) -> u16 {
+    if (t.length >= ext + 12 && t[ext] == IO_SPACE) {
+        let x = le64(t, ext + 4);
+        if (x != 0 && x <= 0xffff) {
+            return truncate<u16>(x);
+        }
+    }
+    let v = le32(t, old);
+    return if (v <= 0xffff) truncate<u16>(v) else 0;
+}
+
+/// The FADT `t` into `s`: true when it gives a control register to write.
+fn fadt(t: Slice<u8>, s: borrow mut acpi_soft_off) -> bool {
+    if (t.length < FADT_V1 || (le32(t, 112) & HW_REDUCED) != 0) {
+        return false;
+    }
+    s.smi_cmd = if (le32(t, 48) <= 0xffff) truncate<u16>(le32(t, 48)) else 0;
+    s.acpi_enable = t[52];
+    s.pm1a_event = port(t, 56, 148);
+    s.pm1b_event = port(t, 60, 160);
+    s.pm1a_control = port(t, 64, 172);
+    s.pm1b_control = port(t, 68, 184);
+    s.gpe0 = port(t, 80, 220);
+    s.gpe1 = port(t, 84, 232);
+    s.pm1_event_length = t[88];
+    s.gpe0_length = t[92];
+    s.gpe1_length = t[93];
+    return s.pm1a_control != 0;
+}
+
+/// The DSDT's physical address in the FADT `t`.
+fn dsdtAddress(t: Slice<u8>) -> u64 {
+    if (t.length >= 148 && le64(t, 140) != 0) {
+        return le64(t, 140);
+    }
+    return if (t.length >= 44) le32(t, 40) as u64 else 0;
+}
+
+/// How to turn the machine off, from its FADT and one table of AML (each whole, checked). For the host test.
+/// Safety: both are readable for their lengths; `out` is writable.
+@export("acpi_soft_off_decode")
+unsafe fn decodeC(fadtTable: *void, fadtLength: usize, aml: *void, amlLength: usize, out: *mut acpi_soft_off) -> bool {
+    let s = Ptr.toBorrowMut(out);
+    s.usable = false;
+    if (!fadt(Slice.fromRaw(fadtTable as *u8, fadtLength), s) || amlLength < HEADER) {
+        return false;
+    }
+    let body = Slice.fromRaw(aml as *u8, amlLength)[HEADER..amlLength];
+    s.usable = findS5(body, mut s.type_a, mut s.type_b);
+    return s.usable;
+}
+
+static mut SOFT_OFF: acpi_soft_off = acpi_soft_off {
+    usable: false,
+    type_a: 0,
+    type_b: 0,
+    acpi_enable: 0,
+    smi_cmd: 0,
+    pm1a_control: 0,
+    pm1b_control: 0,
+    pm1a_event: 0,
+    pm1b_event: 0,
+    gpe0: 0,
+    gpe1: 0,
+    pm1_event_length: 0,
+    gpe0_length: 0,
+    gpe1_length: 0,
+};
+
+fn signature(t: Slice<u8>, name: StringView) -> bool {
+    for (i in 0..4) {
+        if (t[i] != name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A table's bytes sum to 0, modulo 256.
+fn sumsToZero(t: Slice<u8>) -> bool {
+    var s: u32 = 0;
+    for (i in 0..t.length) {
+        s = (s + t[i] as u32) & 0xff;
+    }
+    return s == 0;
+}
+
+/// The table of AML at `pa`, mapped and checked: its length, 0 when it is unusable.
+/// Safety: boot, after vmm_init; `at` is writable.
+unsafe fn mapAml(pa: u64, at: *mut *void) -> usize {
+    let head = acpi_map(pa, HEADER);
+    if (head == 0 as *void) {
+        return 0;
+    }
+    let length = Ptr.toBorrow(head as *acpi_sdt_header).length as usize;
+    if (length < HEADER) {
+        return 0;
+    }
+    let whole = acpi_map(pa, length);
+    if (whole == 0 as *void || !sumsToZero(Slice.fromRaw(whole as *u8, length))) {
+        return 0;
+    }
+    at.write(whole);
+    return length;
+}
+
+/// What the `count` checked tables say of soft off, kept for acpi_soft_off_get. The DSDT is not among them (the FADT
+/// points at it); the SSDTs are, and are looked in where the DSDT has no \_S5.
+/// Safety: boot, one thread, after vmm_init; `tables` holds `count` mapped, checked tables.
+@export("acpi_sleep_init")
+unsafe fn sleepInit(tables: **acpi_sdt_header, count: usize) {
+    let all = Slice.fromRaw(tables, count);
+    var f: *void = 0 as *void;
+    var fLength: usize = 0;
+    for (i in 0..count) {
+        let t = Slice.fromRaw(all[i] as *u8, 4);
+        if (signature(t, "FACP")) {
+            f = all[i] as *void;
+            fLength = Ptr.toBorrow(all[i]).length as usize;
+            break;
+        }
+    }
+    if (f == 0 as *void) {
+        return;
+    }
+    let pa = dsdtAddress(Slice.fromRaw(f as *u8, fLength));
+    var aml: *void = 0 as *void;
+    let amlLength: usize = if (pa != 0) mapAml(pa, borrow mut aml as *mut *void) else 0;
+    if (amlLength != 0 && decodeC(f, fLength, aml, amlLength, borrow mut SOFT_OFF as *mut acpi_soft_off)) {
+        return;
+    }
+    for (i in 0..count) {
+        let length = Ptr.toBorrow(all[i]).length as usize;
+        if (signature(Slice.fromRaw(all[i] as *u8, 4), "SSDT") &&
+            decodeC(f, fLength, all[i] as *void, length, borrow mut SOFT_OFF as *mut acpi_soft_off)) {
+            return;
+        }
+    }
+}
+
+/// How to turn this machine off; its `usable` is false where the tables do not say.
+/// Safety: after acpi_init; read-only from then on, any context.
+@export("acpi_soft_off_get")
+unsafe fn softOffGet() -> *acpi_soft_off => borrow SOFT_OFF as *acpi_soft_off;
+
+/// The firmware's OEM id is QEMU's (kernel/acpi.h).
+/// Safety: from bootinfo_init on; any context.
+@export("acpi_platform_is_qemu")
+unsafe fn platformIsQemu() -> bool {
+    var oem: [u8; 7] = [0; 7];
+    if (!acpi_rsdp_oem(borrow mut oem[0] as *mut u8 as *mut CChar)) {
+        return false;
+    }
+    let id: StringView = "BOCHS ";
+    for (i in 0..6) {
+        if (oem[i] != id[i]) {
+            return false;
+        }
+    }
+    return true;
+}

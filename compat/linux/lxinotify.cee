@@ -1,0 +1,165 @@
+// lxinotify.cee - The Linux personality's inotify calls (docs/compat/linux/design.md, "Watching files";
+// kernel-services/vfs/notify.cee does the watching).
+
+@header(
+    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/notify_types.h", "kernel/object.h", "kernel/process.h",
+    "kernel/syscall.h", "kernel/vfs.h", "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct handle_table;
+    struct process {
+        handles: handle_table;
+    }
+    struct vnode {
+        @cname("type")
+        kind: u32;
+    }
+    const VNODE_DIR: u32 = 2;
+    const VFS_MAY_READ: u32 = 4;
+    const VFS_PATH_MAX: usize = 1024;
+    const HANDLE_RIGHT_READ: u32 = 1;
+    const HANDLE_RIGHT_OWNER: u32 = 28;
+    const HANDLE_FLAG_CLOEXEC: u32 = 1;
+    const EBADF: i32 = 9;
+    const ENOMEM: i32 = 12;
+    const ENOTDIR: i32 = 20;
+    const EINVAL: i32 = 22;
+    fn process_current() -> *mut process;
+    fn handle_lookup(t: *mut handle_table, h: i32, rights: u32) -> *mut kobject;
+    fn handle_install_flags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32) -> i32;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_permission(vn: *vnode, want: u32) -> i32;
+    fn vnode_put(vn: *mut vnode);
+    fn lx_get_path(user: u64, buf: *mut CChar) -> i32;
+    fn notify_open(nonblock: bool, out: *mut *mut kobject) -> i32;
+    fn notify_is(obj: *mut kobject) -> bool;
+    fn notify_add(obj: *mut kobject, vn: *mut vnode, mask: u32) -> i32;
+    fn notify_remove(obj: *mut kobject, wd: i32) -> i32;
+}
+
+const NONBLOCK: u32 = 0o4000;
+const CLOEXEC: u32 = 0o2000000;
+const ONLYDIR: u32 = 0x1000000;
+const DONT_FOLLOW: u32 = 0x2000000;
+const MASK_CREATE: u32 = 0x10000000;
+const MASK_ADD: u32 = 0x20000000;
+/// What a mask may hold (Linux's ALL_INOTIFY_BITS): the events and the flags.
+const KNOWN: u32 = 0xF700EFFF;
+
+/// Safety: `a` is the dispatcher's.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// Safety: in a process's thread.
+unsafe fn handles() -> *mut handle_table => borrow mut Ptr.toBorrowMut(process_current()).handles as *mut handle_table;
+
+/// Safety: in a process's thread.
+unsafe fn make(flags: u32) -> i64 {
+    if ((flags & ~(NONBLOCK | CLOEXEC)) != 0) {
+        return -EINVAL as i64;
+    }
+    var obj = 0 as *mut kobject;
+    let rc = notify_open((flags & NONBLOCK) != 0, borrow mut obj as *mut *mut kobject);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let cloexec = if ((flags & CLOEXEC) != 0) HANDLE_FLAG_CLOEXEC else 0;
+    let h = handle_install_flags(handles(), obj, HANDLE_RIGHT_READ | HANDLE_RIGHT_OWNER, cloexec);
+    kobject_put(obj);
+    return h as i64;
+}
+
+/// inotify_init1(flags).
+/// Safety: the dispatcher's.
+@export("lx_inotify_init1")
+unsafe fn init1(a: *mut syscall_args) -> i64 => make(truncate<u32>(arg(a, 0)));
+
+/// inotify_init(), x86-64's older call.
+/// Safety: the dispatcher's.
+@export("lx_inotify_init")
+unsafe fn init(a: *mut syscall_args) -> i64 => make(0);
+
+/// The watcher a descriptor names, referenced, or the errno in `rc`.
+struct Named {
+    obj: *mut kobject;
+    rc: i32;
+}
+
+/// Safety: in a process's thread.
+unsafe fn watcher(h: u64) -> Named {
+    let obj = handle_lookup(handles(), truncate<i32>(h), HANDLE_RIGHT_READ);
+    if (obj.isNull()) {
+        return Named { obj: obj, rc: -EBADF };
+    }
+    if (!notify_is(obj)) {
+        kobject_put(obj);
+        return Named { obj: 0 as *mut kobject, rc: -EINVAL };
+    }
+    return Named { obj: obj, rc: 0 };
+}
+
+/// The vnode a watch is asked for: the caller may read it, and it is a directory if the mask says so.
+/// Safety: in a process's thread; `out` is writable.
+unsafe fn wanted(user: u64, mask: u32, out: *mut *mut vnode) -> i32 {
+    let path = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
+    if (path.isNull()) {
+        return -ENOMEM;
+    }
+    var rc = lx_get_path(user, path);
+    if (rc == 0) {
+        rc = if ((mask & DONT_FOLLOW) != 0) vfs_lookup_nofollow(0 as *mut vnode, path as *CChar, out)
+            else vfs_lookup(0 as *mut vnode, path as *CChar, out);
+    }
+    kfree(path as *mut void);
+    if (rc != 0) {
+        return rc;
+    }
+    let vn = out.read();
+    rc = if ((mask & ONLYDIR) != 0 && Ptr.toBorrow(vn as *vnode).kind != VNODE_DIR) -ENOTDIR
+        else vfs_permission(vn as *vnode, VFS_MAY_READ);
+    if (rc != 0) {
+        vnode_put(vn);
+    }
+    return rc;
+}
+
+/// inotify_add_watch(fd, path, mask).
+/// Safety: the dispatcher's.
+@export("lx_inotify_add_watch")
+unsafe fn addWatch(a: *mut syscall_args) -> i64 {
+    let mask = truncate<u32>(arg(a, 2));
+    if ((mask & KNOWN) == 0) {
+        return -EINVAL as i64;
+    }
+    let w = watcher(arg(a, 0));
+    if (w.rc != 0) {
+        return w.rc as i64;
+    }
+    var rc = if ((mask & MASK_CREATE) != 0 && (mask & MASK_ADD) != 0) -EINVAL else 0;
+    if (rc == 0) {
+        var vn = 0 as *mut vnode;
+        rc = wanted(arg(a, 1), mask, borrow mut vn as *mut *mut vnode);
+        if (rc == 0) {
+            rc = notify_add(w.obj, vn, mask);
+            vnode_put(vn);
+        }
+    }
+    kobject_put(w.obj);
+    return rc as i64;
+}
+
+/// inotify_rm_watch(fd, wd).
+/// Safety: the dispatcher's.
+@export("lx_inotify_rm_watch")
+unsafe fn rmWatch(a: *mut syscall_args) -> i64 {
+    let w = watcher(arg(a, 0));
+    if (w.rc != 0) {
+        return w.rc as i64;
+    }
+    let rc = notify_remove(w.obj, truncate<i32>(arg(a, 1)));
+    kobject_put(w.obj);
+    return rc as i64;
+}

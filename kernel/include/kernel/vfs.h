@@ -138,6 +138,9 @@ struct vnode {
     uint32_t mode;
     uint32_t uid, gid;
     uint32_t nlink, guest_maps;   /* guest_maps: VM regions backed by this file (VM0); while not 0 it is not truncated */
+    uint32_t opens;               /* open files of it (atomic) */
+    char *name;                   /* the name it was opened by last, and its directory's number: under notify.cee's lock */
+    uint64_t name_dir;
     uint64_t size;
     uint64_t mtime_ns, ctime_ns;
     const struct vnode_ops *ops;

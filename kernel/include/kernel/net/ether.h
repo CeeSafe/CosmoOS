@@ -60,6 +60,7 @@ struct arp_info {
     uint8_t mac[ETH_ALEN];
     bool complete;
     char ifname[8];
+    bool fixed;                    /* set by hand (arp_set) */
 };
 /* Every entry in table order; writes at most `max` and returns how many
  * there are (at most ARP_TABLE_SIZE). Any context. */

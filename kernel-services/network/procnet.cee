@@ -55,6 +55,7 @@ extern "C" {
         mac: [u8; 6];
         complete: bool;
         ifname: [u8; 8];
+        fixed: bool;
     }
     struct tcp_sock_info {
         local: netaddr;
@@ -93,7 +94,7 @@ const PROCNET_UDP6: u32 = 6;
 const PROCNET_IF_INET6: u32 = 7;
 const NETIF_MAX: u32 = 32;
 const NETIF_LOOPBACK: u32 = 2;
-const IPV4_ROUTES_MAX: u32 = 33;
+const IPV4_ROUTES_MAX: u32 = 65;
 const ARP_TABLE_SIZE: u32 = 64;
 const COSMO_AF_INET: u16 = 2;
 const COSMO_AF_INET6: u16 = 10;
@@ -382,7 +383,7 @@ fn renderRoute(t: borrow mut Text) -> i32 {
     return 0;
 }
 
-/// /proc/net/arp: the ARP table (HW type 1 is Ethernet; flag 0x2, ATF_COM, a completed entry).
+/// /proc/net/arp: the ARP table (HW type 1 is Ethernet; flag 0x2, ATF_COM, a completed entry, and 0x4, ATF_PERM, one set by hand).
 /// Safety: the listing's buffer is allocated and freed here.
 fn renderArp(t: borrow mut Text) -> i32 {
     let a = unsafe { kmalloc(ARP_TABLE_SIZE as usize * layoutOf<arp_info>().size, 0) as *mut arp_info };
@@ -416,7 +417,7 @@ fn renderArp(t: borrow mut Text) -> i32 {
         l.text(" 0x");
         hexLeft(mut l, 1, 10);
         l.text("0x");
-        hexLeft(mut l, if (e.complete) 2 else 0, 10);
+        hexLeft(mut l, (if (e.complete) 2 else 0) | (if (e.fixed) 4 else 0), 10);
         field(mut l, mac.written(), 17, true);
         l.text("     ");
         field(mut l, "*".bytes(), 8, true);

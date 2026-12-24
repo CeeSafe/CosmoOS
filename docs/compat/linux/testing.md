@@ -78,7 +78,7 @@ order:
 | files | `openat(AT_FDCWD, "/tmp/lxtest.txt", O_WRONLY|O_CREAT|O_TRUNC, 0644)`, `write`, `writev` of two iovecs, `fstat` (`S_IFREG`, size 22), reopen `O_RDONLY`, `pread64` at 6, `lseek` 0, `readv` into two buffers, `read` at EOF returns 0, `close`, second `close` `-EBADF`; `writev` of the same two iovecs to an `AF_UNIX` `SOCK_DGRAM` socketpair arrives as one 12-byte datagram (`writev` is one write; `tools/writev-probe.py`); `newfstatat` size, `stat` of a missing path `-ENOENT`, `/tmp` is `S_IFDIR`, fd 0 is `S_IFCHR`, `ioctl(1, TCGETS)` reports a canonical terminal with echo, `ioctl(1, TIOCGWINSZ)`, `TCGETS` on a plain file `-ENOTTY` and on an opened `/dev/console` 0, `access`; `mkdirat`, `rename` into the directory, `getdents64` sees `.`, `..` and `moved` (`d_type` 8) with 8-aligned records of at least 24 bytes, a second `getdents64` returns 0; `unlinkat`, `unlinkat(AT_REMOVEDIR)`; `chdir("/tmp")`, `getcwd` returns 5 (NUL included) and `/tmp`; `chdir("/")`; `umask` 022 |
 | pipes, dup, fcntl | `pipe2(O_CLOEXEC)`, write 3 bytes, read them back; `dup`, `dup3` to 40, `dup3(fd, fd)` `-EINVAL`; `F_GETFL` on the write end is `O_WRONLY`; `F_DUPFD` from 50 lands at or above 50; `pipe2(O_NONBLOCK)`: an empty read is `-EAGAIN`, `F_GETFL` shows `O_NONBLOCK`, `F_SETFL(0)` clears it, `F_SETFL(O_NONBLOCK)` on the write end and 4096-byte writes fill exactly 16384 bytes before `-EAGAIN`; close every write end, `read(40)` returns 0 (EOF); `fstat(40)` is `S_IFIFO` |
 | named pipes | (the named-pipes unit) `mknodat(AT_FDCWD, path, S_IFIFO\|0644)` 0, `S_IFCHR` `-1` (`EPERM`), `S_IFSOCK` `-22`, the legacy `mknod` of the same path `-17` (x86-64); `openat(O_WRONLY\|O_NONBLOCK)` `-6` with no reader; a non-blocking reader then a non-blocking writer; `read` `-11` while empty; 4 bytes across; `fstat` `S_IFIFO`; `F_GETFL` shows `O_NONBLOCK`, `F_SETFL(0)` clears it, `F_SETFL(O_NONBLOCK)` and `read` `-11` again; the writer closed: `read` 0; `unlinkat` |
-| rlimits | `getrlimit(NOFILE)` 64/64, `prlimit64(0, AS)` 2 GiB, `RLIMIT_STACK` infinity; `setrlimit(NOFILE, 8)` then opens until `-EMFILE`; back to 64 (root); `cur > max` `-EINVAL`; another pid `-EPERM`; `setrlimit(STACK)` accepted and ignored |
+| rlimits | `getrlimit(NOFILE)` 1,024 and a maximum of that or more, `prlimit64(0, AS)` infinity, `RLIMIT_STACK` infinity; `setrlimit(NOFILE, 8)` then opens until `-EMFILE`; back (root); up to the maximum and a descriptor of 1,500; a maximum of 65,537 `-EPERM`; `cur > max` `-EINVAL`; another pid `-EPERM`; `setrlimit(STACK)` accepted and ignored |
 | file mmap (milestone 10; the file-regions unit) | no mapping type, or a type past `MAP_SHARED_VALIDATE`, is `-EINVAL` (anonymous too) and type 3 is shared; a 6000-byte file mapped `PROT_READ` over 8 KiB matches and its tail is zero; a `PROT_READ\|PROT_WRITE` mapping at offset one page matches and a write to it leaves the file unchanged (`pread64`: copy-on-write); `MAP_SHARED\|PROT_WRITE` succeeds -- a byte written through it is read by `pread64` at once, a `pwrite64` is seen in it at once, `msync(MS_SYNC)` 0, `MS_SYNC\|MS_ASYNC` and an undefined bit `-EINVAL` (this used to assert `-EOPNOTSUPP`); a read-only `MAP_SHARED` sees a later `pwrite64`; a read-only fd: `MAP_SHARED\|PROT_WRITE` `-EACCES`, and `mprotect(PROT_WRITE)` of its shared mapping `-EACCES`; an unaligned offset `-EINVAL`; a bad fd `-EBADF` |
 | signals, wait, kill (milestone 10) | `rt_sigaction` stores and reads back, refuses `SIGKILL`, signals 0 and 64 and a wrong `sigsetsize`; `rt_sigprocmask` block and read back; `wait4(-1)` `-ECHILD`; `kill(999999, 15)` `-ESRCH`; `kill(self, 0)` 0; signal 65 `-EINVAL`; `SIGCHLD` to self is dropped; `execve` `-ENOSYS`; then the handler tests: `kill(self, SIGUSR1)` runs the handler once with `SI_USER` and the sender's pid, the signal blocked inside, the mask restored after, `uc_stack` `SS_DISABLE`, the FXSAVE image present with the default MXCSR (x86-64) or the `esr_context` present (AArch64); `tgkill` gives `SI_TKILL`, an unknown tid `-ESRCH`; a blocked `SIGUSR1` stays pending (`rt_sigpending`) and is delivered by the unblock; `rt_sigsuspend` with a mask that admits it returns `-EINTR` after the handler and the old mask is back; `SA_RESETHAND` leaves `SIG_DFL`; `sigaltstack` 16 KiB accepted, 100 bytes `-ENOMEM`, an `SA_ONSTACK` handler runs on it (`sp` inside, `sigaltstack` from inside reports `SS_ONSTACK`), the query afterwards reports 0, `SS_DISABLE` round-trips; a store to `0x7000` with a `SIGSEGV` handler reports `SEGV_MAPERR` and the address and the handler steps over the instruction; the trampoline page reads back as its two instructions and a store to it is `SEGV_ACCERR`; `xmm0` survives a handler that zeroes it (x86-64) |
 | fork (roadmap M3) | a `clone(SIGCHLD\|PARENT_SETTID\|CHILD_SETTID)` child: its own pid, `getppid` the parent, `gettid` the pid, the child-tid word written in its copy and not the parent's, the parent's tid word the pid; private anonymous memory (two pages), a shared anonymous page, a SysV shm attach and a global carried over; dispositions and mask inherited, a blocked pending signal not; its writes to private memory unseen by the parent and the parent's write after the fork unseen by it, its writes to shared and shm memory seen; an inherited pipe both ways; its own `shmdt` (`shm_nattch` 2 while it lives, 1 after); exit 42 reaped as `42 << 8`; `wait4(WNOHANG)` 0 while a child runs; a callee-saved FP register (`d8` / `xmm8`) set before the call is the child's after it; vfork through `clone(CLONE_VM\|CLONE_VFORK)` on a new stack: the child's write is the parent's memory and the parent returns only after the child's exit; x86-64 `fork`; `-EINVAL` for `CLONE_VM` alone, exit signal 0, `CLONE_FS`; `wait4(-1)` `-ECHILD` at the end |
@@ -182,6 +182,29 @@ may not wait), `shm` (a file in `/dev/shm` that two processes
 map), `names` (a file, an unlinked one, a memory file and a pipe opened
 again by `/dev/fd/N`, and `/dev/stdout`), `maps` (`/proc/self/maps` and the
 files beside it) and `settings` (`/proc/sys`), then `lxdev: ok`; on Linux too.
+
+`lxbig` (`tests/linux/lxbig.c`) makes a program of 40 MiB whose code is at its
+end and runs it (`program`; and one cut short, which must not run), touches
+both ends of 8 GiB of address space (`space`), and opens 3,000 descriptors
+and polls the last (`files`; skipped where the machine's maximum is lower),
+then `lxbig: ok`; on Linux too.
+
+`lxtimer` (`tests/linux/lxtimer.c`) makes timers and takes their signals:
+`value` (what the signal carries, by a handler, `rt_sigtimedwait` and a
+signalfd), `overrun` (expiries while it waits; a timer of 100 ns), `share`
+(three timers on one signal), `thread` (a signal to one thread, and a timer
+on another thread's CPU time), `read` (the time left, a timer without a
+signal, absolute times), `cpu` (nothing passes asleep) and `end` (deleted
+while they run, a fork, what is refused); then it runs itself again and finds
+none left, `lxtimer: ok`.
+
+`lxwatch` (`tests/linux/lxwatch.c`) watches with inotify and holds every
+event to its place in the order: `file`, `names` (entries made, moved with
+one cookie, removed; a file opened before the watch), `gone` (a file deleted
+while open, a directory, a file replaced), `masks` (a mask added to and
+replaced, one event only, what is refused) and `queue` (`ppoll`, a short
+buffer, repeats told once, the overflow after 16,384), then `lxwatch: ok`.
+Both pass on Linux too, which is where the expected order comes from.
 
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
