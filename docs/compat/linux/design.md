@@ -401,10 +401,8 @@ neighbours, as the DHCP client's does. A hand-set address on an
 interface the DHCP client manages lasts until the lease changes.
 
 Two setters exist only to answer. `SIOCSIFMTU` takes the MTU the
-interface has and refuses any other with `-EOPNOTSUPP`: IPv4 output
-never fragments (`output_on` refuses a datagram over the MTU) and TCP's
-segment size is a per-family constant, so a smaller MTU would fail every
-full-sized send instead of shrinking them. `SIOCSIFHWADDR` likewise: the
+interface has and refuses any other with `-EOPNOTSUPP`: an interface's
+MTU is fixed while it is registered (NET-9). `SIOCSIFHWADDR` likewise: the
 address a NIC filters on is the device's, and the link-local address is
 derived from it at registration. Both are in the inventory.
 

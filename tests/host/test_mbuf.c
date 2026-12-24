@@ -23,8 +23,9 @@
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (mbuf.c, 2026-11-02), which the CeeSafe port gives. */
-#define MBUF_DIGEST 0xfd419bfa31e68b04ull
+/* The digest of the C (mbuf.c, 2026-11-02) was 0xfd419bfa31e68b04, which the CeeSafe port gave until a packet's marks
+ * went with its start (test_marks, 2026-12-23): without that it still does. */
+#define MBUF_DIGEST 0x11226e064e89c668ull
 #define ROUNDS 4000u
 #define STEPS 24u
 #define SEED 0xC05F5FA2026B000Cull
@@ -305,6 +306,29 @@ static void test_digest(void)
     EXPECT(g_live == 0);
 }
 
+/* What a packet was marked with -- a broadcast, a checksum that was right, and that the firewall said DROP -- stays
+ * with it when another buffer becomes its first: its start joined, or a header put in front. A first fragment of eight
+ * bytes gave a TCP segment in two buffers, whose header m_pullup joins after the firewall's mark. */
+static void test_marks(void)
+{
+    static const uint8_t bytes[40];
+    const uint32_t marks = M_BCAST | M_MCAST | M_CSUM_OK | M_FW_QUIET;
+    for (unsigned way = 0; way < 2; way++) {
+        struct mbuf *m = m_getcl(), *tail = m_getcl();
+        m_append(m, bytes, 8);
+        m_append(tail, bytes, 40);
+        m->next = tail;
+        m->pkt.len = 48;
+        m->flags |= marks;
+        struct mbuf *was = m;
+        m = way == 0 ? m_pullup(m, 20) : m_prepend(m, 200);
+        EXPECT(m != NULL && m != was && (m->flags & (M_PKTHDR | marks)) == (M_PKTHDR | marks));
+        EXPECT(m->pkt.len == (way == 0 ? 48u : 248u) && m_length(m) == m->pkt.len);
+        m_freem(m);
+    }
+    EXPECT(g_live == 0);
+}
+
 /* MBUF_BENCH=1: best of 15 runs of each path. */
 static double ns_since(const struct timespec *t0)
 {
@@ -376,6 +400,7 @@ static void mbuf_bench(void)
 
 static const struct host_test tests[] = {
     { "mbuf digest", test_digest },
+    { "mbuf marks", test_marks },
 };
 
 int main(void)

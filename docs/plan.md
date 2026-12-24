@@ -361,8 +361,7 @@ Sources: inventory §§1.1, 1.4 and 2.5 and
   caching resolver, DHCPv6, DNS-over-TCP and DNSSEC beyond the present proxy service. *2026-10-20: open; [backlog](backlog.md) NET-18.*
 - [ ] **Implementation — TCP/IP extensions.** Add window scaling, SACK,
   timestamps, ECN, fast recovery and Nagle behavior; three-duplicate-ACK fast
-  retransmit already exists. Implement IP fragmentation and reassembly with
-  resource bounds and hostile-input tests; IPv4 fragments are currently dropped. *2026-10-20: open; [backlog](backlog.md) NET-8, NET-9.*
+  retransmit already exists. *2026-10-20: open; [backlog](backlog.md) NET-8. IPv4 fragmentation and reassembly, which stood here too: done 2026-12-23, NET-9.*
 - [x] **Measurement — the delayed acknowledgement against a Nagle peer.**
   The tidy-up's correction (b76e4536) made the delayed ACK fire for the
   first time, and a peer with Nagle on that does write-write-read holds

@@ -475,6 +475,7 @@ bool selftest_net_fin_acks_last_data(const char **reason);
 bool selftest_net_tcp_sws(const char **reason);
 bool selftest_net_hoststate(const char **reason);
 bool selftest_net_output(const char **reason);
+bool selftest_net_fragments(const char **reason);
 bool selftest_net_tcpverdict(const char **reason);
 bool selftest_net_route(const char **reason);
 bool selftest_net_forward(const char **reason);

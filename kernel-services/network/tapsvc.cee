@@ -158,9 +158,10 @@ const DNS_TIMEOUT_NS: u64 = 5 * 1000000000;
 const DNS_PORT: u16 = 53;
 /// The fixed DNS header: id, flags, four counts.
 const DNS_HDR: i64 = 12;
-/// A whole datagram, whichever side it comes from: ksock_recvfrom cuts a datagram to the buffer and says nothing, and
-/// IPv4 drops fragments, so nothing larger than a link's MTU arrives.
-const DNS_MSG_MAX: usize = 2048;
+/// The largest message relayed, whichever side it comes from: what resolvers ask for over UDP at most (EDNS's 4,096).
+/// ksock_recvfrom cuts a datagram to the buffer and says nothing, so the buffers are a byte longer and a message that
+/// fills one is dropped.
+const DNS_MSG_MAX: usize = 4096;
 
 /// The live instances, for the periodic age sweep and the aggregate counters: more than taps can exist.
 const TAPSVC_MAX: usize = 8;
@@ -206,8 +207,8 @@ struct tapsvc {
     up_port: u16;
     up_set: bool;
     running: AtomicU32; // 1 while the proxy threads should run
-    gbuf: [u8; 2048];   // the guest side\'s datagram, its thread\'s alone
-    ubuf: [u8; 2048];   // the upstream side\'s
+    gbuf: [u8; 4097];   // the guest side\'s datagram, its thread\'s alone
+    ubuf: [u8; 4097];   // the upstream side\'s
 }
 
 static mut SVCS: [usize; 8] = [0; 8]; // the instances' addresses, 0 when free
@@ -675,14 +676,14 @@ unsafe fn relay(s: *mut tapsvc, upstream: bool) {
     // The side's buffer is the instance's (off the thread's stack), and only this thread's.
     let at = if (upstream) borrow mut Ptr.toBorrowMut(
         s,
-    ).ubuf as *mut [u8; 2048] as *mut u8 else borrow mut Ptr.toBorrowMut(s).gbuf as *mut [u8; 2048] as *mut u8;
+    ).ubuf as *mut [u8; 4097] as *mut u8 else borrow mut Ptr.toBorrowMut(s).gbuf as *mut [u8; 4097] as *mut u8;
     while (Ptr.toBorrow(s as *tapsvc).running.loadWith(LoadOrdering.Acquire) != 0) {
         let svc = Ptr.toBorrow(s as *tapsvc);
         let sock = if (upstream) svc.usock else svc.gsock;
         var fromWords: [u32; 5] = [0; 5];
         let fromPtr = borrow mut fromWords as *mut [u32; 5] as *mut netaddr;
-        let n = ksock_recvfrom(sock, at as *mut void, DNS_MSG_MAX, fromPtr);
-        if (n < DNS_HDR) {
+        let n = ksock_recvfrom(sock, at as *mut void, DNS_MSG_MAX + 1, fromPtr);
+        if (n < DNS_HDR || n > truncate<i64>(DNS_MSG_MAX)) {
             if (n <= 0) {
                 break;
             }

@@ -69,8 +69,9 @@ struct icmp_hdr {
 void ipv4_input(struct netif *nif, struct mbuf *m);
 void ipv6_input(struct netif *nif, struct mbuf *m);
 
-/* Output: m->data at the transport header. Chooses the interface,
- * fills the IP header, resolves the next hop. Takes the packet. */
+/* Output: m->data at the transport header. Chooses the interface, fills the IP header, resolves the next hop. Takes
+ * the packet. IPv4 sends what does not go whole in fragments, but TCP's segments (-EMSGSIZE, as past 65,535 bytes);
+ * ipfrag.cee (ipfrag_types.h) puts together what comes in. */
 int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl);
 int ipv6_output(struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto,
                 uint8_t hoplimit);
@@ -80,11 +81,9 @@ void ipv6_source_for(const struct in6_addr *dst, struct in6_addr *src);
 /* The interface a destination is sent through, or NULL. */
 struct netif *ipv4_route(uint32_t dst);
 struct netif *ipv6_route(const struct in6_addr *dst);
-/* IPv4's routes as ipv4_route decides them, for the listings (/proc/net/
- * route, netctl's route section; design.md, "Routes"): the default,
- * through netif_default_ipv4's gateway, then the subnet of each up,
- * addressed, non-loopback interface in registration order, then the
- * added routes (ipv4_route_add). */
+/* IPv4's routes as ipv4_route decides them, for the listings (/proc/net/route, netctl's route section; design.md,
+ * "Routes"): the default, through netif_default_ipv4's gateway, then the subnet of each up, addressed, non-loopback
+ * interface in registration order, then the added routes (ipv4_route_add). */
 #define IPV4_RTF_UP      0x0001     /* Linux's RTF_UP */
 #define IPV4_RTF_GATEWAY 0x0002     /* RTF_GATEWAY: through `gateway` */
 #define IPV4_RTF_HOST    0x0004     /* RTF_HOST */
@@ -95,18 +94,15 @@ struct ipv4_route_info {
     unsigned flags;                /* IPV4_RTF_* */
 };
 #define IPV4_ROUTES_MAX (NETIF_MAX + 33)   /* a default, a subnet for each interface, 32 added */
-/* Writes at most `max` and returns how many it wrote (0 without memory).
- * Thread context. */
+/* Writes at most `max` and returns how many it wrote (0 without memory). Thread context. */
 unsigned ipv4_route_list(struct ipv4_route_info *out, unsigned max);
 
 void icmp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *iph);
 void icmp_send_unreach(struct mbuf *orig, const struct ipv4_hdr *iph, uint8_t code);   /* borrows orig */
 void icmp_send_timxceed(struct mbuf *orig, const struct ipv4_hdr *iph);      /* borrows orig; TTL exceeded in transit */
-/* One token from the ICMP bucket (true = send). Shared by v4 and v6. */
-bool icmp_ratelimit_allow(void);
-/* Path MTU cache: what a datagram to `dst` may carry (the route's MTU when
- * nothing smaller has been learnt). Reads the netif registry: not under a
- * protocol lock. */
+bool icmp_ratelimit_allow(void);   /* one token from the ICMP bucket (true = send), which v4 and v6 share */
+/* Path MTU cache: what a datagram to `dst` may carry (the route's MTU when nothing smaller has been learnt). Reads the
+ * netif registry: not under a protocol lock. */
 uint32_t ipv4_path_mtu(uint32_t dst);
 void ipv4_pmtu_update(uint32_t dst, uint32_t mtu);
 void ipv4_pmtu_flush(void);
@@ -166,6 +162,8 @@ struct ip_stats {
     uint64_t hin_quiet;                /* host-chain DROP on TCP/UDP: delivered under M_FW_QUIET */
     uint64_t hin_filtered;             /* host-chain DROP on anything else: freed */
     uint64_t icmp_quiet_dropped;       /* M_FW_QUIET ICMP no consumer confirmed: freed, nothing answered */
+    uint64_t tx_fragments;             /* IPv4: the packets datagrams too long for the way went out in */
+    uint64_t fwd_needfrag_sent;        /* IPv4: "fragmentation needed" sent for a DF datagram to forward */
 };
 void ipv4_get_stats(struct ip_stats *out);
 void ipv6_get_stats(struct ip_stats *out);

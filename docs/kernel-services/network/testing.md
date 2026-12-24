@@ -790,6 +790,15 @@ refused echo request is then answered).
 now dropped by the off-link invariant (`rx_offlink`) before any chain, not by
 INPUT's default (`in_drop_default`).
 
+**`net-fragments`** (`nettest_frag.cee`): a tap with a neighbour seeded
+behind it and one UDP socket that sends to the neighbour at its own port.
+Every frame the tap is given is turned round (addresses exchanged) and put
+back, the last one first: a datagram of the link's size goes whole, a byte
+more in two, and one of six fragments arrives byte for byte. With one
+fragment lost nothing arrives and the next datagram is not held up; the
+interface takes the unfinished one with it when it goes. The bounds and the
+malformed cases are `test_ipv4`'s "fragments" on the host.
+
 **`net-output`** (the OUTPUT chain): an "uplink" tap as `net-hoststate`
 builds one and a guest through `/dev/net/tap` — so the guest's tap
 masquerades, which is what makes the host's sends to it `FW_SCOPE_GUEST`,

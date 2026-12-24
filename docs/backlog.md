@@ -276,7 +276,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-6** security, S. The SYN-cookie secret is drawn once at `tcp_init`, possibly before the pool seeds; rekey at seeding.~~ Done by roadmap 1.2's first unit ("Always"), its third PR: the first cookie made or checked after the pool seeds draws the secret again (`cookie_secret`); `net-syncookie-seeded`.
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
-- **NET-9** usability, M. No IP fragmentation or reassembly (fragments dropped); with it, MTU change and per-interface MSS (`SIOCSIFMTU`, `SIOCSIFHWADDR` take the current value only).
+- **NET-9** usability, S. An interface's MTU and address are fixed while it is registered: `SIOCSIFMTU` and `SIOCSIFHWADDR` take the current value only, and the DHCP client ignores the MTU a lease names (option 26). (IPv4 fragments, in and out: 2026-12-23, [report](audit/2026-12-23-ip-fragments-report.md).)
 - **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
 - ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).

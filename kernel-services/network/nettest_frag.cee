@@ -1,0 +1,236 @@
+// nettest_frag.cee - net-fragments, NET-9's self-test over a real interface: what a UDP socket sends past the link's
+// MTU leaves in fragments, and the same frames turned round and given back in another order arrive as the one datagram
+// (ipv4.cee, ipfrag.cee). The bounds and the malformed cases are tests/host/test_ipv4.c's.
+//
+// An address is a [u32; 5], struct netaddr's size and alignment (asserted in nettest_floor.c): the family and the port
+// (host order) in its first word as they lie in memory, the IPv4 address in the second.
+
+@header(
+    "nettest.h",
+    "kernel/net/ip.h",
+    "kernel/net/ipfrag_types.h",
+    "kernel/net/tap.h",
+    "kernel/mbuf.h",
+    "kernel/socket.h",
+    "kernel/thread.h",
+)
+extern "C" {
+    struct netaddr;
+    struct netif;
+    struct tap;
+    struct socket;
+    struct mbuf {
+        pkt: mbuf_pkt;
+    }
+    struct mbuf_pkt {
+        len: u32;
+    }
+    struct ipv4_frag_stats {
+        received: u64;
+        reassembled: u64;
+        dropped: u64;
+        timeouts: u64;
+    }
+
+    fn m_freem(m: *mut mbuf);
+    fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
+    fn thread_sleep_ns(ns: u64);
+    fn tap_netif(t: *mut tap) -> *mut netif;
+    fn tap_inject(t: *mut tap, frame: *void, len: u32) -> i32;
+    fn tap_recv(t: *mut tap) -> *mut mbuf;
+    fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
+    fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
+    fn ipv4_frag_get_stats(out: *mut ipv4_frag_stats);
+    fn nettest_tap_create(name: *CChar, ip: u32, mask: u32, mac: *u8) -> *mut tap;
+    fn nettest_tap_destroy(t: *mut tap);
+    fn nettest_seed_arp(nif: *mut netif, peerIp: u32, peerMac: *u8);
+    fn nettest_ksock_put(s: *mut socket);
+    fn nettest_hin_udp_listener(out: *mut *mut socket, ip: u32, port: u16) -> bool;
+    fn nettest_hin_drain(u: *mut tap);
+}
+
+const AF_INET: u32 = 2;
+const PORT: u16 = 7300;
+const FRAME_MAX: usize = 1514;
+const FRAMES_MAX: usize = 32;
+/// Six frames' worth at the link's MTU of 1,500, less a byte.
+const LARGE: usize = 6 * 1480 - 9;
+
+static mut SENT: [u8; 16384] = [0; 16384];
+static mut GOT: [u8; 16384] = [0; 16384];
+static mut FRAME: [u8; 1514] = [0; 1514];
+static mut STATS: ipv4_frag_stats = ipv4_frag_stats {};
+
+fn ip4(a: u32, b: u32, c: u32, d: u32) -> u32 => a | (b << 8) | (c << 16) | (d << 24);
+
+/// The runner's reason; false.
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        let r = Ptr.toBorrowMut(reason);
+        put(r, why.ptr as *CChar);
+    }
+    return false;
+}
+
+fn put(slot: borrow mut *CChar, why: *CChar) {
+    slot = why;
+}
+
+struct Counts {
+    received: u64;
+    reassembled: u64;
+    dropped: u64;
+}
+
+/// Reassembly's counters now.
+/// Safety: the room is the test's, and one test runs at a time.
+unsafe fn stats() -> Counts {
+    let at = borrow mut STATS as *mut ipv4_frag_stats;
+    ipv4_frag_get_stats(at);
+    let s = Ptr.toBorrow(at as *ipv4_frag_stats);
+    return Counts { received: s.received, reassembled: s.reassembled, dropped: s.dropped };
+}
+
+/// The frame `m` with its two ends exchanged, back into the tap: neither checksum covers which end is which.
+/// Safety: `t` is the test's tap; `m` a frame it was sent.
+unsafe fn turnRound(t: *mut tap, m: *mbuf) -> bool {
+    let length = Ptr.toBorrow(m).pkt.len as usize;
+    let at = borrow mut FRAME as *mut [u8; 1514] as *mut u8;
+    if (length < 34 || length > FRAME_MAX || !m_copydata(m, 0, truncate<u32>(length), at as *mut void)) {
+        return false;
+    }
+    let f = SliceMut.fromRaw(at, FRAME_MAX);
+    for (i in 0..6) {
+        let b = f[i];
+        f[i] = f[i + 6];
+        f[i + 6] = b;
+    }
+    for (i in 26..30) {
+        let b = f[i];
+        f[i] = f[i + 4];
+        f[i + 4] = b;
+    }
+    return tap_inject(t, at as *void, truncate<u32>(length)) == 0;
+}
+
+/// `length` bytes out through `s`, in `expected` frames, which come back last first, the one numbered `lost` apart.
+/// Returns what the socket then reads: the bytes, or a negative error after a while.
+/// Safety: `t` is the test's tap, `s` its nonblocking socket.
+unsafe fn exchange(t: *mut tap, s: *mut socket, to: *netaddr, length: usize, expected: usize, lost: usize) -> i64 {
+    let data = borrow SENT as *[u8; 16384] as *void;
+    if (ksock_sendto(s, data, length, to) != truncate<i64>(length)) {
+        return -1000;
+    }
+    var frames: [usize; 32] = [0; 32];
+    var n: usize = 0;
+    for (i in 0..200) {
+        var m = tap_recv(t);
+        while (!m.isNull() && n < FRAMES_MAX) {
+            frames[n] = m as usize;
+            n += 1;
+            m = tap_recv(t);
+        }
+        if (n >= expected) {
+            break;
+        }
+        thread_sleep_ns(10000000);
+    }
+    var ok = n == expected;
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        if (ok && k != lost) {
+            ok = turnRound(t, frames[k] as *mbuf);
+        }
+        m_freem(frames[k] as *mut mbuf);
+    }
+    if (!ok) {
+        return -2000 - truncate<i64>(n);
+    }
+    let tries: usize = if (lost < n) 10 else 200;
+    var got: i64 = 0;
+    for (i in 0..tries) {
+        got = ksock_recvfrom(s, borrow mut GOT as *mut [u8; 16384] as *mut void, 16384, 0 as *mut netaddr);
+        if (got >= 0) {
+            break;
+        }
+        thread_sleep_ns(10000000);
+    }
+    return got;
+}
+
+/// Whether what was read is what was sent.
+/// Safety: the rooms are the test's.
+unsafe fn sameBytes(length: usize) -> bool {
+    let a = Slice.fromRaw(borrow SENT as *[u8; 16384] as *u8, 16384);
+    let b = Slice.fromRaw(borrow GOT as *[u8; 16384] as *u8, 16384);
+    for (i in 0..length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Safety: the runner's `reason`.
+@export("selftest_net_fragments")
+unsafe fn fragments(reason: *mut *CChar) -> bool {
+    let ours = ip4(10, 77, 40, 1);
+    let peer = ip4(10, 77, 40, 99);
+    let mac: [u8; 6] = [0x52, 0x54, 0x00, 0x1c, 0x40, 0x01];
+    let peerMac: [u8; 6] = [0x52, 0x54, 0x00, 0x1c, 0x40, 0x63];
+    let t = nettest_tap_create("frag\0".ptr as *CChar, ours, ip4(255, 255, 255, 0), borrow mac as *[u8; 6] as *u8);
+    if (t.isNull()) {
+        return failed(reason, "check failed: net-fragments: the tap\0");
+    }
+    nettest_seed_arp(tap_netif(t), peer, borrow peerMac as *[u8; 6] as *u8);
+    var s = 0 as *mut socket;
+    if (!nettest_hin_udp_listener(borrow mut s as *mut *mut socket, 0, PORT)) {
+        return failed(reason, "check failed: net-fragments: the socket\0");
+    }
+    nettest_hin_drain(t);
+    let room = SliceMut.fromRaw(borrow mut SENT as *mut [u8; 16384] as *mut u8, 16384);
+    var x: u32 = 0x9e3779b9;
+    for (i in 0..16384) {
+        x = x.wrappingMul(1664525).wrappingAdd(1013904223);
+        room[i] = truncate<u8>(x >> 24);
+    }
+    let to: [u32; 5] = [AF_INET | ((PORT as u32) << 16), peer, 0, 0, 0];
+    let at = borrow to as *[u32; 5] as *netaddr;
+
+    let before = stats();
+    // The largest datagram that goes whole, one byte more, and one of six fragments, back in the reverse order.
+    if (exchange(t, s, at, 1472, 1, 99) != 1472 || !sameBytes(1472) || stats().received != before.received) {
+        return failed(reason, "check failed: net-fragments: a datagram of the link's size goes whole\0");
+    }
+    if (exchange(t, s, at, 1473, 2, 99) != 1473 || !sameBytes(1473)) {
+        return failed(reason, "check failed: net-fragments: a byte more goes in two\0");
+    }
+    if (exchange(t, s, at, LARGE, 6, 99) != truncate<i64>(LARGE) || !sameBytes(LARGE)) {
+        return failed(reason, "check failed: net-fragments: six in reverse order\0");
+    }
+    // One lost: nothing arrives, and the next datagram is not held up.
+    if (exchange(t, s, at, LARGE, 6, 2) >= 0) {
+        return failed(reason, "check failed: net-fragments: one lost loses the datagram\0");
+    }
+    if (exchange(t, s, at, 2000, 2, 99) != 2000 || !sameBytes(2000)) {
+        return failed(reason, "check failed: net-fragments: the next one arrives\0");
+    }
+    let after = stats();
+    if (after.received - before.received != 15 || after.reassembled - before.reassembled != 3) {
+        return failed(reason, "check failed: net-fragments: the counts\0");
+    }
+    nettest_ksock_put(s);
+    nettest_tap_destroy(t); // and with it the datagram left unfinished
+    if (stats().dropped != after.dropped + 1) {
+        return failed(reason, "check failed: net-fragments: the interface takes the unfinished one with it\0");
+    }
+    var buffer: [u8; 256] = [0; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text(
+        "selftest: net-fragments: datagrams past the MTU went out in fragments and came back whole, in reverse order; one with a fragment lost did not",
+    );
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}

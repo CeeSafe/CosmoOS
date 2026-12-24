@@ -297,6 +297,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/procnet.c \
 	kernel-services/network/procnet_floor.c \
 	kernel-services/network/ipv4.c \
+	kernel-services/network/ipfrag.c \
 	kernel-services/network/nat.c \
 	kernel-services/network/fw.c \
 	kernel-services/network/ipv6.c \
@@ -322,6 +323,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/nettest_hoststate.c \
 	kernel-services/network/nettest_flows.c \
 	kernel-services/network/nettest_output.c \
+	kernel-services/network/nettest_frag.c \
 	kernel-services/network/nettest_tapdev.c \
 	kernel-services/network/nettest_hooks.c \
 	kernel-services/network/nettest_lifetime.c \
@@ -463,6 +465,7 @@ $(OUT)/kernel-services/network/nettest_hostin.o $(OUT)/kernel-services/network/n
 $(OUT)/kernel-services/network/nettest_hoststate.o $(OUT)/kernel-services/network/nettest_hoststate.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_flows.o $(OUT)/kernel-services/network/nettest_flows.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_output.o $(OUT)/kernel-services/network/nettest_output.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
+$(OUT)/kernel-services/network/nettest_frag.o $(OUT)/kernel-services/network/nettest_frag.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_tapdev.o $(OUT)/kernel-services/network/nettest_tapdev.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_hooks.o $(OUT)/kernel-services/network/nettest_hooks.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_lifetime.o $(OUT)/kernel-services/network/nettest_lifetime.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network

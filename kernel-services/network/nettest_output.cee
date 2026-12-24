@@ -292,7 +292,7 @@ static mut L4: [u8; 160] = [0; 160];
 static mut BUF: [u8; 256] = [0; 256];
 static mut RX: [u8; 160] = [0; 160];
 static mut MSG: [u8; 64] = [0; 64];
-static mut OVERSIZE: [u8; 2000] = [0; 2000];
+static mut OVERSIZE: [u8; 65520] = [0; 65520]; // UDP takes it; with IPv4's header it is no datagram
 static mut SG: [u64; 16] = [0; 16];
 static mut ENTRY: [u64; 8] = [0; 8];
 static mut SNAP: [u8; 65536] = [0; 65536];
@@ -896,7 +896,7 @@ unsafe fn outputBody(
     // non-policy failure on this path: an oversized datagram, which the chain accepts and output_on then refuses.
     // Neither tx_filtered nor a flow may move for it.
     s0 = snapNow();
-    if (sendTo(cs, borrow OVERSIZE as *[u8; 2000] as *void, 2000, w, 5999) != -EMSGSIZE as i64) {
+    if (sendTo(cs, borrow OVERSIZE as *[u8; 65520] as *void, 65520, w, 5999) != -EMSGSIZE as i64) {
         return failed(reason, "check failed: net-output: (6) the oversized send\0");
     }
     s1 = snapNow();

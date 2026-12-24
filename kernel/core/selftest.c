@@ -876,6 +876,7 @@ static const struct selftest tests[] = {
     { "net-flows-fw",    selftest_net_flows_fw },
     { "net-output",      selftest_net_output },
     { "net-tcpverdict",  selftest_net_tcpverdict },
+    { "net-fragments",   selftest_net_fragments },
     { "net-second-nic",  selftest_net_second_nic },
     { "e1000e-stop-ack", selftest_e1000e_stop_ack },
     { "net-lo-udp",      selftest_net_lo_udp },

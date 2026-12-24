@@ -4680,6 +4680,16 @@ See the [history index](README.md).
   - `test_cfsdata`, "a long file"; `DATA_BENCH=1` times it.
   - Backlog CFS-36 closed.
   - Report: `docs/audit/2026-12-23-large-writes-report.md`.
+- **IPv4 fragments** (2026-12-23, `ip-fragments`):
+  - `ipfrag.cee` puts datagrams together before the firewall, NAT and the
+    transports see them: sixteen at a time, 64 fragments each, thirty
+    seconds, overlaps refused.
+  - `ipv4_output` cuts what a link or a learnt path cannot take whole, TCP
+    apart; a neighbour being resolved keeps every fragment.
+  - A DF datagram too long for the next link is answered with its MTU.
+  - `test_ipv4` "fragments" (host), `net-fragments` (in the kernel).
+  - Backlog NET-9 narrowed to an interface's MTU and address.
+  - Report: `docs/audit/2026-12-23-ip-fragments-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.
