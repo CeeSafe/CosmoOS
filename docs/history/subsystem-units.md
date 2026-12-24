@@ -4542,6 +4542,11 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **An exit is told after its handles are closed** (2026-12-24, `exit-handles`):
+  - `process_last_thread_gone` closes the handle table before `EXITED` is published
+    (P40). A parent could collect a child whose locks, ports and pipes were still held.
+  - `exit-space-order`; `tools/exit-handles-probe.py`.
+  - Report: `docs/audit/2026-12-24-exit-handles-report.md`.
 - **A guest's `WFI` that does not wait** (2026-12-24, `wfi-guests`):
   - Four AArch64 test guests and the boot's self-check go back to their `WFI`: one
     that finds an interrupt pending does nothing and does not exit.

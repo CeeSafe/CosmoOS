@@ -801,3 +801,15 @@ mutation), `../../marker` from outside the root fails.
 - SMAP paths (`stac`/`clac`) are compiled but untested: QEMU's `qemu64`
   model has no SMAP.
 - P9 is enforced by construction and review only.
+
+**P40. Whoever learns that a process has exited finds its handles
+closed.** `process_last_thread_gone` closes the handle table and drops the
+working directory after the address space (P34) and before it publishes
+`EXITED`: the exited process's file locks are given up, its ports free and
+its pipes at their end when `waitpid` returns. It used to close them after:
+a parent that looked just then collected the child and went on while the
+child's files were still open (`locktest`: "an ended process kept its
+lock", one CI boot of 2026-12-24). *Checked by*: `exit-space-order` (at the
+exiting hold another open file gets the lock that the child held), and
+`tools/exit-handles-probe.py`, which has the ending process rest before it
+closes them.

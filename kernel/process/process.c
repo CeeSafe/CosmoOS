@@ -1685,8 +1685,15 @@ void process_last_thread_gone(struct process *p)
     if (space != NULL)
         vm_space_put(space);
     process_vfork_release(p);   /* a vfork parent stops waiting once nothing runs on its space */
+    /* The handles too: whoever learns of the exit finds its locks given
+     * up, its ports free and its pipes at their end (P40). */
+    handle_table_destroy(&p->handles);
+    if (p->cwd_locked) {
+        vnode_put(p->cwd_locked);
+        p->cwd_locked = NULL;
+    }
 #if CONFIG_DEBUG
-    reap_hold_at(p, 1);   /* the space is gone and EXITED not yet published */
+    reap_hold_at(p, 1);   /* the space and the handles are gone and EXITED not yet published */
 #endif
     LIST_HEAD(orphans);
     LIST_HEAD(to_drop);   /* exited, unreaped children with no one left to wait */
@@ -1744,15 +1751,6 @@ void process_last_thread_gone(struct process *p)
     spin_unlock_irqrestore(&g_process_table_lock, ts);
     if (was_session_leader)
         tty_session_exit(leaving_sid);
-
-    /* Handles close at exit, not at reaping: a pipe whose writer has
-     * exited must deliver EOF while the reader has yet to wait for it.
-     * The zombie keeps only its identity and status. */
-    handle_table_destroy(&p->handles);
-    if (p->cwd_locked) {
-        vnode_put(p->cwd_locked);
-        p->cwd_locked = NULL;
-    }
 
     if (init)
         waitqueue_wake_all(&init->child_wq);

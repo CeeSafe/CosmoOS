@@ -270,8 +270,9 @@ vacuous.
   a writable copy of `init` (`/tmp/exit-space.bin`) must hold the file
   busy (`-ETXTBSY`: otherwise the test proves nothing); it is killed and
   parked by `process_test_hold_exiting`, after its space is torn down
-  and before `EXITED` is published. There the file must be writable and
-  the child not yet reapable.
+  and before `EXITED` is published. There the file must be writable, the
+  lock on it that the child had by a handle free (P40), and the child not
+  yet reapable.
 - **The runner** waits up to two seconds after every test for the
   process table to empty and fails the test that left a process,
   naming up to sixteen of them (`selftest: <test> left pid N 'name'
