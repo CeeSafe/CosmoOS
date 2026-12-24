@@ -7,7 +7,7 @@
 //
 // struct cfs, the buffers and the inodes stay C (cosmofs_internal.h, cosmofs_format.h).
 
-@header("kernel/kmalloc.h", "kernel/string.h", "cosmofs_internal.h")
+@header("kernel/kmalloc.h", "kernel/string.h", "kernel/cosmofs.h", "cosmofs_internal.h")
 extern "C" {
     struct cfs_super {
         imap_root: u64;
@@ -68,6 +68,11 @@ extern "C" {
     fn krealloc(ptr: *mut void, size: usize, flags: u32) -> *mut void;
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
 }
+
+/// g_cosmofs_txn_frees (cosmofs.h): the blocks a transaction frees before it is committed (CF36). A variable for the
+/// self-tests, which lower it; nothing else writes it.
+@export("g_cosmofs_txn_frees")
+static TXN_FREES: AtomicU32 = AtomicU32.constant(65536);
 
 // ---- errno.h, cosmofs_internal.h and cosmofs_format.h values (asserted in tests/host/test_cfsalloc.c) ----
 
