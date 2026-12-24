@@ -161,8 +161,13 @@ itself**: the VFS runs the release hook only for an open that
 succeeded, so the open hook takes back the count it added -- killed
 (`-EINTR`), refused (`-ENXIO`), out of memory -- and frees the ring if
 it made it and is the last, waking the other side's openers whose
-condition it changed. Per-open state is a `struct fifo_open { ring,
-side, nonblock }` in `file->priv`: `read_file`/`write_file` call the
+condition it changed. **A reader that did not wait is not at the end of
+the file before its first writer**: its open keeps the writers' generation
+of then, and until that has moved on poll reports bytes and nothing else.
+A program that opens with `O_NONBLOCK` and polls for the first message
+would otherwise be told of an end at once. A read still returns 0 there, as
+POSIX has it. Per-open state is a `struct fifo_open { ring,
+side, nonblock, unwritten, before }` in `file->priv`: `read_file`/`write_file` call the
 ring with the open's flag, so a FIFO's non-blocking mode is **per
 open**, as POSIX has it (the anonymous pipe's shared-per-end bit stays
 as documented). `unlink` while open removes the name and nothing else:

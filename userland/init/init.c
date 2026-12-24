@@ -5603,13 +5603,13 @@ static void fifo_selftest(void)
 
     /* The open rules from user mode, and readiness through the handle:
      * a non-blocking writer with no reader is ENXIO; a non-blocking
-     * reader returns at once and reads end of file; a writer arriving
-     * turns that into EAGAIN until it writes. */
+     * reader returns at once and reads end of file, though it is not
+     * ready; a writer arriving turns that into EAGAIN until it writes. */
     CHECK(open("/tmp/fifo-u", O_WRONLY | O_NONBLOCK) < 0 && errno == ENXIO);
     int rd = open("/tmp/fifo-u", O_RDONLY | O_NONBLOCK);
     CHECK(rd >= 0);
     CHECK(read(rd, buf, sizeof(buf)) == 0);
-    CHECK(cosmo_ioready(rd) == (COSMO_IO_READABLE | COSMO_IO_HANGUP));
+    CHECK(cosmo_ioready(rd) == 0);
     int wr = open("/tmp/fifo-u", O_WRONLY | O_NONBLOCK);
     CHECK(wr >= 0);
     CHECK(cosmo_ioready(rd) == 0);

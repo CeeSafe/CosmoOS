@@ -187,13 +187,13 @@ bool selftest_ipc_fifo(const char **reason)
     CHECK(fifo_count() == f0);
 
     /* O_NONBLOCK: a write-only open with no reader is -ENXIO and leaves
-     * no ring; a read-only one returns at once and reads end of file
-     * until a writer arrives, then -EAGAIN while it is empty. */
+     * no ring; a read-only one returns at once and reads end of file, but polls
+     * as not ready, until a writer arrives, then -EAGAIN while it is empty. */
     CHECK(open_at(FIFO_PATH, O_WR | O_NB, &wf) == -ENXIO);
     CHECK(fifo_count() == f0);
     CHECK(open_at(FIFO_PATH, O_RD | O_NB, &rf) == 0);
     CHECK(file_read(rf, buf, sizeof(buf)) == 0);
-    CHECK(kobject_ready(&rf->obj) == (COSMO_IO_READABLE | COSMO_IO_HANGUP));
+    CHECK(kobject_ready(&rf->obj) == 0);   /* no writer yet is not the end (VFS-17) */
     CHECK(open_at(FIFO_PATH, O_WR | O_NB, &wf) == 0);
     CHECK(kobject_ready(&rf->obj) == 0);
     CHECK(file_read(rf, buf, sizeof(buf)) == -EAGAIN);
