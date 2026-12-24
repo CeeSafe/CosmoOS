@@ -9,7 +9,7 @@ network, and then does one round after another of tests/soak/round.sh
 until --minutes have passed: files written, copied, cut, snapshotted and
 deleted; programs, pipelines, signals; a package installed and removed;
 four downloads at a time; BusyBox's own test suite. Meanwhile logins over
-ssh come and go, eight at a time, each checked. A round ends quiet and
+ssh come and go, four at a time, each checked. A round ends quiet and
 reports the memory in use that is not cache, and the processes.
 
 It fails when a round does, when the kernel's log has a panic, a lock
@@ -50,7 +50,8 @@ TROUBLE = [r"KERNEL PANIC", r"BUG:", r"\] (soft|hard) lockup:", r"^\[WATCHDOG\] 
 
 
 class Logins(threading.Thread):
-    """Eight logins at a time, until told to stop: what each says is checked."""
+    """Four logins at a time, until told to stop: what each says is checked. (An ssh server
+    turns away the sixth of one address that has not logged in yet.)"""
 
     def __init__(self, work, port):
         super().__init__(daemon=True)
@@ -70,12 +71,12 @@ class Logins(threading.Thread):
     def run(self):
         i = 0
         while not self.stop.is_set():
-            batch = [threading.Thread(target=self.one, args=(i + k,)) for k in range(8)]
+            batch = [threading.Thread(target=self.one, args=(i + k,)) for k in range(4)]
             for t in batch:
                 t.start()
             for t in batch:
                 t.join()
-            i += 8
+            i += 4
             self.stop.wait(5)
 
 

@@ -21,7 +21,9 @@ files() {
     sync
     # Written over in the middle, cut short and grown again: the copy still has what it had.
     dd if=/dev/zero of=$D/a/f40 bs=1000 seek=7 count=20 conv=notrunc 2> /dev/null || bad "dd"
-    truncate -s 100 $D/a/f39 && truncate -s 200000 $D/a/f39 || bad "truncate"
+    dd if=/dev/null of=$D/a/f39 bs=100 seek=1 2> /dev/null &&
+        dd if=/dev/zero of=$D/a/f39 bs=1 seek=199999 count=1 conv=notrunc 2> /dev/null &&
+        [ "$(tail -c +101 $D/a/f39 | tr -d '\0' | wc -c) $(wc -c < $D/a/f39)" = "0 200000" ] || bad "cut short and grown"
     (cd $D/b && sha256sum -c sums > /dev/null) || bad "the copy differs"
     cosmo-snap create soak-$N > /dev/null || bad "snapshot create"
     find $D/a -name 'f*[02468]' -exec rm {} + || bad "find -exec rm"
@@ -40,17 +42,20 @@ programs() {
     [ "$(seq 1 5000 | sed 's/^/x/' | tr x y | sort -r | head -n 1)" = y999 ] || bad "a pipeline"
     sleep 600 & a=$!
     sleep 600 & b=$!
-    (trap '' TERM; exec sleep 600) & c=$!
+    (trap '' TERM; echo > $D/deaf; exec sleep 600) & c=$!
+    until [ -e $D/deaf ]; do sleep 0.1; done
     kill $a; kill -9 $b; kill $c; kill -9 $c
     wait $a; [ $? = 143 ] || bad "SIGTERM"
     wait $b; [ $? = 137 ] || bad "SIGKILL"
     wait $c; [ $? = 137 ] || bad "SIGKILL past an ignored SIGTERM"
-    mkfifo $D/pipe && { seq 1 20000 > $D/pipe & sum=$(awk '{ s += $1 } END { print s }' $D/pipe); wait $!; }
+    # CosmoFS holds no fifo: it stands on /tmp.
+    mkfifo /tmp/soak.fifo && { seq 1 20000 > /tmp/soak.fifo & sum=$(awk '{ s += $1 } END { print s }' /tmp/soak.fifo); wait $!; }
     [ "$sum" = 200010000 ] || bad "a fifo: $sum"
-    rm -f $D/pipe
+    rm -f /tmp/soak.fifo $D/deaf
 }
 
 packages() {
+    [ $N != 1 ] || pkg update > $D/pkg.out 2>&1 || bad "pkg update: $(tail -n 1 $D/pkg.out)"
     pkg install demo-a > $D/pkg.out 2>&1 || bad "pkg install: $(tail -n 1 $D/pkg.out)"
     pkg list | grep -q '^demo-a' || bad "demo-a is not listed"
     pkg remove demo-a > $D/pkg.out 2>&1 || bad "pkg remove: $(tail -n 1 $D/pkg.out)"
@@ -79,6 +84,8 @@ suite() {
     rm -f $D/suite.out $D/suite.new
 }
 
+value() { sysctl "$1" | sed 's/.* = //'; }
+
 mkdir -p $D
 files & network & wait
 programs
@@ -92,7 +99,7 @@ while [ ! -e $D/go ]; do sleep 1; done
 least=999999999
 for i in 1 2 3 4 5; do
     sleep 1
-    used=$(($(sysctl -n vm.pages_total) - $(sysctl -n vm.pages_free) - $(sysctl -n vm.cache_pages)))
+    used=$(($(value vm.pages_total) - $(value vm.pages_free) - $(value vm.cache_pages)))
     [ $used -lt $least ] && least=$used
 done
-echo "SOAK: round $N used=$least procs=$(sysctl -n kernel.nprocs) failed=$failed"
+echo "SOAK: round $N used=$least procs=$(value kernel.nprocs) failed=$failed"
