@@ -119,7 +119,8 @@ which filesystem holds it.
   `pipe_ring_read`/`write` with the open's non-blocking bit.
 - **`unsigned fifo_ready(fifo, f)`**: the read side's readiness for a
   read-only open, the write side's for a write-only one, both for
-  `O_RDWR`. **`struct waitqueue *fifo_poll_wq(fifo, f, events)`**: the
+  `O_RDWR`. A reader that no writer has come to since its open has no
+  end of file to report, only bytes. **`struct waitqueue *fifo_poll_wq(fifo, f, events)`**: the
   side's queue; for `O_RDWR`, `wr_wq` when `events` asks for WRITABLE
   alone, else `rd_wq`. **`int fifo_set_nonblock(fifo, f, on)`**: the
   open's bit (0/1; -1 asks), returning the previous value -- per open.

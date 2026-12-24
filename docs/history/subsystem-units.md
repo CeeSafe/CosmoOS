@@ -4743,3 +4743,10 @@ See the [history index](README.md).
   - `net-nonblock` and `lxtest`; `tools/tcp-cork-probe.py`.
   - Backlog NET-36 opened and closed.
   - Report: `docs/audit/2026-12-24-tcp-cork-report.md`.
+- **fifo-poll** (2026-12-24, `fifo-poll`):
+  - A named pipe's reader that opened with `O_NONBLOCK` polls as ready only
+    once a writer has come (`fifo_ready`): its open keeps the writers'
+    generation of then. It was told of the end of the file at once.
+  - `ipc-fifo` and `lxtest`; `tools/fifo-poll-probe.py`.
+  - Backlog VFS-17 opened and closed.
+  - Report: `docs/audit/2026-12-24-fifo-poll-report.md`.

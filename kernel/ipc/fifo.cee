@@ -31,6 +31,7 @@ extern "C" {
         lock: spinlock_t;
         readers: u32;
         writers: u32;
+        used: u32;
         rd_wq: waitqueue;
         wr_wq: waitqueue;
     }
@@ -99,6 +100,8 @@ struct fifo_open {
     ring: *mut pipe; // held alive by this open's count
     side: u32;       // FIFO_RD, FIFO_WR or both
     nonblock: u32;   // this open's mode (POSIX: per open); accessed atomically (a bool in the C)
+    unwritten: bool; // no writer was there at the open, and `before` is the writers' generation of then
+    before: u32;
 }
 
 static mut g_rings: u32 = 0; // live rings held by fifos; atomic, since each fifo has its own lock
@@ -271,6 +274,8 @@ unsafe fn open(fifo: *mut fifo, f: *mut file) -> i32 {
     // The other side is here now, or this open waits for its generation to move past this.
     let peer = if (side == FIFO_RD) counts.writers > 0 else if (side == FIFO_WR) counts.readers > 0 else true;
     let gen = if (side == FIFO_RD) fi.w_gen else fi.r_gen;
+    open.unwritten = counts.writers == 0;
+    open.before = fi.w_gen;
     let refused = side == FIFO_WR && nonblock && counts.readers == 0; // POSIX: -ENXIO
     spin_unlock(ringLock(ring));
     let gone = if (refused) dropLocked(fifo, ring, side) else 0 as *mut pipe;
@@ -331,6 +336,8 @@ unsafe fn write(fifo: *mut fifo, f: *mut file, buf: *void, len: usize) -> i64 {
     return pipe_ring_write(Ptr.toBorrow(fo as *fifo_open).ring, buf, len, nonblock);
 }
 
+/// A reader that opened without waiting, and that no writer has come to since, is not at the end of the file: a program
+/// that polls for its first writer would find it ready at once, and take the end for the message. As on Linux.
 /// Safety: `f` is a live open of a fifo.
 @export("fifo_ready")
 unsafe fn ready(fifo: *mut fifo, f: *mut file) -> u32 {
@@ -338,6 +345,9 @@ unsafe fn ready(fifo: *mut fifo, f: *mut file) -> u32 {
     var r: u32 = 0;
     if ((open.side & FIFO_RD) != 0) {
         r |= pipe_ring_ready_rd(open.ring);
+        if (open.unwritten && generation(borrow mut Ptr.toBorrowMut(fifo).w_gen as *mut u32).load() == open.before) {
+            r = if (Ptr.toBorrow(open.ring as *pipe).used > 0) COSMO_IO_READABLE else 0;
+        }
     }
     if ((open.side & FIFO_WR) != 0) {
         r |= pipe_ring_ready_wr(open.ring);

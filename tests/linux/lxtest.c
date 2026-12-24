@@ -1862,6 +1862,28 @@ static void test_nice(void)
     lx_puts("lxtest: nice ok\n");
 }
 
+/* A reader that did not wait for a writer has nothing to read until one has
+ * come: neither the writer's open nor its absence is the end of the file. */
+static int fifo_polled(long fd) {
+    struct lx_pollfd p = {(int)fd, LX_POLLIN, 0};
+    struct lx_timespec now = {0, 0};
+    return sc5(LX_ppoll, &p, 1, &now, 0, 0) < 0 ? -1 : p.revents;
+}
+
+static void fifo_poll_tests(const char *path) {
+    char b[4];
+    long r = sc4(LX_openat, LX_AT_FDCWD, path, LX_O_RDONLY | LX_O_NONBLOCK, 0);
+    CHECKV(r >= 0, r);
+    CHECKV(fifo_polled(r) == 0, fifo_polled(r));
+    long w = sc4(LX_openat, LX_AT_FDCWD, path, LX_O_WRONLY, 0);
+    CHECKV(w >= 0 && fifo_polled(r) == 0, fifo_polled(r));
+    CHECKV(sc3(LX_write, w, "1", 1) == 1 && fifo_polled(r) == LX_POLLIN, fifo_polled(r));
+    CHECKV(sc1(LX_close, w) == 0 && (fifo_polled(r) & LX_POLLHUP) != 0, fifo_polled(r));
+    CHECKV(sc3(LX_read, r, b, 4) == 1 && sc3(LX_read, r, b, 4) == 0 && b[0] == '1', 0);
+    CHECKV((fifo_polled(r) & LX_POLLHUP) != 0, fifo_polled(r));
+    CHECKV(sc1(LX_close, r) == 0, 0);
+}
+
 /* What a web server does around a file (NET-36): TCP_CORK on, the head, the body, TCP_CORK off. The client gets one
  * segment, a cork forgotten holds for 200 ms, and a close does not wait for one. */
 static void cork_test(void)
@@ -3081,6 +3103,7 @@ int main(int argc, char **argv)
     /* --- named pipes (the named-pipes unit): mknodat makes a FIFO and
      * nothing else; the open rules; bytes; fstat; O_NONBLOCK by fcntl --- */
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxfifo", LX_S_IFIFO | 0644, 0) == 0, 0);
+    fifo_poll_tests("/tmp/lxfifo");
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, 0) == -1, 0);       /* EPERM */
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxsockn", LX_S_IFSOCK | 0644, 0) == -22, 0);   /* EINVAL: bind makes those */
 #ifdef LX_mknod

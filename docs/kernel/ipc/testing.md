@@ -39,7 +39,7 @@ as a program reaches it -- a node from `vfs_mknod`, files from
 | a thread opens `O_RDONLY`: still inside the open after 30 ms, the ring made; the test opens `O_WRONLY`: both return | the reader waits for a writer |
 | `poll_wq` non-NULL; nothing readable; the writer `WRITABLE`; `hello` written: `READABLE`, read back; `bye` written, the writer put: `READABLE\|HANGUP`, `bye` read, then 0; `seek` `-ESPIPE`; the reader put: `fifo_count` back | bytes, the file's readiness, end of file after the last writer's bytes, the ring freed by the last release |
 | a thread opens `O_WRONLY`: waits; the test opens `O_RDONLY`: both return; the reader put: the writer is `WRITABLE\|ERROR` and writes `-EPIPE` | the writer waits for a reader; the last reader's close |
-| `O_WRONLY\|O_NONBLOCK` with no reader `-ENXIO`, `fifo_count` unchanged; `O_RDONLY\|O_NONBLOCK` at once, reads 0, `READABLE\|HANGUP`; a writer arrives: nothing ready, `-EAGAIN`; bytes across | the non-blocking open rules; a refused open leaves nothing |
+| `O_WRONLY\|O_NONBLOCK` with no reader `-ENXIO`, `fifo_count` unchanged; `O_RDONLY\|O_NONBLOCK` at once, reads 0, polls as not ready; a writer arrives: nothing ready, `-EAGAIN`; bytes across | the non-blocking open rules; a refused open leaves nothing |
 | a second, blocking reader: `set_nonblock` switched on it and off on the first, each answering for itself; the second reads `-EAGAIN` | non-blocking mode is per open |
 | two readers and two writers: one writer put is not end of file, the second is for both readers; a new writer finds the remaining reader; the last reader put: `-EPIPE` | the counts follow each close |
 | `O_RDWR`: no wait, writes and reads its own bytes, `READABLE\|WRITABLE` then `WRITABLE` | `O_RDWR` counts as both sides |
@@ -153,8 +153,8 @@ as-built banner.
 The `fifo` section (the named-pipes unit): `mkfifo` makes a `DT_FIFO`
 of mode 0644, again `EEXIST`, `cosmo_mknod` of a `DT_SOCK` `EINVAL`,
 `mkfifo` on `/proc` `EOPNOTSUPP`; `O_WRONLY|O_NONBLOCK` with no reader
-`ENXIO`; a non-blocking reader reads 0 and `ioready` is
-`READABLE|HANGUP`, a writer arrives and it is 0 then `EAGAIN`, the
+`ENXIO`; a non-blocking reader reads 0 and `ioready` is 0, a writer
+arrives and it is 0 still and the read `EAGAIN`, the
 writer `WRITABLE`, two bytes make it `READABLE`; `fstat` `S_ISFIFO`,
 `lseek` `ESPIPE`; a second reader switched non-blocking with
 `cosmo_setnonblock` while the first is switched back, each answering
