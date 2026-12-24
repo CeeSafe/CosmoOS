@@ -34,4 +34,15 @@ is not full.
 
 ## Validation
 
-@@VALIDATION@@
+- `net-nonblock`'s new part, on both processors: what a cork holds goes when the cork goes, when
+  `TCP_NODELAY` is set, and after 200 ms when nothing else asks.
+- `lxtest`: what a web server does around a file, as a Linux program: the option read back, the
+  head and the body in one piece, a cork that is forgotten, and a close that does not wait.
+- `tools/tcp-cork-probe.py` on x86-64 with four processors: with the option refused the
+  self-test fails where it sets it, and with no bound on the wait it fails there. With the change
+  it passes.
+- nginx from an Ubuntu image, with the package's own configuration, answers each request.
+- Whole boots on four processors, all self-tests, the Linux tests and the shell's script: pass
+  on x86-64 (242.3 s) and ARM64 (275.9 s).
+- `make host-test`; `check-docs`; the static analyser on both processors, with nothing new;
+  the C line count against `main` and v1.1.3: pass.
