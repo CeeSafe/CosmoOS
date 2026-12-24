@@ -379,7 +379,7 @@ def stage_ceessh(work, b, results, port):
     """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.2 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.3 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 
@@ -396,7 +396,7 @@ def stage_ceessh(work, b, results, port):
         raise Fail(f"port 22 after {what}: {now!r}; the logs:\n"
                    f"{b.run('tail -n 20 /var/log/svc/ceesshd /var/log/svc/sshd')[-1500:]}")
 
-    now = until("SSH-2.0-ceessh", "svc start ceesshd")
+    now = until("SSH-2.0-OpenSSH.compatible_ceessh_", "svc start ceesshd")
     # The host key is sshd's: a client that knows it is not asked again.
     waited = ssh_wait(work, port, strict=True)
     rc, out = ssh_run(work, port, True, "id -u; echo $SSH_CONNECTION | wc -w; echo err >&2; exit 7")
@@ -429,6 +429,24 @@ def stage_ceessh(work, b, results, port):
         raise Fail(f"24000000 bytes to a program through ceesshd: status {p.returncode}, output {p.stdout[-200:]!r}, "
                    f"{p.stderr[-400:]!r}")
     adjusts = [int(n) for n in re.findall(rb"rcvd adjust (\d+)", p.stderr)]
+    # A reader that goes away, as in `ssh host 'cat big' | head`: the endless program ends, and the connection with it.
+    p = subprocess.Popen(ssh_base(work, port, True) + ["cat /dev/zero; echo cat ended >/root/cee.cut"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        got = len(p.stdout.read(1000))
+        t0 = time.monotonic()
+        p.stdout.close()
+        try:
+            p.wait(60)
+        except subprocess.TimeoutExpired:
+            raise Fail("an endless program whose reader went away: ssh to ceesshd is still open after 60 s")
+        cut = time.monotonic() - t0
+        if got != 1000:
+            raise Fail(f"cat /dev/zero through ceesshd: {got} bytes, {p.stderr.read()[-400:]!r}")
+    finally:
+        p.kill()
+        p.wait()
+    need(b.status("cat /root/cee.cut && rm /root/cee.cut", "ccut"), r"^cat ended$", "the endless program ended")
     batch = os.path.join(work, "cee-sftp")
     with open(batch, "w") as f:
         f.write("mkdir /root/cee.d\nrename /root/cee.bin /root/cee.d/moved\nchmod 600 /root/cee.d/moved\n"
@@ -450,7 +468,8 @@ def stage_ceessh(work, b, results, port):
     results.append(f"t. pkg install ceessh; svc start ceesshd: port 22 answers {now!r} with sshd's host key; a key login "
                    f"({waited:.1f} s), an exit status, a login shell on a terminal; ssh -W refused; scp of 2000000 bytes there "
                    f"and back byte for byte; 24000000 bytes to a program, intact ({len(adjusts)} window adjustments, the "
-                   f"largest {max(adjusts, default=0)}); sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
+                   f"largest {max(adjusts, default=0)}); an endless program ended {cut:.1f} s after its reader went away; "
+                   f"sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
                    f"loopback; removed, and dropbear back on port 22")
 
 

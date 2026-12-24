@@ -4760,3 +4760,10 @@ See the [history index](README.md).
   - `ipc-fifo` and `lxtest`; `tools/fifo-poll-probe.py`.
   - Backlog VFS-17 opened and closed.
   - Report: `docs/audit/2026-12-24-fifo-poll-report.md`.
+- **ceessh 0.1.3** (2026-12-24, `ceessh-0.1.3`):
+  - `ports/ceessh/`: the package goes from 0.1.2 to 0.1.3, whose server ends
+    a program when the client has stopped reading, and whose name for
+    clients begins with `OpenSSH`, which OpenSSH's client needs for that.
+  - `make test-ports`, step t, expects the new version and name, and breaks
+    off an endless program.
+  - Report: `docs/audit/2026-12-24-ceessh-0.1.3-report.md`.

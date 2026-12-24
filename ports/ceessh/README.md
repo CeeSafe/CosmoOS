@@ -6,7 +6,7 @@ system's ssh server stays dropbear (`ports/dropbear/`), and OpenSSH's `sshd` sta
 
 | Source | Version | SHA-256 |
 |---|---|---|
-| ceessh, as generated C (`ceessh-0.1.2.tar.gz`, its `tools/dist.sh`) | 0.1.2 | `CEESSH_SHA256` in `ceessh.mk` |
+| ceessh, as generated C (`ceessh-0.1.3.tar.gz`, its `tools/dist.sh`) | 0.1.3 | `CEESSH_SHA256` in `ceessh.mk` |
 
 ## The build (`ceessh.mk`)
 
