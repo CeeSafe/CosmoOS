@@ -1,0 +1,249 @@
+// tcp_ring.cee - A connection's byte rings (docs/kernel-services/network/design.md, "Buffers and windows"), in CeeSafe.
+// A ring is made of 64 KiB blocks: one while it is small, and a table of them once it has grown, so that a ring of
+// megabytes needs no large allocation and growing one copies no more than a block. What rings hold beyond their first
+// block is counted, and bounded for all connections together.
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/mbuf.h")
+extern "C" {
+    struct mbuf;
+    const ENOMEM: i32 = 12;
+    fn m_append(m: *mut mbuf, src: *void, len: u32) -> i32;
+    fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
+}
+
+/// `head` is the first byte's place, `len` how many there are. The blocks are `data` alone, or `more`'s once it has
+/// grown (`data` is the first of them still).
+@repr(C)
+struct netbuf {
+    data: *mut u8;
+    more: *mut *mut u8;
+    size: u32;
+    head: u32;
+    len: u32;
+}
+
+const BLOCK: u32 = 65536;
+const BLOCKS: u32 = 64;
+
+/// Bytes in blocks beyond each ring's first, and the most there may be (tcp_ring_set_limit).
+static HELD: AtomicU64 = AtomicU64.constant(0);
+static HELD_MAX: AtomicU64 = AtomicU64.constant(64 << 20);
+
+/// tcp.h's tcp_ring_set_limit: at start-up, by the memory there is.
+@export("tcp_ring_set_limit")
+fn setLimit(bytes: u64) {
+    HELD_MAX.storeWith(bytes, StoreOrdering.Relaxed);
+}
+
+/// tcp.h's tcp_ring_held.
+@export("tcp_ring_held")
+fn held() -> u64 => HELD.loadWith(LoadOrdering.Relaxed);
+
+/// Safety: `nb` is a ring's memory.
+@export("tcp_ring_init")
+unsafe fn init(nb: *mut netbuf) -> i32 {
+    let data = kmalloc(BLOCK as usize, 0) as *mut u8;
+    let b = Ptr.toBorrowMut(nb);
+    b.data = data;
+    b.more = 0 as *mut *mut u8;
+    b.size = if (data.isNull()) 0 else BLOCK;
+    b.head = 0;
+    b.len = 0;
+    return if (data.isNull()) -ENOMEM else 0;
+}
+
+/// Safety: `nb` is a ring nothing uses.
+@export("tcp_ring_free")
+unsafe fn free(nb: *mut netbuf) {
+    let b = Ptr.toBorrowMut(nb);
+    if (b.more.isNull()) {
+        kfree(b.data as *mut void);
+    } else {
+        let n = b.size / BLOCK;
+        for (i in 0..n as usize) {
+            kfree(b.more.add(i).read() as *mut void);
+        }
+        kfree(b.more as *mut void);
+        HELD.fetchSubWith((b.size - BLOCK) as u64, Ordering.Relaxed);
+    }
+    b.data = 0 as *mut u8;
+    b.more = 0 as *mut *mut u8;
+}
+
+/// The byte at `pos` of the ring's memory.
+/// Safety: `b` is a ring's, `pos` < size.
+unsafe fn at(b: borrow netbuf, pos: u32) -> *mut u8 =>
+    if (b.more.isNull()) b.data.add(pos as usize)
+        else b.more.add((pos / BLOCK) as usize).read().add((pos % BLOCK) as usize);
+
+/// How much of `left` bytes from `pos` lies in one block.
+fn run(pos: u32, left: u32) -> u32 {
+    let n = BLOCK - pos % BLOCK;
+    return if (n < left) n else left;
+}
+
+/// `len` bytes behind what the ring holds; how many were taken.
+/// Safety: `nb` is a ring; `src` has `len` readable bytes.
+@export("tcp_ring_put")
+unsafe fn put(nb: *mut netbuf, src: *u8, len: u32) -> u32 {
+    let b = Ptr.toBorrowMut(nb);
+    let space = b.size - b.len;
+    let n = if (len < space) len else space;
+    var done: u32 = 0;
+    while (done < n) {
+        let pos = (b.head + b.len) % b.size;
+        let chunk = run(pos, n - done);
+        SliceMut.fromRaw(at(b, pos), chunk as usize).copyFrom(
+            Slice.fromRaw(src.add(done as usize), chunk as usize),
+        );
+        b.len += chunk;
+        done += chunk;
+    }
+    return n;
+}
+
+/// `len` bytes of a packet from `off` into the ring's memory `gap` bytes past what it holds, where they stay unseen
+/// until tcp_ring_commit reaches them.
+/// Safety: `nb` is a ring with `gap + len` bytes free; `m` a packet with `off + len` bytes.
+@export("tcp_ring_place")
+unsafe fn place(nb: *mut netbuf, gap: u32, m: *mbuf, off: u32, len: u32) {
+    let b = Ptr.toBorrow(nb as *netbuf);
+    var done: u32 = 0;
+    while (done < len) {
+        let pos = (b.head + b.len + gap + done) % b.size;
+        let chunk = run(pos, len - done);
+        m_copydata(m, off + done, chunk, at(b, pos) as *mut void);
+        done += chunk;
+    }
+}
+
+/// `n` bytes placed right behind the ring's are its now.
+/// Safety: `nb` is a ring; the bytes were placed.
+@export("tcp_ring_commit")
+unsafe fn commit(nb: *mut netbuf, n: u32) {
+    let b = Ptr.toBorrowMut(nb);
+    b.len += n;
+}
+
+/// Safety: `nb` is a ring holding `off + len` bytes; `dst` has room for `len`.
+@export("tcp_ring_peek")
+unsafe fn peek(nb: *mut netbuf, off: u32, dst: *mut u8, len: u32) {
+    let b = Ptr.toBorrow(nb as *netbuf);
+    var done: u32 = 0;
+    while (done < len) {
+        let pos = (b.head + off + done) % b.size;
+        let chunk = run(pos, len - done);
+        SliceMut.fromRaw(dst.add(done as usize), chunk as usize).copyFrom(
+            Slice.fromRaw(at(b, pos) as *u8, chunk as usize),
+        );
+        done += chunk;
+    }
+}
+
+/// Ring bytes [off, off + len) appended to a chain straight from the ring.
+/// Safety: as peek; `m` is a packet the caller holds.
+@export("tcp_ring_append")
+unsafe fn append(nb: *mut netbuf, off: u32, len: u32, m: *mut mbuf) -> i32 {
+    let b = Ptr.toBorrow(nb as *netbuf);
+    var done: u32 = 0;
+    while (done < len) {
+        let pos = (b.head + off + done) % b.size;
+        let chunk = run(pos, len - done);
+        if (m_append(m, at(b, pos) as *void, chunk) != 0) {
+            return -ENOMEM;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+/// Safety: `nb` is a ring.
+@export("tcp_ring_drop")
+unsafe fn advance(nb: *mut netbuf, count: u32) {
+    let b = Ptr.toBorrowMut(nb);
+    let n = if (count > b.len) b.len else count;
+    b.head = (b.head + n) % b.size;
+    b.len -= n;
+}
+
+/// Blocks for a ring of `size` bytes to become one of `want` (a multiple of its size, a power of two of blocks): a
+/// table with the new ones in its first places, or null when there is no memory, or no more allowed. In thread context,
+/// no lock held.
+/// Safety: none beyond thread context.
+@export("tcp_ring_spare")
+unsafe fn spare(size: u32, want: u32) -> *mut *mut u8 {
+    let none = 0 as *mut *mut u8;
+    if (want <= size || want > BLOCK * BLOCKS) {
+        return none;
+    }
+    let n = (want - size) / BLOCK;
+    let bytes = (want - size) as u64;
+    if (HELD.fetchAddWith(bytes, Ordering.Relaxed) + bytes > HELD_MAX.loadWith(LoadOrdering.Relaxed)) {
+        HELD.fetchSubWith(bytes, Ordering.Relaxed);
+        return none;
+    }
+    let table = kmalloc(BLOCKS as usize * 8, 0) as *mut *mut u8;
+    if (table.isNull()) {
+        HELD.fetchSubWith(bytes, Ordering.Relaxed);
+        return none;
+    }
+    for (i in 0..n as usize) {
+        let block = kmalloc(BLOCK as usize, 0) as *mut u8;
+        if (block.isNull()) {
+            spareFree(table, truncate<u32>(i as u64) * BLOCK, bytes);
+            return none;
+        }
+        table.add(i).write(block);
+    }
+    return table;
+}
+
+/// A spare table's `have` bytes of blocks and `counted` bytes of the account given back.
+/// Safety: `table` is spare's, not attached.
+unsafe fn spareFree(table: *mut *mut u8, have: u32, counted: u64) {
+    for (i in 0..(have / BLOCK) as usize) {
+        kfree(table.add(i).read() as *mut void);
+    }
+    kfree(table as *mut void);
+    HELD.fetchSubWith(counted, Ordering.Relaxed);
+}
+
+/// The ring, still of `size` bytes, made one of `want` with spare's table, which is the ring's from here; or, when it
+/// has grown meanwhile, the table given back. `extent` is how far past its first byte the ring's memory is in use
+/// (what it holds, and what was placed beyond). The ring's lock held.
+/// Safety: `nb` is a ring; `table` is what spare(size, want) returned.
+@export("tcp_ring_attach")
+unsafe fn attach(nb: *mut netbuf, size: u32, want: u32, table: *mut *mut u8, extent: u32) -> bool {
+    let b = Ptr.toBorrowMut(nb);
+    if (b.size != size) {
+        spareFree(table, want - size, (want - size) as u64);
+        return false;
+    }
+    let old = (size / BLOCK) as usize;
+    let fresh = ((want - size) / BLOCK) as usize;
+    var i = fresh;
+    while (i > 0) {
+        i -= 1;
+        table.add(old + i).write(table.add(i).read());
+    }
+    // The old blocks before them, from the one the first byte is in, so what was used runs on without a wrap...
+    let first = (b.head / BLOCK) as usize;
+    for (k in 0..old) {
+        let from = (first + k) % old;
+        table.add(k).write(if (b.more.isNull()) b.data else b.more.add(from).read());
+    }
+    let head = b.head % BLOCK;
+    // ...but for what lay in front of the first byte in its own block: that goes to the first new one.
+    let past = if (head + extent > size) head + extent - size else 0;
+    if (past != 0) {
+        SliceMut.fromRaw(table.add(old).read(), past as usize).copyFrom(
+            Slice.fromRaw(table.read() as *u8, past as usize),
+        );
+    }
+    kfree(b.more as *mut void);
+    b.more = table;
+    b.data = table.read();
+    b.head = head;
+    b.size = want;
+    return true;
+}

@@ -479,15 +479,17 @@ unicast (`rx_no_port`). **`udp_get_stats`**: `rx`, `rx_bad_len`,
 
 Constants: `struct tcp_hdr`, `TH_FIN/SYN/RST/PSH/ACK`, `TCP_HDR_LEN`,
 `enum tcp_state` (the eleven RFC 793 states), `TCP_SNDBUF` and
-`TCP_RCVBUF` 65536, `TCP_MSS_V4` 1460, `TCP_MSS_V6` 1440, `TCP_MSS_LO`
+`TCP_RCVBUF` 65536 (a ring as it starts), `TCP_MSS_V4` 1460, `TCP_MSS_V6` 1440, `TCP_MSS_LO`
 16384, `TCP_MAX_REXMIT` 8, RTO bounds 200 ms .. 60 s (initial 1 s),
 `TCP_DELACK_NS` 40 ms, `TCP_TIMEWAIT_NS` 2 s, `TCP_MAX_BACKLOG` 128,
 `TCP_MAX_WINDOW` 65535, `TCP_HASH_SIZE` 256, `TCP_SYNCACHE_SIZE` 64,
 `TCP_SYNCACHE_TTL_NS` 8 s, `TCP_FIN_WAIT2_NS` 60 s, `TCP_KEEPIDLE_NS`
-7200 s, `TCP_KEEPINTVL_NS` 75 s, `TCP_KEEPCNT` 9, `TCP_OOO_MAX` 32,
+7200 s, `TCP_KEEPINTVL_NS` 75 s, `TCP_KEEPCNT` 9,
 `TCP_CHALLENGE_PER_SEC` 100. `struct tcp_syn_entry` / `struct
-tcp_syncache` (a listener's half-open connections), `struct
-tcp_ooo_seg` (`seq`, `len`, `m`, `fin`: one held segment).
+tcp_syncache` (a listener's half-open connections). From
+`tcp_ring_types.h` and `tcp_ranges_types.h`, generated: `struct netbuf`
+and the `tcp_ring_*` calls on it; `struct tcp_range`, `tcp_ranges` (a set
+of sequence numbers), `tcp_reasm`, `tcp_loss` and the `tcp_ranges_*` calls.
 
 **`struct tcp_pcb`**: `lock` (this pcb's spinlock), `refs` (atomic
 reference count: the state machine, the table, the socket, the accept
@@ -569,7 +571,8 @@ is asynchronous: the worker moves the pcb to ESTABLISHED (or sets
 `-ENETUNREACH` (no route or interface down), `-EADDRINUSE` (no free
 port), output errors. Thread context.
 
-**`int64_t tcp_send(pcb, data, len)`** Copies into `sndbuf` and
+**`int64_t tcp_send(pcb, data, len)`** Copies into `sndbuf`, which grows
+while the network takes more than it holds, and
 transmits what the windows allow. Returns the bytes taken, which may
 be fewer than `len` or 0 when the ring is full (the caller waits on
 `tcp_send_space`); `-EAGAIN` while the handshake is in progress,
@@ -578,7 +581,8 @@ be fewer than `len` or 0 when the ring is full (the caller waits on
 
 **`int64_t tcp_recv(pcb, data, len, bool *peer_closed)`** Copies out of
 `rcvbuf` and recomputes `rcv_wnd` (sending a window update when the
-window was below one MSS and is now at least one MSS, so a stalled
+window was below one MSS and is now at least one MSS, or a quarter of the
+buffer has come free since the peer was last told, so a stalled
 peer resumes). Returns the bytes copied; 0 with
 `*peer_closed = true` at EOF (FIN received and buffer drained), 0
 with `false` when nothing is available yet; `pcb->error` when set.
@@ -616,11 +620,13 @@ creates the child ESTABLISHED, queued for accept and in the table when
 `nr_queued < backlog` (otherwise dropped: the client retransmits); the
 segment is then processed on the child. In synchronized states: a RST
 is accepted only at `rcv_nxt`, a RST elsewhere in the window, any SYN,
-and an ACK outside `[snd_una - TCP_MAX_WINDOW, snd_max]` earn a
+and an ACK outside `[snd_una - max_sndwnd, snd_max]` (`TCP_MAX_WINDOW` at least) earn a
 rate-limited challenge ACK and are dropped (`challenge_acks`, RFC
 5961); ACK processing frees `sndbuf`, updates the window, samples the
 RTT (RFC 6298), grows `cwnd` (slow start, then one MSS per RTT), counts
-duplicate ACKs (three: halve `ssthresh`, retransmit one segment); an
+duplicate ACKs and takes the peer's selective acknowledgements (three, or
+a byte that these show lost, start a recovery: design.md, "Buffers, windows
+and losses"); an
 accepted RST sets `error` (`-ECONNREFUSED` in SYN_RCVD, `-ECONNRESET`
 otherwise) and ends the connection; in-order data is appended to
 `rcvbuf`, followed by whatever the reassembly queue now makes
@@ -791,7 +797,7 @@ opt, *value)`** `SYS_setsockopt`'s options and their values
 reach the same two). A value is an `int`, except `SO_LINGER`'s: -1 off,
 else its seconds, of which only 0 is taken. The TCP options are the
 connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
-`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` (off, or on with 0 seconds: `close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (taken; the buffers stay 64 KiB, which is what reads back), `TCP_NODELAY` (kept: no send is delayed either way), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger and nodelay
+`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` (off, or on with 0 seconds: `close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger, nodelay and buffer
 settings when the handshake completes, as Linux's do. Any other option,
 and any option on a datagram, raw or unix socket, is `-ENOPROTOOPT`; a
 value out of range is `-EINVAL`. Nothing is taken and then ignored.

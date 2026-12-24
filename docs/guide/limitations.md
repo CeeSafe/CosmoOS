@@ -78,8 +78,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   renewal; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT,
   no RELEASE, and ignores classless routes (option 121) (inventory 2.5).
 - IPv6 is link-local; there is no IPv6 routing beyond the link, no IP
-  fragmentation, and no TCP SACK, window scaling or timestamps
-  (inventory 2.5).
+  fragmentation, and no TCP timestamps or ECN (inventory 2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).
 

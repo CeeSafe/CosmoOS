@@ -1,7 +1,8 @@
 /*
  * tcp.h - TCP (RFC 793 with RFC 6298 timers, RFC 5681 congestion control
  * basics, RFC 5961 blind-attack protection, a SYN cache with cookies,
- * keepalive and out-of-order reassembly). One spinlock per pcb and one for
+ * keepalive and out-of-order reassembly; RFC 7323's window scaling, RFC
+ * 2018's selective acknowledgement, RFC 6675's recovery). One spinlock per pcb and one for
  * the hashed table; see docs/kernel-services/network/design.md,
  * "Hardening and per-connection locking".
  */
@@ -13,6 +14,8 @@
 #include <kernel/mbuf.h>
 #include <kernel/net/inet.h>
 #include <kernel/net/ip.h>
+#include <kernel/net/tcp_ranges_types.h>
+#include <kernel/net/tcp_ring_types.h>
 #include <kernel/spinlock.h>
 #include <kernel/timer.h>
 
@@ -48,7 +51,7 @@ enum tcp_state {
     TCP_TIME_WAIT,
 };
 
-#define TCP_SNDBUF      65536u
+#define TCP_SNDBUF      65536u                   /* a ring as it starts; both grow (tcp_ring.cee) */
 #define TCP_RCVBUF      65536u
 #define TCP_MSS_V4      1460u
 #define TCP_MSS_V6      1440u
@@ -60,7 +63,7 @@ enum tcp_state {
 #define TCP_DELACK_NS   (40ull * 1000000ull)
 #define TCP_TIMEWAIT_NS (2ull * 1000000000ull)
 #define TCP_MAX_BACKLOG 128u
-#define TCP_MAX_WINDOW  65535u                   /* no window scaling: the largest window either end can offer */
+#define TCP_MAX_WINDOW  65535u                   /* the header's field; more needs a scale */
 #define TCP_HASH_SIZE   256u                     /* table buckets, keyed by local port */
 #define TCP_SYNCACHE_SIZE   64u                  /* half-open connections remembered per listener */
 #define TCP_SYNCACHE_TTL_NS (8ull * 1000000000ull)
@@ -68,14 +71,7 @@ enum tcp_state {
 #define TCP_KEEPIDLE_NS     (7200ull * 1000000000ull)
 #define TCP_KEEPINTVL_NS    (75ull * 1000000000ull)
 #define TCP_KEEPCNT         9u
-#define TCP_OOO_MAX         32u                  /* out-of-order segments kept per connection */
 #define TCP_CHALLENGE_PER_SEC 100u               /* RFC 5961 challenge ACKs, host-wide */
-
-/* A byte ring. */
-struct netbuf {
-    uint8_t *data;
-    uint32_t size, head, len;   /* head = first byte, len = bytes stored */
-};
 
 struct socket;
 
@@ -84,18 +80,13 @@ struct tcp_syn_entry {
     struct netaddr remote, local;
     uint32_t iss, irs;
     uint16_t peer_mss, path_mss;
+    uint8_t  peer_scale;           /* TCP_SCALE_NONE: the SYN had none */
+    bool     peer_sack;
     uint64_t ts_ns;                /* 0 = free */
 };
 
 struct tcp_syncache {
     struct tcp_syn_entry e[TCP_SYNCACHE_SIZE];
-};
-
-/* A segment held for reassembly: [seq, seq + len) beyond rcv_nxt. */
-struct tcp_ooo_seg {
-    uint32_t seq, len;
-    struct mbuf *m;
-    bool fin;                      /* the segment carried FIN */
 };
 
 struct tcp_pcb {
@@ -120,22 +111,28 @@ struct tcp_pcb {
                                       (tcp_path_mss), so nothing under the TCP lock consults the netif
                                       registry (invariant N5). */
     struct netbuf sndbuf;          /* bytes from snd_una onward */
+    uint32_t snd_most, rcv_most;   /* how far each ring may grow */
+    uint8_t snd_scale, rcv_scale;  /* window scales, 0 unless both SYNs had the option */
+    bool scale_ok, sack_ok;        /* the two options, agreed in the handshake */
     /* receive side */
     uint32_t irs, rcv_nxt, rcv_wnd;
+    uint32_t rcv_adv;              /* the right edge of the window the peer was last told */
     struct netbuf rcvbuf;
     /* congestion and RTT */
     uint32_t cwnd, ssthresh;
     unsigned dupacks;
+    struct tcp_loss loss;
     uint64_t srtt_ns, rttvar_ns, rto_ns;
     uint32_t rtt_seq;
     uint64_t rtt_start_ns;
     bool rtt_pending;
-    /* out-of-order reassembly, sorted by seq */
-    struct tcp_ooo_seg ooo[TCP_OOO_MAX];
-    unsigned ooo_n;
-    uint32_t ooo_bytes;
+    struct tcp_reasm ooo;
+    /* the receive buffer's growth: what the reader took since rcv_mark_ns, against the handshake's round trip */
+    uint32_t rcv_seen;
+    uint64_t rcv_mark_ns, rcv_rtt_ns;
     /* timers (interrupt context) hand off to the worker */
     struct timer rexmit, delack, timewait, keep;
+    bool rexmit_on;                /* the retransmission timer runs */
     unsigned rexmit_count;
 #if CONFIG_SELFTEST
     uint64_t rexmit_armed_ns;   /* when the retransmission timer was last armed (rto_wait_ns) */
@@ -260,6 +257,9 @@ struct tcp_stats {
     uint64_t rto_backoff_max; /* the largest backoff any fire reached (rexmit_count; 1 = no backoff yet) */
     uint64_t rto_wait_ns;     /* CONFIG_SELFTEST: summed, the time each firing timer ran -- from its arm,
                                * with data unacknowledged, to its fire: what senders spent waiting on it */
+    uint64_t recoveries;      /* losses recovered without the timer: the third duplicate ACK, or SACK's word */
+    uint64_t sack_rexmits;    /* segments sent again because the peer's SACK showed the hole */
+    uint64_t buffers_grown;   /* rings made larger */
 };
 void tcp_get_stats(struct tcp_stats *out);
 
