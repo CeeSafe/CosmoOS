@@ -37,13 +37,18 @@ cases of its own (`added routes`, `arp set`, `dhcp routes`, `test_netcfg`).
 
 ## Validation
 
-On this code (only documents changed after):
+On this code (after the first three, only `ip`'s word for a route, tests and
+documents changed):
 
 | Check | Result |
 |---|---|
 | `make host-test`, with the sanitizers | pass |
 | `make test QEMU_SMP=4`, x86-64 | pass, 208.1 s |
 | Both architectures built | pass |
+| `make test-net-login`, x86-64, without its step that needs the internet | pass, 125.8 s |
+
+That last test found `ip r` calling a route added by hand `proto dhcp` when it
+goes through the lease's router: only the default route is the lease's now.
 
 The AArch64 boot was last run with the units above this one, and passed. The
 checks of the pull request run it on this branch.
