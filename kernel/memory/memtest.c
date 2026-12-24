@@ -790,9 +790,7 @@ static void repl_unmapper(void *arg)
     struct repl_racer *r = arg;
     while (!r->stop) {
         int rc = vm_user_unmap(r->sp, r->base, r->size, 0);
-        /* 0 or -EBUSY (a replacement owns it). Anything else, and in
-         * particular a corrupted list, is the failure. */
-        if (rc != 0 && rc != -EBUSY)
+        if (rc != 0)   /* it waits for a replacement; anything else, like a corrupted list, is the failure */
             r->bad++;
         sched_yield();   /* do not hold a CPU away from the rest of the suite */
     }
@@ -816,7 +814,7 @@ bool selftest_vm_replace_race(const char **reason)
     thread_join(tb);
     CHECK(a.bad == 0 && b.bad == 0);
 
-    /* An unmapper against a replacer: never anything but 0 or -EBUSY. */
+    /* An unmapper against a replacer: never anything but 0. */
     struct repl_racer c = { .sp = sp, .base = A, .size = 4 * PAGE_SIZE };
     struct thread *tc = thread_create(repl_replacer, &c, "vm-repl-c", SCHED_PRIO_DEFAULT);
     struct thread *td = thread_create(repl_unmapper, &c, "vm-unmap-d", SCHED_PRIO_DEFAULT);

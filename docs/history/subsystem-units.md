@@ -4725,3 +4725,13 @@ See the [history index](README.md).
   - `make test-ports`, step t, expects the new version and sends 24000000
     bytes to a program through it.
   - Report: `docs/audit/2026-12-24-ceessh-0.1.2-report.md`.
+- **unmap-claim** (2026-12-24, `unmap-claim`):
+  - `vm_user_unmap` keeps a range claimed on the space's list until its
+    pages are gone. It was unlinked first, and the teardown took the pages
+    of whichever thread had been given the range meanwhile. A file mapping
+    that the kernel places holds `replace_lock` for as long as its claim, so
+    a fork beside it meets none. Invariant M57.
+  - `munmap-race` (`kernel/memory/unmaptest.cee`);
+    `tools/unmap-claim-probe.py`.
+  - Backlog MEM-15 opened and closed.
+  - Report: `docs/audit/2026-12-24-unmap-claim-report.md`.

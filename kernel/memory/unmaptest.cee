@@ -1,0 +1,259 @@
+// unmaptest.cee - munmap-race: a place that mmap gives out has nothing in it, whatever the others give back meanwhile
+// (M57).
+//
+// Threads of one program map and unmap at once. The place that one of them gives back is soon offered to the next
+// mmap, so a range must not be free while its pages are still being taken away. vm_user_unmap used to unlink it first:
+// the next owner then wrote to the old pages, which were still there, and lost them to the rest of the teardown. A new
+// thread found its stack and its thread block empty, and a program with threads crashed at its start about one time in
+// three.
+//
+// The giver maps and unmaps a megabyte of pages, whose teardown lets go of the lock 32 pages at a time. The taker asks
+// for a few pages at the end of that megabyte, which the teardown comes to last, and looks whether a page is there
+// already: they are not to be filled before they are touched, so there may be none. The forker duplicates the space now
+// and then and the filer maps a file: a fork must meet no range that is only half made or half gone.
+
+@header(
+    "arch/mmu.h", "kernel/pmm.h", "kernel/sched.h", "kernel/selftest.h", "kernel/thread.h", "kernel/vfs.h",
+    "kernel/vmm.h", "kernel/wait.h",
+)
+extern "C" {
+    struct vm_space {
+        mapped_pages: u64;
+        anon_pages: u64;
+        file_pages: u64;
+    }
+    struct arch_mmu_context;
+    struct thread;
+    struct vnode;
+    struct file {
+        vn: *mut vnode;
+    }
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    const VM_PROT_READ: u32 = 1;
+    const VM_PROT_RW: u32 = 3;
+    const VM_REGION_POPULATED: u32 = 4;
+    @cvalue("COSMO_O_RDWR | COSMO_O_CREAT | COSMO_O_TRUNC")
+    const OPEN_NEW: u32 = 0x242;
+    /// vm_space's page tables are its first member: a space's address is its mmu context's.
+    @cvalue("offsetof(struct vm_space, mmu)")
+    const MMU_AT: usize = 0;
+    fn vm_space_create_user(out: *mut *mut vm_space) -> i32;
+    fn vm_space_destroy(space: *mut vm_space);
+    fn vm_space_fork(src: *mut vm_space, out: *mut *mut vm_space) -> i32;
+    fn vm_user_map_anon_free(
+        space: *mut vm_space, from: u64, size: usize, prot: u32, flags: u32, name: *CChar, base: *mut u64,
+    ) -> i32;
+    fn vm_user_map_file_free(
+        space: *mut vm_space, from: u64, size: usize, prot: u32, maxprot: u32, flags: u32, vn: *mut vnode, off: u64,
+        name: *CChar, base: *mut u64,
+    ) -> i32;
+    fn vm_user_unmap(space: *mut vm_space, base: u64, size: usize, flags: u32) -> i32;
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context, va: usize, pa: *mut u64, prot: *mut u32, cache: *mut vm_cache_t, pageSize: *mut usize,
+    ) -> bool;
+    fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
+    fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
+    fn file_pwrite(f: *mut file, buf: *void, len: usize, pos: u64) -> i64;
+    fn file_put(f: *mut file);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    fn sched_yield();
+    fn thread_sleep_ns(ns: u64);
+}
+
+const FROM: u64 = 0x0000300000000000; // far from anything a process maps
+const PAGE_SIZE: usize = 4096;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const BIG: usize = 256 * PAGE_SIZE;
+const FEW: usize = 8;
+const ROUNDS: u32 = 100;
+
+/// What the threads share: the giver's last base, and that it is done. Each count but REFUSED is one thread's.
+static mut SPACE: *mut vm_space = 0 as *mut vm_space;
+static mut VN: *mut vnode = 0 as *mut vnode;
+static LAST: AtomicU64 = AtomicU64.constant(0);
+static DONE: AtomicU32 = AtomicU32.constant(0);
+static TAKEN: AtomicU32 = AtomicU32.constant(0);
+static STALE: AtomicU32 = AtomicU32.constant(0);
+static REFUSED: AtomicU32 = AtomicU32.constant(0);
+static FORKS: AtomicU32 = AtomicU32.constant(0);
+static FILES: AtomicU32 = AtomicU32.constant(0);
+
+fn count(a: borrow AtomicU32) {
+    let _ = a.fetchAdd(1);
+}
+
+/// Memory at the first gap from `from` on; `flags` says whether its pages are there at once.
+/// Safety: SPACE is a live user space.
+unsafe fn anon(from: u64, size: usize, flags: u32) -> u64 {
+    var base: u64 = 0;
+    let rc = vm_user_map_anon_free(
+        SPACE, from, size, VM_PROT_RW, flags, "munmap-race\0".ptr as *CChar, borrow mut base as *mut u64,
+    );
+    if (rc != 0) {
+        count(borrow REFUSED);
+        return 0;
+    }
+    return base;
+}
+
+/// Safety: `base` is what a map gave, or 0.
+unsafe fn giveBack(base: u64, size: usize) {
+    if (base != 0 && vm_user_unmap(SPACE, base, size, 0) != 0) {
+        count(borrow REFUSED);
+    }
+}
+
+/// Safety: the statics are set before the thread is created and read after it is joined; so for each of the four.
+@callback
+unsafe fn giver(arg: *mut void) {
+    for (i in 0..ROUNDS) {
+        let base = anon(FROM, BIG, VM_REGION_POPULATED);
+        LAST.storeWith(base, StoreOrdering.Release);
+        giveBack(base, BIG);
+    }
+    DONE.storeWith(1, StoreOrdering.Release);
+}
+
+/// Safety: as giver.
+@callback
+unsafe fn taker(arg: *mut void) {
+    while (DONE.loadWith(LoadOrdering.Acquire) == 0) {
+        let last = LAST.loadWith(LoadOrdering.Acquire);
+        let base = anon(if (last == 0) FROM else last + (BIG - FEW * PAGE_SIZE) as u64, FEW * PAGE_SIZE, 0);
+        count(borrow TAKEN);
+        for (p in 0..FEW) {
+            let va = truncate<usize>(base) + p * PAGE_SIZE;
+            if (base != 0 && arch_mmu_query(
+                (SPACE as usize + MMU_AT) as *arch_mmu_context, va, 0 as *mut u64, 0 as *mut u32, 0 as *mut vm_cache_t,
+                0 as *mut usize,
+            )) {
+                count(borrow STALE);
+            }
+        }
+        giveBack(base, FEW * PAGE_SIZE);
+        sched_yield();
+    }
+}
+
+/// Safety: as giver.
+@callback
+unsafe fn filer(arg: *mut void) {
+    while (DONE.loadWith(LoadOrdering.Acquire) == 0) {
+        var base: u64 = 0;
+        if (vm_user_map_file_free(
+            SPACE, FROM, PAGE_SIZE, VM_PROT_READ, VM_PROT_READ, 0, VN, 0, "munmap-race-file\0".ptr as *CChar,
+            borrow mut base as *mut u64,
+        ) != 0) {
+            count(borrow REFUSED);
+        }
+        giveBack(base, PAGE_SIZE);
+        count(borrow FILES);
+        thread_sleep_ns(200000);
+    }
+}
+
+/// Safety: as giver.
+@callback
+unsafe fn forker(arg: *mut void) {
+    while (DONE.loadWith(LoadOrdering.Acquire) == 0) {
+        var child = 0 as *mut vm_space;
+        if (vm_space_fork(SPACE, borrow mut child as *mut *mut vm_space) == 0) {
+            vm_space_destroy(child);
+            count(borrow FORKS);
+        }
+        thread_sleep_ns(1000000);
+    }
+}
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// Safety: a thread's entry; its argument is not used.
+unsafe fn start(entry: extern "C" fn(*mut void), name: StringView) -> *mut thread =>
+    thread_create(entry, 0 as *mut void, name.ptr as *CChar, SCHED_PRIO_DEFAULT);
+
+/// Safety: `t` is a thread of `start`'s, or null.
+unsafe fn join(t: *mut thread) {
+    if (!t.isNull()) {
+        thread_join(t);
+    }
+}
+
+/// Safety: the runner's `reason`; a kernel thread.
+@export("selftest_munmap_race")
+unsafe fn munmapRace(reason: *mut *CChar) -> bool {
+    let path = "/tmp/munmap-race\0".ptr as *CChar;
+    var f = 0 as *mut file;
+    if (vfs_open(0 as *mut vnode, path, OPEN_NEW, 0o644, borrow mut f as *mut *mut file) != 0) {
+        return failed(reason, "check failed: a file to map\0");
+    }
+    let wrote = file_pwrite(f, "page\0".ptr as *void, 4, 0);
+    var space = 0 as *mut vm_space;
+    if (wrote != 4 || vm_space_create_user(borrow mut space as *mut *mut vm_space) != 0) {
+        file_put(f);
+        return failed(reason, "check failed: a space to map in\0");
+    }
+    SPACE = space;
+    VN = Ptr.toBorrow(f as *file).vn;
+    LAST.storeWith(0, StoreOrdering.Relaxed);
+    TAKEN.storeWith(0, StoreOrdering.Relaxed);
+    DONE.storeWith(0, StoreOrdering.Release);
+    STALE.storeWith(0, StoreOrdering.Relaxed);
+    REFUSED.storeWith(0, StoreOrdering.Relaxed);
+    FORKS.storeWith(0, StoreOrdering.Relaxed);
+    FILES.storeWith(0, StoreOrdering.Relaxed);
+    let g = start(giver, "munmap-give\0");
+    let t = start(taker, "munmap-take\0");
+    let m = start(filer, "munmap-file\0");
+    let k = start(forker, "munmap-fork\0");
+    join(g);
+    if (g.isNull()) {
+        DONE.storeWith(1, StoreOrdering.Release); // the others go until it is
+    }
+    join(t);
+    join(m);
+    join(k);
+    let s = Ptr.toBorrow(space as *vm_space);
+    let left = s.mapped_pages + s.anon_pages + s.file_pages;
+    vm_space_destroy(space);
+    file_put(f);
+    let _ = vfs_unlink(0 as *mut vnode, path);
+    let stale = STALE.loadWith(LoadOrdering.Relaxed);
+    let refused = REFUSED.loadWith(LoadOrdering.Relaxed);
+    var buffer: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: munmap-race: ");
+    line.decimal(ROUNDS as u64);
+    line.text(" megabytes given back, ");
+    line.decimal(TAKEN.loadWith(LoadOrdering.Relaxed) as u64);
+    line.text(" maps where they lay, ");
+    line.decimal(FILES.loadWith(LoadOrdering.Relaxed) as u64);
+    line.text(" of a file and ");
+    line.decimal(FORKS.loadWith(LoadOrdering.Relaxed) as u64);
+    line.text(" forks beside them: ");
+    line.decimal(stale as u64);
+    line.text(" old pages in them, ");
+    line.decimal(refused as u64);
+    line.text(" calls refused");
+    KernelLog.send(LogLevel.Info, line);
+    if (g.isNull() || t.isNull() || m.isNull() || k.isNull()) {
+        return failed(reason, "check failed: four threads\0");
+    }
+    if (stale != 0) {
+        return failed(reason, "a place that mmap gave out still had pages of its last owner\0");
+    }
+    if (refused != 0) {
+        return failed(reason, "check failed: every map and unmap succeeds\0");
+    }
+    if (left != 0) {
+        return failed(reason, "check failed: a space whose maps are all gone counts no page\0");
+    }
+    return true;
+}

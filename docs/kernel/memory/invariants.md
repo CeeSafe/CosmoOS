@@ -374,9 +374,9 @@ instruction retries; a kernel fault inside a user copy takes the fixup
 and reports `-EFAULT`. Without that, a fault landing between the swap
 and a teardown chunk would install a page into the *new* region which
 that chunk would then free, leaving a live region holding a freed
-frame. `vm_user_unmap` returns `-EBUSY` rather than unlinking a
-claimed region, and `vm_space::replace_lock` serialises replacements
-against each other. The insert cannot collide at all, because the
+frame. `vm_space::replace_lock` is held for as long as anyone holds a
+claim, so replacements, unmaps (M57) and a fork, which must copy no
+half-made region, wait for each other. The insert cannot collide at all, because the
 range is cleared and filled under one hold of the lock.
 
 Every fallible step runs before the first mutation and the page
@@ -390,8 +390,7 @@ that *would* have split leaving the region count and the accounting
 untouched); `vm-replace-race` (four hundred overlapping replacements
 from two threads plus an unmapper against them, no failed swap,
 nothing left claimed, `mapped_pages` equal to the sum of the region
-sizes). Each is bug-proofed: removing `replace_lock`, letting
-`vm_user_unmap` ignore the claim, counting whole regions instead of
+sizes). Each is bug-proofed: removing `replace_lock`, counting whole regions instead of
 the intersection in `covered_pages`, and moving the limit check after
 the split each kill one of them.
 
@@ -570,3 +569,22 @@ slow path (design.md §2.5; backlog TEST-28). **Checked by**
 `pmm-boot-code` (the frames written equal the LOADER_RECLAIMABLE frames
 the direct map reaches, counted from the memory map, and there is at
 least one: the loader's own image).
+
+**M57. A range is free only when its pages are gone.** `vm_user_unmap`
+claims the regions of the range (`VM_REGION_QUIESCED`, with
+`VM_REGION_LEAVING`), tears each one's pages down while it is still on
+the space's list, and only then unlinks it. It holds
+`vm_space::replace_lock` throughout, as everyone does who claims a
+region, a file mapping whose place the kernel chooses (M46) included; so
+a fork, which holds it too, never meets a claimed one. Until this, the
+regions were unlinked first and the teardown, which lets go of
+`space->lock` after every 32 pages, ran over a range that was already
+free: the next `mmap(NULL, ...)` of another thread was given it, that
+thread wrote to the old pages, and the rest of the teardown took them. A new thread found its
+stack and its thread block zero
+(`docs/audit/2026-12-24-unmap-claim-report.md`). What replaces a range
+follows M40, and `mremap` and `shmdt` already tore down what they had
+claimed. Checked by:
+`munmap-race` (one thread maps and unmaps a megabyte while another maps
+memory where it was, a third forks the space and a fourth maps a file: a
+place given out never has a page in it, and nothing is refused).
