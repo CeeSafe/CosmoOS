@@ -320,7 +320,7 @@ def stage_aslr(args, results):
             line = [f"{kind}:"]
             for f in ("stack", "sp", "mmap"):
                 line.append(f"{f} {check_field(kind, f, vals[f], f)} bits")
-            if kind == "pie":
+            if kind != "static":
                 line.append(f"load {check_field(kind, 'load', vals['load'], 'load')} bits")
             elif len(set(vals["load"])) != 1:
                 raise Fail(f"aslr {kind}: the load address moved: {[hex(v) for v in vals['load']]}")
@@ -330,6 +330,13 @@ def stage_aslr(args, results):
                 brk = [int(r.group(5), 16) for r in runs]
                 line.append(f"brk {check_field(kind, 'brk', brk, 'brk-' + kind)} bits")
             summary.append(" ".join(line))
+        # The system's own programs: a native one and BusyBox, by the first line of their maps.
+        for prog in ("cosmo-cat", "cat"):
+            starts = [int(need(b.run(f"{prog} /proc/self/maps"), r"^([0-9a-f]+)-[0-9a-f]+ r-x[ps] ", f"{prog}'s code").group(1), 16)
+                      for _ in range(RUNS)]
+            summary.append(f"{prog}: load {check_field(prog, 'load', starts, 'load')} bits")
+        out = b.status("/boot/tests/security/aslr-native relro", "relro-status")
+        need(out, r"^relro-status=139$", "a write to a constant that was relocated")
         rc = b.finish()
         if rc != EXIT_SUCCESS:
             raise Fail(f"aslr boot: QEMU exit code {rc}")

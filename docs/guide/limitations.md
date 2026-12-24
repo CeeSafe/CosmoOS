@@ -41,8 +41,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   and **no rollback protection** for manifests or modules (inventory
   2.9).
 - **No KASLR**: the kernel is at a fixed address. User-space ASLR covers
-  the stack, heap, `mmap` and PIE executables; a non-PIE (`ET_EXEC`)
-  program loads at its fixed address.
+  the stack, heap, `mmap` and position-independent programs, which all of
+  the system's own are; one that isn't (`ET_EXEC`, which `cc -static`
+  makes) loads at its fixed address.
 - **One user, root.** Privileges, not uids, separate what processes may
   do ([Privileges](privileges.md)). A root session holding fewer
   privileges can still rewrite files in `/etc` that a later boot runs

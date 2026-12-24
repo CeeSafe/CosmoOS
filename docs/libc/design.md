@@ -72,14 +72,28 @@ libc/
 
 ## Program start
 
-```asm
+```text
 ; x86-64 (libc/src/arch/x86_64/crt0.S)
-_start: xor %ebp,%ebp; mov (%rsp),%rdi; lea 8(%rsp),%rsi; lea 16(%rsp,%rdi,8),%rdx
-        mov %rdx, environ(%rip); and $-16,%rsp; call __libc_start   ; never returns
-; AArch64 (libc/src/arch/aarch64/crt0.S)
-_start: mov x29, xzr; mov x30, xzr; ldr x0, [sp]; add x1, sp, #8
-        add x2, x1, x0, lsl #3; add x2, x2, #8; and sp, sp, #-16; bl __libc_start
+_start: for each entry of .rela.dyn: *(load + offset) = load + addend
+        mprotect(__relro_start .. __relro_end, PROT_READ)
+        xor %ebp,%ebp; mov (%rsp),%rdi; lea 8(%rsp),%rsi; lea 16(%rsp,%rdi,8),%rdx
+        and $-16,%rsp; call __libc_start   ; never returns
+; AArch64 (libc/src/arch/aarch64/crt0.S): the same
+        ldr x0, [sp]; add x1, sp, #8; add x2, x1, x0, lsl #3; add x2, x2, #8
+        and sp, sp, #-16; bl __libc_start
 ```
+
+A program is linked at 0 and the kernel loads it at a random address
+(`ET_DYN`, docs/kernel/process/design.md, "4a. Address-space layout randomisation"). It has no
+dynamic linker: every address in its data is one relative relocation in
+`.rela.dyn` (`userland/user.ld`), and `_start` adds the load address to
+each before any C runs. Another kind of relocation is a mistake of the
+link, and stops the program there. The constants that hold addresses
+(`.data.rel.ro`: tables of strings, of functions) have pages of their own,
+which are read-only from then on. A system call filter never refuses that
+`mprotect` (docs/kernel/security/design.md §1f). The program headers
+hold addresses from 0 as well, so the thread-local template is found from
+the load address (`tcb.c`).
 
 Both emit the same `.note.cosmo` ABI note. The raw system-call wrapper in
 `cosmo/syscall.h` is `syscall` (number in `rax`) on x86-64 and `svc #0`

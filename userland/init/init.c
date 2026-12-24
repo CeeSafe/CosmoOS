@@ -1148,6 +1148,7 @@ static void proc_selftest(void)
         { "inherit", 0 },                       /* the child dies of its parent's filter */
         { "inherit-start", 0 },                 /* but it reaches its own main first */
         { "linux-child", 0 },                   /* a filter cannot cross a numbering */
+        { "unseal", 128 + COSMO_SIGSYS },       /* mprotect unnamed is for sealing only */
     };
     for (size_t i = 0; i < sizeof(fcases) / sizeof(fcases[0]); i++) {
         const char *fargv[] = { "init", "--filter", fcases[i].kind, NULL };
@@ -1422,6 +1423,12 @@ static int filter_case(const char *kind)
             return 10;
         return 0;
     }
+    if (strcmp(kind, "unseal") == 0) {   /* mprotect is not in the mask */
+        static _Alignas(4096) char page[4096];
+        if (syscall_filter(mask, COSMO_SYSCALL_MASK_WORDS) != 0 || mprotect(page, sizeof(page), PROT_READ) != 0)
+            return 10;
+        return mprotect(page, sizeof(page), PROT_READ | PROT_WRITE);   /* not reached */
+    }
     if (strcmp(kind, "widen") == 0) {
         /* A second, wider mask must not restore what the first removed:
          * install one without getpid, then ask for everything.
@@ -1491,16 +1498,9 @@ static int filter_case(const char *kind)
     if (strcmp(kind, "inherit-start") == 0) {
         /*
          * A child of a filter that names nothing but spawn and wait must
-         * still reach its own `main`. Every native program installs its
-         * thread block with SYS_set_tls in `__libc_start` -- before `main`,
-         * before any filter could be about anything -- so unless that call
-         * is always allowed, a filtered process cannot have a working child
-         * at all. The case above cannot see this: its child is *expected*
-         * to die of SIGSYS, and a death in startup wears the same status as
-         * the death it means to provoke.
-         *
-         * The child here exits with a status of its own, which it can only
-         * do from inside `main`.
+         * still reach its own `main`, though every native program seals its
+         * relocated data and installs its thread block before that. The case
+         * above expects a SIGSYS, so cannot see it; this child's status is its own.
          */
         SYSCALL_ALLOW(mask, SYS_spawn);
         SYSCALL_ALLOW(mask, SYS_wait);

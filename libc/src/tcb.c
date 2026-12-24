@@ -28,15 +28,15 @@
  */
 static struct tls_template g_tls;
 
-/* Read the auxiliary vector and hand the table to the validation
- * (tlsscan.c, which is a file of its own so that every refusal in it can
- * be given a malformed table by a host test). */
+/* Hand the program's table to the validation (tlsscan.c, a file of its own
+ * for its host test). The table's addresses count from the load address. */
+extern const char __ehdr_start[] __attribute__((visibility("hidden")));
 static int tls_find(void)
 {
-    unsigned long at_phdr = cosmo_getauxval(COSMO_AT_PHDR);
-    unsigned long at_phent = cosmo_getauxval(COSMO_AT_PHENT);
-    unsigned long at_phnum = cosmo_getauxval(COSMO_AT_PHNUM);
-    return tls_scan((const struct elf_phdr *)at_phdr, at_phnum, at_phent, &g_tls);
+    const struct elf_phdr *phdr = (const struct elf_phdr *)cosmo_getauxval(COSMO_AT_PHDR);
+    int rc = tls_scan(phdr, cosmo_getauxval(COSMO_AT_PHNUM), cosmo_getauxval(COSMO_AT_PHENT), &g_tls);
+    g_tls.src = __ehdr_start + (uintptr_t)g_tls.src;
+    return rc;
 }
 
 static size_t round_up(size_t v, size_t a)

@@ -63,11 +63,12 @@ ends the process with `SIGSYS` before the handler runs.**
 returns to user mode (`process_kill(p, COSMO_SIGSYS)` then
 `process_check_kill`, exit status 159). Each personality's
 `always_allowed` numbers pass whatever the mask says: native `exit`,
-`sigreturn`, `thread_exit`, `set_tls`; Linux `exit`, `exit_group`,
+`sigreturn`, `thread_exit`, `set_tls`, and `mprotect` when its third
+argument is `PROT_READ`; Linux `exit`, `exit_group`,
 `rt_sigreturn`. Numbers at or above `COSMO_SYSCALL_MASK_WORDS * 64`
 (512) are denied. Check: the `proc` section's filter cases
 (`init --filter inside`, `outside` → 159, `exit-unnamed`, `widen` → 159,
-`inherit`, `inherit-start`), `thrtest` step 10 (a denied
+`inherit`, `inherit-start`, `unseal` → 159), `thrtest` step 10 (a denied
 `thread_create` dies with signal 31; `thread_exit` under an all-zero
 mask exits with its own status). Gap: `sigreturn` and `rt_sigreturn`
 under a mask that omits them are not tested.

@@ -12,13 +12,13 @@ LIBC_CRT0 := $(OUT)/libc/src/arch/$(ARCH)/crt0.o
 USER_CFLAGS := \
 	--target=$(KERNEL_TARGET) \
 	$(COMMON_CFLAGS) \
-	-fno-pic -fno-pie \
+	-fpie -fdirect-access-external-data \
 	-Wno-missing-prototypes \
 	-I$(ROOT)/libc/include \
 	-I$(ROOT)/kernel/include
 
 USER_LDFLAGS := \
-	-nostdlib -static --no-dynamic-linker \
+	-nostdlib -static -pie --no-dynamic-linker -z text \
 	-z max-page-size=0x1000 -z noexecstack -z separate-code \
 	--build-id=none --gc-sections
 

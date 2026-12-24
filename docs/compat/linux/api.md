@@ -35,10 +35,9 @@ emitted by `crt0.S`, so every program linked with the native libc has
 it; a program without `crt0.o` (the `tests/linux/` programs) or built by
 a foreign toolchain has none. `user.ld` also puts the ELF header and
 program header table inside the text segment (`FILEHDR PHDRS`; sections
-start at `0x400000 + SIZEOF_HEADERS`), which is what lets the loader
-publish `AT_PHDR`: a native program's headers are at `0x400000`, its
-program header table at `0x400040`, and its entry is no longer exactly
-`0x400000`.
+start at `SIZEOF_HEADERS`), which is what lets the loader
+publish `AT_PHDR`: a native program's headers are at its load address,
+its program header table 0x40 above it.
 
 `struct elf_info` (`kernel/include/kernel/elf.h`) gained `bool
 cosmo_note`, `uint64_t phdr_vaddr` (the program header table's virtual

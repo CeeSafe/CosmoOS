@@ -1,7 +1,10 @@
 /*
  * user.ld - Static user program layout.
  *
- * Linked at 4 MiB (the bottom of the user window); the ELF and program
+ * Position-independent: linked at 0, loaded where the kernel likes, and
+ * relocated by crt0.S before anything else runs. (A program linked at a
+ * fixed address, as the Linux personality's test programs are, defines
+ * USER_BASE.) The ELF and program
  * headers are part of the text segment so the loader can publish AT_PHDR,
  * which both Linux libcs and this one walk to find their own PT_TLS.
  * Three W^X segments plus the thread-local template;
@@ -23,7 +26,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x400000 + SIZEOF_HEADERS;
+    . = (DEFINED(USER_BASE) ? USER_BASE : 0) + SIZEOF_HEADERS;
 
     .text : {
         *(.text .text.*)
@@ -36,6 +39,12 @@ SECTIONS
     .note.cosmo : {
         KEEP(*(.note.cosmo))
     } :rodata :note
+    /* What crt0.S adds the load address to. */
+    .rela.dyn : {
+        PROVIDE_HIDDEN(__rela_start = .);
+        *(.rela.dyn)
+        PROVIDE_HIDDEN(__rela_end = .);
+    } :rodata
     . = ALIGN(4096);
 
     /*
@@ -50,12 +59,21 @@ SECTIONS
      * are inside a PT_LOAD libc can read, which is one of the things libc
      * checks before copying anything.
      */
+    PROVIDE_HIDDEN(__relro_start = .);
     .tdata : {
         *(.tdata .tdata.*)
     } :data :tls
     .tbss : {
         *(.tbss .tbss.*)
     } :data :tls
+
+    /* Constants that hold addresses, on pages of their own: crt0.S makes them read-only once they are relocated. */
+    .data.rel.ro : {
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.plt)
+        . = ALIGN(4096);
+    } :data
+    PROVIDE_HIDDEN(__relro_end = .);
 
     .data : {
         *(.data .data.*)
@@ -66,6 +84,7 @@ SECTIONS
     } :data
 
     /DISCARD/ : {
+        *(.dynamic .dynsym .dynstr .hash .gnu.hash)
         *(.eh_frame .eh_frame_hdr)
         *(.comment)
         *(.note.GNU-stack)

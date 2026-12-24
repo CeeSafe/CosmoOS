@@ -87,6 +87,20 @@ error, protecting reproducibility.
 | `--build-id=sha1` | deterministic identity note in PT_NOTE |
 | `--gc-sections` | drop unreferenced sections; `KEEP()` in `linker.ld` protects entry and notes |
 
+### User-only flags (`USER_CFLAGS`, `USER_LDFLAGS`, `libc/libc.mk`)
+
+| Flag | Reason |
+|---|---|
+| `-fpie`, `-static -pie --no-dynamic-linker` | a static position-independent program: loaded at a random address, relocated by its own `crt0.S` |
+| `-fdirect-access-external-data` | the linker sees the whole program, so no table of addresses is needed between its parts |
+| `-z text` | a relocation in a read-only segment is a link error |
+
+An object is compiled again when its flags change, not only its source: each
+flags variable is written to `$(OUT)/gen/NAME.flags` when it differs from
+what is there, and the objects compiled with it depend on that file
+(`build/rules.mk`). A tree built before a change like this one's would
+otherwise link its old objects, or fail to.
+
 ### Loader-only flags (`LOADER_ARCH_CFLAGS`, `LOADER_LDFLAGS`)
 
 | Flag | Reason |

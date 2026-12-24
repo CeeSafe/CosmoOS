@@ -46,10 +46,12 @@ attached to that release in the PR that pins it.
    `/lib/ld-musl-<arch>.so.1`, a link to it (`MUSL_ARCHIVE_ENTRIES`), the
    path every dynamic program's `PT_INTERP` names.
 3. **BusyBox** with `busybox.config`, its source patched first (below), through `cc` (from `cc.in`): clang
-   for the target with the musl headers; a link is static, with musl's
-   `crt1.o crti.o ... -lc builtins crtn.o` in that order, and the image
-   at 4 MiB (`--image-base=0x400000`: lld's default 2 MiB is below the
-   kernel's user window). `oldconfig` with every answer the default must
+   for the target with the musl headers; a link is static and
+   position-independent (`-static-pie`), with musl's `rcrt1.o crti.o ...
+   -lc builtins crtn.o` in that order: the kernel loads the program at a
+   random address and `rcrt1.o` relocates it. (With `-no-pie` it is
+   `crt1.o` and the image at 4 MiB: lld's default 2 MiB is below the
+   kernel's user window.) `oldconfig` with every answer the default must
    leave the configuration unchanged, or the build stops: the tree
    records the whole configuration. `KCONFIG_NOTIMESTAMP` keeps the
    build time out, and `-ffile-prefix-map` the build directory, so the

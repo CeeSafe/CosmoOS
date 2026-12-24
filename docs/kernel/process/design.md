@@ -175,7 +175,10 @@ personalities. `image_build` draws 24 bytes from the pool
 | `ET_DYN` interpreter | the first free range at or above the mmap base, as Linux puts it among the mappings (it was `USER_INTERP_BASE`) | with the mmap base |
 | Linux break | `brk_start = page_up(info.hi) + r * PAGE_SIZE`, `r < 2^13` (`linux_process_init`) | 13 (32 MiB) |
 
-An `ET_EXEC` image keeps its link address: there is nothing to move it
+The system's programs are static `ET_DYN` images, native and BusyBox and
+the ports alike (`program-slide`, 2026-12-24): their start code relocates
+them (docs/libc/design.md, "Program start"; musl's `rcrt1.o`). An
+`ET_EXEC` image keeps its link address: there is nothing to move it
 with. An `ET_DYN` bias -- the executable's and the interpreter's -- is a
 multiple of the image's largest power-of-two `PT_LOAD` `p_align` above
 the page size (`elf_info.max_align`, capped at 2 MiB), so segments keep
@@ -403,7 +406,7 @@ dereferences address 0, `--block` reads the console, `--spin` loops).
 `libc/include/cosmo/syscall.h`: inline `cosmo_syscall0..6` wrappers around
 the `SYSCALL` instruction using the `uapi` numbers. Programs are built
 with the kernel's freestanding flags for `x86_64-unknown-none-elf`
-without `-mcmodel=kernel`, linked at `0x400000` with `userland/user.ld`
+without `-mcmodel=kernel`, linked position-independent with `userland/user.ld`
 (three W^X segments, the ELF and program headers inside the text
 segment so `AT_PHDR` can be published, a `PT_NOTE` carrying the CosmoOS
 ABI note from `crt0.S`, non-executable stack), and packed into the boot
@@ -1520,7 +1523,9 @@ removes the need instead of patching it:
   `cosmo/thread.h` and `cosmo/tcb.h`, and
   `cosmo_tcb_install(void *block, size_t len)` is the way out for either.
 
-**`SYS_set_tls` is always allowed** by the syscall filter, alongside
+**`SYS_set_tls` is always allowed** by the syscall filter (as is
+`SYS_mprotect` to `PROT_READ`, by which a program's start seals its
+relocated data), alongside
 `SYS_exit`, `SYS_sigreturn` and `SYS_thread_exit`, for the same reason one
 step earlier: every native program installs its block before `main`, so a
 filter that omitted number 87 would kill every child of a filtered process

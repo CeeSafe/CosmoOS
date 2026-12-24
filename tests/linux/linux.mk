@@ -7,7 +7,9 @@
 
 LINUX_TEST_OUT := $(OUT)/tests/linux
 LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls lxdev lxbig lxtimer lxwatch
-LINUX_TEST_CFLAGS := $(USER_CFLAGS) -Wno-missing-prototypes
+LINUX_TEST_CFLAGS := $(USER_CFLAGS) -fno-pic -fno-pie -Wno-missing-prototypes
+# At a fixed address, as Linux programs may be: nothing would relocate them.
+LINUX_TEST_LDFLAGS := $(filter-out -pie,$(USER_LDFLAGS)) --defsym=USER_BASE=0x400000
 
 # musl-gcc produces x86-64 code where the CI runner installs it; on other
 # architectures the canary is not built.
@@ -24,7 +26,7 @@ $(LINUX_TEST_OUT)/$(1).elf: $(ROOT)/tests/linux/$(1).c $(ROOT)/tests/linux/lxabi
 	$$(Q)mkdir -p $$(dir $$@)
 	$$(Q)$$(CC) $$(LINUX_TEST_CFLAGS) -c $$< -o $$@.o
 	$$(call log,LD,$$@)
-	$$(Q)$$(LD) $$(USER_LDFLAGS) -T $(USER_LD) -o $$@ $$@.o
+	$$(Q)$$(LD) $$(LINUX_TEST_LDFLAGS) -T $(USER_LD) -o $$@ $$@.o
 endef
 $(foreach p,$(LINUX_TEST_PROGRAMS),$(eval $(call linux_test_rule,$(p))))
 

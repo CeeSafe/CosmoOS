@@ -38,7 +38,7 @@ ordinary Unix C: `printf`, `fopen`, `strtol`, `malloc`, `open`, `read`,
 
 ## Responsibilities
 
-- **Program start**: `crt0.S` (`_start`: argc/argv/envp from the System
+- **Program start**: `crt0.S` (`_start`: the program's relocation, then argc/argv/envp from the System
   V stack, `environ`, `main`, `exit`). One copy for every program
   (replaces the copy under `userland/init/`).
 - **Errors**: `errno` (per-thread: a field of the block behind the thread

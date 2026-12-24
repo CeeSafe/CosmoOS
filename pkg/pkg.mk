@@ -19,12 +19,12 @@ PKG_OBJS := $(addprefix $(OUT)/pkgprog/,$(patsubst %.c,%.o,$(PKG_SRCS)))
 PKG_CEE_OBJS := $(addprefix $(OUT)/pkgprog/,$(patsubst %.c,%.o,$(PKG_CEE_SRCS)))
 
 # Compiled into a separate object tree: the crypto sources and the runtime also exist as kernel objects.
-$(PKG_OBJS): $(OUT)/pkgprog/%.o: $(ROOT)/%.c | $(CEE_STAMP)
+$(PKG_OBJS): $(OUT)/pkgprog/%.o: $(ROOT)/%.c $(OUT)/gen/USER_CFLAGS.flags | $(CEE_STAMP)
 	$(call log,CC,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CC) $(USER_CFLAGS) $(CEE_CFLAGS) -I$(ROOT)/pkg -MMD -MP -c $< -o $@
 
-$(PKG_CEE_OBJS): $(OUT)/pkgprog/%.o: $(CEE_GEN)/%.c | $(CEE_STAMP)
+$(PKG_CEE_OBJS): $(OUT)/pkgprog/%.o: $(CEE_GEN)/%.c $(OUT)/gen/USER_CFLAGS.flags | $(CEE_STAMP)
 	$(call log,CC,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CC) $(USER_CFLAGS) $(CEE_CFLAGS) -I$(ROOT)/pkg -MMD -MP -c $< -o $@
