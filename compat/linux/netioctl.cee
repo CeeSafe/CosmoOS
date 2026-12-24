@@ -6,9 +6,8 @@
 // netif_list), so they show exactly what /proc/net, netctl and the packet paths see. The setters are PRIV_NET's, as
 // netctl's configuration is (roadmap M5), and checked before anything else, as Linux checks CAP_NET_ADMIN.
 //
-// Two setters exist only to answer: SIOCSIFMTU and SIOCSIFHWADDR take the value the interface already has and refuse
-// any other with -EOPNOTSUPP. IPv4 output never fragments and TCP's segment size is a constant, so a smaller MTU would
-// fail every full-sized send rather than shrink them; and the address a NIC filters on is the device's.
+// One setter exists only to answer: SIOCSIFHWADDR takes the address the interface already has and refuses any other
+// with -EOPNOTSUPP, since the address a NIC filters on is the device's.
 //
 // A struct lx_ifreq is a name and a union, so it is handled here as its 40 bytes (`Ifreq`), the union's members read
 // and written little-endian at the offsets the extern block gives, which the C compiler checks; a struct netif_info is
@@ -105,6 +104,7 @@ extern "C" {
     fn netif_find(name: *CChar) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
+    fn netif_set_mtu(nif: *mut netif, mtu: u32) -> i32;
     fn netif_set_up(nif: *mut netif, up: bool);
     fn arp_flush(nif: *mut netif);
     fn arp_set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32;
@@ -263,9 +263,6 @@ unsafe fn setIpv4(nif: *mut netif, f: borrow netif_info, a: u32, m: u32, g: u32)
 /// Safety: `f` is the interface `r` names, as the stack listed it.
 unsafe fn setOne(req: u32, r: borrow Ifreq, f: borrow netif_info) -> i64 {
     let u = r.bytes[..];
-    if (req == LX_SIOCSIFMTU) {
-        return if (le32(u, IFR_FAMILY) == f.mtu) 0 else -EOPNOTSUPP as i64;
-    }
     if (req == LX_SIOCSIFHWADDR) {
         return if (u[IFR_FAMILY + 2..IFR_FAMILY + 8] == f.mac[..]) 0 else -EOPNOTSUPP as i64;
     }
@@ -294,6 +291,8 @@ unsafe fn setOne(req: u32, r: borrow Ifreq, f: borrow netif_info) -> i64 {
                 netif_set_up(nif, up);
             }
         }
+    } else if (req == LX_SIOCSIFMTU) {
+        rc = netif_set_mtu(nif, le32(u, IFR_FAMILY)) as i64;
     } else if (req == LX_SIOCSIFADDR) {
         if (le16(u, IFR_FAMILY) != LX_AF_INET) {
             rc = -EINVAL as i64;

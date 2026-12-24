@@ -606,7 +606,8 @@ def stage_inspect(b, results):
     need(out, r"^default via 10\.0\.2\.2 dev eth0 ", "ip r: the default still through eth0")
     need(out, r"^\s+inet addr:10\.0\.3\.15\s+Bcast:10\.0\.3\.255\s+Mask:255\.255\.255\.0$", "ifconfig eth1")
     for args, ok, ioctl in (("broadcast 10.0.3.255", True, None), ("broadcast 10.0.3.1", False, "SIOCSIFBRDADDR"),
-                            ("mtu 1500", True, None), ("mtu 1400", False, "SIOCSIFMTU"),
+                            ("mtu 1500", True, None), ("mtu 1501", False, "SIOCSIFMTU"),
+                            ("mtu 575", False, "SIOCSIFMTU"),
                             ("hw ether 52:54:00:c0:5f:06", True, None),
                             ("hw ether 52:54:00:00:00:01", False, "SIOCSIFHWADDR")):
         out = b.status(f"ifconfig eth1 {args}", "set")
@@ -619,9 +620,17 @@ def stage_inspect(b, results):
     out = b.run("ifconfig eth1")
     need(out, r"^eth1\s+Link encap:Ethernet\s+HWaddr 52:54:00:C0:5F:06\s*$", "eth1's MAC unchanged")
     need(out, r"^\s+UP BROADCAST RUNNING MULTICAST\s+MTU:1500\s+Metric:1$", "eth1's MTU unchanged")
+    # And one that changes: a ping longer than it goes in fragments and comes back.
+    out = b.status("ifconfig eth0 mtu 1280", "set-mtu")
+    need(out, r"^set-mtu=0$", "ifconfig eth0 mtu 1280")
+    out = b.run("ip link show eth0; ping -c 1 -s 2000 10.0.2.2")
+    need(out, r"^2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1280 state UP$", "ip link: the new MTU")
+    need(out, r"^1 packets transmitted, 1 packets received", "a ping of 2000 bytes at an MTU of 1280")
+    out = b.status("ifconfig eth0 mtu 1500", "set-mtu")
+    need(out, r"^set-mtu=0$", "ifconfig eth0 mtu 1500")
     results.append("g. setters: address, netmask, broadcast, MTU and MAC each EPERM without PRIV_NET (eth1 "
                    "unchanged); as root eth1 10.0.3.15/24 (ip a, ip r, ifconfig); the broadcast and MTU and MAC it "
-                   "has accepted, others refused (EINVAL, EOPNOTSUPP)")
+                   "has accepted, others refused (EINVAL, EOPNOTSUPP); eth0 at an MTU of 1280 pings 2000 bytes")
 
     # Routes and neighbours by hand (NET-12): BusyBox route and arp. The route
     # that proves it is used is one that breaks: the gateway's own address

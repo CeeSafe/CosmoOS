@@ -51,6 +51,8 @@ struct link {
     uint64_t reader_rate;       /* what the reader takes a second; 0: all there is */
     uint64_t least_rate;        /* what the transfer has to reach */
     unsigned most_timeouts;
+    uint32_t mtu;               /* the host's interface takes this many bytes, 0: 1500 */
+    uint64_t mtu_at;            /* from when the reader has so much */
 };
 
 struct frame {
@@ -101,6 +103,7 @@ static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
     if (len < TCP_AT + NP_TCP || np_get16(frame + 12) != ETH_P_IP || frame[NP_ETH + 9] != IPPROTO_TCP)
         return;
     EXPECT(np_check_checksums(frame, len) == 0);
+    EXPECT(len <= NP_ETH + g_if.nif.mtu);
     const uint8_t *ip = frame + NP_ETH;
     uint32_t iplen = np_get16(ip + 2);
     const uint8_t *t = frame + TCP_AT;
@@ -209,6 +212,8 @@ static void run(const struct link *l)
     uint8_t f[128];
     fz_deliver(&g_if, f, (uint32_t)np_frame_arp(f, eth_broadcast, k_mac_peer, 1, k_mac_peer, IP_PEER, eth_broadcast, IP_HOST));
     fz_run_work();
+    if (l->mtu != 0 && l->mtu_at == 0)
+        EXPECT(netif_set_mtu(&g_if.nif, l->mtu) == 0);
 
     struct tcp_pcb *listener = with_sock(tcp_pcb_new(COSMO_AF_INET), &ls);
     struct tcp_pcb *client = with_sock(tcp_pcb_new(COSMO_AF_INET), &cs);
@@ -230,6 +235,8 @@ static void run(const struct link *l)
     uint64_t t0 = fz_now(), sent = 0, taken = 0, wrong = 0, largest = 0;
     bool closed = false;
     while (!closed) {
+        if (l->mtu != 0 && taken >= l->mtu_at && g_if.nif.mtu != l->mtu)
+            EXPECT(netif_set_mtu(&g_if.nif, l->mtu) == 0);
         while (sent < l->bytes) {
             size_t n = sizeof(buf) - sent % sizeof(buf);
             if (n > l->bytes - sent)
@@ -298,10 +305,10 @@ static void run(const struct link *l)
 static void test_far(void)
 {
     static const struct link far[] = {
-        { "100 Mbit/s, 40 ms", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, false, 20 * MB, 0, 9 * MB, 0 },
-        { "1 Gbit/s, 20 ms", MBIT(1000), 10 * MS, 4000, 0, 0, 0, 0, false, 60 * MB, 0, 60 * MB, 0 },
-        { "1 Gbit/s, 0.2 ms", LAN, 0, 0, 0, 0, false, 20 * MB, 0, 100 * MB, 0 },
-        { "10 Mbit/s, 2 ms, short queue", MBIT(10), 1 * MS, 32, 0, 0, 0, 0, false, 10 * MB, 0, 1100000, 0 },
+        { "100 Mbit/s, 40 ms", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, false, 20 * MB, 0, 9 * MB, 0, 0, 0 },
+        { "1 Gbit/s, 20 ms", MBIT(1000), 10 * MS, 4000, 0, 0, 0, 0, false, 60 * MB, 0, 60 * MB, 0, 0, 0 },
+        { "1 Gbit/s, 0.2 ms", LAN, 0, 0, 0, 0, false, 20 * MB, 0, 100 * MB, 0, 0, 0 },
+        { "10 Mbit/s, 2 ms, short queue", MBIT(10), 1 * MS, 32, 0, 0, 0, 0, false, 10 * MB, 0, 1100000, 0, 0, 0 },
     };
     for (unsigned i = 0; i < sizeof(far) / sizeof(far[0]); i++)
         run(&far[i]);
@@ -310,13 +317,13 @@ static void test_far(void)
 static void test_losses(void)
 {
     static const struct link lossy[] = {
-        { "one in 1000 lost, 40 ms", MBIT(100), 20 * MS, 1000, 1000, 0, 0, 0, false, 20 * MB, 0, 1 * MB, 2 },
-        { "one in 100 lost, 10 ms", MBIT(100), 5 * MS, 1000, 100, 0, 0, 0, false, 10 * MB, 0, 1 * MB, 20 },
-        { "20 in a row lost, 40 ms", MBIT(100), 20 * MS, 1000, 0, 5000, 20, 0, false, 20 * MB, 0, 4 * MB, 0 },
-        { "one in 100 is 3 ms late", MBIT(100), 5 * MS, 1000, 0, 0, 0, 100, false, 20 * MB, 0, 1500000, 0 },
+        { "one in 1000 lost, 40 ms", MBIT(100), 20 * MS, 1000, 1000, 0, 0, 0, false, 20 * MB, 0, 1 * MB, 2, 0, 0 },
+        { "one in 100 lost, 10 ms", MBIT(100), 5 * MS, 1000, 100, 0, 0, 0, false, 10 * MB, 0, 1 * MB, 20, 0, 0 },
+        { "20 in a row lost, 40 ms", MBIT(100), 20 * MS, 1000, 0, 5000, 20, 0, false, 20 * MB, 0, 4 * MB, 0, 0, 0 },
+        { "one in 100 is 3 ms late", MBIT(100), 5 * MS, 1000, 0, 0, 0, 100, false, 20 * MB, 0, 1500000, 0, 0, 0 },
         /* The last 30 of 3,425 segments and their FIN: 20 lost, the FIN out already when the holes show. */
-        { "20 of the last 30 lost", MBIT(100), 20 * MS, 1000, 0, 3396, 20, 0, false, 5 * MB, 0, 4 * MB, 0 },
-        { "one in 20 lost, 2 ms", MBIT(100), 1 * MS, 1000, 20, 0, 0, 0, false, 2 * MB, 0, 100000, 200 },
+        { "20 of the last 30 lost", MBIT(100), 20 * MS, 1000, 0, 3396, 20, 0, false, 5 * MB, 0, 4 * MB, 0, 0, 0 },
+        { "one in 20 lost, 2 ms", MBIT(100), 1 * MS, 1000, 20, 0, 0, 0, false, 2 * MB, 0, 100000, 200, 0, 0 },
     };
     for (unsigned i = 0; i < sizeof(lossy) / sizeof(lossy[0]); i++)
         run(&lossy[i]);
@@ -325,9 +332,9 @@ static void test_losses(void)
 static void test_plain(void)
 {
     static const struct link plain[] = {
-        { "a peer without the options", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, true, 10 * MB, 0, 1500000, 0 },
-        { "and one in 1000 lost", MBIT(100), 5 * MS, 1000, 1000, 0, 0, 0, true, 10 * MB, 0, 1 * MB, 5 },
-        { "and 20 in a row lost", MBIT(100), 5 * MS, 1000, 0, 3000, 20, 0, true, 10 * MB, 0, 1 * MB, 5 },
+        { "a peer without the options", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, true, 10 * MB, 0, 1500000, 0, 0, 0 },
+        { "and one in 1000 lost", MBIT(100), 5 * MS, 1000, 1000, 0, 0, 0, true, 10 * MB, 0, 1 * MB, 5, 0, 0 },
+        { "and 20 in a row lost", MBIT(100), 5 * MS, 1000, 0, 3000, 20, 0, true, 10 * MB, 0, 1 * MB, 5, 0, 0 },
     };
     for (unsigned i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
         run(&plain[i]);
@@ -336,8 +343,21 @@ static void test_plain(void)
 static void test_slow_reader(void)
 {
     static const struct link slow = { "a reader of 1 MB/s", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, false, 5 * MB, 1 * MB,
-                                      900000, 0 };
+                                      900000, 0, 0, 0 };
     run(&slow);
+}
+
+/* A link that takes less than Ethernet's 1500 bytes: from the start, and from the middle of a transfer, when what was
+ * cut for the longer frames is cut again. */
+static void test_mtu(void)
+{
+    static const struct link narrow[] = {
+        { "an MTU of 1400", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, false, 10 * MB, 0, 6 * MB, 0, 1400, 0 },
+        { "1400 after 3 MB", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, false, 10 * MB, 0, 2 * MB, 0, 1400, 3 * MB },
+        { "576 after 3 MB", MBIT(100), 20 * MS, 4000, 0, 0, 0, 0, false, 10 * MB, 0, 2 * MB, 0, 576, 3 * MB },
+    };
+    for (unsigned i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++)
+        run(&narrow[i]);
 }
 
 /* A set of sequence numbers against one flag a byte, around the wrap; and what a sender would do with it. */
@@ -459,6 +479,7 @@ static const struct host_test tests[] = {
     { "tcp-link-losses", test_losses },
     { "tcp-link-plain", test_plain },
     { "tcp-link-slow-reader", test_slow_reader },
+    { "tcp-link-mtu", test_mtu },
 };
 
 int main(void)

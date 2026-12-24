@@ -346,6 +346,19 @@ void netif_set_ipv4(struct netif *nif, uint32_t addr, uint32_t mask, uint32_t ga
     nif->ip4.gateway = gateway;
 }
 
+/* As netif.cee: the lease's MTU, or a test's. */
+__attribute__((weak)) void ipv4_pmtu_flush(void) { }
+int netif_set_mtu(struct netif *nif, uint32_t mtu)
+{
+    if (mtu < NETIF_MTU_MIN || mtu > nif->mtu_max)
+        return -EINVAL;
+    if (nif->mtu != mtu) {
+        nif->mtu = mtu;
+        ipv4_pmtu_flush();
+    }
+    return 0;
+}
+
 void fz_clock_advance(uint64_t ns)
 {
     g_now += ns;
@@ -554,7 +567,7 @@ void fz_net_init(void)
     harness_klog_min = KLOG_WARN;   /* the stack's info lines would drown the run */
     memset(&g_lo, 0, sizeof(g_lo));
     strcpy(g_lo.name, "lo");
-    g_lo.mtu = 65535;
+    g_lo.mtu = g_lo.mtu_max = 65535;
     g_lo.flags = NETIF_LOOPBACK | NETIF_NOARP | NETIF_UP;
     g_lo.ops = &lo_ops;
     g_lo.ip4.addr = INADDR_LOOPBACK_N;
@@ -578,7 +591,7 @@ void fz_netif_register(struct fz_netif *f, const char *name, const uint8_t mac[6
     struct netif *nif = &f->nif;
     strncpy(nif->name, name, sizeof(nif->name) - 1);
     memcpy(nif->mac, mac, 6);
-    nif->mtu = 1500;
+    nif->mtu = nif->mtu_max = 1500;
     nif->flags = flags | NETIF_UP;
     nif->ops = &fz_ops;
     nif->ip4.addr = addr;
