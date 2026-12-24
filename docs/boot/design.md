@@ -366,6 +366,10 @@ every machine:
 
 - **A seed.** `LocateProtocol(EFI_RNG_PROTOCOL)` and 64 bytes from
   `GetRNG` with the default algorithm into `fw_seed`, `fw_seed_len` 64.
+  The call is made at `TPL_NOTIFY`, where no timer's function runs: edk2's
+  network timers ask the same device, and its driver does not survive two
+  requests at once (docs/testing/flakes.md, "The kernel stopped in the
+  firmware's RNG call").
   None (`firmware: no EFI_RNG_PROTOCOL: no seed`) or a failed call leaves
   the length 0. QEMU's OVMF and AAVMF offer the protocol over the
   virtio-rng (and on the CPU's random instructions); Parallels Desktop
