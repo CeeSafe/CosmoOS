@@ -508,7 +508,11 @@ unsafe fn prepareOff() {
     }
 }
 
-/// Notify(node, value), from a method: a device says that something about it changed.
+const NOTES_SHOWN: u32 = 16; // a battery can say something every few seconds
+static mut NOTED: u32 = 0;
+
+/// Notify(node, value), from a method: a device says that something about it changed. The first few that no driver hears
+/// are in every kernel's log.
 /// Safety: under the lock, inside a run.
 @export("aml_hw_notify")
 unsafe fn notify(node: u32, value: u64) {
@@ -522,5 +526,6 @@ unsafe fn notify(node: u32, value: u64) {
     letters(mut line, aml_name(node));
     line.text(" says 0x");
     line.hex(value, 0);
-    KernelLog.send(LogLevel.Debug, line);
+    NOTED = NOTED.saturatingAdd(1);
+    KernelLog.send(if (NOTED <= NOTES_SHOWN) LogLevel.Info else LogLevel.Debug, line);
 }

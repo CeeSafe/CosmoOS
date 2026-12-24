@@ -51,7 +51,7 @@ their methods, and the power button works on ARM64.
 - Whole boots with four CPUs under QEMU: x86-64 257.6 s, ARM64 334.6 s.
 - `make host-test` passes, with `test_acpi_devices` in it.
 - `make test-platforms`: `acpi-button` on both architectures; `acpi-disk`, `acpi-event`, `acpi-prepare` and
-  `acpi-off` on x86-64.
+  `acpi-off` on x86-64, on a debug and on a release kernel.
 - The analyser has nothing new to say on either architecture.
 - Host-tested only: the time and alarm device, and events that come in by a PL061's pins. QEMU's ARM64 machine
   takes no table from outside.
