@@ -921,6 +921,8 @@ host-test: $(HOST_TESTS)
 	$(Q)$(PYTHON) $(ROOT)/tests/boot/test_stall_diag.py
 	@echo "== $(ROOT)/tests/boot/test_nettest_deadline.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/boot/test_nettest_deadline.py
+	@echo "== $(ROOT)/tests/boot/test_soak_verdict.py"
+	$(Q)$(PYTHON) $(ROOT)/tests/boot/test_soak_verdict.py
 	@echo "== $(ROOT)/tests/boot/test_usertest_sections.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/boot/test_usertest_sections.py
 	@echo "== $(ROOT)/tests/boot/test_selftest_budgets.py"

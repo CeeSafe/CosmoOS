@@ -4621,3 +4621,10 @@ See the [history index](README.md).
     `/etc/resolv.conf` when a renewed lease names other servers.
   - Backlog NET-12 closed, NET-13 narrowed.
   - Report: `docs/audit/2026-12-23-net-routes-report.md`.
+- **The long run** (2026-12-23, `soak-test`; roadmap 1.3 K3):
+  - `make test-soak`: an installed system does files, programs, packages,
+    downloads, logins and BusyBox's test suite for `SOAK_MINUTES`, with
+    lockdep on, and may keep no memory and no process.
+  - `test_soak_verdict` (host) checks the arithmetic of what counts as kept.
+  - The 72 hours of K3's acceptance are not run yet.
+  - Report: `docs/audit/2026-12-23-soak-test-report.md`.
