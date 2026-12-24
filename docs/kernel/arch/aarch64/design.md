@@ -558,6 +558,9 @@ read `CTR_EL0`'s cache line sizes and clean and invalidate by address
 (`DC CVAU`, `IC IVAU`) -- `__clear_cache`, which a program that writes
 code it then runs needs (tcc's `-run`, any JIT). Without them those
 instructions trapped to EL1 as undefined.
+`arch_timer_start_tick`, which every CPU runs, sets `CNTKCTL_EL1` to
+`EL0VCTEN` for the same reason: a user program reads `CNTVCT_EL0` and
+`CNTFRQ_EL0`, and no other timer register.
 
 ## SMP (`smp.c`, `trampoline.S`)
 

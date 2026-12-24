@@ -74,7 +74,6 @@ static void read_gtdt(void)
           gtdt == NULL ? "absent" : "unusable", g_phys_intid, g_virt_intid);
 }
 
-
 void arch_timer_calibrate(void)
 {
     g_hz = READ_SYSREG(cntfrq_el0);
@@ -112,6 +111,7 @@ void arch_timer_start_tick(unsigned hz)
     g_tick_period = g_hz / hz;
     if (g_tick_period == 0)
         g_tick_period = 1;
+    WRITE_SYSREG(cntkctl_el1, 2);   /* EL0VCTEN: programs read CNTVCT_EL0 and CNTFRQ_EL0 themselves, as on Linux */
     arm_phys();
     gic_enable_local(g_phys_intid);
 }

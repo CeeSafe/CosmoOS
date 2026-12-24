@@ -4772,3 +4772,9 @@ See the [history index](README.md).
     timers could stop it for good while it waited for the virtio-rng.
   - `tools/firmware-net-probe.py` shows both, with a slow virtio-rng.
   - Report: `docs/audit/2026-12-24-firmware-net-report.md`.
+- **The counter that a program reads itself** (2026-12-24, `user-counter`):
+  - `arch_timer_start_tick` sets `CNTKCTL_EL1.EL0VCTEN`, so ARM64 programs
+    may read `CNTVCT_EL0` and `CNTFRQ_EL0`, as on Linux. Valkey does.
+  - `lxtimer` has a part `counter`; `tools/user-counter-probe.py` shows the
+    old answer, a SIGILL.
+  - Report: `docs/audit/2026-12-24-user-counter-report.md`.
