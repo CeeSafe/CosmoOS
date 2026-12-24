@@ -6278,6 +6278,11 @@ by then is timing: the first sighting in the entropy jobs of the last ten CI run
 passing boot keeps no serial log, so an earlier death that still passed cannot be ruled out, but this one fails the
 boot). The wake fix under test changes no part of that path.
 
+**Fixed 2026-12-24** (`dead-threads`). Second sighting, the same day, in a local four-CPU x86-64 debug boot of
+`domain-signals`: the same two lines, status 140 after 82,012 system calls, `SHTEST: FAIL 1`. `process.c`'s
+`leaving_locked` now has a leaving thread block every signal. `tools/dead-threads-probe.py` makes the reaper wait
+20 ms, and lxtest then dies this way every time without the change ([report](../audit/2026-12-24-dead-threads-report.md)).
+
 
 ## `process-user` over its bound in a four-CPU AArch64 boot under another project's tests, 2026-11-18
 

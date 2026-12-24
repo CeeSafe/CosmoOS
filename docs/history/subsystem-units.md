@@ -4658,3 +4658,8 @@ See the [history index](README.md).
   - `test_soak_verdict` (host) checks the arithmetic of what counts as kept.
   - The 72 hours of K3's acceptance are not run yet.
   - Report: `docs/audit/2026-12-23-soak-test-report.md`.
+- **Signals and threads that have ended** (2026-12-24, `dead-threads`):
+  - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
+    so a signal that all the living threads block stays pending.
+  - `tools/dead-threads-probe.py`.
+  - Backlog LX-25. Report: `docs/audit/2026-12-24-dead-threads-report.md`.
