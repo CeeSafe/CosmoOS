@@ -4548,3 +4548,89 @@ See the [history index](README.md).
   - `tools/wfi-guest-probe.py`.
   - Backlog VIRT-10 closed; two entries of `flakes.md` explained.
   - Report: `docs/audit/2026-12-24-wfi-guests-report.md`.
+- **Short names that a listing lost** (2026-12-23, `short-names`):
+  - `getdents64` counts the entries in the records that the caller will have
+    (`file_readdir_as`); it read more short names than fitted, and dropped them.
+  - A listing of `/proc` that fills its reader's buffer goes on; it came out empty.
+  - `lxcalls`, part `list`; `tools/short-names-probe.py`.
+  - Backlog LX-43 and LX-44, filed and closed.
+  - Report: `docs/audit/2026-12-23-short-names-report.md`.
+- **Large programs, and limits by the memory there is** (2026-12-23,
+  `program-size`):
+  - Exec and spawn read a program's headers and notes, and no longer the
+    whole file (`kernel/process/execread.cee`): no more 16 MiB at most.
+  - The first process's limits follow the memory
+    (`kernel/process/limits.cee`): no bound on addresses, three quarters of
+    the memory, a process for every 256 KiB; 1,024 open files, which a
+    process may raise itself to 65,536 on a machine of 4 GiB.
+  - A handle table of up to 65,536 slots, and a search that starts at the
+    lowest that may be free.
+  - `lxbig` (rc.linux), which passes on Linux too.
+  - Backlog MEM-11 closed.
+  - Report: `docs/audit/2026-12-23-program-size-report.md`.
+- **What a server needs beside its programs** (2026-12-23,
+  `server-housekeeping`):
+  - The wall clock can be steered as Linux's is: `kernel/timer/wallclock.cee`
+    (moved out of `timer.c`), `adjtimex` and `clock_adjtime`. BusyBox's
+    `ntpd` runs as a daemon, with a service definition to copy.
+  - The system log is kept: `syslogd` (CeeSafe, was C) writes
+    `/var/log/messages`, turned over at a megabyte, and `klogd` sends it the
+    kernel's messages.
+  - Scheduled jobs (`crond`, `crontab`) and accounts (`adduser`, `addgroup`,
+    `deluser`, `delgroup`), all BusyBox's.
+  - `test_wallclock.c`, `test_syslogd.c`, `lxcalls: clock`, and stages j and
+    l of `make test-net-login`; a guide page, `accounts.md`.
+  - Backlog LX-17, USR-2 and USR-3 closed, USR-5 narrowed.
+  - Report: `docs/audit/2026-12-23-server-housekeeping-report.md`.
+- **Timers of a program's own, and watching files** (2026-12-23,
+  `linux-events`):
+  - `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun` and
+    `timer_delete` (`kernel/process/ptimer.cee`, `lxptimer.cee`), on the wall
+    clock, the monotonic one and CPU time, with a signal to the process or to
+    one thread; and the CPU-time clocks by a process's or a thread's id.
+  - `inotify` (`kernel-services/vfs/notify.cee`, `lxinotify.cee`): Linux's
+    events in Linux's order.
+  - `lxtimer` and `lxwatch` (rc.linux), which pass on Linux too. The ports
+    test's probe calls `splice` now, which is still missing.
+  - Backlog LX-28, LX-36 and LX-37 closed.
+  - Report: `docs/audit/2026-12-23-linux-events-report.md`.
+- **Power off on x86-64** (2026-12-23, `power-off`):
+  - `poweroff`, and `exit` from a boot without a login, turn a PC off through
+    ACPI's soft-off state. The machine used to halt and stay on.
+  - `drivers/acpi/acpi_sleep.cee` reads the control registers from the FADT
+    and `\_S5` from the DSDT, or an SSDT, without an AML interpreter: it is a
+    package of constants. `kernel/arch/x86_64/poweroff.cee` writes them.
+  - `make test-platforms` on x86-64: `acpi-exit`, `acpi-poweroff`.
+  - DRV-4 narrowed: what is left of it for power off is `\_PTS`.
+  - Report: `docs/audit/2026-12-23-power-off-report.md`.
+- **TCP over distance and loss** (2026-12-23, `tcp-windows`):
+  - Window scaling (RFC 7323), and rings that grow from 64 KiB to 4 MiB in
+    blocks under a bound for all of them (`tcp_ring.cee`).
+  - Selective acknowledgement (RFC 2018) and recovery by it (RFC 6675;
+    RFC 6582 with a peer that has none), `tcp_ranges.cee`; reassembly in the
+    receive ring instead of held packets.
+  - Ten segments to begin with, a window that grows only when it is the
+    limit, limited transmit, no timing of what was sent twice.
+  - `test_tcp_link` (host): transfers over simulated links;
+    `tools/tcp-linux-peer.py`: the same stack against Linux's.
+  - Backlog NET-8 narrowed to what is left.
+  - Report: `docs/audit/2026-12-23-tcp-windows-report.md`.
+- **Routes by hand and from a lease** (2026-12-23, `net-routes`):
+  - 32 routes added to the interfaces' own, the longest prefix first;
+    `route add/del` (`SIOCADDRT`, `SIOCDELRT`), listed by `route -n` and
+    `ip r`.
+  - Neighbours set by hand that neither age nor yield: `arp -s/-d`
+    (`SIOCSARP`, `SIOCDARP`, `SIOCGARP`).
+  - The DHCP client asks for classless static routes (option 121, RFC 3442)
+    and keeps those of the lease it holds.
+  - `netcfg` rewritten in CeeSafe; as a service it rewrites
+    `/etc/resolv.conf` when a renewed lease names other servers.
+  - Backlog NET-12 closed, NET-13 narrowed.
+  - Report: `docs/audit/2026-12-23-net-routes-report.md`.
+- **The long run** (2026-12-23, `soak-test`; roadmap 1.3 K3):
+  - `make test-soak`: an installed system does files, programs, packages,
+    downloads, logins and BusyBox's test suite for `SOAK_MINUTES`, with
+    lockdep on, and may keep no memory and no process.
+  - `test_soak_verdict` (host) checks the arithmetic of what counts as kept.
+  - The 72 hours of K3's acceptance are not run yet.
+  - Report: `docs/audit/2026-12-23-soak-test-report.md`.

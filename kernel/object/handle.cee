@@ -31,7 +31,7 @@ extern "C" {
 /// Slots inline in every table (HANDLE_TABLE_SIZE in handle.h, which checks it).
 const HANDLE_TABLE_SIZE: i32 = 64;
 /// Slots a table may grow to: every handle is below it (HANDLE_TABLE_MAX in handle.h), and it is the default limit.
-const HANDLE_TABLE_MAX: i32 = 1024;
+const HANDLE_TABLE_MAX: i32 = 65536;
 /// sizeof(struct handle_entry): a pointer and two u32s.
 const ENTRY_BYTES: usize = 16;
 /// HANDLE_RIGHT_TRANSFER and COSMO_RIGHTS_SAME (handle.h, uapi/cosmo/syscall.h; handle_floor.c checks them).
@@ -60,7 +60,8 @@ struct handle_table {
     more: *mut handle_entry;     // null, or `capacity` slots on the heap, which then hold every handle
     capacity: u32;               // the slots there are: HANDLE_TABLE_SIZE inline, or more's length
     count: u32;
-    limit: u32; // COSMO_RLIMIT_NOFILE: an install refuses at or above it
+    limit: u32;  // COSMO_RLIMIT_NOFILE: an install refuses at or above it
+    lowest: u32; // no slot below it is free: where the search for one starts
     // Set before the table is torn down. A lookup or install after this would hand out a reference to an object the
     // exit is releasing, or add one for nobody to close.
     exiting: bool;
@@ -146,6 +147,7 @@ unsafe fn grow(t: *mut handle_table, h: i32) -> bool {
 
 /// The table's capacity, read under its lock.
 /// Safety: `t` is an initialised table.
+@export("handle_table_slots")
 unsafe fn capacityOf(t: *mut handle_table) -> i32 {
     let s = lock(t);
     let n = Ptr.toBorrow(t as *handle_table).capacity;
@@ -166,6 +168,7 @@ fn tableInit(t: *mut handle_table) {
         table.capacity = truncate<u32>(HANDLE_TABLE_SIZE);
         table.count = 0;
         table.limit = truncate<u32>(HANDLE_TABLE_MAX);
+        table.lowest = 0;
         table.exiting = false;
     }
 }
@@ -195,6 +198,7 @@ fn tableDestroy(t: *mut handle_table) {
         let more = done.more;
         done.more = 0 as *mut handle_entry;
         done.capacity = truncate<u32>(HANDLE_TABLE_SIZE);
+        done.lowest = 0;
         unlock(t, s2);
         if (!more.isNull()) {
             kfree(more as *mut void);
@@ -240,9 +244,10 @@ fn installFlags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32
             return -EMFILE;
         }
         let n = truncate<i32>(table.capacity);
-        var h: i32 = 0;
+        var h = truncate<i32>(table.lowest);
         while (h < n) {
             if (at(t, h).read().obj.isNull()) {
+                table.lowest = truncate<u32>(h) + 1;
                 let r = installSlot(t, h, obj, rights, flags);
                 unlock(t, s);
                 return r;
@@ -255,6 +260,7 @@ fn installFlags(t: *mut handle_table, obj: *mut kobject, rights: u32, flags: u32
             kobject_put(obj);
             return if (n >= HANDLE_TABLE_MAX) -EMFILE else -ENOMEM;
         }
+        table.lowest = truncate<u32>(n) + 1;
         let r = installSlot(t, n, obj, rights, flags);
         unlock(t, s);
         return r;
@@ -384,6 +390,9 @@ fn close(t: *mut handle_table, h: i32) -> i32 {
         at(t, h).write(handle_entry { obj: 0 as *mut kobject, rights: 0, flags: 0 });
         let table = Ptr.toBorrowMut(t);
         table.count -= 1;
+        if (truncate<u32>(h) < table.lowest) {
+            table.lowest = truncate<u32>(h);
+        }
         let left = handlesOf(obj).fetchSubWith(1, Ordering.AcquireRelease) - 1;
         unlock(t, s);
 

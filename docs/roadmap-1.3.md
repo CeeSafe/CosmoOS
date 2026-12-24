@@ -252,6 +252,9 @@ self-tests cover what they covered before; this adds time.
   architecture runs BusyBox's test suite, the network harness and a
   package install and removal in a loop for 72 hours with lockdep on, and
   ends with no panic, no lockdep report and its object census unchanged.
+  *(2026-12-23: the test exists and has run for an hour
+  ([report](audit/2026-12-23-soak-test-report.md)); the 72 hours on each
+  architecture are still to be run.)*
 
 Sizes: K1 0.3x, K2 boxed at 2.0x, K3 0.4x.
 

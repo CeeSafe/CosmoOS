@@ -1,0 +1,6 @@
+# Scheduled jobs: the tables under /var/spool/cron/crontabs, which
+# `crontab -e` edits. What a job prints goes to /var/log/svc/crond. Not
+# started until it is a service here:
+# cp /usr/share/svc/crond /etc/svc/ && svc start crond
+exec /bin/crond -f -d 8
+restart always

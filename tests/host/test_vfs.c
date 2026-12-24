@@ -31,6 +31,7 @@
 #include <kernel/string.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
+#include <kernel/notify_types.h>
 #include <kernel/vfs.h>
 #include <kernel/wait.h>
 
@@ -45,8 +46,9 @@ int printf(const char *fmt, ...);
 /* The digest of the C (vfs.c, 2026-11-08) was 0x4170262f9ea8d3cf, which the CeeSafe port gave. This one is the
  * port's with the two bugs this test found fixed: an old root's unmount, and orphans that wait for their users
  * (0x45371c2423e2e476). The digest also moves with struct vnode's size: struct pagecache's grown table (VM5, #569)
- * made it this, with the VFS unchanged. */
-#define VFS_DIGEST 0x420c9cece2df3c86ull
+ * made it 0x420c9cece2df3c86 with the VFS unchanged, and the fields file watching keeps (2026-12-23) this: the code
+ * before it gives the same with the larger vnode. */
+#define VFS_DIGEST 0xf3d4c694c3d27e6eull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -337,6 +339,36 @@ struct vnode *vfs_current_root(void)
     if (g_root_mount == NULL)
         return NULL;
     return vfs_root();
+}
+
+/* ---- notify.cee: what it is told is looked at, but is not in the digest, which is older ---- */
+
+enum { CLOSED = 0x18, MOVED = 0xC0 };   /* notify.cee's NOTIFY_CLOSE_*, NOTIFY_MOVED_* */
+
+bool notify_active(void) { return true; }
+void notify_file(struct vnode *vn, uint32_t mask)
+{
+    EXPECT(vn != NULL && mask != 0);
+    if (mask & CLOSED)   /* while the file closed still counts */
+        EXPECT(__atomic_load_n(&vn->opens, __ATOMIC_RELAXED) > 0);
+}
+void notify_self(struct vnode *vn, uint32_t mask) { EXPECT(vn != NULL && mask != 0); }
+void notify_entry(struct vnode *dir, struct vnode *vn, uint32_t mask, uint32_t cookie, const char *name, size_t len)
+{
+    (void)vn;
+    EXPECT(dir != NULL && dir->type == VNODE_DIR && name != NULL && len > 0);
+    EXPECT(((mask & MOVED) != 0) == (cookie != 0));
+}
+uint32_t notify_cookie(void)
+{
+    static uint32_t cookie;
+    return ++cookie;
+}
+void notify_gone(struct vnode *vn) { EXPECT(vn != NULL); }
+void notify_unmount(struct mount *mnt) { EXPECT(mnt != NULL); }
+void notify_name(struct vnode *dir, struct vnode *vn, const char *name, size_t len)
+{
+    EXPECT(dir != NULL && vn != NULL && name != NULL && len > 0);
 }
 
 void pmm_get_stats(struct pmm_stats *out)

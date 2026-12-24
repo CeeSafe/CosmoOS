@@ -34,8 +34,8 @@ and the PIT method works on every machine this project targets.
 
 ### The wall clock (milestone 10)
 
-`clock_realtime_ns() = clock_now_ns() + g_realtime_offset_ns`, the offset
-set once in `timer_init` from the architecture's RTC (`arch_rtc_read_epoch`:
+`clock_realtime_ns()` is `clock_now_ns()` plus an offset, set once in
+`timer_init` from the architecture's RTC (`arch_rtc_read_epoch`:
 x86-64 reads CMOS registers 0x00/0x02/0x04/0x07/0x08/0x09 and the
 century register the FADT names (its `CENTURY` byte; QEMU's 0x32; none
 when it is 0, and then the century is guessed) twice until stable and
@@ -49,17 +49,18 @@ RTC)`. It is late by the time between that read and the clock's start,
 well under a second. That is the wall clock on Parallels Desktop, which
 has no RTC this kernel finds. With neither, the offset stays 0 and the
 boot warns. The clock is the RTC's (or the firmware's) second plus the
-monotonic clock's progress since, until something sets it.
+monotonic clock's progress since, until something sets or steers it.
 
-Shell completeness S5 sets it: `clock_set_realtime_ns(ns)` stores
-`ns - clock_now_ns()` as the offset under a sequence count (odd while it
-changes; the writers serialised by the `realtime` spinlock with
-interrupts off), and `clock_realtime_ns` samples the offset and the
-counter again if the count moved between its two loads, so a reader sees
-the old wall clock or the new one, never the old offset added to a
-counter read after the change (found in review). The offset is
-unsigned: a wall time earlier than the monotonic reading wraps it, and
-the sum wraps back. Its callers -- the Linux `settimeofday` and
+The wall clock is `wallclock.cee`: a line through the point it was last
+set or steered at, `wall(m) = REAL_AT + (m - MONO_AT) * (1 + RATE / 2^32)`
+for the monotonic `m`. Shell completeness S5 sets it:
+`clock_set_realtime_ns(ns)` starts a line at (now, `ns`) under a sequence
+count (odd while it changes; the writers serialised by the `wallclock`
+spinlock with interrupts off), and `clock_realtime_ns` samples the line and
+the counter again if the count moved between its two loads, so a reader sees
+the old wall clock or the new one, never the old line at a counter read
+after the change (found in review). The arithmetic wraps: a wall time
+earlier than the monotonic reading comes out right. Its callers -- the Linux `settimeofday` and
 `clock_settime`, through which BusyBox's `date -s` and `ntpd` reach it
 -- check `PRIV_SYS_ADMIN`. The monotonic clock and every deadline on it
 stay where they were: an absolute `CLOCK_REALTIME` wait was converted to
@@ -79,6 +80,35 @@ found), whatever date it holds, so an RTC reading an invalid date can be
 set; its `RTC_RD_TIME` is then `-EINVAL`. Consumers: the native
 `clock_ns(COSMO_CLOCK_REALTIME)`, the Linux `CLOCK_REALTIME` family,
 `gettimeofday`, `time`, `FUTEX_CLOCK_REALTIME` and `TIMER_ABSTIME`.
+
+#### Steering the wall clock
+
+`clock_adjust` (`struct wallclock_adjust`, the generated
+`kernel/wallclock_types.h`) is Linux's adjtimex over that line, and only
+its `RATE` and the point it goes through change:
+
+- **frequency** (up to 500 parts per million) and **tick** (up to a tenth):
+  a constant rate, kept until changed, and kept when the clock is set;
+- **offset**, with `STA_PLL`: each second works off `1 / 2^(2 + constant)`
+  of what is left, and the frequency moves by the phase-locked loop's rule,
+  or by the frequency-locked one's when offsets come more than 2,048 s apart
+  (256 s with `STA_FLL`);
+- **adjtime's offset** (`ADJ_OFFSET_SINGLESHOT`): 500 us a second;
+- **a step** (`ADJ_SETOFFSET`).
+
+While an offset is left a timer moves the point once a second and gives the
+line the next second's rate. It may fire late, so what is taken off an
+offset is the rate times the time that passed, and what a late second worked
+off too much comes back in the next. With none left there is no timer. The
+rate stays above 0.77, so steering never moves the clock backward.
+
+The clock counts as not synchronized (`STA_UNSYNC`, the answer
+`TIME_ERROR`) from boot, after it is set, and once its largest error, which
+grows by 500 us a second from what the daemon last said, reaches 16 s.
+
+Not here: leap seconds, a pulse-per-second source, `CLOCK_TAI`, and writing
+the RTC back while synchronized (Linux's eleven-minute mode; `hwclock -w`
+does it).
 
 ## 2. Tick
 

@@ -645,6 +645,35 @@ Not there: the Linux personality's `flock` and `fcntl` locks (classic
 USR-10), mandatory locking, and locks on directories, devices and pipes
 (`-EINVAL`).
 
+## Watching files
+
+`kernel-services/vfs/notify.cee`: what the Linux personality's `inotify`
+reaches (LX-37). A watcher is an object (`notify_open`) with watches
+(`notify_add`) and a queue of events, 16,384 at most and then one that says
+others were lost.
+
+- **A watch names its file by mount and inode number** and holds no
+  reference: a watched file leaves the vnode cache as any other, and a
+  watched filesystem unmounts, which ends its watches (`notify_unmount`).
+  A file's watches end when it has no name and no open left
+  (`notify_gone`; `struct vnode.opens` counts the open files), so a reader
+  of a deleted file is still told what is written to it.
+- **The hooks** are where the VFS has done the thing: the open, the read,
+  the write, the last close; truncation and attributes; an entry made,
+  moved, removed. While nothing is watched each is one atomic load.
+- **Names.** A directory's watchers are told what happens to the files in
+  it, by name, and a file here knows no name of its own. So the vnode keeps
+  the one it was opened by last or renamed to (`notify_name`), with the
+  directory's inode number; while anything is watched a walk records the
+  names it passes as well. A file with two names is told by one of them.
+- **One spinlock** guards the watches, the events and the recorded names;
+  only the heap's nests inside it, so a hook may run under a vnode's lock.
+  All watchers wait on one queue, woken after the lock is given up: no
+  waker needs a reference to a watcher that may be going away.
+
+Not told: what a program writes through a mapping (as on Linux), and what
+the kernel does without an open file, such as reading a program to run it.
+
 ## Ownership and lifetime
 
 Mounts hold their root and mountpoint; a mount is freed at `umount`

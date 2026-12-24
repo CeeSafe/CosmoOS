@@ -65,7 +65,8 @@ port 22 forwarded to a host port:
      (reboot(2)), `date -s` and `hwclock -w` are each refused, and
      `date -s` too for uid 1000; `ntpd -q` against this harness's NTP
      server, which answers a day ahead, sets the clock to within 1 s of
-     it; then `date -s` two days ahead, `hwclock -w` and `reboot`, and
+     it; `ntpd` as a daemon, and as the image's service, slews a clock
+     0.4 s off; then `date -s` two days ahead, `hwclock -w` and `reboot`, and
      the machine restarts in the same QEMU, and after it the wall clock
      is the RTC's (to 2 s, the read keeps whole seconds).
   k. Mounting (shell completeness S6), on the net boot, which has a second,
@@ -78,6 +79,13 @@ port 22 forwarded to a host port:
      has mounted it again, and the file is there.
 
 Exit 0 PASS, 1 FAIL.
+  l. Accounts, scheduled jobs and the kept log, on the net boot: `adduser`
+     and `addgroup` make alice (1000), who works at the console (`su`) and
+     over ssh with a key and is refused root's files; a job in alice's
+     crontab runs as alice under the crond service; what alice logs, and the
+     kernel's messages, are in /var/log/messages, which others cannot read.
+     On the reboot (e) the log is still there, crond has started by itself,
+     and `deluser` leaves nothing of alice.
 """
 
 import argparse
@@ -615,6 +623,51 @@ def stage_inspect(b, results):
                    "unchanged); as root eth1 10.0.3.15/24 (ip a, ip r, ifconfig); the broadcast and MTU and MAC it "
                    "has accepted, others refused (EINVAL, EOPNOTSUPP)")
 
+    # Routes and neighbours by hand (NET-12): BusyBox route and arp. The route
+    # that proves it is used is one that breaks: the gateway's own address
+    # by way of a host that is not there, then taken away again. (Of a frame
+    # to a hand-set neighbour's address QEMU's user network takes the packet
+    # out all the same, so the neighbour is only listed and taken away.)
+    out = b.status("priv -d net -- route add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2", "rt-noprv")
+    need(out, r"SIOCADDRT: Operation not permitted", "route add without PRIV_NET")
+    out = b.status("route add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2 && "
+                   "route add -host 192.168.7.9 dev eth1", "rt-add")
+    need(out, r"^rt-add=0$", "route add -net and -host")
+    out = b.run("route -n; ip r")
+    need(out, r"^192\.168\.7\.0\s+10\.0\.2\.2\s+255\.255\.255\.0\s+UG\s+0\s+0\s+0\s+eth0$", "route -n: the added net")
+    need(out, r"^192\.168\.7\.9\s+0\.0\.0\.0\s+255\.255\.255\.255\s+UH\s+0\s+0\s+0\s+eth1$", "route -n: the host")
+    need(out, r"^192\.168\.7\.0/24 via 10\.0\.2\.2 dev eth0 proto static src 10\.0\.2\.15$", "ip r: the added net")
+    need(out, r"^192\.168\.7\.9/32 dev eth1 proto static scope link src 10\.0\.3\.15$", "ip r: the added host")
+    for args, why in (("add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2", "File exists"),
+                      ("add -net 192.168.8.0 netmask 255.255.255.0 gw 172.31.0.1", "Network unreachable"),
+                      ("del -net 192.168.9.0 netmask 255.255.255.0", "No such process")):
+        out = b.status(f"route {args}", "rt")
+        need(out, rf"SIOC(ADD|DEL)RT: {why}", f"route {args}")
+    out = b.status("arp -s 10.0.2.77 02:00:00:00:00:77", "arp-set")
+    need(out, r"^arp-set=0$", "arp -s")
+    out = b.run("arp -an")
+    need(out, r"^\? \(10\.0\.2\.77\) at 02:00:00:00:00:77 \[ether\]\s+PERM on eth0$", "arp -an: the neighbour set by hand")
+    out = b.status("arp -d 10.0.2.77 && route add -host 10.0.2.2 gw 10.0.2.77", "rt-dead")
+    need(out, r"^rt-dead=0$", "arp -d, and the gateway through a host that is not there")
+    out = b.status("ping -c 1 -W 2 10.0.2.2", "ping-dead")
+    need(out, r"^ping-dead=1$", "a ping that follows the added host route")
+    out = b.status("route del -host 10.0.2.2 && ping -c 1 -W 5 10.0.2.2", "ping")
+    need(out, r"^ping=0$", "the gateway again, once the route is gone")
+    out = b.status("route del -net 192.168.7.0 netmask 255.255.255.0 && "
+                   "route del -host 192.168.7.9", "rt-del")
+    need(out, r"^rt-del=0$", "route del")
+    out = b.run("route -n; arp -an")
+    # (The host that never answered may still be there, as <incomplete>: the ping looked for it.)
+    if "192.168.7." in out or "PERM" in out:
+        raise Fail(f"a route or neighbour is still listed after its deletion: {out!r}")
+    out = b.status("route del default && route add default gw 10.0.2.2 && ping -c 1 -W 5 10.0.2.2", "rt-def")
+    need(out, r"^rt-def=0$", "route del default, then route add default gw 10.0.2.2")
+    out = b.run("route -n")
+    need(out, r"^0\.0\.0\.0\s+10\.0\.2\.2\s+0\.0\.0\.0\s+UG\s+0\s+0\s+0\s+eth0$", "route -n: the default again")
+    results.append("g. routes: add -net by a gateway and -host by a link (EPERM without PRIV_NET; EEXIST, ENETUNREACH "
+                   "and ESRCH), route -n and ip r list them; a host route through a host that is not there stops the "
+                   "gateway's ping, route del brings it back; default taken away and added again")
+
 
 def stage_processes(b, results):
     """h: BusyBox ps over /proc/<pid>/stat (shell completeness S3)."""
@@ -706,6 +759,30 @@ def guest_epoch(b, what):
     return int(need(out, r"^(\d{9,})$", what).group(1)), h0, h1
 
 
+def keep_in_step(b):
+    """j: ntpd as a daemon, from a server 0.4 s ahead of the clock the step
+    left: it slews, so the kernel holds an offset it is working off; then
+    the image's ntpd service, with that server in /etc/ntp.conf."""
+    port, stop = start_ntp(86400.4)
+    try:
+        out = b.run(f"timeout 12 ntpd -n -dd -p 10.0.2.2:{port} > /tmp/ntpd.log 2>&1; adjtimex; cat /tmp/ntpd.log")
+        need(out, r"update from:10\.0\.2\.2\S* offset:\+0\.\d+ .*clock drift:", "ntpd's updates of the clock")
+        left = int(need(out, r"offset:\s+(\d+) us$", "what adjtimex says is left to work off").group(1))
+        need(out, r"status:\s+\d+ \(PLL", "the phase-locked loop on")
+        if not 1000 <= left <= 500000:
+            raise Fail(f"ntpd: {left} us left of about 400000")
+        out = b.status(f"echo server 10.0.2.2:{port} > /etc/ntp.conf && cp /usr/share/svc/ntpd /etc/svc/ && "
+                       "svc start ntpd && sleep 4 && svc status ntpd", "nsvc")
+        need(out, r"^ntpd\s+running \(supervisor \d+\)$", "the ntpd service")
+        need(out, r"^nsvc=0$", "the ntpd service started")
+        out = b.run("grep -c -i -E 'error|not permitted|not implemented' /var/log/svc/ntpd")
+        need(out, r"^0$", "no error in the ntpd service's log")
+        b.run("svc stop ntpd; rm /etc/svc/ntpd")
+    finally:
+        stop.set()
+    return left
+
+
 def stage_power_clock(args, results, b):
     """j: refusals, ntpd -q a day ahead, date -s + hwclock -w across a
     reboot inside this QEMU."""
@@ -738,6 +815,7 @@ def stage_power_clock(args, results, b):
     if not (h0 + 86400 - 1 <= g <= h1 + 86400 + 1):
         raise Fail(f"ntpd -q: the guest reads {g}, the server's clock was {h0 + 86400:.1f}..{h1 + 86400:.1f}")
     ntp_off = g - (h0 + h1) / 2
+    slewed = keep_in_step(b)
 
     target = int(time.time()) + 2 * 86400
     out = b.status(f"date -s @{target} >/dev/null && hwclock -w", "hw")
@@ -777,7 +855,8 @@ def stage_power_clock(args, results, b):
     if not (lo <= g <= hi):
         raise Fail(f"after reboot the guest reads {g}, the RTC should read {lo:.0f}..{hi:.0f}")
     results.append(f"j. reboot, reboot -f, date -s and hwclock -w refused without sys_admin (date -s for uid "
-                   f"1000 too); ntpd -q a day ahead: {ntp_off - 86400:+.1f}s from the server; date -s + "
+                   f"1000 too); ntpd -q a day ahead: {ntp_off - 86400:+.1f}s from the server; ntpd as a daemon and as "
+                   f"a service slews a clock 0.4 s off ({slewed} us left after 12 s); date -s + "
                    f"hwclock -w + reboot ({how}): the restarted system reads the RTC's time")
 
 
@@ -857,6 +936,71 @@ def mounted_again(b, inst, results):
     results.append(f"k. after the reboot /etc/rc's mount -a mounted {inst['blank']} at /data again, the file there")
 
 
+def stage_accounts(work, port, b):
+    """l: a second account, made with adduser and used at the console and
+    over ssh; a scheduled job of its own, started now and looked for at the
+    end of this boot; the system log, which any account writes to."""
+    out = b.status("adduser -D -g 'Alice A' alice && addgroup staff && adduser alice staff", "au")
+    need(out, r"^au=0$", "adduser, addgroup")
+    out = b.run("id alice; grep '^alice:' /etc/passwd; stat -c '%U:%G %a' /home/alice; grep -c '^alice:!:' /etc/shadow")
+    need(out, r"^uid=1000\(alice\) gid=1000\(alice\) groups=1000\(alice\),1001\(staff\)$", "alice's ids")
+    need(out, r"^alice:x:1000:1000:Alice A:/home/alice:/bin/sh$", "alice in /etc/passwd")
+    need(out, r"^alice:alice 2?755$", "alice's home is alice's")
+    need(out, r"^1$", "alice in /etc/shadow, with no password that would log in")
+    out = b.run("su alice -c 'id -u; cd; pwd; touch mine && echo wrote; cat /etc/shadow; logger -t alice from my account'")
+    need(out, r"^1000$", "su alice")
+    need(out, r"^/home/alice$", "alice's home")
+    need(out, r"^wrote$", "alice writing at home")
+    need(out, r"shadow.*Permission denied", "alice refused root's file")
+    out = b.run("grep -c 'user.notice alice: from my account' /var/log/messages; ls -l /var/log/messages")
+    need(out, r"^1$", "alice's message in /var/log/messages")
+    need(out, r"^-rw-r----- ", "/var/log/messages closed to others")
+    out = b.run("grep -c ' kern\\.' /var/log/messages")
+    need(out, r"^[1-9]\d*$", "the kernel's messages in /var/log/messages")
+    with open(os.path.join(work, "id_ed25519.pub")) as f:
+        pub = f.read().strip()
+    out = b.status(f"mkdir -m 700 /home/alice/.ssh && echo '{pub}' > /home/alice/.ssh/authorized_keys && "
+                   "chmod 600 /home/alice/.ssh/authorized_keys && chown -R alice:alice /home/alice/.ssh", "ak")
+    need(out, r"^ak=0$", "alice's key")
+    p = subprocess.run(ssh_base(work, port, True)[:-1] + ["alice@127.0.0.1", "id -u; pwd; cat /etc/shadow"],
+                       capture_output=True, text=True, timeout=60)
+    said = p.stdout + p.stderr
+    need(said, r"^1000$", "ssh as alice")
+    need(said, r"^/home/alice$", "alice's home over ssh")
+    need(said, r"Permission denied", "alice refused root's file over ssh")
+    out = b.status("echo '* * * * * (id -u; date) >> /home/alice/ran' | crontab -u alice - && "
+                   "cp /usr/share/svc/crond /etc/svc/ && svc start crond && crontab -u alice -l", "cr")
+    need(out, r"^cr=0$", "crontab and the crond service")
+    need(out, r"^\* \* \* \* \* \(id -u; date\)", "crontab -l")
+
+
+def job_ran(b, results):
+    """l: the scheduled job, at most a minute and a little after its table was written."""
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        out = b.run("cat /home/alice/ran 2>/dev/null; cat /var/log/svc/crond")
+        if re.search(r"^1000$", out, re.M):
+            break
+        time.sleep(3)
+    else:
+        raise Fail(f"crond ran no job in 90 s: {out[-400:]}")
+    results.append("l. adduser and addgroup: alice (1000) at the console and over ssh, refused root's files; a "
+                   "job of alice's ran as uid 1000 within its minute; /var/log/messages has alice's message and the kernel's")
+
+
+def after_accounts(b):
+    """l: on the next boot the log, the service and the account are there,
+    and deluser takes the account away."""
+    out = b.run("echo kept $(grep -c 'alice: from my account' /var/log/messages) "
+                "of $(grep -c 'syslogd: started' /var/log/messages); svc status crond")
+    need(out, r"^kept 1 of [2-9]$", "the log kept from the boot before, and this boot's")
+    need(out, r"^crond\s+running \(supervisor \d+\)$", "crond started at boot")
+    out = b.status("svc stop crond; crontab -u alice -r; deluser --remove-home alice", "du")
+    need(out, r"^du=0$", "deluser")
+    out = b.run("echo left $(cat /etc/passwd /etc/shadow /etc/group | grep -c alice) $(ls /home | wc -l)")
+    need(out, r"^left 0 0$", "nothing left of alice")
+
+
 def stage_reboot_ssh(args, results, inst, port):
     """e: the second boot; the client's known_hosts must still match."""
     b = Boot("reboot", inst["target"], args.workdir,
@@ -873,6 +1017,7 @@ def stage_reboot_ssh(args, results, inst, port):
         out = b.run("hostname")
         need(out, rf"^{HOSTNAME}$", "the host name after a boot whose DHCP server names none (/etc/hostname)")
         own_lines(b.run(OWN_CHECK), "after the reboot")
+        after_accounts(b)
         stage_power_clock(args, results, b)
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
@@ -908,6 +1053,8 @@ def stage_net(args, results, inst):
             raise Fail("the boot configured an interface from fw_cfg; this test needs DHCP")
 
         # a. The lease, and resolv.conf from it.
+        out = b.run("svc status netcfg; rm /etc/resolv.conf; svc restart netcfg; sleep 2; svc status netcfg")
+        need(out, r"^netcfg\s+running ", "the netcfg service")
         out = b.run("netcfg show; cat /etc/resolv.conf; echo a-done")
         need(out, r"^a-done$", "netcfg show")
         m = need(out, r"^eth0: bound 10\.0\.2\.15/24 gateway 10\.0\.2\.2 server 10\.0\.2\.2 lease (\d+) s .* "
@@ -955,8 +1102,10 @@ def stage_net(args, results, inst):
         stage_inspect(b, results)
         stage_processes(b, results)
         stage_ownership(b, results)
+        stage_accounts(work, ssh_port, b)
         inst["nonce"] = os.urandom(8).hex()
         inst["blank"] = stage_mounting(b, results, inst)
+        job_ran(b, results)
 
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:

@@ -42,6 +42,21 @@ sleeping deadline, then uses `udelay` windows to check masking. The source
 is the PIT on x86-64 and a rearming timer callback raising a GIC SPI on
 AArch64; neither source's nominal rate is a delivery-time guarantee.
 
+### The steered wall clock
+
+`tests/host/test_wallclock.c` (`make host-test`): setting and stepping; a
+frequency and a tick correction over a day and over twenty years; adjtime's
+rate, with the timer up to 0.7 s late; an offset worked off by the loop; the
+refusals, and every field at the ends of its range. "Kept in step" is a
+machine whose counter runs up to 200 parts per million wrong, and a client
+that gives the loop an offset good to 0.1 ms every 16, 32 or 64 s for half a
+day or a day: the last quarter must stay within 1 ms (it stays within
+70 us) and the frequency within 5 parts per million of the machine's error.
+
+In the kernel, `tests/linux/lxcalls.c`'s `clock` part checks the calls, and
+passes on Linux; `make test-net-login`'s stage j runs BusyBox's `ntpd` as a
+daemon against the harness's server.
+
 ## Bug the build caught
 
 The first `clock_now_ns` divided a 128-bit product by the frequency;

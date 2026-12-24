@@ -93,4 +93,4 @@ cosmo$ poweroff
 ...init: power off requested
 ```
 
-Next: [Known limitations](limitations.md).
+Next: [Accounts, scheduled jobs, logs and the clock](accounts.md).

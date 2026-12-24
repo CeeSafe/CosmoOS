@@ -58,6 +58,7 @@ extern "C" {
         covers: list_node;
         hash_link: list_node;
         flags: u32;
+        name: *mut CChar;
     }
     struct cosmo_stat {
         ino: u64;
@@ -250,6 +251,7 @@ unsafe fn release(obj: *mut kobject) {
     if (!ops.isNull() && !Ptr.toBorrow(ops).evict.isNull()) {
         Ptr.toBorrow(ops).evict(vn);
     }
+    kfree(Ptr.toBorrow(vn as *vnode).name as *mut void);
     // A freed vnode that still looks like a directory hides a use-after-free; one full of 0x5a does not (a debug
     // build's, in the floor: docs/audit/next-subsystem-cwd-hold.md, "Measured").
     poison(vn);

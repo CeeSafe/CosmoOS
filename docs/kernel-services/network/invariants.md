@@ -93,15 +93,17 @@ would recurse into the receive queue lock and hang the loopback tests;
 we have acknowledged is in the receive ring.** `snd_una` advances only
 when an ACK covers the bytes, and `netbuf_drop` frees exactly that
 many; out-of-order segments are acknowledged with `rcv_nxt` (nothing
-new) and held in the reassembly queue, never stored in the ring until
-the bytes before them have arrived; `rcv_nxt` advances only over bytes
+new) and stay beyond what the ring says it holds, where no reader sees
+them, until the bytes before them have arrived; `rcv_nxt` advances only over bytes
 in the ring; a segment is stored before the ACK for it is built.
-Retransmission always restarts from `snd_una`.
+A timeout restarts from `snd_una`; a recovery sends again only what the
+peer does not hold.
 Check: `net-lo-tcp` (1 MiB v4 and 256 KiB v6 verified byte for byte),
 `net-lo-tcp-loss` (every seventh data segment dropped; the transfer
 still completes and `retransmits` grew), the harness's 256 KiB echo
 through QEMU's user-mode stack, `net-tcp-reorder` (every fifth data
-segment overtaken by the next; byte-exact, `ooo_queued` grew). Gap: no
+segment overtaken by the next; byte-exact, `ooo_queued` grew),
+`test_tcp_link` (losses, reordering and small windows, byte-exact). Gap: no
 duplication injection, no test with a peer that shrinks its window.
 
 **N7. Ports below 1024 need uid 0; a bound (address, port) is unique.**
@@ -222,7 +224,8 @@ boundary.
 
 **N16. A segment resets a connection only at `rcv_nxt`, and never
 because it carries SYN.** Elsewhere in the window a RST, any SYN, and an
-ACK outside `[snd_una - 65535, snd_max]` earn a rate-limited challenge
+ACK outside `[snd_una - W, snd_max]` (W the largest window the peer has
+offered, 65535 at least) earn a rate-limited challenge
 ACK and change nothing (RFC 5961). TIME_WAIT ignores RST (RFC 1337) and
 restarts only for a retransmitted FIN. Check: `net-tcp-rfc5961` (three
 blind segments: `challenge_acks` +3, state ESTABLISHED, `rsts_in`

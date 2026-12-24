@@ -52,8 +52,12 @@
 /* The digest of the C (tcp.c, 2026-11-03), which the CeeSafe port gave
  * (0x62a476ae9c5d6fbd), until NET-29 (2026-12-19): a SYN that finds the
  * accept queue full goes unanswered, and a completing ACK that does is
- * reset, so the histories' listeners that never accept send other frames. */
-#define TCP_DIGEST 0x3799ad4bcf171c0bull
+ * reset, so the histories' listeners that never accept send other frames.
+ * Until window scaling, selective acknowledgement and the recovery they
+ * allow (2026-12-23) it was 0x3799ad4bcf171c0b: a SYN carries two options
+ * more, a connection starts with ten segments, and data beyond a hole is
+ * reported and kept in the receive buffer. */
+#define TCP_DIGEST 0x12b12d15393ea768ull
 #define HISTORIES 4u
 #define OPS 1500u
 #define SEED 0xC05F5FA2026B001Cull
