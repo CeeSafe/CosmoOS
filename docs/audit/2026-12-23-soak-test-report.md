@@ -30,6 +30,29 @@ and a leak does as soon as it is larger than that spread.
 - `test_quiesce`'s `online-late` (host) no longer ends before its threads have
   started on a busy machine (docs/testing/flakes.md).
 
-@@SOAK@@
+## The first runs
 
-@@VALIDATION@@
+Under QEMU's emulation on a shared machine, debug builds, 2026-12-24:
+
+| | x86-64 | AArch64 |
+|---|---|---|
+| Time | 30 minutes | 30 minutes |
+| Rounds | 8 | 4 |
+| Logins over ssh | 972 | 876 |
+| Failed checks | 0 | 0 |
+| Pages in use and not cache, round by round | 2029, 2047, 2038, 2035, 2053, 2042, 2055, 2041 | 1731, 1799, 1760, 1757 |
+| Processes after each | 15 | 15 |
+
+A round is slower the busier the host is, which ran other tests beside them.
+The first runs found mistakes in the round's own script, none in the system.
+
+## Validation
+
+| Check | Result |
+|---|---|
+| `make SELFTEST=0 test-soak SOAK_MINUTES=30`, both architectures | pass, above |
+| `make host-test`, with the sanitizers | pass |
+| `make test QEMU_SMP=4`, x86-64 | pass, 209.7 s |
+| Both architectures built | pass |
+
+The kernel is the one of the branch below; this one adds a test.
