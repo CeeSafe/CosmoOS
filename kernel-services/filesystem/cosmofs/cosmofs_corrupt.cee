@@ -75,6 +75,7 @@ extern "C" {
     fn cfs_buf_new(fs: *mut cfs, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
     fn cfs_buf_mark_dirty(fs: *mut cfs, b: *mut cfs_buf);
+    fn cfs_map_is_tree(fs: *cfs, inode: *cfs_inode) -> bool;
     fn cfs_snaplist_kind(fs: *cfs) -> u32;
     fn cfs_snaplist_slots(fs: *cfs) -> u32;
     fn cfs_snaplist_get(fs: *cfs, b: *cfs_buf, i: u32, out: *mut cfs_snapshot) -> bool;
@@ -117,6 +118,14 @@ const CORRUPT_ROLLBACK_CRC: u32 = 18;
 const CORRUPT_ROOT_TYPE: u32 = 19;
 const CORRUPT_LONGNAME_EXTRA: u32 = 20;
 const CORRUPT_LONGNAME_CONT: u32 = 21;
+const CORRUPT_MAP_LEVEL: u32 = 24;
+const CORRUPT_MAP_ORDER: u32 = 25;
+const CFS_KIND_EXTIDX: u32 = 19;
+/// struct cfs_extidx_block in a block: its level, and its entries of 16 bytes (`child`, then `lblk`).
+const EXTIDX_LEVEL: usize = 32;
+const EXTIDX_ENT: usize = 40;
+const EXTIDX_ENTRY: usize = 16;
+const EXTIDX_LBLK: usize = 8;
 const CFS_BLOCK: usize = 4096;
 const CFS_MHDR_SIZE: usize = 32;
 const CFS_BITS_PER_BITMAP: u64 = 32512;
@@ -718,6 +727,40 @@ unsafe fn longname(fs: *mut cfs, inp: *mut cfs_inode, ino: u64, kind: u32, token
 // ---- The hook ----
 
 /// Whether `kind` is one of the whole-filesystem faults, valid without a target inode.
+/// The root index block of the named file's map (format version 16), changed where it is, so that the block still
+/// verifies and what it says is not a map: a level one higher than the tree has (level: the check names each block
+/// below it, whose level is not the one the root gives it), or its second entry starting where the root's span does,
+/// at block 0 (order: the check names the root). The token is the root.
+/// Safety: as freeInUse.
+unsafe fn mapIndex(fs: *mut cfs, inp: *mut cfs_inode, ino: u64, kind: u32, token: *mut u64) -> i32 {
+    if (ino == 0 || !cfs_map_is_tree(fs as *cfs, inp as *cfs_inode)) {
+        return -EINVAL; // a file whose map is a list has no index block to break
+    }
+    let root = Ptr.toBorrow(inp as *cfs_inode).indirect;
+    var b = 0 as *mut cfs_buf;
+    let rc = cfs_buf_get(fs, root, CFS_KIND_EXTIDX, borrow mut b as *mut *mut cfs_buf);
+    if (rc != 0) {
+        return rc;
+    }
+    let data = Ptr.toBorrowMut(b).data;
+    let was = Slice.fromRaw(data as *u8, CFS_BLOCK);
+    let level = ByteOrder.readU32LE(was, EXTIDX_LEVEL);
+    let second = ByteOrder.readU64LE(was, EXTIDX_ENT + EXTIDX_ENTRY);
+    if (kind == CORRUPT_MAP_LEVEL) {
+        ByteOrder.writeU32LE(bytes(data), EXTIDX_LEVEL, level.wrappingAdd(1));
+    } else {
+        if (second == 0) {
+            cfs_buf_put(fs, b);
+            return -EINVAL; // a root of one entry has no order to break
+        }
+        ByteOrder.writeU32LE(bytes(data), EXTIDX_ENT + EXTIDX_ENTRY + EXTIDX_LBLK, 0);
+    }
+    cfs_buf_mark_dirty(fs, b);
+    cfs_buf_put(fs, b);
+    token.write(root);
+    return 0;
+}
+
 fn wholeFs(kind: u32) -> bool =>
     kind == CORRUPT_LEAK || kind == CORRUPT_ORPHAN || kind == CORRUPT_DANGLING || kind == CORRUPT_DIRENT ||
         kind == CORRUPT_COUNTER || kind == CORRUPT_SNAP_MEMBERS || kind == CORRUPT_SNAP_UUID ||
@@ -801,6 +844,9 @@ unsafe fn dispatch(fs: *mut cfs, inp: *mut cfs_inode, ino: u64, kind: u32, tp: *
     }
     if (kind == CORRUPT_LONGNAME_EXTRA || kind == CORRUPT_LONGNAME_CONT) {
         return longname(fs, inp, ino, kind, tp);
+    }
+    if (kind == CORRUPT_MAP_LEVEL || kind == CORRUPT_MAP_ORDER) {
+        return mapIndex(fs, inp, ino, kind, tp);
     }
     return -EINVAL;
 }

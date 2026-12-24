@@ -185,8 +185,8 @@ physical counts non-zero; a compressed record covers at most
 `CFS_RECORD_BLOCKS` (8) logical blocks in no more physical blocks, with
 algorithm `CFS_COMPRESS_LZ4`; both ends are valid DVAs on one member;
 `lblk + count <= 2^32`. Runs are sorted by `lblk` and never overlap; a
-gap is a hole. At most `CFS_MAX_EXTENTS` (4096) runs are loaded per
-inode. Check: `cosmofs-badmap` (two swapped direct runs re-sealed: both
+gap is a hole. A list holds at most `CFS_MAX_EXTENTS` (4096) runs; a
+map of more is a tree (CF35). Check: `cosmofs-badmap` (two swapped direct runs re-sealed: both
 reads `-EIO`), `cosmofs-check-extent-order`,
 `cosmofs-check-extent-overlap` (two runs over one `lblk` at different
 blocks), `cosmofs-check-chain-cycle` (the extent chain's own bound),
@@ -469,17 +469,22 @@ retry that commits; on a mirror, its first copy damaged is one bad copy
 the scrub counts and repairs); `make test-encrypt` (a 1 GiB file).
 
 **CF33. No page is dirtied that write-back cannot store (CFS-32).** A
-file's page becomes dirty only after `cfs_dirty_check` has found room for
-it: the inode's runs, plus two for each page already dirty and for this
-one, plus `CFS_TRUNC_ADDS`, within `cfs_max_extents` (`CFS_MAX_EXTENTS`,
-4096); a logical block that a 32-bit `lblk` can name; a tree that is not
-a snapshot's; a transaction not abandoned. A write-back's set_extent adds
-at most two runs, and a truncate that could add more than the headroom
-holds writes the dirty pages first. Under `CONFIG_DEBUG` a write-back
+file's page becomes dirty only after `cfs_dirty_check` has found that
+write-back can store it: a logical block that a 32-bit `lblk` can name;
+a tree that is not a snapshot's; a transaction not abandoned; and, on a
+pool that cannot keep a map as a tree (CF35: below format version 11, or
+encrypted below 14), room in the list: the inode's runs, plus two for
+each page already dirty and for this one, plus `CFS_TRUNC_ADDS`, within
+`cfs_max_extents` (`CFS_MAX_EXTENTS`, 4096). There a write-back's
+set_extent adds at most two runs, and a truncate that could add more
+than the headroom holds writes the dirty pages first. On a pool that can
+keep a tree the runs are not charged: a map that passes the list's runs
+becomes a tree. Under `CONFIG_DEBUG` a write-back
 that fails `-EFBIG` (other than the extent-fail seam's) or `-EROFS` panics
 naming the inode and the page, so a path the rule misses is found where
 it happens rather than as `vfs: N dirty page(s) ... lost`. Check:
-`cosmofs-extent-bound` (a sparse compressible file past a bound of 64
+`cosmofs-extent-bound` (on a mount the seam has refuse a tree, as a pool
+that cannot be raised does: a sparse compressible file past a bound of 64
 runs: the write refused `-EFBIG` after 54 records, fsync clean, no
 write-back failure or dropped page, the size and every record the same
 after a remount, the check clean); `tools/cfs32-probe.py --old`.
@@ -495,6 +500,48 @@ upper half of the reserve (the data class's floor is half of it): 7
 blocks against the allowance's 5 in `test-fill`'s last transaction. **Checked by** `test-fill` (stage `enospc`: the root
 filled by one `dd` with no sync ends in `ENOSPC` with no write-back
 failing and no dirty page lost).
+
+**CF35. A file's map is a list or a tree, told by its inode alone, and a
+tree is sound at every block (CFS-40, format version 16).** On a pool of
+version 16 an inode whose first direct run is empty and whose `indirect`
+is not 0 has a tree, rooted at the `CFS_KIND_EXTIDX` block `indirect`
+names; every other inode, and every inode of a pool below 16, has the
+list (direct runs, then the chain), and a list always fills its direct
+runs first. In a tree: an index block's `level` is 1 to `CFS_MAP_LEVELS`
+(6) and one more than its children's (1: the children are leaves); it
+has at least one entry; its first child has the block's span from its
+start (the first entry's `lblk` is not used), and every other entry's
+`lblk` is a multiple of `CFS_RECORD_BLOCKS`, above the one before and
+inside the span; a leaf is a `CFS_KIND_EXTENTS` block with at least one
+run and no chain, whose runs are valid (CF10), sorted, and inside its
+span. So no run crosses a span's end, every leaf is at the same depth,
+and a logical block or an aligned record is in exactly one leaf. A block
+that is anything else is refused `-EIO` by every read and change that
+reaches it, and named by the check (`dir_bad`). A list that would pass
+`cfs_max_extents` runs becomes a tree (`cfs_map_raise` raising the pool
+to 16) or, on a pool that cannot be raised, the change is refused
+`-EFBIG` with the map as it was; a tree stays one until its last run
+goes. A change to a tree that fails changes nothing, as CF16 and CF17
+say of a list; a truncate that fails part way leaves a sound map that
+ends before where it did, and the inode that names it is stored or the
+transaction abandoned. **Checked by** `tests/host/test_cfsmap.c`
+(both shapes against a model that knows only which block each logical
+block is: 270,000 single blocks, aligned runs, compressed records,
+truncates and lookups, trees of five levels made from lists of 40 runs
+with leaves of 32 and index blocks of 4, and one at the format's own
+sizes; every block the code releases or keeps accounted for; reads, the
+set-aside, new blocks, the raise and `kmalloc` failing 12,566 times, the
+map and the model the same after each and the pool's version changed
+only by a change that left a tree; thirteen kinds of damage each
+refused `-EIO` by lookup, change and count; the three kinds of pool
+that keep the bound); `tests/host/test_cfsfile.c` (`truncate_fails`: a
+truncate whose cut fails stores the inode); `cosmofs-map-tree` (a file
+of 1500 runs where the list holds 256 by the seam, the leaves and index
+blocks the format's own: written over, read back after a remount,
+checked, scrubbed, cut, grown and emptied); `cosmofs-map-deep` (a tree
+of three levels through a remount, a snapshot, a transaction dropped at
+unmount, a cut, and its root broken in two ways, each `-EIO` and named
+by the check); `tools/cosmofs-file-map-probe.py --old`.
 
 **CF18. From format version 12 a snapshot's identity is its own: every
 snapshot has a uuid no other snapshot of the filesystem has, and no id

@@ -341,7 +341,9 @@ promise.
 | `cosmofs_test_poison_free_root(bd, v)`, `cosmofs_test_poison_freelog_count(bd, n)` | write a value into slot A's `free_root` word; write a too-large count into the live root's free record (re-sealed) |
 | `cosmofs_test_fail_freelog`, `cosmofs_test_fail_snapfill`, `cosmofs_test_fail_orphan` | make the record fill, deadlist fill or orphan fill return `-EIO` inside the next commit |
 | `cosmofs_test_orphan_add(mnt, ino)` | put a still-linked inode into the orphan set |
-| `cosmofs_test_corrupt(mnt, kind, ino, &what)` | twenty named corruptions (`enum cosmofs_corruption`); `ino` 0 is accepted only by the whole-filesystem kinds |
+| `cosmofs_test_corrupt(mnt, kind, ino, &what)` | twenty-four named corruptions (`enum cosmofs_corruption`); `ino` 0 is accepted only by the whole-filesystem kinds |
+| `cosmofs_test_set_max_extents(mnt, n)`, `cosmofs_test_set_map_tree(mnt, fanout, no_tree)` | the runs a list holds on this mount (0: `CFS_MAX_EXTENTS`); the runs a leaf of a tree holds (0: all that fit; an index block then holds four), and whether the mount refuses a tree as a pool that cannot be raised to version 16 does |
+| `cosmofs_test_runs(vn, &n)`, `cosmofs_test_map_levels(vn, &levels)` | the runs of a file's map; the index levels of its tree, 0 for a list |
 | `cosmofs_test_block_of(mnt, ino, lblk, &dva)` | where a logical block lives; `-ENOENT` for a hole |
 | `cosmofs_test_member_free(mnt, vdev)` | free blocks on one member, `UINT64_MAX` past the last |
 | `cosmofs_test_deadlist_len`, `cosmofs_test_deadlist_dups`, `cosmofs_test_snap_root`, `cosmofs_test_snap_walks`, `cosmofs_test_snap_verdicts` | deadlist entries (all, or naming one block); entries whose block another entry names; the snapshot list's head block; list walks and verdicts since mount |
@@ -518,12 +520,14 @@ version. All integers are little-endian, blocks are 4096 bytes, and the
 superblock magic is `"COSMOFS1"`.
 
 - **Versions.** This kernel writes `CFS_FORMAT_VERSION` 11 and mounts
-  `CFS_VERSION_MIN` 2 through `CFS_VERSION` 14. A version-1 image, or
-  one newer than 14, is refused at mount with a message naming the
+  `CFS_VERSION_MIN` 2 through `CFS_VERSION` 16. A version-1 image, or
+  one newer than 16, is refused at mount with a message naming the
   version. Mounting an older image never rewrites its superblock
   version; an operation that needs a newer one raises it (12 for a
   snapshot, 13 for a degraded mirror's copy state, 14 for a two-level
-  checksum index), and an encrypted pool is made at 14.
+  checksum index, 15 for a name longer than 47 bytes, 16 for a file's
+  map of more runs than a list holds), and an encrypted pool is made at
+  14.
 - **What each version added**: 2 extents with `lblk`, extent chains,
   per-inode checksum trees; 3 snapshots (`snap_root`); 4 DVAs and the
   member table (`members`, `uuid`); 5 mirror copies (`cfs_member.copies`,
@@ -548,7 +552,9 @@ superblock magic is `"COSMOFS1"`.
 - **Limits.** `CFS_NAME_MAX` 47 (`CFS_NAME_MAX_LONG` 255 from version 15); `CFS_SNAP_NAME_MAX` 31; `CFS_MAX_INODES`
   508 x 508 x 15; `CFS_MAX_BLOCKS` 508 x 32512 per member;
   `CFS_MAX_MEMBERS` 255; `CFS_MAX_COPIES` 4; `CFS_MAX_EXTENTS` 4096 runs
-  loaded per inode (`-EFBIG` above; an implementation bound). A file's
+  in a map kept as a list: a map of more is a tree from version 16
+  (`CFS_MAP_LEVELS` 6 index levels, more runs than a file has blocks),
+  and `-EFBIG` on a pool that cannot be raised to it. A file's
   logical blocks are bounded by the 32-bit `lblk` (`set_extent`:
   `-EFBIG`). The checksum index is one level up to 516128 blocks (about
   1.97 GiB) on a CRC32C file and 64516 blocks (252 MiB) on an encrypted

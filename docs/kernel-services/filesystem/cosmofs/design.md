@@ -69,9 +69,11 @@ A file's logical block `n` is found by walking its runs, sorted by
 covers is a hole that reads as zeros, wherever it lies. Sequential
 allocation merges runs that are adjacent both logically and physically
 (`extents_merge`); a rewrite in the middle of a run splits it into up to
-three. The implementation loads at most `CFS_MAX_EXTENTS` (4096) runs
-per inode, a fragmentation bound rather than a format limit (version 2,
-below).
+three. A list holds at most `CFS_MAX_EXTENTS` (4096) runs, a
+fragmentation bound rather than a format limit (version 2, below); from
+format version 16 a map that would pass it is kept as a tree ("Format
+version 16: the map as a tree"), and the bound and the two sections that
+follow are those of a pool that cannot hold one, and of a list.
 
 #### The run bound, charged at the write (CFS-32, CF33)
 
@@ -2539,6 +2541,215 @@ below version 15) and its `extra` is what that length needs (0 below
 continuation stands without a head. Any other shape is `dir_bad`, found
 before a byte of the name is read, as an over-long `namelen` was.
 Duplicate names compare whole names, however many slots each takes.
+
+## Format version 16: the map as a tree (CFS-40)
+
+An inode's map was one list: ten runs in the inode and a chain of extent
+blocks, loaded whole for every change and bounded at `CFS_MAX_EXTENTS`
+(4096) runs. A file written or overwritten in separate pieces met the
+bound: of a sparse file written 4 KiB at every 256 KiB the 4192nd write
+was refused, and of a 46 MiB file written in one piece the 2143rd
+scattered 4 KiB overwrite (x86-64 under QEMU, `d910323a`, 2026-12-23).
+CF33 kept the failure a refusal at the write, but a sparse image or a
+virtual machine's disk could not be a cosmofs file. From version 16 a
+map that would pass the list's runs is made a tree, and a change to a
+tree reads and writes one leaf and the path to it.
+
+### The two shapes
+
+A list is what it was, on every version. A tree is an inode whose first
+direct run is empty and whose `indirect` names an index block:
+
+```c
+struct cfs_extidx_entry { uint64_t child; uint32_t lblk; uint32_t pad; };
+struct cfs_extidx_block {              /* CFS_KIND_EXTIDX (19), after the header */
+    uint32_t level;                    /* 1: the children are leaves */
+    uint32_t pad;
+    struct cfs_extidx_entry ent[253];  /* ends at the first child of 0 */
+};
+```
+
+A leaf is an extent block (`CFS_KIND_EXTENTS`, as a list's chain block
+is) that holds at least one run and whose `next` is 0. Which shape an
+inode has is read off the inode and the pool's version alone
+(`cfs_map_is_tree`: version 16 or later, `indirect` not 0, no first
+direct run), with no block read: a list always fills its direct runs
+first, so a list never has that shape, and below version 16 nothing is a
+tree. A tree has at most `CFS_MAP_LEVELS` (6) index levels, which hold
+more runs than a file has blocks.
+
+Every index block and leaf has a **span**, a half-open range of logical
+blocks: the root's is all of them, an entry's starts at its `lblk` and
+ends where the next entry's starts (the last one's where its block's
+does). An index block's first child has the block's span from its start:
+the first entry's `lblk` is not used (it is written as that start, and
+stays what it was when the entries before it are taken out). The other
+entries rise from above the span's start, and each `lblk` is a multiple
+of `CFS_RECORD_BLOCKS` (8). A leaf's runs are sorted and lie inside its
+span, and no run crosses a span's end: a plain run that would is kept as
+two, one in each leaf (a compressed record is aligned and at most eight
+blocks, so it never would). The consequence is the point of the rule:
+one logical block, or one aligned record, is always in exactly one leaf,
+so a change touches one leaf.
+
+Leaves are not linked to each other. A link would have to be rewritten
+when the leaf it names is copied, and every write here is a copy
+(copy-on-write), so one changed leaf would copy its neighbour, and that
+one its own. The leaf after a given one is found through the index, by
+the block where the given one's span ends.
+
+### A change
+
+`cfs_set_block`, `cfs_set_extent` and the range a truncate drops are one
+operation on a tree (`treeChange`): find the leaf whose span holds the
+range (`treeFind`, which refuses `-EIO` an index block or leaf that is
+not what the format says: a level that does not count down, entries out
+of order or unaligned or outside the span, a reserved word that is not
+0, a leaf with no run or with a chain, a run outside its leaf's span),
+apply the change to that leaf's runs in memory
+(`changeRuns`, the same code a list's change runs), and store it
+(`treeStore`):
+
+- the leaf's runs still fit: the leaf is written again;
+- they do not: the leaf is cut in two at a multiple of eight near its
+  middle (`splitAt`, which cuts a plain run that lies across the cut),
+  the second half goes to a new leaf, and its entry is put in the index
+  block above; an index block that is full is cut in two the same way,
+  up to a new root, which makes the tree one level higher;
+- the leaf has no run left: it is freed and its entry taken out, and so
+  is an index block left with no entry. The span it had goes to the entry
+  before it, or, when it was its block's first, to the one that is first
+  now (which is why a first entry's `lblk` is not used: no block below
+  has to be rewritten to say where its span starts now). The last leaf
+  gone leaves a list of no runs (`indirect` 0).
+
+Leaves are not merged with their neighbours, and a tree is not made a
+list again while it has a run: a file that shrinks keeps the tree it has,
+with leaves that may hold one run each.
+
+As a list's store does (CF16, CF17), a change is two halves: everything
+that can fail first (the blocks to read, the set-aside for every block
+the change may copy or make: at most 15, within `CFS_PREP_MAX`), then
+the change, which cannot fail. A change that fails leaves the map as it
+was and frees nothing.
+
+A truncate (`treeTruncate`) works from the last leaf back, each leaf a
+change of its own: the leaves wholly past the cut are freed, the one the
+cut lies in is rewritten. A failure part way leaves a map that is sound
+and ends before where it ended, and not yet at the cut. That map is the
+open inode's: a leaf's change may have copied the root, so `indirect`
+names a block the stored inode does not, and the old root is queued
+free. The caller therefore stores the inode or abandons the
+transaction: `cfs_truncate` stores it, with the size it had, as a
+write-back that fails does (what was released reads as a hole); evict
+and the check's repair abandon, and the orphan pass refuses the mount. An independent review
+found `cfs_truncate` returning with the inode unstored, which let the
+next commit write an inode naming blocks that commit freed
+(`tests/host/test_cfsfile.c`, `truncate_fails`). `keep` 0 leaves no
+block of the tree.
+
+### When a map becomes a tree
+
+In `mapStore`, the one place a list is stored after a change that adds
+runs: a list of more than `cfs_max_extents` runs is built as a tree
+instead (`treeBuild`). It makes only new blocks -- leaves three quarters
+full, the index levels above them, bottom up -- and changes the inode
+last, so a failure frees what was made and leaves the list; the list's
+chain blocks are freed after.
+
+The pool becomes version 16 then, by the first map that needs it
+(`cfs_map_raise`), as 12, 13, 14 and 15 are raised: a pool no file of
+which passes the bound stays mountable by an older kernel. The raise is
+the last thing that can fail, after every block of the tree is made: a
+conversion that fails for want of space or memory leaves the version,
+and so the kernels that can mount the pool, as they were. The raise goes
+through 12 as a snapshot's would, and says on the console that CosmoOS
+1.1.3 and older cannot mount the pool again. The kernel's marker is
+`cosmofs-format-max=16`, which `cosmo-upgrade` reads in a release's
+kernel before it switches to that release: a root raised to 16 is not
+handed to a kernel that reads 15 at most, so on the root the first file
+that needs a tree ends the rollback to such a release, as the first long
+name does for 15. A pool that cannot be
+raised -- below version 11, or encrypted with a version-1 key block
+(below 14) -- keeps the bound: there the change is refused `-EFBIG`, and
+CF33 charges the runs at the write as before (`cfs_map_tree_possible`
+tells the two apart).
+
+On a pool that can hold a tree the write is no longer charged runs
+(`cfs_dirty_check` asks only for space, CF34), and a write-back that
+adds more runs than it was charged for (CFS-39: a record that stopped
+compressing, written again as eight blocks on free space of single
+blocks) is a larger map, not a failure. A file whose map is a tree is
+always offered to the compressor: the rule that writes records plain
+past three quarters of the bound ("Plain past three quarters of the
+bound") is a list's, and stays as it is for a list.
+
+### What a change costs
+
+A lookup reads the index block of each level and one leaf, all through
+the buffer cache. A change writes the leaf, and copies each block on the
+path that is not of this generation yet (the first change in a
+transaction under each index block does; later ones under it do not).
+So a commit after `n` scattered writes to a large file writes up to `n`
+leaves and the index blocks above them, where a list wrote its whole
+chain (17 blocks at the bound) however little had changed. These are
+metadata blocks and may take the reserve, as the checksum leaves of the
+same writes do; the charge at the write (CF34) does not count them
+(backlog CFS-42).
+
+A transaction is larger than it was. While a file's runs were charged at
+the write (CF33), a page was refused once the file's runs and twice its
+dirty pages passed the bound, and the page cache answered by writing the
+file back: no file had more than about 2000 dirty pages (8 MiB) between
+two write-backs. On a pool that can hold a tree nothing is charged for
+the runs, so what bounds a file's dirty pages is the page cache's own
+limit (half of what it may hold; `pagecache_throttle`). A 4 GiB image
+written to a new pool under Hyper-V with 4 GiB of memory was committed
+in transactions of about 129000 blocks (504 MiB), where the same write
+on a list was one of about 1750 blocks at a time, and ended with an I/O
+error after 400 of them (backlog CFS-41).
+Fewer and larger write-backs also make fewer runs: pages written back
+together are allocated together and their runs merge.
+
+A list of up to 4096 runs is still loaded and stored whole for each
+change. The conversion point is the old bound on purpose: a pool whose
+files stay within it is not raised and stays mountable by 1.1.3, and
+its files' write policy does not change. The cost that grows with a
+file's size on a list (CFS-36) is therefore bounded but not removed, and
+the check still calls a chain longer than the bound a cycle (CFS-38); a
+lower conversion point would remove the first at the price of raising
+pools sooner.
+
+### The check, the scrub and the reachability walk
+
+All three tell a tree as the data path does and walk it from the root:
+each index block and leaf is claimed (the check), its copies verified
+(the scrub) or marked (the walk), and every run of every leaf claimed as
+a list's are. The level counts down from the root's own to the leaves,
+so the walk ends whatever the blocks name, and each of the three walks
+below an index block only when its entries rise inside the span its
+parent gave it: a block that many entries name is walked under one of
+them at most, so a tree made to name the same blocks over and over
+costs no more to walk than it has blocks. A block reached twice is the
+claim's finding (`dup`), one that cannot be read `unreadable`, and an
+index block or leaf that is not what the format says -- the rules
+`treeFind` refuses on -- is `dir_bad`, naming the block. Run order and
+overlap across the whole file are checked as a list's are
+(`extent_order`, `extent_overlap`).
+
+### What differs from the plan
+
+The plan (`docs/audit/next-subsystem-cosmofs-file-map.md`) was written
+before the code. Three things were built differently:
+
+- **No links between leaves.** The plan kept a leaf's `next`; under
+  copy-on-write a link makes one changed leaf copy its neighbours.
+- **The shape is read off the inode**, not off the kind of the block
+  `indirect` names: no block is read to tell a list from a tree, so a
+  list's reads and writes are exactly what they were.
+- **A list becomes a tree at the old bound**, not below it. The plan
+  closed CFS-36 and CFS-38 with the tree; they stay open, for the reason
+  under "What a change costs".
 
 ## Hard links (roadmap 1.2 A2)
 

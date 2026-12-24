@@ -5,6 +5,16 @@
 > "Design" and the edits under "Affected files" are planned work for an
 > implementation PR, which the owner decides on after reading this. As
 > committed here, a file's map holds at most 4096 runs.
+>
+> **Built, 2026-12-23** (format version 16, CF35). The code differs from
+> this plan in three places, each for a reason found while writing it:
+> leaves are not linked to each other, the shape of a map is read off the
+> inode and not off a block, and a list becomes a tree at the old bound of
+> 4096 runs, not below it, so CFS-36 and CFS-38 are not closed
+> (`docs/kernel-services/filesystem/cosmofs/design.md`, "Format version
+> 16: the map as a tree", "What differs from the plan"; report
+> `2026-12-23-cosmofs-file-map-report.md`). What follows is the plan as
+> it was written.
 
 ## Problem
 

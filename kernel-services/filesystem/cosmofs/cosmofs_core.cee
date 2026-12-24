@@ -252,7 +252,7 @@ extern "C" {
         slots: *cosmo_keyslot,
     ) -> i32;
     /// The newest format this kernel reads (cosmofs_format.h), which FORMAT_MARKER names.
-    const CFS_VERSION: u32 = 15;
+    const CFS_VERSION: u32 = 16;
 }
 
 /// The next hashed regular file of bucket `b` with dirty pages, with a reference for the caller; null when there is
@@ -320,7 +320,7 @@ static mut FS_TYPE: fs_type = fs_type {
 /// before switching to that release, and refuses one that could not mount the root (a kernel without the marker reads
 /// 11 at most; design.md, "Format version 12"). Printed at boot, which also keeps it in every build. Update it with
 /// CFS_VERSION.
-static FORMAT_MARKER: StringView = "cosmofs-format-max=15";
+static FORMAT_MARKER: StringView = "cosmofs-format-max=16";
 
 /// Registers the filesystem type; boot composition calls it.
 /// Safety: called once, at boot, before any mount.
@@ -334,7 +334,7 @@ unsafe fn init() {
     }
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
-    line.text("cosmofs: reads format versions 2 to 15 (");
+    line.text("cosmofs: reads format versions 2 to 16 (");
     line.text(FORMAT_MARKER);
     line.text(")");
     KernelLog.send(LogLevel.Info, line);

@@ -26,7 +26,7 @@ static void test_layout_sizes(void)
     /* Version 15 is read (roadmap 1.2 A2, long names); a plain pool is
      * still written at 11, which is what keeps it mountable by v1.0.12
      * (roadmap 1.2 B5, the import rule). */
-    EXPECT(CFS_VERSION == 15 && CFS_VERSION_MIN == 2 && CFS_FORMAT_VERSION == 11);
+    EXPECT(CFS_VERSION == 16 && CFS_VERSION_MIN == 2 && CFS_FORMAT_VERSION == 11);
     /* Version 13 (roadmap 1.2 B3): the member's state block takes the
      * word that was `reserved`, so the entry keeps its 64 bytes; one copy
      * record a quarter of the block, all four in one block's payload. */
@@ -217,7 +217,6 @@ static void test_extent_mapping(void)
      * [3,4) -> 200, a hole at 4..9, [10,12) -> 50.. */
     struct cfs_extent ext[3] = { { 100, 3, 0 }, { 200, 1, 3 }, { 50, 2, 10 } };
     uint64_t p;
-    EXPECT(cfs_extent_blocks(ext, 3) == 12);   /* one past the highest mapped block */
     EXPECT(cfs_map_block(ext, 3, 0, &p) == 1 && p == 100);
     EXPECT(cfs_map_block(ext, 3, 2, &p) == 1 && p == 102);
     EXPECT(cfs_map_block(ext, 3, 3, &p) == 1 && p == 200);
@@ -227,7 +226,6 @@ static void test_extent_mapping(void)
     EXPECT(cfs_map_block(ext, 3, 11, &p) == 1 && p == 51);
     EXPECT(cfs_map_block(ext, 3, 12, &p) == 0);
     EXPECT(cfs_map_block(ext, 0, 0, &p) == 0);
-    EXPECT(cfs_extent_blocks(ext, 0) == 0);
 }
 
 static void test_csum_index(void)

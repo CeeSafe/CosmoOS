@@ -285,6 +285,15 @@ const CFS_KIND_IMAP0: u32 = 2;
 const CFS_KIND_INODES: u32 = 3;
 const CFS_KIND_ALLOCIDX: u32 = 4;
 const CFS_KIND_EXTENTS: u32 = 6;
+const CFS_KIND_EXTIDX: u32 = 19;
+/// A map kept as a tree (format version 16, struct cfs_extidx_block): the levels it may have, and in an index block
+/// its level and pad, then the entries of 16 bytes: `child`, `lblk`, a pad.
+const CFS_MAP_LEVELS: u32 = 6;
+const EXTIDX_ENT: usize = 8;
+const EXTIDX_ENTRY: usize = 16;
+const EXTIDX_LBLK: usize = 8;
+const MAP_RECORD_BLOCKS: u64 = 8;
+const MAP_BLOCKS_END: u64 = 0x100000000;
 const CFS_KIND_CSUMIDX: u32 = 7;
 const CFS_KIND_DEADLIST: u32 = 10;
 const CFS_KIND_MEMBERS: u32 = 11;
@@ -732,6 +741,103 @@ unsafe fn walkExtentChain(ck: borrow mut Check, head: u64, live: bool, seq: borr
     }
 }
 
+/// A leaf of a map kept as a tree: claimed, its runs claimed, and named (`dir_bad`: a malformed block) when it holds
+/// no run, has a chain, or has a run outside the span its index block gave it.
+/// Safety: as claim.
+unsafe fn walkExtentLeaf(ck: borrow mut Check, blk: u64, lo: u64, hi: u64, live: bool, seq: borrow mut ExtSeq) {
+    claim(mut ck, blk, live);
+    let b = readMeta(mut ck, blk, CFS_KIND_EXTENTS);
+    if (b.isNull()) {
+        return;
+    }
+    var runs: u32 = 0;
+    var bad = payloadU64(b, CHAIN_NEXT) != 0;
+    for (i in 0u32..CFS_EXTENTS_PER_BLOCK) {
+        let at = EXTENT_BLOCK_EXT + (i as usize) * EXTENT_SIZE;
+        let start = payloadU64(b, at);
+        let countWord = ByteOrder.readU32LE(blockOf(b), CFS_MHDR_SIZE + at + EXTENT_COUNT);
+        let lblk = ByteOrder.readU32LE(blockOf(b), CFS_MHDR_SIZE + at + EXTENT_LBLK);
+        let count = extCount(countWord);
+        if (count != 0) {
+            runs += 1;
+            if ((lblk as u64) < lo || lblk as u64 + count as u64 > hi) {
+                bad = true;
+            }
+        }
+        claimExtent(mut ck, start, countWord, lblk, live, mut seq);
+    }
+    if (bad || runs == 0) {
+        nameIt(mut repOf(ck.rep).dir_bad, blk);
+    }
+    cfs_buf_put(ck.fs, b);
+}
+
+/// An index block of a map kept as a tree (format version 16) and everything below it: `want` is the level it must
+/// have (0: the root, which says its own) and [lo, hi) its span. The block is named (`dir_bad`) when its level is
+/// wrong or its entries are not what cosmofs_format.h says: after the first, whose `lblk` is not used (its child has
+/// the span from its start), each a multiple of a record's blocks, rising, inside the span. A level counts down to the leaves, so the walk ends whatever the blocks name, and a block
+/// named twice is the claim's to report (`dup`).
+/// Safety: as claim.
+unsafe fn walkExtentIndex(
+    ck: borrow mut Check,
+    blk: u64,
+    want: u32,
+    lo: u64,
+    hi: u64,
+    live: bool,
+    seq: borrow mut ExtSeq,
+) {
+    claim(mut ck, blk, live);
+    let b = readMeta(mut ck, blk, CFS_KIND_EXTIDX);
+    if (b.isNull()) {
+        return;
+    }
+    // Copied out: walking what is below may evict this block's buffer.
+    let bytes = EXTIDX_ENT + (CFS_EXTENTS_PER_BLOCK as usize) * EXTIDX_ENTRY;
+    let copy = kmalloc(bytes, 0) as *mut u8;
+    if (!copy.isNull()) {
+        memcpy(copy as *mut void, Ptr.toBorrow(b as *cfs_buf).data.add(CFS_MHDR_SIZE) as *void, bytes);
+    }
+    cfs_buf_put(ck.fs, b);
+    if (copy.isNull()) {
+        setPartial(ck.rep);
+        return;
+    }
+    let p = Slice.fromRaw(copy as *u8, bytes);
+    let level = ByteOrder.readU32LE(p, 0);
+    var bad = level == 0 || level > CFS_MAP_LEVELS || (want != 0 && level != want) || ByteOrder.readU32LE(p, 4) != 0;
+    var n: usize = 0;
+    while (!bad && n < CFS_EXTENTS_PER_BLOCK as usize && ByteOrder.readU64LE(p, EXTIDX_ENT + n * EXTIDX_ENTRY) != 0) {
+        n += 1;
+    }
+    if (n == 0) {
+        bad = true;
+    }
+    var i: usize = 0;
+    while (!bad && i < n) {
+        let at = EXTIDX_ENT + i * EXTIDX_ENTRY;
+        let child = ByteOrder.readU64LE(p, at);
+        let key = ByteOrder.readU32LE(p, at + EXTIDX_LBLK) as u64;
+        let end = if (i + 1 < n) ByteOrder.readU32LE(p, at + EXTIDX_ENTRY + EXTIDX_LBLK) as u64 else hi;
+        let from = if (i == 0) lo else key;
+        if ((i != 0 && key % MAP_RECORD_BLOCKS != 0) || from >= end || end > hi ||
+            ByteOrder.readU32LE(p, at + EXTIDX_LBLK + 4) != 0) {
+            bad = true;
+            break;
+        }
+        if (level > 1) {
+            walkExtentIndex(mut ck, child, level - 1, from, end, live, mut seq);
+        } else {
+            walkExtentLeaf(mut ck, child, from, end, live, mut seq);
+        }
+        i += 1;
+    }
+    if (bad) {
+        nameIt(mut repOf(ck.rep).dir_bad, blk);
+    }
+    kfree(copy as *mut void);
+}
+
 /// Safety: as claim.
 unsafe fn walkCsumIndex(ck: borrow mut Check, blk: u64, live: bool) {
     claim(mut ck, blk, live);
@@ -805,7 +911,12 @@ unsafe fn walkInodeBlocks(ck: borrow mut Check, inode: *cfs_inode, live: bool) {
         let e = borrow n.direct[i];
         claimExtent(mut ck, e.start, e.count, e.lblk, live, mut seq);
     }
-    walkExtentChain(mut ck, n.indirect, live, mut seq);
+    // cosmofs_internal.h's cfs_map_is_tree: on a version-16 pool, no direct run and a root.
+    if (fsOf(ck.fs).sb.version >= 16 && n.indirect != 0 && extCount(n.direct[0].count) == 0) {
+        walkExtentIndex(mut ck, n.indirect, 0, 0, MAP_BLOCKS_END, live, mut seq);
+    } else {
+        walkExtentChain(mut ck, n.indirect, live, mut seq);
+    }
     walkCsumTree(mut ck, n.csum_root, live);
 }
 

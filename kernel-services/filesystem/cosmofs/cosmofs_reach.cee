@@ -47,6 +47,14 @@ const CFS_KIND_EXTENTS: u32 = 6;
 const CFS_KIND_CSUMIDX: u32 = 7;
 const CFS_KIND_CSUM: u32 = 8;
 const CFS_KIND_CSUMIDX2: u32 = 18;
+const CFS_KIND_EXTIDX: u32 = 19;
+/// A map kept as a tree (format version 16, struct cfs_extidx_block): the levels it may have, and in an index block
+/// its level, then the entries of 16 bytes, `child` first.
+const CFS_MAP_LEVELS: u32 = 6;
+const EXTIDX_ENT: usize = 8;
+const EXTIDX_ENTRY: usize = 16;
+const EXTIDX_LBLK: usize = 8;     // an entry's first logical block, after its child
+const MAP_END: u64 = 0x100000000; // one past the last logical block a map names
 const CFS_DVA_NONE: u64 = 0xFFFFFFFFFFFFFFFF;
 /// struct cfs_mhdr's `kind`.
 const MHDR_KIND: usize = 4;
@@ -73,6 +81,7 @@ enum Why {
     OutOfMemory,
     ChainTooLong,
     SlotOutOfPlace,
+    NotMapIndex,
 }
 
 fn whyText(why: Why) -> StringView => match (why) {
@@ -82,6 +91,7 @@ fn whyText(why: Why) -> StringView => match (why) {
     Why.OutOfMemory => "out of memory",
     Why.ChainTooLong => "an extent chain too long",
     Why.SlotOutOfPlace => "an inode slot out of place",
+    Why.NotMapIndex => "not an index block of a file's map at its level",
 };
 
 /// One walk: where it reports what it reaches, and the first block it could not use.
@@ -194,13 +204,92 @@ unsafe fn extent(r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), s: 
     }
 }
 
-/// The inode at `at` in `s`: its extents, their chain and its checksum tree.
+/// A map kept as a tree (format version 16): the index block `blk`, whose level is `want` (0: the root, which says its
+/// own), every index block and leaf below it, and every run's blocks. A level counts down to the leaves, so the walk
+/// ends whatever the blocks name.
+/// Safety: as mark.
+unsafe fn extIndex(
+    r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), blk: u64, want: u32, lo: u64, hi: u64,
+) {
+    mark(mut r, marker, blk);
+    let idx = get(mut r, blk, CFS_KIND_EXTIDX);
+    if (idx.isNull()) {
+        return;
+    }
+    let level = u32At(blockOf(idx), CFS_MHDR_SIZE);
+    if (level == 0 || level > CFS_MAP_LEVELS || (want != 0 && level != want)) {
+        cfs_buf_put(r.fs, idx);
+        fail(mut r, blk, Why.NotMapIndex);
+        return;
+    }
+    // Copied out, as csum does: reading what is below may evict the index block's buffer.
+    let bytes = CFS_EXTENTS_PER_BLOCK * EXTIDX_ENTRY;
+    let copy = kmalloc(bytes, 0) as *mut u8;
+    if (copy.isNull()) {
+        cfs_buf_put(r.fs, idx);
+        fail(mut r, blk, Why.OutOfMemory);
+        return;
+    }
+    memcpy(
+        copy as *mut void, Ptr.toBorrow(idx as *cfs_buf).data.add(CFS_MHDR_SIZE + EXTIDX_ENT) as *void, bytes,
+    );
+    cfs_buf_put(r.fs, idx);
+    let ents = Slice.fromRaw(copy as *u8, bytes);
+    // Each entry after the first starts above the one before, inside the block's span (the first has the span from
+    // its start): a block that many entries name is then walked under one of them at most, and the walk is no longer
+    // than the tree is large.
+    var n: usize = 0;
+    var prev = lo;
+    var sound = true;
+    while (sound && n < CFS_EXTENTS_PER_BLOCK && u64At(ents, n * EXTIDX_ENTRY) != 0) {
+        if (n > 0) {
+            let key = u32At(ents, n * EXTIDX_ENTRY + EXTIDX_LBLK) as u64;
+            sound = key > prev && key < hi;
+            prev = key;
+        }
+        n += 1;
+    }
+    if (!sound) {
+        kfree(copy as *mut void);
+        fail(mut r, blk, Why.NotMapIndex);
+        return;
+    }
+    for (i in 0..n) {
+        let child = u64At(ents, i * EXTIDX_ENTRY);
+        if (level > 1) {
+            let from = if (i == 0) lo else u32At(ents, i * EXTIDX_ENTRY + EXTIDX_LBLK) as u64;
+            let to = if (i + 1 < n) u32At(ents, (i + 1) * EXTIDX_ENTRY + EXTIDX_LBLK) as u64 else hi;
+            extIndex(mut r, marker, child, level - 1, from, to);
+            continue;
+        }
+        mark(mut r, marker, child);
+        let b = get(mut r, child, CFS_KIND_EXTENTS);
+        if (!b.isNull()) {
+            let eb = blockOf(b);
+            for (k in 0..CFS_EXTENTS_PER_BLOCK) {
+                extent(mut r, marker, eb, CFS_MHDR_SIZE + EXTENTS_AT + k * EXTENT_SIZE);
+            }
+            cfs_buf_put(r.fs, b);
+        }
+    }
+    kfree(copy as *mut void);
+}
+
+/// The inode at `at` in `s`: its extents, their chain or (cosmofs_internal.h's cfs_map_is_tree) their tree, and its
+/// checksum tree.
 /// Safety: as mark.
 unsafe fn inode(r: borrow mut Reach, marker: extern "C" fn(*mut void, u64), s: Slice<u8>, at: usize) {
     for (i in 0..CFS_DIRECT) {
         extent(mut r, marker, s, at + INODE_DIRECT + i * EXTENT_SIZE);
     }
     var next = u64At(s, at + INODE_INDIRECT);
+    // cosmofs_internal.h's cfs_map_is_tree: on a version-16 pool, a root and no first direct run.
+    let first = u32At(s, at + INODE_DIRECT + EXTENT_COUNT);
+    let firstBlocks = if ((first & CFS_EXT_COMPRESSED) != 0) first & CFS_EXT_COUNT_MASK else first;
+    if (next != 0 && Ptr.toBorrow(r.fs as *cfs).sb.version >= 16 && firstBlocks == 0) {
+        extIndex(mut r, marker, next, 0, 0, MAP_END);
+        next = 0;
+    }
     var guard: u32 = 0;
     while (next != 0) {
         let over = guard > CHAIN_MAX;

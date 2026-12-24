@@ -38,8 +38,11 @@ _Static_assert(COSMOFS_CORRUPT_LEAK == 0 && COSMOFS_CORRUPT_FREE_IN_USE == 1 && 
                    COSMOFS_CORRUPT_NAMELEN == 15 && COSMOFS_CORRUPT_EXTENT_OVERLAP == 16 &&
                    COSMOFS_CORRUPT_SNAP_UUID == 17 && COSMOFS_CORRUPT_ROLLBACK_CRC == 18 &&
                    COSMOFS_CORRUPT_ROOT_TYPE == 19 && COSMOFS_CORRUPT_LONGNAME_EXTRA == 20 &&
-                   COSMOFS_CORRUPT_LONGNAME_CONT == 21,
-               "cosmofs.h's corruptions");
+                   COSMOFS_CORRUPT_LONGNAME_CONT == 21 && COSMOFS_CORRUPT_MAP_LEVEL == 24 &&
+                   COSMOFS_CORRUPT_MAP_ORDER == 25 && CFS_KIND_EXTIDX == 19 &&
+                   offsetof(struct cfs_extidx_block, level) == 0 && offsetof(struct cfs_extidx_block, ent) == 8 &&
+                   sizeof(struct cfs_extidx_entry) == 16 && offsetof(struct cfs_extidx_entry, lblk) == 8,
+               "cosmofs.h's corruptions, and the index block cosmofs_corrupt.cee's two map kinds write");
 _Static_assert(CFS_BLOCK == 4096 && CFS_MHDR_SIZE == 32 && CFS_BITS_PER_BITMAP == 32512 &&
                    CFS_DVA_NONE == 0xFFFFFFFFFFFFFFFFull && CFS_ROOT_INO == 1 && CFS_TYPE_REG == 1 &&
                    CFS_TYPE_DIR == 2 && CFS_CSUM_CRC32C == 1 && CFS_EXT_COMPRESSED == 0x80000000u &&
