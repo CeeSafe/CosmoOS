@@ -19,7 +19,17 @@ in every boot. Packages built before this keep working as they are.
 
 ## Cost
 
-@@COST@@
+x86-64, debug build, against the branch below:
+
+| | Before | After |
+|---|---|---|
+| The 50 native programs | 12,439,936 bytes | 12,715,528 (+2.2%) |
+| BusyBox | 632,720 | 634,440 |
+| The boot archive | 25,468,416 | 25,556,992 (+0.35%) |
+
+At each start a program adds its load address to its constants that hold addresses: 296 in
+init, 485 in BusyBox. The pages that hold them are then the program's own, and no longer the
+file's.
 
 ## Not done
 
