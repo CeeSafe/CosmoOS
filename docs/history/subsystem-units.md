@@ -4560,6 +4560,13 @@ See the [history index](README.md).
   - `lxcalls`, part `list`; `tools/short-names-probe.py`.
   - Backlog LX-43 and LX-44, filed and closed.
   - Report: `docs/audit/2026-12-23-short-names-report.md`.
+- **Sequence numbers in two self-tests** (2026-12-23, `tcp-test-wrap`):
+  - NET-33: `net-tcp-rfc5961` and `net-icmp-limit` did plain sums with TCP's
+    sequence numbers, which begin at random and wrap. About one boot in 40,000
+    stopped there; one of GitHub's did.
+  - `tools/tcp-test-wrap-probe.py`.
+  - Backlog NET-33 opened and closed.
+  - Report: `docs/audit/2026-12-23-tcp-test-wrap-report.md`.
 - **Large programs, and limits by the memory there is** (2026-12-23,
   `program-size`):
   - Exec and spawn read a program's headers and notes, and no longer the

@@ -800,7 +800,7 @@ unsafe fn tcpRfc5961(reason: *mut *CChar) -> bool {
     let rcvNxt = p.rcvNxt;
     let sndNxt = p.sndNxt;
     // A reset inside the window but not at rcv_nxt: a challenge, no reset.
-    injectTcp(6021, me.port, rcvNxt + 1000, sndNxt, TH_RST, 0);
+    injectTcp(6021, me.port, rcvNxt.wrappingAdd(1000), sndNxt, TH_RST, 0);
     if (!waitUntil(Pred.ChallengeAcks(t0.challengeAcks, 1), 5000)) {
         return failed(reason, "check failed: net-tcp-rfc5961: the in-window reset is challenged\0");
     }
@@ -808,7 +808,7 @@ unsafe fn tcpRfc5961(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-tcp-rfc5961: and the connection stays\0");
     }
     // A SYN inside the window: a challenge, no reset.
-    injectTcp(6021, me.port, rcvNxt + 10, sndNxt, TH_SYN, 0);
+    injectTcp(6021, me.port, rcvNxt.wrappingAdd(10), sndNxt, TH_SYN, 0);
     if (!waitUntil(Pred.ChallengeAcks(t0.challengeAcks, 2), 5000)) {
         return failed(reason, "check failed: net-tcp-rfc5961: the in-window SYN is challenged\0");
     }
@@ -816,7 +816,7 @@ unsafe fn tcpRfc5961(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-tcp-rfc5961: and the connection stays after the SYN\0");
     }
     // An ACK for data never sent: a challenge, not processed.
-    injectTcp(6021, me.port, rcvNxt, sndNxt + 100000, TH_ACK, 0);
+    injectTcp(6021, me.port, rcvNxt, sndNxt.wrappingAdd(100000), TH_ACK, 0);
     if (!waitUntil(Pred.ChallengeAcks(t0.challengeAcks, 3), 5000)) {
         return failed(reason, "check failed: net-tcp-rfc5961: the ACK for unsent data is challenged\0");
     }
@@ -1272,7 +1272,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
     if (m.isNull()) {
         return failed(reason, "check failed: net-icmp-limit: a buffer for the message\0");
     }
-    needfrag(m, me.port, seq - 5000);
+    needfrag(m, me.port, seq.wrappingSub(5000));
     let good = m_copypacket(m as *mbuf);
     if (good.isNull()) {
         return failed(reason, "check failed: net-icmp-limit: a copy of the message\0");
