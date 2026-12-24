@@ -177,7 +177,8 @@ Calls 23–31 translate to `kernel-services/network/socket.c` (`ksock_*`,
 `kernel/core/log.c` (`klog_copy`) and a static table of read-only values
 in `native.c` (`sysctl`). `sys_spawn` copies the whole request (path,
 `argv`, `envp`, handle map, optional `cwd`) into one kernel allocation
-before anything else runs; `sys_fstat` accepts every I/O object with a
+before anything else runs, each byte of the request once: the checks hold
+for what is used, whatever another thread writes there meanwhile; `sys_fstat` accepts every I/O object with a
 `stat` operation; every path system call resolves relative paths from
 `process_current()->cwd`; blocking calls (`read` on the console or a
 pipe, `write` on a full pipe, `wait`, `sleep_ns`, the socket waits) use

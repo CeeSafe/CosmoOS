@@ -16,6 +16,7 @@ system calls and check each result. Commands are as in
 | Access guard | the same suite on a CPU model with SMAP (x86-64) or PAN (`cortex-a76`); the harness requires `selftest: uaccess-guard: guard live` | `make test-guard`, `make ARCH=aarch64 test-guard` |
 | Release | the boot only: `SELFTEST` is 0 for release builds, so none of the self-tests above is compiled | `make BUILD=release test` |
 | Host (ASan/UBSan) | `test_cred` (`cred_has` and the privilege rules the handlers call) | `make host-test` |
+| Host (ASan/UBSan) | `test_spawn_request`: `SYS_spawn`'s request, which changes after each read of it: every pair of flag sets, each byte read once, the older structs' sizes | `make host-test`; `tools/spawn-request-probe.py [--old]` |
 
 There is no host test of the dispatcher, the filter or `uaccess.cee`; they
 are exercised only in the guest.

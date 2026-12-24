@@ -450,8 +450,13 @@ unsafe fn spawn(a: *mut syscall_args) -> i64 {
         else if ((req.flags & COSMO_SPAWN_SETPGID) != 0) COSMO_SPAWN_SIZE_V3
         else if ((req.flags & COSMO_SPAWN_SETROOT) != 0) COSMO_SPAWN_SIZE_V2
         else COSMO_SPAWN_SIZE_V1;
-    if (want > COSMO_SPAWN_SIZE_V1 && copy_from_user(rp as *mut void, arg(a, 0), want) != 0) {
-        return -EFAULT as i64;
+    // Only what the first copy left: a second one of the fields just checked could bring others, which another thread of
+    // the caller's wrote in between.
+    if (want > COSMO_SPAWN_SIZE_V1) {
+        let rest = (rp as *mut u8).add(COSMO_SPAWN_SIZE_V1) as *mut void;
+        if (copy_from_user(rest, arg(a, 0) + COSMO_SPAWN_SIZE_V1 as u64, want - COSMO_SPAWN_SIZE_V1) != 0) {
+            return -EFAULT as i64;
+        }
     }
     if ((req.flags & COSMO_SPAWN_DROPPRIV) != 0 && (req.privDrop & (COSMO_PRIV_ALL ^ 0xFFFFFFFF)) != 0) {
         return -EINVAL as i64;

@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 11 | 1 | 2 | 14 |
+| Security and isolation | 0 | 10 | 1 | 2 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **23** | **46** | **109** | **220** |
+| **all** | **42** | **22** | **46** | **109** | **219** |
 
 ## Block devices
 
@@ -356,7 +356,7 @@ Open lines (struck lines are not counted):
 - **SEC-11** usability, L. Container tooling over the existing primitives (with syscall filtering); Docker/Kubernetes compatibility after it.
 - **SEC-12** nice-to-have, S. No supplementary groups at login (`initgroups`).
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
-- **SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).
+- ~~**SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).~~ Done by the `spawn-once` unit: each byte is read once; `tools/spawn-request-probe.py`.
 - **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1, 0.95.67 and 0.95.69 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
 - ~~**SEC-19** security, S. On AArch64 a program's `brk` instruction panicked the kernel: any user could stop the machine.~~ Found and fixed 2026-12-23 (docs/audit/2026-12-23-user-breakpoint-report.md).
 - ~~**SEC-21** security, S. A Linux program confined to a process domain could signal processes outside it, those of its own user or, with the privilege, anyone's: the Linux personality's `kill`, `tgkill` and `tkill` asked for the credentials and not for the domain, as the native `kill` does; `capget` read their privileges.~~ Done by the `domain-signals` unit; `tools/domain-signals-probe.py`.
