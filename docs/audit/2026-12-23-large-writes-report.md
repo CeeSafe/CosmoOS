@@ -22,7 +22,8 @@ its number of runs.
   file block belongs to, one step per 253 runs.
 - `setExtentInBlock` changes that block's runs alone when it is already the
   transaction's own copy and the result fits. The rule that changes the runs
-  (`putRun`) is the one the whole map goes through.
+  (`changeRuns`) is the one the whole map goes through, and a tree's leaf
+  (CFS-40), which came into `main` while this was reviewed.
 - Everything else takes the old way, which stays the definition of the
   result.
 

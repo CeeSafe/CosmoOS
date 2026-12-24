@@ -65,6 +65,10 @@ extern "C" {
         test_no_raise: bool;
         @cfg("CONFIG_SELFTEST")
         test_max_extents: u32;
+        @cfg("CONFIG_SELFTEST")
+        test_map_fanout: u32;
+        @cfg("CONFIG_SELFTEST")
+        test_no_tree: bool;
     }
     struct cfs_inode {
         ino: u64;
@@ -203,6 +207,22 @@ unsafe fn testSetMaxExtents(mnt: *mut mount, n: u32) {
         if (!fs.isNull()) {
             let f = Ptr.toBorrowMut(fs);
             f.test_max_extents = n;
+        }
+    }
+}
+
+/// Test seams of a map kept as a tree (cosmofs_internal.h): `fanout` is what a leaf takes before it splits (0 for
+/// all that fits; an index block then takes four), and `noTree` has the pool refuse a tree, as one whose format cannot
+/// be raised does. Nothing in a build without self-tests.
+/// Safety: `mnt` is a mount.
+@export("cosmofs_test_set_map_tree")
+unsafe fn testSetMapTree(mnt: *mut mount, fanout: u32, noTree: bool) {
+    let fs = fsOf(mnt);
+    if (cfg("CONFIG_SELFTEST")) {
+        if (!fs.isNull()) {
+            let f = Ptr.toBorrowMut(fs);
+            f.test_map_fanout = fanout;
+            f.test_no_tree = noTree;
         }
     }
 }

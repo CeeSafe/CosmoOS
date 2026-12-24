@@ -76,6 +76,7 @@ EXT_COMPRESSED = 1 << 31
 K_IMAP1, K_IMAP0, K_INODES, K_ALLOCIDX, K_BITMAP, K_EXTENTS = 1, 2, 3, 4, 5, 6
 K_CSUMIDX, K_CSUM, K_SNAPLIST, K_DEADLIST, K_MEMBERS = 7, 8, 9, 10, 11
 K_FREELOG, K_ORPHAN, K_SNAPLIST2, K_ROLLBACK = 13, 14, 15, 16
+K_EXTIDX, MAP_LEVELS = 19, 6   # a file's map as a tree (format version 16)
 ROLLBACK_MAGIC = 0x42524643
 ROOT_TYPE = uuidlib.UUID("c9b09224-e00d-418e-846a-9f1d9a61bfd5")
 SS = 512
@@ -390,16 +391,35 @@ class Pool:
         self.seal(ib, b)
 
     # files and directories
+    def leaf_runs(self, b):
+        return [[s, c, l] for s, c, l in (struct.unpack_from("<QII", b, MHDR + 8 + 16 * i)
+                                          for i in range(EXTENTS_PER_BLOCK)) if c]
+
+    def tree_runs(self, at, want):
+        """The runs under the index block `at` of a map kept as a tree (format version 16), whose level must be
+        `want` (0: the root, which says its own)."""
+        b = self.meta(at, K_EXTIDX)
+        level = struct.unpack_from("<I", b, MHDR)[0]
+        if not 1 <= level <= MAP_LEVELS or (want and level != want):
+            raise Bad(f"block {at:#x} is not an index block of a file's map at its level")
+        runs = []
+        for i in range(EXTENTS_PER_BLOCK):
+            child = struct.unpack_from("<Q", b, MHDR + 8 + 16 * i)[0]
+            if not child:
+                break
+            runs += self.tree_runs(child, level - 1) if level > 1 else self.leaf_runs(self.meta(child, K_EXTENTS))
+        return runs
+
     def all_runs(self, inode):
         runs = [list(d) for d in inode.direct if d[1]]
+        first = inode.direct[0][1]
+        if self.v >= 16 and inode.indirect and not (first & 0xFFFF if first & EXT_COMPRESSED else first):
+            return self.tree_runs(inode.indirect, 0)   # cosmofs_internal.h's cfs_map_is_tree
         at, guard = inode.indirect, 0
         while at and guard < 32:
             b = self.meta(at, K_EXTENTS)
             nxt = struct.unpack_from("<Q", b, MHDR)[0]
-            for i in range(EXTENTS_PER_BLOCK):
-                s, c, l = struct.unpack_from("<QII", b, MHDR + 8 + 16 * i)
-                if c:
-                    runs.append([s, c, l])
+            runs += self.leaf_runs(b)
             at, guard = nxt, guard + 1
         return runs
 

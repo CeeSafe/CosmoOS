@@ -291,6 +291,25 @@ void cfs_prep_release(struct cfs *fs, struct cfs_prep *p)
 #define MODEL_DATA (1ull << 22)    /* where the long file's pool blocks begin, past any of its map's */
 static uint64_t g_freed_sum, g_freed_n;
 
+/* The digest is the list's, as the C wrote it: no pool here is at version 16, and every pool here keeps the bound as
+ * a pool that cannot be raised does (test_no_tree, the seam: this test is built with the self-tests' seams for it), so
+ * a map past the bound is refused as it was and no tree is made or met (tests/host/test_cfsmap.c has the trees). */
+int cfs_map_raise(struct cfs *fs)
+{
+    (void)fs;
+    EXPECT(false);
+    return -EFBIG;
+}
+
+int cfs_buf_new(struct cfs *fs, uint32_t kind, struct cfs_buf **out)
+{
+    (void)fs;
+    (void)kind;
+    (void)out;
+    EXPECT(false);
+    return -EIO;
+}
+
 void cfs_free_block_deferred(struct cfs *fs, uint64_t blk)
 {
     EXPECT(fs == &g_fs);
@@ -736,6 +755,7 @@ static void round_(void)
     g_fs.nmembers = 1;
     g_fs.gen = 10 + pick(10);
     g_fs.sb.version = 4 + pick(12);
+    g_fs.test_no_tree = true;
     g_fs.have_key = pick(5) != 0;
     build_map();
     unsigned ops = 1 + pick(8);
@@ -848,6 +868,7 @@ static void test_long_file(void)
     g_fs.nmembers = 1;
     g_fs.gen = 5;
     g_fs.sb.version = 12;
+    g_fs.test_no_tree = true;      /* the list, up to its bound */
     g_in.ino = 9;
     g_in_place = 0;
     long live = g_live;

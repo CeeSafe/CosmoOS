@@ -89,6 +89,43 @@ the CeeSafe's. "keyslot lanes" holds a passphrase slot to Argon2id's
 2^24 - 1 lanes, so `8 * lanes` cannot wrap into a memory cost every slot
 meets. `CFSPARSE_BENCH=records` times each decoder alone.
 
+## A file's map (`tests/host/test_cfsmap.c`)
+
+`cosmofs_data.cee` on the host, built with the self-tests' seams
+(`CONFIG_SELFTEST` 1), against a model: one word for each logical block,
+the pool block it is mapped to or the compressed record it is part of.
+The model knows nothing of runs, lists, leaves or index blocks. The
+block cache, the allocator and the checksum entries are the test's; the
+run checks (`cfsparse`) and CRC32C are the real ones.
+
+| Test | Asserts |
+|---|---|
+| `map_deep` | six files, each from empty: 20,000 single blocks, aligned plain runs of eight, compressed records, truncates and lookups where a generator says, on a map whose list holds 40 runs, whose leaves hold 32 and whose index blocks 4. Before each call the model says what must come out: where a block is, which blocks the change releases (each once) and which it must not. Every map becomes a tree, the deepest of five levels; this file's own reader walks the whole map every so often (levels, spans, order, each leaf's fill, every run against the model) and holds the metadata blocks the code keeps to exactly the ones the walk reached |
+| `map_full_size` | the same with no seam, 50,000 operations: a list to 4096 runs, then a tree of leaves of 253 |
+| `map_faults` | the same with reads, the set-aside, new blocks, the format's raise and `kmalloc` failing now and then (12,566 failures in 100,000 operations, on pools of versions 11 to 16): a change that fails releases nothing, leaves the map and the model as they were and the pool at the version it had; a truncate of a tree that fails has released only blocks past the cut, and each is gone from the map |
+| `map_no_tree` | a pool below version 11, one encrypted below 14, and the seam that stands for either, at 15 and at 16: the change that would pass 40 runs is refused `-EFBIG`, the map still a list of 40 runs, the version as it was |
+| `map_damage` | a tree with one thing wrong, thirteen ways (a level, a second entry at its block's span's start, entries out of order, an unaligned entry, a child of the wrong kind, an empty leaf, a run outside its leaf's span, runs out of order, a root of the wrong kind, a leaf with a chain, a level's and an entry's reserved word, a child outside the pool): a lookup, a change and a count through it are each `-EIO`, nothing released |
+| `map_first_entry` | every index block's first entry given another `lblk` (it is not used): every lookup answers as before, and changes below what the entries say are taken |
+| `map_ends` | the last logical block there is, in a list and in a tree; a run that would pass it is `-EFBIG` |
+
+The five functions that tell a map's shape (`cfs_max_extents`,
+`cfs_map_tree_possible`, `cfs_map_is_tree`, `cfs_map_leaf_runs`,
+`cfs_map_index_entries`) are `cosmofs_data.cee`'s; the host tests of the
+units that only call them link `tests/host/cfs_mapshape.c`, the same
+rules in C, and `test_cfsmap` and `test_cfsdata` run the real ones.
+
+`tests/host/test_cfsdata.c` still holds the list's code to the digest of
+the C it replaced (versions 4 to 15, every pool there one that keeps
+the bound, by the seam: no tree is made). `tests/host/test_cfsfile.c`'s
+digest was recorded again when a truncate whose cut fails began to
+store the inode (`truncate_fails` is the test of it; with that one call
+taken out the digest is the C's). Four other digests (`test_cfsbuf`, `test_cfscore`,
+`test_cfsformat`, `test_cfsparse`'s mount records) were recorded again
+when `CFS_VERSION` became 16: with the constant put back to 15 and
+nothing else changed, each was still the digest of the C
+(`test_cfscore`'s also holds the line `cosmofs_init` logs, which names
+the version and carries the marker).
+
 ## Target self-tests
 
 All are registered in `kernel/core/selftest.c` and run in debug builds.
@@ -197,6 +234,8 @@ writeback thread off so that generation counts are exact.
 | `cosmofs-mirror-stale` | the stale device is the one labelled copy 0: the mount passes over it and comes up degraded with correct reads |
 | `cosmofs-compress` | 32 compressible blocks stored in fewer, 32 incompressible stored as they are; a page rewritten inside a record; a partial page; eight incompressible pages over a record, which then goes whole before plain blocks replace it (S7; `tools/cosmofs-record-fallback-probe.py`); truncation into a record and re-extension reading zeros; a clean scrub |
 | `cosmofs-extent-fail` | CF16, CF17: one `set_extent` of a write-back fails with `-ENOMEM` and with `-EFBIG` (`FI_COSMOFS_EXTENT_NOMEM`/`FBIG`) over plain blocks (the fifth), over a compressed record (its own mapping), on an encrypted pool, and inside a record the plain fallback dropped (the third block); every block the open inode maps verifies (`cosmofs_test_verify_file`), the retry writes the pages left dirty, a remount reads the file back with no checksum failure and a clean scrub; the dropped record abandons the transaction and reads back whole (`tools/cosmofs-extent-fail-probe.py`); `evict`: the plain rewrite released with every `set_extent` failing, so its pages are dropped, then a commit: `cosmofs_check` finds no leaked and no free-in-use block and the first four pages read back new after a remount (`tools/cosmofs-partial-write-probe.py`) |
+| `cosmofs-map-tree` | CFS-40, CF35, with the format's own leaves and index blocks and a list of 256 runs (`cosmofs_test_set_max_extents`, the one seam, there before the tree: filling the format's 4096 took 13 s of a debug boot): 1500 pages, each at the start of a record's place and so a run of its own, written to one file and committed every 256 (before version 16 the write that would pass the list was refused `-EFBIG`); the map counts 1500 runs or more; 115 of the pages written over; after a remount the size, every page and holes between; the check clean and the scrub with nothing unrecoverable; a cut in the middle of a page in the middle of the map (751 runs, the page's first half kept), 199 pages written past it, and the file emptied (no run, the check clean: no block that nothing reaches) |
+| `cosmofs-map-deep` | CF35 on a mount whose seams make a list of 40 runs, leaves of 32 and index blocks of 4 (`cosmofs_test_set_max_extents`, `cosmofs_test_set_map_tree`): an 8 MiB file written in single pages of noise and compressible records where a generator says, a commit every 60 writes, each block held to what the test knows of it (every block read three times, one in four elsewhere); after 1000 writes a tree of at least three levels over more than 512 runs (`cosmofs_test_map_levels`); the same after a remount; 200 writes under a snapshot, the check and the scrub clean, the snapshot deleted; 100 writes whose transaction the unmount drops (`cosmofs_test_discard_on_unmount`): the file is the one last committed; a cut inside a record's place and 120 more writes; the root's level raised and its second entry put at block 0 (`COSMOFS_CORRUPT_MAP_LEVEL`, `_ORDER`): a read is `-EIO`, the check reports `dir_bad`, and with the transaction dropped the file reads whole; emptied, no run and no level |
 | `cosmofs-crypt` | plaintext absent from the disk; wrong key `-EKEYREJECTED`; a bent block refused; a keyless scrub reads and repairs; rotation (`cosmofs_rekey`) keeps files readable; a keyless remount refuses lookups (`-ENOKEY`); eight writes of one block give eight ciphertexts; a block moved to another offset is refused. On an unseeded boot it instead asserts that the encrypted format is `-EAGAIN` and the device untouched |
 
 ### The structural check and `/dev/fsctl`
@@ -558,6 +597,10 @@ one case).
   worktree; the case's self-test then fails at its stated check
   (`root-type`: the kernel stops at the VFS assertion before the test
   reports; `scrub-open`: `cosmofs-compress` fails with it).
+- `tools/cosmofs-file-map-probe.py [--old] [--arch ...]`: `--old` builds
+  the tree as it was when `cosmofs-map-tree` was added and the map was
+  still a list, in a throwaway worktree; the self-test then fails at the
+  write that would pass the list.
 - `tools/b1-rollback-probe.py [--old] [--arch ...]`: `--old` commits a
   rollback's record on its own before its safety snapshot, in a
   throwaway worktree; `cosmofs-rollback-atomic` then fails at its
@@ -582,8 +625,26 @@ one case).
   (`cosmofs-version-compress`).
 - No test drives `cosmofs_format_encrypted` concurrently with another
   format (the key passes through an unlocked global).
-- Files beyond `CFS_MAX_EXTENTS` runs, and files near the checksum
-  index's limit (516128 blocks, or 64516 encrypted), are not exercised.
+- Files near the checksum index's limit (516128 blocks, or 64516
+  encrypted) are not exercised.
+- A tree at the format's own sizes has one index level in every test
+  (two need more than 48,000 runs); the deeper trees are made with the
+  seams. Nothing measures what a tree costs in time.
+- No self-test fills the format's own list of 4096 runs in a kernel:
+  that took 13 s of a debug boot, when a list's change cost as much as the
+  list has runs (CFS-36, which has gone since). `map_full_size` does it on the host, and
+  `cosmofs-map-tree` in its first form (no seam, 4400 pages) passed in a
+  debug boot on x86-64 under QEMU on 2026-12-23.
+- A truncate of a tree that fails part way is tested in two halves: the
+  map it leaves (`map_faults`) and the inode stored (`truncate_fails`,
+  against a stub). No test fails one in a kernel.
+- No test takes an entry out of the front of an index block: only a
+  truncate empties a leaf, and it works from the end. What that leaves
+  (a first entry whose `lblk` is not its span's start) is tested as a
+  shape (`map_first_entry`), not as the result of an operation.
+- That a kernel which reads version 15 at most refuses a version-16 pool
+  is the decoders' rule (`test_cfsparse`: a version above `CFS_VERSION`
+  is refused); no test boots an older kernel on a newer pool.
 - The resilver is tested on RAM devices with the thread held and driven
   by the test (`cosmofs_test_resilver_run`); the thread's own pacing and
   a resilver racing a writer on a real disk are `make test-mirror`'s.

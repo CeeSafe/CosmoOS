@@ -232,20 +232,19 @@ struct cfs {
 #endif
 #if CONFIG_SELFTEST
     unsigned test_max_extents;  /* test seam: a lower run bound than CFS_MAX_EXTENTS; 0 for none */
+    unsigned test_map_fanout;   /* test seam: the runs a tree's leaf takes before it splits; 0 for all that fit */
+    bool test_no_tree;          /* test seam: the pool refuses a tree, as one whose format cannot be raised */
 #endif
 };
 
-/* Runs an inode may have: CFS_MAX_EXTENTS, or a self-test's lower bound
- * on its own mount, so a test reaches the bound in a few records. */
-static inline unsigned cfs_max_extents(const struct cfs *fs)
-{
-#if CONFIG_SELFTEST
-    if (fs->test_max_extents != 0)
-        return fs->test_max_extents;
-#endif
-    (void)fs;
-    return CFS_MAX_EXTENTS;
-}
+/* A file's map (cosmofs_data.cee; design.md, "Format version 16"): the runs a list holds on this mount; whether the
+ * pool can hold a tree, at 16 or raised to it (read without fs->lock: the version only rises); whether an inode's map
+ * is one; and what a leaf and an index block of one take before they split. */
+unsigned cfs_max_extents(const struct cfs *fs);
+bool cfs_map_tree_possible(const struct cfs *fs);
+bool cfs_map_is_tree(const struct cfs *fs, const struct cfs_inode *in);
+unsigned cfs_map_leaf_runs(const struct cfs *fs);
+unsigned cfs_map_index_entries(const struct cfs *fs);
 
 #define CFS_WB_POLL_MS       50u
 #define CFS_WB_DIRTY_BUFS    64u
@@ -716,12 +715,14 @@ int cfs_snap_by_name(struct cfs *fs, const char *name, size_t len, struct cfs_sn
  * the pool to format 15 when it needs long names (-ENAMETOOLONG when it
  * cannot). Under the tree's write lock, before anything is allocated. */
 int cfs_names_allow(struct cfs *fs, size_t len);
+int cfs_map_raise(struct cfs *fs); /* to 16, for a map as a tree; -EFBIG on a pool that cannot be raised */
 /* cosmofs_data.c, for the directories and the files: how many runs an
  * inode has; run `ne` set over what was there (the displaced block of a
  * one-block run in *old); a data or directory block written copy-on-write
  * with its checksum or seal; and `n` blocks from `lblk0` written as plain
  * runs or, with `compress`, as compressed records where they shrink. */
 int cfs_extents_count(struct cfs *fs, const struct cfs_inode *in, unsigned *out);
+int cfs_map_levels(struct cfs *fs, const struct cfs_inode *in, unsigned *out); /* a tree's index levels; 0: a list */
 int cfs_set_extent(struct cfs *fs, struct cfs_inode *in, const struct cfs_extent *ne, uint64_t *old);
 int cfs_data_write_block(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, const void *buf,
                          enum cfs_alloc_class cls);

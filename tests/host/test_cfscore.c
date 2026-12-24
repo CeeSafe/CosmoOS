@@ -46,7 +46,7 @@ _Static_assert(COSMO_FSCTL_STAGE_SUPER == 1 && COSMO_FSCTL_STAGE_MEMBERS == 2 &&
                    COSMO_FSCTL_STAGE_ROOT == 8,
                "cosmofs_core's fsctl.h stages");
 _Static_assert(CFS_BLOCK == 4096 && CFS_MHDR_SIZE == 32 && CFS_BITS_PER_BITMAP == 32512 && CFS_SUPER_A == 0 &&
-                   CFS_SUPER_B == 1 && CFS_VERSION_MIN == 2 && CFS_VERSION == 15 && CFS_ROOT_INO == 1 &&
+                   CFS_SUPER_B == 1 && CFS_VERSION_MIN == 2 && CFS_VERSION == 16 && CFS_ROOT_INO == 1 &&
                    CFS_TYPE_DIR == 2 && CFS_KIND_ALLOCIDX == 4 && CFS_KIND_BITMAP == 5 && CFS_KIND_KEYS == 12 &&
                    CFS_LABEL_MAX == 16 && CFS_DVA_VDEV_SHIFT == 56 && CFS_WB_POLL_MS == 50 &&
                    CFS_WB_DIRTY_BUFS == 64 && CFS_WB_PENDING == 512 && CFS_WB_DIRTY_PAGES == 256 &&
@@ -61,8 +61,12 @@ _Static_assert(sizeof(struct cfs_super) <= 21 * 8 && sizeof(struct cfs_mac) <= 5
                "cosmofs_core.cee's stack slots");
 
 /* The digest of the C (cosmofs_core.c, 2026-11-07), which the CeeSafe port gave, until statfs reported the members'
- * blocks rather than the linear span (roadmap 1.3 R2, 2026-11-18): the only change in what the rounds see. */
-#define CORE_DIGEST 0x2756f4329f66990bull
+ * blocks rather than the linear span (roadmap 1.3 R2, 2026-11-18): the only change in what the rounds see.
+ * The number is the one recorded when CFS_VERSION became 16 (CFS-40, 2026-12-23), which changes what the rounds see
+ * only where a version is compared with the newest the kernel reads, and in the line cosmofs_init logs, which names
+ * that version and carries the marker cosmofs-format-max=16: with the constant and the line put back to 15 and nothing
+ * else changed, the digest was still the C's (0x2756f4329f66990b). */
+#define CORE_DIGEST 0x2ce2aeb6ca7d0839ull
 #define ROUNDS 6000u
 #define SEED 0xC05E0F5A2026C0DEull
 

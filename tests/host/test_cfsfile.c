@@ -37,8 +37,11 @@ _Static_assert(CFS_BLOCK == 4096 && CFS_RECORD_BLOCKS == 8 && CFS_COMPRESS_NONE 
 _Static_assert(sizeof(struct cfs_extent) <= 2 * 8 && sizeof(struct cfs_inode) <= 32 * 8,
                "cosmofs_file.cee's stack slots");
 
-/* The digest of the C (cosmofs_file.c, 2026-11-07), which the CeeSafe port gives. */
-#define FILE_DIGEST 0xde01af8468dcf4ccull
+/* The digest of the C (cosmofs_file.c, 2026-11-07) was 0xde01af8468dcf4cc, and the CeeSafe port gave it until
+ * 2026-12-23, when a truncate whose cut fails began to store the inode (test_truncate_fails says why): that one more
+ * call of cfs_vnode_inode_sync in the rounds where the cut fails is the whole difference, and with the call taken out
+ * again the digest is the C's. */
+#define FILE_DIGEST 0xe3bf6903448de205ull
 #define ROUNDS 6000u
 #define SEED 0xF11EF11E2026F11Eull
 
@@ -261,9 +264,12 @@ int cfs_data_write_block(struct cfs *fs, struct cfs_inode *in, uint64_t lblk, co
     return rc;
 }
 
+static unsigned g_inode_syncs;   /* the times the open inode was stored */
+
 int cfs_vnode_inode_sync(struct cfs *fs, struct vnode *vn)
 {
     EXPECT(fs == &g_fs && vn == &g_vn && g_locked == 1);
+    g_inode_syncs++;
     note(23, vn->size);
     return chance(20) ? -EIO : 0;
 }
@@ -302,6 +308,15 @@ void cfs_unlock_tree(struct cfs *fs)
     mutex_unlock(&fs->lock);
 }
 
+/* cosmofs_test_map_levels is not called here: the file's map is this test's, and a list. */
+int cfs_map_levels(struct cfs *fs, const struct cfs_inode *in, unsigned *out)
+{
+    (void)fs;
+    (void)in;
+    *out = 0;
+    return 0;
+}
+
 int cfs_extents_count(struct cfs *fs, const struct cfs_inode *in, unsigned *out)
 {
     EXPECT(fs == &g_fs && g_locked == 1);
@@ -314,9 +329,20 @@ int cfs_extents_count(struct cfs *fs, const struct cfs_inode *in, unsigned *out)
     return 0;
 }
 
+/* For test_truncate_fails: the cut fails part way, with the open inode changed as a tree's cut changes it (its root
+ * copied), and with the transaction abandoned when g_cut_abandons. */
+static int g_cut_fails;
+static bool g_cut_abandons;
+
 int cfs_truncate_blocks(struct cfs *fs, struct cfs_inode *in, uint64_t keep)
 {
     EXPECT(fs == &g_fs && g_locked == 1);
+    if (g_cut_fails != 0) {
+        in->indirect = CFS_DVA(0, 4242);
+        if (g_cut_abandons)
+            fs->failed = g_cut_fails;
+        return g_cut_fails;
+    }
     note(28, keep);
     note(29, in->ino);
     if (chance(15))
@@ -562,10 +588,42 @@ static void test_digest(void)
     EXPECT(g_digest == FILE_DIGEST);
 }
 
+/* A truncate whose cut fails part way has changed the open inode all the same: a tree's leaves go one at a time, each
+ * a change of its own that may copy the root, so `indirect` names a new block and the old one is queued free. The inode
+ * is stored, as after a write-back that fails: left unstored, the next commit writes an inode that names blocks the
+ * same commit frees. The size stays what it was. With the transaction abandoned there is nothing to store. */
+static void test_truncate_fails(void)
+{
+    for (int abandons = 0; abandons < 2; abandons++) {
+        g_rng = SEED + 77;
+        g_faults = false;
+        vnode();
+        struct cfs_vnode *v = g_vn.fs_priv;
+        g_mnt.fs_priv = &g_fs;
+        g_fs.failed = 0;
+        g_vn.type = VNODE_REG;
+        g_vn.size = 100 * CFS_BLOCK;
+        g_vn.pc.nr_dirty = 0;
+        v->snap_tag = 0;
+        g_cut_fails = -ENOSPC;
+        g_cut_abandons = abandons != 0;
+        g_inode_syncs = 0;
+        int rc = cfs_truncate(&g_vn, 10 * CFS_BLOCK);
+        g_cut_fails = 0;
+        EXPECT(rc == -ENOSPC && g_vn.size == 100 * CFS_BLOCK && v->inode.indirect == CFS_DVA(0, 4242));
+        EXPECT(g_inode_syncs == (abandons ? 0u : 1u));
+        EXPECT(g_locked == 0);
+        g_fs.failed = 0;
+        cfs_evict(&g_vn);
+        EXPECT(g_live == 0);
+    }
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "file_digest", test_digest },
+        { "truncate_fails", test_truncate_fails },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

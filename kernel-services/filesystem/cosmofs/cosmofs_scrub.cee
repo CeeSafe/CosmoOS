@@ -102,6 +102,7 @@ extern "C" {
 
     fn cfs_buf_get(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
+    fn cfs_map_is_tree(fs: *cfs, inode: *cfs_inode) -> bool;
     fn cfs_buf_is_dirty(fs: *mut cfs, blkno: u64) -> bool;
     fn cfs_dva_lin(fs: *cfs, dva: u64) -> u64;
     fn cfs_dva_valid(fs: *cfs, dva: u64) -> bool;
@@ -187,6 +188,14 @@ const CFS_KIND_DEADLIST: u32 = 10;
 const CFS_KIND_ROLLBACK: u32 = 16;
 const CFS_KIND_COPYSTATE: u32 = 17;
 const CFS_KIND_CSUMIDX2: u32 = 18;
+const CFS_KIND_EXTIDX: u32 = 19;
+/// A map kept as a tree (format version 16, struct cfs_extidx_block): the levels it may have, and in an index block
+/// its level, then the entries of 16 bytes, `child` first.
+const CFS_MAP_LEVELS: u32 = 6;
+const EXTIDX_ENT: usize = 8;
+const EXTIDX_ENTRY: usize = 16;
+const EXTIDX_LBLK: usize = 8;     // an entry's first logical block, after its child
+const MAP_END: u64 = 0x100000000; // one past the last logical block a map names
 /// Where a block's kind is in its header (struct cfs_mhdr), and where an extent block's and a deadlist block's chain
 /// pointer is in its payload.
 const MHDR_KIND: usize = 4;
@@ -689,6 +698,68 @@ unsafe fn inodeAgain(s: borrow mut Scrub, id: u64, ino: u64, inode: *mut cfs_ino
     return cfs_inode_read_at(s.fs, roots.imapRoot, roots.nextIno, ino, inode) == 0;
 }
 
+/// A map kept as a tree (format version 16): the copies of the index block `blk`, whose level is `want` (0: the root,
+/// which says its own), and of every index block and leaf below it. A level counts down to the leaves, so the walk ends
+/// whatever the blocks name; a block that is not what it should be is the check's to name.
+/// Safety: as paused.
+unsafe fn mapIndex(s: borrow mut Scrub, blk: u64, want: u32, lo: u64, hi: u64) {
+    let fs = s.fs;
+    meta(mut s, blk, CFS_KIND_EXTIDX);
+    if (s.stop) {
+        return;
+    }
+    let idx = get(fs, blk, CFS_KIND_EXTIDX);
+    if (idx.isNull()) {
+        return;
+    }
+    let level = ByteOrder.readU32LE(blockOf(idx), CFS_MHDR_SIZE);
+    if (level == 0 || level > CFS_MAP_LEVELS || (want != 0 && level != want)) {
+        cfs_buf_put(fs, idx);
+        return;
+    }
+    // Copied out, as csum's index is: verifying what is below may evict this block's buffer.
+    let bytes = CFS_EXTENTS_PER_BLOCK as usize * EXTIDX_ENTRY;
+    let copy = kmalloc(bytes, 0) as *mut u8;
+    if (!copy.isNull()) {
+        memcpy(
+            copy as *mut void, Ptr.toBorrow(idx as *cfs_buf).data.add(CFS_MHDR_SIZE + EXTIDX_ENT) as *void, bytes,
+        );
+    }
+    cfs_buf_put(fs, idx);
+    if (copy.isNull()) {
+        tally(mut s, -ENOMEM, 0, 0); // the map's blocks unread: the scrub stops and says so
+        return;
+    }
+    let ents = Slice.fromRaw(copy as *u8, bytes);
+    // Each entry after the first starts above the one before, inside the block's span (the first has the span from
+    // its start), or nothing below this block is walked: the check names it. A block that many entries name is then
+    // walked under one of them at most, and the walk is no longer than the tree is large.
+    var n: usize = 0;
+    var prev = lo;
+    var sound = true;
+    while (sound && n < CFS_EXTENTS_PER_BLOCK as usize && ByteOrder.readU64LE(ents, n * EXTIDX_ENTRY) != 0) {
+        if (n > 0) {
+            let key = ByteOrder.readU32LE(ents, n * EXTIDX_ENTRY + EXTIDX_LBLK) as u64;
+            sound = key > prev && key < hi;
+            prev = key;
+        }
+        n += 1;
+    }
+    var i: usize = 0;
+    while (sound && i < n && !s.stop) {
+        let child = ByteOrder.readU64LE(ents, i * EXTIDX_ENTRY);
+        if (level > 1) {
+            let from = if (i == 0) lo else ByteOrder.readU32LE(ents, i * EXTIDX_ENTRY + EXTIDX_LBLK) as u64;
+            let to = if (i + 1 < n) ByteOrder.readU32LE(ents, (i + 1) * EXTIDX_ENTRY + EXTIDX_LBLK) as u64 else hi;
+            mapIndex(mut s, child, level - 1, from, to);
+        } else {
+            meta(mut s, child, CFS_KIND_EXTENTS);
+        }
+        i += 1;
+    }
+    kfree(copy as *mut void);
+}
+
 /// One inode's own trees and its data blocks.
 /// Safety: as paused; `from` an inode.
 unsafe fn inode(s: borrow mut Scrub, id: u64, from: *cfs_inode) {
@@ -698,6 +769,10 @@ unsafe fn inode(s: borrow mut Scrub, id: u64, from: *cfs_inode) {
     memcpy(inode as *mut void, from as *void, layoutOf<cfs_inode>().size);
     s.inodeCount += 1;
     var next = inodeOf(inode as *cfs_inode).indirect;
+    if (cfs_map_is_tree(fs as *cfs, inode as *cfs_inode)) {
+        mapIndex(mut s, next, 0, 0, MAP_END);
+        next = 0;
+    }
     var guard: u32 = 0;
     while (next != 0 && guard < CFS_MAX_EXTENTS / CFS_EXTENTS_PER_BLOCK + 2) {
         guard += 1;

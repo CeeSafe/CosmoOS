@@ -4690,3 +4690,31 @@ See the [history index](README.md).
     whatever the test says: a timer took the byte, and every line of that boot's was lost.
   - `tools/loader-serial-probe.py`.
   - Backlog BOOT-17. Report: `docs/audit/2026-12-24-loader-serial-report.md`.
+- **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
+  version 16):
+  - CFS-40: a file's map was a list of at most 4096 runs, loaded and
+    stored whole for each change, so a file written in more separate
+    pieces than that was refused `-EFBIG`: a sparse image, or a virtual
+    machine's disk within the guest's first boot. A map that would pass
+    the list's runs is made a tree now: index blocks (`CFS_KIND_EXTIDX`)
+    over leaves of 253 runs, and a change reads and writes one leaf and
+    the path to it. The first file that needs it raises the pool to 16;
+    a pool that cannot be raised keeps the bound. Invariant CF35; CF33
+    is for the pools that keep the bound.
+  - The check, the scrub, the reachability walk and
+    `tools/cosmofs-damage.py` follow a tree.
+  - `tests/host/test_cfsmap.c` (both shapes against a model, with
+    failures and thirteen kinds of damage), `cosmofs-map-tree` (1500
+    runs past a list of 256), `cosmofs-map-deep` (three levels, with a
+    remount, a snapshot, a dropped transaction, a cut and a broken
+    root); `tools/cosmofs-file-map-probe.py`.
+  - An independent review found a truncate of a tree that failed part
+    way leaving the stored inode with a root the commit freed:
+    `cfs_truncate` stores the inode now (`truncate_fails`).
+  - Not as planned: no links between leaves, the shape told by the inode
+    alone, and the conversion at the old bound (design.md, "What differs
+    from the plan").
+  - Backlog CFS-40 closed; CFS-39 narrowed; CFS-36 and CFS-38 stay open
+    with what a lower conversion point would cost; CFS-42 opened (the
+    metadata a scattered write-back takes is not charged at the write).
+  - Report: `docs/audit/2026-12-23-cosmofs-file-map-report.md`.

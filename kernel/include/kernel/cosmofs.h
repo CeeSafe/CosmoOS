@@ -207,7 +207,6 @@ struct cosmofs_dev_report {
     uint64_t replayed_frees;
     char rollback_target[32];
 };
-struct blkdev;
 int cosmofs_check_dev(struct blkdev *bd, unsigned flags, struct cosmofs_check_report *rep,
                       struct cosmofs_dev_report *dev);
 
@@ -341,13 +340,12 @@ void cosmofs_test_set_writeback(struct mount *mnt, bool on);
 struct spool;
 struct spool *cosmofs_test_pool(struct mount *mnt);
 void cosmofs_test_set_writeback_interval(struct mount *mnt, unsigned ms);
-/* Test hook: a lower bound on the runs one inode may have, so a test can
- * reach CFS_MAX_EXTENTS's behaviour in a few records (CFS-32). */
+/* Test hooks for a file's map, its seams and what it holds now: docs/kernel-services/filesystem/cosmofs/api.md. */
 void cosmofs_test_set_max_extents(struct mount *mnt, unsigned n);
-/* Test hook: the runs a cosmofs file's map holds now (-ENOTSUP in a
- * build without self-tests). */
+void cosmofs_test_set_map_tree(struct mount *mnt, unsigned fanout, bool no_tree);
 struct vnode;
 int cosmofs_test_runs(struct vnode *vn, unsigned *n);
+int cosmofs_test_map_levels(struct vnode *vn, unsigned *levels);
 /* Test hook: format at an older on-disk version, to check that this
  * kernel still mounts and writes what an older one wrote. */
 int cosmofs_test_format_version(struct blkdev *bd, unsigned version);
@@ -404,14 +402,13 @@ enum cosmofs_corruption {
     COSMOFS_CORRUPT_DUP_NAME,       /* one name twice in a directory, at two inodes */
     COSMOFS_CORRUPT_CHAIN_CYCLE,    /* an extent chain whose last block names an earlier one */
     COSMOFS_CORRUPT_NAMELEN,        /* an entry whose namelen exceeds its slot */
-    COSMOFS_CORRUPT_EXTENT_OVERLAP, /* a second run covering an lblk the first covers,
-                                     * at a DIFFERENT pool block -- the case block_seen
-                                     * cannot see (next-subsystem-fsck-unchecked.md) */
+    COSMOFS_CORRUPT_EXTENT_OVERLAP, /* a second run over an lblk the first covers, at another pool block */
     COSMOFS_CORRUPT_SNAP_UUID,      /* v12: zero the uuid of the list head's first snapshot */
     COSMOFS_CORRUPT_ROLLBACK_CRC,   /* v12: flip a byte of the rollback record's own checksum */
     COSMOFS_CORRUPT_ROOT_TYPE,      /* the named inode (the root, 1) says it is a regular file */
     COSMOFS_CORRUPT_LONGNAME_EXTRA, /* v15: the named directory's first long name claims one continuation fewer */
     COSMOFS_CORRUPT_LONGNAME_CONT,  /* v15: that name's head cleared, its continuations left standing alone */
+    COSMOFS_CORRUPT_MAP_LEVEL = 24, COSMOFS_CORRUPT_MAP_ORDER, /* v16, a map's root: its level; its second entry */
 };
 int cosmofs_test_corrupt(struct mount *mnt, enum cosmofs_corruption kind, uint64_t ino, uint64_t *what);
 /* Test hook: where an inode's logical block actually lives, as a DVA;
@@ -421,7 +418,6 @@ int cosmofs_test_block_of(struct mount *mnt, uint64_t ino, uint64_t lblk, uint64
 /* Test hook (CF16): read and verify every block of an open file through
  * the map and checksums its in-memory inode holds; `*bad` counts the
  * failures. Debug builds only. */
-struct vnode;
 int cosmofs_test_verify_file(struct vnode *vn, uint64_t *bad);
 #endif
 /* Test hook: free blocks on one member, or UINT64_MAX past the last. */

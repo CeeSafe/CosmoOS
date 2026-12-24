@@ -7,6 +7,10 @@
 // there, truncation, the copy-on-write write of a data or directory block with its checksum or seal, and the write of
 // a record's worth of blocks, compressed where it shrinks.
 //
+// From format version 16 a map that would pass the runs the list holds is a tree instead (design.md, "The map as a
+// tree"): index blocks (CFS_KIND_EXTIDX) over leaves, which are the chain's blocks without the chain. Every operation
+// above takes either shape; a change to a tree reads and writes one leaf and the path to it.
+//
 // struct cfs, the inodes, the runs, the buffers and the set-asides stay C (cosmofs_internal.h, cosmofs_format.h). The
 // runs are handled through pointers to C arrays, the inode, entry and saved entries the C kept on the stack in zeroed
 // slots of words, checked against their C sizes (tests/host/test_cfsdata.c): a CeeSafe local cannot hold C state.
@@ -24,6 +28,12 @@ extern "C" {
     }
     struct cfs_super {
         version: u32;
+        key_root: u64;
+    }
+    struct cfs_extidx_entry {
+        child: u64;
+        lblk: u32;
+        pad: u32;
     }
     struct cfs {
         sb: cfs_super;
@@ -34,6 +44,12 @@ extern "C" {
         last_store_n: u32;
         @cfg("CONFIG_DEBUG")
         fbig_injected: bool;
+        @cfg("CONFIG_SELFTEST")
+        test_max_extents: u32;
+        @cfg("CONFIG_SELFTEST")
+        test_map_fanout: u32;
+        @cfg("CONFIG_SELFTEST")
+        test_no_tree: bool;
     }
     struct cfs_buf {
         blkno: u64;
@@ -75,6 +91,8 @@ extern "C" {
     fn cfs_prep_release(fs: *mut cfs, p: *mut cfs_prep);
     fn cfs_buf_cow_prep(fs: *mut cfs, bp: *mut *mut cfs_buf, slot: *mut u64, p: *mut cfs_prep);
     fn cfs_buf_new_prep(fs: *mut cfs, kind: u32, p: *mut cfs_prep) -> *mut cfs_buf;
+    fn cfs_buf_new(fs: *mut cfs, kind: u32, out: *mut *mut cfs_buf) -> i32;
+    fn cfs_map_raise(fs: *mut cfs) -> i32;
     fn cfs_free_block_deferred(fs: *mut cfs, blk: u64);
     fn cfs_fail(fs: *mut cfs, rc: i32);
     fn cfs_alloc_run(fs: *mut cfs, cls: u32, hint: u64, want: u32, start: *mut u64, got: *mut u64) -> i32;
@@ -94,14 +112,81 @@ extern "C" {
     fn crc32c(data: *void, len: usize) -> u32;
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
-    /// The runs an inode may have: CFS_MAX_EXTENTS, or a self-test's lower bound (an inline function).
-    fn cfs_max_extents(fs: *cfs) -> u32;
     /// faultinject.h's seams: functions in a fault-injection build, inline `false` otherwise.
     enum fi_kind: u32;
     const FI_COSMOFS_EXTENT_NOMEM: fi_kind = 20;
     const FI_COSMOFS_EXTENT_FBIG: fi_kind = 21;
     const FI_COSMOFS_CHAIN_NOMEM: fi_kind = 22;
     fn faultinject_should_fail(kind: fi_kind) -> bool;
+}
+
+// ---- The shape of a map (design.md, "Format version 16") ----
+
+/// The runs an inode's map holds as a list: CFS_MAX_EXTENTS, or a self-test's lower bound on its own mount, so that a
+/// test reaches the bound in a few records.
+/// Safety: `fs` is a filesystem's state.
+@export("cfs_max_extents")
+unsafe fn maxExtents(fs: *cfs) -> u32 {
+    if (cfg("CONFIG_SELFTEST")) {
+        let seam = Ptr.toBorrow(fs).test_max_extents;
+        if (seam != 0) {
+            return seam;
+        }
+    }
+    return CFS_MAX_EXTENTS;
+}
+
+/// Whether this pool can hold a file's map as a tree: it is at version 16, or cfs_map_raise can take it there -- from
+/// 11 on, and from 14 on when it is encrypted, as the raise to 15 asks. On a pool that cannot, the list's bound is a
+/// file's, and CF33 charges its runs at the write. cfs_dirty_check reads this without fs->lock: the version only
+/// rises.
+/// Safety: `fs` is a filesystem's state.
+@export("cfs_map_tree_possible")
+unsafe fn mapTreePossible(fs: *cfs) -> bool {
+    let f = Ptr.toBorrow(fs);
+    if (cfg("CONFIG_SELFTEST")) {
+        if (f.test_no_tree) {
+            return false;
+        }
+    }
+    let version = f.sb.version;
+    return version >= 16 || (version >= 11 && (f.sb.key_root == 0 || version >= 14));
+}
+
+/// Whether an inode's map is a tree: on a version-16 pool, no first direct run and a root. A list fills its direct
+/// runs before it has a chain, so no list reads as one.
+/// Safety: `fs` is a filesystem's state; `inp` an inode.
+@export("cfs_map_is_tree")
+unsafe fn mapIsTree(fs: *cfs, inp: *cfs_inode) -> bool {
+    let inode = Ptr.toBorrow(inp);
+    return Ptr.toBorrow(fs).sb.version >= 16 && inode.indirect != 0 && extCount(inode.direct[0].count) == 0;
+}
+
+/// The runs a leaf of a tree takes before it splits: all that fit, or a self-test's fewer -- 32 at least, so that half
+/// a leaf outnumbers the runs a split moves.
+/// Safety: `fs` is a filesystem's state.
+@export("cfs_map_leaf_runs")
+unsafe fn mapLeafRuns(fs: *cfs) -> u32 {
+    if (cfg("CONFIG_SELFTEST")) {
+        let seam = Ptr.toBorrow(fs).test_map_fanout;
+        if (seam != 0) {
+            return if (seam < 32) 32 else if (seam > CFS_EXTENTS_PER_BLOCK) CFS_EXTENTS_PER_BLOCK else seam;
+        }
+    }
+    return CFS_EXTENTS_PER_BLOCK;
+}
+
+/// The entries an index block takes before it splits: all that fit, or four where a self-test has made the leaves
+/// small.
+/// Safety: `fs` is a filesystem's state.
+@export("cfs_map_index_entries")
+unsafe fn mapIndexEntries(fs: *cfs) -> u32 {
+    if (cfg("CONFIG_SELFTEST")) {
+        if (Ptr.toBorrow(fs).test_map_fanout != 0) {
+            return 4;
+        }
+    }
+    return CFS_EXTENTS_PER_BLOCK;
 }
 
 /// The test seam at the top of cfs_set_extent (cosmofs-extent-fail): an armed rule makes it fail as it can before it
@@ -140,6 +225,8 @@ const CFS_EXTENTS_PER_BLOCK: u32 = 253;
 const CFS_MAX_EXTENTS: u32 = 4096;
 const CFS_PREP_MAX: u32 = 18;
 const CFS_KIND_EXTENTS: u32 = 6;
+const CFS_KIND_EXTIDX: u32 = 19;
+const CFS_MAP_LEVELS: u32 = 6;
 const CFS_RECORD_BLOCKS: u32 = 8;
 const CFS_COMPRESS_LZ4: u32 = 1;
 const CFS_CSUM_POLY1305: u32 = 2;
@@ -158,6 +245,13 @@ const AEAD: usize = 32;
 const PREP_SIZE: usize = 296;
 /// Where a chain block's runs are, after its `next`.
 const EB_EXT: usize = 8;
+/// An index block (struct cfs_extidx_block): where its entries are, after its level; an entry's size, and where in it
+/// its `lblk` is.
+const IX_ENT: usize = 8;
+const IXE: usize = 16;
+const IXE_LBLK: usize = 8;
+/// One past the last logical block a run can name.
+const BLOCKS_END: u64 = 0x100000000;
 
 // ---- Runs ----
 
@@ -262,13 +356,13 @@ unsafe fn extentsLoad(fs: *mut cfs, inp: *cfs_inode, out: *mut *mut cfs_extent, 
         i = 0;
         while (i < CFS_EXTENTS_PER_BLOCK && extCount(run(eb, i).count) != 0) {
             if (k == cap) {
-                let max = cfs_max_extents(fs as *cfs);
+                let max = maxExtents(fs as *cfs);
                 if (cap >= max) {
                     cfs_buf_put(fs, b);
                     kfree(ext as *mut void);
                     return -EFBIG;
                 }
-                let ncap = if (cap * 2 > cfs_max_extents(fs as *cfs)) cfs_max_extents(fs as *cfs) else cap * 2;
+                let ncap = if (cap * 2 > maxExtents(fs as *cfs)) maxExtents(fs as *cfs) else cap * 2;
                 let grown = krealloc(ext as *mut void, ncap as usize * EXT, 0) as *mut cfs_extent;
                 if (grown.isNull()) {
                     cfs_buf_put(fs, b);
@@ -304,7 +398,7 @@ unsafe fn extentsLoad(fs: *mut cfs, inp: *cfs_inode, out: *mut *mut cfs_extent, 
 /// the chain's next block could not be had, half the map new and half old.
 /// Safety: as extentsLoad; `inp` writable; `ext` holds `n` runs.
 unsafe fn extentsStore(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, n: u32) -> i32 {
-    if (n > cfs_max_extents(fs as *cfs)) {
+    if (n > maxExtents(fs as *cfs)) {
         return -EFBIG;
     }
     var left = if (n > CFS_DIRECT) n - CFS_DIRECT else 0;
@@ -417,6 +511,9 @@ unsafe fn extentsStore(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, 
 /// Safety: as extentsLoad; `out` writable.
 @export("cfs_extents_count")
 unsafe fn extentsCount(fs: *mut cfs, inp: *cfs_inode, out: *mut u32) -> i32 {
+    if (mapIsTree(fs as *cfs, inp)) {
+        return treeCount(fs, inp, out);
+    }
     var k: u32 = 0;
     let direct = directOf(inp);
     var i: u32 = 0;
@@ -496,7 +593,7 @@ unsafe fn placeOf(fs: *mut cfs, inp: *cfs_inode, lblk: u64, p: borrow mut Place)
     p.b = 0 as *mut cfs_buf;
     p.n = 0;
     p.total = 0;
-    p.after = 1u64 << 32;
+    p.after = BLOCKS_END;
     p.ours = false;
     var end: u64 = 0;
     let direct = directOf(inp);
@@ -538,7 +635,7 @@ unsafe fn placeOf(fs: *mut cfs, inp: *cfs_inode, lblk: u64, p: borrow mut Place)
             cfs_buf_put(fs, b);
         }
     }
-    good = good && p.total <= cfs_max_extents(fs as *cfs);
+    good = good && p.total <= maxExtents(fs as *cfs);
     if (!good && !p.b.isNull()) {
         cfs_buf_put(fs, p.b);
         p.b = 0 as *mut cfs_buf;
@@ -584,6 +681,17 @@ unsafe fn map(fs: *mut cfs, inp: *cfs_inode, lblk: u64, pblk: *mut u64) -> i32 {
     if (Ptr.toBorrow(inp).indirect == 0) {
         return 0;
     }
+    if (mapIsTree(fs as *cfs, inp)) {
+        // The one leaf that covers `lblk`, read where it is: mapBlock answers for its runs as for a list's.
+        var p = pathNew();
+        var found = treeFind(fs, inp, lblk, mut p);
+        if (found != 0) {
+            return found;
+        }
+        found = mapBlock(ebExt(p.leaf), p.n, lblk, pblk);
+        pathPut(fs, mut p);
+        return found;
+    }
     var p = nowhere();
     if (placeOf(fs, inp, lblk, mut p)) {
         let e = runAt(p.b, p.n, lblk);
@@ -620,6 +728,9 @@ unsafe fn mapExt(fs: *mut cfs, inp: *cfs_inode, lblk: u64, out: *mut cfs_extent)
     }
     if (Ptr.toBorrow(inp).indirect == 0) {
         return 0;
+    }
+    if (mapIsTree(fs as *cfs, inp)) {
+        return treeMapExt(fs, inp, lblk, out);
     }
     var p = nowhere();
     if (placeOf(fs, inp, lblk, mut p)) {
@@ -696,33 +807,36 @@ unsafe fn noteFreed(f: borrow mut Freed, blk: u64) -> bool {
     return true;
 }
 
-/// `n` runs of `ext` copied to `out` with the run `nep` put in, displacing whatever covered its logical range; `m` counts
-/// what is in `out`, at most `n` + 2. A plain run that overlaps is split; a compressed record that overlaps is displaced
-/// whole, because a record is one object and half of one is nothing. Records are aligned to CFS_RECORD_BLOCKS and so is
-/// every range written over them, so a record that hangs out of the range is a map this code did not write: -EIO, rather
-/// than half-freed.
-///
-/// Displaced blocks are noted in `freed`, except for the one block a single-block write replaces, which the caller frees
-/// after its own bookkeeping (that is what `old` is for).
-/// Safety: `ext` holds `n` runs, `out` room for `n` + 2; `nep` a run; `old` null or writable.
-unsafe fn putRun(
+/// The runs of `ext` with `nep` put over [lblk, lblk + count), or with that range only emptied when `nep` is null,
+/// into `out` (room for `n` + 2); `*m` runs come out. A plain run that overlaps the range is split; a compressed record
+/// that overlaps is displaced whole, because a record is one object and half of one is nothing. Records are aligned to
+/// CFS_RECORD_BLOCKS and so is every range written over them, so a record that hangs out of the range is a map this
+/// code did not write: it is refused (-EIO) rather than half-freed. The blocks that stop being named are noted in
+/// `freed`, except the one a single-block write replaces when `old` is given, which goes there.
+/// Safety: `ext` holds `n` runs, `out` has room for `n` + 2; `nep` null or a run; `old` null or writable; `m` writable.
+unsafe fn changeRuns(
     ext: *mut cfs_extent,
     n: u32,
     nep: *cfs_extent,
-    out: *mut cfs_extent,
-    m: borrow mut u32,
-    freed: borrow mut Freed,
+    lblk: u64,
+    count: u64,
     old: *mut u64,
+    out: *mut cfs_extent,
+    mp: *mut u32,
+    freed: borrow mut Freed,
 ) -> i32 {
-    let lblk = Ptr.toBorrow(nep).lblk as u64;
-    let count = extCount(Ptr.toBorrow(nep).count) as u64;
+    var rc: i32 = 0;
+    var m: u32 = 0;
+    var placed = nep.isNull();
     let end = lblk + count;
-    var placed = false;
-    m = 0;
     for (i in 0u32..n) {
+        if (rc != 0) {
+            break;
+        }
         let e = run(ext, i);
+        let ecount = extCount(e.count) as u64;
         let elblk = e.lblk as u64;
-        let eend = runEnd(e);
+        let eend = elblk + ecount;
         if (!placed && lblk < elblk) {
             extCopy(at(out, m), nep);
             m += 1;
@@ -735,7 +849,8 @@ unsafe fn putRun(
         }
         if (extCompressed(e.count)) {
             if (elblk < lblk || eend > end) {
-                return -EIO; // a record straddling the range: not ours to cut
+                rc = -EIO; // a record straddling the range: not ours to cut
+                continue;
             }
             var k: u32 = 0;
             while (k < extPsize(e.count) && noteFreed(mut freed, e.start.wrappingAdd(k as u64))) {
@@ -743,7 +858,7 @@ unsafe fn putRun(
             }
             continue; // displaced whole
         }
-        // In logical order: what of this run lies before the new extent, the new extent itself, then what lies after.
+        // In logical order: what of this run lies before the range, the new run itself, then what lies after.
         if (elblk < lblk) {
             extSet(at(out, m), e.start, truncate<u32>(lblk - elblk), e.lblk);
             m += 1;
@@ -768,12 +883,22 @@ unsafe fn putRun(
             m += 1;
         }
     }
-    if (!placed) {
+    if (rc == 0 && !placed) {
         extCopy(at(out, m), nep); // beyond every run
         m += 1;
     }
-    m = extentsMerge(out, m);
-    return 0;
+    mp.write(m);
+    return rc;
+}
+
+/// Store a list of `n` runs as the inode's map: as the list it is while the list may hold them, and as a tree once it
+/// may not, on a pool that can hold one (-EFBIG on a pool that cannot, which is extentsStore's answer too).
+/// Safety: as extentsStore.
+unsafe fn mapStore(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, n: u32) -> i32 {
+    if (n > maxExtents(fs as *cfs)) {
+        return treeBuild(fs, inp, ext, n);
+    }
+    return extentsStore(fs, inp, ext, n);
 }
 
 /// A map was stored: `n` runs, for whoever counts them (cosmofs_file.cee's noteRuns).
@@ -809,8 +934,9 @@ unsafe fn setExtentInBlock(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, 
     if (simple && rc == 0) {
         let eb = ebExt(p.b);
         var m: u32 = 0;
-        rc = putRun(eb, p.n, nep, out, mut m, mut freed, old);
-        if (rc == 0 && m <= CFS_EXTENTS_PER_BLOCK && p.total - p.n + m <= cfs_max_extents(fs as *cfs)) {
+        rc = changeRuns(eb, p.n, nep, lblk, count, old, out, borrow mut m as *mut u32, mut freed);
+        m = if (rc == 0) extentsMerge(out, m) else m;
+        if (rc == 0 && m <= CFS_EXTENTS_PER_BLOCK && p.total - p.n + m <= maxExtents(fs as *cfs)) {
             memset(eb as *mut void, 0, CFS_EXTENTS_PER_BLOCK as usize * EXT);
             memcpy(eb as *mut void, out as *void, m as usize * EXT);
             let filled = Ptr.toBorrowMut(p.b);
@@ -829,7 +955,8 @@ unsafe fn setExtentInBlock(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, 
     return rc;
 }
 
-/// Put `ne` into the map, as putRun does. Blocks that stop being referenced are freed here, except the one in `old`.
+/// Put `ne` into the map, displacing whatever covered its logical range (changeRuns). Blocks that stop being referenced
+/// are freed here, except the one in `old`.
 /// Safety: as extentsLoad; `inp` writable; `nep` a run; `old` null or writable.
 @export("cfs_set_extent")
 unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *mut u64) -> i32 {
@@ -838,8 +965,12 @@ unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *m
         return rc;
     }
     let count = extCount(Ptr.toBorrow(nep).count) as u64;
-    if (Ptr.toBorrow(nep).lblk as u64 + count > (1u64 << 32)) {
+    let lblk = Ptr.toBorrow(nep).lblk as u64;
+    if (lblk + count > BLOCKS_END) {
         return -EFBIG;
+    }
+    if (mapIsTree(fs as *cfs, inp as *cfs_inode)) {
+        return treeChange(fs, inp, nep, lblk, count, old);
     }
     if (!old.isNull()) {
         old.write(0);
@@ -871,9 +1002,10 @@ unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *m
         return -ENOMEM;
     }
     var m: u32 = 0;
-    rc = putRun(ext, n, nep, out, mut m, mut freed, old);
+    rc = changeRuns(ext, n, nep, lblk, count, old, out, borrow mut m as *mut u32, mut freed);
     if (rc == 0) {
-        rc = extentsStore(fs, inp, out, m);
+        m = extentsMerge(out, m);
+        rc = mapStore(fs, inp, out, m);
         if (rc == 0) {
             for (k in 0u64..freed.n) {
                 cfs_free_block_deferred(fs, freed.blk.add(k as usize).read());
@@ -901,6 +1033,9 @@ unsafe fn setBlock(fs: *mut cfs, inp: *mut cfs_inode, lblk: u64, pblk: u64, old:
 /// record stops existing before its surviving blocks are written again one at a time.
 /// Safety: as setExtent.
 unsafe fn dropRange(fs: *mut cfs, inp: *mut cfs_inode, lblk: u64, count: u64) -> i32 {
+    if (mapIsTree(fs as *cfs, inp as *cfs_inode)) {
+        return treeChange(fs, inp, 0 as *cfs_extent, lblk, count, 0 as *mut u64);
+    }
     var ext = 0 as *mut cfs_extent;
     var n: u32 = 0;
     var rc = extentsLoad(fs, inp as *cfs_inode, borrow mut ext as *mut *mut cfs_extent, borrow mut n as *mut u32);
@@ -915,46 +1050,8 @@ unsafe fn dropRange(fs: *mut cfs, inp: *mut cfs_inode, lblk: u64, count: u64) ->
         kfree(ext as *mut void);
         return -ENOMEM;
     }
-    let end = lblk + count;
     var m: u32 = 0;
-    for (i in 0u32..n) {
-        if (rc != 0) {
-            break;
-        }
-        let e = run(ext, i);
-        let elblk = e.lblk as u64;
-        let eend = elblk + extCount(e.count) as u64;
-        if (eend <= lblk || elblk >= end) {
-            extCopy(at(out, m), at(ext, i) as *cfs_extent);
-            m += 1;
-            continue;
-        }
-        if (extCompressed(e.count)) {
-            if (elblk < lblk || eend > end) {
-                rc = -EIO; // a record hanging out of the range: not ours to cut
-                continue;
-            }
-            var k: u32 = 0;
-            while (k < extPsize(e.count) && noteFreed(mut freed, e.start.wrappingAdd(k as u64))) {
-                k += 1;
-            }
-            continue;
-        }
-        if (elblk < lblk) {
-            extSet(at(out, m), e.start, truncate<u32>(lblk - elblk), e.lblk);
-            m += 1;
-        }
-        let from = if (lblk > elblk) lblk else elblk;
-        let to = if (end < eend) end else eend;
-        var k = from;
-        while (k < to && noteFreed(mut freed, e.start.wrappingAdd(k - elblk))) {
-            k += 1;
-        }
-        if (eend > end) {
-            extSet(at(out, m), e.start.wrappingAdd(end - elblk), truncate<u32>(eend - end), truncate<u32>(end));
-            m += 1;
-        }
-    }
+    rc = changeRuns(ext, n, 0 as *cfs_extent, lblk, count, 0 as *mut u64, out, borrow mut m as *mut u32, mut freed);
     if (rc == 0) {
         m = extentsMerge(out, m);
         rc = extentsStore(fs, inp, out, m);
@@ -1018,6 +1115,13 @@ unsafe fn truncateBlocks(fs: *mut cfs, inp: *mut cfs_inode, keep: u64) -> i32 {
     if (rc != 0) {
         return rc;
     }
+    if (mapIsTree(fs as *cfs, inp as *cfs_inode)) {
+        rc = treeTruncate(fs, inp, keep);
+        if (rc == 0 && keep == 0) {
+            cfs_csum_free(fs, inp);
+        }
+        return rc;
+    }
     var ext = 0 as *mut cfs_extent;
     var n: u32 = 0;
     rc = extentsLoad(fs, inp as *cfs_inode, borrow mut ext as *mut *mut cfs_extent, borrow mut n as *mut u32);
@@ -1070,6 +1174,738 @@ unsafe fn truncateBlocks(fs: *mut cfs, inp: *mut cfs_inode, keep: u64) -> i32 {
         cfs_csum_free(fs, inp);
     }
     return rc;
+}
+
+// ---- The map as a tree (format version 16) ----
+//
+// cosmofs_format.h says what a tree is. What this code keeps beyond that: a change is to one leaf (changeRuns over its
+// runs, as over a list's), which is then written back, split in two when it holds more than a leaf takes, or taken out
+// of the tree when it holds nothing; the index blocks above follow, up to a new root. As with the list (CF17), the
+// half that can fail -- reading the path, setting aside every block the copies and the new blocks need -- comes first
+// and changes nothing.
+
+/// The path from a tree's root to one leaf, every block of it held.
+struct Path {
+    idx: [*mut cfs_buf; 6]; // the index blocks, the root first
+    pos: [u32; 6];          // the entry taken in each
+    cnt: [u32; 6];          // the entries each holds
+    depth: u32;             // how many index blocks
+    leaf: *mut cfs_buf;
+    n: u32;  // the leaf's runs
+    lo: u64; // the leaf's span: its runs lie in [lo, hi)
+    hi: u64;
+}
+
+fn pathNew() -> Path => Path {
+    idx: [0 as *mut cfs_buf; 6], pos: [0u32; 6], cnt: [0u32; 6], depth: 0, leaf: 0 as *mut cfs_buf, n: 0, lo: 0,
+    hi: BLOCKS_END,
+};
+
+/// Safety: `p` holds what treeFind gave it, or nothing.
+unsafe fn pathPut(fs: *mut cfs, p: borrow mut Path) {
+    for (l in 0u32..p.depth) {
+        cfs_buf_put(fs, p.idx[l as usize]);
+        p.idx[l as usize] = 0 as *mut cfs_buf;
+    }
+    p.depth = 0;
+    if (!p.leaf.isNull()) {
+        cfs_buf_put(fs, p.leaf);
+        p.leaf = 0 as *mut cfs_buf;
+    }
+}
+
+/// An index block's level, and the child and `lblk` of its entry `i`.
+/// Safety: `b` holds an index block.
+unsafe fn ixLevel(b: *mut cfs_buf) -> *mut u32 => Ptr.toBorrow(b as *cfs_buf).data.add(CFS_MHDR_SIZE) as *mut u32;
+
+/// Safety: as ixLevel; `i` below CFS_EXTENTS_PER_BLOCK.
+unsafe fn ixChild(b: *mut cfs_buf, i: u32) -> *mut u64 =>
+    Ptr.toBorrow(b as *cfs_buf).data.add(CFS_MHDR_SIZE + IX_ENT + i as usize * IXE) as *mut u64;
+
+/// Safety: as ixChild.
+unsafe fn ixLblk(b: *mut cfs_buf, i: u32) -> *mut u32 =>
+    Ptr.toBorrow(b as *cfs_buf).data.add(CFS_MHDR_SIZE + IX_ENT + i as usize * IXE + IXE_LBLK) as *mut u32;
+
+/// Set entry `i`.
+/// Safety: as ixChild.
+unsafe fn ixSet(b: *mut cfs_buf, i: u32, lblk: u64, child: u64) {
+    ixChild(b, i).write(child);
+    ixLblk(b, i).write(truncate<u32>(lblk));
+    ixLblk(b, i).add(1).write(0);
+}
+
+/// Put an entry in at `i`, the `n` - `i` entries from there moving up one.
+/// Safety: as ixChild; the block holds `n` entries and has room for one more.
+unsafe fn ixInsert(b: *mut cfs_buf, i: u32, n: u32, lblk: u64, child: u64) {
+    var k = n;
+    while (k > i) {
+        ixSet(b, k, ixLblk(b, k - 1).read() as u64, ixChild(b, k - 1).read());
+        k -= 1;
+    }
+    ixSet(b, i, lblk, child);
+    if (n + 1 < CFS_EXTENTS_PER_BLOCK) {
+        ixSet(b, n + 1, 0, 0); // the entries end here, whatever the block held past them
+    }
+}
+
+/// Take entry `i` out, the entries after it moving down one. The span it had goes to the entry before it, or, when it
+/// was the first, to the one that is first now: a block's first child starts where the block does, whatever its
+/// entry's `lblk` says (treeFind).
+/// Safety: as ixChild; the block holds `n` entries, `n` at least 2.
+unsafe fn ixRemove(b: *mut cfs_buf, i: u32, n: u32) {
+    var k = i;
+    while (k + 1 < n) {
+        ixSet(b, k, ixLblk(b, k + 1).read() as u64, ixChild(b, k + 1).read());
+        k += 1;
+    }
+    ixSet(b, n - 1, 0, 0);
+}
+
+/// Safety: `b` is a held buffer.
+unsafe fn blknoOf(b: *mut cfs_buf) -> u64 => Ptr.toBorrow(b as *cfs_buf).blkno;
+
+/// Whether this transaction already made or copied the block, so that changing it takes no new one.
+/// Safety: `fs` is a filesystem's state; `b` a held metadata buffer.
+unsafe fn ofThisGen(fs: *mut cfs, b: *mut cfs_buf) -> bool =>
+    Ptr.toBorrow(cfs_buf_hdr(b) as *cfs_mhdr).generation == Ptr.toBorrow(fs as *cfs).gen;
+
+/// A leaf's runs: `n` of them, the rest of the block empty, and no chain.
+/// Safety: `b` holds a leaf, `ext` `n` runs, `n` at most CFS_EXTENTS_PER_BLOCK.
+unsafe fn leafWrite(b: *mut cfs_buf, ext: *cfs_extent, n: u32) {
+    let eb = ebExt(b);
+    memset(eb as *mut void, 0, CFS_EXTENTS_PER_BLOCK as usize * EXT);
+    memcpy(eb as *mut void, ext as *void, n as usize * EXT);
+    ebNext(b).write(0);
+}
+
+/// The leaf whose span holds logical block `lblk`, and the path to it, all held (pathPut gives them back); nothing is
+/// held when it fails. Each block met is checked as far as this walk depends on it: an index block's level, its entries
+/// sorted inside its span; the leaf's runs valid, sorted, inside its span, and at least one. Anything else is -EIO: a
+/// tree this code did not write. An index block's first child has the block's span from its start: its entry's `lblk`
+/// is not used (the entries before it may have been taken out, and a leaf under it may since hold blocks below it).
+/// Safety: as extentsLoad; `inp` an inode whose map is a tree.
+unsafe fn treeFind(fs: *mut cfs, inp: *cfs_inode, lblk: u64, p: borrow mut Path) -> i32 {
+    var blk = Ptr.toBorrow(inp).indirect;
+    var want: u32 = 0; // the level the next index block must have; the root says its own
+    var rc: i32 = 0;
+    var down = true;
+    while (down && rc == 0) {
+        var b = 0 as *mut cfs_buf;
+        rc = cfs_buf_get(fs, blk, CFS_KIND_EXTIDX, borrow mut b as *mut *mut cfs_buf);
+        if (rc != 0) {
+            break;
+        }
+        let d = p.depth as usize;
+        p.idx[d] = b;
+        p.depth += 1;
+        let level = ixLevel(b).read();
+        if (level == 0 || level > CFS_MAP_LEVELS || (want != 0 && level != want) || ixLevel(b).add(1).read() != 0) {
+            rc = -EIO;
+            break;
+        }
+        var n: u32 = 0;
+        var take: u32 = 0;
+        var prev = p.lo;
+        while (n < CFS_EXTENTS_PER_BLOCK && ixChild(b, n).read() != 0) {
+            if (ixLblk(b, n).add(1).read() != 0) {
+                rc = -EIO; // an entry's reserved word, which the check holds to 0
+                break;
+            }
+            // The first entry's `lblk` is not used: its child has the block's span from its start.
+            if (n > 0) {
+                let k = ixLblk(b, n).read() as u64;
+                if (k <= prev || k >= p.hi || k % CFS_RECORD_BLOCKS as u64 != 0) {
+                    rc = -EIO;
+                    break;
+                }
+                if (k <= lblk) {
+                    take = n;
+                }
+                prev = k;
+            }
+            n += 1;
+        }
+        if (rc == 0 && n == 0) {
+            rc = -EIO;
+        }
+        if (rc != 0) {
+            break;
+        }
+        p.pos[d] = take;
+        p.cnt[d] = n;
+        if (take + 1 < n) {
+            p.hi = ixLblk(b, take + 1).read() as u64;
+        }
+        if (take != 0) {
+            p.lo = ixLblk(b, take).read() as u64;
+        }
+        blk = ixChild(b, take).read();
+        want = level - 1;
+        down = want != 0;
+    }
+    if (rc == 0) {
+        var b = 0 as *mut cfs_buf;
+        rc = cfs_buf_get(fs, blk, CFS_KIND_EXTENTS, borrow mut b as *mut *mut cfs_buf);
+        if (rc == 0) {
+            p.leaf = b;
+            let eb = ebExt(b);
+            var n: u32 = 0;
+            while (n < CFS_EXTENTS_PER_BLOCK && extCount(run(eb, n).count) != 0) {
+                n += 1;
+            }
+            p.n = n;
+            if (n == 0 || ebNext(b).read() != 0 || !cfs_extents_valid(fs as *cfs, eb as *cfs_extent, n)) {
+                rc = -EIO; // a leaf has runs and no chain
+            } else {
+                let last = run(eb, n - 1);
+                if ((run(eb, 0).lblk as u64) < p.lo || last.lblk as u64 + extCount(last.count) as u64 > p.hi) {
+                    rc = -EIO;
+                }
+            }
+        }
+    }
+    if (rc != 0) {
+        pathPut(fs, mut p);
+    }
+    return rc;
+}
+
+/// The run of a tree that covers logical block `lblk`: 1, or 0 for a hole, or an error.
+/// Safety: as treeFind; `out` writable.
+unsafe fn treeMapExt(fs: *mut cfs, inp: *cfs_inode, lblk: u64, out: *mut cfs_extent) -> i32 {
+    var p = pathNew();
+    var rc = treeFind(fs, inp, lblk, mut p);
+    if (rc != 0) {
+        return rc;
+    }
+    let eb = ebExt(p.leaf);
+    for (i in 0u32..p.n) {
+        let e = run(eb, i);
+        if (lblk >= e.lblk as u64 && lblk < e.lblk as u64 + extCount(e.count) as u64) {
+            extCopy(out, at(eb, i) as *cfs_extent);
+            rc = 1;
+            break;
+        }
+        if (e.lblk as u64 > lblk) {
+            break;
+        }
+    }
+    pathPut(fs, mut p);
+    return rc;
+}
+
+/// The runs a tree holds: its leaves from the first to the last, each found by where the one before it ended.
+/// Safety: as treeFind; `out` writable.
+unsafe fn treeCount(fs: *mut cfs, inp: *cfs_inode, out: *mut u32) -> i32 {
+    var k: u64 = 0;
+    var from: u64 = 0;
+    while (from < BLOCKS_END) {
+        var p = pathNew();
+        let rc = treeFind(fs, inp, from, mut p);
+        if (rc != 0) {
+            return rc;
+        }
+        k += p.n as u64;
+        from = p.hi;
+        pathPut(fs, mut p);
+    }
+    out.write(if (k > 0xFFFFFFFF) 0xFFFFFFFF else truncate<u32>(k));
+    return 0;
+}
+
+/// The index levels of the inode's map into `*out`: 0 for a list. What the self-tests ask, to know the tree they made.
+/// Safety: as treeFind; `out` writable.
+@export("cfs_map_levels")
+unsafe fn mapLevels(fs: *mut cfs, inp: *cfs_inode, out: *mut u32) -> i32 {
+    out.write(0);
+    if (!mapIsTree(fs as *cfs, inp)) {
+        return 0;
+    }
+    var p = pathNew();
+    let rc = treeFind(fs, inp, 0, mut p);
+    if (rc != 0) {
+        return rc;
+    }
+    out.write(p.depth);
+    pathPut(fs, mut p);
+    return 0;
+}
+
+/// Where a leaf of `m` runs that is over full is cut in two: the runs the first keeps, and in `*sep` where the second's
+/// span starts, a multiple of CFS_RECORD_BLOCKS at or below the first block of the run in the middle. The runs between
+/// the two go to the second, and a plain run across `*sep` is cut there, which makes `*mp` one more. 0 when there is no
+/// such cut: a compressed record across it, which no aligned record is.
+/// Safety: `out` holds `*mp` sorted runs and has room for one more; `mp` and `sep` writable.
+unsafe fn splitAt(out: *mut cfs_extent, mp: *mut u32, sep: *mut u64) -> u32 {
+    let m = mp.read();
+    let first = run(out, m / 2).lblk as u64;
+    let s = first - first % CFS_RECORD_BLOCKS as u64;
+    var j = m / 2;
+    while (j > 0 && run(out, j - 1).lblk as u64 >= s) {
+        j -= 1;
+    }
+    if (j == 0) {
+        return 0;
+    }
+    let e = run(out, j - 1);
+    let end = e.lblk as u64 + extCount(e.count) as u64;
+    if (end > s) {
+        if (extCompressed(e.count)) {
+            return 0;
+        }
+        var k = m;
+        while (k > j) {
+            extCopy(at(out, k), at(out, k - 1) as *cfs_extent);
+            k -= 1;
+        }
+        extSet(at(out, j), e.start.wrappingAdd(s - e.lblk as u64), truncate<u32>(end - s), truncate<u32>(s));
+        e.count = truncate<u32>(s - e.lblk as u64);
+        mp.write(m + 1);
+    }
+    sep.write(s);
+    return j;
+}
+
+/// The map was stored in a shape whose runs nobody counted: cfs_dirty_check's note of the last list stored is void.
+/// Safety: `fs` is a filesystem's state, its lock held.
+unsafe fn treeStored(fs: *mut cfs) {
+    let f = Ptr.toBorrowMut(fs);
+    let stores = Ptr.toBorrow(borrow mut f.map_stores as *mut u64 as *AtomicU64);
+    stores.storeWith(f.map_stores.wrappingAdd(1), StoreOrdering.Release);
+    f.last_store_in = 0 as *cfs_inode;
+    f.last_store_n = 0;
+}
+
+/// Write the leaf at the end of `p` back as the `m` runs of `out`: in place when they fit, as two leaves when they do
+/// not (the index blocks above taking the new entry, and splitting in turn when full, up to a new root), and out of the
+/// tree when `m` is 0, with every index block that then holds nothing; the last leaf to go leaves the inode with no
+/// map. In two halves, as extentsStore: what can fail changes nothing.
+/// Safety: as extentsStore; `p` from treeFind on this inode; `out` holds `m` runs and has room for one more.
+unsafe fn treeStore(fs: *mut cfs, inp: *mut cfs_inode, p: borrow mut Path, out: *mut cfs_extent, mIn: u32) -> i32 {
+    var m = mIn;
+    let cap = mapLeafRuns(fs as *cfs);
+    let icap = mapIndexEntries(fs as *cfs);
+    // The first half: what the change takes, set aside.
+    var need: u32 = 0;
+    var keepTo = p.depth; // index blocks [0, keepTo) stay in the tree
+    var left: u32 = 0;    // a split: the runs the leaf keeps
+    var sep: u64 = 0;     // and where the new leaf's span starts
+    var grows = false;    // the root splits: a new one above it
+    if (m == 0) {
+        while (keepTo > 0 && p.cnt[keepTo as usize - 1] == 1) {
+            keepTo -= 1;
+        }
+    } else {
+        if (!ofThisGen(fs, p.leaf)) {
+            need += 1;
+        }
+        if (m > cap) {
+            left = splitAt(out, borrow mut m as *mut u32, borrow mut sep as *mut u64);
+            if (left == 0) {
+                return -EIO;
+            }
+            need += 1;
+            var l = p.depth;
+            while (l > 0 && p.cnt[l as usize - 1] >= icap) {
+                need += 1;
+                l -= 1;
+            }
+            if (l == 0) {
+                if (ixLevel(p.idx[0]).read() >= CFS_MAP_LEVELS) {
+                    return -EFBIG; // deeper than any file's runs can make it
+                }
+                grows = true;
+                need += 1;
+            }
+        }
+    }
+    for (l in 0u32..keepTo) {
+        if (!ofThisGen(fs, p.idx[l as usize])) {
+            need += 1;
+        }
+    }
+    let prep = kzalloc(PREP_SIZE) as *mut cfs_prep;
+    if (prep.isNull()) {
+        return -ENOMEM;
+    }
+    // The test seam (cosmofs-nomem): a block of the tree cannot be had.
+    var rc = if (need != 0 && faultinject_should_fail(FI_COSMOFS_CHAIN_NOMEM)) -ENOMEM else cfs_prep_meta(
+        fs,
+        prep,
+        need,
+    );
+    if (rc != 0) {
+        kfree(prep as *mut void);
+        return rc;
+    }
+
+    // The second half: nothing below can fail. The path first, from the root down: each copy's number goes into the
+    // copy above it.
+    let i = Ptr.toBorrowMut(inp);
+    var slot = borrow mut i.indirect as *mut u64;
+    for (l in 0u32..keepTo) {
+        cfs_buf_cow_prep(fs, borrow mut p.idx[l as usize] as *mut *mut cfs_buf, slot, prep);
+        slot = ixChild(p.idx[l as usize], p.pos[l as usize]);
+    }
+    if (m == 0) {
+        cfs_free_block_deferred(fs, blknoOf(p.leaf));
+        for (l in keepTo..p.depth) {
+            cfs_free_block_deferred(fs, blknoOf(p.idx[l as usize]));
+        }
+        if (keepTo == 0) {
+            i.indirect = 0;
+        } else {
+            let k = keepTo as usize - 1;
+            ixRemove(p.idx[k], p.pos[k], p.cnt[k]);
+        }
+    } else {
+        cfs_buf_cow_prep(fs, borrow mut p.leaf as *mut *mut cfs_buf, slot, prep);
+        if (left == 0) {
+            leafWrite(p.leaf, out as *cfs_extent, m);
+        } else {
+            leafWrite(p.leaf, out as *cfs_extent, left);
+            let nb = cfs_buf_new_prep(fs, CFS_KIND_EXTENTS, prep);
+            leafWrite(nb, at(out, left) as *cfs_extent, m - left);
+            // The new block and where its span starts go into the index block above, after the entry taken; a full one
+            // gives its upper half to a new block, which goes into the one above that.
+            var child = blknoOf(nb);
+            var key = sep;
+            cfs_buf_put(fs, nb);
+            var l = p.depth;
+            var placed = false;
+            while (l > 0 && !placed) {
+                let k = l as usize - 1;
+                let b = p.idx[k];
+                let ins = p.pos[k] + 1;
+                let n = p.cnt[k];
+                if (n < icap) {
+                    ixInsert(b, ins, n, key, child);
+                    placed = true;
+                } else {
+                    let nb2 = cfs_buf_new_prep(fs, CFS_KIND_EXTIDX, prep);
+                    ixLevel(nb2).write(ixLevel(b).read());
+                    let h = (n + 1) / 2; // the entries the old block keeps
+                    for (t in h..n) {
+                        ixSet(nb2, t - h, ixLblk(b, t).read() as u64, ixChild(b, t).read());
+                        ixSet(b, t, 0, 0);
+                    }
+                    if (ins <= h) {
+                        ixInsert(b, ins, h, key, child);
+                    } else {
+                        ixInsert(nb2, ins - h, n - h, key, child);
+                    }
+                    child = blknoOf(nb2);
+                    key = ixLblk(nb2, 0).read() as u64;
+                    cfs_buf_put(fs, nb2);
+                    l -= 1;
+                }
+            }
+            if (!placed) {
+                let r = cfs_buf_new_prep(fs, CFS_KIND_EXTIDX, prep);
+                ixLevel(r).write(ixLevel(p.idx[0]).read() + 1);
+                ixSet(r, 0, 0, blknoOf(p.idx[0]));
+                ixSet(r, 1, key, child);
+                i.indirect = blknoOf(r);
+                cfs_buf_put(fs, r);
+            }
+        }
+    }
+    cfs_prep_release(fs, prep); // nothing, unless a block needed no copy after all
+    kfree(prep as *mut void);
+    treeStored(fs);
+    return 0;
+}
+
+/// cfs_set_extent and dropRange for a tree: `nep` put over [lblk, lblk + count), or that range emptied when `nep` is
+/// null. The range lies in one leaf's span, because a span starts at a multiple of CFS_RECORD_BLOCKS and every range
+/// this code changes is one block or lies inside one aligned record; one that does not is refused (-EIO).
+/// Safety: as setExtent, `nep` null or a run.
+unsafe fn treeChange(
+    fs: *mut cfs,
+    inp: *mut cfs_inode,
+    nep: *cfs_extent,
+    lblk: u64,
+    count: u64,
+    old: *mut u64,
+) -> i32 {
+    var p = pathNew();
+    var rc = treeFind(fs, inp as *cfs_inode, lblk, mut p);
+    if (rc != 0) {
+        return rc;
+    }
+    if (lblk + count > p.hi) {
+        pathPut(fs, mut p);
+        return -EIO;
+    }
+    if (!old.isNull()) {
+        old.write(0);
+    }
+    // Room for the two runs a change adds and the one a split cuts. The displaced blocks are released only once the
+    // leaf is stored, as cfs_set_extent says of the list's.
+    let out = kmalloc((p.n as usize + 3) * EXT, 0) as *mut cfs_extent;
+    var freed = Freed { blk: kmalloc(count as usize * 8, 0) as *mut u64, n: 0, cap: count };
+    if (out.isNull() || freed.blk.isNull()) {
+        kfree(out as *mut void);
+        kfree(freed.blk as *mut void);
+        pathPut(fs, mut p);
+        return -ENOMEM;
+    }
+    var m: u32 = 0;
+    rc = changeRuns(ebExt(p.leaf), p.n, nep, lblk, count, old, out, borrow mut m as *mut u32, mut freed);
+    if (rc == 0) {
+        m = extentsMerge(out, m);
+        rc = treeStore(fs, inp, mut p, out, m);
+        if (rc == 0) {
+            for (k in 0u64..freed.n) {
+                cfs_free_block_deferred(fs, freed.blk.add(k as usize).read());
+            }
+        }
+    }
+    kfree(freed.blk as *mut void);
+    kfree(out as *mut void);
+    pathPut(fs, mut p);
+    return rc;
+}
+
+/// cfs_truncate_blocks for a tree: the leaves from the last one back, each written back without its runs at or past
+/// `keep` (the one run across `keep` cut there; truncateRecord left only a plain one), until a leaf has none. Each leaf
+/// is a change of its own, stored before its blocks are released, so a failure part way leaves a sound map that is
+/// shorter than it was and longer than asked: the blocks already released read as a hole.
+/// Safety: as setExtent.
+unsafe fn treeTruncate(fs: *mut cfs, inp: *mut cfs_inode, keep: u64) -> i32 {
+    while (mapIsTree(fs as *cfs, inp as *cfs_inode)) {
+        var p = pathNew();
+        var rc = treeFind(fs, inp as *cfs_inode, BLOCKS_END - 1, mut p);
+        if (rc != 0) {
+            return rc;
+        }
+        let n = p.n;
+        let last = run(ebExt(p.leaf), n - 1);
+        if (last.lblk as u64 + extCount(last.count) as u64 <= keep) {
+            pathPut(fs, mut p);
+            return 0; // nothing of this leaf, and so of the tree, is past the end
+        }
+        let was = kmalloc(n as usize * EXT, 0) as *mut cfs_extent;
+        let out = kmalloc((n as usize + 1) * EXT, 0) as *mut cfs_extent;
+        if (was.isNull() || out.isNull()) {
+            kfree(was as *mut void);
+            kfree(out as *mut void);
+            pathPut(fs, mut p);
+            return -ENOMEM;
+        }
+        memcpy(was as *mut void, ebExt(p.leaf) as *void, n as usize * EXT);
+        var m: u32 = 0;
+        for (k in 0u32..n) {
+            let e = run(was, k);
+            if (e.lblk as u64 >= keep) {
+                continue;
+            }
+            extCopy(at(out, m), at(was, k) as *cfs_extent);
+            if (e.lblk as u64 + extCount(e.count) as u64 > keep) {
+                let o = run(out, m);
+                o.count = truncate<u32>(keep - e.lblk as u64);
+            }
+            m += 1;
+        }
+        rc = treeStore(fs, inp, mut p, out, m);
+        var k: u32 = 0;
+        while (rc == 0 && k < n) {
+            let e = run(was, k);
+            let count = extCount(e.count);
+            if (e.lblk as u64 >= keep) {
+                for (b in 0u32..extPsize(e.count)) {
+                    cfs_free_block_deferred(fs, e.start.wrappingAdd(b as u64));
+                }
+            } else if (e.lblk as u64 + count as u64 > keep) {
+                for (b in truncate<u32>(keep - e.lblk as u64)..count) {
+                    cfs_free_block_deferred(fs, e.start.wrappingAdd(b as u64));
+                }
+            }
+            k += 1;
+        }
+        kfree(was as *mut void);
+        kfree(out as *mut void);
+        pathPut(fs, mut p);
+        if (rc != 0 || m != 0) {
+            return rc; // the leaf the end falls in was the last one to change
+        }
+    }
+    return 0;
+}
+
+/// What treeBuild has made so far, to give back if it cannot finish.
+struct Made {
+    blk: *mut u64;
+    n: u32;
+}
+
+/// A new block of the tree being built, noted in `made`.
+/// Safety: as extentsStore; `made` has room; `out` writable.
+unsafe fn buildBlock(fs: *mut cfs, kind: u32, made: borrow mut Made, out: *mut *mut cfs_buf) -> i32 {
+    let rc = cfs_buf_new(fs, kind, out);
+    if (rc == 0) {
+        made.blk.add(made.n as usize).write(blknoOf(out.read()));
+        made.n += 1;
+    }
+    return rc;
+}
+
+/// Make a list of `n` runs, more than the list may hold, the inode's map as a tree: the pool raised to version 16 if
+/// it is below, leaves of the runs in order (each three quarters full, so that the next change to one does not split
+/// it), index blocks over them, and the root in the inode in place of the direct runs and the chain, whose blocks are
+/// released. Every block is new and the inode is changed last, so a failure before that gives the blocks back and
+/// leaves the list as it was. -EFBIG when the pool cannot hold a tree.
+/// Safety: as extentsStore; `ext` holds `n` sorted, merged, valid runs.
+unsafe fn treeBuild(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, n: u32) -> i32 {
+    if (!mapTreePossible(fs as *cfs)) {
+        return -EFBIG;
+    }
+    var rc: i32 = 0;
+    let cap = mapLeafRuns(fs as *cfs);
+    let icap = mapIndexEntries(fs as *cfs);
+    let fill = cap - cap / 4;
+    let ifill = icap - icap / 4;
+    // A leaf takes `fill` runs less the few a boundary sends on, so this many leaves at most, and fewer index blocks
+    // than leaves at every level above, six levels at most.
+    let leaves = n / (fill - CFS_RECORD_BLOCKS) + 2;
+    let w = kzalloc(
+        (leaves as usize * 2 + 2 * leaves as usize + CFS_MAP_LEVELS as usize + CFS_PREP_MAX as usize) * 8,
+    ) as *mut u64;
+    if (w.isNull()) {
+        return -ENOMEM;
+    }
+    let ent = w; // (span start, block) of each block of the level being gathered
+    var made = Made { blk: w.add(leaves as usize * 2), n: 0 };
+    let drops = w.add(leaves as usize * 4 + CFS_MAP_LEVELS as usize);
+    // The chain the list has now, whose blocks go when the tree is in.
+    var ndrop: u32 = 0;
+    var cur = Ptr.toBorrow(inp as *cfs_inode).indirect;
+    while (cur != 0 && rc == 0) {
+        if (ndrop == CFS_PREP_MAX) {
+            rc = -EIO; // a cycle: extentsLoad refuses one too
+            break;
+        }
+        var b = 0 as *mut cfs_buf;
+        rc = cfs_buf_get(fs, cur, CFS_KIND_EXTENTS, borrow mut b as *mut *mut cfs_buf);
+        if (rc == 0) {
+            drops.add(ndrop as usize).write(cur);
+            ndrop += 1;
+            cur = ebNext(b).read();
+            cfs_buf_put(fs, b);
+        }
+    }
+    // The leaves. A leaf's span ends at a multiple of CFS_RECORD_BLOCKS at or below the next run's first block; its
+    // last runs at or past that go to the next leaf, and of a run across it the part past it does (`carry`).
+    var cnt: u32 = 0;
+    var i: u32 = 0;
+    var key: u64 = 0;
+    var carry = [0u64; 2];
+    let cp = borrow mut carry as *mut [u64; 2] as *mut cfs_extent;
+    var carried = false;
+    while (rc == 0 && (i < n || carried)) {
+        var b = 0 as *mut cfs_buf;
+        rc = buildBlock(fs, CFS_KIND_EXTENTS, mut made, borrow mut b as *mut *mut cfs_buf);
+        if (rc != 0) {
+            break;
+        }
+        let eb = ebExt(b);
+        var k: u32 = 0;
+        if (carried) {
+            extCopy(at(eb, 0), cp as *cfs_extent);
+            k = 1;
+            carried = false;
+        }
+        while (k < fill && i < n) {
+            extCopy(at(eb, k), at(ext, i) as *cfs_extent);
+            k += 1;
+            i += 1;
+        }
+        var next = key;
+        if (i < n) {
+            let first = run(ext, i).lblk as u64;
+            next = first - first % CFS_RECORD_BLOCKS as u64;
+            while (k > 1 && run(eb, k - 1).lblk as u64 >= next) {
+                k -= 1;
+                i -= 1;
+                extSet(at(eb, k), 0, 0, 0);
+            }
+            let e = run(eb, k - 1);
+            let end = e.lblk as u64 + extCount(e.count) as u64;
+            if (end > next) {
+                if (extCompressed(e.count) || e.lblk as u64 >= next) {
+                    rc = -EIO; // a record across the boundary, which no aligned record is
+                } else {
+                    extSet(
+                        cp,
+                        e.start.wrappingAdd(next - e.lblk as u64),
+                        truncate<u32>(end - next),
+                        truncate<u32>(next),
+                    );
+                    carried = true;
+                    e.count = truncate<u32>(next - e.lblk as u64);
+                }
+            }
+        }
+        ent.add(cnt as usize * 2).write(key);
+        ent.add(cnt as usize * 2 + 1).write(blknoOf(b));
+        cnt += 1;
+        key = next;
+        cfs_buf_put(fs, b);
+    }
+    // The index blocks, a level at a time, until one block is over everything.
+    var level: u32 = 1;
+    var root: u64 = 0;
+    while (rc == 0 && root == 0) {
+        var o: u32 = 0;
+        var g: u32 = 0;
+        while (rc == 0 && g < cnt) {
+            var b = 0 as *mut cfs_buf;
+            rc = buildBlock(fs, CFS_KIND_EXTIDX, mut made, borrow mut b as *mut *mut cfs_buf);
+            if (rc != 0) {
+                break;
+            }
+            ixLevel(b).write(level);
+            let take = if (cnt - g < ifill) cnt - g else ifill;
+            for (t in 0u32..take) {
+                ixSet(b, t, ent.add((g + t) as usize * 2).read(), ent.add((g + t) as usize * 2 + 1).read());
+            }
+            let first = ent.add(g as usize * 2).read();
+            ent.add(o as usize * 2).write(first);
+            ent.add(o as usize * 2 + 1).write(blknoOf(b));
+            o += 1;
+            g += take;
+            cfs_buf_put(fs, b);
+        }
+        cnt = o;
+        if (rc == 0 && cnt == 1) {
+            root = ent.add(1).read();
+        } else if (rc == 0 && level == CFS_MAP_LEVELS) {
+            rc = -EFBIG;
+        }
+        level += 1;
+    }
+    // The pool is raised when the tree is whole, and not before: a build that fails leaves the pool's version, and
+    // so the kernels that can mount it, as they were.
+    if (rc == 0) {
+        rc = cfs_map_raise(fs);
+    }
+    if (rc != 0) {
+        for (k in 0u32..made.n) {
+            cfs_free_block_deferred(fs, made.blk.add(k as usize).read());
+        }
+        kfree(w as *mut void);
+        return rc;
+    }
+    // Nothing below can fail.
+    memset(directOf(inp as *cfs_inode) as *mut void, 0, CFS_DIRECT as usize * EXT);
+    let ino = Ptr.toBorrowMut(inp);
+    ino.indirect = root;
+    for (d in 0u32..ndrop) {
+        cfs_free_block_deferred(fs, drops.add(d as usize).read());
+    }
+    kfree(w as *mut void);
+    treeStored(fs);
+    return 0;
 }
 
 // ---- Directory blocks by inode ----
