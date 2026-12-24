@@ -10,7 +10,7 @@
 
 @header(
     "kernel/net/ether.h",
-    "kernel/net/ip.h",
+    "kernel/net/ip.h", "kernel/net/ipfrag_types.h",
     "kernel/net/fw.h",
     "kernel/net/nat.h",
     "kernel/net/tapsvc.h",
@@ -20,6 +20,7 @@
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields resolution reads and writes.
     struct mbuf {
+        nextpkt: *mut mbuf;
         data: *mut u8;
         len: u32;
         pkt: mbuf_pkt;
@@ -80,6 +81,7 @@ extern "C" {
     fn nd_age(now: u64);
     fn nat_age(now: u64);
     fn fw_age(now: u64);
+    fn ipv4_frag_age(now: u64);
     fn tapsvc_dns_age(now: u64);
     fn arch_cpu_relax();
 }
@@ -180,10 +182,34 @@ fn find(t: borrow Table, nif: usize, ip: u32) -> usize? {
 /// clock_delta_ns: how long ago `stamp` was at `now`, never negative.
 fn delta(now: u64, stamp: u64) -> u64 => if (now > stamp) now - stamp else 0;
 
-/// Frees the packet an entry parks (m_freem takes NULL) and makes the entry free.
+/// Frees a parked datagram: its one packet, or a fragmented one's, linked in order by nextpkt; nothing for NULL.
+/// Safety: the packets are the caller's.
+unsafe fn freeParked(first: *mut mbuf) {
+    var m = first;
+    while (!m.isNull()) {
+        let next = Ptr.toBorrow(m).nextpkt;
+        m_freem(m);
+        m = next;
+    }
+}
+
+/// Sends a parked datagram, every packet of it.
+/// Safety: as freeParked; `mac` points to ETH_ALEN bytes.
+unsafe fn sendParked(nif: *mut netif, first: *mut mbuf, mac: *u8) {
+    var m = first;
+    while (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        let next = b.nextpkt;
+        b.nextpkt = 0 as *mut mbuf;
+        ether_output(nif, m, mac, ETH_P_IP);
+        m = next;
+    }
+}
+
+/// Frees the datagram an entry parks and makes the entry free.
 /// Safety: `pending` is an mbuf the entry owns, or 0.
 unsafe fn clear(e: borrow mut Entry) {
-    m_freem(e.pending as *mut mbuf);
+    freeParked(e.pending as *mut mbuf);
     e.ip = 0;
     e.mac = [0; 6];
     e.state = FREE;
@@ -222,7 +248,7 @@ unsafe fn allocate(t: borrow mut Table, ip: u32, nif: usize, evict: bool) -> usi
     }
     let v = victim?;
     if (!isState(borrow t.entries[v], FREE)) {
-        m_freem(t.entries[v].pending as *mut mbuf);
+        freeParked(t.entries[v].pending as *mut mbuf);
         t.entries[v].pending = 0;
         t.count = t.count.wrappingSub(1);
     }
@@ -335,7 +361,7 @@ unsafe fn resolve(nif: *mut netif, ip: u32, mac: *mut u8, packet: *mut mbuf) -> 
             let i = at!;
             if (!packet.isNull()) {
                 if (t.entries[i].pending != 0) {
-                    m_freem(t.entries[i].pending as *mut mbuf);
+                    freeParked(t.entries[i].pending as *mut mbuf);
                     t.pendingDropped = t.pendingDropped.wrappingAdd(1);
                 }
                 t.entries[i].pending = packet as usize;
@@ -347,7 +373,7 @@ unsafe fn resolve(nif: *mut netif, ip: u32, mac: *mut u8, packet: *mut mbuf) -> 
         }
     }
     if (down) {
-        m_freem(packet);
+        freeParked(packet);
         return -ENETUNREACH;
     }
     if (send_) {
@@ -460,7 +486,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         REPLIES_RCVD.fetchAddWith(1, Ordering.Relaxed);
     }
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, shaAt, ETH_P_IP);
+        sendParked(nif, pending as *mut mbuf, shaAt);
     }
 }
 
@@ -555,7 +581,7 @@ unsafe fn set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32 {
         e.pending = 0;
     }
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, mac, ETH_P_IP);
+        sendParked(nif, pending as *mut mbuf, mac);
     }
     return 0;
 }
@@ -736,6 +762,7 @@ unsafe fn ageWork(arg: *mut void) {
     nd_age(now);
     nat_age(now);
     fw_age(now);
+    ipv4_frag_age(now);
     tapsvc_dns_age(now);
     timer_start(borrow mut AGE_TIMER as *mut timer, ARP_RETRY_NS);
 }

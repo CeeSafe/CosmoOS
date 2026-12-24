@@ -624,7 +624,7 @@ unsafe fn ipv4OuterC(hdr: *u8, pktLen: u32, ihl: *mut u32, total: *mut u32) -> b
 @export("netparse_ipv4_cksum_ok")
 unsafe fn ipv4CksumC(hdr: *u8, ihl: u32) -> bool => ipv4Cksum(Slice.fromRaw(hdr, ihl as usize));
 
-/// Whether the header (its first IPV4_MIN bytes) is a fragment: MF set, or an offset. Fragments are not reassembled.
+/// Whether the header (its first IPV4_MIN bytes) is a fragment: MF set, or an offset.
 /// Safety: `hdr` points to IPV4_MIN readable bytes.
 @export("netparse_ipv4_fragment")
 unsafe fn ipv4FragmentC(hdr: *u8) -> bool => (be16(Slice.fromRaw(hdr, IPV4_MIN), 6) & 0x3fff) != 0;

@@ -1114,7 +1114,7 @@ unsafe fn hoststateBody(reason: *mut *CChar, x: borrow Link, k: borrow Socks, rW
     // closed.
     flows = now(Counter.HinFlowNew);
     let toobig = v4addr(w, 5600);
-    if (ksock_sendto(k.cs, borrow OVERSIZE as *[u8; 2000] as *void, 2000, na(borrow toobig)) != -(EMSGSIZE as i64)) {
+    if (ksock_sendto(k.cs, borrow OVERSIZE as *[u8; 65520] as *void, 65520, na(borrow toobig)) != -(EMSGSIZE as i64)) {
         return failed(reason, "check failed: net-hoststate: an oversized datagram is refused\0");
     }
     if (now(Counter.HinFlowNew) != flows) {
@@ -1423,7 +1423,7 @@ unsafe fn hoststateBody(reason: *mut *CChar, x: borrow Link, k: borrow Socks, rW
 }
 
 // Off the stack: a datagram over the path MTU, and the large segment.
-static mut OVERSIZE: [u8; 2000] = [0; 2000];
+static mut OVERSIZE: [u8; 65520] = [0; 65520]; // UDP takes it; with IPv4's header it is no datagram
 static mut BIG: [u8; 1200] = [0; 1200];
 
 /// The tap `name`'s guest `guest` seeded behind it.

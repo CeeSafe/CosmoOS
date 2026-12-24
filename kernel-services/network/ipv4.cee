@@ -10,7 +10,7 @@
 
 @header(
     "kernel/net/ether.h",
-    "kernel/net/ip.h",
+    "kernel/net/ip.h", "kernel/net/ipfrag_types.h",
     "kernel/net/cksum.h",
     "kernel/net/dhcp.h",
     "kernel/net/fw.h",
@@ -23,6 +23,7 @@
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields IPv4 reads and writes.
     struct mbuf {
+        nextpkt: *mut mbuf;
         data: *mut u8;
         len: u32;
         flags: u32;
@@ -98,6 +99,8 @@ extern "C" {
         hin_quiet: u64;
         hin_filtered: u64;
         icmp_quiet_dropped: u64;
+        tx_fragments: u64;
+        fwd_needfrag_sent: u64;
     }
 
     @constant
@@ -111,12 +114,14 @@ extern "C" {
     @effects()
     fn m_freem(m: *mut mbuf);
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
+    fn m_csum_complete(m: *mut mbuf) -> bool;
     fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
     fn cksum_fold(sum: u32) -> u16;
     fn in_cksum(data: *void, len: usize) -> u16;
     fn netparse_ipv4_outer(hdr: *u8, len: u32, ihl: *mut u32, total: *mut u32) -> bool;
     fn netparse_ipv4_cksum_ok(hdr: *u8, ihl: u32) -> bool;
     fn netparse_ipv4_fragment(hdr: *u8) -> bool;
+    fn ipv4_reassemble(m: *mut mbuf, index: u32, ihl: u32, total: u32) -> *mut mbuf;
     fn netparse_ipv4_quote(quote: *u8, ihl: *mut u32) -> bool;
     fn netparse_l4_flow(b: *u8, avail: u32) -> u64;
     fn netif_loopback() -> *mut netif;
@@ -175,6 +180,11 @@ extern "C" {
 }
 
 const IPV4_HLEN: u32 = 20;
+/// The header's flag bits: don't fragment, more fragments. An offset counts units of eight bytes.
+const DONT_FRAGMENT: u32 = 0x4000;
+const MORE_FRAGMENTS: u32 = 0x2000;
+/// What m_getcl's cluster holds behind its headroom (mbuf.h's MCLBYTES less NET_HEADROOM): a fragment's data at most.
+const CLUSTER_ROOM: u32 = 1920;
 const ICMP_HLEN: u32 = 8;
 const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_ICMP: u8 = 1;
@@ -259,6 +269,8 @@ static RX_OFFLINK: AtomicU64 = AtomicU64.constant(0);
 static HIN_QUIET: AtomicU64 = AtomicU64.constant(0);
 static HIN_FILTERED: AtomicU64 = AtomicU64.constant(0);
 static ICMP_QUIET_DROPPED: AtomicU64 = AtomicU64.constant(0);
+static TX_FRAGMENTS: AtomicU64 = AtomicU64.constant(0);
+static FWD_NEEDFRAG_SENT: AtomicU64 = AtomicU64.constant(0);
 
 /// The identification field's counter: a u16 in the C, here the low 16 bits of a u32 that wraps the same way.
 static IP_ID: AtomicU32 = AtomicU32.constant(0);
@@ -793,7 +805,7 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
     var flow: [u32; 4] = [0; 4]; // struct fw_host_flow: two addresses, two ports, the protocol (16 bytes)
     let flowAt = borrow mut flow as *mut [u32; 4] as *mut fw_host_flow;
     let track = fw_host_flow_of(nif, flags, m, from, dst, proto, flowAt);
-    let rc = outputOn(nif, m, from, dst, proto, ttl);
+    let rc = outputOn(nif, m, from, dst, proto, ttl, proto == IPPROTO_TCP); // TCP cuts its own segments to the path
     if (track && rc == 0) {
         fw_host_record(flowAt as *fw_host_flow);
     }
@@ -801,74 +813,173 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
     return rc;
 }
 
+/// The 20 bytes in front of a datagram or of one of its fragments (`flags`: the flag bits and the offset).
+/// Safety: `at` points to IPV4_HLEN writable bytes.
+unsafe fn putHeader(at: *mut u8, total: u32, id: u32, flags: u32, ttl: u8, proto: u8, src: u32, dst: u32) {
+    let h = SliceMut.fromRaw(at, IPV4_HLEN as usize);
+    h[0] = 0x45;
+    h[1] = 0;
+    putBe16(h, 2, total);
+    putBe16(h, 4, id);
+    putBe16(h, 6, flags);
+    h[8] = ttl;
+    h[9] = proto;
+    h[10] = 0;
+    h[11] = 0;
+    putWord(h, 12, src);
+    putWord(h, 16, dst);
+    putNative16(h, 10, in_cksum(at as *void, IPV4_HLEN as usize));
+}
+
+fn nextId() -> u32 => IP_ID.fetchAddWith(1, Ordering.Relaxed) & 0xffff;
+
+/// Frees the packets of one datagram, linked by nextpkt.
+/// Safety: they are the caller's.
+unsafe fn freeAll(first: *mut mbuf) {
+    var m = first;
+    while (!m.isNull()) {
+        let next = Ptr.toBorrow(m).nextpkt;
+        m_freem(m);
+        m = next;
+    }
+}
+
+/// `packet` cut into fragments of at most `limit` bytes with their headers (RFC 791 §3.2), linked in order by nextpkt;
+/// null without memory. A checksum left to the interface is finished first, since no fragment holds what it covers.
+/// Safety: `packet` is handed over: at most 65,515 bytes. `limit` is at least 28.
+unsafe fn cut(packet: *mut mbuf, limit: u32, src: u32, dst: u32, proto: u8, ttl: u8) -> *mut mbuf {
+    let nothing = 0 as *mut mbuf;
+    let length = Ptr.toBorrow(packet).pkt.len;
+    if ((Ptr.toBorrow(packet).pkt.csum_flags & NET_CSUM_TX) != 0 && !m_csum_complete(packet)) {
+        m_freem(packet);
+        return nothing;
+    }
+    let room = (limit - IPV4_HLEN) & 0xfffffff8; // all but the last carry whole units of eight bytes
+    let unit = if (room > CLUSTER_ROOM) CLUSTER_ROOM else room;
+    let id = nextId();
+    var first = nothing;
+    var tail = nothing;
+    var at: u32 = 0;
+    while (at < length) {
+        let left = length - at;
+        let take = if (left > unit) unit else left;
+        var m = m_getcl();
+        if (!m.isNull()) {
+            let p = Ptr.toBorrowMut(m);
+            if (m_copydata(packet as *mbuf, at, take, p.data as *mut void)) {
+                p.len = take;
+                p.pkt.len = take;
+                m = m_prepend(m, IPV4_HLEN); // into the headroom
+            } else {
+                m_freem(m);
+                m = nothing;
+            }
+        }
+        if (m.isNull()) {
+            freeAll(first);
+            m_freem(packet);
+            return nothing;
+        }
+        let p = Ptr.toBorrowMut(m);
+        let more = if (take < left) MORE_FRAGMENTS else 0;
+        putHeader(p.data, take + IPV4_HLEN, id, more | (at / 8), ttl, proto, src, dst);
+        p.pkt.proto = ETH_P_IP;
+        if (first.isNull()) {
+            first = m;
+        } else {
+            let t = Ptr.toBorrowMut(tail);
+            t.nextpkt = m;
+        }
+        tail = m;
+        count(borrow TX_FRAGMENTS);
+        at += take;
+    }
+    m_freem(packet);
+    return first;
+}
+
 /// The header in front of `packet` (`src` already the address for the wire), then out through the loopback, or ARP and
-/// Ethernet to the destination on the link, to an added route's gateway or to the interface's.
+/// Ethernet to the destination on the link, to an added route's gateway or to the interface's. What the interface, or a
+/// smaller path MTU learnt, cannot take whole goes in fragments; with `whole` it is refused, and everything sent says
+/// so to the routers on the way (DF), fragments apart.
 /// Safety: `nif` is referenced by the caller; `packet` is handed over.
-unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
+unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8, whole: bool) -> i32 {
     let total = Ptr.toBorrow(packet).pkt.len as u64 + IPV4_HLEN as u64;
-    if (total > (Ptr.toBorrow(nif).mtu as u64) || total > 65535) {
+    var limit = Ptr.toBorrow(nif).mtu;
+    if (total > 65535 || (whole && total > limit as u64)) {
         m_freem(packet);
         return -EMSGSIZE;
     }
-    let m = m_prepend(packet, IPV4_HLEN); // room for the header in front, or the packet freed
-    if (m.isNull()) {
-        return -ENOMEM;
+    if (!whole && total > IPV4_PMTU_MIN as u64 && (flagsOf(nif) & NETIF_LOOPBACK) == 0) {
+        let learnt = pmtuLookup(dst);
+        limit = if (learnt != 0 && learnt < limit) learnt else limit;
     }
-    {
+    var m = packet;
+    if (total > limit as u64) {
+        m = cut(packet, limit, src, dst, proto, ttl);
+        if (m.isNull()) {
+            return -ENOMEM;
+        }
+    } else {
+        m = m_prepend(packet, IPV4_HLEN); // room for the header in front, or the packet freed
+        if (m.isNull()) {
+            return -ENOMEM;
+        }
         let p = Ptr.toBorrowMut(m);
-        let h = SliceMut.fromRaw(p.data, IPV4_HLEN as usize);
-        h[0] = 0x45;
-        h[1] = 0;
-        putBe16(h, 2, truncate<u32>(total));
-        putBe16(h, 4, IP_ID.fetchAddWith(1, Ordering.Relaxed) & 0xffff);
-        putBe16(h, 6, 0x4000); // don't fragment
-        h[8] = ttl;
-        h[9] = proto;
-        h[10] = 0;
-        h[11] = 0;
-        putWord(h, 12, src);
-        putWord(h, 16, dst);
-        putNative16(h, 10, in_cksum(p.data as *void, IPV4_HLEN as usize));
+        putHeader(p.data, truncate<u32>(total), nextId(), DONT_FRAGMENT, ttl, proto, src, dst);
         p.pkt.proto = ETH_P_IP;
         if ((p.pkt.csum_flags & NET_CSUM_TX) != 0) {
             p.pkt.csum_start = p.pkt.csum_start.wrappingAdd(truncate<u16>(IPV4_HLEN)); // as the C's u16 sum
         }
     }
     count(borrow TX);
-    if ((flagsOf(nif) & NETIF_LOOPBACK) != 0) {
-        return netif_transmit(nif, m);
-    }
-    var nextHop = dst;
-    let onLink = ((dst ^ addrOf(nif)) & maskOf(nif)) == 0 || dst == BROADCAST;
-    let added = addedFor(dst);
-    if (added.index == Ptr.toBorrow(nif).index && (!onLink || beats(borrow added, maskOf(nif)))) {
-        nextHop = if (added.gateway != 0) added.gateway else dst;
-    } else if (!onLink) {
-        let gateway = gatewayOf(nif);
-        if (gateway == 0) {
-            count(borrow TX_NO_ROUTE);
-            m_freem(m);
-            return -ENETUNREACH;
-        }
-        nextHop = gateway;
-    }
+    let loopback = (flagsOf(nif) & NETIF_LOOPBACK) != 0;
     var mac = [0u8; 6];
-    let rc = arp_resolve(nif, nextHop, borrow mut mac as *mut [u8; 6] as *mut u8, m);
-    if (rc == -EINPROGRESS) {
-        return 0; // queued on the ARP entry; sent when it resolves
+    let macAt = borrow mut mac as *mut [u8; 6] as *mut u8;
+    if (!loopback) {
+        var nextHop = dst;
+        let onLink = ((dst ^ addrOf(nif)) & maskOf(nif)) == 0 || dst == BROADCAST;
+        let added = addedFor(dst);
+        if (added.index == Ptr.toBorrow(nif).index && (!onLink || beats(borrow added, maskOf(nif)))) {
+            nextHop = if (added.gateway != 0) added.gateway else dst;
+        } else if (!onLink) {
+            let gateway = gatewayOf(nif);
+            if (gateway == 0) {
+                count(borrow TX_NO_ROUTE);
+                freeAll(m);
+                return -ENETUNREACH;
+            }
+            nextHop = gateway;
+        }
+        let rc = arp_resolve(nif, nextHop, macAt, m);
+        if (rc == -EINPROGRESS) {
+            return 0; // queued on the ARP entry, every fragment; sent when it resolves
+        }
+        if (rc != 0) {
+            return rc;
+        }
     }
-    if (rc != 0) {
-        return rc;
+    while (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        let next = b.nextpkt;
+        b.nextpkt = 0 as *mut mbuf;
+        let rc = if (loopback) netif_transmit(nif, m) else ether_output(nif, m, macAt as *u8, ETH_P_IP);
+        if (rc != 0) {
+            freeAll(next); // of no use without the one refused
+            return rc;
+        }
+        m = next;
     }
-    return ether_output(nif, m, borrow mac as *[u8; 6] as *u8, ETH_P_IP);
+    return 0;
 }
 
 // ---- ICMP ----
 
 /// An error about `orig` back to its sender: the ICMP header (`kind`, `code`), then the original IP header and its
-/// first 8 bytes. Nothing for a broadcast or a loopback destination, nor past the rate limit.
+/// first 8 bytes. `mtu` is the next hop's for a "fragmentation needed" (RFC 1191), else 0. Nothing for a broadcast or a
+/// loopback destination, nor past the rate limit.
 /// Safety: `orig` is a packet the caller keeps; `iph` points to its IPv4 header.
-unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, sent: borrow AtomicU64) {
+unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u32, sent: borrow AtomicU64) {
     let h = Slice.fromRaw(iph as *u8, IPV4_HLEN as usize);
     let dst = word(h, 16);
     if (dst == BROADCAST || isLoopbackNet(dst)) {
@@ -892,6 +1003,7 @@ unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, sent: b
     ic.fill(0);
     ic[0] = kind;
     ic[1] = code;
+    putBe16(ic, 6, mtu);
     if (!m_copydata(orig as *mbuf, 0, quote, data.offset(ICMP_HLEN as isize) as *mut void)) {
         m_freem(m);
         return;
@@ -909,13 +1021,13 @@ unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, sent: b
 /// Safety: ip.h's contract, as sendError.
 @export("icmp_send_unreach")
 unsafe fn sendUnreach(orig: *mut mbuf, iph: *ipv4_hdr, code: u8) {
-    sendError(orig, iph, ICMP_DEST_UNREACH, code, borrow UNREACH_SENT);
+    sendError(orig, iph, ICMP_DEST_UNREACH, code, 0, borrow UNREACH_SENT);
 }
 
 /// Safety: ip.h's contract, as sendError.
 @export("icmp_send_timxceed")
 unsafe fn sendTimeExceeded(orig: *mut mbuf, iph: *ipv4_hdr) {
-    sendError(orig, iph, ICMP_TIME_EXCEEDED, ICMP_TIMXCEED_INTRANS, borrow FWD_TTL_EXCEEDED);
+    sendError(orig, iph, ICMP_TIME_EXCEEDED, ICMP_TIMXCEED_INTRANS, 0, borrow FWD_TTL_EXCEEDED);
 }
 
 /// The flow an ICMP error quotes, as this host's own: the quoted packet is one we sent, so its source is our local end
@@ -1194,6 +1306,7 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
     let dst = word(h, 16);
     let proto = h[9];
     let ttlIn = h[8];
+    let whole = (be16(h, 6) & DONT_FRAGMENT) != 0;
     // Anti-spoof (strict reverse path): a masquerading tap's one guest is <subnet>.15; a bare forwarder takes "a source
     // on my subnet"; one without a configured subnet is not gated.
     let inAddr = addrOf(input);
@@ -1235,6 +1348,17 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
     // The forwarding firewall, on the datagram as the guest sent it: after anti-spoof and routing, before any rewrite.
     if (fw_forward_verdict(input, out, outFlags, m, Ptr.toBorrow(m).data as *ipv4_hdr, ihl) == FW_DROP) {
         count(borrow FWD_FILTERED);
+        put(out);
+        m_freem(m);
+        return;
+    }
+    // Too long for the next link and not to be cut: its sender is told what fits (RFC 1191).
+    let mtu = Ptr.toBorrow(out).mtu;
+    if (whole && total > mtu) {
+        sendError(
+            m, Ptr.toBorrow(m).data as *ipv4_hdr, ICMP_DEST_UNREACH, ICMP_UNREACH_NEEDFRAG,
+            if (mtu > 65535) 65535 else mtu, borrow FWD_NEEDFRAG_SENT,
+        );
         put(out);
         m_freem(m);
         return;
@@ -1285,11 +1409,20 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
         m_adj(m, 0 - truncate<i32>(length - total));
     }
     m_adj(m, truncate<i32>(ihl));
-    outputOn(out, m, newSrc, dst, proto, ttl);
+    outputOn(out, m, newSrc, dst, proto, ttl, whole);
     put(out);
 }
 
 // ---- Input ----
+
+/// Whether `dst` is every host's: the limited broadcast, or the interface's own subnet's.
+/// Safety: `nif` is a registered interface.
+unsafe fn isBroadcast(nif: *mut netif, dst: u32) -> bool {
+    let addr = addrOf(nif);
+    let mask = maskOf(nif);
+    return dst == BROADCAST ||
+        (mask != 0 && addr != 0 && (dst | mask) == BROADCAST && ((dst ^ addr) & mask) == 0);
+}
 
 /// Safety: ether.h's contract: `nif` is a registered interface, `received` a packet the caller hands over.
 @export("ipv4_input")
@@ -1315,14 +1448,9 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         count(borrow RX_BAD_HEADER);
         return;
     }
-    let data = Ptr.toBorrow(m).data;
+    var data = Ptr.toBorrow(m).data;
     if (!netparse_ipv4_cksum_ok(data as *u8, ihl)) {
         count(borrow RX_BAD_CKSUM);
-        m_freem(m);
-        return;
-    }
-    if (netparse_ipv4_fragment(data as *u8)) { // fragments unsupported
-        count(borrow RX_FRAGMENTS);
         m_freem(m);
         return;
     }
@@ -1330,6 +1458,24 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     let length = Ptr.toBorrow(m).pkt.len;
     if (total < length) {
         m_adj(m, 0 - truncate<i32>(length - total));
+    }
+    if (netparse_ipv4_fragment(data as *u8)) {
+        // One for somebody else, with nothing here to forward it, is not worth holding.
+        count(borrow RX_FRAGMENTS);
+        let to = word(Slice.fromRaw(data as *u8, IPV4_HLEN as usize), 16);
+        if ((flagsOf(nif) & NETIF_FORWARD) == 0 && !isBroadcast(nif, to) && !netif_owns_ipv4(to)) {
+            count(borrow RX_NOT_FOR_US);
+            m_freem(m);
+            return;
+        }
+        m = ipv4_reassemble(m, Ptr.toBorrow(nif).index, ihl, total);
+        if (m.isNull()) {
+            return; // its others are still to come
+        }
+        // The first fragment's header, its options and the whole's length.
+        ihl = ((Slice.fromRaw(Ptr.toBorrow(m).data as *u8, 1)[0] & 0xf) as u32) * 4;
+        total = Ptr.toBorrow(m).pkt.len;
+        data = Ptr.toBorrow(m).data;
     }
     let h = Slice.fromRaw(data as *u8, IPV4_HLEN as usize);
     let iph = data as *ipv4_hdr;
@@ -1348,8 +1494,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         return;
     }
     let addr = addrOf(nif);
-    let mask = maskOf(nif);
-    let bcast = dst == BROADCAST || (mask != 0 && addr != 0 && (dst | mask) == BROADCAST && ((dst ^ addr) & mask) == 0);
+    let bcast = isBroadcast(nif, dst);
     if (!bcast && !netif_owns_ipv4(dst)) {
         if ((flags & NETIF_FORWARD) != 0) {
             forward(nif, flags, m, ihl, total);
@@ -1460,4 +1605,6 @@ unsafe fn getStats(out: *mut ip_stats) {
     s.hin_quiet = HIN_QUIET.loadWith(LoadOrdering.Relaxed);
     s.hin_filtered = HIN_FILTERED.loadWith(LoadOrdering.Relaxed);
     s.icmp_quiet_dropped = ICMP_QUIET_DROPPED.loadWith(LoadOrdering.Relaxed);
+    s.tx_fragments = TX_FRAGMENTS.loadWith(LoadOrdering.Relaxed);
+    s.fwd_needfrag_sent = FWD_NEEDFRAG_SENT.loadWith(LoadOrdering.Relaxed);
 }

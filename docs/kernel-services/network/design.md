@@ -195,8 +195,8 @@ need BusyBox patched.
   them) and sends it with `ipv4_output` to the address given, which a
   raw socket must always name (`-EDESTADDRREQ` otherwise): the host
   firewall's output verdict records an echo's id like any other, so its
-  reply is admitted. At most 65515 bytes, the IPv4 payload limit; no
-  fragmentation, so beyond the path MTU `ipv4_output` refuses.
+  reply is admitted. At most 65515 bytes, the IPv4 payload limit; beyond
+  the path MTU it goes in fragments ("Fragments").
 - **Not built:** `bind`, `connect` and `listen` (`-EOPNOTSUPP`), so
   `ping -I`; `IP_HDRINCL`, `ICMP_FILTER`, `IP_TTL` and the other socket
   options (a raw socket has none: `setsockopt` is `-ENOPROTOOPT` there);
@@ -809,9 +809,42 @@ segments themselves give. The path-MTU case is the exception that proves
 the shape: it changes nothing unless `tcp_pmtu_notify` confirms a live
 connection.
 
+### Fragments
+
+A datagram too long for its link, or for a smaller path MTU learnt, goes
+out in fragments (`cut` in `ipv4.cee`), unless it is TCP's: TCP cuts its
+own segments to the path, so a segment too long is still `-EMSGSIZE`.
+Everything that fits goes whole and with DF, as before. A checksum left to
+the interface is finished in software first, since no fragment holds all it
+covers. The fragments are one list (`nextpkt`) until the link takes them:
+a neighbour being resolved parks the list, not only its last packet, and
+one the link refuses takes the rest with it.
+
+`ipv4_input` hands every fragment for this host, or on an interface that
+forwards, to `ipv4_reassemble` (`ipfrag.cee`) before anything looks past
+the header, and goes on with the whole datagram once the last one is
+there. So the firewall, NAT and the transports see whole datagrams only,
+and a rule on a port holds for every byte (a fragment after the first
+carries no ports). A forwarded datagram that came in pieces is cut again
+for the next link. One with DF that the next link cannot take is answered
+with "fragmentation needed" and that link's MTU (RFC 1191), where it used
+to vanish.
+
+What a stranger can make the kernel hold is bounded. There are sixteen
+datagrams at most, each of at most 64 fragments and kept for thirty
+seconds; a new one in a full table takes the oldest one's place. That is
+two megabytes of clusters at the worst. A fragment that overlaps another,
+claims a second end, leaves a hole no fragment can fill (a length that is
+no multiple of eight) or reaches past 65,535 bytes drops its datagram; an
+exact repeat is ignored. An interface that goes takes its unfinished
+datagrams with it.
+
+The DNS proxy's buffers hold 4,096 bytes, EDNS's customary limit, and a
+longer message is dropped rather than relayed cut short.
+
 ### Path MTU discovery
 
-Every IPv4 datagram carries DF already. An incoming *Fragmentation
+Every IPv4 datagram that goes whole carries DF. An incoming *Fragmentation
 Needed* (type 3, code 4) is now honoured: the next-hop MTU from the
 message (or, when zero, the next plateau below the quoted total length
 from RFC 1191's table) is recorded in a 16-entry per-destination cache

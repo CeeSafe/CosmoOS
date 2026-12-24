@@ -147,6 +147,7 @@ bool net_work_queue(struct net_work *w) { note(5, w == g_work); return true; }
 void nd_age(uint64_t now_ns) { note(6, now_ns); }
 void nat_age(uint64_t now_ns) { note(7, now_ns); }
 void fw_age(uint64_t now_ns) { note(8, now_ns); }
+void ipv4_frag_age(uint64_t now_ns) { (void)now_ns; }
 void tapsvc_dns_age(uint64_t now_ns) { note(9, now_ns); }
 
 static long g_refs[NIFS];

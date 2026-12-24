@@ -11,7 +11,7 @@
 @header(
     "netif_cpu.h",
     "kernel/net/ether.h",
-    "kernel/net/ip.h",
+    "kernel/net/ip.h", "kernel/net/ipfrag_types.h",
     "kernel/net/cksum.h",
     "kernel/net/dhcp.h",
     "kernel/fwcfg.h",
@@ -147,6 +147,7 @@ extern "C" {
     fn dhcp_client_stop(nif: *mut netif);
     fn dhcp_client_kick(nif: *mut netif);
     fn ipv4_routes_drop(index: u32, leaseOnly: bool);
+    fn ipv4_frag_flush(index: u32);
     fn arp_flush(nif: *mut netif);
     fn nd_flush(nif: *mut netif);
     fn arp_init();
@@ -667,6 +668,7 @@ unsafe fn unregister(nif: *mut netif) {
     // 5. Tables that name the interface.
     arp_flush(nif);
     ipv4_routes_drop(b.index, false);
+    ipv4_frag_flush(b.index);
     nd_flush(nif);
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);

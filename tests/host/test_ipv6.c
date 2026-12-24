@@ -39,8 +39,9 @@
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (ipv6.c, 2026-11-03), which the CeeSafe port gives. */
-#define IPV6_DIGEST 0x58f5b59e3be23bccull
+/* The digest of the C (ipv6.c, 2026-11-03), which the CeeSafe port gave, was 0x58f5b59e3be23bcc until a packet's
+ * marks went with its start (test_mbuf.c, "mbuf marks", 2026-12-23). */
+#define IPV6_DIGEST 0x8692ba70ca80d5c4ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0011ull
 
@@ -398,7 +399,7 @@ static void op_stats(void)
     struct ip_stats s;
     memset(&s, 0x33, sizeof(s));
     ipv6_get_stats(&s);
-    mix(&s, sizeof(s));
+    mix(&s, offsetof(struct ip_stats, tx_fragments));   /* the fields the C had: the rest are IPv4's */
 }
 
 static void setup(void)

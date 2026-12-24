@@ -59,6 +59,9 @@ const M_EXT: u32 = 2;
 const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
 const M_CSUM_OK: u32 = 16;
+const M_FW_QUIET: u32 = 32;
+/// What is marked on a packet's first buffer about the packet: it goes along when another buffer becomes the first.
+const PACKET_MARKS: u32 = M_BCAST | M_MCAST | M_CSUM_OK | M_FW_QUIET;
 const M_QUEUED: u32 = 64;
 /// kernel/errno.h's ENOMEM.
 const ENOMEM: i32 = 12;
@@ -281,7 +284,7 @@ unsafe fn prepend(m: *mut mbuf, n: u32) -> *mut mbuf {
     }
     hb.len = n;
     if ((b.flags & M_PKTHDR) != 0) {
-        hb.flags = hb.flags | M_PKTHDR;
+        hb.flags = hb.flags | M_PKTHDR | (b.flags & PACKET_MARKS);
         copyHeader(h, m as *mbuf);
         hb.pkt.len = b.pkt.len.wrappingAdd(n);
         b.flags = b.flags & (M_PKTHDR ^ 0xffffffff);
@@ -316,6 +319,7 @@ unsafe fn pullup(m: *mut mbuf, n: u32) -> *mut mbuf {
     }
     if ((first.flags & M_PKTHDR) != 0) {
         copyHeader(h, m as *mbuf);
+        hb.flags = hb.flags | (first.flags & PACKET_MARKS);
         first.flags = first.flags & (M_PKTHDR ^ 0xffffffff);
     } else {
         hb.flags = hb.flags & (M_PKTHDR ^ 0xffffffff);

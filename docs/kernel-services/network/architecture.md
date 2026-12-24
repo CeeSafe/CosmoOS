@@ -71,8 +71,8 @@ through handles.
   request retransmission and entry ageing.
 - **IPv4 and ICMP**: header validation and checksum, local delivery,
   broadcast, a default route, ICMP echo request/reply, port
-  unreachable. Fragmentation is not implemented (fragments are counted
-  and dropped; sends larger than the MTU fail with `-EMSGSIZE`).
+  unreachable; fragments put together on the way in and made on the way
+  out, bounded in number, size and time (`ipfrag.cee`).
 - **IPv6, ICMPv6, ND**: link-local address from the MAC, neighbour
   solicitation/advertisement, ICMPv6 echo, hop-limit handling, `::1`.
 - **UDP**: bound ports, per-socket receive queues, `sendto`/`recvfrom`,
@@ -113,7 +113,7 @@ through handles.
 - Zero-copy paths and user mappings of packet buffers (section 35: the
   ownership model comes first; copies happen at the socket boundary).
 - A DNS resolver (user space reads `/etc/resolv.conf`), routing beyond one default route, multicast, IGMP/MLD,
-  IPv4 fragmentation and reassembly, IPv6 path MTU discovery, TCP
+  IPv6 fragments and path MTU discovery, TCP
   options beyond MSS, SACK, ECN, `SO_*` socket options beyond what the
   tests need (keepalive is always on, with global parameters), Unix
   domain sockets, raw sockets, netfilter-style hooks, RCU routing and

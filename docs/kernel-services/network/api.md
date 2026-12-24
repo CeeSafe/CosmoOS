@@ -364,8 +364,8 @@ ICMP and ICMPv6 type and code numbers used.
 **`void ipv4_input(nif, m)`, `void ipv6_input(nif, m)`** Worker thread
 only, `m->data` at the IP header. Validate version, header length,
 total length against the chain, the v4 header checksum, and the
-destination (ours, or v4 broadcast); drop fragments (`rx_fragments`),
-martians (a loopback or own source address arriving on a real
+destination (ours, or v4 broadcast); hold fragments (`rx_fragments`)
+until their datagram is whole (`ipv4_reassemble`); drop martians (a loopback or own source address arriving on a real
 interface) and packets not for us (`rx_not_for_us`); dispatch on the
 protocol to `icmp_input`/`icmpv6_input`, `udp_input`, `tcp_input`
 (the transport gets `m->data` at its header plus a pointer to the IP
@@ -381,8 +381,18 @@ counter, checksum), resolves the next hop (the destination when on the
 subnet or link-local/multicast, else the gateway) through
 `arp_resolve`/`nd_resolve` and hands the frame to `ether_output`.
 `-ENETUNREACH` (no interface, interface down, no gateway),
-`-EMSGSIZE` (larger than the MTU: no fragmentation), `-ENOMEM`; a
-pending resolution is reported as `0` (the packet is queued).
+`-EMSGSIZE` (v4: past 65,535 bytes, or a TCP segment larger than the MTU,
+anything else going out in fragments; v6: larger than the MTU),
+`-ENOMEM`; a pending resolution is reported as `0` (the packet is queued).
+
+**`struct mbuf *ipv4_reassemble(m, index, ihl, total)`** (`ipfrag.cee`)
+Takes one checked fragment that came in on interface `index`, exactly
+`total` bytes with its header in the first buffer; returns the whole
+datagram, its header mended, with the last fragment and NULL until then.
+Any context. `ipv4_frag_age(now)` drops what is thirty seconds old (the
+network worker calls it), `ipv4_frag_flush(index)` what came in on an
+interface that goes, and `ipv4_frag_get_stats` counts the fragments
+received, the datagrams put together, and those dropped or timed out.
 
 **`uint32_t ipv4_source_for(dst)`, `void ipv6_source_for(dst, src)`**
 Source address selection: the loopback address for loopback
@@ -434,7 +444,8 @@ tries, 20 min ageing), `nd_input_ns`, `nd_input_na`, `nd_age(now_ns)`.
 `rx_bad_header`, `rx_bad_cksum`, `rx_not_for_us`, `rx_fragments`,
 `rx_unknown_proto`, `tx`, `tx_no_route`, `icmp_echo_rcvd`,
 `icmp_echo_replied`, `icmp_unreach_sent`, `icmp_ratelimited`,
-`icmp_needfrag_rcvd`, `pmtu_updates`). Any context.
+`icmp_needfrag_rcvd`, `pmtu_updates`, `tx_fragments`,
+`fwd_needfrag_sent`). Any context.
 
 ## UDP (`kernel/include/kernel/net/udp.h`, `udp.c`)
 

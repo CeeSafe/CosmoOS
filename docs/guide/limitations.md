@@ -75,11 +75,10 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   and there is no certificate revocation check
   ([Networking](networking.md)).
 - The address comes from DHCP. There is no runtime tool to set one by
-  hand; `/etc/resolv.conf` is written once per boot, not on lease
-  renewal; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT,
-  no RELEASE, and ignores classless routes (option 121) (inventory 2.5).
-- IPv6 is link-local; there is no IPv6 routing beyond the link, no IP
-  fragmentation, and no TCP timestamps or ECN (inventory 2.5).
+  hand; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
+  no RELEASE (inventory 2.5).
+- IPv6 is link-local; there is no IPv6 routing beyond the link,
+  and no TCP timestamps or ECN (inventory 2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).
 

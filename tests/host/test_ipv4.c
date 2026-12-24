@@ -25,7 +25,10 @@
  *     choices, the rate limit across its one-second windows, the debug
  *     build's forwarding hook, and the statistics.
  *
- * mbuf.c, the checksum and netparse are real; the interface registry, ARP,
+ * test_fragments is about fragments alone: datagrams of every size out and
+ * in again in any order, the bounds, and what does not fit together.
+ *
+ * mbuf.c, ipfrag.c, the checksum and netparse are real; the interface registry, ARP,
  * the firewall, NAT, DHCP, raw sockets, UDP, TCP and the transmits are stubs
  * that fold each call into the digest and answer from the seed. Every mbuf is
  * freed and every interface reference given back at the end.
@@ -44,6 +47,7 @@
 #include <kernel/net/fw.h>
 #include <kernel/net/inet.h>
 #include <kernel/net/ip.h>
+#include <kernel/net/ipfrag_types.h>
 #include <kernel/net/nat.h>
 #include <kernel/net/raw.h>
 #include <kernel/net/tapsvc.h>
@@ -57,9 +61,13 @@
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (ipv4.c, 2026-11-03), which the CeeSafe port gives. */
-#define IPV4_DIGEST 0x003b7ba636ab8d7aull
+/* The digest of the C (ipv4.c, 2026-11-03), which the CeeSafe port gave, was 0x003b7ba636ab8d7a. NET-9 (2026-12-23)
+ * made it this: a fragment is held or refused by its address, and a UDP datagram past the MTU goes out in fragments.
+ * With fragments dropped as they are counted and such datagrams refused, the new code gives the C's. A packet's marks
+ * going with its start (test_mbuf.c, "mbuf marks") made it this from 0x9b7bede2f92564b1. */
+#define IPV4_DIGEST 0x78536580b815e6d3ull
 #define ROUNDS 20000u
+#define FRAG_TTL_NS (30ull * 1000000000ull)   /* ipfrag.cee's TTL_NS */
 #define SEED 0xC05F5FA2026B0012ull
 #define NIFS 4u
 
@@ -241,8 +249,19 @@ unsigned netif_list(struct netif_info *out, unsigned max)
 
 /* ---- what leaves, and the protocols around IPv4 ---- */
 
+/* What leaves or is delivered, kept for the fragment test in place of being freed. */
+#define KEPT 128
+static struct mbuf *g_kept[KEPT];
+static unsigned g_nkept;
+static bool g_keep;
+
 static void sent(uint32_t which, const struct netif *nif, struct mbuf *m)
 {
+    if (g_keep) {
+        EXPECT(g_nkept < KEPT && m->nextpkt == NULL);
+        g_kept[g_nkept++] = m;
+        return;
+    }
     if (!g_benching) {
         uint8_t bytes[96];
         uint32_t n = m_length(m);
@@ -288,10 +307,15 @@ int arp_resolve(struct netif *nif, uint32_t ip, uint8_t *mac, struct mbuf *m)
         memset(mac, 0x24, ETH_ALEN);
         return 0;
     }
-    if (g_arp_answer == -EINPROGRESS)
-        sent(6, nif, m);   /* parked: ARP's now */
-    else
-        m_freem(m);
+    while (m != NULL) {   /* a datagram, in one packet or its fragments */
+        struct mbuf *following = m->nextpkt;
+        m->nextpkt = NULL;
+        if (g_arp_answer == -EINPROGRESS)
+            sent(6, nif, m);   /* parked: ARP's now */
+        else
+            m_freem(m);
+        m = following;
+    }
     return g_arp_answer;
 }
 
@@ -797,7 +821,7 @@ static void op_stats(void)
     struct ip_stats s;
     memset(&s, 0x33, sizeof(s));
     ipv4_get_stats(&s);
-    mix(&s, sizeof(s));
+    mix(&s, offsetof(struct ip_stats, tx_fragments));   /* the fields the C had */
 }
 
 static void setup(void)
@@ -870,6 +894,8 @@ static void test_digest(void)
         mix64((uint64_t)g_refs[i]);
     printf("  ipv4 digest 0x%016llx over %u rounds\n", (unsigned long long)g_digest, ROUNDS);
     EXPECT(g_digest == IPV4_DIGEST);
+    for (unsigned i = 0; i < NIFS; i++)
+        ipv4_frag_flush(g_nifs[i].index);   /* the fragments that came alone */
     EXPECT(g_live == 0);
     for (unsigned i = 0; i < NIFS; i++)
         EXPECT(g_refs[i] == 0);
@@ -1022,9 +1048,267 @@ static void test_routes(void)
     g_benching = false;
 }
 
+/* ---- fragments (ipfrag.cee, and ipv4.cee's side of them) ---- */
+
+static uint8_t g_data[65536];
+
+static void drop_kept(void)
+{
+    for (unsigned i = 0; i < g_nkept; i++)
+        m_freem(g_kept[i]);
+    g_nkept = 0;
+}
+
+static struct mbuf *payload_of(uint32_t len)
+{
+    struct mbuf *m = m_getcl();
+    EXPECT(m != NULL && m_append(m, g_data, len) == 0);
+    return m;
+}
+
+/* One fragment of `len` bytes of g_data from `at`, to ETH0's address from a host on its link. */
+static struct mbuf *piece(uint16_t id, uint32_t at, uint32_t len, bool more, uint32_t dst, unsigned ihl)
+{
+    static uint8_t b[2100];
+    memset(b, 1, ihl);   /* no-operation options */
+    b[0] = (uint8_t)(0x40 | (ihl / 4));
+    b[1] = 0;
+    put16(b + 2, (uint16_t)(ihl + len));
+    put16(b + 4, id);
+    put16(b + 6, (uint16_t)((more ? 0x2000 : 0) | (at / 8)));
+    b[8] = 64;
+    b[9] = IPPROTO_UDP;
+    b[10] = b[11] = 0;
+    uint32_t src = A(10, 0, 2, 99);
+    memcpy(b + 12, &src, 4);
+    memcpy(b + 16, &dst, 4);
+    uint16_t c = in_cksum(b, ihl);
+    memcpy(b + 10, &c, 2);
+    memcpy(b + ihl, g_data + at % 32768, len);
+    return packet(b, ihl + len + (uint32_t)(next() % 2 * 6));   /* the link's padding at times */
+}
+
+static void arrives(uint16_t id, uint32_t at, uint32_t len, bool more)
+{
+    ipv4_input(&g_nifs[ETH0], piece(id, at, len, more, g_nifs[ETH0].ip4.addr, 20));
+}
+
+/* Whether one packet was delivered: g_data's first `len` bytes. Drops what is kept. */
+static bool delivered(uint32_t len)
+{
+    static uint8_t got[65536];
+    bool ok = g_nkept == 1 && g_kept[0]->pkt.len == len && m_length(g_kept[0]) == len &&
+              m_copydata(g_kept[0], 0, len, got) && memcmp(got, g_data, len) == 0;
+    drop_kept();
+    return ok;
+}
+
+static struct ipv4_frag_stats frag_stats(void)
+{
+    struct ipv4_frag_stats s;
+    ipv4_frag_get_stats(&s);
+    return s;
+}
+
+/* A datagram sent in fragments of `limit` bytes at most, checked, then taken in again in another order, some twice. */
+static void there_and_back(uint32_t len, uint32_t limit, uint32_t dst)
+{
+    EXPECT(ipv4_output(payload_of(len), 0, dst, IPPROTO_UDP, 9) == 0);
+    unsigned n = g_nkept;
+    uint32_t at = 0;
+    uint8_t first[20];
+    struct mbuf *in[KEPT * 2];
+    unsigned k = 0;
+    for (unsigned i = 0; i < n; i++) {
+        static uint8_t b[2048];
+        uint32_t size = g_kept[i]->pkt.len;
+        EXPECT(size <= limit && m_copydata(g_kept[i], 0, size, b) && in_cksum(b, 20) == 0);
+        if (i == 0)
+            memcpy(first, b, 20);
+        unsigned field = ((unsigned)b[6] << 8) | b[7];
+        EXPECT(b[0] == 0x45 && (((uint32_t)b[2] << 8) | b[3]) == size && b[8] == 9 && b[9] == IPPROTO_UDP);
+        EXPECT(memcmp(b + 4, first + 4, 2) == 0 && (field & 0x1fff) * 8 == at);
+        EXPECT((field & 0xe000) == (i + 1 < n ? 0x2000 : 0) && memcmp(b + 20, g_data + at, size - 20) == 0);
+        at += size - 20;
+        /* The same fragment, now from a neighbour to us. */
+        uint32_t to = g_nifs[ETH0].ip4.addr, from = A(10, 0, 2, 99);
+        memcpy(b + 12, &from, 4);
+        memcpy(b + 16, &to, 4);
+        b[10] = b[11] = 0;
+        uint16_t c = in_cksum(b, 20);
+        memcpy(b + 10, &c, 2);
+        in[k++] = packet(b, size);
+        if (next() % 8 == 0 && i + 1 < n && i > 0)
+            in[k++] = packet(b, size);
+    }
+    EXPECT(at == len);
+    drop_kept();
+    for (unsigned i = k; i > 1; i--) {
+        unsigned j = (unsigned)(next() % i);
+        struct mbuf *t = in[i - 1];
+        in[i - 1] = in[j];
+        in[j] = t;
+    }
+    for (unsigned i = 0; i < k; i++)
+        ipv4_input(&g_nifs[ETH0], in[i]);
+    /* A repeat that comes after the last one opens a datagram of its own, which never completes. */
+    EXPECT(delivered(len));
+    ipv4_frag_flush(g_nifs[ETH0].index);
+}
+
+static void test_fragments(void)
+{
+    g_rng = SEED;
+    setup();
+    ipv4_pmtu_flush();
+    ipv4_frag_flush(g_nifs[ETH0].index);
+    long live = g_live;
+    g_policy = 0;
+    g_arp_answer = 0;
+    g_tx_rc = 0;
+    g_has_default = true;
+    g_benching = true;   /* the digest is not this test's */
+    g_keep = true;
+    for (unsigned i = 0; i < sizeof(g_data); i++)
+        g_data[i] = (uint8_t)next();
+    const uint32_t us = g_nifs[ETH0].ip4.addr, far = A(93, 184, 1, 1);
+
+    /* Out and in again, at the edges and between; the largest datagram there is; a smaller path. */
+    there_and_back(1481, 1500, far);
+    there_and_back(2960, 1500, far);
+    there_and_back(2961, 1500, far);
+    there_and_back(65515, 1500, far);
+    for (unsigned i = 0; i < 200; i++)
+        there_and_back(1481 + (uint32_t)(next() % 30000), 1500, far);
+    ipv4_pmtu_update(far, 1001);
+    there_and_back(982, 1001, far);
+    there_and_back(9000, 1001, far);
+    ipv4_pmtu_flush();
+    EXPECT(ipv4_output(payload_of(1480), 0, far, IPPROTO_UDP, 9) == 0 && g_nkept == 1);
+    drop_kept();
+    EXPECT(ipv4_output(payload_of(65516), 0, far, IPPROTO_UDP, 9) == -EMSGSIZE);
+    EXPECT(ipv4_output(payload_of(1481), 0, far, IPPROTO_TCP, 9) == -EMSGSIZE && g_nkept == 0);
+
+    /* A checksum left to the interface is in the first fragment before it goes. */
+    struct mbuf *m = payload_of(4001);
+    m->pkt.csum_flags = NET_CSUM_UDP;
+    m->pkt.csum_start = 0;
+    m->pkt.csum_offset = 6;
+    memset(m->data + 6, 0, 2);
+    EXPECT(ipv4_output(m, 0, far, IPPROTO_UDP, 9) == 0 && g_nkept == 3 && g_kept[0]->pkt.csum_flags == 0);
+    static uint8_t whole[4001];
+    EXPECT(m_copydata(g_kept[0], 20, 1480, whole) && m_copydata(g_kept[1], 20, 1480, whole + 1480) &&
+           m_copydata(g_kept[2], 20, 1041, whole + 2960) && in_cksum(whole, 4001) == 0);
+    drop_kept();
+
+    /* An unresolved neighbour keeps every fragment; no memory for one sends none. */
+    g_arp_answer = -EINPROGRESS;
+    EXPECT(ipv4_output(payload_of(4000), 0, far, IPPROTO_UDP, 9) == 0 && g_nkept == 3);
+    drop_kept();
+    g_arp_answer = -EHOSTUNREACH;
+    EXPECT(ipv4_output(payload_of(4000), 0, far, IPPROTO_UDP, 9) == -EHOSTUNREACH && g_nkept == 0);
+    g_arp_answer = 0;
+    for (int i = 0; i < 6; i++) {
+        m = payload_of(4000);
+        g_fail_in = i;
+        EXPECT(ipv4_output(m, 0, far, IPPROTO_UDP, 9) == -ENOMEM && g_nkept == 0);
+        g_fail_in = -1;
+    }
+
+    /* What does not fit together: an overlap, a hole in the units, past the largest datagram, a second end, data past
+     * the end. Each drops what it belongs to, and the datagram's own fragments then deliver nothing. */
+    struct ipv4_frag_stats before = frag_stats();
+    arrives(1, 0, 800, true);
+    arrives(1, 792, 800, true);
+    arrives(1, 1592, 8, false);
+    arrives(2, 0, 801, true);
+    arrives(3, 65528, 100, false);
+    arrives(4, 0, 800, true);
+    arrives(4, 1600, 80, false);
+    arrives(4, 800, 88, false);
+    arrives(5, 1600, 80, true);
+    arrives(5, 800, 80, false);
+    struct ipv4_frag_stats after = frag_stats();
+    EXPECT(g_nkept == 0 && after.dropped - before.dropped == 5 && after.reassembled == before.reassembled);
+    ipv4_frag_flush(g_nifs[ETH0].index);
+
+    /* The first fragment's options come back with the whole. */
+    ipv4_input(&g_nifs[ETH0], piece(6, 1200, 400, false, us, 20));
+    ipv4_input(&g_nifs[ETH0], piece(6, 0, 1200, true, us, 28));
+    EXPECT(delivered(1600));
+
+    /* Sixteen at a time: the seventeenth takes the oldest one's place. */
+    for (unsigned i = 0; i < 17; i++) {
+        g_now += 1000;
+        arrives((uint16_t)(100 + i), 0, 800, true);
+    }
+    arrives(101, 800, 8, false);
+    EXPECT(delivered(808));
+    arrives(100, 800, 8, false);   /* the one dropped: alone now */
+    EXPECT(g_nkept == 0);
+    ipv4_frag_flush(g_nifs[ETH0].index);
+
+    /* 64 fragments make a datagram, 65 do not. */
+    for (uint32_t i = 0; i < 64; i++)
+        arrives(200, i * 8, 8, i != 63);
+    EXPECT(delivered(512));
+    before = frag_stats();
+    for (uint32_t i = 0; i < 65; i++)
+        arrives(201, i * 8, 8, true);
+    after = frag_stats();
+    EXPECT(g_nkept == 0 && after.dropped == before.dropped + 1);
+
+    /* Thirty seconds, and no more. */
+    arrives(300, 0, 800, true);
+    ipv4_frag_age(g_now + FRAG_TTL_NS - 1);
+    arrives(300, 800, 8, false);
+    EXPECT(delivered(808));
+    arrives(301, 0, 800, true);
+    before = frag_stats();
+    ipv4_frag_age(g_now + FRAG_TTL_NS);
+    after = frag_stats();
+    arrives(301, 800, 8, false);
+    EXPECT(g_nkept == 0 && after.timeouts == before.timeouts + 1);
+    ipv4_frag_flush(g_nifs[ETH0].index);
+
+    /* Somebody else's are not held where nothing forwards. */
+    before = frag_stats();
+    ipv4_input(&g_nifs[ETH0], piece(400, 0, 800, true, A(10, 0, 2, 77), 20));
+    after = frag_stats();
+    EXPECT(after.received == before.received);
+
+    /* Forwarded: put together, and cut again for a smaller link; with DF, the sender is told the link's size. */
+    g_nifs[ETH0].mtu = 1000;
+    for (int df = 0; df < 2; df++) {
+        static uint8_t b[1400];
+        uint32_t src = A(172, 16, 0, 9);
+        memcpy(b + 20, g_data, 1380);
+        header(b, 20, 1400, 64, IPPROTO_UDP, src, far);
+        put16(b + 6, df ? 0x4000 : 0);
+        b[10] = b[11] = 0;
+        uint16_t c = in_cksum(b, 20);
+        memcpy(b + 10, &c, 2);
+        g_now += 2000000000ull;   /* the ICMP rate's next window */
+        ipv4_input(&g_nifs[ETH1], packet(b, 1400));
+        uint8_t h[28];
+        EXPECT(g_nkept == (df ? 1u : 2u) && m_copydata(g_kept[0], 0, 28, h));
+        if (df)
+            EXPECT(h[9] == IPPROTO_ICMP && h[20] == ICMP_DEST_UNREACH && h[21] == ICMP_UNREACH_NEEDFRAG &&
+                   h[26] == 1000 >> 8 && h[27] == (uint8_t)1000 && memcmp(h + 16, &src, 4) == 0);
+        else
+            EXPECT(h[6] == 0x20 && g_kept[0]->pkt.len == 996 && g_kept[1]->pkt.len == 20 + 1380 - 976);
+        drop_kept();
+    }
+    g_nifs[ETH0].mtu = 1500;
+    g_keep = false;
+    g_benching = false;
+    EXPECT(g_live == live);
+}
+
 static const struct host_test tests[] = {
     { "ipv4 digest", test_digest },
     { "added routes", test_routes },
+    { "fragments", test_fragments },
 };
 
 int main(void)
