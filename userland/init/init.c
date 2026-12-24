@@ -1012,7 +1012,7 @@ static void proc_selftest(void)
     int dpstatus = 0;
     CHECK(waitpid(dpp, &dpstatus, 0) == dpp && dpstatus != 0);
 
-    const char *kill_argv[] = { "sh", "-c", "kill 1", NULL };
+    const char *kill_argv[] = { "sh", "-c", "kill 1 || busybox kill -0 1", NULL };
     pid_t kpid = spawnve_domain("/bin/cosmo-sh", kill_argv, NULL, NULL, 0);
     CHECK(kpid > 1);
     int kstatus = 0;

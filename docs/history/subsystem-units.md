@@ -4542,3 +4542,8 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Signals and domains** (2026-12-24, `domain-signals`):
+  - A Linux program confined to a process domain finds no process outside it to signal, as
+    a native one already did: `ESRCH`.
+  - init's domain check asks both ABIs; `tools/domain-signals-probe.py`.
+  - Backlog SEC-21. Report: `docs/audit/2026-12-24-domain-signals-report.md`.

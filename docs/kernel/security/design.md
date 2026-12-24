@@ -187,7 +187,9 @@ Two details that are choices rather than accidents:
 
 - A signal to another domain is `-ESRCH`, not `-EPERM`. Refusing with
   "not permitted" would confirm that the pid exists, which is the one
-  thing the domain is meant not to tell.
+  thing the domain is meant not to tell. That holds for both ABIs: a
+  Linux program's calls find another process by `lx_process_lookup`
+  (`compat/linux/sigcalls.cee`), which goes by the domain (SEC-21).
 - The process that starts a domain reports **no parent**: its real
   parent is outside, and naming that pid would leak one number out of
   the thing the domain hides. That is also what a process at the top of
