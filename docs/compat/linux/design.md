@@ -732,6 +732,35 @@ synchronized. Another clock is `-EOPNOTSUPP`, and an id that is none
 `-EINVAL`. The fields of a pulse-per-second source and `tai` read 0, and
 `STA_INS` and `STA_DEL` are kept but no leap second follows.
 
+### POSIX timers
+
+`timer_create` and its family (`lxptimer.cee`) decode the `sigevent` and the
+times for the kernel's timers
+([process](../../kernel/process/design.md#posix-timers)): `SIGEV_SIGNAL`,
+`SIGEV_NONE`, `SIGEV_THREAD_ID`, and `SIGEV_THREAD`, which is the C
+library's business and a signal here, as on Linux. The clocks are
+`CLOCK_REALTIME`, `MONOTONIC`, `BOOTTIME`, `TAI` and the CPU-time clocks;
+the coarse, raw and alarm clocks are `-EOPNOTSUPP`. An absolute time of day
+is turned into a time from now when it is set, as a timerfd's is: a clock
+set later does not move it. The signal's `si_code` is `SI_TIMER`, with the
+timer's id, its overruns and its value, in a handler's `siginfo`, from
+`rt_sigtimedwait` and in a signalfd's record.
+
+The CPU-time clocks can be named by an id as well, as
+`pthread_getcpuclockid` and `clock_getcpuclockid` make them:
+`clock_gettime`, `clock_getres` and `timer_create` take a thread's of the
+calling process, and `clock_gettime` any process's.
+
+### Watching files
+
+`inotify_init1`, `inotify_add_watch` and `inotify_rm_watch`
+(`lxinotify.cee`), and x86-64's `inotify_init`, over the VFS's watchers
+([vfs](../../kernel-services/vfs/design.md#watching-files)): Linux's events,
+in Linux's order, and its flags (`IN_ONLYDIR`, `IN_DONT_FOLLOW`,
+`IN_EXCL_UNLINK`, `IN_MASK_ADD`, `IN_MASK_CREATE`, `IN_ONESHOT`). The
+caller must be allowed to read the file. A watcher holds 65,536 watches at
+most (`-ENOSPC`). `FIONREAD` gives the bytes a read would.
+
 `/dev/rtc0`, where boot found an RTC (QEMU's CMOS and PL031), answers
 two of Linux's requests through the character device's `ioctl` hook,
 which `ioctl` calls for a ramfs character node: `RTC_RD_TIME` and

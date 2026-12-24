@@ -316,6 +316,7 @@ struct process {
     struct mutex itimer_lock;
     uint64_t itimer_expires_ns;        /* clock_deadline_ns deadline, 0 = disarmed (atomic) */
     uint64_t itimer_interval_ns;       /* atomic */
+    uint64_t ptimers;                  /* timer_create's timers: a struct ptimers' address (ptimer.cee), or 0 */
     /* CPU time, split into user and system time, and the CPU-time timers
      * ITIMER_VIRTUAL and ITIMER_PROF (kernel/process/cpu_account.c; the
      * arithmetic is CeeSafe's, kernel/process/cputime.c). Under `lock`: the

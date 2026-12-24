@@ -563,6 +563,22 @@ LINUXTEST_MARKERS = [
     r"^lxbig: space ok$",
     r"^lxbig: files ok$",
     r"^lxbig: ok$",
+    # lxtimer: timer_create and its family.
+    r"^lxtimer: value ok$",
+    r"^lxtimer: overrun ok$",
+    r"^lxtimer: share ok$",
+    r"^lxtimer: thread ok$",
+    r"^lxtimer: read ok$",
+    r"^lxtimer: cpu ok$",
+    r"^lxtimer: end ok$",
+    r"^lxtimer: ok$",
+    # lxwatch: inotify.
+    r"^lxwatch: file ok$",
+    r"^lxwatch: names ok$",
+    r"^lxwatch: gone ok$",
+    r"^lxwatch: masks ok$",
+    r"^lxwatch: queue ok$",
+    r"^lxwatch: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

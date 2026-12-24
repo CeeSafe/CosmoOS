@@ -13,7 +13,7 @@
 
 @header(
     "kernel/errno.h", "kernel/kmalloc.h", "kernel/lockdep.h", "kernel/mutex.h", "kernel/object.h",
-    "kernel/pagecache.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h", "kernel/wait.h",
+    "kernel/pagecache.h", "kernel/spinlock.h", "kernel/string.h", "kernel/notify_types.h", "kernel/vfs.h", "kernel/wait.h",
 )
 extern "C" {
     enum vnode_type: u32;
@@ -46,6 +46,7 @@ extern "C" {
         mnt: *mut mount;
         @cname("type") kind: u32;
         size: u64;
+        opens: AtomicU32;
         mtime_ns: u64;
         ops: *vnode_ops;
         pc: pagecache;
@@ -150,6 +151,16 @@ extern "C" {
     const COSMO_SEEK_END: i32 = 2;
 }
 
+// What is told to a file's watchers (notify.cee), and the events' values there.
+extern "C" {
+    fn notify_file(vn: *mut vnode, mask: u32);
+    fn notify_gone(vn: *mut vnode);
+}
+const NOTIFY_ACCESS: u32 = 0x1;
+const NOTIFY_MODIFY: u32 = 0x2;
+const NOTIFY_CLOSE_WRITE: u32 = 0x8;
+const NOTIFY_CLOSE_NOWRITE: u32 = 0x10;
+
 // ---- The file's object type, and the driver's lock (ADR 0080) ----
 
 /// An open file's kobject_io_type, whose entries are this file's.
@@ -241,6 +252,8 @@ unsafe fn release(obj: *mut kobject) {
     let f = obj as *mut file;
     let vn = vnOf(f);
     let ops = opsOf(vn);
+    let reads = (flagsOf(f) & COSMO_O_ACCMODE) == COSMO_O_RDONLY;
+    notify_file(vn, if (reads) NOTIFY_CLOSE_NOWRITE else NOTIFY_CLOSE_WRITE);
     if (Ptr.toBorrow(f as *file).dev_open && !Ptr.toBorrow(ops).release.isNull()) {
         Ptr.toBorrow(ops).release(vn, f); // once, on the last reference
     }
@@ -259,6 +272,8 @@ unsafe fn release(obj: *mut kobject) {
         vnode_put(x.dir_root);
     }
     locksDrop(f as usize, 0);
+    let _ = Ptr.toBorrow(vn as *vnode).opens.fetchSub(1);
+    notify_gone(vn);
     vnode_put(vn);
     kfree(f as *mut void);
 }
@@ -893,6 +908,7 @@ unsafe fn alloc(vn: *mut vnode, flags: u32) -> *mut file {
     {
         let x = Ptr.toBorrowMut(f);
         x.vn = vn; // takes the caller's reference
+        let _ = Ptr.toBorrow(vn as *vnode).opens.fetchAdd(1);
         x.flags.storeWith(flags, StoreOrdering.Relaxed);
     }
     mutex_init(fileLock(f), "file\0".ptr as *CChar);
@@ -958,6 +974,9 @@ unsafe fn pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64 {
     mutex_lock(lockOf(vn));
     let n = pagecache_read(vn, off, buf, len);
     mutex_unlock(lockOf(vn));
+    if (n > 0) {
+        notify_file(vn, NOTIFY_ACCESS);
+    }
     return n;
 }
 
@@ -1028,6 +1047,9 @@ unsafe fn pwriteHeld(f: *mut file, buf: *void, len: usize, off: u64) -> i64 {
         x.mtime_ns = now;
     }
     mutex_unlock(lockOf(vn));
+    if (n > 0) {
+        notify_file(vn, NOTIFY_MODIFY);
+    }
     return n;
 }
 
@@ -1238,6 +1260,7 @@ unsafe fn readdir(f: *mut file, buf: *mut void, len: usize) -> i64 {
     if (rc != 0) {
         return rc as i64;
     }
+    notify_file(vn, NOTIFY_ACCESS);
     if (c.used == 0 && c.tooSmall) {
         return -EINVAL as i64; // the next entry needs a larger buffer
     }

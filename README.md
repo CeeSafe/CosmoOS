@@ -115,8 +115,7 @@ limitations](docs/guide/limitations.md) has the details, and
 - **Storage.** No RAID-Z. A mirror holds at most four copies, and a
   rollback takes effect at the next boot.
 - **Linux compatibility.** A subset of Linux's system calls: a program
-  that needs a missing one gets `ENOSYS`. No containers, no glibc
-  programs tried, no inotify.
+  that needs a missing one gets `ENOSYS`. No containers.
 - **Virtualization.** The Intel VMX backend has never run on hardware.
 - **Self-hosting.** CosmoOS is built on Linux or macOS, not on itself.
 
