@@ -32,4 +32,9 @@ Domain 0, where the system boots, still signals everything it may.
 
 ## Validation
 
-@@VALIDATION@@
+- `tools/domain-signals-probe.py` on both architectures: with `--old` the Linux program's
+  signal reaches outside its domain; with the fix it is `ESRCH`.
+- Whole boots on four processors, all self-tests and the shell's script: pass on x86-64
+  (195.8 s) and ARM64 (237.1 s). An earlier x86-64 boot met LX-25
+  (`dead-threads`), a fault of its own that is fixed below this branch.
+- `make host-test`; `check-docs`; the C line count against `main` and v1.1.3: pass.
