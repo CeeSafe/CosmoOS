@@ -333,6 +333,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/nettest_frame.c \
 	drivers/acpi/acpi.c \
 	drivers/acpi/acpi_parse.c \
+	drivers/acpi/acpi_sleep.c \
 	drivers/pci/pci.c \
 	drivers/pci/pch_usb.c \
 	drivers/vmbus/vmbus.c \

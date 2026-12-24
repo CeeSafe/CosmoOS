@@ -160,7 +160,7 @@ Open lines (struck lines are not counted):
 - **DRV-1** correctness, M. Non-coherent DMA: the virtqueue's used-ring reads, and e1000e, AHCI and xHCI in both directions, have no `dma_sync_*`.
 - **DRV-2** correctness, M. Device interrupts and every AArch64 exception run on the thread stack; separate interrupt stacks.
 - **DRV-3** correctness, S. PCI enumeration turns memory decoding off while sizing BARs; a console write then stalls on Parallels' framebuffer.
-- **DRV-4** usability, L. No AML interpreter: Parallels' platform AHCI (SATA), x86-64 ACPI S5 power-off and the DSDT-described RTC are unreachable.
+- **DRV-4** usability, L. No AML interpreter: Parallels' platform AHCI (SATA) and the DSDT-described RTC are unreachable, and power-off on x86-64 (which reads `\_S5` without one since 2026-12-23) does not run the firmware's `\_PTS`.
 - **DRV-5** usability, L. No device-tree discovery on AArch64 (ACPI only).
 - **DRV-6** nice-to-have, M. PCI rescan and runtime PCI hot-removal beyond the test hooks; device power management (suspend/resume). Roadmap 1.2 B3's third PR did PCIe native hot-removal and hot-add through a port's slot capability (attention button, presence, link; BARs assigned in the port's windows); left: a rescan of a bus that is not a hot-plug slot, bridges below a slot, ACPI hotplug, and suspend/resume.
 - **DRV-7** nice-to-have, M. Per-device bind/unbind exists only in debug builds.

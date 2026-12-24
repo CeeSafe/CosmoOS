@@ -168,7 +168,7 @@ HOST_SYSLOGD_SRCS := $(HOST_COMMON_SRCS) userland/system/syslogd.c kernel/ceesaf
 	tests/host/ceesafe_panic.c tests/host/test_syslogd.c
 HOST_WALLCLOCK_SRCS := $(HOST_COMMON_SRCS) kernel/timer/wallclock.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_wallclock.c
-HOST_ACPI_SRCS := $(HOST_COMMON_SRCS) drivers/acpi/acpi_parse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_acpi.c
+HOST_ACPI_SRCS := $(HOST_COMMON_SRCS) drivers/acpi/acpi_parse.c drivers/acpi/acpi_sleep.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_acpi.c
 # The RTL8168 driver whole, against a simulated device: the test's registers, PCI bus, DMA, threads and interfaces.
 HOST_RTL8168_SRCS := $(HOST_COMMON_SRCS) kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
 	tests/host/test_rtl8168.c
