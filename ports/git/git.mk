@@ -31,14 +31,17 @@ $(GIT_TAR):
 # installed under their dashed names (SKIP_DASHED_BUILT_INS) and nothing is a
 # hard link (packages carry regular files). No file-system monitor daemon:
 # Linux's is inotify, and it is not built yet. -ffile-prefix-map keeps the build
-# directory out of the binaries (make reproducible).
+# directory out of the binaries (make reproducible), and so does CC_LD_DYNPATH:
+# git's own would write the libraries' build directories into each program as
+# the path to look for shared ones in, which a static one has no use for.
 GIT_MAKE_FLAGS = CC=$(BB_CC) AR="$(AR)" RANLIB="$(AR) s" uname_S=Linux uname_M=$(ARCH) uname_O=GNU/Linux \
 	uname_R=6.0 uname_P=unknown uname_V=1 HOST_CPU=$(ARCH) \
 	CFLAGS="-O2 -ffile-prefix-map=$(GIT_DIR_)=git" prefix=/usr gitexecdir=/usr/libexec/git-core \
 	CURLDIR=$(CURL_PREFIX) CURL_CFLAGS="-I$(CURL_PREFIX)/include" CURL_LDFLAGS="$(CURL_LINK_LIBS)" \
 	ZLIB_PATH=$(ZLIB_PREFIX) NO_GETTEXT=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease \
 	NO_EXPAT=YesPlease NO_INSTALL_HARDLINKS=YesPlease SKIP_DASHED_BUILT_INS=YesPlease INSTALL_SYMLINKS= \
-	NO_REGEX=NeedsStartEnd USE_LIBPCRE= NO_OPENSSL=YesPlease NO_RUST=YesPlease FSMONITOR_DAEMON_BACKEND= FSMONITOR_OS_SETTINGS= V=
+	NO_REGEX=NeedsStartEnd USE_LIBPCRE= NO_OPENSSL=YesPlease NO_RUST=YesPlease CC_LD_DYNPATH=-L \
+	FSMONITOR_DAEMON_BACKEND= FSMONITOR_OS_SETTINGS= V=
 
 $(GIT_ELF): $(GIT_TAR) $(LIBCURL_A) $(CURL_ENTROPY_A) $(MBEDTLS_LIBS) $(ZLIB_A) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) \
 		$(ROOT)/ports/git/git.mk
