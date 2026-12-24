@@ -139,7 +139,7 @@ struct tcp_pcb {
 #endif
     uint64_t last_rx_ns;           /* last acceptable segment; keepalive idles from here */
     unsigned keep_probes;          /* unanswered keepalive probes */
-    uint32_t keep_idle_s, keep_intvl_s, keep_cnt, opts;   /* setsockopt's (tcp.cee): 0 the default */
+    uint32_t keep_idle_s, keep_intvl_s, keep_cnt, opts; uint64_t corked_ns;   /* setsockopt's (tcp.cee): 0 the default; since when a cork holds data */
     bool delack_pending, fin_queued, fin_sent, fin_rcvd;
     bool killed;                   /* pcb_kill_locked ran: the state machine's reference is spoken for */
     bool ack_now;                  /* a pure acknowledgement is wanted on the next output (not merely owed to the timer) */

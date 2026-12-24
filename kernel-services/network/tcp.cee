@@ -159,6 +159,7 @@ extern "C" {
         keep_intvl_s: u32;
         keep_cnt: u32;
         opts: u32;
+        corked_ns: u64;
         delack_pending: bool;
         fin_queued: bool;
         fin_sent: bool;
@@ -436,6 +437,7 @@ const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
 const LEVEL_TCP: i32 = 6;
 const TCPOPT_NODELAY: i32 = 1;
+const TCPOPT_CORK: i32 = 3;
 const TCPOPT_KEEPIDLE: i32 = 4;
 const TCPOPT_KEEPINTVL: i32 = 5;
 const TCPOPT_KEEPCNT: i32 = 6;
@@ -443,6 +445,9 @@ const TCPOPT_KEEPCNT: i32 = 6;
 const OPT_KEEP_OFF: u32 = 1;
 const OPT_LINGER_ABORT: u32 = 2;
 const OPT_NODELAY: u32 = 4;
+const OPT_CORK: u32 = 8;
+/// How long a corked connection keeps less than a segment back, Linux's bound.
+const CORK_NS: u64 = 200_000_000;
 /// Linux's bounds for the keepalive options (MAX_TCP_KEEPIDLE, MAX_TCP_KEEPINTVL, MAX_TCP_KEEPCNT).
 const KEEP_SECONDS_MAX: i64 = 32767;
 const KEEP_CNT_MAX: i64 = 127;
@@ -1671,10 +1676,26 @@ unsafe fn growWindow(p: *mut tcp_pcb, acked: u32, flight: u32) {
     }
 }
 
+/// Pcb lock held. Whether the last `len` bytes queued, less than a segment, wait for more: the program corked the
+/// connection (TCP_CORK) and has not closed it, and they are new and have not waited CORK_NS yet.
+/// Safety: as armRexmit.
+unsafe fn corked(p: *mut tcp_pcb, len: u32) -> bool {
+    let pb = Ptr.toBorrowMut(p);
+    if ((pb.opts & OPT_CORK) == 0 || len == 0 || len >= pb.mss as u32 || pb.fin_queued || pb.snd_nxt != pb.snd_max) {
+        return false;
+    }
+    let now = clock_now_ns();
+    if (pb.corked_ns == 0) {
+        pb.corked_ns = now;
+    }
+    return delta(now, pb.corked_ns) < CORK_NS;
+}
+
 /// Pcb lock held. What the windows allow sent, a queued FIN, or a wanted ACK.
 /// Safety: as armRexmit.
 unsafe fn outputLocked(p: *mut tcp_pcb, b: borrow mut Batch) {
     var sent = false;
+    var holds = false; // for a cork
     let st = Ptr.toBorrow(p as *tcp_pcb).state.loadWith(LoadOrdering.Relaxed);
     if (st == TCP_ESTABLISHED ||
         st == TCP_CLOSE_WAIT || st == TCP_FIN_WAIT_1 || st == TCP_CLOSING || st == TCP_LAST_ACK) {
@@ -1730,6 +1751,10 @@ unsafe fn outputLocked(p: *mut tcp_pcb, b: borrow mut Batch) {
             if (seglen > 0 && seglen < pb.mss as u32 && seglen < avail && inflight > 0 && seglen < pb.max_sndwnd / 2) {
                 break;
             }
+            holds = seglen == avail && corked(p, seglen);
+            if (holds) {
+                break;
+            }
             if (seglen == 0) {
                 // Zero window with data waiting: a one-byte probe on the timer.
                 let probe = (pb.work_flags.loadWith(LoadOrdering.Relaxed) & WORK_REXMIT) != 0;
@@ -1755,6 +1780,7 @@ unsafe fn outputLocked(p: *mut tcp_pcb, b: borrow mut Batch) {
             if (seqGt(pb.snd_nxt, pb.snd_max)) {
                 pb.snd_max = pb.snd_nxt;
             }
+            pb.corked_ns = 0;
             sent = true;
         }
         let pb = Ptr.toBorrowMut(p);
@@ -1781,6 +1807,11 @@ unsafe fn outputLocked(p: *mut tcp_pcb, b: borrow mut Batch) {
         pb.delack_pending = false;
         pb.ack_now = false;
         timer_cancel(timerOf(p, WORK_DELACK));
+    }
+    if (holds && !pb.delack_pending) { // the acknowledgement's timer, when it runs, comes by here too
+        let waited = delta(clock_now_ns(), pb.corked_ns);
+        timer_cancel(timerOf(p, WORK_DELACK));
+        timer_start(timerOf(p, WORK_DELACK), if (waited < CORK_NS) CORK_NS - waited else 1);
     }
     if (seqGt(pb.snd_nxt, pb.snd_una) || (pb.sndbuf.len != 0 && pb.snd_wnd == 0)) {
         // From the oldest unacknowledged byte's first sending or its last progress: duplicates do not put it off.
@@ -3549,6 +3580,8 @@ unsafe fn stateOfExport(p: *mut tcp_pcb) -> u32 => stateOf(p);
 @export("tcp_setopt")
 unsafe fn setopt(p: *mut tcp_pcb, level: i32, opt: i32, value: i64) -> i32 {
     var rc: i32 = 0;
+    var goes = false; // what a cork held
+    var b = EMPTY_BATCH;
     let s = spin_lock_irqsave(lockOf(p));
     let pb = Ptr.toBorrowMut(p);
     let st = stateOf(p);
@@ -3589,9 +3622,13 @@ unsafe fn setopt(p: *mut tcp_pcb, level: i32, opt: i32, value: i64) -> i32 {
         // Every send leaves at once already (no Nagle): kept, so getopt reads back what was set.
         if (value != 0) {
             pb.opts |= OPT_NODELAY;
+            goes = pb.corked_ns != 0; // and what a cork holds goes now, as on Linux
         } else {
             pb.opts &= ~OPT_NODELAY;
         }
+    } else if (level == LEVEL_TCP && opt == TCPOPT_CORK) {
+        pb.opts = if (value != 0) pb.opts | OPT_CORK else pb.opts & ~OPT_CORK;
+        goes = value == 0 && pb.corked_ns != 0;
     } else if (level == LEVEL_TCP && (opt == TCPOPT_KEEPIDLE || opt == TCPOPT_KEEPINTVL)) {
         if (value < 1 || value > KEEP_SECONDS_MAX) {
             rc = -EINVAL;
@@ -3612,7 +3649,20 @@ unsafe fn setopt(p: *mut tcp_pcb, level: i32, opt: i32, value: i64) -> i32 {
     } else {
         rc = -ENOPROTOOPT;
     }
+    if (goes) {
+        pb.corked_ns = 1; // it has waited long enough
+        outputLocked(p, borrow mut b);
+    }
     spin_unlock_irqrestore(lockOf(p), s);
+    if (goes) {
+        var wake = 0 as *mut socket;
+        var killed = false;
+        outputResult(p, sendBatch(borrow mut b), borrow mut wake, borrow mut killed);
+        wakeAfter(wake);
+        if (killed) {
+            pcbPut(p); // the state machine's
+        }
+    }
     return rc;
 }
 
@@ -3638,6 +3688,8 @@ unsafe fn getopt(p: *mut tcp_pcb, level: i32, opt: i32) -> i64 {
     } else if (level == LEVEL_TCP) {
         if (opt == TCPOPT_NODELAY) {
             v = if ((opts & OPT_NODELAY) != 0) 1 else 0;
+        } else if (opt == TCPOPT_CORK) {
+            v = if ((opts & OPT_CORK) != 0) 1 else 0;
         } else if (opt == TCPOPT_KEEPIDLE) {
             v = truncate<i64>(keepIdleNs(p) / 1000000000);
         } else if (opt == TCPOPT_KEEPINTVL) {

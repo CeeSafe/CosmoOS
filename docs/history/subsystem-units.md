@@ -4735,3 +4735,11 @@ See the [history index](README.md).
     `tools/unmap-claim-probe.py`.
   - Backlog MEM-15 opened and closed.
   - Report: `docs/audit/2026-12-24-unmap-claim-report.md`.
+- **tcp-cork** (2026-12-24, `tcp-cork`):
+  - `TCP_CORK`: a connection holds back less than a segment until the option
+    is cleared, `TCP_NODELAY` is set, the connection is closed, or 200 ms are
+    over. nginx sets it with `tcp_nopush on`, which Debian's and Ubuntu's
+    configuration has, and gave no answer where it was refused.
+  - `net-nonblock` and `lxtest`; `tools/tcp-cork-probe.py`.
+  - Backlog NET-36 opened and closed.
+  - Report: `docs/audit/2026-12-24-tcp-cork-report.md`.

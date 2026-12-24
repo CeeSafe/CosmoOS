@@ -597,7 +597,7 @@ struct cosmo_ucred {
 #define COSMO_SO_ERROR   1
 /* SYS_setsockopt's, read back by SYS_getsockopt: Linux's numbers, an int unless named, on TCP sockets.
  * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF bound a buffer, whose size
- * reads back; SO_LINGER is on with 0 seconds (close resets) or off; TCP_NODELAY is kept (no send is delayed);
+ * reads back; SO_LINGER is on with 0 seconds (close resets) or off; TCP_NODELAY is kept (no send is delayed), TCP_CORK (3) holds less than a segment until it is cleared or 200 ms;
  * keepalive, on by default, and its timings are each connection's, a child taking its listener's; IPV6_V6ONLY reads 1. */
 #define COSMO_SO_REUSEADDR 2
 #define COSMO_SO_SNDBUF    7

@@ -1862,6 +1862,37 @@ static void test_nice(void)
     lx_puts("lxtest: nice ok\n");
 }
 
+/* What a web server does around a file (NET-36): TCP_CORK on, the head, the body, TCP_CORK off. The client gets one
+ * segment, a cork forgotten holds for 200 ms, and a close does not wait for one. */
+static void cork_test(void)
+{
+    enum { SOL_TCP = 6, CORK = 3 };
+    struct lx_sockaddr_in at = { .sin_family = LX_AF_INET, .sin_addr = 0x0100007f };
+    int32_t len = sizeof(at), on = 1, off = 0, v = -1, vlen = 4;
+    char b[32];
+    long l = sc3(LX_socket, LX_AF_INET, LX_SOCK_STREAM, 0), c = sc3(LX_socket, LX_AF_INET, LX_SOCK_STREAM, 0);
+    CHECKV(sc3(LX_bind, l, &at, sizeof(at)) == 0 && sc3(LX_getsockname, l, &at, &len) == 0, 0);
+    CHECKV(sc2(LX_listen, l, 1) == 0 && sc3(LX_connect, c, &at, sizeof(at)) == 0, 0);
+    long s = sc4(LX_accept4, l, 0, 0, 0);
+    CHECKV(s >= 0, s);
+    struct lx_pollfd held = { (int)c, LX_POLLIN, 0 };
+    struct lx_timespec now = { 0, 0 };
+    CHECKV(sc5(LX_setsockopt, s, SOL_TCP, CORK, &on, 4) == 0, 0);
+    CHECKV(sc5(LX_getsockopt, s, SOL_TCP, CORK, &v, &vlen) == 0 && v == 1, v);
+    CHECKV(sc3(LX_write, s, "head ", 5) == 5 && sc3(LX_write, s, "body", 4) == 4, 0);
+    CHECKV(sc5(LX_ppoll, &held, 1, &now, 0, 0) == 0, held.revents);
+    CHECKV(sc5(LX_setsockopt, s, SOL_TCP, CORK, &off, 4) == 0, 0);
+    CHECKV(sc3(LX_read, c, b, 32) == 9 && memeq(b, "head body", 9), 0);
+    uint64_t from = clock_ns(LX_CLOCK_MONOTONIC);
+    CHECKV(sc5(LX_setsockopt, s, SOL_TCP, CORK, &on, 4) == 0 && sc3(LX_write, s, "late", 4) == 4, 0);
+    CHECKV(sc3(LX_read, c, b, 32) == 4, 0);
+    CHECKV(clock_ns(LX_CLOCK_MONOTONIC) - from >= 190000000, (long)(clock_ns(LX_CLOCK_MONOTONIC) - from));
+    CHECKV(sc3(LX_write, s, "end", 3) == 3 && sc1(LX_close, s) == 0, 0);
+    CHECKV(sc3(LX_read, c, b, 32) == 3 && sc3(LX_read, c, b, 32) == 0, 0);
+    sc1(LX_close, c);
+    sc1(LX_close, l);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2)
@@ -3920,6 +3951,7 @@ int main(int argc, char **argv)
         CHECKV(pt >= 3, pt);
         sc1(LX_close, pt);
     }
+    cork_test();
     CHECKV(sc3(LX_socket, LX_AF_INET, LX_SOCK_RAW, LX_IPPROTO_TCP) == -93, 0);
     CHECKV(sc3(LX_socket, LX_AF_INET6, LX_SOCK_RAW, 58) == -93, 0);   /* raw ICMPv6: not built */
     {

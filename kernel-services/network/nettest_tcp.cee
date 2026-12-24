@@ -1993,6 +1993,7 @@ const OPT_SNDBUF: i32 = 7;
 const OPT_KEEPALIVE: i32 = 9;
 const OPT_LINGER: i32 = 13;
 const OPT_NODELAY: i32 = 1;
+const OPT_CORK: i32 = 3;
 const OPT_KEEPIDLE: i32 = 4;
 const OPT_KEEPINTVL: i32 = 5;
 const OPT_KEEPCNT: i32 = 6;
@@ -2003,6 +2004,38 @@ const OPT_V6ONLY: i32 = 26;
 unsafe fn optIs(s: *mut socket, level: i32, opt: i32, want: i64) -> bool {
     var v: i64 = -12345;
     return ksock_getopt(s, level, opt, borrow mut v as *mut i64) == 0 && v == want;
+}
+
+/// TCP_CORK between the two ends of a connection: less than a segment waits until the cork goes, TCP_NODELAY asks, or
+/// 200 ms are over, and what waited leaves as one.
+/// Safety: both are connected, non-blocking or not; the runner's `reason`.
+unsafe fn corks(c: *mut socket, a: *mut socket, reason: *mut *CChar) -> bool {
+    ksock_set_nonblock(a, true);
+    let words = "head and body\0".ptr as *void;
+    let again = -(EAGAIN as i64);
+    var ok = optIs(c, LEVEL_TCP, OPT_CORK, 0) && ksock_setopt(c, LEVEL_TCP, OPT_CORK, 1) == 0 &&
+        optIs(c, LEVEL_TCP, OPT_CORK, 1);
+    ok = ok && ksock_sendto(c, words, 5, 0 as *netaddr) == 5 && ksock_sendto(c, words, 8, 0 as *netaddr) == 8;
+    thread_sleep_ns(50_000_000);
+    ok = ok && recvN(a, 64) == again && ksock_setopt(c, LEVEL_TCP, OPT_CORK, 0) == 0;
+    ok = ok && waitUntil(Pred.Ready(a, IO_READABLE), 5000) && recvN(a, 64) == 13;
+    if (!ok) {
+        return failed(reason, "check failed: net-nonblock: a corked connection sends when the cork goes\0");
+    }
+    let from = clock_now_ns();
+    ok = ksock_setopt(c, LEVEL_TCP, OPT_CORK, 1) == 0 && ksock_sendto(c, words, 5, 0 as *netaddr) == 5 &&
+        waitUntil(Pred.Ready(a, IO_READABLE), 5000) && recvN(a, 64) == 5;
+    let took = clock_now_ns().wrappingSub(from);
+    if (!ok || took < 190_000_000) {
+        return failed(reason, "check failed: net-nonblock: a cork holds for 200 ms and no longer\0");
+    }
+    ok = ksock_sendto(c, words, 5, 0 as *netaddr) == 5 && recvN(a, 64) == again &&
+        ksock_setopt(c, LEVEL_TCP, OPT_NODELAY, 1) == 0 && waitUntil(Pred.Ready(a, IO_READABLE), 5000) &&
+        recvN(a, 64) == 5;
+    if (!ok || ksock_setopt(c, LEVEL_TCP, OPT_CORK, 0) != 0) {
+        return failed(reason, "check failed: net-nonblock: TCP_NODELAY sends what a cork holds\0");
+    }
+    return true;
 }
 
 /// Socket options: a TCP socket's defaults, the values refused, a child taking its listener's options, and
@@ -2059,6 +2092,9 @@ unsafe fn nonblockOptions(reason: *mut *CChar) -> bool {
     taken = taken && optIs(a, LEVEL_TCP, OPT_NODELAY, 1);
     if (!taken) {
         return failed(reason, "check failed: net-nonblock: an accepted connection has its listener's options\0");
+    }
+    if (!corks(c, a, reason)) {
+        return false;
     }
     if (ksock_setopt(c, LEVEL_SOCKET, OPT_LINGER, 0) != 0 || !optIs(c, LEVEL_SOCKET, OPT_LINGER, 0)) {
         return failed(reason, "check failed: net-nonblock: SO_LINGER 0 is taken\0");
