@@ -49,6 +49,7 @@ Exit 0 PASS, 1 FAIL.
 """
 import argparse
 import fcntl
+import hashlib
 import os
 import pty
 import re
@@ -378,7 +379,7 @@ def stage_ceessh(work, b, results, port):
     """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.1 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.2 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 
@@ -420,6 +421,14 @@ def stage_ceessh(work, b, results, port):
             raise Fail(f"scp through ceesshd ({argv[0]}): status {rc}: {out.strip()[-400:]}")
     if open(down, "rb").read() != open(up, "rb").read():
         raise Fail("scp through ceesshd: the file that came back differs from the one sent")
+    # A dozen windows of 2 MB; the client's log has the server's adjustments of them.
+    big = os.urandom(24000000)
+    more = [("LogLevel=DEBUG2" if a == "LogLevel=ERROR" else a) for a in ssh_base(work, port, True)]
+    p = subprocess.run(more + ["sha256sum"], input=big, capture_output=True, timeout=240)
+    if p.returncode != 0 or p.stdout.decode(errors="replace").split()[:1] != [hashlib.sha256(big).hexdigest()]:
+        raise Fail(f"24000000 bytes to a program through ceesshd: status {p.returncode}, output {p.stdout[-200:]!r}, "
+                   f"{p.stderr[-400:]!r}")
+    adjusts = [int(n) for n in re.findall(rb"rcvd adjust (\d+)", p.stderr)]
     batch = os.path.join(work, "cee-sftp")
     with open(batch, "w") as f:
         f.write("mkdir /root/cee.d\nrename /root/cee.bin /root/cee.d/moved\nchmod 600 /root/cee.d/moved\n"
@@ -440,7 +449,8 @@ def stage_ceessh(work, b, results, port):
     until("SSH-2.0-dropbear", "svc start dropbear")
     results.append(f"t. pkg install ceessh; svc start ceesshd: port 22 answers {now!r} with sshd's host key; a key login "
                    f"({waited:.1f} s), an exit status, a login shell on a terminal; ssh -W refused; scp of 2000000 bytes there "
-                   f"and back byte for byte; sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
+                   f"and back byte for byte; 24000000 bytes to a program, intact ({len(adjusts)} window adjustments, the "
+                   f"largest {max(adjusts, default=0)}); sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
                    f"loopback; removed, and dropbear back on port 22")
 
 

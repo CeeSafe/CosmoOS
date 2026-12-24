@@ -4712,3 +4712,10 @@ See the [history index](README.md).
     with what a lower conversion point would cost; CFS-42 opened (the
     metadata a scattered write-back takes is not charged at the write).
   - Report: `docs/audit/2026-12-23-cosmofs-file-map-report.md`.
+- **ceessh 0.1.2** (2026-12-24, `ceessh-0.1.2`):
+  - `ports/ceessh/`: the package goes from 0.1.1 to 0.1.2, whose server lets
+    a client have more on its way, up to 16 MB, where that makes an upload
+    faster.
+  - `make test-ports`, step t, expects the new version and sends 24000000
+    bytes to a program through it.
+  - Report: `docs/audit/2026-12-24-ceessh-0.1.2-report.md`.
