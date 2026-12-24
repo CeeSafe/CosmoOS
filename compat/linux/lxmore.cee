@@ -3,6 +3,11 @@
 // close_range. It also names the calls written since the C table was: lx_more is asked for every number the table has
 // no line for (lxhooks.cee's lx_unknown), so that a new call adds no line of C.
 
+/// sigcalls.cee's, which no header has.
+extern "C" {
+    fn lx_process_lookup(pid: u32) -> *mut process;
+}
+
 @header(
     "arch/cpu.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/percpu.h", "kernel/process.h",
     "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h", "kernel/vmm.h", "linux_abi.h",
@@ -30,7 +35,6 @@ extern "C" {
         lock: spinlock_t;
     }
 
-    const HANDLE_TABLE_MAX: u32 = 1024;
     const HANDLE_FLAG_CLOEXEC: u32 = 1;
     const PRIV_MOUNT: u32 = 1;
     const PRIV_SYS_ADMIN: u32 = 2;
@@ -46,12 +50,12 @@ extern "C" {
     const EOPNOTSUPP: i32 = 95;
 
     fn process_current() -> *mut process;
-    fn process_lookup(pid: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn process_find_thread(p: *mut process, tid: u32) -> *mut thread;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn handle_close(t: *mut handle_table, h: i32) -> i32;
+    fn handle_table_slots(t: *mut handle_table) -> i32;
     fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
     fn raw_cpu_id() -> u32;
     fn page_align_up(x: u64) -> u64;
@@ -64,6 +68,17 @@ extern "C" {
 extern "C" {
     fn lx_flock(a: *mut syscall_args) -> i64;
     fn lx_clock_getres(a: *mut syscall_args) -> i64;
+    fn lx_adjtimex(a: *mut syscall_args) -> i64;
+    fn lx_clock_adjtime(a: *mut syscall_args) -> i64;
+    fn lx_timer_create(a: *mut syscall_args) -> i64;
+    fn lx_timer_settime(a: *mut syscall_args) -> i64;
+    fn lx_timer_gettime(a: *mut syscall_args) -> i64;
+    fn lx_timer_getoverrun(a: *mut syscall_args) -> i64;
+    fn lx_timer_delete(a: *mut syscall_args) -> i64;
+    fn lx_inotify_init1(a: *mut syscall_args) -> i64;
+    fn lx_inotify_add_watch(a: *mut syscall_args) -> i64;
+    fn lx_inotify_rm_watch(a: *mut syscall_args) -> i64;
+    fn lx_inotify_init(a: *mut syscall_args) -> i64;
     fn lx_sendfile(a: *mut syscall_args) -> i64;
     fn lx_copy_file_range(a: *mut syscall_args) -> i64;
     fn lx_preadv(a: *mut syscall_args) -> i64;
@@ -118,7 +133,7 @@ unsafe fn target(pid: i32) -> i32 {
     if (id == 0 || id == Ptr.toBorrow(cur as *process).pid || !process_find_thread(cur, id).isNull()) {
         return 0;
     }
-    let p = process_lookup(id);
+    let p = lx_process_lookup(id);
     if (p.isNull()) {
         return -ESRCH;
     }
@@ -258,7 +273,7 @@ unsafe fn capget(a: *mut syscall_args) -> i64 {
         return found as i64;
     }
     var p = process_current();
-    let other = if (head[1] != 0) process_lookup(head[1]) else 0 as *mut process;
+    let other = if (head[1] != 0) lx_process_lookup(head[1]) else 0 as *mut process;
     if (!other.isNull()) {
         p = other;
     }
@@ -331,13 +346,13 @@ const CLOSE_RANGE_CLOEXEC: u32 = 4;
 /// Safety: the dispatcher's.
 unsafe fn closeRange(a: *mut syscall_args) -> i64 {
     let first = argU32(a, 0);
-    let last = if (argU32(a, 1) < HANDLE_TABLE_MAX) argU32(a, 1) else HANDLE_TABLE_MAX - 1;
     if (argU32(a, 1) < first || (argU32(a, 2) & ~CLOSE_RANGE_CLOEXEC) != 0) {
         return -EINVAL as i64;
     }
     let table = borrow mut Ptr.toBorrowMut(process_current()).handles as *mut handle_table;
+    let slots = truncate<u32>(handle_table_slots(table)); // past them there is nothing open
     var h = first;
-    while (h <= last) {
+    while (h <= argU32(a, 1) && h < slots) {
         if (argU32(a, 2) == CLOSE_RANGE_CLOEXEC) {
             handle_set_flags(table, truncate<i32>(h), HANDLE_FLAG_CLOEXEC); // an empty slot is no error
         } else {
@@ -374,6 +389,28 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
         r = lx_flock(a);
     } else if (nr == number(229, 114)) {
         r = lx_clock_getres(a);
+    } else if (nr == number(159, 171)) {
+        r = lx_adjtimex(a);
+    } else if (nr == number(305, 266)) {
+        r = lx_clock_adjtime(a);
+    } else if (nr == number(222, 107)) {
+        r = lx_timer_create(a);
+    } else if (nr == number(223, 110)) {
+        r = lx_timer_settime(a);
+    } else if (nr == number(224, 108)) {
+        r = lx_timer_gettime(a);
+    } else if (nr == number(225, 109)) {
+        r = lx_timer_getoverrun(a);
+    } else if (nr == number(226, 111)) {
+        r = lx_timer_delete(a);
+    } else if (nr == number(294, 26)) {
+        r = lx_inotify_init1(a);
+    } else if (nr == number(254, 27)) {
+        r = lx_inotify_add_watch(a);
+    } else if (nr == number(255, 28)) {
+        r = lx_inotify_rm_watch(a);
+    } else if (nr == number(253, 0xFFFFFFFF)) { // x86-64 alone
+        r = lx_inotify_init(a);
     } else if (nr == number(40, 71)) {
         r = lx_sendfile(a);
     } else if (nr == number(326, 285)) {

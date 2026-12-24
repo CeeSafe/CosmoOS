@@ -24,6 +24,7 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/x86_64/irqc.c \
 	kernel/arch/x86_64/timer.c \
 	kernel/arch/x86_64/pit.c \
+	kernel/arch/x86_64/poweroff.c \
 	kernel/arch/x86_64/i8042.c \
 	kernel/arch/x86_64/hvcall.S \
 	kernel/arch/x86_64/switch.S \

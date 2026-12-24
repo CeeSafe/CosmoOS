@@ -132,7 +132,7 @@ int elf_load_into(struct vm_space *space, const void *image, const struct elf_in
                 return rc;
         }
 
-        /* Copy file bytes frame by frame through the direct map. */
+        /* The file's bytes, frame by frame through the direct map. */
         uint64_t src_off = s->offset;
         uint64_t dst = s->file_vaddr;
         uint64_t remaining = s->filesz;
@@ -143,7 +143,10 @@ int elf_load_into(struct vm_space *space, const void *image, const struct elf_in
                 return -EFAULT; /* populated region: cannot happen */
             size_t in_page = (size_t)(PAGE_SIZE - (dst & (PAGE_SIZE - 1)));
             size_t n = remaining < in_page ? (size_t)remaining : in_page;
-            memcpy(phys_to_virt(pa), file + src_off, n);
+            if (vn == NULL)
+                memcpy(phys_to_virt(pa), file + src_off, n);
+            else if ((rc = exec_vnode_read(vn, src_off, phys_to_virt(pa), n)) != 0)
+                return rc;   /* its image holds the tables alone (execread.cee) */
             src_off += n;
             dst += n;
             remaining -= n;

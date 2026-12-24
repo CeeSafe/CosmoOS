@@ -1916,12 +1916,10 @@ bool selftest_elf_txtbsy(const char **reason)
 }
 
 /*
- * The address space goes before EXITED is published (the exit-space
- * unit). A child spinning in a writable copy of init holds the file busy;
- * it is killed and held in process_last_thread_gone just before EXITED is
- * published. There the file must already be writable -- the text went
- * with the space -- and the child must not yet be reapable: whoever
- * learns of the exit learns it after the space is gone.
+ * The space and the handles go before EXITED is published (P34, P40). A
+ * child spinning in a writable copy of init, with a lock on that file, is
+ * killed and held just before. The file must be writable and the lock free
+ * there, and the child not yet reapable.
  */
 bool selftest_exit_space_order(const char **reason)
 {
@@ -1962,12 +1960,14 @@ bool selftest_exit_space_order(const char **reason)
         *reason = "could not run the copy";
         return false;
     }
-    pid_t pid = p->pid;
-
-    /* Rewrite the last byte with its own value: the file is unchanged
-     * whether or not the write is allowed. */
-    int64_t busy_rc = -1, free_rc = -1;
     struct file *w = NULL;
+    pid_t pid = p->pid;
+    int lock_rc = vfs_open(NULL, path, COSMO_O_RDONLY, 0, &w), held_rc = -1;
+    if (lock_rc == 0) {
+        lock_rc = vfs_file_lock(w, 1 /* shared */, 0, 0) != 0 || handle_install(&p->handles, &w->obj, HANDLE_RIGHT_READ) < 0;
+        file_put(w);
+    }
+    int64_t busy_rc = -1, free_rc = -1;   /* the last byte rewritten with its own value: the file is unchanged */
     if (vfs_open(NULL, path, COSMO_O_WRONLY, 0, &w) == 0) {
         busy_rc = file_pwrite(w, &last, 1, size - 1);   /* while it runs: refused, or this test proves nothing */
         file_put(w);
@@ -1981,6 +1981,7 @@ bool selftest_exit_space_order(const char **reason)
     bool reapable = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROCESS_EXITED || completion_done(&p->exited);
     if (held && vfs_open(NULL, path, COSMO_O_WRONLY, 0, &w) == 0) {
         free_rc = file_pwrite(w, &last, 1, size - 1);
+        held_rc = vfs_file_lock(w, 2 /* exclusive */, 0, 0);
         file_put(w);
     }
     process_test_release_reap();   /* never leave the reaper parked */
@@ -2003,12 +2004,13 @@ bool selftest_exit_space_order(const char **reason)
         *reason = "the child was reapable before its space had gone";
         return false;
     }
-    if (free_rc != 1) {
-        kerror("selftest: exit-space-order: writing at the exiting hold returned %lld, wanted 1", (long long)free_rc);
-        *reason = "the program was still busy when its exit was about to be published";
+    if (free_rc != 1 || lock_rc != 0 || held_rc != 0) {
+        kerror("selftest: exit-space-order: at the exiting hold writing returned %lld, wanted 1, and a lock %d, wanted 0 (the child's %d)",
+               (long long)free_rc, held_rc, lock_rc);
+        *reason = "the program was still busy or its handles open at the exiting hold";
         return false;
     }
-    kinfo("selftest: exit-space-order: busy while it ran, writable before EXITED was published");
+    kinfo("selftest: exit-space-order: busy while it ran, writable and unlocked before EXITED was published");
     return true;
 #endif
 }

@@ -642,6 +642,19 @@ test-net-login: $(IMAGE)
 		$(PYTHON) $(ROOT)/tests/boot/net_login_test.py --image $(IMAGE) --workdir $(OUT)/test-net-login \
 		--timeout $(BOOT_TIMEOUT)
 
+# The long run (tests/boot/soak_test.py, docs/userland/testing.md,
+# "test-soak"; roadmap 1.3 K3): rounds of files, programs, packages,
+# downloads, logins and BusyBox's suite on the installed system for
+# SOAK_MINUTES, 72 hours unless told otherwise. Run it as `make SELFTEST=0
+# test-soak`: a debug kernel, whose lockdep is on, without the boot's
+# self-tests. Not in CI.
+SOAK_MINUTES ?= 4320
+.PHONY: test-soak
+test-soak: $(IMAGE) $(BUSYBOX_TESTSUITE)
+	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
+		$(PYTHON) $(ROOT)/tests/boot/soak_test.py --image $(IMAGE) --workdir $(OUT)/test-soak \
+		--minutes $(SOAK_MINUTES) --suite $(BUSYBOX_TESTSUITE) --suite-config $(BUSYBOX_CONFIG) --timeout $(BOOT_TIMEOUT)
+
 # Roadmap 1.1 P6's acceptance test (tests/boot/pkgnet_test.py,
 # docs/pkg/testing.md, "test-pkg-net"): the installed system against
 # package repositories this harness serves over HTTPS -- install, upgrade,

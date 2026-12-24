@@ -882,16 +882,16 @@ bool selftest_el2_guest_wfi(const char **reason)
     CHECK(make_guest("tests/hv/guest_wfi.bin", &vm, &v) == 0);
     struct cosmo_vm_exit x;
     memset(&x, 0, sizeof(x));
-    /* The guest's first instruction is WFI: the exit names it, and the
-     * PC is past it so a second run reaches the second WFI. */
+    /* The guest's first instruction is WFI: the exit names it, and the PC
+     * is past it, so a second run counts and comes round to it again. */
     CHECK(vcpu_run(v, &x) == 0);
     CHECK(x.kind == COSMO_VM_EXIT_WFI && x.rip == LOAD_GPA + 4);
     CHECK(vcpu_run(v, &x) == 0);
-    CHECK(x.kind == COSMO_VM_EXIT_WFI && x.rip == LOAD_GPA + 8);
+    CHECK(x.kind == COSMO_VM_EXIT_WFI && x.rip == LOAD_GPA + 4);
     /* The guest's own registers survive a round trip through EL2. */
     struct cosmo_vcpu_regs regs;
     CHECK(vcpu_get_regs(v, &regs) == 0);
-    CHECK(regs.pc == LOAD_GPA + 8);
+    CHECK(regs.pc == LOAD_GPA + 4 && regs.x[0] >= 1);
     CHECK((regs.pstate & 0xF) == 0x5);          /* still EL1h */
     drop_guest(vm, v);
     return true;

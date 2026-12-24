@@ -11,5 +11,5 @@
     .globl _start
 _start:
     mrs x5, id_aa64pfr0_el1        /* traps: SYSREG exit, destination x5 */
-    wfi
-1:  b 1b
+1:  wfi                            /* until it exits: see guest_wfi.S */
+    b 1b

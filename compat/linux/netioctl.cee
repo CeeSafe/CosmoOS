@@ -15,7 +15,7 @@
 // a local of its size in words, checked the same way, read through the header's struct.
 
 @header(
-    "kernel/cred.h", "kernel/errno.h", "kernel/net/ether.h", "kernel/net/inet.h", "kernel/netif.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/net/ether.h", "kernel/net/inet.h", "kernel/net/ip.h", "kernel/netif.h",
     "kernel/string.h", "kernel/uaccess.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
@@ -95,6 +95,8 @@ extern "C" {
     const ENOTTY: i32 = 25;
     const EOPNOTSUPP: i32 = 95;
     const EADDRNOTAVAIL: i32 = 99;
+    const EAFNOSUPPORT: i32 = 97;
+    const ENETUNREACH: i32 = 101;
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn netif_list(out: *mut netif_info, max: u32) -> u32;
@@ -105,6 +107,13 @@ extern "C" {
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
     fn netif_set_up(nif: *mut netif, up: bool);
     fn arp_flush(nif: *mut netif);
+    fn arp_set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32;
+    fn arp_lookup(nif: *netif, ip: u32, mac: *mut u8) -> bool;
+    fn arp_delete(nif: *netif, ip: u32);
+    fn netif_connected(dst: u32) -> *mut netif;
+    fn ipv4_route_add(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -> i32;
+    fn ipv4_route_del(dst: u32, mask: u32, gateway: u32, index: u32) -> i32;
+    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
 }
@@ -312,12 +321,136 @@ unsafe fn setOne(req: u32, r: borrow Ifreq, f: borrow netif_info) -> i64 {
     return rc;
 }
 
+// --- routes and neighbours (docs/compat/linux/design.md, "Interface requests") --------------------------------------
+
+const SIOCADDRT: u32 = 0x890b;
+const SIOCDELRT: u32 = 0x890c;
+const SIOCDARP: u32 = 0x8953;
+const SIOCGARP: u32 = 0x8954;
+const SIOCSARP: u32 = 0x8955;
+/// A struct rtentry of 64 bits: three addresses, flags, and the interface's name by its address. Its other fields (a
+/// metric, an MTU, a window) are taken without effect, routes here having none.
+const RTENTRY: usize = 120;
+const RT_DST: usize = 8;
+const RT_GATEWAY: usize = 24;
+const RT_GENMASK: usize = 40;
+const RT_FLAGS: usize = 56;
+const RT_DEV: usize = 88;
+const RTF_GATEWAY: u16 = 2;
+const RTF_HOST: u16 = 4;
+const RTF_REJECT: u16 = 0x200;
+/// A struct arpreq: the address, the hardware address, flags, a mask no one uses, the interface's name.
+const ARPREQ: usize = 68;
+const ARP_HA: usize = 16;
+const ARP_FLAGS: usize = 32;
+const ARP_DEV: usize = 52;
+const ATF_COM: u32 = 2;
+const ATF_PERM: u32 = 4;
+const ATF_PUBL: u32 = 8;
+const ENXIO: i32 = 6;
+
+fn le64(b: Slice<u8>, at: usize) -> u64 => le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32;
+
+/// SIOCADDRT and SIOCDELRT, PRIV_NET checked: `route add` and `route del`.
+/// Safety: thread context.
+unsafe fn routeRequest(add: bool, user: u64) -> i64 {
+    var r = [0u8; 120];
+    if (copy_from_user(borrow mut r as *mut [u8; 120] as *mut void, user, RTENTRY) != 0) {
+        return -EFAULT as i64;
+    }
+    let u = r[..];
+    let flags = le16(u, RT_FLAGS);
+    if (le16(u, RT_DST) != LX_AF_INET || (flags & RTF_REJECT) != 0) {
+        return if ((flags & RTF_REJECT) != 0) -EOPNOTSUPP as i64 else -EAFNOSUPPORT as i64;
+    }
+    var index: u32 = 0;
+    if (le64(u, RT_DEV) != 0) {
+        var name = [0u8; 16];
+        if (strncpy_from_user(borrow mut name as *mut [u8; 16] as *mut CChar, le64(u, RT_DEV), LX_IFNAMSIZ) < 0) {
+            return -EFAULT as i64;
+        }
+        var info = [0u64; 15]; // a struct netif_info
+        let fp = info[..].ptr as *mut netif_info;
+        if (!netif_info_by_name(borrow name as *[u8; 16] as *CChar, fp)) {
+            return -ENODEV as i64;
+        }
+        index = Ptr.toBorrow(fp as *netif_info).index;
+    }
+    let gateway = if ((flags & RTF_GATEWAY) != 0) le32(u, RT_GATEWAY + 4) else 0;
+    let mask = if ((flags & RTF_HOST) != 0) 0xFFFFFFFF else le32(u, RT_GENMASK + 4);
+    let dst = le32(u, RT_DST + 4);
+    if (add) {
+        if (index == 0 && gateway == 0) {
+            return -ENODEV as i64; // which link, then?
+        }
+        return ipv4_route_add(dst, mask, gateway, index, false) as i64;
+    }
+    return ipv4_route_del(dst, mask, gateway, index) as i64;
+}
+
+/// SIOCSARP, SIOCDARP and SIOCGARP: `arp -s`, `arp -d` and a look at one entry. The interface is the one named, or the
+/// one on whose link the address is.
+/// Safety: thread context.
+unsafe fn neighbourRequest(req: u32, user: u64) -> i64 {
+    var r = [0u8; 68];
+    if (copy_from_user(borrow mut r as *mut [u8; 68] as *mut void, user, ARPREQ) != 0) {
+        return -EFAULT as i64;
+    }
+    r[ARP_DEV + LX_IFNAMSIZ - 1] = 0;
+    let ip = le32(r[..], 4);
+    let flags = le32(r[..], ARP_FLAGS);
+    if (le16(r[..], 0) != LX_AF_INET) {
+        return -EAFNOSUPPORT as i64;
+    }
+    if ((flags & ATF_PUBL) != 0) {
+        return -EOPNOTSUPP as i64; // no answering for others here
+    }
+    let nif = if (r[ARP_DEV] != 0) netif_find(r[ARP_DEV..].ptr as *CChar) else netif_connected(ip);
+    if (nif.isNull()) {
+        return if (r[ARP_DEV] != 0) -ENODEV as i64 else -ENETUNREACH as i64;
+    }
+    var rc: i64 = 0;
+    var mac = [0u8; 6];
+    let known = arp_lookup(nif as *netif, ip, borrow mut mac as *mut [u8; 6] as *mut u8);
+    if (req == SIOCSARP) {
+        if (ip == 0 || le16(r[..], ARP_HA) != LX_ARPHRD_ETHER) {
+            rc = -EINVAL as i64;
+        } else {
+            mac[..].copyFrom(r[ARP_HA + 2..ARP_HA + 8]);
+            rc = arp_set(nif, ip, borrow mac as *[u8; 6] as *u8, (flags & ATF_PERM) != 0) as i64;
+        }
+    } else if (!known) {
+        rc = -ENXIO as i64;
+    } else if (req == SIOCDARP) {
+        arp_delete(nif as *netif, ip);
+    } else {
+        put16(mut r[..], ARP_HA, LX_ARPHRD_ETHER);
+        r[ARP_HA + 2..ARP_HA + 8].copyFrom(mac[..]);
+        put32(mut r[..], ARP_FLAGS, ATF_COM);
+        rc = if (copy_to_user(user, borrow r as *[u8; 68] as *void, ARPREQ) != 0) -EFAULT as i64 else 0;
+    }
+    netif_put(nif);
+    return rc;
+}
+
 /// An interface ioctl on a socket: `req`, with `arg` the caller's struct ifreq or ifconf.
 /// Safety: thread context; `arg` is the caller's user address.
 @export("lx_ioctl_net")
 unsafe fn ioctlNet(req: u32, arg: u64) -> i64 {
     if (req == LX_SIOCGIFCONF) {
         return ifconf(arg);
+    }
+    if (req == SIOCADDRT || req == SIOCDELRT || req == SIOCSARP || req == SIOCDARP) {
+        if (!cred_has(cred_current(), PRIV_NET)) {
+            return -EPERM as i64;
+        }
+        return if (req == SIOCADDRT || req == SIOCDELRT) routeRequest(
+            req == SIOCADDRT,
+            arg,
+        ) else neighbourRequest(req, arg);
+    }
+    if (req == SIOCGARP) {
+        return neighbourRequest(req, arg);
     }
     let set = req == LX_SIOCSIFFLAGS || req == LX_SIOCSIFADDR || req == LX_SIOCSIFNETMASK ||
         req == LX_SIOCSIFBRDADDR || req == LX_SIOCSIFMTU || req == LX_SIOCSIFHWADDR;

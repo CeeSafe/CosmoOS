@@ -32,6 +32,11 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxcalls || exit 1
 # The files they open in /dev and /proc (lxdev.c).
 /boot/tests/linux/lxdev || exit 1
+# A program of 40 MiB, 8 GiB of address space and 3000 descriptors (lxbig.c).
+/boot/tests/linux/lxbig || exit 1
+# Timers with a signal of their own (lxtimer.c), and watching files with inotify (lxwatch.c).
+/boot/tests/linux/lxtimer || exit 1
+/boot/tests/linux/lxwatch || exit 1
 # The musl programs, where the build had musl-gcc (both or neither): an
 # inner shell skips the section when the first is absent and fails it when
 # either program fails, the same shape rc.test uses to run this script.

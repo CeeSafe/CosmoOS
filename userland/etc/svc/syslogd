@@ -1,6 +1,7 @@
-# /dev/log into the kernel's log (shell completeness S2): what logger and
-# syslog(3) send, so dmesg and the console show it. No privileges: the
-# kernel's rate limit for an unprivileged writer applies to it.
+# The system log: what logger and syslog(3) send to /dev/log goes to
+# /var/log/messages (a megabyte, then messages.1 to messages.4) and into the
+# kernel's log, so dmesg and the console show it. No privileges: the kernel's
+# rate limit for an unprivileged writer applies to what it puts there.
 exec /sbin/syslogd
 privileges none
 restart always

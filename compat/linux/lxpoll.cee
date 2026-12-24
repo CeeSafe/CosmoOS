@@ -45,7 +45,6 @@ extern "C" {
     const LX_POLLRDNORM: u32 = 0x040;
     const LX_POLLWRNORM: u32 = 0x100;
     const LX_POLLRDHUP: u32 = 0x2000;
-    const LX_POLL_MAX: u32 = 1024;
     const LX_FD_SETSIZE: i32 = 1024;
     const COSMO_IO_READABLE: u32 = 1;
     const COSMO_IO_WRITABLE: u32 = 2;
@@ -60,6 +59,8 @@ extern "C" {
     const EINVAL: i32 = 22;
     const SIGNAL_RESTART_NOHAND: u64 = 0x4000000000000000;
     fn process_current() -> *mut process;
+    fn process_getrlimit(resource: u32, value: *mut u64) -> i32;
+    const COSMO_RLIMIT_NOFILE: u32 = 2;
     fn thread_current() -> *mut thread;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
@@ -153,7 +154,9 @@ fn withRevents(pfd: u64, revents: u32) -> u64 => (pfd & 0x0000FFFFFFFFFFFF) | ((
 ///
 /// Safety: in a process's thread; copy_from_user and copy_to_user check the user address.
 unsafe fn doPoll(ufds: u64, n: u32, timeoutNs: u64) -> i64 {
-    if (n > LX_POLL_MAX) {
+    // No more entries than the process may have files open (RLIMIT_NOFILE), as Linux: at most 65,536.
+    var most: u64 = 0;
+    if (process_getrlimit(COSMO_RLIMIT_NOFILE, borrow mut most as *mut u64) != 0 || n as u64 > most) {
         return -EINVAL as i64;
     }
     let count = n as usize;

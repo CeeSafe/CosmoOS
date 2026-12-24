@@ -96,7 +96,7 @@ extern "C" {
     const COSMO_RIGHTS_SAME: u32 = 0;
     const COSMO_SYSCALL_MASK_WORDS: usize = 8;
     const COSMO_HOST_NAME_MAX: usize = 64;
-    const HANDLE_TABLE_MAX: i32 = 1024;
+    const HANDLE_TABLE_MAX: i32 = 65536;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const HANDLE_RIGHT_DUP: u32 = 4;

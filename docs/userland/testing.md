@@ -606,6 +606,43 @@ networking with no fw_cfg address, so the kernel's DHCP client configures
   must still show i's owners on cosmofs (the file 1000:1000, the link
   1001:1001).
 
+## `make test-soak` (`tests/boot/soak_test.py`)
+
+The long run (roadmap 1.3 K3): what a system does in days, not in the
+seconds a self-test takes. The image is installed to a disk and booted
+from it, and `tests/soak/round.sh` runs there round after round for
+`SOAK_MINUTES` (72 hours by default):
+
+- files: forty of growing size written, hashed, copied, written over in
+  the middle, cut and grown again, archived; a snapshot made and deleted;
+  half removed one way and the rest another;
+- programs: a hundred short ones, a pipeline of five, a fifo, and
+  `SIGTERM` and `SIGKILL` to sleepers, one of which ignores the first;
+- packages: `demo-a` with its dependencies installed and removed;
+- the network: four downloads at a time, each hashed, while eight logins
+  over ssh come and go and are checked by the harness;
+- BusyBox's own test suite, whose failures in the first round (the cases
+  `test-busybox` excludes) are what every later one must have.
+
+A round ends quiet, and says how much memory is in use beyond the page
+cache and how many processes there are; `rounds.csv` in the work directory
+has a line for each, to look at while it runs. The run fails when a round
+finds something wrong, when the log has a panic, a lockdep report, a lockup
+or a stack nearly full, when a command takes ten minutes, or when something
+is kept: more processes than after the first round, or the least memory in
+use in the last third of the rounds more than 1 MiB above the most in the
+first third, the first three rounds left out. `make host-test` runs that
+arithmetic on made-up numbers (`tests/boot/test_soak_verdict.py`).
+
+    make SELFTEST=0 test-soak SOAK_MINUTES=60
+
+`SELFTEST=0` keeps the debug kernel, whose lockdep is on, and leaves out the
+boot's self-tests. An hour finds what a round breaks and a leak of some
+tens of pages a round; a page an hour takes the three days. It is not in
+CI, whose jobs end after hours, and QEMU without hardware acceleration
+does in a day what a machine does in one or two hours: run it with
+`QEMU_ACCEL=kvm` or `hvf` where the host has it.
+
 ## `make test-busybox` (`tests/boot/busybox_test.py`)
 
 Roadmap M3's acceptance: BusyBox ash is the shell. One boot of the image

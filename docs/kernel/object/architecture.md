@@ -178,8 +178,8 @@ that until `vfs-put-race` reproduced it (`docs/kernel-services/vfs/design.md`,
   slot contents only; object-internal state is the object's own
   concern.
 - Destruction: `handle_table_destroy` closes every slot as soon as the
-  process's last thread is gone (`process_last_thread_gone`), before the
-  zombie is reaped; the process release finds the table empty.
+  process's last thread is gone (`process_last_thread_gone`), before
+  anyone can learn that it has exited (P40); the process release finds the table empty.
 - Handle representation: `int`, 0 to 63, `-EBADF` for anything else.
 
 ## Error handling
