@@ -183,6 +183,7 @@ int dhcp_client_start(struct netif *nif) { note(8, slot_of(nif)); return 0; }
 void dhcp_client_stop(struct netif *nif) { note(9, slot_of(nif)); }
 void dhcp_client_kick(struct netif *nif) { note(10, slot_of(nif)); }
 void arp_flush(struct netif *nif) { note(11, slot_of(nif)); }
+void ipv4_routes_drop(uint32_t index, bool lease_only) { (void)index, (void)lease_only; }
 void nd_flush(struct netif *nif) { note(12, slot_of(nif)); }
 void arp_init(void) { note(13, 0); }
 void nd_init(void) { note(14, 0); }

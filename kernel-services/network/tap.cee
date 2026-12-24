@@ -178,6 +178,7 @@ extern "C" {
         mac: [u8; 6];
         complete: bool;
         ifname: [u8; 8];
+        fixed: bool;
     }
     struct chrdev_ops {
         read: extern "C" fn(*mut vnode, u64, *mut void, usize) -> i64;
@@ -453,7 +454,7 @@ const NETIF_NODEFAULT: u32 = 1 << 4;
 const NETIF_MAX: u32 = 32;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
-const IPV4_ROUTES_MAX: u32 = 33;
+const IPV4_ROUTES_MAX: u32 = 65;
 const IPV4_RTF_GATEWAY: u32 = 2;
 const ARP_TABLE_SIZE: u32 = 64;
 const NAT_PF_MAX: u32 = 16;

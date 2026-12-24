@@ -48,7 +48,7 @@ extern "C" {
     @cvalue("VM_PROT_EXEC")
     const PROT_EXEC: u32 = 4;
     @cvalue("HANDLE_TABLE_MAX")
-    const OPEN_MAX: u32 = 1024;
+    const OPEN_MAX: u32 = 65536;
     @cvalue("COSMO_NGROUPS_MAX")
     const GROUPS_MAX: u32 = 16;
     const KERNEL_LINUX_RELEASE: *CChar;

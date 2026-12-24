@@ -169,6 +169,21 @@ static struct netif *ref(struct netif *nif)
 
 struct netif *netif_loopback(void) { return ref(&g_nifs[LO]); }
 
+struct netif *netif_find_index(uint32_t index)
+{
+    for (unsigned i = 0; i < NIFS; i++)
+        if (g_nifs[i].index == index)
+            return ref(&g_nifs[i]);
+    return NULL;
+}
+
+void netif_set_ipv4(struct netif *nif, uint32_t addr, uint32_t mask, uint32_t gateway)
+{
+    nif->ip4.addr = addr;
+    nif->ip4.mask = mask;
+    nif->ip4.gateway = gateway;
+}
+
 struct netif *netif_default_ipv4(void)
 {
     struct netif *nif = &g_nifs[ETH0];
@@ -263,9 +278,12 @@ int ether_output(struct netif *nif, struct mbuf *m, const uint8_t *dst, uint16_t
     return g_tx_rc;
 }
 
+static uint32_t g_asked;   /* the last address ARP was asked for */
+
 int arp_resolve(struct netif *nif, uint32_t ip, uint8_t *mac, struct mbuf *m)
 {
     note(5, ((uint64_t)nif_index(nif) << 32) | ip);
+    g_asked = ip;
     if (g_arp_answer == 0) {
         memset(mac, 0x24, ETH_ALEN);
         return 0;
@@ -701,7 +719,7 @@ static void op_routes(void)
 {
     struct ipv4_route_info out[IPV4_ROUTES_MAX];
     memset(out, 0x55, sizeof(out));
-    unsigned max = (unsigned)(next() % (IPV4_ROUTES_MAX + 1));
+    unsigned max = (unsigned)(next() % (NETIF_MAX + 2));   /* as the digest was recorded */
     g_kmalloc_fails = next() % 16 == 0;
     g_has_default = next() % 4 != 0;
     g_list_overflows = next() % 8 == 0;
@@ -912,8 +930,101 @@ static void ipv4_bench(void)
     printf("  bench ipv4_input (an echo answered) %.1f ns, ipv4_output (512 bytes, resolved) %.1f ns\n", in[4], out[4]);
 }
 
+/* ipv4.cee's, which only CeeSafe files call. */
+int ipv4_route_add(uint32_t dst, uint32_t mask, uint32_t gateway, uint32_t index, bool lease);
+int ipv4_route_del(uint32_t dst, uint32_t mask, uint32_t gateway, uint32_t index);
+void ipv4_routes_drop(uint32_t index, bool lease_only);   /* an interface's added routes */
+
+/* The interface a datagram to `dst` takes; g_asked is then its next hop. */
+static int through(uint32_t dst)
+{
+    struct netif *nif = ipv4_route(dst);
+    if (nif == NULL)
+        return -1;
+    int i = (int)nif_index(nif);
+    netif_put(nif);
+    struct mbuf *m = m_getcl();
+    uint8_t b[8] = { 0 };
+    m_append(m, b, sizeof(b));
+    g_asked = 0;
+    (void)ipv4_output(m, 0, dst, IPPROTO_UDP, 64);
+    return i;
+}
+
+/* Added routes: the longest prefix wins, wherever it comes from; what a gateway must be; the default; the lists. */
+static void test_routes(void)
+{
+    g_rng = SEED;
+    setup();
+    g_benching = true;   /* the digest is not this test's */
+    g_policy = 0;
+    g_arp_answer = 0;
+    g_has_default = true;
+    struct netif *eth = &g_nifs[ETH0];
+    unsigned other = ETH0 + 1;
+    while (g_nifs[other].ip4.mask == 0)
+        other++;
+    struct netif *link = &g_nifs[other];
+    const uint32_t gw = eth->ip4.gateway, near = (eth->ip4.addr & eth->ip4.mask) | htonl(77), net24 = htonl(0xffffff00u);
+    const uint32_t beyond = (link->ip4.addr & link->ip4.mask) | htonl(9);
+    eth->flags |= NETIF_UP;
+    link->flags |= NETIF_UP;
+    EXPECT(gw != 0 && through(A(192, 168, 7, 7)) == ETH0 && g_asked == gw);
+    /* A net and a host in it, by two gateways on two links. */
+    EXPECT(ipv4_route_add(A(192, 168, 7, 0), net24, beyond, 0, false) == 0);
+    EXPECT(through(A(192, 168, 7, 7)) == (int)other && g_asked == beyond);
+    EXPECT(ipv4_route_add(A(192, 168, 7, 7), 0xffffffffu, near, eth->index, false) == 0);
+    EXPECT(through(A(192, 168, 7, 7)) == ETH0 && g_asked == near);
+    EXPECT(through(A(192, 168, 7, 8)) == (int)other && through(A(192, 168, 8, 8)) == ETH0 && g_asked == gw);
+    /* A host on another interface's own subnet; and a shorter route than that subnet, which stands. */
+    const uint32_t host = (link->ip4.addr & link->ip4.mask) | htonl(5);
+    EXPECT(through(host) == (int)other && g_asked == host);
+    EXPECT(ipv4_route_add(host, 0xffffffffu, 0, eth->index, false) == 0 && through(host) == ETH0 && g_asked == host);
+    /* An interface that is down leaves its routes unused. */
+    link->flags &= ~NETIF_UP;
+    EXPECT(through(A(192, 168, 7, 8)) == ETH0 && g_asked == gw);
+    link->flags |= NETIF_UP;
+    /* What is refused. */
+    EXPECT(ipv4_route_add(A(192, 168, 7, 0), net24, near, 0, false) == -EEXIST);
+    EXPECT(ipv4_route_add(A(192, 168, 7, 1), net24, near, 0, false) == -EINVAL);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), htonl(0xff00ff00u), near, 0, false) == -EINVAL);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), net24, A(172, 31, 9, 9), 0, false) == -ENETUNREACH);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), net24, eth->ip4.addr, eth->index, false) == -ENETUNREACH);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), net24, near, 999, false) == -ENETUNREACH);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), net24, 0, 0, false) == -EINVAL);
+    /* The default is the interface's gateway. */
+    EXPECT(ipv4_route_add(0, 0, near, eth->index, false) == -EEXIST);
+    EXPECT(ipv4_route_del(0, 0, near, 0) == -ESRCH && ipv4_route_del(0, 0, 0, 0) == 0 && eth->ip4.gateway == 0);
+    EXPECT(ipv4_route_add(0, 0, near, 0, false) == 0 && eth->ip4.gateway == near);
+    EXPECT(through(A(8, 8, 8, 8)) == ETH0 && g_asked == near);
+    /* Listed after the subnets, with their flags. */
+    struct ipv4_route_info r[IPV4_ROUTES_MAX];
+    unsigned n = ipv4_route_list(r, IPV4_ROUTES_MAX), hosts = 0, nets = 0;
+    for (unsigned i = 0; i < n; i++) {
+        hosts += r[i].mask == 0xffffffffu && (r[i].flags & IPV4_RTF_HOST) != 0;
+        nets += r[i].dst == A(192, 168, 7, 0) && r[i].gateway == beyond && r[i].flags == (IPV4_RTF_UP | IPV4_RTF_GATEWAY);
+    }
+    EXPECT(hosts == 2 && nets == 1);
+    /* Taken away one by one, by the lease, or with the interface. */
+    EXPECT(ipv4_route_del(A(192, 168, 7, 7), 0xffffffffu, beyond, 0) == -ESRCH);
+    EXPECT(ipv4_route_del(A(192, 168, 7, 7), 0xffffffffu, 0, 0) == 0 && through(A(192, 168, 7, 7)) == (int)other);
+    EXPECT(ipv4_route_add(A(10, 9, 0, 0), net24, near, 0, true) == 0);
+    ipv4_routes_drop(eth->index, true);
+    EXPECT(through(host) == ETH0 && ipv4_route_del(A(10, 9, 0, 0), net24, 0, 0) == -ESRCH);
+    ipv4_routes_drop(eth->index, false);
+    ipv4_routes_drop(link->index, false);
+    EXPECT(through(host) == (int)other && ipv4_route_del(A(192, 168, 7, 0), net24, 0, 0) == -ESRCH);
+    /* 32 at most. */
+    for (unsigned i = 0; i < 32; i++)
+        EXPECT(ipv4_route_add(htonl(0xac100000u + (i << 8)), net24, near, 0, false) == 0);
+    EXPECT(ipv4_route_add(A(172, 17, 0, 0), net24, near, 0, false) == -ENOSPC);
+    ipv4_routes_drop(eth->index, false);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "ipv4 digest", test_digest },
+    { "added routes", test_routes },
 };
 
 int main(void)

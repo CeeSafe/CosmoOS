@@ -91,6 +91,8 @@ extern "C" {
     const SIGSRC_FAULT: u32 = 2;
     @cvalue("SIGSRC_CHILD")
     const SIGSRC_CHILD: u32 = 4;
+    @cvalue("SIGSRC_TIMER")
+    const SIGSRC_TIMER: u32 = 5;
     @cvalue("LX_SI_USER")
     const LX_SI_USER: i32 = 0;
     @cvalue("LX_SI_TKILL")
@@ -110,6 +112,9 @@ extern "C" {
     @cvalue("sizeof(struct lx_signalfd_siginfo)")
     const SSI_SIZE: usize = 128;
 }
+
+/// Linux's SI_TIMER: the signal is a timer_create timer's.
+const SI_TIMER: i32 = -2;
 
 /// A struct signal_info (SIGNAL_INFO_LAYOUT).
 struct Info {
@@ -177,7 +182,9 @@ unsafe fn queue() -> *mut waitqueue => borrow mut Ptr.toBorrowMut(process_curren
 /// One signalfd_siginfo record from a consumed signal, mirroring the lx_siginfo mapping in compat/linux/sigcalls.cee.
 fn record(info: borrow Info) -> Ssi {
     var r = Ssi {
-        signo: truncate<u32>(info.sig), errno_: 0, code: LX_SI_KERNEL, pid: 0, uid: 0, fd: 0, tid: 0, band: 0, overrun: 0,
+        signo: truncate<u32>(
+            info.sig,
+        ), errno_: 0, code: LX_SI_KERNEL, pid: 0, uid: 0, fd: 0, tid: 0, band: 0, overrun: 0,
         trapno: 0, status: 0, int_: 0, ptr: 0, utime: 0, stime: 0, addr: 0, addrLsb: 0, pad: [0; 46],
     };
     if (info.source == SIGSRC_USER || info.source == SIGSRC_TKILL) {
@@ -194,6 +201,12 @@ fn record(info: borrow Info) -> Ssi {
         r.pid = info.senderPid;
         r.uid = info.senderUid;
         r.status = info.status;
+    } else if (info.source == SIGSRC_TIMER) {
+        r.code = SI_TIMER;
+        r.tid = info.senderPid;
+        r.overrun = truncate<u32>(info.status);
+        r.int_ = truncate<i32>(info.faultAddr);
+        r.ptr = info.faultAddr;
     }
     return r;
 }
@@ -240,8 +253,11 @@ unsafe fn read(obj: *mut kobject, buf: *mut void, len: usize) -> i64 {
         var fromShared = false;
         var n: usize = 0;
         while (n < recs.length &&
-            signal_consume_mask(mask, borrow mut info as *mut Info as *mut signal_info, borrow mut fromShared as *mut bool))
-        {
+            signal_consume_mask(
+                mask,
+                borrow mut info as *mut Info as *mut signal_info,
+                borrow mut fromShared as *mut bool,
+            )) {
             let bit = (1 as u64) << truncate<u32>(info.sig - 1);
             if (fromShared) {
                 th.sigfd_undo_shared |= bit;

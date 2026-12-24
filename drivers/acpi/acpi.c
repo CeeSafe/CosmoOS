@@ -10,6 +10,7 @@
  */
 
 #include <kernel/acpi.h>
+#include <kernel/acpi_sleep_types.h>
 #include <kernel/bootinfo.h>
 #include <kernel/log.h>
 #include <kernel/page.h>
@@ -113,12 +114,6 @@ bool acpi_rsdp_oem(char out[7])
     return true;
 }
 
-bool acpi_platform_is_qemu(void)
-{
-    char oem[7];
-    return acpi_rsdp_oem(oem) && memcmp(oem, "BOCHS ", 6) == 0;
-}
-
 void acpi_init(void)
 {
     const struct cosmoboot_info *info = bootinfo_get();
@@ -158,6 +153,7 @@ void acpi_init(void)
     if (madt == NULL)
         panic("acpi: no MADT; this kernel requires an interrupt-controller description");
     parse_madt(madt);
+    acpi_sleep_init(g_tables, g_table_count);
     g_available = true;
 
     if (g_madt.gic_present) {

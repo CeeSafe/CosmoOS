@@ -289,8 +289,9 @@ vnode for resolution).
 **P28. `spawn` executes only a regular file with an execute bit, reads
 it through the VFS, and copies every argument before touching it.**
 `process_spawn` checks `COSMO_DT_REG` and `mode & 0111` (`-EACCES`),
-bounds the image at 16 MiB (`-ENOEXEC`), reads it into a kernel-arena
-buffer and runs the Phase 4 validator on that copy; `sys_spawn` copies
+reads the ELF header, the program headers, the interpreter's path and the
+notes into the kernel (`exec_image_read`: a program of any size, whose other
+bytes are never copied there) and runs the Phase 4 validator on that copy; `sys_spawn` copies
 the request, path, argv, envp (`COSMO_ARG_MAX`, `COSMO_ARG_ENTRIES`,
 `-E2BIG`) and the handle map into kernel memory first. Check: `init
 --selftest` (`/etc/rc` and `/bin` are `-EACCES`, a missing file

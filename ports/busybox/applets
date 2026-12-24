@@ -151,3 +151,15 @@ renice
 # The console's login (docs/userland/design.md, "The console's session"):
 # /sbin/cosmo-console runs login, and passwd for root's first password.
 login passwd
+
+# The clock kept in step: ntpd's daemon steers it with adjtimex(2), and
+# adjtimex shows and sets what it steers by.
+adjtimex
+
+# Scheduled jobs: crond, /usr/share/svc/crond its service, and the tables it
+# reads, which crontab edits.
+crond crontab
+
+# Accounts: /etc/passwd, /etc/shadow and /etc/group edited under BusyBox's
+# lock. Each needs root.
+adduser addgroup deluser delgroup

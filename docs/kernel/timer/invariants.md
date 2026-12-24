@@ -96,6 +96,12 @@ frame the moment the owner resumed elsewhere (found in review of the
 percpu-migration unit). Check: review; `make test-chaos` on both
 architectures, where every sleeper's wake can be followed by a move.
 
+**T15. Steering never moves the wall clock backward.** Every write but a
+set or a step starts the new line at the old one's value for the same
+monotonic reading, and the rate is above zero. Check:
+`tests/host/test_wallclock.c`, which reads the clock on both sides of every
+timer call and compares.
+
 ## Gaps
 
 - No cross-CPU TSC synchronisation check (SMP PR, or a switch to the

@@ -161,13 +161,13 @@ refused with `-EAGAIN` when its real uid already has
   both resolved relative to the caller's cwd.
 - Outputs: 0 and the child's pid; `-EINVAL`, `-EBADF` (map), `-ENOENT`
   and the other path errors, `-ENOTDIR` (cwd), `-EACCES` (not a regular
-  file or no execute bit), `-ENOEXEC` (empty, over 16 MiB, or rejected
+  file or no execute bit), `-ENOEXEC` (empty, over 4 GiB, or rejected
   by `elf_validate`), `-ENOMEM`, `-EIO`.
 - Ownership: the child is linked under the caller (`children`) and holds
   a reference on it; the creator's reference is dropped before return.
 - Concurrency: may block (VFS reads, allocations). Asserts a current
-  process. The image is read into a populated kernel-arena buffer and
-  freed after loading.
+  process. The headers are read into a kernel buffer that is freed after
+  loading (design.md, "Reading a program").
 
 ### `int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out, struct cputime_pair *usage)`
 - Purpose: collect an exited child. `pid > 0` names one child, `-1` any;

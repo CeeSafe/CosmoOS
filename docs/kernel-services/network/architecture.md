@@ -85,8 +85,10 @@ through handles.
   SYN cache with SYN cookies behind the listen backlog, RFC 5961
   challenge ACKs, keepalive and an orphaned-FIN_WAIT_2 timeout, bounded
   out-of-order reassembly, path MTU notifications, one lock per
-  connection and a hashed pcb table. No SACK, window scaling,
-  timestamps, or urgent data.
+  connection and a hashed pcb table; since 2026-12-23 window scaling,
+  buffers that grow (`tcp_ring.cee`), selective acknowledgement and the
+  recovery it allows (`tcp_ranges.cee`). No timestamps, ECN or urgent
+  data.
 - **Sockets** (`kernel/socket.h`): `struct socket` as a kobject with the
   io type (read/write on connected sockets, readiness, non-blocking
   mode), the kernel API `ksock_*` used by both the system calls and the

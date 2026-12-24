@@ -65,6 +65,7 @@ _start:
     mov  x0, #1
     hvc  #0                        /* ready */
 2:  wfi
+    cbz  x22, 2b                   /* nothing was typed: the WFI did not wait */
     mov  x1, x22
     mov  x0, #2
     hvc  #0

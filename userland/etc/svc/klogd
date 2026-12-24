@@ -1,0 +1,7 @@
+# The kernel's own messages into the system log. A process of its own, since
+# reading them takes a privilege that syslogd, which reads what any program
+# sends, must not have.
+exec /sbin/syslogd -k
+after syslogd
+privileges sys_admin
+restart always

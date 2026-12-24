@@ -1,0 +1,606 @@
+// syslogd.cee - The system log: /dev/log and the kernel's messages into a file that outlives the boot
+// (docs/userland/design.md, "syslogd"). A whole user program in CeeSafe (docs/build/ceesafe.md, "User programs").
+//
+//   syslogd [-O FILE] [PATH]   bind PATH (/dev/log); every message goes to FILE (/var/log/messages) and, as before
+//                              there was a file, into the kernel's log, which dmesg and the console show
+//   syslogd -k [PATH]          send the kernel's own messages to PATH, for the first form to keep
+//
+// musl's syslog(3) -- BusyBox's logger, and any program that logs -- sends each message as one datagram to the unix
+// socket /dev/log, formatted "<PRI>Mmm dd hh:mm:ss TAG: TEXT". The first form runs with no privileges, so the kernel's
+// rate limit for an unprivileged writer applies to what it puts in the kernel's log: a burst past it is dropped there,
+// and the next line that gets through says how many were. The file has them all.
+//
+// The second form is a process of its own because reading the kernel's log takes a privilege (PRIV_SYS_ADMIN) that a
+// program reading what anyone sends must not have. It looks at the ring every two seconds, finds where it had read to
+// and sends what follows, marked kern. The first form writes a kern message to the file alone: back into the ring it
+// would come round again.
+
+@header("cosmo/syscall.h")
+extern "C" {
+    struct cosmo_stat {
+        ino: u64;
+        @cname("type") kind: u32;
+        size: u64;
+    }
+    // Its layout is the kernel's: made here as words, and read through a pointer.
+    @cvalue("sizeof(struct cosmo_stat) == 56")
+    const STAT_FITS: bool = true;
+    @cvalue("COSMO_AF_UNIX")
+    const AF_UNIX: i32 = 1;
+    @cvalue("COSMO_SOCK_DGRAM")
+    const SOCK_DGRAM: i32 = 2;
+    @cvalue("COSMO_DT_SOCK")
+    const DT_SOCK: u32 = 5;
+    @cvalue("COSMO_UNIX_PATH_MAX")
+    const PATH_ROOM: usize = 108;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_APPEND")
+    const O_KEEP: i32 = 0x441;
+    const COSMO_EAGAIN: i32 = 11;
+    const COSMO_ENOENT: i32 = 2;
+    const COSMO_EINTR: i32 = 4;
+    const COSMO_EADDRINUSE: i32 = 98;
+    const COSMO_ECONNREFUSED: i32 = 111;
+    fn cosmo_socket(family: i32, kind: i32, proto: i32) -> isize;
+    fn cosmo_bind_len(h: i32, sa: *void, len: usize) -> isize;
+    fn cosmo_connect_len(h: i32, sa: *void, len: usize) -> isize;
+    fn cosmo_sendto_len(h: i32, buf: *void, len: usize, to: *void, tolen: usize) -> isize;
+    fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
+    fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
+    fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
+    fn cosmo_close(h: i32) -> isize;
+    @cname("cosmo_stat")
+    fn cosmo_stat_path(path: *CChar, st: *mut cosmo_stat) -> isize;
+    fn cosmo_lstat(path: *CChar, st: *mut cosmo_stat) -> isize;
+    fn cosmo_unlink(path: *CChar) -> isize;
+    fn cosmo_rename(from: *CChar, to: *CChar) -> isize;
+    fn cosmo_chmod(path: *CChar, mode: u32) -> isize;
+    fn cosmo_mkdir(path: *CChar, mode: u32) -> isize;
+    fn cosmo_log(s: *CChar, len: usize) -> isize;
+    fn cosmo_klog(buf: *mut CChar, len: usize) -> isize;
+    fn cosmo_sleep_ns(ns: u64) -> isize;
+    fn cosmo_clock_realtime_ns() -> u64;
+}
+
+@header("string.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn strerror(err: i32) -> *mut CChar;
+}
+
+const LOG_LINE: usize = 199;        // one line of the kernel's log
+const MESSAGE: usize = 1024;        // one datagram
+const FILE_MOST: u64 = 1024 * 1024; // the file is set aside at this size,
+const FILES_KEPT: u8 = 4;           // and this many of those are kept: FILE.1, the newest, to FILE.4
+const RING: usize = 32768;          // the kernel's log, whole
+const TAIL: usize = 2048;           // how much of what was read finds the place again
+const KERN: u32 = 0;                // the facility
+const KLOG_EVERY: u64 = 2_000_000_000;
+
+const LEVELS: [StringView; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
+const FACILITIES: [StringView; 24] = [
+    "kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "12", "13",
+    "14", "15", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7",
+];
+
+// --- messages ---
+
+/// A datagram taken apart: its priority, and where its text begins and ends.
+struct Message {
+    priority: u32;
+    from: usize;
+    to: usize;
+}
+
+fn letter(c: u8) -> bool => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+
+/// "Mmm dd hh:mm:ss " at the start of `s`: syslog(3)'s timestamp.
+fn stamped(s: Slice<u8>) -> bool =>
+    s.length >= 16 && letter(s[0]) && letter(s[1]) && letter(s[2]) && s[3] == 0x20 && s[6] == 0x20 && s[9] == 0x3a &&
+        s[12] == 0x3a && s[15] == 0x20;
+
+/// "<PRI>", the timestamp and the line's end taken off. Without a priority it is user.notice, syslog(3)'s default.
+fn takeApart(s: Slice<u8>) -> Message {
+    var m = Message { priority: 13, from: 0, to: s.length };
+    while (m.to > 0 && (s[m.to - 1] == 0x0a || s[m.to - 1] == 0)) {
+        m.to -= 1;
+    }
+    if (m.to > 0 && s[0] == 0x3c) {
+        var v: u32 = 0;
+        var j: usize = 1;
+        while (j < m.to && j < 5 && s[j] >= 0x30 && s[j] <= 0x39) {
+            v = v * 10 + (s[j] - 0x30) as u32;
+            j += 1;
+        }
+        if (j > 1 && j < m.to && s[j] == 0x3e && v < 192) {
+            m.priority = v;
+            m.from = j + 1;
+        }
+    }
+    if (stamped(s[m.from..m.to])) {
+        m.from += 16;
+    }
+    return m;
+}
+
+/// A line of `w`'s with its control characters blanked: one would split or garble it.
+fn blank(line: SliceMut<u8>) {
+    for (i in 0..line.length) {
+        if (line[i] < 0x20 || line[i] == 0x7f) {
+            line[i] = 0x20;
+        }
+    }
+}
+
+/// `n` in `digits` digits, zeros before it.
+fn padded(w: borrow mut TextWriter, n: u64, digits: u32) {
+    var most: u64 = 1;
+    for (i in 1..digits) {
+        most *= 10;
+    }
+    while (most > n && most > 1) {
+        w.text("0");
+        most /= 10;
+    }
+    w.decimal(n);
+}
+
+/// "2026-12-23T14:05:09Z ": a time since 1970, in UTC. The calendar is Howard Hinnant's civil_from_days.
+fn stamp(w: borrow mut TextWriter, seconds: u64) {
+    let z = seconds / 86400 + 719468;
+    let era = z / 146097;
+    let day = z - era * 146097;
+    let y = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let ofYear = day - (365 * y + y / 4 - y / 100);
+    let shifted = (5 * ofYear + 2) / 153;
+    let month = if (shifted < 10) shifted + 3 else shifted - 9;
+    padded(w, y + era * 400 + (if (month <= 2) 1 else 0), 4);
+    w.text("-");
+    padded(w, month, 2);
+    w.text("-");
+    padded(w, ofYear - (153 * shifted + 2) / 5 + 1, 2);
+    w.text("T");
+    padded(w, seconds % 86400 / 3600, 2);
+    w.text(":");
+    padded(w, seconds % 3600 / 60, 2);
+    w.text(":");
+    padded(w, seconds % 60, 2);
+    w.text("Z ");
+}
+
+fn name(w: borrow mut TextWriter, priority: u32) {
+    w.text(FACILITIES[(priority >> 3) as usize]);
+    w.text(".");
+    w.text(LEVELS[(priority & 7) as usize]);
+}
+
+// --- saying what is wrong ---
+
+/// Safety: `s` is a string.
+unsafe fn string(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+/// "syslogd: SUBJECT WORDS" on stderr, and errno's words for `rc` after them where it is one.
+/// Safety: any.
+unsafe fn complain(subject: Slice<u8>, words: StringView, rc: isize) {
+    var out: [u8; 256] = [0; 256];
+    var w = TextWriter.create(mut out[..255]);
+    w.text("syslogd: ");
+    w.bytes(subject);
+    w.text(words);
+    if (rc < 0) {
+        w.text(": ");
+        w.bytes(string(strerror(truncate<i32>(0 - rc)) as *CChar));
+    }
+    let n = w.length();
+    out[n] = 0x0a;
+    let _ = cosmo_write(2, borrow out[0] as *u8 as *void, n + 1);
+}
+
+// --- the socket ---
+
+const ADDRESS: usize = 2 + PATH_ROOM; // a struct cosmo_sockaddr_un: the family, the path
+
+/// The address of `path`: its length, 0 when the path does not fit.
+fn address(path: Slice<u8>, a: borrow mut [u8; ADDRESS]) -> usize {
+    if (path.length == 0 || path.length >= PATH_ROOM) {
+        return 0;
+    }
+    a[0] = truncate<u8>(AF_UNIX);
+    for (i in 0..path.length) {
+        a[2 + i] = path[i];
+    }
+    return ADDRESS;
+}
+
+/// The inode at `path` and what it is, or -errno.
+/// Safety: `path` is a string.
+unsafe fn look(path: *CChar, follow: bool, ino: borrow mut u64, kind: borrow mut u32) -> isize {
+    var words: [u64; 7] = [0; 7];
+    let st = borrow mut words[0] as *mut u64 as *mut cosmo_stat;
+    let rc = if (follow) cosmo_stat_path(path, st) else cosmo_lstat(path, st);
+    if (rc >= 0) {
+        ino = Ptr.toBorrow(st as *cosmo_stat).ino;
+        kind = Ptr.toBorrow(st as *cosmo_stat).kind;
+    }
+    return rc;
+}
+
+/// One syslogd per endpoint, for as long as it runs: an abstract unix name bound to a socket held open for the
+/// process's life. Binding a taken abstract name fails with EADDRINUSE, atomically, and the kernel lets the name go
+/// with the socket when the process ends, however it ends -- so no lock outlives its holder. Taken before the
+/// stale-node check, it keeps two starts from both judging one node stale and the second unlinking the node the first
+/// has just bound.
+///
+/// The name is the endpoint's identity, not its spelling: the inode of the directory that holds it and its last
+/// component, so /tmp/log, /tmp/../tmp/log and a path through a symbolic link are one lock. (Two directories on
+/// different filesystems with one inode number share a lock: a start is refused that need not be, never the reverse.)
+/// Safety: `path` is a string.
+unsafe fn holdInstance(path: *CChar) -> bool {
+    let p = string(path);
+    var cut: usize = p.length;
+    while (cut > 0 && p[cut - 1] != 0x2f) {
+        cut -= 1;
+    }
+    let base = p[cut..];
+    if (base.length == 0) {
+        complain(p, " names no socket", 0);
+        return false;
+    }
+    var dir: [u8; 256] = [0; 256];
+    var d = TextWriter.create(mut dir[..]);
+    d.bytes(if (cut == 0) ".".bytes() else if (cut == 1) "/".bytes() else p[..cut - 1]);
+    var ino: u64 = 0;
+    var kind: u32 = 0;
+    let rc = if (d.truncated()) -(COSMO_ENOENT as isize) else look(d.cText(), true, mut ino, mut kind);
+    if (rc < 0) {
+        complain(p, "", rc);
+        return false;
+    }
+    let fd = cosmo_socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        complain("socket".bytes(), "", fd);
+        return false;
+    }
+    // A NUL first: the abstract namespace, its length the name's bytes.
+    var a: [u8; ADDRESS] = [0; ADDRESS];
+    a[0] = truncate<u8>(AF_UNIX);
+    var w = TextWriter.create(mut a[3..]);
+    w.text("syslogd:");
+    w.decimal(ino);
+    w.text(":");
+    w.bytes(base);
+    if (w.truncated()) {
+        complain(p, ": the path is too long", 0);
+        return false;
+    }
+    let n = w.length();
+    let bound = cosmo_bind_len(truncate<i32>(fd), borrow a[0] as *u8 as *void, 3 + n);
+    if (bound == -(COSMO_EADDRINUSE as isize)) {
+        complain(p, " is already served (another syslogd holds it)", 0);
+        return false;
+    }
+    if (bound < 0) {
+        complain("bind the instance name".bytes(), "", bound);
+        return false;
+    }
+    return true; // fd stays open, and the name held, until exit
+}
+
+/// The way cleared for the bind: nothing at `path`, or a socket node no one is bound to (an earlier run's; a probe's
+/// ECONNREFUSED says so). Anything else is refused and left alone: a file is not ours to delete, and a socket someone is
+/// bound to is a running syslogd, which unlinking would cut off from its senders (a unix socket is found by its node).
+/// Safety: `path` is a string and `a` its address.
+unsafe fn clearStale(path: *CChar, a: borrow [u8; ADDRESS]) -> bool {
+    let p = string(path);
+    var ino: u64 = 0;
+    var kind: u32 = 0;
+    let there = look(path, false, mut ino, mut kind);
+    if (there == -(COSMO_ENOENT as isize)) {
+        return true;
+    }
+    if (there < 0) {
+        complain(p, "", there);
+        return false;
+    }
+    if (kind != DT_SOCK) {
+        complain(p, " exists and is not a socket; left as it is", 0);
+        return false;
+    }
+    let probe = cosmo_socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (probe < 0) {
+        complain("socket".bytes(), "", probe);
+        return false;
+    }
+    // Only ECONNREFUSED says no socket is bound to the node: a live one can refuse the probe for other reasons
+    // (EACCES, a node it may not write; EPROTOTYPE, a stream socket), and those are not ours to unlink either.
+    let rc = cosmo_connect_len(truncate<i32>(probe), borrow a[0] as *u8 as *void, ADDRESS);
+    let _ = cosmo_close(truncate<i32>(probe));
+    if (rc == 0) {
+        complain(p, " is already served (another syslogd is running)", 0);
+        return false;
+    }
+    if (rc != -(COSMO_ECONNREFUSED as isize)) {
+        complain(p, ": a socket that may be in use, left as it is", rc);
+        return false;
+    }
+    let gone = cosmo_unlink(path);
+    if (gone < 0) {
+        complain(p, ": unlink", gone);
+        return false;
+    }
+    return true;
+}
+
+// --- the file ---
+
+/// The kept log: open while it can be written, tried again at each message while it cannot (a full disk, no /var).
+struct Kept {
+    path: *CChar;
+    fd: i32;
+    size: u64;
+}
+
+static mut KEPT: Kept = Kept { path: 0 as *CChar, fd: -1, size: 0 };
+
+/// FILE.n into `out`: false when it does not fit.
+/// Safety: one thread.
+unsafe fn older(n: u8, out: SliceMut<u8>) -> bool {
+    var w = TextWriter.create(out);
+    w.bytes(string(KEPT.path));
+    w.text(".");
+    w.decimal(n as u64);
+    let _ = w.cText();
+    return !w.truncated();
+}
+
+/// Safety: one thread.
+unsafe fn openKept() {
+    let fd = cosmo_open(KEPT.path, O_KEEP, 416); // 0640
+    if (fd < 0) {
+        return;
+    }
+    KEPT.fd = truncate<i32>(fd);
+    var words: [u64; 7] = [0; 7];
+    let st = borrow mut words[0] as *mut u64 as *mut cosmo_stat;
+    KEPT.size = if (cosmo_stat_path(KEPT.path, st) < 0) 0 else Ptr.toBorrow(st as *cosmo_stat).size;
+}
+
+/// The full file set aside: FILE.3 to FILE.4 and so on, FILE to FILE.1. The oldest is written over.
+/// Safety: one thread.
+unsafe fn turnOver() {
+    let _ = cosmo_close(KEPT.fd);
+    KEPT.fd = -1;
+    var from: [u8; 256] = [0; 256];
+    var to: [u8; 256] = [0; 256];
+    var n = FILES_KEPT;
+    while (n > 0) {
+        if (!older(n, mut to[..]) || (n > 1 && !older(n - 1, mut from[..]))) {
+            return;
+        }
+        let _ = cosmo_rename(if (n > 1) borrow from[0] as *u8 as *CChar else KEPT.path, borrow to[0] as *u8 as *CChar);
+        n -= 1;
+    }
+    openKept();
+}
+
+/// One line, its end included, into the file.
+/// Safety: one thread.
+unsafe fn keep(line: Slice<u8>) {
+    if (KEPT.path.isNull()) {
+        return;
+    }
+    if (KEPT.fd < 0) {
+        openKept();
+    } else if (KEPT.size + line.length as u64 > FILE_MOST) {
+        turnOver();
+    }
+    if (KEPT.fd < 0) {
+        return;
+    }
+    let n = cosmo_write(KEPT.fd, line.ptr as *void, line.length);
+    if (n < 0) {
+        let _ = cosmo_close(KEPT.fd);
+        KEPT.fd = -1;
+        return;
+    }
+    KEPT.size += truncate<u64>(n);
+}
+
+// --- syslogd ---
+
+/// One datagram into the file, and into the kernel's log unless it came from there. False when the kernel's rate limit
+/// dropped it.
+/// Safety: one thread.
+unsafe fn relay(datagram: Slice<u8>, dropped: u64) -> bool {
+    let m = takeApart(datagram);
+    let text = datagram[m.from..m.to];
+
+    var kept: [u8; MESSAGE + 64] = [0; MESSAGE + 64];
+    var k = TextWriter.create(mut kept[..MESSAGE + 63]);
+    stamp(mut k, cosmo_clock_realtime_ns() / 1_000_000_000);
+    name(mut k, m.priority);
+    k.text(" ");
+    k.bytes(text);
+    let n = k.length();
+    blank(mut kept[..n]);
+    kept[n] = 0x0a;
+    keep(kept[..n + 1]);
+
+    if ((m.priority >> 3) == KERN) {
+        return true;
+    }
+    var line: [u8; LOG_LINE + 1] = [0; LOG_LINE + 1];
+    var w = TextWriter.create(mut line[..]); // which keeps the last byte for a zero
+    w.text("syslog: [");
+    name(mut w, m.priority);
+    w.text("] ");
+    if (dropped != 0) {
+        w.text("(");
+        w.decimal(dropped);
+        w.text(" dropped before) ");
+    }
+    w.bytes(text);
+    let length = w.length();
+    blank(mut line[..length]);
+    return cosmo_log(borrow line[0] as *u8 as *CChar, length) != -(COSMO_EAGAIN as isize);
+}
+
+/// Safety: `path` and `file` are strings, `file` maybe null.
+unsafe fn serve(path: *CChar, file: *CChar) -> i32 {
+    let p = string(path);
+    var a: [u8; ADDRESS] = [0; ADDRESS];
+    if (address(p, mut a) == 0) {
+        complain(p, ": the path is too long", 0);
+        return 1;
+    }
+    if (!holdInstance(path) || !clearStale(path, a)) {
+        return 1;
+    }
+    let fd = cosmo_socket(AF_UNIX, SOCK_DGRAM, 0);
+    let bound = if (fd < 0) fd else cosmo_bind_len(truncate<i32>(fd), borrow a[0] as *u8 as *void, ADDRESS);
+    if (bound < 0) {
+        complain(p, ": bind", bound);
+        return 1;
+    }
+    let _ = cosmo_chmod(path, 438); // 0666: every user's programs log
+    KEPT.path = file;
+    KEPT.fd = -1;
+    let _ = cosmo_mkdir("/var\0".ptr as *CChar, 493);
+    let _ = cosmo_mkdir("/var/log\0".ptr as *CChar, 493);
+    var hello: [u8; 256] = [0; 256];
+    var w = TextWriter.create(mut hello[..]);
+    w.text("syslogd: ");
+    w.bytes(p);
+    w.text("\n");
+    let helloLength = w.length();
+    let _ = cosmo_write(1, borrow hello[0] as *u8 as *void, helloLength);
+
+    relay("<46>syslogd: started".bytes(), 0);
+    var dropped: u64 = 0;
+    loop {
+        var msg: [u8; MESSAGE] = [0; MESSAGE];
+        let n = cosmo_read(truncate<i32>(fd), borrow mut msg[0] as *mut u8 as *mut void, MESSAGE);
+        if (n == -(COSMO_EINTR as isize)) {
+            continue;
+        }
+        if (n < 0) {
+            complain("read".bytes(), "", n);
+            return 1;
+        }
+        dropped = if (relay(msg[..truncate<usize>(n)], dropped)) 0 else dropped + 1;
+    }
+}
+
+// --- syslogd -k ---
+
+static mut RING_TEXT: [u8; RING] = [0; RING];
+static mut SEEN: [u8; TAIL] = [0; TAIL];
+static mut SEEN_LENGTH: usize = 0;
+
+/// The priority of a line of the kernel's log, by the level it opens with; 0 for one not to send: a debug line, or one
+/// that syslogd put there.
+fn kernelLine(line: Slice<u8>) -> u32 {
+    if (line.length == 0 || line.contains("syslog: [".bytes()) || line.startsWith("[DEBUG]".bytes())) {
+        return 0;
+    }
+    return if (line.startsWith("[ INFO]".bytes())) 6
+        else if (line.startsWith("[ WARN]".bytes())) 4
+        else if (line.startsWith("[ERROR]".bytes())) 3
+        else 5;
+}
+
+/// A message to the socket at `a`, waiting for a syslogd to be there.
+/// Safety: one thread.
+unsafe fn send(fd: i32, a: borrow [u8; ADDRESS], priority: u32, text: Slice<u8>) {
+    var out: [u8; MESSAGE] = [0; MESSAGE];
+    var w = TextWriter.create(mut out[..]);
+    w.text("<");
+    w.decimal(priority as u64);
+    w.text(">kernel: ");
+    w.bytes(text);
+    let n = w.length();
+    while (cosmo_sendto_len(fd, borrow out[0] as *u8 as *void, n, borrow a[0] as *u8 as *void, ADDRESS) < 0) {
+        let _ = cosmo_sleep_ns(1_000_000_000);
+    }
+}
+
+/// What the ring holds past the place read to, sent; the place moved on.
+/// Safety: one thread; `length` bytes of RING_TEXT were read.
+unsafe fn sendNew(fd: i32, a: borrow [u8; ADDRESS], length: usize) {
+    let ring = RING_TEXT[..length];
+    var at: usize = 0;
+    if (SEEN_LENGTH != 0) {
+        let found = ring.lastIndexOf(SEEN[..SEEN_LENGTH]) ?? length;
+        if (found < length) {
+            at = found + SEEN_LENGTH;
+        } else {
+            send(fd, a, 4, "syslogd: some kernel messages were lost".bytes());
+        }
+    }
+    while (at < length) {
+        var end = at;
+        while (end < length && ring[end] != 0x0a) {
+            end += 1;
+        }
+        let priority = kernelLine(ring[at..end]);
+        if (priority != 0) {
+            send(fd, a, priority, ring[at..end]);
+        }
+        at = end + 1;
+    }
+    SEEN_LENGTH = if (length < TAIL) length else TAIL;
+    for (i in 0..SEEN_LENGTH) {
+        SEEN[i] = ring[length - SEEN_LENGTH + i];
+    }
+}
+
+/// Safety: `path` is a string.
+unsafe fn sendKernel(path: *CChar) -> i32 {
+    var a: [u8; ADDRESS] = [0; ADDRESS];
+    if (address(string(path), mut a) == 0) {
+        complain(string(path), ": the path is too long", 0);
+        return 1;
+    }
+    let fd = cosmo_socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        complain("socket".bytes(), "", fd);
+        return 1;
+    }
+    loop {
+        let n = cosmo_klog(borrow mut RING_TEXT[0] as *mut u8 as *mut CChar, RING);
+        if (n < 0) {
+            complain("the kernel's log".bytes(), "", n);
+            return 1;
+        }
+        sendNew(truncate<i32>(fd), a, truncate<usize>(n));
+        let _ = cosmo_sleep_ns(KLOG_EVERY);
+    }
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    var path = "/dev/log\0".ptr as *CChar;
+    var file = "/var/log/messages\0".ptr as *CChar;
+    var kernel = false;
+    let count = truncate<usize>(argc);
+    var i: usize = 1;
+    while (i < count) {
+        let word = argv.add(i).read() as *CChar;
+        let w = string(word);
+        if (w.length == 2 && w[0] == 0x2d && w[1] == 0x6b) {
+            kernel = true;
+        } else if (w.length == 2 && w[0] == 0x2d && w[1] == 0x4f && i + 1 < count) {
+            i += 1;
+            file = argv.add(i).read() as *CChar;
+        } else if (w.length != 0 && w[0] == 0x2d) {
+            let usage = "usage: syslogd [-k] [-O FILE] [PATH]\n";
+            let _ = cosmo_write(2, usage.ptr as *void, usage.length);
+            return 2;
+        } else {
+            path = word;
+        }
+        i += 1;
+    }
+    return if (kernel) sendKernel(path) else serve(path, file);
+}

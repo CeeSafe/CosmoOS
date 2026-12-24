@@ -1,0 +1,247 @@
+// tcp_ranges.cee - Sets of sequence numbers, in CeeSafe: what a receiver holds beyond a hole, and what a sender knows its
+// peer holds (RFC 2018's selective acknowledgement); from the second, what was lost and what to send again (RFC 6675).
+// Nothing here knows of a connection.
+
+/// Sequence numbers [from, to).
+@repr(C)
+struct tcp_range {
+    from: u32;
+    to: u32;
+}
+
+/// A sorted set of ranges, no two touching; `last` is in the one last added to.
+@repr(C)
+struct tcp_ranges {
+    r: [tcp_range; 32];
+    n: u32;
+    last: u32;
+}
+
+/// A receiver's data beyond a hole, in its ring's memory already at its place, and where the peer's data ends when a
+/// FIN came out of order.
+@repr(C)
+struct tcp_reasm {
+    held: tcp_ranges;
+    fin_seq: u32;
+    fin: bool;
+}
+
+/// A sender's losses: what the peer holds beyond snd_una; `recover`, what must be acknowledged for a recovery to end
+/// and before another starts; `high`, how far a recovery has sent again; the bytes acknowledged towards the congestion
+/// window's next step; when data was last sent.
+@repr(C)
+struct tcp_loss {
+    sacked: tcp_ranges;
+    recover: u32;
+    high: u32;
+    acked: u32;
+    recovering: bool;
+    sent_ns: u64;
+}
+
+struct Plan {
+    pipe: u32;
+    from: u32;
+    len: u32;
+    lost: bool;
+}
+
+fn put(s: borrow mut tcp_ranges, at: usize, from: u32, to: u32) {
+    s.r[at].from = from;
+    s.r[at].to = to;
+}
+
+fn lt(a: u32, b: u32) -> bool => truncate<i32>(a.wrappingSub(b)) < 0;
+
+fn leq(a: u32, b: u32) -> bool => truncate<i32>(a.wrappingSub(b)) <= 0;
+
+fn lower(a: u32, b: u32) -> u32 => if (lt(a, b)) a else b;
+
+fn upper(a: u32, b: u32) -> u32 => if (lt(a, b)) b else a;
+
+/// [from, to) into the set, joined with what it overlaps or touches; how many of its bytes are new. 0 as well when it
+/// would be a 33rd range: then nothing is changed.
+fn add(s: borrow mut tcp_ranges, from: u32, to: u32) -> u32 {
+    if (!lt(from, to)) {
+        return 0;
+    }
+    let n = s.n as usize;
+    var i: usize = 0;
+    while (i < n && lt(s.r[i].to, from)) {
+        i += 1;
+    }
+    var lo = from;
+    var hi = to;
+    var had: u32 = 0;
+    var j = i;
+    while (j < n && leq(s.r[j].from, to)) {
+        had += s.r[j].to.wrappingSub(s.r[j].from);
+        lo = lower(lo, s.r[j].from);
+        hi = upper(hi, s.r[j].to);
+        j += 1;
+    }
+    if (i == j) {
+        if (n == s.r.length) {
+            return 0;
+        }
+        var k = n;
+        while (k > i) {
+            put(s, k, s.r[k - 1].from, s.r[k - 1].to);
+            k -= 1;
+        }
+        s.n += 1;
+    } else {
+        var k = j;
+        while (k < n) {
+            put(s, k - (j - i - 1), s.r[k].from, s.r[k].to);
+            k += 1;
+        }
+        s.n = truncate<u32>((n - (j - i - 1)) as u64);
+    }
+    put(s, i, lo, hi);
+    s.last = from;
+    return hi.wrappingSub(lo) - had;
+}
+
+/// What lies before `seq` out of the set.
+fn trim(s: borrow mut tcp_ranges, seq: u32) {
+    var gone: usize = 0;
+    while (gone < s.n as usize && leq(s.r[gone].to, seq)) {
+        gone += 1;
+    }
+    if (gone != 0) {
+        for (k in gone..s.n as usize) {
+            put(s, k - gone, s.r[k].from, s.r[k].to);
+        }
+        s.n -= truncate<u32>(gone as u64);
+    }
+    if (s.n != 0 && lt(s.r[0].from, seq)) {
+        s.r[0].from = seq;
+    }
+}
+
+/// How many bytes of the set lie before `seq`.
+fn below(s: borrow tcp_ranges, seq: u32) -> u32 {
+    var sum: u32 = 0;
+    for (i in 0..s.n as usize) {
+        if (!lt(s.r[i].from, seq)) {
+            break;
+        }
+        sum += lower(s.r[i].to, seq).wrappingSub(s.r[i].from);
+    }
+    return sum;
+}
+
+/// Safety: `s` points to a set, no one else at it.
+@export("tcp_ranges_add")
+unsafe fn addC(s: *mut tcp_ranges, from: u32, to: u32) -> u32 => add(Ptr.toBorrowMut(s), from, to);
+
+/// Safety: as tcp_ranges_add.
+@export("tcp_ranges_trim")
+unsafe fn trimC(s: *mut tcp_ranges, seq: u32) {
+    trim(Ptr.toBorrowMut(s), seq);
+}
+
+/// Safety: `s` points to a set.
+@export("tcp_ranges_below")
+unsafe fn belowC(s: *tcp_ranges, seq: u32) -> u32 => below(Ptr.toBorrow(s), seq);
+
+/// The blocks a receiver reports (RFC 2018 4): at most four pairs of from and to, the one last added to first, then the
+/// others from the lowest. How many.
+/// Safety: `s` points to a set, `out` to eight words.
+@export("tcp_ranges_report")
+unsafe fn report(s: *tcp_ranges, out: *mut u32) -> u32 {
+    let set = Ptr.toBorrow(s);
+    let to = SliceMut.fromRaw(out, 8);
+    var first = set.n as usize;
+    for (i in 0..set.n as usize) {
+        if (leq(set.r[i].from, set.last) && lt(set.last, set.r[i].to)) {
+            first = i;
+        }
+    }
+    var k: usize = 0;
+    if (first < set.n as usize) {
+        to[0] = set.r[first].from;
+        to[1] = set.r[first].to;
+        k = 1;
+    }
+    for (i in 0..set.n as usize) {
+        if (i != first && k < 4) {
+            to[2 * k] = set.r[i].from;
+            to[2 * k + 1] = set.r[i].to;
+            k += 1;
+        }
+    }
+    return truncate<u32>(k as u64);
+}
+
+/// RFC 6675 for a sender whose peer holds `s` of what was sent, [una, nxt): `lost`, whether the byte at `una` counts as
+/// lost (more than two segments' bytes, or three ranges, arrived behind it); `pipe`, how much is still in the network,
+/// what was sent again before `high` included; and the next `len` bytes at `from` to send again, `len` 0 for none.
+fn plan(s: borrow tcp_ranges, una: u32, nxt: u32, high: u32, mss: u32) -> Plan {
+    // Everything missing before `edge` is lost.
+    var edge = una;
+    var bytes: u32 = 0;
+    var i = s.n as usize;
+    while (i > 0) {
+        i -= 1;
+        bytes += s.r[i].to.wrappingSub(s.r[i].from);
+        if (bytes > 2 * mss || s.n as usize - i >= 3) {
+            edge = s.r[i].from;
+            break;
+        }
+    }
+    var p = Plan { pipe: 0, from: 0, len: 0, lost: lt(una, edge) };
+    let again = upper(high, una);
+    var gap = una;
+    for (k in 0..s.n as usize + 1) {
+        let end = if (k < s.n as usize) lower(s.r[k].from, nxt) else nxt;
+        if (lt(gap, end)) {
+            p.pipe += end.wrappingSub(gap);
+            let from = upper(gap, again);
+            let to = lower(end, edge);
+            if (lt(from, to)) {
+                p.pipe -= to.wrappingSub(from);
+                if (p.len == 0) {
+                    let n = to.wrappingSub(from);
+                    p.from = from;
+                    p.len = if (n < mss) n else mss;
+                }
+            }
+        }
+        if (k < s.n as usize) {
+            gap = upper(gap, s.r[k].to);
+        }
+    }
+    return p;
+}
+
+/// Safety: `s` points to a set, `out` to four words.
+@export("tcp_ranges_plan")
+unsafe fn planC(s: *tcp_ranges, una: u32, nxt: u32, high: u32, mss: u32, out: *mut u32) {
+    let p = plan(Ptr.toBorrow(s), una, nxt, high, mss);
+    let o = SliceMut.fromRaw(out, 4);
+    o[0] = p.pipe;
+    o[1] = p.from;
+    o[2] = p.len;
+    o[3] = if (p.lost) 1 else 0;
+}
+
+/// Where sending goes on when `seq` is held already: the end of the range it is in, else `seq`; and `limit`, how far
+/// the next range is from there, 0xffffffff for none.
+/// Safety: `s` points to a set, `limit` is writable.
+@export("tcp_ranges_skip")
+unsafe fn skip(s: *tcp_ranges, seq: u32, limit: *mut u32) -> u32 {
+    let set = Ptr.toBorrow(s);
+    var at = seq;
+    limit.write(0xffffffff);
+    for (i in 0..set.n as usize) {
+        if (leq(set.r[i].from, at) && lt(at, set.r[i].to)) {
+            at = set.r[i].to;
+        } else if (lt(at, set.r[i].from)) {
+            limit.write(set.r[i].from.wrappingSub(at));
+            break;
+        }
+    }
+    return at;
+}
