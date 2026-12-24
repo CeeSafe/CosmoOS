@@ -28,12 +28,8 @@ void arch_serial_init(void)
     outb(COM1 + 2, 0xC7); /* FIFO on, clear, 14-byte threshold */
     outb(COM1 + 4, 0x13); /* DTR, RTS, loopback for the presence test */
     outb(COM1 + 0, 0xA5);
-    if (inb(COM1 + 0) != 0xA5) {
-        g_present = false;
-        return;
-    }
-    outb(COM1 + 4, 0x0B); /* DTR, RTS, OUT2, loopback off */
-    g_present = true;
+    g_present = inb(COM1 + 0) == 0xA5;
+    outb(COM1 + 4, 0x0B); /* DTR, RTS, OUT2, loopback off: the firmware still uses the port, whatever the test said */
 }
 
 bool arch_serial_present(void)

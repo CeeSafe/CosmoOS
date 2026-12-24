@@ -303,6 +303,12 @@ its length) and records one port in the boot info (protocol v9):
 - Neither: `console_type` stays `NONE` and the loader prints `acpi: no
   SPCR and no DBG2 serial port: no serial console`.
 
+On x86-64 the loader's own lines go to COM1 once the firmware is let go. At
+its start it tests that the port is there: in loopback, a byte written has
+to come back. The firmware reads the same port for typing from a timer,
+and would take that byte, so its timers are held off for the test, and
+loopback is left whatever the test says.
+
 `console_access` is the descriptor's access size translated to bytes
 (1, 2, 3, 4 → 1, 2, 4, 8; 0 "undefined") and `console_stride` its
 register bit width in bytes (8, 16, 32, 64 → 1, 2, 4, 8; anything else

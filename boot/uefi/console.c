@@ -14,7 +14,10 @@ static bool g_firmware_console = false;
 
 void console_init(void)
 {
+    /* The firmware looks for typing on this port from a timer, and would take the byte the port is tested with. */
+    UINTN level = g_bs->RaiseTPL(16);
     arch_serial_init();
+    g_bs->RestoreTPL(level);
     g_firmware_console = (g_st != NULL && g_st->ConOut != NULL);
 }
 
