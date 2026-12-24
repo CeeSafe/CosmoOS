@@ -44,6 +44,10 @@ nothing in the kernel needs any of it to have worked.
 - `make host-test` passes. `test_aml` holds some 180 checks to ACPICA's answers (`tools/aml-cases.py`, with
   Ubuntu's `acpica-tools` 20230628), and runs damaged tables: 600 there, 7,500 more by hand with three seeds,
   and 40,000 mutations of `tests/fuzz/fuzz_aml.c`.
+- CI's 50,000 mutations found what those had not (its 42,941st table): a field
+  of no bits at offset 0 made `unitOf` subtract one from nothing, which is a panic. `test_aml`'s
+  `aml a register of no bits` has that table. Two runs of clang's coverage-guided fuzzer after the fix, five
+  minutes each, found nothing more.
 - QEMU's own DSDTs for q35, pc and virt load with as many names as ACPICA finds in them.
 - `make test-platforms` on x86-64: `acpi-button`, `acpi-prepare`, `acpi-off`, `acpi-poweroff`, `acpi-exit`.
 - The analyser has nothing to say on either architecture.

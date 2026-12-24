@@ -395,6 +395,24 @@ static void test_names(void)
     aml_drop(v);
 }
 
+/* A register of no bits, first in its region: iasl makes none, a damaged table can. It reads as zero, a
+   store to it writes nothing, and the one after it is whole. */
+static void test_no_bits(void)
+{
+    static const uint8_t table[] = {
+        0x5b, 0x80, 'R', 'E', 'G', '_', 0x00, 0x0c, 0x00, 0x00, 0x10, 0x00, 0x0a, 0x10,     /* OperationRegion */
+        0x5b, 0x81, 0x10, 'R', 'E', 'G', '_', 0x00, 'Z', 'E', 'R', 'O', 0x00, 'O', 'N', 'E', '_', 0x08,
+        0x14, 0x12, 'P', 'U', 'T', 'Z', 0x00, 0x70, 0x0a, 0x05, 'Z', 'E', 'R', 'O', 0xa4, 'Z', 'E', 'R', 'O',
+    };
+    machine();
+    EXPECT(aml_reset(true) == 0);
+    EXPECT(aml_load(table, sizeof(table)) == 0);
+    g_memory[0] = 0x5a;
+    EXPECT(number("ZERO") == 0 && error() == 0);
+    EXPECT(number("PUTZ") == 0 && error() == 0);
+    EXPECT(number("ONE_") == 0x5a && g_memory[0] == 0x5a);
+}
+
 static uint32_t g_seed;
 static uint32_t dice(uint32_t most)
 {
@@ -452,6 +470,7 @@ static const struct host_test tests[] = {
     { "aml hardware", test_hardware },
     { "aml names", test_names },
     { "aml two tables", test_power },
+    { "aml a register of no bits", test_no_bits },
     { "aml damage", test_damage },
 };
 

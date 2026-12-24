@@ -878,8 +878,9 @@ fn unitOf(o: borrow Object, regionBits: u64) -> u32 {
     if (a >= 1 && a <= 4) {
         return 8u32 << (a as u32 - 1);
     }
+    let last = o.value + o.extent.saturatingSub(1); // a table can name a field of no bits
     var u: u32 = 8;
-    while (u < 32 && (o.value / u as u64) != ((o.value + o.extent - 1) / u as u64)) {
+    while (u < 32 && (o.value / u as u64) != (last / u as u64)) {
         u *= 2;
     }
     while (u > 8 && (o.value / u as u64 + 1) * u as u64 > regionBits) {
