@@ -6407,6 +6407,32 @@ attributed: a sender of IPv4 to A's tap in that window is the thing to find.
 Its x86-64 `test-harness-retry` failed `process-user`'s 15 s bound (17.9 s)
 at a load of 8.5, the known host-load flake.
 
+**Again, 2026-12-24:** x86-64 debug, `QEMU_SMP=1`, `cosmofs-free-runs` at
+`dec2d427` on main `df25f89f`, on the Mac: `net-firewall ... FAIL: check
+failed: net-firewall: from B (379 ms)`, the only failure of 544. The load
+average was 7 when the boot began and 50 when it ended (other work). The
+next boot of the same build, begun at a load of 6, passed (`ok`, 1752 ms).
+The branch changes no network code. The same time, 379 ms, as on 2026-12-07.
+
+## `sched-fair`: nice 19 ran 0 ms in 800, AArch64, 2026-12-24
+
+One sighting, on the Mac, AArch64 debug, `QEMU_SMP=1`, the same branch and
+commit as the entry above, the boot after it:
+
+```
+[ INFO] selftest: sched-fair: nice 0 ran 862 ms, nice 19 ran 0 ms, on CPU 0
+SELFTEST: sched-fair       ... FAIL: check failed: b > 0 && a >= b * 15 at line 1782 (2888 ms)
+```
+
+The pair before it in the same run was as it should be (nice -5 456 ms,
+nice 0 146 ms). Nice 19's share of 800 ms is about 12 ms, three ticks; the
+measure gave it none and the other thread 862 ms, more than the window. The
+load average was 7 when the boot began and 27 when it ended. The next boot
+of the same build, begun at a load of 4, passed: `nice 0 ran 794 ms, nice 19
+ran 8 ms`. The branch changes no scheduler code. Recorded as a host-load
+sighting, not explained: whether a guest whose host stops it for tens of
+milliseconds can account a window to one thread alone was not looked at.
+
 ## The x86-64 build job over its 60-minute limit, 2026-12-23
 
 CI, main at `25440519` (run 51322536864, job 158549371235) and at `02946b3f`
