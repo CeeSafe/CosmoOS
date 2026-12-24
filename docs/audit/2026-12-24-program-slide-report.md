@@ -1,0 +1,39 @@
+# Every program at a random address: the report (2026-12-24)
+
+Branch `program-slide`. Backlog SEC-5: the kernel has moved a program's stack, heap and
+mappings since roadmap M5, and the code of position-independent programs, but the system's
+own programs were linked at 4 MiB: an attacker knew where all of their code was.
+
+## What changed
+
+- **Native programs** are static position-independent images, linked at 0
+  (`userland/user.ld`). `crt0.S` adds the load address to each address in the program before
+  anything else runs, then makes the constants that hold addresses read-only again.
+- **BusyBox and every port** built with `ports/busybox/cc.in` (dropbear, OpenSSH, git, curl,
+  nano, ceessh) link `-static-pie`; musl's `rcrt1.o` does the same work.
+- The kernel needed nothing: it has loaded such images since milestone 10 (Linux's static
+  PIEs), at 28 random bits.
+
+The Linux personality's test programs stay at 4 MiB, so that a fixed address is still tried
+in every boot. Packages built before this keep working as they are.
+
+## Cost
+
+@@COST@@
+
+## Not done
+
+- `cc` on the system links `-static` programs at a fixed address; its default, a dynamic
+  program, is position-independent already.
+- musl's static start code leaves its relocated constants writable, as it did.
+
+## Tests
+
+- `make test-security`, stage `aslr`: the native probe's load address must vary in 28 bits
+  like a PIE's, and so must BusyBox's `cat` and the native one, by `/proc/self/maps`; a
+  write to a relocated constant must end the program.
+- Everything else in the boot runs on such programs.
+
+## Validation
+
+@@VALIDATION@@

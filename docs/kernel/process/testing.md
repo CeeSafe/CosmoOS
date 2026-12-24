@@ -903,7 +903,10 @@ distinct across the ten runs (a static image's break, 13 bits, may
 repeat once: ten draws from 8192 collide about once in 180 boots); the bits that vary inside the designed
 range (stack 4..34, mmap and PIE 12..41, break 12..26 above a static
 image) and at least the designed count less four varying (a random bit
-stays put across ten draws with probability 2^-9); the `ET_EXEC` and
-native load addresses fixed. Every run also reports `stack-exec=SIGSEGV`
+stays put across ten draws with probability 2^-9); the `ET_EXEC` load
+address fixed. The system's own `cosmo-cat` (native) and `cat` (BusyBox)
+each show the first line of their `/proc/self/maps` ten times, whose
+address must vary as a PIE's does. `aslr-native relro` writes to a
+constant that the start code relocated, and must end with 139. Every run also reports `stack-exec=SIGSEGV`
 (a `ret` copied to the stack and called) and `mmap-wx=EINVAL
 mprotect-wx=EINVAL` (decision 4).

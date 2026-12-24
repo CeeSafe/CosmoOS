@@ -4542,3 +4542,9 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Every program at a random address** (2026-12-24, `program-slide`):
+  - Native programs, BusyBox and the ports are static position-independent images;
+    `crt0.S` relocates the native ones and makes their relocated constants read-only.
+  - `make test-security`, stage `aslr`.
+  - Backlog SEC-5 closed.
+  - Report: `docs/audit/2026-12-24-program-slide-report.md`.

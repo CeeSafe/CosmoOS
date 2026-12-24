@@ -1,8 +1,8 @@
 /*
  * aslr-native.c - roadmap M5's layout probe for the native personality
  * (docs/kernel/process/testing.md, "test-security"). A native program is
- * static and keeps its link address; its stack and its mmap base are
- * drawn at every spawn and exec like a Linux one's. The native door has no
+ * a static PIE: its load address, its stack and its mmap base are drawn
+ * at every spawn and exec like a Linux one's. The native door has no
  * break. One line:
  *
  *   aslr: kind=native stack=0x... sp=0x... mmap=0x... load=0x...
@@ -10,6 +10,8 @@
  * then the native mmap door's W^X answer:
  *
  *   aslr: wx mmap-wx=EINVAL mprotect-wx=EINVAL
+ *
+ * With `relro` it writes to a constant that crt0 relocated, which must end it (SIGSEGV).
  */
 
 #include <errno.h>
@@ -22,9 +24,15 @@ static const char *errname(int e)
     return e == EINVAL ? "EINVAL" : e == EACCES ? "EACCES" : e == EPERM ? "EPERM" : "other";
 }
 
+static const char *const names[] = { "a constant", "that holds addresses" };
+
 int main(int argc, char **argv)
 {
-    (void)argc;
+    if (argc > 1) {
+        *(const char *volatile *)(uintptr_t)&names[argc - 1] = "written";
+        printf("aslr: wrote %s\n", names[argc - 1]);
+        return 1;
+    }
     volatile int local = 0;
     void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     printf("aslr: kind=native stack=%p sp=%p mmap=%p load=%p\n", (void *)argv, (void *)(uintptr_t)&local, m,

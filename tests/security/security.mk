@@ -15,15 +15,12 @@ BB_INC := -nostdinc -isystem $(BB_SYSROOT)/include -isystem $(CLANG_RESOURCE_INC
 $(SECURITY_TEST_OUT)/aslr-static: $(ROOT)/tests/security/aslr.c $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/tests/security/security.mk
 	$(call log,MUSLCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(BB_CC) -O2 -DASLR_KIND=static -ffile-prefix-map=$(ROOT)=/cosmo -o $@ $<
+	$(Q)$(BB_CC) -O2 -no-pie -DASLR_KIND=static -ffile-prefix-map=$(ROOT)=/cosmo -o $@ $<
 
-$(SECURITY_TEST_OUT)/aslr-pie: $(ROOT)/tests/security/aslr.c $(BB_LIBC) $(BB_BUILTINS) $(ROOT)/tests/security/security.mk
+$(SECURITY_TEST_OUT)/aslr-pie: $(ROOT)/tests/security/aslr.c $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/tests/security/security.mk
 	$(call log,MUSLCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(CC) --target=$(BB_TARGET) $(BB_INC) -O2 -fPIE -DASLR_KIND=pie -c $< -o $@.o
-	$(Q)$(CC) --target=$(BB_TARGET) -fuse-ld=lld -static-pie -nostdlib -Wl,--build-id=none -Wl,-z,max-page-size=4096 \
-		$(BB_SYSROOT)/lib/rcrt1.o $(BB_SYSROOT)/lib/crti.o $@.o -L$(BB_SYSROOT)/lib -lc $(BB_BUILTINS) \
-		$(BB_SYSROOT)/lib/crtn.o -o $@
+	$(Q)$(BB_CC) -O2 -DASLR_KIND=pie -ffile-prefix-map=$(ROOT)=/cosmo -o $@ $<
 
 $(SECURITY_TEST_OUT)/shmprobe: $(ROOT)/tests/security/shmprobe.c $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/tests/security/security.mk
 	$(call log,MUSLCC,$@)

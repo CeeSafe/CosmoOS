@@ -87,6 +87,14 @@ error, protecting reproducibility.
 | `--build-id=sha1` | deterministic identity note in PT_NOTE |
 | `--gc-sections` | drop unreferenced sections; `KEEP()` in `linker.ld` protects entry and notes |
 
+### User-only flags (`USER_CFLAGS`, `USER_LDFLAGS`, `libc/libc.mk`)
+
+| Flag | Reason |
+|---|---|
+| `-fpie`, `-static -pie --no-dynamic-linker` | a static position-independent program: loaded at a random address, relocated by its own `crt0.S` |
+| `-fdirect-access-external-data` | the linker sees the whole program, so no table of addresses is needed between its parts |
+| `-z text` | a relocation in a read-only segment is a link error |
+
 ### Loader-only flags (`LOADER_ARCH_CFLAGS`, `LOADER_LDFLAGS`)
 
 | Flag | Reason |
