@@ -4742,3 +4742,8 @@ See the [history index](README.md).
   - `make test-ports`, step t, expects the new version and name, and breaks
     off an endless program.
   - Report: `docs/audit/2026-12-24-ceessh-0.1.3-report.md`.
+- **The firmware that stopped before the loader** (2026-12-24, `firmware-net`):
+  - `scripts/qemu-run.sh` turns off the x86 firmware's IPv4 and IPv6, whose
+    timers could stop it for good while it waited for the virtio-rng.
+  - `tools/firmware-net-probe.py` shows both, with a slow virtio-rng.
+  - Report: `docs/audit/2026-12-24-firmware-net-report.md`.

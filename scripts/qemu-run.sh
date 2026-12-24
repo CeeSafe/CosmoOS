@@ -38,6 +38,10 @@
 #   QEMU_BOOT_MEDIA  cdrom attaches the image as a CD instead of a disk (the
 #               installer ISO: make test-images): on q35 the ICH9 AHCI's, on virt
 #               a virtio-SCSI CD drive
+#   QEMU_FIRMWARE_NET  1 leaves the x86 firmware's own network on. Off
+#               otherwise: nothing here boots from the network, and its timers
+#               could stop the firmware for good before the loader's banner
+#               (docs/testing/flakes.md; tools/firmware-net-probe.py)
 #   OVMF_CODE   firmware image override
 #   QEMU_VARS   a firmware variable store, writable (the second flash
 #               device): Boot#### and BootOrder then last from one boot to
@@ -385,6 +389,10 @@ fi
 # PCI devices (kernel/iommu); QEMU_IOMMU=0 leaves it out.
 iommu_dev=""
 [ "${QEMU_IOMMU:-1}" != "0" ] && iommu_dev="-device intel-iommu,intremap=off"
+# The firmware's network off (QEMU_FIRMWARE_NET above). Firmware for AArch64
+# has no such switch, and firmware that doesn't know these ignores them.
+fw_net="-fw_cfg name=opt/org.tianocore/IPv4Support,string=no -fw_cfg name=opt/org.tianocore/IPv6Support,string=no"
+[ "${QEMU_FIRMWARE_NET:-0}" = 1 ] && fw_net=""
 exec ${QEMU_WRAP:-} qemu-system-x86_64 \
     -machine q35,accel="${QEMU_ACCEL:-tcg}" \
     $iommu_dev \
@@ -406,7 +414,7 @@ exec ${QEMU_WRAP:-} qemu-system-x86_64 \
     $rm_devs \
     $display_dev_x86 \
     $qmp \
-    $fwcfg \
+    $fwcfg $fw_net \
     $pcap \
     $debug_exit \
     -serial "${QEMU_SERIAL:-stdio}" \
