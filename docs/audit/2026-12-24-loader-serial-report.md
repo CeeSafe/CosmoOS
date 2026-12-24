@@ -35,5 +35,6 @@ ARM64's loader tests no port: the firmware's tables name it.
 
 - `tools/loader-serial-probe.py`: with `--old` 7 of 300,000 times the port was not found;
   with the change, never.
-
-@@VALIDATION@@
+- Whole boots on four processors, all self-tests and the shell's script: pass on x86-64
+  (187.2 s) and ARM64 (227.9 s).
+- `check-docs`, and the C line count against `main` and v1.1.3: pass.
