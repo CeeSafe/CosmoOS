@@ -52,4 +52,8 @@ file's.
 
 ## Validation
 
-@@VALIDATION@@
+- Whole boots on four processors, all self-tests and the shell's script: pass on x86-64
+  (191.2 s) and ARM64 (235.1 s). ARM64's first run had missed `epoll-close-bench`'s 8 s by
+  0.6 s while other builds ran beside it; in the run that passed it took 2.5 s.
+- `make test-security`, stages `aslr` and `priv`: pass on x86-64.
+- `make host-test`; `check-docs`; the C line count against `main` and v1.1.3: pass.
