@@ -106,7 +106,7 @@ tests are AArch64's and skip on x86.
 | `hv-guest-spin` | `guest_spin.S` | a guest that never exits: `vcpu_run_limited(5)` returns `-ETIMEDOUT` after five host-interrupt exits (the tick reaches the guest even with its IF clear); `.` on the console; a second vCPU, index reuse `-EEXIST`, index 4 `-EINVAL`, `nr_vcpus` bookkeeping; the VM count drops when the last references go |
 | `hv-guest-fpu` | `guest_fpu.S` | the guest rule of `arch/fpu.h`: the test thread takes ownership of register state (`arch_fpu_alloc`) and puts a pattern in xmm0; the guest enables SSE for itself, stores its initial xmm0 at 0x3000 (must be the reset state, zeros: nothing of the owner leaked in) and loads a pattern the test placed at 0x3010; afterwards the owner's xmm0 must still hold its own pattern (nothing of the guest leaked out), and a second run shows the guest kept running |
 
-| `el2-guest-wfi` | `aarch64/guest_wfi.S` | the first `WFI` is a `WFI` exit with the PC past it; a second run reaches the second `WFI`; the guest's PSTATE still reads EL1h, so the switch put it back where it was |
+| `el2-guest-wfi` | `aarch64/guest_wfi.S` | the first `WFI` is a `WFI` exit with the PC past it; a second run counts in `x0` and comes round to the `WFI` again; the guest's PSTATE still reads EL1h, so the switch put it back where it was |
 | `el2-guest-hvc` | `aarch64/guest_hvc.S` | `HVC` is a `HYPERCALL` exit carrying this architecture's convention (`x0` = 0x2A the number, `x1`–`x4` = 1..4 the arguments), with the PC already past the instruction as the architecture defines; the guest runs on afterwards (`x0` becomes 0x2B) and reaches its `WFI` |
 | `el2-guest-mmio` | `aarch64/guest_mmio.S` | a store to 0x4000_0000, which the VM has no memory at, is a stage-2 fault reported as an `MMIO` exit with that address and `write` set; after the owner steps over it the load is reported as a read — the direction comes from `ESR_EL2`, not a guess |
 | `el2-guest-sysreg` | `aarch64/guest_sysreg.S` | `HCR_EL2.TID3` traps `mrs x5, id_aa64pfr0_el1`: a `SYSREG` exit naming register 5 and a read, which is what lets a model answer; the owner writes the answer and steps over it |
@@ -189,8 +189,19 @@ instead, which always exits.
 The handler also leaves the acknowledged INTID in `x0` rather than
 restoring it: the number the guest saw is the evidence the test wants.
 
-`guest_timer_wfi.S` *does* wait in `WFI`, and may: nothing in it is
-pending-but-masked, so the `WFI` either traps (a `WFI` exit, which
+### A guest goes back to its `WFI`
+
+The pending interrupt can be the host's as well: its tick, or a message from another
+CPU, that arrives just before the guest's `WFI`. The architecture lets that `WFI`
+complete as a no-op, and QEMU does it. So no guest here counts its `WFI`s or puts
+anything after one that must not run: each is in a loop, and so is the one of the
+boot's self-check (`paging_off_is_translated`). Before, four of them ran on into a
+loop with no exit, and the self-check into a page of zeros
+([the report](../../audit/2026-12-24-wfi-guests-report.md)). `tools/wfi-guest-probe.py`
+makes the rare case common: 400 divisions in the same translated block come
+before the `WFI`, while a thread sends interrupts.
+
+`guest_timer_wfi.S` waits in `WFI` too: it either traps (a `WFI` exit, which
 `vcpu_run` now holds until the guest's deadline) or the timer interrupt
 is taken first. Both timer guests report their own clock in `x1` on every
 hypercall, so lateness is measured in units the guest controls and the

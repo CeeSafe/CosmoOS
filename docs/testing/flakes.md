@@ -53,6 +53,18 @@ the vtimer-storm guard in `el2_vcpu_run` is the nearest known mechanism
 and was not shown to be involved. The failed job's rerun passed, as did
 ten local AArch64 `test-smp2` boots of the M1 branch on this test. Treat
 a second sighting as a regression to diagnose, not a flake.
+**Second sighting, 2026-12-23, and fixed (`wfi-guests`):** PR #635 at
+`ac281e77`, run 51455813502, job 159008695765, `entropy boots (aarch64)`,
+the third boot: every self-test passed, `rc.test` started
+`vmctl run guest_hvc.bin`, `hv: vm30 created` is the last line, and the boot
+timed out at 380 s with no watchdog's line. The guest is the same one. Line
+3096 above is the test's *second* `vcpu_run`, not its first: the guest had
+made its HVC and was on the way to its WFI. That WFI found an interrupt of the
+host's pending, so it was a no-op and no exit, and the guest went on to
+`1: b 1b` for ever, leaving it only for the host's ticks, which the eight
+samples saw. The guest goes back to its WFI now, as do three more and the
+boot's self-check ([report](../audit/2026-12-24-wfi-guests-report.md));
+`tools/wfi-guest-probe.py` makes it happen in every boot.
 
 **Observed once, AArch64 `quiesce-kick-spinner` (2026-10-09, M1
 branch):** the tenth of ten local `make ARCH=aarch64 test-smp2` boots of
@@ -328,6 +340,16 @@ virtio-rng traces have 28 and 22 pops, each with its push. The unit
 changes no loader or kernel code. AArch64's run passed, and the x86-64 rerun of the same build, with
 no other QEMU of the unit's, passed (load average 242 at its start, 86 at
 its end). Still unassigned.
+
+**Fourteenth sighting, 2026-12-24, both attempts:** CI on PR #635
+(`32850fff`; run 51469264234, job 159054194948), `fsck test (x86_64)`, the
+release `test-fsck`'s `class-cycle-orphan-record` boot: `firmware stall,
+retried (no loader banner within 30s)`, then `the firmware did not hand over
+within 30s, twice`. The install boot and the 20 class boots before it in the
+job passed, one every six to nine seconds. The change is to how a directory
+is listed, long after the loader's banner. The second in `test-fsck` on a CI
+runner, after the twelfth, and like it both attempts in one boot of many.
+Still unassigned.
 
  The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
@@ -703,6 +725,11 @@ marker went missing. The boot's own check at start had passed (`hv:
 backend el2, nested paging yes, 16 ASIDs`). Two sightings, both AArch64
 CI, both a guest that faulted to VBAR_EL1 + 0x200 instead of running its
 WFI; still not attributed (backlog VIRT-10). The failed jobs were rerun.
+
+**Fixed (2026-12-24, `wfi-guests`):** the guest did run its WFI. One that finds an
+interrupt pending, the host's own included, is a no-op and does not exit, and QEMU
+does that; the word after it was 0, which is `UDF`. The check's guest goes back to
+its WFI now ([report](../audit/2026-12-24-wfi-guests-report.md)).
 
 Neither is on the list above and neither should be: they are not bounds a
 loaded host can trip, so a re-run distinguishes them from a regression

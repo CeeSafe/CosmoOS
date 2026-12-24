@@ -5,9 +5,10 @@
     wfi-guest-probe.py [--old] [--smp 4] [--tree REV]
 
 One AArch64 debug boot of `make test` in which the self-test el2-guest-hvc runs its
-guest's last WFI 2,000 times over instead of once. 400 reads of the clock come before
-the WFI, in one translated block, so that now and then an interrupt of the host's
-arrives in it: QEMU takes one between two blocks, and the WFI ends this one.
+guest's last WFI 2,000 times over instead of once, while a thread sends every CPU an
+interrupt each 20 us. 400 divisions come before the WFI, in one translated block, so
+that now and then an interrupt arrives in it: QEMU takes one between two blocks, and
+the WFI ends this one.
   fixed  the guest goes back to its WFI: 2,000 exits, and the log says how many WFIs
          in between were no-ops (at least one, or the boot showed nothing).
   --old  the guest as it was, which spins after its WFI: the self-test never ends, and
@@ -26,17 +27,35 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WAIT = "1:  wfi\n    b 1b"
-READS = "    .rept 400\n    mrs x6, cntvct_el0\n    .endr\n"
-FIXED = READS + "1:  wfi\n    add x5, x5, #1\n    b 1b"
-OLD = READS + "    wfi\n1:  b 1b"
+WORK = "    isb\n    mov x6, #7\n    .rept 400\n    sdiv x7, x5, x6\n    .endr\n"
+FIXED = WORK + "1:  wfi\n    add x5, x5, #1\n    b 1b"
+OLD = WORK + "    wfi\n1:  b 1b"
 CHECKED = "    CHECK(regs.x[0] == 0x2B);                   /* the add after the HVC ran */\n"
-AGAIN = """    regs.x[5] = 0;
+PEST = """static volatile bool g_pest_done;
+static void pest_main(void *arg)
+{
+    (void)arg;
+    while (!g_pest_done) {
+        for (unsigned c = 0; c < cpu_count(); c++)
+            ipi_send(c, IPI_RESCHEDULE);
+        udelay(20);
+    }
+    thread_exit(0);
+}
+
+"""
+AGAIN = """    g_pest_done = false;
+    struct thread *pest = thread_create(pest_main, NULL, "probe-pest", SCHED_PRIO_DEFAULT);
+    CHECK(pest != NULL);
+    regs.x[5] = 0;
     for (unsigned i = 0; i < 2000; i++) {
-        regs.pc = LOAD_GPA + 7 * 4;   /* the first of the reads */
+        regs.pc = LOAD_GPA + 7 * 4;   /* the isb before the divisions */
         CHECK(vcpu_set_regs(v, &regs) == 0);
         CHECK(vcpu_run(v, &x) == 0 && x.kind == COSMO_VM_EXIT_WFI);
         CHECK(vcpu_get_regs(v, &regs) == 0);
     }
+    g_pest_done = true;
+    CHECK(thread_join(pest) == 0);
     kinfo("probe: 2000 exits, %llu WFIs that did not wait", (unsigned long long)regs.x[5]);
 """
 
@@ -63,7 +82,10 @@ def main() -> int:
                    stdout=subprocess.DEVNULL)
     try:
         edit(tree / "tests" / "hv" / "aarch64" / "guest_hvc.S", WAIT, OLD if a.old else FIXED)
-        edit(tree / "kernel-services" / "virtualization" / "hvtest.c", CHECKED, CHECKED + AGAIN)
+        tests = tree / "kernel-services" / "virtualization" / "hvtest.c"
+        edit(tests, CHECKED, CHECKED + AGAIN)
+        edit(tests, "bool selftest_el2_guest_hvc(const char **reason)\n{", PEST + "bool selftest_el2_guest_hvc(const char **reason)\n{")
+        edit(tests, "#include <kernel/hv.h>\n", "#include <kernel/hv.h>\n#include <kernel/ipi.h>\n#include <kernel/percpu.h>\n")
         make = "gmake" if sys.platform == "darwin" else "make"
         with (work / "run.log").open("w") as log:
             subprocess.run([make, "-C", str(tree), "-j4", "ARCH=aarch64", "BUILD=debug", f"QEMU_SMP={a.smp}",
@@ -75,9 +97,10 @@ def main() -> int:
         said = boot.read_text(errors="replace") if boot.exists() else ""
         counted = re.search(r"probe: 2000 exits, (\d+) WFIs that did not wait", said)
         hung = re.search(r"\[WATCHDOG\][^\n]*", said)
-        ran = "vm" in said and "el2-guest-hvc" in said
+        # A self-test's line comes when it ends, and this one's never does.
+        inside = "SELFTEST: el2-guest-wfi " in said and "SELFTEST: el2-guest-hvc " not in said
         if a.old:
-            ok = ran and counted is None and hung is not None
+            ok = inside and counted is None and hung is not None
         else:
             ok = counted is not None and int(counted.group(1)) > 0 and hung is None
         seen = counted.group(0) if counted else hung.group(0) if hung else f"no verdict (see {work / 'run.log'})"
