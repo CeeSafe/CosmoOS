@@ -243,11 +243,11 @@ static int show_route(int family, const char *dev)
         inet_ntop(AF_INET, &r->gateway, g, sizeof(g));
         inet_ntop(AF_INET, &r->src, s, sizeof(s));
         if (r->flags & COSMO_NETCTL_RT_GATEWAY) {
-            /* DHCP's while the interface holds the lease and the lease names this router. */
+            /* The default route is DHCP's while the interface holds the lease and the lease names this router. */
             const struct cosmo_netctl_if *f = if_named(r->ifname);
             const struct cosmo_netctl_lease *l = f ? lease_of(r->ifname, f->addr, f->mask) : NULL;
             printf("%s via %s dev %.8s proto %s src %s\n", r->mask != 0 ? d : "default", g, r->ifname,
-                   l != NULL && l->router == r->gateway ? "dhcp" : "static", s);
+                   r->mask == 0 && l != NULL && l->router == r->gateway ? "dhcp" : "static", s);
         } else   /* the interface's own subnet, or one added by hand */
             printf("%s dev %.8s proto %s scope link src %s\n", d, r->ifname,
                    (r->src & r->mask) == r->dst ? "kernel" : "static", s);
