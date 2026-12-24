@@ -43,6 +43,10 @@ it already did while its memory was given back.
 - `tools/exit-handles-probe.py`, where the ending process rests 20 ms before it closes
   its handles and the parent looks again and again:
 
-@@PROBE@@
+| | x86-64 | AArch64 |
+|---|---|---|
+| The change | the lock was given up, `exit-space-order` passes | the same |
+| `--old`: the same rest without it | the lock was kept, `exit-space-order` fails | the same |
 
-@@VALIDATION@@
+- `make test QEMU_SMP=4`, debug builds with every self-test: x86-64 541, AArch64 531, PASS.
+- `make host-test`: PASS.
