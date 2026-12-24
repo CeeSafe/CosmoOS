@@ -1,0 +1,613 @@
+// notify.cee - File watching (Linux's inotify; docs/kernel-services/vfs/design.md, "Watching files"): what happens to
+// a file or in a directory, told to whoever asked. A watcher is an object a descriptor holds (`struct inotify_obj`):
+// its watches, and the events no read has taken yet.
+//
+// A watch names its file by mount and inode number and holds no reference to it, so a watched filesystem unmounts and
+// a watched file leaves the vnode cache as any other. A watch ends with its watcher, at the watcher's word, when the
+// file is gone (its last name and its last open), or with the mount.
+//
+// A directory's watchers hear of what happens to the files in it by name. The vnode keeps the name it was opened by
+// last, was found by while anything is watched, or was renamed to, and that directory's number (`name`, `name_dir`; `recall`): a file with two names is told by
+// one.
+//
+// One spinlock guards every watch, event and recorded name; it is a leaf but for the heap's. The hooks run where the
+// VFS has done the thing, some of them under a vnode's lock, and cost one load while nothing is watched. All watchers
+// wait on one queue, woken after the lock is given up, so a waker needs no reference to the watcher.
+
+@header(
+    "kernel/errno.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vfs.h",
+    "kernel/wait.h", "uapi/cosmo/syscall.h",
+)
+extern "C" {
+    struct waitqueue;
+    struct mount;
+    struct kobject_io_type {
+        base: kobject_type;
+        read: extern "C" fn(*mut kobject, *mut void, usize) -> i64;
+        ready: extern "C" fn(*mut kobject) -> u32;
+        set_nonblock: extern "C" fn(*mut kobject, i32) -> i32;
+        poll_wq: extern "C" fn(*mut kobject, u32) -> *mut waitqueue;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+        @cname("type")
+        kind: u32;
+        opens: AtomicU32;
+        flags: u32;
+        name: *mut CChar;
+        name_dir: u64;
+    }
+    const VNODE_DIR: u32 = 2;
+    const VNODE_REG: u32 = 1;
+    const VNODE_DEAD: u32 = 2;
+    const KOBJECT_TYPE_IO: u32 = 1;
+    /// A kobject's type is its first member.
+    @cvalue("offsetof(struct kobject, type)")
+    const KOBJECT_TYPE_AT: usize = 0;
+    const COSMO_IO_READABLE: u32 = 1;
+    const EAGAIN: i32 = 11;
+    const ENOMEM: i32 = 12;
+    const EEXIST: i32 = 17;
+    const EINVAL: i32 = 22;
+    const ENOSPC: i32 = 28;
+    fn kzalloc(size: usize) -> *mut void;
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn memcmp(a: *void, b: *void, n: usize) -> i32;
+    fn strlen(s: *CChar) -> usize;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn io_nonblocking(nonblock: bool) -> bool;
+}
+
+/// The events, and the flags of a watch: Linux's values.
+public const NOTIFY_ACCESS: u32 = 0x1;
+public const NOTIFY_MODIFY: u32 = 0x2;
+public const NOTIFY_ATTRIB: u32 = 0x4;
+public const NOTIFY_CLOSE_WRITE: u32 = 0x8;
+public const NOTIFY_CLOSE_NOWRITE: u32 = 0x10;
+public const NOTIFY_OPEN: u32 = 0x20;
+public const NOTIFY_MOVED_FROM: u32 = 0x40;
+public const NOTIFY_MOVED_TO: u32 = 0x80;
+public const NOTIFY_CREATE: u32 = 0x100;
+public const NOTIFY_DELETE: u32 = 0x200;
+public const NOTIFY_DELETE_SELF: u32 = 0x400;
+public const NOTIFY_MOVE_SELF: u32 = 0x800;
+const EVERY: u32 = 0xFFF;
+const UNMOUNT: u32 = 0x2000;
+const OVERFLOW: u32 = 0x4000;
+const IGNORED: u32 = 0x8000;
+const EXCL_UNLINK: u32 = 0x4000000;
+const MASK_CREATE: u32 = 0x10000000;
+const MASK_ADD: u32 = 0x20000000;
+const ISDIR: u32 = 0x40000000;
+const ONESHOT: u32 = 0x80000000;
+
+/// The events a watcher holds for its reader, and one more to say that others were lost; its watches.
+const MOST_EVENTS: u32 = 16384;
+const MOST_WATCHES: u32 = 65536;
+/// What an event is read as: the watch, the mask, the cookie and the name's bytes, then the name, zeros up to a
+/// multiple of the same sixteen.
+const HEAD: usize = 16;
+
+struct Watch {
+    next: *mut Watch;    // in its bucket
+    sibling: *mut Watch; // of the same watcher
+    owner: *mut inotify_obj;
+    mnt: usize;
+    ino: u64;
+    wd: i32;
+    mask: u32;
+}
+
+/// An event and, right behind it, its name.
+struct Event {
+    next: *mut Event;
+    wd: i32;
+    mask: u32;
+    cookie: u32;
+    len: u32; // the name's bytes
+}
+
+struct inotify_obj {
+    obj: kobject;
+    nonblock: bool;
+    watches: *mut Watch;
+    count: u32;
+    lastWd: i32;
+    first: *mut Event;
+    last: *mut Event;
+    queued: u32;
+}
+
+const BUCKETS: usize = 256;
+static mut LOCK: spinlock_t = SPINLOCK_INIT("notify\0".ptr as *CChar);
+static mut TABLE: [*mut Watch; 256] = [0 as *mut Watch; 256];
+static mut QUEUE: waitqueue = waitqueue {};
+static mut QUEUE_READY: bool = false;
+/// The watches there are: the hooks do nothing more while there are none.
+static WATCHES: AtomicU32 = AtomicU32.constant(0);
+static COOKIES: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: the lock is static.
+unsafe fn lock() -> *mut spinlock_t => borrow mut LOCK as *mut spinlock_t;
+
+/// Safety: the queue is made with the first watcher, before anything can wait on it or be watched.
+unsafe fn queue() -> *mut waitqueue => borrow mut QUEUE as *mut waitqueue;
+
+/// Whether anything is watched: then a walk records the names it goes by, too.
+@export("notify_active")
+fn watched() -> bool => WATCHES.loadWith(LoadOrdering.Acquire) != 0;
+
+fn bucketOf(mnt: usize, ino: u64) -> usize => truncate<usize>((ino ^ (mnt as u64 >> 6) ^ (ino >> 8)) & 255);
+
+/// Safety: under the lock.
+unsafe fn bucket(at: usize) -> *mut (*mut Watch) =>
+    (borrow mut TABLE as *mut [*mut Watch; 256] as *mut (*mut Watch)).add(at);
+
+/// Safety: `e` is a live event.
+unsafe fn nameOf(e: *mut Event) -> *mut u8 => (e as *mut u8).add(layoutOf<Event>().size);
+
+/// Safety: `a` and `b` hold `n` bytes.
+unsafe fn same(a: *u8, b: *u8, n: usize) -> bool => n == 0 || memcmp(a as *void, b as *void, n) == 0;
+
+/// An event at the end of `o`'s, unless it is the one there already; a watcher with its fill gets one that says so.
+/// Safety: under the lock; `o` is live; `name` holds `len` bytes.
+unsafe fn put(o: borrow mut inotify_obj, wd: i32, mask: u32, cookie: u32, name: *u8, len: usize) {
+    if (!o.last.isNull()) {
+        let l = Ptr.toBorrow(o.last as *Event);
+        if (l.wd == wd && l.mask == mask && l.cookie == cookie && l.len as usize == len &&
+            same(nameOf(o.last) as *u8, name, len)) {
+            return;
+        }
+        if ((l.mask & OVERFLOW) != 0) {
+            return;
+        }
+    }
+    let full = o.queued >= MOST_EVENTS;
+    let n = if (full) 0 else len;
+    let e = kmalloc(layoutOf<Event>().size + n, 0) as *mut Event;
+    if (e.isNull()) {
+        // Without memory the event is lost; what is queued already says that something happened.
+        return;
+    }
+    let x = Ptr.toBorrowMut(e);
+    x.next = 0 as *mut Event;
+    x.wd = if (full) -1 else wd;
+    x.mask = if (full) OVERFLOW else mask;
+    x.cookie = if (full) 0 else cookie;
+    x.len = truncate<u32>(n);
+    if (n != 0) {
+        let _ = memcpy(nameOf(e) as *mut void, name as *void, n);
+    }
+    if (o.last.isNull()) {
+        o.first = e;
+    } else {
+        let l = Ptr.toBorrowMut(o.last);
+        l.next = e;
+    }
+    o.last = e;
+    o.queued += 1;
+}
+
+/// The watch off its bucket's list and its watcher's, and freed.
+/// Safety: under the lock; `w` is a live watch.
+unsafe fn end(w: *mut Watch) {
+    let x = Ptr.toBorrow(w as *Watch);
+    var at = bucket(bucketOf(x.mnt, x.ino));
+    while (at.read() != w) {
+        at = borrow mut Ptr.toBorrowMut(at.read()).next as *mut (*mut Watch);
+    }
+    at.write(x.next);
+    let o = Ptr.toBorrowMut(x.owner);
+    at = borrow mut o.watches as *mut (*mut Watch);
+    while (at.read() != w) {
+        at = borrow mut Ptr.toBorrowMut(at.read()).sibling as *mut (*mut Watch);
+    }
+    at.write(x.sibling);
+    o.count -= 1;
+    let _ = WATCHES.fetchSub(1);
+    kfree(w as *mut void);
+}
+
+/// `mask`, with ISDIR as it applies, to every watch on the file that asked for it: whether there was one. A watch for
+/// one event ends with it, and `ends` ends them all.
+/// Safety: under the lock; `name` holds `len` bytes.
+unsafe fn tell(mnt: usize, ino: u64, mask: u32, cookie: u32, name: *u8, len: usize, orphan: bool, ends: bool) -> bool {
+    var any = false;
+    var w = bucket(bucketOf(mnt, ino)).read();
+    while (!w.isNull()) {
+        let x = Ptr.toBorrow(w as *Watch);
+        let next = x.next;
+        if (x.mnt == mnt && x.ino == ino) {
+            let hears = (x.mask & mask & (EVERY | UNMOUNT)) != 0 && !(orphan && (x.mask & EXCL_UNLINK) != 0);
+            if (hears) {
+                any = true;
+                put(Ptr.toBorrowMut(x.owner), x.wd, mask, cookie, name, len);
+            }
+            if (ends || (hears && (x.mask & ONESHOT) != 0)) {
+                any = true;
+                put(Ptr.toBorrowMut(x.owner), x.wd, IGNORED, 0, name, 0);
+                end(w);
+            }
+        }
+        w = next;
+    }
+    return any;
+}
+
+const NO_NAME: *u8 = 0 as *u8;
+
+/// Safety: `vn` is a live vnode.
+unsafe fn dirBit(vn: *mut vnode) -> u32 => if (Ptr.toBorrow(vn as *vnode).kind == VNODE_DIR) ISDIR else 0;
+
+/// Something happened to a file: the watchers of the directory it was opened in hear it, by name, and then its own.
+/// Safety: `vn` is a live vnode; no lock is needed.
+@export("notify_file")
+unsafe fn file(vn: *mut vnode, mask: u32) {
+    if (!watched()) {
+        return;
+    }
+    let v = Ptr.toBorrow(vn as *vnode);
+    let bits = mask | dirBit(vn);
+    let s = spin_lock_irqsave(lock());
+    var any = false;
+    if (!v.name.isNull()) {
+        let orphan = (v.flags & VNODE_DEAD) != 0;
+        any = tell(v.mnt as usize, v.name_dir, bits, 0, v.name as *u8, strlen(v.name as *CChar), orphan, false);
+    }
+    any = tell(v.mnt as usize, v.ino, bits, 0, NO_NAME, 0, false, false) || any;
+    spin_unlock_irqrestore(lock(), s);
+    if (any) {
+        let _ = waitqueue_wake_all(queue());
+    }
+}
+
+/// Something happened to a file that only its own watchers hear, and that says of no directory that it is one: its count
+/// of names, its own move.
+/// Safety: as notify_file.
+@export("notify_self")
+unsafe fn self_(vn: *mut vnode, mask: u32) {
+    if (!watched()) {
+        return;
+    }
+    let v = Ptr.toBorrow(vn as *vnode);
+    let s = spin_lock_irqsave(lock());
+    let any = tell(v.mnt as usize, v.ino, mask, 0, NO_NAME, 0, false, false);
+    spin_unlock_irqrestore(lock(), s);
+    if (any) {
+        let _ = waitqueue_wake_all(queue());
+    }
+}
+
+/// An entry of directory `dir` came or went: `vn` under `name`.
+/// Safety: as notify_file, for both; `name` holds `len` bytes.
+@export("notify_entry")
+unsafe fn entry(dir: *mut vnode, vn: *mut vnode, mask: u32, cookie: u32, name: *CChar, len: usize) {
+    if (!watched()) {
+        return;
+    }
+    let d = Ptr.toBorrow(dir as *vnode);
+    let s = spin_lock_irqsave(lock());
+    let any = tell(d.mnt as usize, d.ino, mask | dirBit(vn), cookie, name as *u8, len, false, false);
+    spin_unlock_irqrestore(lock(), s);
+    if (any) {
+        let _ = waitqueue_wake_all(queue());
+    }
+}
+
+/// A number that ties the two events of one move together.
+@export("notify_cookie")
+fn cookie() -> u32 => COOKIES.fetchAdd(1).wrappingAdd(1);
+
+/// The file is gone if it has no name and no open left: its watches end.
+/// Safety: as notify_file.
+@export("notify_gone")
+unsafe fn gone(vn: *mut vnode) {
+    let v = Ptr.toBorrow(vn as *vnode);
+    if (!watched() || (v.flags & VNODE_DEAD) == 0 || v.opens.load() != 0) {
+        return;
+    }
+    let s = spin_lock_irqsave(lock());
+    let any = tell(v.mnt as usize, v.ino, NOTIFY_DELETE_SELF, 0, NO_NAME, 0, false, true);
+    spin_unlock_irqrestore(lock(), s);
+    if (any) {
+        let _ = waitqueue_wake_all(queue());
+    }
+}
+
+/// The mount is gone: every watch on a file of its ends.
+/// Safety: `mnt` is only compared.
+@export("notify_unmount")
+unsafe fn unmount(mnt: *mut mount) {
+    if (!watched()) {
+        return;
+    }
+    let s = spin_lock_irqsave(lock());
+    for (b in 0..BUCKETS) {
+        var w = bucket(b).read();
+        while (!w.isNull()) {
+            let x = Ptr.toBorrow(w as *Watch);
+            let next = x.next;
+            if (x.mnt == mnt as usize) {
+                put(Ptr.toBorrowMut(x.owner), x.wd, UNMOUNT, 0, NO_NAME, 0);
+                put(Ptr.toBorrowMut(x.owner), x.wd, IGNORED, 0, NO_NAME, 0);
+                end(w);
+            }
+            w = next;
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    let _ = waitqueue_wake_all(queue());
+}
+
+/// The vnode's name from now on: what it was just opened by or renamed to, in directory `dir`. Without memory it has
+/// none, and its directory's watchers miss what happens to it.
+/// Safety: as notify_entry.
+@export("notify_name")
+unsafe fn recall(dir: *mut vnode, vn: *mut vnode, name: *CChar, len: usize) {
+    let v = Ptr.toBorrowMut(vn);
+    if (v.kind != VNODE_REG && v.kind != VNODE_DIR) {
+        return;
+    }
+    let ino = Ptr.toBorrow(dir as *vnode).ino;
+    var s = spin_lock_irqsave(lock());
+    let known = v.name_dir == ino && !v.name.isNull() && strlen(v.name as *CChar) == len &&
+        same(v.name as *u8, name as *u8, len);
+    spin_unlock_irqrestore(lock(), s);
+    if (known) {
+        return;
+    }
+    let copy = kmalloc(len + 1, 0) as *mut u8;
+    if (!copy.isNull()) {
+        let _ = memcpy(copy as *mut void, name as *void, len);
+        copy.add(len).write(0);
+    }
+    s = spin_lock_irqsave(lock());
+    let old = v.name;
+    v.name = copy as *mut CChar;
+    v.name_dir = ino;
+    spin_unlock_irqrestore(lock(), s);
+    kfree(old as *mut void);
+}
+
+// --- the watcher ----------------------------------------------------------------------------------------------------
+
+/// Safety: `obj` is a live watcher's object, its first field.
+unsafe fn of(obj: *mut kobject) -> *mut inotify_obj =>
+    (obj as *mut u8).sub(offsetOf<inotify_obj>(obj)) as *mut inotify_obj;
+
+/// Safety: `obj` is a watcher's object, at count zero.
+@callback
+unsafe fn release(obj: *mut kobject) {
+    let o = Ptr.toBorrowMut(of(obj));
+    let s = spin_lock_irqsave(lock());
+    while (!o.watches.isNull()) {
+        end(o.watches);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    var e = o.first;
+    while (!e.isNull()) {
+        let next = Ptr.toBorrow(e as *Event).next;
+        kfree(e as *mut void);
+        e = next;
+    }
+    kfree(of(obj) as *mut void);
+}
+
+/// Safety: `arg` is a live watcher.
+@callback
+unsafe fn hasEvent(arg: *mut void) -> bool {
+    let s = spin_lock_irqsave(lock());
+    let has = !Ptr.toBorrow(arg as *inotify_obj).first.isNull();
+    spin_unlock_irqrestore(lock(), s);
+    return has;
+}
+
+/// Safety: `obj` is a live watcher's object.
+@callback
+unsafe fn ready(obj: *mut kobject) -> u32 => if (hasEvent(of(obj) as *mut void)) COSMO_IO_READABLE else 0;
+
+/// Safety: `obj` is a live watcher's object.
+@callback
+unsafe fn pollQueue(obj: *mut kobject, events: u32) -> *mut waitqueue => queue();
+
+/// Safety: `obj` is a live watcher's object.
+@callback
+unsafe fn setNonblock(obj: *mut kobject, on: i32) -> i32 {
+    let o = Ptr.toBorrowMut(of(obj));
+    let s = spin_lock_irqsave(lock());
+    let old = o.nonblock;
+    o.nonblock = if (on >= 0) on != 0 else old;
+    spin_unlock_irqrestore(lock(), s);
+    return if (old) 1 else 0;
+}
+
+/// The bytes an event's name takes: zeros to its end and at least one, in sixteens; none for no name.
+fn padded(len: u32) -> usize => if (len == 0) 0 else (len as usize / HEAD + 1) * HEAD;
+
+/// As many whole events as fit, waiting for one unless non-blocking; -EINVAL when the first alone does not fit.
+/// Safety: `obj` is a live watcher's object; `buf` is a kernel buffer of `len` bytes.
+@callback
+unsafe fn read(obj: *mut kobject, buf: *mut void, len: usize) -> i64 {
+    let o = Ptr.toBorrowMut(of(obj));
+    loop {
+        var used: usize = 0;
+        var tight = false;
+        let s = spin_lock_irqsave(lock());
+        while (!o.first.isNull() && !tight) {
+            let e = o.first;
+            let x = Ptr.toBorrow(e as *Event);
+            let pad = padded(x.len);
+            if (len - used < HEAD + pad) {
+                tight = true;
+            } else {
+                let out = (buf as *mut u8).add(used);
+                let head = [truncate<u32>(x.wd), x.mask, x.cookie, truncate<u32>(pad)];
+                let _ = memcpy(out as *mut void, borrow head as *[u32; 4] as *void, HEAD);
+                if (pad != 0) {
+                    for (i in x.len as usize..pad) {
+                        out.add(HEAD + i).write(0);
+                    }
+                    let _ = memcpy(out.add(HEAD) as *mut void, nameOf(e) as *void, x.len as usize);
+                }
+                used += HEAD + pad;
+                o.first = x.next;
+                if (o.first.isNull()) {
+                    o.last = 0 as *mut Event;
+                }
+                o.queued -= 1;
+                kfree(e as *mut void);
+            }
+        }
+        let nonblock = io_nonblocking(o.nonblock);
+        spin_unlock_irqrestore(lock(), s);
+        if (used != 0) {
+            return truncate<i64>(used);
+        }
+        if (tight) {
+            return -EINVAL as i64;
+        }
+        if (nonblock) {
+            return -EAGAIN as i64;
+        }
+        let rc = wait_floor_until_killable(queue(), hasEvent, of(obj) as *mut void);
+        if (rc != 0) {
+            return rc as i64;
+        }
+    }
+}
+
+static TYPE: kobject_io_type = kobject_io_type {
+    base: kobject_type { name: "inotify\0".ptr as *CChar, release: release, flags: KOBJECT_TYPE_IO },
+    read: read,
+    ready: ready,
+    set_nonblock: setNonblock,
+    poll_wq: pollQueue,
+};
+
+/// A watcher with no watches, into `out`; -ENOMEM.
+/// Safety: `out` is writable.
+@export("notify_open")
+unsafe fn open(nonblock: bool, out: *mut *mut kobject) -> i32 {
+    let o = kzalloc(layoutOf<inotify_obj>().size) as *mut inotify_obj;
+    if (o.isNull()) {
+        return -ENOMEM;
+    }
+    let s = spin_lock_irqsave(lock());
+    if (!QUEUE_READY) {
+        waitqueue_init(queue(), "notify\0".ptr as *CChar);
+        QUEUE_READY = true;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    let x = Ptr.toBorrowMut(o);
+    x.nonblock = nonblock;
+    let obj = borrow mut Ptr.toBorrowMut(o).obj as *mut kobject;
+    kobject_init(obj, borrow TYPE as *kobject_io_type as *kobject_type);
+    out.write(obj);
+    return 0;
+}
+
+/// Whether the object is a watcher.
+/// Safety: `obj` is a live object.
+@export("notify_is")
+unsafe fn is(obj: *mut kobject) -> bool =>
+    *Ptr.toBorrow(obj as **kobject_type) == borrow TYPE as *kobject_io_type as *kobject_type;
+
+/// A watch for `mask` on a file, or the one there is changed (MASK_ADD adds to it, MASK_CREATE refuses): its number.
+/// -EEXIST, -ENOSPC past MOST_WATCHES, -ENOMEM.
+/// Safety: `obj` is a live watcher's object, `vn` a live vnode.
+@export("notify_add")
+unsafe fn add(obj: *mut kobject, vn: *mut vnode, mask: u32) -> i32 {
+    let made = kzalloc(layoutOf<Watch>().size) as *mut Watch;
+    if (made.isNull()) {
+        return -ENOMEM;
+    }
+    let o = Ptr.toBorrowMut(of(obj));
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt as usize;
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    let keep = mask & (EVERY | EXCL_UNLINK | ONESHOT);
+    let s = spin_lock_irqsave(lock());
+    let head = bucket(bucketOf(mnt, ino));
+    var w = head.read();
+    while (!w.isNull()) {
+        let x = Ptr.toBorrow(w as *Watch);
+        if (x.mnt == mnt && x.ino == ino && x.owner == of(obj)) {
+            break;
+        }
+        w = x.next;
+    }
+    var rc: i32 = 0;
+    if (!w.isNull()) {
+        let x = Ptr.toBorrowMut(w);
+        rc = x.wd;
+        if ((mask & MASK_CREATE) != 0) {
+            rc = -EEXIST;
+        } else {
+            x.mask = if ((mask & MASK_ADD) != 0) x.mask | keep else keep;
+        }
+    } else if (o.count >= MOST_WATCHES || o.lastWd == 0x7FFFFFFF) {
+        rc = -ENOSPC;
+    } else {
+        o.lastWd += 1;
+        rc = o.lastWd;
+        let x = Ptr.toBorrowMut(made);
+        x.owner = of(obj);
+        x.mnt = mnt;
+        x.ino = ino;
+        x.wd = rc;
+        x.mask = keep;
+        x.next = head.read();
+        x.sibling = o.watches;
+        head.write(made);
+        o.watches = made;
+        o.count += 1;
+        let _ = WATCHES.fetchAdd(1);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (w.isNull() && rc > 0) {
+        gone(vn); // its last name may have gone since it was looked up, before there was anyone to tell
+        return rc;
+    }
+    kfree(made as *mut void);
+    return rc;
+}
+
+/// The watch ended, which is an event too: -EINVAL for none of that number.
+/// Safety: `obj` is a live watcher's object.
+@export("notify_remove")
+unsafe fn remove(obj: *mut kobject, wd: i32) -> i32 {
+    let o = Ptr.toBorrowMut(of(obj));
+    let s = spin_lock_irqsave(lock());
+    var w = o.watches;
+    while (!w.isNull() && Ptr.toBorrow(w as *Watch).wd != wd) {
+        w = Ptr.toBorrow(w as *Watch).sibling;
+    }
+    if (!w.isNull()) {
+        put(mut o, wd, IGNORED, 0, NO_NAME, 0);
+        end(w);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (w.isNull()) {
+        return -EINVAL;
+    }
+    let _ = waitqueue_wake_all(queue());
+    return 0;
+}
+
+/// How many bytes a read would give (FIONREAD).
+/// Safety: `obj` is a live watcher's object.
+@export("notify_bytes")
+unsafe fn bytes(obj: *mut kobject) -> u64 {
+    var n: u64 = 0;
+    let s = spin_lock_irqsave(lock());
+    var e = Ptr.toBorrow(of(obj) as *inotify_obj).first;
+    while (!e.isNull()) {
+        let x = Ptr.toBorrow(e as *Event);
+        n += (HEAD + padded(x.len)) as u64;
+        e = x.next;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return n;
+}

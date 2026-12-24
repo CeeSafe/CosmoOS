@@ -485,8 +485,54 @@ static void arp_bench(void)
     printf("  bench arp_resolve (reachable) %.1f ns, arp_input (a request for us, answered) %.1f ns\n", hit[4], ask[4]);
 }
 
+/* arp.cee's, which only a CeeSafe file calls. */
+int arp_set(struct netif *nif, uint32_t ip, const uint8_t *mac, bool fixed);
+
+/* A neighbour set by hand: it answers at once, neither ages nor yields to what is heard, is not evicted. */
+static void test_set(void)
+{
+    g_rng = SEED;
+    setup();
+    g_benching = true;   /* the digest is not this test's */
+    struct netif *nif = &g_nifs[0];
+    nif->flags |= NETIF_UP;
+    uint8_t mine[6] = { 2, 0, 0, 0, 0, 9 }, mac[6];
+    const uint32_t ip = htonl(0x0a636363u);
+    EXPECT(arp_set(nif, ip, mine, true) == 0 && arp_resolve(nif, ip, mac, NULL) == 0 && memcmp(mac, mine, 6) == 0);
+    g_now += 3600ull * 1000000000ull;
+    arp_age(g_now);
+    EXPECT(arp_lookup(nif, ip, mac) && memcmp(mac, mine, 6) == 0);
+    /* The table filled past its end: the set one stays. */
+    for (uint32_t i = 0; i < 200; i++) {
+        g_now += 1000;
+        (void)arp_resolve(nif, htonl(0x0a800000u + i), mac, NULL);
+    }
+    EXPECT(arp_lookup(nif, ip, mac));
+    struct arp_info list[64];
+    unsigned n = arp_list(list, 64), fixed = 0;
+    for (unsigned i = 0; i < n; i++)
+        fixed += list[i].fixed && list[i].ip == ip;
+    EXPECT(n == 64 && fixed == 1);
+    /* Half the table at most; one there already can be set again, and loosened. */
+    for (uint32_t i = 1; i < 32; i++)
+        EXPECT(arp_set(nif, htonl(0x0a636363u + i), mine, true) == 0);
+    EXPECT(arp_set(nif, htonl(0x0a640000u), mine, true) == -ENOSPC && arp_set(nif, ip, mine, false) == 0);
+    g_now += 3600ull * 1000000000ull;
+    arp_age(g_now);
+    EXPECT(!arp_lookup(nif, ip, mac));
+    arp_delete(nif, htonl(0x0a636364u));
+    EXPECT(!arp_lookup(nif, htonl(0x0a636364u), mac) && arp_lookup(nif, htonl(0x0a636365u), mac));
+    nif->flags &= ~NETIF_UP;
+    EXPECT(arp_set(nif, ip, mine, true) == -ENETUNREACH);
+    nif->flags |= NETIF_UP;
+    for (unsigned k = 0; k < NIFS; k++)
+        arp_flush(&g_nifs[k]);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "arp digest", test_digest },
+    { "arp set", test_set },
 };
 
 int main(void)

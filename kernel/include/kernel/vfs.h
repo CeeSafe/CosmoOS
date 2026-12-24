@@ -45,7 +45,7 @@ enum vnode_type {
  * count bounds the walk as well, and both answer -ELOOP. */
 #define VFS_MAX_SYMLINKS 8u
 
-/* readdir callback: return nonzero to stop. */
+/* readdir callback: return nonzero to stop. readdir then returns 0, or that number if it is above 0. */
 typedef int (*vfs_dirent_cb)(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type);
 
 struct file;   /* defined below; named by the per-open vnode ops */
@@ -138,6 +138,9 @@ struct vnode {
     uint32_t mode;
     uint32_t uid, gid;
     uint32_t nlink, guest_maps;   /* guest_maps: VM regions backed by this file (VM0); while not 0 it is not truncated */
+    uint32_t opens;               /* open files of it (atomic) */
+    char *name;                   /* the name it was opened by last, and its directory's number: under notify.cee's lock */
+    uint64_t name_dir;
     uint64_t size;
     uint64_t mtime_ns, ctime_ns;
     const struct vnode_ops *ops;

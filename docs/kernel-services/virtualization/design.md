@@ -1570,7 +1570,7 @@ switch decodes — `guest_wfi`, `guest_hvc`, `guest_mmio`, `guest_sysreg`,
 `guest_spin` — and the five `el2-guest-*` self-tests run them:
 
 - **wfi**: the exit names WFI and leaves the PC past it, so a second run
-  reaches the second WFI; the guest's PSTATE still says EL1h.
+  goes on and comes round to it again; the guest's PSTATE still says EL1h.
 - **hvc**: the hypercall carries this architecture's calling convention
   (`x0` the number, `x1`–`x4` the arguments — the generic loop reads
   them per architecture), the PC is already past the `HVC` as the

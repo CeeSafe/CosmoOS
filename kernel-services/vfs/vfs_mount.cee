@@ -18,7 +18,7 @@
 @header(
     "kernel/blk.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/log.h", "kernel/mountns.h",
     "kernel/mutex.h", "kernel/object.h", "kernel/pagecache.h", "kernel/part.h", "kernel/printf.h", "kernel/string.h",
-    "kernel/vfs.h", "kernel/cred.h", "kernel/lockdep.h", "kernel/pmm.h", "kernel/process.h", "kernel/sched.h",
+    "kernel/notify_types.h", "kernel/vfs.h", "kernel/cred.h", "kernel/lockdep.h", "kernel/pmm.h", "kernel/process.h", "kernel/sched.h",
     "kernel/spinlock.h", "kernel/thread.h", "kernel/timer.h", "kernel/wait.h", "vfs_internal.h",
 )
 extern "C" {
@@ -193,6 +193,11 @@ extern "C" {
         "EXDEV == 18 && EMLINK == 31 && VNODE_NESTED_PARENT2 == 1 && MOUNT_CACHE_IS_STORE == 2 && VFS_LINK_MAX == 65000 && PAGE_SIZE == 4096",
     )
     const VFS_MOUNT_FACT_10: bool = true;
+}
+
+// What is told to a file's watchers (notify.cee), and the events' values there.
+extern "C" {
+    fn notify_unmount(mnt: *mut mount);
 }
 
 // ---- The mount table (vfs_internal.h), the registry, the claims and the orphans (ADR 0080 §3.2) ----
@@ -916,6 +921,7 @@ unsafe fn teardown(mnt: *mut mount) -> i32 {
         x5.unmounted = true;
     }
     mutex_unlock(syncLock);
+    notify_unmount(mnt);
     let rootVn = Ptr.toBorrow(mnt as *mount).root;
     {
         let x6 = Ptr.toBorrowMut(mnt);

@@ -54,8 +54,9 @@ defaults listed in `api.md`.
 | `lock` | spinlock `"handles"`, taken `irqsave` |
 | `entries[HANDLE_TABLE_SIZE]` | 64 `struct handle_entry { obj, rights, flags }`, the slots while `more` is null; `obj == NULL` is free |
 | `more` | null, or the slots on the heap once the table has grown (`capacity` of them, which then hold every handle) |
-| `capacity` | the slots there are: 64 inline, then 128, 256, 512 or 1024 (`HANDLE_TABLE_MAX`); a handle at or past it is free |
+| `capacity` | the slots there are: 64 inline, then double each time, up to 65,536 (`HANDLE_TABLE_MAX`); a handle at or past it is free |
 | `count` | non-empty slots |
+| `lowest` | every slot below it is taken: where the search for a free one starts, so a process with thousands of descriptors does not look at all of them for each new one |
 | `limit` | `COSMO_RLIMIT_NOFILE`; `handle_install*` refuses at or above it |
 | `exiting` | set by `handle_table_destroy` before the slots are emptied |
 
@@ -112,7 +113,7 @@ handle names a terminal.
 - A table's life: `handle_table_init` when the process is built;
   `limit` set from the process's `COSMO_RLIMIT_NOFILE` (1024 by default),
   capped at `HANDLE_TABLE_MAX` (`kernel/process/process.c`, at process
-  creation and in the setrlimit path, where a value above 1024 is `-EINVAL`);
+  creation and in the setrlimit path, where a value above it is `-EINVAL`);
   `handle_close_on_exec` in `process_exec_images` after the point where only
   the exec'ing thread is left; `handle_table_destroy` from
   `process_last_thread_gone` (handles close at exit, not at reaping),
@@ -233,8 +234,9 @@ drop from 1. No measurement of these paths is recorded in this tree.
 
 Not implemented today:
 
-- Growth of a table beyond `HANDLE_TABLE_MAX` (1024): a flat array that
-  doubles stops there, and `COSMO_RLIMIT_NOFILE` above 1024 is `-EINVAL`.
+- Growth of a table beyond `HANDLE_TABLE_MAX` (65,536, 1 MiB of slots): a
+  flat array that doubles stops there, and `COSMO_RLIMIT_NOFILE` above it is
+  `-EINVAL`.
   Roadmap 2.0 MS1's two-level table is the way past it.
 - An open-file-description layer between a handle and its object:
   non-blocking mode is a property of the object (`set_nonblock`); a

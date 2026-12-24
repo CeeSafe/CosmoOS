@@ -49,6 +49,7 @@ extern "C" {
         obj: kobject;
         name: [u8; 8];
         mac: [u8; 6];
+        index: u32;
         ip4: netif_ip4;
     }
     // Declared by their first field, so the table's initialiser names it (gcc's -Wmissing-braces).
@@ -127,6 +128,12 @@ extern "C" {
     fn netparse_dhcp_bytes(dh: *u8, len: u32, op: u8, out: *mut u8) -> bool;
     @effects()
     fn netparse_dhcp_lease_bytes(dh: *u8, len: u32, out: *mut u8) -> bool;
+    @effects()
+    fn netparse_dhcp_opt(opts: *u8, len: u32, code: u8, olen: *mut u8) -> i32;
+    @effects()
+    fn ipv4_route_add(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -> i32;
+    @effects()
+    fn ipv4_routes_drop(index: u32, leaseOnly: bool);
 }
 
 // ---- dhcp.h, ether.h, ip.h, udp.h ----
@@ -162,6 +169,7 @@ const OPT_PARAMS: u8 = 55;
 const OPT_T1: u8 = 58;
 const OPT_T2: u8 = 59;
 const OPT_CLIENTID: u8 = 61;
+const OPT_ROUTES: u8 = 121; // classless static routes (RFC 3442)
 const OPT_END: u8 = 255;
 const DHCP_SPORT: u16 = 67;
 const DHCP_CPORT: u16 = 68;
@@ -212,6 +220,26 @@ static BROADCAST_MAC: [u8; 6] = [0xff; 6];
 
 /// One interface's client. `nif` is referenced while the slot is in use; `stopping` is dhcp_client_stop's: no more
 /// sends, no re-arm.
+/// A route a lease gives: to `dst` through `gateway`, or on the link when that is 0. Network order.
+struct LeaseRoute {
+    dst: u32;
+    mask: u32;
+    gateway: u32;
+}
+
+const LEASE_ROUTES: usize = 8;
+
+/// Option 121: the default's router apart, as the interface keeps it.
+struct LeaseRoutes {
+    list: [LeaseRoute; 8];
+    n: usize;
+    router: u32;
+}
+
+@constant
+fn noRoutes() -> LeaseRoutes =>
+    LeaseRoutes { list: [LeaseRoute { dst: 0, mask: 0, gateway: 0 }; 8], n: 0, router: 0 };
+
 struct Client {
     nif: *mut netif;
     in_use: AtomicBool;
@@ -228,6 +256,7 @@ struct Client {
     addr: u32;
     mask: u32;
     router: u32;
+    routes: LeaseRoutes; // option 121's
     dns: [u32; 3];
     ndns: u8;
     hostname: [u8; 64]; // option 12 as the ACK named it, or empty
@@ -244,8 +273,8 @@ struct Client {
 
 static mut CLIENTS: [Client; 4] = [Client {
     nif: 0 as *mut netif, in_use: AtomicBool.constant(false), stopping: false, state: 0, xid: 0, tries: 0,
-    next_ns: 0, start_ns: 0, req_ns: 0, offer_addr: 0, server: 0, addr: 0, mask: 0, router: 0, dns: [0; 3],
-    ndns: 0, hostname: [0; 64], lease_s: 0, t1_s: 0, t2_s: 0, t1_at: 0, t2_at: 0, end_at: 0, timer: timer {
+    next_ns: 0, start_ns: 0, req_ns: 0, offer_addr: 0, server: 0, addr: 0, mask: 0, router: 0,
+    routes: noRoutes(), dns: [0; 3], ndns: 0, hostname: [0; 64], lease_s: 0, t1_s: 0, t2_s: 0, t1_at: 0, t2_at: 0, end_at: 0, timer: timer {
         link: list_node { next: 0 as *mut list_node, prev: 0 as *mut list_node },
     },
     work: net_work {
@@ -426,15 +455,16 @@ unsafe fn send(nif: *mut netif, tx: borrow Tx) {
         o = putOpt4(frame, o, OPT_SERVERID, tx.server_opt);
     }
     frame[o] = OPT_PARAMS;
-    frame[o + 1] = 7;
+    frame[o + 1] = 8;
     frame[o + 2] = OPT_SUBNET;
-    frame[o + 3] = OPT_ROUTER;
-    frame[o + 4] = OPT_DNS;
-    frame[o + 5] = OPT_HOSTNAME;
-    frame[o + 6] = OPT_LEASE;
-    frame[o + 7] = OPT_T1;
-    frame[o + 8] = OPT_T2;
-    o = o + 9;
+    frame[o + 3] = OPT_ROUTES; // before the router (RFC 3442)
+    frame[o + 4] = OPT_ROUTER;
+    frame[o + 5] = OPT_DNS;
+    frame[o + 6] = OPT_HOSTNAME;
+    frame[o + 7] = OPT_LEASE;
+    frame[o + 8] = OPT_T1;
+    frame[o + 9] = OPT_T2;
+    o = o + 10;
     frame[o] = OPT_END;
     o = o + 1;
     while (o - dhAt < BOOTP_MIN) {
@@ -560,12 +590,14 @@ fn loseLease(c: borrow mut Client) {
     c.addr = 0;
     c.mask = 0;
     c.router = 0;
+    c.routes = noRoutes();
     c.ndns = 0;
     c.hostname[0] = 0;
     c.lease_s = 0;
     c.t1_s = 0;
     c.t2_s = 0;
     unsafe {
+        ipv4_routes_drop(Ptr.toBorrow(c.nif as *netif).index, true);
         netif_set_ipv4(c.nif, 0, 0, 0);
         arp_flush(c.nif);
     }
@@ -732,6 +764,65 @@ fn classMask(addr: u32) -> u32 {
     return swap32(if (a < 0x80000000) 0xff000000 else if (a < 0xc0000000) 0xffff0000 else 0xffffff00);
 }
 
+/// Option 121's routes: each a prefix length, as many bytes of the destination as that needs, and a router (0.0.0.0:
+/// the destination is on the link). False when the option is not whole routes; those past the first eight are not kept.
+fn classless(o: Slice<u8>, r: borrow mut LeaseRoutes) -> bool {
+    var at: usize = 0;
+    while (at < o.length) {
+        let bits = o[at] as u32;
+        let bytes = ((bits + 7) / 8) as usize;
+        if (bits > 32 || at + 1 + bytes + 4 > o.length) {
+            return false;
+        }
+        var dst = [0u8; 4];
+        dst[..bytes].copyFrom(o[at + 1..at + 1 + bytes]);
+        let gateway = word(o, at + 1 + bytes);
+        at = at + 1 + bytes + 4;
+        if (bits == 0) {
+            r.router = if (r.router == 0) gateway else r.router;
+        } else if (r.n < LEASE_ROUTES) {
+            let mask = swap32(0xffffffff << (32 - bits));
+            r.list[r.n] = LeaseRoute { dst: word(dst[..], 0) & mask, mask: mask, gateway: gateway };
+            r.n = r.n + 1;
+        }
+    }
+    return at != 0;
+}
+
+fn sameRoutes(a: borrow LeaseRoutes, b: borrow LeaseRoutes) -> bool {
+    var same = a.n == b.n;
+    for (i in 0..LEASE_ROUTES) {
+        same = same && a.list[i].dst == b.list[i].dst && a.list[i].mask == b.list[i].mask &&
+            a.list[i].gateway == b.list[i].gateway;
+    }
+    return same;
+}
+
+/// The lease's routes in place of those it gave before, the ones on the link first: a router may be reached by one.
+/// Under the client's lock, the address set.
+/// Safety: `c.nif` is referenced while the slot is in use.
+unsafe fn setRoutes(c: borrow mut Client) {
+    let index = Ptr.toBorrow(c.nif as *netif).index;
+    ipv4_routes_drop(index, true);
+    var refused: u64 = 0;
+    for (pass in 0..2usize) {
+        for (i in 0..c.routes.n) {
+            let r = borrow c.routes.list[i];
+            if ((r.gateway == 0) == (pass == 0) && ipv4_route_add(r.dst, r.mask, r.gateway, index, true) != 0) {
+                refused = refused + 1;
+            }
+        }
+    }
+    if (refused != 0) {
+        var buffer: [u8; 128] = [0; 128];
+        var line = TextWriter.create(mut buffer[..]);
+        prefix(mut line, c.nif as *netif);
+        line.decimal(refused);
+        line.text(" of the lease's routes not added");
+        KernelLog.send(LogLevel.Warn, line);
+    }
+}
+
 /// An ACK: take the lease (under the client's lock). False when it is unusable.
 ///
 /// The lease's parameters, decoded (netparse_dhcp_lease): false for an ACK with no address or no lease time (RFC 2131
@@ -746,7 +837,19 @@ unsafe fn bindLease(c: borrow mut Client, dh: *u8, dhlen: u32) -> bool {
     let yi = word(ls[..], 0);
     let lease = be32(ls[..], 4);
     let mask = if ((ls[16] & 1) != 0) word(ls[..], 8) else classMask(yi);
-    let router = if ((ls[16] & 2) != 0) word(ls[..], 12) else 0; // the first router
+    var router = if ((ls[16] & 2) != 0) word(ls[..], 12) else 0; // the first router
+    // Option 121 stands in place of option 3, its default route with it (RFC 3442).
+    var routes = noRoutes();
+    var ol: u8 = 0;
+    let at = netparse_dhcp_opt(dh.add(DHCP_FIXED), dhlen - DHCP_FIXED_LEN, OPT_ROUTES, borrow mut ol as *mut u8);
+    if (at >= 0) {
+        if (classless(Slice.fromRaw(dh.add(DHCP_FIXED + truncate<usize>(at)), ol as usize), mut routes)) {
+            router = routes.router;
+        } else {
+            routes = noRoutes();
+        }
+    }
+    let rerouted = !sameRoutes(borrow routes, borrow c.routes);
     let ndns = ls[17];
     for (i in 0..ndns as usize) {
         c.dns[i] = word(ls[..], 18 + 4 * i);
@@ -788,6 +891,10 @@ unsafe fn bindLease(c: borrow mut Client, dh: *u8, dhlen: u32) -> bool {
     if (changed) {
         netif_set_ipv4(c.nif, yi, mask, router);
         arp_flush(c.nif); // neighbours learned under the old address or router
+    }
+    if (changed || rerouted) {
+        c.routes = routes;
+        setRoutes(c);
     }
     return true;
 }
@@ -1083,6 +1190,8 @@ unsafe fn stop(nif: *mut netif) {
     s = spin_lock_irqsave(tableLock());
     let cs = spin_lock_irqsave(lockOf(cp));
     let c = Ptr.toBorrowMut(cp);
+    c.routes = noRoutes();
+    ipv4_routes_drop(Ptr.toBorrow(nif as *netif).index, true);
     c.in_use.storeWith(false, StoreOrdering.Release);
     c.nif = 0 as *mut netif;
     spin_unlock_irqrestore(lockOf(cp), cs);

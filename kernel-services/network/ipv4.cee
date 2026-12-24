@@ -122,6 +122,8 @@ extern "C" {
     fn netif_loopback() -> *mut netif;
     fn netif_connected(dst: u32) -> *mut netif;
     fn netif_default_ipv4() -> *mut netif;
+    fn netif_find_index(index: u32) -> *mut netif;
+    fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_list(out: *mut netif_info, max: u32) -> u32;
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
@@ -195,6 +197,7 @@ const IPV4_PMTU_TTL_NS: u64 = 600 * 1000000000;
 const IPV4_PMTU_MIN: u32 = 576;
 const IPV4_RTF_UP: u32 = 1;
 const IPV4_RTF_GATEWAY: u32 = 2;
+const IPV4_RTF_HOST: u32 = 4;
 const NETIF_MAX: u32 = 32;
 /// netif.h's flags; mbuf.h's; fw.h's FW_DROP; errno.h's codes.
 const NETIF_UP: u32 = 1;
@@ -208,6 +211,10 @@ const NET_CSUM_TX: u16 = 3;
 const FW_DROP: u32 = 0;
 const EPERM: i32 = 1;
 const ENOMEM: i32 = 12;
+const ESRCH: i32 = 3;
+const EEXIST: i32 = 17;
+const EINVAL: i32 = 22;
+const ENOSPC: i32 = 28;
 const EMSGSIZE: i32 = 90;
 const ENETUNREACH: i32 = 101;
 const ECONNREFUSED: i32 = 111;
@@ -465,8 +472,158 @@ fn plateauBelow(length: u32) -> u32 {
 
 // ---- Routing ----
 
+/// A route someone added (`route add`, a lease's option 121): to `dst`/`mask` through `gateway`, or on interface
+/// `index`'s link when that is 0. Network byte order.
+struct Route {
+    dst: u32;
+    mask: u32;
+    gateway: u32;
+    index: u32;  // 0: a free slot
+    lease: bool; // its interface's DHCP lease gave it, and takes it away
+}
+
+const ADDED_MAX: usize = 32;
+
+@constant
+fn noRoute() -> Route => Route { dst: 0, mask: 0, gateway: 0, index: 0, lease: false };
+
+static ADDED: IrqSpinLock<[Route; 32]> = IrqSpinLock<[Route; 32]>.constant(
+    "ipv4-routes\0".ptr as *CChar,
+    [noRoute(); 32],
+);
+/// How many there are: a datagram looks at the table only when there are any.
+static ADDED_COUNT: AtomicU32 = AtomicU32.constant(0);
+
+fn hostOrder(v: u32) -> u32 => (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
+
+/// The added route `dst` takes, the longest prefix of those that hold it; `index` 0 for none.
+fn addedFor(dst: u32) -> Route {
+    var best = noRoute();
+    if (ADDED_COUNT.loadWith(LoadOrdering.Acquire) == 0) {
+        return best;
+    }
+    var guard = ADDED.lock();
+    let t = guard.data();
+    for (i in 0..ADDED_MAX) {
+        let r = borrow t[i];
+        if (r.index != 0 && ((dst ^ r.dst) & r.mask) == 0 &&
+            (best.index == 0 || hostOrder(r.mask) > hostOrder(best.mask))) {
+            best = *r;
+        }
+    }
+    return best;
+}
+
+/// Whether an added route without a gateway puts `addr` on the link of interface `index`.
+fn addedLink(index: u32, addr: u32) -> bool {
+    let r = addedFor(addr);
+    return r.index == index && r.gateway == 0;
+}
+
+/// Whether the added route is the better one for a destination that an interface's own subnet, of prefix `mask`, holds
+/// too: a longer prefix wins, and the subnet wins a tie.
+fn beats(r: borrow Route, mask: u32) -> bool => r.index != 0 && hostOrder(r.mask) > hostOrder(mask);
+
+/// Adds a route: -EINVAL for a destination with bits outside its mask, or a mask that is none; -ENETUNREACH for a
+/// gateway not on the link of interface `index`, or of any for 0; -EEXIST; -ENOSPC. To 0.0.0.0/0 it is the default,
+/// which is the interface's gateway.
+/// Safety: thread context.
+@export("ipv4_route_add")
+unsafe fn routeAdd(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -> i32 {
+    let m = hostOrder(mask) ^ 0xffffffff;
+    if ((dst & (mask ^ 0xffffffff)) != 0 || (m & m.wrappingAdd(
+        1,
+    )) != 0 || (gateway == 0 && (index == 0 || mask == 0))) {
+        return -EINVAL;
+    }
+    let nif = if (index != 0) netif_find_index(index) else netif_connected(gateway);
+    if (nif.isNull()) {
+        return -ENETUNREACH;
+    }
+    var rc: i32 = 0;
+    let onLink = gateway == 0 || addedLink(Ptr.toBorrow(nif).index, gateway) ||
+        (addrOf(nif) != 0 && maskOf(nif) != 0 && ((gateway ^ addrOf(nif)) & maskOf(nif)) == 0);
+    if (!onLink || (flagsOf(
+        nif,
+    ) & NETIF_LOOPBACK) != 0 || gateway == BROADCAST || (gateway != 0 && gateway == addrOf(nif))) {
+        rc = -ENETUNREACH;
+    } else if (mask == 0) {
+        if (gatewayOf(nif) != 0) {
+            rc = -EEXIST;
+        } else {
+            netif_set_ipv4(nif, addrOf(nif), maskOf(nif), gateway);
+        }
+    } else {
+        rc = keep(Route { dst: dst, mask: mask, gateway: gateway, index: Ptr.toBorrow(nif).index, lease: lease });
+    }
+    put(nif);
+    return rc;
+}
+
+fn keep(r: Route) -> i32 {
+    var guard = ADDED.lock();
+    let t = guard.data();
+    var free: usize? = null;
+    for (i in 0..ADDED_MAX) {
+        if (t[i].index == 0) {
+            free = free ?? i;
+        } else if (t[i].dst == r.dst && t[i].mask == r.mask) {
+            return -EEXIST;
+        }
+    }
+    let at = free ?? { return -ENOSPC; };
+    t[at] = r;
+    let _ = ADDED_COUNT.fetchAdd(1);
+    return 0;
+}
+
+/// Takes a route away: the one to `dst`/`mask`, through `gateway` and on interface `index` where those are not 0. To
+/// 0.0.0.0/0 it is a default, an interface's gateway. -ESRCH for none, and for an interface's own subnet, which goes with
+/// its address.
+/// Safety: thread context.
+@export("ipv4_route_del")
+unsafe fn routeDel(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
+    if (mask == 0 && dst == 0) {
+        let nif = if (index != 0) netif_find_index(index) else netif_default_ipv4();
+        if (nif.isNull()) {
+            return -ESRCH;
+        }
+        let has = gatewayOf(nif) != 0 && (gateway == 0 || gateway == gatewayOf(nif));
+        if (has) {
+            netif_set_ipv4(nif, addrOf(nif), maskOf(nif), 0);
+        }
+        put(nif);
+        return if (has) 0 else -ESRCH;
+    }
+    var guard = ADDED.lock();
+    let t = guard.data();
+    for (i in 0..ADDED_MAX) {
+        let r = borrow t[i];
+        if (r.index != 0 && r.dst == dst && r.mask == mask && (gateway == 0 || r.gateway == gateway) &&
+            (index == 0 || r.index == index)) {
+            t[i] = noRoute();
+            let _ = ADDED_COUNT.fetchSub(1);
+            return 0;
+        }
+    }
+    return -ESRCH;
+}
+
+/// Every added route of interface `index`, or only those its lease gave.
+@export("ipv4_routes_drop")
+fn routesDrop(index: u32, leaseOnly: bool) {
+    var guard = ADDED.lock();
+    let t = guard.data();
+    for (i in 0..ADDED_MAX) {
+        if (t[i].index == index && index != 0 && (t[i].lease || !leaseOnly)) {
+            t[i] = noRoute();
+            let _ = ADDED_COUNT.fetchSub(1);
+        }
+    }
+}
+
 /// A referenced interface (netif_put when done) or NULL: the loopback for 127/8 and our addresses, a connected subnet
-/// (the longest prefix), else the default.
+/// or an added route (the longest prefix of them all), else the default.
 /// Safety: the registry's references are given back by the caller.
 @export("ipv4_route")
 unsafe fn route(dst: u32) -> *mut netif {
@@ -474,6 +631,19 @@ unsafe fn route(dst: u32) -> *mut netif {
         return netif_loopback();
     }
     let nif = netif_connected(dst);
+    let added = addedFor(dst);
+    if (added.index != 0 && (nif.isNull() || beats(borrow added, maskOf(nif)))) {
+        let through = netif_find_index(added.index);
+        if (!through.isNull() && (flagsOf(through) & NETIF_UP) != 0) {
+            if (!nif.isNull()) {
+                put(nif);
+            }
+            return through;
+        }
+        if (!through.isNull()) {
+            put(through); // down: what routes there without it
+        }
+    }
     if (!nif.isNull()) {
         return nif;
     }
@@ -490,7 +660,7 @@ fn copyName(to: borrow mut [u8; 8], from: borrow [u8; 8]) {
     }
 }
 
-/// The routing table as routes: the default through its gateway, then each connected subnet.
+/// The routing table as routes: the default through its gateway, then each connected subnet, then the added ones.
 /// Safety: `out` points to `max` writable records.
 @export("ipv4_route_list")
 unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
@@ -544,6 +714,33 @@ unsafe fn routeList(out: *mut ipv4_route_info, max: u32) -> u32 {
         o.src = f.addr;
         o.flags = IPV4_RTF_UP;
         n += 1;
+    }
+    {
+        var guard = ADDED.lock();
+        let t = guard.data();
+        for (k in 0..ADDED_MAX) {
+            let r = borrow t[k];
+            i = 0;
+            while (r.index != 0 && i < listed && n < max) {
+                let f = Ptr.toBorrow(ifs.offset(i as isize) as *netif_info);
+                i += 1;
+                if (f.index != r.index || (f.flags & NETIF_UP) == 0) {
+                    continue;
+                }
+                let o = Ptr.toBorrowMut(out.offset(n as isize));
+                var name = [0u8; 8];
+                copyName(mut name, borrow f.name);
+                o.ifname = name;
+                o.dst = r.dst;
+                o.mask = r.mask;
+                o.gateway = r.gateway;
+                o.src = f.addr;
+                o.flags = IPV4_RTF_UP | (if (r.gateway != 0) IPV4_RTF_GATEWAY else 0) |
+                    (if (r.mask == BROADCAST) IPV4_RTF_HOST else 0);
+                n += 1;
+                break;
+            }
+        }
     }
     kfree(ifs as *mut void);
     return n;
@@ -605,7 +802,7 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
 }
 
 /// The header in front of `packet` (`src` already the address for the wire), then out through the loopback, or ARP and
-/// Ethernet to the destination on the link or to the gateway.
+/// Ethernet to the destination on the link, to an added route's gateway or to the interface's.
 /// Safety: `nif` is referenced by the caller; `packet` is handed over.
 unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
     let total = Ptr.toBorrow(packet).pkt.len as u64 + IPV4_HLEN as u64;
@@ -643,7 +840,10 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
     }
     var nextHop = dst;
     let onLink = ((dst ^ addrOf(nif)) & maskOf(nif)) == 0 || dst == BROADCAST;
-    if (!onLink) {
+    let added = addedFor(dst);
+    if (added.index == Ptr.toBorrow(nif).index && (!onLink || beats(borrow added, maskOf(nif)))) {
+        nextHop = if (added.gateway != 0) added.gateway else dst;
+    } else if (!onLink) {
         let gateway = gatewayOf(nif);
         if (gateway == 0) {
             count(borrow TX_NO_ROUTE);

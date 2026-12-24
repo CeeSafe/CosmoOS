@@ -72,13 +72,13 @@ static bool paging_off_is_translated(void)
     if (vm_create(0, HV_VM_MEM_MAX, &vm))   /* the kernel's own self-check VM */
         return false;
 #if defined(ARCH_AARCH64)
-    /* The same question in this architecture's terms: a guest with its
-     * MMU off, one instruction at a guest-physical address the host does
-     * not have there, reaching WFI. */
-    static const uint32_t wfi = 0xD503207Fu;
+    /* The same question in this architecture's terms: a guest with its MMU off,
+     * at a guest-physical address the host does not have, reaching WFI, and going
+     * back to it: a WFI that finds an interrupt pending does not exit (VIRT-10). */
+    static const uint32_t wfi[] = { 0xD503207Fu, 0x17FFFFFFu };
     const uint32_t want_kind = COSMO_VM_EXIT_WFI;
     const uint64_t want_pc = SELFCHECK_GPA + 4;
-    if (vm_mem_add(vm, SELFCHECK_GPA, 0x1000) || vm_mem_write(vm, SELFCHECK_GPA, &wfi, sizeof(wfi)) ||
+    if (vm_mem_add(vm, SELFCHECK_GPA, 0x1000) || vm_mem_write(vm, SELFCHECK_GPA, wfi, sizeof(wfi)) ||
         vcpu_create(vm, 0, &v))
         goto out;
     struct cosmo_vcpu_regs regs;

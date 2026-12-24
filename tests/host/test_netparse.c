@@ -264,6 +264,26 @@ static void test_tcp(void)
     static const uint8_t cut[] = { 1, 2 };                          /* a kind with no length byte */
     EXPECT(netparse_tcp_mss(cut, 2, 1220) == 1220);
     EXPECT(netparse_tcp_mss(mss, 0, 777) == 777);
+
+    /* A SYN's window scale and its word on selective acknowledgement (RFC 7323, RFC 2018). */
+    static const uint8_t syn[] = { 2, 4, 0x05, 0xb4, 1, 1, 4, 2, 1, 3, 3, 7 }, deep[] = { 3, 3, 15, 0 };
+    static const uint8_t odd_scale[] = { 3, 4, 7, 7 }, after[] = { 0, 3, 3, 7, 4, 2 };
+    EXPECT(netparse_tcp_syn(syn, sizeof(syn)) == 256 + 7);
+    EXPECT(netparse_tcp_syn(syn, 8) == 256 + 255);           /* cut off before the scale */
+    EXPECT(netparse_tcp_syn(deep, sizeof(deep)) == 14);      /* more than 14 is read as 14 */
+    EXPECT(netparse_tcp_syn(odd_scale, 4) == 255);
+    EXPECT(netparse_tcp_syn(after, sizeof(after)) == 255);   /* behind the end of the list */
+    EXPECT(netparse_tcp_syn(syn, 0) == 255);
+
+    /* Selective acknowledgement's blocks. */
+    static const uint8_t sack[] = { 1, 1, 5, 18, 0, 0, 0, 1, 0, 0, 0, 2, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 9 };
+    static const uint8_t uneven[] = { 5, 12, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0 }, none[] = { 5, 2, 1, 1 };
+    uint32_t w[8] = { 0 };
+    EXPECT(netparse_tcp_sack(sack, sizeof(sack), w) == 2 && w[0] == 1 && w[1] == 2 && w[2] == 0xffffffffu && w[3] == 9);
+    EXPECT(netparse_tcp_sack(sack, sizeof(sack) - 1, w) == 0);   /* longer than the options */
+    EXPECT(netparse_tcp_sack(uneven, sizeof(uneven), w) == 0);
+    EXPECT(netparse_tcp_sack(none, sizeof(none), w) == 0);
+    EXPECT(netparse_tcp_sack(syn, sizeof(syn), w) == 0);
 }
 
 /* A DHCP message: the BOOTP header, the cookie, then `opts` (n bytes). */

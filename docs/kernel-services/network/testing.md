@@ -110,7 +110,7 @@ seventh TCP segment that carries data, and repeats the 1 MiB IPv4
 transfer; the transfer completes byte-exact, `g_dropped > 0` and
 `retransmits` grew (log: `dropped N data segments, N
 retransmissions`). Exercises RTO retransmission, fast retransmit and
-the acknowledge-and-drop handling of out-of-order data.
+the recovery from a loss.
 
 **`net-harness`**: skips with a log line unless fw_cfg carries
 `opt/cosmo/nettest`. Otherwise requires `eth0` with an IPv4 address,
@@ -1184,6 +1184,40 @@ two defects, both fixed:
 
 `tools/net-fuzz-probe.py --old pf-clear|tap-release-order` puts each one
 back. `tools/fuzz-coverage.py` reports a target's line coverage by file.
+
+## Over a link (`tests/host/test_tcp_link.c`)
+
+Both ends of a connection on the host tests' stack: every frame the client
+sends comes back as the peer's, across a link of the test's with a rate, a
+delay, a queue and losses, on the shim's clock. Each transfer is checked byte
+for byte, for its rate on that clock, for the timeouts it took, and for
+leaving nothing behind. `TCP_LINK_MEASURE=1` leaves the last two bounds out,
+to measure another version's TCP; this is main before and after 2026-12-23:
+
+| Link | before, kB/s | after |
+|---|---|---|
+| 100 Mbit/s, 40 ms round trip | 1,588 | 11,013 |
+| 1 Gbit/s, 20 ms | 3,199 | 104,841 |
+| 1 Gbit/s, 0.2 ms | 118,429 | 118,633 |
+| 10 Mbit/s, 2 ms, a queue of 32 | 930 | 1,186 |
+| 100 Mbit/s, 40 ms, one in 1,000 lost | 1,081 | 3,758 |
+| 100 Mbit/s, 10 ms, one in 100 lost | 1,373 | 1,713 |
+| 100 Mbit/s, 40 ms, 20 in a row lost | 1,463 | 9,915 |
+| 100 Mbit/s, 40 ms, 20 of the last 30 lost | 1,302 | 6,556 |
+| 100 Mbit/s, 2 ms, one in 20 lost | 398 | 1,321 |
+| 100 Mbit/s, 10 ms, one in 100 is 3 ms late | 2,140 | 1,995 |
+| a peer without the options, 40 ms | 1,561 | 1,582 |
+| the same, 20 in a row lost, 10 ms | 4,952 | 5,395 |
+
+`tcp-ranges` holds the sets of sequence numbers, and what a sender does with
+them, to a model with one flag a byte; `tcp-ring` a ring that grows while it
+is used to a plain array.
+
+**Against Linux** (`tools/tcp-linux-peer.py`). The same stack
+(`tests/host/tcp_peer.c`, `make out/x86_64-debug/host/tcp_peer`) on a TAP
+device, the machine's own kernel at the other end, frames held and lost
+between them. It needs Linux and root, and no CI job runs it. It is what
+found that a recovery stopped once the FIN was out.
 
 ## The decoders (`tests/host/test_netparse.c`)
 

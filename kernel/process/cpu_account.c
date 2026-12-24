@@ -18,6 +18,7 @@
 #include <kernel/cputime.h>
 #include <kernel/list.h>
 #include <kernel/process.h>
+#include <kernel/ptimer_types.h>
 #include <kernel/sched.h>
 #include <kernel/signal.h>
 #include <kernel/spinlock.h>
@@ -50,6 +51,7 @@ void process_cputime_tick(const struct arch_trap_frame *frame)
         send_timer_signal(p, SIGVTALRM);
     if (due & CPUTIME_DUE_PROF)
         send_timer_signal(p, SIGPROF);
+    ptimers_tick(p, t);
 }
 
 /* Under p->lock: the run time of every thread the process has had, with

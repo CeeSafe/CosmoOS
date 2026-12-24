@@ -24,8 +24,6 @@
 
 #include <uapi/cosmo/syscall.h>
 
-#define SPAWN_IMAGE_MAX (16u << 20)
-
 static const char *basename_of(const char *path)
 {
     const char *b = path;
@@ -68,8 +66,8 @@ static bool may_set_cred(const struct credentials *c, uint32_t uid, uint32_t gid
 }
 
 /* Look `path` up from the caller's directory, require a regular file the
- * caller may execute, and read it whole into a kernel buffer the caller
- * frees with vm_kernel_free.
+ * caller may execute, and read what decides its loading into a kernel
+ * buffer the caller frees with vm_kernel_free (execread.cee).
  *
  * It took the calling process as a parameter to reach `cur->cwd`. It asks
  * `process_cwd_get()` instead, which is the calling process by
@@ -118,44 +116,15 @@ static int read_executable_named(const char *path, struct process_image *img)
     }
     /* The loader maps this file's pages rather than copying them, so the
      * image keeps a reference of its own for the load's duration
-     * (docs/audit/next-subsystem-elf-shared-text.md). Taken before the
-     * open, which consumes the lookup's. */
-    vnode_get(exe);
-    struct file *f;
-    rc = vfs_open_vnode(exe, COSMO_O_RDONLY, &f);   /* consumes the reference */
+     * (docs/audit/next-subsystem-elf-shared-text.md): the lookup's. */
+    struct cosmo_stat st;
+    vnode_stat(exe, &st);
+    rc = exec_image_read(exe, st.size, &img->data);
     if (rc) {
         vnode_put(exe);
         return rc;
     }
-    struct cosmo_stat st;
-    file_stat(f, &st);
-    if (st.size == 0 || st.size > SPAWN_IMAGE_MAX) {
-        file_put(f);
-        vnode_put(exe);
-        return -ENOEXEC;
-    }
-    size_t size = (size_t)st.size;
-    vaddr_t image = vm_kernel_alloc((size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1), VM_KALLOC_POPULATE,
-                                    VM_PROT_RW);
-    if (image == 0) {
-        file_put(f);
-        vnode_put(exe);
-        return -ENOMEM;
-    }
-    size_t got = 0;
-    while (got < size) {
-        int64_t n = file_pread(f, (uint8_t *)image + got, size - got, got);
-        if (n <= 0) {
-            vm_kernel_free(image);
-            file_put(f);
-            vnode_put(exe);
-            return n < 0 ? (int)n : -EIO;
-        }
-        got += (size_t)n;
-    }
-    file_put(f);
-    img->data = (const void *)image;
-    img->size = size;
+    img->size = (size_t)st.size;
     img->vn = exe;   /* released at out_exe / the interp block in process_spawn,
                       * on every path out, whether or not the loader shared
                       * anything: a mapping that shares takes its own. */

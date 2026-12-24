@@ -200,6 +200,7 @@ extern "C" {
     const SIGSRC_FAULT: u32 = 2;
     const SIGSRC_KERNEL: u32 = 3;
     const SIGSRC_CHILD: u32 = 4;
+    const SIGSRC_TIMER: u32 = 5;
     const SA_ONSTACK: u64 = 0x08000000;
     const SA_RESTORER: u64 = 0x04000000;
     const SIGSEGV: i32 = 11;
@@ -815,6 +816,9 @@ const FPSIMD_SIZE: usize = 528;
 /// The FXSAVE image an x86-64 frame points at.
 const X86_FX_SIZE: usize = 512;
 
+/// Linux's SI_TIMER: a timer_create timer's signal.
+const LX_SI_TIMER: i32 = -2;
+
 fn fillSiginfo(info: borrow Info) -> SigInfo {
     var si = SigInfo { signo: info.sig, errno: 0, code: LX_SI_KERNEL, pad: 0, u: [0u32; 28] };
     if (info.source == SIGSRC_USER || info.source == SIGSRC_TKILL) {
@@ -834,6 +838,12 @@ fn fillSiginfo(info: borrow Info) -> SigInfo {
         si.u[0] = info.senderPid;
         si.u[1] = info.senderUid;
         si.u[2] = truncate<u32>(info.status);
+    } else if (info.source == SIGSRC_TIMER) {
+        si.code = LX_SI_TIMER;
+        si.u[0] = info.senderPid; // the timer's id, its overruns, the value it was made with
+        si.u[1] = truncate<u32>(info.status);
+        si.u[2] = truncate<u32>(info.faultAddr);
+        si.u[3] = truncate<u32>(info.faultAddr >> 32);
     }
     return si;
 }

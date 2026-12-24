@@ -250,6 +250,67 @@ fn tcpMss(o: Slice<u8>, dflt: u16) -> u16 {
     return dflt;
 }
 
+/// Where option `kind` with `len` bytes in all, or any length for 0, is in the options: its first byte. The walk is
+/// tcpMss's.
+fn tcpOption(o: Slice<u8>, kind: u8, len: usize) -> usize? {
+    var i: usize = 0;
+    while (i < o.length) {
+        let k = o[i];
+        if (k == 0) {
+            return null;
+        }
+        if (k == 1) {
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= o.length) {
+            return null;
+        }
+        let n = o[i + 1] as usize;
+        if (n < 2 || n > o.length - i) {
+            return null;
+        }
+        if (k == kind && (len == 0 || n == len)) {
+            return i;
+        }
+        i += n;
+    }
+    return null;
+}
+
+/// A SYN's window scale (RFC 7323, kind 3; at most 14, as the RFC has a larger one read; 255 for none) and, 256 added,
+/// whether it permits selective acknowledgement (RFC 2018, kind 4).
+fn tcpSyn(o: Slice<u8>) -> u32 {
+    var v: u32 = 255;
+    match (tcpOption(o, 3, 3)) {
+        Some(at) => { v = if (o[at + 2] > 14) 14 else o[at + 2] as u32; }
+        null => {}
+    }
+    match (tcpOption(o, 4, 2)) {
+        Some(at) => { v += 256; }
+        null => {}
+    }
+    return v;
+}
+
+/// The blocks of a selective acknowledgement (kind 5), as pairs of from and to: how many, 0 for a length that is no
+/// whole number of them.
+fn tcpSack(o: Slice<u8>, out: borrow mut [u32; 8]) -> u32 {
+    match (tcpOption(o, 5, 0)) {
+        Some(at) => {
+            let bytes = o[at + 1] as usize - 2;
+            if (bytes % 8 != 0 || bytes > 32) {
+                return 0;
+            }
+            for (k in 0..bytes / 4) {
+                out[k] = be32(o, at + 2 + 4 * k);
+            }
+            return truncate<u32>((bytes / 8) as u64);
+        }
+        null => { return 0; }
+    }
+}
+
 // --- DHCP and DNS ---------------------------------------------------------------------------------------------------
 
 /// Where option `code` is in the options `o`: its value's offset, with its length in `olen`. The walk stops at the end
@@ -710,6 +771,15 @@ unsafe fn tcpC(hdr: *u8, segLen: u32, out: *mut netparse_tcp) -> bool {
 /// Safety: `opts` points to `optlen` readable bytes (at most 40: the header's options).
 @export("netparse_tcp_mss")
 unsafe fn tcpMssC(opts: *u8, optlen: u32, dflt: u16) -> u16 => tcpMss(Slice.fromRaw(opts, optlen as usize), dflt);
+
+/// Safety: `opts` points to `optlen` readable bytes (at most 40), `out` to eight words.
+@export("netparse_tcp_sack")
+unsafe fn tcpSackC(opts: *u8, optlen: u32, out: *mut u32) -> u32 =>
+    tcpSack(Slice.fromRaw(opts, optlen as usize), Ptr.toBorrowMut(out as *mut [u32; 8]));
+
+/// Safety: as netparse_tcp_mss.
+@export("netparse_tcp_syn")
+unsafe fn tcpSynC(opts: *u8, optlen: u32) -> u32 => tcpSyn(Slice.fromRaw(opts, optlen as usize));
 
 /// Safety: `opts` points to `len` readable bytes and `olen` is writable.
 @export("netparse_dhcp_opt")

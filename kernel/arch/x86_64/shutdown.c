@@ -4,7 +4,7 @@
  * QEMU's isa-debug-exit device (enabled by scripts/qemu-run.sh at port
  * 0xF4) terminates the emulator with status (value << 1) | 1. On hardware
  * or an emulator without the device the port write is ignored and we
- * return so the caller can halt.
+ * return, and arch_power_off (poweroff.cee) turns the machine off.
  *
  * arch_restart (shell completeness S5) resets the machine the ways Linux's
  * x86 reboot tries them, each given time to act: the FADT's reset register
@@ -24,12 +24,6 @@
 void arch_emulator_exit(unsigned code)
 {
     outl(QEMU_DEBUG_EXIT_PORT, code);
-}
-
-/* ACPI S5 needs the SLP_TYP values of the DSDT's \_S5 object, which
- * needs an AML interpreter: nothing to do yet, and the caller halts. */
-void arch_power_off(void)
-{
 }
 
 /* About 50 ms: each io_wait is one write to port 0x80, about 1 us. */

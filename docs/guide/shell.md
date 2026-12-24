@@ -93,8 +93,8 @@ cosmo$ id
 uid=0(root) gid=0(root)...
 cosmo$ uname -s -m
 Linux ...
-cosmo$ ls /
-bin   boot  dev   etc   lib   mnt   proc  root  run   sbin  tmp   usr   var
+cosmo$ echo /*
+/bin /boot /dev /etc /home /lib /mnt /proc /root /run /sbin /tmp /usr /var
 ```
 
 `uname` says `Linux`: BusyBox is a static Linux program, and CosmoOS
@@ -115,22 +115,23 @@ cosmo$ ls /bin
 ...wget...
 ```
 
-The applets are `sh` (ash) and `[ arp awk base64 basename bunzip2 bzip2
-cal cat chgrp chmod chown cksum clear cmp comm cp cut date dd df diff
-dirname du echo env expr false find fold free grep gunzip gzip head
-hexdump hostname id ifconfig install kill killall less ln logger ls md5sum
-mkdir mktemp more mv netstat nl nohup nslookup od paste pgrep pidof ping pkill poweroff
-printf ps pwd readlink realpath rev rm rmdir route sed seq setsid
-sha256sum sleep sort split stat strings stty su tac tail tar tee test
-time timeout top touch tr true tty uname uniq unxz unzip uptime vi watch
-wc wget which whoami xargs xz yes zcat` (`ports/busybox/applets`; `xz`
+The applets are `sh` (ash) and `[ addgroup adduser adjtimex arp awk
+base64 basename bunzip2 bzip2 cal cat chgrp chmod chown cksum clear cmp
+comm cp crond crontab cut date dd delgroup deluser df diff dirname du
+echo env expr false find fold free grep gunzip gzip head hexdump
+hostname id ifconfig install kill killall less ln logger ls md5sum mkdir
+mktemp more mv netstat nl nohup nslookup od paste pgrep pidof ping pkill
+poweroff printf ps pwd readlink realpath rev rm rmdir route sed seq
+setsid sha256sum sleep sort split stat strings stty su tac tail tar tee
+test time timeout top touch tr true tty uname uniq unxz unzip uptime vi
+watch wc wget which whoami xargs xz yes zcat` (`ports/busybox/applets`; `xz`
 decompresses only); `/sbin` holds CosmoOS's own `cosmo-install`, `dmesg`,
 `fsctl`, `hostname`, `ip`, `kill`, `mount`, `netcfg`, `pkg`, `priv`,
 `ps`, `svc`, `syslogd`, `sysctl`, `umount` and `vmctl` (`/bin` comes
 first in `PATH`, so `ps`, `kill` and `hostname` are BusyBox's unless
 named by path). ash keeps your command history
-in `/root/.ash_history`, and `logger` writes to the kernel's log, which
-`dmesg` shows.
+in `/root/.ash_history`, and `logger` writes to the
+[system log](accounts.md#the-system-log).
 
 Files you write are on the disk and stay there:
 
@@ -163,7 +164,7 @@ cosmo$ jobs
 ## What is missing compared with Linux
 
 The shell and its applets behave as on Linux, but the system around them
-is smaller. Among what you will notice: no `ping6`; no `/sys`; one user, root; no swap. [Known limitations](limitations.md) has the full
+is smaller. Among what you will notice: no `ping6`; no swap; no `sudo`. [Known limitations](limitations.md) has the full
 list.
 
 Power off with `poweroff`, which works from any shell; QEMU exits once
