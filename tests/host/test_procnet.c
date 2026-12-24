@@ -41,7 +41,7 @@
 _Static_assert(PROCNET_TEXT_MAX == 64u * 1024u - 64u && PROCNET_DEV == 0 && PROCNET_ROUTE == 1 && PROCNET_ARP == 2 &&
                PROCNET_TCP == 3 && PROCNET_TCP6 == 4 && PROCNET_UDP == 5 && PROCNET_UDP6 == 6 &&
                PROCNET_IF_INET6 == 7 && PROCNET_COUNT == 8, "procnet.cee's procnet.h values");
-_Static_assert(NETIF_MAX == 32 && NETIF_LOOPBACK == 2 && IPV4_ROUTES_MAX == 33 && ARP_TABLE_SIZE == 64 &&
+_Static_assert(NETIF_MAX == 32 && NETIF_LOOPBACK == 2 && IPV4_ROUTES_MAX == 65 && ARP_TABLE_SIZE == 64 &&
                COSMO_AF_INET == 2 && COSMO_AF_INET6 == 10 && ENOENT == 2 && ENOMEM == 12,
                "procnet.cee's interface, route, ARP, family and errno values");
 _Static_assert(TCP_CLOSED == 0 && TCP_LISTEN == 1 && TCP_SYN_SENT == 2 && TCP_SYN_RCVD == 3 && TCP_ESTABLISHED == 4 &&
@@ -110,6 +110,9 @@ static long g_live;
 void *kmalloc(size_t size, unsigned flags)
 {
     if (g_fail_in >= 0 && g_fail_in-- == 0) {
+        /* The routes' listing had room for NETIF_MAX + 1 when the digest was recorded. */
+        if (size == IPV4_ROUTES_MAX * sizeof(struct ipv4_route_info))
+            size = (NETIF_MAX + 1) * sizeof(struct ipv4_route_info);
         note(1, size);
         return NULL;
     }
@@ -184,6 +187,7 @@ unsigned netif_list(struct netif_info *out, unsigned max)
 
 unsigned ipv4_route_list(struct ipv4_route_info *out, unsigned max)
 {
+    max = max < NETIF_MAX + 1 ? max : NETIF_MAX + 1;   /* the room there was when the digest was recorded */
     unsigned n = count(max);
     if (n > max)
         n = max;

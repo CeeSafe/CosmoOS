@@ -30,7 +30,7 @@ $(GIT_TAR):
 # git-remote-http. The built-in commands are not
 # installed under their dashed names (SKIP_DASHED_BUILT_INS) and nothing is a
 # hard link (packages carry regular files). No file-system monitor daemon:
-# Linux's is inotify, which CosmoOS lacks. -ffile-prefix-map keeps the build
+# Linux's is inotify, and it is not built yet. -ffile-prefix-map keeps the build
 # directory out of the binaries (make reproducible).
 GIT_MAKE_FLAGS = CC=$(BB_CC) AR="$(AR)" RANLIB="$(AR) s" uname_S=Linux uname_M=$(ARCH) uname_O=GNU/Linux \
 	uname_R=6.0 uname_P=unknown uname_V=1 HOST_CPU=$(ARCH) \

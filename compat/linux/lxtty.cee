@@ -86,6 +86,8 @@ extern "C" {
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn socket_from_kobject(obj: *mut kobject) -> *mut socket;
     fn ramfs_chr_ops_of(vn: *vnode) -> *chrdev_ops;
+    fn notify_is(obj: *mut kobject) -> bool;
+    fn notify_bytes(obj: *mut kobject) -> u64;
     fn lx_ioctl_net(req: u32, arg: u64) -> i64;
     fn lx_termios_from_native(out: *mut lx_termios, k: *cosmo_termios);
     fn lx_termios_to_native(out: *mut cosmo_termios, lt: *lx_termios);
@@ -345,6 +347,8 @@ unsafe fn ioctl(a: *mut syscall_args) -> i64 {
             rc = request(vn, f, req, arg(a, 2));
         } else if (!socket_from_kobject(obj).isNull()) {
             rc = lx_ioctl_net(req, arg(a, 2)); // netioctl.cee
+        } else if (req == LX_FIONREAD && notify_is(obj)) {
+            rc = putWord(arg(a, 2), truncate<u32>(notify_bytes(obj)));
         }
     }
     kobject_put(obj);

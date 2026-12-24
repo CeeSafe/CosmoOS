@@ -3537,7 +3537,7 @@ int main(int argc, char **argv)
     CHECKV(sc3(LX_read, g_pipe[0], &pc, 1) == 1 && pc == 'z', pc);
     struct lx_timespec pzero = { 0, 0 };
     CHECKV(sc4(LX_ppoll, pf, 1, &pzero, 0) == 0, 0);
-    CHECKV(lx_poll_ms(pf, 2000, 0) == -22, 0);                                            /* nfds > 1024 */
+    CHECKV(lx_poll_ms(pf, 2000, 0) == -22, 0);                                            /* more than RLIMIT_NOFILE */
     /* ppoll with a mask: the pending, unblocked-for-the-wait SIGUSR1 runs
      * its handler, the call is EINTR, the old mask is back. */
     sig_install(10, 0);
@@ -3745,10 +3745,11 @@ int main(int argc, char **argv)
         sc1(LX_close, g_pipe[1]);
     }
 
-    /* --- rlimits (milestone 6): one value, reported as cur == max --- */
+    /* --- rlimits (milestone 6): one value, reported as cur == max, and two for the open files --- */
     struct lx_rlimit rl;
-    CHECKV(sc2(LX_getrlimit, LX_RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 1024 && rl.rlim_max == 1024, rl.rlim_cur);
-    CHECKV(sc4(LX_prlimit64, 0, LX_RLIMIT_AS, 0, &rl) == 0 && rl.rlim_cur == (2ull << 30), rl.rlim_cur);
+    CHECKV(sc2(LX_getrlimit, LX_RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 1024 && rl.rlim_max >= 1024 && rl.rlim_max <= 65536, rl.rlim_max);
+    uint64_t most = rl.rlim_max;
+    CHECKV(sc4(LX_prlimit64, 0, LX_RLIMIT_AS, 0, &rl) == 0 && rl.rlim_cur == LX_RLIM_INFINITY, rl.rlim_cur);
     CHECKV(sc2(LX_getrlimit, LX_RLIMIT_STACK, &rl) == 0 && rl.rlim_cur == LX_RLIM_INFINITY, 0);   /* not bounded here */
     struct lx_rlimit few = { 8, 8 };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &few) == 0, 0);
@@ -3776,8 +3777,22 @@ int main(int argc, char **argv)
     CHECKV(nfd >= 0 && nfd < 8, nfd);
     sc1(LX_close, nfd);
     sc1(LX_close, lfd);
-    struct lx_rlimit many = { 1024, 1024 };
+    struct lx_rlimit many = { 1024, most };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &many) == 0, 0);   /* root raises it back */
+    /* The limit goes up to the maximum and down again, and the maximum stays; past the table's size is EPERM. */
+    struct lx_rlimit all = { most, most };
+    CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &all) == 0, 0);
+    if (most > 1500) {
+        CHECKV(sc3(LX_dup3, 1, 1500, 0) == 1500, 0);
+        long up = sc3(LX_fcntl, 1500, LX_F_DUPFD, 1400);
+        CHECKV(up == 1400, up);
+        sc1(LX_close, 1400);
+        sc1(LX_close, 1500);
+    }
+    CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &many) == 0, 0);
+    CHECKV(sc2(LX_getrlimit, LX_RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 1024 && rl.rlim_max == most, rl.rlim_max);
+    struct lx_rlimit toomany = { 1024, 65537 };
+    CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &toomany) == -1, 0);
     struct lx_rlimit bad = { 10, 5 };
     CHECKV(sc2(LX_setrlimit, LX_RLIMIT_NOFILE, &bad) == -22, 0);
     CHECKV(sc4(LX_prlimit64, 99999, LX_RLIMIT_NOFILE, 0, &rl) == -1, 0);   /* EPERM: not ours */

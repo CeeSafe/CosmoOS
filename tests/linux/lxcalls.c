@@ -7,13 +7,15 @@
  *   copy    sendfile, copy_file_range, preadv, pwritev and their second forms
  *   size    fallocate, truncate, the advisory calls, syncfs
  *   names   faccessat, faccessat2, renameat2, close_range
+ *   list    getdents64 of many short names and of /proc, in buffers of several sizes
  *   wait    wait4 for a process group, waitid, rt_sigtimedwait
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
  *   caps    capget, capset
+ *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
+ *   clock   adjtimex, clock_adjtime
  *   others  what a user is told of names in another's directory: mkdir -p
  *           goes by EEXIST where the directory cannot be written
- *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
  */
 
 #include "lxabi.h"
@@ -66,6 +68,8 @@
 #define NR_getpid N(39, 172)
 #define NR_getuid N(102, 174)
 #define NR_socketpair N(53, 199)
+#define NR_adjtimex N(159, 171)
+#define NR_clock_adjtime N(305, 266)
 #define NR_mkdirat N(258, 34)
 #define NR_mknodat N(259, 33)
 #define NR_linkat N(265, 37)
@@ -463,6 +467,148 @@ static void sockets(void)
     }
 }
 
+static void spell(char *at, int i)
+{
+    if (i >= 100)
+        *at++ = (char)('0' + i / 100);
+    if (i >= 10)
+        *at++ = (char)('0' + i / 10 % 10);
+    *at++ = (char)('0' + i % 10);
+    *at = 0;
+}
+
+static int number(const char *s)
+{
+    int v = 0;
+    while (*s)
+        v = v * 10 + *s++ - '0';
+    return v;
+}
+
+/* Every name of a directory once, whatever the reader's buffer holds: a C library's 2048 bytes, two records, one. */
+enum { MANY = 300 };
+static const int g_sizes[] = { 32768, 2048, 500, 64, 24 };
+static char g_records[32768];
+
+/* What `size` bytes at a time say of the directory `path`, whose names are numbers: how often each is told. -1 when
+ * the reading ends in an error. */
+static int told(const char *path, int size, unsigned char *seen)
+{
+    int others = 0;
+    long n, d = sc4(LX_openat, -100, path, 0, 0);
+    for (int i = 0; i < MANY; i++)
+        seen[i] = 0;
+    while ((n = sc3(LX_getdents64, d, g_records, size)) > 0)
+        for (long at = 0; at < n; at += *(unsigned short *)(void *)(g_records + at + 16)) {
+            const char *name = g_records + at + 19;
+            if (name[0] == '.')
+                others++;
+            else if (number(name) < MANY)
+                seen[number(name)]++;
+        }
+    sc1(LX_close, d);
+    return n != 0 ? -1 : others;
+}
+
+/* /proc makes its entries as they are read, and says itself where a full buffer stopped it. */
+static void list_open_files(void)
+{
+    enum { OPEN = 60 };
+    static unsigned char seen[MANY];
+    long fds[OPEN];
+    for (int i = 0; i < OPEN; i++)
+        CHECK((fds[i] = sc4(LX_openat, -100, "/", 0, 0)) >= 0 && fds[i] < MANY);
+    for (unsigned k = 0; k < sizeof(g_sizes) / sizeof(g_sizes[0]); k++) {
+        int others = told("/proc/self/fd", g_sizes[k], seen), once = 0;
+        for (int i = 0; i < OPEN; i++)
+            once += seen[fds[i]] == 1;
+        CHECK(others == 2 && once == OPEN);
+    }
+    for (int i = 0; i < OPEN; i++)
+        sc1(LX_close, fds[i]);
+}
+
+static void list(void)
+{
+    static char path[] = "/tmp/lxcalls.dir/000";
+    char *digits = path + sizeof("/tmp/lxcalls.dir/") - 1;
+    CHECK(sc3(LX_mkdirat, -100, "/tmp/lxcalls.dir", 0700) == 0);
+    for (int i = 0; i < MANY; i++) {   /* 0 to 299: one, two and three letters */
+        spell(digits, i);
+        long fd = sc4(LX_openat, -100, path, 0101, 0600);
+        CHECK(fd >= 0);
+        sc1(LX_close, fd);
+    }
+    for (unsigned k = 0; k < sizeof(g_sizes) / sizeof(g_sizes[0]); k++) {
+        static unsigned char seen[MANY];
+        int others = told("/tmp/lxcalls.dir", g_sizes[k], seen), wrong = 0;
+        for (int i = 0; i < MANY; i++)
+            wrong += seen[i] != 1;
+        CHECK(others == 2 && wrong == 0);
+    }
+    /* One that does not fit is an error, and is still there for a larger buffer. */
+    long d = sc4(LX_openat, -100, "/tmp/lxcalls.dir", 0, 0);
+    CHECK(sc3(LX_getdents64, d, g_records, 16) == -E_INVAL && sc3(LX_getdents64, d, g_records, 24) == 24);
+    sc1(LX_close, d);
+    for (int i = 0; i < MANY; i++) {
+        spell(digits, i);
+        CHECK(sc3(LX_unlinkat, -100, path, 0) == 0);
+    }
+    CHECK(sc3(LX_unlinkat, -100, "/tmp/lxcalls.dir", 0x200) == 0);
+    list_open_files();
+}
+
+struct timex {
+    unsigned modes;
+    long offset, freq, maxerror, esterror;
+    int status;
+    long constant, precision, tolerance, sec, usec, tick, pps[2];
+    int shift;
+    long stabil, counts[4];
+    int tai, zero[11];
+};
+
+/* The clock's steering is read, and written only with what it already is. */
+static void clocks(void)
+{
+    _Static_assert(sizeof(struct timex) == 208, "struct timex is 208 bytes");
+    struct timex t = { .modes = 0 }, u;
+    long ts[2];
+    long state = sc1(NR_adjtimex, &t);
+    CHECK(state >= 0 && state <= 5);
+    CHECK(((t.status & 0x40) != 0) == (state == 5));                       /* STA_UNSYNC, TIME_ERROR */
+    CHECK(t.tick >= 9000 && t.tick <= 11000 && t.precision == 1 && t.tolerance == 500 << 16);
+    CHECK(sc2(LX_clock_gettime, 0, ts) == 0 && ts[0] - t.sec >= 0 && ts[0] - t.sec <= 5);
+    u = (struct timex){ .modes = 0 };
+    CHECK(sc2(NR_clock_adjtime, 0, &u) == state && u.freq == t.freq);
+    CHECK(sc2(NR_clock_adjtime, 1, &u) == -E_OPNOTSUPP && sc1(NR_adjtimex, 8) == -E_FAULT);
+    u = (struct timex){ .modes = 0xa001 };                                 /* what adjtime has left */
+    CHECK(sc1(NR_adjtimex, &u) == state);
+    u = (struct timex){ .modes = 0x8000 };                                 /* half of adjtime's mode */
+    CHECK(sc1(NR_adjtimex, &u) == -E_INVAL);
+    u = (struct timex){ .modes = 2, .freq = t.freq };
+    long r = sc1(NR_adjtimex, &u);
+    CHECK(r == -E_PERM || (r == state && u.freq == t.freq));
+    u = (struct timex){ .modes = 0x4000, .tick = 1 };
+    r = sc1(NR_adjtimex, &u);
+    CHECK(r == -E_PERM || r == -E_INVAL);
+    long c = child();
+    if (c == 0) {
+        /* Without the privilege reading is all there is. */
+        unsigned h[2] = { 0x20080522, 0 }, none[6] = { 0 };
+        int ok = sc2(NR_capset, h, none) == 0;
+        u = (struct timex){ .modes = 0 };
+        ok = ok && sc1(NR_adjtimex, &u) == state;
+        u = (struct timex){ .modes = 2, .freq = t.freq };
+        ok = ok && sc1(NR_adjtimex, &u) == -E_PERM;
+        u = (struct timex){ .modes = 0x8001 };
+        ok = ok && sc1(NR_adjtimex, &u) == -E_PERM;
+        sc1(LX_exit_group, ok ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(sc4(LX_wait4, c, &st, 0, 0) == c && st == 0);
+}
+
 /* Names in a directory of root's, made and taken away by somebody else: a
  * name that is there is said to be, before the directory's mode is. */
 #define DIR "/tmp/lxcalls.d"
@@ -523,11 +669,13 @@ int main(int argc, char **argv)
     part("copy", copies);
     part("size", sizes);
     part("names", names);
+    part("list", list);
     part("wait", waits);
     part("sched", sched);
     part("memory", memory);
     part("caps", caps);
     part("socket", sockets);
+    part("clock", clocks);
     part("others", others);
     sc3(LX_unlinkat, -100, one, 0);
     sc3(LX_unlinkat, -100, two, 0);

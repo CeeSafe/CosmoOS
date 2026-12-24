@@ -144,6 +144,17 @@ static bool seq_leq(uint32_t a, uint32_t b)
     return (int32_t)(a - b) <= 0;
 }
 
+/* Sorted, none empty, none touching, all of it in [low, high]. */
+static void check_ranges(const struct tcp_ranges *s, uint32_t low, uint32_t high)
+{
+    FUZZ_ASSERT(s->n <= sizeof(s->r) / sizeof(s->r[0]));
+    for (unsigned i = 0; i < s->n; i++) {
+        FUZZ_ASSERT(s->r[i].from != s->r[i].to && seq_leq(s->r[i].from, s->r[i].to));
+        FUZZ_ASSERT(seq_leq(low, s->r[i].from) && seq_leq(s->r[i].to, high));
+        FUZZ_ASSERT(i == 0 || (s->r[i - 1].to != s->r[i].from && seq_leq(s->r[i - 1].to, s->r[i].from)));
+    }
+}
+
 static void check_invariants(void)
 {
     FUZZ_ASSERT(harness_locks_held() == 0);
@@ -154,9 +165,11 @@ static void check_invariants(void)
     if (g_conn != NULL && !g_closed) {
         FUZZ_ASSERT(seq_leq(g_conn->snd_una, g_conn->snd_nxt));
         FUZZ_ASSERT(seq_leq(g_conn->snd_nxt, g_conn->snd_max));
-        FUZZ_ASSERT(g_conn->rcvbuf.len <= TCP_RCVBUF);
-        FUZZ_ASSERT(g_conn->sndbuf.len <= TCP_SNDBUF);
-        FUZZ_ASSERT(g_conn->ooo_n <= TCP_OOO_MAX);
+        FUZZ_ASSERT(g_conn->rcvbuf.len <= g_conn->rcvbuf.size);
+        FUZZ_ASSERT(g_conn->sndbuf.len <= g_conn->sndbuf.size);
+        /* What is kept beyond a hole lies in the receive buffer's free part; what the peer holds was sent to it. */
+        check_ranges(&g_conn->ooo.held, g_conn->rcv_nxt, g_conn->rcv_nxt + (g_conn->rcvbuf.size - g_conn->rcvbuf.len));
+        check_ranges(&g_conn->loss.sacked, g_conn->snd_una, g_conn->snd_max);
     }
 }
 
@@ -196,8 +209,8 @@ static void setup(void)
     FUZZ_ASSERT(tcp_bind(g_listener, &a) == 0);
     FUZZ_ASSERT(tcp_listen(g_listener, 4) == 0);
 
-    uint8_t mss[4] = { 2, 4, 0x05, 0xb4 };
-    n = np_frame_tcp4(f, k_mac0, k_peer_mac, PEER, IP0, PEER_PORT, 80, PEER_ISN, 0, TH_SYN, 65535, mss, 4, NULL, 0);
+    uint8_t mss[12] = { 2, 4, 0x05, 0xb4, 1, 1, 4, 2, 1, 3, 3, 2 };   /* and SACK permitted, and a window scale of 2 */
+    n = np_frame_tcp4(f, k_mac0, k_peer_mac, PEER, IP0, PEER_PORT, 80, PEER_ISN, 0, TH_SYN, 65535, mss, sizeof(mss), NULL, 0);
     deliver(f, n);
     FUZZ_ASSERT(g_last_tx_len >= NP_ETH + NP_IPV4 + NP_TCP);
     FUZZ_ASSERT((g_last_tx[NP_ETH + NP_IPV4 + 13] & (TH_SYN | TH_ACK)) == (TH_SYN | TH_ACK));
@@ -295,6 +308,20 @@ static void peer_segment(struct cursor *c, bool corrupt)
         optlen = 40;
     uint8_t opts[40];
     take_bytes(c, opts, optlen);
+    if (flags & 0x80) {   /* the input's bytes as SACK blocks around what the host has sent */
+        unsigned blocks = 1 + optlen % 4;
+        note_expectations();
+        opts[0] = opts[1] = 1;
+        opts[2] = 5;
+        opts[3] = (uint8_t)(2 + 8 * blocks);
+        for (unsigned i = 0; i < blocks; i++) {
+            uint32_t from = g_peer_ack - 2000 + take16(c) % 6000;
+            np_put32(opts + 4 + 8 * i, from);
+            np_put32(opts + 8 + 8 * i, from + take16(c) % 3000);
+        }
+        optlen = (uint8_t)(4 + 8 * blocks);
+        flags &= 0x7f;
+    }
     uint16_t paylen = take16(c);
     if (paylen > 1400)
         paylen = 1400;
@@ -315,7 +342,7 @@ static void peer_segment(struct cursor *c, bool corrupt)
     enum tcp_state st = g_conn->state;
     uint32_t rcv_nxt = g_conn->rcv_nxt, snd_una = g_conn->snd_una, snd_nxt = g_conn->snd_nxt;
     uint32_t rcvlen = g_conn->rcvbuf.len;
-    unsigned ooo = g_conn->ooo_n;
+    unsigned ooo = g_conn->ooo.held.n;
     f[NP_ETH + NP_IPV4 + 16] ^= 0x5a;   /* the checksum field */
     unsigned tx = g_f0.transmits;
     deliver(f, n);
@@ -323,7 +350,7 @@ static void peer_segment(struct cursor *c, bool corrupt)
     FUZZ_ASSERT(after.bad_cksum == before.bad_cksum + 1);
     FUZZ_ASSERT(g_conn->state == st);
     FUZZ_ASSERT(g_conn->rcv_nxt == rcv_nxt && g_conn->snd_una == snd_una && g_conn->snd_nxt == snd_nxt);
-    FUZZ_ASSERT(g_conn->rcvbuf.len == rcvlen && g_conn->ooo_n == ooo);
+    FUZZ_ASSERT(g_conn->rcvbuf.len == rcvlen && g_conn->ooo.held.n == ooo);
     FUZZ_ASSERT(g_f0.transmits == tx);   /* and it answers nothing */
 }
 

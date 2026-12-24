@@ -437,7 +437,8 @@ bool selftest_vm_direct_ranges(const char **reason)
  * populated pages: the teardown queries the four and steps over the 8 MB
  * an absent table at a time. It used to query all 2,052, a page at a
  * time, and shoot down every 32-page chunk. Asserted from the count the
- * teardown returns, not from time.
+ * teardown returns, not from time. Then a live space's munmap of 8 GiB with
+ * a page at each end: it shot down all 65,536 chunks, and now the two.
  */
 bool selftest_vm_teardown_absent(const char **reason)
 {
@@ -455,7 +456,22 @@ bool selftest_vm_teardown_absent(const char **reason)
         *reason = "the teardown walked what was never populated";
         return false;
     }
-    kinfo("selftest: vm-teardown-absent: an 8 MB untouched region and 4 populated pages: 4 pages queried");
+
+    const uint64_t huge = 8ull << 30;
+    CHECK(vm_space_create_user(&sp) == 0);
+    CHECK(vm_user_map_anon(sp, A, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "low") == 0);
+    CHECK(vm_user_map_anon(sp, A + PAGE_SIZE, huge - 2 * PAGE_SIZE, VM_PROT_RW, 0, "sparse") == 0);
+    CHECK(vm_user_map_anon(sp, A + huge - PAGE_SIZE, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "high") == 0);
+    sp->tlb_cpus = cpu_online_mask();   /* as if it had run everywhere */
+    struct arch_mmu_shootdown_stats sd0, sd1;
+    arch_mmu_shootdown_stats(&sd0);
+    CHECK(vm_user_unmap(sp, A, huge, VM_UNMAP_STRICT) == 0);
+    arch_mmu_shootdown_stats(&sd1);
+    CHECK(sp->anon_pages == 0 && vm_user_region_count(sp) == 0);
+    CHECK(sd1.initiated - sd0.initiated < 1000);   /* the machine's: others may add theirs */
+    vm_space_destroy(sp);
+    kinfo("selftest: vm-teardown-absent: an 8 MB untouched region and 4 populated pages: 4 pages queried; 8 GiB "
+          "with two pages: %llu shootdowns", (unsigned long long)(sd1.initiated - sd0.initiated));
     return true;
 }
 

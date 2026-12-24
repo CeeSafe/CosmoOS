@@ -11,7 +11,7 @@
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/lockdep.h", "kernel/mutex.h", "kernel/string.h",
-    "kernel/types.h", "kernel/vfs.h",
+    "kernel/types.h", "kernel/notify_types.h", "kernel/vfs.h",
 )
 extern "C" {
     enum vnode_type: u32;
@@ -120,6 +120,23 @@ extern "C" {
     const VFS_LINK_MAX: u32 = 65000;
     const PAGE_SIZE: u32 = 4096;
 }
+
+// What is told to a file's watchers (notify.cee), and the events' values there.
+extern "C" {
+    fn notify_file(vn: *mut vnode, mask: u32);
+    fn notify_self(vn: *mut vnode, mask: u32);
+    fn notify_entry(dir: *mut vnode, vn: *mut vnode, mask: u32, cookie: u32, name: *CChar, len: usize);
+    fn notify_name(dir: *mut vnode, vn: *mut vnode, name: *CChar, len: usize);
+    fn notify_gone(vn: *mut vnode);
+    fn notify_cookie() -> u32;
+}
+const NOTIFY_MODIFY: u32 = 0x2;
+const NOTIFY_ATTRIB: u32 = 0x4;
+const NOTIFY_MOVED_FROM: u32 = 0x40;
+const NOTIFY_MOVED_TO: u32 = 0x80;
+const NOTIFY_CREATE: u32 = 0x100;
+const NOTIFY_DELETE: u32 = 0x200;
+const NOTIFY_MOVE_SELF: u32 = 0x800;
 
 // errno.h, vfs.h, lockdep.h, cred.h and types.h's.
 
@@ -260,6 +277,7 @@ unsafe fn mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32 {
         var vn = 0 as *mut vnode;
         rc = Ptr.toBorrow(ops).mkdir(parent, name as *CChar, len, mode & 0o7777, borrow mut vn as *mut *mut vnode);
         if (rc == 0) {
+            notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
             vnode_put(vn);
         }
     }
@@ -315,6 +333,13 @@ unsafe fn removeEntry(start: *mut vnode, path: *CChar, isDir: bool) -> i32 {
             markDead(victim);
         }
         mutex_unlock(lockOf(victim));
+        if (rc == 0) {
+            if (!isDir) {
+                notify_self(victim, NOTIFY_ATTRIB); // a name fewer
+            }
+            notify_gone(victim);
+            notify_entry(parent, victim, NOTIFY_DELETE, 0, name as *CChar, len);
+        }
         vnode_put(victim);
     }
     mutex_unlock(lockOf(parent));
@@ -366,6 +391,9 @@ unsafe fn mknod(start: *mut vnode, path: *CChar, mode: u32, nodeType: vnode_type
                 parent, name as *CChar, len, mode & 0o7777, nodeType,
                 borrow mut vn as *mut *mut vnode,
             );
+            if (rc == 0) {
+                notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
+            }
         }
     }
     mutex_unlock(lockOf(parent));
@@ -424,6 +452,9 @@ unsafe fn truncateLocked(vn: *mut vnode, size: u64) -> i32 {
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_MODIFY);
+    }
     return rc;
 }
 
@@ -453,6 +484,9 @@ unsafe fn grow(vn: *mut vnode, size: u64) -> i32 {
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_MODIFY);
+    }
     return rc;
 }
 
@@ -644,6 +678,19 @@ unsafe fn renameLocked(
                     (kindOf(replaced) == VNODE_DIR || Ptr.toBorrow(replaced as *vnode).nlink == 0)) {
                     markDead(replaced); // as remove_entry: once its last name is gone
                 }
+                if (rc == 0) {
+                    let cookie = notify_cookie();
+                    notify_name(ndir, victim, nname, nlen);
+                    notify_entry(odir, victim, NOTIFY_MOVED_FROM, cookie, oname, olen);
+                    notify_entry(ndir, victim, NOTIFY_MOVED_TO, cookie, nname, nlen);
+                    if (!replaced.isNull()) {
+                        notify_self(replaced, NOTIFY_ATTRIB);
+                    }
+                    notify_self(victim, NOTIFY_MOVE_SELF);
+                    if (!replaced.isNull()) {
+                        notify_gone(replaced);
+                    }
+                }
             }
             if (!replaced.isNull()) {
                 vnode_put(replaced);
@@ -806,6 +853,7 @@ unsafe fn symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32 {
         } else if (rc == -ENOENT) {
             rc = Ptr.toBorrow(ops).symlink(parent, name as *CChar, len, target, borrow mut vn as *mut *mut vnode);
             if (rc == 0) {
+                notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
                 vnode_put(vn);
             }
         }
@@ -879,6 +927,10 @@ unsafe fn link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath:
                 rc = Ptr.toBorrow(ops).link(parent, name as *CChar, len, target);
             }
             mutex_unlock(lockOf(target));
+            if (rc == 0) {
+                notify_self(target, NOTIFY_ATTRIB); // a name more
+                notify_entry(parent, target, NOTIFY_CREATE, 0, name as *CChar, len);
+            }
         }
     }
     mutex_unlock(lockOf(parent));

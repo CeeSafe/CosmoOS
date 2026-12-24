@@ -291,8 +291,7 @@ Details per call:
   its rights into the child's slot `child` (slots distinct, in range;
   `handles == NULL` with `nr_handles == 0` copies the caller's 0, 1, 2);
   `cwd` (optional) names the child's working directory relative to the
-  caller's; the file must be regular with an execute bit and at most
-  16 MiB. The child is the caller's child for `wait`, and by default
+  caller's; the file must be regular with an execute bit. The child is the caller's child for `wait`, and by default
   gets the caller's uid/gid, root, domain and mount namespace. Every
   pointer is copied before use (`EFAULT`).
 

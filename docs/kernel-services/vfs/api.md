@@ -431,6 +431,9 @@ terminated) starting at the file position, which afterwards names the
 next unread entry. Returns the bytes packed, 0 at the end, `-ENOTDIR`,
 `-EINVAL` if `len` is below `sizeof(struct cosmo_dirent) + 2` or the
 very next entry does not fit in `len`.
+`file_readdir_as(f, buf, len, header)` is for a caller that turns the entries
+into records of its own with `header` bytes before the name: it stops where
+`len` bytes of those are full, so that nothing read is lost.
 
 **`int file_sync(struct file *f)`** Under `f->lock` then `vn->lock`:
 writes back the file's dirty pages, calls `ops->sync`, then reports a

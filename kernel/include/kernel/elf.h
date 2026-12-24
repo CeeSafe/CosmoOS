@@ -98,6 +98,11 @@ struct vm_space;
  * (docs/audit/next-subsystem-elf-shared-text.md).
  */
 struct vnode;
+/* execread.cee: what decides a program's loading, for elf_validate, in a
+ * buffer of the file's size (vm_kernel_free) that holds no more of it; and
+ * `n` bytes from `off`, which is how the loader gets a segment's. */
+int exec_image_read(struct vnode *vn, uint64_t size, const void **out);
+int exec_vnode_read(struct vnode *vn, uint64_t off, void *buf, size_t n);
 int elf_load_into(struct vm_space *space, const void *image, const struct elf_info *info,
                   struct vnode *vn);
 

@@ -544,11 +544,13 @@ LINUXTEST_MARKERS = [
     r"^lxcalls: copy ok$",
     r"^lxcalls: size ok$",
     r"^lxcalls: names ok$",
+    r"^lxcalls: list ok$",
     r"^lxcalls: wait ok$",
     r"^lxcalls: sched ok$",
     r"^lxcalls: memory ok$",
     r"^lxcalls: caps ok$",
     r"^lxcalls: socket ok$",
+    r"^lxcalls: clock ok$",
     r"^lxcalls: others ok$",
     r"^lxcalls: ok$",
     # lxdev: the files programs open in /dev and /proc.
@@ -558,6 +560,27 @@ LINUXTEST_MARKERS = [
     r"^lxdev: maps ok$",
     r"^lxdev: settings ok$",
     r"^lxdev: ok$",
+    # lxbig: programs over 16 MiB, address space, thousands of descriptors.
+    r"^lxbig: program ok$",
+    r"^lxbig: space ok$",
+    r"^lxbig: files ok$",
+    r"^lxbig: ok$",
+    # lxtimer: timer_create and its family.
+    r"^lxtimer: value ok$",
+    r"^lxtimer: overrun ok$",
+    r"^lxtimer: share ok$",
+    r"^lxtimer: thread ok$",
+    r"^lxtimer: read ok$",
+    r"^lxtimer: cpu ok$",
+    r"^lxtimer: end ok$",
+    r"^lxtimer: ok$",
+    # lxwatch: inotify.
+    r"^lxwatch: file ok$",
+    r"^lxwatch: names ok$",
+    r"^lxwatch: gone ok$",
+    r"^lxwatch: masks ok$",
+    r"^lxwatch: queue ok$",
+    r"^lxwatch: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

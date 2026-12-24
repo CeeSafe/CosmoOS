@@ -13,8 +13,8 @@
 ## The probes (`userland/init/init.c`, `probe()`)
 
 `rlimit-root` (exit 0, a nonzero exit names the step): the defaults
-(`AS` 2 GiB, `NOFILE` 64, `NPROC` 128); an unknown resource and
-`NOFILE` 65 are `-EINVAL`; `AS` 16 MiB makes a 32 MiB `mmap` `-ENOMEM`
+(`AS` none, `NOFILE` 1,024, `NPROC` 128 or more); an unknown resource and
+`NOFILE` 65,537 are `-EINVAL`; `AS` 16 MiB makes a 32 MiB `mmap` `-ENOMEM`
 and a 1 MiB one succeed, and root raises it back; `NOFILE` 4 makes
 `pipe` `-EMFILE` (0, 1, 2 open; room for one), 64 makes it succeed;
 `NPROC` 1 makes `spawn` `-EAGAIN` (the caller counts), 128 lets it

@@ -15,6 +15,7 @@
 #include "harness.h"
 
 #include "acpi_internal.h"
+#include <kernel/acpi_sleep_types.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -319,9 +320,136 @@ static int bench(void)
     return 0;
 }
 
+/* acpi_sleep.cee maps tables and reads the OEM id at boot; the decoders under test do neither. */
+const void *acpi_map(paddr_t pa, size_t len)
+{
+    (void)pa;
+    (void)len;
+    return NULL;
+}
+
+bool acpi_rsdp_oem(char out[7])
+{
+    memcpy(out, "BOCHS ", 7);
+    return true;
+}
+
+static void put32(uint8_t *b, size_t at, uint32_t v)
+{
+    for (unsigned i = 0; i < 4; i++)
+        b[at + i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Q35's FADT: PM1a at 0x600 (status and enable) and 0x604 (control), GPE0 at 0x620, SMI_CMD 0xb2 with 2 for ACPI
+ * mode. `len` 116 is ACPI 1.0's, 244 one with the extended addresses (zero here unless a case sets them). */
+static void make_fadt(uint8_t *b, size_t len)
+{
+    memset(b, 0, len);
+    memcpy(b, "FACP", 4);
+    put32(b, 4, (uint32_t)len);
+    put32(b, 48, 0xb2);
+    b[52] = 2;
+    put32(b, 56, 0x600);
+    put32(b, 64, 0x604);
+    put32(b, 80, 0x620);
+    b[88] = 4;
+    b[92] = 16;
+}
+
+/* The decoder over exactly `n` bytes of AML behind a header, so that ASan sees a read past them. */
+static bool s5(const uint8_t *fadt, size_t fadt_len, const uint8_t *aml, size_t n, struct acpi_soft_off *s)
+{
+    uint8_t *t = malloc(36 + n), *f = malloc(fadt_len);
+    memset(t, 0, 36);
+    memcpy(t + 36, aml, n);
+    memcpy(f, fadt, fadt_len);
+    memset(s, 0, sizeof(*s));
+    bool ok = acpi_soft_off_decode(f, fadt_len, t, 36 + n, s);
+    EXPECT(ok == s->usable);
+    free(t);
+    free(f);
+    return ok;
+}
+
+static void test_soft_off(void)
+{
+    static const struct {
+        const char *what;
+        uint8_t aml[24];
+        uint8_t n;
+        bool ok;
+        uint8_t a, b;
+    } cases[] = {
+        { "QEMU: four zeros", { 0x5b, 0x08, '_', 'S', '5', '_', 0x12, 6, 4, 0, 0, 0, 0 }, 13, true, 0, 0 },
+        { "bytes", { 0x00, 0x08, '_', 'S', '5', '_', 0x12, 8, 4, 0x0a, 5, 0x0a, 6, 0, 0 }, 15, true, 5, 6 },
+        { "rooted", { 0x08, '\\', '_', 'S', '5', '_', 0x12, 8, 4, 0x0a, 7, 0x0a, 7, 0, 0 }, 15, true, 7, 7 },
+        { "a two-byte length", { 0, 0x08, '_', 'S', '5', '_', 0x12, 0x47, 0, 2, 0x0a, 5, 1, 0 }, 14, true, 5, 1 },
+        { "one word for both", { 0, 0x08, '_', 'S', '5', '_', 0x12, 5, 1, 0x0b, 5, 4 }, 12, true, 5, 4 },
+        { "one and ones", { 0, 0x08, '_', 'S', '5', '_', 0x12, 4, 2, 1, 0xff }, 11, true, 1, 7 },
+        { "a reference comes first", { 0x08, '_', 'S', '5', '_', 0x10, 0x08, '_', 'S', '5', '_', 0x12, 4, 2, 1, 0 }, 16,
+          true, 1, 0 },
+        { "elements that are names", { 0, 0x08, '_', 'S', '5', '_', 0x12, 10, 2, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H' },
+          17, false, 0, 0 },
+        { "a method", { 0, 0x14, 9, '_', 'S', '5', '_', 0, 0xa4, 0x12, 4, 2, 0, 0 }, 14, false, 0, 0 },
+        { "not a definition", { 0, 0x70, '_', 'S', '5', '_', 0x12, 4, 2, 0, 0 }, 11, false, 0, 0 },
+        { "an empty package", { 0, 0x08, '_', 'S', '5', '_', 0x12, 2, 0, 0, 0 }, 11, false, 0, 0 },
+        { "a length past the table", { 0, 0x08, '_', 'S', '5', '_', 0x12, 9, 4, 0, 0, 0, 0 }, 13, false, 0, 0 },
+        { "\\_S4_", { 0, 0x08, '_', 'S', '4', '_', 0x12, 6, 4, 0, 0, 0, 0 }, 13, false, 0, 0 },
+    };
+    uint8_t fadt[244];
+    struct acpi_soft_off s;
+    make_fadt(fadt, 116);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool ok = s5(fadt, 116, cases[i].aml, cases[i].n, &s);
+        if (ok != cases[i].ok || (ok && (s.type_a != cases[i].a || s.type_b != cases[i].b)))
+            printf("soft off: %s: %d %u %u\n", cases[i].what, ok, s.type_a, s.type_b);
+        EXPECT(ok == cases[i].ok);
+        EXPECT(!ok || (s.type_a == cases[i].a && s.type_b == cases[i].b));
+        /* Cut anywhere, it is read whole or not at all, and never past its end. */
+        for (size_t n = 0; n < cases[i].n; n++) {
+            bool cut = s5(fadt, 116, cases[i].aml, n, &s);
+            EXPECT(!cut || (cases[i].ok && s.type_a == cases[i].a && s.type_b == cases[i].b));
+        }
+    }
+
+    const uint8_t *q = cases[0].aml;
+    EXPECT(s5(fadt, 116, q, 13, &s));
+    EXPECT(s.pm1a_control == 0x604 && s.pm1b_control == 0 && s.pm1a_event == 0x600 && s.pm1_event_length == 4);
+    EXPECT(s.gpe0 == 0x620 && s.gpe0_length == 16 && s.smi_cmd == 0xb2 && s.acpi_enable == 2);
+    /* The extended address wins where it is a port, and the old one stands where it is memory or zero. */
+    make_fadt(fadt, 244);
+    fadt[172] = 1;
+    put32(fadt, 176, 0xb004);
+    fadt[148] = 0;
+    put32(fadt, 152, 0xfed00000);
+    EXPECT(s5(fadt, 244, q, 13, &s) && s.pm1a_control == 0xb004 && s.pm1a_event == 0x600);
+    /* No soft off: a hardware-reduced machine, no control register, one in memory, a table too short. */
+    put32(fadt, 112, 1u << 20);
+    EXPECT(!s5(fadt, 244, q, 13, &s));
+    make_fadt(fadt, 116);
+    put32(fadt, 64, 0);
+    EXPECT(!s5(fadt, 116, q, 13, &s));
+    put32(fadt, 64, 0xfed00000);
+    EXPECT(!s5(fadt, 116, q, 13, &s));
+    make_fadt(fadt, 116);
+    for (size_t n = 0; n < 116; n++)
+        EXPECT(!s5(fadt, n, q, 13, &s));
+
+    /* Bytes of any kind after the name: refused or read, within the table. */
+    g_rng = SEED;
+    for (unsigned r = 0; r < 200000; r++) {
+        uint8_t aml[32] = { 0, 0x08, '_', 'S', '5', '_', 0x12 };
+        for (size_t i = 7; i < sizeof(aml); i++)
+            aml[i] = (uint8_t)(next() & 3 ? next() & 0x0f : next());
+        if (s5(fadt, 116, aml, 8 + next() % 25, &s))
+            EXPECT(s.type_a < 8 && s.type_b < 8);
+    }
+}
+
 static const struct host_test tests[] = {
     { "acpi digest", test_digest },
     { "acpi q35 madt", test_q35 },
+    { "acpi soft off", test_soft_off },
 };
 
 int main(void)
