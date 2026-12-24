@@ -1,0 +1,7 @@
+# python: the package (ports/python/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install python.mk makes, and are installed at the same path.
+name: python
+version: 3.14.8
+summary: the Python programming language and its standard library
+file: usr/bin/python3 0755
+file: usr/lib/python3.14/ 0644

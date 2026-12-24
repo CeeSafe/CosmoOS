@@ -235,6 +235,8 @@ are not packages of their own:
 | tmux | `tmux` | libevent, ncurses |
 | SQLite | `sqlite` (`sqlite3`) | nothing |
 | Valkey | `valkey` (`valkey-server`, `valkey-cli`, `valkey-benchmark`, a service definition) | the libraries its source carries, Lua among them |
+| OpenSSL | `openssl` (the command and its configuration) | nothing |
+| CPython | `python` (`python3` and the standard library, compiled ahead of time) | zlib, OpenSSL, SQLite, ncurses |
 | ceessh | `ceessh` (`ceesshd`, with its SFTP server and key generator) | nothing: its cryptography is CeeSafe's |
 
 TLS is mbedTLS, as it is for `wget` and `cosmo-fetch`. It checks against

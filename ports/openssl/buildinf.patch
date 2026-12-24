@@ -1,0 +1,14 @@
+`openssl version -a` names the compiler and its flags; without the build's directories the program is the same wherever
+it was built (make reproducible).
+
+--- a/util/mkbuildinf.pl
++++ b/util/mkbuildinf.pl
+@@ -11,6 +11,8 @@
+ my $platform = pop @ARGV;
+ my $cflags = join(' ', @ARGV);
+ $cflags =~ s(\\)(\\\\)g;
++$cflags =~ s{ -ffile-prefix-map=\S+}{}g;
++$cflags =~ s{^\S*/}{};
+ $cflags = "compiler: $cflags";
+
+ # Use the value of the envvar SOURCE_DATE_EPOCH, even if it's
