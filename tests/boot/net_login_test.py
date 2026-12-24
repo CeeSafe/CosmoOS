@@ -966,6 +966,16 @@ def stage_accounts(work, port, b):
     need(out, r"^-rw-r----- ", "/var/log/messages closed to others")
     out = b.run("grep -c ' kern\\.' /var/log/messages")
     need(out, r"^[1-9]\d*$", "the kernel's messages in /var/log/messages")
+    # What alice may not do, and what root did, are in the audit log, which is not alice's to read.
+    out = b.run("su alice -c 'mount -t tmpfs none /mnt; cat /dev/audit; cat /var/log/audit'; hostname $(hostname); "
+                "sleep 3; cat /var/log/audit; ls -l /var/log/audit /dev/audit")
+    if len(re.findall(r"audit.*Permission denied", out)) != 2:
+        raise Fail(f"alice read the audit log: {out!r}")
+    need(out, r"^\S+Z mount\[\d+\] uid 1000: mount.*: refused$", "alice's mount in the audit log")
+    need(out, r"^\S+Z \S+\[\d+\] uid 1000: took this uid, was 0$", "su's change of user in the audit log")
+    need(out, r"^\S+Z hostname\[\d+\] uid 0: set the host name$", "root's act in the audit log")
+    need(out, r"^-rw-r----- .* /var/log/audit$", "/var/log/audit closed to others")
+    need(out, r"^cr-------- .* /dev/audit$", "/dev/audit root's to read")
     with open(os.path.join(work, "id_ed25519.pub")) as f:
         pub = f.read().strip()
     out = b.status(f"mkdir -m 700 /home/alice/.ssh && echo '{pub}' > /home/alice/.ssh/authorized_keys && "
@@ -994,7 +1004,8 @@ def job_ran(b, results):
     else:
         raise Fail(f"crond ran no job in 90 s: {out[-400:]}")
     results.append("l. adduser and addgroup: alice (1000) at the console and over ssh, refused root's files; a "
-                   "job of alice's ran as uid 1000 within its minute; /var/log/messages has alice's message and the kernel's")
+                   "job of alice's ran as uid 1000 within its minute; /var/log/messages has alice's message and the kernel's, "
+                   "/var/log/audit alice's refused mount")
 
 
 def after_accounts(b):

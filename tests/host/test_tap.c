@@ -63,6 +63,7 @@
 #include <time.h>
 
 
+#include "audit_stub.h"
 #include "harness.h"
 
 /* ---- the ABI tap.c relies on (moved here from tap.c) ---- */

@@ -141,6 +141,8 @@ PORTS = [
     ("kernel/process/cputime.cee", "kernel/process/cputime.c",
      "CPU time and the CPU-time interval timers (cputime.h)", None, False),
     ("kernel/process/nice.cee", "kernel/process/nice.c", "The rules of nice values (nice.h)", None, False),
+    ("kernel/process/audit.cee", "kernel/process/audit.c", "The audit log",
+     "kernel/include/kernel/audit_types.h", True),
     ("kernel/process/cred.cee", "kernel/process/cred.c", "The credential rules (cred.h)", None, False),
     ("kernel/process/itimer.cee", "kernel/process/itimer.c",
      "ITIMER_REAL: SIGALRM after a delay, and every interval (process.h)", None, True),

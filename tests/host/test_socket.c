@@ -21,6 +21,7 @@
  * freed and no mutex held at the end.
  */
 
+#include "audit_stub.h"
 #include "harness.h"
 
 #include <kernel/cred.h>

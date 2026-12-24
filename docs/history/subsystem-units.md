@@ -4711,6 +4711,15 @@ See the [history index](README.md).
     extension module built in, the library compiled ahead of time).
   - `make test-ports`, steps o and y (`tests/pyport/check.py`).
   - Report: `docs/audit/2026-12-23-python-package-report.md`.
+- **The audit log** (2026-12-23, `audit-log`):
+  - `kernel/process/audit.cee`: what a privilege was used for or refused, a
+    change of uid and a refused signal, in a ring of its own, bounded against
+    floods; `/dev/audit` gives it to root.
+  - `klogd` keeps it in `/var/log/audit`.
+  - `test_audit` (host), `test_syslogd` "syslogd -k", `make test-net-login`
+    step l.
+  - Backlog SEC-2 closed.
+  - Report: `docs/audit/2026-12-23-audit-log-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -5,6 +5,11 @@
 // The records copied in and out -- struct cosmo_termios and struct cosmo_ttysize -- are CeeSafe structs of the same
 // layout, which the C compiler checks (the extern block).
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn audit_ids(rc: i32, ruid: u32, euid: u32);
+}
+
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/poll.h",
     "kernel/process.h", "kernel/syscall.h", "kernel/tty.h", "kernel/uaccess.h", "uapi/cosmo/syscall.h",
@@ -271,10 +276,21 @@ unsafe fn tcsetpgrp(a: *mut syscall_args) -> i64 {
 
 // --- credentials ---------------------------------------------------------------------------------------------------
 
+/// process_setresuid, and a record of who the process was before.
+/// Safety: in a process's thread.
+unsafe fn become(ruid: i64, euid: i64, suid: i64) -> i64 {
+    let c = Ptr.toBorrow(cred_current());
+    let r = c.ruid;
+    let e = c.euid;
+    let rc = process_setresuid(ruid, euid, suid);
+    audit_ids(rc, r, e);
+    return rc as i64;
+}
+
 /// Safety: the dispatcher's.
 @export("sys_setresuid")
 unsafe fn setresuid(a: *mut syscall_args) -> i64 =>
-    process_setresuid(truncate<i64>(arg(a, 0)), truncate<i64>(arg(a, 1)), truncate<i64>(arg(a, 2))) as i64;
+    become(truncate<i64>(arg(a, 0)), truncate<i64>(arg(a, 1)), truncate<i64>(arg(a, 2)));
 
 /// Safety: the dispatcher's.
 @export("sys_setresgid")

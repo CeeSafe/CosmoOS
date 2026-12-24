@@ -5,6 +5,11 @@
 // in the low half of theirs (both architectures are little-endian). The fields of a pulse-per-second source and tai
 // read zero, as Linux's do without one.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/syscall.h", "kernel/uaccess.h", "kernel/wallclock_types.h",
     "linux_internal.h",
@@ -84,7 +89,8 @@ unsafe fn adjust(at: u64) -> i64 {
         fraction: signed(t[TIME_USEC]),
     };
     let p = borrow mut a as *mut Adjust as *mut wallclock_adjust;
-    if (clock_adjust_changes(p as *wallclock_adjust) && !cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+    if (clock_adjust_changes(p as *wallclock_adjust) &&
+        !cred_use(PRIV_SYS_ADMIN, "adjust the clock\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM as i64;
     }
     let state = clock_adjust(p);

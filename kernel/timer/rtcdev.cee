@@ -10,6 +10,11 @@
 // The struct rtc_time a caller sets comes from user space: its fields are checked in safe code, in the C's order,
 // before any of them reaches the clock. `unsafe` is only the C calls and the ops table's callbacks.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
 @header("kernel/vfs.h")
 extern "C" {
     struct vnode;
@@ -117,9 +122,7 @@ fn rtcSet(tm: borrow [i32; 9]) -> i32 {
         return -EINVAL;
     }
     // Every field is now in range and the year at least 1970, so the day count is not negative and the sum fits.
-    let days = unsafe {
-        time_days_from_civil(y, truncate<u32>(tm[TM_MON]) + 1, truncate<u32>(tm[TM_MDAY]))
-    };
+    let days = unsafe { time_days_from_civil(y, truncate<u32>(tm[TM_MON]) + 1, truncate<u32>(tm[TM_MDAY])) };
     let s = truncate<u64>(days) * 86400 + truncate<u64>(tm[TM_HOUR]) * 3600 + truncate<u64>(tm[TM_MIN]) * 60 +
         truncate<u64>(tm[TM_SEC]);
     return unsafe { arch_rtc_write_epoch(s) };
@@ -137,7 +140,11 @@ unsafe fn rtcIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
         return 0;
     }
     if (req == LX_RTC_SET_TIME) {
-        if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) { return -(EACCES as i64); }
+        if (!cred_use(
+            PRIV_SYS_ADMIN,
+            "set the hardware clock\0".ptr as *CChar,
+            0 as *CChar,
+        )) { return -(EACCES as i64); }
         if (copy_from_user(borrow mut tm as *mut [i32; 9] as *mut void, arg, TM_BYTES) != 0) {
             return -(EFAULT as i64);
         }

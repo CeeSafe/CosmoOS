@@ -504,6 +504,13 @@ out, and so are the lines syslogd put there. syslogd writes a `kern` message
 to the file alone: in the kernel's log it would come round again. A panic's
 last lines are not in the file: nothing runs to write them.
 
+**The audit log.** `klogd` also reads `/dev/audit`
+(docs/kernel/security/design.md, "The audit log") every two seconds, and
+writes the records with the time to `/var/log/audit` itself, a file kept as
+`messages` is. They do not go through `/dev/log`, where any user could send
+a line that looks like one. When `klogd` is restarted it tells again what the
+kernel still has.
+
 **Starting.** At its start it clears the path only of a socket node no one
 is bound to (an earlier run's: a probe `connect` fails with `ECONNREFUSED`,
 the one error that says so): a file there, a socket another `syslogd`

@@ -3,6 +3,11 @@
 // in, and the names of a process's own descriptors, /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr. Beside
 // memdev.cee, whose two devices a host test holds to a digest.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn audit_init();
+}
+
 @header("kernel/errno.h", "kernel/log.h", "kernel/random.h", "kernel/string.h", "kernel/vfs.h")
 extern "C" {
     struct vnode;
@@ -154,6 +159,7 @@ unsafe fn init() {
     device("/dev/full\0".ptr as *CChar, borrow mut FULL_OPS as *mut chrdev_ops as *chrdev_ops);
     let shm = "/dev/shm\0".ptr as *CChar;
     report(shm, vfs_mkdir(0 as *mut vnode, shm, MODE_SHARED));
+    audit_init(); // /dev/audit
     link("/dev/fd\0".ptr as *CChar, "/proc/self/fd\0".ptr as *CChar);
     link("/dev/stdin\0".ptr as *CChar, "/proc/self/fd/0\0".ptr as *CChar);
     link("/dev/stdout\0".ptr as *CChar, "/proc/self/fd/1\0".ptr as *CChar);

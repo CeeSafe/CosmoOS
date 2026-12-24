@@ -9,6 +9,7 @@
  * (so the keyed format's wipe of the master key is in it) are in the digest; every device reference is given back.
  */
 
+#include "audit_stub.h"
 #include "harness.h"
 
 #include <kernel/blk.h>

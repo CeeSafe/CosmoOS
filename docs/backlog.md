@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 9 | 1 | 2 | 12 |
+| Security and isolation | 0 | 8 | 1 | 2 | 11 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **21** | **46** | **109** | **218** |
+| **all** | **42** | **20** | **46** | **109** | **217** |
 
 ## Block devices
 
@@ -348,7 +348,7 @@ Open lines (struck lines are not counted):
 ## Security and isolation
 
 - **SEC-1** security, M. A root session with fewer privileges can rewrite `/etc/svc` and init's scripts, which run with all of them at the next boot.
-- **SEC-2** security, M. No audit logging of privileged operations, logins or denials.
+- ~~**SEC-2** security, M. No audit logging of privileged operations, logins or denials.~~ Done 2026-12-23: `/dev/audit` and `/var/log/audit` ([report](audit/2026-12-23-audit-log-report.md)); logins are what sshd and `su` tell syslog, and the change of uid.
 - **SEC-3** security, M. A confined walk's `..` can pass the root under a concurrent rename (needs a rename sequence count).
 - ~~**SEC-4** security, S. The Linux signal trampoline is executable at the fixed `0x7FFFFFFF1000` in every Linux process.~~ Done by roadmap 1.2's first unit, its third PR: AArch64's trampoline is at a random page per exec, and x86-64 has none (a frame needs `SA_RESTORER`).
 - ~~**SEC-5** security, M. Native programs and static BusyBox are `ET_EXEC`: ASLR does not move their code (static-PIE).~~ Done by the `program-slide` unit.

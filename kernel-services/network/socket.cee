@@ -9,6 +9,11 @@
 // condition function, since a wait entry is C state no CeeSafe local may hold. sock->lock serialises callers; the
 // conditions, the error word and the shut bits are read without it, the last two atomically.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
 @header(
     "kernel/socket.h",
     "kernel/net/tcp.h",
@@ -599,7 +604,7 @@ unsafe fn bind(s: *mut socket, addr: *netaddr) -> i32 {
     if (Ptr.toBorrowMut(s).kind == SOCK_RAW) {
         return -EOPNOTSUPP;
     }
-    if (a.port != 0 && a.port < 1024 && !cred_has(cred_current(), PRIV_NET)) {
+    if (a.port != 0 && a.port < 1024 && !cred_use(PRIV_NET, "bind a port below 1024\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM;
     }
     mutex_lock(lockOf(s));
