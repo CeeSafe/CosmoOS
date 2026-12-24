@@ -64,6 +64,8 @@ extern "C" {
 extern "C" {
     fn lx_flock(a: *mut syscall_args) -> i64;
     fn lx_clock_getres(a: *mut syscall_args) -> i64;
+    fn lx_adjtimex(a: *mut syscall_args) -> i64;
+    fn lx_clock_adjtime(a: *mut syscall_args) -> i64;
     fn lx_sendfile(a: *mut syscall_args) -> i64;
     fn lx_copy_file_range(a: *mut syscall_args) -> i64;
     fn lx_preadv(a: *mut syscall_args) -> i64;
@@ -374,6 +376,10 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
         r = lx_flock(a);
     } else if (nr == number(229, 114)) {
         r = lx_clock_getres(a);
+    } else if (nr == number(159, 171)) {
+        r = lx_adjtimex(a);
+    } else if (nr == number(305, 266)) {
+        r = lx_clock_adjtime(a);
     } else if (nr == number(40, 71)) {
         r = lx_sendfile(a);
     } else if (nr == number(326, 285)) {

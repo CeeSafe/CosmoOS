@@ -462,35 +462,86 @@ name a server gave once is kept by a later boot whose server names none,
 and a name written there by hand is the machine's until a server names
 another.
 
-## syslogd (`userland/system/syslogd.c`; shell completeness S2)
+## syslogd (`userland/system/syslogd.cee`; shell completeness S2)
 
-`/dev/log` into the kernel's log. musl's `syslog(3)` -- BusyBox's
+The system log: `/var/log/messages`, which outlives the boot, and as before
+there was a file, the kernel's log. musl's `syslog(3)` -- BusyBox's
 `logger`, and any program that logs -- sends each message as a datagram to
 the unix socket `/dev/log` as `<PRI>Mmm dd hh:mm:ss TAG: TEXT`. The
 `syslogd` service (`/etc/svc/syslogd`, `privileges none`, `restart
-always`) binds it and writes each message with `SYS_log` as `syslog:
-[FACILITY.LEVEL] TAG: TEXT`: the priority by name, the timestamp dropped
-(the kernel's line has its own), control characters blanked, the line cut
-to what one log line takes (199 bytes). `dmesg` and the console show it;
-nothing is written to a file. At its start it clears the path only of
-a socket node no one is bound to (an earlier run's: a probe `connect`
-fails with `ECONNREFUSED`, the one error that says so): a file there, a
-socket another `syslogd` serves, or one the probe cannot judge (any other
-error) is refused and left alone. Before that check it binds the
-abstract unix name `syslogd:`, the inode of the directory holding the
-socket and its last component -- the endpoint's identity, so every
-spelling of the path is one name -- held for its whole life: a second
-start fails there (`EADDRINUSE`), so two starts cannot both judge one node
-stale and the second unlink what the first has just bound, and the name
-goes with the process however it ends. (stat gives no device number, so
-two directories with one inode number on different filesystems share a
-name: a start can be refused that need not be, never the reverse.) With no
-privileges the kernel's rate limit
-for an unprivileged writer applies to it as to any process: a burst past
-it is dropped, and the next line that gets through says how many were.
-The socket's node is the kernel's 0755, owned by root (the native ABI has
-no `chmod`), so only root's processes can send to it; every login here
-is root's (inventory).
+always`) binds it, and writes each message
+
+- to the file, whole, as `2026-12-23T14:05:09Z FACILITY.LEVEL TAG: TEXT`,
+  the time its own, in UTC;
+- with `SYS_log` as `syslog: [FACILITY.LEVEL] TAG: TEXT`, cut to what one
+  log line takes (199 bytes), so `dmesg` and the console show it.
+
+Control characters are blanked in both.
+
+**The file.** At a megabyte it becomes `messages.1`, the older ones move up
+and `messages.4` is the last, so the log takes at most five. It is 0640,
+root's. When it cannot be written (a full disk) the message still goes to
+the kernel's log, and the file is tried again at the next one. Nothing syncs
+it: what a crash loses is what the filesystem had not committed. On the live
+system it is in memory, like everything there.
+
+**The kernel's messages.** `klogd` (`/etc/svc/klogd`: `syslogd -k`) sends
+them to `/dev/log`, and the file gets them as `kern.LEVEL kernel: TEXT`. It
+is a process of its own because reading the kernel's log takes
+`PRIV_SYS_ADMIN`, which a program that reads what anyone sends must not
+hold. The ring has no sequence numbers, so it reads the whole of it every
+two seconds, finds the last 2 KiB it had read, and sends what follows; if
+they are gone, it says that some messages were lost. Debug lines are left
+out, and so are the lines syslogd put there. syslogd writes a `kern` message
+to the file alone: in the kernel's log it would come round again. A panic's
+last lines are not in the file: nothing runs to write them.
+
+**Starting.** At its start it clears the path only of a socket node no one
+is bound to (an earlier run's: a probe `connect` fails with `ECONNREFUSED`,
+the one error that says so): a file there, a socket another `syslogd`
+serves, or one the probe cannot judge (any other error) is refused and left
+alone. Before that check it binds the abstract unix name `syslogd:`, the
+inode of the directory holding the socket and its last component -- the
+endpoint's identity, so every spelling of the path is one name -- held for
+its whole life: a second start fails there (`EADDRINUSE`), so two starts
+cannot both judge one node stale and the second unlink what the first has
+just bound, and the name goes with the process however it ends. (Two
+directories with one inode number on different filesystems share a name: a
+start can be refused that need not be, never the reverse.)
+
+With no privileges the kernel's rate limit for an unprivileged writer
+applies to what it puts in the kernel's log, as to any process: a burst
+past it is dropped there, and the next line that gets through says how many
+were. The file has them all. The socket's node is 0666, so every account's
+programs can log.
+
+## Scheduled jobs and the clock
+
+Two services the image carries but does not start: their definitions are in
+`/usr/share/svc`, and one becomes a service when it is copied to `/etc/svc`.
+
+- **crond** (`/usr/share/svc/crond`): BusyBox's, over the tables under
+  `/var/spool/cron/crontabs`, one per account, which `crontab -e` edits
+  (as root: nothing here is setuid). Each job runs as the table's account.
+  What it prints goes to the service's log, `/var/log/svc/crond`; there is
+  no mail.
+- **ntpd** (`/usr/share/svc/ntpd`, `privileges sys_admin`): BusyBox's,
+  against the servers of `/etc/ntp.conf`. It steps a clock more than a
+  second off and slews a nearer one with `adjtimex`
+  ([timer](../kernel/timer/design.md#steering-the-wall-clock)). It is not
+  started by itself because the image cannot know which server its network
+  wants asked; the file names pool.ntp.org until someone says otherwise.
+
+## Accounts
+
+BusyBox's `adduser`, `addgroup`, `deluser` and `delgroup` edit
+`/etc/passwd`, `/etc/shadow` and `/etc/group`, as root. An account gets an
+id from 1000 up, a home of its own under `/home` (made by `/etc/rc`), and no
+password until `passwd` sets one; `login`, `su` and, with a key in its
+`~/.ssh/authorized_keys`, ssh take it from there. It has no privileges
+(`docs/kernel/security/design.md`), so it cannot do what root can, and it is
+kept out of root's files by their modes. `sudo` has no counterpart: `su`
+needs `PRIV_CRED`, which only root has.
 
 ## ip (`userland/system/ip.c`; shell completeness S1)
 

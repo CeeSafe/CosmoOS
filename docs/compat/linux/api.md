@@ -253,6 +253,7 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | Nr | Call | Translation | Deviations |
 |---|---|---|---|
 | 228 | `clock_gettime` | `CLOCK_REALTIME` (0) and `REALTIME_COARSE` (5): `clock_realtime_ns` (the RTC at boot plus the monotonic clock, milestone 10); `CLOCK_PROCESS_CPUTIME_ID` (2): `process_cpu_run_ns`, every thread the process has had; `CLOCK_THREAD_CPUTIME_ID` (3): `sched_thread_run_ns` of the caller (both exact; before roadmap 1.2 A5 they read the monotonic clock); every other id `0..7`: `clock_now_ns` | id above 7 `-EINVAL` |
+| 159 / 171, 305 / 266 | `adjtimex`, `clock_adjtime` | `clock_adjust` over a `struct timex`: offset, frequency, tick, step, adjtime's offset, status, errors | any change without `PRIV_SYS_ADMIN` `-EPERM`; a clock but `CLOCK_REALTIME` `-EOPNOTSUPP`, no clock's id `-EINVAL` |
 | 229 | `clock_getres` | one nanosecond for each id `clock_gettime` reads; a null address only checks the id | id above 7 `-EINVAL` |
 | 73 | `flock` | `LOCK_SH`, `LOCK_EX`, `LOCK_UN`, with `LOCK_NB` → `vfs_file_lock_as` with `FILE_LOCK_WHOLE` | a pipe's or a socket's descriptor `-EINVAL` (Linux takes it) |
 | 96 | `gettimeofday` | wall-clock time as `timeval` | timezone argument ignored |

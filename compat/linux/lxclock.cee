@@ -1,0 +1,126 @@
+// lxclock.cee - The Linux personality's adjtimex and clock_adjtime: the wall clock steered, not only set
+// (docs/compat/linux/design.md, "Clock steering"; kernel/timer/wallclock.cee does the steering).
+//
+// A struct timex is 208 bytes, the same on both architectures: words of eight bytes with modes, status and tai as ints
+// in the low half of theirs (both architectures are little-endian). The fields of a pulse-per-second source and tai
+// read zero, as Linux's do without one.
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/syscall.h", "kernel/uaccess.h", "kernel/wallclock_types.h",
+    "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct credentials;
+    struct wallclock_adjust;
+    @cvalue("sizeof(struct wallclock_adjust) == 72 && offsetof(struct wallclock_adjust, fraction) == 64")
+    const ADJUST_LAYOUT: bool = true;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    const EPERM: i32 = 1;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn clock_adjust_changes(a: *wallclock_adjust) -> bool;
+    fn clock_adjust(a: *mut wallclock_adjust) -> i32;
+}
+
+/// A struct wallclock_adjust, which only its own file can make as a value (kernel/timer/wallclock.cee).
+struct Adjust {
+    modes: u32;
+    status: u32;
+    offset: i64;
+    freq: i64;
+    maxerror: i64;
+    esterror: i64;
+    constant: i64;
+    tick: i64;
+    seconds: i64;
+    fraction: i64;
+}
+
+const TIMEX: usize = 208; // sizeof(struct timex)
+
+// Its words.
+const MODES: usize = 0;
+const OFFSET: usize = 1;
+const FREQ: usize = 2;
+const MAXERROR: usize = 3;
+const ESTERROR: usize = 4;
+const STATUS: usize = 5;
+const CONSTANT: usize = 6;
+const PRECISION: usize = 7;
+const TOLERANCE: usize = 8;
+const TIME_SEC: usize = 9;
+const TIME_USEC: usize = 10;
+const TICK: usize = 11;
+
+fn signed(v: u64) -> i64 => truncate<i64>(v);
+
+fn unsigned(v: i64) -> u64 => truncate<u64>(v);
+
+/// The body of both calls over the struct timex at `at`.
+/// Safety: a process's thread.
+unsafe fn adjust(at: u64) -> i64 {
+    var t = [0u64; TIMEX / 8];
+    if (copy_from_user(borrow mut t[0] as *mut u64 as *mut void, at, TIMEX) != 0) {
+        return -EFAULT as i64;
+    }
+    var a = Adjust {
+        modes: truncate<u32>(t[MODES]),
+        status: truncate<u32>(t[STATUS]),
+        offset: signed(t[OFFSET]),
+        freq: signed(t[FREQ]),
+        maxerror: signed(t[MAXERROR]),
+        esterror: signed(t[ESTERROR]),
+        constant: signed(t[CONSTANT]),
+        tick: signed(t[TICK]),
+        seconds: signed(t[TIME_SEC]),
+        fraction: signed(t[TIME_USEC]),
+    };
+    let p = borrow mut a as *mut Adjust as *mut wallclock_adjust;
+    if (clock_adjust_changes(p as *wallclock_adjust) && !cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return -EPERM as i64;
+    }
+    let state = clock_adjust(p);
+    if (state < 0) {
+        return state as i64;
+    }
+    for (i in 0..TIMEX / 8) {
+        t[i] = 0;
+    }
+    t[MODES] = a.modes as u64;
+    t[OFFSET] = unsigned(a.offset);
+    t[FREQ] = unsigned(a.freq);
+    t[MAXERROR] = unsigned(a.maxerror);
+    t[ESTERROR] = unsigned(a.esterror);
+    t[STATUS] = a.status as u64;
+    t[CONSTANT] = unsigned(a.constant);
+    t[PRECISION] = 1;         // us
+    t[TOLERANCE] = 500 << 16; // 500 parts per million
+    t[TIME_SEC] = unsigned(a.seconds);
+    t[TIME_USEC] = unsigned(a.fraction);
+    t[TICK] = unsigned(a.tick);
+    return if (copy_to_user(at, borrow t[0] as *u64 as *void, TIMEX) != 0) -EFAULT as i64 else state as i64;
+}
+
+/// adjtimex(buf).
+/// Safety: the dispatcher's.
+@export("lx_adjtimex")
+unsafe fn adjtimex(a: *mut syscall_args) -> i64 => adjust(Ptr.toBorrow(a as *syscall_args).a[0]);
+
+/// clock_adjtime(clock, buf): the wall clock alone can be steered.
+/// Safety: the dispatcher's.
+@export("lx_clock_adjtime")
+unsafe fn clockAdjtime(a: *mut syscall_args) -> i64 {
+    let clock = truncate<u32>(Ptr.toBorrow(a as *syscall_args).a[0]);
+    if (clock != 0) {
+        return if (clock <= 11) -EOPNOTSUPP as i64 else -EINVAL as i64;
+    }
+    return adjust(Ptr.toBorrow(a as *syscall_args).a[1]);
+}

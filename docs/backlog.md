@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 16 | 8 | 31 |
+| Linux personality | 7 | 0 | 15 | 8 | 30 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 3 | 8 | 7 | 21 |
@@ -50,10 +50,10 @@ Open lines (struck lines are not counted):
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 11 | 1 | 2 | 14 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
-| Commands | 1 | 0 | 5 | 1 | 7 |
+| Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **53** | **109** | **229** |
+| **all** | **44** | **23** | **50** | **109** | **226** |
 
 ## Block devices
 
@@ -207,7 +207,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-14** usability, S. `ITIMER_VIRTUAL` and `ITIMER_PROF` are `-EINVAL`.~~ Done by roadmap 1.2 A5's first PR (CPU time split into user and system time by the tick's samples; both timers, `getrusage`, `times`, the CPU-time clocks; the arithmetic in CeeSafe, `kernel/process/cputime.c`).
 - **LX-15** usability, S. A fork-like `clone` takes only `SIGCHLD` as exit signal (`__WCLONE` not built).
 - **LX-16** usability, S. `fchownat`/`fchmodat` through a dirfd need the handle's write right; Linux needs none.
-- **LX-17** usability, M. `adjtimex`/`clock_adjtime` are `-ENOSYS`: no slewing, `ntpd` runs only with `-q`.
+- ~~**LX-17** usability, M. `adjtimex`/`clock_adjtime` are `-ENOSYS`: no slewing, `ntpd` runs only with `-q`.~~ Done 2026-12-23 (`server-housekeeping`): both calls, over a clock that follows Linux's loop, and an `ntpd` service.
 - **LX-18** nice-to-have, M. SysV shm: `SHM_RND`/`REMAP`, `IPC_SET`, lock/info operations, owner/creator ids, huge pages, IPC namespaces.
 - **LX-19** nice-to-have, S. `rseq` is `-ENOSYS`.
 - **LX-20** nice-to-have, S. `prctl` is the dumpable flag alone.
@@ -398,10 +398,10 @@ Open lines (struck lines are not counted):
 ## Commands
 
 - **USR-1** usability, S. The live image's native shell expands `$?` for a whole line before running it.
-- **USR-2** usability, S. `/dev/log` is root-writable only (no native `chmod` for `syslogd`).
-- **USR-3** usability, S. No `useradd`; a second user is made by editing `/etc/passwd`.
+- ~~**USR-2** usability, S. `/dev/log` is root-writable only (no native `chmod` for `syslogd`).~~ Done 2026-12-23 (`server-housekeeping`).
+- ~~**USR-3** usability, S. No `useradd`; a second user is made by editing `/etc/passwd`.~~ Done 2026-12-23 (`server-housekeeping`): `adduser`, `addgroup`, `deluser`, `delgroup`.
 - **USR-4** usability, S. `/etc/fstab` cannot name `LABEL=` or `UUID=`.
-- **USR-5** nice-to-have, S. No `xz` compressor; `syslogd` keeps no file or ring; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
+- **USR-5** nice-to-have, S. No `xz` compressor; `lsblk` has no `MAJ:MIN` or options; `blkid` knows no FAT or `PARTLABEL`.
 - **USR-6** correctness, S. `cosmo-sh` hands the terminal to a foreground job as its last stage is spawned (COSMO_SPAWN_FOREGROUND), so the group holds every stage when it takes ^C; the earlier stages of a pipeline start in the background for the moment the spawns take, and one that checks the terminal at its first instruction can still stop itself. A start barrier (spawn stopped, continue the group) would close it (Codex on #424).
 - ~~**USR-7** usability, S. No `/dev/urandom` or `/dev/random`: a shell script wanting random or incompressible bytes reads nothing (`head -c N /dev/urandom` gives at most the error); tests use awk's `rand()` or gzip output instead (test-pkgtx, test-fsck).~~ Done 2026-12-23 (`kernel-services/vfs/devnodes.cee`; docs/audit/2026-12-23-linux-devices-report.md).
 - ~~**USR-8** correctness, S. On the installed system `/run/svc` is on the root disk and nothing clears it at boot, so a pid file outlives its service; `svc`'s `running()` trusts any pid `kill(p, 0)` can signal, and a boot where another process has that pid says `svc: dropbear is already running` and never starts it. Seen on the Parallels VM 2026-10-23: `dropbear.pid` held 13 from 2026-10-22, pid 13 was `syslogd` at every boot, and ssh was refused through several boots and upgrades (cleared by hand). Clear `/run` at boot (or mount a ramfs on it), or check the pid is the service's supervisor.~~ Done by #446 (a fresh ramfs on `/run` at every boot; a pid file records the start time and is checked against the supervisor's cmdline; U14).

@@ -4555,3 +4555,17 @@ See the [history index](README.md).
   - `lxbig` (rc.linux), which passes on Linux too.
   - Backlog MEM-11 closed.
   - Report: `docs/audit/2026-12-23-program-size-report.md`.
+- **What a server needs beside its programs** (2026-12-23,
+  `server-housekeeping`):
+  - The wall clock can be steered as Linux's is: `kernel/timer/wallclock.cee`
+    (moved out of `timer.c`), `adjtimex` and `clock_adjtime`. BusyBox's
+    `ntpd` runs as a daemon, with a service definition to copy.
+  - The system log is kept: `syslogd` (CeeSafe, was C) writes
+    `/var/log/messages`, turned over at a megabyte, and `klogd` sends it the
+    kernel's messages.
+  - Scheduled jobs (`crond`, `crontab`) and accounts (`adduser`, `addgroup`,
+    `deluser`, `delgroup`), all BusyBox's.
+  - `test_wallclock.c`, `test_syslogd.c`, `lxcalls: clock`, and stages j and
+    l of `make test-net-login`; a guide page, `accounts.md`.
+  - Backlog LX-17, USR-2 and USR-3 closed, USR-5 narrowed.
+  - Report: `docs/audit/2026-12-23-server-housekeeping-report.md`.

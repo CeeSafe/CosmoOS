@@ -101,7 +101,7 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # runtime and the user programs' panic hook; freestanding CeeSafe has no main, so it exports cosmo_program_main and
 # the link names that main. A C program that links code generated from CeeSafe (install_gpt.c's GPT code) links the
 # same runtime and hook: USER_CEE_LINKED.
-USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink sync vmmtest polltest trunctest locktest
+USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink sync syslogd vmmtest polltest trunctest locktest
 USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1)) \
 	$(if $(filter $(1),$(USER_CEE_LINKED)),userland/lib/ceesafe_panic.c)
@@ -146,7 +146,9 @@ USER_ARCHIVE_ENTRIES := \
 	etc/group=$(ROOT)/userland/etc/group \
 	etc/svc/hello=$(ROOT)/userland/etc/svc/hello \
 	etc/svc/greeter=$(ROOT)/userland/etc/svc/greeter \
-	etc/svc/syslogd=$(ROOT)/userland/etc/svc/syslogd \
+	etc/svc/syslogd=$(ROOT)/userland/etc/svc/syslogd etc/svc/klogd=$(ROOT)/userland/etc/svc/klogd \
+	etc/ntp.conf=$(ROOT)/userland/etc/ntp.conf \
+	usr/share/svc/ntpd=$(ROOT)/userland/share/svc/ntpd usr/share/svc/crond=$(ROOT)/userland/share/svc/crond \
 	etc/pkg/repos.conf=$(ROOT)/userland/etc/pkg/repos.conf etc/pkg/provides=$(ROOT)/userland/etc/pkg/provides \
 	etc/cosmo-release.conf=$(ROOT)/userland/etc/cosmo-release.conf \
 	$(foreach k,$(PKG_TRUST_PUBS),etc/pkg/keys/$(notdir $(k))=$(k))
@@ -156,7 +158,8 @@ USER_ARCHIVE_ENTRIES += etc/rc.test=$(ROOT)/userland/etc/rc.test etc/rc.linux=$(
 endif
 USER_ARCHIVE_DEPS := $(USER_ELFS) $(ROOT)/userland/etc/rc $(ROOT)/userland/etc/fstab $(ROOT)/userland/etc/rc.test $(ROOT)/userland/etc/rc.linux \
 	$(ROOT)/userland/etc/pkg/repos.conf $(ROOT)/userland/etc/pkg/provides $(ROOT)/userland/etc/cosmo-release.conf $(PKG_TRUST_PUBS) $(ROOT)/userland/etc/passwd $(ROOT)/userland/etc/group \
-	$(ROOT)/userland/etc/svc/hello $(ROOT)/userland/etc/svc/greeter $(ROOT)/userland/etc/svc/syslogd \
+	$(ROOT)/userland/etc/svc/hello $(ROOT)/userland/etc/svc/greeter $(ROOT)/userland/etc/svc/syslogd $(ROOT)/userland/etc/svc/klogd \
+	$(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/crond \
 	$(ROOT)/userland/system/cosmo-console.sh $(ROOT)/userland/system/cosmo-welcome.sh $(ROOT)/userland/etc/profile
 
 .PHONY: userland

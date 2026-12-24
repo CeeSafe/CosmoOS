@@ -549,6 +549,7 @@ LINUXTEST_MARKERS = [
     r"^lxcalls: memory ok$",
     r"^lxcalls: caps ok$",
     r"^lxcalls: socket ok$",
+    r"^lxcalls: clock ok$",
     r"^lxcalls: ok$",
     # lxdev: the files programs open in /dev and /proc.
     r"^lxdev: devices ok$",
