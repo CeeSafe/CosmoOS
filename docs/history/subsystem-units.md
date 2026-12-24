@@ -4542,6 +4542,13 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Short names that a listing lost** (2026-12-23, `short-names`):
+  - `getdents64` counts the entries in the records that the caller will have
+    (`file_readdir_as`); it read more short names than fitted, and dropped them.
+  - A listing of `/proc` that fills its reader's buffer goes on; it came out empty.
+  - `lxcalls`, part `list`; `tools/short-names-probe.py`.
+  - Backlog LX-43 and LX-44, filed and closed.
+  - Report: `docs/audit/2026-12-23-short-names-report.md`.
 - **Sequence numbers in two self-tests** (2026-12-23, `tcp-test-wrap`):
   - NET-33: `net-tcp-rfc5961` and `net-icmp-limit` did plain sums with TCP's
     sequence numbers, which begin at random and wrap. About one boot in 40,000

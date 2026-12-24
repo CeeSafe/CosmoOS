@@ -45,7 +45,7 @@ enum vnode_type {
  * count bounds the walk as well, and both answer -ELOOP. */
 #define VFS_MAX_SYMLINKS 8u
 
-/* readdir callback: return nonzero to stop. */
+/* readdir callback: return nonzero to stop. readdir then returns 0, or that number if it is above 0. */
 typedef int (*vfs_dirent_cb)(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type);
 
 struct file;   /* defined below; named by the per-open vnode ops */

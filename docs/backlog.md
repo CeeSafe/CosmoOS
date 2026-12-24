@@ -230,6 +230,8 @@ Open lines (struck lines are not counted):
 - ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
+- ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
+- ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 
 ## Lock validator and concurrency
 

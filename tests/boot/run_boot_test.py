@@ -544,6 +544,7 @@ LINUXTEST_MARKERS = [
     r"^lxcalls: copy ok$",
     r"^lxcalls: size ok$",
     r"^lxcalls: names ok$",
+    r"^lxcalls: list ok$",
     r"^lxcalls: wait ok$",
     r"^lxcalls: sched ok$",
     r"^lxcalls: memory ok$",

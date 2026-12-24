@@ -166,7 +166,10 @@ kernel's, so it also runs on Linux, where it must pass too:
 `lxcalls` (`tests/linux/lxcalls.c`), the same kind of program and run after
 it: `copy` (`sendfile` to a file, a pipe and a socket, `copy_file_range`,
 the vectors at an offset), `size` (`fallocate`, `truncate`, the advisory
-calls), `names` (`faccessat`, `renameat2`, `close_range`), `wait` (`wait4`
+calls), `names` (`faccessat`, `renameat2`, `close_range`), `list` (300 short
+names, and 60 open files in `/proc/self/fd`, read by `getdents64` in buffers of
+32 KiB down to one record, each told once; `tools/short-names-probe.py` shows the
+ones that were lost), `wait` (`wait4`
 for a group, `waitid` for an exit, a stop and a continue, kept and collected,
 `rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, beside a thread that
 changes the range's protection too, `mlock`) and `caps`,
