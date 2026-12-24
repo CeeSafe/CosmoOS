@@ -37,4 +37,13 @@ cases of its own (`added routes`, `arp set`, `dhcp routes`, `test_netcfg`).
 
 ## Validation
 
-@@VALIDATION@@
+On this code (only documents changed after):
+
+| Check | Result |
+|---|---|
+| `make host-test`, with the sanitizers | pass |
+| `make test QEMU_SMP=4`, x86-64 | pass, 208.1 s |
+| Both architectures built | pass |
+
+The AArch64 boot was last run with the units above this one, and passed. The
+checks of the pull request run it on this branch.
