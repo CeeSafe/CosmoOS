@@ -2035,9 +2035,6 @@ static unsigned split_at_ends(struct vm_space *space, vaddr_t base, size_t size,
     return used;
 }
 
-/* Defined with the replacement primitive below, which is what sets the flag. */
-static bool range_quiesced(struct vm_space *space, vaddr_t base, size_t size);
-
 int vm_user_unmap(struct vm_space *space, uint64_t base, size_t size, unsigned flags)
 {
     KASSERT(space->user);
@@ -2050,18 +2047,8 @@ int vm_user_unmap(struct vm_space *space, uint64_t base, size_t size, unsigned f
     unsigned nr = 0, used = 0;
     int rc = 0;
 
+    mutex_lock(&space->replace_lock);   /* whoever claims a range holds it, so no other claim is met here */
     arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-    /*
-     * A region another replacement has claimed is not ours to unlink:
-     * that replacement is between its teardown and its swap and expects
-     * to find exactly what it left. Report it rather than corrupt it --
-     * the caller is racing munmap against MAP_FIXED on one range, which
-     * is a bug in the caller, but it must not become a bug here.
-     */
-    if (range_quiesced(space, (vaddr_t)base, size)) {
-        rc = -EBUSY;
-        goto out;
-    }
     if ((flags & VM_UNMAP_STRICT) && !range_fully_mapped(space, (vaddr_t)base, size)) {
         rc = -EINVAL;
         goto out;
@@ -2074,26 +2061,37 @@ int vm_user_unmap(struct vm_space *space, uint64_t base, size_t size, unsigned f
     used = split_at_ends(space, (vaddr_t)base, size, spares);
     KASSERT(used == need);
 
-    /* Unlink every region now inside the range. */
-    struct vm_region *r, *tmp;
-    list_for_each_entry_safe(r, tmp, &space->regions, link) {
+    /* Claim every region now inside the range, which stays linked until its pages are gone (M57). Unlinked first, as it
+     * was, the range was free for the next mmap, and the teardown then took the new owner's pages. */
+    struct vm_region *r;
+    list_for_each_entry(r, &space->regions, link) {
         if (r->base + r->size <= base)
             continue;
         if (r->base >= base + size)
             break;
-        KASSERT(r->base >= base && r->base + r->size <= base + size);
-        list_remove(&r->link);
+        KASSERT(r->base >= base && r->base + r->size <= base + size && !(r->flags & VM_REGION_QUIESCED));
+        r->flags |= VM_REGION_QUIESCED | VM_REGION_LEAVING;
         space->mapped_pages -= r->size / PAGE_SIZE;
-        list_push_back(&gone, &r->link);   /* only the record: frames are found by the tables */
         nr++;
+    }
+    /* One by one: what lies between them is nobody's, and may be mapped meanwhile. */
+    r = list_first_entry(&space->regions, struct vm_region, link);
+    for (unsigned i = 0; i < nr; i++) {
+        while (!(r->flags & VM_REGION_LEAVING))
+            r = list_entry(r->link.next, struct vm_region, link);
+        spin_unlock_irqrestore(&space->lock, s);
+        user_range_teardown(space, r->base, r->size, false);
+        s = spin_lock_irqsave(&space->lock);
+        struct vm_region *next = list_entry(r->link.next, struct vm_region, link);
+        list_remove(&r->link);
+        list_push_back(&gone, &r->link);
+        r = next;
     }
 out:
     spin_unlock_irqrestore(&space->lock, s);
-
-    if (rc == 0 && nr > 0) {
-        user_range_teardown(space, (vaddr_t)base, size, false);
+    mutex_unlock(&space->replace_lock);
+    if (nr > 0)
         file_hold_release(space);
-    }
     regions_put_all(&gone);
     for (unsigned i = used; i < 2; i++)
         if (spares[i])
@@ -2382,10 +2380,8 @@ static int map_replace(struct vm_space *space, struct vm_region *fresh)
      * `region_split` copies flags, so anything that split the claimed
      * region while the teardown ran left pieces carrying the claim,
      * and clearing one pointer would strand the others: faults there
-     * would retry for ever, copies would take -EFAULT, and later
-     * unmaps and replacements would see -EBUSY. Nothing splits it
-     * today -- `vm_user_protect` refuses a claimed range, just below
-     * -- and this loop is what keeps that from being load-bearing.
+     * would retry for ever. Nothing splits it today: `vm_user_protect`
+     * refuses a claimed range.
      */
     s = spin_lock_irqsave(&space->lock);
     struct vm_region *qr;
@@ -2534,6 +2530,7 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
      * for the readers of that list (see map_file's header).
      */
     if (placed) {
+        mutex_lock(&space->replace_lock);   /* until the claim is gone: a fork meets none (M57) */
         arch_irq_state_t ps = spin_lock_irqsave(&space->lock);
         int prc = 0;
         if (space->mapped_pages + npages > space->limit_mapped_pages)   /* COSMO_RLIMIT_AS */
@@ -2551,6 +2548,7 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
         }
         spin_unlock_irqrestore(&space->lock, ps);
         if (prc) {
+            mutex_unlock(&space->replace_lock);
             r->fmap = NULL;
             if (m->shared)
                 __atomic_fetch_sub(&space->shared_maps, 1u, __ATOMIC_ACQ_REL);
@@ -2611,6 +2609,7 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
         list_remove(&r->link);
         space->mapped_pages -= npages;
         spin_unlock_irqrestore(&space->lock, ps);
+        mutex_unlock(&space->replace_lock);
     }
     if (clash) {
         /* Undo what was counted before the record was built: the
@@ -2634,6 +2633,7 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
         arch_irq_state_t ps = spin_lock_irqsave(&space->lock);
         r->flags &= ~VM_REGION_QUIESCED;
         spin_unlock_irqrestore(&space->lock, ps);
+        mutex_unlock(&space->replace_lock);
         *placed = base;
         return 0;
     }

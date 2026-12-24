@@ -416,9 +416,9 @@ The range is owned by a region at every instant, including any hole it
 spans: the replaced records are unlinked and the new region inserted,
 marked `VM_REGION_QUIESCED`, under one hold of `space->lock`, and the
 claim is released only after `user_range_teardown` has run. Nothing
-may fault into a claimed region and nothing but the owning replacement
-may unlink or split one — `vm_user_unmap` and `vm_user_protect` both
-answer `-EBUSY`. Invariant **M40**.
+may fault into a claimed region and nothing but its owner
+may unlink or split one: `vm_user_protect` answers `-EBUSY`, and
+`vm_user_unmap` and a fork wait. Invariants **M40** and **M57**.
 
 Every fallible step precedes the first change, so the finishing swap
 cannot fail. `-EINVAL` for a bad range, W+X, or `VM_REGION_POPULATED`
@@ -501,8 +501,8 @@ FILE region in the range has a `maxprot` that does not cover `prot`
 (a shared mapping of a file opened read-only), checked over the whole
 range before anything changes; `-ENOMEM` if a
 page of the range is unmapped or a split spare cannot be allocated,
-with nothing changed; `-EBUSY` if a `MAP_FIXED` replacement has claimed
-part of the range (invariant M40 — splitting a quiesced region would
+with nothing changed; `-EBUSY` if a `MAP_FIXED` replacement or an unmap
+has claimed part of the range (invariants M40 and M57 — splitting a quiesced region would
 copy the claim into pieces the owner does not know about). In a FILE
 region the leaves are rewritten per page: a cache frame gets
 `prot & ~WRITE` whatever `prot` records, shared or private, and only a

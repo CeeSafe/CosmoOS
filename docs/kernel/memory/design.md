@@ -592,7 +592,7 @@ trap, as they must.
 `vm_user_unmap` and `vm_user_protect` take any page-aligned range inside
 the user window. Under `space->lock`:
 
-- a region that lies wholly inside the range is unlinked (unmap) or
+- a region that lies wholly inside the range is claimed and later unlinked (unmap) or
   re-protected (protect);
 - a region that straddles a range end is **split** at that end: the head
   keeps `GUARD_BELOW`, the tail keeps `GUARD_ABOVE`, both keep kind,
@@ -605,13 +605,16 @@ the user window. Under `space->lock`:
   cache, flags and name pointer, and has no guard page between them. The
   brk heap therefore stays one region as it grows.
 
-The frames of an unmapped range are released after the lock is dropped,
-by address range (`user_range_teardown(space, va, len)`: query the frame
-of each page, unmap the chunk, shoot down, free; what has no table is
-stepped over), with the regions
-already unlinked or shrunk. A fault in the range during that window
-finds no region and is fatal or `-EFAULT`; it cannot repopulate a page
-that is about to be freed (audit 5.2 MEDIUM, closed).
+The frames of an unmapped range are released region by region
+(`user_range_teardown(space, va, len)`: query the frame of each page,
+unmap the chunk, shoot down, free; what has no table is stepped over).
+That lets go of the space's lock between chunks, so the regions stay on
+the space's list, **claimed**, until their pages are gone, and are
+unlinked then (M57). A fault in the range during that window installs
+nothing: a program's access is tried again, and is fatal once the region
+has gone; a copy of the kernel's answers `-EFAULT`. No page that is about
+to be freed can come back (audit 5.2 MEDIUM, closed), and no `mmap` is
+given the range while something is still to be taken from it.
 
 Semantics by caller:
 

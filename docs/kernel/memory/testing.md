@@ -102,8 +102,8 @@ replacement would hang a faulting thread rather than fail it.
 Four hundred overlapping replacements from two threads, then a
 replacer against an unmapper, then a replacer against a **filler** and
 a **protector** over a 64-page range whose hole is re-punched every
-round. Every replacement must return 0; the unmapper may see only 0 or
-`-EBUSY`; nothing may be left claimed across the whole area; and
+round. Every replacement must return 0; the unmapper may see only 0,
+for it waits (M57); nothing may be left claimed across the whole area; and
 `mapped_pages` must equal the sum of the region sizes.
 
 Each thread is there for a defect that reached review: the overlapping
@@ -434,6 +434,22 @@ Not tested yet:
 Planned: a `QEMU_MEM=6G` CI job once the runners allow it, an OOM
 injection hook (`PMM_FLAGS_FAIL_INJECT` under `CONFIG_DEBUG`), a host
 test for `mmu.c` against a fake direct map, and SMP stress with Phase 3.
+
+### `SELFTEST: munmap-race` (`selftest_munmap_race`, `kernel/memory/unmaptest.cee`)
+
+A range is free only when its pages are gone (M57). One kernel thread
+maps and unmaps a megabyte of populated pages in a scratch space, 100
+times. All the while a second maps eight pages that are to be filled when
+they are touched, and looks whether a page is there already: one would be
+the first thread's, still to be torn down. It asks for a place at the end
+of the megabyte, which the teardown comes to last. A third forks the
+space every millisecond, and a fourth maps and unmaps a page of a file,
+which is inserted claimed: a fork that met a claimed region would halt
+the machine. No page may be there, no call refused, and the space must
+count no page at the end. The defect is a race, so this is a rate;
+`tools/unmap-claim-probe.py` measures it with the old order, and holds a
+file mapping between its claim and its end to show the fork's half every
+time.
 
 ## File-backed regions (the file-regions unit)
 
