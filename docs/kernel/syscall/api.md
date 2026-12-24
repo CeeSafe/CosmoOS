@@ -241,8 +241,8 @@ Details per call:
   and when a range becomes executable the kernel synchronises its
   instruction stream (on AArch64 user code cannot: `SCTLR_EL1.UCI` is
   not set). `EBUSY` is the one answer POSIX does not name: a `MAP_FIXED`
-  replacement on another thread holds part of the range for the length
-  of its teardown (invariant M40), which is a race in the caller, not
+  replacement or a `munmap` on another thread holds part of the range for
+  the length of its teardown (invariants M40 and M57), which is a race in the caller, not
   something to sleep through. The Linux personality's `mprotect` rounds
   `len` up; the native one requires a page multiple, as `munmap` does.
 - **futex_wait**, **futex_wake**, **futex_requeue** on a word in a

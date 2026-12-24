@@ -217,6 +217,7 @@ bool selftest_cwd_hold_native(const char **reason);    /* a held walk: the cwd r
 bool selftest_cwd_hold_linux(const char **reason);
 bool selftest_dirfd_rights(const char **reason);        /* a narrowed directory handle stays narrowed (P31) */     /* the same through the Linux door */
 bool selftest_mmap_place_race(const char **reason);    /* concurrent placements, both forms (M46) */
+bool selftest_munmap_race(const char **reason);        /* what a thread maps, the others' unmaps leave (M57) */
 bool selftest_vm_file_fault_hold(const char **reason);   /* a FILE fault held between its phases: a racing install, an unmap */
 bool selftest_vm_file_readpage_fail(const char **reason); /* an injected readpage failure under a mapping is SIGBUS */
 bool selftest_process_nproc(const char **reason);     /* NPROC admission under concurrent spawns */

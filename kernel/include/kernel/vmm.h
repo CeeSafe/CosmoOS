@@ -68,16 +68,15 @@ struct vm_file_map {
 #define VM_REGION_POPULATED   (1u << 2)  /* ANON: fully populated at creation */
 #define VM_REGION_USER        (1u << 3)  /* accessible from user mode (U/S) */
 /*
- * A replacement owns this region and is tearing its pages down. The range
- * stays owned -- so no mmap(NULL, ...) can be handed it -- but nothing may
- * fault a page into it and nothing but the owning replacement may unlink
- * it. A user fault on such a region installs nothing and returns, so the
- * instruction retries; a kernel fault inside a user copy takes the fixup
- * and reports -EFAULT. Set and cleared by vm_user_map_anon_replace, which
- * holds vm_space::replace_lock throughout, so it is never seen by anyone
- * but that one writer and the readers below.
+ * Claimed (M40, M57): someone is making this region or taking it away. The
+ * range stays owned, so no mmap(NULL, ...) can be handed it, but nothing may
+ * fault a page into it. A user fault on it installs nothing and returns, so
+ * the instruction retries; a kernel fault inside a user copy takes the fixup
+ * and reports -EFAULT. Whoever claims holds vm_space::replace_lock until the
+ * claim is gone.
  */
 #define VM_REGION_QUIESCED    (1u << 4)
+#define VM_REGION_LEAVING     (1u << 5)  /* with a claim: vm_user_unmap's, to go when its pages have */
 
 struct vm_region {
     struct list_node link;   /* in vm_space.regions, sorted by base */
@@ -332,8 +331,7 @@ int vm_user_futex_key(struct vm_space *space, uint64_t uaddr, bool private, stru
  * for W+X or a bad range; -EACCES if a FILE region in the range has a
  * maxprot that does not cover `prot` (nothing changes); -ENOMEM if a
  * page of the range is unmapped (nothing changes) or a split cannot be
- * allocated; -EBUSY if a
- * MAP_FIXED replacement has claimed part of the range -- splitting a
+ * allocated; -EBUSY if a MAP_FIXED replacement or an unmap has claimed part of the range -- splitting a
  * VM_REGION_QUIESCED region would copy the claim into pieces the
  * owner does not know about (invariant M40). The -EBUSY arrived with
  * that unit and this contract did not: a stale contract in a header
