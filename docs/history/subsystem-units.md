@@ -4725,3 +4725,10 @@ See the [history index](README.md).
   - `make test-ports`, step t, expects the new version and sends 24000000
     bytes to a program through it.
   - Report: `docs/audit/2026-12-24-ceessh-0.1.2-report.md`.
+- **ceessh 0.1.3** (2026-12-24, `ceessh-0.1.3`):
+  - `ports/ceessh/`: the package goes from 0.1.2 to 0.1.3, whose server ends
+    a program when the client has stopped reading, and whose name for
+    clients begins with `OpenSSH`, which OpenSSH's client needs for that.
+  - `make test-ports`, step t, expects the new version and name, and breaks
+    off an endless program.
+  - Report: `docs/audit/2026-12-24-ceessh-0.1.3-report.md`.
