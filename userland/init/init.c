@@ -1002,21 +1002,18 @@ static void proc_selftest(void)
     CHECK(strstr(psout, "sh") != NULL);
     CHECK(strstr(psout, "init") == NULL);
 
-    /* And it cannot signal out of its domain: pid 1 exists, and inside
-     * the domain it must look as though it does not. */
-    /* And /proc obeys the domain too, since it asks the same question:
-     * pid 1 certainly exists and must not be readable from in here. */
-    const char *dproc_argv[] = { "sh", "-c", "cat /proc/1/status", NULL };
-    pid_t dpp = spawnve_domain("/bin/cosmo-sh", dproc_argv, NULL, NULL, 0);
-    CHECK(dpp > 1);
-    int dpstatus = 0;
-    CHECK(waitpid(dpp, &dpstatus, 0) == dpp && dpstatus != 0);
-
-    const char *kill_argv[] = { "sh", "-c", "kill 1 || busybox kill -0 1", NULL };
-    pid_t kpid = spawnve_domain("/bin/cosmo-sh", kill_argv, NULL, NULL, 0);
-    CHECK(kpid > 1);
-    int kstatus = 0;
-    CHECK(waitpid(kpid, &kstatus, 0) == kpid && kstatus != 0);
+    /* And it cannot signal out of its domain, by this system's call or by Linux's (BusyBox): this process exists, and
+     * inside the domain it must look as though it does not. /proc obeys the domain too, since it asks the same
+     * question: pid 1 certainly exists and must not be readable from in here. */
+    char self[16];
+    CHECK(snprintf(self, sizeof(self), "%d", (int)getpid()) > 0);
+    const char *inside[][5] = { { "sh", "-c", "cat /proc/1/status", NULL }, { "sh", "-c", "kill 1", NULL },
+                                { "busybox", "kill", "-0", self, NULL } };
+    for (int i = 0; i < 3; i++) {
+        pid_t kpid = spawnve_domain(i < 2 ? "/bin/cosmo-sh" : "/bin/busybox", inside[i], NULL, NULL, 0);
+        int kstatus = 0;
+        CHECK(kpid > 1 && waitpid(kpid, &kstatus, 0) == kpid && kstatus != 0);
+    }
 
     /*
      * Mount namespaces (docs/kernel/security/design.md §1d, S12). Both
