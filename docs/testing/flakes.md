@@ -925,7 +925,7 @@ thrtest: FAIL env_reader start at line 883: rc -17
 ```
 
 `-17` is `EEXIST`. Not the join/teardown race above, and not memory
-pressure — `RLIMIT_AS` defaults to 2 GiB and the kernel-allocation
+pressure — `RLIMIT_AS` defaulted to 2 GiB then and the kernel-allocation
 theory that replaced it predicted `-12`. Both were reasoning from
 plausibility; one line of instrumentation beat both.
 

@@ -11,7 +11,7 @@
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mountns.h", "kernel/mutex.h",
-    "kernel/string.h", "kernel/vfs.h", "vfs_internal.h",
+    "kernel/string.h", "kernel/notify_types.h", "kernel/vfs.h", "vfs_internal.h",
 )
 extern "C" {
     struct file;
@@ -114,6 +114,18 @@ extern "C" {
     const COSMO_O_DIRECTORY: u32 = 0x10000;
     const COSMO_O_NOFOLLOW: u32 = 0x20000;
 }
+
+// What is told to a file's watchers (notify.cee), and the events' values there.
+extern "C" {
+    fn notify_active() -> bool;
+    fn notify_file(vn: *mut vnode, mask: u32);
+    fn notify_entry(dir: *mut vnode, vn: *mut vnode, mask: u32, cookie: u32, name: *CChar, len: usize);
+    fn notify_name(dir: *mut vnode, vn: *mut vnode, name: *CChar, len: usize);
+}
+const NOTIFY_MODIFY: u32 = 0x2;
+const NOTIFY_ATTRIB: u32 = 0x4;
+const NOTIFY_OPEN: u32 = 0x20;
+const NOTIFY_CREATE: u32 = 0x100;
 
 // errno.h, vfs.h, cred.h, kmalloc.h and syscall.h's.
 const SLASH: u8 = 0x2F;
@@ -254,6 +266,9 @@ unsafe fn setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
     }
     let rc = store(vn);
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_ATTRIB);
+    }
     return rc;
 }
 
@@ -314,6 +329,9 @@ unsafe fn chown(vn: *mut vnode, uid: u32, gid: u32) -> i32 {
         x.ctime_ns = oldCtime;
     }
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_ATTRIB);
+    }
     return rc;
 }
 
@@ -564,6 +582,9 @@ unsafe fn step(w: borrow mut Walk, dir: *mut vnode, name: *u8, len: usize, out: 
     mutex_lock(lockOf(dir));
     let rc = if ((Ptr.toBorrow(dir as *vnode).flags & VNODE_DEAD) != 0) -ENOENT else opLookup(dir, name, len, out);
     mutex_unlock(lockOf(dir));
+    if (rc == 0 && notify_active()) {
+        notify_name(dir, *Ptr.toBorrow(out as **mut vnode), name as *CChar, len);
+    }
     vnode_put(dir);
     if (rc != 0) {
         return rc;
@@ -1020,6 +1041,9 @@ unsafe fn openWalk(
                     borrow mut vn as *mut *mut vnode,
                 );
                 created = rc == 0;
+                if (created) {
+                    notify_entry(parent, vn, NOTIFY_CREATE, 0, lastPtr as *CChar, len);
+                }
             }
         } else if (rc == 0 && (flags & COSMO_O_CREAT) != 0 && (flags & COSMO_O_EXCL) != 0) {
             vnode_put(vn);
@@ -1034,6 +1058,9 @@ unsafe fn openWalk(
             break;
         }
         if (Ptr.toBorrow(vn as *vnode).kind != VNODE_LNK) {
+            if (mountOf(vn) == mountOf(parent)) {
+                notify_name(parent, vn, lastPtr as *CChar, len);
+            }
             vnode_put(parent);
             nameStep(mut w, lastPtr as *u8, len);
             break;
@@ -1123,6 +1150,7 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
             vnode_put(vn);
             return rc;
         }
+        notify_file(vn, NOTIFY_MODIFY);
     }
     return openVnodeAs(vn, flags, out);
 }
@@ -1139,6 +1167,7 @@ unsafe fn openVnodeAs(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 {
     if (orc != 0) {
         return orc;
     }
+    notify_file(vn, NOTIFY_OPEN);
     let slot = Ptr.toBorrowMut(out);
     *slot = f;
     return 0;

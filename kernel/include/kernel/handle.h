@@ -15,7 +15,7 @@
 #include <uapi/cosmo/syscall.h>
 
 #define HANDLE_TABLE_SIZE 64    /* slots inline in every table */
-#define HANDLE_TABLE_MAX  1024  /* slots a table grows to, on the heap: every handle is below it */
+#define HANDLE_TABLE_MAX  65536 /* slots a table grows to, on the heap: every handle is below it */
 
 /*
  * A handle is a capability: what a process may do with an object is what
@@ -90,6 +90,8 @@ _Static_assert(sizeof(((struct handle_table *)0)->entries) / sizeof(struct handl
                "handle.cee's table size is HANDLE_TABLE_SIZE");
 
 void handle_table_init(struct handle_table *t);
+
+int handle_table_slots(struct handle_table *t);   /* the slots there are now: every handle is below it */
 
 /* Close every handle (drops the table's references). */
 void handle_table_destroy(struct handle_table *t);

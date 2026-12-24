@@ -1,5 +1,8 @@
 # /etc/rc - run by init before the console shell (docs/userland/).
 echo "CosmoOS userland ready"
+# Where users' homes and the scheduled jobs' tables go, for a system
+# installed before it had either.
+mkdir -p /home /var/spool/cron/crontabs
 # The filesystems /etc/fstab lists (shell completeness S6), before the
 # services that may use them. BusyBox mount; one that fails is reported
 # and the rest still mount.

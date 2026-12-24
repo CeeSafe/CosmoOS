@@ -29,10 +29,13 @@ CHOWN CHGRP SU
 REBOOT HALT HWCLOCK NTPD
 MOUNT UMOUNT
 NICE RENICE
-LOGIN PASSWD""".split())
+LOGIN PASSWD
+ADJTIMEX
+CROND CRONTAB ADDUSER ADDGROUP DELUSER DELGROUP""".split())
 # M4 (decision 5); v1.0.2's everyday commands; ping over raw ICMP sockets; poweroff; shell completeness S1's
 # network inspection, S2's applets, S3's process tools, S4's ownership, S5's power and clock, S6's mounting,
-# roadmap 1.2 A5's nice values, and the console's login (docs/userland/design.md, "The console's session")
+# roadmap 1.2 A5's nice values, the console's login (docs/userland/design.md, "The console's session"),
+# adjtimex beside ntpd, and scheduled jobs and accounts (docs/userland/design.md, "Scheduled jobs" and "Accounts")
 
 FORCE = {
     "STATIC": "y",                 # decision 6: a static binary
@@ -78,6 +81,8 @@ FORCE = {
     # The console's login: passwd hashes a new password with SHA-512 crypt ($6$), not defconfig's DES, which keeps
     # eight characters and is broken by brute force.
     "FEATURE_DEFAULT_PASSWD_ALGO": '"sha512"',
+    # No sendmail: a job's output goes where crond's does, the service's log.
+    "FEATURE_CROND_CALL_SENDMAIL": "n",
 }
 
 

@@ -50,7 +50,7 @@ unsigned procfs_texts_live(void);
  * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
  * /proc/sys. */
-#define PROCFS_DIGEST 0xd5bbdf92e24c6b59ull
+#define PROCFS_DIGEST 0x41a078342c4d98e2ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -214,13 +214,14 @@ struct fake_obj {
 
 static const struct kobject_type g_pipe_type = { .name = "pipe" }, g_anon_type = { .name = NULL };
 
+#define NFDS 1024   /* the slots every fake table has */
 #define NREGION 90u   /* past the 64 a first look has room for */
 
 struct fake_proc {
     struct process p;
     struct thread t[NTHREAD];
     bool visible, exists;
-    struct fake_obj *fds[HANDLE_TABLE_MAX];
+    struct fake_obj *fds[NFDS];
     struct exec_record *rec;
     struct vm_space space;
     struct vm_region regions[NREGION];
@@ -416,12 +417,18 @@ struct kobject *handle_get(struct handle_table *t, int h, unsigned *rights_out)
             f = g_procs[i];
     EXPECT(f != NULL);
     EXPECT(h >= 0 && h < HANDLE_TABLE_MAX);
-    struct fake_obj *o = f->fds[h];
+    struct fake_obj *o = h < NFDS ? f->fds[h] : NULL;
     if (o == NULL || chance(30))
         return NULL;   /* closed, or closed since it was listed */
     *rights_out = 0x3;
     o->obj.refcount++;
     return &o->obj;
+}
+
+int handle_table_slots(struct handle_table *t)
+{
+    EXPECT(t != NULL);
+    return NFDS;
 }
 
 struct file *file_from_kobject(struct kobject *obj)
@@ -724,7 +731,7 @@ static void free_world(void)
             EXPECT(f->rec->refs == 1);
             free(f->rec);
         }
-        for (unsigned h = 0; h < HANDLE_TABLE_MAX; h++) {
+        for (unsigned h = 0; h < NFDS; h++) {
             EXPECT(f->fds[h] == NULL || f->fds[h]->obj.refcount == 1);   /* every handle_get's reference put */
             free(f->fds[h]);
         }
@@ -857,7 +864,7 @@ static void explore(struct vnode *vn, unsigned depth)
     list_dir(vn, l);
     static const char *const extra[] = { "..", "", "0", "01", "1x", "1234567890", "999999999", "statu", "status",
                                          "limits", "stat", "cmdline", "fd", "environ", "cwd", "exe", "root", "self",
-                                         "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "sys", "kernel", "007", "63", "64", "100", "x",
+                                         "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "sys", "kernel", "007", "63", "64", "100", "1000", "99999", "x",
                                          ".x" };
     for (unsigned i = 0; i < l->n; i++)
         if (pick(4) != 0)

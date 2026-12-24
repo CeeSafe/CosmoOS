@@ -490,13 +490,13 @@ def stage_ports(args, results, inst):
         stage_ceessh(work, b, results, port)
 
         # z. What the Linux personality lacked. First a call it lacks on
-        # purpose (inotify_init1, from a program the system's own tcc
+        # purpose (splice, from a program the system's own tcc
         # compiles), so the check is seen to find a line when there is one.
         out = b.status("printf '#include <stdio.h>\\n#include <unistd.h>\\n#include <sys/syscall.h>\\n"
                        "int main(void){printf(\"probe-pid=%%d\\\\n\",(int)getpid());fflush(stdout);"
-                       "return syscall(SYS_inotify_init1,0)==-1?0:1;}\\n' > /tmp/unimpl.c && "
+                       "return syscall(SYS_splice,0,0,1,0,1,0)==-1?0:1;}\\n' > /tmp/unimpl.c && "
                        "tcc -o /tmp/unimpl /tmp/unimpl.c && /tmp/unimpl", "probe")
-        need(out, r"^probe=0$", "the probe's inotify_init1 refused (tcc on the target)")
+        need(out, r"^probe=0$", "the probe's splice refused (tcc on the target)")
         probe = need(out, r"^probe-pid=(\d+)$", "the probe's pid").group(1)
         out = b.run("dmesg | grep 'unimplemented system call' ; echo dmesg-done")
         lines = re.findall(r"linux: pid (\d+) \(([^)]*)\): unimplemented system call (\d+)$", out, re.M)

@@ -299,15 +299,32 @@ above the previous frame. The walk also stops at a zero return address
 (the fake frame from `entry.S`). When a trap frame is supplied, entry 0 is
 its `rip` and the walk starts from its `rbp`.
 
-## shutdown.c: emulator exit
+## shutdown.c and poweroff.cee: emulator exit, power off, restart
 
 `arch_emulator_exit(code)` does `outl(0xF4, code)`. QEMU's
 `isa-debug-exit` device (enabled by `scripts/qemu-run.sh`) then exits with
 status `(code << 1) | 1`; codes `0x10`/`0x11` map to 33/35. Current QEMU
 processes the request asynchronously, so the instruction returns and the
 caller must still halt; on hardware the write is simply ignored.
-`arch_power_off` is empty: ACPI S5 needs the DSDT's `\_S5` values, which
-need AML.
+
+`arch_power_off` (`poweroff.cee`) turns the machine off through ACPI's
+soft-off state, S5, with what `acpi_soft_off_get` read from the tables at
+boot ([ACPI](../../drivers/acpi/design.md#soft-off)). It runs with
+interrupts off and the other CPUs stopped, and only writes ports:
+
+1. Where `SCI_EN` is clear in the PM1a control register (firmware left
+   the machine in legacy mode), the FADT's `ACPI_ENABLE` to `SMI_CMD`,
+   then up to 3 s for `SCI_EN`.
+2. Every PM1 and general-purpose event's enable off and its status
+   clear, so that nothing pending wakes the machine again.
+3. `SLP_TYP` in the PM1a and PM1b control registers, then the same with
+   `SLP_EN`. The other bits stay as they were read.
+
+It logs `shutdown: power off through ACPI S5 (port 0x0604, type 0)` before
+the writes. A machine still running a second later is logged as refusing,
+one whose tables give no soft off as such, and the caller halts. `\_PTS`
+is not run (it needs an AML interpreter: DRV-4), so firmware that does
+part of the work there may stay on.
 
 `arch_restart` (shell completeness S5, `kernel_reboot`'s restart) tries
 what Linux's x86 reboot tries, about 50 ms each (writes to port 0x80):

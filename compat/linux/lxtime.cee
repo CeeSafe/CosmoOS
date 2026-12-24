@@ -96,9 +96,8 @@ extern "C" {
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn clock_now_ns() -> u64;
     fn clock_realtime_ns() -> u64;
+    fn lx_cpu_clock_time(clk: u32, ns: *mut u64) -> i32;
     fn clock_set_realtime_ns(ns: u64);
-    fn process_cpu_run_ns(p: *mut process) -> u64;
-    fn sched_thread_run_ns(t: *mut thread, nowNs: u64) -> u64;
     fn process_cpu_times(p: *mut process, mine: *mut cputime_pair, children: *mut cputime_pair);
     fn thread_sleep_ns_killable(ns: u64) -> i32;
     fn user_range_ok(addr: u64, len: usize) -> bool;
@@ -228,15 +227,11 @@ unsafe fn clockRead(clk: u32) -> u64 =>
 @export("lx_clock_gettime")
 unsafe fn clockGettime(a: *mut syscall_args) -> i64 {
     let clk = argU32(a, 0);
-    if (clk > LX_CLOCK_BOOTTIME) {
-        return -EINVAL as i64;
-    }
-    // The CPU-time clocks: the caller's process and thread, to the nanosecond (kernel/process/cpu_account.c).
-    if (clk == LX_CLOCK_PROCESS_CPUTIME_ID) {
-        return putTimespec(arg(a, 1), process_cpu_run_ns(process_current()));
-    }
-    if (clk == LX_CLOCK_THREAD_CPUTIME_ID) {
-        return putTimespec(arg(a, 1), sched_thread_run_ns(thread_current(), clock_now_ns()));
+    // The CPU-time clocks, to the nanosecond: the caller's process and thread, and those an id names.
+    if (clk > LX_CLOCK_BOOTTIME || clk == LX_CLOCK_PROCESS_CPUTIME_ID || clk == LX_CLOCK_THREAD_CPUTIME_ID) {
+        var ran: u64 = 0;
+        let rc = lx_cpu_clock_time(clk, borrow mut ran as *mut u64);
+        return if (rc != 0) rc as i64 else putTimespec(arg(a, 1), ran);
     }
     return putTimespec(arg(a, 1), clockRead(clk));
 }
@@ -247,7 +242,8 @@ unsafe fn clockGettime(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("lx_clock_getres")
 unsafe fn clockGetres(a: *mut syscall_args) -> i64 {
-    if (argU32(a, 0) > LX_CLOCK_BOOTTIME) {
+    var ran: u64 = 0;
+    if (argU32(a, 0) > LX_CLOCK_BOOTTIME && lx_cpu_clock_time(argU32(a, 0), borrow mut ran as *mut u64) != 0) {
         return -EINVAL as i64;
     }
     return if (arg(a, 1) == 0) 0 else putTimespec(arg(a, 1), 1);

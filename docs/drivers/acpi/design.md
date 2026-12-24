@@ -92,8 +92,37 @@ safe.
 
 Tables only reachable through another table (the DSDT and FACS through
 the FADT) are not in `g_tables`; `acpi_find_table("DSDT")` returns
-NULL. When the root table lists two tables with one signature (several
+NULL. The DSDT is read once, for [soft off](#soft-off). When the root table lists two tables with one signature (several
 SSDTs, for instance), `acpi_find_table` returns the first.
+
+## Soft off
+
+`acpi_sleep.cee`. `acpi_init` hands `acpi_sleep_init` the checked tables,
+and it keeps one `struct acpi_soft_off` (`kernel/acpi_sleep_types.h`,
+generated), which `acpi_soft_off_get` returns:
+
+- from the FADT: the ports of the PM1 event and control blocks and of the
+  general-purpose events, `SMI_CMD` and `ACPI_ENABLE`. An extended (64-bit)
+  address is used where the table has one in I/O space, the 32-bit field
+  otherwise; an address that is not a port is none. A hardware-reduced
+  machine (FADT flag 20) has no such registers and no soft off here.
+- from the DSDT (`X_DSDT`, or `DSDT`), or else from the first SSDT that has
+  it: `\_S5`, whose first two elements are the `SLP_TYP` values. The DSDT
+  is mapped and checked as every table is.
+
+`\_S5` is found without an interpreter: the bytes of a `Name` of it, rooted
+or not, followed by a package whose first two elements are integer
+constants (`ZeroOp`, `OneOp`, `OnesOp`, or a byte, word or double word). A
+package of one element holds both values in its low two bytes. Its length
+must fit the table. Anything else (a method, elements that are names) is no
+soft off. That form is what firmware writes; the case it misses would need
+the interpreter (DRV-4).
+
+`usable` is false until all of it is there. The one user is
+`kernel/arch/x86_64/poweroff.cee`
+([design](../../kernel/arch/design.md#shutdownc-and-poweroffcee-emulator-exit-power-off-restart));
+AArch64 machines are turned off through PSCI, and their FADTs give no PM1
+registers.
 
 ## Ownership and lifetime
 
@@ -189,9 +218,8 @@ device file exposes them.
 Fuzzing the table parser on the host is listed as remaining work under
 "Implementation — missing fuzz/property coverage" in
 [docs/plan.md](../../plan.md). Nothing else is planned for this
-driver. Not implemented: an AML interpreter, the FADT's power-management
-fields, HPET, SRAT/SLIT (NUMA), the DSDT/FACS reached through the
-FADT, per-CPU GICR/GICV/GICH frames (only the first entry's are kept),
+driver. Not implemented: an AML interpreter, HPET, SRAT/SLIT (NUMA), the
+FACS reached through the FADT, per-CPU GICR/GICV/GICH frames (only the first entry's are kept),
 more than one ITS or MSI frame, and hot-added CPUs (online-capable
 entries are recorded but nothing brings them up later). A new table
 consumer needs no driver change: it calls `acpi_find_table` with the

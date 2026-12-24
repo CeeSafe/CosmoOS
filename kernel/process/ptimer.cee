@@ -1,0 +1,597 @@
+// ptimer.cee - POSIX per-process timers (timer_create; docs/kernel/process/design.md, "POSIX timers"): any number of
+// timers a process makes, each on the monotonic clock or on the CPU time of the process or of one thread, each with a
+// signal of its own to the process or to one thread.
+//
+// An expiry is one signal, and the ones that pass before it is taken are its overruns: the pending signal's count grows
+// in place. A signal number holds one pending instance here, so an expiry that finds it held by another sender waits,
+// and tries again: no timer's signal is lost, or takes another's place.
+//
+// The set's `lock` is a spinlock the callbacks take in interrupt context; the process's lock and the run queue's nest
+// inside it. `op` (a mutex no callback takes) serialises the calls, which cancel a kernel timer and wait its callback
+// out with `lock` free. A timer on CPU time has no kernel timer: the tick of a thread that runs is what can make it due.
+
+@header(
+    "kernel/kmalloc.h", "kernel/mutex.h", "kernel/process.h", "kernel/sched.h", "kernel/signal.h", "kernel/spinlock.h",
+    "kernel/thread.h", "kernel/timer.h", "kernel/errno.h",
+)
+extern "C" {
+    struct timer {
+        expires_ns: u64;
+    }
+    struct list_node {
+        next: *mut list_node;
+    }
+    struct signal_info;
+    struct thread {
+        proc_link: list_node;
+        user_tid: u32;
+        sig_pending: u64;
+        sig_info: *mut signal_info;
+    }
+    struct process {
+        lock: spinlock_t;
+        threads: list_node;
+        sig_shared_pending: u64;
+        sig_shared_info: *mut signal_info;
+        ptimers: u64;
+    }
+    @cvalue("SIGSRC_TIMER")
+    const SIGSRC_TIMER: u32 = 5;
+    @cvalue(
+        "sizeof(struct signal_info) == 32 && offsetof(struct signal_info, sig) == 0 && offsetof(struct signal_info, source) == 4 && offsetof(struct signal_info, fault_addr) == 8 && offsetof(struct signal_info, code) == 16 && offsetof(struct signal_info, sender_pid) == 20 && offsetof(struct signal_info, sender_uid) == 24 && offsetof(struct signal_info, status) == 28 && sizeof(enum signal_source) == 4",
+    )
+    const SIGNAL_INFO_LAYOUT: bool = true;
+    const EINVAL: i32 = 22;
+    const EAGAIN: i32 = 11;
+    fn kzalloc(size: usize) -> *mut void;
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    @effects() // called in interrupt context
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+    @effects() // called in interrupt context
+    fn clock_now_ns() -> u64;
+    @effects() // called in interrupt context
+    fn sched_thread_run_ns(t: *mut thread, nowNs: u64) -> u64;
+    @effects() // called in interrupt context
+    fn process_cpu_run_ns(p: *mut process) -> u64;
+    @effects() // called in interrupt context
+    fn signal_route_locked(
+        p: *mut process,
+        t: *mut thread,
+        sig: i32,
+        info: *signal_info,
+        wokeStopped: *mut bool,
+    ) -> bool;
+    @effects() // called in interrupt context
+    fn signal_after_route(p: *mut process, wokeStopped: bool);
+}
+
+/// How many timers a process may have.
+const MOST: u32 = 1024;
+/// How long an expiry waits for its signal's number, at first; the wait doubles up to RETRY << RETRIES.
+const RETRY: u64 = 1000000;
+const RETRIES: u32 = 6;
+
+/// A struct signal_info (SIGNAL_INFO_LAYOUT): from a timer, `faultAddr` holds its value, `senderPid` its id and `status`
+/// its overruns.
+struct Info {
+    sig: i32;
+    source: u32;
+    faultAddr: u64;
+    code: u32;
+    senderPid: u32;
+    senderUid: u32;
+    status: i32;
+}
+
+/// The clock a timer counts on.
+const WALL: u32 = 0; // the monotonic clock
+const CPU: u32 = 1;  // CPU time: a thread's (`cpuTid`), or with 0 the process's
+
+/// One timer. Its set's lock guards everything from `due` on; the rest is written before it is in the set.
+struct Timer {
+    kernel: timer;
+    next: *mut Timer;
+    set: *mut ptimers;
+    id: u32;
+    clock: u32;
+    cpuTid: u32;
+    quiet: bool;    // no signal: the timer is only read
+    realtime: bool; // for its owner to ask
+    sig: i32;
+    tid: u32; // the thread the signal goes to, 0 for the process
+    value: u64;
+    due: u64; // the next expiry on its clock, 0 when disarmed
+    interval: u64;
+    expired: u64; // expiries no signal carries yet
+    tries: u32;   // how often the signal's number was taken
+    overrun: u32; // of the signal sent last
+    before: u32;  // of the one before it
+}
+
+/// A process's timers (struct process's `ptimers`, its address), made with the first one.
+struct ptimers {
+    lock: spinlock_t;
+    op: mutex;
+    proc: *mut process;
+    first: *mut Timer;
+    count: u32;
+    onCpu: u32; // how many count CPU time: what the tick looks at
+}
+
+/// Safety: `set` is a live set.
+unsafe fn lockOf(set: *mut ptimers) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(set).lock as *mut spinlock_t;
+
+/// Safety: `set` is a live set.
+unsafe fn opOf(set: *mut ptimers) -> *mut mutex => borrow mut Ptr.toBorrowMut(set).op as *mut mutex;
+
+/// Safety: `t` is a live timer.
+unsafe fn kernelOf(t: *mut Timer) -> *mut timer => borrow mut Ptr.toBorrowMut(t).kernel as *mut timer;
+
+/// Safety: `p` is a live process.
+unsafe fn processLock(p: *mut process) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+
+/// The word that names the set, which the tick reads while a first timer is made.
+/// Safety: `p` is a live process.
+unsafe fn setWord(p: *mut process) -> *AtomicU64 => borrow mut Ptr.toBorrowMut(p).ptimers as *mut u64 as *AtomicU64;
+
+/// Safety: `p` is a live process.
+unsafe fn setOf(p: *mut process) -> *mut ptimers =>
+    truncate<usize>(Ptr.toBorrow(setWord(p)).loadWith(LoadOrdering.Acquire)) as *mut ptimers;
+
+/// The thread of `p` that userland calls `tid`, or null. Threads leave the list, under the same lock, before they go.
+/// Safety: `p` is live and its lock held.
+unsafe fn threadOf(p: *mut process, tid: u32) -> *mut thread {
+    let head = borrow mut Ptr.toBorrowMut(p).threads as *mut list_node;
+    var node = Ptr.toBorrow(head as *list_node).next;
+    while (node != head) {
+        let t = (node as *mut u8).sub(offsetOf<thread>(proc_link)) as *mut thread;
+        if (Ptr.toBorrow(t as *thread).user_tid == tid) {
+            return t;
+        }
+        node = Ptr.toBorrow(node as *list_node).next;
+    }
+    return 0 as *mut thread;
+}
+
+/// What `t`'s clock reads.
+/// Safety: `t` is a live timer whose set's lock is held.
+unsafe fn read(t: borrow Timer) -> u64 {
+    if (t.clock == WALL) {
+        return clock_now_ns();
+    }
+    return cpuTime(Ptr.toBorrow(t.set as *ptimers).proc, t.cpuTid);
+}
+
+/// The CPU time of thread `tid` of `p`, 0 once it is gone; with 0 the whole process's.
+/// Safety: `p` is a live process, its lock free.
+@export("ptimers_cpu_time")
+unsafe fn cpuTime(p: *mut process, tid: u32) -> u64 {
+    if (tid == 0) {
+        return process_cpu_run_ns(p);
+    }
+    let now = clock_now_ns();
+    let s = spin_lock_irqsave(processLock(p));
+    let t = threadOf(p, tid);
+    let ran = if (t.isNull()) 0 else sched_thread_run_ns(t, now);
+    spin_unlock_irqrestore(processLock(p), s);
+    return ran;
+}
+
+fn capped(a: u32, more: u64) -> u32 {
+    let sum = (a as u64).saturatingAdd(more);
+    return if (sum > 0x7FFF_FFFF) 0x7FFF_FFFF else truncate<u32>(sum); // DELAYTIMER_MAX, as Linux's
+}
+
+/// The pending instance of `t`'s signal where it is sent: its bit's word, and the details. Null words when the thread
+/// is gone.
+struct Slot {
+    pending: *mut u64;
+    info: *mut Info;
+    thread: *mut thread;
+}
+
+/// Safety: `t` is a live timer, its process's lock held.
+unsafe fn slotOf(p: *mut process, t: borrow Timer) -> Slot {
+    let at = truncate<usize>((t.sig - 1) as i64);
+    if (t.tid == 0) {
+        let q = Ptr.toBorrowMut(p);
+        return Slot {
+            pending: borrow mut q.sig_shared_pending as *mut u64, info: (q.sig_shared_info as *mut Info).add(at),
+            thread: 0 as *mut thread,
+        };
+    }
+    let th = threadOf(p, t.tid);
+    if (th.isNull()) {
+        return Slot { pending: 0 as *mut u64, info: 0 as *mut Info, thread: th };
+    }
+    let q = Ptr.toBorrowMut(th);
+    return Slot { pending: borrow mut q.sig_pending as *mut u64, info: (q.sig_info as *mut Info).add(at), thread: th };
+}
+
+/// Whether the instance pending in `slot` is `t`'s own.
+/// Safety: as slotOf.
+unsafe fn isMine(slot: borrow Slot, t: borrow Timer) -> bool {
+    let i = Ptr.toBorrow(slot.info as *Info);
+    return i.source == SIGSRC_TIMER && i.senderPid == t.id;
+}
+
+/// Safety: as slotOf; `slot.pending` is not null.
+unsafe fn isPending(slot: borrow Slot, t: borrow Timer) -> bool =>
+    (slot.pending.read() >> truncate<u32>((t.sig - 1) as i64) & 1) != 0;
+
+/// `t.expired` expiries to its signal: true when they are carried, false when another sender's instance is pending.
+/// Safety: `t` is a live timer whose set's lock is held, its process's free.
+unsafe fn deliver(t: borrow mut Timer) -> bool {
+    let p = Ptr.toBorrow(t.set as *ptimers).proc;
+    var woke = false;
+    let s = spin_lock_irqsave(processLock(p));
+    let slot = slotOf(p, t);
+    if (slot.pending.isNull()) { // the thread is gone, and with it whoever would have taken the signal
+        spin_unlock_irqrestore(processLock(p), s);
+        return true;
+    }
+    if (isPending(slot, t)) {
+        let mine = isMine(slot, t);
+        if (mine) {
+            t.overrun = capped(t.overrun, t.expired);
+            let i = Ptr.toBorrowMut(slot.info);
+            i.status = truncate<i32>(t.overrun);
+        }
+        spin_unlock_irqrestore(processLock(p), s);
+        return mine;
+    }
+    t.before = t.overrun;
+    t.overrun = capped(0, t.expired - 1);
+    let info = Info {
+        sig: t.sig, source: SIGSRC_TIMER, faultAddr: t.value, code: 0, senderPid: t.id, senderUid: 0,
+        status: truncate<i32>(t.overrun),
+    };
+    let _ = signal_route_locked(
+        p,
+        slot.thread,
+        t.sig,
+        borrow info as *Info as *signal_info,
+        borrow mut woke as *mut bool,
+    );
+    spin_unlock_irqrestore(processLock(p), s);
+    signal_after_route(p, woke);
+    return true;
+}
+
+/// `t` at `now` on its clock: the expiries that passed are counted and sent, and the time until it must be looked at
+/// again comes back, 0 for not at all.
+/// Safety: as deliver.
+unsafe fn advance(t: borrow mut Timer, now: u64) -> u64 {
+    if (t.due != 0 && now >= t.due) {
+        var passed: u64 = 1;
+        if (t.interval == 0) {
+            t.due = 0;
+        } else {
+            passed += (now - t.due) / t.interval;
+            t.due = t.due.saturatingAdd(passed.saturatingMul(t.interval));
+        }
+        t.expired = t.expired.saturatingAdd(passed);
+    }
+    let next = if (t.due == 0) 0 else t.due - now;
+    if (t.expired == 0) {
+        return next;
+    }
+    if (deliver(mut t)) {
+        t.expired = 0;
+        t.tries = 0;
+        return next;
+    }
+    let again = RETRY << t.tries;
+    t.tries = if (t.tries < RETRIES) t.tries + 1 else t.tries;
+    return if (next == 0 || again < next) again else next;
+}
+
+/// A timer's kernel timer, in interrupt context.
+/// Safety: `arg` is the timer, which is freed only once this callback has been waited out.
+@callback
+@context(irq)
+unsafe fn fired(k: *mut timer, arg: *mut void) {
+    let t = Ptr.toBorrowMut(arg as *mut Timer);
+    let s = spin_lock_irqsave(lockOf(t.set));
+    let wait = advance(mut t, clock_now_ns()); // nothing for one disarmed or deleted meanwhile
+    if (wait != 0) {
+        timer_start(k, wait);
+    }
+    spin_unlock_irqrestore(lockOf(t.set), s);
+}
+
+/// The tick of a thread of `p`: the timers on the CPU time it has just used.
+/// Safety: in interrupt context, on the CPU `cur` runs on, no lock held.
+@export("ptimers_tick")
+@context(irq)
+unsafe fn tick(p: *mut process, cur: *mut thread) {
+    let set = setOf(p);
+    if (set.isNull()) {
+        return;
+    }
+    let s = spin_lock_irqsave(lockOf(set));
+    var at = if (Ptr.toBorrow(set as *ptimers).onCpu == 0) 0 as *mut Timer else Ptr.toBorrow(set as *ptimers).first;
+    while (!at.isNull()) {
+        let t = Ptr.toBorrowMut(at);
+        if (t.clock == CPU && !t.quiet && (t.due != 0 || t.expired != 0) &&
+            (t.cpuTid == 0 || t.cpuTid == Ptr.toBorrow(cur as *thread).user_tid)) {
+            let _ = advance(mut t, read(t));
+        }
+        at = t.next;
+    }
+    spin_unlock_irqrestore(lockOf(set), s);
+}
+
+/// The process's set, made if this is the first timer; null without memory.
+/// Safety: `p` is the calling process.
+unsafe fn makeSet(p: *mut process) -> *mut ptimers {
+    let have = setOf(p);
+    if (!have.isNull()) {
+        return have;
+    }
+    let set = kzalloc(layoutOf<ptimers>().size) as *mut ptimers;
+    if (set.isNull()) {
+        return set;
+    }
+    spinlock_init(lockOf(set), "ptimers\0".ptr as *CChar);
+    mutex_init(opOf(set), "ptimers-op\0".ptr as *CChar);
+    let made = Ptr.toBorrowMut(set);
+    made.proc = p;
+    let s = spin_lock_irqsave(processLock(p));
+    let first = setOf(p); // another thread's first timer may have come between
+    if (first.isNull()) {
+        Ptr.toBorrow(setWord(p)).storeWith(set as usize as u64, StoreOrdering.Release);
+    }
+    spin_unlock_irqrestore(processLock(p), s);
+    if (first.isNull()) {
+        return set;
+    }
+    kfree(set as *mut void);
+    return first;
+}
+
+/// What a new timer is (ptimers_create).
+@repr(C)
+struct ptimer_kind {
+    value: u64;   // what its signal carries; with `value_is_id` the timer's id does
+    clock: u32;   // 0 monotonic, 1 CPU time
+    cpu_tid: u32; // CPU time of this thread, 0 for the process's
+    tid: u32;     // the signal goes to this thread, 0 for the process
+    sig: i32;
+    quiet: bool; // no signal
+    value_is_id: bool;
+    realtime: bool; // its owner's times are the time of day (ptimers_is_realtime): the timer itself counts from now
+}
+
+/// A timer made, disarmed: its id, or -EAGAIN when the process has its fill or there is no memory.
+/// Safety: `p` is the calling process; `kind` is readable, its signal number valid.
+@export("ptimers_create")
+unsafe fn create(p: *mut process, kind: *ptimer_kind) -> i32 {
+    let k = Ptr.toBorrow(kind);
+    let set = makeSet(p);
+    let t = kzalloc(layoutOf<Timer>().size) as *mut Timer;
+    if (set.isNull() || t.isNull()) {
+        kfree(t as *mut void);
+        return -EAGAIN;
+    }
+    let n = Ptr.toBorrowMut(t);
+    n.set = set;
+    n.clock = k.clock;
+    n.cpuTid = k.cpu_tid;
+    n.quiet = k.quiet;
+    n.realtime = k.realtime;
+    n.sig = k.sig;
+    n.tid = k.tid;
+    timer_setup(kernelOf(t), fired, t as *mut void);
+    mutex_lock(opOf(set));
+    let s = spin_lock_irqsave(lockOf(set));
+    let q = Ptr.toBorrowMut(set);
+    if (q.count >= MOST) {
+        spin_unlock_irqrestore(lockOf(set), s);
+        mutex_unlock(opOf(set));
+        kfree(t as *mut void);
+        return -EAGAIN;
+    }
+    // The list is in the order of the ids: the first gap is the new one's place.
+    var link = borrow mut q.first as *mut (*mut Timer);
+    var id: u32 = 0;
+    while (!link.read().isNull() && Ptr.toBorrow(link.read() as *Timer).id == id) {
+        link = borrow mut Ptr.toBorrowMut(link.read()).next as *mut (*mut Timer);
+        id += 1;
+    }
+    n.id = id;
+    n.value = if (k.value_is_id) id as u64 else k.value;
+    n.next = link.read();
+    link.write(t);
+    q.count += 1;
+    q.onCpu += k.clock;
+    spin_unlock_irqrestore(lockOf(set), s);
+    mutex_unlock(opOf(set));
+    return truncate<i32>(id);
+}
+
+/// Safety: `set` is a live set whose `op` or `lock` is held.
+unsafe fn find(set: *mut ptimers, id: u32) -> *mut Timer {
+    var t = Ptr.toBorrow(set as *ptimers).first;
+    while (!t.isNull() && Ptr.toBorrow(t as *Timer).id != id) {
+        t = Ptr.toBorrow(t as *Timer).next;
+    }
+    return t;
+}
+
+/// The time until `t`'s next expiry: 0 when disarmed, never 0 for one still to come. A quiet timer's expiries pass
+/// with no one counting them, so they are counted here.
+fn remaining(t: borrow Timer, now: u64) -> u64 {
+    if (t.due == 0) {
+        return 0;
+    }
+    if (t.due > now) {
+        return t.due - now;
+    }
+    if (!t.quiet) {
+        return 1;
+    }
+    return if (t.interval == 0) 0 else t.interval - (now - t.due) % t.interval;
+}
+
+/// The set and one of its timers, `op` held; or nulls, and nothing held.
+struct Held {
+    set: *mut ptimers;
+    timer: *mut Timer;
+}
+
+/// Safety: `p` is the calling process.
+unsafe fn hold(p: *mut process, id: u32) -> Held {
+    let set = setOf(p);
+    if (set.isNull()) {
+        return Held { set: set, timer: 0 as *mut Timer };
+    }
+    mutex_lock(opOf(set));
+    let t = find(set, id);
+    if (t.isNull()) {
+        mutex_unlock(opOf(set));
+    }
+    return Held { set: set, timer: t };
+}
+
+/// Disarmed, and its callback over.
+/// Safety: `t` is a timer of `set`, whose `op` is held and `lock` free.
+unsafe fn quieten(set: *mut ptimers, t: *mut Timer) {
+    let s = spin_lock_irqsave(lockOf(set));
+    let o = Ptr.toBorrowMut(t);
+    o.due = 0;
+    o.expired = 0;
+    spin_unlock_irqrestore(lockOf(set), s);
+    let _ = timer_cancel_sync(kernelOf(t));
+}
+
+/// A timer's time left and interval into `left` and `interval`: -EINVAL for no such timer.
+/// Safety: `p` is the calling process; the out-pointers are writable.
+@export("ptimers_get")
+unsafe fn get(p: *mut process, id: u32, left: *mut u64, interval: *mut u64) -> i32 {
+    let h = hold(p, id);
+    if (h.timer.isNull()) {
+        return -EINVAL;
+    }
+    let s = spin_lock_irqsave(lockOf(h.set));
+    let t = Ptr.toBorrow(h.timer as *Timer);
+    left.write(remaining(t, read(t)));
+    interval.write(t.interval);
+    spin_unlock_irqrestore(lockOf(h.set), s);
+    mutex_unlock(opOf(h.set));
+    return 0;
+}
+
+/// A timer set to expire at `at` on its clock, or with `relative` that long from now, and then every `interval`; with
+/// neither (`arm` false) disarmed. The old setting into `left` and `oldInterval`. -EINVAL for no such timer.
+/// Safety: as get.
+@export("ptimers_set")
+unsafe fn set(
+    p: *mut process, id: u32, arm: bool, relative: bool, at: u64, interval: u64, left: *mut u64, oldInterval: *mut u64,
+) -> i32 {
+    let h = hold(p, id);
+    if (h.timer.isNull()) {
+        return -EINVAL;
+    }
+    var s = spin_lock_irqsave(lockOf(h.set));
+    let t = Ptr.toBorrowMut(h.timer);
+    left.write(remaining(t, read(t)));
+    oldInterval.write(t.interval);
+    spin_unlock_irqrestore(lockOf(h.set), s);
+    quieten(h.set, h.timer);
+    s = spin_lock_irqsave(lockOf(h.set));
+    t.interval = if (arm) interval else 0;
+    t.overrun = 0;
+    t.before = 0;
+    t.tries = 0;
+    if (arm) {
+        let now = read(t);
+        let due = if (relative) now.saturatingAdd(at) else at;
+        t.due = if (due == 0) 1 else due;
+        if (t.clock == WALL && !t.quiet) {
+            timer_start(kernelOf(h.timer), if (t.due > now) t.due - now else 1);
+        }
+    }
+    spin_unlock_irqrestore(lockOf(h.set), s);
+    mutex_unlock(opOf(h.set));
+    return 0;
+}
+
+/// Whether the timer was made for the time of day: 1 or 0, or -EINVAL for no such timer.
+/// Safety: `p` is the calling process.
+@export("ptimers_is_realtime")
+unsafe fn isRealtime(p: *mut process, id: u32) -> i32 {
+    let h = hold(p, id);
+    if (h.timer.isNull()) {
+        return -EINVAL;
+    }
+    let yes = Ptr.toBorrow(h.timer as *Timer).realtime;
+    mutex_unlock(opOf(h.set));
+    return if (yes) 1 else 0;
+}
+
+/// The overruns of the signal the process took last from the timer: -EINVAL for no such timer.
+/// Safety: `p` is the calling process.
+@export("ptimers_overrun")
+unsafe fn overrunOf(p: *mut process, id: u32) -> i32 {
+    let h = hold(p, id);
+    if (h.timer.isNull()) {
+        return -EINVAL;
+    }
+    let s = spin_lock_irqsave(lockOf(h.set));
+    let t = Ptr.toBorrow(h.timer as *Timer);
+    let ps = spin_lock_irqsave(processLock(p));
+    let slot = slotOf(p, t);
+    // One that is still pending was not taken: the last taken is the one before it.
+    let waits = !slot.pending.isNull() && isPending(slot, t) && isMine(slot, t);
+    spin_unlock_irqrestore(processLock(p), ps);
+    let n = if (waits) t.before else t.overrun;
+    spin_unlock_irqrestore(lockOf(h.set), s);
+    mutex_unlock(opOf(h.set));
+    return truncate<i32>(n);
+}
+
+/// The timer gone: -EINVAL for no such timer. A signal it has pending stays.
+/// Safety: `p` is the calling process.
+@export("ptimers_delete")
+unsafe fn delete(p: *mut process, id: u32) -> i32 {
+    let h = hold(p, id);
+    if (h.timer.isNull()) {
+        return -EINVAL;
+    }
+    let s = spin_lock_irqsave(lockOf(h.set));
+    let q = Ptr.toBorrowMut(h.set);
+    var link = borrow mut q.first as *mut (*mut Timer);
+    while (link.read() != h.timer) {
+        link = borrow mut Ptr.toBorrowMut(link.read()).next as *mut (*mut Timer);
+    }
+    let t = Ptr.toBorrow(h.timer as *Timer);
+    link.write(t.next);
+    q.count -= 1;
+    q.onCpu -= t.clock;
+    spin_unlock_irqrestore(lockOf(h.set), s);
+    quieten(h.set, h.timer);
+    kfree(h.timer as *mut void);
+    mutex_unlock(opOf(h.set));
+    return 0;
+}
+
+/// Every timer of the process gone: at its exit, and at an exec (Linux keeps none across one).
+/// Safety: `p` has at most the calling thread left.
+@export("ptimers_stop")
+unsafe fn stop(p: *mut process) {
+    let set = setOf(p);
+    if (set.isNull()) {
+        return;
+    }
+    Ptr.toBorrow(setWord(p)).storeWith(0, StoreOrdering.Release);
+    var t = Ptr.toBorrow(set as *ptimers).first;
+    while (!t.isNull()) {
+        let next = Ptr.toBorrow(t as *Timer).next;
+        quieten(set, t);
+        kfree(t as *mut void);
+        t = next;
+    }
+    kfree(set as *mut void);
+}

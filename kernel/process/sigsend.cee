@@ -1,0 +1,57 @@
+// sigsend.cee - Sending a signal to a process or to one of its threads (signal.h): signal.c's two halves, the routing
+// under the process's lock and what a stop or a continue needs once it is free. Any context.
+
+@header("kernel/process.h", "kernel/signal.h", "kernel/spinlock.h", "kernel/thread.h", "kernel/errno.h")
+extern "C" {
+    struct signal_info;
+    struct thread {
+        proc: *mut process;
+    }
+    struct process {
+        lock: spinlock_t;
+    }
+    const EINVAL: i32 = 22;
+    const ESRCH: i32 = 3;
+    const SIG_MAX: i32 = 64;
+
+    @effects() // called in interrupt context
+    fn signal_route_locked(
+        p: *mut process,
+        t: *mut thread,
+        sig: i32,
+        info: *signal_info,
+        wokeStopped: *mut bool,
+    ) -> bool;
+    @effects() // called in interrupt context
+    fn signal_after_route(p: *mut process, wokeStopped: bool);
+}
+
+/// Sends `sig` to thread `t` of `p`, or to the process when `t` is null.
+/// Safety: `p` is a live process, its lock free, and `t` null or a thread of it; `info` is null or a live record.
+@context(irq)
+unsafe fn sendTo(p: *mut process, t: *mut thread, sig: i32, info: *signal_info) -> i32 {
+    let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+    var woke = false;
+    let s = spin_lock_irqsave(lock);
+    let _ = signal_route_locked(p, t, sig, info, borrow mut woke as *mut bool);
+    spin_unlock_irqrestore(lock, s);
+    signal_after_route(p, woke);
+    return 0;
+}
+
+/// Safety: signal.h's: `p` is a live process, its lock free.
+@export("signal_send")
+@context(irq)
+unsafe fn send(p: *mut process, sig: i32, info: *signal_info) -> i32 =>
+    if (sig < 1 || sig > SIG_MAX) -EINVAL else sendTo(p, 0 as *mut thread, sig, info);
+
+/// Safety: signal.h's: `t` is a live thread, its process's lock free.
+@export("signal_send_thread")
+@context(irq)
+unsafe fn sendThread(t: *mut thread, sig: i32, info: *signal_info) -> i32 {
+    if (sig < 1 || sig > SIG_MAX) {
+        return -EINVAL;
+    }
+    let p = Ptr.toBorrow(t as *thread).proc;
+    return if (p.isNull()) -ESRCH else sendTo(p, t, sig, info);
+}

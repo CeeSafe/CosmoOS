@@ -1,0 +1,154 @@
+// limits.cee - A process's resource limits (docs/kernel/security/design.md §2), in CeeSafe: what the first process
+// starts with, and the calls that read and change them. The limits other layers enforce are copied into their
+// structures here, so that those layers know nothing of processes.
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/pmm.h", "kernel/process.h", "kernel/rlimit.h",
+    "kernel/spinlock.h", "kernel/vmm.h",
+)
+extern "C" {
+    struct vm_space;
+    struct pmm_stats;
+    struct credentials;
+    struct rlimits {
+        v: [u64; 6];
+        nofile_max: u64;
+    }
+    struct handle_table {
+        limit: u32;
+    }
+    struct process {
+        lock: spinlock_t;
+        cred: credentials;
+        rlim: rlimits;
+        handles: handle_table;
+        space: *mut vm_space;
+    }
+    const EPERM: i32 = 1;
+    const EINVAL: i32 = 22;
+    const PRIV_PROC: u32 = 8;
+    const HANDLE_TABLE_MAX: u64 = 65536;
+    const COSMO_RLIM_INFINITY: u64 = 0xFFFFFFFFFFFFFFFF;
+    const COSMO_RLIMIT_AS: u32 = 0;
+    const COSMO_RLIMIT_MEM: u32 = 1;
+    const COSMO_RLIMIT_NOFILE: u32 = 2;
+    const COSMO_RLIMIT_NPROC: u32 = 3;
+    const COSMO_RLIMIT_VMEM: u32 = 4;
+    const COSMO_RLIMIT_NICE: u32 = 5;
+    const COSMO_HV_VM_MEM_MAX: u64 = 536870912;
+    @cvalue("sizeof(struct pmm_stats) <= 16 * 8 && offsetof(struct pmm_stats, total_pages) == 0")
+    const PMM_TOTAL_FIRST: bool = true;
+    fn process_current() -> *mut process;
+    fn cred_has(c: *credentials, privilege: u32) -> bool;
+    fn pmm_get_stats(out: *mut pmm_stats);
+    fn vm_space_set_limits(space: *mut vm_space, mappedPages: u64, anonPages: u64);
+}
+
+const PAGE: u64 = 4096;
+/// How many files a process may have open until it asks for more: what select's sets hold, and Linux's figure.
+const FILES: u64 = 1024;
+
+fn between(v: u64, least: u64, most: u64) -> u64 => if (v < least) least else if (v > most) most else v;
+
+/// What the first process starts with, and every other inherits: enough that a program meets the machine before it
+/// meets a limit, and one process alone cannot take all of it. In pages of memory `ram`: addresses without bound,
+/// three quarters of the memory; 1,024 open files, which a process may raise itself to one for every 64 KiB of
+/// memory; a process for every 256 KiB.
+/// Safety: `out` is writable.
+@export("rlimits_initial")
+unsafe fn initial(out: *mut rlimits) {
+    var stats: [u64; 16] = [0; 16]; // a struct pmm_stats: total_pages is its first field
+    pmm_get_stats(borrow mut stats as *mut [u64; 16] as *mut pmm_stats);
+    let ram = stats[0];
+    let l = Ptr.toBorrowMut(out);
+    l.v[COSMO_RLIMIT_AS as usize] = COSMO_RLIM_INFINITY;
+    l.v[COSMO_RLIMIT_MEM as usize] = between(ram / 4 * 3 * PAGE, 128 << 20, COSMO_RLIM_INFINITY);
+    l.v[COSMO_RLIMIT_NOFILE as usize] = FILES;
+    l.v[COSMO_RLIMIT_NPROC as usize] = between(ram / 64, 128, 32768);
+    l.v[COSMO_RLIMIT_VMEM as usize] = COSMO_HV_VM_MEM_MAX;
+    l.v[COSMO_RLIMIT_NICE as usize] = 0; // Linux's default: no lowering without PRIV_PROC
+    l.nofile_max = between(ram / 16, FILES, HANDLE_TABLE_MAX);
+}
+
+fn pages(bytes: u64) -> u64 => if (bytes == COSMO_RLIM_INFINITY) bytes else bytes / PAGE;
+
+/// The address-space limits into `space`, which enforces them.
+/// Safety: `space` is a live user space, `rlim` the limits of its process, which no one else writes.
+@export("rlimits_apply")
+unsafe fn apply(space: *mut vm_space, rlim: *rlimits) {
+    let l = Ptr.toBorrow(rlim);
+    vm_space_set_limits(space, pages(l.v[COSMO_RLIMIT_AS as usize]), pages(l.v[COSMO_RLIMIT_MEM as usize]));
+}
+
+/// The open-file limit into `t`, which enforces it.
+/// Safety: `t` is the handle table of the process whose limits `rlim` are.
+@export("rlimits_apply_files")
+unsafe fn applyFiles(t: *mut handle_table, rlim: *rlimits) {
+    let n = Ptr.toBorrow(rlim).v[COSMO_RLIMIT_NOFILE as usize];
+    let table = Ptr.toBorrowMut(t);
+    table.limit = truncate<u32>(if (n < HANDLE_TABLE_MAX) n else HANDLE_TABLE_MAX);
+}
+
+/// Safety: in a process's thread; `value` is writable.
+@export("process_getrlimit")
+unsafe fn get(resource: u32, value: *mut u64) -> i32 {
+    if (resource as usize >= 6) {
+        return -EINVAL;
+    }
+    value.write(Ptr.toBorrow(process_current() as *process).rlim.v[resource as usize]);
+    return 0;
+}
+
+/// How far the caller may raise its own open-file limit (Linux's hard limit; the limit itself is the soft one).
+/// Safety: in a process's thread.
+@export("process_nofile_max")
+unsafe fn filesMax() -> u64 => Ptr.toBorrow(process_current() as *process).rlim.nofile_max;
+
+/// The open-file limit and how far it may be raised: -EINVAL for a limit above its own maximum, -EPERM for a maximum
+/// past the table's size, or above the old one without the privilege.
+/// Safety: in a process's thread.
+@export("process_set_nofile")
+unsafe fn setFiles(limit: u64, most: u64) -> i32 {
+    if (limit > most) {
+        return -EINVAL;
+    }
+    if (most > HANDLE_TABLE_MAX) {
+        return -EPERM;
+    }
+    let p = Ptr.toBorrowMut(process_current());
+    let lock = borrow mut p.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let allowed = most <= p.rlim.nofile_max || cred_has(borrow p.cred as *credentials, PRIV_PROC);
+    if (allowed) {
+        p.rlim.v[COSMO_RLIMIT_NOFILE as usize] = limit;
+        p.rlim.nofile_max = most;
+        p.handles.limit = truncate<u32>(limit);
+    }
+    spin_unlock_irqrestore(lock, s);
+    return if (allowed) 0 else -EPERM;
+}
+
+/// One value for a resource: lowered freely, raised with the privilege. The open-file limit's maximum goes with it,
+/// so what a parent lowers for its child stays lowered; up to that maximum it is raised freely.
+/// Safety: in a process's thread.
+@export("process_setrlimit")
+unsafe fn set(resource: u32, value: u64) -> i32 {
+    if (resource as usize >= 6 || (resource == COSMO_RLIMIT_NOFILE && value > HANDLE_TABLE_MAX)) {
+        return -EINVAL;
+    }
+    if (resource == COSMO_RLIMIT_NOFILE) {
+        return setFiles(value, value);
+    }
+    let p = Ptr.toBorrowMut(process_current());
+    let lock = borrow mut p.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let allowed = value <= p.rlim.v[resource as usize] || cred_has(borrow p.cred as *credentials, PRIV_PROC);
+    if (allowed) {
+        p.rlim.v[resource as usize] = value;
+    }
+    spin_unlock_irqrestore(lock, s);
+    if (allowed && (resource == COSMO_RLIMIT_AS || resource == COSMO_RLIMIT_MEM)) {
+        apply(p.space, borrow p.rlim as *rlimits);
+    }
+    return if (allowed) 0 else -EPERM;
+}

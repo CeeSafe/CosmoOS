@@ -24,11 +24,13 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   `random.jitter=off` on the command line turns that off, and the pool
   then never seeds there. The commands in this guide add `-device
   virtio-rng-pci`.
-- **The clock is stepped, not slewed.** The wall clock is set at boot
-  from the RTC or, with none (Parallels), the firmware's time. Since
-  v1.0.4 root can set it (`date -s`, `hwclock -w` where there is an RTC)
-  and `ntpd -q` steps it once from a server; there is no NTP daemon,
-  because `adjtimex` is not implemented, and no time zone.
+- **The clock is kept in step only if you ask.** The wall clock is set at
+  boot from the RTC or, with none (Parallels), the firmware's time. Root can
+  set it (`date -s`, `hwclock -w` where there is an RTC), and `ntpd -q` sets
+  it once from a server. The `ntpd` service keeps it in step, but no
+  system starts it by itself: `cp /usr/share/svc/ntpd /etc/svc/` and
+  `svc start ntpd`, with the servers in `/etc/ntp.conf`. There is no time
+  zone, and leap seconds are not inserted.
 - **No Wi-Fi, Bluetooth or sound.**
 
 ## Boot and security
@@ -111,7 +113,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 
 - A network repository is fetched whole, file by file: no mirrors, no
   delta updates. Its index's freshness is only as good as the clock, which
-  is stepped by hand or by `ntpd -q`, with no NTP daemon
+  is only right if something sets it (`ntpd`, or by hand)
   ([Packages](packages.md#network-repositories)).
 - `cosmo-upgrade --rollback` returns packages and `/etc` only to a boot
   environment, which upgrades made by v1.0.8's `cosmo-upgrade` and later
@@ -130,6 +132,6 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   with `libc.so` and `dlopen`. Programs for glibc run once its linker and
   libraries are on the disk, which no package here carries: Ubuntu 24.04's
   SQLite, Redis, nginx and Python were tried on x86-64
-  (`docs/audit/2026-12-23-linux-locks-report.md`). A library with text relocations is refused (W^X); build it
-  `-fPIC`. Native CosmoOS programs stay static.
+  (`docs/audit/2026-12-23-linux-locks-report.md`). A library with text
+  relocations is refused (W^X); build it `-fPIC`. Native CosmoOS programs stay static.
   No containers or desktop software (`docs/plan.md`).

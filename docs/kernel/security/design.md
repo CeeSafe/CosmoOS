@@ -377,23 +377,31 @@ by the process like its credentials:
 
 | Resource | Bounds | Enforced where | Default |
 |---|---|---|---|
-| `COSMO_RLIMIT_AS` | bytes of user address space mapped by regions (segments, stack, `mmap`, `brk`) | `vm_user_map_anon`: `-ENOMEM` | 2 GiB |
-| `COSMO_RLIMIT_MEM` | bytes of anonymous memory populated (resident frames) | demand-zero fault: over the limit is "no memory" (fatal to the process for a user touch, `-EFAULT` inside a copy); populated maps (ELF load): `-ENOMEM` | 128 MiB |
-| `COSMO_RLIMIT_NOFILE` | open handles | `handle_install`: `-EMFILE` | 64 (the table size; cannot exceed it) |
-| `COSMO_RLIMIT_NPROC` | processes with the child's real uid, counting the child | `spawn`: `-EAGAIN` | 128 |
-| `COSMO_RLIMIT_VMEM` | guest memory per VM created by the process | `vm_mem`: `-ENOMEM` (the VM records the cap at creation) | 64 MiB |
+| `COSMO_RLIMIT_AS` | bytes of user address space mapped by regions (segments, stack, `mmap`, `brk`) | `vm_user_map_anon`: `-ENOMEM` | none |
+| `COSMO_RLIMIT_MEM` | bytes of anonymous memory populated (resident frames) | demand-zero fault: over the limit is "no memory" (fatal to the process for a user touch, `-EFAULT` inside a copy); populated maps (ELF load): `-ENOMEM` | three quarters of the memory, 128 MiB at least |
+| `COSMO_RLIMIT_NOFILE` | open handles | `handle_install`: `-EMFILE` | 1,024, which the process may raise itself to one for every 64 KiB of memory (1,024 at least, `HANDLE_TABLE_MAX`, 65,536, at most) |
+| `COSMO_RLIMIT_NPROC` | processes with the child's real uid, counting the child | `spawn`: `-EAGAIN` | one for every 256 KiB of memory, 128 at least and 32,768 at most |
+| `COSMO_RLIMIT_VMEM` | guest memory per VM created by the process | `vm_mem`: `-ENOMEM` (the VM records the cap at creation) | 512 MiB (`COSMO_HV_VM_MEM_MAX`) |
 | `COSMO_RLIMIT_NICE` | how far its nice value may be lowered without `PRIV_PROC`: to 20 minus this (Linux's `RLIMIT_NICE`; `docs/kernel/process/design.md`, "Nice values") | `setpriority`: `-EACCES` | 0 (no lowering) |
 
 `COSMO_RLIM_INFINITY` (`~0`) disables a limit. `setrlimit` may lower a
 limit freely and raise one only with privilege (`-EPERM` otherwise);
-there is no separate soft and hard value: the Linux personality reports
-`rlim_max == rlim_cur` and refuses a `rlim_max` above the current value
-from an unprivileged caller. Limits apply to privileged processes too;
+there is no separate soft and hard value but for the open files: the Linux
+personality reports `rlim_max == rlim_cur` and refuses a `rlim_max` above
+the current value from an unprivileged caller. Open files have both,
+because programs count on them: `select` cannot name a descriptor past
+1,023, so the limit starts there, and a server raises it to the maximum it
+reads (`nofile_max` in `struct rlimits`). The native `setrlimit` sets both
+to its one value, so what a parent lowers for its child stays lowered. Limits apply to privileged processes too;
 root raises its own when it needs to. Native calls `SYS_getrlimit` (56)
 and `SYS_setrlimit` (57); Linux `getrlimit`, `setrlimit` and
 `prlimit64` (self only) map `RLIMIT_AS`, `RLIMIT_RSS` (→ `MEM`),
 `RLIMIT_NOFILE`, `RLIMIT_NPROC` and `RLIMIT_NICE`; every other Linux resource reads as
 infinity and accepts only infinity.
+
+The starting values (`rlimits_initial`, `kernel/process/limits.cee`) follow
+the machine's memory: a program meets the machine before it meets a limit,
+and one process alone cannot take all of it.
 
 Where the numbers live: the address-space limits are copied into the
 process's `vm_space` (`limit_mapped_pages`, `limit_anon_pages`) when the

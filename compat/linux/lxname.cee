@@ -33,7 +33,7 @@ extern "C" {
     const SIZES: bool = true;
     const VFS_PATH_MAX: usize = 1024;
     const VNODE_DIR: u32 = 2;
-    const HANDLE_TABLE_MAX: i32 = 1024;
+    const HANDLE_TABLE_MAX: i32 = 65536;
     const COSMO_RLIMIT_NOFILE: u32 = 2;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
