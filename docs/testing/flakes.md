@@ -5647,6 +5647,23 @@ every trace above is that one. The loader holds the timers off since
 in seconds ([report](../audit/2026-12-24-firmware-rng-report.md)). A stop
 here after that change is something else.
 
+**A stop after that change, 2026-12-24:** local x86-64 release `make
+test-fsck` on the CFS-41 branch (`cosmofs-free-runs` on `9f219724`, which
+has `firmware-rng`; QEMU 11.1.3, this developer's machine under other
+work's load), the `class-extent-overlap` boot, after the install boot and
+twelve class boots had passed: `no prompt after the first prompt before
+the deadline (301 s from launch; the last line at 16.5 s)`. The console
+ends with the loader's `verified boot: \cosmo\kernel.elf matches the
+manifest`, and no line of the kernel's. The harness's register dump has
+CPU 0 at `RIP=0xea2b19c` with interrupts off, on the firmware's page
+tables (`CR3=0xf801000`), and the other three halted at `0xeb66af1`: not
+in the kernel. The virtio-rng trace has 28 requests of 4 bytes, each
+answered, three of 0 bytes, the last line one of those, and no request of
+64 bytes: the loader's own had not been made, or made no request. The
+branch changes cosmofs only. The same build's next `test-fsck` passed
+(688.9 s, the load average above 90). The logs were kept on that machine
+only. Not attributed.
+
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 
 One sighting: CI run 44450372856 (PR #532 at `28123075`, a documentation
