@@ -6332,3 +6332,14 @@ labelled:** the limit is 75 since this entry, a hang guard, as other jobs of
 this size have. The reproducible check prints little while it builds the
 ports: compare the times of its `fetch-pinned:` lines with a passing run's
 before calling it stuck.
+
+## `lockup-sample`: a CPU that did not answer in 5 ms, AArch64, 2026-12-24
+
+One four-CPU boot under QEMU's emulation (branch `exists-first`, on a host of
+four CPUs that ran a second four-CPU guest and Perl's build at the same
+time): `check failed: m & CPUMASK_OF((unsigned)k)`. The CPU that runs the
+test's spinner has 5 ms (`LOCKUP_SAMPLE_TIMEOUT_NS`) to take an interrupt and
+answer. The next boot of the same build, on a quieter host, passed all 531
+tests. Probably the host, which can keep a virtual CPU off its own for
+longer than that; the log says nothing of it, so this is not proven. Not
+widened: the limit is the kernel's own, for a machine that hangs.

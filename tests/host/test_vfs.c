@@ -46,9 +46,10 @@ int printf(const char *fmt, ...);
 /* The digest of the C (vfs.c, 2026-11-08) was 0x4170262f9ea8d3cf, which the CeeSafe port gave. This one is the
  * port's with the two bugs this test found fixed: an old root's unmount, and orphans that wait for their users
  * (0x45371c2423e2e476). The digest also moves with struct vnode's size: struct pagecache's grown table (VM5, #569)
- * made it 0x420c9cece2df3c86 with the VFS unchanged, and the fields file watching keeps (2026-12-23) this: the code
- * before it gives the same with the larger vnode. */
-#define VFS_DIGEST 0xf3d4c694c3d27e6eull
+ * made it 0x420c9cece2df3c86 with the VFS unchanged, and the fields file watching keeps (2026-12-23) 0xf3d4c694c3d27e6e:
+ * the code before it gives the same with the larger vnode. A name in a directory that the caller may not write is
+ * looked for since `exists-first` (test_names): a lookup more, and -EEXIST or -ENOENT where it was -EACCES. */
+#define VFS_DIGEST 0x5f1a798f0639f2a1ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -2669,6 +2670,37 @@ static void test_edges(void)
     teardown();
 }
 
+/* Names in another's directory: one that is there, or is not, is said to be before what the directory's mode allows
+ * or its read-only mount, as on Linux. */
+static void test_names(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    EXPECT(vfs_mkdir(NULL, "/d", 0755) == 0 && vfs_mkdir(NULL, "/d/sub", 0755) == 0 && vfs_mkdir(NULL, "/shut", 0700) == 0);
+    EXPECT(vfs_mkdir(NULL, "/k", 0755) == 0 && vfs_mount("/k", "tfs", NULL, MOUNT_RDONLY) == 0);
+    make_file("/d/f", 1);
+    make_file("/shut/f", 1);
+    static const struct { const char *name; int made, taken; } ways[] = {
+        { "/d/f", -EEXIST, -EACCES }, { "/d/none", -EACCES, -ENOENT }, { "/shut/f", -EACCES, -EACCES },
+        { "/shut/none", -EACCES, -EACCES }, { "/k/c", -EEXIST, -EROFS }, { "/k/none", -EROFS, -EROFS },
+    };
+    set_cred(2);
+    for (unsigned i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+        struct vnode *vn = NULL;
+        EXPECT(vfs_mkdir(NULL, ways[i].name, 0755) == ways[i].made);
+        EXPECT(vfs_mknod(NULL, ways[i].name, 0644, VNODE_FIFO, &vn) == ways[i].made);
+        EXPECT(vfs_symlink(NULL, ways[i].name, "x") == ways[i].made);
+        if (i < 4)   /* the other two are on another mount: -EXDEV */
+            EXPECT(vfs_link(NULL, "/d/f", NULL, ways[i].name, true) == ways[i].made);
+        EXPECT(vfs_unlink(NULL, ways[i].name) == ways[i].taken);
+        EXPECT(vfs_rmdir(NULL, ways[i].name) == ways[i].taken);
+    }
+    EXPECT(vfs_mkdir(NULL, "/d/sub", 0755) == -EEXIST && vfs_mkdir(NULL, "/d/sub/x", 0755) == -EACCES);
+    EXPECT(vfs_rename(NULL, "/d/none", "/d/x") == -EACCES);
+    teardown();
+}
+
 /* ---- orphans: mounts a dying namespace leaves to what still uses them ---- */
 
 static void test_orphans(void)
@@ -2909,6 +2941,8 @@ static void test_vfs_sessions(void)
     teardown();
     check_clean();
     test_edges();
+    check_clean();
+    test_names();
     check_clean();
     test_orphans();
     check_clean();

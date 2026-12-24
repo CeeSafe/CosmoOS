@@ -4542,6 +4542,12 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **Names before modes** (2026-12-24, `exists-first`):
+  - Making a name that is there is `EEXIST` whoever asks, and taking one away that is not
+    is `ENOENT`, before the directory's mode is looked at, as on Linux: `mkdir -p` works
+    for ordinary users.
+  - `lxcalls`, part `others`; `test_vfs`; `tools/exists-first-probe.py`.
+  - Backlog VFS-16. Report: `docs/audit/2026-12-24-exists-first-report.md`.
 - **An exit is told after its handles are closed** (2026-12-24, `exit-handles`):
   - `process_last_thread_gone` closes the handle table before `EXITED` is published
     (P40). A parent could collect a child whose locks, ports and pipes were still held.

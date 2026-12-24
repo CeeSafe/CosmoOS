@@ -431,6 +431,7 @@ Open lines (struck lines are not counted):
 - **VFS-11** nice-to-have, M. A native `/sys` (deferred: sysctl holds it).
 - ~~**VFS-12** usability, S. The native ABI cannot set a file's length: a program makes a large file only by writing all of it (CeeVM's disk images; CeeSafe's `File.setLength` is `Unsupported`).~~ Done by the `native-ftruncate` unit: `SYS_ftruncate` (122) over `vfs_ftruncate`, which the Linux personality already called, and libc's `ftruncate` (`docs/kernel/syscall/api.md`).
 - ~~**VFS-13** usability, M. No file locks at all: two programs cannot agree on who has a file (CeeVM's host agent, its catalogue and its running VMs each hold a lock file; CeeSafe's `File.lock` is `Unsupported`).~~ Done by the `file-locks` unit: `SYS_file_lock` (123) over `vfs_file_lock`, advisory byte-range locks owned by the open file, shared or exclusive, waited for or not (`docs/kernel-services/vfs/design.md`, "File locks"). Left: the Linux personality's `flock` and `fcntl` locks (USR-10), deadlock detection, waiters in order.
+- ~~**VFS-16** correctness, S. Making a name that is there, in a directory that the caller may not write, was `EACCES`, where Linux says `EEXIST` first: `mkdir -p` failed for every user but root below any directory of root's, `/home` and `/var` included.~~ Done by the `exists-first` unit; `tools/exists-first-probe.py`.
 
 ## Virtualisation
 
