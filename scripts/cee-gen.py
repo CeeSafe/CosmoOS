@@ -647,6 +647,8 @@ PORTS = [
      "syslogd: /dev/log and the kernel's messages into a file (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("userland/system/hostname.cee", "userland/system/hostname.c",
      "hostname: print or set the machine's name, a whole user program (userland.mk's USER_CEE_PROGRAMS)", None, False),
+    ("userland/system/netcfg.cee", "userland/system/netcfg.c",
+     "netcfg: the DHCP leases, and /etc/resolv.conf from them (userland.mk's USER_CEE_PROGRAMS)", None, False),
     ("pkg/pkgparse.cee", "pkg/pkgparse.c",
      "The package manager's decoders: tar, versions, names, paths, hex, times, manifests, the INDEX (pkgparse.h)",
      None, False),

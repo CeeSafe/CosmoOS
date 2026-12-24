@@ -406,9 +406,16 @@ never fragments (`output_on` refuses a datagram over the MTU) and TCP's
 segment size is a per-family constant, so a smaller MTU would fail every
 full-sized send instead of shrinking them. `SIOCSIFHWADDR` likewise: the
 address a NIC filters on is the device's, and the link-local address is
-derived from it at registration. Both are in the inventory. `route add`
-(`SIOCADDRT`) and `arp -s` (`SIOCSARP`) are `-ENOTTY`: there is no routing
-table and no static neighbour entry to put them in.
+derived from it at registration. Both are in the inventory.
+
+`route` and `arp` (NET-12) use `SIOCADDRT`, `SIOCDELRT`, `SIOCSARP`,
+`SIOCDARP` and `SIOCGARP` on any IPv4 socket. `struct rtentry` gives a
+destination, a mask (a host route has none), a gateway and a device name;
+the metric, MTU, window and `RTF_REJECT` are not kept: a reject route is
+`-EOPNOTSUPP`, the others are ignored. `struct arpreq` names a neighbour
+of an Ethernet interface: `ATF_PERM` makes it stay, and proxy ARP (`ATF_PUBL`) is `-EOPNOTSUPP`. The setters
+are `PRIV_NET`'s; `SIOCGARP` is anyone's. The table is the stack's
+(`docs/kernel-services/network/design.md`, "Routes added by hand").
 
 ## Stage 2 (audit milestone 10)
 

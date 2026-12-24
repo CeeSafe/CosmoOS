@@ -4609,3 +4609,15 @@ See the [history index](README.md).
     `tools/tcp-linux-peer.py`: the same stack against Linux's.
   - Backlog NET-8 narrowed to what is left.
   - Report: `docs/audit/2026-12-23-tcp-windows-report.md`.
+- **Routes by hand and from a lease** (2026-12-23, `net-routes`):
+  - 32 routes added to the interfaces' own, the longest prefix first;
+    `route add/del` (`SIOCADDRT`, `SIOCDELRT`), listed by `route -n` and
+    `ip r`.
+  - Neighbours set by hand that neither age nor yield: `arp -s/-d`
+    (`SIOCSARP`, `SIOCDARP`, `SIOCGARP`).
+  - The DHCP client asks for classless static routes (option 121, RFC 3442)
+    and keeps those of the lease it holds.
+  - `netcfg` rewritten in CeeSafe; as a service it rewrites
+    `/etc/resolv.conf` when a renewed lease names other servers.
+  - Backlog NET-12 closed, NET-13 narrowed.
+  - Report: `docs/audit/2026-12-23-net-routes-report.md`.

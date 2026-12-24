@@ -1813,8 +1813,59 @@ prompt, and a server is not trusted with what goes there); the lease
 section (version 8) carries it and `netcfg` writes `/etc/hostname` and
 sets the uts name from it. Not done: the
 address-conflict check (ARP probe and DECLINE), INIT-REBOOT of a
-remembered lease, RELEASE at shutdown, classless static routes (option
-121), DHCPv6.
+remembered lease, RELEASE at shutdown, DHCPv6.
+
+**Routes a lease gives** (option 121, RFC 3442). The client asks for it
+ahead of the router, and a server that sends it means it to stand in
+place of option 3: its default route is the interface's gateway, and an
+option without one leaves the interface with none. Up to eight others are
+added routes marked as the lease's ("Routes added by hand"), those on the
+link first, since a cloud whose netmask is /32 names the router by such a
+route. An option that is not whole routes is dropped and option 3 used; a
+route by a router on no link is not added, and the kernel's log says so.
+They are replaced when a renewal's ACK gives others, and go with the
+lease, with its client (`IPV4_SET`), and with the interface.
+
+## Routes added by hand (`ipv4.cee`, `arp.cee`; NET-12)
+
+A machine with one gateway needs no table: an address is on a link, or it
+goes to the default. One that reaches a second network through another
+router does, so `ipv4.cee` keeps up to 32 added routes (`ipv4_route_add`,
+`ipv4_route_del`), each a destination, a mask, a gateway or none, and an
+interface by its index. `ipv4_route` takes the longest prefix, whether it
+is an interface's subnet or an added route (the subnet at equal length,
+since the machine's own link is the surer way), then the default. The next
+hop is the added route's gateway, or the destination itself when the route
+has none.
+
+- **The table is small and rarely written**, so it is a spinlocked array
+  walked for each lookup, and the walk is skipped while it is empty: a
+  machine without added routes pays one load. NET-20 is where a larger one
+  would go (the epoch read side).
+- **An interface is named by its index**, not referenced: a route keeps no
+  interface alive, and `netif_unregister` drops the interface's routes. A
+  route on an interface that is down is neither used nor listed, and works
+  again when the interface is up.
+- **The default route is the interface's gateway**, not an entry:
+  `route add default gw` and `route del default` set and clear it, so there
+  is one place that says where the rest of the world is, and the DHCP
+  client's next lease replaces it as it always has. With a gateway on
+  several interfaces the first in registration order is the default;
+  metrics are not kept.
+- **A gateway may be reached by an added route** without a gateway of its
+  own (a host route to the router, then the network behind it), as well as
+  by the interface's subnet.
+- **What Linux refuses is refused as it does**: `EINVAL` for a destination
+  with bits outside its mask, `ENETUNREACH` for a gateway on no link,
+  `EEXIST`, `ESRCH`. `ENOSPC` past 32 is this kernel's own.
+
+`arp_set` puts a neighbour in the ARP table by hand (`arp -s`): it answers
+at once, does not age, and is neither changed by what is heard nor evicted
+when the table is full. At most half of the table's 64 entries can be such,
+so neighbours can still be learned. `arp_delete` (`arp -d`) takes any entry
+away, and an interface that goes down or changes its address loses all of
+its entries, those included (Linux keeps permanent ones across an address
+change; here the address change makes them suspect).
 
 ## Inspecting the stack (`procnet.c`, the listings; shell completeness S1)
 
@@ -1853,11 +1904,11 @@ its state is past `CLOSED` (acquire): `tcp_connect` writes the remote end
 before the state that publishes it, and never again. A `CLOSED` pcb
 (bound, not connected) is listed with its remote end zero.
 
-**There is no routing table**, so `ipv4_route_list` lists what
-`ipv4_route` does: the default (through `netif_default_ipv4`'s
-interface to its gateway) when it has a gateway, then the subnet of each
-up, addressed interface that is not `lo`. The route a listing shows is
-the route a packet takes.
+`ipv4_route_list` lists what `ipv4_route` does ("Routes added by hand",
+below): the default (through `netif_default_ipv4`'s interface to its
+gateway) when it has a gateway, then the subnet of each up, addressed
+interface that is not `lo`, then the added routes whose interface is up.
+The route a listing shows is the route a packet takes.
 
 **`/proc/net`** (`procnet.c`; procfs owns the paths, P4): `dev`, `route`,
 `arp`, `tcp`, `tcp6`, `udp`, `udp6` and `if_inet6` in Linux 6.x's layouts,

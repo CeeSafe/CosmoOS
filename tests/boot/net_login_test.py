@@ -623,6 +623,51 @@ def stage_inspect(b, results):
                    "unchanged); as root eth1 10.0.3.15/24 (ip a, ip r, ifconfig); the broadcast and MTU and MAC it "
                    "has accepted, others refused (EINVAL, EOPNOTSUPP)")
 
+    # Routes and neighbours by hand (NET-12): BusyBox route and arp. The route
+    # that proves it is used is one that breaks: the gateway's own address
+    # by way of a host that is not there, then taken away again. (Of a frame
+    # to a hand-set neighbour's address QEMU's user network takes the packet
+    # out all the same, so the neighbour is only listed and taken away.)
+    out = b.status("priv -d net -- route add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2", "rt-noprv")
+    need(out, r"SIOCADDRT: Operation not permitted", "route add without PRIV_NET")
+    out = b.status("route add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2 && "
+                   "route add -host 192.168.7.9 dev eth1", "rt-add")
+    need(out, r"^rt-add=0$", "route add -net and -host")
+    out = b.run("route -n; ip r")
+    need(out, r"^192\.168\.7\.0\s+10\.0\.2\.2\s+255\.255\.255\.0\s+UG\s+0\s+0\s+0\s+eth0$", "route -n: the added net")
+    need(out, r"^192\.168\.7\.9\s+0\.0\.0\.0\s+255\.255\.255\.255\s+UH\s+0\s+0\s+0\s+eth1$", "route -n: the host")
+    need(out, r"^192\.168\.7\.0/24 via 10\.0\.2\.2 dev eth0 proto static src 10\.0\.2\.15$", "ip r: the added net")
+    need(out, r"^192\.168\.7\.9/32 dev eth1 proto static scope link src 10\.0\.3\.15$", "ip r: the added host")
+    for args, why in (("add -net 192.168.7.0 netmask 255.255.255.0 gw 10.0.2.2", "File exists"),
+                      ("add -net 192.168.8.0 netmask 255.255.255.0 gw 172.31.0.1", "Network unreachable"),
+                      ("del -net 192.168.9.0 netmask 255.255.255.0", "No such process")):
+        out = b.status(f"route {args}", "rt")
+        need(out, rf"SIOC(ADD|DEL)RT: {why}", f"route {args}")
+    out = b.status("arp -s 10.0.2.77 02:00:00:00:00:77", "arp-set")
+    need(out, r"^arp-set=0$", "arp -s")
+    out = b.run("arp -an")
+    need(out, r"^\? \(10\.0\.2\.77\) at 02:00:00:00:00:77 \[ether\]\s+PERM on eth0$", "arp -an: the neighbour set by hand")
+    out = b.status("arp -d 10.0.2.77 && route add -host 10.0.2.2 gw 10.0.2.77", "rt-dead")
+    need(out, r"^rt-dead=0$", "arp -d, and the gateway through a host that is not there")
+    out = b.status("ping -c 1 -W 2 10.0.2.2", "ping-dead")
+    need(out, r"^ping-dead=1$", "a ping that follows the added host route")
+    out = b.status("route del -host 10.0.2.2 && ping -c 1 -W 5 10.0.2.2", "ping")
+    need(out, r"^ping=0$", "the gateway again, once the route is gone")
+    out = b.status("route del -net 192.168.7.0 netmask 255.255.255.0 && "
+                   "route del -host 192.168.7.9", "rt-del")
+    need(out, r"^rt-del=0$", "route del")
+    out = b.run("route -n; arp -an")
+    # (The host that never answered may still be there, as <incomplete>: the ping looked for it.)
+    if "192.168.7." in out or "PERM" in out:
+        raise Fail(f"a route or neighbour is still listed after its deletion: {out!r}")
+    out = b.status("route del default && route add default gw 10.0.2.2 && ping -c 1 -W 5 10.0.2.2", "rt-def")
+    need(out, r"^rt-def=0$", "route del default, then route add default gw 10.0.2.2")
+    out = b.run("route -n")
+    need(out, r"^0\.0\.0\.0\s+10\.0\.2\.2\s+0\.0\.0\.0\s+UG\s+0\s+0\s+0\s+eth0$", "route -n: the default again")
+    results.append("g. routes: add -net by a gateway and -host by a link (EPERM without PRIV_NET; EEXIST, ENETUNREACH "
+                   "and ESRCH), route -n and ip r list them; a host route through a host that is not there stops the "
+                   "gateway's ping, route del brings it back; default taken away and added again")
+
 
 def stage_processes(b, results):
     """h: BusyBox ps over /proc/<pid>/stat (shell completeness S3)."""
@@ -1008,6 +1053,8 @@ def stage_net(args, results, inst):
             raise Fail("the boot configured an interface from fw_cfg; this test needs DHCP")
 
         # a. The lease, and resolv.conf from it.
+        out = b.run("svc status netcfg; rm /etc/resolv.conf; svc restart netcfg; sleep 2; svc status netcfg")
+        need(out, r"^netcfg\s+running ", "the netcfg service")
         out = b.run("netcfg show; cat /etc/resolv.conf; echo a-done")
         need(out, r"^a-done$", "netcfg show")
         m = need(out, r"^eth0: bound 10\.0\.2\.15/24 gateway 10\.0\.2\.2 server 10\.0\.2\.2 lease (\d+) s .* "

@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 7 | 0 | 12 | 8 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 3 | 8 | 7 | 21 |
+| Network | 3 | 3 | 7 | 7 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **47** | **109** | **223** |
+| **all** | **44** | **23** | **46** | **109** | **222** |
 
 ## Block devices
 
@@ -273,8 +273,8 @@ Open lines (struck lines are not counted):
 - **NET-9** usability, M. No IP fragmentation or reassembly (fragments dropped); with it, MTU change and per-interface MSS (`SIOCSIFMTU`, `SIOCSIFHWADDR` take the current value only).
 - **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
-- **NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.
-- **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE, option 121; `resolv.conf` not rewritten on renewal.
+- ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
+- **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)
 - **NET-14** usability, S. The control channel cannot set forwarding, masquerade, the resolver or tap up/down.
 - **NET-15** usability, S. `ip` needs `PRIV_NET` (`/dev/net/tapctl`); Linux's `ip a` is unprivileged.
 - **NET-16** nice-to-have, M. Filter: per-interface host chains, rate-limit and log targets, full TCP state tracking.
