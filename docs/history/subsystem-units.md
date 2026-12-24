@@ -4780,3 +4780,15 @@ See the [history index](README.md).
   - `test_aml` holds the interpreter to ACPICA's answers
     (`tools/aml-cases.py`); `make test-platforms` has three boots more.
   - Report: `docs/audit/2026-12-24-aml-report.md`.
+- **Devices that only the tables name** (2026-12-24, `acpi-devices`):
+  - `drivers/acpi/acpi_bus.cee`: the bus `acpi`, with the devices of the DSDT
+    and the SSDTs and what `_CRS` gives them. The AHCI driver takes a
+    controller there by its class.
+  - `acpi_events.cee`: general-purpose events, generic event devices, a
+    PL061's pins; an ARM64 machine's power button ends the system in order.
+  - `acpi_clock.cee`: a time and alarm device as `/dev/rtc0`.
+  - `pci.ignore=` on the command line.
+  - `test_acpi_devices`; `make test-platforms` has two boots more, and
+    `acpi-button` on ARM64.
+  - Backlog DRV-4 narrowed.
+  - Report: `docs/audit/2026-12-24-acpi-devices-report.md`.

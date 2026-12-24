@@ -342,6 +342,11 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi_ns.c \
 	drivers/acpi/aml.c \
 	drivers/acpi/aml_hw.c \
+	drivers/acpi/acpi_crs.c \
+	drivers/acpi/acpi_bus.c \
+	drivers/acpi/acpi_events.c \
+	drivers/acpi/acpi_clock.c \
+	drivers/pci/pci_ignore.c \
 	drivers/pci/pci.c \
 	drivers/pci/pch_usb.c \
 	drivers/vmbus/vmbus.c \

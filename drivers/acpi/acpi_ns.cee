@@ -59,12 +59,26 @@ extern "C" {
     fn aml_kind(i: u32) -> u32;
     fn aml_integer(i: u32) -> u64;
     fn aml_element(i: u32, k: usize) -> u32;
+    fn aml_bytes(i: u32, length: *mut usize) -> *u8;
     fn arch_acpi_start() -> bool;
+}
+
+// acpi_bus.cee's and acpi_events.cee's.
+extern "C" {
+    fn acpi_bus_register();
+    fn acpi_bus_devices() -> u32;
+    fn acpi_clock_find();
+    fn acpi_events_find(buttons: *mut u32) -> u32;
+    fn acpi_events_waiting() -> bool;
+    fn acpi_events_run();
+    fn acpi_events_note(node: u32, value: u64) -> bool;
 }
 
 const HEADER: usize = 36;      // a table's, before its AML
 const REVISION_AT: usize = 8;  // of a DSDT below 2, integers have 32 bits
 const INTEGER: u32 = 1;        // aml_kind's
+const STRING: u32 = 2;
+const PACKAGE: u32 = 4;
 const DEVICE: u32 = 6;         // aml_node_kind's
 const PCI_CONFIG: u32 = 2;     // an address space
 const PRESENT: u64 = 1;        // _STA's bits
@@ -133,13 +147,20 @@ unsafe fn complain(node: u32) {
 
 /// The child of `n` that is called `name`, which has four letters and a zero; 0 when it has none of its own.
 /// Safety: under the lock.
-unsafe fn childOf(n: u32, name: StringView) -> u32 {
-    let c = aml_find(n, name.ptr as *CChar); // looks upward too
+@export("acpi_ns_child")
+unsafe fn childC(n: u32, name: *CChar) -> u32 {
+    let c = aml_find(n, name); // looks upward too
     return if (c != 0 && aml_parent(c) == n) c else 0;
+}
+
+/// Safety: under the lock.
+unsafe fn childOf(n: u32, name: StringView) -> u32 {
+    return childC(n, name.ptr as *CChar);
 }
 
 /// Runs a method for what it does.
 /// Safety: under the lock; `args` has `count` numbers.
+@export("acpi_ns_call")
 unsafe fn call(node: u32, args: *u64, count: u32) {
     var at: u32 = 0;
     var name: u32 = 0;
@@ -162,8 +183,78 @@ unsafe fn numberOf(n: u32, name: StringView, other: u64) -> u64 {
     return out;
 }
 
+/// Whether the device `n` is there (_STA).
+/// Safety: under the lock.
+@export("acpi_ns_present")
+unsafe fn present(n: u32) -> bool => (numberOf(n, "_STA\0", PRESENT) & PRESENT) != 0;
+
+/// An id as text, "PNP0C0C": from `name`'s number, which packs one into 32 bits, or its text, or else none (length 0).
+/// `which` is 0, or counts the ids of a list.
+/// Safety: under the lock; `name` ends in a zero, `out` has 16 bytes.
+@export("acpi_ns_id")
+unsafe fn idOf(n: u32, name: *CChar, which: usize, out: *mut u8) -> usize {
+    let c = childC(n, name);
+    out.write(0);
+    if (c == 0) {
+        return 0;
+    }
+    var v = aml_evaluate(c, 0 as *u64, 0);
+    if (aml_kind(v) == PACKAGE) {
+        let e = aml_element(v, which);
+        aml_drop(v);
+        v = e;
+    } else if (which != 0) {
+        aml_drop(v);
+        return 0;
+    }
+    var length: usize = 0;
+    if (aml_kind(v) == INTEGER) {
+        let packed = aml_integer(v);
+        let id = truncate<u32>(packed >> 24 & 0xff) | truncate<u32>(packed >> 16 & 0xff) << 8 |
+            truncate<u32>(packed >> 8 & 0xff) << 16 | truncate<u32>(packed & 0xff) << 24;
+        for (i in 0..3u32) {
+            out.add(i as usize).write(0x40 + truncate<u8>(id >> (26 - 5 * i) & 31));
+        }
+        for (i in 0..4u32) {
+            let d = truncate<u8>(id >> (12 - 4 * i) & 15);
+            out.add(3 + i as usize).write(if (d < 10) 0x30 + d else 0x37 + d);
+        }
+        length = 7;
+    } else if (aml_kind(v) == STRING) {
+        var have: usize = 0;
+        let b = aml_bytes(v, borrow mut have as *mut usize);
+        while (length < have && length < 15 && b.add(length).read() > 0x20 && b.add(length).read() < 0x7f) {
+            out.add(length).write(b.add(length).read());
+            length += 1;
+        }
+    }
+    out.add(length).write(0);
+    aml_drop(v);
+    return length;
+}
+
+/// Whether one of the device's ids, _HID's or the first of _CID's, is `id`.
+/// Safety: under the lock; `id` ends in a zero.
+@export("acpi_ns_is")
+unsafe fn is(n: u32, id: *CChar) -> bool {
+    for (k in 0..5usize) {
+        var have: [u8; 16] = [0; 16];
+        let name = if (k == 0) "_HID\0" else "_CID\0";
+        let length = idOf(n, name.ptr as *CChar, if (k == 0) 0 else k - 1, borrow mut have[0] as *mut u8);
+        var i: usize = 0;
+        while (i < length && (id as *u8).add(i).read() == have[i]) {
+            i += 1;
+        }
+        if (length != 0 && i == length && (id as *u8).add(i).read() == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// The node after `n` in the tree, its children first unless `over`; 0 past the last.
 /// Safety: under the lock.
+@export("acpi_ns_following")
 unsafe fn following(n: u32, over: bool) -> u32 {
     if (!over && aml_child(n) != 0) {
         return aml_child(n);
@@ -251,6 +342,7 @@ unsafe fn softOff() {
 unsafe fn init() {
     mutex_init(lockOf(), "acpi\0".ptr as *CChar);
     waitqueue_init(queueOf(), "acpi-events\0".ptr as *CChar);
+    acpi_bus_register();
     var word: [u8; 8] = [0; 8];
     let n = cmdline_get("acpi.aml\0".ptr as *CChar, borrow mut word[0] as *mut u8 as *mut CChar, 8);
     if (n == 3 && word[0] == 0x6f && word[1] == 0x66 && word[2] == 0x66) { // off
@@ -286,6 +378,10 @@ unsafe fn init() {
     connect();
     let devices = startDevices();
     softOff();
+    let known = acpi_bus_devices();
+    acpi_clock_find();
+    var buttons: u32 = 0;
+    let sources = acpi_events_find(borrow mut buttons as *mut u32);
     READY = true;
 
     var names: u32 = 0;
@@ -302,9 +398,16 @@ unsafe fn init() {
     line.decimal(i as u64);
     line.text(if (i == 1) " table, " else " tables, ");
     line.decimal(devices as u64);
-    line.text(" devices");
-    if (events) {
+    line.text(" devices (");
+    line.decimal(known as u64);
+    line.text(" on the bus)");
+    if (events || buttons != 0 && sources != 0) {
         line.text(", power button");
+    }
+    if (sources != 0) {
+        line.text(", ");
+        line.decimal(sources as u64);
+        line.text(if (sources == 1) " event" else " events");
     }
     if (skipped != 0) {
         line.text("; ");
@@ -319,22 +422,30 @@ unsafe fn init() {
     }
     KernelLog.send(LogLevel.Info, line);
     mutex_unlock(lockOf());
-    if (events) {
+    if (events || sources != 0) {
         thread_create(waitForEvents, 0 as *mut void, "acpi\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
     }
 }
 
 /// Safety: wait_floor_until's condition.
 @callback
-unsafe fn anyEvent(arg: *mut void) -> bool => PRESSED.load() != 0;
+unsafe fn anyEvent(arg: *mut void) -> bool => PRESSED.load() != 0 || acpi_events_waiting();
 
-/// The thread that a press of the power button wakes: init is asked for an orderly end.
+/// The thread that the machine's events wake. Each runs its method; a press of the power button, which is one of them
+/// or has an event of its own, asks init for an orderly end.
 /// Safety: a kernel thread's entry.
 @callback
 unsafe fn waitForEvents(arg: *mut void) {
     loop {
         wait_floor_until(queueOf(), anyEvent, 0 as *mut void);
-        PRESSED.store(0);
+        if (acpi_events_waiting()) {
+            mutex_lock(lockOf());
+            acpi_events_run();
+            mutex_unlock(lockOf());
+        }
+        if (PRESSED.swap(0) == 0) {
+            continue;
+        }
         KernelLog.write(LogLevel.Info, "acpi: the power button was pressed; asking init to power off");
         let p = process_lookup(1);
         if (!p.isNull()) {
@@ -352,6 +463,27 @@ unsafe fn buttonPressed() {
     PRESSED.store(1);
     waitqueue_wake_one(queueOf());
 }
+
+/// Something for acpi_events_run.
+/// Safety: as buttonPressed.
+@export("acpi_events_wake")
+unsafe fn wake() {
+    waitqueue_wake_one(queueOf());
+}
+
+/// The lock, for what runs a method of the machine's from outside.
+/// Safety: thread context, after acpi_ns_init; false where no tables are loaded, and then nothing is locked.
+@export("acpi_ns_enter")
+unsafe fn enter() -> bool {
+    if (READY) {
+        mutex_lock(lockOf());
+    }
+    return READY;
+}
+
+/// Safety: after an acpi_ns_enter that was true.
+@export("acpi_ns_leave")
+unsafe fn leave() => mutex_unlock(lockOf());
 
 /// Has the machine prepare to be turned off, \_PTS(5): what comes next is arch_power_off. A caller that cannot sleep, or
 /// that finds a program running for longer than two seconds, goes without.
@@ -380,6 +512,10 @@ unsafe fn prepareOff() {
 /// Safety: under the lock, inside a run.
 @export("aml_hw_notify")
 unsafe fn notify(node: u32, value: u64) {
+    if (acpi_events_note(node, value)) {
+        buttonPressed();
+        return;
+    }
     var out: [u8; 64] = [0; 64];
     var line = TextWriter.create(mut out[..]);
     line.text("acpi: ");

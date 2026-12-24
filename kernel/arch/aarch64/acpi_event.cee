@@ -13,3 +13,7 @@ unsafe fn portAccess(port: u16, bits: u32, write: bool, value: *mut u32) -> bool
 /// Nobody waits.
 @export("arch_acpi_lock_released")
 fn lockReleased() {}
+
+/// No general-purpose events.
+@export("arch_acpi_gpe")
+fn gpe(number: u32, on: bool, clear: bool) -> bool => false;

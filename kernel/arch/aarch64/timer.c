@@ -233,7 +233,7 @@ void arch_test_periodic_irq_stop(void)
 static vaddr_t pl031_map(void)
 {
     if (!acpi_platform_is_qemu())
-        return 0;   /* the fixed address is QEMU virt's; elsewhere there is no RTC this kernel finds */
+        return 0;   /* the fixed address is QEMU virt's; elsewhere the tables may name a clock (acpi_clock.cee) */
     vaddr_t va = vm_map_phys((paddr_t)VIRT_PL031_BASE, PAGE_SIZE, VM_PROT_RW, VM_CACHE_UC);
     if (va != 0 && (*(volatile uint32_t *)(va + 0xfe0) & 0xff) != 0x31) {   /* PeriphID0: 0x31 for a PL031 */
         vm_unmap_phys(va);
@@ -247,7 +247,7 @@ bool arch_rtc_present(void)
     vaddr_t va = pl031_map();
     if (va != 0)
         vm_unmap_phys(va);
-    return va != 0;
+    return va != 0 || acpi_clock_present();
 }
 
 /* RTCLR (offset 0x08), the load register: RTCDR counts on from what is
@@ -258,7 +258,7 @@ int arch_rtc_write_epoch(uint64_t seconds)
         return -EINVAL;
     vaddr_t va = pl031_map();
     if (va == 0)
-        return -ENODEV;
+        return acpi_clock_write(seconds);
     *(volatile uint32_t *)(va + 0x08) = (uint32_t)seconds;
     vm_unmap_phys(va);
     return 0;
@@ -266,14 +266,14 @@ int arch_rtc_write_epoch(uint64_t seconds)
 
 bool arch_rtc_read_epoch(uint64_t *seconds)
 {
-    /* QEMU's virt describes the PL031 in its DSDT (ARMH0011), which this
-     * kernel does not interpret; the machine's memory map is fixed, so the
-     * register is read at its known address and validated by its
+    /* QEMU's virt describes the PL031 in its DSDT (ARMH0011), and this is
+     * asked before the tables are loaded: the machine's memory map is fixed,
+     * so the register is read at its known address and validated by its
      * peripheral id (pl031_map; the range is device memory on every virt
      * variant). */
     vaddr_t va = pl031_map();
     if (va == 0)
-        return false;
+        return acpi_clock_read(seconds);
     uint32_t dr = *(volatile uint32_t *)va;        /* RTCDR */
     vm_unmap_phys(va);
     /* Zero is 1970-01-01, a time RTC_SET_TIME may store (found in
