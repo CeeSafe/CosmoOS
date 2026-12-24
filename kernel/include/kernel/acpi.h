@@ -87,6 +87,7 @@ struct acpi_madt_override {
 /* Parse tables. Panics if there is no usable RSDP or no MADT. */
 void acpi_init(void);
 bool acpi_available(void);
+void acpi_ns_init(void);   /* the tables' programs, after pci_init: may sleep (drivers/acpi/acpi_ns.cee) */
 
 /* Table by 4-character signature, checksum-verified, or NULL. The pointer
  * is a kernel virtual address valid for the life of the kernel. */
@@ -112,8 +113,7 @@ bool    acpi_madt_gic(struct acpi_gic *out);
 bool acpi_rsdp_oem(char out[7]);
 bool acpi_platform_is_qemu(void);
 
-/* Map a physical table range to a kernel virtual pointer: direct map when
- * it is RAM, otherwise a fresh uncached-free WB window. */
+/* Map a physical table range to a kernel pointer: the direct map when it is RAM, otherwise a fresh WB window. */
 const void *acpi_map(paddr_t pa, size_t len);
 
 #endif /* KERNEL_ACPI_H */

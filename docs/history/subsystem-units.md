@@ -4772,3 +4772,11 @@ See the [history index](README.md).
     timers could stop it for good while it waited for the virtio-rng.
   - `tools/firmware-net-probe.py` shows both, with a slow virtio-rng.
   - Report: `docs/audit/2026-12-24-firmware-net-report.md`.
+- **The machine's own programs** (2026-12-24, `aml`):
+  - `drivers/acpi/aml.cee` interprets the DSDT and the SSDTs, `aml_hw.cee`
+    gives them memory, ports and PCI settings, and `acpi_ns.cee` loads them
+    at boot, starts their devices and runs `\_PTS` before a power-off.
+  - A PC's power button ends the system as `poweroff` does.
+  - `test_aml` holds the interpreter to ACPICA's answers
+    (`tools/aml-cases.py`); `make test-platforms` has three boots more.
+  - Report: `docs/audit/2026-12-24-aml-report.md`.
