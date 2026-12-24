@@ -42,7 +42,13 @@ file's.
 - `make test-security`, stage `aslr`: the native probe's load address must vary in 28 bits
   like a PIE's, and so must BusyBox's `cat` and the native one, by `/proc/self/maps`; a
   write to a relocated constant must end the program.
-- Everything else in the boot runs on such programs.
+- Everything else in the boot runs on such programs. That found two things. The new `mprotect`
+  before `main` killed every child of a process whose filter does not name it: the native
+  personality's always-allowed set now has `mprotect` to `PROT_READ` alone, for the reason
+  `set_tls` is in it, with `init --filter unseal` for what is allowed and what is not.
+  And `thrtest` step 32 compared its own address with the headers' unmoved ones.
+- A tree with objects from before failed to link, because make did not see that the flags had
+  changed: objects now depend on their flags (`build/rules.mk`).
 
 ## Validation
 

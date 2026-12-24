@@ -44,7 +44,7 @@ _start:
     subq %rdi, %rsi
     movl $COSMO_PROT_READ, %edx
     movl $SYS_mprotect, %eax
-    syscall                      /* a filter may refuse it: the program then runs without */
+    syscall                      /* the last write to them; no filter refuses this one */
     movq (%rsp), %rdi            /* argc */
     leaq 8(%rsp), %rsi           /* argv */
     leaq 16(%rsp, %rdi, 8), %rdx /* envp = argv + argc + 1 */

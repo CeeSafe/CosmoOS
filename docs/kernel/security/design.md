@@ -342,11 +342,15 @@ set as the library grew into them: **`thread_exit`** (a thread that cannot
 exit cannot be stopped) and **`set_tls`**, because every native program
 installs its thread block before `main`, so a filter that omitted it would
 kill every child of a filtered process during startup -- a program that
-cannot reach its own `main` is not confined, only destroyed. The set is
+cannot reach its own `main` is not confined, only destroyed. The same start
+is why **`mprotect` to `PROT_READ` alone** is in the set: a program that moves
+seals what its relocations wrote before `main`, and a call that can only give
+writing and running away takes nothing a filter protects. The set is
 named by the personality, which owns the numbering.
 
 **The filter reads the number and nothing else.** It does not inspect
-arguments, and that is a decision rather than a missing feature.
+arguments (that one `mprotect`'s access, a number in a register that the kernel
+has its own copy of, is the exception), and that is a decision rather than a missing feature.
 Arguments live in user memory, so a filter that read one would be
 checking a value the process can change between the check and the call
 -- the classic way argument-inspecting filters are defeated. A system

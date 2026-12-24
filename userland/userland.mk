@@ -115,7 +115,7 @@ USER_SRCS := $(sort $(foreach p,$(USER_PROGRAMS),$(call prog_srcs,$(p))))   # a 
 USER_OBJS := $(call objs_of,$(USER_SRCS))
 USER_CEE_CFLAGS = $(USER_CFLAGS) $(CEE_CFLAGS)
 $(eval $(call compile_rules,$(USER_OBJS),USER_CEE_CFLAGS))
-$(USER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)
+$(USER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c $(OUT)/gen/USER_CEE_CFLAGS.flags | $(CEE_STAMP)
 	$(call log,CC,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CC) $(USER_CEE_CFLAGS) -MMD -MP -c $< -o $@

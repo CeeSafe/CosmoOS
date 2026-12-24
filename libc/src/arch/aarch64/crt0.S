@@ -49,7 +49,7 @@ _start:
     sub x1, x1, x0
     mov x2, #COSMO_PROT_READ
     mov x8, #SYS_mprotect
-    svc #0                       /* a filter may refuse it: the program then runs without */
+    svc #0                       /* the last write to them; no filter refuses this one */
     ldr x0, [sp]                 /* argc */
     add x1, sp, #8               /* argv */
     add x2, x1, x0, lsl #3

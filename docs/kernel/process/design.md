@@ -1523,7 +1523,9 @@ removes the need instead of patching it:
   `cosmo/thread.h` and `cosmo/tcb.h`, and
   `cosmo_tcb_install(void *block, size_t len)` is the way out for either.
 
-**`SYS_set_tls` is always allowed** by the syscall filter, alongside
+**`SYS_set_tls` is always allowed** by the syscall filter (as is
+`SYS_mprotect` to `PROT_READ`, by which a program's start seals its
+relocated data), alongside
 `SYS_exit`, `SYS_sigreturn` and `SYS_thread_exit`, for the same reason one
 step earlier: every native program installs its block before `main`, so a
 filter that omitted number 87 would kill every child of a filtered process

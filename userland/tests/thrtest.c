@@ -2723,11 +2723,11 @@ int main(int argc, char **argv)
 
         /*
          * The headers must describe *this* program: some PT_LOAD has to
-         * cover the address of this function. A vector that pointed at
-         * another image, or at nothing, would satisfy every check above.
+         * cover this function. Another image's would satisfy every check above.
          */
         const struct phdr *ph = (const struct phdr *)at_phdr;
-        unsigned long self = (unsigned long)(void *)&main;
+        extern const char __ehdr_start[];         /* linked at 0: where the program was moved to */
+        unsigned long self = (unsigned long)(void *)&main - (unsigned long)__ehdr_start;
         int covers = 0, nr_tls = 0;
         for (unsigned long i = 0; i < at_phnum; i++) {
             if (ph[i].p_type == 1u) {   /* PT_LOAD */

@@ -95,6 +95,12 @@ error, protecting reproducibility.
 | `-fdirect-access-external-data` | the linker sees the whole program, so no table of addresses is needed between its parts |
 | `-z text` | a relocation in a read-only segment is a link error |
 
+An object is compiled again when its flags change, not only its source: each
+flags variable is written to `$(OUT)/gen/NAME.flags` when it differs from
+what is there, and the objects compiled with it depend on that file
+(`build/rules.mk`). A tree built before a change like this one's would
+otherwise link its old objects, or fail to.
+
 ### Loader-only flags (`LOADER_ARCH_CFLAGS`, `LOADER_LDFLAGS`)
 
 | Flag | Reason |

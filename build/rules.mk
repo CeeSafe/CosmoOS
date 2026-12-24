@@ -10,6 +10,12 @@
 .PHONY: analyze-force
 analyze-force:
 
+# The flags an object was compiled with, in a file that changes when they do: objects left from before a change of them
+# are compiled again, where they would otherwise be linked into something they do not fit.
+$(OUT)/gen/%.flags: FORCE
+	$(shell mkdir -p $(dir $@))$(file >$@.tmp,$($*))
+	$(Q)if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
 # $(1) = list of object paths under $(OUT)
 # $(2) = name of the CFLAGS variable to use
 # An object whose source is generated from CeeSafe is compiled from $(CEE_GEN) (build/cee.mk); every object waits
@@ -25,7 +31,7 @@ $(if $(strip $(1)),$(call compile_from_rules,$(1),$(2),$(3)))
 endef
 
 define compile_from_rules
-$(1): $(OUT)/%.o: $(3)/%.c | $(CEE_STAMP)
+$(1): $(OUT)/%.o: $(3)/%.c $(OUT)/gen/$(2).flags | $(CEE_STAMP)
 	$$(call log,CC,$$<)
 	$$(Q)mkdir -p $$(dir $$@)
 	$$(Q)$$(CC) $$($(2)) $$(EXTRA_CFLAGS) -MMD -MP -c $$< -o $$@
@@ -39,7 +45,7 @@ endef
 
 # Same for assembly. Assembly sources are preprocessed (.S).
 define assemble_rules
-$(1): $(OUT)/%.o: $(ROOT)/%.S | $(CEE_STAMP)
+$(1): $(OUT)/%.o: $(ROOT)/%.S $(OUT)/gen/$(2).flags | $(CEE_STAMP)
 	$$(call log,AS,$$<)
 	$$(Q)mkdir -p $$(dir $$@)
 	$$(Q)$$(CC) $$($(2)) $$(EXTRA_CFLAGS) -MMD -MP -c $$< -o $$@

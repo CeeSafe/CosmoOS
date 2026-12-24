@@ -39,6 +39,7 @@ extern "C" {
     // syscall.h's (uapi), errno.h's.
     const COSMO_SYSCALL_MASK_WORDS: u32 = 8;
     const COSMO_SIGSYS: i32 = 31;
+    const COSMO_PROT_READ: u64 = 1;
     const EPERM: i32 = 1;
     const ENOSYS: i32 = 38;
     /// struct syscall_args: the number, the six arguments and the frame, as `Args` lays them out.
@@ -100,15 +101,19 @@ unsafe fn cText(line: borrow mut TextWriter, s: *CChar) {
     line.bytes(Slice.fromRaw(s as *u8, strlen(s)));
 }
 
+/// An always-allowed call that is so only for access to read (`mprotect`), beside its number in the personality's list.
+const ONLY_TO_READ: u64 = 0x8000;
+
 /// Whether this process may make this call. A number past the mask is denied rather than allowed: a program built
 /// against a smaller system call count must deny what it has never heard of, which is the direction that fails safe.
 ///
 /// The always-allowed set is the personality's, because it owns the numbering: without it a filter that forgot `exit`
 /// would turn every clean shutdown into a signal death, and one that forgot `rt_sigreturn` would make the first signal
-/// fatal for a reason unrelated to the filter.
-/// Safety: `p` is a live process.
+/// fatal for a reason unrelated to the filter. An entry of it with ONLY_TO_READ is a call on (address, length, access),
+/// allowed when the access is reading alone.
+/// Safety: `p` is a live process; `args` the call's six arguments, the kernel's copy.
 @export("syscall_allowed")
-unsafe fn syscallAllowed(p: *process, nr: u64) -> bool {
+unsafe fn syscallAllowed(p: *process, nr: u64, args: *u64) -> bool {
     if (nr >= COSMO_SYSCALL_MASK_WORDS as u64 * 64) {
         return false;
     }
@@ -119,8 +124,9 @@ unsafe fn syscallAllowed(p: *process, nr: u64) -> bool {
     }
     let pers = Ptr.toBorrow(proc.pers);
     for (i in 0..pers.nr_always_allowed) {
-        if (pers.always_allowed.add(i as usize).read() as u64 == nr) {
-            return true;
+        let entry = pers.always_allowed.add(i as usize).read() as u64;
+        if ((entry & (ONLY_TO_READ ^ 0xFFFF)) == nr) {
+            return (entry & ONLY_TO_READ) == 0 || args.add(2).read() == COSMO_PROT_READ;
         }
     }
     return false;
@@ -207,7 +213,7 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
     // therefore sees one whole word, old or new, and a call in flight when a filter lands may complete -- which is what
     // a filter installed concurrently with a system call means on any system. (A process has more than one thread
     // since docs/audit/next-subsystem-threads.md, so "only the process itself writes it" would not be a reason.)
-    if (!syscallAllowed(p as *process, nr)) {
+    if (!syscallAllowed(p as *process, nr, args)) {
         FILTERED.fetchAddWith(1, Ordering.Relaxed);
         var buffer: [u8; 96] = [0; 96];
         var line = TextWriter.create(mut buffer[..]);

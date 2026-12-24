@@ -430,7 +430,10 @@ static TABLE: [extern "C" fn(*mut syscall_args) -> i64; CALLS] = [
 /// every child of a filtered process during startup -- a program that cannot reach its own `main` cannot be
 /// confined, only destroyed. This was not theoretical: the inherited-filter test's child died on number 87 in startup
 /// instead of on the call the test was about, and the status was the same either way, so nothing failed.
-static ALWAYS_ALLOWED: [u16; 4] = [SYS_exit, SYS_sigreturn, SYS_thread_exit, SYS_set_tls];
+//
+// The last is allowed only for making memory readable and no more (ONLY_TO_READ, syscall.cee): a program's start seals
+// what its relocations wrote that way, and no call that gives writing or running away is one to be stopped for.
+static ALWAYS_ALLOWED: [u16; 5] = [SYS_exit, SYS_sigreturn, SYS_thread_exit, SYS_set_tls, SYS_mprotect | 0x8000];
 
 /// `extern const struct personality personality_native;` (process.h).
 @export("personality_native")
@@ -438,8 +441,8 @@ static NATIVE: personality = personality {
     name: "native\0".ptr as *CChar,
     table: borrow TABLE as *[extern "C" fn(*mut syscall_args) -> i64; CALLS] as *syscall_fn,
     count: SYS_COUNT as u32,
-    always_allowed: borrow ALWAYS_ALLOWED as *[u16; 4] as *u16,
-    nr_always_allowed: 4,
+    always_allowed: borrow ALWAYS_ALLOWED as *[u16; 5] as *u16,
+    nr_always_allowed: 5,
     signal_frame: native_signal_frame,
     claims_elf: native_claims_elf,
     auxv: native_auxv,

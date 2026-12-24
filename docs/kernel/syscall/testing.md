@@ -60,7 +60,8 @@ system-call layer itself:
   `inherit` (0: its own child dies of the inherited filter),
   `inherit-start` (0: a child of a `spawn`+`wait` filter reaches its own
   `main`), `linux-child` (0: a filtered native process cannot spawn
-  `lxhello`, `EPERM`).
+  `lxhello`, `EPERM`), `unseal` (159: an `mprotect` that the
+  mask does not name works to `PROT_READ`, and to more is refused).
 - **`priv`** (`priv_selftest`): `init --unpriv-test` drops to uid 1000
   and requires `EPERM` from, among others, `mount`, `umount`,
   `sethostname`, `klog` and a `kill` of a root process.

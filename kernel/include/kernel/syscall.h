@@ -76,7 +76,7 @@ uint64_t syscall_filtered_count(void);
 struct process;
 /* Whether `p` may make call `nr` (docs/kernel/security/design.md §1f).
  * Numbers past the mask are denied: unknown fails safe. */
-bool syscall_allowed(const struct process *p, uint64_t nr);
+bool syscall_allowed(const struct process *p, uint64_t nr, const uint64_t *args);
 /* Intersect `p`'s filter with `mask` (`words` of it, the rest treated
  * as zero). Only ever narrows. */
 void syscall_filter_install(struct process *p, const uint64_t *mask, unsigned words);

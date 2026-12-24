@@ -28,7 +28,7 @@ $(SECURITY_TEST_OUT)/shmprobe: $(ROOT)/tests/security/shmprobe.c $(BB_LIBC) $(BB
 	$(Q)$(BB_CC) -O2 -ffile-prefix-map=$(ROOT)=/cosmo -o $@ $<
 
 SECURITY_NATIVE_OBJ := $(SECURITY_TEST_OUT)/aslr-native.o
-$(SECURITY_NATIVE_OBJ): $(ROOT)/tests/security/aslr-native.c
+$(SECURITY_NATIVE_OBJ): $(ROOT)/tests/security/aslr-native.c $(OUT)/gen/USER_CFLAGS.flags
 	$(call log,CC,$<)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@

@@ -90,8 +90,8 @@ dynamic linker: every address in its data is one relative relocation in
 each before any C runs. Another kind of relocation is a mistake of the
 link, and stops the program there. The constants that hold addresses
 (`.data.rel.ro`: tables of strings, of functions) have pages of their own,
-which are read-only from then on. A system call filter may refuse that
-`mprotect`; the program then runs with them writable. The program headers
+which are read-only from then on. A system call filter never refuses that
+`mprotect` (docs/kernel/security/design.md §1f). The program headers
 hold addresses from 0 as well, so the thread-local template is found from
 the load address (`tcb.c`).
 
