@@ -3,6 +3,11 @@
 // close_range. It also names the calls written since the C table was: lx_more is asked for every number the table has
 // no line for (lxhooks.cee's lx_unknown), so that a new call adds no line of C.
 
+/// sigcalls.cee's, which no header has.
+extern "C" {
+    fn lx_process_lookup(pid: u32) -> *mut process;
+}
+
 @header(
     "arch/cpu.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/percpu.h", "kernel/process.h",
     "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h", "kernel/vmm.h", "linux_abi.h",
@@ -45,7 +50,6 @@ extern "C" {
     const EOPNOTSUPP: i32 = 95;
 
     fn process_current() -> *mut process;
-    fn process_lookup(pid: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn process_find_thread(p: *mut process, tid: u32) -> *mut thread;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
@@ -129,7 +133,7 @@ unsafe fn target(pid: i32) -> i32 {
     if (id == 0 || id == Ptr.toBorrow(cur as *process).pid || !process_find_thread(cur, id).isNull()) {
         return 0;
     }
-    let p = process_lookup(id);
+    let p = lx_process_lookup(id);
     if (p.isNull()) {
         return -ESRCH;
     }
@@ -269,7 +273,7 @@ unsafe fn capget(a: *mut syscall_args) -> i64 {
         return found as i64;
     }
     var p = process_current();
-    let other = if (head[1] != 0) process_lookup(head[1]) else 0 as *mut process;
+    let other = if (head[1] != 0) lx_process_lookup(head[1]) else 0 as *mut process;
     if (!other.isNull()) {
         p = other;
     }

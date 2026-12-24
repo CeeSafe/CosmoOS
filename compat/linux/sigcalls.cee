@@ -41,6 +41,7 @@ extern "C" {
     struct vm_cache_t;
     struct process {
         pid: u32;
+        domain: u32;
         cred: credentials;
         space: *mut vm_space;
         signalfd_wqh: waitqueue;
@@ -573,9 +574,33 @@ unsafe fn sigaltstack(a: *mut syscall_args) -> i64 {
     return 0;
 }
 
+/// Whether `target` is outside the domain that the calling process is confined to. It is then not there for it: -ESRCH,
+/// and not a refusal, which would say that the pid is in use (docs/kernel/security/design.md, "Process domains").
+/// Safety: `target` is a referenced process; the calling thread's.
+unsafe fn outside(target: *mut process) -> bool {
+    let mine = Ptr.toBorrow(process_current() as *process).domain;
+    return mine != 0 && Ptr.toBorrow(target as *process).domain != mine;
+}
+
+/// The process a program names by `pid`, referenced, or null when there is none that it may know of: every Linux call that
+/// takes another process's number asks here, not process_lookup.
+/// Safety: the calling thread's; the caller puts the process returned.
+@export("lx_process_lookup")
+unsafe fn lookup(pid: u32) -> *mut process {
+    let p = process_lookup(pid);
+    if (p.isNull() || !outside(p)) {
+        return p;
+    }
+    process_put(p);
+    return 0 as *mut process;
+}
+
 /// Safety: `target` is a referenced process; the calling thread's.
 unsafe fn sendToProcess(target: *mut process, sig: i32, src: u32) -> i64 {
     let cur = process_current();
+    if (outside(target)) { // a member of a group
+        return -ESRCH as i64;
+    }
     if (!process_may_signal(cur as *process, target as *process, sig)) {
         return -EPERM as i64;
     }
@@ -646,7 +671,7 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
         }
         return killGroup(pgid, sig);
     }
-    let target = process_lookup(truncate<u32>(pid));
+    let target = lookup(truncate<u32>(pid));
     if (target.isNull()) {
         return -ESRCH as i64;
     }
@@ -687,7 +712,7 @@ unsafe fn tgkill(a: *mut syscall_args) -> i64 {
     if (sig != 0 && !validSig(sig)) {
         return -EINVAL as i64;
     }
-    let target = process_lookup(truncate<u32>(tgid));
+    let target = lookup(truncate<u32>(tgid));
     if (target.isNull()) {
         return -ESRCH as i64;
     }
@@ -714,7 +739,7 @@ unsafe fn tkill(a: *mut syscall_args) -> i64 {
     if (utid == Ptr.toBorrow(cur as *process).pid || utid >= 0x10000) {
         return sendToThread(cur, utid, sig);
     }
-    let target = process_lookup(utid); // another process's main thread
+    let target = lookup(utid); // another process's main thread
     if (target.isNull()) {
         return -ESRCH as i64;
     }
