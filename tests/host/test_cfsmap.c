@@ -185,6 +185,13 @@ void cfs_buf_put(struct cfs *fs, struct cfs_buf *b)
     free(b);
 }
 
+/* A list's block changed where it is (CFS-36): this transaction's own, and still held. */
+void cfs_buf_mark_dirty(struct cfs *fs, struct cfs_buf *b)
+{
+    EXPECT(fs == &g_fs && mblock(b->blkno)->refs > 0 && mblock(b->blkno)->live);
+    EXPECT(cfs_buf_hdr(b)->generation == fs->gen);
+}
+
 static uint64_t *g_dead;   /* released since the last commit: their bytes go at the next */
 static uint64_t g_ndead, g_dead_cap;
 

@@ -4674,6 +4674,12 @@ See the [history index](README.md).
   - `test_soak_verdict` (host) checks the arithmetic of what counts as kept.
   - The 72 hours of K3's acceptance are not run yet.
   - Report: `docs/audit/2026-12-23-soak-test-report.md`.
+- **Long files written at one speed** (2026-12-23, `large-writes`):
+  - A write-back changes one block of the file's map instead of reading and
+    storing all of it (`cosmofs_data.cee`: `placeOf`, `setExtentInBlock`).
+  - `test_cfsdata`, "a long file"; `DATA_BENCH=1` times it.
+  - Backlog CFS-36 closed.
+  - Report: `docs/audit/2026-12-23-large-writes-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -631,8 +631,8 @@ one case).
   (two need more than 48,000 runs); the deeper trees are made with the
   seams. Nothing measures what a tree costs in time.
 - No self-test fills the format's own list of 4096 runs in a kernel:
-  that took 13 s of a debug boot (a list's change costs as much as the
-  list has runs, CFS-36). `map_full_size` does it on the host, and
+  that took 13 s of a debug boot, when a list's change cost as much as the
+  list has runs (CFS-36, which has gone since). `map_full_size` does it on the host, and
   `cosmofs-map-tree` in its first form (no seam, 4400 pages) passed in a
   debug boot on x86-64 under QEMU on 2026-12-23.
 - A truncate of a tree that fails part way is tested in two halves: the

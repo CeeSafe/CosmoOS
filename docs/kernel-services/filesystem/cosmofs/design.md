@@ -109,6 +109,31 @@ once the transaction is abandoned (`-EIO`): all three are write-backs
 that could only fail. Under `CONFIG_DEBUG` a write-back that fails
 `-EFBIG` or `-EROFS` anyway panics naming the inode and the page.
 
+**A write-back costs what it changes, not what the file has.** Until
+2026-12-23 each `set_extent` read the inode's whole map into memory,
+changed it and stored it again, and the checks before it walked the chain
+to count its runs, so every record of a long file paid for all the records
+before it (backlog CFS-36). Now the common case touches one place:
+
+- `placeOf` finds the run a block belongs to, and the chain block that
+  holds it, by walking block counts: each chain block's buffer remembers
+  how many valid runs it holds (`cfs_buf.runs`, counted and checked once
+  when the block is first used, dropped with the buffer).
+- `setExtentInBlock` makes the change (`changeRuns`, the same function the
+  whole map goes through) on that chain block's runs alone, when the block
+  and those before it are already this transaction's own copies, the range
+  ends before the next block's first run, and what comes out fits.
+- Lookups (`cfs_map`, `cfs_map_ext`) use the same walk.
+
+A map that became a tree ("Format version 16", below) has its own way, one
+leaf and the path to it. Anything else -- a block still to be copied for
+this transaction, a full one, a place before the chain -- takes the old
+way through the whole map,
+which stays the definition of the result: `test_cfsdata`'s "a long file"
+holds both to one model of the file. What remains proportional to the file
+is one step per 253 runs on the way to the place, and the copy of the chain
+that the first change in a transaction makes.
+
 One path is known to cost more than its charge. A page in a compressed
 record that leaves the record incompressible has the record dropped and
 written again as eight plain blocks (`record_write`'s plain fallback),
@@ -2711,14 +2736,13 @@ error after 400 of them (backlog CFS-41).
 Fewer and larger write-backs also make fewer runs: pages written back
 together are allocated together and their runs merge.
 
-A list of up to 4096 runs is still loaded and stored whole for each
-change. The conversion point is the old bound on purpose: a pool whose
-files stay within it is not raised and stays mountable by 1.1.3, and
-its files' write policy does not change. The cost that grows with a
-file's size on a list (CFS-36) is therefore bounded but not removed, and
-the check still calls a chain longer than the bound a cycle (CFS-38); a
-lower conversion point would remove the first at the price of raising
-pools sooner.
+A list of up to 4096 runs changes the one block of its chain that the
+change belongs in, where it can ("A write-back costs what it changes",
+above; CFS-36), and is loaded and stored whole otherwise. The conversion
+point is the old bound on purpose: a pool whose files stay within it is
+not raised and stays mountable by 1.1.3, and its files' write policy does
+not change. The check still calls a chain longer than the bound a cycle
+(CFS-38).
 
 ### The check, the scrub and the reachability walk
 
@@ -2748,8 +2772,8 @@ before the code. Three things were built differently:
   `indirect` names: no block is read to tell a list from a tree, so a
   list's reads and writes are exactly what they were.
 - **A list becomes a tree at the old bound**, not below it. The plan
-  closed CFS-36 and CFS-38 with the tree; they stay open, for the reason
-  under "What a change costs".
+  closed CFS-36 and CFS-38 with the tree; the first was closed apart from
+  it, and the second stays open ("What a change costs").
 
 ## Hard links (roadmap 1.2 A2)
 

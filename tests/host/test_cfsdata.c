@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* The values the CeeSafe port writes as its own constants. */
 _Static_assert(EIO == 5 && ENOMEM == 12 && EFBIG == 27 && ENOSPC == 28 && ENOKEY == 126 && KMEM_ZERO == 1 &&
@@ -47,8 +48,10 @@ _Static_assert(sizeof(struct cfs_extent) <= 2 * 8 && sizeof(struct cfs_csum_aead
                    sizeof(struct cfs_inode) <= 32 * 8,
                "cosmofs_data.cee's stack slots");
 
-/* The digest of the C (cosmofs_data.c, 2026-11-07), which the CeeSafe port gives. */
-#define DATA_DIGEST 0xd968a547580d35fdull
+/* Recorded 2026-12-23, when a change began to stay inside one block of the map (CFS-36): the blocks looked at and the
+ * allocations that fail are in it, so it is not the C's (0xd968a547580d35fd). That the maps and the freed blocks are
+ * what they were is `a long file`'s to show: the code before passes it too. */
+#define DATA_DIGEST 0x85282f5cc5a40b25ull
 #define ROUNDS 2500u
 #define SEED 0xDA7ADA7A2026DA7Aull
 
@@ -150,6 +153,7 @@ void kfree(void *p)
 struct mblock {
     uint64_t no;
     unsigned refs;
+    unsigned runs;      /* what the map code remembers of the block (struct cfs_buf's) */
     _Alignas(16) uint8_t data[CFS_BLOCK];
 };
 
@@ -174,6 +178,7 @@ static struct mblock *make(uint64_t no, uint64_t gen)
     struct mblock *m = &g_blk[g_nblk++];
     m->no = no;
     m->refs = 0;
+    m->runs = 0;
     memset(m->data, 0, CFS_BLOCK);
     struct cfs_mhdr *h = (struct cfs_mhdr *)m->data;
     h->kind = CFS_KIND_EXTENTS;
@@ -188,6 +193,7 @@ static struct cfs_buf *hold(struct mblock *m)
     b->blkno = m->no;
     b->data = m->data;
     b->refs = 1;
+    b->runs = m->runs;
     m->refs++;
     g_bufs++;
     return b;
@@ -216,8 +222,18 @@ void cfs_buf_put(struct cfs *fs, struct cfs_buf *b)
     struct mblock *m = find(b->blkno);
     EXPECT(m != NULL && m->refs > 0);
     m->refs--;
+    m->runs = b->runs;
     g_bufs--;
     free(b);
+}
+
+static unsigned long g_in_place;   /* blocks of the chain changed where they were */
+
+void cfs_buf_mark_dirty(struct cfs *fs, struct cfs_buf *b)
+{
+    EXPECT(fs == &g_fs && cfs_buf_hdr(b)->generation == fs->gen);
+    note(23, b->blkno);
+    g_in_place++;
 }
 
 int cfs_prep_meta(struct cfs *fs, struct cfs_prep *p, unsigned n)
@@ -272,6 +288,9 @@ void cfs_prep_release(struct cfs *fs, struct cfs_prep *p)
     note(17, p->n - p->used);
 }
 
+#define MODEL_DATA (1ull << 22)    /* where the long file's pool blocks begin, past any of its map's */
+static uint64_t g_freed_sum, g_freed_n;
+
 /* The digest is the list's, as the C wrote it: no pool here is at version 16, and every pool here keeps the bound as
  * a pool that cannot be raised does (test_no_tree, the seam: this test is built with the self-tests' seams for it), so
  * a map past the bound is refused as it was and no tree is made or met (tests/host/test_cfsmap.c has the trees). */
@@ -294,6 +313,10 @@ int cfs_buf_new(struct cfs *fs, uint32_t kind, struct cfs_buf **out)
 void cfs_free_block_deferred(struct cfs *fs, uint64_t blk)
 {
     EXPECT(fs == &g_fs);
+    if (blk >= MODEL_DATA) {   /* the long file's data, not a block of its map */
+        g_freed_sum += hash(blk);
+        g_freed_n++;
+    }
     note(18, blk);
 }
 
@@ -757,10 +780,206 @@ static void test_digest(void)
     EXPECT(g_digest == DATA_DIGEST);
 }
 
+/* ---- a long file against a model ----
+ *
+ * One file written for a long time, a commit every few dozen changes: records and runs added at its end, records, runs
+ * and single blocks written over, holes left and filled. The model is an array: for each logical block the pool block
+ * it is on, or the record it is part of. After each change every lookup asked must be the model's, the blocks freed
+ * must be the ones displaced, and the runs counted must be the runs there are; now and then the whole map is. */
+#define MODEL 60000u
+
+static uint64_t g_model[MODEL];    /* 0 a hole; a pool block; or, with REC, the record's start and size */
+#define REC (1ull << 63)
+
+static void model_check(uint32_t l)
+{
+    uint64_t pblk = 0;
+    int rc = cfs_map(&g_fs, &g_in, l, &pblk);
+    uint64_t want = g_model[l];
+    struct cfs_extent e;
+    int erc = cfs_map_ext(&g_fs, &g_in, l, &e);
+    if (want == 0) {
+        EXPECT(rc == 0 && erc == 0);
+    } else if (want & REC) {
+        /* cfs_map calls a record in the inode's own runs a hole while there is no chain: no block of one is a place. */
+        EXPECT((rc == -1 || (rc == 0 && g_in.indirect == 0)) && erc == 1 && (e.count & CFS_EXT_COMPRESSED) != 0);
+        EXPECT(e.lblk == l / 8 * 8);
+        EXPECT(e.start == (want & 0xFFFFFFFFFFull) && cfs_ext_psize(&e) == ((want >> 40) & 0xFF));
+    } else {
+        EXPECT(rc == 1 && pblk == want && erc == 1 && (e.count & CFS_EXT_COMPRESSED) == 0);
+        EXPECT(l >= e.lblk && l < e.lblk + e.count && e.start + (l - e.lblk) == want);
+    }
+}
+
+/* The blocks of [at, at + n) that a change displaces, as cfs_free_block_deferred adds them up. */
+static void model_displace(uint32_t at, uint32_t n, uint64_t *sum, uint64_t *count)
+{
+    for (uint32_t l = at; l < at + n; l++) {
+        uint64_t w = g_model[l];
+        if (w & REC) {
+            if (l % 8 == 0)
+                for (unsigned k = 0; k < ((w >> 40) & 0xFF); k++, ++*count)
+                    *sum += hash((w & 0xFFFFFFFFFFull) + k);
+        } else if (w != 0) {
+            *sum += hash(w);
+            ++*count;
+        }
+    }
+}
+
+/* What a commit leaves: the chain's blocks alone, and a new generation. */
+static void model_commit(void)
+{
+    uint64_t chain[CFS_PREP_MAX + 1], next = g_in.indirect;
+    unsigned n = 0;
+    while (next != 0) {
+        EXPECT(n < CFS_PREP_MAX);
+        chain[n++] = next;
+        next = ((struct cfs_extent_block *)(find(next)->data + CFS_MHDR_SIZE))->next;
+    }
+    unsigned w = 0;
+    for (unsigned i = 0; i < g_nblk; i++)
+        for (unsigned k = 0; k < n; k++)
+            if (g_blk[i].no == chain[k]) {
+                EXPECT(g_blk[i].refs == 0);
+                if (w != i)
+                    g_blk[w] = g_blk[i];
+                w++;
+                break;
+            }
+    EXPECT(w == n);
+    g_nblk = w;
+    g_fs.gen++;
+}
+
+static void test_long_file(void)
+{
+    g_rng = SEED;
+    g_faults = false;
+    memset(&g_fs, 0, sizeof(g_fs));
+    memset(g_mem, 0, sizeof(g_mem));
+    memset(&g_in, 0, sizeof(g_in));
+    memset(g_model, 0, sizeof(g_model));
+    g_nblk = 0;
+    g_next_meta = 500;
+    g_mem[0].nblocks = 1u << 24;
+    g_mem[0].first_usable = 2;
+    g_fs.mem = g_mem;
+    g_fs.nmembers = 1;
+    g_fs.gen = 5;
+    g_fs.sb.version = 12;
+    g_fs.test_no_tree = true;      /* the list, up to its bound */
+    g_in.ino = 9;
+    g_in_place = 0;
+    long live = g_live;
+    uint32_t end = 0;
+    uint64_t data = MODEL_DATA;   /* the next pool block never used */
+    unsigned refused = 0, changes = 0;
+    for (; changes < 14000 && end < MODEL - 64; changes++) {
+        struct cfs_extent ne = { 0 };
+        unsigned k = pick(16);
+        uint32_t n = 8, psize = 0;
+        uint32_t at = end;
+        if (k < 9) {                       /* the next record, on a run of its own or beside the last one */
+            psize = pick(4) == 0 ? 0 : 1 + pick(7);
+        } else if (k < 10) {               /* a hole, then a record */
+            at = end + 8 * (1 + pick(3));
+        } else if (k < 12 && end > 0) {    /* a record written over */
+            at = pick(end) / 8 * 8;
+            psize = pick(2) ? 1 + pick(7) : 0;
+        } else if (k < 14 && end > 64) {   /* a longer run over what is there, whole records */
+            n = 8 * (1 + pick(6));
+            at = pick(end - n) / 8 * 8;
+        } else if (end > 0) {              /* one block, where no record is */
+            at = pick(end);
+            n = 1;
+            if (g_model[at] & REC)
+                continue;
+        }
+        bool beside = psize == 0 && at > 0 && pick(3) && g_model[at - 1] != 0 && !(g_model[at - 1] & REC);
+        ne.start = beside ? g_model[at - 1] + 1 : data;
+        if (beside && ne.start + n > data)
+            data = ne.start + n;
+        if (!beside)
+            data += (psize != 0 ? psize : n) + pick(2);
+        ne.lblk = at;
+        ne.count = psize != 0 ? cfs_ext_pack(CFS_COMPRESS_LZ4, psize, 8) : n;
+        uint64_t sum = 0, count = 0, old = 77;
+        bool ask = n == 1 && pick(2);
+        model_displace(at, n, &sum, &count);
+        g_freed_sum = g_freed_n = 0;
+        int rc = cfs_set_extent(&g_fs, &g_in, &ne, n == 1 && ask ? &old : NULL);
+        if (rc == -EFBIG) {
+            EXPECT(g_freed_n == 0);
+            refused++;
+            break;
+        }
+        EXPECT(rc == 0);
+        if (ask) {
+            EXPECT(old == g_model[at] && g_freed_n == 0);
+        } else {
+            EXPECT(g_freed_sum == sum && g_freed_n == count);
+        }
+        for (uint32_t l = 0; l < n; l++)
+            g_model[at + l] = psize != 0 ? REC | (uint64_t)psize << 40 | ne.start : ne.start + l;
+        if (at + n > end)
+            end = at + n;
+        unsigned runs = 0;
+        EXPECT(cfs_extents_count(&g_fs, &g_in, &runs) == 0 && runs == g_fs.last_store_n && g_fs.last_store_in == &g_in);
+        for (unsigned i = 0; i < 4; i++)
+            model_check(i == 0 ? at : i == 1 ? at + n : pick(end + 8));
+        if (pick(100) == 0 || g_nblk > NBLK - 3 * CFS_PREP_MAX)
+            model_commit();
+        if (changes % 2000 == 1999)
+            for (uint32_t l = pick(8); l < end + 8; l += 1 + pick(8))
+                model_check(l);
+        EXPECT(g_bufs == 0 && g_live == live);
+    }
+    /* Past the bound a change is refused, and what was there stands. */
+    EXPECT(refused == 1);
+    for (uint32_t l = 0; l < end + 8; l++)
+        model_check(l);
+    printf("  %u changes, %u blocks long, %lu of them inside one block of the map\n", changes, end, g_in_place);
+}
+
+/* DATA_BENCH=1: records appended to a file, and what each costs as it grows (CFS-36). */
+static void bench(void)
+{
+    g_faults = false;
+    memset(&g_fs, 0, sizeof(g_fs));
+    memset(&g_in, 0, sizeof(g_in));
+    g_nblk = 0;
+    g_fs.mem = g_mem;
+    g_fs.nmembers = 1;
+    g_fs.gen = 5;
+    g_fs.sb.version = 12;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (unsigned r = 0; r < 3800; r++) {
+        struct cfs_extent ne = { .start = 5000 + 9ull * r, .lblk = 8 * r, .count = 8 };
+        uint64_t p;
+        if (r != 0)
+            (void)cfs_map(&g_fs, &g_in, 8 * r - 1, &p);
+        EXPECT(cfs_set_extent(&g_fs, &g_in, &ne, NULL) == 0);
+        if (r % 128 == 127)
+            model_commit();
+        if (r % 760 == 759) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            printf("  bench a record appended, %u runs: %.2f us\n", r + 1,
+                   ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3) / 760);
+            t0 = t1;
+        }
+    }
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "data_digest", test_digest },
+        { "a long file", test_long_file },
     };
-    return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
+    int rc = harness_run(tests, sizeof(tests) / sizeof(tests[0]));
+    if (getenv("DATA_BENCH") != NULL)
+        bench();
+    return rc;
 }
