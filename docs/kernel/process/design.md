@@ -211,9 +211,10 @@ interrupts; it calls `arch_user_enter(entry, sp)` which never returns.
 kill delivery point): set state EXITING and exit status under
 `process.lock`, then `thread_exit()` on the calling thread. `thread_put`
 of the last thread of a process (reaper context) calls
-`process_last_thread_gone()` → reparent the children, state EXITED,
-close the handle table and drop the working directory (so pipes deliver
-EOF now, not at reaping), `complete(&exited)`, log `process N ('name')
+`process_last_thread_gone()` → drop the address space, close the handle
+table and drop the working directory (so pipes deliver
+EOF now, not at reaping), reparent the children, state EXITED,
+`complete(&exited)`, log `process N ('name')
 exited with status S`; then either keep the table's reference as a
 zombie for the parent's `wait` or, with no parent, `kobject_put`. The
 process type's release destroys the address space (`vm_space_destroy`:
@@ -484,16 +485,17 @@ current process: only system calls reach it.
 
 ### exit, zombies, wait, reparenting
 
-`process_last_thread_gone` (reaper context) now does, under the table
-lock: set EXITED; detach every child under `p->lock`, then for each
+`process_last_thread_gone` (reaper context) puts the address space (P34),
+closes the handle table and drops `cwd` (P40: a pipe whose writer exited
+delivers EOF before the parent waits, and whoever has learnt of the exit
+finds the locks and ports free; the zombie keeps only identity and
+status). Then, under the table lock: set EXITED; detach every child under `p->lock`, then for each
 child alone under its own lock hand it to init (`process_set_init`'s
 process, if RUNNING and not the exiting process; `parent_pid` becomes
 init's pid) or make it kernel-owned (`parent = NULL`, and an exited
 unreaped child is dropped at once); push the children onto init's list
-under init's lock and wake init's `child_wq`. Then, outside the table
-lock, close the handle table and drop `cwd` (handles close at exit, so
-a pipe whose writer exited delivers EOF before the parent waits; the
-zombie keeps only identity and status). Finally `complete(&p->exited)`
+under init's lock and wake init's `child_wq`. Finally, outside the table
+lock, `complete(&p->exited)`
 (for `process_wait_exit`, kernel callers), and either wake
 `parent->child_wq` (zombie: the table reference stays until `wait`) or,
 with no parent, drop the table reference (`reaped = true`).
