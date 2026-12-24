@@ -6414,6 +6414,36 @@ average was 7 when the boot began and 50 when it ended (other work). The
 next boot of the same build, begun at a load of 6, passed (`ok`, 1752 ms).
 The branch changes no network code. The same time, 379 ms, as on 2026-12-07.
 
+## Ticks lost under Hyper-V on a busy host, 2026-12-24
+
+CeeVM's deploy rehearsal (a debug kernel under Hyper-V on the test PC, 2
+processors, 4 GiB, COM1 read from its named pipe by a PowerShell process)
+logged, in the hour in which a 2 GiB file is copied and a guest boots:
+
+```
+[ WARN] timer: cpu 0: no tick for 2774 ms; interrupts came back at pc 0xffffffff8014ea30 (last tick interrupted pc 0xffffffff8014ea30, thread 'reaper')
+[ WARN] sched: sleep of 500 ms took 4680 ms: 'blk-timeout' armed on cpu 0, woke on cpu 1 (t->cpu 1)
+```
+
+222 `no tick` lines of 1 to 5 s in one run (`cosmofs-free-runs` at
+`9406e57d`), 2 in the next (main `9f219724`), none in one the night before.
+**Attributed to the host, by a paired run:** that branch's head and main
+`df25f89f` at the same time in two VMs with the same settings, the PC at a
+mean of 80% of its 12 processors under other work, gave 77 and 89 `no tick`
+lines, 75 and 90 slow sleeps, 50 and 85 `sched: stall`. Both runs passed.
+
+Which path loses the ticks was read and not measured. `console_write_log`
+(`kernel/core/console.c`) holds the console lock with interrupts off while
+the sinks write a line, and the serial sink's `serial_putc`
+(`kernel/arch/x86_64/serial.c`) waits for the transmitter with no limit; a
+host that reads the pipe late keeps it waiting. In the first run 205 of the
+222 were on the threads that log a line a second (`reaper`, `busybox`,
+`syslogd`), and 190 came back at `arch_irq_restore_hw`, where the lock is let
+go. What would show it: the time each hold of the console lock takes, kept
+as a maximum beside `console_test_hold_max`'s bytes. Such a line in a
+Hyper-V log from a busy PC is not evidence against the change under test:
+run the base beside it.
+
 ## `sched-fair`: nice 19 ran 0 ms in 800, AArch64, 2026-12-24
 
 One sighting, on the Mac, AArch64 debug, `QEMU_SMP=1`, the same branch and
