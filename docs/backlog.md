@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 7 | 0 | 12 | 8 | 27 |
+| Linux personality | 6 | 0 | 12 | 8 | 26 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 3 | 7 | 7 | 20 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **23** | **46** | **109** | **221** |
+| **all** | **42** | **23** | **46** | **109** | **220** |
 
 ## Block devices
 
@@ -86,6 +86,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-12** usability, M. A copy installed with `cosmo-install --free` on a disk whose other ESP holds the firmware's default loader (Windows') starts only when the firmware is told to: nothing writes a UEFI boot entry (`Boot####`, `BootOrder`). The owner's plan (2026-12-20): the loader, in boot services, registers an installed copy it finds.~~ Done 2026-12-20: the loader registers each CosmoOS copy on a fixed disk (docs/audit/2026-12-20-boot-entry-report.md).
 - ~~**BOOT-13** correctness, S. The loader puts any CosmoOS disk it newly meets first in `BootOrder`, ahead of the one it was started from (BOOT-12's entry), so the boot after a mirror's other disk came back starts from that disk, whose ESP may lag (`test-mirror`'s `esp` stage, main red since #607).~~ Fixed 2026-12-23: another copy's new entry goes right behind the running copy's (docs/audit/2026-12-23-main-checks-report.md).
 - ~~**BOOT-16** correctness, S. About one x86-64 boot in thousands stops in the firmware's random number call, `paging: root at` its last line (thirteen since 2026-10-20).~~ Found and fixed 2026-12-24 by the `firmware-rng` unit: edk2's virtio-rng driver waits for ever when a timer of its network code asks it too; `tools/firmware-rng-probe.py` ([report](audit/2026-12-24-firmware-rng-report.md)).
+- ~~**BOOT-17** correctness, S. In rare x86-64 boots nothing the loader says reaches the serial console (two since 2026-11-19).~~ Found and fixed 2026-12-24: a timer of the firmware's took the byte the loader tests the port with ([report](audit/2026-12-24-loader-serial-report.md)).
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
 
 ## Build and tooling
@@ -217,7 +218,7 @@ Open lines (struck lines are not counted):
 - **LX-23** nice-to-have, M. glibc's dynamic linker untried; no vDSO (`AT_SYSINFO_EHDR`).
 
 - **LX-24** correctness, S. BusyBox `yes` with a 53-byte line, piped to `head -c N | md5sum`, never exits once `head` has its N bytes: `md5sum` prints, `head` exits, and `yes` runs on (state R, its stdout the pipe's write end) until killed, so the shell waits for ever. `yes abc` exits at once with `Broken pipe` at every size tried (1000 B to 200 MiB); the 53-byte line hangs at 10 MB and 200 MiB, every time. Seen on v1.0.14-rc1 and on v1.0.13 (Parallels, aarch64, 2026-10-26), so not v1.0.14's. `pipe_ring_write` returns `-EPIPE` once the readers are gone and no write raises SIGPIPE here; what `yes` gets back instead is not yet known.
-- **LX-25** correctness, S. A process-directed signal whose default is to terminate kills a process whose live threads all block it, when a thread that has exited is still on `p->threads` (it leaves the list when the reaper frees it, after its joiner has been woken): `route_locked`'s loop in `kernel/process/signal.c` reads the dead thread's mask. lxtest died of signal 12 in `fork_tests` (block 12, `kill(pid, 12)`) after joining `t_flag_waiter` (flakes.md, 2026-11-14). Skip a thread that has left (`nr_live`'s accounting) in `route_locked`'s loop.
+- ~~**LX-25** correctness, S. A process-directed signal whose default is to terminate kills a process whose live threads all block it, when a thread that has exited is still on `p->threads` (it leaves the list when the reaper frees it, after its joiner has been woken): `route_locked`'s loop in `kernel/process/signal.c` reads the dead thread's mask. lxtest died of signal 12 in `fork_tests` (block 12, `kill(pid, 12)`) after joining `t_flag_waiter` (flakes.md, 2026-11-14).~~ Fixed 2026-12-24 by the `dead-threads` unit: a leaving thread blocks every signal from the moment it is counted out ([report](audit/2026-12-24-dead-threads-report.md)).
 - **LX-26** usability, S. `sendfile` is `-ENOSYS` (`lx_unknown`): BusyBox `cat` calls it and still copies (by read and write) (a debug kernel's log, `make test-ports`, roadmap 1.3 R3, 2026-11-19: `cat 40` on x86-64, `cat 71` on AArch64).
 - **LX-27** usability, S. `execveat` is `-ENOSYS` (`lx_unknown`): a process named dropbear makes it during an ssh session, and the session works (the same runs: `dropbear 322` on x86-64, `dropbear 281` on AArch64); which call in dropbear or musl, and what it does on the refusal, is not yet known.
 - ~~**LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.~~ Done 2026-12-23: inotify is there (LX-37; docs/audit/2026-12-23-linux-events-report.md); git's daemon is not built with it yet.

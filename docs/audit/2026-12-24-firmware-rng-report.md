@@ -36,4 +36,8 @@ The firmware can still do this to itself, in its own code before the loader; tha
 
 ## Validation
 
-@@VALIDATION@@
+- `tools/firmware-rng-probe.py` on both architectures: with `--old` the loader stops in
+  the firmware within its first calls; with the change it has its 2,000 answers, while
+  the timer gets its own.
+- `make test` with 4 CPUs, the whole boot: PASS on x86-64 (195.0 s) and ARM64 (228.6 s).
+- Not run: Windows' and Parallels' firmware, whose drivers for a generator are others.

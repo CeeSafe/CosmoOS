@@ -5611,10 +5611,20 @@ verified-boot key. Nothing between them: no `cosmoboot-uefi v1`, no
 reached the serial port. The job's six other ESP boots (`esp-install`
 to `esp-absent`) each have the loader's lines. The previous run's same
 job, on `c954c788` (the same code; only the report differs), passed.
-Nothing the PR changes runs before the kernel. Not attributed. What to
-look at next: whether the loader's console output goes through the
-firmware's `ConOut` alone, and what decides whether that includes the
-serial terminal on a boot from a just-rewritten ESP.
+Nothing the PR changes runs before the kernel.
+
+**Second sighting and cause, 2026-12-24:** CI run 51519943632 (PR #642),
+`build, boot, analyze (x86_64, boots)`, `test-guard`: `missing marker
+/^cosmoboot-uefi v\d+/` and seven more, the same gap, in a boot that
+passed all else. The gap also holds the lines after the firmware is let
+go, which the loader writes to COM1 itself, so it was not the firmware's
+`ConOut`: the loader had found no port. It tests one by putting it in
+loopback, writing a byte and reading it back, and the firmware reads the
+port for typing from a timer. One that ran between the two took the byte.
+The port then counted as absent, and stayed in loopback, which swallowed
+the firmware's own output too. The timers are held off for the test since
+`loader-serial`; `tools/loader-serial-probe.py --old` shows it in seconds
+([report](../audit/2026-12-24-loader-serial-report.md)).
 
 ## `test-be`'s `be-space` boot on an encrypted root out of time, 2026-10-24
 
@@ -6277,6 +6287,11 @@ was the creator's before the block, does not, and the process is killed with 128
 by then is timing: the first sighting in the entropy jobs of the last ten CI runs (the others' boots passed; a
 passing boot keeps no serial log, so an earlier death that still passed cannot be ruled out, but this one fails the
 boot). The wake fix under test changes no part of that path.
+
+**Fixed 2026-12-24** (`dead-threads`). Second sighting, the same day, in a local four-CPU x86-64 debug boot of
+`domain-signals`: the same two lines, status 140 after 82,012 system calls, `SHTEST: FAIL 1`. `process.c`'s
+`leaving_locked` now has a leaving thread block every signal. `tools/dead-threads-probe.py` makes the reaper wait
+20 ms, and lxtest then dies this way every time without the change ([report](../audit/2026-12-24-dead-threads-report.md)).
 
 
 ## `process-user` over its bound in a four-CPU AArch64 boot under another project's tests, 2026-11-18

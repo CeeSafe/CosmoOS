@@ -280,6 +280,19 @@ static void drop_pending_locked(struct process *p, uint64_t mask)
         o->sig_pending &= ~mask;
 }
 
+/* p->lock held. Whether `sig` is blocked by `t`, or by every thread of `p` when it is for the process. A thread that
+ * has left blocks all of them (leaving_locked), so that only a live one counts. */
+static bool all_block_locked(struct process *p, struct thread *t, int sig)
+{
+    if (t)
+        return (t->sig_blocked & SIGMASK(sig)) != 0;
+    struct thread *o;
+    list_for_each_entry(o, &p->threads, proc_link)
+        if (!(o->sig_blocked & SIGMASK(sig)))
+            return false;
+    return true;
+}
+
 #define STOP_SIGNALS (SIGMASK(SIGSTOP) | SIGMASK(SIGTSTP) | SIGMASK(SIGTTIN) | SIGMASK(SIGTTOU))
 
 bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped)
@@ -332,16 +345,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
          * default action is ignore, depends on this. See
          * docs/audit/next-subsystem-signalfd.md.
          */
-        bool blocked_everywhere = true;
-        if (t) {
-            blocked_everywhere = (t->sig_blocked & SIGMASK(sig)) != 0;
-        } else {
-            struct thread *o;
-            list_for_each_entry(o, &p->threads, proc_link)
-                if (!(o->sig_blocked & SIGMASK(sig)))
-                    blocked_everywhere = false;
-        }
-        if (!blocked_everywhere)
+        if (!all_block_locked(p, t, sig))
             return true;   /* discarded */
         goto queue;        /* blocked: keep it pending */
     }
@@ -357,16 +361,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
          * terminal pair can: a process that blocks one has said it does
          * not want to be stopped by it, and the signal waits until it
          * unblocks rather than stopping it now. */
-        bool blocked_everywhere = true;
-        if (t) {
-            blocked_everywhere = (t->sig_blocked & SIGMASK(sig)) != 0;
-        } else {
-            struct thread *o;
-            list_for_each_entry(o, &p->threads, proc_link)
-                if (!(o->sig_blocked & SIGMASK(sig)))
-                    blocked_everywhere = false;
-        }
-        if (blocked_everywhere)
+        if (all_block_locked(p, t, sig))
             goto queue;   /* stays pending until one of them unblocks */
         drop_pending_locked(p, SIGMASK(SIGCONT));
         if (!p->stopped && p->kill_sig == 0) {
@@ -391,16 +386,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
     }
     if (a->handler == SIG_DFL) {
         /* Default: terminate, as soon as some thread would take it. */
-        bool blocked_everywhere = true;
-        if (t) {
-            blocked_everywhere = (t->sig_blocked & SIGMASK(sig)) != 0;
-        } else {
-            struct thread *o;
-            list_for_each_entry(o, &p->threads, proc_link)
-                if (!(o->sig_blocked & SIGMASK(sig)))
-                    blocked_everywhere = false;
-        }
-        if (!blocked_everywhere) {
+        if (!all_block_locked(p, t, sig)) {
             if (p->kill_sig == 0) {
                 p->kill_sig = sig;
                 p->exit_status = 128 + sig;
