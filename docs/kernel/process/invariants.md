@@ -291,10 +291,11 @@ it through the VFS, and copies every argument before touching it.**
 `process_spawn` checks `COSMO_DT_REG` and `mode & 0111` (`-EACCES`),
 bounds the image at 16 MiB (`-ENOEXEC`), reads it into a kernel-arena
 buffer and runs the Phase 4 validator on that copy; `sys_spawn` copies
-the request, path, argv, envp (`COSMO_ARG_MAX`, `COSMO_ARG_ENTRIES`,
+the request (each byte once), path, argv, envp (`COSMO_ARG_MAX`, `COSMO_ARG_ENTRIES`,
 `-E2BIG`) and the handle map into kernel memory first. Check: `init
 --selftest` (`/etc/rc` and `/bin` are `-EACCES`, a missing file
-`-ENOENT`, an empty `argv` `-EINVAL`); `process-reject`. Gap: no test
+`-ENOENT`, an empty `argv` `-EINVAL`); `process-reject`;
+`test_spawn_request` (a request that changes after each read of it). Gap: no test
 exceeds `COSMO_ARG_MAX`.
 
 ## Milestone 10: threads, signals, the return paths

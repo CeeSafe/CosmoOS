@@ -4542,3 +4542,8 @@ See the [history index](README.md).
   - `lxdev` (rc.linux), which passes on Linux too.
   - Backlog USR-7 closed; LX-38 opened.
   - Report: `docs/audit/2026-12-23-linux-devices-report.md`.
+- **A spawn request is read once** (2026-12-24, `spawn-once`):
+  - `SYS_spawn` copies the fields its flags ask for after the first ones, and not those again.
+  - `test_spawn_request`; `tools/spawn-request-probe.py`.
+  - Backlog SEC-14 closed.
+  - Report: `docs/audit/2026-12-24-spawn-once-report.md`.
