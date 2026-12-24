@@ -3,8 +3,9 @@
 ## Purpose
 
 Read the static ACPI tables the firmware leaves in memory so the kernel
-can enumerate CPUs and interrupt controllers. Nothing more: no AML
-interpreter, no power management, no device tree of ACPI objects.
+can enumerate CPUs and interrupt controllers, and turn an x86-64 machine
+off (`acpi_sleep.cee`). Nothing more: no AML interpreter, no other power
+management, no device tree of ACPI objects.
 
 ## Position
 

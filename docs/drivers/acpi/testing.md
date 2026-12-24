@@ -45,6 +45,21 @@ Marker: `SELFTEST: acpi` (name padded to 16 columns) `... ok (N ms)`.
   a second boot with `QEMU_MSI=gicv2m` exercises the MSI frame entry
   under a GICv3 when the host's QEMU supports it.
 
+- **`make test-platforms`** on x86-64: `acpi-exit` and `acpi-poweroff`
+  boot q35 without QEMU's `isa-debug-exit` device, end the boot with
+  `exit` and with BusyBox's `poweroff`, and require QEMU to exit by
+  itself, with status 0, after `shutdown: power off through ACPI S5
+  (port 0x0604, type 0)`.
+
+## Host test of soft off
+
+`tests/host/test_acpi.c`, "acpi soft off": `\_S5` as QEMU and PC firmware
+write it, in every constant form, and the forms that must be refused (a
+method, elements that are names, a package longer than its table); each cut
+at every length; 200,000 rounds of random bytes after the name; the FADT's
+old and extended addresses, a hardware-reduced machine and a register in
+memory. Every table is a heap block of exactly its length, under ASan.
+
 ## Running
 
 ```sh

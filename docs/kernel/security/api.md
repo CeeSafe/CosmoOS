@@ -94,15 +94,22 @@ Credentials and the privilege predicate live in `kernel/cred.h`
 (`docs/kernel/process/api.md`); permission checks in
 `vfs_permission` (`docs/kernel-services/vfs/api.md`). Milestone 6 adds:
 
-### `struct rlimits { uint64_t v[COSMO_RLIMIT_COUNT]; }` (`kernel/rlimit.h`)
+### `struct rlimits { uint64_t v[COSMO_RLIMIT_COUNT]; uint64_t nofile_max; }` (`kernel/rlimit.h`)
 One value per `COSMO_RLIMIT_AS`, `MEM`, `NOFILE`, `NPROC`, `VMEM`;
-`COSMO_RLIM_INFINITY` disables one. `rlimits_default` is what a
-kernel-created process (init) starts with: 2 GiB, 128 MiB, 64, 128,
-64 MiB.
+`COSMO_RLIM_INFINITY` disables one. `nofile_max` is how far the process may
+raise its own `NOFILE`. `rlimits_initial(out)` is what a kernel-created
+process (init) starts with (design.md §2's table). `rlimits_apply(space,
+rlim)` and `rlimits_apply_files(table, rlim)` hand the limits to the
+structures that enforce them.
+
+### `uint64_t process_nofile_max(void)`, `int process_set_nofile(uint64_t limit, uint64_t most)`
+The open files' two values, for the Linux personality's soft and hard
+limit. `-EINVAL` for a limit above its maximum; `-EPERM` for a maximum above
+`HANDLE_TABLE_MAX`, or above the old one without privilege.
 
 ### `int process_getrlimit(unsigned resource, uint64_t *value)`, `int process_setrlimit(unsigned resource, uint64_t value)`
 The calling process's limits. `-EINVAL` for an unknown resource or a
-`NOFILE` value above `HANDLE_TABLE_MAX` (1024, also the default); `-EPERM` for raising without
+`NOFILE` value above `HANDLE_TABLE_MAX` (65,536); `-EPERM` for raising without
 privilege. Setting `AS`/`MEM` calls `vm_space_set_limits`, `NOFILE`
 writes `handles.limit`; `NPROC` and `VMEM` are read at spawn and at
 `vm_create`.

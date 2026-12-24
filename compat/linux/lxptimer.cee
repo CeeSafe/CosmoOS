@@ -1,0 +1,272 @@
+// lxptimer.cee - The Linux personality's timer_create, timer_settime, timer_gettime, timer_getoverrun and timer_delete,
+// and the CPU-time clocks named by a process's or a thread's id (docs/compat/linux/design.md, "POSIX timers";
+// kernel/process/ptimer.cee keeps the timers).
+
+@header(
+    "kernel/errno.h", "kernel/process.h", "kernel/ptimer_types.h", "kernel/signal.h", "kernel/syscall.h", "kernel/timer.h",
+    "kernel/thread.h", "kernel/uaccess.h", "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct process {
+        pid: u32;
+    }
+    struct thread {
+        user_tid: u32;
+    }
+    struct ptimer_kind;
+    @cvalue("sizeof(struct ptimer_kind) == 32 && offsetof(struct ptimer_kind, realtime) == 26")
+    const KIND_LAYOUT: bool = true;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
+    fn process_current() -> *mut process;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn thread_current() -> *mut thread;
+    fn process_find_thread(p: *mut process, userTid: u32) -> *mut thread;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn clock_realtime_ns() -> u64;
+    fn ptimers_create(p: *mut process, kind: *ptimer_kind) -> i32;
+    fn ptimers_set(
+        p: *mut process, id: u32, arm: bool, relative: bool, at: u64, interval: u64, left: *mut u64, oldInterval: *mut u64,
+    ) -> i32;
+    fn ptimers_get(p: *mut process, id: u32, left: *mut u64, interval: *mut u64) -> i32;
+    fn ptimers_overrun(p: *mut process, id: u32) -> i32;
+    fn ptimers_delete(p: *mut process, id: u32) -> i32;
+    fn ptimers_is_realtime(p: *mut process, id: u32) -> i32;
+    fn ptimers_cpu_time(p: *mut process, tid: u32) -> u64;
+}
+
+/// A struct ptimer_kind, which only its own file can make as a value (kernel/process/ptimer.cee).
+struct Kind {
+    value: u64;
+    clock: u32;
+    cpuTid: u32;
+    tid: u32;
+    sig: i32;
+    quiet: bool;
+    valueIsId: bool;
+    realtime: bool;
+}
+
+const REALTIME: u32 = 0;
+const MONOTONIC: u32 = 1;
+const PROCESS_CPUTIME: u32 = 2;
+const THREAD_CPUTIME: u32 = 3;
+const BOOTTIME: u32 = 7;
+const TAI: u32 = 11;
+
+const SIGEV_NONE: u32 = 1;
+const SIGEV_THREAD: u32 = 2; // a C library's own business: the kernel sends the signal
+const SIGEV_THREAD_ID: u32 = 4;
+const SIGALRM: i32 = 14;
+const SIG_MOST: i32 = 64;
+const TIMER_ABSTIME: u32 = 1;
+const SECOND: u64 = 1000000000;
+/// "Never": a time past it is as good as this one, and adds without wrapping.
+const FAR: u64 = 1 << 62;
+
+/// Safety: `a` is the dispatcher's.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// Safety: as arg.
+unsafe fn arg32(a: *mut syscall_args, i: usize) -> u32 => truncate<u32>(arg(a, i));
+
+/// A CPU-time clock named by an id: `(~pid) << 3`, the low bits 2 for run time, and 4 more for a thread's.
+struct CpuClock {
+    known: bool;
+    thread: bool;
+    id: u32; // 0 for the caller
+}
+
+fn cpuClock(clk: u32) -> CpuClock {
+    if (clk == PROCESS_CPUTIME || clk == THREAD_CPUTIME) {
+        return CpuClock { known: true, thread: clk == THREAD_CPUTIME, id: 0 };
+    }
+    let named = clk >> 31 != 0 && (clk & 3) == 2;
+    return CpuClock { known: named, thread: (clk & 4) != 0, id: ~clk >> 3 };
+}
+
+/// `int lx_cpu_clock_time(uint32_t clk, uint64_t *ns)`: what a CPU-time clock reads, -EINVAL for one of no such process
+/// or thread. A thread's clock is its own process's to read, as Linux's is.
+/// Safety: in a process's thread; `ns` is writable.
+@export("lx_cpu_clock_time")
+unsafe fn cpuClockTime(clk: u32, ns: *mut u64) -> i32 {
+    let c = cpuClock(clk);
+    let cur = process_current();
+    if (!c.known) {
+        return -EINVAL;
+    }
+    if (c.thread) {
+        let tid = if (c.id == 0) Ptr.toBorrow(thread_current() as *thread).user_tid else c.id;
+        if (process_find_thread(cur, tid).isNull()) {
+            return -EINVAL;
+        }
+        ns.write(ptimers_cpu_time(cur, tid));
+        return 0;
+    }
+    if (c.id == 0 || c.id == Ptr.toBorrow(cur as *process).pid) {
+        ns.write(ptimers_cpu_time(cur, 0));
+        return 0;
+    }
+    let p = process_lookup(c.id);
+    if (p.isNull()) {
+        return -EINVAL;
+    }
+    ns.write(ptimers_cpu_time(p, 0));
+    process_put(p);
+    return 0;
+}
+
+/// Which timer clock id `clk` makes, into `k`: 0, or the errno. The coarse and raw clocks make none, as Linux's; nor do
+/// the alarm clocks, without a device to wake the machine.
+/// Safety: in a process's thread.
+unsafe fn clockOf(clk: u32, k: borrow mut Kind) -> i32 {
+    let cur = process_current();
+    let c = cpuClock(clk);
+    if (c.known) {
+        k.clock = 1;
+        if (c.thread) {
+            k.cpuTid = if (c.id == 0) Ptr.toBorrow(thread_current() as *thread).user_tid else c.id;
+            return if (process_find_thread(cur, k.cpuTid).isNull()) -EINVAL else 0;
+        }
+        return if (c.id == 0 || c.id == Ptr.toBorrow(cur as *process).pid) 0 else -EINVAL;
+    }
+    if (clk == REALTIME || clk == TAI) {
+        k.realtime = true;
+        return 0;
+    }
+    if (clk == MONOTONIC || clk == BOOTTIME) {
+        return 0;
+    }
+    return if (clk < TAI) -EOPNOTSUPP else -EINVAL;
+}
+
+/// timer_create(clock, sigevent, id): without a sigevent the signal is SIGALRM and carries the id.
+/// Safety: the dispatcher's.
+@export("lx_timer_create")
+unsafe fn create(a: *mut syscall_args) -> i64 {
+    var k = Kind {
+        value: 0, clock: 0, cpuTid: 0, tid: 0, sig: SIGALRM, quiet: false, valueIsId: true, realtime: false,
+    };
+    let cur = process_current();
+    if (arg(a, 1) != 0) {
+        var ev = [0u32; 6]; // the head of a struct sigevent: value, signal, notify, thread id
+        if (copy_from_user(borrow mut ev as *mut [u32; 6] as *mut void, arg(a, 1), 24) != 0) {
+            return -EFAULT as i64;
+        }
+        let notify = ev[3];
+        k.value = (ev[0] as u64) | (ev[1] as u64) << 32;
+        k.valueIsId = false;
+        k.sig = truncate<i32>(ev[2]);
+        k.quiet = notify == SIGEV_NONE;
+        if (notify > SIGEV_THREAD && notify != SIGEV_THREAD_ID) {
+            return -EINVAL as i64;
+        }
+        if (!k.quiet && (k.sig < 1 || k.sig > SIG_MOST)) {
+            return -EINVAL as i64;
+        }
+        if (notify == SIGEV_THREAD_ID) {
+            k.tid = ev[4];
+            if (k.tid == 0 || process_find_thread(cur, k.tid).isNull()) {
+                return -EINVAL as i64;
+            }
+        }
+    }
+    let rc = clockOf(arg32(a, 0), mut k);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let id = ptimers_create(cur, borrow k as *Kind as *ptimer_kind);
+    if (id < 0) {
+        return id as i64;
+    }
+    if (copy_to_user(arg(a, 2), borrow id as *i32 as *void, 4) != 0) {
+        let _ = ptimers_delete(cur, truncate<u32>(id));
+        return -EFAULT as i64;
+    }
+    return 0;
+}
+
+/// A struct timespec's words as nanoseconds, FAR at most; `bad` for no time.
+struct Time {
+    ns: u64;
+    bad: bool;
+}
+
+fn time(seconds: u64, ns: u64) -> Time {
+    if (seconds >> 63 != 0 || ns >= SECOND) {
+        return Time { ns: 0, bad: true };
+    }
+    return Time { ns: if (seconds >= FAR / SECOND) FAR else seconds * SECOND + ns, bad: false };
+}
+
+/// An interval and a time left to user memory as a struct itimerspec.
+/// Safety: copy_to_user checks the address.
+unsafe fn put(user: u64, left: u64, interval: u64) -> i64 {
+    let v = [interval / SECOND, interval % SECOND, left / SECOND, left % SECOND];
+    return if (copy_to_user(user, borrow v as *[u64; 4] as *void, 32) != 0) -EFAULT as i64 else 0;
+}
+
+/// timer_settime(id, flags, new, old).
+/// Safety: the dispatcher's.
+@export("lx_timer_settime")
+unsafe fn settime(a: *mut syscall_args) -> i64 {
+    var v = [0u64; 4]; // a struct itimerspec: the interval, then the first expiry
+    if (arg(a, 2) == 0) {
+        return -EINVAL as i64;
+    }
+    if (copy_from_user(borrow mut v as *mut [u64; 4] as *mut void, arg(a, 2), 32) != 0) {
+        return -EFAULT as i64;
+    }
+    let every = time(v[0], v[1]);
+    let first = time(v[2], v[3]);
+    if (every.bad || first.bad) {
+        return -EINVAL as i64;
+    }
+    let cur = process_current();
+    var relative = (arg32(a, 1) & TIMER_ABSTIME) == 0;
+    var at = first.ns;
+    if (!relative && ptimers_is_realtime(cur, arg32(a, 0)) == 1) {
+        // The time of day as the time from now, once: a clock set later does not move the timer, as with a timerfd.
+        let now = clock_realtime_ns();
+        at = if (at > now) at - now else 1;
+        relative = true;
+    }
+    var left: u64 = 0;
+    var interval: u64 = 0;
+    let rc = ptimers_set(
+        cur, arg32(
+            a,
+            0,
+        ), first.ns != 0, relative, at, every.ns, borrow mut left as *mut u64, borrow mut interval as *mut u64,
+    );
+    if (rc != 0 || arg(a, 3) == 0) {
+        return rc as i64;
+    }
+    return put(arg(a, 3), left, interval);
+}
+
+/// timer_gettime(id, value).
+/// Safety: the dispatcher's.
+@export("lx_timer_gettime")
+unsafe fn gettime(a: *mut syscall_args) -> i64 {
+    var left: u64 = 0;
+    var interval: u64 = 0;
+    let rc = ptimers_get(process_current(), arg32(a, 0), borrow mut left as *mut u64, borrow mut interval as *mut u64);
+    return if (rc != 0) rc as i64 else put(arg(a, 1), left, interval);
+}
+
+/// timer_getoverrun(id).
+/// Safety: the dispatcher's.
+@export("lx_timer_getoverrun")
+unsafe fn getoverrun(a: *mut syscall_args) -> i64 => ptimers_overrun(process_current(), arg32(a, 0)) as i64;
+
+/// timer_delete(id).
+/// Safety: the dispatcher's.
+@export("lx_timer_delete")
+unsafe fn delete(a: *mut syscall_args) -> i64 => ptimers_delete(process_current(), arg32(a, 0)) as i64;

@@ -75,14 +75,24 @@ Constants: `CONFIG_HZ` = 250, `NS_PER_SEC`, `TICK_NS` = 4 000 000.
   (boot protocol v10) instead; with neither it logs a warning and the
   offset stays 0 (the wall clock then reads as time since boot).
 - **Concurrency**: takes no lock, interrupt context yes; it samples again
-  if `clock_set_realtime_ns` changed the offset meanwhile.
+  if the clock was set or steered meanwhile.
 
 ### `void clock_set_realtime_ns(uint64_t ns)` (shell completeness S5)
-- **Purpose**: set the wall clock to `ns` since 1970: the offset becomes
-  `ns - clock_now_ns()`. The caller checks `PRIV_SYS_ADMIN`.
-- **Concurrency**: under the offset's sequence count and the `realtime`
-  spinlock (interrupts off); thread context. The monotonic clock and its
-  deadlines do not move.
+- **Purpose**: set the wall clock to `ns` since 1970, drop any offset
+  still being worked off, and mark the clock not synchronized; a frequency
+  correction stays. The caller checks `PRIV_SYS_ADMIN`.
+- **Concurrency**: under the sequence count and the `wallclock` spinlock
+  (interrupts off); thread context. The monotonic clock and its deadlines
+  do not move.
+
+### `int clock_adjust(struct wallclock_adjust *a)`, `bool clock_adjust_changes(const struct wallclock_adjust *a)`
+- **Purpose**: adjtimex: what `a->modes` asks for, then the clock's state
+  into `*a` ([design](design.md#steering-the-wall-clock)).
+  `clock_adjust_changes` says whether the modes change anything, for the
+  caller's `PRIV_SYS_ADMIN` check.
+- **Returns**: 0 (`TIME_OK`), 5 (`TIME_ERROR`, not synchronized), `-EINVAL`
+  for a value Linux refuses, `-ENOMEM` for the timer.
+- **Concurrency**: thread context, may sleep (it allocates its timer).
 
 ### `int64_t time_days_from_civil(...)`, `void time_civil_from_days(...)`
 - Days since 1970-01-01 for a proleptic Gregorian date, and back: the

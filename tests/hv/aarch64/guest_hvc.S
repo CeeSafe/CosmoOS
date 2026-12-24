@@ -5,7 +5,8 @@
  *   x0..x4 = 0x2A, 1, 2, 3, 4
  *   hvc #0 (HYPERCALL exit carrying those registers)
  *   x0 = x0 + 1, so the owner can see the guest ran on
- *   wfi (WFI exit)
+ *   wfi (WFI exit), and again: one that finds an interrupt of the host's
+ *   pending does nothing and does not exit
  */
     .text
     .globl _start
@@ -17,5 +18,5 @@ _start:
     mov x4, #4
     hvc #0
     add x0, x0, #1
-    wfi
-1:  b 1b
+1:  wfi
+    b 1b

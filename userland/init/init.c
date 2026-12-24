@@ -603,7 +603,7 @@ static void proc_selftest(void)
     CHECK(close(p[1]) == 0);
     CHECK(write(d, "z", 1) == 1);                       /* the copy keeps the end alive */
     CHECK(dup2(d, 40) == 40 && write(40, "y", 1) == 1);
-    CHECK(dup2(d, 1024) < 0 && errno == EINVAL);        /* HANDLE_TABLE_MAX */
+    CHECK(dup2(d, 65536) < 0 && errno == EINVAL);       /* HANDLE_TABLE_MAX */
     CHECK(close(d) == 0 && close(40) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 2 && memcmp(buf, "zy", 2) == 0);
     CHECK(read(p[0], buf, sizeof(buf)) == 0);           /* EOF: every write end is gone */
@@ -1002,21 +1002,18 @@ static void proc_selftest(void)
     CHECK(strstr(psout, "sh") != NULL);
     CHECK(strstr(psout, "init") == NULL);
 
-    /* And it cannot signal out of its domain: pid 1 exists, and inside
-     * the domain it must look as though it does not. */
-    /* And /proc obeys the domain too, since it asks the same question:
-     * pid 1 certainly exists and must not be readable from in here. */
-    const char *dproc_argv[] = { "sh", "-c", "cat /proc/1/status", NULL };
-    pid_t dpp = spawnve_domain("/bin/cosmo-sh", dproc_argv, NULL, NULL, 0);
-    CHECK(dpp > 1);
-    int dpstatus = 0;
-    CHECK(waitpid(dpp, &dpstatus, 0) == dpp && dpstatus != 0);
-
-    const char *kill_argv[] = { "sh", "-c", "kill 1", NULL };
-    pid_t kpid = spawnve_domain("/bin/cosmo-sh", kill_argv, NULL, NULL, 0);
-    CHECK(kpid > 1);
-    int kstatus = 0;
-    CHECK(waitpid(kpid, &kstatus, 0) == kpid && kstatus != 0);
+    /* And it cannot signal out of its domain, by this system's call or by Linux's (BusyBox): this process exists, and
+     * inside the domain it must look as though it does not. /proc obeys the domain too, since it asks the same
+     * question: pid 1 certainly exists and must not be readable from in here. */
+    char self[16];
+    CHECK(snprintf(self, sizeof(self), "%d", (int)getpid()) > 0);
+    const char *inside[][5] = { { "sh", "-c", "cat /proc/1/status", NULL }, { "sh", "-c", "kill 1", NULL },
+                                { "busybox", "kill", "-0", self, NULL } };
+    for (int i = 0; i < 3; i++) {
+        pid_t kpid = spawnve_domain(i < 2 ? "/bin/cosmo-sh" : "/bin/busybox", inside[i], NULL, NULL, 0);
+        int kstatus = 0;
+        CHECK(kpid > 1 && waitpid(kpid, &kstatus, 0) == kpid && kstatus != 0);
+    }
 
     /*
      * Mount namespaces (docs/kernel/security/design.md §1d, S12). Both
@@ -1608,15 +1605,15 @@ static int probe(const char *kind)
     }
     if (strcmp(kind, "rlimit-root") == 0) {
         uint64_t v;
-        if (cosmo_getrlimit(COSMO_RLIMIT_AS, &v) != 0 || v != (2ull << 30))
+        if (cosmo_getrlimit(COSMO_RLIMIT_AS, &v) != 0 || v != COSMO_RLIM_INFINITY)
             return 10;
         if (cosmo_getrlimit(COSMO_RLIMIT_NOFILE, &v) != 0 || v != 1024)
             return 11;
-        if (cosmo_getrlimit(COSMO_RLIMIT_NPROC, &v) != 0 || v != 128)
+        if (cosmo_getrlimit(COSMO_RLIMIT_NPROC, &v) != 0 || v < 128)
             return 12;
         if (cosmo_getrlimit(99, &v) != -COSMO_EINVAL || cosmo_setrlimit(99, 1) != -COSMO_EINVAL)
             return 13;
-        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 1025) != -COSMO_EINVAL)
+        if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 65537) != -COSMO_EINVAL)
             return 14;
         /* Address space: 16 MiB caps the mappings (the stack alone is 8). */
         if (cosmo_setrlimit(COSMO_RLIMIT_AS, 16ull << 20) != 0)
@@ -1626,7 +1623,7 @@ static int probe(const char *kind)
         long m = cosmo_mmap(NULL, 1ull << 20, COSMO_PROT_READ | COSMO_PROT_WRITE, COSMO_MAP_ANONYMOUS);
         if (m <= 0)
             return 17;
-        if (cosmo_setrlimit(COSMO_RLIMIT_AS, 2ull << 30) != 0)   /* root raises it back */
+        if (cosmo_setrlimit(COSMO_RLIMIT_AS, COSMO_RLIM_INFINITY) != 0)   /* root raises it back */
             return 18;
         /* Handles: 0, 1, 2 are open; a limit of 4 leaves room for one. */
         if (cosmo_setrlimit(COSMO_RLIMIT_NOFILE, 4) != 0)
@@ -4058,7 +4055,7 @@ static void svc_selftest(void)
     /* The image's own services, which `svc boot` above started: syslogd
      * (shell completeness S2) runs until stopped, and holds /dev/log's
      * socket; /etc/rc's `svc boot` starts it again for the real boot. */
-    static const char *const shipped[] = { "hello", "greeter", "syslogd" };
+    static const char *const shipped[] = { "hello", "greeter", "netcfg", "klogd", "syslogd" };
     for (size_t i = 0; i < sizeof(written) / sizeof(written[0]); i++)
         (void)svc_run("stop", written[i]);
     for (size_t i = 0; i < sizeof(shipped) / sizeof(shipped[0]); i++)

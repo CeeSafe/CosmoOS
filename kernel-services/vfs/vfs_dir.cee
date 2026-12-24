@@ -11,7 +11,7 @@
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/lockdep.h", "kernel/mutex.h", "kernel/string.h",
-    "kernel/types.h", "kernel/vfs.h",
+    "kernel/types.h", "kernel/notify_types.h", "kernel/vfs.h",
 )
 extern "C" {
     enum vnode_type: u32;
@@ -121,6 +121,23 @@ extern "C" {
     const PAGE_SIZE: u32 = 4096;
 }
 
+// What is told to a file's watchers (notify.cee), and the events' values there.
+extern "C" {
+    fn notify_file(vn: *mut vnode, mask: u32);
+    fn notify_self(vn: *mut vnode, mask: u32);
+    fn notify_entry(dir: *mut vnode, vn: *mut vnode, mask: u32, cookie: u32, name: *CChar, len: usize);
+    fn notify_name(dir: *mut vnode, vn: *mut vnode, name: *CChar, len: usize);
+    fn notify_gone(vn: *mut vnode);
+    fn notify_cookie() -> u32;
+}
+const NOTIFY_MODIFY: u32 = 0x2;
+const NOTIFY_ATTRIB: u32 = 0x4;
+const NOTIFY_MOVED_FROM: u32 = 0x40;
+const NOTIFY_MOVED_TO: u32 = 0x80;
+const NOTIFY_CREATE: u32 = 0x100;
+const NOTIFY_DELETE: u32 = 0x200;
+const NOTIFY_MOVE_SELF: u32 = 0x800;
+
 // errno.h, vfs.h, lockdep.h, cred.h and types.h's.
 
 /// Safety: `vn` is live.
@@ -164,11 +181,41 @@ unsafe fn stickyDenies(dir: *mut vnode, entry: *mut vnode) -> bool {
     return !admin && c.euid != Ptr.toBorrow(entry as *vnode).uid && c.euid != Ptr.toBorrow(dir as *vnode).uid;
 }
 
+/// What is to become of a name in a directory.
+const MADE: u32 = 0;
+const TAKEN: u32 = 1; // away
+const MOVED: u32 = 2;
+
+/// 0 when the caller may write the directory `dir`, for the entry `name` to be made, taken away or moved, or why not.
+/// As on Linux, what the name says comes before what the directory's mode does: one to be made that is there already
+/// is EEXIST whoever asks, on a read-only filesystem too (mkdir -p goes by that), and one to be taken away that is not
+/// there is ENOENT.
+/// Safety: `dir` is a live directory whose lock is not held; `name` holds `len` bytes.
+unsafe fn mayWriteDir(dir: *mut vnode, name: *CChar, len: usize, what: u32) -> i32 {
+    var rc = vfs_permission(dir as *vnode, VFS_MAY_EXEC); // searched for the name
+    if (rc != 0) {
+        return rc;
+    }
+    let sealed = readOnly(dir);
+    rc = if (sealed) -EROFS else vfs_permission(dir as *vnode, VFS_MAY_WRITE);
+    if (rc == 0 || what == MOVED || (what == TAKEN && sealed)) {
+        return rc;
+    }
+    var vn = 0 as *mut vnode;
+    mutex_lock(lockOf(dir));
+    let found = if (dead(dir)) -ENOENT else opLookup(dir, name, len, borrow mut vn as *mut *mut vnode);
+    mutex_unlock(lockOf(dir));
+    if (found == 0) {
+        vnode_put(vn);
+    }
+    return if (what == MADE && found == 0) -EEXIST else if (what == TAKEN && found == -ENOENT) -ENOENT else rc;
+}
+
 /// Resolve the parent directory for a mutation. The last component is copied into `namebuf` (VFS_NAME_MAX + 1) and is
-/// never followed: these calls name an entry in a directory, not what it points at.
+/// never followed: these calls name an entry in a directory, not what it points at. `what` is MADE, TAKEN or MOVED.
 /// Safety: `start` null or a directory the caller holds; `path` null or NUL-terminated; the rest writable.
 unsafe fn parentForMutation(
-    start: *mut vnode, path: *CChar, namebuf: *mut CChar, parent: *mut *mut vnode,
+    start: *mut vnode, path: *CChar, what: u32, namebuf: *mut CChar, parent: *mut *mut vnode,
     len: *mut usize,
 ) -> i32 {
     var rc = vfs_walk_parent(start, path, namebuf, parent, len, 0 as *mut bool);
@@ -185,12 +232,7 @@ unsafe fn parentForMutation(
         vnode_put(p);
         return -ENOTDIR;
     }
-    if (readOnly(p)) {
-        vnode_put(p);
-        return -EROFS;
-    }
-    // Adding, removing or renaming an entry writes the directory and searches it for the name.
-    rc = vfs_permission(p as *vnode, VFS_MAY_WRITE | VFS_MAY_EXEC);
+    rc = mayWriteDir(p, namebuf as *CChar, n, what);
     if (rc != 0) {
         vnode_put(p);
         return rc;
@@ -205,7 +247,14 @@ unsafe fn mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32 {
     var last: [u8; 256] = [0; 256];
     let name = borrow mut last as *mut [u8; 256] as *mut CChar;
     var len: usize = 0;
-    var rc = parentForMutation(start, path, name, borrow mut parent as *mut *mut vnode, borrow mut len as *mut usize);
+    var rc = parentForMutation(
+        start,
+        path,
+        MADE,
+        name,
+        borrow mut parent as *mut *mut vnode,
+        borrow mut len as *mut usize,
+    );
     // "." and ".." exist already: mkdir says so, as Linux does (BusyBox tar makes "./" for every archive that names
     // it).
     if (rc == -EINVAL && len > 0 && vfs_dot_name(name as *CChar, len)) {
@@ -228,6 +277,7 @@ unsafe fn mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32 {
         var vn = 0 as *mut vnode;
         rc = Ptr.toBorrow(ops).mkdir(parent, name as *CChar, len, mode & 0o7777, borrow mut vn as *mut *mut vnode);
         if (rc == 0) {
+            notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
             vnode_put(vn);
         }
     }
@@ -242,7 +292,14 @@ unsafe fn removeEntry(start: *mut vnode, path: *CChar, isDir: bool) -> i32 {
     var last: [u8; 256] = [0; 256];
     let name = borrow mut last as *mut [u8; 256] as *mut CChar;
     var len: usize = 0;
-    var rc = parentForMutation(start, path, name, borrow mut parent as *mut *mut vnode, borrow mut len as *mut usize);
+    var rc = parentForMutation(
+        start,
+        path,
+        TAKEN,
+        name,
+        borrow mut parent as *mut *mut vnode,
+        borrow mut len as *mut usize,
+    );
     if (rc != 0) {
         return rc;
     }
@@ -276,6 +333,13 @@ unsafe fn removeEntry(start: *mut vnode, path: *CChar, isDir: bool) -> i32 {
             markDead(victim);
         }
         mutex_unlock(lockOf(victim));
+        if (rc == 0) {
+            if (!isDir) {
+                notify_self(victim, NOTIFY_ATTRIB); // a name fewer
+            }
+            notify_gone(victim);
+            notify_entry(parent, victim, NOTIFY_DELETE, 0, name as *CChar, len);
+        }
         vnode_put(victim);
     }
     mutex_unlock(lockOf(parent));
@@ -298,7 +362,14 @@ unsafe fn mknod(start: *mut vnode, path: *CChar, mode: u32, nodeType: vnode_type
     var last: [u8; 256] = [0; 256];
     let name = borrow mut last as *mut [u8; 256] as *mut CChar;
     var len: usize = 0;
-    var rc = parentForMutation(start, path, name, borrow mut parent as *mut *mut vnode, borrow mut len as *mut usize);
+    var rc = parentForMutation(
+        start,
+        path,
+        MADE,
+        name,
+        borrow mut parent as *mut *mut vnode,
+        borrow mut len as *mut usize,
+    );
     if (rc != 0) {
         return rc;
     }
@@ -320,6 +391,9 @@ unsafe fn mknod(start: *mut vnode, path: *CChar, mode: u32, nodeType: vnode_type
                 parent, name as *CChar, len, mode & 0o7777, nodeType,
                 borrow mut vn as *mut *mut vnode,
             );
+            if (rc == 0) {
+                notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
+            }
         }
     }
     mutex_unlock(lockOf(parent));
@@ -378,6 +452,9 @@ unsafe fn truncateLocked(vn: *mut vnode, size: u64) -> i32 {
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_MODIFY);
+    }
     return rc;
 }
 
@@ -407,6 +484,9 @@ unsafe fn grow(vn: *mut vnode, size: u64) -> i32 {
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
+    if (rc == 0) {
+        notify_file(vn, NOTIFY_MODIFY);
+    }
     return rc;
 }
 
@@ -470,6 +550,7 @@ unsafe fn renameFrom(
     var rc = parentForMutation(
         ostart,
         oldpath,
+        MOVED,
         oname,
         borrow mut odir as *mut *mut vnode,
         borrow mut olen as *mut usize,
@@ -477,7 +558,14 @@ unsafe fn renameFrom(
     if (rc != 0) {
         return rc;
     }
-    rc = parentForMutation(nstart, newpath, nname, borrow mut ndir as *mut *mut vnode, borrow mut nlen as *mut usize);
+    rc = parentForMutation(
+        nstart,
+        newpath,
+        MOVED,
+        nname,
+        borrow mut ndir as *mut *mut vnode,
+        borrow mut nlen as *mut usize,
+    );
     if (rc != 0) {
         vnode_put(odir);
         return rc;
@@ -589,6 +677,19 @@ unsafe fn renameLocked(
                 if (rc == 0 && !replaced.isNull() &&
                     (kindOf(replaced) == VNODE_DIR || Ptr.toBorrow(replaced as *vnode).nlink == 0)) {
                     markDead(replaced); // as remove_entry: once its last name is gone
+                }
+                if (rc == 0) {
+                    let cookie = notify_cookie();
+                    notify_name(ndir, victim, nname, nlen);
+                    notify_entry(odir, victim, NOTIFY_MOVED_FROM, cookie, oname, olen);
+                    notify_entry(ndir, victim, NOTIFY_MOVED_TO, cookie, nname, nlen);
+                    if (!replaced.isNull()) {
+                        notify_self(replaced, NOTIFY_ATTRIB);
+                    }
+                    notify_self(victim, NOTIFY_MOVE_SELF);
+                    if (!replaced.isNull()) {
+                        notify_gone(replaced);
+                    }
                 }
             }
             if (!replaced.isNull()) {
@@ -726,7 +827,14 @@ unsafe fn symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32 {
     var last: [u8; 256] = [0; 256];
     let name = borrow mut last as *mut [u8; 256] as *mut CChar;
     var len: usize = 0;
-    var rc = parentForMutation(start, path, name, borrow mut parent as *mut *mut vnode, borrow mut len as *mut usize);
+    var rc = parentForMutation(
+        start,
+        path,
+        MADE,
+        name,
+        borrow mut parent as *mut *mut vnode,
+        borrow mut len as *mut usize,
+    );
     if (rc != 0) {
         return rc;
     }
@@ -745,6 +853,7 @@ unsafe fn symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32 {
         } else if (rc == -ENOENT) {
             rc = Ptr.toBorrow(ops).symlink(parent, name as *CChar, len, target, borrow mut vn as *mut *mut vnode);
             if (rc == 0) {
+                notify_entry(parent, vn, NOTIFY_CREATE, 0, name as *CChar, len);
                 vnode_put(vn);
             }
         }
@@ -788,10 +897,8 @@ unsafe fn link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath:
         rc = -ENOTDIR;
     } else if (mountOf(parent) != mountOf(target)) {
         rc = -EXDEV;
-    } else if (readOnly(parent)) {
-        rc = -EROFS;
     } else {
-        rc = vfs_permission(parent as *vnode, VFS_MAY_WRITE | VFS_MAY_EXEC);
+        rc = mayWriteDir(parent, name as *CChar, len, MADE);
     }
     if (rc != 0) {
         vnode_put(parent);
@@ -820,6 +927,10 @@ unsafe fn link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath:
                 rc = Ptr.toBorrow(ops).link(parent, name as *CChar, len, target);
             }
             mutex_unlock(lockOf(target));
+            if (rc == 0) {
+                notify_self(target, NOTIFY_ATTRIB); // a name more
+                notify_entry(parent, target, NOTIFY_CREATE, 0, name as *CChar, len);
+            }
         }
     }
     mutex_unlock(lockOf(parent));

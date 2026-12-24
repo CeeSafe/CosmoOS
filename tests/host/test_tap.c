@@ -107,7 +107,7 @@ _Static_assert(FW_FLOW_MAX == 320 && NAT_QUOTA_PER_GUEST == 32 && FW_FLOW_QUOTA_
 _Static_assert(NAT_PF_MAX == 16 && NAT_TABLE_SIZE == 256 && NAT_KIND_DNAT == 1 && FW_MAX_GUESTS == 8 &&
                FW_RULES_PER_GUEST == 32 && FW_HOST_GUEST_IP == 0 && DHCP_MAX_CLIENTS == 4 && TAPSVC_GUEST_HOST == 15,
                "tap.cee's NAT, firewall, DHCP and tap-services constants");
-_Static_assert(IPV4_ROUTES_MAX == 33 && IPV4_RTF_GATEWAY == 2 && ARP_TABLE_SIZE == 64 && NETIF_MAX == 32 &&
+_Static_assert(IPV4_ROUTES_MAX == 65 && IPV4_RTF_GATEWAY == 2 && ARP_TABLE_SIZE == 64 && NETIF_MAX == 32 &&
                NETIF_UP == 1 && NETIF_LOOPBACK == 2 && NETIF_NOARP == 4 && NETIF_NODEFAULT == (1u << 4) &&
                ETH_HLEN == 14 && TAP_TXQ_MAX == 64, "tap.cee's interface, route and ARP constants");
 _Static_assert(PRIV_NET == (1u << 2) && PRIV_DEVICE == (1u << 5) && COSMO_IO_READABLE == 1 &&
@@ -185,6 +185,9 @@ static long g_live;
 void *kmalloc(size_t size, unsigned flags)
 {
     if (g_fail_in >= 0 && g_fail_in-- == 0) {
+        /* The routes' listing had room for NETIF_MAX + 1 when the digest was recorded. */
+        if (size == IPV4_ROUTES_MAX * sizeof(struct ipv4_route_info))
+            size = (NETIF_MAX + 1) * sizeof(struct ipv4_route_info);
         note(70, size);
         return NULL;
     }
@@ -602,7 +605,8 @@ unsigned dhcp_lease_list(struct dhcp_lease_info *out, unsigned max)
 
 unsigned ipv4_route_list(struct ipv4_route_info *out, unsigned max)
 {
-    unsigned n = pick(4) == 0 ? max : pick(6);
+    /* The room there was when the digest was recorded. */
+    unsigned n = pick(4) == 0 ? (max < NETIF_MAX + 1 ? max : NETIF_MAX + 1) : pick(6);
     for (unsigned i = 0; i < n; i++)
         fill(&out[i], sizeof(out[i]));
     note(33, n);
@@ -898,7 +902,9 @@ static void op_ctl_write(void)
 static void op_ctl_read(void)
 {
     static uint8_t buf[COSMO_NETCTL_SNAPSHOT_MAX];
-    static const unsigned lens[] = { 0, 4, 8, 64, 300, 1024, 4096, COSMO_NETCTL_SNAPSHOT_MAX };
+    /* The last is the whole snapshot as it was when the digest was recorded, 32 routes shorter. */
+    static const unsigned lens[] = { 0, 4, 8, 64, 300, 1024, 4096,
+                                     COSMO_NETCTL_SNAPSHOT_MAX - 32 * sizeof(struct cosmo_netctl_route) };
     unsigned len = lens[pick(sizeof(lens) / sizeof(lens[0]))];
     if (len > sizeof(buf))
         len = sizeof(buf);

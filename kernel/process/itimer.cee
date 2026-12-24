@@ -8,7 +8,7 @@
 // never meets a pending timer, and exit cancels synchronously, so no callback can touch a process after it is freed.
 // The deadline and the interval are read and written atomically (relaxed), as the C did.
 
-@header("kernel/process.h", "kernel/signal.h", "kernel/timer.h")
+@header("kernel/process.h", "kernel/ptimer_types.h", "kernel/signal.h", "kernel/timer.h")
 extern "C" {
     struct timer {
         expires_ns: u64;
@@ -31,6 +31,7 @@ extern "C" {
     fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
     fn timer_start(t: *mut timer, delayNs: u64);
     fn timer_cancel_sync(t: *mut timer) -> bool;
+    fn ptimers_stop(p: *mut process);
     fn clock_deadline_ns(budgetNs: u64) -> u64;
     fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
 }
@@ -80,7 +81,15 @@ unsafe fn fire(t: *mut timer, arg: *mut void) {
     } else {
         store(expiresWord(p), 0);
     }
-    let info = Info { sig: SIGALRM, source: SIGSRC_KERNEL, faultAddr: 0, code: 0, senderPid: 0, senderUid: 0, status: 0 };
+    let info = Info {
+        sig: SIGALRM,
+        source: SIGSRC_KERNEL,
+        faultAddr: 0,
+        code: 0,
+        senderPid: 0,
+        senderUid: 0,
+        status: 0,
+    };
     let _ = signal_send(p, SIGALRM, borrow info as *Info as *signal_info);
 }
 
@@ -137,11 +146,12 @@ unsafe fn get(p: *mut process, value: *mut u64, iv: *mut u64) {
     mutex_unlock(lockOf(p));
 }
 
-/// At exit: cancelled synchronously, so no callback touches the process after it is freed.
-/// Safety: `p` is a live process.
+/// At exit: cancelled synchronously, so no callback touches the process after it is freed; and timer_create's with it.
+/// Safety: `p` is a live process with no thread left.
 @export("process_itimer_stop")
 unsafe fn stop(p: *mut process) {
     let _ = timer_cancel_sync(timerOf(p));
     store(intervalWord(p), 0);
     store(expiresWord(p), 0);
+    ptimers_stop(p);
 }

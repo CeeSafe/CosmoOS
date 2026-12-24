@@ -27,6 +27,8 @@ extern "C" {
     const LX_S_IFMT: u32 = 0o170000;
     const LX_S_IFSOCK: u32 = 0o140000;
     const LX_S_IFIFO: u32 = 0o010000;
+    @cvalue("offsetof(struct lx_dirent64, d_name)")
+    const LX_DIRENT_HDR: usize = 19;
     const EPERM: i32 = 1;
     const EBADF: i32 = 9;
     const ENOMEM: i32 = 12;
@@ -38,7 +40,7 @@ extern "C" {
     fn user_range_ok(addr: u64, len: usize) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn file_put(f: *mut file);
-    fn file_readdir(f: *mut file, buf: *mut void, len: usize) -> i64;
+    fn file_readdir_as(f: *mut file, buf: *mut void, len: usize, header: usize) -> i64;
     fn vnode_put(vn: *mut vnode);
     fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
     fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
@@ -83,7 +85,7 @@ unsafe fn writeBase(dirfd: i64, path: *CChar, out: *mut *mut vnode) -> i32 =>
 unsafe fn getdents64(a: *mut syscall_args) -> i64 {
     let ubuf = arg(a, 1);
     let len = if (arg(a, 2) > 65536) 65536 else truncate<usize>(arg(a, 2));
-    if (len < 32) {
+    if (len < 24) { // the shortest record
         return -EINVAL as i64;
     }
     if (!user_range_ok(ubuf, len)) {
@@ -93,8 +95,8 @@ unsafe fn getdents64(a: *mut syscall_args) -> i64 {
     if (f.isNull()) {
         return -EBADF as i64;
     }
-    // Native records are at most as large as Linux ones plus alignment; read fewer bytes than the caller offers so
-    // the converted output fits.
+    // As many entries as the caller's buffer holds in Linux's form, whose header is the longer: an entry that was read
+    // and did not fit would be lost.
     let src = kmalloc(len, 0) as *mut u8;
     let out = kmalloc(len, 0) as *mut u8;
     if (src.isNull() || out.isNull()) {
@@ -103,7 +105,7 @@ unsafe fn getdents64(a: *mut syscall_args) -> i64 {
         file_put(f);
         return -ENOMEM as i64;
     }
-    let n = file_readdir(f, src as *mut void, len - len / 4);
+    let n = file_readdir_as(f, src as *mut void, len, LX_DIRENT_HDR);
     file_put(f);
     var rc = n;
     if (n > 0) {

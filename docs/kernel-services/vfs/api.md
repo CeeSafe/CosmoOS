@@ -302,6 +302,13 @@ file object exists. Returns a referenced `struct file`.
 `-EEXIST` (including `path` = `/`), `-EINVAL` for `.`/`..`, `-ENOENT`
 for a missing parent, `-ENOTDIR`, `-EROFS`, `-ENOTSUP`.
 
+For the calls that make a name (`vfs_mkdir`, `vfs_mknod`, `vfs_symlink`,
+`vfs_link`) the name comes before the directory's mode, as on Linux: one that
+is there is `-EEXIST` for a caller who may search the directory and not write
+it, and on a read-only mount. `mkdir -p` goes by that. For `vfs_unlink` and
+`vfs_rmdir` a name that is not there is `-ENOENT` before the mode's `-EACCES`,
+and `-EROFS` before both.
+
 **`int vfs_mknod(struct vnode *start, const char *path, uint32_t mode, enum vnode_type type, struct vnode **out)`**
 Makes a special node -- `VNODE_SOCK` or `VNODE_FIFO`, anything else
 `-EINVAL` -- at `path`, under the same parent rules as `create` (write
@@ -424,6 +431,9 @@ terminated) starting at the file position, which afterwards names the
 next unread entry. Returns the bytes packed, 0 at the end, `-ENOTDIR`,
 `-EINVAL` if `len` is below `sizeof(struct cosmo_dirent) + 2` or the
 very next entry does not fit in `len`.
+`file_readdir_as(f, buf, len, header)` is for a caller that turns the entries
+into records of its own with `header` bytes before the name: it stops where
+`len` bytes of those are full, so that nothing read is lost.
 
 **`int file_sync(struct file *f)`** Under `f->lock` then `vn->lock`:
 writes back the file's dirty pages, calls `ops->sync`, then reports a

@@ -75,7 +75,7 @@ struct sigaltstack_k {
 };
 
 /* How a signal arrived, for siginfo. */
-enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIGSRC_CHILD };
+enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIGSRC_CHILD, SIGSRC_TIMER };
 
 /* SIGCHLD cause codes (SIGSRC_CHILD, carried in `code`), the CLD_* values. */
 #define SI_CLD_EXITED    1   /* child called _exit */
@@ -86,11 +86,11 @@ enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIG
 struct signal_info {
     int sig;
     enum signal_source source;
-    uint64_t fault_addr;   /* SIGSRC_FAULT */
+    uint64_t fault_addr;   /* SIGSRC_FAULT; SIGSRC_TIMER: the timer's value */
     uint32_t code;         /* SIGSRC_FAULT: 1 unmapped, 2 protection; SIGSRC_CHILD: the SI_CLD_* cause */
-    uint32_t sender_pid;   /* pid_t; SIGSRC_USER/TKILL sender, SIGSRC_CHILD the child */
+    uint32_t sender_pid;   /* pid_t; SIGSRC_USER/TKILL sender, SIGSRC_CHILD the child, SIGSRC_TIMER the timer's id */
     uint32_t sender_uid;
-    int32_t  status;       /* SIGSRC_CHILD: exit code, or the signal that killed/stopped the child */
+    int32_t  status;       /* SIGSRC_CHILD: exit code, or the signal that killed/stopped the child; SIGSRC_TIMER: the overruns */
 };
 
 /* What the personality must do to run a handler: rewrite `regs` (already
@@ -107,6 +107,9 @@ typedef int (*signal_frame_fn)(struct arch_user_regs *regs, const struct sigacti
 int signal_send(struct process *p, int sig, const struct signal_info *info);
 /* To one thread. */
 int signal_send_thread(struct thread *t, int sig, const struct signal_info *info);
+/* signal_send's two halves, for sigsend.cee and ptimer.cee (kernel/process/): under p->lock (`t` NULL for the process), then after it. */
+bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped);
+void signal_after_route(struct process *p, bool woke_stopped);
 /* A fault on the calling thread, with the frame at hand: delivered before
  * the trap returns (a handler) or fatal now. Returns only when a handler
  * frame was set up. */

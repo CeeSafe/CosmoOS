@@ -1,0 +1,130 @@
+// poweroff.cee - Turning a PC off through ACPI's soft-off state, S5 (arch/shutdown.h).
+//
+// The registers and values come from acpi_sleep.cee, read at boot. The writes are those of the ACPI specification's
+// "entering the G2/S5 soft off state", without \_PTS, which needs an AML interpreter (DRV-4): enter ACPI mode where
+// the machine is not in it, turn every wake source off, then SLP_TYP and SLP_EN in the control registers. The write
+// that turns the machine off is the last instruction it runs; a machine still running a second later has refused, and
+// the caller halts.
+
+@header("kernel/acpi_sleep_types.h")
+extern "C" {
+    struct acpi_soft_off {
+        usable: bool;
+        type_a: u8;
+        type_b: u8;
+        acpi_enable: u8;
+        smi_cmd: u16;
+        pm1a_control: u16;
+        pm1b_control: u16;
+        pm1a_event: u16;
+        pm1b_event: u16;
+        gpe0: u16;
+        gpe1: u16;
+        pm1_event_length: u8;
+        gpe0_length: u8;
+        gpe1_length: u8;
+    }
+    fn acpi_soft_off_get() -> *acpi_soft_off;
+}
+
+@header("arch/shutdown.h", "x86/io.h")
+extern "C" {
+    fn outb(port: u16, v: u8);
+    fn outw(port: u16, v: u16);
+    fn inw(port: u16) -> u16;
+    fn io_wait();
+}
+
+const SCI_EN: u16 = 1;         // PM1 control: the machine is in ACPI mode
+const SLP_TYP_SHIFT: u16 = 10; // bits 10-12
+const SLP_TYP_MASK: u16 = 7 << 10;
+const SLP_EN: u16 = 1 << 13;
+const ALL_STATUS: u16 = 0xffff; // a status bit is cleared by writing it
+
+/// About `ms` milliseconds: each io_wait is one write to port 0x80, about 1 us.
+/// Safety: x86 port I/O.
+unsafe fn pause(ms: u32) {
+    for (i in 0..ms * 1000) {
+        io_wait();
+    }
+}
+
+/// An event block's enables off and its status clear, so that nothing pending wakes the machine again.
+/// Safety: `block` is 0 or the port of a PM1 event block of `length` bytes.
+unsafe fn quietPm1(block: u16, length: u8) {
+    if (block == 0 || length < 4) {
+        return;
+    }
+    outw(block + length as u16 / 2, 0);
+    outw(block, ALL_STATUS);
+}
+
+/// The same for a general-purpose event block, whose registers are bytes.
+/// Safety: `block` is 0 or the port of a GPE block of `length` bytes.
+unsafe fn quietGpe(block: u16, length: u8) {
+    if (block == 0) {
+        return;
+    }
+    let half = length as u16 / 2;
+    for (i in 0..half) {
+        outb(block + half + i, 0);
+        outb(block + i, 0xff);
+    }
+}
+
+fn say(level: LogLevel, text: StringView) {
+    var out: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut out[..]);
+    line.text(text);
+    KernelLog.send(level, line);
+}
+
+/// Safety: the end of the kernel: interrupts off, the other CPUs stopped.
+@export("arch_power_off")
+unsafe fn archPowerOff() {
+    let s = Ptr.toBorrow(acpi_soft_off_get());
+    if (!s.usable) {
+        say(LogLevel.Warn, "shutdown: this machine's ACPI tables give no soft off");
+        return;
+    }
+    if ((inw(s.pm1a_control) & SCI_EN) == 0 && s.smi_cmd != 0 && s.acpi_enable != 0) {
+        say(LogLevel.Info, "shutdown: entering ACPI mode");
+        outb(s.smi_cmd, s.acpi_enable);
+        for (i in 0..3000) {
+            if ((inw(s.pm1a_control) & SCI_EN) != 0) {
+                break;
+            }
+            pause(1);
+        }
+    }
+    var out: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut out[..]);
+    line.text("shutdown: power off through ACPI S5 (port 0x");
+    line.hex(s.pm1a_control as u64, 4);
+    line.text(", type ");
+    line.decimal(s.type_a as u64);
+    line.text(")");
+    KernelLog.send(LogLevel.Info, line);
+
+    quietPm1(s.pm1a_event, s.pm1_event_length);
+    quietPm1(s.pm1b_event, s.pm1_event_length);
+    quietGpe(s.gpe0, s.gpe0_length);
+    quietGpe(s.gpe1, s.gpe1_length);
+
+    // SLP_TYP first and SLP_EN with it second, as the specification asks for hardware that latches them apart.
+    let a = (inw(s.pm1a_control) & ~(SLP_TYP_MASK | SLP_EN)) | (s.type_a as u16) << SLP_TYP_SHIFT;
+    var b: u16 = 0;
+    if (s.pm1b_control != 0) {
+        b = (inw(s.pm1b_control) & ~(SLP_TYP_MASK | SLP_EN)) | (s.type_b as u16) << SLP_TYP_SHIFT;
+    }
+    outw(s.pm1a_control, a);
+    if (s.pm1b_control != 0) {
+        outw(s.pm1b_control, b);
+    }
+    outw(s.pm1a_control, a | SLP_EN);
+    if (s.pm1b_control != 0) {
+        outw(s.pm1b_control, b | SLP_EN);
+    }
+    pause(1000);
+    say(LogLevel.Error, "shutdown: the machine did not turn off");
+}

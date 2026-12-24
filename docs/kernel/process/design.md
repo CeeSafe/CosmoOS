@@ -214,9 +214,10 @@ interrupts; it calls `arch_user_enter(entry, sp)` which never returns.
 kill delivery point): set state EXITING and exit status under
 `process.lock`, then `thread_exit()` on the calling thread. `thread_put`
 of the last thread of a process (reaper context) calls
-`process_last_thread_gone()` → reparent the children, state EXITED,
-close the handle table and drop the working directory (so pipes deliver
-EOF now, not at reaping), `complete(&exited)`, log `process N ('name')
+`process_last_thread_gone()` → drop the address space, close the handle
+table and drop the working directory (so pipes deliver
+EOF now, not at reaping), reparent the children, state EXITED,
+`complete(&exited)`, log `process N ('name')
 exited with status S`; then either keep the table's reference as a
 zombie for the parent's `wait` or, with no parent, `kobject_put`. The
 process type's release destroys the address space (`vm_space_destroy`:
@@ -469,14 +470,29 @@ sys_spawn(user struct cosmo_spawn *):
     first-stack-page limit) into one kzalloc'd struct spawn_copy
   copy the handle map (≤ HANDLE_TABLE_SIZE entries); each parent handle must exist
     (rights copied as-is), child numbers must be distinct and < HANDLE_TABLE_SIZE
-  open the path relative to cwd: regular file, mode & 0111 else -EACCES, size ≤ 16 MiB
-  read it fully into a kernel arena buffer (vm_kalloc); file_put
+  open the path relative to cwd: regular file, mode & 0111 else -EACCES
+  read what decides the loading ("Reading a program", below); file_put
   process_create_from_elf(image, size, basename, argv, envp, &attr, &p) with
     `struct process_spawn_attr { struct process *parent; const struct process_handle_map *handles;
     unsigned nr_handles; struct vnode *cwd; const char *cwd_path; }` (kernel creators pass NULL: console
     handles 0-2, root cwd, no parent); the child's credentials are the parent's
   free the buffer (vm_kernel_free); return pid (the creator's reference is dropped)
 ```
+
+**Reading a program** (`kernel/process/execread.cee`). `exec_image_read`
+makes a kernel buffer as long as the file and reads four things into it, at
+the offsets they have in the file: the ELF header, the program headers, the
+interpreter's path and the notes (1 MiB of them at most). The buffer's other
+pages are never touched, so they take addresses and no memory, and the
+validator (`elf_validate`) works as if it had the whole file. A read-only
+segment is then mapped from the file's page cache, and one that is written to
+is copied from there straight into the process (`exec_vnode_read`, elf.c).
+So an exec costs what the program touches: a 100 MB compiler starts as fast
+as a small tool. A file over 4 GiB is `-ENOEXEC`, which bounds the addresses.
+What a writer changes in the file meanwhile cannot make the validator walk
+more: the bound on the notes is checked once more on what the buffer ended up
+holding, and the loader goes by that same buffer. Until
+2026-12-23 the whole file was read, and one over 16 MiB refused.
 
 Handles are installed (from the parent's table with `handle_get`, same
 rights) before the main thread is enqueued, so the child never runs with
@@ -487,16 +503,17 @@ current process: only system calls reach it.
 
 ### exit, zombies, wait, reparenting
 
-`process_last_thread_gone` (reaper context) now does, under the table
-lock: set EXITED; detach every child under `p->lock`, then for each
+`process_last_thread_gone` (reaper context) puts the address space (P34),
+closes the handle table and drops `cwd` (P40: a pipe whose writer exited
+delivers EOF before the parent waits, and whoever has learnt of the exit
+finds the locks and ports free; the zombie keeps only identity and
+status). Then, under the table lock: set EXITED; detach every child under `p->lock`, then for each
 child alone under its own lock hand it to init (`process_set_init`'s
 process, if RUNNING and not the exiting process; `parent_pid` becomes
 init's pid) or make it kernel-owned (`parent = NULL`, and an exited
 unreaped child is dropped at once); push the children onto init's list
-under init's lock and wake init's `child_wq`. Then, outside the table
-lock, close the handle table and drop `cwd` (handles close at exit, so
-a pipe whose writer exited delivers EOF before the parent waits; the
-zombie keeps only identity and status). Finally `complete(&p->exited)`
+under init's lock and wake init's `child_wq`. Finally, outside the table
+lock, `complete(&p->exited)`
 (for `process_wait_exit`, kernel callers), and either wake
 `parent->child_wq` (zombie: the table reference stays until `wait`) or,
 with no parent, drop the table reference (`reaped = true`).
@@ -1093,6 +1110,36 @@ cancels it synchronously (again at release, for a process that never
 ran), so no callback can reach a freed process. A time beyond 2^62 ns
 clamps there, as Linux accepts "never". `ITIMER_VIRTUAL` and
 `ITIMER_PROF` run on CPU time, not on a kernel timer: "CPU time" below.
+
+### POSIX timers
+
+`kernel/process/ptimer.cee`, what the Linux personality's `timer_create`
+and its family reach (LX-36): up to 1,024 timers a process, each with a
+clock, a signal and a value of its own. The set hangs off
+`struct process.ptimers` and is made with the first timer; a fork starts
+without one, and an exec (`ptimers_stop`) or the last thread's exit
+(`process_itimer_stop`) ends every timer in it, each cancelled
+synchronously before it is freed.
+
+- **One signal, and a count.** A signal number has one pending instance
+  (`signal.c`), so an expiry that finds its own still pending adds to that
+  instance's overruns, in place and under the process's lock, and one that
+  finds another sender's there waits a millisecond, then two, up to 64,
+  and tries again. So two timers on one signal, as a C library's
+  `SIGEV_THREAD` has them, are both heard, in turn. Expiries that pass
+  while the callback is late are overruns too: a timer of 100 ns costs no
+  interrupt per expiry.
+- **A thread's signal** is routed under the lock that guards the thread
+  list, to the thread that has the number then; with the thread gone the
+  expiry is dropped.
+- **CPU time.** Such a timer has no kernel timer. The tick of a running
+  thread (`process_cputime_tick`) looks at the process's timers on CPU
+  time, the process's and that thread's, against the exact run time: an
+  idle process costs nothing, and an expiry is seen within a tick (4 ms).
+- **Locks.** The set's spinlock is taken by the callbacks in interrupt
+  context; the process's lock and the run queue's nest inside it. The
+  calls hold a mutex besides, so that one of them can cancel a callback
+  with the spinlock free.
 
 ### CPU time
 

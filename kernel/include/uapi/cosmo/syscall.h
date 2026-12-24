@@ -233,7 +233,7 @@ struct cosmo_thread {
 
 #define COSMO_RLIMIT_AS     0   /* bytes of user address space mapped by regions */
 #define COSMO_RLIMIT_MEM    1   /* bytes of anonymous memory populated (resident) */
-#define COSMO_RLIMIT_NOFILE 2   /* open handles (at most the table size, 64) */
+#define COSMO_RLIMIT_NOFILE 2   /* open handles (at most the table size, 65536) */
 #define COSMO_RLIMIT_NPROC  3   /* processes with the caller's real uid, counting a new child */
 #define COSMO_RLIMIT_VMEM   4   /* guest memory per VM the process creates */
 #define COSMO_RLIMIT_NICE   5   /* the lowest nice value reachable without PRIV_PROC is 20 - this (Linux's RLIMIT_NICE) */
@@ -596,8 +596,8 @@ struct cosmo_ucred {
  * since that bit says a socket is broken and never which way. */
 #define COSMO_SO_ERROR   1
 /* SYS_setsockopt's, read back by SYS_getsockopt: Linux's numbers, an int unless named, on TCP sockets.
- * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF are taken and stay 64 KiB;
- * SO_LINGER is on with 0 seconds (close resets the connection) or off; TCP_NODELAY is kept (no send is delayed);
+ * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF bound a buffer, whose size
+ * reads back; SO_LINGER is on with 0 seconds (close resets) or off; TCP_NODELAY is kept (no send is delayed);
  * keepalive, on by default, and its timings are each connection's, a child taking its listener's; IPV6_V6ONLY reads 1. */
 #define COSMO_SO_REUSEADDR 2
 #define COSMO_SO_SNDBUF    7

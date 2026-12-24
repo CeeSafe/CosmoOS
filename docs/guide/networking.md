@@ -49,8 +49,10 @@ nameserver 10.0.2.3
 `netcfg show` prints each interface's lease: address, gateway, the DHCP
 server, how long the lease runs and when it renews. `netcfg` alone (what
 `/etc/rc` runs) waits up to ten seconds for a lease (`--wait S` changes
-that) and rewrites `/etc/resolv.conf`, once per boot: a lease renewed
-later with other DNS servers does not update the file.
+that) and rewrites `/etc/resolv.conf`. After that the `netcfg` service
+rewrites it when a renewed lease names other servers. A file you edit
+yourself stays as it is until then; to keep it for good, remove
+`/etc/svc/netcfg` and take `netcfg` out of `/etc/rc`.
 
 `ip` shows the interfaces, routes and neighbours as Linux's iproute2 does,
 and BusyBox's `ifconfig`, `route`, `netstat` and `arp` read the same
@@ -81,7 +83,11 @@ netlink, which the kernel does not have. `ifconfig eth0 down` and
 `ifconfig eth0 up` take the link down and up again, and `ifconfig eth0
 10.0.2.20 netmask 255.255.255.0` sets an address by hand until the DHCP
 lease changes; each needs the `net` privilege (see
-[Privileges](privileges.md)). The machine is called `cosmo` until a DHCP
+[Privileges](privileges.md)). `route add -net 192.168.7.0 netmask
+255.255.255.0 gw 10.0.2.9` sends a network through another router, `route
+del` takes it away, and `arp -s` and `arp -d` do the same for a neighbour's
+address. Both last until the interface goes away or the machine restarts.
+The machine is called `cosmo` until a DHCP
 server names it: `netcfg` then writes that name to `/etc/hostname`, which
 the next boot keeps. `hostname NAME` renames it until the next boot; put
 the name in `/etc/hostname` to keep it.
