@@ -377,7 +377,36 @@ is listed, long after the loader's banner. The second in `test-fsck` on a CI
 runner, after the twelfth, and like it both attempts in one boot of many.
 Still unassigned.
 
- The rule moved into
+**Fifteenth sighting, 2026-12-24, both attempts:** CI on PR #654 (`b8c78f4e`;
+run 51627402856, job 159578354997), `install test (x86_64)`, the release
+`test-snapshot`'s `crash-switch-prepare` boot: `firmware stall, retried (no
+loader banner within 30s)`, then `the firmware did not hand over within 30s,
+twice`. The job passed when it was run again.
+
+**The cause, and x86-64 fixed, 2026-12-24 (`firmware-net`):** the stall is the
+one of "The kernel stopped in the firmware's RNG call" below, with the
+firmware itself as the one that waits. Newer edk2's network code (2024-05 on)
+takes random numbers from the virtio-rng's driver, and some of it runs from
+timers. A timer that asks while another request of the firmware's waits moves
+the driver's count of answers past the one that request waits for, and it
+waits for ever. It needs the timer to come within the few microseconds of a
+request, so it is rare, and a busy host, whose QEMU answers later, makes it
+less so. With the device told to answer slowly, `tools/firmware-net-probe.py
+--old` stops a start of the firmware within its first few: four starts of five
+with CI's edk2 2025.02. The serial log is that of every x86-64 sighting here,
+87 bytes of screen clears, and the twelfth's trace has two requests more than
+answers, as a stopped start has. `scripts/qemu-run.sh` turns the firmware's
+IPv4 and IPv6 off since then (`QEMU_FIRMWARE_NET=1` leaves them on): nothing
+here boots from the network. The same probe then passes: thirteen starts of
+thirteen. The stalls on a reset inside one QEMU ("The firmware stalled on the
+reset", below) are the same firmware's and should end with it.
+
+**What stays:** firmware for AArch64 has no such switch, and the guide's
+commands are run as the guide has them, so the sixth, seventh and eleventh
+sightings can come again, and the retry stays. **A new x86-64 sighting in a
+harness boot is something else**: look at its trace of the virtio-rng first.
+
+The rule moved into
 `tests/boot/firmware_stall.py` and every harness boot uses it --
 `run_boot_test.py` (which had its own copy) and `install_test.Boot`
 (test-install, test-busybox, test-net-login, which had none): a boot that
@@ -388,7 +417,7 @@ second stall fails. The bound is the boot's own timeout when that is
 shorter, and the last look is at the bound itself. Any output of ours -- the banner, and so any kernel
 output -- ends the watch, so no kernel defect is retried. Checked by
 `tests/boot/test_firmware_stall.py` (make host-test). The stall itself is
-still unassigned; the retry makes it visible instead of fatal.
+assigned above; the retry makes it visible instead of fatal.
 
 ## What the harness does with it
 
@@ -5372,7 +5401,11 @@ monitor, gives the test's deadline back the time that was lost, and prints
 second stall fails the test as before. **What to look for in a new sighting:**
 that note in a job that passed. It gives each processor's program counter,
 which says where the firmware stands; the rest of the registers are in the
-file it names, which CI keeps only of a job that failed. The cause inside OVMF remains unassigned.
+file it names, which CI keeps only of a job that failed.
+
+**The likely cause, 2026-12-24 (`firmware-net`):** the firmware's network code, as
+in "firmware handover in `test-harness-retry`" above. It is off in every harness
+boot on x86-64 since then, so a new sighting there has another cause.
 
 
 ## ash history: the nested shell stopped, 2026-10-18 and 2026-10-20
