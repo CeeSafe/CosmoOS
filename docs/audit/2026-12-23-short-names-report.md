@@ -60,7 +60,15 @@ where that part fails.
 
 ## Validation
 
-@@VALIDATION@@
+| Check | x86-64 | AArch64 |
+|---|---|---|
+| Whole boot, four processors, with the first fix | pass, 203 s | pass, 261 s |
+| The same with both | pass, 207 s | pass, 257 s |
+| `short-names-probe.py --old` | pass: names and open files were missing | pass: names were missing (before the second part of `list`) |
+| `short-names-probe.py --old-proc` | pass: open files were missing | pass: open files were missing |
+| Host tests with the first fix, and `test_vfs` with both | pass | |
+
+Gates against 1.0.0 and `main`, and the documents' check: pass.
 
 The first AArch64 boot failed in the new test, not in the fix: it opened the directory
 with x86's number for `O_DIRECTORY`, which on AArch64 is `O_DIRECT`. It opens it with
