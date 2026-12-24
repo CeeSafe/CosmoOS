@@ -11,6 +11,8 @@
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
  *   caps    capget, capset
+ *   others  what a user is told of names in another's directory: mkdir -p
+ *           goes by EEXIST where the directory cannot be written
  *   socket  getsockopt's SO_TYPE, SO_DOMAIN, SO_PROTOCOL and SO_ACCEPTCONN
  */
 
@@ -64,6 +66,10 @@
 #define NR_getpid N(39, 172)
 #define NR_getuid N(102, 174)
 #define NR_socketpair N(53, 199)
+#define NR_mkdirat N(258, 34)
+#define NR_mknodat N(259, 33)
+#define NR_linkat N(265, 37)
+#define NR_symlinkat N(266, 36)
 
 enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_BADF = 9, E_CHILD = 10, E_AGAIN = 11, E_NOMEM = 12, E_ACCES = 13,
        E_FAULT = 14, E_EXIST = 17, E_ISDIR = 21, E_INVAL = 22, E_SPIPE = 29, E_OPNOTSUPP = 95 };
@@ -457,6 +463,49 @@ static void sockets(void)
     }
 }
 
+/* Names in a directory of root's, made and taken away by somebody else: a
+ * name that is there is said to be, before the directory's mode is. */
+#define DIR "/tmp/lxcalls.d"
+static void others_child(void)
+{
+    static const char there[] = DIR "/there", sub[] = DIR "/sub", none[] = DIR "/none", shut[] = DIR "/shut/none";
+    static const struct { const char *name; long made; } ways[] = { { there, -E_EXIST }, { sub, -E_EXIST }, { none, -E_ACCES },
+                                                                   { shut, -E_ACCES }, { "/", -E_EXIST } };
+    for (int i = 0; i < 5; i++) {
+        CHECK(sc3(NR_mkdirat, -100, ways[i].name, 0755) == ways[i].made);
+        CHECK(sc4(NR_mknodat, -100, ways[i].name, 0010644, 0) == ways[i].made);
+        CHECK(sc3(NR_symlinkat, "x", -100, ways[i].name) == ways[i].made);
+        CHECK(sc5(NR_linkat, -100, one, -100, ways[i].name, 0) == ways[i].made);
+    }
+    CHECK(sc4(LX_openat, -100, there, LX_O_RDWR | LX_O_CREAT | 0200, 0644) == -E_EXIST);   /* O_EXCL */
+    CHECK(sc4(LX_openat, -100, none, LX_O_RDWR | LX_O_CREAT, 0644) == -E_ACCES);
+    CHECK(sc3(LX_unlinkat, -100, none, 0) == -E_NOENT && sc3(LX_unlinkat, -100, none, 0x200) == -E_NOENT);
+    CHECK(sc3(LX_unlinkat, -100, there, 0) == -E_ACCES && sc3(LX_unlinkat, -100, sub, 0x200) == -E_ACCES);
+    CHECK(sc3(LX_unlinkat, -100, shut, 0) == -E_ACCES);
+}
+
+static void others(void)
+{
+    int st = 0, f = open_new(one);
+    sc3(LX_fchown, f, 1234, 1234);
+    sc1(LX_close, f);
+    CHECK(sc3(NR_mkdirat, -100, DIR, 0755) == 0 && sc3(NR_mkdirat, -100, DIR "/sub", 0755) == 0);
+    CHECK(sc3(NR_mkdirat, -100, DIR "/shut", 0700) == 0);
+    f = open_new(DIR "/there");
+    CHECK(f >= 0 && sc1(LX_close, f) == 0);
+    long id = child();
+    if (id == 0) {
+        g_failed = 0;
+        sc3(LX_setresgid, 1234, 1234, 1234);
+        sc3(LX_setresuid, 1234, 1234, 1234);
+        others_child();
+        sc1(LX_exit_group, g_failed);
+    }
+    CHECK(sc4(LX_wait4, id, &st, 0, 0) == id && st == 0);
+    CHECK(sc3(LX_unlinkat, -100, DIR "/there", 0) == 0 && sc3(LX_unlinkat, -100, DIR "/sub", 0x200) == 0);
+    CHECK(sc3(LX_unlinkat, -100, DIR "/shut", 0x200) == 0 && sc3(LX_unlinkat, -100, DIR, 0x200) == 0);
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -479,6 +528,7 @@ int main(int argc, char **argv)
     part("memory", memory);
     part("caps", caps);
     part("socket", sockets);
+    part("others", others);
     sc3(LX_unlinkat, -100, one, 0);
     sc3(LX_unlinkat, -100, two, 0);
     lx_puts(g_failed ? "lxcalls: FAIL\n" : "lxcalls: ok\n");

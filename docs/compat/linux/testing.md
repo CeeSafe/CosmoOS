@@ -169,8 +169,8 @@ the vectors at an offset), `size` (`fallocate`, `truncate`, the advisory
 calls), `names` (`faccessat`, `renameat2`, `close_range`), `wait` (`wait4`
 for a group, `waitid` for an exit, a stop and a continue, kept and collected,
 `rt_sigtimedwait`), `sched`, `memory` (`MADV_DONTNEED`, beside a thread that
-changes the range's protection too, `mlock`) and `caps`,
-each an `ok` line, then `lxcalls: ok`. It too passes on Linux, as root.
+changes the range's protection too, `mlock`), `caps` and `others` (an
+ordinary user, told of names in a directory of root's), each an `ok` line, then `lxcalls: ok`. It too passes on Linux, as root.
 
 `lxdev` (`tests/linux/lxdev.c`), after that: `devices` (`/dev/random`,
 `/dev/urandom`, `/dev/full`; where nothing seeded the generator, as in one
