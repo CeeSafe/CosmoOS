@@ -32,4 +32,6 @@ they use.
 
 ## Validation
 
-@@VALIDATION@@
+- Whole boots on four processors, all self-tests and the shell's script: pass on x86-64
+  (212.8 s) and ARM64 (241.4 s).
+- `make host-test`; `check-docs`; the C line count against `main` and v1.1.3: pass.
