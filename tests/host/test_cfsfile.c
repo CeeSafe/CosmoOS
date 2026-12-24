@@ -274,9 +274,12 @@ int cfs_vnode_inode_sync(struct cfs *fs, struct vnode *vn)
     return chance(20) ? -EIO : 0;
 }
 
+static unsigned g_prepares;      /* the times the open inode was made writable */
+
 int cfs_vnode_prepare(struct cfs *fs, struct vnode *vn)
 {
     EXPECT(fs == &g_fs && vn == &g_vn && g_locked == 1);
+    g_prepares++;
     note(24, 0);
     return chance(20) ? -ENOMEM : 0;
 }
@@ -289,6 +292,8 @@ bool cfs_tree_readonly(struct cfs *fs, struct vnode *vn)
     return g_snapshot;
 }
 
+static unsigned g_tree_locks;    /* the times the tree was taken */
+
 int cfs_lock_tree_w(struct cfs *fs, struct vnode *vn)
 {
     EXPECT(fs == &g_fs && vn == &g_vn && g_locked == 0);
@@ -299,6 +304,7 @@ int cfs_lock_tree_w(struct cfs *fs, struct vnode *vn)
         return -ENOENT;
     }
     mutex_lock(&fs->lock);
+    g_tree_locks++;
     return 0;
 }
 
@@ -334,6 +340,12 @@ int cfs_extents_count(struct cfs *fs, const struct cfs_inode *in, unsigned *out)
 static int g_cut_fails;
 static bool g_cut_abandons;
 
+/* Where each cut stopped, for test_cut_steps. */
+#define CUTS 8u
+#define OWED_INO 77u
+static uint64_t g_cuts[CUTS];
+static unsigned g_ncuts;
+
 int cfs_truncate_blocks(struct cfs *fs, struct cfs_inode *in, uint64_t keep)
 {
     EXPECT(fs == &g_fs && g_locked == 1);
@@ -347,16 +359,64 @@ int cfs_truncate_blocks(struct cfs *fs, struct cfs_inode *in, uint64_t keep)
     note(29, in->ino);
     if (chance(15))
         return -EIO;
+    if (g_ncuts < CUTS)
+        g_cuts[g_ncuts] = keep;
+    g_ncuts++;
     for (uint64_t i = keep; i < MAPN; i++)
         g_map[i] = 0;
     return 0;
 }
 
+static unsigned g_commits;
+
 int cfs_commit(struct cfs *fs)
 {
     EXPECT(fs == &g_fs && g_locked == 1);
+    g_commits++;
     note(30, 0);
     return chance(10) ? -EIO : 0;
+}
+
+/* CF36's seams. As the digest's rounds leave them, a transaction is never full and a cut has one step, so cosmofs_file
+ * makes the calls the C made and nothing here is in the digest. test_cut_steps and test_orphans_finish set a step of
+ * g_step blocks and a transaction that is full whenever it is asked. */
+static uint64_t g_step;
+static bool g_full;
+
+bool cfs_txn_full(const struct cfs *fs)
+{
+    EXPECT(fs == &g_fs && g_locked == 1);
+    return g_full;
+}
+
+uint64_t cfs_txn_cut(uint64_t top, uint64_t keep)
+{
+    if (g_step == 0)
+        return keep;
+    uint64_t next = top != 0 ? (top - 1) / g_step * g_step : 0;
+    return next > keep ? next : keep;
+}
+
+int cfs_map_end(struct cfs *fs, const struct cfs_inode *in, uint64_t *end)
+{
+    EXPECT(fs == &g_fs && g_locked == 1);
+    (void)in;
+    *end = 0;
+    for (uint64_t i = 0; i < MAPN; i++)
+        if (g_map[i] != 0)
+            *end = i + 1;
+    return 0;
+}
+
+/* The slot of an inode a mount found with no name (test_orphans_finish), as cfs_inode_write last left it. */
+static struct cfs_inode g_owed;
+static bool g_owed_set;
+
+int cfs_inode_read_raw(struct cfs *fs, uint64_t ino, struct cfs_inode *out)
+{
+    EXPECT(fs == &g_fs && g_locked == 1 && g_owed_set && ino == OWED_INO);
+    *out = g_owed;
+    return 0;
 }
 
 struct cfs_clone *cfs_clone_by_id(struct cfs *fs, uint64_t id)
@@ -372,6 +432,8 @@ int cfs_inode_write(struct cfs *fs, uint64_t ino, const struct cfs_inode *in)
     EXPECT(fs == &g_fs && g_locked == 1);
     note(32, ino);
     mix(in, sizeof(*in));
+    if (g_owed_set && ino == OWED_INO)
+        g_owed = *in;
     return chance(10) ? -EIO : 0;
 }
 
@@ -619,11 +681,137 @@ static void test_truncate_fails(void)
     }
 }
 
+/* A file with no faults and nothing dirty, `mapped` blocks of it plain and the rest holes, and the seams' counts at
+ * nought. */
+static struct cfs_vnode *plain_file(unsigned mapped, uint64_t size)
+{
+    g_rng = SEED + 99;
+    g_faults = false;
+    vnode();
+    struct cfs_vnode *v = g_vn.fs_priv;
+    g_mnt.fs_priv = &g_fs;
+    g_fs.failed = 0;
+    g_fs.sb.inode_count = 5;
+    g_vn.type = VNODE_REG;
+    g_vn.size = size;
+    g_vn.nlink = 0;
+    g_vn.pc.nr_dirty = 0;
+    v->snap_tag = 0;
+    g_snapshot = false;
+    g_tree_fails = false;
+    memset(g_map, 0, sizeof(g_map));
+    memset(g_map, 1, mapped);
+    g_ncuts = g_commits = g_tree_locks = g_prepares = g_inode_syncs = 0;
+    return v;
+}
+
+static bool cuts_are(unsigned n, const uint64_t *want)
+{
+    if (g_ncuts != n)
+        return false;
+    for (unsigned i = 0; i < n; i++)
+        if (g_cuts[i] != want[i])
+            return false;
+    return true;
+}
+
+/* CF36: a cut frees in steps counted from the end of the map, the inode stored and the transaction committed when
+ * the steps have filled it. A truncate lets the tree go after each such commit; a delete keeps it, because its vnode
+ * keeps no unmount away. A file with no more mapped than a step frees has no steps, and its inode is not made writable
+ * for any; a full transaction is committed after the last step all the same. */
+static void test_cut_steps(void)
+{
+    g_step = 16;
+
+    /* 60 blocks under a length of 1 TiB: the steps are the map's, three of them, and then the cut asked for. With no
+     * transaction full, nothing is committed and the tree is taken as often as a cut of one step takes it. */
+    g_full = false;
+    plain_file(60, 1ull << 40);
+    int rc = cfs_truncate(&g_vn, 5 * CFS_BLOCK);
+    EXPECT(rc == 0 && g_vn.size == 5 * CFS_BLOCK && g_locked == 0);
+    EXPECT(cuts_are(4, (const uint64_t[]){ 48, 32, 16, 5 }));
+    EXPECT(g_commits == 0 && g_inode_syncs == 1);
+    unsigned locks = g_tree_locks;
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0);
+
+    /* Every step filling the transaction: stored and committed after each and after the last, and the tree let go and
+     * taken again after each step's commit. */
+    g_full = true;
+    plain_file(60, 1ull << 40);
+    rc = cfs_truncate(&g_vn, 5 * CFS_BLOCK);
+    EXPECT(rc == 0 && g_vn.size == 5 * CFS_BLOCK && g_locked == 0);
+    EXPECT(cuts_are(4, (const uint64_t[]){ 48, 32, 16, 5 }));
+    EXPECT(g_commits == 4 && g_inode_syncs == 4);
+    EXPECT(g_tree_locks == locks + 3);
+    g_full = false;
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0);
+
+    /* The same file deleted: the same steps, one hold of the tree. */
+    g_full = true;
+    plain_file(60, 60 * CFS_BLOCK);
+    cfs_evict(&g_vn);
+    EXPECT(g_locked == 0 && g_live == 0 && g_fs.failed == 0 && g_fs.sb.inode_count == 4);
+    EXPECT(cuts_are(4, (const uint64_t[]){ 48, 32, 16, 0 }));
+    EXPECT(g_commits == 4 && g_inode_syncs == 3);
+    EXPECT(g_tree_locks == 1 && g_prepares == 4);
+
+    /* A transaction not full: the steps all the same, no commit between them. */
+    g_full = false;
+    plain_file(60, 60 * CFS_BLOCK);
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0 && cuts_are(4, (const uint64_t[]){ 48, 32, 16, 0 }));
+    EXPECT(g_commits == 0 && g_inode_syncs == 0 && g_tree_locks == 1 && g_prepares == 1);
+
+    /* Ten blocks under 1 TiB: no step, no inode made writable, and the commit a full transaction is owed. */
+    g_full = true;
+    plain_file(10, 1ull << 40);
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0 && cuts_are(1, (const uint64_t[]){ 0 }));
+    EXPECT(g_commits == 1 && g_prepares == 0 && g_tree_locks == 1);
+
+    g_step = 0;
+    g_full = false;
+}
+
+/* CF36: an inode a mount found with no name and more blocks than a step frees is released in steps, each stored in
+ * its slot and committed, and its slot is cleared and its record dropped with the last. */
+static void test_orphans_finish(void)
+{
+    g_step = 16;
+    g_full = true;
+    plain_file(40, 0);
+    uint64_t owed[1] = { OWED_INO };
+    g_fs.orphans = owed;
+    g_fs.nr_orphans = 1;
+    memset(&g_owed, 0, sizeof(g_owed));
+    g_owed.ino = OWED_INO;
+    g_owed.mode = 0100644;
+    g_owed.size = 1ull << 40;   /* 40 blocks of it mapped */
+    g_owed_set = true;
+    g_mnt.fs_priv = NULL;       /* the vnode is not this test's subject */
+    cfs_orphans_finish(&g_fs);
+    EXPECT(g_locked == 0 && g_fs.failed == 0 && g_fs.sb.inode_count == 4);
+    EXPECT(cuts_are(3, (const uint64_t[]){ 32, 16, 0 }));
+    EXPECT(g_commits == 3);
+    EXPECT(g_owed.ino == 0 && g_owed.mode == 0 && g_owed.size == 0);   /* the slot is empty */
+    g_owed_set = false;
+    g_fs.orphans = NULL;
+    g_fs.nr_orphans = 0;
+    cfs_evict(&g_vn);
+    EXPECT(g_live == 0);
+    g_step = 0;
+    g_full = false;
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "file_digest", test_digest },
         { "truncate_fails", test_truncate_fails },
+        { "cut_steps", test_cut_steps },
+        { "orphans_finish", test_orphans_finish },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }
