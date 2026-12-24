@@ -38,4 +38,7 @@ A caller who may not search the directory still learns nothing (`EACCES`).
 
 ## Validation
 
-@@VALIDATION@@
+- `tools/exists-first-probe.py`, QEMU TCG, 4 CPUs: PASS on x86-64 and AArch64, and PASS
+  with `--old` on both, where the part stops at `mkdir` of a directory that is there.
+- `make host-test` (x86-64, ASan and UBSan): PASS.
+- The probe's boot is the whole of `make test` on each architecture.
