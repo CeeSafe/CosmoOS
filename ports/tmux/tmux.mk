@@ -26,6 +26,9 @@ $(TMUX_TAR):
 # (ports/ncurses/ncurses.mk). No systemd, utempter or sixel.
 # -ffile-prefix-map keeps the build directory out of the binary (make
 # reproducible).
+# The archive has the parser that yacc makes, but configure asks for a yacc and
+# `make clean` removes the parser: YACC is a program that is there, and fails, and
+# the parser is taken from the archive again.
 $(TMUX_ELF): $(TMUX_TAR) $(LIBEVENT_A) $(NCURSES_A) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/tmux/tmux.mk
 	$(call log,TMUX,$(TMUX_VERSION) $(BB_TARGET))
 	$(Q)mkdir -p $(TMUX_SRC) $(TMUX_STAGE)/usr/bin
@@ -34,10 +37,11 @@ $(TMUX_ELF): $(TMUX_TAR) $(LIBEVENT_A) $(NCURSES_A) $(BB_LIBC) $(BB_BUILTINS) $(
 		CC=$(BB_CC) AR="$(AR)" CFLAGS="-O2 -ffile-prefix-map=$(TMUX_DIR)=tmux" \
 		LIBEVENT_CORE_CFLAGS="-I$(LIBEVENT_PREFIX)/include" LIBEVENT_CORE_LIBS="$(LIBEVENT_A)" \
 		LIBTINFOW_CFLAGS="-I$(NCURSES_PREFIX)/include/ncursesw -I$(NCURSES_PREFIX)/include" \
-		LIBTINFOW_LIBS="$(NCURSES_A)" PKG_CONFIG=/bin/true \
+		LIBTINFOW_LIBS="$(NCURSES_A)" PKG_CONFIG=/bin/true YACC=false \
 		--prefix=/usr --sysconfdir=/etc --disable-utf8proc --disable-systemd --disable-utempter \
 		--with-TERM=tmux-256color > $(TMUX_DIR)/configure.log 2>&1 || { tail -40 $(TMUX_DIR)/configure.log; exit 1; }
 	$(Q)$(MAKE) -s -C $(TMUX_SRC) clean > /dev/null
+	$(Q)tar -xzf $(TMUX_TAR) -C $(TMUX_SRC) --strip-components=1 tmux-$(TMUX_VERSION)/cmd-parse.c
 	$(Q)$(MAKE) -s -C $(TMUX_SRC) tmux > $(TMUX_DIR)/build.log 2>&1 || { tail -40 $(TMUX_DIR)/build.log; exit 1; }
 	$(Q)$(OBJCOPY) --strip-all --remove-section=.note --remove-section=.comment $(TMUX_SRC)/tmux $@
 
