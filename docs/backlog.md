@@ -52,8 +52,8 @@ Open lines (struck lines are not counted):
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
-| Virtualisation | 2 | 0 | 0 | 6 | 8 |
-| **all** | **44** | **23** | **46** | **109** | **222** |
+| Virtualisation | 1 | 0 | 0 | 6 | 7 |
+| **all** | **43** | **23** | **46** | **109** | **221** |
 
 ## Block devices
 
@@ -443,7 +443,7 @@ Open lines (struck lines are not counted):
 - **VIRT-9** nice-to-have, L. Nested virtualisation (after the VM state UAPI, VIRT-5).
 - **VIRT-7** nice-to-have, M. VM operations as submittable async-I/O.
 - **VIRT-8** nice-to-have, M. vGIC on GICv2 hosts.
-- **VIRT-10** correctness, M. The EL2 backend's self-check guest (paging off, a WFI at 0x80000000) sometimes takes a synchronous exception to VBAR_EL1 + 0x200 instead (`exited with rc 0 kind 3 pc 0x200 (wanted kind 7)`), after the same boot's check passed; `hv-disabled` then leaves the backend off and every virtualisation marker is missing. Twice on AArch64 CI (2026-10-21; 2026-11-21, main red on a documentation merge; flakes.md). Have the check report the guest's ESR_EL1, FAR_EL1 and the word at its ELR_EL1, then find what the guest fetched.
+- ~~**VIRT-10** correctness, M. The EL2 backend's self-check guest (paging off, a WFI at 0x80000000) sometimes takes a synchronous exception to VBAR_EL1 + 0x200 instead (`exited with rc 0 kind 3 pc 0x200 (wanted kind 7)`), after the same boot's check passed; `hv-disabled` then leaves the backend off and every virtualisation marker is missing. Twice on AArch64 CI (2026-10-21; 2026-11-21, main red on a documentation merge; flakes.md). Have the check report the guest's ESR_EL1, FAR_EL1 and the word at its ELR_EL1, then find what the guest fetched.~~ Found and fixed 2026-12-24 ([report](audit/2026-12-24-wfi-guests-report.md)): the `WFI` found an interrupt pending, did nothing, and the guest ran on into zeros.
 - **VIRT-11** test-infra, S. QEMU's multi-threaded TCG (11.1.3) corrupts nested SVM when two CPUs run guests at once: a VMRUN sometimes enters the guest with the host's own state (docs/testing/flakes.md, 2026-12-07), so `hv-guest-smp-pio` runs its two vCPUs on one host CPU under TCG and SVM's parallel entry is tested on no machine. Report it upstream with a minimal reproducer, or test on an AMD host.
 - **VIRT-12** correctness, S. An x86 nested page fault taken on the guest's own page-table walk (SVM EXITINFO1 bit 33; VMX exit qualification bit 8 clear) is decoded by `mmiodec.cee` as if the faulting instruction's operand were at that address; only a guest with page tables in MMIO meets it. The backends could mark such faults and leave them undecoded (design.md, VM4 §1). The same holds for a fault during an event's delivery (IDT-vectoring information valid; 2026-12-09, VIRT-13's test keeps the instruction at RIP register-only for it): the access was the delivery's push, not the instruction's.
 - ~~**VIRT-14** correctness, S. A Linux guest that a boot loader starts (so with no TSC rate on its command line) cannot measure its TSC under a nested hypervisor, where a read of the PIT, HPET or ACPI timer exits to the VM's owner and takes too long, and then waits for ever for a timer tick to measure the local APIC timer by (CeeVM's cosmoengine under Hyper-V, 2026-12-22: Alpine's ISO stops in its first second).~~ Done 2026-12-23 (`vmm-cpuid-tsc`): on an Intel host whose TSC runs at one rate a guest is told the rate in CPUID leaf 0x15 (`cpuid.cee`; design.md, "The TSC's rate"); `hv-guest-leaves` checks the leaf against the frequency MSR.
