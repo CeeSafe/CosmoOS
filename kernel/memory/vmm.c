@@ -1334,64 +1334,35 @@ void vm_space_switch(struct vm_space *prev, struct vm_space *next)
  * then are the frames freed. The caller has already unlinked or shrunk
  * the regions covering the range, so a fault in the window finds no
  * region and cannot repopulate a page about to be freed.
+ *
+ * What was never populated is stepped over an absent table at a time
+ * (arch_mmu_absent_span) rather than queried a page at a time, and is not
+ * shot down: a space's tables stay until it is destroyed, so no
+ * translation was ever made where there is none. The 8 MB stack
+ * reservation alone was 2,048 queries for a handful of frames, and 8 GiB
+ * of address space with two pages touched was 65,536 shootdowns.
+ *
+ * `dying`: vm_space_destroy has already invalidated the space's tag on
+ * every CPU that held it, and no CPU runs the space
+ * (docs/audit/next-subsystem-exit-space.md), so no chunk is shot down.
+ * Returns the pages it queried.
  */
-static void user_range_teardown(struct vm_space *space, vaddr_t base, size_t size)
-{
-    for (vaddr_t va = base; va < base + size; va += TEARDOWN_CHUNK_PAGES * PAGE_SIZE) {
-        size_t chunk = MIN((size_t)(TEARDOWN_CHUNK_PAGES * PAGE_SIZE), (size_t)(base + size - va));
-        struct page *frames[TEARDOWN_CHUNK_PAGES];
-        unsigned n = 0;
-
-        arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-        for (vaddr_t p = va; p < va + chunk; p += PAGE_SIZE) {
-            paddr_t pa;
-            if (!arch_mmu_query(&space->mmu, p, &pa, NULL, NULL, NULL))
-                continue;
-            struct page *page = phys_to_page(pa);
-            KASSERT(page != NULL);
-            frames[n++] = page;
-            frame_uncount(space, page);
-        }
-        int rc = arch_mmu_unmap(&space->mmu, va, chunk);
-        KASSERT(rc == 0);
-        spin_unlock_irqrestore(&space->lock, s);
-
-        user_shootdown(space, va, chunk);
-
-        /* The mapping's reference: the last one frees, and for a cache
-         * frame the cache's own is never the mapping's to drop. */
-        for (unsigned i = 0; i < n; i++)
-            pmm_page_put(frames[i]);
-    }
-}
-
-/*
- * A dying space's teardown (docs/audit/next-subsystem-exit-space.md).
- * vm_space_destroy has already invalidated the space's tag on every CPU
- * that held it, and no CPU runs the space, so none holds a translation
- * of it and none can make one: no chunk is shot down, and each chunk's
- * frames are freed as soon as it is unmapped. What was never populated
- * is stepped over an absent table at a time (arch_mmu_absent_span)
- * rather than queried a page at a time -- the 8 MB stack reservation
- * alone was 2,048 queries for a handful of frames, and with a shootdown
- * per 32-page chunk a teardown cost 5.7-18.1 ms. Returns the pages it
- * queried.
- */
-static uint64_t dying_range_teardown(struct vm_space *space, vaddr_t base, size_t size)
+static uint64_t user_range_teardown(struct vm_space *space, vaddr_t base, size_t size, bool dying)
 {
     uint64_t queried = 0;
     vaddr_t end = base + size, va = base;
     while (va < end) {
-        size_t absent = arch_mmu_absent_span(&space->mmu, va);
-        if (absent > PAGE_SIZE) {
-            va = absent >= (size_t)(end - va) ? end : va + absent;
-            continue;
-        }
         size_t chunk = MIN((size_t)(TEARDOWN_CHUNK_PAGES * PAGE_SIZE), (size_t)(end - va));
         struct page *frames[TEARDOWN_CHUNK_PAGES];
         unsigned n = 0;
 
         arch_irq_state_t s = spin_lock_irqsave(&space->lock);
+        size_t absent = arch_mmu_absent_span(&space->mmu, va);
+        if (absent > PAGE_SIZE) {
+            spin_unlock_irqrestore(&space->lock, s);
+            va = absent >= (size_t)(end - va) ? end : va + absent;
+            continue;
+        }
         for (vaddr_t p = va; p < va + chunk; p += PAGE_SIZE) {
             paddr_t pa;
             queried++;
@@ -1406,6 +1377,11 @@ static uint64_t dying_range_teardown(struct vm_space *space, vaddr_t base, size_
         KASSERT(rc == 0);
         spin_unlock_irqrestore(&space->lock, s);
 
+        if (!dying)
+            user_shootdown(space, va, chunk);
+
+        /* The mapping's reference: the last one frees, and for a cache
+         * frame the cache's own is never the mapping's to drop. */
         for (unsigned i = 0; i < n; i++)
             pmm_page_put(frames[i]);
         va += chunk;
@@ -1482,7 +1458,7 @@ uint64_t vm_space_destroy_counted(struct vm_space *space)
         size_t size = r->size;
         spin_unlock_irqrestore(&space->lock, s);
 
-        queried += dying_range_teardown(space, base, size);
+        queried += user_range_teardown(space, base, size, true);
         region_put(r);
     }
     /* Every frame this space populated has been handed back: the loop
@@ -1985,7 +1961,7 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
                 list_remove(&r->link);
                 space->mapped_pages -= npages;
                 spin_unlock_irqrestore(&space->lock, s);
-                user_range_teardown(space, (vaddr_t)base, size);
+                user_range_teardown(space, (vaddr_t)base, size, false);
                 kmem_cache_free(g_region_cache, r);
                 return rc;
             }
@@ -2115,7 +2091,7 @@ out:
     spin_unlock_irqrestore(&space->lock, s);
 
     if (rc == 0 && nr > 0) {
-        user_range_teardown(space, (vaddr_t)base, size);
+        user_range_teardown(space, (vaddr_t)base, size, false);
         file_hold_release(space);
     }
     regions_put_all(&gone);
@@ -2227,7 +2203,7 @@ int vm_user_remap(struct vm_space *space, uint64_t base, size_t old_size, size_t
 
         /* Faults on the tail find the claim and install nothing; nothing
          * else can map the range while it is linked and claimed. */
-        user_range_teardown(space, (vaddr_t)(base + new_size), old_size - new_size);
+        user_range_teardown(space, (vaddr_t)(base + new_size), old_size - new_size, false);
 
         s = spin_lock_irqsave(&space->lock);
         list_remove(&tail->link);   /* the range is now genuinely free */
@@ -2399,7 +2375,7 @@ static int map_replace(struct vm_space *space, struct vm_region *fresh)
      * Faults on the range meanwhile find `fresh` and its claim, and
      * install nothing.
      */
-    user_range_teardown(space, (vaddr_t)base, size);
+    user_range_teardown(space, (vaddr_t)base, size, false);
 
     /*
      * Release the claim across the WHOLE RANGE, not through `fresh`.
@@ -3181,7 +3157,7 @@ void vm_user_unmap_tag(struct vm_space *space, uint64_t tag)
         if (r == NULL)
             break;   /* no more of this attach's regions */
 
-        user_range_teardown(space, (vaddr_t)base, size);
+        user_range_teardown(space, (vaddr_t)base, size, false);
         file_hold_release(space);
 
         s = spin_lock_irqsave(&space->lock);

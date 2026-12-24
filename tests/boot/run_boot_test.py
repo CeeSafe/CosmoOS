@@ -557,6 +557,11 @@ LINUXTEST_MARKERS = [
     r"^lxdev: maps ok$",
     r"^lxdev: settings ok$",
     r"^lxdev: ok$",
+    # lxbig: programs over 16 MiB, address space, thousands of descriptors.
+    r"^lxbig: program ok$",
+    r"^lxbig: space ok$",
+    r"^lxbig: files ok$",
+    r"^lxbig: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves
