@@ -107,6 +107,29 @@ once the transaction is abandoned (`-EIO`): all three are write-backs
 that could only fail. Under `CONFIG_DEBUG` a write-back that fails
 `-EFBIG` or `-EROFS` anyway panics naming the inode and the page.
 
+**A write-back costs what it changes, not what the file has.** Until
+2026-12-23 each `set_extent` read the inode's whole map into memory,
+changed it and stored it again, and the checks before it walked the chain
+to count its runs, so every record of a long file paid for all the records
+before it (backlog CFS-36). Now the common case touches one place:
+
+- `placeOf` finds the run a block belongs to, and the chain block that
+  holds it, by walking block counts: each chain block's buffer remembers
+  how many valid runs it holds (`cfs_buf.runs`, counted and checked once
+  when the block is first used, dropped with the buffer).
+- `setExtentInBlock` makes the change (`putRun`, the same function the
+  whole map goes through) on that chain block's runs alone, when the block
+  and those before it are already this transaction's own copies, the range
+  ends before the next block's first run, and what comes out fits.
+- Lookups (`cfs_map`, `cfs_map_ext`) use the same walk.
+
+Anything else -- a block still to be copied for this transaction, a full
+one, a place before the chain -- takes the old way through the whole map,
+which stays the definition of the result: `test_cfsdata`'s "a long file"
+holds both to one model of the file. What remains proportional to the file
+is one step per 253 runs on the way to the place, and the copy of the chain
+that the first change in a transaction makes.
+
 One path is known to cost more than its charge. A page in a compressed
 record that leaves the record incompressible has the record dropped and
 written again as eight plain blocks (`record_write`'s plain fallback),

@@ -38,6 +38,7 @@ extern "C" {
     struct cfs_buf {
         blkno: u64;
         data: *mut u8;
+        runs: u16;
     }
     struct cfs_extent {
         start: u64;
@@ -68,6 +69,7 @@ extern "C" {
     fn cfs_direct_valid(fs: *cfs, inode: *cfs_inode) -> bool;
     fn cfs_buf_get(fs: *mut cfs, blkno: u64, kind: u32, out: *mut *mut cfs_buf) -> i32;
     fn cfs_buf_put(fs: *mut cfs, b: *mut cfs_buf);
+    fn cfs_buf_mark_dirty(fs: *mut cfs, b: *mut cfs_buf);
     fn cfs_buf_hdr(b: *mut cfs_buf) -> *mut cfs_mhdr;
     fn cfs_prep_meta(fs: *mut cfs, p: *mut cfs_prep, n: u32) -> i32;
     fn cfs_prep_release(fs: *mut cfs, p: *mut cfs_prep);
@@ -388,6 +390,8 @@ unsafe fn extentsStore(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, 
         let take = if (left < CFS_EXTENTS_PER_BLOCK) left else CFS_EXTENTS_PER_BLOCK;
         memset(eb as *mut void, 0, CFS_EXTENTS_PER_BLOCK as usize * EXT);
         memcpy(eb as *mut void, at(ext, rest) as *void, take as usize * EXT);
+        let filled = Ptr.toBorrowMut(b);
+        filled.runs = truncate<u16>(take);
         rest += take;
         left -= take;
         if (j + 1 == need) {
@@ -404,11 +408,7 @@ unsafe fn extentsStore(fs: *mut cfs, inp: *mut cfs_inode, ext: *mut cfs_extent, 
     }
     cfs_prep_release(fs, prep); // nothing, unless a kept block needed no copy after all
     kfree(w as *mut void);
-    let f = Ptr.toBorrowMut(fs);
-    let stores = Ptr.toBorrow(borrow mut f.map_stores as *mut u64 as *AtomicU64);
-    stores.storeWith(f.map_stores.wrappingAdd(1), StoreOrdering.Release);
-    f.last_store_in = inp as *cfs_inode;
-    f.last_store_n = n;
+    noteStore(fs, inp as *cfs_inode, n);
     return 0;
 }
 
@@ -436,17 +436,135 @@ unsafe fn extentsCount(fs: *mut cfs, inp: *cfs_inode, out: *mut u32) -> i32 {
         if (rc != 0) {
             return rc;
         }
-        let eb = ebExt(b);
-        i = 0;
-        while (i < CFS_EXTENTS_PER_BLOCK && extCount(run(eb, i).count) != 0) {
-            k += 1;
-            i += 1;
-        }
+        let known = Ptr.toBorrow(b as *cfs_buf).runs as u32;
+        k += if (known != 0) known else ebCount(b);
         next = ebNext(b).read();
         cfs_buf_put(fs, b);
     }
     out.write(k);
     return 0;
+}
+
+// ---- One block of the chain ----
+//
+// A file written for a long time has thousands of runs, and gathering them all to look at one, or to add one, made each
+// record cost more the larger the file was (CFS-36). A block of the chain is checked once and remembers how many runs
+// it has (cfs_buf's `runs`), so finding the block that holds a place in the file looks at its first and last run, and
+// a change that stays inside that block changes that block alone.
+//
+// Whatever is out of the ordinary -- a damaged chain, a read that fails, a block without runs -- is left to
+// extentsLoad, whose answer is the one there always was.
+
+/// The runs in a block of the chain: up to the first empty slot.
+/// Safety: `b` holds an extents block.
+unsafe fn ebCount(b: *mut cfs_buf) -> u32 {
+    let eb = ebExt(b);
+    var i: u32 = 0;
+    while (i < CFS_EXTENTS_PER_BLOCK && extCount(run(eb, i).count) != 0) {
+        i += 1;
+    }
+    return i;
+}
+
+/// The runs in a block of the chain, each checked the first time it is asked; 0 for none, or ones that are not right.
+/// Safety: as extentsLoad; `b` a held extents block.
+unsafe fn ebRuns(fs: *mut cfs, b: *mut cfs_buf) -> u32 {
+    let k = Ptr.toBorrowMut(b);
+    if (k.runs == 0) {
+        let n = ebCount(b);
+        k.runs = if (cfs_extents_valid(fs as *cfs, ebExt(b) as *cfs_extent, n)) truncate<u16>(n) else 0;
+    }
+    return k.runs as u32;
+}
+
+/// The last logical block a run covers, and one.
+fn runEnd(e: borrow cfs_extent) -> u64 => e.lblk as u64 + extCount(e.count) as u64;
+
+/// Where a logical block belongs in the chain.
+struct Place {
+    b: *mut cfs_buf; // held: the last block whose first run is at or before it
+    n: u32;          // that block's runs
+    total: u32;      // the inode's
+    after: u64;      // the first logical block of the chain's next block, or 2^32
+    ours: bool;      // it and every block before it are this transaction's copies already
+}
+
+/// Find the place of `lblk` in the chain, the whole chain looked over as extentsLoad checks it. False when the place is
+/// before the chain's first run, or anything is out of the ordinary: nothing is held then.
+/// Safety: as extentsLoad; the direct runs were checked (cfs_direct_valid).
+unsafe fn placeOf(fs: *mut cfs, inp: *cfs_inode, lblk: u64, p: borrow mut Place) -> bool {
+    p.b = 0 as *mut cfs_buf;
+    p.n = 0;
+    p.total = 0;
+    p.after = 1u64 << 32;
+    p.ours = false;
+    var end: u64 = 0;
+    let direct = directOf(inp);
+    while (p.total < CFS_DIRECT && extCount(run(direct, p.total).count) != 0) {
+        end = runEnd(run(direct, p.total));
+        p.total += 1;
+    }
+    var next = Ptr.toBorrow(inp).indirect;
+    var chain: u32 = 0;
+    var ours = true;
+    var good = true;
+    while (next != 0 && good) {
+        var b = 0 as *mut cfs_buf;
+        chain += 1;
+        if (chain > CFS_PREP_MAX || cfs_buf_get(fs, next, CFS_KIND_EXTENTS, borrow mut b as *mut *mut cfs_buf) != 0) {
+            good = false;
+            break;
+        }
+        let n = ebRuns(fs, b);
+        let eb = ebExt(b);
+        good = n != 0 && run(eb, 0).lblk as u64 >= end;
+        ours = ours && Ptr.toBorrow(cfs_buf_hdr(b) as *cfs_mhdr).generation == Ptr.toBorrow(fs as *cfs).gen;
+        next = ebNext(b).read();
+        if (good) {
+            end = runEnd(run(eb, n - 1));
+            p.total += n;
+        }
+        if (good && run(eb, 0).lblk as u64 <= lblk) {
+            if (!p.b.isNull()) {
+                cfs_buf_put(fs, p.b);
+            }
+            p.b = b;
+            p.n = n;
+            p.ours = ours;
+        } else {
+            if (good && p.after > run(eb, 0).lblk as u64) {
+                p.after = run(eb, 0).lblk as u64;
+            }
+            cfs_buf_put(fs, b);
+        }
+    }
+    good = good && p.total <= cfs_max_extents(fs as *cfs);
+    if (!good && !p.b.isNull()) {
+        cfs_buf_put(fs, p.b);
+        p.b = 0 as *mut cfs_buf;
+    }
+    return !p.b.isNull();
+}
+
+@constant
+fn nowhere() -> Place => Place { b: 0 as *mut cfs_buf, n: 0, total: 0, after: 0, ours: false };
+
+/// The run of a block of the chain that covers `lblk`, or null for a hole.
+/// Safety: `b` holds `n` checked runs, `n` not 0.
+unsafe fn runAt(b: *mut cfs_buf, n: u32, lblk: u64) -> *mut cfs_extent {
+    let eb = ebExt(b);
+    var lo: u32 = 0; // the last run that starts at or before lblk is in [lo, hi)
+    var hi = n;
+    while (hi - lo > 1) {
+        let mid = lo + (hi - lo) / 2;
+        if (run(eb, mid).lblk as u64 <= lblk) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let e = run(eb, lo);
+    return if (lblk >= e.lblk as u64 && lblk < runEnd(e)) at(eb, lo) else 0 as *mut cfs_extent;
 }
 
 // ---- Lookups ----
@@ -465,6 +583,13 @@ unsafe fn map(fs: *mut cfs, inp: *cfs_inode, lblk: u64, pblk: *mut u64) -> i32 {
     }
     if (Ptr.toBorrow(inp).indirect == 0) {
         return 0;
+    }
+    var p = nowhere();
+    if (placeOf(fs, inp, lblk, mut p)) {
+        let e = runAt(p.b, p.n, lblk);
+        let found = if (e.isNull()) 0 else mapBlock(e, 1, lblk, pblk);
+        cfs_buf_put(fs, p.b);
+        return found;
     }
     var ext = 0 as *mut cfs_extent;
     var n: u32 = 0;
@@ -495,6 +620,15 @@ unsafe fn mapExt(fs: *mut cfs, inp: *cfs_inode, lblk: u64, out: *mut cfs_extent)
     }
     if (Ptr.toBorrow(inp).indirect == 0) {
         return 0;
+    }
+    var p = nowhere();
+    if (placeOf(fs, inp, lblk, mut p)) {
+        let e = runAt(p.b, p.n, lblk);
+        if (!e.isNull()) {
+            extCopy(out, e as *cfs_extent);
+        }
+        cfs_buf_put(fs, p.b);
+        return if (e.isNull()) 0 else 1;
     }
     var ext = 0 as *mut cfs_extent;
     var n: u32 = 0;
@@ -562,60 +696,35 @@ unsafe fn noteFreed(f: borrow mut Freed, blk: u64) -> bool {
     return true;
 }
 
-/// Put `ne` into the map, displacing whatever covered its logical range. A plain run that overlaps is split; a
-/// compressed record that overlaps is displaced whole and its blocks freed, because a record is one object and half of
-/// one is nothing. Records are aligned to CFS_RECORD_BLOCKS and so is every range written over them, so a record that
-/// hangs out of the range is a map this code did not write: it is refused rather than half-freed.
+/// `n` runs of `ext` copied to `out` with the run `nep` put in, displacing whatever covered its logical range; `m` counts
+/// what is in `out`, at most `n` + 2. A plain run that overlaps is split; a compressed record that overlaps is displaced
+/// whole, because a record is one object and half of one is nothing. Records are aligned to CFS_RECORD_BLOCKS and so is
+/// every range written over them, so a record that hangs out of the range is a map this code did not write: -EIO, rather
+/// than half-freed.
 ///
-/// Blocks that stop being referenced are freed here, except for the one block a single-block write replaces, which the
-/// caller frees after its own bookkeeping (that is what `old` is for).
-/// Safety: as extentsLoad; `inp` writable; `nep` a run; `old` null or writable.
-@export("cfs_set_extent")
-unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *mut u64) -> i32 {
-    var rc = setExtentFault(fs);
-    if (rc != 0) {
-        return rc;
-    }
+/// Displaced blocks are noted in `freed`, except for the one block a single-block write replaces, which the caller frees
+/// after its own bookkeeping (that is what `old` is for).
+/// Safety: `ext` holds `n` runs, `out` room for `n` + 2; `nep` a run; `old` null or writable.
+unsafe fn putRun(
+    ext: *mut cfs_extent,
+    n: u32,
+    nep: *cfs_extent,
+    out: *mut cfs_extent,
+    m: borrow mut u32,
+    freed: borrow mut Freed,
+    old: *mut u64,
+) -> i32 {
     let lblk = Ptr.toBorrow(nep).lblk as u64;
     let count = extCount(Ptr.toBorrow(nep).count) as u64;
-    if (lblk + count > (1u64 << 32)) {
-        return -EFBIG;
-    }
-    var ext = 0 as *mut cfs_extent;
-    var n: u32 = 0;
-    rc = extentsLoad(fs, inp as *cfs_inode, borrow mut ext as *mut *mut cfs_extent, borrow mut n as *mut u32);
-    if (rc != 0) {
-        return rc;
-    }
-    if (!old.isNull()) {
-        old.write(0);
-    }
-    let out = kmalloc((n as usize + 2) * EXT, 0) as *mut cfs_extent;
-    // Displaced blocks are noted here and released only once the new map is stored. Releasing them as they are found
-    // would hand them to the next commit while the inode still pointed at them, if storing the map then failed -- and a
-    // block freed while something references it is the one mistake this filesystem must never make. A range of
-    // `count` logical blocks displaces at most `count` physical ones: a plain run uses one each, and a record uses
-    // fewer than it covers.
-    var freed = Freed { blk: kmalloc(count as usize * 8, 0) as *mut u64, n: 0, cap: count };
-    if (out.isNull() || freed.blk.isNull()) {
-        kfree(out as *mut void);
-        kfree(freed.blk as *mut void);
-        kfree(ext as *mut void);
-        return -ENOMEM;
-    }
-    var m: u32 = 0;
-    var placed = false;
     let end = lblk + count;
+    var placed = false;
+    m = 0;
     for (i in 0u32..n) {
-        if (rc != 0) {
-            break;
-        }
         let e = run(ext, i);
-        let ecount = extCount(e.count) as u64;
         let elblk = e.lblk as u64;
-        let eend = elblk + ecount;
+        let eend = runEnd(e);
         if (!placed && lblk < elblk) {
-            extCopy(at(out, m), nep as *cfs_extent);
+            extCopy(at(out, m), nep);
             m += 1;
             placed = true;
         }
@@ -626,8 +735,7 @@ unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *m
         }
         if (extCompressed(e.count)) {
             if (elblk < lblk || eend > end) {
-                rc = -EIO; // a record straddling the range: not ours to cut
-                continue;
+                return -EIO; // a record straddling the range: not ours to cut
             }
             var k: u32 = 0;
             while (k < extPsize(e.count) && noteFreed(mut freed, e.start.wrappingAdd(k as u64))) {
@@ -641,7 +749,7 @@ unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *m
             m += 1;
         }
         if (!placed) {
-            extCopy(at(out, m), nep as *cfs_extent);
+            extCopy(at(out, m), nep);
             m += 1;
             placed = true;
         }
@@ -660,12 +768,111 @@ unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *m
             m += 1;
         }
     }
-    if (rc == 0) {
-        if (!placed) {
-            extCopy(at(out, m), nep as *cfs_extent); // beyond every run
-            m += 1;
+    if (!placed) {
+        extCopy(at(out, m), nep); // beyond every run
+        m += 1;
+    }
+    m = extentsMerge(out, m);
+    return 0;
+}
+
+/// A map was stored: `n` runs, for whoever counts them (cosmofs_file.cee's noteRuns).
+/// Safety: as extentsLoad.
+unsafe fn noteStore(fs: *mut cfs, inp: *cfs_inode, n: u32) {
+    let f = Ptr.toBorrowMut(fs);
+    let stores = Ptr.toBorrow(borrow mut f.map_stores as *mut u64 as *AtomicU64);
+    stores.storeWith(f.map_stores.wrappingAdd(1), StoreOrdering.Release);
+    f.last_store_in = inp;
+    f.last_store_n = n;
+}
+
+/// Put `nep` into the one block of the chain it belongs in, when nothing else has to change: that block and those before
+/// it are this transaction's copies (a chain is linked forward, so a block that moves moves the ones before it), the
+/// run ends before the next block's first, and the block has the room. 1 when it is done, 0 when it is not that simple
+/// and nothing was changed, or an error, and nothing was changed either.
+/// Safety: as setExtent; `nep` and `count` as there.
+unsafe fn setExtentInBlock(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, count: u64, old: *mut u64) -> i32 {
+    var p = nowhere();
+    let lblk = Ptr.toBorrow(nep).lblk as u64;
+    if (Ptr.toBorrow(inp as *cfs_inode).indirect == 0 || !cfs_direct_valid(fs as *cfs, inp as *cfs_inode) ||
+        !placeOf(fs, inp as *cfs_inode, lblk, mut p)) {
+        return 0;
+    }
+    let simple = p.ours && lblk + count <= p.after;
+    let out = (if (simple) kmalloc((p.n as usize + 2) * EXT, 0) else 0 as *mut void) as *mut cfs_extent;
+    var freed = Freed {
+        blk: (if (simple) kmalloc(count as usize * 8, 0) else 0 as *mut void) as *mut u64,
+        n: 0,
+        cap: count,
+    };
+    var rc = if (simple && (out.isNull() || freed.blk.isNull())) -ENOMEM else 0;
+    if (simple && rc == 0) {
+        let eb = ebExt(p.b);
+        var m: u32 = 0;
+        rc = putRun(eb, p.n, nep, out, mut m, mut freed, old);
+        if (rc == 0 && m <= CFS_EXTENTS_PER_BLOCK && p.total - p.n + m <= cfs_max_extents(fs as *cfs)) {
+            memset(eb as *mut void, 0, CFS_EXTENTS_PER_BLOCK as usize * EXT);
+            memcpy(eb as *mut void, out as *void, m as usize * EXT);
+            let filled = Ptr.toBorrowMut(p.b);
+            filled.runs = truncate<u16>(m);
+            cfs_buf_mark_dirty(fs, p.b);
+            noteStore(fs, inp as *cfs_inode, p.total - p.n + m);
+            for (k in 0u64..freed.n) {
+                cfs_free_block_deferred(fs, freed.blk.add(k as usize).read());
+            }
+            rc = 1;
         }
-        m = extentsMerge(out, m);
+    }
+    kfree(freed.blk as *mut void);
+    kfree(out as *mut void);
+    cfs_buf_put(fs, p.b);
+    return rc;
+}
+
+/// Put `ne` into the map, as putRun does. Blocks that stop being referenced are freed here, except the one in `old`.
+/// Safety: as extentsLoad; `inp` writable; `nep` a run; `old` null or writable.
+@export("cfs_set_extent")
+unsafe fn setExtent(fs: *mut cfs, inp: *mut cfs_inode, nep: *cfs_extent, old: *mut u64) -> i32 {
+    var rc = setExtentFault(fs);
+    if (rc != 0) {
+        return rc;
+    }
+    let count = extCount(Ptr.toBorrow(nep).count) as u64;
+    if (Ptr.toBorrow(nep).lblk as u64 + count > (1u64 << 32)) {
+        return -EFBIG;
+    }
+    if (!old.isNull()) {
+        old.write(0);
+    }
+    rc = setExtentInBlock(fs, inp, nep, count, old);
+    if (rc != 0) {
+        return if (rc > 0) 0 else rc;
+    }
+    if (!old.isNull()) {
+        old.write(0);
+    }
+    var ext = 0 as *mut cfs_extent;
+    var n: u32 = 0;
+    rc = extentsLoad(fs, inp as *cfs_inode, borrow mut ext as *mut *mut cfs_extent, borrow mut n as *mut u32);
+    if (rc != 0) {
+        return rc;
+    }
+    let out = kmalloc((n as usize + 2) * EXT, 0) as *mut cfs_extent;
+    // Displaced blocks are noted here and released only once the new map is stored. Releasing them as they are found
+    // would hand them to the next commit while the inode still pointed at them, if storing the map then failed -- and a
+    // block freed while something references it is the one mistake this filesystem must never make. A range of
+    // `count` logical blocks displaces at most `count` physical ones: a plain run uses one each, and a record uses
+    // fewer than it covers.
+    var freed = Freed { blk: kmalloc(count as usize * 8, 0) as *mut u64, n: 0, cap: count };
+    if (out.isNull() || freed.blk.isNull()) {
+        kfree(out as *mut void);
+        kfree(freed.blk as *mut void);
+        kfree(ext as *mut void);
+        return -ENOMEM;
+    }
+    var m: u32 = 0;
+    rc = putRun(ext, n, nep, out, mut m, mut freed, old);
+    if (rc == 0) {
         rc = extentsStore(fs, inp, out, m);
         if (rc == 0) {
             for (k in 0u64..freed.n) {

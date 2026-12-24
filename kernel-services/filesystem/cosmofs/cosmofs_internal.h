@@ -28,7 +28,7 @@ struct cfs_buf {
     struct list_node link;
     uint64_t blkno;
     uint8_t *data;          /* CFS_BLOCK bytes, DMA-able */
-    bool dirty;
+    bool dirty; uint16_t runs;   /* runs: a map block's, once checked (cosmofs_data.cee), else 0 */
     unsigned refs;
 };
 
