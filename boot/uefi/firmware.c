@@ -1,11 +1,7 @@
 /*
- * firmware.c - What the firmware offers the kernel besides tables: a seed
- * from EFI_RNG_PROTOCOL and the time from GetTime (boot protocol v10;
- * docs/boot/design.md, "Firmware seed and time").
- *
- * Both are read just before ExitBootServices, after every allocation, so
- * the time is as late as the loader can make it. Neither is required: a
- * firmware without them leaves the fields zero, and says so.
+ * firmware.c - What the firmware offers the kernel besides tables: a seed from EFI_RNG_PROTOCOL and the time from
+ * GetTime (boot protocol v10; docs/boot/design.md, "Firmware seed and time"). Both are read just before
+ * ExitBootServices, after every allocation, so the time is late. A firmware without them leaves zeros, and says so.
  */
 
 #include "loader.h"
@@ -66,7 +62,11 @@ static void fw_seed(struct cosmoboot_info *info)
         lputs("firmware: no EFI_RNG_PROTOCOL: no seed\n");
         return;
     }
+    /* The firmware's network timers ask the same device, and edk2's driver for it waits for ever for the outer of two
+     * requests at once: they are held off (docs/testing/flakes.md, "The kernel stopped in the firmware's RNG call"). */
+    UINTN level = g_bs->RaiseTPL(16);
     st = rng->GetRNG(rng, NULL, COSMOBOOT_FW_SEED_MAX, info->fw_seed);
+    g_bs->RestoreTPL(level);
     if (EFI_ERROR(st)) {
         memset(info->fw_seed, 0, sizeof(info->fw_seed));
         lprintf("firmware: EFI_RNG_PROTOCOL failed (0x%llx): no seed\n", (unsigned long long)st);

@@ -156,8 +156,8 @@ typedef EFI_STATUS (EFIAPI *EFI_IMAGE_EXIT)(EFI_HANDLE ImageHandle, EFI_STATUS E
 typedef struct {
     EFI_TABLE_HEADER Hdr;
 
-    void *RaiseTPL;
-    void *RestoreTPL;
+    UINTN (EFIAPI *RaiseTPL)(UINTN NewTpl);   /* 16, TPL_NOTIFY: no event's function runs, the timers' included */
+    void (EFIAPI *RestoreTPL)(UINTN OldTpl);
 
     EFI_ALLOCATE_PAGES AllocatePages;
     EFI_FREE_PAGES     FreePages;
