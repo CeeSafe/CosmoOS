@@ -5611,10 +5611,20 @@ verified-boot key. Nothing between them: no `cosmoboot-uefi v1`, no
 reached the serial port. The job's six other ESP boots (`esp-install`
 to `esp-absent`) each have the loader's lines. The previous run's same
 job, on `c954c788` (the same code; only the report differs), passed.
-Nothing the PR changes runs before the kernel. Not attributed. What to
-look at next: whether the loader's console output goes through the
-firmware's `ConOut` alone, and what decides whether that includes the
-serial terminal on a boot from a just-rewritten ESP.
+Nothing the PR changes runs before the kernel.
+
+**Second sighting and cause, 2026-12-24:** CI run 51519943632 (PR #642),
+`build, boot, analyze (x86_64, boots)`, `test-guard`: `missing marker
+/^cosmoboot-uefi v\d+/` and seven more, the same gap, in a boot that
+passed all else. The gap also holds the lines after the firmware is let
+go, which the loader writes to COM1 itself, so it was not the firmware's
+`ConOut`: the loader had found no port. It tests one by putting it in
+loopback, writing a byte and reading it back, and the firmware reads the
+port for typing from a timer. One that ran between the two took the byte.
+The port then counted as absent, and stayed in loopback, which swallowed
+the firmware's own output too. The timers are held off for the test since
+`loader-serial`; `tools/loader-serial-probe.py --old` shows it in seconds
+([report](../audit/2026-12-24-loader-serial-report.md)).
 
 ## `test-be`'s `be-space` boot on an encrypted root out of time, 2026-10-24
 

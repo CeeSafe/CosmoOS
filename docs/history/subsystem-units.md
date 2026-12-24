@@ -4663,3 +4663,8 @@ See the [history index](README.md).
     so a signal that all the living threads block stays pending.
   - `tools/dead-threads-probe.py`.
   - Backlog LX-25. Report: `docs/audit/2026-12-24-dead-threads-report.md`.
+- **The loader's lost lines** (2026-12-24, `loader-serial`):
+  - The loader holds the firmware's timers off while it tests COM1, and leaves loopback
+    whatever the test says: a timer took the byte, and every line of that boot's was lost.
+  - `tools/loader-serial-probe.py`.
+  - Backlog BOOT-17. Report: `docs/audit/2026-12-24-loader-serial-report.md`.
