@@ -4553,6 +4553,12 @@ See the [history index](README.md).
     for ordinary users.
   - `lxcalls`, part `others`; `test_vfs`; `tools/exists-first-probe.py`.
   - Backlog VFS-16. Report: `docs/audit/2026-12-24-exists-first-report.md`.
+- **The boot that stopped in the firmware** (2026-12-24, `firmware-rng`):
+  - The loader asks for random numbers with the firmware's timers held off:
+    one that asked too, in the middle, left edk2's driver waiting for ever.
+    Thirteen sightings since October, in any test.
+  - `tools/firmware-rng-probe.py`, on both architectures.
+  - Backlog BOOT-16. Report: `docs/audit/2026-12-24-firmware-rng-report.md`.
 - **An exit is told after its handles are closed** (2026-12-24, `exit-handles`):
   - `process_last_thread_gone` closes the handle table before `EXITED` is published
     (P40). A parent could collect a child whose locks, ports and pipes were still held.
