@@ -1446,11 +1446,19 @@ int process_exec_images(const struct process_image *exe, const struct process_im
 /* --- exit --- */
 
 /* p->lock held. The calling thread is leaving: run the personality's hook
- * (outside the lock, so the caller does it first), count it out. */
-static void leaving_locked(struct process *p)
+ * (outside the lock, so the caller does it first), count it out. It takes no
+ * more signals, though it is on the list until it is reaped; one of the
+ * process's that it was woken for is another thread's now. */
+static void leaving_locked(struct process *p, struct thread *self)
 {
     if (p->nr_live > 0)
         p->nr_live--;
+    uint64_t left = p->sig_shared_pending & ~self->sig_blocked;
+    self->sig_blocked = ~0ull;
+    struct thread *t;
+    if (left != 0)
+        list_for_each_entry(t, &p->threads, proc_link)
+            sched_wake(t);
 }
 
 void process_exit(int status)
@@ -1466,7 +1474,7 @@ void process_exit(int status)
         p->state = PROCESS_EXITING;
         p->exit_status = status;
     }
-    leaving_locked(p);
+    leaving_locked(p, self);
     /* Every other thread leaves at its next return to user mode or
      * killable wait: process_kill_pending is true from here. */
     struct thread *t;
@@ -1505,7 +1513,7 @@ void process_thread_exit(int status)
     if (p->pers->thread_exit)
         p->pers->thread_exit(self);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    leaving_locked(p);
+    leaving_locked(p, self);
     bool last = p->nr_live == 0;
     if (last && p->state == PROCESS_RUNNING) {
         p->state = PROCESS_EXITING;

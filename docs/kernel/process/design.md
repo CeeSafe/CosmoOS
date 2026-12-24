@@ -812,6 +812,9 @@ struct process { ... struct sigaction_k *sigactions; uint64_t shared_pending; ..
   were treated as ignored, a recorded deviation and the audit's HIGH;
   the job-control unit closed it, and their default now stops the
   process -- see "Stopping" below.*
+  A thread that has left blocks every signal (`leaving_locked`): it is
+  on the process's list until it is reaped, and is not one of those that
+  may take one.
 - **Delivery.** `signal_pending()` is true when the calling thread has a
   deliverable signal (pending and not blocked, or the process is
   exiting); the killable waits check it where they checked the kill flag.
