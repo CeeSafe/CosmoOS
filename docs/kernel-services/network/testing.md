@@ -230,6 +230,13 @@ fill exactly `PIPE_SIZE` then `-EAGAIN` with `WRITABLE` clear, the
 read end is `READABLE`, and after the write end is released `HANGUP`
 with the rest of the bytes then 0; the console is `WRITABLE` and
 refuses `set_nonblock` with `-EOPNOTSUPP`.
+Its options also cork the connection (`TCP_CORK`): two sends stay back and
+arrive as one when the cork goes, a cork that stays on holds for 200 ms (at
+least 190 are asked for, since the first data's time is the client's) and no
+longer, and `TCP_NODELAY` sends what it holds. `lxtest`'s `cork_test` asks the
+same through the Linux calls, and that a `close` does not wait.
+`tools/tcp-cork-probe.py` shows both faults: the option refused, and a cork
+that nothing ends.
 
 **The socket's pending error** (invariant N21,
 `docs/audit/next-subsystem-socket-verdict.md`). Four tests, because four

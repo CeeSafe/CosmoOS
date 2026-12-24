@@ -732,6 +732,22 @@ Not done (backlog NET-8): timestamps, ECN, CUBIC, a sender's Nagle, and
 telling a reordered segment from a lost one (one segment in a hundred 3 ms
 late halves the window as a loss does).
 
+### Corking
+
+Every send leaves at once here, so a program that writes a head and then a
+file sends the head as a segment of its own. `TCP_CORK` (NET-36) is how it
+asks for one: nginx sets it around `sendfile` when `tcp_nopush` is on, as in
+the configuration that Debian and Ubuntu install, and closed the connection
+without an answer where the option was refused.
+
+With the cork on, `outputLocked` keeps back the last bytes queued while they
+are less than a segment (`corked`). They leave when the option is cleared,
+when `TCP_NODELAY` is set, when the connection is closed or shut down, when
+more fills the segment, or 200 ms after they began to wait, which is Linux's
+bound too. The delayed acknowledgement's timer keeps that time: it runs
+`outputLocked` anyway, and is started for what is left of the 200 ms when no
+acknowledgement is owed. What was sent before is sent again without asking.
+
 ### Out-of-order reassembly
 
 A segment inside the window but beyond `rcv_nxt` is kept

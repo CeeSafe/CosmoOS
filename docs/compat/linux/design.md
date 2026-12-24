@@ -253,7 +253,7 @@ flowinfo, 16-byte address, scope) to `struct netaddr` and back (output
 length honoured, full size reported). `setsockopt` and `getsockopt`
 take the native `SYS_setsockopt`'s options with the same numbers
 (`ksock_setopt`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0,
-`SO_SNDBUF`, `SO_RCVBUF`, `TCP_NODELAY`, the keepalive timings,
+`SO_SNDBUF`, `SO_RCVBUF`, `TCP_NODELAY`, `TCP_CORK`, the keepalive timings,
 `IPV6_V6ONLY` 1) and refuse the rest with `-ENOPROTOOPT`;
 `epoll_*` are built since the epoll unit (`docs/kernel/io/design.md`), as are `poll`, `ppoll`, `select` and `pselect6`; `sendmsg`/`recvmsg`/`socketpair`
 are built since the unix-sockets unit (with `AF_UNIX` and `SCM_RIGHTS`).
