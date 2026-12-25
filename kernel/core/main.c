@@ -285,12 +285,12 @@ void kernel_main(const struct cosmoboot_info *info)
     net_start_workers();   /* one receive queue and worker per online CPU (network unit 11) */
     irq_poll_start_workers();   /* "irqpoll/N": where a completion handler's remainder goes (kernel/include/kernel/irqpoll.h) */
     lockup_init();         /* every CPU is up and ticking: the lockup detectors may watch (kernel/core/lockup.c) */
+    acpi_ns_init();        /* the machine's own description and its power button (drivers/acpi/acpi_ns.cee) */
 
     /* Boot-time kernel modules from the archive, before the self-tests
      * (which load and unload their own fixtures) and before init. */
     int failed = (int)module_load_boot();
-    /* The disk drivers are in: partitions, then what root= names
-     * (kernel/core/bootfs.cee). */
+    /* The disk drivers are in: partitions, then what root= names (kernel/core/bootfs.cee). */
     bootfs_disks_ready();
     /* The drivers that feed the entropy pool have loaded: wait (5 s at
      * most) for it to seed before the self-tests and the first user

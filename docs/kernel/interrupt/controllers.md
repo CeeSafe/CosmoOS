@@ -113,8 +113,8 @@ validates checksums, walks the XSDT (or RSDT), and exposes
 `acpi_find_table(sig)` plus a decoded MADT view:
 `acpi_madt_lapic_base()`, `acpi_madt_cpus()`, `acpi_madt_ioapics()`,
 `acpi_madt_overrides()`. Tables are RAM (ACPI reclaim/NVS) and are read
-through the direct map. Nothing else of ACPI (AML, power management) is
-touched.
+through the direct map. The programs in the other tables (AML) and the
+SCI are `drivers/acpi/acpi_ns.cee`'s, after the scheduler is up.
 
 ## 8. Failure modes
 

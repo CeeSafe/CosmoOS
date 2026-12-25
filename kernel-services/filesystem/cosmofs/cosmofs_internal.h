@@ -681,16 +681,16 @@ int cfs_alloc_run(struct cfs *fs, enum cfs_alloc_class cls, uint64_t hint, uint3
 void cfs_free_block_deferred(struct cfs *fs, uint64_t blk);
 void cfs_free_block_exempt(struct cfs *fs, uint64_t blk);
 
-/*
- * This inode's last name is gone and its blocks are not free yet; and
- * the eviction that frees them has happened. The add is in the unlink
- * and rename paths, the remove is in the evict path, and a commit
- * between them writes a record naming it -- which the next commit
- * retires (docs/audit/next-subsystem-orphan.md).
- */
+/* This inode's last name is gone and its blocks are not free yet; and the eviction that frees them has happened. The
+ * add is in the unlink and rename paths, the remove is in the evict path, and a commit between them writes a record
+ * naming it -- which the next commit retires (docs/audit/next-subsystem-orphan.md). */
 bool cfs_orphan_reserve(struct cfs *fs);
 void cfs_orphan_add(struct cfs *fs, uint64_t ino);
 void cfs_orphan_remove(struct cfs *fs, uint64_t ino);
+/* CF36: the open transaction holds the frees one takes; a cut's next stop; a mount's owed inodes, released. */
+bool cfs_txn_full(const struct cfs *fs);
+uint64_t cfs_txn_cut(uint64_t top, uint64_t keep);
+void cfs_orphans_finish(struct cfs *fs);
 bool cfs_orphan_named(const struct cfs *fs, uint64_t ino);
 int cfs_inode_read(struct cfs *fs, uint64_t ino, struct cfs_inode *out);
 /* The slot as it is, even with no links: for the structural check. */
@@ -787,9 +787,9 @@ int cfs_vnode_sync(struct vnode *vn);
 void cfs_evict(struct vnode *vn);
 bool cfs_snap_in_use(struct mount *mnt, unsigned tag, const struct vnode *victim);
 int cfs_map(struct cfs *fs, const struct cfs_inode *in, uint64_t lblk, uint64_t *pblk);
-/* The run covering `lblk`, whether it is a plain run or a compressed
- * record: 1 with the extent, 0 for a hole, or an error. */
+/* The run covering `lblk`, a plain run or a compressed record: 1 with the extent, 0 for a hole, or an error. */
 int cfs_map_ext(struct cfs *fs, const struct cfs_inode *in, uint64_t lblk, struct cfs_extent *out);
+int cfs_map_end(struct cfs *fs, const struct cfs_inode *in, uint64_t *end); /* the block after the last one mapped */
 /* Read a compressed record and decompress it into `out`, which must hold
  * cfs_ext_count(e) blocks. Every physical block is verified and repaired
  * on the way, as any other read is. */

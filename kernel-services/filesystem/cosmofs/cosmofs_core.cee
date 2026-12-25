@@ -204,6 +204,7 @@ extern "C" {
     fn cfs_rollback_at_mount(fs: *mut cfs, switched: *mut bool) -> i32;
     fn cfs_inode_read(fs: *mut cfs, ino: u64, out: *mut cfs_inode) -> i32;
     fn cfs_orphan_replay(fs: *mut cfs) -> i32;
+    fn cfs_orphans_finish(fs: *mut cfs);
     fn cfs_vnode_get(fs: *mut cfs, ino: u64, out: *mut *mut vnode) -> i32;
     fn cfs_holds_sync(fs: *mut cfs);
     fn cfs_resilver_mount(fs: *mut cfs);
@@ -1360,6 +1361,11 @@ unsafe fn mountFs(fst: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mo
     f.mount_done = true;
     if (f.first_dirty_ns != 0) {
         noteDirty(fs);
+    }
+    // What the replay left owed, an inode with no name and more blocks than one transaction frees (CF36): released
+    // here, where a commit can come between two steps. A maintenance mount commits only when its release decides to.
+    if (!f.rdonly && !f.maint && f.nr_orphans != 0) {
+        cfs_orphans_finish(fs);
     }
     // Spares, the pool's other devices held (CFS-5), and a resilver for every copy that wants one -- after the mount,
     // so a boot does not wait for it (design.md, "Import").

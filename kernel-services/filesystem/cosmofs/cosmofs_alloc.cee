@@ -7,7 +7,7 @@
 //
 // struct cfs, the buffers and the inodes stay C (cosmofs_internal.h, cosmofs_format.h).
 
-@header("kernel/kmalloc.h", "kernel/string.h", "cosmofs_internal.h")
+@header("kernel/kmalloc.h", "kernel/string.h", "kernel/cosmofs.h", "cosmofs_internal.h")
 extern "C" {
     struct cfs_super {
         imap_root: u64;
@@ -69,6 +69,11 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
 }
 
+/// g_cosmofs_txn_frees (cosmofs.h): the blocks a transaction frees before it is committed (CF36). A variable for the
+/// self-tests, which lower it; nothing else writes it.
+@export("g_cosmofs_txn_frees")
+static TXN_FREES: AtomicU32 = AtomicU32.constant(65536);
+
 // ---- errno.h, cosmofs_internal.h and cosmofs_format.h values (asserted in tests/host/test_cfsalloc.c) ----
 
 const ENOENT: i32 = 2;
@@ -82,6 +87,7 @@ const CFS_PTRS_PER_BLOCK: u64 = 508;
 const CFS_INODES_PER_BLOCK: u64 = 15;
 const CFS_INODE_SIZE: usize = 256;
 const CFS_BITS_PER_BITMAP: u64 = 32512;
+const CFS_RECORD_BLOCKS: u64 = 8;
 const CFS_MAX_INODES: u64 = 3870960; // CFS_PTRS_PER_BLOCK * CFS_PTRS_PER_BLOCK * CFS_INODES_PER_BLOCK
 const CFS_SNAP_INO_SHIFT: u32 = 48;
 const CFS_KIND_IMAP1: u32 = 1;
@@ -229,14 +235,46 @@ unsafe fn allocBlock(fs: *mut cfs, out: *mut u64) -> i32 {
 unsafe fn allocData(fs: *mut cfs, hint: u64, want: u32, start: *mut u64, got: *mut u64) -> i32 =>
     allocRun(fs, CFS_ALLOC_DATA, hint, want, start, got);
 
-/// "cosmofs: leaking block <blk> (no memory for the free list)".
+/// Blocks leaked since boot, on every mount, for want of memory for a free list.
+static LEAKED: AtomicU64 = AtomicU64.constant(0);
+
+/// A block the free list has no memory for stays allocated with nothing naming it, until a check gives it back. Said
+/// for the first, and again each time the count has doubled: a line a block was 10,926 lines for one file (CFS-41).
 fn leaking(blk: u64) {
-    var buffer = [0u8; 96];
+    let n = LEAKED.fetchAdd(1) + 1;
+    if ((n & (n - 1)) != 0) {
+        return;
+    }
+    var buffer = [0u8; 128];
     var line = TextWriter.create(mut buffer[..]);
-    line.text("cosmofs: leaking block ");
+    line.text("cosmofs: no memory for the free list: block ");
     line.decimal(blk);
-    line.text(" (no memory for the free list)");
+    line.text(" is leaked, ");
+    line.decimal(n);
+    line.text(" since boot (a check gives them back)");
     KernelLog.send(LogLevel.Error, line);
+}
+
+// ---- What a transaction frees, bounded (CF36; design.md, "A transaction frees a bounded number of blocks") ----
+
+/// Whether the open transaction holds the frees one takes. Who finds it so commits where what it has changed is whole:
+/// a write-back after its pages' inode is stored, a cut between two of its steps.
+/// Safety: `fs` is a mounted filesystem's state, its lock held.
+@export("cfs_txn_full")
+unsafe fn txnFull(fs: *cfs) -> bool {
+    let f = Ptr.toBorrow(fs);
+    return f.nr_pending as u64 + f.nr_exempt as u64 >= TXN_FREES.load() as u64;
+}
+
+/// Where a cut of a file from `top` blocks to `keep` stops next: the multiple of a step below `top`, or `keep` when
+/// that is no lower, which is the cut's end. A step is half the frees a transaction takes, in whole records, so no step
+/// ends inside a record (which would be written again as plain blocks) and none frees more blocks than that.
+@export("cfs_txn_cut")
+fn txnCut(top: u64, keep: u64) -> u64 {
+    let half = (TXN_FREES.load() / 2) as u64;
+    let step = if (half >= CFS_RECORD_BLOCKS) half - half % CFS_RECORD_BLOCKS else CFS_RECORD_BLOCKS;
+    let next = if (top != 0) (top - 1) / step * step else 0;
+    return if (next > keep) next else keep;
 }
 
 /// Free a block this transaction owns outright: a superseded free record. It waits for the root like any deferred free
