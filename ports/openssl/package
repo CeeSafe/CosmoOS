@@ -1,0 +1,7 @@
+# openssl: the package (ports/openssl/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install openssl.mk makes, and are installed at the same path.
+name: openssl
+version: 3.5.10
+summary: the openssl command: keys, certificates, digests and TLS connections
+file: usr/bin/openssl 0755
+file: etc/ssl/openssl.cnf 0644

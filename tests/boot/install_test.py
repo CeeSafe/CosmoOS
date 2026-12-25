@@ -254,9 +254,19 @@ class Boot:
             if i >= 0:
                 return i + len(needle)
             if self.proc.poll() is not None:
-                raise Fail(f"{self.name}: QEMU exited (code {self.proc.returncode}) waiting for {what}")
+                raise self.qemu_gone(what)
             time.sleep(0.1)
         raise Fail(f"{self.name}: no {needle!r} for {what} before the deadline")
+
+    def qemu_gone(self, what):
+        """The failure for a QEMU that ended by itself, with the last of what it said: an assertion of its own is
+        only there, and a CI run's other files are hard to come by."""
+        said = []
+        if getattr(self, "log_path", None):   # a Boot built without __init__ (test_boot_deadline.py) has none
+            with open(os.path.splitext(self.log_path)[0] + "-qemu.log", "rb") as f:
+                said = f.read().decode("utf-8", errors="replace").splitlines()
+        return Fail(f"{self.name}: QEMU exited (code {self.proc.returncode}) waiting for {what}"
+                    + "".join(f"\n  QEMU: {line}" for line in said[-10:]))
 
     def text(self):
         with self.lock:
@@ -271,7 +281,7 @@ class Boot:
                 self.prompts_seen = n
                 return
             if self.proc.poll() is not None:
-                raise Fail(f"{self.name}: QEMU exited (code {self.proc.returncode}) waiting for {what}")
+                raise self.qemu_gone(what)
             time.sleep(0.1)
         if getattr(self, "qmp_path", None):   # a Boot built without __init__ (test_boot_deadline.py) has none
             stall_diag.capture(self.qmp_path, self.diag_path)

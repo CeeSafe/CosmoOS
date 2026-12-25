@@ -4706,6 +4706,11 @@ See the [history index](README.md).
     `make test-net-login` step g.
   - Backlog NET-9 narrowed to the hardware address.
   - Report: `docs/audit/2026-12-23-interface-mtu-report.md`.
+- **OpenSSL and Python as packages** (2026-12-23, `python-package`):
+  - `ports/openssl` (3.5.10) and `ports/python` (3.14.8, static, every
+    extension module built in, the library compiled ahead of time).
+  - `make test-ports`, steps o and y (`tests/pyport/check.py`).
+  - Report: `docs/audit/2026-12-23-python-package-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.
