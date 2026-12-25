@@ -728,14 +728,14 @@ def stage_ipv6(b, results, www, port):
     # A name with an address of each family. slirp's network is site-local, so its IPv6 address does not match the name's
     # global one and IPv4 goes first (RFC 6724, by getaddrinfo from what connect and getsockname say): the way to the
     # other address leads to a neighbour that is not there, which is never asked for.
-    out = b.status("cp /etc/hosts /tmp/hosts.was && echo '2001:db8:79::80 both.test' >> /etc/hosts && "
+    out = b.status("test ! -e /etc/hosts && echo '2001:db8:79::80 both.test' > /etc/hosts && "
                    "echo '10.0.2.2 both.test' >> /etc/hosts && ip route add 2001:db8:79::/48 via fe80::dead dev eth0", "both-set")
     need(out, r"^both-set=0$", "a name with two addresses")
     out = b.status(f"cosmo-fetch -i http://both.test:{port}/blob.bin /tmp/both.bin", "both-get")
     need(out, r"^both-get=0$", "a file from the name with two addresses")
     if "fe80::dead" in b.run("ip -6 n"):
         raise Fail("the IPv6 address of both.test was tried before the IPv4 one, from a site-local address")
-    out = b.status("cp /tmp/hosts.was /etc/hosts && ip route del 2001:db8:79::/48 dev eth0", "both-back")
+    out = b.status("rm /etc/hosts && ip route del 2001:db8:79::/48 dev eth0", "both-back")
     need(out, r"^both-back=0$", "the name and the route taken away")
 
     out = b.status("ip addr add 2001:db8:77::5/64 dev eth0 && ip route add 2001:db8:78::/48 via 2001:db8:77::1", "ip6-add")
