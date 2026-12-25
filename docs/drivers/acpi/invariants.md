@@ -66,3 +66,32 @@ packed MPIDR affinity on AArch64, the same encoding
 `arch_smp_boot_hw_id()` returns, so `smp_init` skips exactly one entry.
 Check: `smp-online` (a mismatch would start the boot CPU twice or miss
 an AP, changing the online count). Gap: none.
+
+**AC9. A table's program ends, and leaves nothing.** A run ends with an
+error after 4 million steps, 10 seconds asleep or 20 seconds in all, or when
+a stack, a pool or its 16 MiB of texts and buffers is used up; whatever it
+held is let go of, the firmware's lock given back, and the names a method
+made removed. Starting every device takes at most 30 seconds. Check:
+`test_aml` "limits" (each such program, twice, with the counts of names,
+objects and allocations after it) and "damage" (tables with bytes changed).
+Gap: none known.
+
+**AC10. A table's program does not reach what is the kernel's.** An access to
+memory that the loader gave the kernel (`USABLE`, `LOADER_RECLAIMABLE`,
+`KERNEL`, `BOOTINFO`, `BOOT_PAGETABLES`, `ARCHIVE`, `EL2_STUB`), or to the
+ports of the interrupt controllers, the timer and PCI's address register, is
+an error to the method. Check: review (`aml_hw.cee`, `ownerOf` and `kept`).
+Gap: a device's registers are not guarded: firmware may write to a device
+that a driver also drives, as it may under every other system.
+
+**AC11. A resource is read inside its buffer, and the walk ends.** Every length
+in `_CRS` and `_AEI` is checked against the buffer that the method gave, and
+each step goes on by at least a byte. Check: `test_acpi_devices` "resources":
+200,000 buffers cut short or with bytes changed, under ASan. Gap: none.
+
+**AC12. An event does not flood.** A level's source is off from its interrupt
+until its method has run, and any source that comes more than 200 times in a
+second stays off. Check: `test_acpi_devices` "events"; the
+`acpi-event` and `acpi-button` boots of `make test-platforms`. Gap: an edge
+interrupt of a generic event device stays on, as nothing would be kept of an
+edge that comes while it is off.

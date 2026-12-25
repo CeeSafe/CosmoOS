@@ -1,0 +1,424 @@
+// acpi_events.cee - The machine's own events: an interrupt that comes to say that a method of the tables has work.
+//
+// Three kinds, by how the machine says so:
+//
+//   GPE    a bit in the general-purpose event registers of a PC, raised by the SCI (kernel/arch/x86_64/poweroff.cee);
+//          its method is \_GPE._Lxx or _Exx.
+//   GED    an interrupt line of a "generic event device" (ACPI0013), as ARM64 virtual machines have; its _EVT is given
+//          the line's number.
+//   GPIO   a pin of a PL061 controller (ARMH0061) that the controller's _AEI lists; its method is _Lxx or _Exx.
+//
+// The interrupt's handler notes the source, keeps it from coming again and wakes acpi_ns.cee's thread, which runs the
+// method and lets the source come again. What a method then says about a device (Notify) is heard for one kind: a power
+// button.
+
+@header("kernel/irq.h", "kernel/interrupt.h", "kernel/timer.h", "kernel/vmm.h")
+extern "C" {
+    fn clock_now_ns() -> u64;
+    struct arch_trap_frame;
+    fn irq_request(
+        irq: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar, flags: u32,
+        cpu: u32,
+    ) -> i32;
+    fn irq_enable(irq: u32) -> i32;
+    fn irq_disable(irq: u32) -> i32;
+    const IRQ_TRIGGER_LEVEL: u32 = 1;
+    const IRQ_POLARITY_LOW: u32 = 2;
+    fn vm_map_phys(pa: u64, size: usize, prot: u32, cache: u32) -> usize;
+    const VM_PROT_RW: u32 = 3;
+    const VM_CACHE_UC: u32 = 2;
+}
+
+@header("kernel/acpi_crs_types.h")
+extern "C" {
+    struct acpi_resource {
+        kind: u32;
+        edge: bool;
+        low: bool;
+        both: bool;
+        start: u64;
+        size: u64;
+    }
+    fn acpi_crs_next(b: *u8, length: usize, at: *mut usize, which: *mut usize, out: *mut acpi_resource) -> bool;
+}
+
+// aml.cee's, acpi_ns.cee's (under its lock) and the architecture's.
+extern "C" {
+    fn aml_find(scope: u32, path: *CChar) -> u32;
+    fn aml_child(n: u32) -> u32;
+    fn aml_next(n: u32) -> u32;
+    fn aml_name(n: u32) -> u32;
+    fn aml_node_kind(n: u32) -> u32;
+    fn aml_evaluate(n: u32, args: *u64, count: u32) -> u32;
+    fn aml_drop(i: u32);
+    fn aml_kind(i: u32) -> u32;
+    fn aml_integer(i: u32) -> u64;
+    fn aml_bytes(i: u32, length: *mut usize) -> *u8;
+    fn aml_element(i: u32, k: usize) -> u32;
+    fn acpi_ns_child(n: u32, name: *CChar) -> u32;
+    fn acpi_ns_call(n: u32, args: *u64, count: u32);
+    fn acpi_ns_following(n: u32, over: bool) -> u32;
+    fn acpi_ns_present(n: u32) -> bool;
+    fn acpi_ns_is(n: u32, id: *CChar) -> bool;
+    fn acpi_events_wake();
+    /// Turns a general-purpose event on or off, its status cleared first where `clear` says. False when there is none.
+    fn arch_acpi_gpe(number: u32, on: bool, clear: bool) -> bool;
+}
+
+const KIND_MEMORY: u32 = 1;
+const KIND_IRQ: u32 = 3;
+const KIND_PIN: u32 = 5;
+const INTEGER: u32 = 1; // aml_kind's
+const BUFFER: u32 = 3;
+const DEVICE: u32 = 6;  // aml_node_kind's
+const METHOD: u32 = 8;
+const PRESSED: u64 = 0x80; // Notify's value for a button
+
+const GPE: u8 = 1;
+const GED: u8 = 2;
+const PIN: u8 = 3;
+
+struct Source {
+    kind: u8;
+    edge: bool;
+    number: bool;  // the method is given `line`
+    line: u32;     // the event, the interrupt or the pin
+    method: u32;   // its node
+    base: usize;   // PIN: the controller's registers
+    pending: AtomicU32;
+    since: u64;    // the second that `runs` counts the method's runs in
+    runs: u32;
+}
+
+const MOST: usize = 64;
+static mut SOURCES: [Source; 64] = [Source {
+    kind: 0, edge: false, number: false, line: 0, method: 0, base: 0, pending: AtomicU32.constant(0), since: 0, runs: 0,
+}; 64];
+static mut COUNT: usize = 0; // written at boot, each source before it counts
+static ANY: AtomicU32 = AtomicU32.constant(0);
+
+static mut BUTTONS: [u32; 4] = [0; 4]; // the power buttons' nodes
+static mut BUTTON_COUNT: usize = 0;
+static mut FOUND: acpi_resource = acpi_resource { kind: 0 };
+
+// The PL061's registers.
+const LEVEL: usize = 0x404;
+const BOTH: usize = 0x408;
+const RISING: usize = 0x40c; // or high
+const ENABLE: usize = 0x410;
+const MASKED: usize = 0x418;
+const CLEAR: usize = 0x41c;
+
+/// Safety: `at` is a register of a mapped PL061.
+unsafe fn get(at: usize) -> u32 => (at as *u32).readVolatile();
+
+/// Safety: as get.
+unsafe fn put(at: usize, v: u32) => (at as *mut u32).writeVolatile(v);
+
+static PINS_LOCK: IrqSpinLock<u8> = IrqSpinLock.constant("acpi-pins\0".ptr as *CChar, 0u8); // a register's other pins
+
+/// Safety: as get.
+unsafe fn change(at: usize, bit: u32, on: bool) {
+    let held = PINS_LOCK.lock();
+    put(at, if (on) get(at) | bit else get(at) & ~bit);
+}
+
+/// Safety: `s` is one of SOURCES.
+unsafe fn came(s: borrow Source) {
+    s.pending.store(1);
+    ANY.store(1);
+    acpi_events_wake();
+}
+
+/// The line of a generic event device.
+/// Safety: an interrupt handler; `arg` is its Source.
+@callback
+unsafe fn lineCame(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let s = Ptr.toBorrow(arg as *Source);
+    if (!s.edge) {
+        irq_disable(s.line); // it stays up until the method has seen to it
+    }
+    came(s);
+}
+
+/// A PL061's interrupt: any of its pins.
+/// Safety: an interrupt handler; `arg` is the controller's registers.
+@callback
+unsafe fn pinCame(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let base = arg as usize;
+    let up = get(base + MASKED);
+    for (i in 0..COUNT) {
+        let s = borrow SOURCES[i];
+        if (s.kind == PIN && s.base == base && (up >> s.line & 1) != 0) {
+            change(base + ENABLE, 1 << s.line, false);
+            put(base + CLEAR, 1 << s.line);
+            came(s);
+        }
+    }
+}
+
+/// A general-purpose event, which the caller has turned off.
+/// Safety: the SCI's handler.
+@export("acpi_gpe_came")
+unsafe fn gpeCame(number: u32) {
+    for (i in 0..COUNT) {
+        let s = borrow SOURCES[i];
+        if (s.kind == GPE && s.line == number) {
+            came(s);
+        }
+    }
+}
+
+/// Safety: any context.
+@export("acpi_events_waiting")
+unsafe fn waiting() -> bool => ANY.load() != 0;
+
+/// Whether the source comes so often that its method cannot be seeing to it: more than 200 times in a second. It stays off
+/// then, and the log says so once.
+/// Safety: under the namespace's lock.
+unsafe fn floods(s: borrow mut Source) -> bool {
+    let now = clock_now_ns() / 1_000_000_000;
+    if (s.since != now) {
+        s.since = now;
+        s.runs = 0;
+    }
+    s.runs += 1;
+    if (s.runs <= 200) {
+        return false;
+    }
+    var out: [u8; 80] = [0; 80];
+    var line = TextWriter.create(mut out[..]);
+    line.text("acpi: event ");
+    line.decimal(s.line as u64);
+    line.text(" comes without end; it stays off");
+    KernelLog.send(LogLevel.Warn, line);
+    return true;
+}
+
+/// Runs the methods of the events that came.
+/// Safety: under the namespace's lock.
+@export("acpi_events_run")
+unsafe fn run() {
+    ANY.store(0);
+    for (i in 0..COUNT) {
+        let s = borrow mut SOURCES[i];
+        if (s.pending.swap(0) == 0) {
+            continue;
+        }
+        if (floods(mut s)) {
+            if (s.kind == GED && s.edge) {
+                irq_disable(s.line); // the others are off since they came
+            }
+            continue;
+        }
+        let args: [u64; 1] = [s.line as u64];
+        acpi_ns_call(s.method, borrow args[0] as *u64, if (s.number) 1 else 0);
+        if (s.kind == GPE) {
+            arch_acpi_gpe(s.line, true, !s.edge);
+        } else if (s.kind == GED) {
+            if (!s.edge) {
+                irq_enable(s.line);
+            }
+        } else {
+            change(s.base + ENABLE, 1 << s.line, true);
+        }
+    }
+}
+
+/// Notify(node, value) from a method: true when it is a power button's press.
+/// Safety: under the namespace's lock, inside a run.
+@export("acpi_events_note")
+unsafe fn note(node: u32, value: u64) -> bool {
+    for (i in 0..BUTTON_COUNT) {
+        if (BUTTONS[i] == node && value == PRESSED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A new source, not yet turned on; null when there are too many.
+/// Safety: at boot.
+unsafe fn add(kind: u8, line: u32, method: u32, edge: bool, number: bool, base: usize) -> *mut Source {
+    if (COUNT == MOST) {
+        return 0 as *mut Source;
+    }
+    let s = borrow mut SOURCES[COUNT] as *mut Source;
+    let it = Ptr.toBorrowMut(s);
+    it.kind = kind;
+    it.line = line;
+    it.method = method;
+    it.edge = edge;
+    it.number = number;
+    it.base = base;
+    COUNT += 1;
+    return s;
+}
+
+fn hexOf(c: u8) -> u32 =>
+    if (c >= 0x30 && c <= 0x39) (c - 0x30) as u32 else if (c >= 0x41 && c <= 0x46) (c - 0x37) as u32 else 255;
+
+/// The number in an event method's name, "_L1C" or "_E03"; all ones for any other.
+fn numberIn(name: u32) -> u32 {
+    let kind = name >> 8 & 0xff;
+    let high = hexOf(truncate<u8>(name >> 16 & 0xff));
+    let low = hexOf(truncate<u8>(name >> 24));
+    return if ((name & 0xff) == 0x5f && (kind == 0x4c || kind == 0x45) && high < 16 && low < 16) high << 4 | low else ~0u32;
+}
+
+const NONE: u32 = 0xffff_ffff;
+
+/// General-purpose events that are for waking a sleeping machine alone: the first number of each _PRW.
+/// Safety: under the namespace's lock.
+unsafe fn wakers(out: borrow mut [u64; 4]) {
+    var n = aml_find(0, "\\\0".ptr as *CChar);
+    while (n != 0) {
+        if (aml_name(n) == 0x5752505f) { // _PRW
+            let v = aml_evaluate(n, 0 as *u64, 0);
+            let e = aml_element(v, 0);
+            let g = aml_integer(e);
+            if (aml_kind(e) == INTEGER && g < 256) {
+                out[truncate<usize>(g / 64)] |= 1u64 << truncate<u32>(g % 64);
+            }
+            aml_drop(e);
+            aml_drop(v);
+        }
+        n = acpi_ns_following(n, false);
+    }
+}
+
+/// The events of \_GPE that have a method.
+/// Safety: as find.
+unsafe fn findGpes() {
+    var wake: [u64; 4] = [0; 4];
+    wakers(mut wake);
+    var n = aml_child(aml_find(0, "\\_GPE\0".ptr as *CChar));
+    while (n != 0) {
+        let g = numberIn(aml_name(n));
+        if (g != NONE && aml_node_kind(n) == METHOD && (wake[(g / 64) as usize] >> (g % 64) & 1) == 0) {
+            let edge = (aml_name(n) >> 8 & 0xff) == 0x45;
+            if (arch_acpi_gpe(g, false, true) && !add(GPE, g, n, edge, false, 0).isNull()) {
+                arch_acpi_gpe(g, true, false);
+            }
+        }
+        n = aml_next(n);
+    }
+}
+
+const LINES: u8 = 1;
+const CONTROLLER: u8 = 2;
+const PINS: u8 = 3;
+
+/// Resource by resource, those of the buffer that `name` under `n` gives, for one of three uses.
+/// Safety: under the namespace's lock.
+unsafe fn each(n: u32, name: StringView, what: u8) {
+    let c = acpi_ns_child(n, name.ptr as *CChar);
+    if (c == 0) {
+        return;
+    }
+    let v = aml_evaluate(c, 0 as *u64, 0);
+    if (aml_kind(v) == BUFFER) {
+        var length: usize = 0;
+        let b = aml_bytes(v, borrow mut length as *mut usize);
+        var at: usize = 0;
+        var which: usize = 0;
+        while (acpi_crs_next(b, length, borrow mut at as *mut usize, borrow mut which as *mut usize,
+                             borrow mut FOUND as *mut acpi_resource)) {
+            match (what) {
+                LINES => { takeLine(n, borrow FOUND); }
+                CONTROLLER => { takeController(borrow FOUND); }
+                _ => { takePin(n, borrow FOUND); }
+            }
+        }
+    }
+    aml_drop(v);
+}
+
+fn flagsOf(r: borrow acpi_resource) -> u32 =>
+    (if (r.edge) 0 else IRQ_TRIGGER_LEVEL) | (if (r.low) IRQ_POLARITY_LOW else 0);
+
+/// Safety: as each; an interrupt of a generic event device.
+unsafe fn takeLine(n: u32, r: borrow acpi_resource) {
+    let method = acpi_ns_child(n, "_EVT\0".ptr as *CChar);
+    if (r.kind != KIND_IRQ || method == 0) {
+        return;
+    }
+    let line = truncate<u32>(r.start);
+    let s = add(GED, line, method, r.edge, true, 0);
+    if (!s.isNull() &&
+        irq_request(line, lineCame, s as *mut void, "acpi-event\0".ptr as *CChar, flagsOf(r), 0) == 0) {
+        irq_enable(line);
+    }
+}
+
+static mut BASE: usize = 0; // the controller being looked at
+static mut LINE: u32 = 0;
+static mut LINE_FLAGS: u32 = 0;
+
+/// Safety: as each; a controller's registers and interrupt.
+unsafe fn takeController(r: borrow acpi_resource) {
+    if (r.kind == KIND_MEMORY && BASE == 0 && r.start % 4096 == 0 && r.size >= 0x420) {
+        BASE = vm_map_phys(r.start, 4096, VM_PROT_RW, VM_CACHE_UC);
+    } else if (r.kind == KIND_IRQ && LINE == 0) {
+        LINE = truncate<u32>(r.start);
+        LINE_FLAGS = flagsOf(r);
+    }
+}
+
+/// Safety: as each; a pin that an event comes by.
+unsafe fn takePin(n: u32, r: borrow acpi_resource) {
+    if (r.kind != KIND_PIN || r.start > 7) {
+        return;
+    }
+    let pin = truncate<u32>(r.start);
+    var name: [u8; 5] = [0x5f, if (r.edge) 0x45 else 0x4c, 0x30, 0x30 + truncate<u8>(pin), 0];
+    var method = acpi_ns_child(n, borrow name[0] as *u8 as *CChar);
+    let number = method == 0;
+    if (number) {
+        method = acpi_ns_child(n, "_EVT\0".ptr as *CChar);
+    }
+    if (method == 0 || add(PIN, pin, method, r.edge, number, BASE).isNull()) {
+        return;
+    }
+    let bit = 1u32 << pin;
+    change(BASE + LEVEL, bit, !r.edge);
+    change(BASE + BOTH, bit, r.both);
+    change(BASE + RISING, bit, !r.low);
+    put(BASE + CLEAR, bit);
+    change(BASE + ENABLE, bit, true);
+}
+
+/// Finds the machine's events and power buttons, and turns the events on. How many of each.
+/// Safety: at boot, under the namespace's lock, once; `buttons` is writable.
+@export("acpi_events_find")
+unsafe fn find(buttons: *mut u32) -> u32 {
+    findGpes();
+    var n = aml_find(0, "\\\0".ptr as *CChar);
+    while (n != 0) {
+        var over = false;
+        if (aml_node_kind(n) == DEVICE) {
+            over = !acpi_ns_present(n);
+            if (over) {
+            } else if (acpi_ns_is(n, "PNP0C0C\0".ptr as *CChar)) {
+                if (BUTTON_COUNT < 4) {
+                    BUTTONS[BUTTON_COUNT] = n;
+                    BUTTON_COUNT += 1;
+                }
+            } else if (acpi_ns_is(n, "ACPI0013\0".ptr as *CChar)) {
+                each(n, "_CRS\0", LINES);
+            } else if (acpi_ns_is(n, "ARMH0061\0".ptr as *CChar) && acpi_ns_child(n, "_AEI\0".ptr as *CChar) != 0) {
+                BASE = 0;
+                LINE = 0;
+                each(n, "_CRS\0", CONTROLLER);
+                if (BASE != 0 && LINE != 0 &&
+                    irq_request(LINE, pinCame, BASE as *mut void, "acpi-pins\0".ptr as *CChar, LINE_FLAGS, 0) == 0) {
+                    each(n, "_AEI\0", PINS);
+                    irq_enable(LINE);
+                }
+            }
+        }
+        n = acpi_ns_following(n, over);
+    }
+    buttons.write(truncate<u32>(BUTTON_COUNT));
+    return truncate<u32>(COUNT);
+}

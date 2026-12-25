@@ -1,0 +1,139 @@
+// acpi_crs.cee - What a device uses, as _CRS and _AEI write it: a buffer of resource descriptors (ACPI 6.5, 6.4).
+//
+// The kernel takes four kinds: memory, ports, interrupts, and the pins of a GPIO controller that a device's events come
+// by. The others are passed over by their length. The buffer is a method's answer, so every length in it is checked.
+// tests/host/test_aml.c runs this file.
+
+/// What a descriptor is to the kernel.
+@repr(C)
+struct acpi_resource {
+    kind: u32;  // KIND_*
+    edge: bool; // an interrupt's or a pin's: edge, not level
+    low: bool;  // active low, or falling
+    both: bool; // a pin's: both edges
+    start: u64; // the address, the port, the interrupt or the pin
+    size: u64;
+}
+
+const KIND_MEMORY: u32 = 1;
+const KIND_PORT: u32 = 2;
+const KIND_IRQ: u32 = 3;
+const KIND_ISA_IRQ: u32 = 4; // an ISA line's number
+const KIND_PIN: u32 = 5;
+
+fn number(b: Slice<u8>, at: usize, bytes: usize) -> u64 {
+    var v: u64 = 0;
+    if (at + bytes <= b.length) {
+        for (i in 0..bytes) {
+            v |= (b[at + i] as u64) << truncate<u32>(8 * i);
+        }
+    }
+    return v;
+}
+
+fn one(kind: u32, start: u64, size: u64) -> acpi_resource =>
+    acpi_resource { kind: kind, edge: false, low: false, both: false, start: start, size: size };
+
+/// Resource `which` of the descriptor `d`, a whole one with its tag: a descriptor of interrupts names several.
+fn decode(d: Slice<u8>, which: usize) -> acpi_resource {
+    let nothing = one(0, 0, 0);
+    let tag = if ((d[0] & 0x80) != 0) d[0] else d[0] & 0x78;
+    if (tag == 0x20 && d.length >= 3) { // IRQ: a mask of ISA lines, and a byte of flags that may be missing
+        let mask = number(d, 1, 2);
+        var seen: usize = 0;
+        for (i in 0..16u32) {
+            if ((mask >> i & 1) != 0) {
+                if (seen == which) {
+                    var r = one(KIND_ISA_IRQ, i as u64, 1);
+                    let flags = if (d.length >= 4) d[3] else 1;
+                    r.edge = (flags & 1) != 0;
+                    r.low = (flags & 8) != 0;
+                    return r;
+                }
+                seen += 1;
+            }
+        }
+        return nothing;
+    }
+    if (tag == 0x89 && d.length >= 5) { // Extended interrupt
+        let count = d[4] as usize;
+        if (which >= count || d.length < 5 + 4 * (which + 1)) {
+            return nothing;
+        }
+        var r = one(KIND_IRQ, number(d, 5 + 4 * which, 4), 1);
+        r.edge = (d[3] & 2) != 0;
+        r.low = (d[3] & 4) != 0;
+        return r;
+    }
+    if (tag == 0x8c && d.length >= 23) { // GPIO connection
+        let pins = number(d, 14, 2) as usize;
+        let end = number(d, 17, 2) as usize;
+        if (d[4] != 0 || pins + 2 * (which + 1) > end || end > d.length) { // no interrupt, or no such pin
+            return nothing;
+        }
+        var r = one(KIND_PIN, number(d, pins + 2 * which, 2), 1);
+        r.edge = (d[7] & 1) != 0;
+        r.low = (d[7] >> 1 & 3) == 1;
+        r.both = (d[7] >> 1 & 3) == 2;
+        return r;
+    }
+    if (which != 0) {
+        return nothing;
+    }
+    if (tag == 0x40 && d.length >= 8) { // I/O port
+        return one(KIND_PORT, number(d, 2, 2), d[7] as u64);
+    }
+    if (tag == 0x48 && d.length >= 4) { // the same at a fixed place
+        return one(KIND_PORT, number(d, 1, 2), d[3] as u64);
+    }
+    if (tag == 0x85 && d.length >= 20) { // memory, 32 bits
+        return one(KIND_MEMORY, number(d, 4, 4), number(d, 16, 4));
+    }
+    if (tag == 0x86 && d.length >= 12) { // the same at a fixed place
+        return one(KIND_MEMORY, number(d, 4, 4), number(d, 8, 4));
+    }
+    let wide: usize = if (tag == 0x87) 4 else if (tag == 0x88) 2 else if (tag == 0x8a) 8 else 0;
+    if (wide != 0 && d.length >= 6 + 5 * wide && d[3] <= 1) { // an address space of memory or ports, moved or not
+        let start = number(d, 6 + wide, wide).wrappingAdd(number(d, 6 + 3 * wide, wide));
+        return one(if (d[3] == 0) KIND_MEMORY else KIND_PORT, start, number(d, 6 + 4 * wide, wide));
+    }
+    return nothing;
+}
+
+/// The next resource in the `length` bytes at `b`: false past the last. `at` and `which` say where to go on, both 0 at
+/// first.
+/// Safety: `b` is readable for `length` bytes; the rest is writable.
+@export("acpi_crs_next")
+unsafe fn next(b: *u8, length: usize, at: *mut usize, which: *mut usize, out: *mut acpi_resource) -> bool {
+    let all = Slice.fromRaw(b, length);
+    loop {
+        let p = at.read();
+        if (p >= length) {
+            return false;
+        }
+        let tag = all[p];
+        var size: usize = 0;
+        if ((tag & 0x80) != 0) {
+            if (length - p < 3) {
+                return false;
+            }
+            size = 3 + number(all, p + 1, 2) as usize;
+        } else {
+            size = 1 + (tag & 7) as usize;
+        }
+        if (size > length - p || (tag & 0xf8) == 0x78) { // cut short, or the end tag
+            return false;
+        }
+        let r = decode(all[p..p + size], which.read());
+        if (r.kind != 0) {
+            which.write(which.read() + 1);
+            out.write(r);
+            if (r.size != 0) {
+                return true;
+            }
+            continue;
+        }
+        at.write(p + size);
+        which.write(0);
+    }
+}

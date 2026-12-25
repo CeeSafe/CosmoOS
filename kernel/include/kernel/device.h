@@ -12,6 +12,7 @@
 #ifndef KERNEL_DEVICE_H
 #define KERNEL_DEVICE_H
 
+#include <kernel/interrupt.h>
 #include <kernel/list.h>
 #include <kernel/object.h>
 #include <kernel/types.h>
@@ -125,11 +126,9 @@ int device_register(struct device *dev);
  * with the object; the release runs when the last holder is gone. Sleeps. */
 void device_unregister(struct device *dev);
 
-/* Reset a bound device in place: the driver re-initializes the hardware and
- * returns it to a working state, keeping the device bound and its
- * higher-level object registered (unlike unregister+register, which replace
- * them). Sleeps. -ENODEV if the device is not bound, -EOPNOTSUPP if its
- * driver has no reset, else the driver's result. */
+/* Reset a bound device in place: the driver re-initializes the hardware and returns it to a working state, keeping the
+ * device bound and its higher-level object registered (unlike unregister+register, which replace them). Sleeps.
+ * -ENODEV if the device is not bound, -EOPNOTSUPP if its driver has no reset, else the driver's result. */
 int device_reset(struct device *dev);
 
 /* A driver whose stop the device did not acknowledge keeps the DMA memory
@@ -143,17 +142,18 @@ void device_retain_dma(struct device *dev);
 void device_release_dma(struct device *dev);
 bool device_dma_retained(const struct device *dev);
 
-/* Register a driver and probe the bus's unbound devices. Sleeps.
- * Returns 0 even if no device matched. */
+/* Register a driver and probe the bus's unbound devices. Sleeps. Returns 0 even if no device matched. */
 int driver_register(struct device_driver *drv);
 
-/* remove() every bound device, then forget the driver. Sleeps. */
-void driver_unregister(struct device_driver *drv);
+void driver_unregister(struct device_driver *drv);   /* remove() every bound device, then forget the driver. Sleeps. */
 
-/* Map an MMIO resource uncached. 0 on failure. The mapping lives until
- * device_unmap_mmio. Sleeps (VMM). */
+/* Map an MMIO resource uncached. 0 on failure. The mapping lives until device_unmap_mmio. Sleeps (VMM). */
 vaddr_t device_map_mmio(struct device *dev, const struct resource *res);
 void device_unmap_mmio(vaddr_t va);
+
+/* A device's index-th RES_IRQ, or a PCI function's one message (drivers/acpi/acpi_bus.cee): the vector, or < 0. */
+int device_irq_request(struct device *dev, unsigned index, interrupt_handler_fn fn, void *arg, const char *name);
+void device_irq_release(struct device *dev, unsigned index);
 
 /* Referenced pointer or NULL. Sleeps. */
 struct device *device_find(struct bus_type *bus, const char *name);
