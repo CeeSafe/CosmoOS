@@ -6422,3 +6422,21 @@ answer. The next boot of the same build, on a quieter host, passed all 531
 tests. Probably the host, which can keep a virtual CPU off its own for
 longer than that; the log says nothing of it, so this is not proven. Not
 widened: the limit is the kernel's own, for a machine that hangs.
+
+## Three jobs over their limits once OpenSSL and Python are packages, 2026-12-25
+
+CI, PR #662 at `be0a6a29` (run 51684365727): `upgrade test (aarch64)` was
+cancelled by its 45-minute `timeout-minutes` in `test-be`, and `release set,
+reproducible (aarch64)` by its 60-minute one in `make release`, both with
+nothing failed; the x86-64 release set took 56.9 of its 60 minutes.
+Attributed: the ports. Each of these jobs builds the packages before it tests
+anything, and OpenSSL and Python took 7 minutes of the upgrade job's 17.4 of
+building (9.5 on PR #659, without the two). The release-set job builds them
+three times: 39.2 and 42.6 minutes for its two reproducible trees and 16.9
+for the set, against 27.7, 25.1 and 13.6 on #659. The runner was slow too:
+the upgrade job's `make all` took 7.3 minutes against 4.2. **Widened, and one
+job split:** the upgrade test's limit is 60 and the release set's 90, hang
+guards; `build, boot, analyze`'s build part, 60 minutes on #659 with 28.7 of
+them the reproducible check, leaves that check to a part of its own, `repro`.
+The release workflow's acceptance jobs build the set first as well, and have
+60 for 45. Nothing is checked less.
