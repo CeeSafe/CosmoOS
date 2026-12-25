@@ -484,13 +484,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     lputs(have_partuuid ? "boot volume: a GPT partition\n" : "boot volume: no GPT partition\n");
     boot_entry_register(g_st, g_image);
 
-    struct elf_image img;
-    status = elf_load(file, file_size, &img, &type_fallback);
+    struct elf_image img = { 0 };
+    const char *random_from = "";
+    uint64_t random = loader_random(cmdline_file, cmdline_len, &random_from);
+    status = elf_load(file, file_size, LOADER_ELF_MACHINE, LOADER_ELF_MACHINE_NAME, random, &img, &type_fallback);
     if (EFI_ERROR(status))
         die("kernel ELF rejected", status);
     lprintf("kernel: virt 0x%016llx-0x%016llx -> phys 0x%llx, entry 0x%llx, %u segments\n",
             (unsigned long long)img.virt_base, (unsigned long long)img.virt_end,
             (unsigned long long)img.phys_base, (unsigned long long)img.entry, img.segment_count);
+    lprintf("kernel: slid by 0x%llx (%s)\n", (unsigned long long)img.slide, random_from);
 
     /* --- allocations that must precede ExitBootServices --- */
     if (!cpu_prepare())

@@ -40,7 +40,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   not signed for UEFI **Secure Boot**; there is **no TPM measurement**
   and **no rollback protection** for manifests or modules (inventory
   2.9).
-- **No KASLR**: the kernel is at a fixed address. User-space ASLR covers
+- **The direct map is at a fixed address.** The kernel itself starts at a
+  random one at each boot (KASLR), but its view of all of memory does not
+  move. User-space ASLR covers
   the stack, heap, `mmap` and position-independent programs, which all of
   the system's own are; one that isn't (`ET_EXEC`, which `cc -static`
   makes) loads at its fixed address.
@@ -56,7 +58,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   `-s`, work since roadmap 1.2 A2.)
 - `/proc` has the process directories and a fixed set of system files
   (`meminfo`, `stat`, `loadavg`, `uptime`, `mounts`, `version`,
-  `cpuinfo`). A process's nice value weighs its threads' share of a CPU
+  `cpuinfo`, `filesystems`). A process's nice value weighs its threads' share of a CPU
   but does not move them between CPUs (the balancer counts threads, not
   weights), and its user/system split of CPU
   time is sampled by the 250 Hz tick (the total is exact); `ps`'s `TT` column is a pair of Linux device numbers (`5,1`
@@ -74,11 +76,13 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   (`/etc/ssl/certs/ca-certificates.crt`, as built); nothing updates them,
   and there is no certificate revocation check
   ([Networking](networking.md)).
-- The address comes from DHCP. There is no runtime tool to set one by
-  hand; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
+- The address comes from DHCP, or by hand from `ifconfig`; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
   no RELEASE (inventory 2.5).
-- IPv6 is link-local; there is no IPv6 routing beyond the link,
-  and no TCP timestamps or ECN (inventory 2.5).
+- IPv6 configures itself from the network's routers, or by hand
+  (`ip -6 addr add`, `ip -6 route add`), and the firewall judges it
+  (`vmctl filter`). There is no DHCPv6, no `ping6`, and no forwarding between
+  IPv6 networks, a guest's included. TCP has no timestamps or ECN (inventory
+  2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).
 
@@ -111,6 +115,8 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   mirror holds at most four copies (backlog CFS-27), and a copy missing when the pool is
   mounted is rebuilt whole when it returns, not caught up (backlog
   CFS-29; [Mirrors](mirrors.md)).
+- A USB stick or memory card with a FAT file system is read, not written,
+  and exFAT, NTFS and ext4 are not read.
 - A root disk that appears late (USB storage) is not waited for: init
   stays on the live root and says so.
 

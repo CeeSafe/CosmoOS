@@ -83,6 +83,8 @@ include $(ROOT)/ports/libevent/libevent.mk
 include $(ROOT)/ports/tmux/tmux.mk
 include $(ROOT)/ports/sqlite/sqlite.mk
 include $(ROOT)/ports/valkey/valkey.mk
+include $(ROOT)/ports/openssl/openssl.mk
+include $(ROOT)/ports/python/python.mk
 include $(ROOT)/ports/curl/curl.mk
 include $(ROOT)/ports/git/git.mk
 include $(ROOT)/tools/clang-eval/clang.mk

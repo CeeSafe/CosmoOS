@@ -106,6 +106,21 @@ public struct netparse_l4 {
     tcp_flags: u8;
 }
 
+/// What follows an IPv6 packet's fixed header (netparse_ipv6_chain): what to do with it, then where its transport is.
+@repr(C)
+public struct netparse_ip6 {
+    verdict: u8;    // IP6_GOES_ON, IP6_DROP or IP6_PROBLEM
+    proto: u8;      // the header at `at`: the transport, or what the fragment header names
+    code: u8;       // a problem's ICMPv6 code (RFC 4443 §3.4)
+    piece: bool;    // a fragment of a longer packet, its header at `at`
+    more: bool;     // and not the last
+    fragment: bool; // a fragment header was passed: a second one is refused
+    at: u32;        // the offset of the transport or of the fragment header
+    pointer: u32;   // the offset of the byte a problem is about: `proto`'s own unless there is one
+    start: u32;     // the fragment's place, in bytes
+    id: u32;
+}
+
 // The sizes of what each decoder reads.
 const ETH_HLEN: usize = 14;
 const ARP_LEN: usize = 28;
@@ -217,6 +232,132 @@ fn ipv6(hdr: Slice<u8>, pktLen: u32, plen: borrow mut u32) -> bool {
     }
     plen = len;
     return true;
+}
+
+/// netparse_ip6.verdict: the packet goes on; it is dropped without a word; its sender is told what is wrong with it.
+const IP6_GOES_ON: u8 = 0;
+const IP6_DROP: u8 = 1;
+const IP6_PROBLEM: u8 = 2;
+/// ICMPv6's parameter problems: a header's field, a next header this host does not know, an option it does not.
+const PROBLEM_FIELD: u8 = 0;
+const PROBLEM_NEXT_HEADER: u8 = 1;
+const PROBLEM_OPTION: u8 = 2;
+const EXT_HOP_BY_HOP: u8 = 0;
+const EXT_ROUTING: u8 = 43;
+const EXT_FRAGMENT: u8 = 44;
+const EXT_DESTINATION: u8 = 60;
+/// How many extension headers a packet may have: RFC 8200 §4.1 names seven at most, a destination options twice.
+const EXT_MAX: u32 = 8;
+
+/// The options of a hop-by-hop or destination options header (RFC 8200 §4.2), `o` from its first option on: what an
+/// option this host does not know says to do with the packet. `base` is where `o` starts in the packet.
+fn ipv6Options(o: Slice<u8>, base: u32, multicast: bool, out: borrow mut netparse_ip6) {
+    var i: usize = 0;
+    while (i < o.length) {
+        let kind = o[i];
+        if (kind == 0) { // one byte of padding
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= o.length || i + 2 + (o[i + 1] as usize) > o.length) {
+            out.verdict = IP6_DROP;
+            return;
+        }
+        let action = kind >> 6;
+        if (kind != 1 && action != 0) { // neither padding nor one to step over
+            // 1 drops it; 2 says so to the sender, 3 only when it was for one host.
+            out.verdict = if (action == 1 || (action == 3 && multicast)) IP6_DROP else IP6_PROBLEM;
+            out.code = PROBLEM_OPTION;
+            out.pointer = base + truncate<u32>(i);
+            return;
+        }
+        i += 2 + (o[i + 1] as usize);
+    }
+}
+
+/// The headers after the fixed one, up to the transport or to the header of a fragment that has others: `p` is the
+/// packet from its fixed header on, as much of it as is at hand. What is not all there is dropped.
+fn ipv6Chain(p: Slice<u8>, out: borrow mut netparse_ip6) {
+    var at: usize = IPV6_HLEN;
+    var seen: u32 = 0;
+    out.verdict = IP6_GOES_ON;
+    out.code = 0;
+    out.piece = false;
+    out.more = false;
+    out.fragment = false;
+    out.start = 0;
+    out.id = 0;
+    out.pointer = 6;
+    while (true) {
+        let kind = p[out.pointer as usize];
+        out.proto = kind;
+        out.at = truncate<u32>(at);
+        if (kind != EXT_HOP_BY_HOP && kind != EXT_ROUTING && kind != EXT_FRAGMENT && kind != EXT_DESTINATION) {
+            return;
+        }
+        if (kind == EXT_HOP_BY_HOP && seen != 0) { // only right after the fixed header
+            out.verdict = IP6_PROBLEM;
+            out.code = PROBLEM_NEXT_HEADER;
+            return;
+        }
+        seen += 1;
+        if (seen > EXT_MAX || at + 8 > p.length) {
+            out.verdict = IP6_DROP;
+            return;
+        }
+        let length = if (kind == EXT_FRAGMENT) 8 else (p[at + 1] as usize + 1) * 8;
+        if (at + length > p.length) {
+            out.verdict = IP6_DROP;
+            return;
+        }
+        if (kind == EXT_FRAGMENT) {
+            if (out.fragment) {
+                out.verdict = IP6_DROP;
+                return;
+            }
+            out.fragment = true;
+            let field = be16(p, at + 2) as u32;
+            out.start = field & 0xfff8;
+            out.more = (field & 1) != 0;
+            out.id = be32(p, at + 4);
+            if (out.start != 0 || out.more) {
+                out.piece = true;
+                out.proto = p[at];
+                return;
+            }
+        } else if (kind == EXT_ROUTING) {
+            if (p[at + 3] != 0) { // hops left: this host routes for nobody, and type 0 is withdrawn (RFC 5095)
+                out.verdict = IP6_PROBLEM;
+                out.code = PROBLEM_FIELD;
+                out.pointer = truncate<u32>(at) + 2;
+                return;
+            }
+        } else {
+            ipv6Options(p[at + 2..at + length], truncate<u32>(at) + 2, p[24] == 0xff, mut out);
+            if (out.verdict != IP6_GOES_ON) {
+                return;
+            }
+        }
+        out.pointer = truncate<u32>(at); // the next header's number is this one's first byte
+        at += length;
+    }
+}
+
+/// An ICMPv6 error's quote of a packet this host sent, which is a transport's right behind the fixed header or, when it
+/// went in pieces, behind the first one's fragment header: the transport and its offset, or 0.
+fn ipv6Quote(q: Slice<u8>, at: borrow mut u32) -> u8 {
+    if ((q[0] >> 4) != 6) {
+        return 0;
+    }
+    at = truncate<u32>(IPV6_HLEN);
+    if (q[6] != EXT_FRAGMENT) {
+        return q[6];
+    }
+    if ((be16(q, IPV6_HLEN + 2) & 0xfff8) != 0) {
+        return 0; // a later piece: no ports in it
+    }
+    at = truncate<u32>(IPV6_HLEN) + 8;
+    return q[IPV6_HLEN];
 }
 
 // --- TCP ------------------------------------------------------------------------------------------------------------
@@ -637,6 +778,15 @@ unsafe fn ipv4QuoteC(q: *u8, ihl: *mut u32) -> bool => ipv4Quote(Slice.fromRaw(q
 @export("netparse_ipv6")
 unsafe fn ipv6C(hdr: *u8, pktLen: u32, plen: *mut u32) -> bool =>
     ipv6(Slice.fromRaw(hdr, IPV6_HLEN), pktLen, Ptr.toBorrowMut(plen));
+
+/// Safety: `pkt` points to `have` readable bytes, 40 at least, and `out` to a writable struct.
+@export("netparse_ipv6_chain")
+unsafe fn ipv6ChainC(pkt: *u8, have: u32, out: *mut netparse_ip6) =>
+    ipv6Chain(Slice.fromRaw(pkt, have as usize), Ptr.toBorrowMut(out));
+
+/// Safety: `q` points to 48 readable bytes and `at` to a writable word.
+@export("netparse_ipv6_quote")
+unsafe fn ipv6QuoteC(q: *u8, at: *mut u32) -> u8 => ipv6Quote(Slice.fromRaw(q, IPV6_HLEN + 8), Ptr.toBorrowMut(at));
 
 /// Safety: `msg` points to ND_LEN readable bytes and `out` to a writable struct.
 @export("netparse_nd")

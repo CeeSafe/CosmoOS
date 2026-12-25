@@ -212,6 +212,23 @@ void icmp_send_unreach(struct mbuf *orig, const struct ipv4_hdr *iph, uint8_t co
     mix(iph, sizeof(*iph));
 }
 
+/* IPv6's port unreachable, which the C did not send: not in the digest, but it must quote what arrived. */
+static const struct ipv6_hdr *g_ip6_in;
+static const uint8_t *g_udp_in;
+static unsigned g_unreach6;
+
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last);
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last)
+{
+    uint8_t b[48];
+    EXPECT(nif == NULL && kind == 1 && code == 4 && last == 0 && orig->len >= sizeof(b));
+    m_copydata(orig, 0, sizeof(b), b);
+    EXPECT(g_ip6_in != NULL && memcmp(b, g_ip6_in, 40) == 0 && memcmp(b + 40, g_udp_in, 8) == 0);
+    g_unreach6++;
+}
+
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);   /* udp.cee, for icmp6.cee */
+
 /* The sockets: one per pcb, some being released (a tryget fails). */
 static struct socket g_socks[NPCB];
 static bool g_dying[NPCB];
@@ -469,7 +486,18 @@ static void op_input(void)
         g_dying[i] = next() % 8 == 0;
     g_fail_in = next() % 8 == 0 ? (int)(next() % 3) : -1;
     note(26, ((uint64_t)family << 32) | total);
+    struct udp_stats before, after;
+    udp_get_stats(&before);
+    bool has = udp_has_socket(&dst, &src);
+    g_ip6_in = family == COSMO_AF_INET ? NULL : &ip6;
+    g_udp_in = d;
+    g_unreach6 = 0;
+    bool grouped = (m->flags & M_BCAST) != 0, failing = g_fail_in >= 0;
     udp_input(NULL, m, family == COSMO_AF_INET ? ip4 : NULL, family == COSMO_AF_INET ? NULL : &ip6);
+    udp_get_stats(&after);
+    bool nobody = after.rx_no_port != before.rx_no_port;
+    EXPECT(!(nobody && has));
+    EXPECT(g_unreach6 == (nobody && g_ip6_in != NULL && !grouped) || failing);
     g_fail_in = -1;
     for (unsigned i = 0; i < NPCB; i++)
         g_dying[i] = false;
@@ -627,6 +655,48 @@ static void test_digest(void)
     EXPECT(g_wake_refs == 0);
 }
 
+/* udp.cee's, to socket.cee alone. */
+int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote);
+void udp_local(const struct udp_pcb *pcb, struct netaddr *out);
+
+/* connect(2) and getsockname(2): a C library puts a name's addresses in order by them. */
+static void test_connect(void)
+{
+    setup();
+    struct netaddr far4 = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 3) }, at;
+    struct netaddr far6 = { .family = COSMO_AF_INET6, .port = 53, .v6 = V6_PEER };
+    struct netaddr none4 = { .family = COSMO_AF_INET }, none6 = { .family = COSMO_AF_INET6 };
+    udp_local(pcb(0), &at);
+    EXPECT(netaddr_is_unspecified(&at) && at.port == 0);
+    /* Without a way there: refused, and the socket as it was. */
+    g_policy = 1;
+    EXPECT(udp_connect(pcb(0), &far4) == -ENETUNREACH && udp_connect(pcb(1), &far6) == -ENETUNREACH);
+    EXPECT(pcb(0)->remote.port == 0 && pcb(0)->local.port == 0 && pcb(1)->remote.port == 0 && pcb(1)->local.port == 0);
+    /* With one: the address its datagrams leave from, and a port, while it stays bound to no address. */
+    g_policy = 0;
+    EXPECT(udp_connect(pcb(0), &far4) == 0 && udp_connect(pcb(1), &far6) == 0);
+    udp_local(pcb(0), &at);
+    EXPECT(at.family == COSMO_AF_INET && at.v4 == A(10, 0, 2, 15) && at.port >= NET_EPHEMERAL_LO && at.port == pcb(0)->local.port);
+    udp_local(pcb(1), &at);
+    EXPECT(at.family == COSMO_AF_INET6 && in6_equal(&at.v6, &V6_OURS) && at.port >= NET_EPHEMERAL_LO);
+    EXPECT(netaddr_is_unspecified(&pcb(0)->local) && netaddr_equal(&pcb(0)->remote, &far4));
+    /* The way gone since: the wildcard again, with the port. */
+    g_policy = 1;
+    udp_local(pcb(0), &at);
+    EXPECT(netaddr_is_unspecified(&at) && at.port == pcb(0)->local.port);
+    udp_local(pcb(1), &at);
+    EXPECT(netaddr_is_unspecified(&at) && at.family == COSMO_AF_INET6);
+    /* An address of its own is what it says, whatever the way; and no peer needs none. */
+    struct netaddr lo = { .family = COSMO_AF_INET, .port = 5353, .v4 = A(127, 0, 0, 1) };
+    EXPECT(udp_bind(pcb(2), &lo) == 0 && udp_connect(pcb(2), &far4) == 0);
+    udp_local(pcb(2), &at);
+    EXPECT(netaddr_equal(&at, &lo));
+    EXPECT(udp_connect(pcb(0), &none4) == 0 && udp_connect(pcb(1), &none6) == 0 && pcb(0)->remote.port == 0);
+    g_policy = 0;
+    teardown();
+    EXPECT(harness_locks_held() == 0);
+}
+
 /* UDP_BENCH=1: the median of nine runs, 100,000 datagrams each. */
 static double ns_since(const struct timespec *t0)
 {
@@ -697,6 +767,7 @@ static void udp_bench(void)
 
 static const struct host_test tests[] = {
     { "udp digest", test_digest },
+    { "connect and name", test_connect },
 };
 
 int main(void)

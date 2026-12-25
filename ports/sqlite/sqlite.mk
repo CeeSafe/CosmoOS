@@ -17,6 +17,9 @@ SQLITE_SRC   := $(SQLITE_DIR)/src-$(SQLITE_VERSION)
 SQLITE_BUILD := $(SQLITE_DIR)/build-$(SQLITE_VERSION)
 SQLITE_STAGE := $(SQLITE_DIR)/stage
 SQLITE_ELF   := $(SQLITE_STAGE)/usr/bin/sqlite3
+# What a program links (ports/python/).
+SQLITE_PREFIX := $(SQLITE_DIR)/prefix
+SQLITE_A      := $(SQLITE_PREFIX)/lib/libsqlite3.a
 
 $(SQLITE_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(SQLITE_SHA256) $(SQLITE_URL) $(PINNED_MIRROR)/$(notdir $(SQLITE_TAR))
@@ -32,18 +35,21 @@ SQLITE_OPTIONS := -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_ENABLE_FTS4 -DSQ
 # with SQLite's own bundled Tcl; then BusyBox's compiler wrapper compiles the
 # two files (a static link). -ffile-prefix-map keeps the build directory out
 # of the binary (make reproducible).
-$(SQLITE_ELF): $(SQLITE_TAR) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/sqlite/sqlite.mk
+$(SQLITE_ELF) $(SQLITE_A) &: $(SQLITE_TAR) $(BB_LIBC) $(BB_BUILTINS) $(BB_CC) $(ROOT)/ports/sqlite/sqlite.mk
 	$(call log,SQLITE,$(SQLITE_VERSION) $(BB_TARGET))
-	$(Q)mkdir -p $(SQLITE_SRC) $(SQLITE_BUILD) $(SQLITE_STAGE)/usr/bin
+	$(Q)mkdir -p $(SQLITE_SRC) $(SQLITE_BUILD) $(SQLITE_STAGE)/usr/bin $(SQLITE_PREFIX)/lib $(SQLITE_PREFIX)/include
 	$(Q)tar -xzf $(SQLITE_TAR) -C $(SQLITE_SRC) --strip-components=1
 	$(Q)cd $(SQLITE_BUILD) && env -u CFLAGS CC=cc $(SQLITE_SRC)/configure --disable-readline --disable-tcl \
 		> $(SQLITE_DIR)/configure.log 2>&1 || { tail -40 $(SQLITE_DIR)/configure.log; exit 1; }
 	$(Q)env -u CC -u CFLAGS $(MAKE) -s -C $(SQLITE_BUILD) sqlite3.c shell.c > $(SQLITE_DIR)/build.log 2>&1 \
 		|| { tail -40 $(SQLITE_DIR)/build.log; exit 1; }
-	$(Q)$(BB_CC) -O2 -ffile-prefix-map=$(SQLITE_DIR)=sqlite $(SQLITE_OPTIONS) -I$(SQLITE_BUILD) \
-		$(SQLITE_BUILD)/shell.c $(SQLITE_BUILD)/sqlite3.c -o $(SQLITE_BUILD)/sqlite3.elf \
-		>> $(SQLITE_DIR)/build.log 2>&1 || { tail -40 $(SQLITE_DIR)/build.log; exit 1; }
-	$(Q)$(OBJCOPY) --strip-all --remove-section=.note --remove-section=.comment $(SQLITE_BUILD)/sqlite3.elf $@
+	$(Q)$(BB_CC) -O2 -ffile-prefix-map=$(SQLITE_DIR)=sqlite $(SQLITE_OPTIONS) -c $(SQLITE_BUILD)/sqlite3.c \
+		-o $(SQLITE_BUILD)/sqlite3.o >> $(SQLITE_DIR)/build.log 2>&1 \
+		&& $(BB_CC) -O2 -ffile-prefix-map=$(SQLITE_DIR)=sqlite $(SQLITE_OPTIONS) -I$(SQLITE_BUILD) \
+			$(SQLITE_BUILD)/shell.c $(SQLITE_BUILD)/sqlite3.o -o $(SQLITE_BUILD)/sqlite3.elf \
+			>> $(SQLITE_DIR)/build.log 2>&1 || { tail -40 $(SQLITE_DIR)/build.log; exit 1; }
+	$(Q)cp $(SQLITE_BUILD)/sqlite3.h $(SQLITE_PREFIX)/include/ && $(AR) rcD $(SQLITE_A) $(SQLITE_BUILD)/sqlite3.o
+	$(Q)$(OBJCOPY) --strip-all --remove-section=.note --remove-section=.comment $(SQLITE_BUILD)/sqlite3.elf $(SQLITE_ELF)
 
 .PHONY: sqlite
 sqlite: $(SQLITE_ELF)

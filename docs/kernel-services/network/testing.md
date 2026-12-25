@@ -686,6 +686,24 @@ is listed in the host's record beside `policy_from_uplink`; a 20-byte
 (version-3) write, a host rule naming `TO_HOST` and a guest rule naming
 `FROM_UPLINK` are refused.
 
+**`net-firewall6`** (`nettest_ipv6.cee`) is the IPv6 half in the running stack.
+A link of the test's own is handed datagrams as its driver would, and the
+rules go through `/dev/net/tapctl`: a rule with a source refuses that
+neighbour alone and silently, a rule with no address refuses the port to all,
+a default of `DROP` still answers neighbour solicitations, an `OUTPUT` rule
+holds back the echo reply to its address alone, and a program that sends to
+that address gets `-EPERM`. The snapshot lists the rule at its place.
+`tools/ipv6-firewall-probe.py` shows the same questions with no filter behind
+them on the tree before.
+
+**`net-addr6`** (same file, same link): a router names two networks; the link
+gets an address in each, uses neither at once, loses the one a neighbour
+answers for and uses the other after its second of silence. A datagram for it
+arrives; one to its network asks for the neighbour, and one beyond goes to the
+router of a route given by hand, from that address. Told not to listen, the
+link has neither. `test_addr6` has every other case on the host.
+`tools/ipv6-addresses-probe.py` shows the router's word ignored before.
+
 Proved by reintroducing: a host verdict that ignores its rules (the sourced
 DROP then delivers the SYN and a SYN-ACK is read back); a source match that
 ignores the prefix (the out-of-prefix SYN then drops); `batch_send` not
@@ -1786,9 +1804,9 @@ the numbers agree.
   reach (`docs/audit/2026-10-07-net-fuzz-report.md`, §6).
 - No duplication or window-shrink injection (reordering is injected by
   `net-tcp-reorder`).
-- No IPv6 traffic through `eth0` (QEMU's user-mode IPv6 is enabled but
-  the harness uses IPv4); IPv6 is tested over `lo` only, and ND
-  against a real peer is untested.
+- IPv6 through `eth0` is tested by `test-net-login` stage n alone: QEMU's own
+  router and neighbour, and a file over it where the host has IPv6. The boot
+  suites' harness uses IPv4.
 - `ETIMEDOUT` is reached through keepalive (`net-tcp-keepalive`); the
   retransmit limit itself (8 retransmissions, about 2 minutes with the
   RTO doubling) is not driven.

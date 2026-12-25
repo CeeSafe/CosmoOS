@@ -187,18 +187,21 @@ jobs:
       matrix:
         os: [ubuntu-24.04]
         arch: [x86_64, aarch64]
-        # Three parallel parts, each building what its steps need: one
+        # Four parallel parts, each building what its steps need: one
         # job of 50 minutes (aarch64, run 40069427738) set the length of
         # every run. Step times from that run, aarch64 (x86_64):
         #   build  debug build 2.5 (3.1), analyze 5.1 (7.1), release 1.1
-        #          (1.2), host tests 1.5 (1.6), fuzz (1.9), reproducible
-        #          8.3 (9.8): about 19 (25) minutes
+        #          (1.2), host tests 1.5 (1.6), fuzz (1.9)
+        #   repro  the reproducible build check alone, 8.3 (9.8) in that run.
+        #          In the build part until 2026-12-25: the check builds every
+        #          package twice, 27.5 (28.7) minutes of that part's 55 (60)
+        #          on PR #659, before OpenSSL and Python were packages
         #   boots  debug build, test 4.8 (5.2), test-gic 3.2 (a no-op),
         #          test-guard 3.2 (3.5), test-smp2 3.0 (3.4): 17 (15)
         #   stress debug build, test-chaos 4.0 (4.5), test-harness-retry
         #          3.9 (4.4), test-crash 3.4 (3.7), test-wxn 3.3 (a
         #          no-op): 17 (16)
-        part: [build, boots, stress]
+        part: [build, repro, boots, stress]
     # 30 was the limit until 2026-09-25: main's aarch64 job had grown to
     # 29-29.5 minutes (runs 36069717395, 36008860068) and was cancelled by
     # it once with every boot passed (run 36028371189).
@@ -255,6 +258,7 @@ jobs:
         run: make ARCH=${{ matrix.arch }} check-tools
 
       - name: Build (debug)
+        if: matrix.part != 'repro'
         run: make ARCH=${{ matrix.arch }} BUILD=debug all
 
       - name: Static analysis against reviewed architecture baseline
@@ -350,7 +354,7 @@ jobs:
         run: make ARCH=${{ matrix.arch }} fuzz FUZZ_RUNS=50000
 
       - name: Reproducible build check
-        if: matrix.part == 'build'
+        if: matrix.part == 'repro'
         run: make ARCH=${{ matrix.arch }} reproducible
 
       - name: Panic path test
@@ -710,11 +714,12 @@ jobs:
 
       # BusyBox, musl and compiler-rt, pinned by SHA-256 in ports/busybox/busybox.mk
       # and fetched once (scripts/fetch-pinned.py): every image carries BusyBox.
+      # The server packages' too: this job builds the release set.
       - name: Cache the pinned source archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/ports
-          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk') }}
+          key: ports-server-${{ hashFiles('ports/*/*.mk') }}
 
       - name: Build (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release all
@@ -769,11 +774,12 @@ jobs:
 
       # BusyBox, musl and compiler-rt, pinned by SHA-256 in ports/busybox/busybox.mk
       # and fetched once (scripts/fetch-pinned.py): every image carries BusyBox.
+      # The server packages' too: this job builds the release set.
       - name: Cache the pinned source archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/ports
-          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk') }}
+          key: ports-server-${{ hashFiles('ports/*/*.mk') }}
 
       - name: Build (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release all
@@ -1037,7 +1043,11 @@ jobs:
     # with nothing failed: test-upgrade 188 s there against 130 s, and
     # test-be once passed in 1049 s against 617 s just before the limit
     # (docs/testing/flakes.md). x86_64 took 15-23.
-    timeout-minutes: 45
+    # 45 until 2026-12-25: the release set has the server packages, and with
+    # OpenSSL and Python among them building it took 17.4 minutes on a slow
+    # runner, where the limit cancelled the aarch64 job in test-be with
+    # nothing failed (PR #662's 159767379645); it was 9.5 before those two.
+    timeout-minutes: 60
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:
@@ -1055,11 +1065,12 @@ jobs:
       - name: Trust the checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      # The server packages' too: this job builds the release set.
       - name: Cache the pinned source archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/ports
-          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk') }}
+          key: ports-server-${{ hashFiles('ports/*/*.mk') }}
 
       # The release the test starts from never changes: SHA256SUMS checks
       # whatever the cache holds (tools/fetch-release.py).
@@ -1252,7 +1263,11 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-    timeout-minutes: 30
+    # 30 until 2026-12-25: with OpenSSL and Python among them the server
+    # packages take up to 23 minutes, and the limit cancelled the x86-64 job
+    # twice in its last boot with nothing failed (PR #662's 159793448973,
+    # PR #663's 159793466456). Passing ones took 24-29.
+    timeout-minutes: 60
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:
@@ -1264,11 +1279,12 @@ jobs:
       - name: Trust the checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      # The server packages' too: this job builds the release set.
       - name: Cache the pinned source archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/ports
-          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk') }}
+          key: ports-server-${{ hashFiles('ports/*/*.mk') }}
 
       - name: Build (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release all
@@ -1418,7 +1434,11 @@ jobs:
     # job's two make steps took 673 s (x86-64) and 830 s (AArch64), run
     # 44655419063; with the ports, the same steps took 2499 s and 2575 s in
     # the CI image at four CPUs on the Linux host (the 2026-11-20 R3 publish report).
-    timeout-minutes: 60
+    # 60 until 2026-12-25: with OpenSSL and Python among the packages the two
+    # steps took 39.2 and 16.9 minutes (x86-64) and 42.6 and over 16.9
+    # (AArch64, cancelled in the second with nothing failed; PR #662's
+    # 159767379396), 27.7 and 13.6 before those two.
+    timeout-minutes: 90
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:

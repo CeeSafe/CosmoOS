@@ -6,6 +6,7 @@
 
 #include "harness.h"
 
+#include <kernel/audit_types.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/process.h>
@@ -61,6 +62,15 @@ int strncpy_from_user(char *dst, uint64_t src, size_t max)
     memcpy(dst, "/x", 3);
     return 2;
 }
+
+/* SYS_kill's, which nothing here calls: the audit log's own test has it. */
+bool cred_use(uint32_t priv, const char *what, const char *on)
+{
+    (void)priv, (void)what, (void)on;
+    return false;
+}
+
+void audit_signal_refused(const struct process *target) { (void)target; }
 
 int process_spawn(const char *path, const char *const argv[], const char *const envp[],
                   const struct process_handle_map *handles, unsigned nr_handles, const char *cwd, const char *root,

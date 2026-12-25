@@ -1,0 +1,965 @@
+// vmnet.cee - vmctl's network commands, `port-forward`, `filter` and `flows`, over /dev/net/tapctl (docs/userland/api.md;
+// docs/kernel-services/network/design.md, "The runtime control channel"). In CeeSafe since the host's rules took IPv6
+// addresses (NET-5; docs/build/ceesafe.md, "User programs"); linked into vmctl, whose main calls vmctl_net.
+//
+//   vmctl port-forward add PROTO HOSTPORT GUESTADDR GUESTPORT | del PROTO HOSTPORT | list
+//   vmctl filter add|del GUESTADDR DIR PROTO DST[/PREFIX] PORT VERDICT [INDEX]
+//              | add|del host world|out PROTO SRC[/PREFIX] DST[/PREFIX] PORT VERDICT [world|guest|any] [INDEX]
+//              | policy GUESTADDR DIR VERDICT | policy host world|out VERDICT | list
+//   vmctl flows [GUESTADDR|host]
+//
+// A rule is named by its whole tuple (there is no id to return through a write): `del` gives the tuple `add` installed.
+// Only the host's rules have a SRC, a guest's source being the guest, and only they may have IPv6 addresses. `any` is
+// any address of either family; `::/0` is any IPv6 one. A listing is of a snapshot of the version this vmctl speaks,
+// or refused: the records' layouts are the version's, and a misread listing is worse than none.
+
+@header("cosmo/syscall.h")
+extern "C" {
+    @cvalue("COSMO_O_RDWR")
+    const O_RDWR: i32 = 2;
+    fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
+    fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
+    fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
+    fn cosmo_close(h: i32) -> isize;
+}
+
+@header("string.h", "arpa/inet.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn strerror(err: i32) -> *mut CChar;
+    @cvalue("AF_INET")
+    const AF_INET: i32 = 2;
+    @cvalue("AF_INET6")
+    const AF_INET6: i32 = 10;
+    fn inet_pton(family: i32, text: *CChar, to: *mut void) -> i32;
+    fn inet_ntop(family: i32, from: *void, text: *mut CChar, size: u32) -> *CChar;
+}
+
+@header("uapi/cosmo/netctl.h")
+extern "C" {
+    struct cosmo_netctl {
+        version: u16;
+        op: u16;
+        proto: u8;
+        host_port: u16;
+        guest_port: u16;
+        guest_addr: u32;
+    }
+    struct cosmo_netctl_rule {
+        proto: u8;
+        host_port: u16;
+        guest_port: u16;
+        guest_addr: u32;
+    }
+    struct cosmo_netctl_filter {
+        version: u16;
+        op: u16;
+        guest_addr: u32;
+        direction: u8;
+        proto: u8;
+        dst_prefix: u8;
+        verdict: u8;
+        dst_addr: u32;
+        dst_port: u16;
+        at_index: u16;
+        src_addr: u32;
+        src_prefix: u8;
+        scope: u8;
+    }
+    struct cosmo_netctl_filter6 {
+        version: u16;
+        op: u16;
+        direction: u8;
+        proto: u8;
+        dst_prefix: u8;
+        verdict: u8;
+        dst_port: u16;
+        at_index: u16;
+        src_prefix: u8;
+        scope: u8;
+        dst: [u8; 16];
+        src: [u8; 16];
+    }
+    struct cosmo_netctl_filter_guest {
+        guest_addr: u32;
+        policy_to_uplink: u8;
+        policy_to_guest: u8;
+        policy_to_host: u8;
+        policy_from_uplink: u8;
+        policy_output: u8;
+    }
+    struct cosmo_netctl_filter_rule {
+        guest_addr: u32;
+        direction: u8;
+        proto: u8;
+        dst_prefix: u8;
+        verdict: u8;
+        dst_addr: u32;
+        dst_port: u16;
+        index: u16;
+        src_addr: u32;
+        src_prefix: u8;
+        scope: u8;
+    }
+    struct cosmo_netctl_flow {
+        table: u8;
+        kind: u8;
+        proto: u8;
+        flags: u8;
+        guest_addr: u32;
+        src_addr: u32;
+        dst_addr: u32;
+        src_port: u16;
+        dst_port: u16;
+        nat_addr: u32;
+        nat_port: u16;
+        expires_ms: u32;
+    }
+    struct cosmo_netctl_flow6 {
+        proto: u8;
+        src_port: u16;
+        dst_port: u16;
+        expires_ms: u32;
+        src: [u8; 16];
+        dst: [u8; 16];
+    }
+    @cvalue("COSMO_NETCTL_VERSION")
+    const VERSION: u16 = 10;
+    @cvalue("COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_NAT_FLOWS + COSMO_NETCTL_MAX_FW_FLOWS <= 640")
+    const BOUNDS: bool = true;
+    @cvalue("sizeof(struct cosmo_netctl_flow_list)")
+    const FLOWS_HEAD: usize = 128;
+    @cvalue("offsetof(struct cosmo_netctl_flow_list, counters)")
+    const COUNTERS: usize = 16;
+    @cvalue("sizeof(struct cosmo_netctl_lease)")
+    const LEASE: usize = 128;
+    @cvalue("sizeof(struct cosmo_netctl_if)")
+    const IF: usize = 120;
+    @cvalue("sizeof(struct cosmo_netctl_route)")
+    const ROUTE: usize = 32;
+    @cvalue("sizeof(struct cosmo_netctl_neigh)")
+    const NEIGH: usize = 20;
+    @cvalue("COSMO_NETCTL_FORWARD_ADD")
+    const FORWARD_ADD: u16 = 1;
+    @cvalue("COSMO_NETCTL_FORWARD_DEL")
+    const FORWARD_DEL: u16 = 2;
+    @cvalue("COSMO_NETCTL_FILTER_ADD")
+    const FILTER_ADD: u16 = 3;
+    @cvalue("COSMO_NETCTL_FILTER_DEL")
+    const FILTER_DEL: u16 = 4;
+    @cvalue("COSMO_NETCTL_FILTER_POLICY")
+    const FILTER_POLICY: u16 = 5;
+    @cvalue("COSMO_NETCTL_FILTER6_ADD")
+    const FILTER6_ADD: u16 = 7;
+    @cvalue("COSMO_NETCTL_FILTER6_DEL")
+    const FILTER6_DEL: u16 = 8;
+    @cvalue("COSMO_NETCTL_PROTO_ICMP")
+    const ICMP: u8 = 1;
+    @cvalue("COSMO_NETCTL_PROTO_TCP")
+    const TCP: u8 = 6;
+    @cvalue("COSMO_NETCTL_PROTO_UDP")
+    const UDP: u8 = 17;
+    @cvalue("COSMO_NETCTL_PROTO_ICMPV6")
+    const ICMPV6: u8 = 58;
+    @cvalue("COSMO_NETCTL_DIR_OUTPUT")
+    const DIR_OUTPUT: u8 = 5;
+    @cvalue("COSMO_NETCTL_HOST_ADDR")
+    const HOST: u32 = 0;
+    @cvalue("COSMO_NETCTL_ICMP_TYPE_ANY")
+    const TYPE_ANY: u16 = 0xffff;
+    @cvalue("COSMO_NETCTL_FLOW_NAT")
+    const FLOW_NAT: u8 = 1;
+    @cvalue("COSMO_NETCTL_FLOW_FW")
+    const FLOW_FW: u8 = 2;
+    @cvalue("COSMO_NETCTL_FLOW_MASQ")
+    const MASQ: u8 = 1;
+    @cvalue("COSMO_NETCTL_FLOW_DNAT")
+    const DNAT: u8 = 2;
+    @cvalue("COSMO_NETCTL_FLOW_ESTABLISHED")
+    const ESTABLISHED: u8 = 1;
+}
+
+extern "C" {
+    /// vmctl.c's usage text on stderr; 2.
+    fn vmctl_usage() -> i32;
+}
+
+/// The words of a direction (COSMO_NETCTL_DIR_*), a verdict and an egress scope, each at its value.
+const DIRECTIONS: [StringView; 6] = ["any", "uplink", "guest", "host", "world", "out"];
+const VERDICTS: [StringView; 2] = ["drop", "accept"];
+const SCOPES: [StringView; 3] = ["any", "world", "guest"];
+const KINDS: [StringView; 5] = ["?", "masq", "dnat", "guest", "host"];
+
+static mut SNAPSHOT: [u64; 8192] = [0; 8192]; // as words: the records in it are aligned to four bytes
+
+/// Where each section's records start in the snapshot, and how many there are.
+struct Sections {
+    forwards: usize;
+    nforwards: usize;
+    guests: usize;
+    nguests: usize;
+    rules: usize;
+    nrules: usize;
+    flowsHead: usize;
+    flows: usize;
+    nflows: usize;
+    rules6: usize;
+    nrules6: usize;
+    flows6: usize;
+    nflows6: usize;
+}
+
+// --- text ---
+
+/// Safety: `s` is a string.
+unsafe fn string(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+fn is(word: Slice<u8>, name: StringView) -> bool => word.length == name.length && word == name.bytes();
+
+/// Writes what `w` holds, its newline added, to `fd`.
+/// Safety: any.
+unsafe fn put(fd: i32, w: borrow mut TextWriter) {
+    w.text("\n");
+    let line = w.written();
+    let _ = cosmo_write(fd, line.ptr as *void, line.length);
+}
+
+/// "vmctl: WHAT", or "vmctl: WHAT: errno's words" when `rc` is an error, on stderr; 1.
+/// Safety: any.
+unsafe fn complain(what: StringView, rc: isize) -> i32 {
+    var out: [u8; 256] = [0; 256];
+    var w = TextWriter.create(mut out[..]);
+    w.text("vmctl: ");
+    w.text(what);
+    if (rc < 0) {
+        w.text(": ");
+        w.bytes(string(strerror(truncate<i32>(0 - rc)) as *CChar));
+    }
+    put(2, mut w);
+    return 1;
+}
+
+fn pad(w: borrow mut TextWriter, from: usize, width: usize) {
+    while (w.length() < from + width) {
+        w.text(" ");
+    }
+}
+
+/// Safety: `a` is an address's four bytes, or sixteen when `six`.
+unsafe fn address(w: borrow mut TextWriter, a: *u8, six: bool) {
+    var text: [u8; 46] = [0; 46];
+    let p = borrow mut text[0] as *mut u8 as *mut CChar;
+    if (!inet_ntop(if (six) AF_INET6 else AF_INET, a as *void, p, 46).isNull()) {
+        w.bytes(string(p as *CChar));
+    }
+}
+
+/// An IPv4 address as the records hold it, or "host" for the host object where `named`.
+/// Safety: any.
+unsafe fn ipv4(w: borrow mut TextWriter, a: u32, named: bool) {
+    if (named && a == HOST) {
+        w.text("host");
+    } else {
+        let bytes: [u8; 4] = [
+            truncate<u8>(a), truncate<u8>(a >> 8), truncate<u8>(a >> 16), truncate<u8>(a >> 24),
+        ];
+        address(mut w, borrow bytes[0] as *u8, false);
+    }
+}
+
+fn protocol(p: u8, other: StringView) -> StringView =>
+    if (p == TCP) "tcp" else if (p == UDP) "udp" else if (p == ICMP) "icmp" else if (p == ICMPV6) "icmp6" else other;
+
+fn verdict(v: u8) -> StringView => VERDICTS[if (v == 1) 1 else 0];
+
+// --- what a word says ---
+
+/// The value of `word` among `names`, or null.
+fn among(word: Slice<u8>, names: Slice<StringView>) -> u8? {
+    for (i in 0u8..6) {
+        if (i as usize < names.length && is(word, names[i as usize])) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// The whole of `word` as a decimal number up to `most`, or null: no sign, no space, nothing after it.
+fn number(word: Slice<u8>, most: u32) -> u32? {
+    if (word.length == 0 || word.length > 9) {
+        return null;
+    }
+    var v: u32 = 0;
+    for (i in 0..word.length) {
+        if (word[i] < 0x30 || word[i] > 0x39) {
+            return null;
+        }
+        v = v * 10 + (word[i] - 0x30) as u32;
+    }
+    return if (v > most) null else v;
+}
+
+/// A port, 1 to 65535.
+fn port(word: Slice<u8>) -> u16? {
+    let v = number(word, 65535) ?? { return null; };
+    return if (v == 0) null else truncate<u16>(v);
+}
+
+/// An IPv4 address, as the records hold it.
+/// Safety: `word` is a string.
+unsafe fn ipv4Of(word: *CChar) -> u32? {
+    var a: u32 = 0;
+    return if (inet_pton(AF_INET, word, borrow mut a as *mut u32 as *mut void) == 1) a else null;
+}
+
+/// The policy object a command names: a guest by address, or `host`.
+/// Safety: `word` is a string.
+unsafe fn ownerOf(word: *CChar) -> u32? => if (is(string(word), "host")) HOST else ipv4Of(word);
+
+/// "any", "ADDR" or "ADDR/PREFIX", of either family: 0 for any, else 4 or 6.
+struct Prefix {
+    family: u32;
+    bits: u8;
+    bytes: [u8; 16];
+}
+
+/// Safety: `word` is a string.
+unsafe fn prefixOf(word: Slice<u8>) -> Prefix? {
+    var out = Prefix { family: 0, bits: 0, bytes: [0; 16] };
+    if (is(word, "any")) {
+        return out;
+    }
+    var text: [u8; 64] = [0; 64];
+    if (word.length >= 64) {
+        return null;
+    }
+    text[..word.length].copyFrom(word);
+    var end = word.length;
+    out.family = 4;
+    for (i in 0..word.length) {
+        if (word[i] == 0x3a) {
+            out.family = 6;
+        }
+        if (word[i] == 0x2f && end == word.length) {
+            end = i;
+        }
+    }
+    text[end] = 0;
+    let most: u32 = if (out.family == 6) 128 else 32;
+    let bits = if (end == word.length) most else number(word[end + 1..], most) ?? { return null; };
+    out.bits = truncate<u8>(bits);
+    let to = borrow mut out.bytes[0] as *mut u8 as *mut void;
+    let family = if (out.family == 6) AF_INET6 else AF_INET;
+    return if (inet_pton(family, borrow text[0] as *u8 as *CChar, to) == 1) out else null;
+}
+
+fn word32(b: borrow [u8; 16]) -> u32 =>
+    b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16 | (b[3] as u32) << 24;
+
+// --- the snapshot ---
+
+/// Safety: the snapshot was read; one thread.
+unsafe fn at(offset: usize) -> *u8 => (borrow SNAPSHOT[0] as *u64 as *u8).add(offset);
+
+/// The 16-bit field at `offset`.
+/// Safety: as at, and the field is inside it.
+unsafe fn half(offset: usize) -> usize => at(offset).read() as usize | (at(offset + 1).read() as usize) << 8;
+
+/// The counter `i` of the flow section's, as two halves: its place is aligned to four bytes only.
+/// Safety: as half.
+unsafe fn counter(s: borrow Sections, i: usize) -> u64 {
+    let p = at(s.flowsHead + COUNTERS + 8 * i) as *u32;
+    return p.read() as u64 | (p.add(1).read() as u64) << 32;
+}
+
+/// A section's header of `head` bytes at `from`, its count at `from + 2`, and records of `size`: where the next one
+/// starts, or null when the snapshot of `n` bytes ends before that, or the version is another.
+/// Safety: as half.
+unsafe fn past(n: usize, from: usize, head: usize, size: usize) -> usize? {
+    if (n < from + head || half(from) != VERSION as usize) {
+        return null;
+    }
+    let next = from + head + half(from + 2) * size;
+    return if (n < next) null else next;
+}
+
+/// The sections of the `n` bytes read, every count checked against them before it is trusted.
+/// Safety: one thread.
+unsafe fn sections(n: usize) -> Sections? {
+    let forwards = layoutOf<cosmo_netctl_rule>().size;
+    let guests = layoutOf<cosmo_netctl_filter_guest>().size;
+    let rules = layoutOf<cosmo_netctl_filter_rule>().size;
+    let filter = past(n, 0, 4, forwards) ?? { return null; };
+    if (n < filter + 8 || half(filter) != VERSION as usize) {
+        return null;
+    }
+    let firstRule = filter + 8 + half(filter + 4) * guests;
+    let flowsHead = firstRule + half(filter + 2) * rules;
+    let leases = past(n, flowsHead, FLOWS_HEAD, layoutOf<cosmo_netctl_flow>().size) ?? { return null; };
+    let ifs = past(n, leases, 8, LEASE) ?? { return null; };
+    let routes = past(n, ifs, 8, IF) ?? { return null; };
+    let neighs = past(n, routes, 8, ROUTE) ?? { return null; };
+    let six = past(n, neighs, 8, NEIGH) ?? { return null; };
+    let flows6 = past(n, six, 8, layoutOf<cosmo_netctl_filter6>().size) ?? { return null; };
+    if (n < flows6 + half(six + 4) * layoutOf<cosmo_netctl_flow6>().size) {
+        return null;
+    }
+    return Sections {
+        forwards: 4,
+        nforwards: half(2),
+        guests: filter + 8,
+        nguests: half(filter + 4),
+        rules: firstRule,
+        nrules: half(filter + 2),
+        flowsHead: flowsHead,
+        flows: flowsHead + FLOWS_HEAD,
+        nflows: half(flowsHead + 2),
+        rules6: six + 8,
+        nrules6: half(six + 2),
+        flows6: flows6,
+        nflows6: half(six + 4),
+    };
+}
+
+/// Reads the snapshot; null when it cannot, said.
+/// Safety: one thread.
+unsafe fn read(fd: i32) -> Sections? {
+    let got = cosmo_read(fd, borrow mut SNAPSHOT[0] as *mut u64 as *mut void, 65536);
+    if (got < 0) {
+        complain("reading /dev/net/tapctl", got);
+        return null;
+    }
+    let n = truncate<usize>(got);
+    if (n >= 4 && half(0) != VERSION as usize) {
+        var out: [u8; 128] = [0; 128];
+        var w = TextWriter.create(mut out[..]);
+        w.text("vmctl: snapshot version ");
+        w.decimal(half(0) as u64);
+        w.text(", this vmctl speaks ");
+        w.decimal(VERSION as u64);
+        put(2, mut w);
+        return null;
+    }
+    let s = sections(n) ?? {
+        complain("the snapshot is shorter than its counts say", 0);
+        return null;
+    };
+    return s;
+}
+
+/// One command, written whole.
+/// Safety: `c` points to `size` bytes.
+unsafe fn command(fd: i32, c: *void, size: usize, what: StringView) -> i32 {
+    let rc = cosmo_write(fd, c, size);
+    return if (rc == truncate<isize>(size)) 0 else complain(what, if (rc < 0) rc else -5);
+}
+
+// --- port-forward ---
+
+/// Safety: `argv` holds `argc` strings.
+unsafe fn portForward(fd: i32, argc: usize, argv: *mut *mut CChar) -> i32 {
+    let verb = string(argv.read() as *CChar);
+    if (is(verb, "list") && argc == 1) {
+        let s = read(fd) ?? { return 1; };
+        for (i in 0..s.nforwards) {
+            let r = Ptr.toBorrow((at(s.forwards) as *cosmo_netctl_rule).add(i));
+            var out: [u8; 128] = [0; 128];
+            var w = TextWriter.create(mut out[..]);
+            w.text(protocol(r.proto, "?"));
+            w.text(" ");
+            w.decimal(r.host_port as u64);
+            w.text(" -> ");
+            ipv4(mut w, r.guest_addr, false);
+            w.text(":");
+            w.decimal(r.guest_port as u64);
+            put(1, mut w);
+        }
+        return 0;
+    }
+    let add = is(verb, "add");
+    if (!(add && argc == 5) && !(is(verb, "del") && argc == 3)) {
+        return vmctl_usage();
+    }
+    var room: [u64; 2] = [0; 2];
+    let p = borrow mut room[0] as *mut u64 as *mut cosmo_netctl;
+    let c = Ptr.toBorrowMut(p);
+    c.version = VERSION;
+    c.op = if (add) FORWARD_ADD else FORWARD_DEL;
+    let proto = string(argv.add(1).read() as *CChar);
+    if (!is(proto, "tcp") && !is(proto, "udp")) {
+        return vmctl_usage();
+    }
+    c.proto = if (is(proto, "tcp")) TCP else UDP;
+    c.host_port = port(string(argv.add(2).read() as *CChar)) ?? { return complain("bad port", 0); };
+    if (add) {
+        c.guest_port = port(string(argv.add(4).read() as *CChar)) ?? { return complain("bad port", 0); };
+        c.guest_addr = ipv4Of(argv.add(3).read() as *CChar) ?? { return complain("bad guest address", 0); };
+    }
+    return command(
+        fd, p as *void, layoutOf<cosmo_netctl>().size, if (add) "port-forward add failed"
+            else "port-forward del failed",
+    );
+}
+
+// --- filter ---
+
+/// The transport selector in its protocol's terms: a port, or an ICMP type.
+fn selector(w: borrow mut TextWriter, proto: u8, sel: u16) {
+    let request: u16 = if (proto == ICMPV6) 128 else 8;
+    let reply: u16 = if (proto == ICMPV6) 129 else 0;
+    if (proto != ICMP && proto != ICMPV6) {
+        if (sel == 0) {
+            w.text("any");
+        } else {
+            w.decimal(sel as u64);
+        }
+    } else if (sel == TYPE_ANY) {
+        w.text("any");
+    } else if (sel == request) {
+        w.text("echo-request");
+    } else if (sel == reply) {
+        w.text("echo-reply");
+    } else {
+        w.text("type");
+        w.decimal(sel as u64);
+    }
+}
+
+/// The selector's word, or null: `any` is the wildcard in the protocol's own encoding, 0 for a port and TYPE_ANY for a
+/// type (type 0 is IPv4's echo reply, so 0 cannot mean any).
+fn selectorOf(word: Slice<u8>, proto: u8) -> u16? {
+    let icmp = proto == ICMP || proto == ICMPV6;
+    if (is(word, "any")) {
+        return if (icmp) TYPE_ANY else 0;
+    }
+    if (!icmp) {
+        return port(word);
+    }
+    if (is(word, "echo-request")) {
+        return if (proto == ICMPV6) 128 else 8;
+    }
+    if (is(word, "echo-reply")) {
+        return if (proto == ICMPV6) 129 else 0;
+    }
+    let v = number(word, 255) ?? { return null; };
+    return truncate<u16>(v);
+}
+
+/// One prefix of a listed rule, "ADDR/BITS" or "any/0".
+/// Safety: as address.
+unsafe fn listPrefix(w: borrow mut TextWriter, a: *u8, bits: u8, six: bool) {
+    if (bits == 0) {
+        w.text(if (six) "::" else "any");
+    } else {
+        address(mut w, a, six);
+    }
+    w.text("/");
+    w.decimal(bits as u64);
+}
+
+/// A listed rule from its place on: "OWNER [INDEX] DIR PROTO [from SRC ]DST SELECTOR VERDICT[ SCOPE]". The host's rules
+/// alone have a source, and only its `out` ones an egress.
+/// Safety: `src` and `dst` as address.
+unsafe fn listRule(
+    owner: u32,
+    index: u16,
+    direction: u8,
+    proto: u8,
+    sel: u16,
+    v: u8,
+    scope: u8,
+    src: *u8,
+    srcBits: u8,
+    dst: *u8,
+    dstBits: u8,
+    six: bool,
+) {
+    var out: [u8; 256] = [0; 256];
+    var w = TextWriter.create(mut out[..]);
+    ipv4(mut w, owner, true);
+    w.text(" [");
+    w.decimal(index as u64);
+    w.text("] ");
+    w.text(DIRECTIONS[if (direction < 6) direction as usize else 0]);
+    w.text(" ");
+    w.text(protocol(proto, "any"));
+    w.text(" ");
+    if (owner == HOST) {
+        w.text("from ");
+        listPrefix(mut w, src, srcBits, six);
+        w.text(" ");
+    }
+    listPrefix(mut w, dst, dstBits, six);
+    w.text(" ");
+    selector(mut w, proto, sel);
+    w.text(" ");
+    w.text(verdict(v));
+    if (direction == DIR_OUTPUT) {
+        w.text(" ");
+        w.text(SCOPES[if (scope < 3) scope as usize else 0]);
+    }
+    put(1, mut w);
+}
+
+/// Safety: one thread.
+unsafe fn listFilter(s: borrow Sections) {
+    for (i in 0..s.nguests) {
+        let g = Ptr.toBorrow((at(s.guests) as *cosmo_netctl_filter_guest).add(i));
+        var out: [u8; 128] = [0; 128];
+        var w = TextWriter.create(mut out[..]);
+        ipv4(mut w, g.guest_addr, true);
+        if (g.guest_addr == HOST) { // its own two directions
+            w.text(" policy: world ");
+            w.text(verdict(g.policy_from_uplink));
+            w.text(", out ");
+            w.text(verdict(g.policy_output));
+        } else {
+            w.text(" policy: uplink ");
+            w.text(verdict(g.policy_to_uplink));
+            w.text(", guest ");
+            w.text(verdict(g.policy_to_guest));
+            w.text(", host ");
+            w.text(verdict(g.policy_to_host));
+        }
+        put(1, mut w);
+    }
+    // The host's rules come first in both sections, and one list holds them all: in its order.
+    var six: usize = 0;
+    for (i in 0..s.nrules + 1) {
+        let r = (at(s.rules) as *cosmo_netctl_filter_rule).add(i);
+        let more = i < s.nrules;
+        while (six < s.nrules6) {
+            let e = Ptr.toBorrow((at(s.rules6) as *cosmo_netctl_filter6).add(six));
+            if (more && Ptr.toBorrow(r).guest_addr == HOST && Ptr.toBorrow(r).index < e.at_index) {
+                break;
+            }
+            listRule(
+                HOST, e.at_index, e.direction, e.proto, e.dst_port, e.verdict, e.scope, borrow e.src[0] as *u8,
+                e.src_prefix, borrow e.dst[0] as *u8, e.dst_prefix, true,
+            );
+            six += 1;
+        }
+        if (more) {
+            let e = Ptr.toBorrow(r);
+            listRule(
+                e.guest_addr, e.index, e.direction, e.proto, e.dst_port, e.verdict, e.scope,
+                borrow e.src_addr as *u32 as *u8, e.src_prefix, borrow e.dst_addr as *u32 as *u8, e.dst_prefix, false,
+            );
+        }
+    }
+}
+
+/// Safety: `argv` holds `argc` strings.
+unsafe fn policy(fd: i32, argc: usize, argv: *mut *mut CChar) -> i32 {
+    if (argc != 4) {
+        return vmctl_usage();
+    }
+    var room: [u64; 4] = [0; 4];
+    let p = borrow mut room[0] as *mut u64 as *mut cosmo_netctl_filter;
+    let c = Ptr.toBorrowMut(p);
+    c.version = VERSION;
+    c.op = FILTER_POLICY;
+    c.guest_addr = ownerOf(argv.add(1).read() as *CChar) ?? { return vmctl_usage(); };
+    c.direction = among(string(argv.add(2).read() as *CChar), DIRECTIONS[..]) ?? { return vmctl_usage(); };
+    c.verdict = among(string(argv.add(3).read() as *CChar), VERDICTS[..]) ?? { return vmctl_usage(); };
+    if (c.direction == 0) {
+        return vmctl_usage();
+    }
+    return command(fd, p as *void, layoutOf<cosmo_netctl_filter>().size, "filter policy failed");
+}
+
+/// Safety: `argv` holds `argc` strings.
+unsafe fn rule(fd: i32, argc: usize, argv: *mut *mut CChar, add: bool) -> i32 {
+    if (argc < 2) {
+        return vmctl_usage();
+    }
+    let owner = ownerOf(argv.add(1).read() as *CChar) ?? { return vmctl_usage(); };
+    // A host rule carries one more word, its source, before the destination; the rest is in the same order after it.
+    let host = owner == HOST;
+    let rest: usize = if (host) 5 else 4;
+    if (argc < rest + 3) {
+        return vmctl_usage();
+    }
+    let direction = among(string(argv.add(2).read() as *CChar), DIRECTIONS[..]) ?? { return vmctl_usage(); };
+    let word = string(argv.add(3).read() as *CChar);
+    let proto = if (is(word, "any")) 0u8 else if (is(word, "tcp")) TCP
+        else if (is(word, "udp")) UDP
+        else if (is(word, "icmp")) ICMP
+        else if (is(word, "icmp6")) ICMPV6
+        else 255u8;
+    if (proto == 255) {
+        return vmctl_usage();
+    }
+    let src = prefixOf(if (host) string(argv.add(4).read() as *CChar) else "any".bytes()) ?? { return vmctl_usage(); };
+    let dst = prefixOf(string(argv.add(rest).read() as *CChar)) ?? { return vmctl_usage(); };
+    let v = among(string(argv.add(rest + 2).read() as *CChar), VERDICTS[..]) ?? { return vmctl_usage(); };
+    let six = src.family == 6 || dst.family == 6 || proto == ICMPV6;
+    if (six && !host) {
+        return complain("a guest's rule is IPv4's: it takes no IPv6 address or icmp6", 0);
+    }
+    if (six && (src.family == 4 || dst.family == 4 || proto == ICMP)) {
+        return complain("one rule's addresses and protocol are of one family (icmp6 is IPv6's icmp)", 0);
+    }
+    // What may follow the tuple: an egress (a host `out` rule only) and, for `add`, an index, in either order, each
+    // recognised by what it looks like and each at most once: `guest world` or `0 5` does not say what it means.
+    var scope: u8 = 0;
+    var index: u32 = 0;
+    var gotScope = false;
+    var gotIndex = false;
+    for (i in rest + 3..argc) {
+        let w = string(argv.add(i).read() as *CChar);
+        match (among(w, SCOPES[..])) {
+            Some(sc) => {
+                if (direction != DIR_OUTPUT || !host || gotScope) {
+                    return vmctl_usage();
+                }
+                scope = sc;
+                gotScope = true;
+            }
+            null => {
+                index = number(w, 65535) ?? { return vmctl_usage(); };
+                if (!add || gotIndex) {
+                    return vmctl_usage();
+                }
+                gotIndex = true;
+            }
+        }
+    }
+    let icmp = proto == ICMP || proto == ICMPV6;
+    let sel = selectorOf(string(argv.add(rest + 1).read() as *CChar), proto) ?? {
+        return complain(if (icmp) "bad ICMP type" else "bad port", 0);
+    };
+    let what = if (add) "filter add failed" else "filter del failed";
+    if (six) {
+        var room: [u64; 6] = [0; 6];
+        let p = borrow mut room[0] as *mut u64 as *mut cosmo_netctl_filter6;
+        let c = Ptr.toBorrowMut(p);
+        c.version = VERSION;
+        c.op = if (add) FILTER6_ADD else FILTER6_DEL;
+        c.direction = direction;
+        c.proto = proto;
+        c.dst_prefix = dst.bits;
+        c.verdict = v;
+        c.dst_port = sel;
+        c.at_index = truncate<u16>(index);
+        c.src_prefix = src.bits;
+        c.scope = scope;
+        c.dst = dst.bytes;
+        c.src = src.bytes;
+        return command(fd, p as *void, layoutOf<cosmo_netctl_filter6>().size, what);
+    }
+    var room: [u64; 4] = [0; 4];
+    let p = borrow mut room[0] as *mut u64 as *mut cosmo_netctl_filter;
+    let c = Ptr.toBorrowMut(p);
+    c.version = VERSION;
+    c.op = if (add) FILTER_ADD else FILTER_DEL;
+    c.guest_addr = owner;
+    c.direction = direction;
+    c.proto = proto;
+    c.dst_prefix = dst.bits;
+    c.verdict = v;
+    c.dst_addr = word32(borrow dst.bytes);
+    c.dst_port = sel;
+    c.at_index = truncate<u16>(index);
+    c.src_addr = word32(borrow src.bytes);
+    c.src_prefix = src.bits;
+    c.scope = scope;
+    return command(fd, p as *void, layoutOf<cosmo_netctl_filter>().size, what);
+}
+
+/// Safety: `argv` holds `argc` strings.
+unsafe fn filter(fd: i32, argc: usize, argv: *mut *mut CChar) -> i32 {
+    let verb = string(argv.read() as *CChar);
+    if (is(verb, "list")) {
+        let s = read(fd) ?? { return 1; };
+        listFilter(borrow s);
+        return 0;
+    }
+    if (is(verb, "policy")) {
+        return policy(fd, argc, argv);
+    }
+    if (is(verb, "add") || is(verb, "del")) {
+        return rule(fd, argc, argv, is(verb, "add"));
+    }
+    return vmctl_usage();
+}
+
+// --- flows ---
+
+/// The owners seen in one table, and how many of the listed flows each has: a share's line is counted from the listing
+/// itself, so it cannot disagree with the flows below it.
+struct Share {
+    table: u8;
+    owner: u32;
+    flows: u32;
+}
+static mut SHARES: [Share; 640] = [Share { table: 0, owner: 0, flows: 0 }; 640];
+
+/// Safety: one thread; `n` shares are held.
+unsafe fn count(n: borrow mut usize, table: u8, owner: u32) {
+    for (k in 0..n) {
+        if (SHARES[k].table == table && SHARES[k].owner == owner) {
+            SHARES[k].flows += 1;
+            return;
+        }
+    }
+    if (n < 640) {
+        SHARES[n] = Share { table: table, owner: owner, flows: 1 };
+        n += 1;
+    }
+}
+
+/// "ADDR:PORT", or an ICMP flow's address, and its echo id where `id`: that is what names it.
+/// Safety: as address.
+unsafe fn endpoint(w: borrow mut TextWriter, a: *u8, port: u16, proto: u8, six: bool, id: bool) {
+    let icmp = proto == ICMP || proto == ICMPV6;
+    let bracket = six && !icmp;
+    w.text(if (bracket) "[" else "");
+    address(mut w, a, six);
+    w.text(if (bracket) "]" else "");
+    if (!icmp || id) {
+        w.text(if (icmp) " id " else ":");
+        w.decimal(port as u64);
+    }
+}
+
+/// A flow's first words: its table, kind and protocol, in columns.
+fn flowHead(w: borrow mut TextWriter, table: u8, kind: u8, proto: u8) {
+    w.text(if (table == FLOW_NAT) "nat" else "fw");
+    pad(mut w, 0, 5);
+    w.text(KINDS[if (kind < 5) kind as usize else 0]);
+    pad(mut w, 5, 6);
+    let from = w.length();
+    w.text(protocol(proto, "?"));
+    pad(mut w, from, 4);
+    w.text(" ");
+}
+
+/// Its last: whether both directions were seen, and the seconds it has left, rounded up.
+fn flowTail(w: borrow mut TextWriter, established: bool, ms: u32) {
+    w.text(if (established) " est " else " ");
+    w.decimal((ms as u64 + 999) / 1000);
+    w.text("s");
+}
+
+/// The refusal counters, each with its one cause, and the host's flows that were sent but not recorded.
+/// Safety: as counter.
+unsafe fn refusals(s: borrow Sections) {
+    // struct cosmo_netctl_flow_counters, by place.
+    let refused: [StringView; 8] = [
+        "refused (machine-wide): masquerade ", " share, ", " table, ", " no port; port-forward ", " share, ", " table, ",
+        " ambiguous; guest-to-guest ", " share, ",
+    ];
+    let places: [usize; 8] = [1, 2, 3, 4, 5, 6, 9, 10];
+    var out: [u8; 512] = [0; 512];
+    var w = TextWriter.create(mut out[..]);
+    for (i in 0..8) {
+        w.text(refused[i]);
+        w.decimal(counter(s, places[i]));
+    }
+    w.text(" table\nhost flows not recorded: ");
+    w.decimal(counter(s, 12));
+    put(1, mut w);
+}
+
+/// `vmctl flows [GUESTADDR|host]`: every live NAT and firewall flow, with the shares they fill and the refusal
+/// counters: the answer to "why is my guest's new flow refused?".
+/// Safety: `argv` holds `argc` strings.
+unsafe fn flows(fd: i32, only: u32?) -> i32 {
+    let s = read(fd) ?? { return 1; };
+    let first = at(s.flows) as *cosmo_netctl_flow;
+    let first6 = at(s.flows6) as *cosmo_netctl_flow6;
+    let hosts = (only ?? HOST) == HOST; // IPv6's flows are all the host's
+    var shares: usize = 0;
+    for (i in 0..s.nflows) {
+        let f = Ptr.toBorrow(first.add(i));
+        if ((only ?? f.guest_addr) == f.guest_addr) {
+            count(mut shares, f.table, f.guest_addr);
+        }
+    }
+    let n6: usize = if (hosts) s.nflows6 else 0;
+    for (i in 0..n6) {
+        count(mut shares, FLOW_FW, HOST);
+    }
+    for (k in 0..shares) {
+        let e = SHARES[k];
+        var out: [u8; 128] = [0; 128];
+        var w = TextWriter.create(mut out[..]);
+        w.text(if (e.table == FLOW_NAT) "nat" else "fw");
+        pad(mut w, 0, 5);
+        ipv4(mut w, e.owner, true);
+        pad(mut w, 5, 16);
+        w.decimal(e.flows as u64);
+        w.text("/");
+        w.decimal(half(s.flowsHead + (if (e.table == FLOW_NAT) 4 else if (e.owner == HOST) 8 else 6)) as u64);
+        put(1, mut w);
+    }
+    refusals(borrow s);
+    for (i in 0..s.nflows) {
+        let f = Ptr.toBorrow(first.add(i));
+        if ((only ?? f.guest_addr) != f.guest_addr) {
+            continue;
+        }
+        var out: [u8; 256] = [0; 256];
+        var w = TextWriter.create(mut out[..]);
+        flowHead(mut w, f.table, f.kind, f.proto);
+        endpoint(mut w, borrow f.src_addr as *u32 as *u8, f.src_port, f.proto, false, true);
+        w.text(" -> ");
+        endpoint(mut w, borrow f.dst_addr as *u32 as *u8, f.dst_port, f.proto, false, false);
+        if (f.kind == MASQ || f.kind == DNAT) {
+            w.text(if (f.kind == MASQ) " as " else " via ");
+            endpoint(mut w, borrow f.nat_addr as *u32 as *u8, f.nat_port, f.proto, false, true);
+        }
+        flowTail(mut w, (f.flags & ESTABLISHED) != 0, f.expires_ms);
+        put(1, mut w);
+    }
+    for (i in 0..n6) {
+        let f = Ptr.toBorrow(first6.add(i));
+        var out: [u8; 256] = [0; 256];
+        var w = TextWriter.create(mut out[..]);
+        flowHead(mut w, FLOW_FW, 4, f.proto);
+        endpoint(mut w, borrow f.src[0] as *u8, f.src_port, f.proto, true, true);
+        w.text(" -> ");
+        endpoint(mut w, borrow f.dst[0] as *u8, f.dst_port, f.proto, true, false);
+        flowTail(mut w, false, f.expires_ms);
+        put(1, mut w);
+    }
+    return 0;
+}
+
+/// vmctl's `port-forward`, `filter` and `flows`: argv is from that word on. Its exit status, or -1 when the word is
+/// none of them.
+/// Safety: `argv` holds `argc` (at least one) strings; one thread.
+@export("vmctl_net")
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let word = string(argv.read() as *CChar);
+    let n = truncate<usize>(argc) - 1;
+    let isFlows = is(word, "flows");
+    if (!isFlows && !is(word, "port-forward") && !is(word, "filter")) {
+        return -1;
+    }
+    if (if (isFlows) n > 1 else n < 1) {
+        return vmctl_usage();
+    }
+    var only: u32? = null;
+    if (isFlows && n == 1) {
+        only = ownerOf(argv.add(1).read() as *CChar);
+        if (only == null) {
+            complain("bad guest address", 0);
+            return 2;
+        }
+    }
+    let fd = cosmo_open("/dev/net/tapctl\0".ptr as *CChar, O_RDWR, 0);
+    if (fd < 0) {
+        return complain("cannot open /dev/net/tapctl", fd);
+    }
+    let h = truncate<i32>(fd);
+    let rc = if (isFlows) flows(h, only) else if (is(word, "filter")) filter(h, n, argv.add(1)) else portForward(
+        h,
+        n,
+        argv.add(1),
+    );
+    let _ = cosmo_close(h);
+    return rc;
+}

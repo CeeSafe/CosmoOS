@@ -101,6 +101,11 @@ extern "C" {
     fn sock_set_error(s: *mut socket, err: i32);
 }
 
+extern "C" {
+    /// icmp6.cee: an error about a packet with its fixed header in the first mbuf, which stays the caller's.
+    fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
+}
+
 // ---- Constants (the C headers') ----
 
 /// uapi/cosmo/syscall.h's families.
@@ -116,6 +121,9 @@ const M_CSUM_OK: u32 = 16;
 const M_FW_QUIET: u32 = 32;
 /// udp.h.
 const UDP_HLEN: u32 = 8;
+const IPV6_HLEN: u32 = 40;
+const ICMPV6_DEST_UNREACH: u8 = 1;
+const ICMPV6_UNREACH_PORT: u8 = 4;
 const UDP_RXQ_MAX: u32 = 64;
 const EPHEMERAL_LO: u32 = 49152;
 const EPHEMERAL_HI: u32 = 65535;
@@ -329,6 +337,75 @@ unsafe fn setRemote(pcb: *mut udp_pcb, remote: *netaddr) {
     spin_unlock_irqrestore(pcbsLock(), s);
 }
 
+/// Where `pcb`'s datagrams to `to` leave from, into `out`, a netaddr whose port is left alone: its own address, or without
+/// one the address of the way there. -ENETUNREACH without a way.
+/// Safety: `pcb` is a pcb udp_pcb_init made; `to` points to a netaddr of its family and `out` to a writable one.
+unsafe fn sourceOf(pcb: *udp_pcb, to: *netaddr, out: *mut netaddr) -> i32 {
+    let port = Ptr.toBorrow(out as *netaddr).port;
+    let local = borrow Ptr.toBorrow(pcb).local as *netaddr;
+    copyAddr(out, local);
+    let o = Ptr.toBorrowMut(out);
+    o.port = port;
+    if (netaddr_is_unspecified(local)) {
+        if (o.family == AF_INET) {
+            o.v4 = ipv4_source_for(Ptr.toBorrow(to).v4);
+        } else {
+            ipv6_source_for(borrow Ptr.toBorrow(to).v6 as *in6_addr, borrow mut o.v6 as *mut in6_addr);
+        }
+    }
+    return if (netaddr_is_unspecified(out as *netaddr)) -ENETUNREACH else 0;
+}
+
+/// connect(2) on a datagram socket, as Linux has it: the peer set, and a port for a socket without one. -ENETUNREACH, with
+/// nothing changed, when its datagrams would have no way to `remote`: a C library's getaddrinfo puts a name's addresses in
+/// order by this and by udp_local, so an address that cannot be reached goes last.
+/// Safety: `pcb` is a pcb udp_pcb_init made; `remote` points to another netaddr, of the pcb's family.
+@export("udp_connect")
+unsafe fn connect(pcb: *mut udp_pcb, remote: *netaddr) -> i32 {
+    var from: [u32; 5] = [0; 5];
+    let at = addrIn(borrow mut from);
+    if (!netaddr_is_unspecified(remote)) {
+        let rc = sourceOf(pcb as *udp_pcb, remote, at);
+        if (rc != 0) {
+            return rc;
+        }
+        if (Ptr.toBorrow(pcb as *udp_pcb).local.port == 0) {
+            let bound = bindAny(pcb);
+            if (bound != 0) {
+                return bound;
+            }
+        }
+    }
+    setRemote(pcb, remote);
+    return 0;
+}
+
+/// getsockname(2) of a datagram socket: its own address and port. A connected one that was bound to no address says the
+/// one its datagrams leave from now, as Linux does.
+/// Safety: `pcb` is a pcb udp_pcb_init made; `out` points to a writable netaddr.
+@export("udp_local")
+unsafe fn localOf(pcb: *udp_pcb, out: *mut netaddr) {
+    var peer: [u32; 5] = [0; 5];
+    let to = addrIn(borrow mut peer);
+    let s = spin_lock_irqsave(pcbsLock()); // both are written under it, and a word at a time
+    copyAddr(out, borrow Ptr.toBorrow(pcb).local as *netaddr);
+    copyAddr(to, borrow Ptr.toBorrow(pcb).remote as *netaddr);
+    spin_unlock_irqrestore(pcbsLock(), s);
+    if (netaddr_is_unspecified(out as *netaddr) && !netaddr_is_unspecified(to as *netaddr)) {
+        let _ = sourceOf(pcb, to as *netaddr, out); // without a way there any more: the wildcard, as it is bound
+    }
+}
+
+/// An ephemeral port and no address of its own, for a pcb that has neither.
+/// Safety: `pcb` is a pcb udp_pcb_init made.
+unsafe fn bindAny(pcb: *mut udp_pcb) -> i32 {
+    var any: [u32; 5] = [0; 5];
+    let a = addrIn(borrow mut any);
+    let ab = Ptr.toBorrowMut(a);
+    ab.family = Ptr.toBorrow(pcb as *udp_pcb).local.family;
+    return bind(pcb, a as *netaddr);
+}
+
 // ---- Sending and receiving ----
 
 /// The checksum field's value for a sum: 0 means none in UDP, so a computed 0 is sent as 0xffff.
@@ -354,11 +431,7 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
         return -EMSGSIZE;
     }
     if (Ptr.toBorrow(pcb as *udp_pcb).local.port == 0) {
-        var any: [u32; 5] = [0; 5];
-        let a = addrIn(borrow mut any);
-        let ab = Ptr.toBorrowMut(a);
-        ab.family = family;
-        let rc = bind(pcb, a as *netaddr);
+        let rc = bindAny(pcb);
         if (rc != 0) {
             return rc;
         }
@@ -479,6 +552,17 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
     return true;
 }
 
+/// Whether a socket is bound to `local`, and connected to nobody else than `remote`: what a "packet too big" about a
+/// datagram must name before it is believed (icmp6.cee).
+/// Safety: `local` and `remote` point to netaddrs.
+@export("udp_has_socket")
+unsafe fn hasSocket(local: *netaddr, remote: *netaddr) -> bool {
+    let s = spin_lock_irqsave(pcbsLock());
+    let found = !lookup(Ptr.toBorrow(local).family, local, remote, false).isNull();
+    spin_unlock_irqrestore(pcbsLock(), s);
+    return found;
+}
+
 /// udp.h's udp_input: a datagram from IPv4 (`ip4`) or IPv6 (`ip6`), its header at the packet's start.
 /// Safety: `packet` is a packet the caller hands over; exactly one of `ip4` and `ip6` points to its IP header.
 @export("udp_input")
@@ -577,8 +661,19 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
             return;
         }
         count(borrow RX_NO_PORT);
-        if (ip4.isNull() || (flags & M_BCAST) != 0) {
+        if ((flags & M_BCAST) != 0) {
             m_freem(m);
+            return;
+        }
+        if (ip4.isNull()) {
+            let q = m_prepend(m, UDP_HLEN + IPV6_HLEN);
+            if (!q.isNull()) {
+                let d = SliceMut.fromRaw(Ptr.toBorrow(q as *mbuf).data, (IPV6_HLEN + UDP_HLEN) as usize);
+                d[..IPV6_HLEN as usize].copyFrom(Slice.fromRaw(ip6 as *u8, IPV6_HLEN as usize));
+                d[IPV6_HLEN as usize..].copyFrom(quoted[..]);
+                icmpv6_send_error(nif, q, ICMPV6_DEST_UNREACH, ICMPV6_UNREACH_PORT, 0);
+                m_freem(q);
+            }
             return;
         }
         let ihl = ((Ptr.toBorrow(ip4).vhl & 0xf) as u32) * 4;

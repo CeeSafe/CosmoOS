@@ -450,6 +450,11 @@ it was and exits 1. `netcfg show` prints the leases: state, address and
 prefix, gateway, server, lease, T1/T2 and the time left, DNS servers,
 and the host name a lease carries.
 
+**IPv6** (netctl version 10). The name servers IPv6 routers name (RFC 8106)
+follow the leases' in the file, one with a link-local address as
+`fe80::1%eth0`; musl's resolver uses a file's first three. A network with
+routers' servers and no lease that names one gets a file of theirs.
+
 **While the machine runs** (NET-13). The service `netcfg`
 (`/etc/svc/netcfg`: `netcfg --watch`, privileges `net sys_admin`) looks at
 the leases every 30 seconds (`--watch S`) and writes either file only when
@@ -504,6 +509,13 @@ out, and so are the lines syslogd put there. syslogd writes a `kern` message
 to the file alone: in the kernel's log it would come round again. A panic's
 last lines are not in the file: nothing runs to write them.
 
+**The audit log.** `klogd` also reads `/dev/audit`
+(docs/kernel/security/design.md, "The audit log") every two seconds, and
+writes the records with the time to `/var/log/audit` itself, a file kept as
+`messages` is. They do not go through `/dev/log`, where any user could send
+a line that looks like one. When `klogd` is restarted it tells again what the
+kernel still has.
+
 **Starting.** At its start it clears the path only of a socket node no one
 is bound to (an earlier run's: a probe `connect` fails with `ECONNREFUSED`,
 the one error that says so): a file there, a socket another `syslogd`
@@ -551,9 +563,9 @@ password until `passwd` sets one; `login`, `su` and, with a key in its
 kept out of root's files by their modes. `sudo` has no counterpart: `su`
 needs `PRIV_CRED`, which only root has.
 
-## ip (`userland/system/ip.c`; shell completeness S1)
+## ip (`userland/system/ip.cee`; shell completeness S1)
 
-`/sbin/ip` shows the machine's addresses, links, IPv4 routes and ARP
+`/sbin/ip` shows the machine's addresses, links, routes and
 neighbours in iproute2's format: `ip a`, `ip addr`, `ip link`, `ip r`,
 `ip route`, `ip neigh`, each with `show [dev] NAME` and `-4`/`-6`,
 abbreviated as iproute2 allows. BusyBox's `ip` speaks only netlink, which
@@ -563,14 +575,26 @@ lease section for which addresses are DHCP's, shown `dynamic` with the
 lease's time left and `proto dhcp` -- while the interface still has the
 lease's address and mask, and the default route the lease's router; an
 address set by hand is shown static). It is the deliberate substitute until
-netlink exists, and read-only: any command that would change something
-(`add`, `del`, `set`, `flush`) is refused with exit 2, and BusyBox's
-`ifconfig` and `route` configure (under `PRIV_NET`). Its lines follow
+netlink exists. IPv4 it only shows: a command that would change it is refused
+with exit 2, and BusyBox's `ifconfig` and `route` configure (under
+`PRIV_NET`). Its lines follow
 iproute2's field for field and leave out what the kernel does not report
 (qdisc, group, qlen, a link mode), as iproute2 does when a kernel omits an
-attribute; IPv6 shows each link-local address, the one link-local route
-there is (through the default interface, which `ipv6_route` sends every
-link-local destination to) and no neighbours. Reading the snapshot takes `PRIV_NET`, as every netctl read
+attribute.
+
+**IPv6** (netctl version 10; `docs/audit/2026-12-23-ipv6-addresses-report.md`).
+Each address is shown with what iproute2 says of it (`dynamic`, `deprecated`,
+`tentative`, `dadfailed`) and its two lifetimes; the routes a router gave as
+`proto ra` or, for its networks, `proto kernel`, with the time left; the
+link-local route once, through the default interface, which `ipv6_route` sends
+every link-local destination to; and the neighbours. Here `ip` also changes
+things, since nothing else does: `ip -6 addr add|del ADDRESS/PREFIX dev NAME`,
+`ip -6 route add|del NETWORK/PREFIX|default [via ADDRESS] [dev NAME]`, and, not
+iproute2's, `ip -6 addr auto on|off dev NAME`, whether the interface listens to
+routers. A route's interface is found by its gateway when it is not named, and
+`del` finds the rest of the route it is given. None of it is kept over a
+restart; a line in `/etc/rc` or a service does that.
+ Reading the snapshot takes `PRIV_NET`, as every netctl read
 does, so an unprivileged `ip` is refused where Linux's would answer
 (inventory).
 

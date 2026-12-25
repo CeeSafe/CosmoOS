@@ -168,7 +168,7 @@ static void log_memory_map(void)
     const struct cosmoboot_mem_entry *map = bootinfo_mem_map(&n);
     const struct cosmoboot_info *info = bootinfo_get();
 
-    kdebug("kernel image: virt %p phys 0x%llx size 0x%llx",
+    kinfo("kernel image: virt %p phys 0x%llx size 0x%llx",
            (void *)(uintptr_t)info->kernel_virt_base,
            (unsigned long long)info->kernel_phys_base,
            (unsigned long long)info->kernel_size);

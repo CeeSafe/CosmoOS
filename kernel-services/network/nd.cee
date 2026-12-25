@@ -1,4 +1,4 @@
-// nd.cee - Neighbour discovery (RFC 4861) for link-local addresses (kernel/include/kernel/net/ip.h's ND half), in
+// nd.cee - Neighbour discovery (RFC 4861) for every address of this host's (kernel/include/kernel/net/ip.h's ND half), in
 // CeeSafe: roadmap 2.0 SA6. A table of 32 neighbours keyed by (interface, address); resolutions that park one packet
 // while a solicitation is out; solicitations and advertisements in, which teach the table what they may (N25); and
 // the ageing pass arp.cee's work item runs, which retries, times out and expires entries.
@@ -12,6 +12,7 @@
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields the messages read and write.
     struct mbuf {
+        nextpkt: *mut mbuf;
         data: *mut u8;
         len: u32;
         pkt: mbuf_pkt;
@@ -27,7 +28,9 @@ extern "C" {
     /// the link-local address, fixed while the interface is registered.
     struct netif {
         obj: kobject;
+        name: [u8; 8];
         mac: [u8; 6];
+        index: u32;
         flags: AtomicU32;
         ip6_ll: in6_addr;
     }
@@ -55,6 +58,26 @@ extern "C" {
     fn arch_cpu_relax();
 }
 
+@header("uapi/cosmo/netctl.h")
+extern "C" {
+    struct cosmo_netctl_neigh6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        mac: [u8; 6];
+        state: u8;
+    }
+    @cvalue("COSMO_NETCTL_NEIGH_INCOMPLETE")
+    const NEIGH_INCOMPLETE: u8 = 1;
+    @cvalue("COSMO_NETCTL_NEIGH_REACHABLE")
+    const NEIGH_REACHABLE: u8 = 2;
+}
+
+extern "C" {
+    /// addr6.cee: what a neighbour's message about `target` is about (TARGET_*), and that somebody else has it.
+    fn addr6_target(index: u32, target: *in6_addr) -> u32;
+    fn addr6_conflict(index: u32, target: *in6_addr);
+}
+
 extern "C" {
     /// netparse.cee's decoder of an ND message's 32 bytes (netparse_types.h): the target, then the link-layer address
     /// of the option `optType` (zero without it), into 22 bytes; the result is whether the option was there.
@@ -68,6 +91,9 @@ const ICMPV6_NS: u8 = 135;
 const ICMPV6_NA: u8 = 136;
 /// An ND message: type, code, checksum, flags, the target, one link-layer address option of 8 bytes.
 const ND_LEN: u32 = 32;
+/// addr6_target's answers.
+const TARGET_OURS: u32 = 1;
+const TARGET_ASKED: u32 = 2;
 const IPV6_HLEN: u32 = 40;
 const ND_TABLE_SIZE: usize = 32;
 const ND_RETRY_NS: u64 = 1000000000;
@@ -94,7 +120,7 @@ struct Entry {
     mac: [u8; 6];
     state: u8;
     updatedNs: u64;
-    pending: usize; // an mbuf the entry owns, parked until the neighbour answers; 0 for none
+    pending: usize; // a datagram the entry owns, parked until the neighbour answers; 0 for none
     tries: u32;
     nif: usize; // the interface, whose flush removes the entry before the interface goes
 }
@@ -149,6 +175,30 @@ fn wipe(e: borrow mut Entry) {
     e.nif = 0;
 }
 
+/// Frees a parked datagram: its one packet, or a fragmented one's, linked in order by nextpkt; nothing for NULL.
+/// Safety: the packets are the caller's.
+unsafe fn freeParked(first: *mut mbuf) {
+    var m = first;
+    while (!m.isNull()) {
+        let next = Ptr.toBorrow(m).nextpkt;
+        m_freem(m);
+        m = next;
+    }
+}
+
+/// Sends a parked datagram, every packet of it.
+/// Safety: as freeParked; `mac` points to ETH_ALEN bytes.
+unsafe fn sendParked(nif: *mut netif, first: *mut mbuf, mac: *u8) {
+    var m = first;
+    while (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        let next = b.nextpkt;
+        b.nextpkt = 0 as *mut mbuf;
+        ether_output(nif, m, mac, ETH_P_IPV6);
+        m = next;
+    }
+}
+
 /// A free slot, or with `evict` the least recently updated reachable entry (an incomplete one has a resolution in
 /// flight). Without `evict` a full table yields null.
 /// Safety: the table's packets are its own.
@@ -176,7 +226,7 @@ unsafe fn allocate(t: borrow mut Table, ip: borrow [u8; 16], nif: usize, evict: 
     }
     let v = victim?;
     if (t.entries[v].state != FREE) {
-        m_freem(t.entries[v].pending as *mut mbuf);
+        freeParked(t.entries[v].pending as *mut mbuf);
     }
     wipe(mut t.entries[v]);
     t.entries[v].ip = ip;
@@ -235,8 +285,14 @@ unsafe fn output(nif: *mut netif, message: *mut mbuf, src: *in6_addr, dst: *in6_
     return ether_output(nif, m, dstMac, ETH_P_IPV6);
 }
 
-/// Sends a solicitation for `target` or an advertisement of it, from the interface's link-local address, with its
-/// MAC in the option.
+/// output, for addr6.cee's solicitations.
+/// Safety: as output.
+@export("nd_send")
+unsafe fn sendFor(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, mac: *u8) -> i32 =>
+    output(nif, m, src, dst, mac);
+
+/// Sends a solicitation for `target` or an advertisement of it, with its MAC in the option: a solicitation from the
+/// interface's link-local address, an advertisement from the address it is about.
 /// Safety: as `output`; `target` and `dst` point to 16 readable bytes.
 unsafe fn send(nif: *mut netif, kind: u8, target: *in6_addr, dst: *in6_addr, dstMac: *u8) -> i32 {
     let m = m_getcl();
@@ -249,7 +305,8 @@ unsafe fn send(nif: *mut netif, kind: u8, target: *in6_addr, dst: *in6_addr, dst
         msg.fill(0);
         msg[0] = kind;
         if (kind == ICMPV6_NA) {
-            msg[4] = 0x60; // solicited and override
+            // Override, and solicited unless it goes to everybody, the answer to one who has no address yet.
+            msg[4] = if (Ptr.toBorrow(dst).s6_addr[0] == 0xff) 0x20 else 0x60;
         }
         let address = Ptr.toBorrow(target).s6_addr;
         msg[8..24].copyFrom(address[..]);
@@ -260,7 +317,7 @@ unsafe fn send(nif: *mut netif, kind: u8, target: *in6_addr, dst: *in6_addr, dst
         packet.len = ND_LEN;
         packet.pkt.len = ND_LEN;
     }
-    return output(nif, m, borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr, dst, dstMac);
+    return output(nif, m, if (kind == ICMPV6_NA) target else borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr, dst, dstMac);
 }
 
 /// A solicitation for `ip` to its solicited-node group.
@@ -331,7 +388,7 @@ unsafe fn resolve(nif: *mut netif, ipAt: *in6_addr, mac: *mut u8, packet: *mut m
             }
             let i = at!;
             if (!packet.isNull()) {
-                m_freem(t.entries[i].pending as *mut mbuf); // the newer packet replaces the parked one, uncounted
+                freeParked(t.entries[i].pending as *mut mbuf); // the newer packet replaces the parked one, uncounted
                 t.entries[i].pending = packet as usize;
             }
             if (sendNow) {
@@ -340,7 +397,7 @@ unsafe fn resolve(nif: *mut netif, ipAt: *in6_addr, mac: *mut u8, packet: *mut m
         }
     }
     if (down) {
-        m_freem(packet);
+        freeParked(packet);
         return -ENETUNREACH;
     }
     if (sendNow) {
@@ -401,7 +458,24 @@ unsafe fn inputSolicitation(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr
     let src = Ptr.toBorrow(ip6).src.s6_addr;
     let ours = Ptr.toBorrow(nif).ip6_ll.s6_addr;
     let unspecified = [0u8; 16];
-    if (!sameAddress(borrow d.target, borrow ours) || sameAddress(borrow src, borrow unspecified)) {
+    let targetAt = borrow d.target as *[u8; 16] as *in6_addr;
+    let whose = if (sameAddress(borrow d.target, borrow ours)) TARGET_OURS else addr6_target(
+        Ptr.toBorrow(nif).index, targetAt,
+    );
+    if (sameAddress(borrow src, borrow unspecified)) {
+        // Somebody asks whether the address is free (RFC 4862 §5.4.3): it is not, or both of us ask, and neither has it.
+        if (whose == TARGET_OURS) {
+            var all: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            var allMac: [u8; 6] = [0x33, 0x33, 0, 0, 0, 1];
+            send(
+                nif, ICMPV6_NA, targetAt, borrow all as *[u8; 16] as *in6_addr, borrow allMac as *[u8; 6] as *u8,
+            );
+        } else if (whose == TARGET_ASKED) {
+            addr6_conflict(Ptr.toBorrow(nif).index, targetAt);
+        }
+        return;
+    }
+    if (whose != TARGET_OURS) {
         return;
     }
     // Learn the asker (never at the cost of an entry in use), answer with our address. A packet parked on the asker's
@@ -439,11 +513,11 @@ unsafe fn inputSolicitation(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr
     }
     var asker = in6Bytes(borrow src);
     send(
-        nif, ICMPV6_NA, borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr, borrow asker as *[u8; 16] as *in6_addr,
+        nif, ICMPV6_NA, targetAt, borrow asker as *[u8; 16] as *in6_addr,
         borrow d.mac as *[u8; 6] as *u8,
     );
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8, ETH_P_IPV6);
+        sendParked(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8);
     }
 }
 
@@ -454,6 +528,7 @@ unsafe fn inputAdvertisement(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hd
         Some(v) => v,
         null => { return; }
     };
+    addr6_conflict(Ptr.toBorrow(nif).index, borrow d.target as *[u8; 16] as *in6_addr); // it has what we ask about
     if (!d.hasMac) {
         return;
     }
@@ -484,7 +559,7 @@ unsafe fn inputAdvertisement(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hd
         }
     }
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8, ETH_P_IPV6);
+        sendParked(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8);
     }
 }
 
@@ -579,7 +654,7 @@ unsafe fn flush(nif: *mut netif) {
             if (t.entries[i].pending != 0) {
                 PENDING_DROPPED.fetchAddWith(1, Ordering.Relaxed);
             }
-            m_freem(t.entries[i].pending as *mut mbuf);
+            freeParked(t.entries[i].pending as *mut mbuf);
             wipe(mut t.entries[i]);
         }
     }
@@ -619,7 +694,7 @@ unsafe fn age(now: u64) {
                 if (t.entries[i].pending != 0) {
                     PENDING_DROPPED.fetchAddWith(1, Ordering.Relaxed); // the give-up path, for symmetry
                 }
-                m_freem(t.entries[i].pending as *mut mbuf);
+                freeParked(t.entries[i].pending as *mut mbuf);
                 wipe(mut t.entries[i]);
                 continue;
             }
@@ -642,6 +717,28 @@ unsafe fn age(now: u64) {
         solicit(nif, borrow retries[k].ip);
         kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
     }
+}
+
+/// The table for netctl's listing, copied under its lock; how many entries there are, `most` at most.
+/// Safety: `out` has room for `most` records.
+@export("nd_list")
+unsafe fn list(out: *mut cosmo_netctl_neigh6, most: u32) -> u32 {
+    var n: u32 = 0;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ND_TABLE_SIZE) {
+        let e = borrow t.entries[i];
+        if (e.state == FREE || n == most) {
+            continue;
+        }
+        let o = Ptr.toBorrowMut(out.add(n as usize));
+        o.ifname = Ptr.toBorrow(e.nif as *netif).name; // it outlives its entries
+        o.addr = e.ip;
+        o.mac = e.mac;
+        o.state = if (e.state == REACHABLE) NEIGH_REACHABLE else NEIGH_INCOMPLETE;
+        n += 1;
+    }
+    return n;
 }
 
 /// Every entry free, as the C's memset (net_init's, before any interface).

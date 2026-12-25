@@ -57,7 +57,8 @@ shell's users read by that name, in Linux's format.** `meminfo`, `stat`,
 because a Linux program here opens each (`free`, `top`, `df`,
 `uptime`); `version` and `cpuinfo` are on it because the roadmap names
 them as what a person at the shell reads (shell completeness S3, which
-revised this invariant: nothing here opens either). Each says only what this kernel
+revised this invariant: nothing here opens either); `filesystems` is what
+`mount` reads when it is not told a type. Each says only what this kernel
 measures, in the fields and units Linux's file uses; a field with no
 figure is 0 or absent (design.md, "Layout"), never an estimate made to
 look like a measurement. `<pid>/stat`, `<pid>/status` (Linux's

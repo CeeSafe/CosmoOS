@@ -35,6 +35,7 @@
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
 #include <kernel/net/fw.h>
+#include <kernel/net/fw6_types.h>
 #include <kernel/net/inet.h>
 #include <kernel/net/ip.h>
 #include <kernel/net/tapsvc.h>
@@ -213,7 +214,7 @@ static unsigned l4_bytes(const struct l4 *t, uint8_t *b)
     memset(b, 0, 20);
     for (unsigned k = 0; k < 20; k++)
         b[k] = (uint8_t)next();
-    if (t->proto == IPPROTO_ICMP) {
+    if (t->proto == IPPROTO_ICMP || t->proto == IPPROTO_ICMPV6) {
         b[0] = t->icmp_type;
         b[4] = (uint8_t)(t->icmp_id >> 8);
         b[5] = (uint8_t)t->icmp_id;
@@ -734,8 +735,187 @@ static void fw_bench(void)
            FW_RULES_PER_GUEST, rules[4]);
 }
 
+/* ---- IPv6 (2026-12-23): the host's rules and flows, and a guest's rules, for both families ---- */
+
+static const struct in6_addr US = { { 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15 } };
+static const struct in6_addr PEER = { { 0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53 } };
+static const struct in6_addr OTHER = { { 0x20, 0x01, 0x0d, 0xb8, 0x80, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53 } };
+
+/* The transport header alone, `pad` bytes in, as the chains find it past IPv6's headers. */
+static struct mbuf *l4_at(const struct l4 *t, unsigned pad)
+{
+    uint8_t b[80] = { 0 };
+    unsigned n = l4_bytes(t, b + pad);
+    return packet(b, pad + n);
+}
+
+static bool in6(const struct in6_addr *src, struct l4 t)
+{
+    struct mbuf *m = l4_at(&t, 48);
+    bool ok = fw_host_verdict6(m, src, &US, t.proto, 48) == FW_ACCEPT;
+    m_freem(m);
+    return ok;
+}
+
+static bool in4(uint32_t src, struct l4 t)
+{
+    uint8_t hdr[60];
+    unsigned ihl;
+    struct mbuf *m;
+    do {   /* whole, for these */
+        m = datagram(&t, src, A(10, 0, 2, 15), hdr, &ihl);
+        if (m->pkt.len >= ihl + 14 || (t.proto != IPPROTO_TCP && m->pkt.len >= ihl + 8))
+            break;
+        m_freem(m);
+    } while (1);
+    bool ok = fw_host_verdict(&g_uplink, m, (const struct ipv4_hdr *)hdr, ihl) == FW_ACCEPT;
+    m_freem(m);
+    return ok;
+}
+
+static bool out6(const struct in6_addr *dst, struct l4 t, unsigned flags, bool record)
+{
+    struct mbuf *m = l4_at(&t, 0);
+    bool ok = fw_output_verdict6(flags, m, &US, dst, t.proto) == FW_ACCEPT;
+    struct fw_host_flow6 f;
+    if (ok && record && fw_host_flow6_of(flags, m, &US, dst, t.proto, &f))
+        fw_host_record6(&f);
+    m_freem(m);
+    return ok;
+}
+
+static struct fw_rule6 rule6(uint8_t dir, uint8_t proto, uint16_t port, const struct in6_addr *src, uint8_t prefix,
+                             uint8_t verdict)
+{
+    struct fw_rule6 r;
+    memset(&r, 0, sizeof(r));
+    r.r = (struct fw_rule){ .direction = dir, .proto = proto, .dst_port = port, .src_prefix = prefix, .verdict = verdict };
+    if (prefix != 0)
+        memcpy(r.src, src, 16);
+    return r;
+}
+
+static void test_ipv6(void)
+{
+    g_rng = SEED;
+    setup();
+    fw_flush();
+    const struct l4 ssh = { .proto = IPPROTO_TCP, .sport = 40000, .dport = 22, .tcp_flags = TH_SYN };
+    const struct l4 web = { .proto = IPPROTO_TCP, .sport = 40000, .dport = 80, .tcp_flags = TH_SYN };
+    const uint32_t v4 = A(93, 184, 216, 34);
+    struct l4 icmp = { .proto = IPPROTO_ICMPV6, .icmp_id = 7 };
+
+    /* A rule that names no address is about the port, whichever way it is reached. */
+    struct fw_rule r = { .direction = FW_DIR_FROM_UPLINK, .proto = IPPROTO_TCP, .dst_port = 22, .verdict = FW_DROP };
+    EXPECT(in6(&PEER, ssh) && in4(v4, ssh));
+    EXPECT(fw_rule_add(FW_HOST_GUEST_IP, 99, &r) == 0);
+    EXPECT(!in6(&PEER, ssh) && !in4(v4, ssh) && in6(&PEER, web) && in4(v4, web));
+    /* An IPv4 address is IPv4's alone: neither its rule nor its wildcard's length matches an IPv6 one. */
+    struct fw_rule from = { .direction = FW_DIR_FROM_UPLINK, .proto = IPPROTO_TCP, .dst_port = 80, .verdict = FW_DROP,
+                            .src_prefix = 1, .src_ip = A(0, 0, 0, 0) };
+    EXPECT(fw_rule_add(FW_HOST_GUEST_IP, 99, &from) == 0);
+    EXPECT(!in4(v4, web) && in6(&PEER, web));
+    /* An IPv6 prefix, before the rule it makes an exception to. A bit past the prefix is not looked at, one in it is. */
+    struct fw_rule6 allow = rule6(FW_DIR_FROM_UPLINK, IPPROTO_TCP, 22, &PEER, 48, FW_ACCEPT);
+    EXPECT(fw_rule6_add(0, &allow) == 0 && fw_rule6_add(0, &allow) == -EEXIST);
+    EXPECT(in6(&PEER, ssh) && !in6(&OTHER, ssh) && !in4(v4, ssh));
+    struct in6_addr host = PEER;
+    host.s6_addr[15] ^= 0x80;
+    EXPECT(in6(&host, ssh));
+    host.s6_addr[5] ^= 1;
+    EXPECT(!in6(&host, ssh));
+    /* Every length from 1 to 128 looks at exactly its own bits. */
+    for (unsigned p = 1; p <= 128; p++) {
+        struct fw_rule6 one = rule6(FW_DIR_FROM_UPLINK, IPPROTO_UDP, 9, &PEER, (uint8_t)p, FW_DROP);
+        const struct l4 u = { .proto = IPPROTO_UDP, .sport = 1, .dport = 9 };
+        EXPECT(fw_rule6_add(0, &one) == 0);
+        struct in6_addr in = PEER, past = PEER;
+        in.s6_addr[(p - 1) / 8] ^= (uint8_t)(0x80 >> ((p - 1) % 8));
+        EXPECT(!in6(&PEER, u) && in6(&in, u));
+        if (p < 128) {
+            past.s6_addr[p / 8] ^= (uint8_t)(0x80 >> (p % 8));
+            EXPECT(!in6(&past, u));
+        }
+        EXPECT(fw_rule6_del(&one) == 0 && fw_rule6_del(&one) == -ENOENT);
+    }
+    /* The lists: each family's, and the place of each among all of them. */
+    struct fw_rule six_as4[FW_RULES_PER_GUEST];
+    struct fw_rule6 six[FW_RULES_PER_GUEST];
+    EXPECT(fw_rule_list(FW_HOST_GUEST_IP, six_as4, FW_RULES_PER_GUEST) == 2);
+    EXPECT(six_as4[0].dst_port == 22 && six_as4[1].src_prefix == 1);
+    EXPECT(fw_rule6_list(six, FW_RULES_PER_GUEST) == 1 && six[0].index == 0 && six[0].r.src_prefix == 48);
+    EXPECT(memcmp(six[0].src, &PEER, 16) == 0 && six[0].r.src_ip == 0);
+    /* What is not a rule: too long a prefix, an address without one, IPv4's ICMP, a direction not the host's. */
+    struct fw_rule6 bad = rule6(FW_DIR_FROM_UPLINK, 0, 0, &PEER, 129, FW_DROP);
+    EXPECT(fw_rule6_add(0, &bad) == -EINVAL);
+    bad = rule6(FW_DIR_FROM_UPLINK, 0, 0, &PEER, 64, FW_DROP);
+    bad.r.src_prefix = 0;
+    EXPECT(fw_rule6_add(0, &bad) == -EINVAL);
+    bad = rule6(FW_DIR_FROM_UPLINK, IPPROTO_ICMP, ICMP_ECHO, &PEER, 64, FW_DROP);
+    EXPECT(fw_rule6_add(0, &bad) == -EINVAL);
+    bad = rule6(FW_DIR_TO_HOST, 0, 0, &PEER, 64, FW_DROP);
+    EXPECT(fw_rule6_add(0, &bad) == -EINVAL);
+
+    /* Default DROP: discovery and errors still come in, an echo request and anything short do not. */
+    fw_flush();
+    EXPECT(fw_policy_set(FW_HOST_GUEST_IP, FW_DIR_FROM_UPLINK, FW_DROP) == 0);
+    EXPECT(!in6(&PEER, ssh) && !in4(v4, ssh));
+    for (unsigned type = 0; type < 256; type++) {
+        icmp.icmp_type = (uint8_t)type;
+        EXPECT(in6(&PEER, icmp) == (type <= 4 || (type >= 133 && type <= 137)));
+    }
+    struct mbuf *shortm = packet((const uint8_t *)"\x87\0\0\0", 4);
+    EXPECT(fw_host_verdict6(shortm, &PEER, &US, IPPROTO_ICMPV6, 0) == FW_DROP);
+    m_freem(shortm);
+    struct fw_rule6 ping = rule6(FW_DIR_FROM_UPLINK, IPPROTO_ICMPV6, ICMPV6_ECHO, NULL, 0, FW_ACCEPT);
+    EXPECT(fw_rule6_add(0, &ping) == 0);
+    icmp.icmp_type = ICMPV6_ECHO;
+    EXPECT(in6(&PEER, icmp));
+    icmp.icmp_type = ICMPV6_ECHO_REPLY;
+    EXPECT(!in6(&PEER, icmp));
+
+    /* What the host asked comes back: UDP by its ports, an echo by its identifier; TCP is the connection's own. */
+    const struct l4 ask = { .proto = IPPROTO_UDP, .sport = 5000, .dport = 53 };
+    const struct l4 answer = { .proto = IPPROTO_UDP, .sport = 53, .dport = 5000 };
+    EXPECT(!in6(&PEER, answer) && out6(&PEER, ask, NETIF_UP, true) && in6(&PEER, answer) && !in6(&OTHER, answer));
+    icmp.icmp_type = ICMPV6_ECHO;
+    EXPECT(out6(&PEER, icmp, NETIF_UP, true));
+    icmp.icmp_type = ICMPV6_ECHO_REPLY;
+    EXPECT(in6(&PEER, icmp));
+    icmp.icmp_id++;
+    EXPECT(!in6(&PEER, icmp));
+    struct fw_flow_info four[4];
+    struct fw_flow6_info flows[4];
+    EXPECT(fw_flow_list(four, 4, g_now) == 0 && fw_flow6_list(flows, 4, g_now) == 2);
+    EXPECT(memcmp(flows[0].a, &US, 16) == 0 && memcmp(flows[0].b, &PEER, 16) == 0 && flows[0].b_port == 53);
+    EXPECT(out6(&PEER, web, NETIF_UP, true) && fw_flow6_list(flows, 4, g_now) == 2);
+    g_now += 31000000000ull;
+    EXPECT(!in6(&PEER, answer) && fw_flow6_list(flows, 4, g_now) == 0);
+
+    /* OUTPUT, by address and by egress. */
+    fw_flush();
+    struct fw_rule6 no = { .r = { .direction = FW_DIR_OUTPUT, .dst_prefix = 128, .verdict = FW_DROP } };
+    memcpy(no.dst, &OTHER, 16);
+    EXPECT(fw_test_out_fast() && fw_rule6_add(0, &no) == 0 && !fw_test_out_fast());
+    EXPECT(!out6(&OTHER, web, NETIF_UP, false) && out6(&PEER, web, NETIF_UP, false));
+    EXPECT(fw_rule6_del(&no) == 0 && fw_test_out_fast());
+
+    /* A guest is its tap's, whatever address it sends from: refused by default, let in by a rule about a port. */
+    fw_guest_attach(guest_ip(0), gateway_ip(0));
+    struct mbuf *m = l4_at(&ssh, 40);
+    EXPECT(fw_input_verdict6(&g_taps[0], m, &PEER, &US, IPPROTO_TCP, 40) == FW_DROP);
+    struct fw_rule open = { .direction = FW_DIR_TO_HOST, .proto = IPPROTO_TCP, .dst_port = 22, .verdict = FW_ACCEPT };
+    EXPECT(fw_rule_add(guest_ip(0), 0, &open) == 0);
+    EXPECT(fw_input_verdict6(&g_taps[0], m, &PEER, &US, IPPROTO_TCP, 40) == FW_ACCEPT);
+    EXPECT(fw_input_verdict6(&g_taps[1], m, &PEER, &US, IPPROTO_TCP, 40) == FW_DROP);   /* another guest's tap */
+    m_freem(m);
+    fw_flush();
+    EXPECT(g_live == 0 && harness_locks_held() == 0);
+}
+
 static const struct host_test tests[] = {
     { "fw digest", test_digest },
+    { "fw ipv6", test_ipv6 },
 };
 
 int main(void)

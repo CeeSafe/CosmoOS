@@ -67,8 +67,10 @@ native arguments.
 - vDSO/fast paths.
 - Compatibility numbering of any other operating system (the Linux
   numbering is the Linux personality's, `compat/linux/`).
-- Audit logging and argument-level (seccomp-BPF-style) filtering; the
-  filter decides by number only.
+- Audit logging. The filter decides by number only; the filters a Linux
+  program puts on itself see arguments too, and the dispatcher only asks
+  them (`kernel/syscall/seccomp.cee`,
+  `docs/compat/linux/design.md`).
 
 ## Data structures
 

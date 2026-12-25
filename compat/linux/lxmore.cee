@@ -95,6 +95,7 @@ extern "C" {
     fn lx_rt_sigtimedwait(a: *mut syscall_args) -> i64;
     fn lx_faccessat2(a: *mut syscall_args) -> i64;
     fn lx_renameat2(a: *mut syscall_args) -> i64;
+    fn seccomp_call(operation: u32, flags: u32, argument: u64) -> i64; // kernel/syscall/seccomp.cee
 }
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
@@ -387,6 +388,8 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
     var r: i64 = 0;
     if (nr == number(73, 32)) {
         r = lx_flock(a);
+    } else if (nr == number(317, 277)) {
+        r = seccomp_call(argU32(a, 0), argU32(a, 1), arg(a, 2));
     } else if (nr == number(229, 114)) {
         r = lx_clock_getres(a);
     } else if (nr == number(159, 171)) {

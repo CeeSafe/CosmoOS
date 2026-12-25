@@ -1,0 +1,976 @@
+// ip.cee - The machine's addresses, links, routes and neighbours, in the format iproute2's ip prints them; and IPv6's
+// addresses, routes and whether an interface listens to routers, changed (docs/userland/design.md, "ip"). In CeeSafe
+// since it changes anything (NET-10; docs/build/ceesafe.md, "User programs").
+//
+//   ip [-4|-6] address|link|route|neigh [show [dev] [NAME]]
+//   ip -6 address add|del ADDRESS[/PREFIX] dev NAME
+//   ip -6 address auto on|off dev NAME
+//   ip -6 route add|del default|NETWORK/PREFIX [via ADDRESS] [dev NAME]
+//
+// The kernel has no netlink, which is all the real ip and BusyBox's speak; this one reads and writes /dev/net/tapctl
+// (uapi/cosmo/netctl.h), as netcfg and vmctl do. An address is an IPv6 one by its colons, so -6 is only needed where
+// no address says it (`route add default dev eth0`). IPv4 is changed by BusyBox's ifconfig and route, through the
+// interface ioctls, and a change asked for here is refused.
+
+@header("cosmo/syscall.h")
+extern "C" {
+    @cvalue("COSMO_O_RDWR")
+    const O_RDWR: i32 = 2;
+    @cvalue("COSMO_O_RDONLY")
+    const O_RDONLY: i32 = 0;
+    fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
+    fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
+    fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
+    fn cosmo_close(h: i32) -> isize;
+}
+
+@header("string.h", "arpa/inet.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn strerror(err: i32) -> *mut CChar;
+    @cvalue("AF_INET")
+    const AF_INET: i32 = 2;
+    @cvalue("AF_INET6")
+    const AF_INET6: i32 = 10;
+    fn inet_pton(family: i32, text: *CChar, to: *mut void) -> i32;
+    fn inet_ntop(family: i32, from: *void, text: *mut CChar, size: u32) -> *CChar;
+}
+
+@header("uapi/cosmo/netctl.h")
+extern "C" {
+    struct cosmo_netctl_lease {
+        ifname: [u8; 8];
+        state: u8;
+        addr: u32;
+        mask: u32;
+        router: u32;
+        remaining_ms: u32;
+    }
+    struct cosmo_netctl_if {
+        name: [u8; 8];
+        index: u32;
+        flags: u32;
+        mtu: u32;
+        addr: u32;
+        mask: u32;
+        ip6_ll: [u8; 16];
+        mac: [u8; 6];
+    }
+    struct cosmo_netctl_route {
+        ifname: [u8; 8];
+        dst: u32;
+        mask: u32;
+        gateway: u32;
+        src: u32;
+        flags: u32;
+    }
+    struct cosmo_netctl_neigh {
+        ifname: [u8; 8];
+        addr: u32;
+        mac: [u8; 6];
+        state: u8;
+    }
+    struct cosmo_netctl_addr6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        prefix: u8;
+        state: u8;
+        origin: u8;
+        valid_ms: u32;
+        preferred_ms: u32;
+    }
+    struct cosmo_netctl_route6 {
+        ifname: [u8; 8];
+        dst: [u8; 16];
+        gateway: [u8; 16];
+        prefix: u8;
+        origin: u8;
+        expires_ms: u32;
+    }
+    struct cosmo_netctl_neigh6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        mac: [u8; 6];
+        state: u8;
+    }
+    struct cosmo_netctl_ip6 {
+        version: u16;
+        op: u16;
+        ifname: [u8; 16];
+        what: u8;
+        on: u8;
+        prefix: u8;
+        addr: [u8; 16];
+        gateway: [u8; 16];
+    }
+    @cvalue("COSMO_NETCTL_VERSION")
+    const VERSION: u16 = 10;
+    @cvalue(
+        "COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && sizeof(struct cosmo_netctl_ip6) == 56 && sizeof(struct cosmo_netctl_list) == 4 && sizeof(struct cosmo_netctl_filter_list) == 8 && sizeof(struct cosmo_netctl_net6_list) == 12",
+    )
+    const BOUNDS: bool = true;
+    @cvalue("sizeof(struct cosmo_netctl_rule)")
+    const RULE: usize = 12;
+    @cvalue("sizeof(struct cosmo_netctl_filter_guest)")
+    const GUEST: usize = 12;
+    @cvalue("sizeof(struct cosmo_netctl_filter_rule)")
+    const FILTER_RULE: usize = 24;
+    @cvalue("sizeof(struct cosmo_netctl_flow_list)")
+    const FLOWS_HEAD: usize = 128;
+    @cvalue("sizeof(struct cosmo_netctl_flow)")
+    const FLOW: usize = 32;
+    @cvalue("sizeof(struct cosmo_netctl_filter6)")
+    const FILTER6: usize = 48;
+    @cvalue("sizeof(struct cosmo_netctl_flow6)")
+    const FLOW6: usize = 44;
+    @cvalue("COSMO_NETCTL_DHCP_BOUND")
+    const BOUND: u8 = 4;
+    @cvalue("COSMO_NETCTL_DHCP_REBINDING")
+    const REBINDING: u8 = 6;
+    @cvalue("COSMO_NETCTL_IF_UP")
+    const UP: u32 = 1;
+    @cvalue("COSMO_NETCTL_IF_LOOPBACK")
+    const LOOPBACK: u32 = 2;
+    @cvalue("COSMO_NETCTL_IF_NOARP")
+    const NOARP: u32 = 4;
+    @cvalue("COSMO_NETCTL_IF_TAP")
+    const TAP: u32 = 8;
+    @cvalue("COSMO_NETCTL_RT_GATEWAY")
+    const BY_GATEWAY: u32 = 2;
+    @cvalue("COSMO_NETCTL_NEIGH_REACHABLE")
+    const REACHABLE: u8 = 2;
+    @cvalue("COSMO_NETCTL_ADDR6_TENTATIVE")
+    const TENTATIVE: u8 = 1;
+    @cvalue("COSMO_NETCTL_ADDR6_DUPLICATE")
+    const DUPLICATE: u8 = 3;
+    @cvalue("COSMO_NETCTL_ORIGIN6_LINK")
+    const FROM_LINK: u8 = 0;
+    @cvalue("COSMO_NETCTL_ORIGIN6_MANUAL")
+    const FROM_HAND: u8 = 2;
+    @cvalue("COSMO_NETCTL_IP6_SET")
+    const IP6_SET: u16 = 9;
+    @cvalue("COSMO_NETCTL_IP6_ADDR")
+    const SET_ADDRESS: u8 = 1;
+    @cvalue("COSMO_NETCTL_IP6_ROUTE")
+    const SET_ROUTE: u8 = 2;
+    @cvalue("COSMO_NETCTL_IP6_AUTO")
+    const SET_AUTO: u8 = 3;
+}
+
+const FOREVER: u32 = 0xffffffff;
+const DEVICE: StringView = "/dev/net/tapctl\0";
+
+static mut SNAPSHOT: [u64; 8192] = [0; 8192]; // as words: the records in it are aligned to four bytes
+
+/// Where a section's records start in the snapshot, how many there are and how long each is.
+struct Records {
+    at: usize;
+    size: usize;
+    count: usize;
+}
+
+/// The sections this program prints.
+struct Sections {
+    leases: Records;
+    ifs: Records;
+    routes: Records;
+    neighs: Records;
+    addrs6: Records;
+    routes6: Records;
+    neighs6: Records;
+}
+
+@constant
+fn none() -> Records => Records { at: 0, size: 0, count: 0 };
+
+// --- text ---
+
+/// Safety: `s` is a string.
+unsafe fn string(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool => a.length == b.length && a == b;
+
+fn is(word: Slice<u8>, name: StringView) -> bool => same(word, name.bytes());
+
+/// iproute2's abbreviations: `word` is the start of `full`, one letter of it or more.
+fn matches(word: Slice<u8>, full: StringView) -> bool =>
+    word.length >= 1 && word.length <= full.length && same(word, full.bytes()[..word.length]);
+
+/// The bytes of a name in a record: up to its zero, or all of them.
+fn cName(name: Slice<u8>) -> Slice<u8> {
+    for (i in 0..name.length) {
+        if (name[i] == 0) {
+            return name[..i];
+        }
+    }
+    return name;
+}
+
+/// Writes what `w` holds, its newline added, to `fd`.
+/// Safety: any.
+unsafe fn put(fd: i32, w: borrow mut TextWriter) {
+    w.text("\n");
+    let line = w.written();
+    let _ = cosmo_write(fd, line.ptr as *void, line.length);
+}
+
+/// "ip: WHAT SUBJECT: errno's words" on stderr; `status`.
+/// Safety: any.
+unsafe fn complain(what: StringView, subject: Slice<u8>, rc: isize, status: i32) -> i32 {
+    var out: [u8; 512] = [0; 512];
+    var w = TextWriter.create(mut out[..]);
+    w.text("ip: ");
+    w.text(what);
+    w.bytes(subject);
+    if (rc < 0) {
+        w.text(": ");
+        w.bytes(string(strerror(truncate<i32>(0 - rc)) as *CChar));
+    }
+    put(2, mut w);
+    return status;
+}
+
+/// Safety: `a` is an address's four bytes, or sixteen; the C library reads them and writes `text` alone.
+fn address(w: borrow mut TextWriter, a: Slice<u8>) {
+    var text: [u8; 46] = [0; 46];
+    unsafe {
+        let p = borrow mut text[0] as *mut u8 as *mut CChar;
+        if (!inet_ntop(if (a.length == 16) AF_INET6 else AF_INET, a.ptr as *void, p, 46).isNull()) {
+            w.bytes(string(p as *CChar));
+        }
+    }
+}
+
+/// An IPv4 address as the records hold it: its four bytes as they lie in memory.
+fn ipv4(w: borrow mut TextWriter, a: u32) {
+    let bytes: [u8; 4] = [truncate<u8>(a), truncate<u8>(a >> 8), truncate<u8>(a >> 16), truncate<u8>(a >> 24)];
+    address(mut w, bytes[..]);
+}
+
+fn mac(w: borrow mut TextWriter, m: borrow [u8; 6]) {
+    for (i in 0..6usize) {
+        if (i != 0) {
+            w.text(":");
+        }
+        w.hex(m[i] as u64, 2);
+    }
+}
+
+/// The one-bits of a mask, whatever its byte order.
+fn prefixOf(mask: u32) -> u64 {
+    var n: u64 = 0;
+    for (i in 0..32u32) {
+        n += ((mask >> i) & 1) as u64;
+    }
+    return n;
+}
+
+fn isZero(a: borrow [u8; 16]) -> bool {
+    for (i in 0..16usize) {
+        if (a[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether the first `prefix` bits of the two are the same.
+fn alike(a: borrow [u8; 16], b: borrow [u8; 16], prefix: u8) -> bool {
+    for (i in 0..128u32) {
+        let mask = 0x80u8 >> (i % 8);
+        if (i < prefix as u32 && ((a[(i / 8) as usize] ^ b[(i / 8) as usize]) & mask) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// --- the snapshot ---
+
+/// Safety: the snapshot was read; one thread.
+unsafe fn at(offset: usize) -> *u8 => (borrow SNAPSHOT[0] as *u64 as *u8).add(offset);
+
+/// The 16-bit field at `offset`.
+/// Safety: as at, and the field is inside it.
+unsafe fn half(offset: usize) -> usize => at(offset).read() as usize | (at(offset + 1).read() as usize) << 8;
+
+/// The section at `from`: a header of `head` bytes, its version and its count of records of `size` bytes. `from` is
+/// left where the next one starts. False when the snapshot of `n` bytes ends before that, or the version is another.
+/// Safety: as half.
+unsafe fn section(n: usize, from: borrow mut usize, head: usize, size: usize, out: borrow mut Records) -> bool {
+    if (n < from + head || half(from) != VERSION as usize) {
+        return false;
+    }
+    out.at = from + head;
+    out.size = size;
+    out.count = half(from + 2);
+    from = out.at + out.count * size;
+    return from <= n;
+}
+
+/// The sections of the `n` bytes read, every count checked against them before it is trusted.
+/// Safety: one thread.
+unsafe fn sections(n: usize) -> Sections? {
+    var s = Sections {
+        leases: none(), ifs: none(), routes: none(), neighs: none(), addrs6: none(), routes6: none(), neighs6: none(),
+    };
+    var skipped = none();
+    var from: usize = 0;
+    if (!section(n, mut from, 4, RULE, mut skipped) || !section(n, mut from, 8, FILTER_RULE, mut skipped)) {
+        return null;
+    }
+    from += half(skipped.at - 4) * GUEST; // the filter's second count
+    if (!section(n, mut from, FLOWS_HEAD, FLOW, mut skipped) ||
+        !section(n, mut from, 8, layoutOf<cosmo_netctl_lease>().size, mut s.leases) ||
+        !section(n, mut from, 8, layoutOf<cosmo_netctl_if>().size, mut s.ifs) ||
+        !section(n, mut from, 8, layoutOf<cosmo_netctl_route>().size, mut s.routes) ||
+        !section(n, mut from, 8, layoutOf<cosmo_netctl_neigh>().size, mut s.neighs) ||
+        !section(n, mut from, 8, FILTER6, mut skipped)) {
+        return null;
+    }
+    from += half(skipped.at - 4) * FLOW6;
+    let head = from;
+    if (!section(n, mut from, 12, layoutOf<cosmo_netctl_addr6>().size, mut s.addrs6)) {
+        return null;
+    }
+    s.routes6 = Records { at: from, size: layoutOf<cosmo_netctl_route6>().size, count: half(head + 4) };
+    s.neighs6 = Records {
+        at: s.routes6.at + s.routes6.count * s.routes6.size,
+        size: layoutOf<cosmo_netctl_neigh6>().size,
+        count: half(head + 6),
+    };
+    if (s.neighs6.at + s.neighs6.count * s.neighs6.size > n) {
+        return null;
+    }
+    if (s.ifs.at % 8 != 0) { // an interface's record has counters of eight bytes: over the half of its header after the count
+        let to = borrow mut SNAPSHOT[0] as *mut u64 as *mut u8;
+        for (i in s.ifs.at..s.ifs.at + s.ifs.count * s.ifs.size) {
+            to.add(i - 4).write(at(i).read());
+        }
+        s.ifs.at -= 4;
+    }
+    return s;
+}
+
+/// Reads the snapshot; null when it could not be, which has been said.
+/// Safety: one thread.
+unsafe fn load() -> Sections? {
+    let name = DEVICE.bytes()[..DEVICE.length - 1];
+    let fd = cosmo_open(DEVICE.ptr as *CChar, O_RDONLY, 0);
+    if (fd < 0) {
+        complain("cannot open ", name, fd, 1);
+        return null;
+    }
+    let n = cosmo_read(truncate<i32>(fd), borrow mut SNAPSHOT[0] as *mut u64 as *mut void, 65536);
+    let _ = cosmo_close(truncate<i32>(fd));
+    if (n < 0) {
+        complain("reading ", name, n, 1);
+        return null;
+    }
+    if (n >= 4 && half(0) != VERSION as usize) {
+        complain("the snapshot's version is not this ip's", "".bytes(), 0, 1);
+        return null;
+    }
+    let s = sections(truncate<usize>(n));
+    if (s.isNull()) {
+        complain("the snapshot is shorter than its counts say", "".bytes(), 0, 1);
+    }
+    return s;
+}
+
+/// Record `i` of `r`.
+/// Safety: `r` is a section from load, and `i` below its count.
+unsafe fn record(r: borrow Records, i: usize) -> *u8 => at(r.at + i * r.size);
+
+/// The lease DHCP holds for this interface, while the interface still has the lease's address and mask: one set by
+/// hand since (ifconfig) is not the lease's, and is shown as static.
+/// Safety: `s` is load's.
+unsafe fn leaseOf(s: borrow Sections, ifname: borrow [u8; 8], addr: u32, mask: u32) -> usize? {
+    for (i in 0..s.leases.count) {
+        let l = Ptr.toBorrow(record(borrow s.leases, i) as *cosmo_netctl_lease);
+        if (l.state >= BOUND && l.state <= REBINDING && same(l.ifname[..], ifname[..]) && l.addr == addr &&
+            l.mask == mask) {
+            return i;
+        }
+    }
+    return null;
+}
+
+// --- what is there ---
+
+/// Whether a record of interface `name` is one asked for: any, or `dev`'s.
+fn wanted(name: borrow [u8; 8], dev: Slice<u8>) -> bool => dev.length == 0 || same(cName(name[..]), dev);
+
+/// "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65535 state UNKNOWN" and, unless a family was asked for, the link/ line.
+/// Safety: any.
+unsafe fn linkLines(f: borrow cosmo_netctl_if, linkLine: bool) {
+    let up = (f.flags & UP) != 0;
+    let lo = (f.flags & LOOPBACK) != 0;
+    var out: [u8; 160] = [0; 160];
+    var w = TextWriter.create(mut out[..]);
+    w.decimal(f.index as u64);
+    w.text(": ");
+    w.bytes(cName(f.name[..]));
+    w.text(if (lo) ": <LOOPBACK" else ": <BROADCAST,MULTICAST");
+    w.text(if ((f.flags & NOARP) != 0 && !lo) ",NOARP" else "");
+    w.text(if (up) ",UP,LOWER_UP> mtu " else "> mtu ");
+    w.decimal(f.mtu as u64);
+    w.text(if (lo) " state UNKNOWN" else if (up) " state UP" else " state DOWN");
+    put(1, mut w);
+    if (linkLine) {
+        var line: [u8; 80] = [0; 80];
+        var l = TextWriter.create(mut line[..]);
+        l.text(if (lo) "    link/loopback " else "    link/ether ");
+        mac(mut l, borrow f.mac);
+        l.text(if (lo) " brd 00:00:00:00:00:00" else " brd ff:ff:ff:ff:ff:ff");
+        put(1, mut l);
+    }
+}
+
+fn lifetime(w: borrow mut TextWriter, ms: u32) {
+    if (ms == FOREVER) {
+        w.text("forever");
+    } else {
+        w.decimal((ms / 1000) as u64);
+        w.text("sec");
+    }
+}
+
+/// Safety: any.
+unsafe fn lifetimes(valid: u32, preferred: u32) {
+    var out: [u8; 80] = [0; 80];
+    var w = TextWriter.create(mut out[..]);
+    w.text("       valid_lft ");
+    lifetime(mut w, valid);
+    w.text(" preferred_lft ");
+    lifetime(mut w, preferred);
+    put(1, mut w);
+}
+
+/// Safety: `s` is load's.
+unsafe fn inetLines(s: borrow Sections, f: borrow cosmo_netctl_if) {
+    if (f.addr == 0) {
+        return;
+    }
+    let lo = (f.flags & LOOPBACK) != 0;
+    var left = FOREVER;
+    var leased = false;
+    match (if (lo) null else leaseOf(s, borrow f.name, f.addr, f.mask)) {
+        null => {}
+        Some(i) => {
+            leased = true;
+            left = Ptr.toBorrow(record(borrow s.leases, i) as *cosmo_netctl_lease).remaining_ms;
+        }
+    }
+    var out: [u8; 160] = [0; 160];
+    var w = TextWriter.create(mut out[..]);
+    w.text("    inet ");
+    ipv4(mut w, f.addr);
+    w.text("/");
+    w.decimal(prefixOf(f.mask));
+    if (lo) {
+        w.text(" scope host ");
+    } else {
+        w.text(" brd ");
+        ipv4(mut w, f.addr | ~f.mask);
+        w.text(if (leased) " scope global dynamic " else " scope global ");
+    }
+    w.bytes(cName(f.name[..]));
+    put(1, mut w);
+    lifetimes(left, left);
+}
+
+/// The interface's link-local address (the loopback's ::1), and the others it has, each with what is to be said of it:
+/// iproute2's words, in its order.
+/// Safety: `s` is load's.
+unsafe fn inet6Lines(s: borrow Sections, f: borrow cosmo_netctl_if) {
+    let lo = (f.flags & LOOPBACK) != 0;
+    var asked: u8 = 0; // the link-local one's state, listed only while it is not simply there
+    for (i in 0..s.addrs6.count) {
+        let a = Ptr.toBorrow(record(borrow s.addrs6, i) as *cosmo_netctl_addr6);
+        if (a.origin == FROM_LINK && same(a.ifname[..], f.name[..])) {
+            asked = a.state;
+        }
+    }
+    for (i in 0..s.addrs6.count) {
+        let a = Ptr.toBorrow(record(borrow s.addrs6, i) as *cosmo_netctl_addr6);
+        if (a.origin == FROM_LINK || !same(a.ifname[..], f.name[..])) {
+            continue;
+        }
+        inet6Line(borrow a.addr, a.prefix, scopeOf(borrow a.addr), a.state, a.origin != FROM_HAND, a.preferred_ms == 0);
+        lifetimes(a.valid_ms, a.preferred_ms);
+    }
+    if (!isZero(borrow f.ip6_ll)) {
+        inet6Line(
+            borrow f.ip6_ll, if (lo) 128 else 64, if (lo) " scope host" else " scope link", asked, false, false,
+        );
+        lifetimes(FOREVER, FOREVER);
+    }
+}
+
+/// What Linux calls the reach of an address that is not the link's: fec0::/10, long out of use, is what QEMU's own
+/// network still gives.
+fn scopeOf(a: borrow [u8; 16]) -> StringView => if (a[0] == 0xfe && a[1] >= 0xc0) " scope site" else " scope global";
+
+/// Safety: any.
+unsafe fn inet6Line(a: borrow [u8; 16], prefix: u8, scope: StringView, state: u8, given: bool, old: bool) {
+    var out: [u8; 160] = [0; 160];
+    var w = TextWriter.create(mut out[..]);
+    w.text("    inet6 ");
+    address(mut w, a[..]);
+    w.text("/");
+    w.decimal(prefix as u64);
+    w.text(scope);
+    w.text(if (state == DUPLICATE) " dadfailed" else "");
+    w.text(if (old) " deprecated" else "");
+    w.text(if (state == DUPLICATE || state == TENTATIVE) " tentative" else "");
+    w.text(if (given) " dynamic mngtmpaddr" else "");
+    put(1, mut w);
+}
+
+/// Safety: `s` is load's.
+unsafe fn showInterfaces(s: borrow Sections, family: i32, dev: Slice<u8>, addresses: bool) -> i32 {
+    var any = false;
+    for (i in 0..s.ifs.count) {
+        let f = Ptr.toBorrow(record(borrow s.ifs, i) as *cosmo_netctl_if);
+        if (!wanted(borrow f.name, dev)) {
+            continue;
+        }
+        any = true;
+        // `ip -4 a` lists only the interfaces it has something to say about.
+        if (addresses && (family == 4 && f.addr == 0 || family == 6 && isZero(borrow f.ip6_ll))) {
+            continue;
+        }
+        linkLines(f, family == 0);
+        if (addresses && family != 6) {
+            inetLines(s, f);
+        }
+        if (addresses && family != 4) {
+            inet6Lines(s, f);
+        }
+    }
+    if (dev.length != 0 && !any) {
+        return complain("no such interface: ", dev, 0, 1);
+    }
+    return 0;
+}
+
+/// Safety: `s` is load's.
+unsafe fn showRoutes(s: borrow Sections, dev: Slice<u8>) {
+    for (i in 0..s.routes.count) {
+        let r = Ptr.toBorrow(record(borrow s.routes, i) as *cosmo_netctl_route);
+        if (!wanted(borrow r.ifname, dev)) {
+            continue;
+        }
+        var out: [u8; 160] = [0; 160];
+        var w = TextWriter.create(mut out[..]);
+        let through = (r.flags & BY_GATEWAY) != 0;
+        if (through && r.mask == 0) {
+            w.text("default");
+        } else {
+            ipv4(mut w, r.dst);
+            w.text("/");
+            w.decimal(prefixOf(r.mask));
+        }
+        if (through) {
+            w.text(" via ");
+            ipv4(mut w, r.gateway);
+        }
+        w.text(" dev ");
+        w.bytes(cName(r.ifname[..]));
+        if (through) {
+            w.text(if (isLeases(s, r)) " proto dhcp src " else " proto static src ");
+        } else { // the interface's own subnet, or one added by hand
+            w.text(if ((r.src & r.mask) == r.dst) " proto kernel scope link src " else " proto static scope link src ");
+        }
+        ipv4(mut w, r.src);
+        put(1, mut w);
+    }
+}
+
+/// Whether a route is DHCP's: the default one, of an interface that holds a lease, by the router the lease names.
+/// Safety: `s` is load's.
+unsafe fn isLeases(s: borrow Sections, r: borrow cosmo_netctl_route) -> bool {
+    if (r.mask != 0) {
+        return false;
+    }
+    for (i in 0..s.ifs.count) {
+        let f = Ptr.toBorrow(record(borrow s.ifs, i) as *cosmo_netctl_if);
+        if (same(f.name[..], r.ifname[..])) {
+            match (leaseOf(s, borrow f.name, f.addr, f.mask)) {
+                null => { return false; }
+                Some(l) => {
+                    return Ptr.toBorrow(record(borrow s.leases, l) as *cosmo_netctl_lease).router == r.gateway;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// IPv6's routes, in iproute2's words: an address's own network is the kernel's, what a router said is `proto ra`, but
+/// for the prefix it says is on the link, which Linux too lists as the kernel's. Then the link-local network, which
+/// goes by the default interface alone (ipv6.cee's ipv6_route): the first that is up and neither lo nor a guest's.
+/// Safety: `s` is load's.
+unsafe fn showRoutes6(s: borrow Sections, dev: Slice<u8>) {
+    for (i in 0..s.routes6.count) {
+        let r = Ptr.toBorrow(record(borrow s.routes6, i) as *cosmo_netctl_route6);
+        if (!wanted(borrow r.ifname, dev)) {
+            continue;
+        }
+        var out: [u8; 200] = [0; 200];
+        var w = TextWriter.create(mut out[..]);
+        if (r.prefix == 0) {
+            w.text("default");
+        } else {
+            address(mut w, r.dst[..]);
+            if (r.prefix != 128) {
+                w.text("/");
+                w.decimal(r.prefix as u64);
+            }
+        }
+        let direct = isZero(borrow r.gateway);
+        if (!direct) {
+            w.text(" via ");
+            address(mut w, r.gateway[..]);
+        }
+        w.text(" dev ");
+        w.bytes(cName(r.ifname[..]));
+        if (direct && (r.origin != FROM_HAND || isAddresses(s, r))) {
+            w.text(" proto kernel metric 256");
+        } else {
+            w.text(if (r.origin == FROM_HAND) " proto static metric 1024" else " proto ra metric 1024");
+        }
+        if (r.expires_ms != FOREVER) {
+            w.text(" expires ");
+            lifetime(mut w, r.expires_ms);
+        }
+        w.text(" pref medium");
+        put(1, mut w);
+    }
+    for (i in 0..s.ifs.count) {
+        let f = Ptr.toBorrow(record(borrow s.ifs, i) as *cosmo_netctl_if);
+        if ((f.flags & (LOOPBACK | TAP)) != 0 || (f.flags & UP) == 0) {
+            continue;
+        }
+        if (wanted(borrow f.name, dev)) {
+            var out: [u8; 80] = [0; 80];
+            var w = TextWriter.create(mut out[..]);
+            w.text("fe80::/64 dev ");
+            w.bytes(cName(f.name[..]));
+            w.text(" proto kernel metric 256 pref medium");
+            put(1, mut w);
+        }
+        return;
+    }
+}
+
+/// Whether a route is the network of an address the interface was given by hand.
+/// Safety: `s` is load's.
+unsafe fn isAddresses(s: borrow Sections, r: borrow cosmo_netctl_route6) -> bool {
+    for (i in 0..s.addrs6.count) {
+        let a = Ptr.toBorrow(record(borrow s.addrs6, i) as *cosmo_netctl_addr6);
+        if (a.origin == FROM_HAND && a.prefix == r.prefix && same(a.ifname[..], r.ifname[..]) &&
+            alike(borrow a.addr, borrow r.dst, r.prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Safety: any.
+unsafe fn neighbour(a: Slice<u8>, ifname: borrow [u8; 8], m: borrow [u8; 6], state: u8) {
+    var out: [u8; 128] = [0; 128];
+    var w = TextWriter.create(mut out[..]);
+    address(mut w, a);
+    w.text(" dev ");
+    w.bytes(cName(ifname[..]));
+    if (state == REACHABLE) {
+        w.text(" lladdr ");
+        mac(mut w, m);
+        w.text(" REACHABLE");
+    } else {
+        w.text(" INCOMPLETE");
+    }
+    put(1, mut w);
+}
+
+/// Safety: `s` is load's.
+unsafe fn showNeighbours(s: borrow Sections, family: i32, dev: Slice<u8>) {
+    for (i in 0..s.neighs.count) {
+        let n = Ptr.toBorrow(record(borrow s.neighs, i) as *cosmo_netctl_neigh);
+        if (family != 6 && wanted(borrow n.ifname, dev)) {
+            let a = n.addr;
+            let b: [u8; 4] = [truncate<u8>(a), truncate<u8>(a >> 8), truncate<u8>(a >> 16), truncate<u8>(a >> 24)];
+            neighbour(b[..], borrow n.ifname, borrow n.mac, n.state);
+        }
+    }
+    for (i in 0..s.neighs6.count) {
+        let n = Ptr.toBorrow(record(borrow s.neighs6, i) as *cosmo_netctl_neigh6);
+        if (family != 4 && wanted(borrow n.ifname, dev)) {
+            neighbour(n.addr[..], borrow n.ifname, borrow n.mac, n.state);
+        }
+    }
+}
+
+// --- changes ---
+
+/// An address and the bits of it that count, from "ADDRESS" or "ADDRESS/PREFIX": 255 bits when none were given.
+struct Net {
+    addr: [u8; 16];
+    bits: u8;
+}
+
+/// `word` as an IPv6 address, with a prefix length after it where `sized`; null for anything else.
+/// Safety: the C library reads `text`, a string, and writes `out` alone.
+fn parse(word: Slice<u8>, sized: bool) -> Net? {
+    var text: [u8; 64] = [0; 64];
+    if (word.length >= 64) {
+        return null;
+    }
+    text[..word.length].copyFrom(word);
+    var end = word.length;
+    for (i in 0..word.length) {
+        if (word[i] == 0x2f && end == word.length) {
+            end = i;
+        }
+    }
+    text[end] = 0;
+    var bits: u32 = 255;
+    if (end != word.length) {
+        bits = 0;
+        for (i in end + 1..word.length) {
+            if (word[i] < 0x30 || word[i] > 0x39 || i > end + 3) {
+                return null;
+            }
+            bits = bits * 10 + (word[i] - 0x30) as u32;
+        }
+        if (!sized || end + 1 == word.length || bits > 128) {
+            return null;
+        }
+    }
+    var out = Net { addr: [0; 16], bits: truncate<u8>(bits) };
+    let good = unsafe { inet_pton(
+        AF_INET6,
+        borrow text[0] as *u8 as *CChar,
+        borrow mut out.addr[0] as *mut u8 as *mut void,
+    ) };
+    return if (good == 1) out else null;
+}
+
+/// Asks the kernel; what it says against it is said of `subject`, and is the status 2 iproute2 has for that.
+/// Safety: any.
+unsafe fn ask(
+    what: u8,
+    on: bool,
+    dev: Slice<u8>,
+    net: borrow Net,
+    gateway: borrow [u8; 16],
+    subject: Slice<u8>,
+) -> i32 {
+    var words: [u64; 7] = [0; 7]; // a cosmo_netctl_ip6
+    let c = Ptr.toBorrowMut(borrow mut words[0] as *mut u64 as *mut cosmo_netctl_ip6);
+    if (dev.length == 0 || dev.length > 15) {
+        return complain("which interface? dev NAME: ", subject, 0, 2);
+    }
+    c.version = VERSION;
+    c.op = IP6_SET;
+    c.ifname[..dev.length].copyFrom(dev);
+    c.what = what;
+    c.on = if (on) 1 else 0;
+    c.prefix = net.bits;
+    c.addr = net.addr;
+    c.gateway = gateway;
+    let fd = cosmo_open(DEVICE.ptr as *CChar, O_RDWR, 0);
+    if (fd < 0) {
+        return complain("cannot open ", DEVICE.bytes()[..DEVICE.length - 1], fd, 2);
+    }
+    let rc = cosmo_write(truncate<i32>(fd), borrow words[0] as *u64 as *void, 56);
+    let _ = cosmo_close(truncate<i32>(fd));
+    return if (rc < 0) complain("", subject, rc, 2) else 0;
+}
+
+/// `address add|del`: without a prefix, added alone (/128), and taken away with the one it has.
+/// Safety: one thread.
+unsafe fn changeAddress(add: bool, word: Slice<u8>, dev: Slice<u8>) -> i32 {
+    var net = parse(word, true) ?? { return complain("not an IPv6 address: ", word, 0, 2); };
+    if (net.bits == 255) {
+        net.bits = 128;
+        if (!add) {
+            let s = load() ?? { return 1; };
+            for (i in 0..s.addrs6.count) {
+                let a = Ptr.toBorrow(record(borrow s.addrs6, i) as *cosmo_netctl_addr6);
+                if (a.origin == FROM_HAND && same(a.addr[..], net.addr[..]) && wanted(borrow a.ifname, dev)) {
+                    net.bits = a.prefix;
+                }
+            }
+        }
+    }
+    return ask(SET_ADDRESS, add, dev, borrow net, borrow [0u8; 16], word);
+}
+
+/// `route add|del`. What was not said is looked up: the interface by the network its gateway is on, and for `del` both
+/// by the route that is there.
+/// Safety: one thread.
+unsafe fn changeRoute(add: bool, word: Slice<u8>, via: Slice<u8>, dev: Slice<u8>) -> i32 {
+    var net = Net { addr: [0; 16], bits: 0 };
+    if (!is(word, "default")) {
+        net = parse(word, true) ?? { return complain("not an IPv6 network: ", word, 0, 2); };
+        if (net.bits == 255) {
+            net.bits = 128;
+        }
+    }
+    var gateway: [u8; 16] = [0; 16];
+    if (via.length != 0) {
+        gateway = (parse(via, false) ?? { return complain("not an IPv6 address: ", via, 0, 2); }).addr;
+    }
+    var name: [u8; 16] = [0; 16];
+    if (dev.length > 15) {
+        return complain("no such interface: ", dev, 0, 2);
+    }
+    name[..dev.length].copyFrom(dev);
+    if (dev.length == 0 || !add) {
+        let s = load() ?? { return 1; };
+        for (i in 0..s.routes6.count) {
+            let r = Ptr.toBorrow(record(borrow s.routes6, i) as *cosmo_netctl_route6);
+            let direct = isZero(borrow r.gateway);
+            if (!wanted(borrow r.ifname, cName(name[..]))) {
+                continue;
+            }
+            if (add && via.length != 0 && direct && alike(borrow gateway, borrow r.dst, r.prefix)) {
+                name[..8].copyFrom(r.ifname[..]);
+            }
+            if (!add && r.origin == FROM_HAND && r.prefix == net.bits && same(r.dst[..], net.addr[..]) &&
+                (via.length == 0 || same(r.gateway[..], gateway[..]))) {
+                name[..8].copyFrom(r.ifname[..]);
+                gateway = r.gateway;
+                break;
+            }
+        }
+    }
+    return ask(SET_ROUTE, add, cName(name[..]), borrow net, borrow gateway, word);
+}
+
+// --- the command line ---
+
+/// Safety: any.
+unsafe fn usage() -> i32 {
+    let text =
+        "usage: ip [-4|-6] address|link|route|neigh [show [dev] [NAME]]\n       ip -6 address add|del ADDRESS[/PREFIX] dev NAME\n       ip -6 address auto on|off dev NAME\n       ip -6 route add|del default|NETWORK/PREFIX [via ADDRESS] [dev NAME]\n";
+    let _ = cosmo_write(2, text.ptr as *void, text.length);
+    return 2;
+}
+
+fn colons(word: Slice<u8>) -> bool {
+    for (i in 0..word.length) {
+        if (word[i] == 0x3a) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The words after `address` or `route` when they change something: `add` or `del` or `auto`, what, and pairs of `dev`
+/// or `via` and theirs.
+/// Safety: `argv` holds `count` strings; one thread.
+unsafe fn change(argv: *mut *mut CChar, count: usize, first: usize, family: i32, route: bool) -> i32 {
+    let command = string(argv.add(first).read() as *CChar);
+    let subject = if (first + 1 < count) string(argv.add(first + 1).read() as *CChar) else "".bytes();
+    var via = "".bytes();
+    var dev = "".bytes();
+    var i = first + 2;
+    while (i + 1 < count) {
+        let key = string(argv.add(i).read() as *CChar);
+        let value = string(argv.add(i + 1).read() as *CChar);
+        if (is(key, "dev")) {
+            dev = value;
+        } else if (is(key, "via") && route) {
+            via = value;
+        } else {
+            return usage();
+        }
+        i += 2;
+    }
+    if (i != count || subject.length == 0) {
+        return usage();
+    }
+    if (is(command, "auto") && !route && (is(subject, "on") || is(subject, "off"))) {
+        return ask(
+            SET_AUTO, is(subject, "on"), dev, borrow Net { addr: [0; 16], bits: 0 }, borrow [0u8; 16], dev,
+        );
+    }
+    let add = is(command, "add");
+    if (!add && !is(command, "del") && !is(command, "delete")) {
+        return usage();
+    }
+    if (family == 4 || family == 0 && !colons(subject) && !colons(via)) {
+        return complain(
+            "this ip changes only IPv6 (the kernel has no netlink); ifconfig and route configure IPv4", "".bytes(), 0, 2,
+        );
+    }
+    return if (route) changeRoute(add, subject, via, dev) else changeAddress(add, subject, dev);
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let count = truncate<usize>(argc);
+    var family: i32 = 0;
+    var i: usize = 1;
+    while (i < count && (argv.add(i).read() as *u8).read() == 0x2d) {
+        let w = string(argv.add(i).read() as *CChar);
+        if (is(w, "-4")) {
+            family = 4;
+        } else if (is(w, "-6")) {
+            family = 6;
+        } else {
+            return usage();
+        }
+        i += 1;
+    }
+    if (i >= count) {
+        return usage();
+    }
+    let what = string(argv.add(i).read() as *CChar);
+    let addresses = matches(what, "address");
+    let links = matches(what, "link");
+    let routes = matches(what, "route");
+    if (!addresses && !links && !routes && !matches(what, "neighbour") && !matches(what, "neighbor")) {
+        return complain("an object it does not know: ", what, 0, 2);
+    }
+    i += 1;
+    var dev = "".bytes();
+    if (i < count) {
+        let command = string(argv.add(i).read() as *CChar);
+        if (!matches(command, "show") && !matches(command, "list") && !is(command, "lst")) {
+            if (addresses || routes) {
+                return change(argv, count, i, family, routes);
+            }
+            return complain("this ip only shows links and neighbours; ifconfig and arp change them", "".bytes(), 0, 2);
+        }
+        i += 1;
+        if (i < count && is(string(argv.add(i).read() as *CChar), "dev")) {
+            i += 1;
+        }
+        if (i < count) {
+            dev = string(argv.add(i).read() as *CChar);
+            i += 1;
+        }
+        if (i < count) {
+            return usage();
+        }
+    }
+    let s = load() ?? { return 1; };
+    if (addresses || links) {
+        return showInterfaces(borrow s, family, dev, addresses);
+    }
+    if (routes && family == 6) {
+        showRoutes6(borrow s, dev);
+    } else if (routes) {
+        showRoutes(borrow s, dev);
+    } else {
+        showNeighbours(borrow s, family, dev);
+    }
+    return 0;
+}

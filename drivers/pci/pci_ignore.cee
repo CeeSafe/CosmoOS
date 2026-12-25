@@ -1,0 +1,38 @@
+// pci_ignore.cee - `pci.ignore=BB:DD.F` on the kernel's command line: a PCI function that enumeration passes over, as if it
+// were not there. For a device that stops a machine from starting, and for a test that wants one left to something else
+// (tests/boot/platform_test.py, "acpi-ahci"). Several are separated by commas.
+
+@header("kernel/cmdline.h")
+extern "C" {
+    fn cmdline_get(key: *CChar, out: *mut CChar, len: usize) -> i32;
+}
+
+fn hexOf(c: u8) -> u32 =>
+    if (c >= 0x30 && c <= 0x39) (c - 0x30) as u32
+    else if (c >= 0x61 && c <= 0x66) (c - 0x57) as u32
+    else if (c >= 0x41 && c <= 0x46) (c - 0x37) as u32
+    else 255;
+
+/// Whether the command line says to leave the function out.
+/// Safety: after bootinfo_init, at boot.
+@export("pci_left_out")
+unsafe fn leftOut(bus: u8, slot: u8, function: u8) -> bool {
+    var text: [u8; 64] = [0; 64];
+    let n = cmdline_get("pci.ignore\0".ptr as *CChar, borrow mut text[0] as *mut u8 as *mut CChar, 64);
+    if (n < 7) {
+        return false;
+    }
+    let length = truncate<usize>(n);
+    var i: usize = 0;
+    while (i + 7 <= length) { // "00:1f.2", then a comma or the end
+        let b = hexOf(text[i]) << 4 | hexOf(text[i + 1]);
+        let d = hexOf(text[i + 3]) << 4 | hexOf(text[i + 4]);
+        if (text[i + 2] == 0x3a && text[i + 5] == 0x2e && b == bus as u32 && d == slot as u32 &&
+            hexOf(text[i + 6]) == function as u32) {
+            KernelLog.write(LogLevel.Info, "pci: a function is left out (pci.ignore)");
+            return true;
+        }
+        i += 8;
+    }
+    return false;
+}

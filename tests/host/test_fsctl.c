@@ -10,6 +10,7 @@
  * the digest; every mount and device reference is given back.
  */
 
+#include "audit_stub.h"
 #include "harness.h"
 
 #include <kernel/blk.h>

@@ -15,6 +15,12 @@
 // the C compiler lays it out (a C-laid-out struct, type-system.md §33.1); the operation table is C data this file
 // defines (ADR 0080 §3.2).
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+    fn audit_note(what: *CChar, on: *CChar, outcome: *CChar);
+}
+
 @header(
     "kernel/blk.h", "kernel/bootinfo.h", "kernel/bootvol.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h",
     "kernel/mutex.h", "kernel/part.h", "kernel/string.h", "kernel/vfs.h", "uapi/cosmo/blkctl.h",
@@ -201,7 +207,7 @@ unsafe fn setResult(o: *mut void, buf: *mut void, len: usize) {
 @export("blkctl_open_file")
 unsafe fn openFile(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = vn;
-    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+    if (!cred_use(PRIV_SYS_ADMIN, "open the disks\0".ptr as *CChar, 0 as *CChar)) {
         // The mode is 0600 as well; this is the check that cannot be chmod'ed away.
         return truncate<i32>(-EPERM);
     }
@@ -528,6 +534,13 @@ unsafe fn command(o: *mut void, buf: *u8, len: usize) -> i64 {
     }
 
     terminate(cmd);
+    if (op == OP_WRITE || op == OP_FORMAT || op == OP_FORMAT_MIRROR) {
+        audit_note(
+            if (op == OP_WRITE) "write the disk\0".ptr as *CChar else "format the disk\0".ptr as *CChar,
+            nameOf(cmd),
+            0 as *CChar,
+        );
+    }
     let bd = blk_find(nameOf(cmd));
     if (bd.isNull()) {
         return -ENODEV;

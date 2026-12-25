@@ -4706,6 +4706,82 @@ See the [history index](README.md).
     `make test-net-login` step g.
   - Backlog NET-9 narrowed to the hardware address.
   - Report: `docs/audit/2026-12-23-interface-mtu-report.md`.
+- **OpenSSL and Python as packages** (2026-12-23, `python-package`):
+  - `ports/openssl` (3.5.10) and `ports/python` (3.14.8, static, every
+    extension module built in, the library compiled ahead of time).
+  - `make test-ports`, steps o and y (`tests/pyport/check.py`).
+  - Report: `docs/audit/2026-12-23-python-package-report.md`.
+- **The audit log** (2026-12-23, `audit-log`):
+  - `kernel/process/audit.cee`: what a privilege was used for or refused, a
+    change of uid and a refused signal, in a ring of its own, bounded against
+    floods; `/dev/audit` gives it to root.
+  - `klogd` keeps it in `/var/log/audit`.
+  - `test_audit` (host), `test_syslogd` "syslogd -k", `make test-net-login`
+    step l.
+  - Backlog SEC-2 closed.
+  - Report: `docs/audit/2026-12-23-audit-log-report.md`.
+- **USB sticks and memory cards** (2026-12-23, `fat-files`):
+  - `kernel-services/filesystem/fat/fat.cee`: FAT12, FAT16 and FAT32 with
+    long names, read only, as `vfat`.
+  - `kernel/block/mbr.cee`: the partition table a stick has; a stick plugged
+    in while the system runs has its partitions at once.
+  - `/proc/filesystems`, so `mount /dev/sda1 /media` finds the type.
+  - `test_fat`, `test_mbr` (host), `fuzz_fat`, `make test-net-login` step m.
+  - Backlog BLK-5 closed.
+  - Report: `docs/audit/2026-12-23-fat-files-report.md`.
+- **The firewall judges IPv6** (2026-12-23, `ipv6-firewall`):
+  - NET-5: every chain looked at IPv4 only, so the host's default of `DROP`
+    left its IPv6 listeners open, to a guest too. The three chains that apply
+    judge IPv6 now, a rule without an address judges both families, and the
+    host's rules may have IPv6 ones (netctl version 9).
+  - `vmctl port-forward`, `filter` and `flows` are CeeSafe
+    (`userland/system/vmnet.cee`).
+  - `test_fw` "fw ipv6", `test_ipv6` "ipv6 chains", `test_tap` "tapctl ipv6",
+    `test_vmnet` (host), `net-firewall6`, `tools/ipv6-firewall-probe.py`.
+  - Backlog NET-5 closed.
+  - Report: `docs/audit/2026-12-23-ipv6-firewall-report.md`.
+- **IPv6's errors and sizes** (2026-12-23, `ipv6-errors`):
+  - `kernel-services/network/icmp6.cee` (new): the errors the host sends and
+    the ones it is sent, and path MTU discovery.
+  - `ipv6.cee` reads extension headers, puts fragments together (with
+    `ipfrag.cee`, now both families') and cuts long datagrams.
+  - `test_ipv6` "ipv6 headers", "ipv6 errors", "ipv6 path mtu" and "ipv6
+    fragments", `test_udp` (host), `net-icmp6`,
+    `tools/ipv6-errors-probe.py`.
+  - The first part of backlog NET-10.
+  - Report: `docs/audit/2026-12-23-ipv6-errors-report.md`.
+- **IPv6 addresses, routes and routers** (2026-12-23, `ipv6-addresses`):
+  - `kernel-services/network/addr6.cee` (new): addresses from routers or by
+    hand, each asked about first, routes by the longest prefix, the router, the
+    link's MTU and the name servers.
+  - netctl version 10: `COSMO_NETCTL_IP6_SET` and the snapshot's IPv6 network
+    section. `ip` is CeeSafe (`userland/system/ip.cee`), shows all of it and
+    changes it; `netcfg` writes routers' name servers; `/proc/net/ipv6_route`.
+  - `test_addr6`, `test_ip` (host), `net-addr6`, `make test-net-login` step n,
+    `tools/ipv6-addresses-probe.py`.
+  - A connected datagram socket says the address it sends from, and has a port
+    (`udp_connect`, `udp_local`), so a name's addresses are tried in RFC 6724's
+    order; `tools/udp-name-probe.py`.
+  - Backlog NET-10 closed; NET-32 opened.
+  - Report: `docs/audit/2026-12-23-ipv6-addresses-report.md`.
+- **A random address for the kernel** (2026-12-23, `kernel-slide`):
+  - `boot/uefi/elf.cee`, the loader's reader of the kernel's file, in CeeSafe:
+    it runs the kernel at one of about 16,300 addresses, picked at each boot
+    with `random.cee`. `kaslr=off` turns it off.
+  - `scripts/kernel-slide.py` lists the addresses in the image and proves the
+    list at every link.
+  - `test_kernel_elf` (host), `fuzz_kernel_elf`, `make test-security`'s
+    `kaslr` stage.
+  - Backlog BOOT-1 closed; BOOT-14 opened.
+  - Report: `docs/audit/2026-12-23-kernel-slide-report.md`.
+- **Filters a Linux program puts on its own calls** (2026-12-23,
+  `linux-seccomp`):
+  - `kernel/syscall/seccomp.cee` (new): `seccomp(2)` and `prctl`'s two, with
+    Linux's checks, answers, TSYNC and strict mode; the dispatcher asks it
+    first about every call.
+  - `lxseccomp` (Linux too), `test_seccomp` (host), `fuzz_seccomp`.
+  - Roadmap 2.0 SE2's filter; backlog LX-39 opened.
+  - Report: `docs/audit/2026-12-23-linux-seccomp-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.
@@ -4825,3 +4901,15 @@ See the [history index](README.md).
     after 30 seconds; `svc start` waits 10 seconds instead of 200 ms.
   - `rc.test` stops a service that takes a second; `tools/svc-stop-probe.py`.
   - Backlog USR-17. Report: `docs/audit/2026-12-25-svc-stop-report.md`.
+- **Devices that only the tables name** (2026-12-24, `acpi-devices`):
+  - `drivers/acpi/acpi_bus.cee`: the bus `acpi`, with the devices of the DSDT
+    and the SSDTs and what `_CRS` gives them. The AHCI driver takes a
+    controller there by its class.
+  - `acpi_events.cee`: general-purpose events, generic event devices, a
+    PL061's pins; an ARM64 machine's power button ends the system in order.
+  - `acpi_clock.cee`: a time and alarm device as `/dev/rtc0`.
+  - `pci.ignore=` on the command line.
+  - `test_acpi_devices`; `make test-platforms` has two boots more, and
+    `acpi-button` on ARM64.
+  - Backlog DRV-4 narrowed.
+  - Report: `docs/audit/2026-12-24-acpi-devices-report.md`.

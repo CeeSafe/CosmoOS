@@ -230,17 +230,38 @@ archive is optional and read by the same static helper
 (`0x80000003`, `efi.h`). Size limits are the kernel's (0 < size ≤ 64
 MiB).
 
-### `EFI_STATUS elf_load(const uint8_t *file, size_t size, struct elf_image *img, bool *fallback_used)`
+### `EFI_STATUS elf_load(const uint8_t *file, size_t size, uint16_t machine, const char *machine_name, uint64_t random, struct elf_image *img, bool *fallback_used)`
 
-Purpose: validate and load the kernel.
-Inputs: untrusted file buffer and its size.
+Purpose: validate and load the kernel, at an address picked with `random`
+(design.md, "The kernel's address"; 0 for the linked one).
+Inputs: untrusted file buffer and its size; the `e_machine` it must have, and
+that machine's name for the refusal; `img` zeroed.
 Outputs: `img->entry`, `virt_base`, `virt_end`, `phys_base`,
 `note_version`, `segment_count`, `segments[]` (page-rounded vaddr, size,
-PF flags).
+PF flags), `slide`, which the addresses before it include.
 Memory: one `alloc_pages_low` of the whole span, type `COSMO_KERNEL`.
 Failure: `EFI_LOAD_ERROR` with a printed reason for every malformed
 input; `EFI_UNSUPPORTED` for a protocol version mismatch; allocation
 status on out-of-memory.
+
+### `uint64_t loader_random(const uint8_t *cmdline, size_t len, const char **from)`
+
+Purpose: the number the kernel's address is picked with.
+Outputs: never 0, except when the command line has the word `kaslr=off`;
+`from` says where it came from, for the loader's line.
+Boot services must be up. It makes the loader's one call to the firmware's
+generator, for 72 bytes: eight for this, 64 for the kernel's seed.
+
+### `EFI_STATUS loader_take_seed(uint8_t *out)`
+
+Purpose: the kernel's 64-byte seed from that call, once; the loader's copy is
+wiped. Failure: `EFI_NOT_FOUND` without a generator, or the generator's own
+status.
+
+### `bool cpu_random(uint64_t *out)`, `uint64_t cpu_counter(void)`
+
+Purpose: a number from the processor's generator (`RDRAND`; `RNDR`), false
+when it has none or none ready in ten tries; and its cycle counter.
 
 ### `uint64_t paging_pa_limit(void)`
 
@@ -307,7 +328,7 @@ output at all when there is none (`arch_serial_present` false).
 ### `LOADER_ELF_MACHINE`, `LOADER_ELF_MACHINE_NAME`, `COSMOBOOT_ARCH_NATIVE`
 
 62 / `"x86-64"` / `COSMOBOOT_ARCH_X86_64`, or 183 / `"AArch64"` /
-`COSMOBOOT_ARCH_AARCH64`; `elf.c` checks `e_machine` against the first
+`COSMOBOOT_ARCH_AARCH64`; `elf.cee` checks `e_machine` against the first
 and `main.c` writes the last into `arch`.
 
 ### `memcpy`, `memset`, `memcmp`, `strlen`

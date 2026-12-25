@@ -45,6 +45,12 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
   v. `pkg install valkey`; its service, which keeps no privilege, answers
      `valkey-cli`, serves valkey-benchmark's twenty clients, and after a
      restart still has what it was given (its append-only file).
+  o. `pkg install openssl`; a key and a certificate made and checked, and
+     `s_client` against the harness, the system's authorities trusted.
+  y. `pkg install python`; tests/pyport/check.py: files, a database,
+     programs, threads, processes, fifty asyncio clients, HTTPS and a
+     certificate it must refuse; as an ordinary user too, who writes no
+     compiled module.
   u. `pkg install tmux`; a session started in one ssh connection, detached,
      and found again by the next with its window as it was.
   z. No program a port installs met a system call the Linux personality
@@ -82,7 +88,7 @@ DAY = 86400
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
                  "sshd", "sshd-session", "sshd-auth", "ceesshd", "sqlite3", "valkey-server", "valkey-cli",
-                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client"}
+                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3"}
 
 
 def utc(t):
@@ -285,7 +291,13 @@ def stage_git(b, results, work, www, server):
 
 def stage_sqlite(b, results):
     """q: the sqlite3 command, a file two processes use."""
-    out = b.status("pkg install sqlite", "inst")
+    # Refused first: the record of a package that is made up for this says that it owns the program.
+    db = "/var/db/pkg/installed"
+    out = b.status(f"mkdir {db}/squatter && sed 's,^name: curl$,name: squatter,;s,^file: usr/bin/curl ,"
+                   f"file: usr/bin/sqlite3 ,' {db}/curl/MANIFEST > {db}/squatter/MANIFEST && pkg install sqlite", "taken")
+    need(out, r"^taken=[1-9]\d*$", "a file that another package owns")
+    need(out, r"^pkg: sqlite: /usr/bin/sqlite3 is owned by squatter$", "who owns it")
+    out = b.status(f"rm -r {db}/squatter; pkg install sqlite", "inst")
     need(out, r"^inst=0$", "pkg install sqlite")
     need(out, r"^pkg: installing sqlite-3\.55\.0 \(1 files?\)$", "sqlite installed")
     sql = "sqlite3 -list -noheader /root/t.db"   # on a terminal it draws tables
@@ -302,8 +314,8 @@ def stage_sqlite(b, results):
     need(out, r"^4711$", "the index")
     need(out, r"^1 found$", "the full-text table")
     need(out, r"^ok$", "integrity_check")
-    results.append("q. pkg install sqlite: 10000 rows, an index and a full-text table in write-ahead-log mode, read back by "
-                   "a second process; integrity_check ok")
+    results.append("q. pkg install sqlite, refused while another package owns its file: 10000 rows, an index and a "
+                   "full-text table in write-ahead-log mode, read back by a second process; integrity_check ok")
 
 
 def stage_valkey(b, results):
@@ -338,6 +350,50 @@ def stage_valkey(b, results):
     results.append("v. pkg install valkey: a service without privileges; " +
                    ", ".join(f"{n} {float(v):.0f}/s" for n, v in rates) +
                    " with 20 clients; its values kept over a restart")
+
+
+def stage_openssl(b, results, server):
+    """o: the openssl command."""
+    out = b.status("pkg install openssl", "inst")
+    need(out, r"^inst=0$", "pkg install openssl")
+    need(out, r"^pkg: installing openssl-3\.5\.10 \(2 files?\)$", "openssl installed")
+    out = b.status("cd /tmp && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 "
+                   "-subj /CN=made.test -keyout o.key -out o.crt 2>/dev/null && openssl verify -CAfile o.crt o.crt && "
+                   "openssl x509 -in o.crt -noout -subject", "cert")
+    need(out, r"^cert=0$", "a key and a certificate made")
+    need(out, r"^o\.crt: OK$", "openssl verify")
+    need(out, r"^subject=CN ?= ?made\.test$", "the certificate's subject")
+    out = b.status(f"openssl s_client -connect 10.0.2.2:{server.port} -verify_return_error -brief </dev/null", "tls")
+    need(out, r"^Verification: OK$", "openssl s_client trusting the system's authorities")
+    results.append("o. pkg install openssl: a key and a certificate made and verified; s_client trusts the system's bundle")
+
+
+def stage_python(b, results, www, server, untrusted):
+    """y: the interpreter and its library, tests/pyport/check.py."""
+    import hashlib
+    shutil.copy(os.path.join(ROOT, "tests", "pyport", "check.py"), www)
+    with open(os.path.join(www, "hello.txt"), "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    out = b.status("pkg install python", "inst")
+    need(out, r"^inst=0$", "pkg install python")
+    count = need(out, r"^pkg: installing python-3\.14\.8 \((\d+) files?\)$", "python installed").group(1)
+    urls = f"https://10.0.2.2:{server.port}/hello.txt https://10.0.2.2:{untrusted.port}/hello.txt"
+    out = b.status(f"curl -fsS https://10.0.2.2:{server.port}/check.py -o /tmp/check.py && python3 /tmp/check.py {urls}",
+                   "py")
+    need(out, r"^py=0$", "check.py as root")
+    ver = need(out, r"^python: (3\.14\.8 \S+ \S+)$", "its versions").group(1)
+    need(out, rf"^https: {digest}$", "the served file over HTTPS")
+    for part in ("files", "programs", "threads", "processes", "network", "tls"):
+        need(out, rf"^{part} ok$", f"check.py: {part}")
+    if untrusted.requests:
+        raise Fail(f"the untrusted server received {untrusted.paths()} from Python")
+    need(b.status("echo 'plain:x:1000:1000::/tmp:/bin/sh' >> /etc/passwd", "add"), r"^add=0$", "a user who isn't root")
+    out = b.status(f"su plain -c 'cd /tmp && python3 -v -c \"import json, http.client\" 2>&1 | "
+                   f"grep -c \"^# could not\\|^# wrote\"'; python3 -c 'print(6 * 7)' | cat", "user")
+    need(out, r"^0$", "modules compiled already: an ordinary user's start writes none")
+    need(out, r"^42$", "python3 -c")
+    results.append(f"y. pkg install python ({count} files; {ver}): files, SQLite, programs, threads, processes, 50 asyncio "
+                   "clients, HTTPS; a certificate from another CA refused")
 
 
 def stage_tmux(work, b, results, port):
@@ -603,6 +659,8 @@ def stage_ports(args, results, inst):
         stage_git(b, results, work, www, server)
         stage_sqlite(b, results)
         stage_valkey(b, results)
+        stage_openssl(b, results, server)
+        stage_python(b, results, www, server, untrusted)
 
         login_key(work, b)
         waited = ssh_wait(work, port, strict=False)

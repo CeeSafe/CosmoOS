@@ -47,8 +47,8 @@ whose space no process runs. `-EFAULT` when it is not that case.
 |---|---|---|
 | `0xFFFF800000000000` | 64 TiB reserved | Higher-half direct map (HHDM): every RAM entry of the boot map, RW, NX, write-back, large pages where aligned |
 | `0xFFFFC00000000000` – `0xFFFFE00000000000` | 32 TiB | Kernel VA arena: `vm_kernel_alloc`, `vm_map_phys` |
-| `0xFFFFFFFF80000000` | 128 MiB | Kernel image at its link address, W^X from ELF flags (`vmm_init` panics if it reaches the near arena) |
-| `arch_mmu_near_arena()` | x86-64: `0xFFFFFFFF88000000` – `0xFFFFFFFFFF000000` (~1.9 GiB); AArch64: `align2M(__kernel_end)` – `0xFFFFFFFF80000000 + 120 MiB` | Near arena: `vm_kernel_alloc(VM_KALLOC_NEAR_KERNEL)`, kernel module text/rodata/data (`docs/kernel/module/`); the bounds follow the architecture's branch reach (`-mcmodel=kernel` / `CALL26`) |
+| `__kernel_start` (`0xFFFFFFFF80000000` plus the loader's slide, less than 1 GiB) | 128 MiB | Kernel image, W^X from ELF flags (`vmm_init` panics if it reaches the near arena) |
+| `arch_mmu_near_arena()` | x86-64: `__kernel_start` + 128 MiB – `0xFFFFFFFFFF000000` (0.9 to 1.9 GiB); AArch64: `align2M(__kernel_end)` – `__kernel_start + 120 MiB` | Near arena: `vm_kernel_alloc(VM_KALLOC_NEAR_KERNEL)`, kernel module text/rodata/data (`docs/kernel/module/`); the bounds follow the architecture's branch reach (`-mcmodel=kernel` / `CALL26`) |
 
 Below `0xFFFF800000000000` (`arch_mmu_kernel_base()`, the same value on
 both architectures) is user space.

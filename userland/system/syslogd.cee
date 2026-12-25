@@ -3,7 +3,9 @@
 //
 //   syslogd [-O FILE] [PATH]   bind PATH (/dev/log); every message goes to FILE (/var/log/messages) and, as before
 //                              there was a file, into the kernel's log, which dmesg and the console show
-//   syslogd -k [PATH]          send the kernel's own messages to PATH, for the first form to keep
+//   syslogd -k [-O FILE] [PATH]
+//                              send the kernel's own messages to PATH, for the first form to keep, and put the audit
+//                              log (/dev/audit) into FILE (/var/log/audit) itself
 //
 // musl's syslog(3) -- BusyBox's logger, and any program that logs -- sends each message as one datagram to the unix
 // socket /dev/log, formatted "<PRI>Mmm dd hh:mm:ss TAG: TEXT". The first form runs with no privileges, so the kernel's
@@ -13,7 +15,8 @@
 // The second form is a process of its own because reading the kernel's log takes a privilege (PRIV_SYS_ADMIN) that a
 // program reading what anyone sends must not have. It looks at the ring every two seconds, finds where it had read to
 // and sends what follows, marked kern. The first form writes a kern message to the file alone: back into the ring it
-// would come round again.
+// would come round again. The audit log never goes through the socket, where any user could send a line that looks like
+// one of its records: this process writes its file, and opening either end takes the privilege.
 
 @header("cosmo/syscall.h")
 extern "C" {
@@ -33,6 +36,8 @@ extern "C" {
     const DT_SOCK: u32 = 5;
     @cvalue("COSMO_UNIX_PATH_MAX")
     const PATH_ROOM: usize = 108;
+    @cvalue("COSMO_O_RDONLY")
+    const O_READ: i32 = 0;
     @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_APPEND")
     const O_KEEP: i32 = 0x441;
     const COSMO_EAGAIN: i32 = 11;
@@ -554,8 +559,38 @@ unsafe fn sendNew(fd: i32, a: borrow [u8; ADDRESS], length: usize) {
     }
 }
 
-/// Safety: `path` is a string.
-unsafe fn sendKernel(path: *CChar) -> i32 {
+/// The audit records there are now, each with the time, into the file. The kernel gives whole lines; opening the device
+/// begins at the oldest it has, so a restart of this process may tell some again.
+/// Safety: one thread.
+unsafe fn keepAudit(audit: i32) {
+    if (audit < 0) {
+        return;
+    }
+    loop {
+        let n = cosmo_read(audit, borrow mut RING_TEXT[0] as *mut u8 as *mut void, RING);
+        if (n <= 0) {
+            return;
+        }
+        let text = RING_TEXT[..truncate<usize>(n)];
+        var from: usize = 0;
+        for (at in 0..text.length) {
+            if (text[at] != 0x0a) {
+                continue;
+            }
+            var out: [u8; 512] = [0; 512];
+            var w = TextWriter.create(mut out[..511]);
+            stamp(mut w, cosmo_clock_realtime_ns() / 1_000_000_000);
+            w.bytes(text[from..at]);
+            let end = w.length();
+            out[end] = 0x0a;
+            keep(out[..end + 1]);
+            from = at + 1;
+        }
+    }
+}
+
+/// Safety: `path` and `file` are strings.
+unsafe fn sendKernel(path: *CChar, file: *CChar) -> i32 {
     var a: [u8; ADDRESS] = [0; ADDRESS];
     if (address(string(path), mut a) == 0) {
         complain(string(path), ": the path is too long", 0);
@@ -566,6 +601,9 @@ unsafe fn sendKernel(path: *CChar) -> i32 {
         complain("socket".bytes(), "", fd);
         return 1;
     }
+    KEPT.path = file;
+    KEPT.fd = -1;
+    let audit = truncate<i32>(cosmo_open("/dev/audit\0".ptr as *CChar, O_READ, 0)); // not there on an older kernel
     loop {
         let n = cosmo_klog(borrow mut RING_TEXT[0] as *mut u8 as *mut CChar, RING);
         if (n < 0) {
@@ -573,6 +611,7 @@ unsafe fn sendKernel(path: *CChar) -> i32 {
             return 1;
         }
         sendNew(truncate<i32>(fd), a, truncate<usize>(n));
+        keepAudit(audit);
         let _ = cosmo_sleep_ns(KLOG_EVERY);
     }
 }
@@ -581,7 +620,7 @@ unsafe fn sendKernel(path: *CChar) -> i32 {
 @export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
 unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
     var path = "/dev/log\0".ptr as *CChar;
-    var file = "/var/log/messages\0".ptr as *CChar;
+    var file = 0 as *CChar;
     var kernel = false;
     let count = truncate<usize>(argc);
     var i: usize = 1;
@@ -602,5 +641,8 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
         }
         i += 1;
     }
-    return if (kernel) sendKernel(path) else serve(path, file);
+    if (file.isNull()) {
+        file = if (kernel) "/var/log/audit\0".ptr as *CChar else "/var/log/messages\0".ptr as *CChar;
+    }
+    return if (kernel) sendKernel(path, file) else serve(path, file);
 }

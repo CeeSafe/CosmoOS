@@ -307,6 +307,11 @@ expect syslogd-file "1 keep" "$(grep -c 'is not a socket' sd.out) $(cat notasock
 # stat), and its status carries them (VmSize, VmRSS).
 sleep 63 &
 sp=$!
+# $! is running until it has got as far as its sleep: 10 s for that at the most.
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    grep -q '^State:.S' /proc/$sp/status && [ "$(cat /proc/$sp/comm)" = sleep ] && break
+    sleep 0.5
+done
 expect ps-sleep "$sp S 1" "$(ps -o pid,stat,vsz,rss | awk -v p=$sp '$1 == p { print $1, substr($2, 1, 1), ($3 > 0 && $4 > 0) }')"
 expect ps-ruser root "$(ps -o pid,ruser | awk -v p=$sp '$1 == p { print $2 }')"   # status's Uid:
 # init is the console shell's parent (this script's grandparent; init is

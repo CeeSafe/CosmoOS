@@ -33,7 +33,7 @@ PROG_DIR_kill   := system
 PROG_DIR_dmesg  := system
 PROG_DIR_sysctl := system
 PROG_DIR_vmctl  := system
-PROG_EXTRA_SRCS_vmctl := tools/fdt/fdt.c tools/fdt/fdt_read.c userland/system/vq.c userland/system/vblk.c userland/system/vnet.c
+PROG_EXTRA_SRCS_vmctl := tools/fdt/fdt.c tools/fdt/fdt_read.c userland/system/vq.c userland/system/vblk.c userland/system/vnet.c userland/system/vmnet.c
 PROG_DIR_hostname := system
 PROG_DIR_vmmtest := system
 PROG_DIR_polltest := system
@@ -101,8 +101,9 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # runtime and the user programs' panic hook; freestanding CeeSafe has no main, so it exports cosmo_program_main and
 # the link names that main. A C program that links code generated from CeeSafe (install_gpt.c's GPT code) links the
 # same runtime and hook: USER_CEE_LINKED.
-USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink netcfg sync syslogd vmmtest polltest trunctest locktest
-USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade
+USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink netcfg ip sync syslogd vmmtest polltest trunctest \
+	locktest
+USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade vmctl
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1)) \
 	$(if $(filter $(1),$(USER_CEE_LINKED)),userland/lib/ceesafe_panic.c)
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)

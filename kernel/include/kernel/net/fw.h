@@ -1,62 +1,30 @@
 /*
  * fw.h - The firewall: a stateful packet filter over the guest taps and the
- * host's own uplink (docs/audit/next-subsystem-firewall.md,
- * docs/audit/next-subsystem-input-chain.md, docs/audit/next-subsystem-host-input.md).
+ * host's own links (docs/kernel-services/network/design.md, "A forwarding
+ * firewall", which says why each part is as it is).
  *
- * Three chains on one engine. The FORWARD chain, evaluated in ipv4_forward after
- * the anti-spoof and routing steps and before NAT, decides whether a datagram
- * a guest forwards is accepted or dropped -- toward the world (TO_UPLINK: the
- * egress is not a guest tap) or toward another guest (TO_GUEST). The INPUT
- * chain, evaluated in ipv4_input after nat_in has declined a datagram and
- * before the transport demux, decides whether a datagram a guest sends to
- * the *host itself* (TO_HOST) reaches a host service. Each guest owns one
- * ordered rule list (first match wins) whose rules name a direction, and a
- * default verdict per direction. The defaults: TO_GUEST DROP (a guest cannot
- * reach a neighbour unless allowed), TO_UPLINK ACCEPT (its path to the world
- * is as it was), TO_HOST DROP -- with the two services the tap offers, the DNS
- * proxy on gateway:53 and echo-request to the gateway, seeded at attach as
- * ordinary visible, deletable rules rather than hard-coded holes.
+ * One engine, four chains. FORWARD (ipv4_forward, before NAT): what a guest
+ * sends on, to the world (TO_UPLINK, default ACCEPT) or to another guest
+ * (TO_GUEST, default DROP). INPUT (TO_HOST, default DROP): what a guest sends
+ * to the host, but for the DNS proxy and an echo to its gateway, seeded as
+ * ordinary rules. The host chain (FROM_UPLINK, default ACCEPT): what a real
+ * link delivers to the host. OUTPUT (default ACCEPT): what the host sends. The
+ * last two are the host object's, FW_HOST_GUEST_IP (0), always there; only its
+ * rules may name a source. FORWARD is IPv4's alone; the rest judge IPv6 too.
  *
- * The host chain is the third, and the first that is not about a guest: what
- * the *world* -- anything arriving on a real, non-guest link (neither
- * NETIF_MASQUERADE nor NETIF_LOOPBACK) -- may ask of the host. Its policy
- * object is the host itself, addressed as FW_HOST_GUEST_IP (0): one ordered
- * rule list and one default, always present, never attached or purged. Its
- * rules name the direction FROM_UPLINK and may name a *source* prefix (the
- * one thing a world-facing rule cannot do without); a guest-scoped rule may
- * not (its source is the guest). The default is ACCEPT -- the host runs
- * services meant to be reached -- and the operator drops by source, protocol
- * and port or flips the default. A DROP on this chain is *quiet*: for TCP/UDP
- * the verdict does not free the datagram but marks it M_FW_QUIET (mbuf.h)
- * and lets the transport, which owns acceptability, deliver it only to an
- * existing connection or a connected socket and answer nothing otherwise --
- * the firewall never models TCP state, and a DROP means silence, not a RST.
+ * A policy object owns one ordered rule list, first match wins, and a default
+ * per direction. A rule's identity is its whole match tuple: the control
+ * channel's write returns only a byte count, so no id could be handed back.
  *
- * The filter is stateful where it has to be. A masqueraded guest-to-uplink
- * reply never re-enters ipv4_forward (nat_in delivers it via ipv4_output), and
- * exists only because a NAT conntrack entry -- created when the outbound flow
- * was accepted here -- matched it; conntrack is that direction's state. A
- * guest-to-guest flow is un-NAT'd, so both halves traverse ipv4_forward and
- * the filter keeps its own bounded flow table for it: an accepted NEW flow
- * is recorded, and its reply (the reverse tuple) is ESTABLISHED and accepted
- * without a reverse rule -- except a reverse-direction bare SYN, which opens
- * a connection and is never a reply. ICMP is stateful for echo only, keyed on
- * the echo identifier. The INPUT chain needs no state: the host's reply
- * leaves by ipv4_output and passes no filter, and a guest's later segments
- * match the same rule by destination port. Inbound DNAT is authorized by its
- * port-forward rule and is not re-gated.
+ * A DROP on the host chain is quiet: a TCP or UDP datagram is marked
+ * M_FW_QUIET (mbuf.h) and delivered to an existing connection or a connected
+ * socket only, and nothing answers it. The filter models no TCP state.
  *
- * A rule's transport selector follows its protocol: for TCP/UDP dst_port is
- * the destination port (0 = any); for ICMP it is the ICMP *type* (0..255,
- * FW_ICMP_TYPE_ANY = any) -- a default-deny INPUT chain must be able to admit
- * echo-request without also admitting Need-Fragmentation or Echo Reply.
- *
- * A rule's identity is its whole match tuple (there is no kernel-assigned id;
- * the control channel's write returns only a byte count). Rules and policy
- * are bound to a guest by address. Attachment is the firewall's own: the tap's
- * open attaches the guest and its release purges it, both under g_fw_lock,
- * as are rule insertion and the liveness check -- so an add cannot interleave
- * with a teardown, and a reused guest address inherits nothing.
+ * State is kept where the answer passes a chain that could refuse it: a
+ * guest-to-guest flow, and what the host opened (UDP, an echo). A reverse bare
+ * SYN is never a reply; a masqueraded flow's state is NAT's. The tap's open
+ * attaches its guest and its release purges it, under g_fw_lock as every
+ * add is, so a reused address inherits nothing.
  */
 #ifndef KERNEL_NET_FW_H
 #define KERNEL_NET_FW_H
@@ -66,6 +34,7 @@
 struct netif;
 struct mbuf;
 struct ipv4_hdr;
+struct in6_addr;
 
 #define FW_MAX_GUESTS         8u                          /* mirrors tap.c TAP_MAX_GUESTS */
 #define FW_RULES_PER_GUEST    32u                         /* one guest's ordered rule list (two are seeded) */
@@ -124,6 +93,8 @@ struct fw_rule {
     uint8_t  scope;       /* FW_SCOPE_*; OUTPUT rules only, ANY otherwise */
     uint32_t src_ip;      /* network order */
 };
+
+/* The rules whose addresses are IPv6, their flows and verdicts: fw6_types.h, generated from fw.cee. */
 
 /* Attach a guest (the tap's open): its address and its tap's gateway (the
  * host address the guest talks to). Resets it to the defaults and seeds the

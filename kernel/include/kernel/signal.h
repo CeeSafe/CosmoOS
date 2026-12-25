@@ -45,7 +45,7 @@ struct arch_user_regs;
 #define SIGTTIN 21
 #define SIGTTOU 22
 #define SIGURG 23
-#define SIGVTALRM 26   /* ITIMER_VIRTUAL (kernel/process/cpu_account.c) */
+#define SIGVTALRM 26   /* ITIMER_VIRTUAL (kernel/process/cpu_account.cee) */
 #define SIGPROF 27     /* ITIMER_PROF */
 #define SIGWINCH 28
 #define SIGSYS 31
@@ -75,7 +75,7 @@ struct sigaltstack_k {
 };
 
 /* How a signal arrived, for siginfo. */
-enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIGSRC_CHILD, SIGSRC_TIMER };
+enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIGSRC_CHILD, SIGSRC_TIMER, SIGSRC_SECCOMP };
 
 /* SIGCHLD cause codes (SIGSRC_CHILD, carried in `code`), the CLD_* values. */
 #define SI_CLD_EXITED    1   /* child called _exit */
@@ -86,7 +86,7 @@ enum signal_source { SIGSRC_USER, SIGSRC_TKILL, SIGSRC_FAULT, SIGSRC_KERNEL, SIG
 struct signal_info {
     int sig;
     enum signal_source source;
-    uint64_t fault_addr;   /* SIGSRC_FAULT; SIGSRC_TIMER: the timer's value */
+    uint64_t fault_addr;   /* SIGSRC_FAULT; SIGSRC_TIMER: the timer's value; SIGSRC_SECCOMP: the call's address */
     uint32_t code;         /* SIGSRC_FAULT: 1 unmapped, 2 protection; SIGSRC_CHILD: the SI_CLD_* cause */
     uint32_t sender_pid;   /* pid_t; SIGSRC_USER/TKILL sender, SIGSRC_CHILD the child, SIGSRC_TIMER the timer's id */
     uint32_t sender_uid;

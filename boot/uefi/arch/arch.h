@@ -61,6 +61,9 @@ bool cpu_prepare(void);
  * started at EL2 always has one: `cpu_prepare` refuses to continue
  * otherwise (docs/boot/invariants.md BT13). */
 uint64_t cpu_el2_stub(void);
+/* A number from the processor's own generator (RDRAND, RNDR); false when it has none. And its cycle counter. */
+bool cpu_random(uint64_t *out);
+uint64_t cpu_counter(void);
 /* Whether that page had to fall back to a standard EFI memory type, so
  * the caller retypes its range in the map like the other loader
  * ranges. False on architectures without an EL2. */

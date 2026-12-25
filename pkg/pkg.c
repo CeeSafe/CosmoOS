@@ -755,29 +755,29 @@ out:
 
 /* --- installing one package -------------------------------------------------- */
 
-/* Another installed package owning `path`, or NULL. */
-static bool owned_by_other(const char *path, const char *self, char *owner, size_t ownerlen)
+/* The first of `nu`'s files that another installed package owns (`owner`), or -1. Each record is read once: it was read
+ * for every file, and a package of 1,100 files took minutes before its first was written. */
+static int owned_by_other(const struct manifest *nu, char *owner, size_t ownerlen)
 {
-    int n;
+    int n, first = nu->nfiles;
     char (*names)[PKG_NAME_MAX] = installed_all(&n);
     for (int i = 0; i < n; i++) {
-        if (strcmp(names[i], self) == 0)
-            continue;
         struct manifest m;
-        if (!installed_load(names[i], &m))
+        if (strcmp(names[i], nu->name) == 0 || !installed_load(names[i], &m))
             continue;
-        bool found = false;
-        for (int k = 0; k < m.nfiles && !found; k++)
-            found = strcmp(m.files[k].path, path) == 0;
-        manifest_free(&m);
-        if (found) {
-            strlcpy(owner, names[i], ownerlen);
-            free(names);
-            return true;
+        for (int f = 0; f < first; f++) {
+            int k = 0;
+            while (k < m.nfiles && strcmp(m.files[k].path, nu->files[f].path) != 0)
+                k++;
+            if (k < m.nfiles) {
+                first = f;
+                strlcpy(owner, names[i], ownerlen);
+            }
         }
+        manifest_free(&m);
     }
     free(names);
-    return false;
+    return first < nu->nfiles ? first : -1;
 }
 
 /*
@@ -1278,14 +1278,13 @@ static int install_loaded_files(struct loaded *l)
     if (had_old && old.dirs)
         old_dirs = *old.dirs;
 
-    for (int i = 0; i < l->m.nfiles; i++) {
-        char owner[PKG_NAME_MAX];
-        if (owned_by_other(l->m.files[i].path, l->m.name, owner, sizeof(owner))) {
-            fprintf(stderr, "pkg: %s: /%s is owned by %s\n", l->m.name, l->m.files[i].path, owner);
-            if (had_old)
-                manifest_free(&old);
-            return EXIT_FAILED;
-        }
+    char owner[PKG_NAME_MAX];
+    int taken = owned_by_other(&l->m, owner, sizeof(owner));
+    if (taken >= 0) {
+        fprintf(stderr, "pkg: %s: /%s is owned by %s\n", l->m.name, l->m.files[taken].path, owner);
+        if (had_old)
+            manifest_free(&old);
+        return EXIT_FAILED;
     }
     printf("pkg: installing %s-%s (%d files)\n", l->m.name, l->m.version, l->m.nfiles);
     if (g_dry_run) {

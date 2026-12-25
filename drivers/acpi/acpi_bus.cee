@@ -1,0 +1,389 @@
+// acpi_bus.cee - The devices that only the machine's tables name, as devices of the kernel's model: the bus "acpi".
+//
+// A device of the namespace that is there and has an id becomes one, with its memory, ports and interrupts from _CRS as
+// resources. A driver says which it takes by a list of texts, ended by a null: hardware ids ("PNP0C0C", from _HID and
+// _CID) and classes ("C010601", from _CLS: the same three bytes as a PCI function's class). So a SATA controller that is
+// on no PCI bus, as under Parallels or on an ARM server, is found by its class.
+//
+// The bus is there on every machine, so a driver can ask for it; where no tables are loaded it has no devices.
+
+@header("kernel/device.h", "kernel/irq.h", "kernel/interrupt.h", "kernel/kmalloc.h", "kernel/string.h")
+extern "C" {
+    struct device_driver {
+        match_data: *void;
+    }
+    struct device {
+        bus: *mut bus_type;
+        dma_mask: u64;
+        release: extern "C" fn(*mut device);
+    }
+    struct resource {
+        start: u64;
+        flags: u32;
+    }
+    struct bus_type {
+        name: *CChar;
+        @cname("match")
+        matches: extern "C" fn(*mut device, *mut device_driver) -> bool;
+    }
+    struct arch_trap_frame;
+    const KMEM_ZERO: u32 = 1;
+    fn bus_register(b: *mut bus_type);
+    fn bus_find(name: *CChar) -> *mut bus_type;
+    fn device_setup(d: *mut device, b: *mut bus_type, parent: *mut device, name: *CChar);
+    fn device_add_resource(d: *mut device, kind: u32, start: u64, size: u64, flags: u32) -> i32;
+    fn device_resource(d: *device, kind: u32, index: u32) -> *resource;
+    fn device_register(d: *mut device) -> i32;
+    fn device_release_static(d: *mut device);
+    const RES_MMIO: u32 = 0;
+    const RES_IO: u32 = 1;
+    const RES_IRQ: u32 = 2;
+    fn irq_request(
+        irq: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar, flags: u32,
+        cpu: u32,
+    ) -> i32;
+    fn irq_release(irq: u32) -> i32;
+    fn irq_enable(irq: u32) -> i32;
+    fn irq_vector_of(irq: u32) -> i32;
+    fn irq_legacy_to_gsi(isa: u32, flags: *mut u32) -> u32;
+    const IRQ_TRIGGER_LEVEL: u32 = 1;
+    const IRQ_POLARITY_LOW: u32 = 2;
+    const IRQ_CPU_ANY: u32;
+}
+
+@header("drivers/pci.h")
+extern "C" {
+    struct pci_msix_state {
+        table: usize;
+    }
+    struct pci_device {
+        msix: pci_msix_state;
+    }
+    fn pci_msix_enable(d: *mut pci_device, want: u32) -> i32;
+    fn pci_msix_request(
+        d: *mut pci_device, index: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void,
+        name: *CChar, cpu: u32,
+    ) -> i32;
+    fn pci_msix_disable(d: *mut pci_device);
+    fn pci_msi_enable(
+        d: *mut pci_device, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar,
+        cpu: u32,
+    ) -> i32;
+    fn pci_msi_disable(d: *mut pci_device);
+}
+
+@header("kernel/acpi_crs_types.h")
+extern "C" {
+    struct acpi_resource {
+        kind: u32;
+        edge: bool;
+        low: bool;
+        both: bool;
+        start: u64;
+        size: u64;
+    }
+    fn acpi_crs_next(b: *u8, length: usize, at: *mut usize, which: *mut usize, out: *mut acpi_resource) -> bool;
+}
+
+// aml.cee's and acpi_ns.cee's, under its lock.
+extern "C" {
+    fn aml_find(scope: u32, path: *CChar) -> u32;
+    fn aml_node_kind(n: u32) -> u32;
+    fn aml_evaluate(n: u32, args: *u64, count: u32) -> u32;
+    fn aml_drop(i: u32);
+    fn aml_kind(i: u32) -> u32;
+    fn aml_integer(i: u32) -> u64;
+    fn aml_bytes(i: u32, length: *mut usize) -> *u8;
+    fn aml_element(i: u32, k: usize) -> u32;
+    fn aml_parent(n: u32) -> u32;
+    fn acpi_ns_child(n: u32, name: *CChar) -> u32;
+    fn acpi_ns_following(n: u32, over: bool) -> u32;
+    fn acpi_ns_present(n: u32) -> bool;
+    fn acpi_ns_id(n: u32, name: *CChar, which: usize, out: *mut u8) -> usize;
+}
+
+const KIND_MEMORY: u32 = 1;
+const KIND_PORT: u32 = 2;
+const KIND_IRQ: u32 = 3;
+const KIND_ISA_IRQ: u32 = 4;
+const INTEGER: u32 = 1; // aml_kind's
+const BUFFER: u32 = 3;
+const PACKAGE: u32 = 4;
+const DEVICE: u32 = 6; // aml_node_kind's
+const DEVICES: u32 = 256;
+
+const IDS: usize = 4; // _HID, _CLS and two of _CID's
+const ID: usize = 16;
+
+/// A device of the namespace. Never freed: the tables do not change.
+struct AcpiDevice {
+    dev: device;
+    before: *AcpiDevice; // the one registered before it
+    node: u32;
+    apart: bool; // its own access to memory bypasses the caches, which no driver here is ready for
+    ids: [u8; 64]; // IDS texts of ID bytes, empty where there is none
+}
+
+static mut BUS: bus_type = bus_type { name: "acpi\0".ptr as *CChar, matches: matches };
+static mut COUNT: u32 = 0;
+static mut LAST: *AcpiDevice = 0 as *AcpiDevice;
+static mut FOUND: acpi_resource = acpi_resource { kind: 0 }; // the one being read
+
+/// A driver takes a device when one of its texts is one of the device's ids.
+/// Safety: the device model's callback: `d` is on this bus.
+@callback
+unsafe fn matches(d: *mut device, driver: *mut device_driver) -> bool {
+    let a = Ptr.toBorrow((d as usize - offsetOf<AcpiDevice>(dev)) as *AcpiDevice);
+    var wanted = Ptr.toBorrow(driver).match_data as **u8;
+    if (wanted.isNull() || a.apart) {
+        return false;
+    }
+    while (!wanted.read().isNull()) {
+        let w = wanted.read();
+        for (k in 0..IDS) {
+            var i: usize = 0;
+            while (i < ID - 1 && a.ids[k * ID + i] != 0 && w.add(i).read() == a.ids[k * ID + i]) {
+                i += 1;
+            }
+            if (i != 0 && a.ids[k * ID + i] == 0 && w.add(i).read() == 0) {
+                return true;
+            }
+        }
+        wanted = wanted.add(1);
+    }
+    return false;
+}
+
+/// Safety: boot, after device_init, once.
+@export("acpi_bus_register")
+unsafe fn busRegister() => bus_register(borrow mut BUS as *mut bus_type);
+
+/// _CLS as "C010601"; its length, or 0.
+/// Safety: under the namespace's lock.
+unsafe fn classOf(n: u32, out: borrow mut [u8; 16]) -> usize {
+    let c = acpi_ns_child(n, "_CLS\0".ptr as *CChar);
+    if (c == 0) {
+        return 0;
+    }
+    let v = aml_evaluate(c, 0 as *u64, 0);
+    var length: usize = 0;
+    if (aml_kind(v) == PACKAGE) {
+        out[0] = 0x43;
+        length = 7;
+        for (k in 0..3) {
+            let e = aml_element(v, k);
+            let x = truncate<u8>(aml_integer(e) & 0xff);
+            if (aml_kind(e) != INTEGER) {
+                length = 0;
+            }
+            aml_drop(e);
+            let high = x >> 4;
+            let low = x & 15;
+            out[1 + 2 * k] = if (high < 10) 0x30 + high else 0x37 + high;
+            out[2 + 2 * k] = if (low < 10) 0x30 + low else 0x37 + low;
+        }
+    }
+    aml_drop(v);
+    out[length] = 0;
+    return length;
+}
+
+/// _CCA, the device's own or that of what it is in: whether its access to memory sees the caches. Yes, when none says.
+/// Safety: under the namespace's lock.
+unsafe fn coherent(n: u32) -> bool {
+    var at = n;
+    for (up in 0..64) {
+        let c = acpi_ns_child(at, "_CCA\0".ptr as *CChar);
+        if (c != 0) {
+            let v = aml_evaluate(c, 0 as *u64, 0);
+            let yes = aml_kind(v) != INTEGER || aml_integer(v) != 0;
+            aml_drop(v);
+            return yes;
+        }
+        at = aml_parent(at);
+        if (at == 0) {
+            break;
+        }
+    }
+    return true;
+}
+
+/// An ACPI resource as one of the model's.
+/// Safety: `d` is set up and not yet registered.
+unsafe fn give(d: *mut device, r: borrow acpi_resource) {
+    if (r.kind == KIND_MEMORY || r.kind == KIND_PORT) {
+        device_add_resource(d, if (r.kind == KIND_MEMORY) RES_MMIO else RES_IO, r.start, r.size, 0);
+        return;
+    }
+    if (r.kind != KIND_IRQ && r.kind != KIND_ISA_IRQ) {
+        return;
+    }
+    var flags = (if (r.edge) 0 else IRQ_TRIGGER_LEVEL) | (if (r.low) IRQ_POLARITY_LOW else 0);
+    var line = truncate<u32>(r.start);
+    if (r.kind == KIND_ISA_IRQ) {
+        var by: u32 = 0;
+        line = irq_legacy_to_gsi(line, borrow mut by as *mut u32);
+    }
+    device_add_resource(d, RES_IRQ, line as u64, 1, flags);
+}
+
+/// Safety: under the namespace's lock; `n` is a device that is there. True when it became one of the bus's.
+unsafe fn add(n: u32) -> bool {
+    var ids: [u8; 64] = [0; 64];
+    var one: [u8; 16] = [0; 16];
+    let first = acpi_ns_id(n, "_HID\0".ptr as *CChar, 0, borrow mut ids[0] as *mut u8);
+    let class = classOf(n, mut one);
+    for (i in 0..class) {
+        ids[ID + i] = one[i];
+    }
+    if (first == 0 && class == 0) {
+        return false;
+    }
+    acpi_ns_id(n, "_CID\0".ptr as *CChar, 0, borrow mut ids[2 * ID] as *mut u8);
+    acpi_ns_id(n, "_CID\0".ptr as *CChar, 1, borrow mut ids[3 * ID] as *mut u8);
+    let a = kmalloc(layoutOf<AcpiDevice>().size, KMEM_ZERO) as *mut AcpiDevice;
+    if (a.isNull()) {
+        return false;
+    }
+    let it = Ptr.toBorrowMut(a);
+    let d = borrow mut it.dev as *mut device;
+
+    // "acpi:PNP0C0C:00", numbered among those with the same id.
+    var name: [u8; 32] = [0; 32];
+    var line = TextWriter.create(mut name[..31]);
+    line.text("acpi:");
+    var i: usize = 0;
+    let from = if (first != 0) 0 else ID;
+    while (ids[from + i] != 0) {
+        line.bytes(borrow ids[from + i..from + i + 1]);
+        i += 1;
+    }
+    line.text(":");
+    var same: u64 = 0;
+    var other = LAST;
+    while (!other.isNull()) {
+        let o = Ptr.toBorrow(other);
+        var equal = true;
+        for (k in 0..ID) {
+            equal = equal && o.ids[from + k] == ids[from + k];
+        }
+        same += if (equal && (from == 0 || o.ids[0] == 0)) 1 else 0;
+        other = o.before;
+    }
+    line.hex(same, 2);
+    device_setup(d, borrow mut BUS as *mut bus_type, 0 as *mut device, borrow name[0] as *u8 as *CChar);
+    it.dev.release = device_release_static;
+    it.node = n;
+    it.apart = !coherent(n);
+    if (it.apart) {
+        var say: [u8; 80] = [0; 80];
+        var note = TextWriter.create(mut say[..]);
+        note.text("acpi: ");
+        for (k in 0..name.length) {
+            if (name[k] != 0) {
+                note.bytes(borrow name[k..k + 1]);
+            }
+        }
+        note.text(" does not see the caches (_CCA); not driven");
+        KernelLog.send(LogLevel.Info, note);
+    }
+    it.ids = ids;
+
+    let c = acpi_ns_child(n, "_CRS\0".ptr as *CChar);
+    if (c != 0) {
+        let v = aml_evaluate(c, 0 as *u64, 0);
+        if (aml_kind(v) == BUFFER) {
+            var length: usize = 0;
+            let b = aml_bytes(v, borrow mut length as *mut usize);
+            var at: usize = 0;
+            var which: usize = 0;
+            while (acpi_crs_next(b, length, borrow mut at as *mut usize, borrow mut which as *mut usize,
+                                 borrow mut FOUND as *mut acpi_resource)) {
+                give(d, borrow FOUND);
+            }
+        }
+        aml_drop(v);
+    }
+    if (device_register(d) != 0) {
+        kfree(a as *mut void);
+        return false;
+    }
+    it.before = LAST;
+    LAST = a as *AcpiDevice;
+    COUNT += 1;
+    return true;
+}
+
+/// Puts every device that is there and has an id on the bus. How many.
+/// Safety: under the namespace's lock, at boot, once.
+@export("acpi_bus_devices")
+unsafe fn devices() -> u32 {
+    var n = aml_find(0, "\\\0".ptr as *CChar);
+    while (n != 0 && COUNT < DEVICES) {
+        var over = false;
+        if (aml_node_kind(n) == DEVICE) {
+            let there = acpi_ns_present(n);
+            over = !there;
+            if (there) {
+                add(n);
+            }
+        }
+        n = acpi_ns_following(n, over);
+    }
+    return COUNT;
+}
+
+/// The PCI function that a device is, or null.
+/// Safety: `d` is a device; a PCI function's is its pci_device's first field.
+unsafe fn functionOf(d: *mut device) -> *mut pci_device =>
+    if (Ptr.toBorrow(d).bus == bus_find("pci\0".ptr as *CChar)) d as *mut pci_device else 0 as *mut pci_device;
+
+/// Takes a device's interrupt, whatever bus it is on. A PCI function's is one message, by MSI-X or MSI, and `index` is 0;
+/// another device's is the line that its resources give at `index`. The vector, or a negative error.
+/// Safety: thread context; `handler` is an interrupt handler for as long as the interrupt is held.
+@export("device_irq_request")
+unsafe fn irqRequest(
+    d: *mut device, index: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar,
+) -> i32 {
+    let f = functionOf(d);
+    if (!f.isNull()) {
+        if (pci_msix_enable(f, 1) < 1) {
+            return pci_msi_enable(f, handler, arg, name, IRQ_CPU_ANY);
+        }
+        let vector = pci_msix_request(f, 0, handler, arg, name, IRQ_CPU_ANY);
+        if (vector < 0) {
+            pci_msix_disable(f);
+        }
+        return vector;
+    }
+    let r = device_resource(d as *device, RES_IRQ, index);
+    if (r.isNull()) {
+        return -19; // -ENODEV
+    }
+    let irq = truncate<u32>(Ptr.toBorrow(r).start);
+    let rc = irq_request(irq, handler, arg, name, Ptr.toBorrow(r).flags, IRQ_CPU_ANY);
+    if (rc != 0) {
+        return rc;
+    }
+    irq_enable(irq);
+    return irq_vector_of(irq);
+}
+
+/// Gives it back: no handler runs when this returns, but for a message's, which synchronize_irq waits for.
+/// Safety: thread context; `index` was taken.
+@export("device_irq_release")
+unsafe fn irqRelease(d: *mut device, index: u32) {
+    let f = functionOf(d);
+    if (!f.isNull()) {
+        if (Ptr.toBorrow(f).msix.table != 0) {
+            pci_msix_disable(f);
+        } else {
+            pci_msi_disable(f);
+        }
+        return;
+    }
+    let r = device_resource(d as *device, RES_IRQ, index);
+    if (!r.isNull()) {
+        irq_release(truncate<u32>(Ptr.toBorrow(r).start));
+    }
+}

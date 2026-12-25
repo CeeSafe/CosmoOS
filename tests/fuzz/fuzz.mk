@@ -36,6 +36,8 @@ FUZZ_ASAN_OPTIONS ?= $(if $(filter Darwin,$(shell uname -s)),detect_leaks=0,dete
 FUZZ_COMMON := $(FUZZ_DRIVER) tests/host/harness.c tests/host/shim_spinlock.c kernel/memory/buddy.c
 
 FUZZ_MODELF_SRCS  := tests/fuzz/fuzz_modelf.c kernel/module/modelf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
+FUZZ_KERNEL_ELF_SRCS := tests/fuzz/fuzz_kernel_elf.c boot/uefi/elf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
+FUZZ_SECCOMP_SRCS := tests/fuzz/fuzz_seccomp.c kernel/syscall/seccomp.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_AML_SRCS     := tests/fuzz/fuzz_aml.c drivers/acpi/aml.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_ELF_SRCS     := tests/fuzz/fuzz_elf.c kernel/process/elfparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_PKG_SRCS     := tests/fuzz/fuzz_pkg.c pkg/manifest.c pkg/pkgparse.c pkg/tar.c kernel/ceesafe/ceesafe_rt_core.c \
@@ -48,6 +50,7 @@ FUZZ_USB_DESC_SRCS := tests/fuzz/fuzz_usb_desc.c drivers/usb/usb_desc.c kernel/c
 FUZZ_FBVALID_SRCS := tests/fuzz/fuzz_fbvalid.c kernel/core/fbvalid.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_CPUTIME_SRCS := tests/fuzz/fuzz_cputime.c kernel/process/cputime.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
 FUZZ_GPT_SRCS := tests/fuzz/fuzz_gpt.c kernel/block/gpt.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
+FUZZ_FAT_SRCS := tests/fuzz/fuzz_fat.c kernel-services/filesystem/fat/fat.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_COSMOFS_SRCS := tests/fuzz/fuzz_cosmofs.c tests/fuzz/shim_fs.c \
 	kernel-services/filesystem/cosmofs/cosmofs_core.c \
 	kernel-services/filesystem/cosmofs/cosmofs.c \
@@ -80,7 +83,7 @@ FUZZ_COSMOFS_SRCS := tests/fuzz/fuzz_cosmofs.c tests/fuzz/shim_fs.c \
 # The network stack on the host (docs/verification/design.md, "The network
 # targets"): the protocol layers unchanged, over tests/fuzz/shim_net.c.
 FUZZ_NET_STACK := kernel-services/network/ether.c kernel-services/network/arp.c kernel-services/network/nd.c kernel-services/network/ipv4.c kernel-services/network/ipfrag.c \
-	kernel-services/network/ipv6.c kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c \
+	kernel-services/network/ipv6.c kernel-services/network/icmp6.c kernel-services/network/addr6.c kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c \
 	kernel-services/network/tcp_ring.c kernel-services/network/tcp_ranges.c \
 	kernel-services/network/tcp_floor.c \
 	kernel-services/network/nat.c kernel-services/network/fw.c kernel-services/network/mbuf.c \
@@ -94,8 +97,8 @@ FUZZ_DHCP_DNS_SRCS := tests/fuzz/fuzz_dhcp_dns.c tests/fuzz/shim_net.c kernel-se
 # Checked-in corpora: frames from a boot's capture (tools/pcap-to-seeds.py).
 FUZZ_NET_FRAME_CORPUS := $(ROOT)/tests/fuzz/corpus/net_frame
 
-FUZZ_TARGETS := $(FUZZ_OUT)/fuzz_aml $(FUZZ_OUT)/fuzz_modelf $(FUZZ_OUT)/fuzz_elf $(FUZZ_OUT)/fuzz_pkg $(FUZZ_OUT)/fuzz_linux \
-	$(FUZZ_OUT)/fuzz_virtq $(FUZZ_OUT)/fuzz_cosmofs $(FUZZ_OUT)/fuzz_lz4 $(FUZZ_OUT)/fuzz_usb_desc $(FUZZ_OUT)/fuzz_fbvalid $(FUZZ_OUT)/fuzz_gpt $(FUZZ_OUT)/fuzz_cputime \
+FUZZ_TARGETS := $(FUZZ_OUT)/fuzz_aml $(FUZZ_OUT)/fuzz_modelf $(FUZZ_OUT)/fuzz_elf $(FUZZ_OUT)/fuzz_kernel_elf $(FUZZ_OUT)/fuzz_seccomp $(FUZZ_OUT)/fuzz_pkg $(FUZZ_OUT)/fuzz_linux \
+	$(FUZZ_OUT)/fuzz_virtq $(FUZZ_OUT)/fuzz_cosmofs $(FUZZ_OUT)/fuzz_fat $(FUZZ_OUT)/fuzz_lz4 $(FUZZ_OUT)/fuzz_usb_desc $(FUZZ_OUT)/fuzz_fbvalid $(FUZZ_OUT)/fuzz_gpt $(FUZZ_OUT)/fuzz_cputime \
 	$(FUZZ_OUT)/fuzz_net_frame $(FUZZ_OUT)/fuzz_tcp_segments $(FUZZ_OUT)/fuzz_dhcp_dns $(FUZZ_OUT)/fuzz_net_config
 
 $(FUZZ_OUT)/fuzz_gpt: $(call src_paths,$(FUZZ_GPT_SRCS)) | $(CEE_STAMP)
@@ -128,6 +131,16 @@ $(FUZZ_OUT)/fuzz_elf: $(call src_paths,$(FUZZ_ELF_SRCS)) | $(CEE_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -DELF_HOST_TEST=1 $(call src_paths,$(FUZZ_ELF_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
+$(FUZZ_OUT)/fuzz_kernel_elf: $(call src_paths,$(FUZZ_KERNEL_ELF_SRCS)) $(ROOT)/tests/host/kernel_image.h | $(CEE_STAMP)
+	$(call log,FUZZCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(ROOT)/boot/uefi -I$(ROOT)/boot/protocol $(call src_paths,$(FUZZ_KERNEL_ELF_SRCS)) $(FUZZ_LDFLAGS) -o $@
+
+$(FUZZ_OUT)/fuzz_seccomp: $(call src_paths,$(FUZZ_SECCOMP_SRCS)) | $(CEE_STAMP)
+	$(call log,FUZZCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -DARCH_X86_64=1 $(call src_paths,$(FUZZ_SECCOMP_SRCS)) $(FUZZ_LDFLAGS) -o $@
+
 $(FUZZ_OUT)/fuzz_pkg: $(call src_paths,$(FUZZ_PKG_SRCS)) | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
@@ -155,6 +168,11 @@ $(FUZZ_OUT)/fuzz_usb_desc: $(call src_paths,$(FUZZ_USB_DESC_SRCS)) | $(CEE_STAMP
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(ROOT)/drivers/include $(call src_paths,$(FUZZ_USB_DESC_SRCS)) $(FUZZ_LDFLAGS) -o $@
+
+$(FUZZ_OUT)/fuzz_fat: $(call src_paths,$(FUZZ_FAT_SRCS)) $(ROOT)/tests/host/fat_host.h | $(CEE_STAMP)
+	$(call log,FUZZCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) $(call src_paths,$(FUZZ_FAT_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
 $(FUZZ_OUT)/fuzz_cosmofs: $(call src_paths,$(FUZZ_COSMOFS_SRCS)) | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)

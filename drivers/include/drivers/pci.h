@@ -1,8 +1,7 @@
 /*
  * pci.h - PCI bus: configuration access, enumeration, BARs, capabilities,
  * MSI/MSI-X. Drivers bind through the "pci" bus with a struct pci_id
- * table; they never touch configuration space layout themselves
- * (constitution section 25).
+ * table; they never touch configuration space layout themselves (constitution section 25).
  */
 
 #ifndef DRIVERS_PCI_H
@@ -95,6 +94,7 @@ struct pci_driver {
 /* Enumerate every bus and register the devices. Needs ACPI (for MCFG),
  * the VMM (for ECAM mapping) and the device model. Once. */
 void pci_init(void);
+bool pci_left_out(uint8_t bus, uint8_t slot, uint8_t func);   /* pci.ignore= names it (pci_ignore.cee) */
 extern struct bus_type pci_bus;
 
 /* Register/unregister a driver; probes existing devices. Sleeps. */

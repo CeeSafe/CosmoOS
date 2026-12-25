@@ -18,7 +18,10 @@ IPv4, IPv6, UDP, TCP, sockets.
         tcp.c         state machine, send/receive buffers, retransmission, congestion control
         udp.c         datagram sockets and demultiplexing
         ipv4.c        IPv4, ICMP (echo, unreachable), route and source selection
-        ipv6.c        IPv6, ICMPv6, neighbour discovery (ND table)
+        ipv6.cee      IPv6: input with its extension headers, output, fragments
+        icmp6.cee     ICMPv6: echo, errors both ways, the path MTU cache
+        nd.cee        neighbour discovery (ND table)
+        addr6.cee     IPv6 addresses, routes, routers and duplicate detection
         arp.c         ARP table and resolution
         ether.c       frame parsing and output with address resolution
         netif.c       interfaces, the receive queue, deferred work and the network worker thread
@@ -73,8 +76,10 @@ through handles.
   broadcast, a default route, ICMP echo request/reply, port
   unreachable; fragments put together on the way in and made on the way
   out, bounded in number, size and time (`ipfrag.cee`).
-- **IPv6, ICMPv6, ND**: link-local address from the MAC, neighbour
-  solicitation/advertisement, ICMPv6 echo, hop-limit handling, `::1`.
+- **IPv6, ICMPv6, ND**: a link-local address from the MAC, others and
+  routes from routers' advertisements or by hand, duplicate detection,
+  neighbour solicitation/advertisement, ICMPv6 echo and errors, extension
+  headers, fragments, path MTU discovery, `::1`.
 - **UDP**: bound ports, per-socket receive queues, `sendto`/`recvfrom`,
   checksum generation and verification (v4 and v6).
 - **TCP**: RFC 793 states, three-way handshake, sequence and
@@ -112,8 +117,7 @@ through handles.
 
 - Zero-copy paths and user mappings of packet buffers (section 35: the
   ownership model comes first; copies happen at the socket boundary).
-- A DNS resolver (user space reads `/etc/resolv.conf`), routing beyond one default route, multicast, IGMP/MLD,
-  IPv6 fragments and path MTU discovery, TCP
+- A DNS resolver (user space reads `/etc/resolv.conf`), multicast, IGMP/MLD, TCP
   options beyond MSS, SACK, ECN, `SO_*` socket options beyond what the
   tests need (keepalive is always on, with global parameters), Unix
   domain sockets, raw sockets, netfilter-style hooks, RCU routing and

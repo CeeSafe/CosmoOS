@@ -783,6 +783,57 @@ succeed and change nothing (no device here reports Ctrl-Alt-Del;
 inventory), and kexec, suspend and any other command are `-EINVAL`.
 Nothing is synced, as on Linux: BusyBox's `reboot -f` syncs first.
 
+### Filters a program puts on itself
+
+`seccomp(2)`, and `prctl`'s `PR_SET_SECCOMP` and `PR_GET_SECCOMP`
+(`kernel/syscall/seccomp.cee`): a classic BPF program over a call's number,
+processor, address and six arguments says what becomes of the call. It is
+what a browser's, a service manager's and a container runtime's sandboxes
+are made of.
+
+- **A program is checked when it is given**, by Linux's rules: only the
+  operations Linux takes there, loads of whole words inside the 64 bytes,
+  jumps forward and inside, no constant divisor of zero, no shift past 31,
+  no scratch word read before every way to it has written it, a return at
+  the end; 4,096 instructions at most, 32,768 for all a thread has. So it
+  always ends, and running it needs no checks but a divisor in X.
+- **The dispatcher asks before anything else about a call**, a number that
+  nothing implements among them (Linux's order; the kernel's own filter by
+  number is asked after, and only of calls that exist). All of a thread's
+  filters are asked, and the strictest answer counts: end the process, end
+  the thread, `SIGSYS`, an error number, a tracer's (`-ENOSYS`: nothing
+  traces here), say it in the log, go ahead. An answer Linux does not know
+  ends the process.
+- **`SIGSYS`** (`SECCOMP_RET_TRAP`) carries the call's address and number,
+  the processor and the filter's 16 bits. The registers are those of the
+  call, its number where the result would be, so that a handler can make
+  the call in its own way and write the result. Blocked or without a
+  handler, it ends the process.
+- **Filters are a thread's.** A new thread or process has its maker's, exec
+  keeps them, and nothing takes one away. `SECCOMP_FILTER_FLAG_TSYNC` gives
+  the caller's to every thread of its process, or to none and answers with
+  the id of one that has filters of its own
+  (`SECCOMP_FILTER_FLAG_TSYNC_ESRCH`: `-ESRCH`).
+- **Strict mode** allows `read`, `write`, `exit` and `rt_sigreturn`, and
+  ends the thread with `SIGKILL` for any other.
+- A filter's lines in the kernel's log (`SECCOMP_RET_LOG`,
+  `SECCOMP_FILTER_FLAG_LOG`) stop after 32, so that no program can fill it.
+- A thread with a filter cannot run a native program, whose numbers mean
+  something else (`process_filter_blocks_personality`): `-EPERM`.
+
+Linux asks for `PR_SET_NO_NEW_PRIVS` or a privilege first. Here no exec
+gains privileges (`PR_GET_NO_NEW_PRIVS` is always 1), so nothing is asked.
+Not there: a supervisor that answers for the program
+(`SECCOMP_RET_USER_NOTIF`, `SECCOMP_FILTER_FLAG_NEW_LISTENER`; backlog
+LX-39), and `PTRACE_O_SUSPEND_SECCOMP`. A native program confines itself by
+number ([security](../../kernel/security/design.md) §1f).
+
+**Ownership.** A filter never changes once a thread has it, but for its
+count, and it holds the one before it. A thread reads its own chain with no
+lock; `process.lock` keeps two writers, a TSYNC and a new thread
+apart. A chain put in another thread's place always has that thread's old
+one behind it, so a thread caught in the middle of reading is safe.
+
 ### Mounting
 
 `mount(2)` and `umount2(2)` (shell completeness S6; x86-64 165 and 166,

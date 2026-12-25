@@ -199,6 +199,17 @@ extern "C" {
     fn strcmp(a: *CChar, b: *CChar) -> i32;
 }
 
+extern "C" {
+    /// icmp6.cee's twin of ipv4_pmtu_flush.
+    fn ipv6_pmtu_flush();
+    /// addr6.cee: whether an address is one of its; an interface that comes up, and one that is down or gone, whose
+    /// routers' words go (everything when it is gone); and that no interface is to configure itself.
+    fn addr6_owns(a: *in6_addr) -> bool;
+    fn addr6_start(nif: *mut netif);
+    fn addr6_forget(index: u32, everything: bool);
+    fn addr6_disable();
+}
+
 /// netif.h's flags and capabilities; mbuf.h's NET_CSUM_TX; errno.h's codes; ether.h's EtherTypes and ip.h's
 /// protocols.
 const NETIF_UP: u32 = 1;
@@ -388,6 +399,17 @@ fn parseIpv4(s: Slice<u8>, at: usize, out: borrow mut u32) -> usize? {
     return i;
 }
 
+/// IPv6 configuration for such an interface: routers are asked for, unless the boot says fw_cfg "opt/cosmo/ipv6" is off.
+/// Safety: `nif` is a registered interface that is up.
+unsafe fn autoconfig6(nif: *mut netif) {
+    var cfg: [u8; 8] = [0; 8];
+    if (fwcfg_get_string("ipv6\0".ptr as *CChar, borrow mut cfg as *mut [u8; 8] as *mut CChar, 8) &&
+        cfg[0] == 111 && cfg[1] == 102 && cfg[2] == 102 && cfg[3] == 0) { // "off"
+        addr6_disable();
+    }
+    addr6_start(nif);
+}
+
 /// IPv4 configuration for a NIC driver's interface (NETIF_AUTOCONF): fw_cfg "opt/cosmo/ipv4" as
 /// "addr/prefix,gateway" -- the override a boot can name -- else the DHCP client, which configures it when a server
 /// answers. A malformed override is ignored, and DHCP runs.
@@ -539,6 +561,9 @@ unsafe fn register(nif: *mut netif) -> i32 {
         b.ip4.addr.loadWith(LoadOrdering.Relaxed) == 0) {
         autoconfig(nif);
     }
+    if ((flags & (NETIF_AUTOCONF | NETIF_UP)) == (NETIF_AUTOCONF | NETIF_UP)) {
+        autoconfig6(nif);
+    }
     return 0;
 }
 
@@ -675,6 +700,7 @@ unsafe fn unregister(nif: *mut netif) {
     ipv4_routes_drop(b.index, false);
     ipv4_frag_flush(b.index);
     nd_flush(nif);
+    addr6_forget(b.index, true);
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
     line.text("net: ");
@@ -861,6 +887,7 @@ unsafe fn setMtu(nif: *mut netif, mtu: u32) -> i32 {
     }
     if (b.mtu.loadWith(LoadOrdering.Relaxed) != mtu) {
         b.mtu.storeWith(mtu, StoreOrdering.Release);
+        ipv6_pmtu_flush();
         ipv4_pmtu_flush(); // what was learnt may be longer than the link now takes
     }
     return 0;
@@ -914,7 +941,9 @@ unsafe fn setUp(nif: *mut netif, up: bool) {
     if (!up) {
         arp_flush(nif);
         nd_flush(nif);
+        addr6_forget(Ptr.toBorrow(nif as *netif).index, false);
     } else {
+        addr6_start(nif);
         dhcp_client_kick(nif);
     }
 }
@@ -946,7 +975,7 @@ unsafe fn ownsIpv4(addr: u32) -> bool {
     });
 }
 
-/// netif.h's netif_owns_ipv6: ::1, or a non-loopback interface's link-local address.
+/// netif.h's netif_owns_ipv6: ::1, a non-loopback interface's link-local address, or one of addr6.cee's.
 /// Safety: `a` points to an address.
 @export("netif_owns_ipv6")
 unsafe fn ownsIpv6(a: *in6_addr) -> bool {
@@ -961,7 +990,7 @@ unsafe fn ownsIpv6(a: *in6_addr) -> bool {
         return true;
     }
     return anyWhere((n) => (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) == 0 &&
-        sameBytes(n.ip6_ll.s6_addr[..], wanted[..]));
+        sameBytes(n.ip6_ll.s6_addr[..], wanted[..])) || addr6_owns(a);
 }
 
 // ---- The receive path ----

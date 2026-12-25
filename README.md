@@ -52,7 +52,7 @@ machine, not on a computer you depend on.
   returns to the previous boot environment.
 - `pkg` installs signed packages from the project's repository. The
   repository has OpenSSH 10.6, curl 8.23.0, git 2.56.1, nano 9.3,
-  tmux 3.8a, SQLite 3.55.0 and Valkey 9.2.2.
+  tmux 3.8a, SQLite 3.55.0, Valkey 9.2.2, OpenSSL 3.5.10 and Python 3.14.8.
 - A C compiler on the system: `cc` is TinyCC with musl's headers and
   libraries, and builds static, dynamic and `dlopen` programs there.
 

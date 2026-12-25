@@ -149,6 +149,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/virtualization/hvtest.c \
 	kernel/process/elf.c \
 	kernel/process/elfparse.c \
+	kernel/process/audit.c \
 	kernel/process/cred.c \
 	kernel/process/process.c \
 	kernel/process/itimer.c \
@@ -164,6 +165,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/signal.c \
 	kernel/process/native_signal.c \
 	kernel/process/proctest.c \
+	kernel/syscall/seccomp.c \
 	kernel/syscall/syscall.c \
 	kernel/syscall/native.c \
 	kernel/syscall/jobctl.c \
@@ -196,6 +198,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/block/blkserial.c \
 	kernel/block/bootvol.c \
 	kernel/block/gpt.c \
+	kernel/block/mbr.c \
 	kernel/ceesafe/ceesafe_rt_core.c \
 	kernel/ceesafe/ceesafe_panic.c \
 	kernel/ceesafe/crash_test.c \
@@ -231,6 +234,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/mountns.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
+	kernel-services/filesystem/fat/fat.c \
 	kernel-services/vfs/pagecache.c \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \
@@ -301,6 +305,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/nat.c \
 	kernel-services/network/fw.c \
 	kernel-services/network/ipv6.c \
+	kernel-services/network/icmp6.c \
+	kernel-services/network/addr6.c \
 	kernel-services/network/udp.c \
 	kernel-services/network/raw.c \
 	kernel-services/network/tcp.c \
@@ -328,6 +334,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/nettest_hooks.c \
 	kernel-services/network/nettest_lifetime.c \
 	kernel-services/network/nettest_neigh.c \
+	kernel-services/network/nettest_ipv6.c \
 	kernel-services/network/nettest_worker.c \
 	kernel-services/network/nettest_accept.c \
 	kernel-services/network/nettest_seam.c \
@@ -342,6 +349,11 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi_ns.c \
 	drivers/acpi/aml.c \
 	drivers/acpi/aml_hw.c \
+	drivers/acpi/acpi_crs.c \
+	drivers/acpi/acpi_bus.c \
+	drivers/acpi/acpi_events.c \
+	drivers/acpi/acpi_clock.c \
+	drivers/pci/pci_ignore.c \
 	drivers/pci/pci.c \
 	drivers/pci/pch_usb.c \
 	drivers/vmbus/vmbus.c \
@@ -393,9 +405,11 @@ $(KERNEL_ARCH_OBJS) $(patsubst %.o,%.analyzed,$(KERNEL_ARCH_C_OBJS)): \
 
 KERNEL_ANALYZE := $(patsubst %.o,%.analyzed,$(call objs_of,$(KERNEL_GENERIC_SRCS)) $(KERNEL_ARCH_C_OBJS))
 
-$(KERNEL_ELF): $(KERNEL_OBJS) $(KERNEL_LINKER_SCRIPT)
+$(KERNEL_ELF): $(KERNEL_OBJS) $(KERNEL_LINKER_SCRIPT) $(ROOT)/scripts/kernel-slide.py
 	$(call log,LD,$@)
 	$(Q)$(LD) $(KERNEL_LDFLAGS) -T $(KERNEL_LINKER_SCRIPT) -Map=$(KERNEL_MAP) -o $@ $(KERNEL_OBJS)
+	$(Q)$(PYTHON) $(ROOT)/scripts/kernel-slide.py --ld $(LD) --objcopy $(OBJCOPY) --script $(KERNEL_LINKER_SCRIPT) \
+		--flags "$(KERNEL_LDFLAGS)" --work $(OUT)/kernel/slide $@ $(KERNEL_OBJS)
 	$(Q)$(ROOT)/scripts/check-kernel-elf.sh $(OBJDUMP) $@
 	$(Q)$(PYTHON) $(ROOT)/scripts/check-frame-baseline.py $(ROOT)
 
@@ -472,6 +486,7 @@ $(OUT)/kernel-services/network/nettest_frag.o $(OUT)/kernel-services/network/net
 $(OUT)/kernel-services/network/nettest_tapdev.o $(OUT)/kernel-services/network/nettest_tapdev.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_hooks.o $(OUT)/kernel-services/network/nettest_hooks.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_lifetime.o $(OUT)/kernel-services/network/nettest_lifetime.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
+$(OUT)/kernel-services/network/nettest_ipv6.o $(OUT)/kernel-services/network/nettest_ipv6.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_neigh.o $(OUT)/kernel-services/network/nettest_neigh.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_worker.o $(OUT)/kernel-services/network/nettest_worker.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_accept.o $(OUT)/kernel-services/network/nettest_accept.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network

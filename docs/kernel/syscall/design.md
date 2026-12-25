@@ -16,6 +16,7 @@ subsystems they translate to; the rules are in `invariants.md`.
 | `kernel/syscall/syscall.cee` | `syscall_dispatch`, `syscall_allowed`, `syscall_filter_install`, the global counters |
 | `kernel/syscall/native.c` | the native table `native_table[SYS_COUNT]`, `personality_native`, 92 of its 106 handlers, the bounce, the shared `syscall_handle_*`/`syscall_obj_*` I/O bodies |
 | `kernel/syscall/personality.cee` | `personality_for_elf`: the list of personalities and the selection rule |
+| `kernel/syscall/seccomp.cee` | the filters a Linux program puts on itself: `seccomp_call`, `seccomp_enter` (`docs/compat/linux/design.md`, "Filters a program puts on itself") |
 | `kernel/syscall/uaccess.cee` | `user_range_ok`, `copy_from_user`, `copy_to_user`, `strncpy_from_user` |
 | `kernel/syscall/uaccesstest.cee` | self-tests `uaccess`, `uaccess-guard` |
 | `kernel-services/virtualization/hvsys.c` | the ten native virtualization handlers (`sys_vm_*`, `sys_vcpu_*`) |
@@ -144,7 +145,7 @@ architecture. There is no `-ERESTART*` family: any call that returns
   selects the other personality (`exec_personality`,
   `kernel/process/process.c`). The dispatcher reads it once per call.
 - The filter mask is part of `struct process` and dies with it. A child
-  inherits it at creation (`inherit_syscall_mask`); a child of the other
+  inherits it at creation (`process_inherit_syscall_mask`); a child of the other
   personality cannot be started by a filtered process (`spawn` and
   `exec` return `-EPERM`, `process_filter_blocks_personality`).
 - Kernel objects reached through a handle are referenced by
@@ -164,7 +165,7 @@ architecture. There is no `-ERESTART*` family: any call that returns
   (Phase 9)").
 - The filter mask has one lock and one lock-free reader. Every writer
   (`syscall_filter_install`) and the copy to a child
-  (`inherit_syscall_mask`) take `p->lock`; the writer stores each word
+  (`process_inherit_syscall_mask`) take `p->lock`; the writer stores each word
   with a relaxed atomic store; `syscall_allowed` reads each word with a
   relaxed atomic load and no lock. Because the mask only narrows and a
   word is read whole, a reader sees either the old or the new word, and
@@ -288,7 +289,7 @@ architecture. There is no `-ERESTART*` family: any call that returns
 - A third personality is an entry in `g_personalities`
   (`personality.cee`) with its own `claims_elf`, table and always-allowed
   list.
-- Not implemented: argument-level filtering, audit logging, tracing
+- Not implemented: a native filter on arguments, tracing
   hooks, per-thread accounting, a vDSO, and readers for the
   `syscall_count`/`syscall_unknown_count`/`syscall_filtered_count`
   counters (no sysctl exposes them).

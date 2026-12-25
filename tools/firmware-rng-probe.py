@@ -29,8 +29,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CALLS = 2000
-HELD = "    UINTN level = g_bs->RaiseTPL(16);\n"
-LET_GO = "    g_bs->RestoreTPL(level);\n"
+HELD = "    let level = boot.RaiseTPL(NOTIFY);\n"
+LET_GO = "    boot.RestoreTPL(level);\n"
 SAYS = '    lprintf("firmware: %u-byte seed from EFI_RNG_PROTOCOL\\n", (unsigned)COSMOBOOT_FW_SEED_MAX);\n'
 LOOP = """
 static unsigned g_nested;
@@ -57,7 +57,9 @@ void probe_rng(void)
     lputs("probe: starting\\n");
     unsigned n = 0;
     for (; n < CALLS; n++) {
+        const char *from;
         info.fw_seed_len = 0;
+        (void)loader_random(NULL, 0, &from);
         fw_seed(&info);
         if (info.fw_seed_len == 0)
             break;
@@ -93,8 +95,9 @@ def main() -> int:
         firmware = tree / "boot" / "uefi" / "firmware.c"
         edit(firmware, SAYS, "")
         if a.old:
-            edit(firmware, HELD, "")
-            edit(firmware, LET_GO, "")
+            call = tree / "boot" / "uefi" / "random.cee"
+            edit(call, HELD, "")
+            edit(call, LET_GO, "")
         firmware.write_text(firmware.read_text() + LOOP)
         banner = '    lprintf("\\n%s v%u\\n", LOADER_NAME, LOADER_VERSION);\n'
         edit(tree / "boot" / "uefi" / "main.c", banner, banner + "    extern void probe_rng(void);\n    probe_rng();\n")

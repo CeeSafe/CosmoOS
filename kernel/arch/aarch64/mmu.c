@@ -13,6 +13,7 @@
  * tables are not reclaimed on unmap (the same documented gap as x86).
  */
 
+#include <kernel/kernel.h>
 #include <kernel/bootinfo.h>
 #include <kernel/acpi.h>
 #include <kernel/errno.h>
@@ -561,17 +562,13 @@ vaddr_t arch_mmu_kernel_base(void)
     return (vaddr_t)0xFFFF800000000000ull;
 }
 
-#define KERNEL_IMAGE_BASE 0xFFFFFFFF80000000ull
-
-extern char __kernel_end[];
-
 /* Modules call kernel exports with bl (CALL26, +-128 MiB): keep them right
  * above the image and below kernel_base + 128 MiB. */
 void arch_mmu_near_arena(vaddr_t *lo, vaddr_t *hi)
 {
     vaddr_t end = ((vaddr_t)__kernel_end + PAGE_2M_SIZE - 1) & ~(vaddr_t)(PAGE_2M_SIZE - 1);
     *lo = end;
-    *hi = (vaddr_t)KERNEL_IMAGE_BASE + (vaddr_t)(120u << 20);
+    *hi = (vaddr_t)__kernel_start + (vaddr_t)(120u << 20);
 }
 
 void arch_mmu_sync_icache_user(vaddr_t va, size_t len)

@@ -1,0 +1,141 @@
+// random.cee - The random number the kernel's address is picked with (loader.h; docs/boot/design.md, "The kernel's
+// address"), in CeeSafe. The firmware's generator and the processor's are both asked and mixed, so one that is stuck
+// does not decide alone; with neither, the cycle counter alone, which is little but not nothing, and the line
+// the loader prints says which it was.
+
+@header("loader.h")
+extern "C" {
+    @ctype("EFI_GUID")
+    struct Guid {
+        Data1: u32;
+        Data2: u16;
+        Data3: u16;
+        Data4: [u8; 8];
+    }
+    struct EFI_RNG_PROTOCOL {
+        GetRNG: extern "C" fn(*mut EFI_RNG_PROTOCOL, *mut Guid, u64, *mut u8) -> u64;
+    }
+    @ctype("EFI_BOOT_SERVICES")
+    struct Boot {
+        LocateProtocol: extern "C" fn(*mut Guid, *mut void, *mut *mut void) -> u64;
+        RaiseTPL: extern "C" fn(u64) -> u64;
+        RestoreTPL: extern "C" fn(u64);
+    }
+    static mut g_bs: *mut Boot;
+    fn cpu_random(out: *mut u64) -> bool;
+    fn cpu_counter() -> u64;
+}
+
+/// EFI_NOT_FOUND.
+const NOT_FOUND: u64 = 0x800000000000000E;
+/// TPL_NOTIFY: no event's function runs, the timers' included.
+const NOTIFY: u64 = 16;
+
+/// EFI_RNG_PROTOCOL_GUID.
+static mut RNG: Guid = Guid {
+    Data1: 0x3152bca5,
+    Data2: 0xeade,
+    Data3: 0x433d,
+    Data4: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+};
+
+/// splitmix64's finaliser: every bit of the input moves about half of the output's.
+fn mixed(n: u64) -> u64 {
+    var x = n ^ (n >> 30);
+    x = x.wrappingMul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrappingMul(0x94d0_49bb_1331_11eb);
+    return x ^ (x >> 31);
+}
+
+/// The kernel's seed, then the eight bytes its address is picked with: one call to the firmware for both, since one that
+/// does not come back stops the boot (docs/testing/flakes.md, "The kernel stopped in the firmware's RNG call").
+static mut SEED: [u8; 72] = [0; 72];
+/// What that call came to: 0, NOT_FOUND for a firmware with no generator, or its own status.
+static mut ANSWER: u64 = NOT_FOUND;
+
+/// Asks the firmware for SEED. Its network timers ask the same device, and edk2's driver for it waits for ever for the
+/// outer of two requests at once: they are held off (docs/testing/flakes.md, as above).
+/// Safety: boot services are up.
+unsafe fn ask() {
+    let boot = Ptr.toBorrow(g_bs as *Boot);
+    var found = 0 as *mut void;
+    if (boot.LocateProtocol(borrow mut RNG as *mut Guid, 0 as *mut void, borrow mut found as *mut *mut void) != 0 ||
+        found.isNull()) {
+        return;
+    }
+    let rng = found as *mut EFI_RNG_PROTOCOL;
+    let level = boot.RaiseTPL(NOTIFY);
+    ANSWER = Ptr.toBorrow(rng as *EFI_RNG_PROTOCOL)
+        .GetRNG(rng, 0 as *mut Guid, SEED.length as u64, borrow mut SEED[0] as *mut u8);
+    boot.RestoreTPL(level);
+}
+
+/// Gives the firmware's seed for the kernel, once, and forgets it: 0, or why there is none (ANSWER).
+/// Safety: after loader_random; `out` holds 64 bytes.
+@export("loader_take_seed")
+unsafe fn takeSeed(out: *mut u8) -> u64 {
+    let answer = ANSWER;
+    if (answer == 0) {
+        SliceMut.fromRaw(out, 64).copyFrom(SEED[..64]);
+    }
+    for (i in 0..SEED.length) {
+        (borrow mut SEED[i] as *mut u8).writeVolatile(0);
+    }
+    ANSWER = NOT_FOUND;
+    return answer;
+}
+
+/// Whether the command line has the word "kaslr=off".
+/// Safety: `text` holds `length` bytes, or is null.
+unsafe fn isOff(text: *u8, length: usize) -> bool {
+    if (text.isNull()) {
+        return false;
+    }
+    let line = Slice.fromRaw(text, length);
+    let want = "kaslr=off".bytes();
+    var at: usize = 0;
+    while (at < length) {
+        var end = at;
+        while (end < length && line[end] > 32) {
+            end += 1;
+        }
+        if (end - at == want.length) {
+            var same = true;
+            for (i in 0..want.length) {
+                same = same && line[at + i] == want[i];
+            }
+            if (same) {
+                return true;
+            }
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+/// Asks the firmware's generator, and gives a random number to pick the kernel's address with, and in `from` a word for where it came from; 0 when the command
+/// line says kaslr=off.
+/// Safety: boot services are up, `text` holds `length` bytes or is null, and `from` is writable.
+@export("loader_random")
+unsafe fn random(text: *u8, length: usize, from: *mut *CChar) -> u64 {
+    ask();
+    if (isOff(text, length)) {
+        from.write("kaslr=off\0".ptr as *CChar);
+        return 0;
+    }
+    var n = mixed(cpu_counter());
+    from.write("the cycle counter alone\0".ptr as *CChar);
+    var drawn: u64 = 0;
+    if (cpu_random(borrow mut drawn as *mut u64)) {
+        n = mixed(n ^ drawn);
+        from.write("the processor's generator\0".ptr as *CChar);
+    }
+    if (ANSWER == 0) {
+        for (i in 64..SEED.length) {
+            n = mixed(n ^ SEED[i] as u64);
+        }
+        from.write("the firmware's generator\0".ptr as *CChar);
+    }
+    return if (n == 0) 1 else n;
+}

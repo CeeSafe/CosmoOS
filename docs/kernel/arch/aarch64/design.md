@@ -28,8 +28,8 @@ discovery".
 Identical to x86-64: user `[0x400000, 0x7FFFFFFFF000)` in TTBR0's half
 (48-bit VA, T0SZ = 16), direct map at 0xFFFF800000000000 (the loader's
 `hhdm_size`, at most 64 TiB; all RAM once `vmm_init` has mapped it), the
-arena at 0xFFFFC00000000000, the kernel image at 0xFFFFFFFF80000000 —
-all inside TTBR1's half (T1SZ = 16). The generic VMM's constants
+arena at 0xFFFFC00000000000, the kernel image in the gigabyte from
+0xFFFFFFFF80000000 (a slide the loader picks at each boot) — all inside TTBR1's half (T1SZ = 16). The generic VMM's constants
 therefore stay; only the translation-table format differs.
 `arch_mmu_kernel_base()` returns 0xFFFF800000000000, the first address
 of TTBR1's half, on both architectures; the VMM uses it to tell a
@@ -37,9 +37,9 @@ kernel-address fault from a user one, so an arena or image fault is
 reported as a kernel fault here too.
 
 The near arena is the one range the architecture chooses
-(`arch_mmu_near_arena`, new in `arch/mmu.h`): x86-64 keeps
-0xFFFFFFFF88000000–0xFFFFFFFFFF000000 for `-mcmodel=kernel`; AArch64
-returns `[align2M(__kernel_end), 0xFFFFFFFF80000000 + 120 MiB)` so that
+(`arch_mmu_near_arena`, new in `arch/mmu.h`): x86-64 returns
+`[__kernel_start + 128 MiB, 0xFFFFFFFFFF000000)` for `-mcmodel=kernel`; AArch64
+returns `[align2M(__kernel_end), __kernel_start + 120 MiB)` so that
 every module sits within ±128 MiB of every kernel export and `bl`
 (`R_AARCH64_CALL26`) reaches. `-mcmodel=small` reaches every kernel
 symbol with `adrp`/`add` (PC-relative, ±4 GiB). `vmm_init` reads the

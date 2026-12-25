@@ -403,6 +403,7 @@ void thread_put(struct thread *t)
     KASSERT(t != thread_current());
     thread_unregister(t);
     arch_fpu_free(t);
+    seccomp_free(t);
     kfree(t->sig_info);
     kfree(t->init_regs);
     stack_note(t);   /* debug builds: the high-water mark, before the stack goes */

@@ -18,6 +18,7 @@ void pci_route_usb3_ports(void);   /* pch_usb.cee: Intel's switchable USB ports 
 #include <kernel/blk.h>
 #include <kernel/mutex.h>
 #include <kernel/part.h>
+#include <kernel/part_types.h>
 #include <kernel/string.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
@@ -297,7 +298,7 @@ static void pci_device_release(struct device *dev)
 static void scan_function(uint8_t bus, uint8_t slot, uint8_t func, struct device *parent, unsigned depth)
 {
     uint32_t id = cfg_read(bus, slot, func, PCI_VENDOR_ID, 4);
-    if ((id & 0xffff) == 0xffff)
+    if ((id & 0xffff) == 0xffff || pci_left_out(bus, slot, func))
         return;
     if (g_count == PCI_MAX_DEVICES) {
         kwarn("pci: more than %u devices; ignoring %02x:%02x.%u", PCI_MAX_DEVICES, bus, slot, func);
@@ -658,13 +659,7 @@ static void scan_new_disks(char (*before)[BLKDEV_NAME_MAX], unsigned nbefore)
             old = strcmp(now[i], before[k]) == 0;
         if (old)
             continue;
-        struct blkdev *bd = blk_find(now[i]);
-        if (bd == NULL)
-            continue;
-        unsigned parts = 0;
-        int rc = blk_part_scan(bd, &parts);
-        kinfo("part: %s registered after boot: %u partition(s)%s", bd->name, parts, rc == 0 ? "" : " (no table)");
-        blkdev_put(bd);
+        blk_part_scan_late(now[i]);
     }
 }
 

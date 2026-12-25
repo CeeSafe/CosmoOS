@@ -1,8 +1,7 @@
 /*
  * acpi.h - Static ACPI table access (RSDP, XSDT/RSDT, MADT).
  *
- * Initialised once on the boot CPU after vmm_init; read-only and
- * lock-free afterwards. See docs/drivers/acpi/architecture.md.
+ * Initialised once on the boot CPU after vmm_init; read-only and lock-free afterwards. See docs/drivers/acpi/.
  */
 
 #ifndef KERNEL_ACPI_H
@@ -87,6 +86,7 @@ struct acpi_madt_override {
 /* Parse tables. Panics if there is no usable RSDP or no MADT. */
 void acpi_init(void);
 bool acpi_available(void);
+bool acpi_clock_present(void); bool acpi_clock_read(uint64_t *seconds); int acpi_clock_write(uint64_t seconds);   /* acpi_clock.cee; may sleep */
 void acpi_ns_init(void);   /* the tables' programs, after pci_init: may sleep (drivers/acpi/acpi_ns.cee) */
 
 /* Table by 4-character signature, checksum-verified, or NULL. The pointer

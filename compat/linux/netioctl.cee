@@ -13,6 +13,11 @@
 // and written little-endian at the offsets the extern block gives, which the C compiler checks; a struct netif_info is
 // a local of its size in words, checked the same way, read through the header's struct.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/net/ether.h", "kernel/net/inet.h", "kernel/net/ip.h", "kernel/netif.h",
     "kernel/string.h", "kernel/uaccess.h", "linux_abi.h", "linux_internal.h",
@@ -440,7 +445,7 @@ unsafe fn ioctlNet(req: u32, arg: u64) -> i64 {
         return ifconf(arg);
     }
     if (req == SIOCADDRT || req == SIOCDELRT || req == SIOCSARP || req == SIOCDARP) {
-        if (!cred_has(cred_current(), PRIV_NET)) {
+        if (!cred_use(PRIV_NET, "set a route or a neighbour\0".ptr as *CChar, 0 as *CChar)) {
             return -EPERM as i64;
         }
         return if (req == SIOCADDRT || req == SIOCDELRT) routeRequest(
@@ -459,7 +464,7 @@ unsafe fn ioctlNet(req: u32, arg: u64) -> i64 {
     if (!set && !get) {
         return -ENOTTY as i64;
     }
-    if (set && !cred_has(cred_current(), PRIV_NET)) {
+    if (set && !cred_use(PRIV_NET, "configure an interface\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM as i64;
     }
     var r = Ifreq { bytes: [0; 40] };

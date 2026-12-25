@@ -321,12 +321,13 @@ A successful debug boot looks like this (abridged):
 cosmoboot-uefi v1
 kernel: 114632 bytes read
 archive: 240128 bytes read
-kernel: virt 0xffffffff80000000-0xffffffff8001e000 -> phys 0xdd0f000, entry 0xffffffff80000000, 3 segments
+kernel: virt 0xffffffff9b3d0000-0xffffffff9b3ee000 -> phys 0xdd0f000, entry 0xffffffff9b3d0000, 3 segments
+kernel: slid by 0x1b3d0000 (the firmware's generator)
 paging: pml4 at 0xdd01000, 13/24 pool pages used, NX on
 exiting boot services
 memory map: 32 entries
   ...
-jumping to kernel entry 0xffffffff80000000, info at 0xffff80000dcfc000
+jumping to kernel entry 0xffffffff9b3d0000, info at 0xffff80000dcfc000
 [DEBUG] x86: console up
 ...
 CosmoOS kernel 0.0.1 (build 47a16b5)

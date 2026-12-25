@@ -87,6 +87,11 @@ extern "C" {
 }
 
 extern "C" {
+    /// addr6.cee's pass over its addresses, routes and questions.
+    fn addr6_age(now: u64);
+}
+
+extern "C" {
     /// netparse.cee's decoder of an ARP packet's 28 bytes (netparse_types.h): Ethernet and IPv4 addresses of their
     /// sizes; the op in network order, then sha, spa and tpa, into 16 bytes (netparse_arp's fields, for a caller
     /// that holds no `struct netparse_arp`).
@@ -760,6 +765,7 @@ unsafe fn ageWork(arg: *mut void) {
     let now = clock_now_ns();
     age(now);
     nd_age(now);
+    addr6_age(now);
     nat_age(now);
     fw_age(now);
     ipv4_frag_age(now);

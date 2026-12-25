@@ -6,6 +6,16 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: two tests that began to measure too late (2026-12-25):** PR #664's
+run at `823facaf` failed two jobs that its change does not touch.
+`lxtimer: FAIL i.value == 1 && now(PROCESS_CPU) - began >= 25 * MS` (x86-64):
+the test set a timer for 30 ms of the process's CPU time and read that clock
+after a sleep; a host that held the CPU in between gave the process more than
+5 ms there. It reads the clock before it sets the timer now, so the whole 30
+ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
+`ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
+waits for that now, 10 s at the most.
+
 **Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
 an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
 every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three
@@ -5633,6 +5643,10 @@ boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
 the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
 a CI job's limit and this file only. The same job passed on main's next
 commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
+**Since 2026-12-23** (`kernel-slide`) the loader makes this call earlier,
+before it unpacks the kernel, so a boot stopped in it ends after the loader's
+`boot volume:` line and has no `kernel: virt` line. One that still ends at
+`paging: root at` is stopped somewhere else.
 **Thirteenth sighting, 2026-12-24, and the cause:** CI, PR #631 at `41979770`
 (run 51510851083, job 159193095867, `encrypted root test (x86_64, snapshot
 pkgtx fsck)`), `test-fsck`'s `readonly-ro` boot, after 25 boots of that test
@@ -6495,3 +6509,54 @@ answer. The next boot of the same build, on a quieter host, passed all 531
 tests. Probably the host, which can keep a virtual CPU off its own for
 longer than that; the log says nothing of it, so this is not proven. Not
 widened: the limit is the kernel's own, for a machine that hangs.
+
+## Jobs over their limits once OpenSSL and Python are packages, 2026-12-25
+
+CI, PR #662 at `be0a6a29` (run 51684365727): `upgrade test (aarch64)` was
+cancelled by its 45-minute `timeout-minutes` in `test-be`, and `release set,
+reproducible (aarch64)` by its 60-minute one in `make release`, both with
+nothing failed; the x86-64 release set took 56.9 of its 60 minutes.
+Attributed: the ports. Each of these jobs builds the packages before it tests
+anything, and OpenSSL and Python took 7 minutes of the upgrade job's 17.4 of
+building (9.5 on PR #659, without the two). The release-set job builds them
+three times: 39.2 and 42.6 minutes for its two reproducible trees and 16.9
+for the set, against 27.7, 25.1 and 13.6 on #659. The runner was slow too:
+the upgrade job's `make all` took 7.3 minutes against 4.2. **Widened, and one
+job split:** the upgrade test's limit is 60 and the release set's 90, hang
+guards; `build, boot, analyze`'s build part, 60 minutes on #659 with 28.7 of
+them the reproducible check, leaves that check to a part of its own, `repro`.
+The release workflow's acceptance jobs build the set first as well, and have
+60 for 45. Nothing is checked less.
+
+The next runs found one more: `pkg-net test (x86_64)`, cancelled by its
+30-minute limit in its last boot on PR #662 at `8162a2b4` (job 159793448973)
+and on PR #663 at `84e89ca9` (job 159793466456), after 23 minutes of building
+the packages in each, two of them spent on a download that timed out. The
+other pkg-net jobs of these runs took 23-29 minutes. Its limit is 60 since.
+The download was one that every run repeats: the job's cache was keyed on the
+base system's ports alone. The jobs that build the release set for a test of
+it (mirror, large-file, upgrade, pkg-net) use the server ports' cache now, as
+the ports test and the release-set job do.
+
+## `mirror test (x86_64)`: QEMU ends by itself, 2026-12-25
+
+CI, PR #664 at `d5f10f6b` (job 159793442456), stage `replace` of
+`test-mirror`: `QEMU exited (code -6) waiting for 'cosmo-install --list'`, 31 s
+after the stage before it began. Signal 6 is QEMU's own `abort`. What it said
+is in the job's `boot-replace-qemu.log` alone, which nobody read before the
+next push; the failure prints it since (`Boot.qemu_gone`,
+`tests/boot/install_test.py`). The same build, with the same QEMU 10.0.13,
+passed the stage 14 times on another host, and the next run of the job
+passed. Recorded, not attributed: read the `QEMU:` lines of the next one.
+
+## `dma` over its budget on a host that stood still, AArch64, 2026-12-25
+
+CI, PR #667 at `3f92c8a8` (job 159840454365, `entropy boots (aarch64)`):
+`[WATCHDOG] no progress for 8000 ms` in the self-test `dma`, which took 9983
+ms; it takes 6 to 14 ms in the other boots at hand. Every other self-test passed. The
+report shows all four CPUs idle and `kmain` waiting for the completion of a
+request: the test's end reads 128 KiB from `vda`, writes 8 KiB and flushes, and
+the flush is the host's `fsync`. In the same seconds three CPUs had no timer
+tick for 1.9 s, all at once, in `idle`, which a guest cannot do to itself.
+Attributed: the runner's disk and CPU, not the PR, which changes neither
+blocks nor DMA. Not widened: the budget is a thousand times the test's time.
