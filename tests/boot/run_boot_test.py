@@ -264,7 +264,7 @@ SEEDED = RNG or HWRNG or JITTER
 
 BOOT_MARKERS = [
     # The machine's own tables, whole (drivers/acpi/acpi_ns.cee): QEMU's have no term that is passed over.
-    r"^\[ INFO\] acpi: \d+ names from \d+ tables?, \d+ devices(, power button)?$",
+    r"^\[ INFO\] acpi: \d+ names from \d+ tables?, \d+ devices \(\d+ on the bus\), power button, \d+ events?$",
     r"^cosmoboot-uefi v\d+",
     r"^jumping to kernel entry",
     r"^CosmoOS kernel ",

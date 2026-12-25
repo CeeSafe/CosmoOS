@@ -3268,6 +3268,26 @@ unsafe fn evaluateC(n: u32, args: *u64, nargs: u32) -> u32 {
     return out;
 }
 
+/// A buffer of `length` bytes given to a method of one argument; what it gives, as aml_evaluate does.
+/// Safety: as fail; `b` has `length` bytes.
+@export("aml_give_bytes")
+unsafe fn giveBytes(n: u32, b: *u8, length: usize) -> u32 {
+    ERROR = if (n == 0) E_MISSING else 0;
+    if (n == 0) {
+        return 0;
+    }
+    let given = bytes(BUFFER, length);
+    if (given == 0) {
+        return 0;
+    }
+    memcpy(ob(given).data as *mut void, b as *void, length);
+    let v = evaluate(n, borrow given as *u32, 1);
+    drop_(given);
+    let out = follow(0 as *mut Run, v);
+    drop_(v);
+    return if (ERROR == 0) out else 0;
+}
+
 /// Safety: as fail; the caller holds `i`.
 @export("aml_drop")
 unsafe fn dropC(i: u32) => drop_(i);
