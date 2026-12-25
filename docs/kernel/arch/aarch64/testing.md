@@ -285,7 +285,7 @@ distributor in the MADT.
 address: a data abort from EL1 with a level-0 translation fault. The
 harness requires, besides the generic lines (`KERNEL PANIC: page fault:
 kernel write at 0xffff900000000000 (not present): no region`, `stack
-trace:`, a frame in `0xffffffff8xxxxxxx`, `halting.`), the
+trace:`, a frame in `0xffffffff80000000`-`0xffffffffbfffffff`, `halting.`), the
 AArch64-specific ones:
 
 ```text

@@ -12,6 +12,7 @@
  * tables are not reclaimed on unmap (documented gap).
  */
 
+#include <kernel/kernel.h>
 #include <kernel/errno.h>
 #include <kernel/ipi.h>
 #include <kernel/lockdep.h>
@@ -736,7 +737,7 @@ vaddr_t arch_mmu_kernel_base(void)
 
 void arch_mmu_near_arena(vaddr_t *lo, vaddr_t *hi)
 {
-    *lo = (vaddr_t)0xFFFFFFFF88000000ULL;   /* -mcmodel=kernel: anywhere in the top 2 GiB */
+    *lo = (vaddr_t)__kernel_start + (128u << 20);   /* -mcmodel=kernel: anywhere in the top 2 GiB */
     *hi = (vaddr_t)0xFFFFFFFFFF000000ULL;
 }
 

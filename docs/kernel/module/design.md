@@ -189,7 +189,7 @@ fails without side effects on the module list:
 5. **Allocate**: one `vm_kernel_alloc(size, VM_KALLOC_POPULATE |
    VM_KALLOC_GUARD | VM_KALLOC_NEAR_KERNEL, VM_PROT_RW)` per non-empty
    group. `VM_KALLOC_NEAR_KERNEL` selects the arena
-   `[0xFFFFFFFF88000000, 0xFFFFFFFFFF000000)`: inside the top 2 GiB so
+   `[__kernel_start + 128 MiB, 0xFFFFFFFFFF000000)`: inside the top 2 GiB so
    `-mcmodel=kernel` code and `R_X86_64_32S` addresses work, above the
    image so the image can grow to 128 MiB. `PROGBITS` bytes are copied
    through the fresh RW mapping; NOBITS is already zero.

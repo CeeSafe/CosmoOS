@@ -51,7 +51,7 @@ Linux table, an EL2 backend) are later phases.
         backtrace.c   arch/backtrace.h: the x29 frame chain
         shutdown.c    arch/shutdown.h: semihosting exit with the harness's status encoding (QEMU firmware only)
         hv.c          arch/hv.h: no backend (present = false)
-        linker.ld     the same image layout as x86-64 at 0xFFFFFFFF80000000
+        linker.ld     the same image layout as x86-64, linked at 0xFFFFFFFF80000000
         include/aarch64/ private headers: system registers, GIC, PL011, PSCI, descriptors
         │
         ▼  kernel/include/arch/*.h — unchanged
@@ -146,7 +146,7 @@ contract is generalized, not special-cased.
   ordering point before a doorbell: `sfence` on x86-64, `dsb sy` here).
   `arch/mmu.h` gains `arch_mmu_near_arena()`: the module arena's bounds
   are the architecture's business because they follow its branch reach
-  (x86-64 keeps `0xFFFFFFFF88000000`–`0xFFFFFFFFFF000000`; AArch64 uses
+  (x86-64 uses image base + 128 MiB to `0xFFFFFFFFFF000000`; AArch64 uses
   the 2 MiB-aligned end of the image up to image base + 120 MiB so
   `CALL26` reaches every export). `arch_mmu_kernel_base()` returns the
   first higher-half address (`0xFFFF800000000000`) on both.

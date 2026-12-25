@@ -396,9 +396,11 @@ $(KERNEL_ARCH_OBJS) $(patsubst %.o,%.analyzed,$(KERNEL_ARCH_C_OBJS)): \
 
 KERNEL_ANALYZE := $(patsubst %.o,%.analyzed,$(call objs_of,$(KERNEL_GENERIC_SRCS)) $(KERNEL_ARCH_C_OBJS))
 
-$(KERNEL_ELF): $(KERNEL_OBJS) $(KERNEL_LINKER_SCRIPT)
+$(KERNEL_ELF): $(KERNEL_OBJS) $(KERNEL_LINKER_SCRIPT) $(ROOT)/scripts/kernel-slide.py
 	$(call log,LD,$@)
 	$(Q)$(LD) $(KERNEL_LDFLAGS) -T $(KERNEL_LINKER_SCRIPT) -Map=$(KERNEL_MAP) -o $@ $(KERNEL_OBJS)
+	$(Q)$(PYTHON) $(ROOT)/scripts/kernel-slide.py --ld $(LD) --objcopy $(OBJCOPY) --script $(KERNEL_LINKER_SCRIPT) \
+		--flags "$(KERNEL_LDFLAGS)" --work $(OUT)/kernel/slide $@ $(KERNEL_OBJS)
 	$(Q)$(ROOT)/scripts/check-kernel-elf.sh $(OBJDUMP) $@
 	$(Q)$(PYTHON) $(ROOT)/scripts/check-frame-baseline.py $(ROOT)
 

@@ -4761,6 +4761,16 @@ See the [history index](README.md).
     `tools/ipv6-addresses-probe.py`.
   - Backlog NET-10 closed; NET-32 opened.
   - Report: `docs/audit/2026-12-23-ipv6-addresses-report.md`.
+- **A random address for the kernel** (2026-12-23, `kernel-slide`):
+  - `boot/uefi/elf.cee`, the loader's reader of the kernel's file, in CeeSafe:
+    it runs the kernel at one of about 16,300 addresses, picked at each boot
+    with `random.cee`. `kaslr=off` turns it off.
+  - `scripts/kernel-slide.py` lists the addresses in the image and proves the
+    list at every link.
+  - `test_kernel_elf` (host), `fuzz_kernel_elf`, `make test-security`'s
+    `kaslr` stage.
+  - Backlog BOOT-1 closed; BOOT-14 opened.
+  - Report: `docs/audit/2026-12-23-kernel-slide-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

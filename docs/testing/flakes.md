@@ -5633,6 +5633,10 @@ boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
 the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
 a CI job's limit and this file only. The same job passed on main's next
 commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
+**Since 2026-12-23** (`kernel-slide`) the loader makes this call earlier,
+before it unpacks the kernel, so a boot stopped in it ends after the loader's
+`boot volume:` line and has no `kernel: virt` line. One that still ends at
+`paging: root at` is stopped somewhere else.
 **Thirteenth sighting, 2026-12-24, and the cause:** CI, PR #631 at `41979770`
 (run 51510851083, job 159193095867, `encrypted root test (x86_64, snapshot
 pkgtx fsck)`), `test-fsck`'s `readonly-ro` boot, after 25 boots of that test

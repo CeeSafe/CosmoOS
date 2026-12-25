@@ -67,6 +67,28 @@ bool cpu_el2_type_fallback(void)
     return false;
 }
 
+bool cpu_random(uint64_t *out)
+{
+    uint32_t a, b, c, d;
+    cpuid(1, &a, &b, &c, &d);
+    if ((c & (1u << 30)) == 0)
+        return false;
+    for (int i = 0; i < 10; i++) {   /* it may have none ready: Intel's advice is ten tries */
+        uint8_t ok;
+        __asm__ volatile("rdrand %0; setc %1" : "=r"(*out), "=qm"(ok) : : "cc");
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+uint64_t cpu_counter(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 bool cpu_prepare(void)
 {
     if (cpu_has_nx())

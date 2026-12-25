@@ -33,7 +33,7 @@ confirming it lies in kernel text.
 
 Three `PT_LOAD` segments with flags `R X`, `R`, `RW`, each starting on a
 4 KiB boundary. **Checked by** `scripts/check-kernel-elf.sh` after every
-link, and independently by the loader (`boot/uefi/elf.c` refuses `W+X`
+link, and independently by the loader (`boot/uefi/elf.cee` refuses `W+X`
 segments and page-level overlaps).
 
 ## I-ARCH-6: All 256 IDT vectors are populated before interrupts are enabled

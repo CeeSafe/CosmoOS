@@ -40,7 +40,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   not signed for UEFI **Secure Boot**; there is **no TPM measurement**
   and **no rollback protection** for manifests or modules (inventory
   2.9).
-- **No KASLR**: the kernel is at a fixed address. User-space ASLR covers
+- **The direct map is at a fixed address.** The kernel itself starts at a
+  random one at each boot (KASLR), but its view of all of memory does not
+  move. User-space ASLR covers
   the stack, heap, `mmap` and position-independent programs, which all of
   the system's own are; one that isn't (`ET_EXEC`, which `cc -static`
   makes) loads at its fixed address.

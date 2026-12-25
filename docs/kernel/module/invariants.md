@@ -53,7 +53,7 @@ Check: host `modelf-sections`, test `module-load`,
 
 **M7. Module memory lies in the near arena inside the top 2 GiB above
 the image.** `VM_KALLOC_NEAR_KERNEL` selects
-`[0xFFFFFFFF88000000, 0xFFFFFFFFFF000000)`; `vmm_init` panics if the
+`[__kernel_start + 128 MiB, 0xFFFFFFFFFF000000)`; `vmm_init` panics if the
 image reaches it. This is what makes `-mcmodel=kernel` relocations
 (`32S`, `PC32`) valid for module code. Check: assert (`vmm_init`), test
 `module-load` (a `PC32`-relocated call into the module returns 42),

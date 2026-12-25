@@ -73,7 +73,7 @@ Open lines (struck lines are not counted):
 
 ## Boot chain and verified boot
 
-- **BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.
+- ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
 - **BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.
 - **BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
@@ -88,6 +88,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-16** correctness, S. About one x86-64 boot in thousands stops in the firmware's random number call, `paging: root at` its last line (thirteen since 2026-10-20).~~ Found and fixed 2026-12-24 by the `firmware-rng` unit: edk2's virtio-rng driver waits for ever when a timer of its network code asks it too; `tools/firmware-rng-probe.py` ([report](audit/2026-12-24-firmware-rng-report.md)). The firmware could do the same to itself before the loader; its network is off in the x86-64 boots of the tests ([report](audit/2026-12-24-firmware-net-report.md)).
 - ~~**BOOT-17** correctness, S. In rare x86-64 boots nothing the loader says reaches the serial console (two since 2026-11-19).~~ Found and fixed 2026-12-24: a timer of the firmware's took the byte the loader tests the port with ([report](audit/2026-12-24-loader-serial-report.md)).
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
+- **BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.
 
 ## Build and tooling
 

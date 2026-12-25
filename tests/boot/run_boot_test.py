@@ -717,7 +717,7 @@ PANIC_REQUIRED_MARKERS = BOOT_MARKERS + [
     r"^KERNEL PANIC: page fault: kernel write at 0xffff900000000000 \(not present\): no region",
 ] + PANIC_ARCH_MARKERS + [
     r"^stack trace:",
-    r"^  #0 +0xffffffff8[0-9a-f]{7}",
+    r"^  #0 +0xffffffff[89ab][0-9a-f]{7}",
     r"^halting\.",
 ]
 PANIC_FORBIDDEN_MARKERS = [
@@ -801,6 +801,13 @@ def qemu_exit_value(returncode):
     if returncode <= 0 or (returncode & 1) == 0:
         return None
     return returncode >> 1
+
+
+# Where the kernel runs: it is linked at KERNEL_LINKED and slid from there at
+# each boot (docs/boot/design.md, "The kernel's address"). The loader says so,
+# the kernel's log does, and so does a panic.
+KERNEL_LINKED = 0xffffffff80000000
+KERNEL_BASE = re.compile(r"(?:^kernel: virt|kernel image: virt|the kernel is at) (0x[0-9a-fA-F]{16})")
 
 
 # Kernel addresses in a report: `  #3  0xffffffff80112a60` (a stack trace,
@@ -973,8 +980,11 @@ def symbolize(lines, kernel, tool, modules=None):
     the module's own object in `modules`."""
     if not kernel or not os.path.exists(kernel):
         return []
-    addrs, bases = [], []
+    addrs, bases, slide = [], [], 0
     for ln in lines:
+        at = KERNEL_BASE.search(ln)
+        if at:
+            slide = int(at.group(1), 16) - KERNEL_LINKED
         mb = MODULE_BASE.search(ln)
         if mb:
             bases.append((mb.group(1), int(mb.group(2), 16), int(mb.group(3), 16)))
@@ -1003,7 +1013,7 @@ def symbolize(lines, kernel, tool, modules=None):
             resolved[addr] = (resolved[addr][0], loc)
     rest = [a for a in addrs if a not in resolved]
     if rest:
-        r = run_symbolizer(tool, kernel, rest)
+        r = run_symbolizer(tool, kernel, ["0x%x" % max(int(a, 16) - slide, 0) for a in rest])
         if r is None:
             if not resolved:
                 return []

@@ -44,7 +44,7 @@ void backtrace_print(const struct arch_trap_frame *from)
     uintptr_t pcs[BACKTRACE_MAX];
     size_t n = arch_backtrace(pcs, BACKTRACE_MAX, from);
 
-    kprintf("stack trace:\n");
+    kprintf("stack trace: (the kernel is at %p)\n", (void *)__kernel_start);
     for (size_t i = 0; i < n; i++) {
         const char *where = kernel_text_contains(pcs[i]) ? "" : " (outside kernel text)";
         kprintf("  #%-2zu %p%s\n", i, (void *)pcs[i], where);

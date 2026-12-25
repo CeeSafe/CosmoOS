@@ -88,6 +88,7 @@ void die(const char *what, EFI_STATUS status) __attribute__((noreturn));
 
 /* string.c - freestanding replacements, may be emitted by the compiler. */
 void  *memcpy(void *dst, const void *src, size_t n);
+void  *memmove(void *dst, const void *src, size_t n);
 void  *memset(void *dst, int c, size_t n);
 int    memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
@@ -105,7 +106,7 @@ bool firmware_breaks_on_os_types(const CHAR16 *vendor);
 bool boot_partition_guid(EFI_SYSTEM_TABLE *st, EFI_HANDLE device, uint8_t *out);
 void boot_entry_register(EFI_SYSTEM_TABLE *st, EFI_HANDLE image);
 
-/* elf.c */
+/* elf.cee */
 #define ELF_MAX_SEGMENTS 8
 
 struct elf_segment {
@@ -120,6 +121,7 @@ struct elf_image {
     uint64_t virt_base;      /* lowest PT_LOAD vaddr, page aligned */
     uint64_t virt_end;       /* highest PT_LOAD end, page aligned */
     uint64_t phys_base;      /* where virt_base landed in RAM */
+    uint64_t slide;          /* how far above its linked address it runs; in the addresses above already */
     uint32_t note_version;   /* from .note.cosmoboot, 0 if absent */
     uint32_t segment_count;
     struct elf_segment segments[ELF_MAX_SEGMENTS];
@@ -129,9 +131,16 @@ struct elf_image {
 #define PF_W 2u
 #define PF_R 4u
 
-/* Validate an x86-64 ELF64 executable and copy its PT_LOAD segments into
- * freshly allocated physical memory. `img` describes the result. */
-EFI_STATUS elf_load(const uint8_t *file, size_t size, struct elf_image *img, bool *fallback_used);
+/* Validate an ELF64 executable for `machine` (called `machine_name` when it is not) and copy its PT_LOAD segments
+ * into freshly allocated physical memory. With `random` not 0 the kernel goes to a random address (loader_random).
+ * `img` describes the result. */
+EFI_STATUS elf_load(const uint8_t *file, size_t size, uint16_t machine, const char *machine_name, uint64_t random,
+                    struct elf_image *img, bool *fallback_used);
+/* random.cee: the number to pick the address with, 0 when the command line says kaslr=off; `from` says its source. */
+uint64_t loader_random(const uint8_t *cmdline, size_t len, const char **from);
+/* The 64-byte seed the firmware's generator gave in the same call, once: EFI_NOT_FOUND without a generator, or its
+ * own failure. */
+EFI_STATUS loader_take_seed(uint8_t *out);
 
 /* verify.c - verified boot (docs/boot/design.md, "Verified boot").
  * verify_manifest() checks \cosmo\manifest (NULL when it could not be

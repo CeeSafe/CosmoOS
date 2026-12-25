@@ -338,7 +338,10 @@ made with interrupts off; inventory).
 
 ## linker.ld: image layout
 
-`KERNEL_VMA = 0xFFFFFFFF80000000` (top 2 GiB, matching `-mcmodel=kernel`).
+`KERNEL_VMA = 0xFFFFFFFF80000000` (top 2 GiB, matching `-mcmodel=kernel`)
+is the address the kernel is linked for; it runs a slide above it
+(`docs/boot/design.md`, "The kernel's address"), so code uses
+`__kernel_start` and never the number.
 Four program headers: `text PT_LOAD R X`, `rodata PT_LOAD R`,
 `data PT_LOAD RW`, `notes PT_NOTE`. Sections are placed in that order with
 `ALIGN(4096)` between segments; `.note.cosmoboot` and

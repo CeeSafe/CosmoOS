@@ -412,6 +412,8 @@ VIRT-3 (two guest vCPUs) and MEM-7 (PCID, testable under KVM).
 
 ### C2 KASLR
 
+Done 2026-12-23 for the kernel ([report](audit/2026-12-23-kernel-slide-report.md)).
+
 A relocatable kernel (PIE with its relocations kept), the loader
 choosing a slide from `EFI_RNG_PROTOCOL` or the CPU's instruction, the
 slide in the boot protocol, `ksymtab`, the panic symboliser and the

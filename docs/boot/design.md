@@ -372,10 +372,12 @@ every machine:
 
 - **A seed.** `LocateProtocol(EFI_RNG_PROTOCOL)` and 64 bytes from
   `GetRNG` with the default algorithm into `fw_seed`, `fw_seed_len` 64.
-  The call is made at `TPL_NOTIFY`, where no timer's function runs: edk2's
+  It is made at `TPL_NOTIFY`, where no timer's function runs: edk2's
   network timers ask the same device, and its driver does not survive two
   requests at once (docs/testing/flakes.md, "The kernel stopped in the
   firmware's RNG call").
+  (The call itself is `loader_random`'s, made once, early, for this and for
+  the kernel's address.)
   None (`firmware: no EFI_RNG_PROTOCOL: no seed`) or a failed call leaves
   the length 0. QEMU's OVMF and AAVMF offer the protocol over the
   virtio-rng (and on the CPU's random instructions); Parallels Desktop
@@ -477,20 +479,22 @@ address and no calling convention across the boundary.
     CPU raises a reserved-bit page fault.
 13. `cpu_jump_to_kernel()`.
 
-## ELF validation and loading (`boot/uefi/elf.c`)
+## Loading the kernel (`boot/uefi/elf.cee`)
 
-`elf_load(file, size, img, fallback_used)` treats the file as hostile.
+`elf_load(file, size, machine, machine_name, random, img, fallback_used)`
+treats the file as hostile, though the manifest has vouched for it.
 Checks, in order, each fatal with a one-line reason on the console:
 
 - `size >= sizeof(Elf64_Ehdr)`; magic `\177ELF`; class 64; little-endian;
-  version 1; `e_type == ET_EXEC`; `e_machine == EM_X86_64`.
+  version 1; `e_type == ET_EXEC`; `e_machine` the loader's own.
 - `e_phentsize == sizeof(Elf64_Phdr)`, `e_phnum > 0`, program-header
-  table inside the file (`range_in_file`, overflow-safe).
-- For each PT_NOTE inside the file: `parse_notes()` walks the note
+  table inside the file.
+- For each PT_NOTE inside the file: `noteVersion` walks the note
   records with 4-byte alignment and bounds checks, looking for the
   cosmoboot note.
 - For each PT_LOAD: `p_memsz >= p_filesz`; file range inside the buffer;
-  `p_vaddr + p_memsz` does not wrap; at most `ELF_MAX_SEGMENTS` (8);
+  `p_vaddr + p_memsz` does not wrap or reach the last page of the address
+  space; at most `ELF_MAX_SEGMENTS` (8);
   **not both PF_W and PF_X** (W^X refused at load, not merely at link);
   page-rounded range does not overlap any earlier segment's page-rounded
   range (two permissions cannot share a page).
@@ -499,7 +503,62 @@ Checks, in order, each fatal with a one-line reason on the console:
 
 Loading: one `alloc_pages_low()` of `hi - lo` bytes (type `COSMO_KERNEL`)
 gives `phys_base`; each PT_LOAD's `p_filesz` bytes are copied to
-`phys_base + (p_vaddr - lo)`. Gaps and `.bss` are already zero.
+`phys_base + (p_vaddr - lo)`. Gaps and `.bss` are already zero. Then the
+kernel is moved, below.
+
+## The kernel's address
+
+The kernel is linked at `0xFFFFFFFF80000000` and runs somewhere in the
+gigabyte above it, somewhere else at every boot (KASLR), so that a fault an
+attacker can steer has no known address to steer to. `elf_load` picks the
+distance, the slide:
+
+- **A multiple of 64 KiB**, more than any alignment inside the image, that
+  keeps the whole image under `0xFFFFFFFFC0000000`: about 16,300 places, 14
+  bits. Modules follow the image (`arch_mmu_near_arena`), so theirs move with
+  it.
+- **From `loader_random`** (`random.cee`): the firmware's generator
+  (`EFI_RNG_PROTOCOL`), the processor's (`RDRAND`, `RNDR`) and the cycle
+  counter, mixed, whichever there are. A machine with only the counter still
+  gets a different address each boot, but one that somebody who can time the
+  boot could narrow down; the loader's line says which it was.
+- **Off with `kaslr=off`** on the command line, for a debugger that wants
+  the linked addresses. The command line is signed with the kernel.
+
+What has to change in the image is every place that holds an address rather
+than a distance. The build finds them: `scripts/kernel-slide.py` links the
+same objects again with `--emit-relocs`, takes the absolute relocations
+(`R_X86_64_64`, `R_X86_64_32S`, `R_AARCH64_ABS64`), and puts their offsets in
+the file as the section `.cosmo.slide`:
+
+| Bytes | |
+|---|---|
+| 8 | `COSMOSLD` |
+| 4 | how many 8-byte addresses there are |
+| 4 | how many 4-byte ones, sign-extended (x86-64's `-mcmodel=kernel`) |
+| 4 each | their offsets from the image's start, the 8-byte ones first |
+
+A relocation kind the script does not know fails the build. So does a list
+that is wrong: the script links the kernel once more at another address and
+requires `kernel.elf`'s image, moved by the list, to be that image byte for
+byte. Code reaches everything else by distance (x86-64's `PC32`; AArch64's
+page-relative pairs, whose page offsets a 64 KiB step leaves alone).
+
+In the loader each listed place must lie in the image and hold an address of
+the top 2 GiB, before and after; a list that does not fit is fatal. A kernel
+file without the section runs where it was linked.
+
+`kernel_virt_base` carries the result, and needed no change of protocol: the
+kernel never assumed the value. The loader's line, the kernel's log (`kernel
+image: virt ...`, which takes `PRIV_SYS_ADMIN` to read) and a panic (`stack
+trace: (the kernel is at ...)`) say it, and the boot harness takes it off
+before it looks a function up. Nothing an unprivileged process can read holds
+a kernel address (`docs/kernel/security/design.md`; `make test-security`'s
+`priv` stage).
+
+What this does not hide: the direct map is at a fixed address, so a kernel
+bug that reads or writes at an address of the attacker's choosing still finds
+all of memory there.
 
 ## The direct map
 
@@ -679,7 +738,7 @@ under TCG; byte-wise `memcpy` of a 115 KiB kernel is not measurable.
 
 ## Security considerations
 
-- Everything read from the file is bounds-checked before use (`elf.c`).
+- Everything read from the file is bounds-checked before use (`elf.cee`).
 - W^X is enforced at three points: the ELF loader refuses W+X segments,
   the page-table builder derives permissions from the same flags, and the
   build's `check-kernel-elf.sh` catches it earlier still.

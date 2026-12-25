@@ -21,7 +21,8 @@ UEFI firmware (OVMF / EDK2 aarch64 under QEMU; vendor firmware on hardware)
         ▼
 boot/uefi (BOOTX64.EFI / BOOTAA64.EFI)         boot services available
    main.c      sequence, memory-map snapshot, ExitBootServices, handoff
-   elf.c       validate + copy PT_LOAD segments of \cosmo\kernel.elf (LOADER_ELF_MACHINE)
+   elf.cee     validate + copy PT_LOAD segments of \cosmo\kernel.elf, and move it to a random address
+   random.cee  the number that address is picked with
    memory.c    page allocation below 4 GiB with loader-typed memory
    console.c   firmware console, then the arch serial port after ExitBootServices
    efi.h       minimal UEFI definitions (no external EFI headers; EFIAPI is ms_abi on x86 only)
@@ -85,7 +86,8 @@ Kernel side:
 | `struct cosmoboot_info`, memory types, magic/version, ELF note | loader to kernel | `boot/protocol/cosmoboot.h` |
 | Entry state per architecture (x86-64: registers, CR3, RFLAGS.IF, segment state; AArch64: EL1, MMU on with TTBR0/TTBR1, DAIF masked, `x0` = info) | loader to kernel | header comment in `cosmoboot.h`, `boot/uefi/arch/<arch>/cpu.c` `cpu_jump_to_kernel()` |
 | `boot/uefi/arch/arch.h` (`paging_*`, `cpu_*`, `arch_serial_*`, `LOADER_ELF_MACHINE`) | generic loader code to its architecture part | `boot/uefi/arch/<arch>/` |
-| `.note.cosmoboot` ELF note (name `COSMO`, type 1, desc = version) | kernel to loader | emitted by `entry.S`, parsed by `elf.c` `parse_notes()` |
+| `.note.cosmoboot` ELF note (name `COSMO`, type 1, desc = version) | kernel to loader | emitted by `entry.S`, parsed by `elf.cee` |
+| `.cosmo.slide` section (the places in the image that hold an address) | build to loader | written by `scripts/kernel-slide.py`, read by `elf.cee` |
 | `bootinfo_*()` accessors | kernel internal | `kernel/include/kernel/bootinfo.h` |
 | UEFI Boot Services subset: `AllocatePages`, `GetMemoryMap`, `HandleProtocol`, `ExitBootServices`, `SetWatchdogTimer`, `Stall`, `Exit`; protocols: LoadedImage, SimpleFileSystem, File, SimpleTextOutput | loader to firmware | `boot/uefi/efi.h` |
 
@@ -101,7 +103,7 @@ The protocol header is the only file shared between `boot/` and
   loader design: Phase 13 added one field (`boot_pagetable_root_user`)
   and a per-architecture directory, nothing else. The cost is about 900
   lines of generic loader code plus a few hundred per architecture.
-- **Higher-half kernel from day one** at `0xFFFFFFFF80000000`, which
+- **Higher-half kernel from day one** (linked at `0xFFFFFFFF80000000`), which
   requires the loader to build page tables. Retrofitting higher-half later
   would touch every address assumption in the kernel.
 - **Loader-built identity map plus HHDM** rather than the kernel building

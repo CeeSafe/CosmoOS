@@ -117,7 +117,8 @@ from the UART.
 - Diagnostic output currently reveals kernel addresses; that is intended
   during bring-up. When user mode exists, address disclosure to
   unprivileged readers of a future log buffer must be policy-controlled
-  (KASLR and `%pK`-style masking are future work).
+  (the log takes a privilege to read since roadmap M5, which keeps the
+  kernel's random address from other processes).
 - The crash-test hook is compiled out unless `CRASH_TEST=1`; it cannot be
   triggered at runtime.
 
