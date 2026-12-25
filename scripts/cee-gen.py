@@ -766,6 +766,8 @@ MODULES = [
      "Qualcomm Atheros AR816x and Killer E2200/E2400/E2500 Ethernet (module alx)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("rtl8168", "drivers/network/rtl8168.cee", "drivers/network/rtl8168.c",
      "Realtek RTL8168/RTL8111 gigabit Ethernet (module rtl8168)", "1.0", "", "MODULE_CAP_DRIVER"),
+    ("vmxnet3", "drivers/network/vmxnet3.cee", "drivers/network/vmxnet3.c",
+     "VMware's paravirtual Ethernet (module vmxnet3)", "1.0", "", "MODULE_CAP_DRIVER"),
 ]
 MODULE_RUNTIME = ("ceesafe_rt_core.c", "drivers/ceesafe/ceesafe_rt_core.c")
 # The driver template (drivers/ceesafe/README.md): never built, but checked with the device API on every run but the
