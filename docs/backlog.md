@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 11 | 0 | 1 | 14 | 26 |
+| Drivers and platforms | 11 | 0 | 1 | 15 | 27 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -51,9 +51,9 @@ Open lines (struck lines are not counted):
 | Security and isolation | 0 | 9 | 1 | 3 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
-| VFS | 3 | 0 | 4 | 4 | 11 |
+| VFS | 3 | 0 | 5 | 4 | 12 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **20** | **39** | **117** | **225** |
+| **all** | **49** | **20** | **40** | **118** | **227** |
 
 ## Block devices
 
@@ -198,6 +198,7 @@ Open lines (struck lines are not counted):
 - **DRV-32** correctness, M. `ena` has run only against a simulated device (`tests/host/test_ena.c`): QEMU has no model of the adapter, and no EC2 machine has been tried. Not in it: transmit queues in the device's memory (LLQ), which the newest machines are faster with, several queues with receive-side scaling, checksum and segmentation offload, jumbo frames and interrupt moderation (`drivers/network/README.md`).
 - **DRV-33** correctness, M. `gve` has run only against a simulated device (`tests/host/test_gve.c`): QEMU has no model of the adapter, and no machine at Google has been tried. Not in it: several queues with receive-side scaling, checksum and segmentation offload, and jumbo frames (`drivers/network/README.md`).
 - **DRV-34** nice-to-have, M. `virtio_scsi`: a disk that grows while it is attached keeps its old size until it is attached again or the machine restarts (the block layer has no way to change it); one request queue where the host may offer one for each processor; disks with 520-byte or T10-protected blocks; tapes and changers.
+- **DRV-35** nice-to-have, M. Disc drives: one on SATA (ATAPI) is refused with a line by `ahci`; a drive on USB is a disk only if a disc is in it when it is plugged in, and a disc that is changed is not noticed; nothing burns one. No real drive has been tried.
 
 ## Kernel modules
 
@@ -468,7 +469,8 @@ Open lines (struck lines are not counted):
 - **VFS-11** nice-to-have, M. A native `/sys` (deferred: sysctl holds it).
 - ~~**VFS-12** usability, S. The native ABI cannot set a file's length: a program makes a large file only by writing all of it (CeeVM's disk images; CeeSafe's `File.setLength` is `Unsupported`).~~ Done by the `native-ftruncate` unit: `SYS_ftruncate` (122) over `vfs_ftruncate`, which the Linux personality already called, and libc's `ftruncate` (`docs/kernel/syscall/api.md`).
 - ~~**VFS-13** usability, M. No file locks at all: two programs cannot agree on who has a file (CeeVM's host agent, its catalogue and its running VMs each hold a lock file; CeeSafe's `File.lock` is `Unsupported`).~~ Done by the `file-locks` unit: `SYS_file_lock` (123) over `vfs_file_lock`, advisory byte-range locks owned by the open file, shared or exclusive, waited for or not (`docs/kernel-services/vfs/design.md`, "File locks"). Left: the Linux personality's `flock` and `fcntl` locks (USR-10), deadlock detection, waiters in order.
-- **VFS-14** usability, L. Other systems' file systems: FAT, exFAT, ext2, ext3 and ext4 are read and never written (`docs/kernel-services/filesystem/`), and a large ext4 directory is searched from its beginning; NTFS, XFS, btrfs and ISO 9660 are not read, nor a Linux disk under LVM or LUKS.
+- **VFS-14** usability, L. Other systems' file systems: FAT, exFAT, ext2, ext3, ext4 and ISO 9660 are read and never written (`docs/kernel-services/filesystem/`), and a large ext4 directory is searched from its beginning; NTFS, XFS, btrfs and UDF (films on DVD and Blu-ray) are not read, nor a Linux disk under LVM or LUKS.
+- **VFS-15** usability, M. No loop devices: a file that holds a volume (an ISO image, a disk image) cannot be mounted until it is written to a disk or a stick.
 - ~~**VFS-16** correctness, S. Making a name that is there, in a directory that the caller may not write, was `EACCES`, where Linux says `EEXIST` first: `mkdir -p` failed for every user but root below any directory of root's, `/home` and `/var` included.~~ Done by the `exists-first` unit; `tools/exists-first-probe.py`.
 - ~~**VFS-17** correctness, S. A named pipe's reader that opened with `O_NONBLOCK` before any writer polled as at the end of the file, so a program that waits for its first message took the end for it.~~ Found and fixed 2026-12-24: such a reader is ready once a writer has come ([report](audit/2026-12-24-fifo-poll-report.md)).
 - ~~**VFS-18** correctness, S. A path of more than 40 names was refused as a loop of links, and a directory could be moved into itself where that was more than 40 levels below: the tree then hung on nothing. Links were followed 8 deep, 40 on Linux. An unmount of a `ramfs` some hundred levels deep overflowed the kernel's stack.~~ Done 2026-12-25 ([report](audit/2026-12-25-deep-dirs-report.md)).

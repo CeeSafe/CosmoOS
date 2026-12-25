@@ -122,8 +122,11 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   mirror holds at most four copies (backlog CFS-27), and a copy missing when the pool is
   mounted is rebuilt whole when it returns, not caught up (backlog
   CFS-29; [Mirrors](mirrors.md)).
-- FAT and exFAT file systems, and Linux's ext2, ext3 and ext4, are read, not
-  written. NTFS, XFS, btrfs and a Linux disk under LVM or LUKS are not read.
+- FAT and exFAT file systems, Linux's ext2, ext3 and ext4, and the ISO 9660 of
+  CDs and DVDs are read, not written. NTFS, XFS, btrfs, UDF and a Linux disk
+  under LVM or LUKS are not read. An image in a file cannot be mounted, only one
+  on a disk, a stick or a disc (backlog VFS-15), and a disc drive on SATA is not
+  driven (backlog DRV-35).
 - A root disk that appears late (USB storage) is not waited for: init
   stays on the live root and says so.
 

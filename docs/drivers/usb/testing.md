@@ -209,6 +209,8 @@ works.
 - `QEMU_USB=nec gmake test`: the `nec-usb-xhci` model (NEC uPD720200)
   instead of `qemu-xhci`; two device models catch what one does not.
 - `QEMU_NIC=usb gmake test`: the network over a USB adapter (below).
+- `QEMU_USBCD=on gmake test`: a disc drive on USB, whose disc `lxext` mounts
+  (`docs/kernel-services/filesystem/iso/testing.md`).
 - `ARCH=aarch64`: xHCI on `virt`'s PCI behind the SMMU; the same device
   enumerates the same way; `usb-enum`, `usb-storage`, `usb-unplug` and
   the fault attribution pass with the same figures.

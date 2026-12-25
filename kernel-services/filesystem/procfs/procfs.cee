@@ -1243,7 +1243,7 @@ unsafe fn renderVersion(out: SliceMut<u8>) -> i32 {
 
 /// What mount(2) takes, as Linux lists it: what `mount` tries in turn on a device whose type it was not told, after
 /// those that take none. bootfs.cee registers them.
-const FILESYSTEMS: StringView = "nodev\tproc\nnodev\tramfs\n\tcosmofs\n\tvfat\n\texfat\n\text4\n\text3\n\text2\n";
+const FILESYSTEMS: StringView = "nodev\tproc\nnodev\tramfs\n\tcosmofs\n\tvfat\n\texfat\n\text4\n\text3\n\text2\n\tiso9660\n";
 
 /// A block per online CPU: its index, then the architecture's lines (arch_cpu_info, the boot CPU's identification),
 /// then a blank line.

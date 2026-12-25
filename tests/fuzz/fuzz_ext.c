@@ -1,10 +1,10 @@
 /*
- * fuzz_ext.c - ext2, ext3 and ext4 volumes under fuzzing (kernel-services/filesystem/ext/ext.cee;
- * docs/verification/design.md).
+ * fuzz_ext.c - ext2, ext3, ext4 and ISO 9660 volumes under fuzzing (kernel-services/filesystem/ext/ext.cee,
+ * .../iso/iso.cee; docs/verification/design.md).
  *
  * The input is a list of sectors, each after its number, of a 4 MiB device whose every other sector is zeros. The seeds
- * are small volumes made by e2fsprogs (tests/host/ext_images.py --seeds), two of them with changes in their journals.
- * The volume is mounted, its journal read, its directories walked through the vnode operations, each entry looked up by
+ * are small volumes made by e2fsprogs (tests/host/ext_images.py --seeds), two of them with changes in their journals,
+ * and discs (iso_images.py --seeds). The volume, which is a disc if it has a disc's mark, is mounted, its journal read, its directories walked through the vnode operations, each entry looked up by
  * the name it was listed under, `..` climbed to the root, the first and last pages of every file and the text of every
  * link read, and it is unmounted. Whatever the bytes are: no read off the device, none outside the file system's own
  * memory, no lock left held, nothing left behind, and every climb ends.
@@ -16,6 +16,9 @@
 #include "../host/fs_host.h"
 
 #include "ext_seeds.h"
+#include "iso_seeds.h"
+
+extern struct fs_type iso_fs_type;
 
 #define SECTORS 8192u
 #define RECORD (4u + 512u)
@@ -108,10 +111,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             g_where[lba] = (uint8_t)(i + 1);
     }
     g_sector = input_sector;
+    const uint8_t *mark = input_sector(64);
+    g_fs = mark != NULL && memcmp(mark + 1, "CD001", 5) == 0 ? &iso_fs_type : &ext4_fs_type;
     if (fs_try(NULL, (uint64_t)SECTORS * 512, 512) != 0)
         return 0;
     struct vfs_statfs st;
-    FUZZ_ASSERT(HOST_FS.statfs(&g_mnt, &st) == 0);
+    FUZZ_ASSERT(g_fs->statfs(&g_mnt, &st) == 0);
     FUZZ_ASSERT(st.bavail <= st.bfree && st.bfree <= st.blocks && st.blocks * st.bsize <= (uint64_t)SECTORS * 512);
     unsigned budget = 40;
     walk(g_mnt.root, 0, &budget);
@@ -125,7 +130,9 @@ size_t fuzz_seed(unsigned i, uint8_t *buf, size_t cap)
 {
     static const struct { const uint8_t *at; size_t size; } seeds[] = {
         { seed_tiny2, sizeof(seed_tiny2) }, { seed_tiny3, sizeof(seed_tiny3) }, { seed_tiny4, sizeof(seed_tiny4) },
-        { seed_circle, sizeof(seed_circle) },
+        { seed_circle, sizeof(seed_circle) }, { seed_hand, sizeof(seed_hand) },
+        { seed_tiny_rock, sizeof(seed_tiny_rock) }, { seed_tiny_deep, sizeof(seed_tiny_deep) },
+        { seed_tiny_joliet, sizeof(seed_tiny_joliet) },
     };
     if (i >= sizeof(seeds) / sizeof(seeds[0]) || seeds[i].size > cap)
         return 0;

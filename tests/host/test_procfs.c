@@ -59,10 +59,10 @@ unsigned procfs_texts_live(void);
  * the table. Before it was 0x3992419da2895db7. And for swap (MEM-10):
  * /proc/swaps, the totals in meminfo, and VmSwap; it was
  * 0x4613f46d9fac5e38.
- * And for exfat and the three names of ext.cee in /proc/filesystems: without them it is
+ * And for exfat, iso9660 and the three names of ext.cee in /proc/filesystems: without them it is
  * 0xdad8dbd7c1a9eb00 still. And for
  * smaps in a process's list. */
-#define PROCFS_DIGEST 0x227c5cfeee670d7dull
+#define PROCFS_DIGEST 0xeeb25129f179b4f9ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

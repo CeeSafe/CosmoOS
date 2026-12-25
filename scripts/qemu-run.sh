@@ -234,6 +234,10 @@ if [ "$usb" != "0" ]; then
     if [ "$nic" = usb ]; then
         usb_devs="$usb_devs -device usb-net,bus=xhci0.0,port=4,netdev=n0,mac=52:54:00:c0:5f:09"
     fi
+    # QEMU_USBCD=FILE: a disc drive on USB, with that image in it.
+    if [ -n "${QEMU_USBCD:-}" ]; then
+        usb_devs="$usb_devs -drive if=none,id=usbcd,format=raw,readonly=on,file=$QEMU_USBCD -device usb-bot,id=usbbot,bus=xhci0.0 -device scsi-cd,bus=usbbot.0,drive=usbcd"
+    fi
 fi
 # QMP, so the boot test can inject key events (input-send-event). Nothing
 # else uses it, and without QEMU_QMP the socket is not created at all.

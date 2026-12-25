@@ -5011,6 +5011,14 @@ See the [history index](README.md).
   - `test_virtio_scsi`; `make test-cloud`'s stage `google` has its root on such a disk.
   - Backlog DRV-34 opened.
   - Report: `docs/audit/2026-12-24-virtio-scsi-report.md`.
+- **CDs, DVDs and images of them, read** (2026-12-24, `iso-files`):
+  - `iso9660` (`iso.cee`): read only, with Rock Ridge's names, Joliet's or the plain
+    ones (`docs/kernel-services/filesystem/iso/`); a disc drive on USB is a read-only
+    disk.
+  - `test_iso` over volumes that xorriso and genisoimage made, kept packed in the tree;
+    `fuzz_ext`; `lxext`, "disc" and "drive".
+  - Backlog VFS-15 and DRV-35 opened, VFS-14 narrowed.
+  - Report: `docs/audit/2026-12-24-iso-files-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

@@ -52,7 +52,7 @@ FUZZ_FBVALID_SRCS := tests/fuzz/fuzz_fbvalid.c kernel/core/fbvalid.c kernel/cees
 FUZZ_CPUTIME_SRCS := tests/fuzz/fuzz_cputime.c kernel/process/cputime.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
 FUZZ_GPT_SRCS := tests/fuzz/fuzz_gpt.c kernel/block/gpt.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
 FUZZ_FAT_SRCS := tests/fuzz/fuzz_fat.c kernel-services/filesystem/fat/fat.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
-FUZZ_EXT_SRCS := tests/fuzz/fuzz_ext.c kernel-services/filesystem/ext/ext.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
+FUZZ_EXT_SRCS := tests/fuzz/fuzz_ext.c kernel-services/filesystem/ext/ext.c kernel-services/filesystem/iso/iso.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_COSMOFS_SRCS := tests/fuzz/fuzz_cosmofs.c tests/fuzz/shim_fs.c \
 	kernel-services/filesystem/cosmofs/cosmofs_core.c \
 	kernel-services/filesystem/cosmofs/cosmofs.c \
@@ -189,7 +189,11 @@ $(FUZZ_OUT)/ext_seeds.h: $(ROOT)/tests/host/ext_images.py $(ROOT)/tests/host/fat
 	$(call log,SEEDS,$@)
 	$(Q)$(PYTHON) $< --seeds $@
 
-$(FUZZ_OUT)/fuzz_ext: $(call src_paths,$(FUZZ_EXT_SRCS)) $(ROOT)/tests/host/fs_host.h $(FUZZ_OUT)/ext_seeds.h | $(CEE_STAMP)
+$(FUZZ_OUT)/iso_seeds.h: $(ROOT)/tests/host/iso_images.py $(ROOT)/tests/host/ext_images.py $(ROOT)/tests/host/fat_images.py $(ROOT)/tests/host/iso_volumes.xz
+	$(call log,SEEDS,$@)
+	$(Q)$(PYTHON) $< --seeds $@
+
+$(FUZZ_OUT)/fuzz_ext: $(call src_paths,$(FUZZ_EXT_SRCS)) $(ROOT)/tests/host/fs_host.h $(FUZZ_OUT)/ext_seeds.h $(FUZZ_OUT)/iso_seeds.h | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(FUZZ_OUT) $(call src_paths,$(FUZZ_EXT_SRCS)) $(FUZZ_LDFLAGS) -o $@

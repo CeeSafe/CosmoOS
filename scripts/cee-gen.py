@@ -365,6 +365,8 @@ PORTS = [
      "FAT12, FAT16 and FAT32 volumes, read only (vfs.h)", "kernel/include/kernel/fat.h", True),
     ("kernel-services/filesystem/ext/ext.cee", "kernel-services/filesystem/ext/ext.c",
      "ext2, ext3 and ext4 volumes, read only (vfs.h)", "kernel/include/kernel/ext.h", True),
+    ("kernel-services/filesystem/iso/iso.cee", "kernel-services/filesystem/iso/iso.c",
+     "CDs, DVDs and images of them (ISO 9660), read only (vfs.h)", "kernel/include/kernel/iso.h", True),
     ("kernel-services/filesystem/cosmofs/cosmofs.cee", "kernel-services/filesystem/cosmofs/cosmofs.c",
      "cosmofs's directory blocks, the .snapshots directory and the tree locks (cosmofs_internal.h)", None, True),
     ("kernel-services/filesystem/cosmofs/cosmofs_vnode.cee", "kernel-services/filesystem/cosmofs/cosmofs_vnode.c",

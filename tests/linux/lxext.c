@@ -5,6 +5,8 @@
  *   old      an ext2 volume, whose type mount(8) finds out by itself
  *   circle   directories that contain themselves
  *   card     an exFAT volume, as large memory cards have
+ *   disc     ISO 9660 volumes, whose type mount(8) finds out too
+ *   drive    a disc in a drive on USB, where the machine has one
  *   refused  every way to write to one, and a damaged one
  */
 
@@ -12,6 +14,7 @@
 
 #include "exfat_seeds.h" /* tests/host/exfat_images.py --seeds */
 #include "ext_seeds.h"   /* tests/host/ext_images.py --seeds */
+#include "iso_seeds.h"   /* tests/host/iso_images.py --seeds */
 
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, CHLD = 17, SIZE = 4 << 20, RW = 3, PRIVATE_ANON = 0x22 };
 enum { E_NOENT = 2, E_BUSY = 16, E_NODEV = 19, E_INVAL = 22, E_ROFS = 30 };
@@ -45,9 +48,9 @@ static void part(const char *name, void (*fn)(void))
 
 struct command { uint16_t version, op; uint32_t count; uint64_t sector; char name[16], fstype[16]; };
 struct device { char name[16], disk[16]; uint64_t sectors; uint32_t sector_size, flags; uint8_t rest[48]; };
-enum { LIST = 1, MOUNTED = 8, TEST = 16 };
+enum { LIST = 1, READ_ONLY = 2, MOUNTED = 8, TEST = 16 };
 
-static char g_path[32] = "/dev/";
+static char g_path[32] = "/dev/", g_drive[32];
 static long g_disk;
 static uint8_t *g_was, *g_new;
 
@@ -55,19 +58,23 @@ static int find_disk(void)
 {
     static uint8_t list[8 + 40 * sizeof(struct device)];
     struct command c = { .version = 1, .op = LIST };
+    int found = 0;
     long fd = sc4(LX_openat, -100, "/dev/blkctl", RDWR, 0);
     long rc = sc3(LX_write, fd, &c, sizeof(c)), n = rc < 0 ? rc : sc3(LX_read, fd, list, sizeof(list));
     sc1(LX_close, fd);
     for (long at = 8; at + (long)sizeof(struct device) <= n; at += sizeof(struct device)) {
         const struct device *d = (const struct device *)(list + at);
-        if ((d->flags & (TEST | MOUNTED)) != TEST || d->disk[0] != 0 || d->name[0] != 'v' || d->sector_size != 512 ||
-            d->sectors < SIZE / 512)
+        if ((d->flags & READ_ONLY) != 0 && d->sector_size == 2048 && d->name[0] == 's')
+            for (int i = 0; i < 21; i++)
+                g_drive[i] = i < 5 ? g_path[i] : d->name[i - 5];
+        if (found || (d->flags & (TEST | MOUNTED)) != TEST || d->disk[0] != 0 || d->name[0] != 'v' ||
+            d->sector_size != 512 || d->sectors < SIZE / 512)
             continue;
         for (int i = 0; i < 16; i++)
             g_path[5 + i] = d->name[i];
-        return 1;
+        found = 1;
     }
-    return 0;
+    return found;
 }
 
 static int whole(long op, uint8_t *b)
@@ -138,17 +145,23 @@ static void journal(void)
     CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
 }
 
-static void old(void)
+/* BusyBox's mount, which is not told what is on the disk. */
+static int by_mount(const char *disk)
 {
-    const char *argv[] = { "mount", "-r", g_path, "/tmp/ext", 0 }, *envp[] = { 0 };
-    CHECK(volume(seed_tiny2, sizeof(seed_tiny2)));
+    const char *argv[] = { "mount", "-r", disk, "/tmp/ext", 0 }, *envp[] = { 0 };
     long pid = sc5(LX_clone, CHLD, 0, 0, 0, 0);
     if (pid == 0) {
         sc3(LX_execve, "/bin/busybox", argv, envp);
         lx_exit(127);
     }
     int status = -1;
-    CHECK(sc4(LX_wait4, pid, &status, 0, 0) == pid && status == 0);
+    return sc4(LX_wait4, pid, &status, 0, 0) == pid && status == 0;
+}
+
+static void old(void)
+{
+    CHECK(volume(seed_tiny2, sizeof(seed_tiny2)));
+    CHECK(by_mount(g_path));
     the_files();
     CHECK(is("/tmp/ext/d/e/f", 700, 1, 0));
     CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
@@ -188,6 +201,40 @@ static void card(void)
     CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
 }
 
+static void its_files(void)
+{
+    struct lx_stat st, up;
+    char link[64];
+    CHECK(is("/tmp/ext/a", 5000, 2, 0) && is("/tmp/ext/d/e/f", 700, 1, 0));
+    CHECK(sc4(LX_readlinkat, -100, "/tmp/ext/long", link, sizeof(link)) == 64 && link[10] == '/');
+    CHECK(sc4(LX_newfstatat, -100, "/tmp/ext/a", &st, 0) == 0 && st.st_mtime == 1700000000 &&
+          (st.st_mode & 07777) == 0644);
+    /* The ninth directory lies elsewhere on the disc, and is found where it was. */
+    CHECK(sc4(LX_newfstatat, -100, "/tmp/ext/0/1/2/3/4/5/6/7/8/..", &up, 0) == 0);
+    CHECK(sc4(LX_newfstatat, -100, "/tmp/ext/0/1/2/3/4/5/6/7", &st, 0) == 0 && st.st_ino == up.st_ino);
+    CHECK(sc4(LX_openat, -100, "/tmp/ext/a", RDWR, 0) == -E_ROFS);
+}
+
+static void disc(void)
+{
+    CHECK(volume(seed_tiny_deep, sizeof(seed_tiny_deep)));
+    CHECK(at_mount("ext4", 1) == -E_INVAL && by_mount(g_path));
+    its_files();
+    CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
+    CHECK(volume(seed_tiny_joliet, sizeof(seed_tiny_joliet)));
+    CHECK(at_mount("iso9660", 0) == 0);
+    CHECK(is("/tmp/ext/D/f \xc3\xa9", 700, 1, 0) && is("/tmp/ext/a", 3000, 2, 0));
+    CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
+}
+
+static void drive(void)
+{
+    CHECK(by_mount(g_drive));
+    its_files();
+    CHECK(sc4(LX_openat, -100, g_drive, RDWR, 0) == -E_ROFS);
+    CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
+}
+
 static void refused(void)
 {
     CHECK(volume(seed_tiny3, sizeof(seed_tiny3)));
@@ -216,6 +263,9 @@ int main(int argc, char **argv)
     part("old", old);
     part("circle", circle);
     part("card", card);
+    part("disc", disc);
+    if (g_drive[0] != 0)
+        part("drive", drive);
     part("refused", refused);
     CHECK(whole(LX_pwrite64, g_was) && sc1(LX_fsync, g_disk) == 0);
     sc3(LX_unlinkat, -100, "/tmp/ext", 0x200);
