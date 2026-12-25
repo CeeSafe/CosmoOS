@@ -6,6 +6,16 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: two tests that began to measure too late (2026-12-25):** PR #664's
+run at `823facaf` failed two jobs that its change does not touch.
+`lxtimer: FAIL i.value == 1 && now(PROCESS_CPU) - began >= 25 * MS` (x86-64):
+the test set a timer for 30 ms of the process's CPU time and read that clock
+after a sleep; a host that held the CPU in between gave the process more than
+5 ms there. It reads the clock before it sets the timer now, so the whole 30
+ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
+`ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
+waits for that now, 10 s at the most.
+
 **Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
 an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
 every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three
