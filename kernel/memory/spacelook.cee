@@ -1,0 +1,142 @@
+// spacelook.cee - Questions about a user space that its regions answer: how many there are, what they cover, and
+// whether a range is all mapped (vmm.h); and what a process's space holds (process.h). Each is answered under the space's lock and true until it is let go.
+
+@header("kernel/process.h", "kernel/spinlock.h", "kernel/swap.h", "kernel/vmm.h")
+extern "C" {
+    struct vm_region {
+        link: list_node;
+        base: u64;
+        size: usize;
+        prot: u32;
+    }
+    struct vm_space {
+        regions: list_node;
+        lock: spinlock_t;
+        mapped_pages: u64;
+        anon_pages: u64;
+        file_pages: u64;
+    }
+    struct process {
+        lock: spinlock_t;
+        space: *mut vm_space;
+    }
+    fn vm_swap_pages(space: *mut vm_space) -> u64;
+    const PAGE_SIZE: u64 = 4096;
+}
+
+/// A space's regions in order, its lock held.
+struct Walk {
+    head: *mut list_node;
+    node: *mut list_node;
+    lock: *mut spinlock_t;
+    state: usize;
+}
+
+/// Safety: `space` is live; `done` follows.
+unsafe fn walk(space: *mut vm_space) -> Walk {
+    let s = Ptr.toBorrowMut(space);
+    let lock = borrow mut s.lock as *mut spinlock_t;
+    let state = spin_lock_irqsave(lock);
+    let head = borrow mut s.regions as *mut list_node;
+    return Walk { head: head, node: Ptr.toBorrow(head as *list_node).next, lock: lock, state: state };
+}
+
+/// The next region, or null after the last.
+/// Safety: `w` is walk's, not yet done.
+unsafe fn next(w: borrow mut Walk) -> *vm_region {
+    if (w.node == w.head) {
+        return 0 as *vm_region;
+    }
+    let r = containerOf(w.node, offsetOf<vm_region>(link)) as *vm_region;
+    w.node = Ptr.toBorrow(w.node as *list_node).next;
+    return r;
+}
+
+/// Safety: as next.
+unsafe fn done(w: borrow mut Walk) {
+    spin_unlock_irqrestore(w.lock, w.state);
+}
+
+/// Safety: `space` is live.
+@export("vm_user_mapped_pages_sum")
+unsafe fn mappedPages(space: *mut vm_space) -> u64 {
+    var w = walk(space);
+    var n: u64 = 0;
+    var r = next(mut w);
+    while (!r.isNull()) {
+        n += Ptr.toBorrow(r).size as u64 / PAGE_SIZE;
+        r = next(mut w);
+    }
+    done(mut w);
+    return n;
+}
+
+/// Safety: as mappedPages.
+@export("vm_user_region_count")
+unsafe fn count(space: *mut vm_space) -> u32 {
+    var w = walk(space);
+    var n: u32 = 0;
+    while (!next(mut w).isNull()) {
+        n += 1;
+    }
+    done(mut w);
+    return n;
+}
+
+/// Whether [addr, addr + len) is mapped without a gap, each part with at least `prot`.
+/// Safety: as mappedPages; a user space.
+@export("vm_user_range_mapped")
+unsafe fn rangeMapped(space: *mut vm_space, addr: u64, len: usize, prot: u32) -> bool {
+    if (len == 0) {
+        return true;
+    }
+    let end = addr.wrappingAdd(len as u64);
+    if (end < addr) {
+        return false;
+    }
+    var w = walk(space);
+    var at = addr & ~(PAGE_SIZE - 1);
+    var r = next(mut w);
+    while (!r.isNull() && at < end) {
+        let region = Ptr.toBorrow(r);
+        let last = region.base + region.size as u64;
+        if (last > at) {
+            if (region.base > at || (region.prot & prot) != prot) {
+                break;
+            }
+            at = last;
+        }
+        r = next(mut w);
+    }
+    done(mut w);
+    return at >= end;
+}
+
+/// P38: on a published process, `p->space` changes only under `p->lock` (exec's swap, the exit's teardown), and the old
+/// space is put after the lock is dropped. So a space seen under the lock stays whole until the lock is dropped, and
+/// this read needs no reference of its own -- which matters, because a reference would let a reader be the one to tear
+/// the space down, after the exit published EXITED (P34).
+/// Safety: `p` is a live process; `pages` holds three words: mapped, resident, swapped out.
+@export("process_space_usage")
+unsafe fn usage(p: *mut process, pages: *mut u64) -> bool {
+    var mapped: u64 = 0;
+    var resident: u64 = 0;
+    var swapped: u64 = 0;
+    let owner = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+    let state = spin_lock_irqsave(owner);
+    let space = Ptr.toBorrow(p as *process).space;
+    if (!space.isNull()) {
+        let lock = borrow mut Ptr.toBorrowMut(space).lock as *mut spinlock_t; // process.lock -> vm_space.lock
+        let inner = spin_lock_irqsave(lock);
+        let s = Ptr.toBorrow(space as *vm_space);
+        mapped = s.mapped_pages;
+        resident = s.anon_pages + s.file_pages;
+        swapped = vm_swap_pages(space);
+        spin_unlock_irqrestore(lock, inner);
+    }
+    spin_unlock_irqrestore(owner, state);
+    pages.write(mapped);
+    pages.add(1).write(resident);
+    pages.add(2).write(swapped);
+    return !space.isNull();
+}

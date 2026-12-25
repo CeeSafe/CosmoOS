@@ -547,7 +547,11 @@ unsafe fn serve(tr: *mut Trace) {
     } else if (r.job == JOB_WRITE) {
         rc = copy_to_user(r.jobAddress, r.jobBuffer as *void, r.jobLength);
         var first: u8 = 0;
-        if (rc != 0 && copy_from_user(borrow mut first as *mut u8 as *mut void, r.jobAddress, 1) == 0) { // the page is there now
+        for (i in 0..8u32) { // again only when the page is swapped out between the two
+            if (rc == 0 || copy_from_user(borrow mut first as *mut u8 as *mut void, r.jobAddress, 1) != 0) {
+                break;
+            }
+            // The page is there now.
             rc = vm_user_poke(Ptr.toBorrow(r.proc as *process).space, r.jobAddress, r.jobBuffer as *void, r.jobLength);
         }
     } else if (r.job == JOB_FPU_READ) {

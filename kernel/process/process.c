@@ -451,29 +451,6 @@ struct exec_record *process_exec_record(struct process *p)
     return r;
 }
 
-/*
- * P38: on a published process, `p->space` changes only under `p->lock`
- * (exec's swap, the exit's teardown), and the old space is put after
- * the lock is dropped. So a space seen under the lock stays whole until
- * the lock is dropped, and this read needs no reference of its own --
- * which matters, because a reference would let a reader be the one to
- * tear the space down, after the exit published EXITED (P34).
- */
-bool process_space_usage(struct process *p, uint64_t *mapped_pages, uint64_t *resident_pages)
-{
-    *mapped_pages = *resident_pages = 0;
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    struct vm_space *space = p->space;
-    if (space != NULL) {
-        arch_irq_state_t vs = spin_lock_irqsave(&space->lock);   /* process.lock -> vm_space.lock */
-        *mapped_pages = space->mapped_pages;
-        *resident_pages = space->anon_pages + space->file_pages;
-        spin_unlock_irqrestore(&space->lock, vs);
-    }
-    spin_unlock_irqrestore(&p->lock, s);
-    return space != NULL;
-}
-
 /* argv joined as /proc/<pid>/cmdline shows it; a string the cap cuts
  * keeps a terminating NUL, so the last one shown is whole or shortened. */
 static void cmdline_join(const char *const argv[], struct image_build *ib)

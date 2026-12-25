@@ -53,6 +53,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel/memory/bootframes.c \
 	kernel/memory/directmap.c \
 	kernel/memory/turn.c \
+	kernel/memory/swap.c \
+	kernel/memory/spacelook.c \
 	kernel/memory/vmm.c \
 	kernel/memory/slab.c \
 	kernel/memory/kmalloc.c \
@@ -115,6 +117,7 @@ KERNEL_GENERIC_SRCS := \
 	compat/linux/lxsys.c \
 	compat/linux/lxpoll.c \
 	compat/linux/lxmount.c \
+	compat/linux/lxswap.c \
 	compat/linux/lxbase.c \
 	compat/linux/lxmem.c \
 	compat/linux/lxattr.c \
@@ -439,7 +442,7 @@ $(OUT)/kernel/kernel.ship.elf: $(KERNEL_ELF)
 
 -include $(KERNEL_OBJS:.o=.d)
 
-# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxcmsg.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
+# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxcmsg.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxswap.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
 # headers they include by name (convert.h, linux_abi.h, linux_internal.h): their objects and analyses look in
 # compat/linux too.
 $(OUT)/compat/linux/lxconv.o $(OUT)/compat/linux/lxconv.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
@@ -453,6 +456,7 @@ $(OUT)/compat/linux/lxproc.o $(OUT)/compat/linux/lxproc.analyzed: EXTRA_CFLAGS +
 $(OUT)/compat/linux/lxsys.o $(OUT)/compat/linux/lxsys.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxpoll.o $(OUT)/compat/linux/lxpoll.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxmount.o $(OUT)/compat/linux/lxmount.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
+$(OUT)/compat/linux/lxswap.o $(OUT)/compat/linux/lxswap.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxbase.o $(OUT)/compat/linux/lxbase.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxmem.o $(OUT)/compat/linux/lxmem.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxattr.o $(OUT)/compat/linux/lxattr.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux

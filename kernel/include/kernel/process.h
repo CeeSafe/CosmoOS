@@ -539,13 +539,14 @@ int process_chroot(struct vnode *dir);
 
 /*
  * Another process's memory sizes, for /proc (shell completeness S3):
- * the pages its regions cover and the frames resident in them. False,
- * with both 0, for a process with no space -- one whose last thread has
+ * the pages its regions cover, the frames resident in them, and the
+ * pages that are swapped out, three words of them. False, with all 0,
+ * for a process with no space -- one whose last thread has
  * gone (P34). Read under `p->lock`, which is what every change of
  * `p->space` on a published process holds (P38): the space cannot be
  * torn down under the read.
  */
-bool process_space_usage(struct process *p, uint64_t *mapped_pages, uint64_t *resident_pages);
+bool process_space_usage(struct process *p, uint64_t *pages);
 
 /* `p`'s exec record, referenced (exec_record_put), or NULL. */
 struct exec_record *process_exec_record(struct process *p);

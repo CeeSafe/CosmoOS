@@ -7,7 +7,7 @@
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/page.h", "kernel/pmm.h",
-    "kernel/process.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h",
+    "kernel/process.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/swap.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h",
     "kernel/vfs.h", "kernel/vmm.h", "uapi/cosmo/syscall.h", "convert.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
@@ -150,6 +150,8 @@ extern "C" {
         pageSize: *mut usize,
     ) -> bool;
     fn arch_mmu_unmap(ctx: *mut arch_mmu_context, va: usize, len: usize) -> i32;
+    fn vm_swap_drop(space: *mut vm_space, base: u64, size: u64);
+    fn vm_swap_out(space: *mut vm_space, base: u64, size: u64);
     fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
     fn user_shootdown(space: *mut vm_space, va: usize, len: usize);
     fn phys_to_page(pa: u64) -> *mut page;
@@ -751,18 +753,21 @@ unsafe fn madvise(a: *mut syscall_args) -> i64 {
     if (len == 0 || !user_range_ok(addr, truncate<usize>(len))) {
         return -ENOMEM as i64;
     }
+    if (advice == MADV_PAGEOUT) {
+        vm_swap_out(space(), addr, len); // where there is no swap, nothing
+    }
     return if (advice == MADV_DONTNEED || advice == MADV_DONTNEED_LOCKED) discard(addr, addr + len) else 0;
 }
 
 const MADV_DONTNEED: u32 = 4;
 const MADV_REMOVE: u32 = 9;
-const MADV_COLD: u32 = 20;
+const MADV_PAGEOUT: u32 = 21;
 const MADV_DONTNEED_LOCKED: u32 = 24;
 
 /// Advice Linux knows (asm-generic/mman-common.h) that is taken or may be ignored; MADV_REMOVE and the ones that
 /// break memory for tests are not.
 fn known(advice: u32) -> bool =>
-    advice <= MADV_DONTNEED || advice == 8 || (advice > MADV_REMOVE && advice <= MADV_COLD + 1) ||
+    advice <= MADV_DONTNEED || advice == 8 || (advice > MADV_REMOVE && advice <= MADV_PAGEOUT) ||
         advice == MADV_DONTNEED_LOCKED;
 
 /// How many pages go under one hold of the space's lock.
@@ -826,6 +831,7 @@ unsafe fn discard(from: u64, end: u64) -> i64 {
                     s.anon_pages -= count as u64;
                 }
             }
+            vm_swap_drop(sp, first, to - first); // and what is out of them
         }
         spin_unlock_irqrestore(lock, st);
         if (count > 0) {

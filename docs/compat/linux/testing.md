@@ -291,6 +291,15 @@ the packet's bytes, connected or not) and `whole` (`IP_MTU_DISCOVER`, `IP_MTU`),
 then `lxdgram: ok`; on Linux 6.18 too, where the three about IPv6 have not run: the
 machine at hand has none, and they follow Linux's source.
 
+`lxswap` (`tests/linux/lxswap.c`) swaps to the test disk and gives it back:
+`refuse` (no header, a header cut short, no disk, a flag that is none, a user
+without the privilege), `on` (`/proc/swaps`, `/proc/meminfo`, `sysinfo`, and
+the disk refused to a mount and a raw write), `out` (`MADV_PAGEOUT`, what comes
+back, and what was given up while it was away), `fork`, `code`, `race`, `limit`
+(a program that may have 1 MiB in memory uses 3.5), `locked` (`mlockall`) and
+`off`, then `lxswap: ok`. `lxswap need MIB [swap]` is for
+[`tools/swap-probe.py`](../../kernel/memory/testing.md).
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

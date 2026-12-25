@@ -100,6 +100,9 @@ extern "C" {
     fn lx_faccessat2(a: *mut syscall_args) -> i64;
     fn lx_renameat2(a: *mut syscall_args) -> i64;
     fn lx_ptrace(a: *mut syscall_args) -> i64;
+    fn lx_swapon(a: *mut syscall_args) -> i64;
+    fn lx_swapoff(a: *mut syscall_args) -> i64;
+    fn lx_lock_memory(on: bool);
     fn lx_process_vm_readv(a: *mut syscall_args) -> i64;
     fn lx_process_vm_writev(a: *mut syscall_args) -> i64;
     fn seccomp_call(operation: u32, flags: u32, argument: u64) -> i64; // kernel/syscall/seccomp.cee
@@ -205,11 +208,11 @@ unsafe fn getcpu(a: *mut syscall_args) -> i64 {
 
 // --- memory that must not be swapped out ---
 //
-// Nothing is ever swapped out, so locking a mapped range changes nothing: the calls check it and agree.
+// The whole program is kept in memory or none of it is (lxswap.cee): the calls check their range and say so.
 
 /// mlock, mlock2 and munlock.
 /// Safety: the dispatcher's.
-unsafe fn lockRange(a: *mut syscall_args, flags: u32) -> i64 {
+unsafe fn lockRange(a: *mut syscall_args, flags: u32, on: bool) -> i64 {
     if ((flags & ~1) != 0) {
         return -EINVAL as i64;
     }
@@ -223,7 +226,13 @@ unsafe fn lockRange(a: *mut syscall_args, flags: u32) -> i64 {
     }
     let size = truncate<usize>(page_align_up(len));
     let space = Ptr.toBorrow(process_current() as *process).space;
-    return if (user_range_ok(base, size) && vm_user_range_mapped(space, base, size, 0)) 0 else -ENOMEM as i64;
+    if (!user_range_ok(base, size) || !vm_user_range_mapped(space, base, size, 0)) {
+        return -ENOMEM as i64;
+    }
+    if (on) {
+        lx_lock_memory(true);
+    }
+    return 0;
 }
 
 // --- capabilities ---
@@ -414,6 +423,10 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
         r = lx_flock(a);
     } else if (nr == number(101, 117)) {
         r = lx_ptrace(a);
+    } else if (nr == number(167, 224)) {
+        r = lx_swapon(a);
+    } else if (nr == number(168, 225)) {
+        r = lx_swapoff(a);
     } else if (nr == number(310, 270)) {
         r = lx_process_vm_readv(a);
     } else if (nr == number(311, 271)) {
@@ -499,13 +512,19 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
         r = getcpu(a);
     } else if (nr == number(324, 283)) { // membarrier: none of its commands, which its query says
         r = if (argU32(a, 0) == 0 && argU32(a, 1) == 0) 0 else -EINVAL as i64;
-    } else if (nr == number(149, 228) || nr == number(150, 229)) { // mlock, munlock
-        r = lockRange(a, 0);
+    } else if (nr == number(149, 228)) { // mlock
+        r = lockRange(a, 0, true);
+    } else if (nr == number(150, 229)) { // munlock: another range may still be locked
+        r = lockRange(a, 0, false);
     } else if (nr == number(325, 284)) { // mlock2
-        r = lockRange(a, argU32(a, 2));
+        r = lockRange(a, argU32(a, 2), true);
     } else if (nr == number(151, 230)) { // mlockall
         r = if (argU32(a, 0) == 0 || argU32(a, 0) > 7 || argU32(a, 0) == 4) -EINVAL as i64 else 0;
+        if (r == 0) {
+            lx_lock_memory(true);
+        }
     } else if (nr == number(152, 231)) { // munlockall
+        lx_lock_memory(false);
         r = 0;
     } else if (nr == number(135, 92)) {
         r = persona(argU32(a, 0));

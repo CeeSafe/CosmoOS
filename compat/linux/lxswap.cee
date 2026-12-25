@@ -1,0 +1,118 @@
+// lxswap.cee - The Linux personality's swapon and swapoff, over kernel/memory/swap.cee, and what mlock and mlockall
+// mean now that there is swap (docs/compat/linux/design.md).
+//
+// A swap area is a disk or a partition that mkswap has written, by its name in /dev. A file is refused (-EINVAL): the
+// filesystem gives every write a new place, so writing one would need the memory that swap is there to find.
+
+@header(
+    "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/process.h", "kernel/string.h", "kernel/swap.h",
+    "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct process {
+        space: *mut vm_space;
+    }
+    struct vm_space;
+    struct credentials;
+    struct blkdev;
+
+    fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
+    fn strncmp(a: *CChar, b: *CChar, n: usize) -> i32;
+    fn strchr(s: *CChar, c: i32) -> *mut CChar;
+    fn process_current() -> *mut process;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn blk_find(name: *CChar) -> *mut blkdev;
+    fn blkdev_put(bd: *mut blkdev);
+    fn vfs_bdev_mounted(bd: *blkdev) -> bool;
+    fn vfs_bdev_claimed(bd: *blkdev) -> bool;
+    fn vm_swap_on(bd: *mut blkdev) -> i32;
+    fn vm_swap_off(bd: *mut blkdev) -> i32;
+    fn vm_swap_lock(space: *mut vm_space, on: bool);
+
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    const PRIV_PROC: u32 = 8;
+}
+
+/// Linux's SWAP_FLAG_*: a priority in the low 15 bits, that it is given, and discarding freed slots, which is advice.
+const SWAP_FLAGS_KNOWN: u64 = 0x7FFFF;
+
+/// Safety: the dispatcher's: `a` is the call's arguments.
+unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
+
+/// The disk that the path at `user` names, referenced.
+/// Safety: the dispatcher's thread.
+unsafe fn diskAt(user: u64) -> Result<*mut blkdev, i32> {
+    var path = [0u8; 64];
+    let p = borrow mut path as *mut [u8; 64] as *mut u8;
+    let rc = strncpy_from_user(p as *mut CChar, user, 64);
+    if (rc < 0) {
+        return Err(rc);
+    }
+    if (strncmp(p as *CChar, "/dev/\0".ptr as *CChar, 5) != 0 || !strchr(p.add(5) as *CChar, 47).isNull()) {
+        return Err(-EINVAL); // a file: see above
+    }
+    let bd = blk_find(p.add(5) as *CChar);
+    return if (bd.isNull()) Err(-ENOENT) else Ok(bd);
+}
+
+/// swapon(path, flags): under PRIV_SYS_ADMIN, as Linux asks for CAP_SYS_ADMIN. Disks are used in the order they were
+/// given: a priority is accepted and changes nothing.
+/// Safety: the dispatcher's.
+@export("lx_swapon")
+unsafe fn swapon(a: *mut syscall_args) -> i64 {
+    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return -EPERM as i64;
+    }
+    if ((arg(a, 1) & ~SWAP_FLAGS_KNOWN) != 0) {
+        return -EINVAL as i64;
+    }
+    match (diskAt(arg(a, 0))) {
+        Ok(bd) => {
+            var rc = if (vfs_bdev_mounted(bd as *blkdev)) -EBUSY else vm_swap_on(bd);
+            // A mount that began meanwhile has seen this one, or this sees it (vfs_mount.cee, claim).
+            if (rc == 0 && vfs_bdev_claimed(bd as *blkdev)) {
+                rc = vm_swap_off(bd);
+                rc = if (rc == 0) -EBUSY else rc;
+            }
+            blkdev_put(bd);
+            return rc as i64;
+        }
+        Err(rc) => { return rc as i64; }
+    }
+}
+
+/// swapoff(path).
+/// Safety: the dispatcher's.
+@export("lx_swapoff")
+unsafe fn swapoff(a: *mut syscall_args) -> i64 {
+    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        return -EPERM as i64;
+    }
+    match (diskAt(arg(a, 0))) {
+        Ok(bd) => {
+            let rc = vm_swap_off(bd);
+            blkdev_put(bd);
+            return rc as i64;
+        }
+        Err(rc) => { return rc as i64; }
+    }
+}
+
+/// A program locks its memory, or some of it (`on`), or lets all of it go. With PRIV_PROC nothing more of it is swapped
+/// from its first mlock or mlockall until munlockall, whatever range it named. Without, it is told yes and may be
+/// swapped, encrypted: Linux bounds such a program's locked memory by RLIMIT_MEMLOCK instead.
+/// Safety: the dispatcher's thread, in a process.
+@export("lx_lock_memory")
+unsafe fn lockMemory(on: bool) {
+    if (!on || cred_has(cred_current(), PRIV_PROC)) {
+        vm_swap_lock(Ptr.toBorrow(process_current() as *process).space, on);
+    }
+}

@@ -367,7 +367,14 @@ do no more (the last, a whole `fsync`).
   privilege of which no capability stays permitted; one that keeps a part
   keeps the whole, and `capget` says so. The process's threads share them,
   where Linux has a set for each thread.
-- **`mlock` and its kin** check the range and agree: nothing is ever swapped.
+- **Swap** (`lxswap.cee`, [memory design](../../kernel/memory/design.md) §10):
+  `swapon` and `swapoff` take a disk or a partition by its name in `/dev`, as
+  `mount` does. A file is `-EINVAL`: the filesystem gives every write a new
+  place. A priority is accepted, and disks are used in the order they came.
+- **`mlock` and its kin** check the range. A process with `PRIV_PROC` keeps all of
+  its memory from then until `munlockall`, whatever range it named; another is told
+  yes, and its memory may go to the disk, encrypted, where Linux would refuse it
+  past `RLIMIT_MEMLOCK`.
 - **Extended attributes** are kept by no filesystem here: a list is empty and
   the rest `-EOPNOTSUPP`, which `ls`, `cp` and `tar` take in their stride
   where `-ENOSYS` made them complain.

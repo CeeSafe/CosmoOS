@@ -609,3 +609,17 @@ are visible to instruction fetch before every turn to run. `lxjit`, in every
 boot test, is a program that needs the memory
 ([its parts](../../compat/linux/testing.md)); the last one shows on the real
 page tables that no page is both.
+
+## Swap (`tests/host/test_swap.c`, `tests/linux/lxswap.c`)
+
+`test_swap` (`make host-test`) runs `swap.cee` over page tables, disks and
+programs of its own, with `swapd` run to its end wherever a program would wait
+for it, and the other programs let in wherever the kernel holds no lock. It
+covers what `mkswap` writes and what it does not, a program that needs half as
+much again as there is, one at a limit of its own, paging out on request, memory that is locked, `swapoff`
+with and without room, and M54 to M56 in any order. Six deliberate faults were
+tried; it catches the five that can do harm.
+
+`lxswap`, in every boot test, does it on a real disk
+([its parts](../../compat/linux/testing.md)). `tools/swap-probe.py` boots a small
+machine and runs a program that needs twice its memory, with swap and without.

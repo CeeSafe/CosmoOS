@@ -580,6 +580,27 @@ the page's bytes visible to instruction fetch (design.md §9). **Checked by**
 `lxjit` on both architectures, whose last part writes the page it runs from
 and has to end by `SIGSEGV`: with write kept, or execute kept, it would finish.
 
+**M54. What a program wrote is in one place: a page table entry, or a word of
+`swap.cee`.** A page leaves the page tables and gets its word under the space's
+lock, and comes back the same way; every path that maps a fresh page asks
+`vm_swap_has` under that lock after it allocated without it, and every path that
+unmaps a range drops its words. **Checked by** `test_swap` "in any order": six
+programs of 1536 pages each in a machine of 1024 frames read, write, fork, unmap
+and end while pages are read, written and shot down, with failing disks and
+allocations; every page read is compared, and at the end every frame, slot and
+allocation is back.
+
+**M55. A frame is written to a disk only once no processor can write to it.**
+A page set aside keeps a reference of `swapd`'s until its shootdown is over, and
+only `swapd` writes, after it. **Checked by** `test_swap`, where stale
+translations write until the shootdown; without that reference, or with a page
+another process shares, it fails.
+
+**M56. No two writes to a swap disk use one key stream.** The nonce is a number
+that counts every write since the machine started, with the slot; the key is new
+at each `swapon`. **Checked by** `test_swap` (the bytes written to a slot are
+never those written before; with the number held still they are).
+
 **M57. A range is free only when its pages are gone.** `vm_user_unmap`
 claims the regions of the range (`VM_REGION_QUIESCED`, with
 `VM_REGION_LEAVING`), tears each one's pages down while it is still on
