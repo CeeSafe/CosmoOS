@@ -864,6 +864,10 @@ def stage_reboot(args, results, inst, nonce):
                        "echo 1 > /run/svc/$s.pid; echo 1 > /run/svc/$s.child; done && sync && "
                        "cat /run/svc/dropbear.pid", "stale")
         need(out, r"^stale=0$", "stale pid files on the root's own /run")
+        # Any user can nest directories as deep as they like. The next boot checks the root, and has to get past them.
+        out = b.status("priv -u 1000 -g 1000 sh -c 'cd /tmp && i=0 && while [ $i -lt 100 ]; do mkdir d && cd -P d || exit 1; "
+                       "i=$((i+1)); done; pwd | wc -c' && mv /tmp/d /deep && sync", "deep")
+        need(out, r"^deep=0$", "a hundred directories, one in the other")
         stage_login_guard(b)
         rc = b.finish()
         # After the shell's next prompt, when poweroff exits first. After a
@@ -885,6 +889,7 @@ def stage_persist(args, results, inst, nonce):
     try:
         b.wait_prompt("the first prompt")
         need(b.text(), r"^init: switched to the disk root \S+ ", "the second installed boot")
+        need(b.text(), r"^cosmofs: root checked, 0 findings, 0 repaired$", "a root with a hundred nested directories")
         no_free_warning(b.text(), "the second installed boot's root mount")
         # The stale pid files the last boot left on the root's /run are
         # under this boot's ramfs: every service starts (USR-8).
@@ -896,6 +901,9 @@ def stage_persist(args, results, inst, nonce):
         need(out, r"^dropbear\s+running \(supervisor \d+\)$", "svc status dropbear after the stale boot")
         out = b.status("grep ' /run ramfs ' /proc/mounts", "run")
         need(out, r"^run=0$", "/run, a ramfs of this boot's")
+        out = b.status("cd /deep/$(yes d | head -n 99 | tr '\\n' /) && pwd | wc -c && cd / && rm -r /deep", "deep")
+        need(out, r"^deep=0$", "a path through a hundred directories")
+        need(out, r"^204$", "the path of the last of them")
         out = b.run("cat /persist.txt && echo read-ok")
         need(out, r"^read-ok$", "reading /persist.txt")
         need(out, rf"^{nonce}$", "reading /persist.txt")

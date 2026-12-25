@@ -24,7 +24,6 @@
 #define VFS_NAME_MAX 255
 #define VFS_LINK_MAX 65000u   /* names one file may have (VFS-4) */
 #define VFS_PATH_MAX 1024
-#define VFS_MAX_COMPONENTS 40
 #define VNODE_HASH 64
 
 struct blkdev;
@@ -41,9 +40,9 @@ enum vnode_type {
 };
 
 /* How many symbolic links one path resolution may expand before it is
- * called a loop (docs/audit/next-subsystem-symlink.md). The component
- * count bounds the walk as well, and both answer -ELOOP. */
-#define VFS_MAX_SYMLINKS 8u
+ * called a loop (-ELOOP): as many as Linux. How deep directories nest has no
+ * limit of its own; a path is at most VFS_PATH_MAX bytes long. */
+#define VFS_MAX_SYMLINKS 40u
 
 /* readdir callback: return nonzero to stop. readdir then returns 0, or that number if it is above 0. */
 typedef int (*vfs_dirent_cb)(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type);

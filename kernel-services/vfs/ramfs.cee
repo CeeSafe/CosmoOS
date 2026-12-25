@@ -1059,17 +1059,38 @@ unsafe fn mountFs(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mou
     return 0;
 }
 
-/// Release every entry under `dir` (recursively) so the vnodes can go. Runs from unmount after vfs_umount's reference
-/// scan proved that nothing outside the filesystem holds any vnode of this mount, and with the root locked: the tree
-/// is exclusively ours, so the children are not locked here (a lock per level would nest the vnode class to arbitrary
-/// depth, which no annotation can express, and would exclude nothing).
-/// Safety: `dir` is a live ramfs directory of a mount being unmounted.
-unsafe fn releaseTree(dir: *mut vnode) {
-    let n = nodeOf(dir);
-    let head = entriesOf(n);
-    var node = List.first(head as *list_node);
-    while (!node.isNull()) {
-        let after = List.next(head as *list_node, node);
+/// The pin of a file goes with its last name: one named twice (VFS-4) is met twice, and the first meeting must not free
+/// it.
+/// Safety: `child` is a live ramfs vnode of a mount being unmounted, which one entry less names now.
+unsafe fn unname(child: *mut vnode) {
+    let c = fileOf(child);
+    c.nlink = if (c.kind == VNODE_DIR) 0 else c.nlink.wrappingSub(1);
+    if (c.nlink == 0) {
+        c.flags = c.flags & (VNODE_PINNED ^ 0xFFFFFFFF);
+        vnode_put(child); // the pin; nothing else references it (unmount checked)
+    }
+}
+
+/// Release every entry under `top` so the vnodes can go, each directory after what is in it: down by the first entry and
+/// up by the parent, since programs nest directories deeper than a kernel stack does calls. Runs from unmount after
+/// vfs_umount's reference scan proved that nothing outside the filesystem holds any vnode of this mount, and with the
+/// root locked: the tree is exclusively ours, so the children are not locked here (a lock per level would nest the vnode
+/// class to arbitrary depth, which no annotation can express, and would exclude nothing).
+/// Safety: `top` is a live ramfs directory of a mount being unmounted.
+unsafe fn releaseTree(top: *mut vnode) {
+    var dir = top;
+    loop {
+        let n = nodeOf(dir);
+        let node = List.first(entriesOf(n) as *list_node);
+        if (node.isNull()) {
+            if (dir == top) {
+                return;
+            }
+            let up = Ptr.toBorrow(n as *Node).parent;
+            unname(dir);
+            dir = up;
+            continue;
+        }
         let e = entryOf(node);
         let child = Ptr.toBorrow(e as *Dirent).child;
         List.remove(linkOf(e));
@@ -1077,17 +1098,10 @@ unsafe fn releaseTree(dir: *mut vnode) {
         parent.nrEntries -= 1;
         kfree(e as *mut void);
         if (Ptr.toBorrow(child as *vnode).kind == VNODE_DIR) {
-            releaseTree(child);
+            dir = child; // it goes when it is empty
+        } else {
+            unname(child);
         }
-        // The pin goes with the last name: a file named twice (VFS-4) is met twice, and the first meeting must not
-        // free it.
-        let c = fileOf(child);
-        c.nlink = if (c.kind == VNODE_DIR) 0 else c.nlink.wrappingSub(1);
-        if (c.nlink == 0) {
-            c.flags = c.flags & (VNODE_PINNED ^ 0xFFFFFFFF);
-            vnode_put(child); // the pin; nothing else references it (unmount checked)
-        }
-        node = after;
     }
 }
 

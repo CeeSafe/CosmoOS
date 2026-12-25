@@ -116,7 +116,7 @@ extern "C" {
     const VNODE_DIR: u32 = 2;
     const VNODE_DEAD: u32 = 2;
     const VFS_PATH_MAX: usize = 1024;
-    const VFS_MAX_SYMLINKS: u32 = 8;
+    const VFS_MAX_SYMLINKS: u32 = 40;
     const HANDLE_RIGHT_OWNER: u32 = 0x1C;
     const SCHED_PRIO_DEFAULT: i32 = 32;
     const KMEM_ZERO: u32 = 1;
@@ -725,7 +725,7 @@ unsafe fn selftestVfsSymlinkLoop(reason: *mut *CChar) -> bool {
         );
     }
 
-    // The budget is pinned (the C compiler checks VFS_MAX_SYMLINKS == 8): a test built only from the macro moves
+    // The budget is pinned (the C compiler checks VFS_MAX_SYMLINKS == 40): a test built only from the macro moves
     // with it and can never see it change. A chain of exactly VFS_MAX_SYMLINKS resolves; one more is ELOOP.
     // c0 -> c1 -> ... -> c<N-1> -> end, so naming c0 expands N links.
     if (!(mkFile(c("/tmp/lp/end\0"), c("chain-end\0")) == 0)) {

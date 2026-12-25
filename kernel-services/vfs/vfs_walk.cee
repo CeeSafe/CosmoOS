@@ -95,8 +95,7 @@ extern "C" {
     const ENOTSUP: i32 = 95;
     const VNODE_SOCK: u32 = 5;
     const VNODE_LNK: u32 = 6;
-    const VFS_MAX_COMPONENTS: u32 = 40;
-    const VFS_MAX_SYMLINKS: u32 = 8;
+    const VFS_MAX_SYMLINKS: u32 = 40;
     const VFS_MAY_EXEC: u32 = 1;
     const VFS_MAY_WRITE: u32 = 2;
     const VFS_MAY_READ: u32 = 4;
@@ -683,7 +682,6 @@ unsafe fn walkParent(
         path = path.add(1);
     }
 
-    var components: u32 = 0;
     loop {
         var len: usize = 0;
         while (at(path, len) != 0 && at(path, len) != SLASH) {
@@ -727,11 +725,6 @@ unsafe fn walkParent(
                 *t = at(end, 0) == SLASH;
             }
             return 0;
-        }
-        components += 1;
-        if (components > VFS_MAX_COMPONENTS) {
-            vnode_put(cur);
-            return -ELOOP;
         }
         if (Ptr.toBorrow(cur as *vnode).kind != VNODE_DIR) {
             vnode_put(cur);

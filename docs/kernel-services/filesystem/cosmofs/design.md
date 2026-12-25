@@ -1285,6 +1285,13 @@ The names pass runs **to completion before the entry loop can recurse**
 into a subdirectory, because one shared bitmap and a recursive walk
 would otherwise have the child clear the parent's sheet.
 
+The walk goes down eight directories at most (`CFS_CHECK_NEST`), since
+each takes from the kernel's 16 KiB stack. What is below them is marked in
+one more map, allocated with the others, and walked after: any user can
+nest directories as deep as the disk is large. Until 2026-12-25 it went
+down 64, for which the stack is too small, and called what was below a
+cycle, with which a root is refused.
+
 **The confirmations are bounded, and the bound is why `clean` now
 requires a complete pass.** Each confirmation re-reads every earlier
 block of its directory, so an unbounded count is quadratic in the
@@ -1307,9 +1314,8 @@ snapshot member count too large for its block, an over-long `namelen`,
 a directory reached from two parents, and a cyclic **extent** chain —
 were reporting paths that had never executed, and each now has a
 corruption in `cosmofs_test_corrupt` and a `cosmofs-check-*` test.
-The other four `chain_cycle` sites (the deadlist, the imap and the
-directory-depth walkers) use different guards and stay untested; one
-test does not cover five walkers.
+The other three `chain_cycle` sites (the deadlists and the imap) use
+different guards and stay untested; one test does not cover four walkers.
 
 The corruption hook accepts inode number zero only for whole-filesystem
 faults (`LEAK`, `ORPHAN`, `DANGLING`, `DIRENT`, `COUNTER` and

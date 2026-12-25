@@ -516,8 +516,8 @@ assertion (no `vn->lock` across a driver) executes on every
 character-device read and write the suite performs.
 
 **V29. A symbolic link is bounded by the resolution that expands it.**
-One resolution expands at most `VFS_MAX_SYMLINKS` (8) links and walks at
-most `VFS_MAX_COMPONENTS` components, both answering `-ELOOP`; an
+One resolution expands at most `VFS_MAX_SYMLINKS` links (40, as on Linux;
+8 until 2026-12-25), and answers `-ELOOP`; an
 expansion that would exceed `VFS_PATH_MAX` is `-ENAMETOOLONG` and never
 drops what follows the link. An absolute target restarts at
 `vfs_current_root()`, so a link cannot name anything outside the calling

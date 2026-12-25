@@ -48,8 +48,10 @@ int printf(const char *fmt, ...);
  * (0x45371c2423e2e476). The digest also moves with struct vnode's size: struct pagecache's grown table (VM5, #569)
  * made it 0x420c9cece2df3c86 with the VFS unchanged, and the fields file watching keeps (2026-12-23) 0xf3d4c694c3d27e6e:
  * the code before it gives the same with the larger vnode. A name in a directory that the caller may not write is
- * looked for since `exists-first` (test_names): a lookup more, and -EEXIST or -ENOENT where it was -EACCES. */
-#define VFS_DIGEST 0x5f1a798f0639f2a1ull
+ * looked for since `exists-first` (test_names): a lookup more, and -EEXIST or -ENOENT where it was -EACCES
+ * (0x5f1a798f0639f2a1). This one follows 40 links and not 8, and a path of any number of names (2026-12-25): with 8 the
+ * trace is the same but for the one long path. */
+#define VFS_DIGEST 0x18e8c82658fb6354ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -2471,16 +2473,17 @@ static void test_edges(void)
     own("/u", 1000);
     own("/u/ee", 1000);
 
-    /* Forty-one components, and a link target as long as a path. */
-    char p[200];
+    /* As many components as a path holds, and a link target as long as a path. */
+    char p[VFS_PATH_MAX];
     size_t at = 0;
-    for (unsigned i = 0; i <= VFS_MAX_COMPONENTS; i++) {
+    while (at + 3 < sizeof(p)) {
         p[at++] = '.';
         p[at++] = '/';
     }
     p[at++] = 'f';
     p[at] = '\0';
-    note_rc(375, vfs_lookup(NULL, p, &vn));
+    EXPECT(vfs_lookup(NULL, p, &vn) == 0);
+    vnode_put(vn);
     static char longest[VFS_PATH_MAX + 1];
     memset(longest, 'a', VFS_PATH_MAX);
     note_rc(376, vfs_symlink(NULL, "/lt", longest));
@@ -2698,6 +2701,24 @@ static void test_names(void)
     }
     EXPECT(vfs_mkdir(NULL, "/d/sub", 0755) == -EEXIST && vfs_mkdir(NULL, "/d/sub/x", 0755) == -EACCES);
     EXPECT(vfs_rename(NULL, "/d/none", "/d/x") == -EACCES);
+    teardown();
+}
+
+/* As deep as the test's filesystem goes, which is deeper than a rename once looked for the directory it moves. */
+static void test_deep(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    struct vnode *at = vfs_root(), *next = NULL;
+    for (unsigned i = 0; i < 45; i++) {
+        EXPECT(vfs_mkdir(at, "d", 0755) == 0 && vfs_lookup(at, "d", &next) == 0);
+        vnode_put(at);
+        at = next;
+    }
+    EXPECT(vfs_rename2(NULL, "/d", at, "e") == -EINVAL);
+    EXPECT(vfs_rename2(NULL, "/d/d", at, "e") == -EINVAL);
+    vnode_put(at);
     teardown();
 }
 
@@ -2943,6 +2964,8 @@ static void test_vfs_sessions(void)
     test_edges();
     check_clean();
     test_names();
+    check_clean();
+    test_deep();
     check_clean();
     test_orphans();
     check_clean();
