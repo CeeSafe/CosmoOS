@@ -36,7 +36,7 @@ It has not yet run on the hardware.
 Ethernet of a great many boards and laptops, and it binds `10ec:8168`, `10ec:8161`, `10ec:2600` (Killer E2600) and
 `10ff:8168` (TP-Link TG-3468 v2). The chip's revision comes from its TXCFG register: the 8168B, C, CP, D, DP, E, E-VL, F,
 G, EP, GU, H and FP, the 8411 and the 8411B. Another revision is refused with its TXCFG value in the log and is not
-written to. The 2.5-gigabit RTL8125 (`10ec:8125`), the PCI RTL8169 and the fast-Ethernet RTL810x are other chips and are
+written to. The 2.5-gigabit RTL8125 has its own driver, below; the PCI RTL8169 and the fast-Ethernet RTL810x are other chips and are
 not driven.
 
 The hardware's behaviour comes from FreeBSD's `re(4)` and `rgephy(4)`, cross-checked against OpenBSD's `re`; the code
@@ -60,6 +60,37 @@ way; both rings around several times; bad and split frames; a full ring; lost tr
 PCI error, a device off the bus; the cable out and in; and every way probe can fail, with nothing left held.
 
 It has not yet run on the hardware.
+
+## rtl8125: Realtek RTL8125 and Killer E3000
+
+`rtl8125.cee` is the module `rtl8125`, written in CeeSafe on the pattern of `rtl8168.cee`. It is the 2.5-gigabit port of
+most PC boards made since 2020 that have a Realtek one (`10ec:8125`, and `10ec:3000`): the RTL8125A, B, BP and D, told
+apart by their hardware revision. The interface comes from OpenBSD's `rge(4)`, and the code cites the function each step
+follows; the settings of the chip's two PHYs are that driver's values, as tables, with its notice.
+
+- 128 transmit and 256 receive descriptors, each with a fixed DMA buffer that a frame is copied to or from. The A and B
+  have receive descriptors of 32 bytes, the others of 16.
+- One MSI, unmoderated. The worker is `rtl8168`'s: it reads the link every 100 ms, takes what an interrupt left in the
+  rings, and restarts the device after a PCI error or a transmit hung for 5 s. Here that sets the PHY up again too, so the
+  link comes back a few seconds later.
+- 10, 100, 1000 and 2500 Mb/s are offered.
+
+Not in it: the patches that Realtek publishes for the chip's own two processors, which OpenBSD and Linux load from a
+firmware package, so those run the programs in the chip's ROM; the RTL8126 and RTL8127 (5 and 10 Gb/s); checksum and
+segmentation offload, several queues, VLAN tags in the descriptor, jumbo frames, Energy-Efficient Ethernet, wake-on-LAN,
+and INTx (a machine without MSI). Backlog DRV-31.
+
+It logs at probe, for example:
+
+    rtl8125: pci:03:00.0: RTL8125B (TXCFG 0x...) is eth0, MAC xx:xx:xx:xx:xx:xx, MSI vector N
+    rtl8125: eth0: link up, 2500 Mb/s, full duplex
+
+QEMU has no model of the chip. `make host-test` runs the whole driver against a simulated one
+(`tests/host/test_rtl8125.c`): every revision brought up, a frame each way and stopped, and `rtl8168`'s tests. What the
+driver writes to set each revision up is pinned by its sum there, and was compared write by write with what `rge(4)`'s own
+functions do to the same simulated registers (`docs/audit/2026-12-23-rtl8125-report.md`).
+
+No real adapter has run it yet.
 
 ## vmxnet3: VMware's own adapter
 

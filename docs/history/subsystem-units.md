@@ -4974,6 +4974,13 @@ See the [history index](README.md).
   - `test_usb_ether`; `QEMU_NIC=usb` boots with that adapter alone.
   - Backlog DRV-30 opened.
   - Report: `docs/audit/2026-12-23-usb-ether-report.md`.
+- **rtl8125: Realtek 2.5-gigabit Ethernet** (2026-12-23, `rtl8125`):
+  - The module `rtl8125`, in CeeSafe on `rtl8168`'s pattern, from OpenBSD's
+    `rge(4)`: the RTL8125A, B, BP and D, without firmware patches.
+  - `test_rtl8125` runs the whole driver against a simulated chip and pins what it
+    writes to set each revision up.
+  - Backlog DRV-31 opened.
+  - Report: `docs/audit/2026-12-23-rtl8125-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

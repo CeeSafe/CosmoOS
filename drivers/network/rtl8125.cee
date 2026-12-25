@@ -1,0 +1,2077 @@
+// rtl8125.cee - Realtek RTL8125 2.5-gigabit Ethernet (PCI 10ec:8125 and the Killer E3000), module `rtl8125`
+// (scripts/cee-gen.py's MODULES; drivers/network/README.md). The network port of most PC boards made since 2020 that
+// have a Realtek one: revisions A, B, BP and D of the chip.
+//
+// The hardware's behaviour -- registers, what each revision needs, the order of the bring-up, how to stop the engines,
+// the two receive descriptor formats, the PHY's settings -- is taken from OpenBSD's rge(4) (sys/dev/pci/if_rge.c and
+// if_rgereg.h; Kevin Lo, ISC licence). The code is this tree's own; every sequence below names the function it follows,
+// and the PHY's and the PCI Express link's settings are its register values as data. Linux's GPL driver was not read.
+//
+// What it does, and no more (as rtl8168.cee, whose shape it has):
+//   - probe: ASPM and CLKREQ off, the revision read from TXCFG, the chip taken from its management firmware and reset,
+//     its PHY set up, the station address read, one MSI;
+//   - one transmit ring (128 descriptors, each with its own DMA buffer the frame is copied into) and one receive ring
+//     (256 descriptors with fixed DMA buffers, each frame copied into a fresh mbuf cluster); no offloads, no jumbo
+//     frames (the device drops longer ones, and a frame split over buffers is dropped here);
+//   - the PHY autonegotiates 2500/1000/100/10, and the MAC follows it by itself. A worker thread reads the link every
+//     100 ms, takes what an interrupt may have left in the rings, and restarts a hung device;
+//   - no Realtek patches for the chip's own processors. OpenBSD loads them from a firmware package; without them the
+//     programs in the chip's ROM run. No Wake-on-LAN, no several queues, no 5 or 10-gigabit relatives (RTL8126, 8127).
+//
+// Memory is coherent DMA from dma_alloc, and no buffer is mapped or unmapped while the device runs. A device's state is
+// one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv,
+// and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+// ---- Devices (rge_devices) ----
+
+const VENDOR_REALTEK: u16 = 0x10EC;
+const RTL8125: u16 = 0x8125;
+const E3000: u16 = 0x3000; // Killer E3000
+
+// ---- Registers (if_rgereg.h; offsets from the memory BAR) ----
+
+const MAC0: usize = 0x0000; // the station address, bytes 0-3
+const MAC4: usize = 0x0004; // bytes 4-5
+const MAR0: usize = 0x0008; // the multicast filter
+const MAR4: usize = 0x000C;
+const TXLIST_LO: usize = 0x0020;
+const TXLIST_HI: usize = 0x0024;
+const INT_CFG0: usize = 0x0034; // 8 bits: one vector or several, and what masks itself
+const INT_CFG0_EN: u8 = 0x01;
+const INT_CFG0_BYPASS: u8 = 0x02 | 0x04; // the timeout's and the mitigation's
+const INT_CFG0_AUTO_CLEAR_IMR: u8 = 0x20;
+const COMMAND: usize = 0x0037; // 8 bits
+const CMD_TX_ENB: u8 = 0x04;
+const CMD_RX_ENB: u8 = 0x08;
+const CMD_RESET: u8 = 0x10;
+const CMD_STOPREQ: u8 = 0x80;
+const IMR: usize = 0x0038;
+const ISR: usize = 0x003C; // a one clears
+const ISR_RX_OK: u32 = 0x0001;
+const ISR_RX_ERR: u32 = 0x0002;
+const ISR_TX_OK: u32 = 0x0004;
+const ISR_TX_ERR: u32 = 0x0008;
+const ISR_SYSTEM_ERR: u32 = 0x8000;
+/// The causes unmasked: RGE_INTRS without the link change (the worker reads the link), the empty transmit ring and the
+/// timer (neither used).
+const INTRS: u32 = ISR_RX_OK | ISR_RX_ERR | ISR_TX_OK | ISR_TX_ERR | ISR_SYSTEM_ERR;
+const TXCFG: usize = 0x0040;
+const TXCFG_CONFIG: u32 = 0x03000700;
+const TXCFG_HWREV: u32 = 0x7CF00000;
+const RXCFG: usize = 0x0044;
+const RXCFG_ACCEPT: u32 = 0x0000003F; // all physical, matching unicast, multicast, broadcast, runts, errors
+const RXCFG_INDIV: u32 = 0x00000002;
+const RXCFG_MULTI: u32 = 0x00000004;
+const RXCFG_BROAD: u32 = 0x00000008;
+const RXCFG_DESC_V1: u32 = 0x01000000;
+const EECMD: usize = 0x0050;     // 8 bits
+const EECMD_WRITECFG: u8 = 0xC0; // unlocks CFG0-5 and the address
+const CFG1: usize = 0x0052;      // 8 bits, as CFG2 and CFG5
+const CFG1_SPEED_DOWN: u8 = 0x10;
+const CFG2: usize = 0x0053;
+const CFG2_CLKREQ_EN: u8 = 0x80;
+const CFG5: usize = 0x0056;
+const CFG5_PME_STS: u8 = 0x01;
+const TDFNR: usize = 0x0057; // 8 bits
+const TIMERINT0: usize = 0x0058;
+const TIMERINT1: usize = 0x005C;
+const CSIDR: usize = 0x0064; // the PCI Express core's registers: data, and address
+const CSIAR: usize = 0x0068;
+const CSIAR_BYTES: u32 = 0x0000F000;
+const PHYSTAT: usize = 0x006C; // 16 bits
+const PHYSTAT_FDX: u16 = 0x0001;
+const PHYSTAT_LINK: u16 = 0x0002;
+const PHYSTAT_10: u16 = 0x0004;
+const PHYSTAT_100: u16 = 0x0008;
+const PHYSTAT_1000: u16 = 0x0010;
+const PHYSTAT_2500: u16 = 0x0400;
+const PMCH: usize = 0x006F;     // 8 bits
+const INT_CFG1: usize = 0x007A; // 16 bits
+const EPHYAR: usize = 0x0080;   // the PCI Express PHY's registers
+const TIMERINT2: usize = 0x008C;
+const TXSTART: usize = 0x0090; // 16 bits
+const TXSTART_START: u16 = 0x0001;
+const MACOCP: usize = 0x00B0; // the MAC's own registers
+const PHYOCP: usize = 0x00B8; // the PHY's
+/// The four indirect registers' busy bit: set with a write's data and cleared when it is done, set when a read's data is
+/// there. (MACOCP answers at once.)
+const BUSY: u32 = 0x80000000;
+const DLLPR: usize = 0x00D0; // 8 bits
+const DLLPR_PFM_TX10: u8 = 0x40 | 0x80;
+const TWICMD: usize = 0x00D2; // 16 bits
+const TWICMD_LIST_READY: u16 = 0x0200;
+const MCUCMD: usize = 0x00D3; // 8 bits
+const MCUCMD_FIFOS_EMPTY: u8 = 0x20 | 0x10;
+const MCUCMD_IS_OOB: u8 = 0x80;
+const RXDESC_TYPE: usize = 0x00D8; // 8 bits
+const RXDESC_TYPE_DROP_CRC: u8 = 0x01;
+const RXDESC_TYPE_V2: u8 = 0x02;
+const RXMAXSIZE: usize = 0x00DA;  // 16 bits
+const RXMAXSIZE_V2: u16 = 0x8000; // set on the chips with the second receive format
+const INTRMOD: usize = 0x00E2;    // 16 bits
+const INTRMOD_IDLE: u16 = 0x0103;
+const RXLIST_LO: usize = 0x00E4;
+const RXLIST_HI: usize = 0x00E8;
+const REG_F1: usize = 0x00F1; // 8 bits; no name in the source, as the registers below given by their address
+const PPSW: usize = 0x00F2;   // 8 bits
+const PPSW_RXDV_GATE: u8 = 0x08;
+const TIMERINT3: usize = 0x00F4;
+const INTMITI: usize = 0x0A00;
+const ADDR0: usize = 0x19E0; // the station address as it was made
+const ADDR1: usize = 0x19E4;
+const RSS_CTRL: usize = 0x4500;
+const RXQUEUE_CTRL: usize = 0x4800;     // 16 bits
+const EEE_TXIDLE_TIMER: usize = 0x6048; // 16 bits
+
+// ---- PCI configuration space (the PCI Express and power-management capabilities) ----
+
+const PCI_CAP_ID_PM: u8 = 0x01;
+const PM_CSR: u16 = 4;
+const PM_CSR_STATE: u16 = 0x0003;
+const EXP_LNKCTL: u16 = 16;
+const EXP_LNKCTL_ASPM: u16 = 0x0003;
+const EXP_LNKCTL_CLKREQ: u16 = 0x0100;
+/// rge_hw_init's and rge_init's: the uncorrectable errors' status, and the Realtek port logic's latency.
+const CFG_AER_UNCORRECTABLE: u16 = 0x108;
+const CFG_PORT_LOGIC: u16 = 0x70C;
+
+// ---- The PHY (IEEE 802.3 clause 22's registers, at the PHY's own addresses: rge_write_phy) ----
+
+const PHY_BMCR: u16 = 0xA400;
+const BMCR_RESET: u16 = 0x8000;
+const BMCR_AUTOEN: u16 = 0x1000;
+const BMCR_STARTNEG: u16 = 0x0200;
+const PHY_ANAR: u16 = 0xA408;
+const ANAR_10_100: u16 = 0x0100 | 0x0080 | 0x0040 | 0x0020;
+const ANAR_PAUSE: u16 = 0x0800 | 0x0400;
+const PHY_100T2CR: u16 = 0xA412;
+const GTCR_1000: u16 = 0x0200 | 0x0100;
+const PHY_ADV_2500: u16 = 0xA5D4;
+const ADV_2500: u16 = 0x0080;
+const PHY_STATE: u16 = 0xA420; // its low three bits
+const PHY_STATE_SLEEP: u16 = 2;
+const PHY_STATE_UP: u16 = 3;
+
+// The tables below, EPHY_A to PHY_D2, are the register values of OpenBSD's if_rge.c in this driver's own form, and carry
+// its notice:
+//
+//   Copyright (c) 2019, 2020, 2023-2026 Kevin Lo <kevlo@openbsd.org>
+//
+//   Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted,
+//   provided that the above copyright notice and this permission notice appear in all copies.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+//   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+//   INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+//   AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+//   PERFORMANCE OF THIS SOFTWARE.
+
+/// One step of a sequence of settings: register `reg`'s bits of `clear` cleared, then those of `set` set. A `clear` of
+/// all ones is a plain write. PATCH and READ are no registers.
+struct Step {
+    reg: u16;
+    clear: u16;
+    set: u16;
+}
+const ALL: u16 = 0xFFFF;
+/// The PHY's patch mode on (`set` 1) or off.
+const PATCH: u16 = 0;
+/// Register `set` read, for the reading's sake.
+const READ: u16 = 1;
+
+/// rge_phy_config_mac_r25.
+static PHY_A: [Step; 130] = [
+    Step { reg: 0xAD4E, clear: 0, set: 0x0010 },
+    Step { reg: 0xAD16, clear: 0x03FF, set: 0x03FF },
+    Step { reg: 0xAD32, clear: 0x003F, set: 0x0006 },
+    Step { reg: 0xAC08, clear: 0x1000, set: 0x0000 },
+    Step { reg: 0xAC08, clear: 0x0100, set: 0x0000 },
+    Step { reg: 0xACC0, clear: 0x0003, set: 0x0002 },
+    Step { reg: 0xAD40, clear: 0x00E0, set: 0x0040 },
+    Step { reg: 0xAD40, clear: 0x0007, set: 0x0004 },
+    Step { reg: 0xAC14, clear: 0x0080, set: 0x0000 },
+    Step { reg: 0xAC80, clear: 0x0300, set: 0x0000 },
+    Step { reg: 0xAC5E, clear: 0x0007, set: 0x0002 },
+    Step { reg: 0xAD4C, clear: ALL, set: 0x00A8 },
+    Step { reg: 0xAC5C, clear: ALL, set: 0x01FF },
+    Step { reg: 0xAC8A, clear: 0x00F0, set: 0x0030 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8157 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0500 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8159 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0700 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x80A2 },
+    Step { reg: 0xB87E, clear: ALL, set: 0x0153 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x809C },
+    Step { reg: 0xB87E, clear: ALL, set: 0x0153 },
+    Step { reg: 0xA436, clear: ALL, set: 0x81B3 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0043 },
+    Step { reg: 0xA438, clear: ALL, set: 0x00A7 },
+    Step { reg: 0xA438, clear: ALL, set: 0x00D6 },
+    Step { reg: 0xA438, clear: ALL, set: 0x00EC },
+    Step { reg: 0xA438, clear: ALL, set: 0x00F6 },
+    Step { reg: 0xA438, clear: ALL, set: 0x00FB },
+    Step { reg: 0xA438, clear: ALL, set: 0x00FD },
+    Step { reg: 0xA438, clear: ALL, set: 0x00FF },
+    Step { reg: 0xA438, clear: ALL, set: 0x00BB },
+    Step { reg: 0xA438, clear: ALL, set: 0x0058 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0029 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0013 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0009 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0004 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0002 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8257 },
+    Step { reg: 0xA438, clear: ALL, set: 0x020F },
+    Step { reg: 0xA436, clear: ALL, set: 0x80EA },
+    Step { reg: 0xA438, clear: ALL, set: 0x7843 },
+    Step { reg: PATCH, clear: 0, set: 0x0001 },
+    Step { reg: 0xB896, clear: 0x0001, set: 0x0000 },
+    Step { reg: 0xB892, clear: 0xFF00, set: 0x0000 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC091 },
+    Step { reg: 0xB890, clear: ALL, set: 0x6E12 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC092 },
+    Step { reg: 0xB890, clear: ALL, set: 0x1214 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC094 },
+    Step { reg: 0xB890, clear: ALL, set: 0x1516 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC096 },
+    Step { reg: 0xB890, clear: ALL, set: 0x171B },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC098 },
+    Step { reg: 0xB890, clear: ALL, set: 0x1B1C },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC09A },
+    Step { reg: 0xB890, clear: ALL, set: 0x1F1F },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC09C },
+    Step { reg: 0xB890, clear: ALL, set: 0x2021 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC09E },
+    Step { reg: 0xB890, clear: ALL, set: 0x2224 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC0A0 },
+    Step { reg: 0xB890, clear: ALL, set: 0x2424 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC0A2 },
+    Step { reg: 0xB890, clear: ALL, set: 0x2424 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC0A4 },
+    Step { reg: 0xB890, clear: ALL, set: 0x2424 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC018 },
+    Step { reg: 0xB890, clear: ALL, set: 0x0AF2 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC01A },
+    Step { reg: 0xB890, clear: ALL, set: 0x0D4A },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC01C },
+    Step { reg: 0xB890, clear: ALL, set: 0x0F26 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC01E },
+    Step { reg: 0xB890, clear: ALL, set: 0x118D },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC020 },
+    Step { reg: 0xB890, clear: ALL, set: 0x14F3 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC022 },
+    Step { reg: 0xB890, clear: ALL, set: 0x175A },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC024 },
+    Step { reg: 0xB890, clear: ALL, set: 0x19C0 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC026 },
+    Step { reg: 0xB890, clear: ALL, set: 0x1C26 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC089 },
+    Step { reg: 0xB890, clear: ALL, set: 0x6050 },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC08A },
+    Step { reg: 0xB890, clear: ALL, set: 0x5F6E },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC08C },
+    Step { reg: 0xB890, clear: ALL, set: 0x6E6E },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC08E },
+    Step { reg: 0xB890, clear: ALL, set: 0x6E6E },
+    Step { reg: 0xB88E, clear: ALL, set: 0xC090 },
+    Step { reg: 0xB890, clear: ALL, set: 0x6E12 },
+    Step { reg: 0xB896, clear: 0, set: 0x0001 },
+    Step { reg: PATCH, clear: 0, set: 0x0000 },
+    Step { reg: 0xD068, clear: 0, set: 0x2000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x81A2 },
+    Step { reg: 0xA438, clear: 0, set: 0x0100 },
+    Step { reg: 0xB54C, clear: 0xFF00, set: 0xDB00 },
+    Step { reg: 0xA454, clear: 0x0001, set: 0x0000 },
+    Step { reg: 0xA5D4, clear: 0, set: 0x0020 },
+    Step { reg: 0xAD4E, clear: 0x0010, set: 0x0000 },
+    Step { reg: 0xA86A, clear: 0x0001, set: 0x0000 },
+    Step { reg: 0xA442, clear: 0, set: 0x0800 },
+    Step { reg: 0xA424, clear: 0, set: 0x0008 },
+];
+
+/// rge_phy_config_mac_r25b.
+static PHY_B: [Step; 39] = [
+    Step { reg: 0xA442, clear: 0, set: 0x0800 },
+    Step { reg: 0xAC46, clear: 0x00F0, set: 0x0090 },
+    Step { reg: 0xAD30, clear: 0x0003, set: 0x0001 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x80F5 },
+    Step { reg: 0xB87E, clear: ALL, set: 0x760E },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8107 },
+    Step { reg: 0xB87E, clear: ALL, set: 0x360E },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8551 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0800 },
+    Step { reg: 0xBF00, clear: 0xE000, set: 0xA000 },
+    Step { reg: 0xBF46, clear: 0x0F00, set: 0x0300 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8044 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x804A },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8050 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8056 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x805C },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8062 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8068 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x806E },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8074 },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA436, clear: ALL, set: 0x807A },
+    Step { reg: 0xA438, clear: ALL, set: 0x2417 },
+    Step { reg: 0xA4CA, clear: 0, set: 0x0040 },
+    Step { reg: 0xBF84, clear: 0xE000, set: 0xA000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8170 },
+    Step { reg: 0xA438, clear: 0x2700, set: 0xD800 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8015 },
+    Step { reg: 0xB87E, clear: 0, set: 0x0100 },
+    Step { reg: READ, clear: 0, set: 0xB906 },
+    Step { reg: 0xA424, clear: 0, set: 0x0008 },
+];
+
+/// rge_phy_config_mac_r25bp.
+static PHY_BP: [Step; 9] = [
+    Step { reg: 0xA442, clear: 0, set: 0x0800 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8010 },
+    Step { reg: 0xA438, clear: 0x0800, set: 0x0000 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8088 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x9000 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x808F },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x9000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8174 },
+    Step { reg: 0xA438, clear: 0x2000, set: 0x1800 },
+];
+
+/// rge_phy_config_mac_r25d_1.
+static PHY_D1: [Step; 143] = [
+    Step { reg: 0xA442, clear: 0, set: 0x0800 },
+    Step { reg: PATCH, clear: 0, set: 0x0001 },
+    Step { reg: 0xBF96, clear: 0, set: 0x8000 },
+    Step { reg: 0xBF94, clear: 0x0007, set: 0x0005 },
+    Step { reg: 0xBF8E, clear: 0x3C00, set: 0x2800 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x4000 },
+    Step { reg: 0xBCD8, clear: 0, set: 0xC000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x4000 },
+    Step { reg: 0xBC80, clear: 0x001F, set: 0x0004 },
+    Step { reg: 0xBC82, clear: 0, set: 0xE000 },
+    Step { reg: 0xBC82, clear: 0, set: 0x1C00 },
+    Step { reg: 0xBC80, clear: 0x001F, set: 0x0005 },
+    Step { reg: 0xBC82, clear: 0x00E0, set: 0x0040 },
+    Step { reg: 0xBC82, clear: 0, set: 0x001C },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x0000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x8000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x0000 },
+    Step { reg: 0xBD70, clear: 0x0100, set: 0x0000 },
+    Step { reg: 0xA466, clear: 0, set: 0x0002 },
+    Step { reg: 0xA436, clear: ALL, set: 0x836A },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0000 },
+    Step { reg: PATCH, clear: 0, set: 0x0000 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x832C },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0500 },
+    Step { reg: 0xB106, clear: 0x0700, set: 0x0100 },
+    Step { reg: 0xB206, clear: 0x0700, set: 0x0200 },
+    Step { reg: 0xB306, clear: 0x0700, set: 0x0300 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x80CB },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0300 },
+    Step { reg: 0xBCF4, clear: ALL, set: 0x0000 },
+    Step { reg: 0xBCF6, clear: ALL, set: 0x0000 },
+    Step { reg: 0xBC12, clear: ALL, set: 0x0000 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x844D },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0200 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8FEB },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0100 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8FE9 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0600 },
+    Step { reg: 0xAC7E, clear: 0x01FC, set: 0x00B4 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8105 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x7A00 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8117 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x3A00 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8103 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x7400 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8115 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x3400 },
+    Step { reg: 0xAD40, clear: 0x0030, set: 0x0000 },
+    Step { reg: 0xAD66, clear: 0x000F, set: 0x0007 },
+    Step { reg: 0xAD68, clear: 0xF000, set: 0x8000 },
+    Step { reg: 0xAD68, clear: 0x0F00, set: 0x0500 },
+    Step { reg: 0xAD68, clear: 0x000F, set: 0x0002 },
+    Step { reg: 0xAD6A, clear: 0xF000, set: 0x7000 },
+    Step { reg: 0xAC50, clear: ALL, set: 0x01E8 },
+    Step { reg: 0xA436, clear: ALL, set: 0x81FA },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x5400 },
+    Step { reg: 0xA864, clear: 0x00F0, set: 0x00C0 },
+    Step { reg: 0xA42C, clear: 0x00FF, set: 0x0002 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80E1 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0F00 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80DE },
+    Step { reg: 0xA438, clear: 0xF000, set: 0x0700 },
+    Step { reg: 0xA846, clear: 0, set: 0x0080 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80BA },
+    Step { reg: 0xA438, clear: ALL, set: 0x8A04 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80BD },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0xCA00 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80B7 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0xB300 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80CE },
+    Step { reg: 0xA438, clear: ALL, set: 0x8A04 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80D1 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0xCA00 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80CB },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0xBB00 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80A6 },
+    Step { reg: 0xA438, clear: ALL, set: 0x4909 },
+    Step { reg: 0xA436, clear: ALL, set: 0x80A8 },
+    Step { reg: 0xA438, clear: ALL, set: 0x05B8 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8200 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x5800 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8FF1 },
+    Step { reg: 0xA438, clear: ALL, set: 0x7078 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8FF3 },
+    Step { reg: 0xA438, clear: ALL, set: 0x5D78 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8FF5 },
+    Step { reg: 0xA438, clear: ALL, set: 0x7862 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8FF7 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x1400 },
+    Step { reg: 0xA436, clear: ALL, set: 0x814C },
+    Step { reg: 0xA438, clear: ALL, set: 0x8455 },
+    Step { reg: 0xA436, clear: ALL, set: 0x814E },
+    Step { reg: 0xA438, clear: ALL, set: 0x84A6 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8163 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0600 },
+    Step { reg: 0xA436, clear: ALL, set: 0x816A },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0500 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8171 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x1F00 },
+    Step { reg: 0xBC3A, clear: 0x000F, set: 0x0006 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8064 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8067 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x806A },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x806D },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8070 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8073 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8076 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8079 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x807C },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x807F },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0000 },
+    Step { reg: 0xBFA0, clear: 0xFF70, set: 0x5500 },
+    Step { reg: 0xBFA2, clear: ALL, set: 0x9D00 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8165 },
+    Step { reg: 0xA438, clear: 0x0700, set: 0x0200 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8019 },
+    Step { reg: 0xA438, clear: 0, set: 0x0100 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8FE3 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0005 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0000 },
+    Step { reg: 0xA438, clear: ALL, set: 0x00ED },
+    Step { reg: 0xA438, clear: ALL, set: 0x0502 },
+    Step { reg: 0xA438, clear: ALL, set: 0x0B00 },
+    Step { reg: 0xA438, clear: ALL, set: 0xD401 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x2900 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8018 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x1700 },
+    Step { reg: 0xA436, clear: ALL, set: 0x815B },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x1700 },
+    Step { reg: 0xA4E0, clear: 0x8000, set: 0x0000 },
+    Step { reg: 0xA5D4, clear: 0x0020, set: 0x0000 },
+    Step { reg: 0xA654, clear: 0x0800, set: 0x0000 },
+    Step { reg: 0xA430, clear: 0, set: 0x1001 },
+    Step { reg: 0xA442, clear: 0, set: 0x0080 },
+];
+
+/// rge_phy_config_mac_r25d_2.
+static PHY_D2: [Step; 41] = [
+    Step { reg: 0xA442, clear: 0, set: 0x0800 },
+    Step { reg: PATCH, clear: 0, set: 0x0001 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x4000 },
+    Step { reg: 0xBCD8, clear: 0, set: 0xC000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x4000 },
+    Step { reg: 0xBC80, clear: 0x001F, set: 0x0004 },
+    Step { reg: 0xBC82, clear: 0, set: 0xE000 },
+    Step { reg: 0xBC82, clear: 0, set: 0x1C00 },
+    Step { reg: 0xBC80, clear: 0x001F, set: 0x0005 },
+    Step { reg: 0xBC82, clear: 0x00E0, set: 0x0040 },
+    Step { reg: 0xBC82, clear: 0, set: 0x001C },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x0000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x8000 },
+    Step { reg: 0xBCD8, clear: 0xC000, set: 0x0000 },
+    Step { reg: PATCH, clear: 0, set: 0x0000 },
+    Step { reg: 0xAC7E, clear: 0x01FC, set: 0x00B4 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8105 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x7A00 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8117 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x3A00 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8103 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x7400 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8115 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x3400 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8FEB },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0500 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x8FEA },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0x0700 },
+    Step { reg: 0xB87C, clear: ALL, set: 0x80D6 },
+    Step { reg: 0xB87E, clear: 0xFF00, set: 0xEF00 },
+    Step { reg: 0xA5D4, clear: 0x0020, set: 0x0000 },
+    Step { reg: 0xA654, clear: 0x0800, set: 0x0000 },
+    Step { reg: 0xA448, clear: 0x0400, set: 0x0000 },
+    Step { reg: 0xA586, clear: 0x0400, set: 0x0000 },
+    Step { reg: 0xA4E0, clear: 0x8000, set: 0x0000 },
+    Step { reg: 0xA436, clear: ALL, set: 0x8155 },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0200 },
+    Step { reg: 0xA436, clear: ALL, set: 0x815C },
+    Step { reg: 0xA438, clear: 0xFF00, set: 0x0200 },
+    Step { reg: 0xA430, clear: 0, set: 0x1001 },
+    Step { reg: 0xA442, clear: 0, set: 0x0080 },
+];
+
+/// rge_ephy_config_mac_r25.
+static EPHY_A: [Step; 24] = [
+    Step { reg: 0x04, clear: ALL, set: 0xD000 },
+    Step { reg: 0x0A, clear: ALL, set: 0x8653 },
+    Step { reg: 0x23, clear: ALL, set: 0xAB66 },
+    Step { reg: 0x20, clear: ALL, set: 0x9455 },
+    Step { reg: 0x21, clear: ALL, set: 0x99FF },
+    Step { reg: 0x29, clear: ALL, set: 0xFE04 },
+    Step { reg: 0x44, clear: ALL, set: 0xD000 },
+    Step { reg: 0x4A, clear: ALL, set: 0x8653 },
+    Step { reg: 0x63, clear: ALL, set: 0xAB66 },
+    Step { reg: 0x60, clear: ALL, set: 0x9455 },
+    Step { reg: 0x61, clear: ALL, set: 0x99FF },
+    Step { reg: 0x69, clear: ALL, set: 0xFE04 },
+    Step { reg: 0x2A, clear: 0x7000, set: 0x3000 },
+    Step { reg: 0x19, clear: 0x0040, set: 0x0000 },
+    Step { reg: 0x1B, clear: 0, set: 0x0E00 },
+    Step { reg: 0x1B, clear: 0x7000, set: 0x0000 },
+    Step { reg: 0x02, clear: ALL, set: 0x6042 },
+    Step { reg: 0x06, clear: ALL, set: 0x0014 },
+    Step { reg: 0x6A, clear: 0x7000, set: 0x3000 },
+    Step { reg: 0x59, clear: 0x0040, set: 0x0000 },
+    Step { reg: 0x5B, clear: 0, set: 0x0E00 },
+    Step { reg: 0x5B, clear: 0x7000, set: 0x0000 },
+    Step { reg: 0x42, clear: ALL, set: 0x6042 },
+    Step { reg: 0x46, clear: ALL, set: 0x0014 },
+];
+
+/// rge_ephy_config_mac_r25b.
+static EPHY_B: [Step; 10] = [
+    Step { reg: 0x0B, clear: ALL, set: 0xA908 },
+    Step { reg: 0x1E, clear: ALL, set: 0x20EB },
+    Step { reg: 0x22, clear: ALL, set: 0x0023 },
+    Step { reg: 0x02, clear: ALL, set: 0x60C2 },
+    Step { reg: 0x29, clear: ALL, set: 0xFF00 },
+    Step { reg: 0x4B, clear: ALL, set: 0xA908 },
+    Step { reg: 0x5E, clear: ALL, set: 0x28EB },
+    Step { reg: 0x62, clear: ALL, set: 0x0023 },
+    Step { reg: 0x42, clear: ALL, set: 0x60C2 },
+    Step { reg: 0x69, clear: ALL, set: 0xFF00 },
+];
+
+// ---- Chips (rge_attach) ----
+
+const REV_A: u32 = 0x60900000;
+const REV_B: u32 = 0x64100000;
+const REV_BP: u32 = 0x68100000;
+const REV_D1: u32 = 0x68800000;
+const REV_D2: u32 = 0x68900000;
+
+/// Its name, for the log, or null for a chip this driver does not know.
+fn chipName(rev: u32) -> *CChar {
+    let text = match (rev) {
+        REV_A => "RTL8125A\0",
+        REV_B => "RTL8125B\0",
+        REV_BP => "RTL8125BP\0",
+        REV_D1 | REV_D2 => "RTL8125D\0",
+        _ => "\0",
+    };
+    return if (text.length == 1) 0 as *CChar else text.ptr as *CChar;
+}
+
+fn isD(rev: u32) -> bool => rev == REV_D1 || rev == REV_D2;
+
+/// The chips after B have a receive descriptor of their own (RGE_FLAG_RXDESCV2).
+@context(irq)
+fn isV2(rev: u32) -> bool => rev != REV_A && rev != REV_B;
+
+// ---- Descriptors and memory ----
+
+/// Descriptors per ring. The device finds a ring's end by the EOR bit of its last descriptor.
+const RX_RING: u32 = 256;
+const TX_RING: u32 = 128;
+/// A transmit descriptor: command and status, options, the buffer's address, and 16 bytes unused (struct rge_tx_desc).
+/// The first format's receive descriptor is as long; the second's is half that.
+const DESC: usize = 32;
+const RX_DESC_V2: usize = 16;
+const DESC_OWN: u32 = 0x80000000; // the device's
+const DESC_EOR: u32 = 0x40000000; // the ring's last
+const TX_FS: u32 = 0x20000000;    // a frame's first descriptor
+const TX_LS: u32 = 0x10000000;    // and its last
+const TX_ERRSUM: u32 = 0x00800000;
+const RX_LEN_MASK: u32 = 0x00003FFF;
+/// A frame's first and last descriptor in one, and an error, in either format's status word.
+const RX_WHOLE: u32 = 0x02000000 | 0x01000000;
+const RX_ERRSUM: u32 = 0x00100000;
+const RX_WHOLE_V2: u32 = 0x20000000 | 0x10000000;
+const RX_ERRSUM_V2: u32 = 0x00400000;
+const ETHER_CRC_LEN: u32 = 4;
+/// A receive buffer as the device sees it, also the longest frame it accepts (MAXRXPKTLEN): a 1500-byte MTU with a VLAN
+/// tag and the CRC, rounded up to the 8 bytes the buffers must be a multiple of. A cluster holds it.
+const RX_BUF: u32 = 1536;
+const TX_MAX: u32 = 1536;
+/// The shortest frame without its CRC. The driver pads, as rtl8168.cee.
+const TX_MIN: u32 = 60;
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: usize = 16;
+const RX_CHUNKS: usize = 16;
+const TX_CHUNKS: usize = 8;
+/// One allocation for both rings, page aligned (the device needs 256 bytes): receive, then transmit.
+const RX_RING_OFF: usize = 0;
+const TX_RING_OFF: usize = 8192;
+const BLOCK: usize = 12288;
+/// Descriptors taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding
+const LINK_WAIT_POLLS: u32 = 50; // probe waits up to 5 s for autonegotiation before registering
+const ANEG_POLLS: u32 = 170;     // 17 s without a link: negotiate again
+
+/// Why the worker restarts the device.
+const RESET_SYSTEM: u32 = 1;
+const RESET_TX_HUNG: u32 = 2;
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is programmed and its rings may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// The PHY has a link: transmit only then.
+    link: bool;
+    speed: u32;
+    fullDuplex: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    txProd: u32;
+    txCons: u32;
+    txUsed: u32;
+    txStalled: u32;
+    rxCons: u32;
+}
+
+/// One device. Everything but the lock's contents is set by probe before the interrupt or the worker can run, and
+/// only read after.
+struct Rtl {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar: usize;
+    /// The chip's revision, REV_*.
+    rev: u32;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 16];
+    rxDma: [u64; 16];
+    txBuf: [*mut u8; 8];
+    txDma: [u64; 8];
+    vector: i32;
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+struct Link {
+    up: bool;
+    speed: u32;
+    fullDuplex: bool;
+}
+
+// ---- Registers ----
+// tests/host/test_rtl8125.c runs this driver against a simulated device by taking the place of these six functions.
+
+/// A 32-bit register.
+/// Safety: `a.bar` is the memory BAR, mapped by probe before any caller can run and unmapped only after the worker, the
+/// interrupt and the interface are gone; `off` is a register of if_rgereg.h, inside the BAR's 64 KiB.
+@context(irq)
+fn rd32(a: borrow Rtl, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Rtl, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn rd16(a: borrow Rtl, off: usize) -> u16 => unsafe { ((a.bar + off) as *u16).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr16(a: borrow Rtl, off: usize, v: u16) {
+    unsafe { ((a.bar + off) as *mut u16).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn rd8(a: borrow Rtl, off: usize) -> u8 => unsafe { ((a.bar + off) as *u8).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr8(a: borrow Rtl, off: usize, v: u8) {
+    unsafe { ((a.bar + off) as *mut u8).writeVolatile(v); }
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+/// A warning naming the device.
+/// Safety: klog copies its arguments: `fmt` is a static format with one "%s", then one 32-bit value.
+fn warn(a: borrow Rtl, fmt: *CChar, value: u32) {
+    unsafe { klog(KLOG_WARN, fmt, Pci.nameOf(a.pdev), value); }
+}
+
+// ---- Registers behind registers ----
+
+/// Waits up to 20 ms for BUSY in register `off` to be `set`. What it last read; a timeout is the caller's value all the
+/// same, as in the source.
+fn awaitBusy(a: borrow Rtl, off: usize, set: bool) -> u32 {
+    var v: u32 = 0;
+    for (i in 0..20000u32) {
+        delay(1);
+        v = rd32(a, off);
+        if (((v & BUSY) != 0) == set) {
+            break;
+        }
+    }
+    return v;
+}
+
+/// rge_read_mac_ocp and rge_write_mac_ocp: one of the MAC's own registers.
+fn macRead(a: borrow Rtl, reg: u16) -> u16 {
+    wr32(a, MACOCP, ((reg >> 1) as u32) << 16);
+    return truncate<u16>(rd32(a, MACOCP));
+}
+
+fn macWrite(a: borrow Rtl, reg: u16, v: u16) {
+    wr32(a, MACOCP, BUSY | ((reg >> 1) as u32) << 16 | v as u32);
+}
+
+/// Bits of `clear` cleared, then those of `set` set.
+fn macChange(a: borrow Rtl, reg: u16, clear: u16, set: u16) {
+    macWrite(a, reg, (macRead(a, reg) & ~clear) | set);
+}
+
+/// rge_read_phy_ocp and rge_write_phy_ocp: one of the PHY's.
+fn phyRead(a: borrow Rtl, reg: u16) -> u16 {
+    wr32(a, PHYOCP, ((reg >> 1) as u32) << 16);
+    return truncate<u16>(awaitBusy(a, PHYOCP, true));
+}
+
+fn phyWrite(a: borrow Rtl, reg: u16, v: u16) {
+    wr32(a, PHYOCP, BUSY | ((reg >> 1) as u32) << 16 | v as u32);
+    let _ = awaitBusy(a, PHYOCP, false);
+}
+
+fn phyChange(a: borrow Rtl, reg: u16, clear: u16, set: u16) {
+    phyWrite(a, reg, (phyRead(a, reg) & ~clear) | set);
+}
+
+/// rge_read_ephy and rge_write_ephy: one of the PCI Express PHY's.
+fn ephyRead(a: borrow Rtl, reg: u16) -> u16 {
+    wr32(a, EPHYAR, (reg as u32 & 0x7F) << 16);
+    let v = awaitBusy(a, EPHYAR, true);
+    delay(20);
+    return truncate<u16>(v);
+}
+
+fn ephyWrite(a: borrow Rtl, reg: u16, v: u16) {
+    wr32(a, EPHYAR, BUSY | (reg as u32 & 0x7F) << 16 | v as u32);
+    let _ = awaitBusy(a, EPHYAR, false);
+    delay(20);
+}
+
+/// rge_read_csi and rge_write_csi: one of the PCI Express core's.
+fn csiChange(a: borrow Rtl, reg: u32, clear: u32) {
+    wr32(a, CSIAR, reg | CSIAR_BYTES);
+    let _ = awaitBusy(a, CSIAR, true);
+    delay(20);
+    let v = rd32(a, CSIDR) & ~clear;
+    wr32(a, CSIDR, v);
+    wr32(a, CSIAR, BUSY | reg | CSIAR_BYTES);
+    let _ = awaitBusy(a, CSIAR, false);
+    delay(20);
+}
+
+fn set8(a: borrow Rtl, off: usize, bits: u8) {
+    wr8(a, off, rd8(a, off) | bits);
+}
+
+fn clear8(a: borrow Rtl, off: usize, bits: u8) {
+    wr8(a, off, rd8(a, off) & ~bits);
+}
+
+/// A 32-bit configuration register's upper half changed (the bits both callers want are there).
+/// Safety: `a.pdev` is the live device; configuration space may be reached from any context.
+fn cfgChangeHigh(a: borrow Rtl, reg: u16, clear: u16, set: u16) {
+    unsafe {
+        let p = a.pdev as *pci_device;
+        pci_cfg_write16(p, reg + 2, (pci_cfg_read16(p, reg + 2) & ~clear) | set);
+    }
+}
+
+// ---- The PHY ----
+
+/// rge_patch_phy_mcu: the PHY's processor held while settings it uses are changed, or let go.
+fn phyPatch(a: borrow Rtl, on: bool) {
+    phyChange(a, 0xB820, if (on) 0 else 0x0010, if (on) 0x0010 else 0);
+    for (i in 0..1000u32) {
+        if (((phyRead(a, 0xB800) & 0x0040) != 0) == on) {
+            return;
+        }
+        delay(100);
+    }
+    warn(a, "rtl8125: %s: the PHY did not answer to patch mode %u\0".ptr as *CChar, if (on) 1 else 0);
+}
+
+/// A sequence of settings of the PHY's.
+fn phySteps(a: borrow Rtl, steps: Slice<Step>) {
+    for (i in 0..steps.length) {
+        let s = borrow steps[i];
+        if (s.reg == PATCH) {
+            phyPatch(a, s.set != 0);
+        } else if (s.reg == READ) {
+            let _ = phyRead(a, s.set);
+        } else if (s.clear == ALL) {
+            phyWrite(a, s.reg, s.set);
+        } else {
+            phyChange(a, s.reg, s.clear, s.set);
+        }
+    }
+}
+
+/// And of the PCI Express PHY's.
+fn ephySteps(a: borrow Rtl, steps: Slice<Step>) {
+    for (i in 0..steps.length) {
+        let s = borrow steps[i];
+        ephyWrite(a, s.reg, if (s.clear == ALL) s.set else (ephyRead(a, s.reg) & ~s.clear) | s.set);
+    }
+}
+
+/// rge_set_phy_power, on: powered, and up to 100 ms for it to say it runs.
+fn phyPower(a: borrow Rtl) {
+    set8(a, PMCH, 0xC0);
+    phyWrite(a, PHY_BMCR, BMCR_AUTOEN);
+    for (i in 0..100u32) {
+        if ((phyRead(a, PHY_STATE) & 7) == PHY_STATE_UP) {
+            return;
+        }
+        sleepMs(1);
+    }
+}
+
+/// rge_phy_config: the PCI Express PHY's settings, the PHY reset with nothing offered, its settings, and Energy
+/// Efficient Ethernet off. Without rge_phy_config_mcu's patches (see the head of this file). False when the PHY does not
+/// come out of its reset (logged).
+fn phyConfig(a: borrow Rtl) -> bool {
+    if (a.rev == REV_A) {
+        ephySteps(a, EPHY_A[..]);
+    } else if (a.rev == REV_B) {
+        ephySteps(a, EPHY_B[..]);
+    }
+    phyChange(a, PHY_ANAR, ANAR_10_100, 0);
+    phyChange(a, PHY_100T2CR, GTCR_1000, 0);
+    phyChange(a, PHY_ADV_2500, ADV_2500, 0);
+    phyWrite(a, PHY_BMCR, BMCR_RESET | BMCR_AUTOEN | BMCR_STARTNEG);
+    var ready = false;
+    for (i in 0..2500u32) {
+        if ((phyRead(a, PHY_BMCR) & BMCR_RESET) == 0) {
+            ready = true;
+            break;
+        }
+        sleepMs(1);
+    }
+    if (!ready) {
+        warn(a, "rtl8125: %s: the PHY's reset never completed (0x%04x)\0".ptr as *CChar, phyRead(a, PHY_BMCR) as u32);
+        return false;
+    }
+    match (a.rev) {
+        REV_A => { phySteps(a, PHY_A[..]); }
+        REV_B => { phySteps(a, PHY_B[..]); }
+        REV_BP => { phySteps(a, PHY_BP[..]); }
+        REV_D1 => { phySteps(a, PHY_D1[..]); }
+        _ => { phySteps(a, PHY_D2[..]); }
+    }
+    phyChange(a, 0xA5B4, 0x8000, 0);
+    // "Disable EEE."
+    macChange(a, 0xE040, 0x0003, 0);
+    if (a.rev == REV_A) {
+        macChange(a, 0xEB62, 0x0006, 0);
+        phyChange(a, 0xA432, 0x0010, 0);
+    } else {
+        phyChange(a, 0xA432, 0, 0x0010);
+    }
+    phyChange(a, 0xA5D0, 0x0006, 0);
+    phyChange(a, 0xA6D4, 0x0001, 0);
+    phyChange(a, 0xA6D8, 0x0010, 0);
+    phyChange(a, 0xA428, 0x0080, 0);
+    phyChange(a, 0xA4A2, 0x0200, 0);
+    // "Disable advanced EEE."
+    macChange(a, 0xE052, 0x0001, 0);
+    phyChange(a, 0xA442, 0x3000, 0);
+    phyChange(a, 0xA430, 0x8000, 0);
+    return true;
+}
+
+/// rge_ifmedia_upd, automatic: Gigabit Lite off, everything from 10 to 2500 Mb/s offered, and negotiation started.
+fn phyAutoneg(a: borrow Rtl) {
+    phyChange(a, 0xA428, 0x0200, 0);
+    phyChange(a, 0xA5EA, 0x0001, 0);
+    let more = phyRead(a, PHY_ADV_2500);
+    phyWrite(a, PHY_ANAR, ANAR_10_100 | ANAR_PAUSE);
+    phyWrite(a, PHY_100T2CR, GTCR_1000);
+    phyWrite(a, PHY_ADV_2500, more | ADV_2500);
+    phyWrite(a, PHY_BMCR, BMCR_RESET | BMCR_AUTOEN | BMCR_STARTNEG);
+}
+
+/// rge_ifmedia_sts, which reads the MAC's copy of the PHY's state: one register.
+fn phyLink(a: borrow Rtl) -> Link {
+    let s = rd16(a, PHYSTAT);
+    let speed: u32 = if ((s & PHYSTAT_2500) != 0) 2500
+        else if ((s & PHYSTAT_1000) != 0) 1000
+        else if ((s & PHYSTAT_100) != 0) 100
+        else if ((s & PHYSTAT_10) != 0) 10
+        else 0;
+    if (s == 0xFFFF || (s & PHYSTAT_LINK) == 0 || speed == 0) {
+        return Link { up: false, speed: 0, fullDuplex: false };
+    }
+    return Link { up: true, speed: speed, fullDuplex: (s & PHYSTAT_FDX) != 0 || speed == 2500 };
+}
+
+// ---- Bring-up ----
+
+/// rge_reset: no frame accepted, the receive gate shut, the queues drained, and the software reset, which stops both
+/// engines. False when it never completed (logged).
+fn hwReset(a: borrow Rtl) -> bool {
+    wr32(a, RXCFG, rd32(a, RXCFG) & ~RXCFG_ACCEPT);
+    set8(a, PPSW, PPSW_RXDV_GATE);
+    set8(a, COMMAND, CMD_STOPREQ);
+    delay(200);
+    for (i in 0..3000u32) {
+        delay(50);
+        if ((rd8(a, MCUCMD) & MCUCMD_FIFOS_EMPTY) == MCUCMD_FIFOS_EMPTY) {
+            break;
+        }
+    }
+    if (a.rev != REV_A) {
+        for (i in 0..3000u32) {
+            delay(50);
+            if ((rd16(a, INTRMOD) & INTRMOD_IDLE) == INTRMOD_IDLE) {
+                break;
+            }
+        }
+    }
+    wr8(a, COMMAND, rd8(a, COMMAND) & (CMD_TX_ENB | CMD_RX_ENB));
+    wr8(a, COMMAND, CMD_RESET);
+    for (i in 0..100u32) {
+        delay(100);
+        if ((rd8(a, COMMAND) & CMD_RESET) == 0) {
+            return true;
+        }
+    }
+    warn(a, "rtl8125: %s: reset never completed (command 0x%02x)\0".ptr as *CChar, rd8(a, COMMAND) as u32);
+    return false;
+}
+
+/// rge_hw_reset: interrupts masked and acknowledged, the timers off, and the reset.
+fn quiet(a: borrow Rtl) -> bool {
+    wr32(a, IMR, 0);
+    wr32(a, ISR, rd32(a, ISR));
+    wr32(a, TIMERINT0, 0);
+    wr32(a, TIMERINT1, 0);
+    wr32(a, TIMERINT2, 0);
+    wr32(a, TIMERINT3, 0);
+    return hwReset(a);
+}
+
+/// rge_stop's hardware part. Whether the reset completed: if not, DMA may still run, and remove keeps the memory.
+fn hwStop(a: borrow Rtl) -> bool {
+    wr32(a, RXCFG, rd32(a, RXCFG) & ~RXCFG_ACCEPT);
+    let stopped = quiet(a);
+    macChange(a, 0xC0AC, 0x1F80, 0);
+    return stopped;
+}
+
+/// rge_disable_aspm_clkreq.
+fn aspmOff(a: borrow Rtl) {
+    let locked = (rd8(a, EECMD) & EECMD_WRITECFG) != EECMD_WRITECFG;
+    if (locked) {
+        set8(a, EECMD, EECMD_WRITECFG);
+    }
+    clear8(a, CFG2, CFG2_CLKREQ_EN);
+    clear8(a, CFG5, CFG5_PME_STS);
+    if (locked) {
+        clear8(a, EECMD, EECMD_WRITECFG);
+    }
+}
+
+/// Up to 1 ms for the management firmware's list to be ready (rge_exit_oob; it goes on without).
+fn listReady(a: borrow Rtl) {
+    for (i in 0..10u32) {
+        delay(100);
+        if ((rd16(a, TWICMD) & TWICMD_LIST_READY) != 0) {
+            return;
+        }
+    }
+}
+
+/// rge_exit_oob: the chip taken from its management firmware, which answers the network while no driver runs.
+fn exitOob(a: borrow Rtl) -> bool {
+    macWrite(a, 0xC0BC, 0x00FF); // "Disable RealWoW."
+    if (!hwReset(a)) {
+        return false;
+    }
+    clear8(a, MCUCMD, MCUCMD_IS_OOB);
+    macChange(a, 0xE8DE, 0x4000, 0);
+    listReady(a);
+    macWrite(a, 0xC0AA, 0x06BE);
+    macWrite(a, 0xC0A6, (14125 + 1500) >> 4); // rge_get_rx_fifo_full_r25, for a 1500-byte MTU
+    macWrite(a, 0xC01E, 0x5555);
+    listReady(a);
+    if ((macRead(a, 0xD42C) & 0x0100) != 0) {
+        for (i in 0..100u32) {
+            if ((phyRead(a, PHY_STATE) & 7) == PHY_STATE_SLEEP) {
+                break;
+            }
+            sleepMs(1);
+        }
+        macChange(a, 0xD42C, 0x0100, 0);
+        if (a.rev != REV_A) {
+            phyChange(a, 0xA466, 0x0001, 0);
+        }
+        phyChange(a, 0xA468, 0x000A, 0);
+    }
+    return true;
+}
+
+/// rge_chipinit: out of the management firmware's hands, the PHY powered, rge_hw_init's settings, and a reset. The
+/// chip's own processor is left with the program in its ROM, whose hooks for patches are cleared. False when a reset did
+/// not complete (logged).
+fn chipInit(a: borrow Rtl) -> bool {
+    if (!exitOob(a)) {
+        return false;
+    }
+    phyPower(a);
+    aspmOff(a);
+    clear8(a, REG_F1, 0x80);
+    if (isD(a.rev)) {
+        macChange(a, 0xD434, 0, 0x0002);
+    }
+    macChange(a, 0xD40A, 0x0010, 0); // "Disable UPS."
+    aspmOff(a);
+    macWrite(a, 0xFC48, 0);
+    for (k in 0..16u16) {
+        macWrite(a, 0xFC28 + 2 * k, 0);
+    }
+    sleepMs(3);
+    macWrite(a, 0xFC26, 0);
+    if (a.rev == REV_A && phyRead(a, 0xC416) != 0x0500) { // rge_disable_phy_ocp_pwrsave
+        phyPatch(a, true);
+        phyWrite(a, 0xC416, 0);
+        phyWrite(a, 0xC416, 0x0500);
+        phyPatch(a, false);
+    }
+    cfgChangeHigh(a, CFG_AER_UNCORRECTABLE, 0, 0x0010);
+    return quiet(a);
+}
+
+/// The rings as rge_tx_list_init and rge_rx_list_init leave them: transmit descriptors the driver's, every receive
+/// descriptor the device's with its buffer, each ring's last marked. Called with the device stopped.
+/// Safety: the block and the buffers were allocated by allocDma and live until remove frees them; the device is
+/// stopped, so nothing else writes the rings.
+fn ringsInit(a: borrow Rtl, r: borrow mut Rings) {
+    unsafe { SliceMut.fromRaw(a.block, BLOCK).fill(0); }
+    for (i in 0..RX_RING) {
+        rxGive(a, i);
+    }
+    for (i in 0..TX_RING) {
+        unsafe { (txDesc(a, i).add(8) as *mut u64).writeVolatile(slotDma(a.txDma[..], i)); }
+    }
+    r.txProd = 0;
+    r.txCons = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.rxCons = 0;
+}
+
+/// rge_init's programming, after chipInit and phyConfig, in its order, for one queue each way and one vector. The engines
+/// stay off and interrupts masked: hwStart, once the PHY negotiates, and enableInterrupts.
+/// Safety: `a.pdev` is the live device.
+fn hwProgram(a: borrow Rtl) {
+    let m = a.nif.mac;
+    let v2 = isV2(a.rev);
+    set8(a, EECMD, EECMD_WRITECFG);
+    wr32(a, MAC0, (m[0] as u32) | ((m[1] as u32) << 8) | ((m[2] as u32) << 16) | ((m[3] as u32) << 24));
+    wr32(a, MAC4, (m[4] as u32) | ((m[5] as u32) << 8));
+    clear8(a, REG_F1, 0x80);
+    aspmOff(a);
+    wr16(a, EEE_TXIDLE_TIMER, 1500 + 14 + 32);
+
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+    wr32(a, RXLIST_LO, lo32(a.blockDma + RX_RING_OFF as u64));
+    wr32(a, RXLIST_HI, hi32(a.blockDma + RX_RING_OFF as u64));
+    wr32(a, TXLIST_LO, lo32(a.blockDma + TX_RING_OFF as u64));
+    wr32(a, TXLIST_HI, hi32(a.blockDma + TX_RING_OFF as u64));
+    let rxcfg: u32 = if (a.rev == REV_A) 0x40000400 | RXCFG_DESC_V1
+        else if (a.rev == REV_B) 0x40000C00 | RXCFG_DESC_V1
+        else 0x40200C00;
+    wr32(a, RXCFG, rxcfg);
+    wr32(a, TXCFG, TXCFG_CONFIG);
+    cfgChangeHigh(a, CFG_PORT_LOGIC, 0x3F00, 0x2700);
+    if (!v2) {
+        wr16(a, 0x0382, 0x221B);
+    }
+    wr32(a, RSS_CTRL, 0);
+    wr16(a, RXQUEUE_CTRL, rd16(a, RXQUEUE_CTRL) & ~0x001C);
+    clear8(a, CFG1, CFG1_SPEED_DOWN);
+    macWrite(a, 0xC140, 0xFFFF);
+    macWrite(a, 0xC142, 0xFFFF);
+    macChange(a, 0xEB58, 0, 0x0001);
+    if (v2) {
+        set8(a, RXDESC_TYPE, RXDESC_TYPE_V2);
+        clear8(a, RXDESC_TYPE, RXDESC_TYPE_DROP_CRC);
+    }
+    macChange(a, 0xE614, 0x0700, if (a.rev == REV_B) 0x0200 else 0x0300);
+    macChange(a, 0xE63E, 0x0C00, 0);
+    macChange(a, 0xE63E, 0x0030, 0x0020);
+    macChange(a, 0xC0B4, 0x0001, 0);
+    macChange(a, 0xC0B4, 0, 0x0001);
+    macChange(a, 0xC0B4, 0, 0x000C);
+    macChange(a, 0xEB6A, 0x00FF, 0x0033);
+    macChange(a, 0xEB50, 0x03E0, 0x0040);
+    macChange(a, 0xE056, 0x00F0, 0);
+    wr8(a, TDFNR, 0x10);
+    macChange(a, 0xE040, 0x1000, 0);
+    macChange(a, 0xEA1C, 0x0003, 0x0001);
+    macWrite(a, 0xE0C0, if (isD(a.rev)) 0x4403 else 0x4400);
+    macChange(a, 0xE052, 0, 0x0060);
+    macChange(a, 0xE052, 0x0088, 0);
+    macChange(a, 0xD430, 0x0FFF, 0x045F);
+    set8(a, DLLPR, DLLPR_PFM_TX10);
+    set8(a, PPSW, 0x40);
+    if (a.rev == REV_A) {
+        set8(a, MCUCMD, 0x01);
+    }
+    macChange(a, 0xE080, 0x0002, 0); // "Disable EEE plus."
+    macChange(a, 0xEA1C, 0x0004, 0);
+    macChange(a, 0xEB54, 0, 0x0001); // "Clear tcam entries."
+    delay(1);
+    macChange(a, 0xEB54, 0x0001, 0);
+    wr16(a, 0x1880, rd16(a, 0x1880) & ~0x0030);
+
+    // One vector, no moderation.
+    if (a.rev != REV_A) {
+        clear8(a, INT_CFG0, INT_CFG0_EN | (if (v2) INT_CFG0_AUTO_CLEAR_IMR else 0));
+    }
+    wr32(a, TIMERINT0, 0);
+    wr32(a, TIMERINT1, 0);
+    wr32(a, TIMERINT2, 0);
+    wr32(a, TIMERINT3, 0);
+    for (i in 0..if (a.rev == REV_B) 32usize else 64) {
+        wr32(a, INTMITI + 4 * i, 0);
+    }
+    if (a.rev == REV_B) {
+        clear8(a, INT_CFG0, INT_CFG0_BYPASS);
+        wr16(a, INT_CFG1, 0);
+    }
+    wr16(a, INTRMOD, 0);
+    macChange(a, 0xC0AC, 0, 0x1F80);
+    macWrite(a, 0xE098, 0xC302);
+    macChange(a, 0xE032, 0x0003, 0);
+    csiChange(a, 0x98, 0x0000FF00);
+    macChange(a, 0xE092, 0x00FF, 0);
+    if (isD(a.rev)) {
+        macChange(a, 0xD3F0, 0x0001, 0);
+        macChange(a, 0xD3F2, 0x0001, 0);
+        macChange(a, 0xE85A, 0x0040, 0);
+    }
+    wr16(a, RXMAXSIZE, truncate<u16>(RX_BUF) | (if (v2) RXMAXSIZE_V2 else 0));
+    clear8(a, PPSW, PPSW_RXDV_GATE);
+    // Frames for this address, broadcast and every multicast (IPv6 neighbour discovery needs multicast).
+    wr32(a, RXCFG, rxcfg | RXCFG_INDIV | RXCFG_MULTI | RXCFG_BROAD);
+    wr32(a, MAR0, 0xFFFFFFFF);
+    wr32(a, MAR4, 0xFFFFFFFF);
+    aspmOff(a);
+    clear8(a, EECMD, EECMD_WRITECFG);
+    delay(10);
+}
+
+/// Both engines on.
+fn hwStart(a: borrow Rtl) {
+    wr8(a, COMMAND, CMD_TX_ENB | CMD_RX_ENB);
+}
+
+/// rge_setup_intr, without the timer.
+fn enableInterrupts(a: borrow Rtl) {
+    wr32(a, ISR, 0xFFFFFFFF);
+    wr32(a, IMR, INTRS);
+}
+
+// ---- The link ----
+
+/// Takes the PHY's state into the shared state. Returns whether it changed. From probe (before the worker exists) and
+/// the worker, never both at once.
+fn linkUpdate(a: borrow Rtl) -> bool {
+    let l = phyLink(a);
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (l.up == r.link && l.speed == r.speed && l.fullDuplex == r.fullDuplex) {
+        return false;
+    }
+    r.link = l.up;
+    r.speed = l.speed;
+    r.fullDuplex = l.fullDuplex;
+    r.txStalled = 0;
+    return true;
+}
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Rtl) {
+    var up = false;
+    var speed: u32 = 0;
+    var fdx = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        up = r.link;
+        speed = r.speed;
+        fdx = r.fullDuplex;
+    }
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    if (up) {
+        unsafe {
+            klog(
+                KLOG_INFO, "rtl8125: %s: link up, %u Mb/s, %s duplex\0".ptr as *CChar, name, speed,
+                (if (fdx) "full\0" else "half\0").ptr as *CChar,
+            );
+        }
+    } else {
+        unsafe { klog(KLOG_INFO, "rtl8125: %s: link down\0".ptr as *CChar, name); }
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Receive descriptor `i`: 16 bytes in the second format, 32 in the first.
+/// Safety: `i` < RX_RING, so the descriptor lies in the block before TX_RING_OFF.
+@context(irq)
+fn rxDesc(a: borrow Rtl, i: u32) -> *mut u8 =>
+    unsafe { a.block.add(RX_RING_OFF + i as usize * (if (isV2(a.rev)) RX_DESC_V2 else DESC)) };
+
+/// Its command and status word: the last of either format, with the options before it.
+/// Safety: rxDesc's; the word is inside the descriptor.
+@context(irq)
+fn rxStatus(a: borrow Rtl, i: u32) -> *mut u8 => unsafe { rxDesc(a, i).add(if (isV2(a.rev)) 12 else 28) };
+
+/// Transmit descriptor `i`.
+/// Safety: `i` < TX_RING, so the descriptor lies in the block after TX_RING_OFF.
+@context(irq)
+fn txDesc(a: borrow Rtl, i: u32) -> *mut u8 => unsafe { a.block.add(TX_RING_OFF + i as usize * DESC) };
+
+/// Buffer `i` of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn slot(chunks: Slice<*mut u8>, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { chunks[k / SLOTS_PER_CHUNK].add((k % SLOTS_PER_CHUNK) * SLOT) };
+}
+
+@context(irq)
+fn slotDma(chunks: Slice<u64>, i: u32) -> u64 {
+    let k = i as usize;
+    return chunks[k / SLOTS_PER_CHUNK] + ((k % SLOTS_PER_CHUNK) * SLOT) as u64;
+}
+
+/// Gives receive descriptor `i` (back) to the device (rge_newbuf). The device has written over the buffer's address when
+/// it gave the descriptor to the driver, so that goes in each time.
+/// Safety: rxDesc's; the command word is written last, with release ordering, after the rest.
+@context(irq)
+fn rxGive(a: borrow Rtl, i: u32) {
+    let status = rxStatus(a, i);
+    let eor = if (i == RX_RING - 1) DESC_EOR else 0;
+    unsafe {
+        (rxDesc(a, i).add(if (isV2(a.rev)) 0 else 16) as *mut u64).writeVolatile(slotDma(a.rxDma[..], i));
+        (status.sub(4) as *mut u32).writeVolatile(0);
+        Ptr.toBorrow(status as *AtomicU32).storeWith(DESC_OWN | eor | RX_BUF, StoreOrdering.Release);
+    }
+}
+
+/// One received frame (rge_rxeof): its descriptor's status. A good frame in one buffer is copied into a fresh cluster and
+/// handed up without its CRC; the buffer stays where it is.
+/// Safety: `i` < RX_RING and a buffer holds RX_BUF bytes, at least `length`; a cluster has MCLBYTES - NET_HEADROOM bytes
+/// after its data pointer, more than RX_BUF; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Rtl, open: bool, i: u32, status: u32) {
+    let stats = borrow a.nif.stats;
+    let v2 = isV2(a.rev);
+    if ((status & (if (v2) RX_ERRSUM_V2 else RX_ERRSUM)) != 0) {
+        stats.rx_errors.fetchAdd(1);
+        return;
+    }
+    let bytes = status & RX_LEN_MASK;
+    let ends = if (v2) RX_WHOLE_V2 else RX_WHOLE;
+    let whole = (status & ends) == ends;
+    if (!open || !whole || bytes < ETH_HLEN + ETHER_CRC_LEN || bytes > RX_BUF) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame split over buffers (no jumbo frames)
+        return;
+    }
+    let length = bytes - ETHER_CRC_LEN;
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize)
+            .copyFrom(Slice.fromRaw(slot(a.rxBuf[..], i) as *u8, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// rge_rxeof: the descriptors the device has finished, oldest first, at most RX_BUDGET, each given back at once. Whether
+/// it stopped at the budget, so there may be more.
+/// Safety: rxDesc's; rxCons < RX_RING.
+@context(irq)
+fn rxProcess(a: borrow Rtl, r: borrow mut Rings) -> bool {
+    for (n in 0..RX_BUDGET) {
+        let i = r.rxCons;
+        let status = unsafe { Ptr.toBorrow(rxStatus(a, i) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+        if ((status & DESC_OWN) != 0) {
+            return false;
+        }
+        deliver(a, r.rxOpen, i, status);
+        rxGive(a, i);
+        r.rxCons = (i + 1) % RX_RING;
+    }
+    return true;
+}
+
+/// rge_txeof: descriptors the device has given back are done; their buffers are reused, never freed. If some are still
+/// its own, the transmit request is repeated (rge_txeof's rge_txstart).
+/// Safety: txDesc's; txCons < TX_RING.
+@context(irq)
+fn txReclaim(a: borrow Rtl, r: borrow mut Rings) {
+    while (r.txUsed > 0) {
+        let status = unsafe { Ptr.toBorrow(txDesc(a, r.txCons) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+        if ((status & DESC_OWN) != 0) {
+            wr16(a, TXSTART, TXSTART_START);
+            return;
+        }
+        if ((status & TX_ERRSUM) != 0) {
+            let stats = borrow a.nif.stats;
+            stats.tx_errors.fetchAdd(1);
+        }
+        r.txCons = (r.txCons + 1) % TX_RING;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// The interface's transmit: the frame is copied into its descriptor's buffer, padded, and the descriptor given to the
+/// device (rge_encap, rge_txstart). Consumes the packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Rtl, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn rtlTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Rtl) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (r.txUsed == TX_RING) {
+                txReclaim(a, r);
+            }
+            if (r.txUsed == TX_RING) {
+                rc = -ENOBUFS;
+            } else {
+                txPut(a, r.txProd, m, total);
+                r.txProd = (r.txProd + 1) % TX_RING;
+                r.txUsed += 1;
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into transmit buffer `i`, pads it with zeros, and gives descriptor `i` to the
+/// device.
+/// Safety: `total` <= TX_MAX, the sum of the chain's lengths, so the copies stay inside the SLOT-byte buffer; descriptor
+/// `i` is the driver's (the caller counts them).
+@context(irq)
+fn txPut(a: borrow Rtl, i: u32, m: *mut mbuf, total: u32) {
+    let buffer = slot(a.txBuf[..], i);
+    var at: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(at), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            at += n;
+        }
+        c = part.next;
+    }
+    var length = total;
+    if (length < TX_MIN) {
+        unsafe { SliceMut.fromRaw(buffer.add(at), (TX_MIN - length) as usize).fill(0); }
+        length = TX_MIN;
+    }
+    let d = txDesc(a, i);
+    let eor = if (i == TX_RING - 1) DESC_EOR else 0;
+    unsafe {
+        (d.add(4) as *mut u32).writeVolatile(0); // no VLAN tag, no checksum offload
+        Ptr.toBorrow(d as *AtomicU32)
+            .storeWith(DESC_OWN | eor | TX_FS | TX_LS | length, StoreOrdering.Release);
+        dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL);
+    }
+    wr16(a, TXSTART, TXSTART_START);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn rtlRelease(nif: *mut netif) {
+    let state: Box<Rtl, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Rtl) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_RING (a statistic).
+/// Safety: as rtlTransmit; `capacity` is the caller's.
+@callback
+fn rtlTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Rtl) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_RING); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: rtlTransmit, release: rtlRelease, tx_pending: rtlTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// The MSI handler (rge_intr): interrupts masked, the causes acknowledged, the rings taken, and again while there are
+/// more, then interrupts on. The status is read until it is clear before they are, so that a cause that came meanwhile is
+/// not left without an interrupt. A system error (a PCI error) leaves them masked and the worker restarts the device.
+/// Safety: registered by probe with the device's Rtl, which outlives the vector (remove disables MSI and waits for the
+/// handler before the state can go).
+@callback
+@context(irq)
+fn rtlIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Rtl) };
+    wr32(a, IMR, 0);
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted, which unmasks them again if it should
+    }
+    var more = false;
+    for (round in 0..IRQ_ROUNDS) {
+        let status = rd32(a, ISR);
+        if (status == 0xFFFFFFFF || ((status & INTRS) == 0 && !more)) {
+            break; // nothing left, or a device that has gone away
+        }
+        wr32(a, ISR, status);
+        if ((status & ISR_SYSTEM_ERR) != 0) {
+            r.reset = RESET_SYSTEM;
+            return;
+        }
+        more = rxProcess(a, r);
+        txReclaim(a, r);
+    }
+    wr32(a, IMR, INTRS);
+    let _ = rd32(a, ISR); // the write above reaches the device
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_SYSTEM => "PCI system error\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device after an error (rge_init from rge_watchdog): stopped, brought up again from the start, the rings
+/// started over (what was queued to send is lost), programmed again. The PHY negotiates its link anew. A device that no
+/// longer answers ("fallen off the bus") is left stopped.
+/// Safety: from the worker; `a.vector` is the device's MSI vector, which probe got.
+fn restart(a: borrow Rtl, reason: u32) {
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.reset = 0;
+    }
+    if (rd32(a, TXCFG) == 0xFFFFFFFF) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "rtl8125: %s: %s, and the device does not answer; stopped\0".ptr as *CChar, name,
+                resetReason(reason),
+            );
+        }
+        return;
+    }
+    unsafe {
+        klog(KLOG_WARN, "rtl8125: %s: %s; restarting the device\0".ptr as *CChar, name, resetReason(reason));
+    }
+    let stopped = hwStop(a);
+    unsafe { synchronize_irq(truncate<u32>(a.vector)); }
+    if (!stopped) {
+        return; // its DMA may still run: the rings are left alone, and the device stopped (hwReset has logged it)
+    }
+    if (!chipInit(a) || !phyConfig(a)) {
+        return; // logged
+    }
+    {
+        var guard = a.state.lock();
+        ringsInit(a, guard.data());
+    }
+    hwProgram(a);
+    phyAutoneg(a);
+    hwStart(a);
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    enableInterrupts(a);
+}
+
+/// One pass of the worker: the link, the rings (an interrupt that was not delivered loses nothing for longer than a
+/// pass), the transmit watchdog and a restart owed. `down` counts passes without a link.
+fn poll(a: borrow Rtl, down: borrow mut u32) {
+    if (linkUpdate(a)) {
+        logLink(a);
+    }
+    var reset: u32 = 0;
+    var negotiate = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+                if (r.txStalled >= TX_HUNG_POLLS && r.reset == 0) {
+                    r.reset = RESET_TX_HUNG;
+                }
+            }
+            down = if (r.link) 0 else down.saturatingAdd(1);
+            negotiate = down >= ANEG_POLLS;
+        }
+        reset = r.reset;
+    }
+    if (reset != 0) {
+        restart(a, reset);
+    } else if (negotiate) {
+        down = 0;
+        if (rd32(a, TXCFG) != 0xFFFFFFFF) { // still on the bus
+            phyAutoneg(a);
+        }
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Rtl, which remove keeps until thread_join has returned.
+@callback
+fn rtlWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Rtl) };
+    var down: u32 = 0;
+    while (a.stopping.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopping.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        poll(a, mut down);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeRtl(pdev: *mut pci_device) -> Result<Box<Rtl, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("rtl8125\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        speed: 0,
+        fullDuplex: false,
+        reset: 0,
+        txProd: 0,
+        txCons: 0,
+        txUsed: 0,
+        txStalled: 0,
+        rxCons: 0,
+    })?;
+    return Box.createIn(KernelHeap {}, Rtl {
+        pdev: pdev,
+        bar: 0,
+        rev: 0, // until start reads it
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 16],
+        rxDma: [0; 16],
+        txBuf: [0 as *mut u8; 8],
+        txDma: [0; 8],
+        vector: -1,
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The rings' memory: the descriptor block and the buffers. False when any is missing.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocDma(a: borrow mut Rtl) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(dev, BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    if (a.block.isNull()) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (its engines stopped, or never started).
+fn freeDma(a: borrow mut Rtl) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Rtl) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Configuration space before anything else: the function in D0, and ASPM and CLKREQ off on its link (rge_attach).
+/// Safety: `pdev` is the live device being probed.
+unsafe fn setupPci(pdev: *mut pci_device) {
+    let p = pdev as *pci_device;
+    let pm = pci_find_capability(p, PCI_CAP_ID_PM, 0) as u16;
+    if (pm != 0) {
+        let csr = pci_cfg_read16(p, pm + PM_CSR);
+        if ((csr & PM_CSR_STATE) != 0) {
+            pci_cfg_write16(p, pm + PM_CSR, csr & ~PM_CSR_STATE);
+            sleepMs(10); // PCI power management: 10 ms from D3hot to D0
+        }
+    }
+    let exp = pci_find_capability(p, PCI_CAP_ID_EXP, 0) as u16;
+    if (exp != 0) {
+        let ctl = pci_cfg_read16(p, exp + EXP_LNKCTL);
+        pci_cfg_write16(p, exp + EXP_LNKCTL, ctl & ~(EXP_LNKCTL_ASPM | EXP_LNKCTL_CLKREQ));
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Rtl) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    setupPci(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 64) != 0) {
+        klog(KLOG_ERROR, "rtl8125: %s: no 64-bit DMA\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    // BAR0 is the I/O window; the registers are BAR2, or BAR1.
+    a.bar = pci_map_bar(pdev, 2);
+    if (a.bar == 0) {
+        a.bar = pci_map_bar(pdev, 1);
+    }
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "rtl8125: %s: no memory BAR to map\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    let txcfg = rd32(a, TXCFG);
+    a.rev = txcfg & TXCFG_HWREV;
+    let chip = chipName(a.rev);
+    if (chip.isNull()) {
+        klog(KLOG_ERROR, "rtl8125: %s: unknown chip (TXCFG 0x%08x)\0".ptr as *CChar, name, txcfg);
+        // No reset was asked of it, so nothing of this driver's runs on it: undo must not touch the registers.
+        device_unmap_mmio(a.bar);
+        a.bar = 0;
+        return -ENODEV;
+    }
+    // rge_get_macaddr: the address as it was made, not one a driver before this may have written.
+    let low = rd32(a, ADDR0);
+    let high = rd16(a, ADDR1);
+    let mac: [u8; 6] = [
+        truncate<u8>(low), truncate<u8>(low >> 8), truncate<u8>(low >> 16), truncate<u8>(low >> 24),
+        truncate<u8>(high), truncate<u8>(high >> 8),
+    ];
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        any |= mac[i];
+    }
+    if (any == 0 || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "rtl8125: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+
+    {
+        let b = Ptr.toBorrow(raw as *Rtl);
+        if (!hwStop(b) || !chipInit(b) || !phyConfig(b)) {
+            return -EIO; // logged
+        }
+    }
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "rtl8125: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    a.vector = pci_msi_enable(pdev, rtlIrq, raw as *mut void, "rtl8125\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        klog(KLOG_ERROR, "rtl8125: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, a.vector);
+        return a.vector;
+    }
+
+    let a2 = Ptr.toBorrow(raw as *Rtl);
+    {
+        var guard = a2.state.lock();
+        ringsInit(a2, guard.data());
+    }
+    hwProgram(a2);
+    phyAutoneg(a2);
+    hwStart(a2);
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    for (i in 0..LINK_WAIT_POLLS) {
+        let _ = linkUpdate(a2);
+        {
+            var guard = a2.state.lock();
+            if (guard.data().link) {
+                break;
+            }
+        }
+        thread_sleep_ns(POLL_NS);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;               // no offloads
+    {
+        var guard = b.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    let a3 = Ptr.toBorrow(raw as *Rtl);
+    enableInterrupts(a3);
+    klog(
+        KLOG_INFO, "rtl8125: %s: %s (TXCFG 0x%08x) is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar,
+        name, chip, txcfg, borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32,
+        mac[3] as u32, mac[4] as u32, mac[5] as u32, a3.vector,
+    );
+    logLink(a3);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "rtl8125: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(rtlWorker, raw as *mut void, "rtl8125\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "rtl8125: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Rtl) {
+    let a = Ptr.toBorrowMut(raw);
+    var idle = true;
+    if (a.bar != 0) {
+        idle = hwStop(Ptr.toBorrow(raw as *Rtl));
+    }
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        freeDma(a);
+    } else {
+        device_retain_dma(Pci.deviceOf(pdev)); // the engines did not stop: never probe it again (U14)
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn rtlProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeRtl(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Rtl, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (rtlRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Rtl.
+@callback
+fn rtlRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Rtl;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Rtl) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    a.stopping.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    let idle = hwStop(a);
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // Engines still running: the memory stays theirs, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "rtl8125: %s: retaining RX/TX DMA: the engines did not stop\0".ptr as *CChar,
+                Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    freeDma(unsafe { Ptr.toBorrowMut(raw) });
+    unsafe {
+        device_unmap_mmio(a.bar);
+        // The creator's reference; rtlRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [pci_id; 3] = [
+    pci_id { vendor: VENDOR_REALTEK, device: RTL8125 },
+    pci_id { vendor: VENDOR_REALTEK, device: E3000 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "rtl8125\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: rtlProbe,
+    remove: rtlRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("rtl8125_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("rtl8125_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}
