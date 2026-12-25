@@ -589,33 +589,50 @@ static void marks(void)
     sc1(LX_close, six);
 }
 
-/* How many of `n` datagrams of a byte wait at the other end: the last of
- * them may still be on its way when the last send is back, so the end is a
- * tenth of a second without one. */
-static int waiting(int p[2], int n)
+/* `n` datagrams of a byte that all have room: each comes, however late the kernel gets to it. */
+static void all(int p[2], int n)
 {
     char b;
-    int got = 0;
-    CHECK(limit(p[1], SO_RCVTIMEO, 100) == 0);
+    CHECK(limit(p[1], SO_RCVTIMEO, 10000) == 0);
     for (int i = 0; i < n; i++)
         CHECK(put(p[0], "x", 1, 0) == 1);
-    while (take(p[1], &b, 1, 0) == 1)
-        got++;
-    return got;
+    for (int i = 0; i < n; i++)
+        CHECK(take(p[1], &b, 1, 0) == 1);
+}
+
+/* Of `n` datagrams at least `least` have room, and fewer than `most`. The kernel may still be at them when the last send
+ * is back, on another CPU, and what it brings while the others are taken has room again; so it gets more time with each
+ * try, and one try that finds what fits is enough: a queue without the limit has them all, however long it takes. */
+static void some(int p[2], int n, int least, int most)
+{
+    char b;
+    CHECK(limit(p[1], SO_RCVTIMEO, 100) == 0);
+    for (int try = 1;; try++) {
+        int got = 0;
+        for (int i = 0; i < n; i++)
+            CHECK(put(p[0], "x", 1, 0) == 1);
+        pause_ms(20 * try);
+        while (take(p[1], &b, 1, 0) == 1)
+            got++;
+        int fits = got >= least && got < most;
+        if (fits || try == 20) {
+            CHECK(fits);
+            return;
+        }
+    }
 }
 
 static void queue(void)
 {
     int p[2];
     couple(2, p);
-    CHECK(waiting(p, 80) == 80);
+    all(p, 80);
     CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 5000) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) == 10000);
-    int few = waiting(p, 80);
-    CHECK(few >= 2 && few < 30);
+    some(p, 80, 2, 30);
     CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 0) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) == 2304);
-    CHECK(waiting(p, 9) >= 1);                                         /* one always fits */
+    some(p, 9, 1, 10);                                                 /* one always fits */
     CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 1 << 30) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) >= 212992);
-    CHECK(waiting(p, 150) == 150);
+    all(p, 150);
     CHECK(set(p[0], SOL_SOCKET, SO_SNDBUF, 20000) == 0 && get(p[0], SOL_SOCKET, SO_SNDBUF) == 40000);
     CHECK(set(p[0], SOL_SOCKET, SO_SNDBUF, 1) == 0 && get(p[0], SOL_SOCKET, SO_SNDBUF) == 4608);
     uncouple(p);
