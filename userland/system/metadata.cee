@@ -1,0 +1,529 @@
+// metadata.cee - What a cloud tells its machine: its instance's id and name, its owner's SSH keys and user-data, from the
+// settings service that a cloud has at 169.254.169.254 (docs/userland/design.md, "First boot without a console").
+// Linked into cosmo-seed (cosmo-seed.cee), which has the sockets and applies what is read, and for the host test into
+// tests/host/test_metadata.c; both declare the exports below themselves.
+//
+// Which cloud a machine is in is what its firmware says (/sys/class/dmi/id): the service is asked for only there. On any
+// other network that address is nobody's, or anybody's who sits on it, and who answers there would get to log in.
+//
+// Here are the requests and the answers: HTTP/1.1, one request to a connection, a body by its length, in chunks or to the
+// connection's end. The answers are the cloud's, but every length in one is held to what came. No allocation: the token
+// and the source are statics (a program is one thread).
+
+@header("errno.h", "string.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    @cvalue("ENOENT")
+    const ENOENT: i32 = 2;
+    @cvalue("EIO")
+    const EIO: i32 = 5;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EFBIG")
+    const EFBIG: i32 = 27;
+}
+
+/// The clouds, by their number here.
+const NOWHERE: i32 = 0;
+const AMAZON: i32 = 1;
+const GOOGLE: i32 = 2;
+const DIGITALOCEAN: i32 = 3;
+const OPENSTACK: i32 = 4; // which has Amazon's paths, without its token
+
+/// What metadata_text can be asked for.
+const ID: i32 = 0;
+const HOSTNAME: i32 = 1;
+const USER_DATA: i32 = 2;
+
+/// One exchange with the service: sends `length` bytes of request on a new connection, and what comes until its end, or
+/// until metadata_whole says that it is whole, into `reply`. The reply's length, or a negative errno.
+/// Safety: none; it reads nothing.
+@callback
+unsafe fn noExchange(ctx: *mut void, request: *u8, length: usize, reply: *mut u8, room: usize) -> i64 => -1;
+
+struct Service {
+    cloud: i32;
+    exchange: extern "C" fn(*mut void, *u8, usize, *mut u8, usize) -> i64;
+    ctx: *mut void;
+    token: [u8; 256];
+    tokenLength: usize;
+}
+
+static mut SERVICE: Service =
+    Service { cloud: 0, exchange: noExchange, ctx: 0 as *mut void, token: [0; 256], tokenLength: 0 };
+
+/// Safety: a program is one thread; nothing else holds it.
+unsafe fn service() -> borrow mut(static) Service => Ptr.toBorrowMut(borrow mut SERVICE as *mut Service);
+
+/// A terminated string's bytes.
+/// Safety: `s` is a terminated string.
+unsafe fn cBytes(s: *CChar) -> Slice<static, u8> => Slice.fromRaw(s as *u8, strlen(s));
+
+fn lower(c: u8) -> u8 => if (c >= 'A' as u8 && c <= 'Z' as u8) c + 32 else c;
+
+fn isBlank(c: u8) -> bool => c == ' ' as u8 || c == 9 || c == 10 || c == 13;
+
+// ---- The answer ----
+
+/// An answer's head: where its body begins, 0 while the head is not whole.
+struct Head {
+    status: u32;
+    body: usize;
+    length: u64; // NO_LENGTH without one
+    chunked: bool;
+    google: bool; // it says that it is Google's, which every answer of theirs does
+}
+
+const NO_LENGTH: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Whether the header line `h` is of `name` (in lower case); its value is what follows `name.length`.
+fn named(h: Slice<u8>, name: StringView) -> bool {
+    if (h.length < name.length) {
+        return false;
+    }
+    for (i in 0..name.length) {
+        if (lower(h[i]) != name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `h` from `from` on, without blanks, is `want` in either case.
+fn valued(h: Slice<u8>, from: usize, want: StringView) -> bool {
+    var a = from;
+    var b = h.length;
+    while (a < b && isBlank(h[a])) {
+        a += 1;
+    }
+    while (b > a && isBlank(h[b - 1])) {
+        b -= 1;
+    }
+    return b - a == want.length && named(h[a..b], want);
+}
+
+fn headOf(b: Slice<u8>) -> Head {
+    var h = Head { status: 0, body: 0, length: NO_LENGTH, chunked: false, google: false };
+    var from: usize = 0;
+    var first = true;
+    loop {
+        var to = from;
+        while (to < b.length && b[to] != 10) {
+            to += 1;
+        }
+        if (to >= b.length) {
+            return h; // more is to come
+        }
+        let end = if (to > from && b[to - 1] == 13) to - 1 else to;
+        let line = b[from..end];
+        if (first) {
+            // "HTTP/1.1 200 OK"
+            if (line.length < 12 || !named(line, "http/1.") || line[8] != ' ' as u8) {
+                h.status = 1; // no HTTP
+                h.body = to + 1;
+                return h;
+            }
+            for (i in 9..12usize) {
+                if (line[i] < '0' as u8 || line[i] > '9' as u8) {
+                    h.status = 1;
+                    break;
+                }
+                h.status = h.status * 10 + (line[i] - '0' as u8) as u32;
+            }
+            first = false;
+        } else if (line.length == 0) {
+            h.body = to + 1;
+            return h;
+        } else if (named(line, "content-length:")) {
+            var n: u64 = 0;
+            for (i in 15..line.length) {
+                if (line[i] >= '0' as u8 && line[i] <= '9' as u8 && n < 1 << 40) {
+                    n = n * 10 + (line[i] - '0' as u8) as u64;
+                }
+            }
+            h.length = n;
+        } else if (named(line, "transfer-encoding:")) {
+            h.chunked = valued(line, 18, "chunked");
+        } else if (named(line, "metadata-flavor:")) {
+            h.google = valued(line, 16, "google");
+        }
+        from = to + 1;
+    }
+}
+
+/// The body `b`, which came in chunks, moved together at its start: its length, -EIO when the last chunk is not there.
+fn unchunk(b: SliceMut<u8>) -> i64 {
+    var at: usize = 0;
+    var out: usize = 0;
+    loop {
+        var n: usize = 0;
+        var digits: u32 = 0;
+        while (at < b.length && digits < 8) {
+            let c = lower(b[at]);
+            let v: u32 = if (c >= '0' as u8 && c <= '9' as u8) (c - '0' as u8) as u32
+                else if (c >= 'a' as u8 && c <= 'f' as u8) (c - 'a' as u8 + 10) as u32
+                else 16;
+            if (v == 16) {
+                break;
+            }
+            n = n * 16 + v as usize;
+            digits += 1;
+            at += 1;
+        }
+        while (at < b.length && b[at] != 10) {
+            at += 1; // what a chunk says of itself beside its size
+        }
+        at += 1;
+        if (digits == 0 || at > b.length) {
+            return -EIO as i64;
+        }
+        if (n == 0) {
+            return truncate<i64>(out);
+        }
+        if (n > b.length - at) {
+            return -EIO as i64;
+        }
+        for (i in 0..n) {
+            b[out + i] = b[at + i];
+        }
+        out += n;
+        at += n;
+        // The chunk's own line end.
+        while (at < b.length && (b[at] == 13 || b[at] == 10)) {
+            at += 1;
+        }
+    }
+}
+
+/// Whether the `length` bytes at `reply` are a whole answer already, so that the connection's end need not be waited for.
+/// Safety: `reply` holds `length` bytes.
+@export("metadata_whole")
+unsafe fn whole(reply: *u8, length: usize) -> bool {
+    let b = Slice.fromRaw(reply, length);
+    let h = headOf(b);
+    if (h.body == 0) {
+        return false;
+    }
+    if (h.chunked) {
+        return length >= h.body + 5 && b[length - 5..] == "0\r\n\r\n".bytes();
+    }
+    return h.length != NO_LENGTH && (length - h.body) as u64 >= h.length;
+}
+
+// ---- The question ----
+
+/// GET `path` (or PUT, for a token) and its body into `out`: the body's length, -ENOENT when the service has nothing
+/// there, -EFBIG when it does not fit, or another negative errno.
+/// Safety: as service; metadata_start gave the exchange.
+unsafe fn ask(put: bool, path: Slice<u8>, more: StringView, out: SliceMut<u8>) -> i64 {
+    var request = [0u8; 768];
+    var w = TextWriter.create(mut request[..]);
+    let s = service();
+    w.text(if (put) "PUT " else "GET ");
+    w.bytes(path);
+    w.text(more);
+    w.text(" HTTP/1.1\r\nHost: ");
+    w.text(if (s.cloud == GOOGLE) "metadata.google.internal" else "169.254.169.254");
+    w.text("\r\nUser-Agent: cosmo-seed\r\nConnection: close\r\n");
+    if (put) {
+        w.text("X-aws-ec2-metadata-token-ttl-seconds: 300\r\nContent-Length: 0\r\n");
+    } else if (s.tokenLength != 0) {
+        w.text("X-aws-ec2-metadata-token: ");
+        w.bytes(s.token[..s.tokenLength]);
+        w.text("\r\n");
+    }
+    if (s.cloud == GOOGLE) {
+        w.text("Metadata-Flavor: Google\r\n");
+    }
+    w.text("\r\n");
+    let length = w.written().length;
+    if (length != w.wanted()) {
+        return -EINVAL as i64;
+    }
+    let f = s.exchange;
+    let n = f(s.ctx, borrow request as *[u8; 768] as *u8, length, out.ptr, out.length);
+    if (n < 0) {
+        return n;
+    }
+    let got = truncate<usize>(n);
+    if (got > out.length) {
+        return -EIO as i64;
+    }
+    let h = headOf(out[..got]);
+    if (h.body == 0) {
+        return if (got == out.length) -EFBIG as i64 else -EIO as i64;
+    }
+    if (h.status == 404) {
+        return -ENOENT as i64;
+    }
+    if (h.status != 200 || service().cloud == GOOGLE && !h.google) {
+        return -EIO as i64;
+    }
+    var length2 = got - h.body;
+    if (h.chunked) {
+        let m = unchunk(mut out[h.body..got]);
+        if (m < 0) {
+            return if (got == out.length) -EFBIG as i64 else m;
+        }
+        length2 = truncate<usize>(m);
+    } else if (h.length != NO_LENGTH) {
+        if (h.length > length2 as u64) {
+            return if (got == out.length) -EFBIG as i64 else -EIO as i64;
+        }
+        length2 = truncate<usize>(h.length);
+    } else if (got == out.length) {
+        return -EFBIG as i64; // to the connection's end, which did not come
+    }
+    for (i in 0..length2) {
+        out[i] = out[h.body + i];
+    }
+    return truncate<i64>(length2);
+}
+
+// ---- For cosmo-seed ----
+
+/// The cloud whose machine has this maker and this product name, 0 for none that is known here.
+/// Safety: both are terminated strings.
+@export("metadata_cloud")
+unsafe fn cloudOf(maker: *CChar, product: *CChar) -> i32 {
+    let m = cBytes(maker);
+    let p = cBytes(product);
+    if (m == "Amazon EC2".bytes()) {
+        return AMAZON;
+    }
+    if (p == "Google Compute Engine".bytes()) {
+        return GOOGLE;
+    }
+    if (m == "DigitalOcean".bytes()) {
+        return DIGITALOCEAN;
+    }
+    if (p == "OpenStack Nova".bytes() || p == "OpenStack Compute".bytes()) {
+        return OPENSTACK;
+    }
+    return NOWHERE;
+}
+
+/// A cloud's name for a person, terminated.
+/// Safety: any number.
+@export("metadata_cloud_name")
+unsafe fn cloudName(cloud: i32) -> *CChar =>
+    (if (cloud == AMAZON) "Amazon EC2\0" else if (cloud == GOOGLE) "Google Compute Engine\0"
+        else if (cloud == DIGITALOCEAN) "DigitalOcean\0" else "OpenStack\0").ptr as *CChar;
+
+/// Begin with `cloud`'s service, reached through `exchange`; `scratch` holds `room` bytes. Amazon's wants a token first.
+/// 0, or a negative errno when the service did not answer as it should.
+/// Safety: `exchange` keeps noExchange's contract and stays callable with `ctx`.
+@export("metadata_start")
+unsafe fn start(
+    cloud: i32,
+    exchange: extern "C" fn(*mut void, *u8, usize, *mut u8, usize) -> i64,
+    ctx: *mut void,
+    scratch: *mut u8,
+    room: usize,
+) -> i32 {
+    let s = service();
+    s.cloud = cloud;
+    s.exchange = exchange;
+    s.ctx = ctx;
+    s.tokenLength = 0;
+    if (cloud != AMAZON) {
+        return 0;
+    }
+    let out = SliceMut.fromRaw(scratch, room);
+    let n = ask(true, "/latest/api/token".bytes(), "", out);
+    if (n < 0) {
+        return truncate<i32>(n);
+    }
+    let length = truncate<usize>(n);
+    if (length == 0 || length > 256) {
+        return -EIO;
+    }
+    for (i in 0..length) {
+        if (out[i] <= ' ' as u8 || out[i] > 126) {
+            return -EIO; // it would be a header of its own
+        }
+    }
+    let t = service();
+    t.token[..length].copyFrom(out[..length]);
+    t.tokenLength = length;
+    return 0;
+}
+
+/// The instance's id, its host name or its user-data, as they come, into `out`: the length, -ENOENT when it has none, or
+/// another negative errno.
+/// Safety: after metadata_start; `out` holds `room` bytes.
+@export("metadata_text")
+unsafe fn text(what: i32, out: *mut u8, room: usize) -> i64 {
+    let cloud = service().cloud;
+    let into = SliceMut.fromRaw(out, room);
+    let path: StringView =
+        if (cloud == GOOGLE) if (what == ID) "/computeMetadata/v1/instance/id"
+            else if (what == HOSTNAME) "/computeMetadata/v1/instance/hostname"
+            else "/computeMetadata/v1/instance/attributes/user-data"
+            else if (cloud == DIGITALOCEAN) if (what == ID) "/metadata/v1/id"
+                else if (what == HOSTNAME) "/metadata/v1/hostname"
+                else "/metadata/v1/user-data"
+            else if (what == ID) "/latest/meta-data/instance-id"
+            else if (what == HOSTNAME) "/latest/meta-data/local-hostname"
+            else "/latest/user-data";
+    return ask(false, path.bytes(), "", into);
+}
+
+/// The keys gathered so far.
+struct Keys {
+    to: *mut u8;
+    room: usize;
+    used: usize;
+    passing: u32; // keys that end some day, which are left out
+    full: bool;
+}
+
+/// Add the key `key`: one line of text, without blanks at its ends.
+/// Safety: `k.to` holds `k.room` bytes.
+unsafe fn keep(k: borrow mut Keys, key: Slice<u8>) {
+    if (key.length == 0 || key[0] == '#' as u8) {
+        return;
+    }
+    if (key.length + 1 > k.room - k.used) {
+        k.full = true;
+        return;
+    }
+    let to = SliceMut.fromRaw(k.to, k.room);
+    to[k.used..k.used + key.length].copyFrom(key);
+    to[k.used + key.length] = 10;
+    k.used += key.length + 1;
+}
+
+fn holds(line: Slice<u8>, part: StringView) -> bool {
+    if (line.length < part.length) {
+        return false;
+    }
+    for (i in 0..line.length - part.length + 1) {
+        if (line[i..i + part.length] == part.bytes()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The lines of `t` as keys. Google's are "USER:KEY"; one that ends some day says so in its comment, and is left out: a
+/// file of keys would keep it for good.
+/// Safety: as keep.
+unsafe fn lines(k: borrow mut Keys, t: Slice<u8>, users: bool) {
+    var from: usize = 0;
+    while (from < t.length) {
+        var to = from;
+        while (to < t.length && t[to] != 10) {
+            to += 1;
+        }
+        var a = from;
+        var b = to;
+        while (a < b && isBlank(t[a])) {
+            a += 1;
+        }
+        while (b > a && isBlank(t[b - 1])) {
+            b -= 1;
+        }
+        from = to + 1;
+        if (users) {
+            var colon = a;
+            while (colon < b && t[colon] != ':' as u8 && !isBlank(t[colon])) {
+                colon += 1;
+            }
+            if (colon >= b || t[colon] != ':' as u8) {
+                continue; // no user, no key
+            }
+            a = colon + 1;
+            if (holds(t[a..b], "google-ssh") && holds(t[a..b], "expireOn")) {
+                k.passing += 1;
+                continue;
+            }
+        }
+        keep(mut k, t[a..b]);
+    }
+}
+
+/// The instance's SSH keys into `out`, a line each; `scratch` holds `space` bytes. The length of it all (0 for none), or a
+/// negative errno; `passing` is how many keys were left out because they end some day.
+/// Safety: after metadata_start; `out` holds `room` bytes and `passing` is writable.
+@export("metadata_keys")
+unsafe fn keys(out: *mut u8, room: usize, scratch: *mut u8, space: usize, passing: *mut u32) -> i64 {
+    let cloud = service().cloud;
+    var k = Keys { to: out, room: room, used: 0, passing: 0, full: false };
+    let tmp = SliceMut.fromRaw(scratch, space);
+    if (cloud == GOOGLE) {
+        let mine = ask(false, "/computeMetadata/v1/instance/attributes/ssh-keys".bytes(), "", tmp);
+        if (mine < 0 && mine != -ENOENT as i64) {
+            return mine;
+        }
+        if (mine > 0) {
+            lines(mut k, tmp[..truncate<usize>(mine)], true);
+        }
+        // The project's keys are every machine's, unless this one says that they are not.
+        let alone = ask(false, "/computeMetadata/v1/instance/attributes/block-project-ssh-keys".bytes(), "", tmp);
+        if (alone < 0 && alone != -ENOENT as i64) {
+            return alone;
+        }
+        if (alone < 4 || !named(tmp[..4], "true")) {
+            let all = ask(false, "/computeMetadata/v1/project/attributes/ssh-keys".bytes(), "", tmp);
+            if (all < 0 && all != -ENOENT as i64) {
+                return all;
+            }
+            if (all > 0) {
+                lines(mut k, tmp[..truncate<usize>(all)], true);
+            }
+        }
+    } else if (cloud == DIGITALOCEAN) {
+        let n = ask(false, "/metadata/v1/public-keys".bytes(), "", tmp);
+        if (n < 0 && n != -ENOENT as i64) {
+            return n;
+        }
+        if (n > 0) {
+            lines(mut k, tmp[..truncate<usize>(n)], false);
+        }
+    } else {
+        // A list of "INDEX=NAME", and each key below its index.
+        let n = ask(false, "/latest/meta-data/public-keys/".bytes(), "", tmp);
+        if (n < 0 && n != -ENOENT as i64) {
+            return n;
+        }
+        var numbers = [0u32; 64];
+        var count: usize = 0;
+        if (n > 0) {
+            let t = tmp[..truncate<usize>(n)];
+            var at: usize = 0;
+            while (at < t.length && count < 64) {
+                var v: u32 = 0;
+                let from = at;
+                while (at < t.length && t[at] >= '0' as u8 && t[at] <= '9' as u8 && v < 100000) {
+                    v = v * 10 + (t[at] - '0' as u8) as u32;
+                    at += 1;
+                }
+                if (at > from) {
+                    numbers[count] = v;
+                    count += 1;
+                }
+                while (at < t.length && t[at] != 10) {
+                    at += 1;
+                }
+                at += 1;
+            }
+        }
+        for (i in 0..count) {
+            var path = [0u8; 64];
+            var w = TextWriter.create(mut path[..]);
+            w.text("/latest/meta-data/public-keys/");
+            w.decimal(numbers[i] as u64);
+            let m = ask(false, w.written(), "/openssh-key", tmp);
+            if (m < 0 && m != -ENOENT as i64) {
+                return m;
+            }
+            if (m > 0) {
+                lines(mut k, tmp[..truncate<usize>(m)], false);
+            }
+        }
+    }
+    passing.write(k.passing);
+    return if (k.full) -EFBIG as i64 else truncate<i64>(k.used);
+}

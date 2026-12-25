@@ -1103,7 +1103,8 @@ their buffers before using it:
   itself or ends before the file is refused; a FAT32 root directory is
   walked to at most 65536 entries, a directory's limit.
 
-No seed: `cosmo-seed` prints nothing, exits 0, and the boot is as before.
+No seed: the cloud is asked, on a machine that is in one ("A cloud's own settings",
+below); elsewhere `cosmo-seed` prints nothing, exits 0, and the boot is as before.
 More than one: none is used, and one line names two of them. It reads
 `meta-data`, `user-data` and `network-config`, each at most 64 KiB (a
 longer one is not read, and said); a file holding a NUL is not read.
@@ -1160,6 +1161,43 @@ The seed must be a disk the kernel reads: a virtio, AHCI, NVMe or USB
 disk. The kernel has no CD-ROM driver, so a seed a hypervisor presents as
 a CD is not seen (`tools/mkseed.py` writes one to attach as a disk).
 
+### A cloud's own settings (`metadata.cee`)
+
+Amazon and Google attach no seed. Their machines ask a settings service at
+169.254.169.254, by HTTP, for the instance's id, its host name, its owner's SSH keys and
+its user-data. `cosmo-seed` does it when no seed is there.
+
+**Which machines ask.** Only those whose firmware says that they are in a cloud:
+`/sys/class/dmi/id` ([SMBIOS](../drivers/acpi/design.md)). Who answers at that address
+decides who can log in as root, and on another network it is nobody's, or anybody's.
+
+| Cloud | Known by | Id, name | Keys |
+|---|---|---|---|
+| Amazon EC2 | maker `Amazon EC2` | `/latest/meta-data/` | `public-keys/N/openssh-key` |
+| Google Compute Engine | product `Google Compute Engine` | `/computeMetadata/v1/instance/` | the instance's `ssh-keys` and, unless it sets `block-project-ssh-keys`, the project's |
+| DigitalOcean | maker `DigitalOcean` | `/metadata/v1/` | `public-keys` |
+| OpenStack | product `OpenStack Nova` or `OpenStack Compute` | Amazon's paths | the same |
+
+Amazon's service wants a token first (its version 2), which goes into every question
+after it. Google's wants a header in each question and gives one in each answer; an
+answer without it is not believed.
+
+**What is applied** is what a seed's would be, by the same code, once per instance: the
+host name (user-data's `hostname`, else the cloud's; one over 64 letters is cut at its
+first dot), the keys, and `ssh_authorized_keys` of a `#cloud-config`. Every key is
+root's: there is no other account on the system, and Google's name before each key is
+not looked at. A key that ends some day (the browser's SSH button makes them) is left
+out and said, because the file would keep it for good. The network stays DHCP's.
+
+**All or nothing.** Everything is read before anything is applied. The first question is
+asked again for 30 seconds, since the network may only now be up, and each may take 5. A
+service that does not answer is one line, `cosmo-seed: Amazon EC2: no answer from its
+settings service: ...`; the boot goes on, and the next one asks again.
+
+`metadata.cee` makes the requests and reads the answers, which may have a length, come in
+chunks or end with the connection; `cosmo-seed.cee` has the sockets. A cloud's answers are
+held to what came, as a seed's sectors are.
+
 ### The proof
 
 `make test-cloud` (`tests/boot/cloud_test.py`, both architectures) copies
@@ -1171,7 +1209,8 @@ QEMU forwards SSH to; the harness logs in with the seed's key, and checks
 file system's own overhead. A second boot of the same disk applies
 nothing again (the key is in `authorized_keys` once). A copy booted
 without a seed reaches the installed system's console as today, its root
-grown.
+grown. The same disk then boots as a machine of Amazon's and of Google's, whose settings
+service is a program of the test's: SSH works with the key that it gave.
 
 ## cosmo-key (`userland/system/cosmo-key.c`; roadmap 1.2 B5)
 

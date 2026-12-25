@@ -155,6 +155,9 @@ fi
 if [ -n "${QEMU_NET_HOSTNAME:-}" ]; then
     netdev="$netdev,hostname=$QEMU_NET_HOSTNAME"
 fi
+# More of slirp's options, each with its comma (QEMU_NET_OPTS, ",net=...,guestfwd=...":
+# make test-cloud's cloud, whose settings service has an address of its own).
+netdev="$netdev${QEMU_NET_OPTS:-}"
 fwcfg=""
 if [ -n "${QEMU_FWCFG_NETTEST:-}" ]; then
     fwcfg="-fw_cfg name=opt/cosmo/nettest,string=$QEMU_FWCFG_NETTEST"

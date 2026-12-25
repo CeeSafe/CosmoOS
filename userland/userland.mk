@@ -78,9 +78,9 @@ PROG_EXTRA_SRCS_cosmo-grow := userland/system/install_gpt.c
 # Room beside Windows: an NTFS partition shrunk in place (docs/userland/design.md, "Shrinking an NTFS partition").
 PROG_DIR_cosmo-shrink := system
 PROG_EXTRA_SRCS_cosmo-shrink := userland/system/ntfs_shrink.c userland/system/install_table.c userland/system/install_gpt.c
-# Roadmap 1.3 R2: the SSH key, host name and network from a NoCloud seed.
+# Roadmap 1.3 R2: the SSH key, host name and network from a NoCloud seed, or the key and the name from a cloud.
 PROG_DIR_cosmo-seed := system
-PROG_EXTRA_SRCS_cosmo-seed := userland/system/seed.c
+PROG_EXTRA_SRCS_cosmo-seed := userland/system/seed.c userland/system/metadata.c
 PROG_EXTRA_SRCS_mkfs.cosmofs := userland/system/blkdevs.c
 
 # Test-only programs: built and archived under SELFTEST, so a release

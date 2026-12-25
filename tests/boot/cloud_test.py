@@ -28,6 +28,14 @@ times its size and booted alone, with a NoCloud seed this harness writes
   noseed  Another copy of the image, four times its size, no seed:
           cosmo-seed says nothing, eth0 is DHCP's 10.0.2.15, the root grew,
           and the console reaches a shell as an installed system's does.
+  amazon  The unseeded disk again, on a machine whose firmware says "Amazon
+          EC2" and whose network has a settings service at 169.254.169.254
+          (tests/boot/cloud_service.py), which wants a token: cosmo-seed takes
+          the host name and the key from it, and ssh logs in with that key.
+  google  The same disk on "Google Compute Engine", another instance: the host
+          name is the user-data's, the key is there already, and one that ends
+          some day is left out. Then Amazon's machine with nobody at that
+          address: the boot says so and goes on, and ssh logs in all the same.
 
 Exit 0 PASS, 1 FAIL.
 """
@@ -36,6 +44,7 @@ import argparse
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -219,6 +228,93 @@ def stage_noseed(args, results, cloud):
     grown_root(disk, n)
     results.append(f"noseed: PASS in {b.elapsed():.1f}s (no line from cosmo-seed, eth0 by DHCP, the pool to "
                    f"{blocks} blocks)")
+    return disk
+
+
+# ---- a cloud's settings service ----
+
+MAKERS = {"amazon": ("Amazon EC2", "m7i.large"), "google": ("Google", "Google Compute Engine")}
+SERVICE = "169.254.169.254"
+CLOUD_ADDR = "169.254.0.15"
+
+
+def machine_file(work, cloud):
+    """The SMBIOS structure that says whose machine it is (QEMU's options cannot hold a blank here)."""
+    maker, product = MAKERS[cloud]
+    path = os.path.join(work, f"{cloud}.smbios")
+    with open(path, "wb") as f:
+        f.write(bytes([1, 27, 0, 1, 1, 2, 0, 3]) + bytes(range(1, 17)) + bytes([6, 0, 0]) +
+                b"\0".join(s.encode() for s in (maker, product, "serial-1")) + b"\0\0")
+    return path
+
+
+def cloud_env(work, port, cloud, instance, host, serve=True):
+    env = {"QEMU_DISKS": "boot", "QEMU_NIC": "virtio", "QEMU_NET_HOSTFWD": f"tcp:127.0.0.1:{port}-{CLOUD_ADDR}:22",
+           "QEMU_NET_OPTS": f",net=169.254.0.0/16,host=169.254.0.2,dns=169.254.0.3,dhcpstart={CLOUD_ADDR}",
+           "QEMU_EXTRA": (os.environ.get("QEMU_EXTRA", "") + f" -smbios file={machine_file(work, cloud)}").strip()}
+    if serve:
+        run = os.path.join(work, f"service-{cloud}.sh")
+        with open(run, "w") as f:
+            f.write("#!/bin/sh\nexec " + shlex.join([
+                sys.executable, os.path.join(ROOT, "tests", "boot", "cloud_service.py"), cloud, instance, host,
+                os.path.join(work, "id_ed25519.pub"), os.path.join(work, f"service-{cloud}.log")]) + "\n")
+        os.chmod(run, 0o755)
+        env["QEMU_NET_OPTS"] += f",guestfwd=tcp:{SERVICE}:80-cmd:{run}"
+    return env
+
+
+def stage_cloud(args, results, disk, port, cloud, instance, host):
+    """`disk` is the unseeded one: its instance was never recorded, or is another cloud's."""
+    work = args.workdir
+    name = MAKERS[cloud][0 if cloud == "amazon" else 1]
+    b = Boot(cloud, disk, work, cloud_env(work, port, cloud, instance, host), args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        log = b.text()
+        need(log, rf"smbios: \d\.\d, {re.escape(' '.join(MAKERS[cloud]))}, ", f"{cloud}: the machine's name")
+        need(log, rf"^cosmo-seed: {name}$", f"{cloud}: cosmo-seed knowing the cloud")
+        full = host + (".ec2.internal" if cloud == "amazon" else "")
+        need(log, rf"^cosmo-seed: host name {re.escape(full)}$", f"{cloud}: the host name")
+        added = 1 if cloud == "amazon" else 0
+        need(log, rf"^cosmo-seed: {added} SSH key\(s\) added to /root/\.ssh/authorized_keys", f"{cloud}: the key")
+        if cloud == "google":
+            need(log, r"^cosmo-seed: 1 SSH key\(s\) that end some day are left out$", "google: the key that ends")
+        need(log, rf"^cosmo-seed: instance {instance} applied$", f"{cloud}: the instance recorded")
+        need(log, r"^svc: dropbear started$", f"{cloud}: the ssh server")
+        ssh_wait(work, port, strict=cloud != "amazon")
+        out = ssh_facts(work, port)
+        need(out, rf"^{re.escape(full)}$", f"{cloud}: hostname over ssh")
+        need(out, r"^1$", f"{cloud}: the key once in authorized_keys")
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"{cloud}: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    asked = open(os.path.join(work, f"service-{cloud}.log")).read().splitlines()
+    if any(a.split()[2] not in ("200", "404") for a in asked):
+        raise Fail(f"{cloud}: its service refused a request: {asked}")
+    results.append(f"{cloud}: PASS in {b.elapsed():.1f}s ({len(asked)} requests; host name {full}; ssh with the key that "
+                   "the service gave)")
+
+
+def stage_silent(args, results, disk, port, host):
+    """Amazon's machine, and nobody at the service's address."""
+    work = args.workdir
+    b = Boot("silent", disk, work, cloud_env(work, port, "amazon", "", "", serve=False), args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        log = b.text()
+        need(log, r"^cosmo-seed: Amazon EC2: no answer from its settings service: ", "a service that does not answer")
+        ssh_wait(work, port, strict=True)
+        need(ssh_facts(work, port), rf"^{host}$", "the host name kept")
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"silent: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    results.append(f"silent: PASS in {b.elapsed():.1f}s (no service: said, and the boot went on)")
 
 
 def main():
@@ -239,7 +335,11 @@ def main():
     try:
         disk, port, df_kib = stage_seed(args, results, args.cloud, key_pub, iid, host)
         stage_again(args, results, disk, port, key_pub, iid, host, df_kib)
-        stage_noseed(args, results, args.cloud)
+        disk = stage_noseed(args, results, args.cloud)
+        port = free_port()
+        stage_cloud(args, results, disk, port, "amazon", f"i-{tag}", f"amazon-{tag}")
+        stage_cloud(args, results, disk, port, "google", f"45200317{int(tag, 16)}", f"google-{tag}")
+        stage_silent(args, results, disk, port, f"google-{tag}")
     except Fail as e:
         for r in results:
             print(f"test-cloud: {r}")
