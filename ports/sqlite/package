@@ -1,0 +1,6 @@
+# sqlite: the package (ports/sqlite/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install sqlite.mk makes, and are installed at the same path.
+name: sqlite
+version: 3.55.0
+summary: the sqlite3 command: SQL databases in ordinary files
+file: usr/bin/sqlite3 0755

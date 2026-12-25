@@ -11,7 +11,19 @@ below). A release after v1.1.1 adds the software a server needs to it:
 `nano`. `pkg install openssh-server`, then `svc start sshd`, puts OpenSSH's
 sshd on port 22 in dropbear's place. `ceessh`, an ssh server written in
 CeeSafe, takes the port the same way (`pkg install ceessh`, then `svc
-start ceesshd`); it has had no outside review. `pkg` checks every index and every package against the public
+start ceesshd`); it has had no outside review.
+
+The release after v1.1.3 adds three more:
+
+- `tmux`: a session that outlives your ssh connection. `tmux new -s work`
+  starts one, `^B d` leaves it, `tmux attach -t work` finds it again.
+- `sqlite`: the `sqlite3` command.
+- `valkey`: a server for Redis's protocol, with `valkey-cli`. It listens on
+  this machine only until you say otherwise in its configuration, and has no
+  TLS. `cp /usr/share/svc/valkey /etc/svc/ && svc start valkey` runs it now
+  and at every boot, without privileges; its data is in `/var/lib/valkey`.
+
+`pkg` checks every index and every package against the public
 keys in `/etc/pkg/keys`, and refuses anything signed by another key or
 whose checksum does not match.
 

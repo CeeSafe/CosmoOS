@@ -1,0 +1,40 @@
+Lua, linked in, is found by its name: a static program has no dlopen(NULL).
+
+--- a/src/module.c
++++ b/src/module.c
+@@ -14118,25 +14118,16 @@
+         return C_ERR;
+     }
+ 
+-    /* Open a handle to self */
+-    *handle = dlopen(NULL, RTLD_NOW);
+-    if (*handle == NULL) {
+-        char *error = dlerror();
+-        if (error == NULL) error = "Unknown error";
+-
+-        serverLog(LL_WARNING, "Failed to load static module: %s. %s", module_name, error);
+-        return C_ERR;
+-    }
+-
+-    *out = dlsym(*handle, symbol_full_name);
+-    if (*out == NULL) {
+-        char *error = dlerror();
+-        if (error == NULL) error = "Unknown error";
+-
+-        serverLog(LL_WARNING,
+-                  "Failed to load static module: %s. Could not load method: %s. %s", module_name,
+-                  symbol_full_name, error);
+-        dlclose(*handle);
++    /* A static program has no symbols to look up in itself: the one module linked in, by name. */
++    extern int ValkeyModule_OnLoad_lua(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc);
++    extern int ValkeyModule_OnUnload_lua(ValkeyModuleCtx *ctx);
++    *handle = NULL;
++    if (strcmp(symbol_full_name, "ValkeyModule_OnLoad_lua") == 0) {
++        *out = (void *)(unsigned long)ValkeyModule_OnLoad_lua;
++    } else if (strcmp(symbol_full_name, "ValkeyModule_OnUnload_lua") == 0) {
++        *out = (void *)(unsigned long)ValkeyModule_OnUnload_lua;
++    } else {
++        serverLog(LL_WARNING, "Failed to load static module: %s", module_name);
+         return C_ERR;
+     }
+     return C_OK;

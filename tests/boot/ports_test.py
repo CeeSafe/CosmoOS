@@ -39,6 +39,14 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      refused, `scp` of 2000000 bytes both ways and an `sftp` batch (its own
      sftp server), and the target's own ssh over loopback; then the package
      removed and dropbear back on port 22.
+  q. `pkg install sqlite`; a database in write-ahead-log mode with an index
+     and a full-text table, ten thousand rows written in one transaction,
+     read back by a second process, and found sound (`integrity_check`).
+  v. `pkg install valkey`; its service, which keeps no privilege, answers
+     `valkey-cli`, serves valkey-benchmark's twenty clients, and after a
+     restart still has what it was given (its append-only file).
+  u. `pkg install tmux`; a session started in one ssh connection, detached,
+     and found again by the next with its window as it was.
   z. No program a port installs met a system call the Linux personality
      lacks: the kernel's log (a debug kernel's: the lines are DEBUG) has
      no `unimplemented system call` line naming one. A probe compiled on
@@ -73,7 +81,8 @@ DAY = 86400
 # The programs the ports install: a call the Linux personality lacks, made by
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
-                 "sshd", "sshd-session", "sshd-auth", "ceesshd"}
+                 "sshd", "sshd-session", "sshd-auth", "ceesshd", "sqlite3", "valkey-server", "valkey-cli",
+                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client"}
 
 
 def utc(t):
@@ -272,6 +281,88 @@ def stage_git(b, results, work, www, server):
     ver = need(out, r"^(git version 2\.56\.1)$", "git --version").group(1)
     results.append(f"g. pkg install git; git clone over HTTPS (dumb protocol) gave the README and head {head[:12]} "
                    f"(2 commits); a commit made the third; git fsck clean; {ver!r}")
+
+
+def stage_sqlite(b, results):
+    """q: the sqlite3 command, a file two processes use."""
+    out = b.status("pkg install sqlite", "inst")
+    need(out, r"^inst=0$", "pkg install sqlite")
+    need(out, r"^pkg: installing sqlite-3\.55\.0 \(1 files?\)$", "sqlite installed")
+    sql = "sqlite3 -list -noheader /root/t.db"   # on a terminal it draws tables
+    out = b.status(f"{sql} \"PRAGMA journal_mode=wal; CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); "
+                   "CREATE INDEX tb ON t(b); CREATE VIRTUAL TABLE f USING fts5(body); BEGIN; "
+                   "INSERT INTO t(b) SELECT 'row ' || value FROM generate_series(1,10000); "
+                   "INSERT INTO f SELECT b FROM t; COMMIT;\"", "write")
+    need(out, r"^write=0$", "a table, an index, a full-text table and 10000 rows")
+    need(out, r"^wal$", "write-ahead logging")
+    out = b.status(f"{sql} \"SELECT count(*) || ' ' || sum(a) FROM t; SELECT a FROM t WHERE b='row 4711'; "
+                   "SELECT count(*) || ' found' FROM f WHERE f MATCH '4711'; PRAGMA integrity_check;\"", "read")
+    need(out, r"^read=0$", "a second process on the same file")
+    need(out, r"^10000 50005000$", "every row")
+    need(out, r"^4711$", "the index")
+    need(out, r"^1 found$", "the full-text table")
+    need(out, r"^ok$", "integrity_check")
+    results.append("q. pkg install sqlite: 10000 rows, an index and a full-text table in write-ahead-log mode, read back by "
+                   "a second process; integrity_check ok")
+
+
+def stage_valkey(b, results):
+    """v: the Valkey server as a service, and across a restart."""
+    out = b.status("pkg install valkey", "inst")
+    need(out, r"^inst=0$", "pkg install valkey")
+    need(out, r"^pkg: installing valkey-9\.2\.2 \(6 files?\)$", "valkey installed")
+    ready = "for i in $(seq 1 60); do valkey-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done; valkey-cli ping"
+    out = b.status(f"cp /usr/share/svc/valkey /etc/svc/ && svc start valkey && {{ {ready}; }}", "up")
+    need(out, r"^up=0$", "svc start valkey")
+    need(out, r"^PONG$", "valkey-cli ping")
+    cli = "valkey-cli --raw"   # on a terminal it adds each value's type
+    out = b.status(f"{cli} set kept yes && {cli} incrby count 41 && {cli} incr count && "
+                   f"{cli} eval 'return redis.call(\"get\", KEYS[1]) .. \"!\"' 1 kept && "
+                   "grep '^Privs:' /proc/$(pidof valkey-server)/status", "use")
+    need(out, r"^use=0$", "values set and read")
+    need(out, r"^42$", "a counter")
+    need(out, r"^yes!$", "a Lua script")
+    need(out, r"^Privs:\s*none$", "the server's privileges: none")
+    out = b.status("valkey-benchmark -q -n 2000 -c 20 -t set,get,lpush", "bench")
+    need(out, r"^bench=0$", "valkey-benchmark")
+    rates = re.findall(r"(SET|GET|LPUSH): ([0-9.]+) requests per second", out)
+    if len(rates) != 3:
+        raise Fail(f"valkey-benchmark named {rates}; expected SET, GET and LPUSH")
+    out = b.status(f"svc stop valkey && svc start valkey && {{ {ready}; }} && {cli} get kept && {cli} get count",
+                   "again")
+    need(out, r"^again=0$", "valkey stopped and started")
+    need(out, r"^yes$", "the value it was given before the restart")
+    need(out, r"^42$", "and the counter")
+    out = b.status("svc stop valkey && rm /etc/svc/valkey", "down")
+    need(out, r"^down=0$", "svc stop valkey")
+    results.append("v. pkg install valkey: a service without privileges; " +
+                   ", ".join(f"{n} {float(v):.0f}/s" for n, v in rates) +
+                   " with 20 clients; its values kept over a restart")
+
+
+def stage_tmux(work, b, results, port):
+    """u: a tmux session left and found again over ssh."""
+    out = b.status("pkg install tmux", "inst")
+    need(out, r"^inst=0$", "pkg install tmux")
+    need(out, r"^pkg: installing tmux-3\.8\.1 \(1 files?\)$", "tmux installed")
+    first = pty_keys(work, port, [
+        (b"tmux new -s work\r", b"[work]"),                       # the status line
+        (b"echo in-$((40+2)) $TERM\r", b"in-42 tmux-256color"),
+        (b"\x02d", b"[detached (from session work)]"),            # ^B d
+        (b"tmux ls; echo tmux-left=$?\r", None),
+    ], "tmux-left=")
+    need(first, r"^work: 1 windows", "tmux ls after the detach")
+    need(first, r"^tmux-left=0$", "a session left running")
+    second = pty_keys(work, port, [
+        (b"tmux attach -t work\r", b"in-42"),                     # drawn again from the server's copy
+        (b"exit\r", b"[exited]"),
+        (b"tmux ls; echo tmux-gone=$?\r", None),
+    ], "tmux-gone=")
+    with open(os.path.join(work, "tmux-session.txt"), "w") as f:
+        f.write(first + "\n----\n" + second)
+    need(second, r"^tmux-gone=1$", "no session once its shell has exited")
+    results.append("u. pkg install tmux: a session started over ssh, detached, and attached again from a second connection "
+                   "with its window as it was")
 
 
 def banner(port):
@@ -510,11 +601,14 @@ def stage_ports(args, results, inst):
 
         stage_curl(b, results, www, server, untrusted)
         stage_git(b, results, work, www, server)
+        stage_sqlite(b, results)
+        stage_valkey(b, results)
 
         login_key(work, b)
         waited = ssh_wait(work, port, strict=False)
         results.append(f"ssh: key login as root in {waited:.1f} s")
         stage_nano(work, results, port)
+        stage_tmux(work, b, results, port)
         stage_openssh(work, b, results, port)
         stage_ceessh(work, b, results, port)
 

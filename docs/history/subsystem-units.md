@@ -4690,6 +4690,13 @@ See the [history index](README.md).
   - `test_ipv4` "fragments" (host), `net-fragments` (in the kernel).
   - Backlog NET-9 narrowed to an interface's MTU and address.
   - Report: `docs/audit/2026-12-23-ip-fragments-report.md`.
+- **tmux, SQLite and Valkey as packages** (2026-12-23, `server-packages`):
+  - `ports/tmux` with `ports/libevent`, `ports/sqlite`, `ports/valkey`:
+    cross-built and static like the others, in the ports repository.
+  - Valkey comes with a service that keeps no privilege.
+  - `make test-ports`, steps q, v and u: a database two processes use, a
+    server across a restart, a session found again from a second connection.
+  - Report: `docs/audit/2026-12-23-server-packages-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -49,8 +49,9 @@ unsigned procfs_texts_live(void);
  * listing ends at offset 1026, not 66, and the walk's later picks follow
  * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
- * /proc/sys. */
-#define PROCFS_DIGEST 0x41a078342c4d98e2ull
+ * /proc/sys. And for smaps in a process's list: without it, it is
+ * 0x41a078342c4d98e2 still. */
+#define PROCFS_DIGEST 0x97a6a23f7f2fc81full
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -581,6 +582,35 @@ size_t utsns_gethostname(struct uts_ns *ns, char *out, size_t n)
     return strlen(out);
 }
 
+/* The page tables: nothing is in memory but what test_smaps puts there. */
+#define FRAMES 8u
+static struct page g_frames[FRAMES];
+static struct { vaddr_t va; vm_prot_t prot; } g_ptes[FRAMES];
+static unsigned g_queries;
+
+bool arch_mmu_query(const struct arch_mmu_context *ctx, vaddr_t va, paddr_t *pa, vm_prot_t *prot, vm_cache_t *cache,
+                    size_t *page_size)
+{
+    (void)ctx, (void)cache, (void)page_size;
+    g_queries++;
+    for (unsigned i = 0; i < FRAMES; i++)
+        if (g_ptes[i].va == va && va != 0) {
+            *pa = (paddr_t)i << 12;
+            *prot = g_ptes[i].prot;
+            return true;
+        }
+    return false;
+}
+
+size_t arch_mmu_absent_span(const struct arch_mmu_context *ctx, vaddr_t va)
+{
+    (void)ctx;   /* a table of 2 MiB is there where a page is, and no other */
+    for (unsigned i = 0; i < FRAMES; i++)
+        if (g_ptes[i].va >> 21 == va >> 21)
+            return 4096;
+    return (2u << 20) - (va & ((2u << 20) - 1));
+}
+
 /* ---- a random world ---- */
 
 /* An address space of `n` regions, named and mapped as exec, brk, mmap and
@@ -919,10 +949,52 @@ static void test_walk(void)
     EXPECT(g_digest == PROCFS_DIGEST);
 }
 
+/* smaps: a gigabyte with four of its pages in memory, and a file's two pages. */
+int procmore_maps(struct process *p, bool detail, char **out);
+static void test_smaps(void)
+{
+    static struct fake_proc f;
+    g_faults = false;
+    make_space(&f, 2);
+    f.regions[0].base = 0x10000000, f.regions[0].size = 1ul << 30, f.regions[0].prot = VM_PROT_READ | VM_PROT_WRITE;
+    f.regions[0].fmap = NULL, f.regions[0].name = "brk";
+    f.fmap.shared = true;
+    f.regions[1].base = 0x7f0000000000, f.regions[1].size = 4 * 4096, f.regions[1].prot = VM_PROT_READ;
+    f.regions[1].fmap = &f.fmap, f.regions[1].name = "mmap";
+    static const struct { vaddr_t va; vm_prot_t prot; uint32_t flags, refs; } there[] = {
+        { 0x10000000, 3, 0, 1 }, { 0x10001000, 1, 0, 2 }, { 0x10002000, 1, 0, 4 }, { 0x4ffff000, 3, 0, 1 },
+        { 0x7f0000001000, 1, PG_PAGECACHE, 2 }, { 0x7f0000002000, 3, PG_PAGECACHE, 3 },
+    };
+    for (unsigned i = 0; i < 6; i++) {
+        g_ptes[i].va = there[i].va, g_ptes[i].prot = there[i].prot;
+        g_frames[i].flags = there[i].flags, g_frames[i].refcount = there[i].refs;
+    }
+    struct page *array = pmm_page_array;
+    pfn_t frames = pmm_max_pfn;
+    pmm_page_array = g_frames, pmm_max_pfn = FRAMES, g_queries = 0;
+    char *text = NULL;
+    int n = procmore_maps(&f.p, true, &text);
+    EXPECT(n > 0 && (size_t)n == strlen(text) && g_queries < 3000);
+    char *second = strstr(text, "7f0000000000-");
+    EXPECT(strncmp(text, "10000000-50000000 rw-p ", 23) == 0 && second != NULL);
+    second[-1] = 0;
+    EXPECT(strstr(text, "\nSize:            1048576 kB\nKernelPageSize:        4 kB\n") != NULL);
+    EXPECT(strstr(text, "\nRss:                  16 kB\nPss:                  11 kB\n") != NULL);
+    EXPECT(strstr(text, "\nShared_Clean:          0 kB\nShared_Dirty:          8 kB\n") != NULL);
+    EXPECT(strstr(text, "\nPrivate_Clean:         0 kB\nPrivate_Dirty:         8 kB\n") != NULL);
+    EXPECT(strstr(text, "\nAnonymous:            16 kB\nVmFlags: rd wr mr mw me") != NULL);
+    EXPECT(strstr(second, "\nShared_Clean:          0 kB\nShared_Dirty:          4 kB\nPrivate_Clean:         4 kB\n") != NULL);
+    EXPECT(strstr(second, "\nAnonymous:             0 kB\nVmFlags: rd sh mr mw me\n") != NULL);
+    kfree(text);
+    pmm_page_array = array, pmm_max_pfn = frames;
+    memset(g_ptes, 0, sizeof(g_ptes));
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "procfs_walk", test_walk },
+        { "procfs_smaps", test_smaps },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

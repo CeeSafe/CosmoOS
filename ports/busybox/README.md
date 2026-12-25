@@ -31,7 +31,8 @@ attached to that release in the PR that pins it.
    `llvm-ar`, `LIBCC` naming the builtins of step 2; `install-headers`
    into `$(BB_DIR)/sysroot` (`BB_DIR`: `out/busybox-<arch>` beside the
    build trees, one per architecture, which every build variant shares).
-2. **compiler-rt builtins**: every `lib/builtins/*.c` compiled `-fPIC`
+2. **compiler-rt builtins**: every `lib/builtins/*.c` (and on x86-64
+   `cpu_model/x86.c`, for `__builtin_cpu_supports`) compiled `-fPIC`
    for the target against the musl headers into
    `libclang_rt.builtins.a`, except,
    on AArch64, the twelve x87 80-bit `long double` routines (`*xf*`,

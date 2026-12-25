@@ -27,10 +27,10 @@ becomes the dumping ground section 56 forbids.
 
 Check: the filesystem synthesises exactly the names in the API's table,
 and the self-test requires an unknown name under `/proc` (`kallsyms`) and
-under `/proc/<pid>` (`smaps`) to be `ENOENT`, so a file appears only
+under `/proc/<pid>` (`pagemap`) to be `ENOENT`, so a file appears only
 when someone adds it deliberately. (They were `cpuinfo` and `environ`
-until shell completeness S3 added both, and `maps` until the
-linux-devices unit did.) `/proc/sys` holds only what a Linux program reads
+until shell completeness S3 added both, and `maps`, then `smaps`, until
+a program needed each.) `/proc/sys` holds only what a Linux program reads
 there, and none of it can be written (P4).
 
 **P3. A file's length and its text come from the same rendering.** Each

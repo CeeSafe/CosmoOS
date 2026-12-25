@@ -167,7 +167,7 @@ extern "C" {
     fn vfs_mounts_render(out: *mut CChar, n: usize) -> i32;
     fn mountns_initial() -> *mut mount_ns;
     fn procnet_render(f: u32, out: *mut *mut CChar) -> i32;
-    fn procmore_maps(p: *mut process, out: *mut *mut CChar) -> i32;
+    fn procmore_maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32;
     fn procsys_count() -> u32;
     fn procsys_is_dir(i: u32) -> bool;
     fn procsys_parent(i: u32) -> u32;
@@ -339,6 +339,7 @@ const PROC_CPUINFO: u32 = 21;
 // What Linux's programs ask for besides: a process's memory map, sizes, name and mounts; and /proc/sys, its
 // directories and files with the name's number (procmore.cee) where a pid would be.
 const PROC_MAPS: u32 = 22;
+const PROC_SMAPS: u32 = 60;
 const PROC_STATM: u32 = 23;
 const PROC_COMM: u32 = 24;
 const PROC_PID_MOUNTS: u32 = 25;
@@ -1323,7 +1324,7 @@ unsafe fn environOpen(vn: *mut vnode, f: *mut file) -> i32 {
 
 /// The memory map, under the same rule and rendered at the open as the environment is: the addresses it shows are
 /// what address-space randomisation hides.
-/// Safety: `vn` is a maps vnode of this filesystem; `f` unused.
+/// Safety: `vn` is a maps or smaps vnode of this filesystem; `f` unused.
 @export("procfs_maps_open")
 unsafe fn mapsOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = f;
@@ -1340,7 +1341,7 @@ unsafe fn mapsOpen(vn: *mut vnode, f: *mut file) -> i32 {
         return -EACCES;
     }
     var buf = 0 as *mut CChar;
-    let len = procmore_maps(p, borrow mut buf as *mut *mut CChar);
+    let len = procmore_maps(p, inoKind(v.ino) == PROC_SMAPS, borrow mut buf as *mut *mut CChar);
     process_put(p);
     if (len < 0) {
         return len;
@@ -1730,6 +1731,9 @@ unsafe fn pidLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vn
     if (equals(s, "maps")) {
         return ownFile(d.mnt, pid, PROC_MAPS, OPS_MAPS, out);
     }
+    if (equals(s, "smaps")) {
+        return ownFile(d.mnt, pid, PROC_SMAPS, OPS_MAPS, out);
+    }
     if (equals(s, "statm")) {
         return procFile(d.mnt, pid, PROC_STATM, out);
     }
@@ -1742,16 +1746,17 @@ unsafe fn pidLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vn
     return -ENOENT; // a file appears here only when somebody adds one (P2)
 }
 
-const PID_FILES: [StringView; 13] = [
-    "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "statm", "comm", "mounts",
+const PID_FILES: [StringView; 14] = [
+    "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "comm",
+    "mounts",
 ];
-const PID_KINDS: [u32; 13] = [
+const PID_KINDS: [u32; 14] = [
     PROC_STATUS, PROC_LIMITS, PROC_FD_DIR, PROC_PID_STAT, PROC_CMDLINE, PROC_ENVIRON, PROC_CWD, PROC_EXE, PROC_ROOT_LINK,
-    PROC_MAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS,
+    PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS,
 ];
-const PID_TYPES: [u32; 13] = [
+const PID_TYPES: [u32; 14] = [
     VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_LNK, VNODE_LNK, VNODE_LNK, VNODE_REG,
-    VNODE_REG, VNODE_REG, VNODE_REG,
+    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG,
 ];
 
 /// A name of this file's own, zero-terminated, for the reader.

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts Valkey with its data directory made (packages carry files only).
+mkdir -p /var/lib/valkey && chmod 700 /var/lib/valkey || exit 1
+exec /usr/bin/valkey-server /etc/valkey.conf

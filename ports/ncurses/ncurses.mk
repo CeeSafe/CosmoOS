@@ -2,7 +2,7 @@
 # ports/ncurses/README.md): the wide-character library nano links. It is not a
 # package of its own. Static against the musl sysroot the BusyBox port builds,
 # through its cc wrapper. There is no terminfo tree on the system: the
-# descriptions of xterm-256color, vt100 and linux are compiled into the
+# descriptions of xterm-256color, tmux-256color, vt100 and linux are compiled into the
 # library (--with-fallbacks), and any other TERM is unknown to it. The source
 # archive is pinned by version and SHA-256 (of the archive whose GPG signature,
 # by Thomas E. Dickey's key 19882D92DDA4C400C22C0D56CC2AF4472167BE03, checked)
@@ -12,7 +12,7 @@ NCURSES_VERSION := 6.6
 NCURSES_SHA256  := 355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
 NCURSES_URL     := https://ftp.gnu.org/gnu/ncurses/ncurses-$(NCURSES_VERSION).tar.gz
 NCURSES_TAR     := $(PORTS_CACHE)/ncurses-$(NCURSES_VERSION).tar.gz
-NCURSES_FALLBACKS := xterm-256color,vt100,linux
+NCURSES_FALLBACKS := xterm-256color,tmux-256color,vt100,linux
 
 # One build per architecture beside $(OUT), shared by the build variants as
 # BusyBox's is. NCURSES_PREFIX holds include/ and lib/ for the ports that link it.
