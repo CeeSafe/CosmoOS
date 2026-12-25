@@ -145,9 +145,9 @@ extern struct vm_space kernel_space;
 
 /* --- user address spaces (Phase 4) --- */
 
-/* The user window: canonical lower half minus the first 4 MiB (null
- * page and legacy space) and the last page. */
-#define VM_USER_LO 0x0000000000400000ULL
+/* The user window: canonical lower half minus the first 64 KiB (what a
+ * null pointer reaches; Linux's mmap_min_addr) and the last page. */
+#define VM_USER_LO 0x0000000000010000ULL
 #define VM_USER_HI 0x00007FFFFFFFF000ULL
 
 /* The process layer tells the fault handler which user space the

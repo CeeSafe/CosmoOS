@@ -1960,7 +1960,7 @@ int main(int argc, char **argv)
     {
         static __attribute__((aligned(16))) char blk[128];
         CHECK(cosmo_set_tls((unsigned long long)(unsigned long)blk + 8u) == -EINVAL);  /* 16-byte aligned */
-        CHECK(cosmo_set_tls(0x400000ull - 16u) == -EFAULT);          /* below the user range */
+        CHECK(cosmo_set_tls(0x10000ull - 16u) == -EFAULT);           /* below the user range */
         CHECK(cosmo_set_tls(0x7FFFFFFFF000ull) == -EFAULT);          /* and at the top, which is past it */
         /*
          * A base whose eight bytes straddle the top of the range is not

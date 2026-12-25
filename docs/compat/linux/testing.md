@@ -244,6 +244,11 @@ socket's `SO_RCVBUF` and `SO_SNDBUF`, and how many datagrams wait), then
 `lxmsg: ok`; on Linux too.
 `tools/lx-msg-flags-probe.py` proves the first two against the old answers.
 
+`lxlow` (`tests/linux/lxlow.c`) is linked at 2 MiB, where lld puts a program
+that is not position-independent when nothing says otherwise: `runs`, and
+`lowest` (memory at 64 KiB, the first address there is), then `lxlow: ok`; on
+Linux too.
+
 `lxtask` (`tests/linux/lxtask.c`) looks at programs from outside, as debuggers
 and `top` do: `threads` (`/proc/<pid>/task` has the three there are, each with
 its own `stat`, `status` and `comm`; one thread names another; `thread-self`; a

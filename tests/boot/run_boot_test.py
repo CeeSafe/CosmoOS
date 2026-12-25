@@ -609,6 +609,10 @@ LINUXTEST_MARKERS = [
     r"^lxtrace: filter ok$",
     r"^lxtrace: late ok$",
     r"^lxtrace: ok$",
+    # lxlow: a program linked at 2 MiB, and memory at 64 KiB.
+    r"^lxlow: runs ok$",
+    r"^lxlow: lowest ok$",
+    r"^lxlow: ok$",
     # lxmsg: the flags of one send or receive, and a socket's time limits.
     r"^lxmsg: peek ok$",
     r"^lxmsg: wait ok$",

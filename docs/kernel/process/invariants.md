@@ -15,8 +15,10 @@ Check: test `process-user` (a kernel pointer passed to `write` is
 
 **P2. The user window is `[VM_USER_LO, VM_USER_HI)`.** Every user
 region, every `mmap` result, and every pointer accepted by `uaccess`
-lies inside it; the null page and the first 4 MiB are never mappable.
-Check: assert in `vm_user_map_anon` (`user_range_valid`), test
+lies inside it; the first 64 KiB, which a null pointer with a small
+offset reaches, are never mappable (it was 4 MiB until 2026-12-23, and a
+program that clang and lld linked by themselves, at 2 MiB, was refused).
+Check: `lxlow` (a program at 2 MiB, memory at 64 KiB); assert in `vm_user_map_anon` (`user_range_valid`), test
 `process-user` (writes from `0x10` and `VM_USER_HI` are `-EFAULT`,
 `MAP_FIXED` at `0x10` is `-EINVAL`).
 

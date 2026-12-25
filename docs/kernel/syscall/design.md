@@ -245,7 +245,7 @@ architecture. There is no `-ERESTART*` family: any call that returns
 
 - **User pointers.** Every handler reaches user memory through
   `uaccess.h` (`docs/kernel/process/invariants.md` P14). Each helper
-  checks `[USER_LO, USER_HI)` = `[0x400000, 0x00007FFFFFFFF000)` without
+  checks `[USER_LO, USER_HI)` = `[0x10000, 0x00007FFFFFFFF000)` without
   overflow before touching memory, and copies inside
   `arch_user_access_begin/end`: STAC/CLAC when the CPU has SMAP, PAN
   cleared and set when it has PAN. Outside that window an access to a

@@ -165,7 +165,7 @@ Details per call:
   thread; the exit status is what `process_wait_exit` reports (the
   kernel logs it for `init`). The wrapper loops on the instruction so
   it is `noreturn` even if a future multi-threaded exit returns.
-- **write**: `[buf, buf+len)` must lie inside `[0x400000,
+- **write**: `[buf, buf+len)` must lie inside `[0x10000,
   0x00007FFFFFFFF000)` (`EFAULT` before the handle lookup otherwise);
   the copy is done in chunks of the bounce (`syscall_bounce_get`: up to
   `IO_BOUNCE_MAX` = 260 KiB, `IO_BOUNCE_STEP` = 68 KiB when the heap
@@ -210,7 +210,7 @@ Details per call:
   `PROT_NONE` reserves the range: every access, from user code or from
   a system call given a pointer into it, faults (`-EFAULT` for the
   call, `COSMO_EXIT_FAULT` for the process). Without `COSMO_MAP_FIXED`, the
-  page-aligned `hint` at or above 4 MiB is the first-fit search start,
+  page-aligned `hint` at or above 64 KiB is the first-fit search start,
   falling back to `0x0000100000000000`; the result keeps one unmapped
   page between regions. With `COSMO_MAP_FIXED`, `hint` must be page
   aligned and inside the window, and the new mapping replaces what is

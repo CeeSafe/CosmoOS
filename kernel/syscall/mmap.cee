@@ -27,7 +27,7 @@ extern "C" {
 
     @cvalue("sizeof(vm_prot_t) == sizeof(uint32_t) && sizeof(enum vnode_type) == sizeof(uint32_t)")
     const WORDS_FIT: bool = true;
-    const USER_LO: u64 = 0x0000000000400000;
+    const USER_LO: u64 = 0x10000;
     const USER_HI: u64 = 0x00007FFFFFFFF000;
     const VNODE_REG: u32 = 1;
     const COSMO_O_ACCMODE: u32 = 0x0003;
