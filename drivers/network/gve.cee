@@ -1,0 +1,1688 @@
+// gve.cee - Google's virtual network adapter, gVNIC (PCI 1ae0:0042), module `gve` (scripts/cee-gen.py's MODULES;
+// drivers/network/README.md). Google Cloud's older machines may have a virtio adapter in its place; its newer ones, and
+// all with an Arm processor, have only this.
+//
+// The interface -- registers, the admin queue and its commands, both kinds of queue, how to reset -- is taken from
+// FreeBSD's gve(4) (sys/dev/gve; Google, BSD licence). The code is this tree's own; every step below names the function it
+// follows. Linux's GPL driver was not read.
+//
+// The device offers one or more queue formats, and the driver takes the first of these that it finds, as FreeBSD's does:
+//   - DQO with raw addresses: little-endian descriptors that carry bus addresses, frames finished in any order;
+//   - DQO with page lists: the same, and the buffers' pages are registered with the device first;
+//   - GQI with page lists: big-endian descriptors that carry offsets into such a list, finished in order, a count.
+//
+// What it does, and no more (as ena.cee, whose shape it has):
+//   - probe: the admin queue set up, who runs here told, the station address, sizes and formats asked, one queue each
+//     way with an MSI-X vector each;
+//   - up to 128 frames in flight, each copied into its own DMA buffer, and receive buffers that stay where they are, each
+//     frame copied into a fresh mbuf cluster; no offloads, no jumbo frames;
+//   - a worker every 100 ms reads the device's status (the link, a request to be reset), takes what an interrupt may have
+//     left, and restarts a device that is hung or asks for it. A restart that fails is tried again: a machine in a cloud
+//     has no console to repair its network from.
+//
+// Memory is coherent DMA from dma_alloc, and no buffer is mapped or unmapped while the device runs. A device's state is
+// one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv,
+// and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h")
+extern "C" {
+    // A full barrier between the CPU's accesses to DMA memory and to registers (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+@header("drivers/pci.h")
+extern "C" {
+    // The table is mapped, which may sleep; how many vectors there are, or a negative errno.
+    @effects(sleep)
+    fn pci_msix_enable(p: *mut pci_device, want: u32) -> i32;
+    @effects(alloc)
+    fn pci_msix_request(
+        p: *mut pci_device, index: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void,
+        name: *CChar, cpu: u32,
+    ) -> i32;
+    // Every vector released, once its handler has returned.
+    @effects(sleep)
+    fn pci_msix_disable(p: *mut pci_device);
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const ETIMEDOUT: i32 = 110;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+// ---- The device (gve_devs) ----
+
+const VENDOR_GOOGLE: u16 = 0x1AE0;
+const GVNIC: u16 = 0x0042;
+
+// ---- Registers (gve_register.h; offsets from BAR0, big-endian) ----
+
+const REG_STATUS: usize = 0x00;
+const STATUS_RESET: u32 = 0x00000002; // it asks to be reset
+const STATUS_LINK: u32 = 0x00000004;
+const REG_TX_QUEUES: usize = 0x08; // how many it has
+const REG_RX_QUEUES: usize = 0x0C;
+const REG_ADMIN_PAGE: usize = 0x10; // the admin queue's page number; 0 stops the device
+const REG_ADMIN_DB: usize = 0x14;   // commands given
+const REG_ADMIN_DONE: usize = 0x18; // and carried out
+const REG_VERSION: usize = 0x1F;    // a text, a byte at a time
+
+// ---- Commands (gve_adminq.h) ----
+
+const DESCRIBE: u32 = 0x1;
+const CONFIGURE: u32 = 0x2;
+const REGISTER_PAGES: u32 = 0x3;
+const CREATE_TX: u32 = 0x5;
+const CREATE_RX: u32 = 0x6;
+const SET_PARAMETER: u32 = 0xB;
+const VERIFY_DRIVER: u32 = 0xF;
+
+const PASSED: u32 = 0x1;
+const UNIMPLEMENTED: u32 = 0xFFFFFFFE;
+const PARAMETER_MTU: u32 = 1;
+const RAW_ADDRESSES: u32 = 0xFFFFFFFF; // in place of a page list's number
+
+/// The options of a description that are formats, and the formats' own numbers (gve_dev_opt_id, gve_queue_format).
+const OPTION_GQI_QPL: u32 = 0x3;
+const OPTION_DQO_RDA: u32 = 0x4;
+const OPTION_DQO_QPL: u32 = 0x7;
+const GQI_QPL: u32 = 2;
+const DQO_RDA: u32 = 3;
+const DQO_QPL: u32 = 4;
+
+// ---- Descriptors (gve_desc.h, gve_dqo.h) ----
+
+const GQI_TX_SEGMENT: u32 = 0x20 << 24;
+/// The least a frame's first descriptor carries, unless the frame is shorter (GVE_GQ_TX_MIN_PKT_DESC_BYTES), and where
+/// in the buffer the rest starts: at the next cache line, as the reference's does.
+const GQI_TX_FIRST: u32 = 182;
+const GQI_TX_REST: u32 = 192;
+const GQI_RX_DESC: usize = 64;
+const GQI_RX_LAST_WORD: usize = 60; // 31:16 the length, 15:3 flags, 2:0 the sequence number
+const GQI_RX_PAD: u32 = 2;          // a frame starts this far into its buffer, and its length counts it
+const GQI_RX_ERROR: u32 = 1 << 11;
+const GQI_RX_MORE: u32 = 1 << 13; // the frame goes on in the next buffer
+
+const DQO_TX_CONTEXT: u32 = 0x04;
+const DQO_TX_PACKET: u32 = 0x0C;
+const DQO_TX_LAST: u32 = 0x20;
+const DQO_TX_REPORT: u32 = 0x80;
+/// The least between two descriptors that ask for a report (GVE_TX_MIN_RE_INTERVAL).
+const REPORT_EVERY: u32 = 32;
+const DQO_TX_DONE_PACKET: u32 = 2;
+const DQO_TX_DONE_FETCHED: u32 = 4;
+const DQO_TX_DONE_PHASE: u32 = 1 << 15;
+const DQO_RX_DONE_PHASE: u32 = 1 << 14; // of the second word
+const DQO_RX_ERROR: u32 = 1 << 10;      // of the first
+const DQO_RX_LAST: u32 = 1 << 1;        // of the third
+/// The receive doorbell is rung with multiples of this (GVE_RX_BUF_THRESH_DQO).
+const RX_BATCH: u32 = 32;
+
+/// The interrupts' doorbells. GQI's (gve_desc.h) are big-endian, DQO's (gve_dqo.h) little.
+const GQI_IRQ_AGAIN: u32 = 1 << 31 | 1 << 29; // GVE_IRQ_ACK, GVE_IRQ_EVENT
+const GQI_IRQ_MASK: u32 = 1 << 30;
+const DQO_IRQ_ON: u32 = 1 << 0;
+const DQO_IRQ_KEEP: u32 = 3 << 3;     // the interval stays as it is
+const DQO_TX_INTERVAL: u32 = 25 << 5; // 50 us, in units of 2
+const DQO_RX_INTERVAL: u32 = 10 << 5; // 20 us
+
+// ---- The driver's memory ----
+
+const PAGE: usize = 4096;
+/// Kinds of memory shared with the device but for the frames' buffers: the control pages, the counters, the two transmit
+/// rings and the two receive rings. GQI has no ring of finished frames: a counter says how many.
+const CONTROL: usize = 0;
+const COUNTERS: usize = 1;
+const TX_RING: usize = 2;
+const TX_DONE: usize = 3;
+const RX_RING: usize = 4; // DQO: buffers for the device. GQI: their offsets
+const RX_DONE: usize = 5; // received frames, either way
+const AREAS: usize = 6;
+/// The control pages: the admin queue, a page that a command's data is in, the interrupts' doorbells, each queue's
+/// numbers from the device, and the lists of pages registered.
+const ASK_OFF: usize = 4096;
+const IRQS_OFF: usize = 8192;
+const TX_SAID_OFF: usize = 12288;
+const RX_SAID_OFF: usize = 16384;
+const TX_PAGES_OFF: usize = 20480;
+const RX_PAGES_OFF: usize = 24576;
+const CONTROL_BYTES: usize = 65536;
+const COMMANDS: u32 = 64;
+const IRQ_STRIDE: usize = 64; // struct gve_irq_db
+
+/// Queue sizes taken: a power of two, no less than the reference's minimum.
+const TX_RING_MIN: u32 = 256;
+const RX_RING_MIN: u32 = 512;
+const RING_MAX: u32 = 4096;
+/// GQI: transmit descriptors for each page of buffers, of which each holds two (GVE_QPL_DIVISOR).
+const DESCS_PER_PAGE: u32 = 16;
+
+/// Frames in flight, and receive buffers posted to a DQO device, at most. A GQI device has one for each entry.
+const TX_SLOTS: u32 = 128;
+const RX_SLOTS: u32 = 256;
+const SLOT: u32 = 2048;
+/// With its CRC gone, a frame of 1500 bytes of payload and two VLAN tags fits.
+const TX_MAX: u32 = 1536;
+const MTU_MAX: u32 = 1500;
+const MTU_MIN: u32 = 576;
+const CHUNK: usize = 262144; // a dma_alloc of 64 pages
+const PAGES_PER_CHUNK: u32 = 64;
+const TX_CHUNKS: usize = 1;
+const RX_CHUNKS: usize = 64;
+
+/// Frames taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const PATIENCE_MS: u32 = 3000;   // for one command, and for the admin queue to stop
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding (GVE_TX_TIMEOUT_PKT_SEC)
+const AGAIN_POLLS: u32 = 100;    // 10 s after a restart that failed
+const LINK_WAIT_POLLS: u32 = 50; // probe waits up to 5 s for the link before registering
+
+/// Why the device is restarted.
+const WHY_ASKED: u32 = 1;
+const WHY_TX_HUNG: u32 = 2;
+const WHY_BAD_TX: u32 = 3;
+const WHY_BAD_RX: u32 = 4;
+const WHY_AGAIN: u32 = 5;
+
+/// What the interrupts, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is programmed and its queues may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    link: bool;
+    /// A restart the worker owes (WHY_*), 0 for none.
+    reset: u32;
+    /// Polls since a restart failed.
+    idle: u32;
+    /// Where the device put its doorbells, in BAR2, and the transmit queue's counter, in the counters.
+    txDoor: usize;
+    rxDoor: usize;
+    txIrq: usize;
+    rxIrq: usize;
+    txCounter: usize;
+    /// Transmit descriptors given since the queues were made, and finished (GQI) or known to be fetched (DQO).
+    txGiven: u32;
+    txGone: u32;
+    /// DQO: the count at the last descriptor that asked for a report, and completions taken.
+    txReported: u32;
+    txTaken: u32;
+    txUsed: u32;
+    txStalled: u32;
+    /// DQO: the free transmit buffers are the first txSlots - txUsed of these, as a device may finish out of order.
+    /// GQI uses them in turn: the next to give, the oldest given, and each one's descriptors.
+    txFree: [u8; 128];
+    txBusy: [bool; 128];
+    txNext: u32;
+    txOldest: u32;
+    txDescs: [u8; 128];
+    /// Received descriptors taken, and buffers given.
+    rxTaken: u32;
+    rxGiven: u32;
+    /// GQI: the sequence number the next has. Its period is 7, so the count cannot say.
+    rxSequence: u32;
+    /// A frame longer than a buffer is under way, and all of it is dropped.
+    rxMidFrame: bool;
+    rxPosted: [bool; 256];
+}
+
+/// One device. Everything but the atomics and the lock's contents is set by probe before the interrupts or the worker can
+/// run, and only read after.
+struct Gve {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar: usize;
+    doors: usize; // BAR2
+    doorsSize: usize;
+    /// What the device said of itself: a queue format, the queues' sizes, its counters, the link's MTU.
+    format: u32;
+    txRing: u32;
+    rxRing: u32;
+    counters: u32;
+    mtu: u32;
+    /// Buffers in use each way, and the bytes from one receive buffer to the next.
+    txSlots: u32;
+    rxSlots: u32;
+    rxStride: u32;
+    /// The worker's own (and probe's before it, and remove's after): commands sent.
+    commands: AtomicU32;
+    area: [*mut u8; 6];
+    areaDma: [u64; 6];
+    areaBytes: [usize; 6];
+    rxBuf: [*mut u8; 64];
+    rxDma: [u64; 64];
+    txBuf: [*mut u8; 1];
+    txDma: [u64; 1];
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+/// A command's words, as the numbers they are: command() turns them into the device's byte order.
+struct Words {
+    w: [u32; 16];
+}
+
+// ---- Registers and shared memory ----
+// tests/host/test_gve.c runs this driver against a simulated device by taking the place of these four functions.
+
+/// A register, as it lies in the BAR.
+/// Safety: `a.bar` is BAR0, mapped by probe before any caller can run and unmapped only after the worker, the interrupts
+/// and the interface are gone; `off` is a register of gve_register.h.
+fn rd32(a: borrow Gve, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+fn wr32(a: borrow Gve, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+fn wr8(a: borrow Gve, off: usize, v: u8) {
+    unsafe { ((a.bar + off) as *mut u8).writeVolatile(v); }
+}
+
+/// A doorbell in BAR2.
+/// Safety: `a.doors` is BAR2, mapped as `a.bar` is; `off` was checked against its size by doorbell.
+@context(irq)
+fn wd32(a: borrow Gve, off: usize, v: u32) {
+    unsafe { ((a.doors + off) as *mut u32).writeVolatile(v); }
+}
+
+/// A word in the other byte order. Both processors this system runs on are little-endian.
+@context(irq)
+fn be(v: u32) -> u32 => v >> 24 | ((v >> 8) & 0xFF00) | ((v & 0xFF00) << 8) | v << 24;
+
+fn regRead(a: borrow Gve, off: usize) -> u32 => be(rd32(a, off));
+
+fn regWrite(a: borrow Gve, off: usize, v: u32) {
+    wr32(a, off, be(v));
+}
+
+/// A word of shared memory, which the device may write at any time, as it lies there.
+/// Safety: `off` is a multiple of 4 inside the area: a constant, or a count reduced modulo its queue's size.
+@context(irq)
+fn word(a: borrow Gve, area: usize, off: usize) -> u32 =>
+    unsafe { Ptr.toBorrow(a.area[area].add(off) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+
+/// Safety: as word.
+@context(irq)
+fn setWord(a: borrow Gve, area: usize, off: usize, v: u32) {
+    unsafe { Ptr.toBorrow(a.area[area].add(off) as *AtomicU32).storeWith(v, StoreOrdering.Release); }
+}
+
+/// Accesses to shared memory and registers before this are done before those after it.
+/// Safety: the control pages are live and mapped for the device.
+@context(irq)
+fn barrier(a: borrow Gve) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.areaDma[CONTROL], PAGE, DMA_BIDIRECTIONAL); }
+}
+
+/// `area` empty.
+/// Safety: the device does not use it now (it was stopped, or has no queues yet).
+fn clear(a: borrow Gve, area: usize) {
+    if (!a.area[area].isNull()) {
+        unsafe { SliceMut.fromRaw(a.area[area], a.areaBytes[area]).fill(0); }
+    }
+}
+
+/// Whether descriptors are DQO's.
+@context(irq)
+fn isDqo(a: borrow Gve) -> bool => a.format != GQI_QPL;
+
+/// The phase bit of a DQO completion that `count` came before: 1 in the first round of a queue of `size`, then turned
+/// over each time around.
+@context(irq)
+fn phaseOf(count: u32, size: u32) -> u32 => ((count / size) & 1) ^ 1;
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+@context(irq)
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+@context(irq)
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+fn get(v: borrow AtomicU32) -> u32 => v.loadWith(LoadOrdering.Acquire);
+
+fn set(v: borrow AtomicU32, to: u32) {
+    v.storeWith(to, StoreOrdering.Release);
+}
+
+/// A warning naming the device.
+/// Safety: klog copies its arguments: `fmt` is a static format with one "%s", then two 32-bit values.
+fn warn(a: borrow Gve, fmt: *CChar, one: u32, two: u32) {
+    unsafe { klog(KLOG_WARN, fmt, Pci.nameOf(a.pdev), one, two); }
+}
+
+// ---- The admin queue ----
+
+/// gve_release_adminq: the device lets go of its admin queue and with it of every queue and page list it was given
+/// (gve_handle_reset). False when it did not say so (logged): its DMA may still run.
+fn stop(a: borrow Gve) -> bool {
+    regWrite(a, REG_ADMIN_PAGE, 0);
+    var waited: u32 = 0;
+    while (regRead(a, REG_ADMIN_PAGE) != 0) {
+        if (waited >= PATIENCE_MS) {
+            warn(
+                a,
+                "gve: %s: the device did not stop in %u ms (status 0x%08x)\0".ptr as *CChar,
+                PATIENCE_MS,
+                regRead(a, REG_STATUS),
+            );
+            return false;
+        }
+        sleepMs(1);
+        waited += 1;
+    }
+    return true;
+}
+
+/// gve_adminq_alloc: the admin queue, empty. The device was stopped.
+fn adminOn(a: borrow Gve) -> bool {
+    clear(a, CONTROL);
+    set(a.commands, 0);
+    barrier(a);
+    regWrite(a, REG_ADMIN_PAGE, truncate<u32>(a.areaDma[CONTROL] / PAGE as u64));
+    let done = regRead(a, REG_ADMIN_DONE);
+    if (done != 0) {
+        warn(
+            a,
+            "gve: %s: a new admin queue has %u commands done (status 0x%08x)\0".ptr as *CChar,
+            done,
+            regRead(a, REG_STATUS),
+        );
+        return false;
+    }
+    return true;
+}
+
+/// gve_adminq_execute_cmd: `c`, whose first word is filled in here, to the device. One at a time: from probe, then the
+/// worker. The device's status, 0 when it gave none in time. A refusal is the caller's to log.
+fn command(a: borrow Gve, op: u32, c: borrow Words) -> u32 {
+    let n = get(a.commands);
+    let at = (n % COMMANDS) as usize * 64;
+    setWord(a, CONTROL, at, be(op));
+    setWord(a, CONTROL, at + 4, 0);
+    for (i in 2..16usize) {
+        setWord(a, CONTROL, at + 4 * i, be(c.w[i]));
+    }
+    set(a.commands, n + 1);
+    barrier(a);
+    regWrite(a, REG_ADMIN_DB, n + 1);
+    var waited: u32 = 0;
+    while (regRead(a, REG_ADMIN_DONE) != n + 1) {
+        if (waited >= PATIENCE_MS) {
+            return 0;
+        }
+        sleepMs(1);
+        waited += 1;
+    }
+    barrier(a);
+    return be(word(a, CONTROL, at + 4));
+}
+
+/// `command`, which must pass.
+fn must(a: borrow Gve, op: u32, c: borrow Words) -> bool {
+    let status = command(a, op, c);
+    if (status == 0) {
+        warn(a, "gve: %s: no answer to command %u in %u ms\0".ptr as *CChar, op, PATIENCE_MS);
+    } else if (status != PASSED) {
+        warn(a, "gve: %s: command %u was refused (status 0x%08x)\0".ptr as *CChar, op, status);
+    }
+    return status == PASSED;
+}
+
+fn noWords() -> Words => Words { w: [0; 16] };
+
+/// The bus address of `off` in `area`, as the two words of a command from `at` on.
+fn putAddress(c: borrow mut Words, at: usize, a: borrow Gve, area: usize, off: usize) {
+    let dma = a.areaDma[area] + off as u64;
+    c.w[at] = hi32(dma);
+    c.w[at + 1] = lo32(dma);
+}
+
+/// gve_verify_driver_compatibility: a page that says what runs here. The interface has no number for this system, so the
+/// number and the version are those of the driver this one follows, and the name is ours. A device that does not know the
+/// question is no worse for it.
+/// Safety: the page is inside the control pages; the device reads it when told where it is.
+fn tellDriver(a: borrow Gve) -> bool {
+    let name = "CosmoOS\0";
+    setWord(a, CONTROL, ASK_OFF, be(3 << 24 | 1 << 16 | 3 << 8 | 5)); // os_type, driver_major, _minor, _sub
+    setWord(a, CONTROL, ASK_OFF + 4, be(1));                          // os_version_major
+    // driver_capability_flags: the formats taken, each at its own number less 1, and DQO_RDA at 3 (gve_driver_capability).
+    setWord(a, CONTROL, ASK_OFF + 20, be(1 << 0 | 1 << 2 | 1 << 3));
+    unsafe {
+        SliceMut.fromRaw(a.area[CONTROL].add(ASK_OFF + 48), name.length).copyFrom(Slice.fromRaw(name.ptr, name.length));
+    }
+    var c = noWords();
+    c.w[3] = 304; // struct gve_driver_info
+    putAddress(mut c, 4, a, CONTROL, ASK_OFF);
+    let status = command(a, VERIFY_DRIVER, borrow c);
+    if (status != PASSED && status != UNIMPLEMENTED) {
+        warn(
+            a,
+            "gve: %s: the device does not take this driver (status 0x%08x, command %u)\0".ptr as *CChar,
+            status,
+            VERIFY_DRIVER,
+        );
+        return false;
+    }
+    return true;
+}
+
+/// Half a word at `off` in the page of a command's data.
+fn half(a: borrow Gve, off: usize) -> u32 {
+    let w = be(word(a, CONTROL, ASK_OFF + (off & ~3usize)));
+    return if ((off & 2) != 0) w & 0xFFFF else w >> 16;
+}
+
+/// What the device answered about itself.
+struct About {
+    format: u32;
+    txRing: u32;
+    rxRing: u32;
+    counters: u32;
+    mtu: u32;
+    pages: u32;
+    mac: [u8; 6];
+}
+
+/// gve_adminq_describe_device: what the device is, and which queue format it is to have. Every fault is logged.
+fn describe(a: borrow Gve, about: borrow mut About) -> bool {
+    for (i in 0..PAGE / 4) {
+        setWord(a, CONTROL, ASK_OFF + 4 * i, 0);
+    }
+    var c = noWords();
+    putAddress(mut c, 2, a, CONTROL, ASK_OFF);
+    c.w[4] = 1; // the description's version
+    c.w[5] = truncate<u32>(PAGE);
+    if (!must(a, DESCRIBE, borrow c)) {
+        return false;
+    }
+    let pagesHigh = be(word(a, CONTROL, ASK_OFF));
+    about.pages = if (pagesHigh != 0) 0xFFFFFFFF else be(word(a, CONTROL, ASK_OFF + 4));
+    about.txRing = half(a, 10);
+    about.rxRing = half(a, 12);
+    about.mtu = half(a, 16);
+    about.counters = half(a, 18);
+    about.mac = [
+        truncate<u8>(half(a, 24) >> 8), truncate<u8>(half(a, 24)), truncate<u8>(half(a, 26) >> 8),
+        truncate<u8>(half(a, 26)), truncate<u8>(half(a, 28) >> 8), truncate<u8>(half(a, 28)),
+    ];
+    let options = half(a, 30);
+    let total = half(a, 32) as usize;
+    if (total > PAGE) {
+        warn(a, "gve: %s: a description of %u bytes (%u options)\0".ptr as *CChar, half(a, 32), options);
+        return false;
+    }
+    // gve_process_device_options. An option's length is a multiple of two; its second word names bugs that a driver must
+    // have fixed before it uses the option, and none is known.
+    var at: usize = 40;
+    var formats: u32 = 0;
+    for (i in 0..options) {
+        let bytes = if (at + 8 <= total) half(a, at + 2) as usize else 0;
+        if (at + 8 + bytes > total || (bytes & 1) != 0) {
+            warn(a, "gve: %s: option %u is past the description's %u bytes\0".ptr as *CChar, i, half(a, 32));
+            return false;
+        }
+        let id = half(a, at);
+        let least: usize = if (id == OPTION_GQI_QPL) 4 else 8;
+        if ((id == OPTION_GQI_QPL || id == OPTION_DQO_RDA || id == OPTION_DQO_QPL) && bytes >= least &&
+            (half(a, at + 4) | half(a, at + 6)) == 0) {
+            formats |= 1u32 << id;
+        }
+        at += 8 + bytes;
+    }
+    about.format = if ((formats & (1u32 << OPTION_DQO_RDA)) != 0) DQO_RDA
+        else if ((formats & (1u32 << OPTION_DQO_QPL)) != 0) DQO_QPL
+        else if ((formats & (1u32 << OPTION_GQI_QPL)) != 0) GQI_QPL
+        else 0;
+    if (about.format == 0) {
+        warn(
+            a,
+            "gve: %s: no queue format that this driver knows, in %u options (%u bytes)\0".ptr as *CChar,
+            options,
+            half(a, 32),
+        );
+        return false;
+    }
+    if (!sizeFits(about.txRing, TX_RING_MIN) || !sizeFits(about.rxRing, RX_RING_MIN)) {
+        warn(a, "gve: %s: its queues have %u and %u entries\0".ptr as *CChar, about.txRing, about.rxRing);
+        return false;
+    }
+    if (about.counters == 0 || about.mtu < MTU_MIN) {
+        warn(a, "gve: %s: it says it has %u counters and an MTU of %u\0".ptr as *CChar, about.counters, about.mtu);
+        return false;
+    }
+    return true;
+}
+
+fn sizeFits(n: u32, least: u32) -> bool => n >= least && n <= RING_MAX && (n & (n - 1)) == 0;
+
+// ---- The queues ----
+
+/// Pages in a buffer list of `slots` buffers, `stride` bytes each.
+fn pagesFor(slots: u32, stride: u32) -> u32 => slots * stride / truncate<u32>(PAGE);
+
+/// And in dma_alloc's pieces.
+fn chunksFor(slots: u32, stride: u32) -> usize => (slots as usize * stride as usize + CHUNK - 1) / CHUNK;
+
+/// gve_adminq_register_page_list: the pages of the buffers in `chunks`, as list `id`, whose addresses go at `off`.
+fn registerPages(a: borrow Gve, id: u32, pages: u32, chunks: Slice<u64>, off: usize) -> bool {
+    for (i in 0..pages) {
+        let dma = chunks[(i / PAGES_PER_CHUNK) as usize] + (i % PAGES_PER_CHUNK) as u64 * PAGE as u64;
+        setWord(a, CONTROL, off + i as usize * 8, be(hi32(dma)));
+        setWord(a, CONTROL, off + i as usize * 8 + 4, be(lo32(dma)));
+    }
+    var c = noWords();
+    c.w[2] = id;
+    c.w[3] = pages;
+    putAddress(mut c, 4, a, CONTROL, off);
+    c.w[7] = truncate<u32>(PAGE);
+    return must(a, REGISTER_PAGES, borrow c);
+}
+
+/// A doorbell's offset in BAR2, from its index, which the device put at `off`. False when it is outside the BAR.
+fn doorbell(a: borrow Gve, off: usize, door: borrow mut usize) -> bool {
+    let index = be(word(a, CONTROL, off));
+    if ((index as u64 + 1) * 4 > a.doorsSize as u64) {
+        warn(a, "gve: %s: a doorbell numbered %u, in %u bytes\0".ptr as *CChar, index, truncate<u32>(a.doorsSize));
+        return false;
+    }
+    door = index as usize * 4;
+    return true;
+}
+
+/// gve_adminq_configure_device_resources and what of gve_up follows: from an admin queue to one queue each way, every
+/// receive buffer posted, interrupts off. Called with `running` off. Every fault is logged.
+fn queuesUp(a: borrow Gve) -> bool {
+    for (area in COUNTERS..AREAS) {
+        clear(a, area);
+    }
+    var c = noWords();
+    putAddress(mut c, 2, a, COUNTERS, 0);
+    putAddress(mut c, 4, a, CONTROL, IRQS_OFF);
+    c.w[6] = a.counters;
+    c.w[7] = 2; // interrupts: the transmit queue's, then the receive queue's
+    c.w[8] = truncate<u32>(IRQ_STRIDE);
+    c.w[9] = 0; // the first one's MSI-X vector
+    c.w[10] = a.format << 24;
+    if (!must(a, CONFIGURE, borrow c)) {
+        return false;
+    }
+    if (a.mtu > MTU_MAX) { // gve_adminq_set_mtu: longer frames are not for this driver
+        c = noWords();
+        c.w[2] = PARAMETER_MTU;
+        c.w[5] = MTU_MAX;
+        let _ = must(a, SET_PARAMETER, borrow c); // logged; without it a longer frame comes in parts, and is dropped
+    }
+    if (a.format != DQO_RDA &&
+        (!registerPages(a, 0, pagesFor(a.txSlots, SLOT), a.txDma[..], TX_PAGES_OFF) ||
+            !registerPages(a, regRead(a, REG_TX_QUEUES), pagesFor(a.rxSlots, a.rxStride), a.rxDma[..], RX_PAGES_OFF))) {
+        return false;
+    }
+    let raw = isDqo(a);
+    var rxDoor: usize = 0;
+    var txDoor: usize = 0;
+    var rxIrq: usize = 0;
+    var txIrq: usize = 0;
+    {
+        var guard = a.state.lock();
+        freshRings(a, guard.data());
+    }
+    // gve_adminq_create_rx_queue. DQO: the ring that frames come in is the "descriptors", that of buffers the "data".
+    c = noWords();
+    c.w[5] = 1; // its interrupt
+    putAddress(mut c, 6, a, CONTROL, RX_SAID_OFF);
+    putAddress(mut c, 8, a, RX_DONE, 0);
+    putAddress(mut c, 10, a, RX_RING, 0);
+    c.w[12] = if (raw) RAW_ADDRESSES else regRead(a, REG_TX_QUEUES); // the reference gives no list's number to either DQO
+    c.w[13] = a.rxRing << 16 | SLOT;
+    c.w[14] = if (raw) a.rxRing << 16 else 0;
+    if (!must(a, CREATE_RX, borrow c)) {
+        return false;
+    }
+    // gve_adminq_create_tx_queue.
+    c = noWords();
+    putAddress(mut c, 4, a, CONTROL, TX_SAID_OFF);
+    putAddress(mut c, 6, a, TX_RING, 0);
+    c.w[8] = if (raw) RAW_ADDRESSES else 0;
+    if (raw) {
+        putAddress(mut c, 10, a, TX_DONE, 0);
+    }
+    c.w[12] = a.txRing << 16 | (if (raw) a.txRing else 0);
+    if (!must(a, CREATE_TX, borrow c)) {
+        return false;
+    }
+    let counter = be(word(a, CONTROL, TX_SAID_OFF + 4));
+    if (counter >= a.counters) {
+        warn(a, "gve: %s: a counter numbered %u, of %u\0".ptr as *CChar, counter, a.counters);
+        return false;
+    }
+    if (!doorbell(a, RX_SAID_OFF, mut rxDoor) || !doorbell(a, TX_SAID_OFF, mut txDoor) ||
+        !doorbell(a, IRQS_OFF, mut txIrq) || !doorbell(a, IRQS_OFF + IRQ_STRIDE, mut rxIrq)) {
+        return false;
+    }
+    var guard = a.state.lock();
+    let r = guard.data();
+    r.txDoor = txDoor;
+    r.rxDoor = rxDoor;
+    r.txIrq = txIrq;
+    r.rxIrq = rxIrq;
+    r.txCounter = counter as usize * 4;
+    if (raw) {
+        for (i in 0..a.rxSlots) {
+            rxPost(a, r, i);
+        }
+    } else {
+        r.rxGiven = a.rxRing; // each entry has its buffer for good (gve_prefill_rx_slots)
+        barrier(a);
+        wd32(a, rxDoor, be(r.rxGiven));
+    }
+    return true;
+}
+
+/// gve_clear_rx_ring and gve_clear_tx_ring: nothing given, nothing taken.
+fn freshRings(a: borrow Gve, r: borrow mut Rings) {
+    r.reset = 0;
+    r.idle = 0;
+    r.txGiven = 0;
+    r.txGone = 0;
+    r.txReported = 0;
+    r.txTaken = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.txNext = 0;
+    r.txOldest = 0;
+    r.rxTaken = 0;
+    r.rxGiven = 0;
+    r.rxSequence = 1;
+    r.rxMidFrame = false;
+    for (i in 0..a.txSlots) {
+        r.txFree[i as usize] = truncate<u8>(a.txSlots - 1 - i);
+        r.txBusy[i as usize] = false;
+    }
+    for (i in 0..RX_SLOTS as usize) {
+        r.rxPosted[i] = false;
+    }
+    if (!isDqo(a)) {
+        for (i in 0..a.rxRing) {
+            setWord(a, RX_RING, i as usize * 8 + 4, be(i * a.rxStride)); // the offset's high word stays 0
+        }
+    }
+}
+
+/// The two vectors, the transmit queue's first.
+/// Safety: `raw` outlives the vectors (irqOff, before the state can go).
+unsafe fn irqOn(raw: *mut Gve) -> i32 {
+    let a = Ptr.toBorrow(raw as *Gve);
+    let n = pci_msix_enable(a.pdev, 2);
+    if (n < 0) {
+        return n;
+    }
+    if (n < 2) {
+        pci_msix_disable(a.pdev);
+        return -ENODEV;
+    }
+    let tx = pci_msix_request(a.pdev, 0, gveTxIrq, raw as *mut void, "gve-tx\0".ptr as *CChar, IRQ_CPU_ANY);
+    let rx = if (tx < 0) tx
+        else pci_msix_request(a.pdev, 1, gveRxIrq, raw as *mut void, "gve-rx\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (rx < 0) {
+        pci_msix_disable(a.pdev);
+    }
+    return rx;
+}
+
+/// No interrupt after this, and none still being handled.
+/// Safety: thread context; `a.pdev` is the live device.
+fn irqOff(a: borrow Gve) {
+    unsafe { pci_msix_disable(a.pdev); }
+}
+
+/// The device may be used from here on (gve_unmask_all_queue_irqs).
+fn go(a: borrow Gve, link: bool) {
+    var guard = a.state.lock();
+    let r = guard.data();
+    r.link = link;
+    r.running = true;
+    if (isDqo(a)) {
+        wd32(a, r.txIrq, DQO_IRQ_ON | DQO_TX_INTERVAL);
+        wd32(a, r.rxIrq, DQO_IRQ_ON | DQO_RX_INTERVAL);
+    } else {
+        wd32(a, r.txIrq, 0);
+        wd32(a, r.rxIrq, 0);
+    }
+}
+
+fn linkUp(a: borrow Gve) -> bool => (regRead(a, REG_STATUS) & STATUS_LINK) != 0;
+
+/// Logs the link.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Gve, up: bool) {
+    unsafe {
+        klog(
+            KLOG_INFO, "gve: %s: link %s\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+            (if (up) "up\0" else "down\0").ptr as *CChar,
+        );
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// The byte `offset` bytes into the buffers of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn buffer(chunks: Slice<*mut u8>, offset: u32) -> *mut u8 =>
+    unsafe { chunks[offset as usize / CHUNK].add(offset as usize % CHUNK) };
+
+@context(irq)
+fn bufferDma(chunks: Slice<u64>, offset: u32) -> u64 =>
+    chunks[offset as usize / CHUNK] + (offset as usize % CHUNK) as u64;
+
+/// gve_rx_post_buf_dqo: receive buffer `i` to the device, whose doorbell is rung for every RX_BATCH of them.
+@context(irq)
+fn rxPost(a: borrow Gve, r: borrow mut Rings, i: u32) {
+    let at = (r.rxGiven & (a.rxRing - 1)) as usize * 32;
+    let dma = bufferDma(a.rxDma[..], i * a.rxStride);
+    setWord(a, RX_RING, at, i);
+    setWord(a, RX_RING, at + 8, lo32(dma));
+    setWord(a, RX_RING, at + 12, hi32(dma));
+    r.rxGiven += 1;
+    r.rxPosted[i as usize] = true;
+    if (r.rxGiven % RX_BATCH == 0) {
+        barrier(a);
+        wd32(a, r.rxDoor, r.rxGiven & (a.rxRing - 1));
+    }
+}
+
+/// A received frame of `bytes` bytes, `offset` bytes into the buffers: copied into a fresh cluster and handed up. The
+/// buffer stays where it is.
+/// Safety: the frame is inside its buffer: `offset` is a buffer's start or GQI_RX_PAD after it, and `bytes` is no more than
+/// TX_MAX. A cluster has MCLBYTES - NET_HEADROOM bytes after its data pointer, no less than that; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Gve, open: bool, whole: bool, offset: u32, bytes: u32) {
+    let stats = borrow a.nif.stats;
+    if (!open || !whole || bytes < ETH_HLEN || bytes > TX_MAX) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame longer than the MTU allows
+        return;
+    }
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, bytes as usize)
+            .copyFrom(Slice.fromRaw(buffer(a.rxBuf[..], offset) as *u8, bytes as usize));
+        b.len = bytes;
+        b.pkt.len = bytes;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// One part of a frame, `last` or not, `bad` or not: a frame of one good part goes up, and any other is dropped, counted
+/// once.
+@context(irq)
+fn takePart(a: borrow Gve, r: borrow mut Rings, last: bool, bad: bool, offset: u32, bytes: u32) {
+    let first = !r.rxMidFrame;
+    r.rxMidFrame = !last;
+    if (last) {
+        deliver(a, r.rxOpen, first && !bad, offset, bytes);
+    }
+}
+
+/// Whether the device has received something that was not taken yet. DQO's ring turns its phase over each time around, and
+/// GQI's counts from 1 to 7.
+@context(irq)
+fn rxPending(a: borrow Gve, r: borrow mut Rings) -> bool {
+    let i = (r.rxTaken & (a.rxRing - 1)) as usize;
+    if (isDqo(a)) {
+        let phase = (word(a, RX_DONE, i * 32 + 4) & DQO_RX_DONE_PHASE) != 0;
+        return phase == (phaseOf(r.rxTaken, a.rxRing) != 0);
+    }
+    return (be(word(a, RX_DONE, i * GQI_RX_DESC + GQI_RX_LAST_WORD)) & 7) == r.rxSequence;
+}
+
+/// gve_rx_cleanup_dqo and gve_rx_cleanup: what the device received, oldest first, at most RX_BUDGET, each buffer given
+/// back. Whether it stopped at the budget, so there may be more. A number that is no posted buffer's is the device's
+/// fault, and it is restarted.
+@context(irq)
+fn rxProcess(a: borrow Gve, r: borrow mut Rings) -> bool {
+    var n: u32 = 0;
+    while (n < RX_BUDGET && r.reset == 0 && rxPending(a, r)) {
+        let i = r.rxTaken & (a.rxRing - 1);
+        r.rxTaken += 1;
+        n += 1;
+        if (isDqo(a)) {
+            let at = i as usize * 32;
+            let bad = (word(a, RX_DONE, at) & DQO_RX_ERROR) != 0;
+            let bytes = word(a, RX_DONE, at + 4) & 0x3FFF;
+            let last = (word(a, RX_DONE, at + 8) & DQO_RX_LAST) != 0;
+            let id = word(a, RX_DONE, at + 12) & 0xFFFF;
+            if (id >= a.rxSlots || !r.rxPosted[id as usize]) {
+                r.reset = WHY_BAD_RX;
+                break;
+            }
+            r.rxPosted[id as usize] = false;
+            takePart(a, r, last, bad, id * a.rxStride, bytes);
+            rxPost(a, r, id);
+        } else {
+            let said = be(word(a, RX_DONE, i as usize * GQI_RX_DESC + GQI_RX_LAST_WORD));
+            r.rxSequence = if (r.rxSequence == 7) 1 else r.rxSequence + 1;
+            let bytes = (said >> 16).saturatingSub(GQI_RX_PAD);
+            let bad = (said & GQI_RX_ERROR) != 0;
+            takePart(a, r, (said & GQI_RX_MORE) == 0, bad, i * a.rxStride + GQI_RX_PAD, bytes);
+        }
+    }
+    if (n > 0 && !isDqo(a)) {
+        r.rxGiven += n;
+        barrier(a);
+        wd32(a, r.rxDoor, be(r.rxGiven));
+    }
+    return n == RX_BUDGET;
+}
+
+/// The frames the device has sent; their buffers are free again.
+@context(irq)
+fn txReclaim(a: borrow Gve, r: borrow mut Rings) {
+    if (isDqo(a)) {
+        txReclaimDqo(a, r);
+    } else {
+        txReclaimGqi(a, r);
+    }
+}
+
+/// gve_tx_cleanup_tq: a counter of descriptors done, in order.
+@context(irq)
+fn txReclaimGqi(a: borrow Gve, r: borrow mut Rings) {
+    let done = be(word(a, COUNTERS, r.txCounter));
+    var n = done.wrappingSub(r.txGone);
+    if (n > r.txGiven.wrappingSub(r.txGone)) {
+        r.reset = WHY_BAD_TX;
+        return;
+    }
+    while (r.txUsed > 0) {
+        let descs = r.txDescs[r.txOldest as usize] as u32;
+        if (n < descs) {
+            return;
+        }
+        n -= descs;
+        r.txGone = r.txGone.wrappingAdd(descs);
+        r.txOldest = if (r.txOldest + 1 == a.txSlots) 0 else r.txOldest + 1;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// gve_tx_cleanup_dqo: a ring that says which frame was sent, and now and then how far the device has read its
+/// descriptors.
+@context(irq)
+fn txReclaimDqo(a: borrow Gve, r: borrow mut Rings) {
+    let mask = a.txRing - 1;
+    for (round in 0..a.txRing) {
+        let said = word(a, TX_DONE, (r.txTaken & mask) as usize * 8);
+        if (((said & DQO_TX_DONE_PHASE) != 0) != (phaseOf(r.txTaken, a.txRing) != 0)) {
+            return;
+        }
+        r.txTaken += 1;
+        let kind = (said >> 11) & 7;
+        let id = said >> 16;
+        if (kind == DQO_TX_DONE_FETCHED) {
+            let ahead = (id & mask).wrappingSub(r.txGone & mask) & mask;
+            if (ahead <= r.txGiven.wrappingSub(r.txGone)) {
+                r.txGone = r.txGone.wrappingAdd(ahead);
+            }
+        } else if (kind == DQO_TX_DONE_PACKET) {
+            if (id >= a.txSlots || !r.txBusy[id as usize]) {
+                r.reset = WHY_BAD_TX;
+                return;
+            }
+            r.txBusy[id as usize] = false;
+            r.txUsed -= 1;
+            r.txFree[(a.txSlots - 1 - r.txUsed) as usize] = truncate<u8>(id);
+            r.txStalled = 0;
+        }
+    }
+}
+
+/// Whether a frame can be given now: a buffer free, and two descriptors.
+@context(irq)
+fn txRoom(a: borrow Gve, r: borrow mut Rings) -> bool =>
+    r.txUsed < a.txSlots && r.txGiven.wrappingSub(r.txGone) + 2 < a.txRing;
+
+/// The interface's transmit: the frame is copied into a free buffer and its descriptors given to the device. Consumes the
+/// packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Gve, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn gveTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Gve) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (!txRoom(a, r)) {
+                txReclaim(a, r);
+            }
+            if (!txRoom(a, r)) {
+                rc = -ENOBUFS;
+            } else if (isDqo(a)) {
+                txPutDqo(a, r, m, total);
+            } else {
+                txPutGqi(a, r, m, total);
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` into the transmit buffer `i`, leaving a gap of `gap` bytes after the first `first`.
+/// Safety: the chain's lengths sum to at most TX_MAX, and `gap` is less than SLOT - TX_MAX, so the copies stay inside the
+/// SLOT-byte buffer; the buffer is the driver's until its descriptor is given.
+@context(irq)
+fn txCopy(a: borrow Gve, i: u32, m: *mut mbuf, first: usize, gap: usize) {
+    let to = buffer(a.txBuf[..], i * SLOT);
+    var done: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        var n = part.len as usize;
+        var from: usize = 0;
+        while (n > 0) {
+            let now = if (done < first && done + n > first) first - done else n;
+            let at = if (done < first) done else done + gap;
+            unsafe { SliceMut.fromRaw(to.add(at), now).copyFrom(Slice.fromRaw(part.data.add(from) as *u8, now)); }
+            done += now;
+            from += now;
+            n -= now;
+        }
+        c = part.next;
+    }
+}
+
+/// gve_xmit: one descriptor for the frame's first GQI_TX_FIRST bytes, and one for the rest if there is any.
+@context(irq)
+fn txPutGqi(a: borrow Gve, r: borrow mut Rings, m: *mut mbuf, total: u32) {
+    let i = r.txNext;
+    let first = if (total < GQI_TX_FIRST) total else GQI_TX_FIRST;
+    let descs: u32 = if (total > first) 2 else 1;
+    txCopy(a, i, m, first as usize, (GQI_TX_REST - GQI_TX_FIRST) as usize);
+    let mask = a.txRing - 1;
+    let at = (r.txGiven & mask) as usize * 16;
+    setWord(a, TX_RING, at, be(descs)); // its kind is 0, and there are no offloads
+    setWord(a, TX_RING, at + 4, be(total << 16 | first));
+    setWord(a, TX_RING, at + 8, 0);
+    setWord(a, TX_RING, at + 12, be(i * SLOT));
+    if (descs == 2) {
+        let rest = (r.txGiven.wrappingAdd(1) & mask) as usize * 16;
+        setWord(a, TX_RING, rest, be(GQI_TX_SEGMENT));
+        setWord(a, TX_RING, rest + 4, be(total - first));
+        setWord(a, TX_RING, rest + 8, 0);
+        setWord(a, TX_RING, rest + 12, be(i * SLOT + GQI_TX_REST));
+    }
+    r.txDescs[i as usize] = truncate<u8>(descs);
+    r.txNext = if (i + 1 == a.txSlots) 0 else i + 1;
+    r.txUsed += 1;
+    r.txGiven = r.txGiven.wrappingAdd(descs);
+    barrier(a);
+    wd32(a, r.txDoor, be(r.txGiven));
+}
+
+/// gve_xmit_dqo: a descriptor of context, which says nothing, and one for the frame, whose number its completion names.
+@context(irq)
+fn txPutDqo(a: borrow Gve, r: borrow mut Rings, m: *mut mbuf, total: u32) {
+    let i = r.txFree[(a.txSlots - 1 - r.txUsed) as usize] as u32;
+    r.txBusy[i as usize] = true;
+    r.txUsed += 1;
+    txCopy(a, i, m, total as usize, 0);
+    let mask = a.txRing - 1;
+    let context = (r.txGiven & mask) as usize * 16;
+    setWord(a, TX_RING, context, 0);
+    setWord(a, TX_RING, context + 4, 0);
+    setWord(a, TX_RING, context + 8, DQO_TX_CONTEXT);
+    setWord(a, TX_RING, context + 12, 0);
+    let last = r.txGiven.wrappingAdd(1);
+    var report: u32 = 0;
+    if (last.wrappingSub(r.txReported) >= REPORT_EVERY) { // gve_tx_request_desc_compl
+        report = DQO_TX_REPORT;
+        r.txReported = last;
+    }
+    let at = (last & mask) as usize * 16;
+    let dma = bufferDma(a.txDma[..], i * SLOT);
+    setWord(a, TX_RING, at, lo32(dma));
+    setWord(a, TX_RING, at + 4, hi32(dma));
+    setWord(a, TX_RING, at + 8, DQO_TX_PACKET | DQO_TX_LAST | report);
+    setWord(a, TX_RING, at + 12, i | total << 16);
+    r.txGiven = r.txGiven.wrappingAdd(2);
+    barrier(a);
+    wd32(a, r.txDoor, r.txGiven & mask);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn gveRelease(nif: *mut netif) {
+    let state: Box<Gve, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Gve) };
+}
+
+/// Frames handed to the device and not yet sent, and how many may be (a statistic).
+/// Safety: as gveTransmit; `capacity` is the caller's.
+@callback
+fn gveTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Gve) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(a.txSlots); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: gveTransmit, release: gveRelease, tx_pending: gveTxPending };
+
+// ---- The interrupts and the worker ----
+
+/// Lets an interrupt come again (gve_rx_cleanup_tq, gve_rx_cleanup_tq_dqo). A DQO interrupt masks itself when it comes,
+/// and what came meanwhile brings it at once. A GQI one is masked by hand, and what came before this may bring none: the
+/// caller looks again after it.
+@context(irq)
+fn irqAgain(a: borrow Gve, door: usize) {
+    wd32(a, door, if (isDqo(a)) DQO_IRQ_KEEP | DQO_IRQ_ON else be(GQI_IRQ_AGAIN));
+    barrier(a);
+}
+
+@context(irq)
+fn irqMask(a: borrow Gve, door: usize) {
+    if (!isDqo(a)) {
+        wd32(a, door, be(GQI_IRQ_MASK));
+    }
+}
+
+/// The transmit queue's vector (gve_tx_intr, gve_tx_cleanup_tq). A device at fault is left masked, for the worker to
+/// restart. Nothing waits for what a missed interrupt would have freed: transmit looks for itself.
+/// Safety: registered by irqOn with the device's Gve, which outlives the vector.
+@callback
+@context(irq)
+fn gveTxIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Gve) };
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted, which lets it back in if it should
+    }
+    irqMask(a, r.txIrq);
+    txReclaim(a, r);
+    if (r.reset == 0) {
+        irqAgain(a, r.txIrq);
+    }
+}
+
+/// The receive queue's vector (gve_rx_intr, gve_rx_cleanup_tq): what came, again while there is more, and once more after
+/// the interrupt was let back in. What IRQ_ROUNDS leave is the next interrupt's, or the worker's.
+/// Safety: as gveTxIrq.
+@callback
+@context(irq)
+fn gveRxIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Gve) };
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return;
+    }
+    irqMask(a, r.rxIrq);
+    for (round in 1..IRQ_ROUNDS + 1) {
+        let more = rxProcess(a, r);
+        if (r.reset != 0) {
+            return;
+        }
+        if (more && round < IRQ_ROUNDS) {
+            continue;
+        }
+        irqAgain(a, r.rxIrq);
+        if (isDqo(a) || round == IRQ_ROUNDS || !rxPending(a, r)) {
+            return;
+        }
+        irqMask(a, r.rxIrq);
+    }
+}
+
+fn whyText(why: u32) -> *CChar {
+    let text = match (why) {
+        WHY_ASKED => "a restart asked for by the device\0",
+        WHY_TX_HUNG => "transmit hung\0",
+        WHY_BAD_TX => "a frame that was not sent\0",
+        WHY_BAD_RX => "a receive buffer that was not posted\0",
+        WHY_AGAIN => "trying again\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device (gve_handle_reset, gve_restore): stopped, its admin queue and its queues made anew (what was queued
+/// to send is lost). When that fails the worker tries again after AGAIN_POLLS.
+/// Safety: from the worker, whose `raw` is the device's Gve.
+unsafe fn restart(raw: *mut Gve, why: u32) {
+    let a = Ptr.toBorrow(raw as *Gve);
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.link = false;
+        r.reset = 0;
+        r.idle = 0;
+    }
+    klog(
+        KLOG_WARN, "gve: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+        whyText(why),
+    );
+    irqOff(a);
+    if (!stop(a) || !adminOn(a)) {
+        return; // logged; the queues are left alone, as a device that did not stop may still use them
+    }
+    let vector = irqOn(raw);
+    if (vector < 0) {
+        warn(a, "gve: %s: no interrupts (%d, reason %u)\0".ptr as *CChar, truncate<u32>(vector), why);
+        return;
+    }
+    if (!queuesUp(a)) {
+        irqOff(a);
+        return; // logged
+    }
+    go(a, linkUp(a));
+}
+
+/// One pass of the worker: the link, the queues (an interrupt that was not delivered loses nothing for longer than a pass),
+/// the watchdog and a restart owed.
+/// Safety: as restart.
+unsafe fn poll(raw: *mut Gve) {
+    let a = Ptr.toBorrow(raw as *Gve);
+    let status = regRead(a, REG_STATUS);
+    let up = (status & STATUS_LINK) != 0;
+    var owed: u32 = 0;
+    var linkChanged = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            if (up != r.link) {
+                r.link = up;
+                r.txStalled = 0;
+                linkChanged = true;
+            }
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+            }
+            owed = if (r.reset != 0) r.reset
+                else if ((status & STATUS_RESET) != 0) WHY_ASKED
+                else if (r.txStalled >= TX_HUNG_POLLS) WHY_TX_HUNG
+                else 0;
+        } else {
+            r.idle = r.idle.saturatingAdd(1);
+            owed = if (r.idle >= AGAIN_POLLS) WHY_AGAIN else 0;
+        }
+    }
+    if (linkChanged) {
+        logLink(a, up);
+    }
+    if (owed != 0) {
+        restart(raw, owed);
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Gve, which remove keeps until thread_join has returned.
+@callback
+fn gveWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Gve) };
+    while (get(a.stopping) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (get(a.stopping) != 0) {
+            break;
+        }
+        unsafe { poll(arg as *mut Gve); }
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeGve(pdev: *mut pci_device) -> Result<Box<Gve, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("gve\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        reset: 0,
+        idle: 0,
+        txDoor: 0,
+        rxDoor: 0,
+        txIrq: 0,
+        rxIrq: 0,
+        txCounter: 0,
+        txGiven: 0,
+        txGone: 0,
+        txReported: 0,
+        txTaken: 0,
+        txUsed: 0,
+        txStalled: 0,
+        txFree: [0; 128],
+        txBusy: [false; 128],
+        txNext: 0,
+        txOldest: 0,
+        txDescs: [0; 128],
+        rxTaken: 0,
+        rxGiven: 0,
+        rxSequence: 1,
+        rxMidFrame: false,
+        rxPosted: [false; 256],
+    })?;
+    return Box.createIn(KernelHeap {}, Gve {
+        pdev: pdev,
+        bar: 0,
+        doors: 0,
+        doorsSize: 0,
+        format: 0,
+        txRing: 0,
+        rxRing: 0,
+        counters: 0,
+        mtu: 0,
+        txSlots: 0,
+        rxSlots: 0,
+        rxStride: 0,
+        commands: AtomicU32.create(0),
+        area: [0 as *mut u8; 6],
+        areaDma: [0; 6],
+        areaBytes: [0; 6],
+        rxBuf: [0 as *mut u8; 64],
+        rxDma: [0; 64],
+        txBuf: [0 as *mut u8; 1],
+        txDma: [0; 1],
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// `bytes` of memory shared with the device, and its bus address in `dma`; null when there is none.
+/// Safety: `pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocShared(pdev: *mut pci_device, bytes: usize, dma: borrow mut u64) -> *mut u8 {
+    var d: u64 = 0;
+    let p = unsafe { dma_alloc(Pci.deviceOf(pdev), bytes, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+    dma = d;
+    return p;
+}
+
+fn allocArea(a: borrow mut Gve, area: usize, bytes: usize) -> bool {
+    let whole = (bytes + PAGE - 1) & ~(PAGE - 1);
+    var dma: u64 = 0;
+    a.area[area] = allocShared(a.pdev, whole, mut dma);
+    a.areaDma[area] = dma;
+    a.areaBytes[area] = whole;
+    return !a.area[area].isNull();
+}
+
+/// Everything the device's description decides (gve_tx_alloc_ring, gve_rx_alloc_ring). False when there is no memory.
+fn allocQueues(a: borrow mut Gve, about: borrow About) -> bool {
+    a.format = about.format;
+    a.txRing = about.txRing;
+    a.rxRing = about.rxRing;
+    a.counters = about.counters;
+    a.mtu = about.mtu;
+    let raw = about.format != GQI_QPL;
+    if (raw) {
+        // A frame takes two descriptors, and the device may be some way behind in saying which it has read.
+        a.txSlots = if (a.txRing / 4 < TX_SLOTS) a.txRing / 4 else TX_SLOTS;
+        a.rxSlots = RX_SLOTS;
+        a.rxStride = SLOT;
+    } else {
+        let slots = a.txRing / DESCS_PER_PAGE * 2;
+        a.txSlots = if (slots < TX_SLOTS) slots else TX_SLOTS;
+        a.rxSlots = a.rxRing;
+        a.rxStride = truncate<u32>(PAGE);
+    }
+    let tx = a.txRing as usize;
+    let rx = a.rxRing as usize;
+    if (!allocArea(a, COUNTERS, a.counters as usize * 4) || !allocArea(a, TX_RING, tx * 16) ||
+        !allocArea(a, RX_RING, if (raw) rx * 32 else rx * 8) ||
+        !allocArea(a, RX_DONE, if (raw) rx * 32 else rx * GQI_RX_DESC) || (raw && !allocArea(a, TX_DONE, tx * 8))) {
+        return false;
+    }
+    for (i in 0..chunksFor(a.txSlots, SLOT)) {
+        var d: u64 = 0;
+        a.txBuf[i] = allocShared(a.pdev, CHUNK, mut d);
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..chunksFor(a.rxSlots, a.rxStride)) {
+        var d: u64 = 0;
+        a.rxBuf[i] = allocShared(a.pdev, CHUNK, mut d);
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocQueues and start got.
+/// Safety: the device no longer uses the memory (it was stopped, or never started).
+fn freeDma(a: borrow mut Gve) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..AREAS) {
+        if (!a.area[i].isNull()) {
+            unsafe { dma_free(dev, a.areaBytes[i], a.area[i] as *mut void, a.areaDma[i]); }
+            a.area[i] = 0 as *mut u8;
+        }
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Gve) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Gve) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    pci_enable_device(pdev, true);
+    let _ = dma_set_mask(Pci.deviceOf(pdev), 64);
+    a.bar = pci_map_bar(pdev, 0);
+    a.doors = pci_map_bar(pdev, 2);
+    if (a.bar == 0 || a.doors == 0) {
+        klog(KLOG_ERROR, "gve: %s: its registers cannot be mapped\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.doorsSize = truncate<usize>(Ptr.toBorrow(pdev as *pci_device).bar[2].size);
+    if (!allocArea(a, CONTROL, CONTROL_BYTES)) {
+        klog(KLOG_ERROR, "gve: %s: cannot allocate the admin queue\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    if ((a.areaDma[CONTROL] / PAGE as u64) >> 32 != 0) {
+        klog(KLOG_ERROR, "gve: %s: the admin queue is past what its register holds\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    var about = About { format: 0, txRing: 0, rxRing: 0, counters: 0, mtu: 0, pages: 0, mac: [0; 6] };
+    {
+        let b = Ptr.toBorrow(raw as *Gve);
+        if (!stop(b) || !adminOn(b) || !tellDriver(b) || !describe(b, mut about)) {
+            return -EIO; // logged
+        }
+        let text = "GVE-CosmoOS-1.0.0\n";
+        for (i in 0..text.length) {
+            wr8(b, REG_VERSION, text[i]);
+        }
+    }
+    let mac = about.mac;
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        any |= mac[i];
+    }
+    if (any == 0 || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "gve: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+    if (!allocQueues(a, borrow about)) {
+        klog(KLOG_ERROR, "gve: %s: cannot allocate the queues\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    let pages = pagesFor(a.txSlots, SLOT) + pagesFor(a.rxSlots, a.rxStride);
+    if (a.format != DQO_RDA && pages > about.pages) {
+        warn(
+            Ptr.toBorrow(raw as *Gve),
+            "gve: %s: it takes %u pages of buffers, and %u are needed\0".ptr as *CChar,
+            about.pages,
+            pages,
+        );
+        return -EIO;
+    }
+    let vector = irqOn(raw);
+    if (vector < 0) {
+        klog(KLOG_ERROR, "gve: %s: no two MSI-X vectors (%d)\0".ptr as *CChar, name, vector);
+        return vector;
+    }
+    let a2 = Ptr.toBorrow(raw as *Gve);
+    if (!queuesUp(a2)) {
+        return -EIO; // logged
+    }
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    var up = linkUp(a2);
+    for (i in 0..LINK_WAIT_POLLS) {
+        if (up) {
+            break;
+        }
+        thread_sleep_ns(POLL_NS);
+        up = linkUp(a2);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = if (about.mtu < MTU_MAX) about.mtu else MTU_MAX;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;               // no offloads
+    let a3 = Ptr.toBorrow(raw as *Gve);
+    go(a3, up);
+    klog(
+        KLOG_INFO, "gve: %s is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, queue format %u, MSI-X vector %d\0".ptr as *CChar, name,
+        borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        mac[4] as u32, mac[5] as u32, a3.format, vector,
+    );
+    logLink(a3, up);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "gve: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(gveWorker, raw as *mut void, "gve\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "gve: %s: no worker thread: the device will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Gve) {
+    let a = Ptr.toBorrowMut(raw);
+    if (!a.area[CONTROL].isNull()) {
+        irqOff(Ptr.toBorrow(raw as *Gve));
+        if (stop(Ptr.toBorrow(raw as *Gve))) {
+            freeDma(a);
+        } else {
+            device_retain_dma(Pci.deviceOf(pdev)); // it did not stop: never probe it again (U14)
+        }
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+    if (a.doors != 0) {
+        device_unmap_mmio(a.doors);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn gveProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeGve(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Gve, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (gveRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Gve.
+@callback
+fn gveRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Gve;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Gve) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    set(a.stopping, 1);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    irqOff(a);
+    let idle = stop(a);
+    unsafe { Pci.setDrvdata(pdev, 0 as *mut void); }
+    if (!idle) {
+        // It may still run: the memory stays its own, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "gve: %s: retaining RX/TX DMA: the device did not stop\0".ptr as *CChar, Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    freeDma(unsafe { Ptr.toBorrowMut(raw) });
+    unsafe {
+        device_unmap_mmio(a.bar);
+        device_unmap_mmio(a.doors);
+        // The creator's reference; gveRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [pci_id; 2] = [pci_id { vendor: VENDOR_GOOGLE, device: GVNIC }, pci_id { flags: PCI_ID_END_FLAGS }];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "gve\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: gveProbe,
+    remove: gveRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("gve_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("gve_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

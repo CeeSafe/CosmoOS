@@ -19,7 +19,7 @@ framework in `kernel/device/`. Drivers contain no generic bus logic.
 - `network/`: the `e1000e` module, the first NIC that is not virtio
   (`docs/drivers/e1000e/`), and in CeeSafe two gigabit cards, `alx` (Killer
   E2200) and `rtl8168` (Realtek), Realtek's 2.5-gigabit `rtl8125`, Intel's server and 2.5-gigabit adapters,
-  `igb`, VMware's own, `vmxnet3`, and Amazon's, `ena`.
+  `igb`, VMware's own, `vmxnet3`, Amazon's, `ena`, and Google's, `gve`.
   `network/README.md`.
 - `usb/`: the `xhci` module (USB core and controller driver) and the modules of its class drivers, `usb_storage`, `usb_hid`, `usb_hub` and `usb_ether` (network adapters): the first bus whose devices arrive, leave and have a parent. `docs/drivers/usb/`.
 - `vmbus/`: Hyper-V's VMBus, its SCSI disks (storvsc) and its network
