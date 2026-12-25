@@ -28,6 +28,7 @@ UNUSED_HERE(process_current)
 UNUSED_HERE(process_kill)
 UNUSED_HERE(process_thread_exit)
 UNUSED_HERE(signal_send_thread)
+UNUSED_HERE(trace_seccomp)
 
 #define MOST 512u
 struct insn { uint16_t code; uint8_t jt, jf; uint32_t k; };
