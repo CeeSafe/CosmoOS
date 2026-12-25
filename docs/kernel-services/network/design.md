@@ -67,7 +67,8 @@ struct netif {
     char name[8];                            /* "lo", "eth0" */
     unsigned index;
     uint8_t mac[6];
-    uint32_t mtu;                            /* 1500; lo 65535 */
+    uint32_t mtu;                            /* 1500; lo 65535: netif_set_mtu changes it */
+    uint32_t mtu_max;                        /* the device's: what it registered with */
     unsigned flags;                          /* NETIF_UP, NETIF_LOOPBACK, NETIF_NOARP */
     struct { uint32_t addr, mask, gateway; } ip4;   /* network byte order, 0 = unset */
     struct in6_addr ip6_ll;                  /* link-local */
@@ -862,6 +863,31 @@ choosing for ten minutes. Quotes of other protocols are ignored (no
 consumer of the cache exists for them yet).
 `pmtu_updates` counts accepted messages. IPv6 keeps its minimum-MTU
 behaviour (1280) for now.
+
+### An interface's MTU
+
+`netif_set_mtu(nif, mtu)` changes what an interface sends at a time, from
+576 bytes (`NETIF_MTU_MIN`, what every IPv4 host takes) to what its device
+registered with (`mtu_max`); anything else is `-EINVAL`. What it receives is
+not cut short: the receive buffers are the device's. Two things call it. One
+is `SIOCSIFMTU` (`ifconfig eth0 mtu 1400`, root's). The other is the DHCP
+client, which asks for option 26 and applies it: the lease's MTU, the
+device's at most, until a lease names another or none, or the lease ends. A
+network whose links carry a header of their own (a cloud's overlay, a VPN)
+tells its machines that way, and a machine that does not listen loses every
+full-sized packet it sends.
+
+The field is one atomic word read at each use, so the change takes effect
+with the next packet. IPv4 cuts longer datagrams into fragments, and IPv6
+refuses them with `-EMSGSIZE` as before. New TCP connections take their MSS
+from the interface of their route, in both directions (`linkMss`). An open
+connection has segments cut for the old MTU, on their way and to be sent
+again. Its next long segment comes back from `ipv4_output` with
+`-EMSGSIZE`, and `sendBatch` treats that as a router's word that the segment
+was too long, but only from that segment on, since all before it has left
+(`shorten`).
+Raising the MTU empties the path MTU cache, so that new connections use it;
+an open one keeps its size.
 
 ### Ephemeral ports
 

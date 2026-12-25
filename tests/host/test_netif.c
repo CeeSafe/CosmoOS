@@ -185,6 +185,7 @@ void dhcp_client_kick(struct netif *nif) { note(10, slot_of(nif)); }
 void arp_flush(struct netif *nif) { note(11, slot_of(nif)); }
 void ipv4_routes_drop(uint32_t index, bool lease_only) { (void)index, (void)lease_only; }
 void ipv4_frag_flush(uint32_t index) { (void)index; }
+void ipv4_pmtu_flush(void) { }
 void nd_flush(struct netif *nif) { note(12, slot_of(nif)); }
 void arp_init(void) { note(13, 0); }
 void nd_init(void) { note(14, 0); }

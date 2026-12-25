@@ -400,11 +400,11 @@ while the gateway is still on the link; a change drops the interface's
 neighbours, as the DHCP client's does. A hand-set address on an
 interface the DHCP client manages lasts until the lease changes.
 
-Two setters exist only to answer. `SIOCSIFMTU` takes the MTU the
-interface has and refuses any other with `-EOPNOTSUPP`: an interface's
-MTU is fixed while it is registered (NET-9). `SIOCSIFHWADDR` likewise: the
-address a NIC filters on is the device's, and the link-local address is
-derived from it at registration. Both are in the inventory.
+`SIOCSIFMTU` calls `netif_set_mtu`: 576 bytes at least and the device's own
+MTU at most, `-EINVAL` outside that. One setter exists only to answer:
+`SIOCSIFHWADDR` takes the address the interface has and refuses any other
+with `-EOPNOTSUPP`, since the address a NIC filters on is the device's, and
+the link-local address is derived from it at registration (NET-9).
 
 `route` and `arp` (NET-12) use `SIOCADDRT`, `SIOCDELRT`, `SIOCSARP`,
 `SIOCDARP` and `SIOCGARP` on any IPv4 socket. `struct rtentry` gives a

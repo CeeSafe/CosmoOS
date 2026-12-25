@@ -51,6 +51,7 @@ extern "C" {
         mac: [u8; 6];
         index: u32;
         ip4: netif_ip4;
+        mtu_max: u32;
     }
     // Declared by their first field, so the table's initialiser names it (gcc's -Wmissing-braces).
     struct timer {
@@ -103,6 +104,7 @@ extern "C" {
     @effects()
     fn arp_flush(nif: *mut netif);
     @effects()
+    fn netif_set_mtu(nif: *mut netif, mtu: u32) -> i32;
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
     @effects()
     fn random_u64() -> u64;
@@ -156,11 +158,14 @@ const DHCP_OFFER: u8 = 2;
 const DHCP_REQUEST: u8 = 3;
 const DHCP_ACK: u8 = 5;
 const DHCP_NAK: u8 = 6;
+/// netif.h's.
+const NETIF_MTU_MIN: u32 = 576;
 const OPT_PAD: u8 = 0;
 const OPT_SUBNET: u8 = 1;
 const OPT_ROUTER: u8 = 3;
 const OPT_DNS: u8 = 6;
 const OPT_HOSTNAME: u8 = 12;
+const OPT_MTU: u8 = 26; // the interface's MTU (RFC 2132 §5.1)
 const OPT_REQIP: u8 = 50;
 const OPT_LEASE: u8 = 51;
 const OPT_MSGTYPE: u8 = 53;
@@ -257,6 +262,7 @@ struct Client {
     mask: u32;
     router: u32;
     routes: LeaseRoutes; // option 121's
+    mtu: u32;            // option 26's as it was applied, or 0
     dns: [u32; 3];
     ndns: u8;
     hostname: [u8; 64]; // option 12 as the ACK named it, or empty
@@ -274,7 +280,7 @@ struct Client {
 static mut CLIENTS: [Client; 4] = [Client {
     nif: 0 as *mut netif, in_use: AtomicBool.constant(false), stopping: false, state: 0, xid: 0, tries: 0,
     next_ns: 0, start_ns: 0, req_ns: 0, offer_addr: 0, server: 0, addr: 0, mask: 0, router: 0,
-    routes: noRoutes(), dns: [0; 3], ndns: 0, hostname: [0; 64], lease_s: 0, t1_s: 0, t2_s: 0, t1_at: 0, t2_at: 0, end_at: 0, timer: timer {
+    routes: noRoutes(), mtu: 0, dns: [0; 3], ndns: 0, hostname: [0; 64], lease_s: 0, t1_s: 0, t2_s: 0, t1_at: 0, t2_at: 0, end_at: 0, timer: timer {
         link: list_node { next: 0 as *mut list_node, prev: 0 as *mut list_node },
     },
     work: net_work {
@@ -397,6 +403,8 @@ fn putNative16(b: SliceMut<u8>, at: usize, v: u16) {
 }
 
 /// The u32 in network order at `at`.
+fn be16(b: Slice<u8>, at: usize) -> u32 => ((b[at] as u32) << 8) | (b[at + 1] as u32);
+
 fn be32(b: Slice<u8>, at: usize) -> u32 =>
     ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
 
@@ -455,7 +463,7 @@ unsafe fn send(nif: *mut netif, tx: borrow Tx) {
         o = putOpt4(frame, o, OPT_SERVERID, tx.server_opt);
     }
     frame[o] = OPT_PARAMS;
-    frame[o + 1] = 8;
+    frame[o + 1] = 9;
     frame[o + 2] = OPT_SUBNET;
     frame[o + 3] = OPT_ROUTES; // before the router (RFC 3442)
     frame[o + 4] = OPT_ROUTER;
@@ -464,7 +472,8 @@ unsafe fn send(nif: *mut netif, tx: borrow Tx) {
     frame[o + 7] = OPT_LEASE;
     frame[o + 8] = OPT_T1;
     frame[o + 9] = OPT_T2;
-    o = o + 10;
+    frame[o + 10] = OPT_MTU;
+    o = o + 11;
     frame[o] = OPT_END;
     o = o + 1;
     while (o - dhAt < BOOTP_MIN) {
@@ -591,6 +600,9 @@ fn loseLease(c: borrow mut Client) {
     c.mask = 0;
     c.router = 0;
     c.routes = noRoutes();
+    unsafe {
+        setMtu(c, 0);
+    }
     c.ndns = 0;
     c.hostname[0] = 0;
     c.lease_s = 0;
@@ -798,6 +810,18 @@ fn sameRoutes(a: borrow LeaseRoutes, b: borrow LeaseRoutes) -> bool {
     return same;
 }
 
+/// The lease's MTU, the device's at most; one shorter than IPv4 needs of a link counts as none. A lease that names none leaves an MTU set by hand alone, and takes back one that a lease gave.
+/// Safety: as setRoutes.
+unsafe fn setMtu(c: borrow mut Client, named: u32) {
+    let given = if (named < NETIF_MTU_MIN) 0 else named;
+    if (given == c.mtu) {
+        return;
+    }
+    let most = Ptr.toBorrow(c.nif as *netif).mtu_max;
+    netif_set_mtu(c.nif, if (given == 0 || given > most) most else given);
+    c.mtu = given;
+}
+
 /// The lease's routes in place of those it gave before, the ones on the link first: a router may be reached by one.
 /// Under the client's lock, the address set.
 /// Safety: `c.nif` is referenced while the slot is in use.
@@ -850,6 +874,8 @@ unsafe fn bindLease(c: borrow mut Client, dh: *u8, dhlen: u32) -> bool {
         }
     }
     let rerouted = !sameRoutes(borrow routes, borrow c.routes);
+    let mtuAt = netparse_dhcp_opt(dh.add(DHCP_FIXED), dhlen - DHCP_FIXED_LEN, OPT_MTU, borrow mut ol as *mut u8);
+    setMtu(c, if (mtuAt >= 0 && ol == 2) be16(Slice.fromRaw(dh.add(DHCP_FIXED + truncate<usize>(mtuAt)), 2), 0) else 0);
     let ndns = ls[17];
     for (i in 0..ndns as usize) {
         c.dns[i] = word(ls[..], 18 + 4 * i);
@@ -1191,6 +1217,7 @@ unsafe fn stop(nif: *mut netif) {
     let cs = spin_lock_irqsave(lockOf(cp));
     let c = Ptr.toBorrowMut(cp);
     c.routes = noRoutes();
+    setMtu(c, 0);
     ipv4_routes_drop(Ptr.toBorrow(nif as *netif).index, true);
     c.in_use.storeWith(false, StoreOrdering.Release);
     c.nif = 0 as *mut netif;
