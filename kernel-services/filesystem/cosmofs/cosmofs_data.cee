@@ -1107,6 +1107,39 @@ unsafe fn truncateRecord(fs: *mut cfs, inp: *mut cfs_inode, keep: u64) -> i32 {
     return rc;
 }
 
+/// Where the map ends: the logical block after the last one a run names, 0 for a map with none. A file's length says
+/// nothing of it: a length may be set far past any data (CF36's steps are of the map).
+/// Safety: as mapExt; `end` writable.
+@export("cfs_map_end")
+unsafe fn mapEnd(fs: *mut cfs, inp: *cfs_inode, end: *mut u64) -> i32 {
+    end.write(0);
+    if (mapIsTree(fs as *cfs, inp)) {
+        var p = pathNew();
+        let rc = treeFind(fs, inp, BLOCKS_END - 1, mut p);
+        if (rc != 0) {
+            return rc;
+        }
+        if (p.n != 0) {
+            let last = run(ebExt(p.leaf), p.n - 1);
+            end.write(last.lblk as u64 + extCount(last.count) as u64);
+        }
+        pathPut(fs, mut p);
+        return 0;
+    }
+    var ext = 0 as *mut cfs_extent;
+    var n: u32 = 0;
+    let rc = extentsLoad(fs, inp, borrow mut ext as *mut *mut cfs_extent, borrow mut n as *mut u32);
+    if (rc != 0) {
+        return rc;
+    }
+    if (n != 0) {
+        let last = run(ext, n - 1);
+        end.write(last.lblk as u64 + extCount(last.count) as u64);
+    }
+    kfree(ext as *mut void);
+    return 0;
+}
+
 /// Keep logical blocks below `keep`; free the rest.
 /// Safety: as setExtent.
 @export("cfs_truncate_blocks")

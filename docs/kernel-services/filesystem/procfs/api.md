@@ -23,6 +23,7 @@ off one.
 | `/proc/<pid>/root` | symbolic link | `/`; the same rules |
 | `/proc/<pid>/exe` | symbolic link | the executable's traversed name from its exec (`/bin/sh` is `/bin/busybox`); the same rules, and `ENOENT` for an image from the boot archive |
 | `/proc/<pid>/maps` | file, 0444, opened only under P5 | Linux's line per region, by address: range, `rwx` and `p` or `s`, offset, device, inode, and `[stack]`, `[heap]` or `[sigpage]`; no file's path |
+| `/proc/<pid>/smaps` | file, 0444, opened only under P5 | each line of `maps`, with what of the region is in memory under it: `Size`, `Rss`, `Pss`, `Shared_Clean`, `Shared_Dirty`, `Private_Clean`, `Private_Dirty`, `Referenced`, `Anonymous` in kB, and `VmFlags` |
 | `/proc/<pid>/statm` | file, 0444 | the pages mapped and resident, then five zeros |
 | `/proc/<pid>/comm` | file, 0444 | the process's name |
 | `/proc/<pid>/mounts` | file, 0444 | as `/proc/mounts`, for the reader |
@@ -84,5 +85,5 @@ the VFS.
 
 Anything system-wide not on P4's list: those are `sysctl` names, which
 is a curated list, and a second spelling of a fact is how a namespace
-rots (invariant P2); `/proc/sys` has the few Linux programs read. `smaps`,
-which would count each region's pages. `/sys` is not created.
+rots (invariant P2); `/proc/sys` has the few Linux programs read. `/sys` is
+not created.

@@ -226,11 +226,15 @@ are not packages of their own:
 | Port | Package(s) | Linked in |
 |---|---|---|
 | zlib | none (a library) | |
-| ncurses | none (a library); `xterm-256color`, `vt100` and `linux` compiled in as fallbacks, so there is no terminfo tree | |
+| ncurses | none (a library); `xterm-256color`, `tmux-256color`, `vt100` and `linux` compiled in as fallbacks, so there is no terminfo tree | |
 | nano | `nano` | ncurses |
 | curl | `curl` | mbedTLS (`ports/mbedtls/`), zlib |
 | git | `git` (`git`, and `git-remote-https` under `/usr/libexec/git-core`) | curl's library, mbedTLS, zlib |
 | OpenSSH | `openssh-client` (`ssh`, `scp`, `sftp`, `ssh-keygen`); `openssh-server` (`sshd` and its helpers) | its own crypto (`--without-openssl`), zlib |
+| libevent | none (a library) | |
+| tmux | `tmux` | libevent, ncurses |
+| SQLite | `sqlite` (`sqlite3`) | nothing |
+| Valkey | `valkey` (`valkey-server`, `valkey-cli`, `valkey-benchmark`, a service definition) | the libraries its source carries, Lua among them |
 | ceessh | `ceessh` (`ceesshd`, with its SFTP server and key generator) | nothing: its cryptography is CeeSafe's |
 
 TLS is mbedTLS, as it is for `wget` and `cosmo-fetch`. It checks against

@@ -13,7 +13,8 @@ PASS/FAIL from two independent signals:
 
 Both must agree. A timeout, a panic marker, or a missing marker is a
 failure. The full serial log is always written to --log and echoed on
-failure so CI output is self-explanatory.
+failure so CI output is self-explanatory, with the last of what QEMU said
+itself.
 
 A failing self-test that is on the repository's load-sensitive list
 (docs/testing/flakes.md) is named as such in the failure report, so the
@@ -569,6 +570,7 @@ LINUXTEST_MARKERS = [
     r"^lxbig: ok$",
     # lxtimer: timer_create and its family.
     r"^lxtimer: value ok$",
+    r"^lxtimer: counter ok$",
     r"^lxtimer: overrun ok$",
     r"^lxtimer: share ok$",
     r"^lxtimer: thread ok$",
@@ -1460,6 +1462,13 @@ def main():
         if not text.endswith("\n"):
             print()
         print("---- end of log ----")
+        # A QEMU that did not start says why on its stderr, and a CI run's
+        # other files are hard to come by.
+        with open(os.path.splitext(args.log)[0] + "-qemu.log", "rb") as f:
+            said = f.read().decode("utf-8", errors="replace").splitlines()
+        if said:
+            print("---- QEMU's own messages (the last 20 lines) ----")
+            print("\n".join(said[-20:]))
         print_symbols(table)
         return 1
 

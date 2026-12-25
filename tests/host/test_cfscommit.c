@@ -45,8 +45,10 @@ _Static_assert(offsetof(struct cfs_mhdr, kind) == 4 && offsetof(struct cfs_dead_
 _Static_assert(sizeof(struct cfs_inode) <= 32 * 8 && sizeof(struct cfs_res) <= 2 * 8 && sizeof(bool) == 1,
                "cosmofs_commit.cee's stack slots");
 
-/* The digest of the C (cosmofs_commit.c, 2026-11-07), which the CeeSafe port gives. */
-#define COMMIT_DIGEST 0xddff362db23559a0ull
+/* The digest of the C (cosmofs_commit.c, 2026-11-07) was 0xddff362db23559a0, which the CeeSafe port gave. Recorded
+ * again when the line for a block the free list has no memory for changed its words and came to be said once and at each
+ * doubling (CFS-41, cosmofs_alloc.cee): with the old line put back, the old digest. */
+#define COMMIT_DIGEST 0x3f62a03f67fa5a35ull
 #define ROUNDS 2000u
 #define SEED 0xC0331722026B11ADull
 
@@ -383,8 +385,23 @@ int cfs_snapshot_fill(struct cfs *fs, struct cfs_res *res, bool *held, unsigned 
     return hook_rc();
 }
 
+/* CF36's seams, for test_orphan_owed. As the digest's rounds leave them, no inode has more than three blocks and a
+ * step is 32768, so the replay releases every one as the C did and nothing here is in the digest. */
+static uint64_t g_map_end = UINT64_MAX;   /* where every inode's map ends; the replay takes the lesser of it and the length */
+static bool g_long;                       /* an inode is 100 blocks long */
+static unsigned g_truncates;
+
+int cfs_map_end(struct cfs *fs, const struct cfs_inode *in, uint64_t *end)
+{
+    (void)fs;
+    (void)in;
+    *end = g_map_end;
+    return 0;
+}
+
 int cfs_truncate_blocks(struct cfs *fs, struct cfs_inode *in, uint64_t keep_blocks)
 {
+    g_truncates++;
     note(24, in->ino);
     note(25, keep_blocks);
     if (in->direct[0].start != 0)
@@ -463,7 +480,7 @@ static void make_inode(struct cfs *fs, uint64_t ino, uint32_t nlink)
     in.ino = ino;
     in.nlink = nlink;
     in.mode = 1u << 12;
-    in.size = pick(9000);
+    in.size = g_long ? 100 * CFS_BLOCK : pick(9000);
     in.direct[0].start = pick(2) == 0 ? put_block(fs, 0, 0) : 0;
     in.direct[0].count = 1;
     /* Written through the real inode map, then the open transaction committed away: the test owns no buffer. */
@@ -806,10 +823,64 @@ static void test_digest(void)
     EXPECT(g_digest == COMMIT_DIGEST);
 }
 
+/* CF36: the replay of the orphan record releases an inode in the one transaction it has only when that takes no more
+ * than a step frees. One with more mapped stays on the list, untouched, for cfs_orphans_finish; one that is long
+ * with little mapped is released as before. A step is 8 blocks here (g_cosmofs_txn_frees at 16) and every inode 100
+ * blocks long. */
+static void test_orphan_owed(void)
+{
+    struct cfs *fs = calloc(1, sizeof(*fs));
+    EXPECT(fs != NULL);
+    fs->mem = calloc(NMEM, sizeof(*fs->mem));
+    fs->bitmap = calloc(1, NMEM * CHUNK / 8);
+    fs->bitmap_dirty = calloc(1, NMEM);
+    EXPECT(fs->mem != NULL && fs->bitmap != NULL && fs->bitmap_dirty != NULL);
+    unsigned saved = g_cosmofs_txn_frees;
+    g_cosmofs_txn_frees = 16;
+    g_long = true;
+    for (int mapped = 0; mapped < 2; mapped++) {
+        /* 50 blocks mapped, more than a step; or 3, fewer. */
+        g_map_end = mapped ? 50 : 3;
+        g_rng = SEED + 5;
+        unsigned owed = 0, released = 0, replays = 0;
+        for (unsigned round = 0; round < 300; round++) {
+            build(fs);
+            fs->rdonly = false;
+            g_fail_in = -1;
+            g_truncates = 0;
+            int rc = cfs_orphan_replay(fs);
+            if (rc == 0 && fs->failed == 0) {
+                replays++;
+                owed += fs->nr_orphans;
+                released += g_truncates;
+                if (mapped)
+                    EXPECT(g_truncates == 0);    /* nothing of an owed inode is touched */
+                else
+                    EXPECT(fs->nr_orphans == 0); /* nothing is left owed */
+            }
+            teardown(fs);
+            EXPECT(g_live == 0);
+        }
+        printf("  %s: %u replays, %u inodes left owed, %u released\n", mapped ? "50 blocks mapped" : "3 blocks mapped",
+               replays, owed, released);
+        EXPECT(replays > 20);
+        EXPECT(mapped ? owed > 20 && released == 0 : owed == 0 && released > 20);
+    }
+    g_map_end = UINT64_MAX;
+    g_long = false;
+    g_cosmofs_txn_frees = saved;
+    disk_clear();
+    free(fs->bitmap_dirty);
+    free(fs->bitmap);
+    free(fs->mem);
+    free(fs);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "commit_digest", test_digest },
+        { "orphan_owed", test_orphan_owed },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

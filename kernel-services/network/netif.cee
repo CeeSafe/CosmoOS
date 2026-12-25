@@ -47,7 +47,7 @@ extern "C" {
         name: [u8; 8];
         index: u32;
         mac: [u8; 6];
-        mtu: u32;
+        mtu: AtomicU32;
         flags: AtomicU32;
         ip4: netif_ip4;
         ip6_ll: in6_addr;
@@ -56,6 +56,7 @@ extern "C" {
         stats: netif_stats;
         link: list_node;
         lock: spinlock_t;
+        mtu_max: u32;
     }
     struct netif_info {
         name: [u8; 8];
@@ -148,6 +149,7 @@ extern "C" {
     fn dhcp_client_kick(nif: *mut netif);
     fn ipv4_routes_drop(index: u32, leaseOnly: bool);
     fn ipv4_frag_flush(index: u32);
+    fn ipv4_pmtu_flush();
     fn arp_flush(nif: *mut netif);
     fn nd_flush(nif: *mut netif);
     fn arp_init();
@@ -207,6 +209,8 @@ const NETIF_FORWARD: u32 = 32;
 const NETIF_MASQUERADE: u32 = 64;
 const NETIF_AUTOCONF: u32 = 128;
 const NETIF_CAP_TXCSUM: u32 = 1;
+/// The least MTU netif_set_mtu takes.
+const NETIF_MTU_MIN: u32 = 576;
 const NETIF_MAX: u32 = 32;
 const NET_CSUM_TX: u16 = 3;
 const EINVAL: i32 = 22;
@@ -458,7 +462,7 @@ unsafe fn register(nif: *mut netif) -> i32 {
     }
     let ops = b.ops;
     if (b.name[0] == 0 || !terminated || ops.isNull() || Ptr.toBorrow(ops).transmit.isNull() ||
-        Ptr.toBorrow(ops).release.isNull() || b.mtu < 68) {
+        Ptr.toBorrow(ops).release.isNull() || b.mtu.loadWith(LoadOrdering.Relaxed) < 68) {
         return -EINVAL;
     }
     let name = cText(b.name[..]);
@@ -483,6 +487,7 @@ unsafe fn register(nif: *mut netif) -> i32 {
     kobject_init(obj, borrow NETIF_TYPE as *kobject_type);
     kobject_track_code(obj, Ptr.toBorrow(ops).release as usize);
     b.flags.storeWith(b.flags.loadWith(LoadOrdering.Relaxed) & (NETIF_GONE ^ 0xffffffff), StoreOrdering.Relaxed);
+    b.mtu_max = b.mtu.loadWith(LoadOrdering.Relaxed);
     b.index = NEXT_INDEX;
     NEXT_INDEX += 1;
     spinlock_init(borrow mut b.lock as *mut spinlock_t, "netif\0".ptr as *CChar);
@@ -526,7 +531,7 @@ unsafe fn register(nif: *mut netif) -> i32 {
         line.hex(b.mac[i as usize] as u64, 2);
     }
     line.text(", mtu ");
-    line.decimal(b.mtu as u64);
+    line.decimal(b.mtu.loadWith(LoadOrdering.Relaxed) as u64);
     line.text(")");
     info(line);
     let flags = b.flags.loadWith(LoadOrdering.Relaxed);
@@ -844,6 +849,21 @@ unsafe fn connected(dst: u32) -> *mut netif {
     }
     spin_unlock_irqrestore(registryLock(), s);
     return best;
+}
+
+/// netif.h's netif_set_mtu. The packet paths read it once for each datagram.
+/// Safety: `nif` is a registered interface.
+@export("netif_set_mtu")
+unsafe fn setMtu(nif: *mut netif, mtu: u32) -> i32 {
+    let b = Ptr.toBorrow(nif as *netif);
+    if (mtu < NETIF_MTU_MIN || mtu > b.mtu_max) {
+        return -EINVAL;
+    }
+    if (b.mtu.loadWith(LoadOrdering.Relaxed) != mtu) {
+        b.mtu.storeWith(mtu, StoreOrdering.Release);
+        ipv4_pmtu_flush(); // what was learnt may be longer than the link now takes
+    }
+    return 0;
 }
 
 /// netif.h's netif_set_ipv4. The packet paths read these without the lock; the DHCP client changes them on a live
@@ -1531,7 +1551,7 @@ unsafe fn infoOf(n: borrow netif, out: *mut netif_info) {
     o.name[..k].copyFrom(name[..k]);
     o.index = n.index;
     o.flags = n.flags.loadWith(LoadOrdering.Acquire);
-    o.mtu = n.mtu;
+    o.mtu = n.mtu.loadWith(LoadOrdering.Relaxed);
     o.mac = n.mac;
     o.addr = n.ip4.addr.loadWith(LoadOrdering.Acquire);
     o.mask = n.ip4.mask.loadWith(LoadOrdering.Acquire);
@@ -1604,7 +1624,7 @@ unsafe fn dump() {
         var line = TextWriter.create(mut buffer[..]);
         line.bytes(cText(n.name[..]));
         line.text(if ((n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_UP) != 0) ": up mtu " else ": down mtu ");
-        line.decimal(n.mtu as u64);
+        line.decimal(n.mtu.loadWith(LoadOrdering.Relaxed) as u64);
         line.text("  ");
         dotted(mut line, n.ip4.addr.loadWith(LoadOrdering.Relaxed));
         line.text("  rx ");

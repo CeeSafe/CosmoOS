@@ -36,7 +36,7 @@ extern "C" {
         csum_start: u16;
     }
     /// kernel/include/kernel/netif.h: the flag word and the IPv4 triple, which other CPUs change atomically (ADR 0041
-    /// §3.1); the index and the MTU, fixed while the interface is registered.
+    /// §3.1); the MTU too (netif_set_mtu); the index, fixed while the interface is registered.
     struct netif_ip4 {
         addr: AtomicU32;
         mask: AtomicU32;
@@ -45,7 +45,7 @@ extern "C" {
     struct netif {
         obj: kobject;
         index: u32;
-        mtu: u32;
+        mtu: AtomicU32;
         flags: AtomicU32;
         ip4: netif_ip4;
     }
@@ -324,6 +324,9 @@ unsafe fn put(nif: *mut netif) {
 unsafe fn flagsOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).flags.loadWith(LoadOrdering.Relaxed);
 
 /// Safety: as flagsOf.
+unsafe fn mtuOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).mtu.loadWith(LoadOrdering.Relaxed);
+
+/// Safety: as flagsOf.
 unsafe fn addrOf(nif: *mut netif) -> u32 => Ptr.toBorrow(nif).ip4.addr.loadWith(LoadOrdering.Relaxed);
 
 /// Safety: as flagsOf.
@@ -466,7 +469,7 @@ unsafe fn pathMtu(dst: u32) -> u32 {
     if (nif.isNull()) {
         return IPV4_PMTU_MIN;
     }
-    let mtu = Ptr.toBorrow(nif).mtu;
+    let mtu = mtuOf(nif);
     put(nif);
     return mtu;
 }
@@ -905,7 +908,7 @@ unsafe fn cut(packet: *mut mbuf, limit: u32, src: u32, dst: u32, proto: u8, ttl:
 /// Safety: `nif` is referenced by the caller; `packet` is handed over.
 unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8, whole: bool) -> i32 {
     let total = Ptr.toBorrow(packet).pkt.len as u64 + IPV4_HLEN as u64;
-    var limit = Ptr.toBorrow(nif).mtu;
+    var limit = mtuOf(nif);
     if (total > 65535 || (whole && total > limit as u64)) {
         m_freem(packet);
         return -EMSGSIZE;
@@ -1353,7 +1356,7 @@ unsafe fn forward(input: *mut netif, inFlags: u32, packet: *mut mbuf, ihl: u32, 
         return;
     }
     // Too long for the next link and not to be cut: its sender is told what fits (RFC 1191).
-    let mtu = Ptr.toBorrow(out).mtu;
+    let mtu = mtuOf(out);
     if (whole && total > mtu) {
         sendError(
             m, Ptr.toBorrow(m).data as *ipv4_hdr, ICMP_DEST_UNREACH, ICMP_UNREACH_NEEDFRAG,

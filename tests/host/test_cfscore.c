@@ -651,6 +651,11 @@ int cfs_inode_read(struct cfs *fs, uint64_t ino, struct cfs_inode *out)
     return 0;
 }
 
+/* CF36, for test_orphans_owed: the replay leaves an inode owed (g_owes), which the mount has released once it is
+ * live, unless it is read-only or a maintenance mount. In the digest's rounds nothing is owed and nothing is called. */
+static bool g_owes;
+static unsigned g_owed, g_owed_kept, g_finishes;
+
 int cfs_orphan_replay(struct cfs *fs)
 {
     note(51, fs->sb.orphan_root);
@@ -662,7 +667,20 @@ int cfs_orphan_replay(struct cfs *fs)
         fs->replay_orphans = 1 + pick(5);
         cfs_note_dirty(fs);
     }
+    if (g_owes) {
+        fs->nr_orphans = 1;
+        g_owed++;
+        if (fs->rdonly || fs->maint)
+            g_owed_kept++;
+    }
     return 0;
+}
+
+void cfs_orphans_finish(struct cfs *fs)
+{
+    EXPECT(g_owes && !fs->rdonly && !fs->maint && fs->nr_orphans == 1);
+    fs->nr_orphans = 0;
+    g_finishes++;
 }
 
 int cfs_vnode_get(struct cfs *fs, uint64_t ino, struct vnode **out)
@@ -1101,10 +1119,31 @@ static void test_digest(void)
     EXPECT(g_digest == CORE_DIGEST);
 }
 
+/* CF36: what the replay left owed is released by every mount that comes up writable, and by no other. */
+static void test_orphans_owed(void)
+{
+    g_rng = SEED + 3;
+    g_faults = false;
+    g_owes = true;
+    g_owed = g_owed_kept = g_finishes = 0;
+    harness_klog_hook = on_klog;
+    harness_klog_min = KLOG_ERROR + 1;
+    for (unsigned round = 0; round < 400; round++)
+        round_();
+    harness_klog_hook = NULL;
+    harness_klog_min = KLOG_WARN;
+    g_owes = false;
+    printf("  %u replays left an inode owed, %u of them read-only or for maintenance; released %u times\n", g_owed,
+           g_owed_kept, g_finishes);
+    EXPECT(g_finishes > 50 && g_owed_kept > 5);
+    EXPECT(g_finishes == g_owed - g_owed_kept);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "core_digest", test_digest },
+        { "orphans_owed", test_orphans_owed },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

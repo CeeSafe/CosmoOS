@@ -168,11 +168,13 @@ static unsigned index_of(const struct fz_netif *f) { return (unsigned)(f - g_f);
 
 #define OPT_ROUTES 121   /* classless static routes (RFC 3442) */
 
-/* A frame into the digest. The C asked for seven options; the client asks for routes too, right after the netmask:
- * folded without that byte, as the C sent it, so that all else is held to what was recorded. */
+#define OPT_MTU    26    /* the interface's MTU */
+
+/* A frame into the digest. The C asked for seven options; the client asks for routes too, right after the netmask,
+ * and for the MTU, last: folded without those bytes, as the C sent it, so that all else is held to what was recorded. */
 static void mix_frame(const uint8_t *frame, uint32_t len)
 {
-    static const uint8_t asked[] = { OPT_PARAMS, 8, OPT_SUBNET, OPT_ROUTES, OPT_ROUTER };
+    static const uint8_t asked[] = { OPT_PARAMS, 9, OPT_SUBNET, OPT_ROUTES, OPT_ROUTER };
     static uint8_t b[2048];
     memcpy(b, frame, len);
     for (uint32_t at = NP_ETH + NP_IPV4 + NP_UDP + DHCP_FIXED; at + sizeof(asked) < len; at++)
@@ -182,7 +184,9 @@ static void mix_frame(const uint8_t *frame, uint32_t len)
             memcpy(&src, ip + 12, 4);
             memcpy(&dst, ip + 16, 4);
             b[at + 1] = 7;
-            memmove(b + at + 3, b + at + 4, len - at - 4);   /* the last byte is padding, as its neighbour is */
+            EXPECT(b[at + 10] == OPT_MTU);
+            memmove(b + at + 10, b + at + 11, len - at - 11);   /* the last byte is padding, as its neighbour is */
+            memmove(b + at + 3, b + at + 4, len - at - 4);
             np_l4_cksum4(uh, np_get16(uh + 4), src, dst, IPPROTO_UDP, 6);
             break;
         }
@@ -671,6 +675,7 @@ static void op_boot_wait(void)
  * `lease` seconds, broadcast. */
 static uint8_t g_opt121[64];   /* reply_to's option 121, or none */
 static unsigned g_opt121_len;
+static unsigned g_opt26;       /* and its MTU, or 0 for none */
 
 static size_t reply_to(unsigned i, uint8_t *f, uint8_t mt, uint32_t lease)
 {
@@ -696,6 +701,12 @@ static size_t reply_to(unsigned i, uint8_t *f, uint8_t mt, uint32_t lease)
         o = opt32(o, OPT_LEASE, lease);
         o = opt32(o, OPT_SUBNET, 0xffffff00u);
         o = opt4(o, OPT_ROUTER, router(i));
+        if (g_opt26 != 0) {
+            *o++ = OPT_MTU;
+            *o++ = 2;
+            *o++ = (uint8_t)(g_opt26 >> 8);
+            *o++ = (uint8_t)g_opt26;
+        }
         if (g_opt121_len != 0) {
             *o++ = OPT_ROUTES;
             *o++ = (uint8_t)g_opt121_len;
@@ -1023,8 +1034,47 @@ static void test_routes(void)
     g_benching = false;
 }
 
+/* Option 26: the lease's MTU, within what the device and IPv4 take; an MTU set by hand stands. */
+static void test_mtu(void)
+{
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    g_benching = true;   /* the digest is not this test's */
+    setup(1);
+    struct netif *nif = &g_f[0].nif;
+    struct ipv4_route_info r[4];
+    fz_clock_advance(3600000000000ull);   /* the lease of setup's script ends */
+    fz_run_work();
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1500);
+    g_opt26 = 1400;
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1400);
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1400);
+    EXPECT(netif_set_mtu(nif, 1300) == 0 && leased(r, 4) == 0 && nif->mtu == 1300);   /* the lease says what it said */
+    g_opt26 = 9000;
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1500);   /* the device's most */
+    g_opt26 = 1400;
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1400);
+    g_opt26 = 575;
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1500);   /* less than IPv4 needs: as none */
+    g_opt26 = 0;
+    EXPECT(netif_set_mtu(nif, 1300) == 0 && leased(r, 4) == 0 && nif->mtu == 1300);
+    g_opt26 = 1400;
+    EXPECT(leased(r, 4) == 0 && nif->mtu == 1400);
+    g_opt26 = 0;
+    fz_clock_advance(3600000000000ull);   /* the lease ends, and its MTU with it */
+    fz_run_work();
+    EXPECT(nif->ip4.addr == 0 && nif->mtu == 1500);
+    EXPECT(netif_set_mtu(nif, 575) == -EINVAL && netif_set_mtu(nif, 1501) == -EINVAL && nif->mtu == 1500);
+    dhcp_client_stop(nif);
+    g_running[0] = false;
+    teardown(baseline);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "dhcp digest", test_digest },
+    { "dhcp mtu", test_mtu },
     { "dhcp stop race", test_stop_race },
     { "dhcp routes", test_routes },
 };

@@ -79,6 +79,8 @@ extern "C" {
     fn cfst_fill_incompressible(buf: *mut u8, len: usize, seed: u32);
     fn cfst_engine_mount(bdp: *mut *mut blkdev, nblocks: u64, reason: *mut *CChar) -> bool;
     fn cfst_engine_unmount(bd: *mut blkdev, reason: *mut *CChar) -> bool;
+    /// cosmofs_alloc.cee's (cosmofs.h): the blocks a transaction frees before it is committed.
+    static g_cosmofs_txn_frees: AtomicU32;
     // faultinject.h's set-extent faults, armed only in a fault-injection build (ADR 0080 §3.3).
     struct thread;
     struct fi_stats {
@@ -110,7 +112,7 @@ extern "C" {
     const COSMOFSTEST_EXTENT_FACT_0: bool = true;
     /// cosmofstest_extent.cee's report, stats and page cache stats sizes and offsets
     @cvalue(
-        "sizeof(struct cosmofs_check_report) <= 1536 && sizeof(struct cosmofs_stats) <= 128 && offsetof(struct cosmofs_stats, free_blocks) == 8 && offsetof(struct cosmofs_stats, csum_failures) == 64 && sizeof(struct cosmofs_scrub_stats) <= 128 && offsetof(struct cosmofs_scrub_stats, unrecoverable) == 24 && sizeof(struct pagecache_stats) <= 128 && offsetof(struct pagecache_stats, wb_errors) == 48 && offsetof(struct pagecache_stats, dropped_dirty) == 56",
+        "sizeof(struct cosmofs_check_report) <= 1536 && sizeof(struct cosmofs_stats) <= 128 && offsetof(struct cosmofs_stats, free_blocks) == 8 && offsetof(struct cosmofs_stats, csum_failures) == 64 && offsetof(struct cosmofs_stats, pending_frees) == 36 && offsetof(struct cosmofs_stats, commits) == 48 && offsetof(struct cosmofs_stats, pending_orphans) == 120 && sizeof(struct cosmofs_scrub_stats) <= 128 && offsetof(struct cosmofs_scrub_stats, unrecoverable) == 24 && sizeof(struct pagecache_stats) <= 128 && offsetof(struct pagecache_stats, wb_errors) == 48 && offsetof(struct pagecache_stats, dropped_dirty) == 56",
     )
     const COSMOFSTEST_EXTENT_FACT_1: bool = true;
 }
@@ -173,6 +175,9 @@ const RLEN_I64: i64 = 8 * 4096;
 const REPORT_SIZE: usize = 1536;
 // struct cosmofs_stats, cosmofs_scrub_stats and pagecache_stats are given 16 words; their fields by offset.
 const ST_FREE: usize = 8;
+const ST_PENDING: usize = 36;
+const ST_COMMITS: usize = 48;
+const ST_ORPHANS: usize = 120;
 const ST_CSUM_FAILURES: usize = 64;
 const SC_UNRECOVERABLE: usize = 24;
 const PC_WB_ERRORS: usize = 48;
@@ -202,6 +207,10 @@ unsafe fn engStats(st: *mut [u64; 16]) -> bool => cfst_stats(cfst_mount_of(eng()
 /// A 64-bit field of a struct cosmofs_stats, cosmofs_scrub_stats or pagecache_stats.
 /// Safety: `st` filled by one of them.
 unsafe fn field64(st: *mut [u64; 16], off: usize) -> u64 => ByteOrder.readU64LE(Slice.fromRaw(st as *u8, 128), off);
+
+/// A 32-bit field of a struct cosmofs_stats.
+/// Safety: as field64.
+unsafe fn field32(st: *mut [u64; 16], off: usize) -> u32 => ByteOrder.readU32LE(Slice.fromRaw(st as *u8, 128), off);
 
 /// Whether the page cache recorded no write-back error and dropped no dirty page between `pc0` and `pc1`.
 /// Safety: both filled by pagecache_get_stats.
@@ -1556,6 +1565,308 @@ unsafe fn mapTree(h: borrow mut Held, bd: *mut blkdev, reason: *mut *CChar) -> b
     if (vfs_unlink(0 as *mut vnode, path) != 0) {
         return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/big\") == 0\0");
     }
+    return true;
+}
+
+// ---- cosmofs-free-bound ----
+
+/// The frees a transaction takes before it is committed, here: g_cosmofs_txn_frees, which is 65536 when no test has
+/// lowered it. The one seam of this test: a file whose blocks pass 65536 is 256 MiB, and a debug boot under emulation
+/// writes about 1 MiB a second (1024 pages written and written over took 7 s, x86-64 under QEMU, 2026-12-24).
+const FB_BOUND: u32 = 32;
+/// The most frees a transaction may hold (CF36): the bound, what one step of a cut adds (half the bound, in logical
+/// blocks) and the metadata of either.
+const FB_MOST: u32 = FB_BOUND + FB_BOUND / 2 + 32;
+const FB_PAGES: u32 = 192;
+const FB_CUT: u32 = 96;
+const FB_GONE: u32 = 176;
+/// Files too small for a cut in steps (a step is 16 blocks here), deleted one after another: 96 blocks.
+const FB_SMALL: u32 = 6;
+const FB_SMALL_PAGES: u32 = 16;
+/// A length far past the data: 1 TiB, 2^24 steps for a cut that walked the length.
+const FB_FAR: u64 = 0x100_0000_0000;
+const FB_DEVICE: u64 = 8192;
+/// The bound outside this test.
+const FB_WHOLE: u32 = 65536;
+
+/// What the test counted, for its line.
+struct Bound {
+    over: u64;
+    cut: u64;
+    gone: u64;
+    small: u64;
+    mount: u64;
+    most: u32;
+}
+
+/// Pages 0 to `n` of the file, one after the other, as their `ver`th writing, and a sync.
+/// Safety: `f` open for writing; `page` PAGE writable bytes.
+unsafe fn fbWrite(f: *mut file, page: *mut u8, n: u32, ver: u32) -> bool {
+    for (k in 0u32..n) {
+        mtPage(page, k, ver);
+        if (file_pwrite(f, page as *void, PAGE, k as u64 * PAGE as u64) != PAGE_I64) {
+            return false;
+        }
+    }
+    return file_sync(f) == 0;
+}
+
+/// Whether page `k` reads back as its `ver`th writing.
+/// Safety: `f` open; `page` and `back` PAGE writable bytes.
+unsafe fn fbReads(f: *mut file, page: *mut u8, back: *mut u8, k: u32, ver: u32) -> bool {
+    mtPage(page, k, ver);
+    return file_pread(f, back as *mut void, PAGE, k as u64 * PAGE as u64) == PAGE_I64 &&
+        memcmp(back as *void, page as *void, PAGE) == 0;
+}
+
+/// The commits since the mount, and the frees the open transaction holds noted in `b.most` when they are more.
+/// Safety: none beyond the filesystem's own.
+unsafe fn fbCommits(b: borrow mut Bound) -> u64 {
+    var sts = [0u64; 16];
+    let st = borrow mut sts as *mut [u64; 16];
+    if (!engStats(st)) {
+        return 0;
+    }
+    if (field32(st, ST_PENDING) > b.most) {
+        b.most = field32(st, ST_PENDING);
+    }
+    return field64(st, ST_COMMITS);
+}
+
+/// The blocks free, and whether an inode still waits for its last reference to go.
+/// Safety: as fbCommits.
+unsafe fn fbFree(orphans: borrow mut u32) -> u64 {
+    var sts = [0u64; 16];
+    let st = borrow mut sts as *mut [u64; 16];
+    if (!engStats(st)) {
+        return 0;
+    }
+    orphans = field32(st, ST_ORPHANS);
+    return field64(st, ST_FREE);
+}
+
+/// CFS-41: a transaction frees a bounded number of blocks. The blocks a transaction frees are kept in a list until its
+/// root is on disk, 8 bytes a block, and written into the record of what the root freed: a file of 2 GiB deleted, cut
+/// short or written over in one transaction made a list the kernel could not allocate, and every block past it was
+/// leaked (a VM's disk of 535,000 blocks deleted on a CosmoOS host, 2026-12-24). So a transaction that holds
+/// g_cosmofs_txn_frees frees is committed where the file's state is whole, and a cut frees in steps.
+///
+/// With the bound at 32 here: 192 pages written over, a cut to 96 pages and the delete of those each take the commits
+/// their frees need, and no transaction is seen to hold more than FB_MOST. A file of 176 pages unlinked while open and
+/// committed, and the mount dropped before its release is: the next mount finds it and releases it in as many
+/// commits, and every block is free again.
+///
+/// The expectations are the bound's, not the code's: so many frees cannot fit fewer transactions.
+/// Safety: `reason` writable.
+@cfg("CONFIG_DEBUG")
+@export("selftest_cosmofs_free_bound")
+unsafe fn selftestFreeBound(reason: *mut *CChar) -> bool {
+    var bd = 0 as *mut blkdev;
+    if (!cfst_engine_mount(borrow mut bd as *mut *mut blkdev, FB_DEVICE, reason)) {
+        return false;
+    }
+    var h = held();
+    var b = Bound { over: 0, cut: 0, gone: 0, small: 0, mount: 0, most: 0 };
+    let saved = g_cosmofs_txn_frees.load();
+    g_cosmofs_txn_frees.store(FB_BOUND);
+    let ok = freeBound(mut h, mut b, bd, reason);
+    g_cosmofs_txn_frees.store(saved);
+    if (!ok) {
+        release(h.f, [h.rec, h.back, h.r], bd);
+        return false;
+    }
+    kfree(h.rec as *mut void);
+    kfree(h.back as *mut void);
+    var buffer = [0u8; 320];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: cosmofs-free-bound: a transaction takes 32 frees here: ");
+    line.decimal(b.over);
+    line.text(" commits for 192 pages written over, ");
+    line.decimal(b.cut);
+    line.text(" for a cut of 96, ");
+    line.decimal(b.gone);
+    line.text(" for a delete of 96, ");
+    line.decimal(b.small);
+    line.text(" for six small files deleted, ");
+    line.decimal(b.mount);
+    line.text(" at the mount that found 176 unlinked; the most frees seen held: ");
+    line.decimal(b.most as u64);
+    KernelLog.send(LogLevel.Info, line);
+    return cfst_engine_unmount(bd, reason);
+}
+
+/// Safety: `bd` the engine mount's device; `reason` writable.
+unsafe fn freeBound(h: borrow mut Held, b: borrow mut Bound, bd: *mut blkdev, reason: *mut *CChar) -> bool {
+    let page = kmalloc(PAGE, 0) as *mut u8;
+    let back = kmalloc(PAGE, 0) as *mut u8;
+    h.rec = page;
+    h.back = back;
+    if (page.isNull() || back.isNull()) {
+        return failed(reason, "check failed: page != NULL && back != NULL (cosmofs-free-bound)\0");
+    }
+    cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
+    // What is free once the root directory has held a name: a file made and taken away.
+    let warm = p("/mnt/eng/warm\0");
+    var orphans: u32 = 0;
+    if (!(open(h, warm, O_RDWR | O_CREAT) && fbWrite(h.f, page, 1, 0))) {
+        return failed(reason, "check failed: a file of one page is written (cosmofs-free-bound)\0");
+    }
+    close(h);
+    if (!(vfs_unlink(0 as *mut vnode, warm) == 0 && erSettle())) {
+        return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/warm\") == 0 && vfs_sync() == 0\0");
+    }
+    let free0 = fbFree(mut orphans);
+
+    // Written, then written over: every page's old block is freed.
+    let path = p("/mnt/eng/big\0");
+    if (!(open(h, path, O_RDWR | O_CREAT) && fbWrite(h.f, page, FB_PAGES, 0))) {
+        return failed(reason, "check failed: 192 pages are written and synced (cosmofs-free-bound)\0");
+    }
+    var c0 = fbCommits(mut b);
+    if (!fbWrite(h.f, page, FB_PAGES, 1)) {
+        return failed(reason, "check failed: the 192 pages are written over and synced\0");
+    }
+    b.over = fbCommits(mut b) - c0;
+    if (b.over < (FB_PAGES / FB_MOST) as u64) {
+        return failed(
+            reason,
+            "check failed: 192 pages written over, each freeing a block, take at least 192 / FB_MOST commits\0",
+        );
+    }
+    if (!(fbReads(h.f, page, back, 0, 1) && fbReads(h.f, page, back, 97, 1) && fbReads(
+        h.f,
+        page,
+        back,
+        FB_PAGES - 1,
+        1,
+    ))) {
+        return failed(reason, "check failed: the first, a middle and the last page read back as written over\0");
+    }
+
+    // Cut to half: 96 blocks freed.
+    c0 = fbCommits(mut b);
+    if (vfs_truncate(0 as *mut vnode, path, FB_CUT as u64 * PAGE as u64) != 0) {
+        return failed(reason, "check failed: vfs_truncate(NULL, ENG \"/big\", 96 pages) == 0\0");
+    }
+    b.cut = fbCommits(mut b) - c0;
+    if (b.cut < ((FB_PAGES - FB_CUT) / FB_MOST) as u64) {
+        return failed(reason, "check failed: a cut that frees 96 blocks takes at least 96 / FB_MOST commits\0");
+    }
+    if (b.most > FB_MOST) {
+        return failed(reason, "check failed: after the cut the open transaction holds at most FB_MOST frees\0");
+    }
+    if (!(Ptr.toBorrow(Ptr.toBorrow(h.f as *file).vn as *vnode).size == FB_CUT as u64 * PAGE as u64 &&
+        fbReads(h.f, page, back, FB_CUT - 1, 1) &&
+        file_pread(h.f, back as *mut void, PAGE, FB_CUT as u64 * PAGE as u64) == 0)) {
+        return failed(reason, "check failed: the file is 96 pages, its last reads back and nothing is past it\0");
+    }
+
+    // Deleted: its last reference goes with the name.
+    close(h);
+    c0 = fbCommits(mut b);
+    if (vfs_unlink(0 as *mut vnode, path) != 0) {
+        return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/big\") == 0\0");
+    }
+    b.gone = fbCommits(mut b) - c0;
+    if (b.gone < (FB_CUT / FB_MOST) as u64 || b.most > FB_MOST) {
+        return failed(
+            reason,
+            "check failed: a delete that frees 96 blocks takes a commit of its own and leaves at most FB_MOST frees\0",
+        );
+    }
+    let r = kmalloc(REPORT_SIZE, 0) as *mut u8;
+    h.r = r;
+    let rep = r as *mut cosmofs_check_report;
+    if (!(!r.isNull() && erSettle() && cosmofs_check(cfst_mount_of(eng()), rep, 0) == 0 &&
+        Ptr.toBorrow(rep as *cosmofs_check_report).clean)) {
+        return failed(reason, "check failed: cosmofs_check(mount_of(ENG), &r, 0) == 0 && r.clean, the file deleted\0");
+    }
+    if (!(fbFree(mut orphans) == free0 && orphans == 0)) {
+        return failed(reason, "check failed: every block of the deleted file is free again\0");
+    }
+
+    // Small files deleted one after another, nothing synced between: none is cut in steps, and together they free more
+    // than a transaction takes.
+    let small = [
+        p("/mnt/eng/s0\0"), p("/mnt/eng/s1\0"), p("/mnt/eng/s2\0"), p("/mnt/eng/s3\0"), p("/mnt/eng/s4\0"),
+        p("/mnt/eng/s5\0"),
+    ];
+    for (i in 0usize..FB_SMALL as usize) {
+        if (!(open(h, small[i], O_RDWR | O_CREAT) && fbWrite(h.f, page, FB_SMALL_PAGES, 3))) {
+            return failed(reason, "check failed: six files of 16 pages are written and synced (cosmofs-free-bound)\0");
+        }
+        close(h);
+    }
+    c0 = fbCommits(mut b);
+    for (i in 0usize..FB_SMALL as usize) {
+        if (vfs_unlink(0 as *mut vnode, small[i]) != 0) {
+            return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/s<i>\") == 0\0");
+        }
+        let _ = fbCommits(mut b);
+    }
+    b.small = fbCommits(mut b) - c0;
+    if (b.small < (FB_SMALL * FB_SMALL_PAGES / FB_MOST) as u64 || b.most > FB_MOST) {
+        return failed(
+            reason,
+            "check failed: six files of 16 pages deleted in a row take a commit and leave at most FB_MOST frees\0",
+        );
+    }
+
+    // A length far past the data: the cut and the delete are of the one page mapped, not of 1 TiB in steps of 16 blocks
+    // (which the test's budget would not see the end of).
+    let far = p("/mnt/eng/far\0");
+    if (!(open(h, far, O_RDWR | O_CREAT) && fbWrite(
+        h.f,
+        page,
+        1,
+        4,
+    ) && vfs_truncate(0 as *mut vnode, far, FB_FAR) == 0 &&
+        vfs_truncate(0 as *mut vnode, far, 0) == 0 && fbWrite(h.f, page, 1, 5) &&
+        vfs_truncate(0 as *mut vnode, far, FB_FAR) == 0)) {
+        return failed(
+            reason,
+            "check failed: a file of one page is made 1 TiB long, cut to nothing and made so again\0",
+        );
+    }
+    close(h);
+    if (!(vfs_unlink(0 as *mut vnode, far) == 0 && erSettle() && fbFree(mut orphans) == free0 && orphans == 0)) {
+        return failed(reason, "check failed: the small files and the long one deleted, every block is free again\0");
+    }
+
+    // Unlinked while open, committed, and the mount dropped: the next mount finds an inode with no name and 176 blocks.
+    let gone = p("/mnt/eng/gone\0");
+    if (!(open(h, gone, O_RDWR | O_CREAT) && fbWrite(h.f, page, FB_GONE, 2))) {
+        return failed(reason, "check failed: 176 pages are written and synced (cosmofs-free-bound)\0");
+    }
+    if (!(vfs_unlink(0 as *mut vnode, gone) == 0 && vfs_sync() == 0 && fbFree(mut orphans) != 0 && orphans == 1)) {
+        return failed(reason, "check failed: vfs_unlink(NULL, ENG \"/gone\") == 0, open: one inode waits\0");
+    }
+    // The stop: the handle's end releases the file in one transaction, as outside this test, and the forced unmount
+    // drops that transaction, as a stop before its root would. The bound is the test's again for the mount.
+    g_cosmofs_txn_frees.store(FB_WHOLE);
+    close(h);
+    let dropped = vfs_umount2(eng(), VFS_UMOUNT_FORCE);
+    g_cosmofs_txn_frees.store(FB_BOUND);
+    if (!(dropped == 0 && vfs_mount(eng(), p("cosmofs\0"), bd, 0) == 0)) {
+        return failed(reason, "check failed: /mnt/eng dropped with the file's release not committed, and mounted\0");
+    }
+    cosmofs_test_set_writeback(cfst_mount_of(eng()), false);
+    b.mount = fbCommits(mut b);
+    if (b.mount < (FB_GONE / FB_MOST) as u64 || b.most > FB_MOST) {
+        return failed(
+            reason,
+            "check failed: the mount releases the 176 blocks in at least 176 / FB_MOST commits, FB_MOST frees at most\0",
+        );
+    }
+    if (!(erSettle() && cosmofs_check(cfst_mount_of(eng()), rep, 0) == 0 &&
+        Ptr.toBorrow(rep as *cosmofs_check_report).clean)) {
+        return failed(reason, "check failed: cosmofs_check(mount_of(ENG), &r, 0) == 0 && r.clean, after the mount\0");
+    }
+    if (!(fbFree(mut orphans) == free0 && orphans == 0)) {
+        return failed(reason, "check failed: every block of the file the mount found is free again\0");
+    }
+    kfree(r as *mut void);
+    h.r = 0 as *mut u8;
     return true;
 }
 

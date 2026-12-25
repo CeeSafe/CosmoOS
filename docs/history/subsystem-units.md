@@ -4690,6 +4690,22 @@ See the [history index](README.md).
   - `test_ipv4` "fragments" (host), `net-fragments` (in the kernel).
   - Backlog NET-9 narrowed to an interface's MTU and address.
   - Report: `docs/audit/2026-12-23-ip-fragments-report.md`.
+- **tmux, SQLite and Valkey as packages** (2026-12-23, `server-packages`):
+  - `ports/tmux` with `ports/libevent`, `ports/sqlite`, `ports/valkey`:
+    cross-built and static like the others, in the ports repository.
+  - Valkey comes with a service that keeps no privilege.
+  - `make test-ports`, steps q, v and u: a database two processes use, a
+    server across a restart, a session found again from a second connection.
+  - Report: `docs/audit/2026-12-23-server-packages-report.md`.
+- **An interface's MTU** (2026-12-23, `interface-mtu`):
+  - `netif_set_mtu`: from 576 to what the device registered with, by
+    `SIOCSIFMTU` (`ifconfig`) and by the DHCP lease (option 26).
+  - TCP takes a connection's MSS from its route's interface, IPv6 too, and
+    cuts an open connection's segments anew when the MTU is lowered under it.
+  - `test_tcp_link` "tcp-link-mtu", `test_dhcp` "dhcp mtu" (host),
+    `make test-net-login` step g.
+  - Backlog NET-9 narrowed to the hardware address.
+  - Report: `docs/audit/2026-12-23-interface-mtu-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.
@@ -4772,6 +4788,30 @@ See the [history index](README.md).
     timers could stop it for good while it waited for the virtio-rng.
   - `tools/firmware-net-probe.py` shows both, with a slow virtio-rng.
   - Report: `docs/audit/2026-12-24-firmware-net-report.md`.
+- **A transaction frees a bounded number of blocks** (2026-12-24,
+  `cosmofs-free-runs`):
+  - CFS-41: the list of a transaction's freed blocks grew until
+    `kmalloc` refused it at 4 MiB (524,288 blocks), and every block
+    after that was leaked with a line each: a file of 2 GiB deleted,
+    cut or written over in one transaction.
+  - CF36: a transaction that holds 65536 frees is committed after a
+    write-back and between the steps of a cut; a truncate and a delete
+    free in steps of 128 MiB of the map with the inode stored at each
+    length, and commit a full transaction at their end; a
+    mount finishes an inode it finds half deleted, in the same steps,
+    once it is live.
+  - `cosmofs-free-bound`; `tools/cosmofs-free-bound-probe.py`.
+  - Backlog CFS-41 closed; CFS-43 opened (a snapshot's and a clone's
+    delete, a rollback and the check's repair are not bounded).
+  - VFS-17 opened, found in review: an unmount does not see a vnode
+    between its leaving the mount's table and its release.
+  - Report: `docs/audit/2026-12-24-cosmofs-free-bound-report.md`.
+- **The counter that a program reads itself** (2026-12-24, `user-counter`):
+  - `arch_timer_start_tick` sets `CNTKCTL_EL1.EL0VCTEN`, so ARM64 programs
+    may read `CNTVCT_EL0` and `CNTFRQ_EL0`, as on Linux. Valkey does.
+  - `lxtimer` has a part `counter`; `tools/user-counter-probe.py` shows the
+    old answer, a SIGILL.
+  - Report: `docs/audit/2026-12-24-user-counter-report.md`.
 - **The machine's own programs** (2026-12-24, `aml`):
   - `drivers/acpi/aml.cee` interprets the DSDT and the SSDTs, `aml_hw.cee`
     gives them memory, ports and PCI settings, and `acpi_ns.cee` loads them

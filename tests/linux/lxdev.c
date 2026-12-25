@@ -224,6 +224,36 @@ static void maps(void)
         s += *s != 0;
     }
     CHECK(ordered && lines >= 4 && data && stack && code && !gone && find(text, "[stack]") != 0);
+    /* As Valkey does on ARM64: a page that was written, and that a fork left with two processes, is shared and dirty. */
+    *q = 1;
+    long pid = sc5(LX_clone, 17, 0, 0, 0, 0);
+    if (pid == 0) {
+        int fd = (int)sc4(LX_openat, -100, "/proc/self/smaps", 0, 0), found = 0;
+        long at = 0, n;
+        while ((n = sc4(LX_pread64, fd, text, sizeof(text) - 1, at)) > 0 && !found) {
+            text[n] = 0;
+            const char *s = text, *line = text;
+            unsigned long lo = 0;
+            for (; *s; s++)
+                if (*s == '\n')
+                    line = s + 1;
+            at += line - text;   /* whole lines */
+            text[line - text] = 0;
+            for (s = text; *s && !found; s++) {
+                const char *h = s;
+                unsigned long v = hex(&h);
+                if (*h == '-')
+                    lo = v;
+                if (lo == (unsigned long)q && starts(s, "Shared_Dirty:"))
+                    found = starts(s, "Shared_Dirty:          4 kB");
+                while (*s && *s != '\n')
+                    s++;
+            }
+        }
+        sc1(LX_exit_group, found ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(sc4(LX_wait4, pid, &st, 0, 0) == pid && st == 0);
     CHECK(slurp("/proc/self/statm", other, sizeof(other)) > 10 && other[0] >= '1' && other[0] <= '9');
     CHECK(slurp("/proc/self/comm", other, sizeof(other)) == 6 && starts(other, "lxdev\n"));
     CHECK(slurp("/proc/self/mounts", text, sizeof(text)) > 10 && find(text, " /proc ") != 0);

@@ -4221,7 +4221,7 @@ static void proc_fs_selftest(void)
     /* P2: nothing appears here that nobody added. */
     struct stat pst;
     CHECK(stat("/proc/kallsyms", &pst) < 0 && errno == ENOENT);
-    CHECK(stat("/proc/self/smaps", &pst) < 0 && errno == ENOENT);
+    CHECK(stat("/proc/self/pagemap", &pst) < 0 && errno == ENOENT);
     CHECK(stat("/proc/0", &pst) < 0 && errno == ENOENT);
     CHECK(stat("/proc/01", &pst) < 0 && errno == ENOENT);   /* not a pid, not rounded into one */
     CHECK(stat("/proc/99999", &pst) < 0 && errno == ENOENT);
