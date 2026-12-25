@@ -103,9 +103,11 @@ if the reset were not there (it did, before it was).
 
 **T11. Canonical and raw input are never mixed.** The ring holds records
 in one mode and bare bytes in the other, and `lines` counts records or
-bytes to match. Changing `ICANON` drops what is queued, because the two
-shapes cannot be told apart afterwards. Check: `tty-raw`, which switches
-both ways and reads in each.
+bytes to match. Changing `ICANON` rewrites what is queued from one shape to
+the other under `tty->lock`, and loses no byte of it but the `^D` marks (a
+full ring: its last byte, counted in `dropped_bytes`). Check: `tty-ldisc`
+and `lxpty`, which type ahead across a change both ways; `tty-raw`, which
+switches both ways and reads in each.
 
 **T12. `ISIG` off does not loosen the job-control rules.** A background
 reader is still refused, because that rule is about who may read rather

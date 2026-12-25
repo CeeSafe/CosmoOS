@@ -137,9 +137,38 @@ bool selftest_tty_ldisc(const char **reason)
         thread_sleep_ms(10);
     CHECK(r2.done && r2.got == 0);
     thread_join(th2);
-    tio.modes |= COSMO_TTY_ICANON;   /* and back, for what follows */
     tio.vmin = 1;
-    tty_set_termios(&t, &tio);
+
+    /* A mode change keeps what was typed ahead: lines, a ^D record and the line under edit become bytes... */
+    struct cosmo_termios raw = tio, canon = tio;
+    canon.modes |= COSMO_TTY_ICANON;
+    tty_set_termios(&t, &canon);
+    feed(&t, "one\ntw\x04" "th");
+    tty_set_termios(&t, &raw);
+    CHECK(t.lines == 8 && tty_read(&t, buf, sizeof(buf)) == 8 && memcmp(buf, "one\ntwth", 8) == 0);
+    /* ... and bytes become lines, the last of which can be read before its end is typed. */
+    feed(&t, "a\nb");
+    tty_set_termios(&t, &canon);
+    feed(&t, "c\n");
+    CHECK(t.lines == 3 && tty_read(&t, buf, sizeof(buf)) == 2 && memcmp(buf, "a\n", 2) == 0);
+    CHECK(tty_read(&t, buf, sizeof(buf)) == 1 && buf[0] == 'b');
+    CHECK(tty_read(&t, buf, sizeof(buf)) == 2 && memcmp(buf, "c\n", 2) == 0);
+    /* There and back leaves no mark. */
+    tty_set_termios(&t, &raw);
+    feed(&t, "x");
+    tty_set_termios(&t, &canon);
+    feed(&t, "y");
+    tty_set_termios(&t, &raw);
+    CHECK(t.lines == 2 && tty_read(&t, buf, sizeof(buf)) == 2 && memcmp(buf, "xy", 2) == 0);
+    /* A full ring gives its last byte for the mark. */
+    for (unsigned i = 0; i < 4; i++)
+        tty_input(&t, (const uint8_t *)big, 1100);
+    tty_set_termios(&t, &canon);
+    CHECK(t.used == TTY_INPUT_MAX && t.lines == 1);
+    int64_t all = 0;
+    while (t.lines > 0)
+        all += tty_read(&t, line, sizeof(line));
+    CHECK(all == TTY_INPUT_MAX - 1 && t.used == 0);
 
     /* Zero-length read never blocks. */
     CHECK(tty_read(&t, buf, 0) == 0);

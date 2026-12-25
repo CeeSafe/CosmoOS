@@ -147,18 +147,22 @@ static void echo(struct tty *t, const char *s, size_t n)
         console_write(s, n);
 }
 
+/* Lock held; the caller has looked for room. */
+static void put(struct tty *t, uint8_t c)
+{
+    t->ring[t->tail] = c;
+    t->tail = (t->tail + 1) % TTY_INPUT_MAX;
+    t->used++;
+}
+
 /* Lock held. Append the line under edit plus `term` as one record. */
 static void commit(struct tty *t, uint8_t term)
 {
     unsigned n = t->line_len + 1;
     if (TTY_INPUT_MAX - t->used >= n) {
-        for (unsigned i = 0; i < t->line_len; i++) {
-            t->ring[t->tail] = t->line[i];
-            t->tail = (t->tail + 1) % TTY_INPUT_MAX;
-        }
-        t->ring[t->tail] = term;
-        t->tail = (t->tail + 1) % TTY_INPUT_MAX;
-        t->used += n;
+        for (unsigned i = 0; i < t->line_len; i++)
+            put(t, t->line[i]);
+        put(t, term);
         t->lines++;
         t->stats.lines_in++;
         if (term == TTY_EOF_MARK && t->line_len == 0)
@@ -171,32 +175,51 @@ static void commit(struct tty *t, uint8_t term)
     t->line_len = 0;
 }
 
-/* Lock held. Non-canonical mode: the byte goes straight into the ring
- * and `lines` counts bytes rather than records, so a reader takes what
- * is there without waiting for a terminator. Nothing is echoed and
- * nothing is edited -- a program in this mode is drawing its own line
- * and would have to undraw ours. */
+/* Lock held. Non-canonical mode: `lines` counts bytes, so a reader takes what is there. Nothing is echoed or
+ * edited: a program in this mode draws its own line. */
 static void push_raw(struct tty *t, uint8_t c)
 {
     if (t->used >= TTY_INPUT_MAX) {
         t->stats.dropped_bytes++;
         return;
     }
-    t->ring[t->tail] = c;
-    t->tail = (t->tail + 1) % TTY_INPUT_MAX;
-    t->used++;
+    put(t, c);
     t->lines++;
     waitqueue_wake_all(&t->readers);
 }
 
-/*
- * The control characters that raise signals. What they name is a group,
- * not a process: everything in the foreground job stops at once, which
- * is the point of the group existing. The signal is sent after the lock
- * is dropped -- sending walks the process table and wakes threads, and
- * tty->lock is taken in interrupt context, so nothing that long-running
- * belongs under it.
- */
+/* Lock held. ICANON has changed: what is queued stays, in the new mode's shape, so nothing that was typed ahead is
+ * lost. To raw: the lines without their ^D marks, then the line under edit. To canonical: records, the last one
+ * readable as it is, as after a ^D, when no newline has ended it. In place: what is put never overtakes `at`. */
+static void reshape(struct tty *t)
+{
+    unsigned n = t->used, at = t->head;
+    bool canon = (t->flags & TTY_ICANON) != 0, ended = true;
+    t->tail = t->head;
+    t->used = t->lines = 0;
+    for (; n > 0; n--, at = (at + 1) % TTY_INPUT_MAX) {
+        uint8_t c = t->ring[at];
+        ended = c == '\n' || c == TTY_EOF_MARK;
+        if (canon || c != TTY_EOF_MARK)
+            put(t, c);
+        t->lines += canon ? ended : c != TTY_EOF_MARK;
+    }
+    if (!ended && canon) {
+        if (t->used == TTY_INPUT_MAX) {   /* the mark needs the place of the last byte */
+            t->tail = (t->tail + TTY_INPUT_MAX - 1) % TTY_INPUT_MAX;
+            t->used--;
+            t->stats.dropped_bytes++;
+        }
+        put(t, TTY_EOF_MARK);
+        t->lines++;
+    }
+    for (unsigned i = 0; i < t->line_len; i++)
+        push_raw(t, t->line[i]);
+    t->line_len = 0;
+}
+
+/* The control characters that raise signals: for the whole foreground group, sent after the lock is dropped (sending
+ * walks the process table and wakes threads, and tty->lock is taken in interrupt context). */
 static int signal_char(uint8_t c)
 {
     switch (c) {
@@ -207,24 +230,16 @@ static int signal_char(uint8_t c)
     }
 }
 
-/*
- * The bytes up to and including the first one that raises a signal, or
- * all of them when none does. Lock held; returns how many were eaten
- * and, through `sig`/`pgid`, what the caller must send once it has let
- * the lock go. Stopping at the first signal is what keeps a batch
- * holding two of them from collapsing into one: `tty_input` comes
- * straight back for the rest.
- */
+/* The bytes up to and including the first one that raises a signal, or all of them. Lock held; returns how many were
+ * eaten and, through `sig`/`pgid`, what the caller must send without the lock, before it comes back for the rest. */
 static size_t feed_locked(struct tty *t, const uint8_t *bytes, size_t n, int *sig, pid_t *pgid)
 {
     for (size_t i = 0; i < n; i++) {
         uint8_t c = bytes[i];
         if (c == '\r' && (t->flags & TTY_ICRNL))
             c = '\n';
-        /* Non-canonical: every byte is data, including the ones that
-         * would have been editing keys. The signal characters are still
-         * signals if ISIG is on -- the two modes are independent, and a
-         * program that wants ^C as a byte turns ISIG off as well. */
+        /* Non-canonical: every byte is data, the editing keys too. The signal characters are still signals
+         * if ISIG is on: the two modes are independent. */
         if (!(t->flags & TTY_ICANON)) {
             if ((t->flags & TTY_ISIG) && signal_char(c) != 0 && t->fg_pgid != 0) {
                 *sig = signal_char(c);
@@ -251,9 +266,7 @@ static size_t feed_locked(struct tty *t, const uint8_t *bytes, size_t n, int *si
         } else if (c == 0x04) {   /* ^D: end of file, or end the partial line */
             commit(t, TTY_EOF_MARK);
         } else if ((t->flags & TTY_ISIG) && signal_char(c) != 0 && t->fg_pgid != 0) {
-            /* Echoed the way every terminal echoes it, the line under
-             * edit thrown away: what was typed before the interrupt is
-             * not part of the next command. */
+            /* Echoed as every terminal does; the line under edit is thrown away. */
             char ctrl[2] = { '^', (char)('@' + c) };
             echo(t, ctrl, 2);
             echo(t, "\n", 1);
@@ -286,9 +299,7 @@ void tty_input(struct tty *t, const uint8_t *bytes, size_t n)
         arch_irq_state_t s = spin_lock_irqsave(&t->lock);
         off += feed_locked(t, bytes + off, n - off, &sig, &pgid);
         spin_unlock_irqrestore(&t->lock, s);
-        /* Outside the lock: sending walks the process table and wakes
-         * threads, and this runs in interrupt context, so nothing that
-         * long belongs under a lock the whole line discipline shares. */
+        /* Outside the lock: see signal_char. */
         if (sig != 0)
             tty_signal_group(t, pgid, sig);
     }
@@ -393,14 +404,8 @@ static void tty_release(struct tty *t, pid_t sid, bool reset, bool hangup, bool 
         t->sid = 0;
         t->fg_pgid = 0;
         if (reset) {
-            /*
-             * And the modes go back to a terminal a person can type at. A
-             * program that dies in raw mode has no shell left to restore
-             * anything -- the shell only restores what *it* set -- so
-             * without this the machine stays unusable until it is reset,
-             * which is the one failure of terminal modes that is worse than
-             * not having them.
-             */
+            /* A program that dies in raw mode has no shell left to restore anything (the shell only restores what
+             * *it* set): without this the machine cannot be typed at any more. */
             t->flags = TTY_DEFAULT_MODES;
             t->vmin = 1;
             t->vtime = 0;
@@ -539,19 +544,10 @@ void tty_set_termios(struct tty *t, const struct cosmo_termios *in)
     t->flags = in->modes & COSMO_TTY_MODES;
     t->vmin = in->vmin;
     t->vtime = in->vtime;
-    /* The ring holds records in one mode and bare bytes in the other,
-     * so anything queued across the change would be read as the wrong
-     * shape. Dropping it is what POSIX's TCSAFLUSH does, and the only
-     * honest option when the two formats cannot be told apart. */
-    if ((was & TTY_ICANON) != (t->flags & TTY_ICANON)) {
-        t->head = t->tail = t->used = t->lines = 0;
-        t->line_len = 0;
-    }
-    /* A reader already blocked was told to wait for a line under the old
-     * modes; under the new ones it may have nothing left to wait for --
-     * `VMIN` 0 means "answer with whatever is there, including nothing".
-     * Waking it makes it re-read the modes rather than sleep on a
-     * promise that has been withdrawn. */
+    if ((was & TTY_ICANON) != (t->flags & TTY_ICANON))
+        reshape(t);
+    /* A blocked reader waits under the old modes; under the new ones it may have nothing to wait for (`VMIN` 0:
+     * "answer with whatever is there"). Waking it makes it look again. */
     waitqueue_wake_all(&t->readers);
     spin_unlock_irqrestore(&t->lock, s);
 }
@@ -681,15 +677,9 @@ bool tty_has_line(struct tty *t)
     return __atomic_load_n(&t->lines, __ATOMIC_RELAXED) > 0;
 }
 
-/*
- * Whether a read would return rather than block, which is not the same
- * question: `VMIN` 0 promises an answer with nothing queued at all.
- * Everything that asks "would this block?" -- poll readiness, the
- * non-blocking path -- must answer it the same way `tty_read` does, or
- * a poll parks a caller that a read would have served. Relaxed loads,
- * like `tty_has_line`: readiness is a hint by nature, and the decision
- * to return nothing is made under the lock in `tty_read`.
- */
+/* Whether a read would return rather than block: `VMIN` 0 promises an answer with nothing queued at all. Whoever asks
+ * (poll, the non-blocking path) must hear what `tty_read` would do. Relaxed loads: readiness is a hint, and `tty_read`
+ * decides under the lock. */
 bool tty_read_ready(struct tty *t)
 {
     if (__atomic_load_n(&t->lines, __ATOMIC_RELAXED) > 0 || __atomic_load_n(&t->hungup, __ATOMIC_RELAXED))
@@ -698,17 +688,9 @@ bool tty_read_ready(struct tty *t)
     return !(flags & TTY_ICANON) && __atomic_load_n(&t->vmin, __ATOMIC_RELAXED) == 0;
 }
 
-/*
- * A reader that is not in the terminal's foreground group is stopped
- * with SIGTTIN rather than allowed to take the line the shell is
- * waiting for -- without this, background jobs and a usable terminal
- * are mutually exclusive. An *orphaned* group gets -EIO instead: it
- * cannot be stopped, because nothing is left to continue it.
- *
- * Returns 0 to go ahead, or a negative errno. A stop is not an error:
- * the caller loops and asks again once it has been continued, by which
- * time it may legitimately be the foreground group.
- */
+/* A reader that is not in the terminal's foreground group is stopped with SIGTTIN rather than allowed to take the line
+ * the shell is waiting for; an *orphaned* group gets -EIO, since nothing is left to continue it. Returns 0 to go ahead
+ * or a negative errno. A stop is not an error: the caller asks again once it has been continued. */
 static int64_t tty_read_allowed(struct tty *t)
 {
     arch_irq_state_t s = spin_lock_irqsave(&t->lock);
@@ -721,14 +703,8 @@ static int64_t tty_read_allowed(struct tty *t)
     process_current_ids(&pgid, &sid);
     if (sid != tty_sid || pgid == fg)
         return 0;   /* another session's reader is not this one's business */
-    /*
-     * Two ways the stop cannot happen, and both must fail the read
-     * rather than pretend: an orphaned group has nothing left to
-     * continue it, and a caller that blocks or ignores SIGTTIN will
-     * never be stopped by it. Returning -EINTR in either case would
-     * hand a retrying program an interruption that never becomes a
-     * stop, and it would retry for ever. POSIX says -EIO.
-     */
+    /* Two ways the stop cannot happen, and POSIX's -EIO for both: an orphaned group, and a caller that blocks or
+     * ignores SIGTTIN (-EINTR there would have a retrying program retry for ever). */
     if (process_group_is_orphaned(pgid, sid))
         return -EIO;
     struct signal_info info = { .sig = SIGTTIN, .source = SIGSRC_KERNEL };
@@ -753,20 +729,16 @@ int64_t tty_read_nb(struct tty *t, void *buf, size_t len, bool nonblock)
             return allowed;
         if (io_nonblocking(nonblock) && !tty_read_ready(t))
             return -EAGAIN;   /* a non-blocking open, or an I/O ring entry: it parks instead of waiting here */
-        /* VMIN 0 in non-canonical mode: answer with whatever is there,
-         * including nothing. Checked before the wait, which is the only
-         * thing that distinguishes it -- and under the lock, because the
-         * modes belong to it like every other field of the terminal. */
+        /* VMIN 0 in non-canonical mode: answer with whatever is there, including nothing. Before the wait, and under
+         * the lock, which the modes belong to. */
         arch_irq_state_t ms = spin_lock_irqsave(&t->lock);
         bool poll_only = !(t->flags & TTY_ICANON) && t->vmin == 0 && t->lines == 0;
         bool eof = t->hungup && t->lines == 0;   /* the far side is gone and nothing is left: end of file */
         spin_unlock_irqrestore(&t->lock, ms);
         if (poll_only || eof)
             return 0;
-        /* The `VMIN` 0 term is what lets a mode change release a reader
-         * that is already here: the condition is re-checked under the
-         * lock at the top of the loop, so a racy read of it costs at
-         * most one extra turn. */
+        /* The `VMIN` 0 term lets a mode change release a reader that is already here; a racy read of it costs at
+         * most one more turn. */
         int rc = wait_event_killable(&t->readers,
                                      t->lines > 0 || t->hungup || (!(t->flags & TTY_ICANON) && t->vmin == 0));
         if (rc)
@@ -776,9 +748,7 @@ int64_t tty_read_nb(struct tty *t, void *buf, size_t len, bool nonblock)
             spin_unlock_irqrestore(&t->lock, s);
             continue;   /* another reader took the line, or a hangup: the top of the loop says which */
         }
-        /* Non-canonical: `lines` counts bytes, so take what is there up
-         * to the caller's buffer. There is no terminator to look for --
-         * the record structure belongs to the canonical mode. */
+        /* Non-canonical: `lines` counts bytes; what is there, up to the caller's buffer. */
         if (!(t->flags & TTY_ICANON)) {
             size_t got = 0;
             while (got < len && t->used > 0 && t->lines > 0) {
@@ -820,14 +790,8 @@ int64_t tty_read_nb(struct tty *t, void *buf, size_t len, bool nonblock)
     }
 }
 
-/*
- * A background job writing to its terminal, with TOSTOP set, is stopped
- * with SIGTTOU -- the write counterpart of the read rule, but optional,
- * because most terminals let background output through. An orphaned
- * group gets -EIO (nothing could continue it); a writer that ignores or
- * blocks SIGTTOU writes, which is what POSIX says (unlike the read, where
- * that case is -EIO).
- */
+/* A background job writing to its terminal with TOSTOP set is stopped with SIGTTOU. An orphaned group gets -EIO; a
+ * writer that ignores or blocks SIGTTOU writes, as POSIX says (unlike the read, where that is -EIO). */
 static int64_t tty_write_allowed(struct tty *t)
 {
     arch_irq_state_t s = spin_lock_irqsave(&t->lock);

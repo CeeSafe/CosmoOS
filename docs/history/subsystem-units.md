@@ -5083,6 +5083,11 @@ See the [history index](README.md).
     ways in which a signal ends a process; they had it the other way round.
   - `tools/kill-status-probe.py`; `lxtrace` found it in CI.
   - Backlog SMP-9. Report: `docs/audit/2026-12-25-kill-status-report.md`.
+- **What is typed ahead stays** (2026-12-25, `type-ahead`):
+  - A terminal that changes between lines and single keys keeps its queued input, as
+    Linux's do; it dropped it, so keys typed before a shell's prompt were lost.
+  - `tty-ldisc`, `lxpty`, `tools/type-ahead-probe.py`.
+  - Backlog USR-18. Report: `docs/audit/2026-12-25-type-ahead-report.md`.
 - **A boot set that fits twice** (2026-12-25, `small-set`):
   - Programs, libraries and modules in the boot archive have no debug sections: 14 MiB in
     place of 27, on the disk, in the download and in the live system's memory.
