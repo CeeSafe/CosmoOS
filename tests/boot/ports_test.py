@@ -412,11 +412,15 @@ def stage_tmux(work, b, results, port):
     second = pty_keys(work, port, [
         (b"tmux attach -t work\r", b"in-42"),                     # drawn again from the server's copy
         (b"exit\r", b"[exited]"),
-        (b"tmux ls; echo tmux-gone=$?\r", None),
+        # The client says so as soon as its session is gone. The server ends when it has seen the client off, and answers a
+        # `tmux ls` that comes in between with an empty list: it has ten seconds to be gone.
+        (b"for i in 1 2 3 4 5 6 7 8 9 10; do tmux ls || break; sleep 1; done; tmux ls; echo tmux-gone=$?\r", None),
     ], "tmux-gone=")
     with open(os.path.join(work, "tmux-session.txt"), "w") as f:
         f.write(first + "\n----\n" + second)
-    need(second, r"^tmux-gone=1$", "no session once its shell has exited")
+    need(second, r"^tmux-gone=1$", "no server once its last session has ended")
+    if re.search(r"^work: ", second[second.index("[exited]"):], re.M):
+        raise Fail("tmux still lists the session whose shell has exited")
     results.append("u. pkg install tmux: a session started over ssh, detached, and attached again from a second connection "
                    "with its window as it was")
 
@@ -526,7 +530,7 @@ def stage_ceessh(work, b, results, port):
     """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.3 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.5 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 
