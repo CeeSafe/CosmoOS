@@ -1,7 +1,8 @@
 // fw.cee - The firewall (kernel/include/kernel/net/fw.h; docs/audit/next-subsystem-firewall.md,
 // next-subsystem-input-chain.md, next-subsystem-host-input.md), in CeeSafe: roadmap 2.0 SA6. A stateful packet filter
 // over the guest taps and the host's uplink: per-guest ordered rules and default policies, the host's own object, the
-// FORWARD, INPUT, host and OUTPUT chains, and a bounded flow table shared by the guests and the host.
+// FORWARD, INPUT, host and OUTPUT chains, and a bounded flow table shared by the guests and the host. The host and
+// OUTPUT chains judge IPv6 too: a rule that names no address covers both, and an address of either family its own.
 // tests/host/test_fw.c holds it to the digest of the C it replaced.
 //
 // Everything is one IrqSpinLock's data (the C's g_fw_lock): the guests, the host object as a ninth guest slot no
@@ -48,6 +49,9 @@ extern "C" {
         src_prefix: u8;
         scope: u8;
         src_ip: u32;
+    }
+    struct in6_addr {
+        s6_addr: [u8; 16];
     }
     struct fw_host_flow {
         src: u32;
@@ -105,6 +109,43 @@ extern "C" {
     fn netparse_l4_view(b: *u8, avail: u32) -> u64;
 }
 
+// ---- IPv6's rules, flows and verdicts (kernel/include/kernel/net/fw6_types.h, generated from this file) ----
+// The same chains and flows but FORWARD. A guest is its tap's, whatever address it sends from. A verdict's `at` is where
+// the transport header starts. Discovery passes no chain, as ARP does not, and an ICMPv6 error is always let in: it is
+// taken only when it quotes something this host sent (RFC 4890).
+
+/// A rule of the host's whose addresses are IPv6: `r` with prefixes of 0..128 and its own two addresses 0, then the
+/// addresses. It judges IPv6 alone, 0/0 being any IPv6 address; a struct fw_rule that names no address judges both
+/// families, and its proto ICMP is IPv4's (here it is 58, by ICMPv6's types).
+@repr(C)
+public struct fw_rule6 {
+    r: fw_rule;
+    dst: [u8; 16];
+    src: [u8; 16];
+    index: u32; // fw_rule6_list: its place among all of the host's rules
+}
+
+/// What fw_host_flow6_of finds in a datagram the host sends, for fw_host_record6 once it is on its way.
+@repr(C)
+public struct fw_host_flow6 {
+    src: [u8; 16];
+    dst: [u8; 16];
+    a_port: u16;
+    b_port: u16;
+    proto: u8;
+}
+
+/// A flow as fw_flow6_list copies it: fw.h's struct fw_flow_info for IPv6, all of them the host's.
+@repr(C)
+public struct fw_flow6_info {
+    a: [u8; 16];
+    b: [u8; 16];
+    a_port: u16;
+    b_port: u16;
+    proto: u8;
+    expires_ns: u64;
+}
+
 // ---- Constants (the C headers') ----
 
 /// fw.h.
@@ -131,8 +172,14 @@ const SCOPE_GUEST: u8 = 2;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_ICMPV6: u8 = 58;
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO: u8 = 8;
+const ICMPV6_ERROR_LAST: u8 = 4; // 1 to 4: unreachable, too big, time exceeded, parameter problem
+const ICMPV6_ECHO: u8 = 128;
+const ICMPV6_ECHO_REPLY: u8 = 129;
+const ICMPV6_ND_FIRST: u8 = 133; // the solicitations and advertisements of routers and neighbours, and redirect
+const ICMPV6_ND_LAST: u8 = 137;
 const TH_SYN: u8 = 0x02;
 const TH_ACK: u8 = 0x10;
 /// netif.h.
@@ -167,22 +214,72 @@ const NONE: usize = 0xffffffff;
 
 // ---- The state ----
 
-/// One rule: fw.h's struct fw_rule.
+/// An address of either family, as a number: IPv4's as IPv6 maps it (::ffff:a.b.c.d), so one comparison and one mask
+/// serve both, and none of one is ever one of the other's (ipv6_input refuses a mapped address from the wire).
+struct Ip {
+    hi: u64;
+    lo: u64;
+}
+
+@constant
+fn noIp() -> Ip => Ip { hi: 0, lo: 0 };
+
+/// An IPv4 address, network byte order.
+fn ip4(a: u32) -> Ip => Ip { hi: 0, lo: 0xffff00000000u64 | (htonl(a) as u64) };
+
+fn ip6(b: borrow [u8; 16]) -> Ip {
+    var hi: u64 = 0;
+    var lo: u64 = 0;
+    for (i in 0..8usize) {
+        hi = (hi << 8) | (b[i] as u64);
+        lo = (lo << 8) | (b[i + 8] as u64);
+    }
+    return Ip { hi: hi, lo: lo };
+}
+
+/// The IPv4 address `a` is, network byte order.
+fn as4(a: borrow Ip) -> u32 => htonl(truncate<u32>(a.lo));
+
+fn as6(a: borrow Ip) -> [u8; 16] {
+    var b = [0u8; 16];
+    for (i in 0u32..8) {
+        b[i as usize] = truncate<u8>(a.hi >> (56 - 8 * i));
+        b[i as usize + 8] = truncate<u8>(a.lo >> (56 - 8 * i));
+    }
+    return b;
+}
+
+fn sameIp(a: borrow Ip, b: borrow Ip) -> bool => a.lo == b.lo && a.hi == b.hi;
+
+/// One rule: fw.h's struct fw_rule, or fw_rule6. A prefix counts the bits of an Ip, so IPv4's is 96 more than it was
+/// given as; 0 is any address, and of either family unless the rule is `v6`.
 struct Rule {
     direction: u8;
     proto: u8;
     dstPrefix: u8;
     verdict: u8;
-    dstIp: u32;
     dstPort: u16;
     srcPrefix: u8;
     scope: u8;
-    srcIp: u32;
+    v6: bool;
+    dst: Ip;
+    src: Ip;
 }
 
 @constant
 fn noRule() -> Rule =>
-    Rule { direction: 0, proto: 0, dstPrefix: 0, verdict: 0, dstIp: 0, dstPort: 0, srcPrefix: 0, scope: 0, srcIp: 0 };
+    Rule {
+        direction: 0,
+        proto: 0,
+        dstPrefix: 0,
+        verdict: 0,
+        dstPort: 0,
+        srcPrefix: 0,
+        scope: 0,
+        v6: false,
+        dst: noIp(),
+        src: noIp(),
+    };
 
 /// A policy object: a guest, or the host. policy: [0] TO_UPLINK, [1] TO_GUEST, [2] TO_HOST, [3] FROM_UPLINK and
 /// [4] OUTPUT (the host's).
@@ -218,9 +315,10 @@ struct Flow {
     inUse: bool;
     est: bool; // TCP: an ACK without SYN has passed
     proto: u8;
+    v6: bool;
     guestIp: u32;
-    aIp: u32;
-    bIp: u32;
+    a: Ip;
+    b: Ip;
     aPort: u16;
     bPort: u16;
     expiresNs: u64;
@@ -228,7 +326,18 @@ struct Flow {
 
 @constant
 fn noFlow() -> Flow =>
-    Flow { inUse: false, est: false, proto: 0, guestIp: 0, aIp: 0, bIp: 0, aPort: 0, bPort: 0, expiresNs: 0 };
+    Flow {
+        inUse: false,
+        est: false,
+        proto: 0,
+        v6: false,
+        guestIp: 0,
+        a: noIp(),
+        b: noIp(),
+        aPort: 0,
+        bPort: 0,
+        expiresNs: 0,
+    };
 
 struct State {
     /// The guests, then the host object (HOST).
@@ -362,24 +471,26 @@ fn guestReset(g: borrow mut Guest, ip: u32, gateway: u32) {
     g.rules[0] = Rule {
         direction: DIR_TO_HOST,
         proto: IPPROTO_UDP,
-        dstPrefix: 32,
+        dstPrefix: 128,
         verdict: ACCEPT,
-        dstIp: gateway,
         dstPort: 53,
         srcPrefix: 0,
         scope: SCOPE_ANY,
-        srcIp: 0,
+        v6: false,
+        dst: ip4(gateway),
+        src: noIp(),
     };
     g.rules[1] = Rule {
         direction: DIR_TO_HOST,
         proto: IPPROTO_ICMP,
-        dstPrefix: 32,
+        dstPrefix: 128,
         verdict: ACCEPT,
-        dstIp: gateway,
         dstPort: ICMP_ECHO as u16,
         srcPrefix: 0,
         scope: SCOPE_ANY,
-        srcIp: 0,
+        v6: false,
+        dst: ip4(gateway),
+        src: noIp(),
     };
     g.nrules = 2;
 }
@@ -418,9 +529,10 @@ fn guestPurge(guestIp: u32) {
     if (i != NONE) {
         st.guests[i] = noGuest();
     }
+    let ip = ip4(guestIp);
     for (k in 0..FLOW_MAX) {
         let f = borrow mut st.flows[k];
-        if (f.inUse && (f.aIp == guestIp || f.bIp == guestIp)) {
+        if (f.inUse && (sameIp(borrow f.a, borrow ip) || sameIp(borrow f.b, borrow ip))) {
             f.inUse = false;
         }
     }
@@ -428,42 +540,74 @@ fn guestPurge(guestIp: u32) {
 
 // ---- Rules ----
 
-/// A C rule's fields.
+/// A C rule's fields, or null for one no owner could have: a prefix past the address, or an address without one ("any"
+/// is written 0/0).
 /// Safety: `r` points to a struct fw_rule.
-unsafe fn ruleOf(r: *fw_rule) -> Rule {
+unsafe fn ruleOf(r: *fw_rule) -> Rule? {
     let c = Ptr.toBorrow(r);
+    if (c.dst_prefix > 32 || c.src_prefix > 32 || (c.dst_prefix == 0 && c.dst_ip != 0) ||
+        (c.src_prefix == 0 && c.src_ip != 0)) {
+        return null;
+    }
     return Rule {
         direction: c.direction,
         proto: c.proto,
-        dstPrefix: c.dst_prefix,
+        dstPrefix: if (c.dst_prefix == 0) 0 else c.dst_prefix + 96,
         verdict: c.verdict,
-        dstIp: c.dst_ip,
         dstPort: c.dst_port,
-        srcPrefix: c.src_prefix,
+        srcPrefix: if (c.src_prefix == 0) 0 else c.src_prefix + 96,
         scope: c.scope,
-        srcIp: c.src_ip,
+        v6: false,
+        dst: if (c.dst_prefix == 0) noIp() else ip4(c.dst_ip),
+        src: if (c.src_prefix == 0) noIp() else ip4(c.src_ip),
     };
 }
 
-/// A rule written into a C one.
+/// The same for one with IPv6 addresses.
+/// Safety: `r` points to a struct fw_rule6.
+unsafe fn rule6Of(r: *fw_rule6) -> Rule? {
+    let c = Ptr.toBorrow(r);
+    let dst = ip6(borrow c.dst);
+    let src = ip6(borrow c.src);
+    let none = noIp();
+    if (c.r.dst_prefix > 128 || c.r.src_prefix > 128 || c.r.dst_ip != 0 || c.r.src_ip != 0 ||
+        (c.r.dst_prefix == 0 && !sameIp(borrow dst, borrow none)) ||
+        (c.r.src_prefix == 0 && !sameIp(borrow src, borrow none))) {
+        return null;
+    }
+    return Rule {
+        direction: c.r.direction,
+        proto: c.r.proto,
+        dstPrefix: c.r.dst_prefix,
+        verdict: c.r.verdict,
+        dstPort: c.r.dst_port,
+        srcPrefix: c.r.src_prefix,
+        scope: c.r.scope,
+        v6: true,
+        dst: dst,
+        src: src,
+    };
+}
+
+/// A rule written into a C one; an IPv6 rule's addresses are left to putRule6.
 /// Safety: `out` points to a writable struct fw_rule.
 unsafe fn putRule(out: *mut fw_rule, r: borrow Rule) {
     let c = Ptr.toBorrowMut(out);
     c.direction = r.direction;
     c.proto = r.proto;
-    c.dst_prefix = r.dstPrefix;
+    c.dst_prefix = if (r.v6 || r.dstPrefix == 0) r.dstPrefix else r.dstPrefix - 96;
     c.verdict = r.verdict;
-    c.dst_ip = r.dstIp;
+    c.dst_ip = if (r.v6 || r.dstPrefix == 0) 0 else as4(borrow r.dst);
     c.dst_port = r.dstPort;
-    c.src_prefix = r.srcPrefix;
+    c.src_prefix = if (r.v6 || r.srcPrefix == 0) r.srcPrefix else r.srcPrefix - 96;
     c.scope = r.scope;
-    c.src_ip = r.srcIp;
+    c.src_ip = if (r.v6 || r.srcPrefix == 0) 0 else as4(borrow r.src);
 }
 
 /// A well-formed rule for its owner. FROM_UPLINK and OUTPUT are the host's and nothing else is; only the host's rules
-/// may name a source; a scope narrows an OUTPUT rule and must be ANY everywhere else.
+/// may name a source, or IPv6; a scope narrows an OUTPUT rule and must be ANY everywhere else.
 fn ruleValid(r: borrow Rule, hostScoped: bool) -> bool {
-    if (r.direction > DIR_OUTPUT || r.verdict > ACCEPT || r.dstPrefix > 32 || r.srcPrefix > 32) {
+    if (r.direction > DIR_OUTPUT || r.verdict > ACCEPT) {
         return false;
     }
     if (r.scope > SCOPE_GUEST) {
@@ -476,33 +620,40 @@ fn ruleValid(r: borrow Rule, hostScoped: bool) -> bool {
     if (r.scope != SCOPE_ANY && r.direction != DIR_OUTPUT) {
         return false;
     }
-    if (r.proto != 0 && r.proto != IPPROTO_TCP && r.proto != IPPROTO_UDP && r.proto != IPPROTO_ICMP) {
+    let icmp = if (r.v6) IPPROTO_ICMPV6 else IPPROTO_ICMP;
+    if (r.proto != 0 && r.proto != IPPROTO_TCP && r.proto != IPPROTO_UDP && r.proto != icmp) {
         return false;
     }
-    if (r.proto == IPPROTO_ICMP && r.dstPort > 255 && r.dstPort != ICMP_TYPE_ANY) {
+    if (r.proto == icmp && r.dstPort > 255 && r.dstPort != ICMP_TYPE_ANY) {
         return false; // for ICMP the selector is a type, or the wildcard
-    }
-    if (r.dstPrefix == 0 && r.dstIp != 0) {
-        return false; // "any destination" is written as 0/0
-    }
-    if (r.srcPrefix == 0 && r.srcIp != 0) {
-        return false; // "any source" likewise
     }
     return hostScoped || r.srcPrefix == 0; // a guest's source is the guest
 }
 
 fn ruleSame(a: borrow Rule, b: borrow Rule) -> bool =>
     a.direction == b.direction && a.proto == b.proto && a.dstPrefix == b.dstPrefix && a.verdict == b.verdict &&
-        a.dstIp == b.dstIp && a.dstPort == b.dstPort && a.srcPrefix == b.srcPrefix && a.srcIp == b.srcIp &&
-        a.scope == b.scope;
+        a.v6 == b.v6 && sameIp(borrow a.dst, borrow b.dst) && a.dstPort == b.dstPort && a.srcPrefix == b.srcPrefix &&
+        sameIp(borrow a.src, borrow b.src) && a.scope == b.scope;
 
 /// fw.h's fw_rule_add: `r` inserted at `atIndex` (past the end appends). 0, -EINVAL, -ENOENT, -EEXIST or -ENOSPC.
 /// Liveness and insertion under one hold, so a release's purge either ran first or removes what was inserted.
 /// Safety: `r` points to a struct fw_rule.
 @export("fw_rule_add")
 unsafe fn ruleAdd(guestIp: u32, atIndex: u32, r: *fw_rule) -> i32 {
-    let rule = ruleOf(r);
-    if (!ruleValid(borrow rule, guestIp == HOST_GUEST_IP)) {
+    let rule = ruleOf(r) ?? { return -EINVAL; };
+    return insert(guestIp, atIndex, borrow rule);
+}
+
+/// fw_rule6_add: the same for the host's own rules with IPv6 addresses.
+/// Safety: `r` points to a struct fw_rule6.
+@export("fw_rule6_add")
+unsafe fn rule6Add(atIndex: u32, r: *fw_rule6) -> i32 {
+    let rule = rule6Of(r) ?? { return -EINVAL; };
+    return insert(HOST_GUEST_IP, atIndex, borrow rule);
+}
+
+fn insert(guestIp: u32, atIndex: u32, rule: borrow Rule) -> i32 {
+    if (!ruleValid(rule, guestIp == HOST_GUEST_IP)) {
         return -EINVAL;
     }
     var guard = FW.lock();
@@ -513,7 +664,7 @@ unsafe fn ruleAdd(guestIp: u32, atIndex: u32, r: *fw_rule) -> i32 {
     }
     let g = borrow mut st.guests[gi];
     for (i in 0..g.nrules) {
-        if (ruleSame(borrow g.rules[i], borrow rule)) {
+        if (ruleSame(borrow g.rules[i], rule)) {
             return -EEXIST;
         }
     }
@@ -536,7 +687,19 @@ unsafe fn ruleAdd(guestIp: u32, atIndex: u32, r: *fw_rule) -> i32 {
 /// Safety: `wanted` points to a struct fw_rule.
 @export("fw_rule_del")
 unsafe fn ruleDel(guestIp: u32, wanted: *fw_rule) -> i32 {
-    let rule = ruleOf(wanted);
+    let rule = ruleOf(wanted) ?? { return -ENOENT; };
+    return remove(guestIp, borrow rule);
+}
+
+/// fw_rule6_del.
+/// Safety: `wanted` points to a struct fw_rule6.
+@export("fw_rule6_del")
+unsafe fn rule6Del(wanted: *fw_rule6) -> i32 {
+    let rule = rule6Of(wanted) ?? { return -ENOENT; };
+    return remove(HOST_GUEST_IP, borrow rule);
+}
+
+fn remove(guestIp: u32, rule: borrow Rule) -> i32 {
     var guard = FW.lock();
     let st = guard.data();
     let gi = policyFind(st, guestIp);
@@ -545,7 +708,7 @@ unsafe fn ruleDel(guestIp: u32, wanted: *fw_rule) -> i32 {
     }
     let g = borrow mut st.guests[gi];
     for (i in 0..g.nrules) {
-        if (ruleSame(borrow g.rules[i], borrow rule)) {
+        if (ruleSame(borrow g.rules[i], rule)) {
             for (j in i + 1..g.nrules) {
                 g.rules[j - 1] = g.rules[j];
             }
@@ -557,7 +720,7 @@ unsafe fn ruleDel(guestIp: u32, wanted: *fw_rule) -> i32 {
     return -ENOENT;
 }
 
-/// fw.h's fw_rule_list: the rules in evaluation order; how many were written.
+/// fw.h's fw_rule_list: the rules in evaluation order, without those of IPv6 addresses; how many were written.
 /// Safety: `out` has room for `max`.
 @export("fw_rule_list")
 unsafe fn ruleList(guestIp: u32, out: *mut fw_rule, max: u32) -> u32 {
@@ -567,8 +730,31 @@ unsafe fn ruleList(guestIp: u32, out: *mut fw_rule, max: u32) -> u32 {
     var n: u32 = 0;
     if (gi != NONE) {
         let g = borrow st.guests[gi];
-        while ((n as usize) < g.nrules && n < max) {
-            putRule(out.add(n as usize), borrow g.rules[n as usize]);
+        for (i in 0..g.nrules) {
+            if (n < max && !g.rules[i].v6) {
+                putRule(out.add(n as usize), borrow g.rules[i]);
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+/// fw_rule6_list: the host's rules with IPv6 addresses, each with its place among all of the host's.
+/// Safety: `out` has room for `max`.
+@export("fw_rule6_list")
+unsafe fn rule6List(out: *mut fw_rule6, max: u32) -> u32 {
+    var guard = FW.lock();
+    let st = guard.data();
+    let g = borrow st.guests[HOST];
+    var n: u32 = 0;
+    for (i in 0..g.nrules) {
+        if (n < max && g.rules[i].v6) {
+            let o = Ptr.toBorrowMut(out.add(n as usize));
+            putRule(borrow mut o.r as *mut fw_rule, borrow g.rules[i]);
+            o.dst = as6(borrow g.rules[i].dst);
+            o.src = as6(borrow g.rules[i].src);
+            o.index = truncate<u32>(i);
             n += 1;
         }
     }
@@ -690,6 +876,12 @@ fn matched(owner: u32, r: borrow Rule) {
 
 // ---- The verdict ----
 
+/// The ICMPv6 no chain judges: the solicitations and advertisements IPv6 cannot work without, which are the link's own,
+/// as ARP is; and errors, only ever taken as an answer to something this host sent (RFC 4890 §4.3).
+fn alwaysIn(proto: u8, v: borrow View) -> bool =>
+    proto == IPPROTO_ICMPV6 && v.ok &&
+        (v.icmpType <= ICMPV6_ERROR_LAST || (v.icmpType >= ICMPV6_ND_FIRST && v.icmpType <= ICMPV6_ND_LAST));
+
 /// What the verdict needs from the transport header, read by copy.
 struct View {
     ok: bool;    // enough bytes were present
@@ -708,7 +900,8 @@ fn noView() -> View => View { ok: false, ports: false, sport: 0, dport: 0, tcpFl
 unsafe fn l4Read(m: *mbuf, ihl: u32, proto: u8) -> View {
     var v = noView();
     let need: u32 = if (proto == IPPROTO_TCP) 14 else 8;
-    if (proto != IPPROTO_TCP && proto != IPPROTO_UDP && proto != IPPROTO_ICMP) {
+    let icmp = proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6;
+    if (proto != IPPROTO_TCP && proto != IPPROTO_UDP && !icmp) {
         return v;
     }
     var b: [u8; 20] = [0; 20];
@@ -717,7 +910,7 @@ unsafe fn l4Read(m: *mbuf, ihl: u32, proto: u8) -> View {
     }
     v.ok = true;
     let w = netparse_l4_view(borrow b as *[u8; 20] as *u8, need);
-    if (proto == IPPROTO_ICMP) {
+    if (icmp) {
         v.icmpType = truncate<u8>(w >> 48);
         v.icmpId = truncate<u16>(w >> 32);
         return v;
@@ -734,22 +927,31 @@ unsafe fn l4Read(m: *mbuf, ihl: u32, proto: u8) -> View {
 /// A datagram's addresses and protocol: from its header, or, on the send path where none is built yet, the caller's.
 struct Key {
     proto: u8;
-    src: u32;
-    dst: u32;
+    v6: bool;
+    src: Ip;
+    dst: Ip;
 }
+
+fn key4(proto: u8, src: u32, dst: u32) -> Key => Key { proto: proto, v6: false, src: ip4(src), dst: ip4(dst) };
+
+fn key6(proto: u8, src: borrow [u8; 16], dst: borrow [u8; 16]) -> Key =>
+    Key { proto: proto, v6: true, src: ip6(src), dst: ip6(dst) };
 
 /// Safety: `iph` points to an IPv4 header.
 unsafe fn keyOf(iph: *ipv4_hdr) -> Key {
     let h = Ptr.toBorrow(iph);
-    return Key { proto: h.proto, src: h.src, dst: h.dst };
+    return key4(h.proto, h.src, h.dst);
 }
 
-fn prefixMatches(addr: u32, net: u32, prefix: u8) -> bool {
+/// Whether the first `prefix` bits of the two are the same.
+fn prefixMatches(addr: borrow Ip, net: borrow Ip, prefix: u8) -> bool {
     if (prefix == 0) {
         return true;
     }
-    let mask = htonl(if (prefix == 32) 0xffffffff else (0xffffffff >> prefix) ^ 0xffffffff);
-    return ((addr ^ net) & mask) == 0;
+    if (prefix <= 64) {
+        return ((addr.hi ^ net.hi) >> (64 - prefix as u32)) == 0;
+    }
+    return addr.hi == net.hi && ((addr.lo ^ net.lo) >> (128 - prefix as u32)) == 0;
 }
 
 fn ruleMatches(r: borrow Rule, dir: u8, k: borrow Key, v: borrow View, scope: u8) -> bool {
@@ -762,15 +964,16 @@ fn ruleMatches(r: borrow Rule, dir: u8, k: borrow Key, v: borrow View, scope: u8
     if (!dirOk) {
         return false;
     }
-    if (r.proto != 0 && r.proto != k.proto) {
+    if ((r.v6 && !k.v6) || (r.proto != 0 && r.proto != k.proto)) {
         return false;
     }
-    if (!prefixMatches(k.dst, r.dstIp, r.dstPrefix) || !prefixMatches(k.src, r.srcIp, r.srcPrefix)) {
+    if (!prefixMatches(borrow k.dst, borrow r.dst, r.dstPrefix) ||
+        !prefixMatches(borrow k.src, borrow r.src, r.srcPrefix)) {
         return false;
     }
     // The transport selector follows the protocol: an ICMP rule names a type (or the wildcard) and matches only a
     // datagram whose ICMP header was read; a TCP/UDP/any rule naming a port never matches one that has none.
-    if (r.proto == IPPROTO_ICMP) {
+    if (r.proto == IPPROTO_ICMP || r.proto == IPPROTO_ICMPV6) {
         return v.ok && (r.dstPort == ICMP_TYPE_ANY || v.icmpType as u16 == r.dstPort);
     }
     return r.dstPort == 0 || (v.ports && v.dport == r.dstPort);
@@ -803,30 +1006,36 @@ fn flowTimeout(f: borrow Flow) -> u64 {
     return if (f.proto == IPPROTO_UDP) TIMEOUT_UDP_NS else TIMEOUT_ICMP_NS;
 }
 
-/// The flow a datagram belongs to, or NONE; `reverse` says whether it travels b -> a (a reply). ICMP: a type-8
-/// request matches only forward and a type-0 reply only reverse, both on the echo id.
+fn echoOf(proto: u8) -> u8 => if (proto == IPPROTO_ICMPV6) ICMPV6_ECHO else ICMP_ECHO;
+
+fn echoReplyOf(proto: u8) -> u8 => if (proto == IPPROTO_ICMPV6) ICMPV6_ECHO_REPLY else ICMP_ECHO_REPLY;
+
+/// The flow a datagram belongs to, or NONE; `reverse` says whether it travels b -> a (a reply). ICMP: an
+/// echo request matches only forward and its reply only reverse, both on the echo id.
 fn flowFind(st: borrow State, k: borrow Key, v: borrow View, now: u64, reverse: borrow mut bool) -> usize {
     for (i in 0..FLOW_MAX) {
         let f = borrow st.flows[i];
         if (!f.inUse || now >= f.expiresNs || f.proto != k.proto) {
             continue;
         }
-        if (k.proto == IPPROTO_ICMP) {
-            if (f.aIp == k.src && f.bIp == k.dst && v.icmpType == ICMP_ECHO && f.aPort == v.icmpId) {
+        let forth = sameIp(borrow f.a, borrow k.src) && sameIp(borrow f.b, borrow k.dst);
+        let back = sameIp(borrow f.a, borrow k.dst) && sameIp(borrow f.b, borrow k.src);
+        if (k.proto == IPPROTO_ICMP || k.proto == IPPROTO_ICMPV6) {
+            if (forth && v.icmpType == echoOf(k.proto) && f.aPort == v.icmpId) {
                 reverse = false;
                 return i;
             }
-            if (f.aIp == k.dst && f.bIp == k.src && v.icmpType == ICMP_ECHO_REPLY && f.aPort == v.icmpId) {
+            if (back && v.icmpType == echoReplyOf(k.proto) && f.aPort == v.icmpId) {
                 reverse = true;
                 return i;
             }
             continue;
         }
-        if (f.aIp == k.src && f.bIp == k.dst && f.aPort == v.sport && f.bPort == v.dport) {
+        if (forth && f.aPort == v.sport && f.bPort == v.dport) {
             reverse = false;
             return i;
         }
-        if (f.aIp == k.dst && f.bIp == k.src && f.aPort == v.dport && f.bPort == v.sport) {
+        if (back && f.aPort == v.dport && f.bPort == v.sport) {
             reverse = true;
             return i;
         }
@@ -839,7 +1048,7 @@ fn flowTrackable(proto: u8, v: borrow View) -> bool {
     if (!v.ok) {
         return false;
     }
-    return if (proto == IPPROTO_ICMP) v.icmpType == ICMP_ECHO else v.ports;
+    return if (proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6) v.icmpType == echoOf(proto) else v.ports;
 }
 
 /// A free slot for a new flow if this initiator is within its share, else NONE; `shareFull` says which reason.
@@ -866,9 +1075,10 @@ fn flowFill(f: borrow mut Flow, initiator: u32, k: borrow Key, v: borrow View, n
     f.est = false;
     f.proto = k.proto;
     f.guestIp = initiator;
-    f.aIp = k.src;
-    f.bIp = k.dst;
-    if (k.proto == IPPROTO_ICMP) {
+    f.v6 = k.v6;
+    f.a = k.src;
+    f.b = k.dst;
+    if (k.proto == IPPROTO_ICMP || k.proto == IPPROTO_ICMPV6) {
         f.aPort = v.icmpId;
         f.bPort = 0;
     } else {
@@ -892,6 +1102,7 @@ unsafe fn forwardVerdict(
 ) -> u32 {
     let dir = if ((outFlags & NETIF_FORWARD) != 0) DIR_TO_GUEST else DIR_TO_UPLINK;
     let k = keyOf(iph);
+    let guest = Ptr.toBorrow(iph).src;
     let v = l4Read(m as *mbuf, ihl, k.proto);
     let now = clock_now_ns();
     var verdict = DROP;
@@ -921,7 +1132,7 @@ unsafe fn forwardVerdict(
         if (!established) {
             // A NEW datagram: the guest's rules first-match, else its default; a guest never attached takes the
             // built-in defaults with no rules.
-            let gi = guestFind(st, k.src);
+            let gi = guestFind(st, guest);
             verdict = if (gi != NONE) judge(
                 borrow st.guests[gi],
                 dir,
@@ -935,19 +1146,19 @@ unsafe fn forwardVerdict(
             // the flow outright, so a flood starves only its sender.
             if (verdict == ACCEPT && dir == DIR_TO_GUEST && flowTrackable(k.proto, borrow v)) {
                 var shareFull = false;
-                let slot = flowSlot(st, k.src, FLOW_QUOTA_PER_GUEST, now, borrow mut shareFull);
+                let slot = flowSlot(st, guest, FLOW_QUOTA_PER_GUEST, now, borrow mut shareFull);
                 if (slot == NONE) {
                     refused = true;
                     count(if (shareFull) borrow FLOW_DROP_SHARE else borrow FLOW_DROP_TABLE);
                 } else {
-                    flowFill(borrow mut st.flows[slot], k.src, borrow k, borrow v, now);
+                    flowFill(borrow mut st.flows[slot], guest, borrow k, borrow v, now);
                     count(borrow FLOW_NEW);
                 }
             }
         }
     }
     if (byRule) {
-        matched(k.src, borrow hit);
+        matched(guest, borrow hit);
     }
     if (refused) {
         return DROP as u32;
@@ -970,24 +1181,52 @@ unsafe fn inputVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) 
     let addr = n.ip4.addr.loadWith(LoadOrdering.Relaxed);
     let mask = n.ip4.mask.loadWith(LoadOrdering.Relaxed);
     let k = keyOf(iph);
-    if (addr != 0 && mask != 0 && k.src != ((addr & mask) | htonl(TAPSVC_GUEST_HOST))) {
+    let guest = Ptr.toBorrow(iph).src;
+    if (addr != 0 && mask != 0 && guest != ((addr & mask) | htonl(TAPSVC_GUEST_HOST))) {
         count(borrow IN_SPOOFED);
         return DROP as u32;
     }
     let v = l4Read(m as *mbuf, ihl, k.proto);
+    return judgeInput(guest, borrow k, borrow v);
+}
+
+/// fw_input_verdict6: the INPUT chain for an IPv6 datagram. The guest is the tap's, whatever address it sends
+/// from, and what it may reach is what its rules say without naming an address of IPv4's.
+/// Safety: `nif` is a registered interface; the rest as fw_host_verdict6.
+@export("fw_input_verdict6")
+unsafe fn inputVerdict6(
+    nif: *mut netif,
+    m: *mut mbuf,
+    src: *in6_addr,
+    dst: *in6_addr,
+    proto: u8,
+    at: u32,
+) -> u32 {
+    let n = Ptr.toBorrow(nif as *netif);
+    let addr = n.ip4.addr.loadWith(LoadOrdering.Relaxed);
+    let mask = n.ip4.mask.loadWith(LoadOrdering.Relaxed);
+    let k = key6(proto, borrow Ptr.toBorrow(src).s6_addr, borrow Ptr.toBorrow(dst).s6_addr);
+    let v = l4Read(m as *mbuf, at, proto);
+    if (alwaysIn(proto, borrow v)) {
+        return ACCEPT as u32;
+    }
+    return judgeInput((addr & mask) | htonl(TAPSVC_GUEST_HOST), borrow k, borrow v);
+}
+
+fn judgeInput(guest: u32, k: borrow Key, v: borrow View) -> u32 {
     var verdict = POLICY_TO_HOST_DEFAULT;
     var byRule = false;
     var hit = noRule();
     {
         var guard = FW.lock();
         let st = guard.data();
-        let gi = guestFind(st, k.src);
+        let gi = guestFind(st, guest);
         if (gi != NONE) {
             verdict = judge(
                 borrow st.guests[gi],
                 DIR_TO_HOST,
-                borrow k,
-                borrow v,
+                k,
+                v,
                 SCOPE_ANY,
                 borrow mut byRule,
                 borrow mut hit,
@@ -995,7 +1234,7 @@ unsafe fn inputVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) 
         }
     }
     if (byRule) {
-        matched(k.src, borrow hit);
+        matched(guest, borrow hit);
     }
     countVerdict(
         verdict,
@@ -1047,24 +1286,67 @@ unsafe fn hostFlowOf(
     return true;
 }
 
+/// fw_host_flow6_of: the same for IPv6.
+/// Safety: `m` holds the transport header at offset 0; `src` and `dst` point to addresses; `f` is writable.
+@export("fw_host_flow6_of")
+unsafe fn hostFlow6Of(
+    outFlags: u32,
+    m: *mut mbuf,
+    src: *in6_addr,
+    dst: *in6_addr,
+    proto: u8,
+    f: *mut fw_host_flow6,
+) -> bool {
+    if ((outFlags & (NETIF_MASQUERADE | NETIF_LOOPBACK)) != 0 ||
+        (proto != IPPROTO_UDP && proto != IPPROTO_ICMPV6)) {
+        return false;
+    }
+    let v = l4Read(m as *mbuf, 0, proto);
+    if (!flowTrackable(proto, borrow v)) {
+        return false;
+    }
+    let o = Ptr.toBorrowMut(f);
+    o.src = Ptr.toBorrow(src).s6_addr;
+    o.dst = Ptr.toBorrow(dst).s6_addr;
+    o.proto = proto;
+    o.a_port = if (proto == IPPROTO_ICMPV6) v.icmpId else v.sport;
+    o.b_port = if (proto == IPPROTO_ICMPV6) 0 else v.dport;
+    return true;
+}
+
 /// fw.h's fw_host_record: the stack accepted that datagram for transmission; its flow recorded, or refreshed if live.
 /// A send is never refused for the firewall's sake: no room in the host's share leaves the reply to the rules.
 /// Safety: `hf` points to a flow fw_host_flow_of filled.
 @export("fw_host_record")
 unsafe fn hostRecord(hf: *fw_host_flow) {
     let h = Ptr.toBorrow(hf);
-    let k = Key { proto: h.proto, src: h.src, dst: h.dst };
+    let k = key4(h.proto, h.src, h.dst);
+    record(borrow k, h.a_port, h.b_port);
+}
+
+/// fw_host_record6.
+/// Safety: `hf` points to a flow fw_host_flow6_of filled.
+@export("fw_host_record6")
+unsafe fn hostRecord6(hf: *fw_host_flow6) {
+    let h = Ptr.toBorrow(hf);
+    let k = key6(h.proto, borrow h.src, borrow h.dst);
+    record(borrow k, h.a_port, h.b_port);
+}
+
+/// Safety: clock_now_ns only reads the clock.
+fn record(k: borrow Key, aPort: u16, bPort: u16) {
+    let icmp = k.proto == IPPROTO_ICMP || k.proto == IPPROTO_ICMPV6;
     var v = noView();
     v.ok = true;
-    if (k.proto == IPPROTO_ICMP) {
-        v.icmpType = ICMP_ECHO;
-        v.icmpId = h.a_port;
+    if (icmp) {
+        v.icmpType = echoOf(k.proto);
+        v.icmpId = aPort;
     } else {
         v.ports = true;
-        v.sport = h.a_port;
-        v.dport = h.b_port;
+        v.sport = aPort;
+        v.dport = bPort;
     }
-    let now = clock_now_ns();
+    let now = unsafe { clock_now_ns() };
     var recorded = false;
     {
         var guard = FW.lock();
@@ -1074,16 +1356,15 @@ unsafe fn hostRecord(hf: *fw_host_flow) {
         if (li != NONE) {
             let last = borrow mut st.flows[li];
             let same = last.inUse && now < last.expiresNs && last.guestIp == HOST_GUEST_IP && last.proto == k.proto &&
-                last.aIp == k.src && last.bIp == k.dst &&
-                (if (k.proto == IPPROTO_ICMP) last.aPort == v.icmpId else last.aPort == v.sport &&
-                    last.bPort == v.dport);
+                sameIp(borrow last.a, borrow k.src) && sameIp(borrow last.b, borrow k.dst) && last.aPort == aPort &&
+                (icmp || last.bPort == bPort);
             if (same) {
                 last.expiresNs = now + flowTimeout(last);
                 return;
             }
         }
         var rev = false;
-        let fi = flowFind(st, borrow k, borrow v, now, borrow mut rev);
+        let fi = flowFind(st, k, borrow v, now, borrow mut rev);
         if (fi != NONE && !rev) {
             let f = borrow mut st.flows[fi];
             f.expiresNs = now + flowTimeout(f); // a send on a live flow refreshes it
@@ -1093,7 +1374,7 @@ unsafe fn hostRecord(hf: *fw_host_flow) {
         var shareFull = false;
         let slot = flowSlot(st, HOST_GUEST_IP, FLOW_QUOTA_HOST, now, borrow mut shareFull);
         if (slot != NONE) {
-            flowFill(borrow mut st.flows[slot], HOST_GUEST_IP, borrow k, borrow v, now);
+            flowFill(borrow mut st.flows[slot], HOST_GUEST_IP, k, borrow v, now);
             st.hostLast = slot;
             recorded = true;
         }
@@ -1109,7 +1390,26 @@ unsafe fn hostRecord(hf: *fw_host_flow) {
 unsafe fn hostVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) -> u32 {
     let k = keyOf(iph);
     let v = l4Read(m as *mbuf, ihl, k.proto);
-    let now = clock_now_ns();
+    return judgeHost(borrow k, borrow v);
+}
+
+/// fw_host_verdict6: the host chain for an IPv6 datagram, its transport header at `at` past the headers before
+/// it.
+/// Safety: `m` is a packet the caller holds; `src` and `dst` point to addresses.
+@export("fw_host_verdict6")
+unsafe fn hostVerdict6(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, at: u32) -> u32 {
+    let k = key6(proto, borrow Ptr.toBorrow(src).s6_addr, borrow Ptr.toBorrow(dst).s6_addr);
+    let v = l4Read(m as *mbuf, at, proto);
+    if (proto == IPPROTO_ICMPV6 && v.ok && (v.icmpType <= ICMPV6_ERROR_LAST ||
+        (v.icmpType >= ICMPV6_ND_FIRST && v.icmpType <= ICMPV6_ND_LAST))) {
+        return ACCEPT as u32;
+    }
+    return judgeHost(borrow k, borrow v);
+}
+
+/// Safety: clock_now_ns only reads the clock.
+fn judgeHost(k: borrow Key, v: borrow View) -> u32 {
+    let now = unsafe { clock_now_ns() };
     var verdict = DROP;
     var byRule = false;
     var hit = noRule();
@@ -1119,7 +1419,7 @@ unsafe fn hostVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) -
         // State before rules: a reply to a flow the host opened. NONE: no host flow was ever recorded.
         if (v.ok && st.hostLast != NONE) {
             var rev = false;
-            let fi = flowFind(st, borrow k, borrow v, now, borrow mut rev);
+            let fi = flowFind(st, k, v, now, borrow mut rev);
             if (fi != NONE && rev && st.flows[fi].guestIp == HOST_GUEST_IP) {
                 let f = borrow mut st.flows[fi];
                 f.expiresNs = now + flowTimeout(f);
@@ -1130,8 +1430,8 @@ unsafe fn hostVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) -
         verdict = judge(
             borrow st.guests[HOST],
             DIR_FROM_UPLINK,
-            borrow k,
-            borrow v,
+            k,
+            v,
             SCOPE_ANY,
             borrow mut byRule,
             borrow mut hit,
@@ -1163,9 +1463,26 @@ unsafe fn outputVerdict(outNif: *mut netif, outFlags: u32, m: *mut mbuf, src: u3
         count(borrow OUT_ACCEPT_DEFAULT);
         return ACCEPT as u32;
     }
-    let scope = if ((outFlags & NETIF_MASQUERADE) != 0) SCOPE_GUEST else SCOPE_WORLD;
-    let k = Key { proto: proto, src: src, dst: dst };
+    let k = key4(proto, src, dst);
     let v = l4Read(m as *mbuf, 0, proto);
+    return judgeOutput(outFlags, borrow k, borrow v);
+}
+
+/// fw_output_verdict6: the OUTPUT chain for an IPv6 datagram.
+/// Safety: `m` holds the transport header at offset 0; `src` and `dst` point to addresses.
+@export("fw_output_verdict6")
+unsafe fn outputVerdict6(outFlags: u32, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8) -> u32 {
+    if (OUT_FAST.loadWith(LoadOrdering.Relaxed) != 0) {
+        count(borrow OUT_ACCEPT_DEFAULT);
+        return ACCEPT as u32;
+    }
+    let k = key6(proto, borrow Ptr.toBorrow(src).s6_addr, borrow Ptr.toBorrow(dst).s6_addr);
+    let v = l4Read(m as *mbuf, 0, proto);
+    return judgeOutput(outFlags, borrow k, borrow v);
+}
+
+fn judgeOutput(outFlags: u32, k: borrow Key, v: borrow View) -> u32 {
+    let scope = if ((outFlags & NETIF_MASQUERADE) != 0) SCOPE_GUEST else SCOPE_WORLD;
     var verdict = DROP;
     var byRule = false;
     var hit = noRule();
@@ -1175,8 +1492,8 @@ unsafe fn outputVerdict(outNif: *mut netif, outFlags: u32, m: *mut mbuf, src: u3
         verdict = judge(
             borrow st.guests[HOST],
             DIR_OUTPUT,
-            borrow k,
-            borrow v,
+            k,
+            v,
             scope,
             borrow mut byRule,
             borrow mut hit,
@@ -1198,7 +1515,7 @@ unsafe fn outputVerdict(outNif: *mut netif, outFlags: u32, m: *mut mbuf, src: u3
 
 // ---- Maintenance ----
 
-/// fw.h's fw_flow_list: up to `max` of the flows live at `now` (N24: what flowSlot counts), under one hold.
+/// fw.h's fw_flow_list: up to `max` of IPv4's flows live at `now` (N24: what flowSlot counts), under one hold.
 /// Safety: `out` has room for `max`.
 @export("fw_flow_list")
 unsafe fn flowList(out: *mut fw_flow_info, max: u32, now: u64) -> u32 {
@@ -1207,19 +1524,43 @@ unsafe fn flowList(out: *mut fw_flow_info, max: u32, now: u64) -> u32 {
     let st = guard.data();
     for (i in 0..FLOW_MAX) {
         let f = borrow st.flows[i];
-        if (n >= max || !f.inUse || now >= f.expiresNs) {
+        if (n >= max || !f.inUse || f.v6 || now >= f.expiresNs) {
             continue;
         }
         let at = out.add(n as usize);
         SliceMut.fromRaw(at as *mut u8, layoutOf<fw_flow_info>().size).fill(0);
         let o = Ptr.toBorrowMut(at);
         o.guest_ip = f.guestIp;
-        o.a_ip = f.aIp;
-        o.b_ip = f.bIp;
+        o.a_ip = as4(borrow f.a);
+        o.b_ip = as4(borrow f.b);
         o.a_port = f.aPort;
         o.b_port = f.bPort;
         o.proto = f.proto;
         o.est = f.est;
+        o.expires_ns = f.expiresNs;
+        n += 1;
+    }
+    return n;
+}
+
+/// fw_flow6_list: IPv6's, all of them the host's.
+/// Safety: `out` has room for `max`.
+@export("fw_flow6_list")
+unsafe fn flow6List(out: *mut fw_flow6_info, max: u32, now: u64) -> u32 {
+    var n: u32 = 0;
+    var guard = FW.lock();
+    let st = guard.data();
+    for (i in 0..FLOW_MAX) {
+        let f = borrow st.flows[i];
+        if (n >= max || !f.inUse || !f.v6 || now >= f.expiresNs) {
+            continue;
+        }
+        let o = Ptr.toBorrowMut(out.add(n as usize));
+        o.a = as6(borrow f.a);
+        o.b = as6(borrow f.b);
+        o.a_port = f.aPort;
+        o.b_port = f.bPort;
+        o.proto = f.proto;
         o.expires_ns = f.expiresNs;
         n += 1;
     }

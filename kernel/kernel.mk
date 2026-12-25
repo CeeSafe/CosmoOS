@@ -331,6 +331,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/nettest_hooks.c \
 	kernel-services/network/nettest_lifetime.c \
 	kernel-services/network/nettest_neigh.c \
+	kernel-services/network/nettest_ipv6.c \
 	kernel-services/network/nettest_worker.c \
 	kernel-services/network/nettest_accept.c \
 	kernel-services/network/nettest_seam.c \
@@ -472,6 +473,7 @@ $(OUT)/kernel-services/network/nettest_frag.o $(OUT)/kernel-services/network/net
 $(OUT)/kernel-services/network/nettest_tapdev.o $(OUT)/kernel-services/network/nettest_tapdev.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_hooks.o $(OUT)/kernel-services/network/nettest_hooks.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_lifetime.o $(OUT)/kernel-services/network/nettest_lifetime.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
+$(OUT)/kernel-services/network/nettest_ipv6.o $(OUT)/kernel-services/network/nettest_ipv6.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_neigh.o $(OUT)/kernel-services/network/nettest_neigh.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_worker.o $(OUT)/kernel-services/network/nettest_worker.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network
 $(OUT)/kernel-services/network/nettest_accept.o $(OUT)/kernel-services/network/nettest_accept.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/network

@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 6 | 0 | 12 | 8 | 26 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 3 | 7 | 7 | 20 |
+| Network | 3 | 2 | 7 | 7 | 19 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **20** | **45** | **109** | **216** |
+| **all** | **42** | **19** | **45** | **109** | **215** |
 
 ## Block devices
 
@@ -273,7 +273,7 @@ Open lines (struck lines are not counted):
 - **NET-2** correctness, S. `mbufq_enqueue`'s `false` means both "freed" and "untouched"; give callers a distinct result.
 - **NET-3** correctness, S. virtio-net posts RX before `netif_register` with no purge on a failed registration; prove whether an escaped `rcvif` outlives the device.
 - **NET-4** correctness, S. An interface's IPv4 configuration is published field by field and read with plain loads; packet paths need a consistent snapshot.
-- **NET-5** security, M. The filter does not inspect IPv6.
+- ~~**NET-5** security, M. The filter does not inspect IPv6.~~ Fixed 2026-12-23: the INPUT, host and OUTPUT chains judge it, and the host's rules may have IPv6 addresses (docs/audit/2026-12-23-ipv6-firewall-report.md).
 - ~~**NET-6** security, S. The SYN-cookie secret is drawn once at `tcp_init`, possibly before the pool seeds; rekey at seeding.~~ Done by roadmap 1.2's first unit ("Always"), its third PR: the first cookie made or checked after the pool seeds draws the secret again (`cookie_secret`); `net-syncookie-seeded`.
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)

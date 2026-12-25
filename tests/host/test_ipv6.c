@@ -28,6 +28,8 @@
 #include <kernel/mbuf.h>
 #include <kernel/net/cksum.h>
 #include <kernel/net/ether.h>
+#include <kernel/net/fw.h>
+#include <kernel/net/fw6_types.h>
 #include <kernel/net/ip.h>
 #include <kernel/net/tcp.h>
 #include <kernel/net/udp.h>
@@ -39,9 +41,10 @@
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (ipv6.c, 2026-11-03), which the CeeSafe port gave, was 0x58f5b59e3be23bcc until a packet's
- * marks went with its start (test_mbuf.c, "mbuf marks", 2026-12-23). */
-#define IPV6_DIGEST 0x8692ba70ca80d5c4ull
+/* The digest. The C's (ipv6.c, 2026-11-03) was 0x58f5b59e3be23bcc. On 2026-12-23 it became 0x8692ba70ca80d5c4 (a
+ * packet's marks go with its start: test_mbuf.c, "mbuf marks"), and this (a multicast source and a mapped address are
+ * refused). With those switched off again it still gives the ones before. */
+#define IPV6_DIGEST 0x58c7d4be001a281cull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0011ull
 
@@ -139,9 +142,14 @@ bool netif_owns_ipv6(const struct in6_addr *a)
     return owns;
 }
 
+static struct mbuf *g_taken;     /* the last packet that went on: to a transport, or out */
+static unsigned g_flags_seen;    /* and its flags */
+
 /* What leaves: the interface, the bytes, the packet header's fields. */
 static void sent(uint32_t which, const struct netif *nif, struct mbuf *m)
 {
+    g_taken = m;
+    g_flags_seen = m->flags;
     if (!g_benching) {
         uint8_t bytes[96];
         uint32_t n = m_length(m);
@@ -235,6 +243,49 @@ bool icmp_ratelimit_allow(void)
     note(12, g_rate_ok);
     return g_rate_ok;
 }
+
+/* The firewall's answers (fw.cee's own are test_fw.c's): ACCEPT, and no flow, throughout the digest. */
+static uint32_t g_verdict = FW_ACCEPT;
+static bool g_track;
+static unsigned g_asked, g_recorded;   /* 1 INPUT, 2 host, 4 OUTPUT */
+static struct in6_addr g_judged_src;
+
+uint32_t fw_input_verdict6(struct netif *nif, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                           uint8_t proto, uint32_t at)
+{
+    (void)nif; (void)m; (void)src; (void)dst; (void)proto;
+    EXPECT(at == 40);
+    g_asked |= 1;
+    return g_verdict;
+}
+
+uint32_t fw_host_verdict6(struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto,
+                          uint32_t at)
+{
+    (void)m; (void)src; (void)dst; (void)proto;
+    EXPECT(at == 40);
+    g_asked |= 2;
+    return g_verdict;
+}
+
+uint32_t fw_output_verdict6(uint32_t flags, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                            uint8_t proto)
+{
+    (void)m; (void)dst; (void)proto;
+    EXPECT((flags & NETIF_LOOPBACK) == 0);
+    g_asked |= 4;
+    g_judged_src = *src;
+    return g_verdict;
+}
+
+bool fw_host_flow6_of(uint32_t flags, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                      uint8_t proto, struct fw_host_flow6 *f)
+{
+    (void)flags; (void)m; (void)src; (void)dst; (void)proto; (void)f;
+    return g_track;
+}
+
+void fw_host_record6(const struct fw_host_flow6 *f) { (void)f; g_recorded++; }
 
 /* ---- the histories ---- */
 
@@ -452,6 +503,85 @@ static void test_digest(void)
     EXPECT(g_refs[0] == 0 && g_refs[1] == 0);
 }
 
+/* One datagram in on `nif`, of `proto`, from a link-local neighbour to `dst`; what became of it. */
+static bool give(struct netif *nif, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto)
+{
+    uint8_t d[60] = { 0x60, 0, 0, 0, 0, 20, proto, 64 };
+    memcpy(d + 8, src, 16);
+    memcpy(d + 24, dst, 16);
+    if (proto == IPPROTO_ICMPV6) {
+        d[40] = ICMPV6_ECHO;
+        icmp_checksum(d + 40, 20, src, dst);
+    }
+    g_taken = NULL;
+    g_asked = 0;
+    ipv6_input(nif, packet(d, sizeof(d)));
+    return g_taken != NULL;
+}
+
+static uint64_t counted(size_t field)
+{
+    struct ip_stats s;
+    ipv6_get_stats(&s);
+    return *(const uint64_t *)((const char *)&s + field);
+}
+#define COUNTED(f) counted(offsetof(struct ip_stats, f))
+
+static void test_chains(void)
+{
+    g_rng = SEED;
+    setup();
+    g_rate_ok = true;
+    g_nd_answer = g_tx_rc = 0;
+    struct in6_addr peer = g_eth.ip6_ll, mapped = { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 2 } };
+    peer.s6_addr[15] ^= 1;
+
+    /* A real link: the host chain. ACCEPT delivers as it came; DROP delivers TCP and UDP quiet, and nothing else. */
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 2 && (g_flags_seen & M_FW_QUIET) == 0);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_ICMPV6) && g_asked == (2 | 4));   /* the reply passes OUTPUT */
+    g_verdict = FW_DROP;
+    uint64_t quiet = COUNTED(hin_quiet), filtered = COUNTED(hin_filtered), in = COUNTED(in_filtered);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && (g_flags_seen & M_FW_QUIET) != 0);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_UDP) && (g_flags_seen & M_FW_QUIET) != 0);
+    EXPECT(!give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_ICMPV6) && g_asked == 2);
+    EXPECT(!give(&g_eth, &peer, &g_all_nodes, IPPROTO_ICMPV6));
+    EXPECT(COUNTED(hin_quiet) == quiet + 2 && COUNTED(hin_filtered) == filtered + 2);
+    /* A guest's tap: the INPUT chain, whose DROP delivers nothing. */
+    g_eth.flags |= NETIF_MASQUERADE;
+    EXPECT(!give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 1 && COUNTED(in_filtered) == in + 1);
+    g_eth.flags &= ~NETIF_MASQUERADE;
+    /* The loopback passes no chain. */
+    EXPECT(give(&g_lo, &g_eth.ip6_ll, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 0);
+
+    /* OUTPUT: refused with -EPERM and nothing sent; judged by the address the datagram will carry. */
+    uint64_t tx = COUNTED(tx), out = COUNTED(tx_filtered);
+    struct mbuf *m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == -EPERM);
+    EXPECT(COUNTED(tx) == tx && COUNTED(tx_filtered) == out + 1);
+    EXPECT(memcmp(&g_judged_src, &g_eth.ip6_ll, 16) == 0);
+    g_verdict = FW_ACCEPT;
+    /* A flow is recorded once its datagram is accepted for transmission, and not for one refused. */
+    g_track = true;
+    g_recorded = 0;
+    m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == 0 && g_recorded == 1);
+    g_nd_answer = -ENETUNREACH;
+    m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == -ENETUNREACH && g_recorded == 1);
+    g_nd_answer = 0;
+    g_track = false;
+
+    /* From a group, or as an IPv4 address: refused before any chain. */
+    uint64_t bad = COUNTED(rx_bad_header);
+    EXPECT(!give(&g_eth, &g_all_nodes, &g_eth.ip6_ll, IPPROTO_UDP) && g_asked == 0);
+    EXPECT(!give(&g_eth, &mapped, &g_eth.ip6_ll, IPPROTO_UDP) && g_asked == 0);
+    EXPECT(COUNTED(rx_bad_header) == bad + 2);
+    EXPECT(g_live == 0 && g_refs[0] == 0 && g_refs[1] == 0);
+}
+
 /* IPV6_BENCH=1: the median of nine runs, 100,000 packets each. */
 static double ns_since(const struct timespec *t0)
 {
@@ -514,6 +644,7 @@ static void ipv6_bench(void)
 
 static const struct host_test tests[] = {
     { "ipv6 digest", test_digest },
+    { "ipv6 chains", test_chains },
 };
 
 int main(void)

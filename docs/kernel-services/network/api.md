@@ -984,6 +984,23 @@ link-local address, eight counters; 120 bytes), a
 `COSMO_NETCTL_MAX_IFS` (32, `NETIF_MAX`), `_MAX_ROUTES` (33), `_MAX_NEIGH` (64), in
 `COSMO_NETCTL_SNAPSHOT_MAX`. `ip` reads them (docs/userland).
 
+**netctl version 9**: `COSMO_NETCTL_FILTER6_ADD` (7) and `_FILTER6_DEL` (8),
+each one `struct cosmo_netctl_filter6` (48 bytes: direction `FROM_UPLINK` or
+`OUTPUT`, protocol with `COSMO_NETCTL_PROTO_ICMPV6`, prefixes of 0 to 128, two
+16-byte addresses, the rest as `struct cosmo_netctl_filter`), refused as
+FILTER_ADD's is. Last in the snapshot, a `struct cosmo_netctl_ip6_list`
+(`rule_count`, `flow_count`), the rules in the same struct, `at_index` their
+place among all of the host's, and the flows (`struct cosmo_netctl_flow6`, 44
+bytes). `vmctl filter` and `vmctl flows` read and write them.
+
+**`fw_input_verdict6(nif, m, src, dst, proto, at)`,
+`fw_host_verdict6(m, src, dst, proto, at)`,
+`fw_output_verdict6(out_flags, m, src, dst, proto)`** (`fw.h`): the three
+chains' verdicts on an IPv6 datagram whose transport header starts at `at`;
+`fw_host_flow6_of` and `fw_host_record6` record what the host opened, and
+`fw_rule6_add`, `_del`, `_list` and `fw_flow6_list` are the rules and flows
+with IPv6 addresses. Contexts and locks as the IPv4 calls'.
+
 ## Boot parameters (`kernel/include/kernel/fwcfg.h`, `kernel/include/arch/fwcfg.h`)
 
 **`bool fwcfg_get_string(const char *key, char *buf, size_t len)`**

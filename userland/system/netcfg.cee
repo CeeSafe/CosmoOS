@@ -63,7 +63,7 @@ extern "C" {
         hostname: [u8; 64];
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 8;
+    const VERSION: u16 = 9;
     @cvalue("COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_DNS == 3 && COSMO_NETCTL_MAX_LEASES == 4")
     const BOUNDS: bool = true;
     @cvalue("sizeof(struct cosmo_netctl_rule)")

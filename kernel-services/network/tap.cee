@@ -28,6 +28,7 @@ extern "C" {
     "kernel/net/ether.h",
     "kernel/net/ip.h",
     "kernel/net/fw.h",
+    "kernel/net/fw6_types.h",
     "kernel/net/nat.h",
     "uapi/cosmo/netctl.h",
     "kernel/netif.h",
@@ -153,6 +154,20 @@ extern "C" {
         scope: u8;
         src_ip: u32;
     }
+    struct fw_rule6 {
+        r: fw_rule;
+        dst: [u8; 16];
+        src: [u8; 16];
+        index: u32;
+    }
+    struct fw_flow6_info {
+        a: [u8; 16];
+        b: [u8; 16];
+        a_port: u16;
+        b_port: u16;
+        proto: u8;
+        expires_ns: u64;
+    }
     struct dhcp_lease_info {
         ifname: [u8; 8];
         state: u8;
@@ -245,6 +260,35 @@ extern "C" {
         src_prefix: u8;
         scope: u8;
         reserved: [u8; 2];
+    }
+    struct cosmo_netctl_filter6 {
+        version: u16;
+        op: u16;
+        direction: u8;
+        proto: u8;
+        dst_prefix: u8;
+        verdict: u8;
+        dst_port: u16;
+        at_index: u16;
+        src_prefix: u8;
+        scope: u8;
+        reserved: [u8; 2];
+        dst: [u8; 16];
+        src: [u8; 16];
+    }
+    struct cosmo_netctl_ip6_list {
+        version: u16;
+        rule_count: u16;
+        flow_count: u16;
+        reserved: u16;
+    }
+    struct cosmo_netctl_flow6 {
+        proto: u8;
+        src_port: u16;
+        dst_port: u16;
+        expires_ms: u32;
+        src: [u8; 16];
+        dst: [u8; 16];
     }
     struct cosmo_netctl_filter_list {
         version: u16;
@@ -418,6 +462,10 @@ extern "C" {
     fn fw_rule_add(guest: u32, at: u32, r: *fw_rule) -> i32;
     fn fw_rule_del(guest: u32, r: *fw_rule) -> i32;
     fn fw_rule_list(guest: u32, out: *mut fw_rule, max: u32) -> u32;
+    fn fw_rule6_add(at: u32, r: *fw_rule6) -> i32;
+    fn fw_rule6_del(r: *fw_rule6) -> i32;
+    fn fw_rule6_list(out: *mut fw_rule6, max: u32) -> u32;
+    fn fw_flow6_list(out: *mut fw_flow6_info, max: u32, now: u64) -> u32;
     fn fw_policy_set(guest: u32, direction: u8, verdict: u8) -> i32;
     fn fw_policy_get(
         guest: u32, toUplink: *mut u8, toGuest: *mut u8, toHost: *mut u8, fromUplink: *mut u8,
@@ -476,13 +524,15 @@ const COSMO_IO_READABLE: u32 = 1;
 const COSMO_IO_WRITABLE: u32 = 2;
 const KMEM_ZERO: u32 = 1;
 
-const NETCTL_VERSION: u16 = 8;
+const NETCTL_VERSION: u16 = 9;
 const FORWARD_ADD: u16 = 1;
 const FORWARD_DEL: u16 = 2;
 const FILTER_ADD: u16 = 3;
 const FILTER_DEL: u16 = 4;
 const FILTER_POLICY: u16 = 5;
 const IPV4_SET: u16 = 6;
+const FILTER6_ADD: u16 = 7;
+const FILTER6_DEL: u16 = 8;
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 const FLOW_NAT: u8 = 1;
@@ -1076,6 +1126,37 @@ unsafe fn ctlFilter(buf: *void, len: usize) -> i64 {
     return if (rc != 0) rc as i64 else truncate<i64>(len);
 }
 
+/// A rule of the host's with IPv6 addresses (FILTER6_ADD / FILTER6_DEL, version 9): exactly one struct
+/// cosmo_netctl_filter6; fw_rule6_add validates what it says.
+/// Safety: `buf` points to `len` readable bytes.
+unsafe fn ctlFilter6(buf: *void, len: usize) -> i64 {
+    if (len != layoutOf<cosmo_netctl_filter6>().size) {
+        return -EINVAL as i64;
+    }
+    var s = scratchFrom(buf, len);
+    let c = Ptr.toBorrow(recordAt(mut s, len) as *cosmo_netctl_filter6);
+    if (c.reserved[0] != 0 || c.reserved[1] != 0) {
+        return -EINVAL as i64;
+    }
+    var rs = record();
+    let rp = recordAt(mut rs, layoutOf<fw_rule6>().size) as *mut fw_rule6;
+    let r = Ptr.toBorrowMut(rp);
+    r.r.direction = c.direction;
+    r.r.proto = c.proto;
+    r.r.dst_prefix = c.dst_prefix;
+    r.r.verdict = c.verdict;
+    r.r.dst_port = c.dst_port;
+    r.r.src_prefix = c.src_prefix;
+    r.r.scope = c.scope;
+    r.dst = c.dst;
+    r.src = c.src;
+    let rc = if (c.op == FILTER6_ADD) fw_rule6_add(
+        c.at_index as u32,
+        rp as *fw_rule6,
+    ) else fw_rule6_del(rp as *fw_rule6);
+    return if (rc != 0) rc as i64 else truncate<i64>(len);
+}
+
 /// A static address (IPV4_SET): exactly one struct cosmo_netctl_ipv4. The machine's own interface only -- not loopback,
 /// not a guest's tap (NODEFAULT) -- and its DHCP client stops first, so no lease replaces what was set (roadmap 1.3
 /// R2: a seed's network-config). Sleeps (the client's stop waits for its work).
@@ -1141,6 +1222,9 @@ unsafe fn ctlWrite(vn: *mut vnode, off: u64, buf: *void, len: usize) -> i64 {
     }
     if (op == FILTER_ADD || op == FILTER_DEL || op == FILTER_POLICY) {
         return ctlFilter(buf, len);
+    }
+    if (op == FILTER6_ADD || op == FILTER6_DEL) {
+        return ctlFilter6(buf, len);
     }
     if (op == IPV4_SET) {
         return ctlIpv4(buf, len);
@@ -1469,14 +1553,87 @@ unsafe fn ctlNeighs(p: *mut u8, room: usize, r: borrow mut TapRecord) -> i64 {
     return truncate<i64>(need);
 }
 
+/// The IPv6 section (version 9): the host's rules with IPv6 addresses (`rules`, `n` of them, read once for the whole
+/// snapshot: the filter section leaves their places free) and the live flows.
+/// Safety: `p` has room for `room` bytes; `rules` holds `n`.
+unsafe fn ctlIp6(p: *mut u8, room: usize, r: borrow mut TapRecord, rules: *fw_rule6, n: u32) -> i64 {
+    let flows = kmalloc(fwHostQuota() as usize * layoutOf<fw_flow6_info>().size, 0) as *mut fw_flow6_info;
+    if (flows.isNull()) {
+        return -ENOMEM as i64;
+    }
+    let now = clock_now_ns();
+    let nf = fw_flow6_list(flows, fwHostQuota(), now);
+    let headSize = layoutOf<cosmo_netctl_ip6_list>().size;
+    let ruleSize = layoutOf<cosmo_netctl_filter6>().size;
+    let flowSize = layoutOf<cosmo_netctl_flow6>().size;
+    let need = headSize + n as usize * ruleSize + nf as usize * flowSize;
+    if (room < need) {
+        kfree(flows as *mut void);
+        return -EMSGSIZE as i64;
+    }
+    r = record();
+    let h = Ptr.toBorrowMut(recordAt(r, headSize) as *mut cosmo_netctl_ip6_list);
+    h.version = NETCTL_VERSION;
+    h.rule_count = truncate<u16>(n);
+    h.flow_count = truncate<u16>(nf);
+    put(p, r, headSize);
+    var q = p.add(headSize);
+    for (i in 0..n as usize) {
+        let e = Ptr.toBorrow(rules.add(i));
+        r = record();
+        let o = Ptr.toBorrowMut(recordAt(r, ruleSize) as *mut cosmo_netctl_filter6);
+        o.version = NETCTL_VERSION;
+        o.op = FILTER6_ADD;
+        o.direction = e.r.direction;
+        o.proto = e.r.proto;
+        o.dst_prefix = e.r.dst_prefix;
+        o.verdict = e.r.verdict;
+        o.dst_port = e.r.dst_port;
+        o.at_index = truncate<u16>(e.index);
+        o.src_prefix = e.r.src_prefix;
+        o.scope = e.r.scope;
+        o.dst = e.dst;
+        o.src = e.src;
+        put(q, r, ruleSize);
+        q = q.add(ruleSize);
+    }
+    for (i in 0..nf as usize) {
+        let e = Ptr.toBorrow(flows.add(i) as *fw_flow6_info);
+        r = record();
+        let o = Ptr.toBorrowMut(recordAt(r, flowSize) as *mut cosmo_netctl_flow6);
+        o.proto = e.proto;
+        o.src_port = e.a_port;
+        o.dst_port = e.b_port;
+        o.expires_ms = msLeft(e.expires_ns, now);
+        o.src = e.a;
+        o.dst = e.b;
+        put(q, r, flowSize);
+        q = q.add(flowSize);
+    }
+    kfree(flows as *mut void);
+    return truncate<i64>(need);
+}
+
 /// /dev/net/tapctl's read: the whole snapshot -- the port-forward list (a struct cosmo_netctl_list header and its
 /// rules) followed by the filter section (a struct cosmo_netctl_filter_list; the host record (guest_addr 0) and then
 /// the attached guests' policies; then every rule in evaluation order, the host's first), then the flow section
-/// (version 6), the lease section (version 7), then the interface, route and neighbour sections (version 8) -- or
-/// -EMSGSIZE if the buffer is too small.
+/// (version 6), the lease section (version 7), then the interface, route and neighbour sections (version 8), then
+/// the IPv6 section (version 9) -- or -EMSGSIZE if the buffer is too small.
 /// Safety: `buf` has room for `len` bytes.
 @callback
 unsafe fn ctlRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
+    let six = kmalloc(FW_RULES_PER_GUEST as usize * layoutOf<fw_rule6>().size, 0) as *mut fw_rule6;
+    if (six.isNull()) {
+        return -ENOMEM as i64;
+    }
+    let rc = snapshot(buf, len, six);
+    kfree(six as *mut void);
+    return rc;
+}
+
+/// ctlRead's snapshot; `six` is room for the host's rules with IPv6 addresses.
+/// Safety: `buf` has room for `len` bytes, `six` for FW_RULES_PER_GUEST rules.
+unsafe fn snapshot(buf: *mut void, len: usize, six: *mut fw_rule6) -> i64 {
     var r = record(); // the one record scratch, every section's in turn
     var t = table();  // the one table scratch: the forwards, then each guest's rules, then the leases
     let rules = (tableAt(mut t, layoutOf<nat_pf_rule>().size * (NAT_PF_MAX as usize)) as *mut nat_pf_rule);
@@ -1538,6 +1695,7 @@ unsafe fn ctlRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
     }
     room = room - need;
     var nr: u32 = 0;
+    let n6 = fw_rule6_list(six, FW_RULES_PER_GUEST);
     for (i in 0..ng as usize) {
         t = table();
         let rsp = (tableAt(mut t, layoutOf<fw_rule>().size * (FW_RULES_PER_GUEST as usize)) as *mut fw_rule);
@@ -1545,8 +1703,14 @@ unsafe fn ctlRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
         if (room < k as usize * frSize) {
             return -EMSGSIZE as i64;
         }
+        var place: u32 = 0; // in its owner's list, where the host's rules with IPv6 addresses have theirs
+        var passed: u32 = if (guests[i] == HOST_ADDR) 0 else n6;
         for (j in 0..k as usize) {
             let e = Ptr.toBorrow(rsp.add(j) as *fw_rule);
+            while (passed < n6 && Ptr.toBorrow(six.add(passed as usize) as *fw_rule6).index <= place) {
+                passed = passed + 1;
+                place = place + 1;
+            }
             r = record();
             let o = Ptr.toBorrowMut(
                 (recordAt(mut r, layoutOf<cosmo_netctl_filter_rule>().size * (1)) as *mut cosmo_netctl_filter_rule),
@@ -1558,7 +1722,8 @@ unsafe fn ctlRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
             o.verdict = e.verdict;
             o.dst_addr = e.dst_ip;
             o.dst_port = e.dst_port;
-            o.index = truncate<u16>(j);
+            o.index = truncate<u16>(place);
+            place = place + 1;
             o.src_addr = e.src_ip;
             o.src_prefix = e.src_prefix;
             o.scope = e.scope;
@@ -1602,6 +1767,12 @@ unsafe fn ctlRead(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64 {
     p = p.add(truncate<usize>(rc));
     room = room - truncate<usize>(rc);
     rc = ctlNeighs(p, room, mut r);
+    if (rc < 0) {
+        return rc;
+    }
+    p = p.add(truncate<usize>(rc));
+    room = room - truncate<usize>(rc);
+    rc = ctlIp6(p, room, mut r, six as *fw_rule6, n6);
     if (rc < 0) {
         return rc;
     }

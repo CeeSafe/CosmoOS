@@ -686,6 +686,16 @@ is listed in the host's record beside `policy_from_uplink`; a 20-byte
 (version-3) write, a host rule naming `TO_HOST` and a guest rule naming
 `FROM_UPLINK` are refused.
 
+**`net-firewall6`** (`nettest_ipv6.cee`) is the IPv6 half in the running stack.
+A link of the test's own is handed datagrams as its driver would, and the
+rules go through `/dev/net/tapctl`: a rule with a source refuses that
+neighbour alone and silently, a rule with no address refuses the port to all,
+a default of `DROP` still answers neighbour solicitations, an `OUTPUT` rule
+holds back the echo reply to its address alone, and a program that sends to
+that address gets `-EPERM`. The snapshot lists the rule at its place.
+`tools/ipv6-firewall-probe.py` shows the same questions with no filter behind
+them on the tree before.
+
 Proved by reintroducing: a host verdict that ignores its rules (the sourced
 DROP then delivers the SYN and a SYN-ACK is read back); a source match that
 ignores the prefix (the out-of-prefix SYN then drops); `batch_send` not

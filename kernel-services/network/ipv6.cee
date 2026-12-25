@@ -2,12 +2,20 @@
 // half), in CeeSafe: roadmap 2.0 SA6. Routing (the loopback for our own addresses, the default interface for
 // link-local and multicast ones, nothing global yet), the source choice, output through neighbour discovery or the
 // loopback, input with its checks and its dispatch to ICMPv6, UDP and TCP, and ICMPv6's echo and the dispatch of
-// neighbour discovery's messages (nd.cee). tests/host/test_ipv6.c holds it to the digest of the C it replaced.
+// neighbour discovery's messages (nd.cee). What arrives and what is sent passes the firewall's chains (fw.cee). tests/host/test_ipv6.c holds it to the digest of the C it replaced.
 //
 // A received header is copied to a 40-byte local and handed on by address: `struct ipv6_hdr` is packed, so its C
 // layout is those 40 bytes.
 
-@header("kernel/net/ether.h", "kernel/net/ip.h", "kernel/net/cksum.h", "kernel/net/tcp.h", "kernel/net/udp.h")
+@header(
+    "kernel/net/ether.h",
+    "kernel/net/ip.h",
+    "kernel/net/cksum.h",
+    "kernel/net/fw.h",
+    "kernel/net/fw6_types.h",
+    "kernel/net/tcp.h",
+    "kernel/net/udp.h",
+)
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields IPv6 reads and writes.
     struct mbuf {
@@ -51,7 +59,12 @@ extern "C" {
         icmp_echo_rcvd: u64;
         icmp_echo_replied: u64;
         nd_pending_dropped: u64;
+        in_filtered: u64;
+        tx_filtered: u64;
+        hin_quiet: u64;
+        hin_filtered: u64;
     }
+    struct fw_host_flow6;
 
     fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
@@ -70,6 +83,18 @@ extern "C" {
     fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_pending_count() -> u64;
+    fn fw_input_verdict6(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, at: u32) -> u32;
+    fn fw_host_verdict6(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, at: u32) -> u32;
+    fn fw_output_verdict6(outFlags: u32, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8) -> u32;
+    fn fw_host_flow6_of(
+        outFlags: u32,
+        m: *mut mbuf,
+        src: *in6_addr,
+        dst: *in6_addr,
+        proto: u8,
+        f: *mut fw_host_flow6,
+    ) -> bool;
+    fn fw_host_record6(f: *fw_host_flow6);
     fn udp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn tcp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn icmp_ratelimit_allow() -> bool;
@@ -89,9 +114,13 @@ const ICMPV6_NS: u8 = 135;
 const ICMPV6_NA: u8 = 136;
 /// netif.h's NETIF_LOOPBACK; mbuf.h's flags and NET_CSUM_TX; errno.h's codes.
 const NETIF_LOOPBACK: u32 = 2;
+const NETIF_MASQUERADE: u32 = 64;
+const FW_DROP: u32 = 0;
 const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
+const M_FW_QUIET: u32 = 32;
 const NET_CSUM_TX: u16 = 3;
+const EPERM: i32 = 1;
 const ENOMEM: i32 = 12;
 const EMSGSIZE: i32 = 90;
 const ENETUNREACH: i32 = 101;
@@ -108,6 +137,10 @@ static TX: AtomicU64 = AtomicU64.constant(0);
 static TX_NO_ROUTE: AtomicU64 = AtomicU64.constant(0);
 static ECHO_RCVD: AtomicU64 = AtomicU64.constant(0);
 static ECHO_REPLIED: AtomicU64 = AtomicU64.constant(0);
+static IN_FILTERED: AtomicU64 = AtomicU64.constant(0);
+static TX_FILTERED: AtomicU64 = AtomicU64.constant(0);
+static HIN_QUIET: AtomicU64 = AtomicU64.constant(0);
+static HIN_FILTERED: AtomicU64 = AtomicU64.constant(0);
 
 fn count(c: borrow AtomicU64) {
     c.fetchAddWith(1, Ordering.Relaxed);
@@ -134,6 +167,15 @@ fn isUnspecified(a: Slice<u8>) -> bool {
 fn isLinkLocal(a: Slice<u8>) -> bool => a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
 
 fn isMulticast(a: Slice<u8>) -> bool => a[0] == 0xff;
+
+/// An IPv4 address as IPv6 writes one (::ffff:a.b.c.d), which is for programs and never for the wire.
+fn isMapped(a: Slice<u8>) -> bool {
+    var rest: u8 = 0;
+    for (i in 0..10usize) {
+        rest = rest | a[i];
+    }
+    return rest == 0 && a[10] == 0xff && a[11] == 0xff;
+}
 
 /// The address an in6_addr is (its 16 bytes).
 /// Safety: `p` points to an address.
@@ -191,34 +233,74 @@ unsafe fn sourceFor(dst: *in6_addr, src: *mut in6_addr) {
 
 /// Safety: ip.h's contract: `m` is a packet the caller hands over; `src`, if not NULL, and `dst` point to addresses.
 @export("ipv6_output")
-unsafe fn output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32 {
-    let nif = route(dst);
+unsafe fn output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32 =>
+    outputBy(route(dst), m, src, dst, proto, hoplimit);
+
+/// The interface an answer to `dst`, whose packet came by `nif`, goes out by, referenced: that one when the address
+/// means something on its link only, and otherwise the route's.
+/// Safety: `nif` is a registered interface; `dst` points to an address.
+unsafe fn answerRoute(nif: *mut netif, dst: *in6_addr) -> *mut netif {
+    if (!isLinkLocal(Slice.fromRaw(dst as *u8, 16)) || (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0) {
+        return route(dst);
+    }
+    if (netif_owns_ipv6(dst)) {
+        return netif_loopback();
+    }
+    kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
+    return nif;
+}
+
+/// ipv6_output by `nif`, or by none.
+/// Safety: as ipv6_output; `nif` is NULL or referenced, and the reference is given up here.
+unsafe fn outputBy(
+    nif: *mut netif,
+    m: *mut mbuf,
+    src: *in6_addr,
+    dst: *in6_addr,
+    proto: u8,
+    hoplimit: u8,
+) -> i32 {
     if (nif.isNull()) {
         count(borrow TX_NO_ROUTE);
         m_freem(m);
         return -ENETUNREACH;
     }
-    let rc = outputOn(nif, m, src, dst, proto, hoplimit);
+    var chosen: [u8; 16] = [0; 16];
+    var from = src;
+    if (src.isNull() || isUnspecified(Slice.fromRaw(src as *u8, 16))) {
+        sourceFor(dst, borrow mut chosen as *mut [u8; 16] as *mut in6_addr);
+        from = borrow chosen as *[u8; 16] as *in6_addr;
+    }
+    // The firewall's OUTPUT chain, then the flow whose reply the host chain is to let in, recorded once the datagram
+    // is on its way: as ipv4_output.
+    let flags = flagsOf(nif as *netif);
+    if ((flags & NETIF_LOOPBACK) == 0 && fw_output_verdict6(flags, m, from, dst, proto) == FW_DROP) {
+        count(borrow TX_FILTERED);
+        m_freem(m);
+        put(nif);
+        return -EPERM;
+    }
+    var flow: [u16; 20] = [0; 20]; // struct fw_host_flow6: two addresses, two ports, the protocol
+    let flowAt = borrow mut flow as *mut [u16; 20] as *mut fw_host_flow6;
+    let track = fw_host_flow6_of(flags, m, from, dst, proto, flowAt);
+    let rc = outputOn(nif, m, from, dst, proto, hoplimit);
+    if (track && rc == 0) {
+        fw_host_record6(flowAt as *fw_host_flow6);
+    }
     put(nif);
     return rc;
 }
 
 /// The header in front of `packet`, then out through the loopback or through neighbour discovery and Ethernet.
-/// Safety: `nif` is referenced by the caller; the rest as ipv6_output.
+/// Safety: `nif` is referenced by the caller; `source` points to the address chosen; the rest as ipv6_output.
 unsafe fn outputOn(
     nif: *mut netif,
     packet: *mut mbuf,
-    srcAt: *in6_addr,
+    source: *in6_addr,
     dst: *in6_addr,
     proto: u8,
     hoplimit: u8,
 ) -> i32 {
-    var chosen: [u8; 16] = [0; 16];
-    var source = srcAt;
-    if (srcAt.isNull() || isUnspecified(Slice.fromRaw(srcAt as *u8, 16))) {
-        sourceFor(dst, borrow mut chosen as *mut [u8; 16] as *mut in6_addr);
-        source = borrow chosen as *[u8; 16] as *in6_addr;
-    }
     let length = Ptr.toBorrow(packet).pkt.len;
     if (length > 65535 || (length as u64) + (IPV6_HLEN as u64) > (Ptr.toBorrow(nif).mtu.loadWith(
         LoadOrdering.Relaxed,
@@ -266,10 +348,10 @@ unsafe fn outputOn(
 
 // ---- ICMPv6 ----
 
-/// An ICMPv6 message from `src` to `dst`: its checksum, then IPv6 output (echo replies). Neighbour discovery sends its
+/// An ICMPv6 message from `src` to `dst`, answering what came by `nif`: its checksum, then IPv6 output (echo replies). Neighbour discovery sends its
 /// messages to a known link-layer address itself (nd.cee).
 /// Safety: `m` is a packet the caller hands over, its ICMPv6 header in the first mbuf; the addresses are readable.
-unsafe fn icmpSend(m: *mut mbuf, src: *in6_addr, dst: *in6_addr) -> i32 {
+unsafe fn icmpSend(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr) -> i32 {
     let length = Ptr.toBorrow(m).pkt.len;
     let b = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
     b[2] = 0;
@@ -278,7 +360,7 @@ unsafe fn icmpSend(m: *mut mbuf, src: *in6_addr, dst: *in6_addr) -> i32 {
     let folded = cksum_fold(m_cksum_partial(m as *mbuf, 0, length, sum)); // in network order already
     b[2] = truncate<u8>(folded);
     b[3] = truncate<u8>(folded >> 8);
-    return output(m, src, dst, IPPROTO_ICMPV6, 255);
+    return outputBy(answerRoute(nif, dst), m, src, dst, IPPROTO_ICMPV6, 255);
 }
 
 /// Safety: ip.h's contract: `nif` is a registered interface, `received` a packet the caller hands over, `ip6` its IPv6
@@ -320,7 +402,7 @@ unsafe fn icmpInput(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
         let from = if (isMulticast(
             Slice.fromRaw(dstAt as *u8, 16),
         )) borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr else dstAt;
-        icmpSend(m, from, srcAt);
+        icmpSend(nif, m, from, srcAt);
     } else if (kind == ICMPV6_NS) {
         if (h.hoplimit == 255) {
             nd_input_ns(nif, m, ip6);
@@ -364,7 +446,9 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     hdr[..].copyFrom(Slice.fromRaw(Ptr.toBorrow(m).data as *u8, IPV6_HLEN as usize));
     let src = hdr[8..24];
     let dst = hdr[24..40];
-    if ((flagsOf(nif as *netif) & NETIF_LOOPBACK) == 0 && (isLoopback(src) || netif_owns_ipv6(asIn6(src)))) {
+    let flags = flagsOf(nif as *netif); // once per packet (N26)
+    if ((flags & NETIF_LOOPBACK) == 0 &&
+        (isLoopback(src) || isMulticast(src) || isMapped(src) || isMapped(dst) || netif_owns_ipv6(asIn6(src)))) {
         count(borrow RX_BAD_HEADER);
         m_freem(m);
         return;
@@ -392,12 +476,31 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         m_freem(m);
         return;
     }
+    let next = hdr[6];
+    // The firewall: a guest's tap delivering to the host, or a real link; what the host chain drops goes on quiet, for
+    // the transport to admit only into what exists (ipv4_input).
+    if ((flags & NETIF_MASQUERADE) != 0) {
+        if (fw_input_verdict6(nif, m, asIn6(src), asIn6(dst), next, IPV6_HLEN) == FW_DROP) {
+            count(borrow IN_FILTERED);
+            m_freem(m);
+            return;
+        }
+    } else if ((flags & NETIF_LOOPBACK) == 0 &&
+        fw_host_verdict6(m, asIn6(src), asIn6(dst), next, IPV6_HLEN) == FW_DROP) {
+        if (next != IPPROTO_TCP && next != IPPROTO_UDP) {
+            count(borrow HIN_FILTERED);
+            m_freem(m);
+            return;
+        }
+        count(borrow HIN_QUIET);
+        let p = Ptr.toBorrowMut(m);
+        p.flags = p.flags | M_FW_QUIET;
+    }
     if ((plen as u64) + (IPV6_HLEN as u64) < (length as u64)) {
         m_adj(m, 0 - truncate<i32>(length - plen - IPV6_HLEN)); // the link's padding after the payload
     }
     m_adj(m, truncate<i32>(IPV6_HLEN));
     let at = borrow hdr as *[u8; 40] as *ipv6_hdr;
-    let next = hdr[6];
     if (next == IPPROTO_ICMPV6) {
         icmpInput(nif, m, at);
     } else if (next == IPPROTO_UDP) {
@@ -426,4 +529,8 @@ unsafe fn getStats(out: *mut ip_stats) {
     s.icmp_echo_rcvd = ECHO_RCVD.loadWith(LoadOrdering.Relaxed);
     s.icmp_echo_replied = ECHO_REPLIED.loadWith(LoadOrdering.Relaxed);
     s.nd_pending_dropped = nd_pending_count();
+    s.in_filtered = IN_FILTERED.loadWith(LoadOrdering.Relaxed);
+    s.tx_filtered = TX_FILTERED.loadWith(LoadOrdering.Relaxed);
+    s.hin_quiet = HIN_QUIET.loadWith(LoadOrdering.Relaxed);
+    s.hin_filtered = HIN_FILTERED.loadWith(LoadOrdering.Relaxed);
 }

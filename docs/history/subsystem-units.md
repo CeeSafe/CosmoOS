@@ -4729,6 +4729,17 @@ See the [history index](README.md).
   - `test_fat`, `test_mbr` (host), `fuzz_fat`, `make test-net-login` step m.
   - Backlog BLK-5 closed.
   - Report: `docs/audit/2026-12-23-fat-files-report.md`.
+- **The firewall judges IPv6** (2026-12-23, `ipv6-firewall`):
+  - NET-5: every chain looked at IPv4 only, so the host's default of `DROP`
+    left its IPv6 listeners open, to a guest too. The three chains that apply
+    judge IPv6 now, a rule without an address judges both families, and the
+    host's rules may have IPv6 ones (netctl version 9).
+  - `vmctl port-forward`, `filter` and `flows` are CeeSafe
+    (`userland/system/vmnet.cee`).
+  - `test_fw` "fw ipv6", `test_ipv6` "ipv6 chains", `test_tap` "tapctl ipv6",
+    `test_vmnet` (host), `net-firewall6`, `tools/ipv6-firewall-probe.py`.
+  - Backlog NET-5 closed.
+  - Report: `docs/audit/2026-12-23-ipv6-firewall-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -104,6 +104,17 @@ extern "C" {
     struct cosmo_netctl_neigh {
         addr: u32;
     }
+    struct cosmo_netctl_ip6_list {
+        version: u16;
+        rule_count: u16;
+        flow_count: u16;
+    }
+    struct cosmo_netctl_filter6 {
+        version: u16;
+    }
+    struct cosmo_netctl_flow6 {
+        proto: u8;
+    }
 
     fn nettest_tap_create(name: *CChar, ip: u32, mask: u32, mac: *u8) -> *mut tap;
     fn nettest_tap_destroy(t: *mut tap);
@@ -150,7 +161,7 @@ const TH_SYN: u8 = 0x02;
 const TH_ACK: u8 = 0x10;
 const NAT_QUOTA_PER_GUEST: u16 = 32;
 const NAT_TIMEOUT_TCP_MS: u32 = 30 * 1000;
-const NETCTL_VERSION: u16 = 8;
+const NETCTL_VERSION: u16 = 9;
 const NETCTL_FORWARD_ADD: u16 = 1;
 const NETCTL_FORWARD_DEL: u16 = 2;
 const NETCTL_PROTO_TCP: u8 = 6;
@@ -257,7 +268,7 @@ unsafe fn ifsOff(buf: *u8, pfRules: u32) -> usize {
     return off + layoutOf<cosmo_netctl_lease_list>().size + (ll.count as usize) * layoutOf<cosmo_netctl_lease>().size;
 }
 
-/// The byte length the whole snapshot should have: the seven sections, each section's count read from its own header,
+/// The byte length the whole snapshot should have: the eight sections, each section's count read from its own header,
 /// each header's version checked; -1 when one is not this version.
 /// Safety: as flowsOff.
 @export("nettest_netctl_snapshot_len")
@@ -273,7 +284,11 @@ unsafe fn snapshotLen(buf: *u8, pfRules: u32) -> i64 {
     off += layoutOf<cosmo_netctl_route_list>().size + (rh.count as usize) * layoutOf<cosmo_netctl_route>().size;
     let nh = header(buf.add(off));
     off += layoutOf<cosmo_netctl_neigh_list>().size + (nh.count as usize) * layoutOf<cosmo_netctl_neigh>().size;
-    if (ih.version != NETCTL_VERSION || rh.version != NETCTL_VERSION || nh.version != NETCTL_VERSION) {
+    let six = Ptr.toBorrow(buf.add(off) as *cosmo_netctl_ip6_list);
+    off += layoutOf<cosmo_netctl_ip6_list>().size + (six.rule_count as usize) * layoutOf<cosmo_netctl_filter6>().size +
+        (six.flow_count as usize) * layoutOf<cosmo_netctl_flow6>().size;
+    if (ih.version != NETCTL_VERSION || rh.version != NETCTL_VERSION || nh.version != NETCTL_VERSION ||
+        six.version != NETCTL_VERSION) {
         return -1;
     }
     return truncate<i64>(off);

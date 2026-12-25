@@ -1684,7 +1684,7 @@ egress; the trailing scope and index are recognised by shape, so either order
 reads.
 
 Named and deferred: per-interface chains (a rule naming `eth1` rather than a
-scope); rate-limit and logging targets; IPv6 filtering; full TCP state
+scope); rate-limit and logging targets; full TCP state
 tracking. A verdict TCP's callers can see left this list for a unit of its
 own and is built: see "A refused segment is the connection's business"
 below.
@@ -1702,7 +1702,7 @@ DST[/PREFIX]|any PORT VERDICT [INDEX]`, `policy host world accept|drop`;
 snapshot of another version. No new opcode, no new syscall.
 
 Named and deferred: per-interface host chains (all real links share
-`FROM_UPLINK`); rate-limit and logging targets; IPv6 filtering; full TCP
+`FROM_UPLINK`); rate-limit and logging targets; full TCP
 state tracking; DHCP-client protection, moot until the host has a DHCP
 client. The host's own egress -- and with it the filtering of the host's
 replies to guests -- is the OUTPUT chain, built below.
@@ -1816,7 +1816,44 @@ they are refused, so a retransmission counts again), `out_aborted`,
 
 Named and deferred: a verdict for the *listener* of a refused SYN-ACK, if
 a use for it appears; per-interface chains; rate-limit and logging targets;
-IPv6 filtering; full TCP state tracking in the filter.
+full TCP state tracking in the filter.
+
+**IPv6** (NET-5, `docs/audit/2026-12-23-ipv6-firewall-report.md`). The same
+engine, consulted from `ipv6.cee` where `ipv4.cee` consults it: `INPUT` for
+what a guest's tap delivers to the host, the host chain for a real link's,
+`OUTPUT` for what the host sends out of anything but the loopback. There is no
+FORWARD chain because no IPv6 datagram is forwarded.
+
+- *One representation.* `fw.cee` holds every address as 128 bits, IPv4's as
+  `::ffff:a.b.c.d`, so a rule's prefix, a flow and a lookup are the same code
+  for both. A datagram from the wire whose source or destination is written
+  that way is refused before any chain (`rx_bad_header`), so none is ever
+  taken for the other family's.
+- *What a rule judges.* A rule with addresses judges their family alone. A
+  rule with none (`any` on both sides) judges both: `drop tcp any any 22`
+  closes the port, however it is reached. `icmp` and its types are IPv4's and
+  `icmp6`'s are IPv6's. The defaults are the chain's, for both.
+- *Whose rules may have IPv6 addresses.* The host's. A guest's stay IPv4's: its
+  IPv6 address is one it picks, so the INPUT chain knows it by its tap and
+  judges it by its rules without an address and its default, `DROP`. Before
+  this a guest reached every IPv6 listener of the host's.
+- *What passes no rule.* Router and neighbour discovery (types 133 to 137), as
+  ARP passes none: a rule that stopped it would cut the link, not the traffic.
+  And ICMPv6 errors in (types 1 to 4; RFC 4890, 4.3.1), which are taken only
+  when they quote something this host sent.
+- *State.* The host's own UDP exchanges and echoes are recorded and their
+  answers let in, in the same table and the same share as IPv4's. A refused
+  TCP or UDP datagram is delivered quiet, as IPv4's: nothing answers it, and a
+  connection the host opened goes on.
+- *The link an answer leaves by.* A link-local address means something on its
+  link only, so an echo from one is answered on the interface it came by
+  (`answerRoute`), not on the default one. Before, a guest that pinged the
+  host's link-local address was answered on the host's own network.
+- *The control channel*, version 9: `FILTER6_ADD` and `FILTER6_DEL` carry a
+  `struct cosmo_netctl_filter6`, and the snapshot ends with an IPv6 section,
+  the host's rules with IPv6 addresses and the live IPv6 flows. The host's
+  rules are one ordered list: a rule in the filter section and one in the IPv6
+  section have places in the same numbering.
 
 ## The DHCP client (`dhcp.c`; roadmap M4)
 
@@ -2037,8 +2074,8 @@ mask and gateway as the fw_cfg path does, with its `net:` line, and
 `arp_flush` drops the neighbours learned under the old address or router,
 as a lease's change does. The
 command is PRIV_NET's, like every tapctl write, written whole at its
-struct's size. No record or snapshot changes, so `COSMO_NETCTL_VERSION`
-stays 8; a kernel without the command answers `-EINVAL`.
+struct's size. No record or snapshot changed, so `COSMO_NETCTL_VERSION`
+stayed 8; a kernel without the command answers `-EINVAL`.
 
 ## Autoconfiguring the guest: DHCP and a DNS proxy (`tapsvc.c`; audit unit "autoconfiguring the guest")
 

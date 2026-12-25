@@ -77,7 +77,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - The address comes from DHCP. There is no runtime tool to set one by
   hand; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
   no RELEASE (inventory 2.5).
-- IPv6 is link-local; there is no IPv6 routing beyond the link,
+- IPv6 is link-local (the firewall judges it, `vmctl filter`); there is no IPv6 routing beyond the link,
   and no TCP timestamps or ECN (inventory 2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).

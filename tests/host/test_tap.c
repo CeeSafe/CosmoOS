@@ -43,6 +43,7 @@
 #include <kernel/net/dhcp.h>
 #include <kernel/net/ether.h>
 #include <kernel/net/fw.h>
+#include <kernel/net/fw6_types.h>
 #include <kernel/net/inet.h>
 #include <kernel/net/ip.h>
 #include <kernel/net/nat.h>
@@ -113,7 +114,8 @@ _Static_assert(IPV4_ROUTES_MAX == 65 && IPV4_RTF_GATEWAY == 2 && ARP_TABLE_SIZE 
                ETH_HLEN == 14 && TAP_TXQ_MAX == 64, "tap.cee's interface, route and ARP constants");
 _Static_assert(PRIV_NET == (1u << 2) && PRIV_DEVICE == (1u << 5) && COSMO_IO_READABLE == 1 &&
                COSMO_IO_WRITABLE == 2 && KMEM_ZERO == 1, "tap.cee's privilege, readiness and allocation bits");
-_Static_assert(COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FORWARD_ADD == 1 && COSMO_NETCTL_FORWARD_DEL == 2 &&
+_Static_assert(COSMO_NETCTL_VERSION == 9 && COSMO_NETCTL_FILTER6_ADD == 7 && COSMO_NETCTL_FILTER6_DEL == 8 &&
+               COSMO_NETCTL_FORWARD_ADD == 1 && COSMO_NETCTL_FORWARD_DEL == 2 &&
                COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 && COSMO_NETCTL_FILTER_POLICY == 5 &&
                COSMO_NETCTL_FLOW_NAT == 1 && COSMO_NETCTL_FLOW_FW == 2 && COSMO_NETCTL_FLOW_MASQ == 1 &&
                COSMO_NETCTL_FLOW_DNAT == 2 && COSMO_NETCTL_FLOW_GUEST == 3 && COSMO_NETCTL_FLOW_HOST == 4 &&
@@ -124,8 +126,9 @@ _Static_assert(COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FORWARD_ADD == 1 && COS
 _Static_assert(EPERM == 1 && ENOENT == 2 && ENOMEM == 12 && EINVAL == 22 && ENOSPC == 28 && EMSGSIZE == 90 &&
                ENOTSUP == 95, "tap.cee's errno values");
 
-/* The digest of the C (tap.c, 2026-11-04), which the CeeSafe port gives. */
-#define TAP_DIGEST 0xedefcf1c515836e7ull
+/* The digest. The C's (tap.c, 2026-11-04) was 0xedefcf1c515836e7, which netctl version 9 (2026-12-23) still gives with
+ * the version written as 8, no IPv6 section, and its one allocation not counted: the rest of the snapshot is as it was. */
+#define TAP_DIGEST 0xfc1e2118dd96c12dull
 #define HISTORIES 3u
 #define OPS 3000u
 #define SEED 0x7A9DE11C2026B110ull
@@ -563,6 +566,39 @@ unsigned fw_rule_list(uint32_t guest_ip, struct fw_rule *out, unsigned max)
         fill(&out[i], sizeof(out[i]));
     note(28, ((uint64_t)guest_ip << 32) | n);
     return n;
+}
+
+/* The host's rules with IPv6 addresses: none during the digest, whose history has none. */
+static struct fw_rule6 g_six[FW_RULES_PER_GUEST];
+static unsigned g_nsix;
+static struct fw_flow6_info g_flows6[FW_FLOW_QUOTA_HOST];
+static unsigned g_nflows6;
+static unsigned g_at6;
+
+int fw_rule6_add(unsigned at_index, const struct fw_rule6 *r)
+{
+    g_at6 = at_index;
+    g_six[0] = *r;
+    return 0;
+}
+
+int fw_rule6_del(const struct fw_rule6 *match)
+{
+    return memcmp(&g_six[0], match, sizeof(*match)) == 0 ? 0 : -ENOENT;
+}
+
+unsigned fw_rule6_list(struct fw_rule6 *out, unsigned max)
+{
+    EXPECT(g_nsix <= max);
+    memcpy(out, g_six, g_nsix * sizeof(g_six[0]));
+    return g_nsix;
+}
+
+unsigned fw_flow6_list(struct fw_flow6_info *out, unsigned max, uint64_t now)
+{
+    EXPECT(g_nflows6 <= max && now == g_now);
+    memcpy(out, g_flows6, g_nflows6 * sizeof(g_flows6[0]));
+    return g_nflows6;
 }
 
 int fw_policy_set(uint32_t guest_ip, uint8_t direction, uint8_t verdict)
@@ -1128,9 +1164,96 @@ static void test_ipv4_set(void)
     EXPECT(__atomic_load_n(&g_eth0.obj.refcount, __ATOMIC_RELAXED) == 1 && __atomic_load_n(&g_lo.obj.refcount, __ATOMIC_RELAXED) == 1);   /* every find put back */
 }
 
+/* Version 9: a rule of the host's with IPv6 addresses written, and the IPv6 section read: its rules, whose places the
+ * host's other rules leave free, and its flows. */
+static void test_ip6(void)
+{
+    give_privs();
+    g_cred.privs |= PRIV_NET;
+    struct cosmo_netctl_filter6 c = { .version = COSMO_NETCTL_VERSION, .op = COSMO_NETCTL_FILTER6_ADD, .direction = 4, .proto = 6,
+                                      .dst_prefix = 128, .verdict = 1, .dst_port = 22, .at_index = 3, .src_prefix = 48,
+                                      .scope = 0 };
+    fill(c.dst, 16);
+    fill(c.src, 16);
+    EXPECT(g_ctl_ops->write(NULL, 0, &c, sizeof(c)) == (int64_t)sizeof(c));
+    const struct fw_rule6 *r = &g_six[0];
+    EXPECT(g_at6 == 3 && r->r.direction == 4 && r->r.proto == 6 && r->r.dst_prefix == 128 && r->r.verdict == 1 &&
+           r->r.dst_port == 22 && r->r.src_prefix == 48 && r->r.dst_ip == 0 && r->r.src_ip == 0 && r->index == 0);
+    EXPECT(memcmp(r->dst, c.dst, 16) == 0 && memcmp(r->src, c.src, 16) == 0);
+    c.op = COSMO_NETCTL_FILTER6_DEL;
+    EXPECT(g_ctl_ops->write(NULL, 0, &c, sizeof(c)) == (int64_t)sizeof(c));
+    c.src[15] ^= 1;
+    EXPECT(g_ctl_ops->write(NULL, 0, &c, sizeof(c)) == -ENOENT);
+    c.reserved[1] = 1;
+    EXPECT(g_ctl_ops->write(NULL, 0, &c, sizeof(c)) == -EINVAL);
+    EXPECT(g_ctl_ops->write(NULL, 0, &c, sizeof(c) - 1) == -EINVAL);
+
+    fill(g_six, sizeof(g_six));
+    fill(g_flows6, sizeof(g_flows6));
+    g_nsix = 3;
+    g_six[0].index = 0;
+    g_six[1].index = 2;
+    g_six[2].index = 3;
+    g_nflows6 = 2;
+    g_flows6[0].expires_ns = g_flows6[1].expires_ns = g_now + 1500000;
+    static uint8_t buf[COSMO_NETCTL_SNAPSHOT_MAX];
+    bool seen = false;
+    for (unsigned t = 0; t < 64; t++) {
+        long live = g_live;
+        g_fail_in = (int)(t % 16);
+        int64_t n = g_ctl_ops->read(NULL, 0, buf, sizeof(buf));
+        bool failed = g_fail_in < 0;
+        g_fail_in = -1;
+        EXPECT(g_live == live && failed == (n == -ENOMEM));
+        if (n < 0)
+            continue;
+        /* It is the last section: from the snapshot's end. */
+        const uint8_t *p = buf + n - 2 * sizeof(struct cosmo_netctl_flow6) - 3 * sizeof(c) - sizeof(struct cosmo_netctl_ip6_list);
+        struct cosmo_netctl_ip6_list h;
+        memcpy(&h, p, sizeof(h));
+        EXPECT(h.version == COSMO_NETCTL_VERSION && h.rule_count == 3 && h.flow_count == 2 && h.reserved == 0);
+        p += sizeof(h);
+        for (unsigned i = 0; i < 3; i++, p += sizeof(c)) {
+            memcpy(&c, p, sizeof(c));
+            EXPECT(c.version == COSMO_NETCTL_VERSION && c.op == COSMO_NETCTL_FILTER6_ADD && c.at_index == g_six[i].index &&
+                   c.direction == g_six[i].r.direction && c.proto == g_six[i].r.proto && c.dst_port == g_six[i].r.dst_port &&
+                   c.verdict == g_six[i].r.verdict && c.dst_prefix == g_six[i].r.dst_prefix &&
+                   c.src_prefix == g_six[i].r.src_prefix && c.scope == g_six[i].r.scope &&
+                   memcmp(c.dst, g_six[i].dst, 16) == 0 && memcmp(c.src, g_six[i].src, 16) == 0);
+        }
+        for (unsigned i = 0; i < 2; i++, p += sizeof(struct cosmo_netctl_flow6)) {
+            struct cosmo_netctl_flow6 f;
+            memcpy(&f, p, sizeof(f));
+            EXPECT(f.proto == g_flows6[i].proto && f.src_port == g_flows6[i].a_port && f.dst_port == g_flows6[i].b_port &&
+                   f.expires_ms == 2 && memcmp(f.src, g_flows6[i].a, 16) == 0 && memcmp(f.dst, g_flows6[i].b, 16) == 0);
+        }
+        /* The filter section: the host's other rules take the places left, 1, 4, 5, ...; a guest's start from 0. */
+        struct cosmo_netctl_list l;
+        memcpy(&l, buf, sizeof(l));
+        size_t at = sizeof(l) + l.count * sizeof(struct cosmo_netctl_rule);
+        struct cosmo_netctl_filter_list fl;
+        memcpy(&fl, buf + at, sizeof(fl));
+        at += sizeof(fl) + fl.guest_count * sizeof(struct cosmo_netctl_filter_guest);
+        uint32_t owner = COSMO_NETCTL_HOST_ADDR;
+        for (unsigned i = 0, k = 0; i < fl.rule_count; i++, k++) {
+            struct cosmo_netctl_filter_rule fr;
+            memcpy(&fr, buf + at + i * sizeof(fr), sizeof(fr));
+            if (fr.guest_addr != owner)
+                k = 0;
+            owner = fr.guest_addr;
+            EXPECT(fr.index == (owner != COSMO_NETCTL_HOST_ADDR ? k : k == 0 ? 1 : k + 3));
+            seen = seen || (owner == COSMO_NETCTL_HOST_ADDR && k > 1);
+        }
+        EXPECT(g_ctl_ops->read(NULL, 0, buf, 64) < 0);
+    }
+    EXPECT(seen);
+    g_nsix = g_nflows6 = 0;
+}
+
 static const struct host_test tests[] = {
     { "tap digest", test_digest },
     { "tapctl ipv4 set", test_ipv4_set },
+    { "tapctl ipv6", test_ip6 },
 };
 
 int main(void)
