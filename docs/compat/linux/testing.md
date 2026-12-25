@@ -191,7 +191,8 @@ then `lxbig: ok`; on Linux too.
 
 `lxtimer` (`tests/linux/lxtimer.c`) makes timers and takes their signals:
 `value` (what the signal carries, by a handler, `rt_sigtimedwait` and a
-signalfd), `overrun` (expiries while it waits; a timer of 100 ns), `share`
+signalfd), `counter` (the processor's own counter, read without a call: on
+ARM64 it runs at the rate that `CNTFRQ_EL0` says), `overrun` (expiries while it waits; a timer of 100 ns), `share`
 (three timers on one signal), `thread` (a signal to one thread, and a timer
 on another thread's CPU time), `read` (the time left, a timer without a
 signal, absolute times), `cpu` (nothing passes asleep) and `end` (deleted

@@ -4790,3 +4790,9 @@ See the [history index](README.md).
   - VFS-17 opened, found in review: an unmount does not see a vnode
     between its leaving the mount's table and its release.
   - Report: `docs/audit/2026-12-24-cosmofs-free-bound-report.md`.
+- **The counter that a program reads itself** (2026-12-24, `user-counter`):
+  - `arch_timer_start_tick` sets `CNTKCTL_EL1.EL0VCTEN`, so ARM64 programs
+    may read `CNTVCT_EL0` and `CNTFRQ_EL0`, as on Linux. Valkey does.
+  - `lxtimer` has a part `counter`; `tools/user-counter-probe.py` shows the
+    old answer, a SIGILL.
+  - Report: `docs/audit/2026-12-24-user-counter-report.md`.

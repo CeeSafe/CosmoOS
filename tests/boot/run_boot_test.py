@@ -567,6 +567,7 @@ LINUXTEST_MARKERS = [
     r"^lxbig: ok$",
     # lxtimer: timer_create and its family.
     r"^lxtimer: value ok$",
+    r"^lxtimer: counter ok$",
     r"^lxtimer: overrun ok$",
     r"^lxtimer: share ok$",
     r"^lxtimer: thread ok$",

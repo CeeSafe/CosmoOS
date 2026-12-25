@@ -3,6 +3,7 @@
  * timers with a signal and a value of their own, on the clocks and on CPU
  * time. Freestanding, and passes on Linux too.
  *   value    what a timer's signal carries, by handler, wait and signalfd
+ *   counter  the processor's own counter, which a program reads with no call
  *   overrun  expiries that pass while the signal waits
  *   share    three timers on one signal number: each one's arrives
  *   thread   a signal to one thread
@@ -341,6 +342,43 @@ static void cpu(void)
     CHECK(sc2(LX_clock_gettime, 99, &at) == -E_INVAL && sc2(LX_clock_gettime, -1, &at) == -E_INVAL);
 }
 
+/* Runtimes and databases (Valkey among them) tell the time with it: it moves on, and on ARM64, where another
+ * register says how fast, at the rate of the clock. */
+static uint64_t counted(void)
+{
+#if defined(__x86_64__)
+    uint32_t low, high;
+    __asm__ volatile("lfence; rdtsc" : "=a"(low), "=d"(high));
+    return (uint64_t)high << 32 | low;
+#else
+    uint64_t v;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#endif
+}
+
+static void counter(void)
+{
+    uint64_t was = counted(), from = now(1);
+    for (int i = 0; i < 1000; i++) {
+        uint64_t is = counted();
+        CHECK(is >= was);
+        was = is;
+    }
+#if defined(__aarch64__)
+    uint64_t hz, first = counted();
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    CHECK(hz >= 1000000);
+    from = now(1);
+    nap(50);
+    uint64_t took = now(1) - from, ticks = counted() - first, ns = ticks * 1000 / (hz / 1000000);
+    CHECK(ns + 5 * MS > took && ns < took * 2 + 20 * MS);
+#else
+    nap(5);
+    CHECK(counted() > was && now(1) > from);
+#endif
+}
+
 static void end(void)
 {
     struct info i = { 0 };
@@ -403,6 +441,7 @@ int main(int argc, char **argv)
     }
     (void)argv;
     part("value", value);
+    part("counter", counter);
     part("overrun", overrun);
     part("share", share);
     part("thread", thread);
