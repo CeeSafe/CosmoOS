@@ -1,7 +1,7 @@
 /*
- * test_fat.c - FAT volumes, read only (kernel-services/filesystem/fat/fat.cee), on the host. The volumes are made by
- * mtools (tests/host/fat_images.py): FAT12, FAT16 and FAT32, on 512-byte and 4096-byte sectors, with files in pieces,
- * long names in several scripts, a directory of 120 files and one twelve deep. Everything on each is found by name and
+ * test_fat.c - FAT and exFAT volumes, read only (kernel-services/filesystem/fat/fat.cee), on the host. The volumes are
+ * made by mtools (tests/host/fat_images.py), FAT12, FAT16 and FAT32, and by exfat_images.py, on 512-byte and 4096-byte
+ * sectors, with files in pieces, long names in several scripts, a directory of 120 files and one twelve deep. Everything on each is found by name and
  * by listing, in one go and one entry at a time, and read back whole; every read and allocation is made to fail in
  * turn; and volumes made wrong by hand (chains that end early or go round, directories that contain themselves, `..`s
  * that go in a circle, a description that cannot be true) are refused or answered with an error.
@@ -13,6 +13,22 @@
 
 #include <kernel/panic.h>
 
+extern struct fs_type exfat_fs_type;
+
+/* A file that was given its length and never written past `valid`: zeros, whatever its clusters held before. */
+static void check_begun(struct vnode *vn, unsigned valid, unsigned size, unsigned seed)
+{
+    static uint8_t page[PAGE];
+    EXPECT(vn->type == VNODE_REG && vn->size == size);
+    for (unsigned i = 0; i <= size / PAGE; i++) {
+        EXPECT(vn->ops->readpage(vn, i, page) == 0);
+        bool right = true;
+        for (unsigned b = 0; b < PAGE; b++)
+            right &= page[b] == (i * PAGE + b < valid ? byte_at(i * PAGE + b, seed) : 0);
+        EXPECT(right);
+    }
+}
+
 static void a_volume(const char *name, unsigned sector, unsigned bsize)
 {
     uint64_t size, textlen;
@@ -20,7 +36,7 @@ static void a_volume(const char *name, unsigned sector, unsigned bsize)
     char *text = (char *)load(name, ".txt", &textlen);
     TEST_CHECK(fs_try(disk, size, sector) == 0);
 
-    static char paths[256][1100];
+    static char paths[600][1100];
     unsigned npaths = 0, files = 0;
     for (char *line = text; line < text + textlen;) {
         char *end = line;
@@ -29,8 +45,11 @@ static void a_volume(const char *name, unsigned sector, unsigned bsize)
         *end = '\0';
         unsigned fsize = 0, seed = 0;
         int skip = 2;
+        unsigned valid = 0;
         if (line[0] == 'f')
             sscanf(line, "f %u %u %n", &fsize, &seed, &skip);
+        else if (line[0] == 'v')
+            sscanf(line, "v %u %u %u %n", &valid, &fsize, &seed, &skip);
         strcpy(paths[npaths], line + skip);
         struct vnode *vn;
         int rc = walk(paths[npaths], &vn);
@@ -41,6 +60,8 @@ static void a_volume(const char *name, unsigned sector, unsigned bsize)
             check_file(vn, fsize, seed);
             EXPECT(vn->mtime_ns == 1700000000ull * 1000000000);
             files++;
+        } else if (rc == 0 && line[0] == 'v') {
+            check_begun(vn, valid, fsize, seed);
         } else if (rc == 0) {
             EXPECT(vn->type == VNODE_DIR);
         }
@@ -88,7 +109,7 @@ static void a_volume(const char *name, unsigned sector, unsigned bsize)
     EXPECT(a == b);
     vnode_put(a);
     vnode_put(b);
-    TEST_CHECK(walk("/MIXEDC~1.TEX", &a) == 0);
+    TEST_CHECK(walk(g_fs == &fat_fs_type ? "/MIXEDC~1.TEX" : "/MIXED CASE NAME.TEXT", &a) == 0);
     TEST_CHECK(walk("/mixed case name.text", &b) == 0);
     EXPECT(a == b);
     vnode_put(a);
@@ -96,7 +117,7 @@ static void a_volume(const char *name, unsigned sector, unsigned bsize)
 
     struct vfs_statfs st;
     memset(&st, 0, sizeof(st));
-    EXPECT(fat_fs_type.statfs(&g_mnt, &st) == 0);
+    EXPECT(g_fs->statfs(&g_mnt, &st) == 0);
     EXPECT(st.bsize == bsize && st.namelen == 255 && st.bfree < st.blocks && st.bfree > st.blocks / 2);
     EXPECT(st.blocks * st.bsize <= size && st.blocks * st.bsize > size - size / 20);
     fs_done();
@@ -148,6 +169,22 @@ static void test_fat12(void) { a_volume("fat12", 512, 512); }
 static void test_fat16(void) { a_volume("fat16", 512, 2048); }
 static void test_fat32(void) { a_volume("fat32", 512, 512); }
 static void test_fat32k(void) { a_volume("fat32k", 4096, 4096); }
+
+static void an_exfat(const char *name, unsigned sector, unsigned bsize)
+{
+    uint64_t size;
+    uint8_t *disk = load(name, ".img", &size);
+    TEST_CHECK(fs_try(disk, size, sector) == -EINVAL);   /* not as vfat, */
+    g_fs = &exfat_fs_type;
+    free(disk);
+    a_volume(name, sector, bsize);
+    disk = load("fat32", ".img", &size);
+    TEST_CHECK(fs_try(disk, size, 512) == -EINVAL);      /* nor FAT32 as exfat */
+    free(disk);
+    g_fs = &fat_fs_type;
+}
+static void test_exfat(void) { an_exfat("exfat", 512, 4096); }
+static void test_exfat128k(void) { an_exfat("exfat128k", 4096, 131072); }
 
 /* A file is read by following its chain once, not from its beginning for each page. */
 static void test_reads_once(void)
@@ -362,6 +399,8 @@ int main(void)
         { "fat16", test_fat16 },
         { "fat32", test_fat32 },
         { "fat32 on 4096-byte sectors", test_fat32k },
+        { "exfat", test_exfat },
+        { "exfat in 128 KiB clusters", test_exfat128k },
         { "a file's chain is followed once", test_reads_once },
         { "descriptions that cannot be true", test_wrong_descriptions },
         { "chains that go wrong", test_wrong_chains },

@@ -1,9 +1,10 @@
-# FAT volumes: design
+# FAT and exFAT volumes: design
 
-USB sticks, memory cards and a machine's EFI system partition hold FAT.
+USB sticks, memory cards and a machine's EFI system partition hold FAT; cards
+and sticks of more than 32 GB hold exFAT.
 `kernel-services/filesystem/fat/fat.cee` reads FAT12, FAT16 and FAT32 with
-long names, as the file system type `vfat`, so that what another computer
-wrote can be read here. It writes nothing.
+long names, as the file system type `vfat`, and exFAT, as `exfat`, so that
+what another computer wrote can be read here. It writes nothing.
 
 ## Why read only
 
@@ -47,18 +48,38 @@ meaning depends on a code page the volume does not name, is `_`.
 
 `lookup` takes either form in either case. Only ASCII letters are folded.
 
+## exFAT
+
+It is FAT's grandchild: the same clusters in a table of 32-bit entries, but
+sizes of 64 bits, clusters of up to 32 MiB, and a directory entry that is a set
+of them: the file's times, then its place and length, then its name in UTF-16,
+with a checksum over all. A set that is not whole, or whose checksum is wrong,
+is passed over. Two things are its own:
+
+- A file whose clusters follow each other says so, and the table says nothing
+  of them. Nearly every file is one.
+- A file can have a length and be written only to a point before it. What lies
+  past that point is zeros to a reader, whatever its clusters held before.
+
+How much is free comes from the percentage in the description, which is a
+hint; counting the bitmap would be a megabyte to read at a mount. The table of
+capital letters is not read: here too only ASCII letters are folded, so a name
+with others is found as it is written. A volume of one kind is `EINVAL` to the
+other's name.
+
 ## `..`
 
-A directory's own `..` says where its parent begins, not where the parent's
-entry is, so that entry is looked for in the grandparent (`parentOf`). On a
-damaged volume those links can go in a circle, and a path walk climbs them
-until it is at the root. Each directory's vnode therefore keeps how deep it
-was found, and a step up must come out less deep, or at the root, or fail.
+FAT's own `..` says where the parent begins, not where the parent's entry is,
+and exFAT has none. So the volume is not asked: a directory's vnode keeps the
+directory it was found in, as much of it as a new vnode needs, and that one
+keeps its own. On a damaged volume a directory can lie below itself, and a path
+walk must not climb for ever: what a directory was found in was always there
+before it, so the way up ends at the root.
 
 ## A volume made wrong
 
 The bytes are somebody else's, on a stick anyone can plug in. No number from
 the disk is used unchecked, a chain is followed for as many steps as the
-file's size asks and no more, a directory has at most 65,536 entries (FAT's
-own limit), and an entry with nowhere to be is an error when it is opened.
+file's size asks and no more, a directory has at most 65,536 entries, FAT's
+own limit, or exFAT's 8,388,608, and an entry with nowhere to be is an error when it is opened.
 `fuzz_fat` and `test_fat` are the evidence ([testing](testing.md)).

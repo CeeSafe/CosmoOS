@@ -163,7 +163,7 @@ cosmo$ jobs
 
 ## Files from another computer
 
-A stick or memory card with a FAT file system, or a disk from a Linux machine
+A stick or memory card with a FAT or exFAT file system, or a disk from a Linux machine
 (ext2, ext3 or ext4), can be read but not written. Plug it in, find its
 partition in what `lsblk` prints (`sda1`, say), and `mount /dev/sda1 /mnt`;
 its files are under `/mnt` by the names they had. `umount /mnt` before you

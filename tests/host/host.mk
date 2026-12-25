@@ -783,7 +783,11 @@ $(HOST_OUT)/fat/fat32k.txt: $(ROOT)/tests/host/fat_images.py
 	$(call log,FATIMG,$(dir $@))
 	$(Q)$(PYTHON) $< $(dir $@)
 
-$(HOST_OUT)/test_fat: $(call src_paths,$(HOST_FAT_SRCS)) $(ROOT)/tests/host/fs_host.h $(ROOT)/tests/host/fs_files.h $(HOST_OUT)/fat/fat32k.txt | $(CEE_STAMP)
+$(HOST_OUT)/fat/exfat128k.txt: $(ROOT)/tests/host/exfat_images.py $(ROOT)/tests/host/fat_images.py
+	$(call log,EXFATIMG,$(dir $@))
+	$(Q)$(PYTHON) $< $(dir $@)
+
+$(HOST_OUT)/test_fat: $(call src_paths,$(HOST_FAT_SRCS)) $(ROOT)/tests/host/fs_host.h $(ROOT)/tests/host/fs_files.h $(HOST_OUT)/fat/fat32k.txt $(HOST_OUT)/fat/exfat128k.txt | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -DFAT_IMAGES='"$(HOST_OUT)/fat"' $(call src_paths,$(HOST_FAT_SRCS)) $(HOST_LDFLAGS) -o $@

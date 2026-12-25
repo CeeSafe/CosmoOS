@@ -34,7 +34,10 @@ $(foreach p,$(LINUX_TEST_PROGRAMS),$(eval $(call linux_test_rule,$(p))))
 $(LINUX_TEST_OUT)/ext_seeds.h: $(ROOT)/tests/host/ext_images.py $(ROOT)/tests/host/fat_images.py $(ROOT)/tests/host/ext_volumes.xz
 	$(call log,SEEDS,$@)
 	$(Q)$(PYTHON) $< --seeds $@
-$(LINUX_TEST_OUT)/lxext.elf: $(LINUX_TEST_OUT)/ext_seeds.h
+$(LINUX_TEST_OUT)/exfat_seeds.h: $(ROOT)/tests/host/exfat_images.py $(ROOT)/tests/host/fat_images.py
+	$(call log,SEEDS,$@)
+	$(Q)$(PYTHON) $< --seeds $@
+$(LINUX_TEST_OUT)/lxext.elf: $(LINUX_TEST_OUT)/ext_seeds.h $(LINUX_TEST_OUT)/exfat_seeds.h
 # Their directory is named the same wherever it is, for `make reproducible`: on both sides of the tree's own map, since
 # which of two that match wins has differed between clangs (build/cee.mk).
 $(LINUX_TEST_OUT)/lxext.elf: LINUX_TEST_CFLAGS := -ffile-prefix-map=$(OUT)=/cosmo/out $(LINUX_TEST_CFLAGS) -I$(LINUX_TEST_OUT) -ffile-prefix-map=$(OUT)=/cosmo/out

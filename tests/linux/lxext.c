@@ -1,14 +1,16 @@
 /*
- * lxext.c - Volumes that Linux's own tools made, mounted (docs/compat/linux/testing.md). It puts them on the machine's
+ * lxext.c - Volumes that another system made, mounted (docs/compat/linux/testing.md). It puts them on the machine's
  * test disk ("cosmo-test-" in its serial), through the disk's file in /dev, and leaves on it what it found.
  *   journal  an ext4 volume whose last change is only in its journal
  *   old      an ext2 volume, whose type mount(8) finds out by itself
  *   circle   directories that contain themselves
+ *   card     an exFAT volume, as large memory cards have
  *   refused  every way to write to one, and a damaged one
  */
 
 #include "lxabi.h"
 
+#include "exfat_seeds.h" /* tests/host/exfat_images.py --seeds */
 #include "ext_seeds.h"   /* tests/host/ext_images.py --seeds */
 
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, CHLD = 17, SIZE = 4 << 20, RW = 3, PRIVATE_ANON = 0x22 };
@@ -167,6 +169,25 @@ static void circle(void)
     CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
 }
 
+static void card(void)
+{
+    static uint8_t b[5000];
+    struct lx_stat a, c;
+    CHECK(volume(seed_exfat, sizeof(seed_exfat)));
+    CHECK(at_mount("vfat", 1) == -E_INVAL && at_mount("exfat", 1) == 0);
+    CHECK(is("/tmp/ext/one.txt", 700, 1, 0) && is("/tmp/ext/in pieces.bin", 1500, 2, 0));
+    CHECK(is("/tmp/ext/a directory/BELOW/deep.txt", 100, 4, 0));   /* in either case */
+    long fd = sc4(LX_openat, -100, "/tmp/ext/begun.bin", RDONLY, 0), wrong = 0;
+    CHECK(sc3(LX_read, fd, b, sizeof(b)) == 5000);
+    sc1(LX_close, fd);
+    for (uint32_t i = 0; i < 5000; i++)   /* 600 of its bytes were ever written */
+        wrong += b[i] != (i < 600 ? byte_at(i, 3) : 0);
+    CHECK(wrong == 0);
+    CHECK(sc4(LX_newfstatat, -100, "/tmp/ext/A Directory/below/../../A Directory", &a, 0) == 0);
+    CHECK(sc4(LX_newfstatat, -100, "/tmp/ext/A Directory/below/..", &c, 0) == 0 && a.st_ino == c.st_ino);
+    CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
+}
+
 static void refused(void)
 {
     CHECK(volume(seed_tiny3, sizeof(seed_tiny3)));
@@ -194,6 +215,7 @@ int main(int argc, char **argv)
     part("journal", journal);
     part("old", old);
     part("circle", circle);
+    part("card", card);
     part("refused", refused);
     CHECK(whole(LX_pwrite64, g_was) && sc1(LX_fsync, g_disk) == 0);
     sc3(LX_unlinkat, -100, "/tmp/ext", 0x200);

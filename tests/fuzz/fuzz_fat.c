@@ -1,8 +1,9 @@
 /*
- * fuzz_fat.c - FAT volumes under fuzzing (kernel-services/filesystem/fat/fat.cee; docs/verification/design.md).
+ * fuzz_fat.c - FAT and exFAT volumes under fuzzing (kernel-services/filesystem/fat/fat.cee; docs/verification/design.md).
  *
  * The input is a list of sectors, each after its number: a 36 MB device whose every other sector is zeros, so that a
- * FAT32 volume, which has a quarter of a megabyte of allocation table, is a few kilobytes of input. The volume is
+ * FAT32 volume, which has a quarter of a megabyte of allocation table, is a few kilobytes of input. The volume, which
+ * is one or the other by its first sector, is
  * mounted, its directories walked through the vnode operations, each entry looked up by the name it was listed under,
  * `..` climbed to the root, the first and last pages of every file read, and it is unmounted. Whatever the bytes are:
  * no read off the device, none outside the file system's own memory, no lock left held, nothing left behind, and every
@@ -13,6 +14,10 @@
 
 #define HOST_FS fat_fs_type
 #include "../host/fs_host.h"
+
+#include "exfat_seeds.h"   /* tests/host/exfat_images.py --seeds */
+
+extern struct fs_type exfat_fs_type;
 
 #define SECTORS 72000u
 #define RECORD (4u + 512u)
@@ -107,10 +112,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     g_input = data;
     g_records = size / RECORD;
     g_sector = input_sector;
+    const uint8_t *first = input_sector(0);
+    g_fs = first != NULL && memcmp(first + 3, "EXFAT", 5) == 0 ? &exfat_fs_type : &fat_fs_type;
     if (fs_try(NULL, (uint64_t)SECTORS * 512, 512) != 0)
         return 0;
     struct vfs_statfs st;
-    FUZZ_ASSERT(fat_fs_type.statfs(&g_mnt, &st) == 0);
+    FUZZ_ASSERT(g_fs->statfs(&g_mnt, &st) == 0);
     FUZZ_ASSERT(st.bfree <= st.blocks && st.blocks * st.bsize < (uint64_t)SECTORS * 512);
     unsigned budget = 48;
     walk(g_mnt.root, 0, &budget);
@@ -162,6 +169,10 @@ size_t fuzz_seed(unsigned i, uint8_t *buf, size_t cap)
     static const struct { unsigned width; uint32_t sectors, table; } kinds[] = {
         { 12, 2000, 6 }, { 16, 20000, 80 }, { 32, 70000, 560 },
     };
+    if (i == 3 && cap >= sizeof(seed_exfat)) {
+        memcpy(buf, seed_exfat, sizeof(seed_exfat));
+        return sizeof(seed_exfat);
+    }
     if (i >= 3 || cap < 40 * RECORD)
         return 0;
     g_seed = buf;

@@ -33,6 +33,7 @@ int printf(const char *fmt, ...);
     } while (0)
 
 extern struct fs_type HOST_FS;
+static struct fs_type *g_fs = &HOST_FS;   /* a test of two sets the other */
 
 /* ---- the device ---- */
 
@@ -181,8 +182,8 @@ static int fs_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
     g_dev.capacity = bytes / sector;
     memset(&g_mnt, 0, sizeof(g_mnt));
     g_mnt.bdev = &g_dev;
-    g_mnt.fs = &HOST_FS;
-    int rc = HOST_FS.mount(&HOST_FS, &g_dev, 0, &g_mnt);
+    g_mnt.fs = g_fs;
+    int rc = g_fs->mount(g_fs, &g_dev, 0, &g_mnt);
     if (rc != 0)
         TEST_CHECK(g_live == 0 && g_vnodes == NULL);   /* a refused mount keeps nothing */
     else
@@ -193,7 +194,7 @@ static int fs_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
 static void fs_done(void)
 {
     TEST_CHECK(g_vnodes != NULL && g_vnodes->next == NULL && &g_vnodes->vn == g_mnt.root && g_vnodes->refs == 1);
-    TEST_CHECK(HOST_FS.unmount(&g_mnt) == 0);
+    TEST_CHECK(g_fs->unmount(&g_mnt) == 0);
     vnode_put(g_mnt.root);
     TEST_CHECK(g_live == 0 && g_vnodes == NULL);
 }
