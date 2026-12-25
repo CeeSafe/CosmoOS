@@ -65,8 +65,11 @@ extern "C" {
     const COSMO_SOL_SOCKET: i32 = 1;
     const COSMO_SO_ERROR: i32 = 1;
     const COSMO_SO_PEERCRED: i32 = 17;
+    const COSMO_SO_RCVTIMEO: i32 = 20;
+    const COSMO_SO_SNDTIMEO: i32 = 21;
     const COSMO_SO_LINGER: i32 = 13;
     const COSMO_MSG_HTRUNC: u32 = 0x08;
+    const COSMO_MSG_PEEK: u32 = 0x02;
     const COSMO_MSG_DONTWAIT: u32 = 0x40;
     const COSMO_UNIX_HANDLES_MAX: u32 = 32;
     const COSMO_RIGHTS_SAME: u32 = 0;
@@ -107,8 +110,8 @@ extern "C" {
     fn ksock_listen(s: *mut socket, backlog: i32) -> i32;
     fn ksock_accept(s: *mut socket, out: *mut *mut socket, peer: *mut netaddr) -> i32;
     fn ksock_connect(s: *mut socket, addr: *netaddr) -> i32;
-    fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
-    fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
+    fn ksock_send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -> i64;
+    fn ksock_recv(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr, how: u32, flags: *mut u32) -> i64;
     fn ksock_shutdown(s: *mut socket, how: i32) -> i32;
     fn ksock_setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32;
     fn ksock_getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32;
@@ -120,7 +123,7 @@ extern "C" {
     fn netaddr_to_user_shape(out: *mut cosmo_sockaddr, addr: *netaddr);
     fn unix_bind(s: *mut socket, a: *unix_addr) -> i32;
     fn unix_connect(s: *mut socket, a: *unix_addr) -> i32;
-    fn unix_send(s: *mut socket, buf: *void, len: usize, to: *unix_addr, h: *mut unix_handles, dontwait: bool) -> i64;
+    fn unix_send(s: *mut socket, buf: *void, len: usize, to: *unix_addr, h: *mut unix_handles, how: u32) -> i64;
     fn unix_recv(
         s: *mut socket,
         buf: *mut void,
@@ -128,7 +131,7 @@ extern "C" {
         from: *mut unix_addr,
         h: *mut unix_handles,
         flags: *mut u32,
-        dontwait: bool,
+        how: u32,
     ) -> i64;
     fn unix_getsockname(s: *mut socket, out: *mut unix_addr) -> i32;
     fn unix_getpeername(s: *mut socket, out: *mut unix_addr) -> i32;
@@ -343,18 +346,18 @@ unsafe fn sockAddrToUser(s: *mut socket, uptr: u64, ulen: u64, a: *AnyAddr) -> i
 
 /// One piece to the family's transport.
 /// Safety: `s` is a live socket; `buf` holds `n` bytes; `to` and `h` are live or null.
-unsafe fn sendPiece(s: *mut socket, buf: *mut u8, n: usize, to: *AnyAddr, h: *mut unix_handles, dontwait: bool) -> i64 {
+unsafe fn sendPiece(s: *mut socket, buf: *mut u8, n: usize, to: *AnyAddr, h: *mut unix_handles, how: u32) -> i64 {
     if (isUnix(s)) {
-        return unix_send(s, buf as *void, n, uaOf(to), h, dontwait);
+        return unix_send(s, buf as *void, n, uaOf(to), h, how);
     }
-    return ksock_sendto(s, buf as *void, n, naOf(to));
+    return ksock_send(s, buf as *void, n, naOf(to), how);
 }
 
 /// The bytes of a send, for sendto and sendmsg: copied in through a kernel buffer (a datagram whole, a stream in
 /// chunks) and handed to the family's transport. `h` is the handles riding along -- a unix socket only -- and they
 /// ride with the first chunk that goes; whatever the transport did not take is the caller's to drop.
 /// Safety: in a process's thread; `s` is referenced; `to` and `h` are live or null; the caller checked the user range.
-unsafe fn sendBytes(s: *mut socket, ubuf: u64, len: usize, to: *AnyAddr, h: *mut unix_handles, dontwait: bool) -> i64 {
+unsafe fn sendBytes(s: *mut socket, ubuf: u64, len: usize, to: *AnyAddr, h: *mut unix_handles, how: u32) -> i64 {
     let un = isUnix(s);
     if (!to.isNull()) {
         let toUnix = Ptr.toBorrow(to).family as i32 == COSMO_AF_UNIX;
@@ -384,7 +387,7 @@ unsafe fn sendBytes(s: *mut socket, ubuf: u64, len: usize, to: *AnyAddr, h: *mut
             } else if (copy_from_user(tmp as *mut void, ubuf, len) != 0) {
                 rc = -EFAULT as i64;
             } else {
-                rc = sendPiece(s, tmp, len, to, h, dontwait);
+                rc = sendPiece(s, tmp, len, to, h, how);
             }
             done = if (rc > 0) rc else 0;
         }
@@ -396,7 +399,7 @@ unsafe fn sendBytes(s: *mut socket, ubuf: u64, len: usize, to: *AnyAddr, h: *mut
                 rc = -EFAULT as i64;
                 break;
             }
-            let w = sendPiece(s, tmp, n, to, h, dontwait);
+            let w = sendPiece(s, tmp, n, to, h, how);
             if (w <= 0) {
                 rc = w;
                 break;
@@ -407,7 +410,7 @@ unsafe fn sendBytes(s: *mut socket, ubuf: u64, len: usize, to: *AnyAddr, h: *mut
             }
         }
         if (len == 0 && un) {
-            rc = unix_send(s, tmp as *void, 0, uaOf(to), h, dontwait); // handles and no bytes
+            rc = unix_send(s, tmp as *void, 0, uaOf(to), h, how); // handles and no bytes
         }
     }
     kfree(tmp as *mut void);
@@ -541,7 +544,7 @@ unsafe fn sendto(a: *mut syscall_args) -> i64 {
         return -EBADF as i64;
     }
     let dest = if (haveTo) tp as *AnyAddr else 0 as *AnyAddr;
-    let rc = sendBytes(s, ubuf, len, dest, 0 as *mut unix_handles, false);
+    let rc = sendBytes(s, ubuf, len, dest, 0 as *mut unix_handles, 0);
     sockPut(s);
     return rc;
 }
@@ -568,9 +571,9 @@ unsafe fn recvfrom(a: *mut syscall_args) -> i64 {
     let fp = borrow mut from as *mut AnyAddr;
     var n: i64 = 0;
     if (isUnix(s)) {
-        n = unix_recv(s, tmp, chunk, uaMut(fp), 0 as *mut unix_handles, 0 as *mut u32, false);
+        n = unix_recv(s, tmp, chunk, uaMut(fp), 0 as *mut unix_handles, 0 as *mut u32, 0);
     } else {
-        n = ksock_recvfrom(s, tmp, chunk, naMut(fp));
+        n = ksock_recv(s, tmp, chunk, naMut(fp), 0, 0 as *mut u32);
     }
     if (n > 0 && copy_to_user(ubuf, tmp as *void, truncate<usize>(n)) != 0) {
         n = -EFAULT as i64;
@@ -640,8 +643,13 @@ unsafe fn peerCred(a: *mut syscall_args, s: *mut socket) -> i64 {
     return 0;
 }
 
-/// SO_LINGER's value is a struct cosmo_linger (8 bytes), every other option's an int.
-fn optSize(level: i32, opt: i32) -> usize => if (level == COSMO_SOL_SOCKET && opt == COSMO_SO_LINGER) 8 else 4;
+/// The time limits, whose value is an i64 of microseconds.
+fn isLimit(level: i32, opt: i32) -> bool =>
+    level == COSMO_SOL_SOCKET && (opt == COSMO_SO_RCVTIMEO || opt == COSMO_SO_SNDTIMEO);
+
+/// SO_LINGER's value is a struct cosmo_linger (8 bytes, as a time limit's), every other option's an int.
+fn optSize(level: i32, opt: i32) -> usize =>
+    if (isLimit(level, opt) || (level == COSMO_SOL_SOCKET && opt == COSMO_SO_LINGER)) 8 else 4;
 
 /// getsockopt of an option SYS_setsockopt takes (ksock_getopt): the value copied out in its shape, and its length.
 /// Safety: the dispatcher's; `s` is a live socket.
@@ -663,7 +671,9 @@ unsafe fn optOut(a: *mut syscall_args, s: *mut socket) -> i32 {
         return -EINVAL;
     }
     var words = [0i32; 2];
-    if (size == 8) {
+    if (isLimit(level, opt)) {
+        words = [truncate<i32>(v), truncate<i32>(truncate<u64>(v) >> 32)];
+    } else if (size == 8) {
         words[0] = if (v < 0) 0 else 1; // struct cosmo_linger: off, or on with its seconds
         words[1] = if (v < 0) 0 else saturatingTruncate<i32>(v);
     } else {
@@ -695,6 +705,9 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
         rc = -EINVAL;
     } else if (copy_from_user(borrow mut words as *mut [i32; 2] as *mut void, arg(a, 3), size) != 0) {
         rc = -EFAULT;
+    } else if (isLimit(level, opt)) {
+        let low = truncate<u32>(words[0]) as u64;
+        rc = ksock_setopt(s, level, opt, truncate<i64>(low | truncate<u64>(truncate<u32>(words[1])) << 32));
     } else if (size == 8 && words[0] != 0 && words[1] < 0) {
         rc = -EINVAL;
     } else {
@@ -766,12 +779,12 @@ fn noMsg() -> Msg => Msg { buf: 0, len: 0, addr: 0, addrlen: 0, handles: 0, righ
 
 /// The call's struct cosmo_msg, copied in and checked: 0, or the error.
 /// Safety: the dispatcher's; `m` is writable.
-unsafe fn msgFromUser(a: *mut syscall_args, m: *mut Msg) -> i32 {
+unsafe fn msgFromUser(a: *mut syscall_args, m: *mut Msg, known: u32) -> i32 {
     if (copy_from_user(m as *mut void, arg(a, 1), 56) != 0) {
         return -EFAULT;
     }
     let msg = Ptr.toBorrow(m as *Msg);
-    if (msg.nrHandles > COSMO_UNIX_HANDLES_MAX || (msg.flags & (COSMO_MSG_DONTWAIT ^ 0xFFFFFFFF)) != 0) {
+    if (msg.nrHandles > COSMO_UNIX_HANDLES_MAX || (msg.flags & (known ^ 0xFFFFFFFF)) != 0) {
         return -EINVAL;
     }
     if (!user_range_ok(msg.buf, msg.len)) {
@@ -784,7 +797,7 @@ unsafe fn msgFromUser(a: *mut syscall_args, m: *mut Msg) -> i32 {
 @export("sys_sendmsg")
 unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
     var m = noMsg();
-    let checked = msgFromUser(a, borrow mut m as *mut Msg);
+    let checked = msgFromUser(a, borrow mut m as *mut Msg, COSMO_MSG_DONTWAIT);
     if (checked != 0) {
         return checked as i64;
     }
@@ -835,7 +848,7 @@ unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
     }
     if (rc == 0) {
         let dest = if (haveTo) tp as *AnyAddr else 0 as *AnyAddr;
-        rc = sendBytes(s, m.buf, m.len, dest, hp, (m.flags & COSMO_MSG_DONTWAIT) != 0);
+        rc = sendBytes(s, m.buf, m.len, dest, hp, m.flags & COSMO_MSG_DONTWAIT);
     }
     unix_handles_drop(hp); // whatever no message took
     sockPut(s);
@@ -846,7 +859,7 @@ unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
 @export("sys_recvmsg")
 unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     var m = noMsg();
-    let checked = msgFromUser(a, borrow mut m as *mut Msg);
+    let checked = msgFromUser(a, borrow mut m as *mut Msg, COSMO_MSG_DONTWAIT | COSMO_MSG_PEEK);
     if (checked != 0) {
         return checked as i64;
     }
@@ -869,6 +882,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     var flags: u32 = 0;
     var n: i64 = 0;
     let un = isUnix(s);
+    let how = m.flags & (COSMO_MSG_DONTWAIT | COSMO_MSG_PEEK);
     if (un) {
         n = unix_recv(
             s,
@@ -877,11 +891,11 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
             uaMut(fp),
             hp,
             borrow mut flags as *mut u32,
-            (m.flags & COSMO_MSG_DONTWAIT) != 0,
+            how,
         );
     } else {
         hs.nr = 0;
-        n = ksock_recvfrom(s, tmp, chunk, naMut(fp));
+        n = ksock_recv(s, tmp, chunk, naMut(fp), how, borrow mut flags as *mut u32);
     }
     if (n > 0 && copy_to_user(m.buf, tmp as *void, truncate<usize>(n)) != 0) {
         n = -EFAULT as i64;

@@ -50,6 +50,8 @@ struct socket {
      * identical errno that arrived while it was being copied out. */
     uint64_t error;
     unsigned shut;              /* 1 = RD, 2 = WR */
+    uint64_t rcvtimeo, sndtimeo;   /* SO_RCVTIMEO and SO_SNDTIMEO in ns, 0 for none: atomic accessors only */
+    uint32_t linger, broadcast;    /* SO_LINGER's seconds (0: none), SO_BROADCAST: atomic accessors only */
     uint32_t nonblock;          /* a property of the object, shared by every handle to it: a bool, accessed atomically */
     struct mutex lock;
     uint32_t uid;               /* creator's effective uid, informational (reserved ports are judged on the
@@ -75,6 +77,19 @@ int ksock_accept(struct socket *s, struct socket **out, struct netaddr *peer);  
 int ksock_connect(struct socket *s, const struct netaddr *addr);               /* blocks */
 int64_t ksock_sendto(struct socket *s, const void *buf, size_t len, const struct netaddr *to);
 int64_t ksock_recvfrom(struct socket *s, void *buf, size_t len, struct netaddr *from);   /* blocks */
+/* The same with a call's own flags, by Linux's numbers: PEEK leaves what it reads, DONTWAIT does not block, TRUNC
+ * makes a datagram's whole length the result. `flags` (NULL or out) gets COSMO_MSG_TRUNC for one cut short. */
+#define KSOCK_PEEK     0x02u
+#define KSOCK_TRUNC    0x20u
+#define KSOCK_DONTWAIT 0x40u
+int64_t ksock_send(struct socket *s, const void *buf, size_t len, const struct netaddr *to, unsigned how);
+int64_t ksock_recv(struct socket *s, void *buf, size_t len, struct netaddr *from, unsigned how, unsigned *flags);
+/* When a call that starts to wait now gives up (SO_RCVTIMEO, SO_SNDTIMEO): a clock_now_ns, ~0 for never; and what is
+ * left of that, at least 1. */
+uint64_t sock_deadline(struct socket *s, bool send);
+uint64_t sock_left(uint64_t deadline);
+/* The last handle to it anywhere is being closed: a close that lingers waits here (SO_LINGER). */
+void sock_last_closed(struct socket *s);
 int ksock_shutdown(struct socket *s, int how);
 int ksock_setopt(struct socket *s, int level, int opt, int64_t value);   /* COSMO_SO_*; SO_LINGER: -1 off, else seconds */
 int ksock_getopt(struct socket *s, int level, int opt, int64_t *value);  /* the same encoding */

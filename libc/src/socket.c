@@ -27,20 +27,12 @@ static int addr_len_ok(const struct sockaddr *sa, socklen_t len)
 
 int bind(int fd, const struct sockaddr *sa, socklen_t len)
 {
-    if (!addr_len_ok(sa, len)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return (int)__syscall_ret(cosmo_bind_len(fd, sa, len));
+    return (int)__syscall_ret(addr_len_ok(sa, len) ? cosmo_bind_len(fd, sa, len) : -COSMO_EINVAL);
 }
 
 int connect(int fd, const struct sockaddr *sa, socklen_t len)
 {
-    if (!addr_len_ok(sa, len)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return (int)__syscall_ret(cosmo_connect_len(fd, sa, len));
+    return (int)__syscall_ret(addr_len_ok(sa, len) ? cosmo_connect_len(fd, sa, len) : -COSMO_EINVAL);
 }
 
 int socketpair(int family, int type, int proto, int sv[2])
@@ -49,42 +41,50 @@ int socketpair(int family, int type, int proto, int sv[2])
     return (int)__syscall_ret(cosmo_socketpair(family, type, sv));
 }
 
+/* A result, and with it the length the kernel gave. */
+static long with_len(long r, size_t l, socklen_t *len)
+{
+    if (r >= 0 && len)
+        *len = (socklen_t)l;
+    return r;
+}
+
 int getsockopt(int fd, int level, int opt, void *val, socklen_t *len)
 {
     size_t l = len ? *len : 0;
     long r = __syscall_ret(cosmo_getsockopt(fd, level, opt, val, len ? &l : NULL));
-    if (r >= 0 && len)
-        *len = (socklen_t)l;
-    return (int)r;
+    return (int)with_len(r, l, len);
 }
 
 int accept(int fd, struct sockaddr *peer, socklen_t *len)
 {
     size_t l = len ? *len : 0;
     long r = __syscall_ret(cosmo_accept(fd, (struct cosmo_sockaddr *)peer, peer ? &l : NULL));
-    if (r >= 0 && len)
-        *len = (socklen_t)l;
-    return (int)r;
+    return (int)with_len(r, l, len);
+}
+
+/* A call with flags is a message, which is where the kernel takes them; one it does not have is refused, not dropped. */
+static long with_flags(int fd, struct cosmo_msg *m, int flags, int known)
+{
+    m->flags = (unsigned)flags;
+    return (flags & ~known) ? -COSMO_EOPNOTSUPP : (known & MSG_PEEK) ? cosmo_recvmsg(fd, m) : cosmo_sendmsg(fd, m);
 }
 
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
-    (void)flags;
-    if (to && !addr_len_ok(to, len)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return __syscall_ret(cosmo_sendto_len(fd, buf, n, to, to ? len : 0));
+    if (to && !addr_len_ok(to, len))
+        return __syscall_ret(-COSMO_EINVAL);
+    struct cosmo_msg m = { .buf = (void *)(uintptr_t)buf, .len = n, .addr = (void *)(uintptr_t)to, .addrlen = to ? len : 0 };
+    return __syscall_ret(flags ? with_flags(fd, &m, flags, MSG_DONTWAIT) : cosmo_sendto_len(fd, buf, n, to, to ? len : 0));
 }
 
 ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *len)
 {
-    (void)flags;
     size_t l = len ? *len : 0;
-    long r = __syscall_ret(cosmo_recvfrom(fd, buf, n, (struct cosmo_sockaddr *)from, from ? &l : NULL));
-    if (r >= 0 && len)
-        *len = (socklen_t)l;
-    return r;
+    struct cosmo_msg m = { .buf = buf, .len = n, .addr = (void *)from, .addrlen = from ? l : 0 };
+    long r = __syscall_ret(flags ? with_flags(fd, &m, flags, MSG_DONTWAIT | MSG_PEEK)
+                                 : cosmo_recvfrom(fd, buf, n, (struct cosmo_sockaddr *)from, from ? &l : NULL));
+    return with_len(r, flags && from ? m.addrlen : l, len);
 }
 
 ssize_t send(int fd, const void *buf, size_t n, int flags) { return sendto(fd, buf, n, flags, NULL, 0); }
@@ -94,9 +94,7 @@ int getsockname(int fd, struct sockaddr *sa, socklen_t *len)
 {
     size_t l = len ? *len : 0;
     long r = __syscall_ret(cosmo_getsockname(fd, (struct cosmo_sockaddr *)sa, &l));
-    if (r >= 0 && len)
-        *len = (socklen_t)l;
-    return (int)r;
+    return (int)with_len(r, l, len);
 }
 
 /* --- text addresses --- */

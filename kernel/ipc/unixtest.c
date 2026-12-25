@@ -70,12 +70,12 @@ static void put(struct socket **s)
 
 static int64_t sendstr(struct socket *s, const char *str)
 {
-    return unix_send(s, str, strlen(str), NULL, NULL, false);
+    return unix_send(s, str, strlen(str), NULL, NULL, 0);
 }
 
 static int64_t recvbuf(struct socket *s, char *buf, size_t len)
 {
-    return unix_recv(s, buf, len, NULL, NULL, NULL, false);
+    return unix_recv(s, buf, len, NULL, NULL, NULL, 0);
 }
 
 /* --- unix-stream ---------------------------------------------------------- */
@@ -208,48 +208,48 @@ bool selftest_unix_dgram(const char **reason)
     CHECK(mk(COSMO_SOCK_DGRAM, &a) == 0 && mk(COSMO_SOCK_DGRAM, &b) == 0);
     struct unix_addr bn = path_name("/tmp/ux-dgram");
     CHECK(unix_bind(b, &bn) == 0);
-    CHECK(unix_send(a, "ping", 4, &bn, NULL, false) == 4);
-    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, false) == 4 && memcmp(buf, "ping", 4) == 0);
+    CHECK(unix_send(a, "ping", 4, &bn, NULL, 0) == 4);
+    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, 0) == 4 && memcmp(buf, "ping", 4) == 0);
     CHECK(from.len == 0 && flags == 0);                    /* the sender had no name */
     struct unix_addr an = abstract_name("ux-dgram-a");
     CHECK(unix_bind(a, &an) == 0);
-    CHECK(unix_send(a, "pong", 4, &bn, NULL, false) == 4);
-    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, false) == 4);
+    CHECK(unix_send(a, "pong", 4, &bn, NULL, 0) == 4);
+    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, 0) == 4);
     CHECK(from.abstract && from.len == an.len && memcmp(from.bytes, an.bytes, an.len) == 0);
     /* A default destination, then a reply to the name that came with it. */
-    CHECK(unix_send(a, "x", 1, NULL, NULL, false) == -ENOTCONN);
+    CHECK(unix_send(a, "x", 1, NULL, NULL, 0) == -ENOTCONN);
     CHECK(unix_connect(a, &bn) == 0);
-    CHECK(unix_send(a, "dflt", 4, NULL, NULL, false) == 4);
-    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, false) == 4);
-    CHECK(unix_send(b, "back", 4, &from, NULL, false) == 4);
-    CHECK(unix_recv(a, buf, sizeof(buf), &from, NULL, &flags, false) == 4 && memcmp(buf, "back", 4) == 0);
+    CHECK(unix_send(a, "dflt", 4, NULL, NULL, 0) == 4);
+    CHECK(unix_recv(b, buf, sizeof(buf), &from, NULL, &flags, 0) == 4);
+    CHECK(unix_send(b, "back", 4, &from, NULL, 0) == 4);
+    CHECK(unix_recv(a, buf, sizeof(buf), &from, NULL, &flags, 0) == 4 && memcmp(buf, "back", 4) == 0);
     /* Truncation says so. */
-    CHECK(unix_send(a, "0123456789", 10, NULL, NULL, false) == 10);
-    CHECK(unix_recv(b, buf, 4, NULL, NULL, &flags, false) == 4 && (flags & COSMO_MSG_TRUNC));
-    CHECK(unix_recv(b, buf, 4, NULL, NULL, &flags, true) == -EAGAIN);   /* the rest was dropped with it */
+    CHECK(unix_send(a, "0123456789", 10, NULL, NULL, 0) == 10);
+    CHECK(unix_recv(b, buf, 4, NULL, NULL, &flags, 0) == 4 && (flags & COSMO_MSG_TRUNC));
+    CHECK(unix_recv(b, buf, 4, NULL, NULL, &flags, KSOCK_DONTWAIT) == -EAGAIN);   /* the rest was dropped with it */
     /* Too big for one message. */
     uint8_t *big = kmalloc(UNIX_MSG_MAX + 1, 0);
     CHECK(big != NULL);
-    int64_t brc = unix_send(a, big, UNIX_MSG_MAX + 1, NULL, NULL, false);
+    int64_t brc = unix_send(a, big, UNIX_MSG_MAX + 1, NULL, NULL, 0);
     kfree(big);
     CHECK(brc == -EMSGSIZE);
     /* The queue's message bound, then room again. */
     for (unsigned i = 0; i < UNIX_DGRAM_MAX; i++)
-        CHECK(unix_send(a, "q", 1, NULL, NULL, true) == 1);
-    CHECK(unix_send(a, "q", 1, NULL, NULL, true) == -EAGAIN);
-    CHECK(unix_recv(b, buf, 1, NULL, NULL, &flags, false) == 1);
-    CHECK(unix_send(a, "q", 1, NULL, NULL, true) == 1);
+        CHECK(unix_send(a, "q", 1, NULL, NULL, KSOCK_DONTWAIT) == 1);
+    CHECK(unix_send(a, "q", 1, NULL, NULL, KSOCK_DONTWAIT) == -EAGAIN);
+    CHECK(unix_recv(b, buf, 1, NULL, NULL, &flags, 0) == 1);
+    CHECK(unix_send(a, "q", 1, NULL, NULL, KSOCK_DONTWAIT) == 1);
     /* shutdown(RD) on the receiver: what waits is dropped and a sender is
      * refused, by the default destination and by name. */
     b->shut |= 1;
     CHECK(unix_shutdown(b, COSMO_SHUT_RD) == 0);
-    CHECK(unix_send(a, "x", 1, NULL, NULL, true) == -ECONNREFUSED);
-    CHECK(unix_send(a, "x", 1, &bn, NULL, true) == -ECONNREFUSED);
+    CHECK(unix_send(a, "x", 1, NULL, NULL, KSOCK_DONTWAIT) == -ECONNREFUSED);
+    CHECK(unix_send(a, "x", 1, &bn, NULL, KSOCK_DONTWAIT) == -ECONNREFUSED);
     /* The receiver goes: a send to it is refused, whether by name or by
      * the default destination. */
     put(&b);
-    CHECK(unix_send(a, "x", 1, NULL, NULL, false) == -ECONNREFUSED);
-    CHECK(unix_send(a, "x", 1, &bn, NULL, false) == -ECONNREFUSED);
+    CHECK(unix_send(a, "x", 1, NULL, NULL, 0) == -ECONNREFUSED);
+    CHECK(unix_send(a, "x", 1, &bn, NULL, 0) == -ECONNREFUSED);
     put(&a);
 out:
     put(&a);
@@ -366,11 +366,11 @@ bool selftest_unix_handles(const char **reason)
     h.objs[0] = wr;
     h.rights[0] = HANDLE_RIGHT_WRITE;
     kobject_get(wr);   /* the message's reference, as the door would take it */
-    CHECK(unix_send(x, "h", 1, NULL, &h, false) == 1);
+    CHECK(unix_send(x, "h", 1, NULL, &h, 0) == 1);
     CHECK(h.nr == 0);                                       /* consumed */
     CHECK(kobject_refcount(wr) == refs0 + 1);               /* held by the message */
     got.nr = 4;
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, false) == 1);
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, 0) == 1);
     CHECK(got.nr == 1 && got.objs[0] == wr && got.rights[0] == HANDLE_RIGHT_WRITE && flags == 0);
     unix_handles_drop(&got);
     CHECK(kobject_refcount(wr) == refs0);
@@ -382,7 +382,7 @@ bool selftest_unix_handles(const char **reason)
     h.objs[0] = &z->obj;
     h.rights[0] = HANDLE_RIGHT_ALL;
     kobject_get(&z->obj);
-    CHECK(unix_send(x, "u", 1, NULL, &h, false) == -EINVAL);
+    CHECK(unix_send(x, "u", 1, NULL, &h, 0) == -EINVAL);
     CHECK(h.nr == 1);
     unix_handles_drop(&h);
     put(&z);
@@ -397,9 +397,9 @@ bool selftest_unix_handles(const char **reason)
     kobject_get(wr);
     kobject_get(rd2);
     kobject_get(wr2);
-    CHECK(unix_send(x, "abc", 3, NULL, &h, false) == 3);
+    CHECK(unix_send(x, "abc", 3, NULL, &h, 0) == 3);
     got.nr = 1;
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, false) == 3);
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, 0) == 3);
     CHECK(got.nr == 1 && got.objs[0] == wr && (flags & COSMO_MSG_HTRUNC));   /* the first fits; the other two released */
     CHECK(kobject_refcount(wr) == refs0 + 1 && kobject_refcount(rd2) == r2);
     unix_handles_drop(&got);
@@ -409,8 +409,8 @@ bool selftest_unix_handles(const char **reason)
     h.objs[0] = wr;
     h.rights[0] = HANDLE_RIGHT_WRITE;
     kobject_get(wr);
-    CHECK(unix_send(x, "n", 1, NULL, &h, false) == 1);
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, NULL, &flags, false) == 1 && (flags & COSMO_MSG_HTRUNC));
+    CHECK(unix_send(x, "n", 1, NULL, &h, 0) == 1);
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, NULL, &flags, 0) == 1 && (flags & COSMO_MSG_HTRUNC));
     CHECK(kobject_refcount(wr) == refs0);
 
     /* Ancillary items stay with their bytes: a read stops at the boundary
@@ -420,13 +420,13 @@ bool selftest_unix_handles(const char **reason)
     h.objs[0] = wr;
     h.rights[0] = HANDLE_RIGHT_WRITE;
     kobject_get(wr);
-    CHECK(unix_send(x, "bb", 2, NULL, &h, false) == 2);
+    CHECK(unix_send(x, "bb", 2, NULL, &h, 0) == 2);
     CHECK(sendstr(x, "cc") == 2);
     got.nr = 4;
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, false) == 2);   /* "aa" only */
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, 0) == 2);   /* "aa" only */
     CHECK(memcmp(buf, "aa", 2) == 0 && got.nr == 0);
     got.nr = 4;
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, false) == 4);   /* "bb" with its handle, then "cc" */
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, &got, &flags, 0) == 4);   /* "bb" with its handle, then "cc" */
     CHECK(memcmp(buf, "bbcc", 4) == 0 && got.nr == 1 && got.objs[0] == wr);
     unix_handles_drop(&got);
     CHECK(kobject_refcount(wr) == refs0);
@@ -436,7 +436,7 @@ bool selftest_unix_handles(const char **reason)
     h.objs[0] = wr;
     h.rights[0] = HANDLE_RIGHT_WRITE;
     kobject_get(wr);
-    CHECK(unix_send(x, "q", 1, NULL, &h, false) == 1);
+    CHECK(unix_send(x, "q", 1, NULL, &h, 0) == 1);
     CHECK(kobject_refcount(wr) == refs0 + 1);
     put(&y);
     CHECK(kobject_refcount(wr) == refs0);
@@ -506,7 +506,7 @@ static void racer_main(void *arg)
         static uint8_t chunk[4096];
         int64_t rc = 0;
         for (unsigned i = 0; i < 64; i++) {   /* fills the queue and then blocks */
-            rc = unix_send(r->s, chunk, sizeof(chunk), NULL, NULL, false);
+            rc = unix_send(r->s, chunk, sizeof(chunk), NULL, NULL, 0);
             if (rc < 0)
                 break;
         }
@@ -702,7 +702,7 @@ bool selftest_unix_poll(const char **reason)
     /* A full queue is not writable; a read makes it so. */
     static uint8_t chunk[4096];
     unsigned sent = 0;
-    while (unix_send(c, chunk, sizeof(chunk), NULL, NULL, true) > 0)
+    while (unix_send(c, chunk, sizeof(chunk), NULL, NULL, KSOCK_DONTWAIT) > 0)
         sent++;
     CHECK(sent == UNIX_BUF / sizeof(chunk));
     CHECK((kobject_ready(&c->obj) & COSMO_IO_WRITABLE) == 0);
@@ -716,9 +716,9 @@ bool selftest_unix_poll(const char **reason)
     /* A datagram socket: writable always, readable with a message. */
     CHECK(unix_socketpair(COSMO_SOCK_DGRAM, &x, &y) == 0);
     CHECK((kobject_ready(&y->obj) & (COSMO_IO_READABLE | COSMO_IO_WRITABLE)) == COSMO_IO_WRITABLE);
-    CHECK(unix_send(x, "d", 1, NULL, NULL, false) == 1);
+    CHECK(unix_send(x, "d", 1, NULL, NULL, 0) == 1);
     CHECK(kobject_ready(&y->obj) & COSMO_IO_READABLE);
-    CHECK(unix_recv(y, buf, sizeof(buf), NULL, NULL, NULL, false) == 1);
+    CHECK(unix_recv(y, buf, sizeof(buf), NULL, NULL, NULL, 0) == 1);
     put(&x);
     put(&y);
     (void)d;

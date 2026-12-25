@@ -249,12 +249,18 @@ static void run(const struct link *l)
                 break;
             sent += (uint64_t)took;
             if (sent == l->bytes)
-                EXPECT(tcp_shutdown_write(client) == 0);
+                EXPECT(tcp_shutdown_write(client) == 0 && !tcp_all_acked(client));
         }
         if (!step()) {
             EXPECT(!"the transfer stopped");
             break;
         }
+        bool over = false;
+        int64_t seen = tcp_peek(server, got, 100, &over);   /* a look: the bytes that come next, and they stay */
+        for (int64_t i = 0; i < seen; i++)
+            wrong += got[i] != byte_at(taken + (uint64_t)i);
+        EXPECT(seen == (int64_t)(tcp_recv_avail(server) < 100 ? tcp_recv_avail(server) : 100));
+        EXPECT(over == (seen == 0 && taken == l->bytes));
         for (;;) {
             uint64_t may = l->reader_rate == 0 ? sizeof(got) : (fz_now() - t0) * l->reader_rate / 1000000000ull - taken;
             if (may == 0)
@@ -271,6 +277,9 @@ static void run(const struct link *l)
         largest = held > largest ? held : largest;
     }
     uint64_t ns = fz_now() - t0;
+    for (unsigned i = 0; i < 10000 && !tcp_all_acked(client) && step(); i++)
+        ;
+    EXPECT(tcp_all_acked(client));
     tcp_get_stats(&s1);
     uint64_t rate = taken * 1000000000ull / (ns ? ns : 1);
     printf("  %-28s %5llu MB in %6llu ms: %6llu kB/s; %llu lost, %llu sent again, %llu timeouts\n", l->name,

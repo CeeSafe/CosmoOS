@@ -228,6 +228,15 @@ one that is not the parent hears of the end first), `filter` (a seccomp filter
 asks, the call becomes another) and `late` (a stop signal blocked when it came
 stops the process when it is unblocked), then `lxtrace: ok`; on Linux too.
 
+`lxmsg` (`tests/linux/lxmsg.c`) asks things of one send or receive, on TCP,
+UDP and both kinds of unix socket: `peek` (the bytes stay), `wait`
+(`MSG_DONTWAIT`; `MSG_WAITALL` across a writer's pieces and to the end),
+`trunc` (a datagram's whole length, a stream's bytes thrown away), `limits`
+(`SO_RCVTIMEO` and `SO_SNDTIMEO`: receive, accept, send), `many` (`sendmmsg`,
+`recvmmsg`) and `close` (`SO_LINGER` with seconds and with none,
+`SO_BROADCAST`), then `lxmsg: ok`; on Linux too.
+`tools/lx-msg-flags-probe.py` proves the first two against the old answers.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

@@ -563,6 +563,7 @@ struct cosmo_sockaddr_un {
 /* A message (SYS_sendmsg / SYS_recvmsg): bytes, a name, handles. One
  * buffer, not a vector -- this ABI has no iovec. */
 #define COSMO_UNIX_HANDLES_MAX 32
+#define COSMO_MSG_PEEK     0x02   /* recvmsg: leave what was read for the next receive (handles are not shown) */
 #define COSMO_MSG_HTRUNC   0x08   /* recvmsg: handles were dropped for want of room (Linux's MSG_CTRUNC) */
 #define COSMO_MSG_TRUNC    0x20   /* recvmsg: a datagram was longer than the buffer */
 #define COSMO_MSG_DONTWAIT 0x40   /* this call only: -EAGAIN instead of blocking */
@@ -576,7 +577,7 @@ struct cosmo_msg {
     int *handles;                       /* sendmsg: the handles to send; recvmsg: where received ones land */
     const unsigned *rights;             /* sendmsg: per handle, COSMO_RIGHTS_SAME or a subset; NULL means SAME */
     unsigned nr_handles;                /* in: how many / room for how many; recvmsg out: how many landed */
-    unsigned flags;                     /* in: COSMO_MSG_DONTWAIT; recvmsg out: COSMO_MSG_TRUNC, COSMO_MSG_HTRUNC */
+    unsigned flags;                     /* in: COSMO_MSG_DONTWAIT, _PEEK; recvmsg out: COSMO_MSG_TRUNC, COSMO_MSG_HTRUNC */
 };
 
 /* SO_PEERCRED: who is on the other end of a connected unix stream socket
@@ -597,14 +598,20 @@ struct cosmo_ucred {
 #define COSMO_SO_ERROR   1
 /* SYS_setsockopt's, read back by SYS_getsockopt: Linux's numbers, an int unless named, on TCP sockets.
  * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF bound a buffer, whose size
- * reads back; SO_LINGER is on with 0 seconds (close resets) or off; TCP_NODELAY is kept (no send is delayed), TCP_CORK (3) holds less than a segment until it is cleared or 200 ms;
+ * reads back; SO_LINGER is off, on with 0 seconds (close resets) or with more (the last close waits that long for the
+ * peer to have everything); TCP_NODELAY is kept (no send is delayed), TCP_CORK (3) holds less than a segment 200 ms at most;
  * keepalive, on by default, and its timings are each connection's, a child taking its listener's; IPV6_V6ONLY reads 1. */
 #define COSMO_SO_REUSEADDR 2
+#define COSMO_SO_BROADCAST 6   /* a datagram socket: may send to 255.255.255.255 */
 #define COSMO_SO_SNDBUF    7
 #define COSMO_SO_RCVBUF    8
 #define COSMO_SO_KEEPALIVE 9
 #define COSMO_SO_LINGER    13  /* struct cosmo_linger */
 struct cosmo_linger { int32_t onoff, seconds; };
+/* How long one call may wait, on any socket: an int64_t in microseconds, 0 for as long as it takes. A call whose time
+ * is up is -EAGAIN (connect: -EINPROGRESS), or what it had moved. RCVTIMEO is accept's too, SNDTIMEO connect's. */
+#define COSMO_SO_RCVTIMEO  20
+#define COSMO_SO_SNDTIMEO  21
 #define COSMO_IPPROTO_TCP  6
 #define COSMO_TCP_NODELAY  1
 #define COSMO_TCP_KEEPIDLE 4   /* seconds, 1..32767 */

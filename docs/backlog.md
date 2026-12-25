@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 13 | 10 | 29 |
+| Linux personality | 6 | 0 | 12 | 10 | 28 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 8 | 19 |
@@ -51,9 +51,9 @@ Open lines (struck lines are not counted):
 | Security and isolation | 0 | 9 | 1 | 3 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
-| VFS | 3 | 0 | 6 | 3 | 12 |
+| VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **45** | **114** | **222** |
+| **all** | **43** | **20** | **43** | **114** | **220** |
 
 ## Block devices
 
@@ -207,8 +207,8 @@ Open lines (struck lines are not counted):
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
-- **LX-8** usability, M. `setsockopt` takes TCP's common options (`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0, `SO_SNDBUF`/`SO_RCVBUF` as how far the buffers may grow, `TCP_NODELAY`, the keepalive timings, `IPV6_V6ONLY` 1); still `-ENOPROTOOPT`: `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IP_TTL`, a lingering close that waits, and every option on a datagram socket.
-- **LX-9** usability, M. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases; a `MAP_SHARED|MAP_ANONYMOUS` mapping is `-EINVAL`.
+- **LX-8** usability, S. `setsockopt` takes TCP's common options, and since linux-sockets (2026-12-23) `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST` and an `SO_LINGER` that waits; still `-ENOPROTOOPT`: `SO_REUSEPORT`, `IP_TTL`, `IPV6_UNICAST_HOPS`, and a datagram socket's `SO_REUSEADDR`, `SO_SNDBUF` and `SO_RCVBUF`.
+- **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
 - **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).
 - **LX-12** usability, M. termios: most flags and control characters are accepted and ignored.
@@ -226,7 +226,7 @@ Open lines (struck lines are not counted):
 
 - **LX-24** correctness, S. BusyBox `yes` with a 53-byte line, piped to `head -c N | md5sum`, never exits once `head` has its N bytes: `md5sum` prints, `head` exits, and `yes` runs on (state R, its stdout the pipe's write end) until killed, so the shell waits for ever. `yes abc` exits at once with `Broken pipe` at every size tried (1000 B to 200 MiB); the 53-byte line hangs at 10 MB and 200 MiB, every time. Seen on v1.0.14-rc1 and on v1.0.13 (Parallels, aarch64, 2026-10-26), so not v1.0.14's. `pipe_ring_write` returns `-EPIPE` once the readers are gone and no write raises SIGPIPE here; what `yes` gets back instead is not yet known.
 - ~~**LX-25** correctness, S. A process-directed signal whose default is to terminate kills a process whose live threads all block it, when a thread that has exited is still on `p->threads` (it leaves the list when the reaper frees it, after its joiner has been woken): `route_locked`'s loop in `kernel/process/signal.c` reads the dead thread's mask. lxtest died of signal 12 in `fork_tests` (block 12, `kill(pid, 12)`) after joining `t_flag_waiter` (flakes.md, 2026-11-14).~~ Fixed 2026-12-24 by the `dead-threads` unit: a leaving thread blocks every signal from the moment it is counted out ([report](audit/2026-12-24-dead-threads-report.md)).
-- **LX-26** usability, S. `sendfile` is `-ENOSYS` (`lx_unknown`): BusyBox `cat` calls it and still copies (by read and write) (a debug kernel's log, `make test-ports`, roadmap 1.3 R3, 2026-11-19: `cat 40` on x86-64, `cat 71` on AArch64).
+- ~~**LX-26** usability, S. `sendfile` is `-ENOSYS` (`lx_unknown`): BusyBox `cat` calls it and still copies (by read and write) (a debug kernel's log, `make test-ports`, roadmap 1.3 R3, 2026-11-19: `cat 40` on x86-64, `cat 71` on AArch64).~~ Done 2026-12-23, with `copy_file_range` ([report](audit/2026-12-23-linux-calls-report.md)).
 - **LX-27** usability, S. `execveat` is `-ENOSYS` (`lx_unknown`): a process named dropbear makes it during an ssh session, and the session works (the same runs: `dropbear 322` on x86-64, `dropbear 281` on AArch64); which call in dropbear or musl, and what it does on the refusal, is not yet known.
 - ~~**LX-28** usability, M. No inotify (`inotify_init1` and the rest are `-ENOSYS`, `lx_unknown`): git's file-system monitor daemon is built without a backend for it (ports/git/README.md), and daemons that watch files must poll. `make test-ports`'s probe calls `inotify_init1` because it is missing.~~ Done 2026-12-23: inotify is there (LX-37; docs/audit/2026-12-23-linux-events-report.md); git's daemon is not built with it yet.
 - ~~**LX-29** correctness, S. A handler with `SA_RESTART` restarted `poll`, `ppoll`, `select`, `pselect6`, `epoll_wait`, `epoll_pwait`, `nanosleep`, `clock_nanosleep`, `rt_sigsuspend` and `pause`, which Linux never restarts (signal(7)): dropbear's SIGTERM handler ran and its `select` blocked again, so `svc stop dropbear` left it holding port 22 and `svc start sshd` failed (v1.1.2-rc1 on the Parallels VM).~~ Fixed 2026-11-21: each of them marks the call's number on `-EINTR`, restarted after a stop and not after a handler (docs/audit/2026-11-21-lx29-eintr-norestart-report.md).
@@ -446,7 +446,7 @@ Open lines (struck lines are not counted):
 - **VFS-5** usability, M. Mount options: `mount(2)` takes `MS_RDONLY` only (no remount, bind, move, `nosuid`...) and no option string; `umount2` refuses `MNT_DETACH`, `MNT_EXPIRE`, `UMOUNT_NOFOLLOW`; no overlay.
 - ~~**VFS-6** usability, S. The native ABI has no `chmod`, `chown`, `chroot`, `utimes` or `umask`; the Linux umask is not applied to native creation.~~ Done by roadmap 1.2 A2, its second PR: `SYS_chmod`, `SYS_chown`, `SYS_chroot`, `SYS_utimes` and `SYS_umask`, and every native creation takes the umask (`docs/kernel/syscall/api.md`).
 - **VFS-7** usability, M. Devices have no numbers (`st_rdev` 0), so `ps` cannot name a terminal and `lsblk` has no `MAJ:MIN`.
-- **VFS-8** usability, S. No `/proc/filesystems` (BusyBox `mount` without `-t` fails).
+- ~~**VFS-8** usability, S. No `/proc/filesystems` (BusyBox `mount` without `-t` fails).~~ Done 2026-12-23 ([report](audit/2026-12-23-fat-files-report.md)).
 - **VFS-9** nice-to-have, M. A dentry cache and an `(ino, generation)` identity.
 - **VFS-10** nice-to-have, S. No access times; `/proc/<pid>/cwd` and `root` are `ENOENT` across roots.
 - **VFS-11** nice-to-have, M. A native `/sys` (deferred: sysctl holds it).

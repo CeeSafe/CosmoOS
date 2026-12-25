@@ -48,8 +48,10 @@
 /* The digest of the C (socket.c, 2026-11-03), which the CeeSafe port gave
  * (0xc27cb34a9bd69c1d), until 46890969 (2026-12-15): shutdown and
  * getpeername settle a finished non-blocking connect first, so a shutdown
- * after one sends the FIN. Recorded again with TEST-35 (2026-12-19). */
-#define SOCKET_DIGEST 0x76a3fcfb0029219bull
+ * after one sends the FIN. Recorded again with TEST-35 (2026-12-19), and with
+ * lx-msg-flags (2026-12-23): a receive of no bytes from a stream returns at
+ * once (0x76a3fcfb0029219b with that line out). */
+#define SOCKET_DIGEST 0x9154285662f54964ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B001Bull
 #define NSOCK 8u
@@ -218,6 +220,7 @@ struct tstub {
     struct tcp_pcb pcb;
     uint32_t send_space, recv_avail, backlog;
     uint32_t sent;
+    uint32_t unacked;
 };
 
 static struct tstub *tstub(struct tcp_pcb *pcb) { return container_of(pcb, struct tstub, pcb); }
@@ -340,6 +343,18 @@ int64_t tcp_recv(struct tcp_pcb *pcb, void *data, size_t len, bool *peer_closed)
     return n;
 }
 
+/* The bytes tcp_recv would return, which stay. */
+int64_t tcp_peek(struct tcp_pcb *pcb, void *data, size_t len, bool *peer_closed)
+{
+    uint32_t pattern = g_pattern, avail = tstub(pcb)->recv_avail;
+    int64_t n = tcp_recv(pcb, data, len, peer_closed);
+    g_pattern = pattern;
+    tstub(pcb)->recv_avail = avail;
+    return n;
+}
+
+bool tcp_all_acked(struct tcp_pcb *pcb) { return tstub(pcb)->unacked == 0 || pcb->state == TCP_CLOSED; }
+
 uint32_t tcp_recv_avail(struct tcp_pcb *pcb) { return tstub(pcb)->recv_avail; }
 
 enum tcp_state tcp_state_of(struct tcp_pcb *pcb) { return pcb->state; }
@@ -364,16 +379,24 @@ unsigned tcp_ready(struct tcp_pcb *pcb)
 }
 
 /* ksock_setopt's and ksock_getopt's TCP half (since sockopts): no history
- * here sets an option, so the stub models none and refuses every one. */
+ * here sets an option, so the stub models SO_LINGER's off (-1) and abort (0),
+ * which a test does set, and refuses every other. */
+static int64_t g_abort = -1;
+
 int tcp_setopt(struct tcp_pcb *pcb, int level, int opt, int64_t value)
 {
-    (void)pcb, (void)level, (void)opt, (void)value;
-    return -ENOPROTOOPT;
+    (void)pcb;
+    if (level != COSMO_SOL_SOCKET || opt != COSMO_SO_LINGER)
+        return -ENOPROTOOPT;
+    g_abort = value;
+    return 0;
 }
 
 int64_t tcp_getopt(struct tcp_pcb *pcb, int level, int opt)
 {
-    (void)pcb, (void)level, (void)opt;
+    (void)pcb;
+    if (level == COSMO_SOL_SOCKET && opt == COSMO_SO_LINGER)
+        return g_abort;
     return -ENOPROTOOPT;
 }
 
@@ -491,24 +514,24 @@ int unix_accept(struct socket *s, struct socket **out)
 }
 
 int64_t unix_send(struct socket *s, const void *buf, size_t len, const struct unix_addr *to, struct unix_handles *h,
-                  bool dontwait)
+                  unsigned how)
 {
     (void)s;
     (void)to;
     (void)h;
     mix(buf, len < 32 ? len : 32);
-    note(32, ((uint64_t)dontwait << 32) | len);
+    note(32, ((uint64_t)how << 32) | len);
     return refuses(3) ? -EPIPE : (int64_t)len;
 }
 
 int64_t unix_recv(struct socket *s, void *buf, size_t len, struct unix_addr *from, struct unix_handles *h,
-                  unsigned *flags, bool dontwait)
+                  unsigned *flags, unsigned how)
 {
     (void)s;
     (void)from;
     (void)h;
     (void)flags;
-    note(33, ((uint64_t)dontwait << 32) | len);
+    note(33, ((uint64_t)how << 32) | len);
     size_t n = len < 7 ? len : 7;
     memcpy(buf, "unixdgm", n);
     return refuses(3) ? -EAGAIN : (int64_t)n;
@@ -600,6 +623,23 @@ int wait_floor_until_killable(struct waitqueue *wq, bool (*cond)(void *), void *
         world_step(arg);
     }
     return -EINTR;
+}
+
+/* The clock, which only a timed wait moves: by all of its time, since no history sets a limit and the tests that do
+ * have a world where nothing comes. */
+static uint64_t g_now = 1000;
+static unsigned g_timed;
+
+uint64_t clock_now_ns(void) { return g_now; }
+
+int wait_floor_until_killable_timeout(struct waitqueue *wq, bool (*cond)(void *), void *arg, uint64_t ns)
+{
+    (void)wq;
+    g_timed++;
+    if (cond(arg))
+        return 0;
+    g_now += ns;
+    return -ETIMEDOUT;
 }
 
 bool wait_floor_until_timeout(struct waitqueue *wq, bool (*cond)(void *), void *arg, uint64_t ns)
@@ -1077,9 +1117,150 @@ static void test_no_way(void)
     ksock_put(s);
 }
 
+static struct socket *made(int type)
+{
+    struct socket *s = NULL;
+    EXPECT(ksock_create(COSMO_AF_INET, type, 0, &s) == 0 && s != NULL);
+    return s;
+}
+
+static void queue(struct socket *s, const char *text)
+{
+    struct mbuf *m = m_getcl();
+    EXPECT(m != NULL);
+    m_append(m, text, (uint32_t)strlen(text));
+    m->pkt.src.family = COSMO_AF_INET;
+    m->pkt.src.port = 53;
+    m->pkt.src.v4 = A(10, 0, 2, 3);
+    EXPECT(mbufq_enqueue(&s->udp.rxq, m));
+}
+
+/* A call's own flags: a look leaves the bytes, a cut datagram says so and can tell its length, and DONTWAIT waits for
+ * nothing whatever the socket is. */
+static void test_flags(void)
+{
+    char b[16];
+    struct netaddr from;
+    unsigned flags = 0;
+    g_policy = 0;
+    g_thread.io_nonblock = false;
+    struct socket *u = made(COSMO_SOCK_DGRAM);
+    struct netaddr any = { .family = COSMO_AF_INET, .port = 5000 };
+    EXPECT(ksock_bind(u, &any) == 0);
+    g_waits = 0;
+    EXPECT(ksock_recv(u, b, sizeof(b), NULL, KSOCK_DONTWAIT, &flags) == -EAGAIN);
+    queue(u, "first datagram");
+    queue(u, "second");
+    for (int k = 0; k < 2; k++) {
+        memset(b, 0, sizeof(b));
+        EXPECT(ksock_recv(u, b, 5, &from, KSOCK_PEEK, &flags) == 5 && memcmp(b, "first", 6) == 0);
+        EXPECT(flags == COSMO_MSG_TRUNC && from.port == 53);
+        EXPECT(ksock_recv(u, b, 5, NULL, KSOCK_PEEK | KSOCK_TRUNC, NULL) == 14);
+        EXPECT(ksock_recv(u, NULL, 0, NULL, KSOCK_PEEK | KSOCK_TRUNC, &flags) == 14 && flags == COSMO_MSG_TRUNC);
+    }
+    EXPECT(ksock_recv(u, b, 5, NULL, KSOCK_TRUNC, &flags) == 14 && flags == COSMO_MSG_TRUNC);
+    memset(b, 0, sizeof(b));
+    EXPECT(ksock_recv(u, b, sizeof(b), NULL, KSOCK_TRUNC, &flags) == 6 && flags == 0 && memcmp(b, "second", 7) == 0);
+    EXPECT(ksock_recv(u, b, sizeof(b), NULL, KSOCK_DONTWAIT | KSOCK_PEEK, &flags) == -EAGAIN);
+
+    struct netaddr all = { .family = COSMO_AF_INET, .port = 67, .v4 = 0xffffffffu };
+    EXPECT(ksock_send(u, b, 1, &all, 0) == -EACCES);
+    int64_t v = 7;
+    EXPECT(ksock_getopt(u, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, &v) == 0 && v == 0);
+    EXPECT(ksock_setopt(u, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, 9) == 0);
+    EXPECT(ksock_getopt(u, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, &v) == 0 && v == 1);
+    EXPECT(ksock_send(u, b, 1, &all, 0) == 1);
+    ksock_put(u);
+
+    struct socket *t = made(COSMO_SOCK_STREAM);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, 1) == -ENOPROTOOPT);
+    __atomic_store_n(&t->state, SS_CONNECTED, __ATOMIC_RELEASE);
+    t->tcp->state = TCP_ESTABLISHED;
+    tstub(t->tcp)->recv_avail = 10;
+    tstub(t->tcp)->send_space = 3;
+    char c[16];
+    EXPECT(ksock_recv(t, b, 0, NULL, 0, NULL) == 0);   /* room for nothing, with bytes waiting: it used to spin */
+    EXPECT(ksock_recv(t, b, 4, NULL, KSOCK_PEEK, NULL) == 4 && ksock_recv(t, c, 10, NULL, 0, NULL) == 10);
+    EXPECT(memcmp(b, c, 4) == 0);
+    EXPECT(ksock_recv(t, b, 4, NULL, KSOCK_DONTWAIT, NULL) == -EAGAIN);
+    EXPECT(ksock_recv(t, b, 0, NULL, 0, NULL) == 0);
+    EXPECT(ksock_send(t, b, 8, NULL, KSOCK_DONTWAIT) == 3 && ksock_send(t, b, 5, NULL, KSOCK_DONTWAIT) == -EAGAIN);
+    EXPECT(g_waits == 0 && g_timed == 0);
+    ksock_put(t);
+    EXPECT(g_live == 0);
+}
+
+/* The time limits: each call waits its own time and no more, and says what it had moved. */
+static void test_limits(void)
+{
+    char b[16] = { 0 };
+    int64_t v = 0;
+    g_policy = 0;
+    g_thread.io_nonblock = false;
+    struct socket *t = made(COSMO_SOCK_STREAM);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, -1) == -EINVAL);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, 250000) == 0);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_SNDTIMEO, 1500000) == 0);
+    EXPECT(ksock_getopt(t, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, &v) == 0 && v == 250000);
+    EXPECT(ksock_getopt(t, COSMO_SOL_SOCKET, COSMO_SO_SNDTIMEO, &v) == 0 && v == 1500000);
+    __atomic_store_n(&t->state, SS_CONNECTED, __ATOMIC_RELEASE);
+    t->tcp->state = TCP_ESTABLISHED;
+    tstub(t->tcp)->send_space = 3;
+    uint64_t was = g_now;
+    EXPECT(ksock_recv(t, b, 4, NULL, 0, NULL) == -EAGAIN && g_now - was == 250000000);
+    was = g_now;
+    EXPECT(ksock_send(t, b, 8, NULL, 0) == 3 && g_now - was == 1500000000);
+    was = g_now;
+    EXPECT(ksock_send(t, b, 8, NULL, 0) == -EAGAIN && g_now - was == 1500000000);
+
+    /* SO_LINGER's wait at the last close: its seconds, unless everything was acknowledged or the socket never waits;
+     * and 0 seconds is the TCP layer's abort. */
+    g_abort = 5;
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_LINGER, 0) == 0 && g_abort == 0);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_LINGER, 2) == 0 && g_abort == -1);
+    EXPECT(ksock_getopt(t, COSMO_SOL_SOCKET, COSMO_SO_LINGER, &v) == 0 && v == 2);
+    tstub(t->tcp)->unacked = 3;
+    was = g_now;
+    sock_last_closed(t);
+    EXPECT(g_now - was == 2000000000);
+    was = g_now;
+    ksock_set_nonblock(t, true);
+    sock_last_closed(t);
+    ksock_set_nonblock(t, false);
+    tstub(t->tcp)->unacked = 0;
+    sock_last_closed(t);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_LINGER, -1) == 0);
+    EXPECT(ksock_getopt(t, COSMO_SOL_SOCKET, COSMO_SO_LINGER, &v) == 0 && v == -1);
+    tstub(t->tcp)->unacked = 3;
+    sock_last_closed(t);
+    EXPECT(g_now == was);
+    ksock_put(t);
+
+    struct socket *u = made(COSMO_SOCK_DGRAM);
+    struct netaddr any = { .family = COSMO_AF_INET, .port = 5000 };
+    EXPECT(ksock_bind(u, &any) == 0 && ksock_setopt(u, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, 1) == 0);
+    was = g_now;
+    EXPECT(ksock_recvfrom(u, b, 4, NULL) == -EAGAIN && g_now - was == 1000);
+    ksock_put(u);
+
+    struct socket *l = made(COSMO_SOCK_STREAM), *child = NULL;
+    EXPECT(ksock_bind(l, &any) == 0 && ksock_listen(l, 4) == 0);
+    EXPECT(ksock_setopt(l, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, 5000000) == 0);
+    was = g_now;
+    EXPECT(ksock_accept(l, &child, NULL) == -EAGAIN && g_now - was == 5000000000);
+    tstub(l->tcp)->backlog = 1;
+    EXPECT(ksock_accept(l, &child, NULL) == 0);
+    EXPECT(ksock_getopt(child, COSMO_SOL_SOCKET, COSMO_SO_RCVTIMEO, &v) == 0 && v == 5000000);
+    ksock_put(child);
+    ksock_put(l);
+    EXPECT(g_live == 0);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
+    { "socket flags", test_flags },
+    { "socket limits", test_limits },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

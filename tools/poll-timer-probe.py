@@ -9,8 +9,8 @@ timer_cancel, which does not wait for a running callback: a poller moved to
 another CPU returned while it ran, and the callback wrote into a dead frame
 and woke a thread through a pointer read from it. poll-timer-outlives (every
 debug boot with three CPUs) holds the callback and moves the poller. --old
-reverse-applies the fix commit's kernel/io/poll.c in a throwaway worktree
-and boots four CPUs: the test fails !early, or -- the race itself, as on
+puts timer_cancel back in kernel/io/poll.cee in a throwaway worktree and
+boots four CPUs: the test fails !early, or -- the race itself, as on
 AArch64 -- alarm_fired faults on the dead frame's pointer first. Logs stay
 under out/poll-timer-probe/<arch>-<mode>. Exit 0 when the mode shows what it
 should (fixed: the boot passes; old: either failure), else 1.
@@ -24,8 +24,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SUBJECT = "poll: wait out the timeout's callback before io_poll returns"
-SOURCE = 'kernel/io/poll.c'
+SOURCE = 'kernel/io/poll.cee'
 OLD_LINES = ['SELFTEST: poll-timer-outlives ... FAIL', 'KERNEL PANIC: page fault: kernel read at 0x00000000000000a0']
 
 
@@ -46,12 +45,10 @@ def main():
                    stdout=subprocess.DEVNULL)
     try:
         if a.old:
-            sha = subprocess.check_output(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--fixed-strings",
-                                           f"--grep={SUBJECT}", a.tree], text=True).strip()
-            if not sha:
-                sys.exit(f"no commit '{SUBJECT}' reachable from {a.tree}")
-            patch = subprocess.check_output(["git", "-C", str(ROOT), "show", "--format=", sha, "--", SOURCE])
-            subprocess.run(["git", "-C", str(tree), "apply", "-R"], input=patch, check=True)
+            text = (tree / SOURCE).read_text()
+            if text.count("timer_cancel_sync(") != 2:   # its declaration and its one call
+                sys.exit(f"{SOURCE} of {a.tree} does not cancel as this probe expects")
+            (tree / SOURCE).write_text(text.replace("timer_cancel_sync(", "timer_cancel("))
         make = "gmake" if sys.platform == "darwin" else "make"
         serial = work / "boot.serial"
         with (work / "boot.result").open("w") as out:

@@ -58,13 +58,13 @@ int  unix_connect(struct socket *s, const struct unix_addr *a);          /* bloc
  * success -- its references belong to the message. Returns bytes sent;
  * a stream may send fewer than `len`. */
 int64_t unix_send(struct socket *s, const void *buf, size_t len, const struct unix_addr *to,
-                  struct unix_handles *h, bool dontwait);
+                  struct unix_handles *h, unsigned how);
 /* A receive: `from` (optional) gets the sender's name; `h` (optional) has
  * `nr` set to the room on entry and to the handles delivered on return,
  * their references now the caller's; `flags` gets COSMO_MSG_TRUNC and
  * COSMO_MSG_HTRUNC. Returns bytes received, 0 at end of stream. */
 int64_t unix_recv(struct socket *s, void *buf, size_t len, struct unix_addr *from, struct unix_handles *h,
-                  unsigned *flags, bool dontwait);
+                  unsigned *flags, unsigned how);
 int  unix_shutdown(struct socket *s, int how);   /* after the socket's shut bits are set: closes the queues, wakes */
 int  unix_getsockname(struct socket *s, struct unix_addr *out);
 int  unix_getpeername(struct socket *s, struct unix_addr *out);

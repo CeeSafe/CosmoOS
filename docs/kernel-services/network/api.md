@@ -777,6 +777,29 @@ bytes, 0 at EOF (peer FIN, or read shutdown), `pcb->error` on a
 reset. 0 immediately after `shutdown(SHUT_RD)`. Non-blocking (both
 kinds): `-EAGAIN` when nothing is queued.
 
+**`int64_t ksock_send(s, buf, len, to, how)`, `int64_t ksock_recv(s, buf,
+len, from, how, *flags)`** The two above with one call's own flags, on
+sockets of every family. `KSOCK_DONTWAIT`: as if the socket were
+non-blocking. `KSOCK_PEEK`: what a receive would return stays for the next
+one (`tcp_peek`, `mbufq_peek`; TCP's window does not open for it).
+`KSOCK_TRUNC`: a datagram longer than `len` returns its whole length.
+`*flags` (NULL or out) gets `COSMO_MSG_TRUNC` for a datagram cut short. A
+receive into no room returns 0 from a stream at once; until the
+linux-sockets unit it spun in the kernel while bytes waited.
+
+**`uint64_t sock_deadline(s, send)`, `uint64_t sock_left(deadline)`** A
+call's time limit (`SO_RCVTIMEO`, `SO_SNDTIMEO`): read once when the call
+starts, so a wake meant for another reader does not begin the time again.
+`accept` goes by the first, `connect` by the second. A call whose time is up
+returns what it moved, or `-EAGAIN`; `connect` `-EINPROGRESS`, and the
+handshake goes on.
+
+**`void sock_last_closed(s)`** The last handle to the socket is being closed,
+and not by its program's exit: a stream socket with `SO_LINGER` seconds
+sends its FIN and waits so long, killably, until the peer has acknowledged
+everything (`tcp_all_acked`). A non-blocking socket's close does not wait,
+where Linux's does.
+
 **`int ksock_shutdown(s, how)`** `COSMO_SHUT_RD/WR/RDWR` (`-EINVAL`
 otherwise); write shutdown on a connected stream queues a FIN; wakes
 every waiter.
@@ -829,11 +852,14 @@ reports *that* a socket is broken and never which way.
 opt, *value)`** `SYS_setsockopt`'s options and their values
 (`uapi/cosmo/syscall.h`; the Linux door's `setsockopt` and `getsockopt`
 reach the same two). A value is an `int`, except `SO_LINGER`'s: -1 off,
-else its seconds, of which only 0 is taken. The TCP options are the
-connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
-`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` (off, or on with 0 seconds: `close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way; it sends what a cork holds), `TCP_CORK` (less than a segment is held until it is cleared, the connection is closed, or 200 ms are over: design.md, "Corking"), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger, nodelay, cork and buffer
-settings when the handshake completes, as Linux's do. Any other option,
-and any option on a datagram, raw or unix socket, is `-ENOPROTOOPT`; a
+else its seconds, and the two time limits', microseconds with 0 for none.
+The socket keeps its own (`setOwn`): the time limits, on sockets of every
+kind; `SO_BROADCAST`, a datagram or raw socket's leave to send to
+255.255.255.255 (`-EACCES` without it); and `SO_LINGER`'s seconds
+(`sock_last_closed`). The TCP options are the connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
+`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` on with 0 seconds (`close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way; it sends what a cork holds), `TCP_CORK` (less than a segment is held until it is cleared, the connection is closed, or 200 ms are over: design.md, "Corking"), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger, nodelay, cork, buffer and time
+settings when the handshake completes, as Linux's do. Any other option, or
+one this kind of socket does not have, is `-ENOPROTOOPT`; a
 value out of range is `-EINVAL`. Nothing is taken and then ignored.
 
 **`void sock_wake(s)`, `void sock_set_error(s, err)`** Protocol side,

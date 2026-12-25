@@ -24,7 +24,7 @@ extern "C" {
 
     // handle_floor.c
     fn handle_floor_flush(obj: *mut kobject, closer: *void) -> i32;
-    fn handle_floor_last_closed(obj: *mut kobject);
+    fn handle_floor_last_closed(obj: *mut kobject, exiting: bool);
     fn handle_floor_fatal(what: *CChar);
     fn arch_index_nospec(index: u64, count: u64) -> u64; // arch/cpu.h
 }
@@ -407,7 +407,7 @@ fn close(t: *mut handle_table, h: i32) -> i32 {
         // "epoll"), outside the table lock and before the put. The floor orders our decrement before its read of
         // `watched` (tests/litmus/epoll/watched.litmus).
         if (left == 0) {
-            handle_floor_last_closed(obj);
+            handle_floor_last_closed(obj, Ptr.toBorrow(t as *handle_table).exiting);
         }
 
         // The object's flush, before the put and outside the lock: its report is close's result, and the handle is

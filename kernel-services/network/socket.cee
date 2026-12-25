@@ -79,6 +79,13 @@ extern "C" {
         error: AtomicU64;
         /// 1 = RD, 2 = WR: written under `lock`, read without it.
         shut: AtomicU32;
+        /// SO_RCVTIMEO and SO_SNDTIMEO in nanoseconds, 0 for none.
+        rcvtimeo: AtomicU64;
+        sndtimeo: AtomicU64;
+        /// SO_LINGER's seconds, 0 for none (the TCP layer keeps "abort", which is on with 0 seconds).
+        linger: AtomicU32;
+        /// SO_BROADCAST.
+        broadcast: AtomicU32;
         /// A property of the object, shared by every handle to it (a bool held in a word, accessed atomically).
         nonblock: AtomicU32;
         lock: mutex;
@@ -101,6 +108,13 @@ extern "C" {
     fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
     fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
     fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn wait_floor_until_killable_timeout(
+        wq: *mut waitqueue,
+        cond: extern "C" fn(*mut void) -> bool,
+        arg: *mut void,
+        ns: u64,
+    ) -> i32;
+    fn clock_now_ns() -> u64;
     fn wait_floor_until_timeout(
         wq: *mut waitqueue,
         cond: extern "C" fn(*mut void) -> bool,
@@ -145,7 +159,7 @@ extern "C" {
     fn unix_release(s: *mut socket);
     fn unix_listen(s: *mut socket, backlog: i32) -> i32;
     fn unix_accept(s: *mut socket, out: *mut *mut socket) -> i32;
-    fn unix_send(s: *mut socket, buf: *void, len: usize, to: *unix_addr, h: *mut unix_handles, dontwait: bool) -> i64;
+    fn unix_send(s: *mut socket, buf: *void, len: usize, to: *unix_addr, h: *mut unix_handles, how: u32) -> i64;
     fn unix_recv(
         s: *mut socket,
         buf: *mut void,
@@ -153,7 +167,7 @@ extern "C" {
         from: *mut unix_addr,
         h: *mut unix_handles,
         flags: *mut u32,
-        dontwait: bool,
+        how: u32,
     ) -> i64;
     fn unix_shutdown(s: *mut socket, how: i32) -> i32;
     fn unix_ready(s: *mut socket) -> u32;
@@ -163,6 +177,11 @@ extern "C" {
     /// udp.cee: connect(2) and getsockname(2) of a datagram socket.
     fn udp_connect(pcb: *mut udp_pcb, remote: *netaddr) -> i32;
     fn udp_local(pcb: *udp_pcb, out: *mut netaddr);
+    /// mbuf.cee: the head packet's bytes and sender, left on the queue; its length, or -1.
+    fn mbufq_peek(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr) -> i64;
+    /// tcp.cee: tcp_recv's answer without its effect; whether everything sent is acknowledged, a FIN too.
+    fn tcp_peek(pcb: *mut tcp_pcb, data: *mut void, len: usize, peerClosed: *mut bool) -> i64;
+    fn tcp_all_acked(pcb: *mut tcp_pcb) -> bool;
 }
 
 // ---- Constants (the C headers') ----
@@ -180,6 +199,20 @@ const IPV6_V6ONLY: i32 = 26;
 const SOL_SOCKET: i32 = 1;
 // What a socket is, read only, by Linux's numbers.
 const SO_TYPE: i32 = 3;
+const SO_REUSEADDR: i32 = 2;
+const SO_BROADCAST: i32 = 6;
+const SO_KEEPALIVE: i32 = 9;
+const SO_LINGER: i32 = 13;
+const SO_RCVTIMEO: i32 = 20; // microseconds here
+const SO_SNDTIMEO: i32 = 21;
+/// A call's own flags (socket.h's KSOCK_*), and what a receive says back (COSMO_MSG_TRUNC).
+const PEEK: u32 = 0x02;
+const TRUNC: u32 = 0x20;
+const DONTWAIT: u32 = 0x40;
+/// No deadline (sock_deadline), and the longest time limit kept: 100 years.
+const NEVER: u64 = ~0u64;
+const LIMIT_MOST_US: i64 = 3_153_600_000_000_000;
+const LINGER_MOST: i64 = 2_147_483;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
@@ -209,6 +242,8 @@ const TCP_CLOSE_WAIT: u32 = 7;
 /// kernel/errno.h.
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
+const EACCES: i32 = 13;
+const ETIMEDOUT: i32 = 110;
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 const EPIPE: i32 = 32;
@@ -526,6 +561,35 @@ unsafe fn errorDelivered(s: *mut socket, token: u64) {
     }
 }
 
+// ---- Time limits (SO_RCVTIMEO, SO_SNDTIMEO) ----
+
+/// socket.h's sock_deadline: one per call, so that a wake for another reader does not begin the time again.
+/// Safety: `s` is a live socket.
+@export("sock_deadline")
+unsafe fn deadline(s: *mut socket, send: bool) -> u64 {
+    let b = Ptr.toBorrow(s as *socket);
+    let limit = if (send) b.sndtimeo.loadWith(LoadOrdering.Relaxed) else b.rcvtimeo.loadWith(LoadOrdering.Relaxed);
+    return if (limit == 0) NEVER else clock_now_ns() + limit;
+}
+
+/// socket.h's sock_left.
+/// Safety: clock_now_ns takes no pointer.
+@export("sock_left")
+fn left(until: u64) -> u64 {
+    let now = unsafe { clock_now_ns() };
+    return if (until > now) until - now else 1;
+}
+
+/// Sleeps on the socket until `cond`, a signal (-EINTR), or `until` (-EAGAIN).
+/// Safety: `s` is a live socket, `cond` takes it; the caller may sleep.
+unsafe fn waitFor(s: *mut socket, cond: extern "C" fn(*mut void) -> bool, until: u64) -> i32 {
+    if (until == NEVER) {
+        return wait_floor_until_killable(waitOf(s), cond, s as *mut void);
+    }
+    let rc = wait_floor_until_killable_timeout(waitOf(s), cond, s as *mut void, left(until));
+    return if (rc == -ETIMEDOUT) -EAGAIN else rc;
+}
+
 // ---- The waits' conditions (read without the lock, as wait_event's are) ----
 
 /// Safety: `arg` is a live listening stream socket.
@@ -555,6 +619,10 @@ unsafe fn sendCond(arg: *mut void) -> bool {
     let pcb = Ptr.toBorrowMut(arg as *mut socket).tcp;
     return tcp_send_space(pcb) > 0 || tcpError(pcb, LoadOrdering.Relaxed) != 0 || tcp_state_of(pcb) == TCP_CLOSED;
 }
+
+/// Safety: as connectCond.
+@callback
+unsafe fn lingerCond(arg: *mut void) -> bool => tcp_all_acked(Ptr.toBorrowMut(arg as *mut socket).tcp);
 
 /// Safety: `arg` is a live raw socket.
 @callback
@@ -671,6 +739,7 @@ unsafe fn accept(s: *mut socket, out: *mut *mut socket, peer: *mut netaddr) -> i
         return -ENOMEM;
     }
     var child = 0 as *mut tcp_pcb;
+    let until = deadline(s, false);
     while (true) {
         child = tcp_accept(Ptr.toBorrowMut(s).tcp, c);
         if (!child.isNull()) {
@@ -686,7 +755,7 @@ unsafe fn accept(s: *mut socket, out: *mut *mut socket, peer: *mut netaddr) -> i
             put(c);
             return -EAGAIN;
         }
-        let w = wait_floor_until_killable(waitOf(s), acceptCond, s as *mut void);
+        let w = waitFor(s, acceptCond, until);
         if (w != 0) {
             put(c);
             return w;
@@ -694,6 +763,11 @@ unsafe fn accept(s: *mut socket, out: *mut *mut socket, peer: *mut netaddr) -> i
     }
     let cb = Ptr.toBorrowMut(c);
     cb.tcp = child;
+    // The listener's, as Linux's accepted sockets take them.
+    let from = Ptr.toBorrow(s as *socket);
+    cb.rcvtimeo.storeWith(from.rcvtimeo.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+    cb.sndtimeo.storeWith(from.sndtimeo.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+    cb.linger.storeWith(from.linger.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
     setState(c, SS_CONNECTED);
     if (!peer.isNull()) {
         copyAddr(peer, borrow Ptr.toBorrow(child as *tcp_pcb).remote as *netaddr);
@@ -767,11 +841,12 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
         } else if (rc == 0) {
             setState(s, SS_CONNECTING);
             mutex_unlock(lockOf(s));
-            let w = wait_floor_until_killable(waitOf(s), connectCond, s as *mut void);
+            let w = waitFor(s, connectCond, deadline(s, true));
             mutex_lock(lockOf(s));
             if (w != 0) {
                 mutex_unlock(lockOf(s));
-                return w; // being killed; the pcb finishes or times out on its own
+                // Being killed, or out of time; the pcb finishes or gives up on its own, as a non-blocking connect's.
+                return if (w == -EAGAIN) -EINPROGRESS else w;
             }
             rc = connectOutcome(s);
         }
@@ -780,10 +855,29 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
     return rc;
 }
 
-/// socket.h's ksock_sendto: a datagram, or a stream's bytes (blocking until all are queued, unless non-blocking).
-/// Safety: `s` is a live socket; `buf` has `len` readable bytes; `to` is null or points to a netaddr.
+/// socket.h's ksock_sendto.
+/// Safety: as send.
 @export("ksock_sendto")
-unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 {
+unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 => send(s, buf, len, to, 0);
+
+/// 255.255.255.255. (A subnet's own is not sent as a broadcast by this stack.)
+/// Safety: `to` points to a netaddr of IPv4.
+unsafe fn isLimitedBroadcast(to: *netaddr) -> bool {
+    let a = Ptr.toBorrow(to).v6.s6_addr;
+    return a[0] == 255 && a[1] == 255 && a[2] == 255 && a[3] == 255;
+}
+
+/// Whether `s` may send to `to`: a broadcast needs SO_BROADCAST, so that no program floods a network by a mistyped
+/// address (POSIX; -EACCES).
+/// Safety: `s` is a live socket; `to` points to a netaddr.
+unsafe fn mayReach(s: *mut socket, to: *netaddr) -> bool =>
+    Ptr.toBorrow(to).family as i32 != AF_INET || !isLimitedBroadcast(to) ||
+        Ptr.toBorrow(s as *socket).broadcast.loadWith(LoadOrdering.Relaxed) != 0;
+
+/// socket.h's ksock_send: a datagram, or a stream's bytes (blocking until all are queued, unless non-blocking).
+/// Safety: `s` is a live socket; `buf` has `len` readable bytes; `to` is null or points to a netaddr.
+@export("ksock_send")
+unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -> i64 {
     if (Ptr.toBorrowMut(s).family == AF_UNIX) {
         if (!to.isNull()) {
             return -EAFNOSUPPORT as i64; // an inet address cannot name a unix peer
@@ -791,13 +885,16 @@ unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 {
         if ((shutOf(s) & 2) != 0) {
             return -EPIPE as i64;
         }
-        return unix_send(s, buf, len, 0 as *unix_addr, 0 as *mut unix_handles, false);
+        return unix_send(s, buf, len, 0 as *unix_addr, 0 as *mut unix_handles, how);
     }
     if ((shutOf(s) & 2) != 0) {
         return -EPIPE as i64;
     }
     let kind = Ptr.toBorrowMut(s).kind;
     if (kind == SOCK_RAW) {
+        if (!to.isNull() && !mayReach(s, to)) {
+            return -EACCES as i64;
+        }
         let rc = raw_sendto(Ptr.toBorrowMut(s).raw, buf, len, to); // -EDESTADDRREQ without `to`
         return if (rc != 0) rc as i64 else truncate<i64>(len);
     }
@@ -808,6 +905,9 @@ unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 {
                 return -ENOTCONN as i64;
             }
             dst = borrow Ptr.toBorrowMut(s).udp.remote as *netaddr;
+        }
+        if (!mayReach(s, dst)) {
+            return -EACCES as i64;
         }
         mutex_lock(lockOf(s));
         let rc = udp_sendto(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, buf, len, dst);
@@ -828,6 +928,7 @@ unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 {
     }
     let p = buf as *u8;
     var done: usize = 0;
+    let until = deadline(s, true);
     while (done < len) {
         var n = tcp_send(Ptr.toBorrowMut(s).tcp, p.add(done) as *void, len - done);
         if (n < 0) {
@@ -839,10 +940,10 @@ unsafe fn sendTo(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64 {
         }
         done += truncate<usize>(n);
         if (done < len) {
-            if (io_nonblocking(nonblockOf(s))) {
+            if ((how & DONTWAIT) != 0 || io_nonblocking(nonblockOf(s))) {
                 return if (done != 0) truncate<i64>(done) else -EAGAIN as i64;
             }
-            let w = wait_floor_until_killable(waitOf(s), sendCond, s as *mut void);
+            let w = waitFor(s, sendCond, until);
             if (w != 0) {
                 return if (done != 0) truncate<i64>(done) else w as i64;
             }
@@ -869,63 +970,92 @@ unsafe fn deliverDatagram(m: *mut mbuf, buf: *mut void, len: usize, from: *mut n
     return n as i64;
 }
 
-/// socket.h's ksock_recvfrom: blocks for a datagram or a stream's bytes; 0 at the end of the stream. `from` is
-/// defined on every return, since the doors copy it out even for 0.
-/// Safety: `s` is a live socket; `buf` has room for `len` bytes; `from` is null or writable.
+/// socket.h's ksock_recvfrom.
+/// Safety: as receive.
 @export("ksock_recvfrom")
-unsafe fn recvFrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64 {
+unsafe fn recvFrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64 =>
+    receive(s, buf, len, from, 0, 0 as *mut u32);
+
+/// The queue of a datagram or raw socket.
+/// Safety: `s` is a live socket of one of the two.
+unsafe fn queueOf(s: *mut socket) -> *mut mbufq =>
+    if (Ptr.toBorrow(s as *socket).kind == SOCK_RAW) borrow mut Ptr.toBorrowMut(
+        Ptr.toBorrowMut(s).raw,
+    ).rxq as *mut mbufq
+        else borrow mut Ptr.toBorrowMut(s).udp.rxq as *mut mbufq;
+
+/// The next datagram of a datagram or raw socket, waited for: its bytes and sender, and its length when it is longer
+/// than `len` (then `cut`), or an errno, or `none` at a shut-down socket.
+/// Safety: as receive.
+unsafe fn datagram(
+    s: *mut socket,
+    buf: *mut void,
+    len: usize,
+    from: *mut netaddr,
+    how: u32,
+    cut: borrow mut bool,
+) -> i64 {
+    let raw = Ptr.toBorrow(s as *socket).kind == SOCK_RAW;
+    let until = deadline(s, false);
+    var whole: i64 = -1;
+    loop {
+        if ((how & PEEK) != 0) {
+            whole = mbufq_peek(queueOf(s), buf, saturatingTruncate<u32>(len), from);
+        } else {
+            let m = if (raw) raw_recv(Ptr.toBorrowMut(s).raw) else udp_recv(
+                borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb,
+            );
+            if (!m.isNull()) {
+                whole = Ptr.toBorrow(m as *mbuf).pkt.len as i64;
+                deliverDatagram(m, buf, len, from);
+            }
+        }
+        if (whole >= 0) {
+            break;
+        }
+        if ((shutOf(s) & 1) != 0) {
+            return 0;
+        }
+        if (!raw && errorPending(s)) {
+            return error(s) as i64;
+        }
+        if ((how & DONTWAIT) != 0 || io_nonblocking(nonblockOf(s))) {
+            return -EAGAIN as i64;
+        }
+        let w = waitFor(s, if (raw) rawRecvCond else udpRecvCond, until);
+        if (w != 0) {
+            return w as i64;
+        }
+    }
+    cut = truncate<u64>(whole) > len as u64;
+    return if (cut && (how & TRUNC) == 0) truncate<i64>(len) else whole;
+}
+
+/// socket.h's ksock_recv: blocks for a datagram or a stream's bytes; 0 at the end of the stream. `from` is defined on
+/// every return, since the doors copy it out even for 0.
+/// Safety: `s` is a live socket; `buf` has room for `len` bytes; `from` and `flags` are null or writable.
+@export("ksock_recv")
+unsafe fn receive(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr, how: u32, flags: *mut u32) -> i64 {
     if (!from.isNull()) {
         clearAddr(from);
     }
+    if (!flags.isNull()) {
+        flags.write(0);
+    }
     if (Ptr.toBorrowMut(s).family == AF_UNIX) {
-        return unix_recv(s, buf, len, 0 as *mut unix_addr, 0 as *mut unix_handles, 0 as *mut u32, false);
+        return unix_recv(s, buf, len, 0 as *mut unix_addr, 0 as *mut unix_handles, flags, how);
     }
     let kind = Ptr.toBorrowMut(s).kind;
-    if (kind == SOCK_RAW) {
-        var m = 0 as *mut mbuf;
-        while (true) {
-            m = raw_recv(Ptr.toBorrowMut(s).raw);
-            if (!m.isNull()) {
-                break;
-            }
-            if ((shutOf(s) & 1) != 0) {
-                return 0;
-            }
-            if (io_nonblocking(nonblockOf(s))) {
-                return -EAGAIN as i64;
-            }
-            let w = wait_floor_until_killable(waitOf(s), rawRecvCond, s as *mut void);
-            if (w != 0) {
-                return w as i64;
-            }
-        }
-        return deliverDatagram(m, buf, len, from);
-    }
-    if (kind == SOCK_DGRAM) {
-        if (Ptr.toBorrowMut(s).udp.local.port == 0) {
+    if (kind != SOCK_STREAM) {
+        if (kind == SOCK_DGRAM && Ptr.toBorrowMut(s).udp.local.port == 0) {
             return -EINVAL as i64; // unbound: nothing can arrive
         }
-        var m = 0 as *mut mbuf;
-        while (true) {
-            m = udp_recv(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb);
-            if (!m.isNull()) {
-                break;
-            }
-            if ((shutOf(s) & 1) != 0) {
-                return 0;
-            }
-            if (errorPending(s)) {
-                return error(s) as i64;
-            }
-            if (io_nonblocking(nonblockOf(s))) {
-                return -EAGAIN as i64;
-            }
-            let w = wait_floor_until_killable(waitOf(s), udpRecvCond, s as *mut void);
-            if (w != 0) {
-                return w as i64;
-            }
+        var cut = false;
+        let n = datagram(s, buf, len, from, how, borrow mut cut);
+        if (cut && !flags.isNull()) {
+            flags.write(TRUNC);
         }
-        return deliverDatagram(m, buf, len, from);
+        return n;
     }
     if (Ptr.toBorrowMut(s).state == SS_CONNECTING) {
         settleConnecting(s);
@@ -933,10 +1063,15 @@ unsafe fn recvFrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netadd
     if (Ptr.toBorrowMut(s).state != SS_CONNECTED) {
         return -ENOTCONN as i64;
     }
-    while (true) {
+    if (len == 0) {
+        return 0; // tcp_recv's 0 means "nothing yet", which bytes that wait would answer for ever
+    }
+    let until = deadline(s, false);
+    loop {
         var closed = false;
         let pcb = Ptr.toBorrowMut(s).tcp;
-        let n = tcp_recv(pcb, buf, len, borrow mut closed as *mut bool);
+        let n = if ((how & PEEK) != 0) tcp_peek(pcb, buf, len, borrow mut closed as *mut bool)
+            else tcp_recv(pcb, buf, len, borrow mut closed as *mut bool);
         if (n > 0) {
             if (!from.isNull()) {
                 copyAddr(from, borrow Ptr.toBorrow(pcb as *tcp_pcb).remote as *netaddr);
@@ -952,15 +1087,14 @@ unsafe fn recvFrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netadd
         if (Ptr.toBorrow(pcb as *tcp_pcb).state == TCP_CLOSED) {
             return tcpError(pcb, LoadOrdering.Relaxed) as i64;
         }
-        if (io_nonblocking(nonblockOf(s))) {
+        if ((how & DONTWAIT) != 0 || io_nonblocking(nonblockOf(s))) {
             return -EAGAIN as i64;
         }
-        let w = wait_floor_until_killable(waitOf(s), tcpRecvCond, s as *mut void);
+        let w = waitFor(s, tcpRecvCond, until);
         if (w != 0) {
             return w as i64;
         }
     }
-    return 0;
 }
 
 /// socket.h's ksock_shutdown.
@@ -995,14 +1129,47 @@ unsafe fn shutdown(s: *mut socket, how: i32) -> i32 {
     return rc;
 }
 
+/// The options that are the socket's own, whatever carries its bytes: how long a call waits, who may be reached, and
+/// how long a close lingers. Null for any other, or one that this kind of socket does not have.
+/// Safety: `s` is a live socket.
+unsafe fn setOwn(s: *mut socket, opt: i32, value: i64) -> i32? {
+    let b = Ptr.toBorrow(s as *socket);
+    if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
+        if (value < 0) {
+            return -EINVAL;
+        }
+        let ns = truncate<u64>(if (value > LIMIT_MOST_US) LIMIT_MOST_US else value) * 1000;
+        let which = if (opt == SO_RCVTIMEO) borrow b.rcvtimeo else borrow b.sndtimeo;
+        which.storeWith(ns, StoreOrdering.Relaxed);
+        return 0;
+    }
+    if (b.kind != SOCK_STREAM && b.family != AF_UNIX && opt == SO_BROADCAST) {
+        b.broadcast.storeWith(if (value != 0) 1 else 0, StoreOrdering.Relaxed);
+        return 0;
+    }
+    if (b.kind == SOCK_STREAM && b.family != AF_UNIX && opt == SO_LINGER) {
+        let wait = if (value > LINGER_MOST) LINGER_MOST else if (value < 0) 0 else value;
+        b.linger.storeWith(truncate<u32>(wait), StoreOrdering.Relaxed);
+        return tcp_setopt(b.tcp, SOL_SOCKET, SO_LINGER, if (value > 0) -1 else value); // 0 aborts, and that is TCP's
+    }
+    return null;
+}
+
 /// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
-/// The TCP ones are the connection's (tcp_setopt); IPV6_V6ONLY is a fact of this stack, whose IPv6 sockets never
-/// carry IPv4, so 1 is taken and 0 refused. Any other option, or one on a socket it does not apply to, is
-/// -ENOPROTOOPT: an option taken and then ignored would be worse than a refusal (lx_setsockopt's reasoning).
+/// The time limits are every socket's, SO_BROADCAST a datagram's, the rest a connection's (tcp_setopt); IPV6_V6ONLY is
+/// a fact of this stack, whose IPv6 sockets never carry IPv4, so 1 is taken and 0 refused. Any other option, or one on
+/// a socket it does not apply to, is -ENOPROTOOPT: an option taken and then ignored would be worse than a refusal
+/// (lx_setsockopt's reasoning).
 /// Safety: `s` is a live socket.
 @export("ksock_setopt")
 unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
     let family = Ptr.toBorrowMut(s).family;
+    if (level == SOL_SOCKET) {
+        let mine = setOwn(s, opt, value);
+        if (mine != null) {
+            return mine ?? 0;
+        }
+    }
     if (level == IPPROTO_IPV6) {
         if (family != AF_INET6 || opt != IPV6_V6ONLY) {
             return -ENOPROTOOPT;
@@ -1015,6 +1182,22 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
     return tcp_setopt(Ptr.toBorrowMut(s).tcp, level, opt, value);
 }
 
+/// socket.h's sock_last_closed: SO_LINGER's wait. The FIN goes out behind what is queued, and the close returns when
+/// the peer has acknowledged both or the time is up; the rest is then sent as after any close. A non-blocking socket's
+/// close does not wait, nor does a killed program's.
+/// Safety: `s` is a live socket whose last handle is being closed; the caller may sleep.
+@export("sock_last_closed")
+unsafe fn lastClosed(s: *mut socket) {
+    let b = Ptr.toBorrow(s as *socket);
+    let seconds = b.linger.loadWith(LoadOrdering.Relaxed);
+    if (seconds == 0 || b.kind != SOCK_STREAM || b.family == AF_UNIX || b.state != SS_CONNECTED || nonblockOf(s)) {
+        return;
+    }
+    if (tcp_shutdown_write(b.tcp) == 0) {
+        waitFor(s, lingerCond, clock_now_ns() + seconds as u64 * 1_000_000_000);
+    }
+}
+
 /// What a socket is, whatever its family: a program given one by its parent asks (Python's socket(fileno=...)). Null
 /// for any other option.
 /// Safety: `s` is a live socket.
@@ -1022,6 +1205,16 @@ unsafe fn about(s: *mut socket, opt: i32) -> i64? {
     let b = Ptr.toBorrow(s as *socket);
     if (opt == SO_TYPE) {
         return b.kind as i64;
+    }
+    if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
+        let which = if (opt == SO_RCVTIMEO) borrow b.rcvtimeo else borrow b.sndtimeo;
+        return truncate<i64>(which.loadWith(LoadOrdering.Relaxed) / 1000);
+    }
+    if (opt == SO_BROADCAST && b.kind != SOCK_STREAM && b.family != AF_UNIX) {
+        return b.broadcast.loadWith(LoadOrdering.Relaxed) as i64;
+    }
+    if (opt == SO_LINGER && b.linger.loadWith(LoadOrdering.Relaxed) != 0) {
+        return b.linger.loadWith(LoadOrdering.Relaxed) as i64;
     }
     if (opt == SO_DOMAIN) {
         return b.family as i64;

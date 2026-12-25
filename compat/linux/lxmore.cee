@@ -80,6 +80,8 @@ extern "C" {
     fn lx_inotify_rm_watch(a: *mut syscall_args) -> i64;
     fn lx_inotify_init(a: *mut syscall_args) -> i64;
     fn lx_sendfile(a: *mut syscall_args) -> i64;
+    fn lx_sendmmsg(a: *mut syscall_args) -> i64;
+    fn lx_recvmmsg(a: *mut syscall_args) -> i64;
     fn lx_copy_file_range(a: *mut syscall_args) -> i64;
     fn lx_preadv(a: *mut syscall_args) -> i64;
     fn lx_pwritev(a: *mut syscall_args) -> i64;
@@ -425,6 +427,10 @@ unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
         r = lx_inotify_init(a);
     } else if (nr == number(40, 71)) {
         r = lx_sendfile(a);
+    } else if (nr == number(307, 269)) {
+        r = lx_sendmmsg(a);
+    } else if (nr == number(299, 243)) {
+        r = lx_recvmmsg(a);
     } else if (nr == number(326, 285)) {
         r = lx_copy_file_range(a);
     } else if (nr == number(295, 69)) {
