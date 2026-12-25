@@ -42,7 +42,31 @@ addresses, routes and routers".
 - **Neighbour unreachability detection is not here.** An entry ages out after
   20 minutes as before. NET-32 has it.
 
+## A download that waited
+
+CI's `test-pkg-net` took 291 s with this unit and 59 s without. On QEMU's
+network the machine has a site-local IPv6 address, and the way behind it leads
+nowhere on a host without IPv6. `cosmo-fetch` waited 30 s for the IPv6 address of
+ceesafe.github.io, and then took the IPv4 one.
+
+musl's `getaddrinfo` avoids that by RFC 6724's rules: it connects a datagram
+socket to each address, asks `getsockname`, and puts first an address that matches
+its own end, so not a global one from a site-local end. CosmoOS answered `::`,
+which matches everything. Now (`udp_connect`, `udp_local`):
+
+- a connected datagram socket that was bound to no address says the one its
+  datagrams leave from, and has a port, as on Linux;
+- `connect` is refused with `ENETUNREACH` when there is no way to the peer.
+
+This also mends the usual way for a program to learn its own address, which
+gave `0.0.0.0`.
+
 ## Tests
+
+- `test_udp` "connect and name", `test_socket` "no way to a peer", `lxtest`'s
+  connected datagram socket, and in `test-net-login` step n a name with an address
+  of each family, which is reached over IPv4 without a try over IPv6.
+  `tools/udp-name-probe.py` shows the old answer.
 
 - `test_addr6`: the whole of IPv6 real, the registry and Ethernet the test's.
   Solicitations and their times, an advertisement's every option, what is not
