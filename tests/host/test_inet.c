@@ -204,8 +204,78 @@ static void inet_bench(void)
            (unsigned long long)sink);
 }
 
+/* Every address there is, for the rules' test: a holder of a port has a set of them. */
+static const struct netaddr WORLD[] = {
+    { .family = COSMO_AF_INET, .v4 = 0x0100007f },
+    { .family = COSMO_AF_INET, .v4 = 0x0f02000a },
+    { .family = COSMO_AF_INET6, .v6 = { { [15] = 1 } } },
+    { .family = COSMO_AF_INET6, .v6 = { { 0xfe, 0x80, [15] = 1 } } },
+    { .family = COSMO_AF_INET },
+    { .family = COSMO_AF_INET6 },
+};
+#define NWORLD (sizeof(WORLD) / sizeof(WORLD[0]))
+#define NREAL 4u   /* the rest are the wildcards */
+
+static unsigned set_of(const struct netaddr *a, bool dual)
+{
+    unsigned set = 0;
+    for (unsigned i = 0; i < NREAL; i++)
+        if (WORLD[i].family == a->family ? netaddr_is_unspecified(a) || netaddr_addr_equal(a, &WORLD[i])
+                                         : dual && a->family == COSMO_AF_INET6 && netaddr_is_unspecified(a))
+            set |= 1u << i;
+    return set;
+}
+
+/* Two sockets may hold one port unless an address is in both their sets, or both ask to share; and what arrives for
+ * an address reaches those that have it, the one that says most of it first. */
+static void test_use(void)
+{
+    for (unsigned a = 0; a < NWORLD; a++)
+        for (unsigned b = 0; b < NWORLD; b++)
+            for (unsigned k = 0; k < 256; k++) {
+                const struct net_use x = { .uid = k & 1, .dual = k >> 1 & 1, .addr = k >> 2 & 1, .port = k >> 3 & 1 };
+                const struct net_use y = { .uid = k >> 4 & 1, .dual = k >> 5 & 1, .addr = k >> 6 & 1, .port = k >> 7 & 1 };
+                bool meet = (set_of(&WORLD[a], x.dual) & set_of(&WORLD[b], y.dual)) != 0;
+                bool share = (x.addr && y.addr) || (x.port && y.port && x.uid == y.uid);
+                EXPECT(net_use_conflict(&WORLD[a], &x, &WORLD[b], &y, true) == (meet && !share));
+                EXPECT(net_use_conflict(&WORLD[a], &x, &WORLD[b], &y, false) == meet);
+                if (!y.dual)
+                    EXPECT(net_use_conflict(&WORLD[a], &x, &WORLD[b], NULL, false) == meet);
+                if (b < NREAL) {
+                    unsigned want = (set_of(&WORLD[a], x.dual) >> b & 1) == 0 ? 0 : a == b ? 3
+                                    : WORLD[a].family == WORLD[b].family ? 2 : 1;
+                    EXPECT(net_use_rank(&WORLD[a], &x, &WORLD[b]) == want);
+                }
+            }
+}
+
+/* ::ffff:a.b.c.d and back; the addresses next to that prefix are plain IPv6. */
+static void test_mapped(void)
+{
+    struct netaddr a = { .family = COSMO_AF_INET, .port = 80, .v4 = 0x04030201 }, b = a;
+    netaddr_map(&b);
+    const struct in6_addr want = { { [10] = 0xff, 0xff, 1, 2, 3, 4 } };
+    EXPECT(b.family == COSMO_AF_INET6 && b.port == 80 && in6_equal(&b.v6, &want));
+    EXPECT(netaddr_is_mapped(&b) && !netaddr_is_mapped(&a));
+    struct netaddr c = b;
+    netaddr_map(&c);
+    EXPECT(netaddr_equal(&b, &c));   /* an IPv6 address stays */
+    netaddr_unmap(&c);
+    EXPECT(netaddr_equal(&a, &c) && netaddr_str(&c, (char[64]){ 0 }, 64) != NULL);
+    for (unsigned i = 0; i < 12; i++) {
+        c = b;
+        c.v6.s6_addr[i] ^= 1;
+        EXPECT(!netaddr_is_mapped(&c));
+    }
+    struct netaddr d = a;
+    memset((char *)&d.v6 + 4, 0x5a, 12);   /* the union's bytes that an IPv4 address leaves alone */
+    EXPECT(net_use_hash(&a, &b) == net_use_hash(&d, &b) && net_use_hash(&a, &b) != net_use_hash(&b, &a));
+}
+
 static const struct host_test tests[] = {
     { "inet digest", test_digest },
+    { "inet shared ports", test_use },
+    { "inet mapped addresses", test_mapped },
     { "inet strings", test_strings },
 };
 

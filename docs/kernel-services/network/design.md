@@ -981,6 +981,38 @@ was too long, but only from that segment on, since all before it has left
 Raising the MTU empties the path MTU cache, so that new connections use it;
 an open one keeps its size.
 
+### Who holds a port, and who gets what arrives for it (2026-12-23)
+
+A bound socket holds its port at a set of addresses: its own, every address of
+its family for a wildcard, and IPv4's too for an IPv6 socket at `::` that is
+*dual* (`IPV6_V6ONLY` 0). Two sockets may hold one port when their sets have
+nothing in common, or when both asked to share (`inet.cee`,
+`net_use_conflict`; `struct net_use` in each control block):
+
+- `SO_REUSEPORT` on both, and one user's: TCP and UDP. Each flow, by a hash of
+  its two ends, has one of the sockets, and each socket its part of the flows.
+- `SO_REUSEADDR` on both: UDP alone, as multicast listeners ask. The socket
+  bound last gets everything.
+- For TCP, a connection in `TIME_WAIT`, and the connections a listener took: a
+  server that starts again binds its port while its old connections live. A
+  second connection between the same two ends is refused (`-EADDRINUSE`).
+
+An ephemeral port is one that nobody holds in any of these ways, and NAT asks
+the same question and shares with nobody.
+
+What arrives goes to the socket whose address says most of its destination
+(`net_use_rank`): the exact address, then the family's wildcard, then a dual
+`::`; for UDP a connected socket before all of them.
+
+A dual socket's IPv4 connections are IPv4 control blocks, and its datagrams
+IPv4 datagrams: checksums, path MTU and the firewall see nothing new. Only the
+socket layer knows that the socket is IPv6's. It turns an address
+`::ffff:a.b.c.d` that a program gives into the IPv4 one (`plainAddr`) and an
+IPv4 address that it tells the program into that form (`named`). A socket of
+IPv6 alone refuses such an address: `-EINVAL` to bind, `-ENETUNREACH` to send
+or connect. The native ABI starts IPv6 sockets as IPv6's alone, as they always
+were; Linux's door starts them dual, as Linux does.
+
 ### Ephemeral ports
 
 `pick_ephemeral` starts from a random port on every call and probes

@@ -106,13 +106,15 @@ segment overtaken by the next; byte-exact, `ooo_queued` grew),
 `test_tcp_link` (losses, reordering and small windows, byte-exact). Gap: no
 duplication injection, no test with a peer that shrinks its window.
 
-**N7. Ports below 1024 need uid 0; a bound (address, port) is unique.**
+**N7. Ports below 1024 need uid 0; a bound (address, port) is held by one
+socket, or by several that all asked to share it.**
 `ksock_bind` refuses `1..1023` for `uid != 0`; `udp_bind` and
-`tcp_bind` refuse a port already bound with the same or a wildcard
-address (a pcb in TIME_WAIT does not block reuse); ephemeral ports
+`tcp_bind` refuse a port already held at an address in common
+(`net_use_conflict`; design.md, "Who holds a port"); ephemeral ports
 come from `49152..65535` and are checked the same way. Check:
 `net-lo-udp` (`-EADDRINUSE`, `-EPERM` for uid 1000), `init --selftest`
-binds port 80 as uid 0. Gap: no test that the ephemeral counter wraps
+binds port 80 as uid 0, `test_inet` holds the rule to the sets of
+addresses it stands for, `test_udp` and `lxmsg` the sharing. Gap: no test that the ephemeral counter wraps
 correctly under exhaustion.
 
 **N8. Nothing from a real interface impersonates a local address.**

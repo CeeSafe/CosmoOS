@@ -172,6 +172,10 @@ extern "C" {
 const SOCK_CHUNK: usize = 4096;
 const SOCK_MAX: usize = 65536;
 
+/// Whether an IPv6 socket is for IPv6 alone.
+const IPPROTO_IPV6: i32 = 41;
+const IPV6_V6ONLY: i32 = 26;
+
 /// A call's flags and a socket's time limits, by Linux's numbers (those the kernel shares stand in linux_abi.h).
 const LX_MSG_OOB: u32 = 0x01;
 const LX_MSG_PEEK: u32 = 0x02;
@@ -526,6 +530,9 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
     }
     if (rc != 0) {
         return rc as i64;
+    }
+    if (family == LX_AF_INET6) {
+        ksock_setopt(s, IPPROTO_IPV6, IPV6_V6ONLY, 0); // Linux's IPv6 sockets serve IPv4 too, until they are told not to
     }
     if (nonblock) {
         ksock_set_nonblock(s, true);

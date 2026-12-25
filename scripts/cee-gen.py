@@ -482,6 +482,7 @@ PORTS = [
     ("kernel/timer/wallclock.cee", "kernel/timer/wallclock.c",
      "The wall clock, set and steered: settimeofday, adjtimex (timer.h)", "kernel/include/kernel/wallclock_types.h", True),
     ("kernel/timer/rtcdev.cee", "kernel/timer/rtcdev.c", "/dev/rtc0, the real-time clock as Linux's RTC device (vfs.h)", None, False),
+    ("kernel/security/blake2b.cee", "kernel/security/blake2b.c", "BLAKE2b, plain and keyed (blake2b.h)", None, False),
     ("kernel/io/poll.cee", "kernel/io/poll.c", "io_poll: a wait on many objects at once (poll.h)", None, True),
     ("kernel/io/signalfd.cee", "kernel/io/signalfd.c", "A signalfd as an I/O object (signalfd.h)", None, False),
     ("kernel/io/eventfd.cee", "kernel/io/eventfd.c", "An eventfd counter as an I/O object (eventfd.h)", None, False),

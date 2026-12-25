@@ -600,7 +600,10 @@ struct cosmo_ucred {
  * SO_REUSEADDR reads 1 (bind reuses a port left in TIME_WAIT); SO_SNDBUF and SO_RCVBUF bound a buffer, whose size
  * reads back; SO_LINGER is off, on with 0 seconds (close resets) or with more (the last close waits that long for the
  * peer to have everything); TCP_NODELAY is kept (no send is delayed), TCP_CORK (3) holds less than a segment 200 ms at most;
- * keepalive, on by default, and its timings are each connection's, a child taking its listener's; IPV6_V6ONLY reads 1. */
+ * keepalive, on by default, and its timings are each connection's, a child taking its listener's.
+ * IPV6_V6ONLY, which starts at 1, is an IPv6 socket's before it is bound: with 0, one bound to :: serves IPv4 too and
+ * names its addresses ::ffff:a.b.c.d. On UDP SO_REUSEADDR, and on both SO_REUSEPORT, lets sockets that all set it
+ * hold one port: SO_REUSEPORT's, one user's, each get their part of the flows. */
 #define COSMO_SO_REUSEADDR 2
 #define COSMO_SO_BROADCAST 6   /* a datagram socket: may send to 255.255.255.255 */
 #define COSMO_SO_SNDBUF    7
@@ -612,6 +615,7 @@ struct cosmo_linger { int32_t onoff, seconds; };
  * is up is -EAGAIN (connect: -EINPROGRESS), or what it had moved. RCVTIMEO is accept's too, SNDTIMEO connect's. */
 #define COSMO_SO_RCVTIMEO  20
 #define COSMO_SO_SNDTIMEO  21
+#define COSMO_SO_REUSEPORT 15
 #define COSMO_IPPROTO_TCP  6
 #define COSMO_TCP_NODELAY  1
 #define COSMO_TCP_KEEPIDLE 4   /* seconds, 1..32767 */

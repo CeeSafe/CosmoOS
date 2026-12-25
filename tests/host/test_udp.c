@@ -765,9 +765,127 @@ static void udp_bench(void)
     printf("  bench udp_input+udp_recv (512 bytes) %.1f ns, udp_sendto (512 bytes) %.1f ns\n", in[4], out[4]);
 }
 
+/* A datagram of one byte from `src` to `dst`, IPv4, without a checksum: the pcb that got it, or -1. */
+static int arrives(const struct netaddr *src, const struct netaddr *dst)
+{
+    uint8_t d[9] = { src->port >> 8, src->port & 0xff, dst->port >> 8, dst->port & 0xff, 0, sizeof(d), 0, 0, 'x' };
+    uint8_t ip4b[20] = { 0x45 };
+    struct ipv4_hdr *ip4 = (struct ipv4_hdr *)ip4b;
+    ip4->proto = IPPROTO_UDP;
+    ip4->src = src->v4;
+    ip4->dst = dst->v4;
+    struct mbuf *m = m_getcl();
+    m_append(m, d, sizeof(d));
+    udp_input(NULL, m, ip4, NULL);
+    int got = -1;
+    for (unsigned i = 0; i < NPCB; i++)
+        if (mbufq_len(&pcb(i)->rxq) != 0) {
+            EXPECT(got == -1);
+            got = (int)i;
+            struct mbuf *q = udp_recv(pcb(i));
+            EXPECT(netaddr_equal(&q->pkt.src, src));
+            m_freem(q);
+        }
+    return got;
+}
+
+static void fresh(void)
+{
+    setup();
+    g_policy = 0;
+    g_out_rc = 0;
+    memset(g_dying, 0, sizeof(g_dying));
+    for (unsigned i = 0; i < NPCB; i++)
+        EXPECT(udp_pcb_init(pcb(i), COSMO_AF_INET) == 0);
+}
+
+/* One port, four sockets with SO_REUSEPORT: each flow has one of them, and each has its part of the flows. */
+static void test_shared(void)
+{
+    fresh();
+    const struct netaddr at = { .family = COSMO_AF_INET, .port = 53 };
+    for (unsigned i = 0; i < 4; i++) {
+        pcb(i)->use.uid = 7;
+        pcb(i)->use.port = 1;
+        EXPECT(udp_bind(pcb(i), &at) == 0);
+    }
+    EXPECT(udp_bind(pcb(4), &at) == -EADDRINUSE);
+    pcb(4)->use.port = 1;
+    pcb(4)->use.uid = 8;
+    EXPECT(udp_bind(pcb(4), &at) == -EADDRINUSE);                   /* another user's */
+    EXPECT(udp_port_in_use(COSMO_AF_INET, 53, &at));
+    struct netaddr src = { .family = COSMO_AF_INET, .v4 = A(10, 0, 2, 7) }, dst = at;
+    dst.v4 = A(10, 0, 2, 15);
+    unsigned got[NPCB] = { 0 };
+    for (unsigned p = 1024; p < 1024 + 8000; p++) {
+        src.port = (uint16_t)p;
+        int who = arrives(&src, &dst);
+        EXPECT(who >= 0 && who == arrives(&src, &dst));
+        got[who < 0 ? 0 : who]++;
+    }
+    for (unsigned i = 0; i < 4; i++)
+        EXPECT(got[i] > 1800 && got[i] < 2200);
+    /* Connected, one of them has its peer's datagrams alone, and nobody else has those. */
+    src.port = 4000;
+    udp_set_remote(pcb(2), &src);
+    EXPECT(arrives(&src, &dst) == 2);
+    for (unsigned p = 5000; p < 5100; p++) {
+        src.port = (uint16_t)p;
+        EXPECT(arrives(&src, &dst) != 2);
+    }
+    /* SO_REUSEADDR: whoever asks may stand beside those that ask, and the last one gets all. */
+    udp_unbind(pcb(4));
+    const struct netaddr mdns = { .family = COSMO_AF_INET, .port = 5353 };
+    dst.port = 5353;
+    pcb(4)->use.addr = pcb(5)->use.addr = 1;
+    EXPECT(udp_bind(pcb(4), &mdns) == 0 && udp_bind(pcb(5), &mdns) == 0);
+    EXPECT(arrives(&src, &dst) == 5 && udp_bind(pcb(6), &mdns) == -EADDRINUSE);
+    teardown();
+}
+
+/* A dual :: has IPv4's datagrams too, after every IPv4 socket, sends to IPv4, and shares its port with no IPv4 one. */
+static void test_dual(void)
+{
+    fresh();
+    EXPECT(udp_pcb_init(pcb(0), COSMO_AF_INET6) == 0 && udp_pcb_init(pcb(1), COSMO_AF_INET6) == 0);
+    pcb(0)->sock = &g_socks[0];
+    pcb(1)->sock = &g_socks[1];
+    pcb(0)->use.dual = 1;
+    const struct netaddr any6 = { .family = COSMO_AF_INET6, .port = 53 };
+    const struct netaddr any4 = { .family = COSMO_AF_INET, .port = 53 };
+    const struct netaddr src = { .family = COSMO_AF_INET, .port = 999, .v4 = A(10, 0, 2, 7) };
+    struct netaddr dst = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 15) };
+    EXPECT(udp_bind(pcb(0), &any6) == 0 && arrives(&src, &dst) == 0);
+    /* Connected to an IPv4 peer it sends from an IPv4 address, and says so; without a way it is as it was bound. */
+    struct netaddr me, nobody = { .family = COSMO_AF_INET6 };
+    EXPECT(udp_connect(pcb(0), &src) == 0);
+    udp_local(pcb(0), &me);
+    EXPECT(me.family == COSMO_AF_INET && me.v4 == dst.v4 && me.port == 53);
+    g_policy = 1;
+    udp_local(pcb(0), &me);
+    EXPECT(netaddr_equal(&me, &any6));
+    g_policy = 0;
+    EXPECT(udp_connect(pcb(0), &nobody) == 0);
+    EXPECT(udp_bind(pcb(2), &any4) == -EADDRINUSE && udp_bind(pcb(2), &dst) == -EADDRINUSE);
+    EXPECT(udp_port_in_use(COSMO_AF_INET, 53, &dst) && udp_sendto(pcb(0), "x", 1, &src) == 0);
+    udp_unbind(pcb(0));
+    /* IPv6 alone: the port is IPv4's too, and neither hears the other's. */
+    EXPECT(udp_bind(pcb(1), &any6) == 0 && arrives(&src, &dst) == -1);
+    EXPECT(udp_bind(pcb(2), &any4) == 0 && arrives(&src, &dst) == 2);
+    EXPECT(udp_sendto(pcb(1), "x", 1, &src) == -EAFNOSUPPORT && udp_bind(pcb(0), &any6) == -EADDRINUSE);
+    /* A dual one takes a port of its own that no IPv4 socket has either. */
+    struct netaddr none = { .family = COSMO_AF_INET6 };
+    EXPECT(udp_bind(pcb(0), &none) == 0);
+    dst.port = pcb(0)->local.port;
+    EXPECT(arrives(&src, &dst) == 0);
+    teardown();
+}
+
 static const struct host_test tests[] = {
     { "udp digest", test_digest },
     { "connect and name", test_connect },
+    { "udp shared ports", test_shared },
+    { "udp dual", test_dual },
 };
 
 int main(void)

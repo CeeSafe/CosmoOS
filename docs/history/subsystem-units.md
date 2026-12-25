@@ -4833,6 +4833,16 @@ See the [history index](README.md).
   - `lxmsg` (Linux too); `tools/lx-msg-flags-probe.py`.
   - Backlog LX-26 and VFS-8 closed by earlier units; LX-8 and LX-9 narrowed.
   - Report: `docs/audit/2026-12-23-linux-sockets-report.md`.
+- **IPv6 sockets that serve IPv4, and shared ports** (2026-12-23,
+  `dual-stack`):
+  - `kernel-services/network/inet.cee`: the rules for who holds a port and who
+    gets what arrives for it; `tcp.cee`, `udp.cee` and NAT go by them.
+  - `socket.cee`: `IPV6_V6ONLY` 0, `SO_REUSEPORT`, a datagram socket's
+    `SO_REUSEADDR`; addresses `::ffff:a.b.c.d` at its edge. Linux's IPv6
+    sockets start dual.
+  - A listener's port is free again while its old connections live.
+  - `kernel/security/blake2b.cee`: ported from C.
+  - Report: `docs/audit/2026-12-23-dual-stack-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

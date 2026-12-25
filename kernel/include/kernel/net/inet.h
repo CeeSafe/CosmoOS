@@ -64,6 +64,24 @@ static inline bool in6_equal(const struct in6_addr *a, const struct in6_addr *b)
 bool netaddr_equal(const struct netaddr *a, const struct netaddr *b);   /* family, port and address */
 bool netaddr_addr_equal(const struct netaddr *a, const struct netaddr *b);
 bool netaddr_is_unspecified(const struct netaddr *a);
+/* ::ffff:a.b.c.d, how an IPv6 socket names an IPv4 address: is it one; `a` made plain; an IPv4 `a` made one. */
+bool netaddr_is_mapped(const struct netaddr *a);
+void netaddr_unmap(struct netaddr *a);
+void netaddr_map(struct netaddr *a);
+/* How a socket holds its port. Flags, atomic accessors only: `dual`, an IPv6 socket that serves IPv4 too while its
+ * address is ::; `addr` and `port`, SO_REUSEADDR's leave to share it (UDP) and SO_REUSEPORT's, among one user's. */
+struct net_use {
+    uint32_t uid;
+    uint8_t dual, addr, port;
+};
+/* May one port not be held at both addresses at once? `share` false: `want` would
+ * share it with nobody; `want_use` NULL: nor is it a socket's. */
+bool net_use_conflict(const struct netaddr *held, const struct net_use *held_use, const struct netaddr *want,
+                      const struct net_use *want_use, bool share);
+/* How well a socket at `held` fits what arrives for `dst`: 0 not at all, 1 dual, 2 the wildcard, 3 the address. */
+unsigned net_use_rank(const struct netaddr *held, const struct net_use *use, const struct netaddr *dst);
+/* A number for a flow, the same for each of its packets: which of the sockets that share a port gets them. */
+uint32_t net_use_hash(const struct netaddr *local, const struct netaddr *remote);
 /* Conversions with the UAPI shape; -EAFNOSUPPORT/-EINVAL on bad input. */
 int netaddr_from_user_shape(struct netaddr *out, const struct cosmo_sockaddr *in);
 void netaddr_to_user_shape(struct cosmo_sockaddr *out, const struct netaddr *in);

@@ -50,8 +50,10 @@
  * getpeername settle a finished non-blocking connect first, so a shutdown
  * after one sends the FIN. Recorded again with TEST-35 (2026-12-19), and with
  * lx-msg-flags (2026-12-23): a receive of no bytes from a stream returns at
- * once (0x76a3fcfb0029219b with that line out). */
-#define SOCKET_DIGEST 0x9154285662f54964ull
+ * once (0x76a3fcfb0029219b with that line out); and with dual-stack
+ * (2026-12-23): an IPv6 socket names an IPv4 sender ::ffff:a.b.c.d
+ * (0x9154285662f54964 without). */
+#define SOCKET_DIGEST 0xb37101e56d2d2afeull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B001Bull
 #define NSOCK 8u
@@ -1256,11 +1258,51 @@ static void test_limits(void)
     EXPECT(g_live == 0);
 }
 
+/* An IPv6 socket and IPv4's addresses: refused until V6ONLY is off, then taken as themselves and told as mapped. */
+static void test_dual(void)
+{
+    g_policy = 0;
+    g_thread.io_nonblock = false;
+    struct socket *u = NULL;
+    EXPECT(ksock_create(COSMO_AF_INET6, COSMO_SOCK_DGRAM, 7, &u) == 0);
+    const struct netaddr v4 = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 3) };
+    struct netaddr mapped = v4, out;
+    netaddr_map(&mapped);
+    int64_t v = 9;
+    EXPECT(ksock_getopt(u, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, &v) == 0 && v == 1);
+    g_cred.privs = 0;
+    EXPECT(ksock_bind(u, &mapped) == -EPERM);              /* a low port, before anything else */
+    mapped.port = 5300;
+    EXPECT(ksock_bind(u, &mapped) == -EINVAL && ksock_connect(u, &mapped) == -ENETUNREACH);
+    EXPECT(ksock_send(u, "x", 1, &mapped, 0) == -ENETUNREACH && ksock_connect(u, &v4) == -EAFNOSUPPORT);
+    EXPECT(ksock_setopt(u, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == 0 && u->udp.use.dual == 1);
+    EXPECT(ksock_connect(u, &mapped) == 0 && u->udp.remote.family == COSMO_AF_INET);
+    EXPECT(ksock_getpeername(u, &out) == 0 && netaddr_equal(&out, &mapped));
+    EXPECT(ksock_setopt(u, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 1) == -EINVAL);
+    const struct netaddr any = { .family = COSMO_AF_INET6, .port = 5000 };
+    u->udp.local = any;
+    queue(u, "hello");
+    char b[8];
+    mapped.port = 53;
+    for (unsigned how = KSOCK_PEEK; how != ~0u; how = how ? 0 : ~0u)
+        EXPECT(ksock_recv(u, b, sizeof(b), &out, how, NULL) == 5 && netaddr_equal(&out, &mapped));
+    EXPECT(ksock_setopt(u, COSMO_SOL_SOCKET, COSMO_SO_REUSEPORT, 3) == 0 && u->udp.use.port == 1 && u->udp.use.uid == 7);
+    EXPECT(ksock_getopt(u, COSMO_SOL_SOCKET, COSMO_SO_REUSEPORT, &v) == 0 && v == 1 && u->udp.use.addr == 0);
+    EXPECT(ksock_setopt(u, COSMO_SOL_SOCKET, COSMO_SO_REUSEADDR, 1) == 0 && u->udp.use.addr == 1);
+    ksock_put(u);
+    struct socket *t = made(COSMO_SOCK_STREAM);
+    EXPECT(ksock_setopt(t, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == -ENOPROTOOPT);
+    EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_REUSEPORT, 1) == 0 && t->tcp->use.port == 1);
+    ksock_put(t);
+    EXPECT(g_live == 0);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
     { "socket flags", test_flags },
     { "socket limits", test_limits },
+    { "socket dual", test_dual },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

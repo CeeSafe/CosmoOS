@@ -32,6 +32,12 @@ extern "C" {
         pkt: mbuf_pkt;
     }
     struct mbufq;
+    struct net_use {
+        uid: u32;
+        dual: AtomicU8;
+        addr: AtomicU8;
+        port: AtomicU8;
+    }
     struct socket;
     struct netif;
     struct udp_pcb {
@@ -41,6 +47,7 @@ extern "C" {
         sock: *mut socket;
         link: list_node;
         rx_dropped: u64;
+        @cname("use") use_: net_use;
     }
     /// ip.h's headers, packed: the fields UDP reads.
     struct ipv4_hdr {
@@ -86,7 +93,9 @@ extern "C" {
     fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
     fn netparse_udp_flow(hdr: *u8, pktLen: u32) -> u64;
     fn netaddr_equal(a: *netaddr, b: *netaddr) -> bool;
-    fn netaddr_addr_equal(a: *netaddr, b: *netaddr) -> bool;
+    fn net_use_conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool;
+    fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
+    fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
@@ -227,22 +236,29 @@ unsafe fn pcbInit(pcb: *mut udp_pcb, family: u16) -> i32 {
     }
     p.sock = 0 as *mut socket;
     p.rx_dropped = 0;
+    p.use_.uid = 0;
+    p.use_.dual.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.addr.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.port.storeWith(0, StoreOrdering.Relaxed);
     mbufq_init(borrow mut p.rxq as *mut mbufq, UDP_RXQ_MAX, "udp-rxq\0".ptr as *CChar);
     List.init(borrow mut p.link as *mut list_node);
     return 0;
 }
 
-/// A bound pcb using this local (address, port)? Under the lock.
-/// Safety: `addr` points to a netaddr.
-unsafe fn portInUse(family: u16, port: u16, addr: *netaddr) -> bool {
+/// A bound pcb that this local (address, port) cannot stand beside? Under the lock.
+/// Safety: `addr` points to a netaddr; `how` is live, or null for a claim that is no socket's.
+unsafe fn portInUse(port: u16, addr: *netaddr, how: *net_use, share: bool) -> bool {
     var node = linkAfter(pcbs());
     while (node != pcbs()) {
         let p = Ptr.toBorrow(ofLink(node) as *udp_pcb);
-        if (p.local.family == family && p.local.port == port) {
-            let local = borrow p.local as *netaddr;
-            if (netaddr_is_unspecified(local) || netaddr_is_unspecified(addr) || netaddr_addr_equal(local, addr)) {
-                return true;
-            }
+        if (p.local.port == port && net_use_conflict(
+            borrow p.local as *netaddr,
+            borrow p.use_ as *net_use,
+            addr,
+            how,
+            share,
+        )) {
+            return true;
         }
         node = linkAfter(node);
     }
@@ -254,24 +270,33 @@ unsafe fn portInUse(family: u16, port: u16, addr: *netaddr) -> bool {
 @export("udp_port_in_use")
 unsafe fn portInUseLocked(family: u16, port: u16, addr: *netaddr) -> bool {
     let s = spin_lock_irqsave(pcbsLock());
-    let r = portInUse(family, port, addr);
+    let r = portInUse(port, addr, 0 as *net_use, false);
     spin_unlock_irqrestore(pcbsLock(), s);
     return r;
 }
 
-/// The next ephemeral port free for (family, addr), or 0 when every one is taken. Under the lock.
-/// Safety: `addr` points to a netaddr.
-unsafe fn pickEphemeral(family: u16, addr: *netaddr) -> u16 {
+/// The next ephemeral port free at `addr` (and, for a dual pcb's ::, at every IPv4 address), or 0 when every one is
+/// taken: one of its own, whoever would share theirs. Under the lock.
+/// Safety: `addr` points to a netaddr; `how` is live.
+unsafe fn pickEphemeral(addr: *netaddr, how: *net_use) -> u16 {
     var n: u32 = 0;
     while (n < EPHEMERAL_HI - EPHEMERAL_LO) {
         let port = NEXT_EPHEMERAL.loadWith(LoadOrdering.Relaxed);
         NEXT_EPHEMERAL.storeWith(if (port >= EPHEMERAL_HI) EPHEMERAL_LO else port + 1, StoreOrdering.Relaxed);
-        if (!portInUse(family, truncate<u16>(port), addr)) {
+        if (!portInUse(truncate<u16>(port), addr, how, false)) {
             return truncate<u16>(port);
         }
         n += 1;
     }
     return 0;
+}
+
+/// Whether the pcb takes and sends this family's datagrams: its own, and a dual one's :: IPv4's too.
+/// Safety: `pcb` is a pcb udp_pcb_init made.
+unsafe fn speaks(pcb: *mut udp_pcb, family: u16) -> bool {
+    let p = Ptr.toBorrow(pcb as *udp_pcb);
+    return p.local.family == family ||
+        (family == AF_INET && p.use_.dual.loadWith(LoadOrdering.Relaxed) != 0 && isWildcard(pcb));
 }
 
 /// udp.h's udp_bind: port 0 picks an ephemeral one. -EAFNOSUPPORT, -EADDRNOTAVAIL, -EINVAL (bound), -EADDRINUSE.
@@ -280,9 +305,10 @@ unsafe fn pickEphemeral(family: u16, addr: *netaddr) -> u16 {
 unsafe fn bind(pcb: *mut udp_pcb, local: *netaddr) -> i32 {
     let l = Ptr.toBorrow(local);
     let p = Ptr.toBorrowMut(pcb);
-    if (l.family != p.local.family) {
+    if (!speaks(pcb, l.family)) {
         return -EAFNOSUPPORT;
     }
+    let how = borrow p.use_ as *net_use;
     if (!netaddr_is_unspecified(local)) {
         let ours = if (l.family == AF_INET) netif_owns_ipv4(l.v4) else netif_owns_ipv6(borrow l.v6 as *in6_addr);
         if (!ours) {
@@ -296,12 +322,12 @@ unsafe fn bind(pcb: *mut udp_pcb, local: *netaddr) -> i32 {
     }
     var port = l.port;
     if (port == 0) {
-        port = pickEphemeral(l.family, local);
+        port = pickEphemeral(local, how);
         if (port == 0) {
             spin_unlock_irqrestore(pcbsLock(), s);
             return -EADDRINUSE;
         }
-    } else if (portInUse(l.family, port, local)) {
+    } else if (portInUse(port, local, how, true)) {
         spin_unlock_irqrestore(pcbsLock(), s);
         return -EADDRINUSE;
     }
@@ -339,7 +365,8 @@ unsafe fn setRemote(pcb: *mut udp_pcb, remote: *netaddr) {
 
 /// Where `pcb`'s datagrams to `to` leave from, into `out`, a netaddr whose port is left alone: its own address, or without
 /// one the address of the way there. -ENETUNREACH without a way.
-/// Safety: `pcb` is a pcb udp_pcb_init made; `to` points to a netaddr of its family and `out` to a writable one.
+/// Safety: `pcb` is a pcb udp_pcb_init made; `to` points to a netaddr of its family, or for a dual one an IPv4 one; `out` to
+/// a writable one.
 unsafe fn sourceOf(pcb: *udp_pcb, to: *netaddr, out: *mut netaddr) -> i32 {
     let port = Ptr.toBorrow(out as *netaddr).port;
     let local = borrow Ptr.toBorrow(pcb).local as *netaddr;
@@ -347,6 +374,7 @@ unsafe fn sourceOf(pcb: *udp_pcb, to: *netaddr, out: *mut netaddr) -> i32 {
     let o = Ptr.toBorrowMut(out);
     o.port = port;
     if (netaddr_is_unspecified(local)) {
+        o.family = Ptr.toBorrow(to).family;
         if (o.family == AF_INET) {
             o.v4 = ipv4_source_for(Ptr.toBorrow(to).v4);
         } else {
@@ -392,7 +420,12 @@ unsafe fn localOf(pcb: *udp_pcb, out: *mut netaddr) {
     copyAddr(to, borrow Ptr.toBorrow(pcb).remote as *netaddr);
     spin_unlock_irqrestore(pcbsLock(), s);
     if (netaddr_is_unspecified(out as *netaddr) && !netaddr_is_unspecified(to as *netaddr)) {
-        let _ = sourceOf(pcb, to as *netaddr, out); // without a way there any more: the wildcard, as it is bound
+        let port = Ptr.toBorrow(out as *netaddr).port;
+        if (sourceOf(pcb, to as *netaddr, out) != 0) { // no way there any more: the wildcard, as it is bound
+            copyAddr(out, borrow Ptr.toBorrow(pcb).local as *netaddr);
+            let o = Ptr.toBorrowMut(out);
+            o.port = port;
+        }
     }
 }
 
@@ -421,7 +454,7 @@ fn checksumField(sum: u32) -> u16 {
 unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i32 {
     let t = Ptr.toBorrow(to);
     let family = Ptr.toBorrow(pcb as *udp_pcb).local.family;
-    if (t.family != family) {
+    if (!speaks(pcb, t.family)) {
         return -EAFNOSUPPORT;
     }
     if (t.port == 0 || netaddr_is_unspecified(to)) {
@@ -509,24 +542,34 @@ unsafe fn recv(pcb: *mut udp_pcb) -> *mut mbuf => mbufq_dequeue(borrow mut Ptr.t
 unsafe fn isWildcard(pcb: *mut udp_pcb) -> bool =>
     netaddr_is_unspecified(borrow Ptr.toBorrow(pcb as *udp_pcb).local as *netaddr);
 
-/// The best pcb for a destination, under the lock: an exact address beats the wildcard; a connected pcb takes only
-/// its peer's datagrams. `connectedOnly` (an M_FW_QUIET datagram) admits only a pcb connected to the sender: a
+/// The best pcb for a destination, under the lock: a connected pcb, which takes only its peer's datagrams, beats one
+/// that is not; an exact address beats the wildcard, and that a dual ::. Of several that share the port as
+/// SO_REUSEPORT has it each flow has its own, and otherwise the last one bound gets all. `connectedOnly` (an M_FW_QUIET datagram) admits only a pcb connected to the sender: a
 /// listener or an unconnected socket does not exist for it.
 /// Safety: `dst` and `src` point to netaddrs.
-unsafe fn lookup(family: u16, dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_pcb {
+unsafe fn lookup(dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_pcb {
     let dport = Ptr.toBorrow(dst).port;
     var best = 0 as *mut udp_pcb;
+    var bestRank: u32 = 1; // a fit is more
+    var equals: u32 = 0;
     var node = linkAfter(pcbs());
     while (node != pcbs()) {
         let pcb = ofLink(node);
         let p = Ptr.toBorrow(pcb as *udp_pcb);
-        let local = borrow p.local as *netaddr;
-        let fits = p.local.family == family && p.local.port == dport &&
-            (netaddr_is_unspecified(local) || netaddr_addr_equal(local, dst)) &&
-            (p.remote.port == 0 || netaddr_equal(borrow p.remote as *netaddr, src)) &&
-            !(connectedOnly && p.remote.port == 0);
-        if (fits && (best.isNull() || isWildcard(best))) {
-            best = pcb;
+        let connected = p.remote.port != 0;
+        var rank: u32 = 0;
+        if (p.local.port == dport && (if (connected) netaddr_equal(borrow p.remote as *netaddr, src)
+            else !connectedOnly)) {
+            rank = 2 * net_use_rank(borrow p.local as *netaddr, borrow p.use_ as *net_use, dst);
+            rank += if (rank != 0 && connected) 8 else 0;
+        }
+        if (rank >= bestRank) {
+            equals = if (rank > bestRank) 1 else equals + 1;
+            bestRank = rank;
+            // One of `equals` so far, each as likely: the hash scaled to their number (reciprocal_scale).
+            let mine = p.use_.port.loadWith(LoadOrdering.Relaxed) == 0 || equals == 1 ||
+                ((net_use_hash(dst, src).wrappingMul(equals * 2 + 1) as u64) * equals as u64) >> 32 == 0;
+            best = if (mine) pcb else best;
         }
         node = linkAfter(node);
     }
@@ -539,7 +582,7 @@ unsafe fn lookup(family: u16, dst: *netaddr, src: *netaddr, connectedOnly: bool)
 @export("udp_error_notify")
 unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
     let s = spin_lock_irqsave(pcbsLock());
-    let pcb = lookup(Ptr.toBorrow(local).family, local, remote, true);
+    let pcb = lookup(local, remote, true);
     // Held across the unlock, and a tryget: a release clears pcb->sock under the lock but starts at count zero
     // (design.md, "UDP").
     let sock = if (pcb.isNull()) 0 as *mut socket else sock_wake_ref(Ptr.toBorrow(pcb as *udp_pcb).sock);
@@ -558,7 +601,7 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
 @export("udp_has_socket")
 unsafe fn hasSocket(local: *netaddr, remote: *netaddr) -> bool {
     let s = spin_lock_irqsave(pcbsLock());
-    let found = !lookup(Ptr.toBorrow(local).family, local, remote, false).isNull();
+    let found = !lookup(local, remote, false).isNull();
     spin_unlock_irqrestore(pcbsLock(), s);
     return found;
 }
@@ -640,7 +683,7 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     let flags = mb.flags;
     let quiet = (flags & M_FW_QUIET) != 0;
     let s = spin_lock_irqsave(pcbsLock());
-    let pcb = lookup(db.family, dst as *netaddr, src as *netaddr, quiet);
+    let pcb = lookup(dst as *netaddr, src as *netaddr, quiet);
     var sock = 0 as *mut socket;
     if (!pcb.isNull()) {
         let p = Ptr.toBorrowMut(pcb);

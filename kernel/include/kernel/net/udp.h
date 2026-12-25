@@ -30,6 +30,7 @@ struct udp_pcb {
     struct socket *sock;
     struct list_node link;
     uint64_t rx_dropped;
+    struct net_use use;            /* how it holds local.port */
 };
 
 void udp_init(void);

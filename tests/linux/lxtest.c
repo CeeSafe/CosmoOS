@@ -3936,11 +3936,11 @@ int main(int argc, char **argv)
     /* setsockopt used to return 0 for every SOL_SOCKET option while doing
      * nothing, and this line asserted it. A program that set SO_RCVTIMEO
      * was told it worked and then blocked forever
-     * (docs/audit/next-subsystem-socket-verdict.md, Design 4). Nothing is
-     * settable here yet, so every option is refused the way Linux refuses
-     * one a protocol does not implement, and a program's existing error
-     * path sees it. */
-    CHECKV(sc6(LX_setsockopt, s, LX_SOL_SOCKET, 2, &one, 4, 0) == -92, 0);   /* SO_REUSEADDR: ENOPROTOOPT */
+     * (docs/audit/next-subsystem-socket-verdict.md, Design 4). An option
+     * is set or refused, as Linux refuses one a protocol does not
+     * implement; lxmsg.c has those that are set. */
+    CHECKV(sc6(LX_setsockopt, s, LX_SOL_SOCKET, 2, &one, 4, 0) == 0, 0);   /* SO_REUSEADDR */
+    CHECKV(sc6(LX_setsockopt, s, LX_SOL_SOCKET, 10, &one, 4, 0) == -92, 0);   /* SO_OOBINLINE: ENOPROTOOPT */
     CHECKV(sc6(LX_setsockopt, s, 6 /* SOL_TCP */, 1, &one, 4, 0) == -92, 0);
     /* getsockopt answers one question, through the same kernel path the
      * native SYS_getsockopt takes: the pending error, positive as POSIX
@@ -3949,7 +3949,8 @@ int main(int argc, char **argv)
     int32_t elen = sizeof(err);
     CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, LX_SO_ERROR, &err, &elen, 0) == 0, 0);
     CHECKV(err == 0 && elen == 4, err);
-    CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, 2, &err, &elen, 0) == -92, 0);   /* every other option */
+    CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, 2, &err, &elen, 0) == 0 && err == 1, err);
+    CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, 10, &err, &elen, 0) == -92, 0);
     int32_t narrow = 2;
     CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, LX_SO_ERROR, &err, &narrow, 0) == -22, 0);   /* EINVAL, not a truncated verdict */
     CHECKV(sc1(LX_close, s) == 0, 0);

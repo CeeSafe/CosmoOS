@@ -1991,8 +1991,8 @@ First step (done): `SYS_setsockopt` (121) and the native and Linux
 `getsockopt` take `SO_REUSEADDR`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`,
 `TCP_NODELAY`, `IPV6_V6ONLY`, the keepalive timings and `SO_LINGER` 0, in
 CeeSafe (`ksock_setopt`, `tcp_setopt`); each takes effect or is refused.
-Left: `SO_REUSEPORT` (MS2 distributes by it), buffer sizes that change,
-dual-stack IPv6 sockets, and a lingering close that waits.
+Left: buffer sizes that change. (`SO_REUSEPORT`, which MS2 distributes by,
+dual-stack IPv6 sockets and a lingering close that waits: 2026-12-23.)
 
 - [ ] **Acceptance:** a harness against a Linux peer checks each TCP option
   on the wire (window scale, SACK blocks after injected loss, timestamps);

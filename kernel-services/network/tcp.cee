@@ -51,6 +51,12 @@ extern "C" {
         flags: u32;
         pkt: mbuf_pkt;
     }
+    struct net_use {
+        uid: u32;
+        dual: AtomicU8;
+        addr: AtomicU8;
+        port: AtomicU8;
+    }
     struct netif {
         obj: kobject;
         index: u32;
@@ -177,6 +183,8 @@ extern "C" {
         nr_queued: u32;
         sock: *mut socket;
         hash_link: list_node;
+        @cname("use") use_: net_use;
+        passive: bool;
         /// Written under the lock with an atomic store; read through errorOf.
         error: i32;
         retransmits: u64;
@@ -257,6 +265,9 @@ extern "C" {
     fn netaddr_equal(a: *netaddr, b: *netaddr) -> bool;
     fn netaddr_addr_equal(a: *netaddr, b: *netaddr) -> bool;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
+    fn net_use_conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool;
+    fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
+    fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
     fn ipv4_path_mtu(dst: u32) -> u32;
@@ -776,23 +787,46 @@ unsafe fn ofHash(node: *mut list_node) -> *mut tcp_pcb =>
 unsafe fn ofAccept(node: *mut list_node) -> *mut tcp_pcb =>
     containerOf(node, offsetOf<tcp_pcb>(accept_link)) as *mut tcp_pcb;
 
-/// Table lock held. Is a bound pcb other than `selfPcb` using this local (address, port)? TIME_WAIT may be reused.
+/// Table lock held. Is there a bound pcb that `want`, null or live, cannot stand beside at this local (address, port)?
+/// TIME_WAIT may be reused. With `share`, for a port that a program named: a listener's children do not hold it
+/// against the next listener, and SO_REUSEPORT's sockets share it.
 /// Safety: `addr` points to a netaddr.
-unsafe fn portInUseLocked(family: u16, port: u16, addr: *netaddr, selfPcb: *mut tcp_pcb) -> bool {
+unsafe fn portInUseLocked(port: u16, addr: *netaddr, want: *mut tcp_pcb, share: bool) -> bool {
     let head = bucketOf(port);
     var node = linkAfter(head);
     while (node != head) {
         let p = ofHash(node);
         node = linkAfter(node);
         let b = Ptr.toBorrow(p as *tcp_pcb);
-        if (p == selfPcb || b.local.family != family || b.local.port != port) {
+        if (p == want || b.local.port != port || (share && b.passive)) {
             continue;
         }
         if (stateOf(p) == TCP_TIME_WAIT) {
             continue; // reuse is allowed once the socket is gone
         }
-        let local = borrow b.local as *netaddr;
-        if (netaddr_is_unspecified(local) || netaddr_is_unspecified(addr) || netaddr_addr_equal(local, addr)) {
+        let how = if (want.isNull()) 0 as *net_use else borrow Ptr.toBorrow(want as *tcp_pcb).use_ as *net_use;
+        if (net_use_conflict(borrow b.local as *netaddr, borrow b.use_ as *net_use, addr, how, share)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Table lock held. Is there a connection between these two ends already, `selfPcb`'s aside? A shared port could
+/// otherwise make a second one.
+/// Safety: both point to netaddrs.
+unsafe fn connectedLocked(local: *netaddr, remote: *netaddr, selfPcb: *mut tcp_pcb) -> bool {
+    let head = bucketOf(Ptr.toBorrow(local).port);
+    var node = linkAfter(head);
+    while (node != head) {
+        let p = ofHash(node);
+        node = linkAfter(node);
+        let b = Ptr.toBorrow(p as *tcp_pcb);
+        let st = stateOf(p);
+        if (p != selfPcb && st != TCP_LISTEN && st != TCP_CLOSED && st != TCP_TIME_WAIT &&
+            b.local.port == Ptr.toBorrow(local).port && b.remote.port == Ptr.toBorrow(remote).port &&
+            netaddr_addr_equal(borrow b.local as *netaddr, local) &&
+            netaddr_addr_equal(borrow b.remote as *netaddr, remote)) {
             return true;
         }
     }
@@ -804,35 +838,36 @@ unsafe fn portInUseLocked(family: u16, port: u16, addr: *netaddr, selfPcb: *mut 
 @export("tcp_port_in_use")
 unsafe fn portInUse(family: u16, port: u16, addr: *netaddr) -> bool {
     let s = spin_lock_irqsave(tableLock());
-    let r = portInUseLocked(family, port, addr, 0 as *mut tcp_pcb);
+    let r = portInUseLocked(port, addr, 0 as *mut tcp_pcb, false);
     spin_unlock_irqrestore(tableLock(), s);
     return r;
 }
 
-/// Table lock held. A random start on every call (audit §9.2).
-/// Safety: `addr` points to a netaddr.
-unsafe fn pickEphemeralLocked(family: u16, addr: *netaddr) -> u16 {
+/// Table lock held. A random start on every call (audit §9.2), and a port that nobody holds in any way.
+/// Safety: `addr` points to a netaddr; `p` is live.
+unsafe fn pickEphemeralLocked(addr: *netaddr, p: *mut tcp_pcb) -> u16 {
     let span = EPHEMERAL_HI - EPHEMERAL_LO + 1;
     let start = truncate<u32>(random_u64() % (span as u64));
     for (n in 0..span) {
         let port = truncate<u16>(EPHEMERAL_LO + (start + n) % span);
-        if (!portInUseLocked(family, port, addr, 0 as *mut tcp_pcb)) {
+        if (!portInUseLocked(port, addr, p, false)) {
             return port;
         }
     }
     return 0;
 }
 
-/// Pcb lock held. `local` reserved (port 0 picks one) and the table entered.
+/// Pcb lock held. `local` reserved (port 0 picks one) and the table entered; `remote` is where it is to connect, or
+/// null.
 /// Safety: `p` is a live pcb, locked; `local` points to a netaddr not inside it.
-unsafe fn tableBind(p: *mut tcp_pcb, local: *netaddr) -> i32 {
+unsafe fn tableBind(p: *mut tcp_pcb, local: *netaddr, remote: *netaddr) -> i32 {
     let s = spin_lock_irqsave(tableLock());
     let l = addrOf(local);
     var port = l.port;
     if (port == 0) {
-        port = pickEphemeralLocked(l.family, local);
+        port = pickEphemeralLocked(local, p);
     }
-    if (port == 0 || portInUseLocked(l.family, port, local, p)) {
+    if (port == 0 || portInUseLocked(port, local, p, true) || (!remote.isNull() && connectedLocked(local, remote, p))) {
         spin_unlock_irqrestore(tableLock(), s);
         return -EADDRINUSE;
     }
@@ -876,13 +911,17 @@ unsafe fn tableRemove(p: *mut tcp_pcb) {
     }
 }
 
-/// The connection for (local, remote), else a listener on local, else null; referenced (the caller locks and puts).
+/// The connection for (local, remote), else the listener whose address says most of local (its own, a wildcard, a
+/// dual ::), else null; referenced (the caller locks and puts). Of listeners that share the port each flow has its
+/// own.
 /// Safety: both point to netaddrs.
 unsafe fn lookup(local: *netaddr, remote: *netaddr) -> *mut tcp_pcb {
     let l = Ptr.toBorrow(local);
     let r = Ptr.toBorrow(remote);
     var found = 0 as *mut tcp_pcb;
     var listener = 0 as *mut tcp_pcb;
+    var best: u32 = 1; // a fit is at least that
+    var equals: u32 = 0;
     let s = spin_lock_irqsave(tableLock());
     let head = bucketOf(l.port);
     var node = linkAfter(head);
@@ -890,13 +929,19 @@ unsafe fn lookup(local: *netaddr, remote: *netaddr) -> *mut tcp_pcb {
         let p = ofHash(node);
         node = linkAfter(node);
         let b = Ptr.toBorrow(p as *tcp_pcb);
-        if (b.local.family != l.family || b.local.port != l.port) {
+        if (b.local.port != l.port) {
             continue;
         }
         let plocal = borrow b.local as *netaddr;
         if (stateOf(p) == TCP_LISTEN) {
-            if (netaddr_is_unspecified(plocal) || netaddr_addr_equal(plocal, local)) {
-                listener = p;
+            let rank = net_use_rank(plocal, borrow b.use_ as *net_use, local);
+            if (rank >= best) {
+                equals = if (rank > best) 1 else equals + 1;
+                best = rank;
+                // One of `equals` so far, each as likely: the hash scaled to their number (reciprocal_scale).
+                let mine = equals == 1 || ((net_use_hash(local, remote).wrappingMul(equals * 2 + 1) as u64) *
+                    equals as u64) >> 32 == 0;
+                listener = if (mine) p else listener;
             }
             continue;
         }
@@ -2127,12 +2172,20 @@ unsafe fn finish(p: *mut tcp_pcb, b: borrow mut Batch) -> i32 {
     return out;
 }
 
+/// Whether the pcb can be an end of this family's connection: its own, and a dual one's :: IPv4's too.
+/// Safety: `p` is a live pcb.
+unsafe fn speaks(p: *mut tcp_pcb, family: u16) -> bool {
+    let b = Ptr.toBorrow(p as *tcp_pcb);
+    return b.local.family == family || (family == AF_INET && b.use_.dual.loadWith(LoadOrdering.Relaxed) != 0 &&
+        netaddr_is_unspecified(borrow b.local as *netaddr));
+}
+
 /// tcp.h's tcp_bind.
 /// Safety: `p` is a live pcb; `local` points to a netaddr.
 @export("tcp_bind")
 unsafe fn bind(p: *mut tcp_pcb, local: *netaddr) -> i32 {
     let l = Ptr.toBorrow(local);
-    if (l.family != Ptr.toBorrow(p as *tcp_pcb).local.family) {
+    if (!speaks(p, l.family)) {
         return -EAFNOSUPPORT;
     }
     if (!netaddr_is_unspecified(local)) {
@@ -2146,7 +2199,7 @@ unsafe fn bind(p: *mut tcp_pcb, local: *netaddr) -> i32 {
         spin_unlock_irqrestore(lockOf(p), s);
         return -EINVAL;
     }
-    let rc = tableBind(p, local);
+    let rc = tableBind(p, local, 0 as *netaddr);
     spin_unlock_irqrestore(lockOf(p), s);
     return rc;
 }
@@ -2234,13 +2287,14 @@ unsafe fn accept(p: *mut tcp_pcb, owner: *mut socket) -> *mut tcp_pcb {
 @export("tcp_connect")
 unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 {
     let r = Ptr.toBorrow(remote);
-    if (r.family != Ptr.toBorrow(p as *tcp_pcb).local.family) {
+    if (!speaks(p, r.family)) {
         return -EAFNOSUPPORT;
     }
     if (r.port == 0 || netaddr_is_unspecified(remote)) {
         return -EINVAL;
     }
     var local = localOf(p);
+    local.family = r.family; // a dual pcb's :: is any IPv4 address too, and both are all zeros
     var words: [u32; 5] = [0; 5];
     let localAt = naOf(borrow mut words, borrow local);
     if (netaddr_is_unspecified(localAt as *netaddr)) {
@@ -2271,7 +2325,7 @@ unsafe fn connect(p: *mut tcp_pcb, remote: *netaddr) -> i32 {
         spin_unlock_irqrestore(lockOf(p), s);
         return -EINVAL; // a listener
     }
-    let rc = tableBind(p, localAt as *netaddr); // a bound port is kept, port 0 picks one
+    let rc = tableBind(p, localAt as *netaddr, remote); // a bound port is kept, port 0 picks one
     if (rc != 0) {
         spin_unlock_irqrestore(lockOf(p), s);
         return rc;
@@ -3020,11 +3074,15 @@ unsafe fn listenInput(
         cb.mss = if (peerMss < pathMssValue) peerMss else pathMssValue;
         cb.cwnd = firstWindow(cb.mss);
         cb.listener = l;
+        cb.passive = true;
         // The listener's options, as Linux's children take them: keepalive and its timings, linger, nodelay.
         cb.keep_idle_s = lb.keep_idle_s;
         cb.keep_intvl_s = lb.keep_intvl_s;
         cb.keep_cnt = lb.keep_cnt;
         cb.opts = lb.opts;
+        cb.use_.uid = lb.use_.uid;
+        cb.use_.dual.storeWith(lb.use_.dual.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+        cb.use_.port.storeWith(lb.use_.port.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
         cb.snd_most = lb.snd_most;
         cb.rcv_most = lb.rcv_most;
         establishedLocked(c, now);
