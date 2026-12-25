@@ -55,6 +55,7 @@
 #define NSOCK 8u
 
 static uint64_t g_rng, g_digest;
+static bool g_no_way;   /* udp_connect finds no way to the peer */
 
 static uint64_t next(void)
 {
@@ -402,7 +403,18 @@ int udp_bind(struct udp_pcb *pcb, const struct netaddr *local)
     return 0;
 }
 
-void udp_set_remote(struct udp_pcb *pcb, const struct netaddr *remote) { pcb->remote = *remote; }
+/* udp.cee's, to socket.cee alone. */
+int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote);
+int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote)
+{
+    if (g_no_way)
+        return -ENETUNREACH;
+    pcb->remote = *remote;
+    return 0;
+}
+
+void udp_local(const struct udp_pcb *pcb, struct netaddr *out);
+void udp_local(const struct udp_pcb *pcb, struct netaddr *out) { *out = pcb->local; }
 
 int udp_sendto(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to)
 {
@@ -1050,8 +1062,24 @@ static void test_digest(void)
     EXPECT(g_live == 0);
 }
 
+/* A datagram socket whose peer cannot be reached is not connected. */
+static void test_no_way(void)
+{
+    struct socket *s = NULL;
+    struct netaddr peer = { .family = COSMO_AF_INET, .port = 53, .v4 = IPV4_ADDR(10, 0, 2, 3) }, got;
+    g_policy = 0;
+    EXPECT(ksock_create(COSMO_AF_INET, COSMO_SOCK_DGRAM, 0, &s) == 0 && s != NULL);
+    g_no_way = true;
+    EXPECT(ksock_connect(s, &peer) == -ENETUNREACH);
+    EXPECT(ksock_getpeername(s, &got) == -ENOTCONN && ksock_sendto(s, "x", 1, NULL) == -ENOTCONN);
+    g_no_way = false;
+    EXPECT(ksock_connect(s, &peer) == 0 && ksock_getpeername(s, &got) == 0 && got.v4 == peer.v4);
+    ksock_put(s);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
+    { "no way to a peer", test_no_way },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

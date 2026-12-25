@@ -119,7 +119,6 @@ extern "C" {
     fn udp_pcb_init(pcb: *mut udp_pcb, family: u16) -> i32;
     fn udp_unbind(pcb: *mut udp_pcb);
     fn udp_bind(pcb: *mut udp_pcb, local: *netaddr) -> i32;
-    fn udp_set_remote(pcb: *mut udp_pcb, remote: *netaddr);
     fn udp_sendto(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i32;
     fn udp_recv(pcb: *mut udp_pcb) -> *mut mbuf;
     fn raw_pcb_new(sock: *mut socket, proto: u8) -> *mut raw_pcb;
@@ -158,6 +157,12 @@ extern "C" {
     ) -> i64;
     fn unix_shutdown(s: *mut socket, how: i32) -> i32;
     fn unix_ready(s: *mut socket) -> u32;
+}
+
+extern "C" {
+    /// udp.cee: connect(2) and getsockname(2) of a datagram socket.
+    fn udp_connect(pcb: *mut udp_pcb, remote: *netaddr) -> i32;
+    fn udp_local(pcb: *udp_pcb, out: *mut netaddr);
 }
 
 // ---- Constants (the C headers') ----
@@ -727,8 +732,10 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
     var rc: i32 = 0;
     let state = Ptr.toBorrowMut(s).state;
     if (Ptr.toBorrowMut(s).kind == SOCK_DGRAM) {
-        udp_set_remote(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, addr); // under the list lock input's lookup reads it with
-        setState(s, SS_CONNECTED);
+        rc = udp_connect(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, addr);
+        if (rc == 0) {
+            setState(s, SS_CONNECTED);
+        }
     } else if (state == SS_CONNECTED) {
         rc = -EISCONN;
     } else if (state == SS_LISTENING) {
@@ -1066,7 +1073,7 @@ unsafe fn getSockName(s: *mut socket, out: *mut netaddr) -> i32 {
         return 0;
     }
     if (kind == SOCK_DGRAM) {
-        copyAddr(out, borrow Ptr.toBorrowMut(s).udp.local as *netaddr);
+        udp_local(borrow Ptr.toBorrowMut(s).udp as *udp_pcb, out);
     } else {
         copyAddr(out, borrow Ptr.toBorrow(Ptr.toBorrowMut(s).tcp as *tcp_pcb).local as *netaddr);
     }
