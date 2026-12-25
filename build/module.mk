@@ -87,7 +87,7 @@ MODULE_ahci_LINK := $(DISKID_OBJS) $(CEE_MODULE_COMMON_OBJS)
 MODULE_nvme_LINK := $(DISKID_OBJS) $(CEE_MODULE_COMMON_OBJS)
 MODULE_usb_storage_LINK := $(DISKID_OBJS) $(CEE_MODULE_COMMON_OBJS)
 
-# $(1) module name
+# $(1) module name. The debug sections stay behind in NAME.ko.unsigned, as a program's do (scripts/mkbootarchive.py).
 define module_rules
 MODULE_$(1)_OBJS := $$(call objs_of,$$(MODULE_$(1)_SRCS))
 $$(eval $$(call compile_rules,$$(MODULE_$(1)_OBJS),MODULE_CFLAGS))
@@ -95,7 +95,8 @@ $$(MODULE_OUT)/$(1).ko: $$(MODULE_$(1)_OBJS) $$(MODULE_$(1)_LINK) $$(ROOT)/scrip
 	$$(call log,MODLD,$$@)
 	$$(Q)mkdir -p $$(dir $$@)
 	$$(Q)$$(LD) $$(MODULE_LDFLAGS) -o $$@.unsigned $$(MODULE_$(1)_OBJS) $$(MODULE_$(1)_LINK)
-	$$(Q)$$(MODSIGN) sign --key $$(MODSIGN_KEY) --in $$@.unsigned --out $$@
+	$$(Q)$$(OBJCOPY) --strip-debug $$@.unsigned $$@.ship
+	$$(Q)$$(MODSIGN) sign --key $$(MODSIGN_KEY) --in $$@.ship --out $$@
 	$$(Q)$$(PYTHON) $$(ROOT)/scripts/check-module-elf.py $$@ $$(ARCH)
 MODULE_KOS += $$(MODULE_OUT)/$(1).ko
 MODULE_ANALYZE += $$(patsubst %.o,%.analyzed,$$(MODULE_$(1)_OBJS))

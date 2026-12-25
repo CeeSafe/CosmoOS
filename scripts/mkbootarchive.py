@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mkbootarchive.py OUTPUT.tar NAME=PATH|NAME@TARGET|NAME/=DIR ...
+"""mkbootarchive.py [--strip OBJCOPY] OUTPUT.tar NAME=PATH|NAME@TARGET|NAME/=DIR ...
 
 Write a reproducible ustar archive for the kernel's boot archive parser
 (kernel/core/bootarchive.cee). Entries are written in the order given, so
@@ -11,10 +11,16 @@ target, at most 100 bytes, is TARGET (ustar type 2, no data). NAME/=DIR
 (roadmap 1.2 A1) is every regular file under DIR, as NAME/<its path under
 DIR>, in sorted order so the archive stays reproducible: a tree whose
 files are known only once it is built (a sysroot's headers).
+
+--strip OBJCOPY leaves the debug sections of each program and library out:
+nothing on the system reads them, and they are half of it. A file that is
+signed, as a kernel module is, stays as it is.
 """
 
 import os
+import subprocess
 import sys
+import tempfile
 
 BLOCK = 512
 
@@ -50,12 +56,23 @@ def header(name, size, link=None):
     return bytes(h)
 
 
-def add_file(name, path, seen, chunks):
+def shipped(path, strip):
+    """The file's bytes as the archive has them."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if strip and data[:4] == b"\x7fELF" and not data.endswith(b"COSMOSIG"):
+        with tempfile.NamedTemporaryFile() as t:
+            subprocess.run([strip, "--strip-debug", path, t.name], check=True)
+            with open(t.name, "rb") as f:
+                data = f.read()
+    return data
+
+
+def add_file(name, path, seen, chunks, strip=None):
     if name in seen:
         raise SystemExit(f"mkbootarchive: duplicate entry {name}")
     seen.add(name)
-    with open(path, "rb") as f:
-        data = f.read()
+    data = shipped(path, strip)
     chunks.append(header(name, len(data)))
     chunks.append(data)
     chunks.append(b"\0" * ((-len(data)) % BLOCK))
@@ -75,6 +92,10 @@ def tree_files(top):
 
 
 def main(argv):
+    strip = None
+    if argv[1:2] == ["--strip"]:
+        strip = argv[2]
+        argv = argv[:1] + argv[3:]
     if len(argv) < 2:
         sys.stderr.write(__doc__)
         return 2
@@ -97,9 +118,9 @@ def main(argv):
             if not os.path.isdir(path):
                 raise SystemExit(f"mkbootarchive: {name}= wants a directory, got {path}")
             for rel in tree_files(path):
-                add_file(name + rel, os.path.join(path, rel), seen, chunks)
+                add_file(name + rel, os.path.join(path, rel), seen, chunks, strip)
             continue
-        add_file(name, path, seen, chunks)
+        add_file(name, path, seen, chunks, strip)
     chunks.append(b"\0" * (2 * BLOCK))
     blob = b"".join(chunks)
     tmp = out + ".tmp"
