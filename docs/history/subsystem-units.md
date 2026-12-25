@@ -4820,6 +4820,19 @@ See the [history index](README.md).
   - `docs/kernel/security/speculation.md` (new): the assumptions and the
     policy. Backlog SEC-8 closed; SEC-16, SEC-17 and SEC-18 opened.
   - Report: `docs/audit/2026-12-23-cpu-mitigations-report.md`.
+- **What one socket call asks, and how long it waits** (2026-12-23,
+  `linux-sockets`):
+  - `kernel-services/network/socket.cee`: `ksock_send` and `ksock_recv` with a
+    call's own flags; `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, and an
+    `SO_LINGER` that waits. `tcp_peek`, `tcp_all_acked`, `mbufq_peek`.
+  - `MSG_PEEK` took the bytes, `MSG_DONTWAIT` waited, and a receive into no
+    room spun while bytes waited; all three on TCP or UDP alone.
+  - Linux: `MSG_WAITALL`, `MSG_TRUNC`, `sendmmsg`, `recvmmsg`. The C library's
+    `send` and `recv` pass their flags on.
+  - `kernel/io/poll.cee`: ported from C.
+  - `lxmsg` (Linux too); `tools/lx-msg-flags-probe.py`.
+  - Backlog LX-26 and VFS-8 closed by earlier units; LX-8 and LX-9 narrowed.
+  - Report: `docs/audit/2026-12-23-linux-sockets-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

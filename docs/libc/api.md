@@ -279,10 +279,10 @@ sa_scope }`, the layout of `struct cosmo_sockaddr`; `socklen_t` must
 be at least its size (`EINVAL` otherwise). `socket`, `bind`, `listen`,
 `accept`, `connect`, `sendto`, `recvfrom`, `send`, `recv`, `shutdown`,
 `getsockname`, `getsockopt` (the `flags` arguments of `send`, `sendto`,
-`recv` and `recvfrom` are ignored, as before -- the native calls carry
-none; `MSG_DONTWAIT` is honoured only through `cosmo_sendmsg` /
-`cosmo_recvmsg`'s `flags` field, and a non-blocking socket through
-`setnonblock` blocks nowhere). `AF_UNIX`, `AF_INET`,
+`recv` and `recvfrom` are `MSG_DONTWAIT` and, for a receive, `MSG_PEEK`:
+such a call is made as a message, where the kernel takes flags; any other
+flag is `EOPNOTSUPP`, and until the linux-sockets unit every one was
+dropped). `AF_UNIX`, `AF_INET`,
 `AF_INET6`, `SOCK_STREAM`, `SOCK_DGRAM`, `SHUT_*`, `SOL_SOCKET`,
 `SO_ERROR`, `SO_PEERCRED` (`struct ucred { pid, uid, gid }`),
 `MSG_TRUNC`, `MSG_CTRUNC`. A unix address is `struct sockaddr_un {

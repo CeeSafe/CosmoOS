@@ -1,0 +1,203 @@
+// poll.cee - io_poll (docs/kernel/io/design.md, "Polling"). Ported from poll.c.
+//
+// The same shape as the AIO ring's wait (aio.c): arm a wait entry on every object's poll_wq, re-evaluate readiness,
+// sleep only if nothing is ready and nothing woke us in between (waitqueue_prepare marks the thread BLOCKED before the
+// check, so a wake between the check and the block is not lost), then disarm. A timer wakes the thread when the timeout
+// ends; a kill or a deliverable signal makes the wait -EINTR.
+
+@header(
+    "kernel/object.h",
+    "kernel/poll.h",
+    "kernel/process.h",
+    "kernel/sched.h",
+    "kernel/thread.h",
+    "kernel/timer.h",
+    "kernel/wait.h",
+)
+extern "C" {
+    struct thread;
+    struct timer;
+    struct waitqueue;
+    struct list_node {
+        next: *mut list_node;
+        prev: *mut list_node;
+    }
+    struct wait_entry {
+        link: list_node;
+        thread: *mut thread;
+    }
+    struct io_pollfd {
+        obj: *mut kobject;
+        events: u32;
+        revents: u32;
+    }
+    @cvalue("sizeof(struct wait_entry)")
+    const WAIT_ENTRY_SIZE: usize = 32;
+    @cvalue("sizeof(struct timer) <= 128")
+    const TIMER_FITS: bool = true;
+    fn thread_current() -> *mut thread;
+    fn kobject_ready(obj: *mut kobject) -> u32;
+    fn kobject_poll_wq(obj: *mut kobject, events: u32) -> *mut waitqueue;
+    fn waitqueue_prepare(wq: *mut waitqueue, e: *mut wait_entry);
+    fn waitqueue_finish(wq: *mut waitqueue, e: *mut wait_entry);
+    fn process_kill_pending() -> bool;
+    fn sched_block_current();
+    fn sched_wake(t: *mut thread) -> bool;
+    fn arch_cpu_relax();
+    fn kzalloc(size: usize) -> *mut void;
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    fn timer_start(t: *mut timer, delayNs: u64);
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+}
+
+const FOREVER: u64 = ~0u64; // IO_POLL_FOREVER
+const ALWAYS: u32 = 4 | 8;  // COSMO_IO_HANGUP and COSMO_IO_ERROR: told whether or not they were asked for
+const EINTR: i32 = 4;
+const ENOMEM: i32 = 12;
+
+/// What a poll with a timeout keeps while it sleeps. On the heap: a struct timer is C's and no CeeSafe local holds one.
+struct Alarm {
+    timer: [u64; 16]; // a struct timer (TIMER_FITS)
+    thread: *mut thread;
+    fired: AtomicBool;
+}
+
+// poll-timer-outlives' seam: a held callback waits, after marking the alarm fired, until the test lets it go, so the
+// poller can return on another CPU meanwhile. Unarmed, the callback reads one word and nothing more; a build without
+// self-tests has none of it.
+static HOLD: AtomicBool = AtomicBool.constant(false);
+static HELD_IN: AtomicU32 = AtomicU32.constant(0);
+static HELD_DONE: AtomicU32 = AtomicU32.constant(0);
+
+@export("poll_test_alarm_hold")
+fn testAlarmHold(on: bool) {
+    if (on) {
+        HELD_IN.storeWith(0, StoreOrdering.Relaxed);
+        HELD_DONE.storeWith(0, StoreOrdering.Relaxed);
+    }
+    HOLD.storeWith(on, StoreOrdering.Release);
+}
+
+@export("poll_test_alarm_in")
+fn testAlarmIn() -> u32 => HELD_IN.loadWith(LoadOrdering.Acquire);
+
+@export("poll_test_alarm_done")
+fn testAlarmDone() -> u32 => HELD_DONE.loadWith(LoadOrdering.Acquire);
+
+/// The timeout.
+/// Safety: `arg` is the poller's Alarm, which io_poll frees only once this callback is over.
+@callback
+unsafe fn alarmFired(t: *mut timer, arg: *mut void) {
+    let a = Ptr.toBorrow(arg as *Alarm);
+    let sleeper = a.thread;
+    a.fired.storeWith(true, StoreOrdering.Release);
+    var held = false;
+    if (cfg("CONFIG_SELFTEST")) {
+        held = HOLD.loadWith(LoadOrdering.Acquire);
+        if (held) {
+            HELD_IN.fetchAddWith(1, Ordering.Release);
+            while (HOLD.loadWith(LoadOrdering.Acquire)) {
+                arch_cpu_relax();
+            }
+        }
+    }
+    sched_wake(sleeper);
+    if (held) {
+        HELD_DONE.fetchAddWith(1, Ordering.Release);
+    }
+}
+
+/// revents for every entry; the count of entries with something set.
+/// Safety: `fds` holds `n` entries, whose objects are live.
+unsafe fn evaluate(fds: *mut io_pollfd, n: u32) -> i32 {
+    var count: i32 = 0;
+    for (i in 0..n) {
+        let f = Ptr.toBorrowMut(fds.add(i as usize));
+        f.revents = 0;
+        if (f.obj.isNull()) {
+            continue;
+        }
+        f.revents = kobject_ready(f.obj) & (f.events | ALWAYS);
+        if (f.revents != 0) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Sleeps until an entry is ready (their count), the alarm fired (0) or a signal is due (-EINTR).
+/// Safety: as evaluate; `entries` and `queues` hold `n` each, set up; `alarm` is null or a running one.
+unsafe fn sleep(
+    fds: *mut io_pollfd,
+    n: u32,
+    entries: *mut wait_entry,
+    queues: *mut *mut waitqueue,
+    alarm: *Alarm,
+) -> i32 {
+    loop {
+        // Arm every wake source, then decide.
+        for (i in 0..n as usize) {
+            if (!queues.add(i).read().isNull()) {
+                waitqueue_prepare(queues.add(i).read(), entries.add(i));
+            }
+        }
+        let count = evaluate(fds, n);
+        let fired = !alarm.isNull() && Ptr.toBorrow(alarm).fired.loadWith(LoadOrdering.Acquire);
+        let interrupted = process_kill_pending();
+        if (count == 0 && !fired && !interrupted) {
+            sched_block_current();
+        }
+        for (i in 0..n as usize) {
+            if (!queues.add(i).read().isNull()) {
+                waitqueue_finish(queues.add(i).read(), entries.add(i));
+            }
+        }
+        if (count > 0 || fired) {
+            return count;
+        }
+        if (interrupted) {
+            return -EINTR;
+        }
+    }
+}
+
+/// poll.h's io_poll.
+/// Safety: thread context; `fds` holds `n` entries, whose objects the caller keeps.
+@export("io_poll")
+unsafe fn ioPoll(fds: *mut io_pollfd, n: u32, timeoutNs: u64) -> i32 {
+    let ready = evaluate(fds, n);
+    if (ready > 0 || timeoutNs == 0) {
+        return ready;
+    }
+    // One zeroed piece for all of it: the alarm, an entry for each object, its queue.
+    let first = layoutOf<Alarm>().size;
+    let memory = kzalloc(first + n as usize * (WAIT_ENTRY_SIZE + 8)) as *mut u8;
+    if (memory.isNull()) {
+        return -ENOMEM;
+    }
+    let alarm = memory as *mut Alarm;
+    let entries = memory.add(first) as *mut wait_entry;
+    let queues = memory.add(first + n as usize * WAIT_ENTRY_SIZE) as *mut *mut waitqueue;
+    for (i in 0..n as usize) {
+        let e = Ptr.toBorrowMut(entries.add(i));
+        let link = borrow mut e.link as *mut list_node;
+        e.link.next = link;
+        e.link.prev = link;
+        e.thread = 0 as *mut thread;
+        let f = Ptr.toBorrow(fds.add(i) as *io_pollfd);
+        queues.add(i).write(if (f.obj.isNull()) 0 as *mut waitqueue else kobject_poll_wq(f.obj, f.events | ALWAYS));
+    }
+    if (timeoutNs == FOREVER) {
+        let rc = sleep(fds, n, entries, queues, 0 as *Alarm);
+        kfree(memory as *mut void);
+        return rc;
+    }
+    alarm.write(Alarm { timer: [0; 16], thread: thread_current(), fired: AtomicBool.constant(false) });
+    let timer = borrow mut Ptr.toBorrowMut(alarm).timer as *mut [u64; 16] as *mut timer;
+    timer_setup(timer, alarmFired, alarm as *mut void);
+    timer_start(timer, timeoutNs);
+    let rc = sleep(fds, n, entries, queues, alarm as *Alarm);
+    timer_cancel_sync(timer); // the timer and the alarm are this call's: wait out a callback still running (T14)
+    kfree(memory as *mut void);
+    return rc;
+}

@@ -131,6 +131,12 @@ unsafe fn selftestUaccess(reason: *mut *CChar) -> bool {
     if (!user_range_ok(USER_HI, 0)) {
         return failed(reason, "check failed: user_range_ok(USER_HI, 0)\0");
     }
+    if (!user_range_ok(0, 0)) {
+        return failed(reason, "check failed: user_range_ok(0, 0)\0");
+    }
+    if (user_range_ok(KERNEL_ADDR, 0)) {
+        return failed(reason, "check failed: !user_range_ok(0xffffffff80000000ULL, 0)\0");
+    }
     if (user_range_ok(USER_HI, 1)) {
         return failed(reason, "check failed: !user_range_ok(USER_HI, 1)\0");
     }

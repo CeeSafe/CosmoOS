@@ -100,7 +100,7 @@ changes (files). Implementations: sockets (`socket.wait`), pipe ends
 events)` applies the defaults (NULL for a plain object or a type without
 the operation).
 
-## Polling (`kernel/include/kernel/poll.h`, `kernel/io/poll.c`, milestone 10)
+## Polling (`kernel/include/kernel/poll.h`, `kernel/io/poll.cee`, milestone 10)
 
 ### `int io_poll(struct io_pollfd *fds, unsigned n, uint64_t timeout_ns)`
 - `struct io_pollfd { struct kobject *obj; unsigned events; unsigned

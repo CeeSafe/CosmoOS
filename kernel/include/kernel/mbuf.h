@@ -119,6 +119,9 @@ void mbufq_init(struct mbufq *q, unsigned maxlen, const char *name);
 /* Takes the packet; returns false (and frees it) when full. Any context. */
 bool mbufq_enqueue(struct mbufq *q, struct mbuf *m);
 struct mbuf *mbufq_dequeue(struct mbufq *q);
+/* The packet at the head, which stays: up to `len` of its bytes to `to` and its sender to `src` (NULL or out). Its
+ * whole length, or -1 for an empty queue. */
+int64_t mbufq_peek(struct mbufq *q, void *to, uint32_t len, struct netaddr *src);
 void mbufq_drain(struct mbufq *q);
 unsigned mbufq_len(struct mbufq *q);
 

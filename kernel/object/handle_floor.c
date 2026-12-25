@@ -15,6 +15,7 @@
 #include <kernel/handle.h>
 #include <kernel/object.h>
 #include <kernel/panic.h>
+#include <kernel/socket.h>
 
 _Static_assert(EPERM == 1 && EBADF == 9 && EBUSY == 16 && EMFILE == 24, "handle.cee's errno values");
 _Static_assert(HANDLE_RIGHT_TRANSFER == 8u && COSMO_RIGHTS_SAME == 0u && HANDLE_FLAG_CLOEXEC == 1u,
@@ -22,7 +23,7 @@ _Static_assert(HANDLE_RIGHT_TRANSFER == 8u && COSMO_RIGHTS_SAME == 0u && HANDLE_
 
 /* Declared for handle.cee only; not part of handle.h's interface. */
 int handle_floor_flush(struct kobject *obj, const void *closer);
-void handle_floor_last_closed(struct kobject *obj);
+void handle_floor_last_closed(struct kobject *obj, bool exiting);
 void handle_floor_fatal(const char *what);
 
 /* The object's flush: a file writes its dirty pages back and reports a
@@ -37,7 +38,8 @@ int handle_floor_flush(struct kobject *obj, const void *closer)
 
 /* The last descriptor to the object anywhere was closed: its epoll
  * registrations end here, as Linux drops an epitem at the file's final
- * close (docs/kernel/io/design.md, "epoll"). Outside the table lock -- the
+ * close (docs/kernel/io/design.md, "epoll"), and a
+ * socket that lingers waits, except at its program's exit. Outside the table lock -- the
  * removal takes mutexes -- and before the put, so a registration cannot
  * outlive the object it holds a reference to. The object that was never
  * registered (`watched`, set under epoll's watch lock before an add checks
@@ -45,11 +47,14 @@ int handle_floor_flush(struct kobject *obj, const void *closer)
  * decrement before the read of the flag as the add's orders its store
  * before its read of the count, so one of the two sees the other
  * (store-buffering: tests/litmus/epoll/watched.litmus). */
-void handle_floor_last_closed(struct kobject *obj)
+void handle_floor_last_closed(struct kobject *obj, bool exiting)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&obj->watched, __ATOMIC_ACQUIRE))
         epoll_last_handle_closed(obj);
+    struct socket *s = exiting ? NULL : socket_from_kobject(obj);
+    if (s != NULL)
+        sock_last_closed(s);
 }
 
 void handle_floor_fatal(const char *what)

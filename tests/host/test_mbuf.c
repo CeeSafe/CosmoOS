@@ -18,6 +18,8 @@
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
 
+#include <uapi/cosmo/syscall.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -398,9 +400,37 @@ static void mbuf_bench(void)
            best[2], best[3], (unsigned long long)sink);
 }
 
+/* A look at a queue's head: its first bytes, its sender and its whole length, and the packet stays for the reader. */
+static void test_peek(void)
+{
+    static uint8_t in[3000], out[3000];
+    struct mbufq q;
+    struct netaddr from = { 0 };
+    mbufq_init(&q, 4, "peek");
+    EXPECT(mbufq_peek(&q, out, sizeof(out), &from) == -1);
+    for (size_t i = 0; i < sizeof(in); i++)
+        in[i] = (uint8_t)(i * 7 + 1);
+    struct mbuf *m = m_getcl();
+    EXPECT(m_append(m, in, sizeof(in)) == 0);   /* two clusters */
+    m->pkt.src.family = COSMO_AF_INET;
+    m->pkt.src.port = 4242;
+    m->pkt.src.v4 = 0x0a000203;
+    EXPECT(mbufq_enqueue(&q, m));
+    for (unsigned k = 0; k < 2; k++) {
+        memset(out, 0, sizeof(out));
+        EXPECT(mbufq_peek(&q, out, 2500, k == 0 ? &from : NULL) == 3000);
+        EXPECT(memcmp(out, in, 2500) == 0 && out[2500] == 0);
+        EXPECT(mbufq_peek(&q, NULL, 0, NULL) == 3000 && mbufq_len(&q) == 1);
+    }
+    EXPECT(from.family == COSMO_AF_INET && from.port == 4242 && from.v4 == 0x0a000203);
+    EXPECT(mbufq_dequeue(&q) == m && mbufq_peek(&q, out, 1, NULL) == -1);
+    m_freem(m);
+}
+
 static const struct host_test tests[] = {
     { "mbuf digest", test_digest },
     { "mbuf marks", test_marks },
+    { "mbuf peek", test_peek },
 };
 
 int main(void)

@@ -252,12 +252,19 @@ port in network order, 4-byte address) and `sockaddr_in6` (family, port,
 flowinfo, 16-byte address, scope) to `struct netaddr` and back (output
 length honoured, full size reported). `setsockopt` and `getsockopt`
 take the native `SYS_setsockopt`'s options with the same numbers
-(`ksock_setopt`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER` 0,
-`SO_SNDBUF`, `SO_RCVBUF`, `TCP_NODELAY`, `TCP_CORK`, the keepalive timings,
+(`ksock_setopt`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER`,
+`SO_RCVTIMEO` and `SO_SNDTIMEO` on any socket, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `TCP_NODELAY`, `TCP_CORK`, the keepalive timings,
 `IPV6_V6ONLY` 1) and refuse the rest with `-ENOPROTOOPT`;
 `epoll_*` are built since the epoll unit (`docs/kernel/io/design.md`), as are `poll`, `ppoll`, `select` and `pselect6`; `sendmsg`/`recvmsg`/`socketpair`
 are built since the unix-sockets unit (with `AF_UNIX` and `SCM_RIGHTS`).
 `getsockopt(SO_PEERCRED)` answers on a connected unix stream socket.
+
+What a program asks of one call reaches the socket since the linux-sockets
+unit (`docs/kernel-services/network/api.md`, `ksock_recv`). `MSG_PEEK`,
+`MSG_DONTWAIT` and a datagram's `MSG_TRUNC` are the kernel's; `MSG_WAITALL`
+and a stream's `MSG_TRUNC` are this layer's, a loop and a copy left out.
+Until then an inet socket's receive took the bytes it was asked to look at,
+and waited when it was asked not to.
 
 ### File locks (`lxlock.cee`)
 

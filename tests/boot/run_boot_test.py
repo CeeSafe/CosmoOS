@@ -609,6 +609,14 @@ LINUXTEST_MARKERS = [
     r"^lxtrace: filter ok$",
     r"^lxtrace: late ok$",
     r"^lxtrace: ok$",
+    # lxmsg: the flags of one send or receive, and a socket's time limits.
+    r"^lxmsg: peek ok$",
+    r"^lxmsg: wait ok$",
+    r"^lxmsg: trunc ok$",
+    r"^lxmsg: limits ok$",
+    r"^lxmsg: many ok$",
+    r"^lxmsg: close ok$",
+    r"^lxmsg: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

@@ -1992,6 +1992,7 @@ const OPT_REUSEADDR: i32 = 2;
 const OPT_SNDBUF: i32 = 7;
 const OPT_KEEPALIVE: i32 = 9;
 const OPT_LINGER: i32 = 13;
+const OPT_RCVTIMEO: i32 = 20;
 const OPT_NODELAY: i32 = 1;
 const OPT_CORK: i32 = 3;
 const OPT_KEEPIDLE: i32 = 4;
@@ -2052,7 +2053,10 @@ unsafe fn nonblockOptions(reason: *mut *CChar) -> bool {
         !optIs(ls, LEVEL_TCP, OPT_NODELAY, 0)) {
         return failed(reason, "check failed: net-nonblock: a TCP socket's default options\0");
     }
-    var refused = ksock_setopt(ls, LEVEL_SOCKET, OPT_LINGER, 5) == -EINVAL; // a close that waits
+    var refused = ksock_setopt(ls, LEVEL_SOCKET, OPT_RCVTIMEO, -1) == -EINVAL;
+    refused = refused && ksock_setopt(ls, LEVEL_SOCKET, OPT_LINGER, 5) == 0; // a close that waits
+    refused = refused && optIs(ls, LEVEL_SOCKET, OPT_LINGER, 5) && ksock_setopt(ls, LEVEL_SOCKET, OPT_LINGER, -1) == 0;
+    refused = refused && optIs(ls, LEVEL_SOCKET, OPT_LINGER, -1);
     refused = refused && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPIDLE, 0) == -EINVAL;
     refused = refused && ksock_setopt(ls, LEVEL_TCP, OPT_KEEPCNT, 128) == -EINVAL;
     refused = refused && ksock_setopt(ls, LEVEL_IPV6, OPT_V6ONLY, 1) == -ENOPROTOOPT; // an IPv4 socket

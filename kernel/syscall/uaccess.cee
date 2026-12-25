@@ -50,11 +50,12 @@ fn mightSleep(ip: usize) {
     }
 }
 
-/// Whether [addr, addr + len) lies in the user window; an empty range at its end is in it.
+/// Whether [addr, addr + len) lies in the user window. An empty range is in it anywhere up to its end, address 0 too:
+/// `recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC)` asks for a length and has nowhere to put bytes.
 @export("user_range_ok")
 fn userRangeOk(addr: u64, len: usize) -> bool {
     if (len == 0) {
-        return addr >= USER_LO && addr <= USER_HI;
+        return addr <= USER_HI;
     }
     if (addr < USER_LO || addr >= USER_HI) {
         return false;

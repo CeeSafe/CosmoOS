@@ -211,7 +211,7 @@ and can be built on `poll_wq` and `ready` alone.
 ## Polling (milestone 10)
 
 `io_poll(struct io_pollfd *fds, unsigned n, uint64_t timeout_ns)`
-(`kernel/io/poll.c`) is the ring's multi-queue wait as a plain call:
+(`kernel/io/poll.cee`) is the ring's multi-queue wait as a plain call:
 each entry names an object and the `COSMO_IO_*` bits of interest; the
 call reports `ready & interest` (plus `HANGUP`/`ERROR` whenever set) per
 entry, returns the number of entries with something set, and otherwise

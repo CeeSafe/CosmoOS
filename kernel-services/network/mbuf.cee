@@ -22,9 +22,19 @@ extern "C" {
         cl: *mut mbuf_cluster;
         inl: [u8; 128];
     }
-    /// The packet header: CeeSafe reads and writes its length, and copies the whole of it by C's size of it.
+    struct in6_addr {
+        s6_addr: [u8; 16];
+    }
+    struct netaddr {
+        family: u16;
+        port: u16;
+        v6: in6_addr;
+    }
+    /// The packet header: CeeSafe reads and writes its length and reads its sender, and copies the whole of it by C's
+    /// size of it.
     struct mbuf_pkt {
         len: u32;
+        src: netaddr;
     }
     struct mbuf_cluster {
         refcount: AtomicU32;
@@ -582,6 +592,30 @@ unsafe fn dequeue(q: *mut mbufq) -> *mut mbuf {
     }
     spin_unlock_irqrestore(lock, state);
     return m;
+}
+
+/// The packet at the head stays there: its first `len` bytes copied to `to`, its sender to `src` (null or writable),
+/// and its whole length returned; -1 for an empty queue. Under the queue's lock, since a reader may take the packet.
+/// Safety: as mbufq_dequeue; `to` has room for `len` bytes.
+@export("mbufq_peek")
+unsafe fn peekHead(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr) -> i64 {
+    let lock = queueLock(q);
+    let state = spin_lock_irqsave(lock);
+    let m = Ptr.toBorrow(q as *mbufq).head as *mbuf;
+    var whole: i64 = -1;
+    if (!m.isNull()) {
+        let b = Ptr.toBorrow(m);
+        whole = b.pkt.len as i64;
+        copyData(m, 0, if (b.pkt.len < len) b.pkt.len else len, to);
+        if (!src.isNull()) {
+            let sender = Ptr.toBorrowMut(src);
+            sender.family = b.pkt.src.family;
+            sender.port = b.pkt.src.port;
+            sender.v6.s6_addr = b.pkt.src.v6.s6_addr;
+        }
+    }
+    spin_unlock_irqrestore(lock, state);
+    return whole;
 }
 
 /// mbufq_drain: frees every packet on the queue.

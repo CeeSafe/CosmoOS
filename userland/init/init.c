@@ -508,22 +508,23 @@ static void net_selftest(void)
     /* Non-blocking sockets and readiness (milestone 8). */
     {
         int n = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-        CHECK(n >= 3);
         me.sa_port = 40001;
-        CHECK(bind(n, &me, sizeof(me)) == 0);
+        CHECK(n >= 3 && bind(n, &me, sizeof(me)) == 0);
         CHECK(recvfrom(n, buf, sizeof(buf), 0, NULL, NULL) < 0 && errno == EAGAIN);
+        CHECK(cosmo_setnonblock(n, 0) == 0 && recv(n, buf, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        CHECK(recv(n, buf, 1, MSG_CTRUNC) < 0 && errno == EOPNOTSUPP && cosmo_setnonblock(n, 1) == 0);
         CHECK(cosmo_ioready(n) == COSMO_IO_WRITABLE);
         CHECK(sendto(n, "x", 1, 0, &me, sizeof(me)) == 1);
         for (int i = 0; i < 100 && !(cosmo_ioready(n) & COSMO_IO_READABLE); i++)
             cosmo_sleep_ns(1000000);
-        CHECK((cosmo_ioready(n) & COSMO_IO_READABLE) && recv(n, buf, sizeof(buf), 0) == 1);
-        CHECK(cosmo_setnonblock(n, 0) == 0 && cosmo_setnonblock(n, 1) == 0);
+        CHECK((cosmo_ioready(n) & COSMO_IO_READABLE) && recv(n, buf, sizeof(buf), MSG_PEEK) == 1);
+        CHECK(recvfrom(n, buf, sizeof(buf), MSG_PEEK, &peer, &plen) == 1 && peer.sa_port == 40001);
+        CHECK(recv(n, buf, sizeof(buf), 0) == 1 && recv(n, buf, 1, MSG_PEEK) < 0 && errno == EAGAIN);
         CHECK(close(n) == 0);
         int l = socket(AF_INET, SOCK_STREAM, 0);
         me.sa_port = 40002;
         CHECK(l >= 3 && bind(l, &me, sizeof(me)) == 0 && listen(l, 2) == 0);
-        CHECK(cosmo_setnonblock(l, 1) == 0);
-        CHECK(accept(l, NULL, NULL) < 0 && errno == EAGAIN);
+        CHECK(cosmo_setnonblock(l, 1) == 0 && accept(l, NULL, NULL) < 0 && errno == EAGAIN);
         CHECK(cosmo_ioready(l) == 0);
         int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
         CHECK(c >= 3);
@@ -540,8 +541,7 @@ static void net_selftest(void)
         CHECK(a >= 3 && send(a, "ok", 2, 0) == 2);
         for (int i = 0; i < 200 && !(cosmo_ioready(c) & COSMO_IO_READABLE); i++)
             cosmo_sleep_ns(1000000);
-        CHECK(recv(c, buf, sizeof(buf), 0) == 2 && buf[0] == 'o');
-        CHECK(close(a) == 0);
+        CHECK(recv(c, buf, sizeof(buf), 0) == 2 && buf[0] == 'o' && close(a) == 0);
         for (int i = 0; i < 200 && !(cosmo_ioready(c) & COSMO_IO_HANGUP); i++)
             cosmo_sleep_ns(1000000);
         CHECK((cosmo_ioready(c) & COSMO_IO_HANGUP) && recv(c, buf, sizeof(buf), 0) == 0);

@@ -214,7 +214,11 @@ int tcp_connect(struct tcp_pcb *pcb, const struct netaddr *remote);   /* sends S
 int64_t tcp_send(struct tcp_pcb *pcb, const void *data, size_t len);
 /* Copy out of the receive buffer; 0 with peer_closed set at EOF. */
 int64_t tcp_recv(struct tcp_pcb *pcb, void *data, size_t len, bool *peer_closed);
+/* What tcp_recv would return, left where it is. */
+int64_t tcp_peek(struct tcp_pcb *pcb, void *data, size_t len, bool *peer_closed);
 int tcp_shutdown_write(struct tcp_pcb *pcb);
+/* After a shutdown: the peer has everything, the FIN too, or the connection is over. */
+bool tcp_all_acked(struct tcp_pcb *pcb);
 uint32_t tcp_send_space(struct tcp_pcb *pcb);
 /* Accessors for the socket layer's wait conditions (lock-free reads). */
 bool tcp_accept_ready(struct tcp_pcb *pcb);

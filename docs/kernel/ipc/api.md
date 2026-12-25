@@ -238,8 +238,9 @@ rights[32] }` is what rides in a message.
 `struct cosmo_sockaddr_un` (in: a datagram's destination; out: the
 sender's name, `addrlen` the full size back), handles with per-handle
 rights (`COSMO_RIGHTS_SAME` or a subset), `nr_handles` (in: how many /
-the room; out: how many landed) and `flags` (in `COSMO_MSG_DONTWAIT`;
-out `TRUNC`, `HTRUNC`). Each handle sent passes
+the room; out: how many landed) and `flags` (in `COSMO_MSG_DONTWAIT`,
+and `COSMO_MSG_PEEK` to `recvmsg`, which then leaves what it read and does
+not show a message's handles; out `TRUNC`, `HTRUNC`). Each handle sent passes
 `handle_transfer_check`; `-EPERM` sends nothing. On an inet socket a
 message carries no handles (`-EINVAL`). **`socketpair(int family, int
 type, int h[2])`** (99): `AF_UNIX` only, two connected sockets

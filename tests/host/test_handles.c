@@ -59,6 +59,15 @@ void epoll_last_handle_closed(struct kobject *obj)
     g_epoll_notices++;
 }
 
+/* No object here is a socket, and none of its closes lingers. */
+struct socket *socket_from_kobject(struct kobject *obj)
+{
+    (void)obj;
+    return NULL;
+}
+
+void sock_last_closed(struct socket *s) { (void)s; }
+
 /* --- the objects ------------------------------------------------------------- */
 
 #define OBJECTS 8

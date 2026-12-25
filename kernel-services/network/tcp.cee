@@ -2405,6 +2405,32 @@ unsafe fn recv(p: *mut tcp_pcb, data: *mut void, len: usize, peerClosed: *mut bo
     return n as i64;
 }
 
+/// What tcp_recv would give, left where it is (MSG_PEEK): the same answers, and nothing told to the peer.
+/// Safety: as tcp_recv.
+@export("tcp_peek")
+unsafe fn peek(p: *mut tcp_pcb, data: *mut void, len: usize, peerClosed: *mut bool) -> i64 {
+    let s = spin_lock_irqsave(lockOf(p));
+    let pb = Ptr.toBorrow(p as *tcp_pcb);
+    let n: u32 = if ((pb.rcvbuf.len as usize) < len) pb.rcvbuf.len else truncate<u32>(len);
+    if (n != 0) {
+        tcp_ring_peek(rcvbufOf(p), 0, data as *mut u8, n);
+    }
+    let closed = pb.fin_rcvd && pb.rcvbuf.len == 0;
+    peerClosed.write(closed);
+    let err = errorOf(p, LoadOrdering.Relaxed);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return if (n == 0 && err != 0 && !closed) err as i64 else n as i64;
+}
+
+/// Whether the peer has acknowledged everything this side sent, its FIN too, or the connection is over: what a close
+/// that lingers waits for.
+/// Safety: `p` is a live pcb.
+@export("tcp_all_acked")
+unsafe fn allAcked(p: *mut tcp_pcb) -> bool {
+    let st = stateOf(p);
+    return st == TCP_FIN_WAIT_2 || st == TCP_TIME_WAIT || st == TCP_CLOSED;
+}
+
 /// tcp.h's tcp_shutdown_write: the FIN queued; the shutdown happened whether or not the FIN reached the link.
 /// Safety: `p` is a live pcb.
 @export("tcp_shutdown_write")
