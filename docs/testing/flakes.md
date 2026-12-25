@@ -6552,7 +6552,16 @@ is in the job's `boot-replace-qemu.log` alone, which nobody read before the
 next push; the failure prints it since (`Boot.qemu_gone`,
 `tests/boot/install_test.py`). The same build, with the same QEMU 10.0.13,
 passed the stage 14 times on another host, and the next run of the job
-passed. Recorded, not attributed: read the `QEMU:` lines of the next one.
+passed.
+
+**Second sighting, on main:** `84f5d69d` (job 159656180488, `encrypted root
+test (x86_64, mirror be)`), 2026-12-24 19:28, the same words at the same
+place: by the times of the passing runs it is the `--list` a second after the
+new disk is added, soon after a disk was removed under a writer. Tried on
+another host with QEMU 10.0.13, freed memory overwritten
+(`MALLOC_PERTURB_`): 260 additions and removals beside a writer, 82 removals
+with writes in flight, 14 whole rounds of the stage. None ended QEMU. Still not
+attributed: read the `QEMU:` lines of the next one.
 
 ## `dma` over its budget on a host that stood still, AArch64, 2026-12-25
 

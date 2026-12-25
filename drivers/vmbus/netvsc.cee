@@ -1,0 +1,736 @@
+// netvsc.cee - Hyper-V's synthetic network adapter (DRV-22, docs/drivers/vmbus/).
+//
+// A network adapter is a VMBus channel (vmbus.cee opens it) that carries two protocols, one inside the other:
+//
+//   - NVS, the network virtualisation service's messages, 40 bytes each, in the channel's packets: the version, the
+//     buffer the host puts what it receives in, and "here is an RNDIS message";
+//   - RNDIS, the messages of a remote network device: its own set-up, its address, its packet filter, its link, and
+//     each Ethernet frame behind a 44-byte header.
+//
+// What the guest sends lies in pages of its own, named to the host by page number and offset. What the host sends lies
+// in one receive buffer given to it at the start: a packet on the ring names the pieces of it that hold messages, and
+// the guest gives those pieces back by answering that packet. So:
+//
+//   - transmit: 64 slots of one page, each with a frame behind its header; the host's completion of the packet that
+//     names a slot frees it. No offloads, no jumbo frames;
+//   - receive: from the interrupt, each frame copied into a fresh mbuf cluster, and the pieces given back at once. The
+//     outbound ring keeps enough room for an answer to every piece of the receive buffer, so an answer always fits;
+//   - the link: RNDIS says when it goes and comes.
+//
+// The numbers and layouts are Hyper-V's, as the BSDs' drivers have them (FreeBSD sys/dev/hyperv/netvsc, OpenBSD
+// sys/dev/pv/if_hvn.c; the code is this tree's own). The host's words are checked before they are used: an offset or a
+// length out of the receive buffer drops the message.
+//
+// An adapter is never removed (vmbus.cee handles no rescind), so nothing here is freed once the channel is open.
+
+@header("kernel/vmm.h", "kernel/dma.h", "kernel/timer.h", "kernel/thread.h")
+extern "C" {
+    struct device;
+    fn dma_alloc(dev: *mut device, size: usize, dmaOut: *mut u64, flags: u32) -> *mut void;
+    fn clock_now_ns() -> u64;
+    fn thread_sleep_ns(ns: u64);
+}
+
+@header("kernel/netif.h", "kernel/mbuf.h")
+extern "C" {
+    struct mbuf {
+        next: *mut mbuf;
+        data: *mut u8;
+        len: u32;
+        pkt: mbuf_pkt;
+    }
+    struct mbuf_pkt {
+        len: u32;
+    }
+    struct netif_ops {
+        transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
+        release: extern "C" fn(*mut netif);
+        tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
+    }
+    struct netif_stats {
+        rx_dropped: AtomicU64;
+        rx_errors: AtomicU64;
+    }
+    struct netif {
+        obj: kobject;
+        name: [u8; 8];
+        mac: [u8; 6];
+        mtu: u32;
+        flags: u32;
+        ops: *netif_ops;
+        priv: *mut void;
+        caps: u32;
+        stats: netif_stats;
+    }
+    fn netif_register(nif: *mut netif) -> i32;
+    fn netif_set_up(nif: *mut netif, up: bool);
+    fn netif_find(name: *CChar) -> *mut netif;
+    // Any context (netif.h).
+    @effects()
+    fn netif_rx(nif: *mut netif, m: *mut mbuf);
+    @effects()
+    fn m_getcl() -> *mut mbuf;
+    @effects()
+    fn m_freem(m: *mut mbuf);
+    fn kzalloc(size: usize) -> *mut void;
+    @cvalue("NETIF_AUTOCONF")
+    const NETIF_AUTOCONF: u32 = 128;
+}
+
+// vmbus.cee's channel functions.
+extern "C" {
+    fn vmbus_channel_open(relid: u32, connection: u32, ringPages: usize, nic: *mut void) -> *mut void;
+    fn vmbus_gpadl(relid: u32, pa: u64, count: usize) -> u32;
+    @effects()
+    fn vmbus_ring_write(ch: *mut void, packet: *u8, length: usize, spare: usize) -> bool;
+    @effects()
+    fn vmbus_ring_read(ch: *mut void, at: usize, out: *mut u8, length: usize);
+}
+
+const KLOG_INFO: u32 = 1;
+const KLOG_WARN: u32 = 2;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const DMA_ZERO: u32 = 1;
+const PAGE: usize = 4096;
+
+// ---- Packets on the channel (vmbus.cee has the ring itself) ----
+
+const PKT_DATA_INBAND: u16 = 6;
+const PKT_XFER_PAGES: u32 = 7; // the host's: pieces of the receive buffer
+const PKT_DATA_GPA_DIRECT: u16 = 9;
+const PKT_COMPLETION: u16 = 11;
+const PKT_FLAG_COMPLETION_REQUESTED: u16 = 1;
+
+// ---- NVS ----
+
+const NVS: usize = 40; // every message's length; the host answers none shorter than 32 bytes
+const NVS_INIT: u32 = 1;
+const NVS_INIT_DONE: u32 = 2;
+const NVS_NDIS_VERSION: u32 = 100;
+const NVS_RECEIVE_BUFFER: u32 = 101;
+const NVS_RECEIVE_BUFFER_DONE: u32 = 102;
+const NVS_RNDIS: u32 = 107;
+const NVS_RNDIS_DONE: u32 = 108;
+const NVS_NDIS_CONFIG: u32 = 125;
+const NVS_OK: u32 = 1;
+/// The versions tried, newest first: 6.1 (Windows Server 2019) back to 2 (Windows Server 2008 R2).
+const NVS_VERSIONS: [u32; 5] = [0x60001, 0x60000, 0x50000, 0x40000, 0x30002];
+const RECEIVE_BUFFER_ID: u16 = 0xcafe;
+const NO_SEND_SECTION: u32 = 0xffffffff;
+const RNDIS_DATA: u32 = 0;
+const RNDIS_CONTROL: u32 = 1;
+
+// ---- RNDIS ----
+
+const RNDIS_PACKET: u32 = 1;
+const RNDIS_INITIALIZE: u32 = 2;
+const RNDIS_QUERY: u32 = 4;
+const RNDIS_SET: u32 = 5;
+const RNDIS_STATUS: u32 = 7;
+const RNDIS_ANSWER: u32 = 0x80000000; // or'ed to a request's type
+const RNDIS_PACKET_HEADER: usize = 44;
+/// Offsets in an RNDIS packet header count from its third word.
+const RNDIS_OFFSET_BASE: usize = 8;
+const STATUS_MEDIA_CONNECT: u32 = 0x4001000B;
+const STATUS_MEDIA_DISCONNECT: u32 = 0x4001000C;
+const OID_LINK_SPEED: u32 = 0x00010107; // in units of 100 bits a second
+const OID_PACKET_FILTER: u32 = 0x0001010E;
+const OID_MEDIA_STATUS: u32 = 0x00010114; // 0: connected
+const OID_PERMANENT_ADDRESS: u32 = 0x01010101;
+/// Frames to the station, to every multicast group (IPv6 needs its own) and broadcast.
+const FILTER: u32 = 0x1 | 0x4 | 0x8;
+
+const ETH_HEADER: u32 = 14;
+const MTU: u32 = 1500;
+/// The longest frame sent, and the longest taken: a cluster's room is more than this.
+const FRAME_MAX: u32 = MTU + ETH_HEADER;
+const FRAME_TAKEN: u32 = 1600;
+
+// ---- Sizes ----
+
+const RING_PAGES: usize = 32;     // each way: 124 KiB of packets
+const RECEIVE_PAGES: usize = 256; // 1 MiB: what one GPADL's 16-bit length names is 32 MiB, one allocation 4 MiB
+const RECEIVE_BYTES: u32 = 1048576;
+const TX_SLOTS: usize = 64;
+/// What one answer takes of the outbound ring: its descriptor, its message and the packet's trailer.
+const ANSWER_BYTES: usize = 16 + NVS + 8;
+/// Transaction ids: a transmit slot's is its index and one more.
+const CONTROL_ID: u64 = 0x10000;
+const NVS_ID: u64 = 0x10001;
+const TIMEOUT_NS: u64 = 10000000000;
+
+/// One adapter.
+@repr(C)
+struct Nic {
+    nif: netif;
+    channel: *mut void;
+    lock: spinlock_t; // the outbound ring and the free slots
+    spare: usize;     // the outbound ring's bytes kept for answers
+    receive: *mut u8;
+    slots: [*mut u8; 64];
+    slotPa: [u64; 64];
+    free: [u8; 64]; // the free slots' indexes, `freeCount` of them
+    freeCount: usize;
+    open: AtomicU32; // frames may be handed up: the interface is registered
+    link: AtomicU32;
+    control: *mut u8; // a page for the request in hand
+    controlPa: u64;
+    controlSent: AtomicU32; // the host has read it
+    request: AtomicU32;     // the RNDIS request id waited for, or 0
+    nvsDone: AtomicU32;
+    nvsAnswer: [u8; 64];
+    answer: [u8; 128];
+}
+
+// ---- Little-endian fields in byte buffers ----
+
+fn get32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+fn put16(b: SliceMut<u8>, at: usize, v: u16) {
+    b[at] = truncate<u8>(v);
+    b[at + 1] = truncate<u8>(v >> 8);
+}
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    for (i in 0..4usize) {
+        b[at + i] = truncate<u8>(v >> (8 * truncate<u32>(i)));
+    }
+}
+
+fn put64(b: SliceMut<u8>, at: usize, v: u64) {
+    put32(b, at, truncate<u32>(v));
+    put32(b, at + 4, truncate<u32>(v >> 32));
+}
+
+// ---- Sending ----
+
+/// A packet's descriptor: data from `offset`, `length` bytes in all.
+fn descriptor(p: SliceMut<u8>, kind: u16, offset: usize, length: usize, flags: u16, id: u64) {
+    put16(p, 0, kind);
+    put16(p, 2, truncate<u16>(offset / 8));
+    put16(p, 4, truncate<u16>(length / 8));
+    put16(p, 6, flags);
+    put64(p, 8, id);
+}
+
+/// Sends an NVS message in a packet of its own, leaving `spare` bytes of the ring; false if there is no room.
+/// Safety: `n` is a live adapter whose lock the caller holds.
+@context(atomic)
+unsafe fn sendNvs(n: borrow Nic, kind: u16, flags: u16, id: u64, message: Slice<u8>, spare: usize) -> bool {
+    var p: [u8; 56] = [0; 56];
+    descriptor(mut p[..], kind, 16, 16 + NVS, flags, id);
+    p[16..56].copyFrom(message);
+    return vmbus_ring_write(n.channel, borrow p[0] as *u8, p.length, spare);
+}
+
+/// Sends the RNDIS message of `length` bytes at physical address `pa`, inside one page.
+/// Safety: as sendNvs; the memory stays the host's until it completes packet `id`.
+@context(atomic)
+unsafe fn sendRndis(n: borrow Nic, channelKind: u32, pa: u64, length: u32, id: u64) -> bool {
+    var p: [u8; 80] = [0; 80];
+    descriptor(mut p[..], PKT_DATA_GPA_DIRECT, 40, 40 + NVS, PKT_FLAG_COMPLETION_REQUESTED, id);
+    put32(mut p[..], 20, 1); // one range: its length, its offset in the page, its page
+    put32(mut p[..], 24, length);
+    put32(mut p[..], 28, truncate<u32>(pa & 0xFFF));
+    put64(mut p[..], 32, pa >> 12);
+    put32(mut p[..], 40, NVS_RNDIS);
+    put32(mut p[..], 44, channelKind);
+    put32(mut p[..], 48, NO_SEND_SECTION);
+    return vmbus_ring_write(n.channel, borrow p[0] as *u8, p.length, n.spare);
+}
+
+/// Sends an NVS message, and waits for its answer when `answered`; false when the ring is full or none comes.
+/// Safety: from netvsc_start only (one at a time).
+unsafe fn tell(raw: *mut Nic, message: Slice<u8>, answered: bool) -> bool {
+    let n = Ptr.toBorrow(raw as *Nic);
+    n.nvsDone.storeWith(0, StoreOrdering.SequentiallyConsistent);
+    let lock = borrow mut Ptr.toBorrowMut(raw).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let sent = sendNvs(
+        n, PKT_DATA_INBAND, if (answered) PKT_FLAG_COMPLETION_REQUESTED else 0, if (answered) NVS_ID else 0, message, 0,
+    );
+    spin_unlock_irqrestore(lock, s);
+    return sent && (!answered || waitFor(borrow n.nvsDone));
+}
+
+/// Waits until `flag` is set; false after ten seconds.
+/// Safety: thread context.
+unsafe fn waitFor(flag: borrow AtomicU32) -> bool {
+    let deadline = clock_now_ns() + TIMEOUT_NS;
+    while (flag.loadWith(LoadOrdering.Acquire) == 0) {
+        if (clock_now_ns() > deadline) {
+            return false;
+        }
+        thread_sleep_ns(50000);
+    }
+    return true;
+}
+
+/// Runs an RNDIS request: `kind`, its words after the id, and `data` behind them. Its answer is then in `answer`; false
+/// when none came, or it says the request failed.
+/// Safety: from netvsc_start only (one at a time).
+unsafe fn ask(raw: *mut Nic, kind: u32, words: Slice<u32>, data: Slice<u8>) -> bool {
+    let n = Ptr.toBorrow(raw as *Nic);
+    let page = SliceMut.fromRaw(n.control, 256);
+    let length = 12 + 4 * words.length + data.length;
+    page.fill(0);
+    put32(page, 0, kind);
+    put32(page, 4, truncate<u32>(length));
+    put32(page, 8, kind); // the request's id: one is in hand at a time, and no two of a kind follow a lost one
+    for (i in 0..words.length) {
+        put32(page, 12 + 4 * i, words[i]);
+    }
+    page[12 + 4 * words.length..length].copyFrom(data);
+    n.controlSent.storeWith(0, StoreOrdering.SequentiallyConsistent);
+    n.request.storeWith(kind, StoreOrdering.SequentiallyConsistent);
+    let lock = borrow mut Ptr.toBorrowMut(raw).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let sent = sendRndis(n, RNDIS_CONTROL, n.controlPa, truncate<u32>(length), CONTROL_ID);
+    spin_unlock_irqrestore(lock, s);
+    if (!sent || !waitFor(borrow n.controlSent)) {
+        return false;
+    }
+    let deadline = clock_now_ns() + TIMEOUT_NS;
+    while (n.request.loadWith(LoadOrdering.Acquire) != 0) {
+        if (clock_now_ns() > deadline) {
+            return false;
+        }
+        thread_sleep_ns(50000);
+    }
+    return get32(n.answer[..], 0) == (kind | RNDIS_ANSWER) && get32(n.answer[..], 12) == 0;
+}
+
+/// Reads `out.length` bytes of the device's object `oid`; false if it gives fewer.
+/// Safety: as ask.
+unsafe fn query(raw: *mut Nic, oid: u32, out: SliceMut<u8>) -> bool {
+    // The request's words: the object, its input's length and offset (from the id, set although there is none: the
+    // host refuses the query otherwise), and a reserved one.
+    let words: [u32; 4] = [oid, 0, 20, 0];
+    if (!ask(raw, RNDIS_QUERY, words[..], [])) {
+        return false;
+    }
+    let n = Ptr.toBorrow(raw as *Nic);
+    let a = n.answer[..];
+    let length = get32(a, 16) as usize;
+    let at = (get32(a, 20) as usize).saturatingAdd(RNDIS_OFFSET_BASE);
+    if (length < out.length || at < 24 || at > a.length - out.length) {
+        return false;
+    }
+    out.copyFrom(a[at..at + out.length]);
+    return true;
+}
+
+// ---- Receiving ----
+
+/// A frame at `at` of the receive buffer, `length` bytes: copied into a cluster and handed up.
+/// Safety: the bytes lie inside the receive buffer; from the interrupt; netif_rx takes the packet.
+@context(irq)
+unsafe fn deliver(n: borrow Nic, at: usize, length: u32) {
+    let stats = borrow n.nif.stats;
+    if (n.open.loadWith(LoadOrdering.Acquire) == 0 || length < ETH_HEADER || length > FRAME_TAKEN) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    let m = m_getcl();
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    let b = Ptr.toBorrowMut(m);
+    SliceMut.fromRaw(b.data, length as usize).copyFrom(Slice.fromRaw(n.receive.add(at) as *u8, length as usize));
+    b.len = length;
+    b.pkt.len = length;
+    netif_rx(borrow n.nif as *netif as *mut netif, m);
+}
+
+/// One RNDIS message, `length` bytes at `at` of the receive buffer. The header is copied out first and then checked:
+/// the host can still write the buffer.
+/// Safety: the bytes lie inside the receive buffer; from the interrupt.
+@context(irq)
+unsafe fn message(raw: *mut Nic, at: usize, length: usize) {
+    let n = Ptr.toBorrow(raw as *Nic);
+    var h: [u8; 24] = [0; 24];
+    let have = if (length < h.length) length else h.length;
+    h[0..have].copyFrom(Slice.fromRaw(n.receive.add(at) as *u8, have));
+    let kind = get32(h[..], 0);
+    if (kind == RNDIS_PACKET) {
+        let from = (get32(h[..], 8) as usize).saturatingAdd(RNDIS_OFFSET_BASE);
+        let bytes = get32(h[..], 12);
+        if (from < RNDIS_PACKET_HEADER || from > length || bytes as usize > length - from) {
+            let stats = borrow n.nif.stats;
+            stats.rx_errors.fetchAdd(1);
+            return;
+        }
+        deliver(n, at + from, bytes);
+    } else if (kind == RNDIS_STATUS) {
+        let status = get32(h[..], 8);
+        if (status == STATUS_MEDIA_CONNECT || status == STATUS_MEDIA_DISCONNECT) {
+            n.link.storeWith(if (status == STATUS_MEDIA_CONNECT) 1 else 0, StoreOrdering.Release);
+            klog(
+                KLOG_INFO, "netvsc: %s: link %s\0".ptr as *CChar, borrow n.nif.name as *[u8; 8] as *CChar,
+                (if (status == STATUS_MEDIA_CONNECT) "up\0" else "down\0").ptr as *CChar,
+            );
+        }
+    } else if ((kind & RNDIS_ANSWER) != 0 && get32(h[..], 8) == n.request.loadWith(LoadOrdering.Acquire) &&
+        get32(h[..], 8) != 0) {
+        let into = Ptr.toBorrowMut(raw);
+        let take = if (length < into.answer.length) length else into.answer.length;
+        into.answer[..].fill(0);
+        into.answer[0..take].copyFrom(Slice.fromRaw(n.receive.add(at) as *u8, take));
+        n.request.storeWith(0, StoreOrdering.Release);
+    }
+}
+
+/// The pieces of the receive buffer that packet `id` names, each an RNDIS message; then they are given back.
+/// Safety: from netvsc_packet, for the packet at `start`.
+@context(irq)
+unsafe fn received(raw: *mut Nic, start: usize, offset: u32, total: u32, id: u64) {
+    let n = Ptr.toBorrow(raw as *Nic);
+    var word: [u8; 8] = [0; 8];
+    vmbus_ring_read(n.channel, start + 16, borrow mut word[0] as *mut u8, 8); // the buffer's id, and how many pieces
+    let pieces = get32(word[..], 4) as usize;
+    var type32: [u8; 4] = [0; 4];
+    if (offset + 4 <= total) {
+        vmbus_ring_read(n.channel, start + offset as usize, borrow mut type32[0] as *mut u8, 4);
+    }
+    if (get32(type32[..], 0) == NVS_RNDIS && offset >= 24 && pieces <= (offset as usize - 24) / 8) {
+        for (i in 0..pieces) {
+            vmbus_ring_read(n.channel, start + 24 + 8 * i, borrow mut word[0] as *mut u8, 8);
+            let length = get32(word[..], 0);
+            let at = get32(word[..], 4);
+            if (at <= RECEIVE_BYTES && length <= RECEIVE_BYTES - at && length >= 12) {
+                message(raw, at as usize, length as usize);
+            } else {
+                let stats = borrow n.nif.stats;
+                stats.rx_errors.fetchAdd(1);
+            }
+        }
+    }
+    var done: [u8; 40] = [0; 40];
+    put32(mut done[..], 0, NVS_RNDIS_DONE);
+    put32(mut done[..], 4, NVS_OK);
+    let lock = borrow mut Ptr.toBorrowMut(raw).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let sent = sendNvs(n, PKT_COMPLETION, 0, id, done[..], 0);
+    spin_unlock_irqrestore(lock, s);
+    if (!sent) {
+        // Never while the host keeps to the pieces it was given (`spare`): it has lost these ones.
+        let stats = borrow n.nif.stats;
+        stats.rx_errors.fetchAdd(1);
+    }
+}
+
+/// vmbus.cee's drain: the packet at `start` of the inbound ring, of type `kind` with transaction id `id`, `total` bytes
+/// with its data from `offset`.
+/// Safety: `nic` is what vmbus_channel_open was given; from the interrupt, one packet at a time.
+@export("netvsc_packet")
+@context(irq)
+unsafe fn packet(nic: *mut void, start: usize, kind: u32, offset: u32, total: u32, id: u64) {
+    let raw = nic as *mut Nic;
+    if (kind == PKT_XFER_PAGES) {
+        received(raw, start, offset, total, id);
+        return;
+    }
+    if (kind != PKT_COMPLETION as u32) {
+        return; // the host's notices: a table for channels not opened here, a pass-through adapter not asked for
+    }
+    let n = Ptr.toBorrow(raw as *Nic);
+    if (id == CONTROL_ID) {
+        n.controlSent.storeWith(1, StoreOrdering.Release);
+    } else if (id == NVS_ID) {
+        let into = Ptr.toBorrowMut(raw);
+        let bytes =
+            if ((total - offset) as usize > into.nvsAnswer.length) into.nvsAnswer.length else (total - offset) as usize;
+        into.nvsAnswer[..].fill(0);
+        vmbus_ring_read(n.channel, start + offset as usize, borrow mut into.nvsAnswer[0] as *mut u8, bytes);
+        n.nvsDone.storeWith(1, StoreOrdering.Release);
+    } else if (id != 0 && id <= TX_SLOTS as u64) {
+        slotBack(raw, truncate<u8>(id - 1));
+    }
+}
+
+// ---- Transmitting ----
+
+/// Gives transmit slot `i` back.
+/// Safety: `raw` is a live adapter; the slot was taken.
+@context(irq)
+unsafe fn slotBack(raw: *mut Nic, i: u8) {
+    let n = Ptr.toBorrowMut(raw);
+    let lock = borrow mut n.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    if (n.freeCount < TX_SLOTS) {
+        n.free[n.freeCount] = i;
+        n.freeCount += 1;
+    }
+    spin_unlock_irqrestore(lock, s);
+}
+
+/// The interface's transmit: the frame copied behind an RNDIS header into a free slot, and the slot named to the host.
+/// Consumes the packet on every path (netif.h).
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Nic, and a packet it gives up.
+@callback
+unsafe fn transmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let raw = Ptr.toBorrow(nif as *netif).priv as *mut Nic;
+    let rc = send(raw, m);
+    m_freem(m);
+    return rc;
+}
+
+/// Safety: as transmit; the packet stays the caller's.
+unsafe fn send(raw: *mut Nic, m: *mut mbuf) -> i32 {
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = Ptr.toBorrow(b as *mbuf);
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > FRAME_MAX) {
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    let n = Ptr.toBorrowMut(raw);
+    if (n.link.loadWith(LoadOrdering.Acquire) == 0) {
+        return -ENETUNREACH;
+    }
+    let lock = borrow mut n.lock as *mut spinlock_t;
+    var s = spin_lock_irqsave(lock);
+    if (n.freeCount == 0) {
+        spin_unlock_irqrestore(lock, s);
+        return -ENOBUFS;
+    }
+    n.freeCount -= 1;
+    let i = n.free[n.freeCount];
+    spin_unlock_irqrestore(lock, s);
+    let page = SliceMut.fromRaw(n.slots[i as usize], PAGE);
+    page[0..RNDIS_PACKET_HEADER].fill(0);
+    let length = truncate<u32>(RNDIS_PACKET_HEADER) + total;
+    put32(page, 0, RNDIS_PACKET);
+    put32(page, 4, length);
+    put32(page, 8, truncate<u32>(RNDIS_PACKET_HEADER - RNDIS_OFFSET_BASE));
+    put32(page, 12, total);
+    var at = RNDIS_PACKET_HEADER;
+    b = m;
+    while (!b.isNull()) {
+        let part = Ptr.toBorrow(b as *mbuf);
+        let bytes = part.len as usize;
+        if (bytes > 0) {
+            page[at..at + bytes].copyFrom(Slice.fromRaw(part.data as *u8, bytes));
+            at += bytes;
+        }
+        b = part.next;
+    }
+    s = spin_lock_irqsave(lock);
+    let sent = sendRndis(Ptr.toBorrow(raw as *Nic), RNDIS_DATA, n.slotPa[i as usize], length, i as u64 + 1);
+    spin_unlock_irqrestore(lock, s);
+    if (!sent) {
+        slotBack(raw, i);
+        return -ENOBUFS;
+    }
+    return 0;
+}
+
+/// Frames the host has not yet taken, of TX_SLOTS (a statistic).
+/// Safety: as transmit; `capacity` is the caller's.
+@callback
+unsafe fn pending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    capacity.write(truncate<u32>(TX_SLOTS));
+    let n = Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Nic);
+    return truncate<u32>(TX_SLOTS - n.freeCount);
+}
+
+/// The interface's release: never called, since an adapter is never unregistered.
+/// Safety: none needed.
+@callback
+unsafe fn release(nif: *mut netif) {
+    let _ = nif;
+}
+
+static OPS: netif_ops = netif_ops { transmit: transmit, release: release, tx_pending: pending };
+
+// ---- Setting up ----
+
+/// The NVS side: the version, what the adapter is asked for, and the receive buffer. False if the host refuses.
+/// Safety: from netvsc_start, the channel open.
+unsafe fn startNvs(raw: *mut Nic, relid: u32) -> bool {
+    let n = Ptr.toBorrow(raw as *Nic);
+    var version = 0u32;
+    for (v in NVS_VERSIONS) {
+        var m: [u8; 40] = [0; 40];
+        put32(mut m[..], 0, NVS_INIT);
+        put32(mut m[..], 4, v);
+        put32(mut m[..], 8, v);
+        if (!tell(raw, m[..], true)) {
+            return false;
+        }
+        if (get32(n.nvsAnswer[..], 0) == NVS_INIT_DONE && get32(n.nvsAnswer[..], 12) == NVS_OK) {
+            version = v;
+            break;
+        }
+    }
+    if (version == 0) {
+        klog(KLOG_WARN, "netvsc: channel %u: the host takes no protocol this driver has\0".ptr as *CChar, relid);
+        return false;
+    }
+    var config: [u8; 40] = [0; 40]; // no features: no pass-through adapter, no joined segments, no VLAN tags
+    put32(mut config[..], 0, NVS_NDIS_CONFIG);
+    put32(mut config[..], 4, FRAME_MAX);
+    var ndis: [u8; 40] = [0; 40];
+    put32(mut ndis[..], 0, NVS_NDIS_VERSION);
+    put32(mut ndis[..], 4, 6);
+    put32(mut ndis[..], 8, if (version > 0x40000) 30 else 1); // NDIS 6.30, or 6.1 to an older host
+    if (!tell(raw, config[..], false) || !tell(raw, ndis[..], false)) {
+        return false;
+    }
+    var pa: u64 = 0;
+    {
+        let into = Ptr.toBorrowMut(raw);
+        into.receive = dma_alloc(
+            0 as *mut device,
+            RECEIVE_PAGES * PAGE,
+            borrow mut pa as *mut u64,
+            DMA_ZERO,
+        ) as *mut u8;
+    }
+    if (n.receive.isNull()) {
+        klog(KLOG_WARN, "netvsc: channel %u: no memory for the receive buffer\0".ptr as *CChar, relid);
+        return false;
+    }
+    let handle = vmbus_gpadl(relid, pa, RECEIVE_PAGES);
+    if (handle == 0) {
+        return false;
+    }
+    var buffer: [u8; 40] = [0; 40];
+    put32(mut buffer[..], 0, NVS_RECEIVE_BUFFER);
+    put32(mut buffer[..], 4, handle);
+    put16(mut buffer[..], 8, RECEIVE_BUFFER_ID);
+    if (!tell(raw, buffer[..], true)) {
+        return false;
+    }
+    let a = n.nvsAnswer[..];
+    // The answer: its status, how many sections, then a section's start, a piece's size, and how many pieces.
+    if (get32(a, 0) != NVS_RECEIVE_BUFFER_DONE || get32(a, 4) != NVS_OK || get32(a, 8) != 1) {
+        klog(KLOG_WARN, "netvsc: channel %u: the host refused the receive buffer\0".ptr as *CChar, relid);
+        return false;
+    }
+    let spare = (get32(a, 20) as usize).saturatingMul(ANSWER_BYTES);
+    if (spare > (RING_PAGES - 1) * PAGE / 2) {
+        klog(KLOG_WARN, "netvsc: channel %u: a receive buffer in %u pieces\0".ptr as *CChar, relid, get32(a, 20));
+        return false;
+    }
+    let into = Ptr.toBorrowMut(raw);
+    into.spare = spare;
+    return true;
+}
+
+/// Names the interface: the first free ethN, as the other drivers do.
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+unsafe fn pickName(nif: borrow mut netif) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = netif_find(borrow name as *[u8; 8] as *CChar);
+        if (taken.isNull()) {
+            nif.name = name;
+            return;
+        }
+        kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject);
+    }
+}
+
+/// The adapter's memory: the control page and the transmit slots. False when it is short.
+/// Safety: `n` is new.
+unsafe fn allocate(n: borrow mut Nic) -> bool {
+    n.control = dma_alloc(0 as *mut device, PAGE, borrow mut n.controlPa as *mut u64, DMA_ZERO) as *mut u8;
+    if (n.control.isNull()) {
+        return false;
+    }
+    for (i in 0..TX_SLOTS) {
+        n.slots[i] = dma_alloc(0 as *mut device, PAGE, borrow mut n.slotPa[i] as *mut u64, DMA_ZERO) as *mut u8;
+        if (n.slots[i].isNull()) {
+            return false;
+        }
+        n.free[i] = truncate<u8>(i);
+    }
+    n.freeCount = TX_SLOTS;
+    return true;
+}
+
+/// netvsc_start: brings up the network adapter on channel `relid` and registers its interface. A failure is logged and
+/// leaves the machine without that adapter; its memory stays allocated, since the host may still know of it.
+/// Safety: from vmbus_init, on the SynIC's CPU.
+@export("netvsc_start")
+unsafe fn start(relid: u32, connection: u32) {
+    let raw = kzalloc(layoutOf<Nic>().size) as *mut Nic;
+    if (raw.isNull()) {
+        return;
+    }
+    let n = Ptr.toBorrowMut(raw);
+    spinlock_init(borrow mut n.lock as *mut spinlock_t, "netvsc\0".ptr as *CChar);
+    if (!allocate(n)) {
+        klog(KLOG_WARN, "netvsc: channel %u: no memory\0".ptr as *CChar, relid);
+        return;
+    }
+    n.channel = vmbus_channel_open(relid, connection, RING_PAGES, raw as *mut void);
+    if (n.channel.isNull()) {
+        return;
+    }
+    let init: [u32; 3] = [1, 0, 0x4000]; // RNDIS 1.0, and the longest message this side sends
+    if (!startNvs(raw, relid) || !ask(raw, RNDIS_INITIALIZE, init[..], [])) {
+        klog(KLOG_WARN, "netvsc: channel %u: the adapter did not initialise\0".ptr as *CChar, relid);
+        return;
+    }
+    var mac: [u8; 6] = [0; 6];
+    var word: [u8; 4] = [0; 4];
+    if (!query(
+        raw,
+        OID_PERMANENT_ADDRESS,
+        mut mac[..],
+    ) || (mac[0] & 1) != 0 || !query(raw, OID_MEDIA_STATUS, mut word[..])) {
+        klog(KLOG_WARN, "netvsc: channel %u: no station address or link state\0".ptr as *CChar, relid);
+        return;
+    }
+    n.link.storeWith(if (get32(word[..], 0) == 0) 1 else 0, StoreOrdering.Release);
+    var speed = 0u32;
+    if (query(raw, OID_LINK_SPEED, mut word[..])) {
+        speed = get32(word[..], 0) / 10000;
+    }
+    put32(mut word[..], 0, FILTER);
+    let filter: [u32; 4] = [OID_PACKET_FILTER, 4, 20, 0];
+    if (!ask(raw, RNDIS_SET, filter[..], word[..])) {
+        klog(KLOG_WARN, "netvsc: channel %u: the packet filter was refused\0".ptr as *CChar, relid);
+        return;
+    }
+    n.nif.mac = mac;
+    pickName(mut n.nif);
+    n.nif.mtu = MTU;
+    n.nif.ops = borrow OPS as *netif_ops;
+    n.nif.priv = raw as *mut void;
+    n.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    n.nif.caps = 0;               // no offloads
+    let up = n.link.loadWith(LoadOrdering.Acquire) != 0;
+    klog(
+        KLOG_INFO, "netvsc: channel %u is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, link %s, %u Mb/s\0".ptr as *CChar, relid,
+        borrow n.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        mac[4] as u32, mac[5] as u32, (if (up) "up\0" else "down\0").ptr as *CChar, speed,
+    );
+    let nif = borrow mut n.nif as *mut netif;
+    let rc = netif_register(nif);
+    if (rc != 0) {
+        klog(KLOG_WARN, "netvsc: channel %u: netif_register (%d)\0".ptr as *CChar, relid, rc);
+        return;
+    }
+    n.open.storeWith(1, StoreOrdering.Release);
+    netif_set_up(nif, true);
+}

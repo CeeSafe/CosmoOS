@@ -20,6 +20,6 @@ framework in `kernel/device/`. Drivers contain no generic bus logic.
   (`docs/drivers/e1000e/`), and two gigabit cards in CeeSafe, `alx` (Killer
   E2200) and `rtl8168` (Realtek). `network/README.md`.
 - `usb/`: the `xhci` module (USB core and controller driver) and the `usb_storage` module: the first bus whose devices arrive, leave and have a parent. `docs/drivers/usb/`.
-- `vmbus/`: Hyper-V's VMBus and its SCSI disks (storvsc), in CeeSafe, in the
-  kernel image; `vmbus_init` runs at `bootfs_disks_ready`. `docs/drivers/vmbus/`.
+- `vmbus/`: Hyper-V's VMBus, its SCSI disks (storvsc) and its network
+  adapters (netvsc), in CeeSafe, in the kernel image; `vmbus_init` runs at `bootfs_disks_ready`. `docs/drivers/vmbus/`.
 - `storage/`: the `ahci` module: SATA disks through an AHCI host bus adapter, one blkdev per port (`ahci0p1`), the controller as the DMA device. `docs/drivers/ahci/`.

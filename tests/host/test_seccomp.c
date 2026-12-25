@@ -24,7 +24,7 @@
 bool seccomp_try(const uint64_t *code, size_t n, uint16_t *ways, const uint32_t *data, uint32_t *out);
 int64_t seccomp_call(uint32_t operation, uint32_t flags, uint64_t argument);
 int64_t seccomp_mode(void);
-bool seccomp_enter(struct thread *me, uint64_t nr, const uint64_t *args, const void *frame, int64_t *rc);
+bool seccomp_enter(struct thread *me, uint64_t *nr, uint64_t *args, const void *frame, int64_t *rc);
 
 /* struct sock_filter, as the word the kernel reads. */
 #define I(code, jt, jf, k) ((uint64_t)(uint16_t)(code) | (uint64_t)(jt) << 16 | (uint64_t)(jf) << 24 | (uint64_t)(uint32_t)(k) << 32)
@@ -65,6 +65,18 @@ void kfree(void *p)
 {
     g_live -= p != NULL;
     free(p);
+}
+/* ptrace.cee's: whether a tracer that asked for it saw the call, and what it made of it. */
+static int g_tracer;                /* 0 for none, 1 lets the call go, 2 answers it itself */
+static uint32_t g_traced;
+bool trace_seccomp(struct thread *me, uint32_t message, uint64_t *nr, uint64_t *args, int64_t *answer, bool *goes)
+{
+    (void)me, (void)nr, (void)args;
+    g_traced = message;
+    *goes = g_tracer == 1;
+    if (g_tracer == 2)
+        *answer = 77;
+    return g_tracer != 0;
 }
 int copy_from_user(void *dst, uint64_t src, size_t len)
 {
@@ -128,7 +140,7 @@ static int64_t give(uint64_t *code, size_t n, uint32_t flags)
 
 /* A call of the current thread's: 0 for one that goes ahead, 1 with its answer in g_rc, 2 when the thread ends. */
 static int64_t g_rc;
-static const uint64_t g_args[6] = { 0x1111222233334444ull, 5, 6, 7, 8, 9 };
+static uint64_t g_args[6] = { 0x1111222233334444ull, 5, 6, 7, 8, 9 };
 static int call(uint64_t nr)
 {
     struct arch_user_regs regs;
@@ -137,7 +149,7 @@ static int call(uint64_t nr)
     g_rc = 0;
     if (setjmp(g_gone) != 0)
         return 2;
-    return !seccomp_enter(g_cur, nr, g_args, &regs, &g_rc);
+    return !seccomp_enter(g_cur, &nr, g_args, &regs, &g_rc);
 }
 
 /* -1 when the program is refused, else what it answers. */
@@ -233,6 +245,13 @@ static void test_calls(void)
     /* The strictest of several, whichever came first; of two alike, the later one's data. */
     uint64_t later[] = { RET(ERRNO | 2) }, trace[] = { RET(TRACE) }, big[] = { RET(ERRNO | 0xffff) };
     EXPECT(give(trace, 1, 0) == 0 && call(40) == 1 && g_rc == -ENOSYS && call(39) == 1 && g_rc == -13);
+    uint64_t traced[] = { RET(TRACE | 0x1234) };
+    EXPECT(give(traced, 1, 0) == 0);
+    g_tracer = 1;
+    EXPECT(call(40) == 0 && g_traced == 0x1234 && call(39) == 1 && g_rc == -13);
+    g_tracer = 2;
+    EXPECT(call(40) == 1 && g_rc == 77);
+    g_tracer = 0;
     EXPECT(give(later, 1, 0) == 0 && call(39) == 1 && g_rc == -2);
     EXPECT(give(big, 1, 0) == 0 && call(39) == 1 && g_rc == -4095);
     EXPECT(g_kill == 0 && g_thread_exit == 0 && g_sent == 0);

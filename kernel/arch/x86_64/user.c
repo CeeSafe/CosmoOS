@@ -197,6 +197,12 @@ void arch_user_regs_set_sp(struct arch_user_regs *r, uintptr_t sp) { r->rsp = sp
 void arch_user_regs_set_result(struct arch_user_regs *r, int64_t v) { r->rax = (uint64_t)v; }
 int64_t arch_user_regs_result(const struct arch_user_regs *r) { return (int64_t)r->rax; }
 
+void arch_user_regs_step(struct arch_user_regs *r, bool on)
+{
+    thread_current()->single_step = on;
+    r->rflags = on ? r->rflags | RFLAGS_TF : r->rflags & ~(uint64_t)RFLAGS_TF;
+}
+
 void arch_user_regs_restart_syscall(struct arch_user_regs *r, uint64_t nr, uint64_t arg0)
 {
     r->rax = nr;
@@ -215,7 +221,7 @@ void arch_user_regs_init_thread(struct arch_user_regs *r, uintptr_t entry, uintp
 
 void arch_user_regs_sanitize(struct arch_user_regs *r)
 {
-    r->rflags = (r->rflags & X86_RFLAGS_USER_MASK) | X86_RFLAGS_FIXED;
+    r->rflags = (r->rflags & (X86_RFLAGS_USER_MASK | (thread_current()->single_step ? RFLAGS_TF : 0))) | X86_RFLAGS_FIXED;
     /* IRETQ to a non-canonical rip raises #GP in the kernel; a kernel-half
      * rip would be a user fault at a kernel address. Both become a user
      * fault at 0 instead (SIGSEGV), the register file otherwise intact. */

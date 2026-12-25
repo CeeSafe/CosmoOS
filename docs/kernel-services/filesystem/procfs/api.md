@@ -11,7 +11,7 @@ off one.
 | --- | --- | --- |
 | `/proc` | dir | `.`, `..`, `self`, `net`, `sys`, the system files, and one directory per visible pid |
 | `/proc/self` | symbolic link | to the reading process's directory: `readlink` answers its pid, relative |
-| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root`, `maps`, `statm`, `comm`, `mounts` |
+| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root`, `maps`, `statm`, `comm`, `mounts`, `auxv` |
 | `/proc/<pid>/fd` | dir, 0500 | one symbolic link per open handle, named by its number (roadmap M4) |
 | `/proc/<pid>/fd/<n>` | symbolic link | what the handle is: a terminal by its path (`/dev/console`, `/dev/tty`, `/dev/ptmx`, `/dev/pts/N`), a directory by the path it was opened by, else `file:[ino]` or `<kind>:[address]` |
 | `/proc/<pid>/status` | file, 0444 | Linux's `Key:\tvalue` lines, then this kernel's own, below |
@@ -19,6 +19,7 @@ off one.
 | `/proc/<pid>/stat` | file, 0444 | Linux's record (proc(5)) through field 44: pid, `(name)`, state `R`, `S`, `T` or `Z`, ppid, pgid, sid, tty_nr (Linux's number for the session's controlling terminal: the console 5,1, `/dev/pts/N` 136,N; 0 for none), tpgid (its foreground group, -1 for none), utime, stime, cutime and cstime (the CPU time's user/system split, the process's and its waited-for children's), priority (20 + nice) and nice, num_threads, starttime, vsize (bytes) and rss (pages) of the process's space (0 once it is gone), processor; times in 1/100 s; page faults 0 |
 | `/proc/<pid>/cmdline` | file, 0444 | argv, each string NUL-terminated, the first 256 bytes |
 | `/proc/<pid>/environ` | file, 0444, the process's own (P5 at the open is the rule) | envp as exec gave it, each string NUL-terminated, the first 4095 bytes; opened only under P5 (`EACCES` otherwise); its size is 0 until opened |
+| `/proc/<pid>/auxv` | file, 0444, opened only under P5 | the auxiliary vector the program was started with, as the words on its stack, the `AT_NULL` pair last |
 | `/proc/<pid>/cwd` | symbolic link | the working directory's path; under P5 (`EACCES`); `ENOENT` for an exited process or one whose root or mounts are not the reader's |
 | `/proc/<pid>/root` | symbolic link | `/`; the same rules |
 | `/proc/<pid>/exe` | symbolic link | the executable's traversed name from its exec (`/bin/sh` is `/bin/busybox`); the same rules, and `ENOENT` for an image from the boot archive |
@@ -75,7 +76,7 @@ pid that fails it is `ENOENT` rather than `EACCES`.
 | --- | --- |
 | `ENOENT` | a name not in the table above; a pid that does not exist or that the caller may not see |
 | `ESRCH` | opening a file of a process that has already exited |
-| `EACCES` | opening `environ` or `maps`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
+| `EACCES` | opening `environ`, `auxv` or `maps`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
 | `EINVAL` | mounting with a block device |
 | `ENOMEM` | no memory for a vnode or a listing |
 

@@ -19,9 +19,11 @@
 //     CD-ROM becomes a blkdev `sd<letter>`. Requests are SCSI READ/WRITE/SYNCHRONIZE CACHE through 32 slots, each
 //     with a 64 KiB bounce buffer (physically contiguous, so one page-number range describes it); completions arrive
 //     on SINT2 and complete the bio from the interrupt.
+//   - netvsc: every network adapter offer (class f8615163-df3e-46c5-913f-f2d2f965ed0e) goes to netvsc.cee, which uses
+//     the channel functions this file exports (vmbus_channel_open and those after it).
 //
 // The protocol's constants and layouts are Hyper-V's (its Top Level Functional Specification and the open VMBus
-// headers); nothing here is specific to one host build. Network adapters (netvsc) are not handled yet.
+// headers); nothing here is specific to one host build.
 
 @header("kernel/vmm.h", "kernel/dma.h", "kernel/timer.h", "kernel/thread.h", "kernel/percpu.h")
 extern "C" {
@@ -85,6 +87,13 @@ extern "C" {
     fn kzalloc(size: usize) -> *mut void;
 }
 
+// drivers/vmbus/netvsc.cee: a network adapter's channel, and a packet that came on it.
+extern "C" {
+    fn netvsc_start(relid: u32, connection: u32);
+    @effects()
+    fn netvsc_packet(nic: *mut void, start: usize, kind: u32, offset: u32, total: u32, id: u64);
+}
+
 // The assembly of kernel/arch/*/hvcall.S: on x86-64 the instructions, on AArch64 stubs (CPUID answers zeros, so no
 // Hyper-V is found and nothing else is called).
 extern "C" {
@@ -143,6 +152,7 @@ const MSG_ALLOFFERS_DELIVERED: u32 = 4;
 const MSG_OPENCHANNEL: u32 = 5;
 const MSG_OPENCHANNEL_RESULT: u32 = 6;
 const MSG_GPADL_HEADER: u32 = 8;
+const MSG_GPADL_BODY: u32 = 9;
 const MSG_GPADL_CREATED: u32 = 10;
 const MSG_INITIATE_CONTACT: u32 = 14;
 const MSG_VERSION_RESPONSE: u32 = 15;
@@ -157,7 +167,10 @@ const MAX_RELID: usize = 256;
 
 // ---- Ring buffers ----
 
-const RING_PAGES: usize = 8; // each direction: a header page and 28 KiB of data
+const RING_PAGES: usize = 8; // storvsc's, each direction: a header page and 28 KiB of data
+/// The page numbers one GPADL_HEADER and one GPADL_BODY hold.
+const GPADL_HEADER_PAGES: usize = 26;
+const GPADL_BODY_PAGES: usize = 28;
 const PKT_DATA_INBAND: u16 = 6;
 const PKT_DATA_GPA_DIRECT: u16 = 9;
 const PKT_COMPLETION: u16 = 11;
@@ -166,7 +179,43 @@ const PKT_FLAG_COMPLETION_REQUESTED: u16 = 1;
 // ---- storvsc ----
 
 /// The SCSI controller's class, as its GUID's bytes (ba6163d9-04a1-4d29-b605-72e2ffb1dc7f).
-const SCSI_CLASS: [u8; 16] = [0xd9, 0x63, 0x61, 0xba, 0xa1, 0x04, 0x29, 0x4d, 0xb6, 0x05, 0x72, 0xe2, 0xff, 0xb1, 0xdc, 0x7f];
+const SCSI_CLASS: [u8; 16] = [
+    0xd9,
+    0x63,
+    0x61,
+    0xba,
+    0xa1,
+    0x04,
+    0x29,
+    0x4d,
+    0xb6,
+    0x05,
+    0x72,
+    0xe2,
+    0xff,
+    0xb1,
+    0xdc,
+    0x7f,
+];
+/// The network adapter's (f8615163-df3e-46c5-913f-f2d2f965ed0e).
+const NET_CLASS: [u8; 16] = [
+    0x63,
+    0x51,
+    0x61,
+    0xf8,
+    0x3e,
+    0xdf,
+    0xc5,
+    0x46,
+    0x91,
+    0x3f,
+    0xf2,
+    0xd2,
+    0xf9,
+    0x65,
+    0xed,
+    0x0e,
+];
 const VSTOR_COMPLETE_IO: u32 = 1;
 const VSTOR_EXECUTE_SRB: u32 = 3;
 const VSTOR_BEGIN_INITIALIZATION: u32 = 7;
@@ -233,8 +282,19 @@ static mut BUS: Bus = Bus {
     nOffers: 0,
 };
 
-/// The open storage controllers by relid, for the interrupt: set before a channel is opened, never cleared.
-static mut CONTROLLERS: [*mut Controller; 256] = [0 as *mut Controller; 256];
+/// One open channel: its rings, each `pages` pages with the header page first, and whose it is. A channel is never
+/// closed.
+@repr(C)
+struct Channel {
+    connection: u32;
+    ring: *mut u8; // the outbound ring's pages, then the inbound ring's
+    pages: usize;
+    controller: *mut Controller; // storvsc's, or null
+    nic: *mut void;              // netvsc's, when there is no controller
+}
+
+/// The open channels by relid, for the interrupt: set before a channel is opened, never cleared.
+static mut CHANNELS: [*mut Channel; 256] = [0 as *mut Channel; 256];
 
 static mut MSI: irq_msi_msg = irq_msi_msg { addr: 0, data: 0 };
 /// CPUID's EAX, EBX, ECX and EDX, for hypervPresent.
@@ -254,12 +314,10 @@ struct Slot {
     completing: bool;
 }
 
-/// A storage controller: its channel, its rings, its request slots, and the synchronous request's answer.
+/// A storage controller: its channel, its request slots, and the synchronous request's answer.
 @repr(C)
 struct Controller {
-    relid: u32;
-    connection: u32;
-    ring: *mut u8; // the outbound ring's pages, then the inbound ring's
+    channel: Channel;
     lock: spinlock_t; // the outbound ring and the slots
     slots: [Slot; 32];
     syncDone: AtomicU32;
@@ -334,13 +392,20 @@ unsafe fn hypervPresent() -> bool {
 
 /// A page of DMA memory below 4 GiB, zeroed, and its physical address; null when memory is short.
 /// Safety: thread context.
-unsafe fn pages(count: usize, pa: *mut u64) -> *mut u8 => dma_alloc(0 as *mut device, count * PAGE, pa, DMA_ZERO) as *mut u8;
+unsafe fn pages(count: usize, pa: *mut u64) -> *mut u8 =>
+    dma_alloc(0 as *mut device, count * PAGE, pa, DMA_ZERO) as *mut u8;
 
 /// Enables the hypercall page; false if the hypervisor does not take it.
 /// Safety: thread context, once.
 unsafe fn enableHypercalls() -> bool {
     var pa: u64 = 0;
-    if (!vm_query(hv_hypercall_page() as usize, borrow mut pa as *mut u64, 0 as *mut u32, 0 as *mut vm_cache, 0 as *mut usize)) {
+    if (!vm_query(
+        hv_hypercall_page() as usize,
+        borrow mut pa as *mut u64,
+        0 as *mut u32,
+        0 as *mut vm_cache,
+        0 as *mut usize,
+    )) {
         return false;
     }
     hv_wrmsr(MSR_GUEST_OS_ID, GUEST_OS_ID);
@@ -442,6 +507,7 @@ unsafe fn keepOffer(m: Slice<u8>) {
 /// Connects to the host: the newest protocol it takes, then every offer. False if it answers none.
 /// Safety: from vmbus_init, on the SynIC's CPU; the monitor pages are given.
 unsafe fn connect(monitor1: u64, monitor2: u64) -> bool {
+    BUS.nOffers = 0;
     var m: [u8; 240] = [0; 240];
     var accepted = 0u32;
     for (version in VERSIONS) {
@@ -488,46 +554,102 @@ unsafe fn connect(monitor1: u64, monitor2: u64) -> bool {
     return true;
 }
 
-/// Gives the host `count` pages from `pa` as one GPADL (at most 26: they fit GPADL_HEADER alone) and opens channel
-/// `relid` on them, the first `outbound` pages the guest's ring; false if the host refuses either.
+/// Gives the host `count` pages from `pa`, for channel `relid`, as one GPADL: its handle, or 0 if the host refuses it.
+/// The first 26 page numbers go in GPADL_HEADER and the rest, 28 at a time, in GPADL_BODY messages.
 /// Safety: from vmbus_init, on the SynIC's CPU.
-unsafe fn openChannel(relid: u32, pa: u64, count: usize, outbound: usize) -> bool {
-    let gpadl = BUS.nextGpadl;
+@export("vmbus_gpadl")
+unsafe fn gpadl(relid: u32, pa: u64, count: usize) -> u32 {
+    let handle = BUS.nextGpadl;
     BUS.nextGpadl += 1;
+    let first = if (count > GPADL_HEADER_PAGES) GPADL_HEADER_PAGES else count;
     var h: [u8; 240] = [0; 240];
     put32(mut h[..], 0, MSG_GPADL_HEADER);
     put32(mut h[..], 8, relid);
-    put32(mut h[..], 12, gpadl);
+    put32(mut h[..], 12, handle);
     put16(mut h[..], 16, truncate<u16>(8 + 8 * count)); // the range's length in bytes
-    put16(mut h[..], 18, 1); // one range
+    put16(mut h[..], 18, 1);                            // one range
     put32(mut h[..], 20, truncate<u32>(count * PAGE));
     put32(mut h[..], 24, 0);
-    for (i in 0..count) {
+    for (i in 0..first) {
         put64(mut h[..], 28 + 8 * i, (pa >> 12) + i as u64);
     }
-    if (postMessage(h[0..28 + 8 * count]) != 0) {
-        return false;
+    if (postMessage(h[0..28 + 8 * first]) != 0) {
+        return 0;
+    }
+    var given = first;
+    var number = 1u32;
+    while (given < count) {
+        let n = if (count - given > GPADL_BODY_PAGES) GPADL_BODY_PAGES else count - given;
+        var b: [u8; 240] = [0; 240];
+        put32(mut b[..], 0, MSG_GPADL_BODY);
+        put32(mut b[..], 8, number);
+        put32(mut b[..], 12, handle);
+        for (i in 0..n) {
+            put64(mut b[..], 16 + 8 * i, (pa >> 12) + (given + i) as u64);
+        }
+        if (postMessage(b[0..16 + 8 * n]) != 0) {
+            return 0;
+        }
+        given += n;
+        number += 1;
     }
     var m: [u8; 240] = [0; 240];
-    if (!expect(MSG_GPADL_CREATED, mut m[..]) || get32(m[..], 12) != gpadl || get32(m[..], 16) != 0) {
-        klog(KLOG_WARN, "vmbus: channel %u: the host refused its ring's GPADL\0".ptr as *CChar, relid);
+    if (!expect(MSG_GPADL_CREATED, mut m[..]) || get32(m[..], 12) != handle || get32(m[..], 16) != 0) {
+        klog(KLOG_WARN, "vmbus: channel %u: the host refused a GPADL\0".ptr as *CChar, relid);
+        return 0;
+    }
+    return handle;
+}
+
+/// Allocates `ch`'s rings, `ch.pages` pages each way, gives them to the host and opens channel `relid` on them; false
+/// if memory is short or the host refuses. The owner's fields are set, since a packet may come at once.
+/// Safety: from vmbus_init, on the SynIC's CPU; `ch` is never freed.
+unsafe fn openChannel(ch: *mut Channel, relid: u32) -> bool {
+    let c = Ptr.toBorrowMut(ch);
+    if (relid as usize >= MAX_RELID) {
+        return false;
+    }
+    var pa: u64 = 0;
+    c.ring = pages(2 * c.pages, borrow mut pa as *mut u64);
+    if (c.ring.isNull()) {
+        return false; // the owner's memory is kept: a few pages, at boot
+    }
+    CHANNELS[relid as usize] = ch;
+    let handle = gpadl(relid, pa, 2 * c.pages);
+    if (handle == 0) {
         return false;
     }
     var o: [u8; 148] = [0; 148];
     put32(mut o[..], 0, MSG_OPENCHANNEL);
     put32(mut o[..], 8, relid);
     put32(mut o[..], 12, relid); // the open id
-    put32(mut o[..], 16, gpadl);
+    put32(mut o[..], 16, handle);
     put32(mut o[..], 20, BUS.vp);
-    put32(mut o[..], 24, truncate<u32>(outbound)); // the page the host's ring starts at
+    put32(mut o[..], 24, truncate<u32>(c.pages)); // the page the host's ring starts at
     if (postMessage(o[..]) != 0) {
         return false;
     }
+    var m: [u8; 240] = [0; 240];
     if (!expect(MSG_OPENCHANNEL_RESULT, mut m[..]) || get32(m[..], 8) != relid || get32(m[..], 16) != 0) {
         klog(KLOG_WARN, "vmbus: channel %u: the host refused to open it\0".ptr as *CChar, relid);
         return false;
     }
     return true;
+}
+
+/// A channel of its own for a network adapter, with rings of `ringPages` pages each way, opened; null if that fails.
+/// Safety: as openChannel; `nic` outlives the channel, which is never closed.
+@export("vmbus_channel_open")
+unsafe fn channelOpen(relid: u32, connection: u32, ringPages: usize, nic: *mut void) -> *mut void {
+    let ch = kzalloc(layoutOf<Channel>().size) as *mut Channel;
+    if (ch.isNull()) {
+        return 0 as *mut void;
+    }
+    let c = Ptr.toBorrowMut(ch);
+    c.connection = connection;
+    c.pages = ringPages;
+    c.nic = nic;
+    return if (openChannel(ch, relid)) ch as *mut void else 0 as *mut void;
 }
 
 // ---- Ring buffers ----
@@ -559,22 +681,29 @@ unsafe fn ringGet(data: *u8, size: usize, at: usize, out: SliceMut<u8>) {
     }
 }
 
-/// Writes one packet (`packet`, a multiple of 8 bytes) to the controller's outbound ring and signals the host; false
-/// if the ring has no room.
-/// Safety: `c` is a live controller whose lock the caller holds.
+/// The free bytes of a channel's outbound ring; 0 when the host has left its index in no sense.
+/// Safety: `ch` is an open channel whose owner's lock the caller holds.
 @context(atomic)
-unsafe fn ringWrite(c: *mut Controller, packet: Slice<u8>) -> bool {
-    let ctl = Ptr.toBorrow(c as *Controller);
-    let header = ctl.ring;
-    let data = header.add(PAGE);
-    let size = (RING_PAGES - 1) * PAGE;
-    let write = Ptr.toBorrow(header as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
-    let read = Ptr.toBorrow(header.add(4) as *AtomicU32).loadWith(LoadOrdering.Acquire) as usize;
+unsafe fn ringRoom(ch: borrow Channel) -> usize {
+    let size = (ch.pages - 1) * PAGE;
+    let write = Ptr.toBorrow(ch.ring as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
+    let read = Ptr.toBorrow(ch.ring.add(4) as *AtomicU32).loadWith(LoadOrdering.Acquire) as usize;
     if (write >= size || read >= size) {
-        return false;
+        return 0;
     }
-    let free = if (write >= read) size - (write - read) else read - write;
-    if (packet.length + 8 >= free) {
+    return if (write >= read) size - (write - read) else read - write;
+}
+
+/// Writes one packet (`packet`, a multiple of 8 bytes) to a channel's outbound ring and signals the host; false if
+/// fewer than `spare` bytes would be left of it.
+/// Safety: `ch` is an open channel whose owner's lock the caller holds.
+@context(atomic)
+unsafe fn ringWrite(ch: borrow Channel, packet: Slice<u8>, spare: usize) -> bool {
+    let header = ch.ring;
+    let data = header.add(PAGE);
+    let size = (ch.pages - 1) * PAGE;
+    let write = Ptr.toBorrow(header as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
+    if (packet.length + 8 + spare >= ringRoom(ch)) {
         return false;
     }
     var at = ringPut(data, size, write, packet);
@@ -582,8 +711,25 @@ unsafe fn ringWrite(c: *mut Controller, packet: Slice<u8>) -> bool {
     put64(mut trailer[..], 0, (write as u64) << 32);
     at = ringPut(data, size, at, trailer[..]);
     Ptr.toBorrow(header as *AtomicU32).storeWith(truncate<u32>(at), StoreOrdering.SequentiallyConsistent);
-    signal(ctl.connection);
+    signal(ch.connection);
     return true;
+}
+
+/// ringWrite for netvsc.
+/// Safety: `ch` is from vmbus_channel_open; `packet` has `length` bytes; the caller holds its own lock on the ring.
+@export("vmbus_ring_write")
+@context(atomic)
+unsafe fn channelWrite(ch: *mut void, packet: *u8, length: usize, spare: usize) -> bool =>
+    ringWrite(Ptr.toBorrow(ch as *Channel), Slice.fromRaw(packet, length), spare);
+
+/// Copies `length` bytes from `at` of the inbound ring's circle (netvsc_packet's `start` and on), wrapping.
+/// Safety: `ch` is from vmbus_channel_open; from its packet function, for bytes of that packet; `out` has `length`.
+@export("vmbus_ring_read")
+@context(irq)
+unsafe fn channelRead(ch: *mut void, at: usize, out: *mut u8, length: usize) {
+    let c = Ptr.toBorrow(ch as *Channel);
+    let size = (c.pages - 1) * PAGE;
+    ringGet(c.ring.add((c.pages + 1) * PAGE) as *u8, size, at % size, SliceMut.fromRaw(out, length));
 }
 
 /// A packet's descriptor: `kind` (the packet type), data offset `offset8` and length `len8` in 8-byte units.
@@ -602,7 +748,7 @@ unsafe fn sendInband(c: *mut Controller, vstor: Slice<u8>, id: u64) -> bool {
     var p: [u8; 80] = [0; 80];
     descriptor(mut p[..], PKT_DATA_INBAND, 2, 10, PKT_FLAG_COMPLETION_REQUESTED, id);
     p[16..80].copyFrom(vstor);
-    return ringWrite(c, p[..]);
+    return ringWrite(borrow Ptr.toBorrow(c as *Controller).channel, p[..], 0);
 }
 
 /// Sends a storage packet with a data buffer of `length` bytes at physical `pa` (page aligned, contiguous), as one
@@ -613,8 +759,10 @@ unsafe fn sendWithData(c: *mut Controller, vstor: Slice<u8>, id: u64, pa: u64, l
     let pages = (length as usize + PAGE - 1) / PAGE;
     let head = 32 + 8 * pages; // descriptor, range count, the range's length and offset, its page numbers
     var p: [u8; 256] = [0; 256];
-    descriptor(mut p[..], PKT_DATA_GPA_DIRECT, truncate<u16>(head / 8), truncate<u16>((head + 64) / 8),
-        PKT_FLAG_COMPLETION_REQUESTED, id);
+    descriptor(
+        mut p[..], PKT_DATA_GPA_DIRECT, truncate<u16>(head / 8), truncate<u16>((head + 64) / 8),
+        PKT_FLAG_COMPLETION_REQUESTED, id,
+    );
     put32(mut p[..], 20, 1); // one range
     put32(mut p[..], 24, length);
     put32(mut p[..], 28, 0);
@@ -622,7 +770,7 @@ unsafe fn sendWithData(c: *mut Controller, vstor: Slice<u8>, id: u64, pa: u64, l
         put64(mut p[..], 32 + 8 * i, (pa >> 12) + i as u64);
     }
     p[head..head + 64].copyFrom(vstor);
-    return ringWrite(c, p[0..head + 64]);
+    return ringWrite(borrow Ptr.toBorrow(c as *Controller).channel, p[0..head + 64], 0);
 }
 
 // ---- storvsc ----
@@ -874,9 +1022,17 @@ unsafe fn harnessCheck(d: *mut Disk) {
                 }
             }
             if (ok) {
-                klog(KLOG_INFO, "storvsc: %s: scratch disk: 256 KiB written, flushed and read back\0".ptr as *CChar, name);
+                klog(
+                    KLOG_INFO,
+                    "storvsc: %s: scratch disk: 256 KiB written, flushed and read back\0".ptr as *CChar,
+                    name,
+                );
             } else {
-                klog(KLOG_WARN, "storvsc: %s: scratch disk: the data read back differs or a request failed\0".ptr as *CChar, name);
+                klog(
+                    KLOG_WARN,
+                    "storvsc: %s: scratch disk: the data read back differs or a request failed\0".ptr as *CChar,
+                    name,
+                );
             }
         }
     }
@@ -891,10 +1047,8 @@ unsafe fn startController(o: borrow Offer) {
         return;
     }
     let ctl = Ptr.toBorrowMut(c);
-    var ringPa: u64 = 0;
-    ctl.ring = pages(2 * RING_PAGES, borrow mut ringPa as *mut u64);
     ctl.syncBuffer = pages(1, borrow mut ctl.syncPa as *mut u64);
-    if (ctl.ring.isNull() || ctl.syncBuffer.isNull()) {
+    if (ctl.syncBuffer.isNull()) {
         return; // kept: a few pages, at boot
     }
     for (i in 0..SLOTS) {
@@ -905,13 +1059,10 @@ unsafe fn startController(o: borrow Offer) {
         }
     }
     spinlock_init(borrow mut ctl.lock as *mut spinlock_t, "storvsc\0".ptr as *CChar);
-    ctl.relid = o.relid;
-    ctl.connection = o.connection;
-    if (o.relid as usize >= MAX_RELID) {
-        return;
-    }
-    CONTROLLERS[o.relid as usize] = c;
-    if (!openChannel(o.relid, ringPa, 2 * RING_PAGES, RING_PAGES)) {
+    ctl.channel.connection = o.connection;
+    ctl.channel.pages = RING_PAGES;
+    ctl.channel.controller = c;
+    if (!openChannel(borrow mut ctl.channel as *mut Channel, o.relid)) {
         return;
     }
     if (!initController(c)) {
@@ -924,7 +1075,7 @@ unsafe fn startController(o: borrow Offer) {
     klog(KLOG_INFO, "storvsc: channel %u: %u disks\0".ptr as *CChar, o.relid, ctl.disks);
 }
 
-/// The interrupt: for each channel the host has signalled (its bit in SINT2's event flags), its completions.
+/// The interrupt: for each channel the host has signalled (its bit in SINT2's event flags), its packets.
 /// Safety: registered with irq_request_msi on the SynIC's CPU, whose event-flags page BUS.siefp is.
 @callback
 @context(irq)
@@ -937,22 +1088,22 @@ unsafe fn interrupt(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
         }
         for (bit in 0..64usize) {
             if (((bits >> truncate<u32>(bit)) & 1) != 0) {
-                let c = CONTROLLERS[word * 64 + bit];
-                if (!c.isNull()) {
-                    drain(c);
+                let ch = CHANNELS[word * 64 + bit];
+                if (!ch.isNull()) {
+                    drain(Ptr.toBorrow(ch as *Channel));
                 }
             }
         }
     }
 }
 
-/// Reads every packet the host has put on a controller's inbound ring and completes what they answer.
-/// Safety: `c` is a live controller; from the interrupt (one CPU, so one reader).
+/// Reads every packet the host has put on a channel's inbound ring and gives each to the channel's owner.
+/// Safety: `ch` is an open channel; from the interrupt (one CPU, so one reader).
 @context(irq)
-unsafe fn drain(c: *mut Controller) {
-    let header = Ptr.toBorrow(c as *Controller).ring.add(RING_PAGES * PAGE);
+unsafe fn drain(ch: borrow Channel) {
+    let header = ch.ring.add(ch.pages * PAGE);
     let data = header.add(PAGE) as *u8;
-    let size = (RING_PAGES - 1) * PAGE;
+    let size = (ch.pages - 1) * PAGE;
     var read = Ptr.toBorrow(header.add(4) as *AtomicU32).loadWith(LoadOrdering.Relaxed) as usize;
     while (true) {
         let write = Ptr.toBorrow(header as *AtomicU32).loadWith(LoadOrdering.Acquire) as usize;
@@ -966,17 +1117,26 @@ unsafe fn drain(c: *mut Controller) {
         if (total < 16 || total + 8 > size || offset > total) {
             break; // a malformed packet: stop reading this ring
         }
-        var v: [u8; 64] = [0; 64];
-        let n = if (total - offset > 64) 64 else total - offset;
-        ringGet(data, size, (read + offset) % size, mut v[0..n]);
-        if (get16(d[..], 0) == PKT_COMPLETION) {
-            complete(c, get64(d[..], 8), v[..]);
+        if (ch.controller.isNull()) {
+            netvsc_packet(
+                ch.nic,
+                read,
+                get16(d[..], 0) as u32,
+                truncate<u32>(offset),
+                truncate<u32>(total),
+                get64(d[..], 8),
+            );
+        } else if (get16(d[..], 0) == PKT_COMPLETION) {
+            var v: [u8; 64] = [0; 64];
+            let n = if (total - offset > 64) 64 else total - offset;
+            ringGet(data, size, (read + offset) % size, mut v[0..n]);
+            complete(ch.controller, get64(d[..], 8), v[..]);
         }
         read = (read + total + 8) % size;
         Ptr.toBorrow(header.add(4) as *AtomicU32).storeWith(truncate<u32>(read), StoreOrdering.SequentiallyConsistent);
     }
     if (Ptr.toBorrow(header.add(12) as *AtomicU32).loadWith(LoadOrdering.Acquire) != 0) {
-        signal(Ptr.toBorrow(c as *Controller).connection); // the host waits for room on this ring
+        signal(ch.connection); // the host waits for room on this ring
     }
 }
 
@@ -1026,7 +1186,10 @@ unsafe fn complete(c: *mut Controller, id: u64, v: Slice<u8>) {
             );
         }
     }
-    let ok = get32(v, 0) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading)) &&
+    let ok = get32(
+        v,
+        0,
+    ) == VSTOR_COMPLETE_IO && v[15] == 0 && (srb == SRB_SUCCESS || (srb == SRB_DATA_OVERRUN && reading)) &&
         !short;
     if (ok && reading) {
         let buf = Ptr.toBorrow(b as *bio).buf as *mut u8;
@@ -1114,7 +1277,7 @@ unsafe fn release(bd: *mut blkdev) {
 
 // ---- The entry ----
 
-/// vmbus_init: on a Hyper-V guest, connect to VMBus and register the SCSI controllers' disks. Elsewhere it returns at
+/// vmbus_init: on a Hyper-V guest, connect to VMBus and register the SCSI controllers' disks and the network adapters. Elsewhere it returns at
 /// once. Called once, from thread context at boot, before the disks are scanned (bootfs_disks_ready).
 /// Safety: thread context, once.
 @export("vmbus_init")
@@ -1149,7 +1312,14 @@ unsafe fn start() {
     }
     bus.cpu = raw_cpu_id();
     bus.vp = truncate<u32>(hv_rdmsr(MSR_VP_INDEX));
-    let vector = irq_request_msi(interrupt, 0 as *mut void, "vmbus\0".ptr as *CChar, bus.cpu, 0, borrow mut MSI as *mut irq_msi_msg);
+    let vector = irq_request_msi(
+        interrupt,
+        0 as *mut void,
+        "vmbus\0".ptr as *CChar,
+        bus.cpu,
+        0,
+        borrow mut MSI as *mut irq_msi_msg,
+    );
     if (vector < 0) {
         klog(KLOG_WARN, "vmbus: no interrupt vector\0".ptr as *CChar);
         return;
@@ -1163,6 +1333,12 @@ unsafe fn start() {
         let o = borrow bus.offers[i];
         if (o.class == SCSI_CLASS) {
             startController(o);
+        }
+    }
+    for (i in 0..bus.nOffers) {
+        let o = borrow bus.offers[i];
+        if (o.class == NET_CLASS) {
+            netvsc_start(o.relid, o.connection);
         }
     }
 }

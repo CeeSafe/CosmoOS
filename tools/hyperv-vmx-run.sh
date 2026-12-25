@@ -28,6 +28,7 @@ timeout=''
 quiet=''
 disks=''
 dvd=''
+switch=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) dir="$2"; shift 2 ;;
@@ -40,7 +41,8 @@ while [ $# -gt 0 ]; do
         --until) until="$2"; shift 2 ;;   # a regular expression the run ends at, as well as the self-tests' verdict
         --disk) disks="${disks:+$disks,}$2"; shift 2 ;;   # a VHDX (Windows path) on the SCSI controller: storvsc (DRV-20)
         --dvd) dvd="$2"; shift 2 ;;   # an ISO (Windows path) in a SCSI DVD drive
-        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO] [--until REGEX] [--timeout S] [--quiet S]" >&2; exit 2 ;;
+        --switch) switch="$2"; shift 2 ;;   # a Hyper-V virtual switch to put a network adapter on: netvsc (DRV-22)
+        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build] [--disk VHDX]... [--dvd ISO] [--switch NAME] [--until REGEX] [--timeout S] [--quiet S]" >&2; exit 2 ;;
     esac
 done
 [ -n "$until" ] && [ -z "$timeout" ] && timeout=600
@@ -61,7 +63,7 @@ cp tools/hyperv-vmx-run.ps1 "$wdir/"
 powershell.exe -NoProfile -Command "Stop-VM -Name '$name' -TurnOff -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$out/cosmoos.img" "$wdir/cosmoos.vhdx"
 ps1 -Vhdx "$dir\\cosmoos.vhdx" -Log "$dir\\serial.log" -Name "$name" -Cpus "$cpus" ${memory:+-MemoryGB "$memory"} ${until:+-Until "$until"} ${timeout:+-TimeoutSec "$timeout"} ${quiet:+-QuietSec "$quiet"} \
-    ${disks:+-Disks "$disks"} ${dvd:+-Dvd "$dvd"}
+    ${disks:+-Disks "$disks"} ${dvd:+-Dvd "$dvd"} ${switch:+-Switch "$switch"}
 
 log="$out/hyperv-serial.log"
 tr -d '\r' < "$wdir/serial.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -av '^\s*$' > "$log" || true

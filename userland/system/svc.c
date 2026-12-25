@@ -8,13 +8,9 @@
  *   svc status [name]        what is running
  *   svc --supervise <name>   the supervisor itself; not for hand use
  *
- * There is no daemon. One supervisor process per service and the state
- * in the filesystem: /run/svc/<name>.pid while it runs, and
- * /var/log/svc/<name> for its output. A central manager would need a
- * control channel, and this kernel has neither named pipes nor unix
- * sockets -- building one in order to build a service manager is
- * backwards. This way `svc` holds no privileged position either: what
- * it knows, `cat` can read.
+ * There is no daemon: one supervisor process per service, and the state
+ * in the filesystem, where `cat` can read it: /run/svc/<name>.pid while it
+ * runs, and /var/log/svc/<name> for its output.
  */
 
 #include <cosmo/syscall.h>
@@ -32,6 +28,8 @@
 #include <unistd.h>
 
 #define SVC_DIR "/etc/svc"
+#define START_MS 10000   /* a service that is neither up nor ended by then did not start */
+#define STOP_MS  30000   /* a service's own time to end after SIGTERM */
 #define RUN_DIR "/run/svc"
 #define LOG_DIR "/var/log/svc"
 
@@ -319,11 +317,8 @@ static void pid_path(const char *name, char *out, size_t n)
     snprintf(out, n, RUN_DIR "/%s.pid", name);
 }
 
-/* The service's own pid, written by the supervisor after each spawn.
- * `svc stop` needs it because the supervisor does not clean up after
- * itself: it installs no handler for SIGTERM -- the native ABI has had
- * them since the signals unit, and nothing here has been taught to use
- * one -- so being told to stop kills it on the spot. */
+/* The service's own pid, written by the supervisor after each spawn, for
+ * `svc stop`: SIGTERM ends the supervisor on the spot. */
 static void child_path(const char *name, char *out, size_t n)
 {
     snprintf(out, n, RUN_DIR "/%s.child", name);
@@ -378,6 +373,15 @@ static long long proc_stat_field(pid_t pid, int want)
 static long long proc_start(pid_t pid)
 {
     return proc_stat_field(pid, 22);
+}
+
+/* It has ended: gone, or waiting for its parent to ask how it went. */
+static int ended(pid_t pid)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    char *p = slurp_path(path, buf, sizeof(buf)) > 0 ? strrchr(buf, ')') : NULL;
+    return p != NULL ? p[1] == ' ' && p[2] == 'Z' : kill(pid, 0) != 0;
 }
 
 /* A pid file: the pid and that process's start time (USR-8). */
@@ -630,20 +634,11 @@ static int cmd_start(const char *name)
         fprintf(stderr, "svc: %s: cannot start a supervisor: %s\n", name, strerror(errno));
         return 1;
     }
-    /*
-     * Wait until the service is either up or demonstrably not, and say
-     * which. Reporting success without looking would make `svc boot`
-     * start the dependents of a service that never ran (U10).
-     *
-     * Two ways to be sure. The supervisor writes its pid file only
-     * after a spawn has succeeded, so seeing it means the service has
-     * actually run. And the supervisor exiting is the other answer --
-     * for a service that runs once and finishes, that is success and
-     * happens too fast to catch by polling the pid file; for one that
-     * could not start at all, the supervisor's status says so, because
-     * it exits non-zero when it never got the service running.
-     */
-    for (int i = 0; i < 200; i++) {
+    /* Wait until the service is up or is not, and say which (U10). The
+     * supervisor writes its pid file only after a spawn, so with it the
+     * service has run. Its exit is the other answer: zero for a service
+     * that ran once and finished, else it never ran. */
+    for (int i = 0; i < START_MS; i++) {
         if (running(name, NULL)) {
             printf("svc: %s started\n", name);
             return 0;
@@ -661,19 +656,16 @@ static int cmd_start(const char *name)
         }
         cosmo_sleep_ns(1000000ULL);
     }
-    fprintf(stderr, "svc: %s: did not start within 200 ms\n", name);
+    fprintf(stderr, "svc: %s: did not start within %d s\n", name, START_MS / 1000);
     return 1;
 }
 
 /*
- * Stopping is two kills and they are ordered. The supervisor goes
- * first, or it would see its service die and start another one --
- * killing the service alone is a restart, not a stop. Then the service
- * itself, because the supervisor cannot do it: neither installs a
- * handler for SIGTERM, so being told to stop kills it where it stands,
- * with no chance to tidy up. Handlers exist now (the signals unit);
- * teaching the supervisor to shut down cleanly is a change to `svc`,
- * not to the kernel. `svc` therefore removes the pid files too.
+ * Stopping is two kills and they are ordered: the supervisor first, or it
+ * would see its service die and start another one. Then the service, and
+ * it has ended when this returns, so its port and its files are free for
+ * what starts next (`svc restart`). One that has not ended after STOP_MS
+ * is killed.
  */
 static int cmd_stop(const char *name)
 {
@@ -705,6 +697,13 @@ static int cmd_stop(const char *name)
 
     if (ours && kill(child, SIGTERM) != 0 && errno != ESRCH)
         fprintf(stderr, "svc: %s: cannot stop pid %d: %s\n", name, (int)child, strerror(errno));
+    for (int i = 0; ours && i < STOP_MS + 1000 && !ended(child); i++) {
+        if (i == STOP_MS) {
+            fprintf(stderr, "svc: %s: still there after %d s: killed\n", name, STOP_MS / 1000);
+            kill(child, SIGKILL);
+        }
+        cosmo_sleep_ns(1000000ULL);
+    }
     unlink(childfile);
     unlink(pidfile);
     printf("svc: %s %s\n", name, was_running ? "stopped" : "is not running");

@@ -388,7 +388,8 @@ void arch_trap_unhandled(unsigned vector, struct arch_trap_frame *frame)
 {
     if (arch_trap_is_exception(vector)) {
         if (arch_trap_frame_is_user(frame) && process_current() != NULL) {
-            process_user_trap(vector, frame, user_exception_signal(vector), 1);
+            /* SI_KERNEL: a debugger knows a breakpoint by it. */
+            process_user_trap(vector, frame, user_exception_signal(vector), vector == X86_TRAP_BP ? 0x80 : 1);
             return;
         }
         panic_frame(frame, "unhandled exception %u (%s)", vector, arch_trap_name(vector));

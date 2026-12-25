@@ -4782,6 +4782,34 @@ See the [history index](README.md).
   - `lxseccomp` (Linux too), `test_seccomp` (host), `fuzz_seccomp`.
   - Roadmap 2.0 SE2's filter; backlog LX-39 opened.
   - Report: `docs/audit/2026-12-23-linux-seccomp-report.md`.
+- **Tracing: ptrace** (2026-12-23, `linux-ptrace`):
+  - `kernel/process/ptrace.cee` (new): a thread stops itself for its tracer,
+    at calls, signals, forks, execs and its end, and does what the tracer asks
+    of its memory; `compat/linux/lxptrace.cee` (new) has Linux's requests,
+    `process_vm_readv` and `process_vm_writev`.
+  - x86-64: a single step's `#DB` from user mode takes the common trap path.
+  - `kernel/io/eventfd.cee`: ported from C.
+  - A stop signal that was blocked when it came stopped nothing and ended the
+    process when it was unblocked; it stops it.
+  - `lxtrace` (Linux too).
+  - Backlog LX-40 and LX-41 opened.
+  - Report: `docs/audit/2026-12-23-linux-ptrace-report.md`.
+- **Hyper-V's network adapter** (2026-12-23, `hyperv-nic`):
+  - `drivers/vmbus/netvsc.cee` (new): NVS and RNDIS over a VMBus channel,
+    64 transmit slots, one receive buffer, the link; `eth0` with DHCP, as any
+    NIC.
+  - `drivers/vmbus/vmbus.cee`: channels apart from the disks that use them,
+    of any ring size, and GPADLs of more than 26 pages.
+  - `test_vmbus` (host): both files against a simulated Hyper-V, the disks'
+    driver for the first time. `tools/hyperv-vmbus-test.sh` checks the
+    adapter on a real one.
+  - Backlog DRV-22 closed; DRV-26 and DRV-27 opened.
+  - Report: `docs/audit/2026-12-23-hyperv-nic-report.md`.
+- **Signals and domains** (2026-12-24, `domain-signals`):
+  - A Linux program confined to a process domain finds no process outside it to signal, as
+    a native one already did: `ESRCH`.
+  - init's domain check asks both ABIs; `tools/domain-signals-probe.py`.
+  - Backlog SEC-21. Report: `docs/audit/2026-12-24-domain-signals-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.
@@ -4896,6 +4924,11 @@ See the [history index](README.md).
   - `test_aml` holds the interpreter to ACPICA's answers
     (`tools/aml-cases.py`); `make test-platforms` has three boots more.
   - Report: `docs/audit/2026-12-24-aml-report.md`.
+- **A stopped service has ended** (2026-12-25, `svc-stop`):
+  - `svc stop` returns when the service has ended, and kills one that has not
+    after 30 seconds; `svc start` waits 10 seconds instead of 200 ms.
+  - `rc.test` stops a service that takes a second; `tools/svc-stop-probe.py`.
+  - Backlog USR-17. Report: `docs/audit/2026-12-25-svc-stop-report.md`.
 - **Devices that only the tables name** (2026-12-24, `acpi-devices`):
   - `drivers/acpi/acpi_bus.cee`: the bus `acpi`, with the devices of the DSDT
     and the SSDTs and what `_CRS` gives them. The AHCI driver takes a

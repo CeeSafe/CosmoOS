@@ -216,6 +216,18 @@ thread made before, reached by TSYNC, and one made after; one with a filter of
 its own that stops TSYNC; one that ends alone) and `exec` (the program run
 again still has them), then `lxseccomp: ok`; on Linux too.
 
+`lxtrace` (`tests/linux/lxtrace.c`) traces its own children: `calls` (seen
+going in and out, a result changed, one not made), `memory` (words, vectors
+that end early, a breakpoint in code the child may not write and its parent
+does not see, two single steps), `signals` (dropped, changed, let through,
+one that is ignored by default; a read that a dropped one cut short goes on),
+`events` (fork, clone, exec and exit, and an exec without the option),
+`stranger` (seized while it runs, interrupted, a group's stop listened to, let
+go, attached, killed), `end` (a tracer that ends, with `EXITKILL` and without;
+one that is not the parent hears of the end first), `filter` (a seccomp filter
+asks, the call becomes another) and `late` (a stop signal blocked when it came
+stops the process when it is unblocked), then `lxtrace: ok`; on Linux too.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow
