@@ -504,12 +504,11 @@ static int image_build(struct process *p, const struct process_image *exe, const
         return rc;
     }
     /* User-space ASLR (roadmap M5, Linux-style; process.h): one draw per
-     * exec from the pool. random_get_bytes never blocks; before seeding
-     * its output is predictable in principle, which design.md §6 accepts
-     * for layout (a process started that early is init or the boot's own
-     * tests). */
-    uint64_t rnd[3];
-    random_get_bytes(rnd, sizeof(rnd));
+     * exec from the pool, which before seeding is predictable in principle
+     * (design.md §6); none for a process that asked for none. */
+    uint64_t rnd[3] = { 0 };
+    if (process_current() == NULL || !process_current()->fixed_layout)
+        random_get_bytes(rnd, sizeof(rnd));
     const uint64_t pie_bias = USER_PIE_BASE + ((rnd[0] & (((uint64_t)1 << ASLR_PIE_BITS) - 1)) << PAGE_SHIFT);
     const uint64_t mmap_base = USER_MMAP_BASE + ((rnd[1] & (((uint64_t)1 << ASLR_MMAP_BITS) - 1)) << PAGE_SHIFT);
     const uint64_t stack_top0 = USER_STACK_TOP - ((rnd[2] & (((uint64_t)1 << ASLR_STACK_BITS) - 1)) << PAGE_SHIFT);
@@ -1209,6 +1208,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->log_refill_ns = clock_now_ns();
     process_inherit_syscall_mask(p, parent);
     p->dumpable = __atomic_load_n(&parent->dumpable, __ATOMIC_RELAXED);
+    p->fixed_layout = parent->fixed_layout;
 }
 
 int process_fork(const struct process_fork_args *a, struct process **out)

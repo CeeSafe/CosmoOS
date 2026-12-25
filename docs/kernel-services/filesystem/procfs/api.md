@@ -9,9 +9,10 @@ off one.
 
 | Path | Type | Contents |
 | --- | --- | --- |
-| `/proc` | dir | `.`, `..`, `self`, `net`, `sys`, the system files, and one directory per visible pid |
+| `/proc` | dir | `.`, `..`, `self`, `net`, `sys`, `thread-self`, the system files, and one directory per visible pid, by number |
 | `/proc/self` | symbolic link | to the reading process's directory: `readlink` answers its pid, relative |
-| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root`, `maps`, `statm`, `comm`, `mounts`, `auxv` |
+| `/proc/thread-self` | symbolic link | to the reading thread's directory, `<pid>/task/<tid>` |
+| `/proc/<pid>` | dir, owned by the process's effective user and group | `.`, `..` (which a walk can take: `/proc`), `status`, `limits`, `fd`, `stat`, `cmdline`, `environ`, `cwd`, `exe`, `root`, `maps`, `statm`, `comm`, `mounts`, `auxv`, `mem`, `task` |
 | `/proc/<pid>/fd` | dir, 0500 | one symbolic link per open handle, named by its number (roadmap M4) |
 | `/proc/<pid>/fd/<n>` | symbolic link | what the handle is: a terminal by its path (`/dev/console`, `/dev/tty`, `/dev/ptmx`, `/dev/pts/N`), a directory by the path it was opened by, else `file:[ino]` or `<kind>:[address]` |
 | `/proc/<pid>/status` | file, 0444 | Linux's `Key:\tvalue` lines, then this kernel's own, below |
@@ -26,7 +27,10 @@ off one.
 | `/proc/<pid>/maps` | file, 0444, opened only under P5 | Linux's line per region, by address: range, `rwx` and `p` or `s`, offset, device, inode, and `[stack]`, `[heap]` or `[sigpage]`; no file's path |
 | `/proc/<pid>/smaps` | file, 0444, opened only under P5 | each line of `maps`, with what of the region is in memory under it: `Size`, `Rss`, `Pss`, `Shared_Clean`, `Shared_Dirty`, `Private_Clean`, `Private_Dirty`, `Referenced`, `Anonymous` in kB, and `VmFlags` |
 | `/proc/<pid>/statm` | file, 0444 | the pages mapped and resident, then five zeros |
-| `/proc/<pid>/comm` | file, 0444 | the process's name |
+| `/proc/<pid>/comm` | file, 0644, the process's own | the process's name, which is its first thread's; a thread of the process writes a new one, cut at 15 bytes, and anyone else's write is `EINVAL` |
+| `/proc/<pid>/mem` | file, 0666, opened only under P5 | the first thread's memory by address, read and written: for the process itself, and for a tracer while the thread is stopped (`EIO` for anyone else, and where nothing is mapped) |
+| `/proc/<pid>/task` | dir, the process's own | a directory for each of its threads, by the number `gettid` gives |
+| `/proc/<pid>/task/<tid>` | dir, the process's own | what `/proc/<pid>` has but `task`; `stat`, `status` and `comm` are the thread's (its number as the pid, its name, state, processor and CPU time, `-1` where `stat` has the signal of a process's end), and `mem` asks whether that thread is stopped |
 | `/proc/<pid>/mounts` | file, 0444 | as `/proc/mounts`, for the reader |
 | `/proc/meminfo` | file, 0444 | `MemTotal`, `MemFree`, `MemAvailable` (= MemFree), `Buffers` (0), `Cached` (the page cache), `SwapTotal`, `SwapFree` (0), `SReclaimable` (0), in kB |
 | `/proc/stat` | file, 0444 | `cpu` and `cpuN` lines (user = busy, idle; the other columns 0) in 1/100 s, `ctxt`, `btime`, `processes` (the last pid), `procs_running`, `procs_blocked` (0) |
@@ -76,13 +80,14 @@ pid that fails it is `ENOENT` rather than `EACCES`.
 | --- | --- |
 | `ENOENT` | a name not in the table above; a pid that does not exist or that the caller may not see |
 | `ESRCH` | opening a file of a process that has already exited |
-| `EACCES` | opening `environ`, `auxv` or `maps`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
-| `EINVAL` | mounting with a block device |
+| `EACCES` | opening `environ`, `auxv`, `maps` or `mem`, or reading the `cwd`, `root` or `exe` link, of a visible process the reader may not look inside (P5) |
+| `EINVAL` | mounting with a block device; writing the `comm` of another process |
+| `EIO` | `mem`: an address with nothing at it, or a reader that is neither the process nor the tracer of a stopped thread |
 | `ENOMEM` | no memory for a vnode or a listing |
 
-Nothing here is writable: the files are `0444` and the directories have
-no `create`, `mkdir`, `unlink` or `rename`, so a write is `ENOTSUP` from
-the VFS.
+Only `comm` and `mem` are writable: the other files are `0444` and the
+directories have no `create`, `mkdir`, `unlink` or `rename`, so a write is
+`ENOTSUP` from the VFS.
 
 ## What is deliberately absent
 

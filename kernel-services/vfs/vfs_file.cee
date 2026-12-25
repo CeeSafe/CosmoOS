@@ -966,10 +966,14 @@ unsafe fn pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64 {
         // has no position; a stream's per-open state is the driver's to protect. file_read and file_write therefore
         // call a stream's driver with no lock held, as the pipe and socket objects are called.
         assertUnlocked(vn);
-        let ops = opsOf(vn);
-        return if (!Ptr.toBorrow(ops).read_file.isNull()) Ptr.toBorrow(ops).read_file(vn, f, off, buf, len)
-            else if (!Ptr.toBorrow(ops).read.isNull()) Ptr.toBorrow(ops).read(vn, off, buf, len)
+        let streamOps = opsOf(vn);
+        return if (!Ptr.toBorrow(streamOps).read_file.isNull()) Ptr.toBorrow(streamOps).read_file(vn, f, off, buf, len)
+            else if (!Ptr.toBorrow(streamOps).read.isNull()) Ptr.toBorrow(streamOps).read(vn, off, buf, len)
             else -ENOTSUP as i64;
+    }
+    let ops = opsOf(vn);
+    if (!Ptr.toBorrow(ops).read_file.isNull()) {
+        return Ptr.toBorrow(ops).read_file(vn, f, off, buf, len); // /proc/<pid>/mem: a file no cache keeps
     }
     mutex_lock(lockOf(vn));
     let n = pagecache_read(vn, off, buf, len);
@@ -1022,6 +1026,9 @@ unsafe fn pwriteHeld(f: *mut file, buf: *void, len: usize, off: u64) -> i64 {
         return if (!Ptr.toBorrow(ops).write_file.isNull()) Ptr.toBorrow(ops).write_file(vn, f, off, buf, len)
             else if (!Ptr.toBorrow(ops).write.isNull()) Ptr.toBorrow(ops).write(vn, off, buf, len)
             else -ENOTSUP as i64;
+    }
+    if (!Ptr.toBorrow(ops).write_file.isNull()) {
+        return Ptr.toBorrow(ops).write_file(vn, f, off, buf, len); // /proc's comm and mem: nothing to write back
     }
     mutex_lock(lockOf(vn));
     // A file somebody is executing does not change underneath them. Shared text means the running program's

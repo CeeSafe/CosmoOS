@@ -296,7 +296,7 @@ sizes" and "Smaller calls", has the rules.
 | 324 / 283 | `membarrier` | the query says none | every command `-EINVAL` |
 | 149 to 152, 325 / 228 to 231, 284 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` | the range checked: `-ENOMEM` for a hole | no `RLIMIT_MEMLOCK` |
 | 125, 126 / 90, 91 | `capget`, `capset` | the privileges as sets of capabilities | per process; no inheritable or ambient set |
-| 135 / 92 | `personality` | 0, Linux's own | another `-EINVAL` |
+| 135 / 92 | `personality` | 0, Linux's own; `ADDR_NO_RANDOMIZE`: what the process runs from now on is at the same addresses each time (`fixed_layout`); all ones asks | any other flag `-EINVAL` |
 | 436 | `close_range` | each descriptor closed, or with `CLOSE_RANGE_CLOEXEC` marked | `CLOSE_RANGE_UNSHARE` `-EINVAL` |
 | 188 to 199 / 5 to 16 | the extended attribute calls | the lists are empty | the rest `-EOPNOTSUPP` |
 | 128 / 137 | `rt_sigtimedwait` | a pending signal of the set, or one that comes in time | the sender's pid and uid as in a handler's `siginfo_t` |

@@ -869,8 +869,8 @@ Where it differs:
 
 - Any thread of the tracer may ask, not only the one that attached.
 - `process_vm_readv` of a process the caller does not trace is `-EPERM`,
-  even where Linux would allow it: nobody but the process itself reads its
-  memory here.
+  and a read of its `/proc/<pid>/mem` `-EIO`, even where Linux would allow it:
+  nobody but the process itself reads its memory here.
 - A cut-short call shows as `-EINTR` in the registers, not as Linux's
   internal numbers (512 and up), and begins again unless the tracer
   changes that or the call number.

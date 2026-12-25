@@ -254,8 +254,39 @@ refuse to run where they cannot find out.
 of some of what `sysctl` says, which P2 is against, and is there for the
 programs that know no other: each file says this kernel's own value in
 Linux's words, or the nearest true one (`overcommit_memory` is 1, because
-memory is taken as it is touched and never counted before). Nothing in it
+memory is taken as it is touched and never counted before). Nothing in `/proc/sys`
 can be written; an operator's settings stay `sysctl`'s.
+
+## A process's threads, and its memory
+
+`/proc/<pid>/task` came on 2026-12-23 (backlog LX-41): a debugger that attaches
+to a running program finds its other threads there, `top -H` and `ps -L` list
+them, and glibc's `pthread_setname_np` names another thread by writing its
+`comm`. A thread's directory has the names its process's has. `stat`, `status`
+and `comm` are rendered for the thread; the others are the process's own files,
+because that is what they say.
+
+A thread's inode numbers have its own number where a process's have the pid;
+its directory's vnode keeps the pid it is under in `fs_priv`, and each lookup
+asks again whether that process still has that thread. The CPU times are split
+as `RUSAGE_THREAD` splits them, on a copy: the split last reported is written by
+the thread itself, with no lock.
+
+**`mem`** is the one file here that is not a snapshot: it has no text, and each
+read and write goes to the process's memory, through the VFS's per-file hooks
+(`read_file`, `write_file`). Nobody walks another process's page tables for it.
+The process itself reads by the ordinary user copy; a tracer's read is done by
+the traced thread, which is stopped, as `ptrace` and `process_vm_readv` do it.
+So it serves whom those serve, and the question is asked at every read: a
+descriptor kept after the tracer let go, or handed to another process, reads
+nothing. Linux also lets a process that might trace another read it while it
+runs.
+
+**The order of a listing.** An entry's position is its number's, for processes
+and threads alike, and entries are told in that order. Until this unit it was
+the entry's place in the process table, of which a listing took the first 256:
+`ps` on a machine with more missed the rest, and one that ended between two
+reads moved every later one down, so that another was passed over.
 
 ## Not done here
 

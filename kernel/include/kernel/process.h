@@ -296,11 +296,11 @@ struct process {
     char cmdline[PROCESS_CMDLINE_MAX];
     uint16_t cmdline_len;
     uint64_t start_ns;                 /* clock_now_ns when made (spawn or fork); exec keeps it */
-    /* Linux's "dumpable" (prctl PR_SET_DUMPABLE/PR_GET_DUMPABLE): who may
-     * look into it (/proc's P5) or trace it (ptrace.cee); there are no core
-     * dumps. 1 when made, inherited by fork, 1 again at
-     * exec (as Linux, for a program that does not change ids). Atomic. */
-    uint8_t dumpable;
+    /* Linux's "dumpable" (prctl PR_SET_DUMPABLE): who may look into it
+     * (/proc's P5) or trace it (ptrace.cee). 1 when made and at exec, copied
+     * by fork; atomic. And personality's ADDR_NO_RANDOMIZE: exec draws no
+     * addresses. Set by the process itself; fork copies it, exec keeps it. */
+    uint8_t dumpable, fixed_layout;
     /* What the last exec recorded (above); under `lock`, referenced. NULL
      * for a process made before this existed in its build. */
     struct exec_record *exec_rec;
