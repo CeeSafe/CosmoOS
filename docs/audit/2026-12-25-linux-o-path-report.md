@@ -56,11 +56,17 @@ be built with `-Wunterminated-string-initialization` not an error (Apple clang
 | `make SELFTEST=0 test-ports`, AArch64 and x86-64, with the trial above | PASS |
 | `make cee-check`, `make check-docs`, `make check-secrets` | PASS |
 | `test_linux` | PASS |
+| `scripts/cee-share.py --gate origin/main` | PASS, after CI had refused the first version |
 | `make analyze` | **no verdict**: there is no reviewed baseline for this Mac's compiler. Held to the one for the build of Apple clang before it, 16 findings are new, none in a file changed here |
 | The rest of `make host-test` | **not run**: it does not build on macOS (backlog TEST-37) |
 | `make fuzz`, `test-smp2`, `test-chaos`, `test-harness-retry` | **not run** |
 
 Branch CI has to show the rest.
+
+CI's `cee-share` refused the first version: the two flags are a new line of C each, in
+`kernel/` and in `compat/`. They are offset by what nothing used any more:
+`USER_INTERP_BASE` in `process.h` (unused since M5) and a heading in `linux_abi.h`
+with nothing under it.
 
 The first `test-ports` run on ARM64 failed in its tmux stage ("no line matching
 `^tmux-gone=1$`"): the typed command was echoed and lost, which is backlog USR-18

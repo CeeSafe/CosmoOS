@@ -28,8 +28,6 @@
 #endif
 #define LX_NR_MAX 512
 
-/* --- errno (identical to the native values the kernel produces) --- */
-
 /* --- open flags (octal, x86-64) --- */
 #define LX_O_RDONLY 00
 #define LX_O_WRONLY 01
