@@ -207,6 +207,20 @@ replaced, one event only, what is refused) and `queue` (`ppoll`, a short
 buffer, repeats told once, the overflow after 16,384), then `lxwatch: ok`.
 Both pass on Linux too, which is where the expected order comes from.
 
+`lxseccomp` (`tests/linux/lxseccomp.c`) puts filters on itself, each part in
+a process of its own: `refuse` (an error of the filter's choosing, both halves
+of an argument, two filters at once, a child's, what is refused), `trap`
+(`SIGSYS` and what it carries, also for a number nobody has; without a
+handler, and blocked, it ends the process), `kill`, `strict`, `threads` (a
+thread made before, reached by TSYNC, and one made after; one with a filter of
+its own that stops TSYNC; one that ends alone) and `exec` (the program run
+again still has them), then `lxseccomp: ok`; on Linux too.
+
+`test_seccomp` (`make host-test`) holds the checker, the interpreter and the
+threads' filters to their rules and every filter's memory to its return, and
+`fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow
+reader that proves every step stays inside.
+
 **Hard links** (roadmap 1.2 A2, VFS-4), in `lxtest` beside the symbolic-link
 cases: `link` (x86-64) or `linkat` gives `/tmp/lxtest.txt` a second name with
 the same inode and `st_nlink` 2; again is `-EEXIST`, a directory `-EPERM`, an

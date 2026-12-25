@@ -138,6 +138,7 @@ struct thread {
     /* Milestone 10: user threads and signals (docs/kernel/process/design.md §11). */
     struct arch_user_regs *init_regs;   /* a clone's first register set, freed at its first user entry */
     uint64_t sig_pending, sig_blocked;  /* under proc->lock */
+    uint64_t seccomp;   /* the filters its calls go through, 0 for none (kernel/syscall/seccomp.cee) */
     uint64_t sig_saved_blocked;         /* the mask to restore after a temporary one (sig_restore_blocked) */
     bool sig_restore_blocked;
     /* Job control (docs/kernel/process/design.md, "Stopping"): set on
@@ -242,5 +243,9 @@ unsigned thread_count(void);
 /* True when every thread that has exited, joined or not, is freed, its stack's TLB shootdown done. Waited for before each
  * self-test, and before one masks a CPU's interrupts: the shootdown needs every CPU (lockuptest.c). */
 bool thread_reaper_idle(void);
+
+/* seccomp.cee: a new thread takes its maker's filters (under the process's lock when they share one), and gives them back. */
+void seccomp_inherit(struct thread *t, struct thread *from);
+void seccomp_free(struct thread *t);
 
 #endif /* KERNEL_THREAD_H */

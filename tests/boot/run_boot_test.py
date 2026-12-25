@@ -583,6 +583,14 @@ LINUXTEST_MARKERS = [
     r"^lxwatch: masks ok$",
     r"^lxwatch: queue ok$",
     r"^lxwatch: ok$",
+    # lxseccomp: the filters a program puts on its own calls.
+    r"^lxseccomp: refuse ok$",
+    r"^lxseccomp: trap ok$",
+    r"^lxseccomp: kill ok$",
+    r"^lxseccomp: strict ok$",
+    r"^lxseccomp: threads ok$",
+    r"^lxseccomp: exec ok$",
+    r"^lxseccomp: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

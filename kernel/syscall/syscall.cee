@@ -35,6 +35,7 @@ extern "C" {
         syscall_nr: u64;
         syscall_arg0: u64;
         sig_restore_blocked: bool;
+        seccomp: u64;
     }
     // syscall.h's (uapi), errno.h's.
     const COSMO_SYSCALL_MASK_WORDS: u32 = 8;
@@ -60,6 +61,12 @@ extern "C" {
     fn arch_user_regs_set_result_in_frame(frame: *mut void, v: i64);
     fn arch_user_regs_result_in_frame(frame: *void) -> i64;
     fn strlen(s: *CChar) -> usize;
+    static personality_native: personality;
+}
+
+extern "C" {
+    /// seccomp.cee: asks the caller's own filters.
+    fn seccomp_enter(me: *mut thread, nr: u64, args: *u64, frame: *void, rc: *mut i64) -> bool;
 }
 
 /// struct syscall_args, built here: ARGS_SIZE, ARGS_A_AT and ARGS_FRAME_AT are its offsets, which the C compiler checks.
@@ -156,6 +163,71 @@ unsafe fn syscallFilterInstall(p: *mut process, mask: *u64, words: u32) {
     spin_unlock_irqrestore(lock, s);
 }
 
+/// Whether `p` may be denied any call by the native filter. Caller holds its lock.
+/// Safety: `p` is a live process.
+unsafe fn filterInForce(p: *process) -> bool {
+    for (i in 0..COSMO_SYSCALL_MASK_WORDS) {
+        if (Ptr.toBorrow(maskWord(p, i as usize)).loadWith(LoadOrdering.Relaxed) != ~0u64) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the caller's filters forbid handing them to a child of the other personality. A mask is bits indexed by
+/// system call number, and the two personalities number differently -- bit 3 is one call in one and another call in the
+/// other -- so carrying the bits across would both allow calls the parent had denied and kill the child for calls the
+/// parent allowed. There is no translation between the two numberings and inventing one would be guesswork, so a filtered
+/// process simply cannot start a program of the other kind.
+/// Safety: `p` is the calling process, its lock free.
+@export("process_filter_blocks_personality")
+unsafe fn blocksPersonality(p: *mut process, childIsNative: bool) -> bool {
+    let native = Ptr.toBorrow(p as *process).pers == (borrow personality_native as *personality);
+    if (native == childIsNative) {
+        return false;
+    }
+    let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let filtered = filterInForce(p as *process) || Ptr.toBorrow(thread_current() as *thread).seccomp != 0;
+    spin_unlock_irqrestore(lock, s);
+    return filtered;
+}
+
+/// The child's mask, decided and taken in one hold of the parent's lock. Both halves have to be under it together:
+/// whether a filter is in force decides which branch runs, so reading that separately lets an install land in between
+/// and the child start unrestricted after a filter its parent had already finished installing.
+/// Safety: `p` is a new process, not yet running; `parent` is null or a live process, its lock free.
+@export("process_inherit_syscall_mask")
+unsafe fn inheritMask(p: *mut process, parent: *mut process) {
+    if (parent.isNull()) {
+        fillMask(p, ~0u64);
+        return;
+    }
+    let lock = borrow mut Ptr.toBorrowMut(parent).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    if (Ptr.toBorrow(p as *process).pers == Ptr.toBorrow(parent as *process).pers) {
+        for (i in 0..COSMO_SYSCALL_MASK_WORDS) {
+            let word = Ptr.toBorrow(maskWord(parent as *process, i as usize)).loadWith(LoadOrdering.Relaxed);
+            Ptr.toBorrow(maskWord(p as *process, i as usize)).storeWith(word, StoreOrdering.Relaxed);
+        }
+    } else {
+        // Without a filter there is none to carry: every Linux program started by native init takes this path. A filtered
+        // parent and a child of the other personality process_spawn refuses with -EPERM, but its check and this are not
+        // one step, so a sibling thread can install a filter in between. The bits would mean different calls here than
+        // where they were written, so the child gets nothing -- only the calls its personality always allows, which lets
+        // it exit and nothing else. Never the parent's bits, and never all-ones, which would widen.
+        fillMask(p, if (filterInForce(parent as *process)) 0 else ~0u64);
+    }
+    spin_unlock_irqrestore(lock, s);
+}
+
+/// Safety: as inheritMask.
+unsafe fn fillMask(p: *mut process, word: u64) {
+    for (i in 0..COSMO_SYSCALL_MASK_WORDS) {
+        Ptr.toBorrow(maskWord(p as *process, i as usize)).storeWith(word, StoreOrdering.Relaxed);
+    }
+}
+
 @export("syscall_filtered_count")
 fn syscallFilteredCount() -> u64 => FILTERED.loadWith(LoadOrdering.Relaxed);
 
@@ -164,6 +236,21 @@ fn syscallCount() -> u64 => CALLS.loadWith(LoadOrdering.Relaxed);
 
 @export("syscall_unknown_count")
 fn syscallUnknownCount() -> u64 => UNKNOWN.loadWith(LoadOrdering.Relaxed);
+
+/// What the user gets for a call that came to `result`, after whatever signal is due.
+/// Safety: the caller's thread, at the end of a call; `frame` is its saved registers.
+unsafe fn afterCall(frame: *mut void, result: i64) -> i64 {
+    // A signal that arrived (or a kill, or an exiting process) is acted on here, on the system-call frame: a handler
+    // frame, a restart of an interrupted call, or the end of the process. The result register is set first so the
+    // frame the handler returns into carries it. A temporary mask (ppoll's) ends here too, whether or not a signal came:
+    // left for the next signal, it would be what that signal's handler returns to.
+    if (signal_pending() || Ptr.toBorrow(thread_current() as *thread).sig_restore_blocked) {
+        arch_user_regs_set_result_in_frame(frame, result);
+        signal_deliver(frame, true);
+        return arch_user_regs_result_in_frame(frame as *void);
+    }
+    return result;
+}
 
 /// Called by the arch entry: the value to place in the user's result register.
 /// Safety: the arch entry's: a system call's thread with interrupts on, `args` six words, `frame` its saved registers.
@@ -187,6 +274,19 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
     CALLS.fetchAddWith(1, Ordering.Relaxed);
     let proc = Ptr.toBorrowMut(p);
     proc.syscalls = proc.syscalls + 1;
+
+    // The filters a Linux program put on itself, asked of every number, one the kernel does not have among them, as Linux
+    // does. A trap's signal is delivered here: the call it stopped is over.
+    let me = thread_current();
+    if (Ptr.toBorrow(borrow mut Ptr.toBorrowMut(me).seccomp as *mut u64 as *AtomicU64).loadWith(LoadOrdering.Relaxed) !=
+        0) {
+        var answer: i64 = 0;
+        if (!seccomp_enter(me, nr, args, frame as *void, borrow mut answer as *mut i64)) {
+            let caller = Ptr.toBorrowMut(me);
+            caller.syscall_nr = nr;
+            return afterCall(frame, answer);
+        }
+    }
 
     let pers = Ptr.toBorrow(proc.pers);
     if (nr >= pers.count as u64 || handlerOf(pers, nr).read().isNull()) {
@@ -241,15 +341,6 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
     t.syscall_arg0 = a.a[0];
     process_check_kill();
     let handler = handlerOf(pers, nr).read();
-    var rc = handler(borrow mut a as *mut Args as *mut syscall_args);
-    // A signal that arrived (or a kill, or an exiting process) is acted on here, on the system-call frame: a handler
-    // frame, a restart of an interrupted call, or the end of the process. The result register is set first so the
-    // frame the handler returns into carries it. A temporary mask (ppoll's) ends here too, whether or not a signal came:
-    // left for the next signal, it would be what that signal's handler returns to.
-    if (signal_pending() || t.sig_restore_blocked) {
-        arch_user_regs_set_result_in_frame(frame, rc);
-        signal_deliver(frame, true);
-        rc = arch_user_regs_result_in_frame(frame as *void);
-    }
-    return rc;
+    let rc = handler(borrow mut a as *mut Args as *mut syscall_args);
+    return afterCall(frame, rc);
 }

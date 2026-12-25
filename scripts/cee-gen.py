@@ -384,6 +384,8 @@ PORTS = [
      True),
     ("kernel/syscall/uaccesstest.cee", "kernel/syscall/uaccesstest.c",
      "The self-tests of the exception fixups and the user-access guard: uaccess, uaccess-guard", None, True),
+    ("kernel/syscall/seccomp.cee", "kernel/syscall/seccomp.c", "The filters a Linux program puts on its calls (seccomp)", None,
+     True),
     ("kernel/syscall/syscall.cee", "kernel/syscall/syscall.c",
      "The system-call dispatcher, the filter and the counters (syscall.h)", None, True),
     ("kernel/syscall/native.cee", "kernel/syscall/native.c",

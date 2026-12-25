@@ -165,6 +165,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/signal.c \
 	kernel/process/native_signal.c \
 	kernel/process/proctest.c \
+	kernel/syscall/seccomp.c \
 	kernel/syscall/syscall.c \
 	kernel/syscall/native.c \
 	kernel/syscall/jobctl.c \

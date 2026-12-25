@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 12 | 8 | 26 |
+| Linux personality | 6 | 0 | 12 | 9 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 8 | 19 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **19** | **44** | **110** | **215** |
+| **all** | **42** | **19** | **44** | **111** | **216** |
 
 ## Block devices
 
@@ -234,6 +234,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
+- **LX-39** nice-to-have, M. No supervisor for a filtered program (`SECCOMP_RET_USER_NOTIF`, `SECCOMP_FILTER_FLAG_NEW_LISTENER`): container runtimes that answer a call for the program inside cannot. The rest of seccomp is there (docs/compat/linux/design.md).
 - ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.

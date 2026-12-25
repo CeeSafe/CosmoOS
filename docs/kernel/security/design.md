@@ -375,6 +375,17 @@ way to read the current mask back, and any notification to another
 process (seccomp's user notification), which needs a supervisor this
 system does not have.
 
+**A Linux program has Linux's filters** (`kernel/syscall/seccomp.cee`;
+[Linux personality](../../compat/linux/design.md#filters-a-program-puts-on-itself)),
+because its sandbox was written for them. They see a call's arguments, and
+the objection above still holds: they see the six registers, which are fixed
+by then, and never what a pointer points to, which is why such a sandbox
+refuses `openat` whole and has another process open files. They are asked
+before this mask, of every number, and neither loosens the other. Whatever is
+installed is kept through `fork`, new threads and `exec`, and a filtered
+thread cannot run a program of the other personality, whose numbers its
+filter was not written for.
+
 ## 1g. The audit log
 
 What a privilege was used for, and what was refused, one line of text each

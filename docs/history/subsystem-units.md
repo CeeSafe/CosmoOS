@@ -4771,6 +4771,14 @@ See the [history index](README.md).
     `kaslr` stage.
   - Backlog BOOT-1 closed; BOOT-14 opened.
   - Report: `docs/audit/2026-12-23-kernel-slide-report.md`.
+- **Filters a Linux program puts on its own calls** (2026-12-23,
+  `linux-seccomp`):
+  - `kernel/syscall/seccomp.cee` (new): `seccomp(2)` and `prctl`'s two, with
+    Linux's checks, answers, TSYNC and strict mode; the dispatcher asks it
+    first about every call.
+  - `lxseccomp` (Linux too), `test_seccomp` (host), `fuzz_seccomp`.
+  - Roadmap 2.0 SE2's filter; backlog LX-39 opened.
+  - Report: `docs/audit/2026-12-23-linux-seccomp-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

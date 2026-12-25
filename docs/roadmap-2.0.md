@@ -2274,6 +2274,10 @@ users with login, and audit logging of privileged operations (SEC-2).
 Fix the `/etc` escalation (SEC-1). The filter's rule language and its
 evaluator are in CeeSafe.
 
+The filter for Linux programs is done (2026-12-23,
+`kernel/syscall/seccomp.cee`, `lxseccomp`: a program is killed on a denied
+call).
+
 - [ ] **Acceptance:** a process in capability mode cannot open a path it
   holds no directory handle for, on both personalities; OpenSSH's
   privilege-separated child (A5) runs in it; a seccomp-filtered Linux

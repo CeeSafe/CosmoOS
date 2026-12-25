@@ -456,6 +456,8 @@ int process_domain_alloc(uint32_t *out);
  * differently, so the bits cannot be carried across
  * (docs/kernel/security/design.md §1f). */
 bool process_filter_blocks_personality(struct process *p, bool child_is_native);
+/* The mask of a new process: its maker's (syscall.cee). */
+void process_inherit_syscall_mask(struct process *p, struct process *parent);
 
 /* Resource limits of the calling process (docs/kernel/security/design.md §2):
  * -EINVAL for an unknown resource or a NOFILE value above the table size,

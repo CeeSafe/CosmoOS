@@ -206,6 +206,7 @@ extern "C" {
     const SIGSRC_KERNEL: u32 = 3;
     const SIGSRC_CHILD: u32 = 4;
     const SIGSRC_TIMER: u32 = 5;
+    const SIGSRC_SECCOMP: u32 = 6;
     const SA_ONSTACK: u64 = 0x08000000;
     const SA_RESTORER: u64 = 0x04000000;
     const SIGSEGV: i32 = 11;
@@ -851,6 +852,13 @@ fn fillSiginfo(info: borrow Info) -> SigInfo {
         si.u[1] = truncate<u32>(info.status);
         si.u[2] = truncate<u32>(info.faultAddr);
         si.u[3] = truncate<u32>(info.faultAddr >> 32);
+    } else if (info.source == SIGSRC_SECCOMP) {
+        si.code = truncate<i32>(info.code); // SYS_SECCOMP
+        si.errno = info.status;
+        si.u[0] = truncate<u32>(info.faultAddr); // the call's address, its number, the processor's name for filters
+        si.u[1] = truncate<u32>(info.faultAddr >> 32);
+        si.u[2] = info.senderPid;
+        si.u[3] = info.senderUid;
     }
     return si;
 }
