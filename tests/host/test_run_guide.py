@@ -9,6 +9,8 @@ With a fake session that answers each typed command from a script:
 - in an `optional` block a command whose expected line is missing is
   noted and the block's next command is still typed and checked; outside
   one the same answer fails the run;
+- `(no output)` is content with the kernel's log lines wherever they come,
+  before the command's echo too, and with nothing else;
 - `optional` is accepted on a console block's test line only.
 """
 import os
@@ -76,6 +78,16 @@ ok(raises(lambda: g.run_console(s, BODY, "t"), g.Fail) and s.typed.count("wget h
 
 s = Session({"wget http://a/": ["wget: server returned error: HTTP/1.1 404 Not Found"], "wget https://a/": [GOOD]})
 ok(raises(lambda: g.run_console(s, BODY, "t"), g.Fail) and s.typed == ["wget http://a/"], "a 404 is not retried")
+
+LOG = "[ INFO] process: pid 9 'sleep' exited with status 143"
+for shown, quiet, what in (("jobs\n", True, "nothing"),
+                           (f"jobs\n{LOG}\n", True, "a log line after the command"),
+                           (f"{LOG}\njobs\n", True, "a log line between the prompt and the command"),
+                           (f"\n{LOG}\njobs\n", True, "the same on a line of its own"),
+                           ("jobs\n[1]+  Running  sleep 60\n", False, "an answer"),
+                           (f"{LOG}\njobs\n[1]+  Running  sleep 60\n", False, "an answer and a log line before the command")):
+    ok(raises(lambda: g.expect(shown, ["(no output)"], "t"), g.Expected) != quiet,
+       f"(no output): {what} {'passes' if quiet else 'fails'}")
 
 warned = []
 s = Session({"wget http://a/": ["nothing like it"], "wget https://a/": [GOOD]})

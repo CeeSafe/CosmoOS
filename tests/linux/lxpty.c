@@ -353,6 +353,30 @@ int main(int argc, char **argv)
     CHECK(r >= 1 && b[0] == 'x', r);
     q = 7;
     CHECK(sc3(LX_ioctl, m, LX_FIONREAD, &q) == 0 && q == 0, q);   /* nothing echoed */
+
+    /* What was typed ahead outlives a change of mode, both ways; TCSETSF drops it. The naps are for Linux, whose
+     * worker takes the master's bytes to the slave. */
+    struct lx_termios cooked = tio;
+    cooked.c_lflag &= ~(uint32_t)LX_ECHO;
+    CHECK(sc3(LX_ioctl, s, LX_TCSETS, &cooked) == 0 && sc3(LX_write, m, "one\ntw", 6) == 6, 0);
+    nap_ms(20);
+    CHECK(sc3(LX_ioctl, s, LX_TCSETS, &raw) == 0, 0);
+    CHECK(sc3(LX_ioctl, s, LX_FIONREAD, &q) == 0 && q == 6, q);
+    r = sc3(LX_read, s, b, sizeof(b));
+    CHECK(r == 6 && memeq(b, "one\ntw", 6), r);
+    CHECK(sc3(LX_write, m, "th", 2) == 2, 0);
+    nap_ms(20);
+    CHECK(sc3(LX_ioctl, s, LX_TCSETS, &cooked) == 0 && sc3(LX_write, m, "ree\n", 4) == 4, 0);
+    nap_ms(20);
+    r = sc3(LX_read, s, b, sizeof(b));
+    CHECK(r == 2 && memeq(b, "th", 2), r);
+    r = sc3(LX_read, s, b, sizeof(b));
+    CHECK(r == 4 && memeq(b, "ree\n", 4), r);
+    CHECK(sc3(LX_write, m, "gone", 4) == 4, 0);
+    nap_ms(20);
+    CHECK(sc3(LX_ioctl, s, LX_TCSETSF, &raw) == 0 && sc3(LX_write, m, "!", 1) == 1, 0);
+    r = sc3(LX_read, s, b, sizeof(b));
+    CHECK(r == 1 && b[0] == '!', r);
     CHECK(sc3(LX_ioctl, s, LX_TCSETS, &tio) == 0, 0);
     /* The window size, set on either side, read on the other. */
     struct lx_winsize ws = { .ws_row = 24, .ws_col = 80 }, got = { 0 };

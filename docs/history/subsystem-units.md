@@ -5073,6 +5073,13 @@ See the [history index](README.md).
   - The same for a `ramfs` that is unmounted, and for a rename that has to find
     out whether a directory goes into itself; paths have no limit of 40 names.
   - Backlog VFS-18, CFS-44. Report: `docs/audit/2026-12-25-deep-dirs-report.md`.
+- **ceessh 0.1.5** (2026-12-25, `ceessh-0.1.5`):
+  - `ports/ceessh/`: the package goes from 0.1.3 to 0.1.5. Its rsync is off,
+    and does not work here yet: CeeSafe's library cannot list a folder
+    where it is built without `linux/openat2.h`.
+  - Its README no longer says that there is no seccomp: the server's process
+    without rights is held to its filter.
+  - Report: `docs/audit/2026-12-25-ceessh-0.1.5-report.md`.
 - **A listener's port is free when it is closed** (2026-12-25, `listener-close`):
   - A network worker that wakes a socket keeps its memory and no longer the
     socket itself, so the close that a program makes is the one that frees the port.
@@ -5083,6 +5090,11 @@ See the [history index](README.md).
     ways in which a signal ends a process; they had it the other way round.
   - `tools/kill-status-probe.py`; `lxtrace` found it in CI.
   - Backlog SMP-9. Report: `docs/audit/2026-12-25-kill-status-report.md`.
+- **What is typed ahead stays** (2026-12-25, `type-ahead`):
+  - A terminal that changes between lines and single keys keeps its queued input, as
+    Linux's do; it dropped it, so keys typed before a shell's prompt were lost.
+  - `tty-ldisc`, `lxpty`, `tools/type-ahead-probe.py`.
+  - Backlog USR-18. Report: `docs/audit/2026-12-25-type-ahead-report.md`.
 - **A boot set that fits twice** (2026-12-25, `small-set`):
   - Programs, libraries and modules in the boot archive have no debug sections: 14 MiB in
     place of 27, on the disk, in the download and in the live system's memory.

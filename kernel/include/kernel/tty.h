@@ -132,10 +132,8 @@ int64_t tty_write(struct tty *t, const void *buf, size_t len, bool nonblock);
 
 void tty_get_stats(struct tty *t, struct tty_stats *out);
 
-/* The modes a program sees and sets (docs/kernel/tty/design.md,
- * "Modes"). Setting them drops whatever input is queued when the
- * canonical bit changes: the ring holds lines in one mode and bytes in
- * the other, and a reader must not be handed a mixture. */
+/* The modes a program sees and sets (docs/kernel/tty/design.md, "Modes"). What is queued stays when the canonical bit
+ * changes, in the new mode's shape. */
 void tty_get_termios(struct tty *t, struct cosmo_termios *out);
 void tty_set_termios(struct tty *t, const struct cosmo_termios *in);
 /* The terminal's size in characters, 0x0 when it does not know (the

@@ -83,6 +83,7 @@ def encrypted_cmd(cmd):
 TARGET_MIB = 256
 SS = 512
 EXIT_SUCCESS = (0x10 << 1) | 1
+EXIT_FAILURE = (0x11 << 1) | 1
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 ROOT_TYPE = uuid.UUID("c9b09224-e00d-418e-846a-9f1d9a61bfd5")
 
@@ -334,6 +335,10 @@ class Boot:
             raise Fail(f"{self.name}: QEMU did not exit after {cmd!r}")
         self.reader.join(timeout=5)
         self.log.close()
+        if rc == EXIT_FAILURE:
+            # The kernel's own word for a panic or an init that failed. A CI run's log files are hard to come by.
+            print(f"{self.name}: the system ended with a failure after {cmd!r}; its last lines:")
+            print("".join(f"  | {line}\n" for line in self.text().splitlines()[-40:]), end="", flush=True)
         return rc
 
     def kill(self):

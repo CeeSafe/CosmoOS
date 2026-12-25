@@ -27,6 +27,13 @@ ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
 `ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
 waits for that now, 10 s at the most.
 
+**Fixed: `test-ports` lost a command it had typed (2026-12-25):** `no line
+matching '^tmux-gone=1$'` on x86-64, in the runs of PRs #679, #691 and #692.
+The first was put down to tmux's server ending late, and the test has waited
+for that since. The cause was the kernel's: a shell's prompt changes the
+terminal's mode, and that dropped what had been typed before it
+(docs/audit/2026-12-25-type-ahead-report.md).
+
 **Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
 an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
 every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three
@@ -6593,3 +6600,34 @@ children that count in a loop was killed, and the log has it as `exited with sta
 0`. The kernel's own fault, on main too: the kill was marked before the status it
 leaves, and the child, running on another CPU, saw the mark in between. Fixed in
 `kill-status` (SMP-9).
+
+## `module-cycle` over its budget, with the watchdog's dump, x86-64, 2026-12-25
+
+One boot of main at `1053876f` on the Mac (debug, QEMU's emulation,
+`QEMU_SMP=1`): all 546 self-tests passed and the boot test failed, on two
+lines:
+
+```
+[WATCHDOG] no progress for 8004 ms; scheduler state:
+SELFTEST: module-cycle     ... ok (8271 ms)
+boot-test: FAIL after 241.5s
+  - forbidden marker /^\[WATCHDOG\] no progress/: [WATCHDOG] no progress for 8004 ms; scheduler state:
+  - self-test module-cycle took 8271 ms (budget 8000 ms)
+```
+
+The next boot of the same build passed, `module-cycle` in 2692 ms, as did
+AArch64's between the two and CI's run of that commit. Nothing was stuck:
+`kmain` was running, its last tick 14 ms before the dump, and the dump's
+backtrace is `selftest_module_cycle`, `module_unload`, `klog`, `kvlog`,
+`arch_irq_restore_hw`: the test writing one of its lines. It writes 1104 of
+them (232 loads and unloads), and the watchdog's progress is a test ending.
+
+The whole boot was slow where it wrote or did block I/O and not elsewhere:
+of the 47 tests of a second or more the median took 1.12 times the next
+boot's time, `module-cycle` 3.07, `fault-blk` 5.29, `aio-pwrite-dirty` 2.49,
+`blk-irq-budget` 2.00. The load average was 5.5 when the boot began and 6.4
+when it ended, low, but it had been far higher before (other builds: the
+15-minute figure was still 56), and what the disk and QEMU's log were still
+doing was not measured. Recorded as a sighting, not explained: the
+host's I/O is the guess, and the same test's time over several boots on a
+quiet host with the log on a slow disk would test it. Not widened.

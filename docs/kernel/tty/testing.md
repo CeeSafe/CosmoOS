@@ -34,6 +34,10 @@ after the network tests and before `ipc-pipe` and the process tests.
 | 100 lines of 99 `a` + `\n` | `dropped_lines > 0`, `lines == 40`; 40 reads of 100 bytes drain the ring (`used == 0`) |
 | a reader thread with nothing queued, then `wake\n` after 20 ms | the thread was still blocked, then returned `wake\n` |
 | a reader thread blocked non-canonically under `VMIN` 1, then a `tcsetattr` setting `VMIN` 0 | the thread was still blocked, then returned 0 -- a mode change releases a reader it no longer promises anything to |
+| `one\ntw^Dth` in canonical mode, then raw | one read of `one\ntwth` (8 bytes) |
+| `a\nb` in raw mode, then canonical, then `c\n` | `a\n`, `b`, `c\n` |
+| `x` raw, `y` canonical, then raw | `xy`: no mark is left |
+| 4400 `a` raw, then canonical | `lines` = 1, 4095 bytes are read: the last one's place is the mark's |
 | `tty_read(t, buf, 0)` | 0 without blocking |
 | final statistics | `eofs == 1`, `lines_in > 0` |
 

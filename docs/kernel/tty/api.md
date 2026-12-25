@@ -112,10 +112,9 @@ Snapshot under the lock. For tests and diagnostics.
 
 ### `void tty_get_termios(struct tty *t, struct cosmo_termios *out)`, `void tty_set_termios(struct tty *t, const struct cosmo_termios *in)`
 The modes a program sees and sets (`COSMO_TTY_ECHO`, `ICRNL`, `ICANON`,
-`ISIG`, plus `vmin`/`vtime`). Setting them **drops whatever input is
-queued when the canonical bit changes**: the ring holds records in one
-mode and bare bytes in the other, and a reader must not be handed a
-mixture. It also **wakes every blocked reader**, because a reader that
+`ISIG`, plus `vmin`/`vtime`). Input that is queued when the canonical bit
+changes **stays, in the new mode's shape**: the ring holds records in one
+mode and bare bytes in the other (design.md, "Modes"). It also **wakes every blocked reader**, because a reader that
 arrived under the old modes may have nothing left to wait for: `VMIN` 0
 means "answer with whatever is there, including nothing", and a thread
 asleep on the old promise would never hear that it was withdrawn. Any
