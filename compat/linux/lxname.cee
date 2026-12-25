@@ -47,6 +47,8 @@ extern "C" {
     const LX_O_RDWR: i64 = 2;
     const LX_O_NONBLOCK: u32 = 0o4000;
     const LX_O_CLOEXEC: u32 = 0o2000000;
+    const LX_O_PATH: i64 = 0o10000000;
+    const COSMO_O_PATH: u32 = 0x80000;
     const LX_F_DUPFD: u32 = 0;
     const LX_F_GETFD: u32 = 1;
     const LX_F_SETFD: u32 = 2;
@@ -84,6 +86,7 @@ extern "C" {
     fn kobject_set_nonblock(obj: *mut kobject, on: i32) -> i32;
     fn pipe_create(readEnd: *mut *mut kobject, writeEnd: *mut *mut kobject) -> i32;
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_flags(f: *file) -> u32;
     fn file_put(f: *mut file);
     fn file_dir_base_ok(f: *file) -> bool;
     fn file_sync(f: *mut file) -> i32;
@@ -531,6 +534,11 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
         let r = kobject_set_nonblock(obj, if ((arg(a, 2) & LX_O_NONBLOCK as u64) != 0) 1 else 0);
         rc = if (r < 0 && r != -EOPNOTSUPP) r as i64 else 0;
     } else if (cmd == LX_F_GETFL) {
+        let f = file_from_kobject(obj); // no reference of its own: `obj` holds it
+        if (!f.isNull() && (file_flags(f as *file) & COSMO_O_PATH) != 0) {
+            kobject_put(obj);
+            return LX_O_PATH; // fdopendir asks for it, to refuse such a descriptor
+        }
         let canRead = (rights & HANDLE_RIGHT_READ) != 0;
         let canWrite = (rights & HANDLE_RIGHT_WRITE) != 0;
         rc = if (canRead && canWrite) LX_O_RDWR else if (canWrite) LX_O_WRONLY else LX_O_RDONLY;
