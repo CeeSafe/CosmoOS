@@ -808,7 +808,10 @@ At mount, `orphan_replay` does what `cfs_evict` would have done: queues
 the blocks for release and clears the slot. **Queues, not frees** -- the
 release is deferred, because the root the mount is running on still
 names those blocks, so the space comes back when that mount's first
-commit publishes it, exactly as an ordinary eviction's does.
+commit publishes it, exactly as an ordinary eviction's does. An inode
+with more blocks than one transaction frees is left on the record for
+`cfs_orphans_finish`, after the mount is live ("A transaction frees a
+bounded number of blocks", "The mount").
 
 Four details are load-bearing. It reads the inode **raw**, because an
 inode with no links is what the ordinary read calls absent. It **skips a slot that is already empty** before
@@ -2732,7 +2735,8 @@ limit (half of what it may hold; `pagecache_throttle`). A 4 GiB image
 written to a new pool under Hyper-V with 4 GiB of memory was committed
 in transactions of about 129000 blocks (504 MiB), where the same write
 on a list was one of about 1750 blocks at a time, and ended with an I/O
-error after 400 of them (backlog CFS-41).
+error after 400 of them (backlog CFS-41). A transaction that frees is
+bounded since ("A transaction frees a bounded number of blocks").
 Fewer and larger write-backs also make fewer runs: pages written back
 together are allocated together and their runs merge.
 
@@ -2774,6 +2778,118 @@ before the code. Three things were built differently:
 - **A list becomes a tree at the old bound**, not below it. The plan
   closed CFS-36 and CFS-38 with the tree; the first was closed apart from
   it, and the second stays open ("What a change costs").
+
+## A transaction frees a bounded number of blocks (CFS-41)
+
+A block the open transaction stops naming is not free until the
+transaction's root is on disk. Until then it waits in a list in memory
+(`pending_free`; `pending_exempt` for the few a snapshot is not asked
+about), 8 bytes a block, and the commit writes the list into the record
+of what the root freed, asks the snapshots about each entry, and clears
+the bits.
+
+Nothing bounded the list. It grew by doubling (`krealloc`), and at
+524,288 blocks it is 4 MiB, the most `kmalloc` gives in one piece: the
+next doubling failed, and every block freed after it was leaked, with a
+line on the console for each. So a transaction freed at most 2 GiB, and
+three things free more than that at once:
+
+- **a delete** (`cfs_evict` cut the whole file in one call): 10,926
+  lines when a virtual machine's disk of about 535,000 blocks was
+  deleted (Hyper-V, 4 GiB, 2026-12-24);
+- **a truncate**, the same cut with a file left;
+- **a file written over**, since format version 16: each page written
+  back frees the block it replaces, and a transaction is every dirty
+  page of the mount (above, "What a change costs": 129,000 blocks at a
+  time with 4 GiB of memory; by that proportion 16 GiB reaches the
+  limit, which was not measured).
+
+The other costs of a long list are its own reasons for a bound: the
+record of 2 GiB of frees is 1037 blocks that the commit must find room
+for, and the snapshot question takes a byte a block in one allocation.
+
+### The bound
+
+A transaction that holds `g_cosmofs_txn_frees` frees, 65536 (256 MiB of
+data, a list of 512 KiB, a record of 130 blocks), is committed by
+whoever finds it so (`cfs_txn_full`), at a point where what the
+transaction has changed is whole (CF36):
+
+- **A write-back** (`cfs_writepage`, `cfs_writepages`), after its page
+  or record is stored and the inode that names it is. The state is the
+  one a `sync` at that moment would have committed.
+- **A cut** (`cfs_truncate`, `cfs_evict`) frees in steps (`cutSteps`).
+  Each step cuts the file to the multiple of half the bound below the
+  end of its map (`cfs_txn_cut`: 32768 blocks, 128 MiB, in whole records
+  so that no step ends inside a record, which would be written again as
+  plain blocks), and the file is that long from then on. When the steps
+  have filled the transaction the inode is stored at that length and
+  the transaction committed. The last step, to the length asked, is
+  what the cut always was, and after it a full transaction is committed
+  too: files and cuts too small for steps add up, as when a directory
+  of them is deleted.
+
+  The steps are of the map and not of the length (`cfs_map_end`): a
+  length may be set far past any data, and a step over a hole frees
+  nothing and so never ends a transaction. A file made 1 TiB long with
+  one page in it is cut in one step.
+
+  A truncate lets the tree lock go after each such commit and takes it
+  again, so nothing on the mount waits for the whole cut; its caller
+  holds the vnode's lock and a reference that keeps the mount. A delete
+  keeps the lock from its first step to its last, as it did when it was
+  one call: the vnode being released is in no table an unmount looks
+  at, and the lock is what makes the unmount's commit wait for it. Only
+  a delete that has steps makes its inode writable for them
+  (`cfs_vnode_prepare`, which needs memory): a file with no more mapped
+  than a step frees is deleted by the calls that deleted it before.
+
+A commit made for the bound that fails is not the operation's failure:
+the pages are stored and the cut goes on, the transaction grows as it
+used to, and whoever syncs next hears of it.
+
+The variable is not a tunable (no sysctl reads it): it is a variable so
+that `cosmofs-free-bound` can lower it.
+
+### A stop in the middle of a cut
+
+A cut made of smaller cuts can be stopped between two of them. A
+truncate then leaves the file at a length between the old one and the
+one asked, its data whole up to there: the state an application gets
+from a sequence of smaller truncates.
+
+A delete leaves an inode with no name and part of its blocks. The
+unlink put it on the orphan record (`cfs_super.orphan_root`), which usually
+never reaches the disk because the eviction follows in the same
+transaction; now the first commit between two steps writes it, and the
+mount after the stop finds the inode there.
+
+### The mount
+
+The replay of the orphan record releases what it finds in memory and
+commits nothing (a read-only mount must be able to do it, and a mount
+that fails must leave the disk as it was). An inode with more blocks
+than one step frees, or one found when the replay's transaction is
+already full, is therefore not released there: it stays on the record
+(`cfs_orphan_replay` puts it back on the list), and
+`cfs_orphans_finish` releases it once the mount is live, in the same
+steps and with the same commits. The mount waits for it. A read-only
+mount and a maintenance mount (`cosmofs_check_dev`) leave it as they
+found it, and `cosmofs_stats` counts it in `pending_orphans`.
+
+### What is not bounded
+
+- Deleting a snapshot or a clone, a rollback, and the check's repair
+  free what they free in one transaction, as before (backlog CFS-43).
+- A clone's inode is not on the orphan record (design.md, "Clones"), so
+  a stop in the middle of a delete inside a clone leaves an inode with
+  no name that only the check finds.
+- A file's checksum blocks go with the last step, about one for 1016
+  data blocks.
+
+A block the list still has no memory for (a real shortage now, not the
+allocator's limit) is leaked as before; the console says so for the
+first, and again each time the count since boot has doubled.
 
 ## Hard links (roadmap 1.2 A2)
 

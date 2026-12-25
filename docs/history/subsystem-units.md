@@ -4772,6 +4772,24 @@ See the [history index](README.md).
     timers could stop it for good while it waited for the virtio-rng.
   - `tools/firmware-net-probe.py` shows both, with a slow virtio-rng.
   - Report: `docs/audit/2026-12-24-firmware-net-report.md`.
+- **A transaction frees a bounded number of blocks** (2026-12-24,
+  `cosmofs-free-runs`):
+  - CFS-41: the list of a transaction's freed blocks grew until
+    `kmalloc` refused it at 4 MiB (524,288 blocks), and every block
+    after that was leaked with a line each: a file of 2 GiB deleted,
+    cut or written over in one transaction.
+  - CF36: a transaction that holds 65536 frees is committed after a
+    write-back and between the steps of a cut; a truncate and a delete
+    free in steps of 128 MiB of the map with the inode stored at each
+    length, and commit a full transaction at their end; a
+    mount finishes an inode it finds half deleted, in the same steps,
+    once it is live.
+  - `cosmofs-free-bound`; `tools/cosmofs-free-bound-probe.py`.
+  - Backlog CFS-41 closed; CFS-43 opened (a snapshot's and a clone's
+    delete, a rollback and the check's repair are not bounded).
+  - VFS-17 opened, found in review: an unmount does not see a vnode
+    between its leaving the mount's table and its release.
+  - Report: `docs/audit/2026-12-24-cosmofs-free-bound-report.md`.
 - **The counter that a program reads itself** (2026-12-24, `user-counter`):
   - `arch_timer_start_tick` sets `CNTKCTL_EL1.EL0VCTEN`, so ARM64 programs
     may read `CNTVCT_EL0` and `CNTFRQ_EL0`, as on Linux. Valkey does.
