@@ -3,6 +3,8 @@ echo "CosmoOS userland ready"
 # Where users' homes and the scheduled jobs' tables go, for a system
 # installed before it had either.
 mkdir -p /home /var/spool/cron/crontabs
+# Where Linux programs look for processors, disks and network cards.
+mkdir -p /sys && mount -t sysfs sysfs /sys
 # The filesystems /etc/fstab lists (shell completeness S6), before the
 # services that may use them. BusyBox mount; one that fails is reported
 # and the rest still mount.

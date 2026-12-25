@@ -40,7 +40,9 @@ Constants: `VFS_NAME_MAX` 255 (one component), `VFS_PATH_MAX` 1024
   operations on a **regular file**. The character-device callbacks
   (`read`/`write` and their `_file` forms) are the exception and run
   with **no filesystem lock at all** — invariant V32, because a device
-  may sleep and one vnode serves every opener of the node. A NULL
+  may sleep and one vnode serves every opener of the node. A regular
+  file with neither `write_file` nor `writepage` can keep nothing: a
+  write to it is `-EIO`, as to Linux's `/proc` and `/sys`. A NULL
   callback yields `-ENOTSUP` from the VFS entry.
 - `struct vnode`: kobject, `mnt`, `ino`, `type`, `mode`, `uid`, `gid`,
   `nlink`, `size`, `mtime_ns`, `ctime_ns`, `ops`, `fs_priv`, page cache

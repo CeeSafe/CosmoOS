@@ -4881,6 +4881,13 @@ See the [history index](README.md).
   - `test_netlink`; `lxnetlink` in every boot.
   - Backlog LX-7 closed.
   - Report: `docs/audit/2026-12-23-netlink-report.md`.
+- **/sys** (2026-12-23, `sysfs`):
+  - `kernel-services/filesystem/sysfs/sysfs.cee`: processors, one memory node,
+    network interfaces, disks and partitions and PCI devices at Linux's paths,
+    read-only; `/etc/rc` mounts it.
+  - `test_sysfs`; `lxsysfs` in every boot.
+  - Backlog LX-38 closed.
+  - Report: `docs/audit/2026-12-23-sysfs-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.
