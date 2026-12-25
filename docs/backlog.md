@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 9 | 10 | 25 |
+| Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 8 | 19 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **40** | **114** | **217** |
+| **all** | **43** | **20** | **40** | **113** | **216** |
 
 ## Block devices
 
@@ -210,7 +210,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-8** usability, S. `setsockopt` took TCP's common options and refused `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS` and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.~~ Done 2026-12-23 in three units (docs/audit/2026-12-23-linux-sockets-report.md, 2026-12-23-dual-stack-report.md, 2026-12-23-socket-options-report.md).
 - **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
-- **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).
+- **LX-11** usability, L. `/proc` and `/sys` are partial; no real distribution userland validated (Linux phase 4).
 - **LX-12** usability, M. termios: most flags and control characters are accepted and ignored.
 - ~~**LX-13** usability, S. No nice values or `setpriority`/`nice` (`stat` reports 20/0 for every process).~~ Done by roadmap 1.2 A5's second and third PRs: the interface (`getpriority`/`setpriority` with Linux's rules, in CeeSafe, `kernel/process/nice.c`; `RLIMIT_NICE`; fork and spawn inherit, exec keeps; `/proc/<pid>/stat` and `ps -o nice`; BusyBox `nice` and `renice`), then a weighted fair share at the default level by Linux's weights (`kernel/scheduler/fair.c`, from CeeSafe). Left: the value is per process, not per thread, and the balancer counts threads, not weights.
 - ~~**LX-14** usability, S. `ITIMER_VIRTUAL` and `ITIMER_PROF` are `-EINVAL`.~~ Done by roadmap 1.2 A5's first PR (CPU time split into user and system time by the tick's samples; both timers, `getrusage`, `times`, the CPU-time clocks; the arithmetic in CeeSafe, `kernel/process/cputime.c`).
@@ -238,7 +238,7 @@ Open lines (struck lines are not counted):
 - **LX-35** nice-to-have, M. `fallocate` sets no space aside and gives none back: a filesystem that writes each block to a fresh place has nothing to set aside for one file, and `FALLOC_FL_PUNCH_HOLE` writes zeros because no filesystem operation frees a file's middle.
 - ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
-- **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
+- ~~**LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.~~ Done 2026-12-23 (`sysfs`): processors, interfaces, disks and PCI devices at Linux's paths, read-only (docs/audit/2026-12-23-sysfs-report.md).
 - **LX-39** nice-to-have, M. No supervisor for a filtered program (`SECCOMP_RET_USER_NOTIF`, `SECCOMP_FILTER_FLAG_NEW_LISTENER`): container runtimes that answer a call for the program inside cannot. The rest of seccomp is there (docs/compat/linux/design.md).
 - **LX-40** nice-to-have, M. No hardware breakpoints or watchpoints for `ptrace` (x86-64's debug registers, AArch64's `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH`): a debugger's `watch` steps through the program.
 - ~~**LX-41** usability, M. No `/proc/<pid>/task` (a debugger that attaches to a running program finds its other threads there, `top -H` and `ps -L` list them) and no `/proc/<pid>/mem` (gdb falls back to ptrace); `personality(ADDR_NO_RANDOMIZE)` is refused, so a program's addresses differ in each of gdb's runs.~~ Done 2026-12-23 (docs/audit/2026-12-23-proc-tasks-report.md).

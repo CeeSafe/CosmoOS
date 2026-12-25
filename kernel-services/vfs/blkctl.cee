@@ -296,6 +296,20 @@ unsafe fn fillDev(d: *mut cosmo_blkctl_dev, bd: *mut blkdev, boot: borrow [u8; 1
     }
 }
 
+/// Block device `i` as LIST tells of it, for /sys (sysfs.cee); false past the last.
+/// Safety: `out` is a writable record; thread context.
+@export("blkctl_device")
+unsafe fn device(i: u32, out: *mut cosmo_blkctl_dev) -> bool {
+    let bd = blk_nth(i);
+    if (bd.isNull()) {
+        return false;
+    }
+    let boot: [u8; 16] = [0; 16];
+    fillDev(out, bd, borrow boot, false); // which one the loader came from is not asked
+    blkdev_put(bd);
+    return true;
+}
+
 /// LIST.
 /// Safety: `o` is a file's struct blkctl_open.
 unsafe fn list(o: *mut void) -> i64 {

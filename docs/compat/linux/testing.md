@@ -278,6 +278,10 @@ musl asks, with one byte behind the header), `routes`, `reads` (`MSG_TRUNC`,
 by a user) and `news` (one socket changes `lo`'s MTU and another hears of it),
 then `lxnetlink: ok`; on Linux too, in a network of its own.
 
+`lxsysfs` (`tests/linux/lxsysfs.c`) reads `/sys`: `files` and `lists`, then
+`lxsysfs: ok`; on Linux too
+([/sys](../../kernel-services/filesystem/sysfs/testing.md)).
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

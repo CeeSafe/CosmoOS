@@ -290,11 +290,10 @@ reads moved every later one down, so that another was passed over.
 
 ## Not done here
 
-`/sys` is not added. Section 56 names it as possible, not required, and
-there is nothing to put in it that `sysctl` does not already hold with a
-curated name list; a second empty namespace is not observability.
+`/sys`, which this document used to leave out, has [its own](../sysfs/design.md)
+since 2026-12-23: Linux's paths alone, for the programs that read them.
 
-Also absent, each because the kernel does not keep the fact or cannot
+Absent, each because the kernel does not keep the fact or cannot
 read it safely: `pagemap`, and anything that would require
 holding a lock across a read of user-controlled length. The argument vector is kept, cut at 256 bytes
 (`PROCESS_CMDLINE_MAX`), at spawn and exec, and inherited by a fork.

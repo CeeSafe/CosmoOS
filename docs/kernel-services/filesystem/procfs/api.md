@@ -93,5 +93,5 @@ directories have no `create`, `mkdir`, `unlink` or `rename`, so a write is
 
 Anything system-wide not on P4's list: those are `sysctl` names, which
 is a curated list, and a second spelling of a fact is how a namespace
-rots (invariant P2); `/proc/sys` has the few Linux programs read. `/sys` is
-not created.
+rots (invariant P2); `/proc/sys` has the few Linux programs read. `/sys` is a
+file system of its own (`../sysfs/`).

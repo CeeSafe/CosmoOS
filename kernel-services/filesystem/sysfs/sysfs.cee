@@ -1,0 +1,1081 @@
+// sysfs.cee - /sys: where programs made for Linux look for the machine's processors, disks, network interfaces and PCI
+// devices (docs/kernel-services/filesystem/sysfs/design.md, invariants Y1-Y3).
+//
+// Like /proc's system files (procfs.cee, P4), what is here is Linux's: a fixed list of its paths, in its formats, for
+// the programs that read them, and nothing of this system's own, which is in sysctl. Nothing can be written. The tree
+// is a table of names (row) with five places where the names are the machine's own: interfaces, disks, a disk's
+// partitions, processors and PCI devices. Where Linux has symbolic links to the devices themselves, this has the
+// directories. A file's text is made at each read, from the stack's, the block layer's and the device model's own
+// lists, and nothing is kept.
+
+@header(
+    "drivers/pci.h", "kernel/device.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/netif.h", "kernel/percpu.h",
+    "kernel/pmm.h", "kernel/string.h", "kernel/vfs.h", "uapi/cosmo/blkctl.h",
+)
+extern "C" {
+    enum vnode_type: u32;
+    struct blkdev;
+    struct file;
+    /// vfs.h's operations, the members this file's tables set.
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        readdir: extern "C" fn(*mut vnode, *mut u64, extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, *mut void) -> i32;
+        evict: extern "C" fn(*mut vnode);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+    }
+    struct fs_type {
+        name: *CChar;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+    }
+    struct mount {
+        root: *mut vnode;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        mode: u32;
+        uid: u32;
+        gid: u32;
+        nlink: u32;
+        size: u64;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+        flags: u32;
+    }
+    @cvalue("offsetof(struct vnode, type) == 56 && sizeof(((struct vnode *)0)->type) == 4")
+    const VNODE_TYPE_AT_56: bool = true;
+    const VNODE_REG: u32 = 1;
+    const VNODE_DIR: u32 = 2;
+    const VNODE_PINNED: u32 = 1;
+    const CONFIG_MAX_CPUS: u32 = 64;
+
+    struct netif_stats {
+        rx_packets: AtomicU64;
+        rx_bytes: AtomicU64;
+        rx_dropped: AtomicU64;
+        rx_errors: AtomicU64;
+        tx_packets: AtomicU64;
+        tx_bytes: AtomicU64;
+        tx_dropped: AtomicU64;
+        tx_errors: AtomicU64;
+    }
+    struct netif_info {
+        name: [u8; 8];
+        index: u32;
+        flags: u32;
+        mtu: u32;
+        mac: [u8; 6];
+        stats: netif_stats;
+    }
+    @cvalue("sizeof(struct netif_info)")
+    const NETIF_INFO_SIZE: usize = 120;
+    const NETIF_MAX: u32 = 32;
+    const NETIF_UP: u32 = 1;
+    const NETIF_LOOPBACK: u32 = 2;
+    const NETIF_NOARP: u32 = 4;
+
+    struct cosmo_blkctl_dev {
+        name: [u8; 16];
+        disk: [u8; 16];
+        sectors: u64;
+        sector_size: u32;
+        flags: u32;
+        start: u64;
+        index: u32;
+    }
+    @cvalue("sizeof(struct cosmo_blkctl_dev)")
+    const BLK_SIZE: usize = 96;
+    const COSMO_BLKCTL_PART: u32 = 1;
+    const COSMO_BLKCTL_RDONLY: u32 = 2;
+
+    struct bus_type;
+    struct device_driver {
+        name: *CChar;
+    }
+    struct device {
+        driver: *mut device_driver;
+    }
+    struct pci_device {
+        dev: device;
+        bus: u8;
+        slot: u8;
+        func: u8;
+        vendor: u16;
+        device: u16;
+        subsys_vendor: u16;
+        subsys_id: u16;
+        class: u8;
+        subclass: u8;
+        prog_if: u8;
+        revision: u8;
+    }
+    @cvalue("offsetof(struct pci_device, dev)")
+    const PCI_DEV_AT: usize = 0;
+    struct pmm_stats;
+    @cvalue(
+        "sizeof(struct pmm_stats) <= 16 * 8 && offsetof(struct pmm_stats, total_pages) == 0 && offsetof(struct pmm_stats, free_pages) == 8",
+    )
+    const PMM_STATS_FITS: bool = true;
+
+    fn kzalloc(size: usize) -> *mut void;
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn vfs_register_fs(fs: *mut fs_type) -> i32;
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn cpu_count() -> u32;
+    fn cpu_online(cpu: u32) -> bool;
+    fn netif_list(out: *mut netif_info, max: u32) -> u32;
+    fn netif_info_by_name(name: *CChar, out: *mut netif_info) -> bool;
+    fn pmm_get_stats(out: *mut pmm_stats);
+    fn bus_find(name: *CChar) -> *mut bus_type;
+    fn device_for_each(bus: *mut bus_type, each: extern "C" fn(*mut device, *mut void) -> i32, arg: *mut void) -> i32;
+    fn pci_cfg_read32(p: *pci_device, off: u16) -> u32;
+}
+
+extern "C" {
+    /// blkctl.cee: block device `i` as LIST tells of it; false past the last.
+    fn blkctl_device(i: u32, out: *mut cosmo_blkctl_dev) -> bool;
+}
+
+const ENOENT: i32 = 2;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+/// Where a struct vnode's `type`, a name CeeSafe reserves, is.
+const VN_TYPE: usize = 56;
+/// The size every file here has, as on Linux, and the most its text can be.
+const FILE_SIZE: usize = 4096;
+
+// ---- What a name is ----
+
+/// Directories below FILES, files from there on.
+const ROOT: u8 = 1;
+const BLOCK: u8 = 2;
+const CLASS: u8 = 3;
+const CLASS_NET: u8 = 4;
+const CLASS_BLOCK: u8 = 5;
+const DEVICES: u8 = 6;
+const SYSTEM: u8 = 7;
+const CPUS: u8 = 8;
+const NODES: u8 = 9;
+const NODE0: u8 = 10;
+const KERNEL: u8 = 11;
+const MM: u8 = 12;
+const HUGE: u8 = 13;
+const FS: u8 = 14;
+const CGROUP: u8 = 15;
+const FIRMWARE: u8 = 16;
+const EFI: u8 = 17;
+const BUS: u8 = 18;
+const PCI: u8 = 19;
+const PCI_DEVICES: u8 = 20;
+/// These are of one interface, processor, disk, partition or PCI device each.
+const NETIF: u8 = 30;
+const STATISTICS: u8 = 31;
+const CPU: u8 = 32;
+const TOPOLOGY: u8 = 33;
+const DISK: u8 = 34;
+const PARTITION: u8 = 35;
+const QUEUE: u8 = 36;
+const PCI_DEVICE: u8 = 37;
+/// In the table alone: what a disk and a partition both have.
+const EITHER: u8 = 40;
+
+const FILES: u8 = 64;
+const F_ONLINE: u8 = 64;
+const F_PRESENT: u8 = 65;
+const F_NONE: u8 = 66;
+const F_KERNEL_MAX: u8 = 67;
+const F_SELF_NUMBER: u8 = 68;
+const F_ZERO: u8 = 69;
+const F_SELF_MASK: u8 = 70;
+const F_SELF_LIST: u8 = 71;
+const F_ONLINE_MASK: u8 = 72;
+const F_DISTANCE: u8 = 73;
+const F_NODE_MEMINFO: u8 = 74;
+const F_HUGE_ENABLED: u8 = 75;
+const F_HUGE_SIZE: u8 = 76;
+const F_EFI_BITS: u8 = 77;
+const N_ADDRESS: u8 = 80;
+const N_ADDR_LEN: u8 = 81;
+const N_BROADCAST: u8 = 82;
+const N_CARRIER: u8 = 83;
+const N_FLAGS: u8 = 84;
+const N_INDEX: u8 = 85;
+const N_MTU: u8 = 86;
+const N_STATE: u8 = 87;
+const N_QUEUE_LEN: u8 = 88;
+const N_TYPE: u8 = 89;
+const N_UEVENT: u8 = 90;
+const S_RX_PACKETS: u8 = 100;
+const S_RX_BYTES: u8 = 101;
+const S_RX_DROPPED: u8 = 102;
+const S_RX_ERRORS: u8 = 103;
+const S_TX_PACKETS: u8 = 104;
+const S_TX_BYTES: u8 = 105;
+const S_TX_DROPPED: u8 = 106;
+const S_TX_ERRORS: u8 = 107;
+const B_DEV: u8 = 110;
+const B_SIZE: u8 = 111;
+const B_RO: u8 = 112;
+const B_START: u8 = 113;
+const B_PARTITION: u8 = 114;
+const B_UEVENT: u8 = 115;
+const B_SECTOR: u8 = 116;
+const P_VENDOR: u8 = 120;
+const P_DEVICE: u8 = 121;
+const P_SUB_VENDOR: u8 = 122;
+const P_SUB_DEVICE: u8 = 123;
+const P_CLASS: u8 = 124;
+const P_REVISION: u8 = 125;
+const P_UEVENT: u8 = 126;
+const P_CONFIG: u8 = 127;
+const P_NODE: u8 = 128;
+
+/// A name in a directory.
+struct Row<region r> {
+    dir: u8;
+    what: u8;
+    name: StringView<r>;
+}
+
+const ROW_COUNT: usize = 93;
+
+fn at<region r>(dir: u8, what: u8, name: StringView<r>) -> Row<r> => Row { dir: dir, what: what, name: name };
+
+/// Every fixed name there is, by number.
+fn row(i: usize) -> Row<static> => match (i) {
+    0 => at(ROOT, BLOCK, "block"),
+    1 => at(ROOT, BUS, "bus"),
+    2 => at(ROOT, CLASS, "class"),
+    3 => at(ROOT, DEVICES, "devices"),
+    4 => at(ROOT, FIRMWARE, "firmware"),
+    5 => at(ROOT, FS, "fs"),
+    6 => at(ROOT, KERNEL, "kernel"),
+    7 => at(BUS, PCI, "pci"),
+    8 => at(PCI, PCI_DEVICES, "devices"),
+    9 => at(CLASS, CLASS_BLOCK, "block"),
+    10 => at(CLASS, CLASS_NET, "net"),
+    11 => at(DEVICES, SYSTEM, "system"),
+    12 => at(SYSTEM, CPUS, "cpu"),
+    13 => at(SYSTEM, NODES, "node"),
+    14 => at(FIRMWARE, EFI, "efi"),
+    15 => at(EFI, F_EFI_BITS, "fw_platform_size"),
+    16 => at(FS, CGROUP, "cgroup"),
+    17 => at(KERNEL, MM, "mm"),
+    18 => at(MM, HUGE, "transparent_hugepage"),
+    19 => at(HUGE, F_HUGE_ENABLED, "enabled"),
+    20 => at(HUGE, F_HUGE_SIZE, "hpage_pmd_size"),
+    21 => at(CPUS, F_ONLINE, "online"),
+    22 => at(CPUS, F_PRESENT, "possible"),
+    23 => at(CPUS, F_PRESENT, "present"),
+    24 => at(CPUS, F_NONE, "offline"),
+    25 => at(CPUS, F_NONE, "isolated"),
+    26 => at(CPUS, F_KERNEL_MAX, "kernel_max"),
+    27 => at(CPU, TOPOLOGY, "topology"),
+    28 => at(TOPOLOGY, F_SELF_NUMBER, "core_id"),
+    29 => at(TOPOLOGY, F_ZERO, "physical_package_id"),
+    30 => at(TOPOLOGY, F_ZERO, "die_id"),
+    31 => at(TOPOLOGY, F_SELF_MASK, "thread_siblings"),
+    32 => at(TOPOLOGY, F_SELF_LIST, "thread_siblings_list"),
+    33 => at(TOPOLOGY, F_SELF_MASK, "core_cpus"),
+    34 => at(TOPOLOGY, F_SELF_LIST, "core_cpus_list"),
+    35 => at(TOPOLOGY, F_ONLINE_MASK, "core_siblings"),
+    36 => at(TOPOLOGY, F_ONLINE, "core_siblings_list"),
+    37 => at(TOPOLOGY, F_ONLINE_MASK, "package_cpus"),
+    38 => at(TOPOLOGY, F_ONLINE, "package_cpus_list"),
+    39 => at(NODES, NODE0, "node0"),
+    40 => at(NODES, F_ZERO, "online"),
+    41 => at(NODES, F_ZERO, "possible"),
+    42 => at(NODES, F_ZERO, "has_cpu"),
+    43 => at(NODES, F_ZERO, "has_memory"),
+    44 => at(NODES, F_ZERO, "has_normal_memory"),
+    45 => at(NODE0, F_ONLINE, "cpulist"),
+    46 => at(NODE0, F_ONLINE_MASK, "cpumap"),
+    47 => at(NODE0, F_DISTANCE, "distance"),
+    48 => at(NODE0, F_NODE_MEMINFO, "meminfo"),
+    49 => at(NETIF, N_ADDRESS, "address"),
+    50 => at(NETIF, N_ADDR_LEN, "addr_len"),
+    51 => at(NETIF, N_BROADCAST, "broadcast"),
+    52 => at(NETIF, N_CARRIER, "carrier"),
+    53 => at(NETIF, N_FLAGS, "flags"),
+    54 => at(NETIF, N_INDEX, "ifindex"),
+    55 => at(NETIF, N_INDEX, "iflink"),
+    56 => at(NETIF, N_MTU, "mtu"),
+    57 => at(NETIF, N_STATE, "operstate"),
+    58 => at(NETIF, STATISTICS, "statistics"),
+    59 => at(NETIF, N_QUEUE_LEN, "tx_queue_len"),
+    60 => at(NETIF, N_TYPE, "type"),
+    61 => at(NETIF, N_UEVENT, "uevent"),
+    62 => at(STATISTICS, S_RX_PACKETS, "rx_packets"),
+    63 => at(STATISTICS, S_RX_BYTES, "rx_bytes"),
+    64 => at(STATISTICS, S_RX_DROPPED, "rx_dropped"),
+    65 => at(STATISTICS, S_RX_ERRORS, "rx_errors"),
+    66 => at(STATISTICS, S_TX_PACKETS, "tx_packets"),
+    67 => at(STATISTICS, S_TX_BYTES, "tx_bytes"),
+    68 => at(STATISTICS, S_TX_DROPPED, "tx_dropped"),
+    69 => at(STATISTICS, S_TX_ERRORS, "tx_errors"),
+    70 => at(STATISTICS, F_ZERO, "multicast"),
+    71 => at(STATISTICS, F_ZERO, "collisions"),
+    72 => at(QUEUE, B_SECTOR, "logical_block_size"),
+    73 => at(QUEUE, B_SECTOR, "physical_block_size"),
+    74 => at(QUEUE, B_SECTOR, "hw_sector_size"),
+    75 => at(QUEUE, F_ZERO, "rotational"),
+    76 => at(PCI_DEVICE, P_VENDOR, "vendor"),
+    77 => at(PCI_DEVICE, P_DEVICE, "device"),
+    78 => at(PCI_DEVICE, P_SUB_VENDOR, "subsystem_vendor"),
+    79 => at(PCI_DEVICE, P_SUB_DEVICE, "subsystem_device"),
+    80 => at(PCI_DEVICE, P_CLASS, "class"),
+    81 => at(PCI_DEVICE, P_REVISION, "revision"),
+    82 => at(PCI_DEVICE, P_UEVENT, "uevent"),
+    83 => at(PCI_DEVICE, P_CONFIG, "config"),
+    84 => at(PCI_DEVICE, P_NODE, "numa_node"),
+    85 => at(EITHER, B_DEV, "dev"),
+    86 => at(EITHER, B_RO, "ro"),
+    87 => at(EITHER, B_SIZE, "size"),
+    88 => at(EITHER, B_UEVENT, "uevent"),
+    89 => at(DISK, QUEUE, "queue"),
+    90 => at(DISK, F_ZERO, "removable"),
+    91 => at(PARTITION, B_START, "start"),
+    _ => at(PARTITION, B_PARTITION, "partition"),
+};
+
+/// Whether a row's directory `dir` is what a node is.
+fn holds(what: u8, dir: u8) -> bool => dir == what || dir == EITHER && (what == DISK || what == PARTITION);
+
+// ---- Nodes ----
+
+/// What a vnode is: its place in the tables, and whose it is, by number (a processor, a PCI address) or by name.
+struct Node {
+    what: u8;
+    number: u32;
+    name: [u8; 16];
+}
+
+fn nodeOf(what: u8) -> Node => Node { what: what, number: 0, name: [0; 16] };
+
+/// Its inode number: the same for the same thing at every look.
+fn inoOf(n: borrow Node) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (k in 0..16usize) {
+        h = (h ^ n.name[k] as u64).wrappingMul(0x100000001b3);
+    }
+    h = (h ^ n.what as u64).wrappingMul(0x100000001b3);
+    h = (h ^ n.number as u64).wrappingMul(0x100000001b3);
+    return h | 1;
+}
+
+static mut DIR_OPS: vnode_ops = vnode_ops { lookup: lookup, readdir: readdir, evict: evict };
+static mut FILE_OPS: vnode_ops = vnode_ops { evict: evict, read_file: readFile };
+
+static mut SYSFS_FS_TYPE: fs_type = fs_type {
+    name: "sysfs\0".ptr as *CChar,
+    magic: 0x62656572,
+    mount: mountFs,
+    unmount: unmountFs,
+};
+
+/// Safety: at boot, once.
+@export("sysfs_init")
+unsafe fn init() -> i32 => vfs_register_fs(borrow mut SYSFS_FS_TYPE as *mut fs_type);
+
+/// Safety: `vn` is a vnode of this filesystem.
+unsafe fn thisNode(vn: *mut vnode) -> Node => (Ptr.toBorrow(vn as *vnode).fs_priv as *Node).read();
+
+/// Safety: `mnt` is this filesystem's mount; `out` is writable.
+unsafe fn make(mnt: *mut mount, n: borrow Node, out: *mut *mut vnode) -> i32 {
+    let keep = kzalloc(layoutOf<Node>().size) as *mut Node;
+    if (keep.isNull()) {
+        return -ENOMEM;
+    }
+    let vn = vnode_alloc(mnt, inoOf(n));
+    if (vn.isNull()) {
+        kfree(keep as *mut void);
+        return -ENOMEM;
+    }
+    keep.write(*n);
+    let dir = n.what < FILES;
+    ((vn as *mut u8).add(VN_TYPE) as *mut u32).write(if (dir) VNODE_DIR else VNODE_REG);
+    let v = Ptr.toBorrowMut(vn);
+    v.mode = if (dir) 0x16d else 0x124; // 0555, 0444
+    v.uid = 0;
+    v.gid = 0;
+    v.size = if (dir) 0 else if (n.what == P_CONFIG) CONFIG_SIZE as u64 else FILE_SIZE as u64;
+    v.ops =
+        if (dir) borrow mut DIR_OPS as *mut vnode_ops as *vnode_ops
+            else borrow mut FILE_OPS as *mut vnode_ops as *vnode_ops;
+    v.fs_priv = keep as *mut void;
+    out.write(vn);
+    return 0;
+}
+
+/// Safety: `vn` is a vnode of this filesystem, at its last reference.
+@export("sysfs_evict")
+unsafe fn evict(vn: *mut vnode) {
+    let v = Ptr.toBorrowMut(vn);
+    kfree(v.fs_priv);
+    v.fs_priv = 0 as *mut void;
+}
+
+/// Safety: `mnt` is the mount being made.
+@export("sysfs_mount")
+unsafe fn mountFs(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 {
+    let _ = fs;
+    let _ = flags;
+    if (!bdev.isNull()) {
+        return -EINVAL; // nothing here comes off a device
+    }
+    let n = nodeOf(ROOT);
+    var root = 0 as *mut vnode;
+    let rc = make(mnt, borrow n, borrow mut root as *mut *mut vnode);
+    if (rc == 0) {
+        let m = Ptr.toBorrowMut(mnt);
+        m.root = root;
+        let r = Ptr.toBorrowMut(root);
+        r.flags = r.flags | VNODE_PINNED; // the mount's reference on its root
+    }
+    return rc;
+}
+
+/// Safety: `mnt` is a mount of this filesystem.
+@export("sysfs_unmount")
+unsafe fn unmountFs(mnt: *mut mount) -> i32 {
+    let r = Ptr.toBorrowMut(Ptr.toBorrow(mnt as *mount).root);
+    r.flags = r.flags & (VNODE_PINNED ^ 0xFFFFFFFF);
+    r.nlink = 0;
+    return 0;
+}
+
+// ---- The machine's own names ----
+
+/// A name's length, up to its zero.
+fn lengthOf(name: borrow [u8; 16]) -> usize {
+    var n: usize = 0;
+    while (n < 16 && name[n] != 0) {
+        n += 1;
+    }
+    return n;
+}
+
+fn equals(name: borrow [u8; 16], s: Slice<u8>) -> bool {
+    let n = lengthOf(name);
+    if (n != s.length) {
+        return false;
+    }
+    for (k in 0..n) {
+        if (name[k] != s[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The interface at position `i` of the stack's list.
+/// Safety: thread context.
+unsafe fn interfaceAt(i: u32, name: borrow mut [u8; 16]) -> bool {
+    let all = kzalloc(NETIF_MAX as usize * NETIF_INFO_SIZE) as *mut netif_info;
+    if (all.isNull()) {
+        return false;
+    }
+    let n = netif_list(all, NETIF_MAX);
+    let there = i < n && i < NETIF_MAX;
+    if (there) {
+        let its = Ptr.toBorrow(all.add(i as usize) as *netif_info).name;
+        name[..8].copyFrom(its[..]);
+    }
+    kfree(all as *mut void);
+    return there;
+}
+
+/// What is asked of the PCI bus: the device at position `at`, or the one at address `address` (NOWHERE: neither).
+struct Search {
+    at: u32;
+    address: u32;
+    wantConfig: bool;
+    seen: u32;
+    found: bool;
+    // and what it was
+    number: u32;
+    vendor: u16;
+    device: u16;
+    subVendor: u16;
+    subDevice: u16;
+    class: u32;
+    revision: u8;
+    driver: [u8; 32];
+    config: [u32; 64];
+}
+
+const NOWHERE: u32 = 0xFFFFFFFF;
+const CONFIG_SIZE: usize = 256;
+
+/// Safety: `d` is a PCI device, under the device model's lock; `arg` a Search.
+@callback
+unsafe fn eachPci(d: *mut device, arg: *mut void) -> i32 {
+    let s = Ptr.toBorrowMut(arg as *mut Search);
+    let raw = (d as *mut u8).sub(PCI_DEV_AT) as *pci_device;
+    let p = Ptr.toBorrow(raw);
+    let number = (p.bus as u32) << 8 | (p.slot as u32) << 3 | p.func as u32;
+    if (if (s.address != NOWHERE) number != s.address else s.seen != s.at) {
+        s.seen += 1;
+        return 0;
+    }
+    s.found = true;
+    s.number = number;
+    s.vendor = p.vendor;
+    s.device = p.device;
+    s.subVendor = p.subsys_vendor;
+    s.subDevice = p.subsys_id;
+    s.class = (p.class as u32) << 16 | (p.subclass as u32) << 8 | p.prog_if as u32;
+    s.revision = p.revision;
+    let driver = p.dev.driver;
+    if (!driver.isNull()) {
+        let name = Ptr.toBorrow(driver as *device_driver).name as *u8;
+        for (k in 0..31usize) {
+            let c = name.add(k).read();
+            if (c == 0) {
+                break;
+            }
+            s.driver[k] = c;
+        }
+    }
+    if (s.wantConfig) {
+        for (k in 0..64u32) {
+            s.config[k as usize] = pci_cfg_read32(raw, truncate<u16>(k * 4));
+        }
+    }
+    return 1;
+}
+
+/// Safety: thread context.
+unsafe fn searchPci(at: u32, address: u32, wantConfig: bool) -> Search {
+    var s = Search {
+        at: at, address: address, wantConfig: wantConfig, seen: 0, found: false, number: 0, vendor: 0, device: 0,
+        subVendor: 0, subDevice: 0, class: 0, revision: 0, driver: [0; 32], config: [0; 64],
+    };
+    let bus = bus_find("pci\0".ptr as *CChar);
+    if (!bus.isNull()) { // null means every bus to device_for_each
+        device_for_each(bus, eachPci, borrow mut s as *mut Search as *mut void);
+    }
+    return s;
+}
+
+/// The block device named `name`; or, with `name` empty, the one at position `i`.
+/// Safety: thread context.
+unsafe fn blockDevice(i: u32, name: borrow [u8; 16], position: borrow mut u32, out: *mut cosmo_blkctl_dev) -> bool {
+    if (name[0] == 0) {
+        *position = i;
+        return blkctl_device(i, out);
+    }
+    var k: u32 = 0;
+    while (blkctl_device(k, out)) {
+        if (Ptr.toBorrow(out as *cosmo_blkctl_dev).name == *name) {
+            *position = k;
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// The names in a directory that are the machine's own, by position: false past the last, and `skip` for a position
+/// that has none for this directory.
+/// Safety: thread context.
+unsafe fn ownName(dir: borrow Node, i: u32, out: borrow mut Node, skip: borrow mut bool) -> bool {
+    *skip = false;
+    if (dir.what == CLASS_NET) {
+        out.what = NETIF;
+        return interfaceAt(i, mut out.name);
+    }
+    if (dir.what == CPUS) {
+        out.what = CPU;
+        out.number = i;
+        return i < cpu_count() && i < CONFIG_MAX_CPUS;
+    }
+    if (dir.what == PCI_DEVICES) {
+        let s = searchPci(i, NOWHERE, false);
+        out.what = PCI_DEVICE;
+        out.number = s.number;
+        return s.found;
+    }
+    if (dir.what == BLOCK || dir.what == CLASS_BLOCK || dir.what == DISK) {
+        var words = [0u64; 12]; // a struct cosmo_blkctl_dev
+        let d = words[..].ptr as *mut cosmo_blkctl_dev;
+        if (!blkctl_device(i, d)) {
+            return false;
+        }
+        let b = Ptr.toBorrow(d as *cosmo_blkctl_dev);
+        let part = (b.flags & COSMO_BLKCTL_PART) != 0;
+        *skip = if (dir.what == DISK) !part || b.disk != dir.name else dir.what == BLOCK && part;
+        out.what = if (part) PARTITION else DISK;
+        out.name = b.name;
+        return true;
+    }
+    return false;
+}
+
+/// A node's own name as its directory lists it, for those of ownName; its length.
+fn write(n: borrow Node, to: borrow mut [u8; 16]) -> usize {
+    if (n.what != CPU && n.what != PCI_DEVICE) {
+        *to = n.name;
+        return lengthOf(borrow n.name);
+    }
+    var w = TextWriter.create(mut to[..]);
+    if (n.what == CPU) {
+        w.text("cpu");
+        w.decimal(n.number as u64);
+    } else {
+        address(mut w, n.number);
+    }
+    return w.wanted();
+}
+
+/// A PCI address: 0000:BB:DD.F.
+fn address(w: borrow mut TextWriter, number: u32) {
+    w.text("0000:");
+    w.hex((number >> 8) as u64, 2);
+    w.byte(0x3a);
+    w.hex((number >> 3 & 31) as u64, 2);
+    w.byte(0x2e);
+    w.decimal((number & 7) as u64);
+}
+
+// ---- Directories ----
+
+/// The directory above.
+/// Safety: thread context.
+unsafe fn above(n: borrow Node) -> Node {
+    var up = *n;
+    if (n.what == NETIF) {
+        return nodeOf(CLASS_NET);
+    } else if (n.what == CPU) {
+        return nodeOf(CPUS);
+    } else if (n.what == PCI_DEVICE) {
+        return nodeOf(PCI_DEVICES);
+    } else if (n.what == DISK) {
+        return nodeOf(BLOCK);
+    } else if (n.what == QUEUE) {
+        up.what = DISK;
+        return up;
+    } else if (n.what == PARTITION) {
+        var words = [0u64; 12]; // a struct cosmo_blkctl_dev
+        let d = words[..].ptr as *mut cosmo_blkctl_dev;
+        var position: u32 = 0;
+        if (!blockDevice(0, borrow n.name, mut position, d)) {
+            return nodeOf(BLOCK); // it is gone
+        }
+        up.what = DISK;
+        up.name = Ptr.toBorrow(d as *cosmo_blkctl_dev).disk;
+        return up;
+    }
+    for (i in 0..ROW_COUNT) {
+        let r = row(i);
+        if (r.what == n.what && r.dir != ROOT) {
+            up.what = r.dir;
+            return up;
+        }
+    }
+    return nodeOf(ROOT);
+}
+
+/// Safety: `dir` is a directory of this filesystem; `name` holds `len` bytes; `out` is writable.
+@export("sysfs_lookup")
+unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    let here = thisNode(dir);
+    let s = Slice.fromRaw(name as *u8, len);
+    if (len == 2 && s[0] == 46 && s[1] == 46) {
+        let up = above(borrow here);
+        if (up.what == ROOT) {
+            let root = Ptr.toBorrow(mnt as *mount).root;
+            vnode_get(root);
+            out.write(root);
+            return 0;
+        }
+        return make(mnt, borrow up, out);
+    }
+    for (i in 0..ROW_COUNT) {
+        let r = row(i);
+        if (holds(here.what, r.dir) && r.name.bytes() == s) {
+            var n = here;
+            n.what = r.what;
+            return make(mnt, borrow n, out);
+        }
+    }
+    var i: u32 = 0;
+    loop {
+        var n = nodeOf(ROOT);
+        var skip = false;
+        if (!ownName(borrow here, i, mut n, mut skip)) {
+            return -ENOENT;
+        }
+        var its = [0u8; 16];
+        let _ = write(borrow n, mut its);
+        if (!skip && equals(borrow its, s)) {
+            return make(mnt, borrow n, out);
+        }
+        i += 1;
+    }
+}
+
+/// Positions: 0 is ".", 1 "..", then the tables' rows, then the machine's own names.
+/// Safety: `dir` is a directory of this filesystem; `pos` is writable; `cb` a vfs_dirent_cb.
+@export("sysfs_readdir")
+unsafe fn readdir(
+    dir: *mut vnode,
+    pos: *mut u64,
+    cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32,
+    arg: *mut void,
+) -> i32 {
+    let here = thisNode(dir);
+    loop {
+        let place = pos.read();
+        var n = here;
+        var name = [0u8; 32];
+        var len: usize = 0;
+        if (place < 2) {
+            name[0] = 46;
+            name[1] = 46;
+            len = place as usize + 1;
+            if (place == 1) {
+                n = above(borrow here);
+            }
+        } else if (place < 2 + ROW_COUNT as u64) {
+            let i = truncate<usize>(place - 2);
+            let r = row(i);
+            if (holds(here.what, r.dir)) {
+                n.what = r.what;
+                len = r.name.length;
+                name[..len].copyFrom(r.name.bytes());
+            }
+        } else {
+            var skip = false;
+            n = nodeOf(ROOT);
+            if (place - 2 - ROW_COUNT as u64 > 0xFFFF ||
+                !ownName(borrow here, truncate<u32>(place - 2 - ROW_COUNT as u64), mut n, mut skip)) {
+                return 0;
+            }
+            if (!skip) {
+                var its = [0u8; 16];
+                len = write(borrow n, mut its);
+                name[..16].copyFrom(its[..]);
+            }
+        }
+        if (len != 0) {
+            name[len] = 0;
+            let rc = cb(
+                arg, name[..].ptr as *CChar, len, inoOf(borrow n),
+                (if (n.what < FILES) VNODE_DIR else VNODE_REG) as vnode_type,
+            );
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        pos.write(place + 1);
+    }
+}
+
+// ---- Files ----
+
+/// The processors from 0 to `n` - 1 that are `online` (or all), as "0-3,5".
+/// Safety: none beyond cpu_online's.
+unsafe fn processors(w: borrow mut TextWriter, online: bool) {
+    let n = cpu_count();
+    var any = false;
+    var c: u32 = 0;
+    while (c < n && c < CONFIG_MAX_CPUS) {
+        if (online && !cpu_online(c)) {
+            c += 1;
+            continue;
+        }
+        var last = c;
+        while (last + 1 < n && last + 1 < CONFIG_MAX_CPUS && (!online || cpu_online(last + 1))) {
+            last += 1;
+        }
+        if (any) {
+            w.byte(0x2c);
+        }
+        any = true;
+        w.decimal(c as u64);
+        if (last != c) {
+            w.byte(0x2d);
+            w.decimal(last as u64);
+        }
+        c = last + 1;
+    }
+}
+
+/// A set of processors as Linux writes it: words of 32, the highest first.
+fn mask(w: borrow mut TextWriter, set: u64) {
+    if (set >> 32 != 0) {
+        w.hex(set >> 32, 0);
+        w.byte(0x2c);
+        w.hex(set & 0xFFFFFFFF, 8);
+    } else {
+        w.hex(set, 0);
+    }
+}
+
+/// Safety: none beyond cpu_online's.
+unsafe fn onlineSet() -> u64 {
+    var set: u64 = 0;
+    for (c in 0..64u32) {
+        if (c < cpu_count() && c < CONFIG_MAX_CPUS && cpu_online(c)) {
+            set |= 1u64 << c as u64;
+        }
+    }
+    return set;
+}
+
+/// The files that are the machine's, not one device's.
+/// Safety: thread context.
+unsafe fn machineText(n: borrow Node, w: borrow mut TextWriter) {
+    let f = n.what;
+    if (f == F_ONLINE) {
+        processors(mut w, true);
+    } else if (f == F_PRESENT) {
+        processors(mut w, false);
+    } else if (f == F_KERNEL_MAX) {
+        w.decimal(CONFIG_MAX_CPUS as u64 - 1);
+    } else if (f == F_SELF_NUMBER || f == F_SELF_LIST) {
+        w.decimal(n.number as u64);
+    } else if (f == F_ZERO) {
+        w.decimal(0);
+    } else if (f == F_SELF_MASK) {
+        mask(mut w, 1u64 << (n.number & 63) as u64);
+    } else if (f == F_ONLINE_MASK) {
+        mask(mut w, onlineSet());
+    } else if (f == F_DISTANCE) {
+        w.decimal(10);
+    } else if (f == F_NODE_MEMINFO) {
+        var stats = [0u64; 16]; // a struct pmm_stats: total and free pages first
+        pmm_get_stats(stats[..].ptr as *mut pmm_stats);
+        w.text("Node 0 MemTotal: ");
+        w.decimal(stats[0] * 4);
+        w.text(" kB\nNode 0 MemFree: ");
+        w.decimal(stats[1] * 4);
+        w.text(" kB");
+    } else if (f == F_HUGE_ENABLED) {
+        w.text("always madvise [never]");
+    } else if (f == F_HUGE_SIZE) {
+        w.decimal(2097152);
+    } else if (f == F_EFI_BITS) {
+        w.decimal(64);
+    }
+}
+
+fn macText(w: borrow mut TextWriter, mac: borrow [u8; 6]) {
+    for (k in 0..6usize) {
+        if (k != 0) {
+            w.byte(0x3a);
+        }
+        w.hex(mac[k] as u64, 2);
+    }
+}
+
+/// Safety: thread context.
+unsafe fn interfaceText(n: borrow Node, w: borrow mut TextWriter) -> bool {
+    var words = [0u64; 15]; // a struct netif_info
+    let info = words[..].ptr as *mut netif_info;
+    if (!netif_info_by_name(n.name[..].ptr as *CChar, info)) {
+        return false;
+    }
+    let i = Ptr.toBorrow(info as *netif_info);
+    let up = (i.flags & NETIF_UP) != 0;
+    let loopback = (i.flags & NETIF_LOOPBACK) != 0;
+    let f = n.what;
+    if (f == N_ADDRESS) {
+        macText(mut w, borrow i.mac);
+    } else if (f == N_ADDR_LEN) {
+        w.decimal(6);
+    } else if (f == N_BROADCAST) {
+        let to: [u8; 6] = if (loopback) [0; 6] else [0xff; 6];
+        macText(mut w, borrow to);
+    } else if (f == N_CARRIER) {
+        w.decimal(if (up) 1 else 0);
+    } else if (f == N_FLAGS) {
+        w.text("0x");
+        w.hex(
+            ((if (up) 1u32 else 0) | (if (loopback) 8u32 else 0x1002) |
+                (if ((i.flags & NETIF_NOARP) != 0) 0x80u32 else 0)) as u64,
+            0,
+        );
+    } else if (f == N_INDEX) {
+        w.decimal(i.index as u64);
+    } else if (f == N_MTU) {
+        w.decimal(i.mtu as u64);
+    } else if (f == N_STATE) {
+        w.text(if (loopback) "unknown" else if (up) "up" else "down");
+    } else if (f == N_QUEUE_LEN) {
+        w.decimal(1000);
+    } else if (f == N_TYPE) {
+        w.decimal(if (loopback) 772 else 1);
+    } else if (f == N_UEVENT) {
+        w.text("INTERFACE=");
+        w.bytes(n.name[..lengthOf(borrow n.name)]);
+        w.text("\nIFINDEX=");
+        w.decimal(i.index as u64);
+    } else {
+        let s = borrow i.stats;
+        w.decimal(
+            if (f == S_RX_PACKETS) s.rx_packets.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_RX_BYTES) s.rx_bytes.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_RX_DROPPED) s.rx_dropped.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_RX_ERRORS) s.rx_errors.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_TX_PACKETS) s.tx_packets.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_TX_BYTES) s.tx_bytes.loadWith(LoadOrdering.Relaxed)
+                else if (f == S_TX_DROPPED) s.tx_dropped.loadWith(LoadOrdering.Relaxed)
+                else s.tx_errors.loadWith(LoadOrdering.Relaxed),
+        );
+    }
+    return true;
+}
+
+/// Safety: thread context.
+unsafe fn blockText(n: borrow Node, w: borrow mut TextWriter) -> bool {
+    var words = [0u64; 12]; // a struct cosmo_blkctl_dev
+    let d = words[..].ptr as *mut cosmo_blkctl_dev;
+    var position: u32 = 0;
+    if (!blockDevice(0, borrow n.name, mut position, d)) {
+        return false;
+    }
+    let b = Ptr.toBorrow(d as *cosmo_blkctl_dev);
+    let units = (b.sector_size / 512) as u64; // sizes and places here are in 512 bytes, whatever the disk's sectors
+    let f = n.what;
+    if (f == B_DEV) {
+        w.text("259:"); // Linux's number for disks that have none of their own; no node in /dev has it
+        w.decimal(position as u64);
+    } else if (f == B_SIZE) {
+        w.decimal(b.sectors.wrappingMul(units));
+    } else if (f == B_RO) {
+        w.decimal(if ((b.flags & COSMO_BLKCTL_RDONLY) != 0) 1 else 0);
+    } else if (f == B_START) {
+        w.decimal(b.start.wrappingMul(units));
+    } else if (f == B_PARTITION) {
+        w.decimal(b.index as u64);
+    } else if (f == B_SECTOR) {
+        w.decimal(b.sector_size as u64);
+    } else {
+        let part = (b.flags & COSMO_BLKCTL_PART) != 0;
+        w.text("MAJOR=259\nMINOR=");
+        w.decimal(position as u64);
+        w.text("\nDEVNAME=");
+        w.bytes(n.name[..lengthOf(borrow n.name)]);
+        w.text(if (part) "\nDEVTYPE=partition\nPARTN=" else "\nDEVTYPE=disk");
+        if (part) {
+            w.decimal(b.index as u64);
+        }
+    }
+    return true;
+}
+
+/// Safety: thread context.
+unsafe fn pciText(n: borrow Node, w: borrow mut TextWriter) -> bool {
+    let s = searchPci(0, n.number, false);
+    if (!s.found) {
+        return false;
+    }
+    let f = n.what;
+    if (f == P_NODE) {
+        w.text("-1");
+    } else if (f == P_UEVENT) {
+        if (s.driver[0] != 0) {
+            var l: usize = 0;
+            while (s.driver[l] != 0) {
+                l += 1;
+            }
+            w.text("DRIVER=");
+            w.bytes(s.driver[..l]);
+            w.byte(10);
+        }
+        w.text("PCI_CLASS=");
+        upper(mut w, s.class, 0);
+        w.text("\nPCI_ID=");
+        upper(mut w, s.vendor as u32, 4);
+        w.byte(0x3a);
+        upper(mut w, s.device as u32, 4);
+        w.text("\nPCI_SUBSYS_ID=");
+        upper(mut w, s.subVendor as u32, 4);
+        w.byte(0x3a);
+        upper(mut w, s.subDevice as u32, 4);
+        w.text("\nPCI_SLOT_NAME=");
+        address(mut w, s.number);
+    } else {
+        w.text("0x");
+        if (f == P_CLASS) {
+            w.hex(s.class as u64, 6);
+        } else if (f == P_REVISION) {
+            w.hex(s.revision as u64, 2);
+        } else {
+            w.hex(
+                (if (f == P_VENDOR) s.vendor else if (f == P_DEVICE) s.device
+                    else if (f == P_SUB_VENDOR) s.subVendor else s.subDevice) as u64,
+                4,
+            );
+        }
+    }
+    return true;
+}
+
+/// Hexadecimal in capitals, at least `digits` long, as uevent files have it.
+fn upper(w: borrow mut TextWriter, v: u32, digits: u32) {
+    var at: u32 = 8;
+    var begun = false;
+    while (at > 0) {
+        at -= 1;
+        let d = truncate<u8>(v >> (4 * at) & 15);
+        begun = begun || d != 0 || at < digits || at == 0;
+        if (begun) {
+            w.byte(if (d < 10) 0x30 + d else 0x41 + (d - 10));
+        }
+    }
+}
+
+/// A file's bytes into `out`: how many, or -ENODEV for a device that is gone.
+/// Safety: thread context.
+unsafe fn render(n: borrow Node, out: SliceMut<u8>) -> i64 {
+    if (n.what == P_CONFIG) {
+        let s = searchPci(0, n.number, true);
+        for (k in 0..CONFIG_SIZE) {
+            out[k] = truncate<u8>(s.config[k / 4] >> truncate<u32>((k % 4) as u64) * 8);
+        }
+        return if (s.found) truncate<i64>(CONFIG_SIZE as u64) else -ENODEV as i64;
+    }
+    var w = TextWriter.create(out);
+    var there = true;
+    if (n.what >= P_VENDOR) {
+        there = pciText(n, mut w);
+    } else if (n.what >= B_DEV) {
+        there = blockText(n, mut w);
+    } else if (n.what >= N_ADDRESS) {
+        there = interfaceText(n, mut w);
+    } else {
+        machineText(n, mut w);
+    }
+    w.byte(10);
+    return if (there) truncate<i64>(w.wanted() as u64) else -ENODEV as i64;
+}
+
+/// Safety: `vn` is a file of this filesystem; `buf` holds `len` bytes.
+@export("sysfs_read_file")
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let _ = f;
+    let text = kzalloc(FILE_SIZE) as *mut u8;
+    if (text.isNull()) {
+        return -ENOMEM as i64;
+    }
+    let n = thisNode(vn);
+    var rc = render(borrow n, SliceMut.fromRaw(text, FILE_SIZE));
+    if (rc >= 0) {
+        let whole = truncate<u64>(rc);
+        let left = if (off < whole) whole - off else 0;
+        let give = if (left < len as u64) truncate<usize>(left) else len;
+        if (give != 0) {
+            memcpy(buf, text.add(truncate<usize>(off)) as *void, give);
+        }
+        rc = truncate<i64>(give as u64);
+    }
+    kfree(text as *mut void);
+    return rc;
+}

@@ -1030,6 +1030,9 @@ unsafe fn pwriteHeld(f: *mut file, buf: *void, len: usize, off: u64) -> i64 {
     if (!Ptr.toBorrow(ops).write_file.isNull()) {
         return Ptr.toBorrow(ops).write_file(vn, f, off, buf, len); // /proc's comm and mem: nothing to write back
     }
+    if (Ptr.toBorrow(ops).writepage.isNull()) {
+        return -EIO as i64; // a file that only tells (/proc's, /sys's): what was written would be lost
+    }
     mutex_lock(lockOf(vn));
     // A file somebody is executing does not change underneath them. Shared text means the running program's
     // instructions *are* these pages, so a write here would rewrite them in every process at once; POSIX names the

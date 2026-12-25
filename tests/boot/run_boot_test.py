@@ -651,6 +651,9 @@ LINUXTEST_MARKERS = [
     r"^lxnetlink: refused ok$",
     r"^lxnetlink: news ok$",
     r"^lxnetlink: ok$",
+    r"^lxsysfs: files ok$",
+    r"^lxsysfs: lists ok$",
+    r"^lxsysfs: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

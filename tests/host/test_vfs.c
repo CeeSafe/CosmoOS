@@ -49,9 +49,10 @@ int printf(const char *fmt, ...);
  * made it 0x420c9cece2df3c86 with the VFS unchanged, and the fields file watching keeps (2026-12-23) 0xf3d4c694c3d27e6e:
  * the code before it gives the same with the larger vnode. A name in a directory that the caller may not write is
  * looked for since `exists-first` (test_names): a lookup more, and -EEXIST or -ENOENT where it was -EACCES
- * (0x5f1a798f0639f2a1). This one follows 40 links and not 8, and a path of any number of names (2026-12-25): with 8 the
- * trace is the same but for the one long path. */
-#define VFS_DIGEST 0x18e8c82658fb6354ull
+ * (0x5f1a798f0639f2a1). A path follows 40 links and not 8, and has any number of names (2026-12-25): with 8 the trace
+ * was the same but for the one long path (0x18e8c82658fb6354). This one has writes to "bare"'s files, which it could not
+ * keep, refused (2026-12-24), and one test of that more. */
+#define VFS_DIGEST 0xddd0bd1b10691274ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -2556,6 +2557,11 @@ static void test_edges(void)
     /* A filesystem without links. */
     EXPECT(vfs_mount("/k", "bare", NULL, 0) == 0);
     note_rc(381, vfs_link(NULL, "/k/f", NULL, "/k/g", true));
+    /* Nor any use for what is written to its files: refused, not taken and lost. */
+    struct file *told = NULL;
+    EXPECT(vfs_open_vnode(must_lookup("/k/f"), COSMO_O_RDWR, &told) == 0);
+    EXPECT(file_pwrite(told, "x", 1, 0) == -EIO && file_write(told, "x", 1) == -EIO);
+    file_put(told);
     note_rc(381, vfs_umount2("/k", 0));
 
     /* The root's pass, a device's claimer asked about itself, a budget's statfs. */
