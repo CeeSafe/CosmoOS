@@ -193,8 +193,7 @@ one echo every 10 ms until one is replied, which says a fresh one-second
 window began between two probes
 -- and then 300 echo requests to `127.0.0.1` in a burst into it: all
 counted as received, at most 100 replied, at least 200
-`icmp_ratelimited` (unreachables are never sent for 127/8, so the echo
-path carries the test). The waits are on echoes *decided* (replied plus
+`icmp_ratelimited`. The waits are on echoes *decided* (replied plus
 refused), since the handler counts receipt before it decides. Without
 the probe the window's phase was chance, and one boot in forty had its
 boundary inside the burst (replies from two windows); what the test

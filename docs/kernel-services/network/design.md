@@ -158,8 +158,9 @@ phase; a routing table with RCU is where section 36 points later.
 ### UDP (`udp.c`)
 
 `struct udp_pcb` lives inside the socket; a global list under a
-spinlock indexes bound (local address, port). Receive queue: `mbufq`
-of 64 datagrams per socket, each mbuf carrying the sender's address in
+spinlock indexes bound (local address, port). Receive queue: an `mbufq`
+bounded by the memory its packets hold (`mbufq_bound`, `SO_RCVBUF`; 64
+datagrams until 2026-12-23, whatever their size), each mbuf carrying the sender's address in
 its packet header (`pkt.src`). Ephemeral ports 49152 to 65535. Checksum
 mandatory on v6, generated on v4.
 
@@ -199,8 +200,8 @@ need BusyBox patched.
   reply is admitted. At most 65515 bytes, the IPv4 payload limit; beyond
   the path MTU it goes in fragments ("Fragments").
 - **Not built:** `bind`, `connect` and `listen` (`-EOPNOTSUPP`), so
-  `ping -I`; `IP_HDRINCL`, `ICMP_FILTER`, `IP_TTL` and the other socket
-  options (a raw socket has none: `setsockopt` is `-ENOPROTOOPT` there);
+  `ping -I`; `IP_HDRINCL` and `ICMP_FILTER` (a raw socket's options are
+  `IP_TTL`, `IP_TOS`, its buffers, its time limits and `SO_BROADCAST`);
   raw IPv6 (`ping6` also needs `recvmsg` ancillary data).
 
 The Linux door now reads `socket`'s protocol argument: 0 or the type's
@@ -980,6 +981,19 @@ was too long, but only from that segment on, since all before it has left
 (`shorten`).
 Raising the MTU empties the path MTU cache, so that new connections use it;
 an open one keeps its size.
+
+### What a socket's packets carry (2026-12-23)
+
+`IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` are kept in the
+control block's `struct net_use`, whoever's it is. Each packet a socket sends
+is marked with its family's two (`net_use_mark`: `pkt.hops`, one more than the
+limit so that 0 says none was asked for, and `pkt.tos`), a listener's answer to
+a SYN too, and a connection it takes has its listener's. `ipv4_output` and
+`ipv6_output` take the marks off (`markOf`) and write them into the header of
+each fragment. Off, because over loopback the packet itself arrives, and an
+answer may be built in it. A packet with no mark has the limit its sender
+passes, as ICMP's and neighbour discovery's do. A datagram that is forwarded
+keeps the TOS it came with, NAT's too.
 
 ### Who holds a port, and who gets what arrives for it (2026-12-23)
 

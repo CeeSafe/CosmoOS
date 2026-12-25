@@ -108,6 +108,8 @@ static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
     uint32_t iplen = np_get16(ip + 2);
     const uint8_t *t = frame + TCP_AT;
     unsigned dir = np_get16(t) == 80;
+    if ((t[13] & 4) == 0)   /* each end's marks, from the listener's answer to the SYN on; a reset may have no pcb */
+        EXPECT(ip[1] == (dir ? 0x10 : 0x28) && ip[8] == (dir ? 33 : 50));
     uint32_t data = iplen - NP_IPV4 - (uint32_t)(t[12] >> 4) * 4u;
 
     uint64_t now = fz_now();
@@ -220,6 +222,8 @@ static void run(const struct link *l)
     struct netaddr here = addr(0, 80), there = addr(IP_PEER, 80);
     EXPECT(tcp_bind(listener, &here) == 0);
     EXPECT(tcp_listen(listener, 4) == 0);
+    EXPECT(net_use_setopt(&listener->use, 0, 1, 0x10) == 0 && net_use_setopt(&listener->use, 0, 2, 33) == 0);
+    EXPECT(net_use_setopt(&client->use, 0, 1, 0x28) == 0 && net_use_setopt(&client->use, 0, 2, 50) == 0);
     struct tcp_stats s0, s1;
     tcp_get_stats(&s0);
     EXPECT(tcp_connect(client, &there) == 0);

@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 12 | 10 | 28 |
+| Linux personality | 6 | 0 | 11 | 10 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 8 | 19 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **43** | **114** | **220** |
+| **all** | **43** | **20** | **42** | **114** | **219** |
 
 ## Block devices
 
@@ -207,7 +207,7 @@ Open lines (struck lines are not counted):
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
 - **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
-- **LX-8** usability, S. `setsockopt` takes TCP's common options, and since 2026-12-23 `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, an `SO_LINGER` that waits and a datagram socket's `SO_REUSEADDR`; still `-ENOPROTOOPT`: `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS`, and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.
+- ~~**LX-8** usability, S. `setsockopt` took TCP's common options and refused `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS` and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.~~ Done 2026-12-23 in three units (docs/audit/2026-12-23-linux-sockets-report.md, 2026-12-23-dual-stack-report.md, 2026-12-23-socket-options-report.md).
 - **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
 - **LX-11** usability, L. No Linux `/sys`; `/proc` is partial; no real distribution userland validated (Linux phase 4).

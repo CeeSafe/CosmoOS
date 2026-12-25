@@ -22,6 +22,7 @@ struct raw_pcb {
     struct socket *sock;        /* cleared under the list lock at release */
     struct list_node link;
     uint64_t rx_dropped;
+    struct net_use use;         /* only what its packets carry */
 };
 
 /* A pcb for `proto` on the list, or NULL without memory. Sets sock->raw

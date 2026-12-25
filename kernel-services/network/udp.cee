@@ -37,6 +37,10 @@ extern "C" {
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        tos: AtomicU8;
+        tclass: AtomicU8;
+        ttl: AtomicU32;
+        hops: AtomicU32;
     }
     struct socket;
     struct netif;
@@ -77,6 +81,7 @@ extern "C" {
 
     fn random_u64() -> u64;
     fn mbufq_init(q: *mut mbufq, maxlen: u32, name: *CChar);
+    fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
     fn mbufq_enqueue(q: *mut mbufq, m: *mut mbuf) -> bool;
     fn mbufq_dequeue(q: *mut mbufq) -> *mut mbuf;
     fn mbufq_drain(q: *mut mbufq);
@@ -95,6 +100,7 @@ extern "C" {
     fn netaddr_equal(a: *netaddr, b: *netaddr) -> bool;
     fn net_use_conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool;
     fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
+    fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
     fn netif_owns_ipv4(addr: u32) -> bool;
@@ -133,7 +139,7 @@ const UDP_HLEN: u32 = 8;
 const IPV6_HLEN: u32 = 40;
 const ICMPV6_DEST_UNREACH: u8 = 1;
 const ICMPV6_UNREACH_PORT: u8 = 4;
-const UDP_RXQ_MAX: u32 = 64;
+const UDP_RCVBUF: u32 = 212992;
 const EPHEMERAL_LO: u32 = 49152;
 const EPHEMERAL_HI: u32 = 65535;
 /// kernel/errno.h.
@@ -240,7 +246,12 @@ unsafe fn pcbInit(pcb: *mut udp_pcb, family: u16) -> i32 {
     p.use_.dual.storeWith(0, StoreOrdering.Relaxed);
     p.use_.addr.storeWith(0, StoreOrdering.Relaxed);
     p.use_.port.storeWith(0, StoreOrdering.Relaxed);
-    mbufq_init(borrow mut p.rxq as *mut mbufq, UDP_RXQ_MAX, "udp-rxq\0".ptr as *CChar);
+    p.use_.tos.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.tclass.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.ttl.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.hops.storeWith(0, StoreOrdering.Relaxed);
+    mbufq_init(borrow mut p.rxq as *mut mbufq, 0, "udp-rxq\0".ptr as *CChar);
+    mbufq_bound(borrow mut p.rxq as *mut mbufq, UDP_RCVBUF);
     List.init(borrow mut p.link as *mut list_node);
     return 0;
 }
@@ -488,6 +499,7 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
         m_freem(m);
         return rc;
     }
+    net_use_mark(borrow Ptr.toBorrow(pcb as *udp_pcb).use_ as *net_use, m, t.family != AF_INET);
     let local = borrow Ptr.toBorrow(pcb as *udp_pcb).local as *netaddr;
     if (t.family == AF_INET) {
         let src = if (netaddr_is_unspecified(local)) ipv4_source_for(t.v4) else Ptr.toBorrow(local).v4;

@@ -130,6 +130,8 @@ PORTS = [
      "(bootvol.h)", "kernel/include/kernel/bootvol.h", True),
     ("kernel/memory/asidtest.cee", "kernel/memory/asidtest.c",
      "The self-test asid-shootdown: a shootdown reaches a CPU that switched away (MEM-7)", None, True),
+    ("kernel/memory/bootmem.cee", "kernel/memory/bootmem.c", "The allocator of the page array (bootmem.h)",
+     "kernel/include/kernel/bootmem.h", True),
     ("kernel/memory/unmaptest.cee", "kernel/memory/unmaptest.c",
      "The self-test munmap-race: what a thread maps stays, whatever the others unmap (M57)", None, True),
     ("kernel/memory/directmap.cee", "kernel/memory/directmap.c",

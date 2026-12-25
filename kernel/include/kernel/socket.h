@@ -51,7 +51,7 @@ struct socket {
     uint64_t error;
     unsigned shut;              /* 1 = RD, 2 = WR */
     uint64_t rcvtimeo, sndtimeo;   /* SO_RCVTIMEO and SO_SNDTIMEO in ns, 0 for none: atomic accessors only */
-    uint32_t linger, broadcast;    /* SO_LINGER's seconds (0: none), SO_BROADCAST: atomic accessors only */
+    uint32_t linger, broadcast, sndbuf;   /* SO_LINGER's seconds (0: none), SO_BROADCAST, SO_SNDBUF: atomic accessors only */
     uint32_t nonblock;          /* a property of the object, shared by every handle to it: a bool, accessed atomically */
     struct mutex lock;
     uint32_t uid;               /* creator's effective uid, informational (reserved ports are judged on the

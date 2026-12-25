@@ -64,8 +64,9 @@
 /* The digest of the C (ipv4.c, 2026-11-03), which the CeeSafe port gave, was 0x003b7ba636ab8d7a. NET-9 (2026-12-23)
  * made it this: a fragment is held or refused by its address, and a UDP datagram past the MTU goes out in fragments.
  * With fragments dropped as they are counted and such datagrams refused, the new code gives the C's. A packet's marks
- * going with its start (test_mbuf.c, "mbuf marks") made it this from 0x9b7bede2f92564b1. */
-#define IPV4_DIGEST 0x78536580b815e6d3ull
+ * going with its start (test_mbuf.c, "mbuf marks") made it 0x78536580b815e6d3 from 0x9b7bede2f92564b1; an ICMP error
+ * about a datagram to the loopback net, which it used to swallow, made it this. */
+#define IPV4_DIGEST 0xa12abff052ce23fdull
 #define ROUNDS 20000u
 #define FRAG_TTL_NS (30ull * 1000000000ull)   /* ipfrag.cee's TTL_NS */
 #define SEED 0xC05F5FA2026B0012ull
@@ -1200,6 +1201,18 @@ static void test_fragments(void)
     EXPECT(m_copydata(g_kept[0], 20, 1480, whole) && m_copydata(g_kept[1], 20, 1480, whole + 1480) &&
            m_copydata(g_kept[2], 20, 1041, whole + 2960) && in_cksum(whole, 4001) == 0);
     drop_kept();
+
+    /* What its socket asked for is in every fragment, and off the packet. */
+    for (unsigned k = 0; k < 2; k++) {
+        m = payload_of(k == 0 ? 100 : 4000);
+        m->pkt.hops = 1 + 33;
+        m->pkt.tos = 0xb8;
+        EXPECT(ipv4_output(m, 0, far, IPPROTO_UDP, 9) == 0 && g_nkept == (k == 0 ? 1 : 3));
+        for (unsigned i = 0; i < g_nkept; i++)
+            EXPECT(g_kept[i]->data[1] == 0xb8 && g_kept[i]->data[8] == 33 && in_cksum(g_kept[i]->data, 20) == 0 &&
+                   g_kept[i]->pkt.hops == 0 && g_kept[i]->pkt.tos == 0);
+        drop_kept();
+    }
 
     /* An unresolved neighbour keeps every fragment; no memory for one sends none. */
     g_arp_answer = -EINPROGRESS;

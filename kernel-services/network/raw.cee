@@ -30,6 +30,7 @@ extern "C" {
         pkt: mbuf_pkt;
     }
     struct mbufq;
+    struct net_use;
     struct raw_pcb {
         id: u64;
         proto: u8;
@@ -38,6 +39,7 @@ extern "C" {
         link: list_node;
         /// Bumped by delivery after the lock, read by none of this file's paths under it.
         rx_dropped: AtomicU64;
+        @cname("use") use_: net_use;
     }
     /// socket.h: the field a raw pcb is published in.
     struct socket {
@@ -67,6 +69,7 @@ extern "C" {
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
     fn ipv4_source_for(dst: u32) -> u32;
+    fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
     fn sock_wake_ref(s: *mut socket) -> *mut socket;
     fn sock_wake_unref(s: *mut socket);
@@ -205,6 +208,7 @@ unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i3
         m_freem(m);
         return rc;
     }
+    net_use_mark(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, m, false);
     count(borrow TX);
     return ipv4_output(m, src, t.v4, Ptr.toBorrow(pcb as *raw_pcb).proto, IP_DEFAULT_TTL);
 }

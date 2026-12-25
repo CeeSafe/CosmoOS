@@ -623,6 +623,11 @@ struct cosmo_linger { int32_t onoff, seconds; };
 #define COSMO_TCP_KEEPCNT  6   /* 1..127 */
 #define COSMO_IPPROTO_IPV6 41
 #define COSMO_IPV6_V6ONLY  26
+#define COSMO_IPV6_UNICAST_HOPS 16   /* 0..255, -1 the default (64) */
+#define COSMO_IPV6_TCLASS  67   /* 0..255, -1 for 0 */
+#define COSMO_IPPROTO_IP   0    /* on an IPv6 socket too, for what it sends to IPv4 */
+#define COSMO_IP_TOS       1    /* the low byte; a connection's low two bits stay TCP's */
+#define COSMO_IP_TTL       2    /* 1..255, -1 the default (64) */
 
 /* Clocks (SYS_clock_ns). */
 #define COSMO_CLOCK_MONOTONIC 0

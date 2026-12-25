@@ -23,6 +23,7 @@ struct in6_addr {
 };
 
 /* Internal address: family, port in host order, address in network order. */
+struct mbuf;
 struct netaddr {
     uint16_t family;      /* COSMO_AF_INET / COSMO_AF_INET6, 0 = unspecified */
     uint16_t port;
@@ -68,12 +69,18 @@ bool netaddr_is_unspecified(const struct netaddr *a);
 bool netaddr_is_mapped(const struct netaddr *a);
 void netaddr_unmap(struct netaddr *a);
 void netaddr_map(struct netaddr *a);
-/* How a socket holds its port. Flags, atomic accessors only: `dual`, an IPv6 socket that serves IPv4 too while its
+/* How a socket holds its port, and marks its packets. Flags, atomic accessors only: `dual`, an IPv6 socket that serves IPv4 too while its
  * address is ::; `addr` and `port`, SO_REUSEADDR's leave to share it (UDP) and SO_REUSEPORT's, among one user's. */
 struct net_use {
     uint32_t uid;
     uint8_t dual, addr, port;
+    uint8_t tos, tclass;       /* what its packets carry: IP_TOS and IPV6_TCLASS, */
+    uint32_t ttl, hops;        /* and 1 + IP_TTL and IPV6_UNICAST_HOPS, 0 for the default */
 };
+/* Those four options; -ENOPROTOOPT for another, -EINVAL for a value out of range. And the marks onto a packet. */
+int net_use_setopt(struct net_use *use, int level, int opt, int64_t value);
+int64_t net_use_getopt(const struct net_use *use, int level, int opt);
+void net_use_mark(const struct net_use *use, struct mbuf *m, bool v6);
 /* May one port not be held at both addresses at once? `share` false: `want` would
  * share it with nobody; `want_use` NULL: nor is it a socket's. */
 bool net_use_conflict(const struct netaddr *held, const struct net_use *held_use, const struct netaddr *want,

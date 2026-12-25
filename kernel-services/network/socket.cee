@@ -41,7 +41,9 @@ extern "C" {
     struct mbuf {
         pkt: mbuf_pkt;
     }
-    struct mbufq;
+    struct mbufq {
+        maxbytes: u32;
+    }
     struct net_use {
         uid: u32;
         dual: AtomicU8;
@@ -72,6 +74,7 @@ extern "C" {
     }
     struct raw_pcb {
         rxq: mbufq;
+        @cname("use") use_: net_use;
     }
     struct socket {
         obj: kobject;
@@ -94,6 +97,7 @@ extern "C" {
         linger: AtomicU32;
         /// SO_BROADCAST.
         broadcast: AtomicU32;
+        sndbuf: AtomicU32;
         /// A property of the object, shared by every handle to it (a bool held in a word, accessed atomically).
         nonblock: AtomicU32;
         lock: mutex;
@@ -133,6 +137,9 @@ extern "C" {
     fn io_nonblocking(nonblock: bool) -> bool;
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
+    fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
+    fn net_use_setopt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32;
+    fn net_use_getopt(u: *net_use, level: i32, opt: i32) -> i64;
     fn mbufq_len(q: *mut mbufq) -> u32;
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
     fn m_freem(m: *mut mbuf);
@@ -207,6 +214,9 @@ const SOCK_RAW: i32 = 3;
 /// SYS_setsockopt's IPv6 level and its one option (uapi/cosmo/syscall.h).
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
+const IPPROTO_IP: i32 = 0;
+const IP_TOS: i32 = 1;
+const IPV6_TCLASS: i32 = 67;
 const SOL_SOCKET: i32 = 1;
 // What a socket is, read only, by Linux's numbers.
 const SO_TYPE: i32 = 3;
@@ -225,6 +235,11 @@ const DONTWAIT: u32 = 0x40;
 const NEVER: u64 = ~0u64;
 const LIMIT_MOST_US: i64 = 3_153_600_000_000_000;
 const LINGER_MOST: i64 = 2_147_483;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
+/// The most a datagram socket's program may ask for, which is also what it has before it asks: Linux's rmem_max and
+/// rmem_default.
+const DGRAM_BUF_MOST: i64 = 212_992;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
@@ -678,11 +693,22 @@ unsafe fn settleConnecting(s: *mut socket) {
     mutex_unlock(lockOf(s));
 }
 
-/// How a TCP or UDP socket holds its port.
-/// Safety: `s` is a live socket of one of the two.
-unsafe fn useOf(s: *mut socket) -> *mut net_use =>
-    if (Ptr.toBorrow(s as *socket).kind == SOCK_DGRAM) borrow mut Ptr.toBorrowMut(s).udp.use_ as *mut net_use
-        else borrow mut Ptr.toBorrowMut(Ptr.toBorrow(s as *socket).tcp).use_ as *mut net_use;
+/// How a socket holds its port and marks its packets. A raw one holds none, and only marks.
+/// Safety: `s` is a live socket, not a unix one.
+unsafe fn useOf(s: *mut socket) -> *mut net_use {
+    let b = Ptr.toBorrowMut(s);
+    return if (b.kind == SOCK_DGRAM) borrow mut b.udp.use_ as *mut net_use
+        else if (b.kind == SOCK_RAW) borrow mut Ptr.toBorrowMut(b.raw).use_ as *mut net_use
+        else borrow mut Ptr.toBorrowMut(b.tcp).use_ as *mut net_use;
+}
+
+/// What a datagram or raw socket has received and not given out yet.
+/// Safety: `s` is a live socket of one of the two, not a unix one.
+unsafe fn rxqOf(s: *mut socket) -> *mut mbufq {
+    let b = Ptr.toBorrowMut(s);
+    return if (b.kind == SOCK_DGRAM) borrow mut b.udp.rxq as *mut mbufq
+        else borrow mut Ptr.toBorrowMut(b.raw).rxq as *mut mbufq;
+}
 
 /// Whether `s` is an IPv6 socket that serves IPv4 too (IPV6_V6ONLY off).
 /// Safety: `s` is a live socket, not a raw or unix one.
@@ -1222,6 +1248,14 @@ unsafe fn setOnlyV6(s: *mut socket, only: bool) -> i32 {
     return rc;
 }
 
+/// Whether `level` is one whose options say what the socket's packets carry (net_use_setopt): IPv4's on either family,
+/// for an IPv6 socket may serve both, and IPv6's on its own.
+/// Safety: `s` is a live socket.
+unsafe fn isMark(s: *mut socket, level: i32) -> bool {
+    let family = Ptr.toBorrow(s as *socket).family;
+    return family != AF_UNIX && (level == IPPROTO_IP || (level == IPPROTO_IPV6 && family == AF_INET6));
+}
+
 /// The options that are the socket's own, whatever carries its bytes: how long a call waits, who may be reached, and
 /// how long a close lingers. Null for any other, or one that this kind of socket does not have.
 /// Safety: `s` is a live socket.
@@ -1244,6 +1278,19 @@ unsafe fn setOwn(s: *mut socket, opt: i32, value: i64) -> i32? {
         let wait = if (value > LINGER_MOST) LINGER_MOST else if (value < 0) 0 else value;
         b.linger.storeWith(truncate<u32>(wait), StoreOrdering.Relaxed);
         return tcp_setopt(b.tcp, SOL_SOCKET, SO_LINGER, if (value > 0) -1 else value); // 0 aborts, and that is TCP's
+    }
+    if ((opt == SO_RCVBUF || opt == SO_SNDBUF) && b.kind != SOCK_STREAM && b.family != AF_UNIX) {
+        // Linux's arithmetic: the number asked for twice, for what a packet costs besides its bytes, within its bounds.
+        // Nothing waits in the socket to be sent, so SO_SNDBUF only reads back.
+        let ask = if (value < 0 || value > DGRAM_BUF_MOST) DGRAM_BUF_MOST else value;
+        let least: i64 = if (opt == SO_RCVBUF) 2304 else 4608;
+        let bytes = truncate<u32>(if (ask * 2 < least) least else ask * 2);
+        if (opt == SO_RCVBUF) {
+            mbufq_bound(rxqOf(s), bytes);
+        } else {
+            b.sndbuf.storeWith(bytes, StoreOrdering.Relaxed);
+        }
+        return 0;
     }
     let how = sharedBy(s, opt);
     if (!how.isNull()) {
@@ -1270,11 +1317,14 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
             return mine ?? 0;
         }
     }
-    if (level == IPPROTO_IPV6) {
-        if (family != AF_INET6 || opt != IPV6_V6ONLY) {
-            return -ENOPROTOOPT;
-        }
+    if (level == IPPROTO_IPV6 && family == AF_INET6 && opt == IPV6_V6ONLY) {
         return setOnlyV6(s, value != 0);
+    }
+    if (isMark(s, level)) {
+        // A connection's congestion bits are TCP's own.
+        let class = opt == IP_TOS && level == IPPROTO_IP || opt == IPV6_TCLASS && level == IPPROTO_IPV6;
+        let mine = class && Ptr.toBorrowMut(s).kind == SOCK_STREAM && value >= 0;
+        return net_use_setopt(useOf(s), level, opt, if (mine) value - value % 4 else value);
     }
     if (family == AF_UNIX || Ptr.toBorrowMut(s).kind != SOCK_STREAM || Ptr.toBorrowMut(s).tcp.isNull()) {
         return -ENOPROTOOPT;
@@ -1316,6 +1366,11 @@ unsafe fn about(s: *mut socket, opt: i32) -> i64? {
     if (opt == SO_LINGER && b.linger.loadWith(LoadOrdering.Relaxed) != 0) {
         return b.linger.loadWith(LoadOrdering.Relaxed) as i64;
     }
+    if ((opt == SO_RCVBUF || opt == SO_SNDBUF) && b.kind != SOCK_STREAM && b.family != AF_UNIX) {
+        let set = if (opt == SO_RCVBUF) Ptr.toBorrow(rxqOf(s) as *mbufq).maxbytes
+            else b.sndbuf.loadWith(LoadOrdering.Relaxed);
+        return if (set == 0) DGRAM_BUF_MOST else set as i64;
+    }
     let shared = sharedBy(s, opt);
     if (!shared.isNull()) {
         return Ptr.toBorrow(shared).loadWith(LoadOrdering.Relaxed) as i64;
@@ -1341,10 +1396,10 @@ unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
     var v: i64 = -(ENOPROTOOPT as i64);
     if (level == SOL_SOCKET && about(s, opt) != null) {
         v = about(s, opt) ?? 0;
-    } else if (level == IPPROTO_IPV6) {
-        if (family == AF_INET6 && opt == IPV6_V6ONLY) {
-            v = if (isDual(s)) 0 else 1;
-        }
+    } else if (level == IPPROTO_IPV6 && family == AF_INET6 && opt == IPV6_V6ONLY) {
+        v = if (isDual(s)) 0 else 1;
+    } else if (isMark(s, level)) {
+        v = net_use_getopt(useOf(s) as *net_use, level, opt);
     } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {
         v = tcp_getopt(Ptr.toBorrowMut(s).tcp, level, opt);
     }

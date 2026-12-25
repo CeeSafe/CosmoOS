@@ -356,12 +356,14 @@ RETRY_5XX = (5, 10, 20)   # seconds before each of the three retries
 
 def expect(output, wanted, where):
     """Each wanted line must match a line of output, in order; `(no output)`
-    alone means nothing but the echoed command and kernel log lines."""
+    alone means nothing but the echoed command and kernel log lines. A log
+    line may come after the prompt and before the command is typed, so the
+    echo is the first line that isn't one, not the first line."""
     lines = [ln.rstrip() for ln in output.split("\n")]
     if wanted == ["(no output)"]:
-        rest = [ln for ln in lines[1:] if ln.strip() and not KLOG.match(ln)]
-        if rest:
-            raise Expected(f"{where}: expected no output; got:\n" + "\n".join(rest[:20]))
+        said = [ln for ln in lines if ln.strip() and not KLOG.match(ln)]
+        if len(said) > 1:
+            raise Expected(f"{where}: expected no output; got:\n" + "\n".join(lines[:30]))
         return
     k = 0
     for w in wanted:

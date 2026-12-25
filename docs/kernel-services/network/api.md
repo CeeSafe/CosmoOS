@@ -466,7 +466,7 @@ tries, 20 min ageing), `nd_input_ns`, `nd_input_na`, `nd_age(now_ns)`.
 
 ## UDP (`kernel/include/kernel/net/udp.h`, `udp.c`)
 
-Constants: `struct udp_hdr`, `UDP_RXQ_MAX` 64 datagrams per pcb,
+Constants: `struct udp_hdr`, `UDP_RCVBUF` 212,992 bytes of buffers per pcb,
 `NET_EPHEMERAL_LO` 49152, `NET_EPHEMERAL_HI` 65535 (shared with TCP).
 
 **`struct udp_pcb`**: `local` (family always set, port 0 = unbound),
@@ -860,7 +860,15 @@ kind; `SO_BROADCAST`, a datagram or raw socket's leave to send to
 (`sock_last_closed`); `SO_REUSEPORT`, and `SO_REUSEADDR` of a datagram
 socket, which share a port; and `IPV6_V6ONLY`, an IPv6 socket's until it is
 bound or connected (`-EINVAL` after): 1 at first, and with 0 the socket
-serves IPv4 too (design.md, "Who holds a port"). The TCP options are the connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
+serves IPv4 too (design.md, "Who holds a port"). What its packets carry
+(`net_use_setopt`): `IP_TTL` (1 to 255) and `IP_TOS` (the low byte), on an IPv6
+socket for what it sends to IPv4, and `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` (0
+to 255) on an IPv6 one; -1 is a limit's default, 64, and a class's 0; a
+connection's low two bits of either class stay TCP's. A datagram or raw
+socket's `SO_RCVBUF` bounds the memory its waiting packets hold, each buffer
+whole: twice the number given, as on Linux, between 2,304 and 425,984 bytes,
+and 212,992 before it is set; its `SO_SNDBUF` only reads back, for nothing
+waits in it to be sent. The TCP options are the connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
 `SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT` or held by a listener's children alone), `SO_KEEPALIVE` (on by default), `SO_LINGER` on with 0 seconds (`close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way; it sends what a cork holds), `TCP_CORK` (less than a segment is held until it is cleared, the connection is closed, or 200 ms are over: design.md, "Corking"), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings). A child takes its listener's keepalive, linger, nodelay, cork, buffer and time
 settings when the handshake completes, as Linux's do. Any other option, or
 one this kind of socket does not have, is `-ENOPROTOOPT`; a

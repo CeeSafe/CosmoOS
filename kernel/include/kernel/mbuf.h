@@ -56,6 +56,8 @@ struct mbuf {
     uint32_t size;
     struct mbuf_pkt {          /* named, so CeeSafe can import it (its type-system.md §31.1) */
         uint32_t len;
+        uint16_t hops;         /* transmit: 1 + the TTL or hop limit its socket asked for, 0 the sender's own */
+        uint8_t tos;           /* transmit: the IPv4 TOS or IPv6 traffic class */
         struct netif *rcvif;
         uint64_t rx_ns;
         uint16_t proto;
@@ -112,10 +114,11 @@ struct mbuf *m_copypacket(const struct mbuf *m);
 
 struct mbufq {
     struct mbuf *head, *tail;
-    unsigned len, maxlen;
+    unsigned len, maxlen, bytes, maxbytes;   /* maxbytes: of buffers, whatever is in them; 0 for no such bound */
     spinlock_t lock;
 };
 void mbufq_init(struct mbufq *q, unsigned maxlen, const char *name);
+void mbufq_bound(struct mbufq *q, unsigned maxbytes);   /* bounded by its bytes from here, not its packets */
 /* Takes the packet; returns false (and frees it) when full. Any context. */
 bool mbufq_enqueue(struct mbufq *q, struct mbuf *m);
 struct mbuf *mbufq_dequeue(struct mbufq *q);

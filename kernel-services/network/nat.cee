@@ -34,6 +34,7 @@ extern "C" {
     }
     struct mbuf_pkt {
         len: u32;
+        tos: u8;
     }
     struct mbuf {
         data: *mut u8;
@@ -673,7 +674,10 @@ unsafe fn forwardTo(m: *mut mbuf, ihl: u32, total: u16, src: u32, dst: u32, prot
     if ((total as u32) < len) {
         m_adj(m, 0 - truncate<i32>(len - total as u32));
     }
+    let tos = Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, 2)[1]; // the sender's: it stays
     m_adj(m, truncate<i32>(ihl));
+    let mb = Ptr.toBorrowMut(m);
+    mb.pkt.tos = tos;
     ipv4_output(m, src, dst, proto, ttl - 1);
 }
 

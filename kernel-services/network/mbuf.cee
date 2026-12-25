@@ -45,6 +45,8 @@ extern "C" {
         tail: *mut mbuf;
         len: u32;
         maxlen: u32;
+        bytes: u32;
+        maxbytes: u32;
         lock: spinlock_t;
     }
     struct mbuf_stats {
@@ -73,6 +75,8 @@ const M_FW_QUIET: u32 = 32;
 /// What is marked on a packet's first buffer about the packet: it goes along when another buffer becomes the first.
 const PACKET_MARKS: u32 = M_BCAST | M_MCAST | M_CSUM_OK | M_FW_QUIET;
 const M_QUEUED: u32 = 64;
+/// What a queue bounded by its bytes counts for each buffer besides its storage: a round number over the struct's size.
+const MBUF_COST: u32 = 256;
 /// kernel/errno.h's ENOMEM.
 const ENOMEM: i32 = 12;
 
@@ -528,8 +532,40 @@ unsafe fn queueInit(q: *mut mbufq, maxlen: u32, name: *CChar) {
     b.head = 0 as *mut mbuf;
     b.tail = 0 as *mut mbuf;
     b.len = 0;
+    b.bytes = 0;
+    b.maxbytes = 0;
     b.maxlen = maxlen;
     spinlock_init(queueLock(q), name);
+}
+
+/// mbufq_bound: the queue takes packets while the buffers on it are not past `maxbytes`, however many they are: one
+/// always fits an empty queue, as on Linux.
+/// Safety: `q` is an initialised queue.
+@export("mbufq_bound")
+unsafe fn bound(q: *mut mbufq, maxbytes: u32) {
+    let state = spin_lock_irqsave(queueLock(q));
+    let b = Ptr.toBorrowMut(q);
+    b.maxbytes = maxbytes;
+    b.maxlen = 0xffffffff;
+    b.bytes = 0;
+    var m = b.head as *mbuf;
+    while (!m.isNull()) {
+        b.bytes += heldBy(m);
+        m = Ptr.toBorrow(m).nextpkt as *mbuf;
+    }
+    spin_unlock_irqrestore(queueLock(q), state);
+}
+
+/// The bytes of memory a packet holds: each buffer whole, whatever is in it, and its struct.
+/// Safety: `m` is a live chain.
+unsafe fn heldBy(m: *mbuf) -> u32 {
+    var sum: u32 = 0;
+    var at = m;
+    while (!at.isNull()) {
+        sum += Ptr.toBorrow(at).size + MBUF_COST;
+        at = Ptr.toBorrow(at).next as *mbuf;
+    }
+    return sum;
 }
 
 /// mbufq_enqueue: puts a packet at the tail, true; false and the packet freed if the queue is full; false and the
@@ -554,7 +590,7 @@ unsafe fn enqueue(q: *mut mbufq, m: *mut mbuf) -> bool {
     }
     b.nextpkt = 0 as *mut mbuf;
     let queue = Ptr.toBorrowMut(q);
-    if (queue.len >= queue.maxlen) {
+    if (queue.len >= queue.maxlen || (queue.maxbytes != 0 && queue.bytes > queue.maxbytes)) {
         spin_unlock_irqrestore(lock, state);
         freeChain(m);
         return false;
@@ -568,6 +604,9 @@ unsafe fn enqueue(q: *mut mbufq, m: *mut mbuf) -> bool {
     }
     queue.tail = m;
     queue.len += 1;
+    if (queue.maxbytes != 0) {
+        queue.bytes += heldBy(m as *mbuf);
+    }
     spin_unlock_irqrestore(lock, state);
     return true;
 }
@@ -587,6 +626,9 @@ unsafe fn dequeue(q: *mut mbufq) -> *mut mbuf {
             queue.tail = 0 as *mut mbuf;
         }
         queue.len -= 1;
+        if (queue.maxbytes != 0) {
+            queue.bytes -= heldBy(m as *mbuf);
+        }
         b.nextpkt = 0 as *mut mbuf;
         b.flags = b.flags & (M_QUEUED ^ 0xffffffff);
     }

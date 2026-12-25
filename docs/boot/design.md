@@ -36,7 +36,7 @@ Memory types (`COSMOBOOT_MEM_*`): `USABLE` 1, `RESERVED` 2,
 `KERNEL` 7, `BOOTINFO` 8, `BOOT_PAGETABLES` 9, `FIRMWARE_RUNTIME` 10,
 `MMIO` 11, `PERSISTENT` 12, `ARCHIVE` 13 (v3; the same value was
 `MODULE` in v2). The PMM frees only `USABLE` and `LOADER_RECLAIMABLE`
-ranges (`kernel/memory/bootmem.c`), so `ARCHIVE` memory, like `KERNEL`,
+ranges (`kernel/memory/bootmem.cee`), so `ARCHIVE` memory, like `KERNEL`,
 stays reserved for the life of the kernel: `init` is copied out of it
 into the process's address space and modules are copied out of it into
 their own regions, but the archive itself is never freed or written.

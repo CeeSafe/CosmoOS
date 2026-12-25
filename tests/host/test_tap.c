@@ -193,7 +193,7 @@ void *kmalloc(size_t size, unsigned flags)
         /* The routes' listing had room for NETIF_MAX + 1 when the digest was recorded. */
         if (size == IPV4_ROUTES_MAX * sizeof(struct ipv4_route_info))
             size = (NETIF_MAX + 1) * sizeof(struct ipv4_route_info);
-        if (size == 352)   /* a struct tap, whose struct netif had no mtu_max then */
+        if (size == 360)   /* a struct tap: its netif had no mtu_max then, nor its queue a bound in bytes */
             size = 344;
         note(70, size);
         return NULL;

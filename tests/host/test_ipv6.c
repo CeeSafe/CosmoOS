@@ -891,6 +891,9 @@ static void test_errors(void)
     by_hand_ends();
 }
 
+static uint16_t g_hops;   /* what `sends` marks its packet with */
+static uint8_t g_class;
+
 /* A datagram of `len` bytes to the neighbour; what went out is in g_kept. */
 static int sends(uint32_t len, uint8_t proto, uint16_t csum_flags)
 {
@@ -901,6 +904,8 @@ static int sends(uint32_t len, uint8_t proto, uint16_t csum_flags)
     m->flags |= M_PKTHDR;
     m_append(m, payload, len);
     m->pkt.csum_flags = csum_flags;
+    m->pkt.hops = g_hops;
+    m->pkt.tos = g_class;
     g_kept_n = 0;
     return ipv6_output(m, &g_eth.ip6_ll, &g_peer, proto, 64);
 }
@@ -935,6 +940,16 @@ static void test_path_mtu(void)
     EXPECT(sends(1460, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && g_kept[0].len == 1500);
     EXPECT(sends(1461, IPPROTO_UDP, 0) == 0 && in_pieces(1461, 1500) && g_kept_n == 2);
     EXPECT(sends(1461, IPPROTO_TCP, 0) == -EMSGSIZE && g_kept_n == 0);
+    /* What the socket asked for is in every fragment; a limit of 0 is one. */
+    for (unsigned hops = 0; hops < 3; hops++) {
+        g_hops = (uint16_t)hops;
+        g_class = 0xb9;
+        EXPECT(sends(hops == 2 ? 100 : 3000, IPPROTO_UDP, 0) == 0 && g_kept_n == (hops == 2 ? 1 : 3));
+        for (unsigned i = 0; i < g_kept_n; i++)
+            EXPECT(g_kept[i].bytes[0] == 0x6b && g_kept[i].bytes[1] == 0x90 && g_kept[i].bytes[2] == 0 &&
+                   g_kept[i].bytes[7] == (hops == 0 ? 64 : hops - 1));
+    }
+    g_hops = g_class = 0;
     EXPECT(sends(65535, IPPROTO_UDP, 0) == 0 && in_pieces(65535, 1500));
     EXPECT(sends(65536, IPPROTO_UDP, 0) == -EMSGSIZE);
 

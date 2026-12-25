@@ -12,6 +12,8 @@
  *   both    an IPv6 socket that serves IPv4 too, and one that does not
  *   share   one port held by several sockets, and by a server that starts
  *           again while its old connections live
+ *   marks   IP_TTL, IP_TOS and IPv6's two, seen in what arrives
+ *   queue   SO_RCVBUF and SO_SNDBUF of a datagram socket
  */
 
 #include "lxabi.h"
@@ -29,6 +31,8 @@
 
 enum { UNIX = 1, INET = 2, INET6 = 10, STREAM = 1, DGRAM = 2, SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_BROADCAST = 6,
        SO_LINGER = 13, SO_REUSEPORT = 15, SO_RCVTIMEO = 20, SO_SNDTIMEO = 21, IPPROTO_IPV6 = 41, V6ONLY = 26 };
+enum { RAW = 3, SO_SNDBUF = 7, SO_RCVBUF = 8, IPPROTO_IP = 0, IPPROTO_ICMP = 1, IP_TOS = 1, IP_TTL = 2, HOPS = 16,
+       TCLASS = 67 };
 enum { OOB = 1, PEEK = 2, TRUNC = 0x20, DONTWAIT = 0x40, WAITALL = 0x100, ERRQUEUE = 0x2000, WAITFORONE = 0x10000 };
 enum { E_AGAIN = 11, E_ACCES = 13, E_FAULT = 14, E_INVAL = 22, E_DOM = 33, E_OPNOTSUPP = 95, E_ADDRINUSE = 98,
        E_NETUNREACH = 101, E_CONNRESET = 104, E_CONNREFUSED = 111 };
@@ -514,6 +518,126 @@ static void share(void)
     sc1(LX_close, n);
 }
 
+/* The header, with this TTL and TOS, that raw socket `r` finds: of an ICMP message of `type`, or quoted in it. */
+static int arrives(int r, uint8_t type, int quoted, uint8_t ttl, uint8_t tos)
+{
+    uint8_t b[128];
+    for (int i = 0; i < 20; i++) {
+        long n = take(r, (char *)b, sizeof(b), 0);
+        if (n < 0)
+            return 0;
+        const uint8_t *h = quoted ? b + 28 : b;
+        if (n >= 28 && b[20] == type && (!quoted || n >= 48))
+            return h[8] == ttl && h[1] == tos;
+    }
+    return 0;
+}
+
+static void marks(void)
+{
+    struct inet at, to = { .family = INET, .addr = 0x0100007f };
+    int r = (int)sc3(LX_socket, INET, RAW, IPPROTO_ICMP), u = bound(DGRAM, &at), v;
+    uint32_t len;
+    CHECK(r >= 0 && limit(r, SO_RCVTIMEO, 2000) == 0);
+    /* An echo, which the sender gets as well as the system. */
+    char echo[8] = { 8, 0, 0, 0, 0x12, 0x34, 0, 1 };
+    uint32_t sum = 0x0008 + 0x3412 + 0x0100;
+    echo[2] = (char)~sum;
+    echo[3] = (char)(~sum >> 8);
+    CHECK(set(r, IPPROTO_IP, IP_TTL, 5) == 0 && set(r, IPPROTO_IP, IP_TOS, 0x28) == 0);
+    CHECK(sc6(LX_sendto, r, echo, 8, 0, &to, sizeof(to)) == 8 && arrives(r, 8, 0, 5, 0x28));
+    /* A datagram to a port nobody has, whose header comes back in the error. */
+    struct inet gone;
+    sc1(LX_close, bound(DGRAM, &gone));
+    CHECK(get(u, IPPROTO_IP, IP_TTL) == 64 && get(u, IPPROTO_IP, IP_TOS) == 0);
+    CHECK(sc6(LX_sendto, u, "x", 1, 0, &gone, sizeof(gone)) == 1 && arrives(r, 3, 1, 64, 0));
+    CHECK(set(u, IPPROTO_IP, IP_TTL, 1) == 0 && set(u, IPPROTO_IP, IP_TOS, 0x1b8) == 0);
+    CHECK(get(u, IPPROTO_IP, IP_TTL) == 1 && get(u, IPPROTO_IP, IP_TOS) == 0xb8);
+    CHECK(sc6(LX_sendto, u, "x", 1, 0, &gone, sizeof(gone)) == 1 && arrives(r, 3, 1, 1, 0xb8));
+    sc1(LX_close, r);
+    CHECK(set(u, IPPROTO_IP, IP_TTL, 0) == -E_INVAL && set(u, IPPROTO_IP, IP_TTL, 256) == -E_INVAL);
+    CHECK(set(u, IPPROTO_IP, IP_TTL, 255) == 0 && get(u, IPPROTO_IP, IP_TTL) == 255);
+    CHECK(set(u, IPPROTO_IP, IP_TTL, -1) == 0 && get(u, IPPROTO_IP, IP_TTL) == 64);
+    /* IPv4's take a byte, and give one. */
+    uint8_t one = 9;
+    CHECK(sc5(LX_setsockopt, u, IPPROTO_IP, IP_TTL, &one, 1) == 0 && get(u, IPPROTO_IP, IP_TTL) == 9);
+    len = 2;
+    v = -1;
+    CHECK(sc5(LX_getsockopt, u, IPPROTO_IP, IP_TTL, &v, &len) == 0 && len == 1 && v == (int)0xffffff09);
+    CHECK(sc5(LX_setsockopt, u, IPPROTO_IP, IP_TTL, &one, 0) == -E_INVAL);
+    sc1(LX_close, u);
+    /* A connection's congestion bits stay TCP's; and one that is accepted takes after its listener. */
+    int l = bound(STREAM, &at), c = (int)sc3(LX_socket, INET, STREAM, 0);
+    CHECK(set(l, IPPROTO_IP, IP_TOS, 0x13) == 0 && get(l, IPPROTO_IP, IP_TOS) == 0x10 && set(l, IPPROTO_IP, IP_TTL, 33) == 0);
+    CHECK(sc2(LX_listen, l, 1) == 0 && sc3(LX_connect, c, &at, sizeof(at)) == 0);
+    int s = (int)sc4(LX_accept4, l, 0, 0, 0);
+    CHECK(s >= 0 && get(s, IPPROTO_IP, IP_TTL) == 33 && get(s, IPPROTO_IP, IP_TOS) == 0x10);
+    CHECK(get(c, IPPROTO_IP, IP_TTL) == 64 && set(c, IPPROTO_IPV6, HOPS, 9) != 0);
+    sc1(LX_close, l);
+    sc1(LX_close, c);
+    sc1(LX_close, s);
+    int six = (int)sc3(LX_socket, INET6, DGRAM, 0);
+    if (six < 0)                                                       /* a Linux without IPv6 */
+        return;
+    CHECK(get(six, IPPROTO_IPV6, HOPS) == 64 && get(six, IPPROTO_IPV6, TCLASS) == 0);
+    CHECK(set(six, IPPROTO_IPV6, HOPS, 0) == 0 && get(six, IPPROTO_IPV6, HOPS) == 0);
+    CHECK(set(six, IPPROTO_IPV6, HOPS, 256) == -E_INVAL && set(six, IPPROTO_IPV6, HOPS, -1) == 0);
+    CHECK(get(six, IPPROTO_IPV6, HOPS) == 64 && set(six, IPPROTO_IPV6, TCLASS, 0xb8) == 0);
+    CHECK(get(six, IPPROTO_IPV6, TCLASS) == 0xb8 && set(six, IPPROTO_IPV6, TCLASS, 256) == -E_INVAL);
+    CHECK(set(six, IPPROTO_IPV6, TCLASS, -1) == 0 && get(six, IPPROTO_IPV6, TCLASS) == 0);
+    CHECK(set(six, IPPROTO_IP, IP_TTL, 7) == 0 && get(six, IPPROTO_IP, IP_TTL) == 7);
+    sc1(LX_close, six);
+}
+
+/* `n` datagrams of a byte that all have room: each comes, however late the kernel gets to it. */
+static void all(int p[2], int n)
+{
+    char b;
+    CHECK(limit(p[1], SO_RCVTIMEO, 10000) == 0);
+    for (int i = 0; i < n; i++)
+        CHECK(put(p[0], "x", 1, 0) == 1);
+    for (int i = 0; i < n; i++)
+        CHECK(take(p[1], &b, 1, 0) == 1);
+}
+
+/* Of `n` datagrams at least `least` have room, and fewer than `most`. The kernel may still be at them when the last send
+ * is back, on another CPU, and what it brings while the others are taken has room again; so it gets more time with each
+ * try, and one try that finds what fits is enough: a queue without the limit has them all, however long it takes. */
+static void some(int p[2], int n, int least, int most)
+{
+    char b;
+    CHECK(limit(p[1], SO_RCVTIMEO, 100) == 0);
+    for (int try = 1;; try++) {
+        int got = 0;
+        for (int i = 0; i < n; i++)
+            CHECK(put(p[0], "x", 1, 0) == 1);
+        pause_ms(20 * try);
+        while (take(p[1], &b, 1, 0) == 1)
+            got++;
+        int fits = got >= least && got < most;
+        if (fits || try == 20) {
+            CHECK(fits);
+            return;
+        }
+    }
+}
+
+static void queue(void)
+{
+    int p[2];
+    couple(2, p);
+    all(p, 80);
+    CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 5000) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) == 10000);
+    some(p, 80, 2, 30);
+    CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 0) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) == 2304);
+    some(p, 9, 1, 10);                                                 /* one always fits */
+    CHECK(set(p[1], SOL_SOCKET, SO_RCVBUF, 1 << 30) == 0 && get(p[1], SOL_SOCKET, SO_RCVBUF) >= 212992);
+    all(p, 150);
+    CHECK(set(p[0], SOL_SOCKET, SO_SNDBUF, 20000) == 0 && get(p[0], SOL_SOCKET, SO_SNDBUF) == 40000);
+    CHECK(set(p[0], SOL_SOCKET, SO_SNDBUF, 1) == 0 && get(p[0], SOL_SOCKET, SO_SNDBUF) == 4608);
+    uncouple(p);
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -541,6 +665,8 @@ int main(int argc, char **argv)
     else
         part("both", both);
     part("share", share);
+    part("marks", marks);
+    part("queue", queue);
     lx_puts(g_failed ? "lxmsg: FAIL\n" : "lxmsg: ok\n");
     return g_failed;
 }
