@@ -4759,6 +4759,9 @@ See the [history index](README.md).
     changes it; `netcfg` writes routers' name servers; `/proc/net/ipv6_route`.
   - `test_addr6`, `test_ip` (host), `net-addr6`, `make test-net-login` step n,
     `tools/ipv6-addresses-probe.py`.
+  - A connected datagram socket says the address it sends from, and has a port
+    (`udp_connect`, `udp_local`), so a name's addresses are tried in RFC 6724's
+    order; `tools/udp-name-probe.py`.
   - Backlog NET-10 closed; NET-32 opened.
   - Report: `docs/audit/2026-12-23-ipv6-addresses-report.md`.
 - **A random address for the kernel** (2026-12-23, `kernel-slide`):

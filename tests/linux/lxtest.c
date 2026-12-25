@@ -3932,6 +3932,13 @@ int main(int argc, char **argv)
     int32_t narrow = 2;
     CHECKV(sc6(LX_getsockopt, s, LX_SOL_SOCKET, LX_SO_ERROR, &err, &narrow, 0) == -22, 0);   /* EINVAL, not a truncated verdict */
     CHECKV(sc1(LX_close, s) == 0, 0);
+    /* connect gives a datagram socket a port, and getsockname then says the address it sends from: programs learn their
+     * own address so, and getaddrinfo puts a name's addresses in order by it. It said 0.0.0.0:0 before. */
+    s = sc3(LX_socket, LX_AF_INET, LX_SOCK_DGRAM | LX_SOCK_CLOEXEC, 0);
+    flen = sizeof(from);
+    CHECKV(sc3(LX_connect, s, &me, sizeof(me)) == 0 && sc3(LX_getsockname, s, &from, &flen) == 0, flen);
+    CHECKV(from.sin_addr == 0x0100007f && from.sin_port != 0, from.sin_addr);
+    CHECKV(sc1(LX_close, s) == 0, 0);
 
     /* A connect to a closed loopback port fails, and the socket can be
      * asked which way afterwards rather than only that it did. */

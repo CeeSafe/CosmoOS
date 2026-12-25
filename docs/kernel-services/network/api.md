@@ -484,6 +484,12 @@ with an equal or wildcard address), `-EADDRNOTAVAIL` (an address we
 do not own). Any context. **`void udp_unbind(pcb)`** removes it and
 drains the queue.
 
+**`int udp_connect(pcb, remote)`** (`udp.cee`, for `ksock_connect`) sets the peer,
+and gives a pcb without a port one. `-ENETUNREACH`, with nothing changed, when the
+pcb has no address of its own and there is no way to `remote`.
+**`void udp_local(pcb, out)`** is `getsockname`: a connected pcb without an address of
+its own says the one its datagrams leave from now. Any context.
+
 **`int udp_sendto(pcb, data, len, to)`** Builds a datagram (binding an
 ephemeral port first when unbound), computes the checksum (generated
 for v4, mandatory for v6, 0 mapped to 0xffff) and calls the IP output.
@@ -776,7 +782,7 @@ otherwise); write shutdown on a connected stream queues a FIN; wakes
 every waiter.
 
 **`int ksock_getsockname(s, out)`** Always succeeds (port 0 when
-unbound). **`int ksock_getpeername(s, out)`** `-ENOTCONN` unless
+unbound; a connected datagram socket's is `udp_local`'s). **`int ksock_getpeername(s, out)`** `-ENOTCONN` unless
 connected.
 
 **`void ksock_set_nonblock(s, on)`, `unsigned ksock_ready(s)`** Switch
