@@ -168,6 +168,8 @@ PORTS = [
     ("drivers/vmbus/vmbus.cee", "drivers/vmbus/vmbus.c",
      "Hyper-V's VMBus and the SCSI disks on it (DRV-20; vmbus_init, called by bootfs.cee)",
      "kernel/include/kernel/vmbus_types.h", True),
+    ("drivers/vmbus/netvsc.cee", "drivers/vmbus/netvsc.c", "Hyper-V's network adapter (DRV-22; called by vmbus.cee)",
+     "kernel/include/kernel/netvsc_types.h", True),
     ("kernel/arch/x86_64/pic.cee", "kernel/arch/x86_64/pic.c", "The legacy 8259A PICs, remapped and masked (x86/pic.h)",
      None, False),
     ("kernel/arch/x86_64/poweroff.cee", "kernel/arch/x86_64/poweroff.c",

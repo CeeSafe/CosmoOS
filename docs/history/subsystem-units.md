@@ -4794,6 +4794,17 @@ See the [history index](README.md).
   - `lxtrace` (Linux too).
   - Backlog LX-40 and LX-41 opened.
   - Report: `docs/audit/2026-12-23-linux-ptrace-report.md`.
+- **Hyper-V's network adapter** (2026-12-23, `hyperv-nic`):
+  - `drivers/vmbus/netvsc.cee` (new): NVS and RNDIS over a VMBus channel,
+    64 transmit slots, one receive buffer, the link; `eth0` with DHCP, as any
+    NIC.
+  - `drivers/vmbus/vmbus.cee`: channels apart from the disks that use them,
+    of any ring size, and GPADLs of more than 26 pages.
+  - `test_vmbus` (host): both files against a simulated Hyper-V, the disks'
+    driver for the first time. `tools/hyperv-vmbus-test.sh` checks the
+    adapter on a real one.
+  - Backlog DRV-22 closed; DRV-26 and DRV-27 opened.
+  - Report: `docs/audit/2026-12-23-hyperv-nic-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

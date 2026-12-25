@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
+| Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 13 | 10 | 29 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **19** | **45** | **112** | **218** |
+| **all** | **43** | **19** | **44** | **113** | **219** |
 
 ## Block devices
 
@@ -183,11 +183,13 @@ Open lines (struck lines are not counted):
 - **DRV-18** correctness, M. x86-64 under QEMU `-accel kvm` with the emulated VT-d (`QEMU_IOMMU=1`, the default): the virtio block driver's first interrupt-driven queue never completes and the boot stops there (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established; real hardware has a VT-d.
 - **DRV-19** correctness, S. The framebuffer console ignores `ESC [ J` and `ESC [ 1J` (`kernel/core/fbrules.cee` clears only for `2J`/`3J`), so BusyBox `clear` (`ESC [ H ESC [ J`) homes the cursor and erases nothing on a virtual machine's window; seen on Parallels 2026-11-15. `cosmo-welcome` clears with `2J` and is unaffected.
 - ~~**DRV-20** usability, L. Hyper-V generation-2 VMs: no PCI devices (storage and network are on VMBus), so `pci` fails (`pci_device_count() >= 1`) and there is no disk or NIC; VMBus storvsc/netvsc drivers would be needed. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs). The `pci` self-test no longer fails there: a machine with no MCFG and no device skips it (2026-12-07); the drivers are still to write.~~ Storage done by the VMBus unit (2026-12-09): `drivers/vmbus/vmbus.cee` connects to VMBus and drives the SCSI controllers (storvsc), so the boot disk, more disks and DVDs are `sd<letter>`; the network part is DRV-22.
-- **DRV-22** usability, M. Hyper-V generation 2 has no NIC CosmoOS drives: network adapters are VMBus channels (netvsc, class f8615163-df3e-46c5-913f-f2d2f965ed0e) and `drivers/vmbus/vmbus.cee` opens only SCSI controllers. Also not handled there: channel hot-plug and rescinds, and protocols before 5.0 (docs/drivers/vmbus/design.md, "Not handled").
+- ~~**DRV-22** usability, M. Hyper-V generation 2 has no NIC CosmoOS drives: network adapters are VMBus channels (netvsc, class f8615163-df3e-46c5-913f-f2d2f965ed0e) and `drivers/vmbus/vmbus.cee` opens only SCSI controllers.~~ Done by `hyperv-nic` (2026-12-23): `drivers/vmbus/netvsc.cee`. No real Hyper-V has run it yet: DRV-26.
 - ~~**DRV-21** correctness, S. `irq-route` fails under Hyper-V generation 2 ("did not deliver five interrupts before its deadline"); the machine has no PIT and no PCI devices, so the route it tests may not exist there. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).~~ Fixed by the Hyper-V tests unit (2026-12-07): x86's periodic test source checks the PIT is there; without one `irq-route` skips.
 - **DRV-23** correctness, S. `alx` orders its transmit descriptor before the doorbell with a sequentially consistent store of the flags word (`alxTransmit`, `drivers/network/alx.cee`). On AArch64 that is a store-release, which does not order the later device write to the doorbell, so the card could read a stale descriptor; x86-64 orders the two by itself. `rtl8168` calls `dma_sync_for_device` there. Found by reading (2026-12-22), not seen to happen: the only `alx` machine tried is x86-64.
 - **DRV-24** correctness, M. `rtl8168` has run only against models (`tests/host/test_rtl8168.c` and a QEMU device written for it, not in the tree): no real RTL8168 has been tried. Not in it: jumbo frames, checksum offload, wake-on-LAN, PHY firmware patches, and the RTL8125 (`docs/audit/2026-12-22-rtl8168-report.md`).
 - **DRV-25** correctness, S. The NVMe controller answers no command under Ubuntu's QEMU 8.2.2, 10.1.0 and 10.2.1, on both architectures: `Identify Controller failed (-110)`. QEMU's trace shows it completing the command and raising MSI-X vector 0. v1.1.3 does the same; CI's QEMU 10.0.13 does not. Find whether the driver or those builds are at fault.
+- **DRV-26** correctness, S. `netvsc` has run only against a simulated Hyper-V (`tests/host/test_vmbus.c`), and so has `vmbus.cee` since its channels were split out for it: `tools/hyperv-vmbus-test.sh` on a Hyper-V host is the real test of both, and has not been run since.
+- **DRV-27** nice-to-have, M. VMBus: a disk or adapter added to or taken from a running Hyper-V machine (offers and rescinds after boot), protocols before 5.0, and netvsc's offloads, sub-channels and pass-through adapter (docs/drivers/vmbus/design.md).
 
 ## Kernel modules
 
