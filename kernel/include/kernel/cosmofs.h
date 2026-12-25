@@ -107,16 +107,13 @@ struct cosmofs_scrub_stats {
 /* cosmofs_scrub: write a good copy over each bad one. Without it the
  * scrub reads and verifies and writes nothing (roadmap 1.2 B2). */
 #define COSMOFS_SCRUB_REPAIR (1u << 0)
-/* The scrub's bound, blocks a second over every member (sysctl
- * fs.scrub_rate; 0 = none). Read at the start of each scrub. */
+/* The scrub's bound, blocks a second over every member (sysctl fs.scrub_rate; 0 = none). Read at each scrub's start. */
 extern unsigned g_cosmofs_scrub_rate;
 #define COSMOFS_SCRUB_RATE_DEFAULT 4096u
-/* Read every block the filesystem reaches through the ordinary
- * verifying path, repairing a mirrored member where a copy has rotted.
- * 0 whenever the walk ran -- `unrecoverable` counts what no copy could
- * satisfy (CFS-11) -- -EIO for an abandoned transaction, -EINVAL for a
- * mount that is not a cosmofs. Sleeps; takes the mount's lock for the
- * whole walk. */
+extern unsigned g_cosmofs_txn_frees; /* CF36: the blocks a transaction frees before it is committed, 65536 */
+/* Read every block the filesystem reaches through the ordinary verifying path, repairing a mirrored member where a copy
+ * has rotted. 0 whenever the walk ran -- `unrecoverable` counts what no copy could satisfy (CFS-11) -- -EIO for an
+ * abandoned transaction, -EINVAL for a mount that is not a cosmofs. Sleeps; holds the mount's lock for the whole walk. */
 int cosmofs_scrub(struct mount *mnt, struct cosmofs_scrub_stats *out, unsigned flags);
 
 /* --- the structural check (docs/audit/next-subsystem-fsck.md) ---------------

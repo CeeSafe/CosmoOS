@@ -7,8 +7,9 @@
 //
 //     08 [5c] 5f 53 35 5f 12 PkgLength NumElements integer...
 //
-// so it is found by those bytes and read by that grammar, and anything else (a method, a package whose elements are
-// names) is no soft off. The interpreter that would run \_PTS first is DRV-4.
+// so it is found by those bytes and read by that grammar, with nothing run. Where that finds none (a method, a package
+// whose elements are names) the interpreter's answer is taken, once the namespace is loaded (acpi_ns.cee, which also
+// runs \_PTS before the machine is turned off).
 //
 // acpi_init calls acpi_sleep_init with the tables it checked, while the DSDT can still be mapped;
 // kernel/arch/x86_64/poweroff.cee writes the registers. tests/host/test_acpi.c tests the decoders.
@@ -44,11 +45,19 @@ struct acpi_soft_off {
     pm1_event_length: u8;
     gpe0_length: u8;
     gpe1_length: u8;
+    /// The SCI's interrupt, and whether the power button is one of its fixed events.
+    button: bool;
+    sci: u16;
+    /// The first event of the second general-purpose block.
+    gpe1_base: u8;
+    /// The FACS, which has the lock that the firmware's own code shares; 0 where there is none.
+    facs: u64;
 }
 
 const HEADER: usize = 36;        // sizeof(struct acpi_sdt_header)
 const FADT_V1: usize = 116;      // the ACPI 1.0 FADT: everything but the extended addresses
 const HW_REDUCED: u32 = 1 << 20; // FADT flags: no PM1 registers at all
+const NO_BUTTON: u32 = 1 << 4;   // FADT flags: the power button is a device in the namespace, or there is none
 const IO_SPACE: u8 = 1;          // a generic address's space id
 
 fn le32(b: Slice<u8>, at: usize) -> u32 =>
@@ -169,6 +178,10 @@ fn fadt(t: Slice<u8>, s: borrow mut acpi_soft_off) -> bool {
     s.pm1_event_length = t[88];
     s.gpe0_length = t[92];
     s.gpe1_length = t[93];
+    s.gpe1_base = t[94];
+    s.button = (le32(t, 112) & NO_BUTTON) == 0;
+    s.sci = t[46] as u16 | (t[47] as u16) << 8;
+    s.facs = if (t.length >= 140 && le64(t, 132) != 0) le64(t, 132) else le32(t, 36) as u64;
     return s.pm1a_control != 0;
 }
 
@@ -209,7 +222,17 @@ static mut SOFT_OFF: acpi_soft_off = acpi_soft_off {
     pm1_event_length: 0,
     gpe0_length: 0,
     gpe1_length: 0,
+    button: false,
+    sci: 0,
+    gpe1_base: 0,
+    facs: 0,
 };
+
+// The tables that hold AML, for acpi_ns.cee: the DSDT, and acpi_init's list with the SSDTs in it.
+static mut DSDT: *void = 0 as *void;
+static mut DSDT_LENGTH: usize = 0;
+static mut TABLES: **acpi_sdt_header = 0 as **acpi_sdt_header;
+static mut COUNT: usize = 0;
 
 fn signature(t: Slice<u8>, name: StringView) -> bool {
     for (i in 0..4) {
@@ -270,6 +293,10 @@ unsafe fn sleepInit(tables: **acpi_sdt_header, count: usize) {
     let pa = dsdtAddress(Slice.fromRaw(f as *u8, fLength));
     var aml: *void = 0 as *void;
     let amlLength: usize = if (pa != 0) mapAml(pa, borrow mut aml as *mut *void) else 0;
+    DSDT = aml;
+    DSDT_LENGTH = amlLength;
+    TABLES = tables;
+    COUNT = count;
     if (amlLength != 0 && decodeC(f, fLength, aml, amlLength, borrow mut SOFT_OFF as *mut acpi_soft_off)) {
         return;
     }
@@ -279,6 +306,43 @@ unsafe fn sleepInit(tables: **acpi_sdt_header, count: usize) {
             decodeC(f, fLength, all[i] as *void, length, borrow mut SOFT_OFF as *mut acpi_soft_off)) {
             return;
         }
+    }
+}
+
+/// Table `i` of those that hold AML, whole and checked, and its length: the DSDT, then the SSDTs in the root table's
+/// order. Null past the last.
+/// Safety: after acpi_init; `length` is writable.
+@export("acpi_aml_table")
+unsafe fn amlTable(i: usize, length: *mut u32) -> *u8 {
+    if (DSDT_LENGTH == 0) {
+        return 0 as *u8;
+    }
+    if (i == 0) {
+        length.write(truncate<u32>(DSDT_LENGTH));
+        return DSDT as *u8;
+    }
+    var seen: usize = 0;
+    for (k in 0..COUNT) {
+        let t = TABLES.add(k).read();
+        if (signature(Slice.fromRaw(t as *u8, 4), "SSDT")) {
+            seen += 1;
+            if (seen == i) {
+                length.write(Ptr.toBorrow(t).length);
+                return t as *u8;
+            }
+        }
+    }
+    return 0 as *u8;
+}
+
+/// \_S5's values as the interpreter has them, where the tables' bytes alone did not say.
+/// Safety: boot, before anything turns the machine off.
+@export("acpi_soft_off_types")
+unsafe fn softOffTypes(a: u8, b: u8) {
+    if (!SOFT_OFF.usable && SOFT_OFF.pm1a_control != 0) {
+        SOFT_OFF.type_a = a & 7;
+        SOFT_OFF.type_b = b & 7;
+        SOFT_OFF.usable = true;
     }
 }
 

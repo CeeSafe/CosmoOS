@@ -23,6 +23,18 @@ AArch64's.
   acpi-exit  x86-64, no isa-debug-exit device: `exit` ends the boot with
              the ACPI soft off (S5), and QEMU exits 0 by itself
   acpi-poweroff  the same, ended by BusyBox `poweroff`
+  acpi-button  ended by QEMU's power button (system_powerdown, what "shut down"
+             in a virtual machine's menu presses), on both architectures
+  acpi-prepare  the same with a second ACPI table (tests/host/aml/power.asl):
+             its device starts at boot, one that is not there does not, and
+             its _PTS runs before the machine is turned off
+  acpi-event  a processor is put in while the system runs: a general-purpose
+             event, whose method in the tables looks what changed
+  acpi-disk  the SATA controller is passed over on PCI (pci.ignore=) and only
+             a second table (tests/host/aml/devices.asl) names it, as
+             Parallels' does: the system starts from the disk on it
+  acpi-off   the same with `acpi.aml=off` on the command line: none of the
+             machine's own programs runs, and it still turns off
   noserial   -serial none and `serial=none` on the command line (the image
              signed again with the build's key, --key): QEMU's SPCR is
              always there, so the command line is what makes this the
@@ -45,12 +57,15 @@ console shows the userland. Exit 0 PASS, 1 FAIL; every boot's logs stay in DIR.
 """
 
 import argparse
+import json
 import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -82,6 +97,34 @@ VARIANTS = {
     "acpi-poweroff": dict(env={"QEMU_DEBUG_EXIT": "0"}, rc=0, end=b"poweroff\n", arches=("x86_64",),
                           want={"log": r"init: power off requested[\s\S]*shutdown: exit status 0[\s\S]*"
                                        r"shutdown: power off through ACPI S5 \(port 0x0604, type 0\)"}),
+    "acpi-button": dict(env={"QEMU_DEBUG_EXIT": "0", "QEMU_SEMIHOSTING": "0"}, rc=0, end="system_powerdown",
+                        arches=("aarch64", "x86_64"),
+                        want={"log": r"acpi: \d+ names from 1 table, \d+ devices \(\d+ on the bus\), power button, "
+                                     r"\d+ events?\r?$[\s\S]*"
+                                     r"acpi: the power button was pressed[\s\S]*init: power off requested[\s\S]*"
+                                     r"shutdown: power off through (ACPI S5 \(port 0x0604, type 0\)|PSCI SYSTEM_OFF)"}),
+    "acpi-prepare": dict(env={"QEMU_DEBUG_EXIT": "0"}, rc=0, table="power", arches=("x86_64",),
+                         want={"log": r"^aml: AAA0 starts\r?$[\s\S]*acpi: \d+ names from 2 tables[\s\S]*"
+                                      r"^aml: ready to be turned off\r?$[\s\S]*acpi: the machine prepared[\s\S]*"
+                                      r"shutdown: power off through ACPI S5 \(port 0x0604, type 0\)"},
+                         never=r"aml: AAB0|aml: AAC0|something else"),
+    "acpi-off": dict(env={"QEMU_DEBUG_EXIT": "0"}, rc=0, cmdline=b"root=boot-disk acpi.aml=off\n", arches=("x86_64",),
+                     want={"log": r"acpi: the machine's own programs are off[\s\S]*"
+                                  r"shutdown: power off through ACPI S5 \(port 0x0604, type 0\)"},
+                     never=r"acpi: \d+ names"),
+    # The boot disk itself on x86-64, whose q35 has it on the ICH9's controller.
+    # A processor put in: general-purpose event 2, whose method looks which and says so.
+    "acpi-event": dict(env={"QEMU_DEBUG_EXIT": "0", "QEMU_SMP": "2,maxcpus=3"}, rc=0, arches=("x86_64",),
+                       qmp=("device_add", {"driver": "qemu64-x86_64-cpu", "id": "late", "socket-id": 0, "core-id": 2,
+                                           "thread-id": 0}, rb"C002 says"),
+                       want={"log": r"acpi: \d+ names from 1 table[\s\S]*acpi: C002 says 0x1\r?$"}),
+    "acpi-disk": dict(env={"QEMU_IOMMU": "0"}, table="devices", cmdline=b"root=boot-disk pci.ignore=00:1f.2\n",
+                      arches=("x86_64",),
+                      cmds=[b"echo from-the-tables > /dev/ahci0p1; sync; head -n 1 /dev/ahci0p1\n"],
+                      want={"log": r"pci: a function is left out \(pci\.ignore\)[\s\S]*"
+                                   r"ahci0: acpi:PRL4010:00: AHCI 1\.0, 6 port\(s\)[\s\S]*"
+                                   r"ahci0p1: \d+ sectors[\s\S]*^from-the-tables\r?$"},
+                      never=r"ahci\d: pci:"),
     "noserial": dict(env={"QEMU_SERIAL": "none"}, serial=False, cmdline=b"root=boot-disk serial=none\n",
                      want={"log": r"fbcon: no serial console: the framebuffer is the console from the first line",
                            "console": r"^framebuffer only$"}),
@@ -111,6 +154,29 @@ class Fail(Exception):
     pass
 
 
+def table(name, vdir):
+    """tests/host/aml/NAME.h's bytes as a file for QEMU's -acpitable."""
+    text = open(os.path.join(ROOT, "tests", "host", "aml", f"{name}.h"), encoding="ascii").read()
+    path = os.path.join(vdir, f"{name}.aml")
+    with open(path, "wb") as f:
+        f.write(bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})\b", text)))
+    return path
+
+
+def qmp(path, command, arguments=None):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(30)
+        s.connect(path)
+        f = s.makefile("rw", encoding="utf-8")
+        f.readline()   # the greeting
+        for c, a in (("qmp_capabilities", None), (command, arguments)):
+            f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+            f.flush()
+            while "return" not in (answer := json.loads(f.readline())):
+                if "error" in answer:
+                    raise Fail(f"QMP {c}: {answer['error']}")
+
+
 def boot(name, image, work, spec, timeout, key, arch):
     vdir = os.path.join(work, name)
     os.makedirs(vdir)
@@ -124,7 +190,13 @@ def boot(name, image, work, spec, timeout, key, arch):
     env = dict(os.environ)
     env.update({"QEMU_ARCH": arch, "QEMU_VCON": vcon, "QEMU_SMP": "2"})
     env.update(spec["env"])
+    button = isinstance(spec.get("end"), str)
+    if button or "qmp" in spec:
+        env["QEMU_QMP"] = os.path.join(tempfile.mkdtemp(prefix="cosmo-qmp-"), "qmp")   # a socket's path is short
+    if "table" in spec:
+        env["QEMU_EXTRA"] = f"{env.get('QEMU_EXTRA', '')} -acpitable file={table(spec['table'], vdir)}"
     serial = spec.get("serial", True)
+    end = spec["end"] if button else spec.get("end", b"exit").strip().decode()
     log_path = os.path.join(vdir, "serial.log")
     buf = bytearray()
     lock = threading.Lock()
@@ -210,12 +282,21 @@ def boot(name, image, work, spec, timeout, key, arch):
                     if time.monotonic() > cmd_deadline or proc.poll() is not None:
                         raise Fail(f"{name}: no prompt after {cmd.strip().decode()!r}")
                     time.sleep(0.2)
-            proc.stdin.write(spec.get("end", b"exit\n"))
-            proc.stdin.flush()
+            if "qmp" in spec:
+                command, arguments, answer = spec["qmp"]
+                qmp(env["QEMU_QMP"], command, arguments)
+                until = time.monotonic() + 30
+                while not re.search(answer, text()) and time.monotonic() < until and proc.poll() is None:
+                    time.sleep(0.2)   # a missing answer is what `want` reports
+            if button:
+                qmp(env["QEMU_QMP"], spec["end"])
+            else:
+                proc.stdin.write(spec.get("end", b"exit\n"))
+                proc.stdin.flush()
             try:
                 rc = proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                raise Fail(f"{name}: QEMU still running 60 s after {spec.get('end', b'exit').strip().decode()!r}")
+                raise Fail(f"{name}: QEMU still running 60 s after {end!r}")
             want_rc = spec.get("rc", EXIT_SUCCESS)
             if rc != want_rc:
                 raise Fail(f"{name}: QEMU exit status {rc}, expected {want_rc}")
@@ -223,7 +304,7 @@ def boot(name, image, work, spec, timeout, key, arch):
             # A panic after the command can still end in the expected
             # status (semihosting's failure exit is 35, a PSCI power-off 0).
             if b"KERNEL PANIC" in text():
-                raise Fail(f"{name}: kernel panic after {spec.get('end', b'exit').strip().decode()!r}")
+                raise Fail(f"{name}: kernel panic after {end!r}")
         else:
             proc.kill()
             proc.wait()
@@ -239,6 +320,8 @@ def boot(name, image, work, spec, timeout, key, arch):
     if not serial and os.path.exists(vcon):
         klog = open(vcon, "rb").read().decode("utf-8", "replace")
     mem = check_memory(name, arch, spec["mem_gib"], klog) if "mem_gib" in spec else None
+    if "never" in spec and re.search(spec["never"], klog):
+        raise Fail(f"{name}: {re.search(spec['never'], klog).group(0)!r} in the kernel log")
     if arch != "aarch64":   # the platform line below is AArch64's
         for pat in spec["want"].values():
             if not re.search(pat, klog, re.M):
