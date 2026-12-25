@@ -265,39 +265,45 @@ static void code(void)
 
 static char g_stack[2][16384] __attribute__((aligned(16)));
 static uint64_t g_tcb[2][16];
-static uint32_t g_done[2];
+static uint32_t g_stop, g_laps[2];
 static int counter(void *arg)
 {
     long me = (long)arg;
-    for (int round = 0; round < 400; round++)
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
         for (long p = me; p < 64; p += 2)
             g_mem[p * (PAGE / 4) + 5]++;
-    __atomic_store_n(&g_done[me], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_laps[me], g_laps[me] + 1, __ATOMIC_RELEASE);
+    }
     return 0;
 }
+static uint32_t laps(int k) { return __atomic_load_n(&g_laps[k], __ATOMIC_ACQUIRE); }
 
+/* Two threads count in 32 pages each while a third sends all of them out, eight times, and each time both have counted on. */
 static void race(void)
 {
     int32_t ptid[2], ctid[2] = { 1, 1 };
     volatile int32_t *gone = ctid;
     for (long p = 0; p < 64; p++)
         g_mem[p * (PAGE / 4) + 5] = 0;
+    g_stop = g_laps[0] = g_laps[1] = 0;
     for (long k = 0; k < 2; k++) {
         g_tcb[k][0] = (uint64_t)(uintptr_t)g_tcb[k];
         CHECK(lx_clone(counter, g_stack[k] + sizeof(g_stack[k]), (void *)k, CLONE_THREAD_FLAGS, &ptid[k], &ctid[k],
                        g_tcb[k]) > 0);
     }
-    long rounds = 0;
-    while (!__atomic_load_n(&g_done[0], __ATOMIC_ACQUIRE) || !__atomic_load_n(&g_done[1], __ATOMIC_ACQUIRE)) {
-        sc3(LX_madvise, g_mem, 64 * PAGE, PAGEOUT);
-        rounds++;
+    for (int round = 0; round < 8; round++) {
+        uint32_t was[2] = { laps(0), laps(1) };
+        CHECK(sc3(LX_madvise, g_mem, 64 * PAGE, PAGEOUT) == 0);
+        while (laps(0) - was[0] < 2 || laps(1) - was[1] < 2)
+            sc0(LX_sched_yield);
     }
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
     while (gone[0] != 0 || gone[1] != 0)
         sc0(LX_sched_yield);
     long bad = 0;
     for (long p = 0; p < 64; p++)
-        bad += g_mem[p * (PAGE / 4) + 5] != 400;
-    CHECK(bad == 0 && rounds > 0);
+        bad += g_mem[p * (PAGE / 4) + 5] != g_laps[p & 1];
+    CHECK(bad == 0);
 }
 
 /* The disk's 4 MiB and 1 MiB in memory hold 900 pages, whatever the machine has; without the disk they would not. */
