@@ -295,8 +295,9 @@ machine at hand has none, and they follow Linux's source.
 `refuse` (no header, a header cut short, no disk, a flag that is none, a user
 without the privilege), `on` (`/proc/swaps`, `/proc/meminfo`, `sysinfo`, and
 the disk refused to a mount and a raw write), `out` (`MADV_PAGEOUT`, what comes
-back, and what was given up while it was away), `fork`, `code`, `race`, `limit`
-(a program that may have 1 MiB in memory uses 3.5), `locked` (`mlockall`) and
+back, and what was given up while it was away), `fork`, `code`, `race` (two
+threads count in 64 pages while a third sends all of them out, eight times),
+`limit` (a program that may have 1 MiB in memory uses 3.5), `locked` (`mlockall`) and
 `off`, then `lxswap: ok`. `lxswap need MIB [swap]` is for
 [`tools/swap-probe.py`](../../kernel/memory/testing.md).
 
