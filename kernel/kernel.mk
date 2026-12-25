@@ -312,6 +312,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/addr6.c \
 	kernel-services/network/udp.c \
 	kernel-services/network/raw.c \
+	kernel-services/network/netlink.c \
+	kernel-services/network/rtnetlink.c \
 	kernel-services/network/tcp.c \
 	kernel-services/network/tcp_ring.c \
 	kernel-services/network/tcp_ranges.c \

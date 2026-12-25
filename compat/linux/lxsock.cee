@@ -193,6 +193,13 @@ const ENOTSOCK: i32 = 88;
 /// The most elements a vector may have.
 const IOV_MAX: u64 = 1024;
 
+extern "C" {
+    /// socket.cee: a netlink socket, SOCK_RAW or SOCK_DGRAM alike.
+    fn ksock_create_netlink(protocol: i32, uid: u32, out: *mut *mut socket) -> i32;
+}
+
+const LX_AF_NETLINK: i32 = 16;
+
 /// LX_AF_UNIX as an address's family field.
 const UNIX_FAMILY: u16 = 1;
 
@@ -495,7 +502,7 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
     let nonblock = (bits & LX_SOCK_NONBLOCK) != 0;
     let kind = bits & ((LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC) ^ 0xFFFFFFFF);
     let proto = arg32(a, 2);
-    if (family != LX_AF_INET && family != LX_AF_INET6 && family != LX_AF_UNIX) {
+    if (family != LX_AF_INET && family != LX_AF_INET6 && family != LX_AF_UNIX && family != LX_AF_NETLINK) {
         return -EAFNOSUPPORT as i64;
     }
     let cfamily = if (family == LX_AF_INET) COSMO_AF_INET else if (family == LX_AF_INET6) COSMO_AF_INET6
@@ -503,7 +510,9 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
     let euid = Ptr.toBorrow(process_current() as *process).cred.euid;
     var s = 0 as *mut socket;
     var rc: i32 = 0;
-    if (kind == LX_SOCK_RAW && family != LX_AF_UNIX) {
+    if (family == LX_AF_NETLINK && (kind == LX_SOCK_RAW || kind == LX_SOCK_DGRAM)) {
+        rc = ksock_create_netlink(proto, euid, borrow mut s as *mut *mut socket);
+    } else if (kind == LX_SOCK_RAW && family != LX_AF_UNIX) {
         // Raw ICMP over IPv4, what ping opens (PRIV_NET; design.md, "Raw ICMP sockets"); any other protocol or IPv6
         // is -EPROTONOSUPPORT.
         if (family == LX_AF_INET && proto == LX_IPPROTO_ICMP) {
@@ -511,7 +520,7 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
         } else {
             rc = -EPROTONOSUPPORT;
         }
-    } else if (kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM) {
+    } else if ((kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM) || family == LX_AF_NETLINK) {
         // A known type this family lacks (SEQPACKET, RAW, RDM, DCCP, PACKET), or no type at all: Linux's two answers.
         return if (kind >= 1 && kind <= 10) -ESOCKTNOSUPPORT as i64 else -EINVAL as i64;
     } else {

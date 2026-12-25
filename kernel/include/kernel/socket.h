@@ -31,13 +31,13 @@ enum socket_state {
 
 struct socket {
     struct kobject obj;
-    int family;                 /* COSMO_AF_INET / COSMO_AF_INET6 / COSMO_AF_UNIX */
+    int family;                 /* COSMO_AF_INET / COSMO_AF_INET6 / COSMO_AF_UNIX, or Linux's AF_NETLINK */
     int type;                   /* COSMO_SOCK_STREAM / COSMO_SOCK_DGRAM / COSMO_SOCK_RAW */
     enum socket_state state;
     struct udp_pcb udp;         /* SOCK_DGRAM, inet */
     struct tcp_pcb *tcp;        /* SOCK_STREAM, inet */
     struct raw_pcb *raw;        /* SOCK_RAW: ICMP over IPv4 (net/raw.h) */
-    struct unix_sock *un;       /* COSMO_AF_UNIX: the transport in kernel/ipc/unix.c; every ksock_* dispatches on the family */
+    struct unix_sock *un;       /* COSMO_AF_UNIX: the transport in kernel/ipc/unix.c; every ksock_* dispatches on the family (netlink.cee's Peer) */
     struct waitqueue wait;
     /* Pending asynchronous error, delivered once (invariant N21). Written
      * by sock_set_error from any context -- including packet receive,
@@ -107,9 +107,9 @@ struct socket *socket_from_kobject(struct kobject *obj);
 /* Protocol side: wake every waiter on the socket (any context). */
 void sock_wake(struct socket *s);
 /* Protocol side, under the lock of the pcb that names it: the socket's memory held across a wake made after the lock is
- * dropped. Not a reference to the object, whose last put is the close that frees the port (a raw socket's is one, a
- * tryget: its deliveries use the pcb). NULL for a NULL or dying raw socket. Counted while held, so the self-test census
- * can tell a socket a test left behind from one a worker is still waking (socket_wake_refs). */
+ * dropped. Not a reference to the object, whose last put is the close that frees the port (a raw or netlink socket's
+ * is one, a tryget: its deliveries use the pcb). NULL for a NULL or dying one of these. Counted while held, so the
+ * self-test census can tell a socket a test left behind from one a worker is still waking (socket_wake_refs). */
 struct socket *sock_wake_ref(struct socket *s);
 void sock_wake_unref(struct socket *s);
 void sock_set_error(struct socket *s, int err);   /* and wake */

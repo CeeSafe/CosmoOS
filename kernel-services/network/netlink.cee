@@ -1,0 +1,494 @@
+// netlink.cee - Netlink sockets (AF_NETLINK, netlink(7)): messages between a program and the kernel, by which programs
+// made for Linux read and change the network's settings (docs/kernel-services/network/design.md, "Netlink"). socket.cee
+// calls it, and rtnetlink.cee is the one protocol, NETLINK_ROUTE.
+//
+// A netlink socket is a datagram socket of socket.cee's: its queue is `udp.rxq`, its addresses are `udp.local` and
+// `udp.remote`, so receiving, waiting, polling and the time limits are the ones UDP has. What is its own is here: its
+// port (Linux's nl_pid, a number for each socket, not a process), the groups whose news it hears, and the walk over
+// the messages a program sends, each answered before the send returns. A netaddr of family AF_NETLINK keeps the port
+// in the address's first word and the groups in its second.
+//
+// Nothing goes from one program to another: a message to any port but the kernel's is refused.
+
+@header(
+    "kernel/kmalloc.h",
+    "kernel/mbuf.h",
+    "kernel/net/udp.h",
+    "kernel/process.h",
+    "kernel/socket.h",
+    "kernel/spinlock.h",
+)
+extern "C" {
+    struct in6_addr {
+        s6_addr: [u8; 16];
+    }
+    struct netaddr {
+        family: u16;
+        port: u16;
+        v6: in6_addr;
+    }
+    struct mbuf_pkt {
+        len: u32;
+        src: netaddr;
+    }
+    struct mbuf {
+        len: u32;
+        pkt: mbuf_pkt;
+    }
+    struct mbufq;
+    struct unix_sock;
+    struct udp_pcb {
+        local: netaddr;
+        remote: netaddr;
+        rxq: mbufq;
+        sock: *mut socket;
+    }
+    struct socket {
+        state: u32;
+        udp: udp_pcb;
+        un: *mut unix_sock;
+    }
+    struct process {
+        pid: u32;
+    }
+    fn kzalloc(size: usize) -> *mut void;
+    fn process_current() -> *mut process;
+    fn udp_pcb_init(pcb: *mut udp_pcb, family: u16) -> i32;
+    fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
+    fn mbufq_enqueue(q: *mut mbufq, m: *mut mbuf) -> bool;
+    fn mbufq_drain(q: *mut mbufq);
+    fn m_getcl() -> *mut mbuf;
+    fn m_append(m: *mut mbuf, src: *void, len: u32) -> i32;
+    fn m_freem(m: *mut mbuf);
+    fn sock_wake_ref(s: *mut socket) -> *mut socket;
+    fn sock_wake_unref(s: *mut socket);
+    fn sock_wake(s: *mut socket);
+    fn sock_set_error(s: *mut socket, err: i32);
+}
+
+extern "C" {
+    /// rtnetlink.cee: one message's work, its answers queued on `s`; 0, or the errno its acknowledgement carries. And
+    /// what a first listener needs: the state that later news is told against.
+    fn rtnetlink_request(s: *mut socket, msg: *u8, len: u32) -> i32;
+    fn rtnetlink_listen();
+}
+
+// ---- Constants ----
+
+/// Linux's, from netlink(7) and its uapi header.
+const AF_NETLINK: u16 = 16;
+const NETLINK_ROUTE: i32 = 0;
+const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+const NETLINK_DROP_MEMBERSHIP: i32 = 2;
+const NETLINK_PKTINFO: i32 = 3;
+const NETLINK_BROADCAST_ERROR: i32 = 4;
+const NETLINK_NO_ENOBUFS: i32 = 5;
+const NETLINK_CAP_ACK: i32 = 10;
+const NETLINK_EXT_ACK: i32 = 11;
+const NLMSG_HDRLEN: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_MIN_TYPE: u16 = 0x10;
+const NLM_F_REQUEST: u16 = 1;
+const NLM_F_ACK: u16 = 4;
+const NLM_F_CAPPED: u16 = 0x100;
+/// The most groups one bit each in a socket address can name, which is also all that NETLINK_ROUTE's here need.
+const GROUPS: u32 = 32;
+/// The longest datagram sent to a program: a page, which is what Go reads into.
+const DATAGRAM: usize = 4096;
+/// What a socket's queue holds before it asks: Linux's rmem_default, doubled as SO_RCVBUF doubles.
+const QUEUE_BYTES: u32 = 425_984;
+/// socket.h's enum socket_state.
+const SS_BOUND: u32 = 1;
+const SS_CONNECTED: u32 = 4;
+/// kernel/errno.h.
+const EPERM: i32 = 1;
+const ENOMEM: i32 = 12;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const EADDRINUSE: i32 = 98;
+const ENOPROTOOPT: i32 = 92;
+const ENOBUFS: i32 = 105;
+const EPROTONOSUPPORT: i32 = 93;
+
+// ---- The sockets ----
+
+/// What a netlink socket has besides a datagram socket's, kept at its `un`, which only a unix socket uses otherwise.
+struct Peer {
+    link: list_node;
+    id: u64; // its place in the list, which is in id order
+    sock: *mut socket;
+    port: u32; // 0: none yet
+    groups: AtomicU32;
+    wholeErrors: AtomicU32; // the message that failed goes back whole (no NETLINK_CAP_ACK)
+    noOverflow: AtomicU32;  // NETLINK_NO_ENOBUFS
+}
+
+static mut PEERS: list_node = list_node {
+    next: borrow mut PEERS as *mut list_node,
+    prev: borrow mut PEERS as *mut list_node,
+};
+static mut PEERS_LOCK: spinlock_t = SPINLOCK_INIT("netlink\0".ptr as *CChar);
+static NEXT_ID: AtomicU64 = AtomicU64.constant(1);
+/// Sockets that hear any group: with none, news costs one load.
+static LISTENERS: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: the statics' addresses, only computed here.
+unsafe fn peers() -> *mut list_node => borrow mut PEERS as *mut list_node;
+
+/// Safety: as peers.
+unsafe fn peersLock() -> *mut spinlock_t => borrow mut PEERS_LOCK as *mut spinlock_t;
+
+/// Safety: `node` is a link on the list, or its head.
+unsafe fn after(node: *mut list_node) -> *mut list_node => Ptr.toBorrow(node as *list_node).next;
+
+/// Safety: `node` is a listed peer's link.
+unsafe fn ofLink(node: *mut list_node) -> *mut Peer => containerOf(node, offsetOf<Peer>(link)) as *mut Peer;
+
+/// Safety: `s` is a live netlink socket.
+unsafe fn peerOf(s: *mut socket) -> *mut Peer => Ptr.toBorrow(s as *socket).un as *mut Peer;
+
+fn putWord(a: borrow mut [u8; 16], at: usize, v: u32) {
+    for (k in 0..4u32) {
+        a[at + k as usize] = truncate<u8>(v >> (8 * k));
+    }
+}
+
+fn word(b: Slice<u8>, at: usize) -> u32 =>
+    b[at] as u32 | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24;
+
+fn half(b: Slice<u8>, at: usize) -> u16 => b[at] as u16 | (b[at + 1] as u16) << 8;
+
+/// A netlink address: `port` and `groups` in `a`.
+/// Safety: `a` is a writable netaddr.
+unsafe fn nameIt(a: *mut netaddr, port: u32, groups: u32) {
+    let b = Ptr.toBorrowMut(a);
+    b.family = AF_NETLINK;
+    b.port = 0;
+    b.v6.s6_addr = [0; 16];
+    putWord(mut b.v6.s6_addr, 0, port);
+    putWord(mut b.v6.s6_addr, 4, groups);
+}
+
+/// A new socket's netlink half. The only protocol is NETLINK_ROUTE.
+/// Safety: `s` is a socket being made, which nothing else reaches yet.
+@export("netlink_attach")
+unsafe fn attach(s: *mut socket, protocol: i32) -> i32 {
+    if (protocol != NETLINK_ROUTE) {
+        return -EPROTONOSUPPORT;
+    }
+    let made = kzalloc(layoutOf<Peer>().size) as *mut Peer;
+    if (made.isNull()) {
+        return -ENOMEM;
+    }
+    let b = Ptr.toBorrowMut(s);
+    udp_pcb_init(borrow mut b.udp as *mut udp_pcb, AF_NETLINK);
+    mbufq_bound(borrow mut b.udp.rxq as *mut mbufq, QUEUE_BYTES);
+    b.udp.sock = s;
+    b.un = made as *mut unix_sock;
+    let p = Ptr.toBorrowMut(made);
+    p.sock = s;
+    p.wholeErrors.storeWith(1, StoreOrdering.Relaxed);
+    let state = spin_lock_irqsave(peersLock());
+    p.id = NEXT_ID.fetchAddWith(1, Ordering.Relaxed);
+    List.pushBack(peers(), borrow mut p.link as *mut list_node);
+    spin_unlock_irqrestore(peersLock(), state);
+    return 0;
+}
+
+/// A socket's end: off the list, so that no news reaches it after, and its queue freed.
+/// Safety: `s` is a netlink socket whose last reference is going; attach may have failed on it.
+@export("netlink_release")
+unsafe fn release(s: *mut socket) {
+    let peer = peerOf(s);
+    if (peer.isNull()) {
+        return;
+    }
+    hear(peer, 0, 0);
+    let p = Ptr.toBorrowMut(peer);
+    let state = spin_lock_irqsave(peersLock());
+    List.remove(borrow mut p.link as *mut list_node);
+    p.sock = 0 as *mut socket;
+    spin_unlock_irqrestore(peersLock(), state);
+    let b = Ptr.toBorrowMut(s);
+    b.un = 0 as *mut unix_sock;
+    mbufq_drain(borrow mut b.udp.rxq as *mut mbufq);
+    kfree(peer as *mut void);
+}
+
+/// The groups `peer` hears from now on: those of `keep` that it hears, and `more`. The first to hear anything has the
+/// present noted first, so that news is what changed since.
+/// Safety: `peer` is a live socket's.
+unsafe fn hear(peer: *mut Peer, keep: u32, more: u32) {
+    let p = Ptr.toBorrow(peer as *Peer);
+    if (more != 0 && LISTENERS.loadWith(LoadOrdering.Acquire) == 0) {
+        rtnetlink_listen();
+    }
+    let state = spin_lock_irqsave(peersLock());
+    let had = p.groups.loadWith(LoadOrdering.Relaxed);
+    let has = had & keep | more;
+    p.groups.storeWith(has, StoreOrdering.Relaxed);
+    if (had == 0 && has != 0) {
+        LISTENERS.fetchAddWith(1, Ordering.Release);
+    } else if (had != 0 && has == 0) {
+        LISTENERS.fetchSubWith(1, Ordering.Release);
+    }
+    spin_unlock_irqrestore(peersLock(), state);
+}
+
+/// Whether anybody hears any news.
+@export("netlink_heard")
+fn heard() -> bool => LISTENERS.loadWith(LoadOrdering.Acquire) != 0;
+
+/// Whether a port is taken.
+/// Safety: the lock is held.
+unsafe fn taken(port: u32) -> bool {
+    var node = after(peers());
+    while (node != peers()) {
+        if (Ptr.toBorrow(ofLink(node) as *Peer).port == port) {
+            return true;
+        }
+        node = after(node);
+    }
+    return false;
+}
+
+/// Gives `s` the port asked for, or one of its own for 0: the process's number if nobody has it, as on Linux, else the
+/// highest that is free. A port once given stays.
+/// Safety: `s` is a live netlink socket; thread context.
+unsafe fn claim(s: *mut socket, ask: u32) -> i32 {
+    let p = Ptr.toBorrowMut(peerOf(s));
+    let me = process_current();
+    var rc: i32 = 0;
+    let state = spin_lock_irqsave(peersLock());
+    if (p.port != 0) {
+        rc = if (ask == 0 || ask == p.port) 0 else -EINVAL;
+    } else if (ask != 0) {
+        if (taken(ask)) {
+            rc = -EADDRINUSE;
+        } else {
+            p.port = ask;
+        }
+    } else {
+        var port = if (me.isNull()) 0 else Ptr.toBorrow(me as *process).pid;
+        var next: u32 = 0xFFFFEFFF; // above every process's number
+        while (port == 0 || taken(port)) {
+            port = next;
+            next -= 1;
+        }
+        p.port = port;
+    }
+    let port = p.port;
+    let b = Ptr.toBorrowMut(s);
+    nameIt(borrow mut b.udp.local as *mut netaddr, port, p.groups.loadWith(LoadOrdering.Relaxed));
+    if (b.state != SS_CONNECTED) {
+        b.state = SS_BOUND;
+    }
+    spin_unlock_irqrestore(peersLock(), state);
+    return rc;
+}
+
+/// bind: a port and the groups to hear.
+/// Safety: `s` is a live netlink socket; `addr` a netaddr of its family.
+@export("netlink_bind")
+unsafe fn bind(s: *mut socket, addr: *netaddr) -> i32 {
+    let a = Ptr.toBorrow(addr).v6.s6_addr;
+    hear(peerOf(s), 0, word(a[..], 4));
+    return claim(s, word(a[..], 0));
+}
+
+/// connect: where a send without an address goes. Only the kernel can be there.
+/// Safety: as bind.
+@export("netlink_connect")
+unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
+    let a = Ptr.toBorrow(addr).v6.s6_addr;
+    if (word(a[..], 0) != 0 || word(a[..], 4) != 0) {
+        return -EPERM;
+    }
+    let rc = claim(s, 0);
+    if (rc == 0) {
+        let b = Ptr.toBorrowMut(s);
+        nameIt(borrow mut b.udp.remote as *mut netaddr, 0, 0);
+        b.state = SS_CONNECTED;
+    }
+    return rc;
+}
+
+/// The port `s` has.
+/// Safety: `s` is a live netlink socket.
+@export("netlink_port")
+unsafe fn port(s: *mut socket) -> u32 => Ptr.toBorrow(peerOf(s) as *Peer).port;
+
+// ---- To a program ----
+
+/// Queues a datagram on `s`, from the kernel, told to `groups` (0: an answer). When the queue is full the program finds
+/// -ENOBUFS at its next receive, and has to ask again: it has missed something.
+/// Safety: `s` is a live netlink socket; `data` has `len` readable bytes.
+@export("netlink_deliver")
+unsafe fn deliver(s: *mut socket, data: *u8, len: u32, groups: u32) -> i32 {
+    let m = m_getcl();
+    var kept = false;
+    if (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        b.len = 0;
+        b.pkt.len = 0;
+        if (m_append(m, data as *void, len) != 0) {
+            m_freem(m);
+        } else {
+            nameIt(borrow mut b.pkt.src as *mut netaddr, 0, groups);
+            kept = mbufq_enqueue(borrow mut Ptr.toBorrowMut(s).udp.rxq as *mut mbufq, m); // frees it if it is full
+        }
+    }
+    if (!kept) {
+        if (Ptr.toBorrow(peerOf(s) as *Peer).noOverflow.loadWith(LoadOrdering.Relaxed) == 0) {
+            sock_set_error(s, -ENOBUFS);
+        }
+    }
+    sock_wake(s);
+    return if (kept) 0 else -ENOBUFS;
+}
+
+/// Queues a datagram on every socket that hears a group of `groups`.
+/// Safety: `data` has `len` readable bytes; no lock is held.
+@export("netlink_tell")
+unsafe fn tell(groups: u32, data: *u8, len: u32) {
+    var last: u64 = 0;
+    loop {
+        // One at a time, held by a reference: a socket's release takes the list's lock.
+        var sock = 0 as *mut socket;
+        let state = spin_lock_irqsave(peersLock());
+        var node = after(peers());
+        while (node != peers() && sock.isNull()) {
+            let p = Ptr.toBorrow(ofLink(node) as *Peer);
+            node = after(node);
+            if (p.id > last && (p.groups.loadWith(LoadOrdering.Relaxed) & groups) != 0) {
+                last = p.id;
+                sock = sock_wake_ref(p.sock);
+            }
+        }
+        spin_unlock_irqrestore(peersLock(), state);
+        if (sock.isNull()) {
+            return;
+        }
+        deliver(sock, data, len, groups);
+        sock_wake_unref(sock);
+    }
+}
+
+// ---- From a program ----
+
+/// NLMSG_ERROR for the message `msg`: its errno, 0 for an acknowledgement, and the message's header, or all of it with
+/// an error (unless the program said that a header will do).
+/// Safety: `s` is a live netlink socket.
+unsafe fn acknowledge(s: *mut socket, msg: Slice<u8>, rc: i32) {
+    let whole = rc != 0 && Ptr.toBorrow(peerOf(s) as *Peer).wholeErrors.loadWith(LoadOrdering.Relaxed) != 0 &&
+        msg.length + 20 <= DATAGRAM;
+    let back = if (whole) msg.length else NLMSG_HDRLEN;
+    let total = 20 + back;
+    let out = kzalloc((total + 3) / 4 * 4) as *mut u8;
+    if (out.isNull()) {
+        sock_set_error(s, -ENOBUFS);
+        return;
+    }
+    let b = SliceMut.fromRaw(out, total);
+    var head: [u8; 16] = [0; 16];
+    putWord(mut head, 0, truncate<u32>(total));
+    putWord(
+        mut head,
+        4,
+        NLMSG_ERROR as u32 | (if (whole || msg.length == NLMSG_HDRLEN) 0 else NLM_F_CAPPED as u32) << 16,
+    );
+    putWord(mut head, 8, word(msg, 8));
+    putWord(mut head, 12, port(s));
+    b[..16].copyFrom(head[..]);
+    putWord(mut head, 0, truncate<u32>(rc));
+    b[16..20].copyFrom(head[..4]);
+    b[20..].copyFrom(msg[..back]);
+    deliver(s, out, truncate<u32>(total), 0);
+    kfree(out as *mut void);
+}
+
+/// send: every message in the datagram, one after the other, each answered before the next. The answers to the kernel's
+/// own kinds and to what is no request are acknowledgements alone.
+/// Safety: `s` is a live netlink socket; `data` has `len` readable bytes the caller keeps to itself; `to` is null or a
+/// netaddr; thread context.
+@export("netlink_send")
+unsafe fn send(s: *mut socket, data: *void, len: usize, to: *netaddr) -> i64 {
+    if (!to.isNull()) {
+        let a = Ptr.toBorrow(to);
+        if (a.family != AF_NETLINK) {
+            return -EINVAL as i64;
+        }
+        if (word(a.v6.s6_addr[..], 0) != 0 || word(a.v6.s6_addr[..], 4) != 0) {
+            return -EPERM as i64; // another program's, or a group's
+        }
+    }
+    if (len > 65536) {
+        return -EMSGSIZE as i64;
+    }
+    let rc = claim(s, 0);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let all = Slice.fromRaw(data as *u8, len);
+    var at: usize = 0;
+    while (at + NLMSG_HDRLEN <= len) {
+        let size = word(all, at) as usize;
+        if (size < NLMSG_HDRLEN || size > len - at) {
+            break; // what follows cannot be told apart: Linux stops here too
+        }
+        let msg = all[at..at + size];
+        let flags = half(msg, 6);
+        var err: i32 = 0;
+        if ((flags & NLM_F_REQUEST) != 0 && half(msg, 4) >= NLMSG_MIN_TYPE) {
+            err = rtnetlink_request(s, msg.ptr, truncate<u32>(size));
+        }
+        if (err != 0 || (flags & NLM_F_ACK) != 0) {
+            acknowledge(s, msg, err);
+        }
+        at += (size + 3) / 4 * 4;
+    }
+    return truncate<i64>(len);
+}
+
+// ---- Options (SOL_NETLINK) ----
+
+/// Safety: `s` is a live netlink socket.
+@export("netlink_setopt")
+unsafe fn setopt(s: *mut socket, opt: i32, value: i64) -> i32 {
+    let peer = peerOf(s);
+    let p = Ptr.toBorrow(peer as *Peer);
+    if (opt == NETLINK_ADD_MEMBERSHIP || opt == NETLINK_DROP_MEMBERSHIP) {
+        if (value < 1 || value > GROUPS as i64) {
+            return -EINVAL;
+        }
+        let bit = 1u32 << truncate<u32>(truncate<u64>(value - 1));
+        let add = opt == NETLINK_ADD_MEMBERSHIP;
+        hear(peer, if (add) 0xFFFFFFFF else bit ^ 0xFFFFFFFF, if (add) bit else 0);
+        return claim(s, 0);
+    }
+    if (opt == NETLINK_CAP_ACK) {
+        p.wholeErrors.storeWith(if (value != 0) 0 else 1, StoreOrdering.Relaxed);
+        return 0;
+    }
+    if (opt == NETLINK_NO_ENOBUFS) {
+        p.noOverflow.storeWith(if (value != 0) 1 else 0, StoreOrdering.Relaxed);
+        return 0;
+    }
+    // More words with an error, and an error told to who made the news: there is none of either, which a program that
+    // asks for them has to be ready for.
+    return if (opt == NETLINK_EXT_ACK || opt == NETLINK_BROADCAST_ERROR) 0 else -ENOPROTOOPT;
+}
+
+/// Safety: `s` is a live netlink socket; `value` is writable.
+@export("netlink_getopt")
+unsafe fn getopt(s: *mut socket, opt: i32, value: *mut i64) -> i32 {
+    let p = Ptr.toBorrow(peerOf(s) as *Peer);
+    if (opt == NETLINK_CAP_ACK) {
+        value.write(if (p.wholeErrors.loadWith(LoadOrdering.Relaxed) != 0) 0 else 1);
+    } else if (opt == NETLINK_NO_ENOBUFS) {
+        value.write(p.noOverflow.loadWith(LoadOrdering.Relaxed) as i64);
+    } else {
+        return -ENOPROTOOPT;
+    }
+    return 0;
+}

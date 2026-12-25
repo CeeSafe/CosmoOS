@@ -208,6 +208,9 @@ extern "C" {
     fn addr6_start(nif: *mut netif);
     fn addr6_forget(index: u32, everything: bool);
     fn addr6_disable();
+    /// rtnetlink.cee: its start, and the word that what it tells of may have changed.
+    fn rtnetlink_init();
+    fn rtnetlink_changed();
 }
 
 /// netif.h's flags and capabilities; mbuf.h's NET_CSUM_TX; errno.h's codes; ether.h's EtherTypes and ip.h's
@@ -564,6 +567,7 @@ unsafe fn register(nif: *mut netif) -> i32 {
     if ((flags & (NETIF_AUTOCONF | NETIF_UP)) == (NETIF_AUTOCONF | NETIF_UP)) {
         autoconfig6(nif);
     }
+    rtnetlink_changed();
     return 0;
 }
 
@@ -701,6 +705,7 @@ unsafe fn unregister(nif: *mut netif) {
     ipv4_frag_flush(b.index);
     nd_flush(nif);
     addr6_forget(b.index, true);
+    rtnetlink_changed();
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
     line.text("net: ");
@@ -889,6 +894,7 @@ unsafe fn setMtu(nif: *mut netif, mtu: u32) -> i32 {
         b.mtu.storeWith(mtu, StoreOrdering.Release);
         ipv6_pmtu_flush();
         ipv4_pmtu_flush(); // what was learnt may be longer than the link now takes
+        rtnetlink_changed();
     }
     return 0;
 }
@@ -909,6 +915,7 @@ unsafe fn setIpv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32) {
     b.ip4.gateway.storeWith(gateway, StoreOrdering.Release);
     b.ip4.addr.storeWith(addr, StoreOrdering.Release);
     spin_unlock_irqrestore(lock, s);
+    rtnetlink_changed();
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
     line.text("net: ");
@@ -946,6 +953,7 @@ unsafe fn setUp(nif: *mut netif, up: bool) {
         addr6_start(nif);
         dhcp_client_kick(nif);
     }
+    rtnetlink_changed();
 }
 
 /// netif.h's netif_set_forward.
@@ -1532,6 +1540,7 @@ unsafe fn init() {
     udp_init();
     tcp_init();
     socket_init();
+    rtnetlink_init();
     startWorker(cpu(0));
     sched_dump_register("net\0".ptr as *CChar, dumpCpus);
     loopback_init();

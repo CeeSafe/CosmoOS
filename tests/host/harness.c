@@ -213,3 +213,9 @@ int harness_run(const struct host_test *tests, size_t count)
     printf("%s: %s\n", count ? "host-test" : "host-test (no tests)", total_failures ? "FAIL" : "PASS");
     return total_failures ? 1 : 0;
 }
+
+/* rtnetlink.c's, for a test of what calls it and not of what it tells. */
+void rtnetlink_changed(void);
+void rtnetlink_init(void);
+__attribute__((weak)) void rtnetlink_changed(void) {}
+__attribute__((weak)) void rtnetlink_init(void) {}

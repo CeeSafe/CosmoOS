@@ -376,7 +376,7 @@ fn clearNetaddr(out: borrow mut netaddr) {
     out.v6.s6_addr[..].fill(0);
 }
 
-/// A guest's sockaddr_in or sockaddr_in6, `sa.length` bytes, as a netaddr; -EINVAL when it is shorter than its
+/// A guest's sockaddr_in, sockaddr_in6 or sockaddr_nl, `sa.length` bytes, as a netaddr; -EINVAL when it is shorter than its
 /// family's, -EAFNOSUPPORT for another family.
 fn sockaddrToNetaddr(sa: Slice<u8>, out: borrow mut netaddr) -> i32 {
     clearNetaddr(out);
@@ -402,10 +402,22 @@ fn sockaddrToNetaddr(sa: Slice<u8>, out: borrow mut netaddr) -> i32 {
         out.v6.s6_addr[..].copyFrom(sa[8..24]);
         return 0;
     }
+    if (family == AF_NETLINK) {
+        if (sa.length < SOCKADDR_NL) {
+            return -EINVAL;
+        }
+        out.family = AF_NETLINK;
+        out.v6.s6_addr[..8].copyFrom(sa[4..12]); // the port and the groups, as netlink.cee keeps them
+        return 0;
+    }
     return -EAFNOSUPPORT;
 }
 
-/// A netaddr as a Linux sockaddr_in6 (an IPv6 one) or sockaddr_in (anything else), its first `out.length` bytes at
+/// A struct sockaddr_nl: the family, two bytes of nothing, a port and a mask of groups.
+const SOCKADDR_NL: usize = 12;
+const AF_NETLINK: u16 = 16;
+
+/// A netaddr as a Linux sockaddr_in6 (an IPv6 one), sockaddr_nl (a netlink one) or sockaddr_in (anything else), its first `out.length` bytes at
 /// most; the full size the caller needed.
 fn sockaddrFromNetaddr(a: borrow netaddr, out: SliceMut<u8>) -> usize {
     var b: [u8; 28] = [0; 28];
@@ -414,6 +426,10 @@ fn sockaddrFromNetaddr(a: borrow netaddr, out: SliceMut<u8>) -> usize {
         size = SOCKADDR_IN6;
         b[0] = 10; // AF_INET6, little-endian
         b[8..24].copyFrom(a.v6.s6_addr[..]);
+    } else if (a.family == AF_NETLINK) {
+        size = SOCKADDR_NL;
+        b[0] = 16; // AF_NETLINK
+        b[4..12].copyFrom(a.v6.s6_addr[..8]);
     } else {
         b[0] = 2;                            // AF_INET
         b[4..8].copyFrom(a.v6.s6_addr[..4]); // v4, network order

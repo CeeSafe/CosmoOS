@@ -211,6 +211,16 @@ unsigned waitqueue_wake_all(struct waitqueue *wq)
 
 /* ---- the transports ---- */
 
+/* Netlink's (test_netlink.c): no family drawn here is its. */
+#define NOT_HERE(name) void name(void); void name(void) { abort(); }
+NOT_HERE(netlink_attach)
+NOT_HERE(netlink_release)
+NOT_HERE(netlink_bind)
+NOT_HERE(netlink_connect)
+NOT_HERE(netlink_send)
+NOT_HERE(netlink_setopt)
+NOT_HERE(netlink_getopt)
+
 #define A(a, b, c, d) IPV4_ADDR(a, b, c, d)
 
 static uint64_t g_policy;   /* bits drawn per operation: what the transports answer */
@@ -1326,6 +1336,12 @@ static void test_late_wake(void)
     ksock_put(raw);
     EXPECT(raw->raw != NULL);
     sock_wake_unref(raw);
+    struct socket *nl = made(COSMO_SOCK_DGRAM);                          /* and a netlink socket's */
+    nl->family = 16;
+    EXPECT(sock_wake_ref(nl) == nl && nl->wakers == 0 && nl->obj.refcount == 2);
+    sock_wake_unref(nl);
+    nl->family = COSMO_AF_INET;
+    ksock_put(nl);
     EXPECT(g_live == 0);
 }
 

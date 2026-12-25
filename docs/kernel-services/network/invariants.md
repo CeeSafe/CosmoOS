@@ -286,8 +286,8 @@ are reviewed, not tested.
 wake, and no longer open.** `sock_wake_ref` counts the wake in the socket,
 under the lock that its release takes to detach it, and the memory goes with
 the last wake. The close itself waits for none: when it returns, the port is
-free. A raw socket, which has no port and whose delivery uses the pcb, is
-referenced with `kobject_tryget`. Check: `test_socket` ("socket late wake"),
+free. A raw or netlink socket, which has no port and whose delivery uses the
+pcb, is referenced with `kobject_tryget`. Check: `test_socket` ("socket late wake"),
 `tools/listener-close-probe.py`; `net-lo-udp`, `net-lo-tcp` exercise both.
 
 **N21. A socket's pending error is never lost, never invented, and
@@ -693,6 +693,17 @@ the exception: used while it is asked about. **Checked by** `test_addr6`
 networks each and 200,000 random advertisements beside an address by hand),
 `net-addr6` and `test-net-login` stage n. Gap: a neighbour that is asleep when
 the question is asked is not heard, as in every host that follows RFC 4862.
+
+**N35. Netlink's news misses no lasting change, and its memory is bounded.**
+Every place that changes an interface, an address or a route calls
+`rtnetlink_changed` after the change, and the worker compares whole lists, so a
+listener's picture is right again once the worker has run. A socket that nobody
+reads holds at most its queue's bytes (`SO_RCVBUF`) and is told that it lost
+something. No message is longer than the page it is written in, and no length a
+program gives is followed beyond what it sent. Check: `test_netlink`'s `news`,
+`overflow`, `memory` and `noise` under the address sanitizer; `lxnetlink`'s
+`news` in every boot test. Gap: a new way to change the network that forgets the
+call is not told until the next change; nothing finds that by itself.
 
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**

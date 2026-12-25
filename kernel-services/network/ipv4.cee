@@ -130,6 +130,8 @@ extern "C" {
     fn netif_connected(dst: u32) -> *mut netif;
     fn netif_default_ipv4() -> *mut netif;
     fn netif_find_index(index: u32) -> *mut netif;
+    /// rtnetlink.cee: the word that a route has come or gone.
+    fn rtnetlink_changed();
     fn netif_set_ipv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32);
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_list(out: *mut netif_info, max: u32) -> u32;
@@ -572,6 +574,7 @@ unsafe fn routeAdd(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -
         }
     } else {
         rc = keep(Route { dst: dst, mask: mask, gateway: gateway, index: Ptr.toBorrow(nif).index, lease: lease });
+        rtnetlink_changed();
     }
     put(nif);
     return rc;
@@ -612,6 +615,12 @@ unsafe fn routeDel(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
         put(nif);
         return if (has) 0 else -ESRCH;
     }
+    let rc = dropRoute(dst, mask, gateway, index);
+    rtnetlink_changed();
+    return rc;
+}
+
+fn dropRoute(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
     var guard = ADDED.lock();
     let t = guard.data();
     for (i in 0..ADDED_MAX) {
@@ -627,16 +636,20 @@ unsafe fn routeDel(dst: u32, mask: u32, gateway: u32, index: u32) -> i32 {
 }
 
 /// Every added route of interface `index`, or only those its lease gave.
+/// Safety: rtnetlink_changed is any context's.
 @export("ipv4_routes_drop")
 fn routesDrop(index: u32, leaseOnly: bool) {
-    var guard = ADDED.lock();
-    let t = guard.data();
-    for (i in 0..ADDED_MAX) {
-        if (t[i].index == index && index != 0 && (t[i].lease || !leaseOnly)) {
-            t[i] = noRoute();
-            let _ = ADDED_COUNT.fetchSub(1);
+    {
+        var guard = ADDED.lock();
+        let t = guard.data();
+        for (i in 0..ADDED_MAX) {
+            if (t[i].index == index && index != 0 && (t[i].lease || !leaseOnly)) {
+                t[i] = noRoute();
+                let _ = ADDED_COUNT.fetchSub(1);
+            }
         }
     }
+    unsafe { rtnetlink_changed(); }
 }
 
 /// A referenced interface (netif_put when done) or NULL: the loopback for 127/8 and our addresses, a connected subnet

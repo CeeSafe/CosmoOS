@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 10 | 10 | 26 |
+| Linux personality | 6 | 0 | 9 | 10 | 25 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 8 | 19 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **41** | **114** | **218** |
+| **all** | **43** | **20** | **40** | **114** | **217** |
 
 ## Block devices
 
@@ -206,7 +206,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-4** correctness, S. `dup2` to a slot at or above `RLIMIT_NOFILE` succeeds where Linux returns `EBADF`.~~ Fixed 2026-12-19: `dup2`/`dup3` past the limit are `EBADF`, `F_DUPFD` from past it `EINVAL` (docs/audit/2026-12-19-lx4-dup-rlimit-report.md).
 - **LX-5** correctness, S. An object whose only reference is a handle in flight in an unread unix message loses its epoll registrations.
 - **LX-6** correctness, M. Setting the wall clock does not re-arm absolute `CLOCK_REALTIME` sleeps, futex waits and timers, nor cancel `TFD_TIMER_CANCEL_ON_SET`.
-- **LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.
+- ~~**LX-7** usability, M. No netlink (`AF_NETLINK` rtnetlink): BusyBox `ip` stays off and Linux programs cannot enumerate interfaces that way.~~ Done 2026-12-23 (`netlink`): interfaces, addresses, routes and neighbours read, changed and told of; what it leaves out is in docs/audit/2026-12-23-netlink-report.md. BusyBox's `ip` stays off, since the image has its own.
 - ~~**LX-8** usability, S. `setsockopt` took TCP's common options and refused `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BROADCAST`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_TOS` and a datagram socket's `SO_SNDBUF` and `SO_RCVBUF`.~~ Done 2026-12-23 in three units (docs/audit/2026-12-23-linux-sockets-report.md, 2026-12-23-dual-stack-report.md, 2026-12-23-socket-options-report.md).
 - **LX-9** usability, S. `mremap`: no relocation, `MREMAP_FIXED`, file-backed or sub-range cases.
 - **LX-10** usability, S. No memfd sealing (`F_ADD_SEALS`).
