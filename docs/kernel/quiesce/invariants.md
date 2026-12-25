@@ -157,11 +157,12 @@ same critical section as the dequeue. Check: `net-accept-race`
 (`c->tcp->sock == c` on every accept against a peer that connects and
 drops at once).
 
-**Q14. A socket woken after a protocol lock is dropped is referenced
-across the wake with `kobject_tryget`.** The socket's release clears
-`pcb->sock` under the same lock but starts with a zero count, so a plain
-get could panic. Check: review of `sock_ref` (TCP) and `udp_input`;
-`net-lo-udp`/`net-lo-tcp` exercise the paths.
+**Q14. A socket woken after a protocol lock is dropped is kept in memory
+across the wake.** `sock_wake_ref` counts the wake in the socket under the
+lock under which its release clears `pcb->sock`; the release leaves the memory
+to the last wake. A raw socket is referenced with `kobject_tryget`: its release
+starts with a zero count, so a plain get could panic. Check: `test_socket`
+("socket late wake"); `net-lo-udp`/`net-lo-tcp` exercise the paths.
 
 **Q15. A module is freed only after: GOING, `shutdown()`, one grace
 period, and `live_objects == 0`.** Objects whose release code lives in

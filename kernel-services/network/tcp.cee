@@ -1950,8 +1950,8 @@ unsafe fn wakeAfter(s: *mut socket) {
     }
 }
 
-/// Pcb lock held: a reference to wake after unlocking -- a tryget, since a release detaches pcb->sock under this
-/// lock but starts at count zero.
+/// Pcb lock held: the socket to wake after unlocking, kept in memory till then -- a release detaches pcb->sock under
+/// this lock, and frees the socket after its last wake.
 /// Safety: `p` is a live pcb, locked.
 unsafe fn sockRef(p: *mut tcp_pcb) -> *mut socket => sock_wake_ref(Ptr.toBorrow(p as *tcp_pcb).sock);
 

@@ -6,6 +6,17 @@ long enough. The list exists so that when one of them fails, the reader
 knows within one line whether to re-run or to investigate. It is short
 on purpose, and the rule for joining it is at the end.
 
+**Fixed: `lxmsg` could not bind a port that it had closed (2026-12-25):** one
+local x86-64 boot of some ten failed on `lxmsg: FAIL sc3(LX_bind, n, &at,
+sizeof(at)) == 0 && sc2(LX_listen, n, 1) == 0`. The kernel's fault, not the
+test's: the worker that had woken the listener held it past the close
+(docs/audit/2026-12-25-listener-close-report.md).
+
+**Fixed: `lxmsg` counted datagrams that were still coming (2026-12-25):**
+`lxmsg: FAIL few >= 2 && few < 30`, on x86-64, twice: a worker brought the
+eighty datagrams while the test took them, so more than fit at once came
+through. The test gives the kernel more time with each try.
+
 **Fixed: two tests that began to measure too late (2026-12-25):** PR #664's
 run at `823facaf` failed two jobs that its change does not touch.
 `lxtimer: FAIL i.value == 1 && now(PROCESS_CPU) - began >= 25 * MS` (x86-64):

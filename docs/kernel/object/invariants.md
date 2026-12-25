@@ -12,7 +12,7 @@ under new numbers:
 |---|---|---|
 | Q9, Q9a | `docs/kernel/quiesce/invariants.md` | every type has a release that frees the object; a refused registration leaves no kobject or owner count |
 | Q10 | same | a registry's reference is distinct from the creator's |
-| Q14 | same | a socket woken after a protocol lock is dropped is held with `kobject_tryget` |
+| Q14 | same | a socket woken after a protocol lock is dropped outlives the wake, by a count of its own |
 | Q15, Q16 | same | a module outlives every object whose release it holds; `owner` is set at init or `kobject_track_code` and dropped after the release |
 | Q17 | same | the handle table takes references under its lock and drops them outside it |
 | P16, P17, P18, P24 | `docs/kernel/process/invariants.md` | no kernel pointer reaches user space; rights checked at lookup; handles 0–2 are the console; handles close when the last thread is gone |
@@ -52,7 +52,7 @@ leaves the table in the same hold (`kobject_put_and_lock`, then
 `kobject_release_final` after unlocking: `vnode_put`, the vnode hash
 under `mnt->lock`), or the lookup takes its reference with
 `kobject_tryget` and treats a refusal as "not found" (`process_lookup`,
-TCP `sock_ref`, `udp_input`, `kernel/ipc/unix.c`,
+`raw_input`, `kernel/ipc/unix.c`,
 `kernel-services/vfs/pagecache.c`). A plain `kobject_get` on a table
 entry is only correct under the first form. Check: `vfs-put-race`
 (racers on up to eight CPUs drop the same vnode at once; skipped below

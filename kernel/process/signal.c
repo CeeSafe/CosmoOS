@@ -130,13 +130,8 @@ static void recheck_defaults_locked(struct process *p, struct thread *t)
         const struct sigaction_k *a = action_locked(p, sig);
         if (a->handler == SIG_DFL && !signal_default_is_ignore(sig) && !signal_default_is_stop(sig)) {
             p->sig_shared_pending &= ~SIGMASK(sig);
-            if (p->state == PROCESS_RUNNING && p->kill_sig == 0) {
-                p->kill_sig = sig;
-                p->exit_status = 128 + sig;
-                struct thread *o;
-                list_for_each_entry(o, &p->threads, proc_link)
-                    sched_wake(o);
-            }
+            if (p->state == PROCESS_RUNNING)
+                process_doom_locked(p, sig);
         }
     }
 }
@@ -328,13 +323,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
          * ends that wait. An explicit un-stop was written here first and
          * removed again, because no test could tell it from its absence
          * -- which is the honest sign that it did nothing. */
-        if (p->kill_sig == 0) {
-            p->kill_sig = sig;
-            p->exit_status = 128 + sig;
-            struct thread *o;
-            list_for_each_entry(o, &p->threads, proc_link)
-                sched_wake(o);
-        }
+        process_doom_locked(p, sig);
         return true;
     }
     /*
@@ -393,13 +382,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
     if (a->handler == SIG_DFL) {
         /* Default: terminate, as soon as some thread would take it. */
         if (!all_block_locked(p, t, sig)) {
-            if (p->kill_sig == 0) {
-                p->kill_sig = sig;
-                p->exit_status = 128 + sig;
-                struct thread *o;
-                list_for_each_entry(o, &p->threads, proc_link)
-                    sched_wake(o);
-            }
+            process_doom_locked(p, sig);
             return true;
         }
         /* Blocked by every candidate: stays pending until one unblocks. */

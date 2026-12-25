@@ -100,6 +100,8 @@ extern "C" {
         sndbuf: AtomicU32;
         /// A property of the object, shared by every handle to it (a bool held in a word, accessed atomically).
         nonblock: AtomicU32;
+        /// Wake references held (sock_wake_ref), and GONE once the socket's release has run.
+        wakers: AtomicU32;
         lock: mutex;
         uid: u32;
     }
@@ -294,6 +296,9 @@ static COUNT: AtomicU32 = AtomicU32.constant(0);
 /// sock_wake_ref references held; counted only in a self-test build, whose census is its one reader.
 static WAKE_REFS: AtomicU32 = AtomicU32.constant(0);
 
+/// In `wakers`: the socket is closed and only a wake still uses its memory.
+const GONE: u32 = 0x80000000;
+
 // ---- Helpers ----
 
 /// The socket's state, written under its mutex.
@@ -343,7 +348,8 @@ unsafe fn clearAddr(a: *mut netaddr) {
 
 // ---- The object ----
 
-/// The socket's release, its kobject's last put: its transport detached and freed, the socket with it.
+/// The socket's release, its kobject's last put: its transport detached and freed, its port with it, before the close
+/// that led here returns. The socket's memory goes with it, or with the last wake that a worker is still at.
 /// Safety: `obj` is a socket's kobject, the first field, whose count has reached zero.
 @export("socket_obj_release")
 unsafe fn socketRelease(obj: *mut kobject) {
@@ -361,6 +367,14 @@ unsafe fn socketRelease(obj: *mut kobject) {
         tcp_close(b.tcp); // detaches the socket; the pcb frees itself
         b.tcp = 0 as *mut tcp_pcb;
     }
+    // Detached, so no wake reference is taken from here.
+    if (b.wakers.fetchOrWith(GONE, Ordering.AcquireRelease) == 0) {
+        free(s);
+    }
+}
+
+/// Safety: `s`'s release has run, and no wake reference is left.
+unsafe fn free(s: *mut socket) {
     COUNT.fetchSubWith(1, Ordering.Relaxed);
     kfree(s as *mut void);
 }
@@ -1508,10 +1522,12 @@ fn socketCount() -> u32 => COUNT.loadWith(LoadOrdering.Relaxed);
 
 // ---- Wake references ----
 
-/// socket.h's sock_wake_ref: a reference held across a wake made after a transport's own lock is dropped; a tryget,
-/// so null for a null or dying socket. Counted before the tryget and uncounted after the put, so there is no instant
-/// at which a wake reference exists and the count says none does.
-/// Safety: `s` is null or a socket whose memory is live.
+/// socket.h's sock_wake_ref: `s`'s memory is kept across a wake made after a transport's own lock is dropped. Not one of
+/// the object's references, for the last of those closes the socket: a program's close would return with its port still
+/// taken while a worker is at the wake. A raw socket's is one: a delivery uses its pcb too, and it has no port. Null
+/// for a null socket and a dying raw one. Counted before it is taken and uncounted after it is given back, so there is no
+/// instant at which a wake reference exists and the count says none does.
+/// Safety: `s` is null or what a pcb names, whose lock is held: the socket's release clears the name under it.
 @export("sock_wake_ref")
 unsafe fn wakeRef(s: *mut socket) -> *mut socket {
     if (s.isNull()) {
@@ -1520,7 +1536,12 @@ unsafe fn wakeRef(s: *mut socket) -> *mut socket {
     if (SELFTEST) {
         WAKE_REFS.fetchAddWith(1, Ordering.Relaxed);
     }
-    if (kobject_tryget(borrow mut Ptr.toBorrowMut(s).obj as *mut kobject)) {
+    let b = Ptr.toBorrowMut(s);
+    if (b.kind != SOCK_RAW) {
+        b.wakers.fetchAddWith(1, Ordering.Relaxed);
+        return s;
+    }
+    if (kobject_tryget(borrow mut b.obj as *mut kobject)) {
         return s;
     }
     if (SELFTEST) {
@@ -1534,7 +1555,12 @@ unsafe fn wakeRef(s: *mut socket) -> *mut socket {
 @export("sock_wake_unref")
 unsafe fn wakeUnref(s: *mut socket) {
     wakeHold(s);
-    put(s);
+    let b = Ptr.toBorrow(s as *socket);
+    if (b.kind == SOCK_RAW) {
+        put(s);
+    } else if (b.wakers.fetchSubWith(1, Ordering.AcquireRelease) == (GONE | 1)) {
+        free(s);
+    }
     if (SELFTEST) {
         WAKE_REFS.fetchSubWith(1, Ordering.Release);
     }

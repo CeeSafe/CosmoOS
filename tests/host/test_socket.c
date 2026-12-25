@@ -886,8 +886,7 @@ static void op_wake(void)
     unsigned i;
     struct socket *s = some_sock(&i);
     note(62, sock_wake_ref(NULL) == NULL);
-    struct socket dying;
-    memset(&dying, 0, sizeof(dying));   /* its count at zero: being released, so a wake may not take it */
+    struct socket dying = { .type = COSMO_SOCK_RAW };   /* its count at zero: being released, so a wake may not take it */
     note(62, sock_wake_ref(&dying) == NULL);
     if (s == NULL)
         return;
@@ -1297,12 +1296,46 @@ static void test_dual(void)
     EXPECT(g_live == 0);
 }
 
+/* A worker is still at a wake when the last reference goes: the close is whole before the put returns, its port with it,
+ * and the memory stays for the wake, whichever of two ends last. */
+static void test_late_wake(void)
+{
+    g_policy = 0;
+    for (int kind = COSMO_SOCK_STREAM; kind <= COSMO_SOCK_DGRAM; kind++) {
+        for (unsigned wakes = 0; wakes <= 2; wakes++) {
+            struct socket *s = made(kind);
+            unsigned sockets = socket_count();
+            long live = g_live;
+            for (unsigned i = 0; i < wakes; i++)
+                EXPECT(sock_wake_ref(s) == s);
+            ksock_put(s);
+            EXPECT(g_live == live - (kind == COSMO_SOCK_STREAM) - (wakes == 0));   /* the pcb, and the socket */
+            for (unsigned i = wakes; i > 0; i--) {
+                EXPECT(socket_count() == sockets && s->tcp == NULL && s->udp.sock == NULL);
+                sock_wake(s);
+                sock_wake_unref(s);
+            }
+            EXPECT(socket_count() == sockets - 1);
+            EXPECT(g_live == live - 1 - (kind == COSMO_SOCK_STREAM));
+        }
+    }
+    struct socket *raw = NULL;                                          /* a raw socket's wake is a whole reference */
+    g_cred.privs = ~0u;
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMP, 0, &raw) == 0);
+    EXPECT(sock_wake_ref(raw) == raw && raw->wakers == 0);
+    ksock_put(raw);
+    EXPECT(raw->raw != NULL);
+    sock_wake_unref(raw);
+    EXPECT(g_live == 0);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
     { "socket flags", test_flags },
     { "socket limits", test_limits },
     { "socket dual", test_dual },
+    { "socket late wake", test_late_wake },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

@@ -52,7 +52,7 @@ struct socket {
     unsigned shut;              /* 1 = RD, 2 = WR */
     uint64_t rcvtimeo, sndtimeo;   /* SO_RCVTIMEO and SO_SNDTIMEO in ns, 0 for none: atomic accessors only */
     uint32_t linger, broadcast, sndbuf;   /* SO_LINGER's seconds (0: none), SO_BROADCAST, SO_SNDBUF: atomic accessors only */
-    uint32_t nonblock;          /* a property of the object, shared by every handle to it: a bool, accessed atomically */
+    uint32_t nonblock, wakers;  /* a property of the object, shared by every handle (a bool); sock_wake_ref's: both atomic */
     struct mutex lock;
     uint32_t uid;               /* creator's effective uid, informational (reserved ports are judged on the
                                    caller's credentials at bind time) */
@@ -106,11 +106,10 @@ struct socket *socket_from_kobject(struct kobject *obj);
 
 /* Protocol side: wake every waiter on the socket (any context). */
 void sock_wake(struct socket *s);
-/* Protocol side: a reference held across a wake made after the protocol's
- * own lock is dropped. A tryget, because a socket's release detaches it
- * from its pcb only after its count reached zero: NULL for a NULL or dying
- * socket. Counted while held, so the self-test census can tell a socket a
- * test left behind from one a worker is still waking (socket_wake_refs). */
+/* Protocol side, under the lock of the pcb that names it: the socket's memory held across a wake made after the lock is
+ * dropped. Not a reference to the object, whose last put is the close that frees the port (a raw socket's is one, a
+ * tryget: its deliveries use the pcb). NULL for a NULL or dying raw socket. Counted while held, so the self-test census
+ * can tell a socket a test left behind from one a worker is still waking (socket_wake_refs). */
 struct socket *sock_wake_ref(struct socket *s);
 void sock_wake_unref(struct socket *s);
 void sock_set_error(struct socket *s, int err);   /* and wake */
