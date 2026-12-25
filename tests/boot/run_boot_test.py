@@ -593,6 +593,16 @@ LINUXTEST_MARKERS = [
     r"^lxseccomp: threads ok$",
     r"^lxseccomp: exec ok$",
     r"^lxseccomp: ok$",
+    # lxtrace: ptrace and process_vm_readv.
+    r"^lxtrace: calls ok$",
+    r"^lxtrace: memory ok$",
+    r"^lxtrace: signals ok$",
+    r"^lxtrace: events ok$",
+    r"^lxtrace: stranger ok$",
+    r"^lxtrace: end ok$",
+    r"^lxtrace: filter ok$",
+    r"^lxtrace: late ok$",
+    r"^lxtrace: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

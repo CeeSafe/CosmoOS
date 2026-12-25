@@ -59,6 +59,14 @@ extern "C" {
     fn process_thread_exit(status: i32);
     fn arch_user_regs_from_syscall(frame: *void, r: *mut arch_user_regs);
     fn arch_user_regs_pc(r: *arch_user_regs) -> usize;
+    fn trace_seccomp(
+        me: *mut thread,
+        message: u32,
+        nr: *mut u64,
+        args: *mut u64,
+        answer: *mut i64,
+        goes: *mut bool,
+    ) -> bool;
     fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
 }
 
@@ -598,9 +606,13 @@ unsafe fn end(whole: bool, sig: i32) {
 /// filters end the thread for does not come back.
 /// Safety: the dispatcher's: `me` is the caller, which has a filter; `args` are six words, `frame` its registers.
 @export("seccomp_enter")
-unsafe fn enter(me: *mut thread, nr: u64, args: *u64, frame: *void, rc: *mut i64) -> bool {
+unsafe fn enter(me: *mut thread, call: *mut u64, args: *mut u64, frame: *void, rc: *mut i64) -> bool {
     let pid = Ptr.toBorrow(process_current() as *process).pid;
+    let nr = call.read();
     var at = filterOf(me);
+    if (at.isNull()) {
+        return true;
+    }
     if (at == strict()) {
         let fine = if (isArm()) nr == 63 || nr == 64 || nr == 93 || nr == 139 else nr == 0 || nr == 1 ||
             nr == 60 || nr == 15;
@@ -652,7 +664,11 @@ unsafe fn enter(me: *mut thread, nr: u64, args: *u64, frame: *void, rc: *mut i64
         rc.write(-(if (extra > 4095) 4095 else extra) as i64);
         return false;
     } else if (action == TRACE) {
-        rc.write(-ENOSYS as i64); // nobody is tracing it
+        var goes = false;
+        if (trace_seccomp(me, truncate<u32>(extra), call, args, rc, borrow mut goes as *mut bool)) {
+            return goes;
+        }
+        rc.write(-ENOSYS as i64); // nobody is tracing it, or not for this
         return false;
     } else if (action == TRAP) {
         // The registers as they were at the call: the handler reads the call's number where its answer would be.

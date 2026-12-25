@@ -801,8 +801,7 @@ are made of.
   nothing implements among them (Linux's order; the kernel's own filter by
   number is asked after, and only of calls that exist). All of a thread's
   filters are asked, and the strictest answer counts: end the process, end
-  the thread, `SIGSYS`, an error number, a tracer's (`-ENOSYS`: nothing
-  traces here), say it in the log, go ahead. An answer Linux does not know
+  the thread, `SIGSYS`, an error number, a tracer's (`-ENOSYS` without one), say it in the log, go ahead. An answer Linux does not know
   ends the process.
 - **`SIGSYS`** (`SECCOMP_RET_TRAP`) carries the call's address and number,
   the processor and the filter's 16 bits. The registers are those of the
@@ -833,6 +832,41 @@ count, and it holds the one before it. A thread reads its own chain with no
 lock; `process.lock` keeps two writers, a TSYNC and a new thread
 apart. A chain put in another thread's place always has that thread's old
 one behind it, so a thread caught in the middle of reading is safe.
+
+### Tracing another program
+
+`ptrace` (`lxptrace.cee`, over
+[the process layer's tracing](../../kernel/process/design.md#tracing)):
+`TRACEME`, `ATTACH`, `SEIZE`, `DETACH`, `INTERRUPT`, `LISTEN`, `CONT`,
+`SYSCALL`, `SINGLESTEP` and `KILL`; memory by `PEEK` and `POKE`; registers
+by `GETREGS`, `GETFPREGS` and the user area (x86-64) and by
+`GETREGSET` (general, floating point; AArch64's thread pointer and call
+number); `GETSIGINFO`, `SETSIGINFO`, `GETEVENTMSG`, `GET_SYSCALL_INFO`; and
+the options `TRACESYSGOOD`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`,
+`TRACEEXEC`, `TRACEEXIT`, `TRACESECCOMP` and `EXITKILL`. The stops, their
+order and their status words are Linux's; `wait4` and `waitid` tell of them
+whether or not stops were asked for, and `lxtrace` holds them to it.
+
+A call number a tracer changes is the call that is made, its filters
+([above](#filters-a-program-puts-on-itself)) asked about the new one; -1 makes
+none, and the program gets the result register the tracer left.
+
+`process_vm_readv` and `process_vm_writev` copy between the caller and a
+thread it traces that is stopped, or itself.
+
+Where it differs:
+
+- Any thread of the tracer may ask, not only the one that attached.
+- `process_vm_readv` of a process the caller does not trace is `-EPERM`,
+  even where Linux would allow it: nobody but the process itself reads its
+  memory here.
+- A cut-short call shows as `-EINTR` in the registers, not as Linux's
+  internal numbers (512 and up), and begins again unless the tracer
+  changes that or the call number.
+- No hardware breakpoints or watchpoints: x86-64's debug registers read as 0
+  and take only that, so a debugger steps instead (backlog LX-40).
+- No `PTRACE_O_TRACEVFORKDONE` stop, `PEEKSIGINFO`, `GETSIGMASK`,
+  `SECCOMP_GET_FILTER`, x86-64's `NT_X86_XSTATE`, nor 32-bit programs.
 
 ### Mounting
 

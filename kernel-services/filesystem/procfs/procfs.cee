@@ -87,6 +87,8 @@ extern "C" {
     struct exec_record {
         exe_len: u16;
         env_len: u16;
+        auxv_words: u32;
+        auxv: [u64; 64];
     }
     struct process {
         obj: kobject;
@@ -346,6 +348,7 @@ const PROC_PID_MOUNTS: u32 = 25;
 const PROC_SYS_DIR: u32 = 26;
 const PROC_SYS_FILE: u32 = 27;
 const PROC_FILESYSTEMS: u32 = 28;
+const PROC_AUXV: u32 = 29;
 
 fn procIno(pid: u32, kind: u32) -> u64 => ((pid as u64) << 8) | kind as u64;
 
@@ -1265,7 +1268,7 @@ unsafe fn procFile(mnt: *mut mount, pid: u32, kind: u32, out: *mut *mut vnode) -
 // ---- looking inside a process (shell completeness S3) ----
 //
 // The environment, and where a process's working directory, root and executable are. Linux guards these with its
-// ptrace read check; with no ptrace here the rule is that check's (P5): the process itself; a holder of PRIV_PROC; or
+// ptrace read check, and the rule is that check's (P5): the process itself; a holder of PRIV_PROC; or
 // a reader whose effective ids are all three of the target's ids, while the target is dumpable -- a process that
 // cleared PR_SET_DUMPABLE keeps these from its own user. P1 has already decided whether the process is visible at
 // all.
@@ -1294,12 +1297,16 @@ unsafe fn mayInspect(p: *mut process) -> bool {
 /// The environment exec gave the process, from its exec record (process.h): the kernel keeps the copy because reading
 /// the process's memory back is not safe -- its space can be torn down under the reader (P34). The rule is checked at
 /// the open, not the lookup, so the file is listed and stat'ed like Linux's and only reading it is refused (EACCES),
-/// and the text is rendered there (P3); until then the file is empty.
-/// Safety: `vn` is an environ vnode of this filesystem.
+/// and the text is rendered there (P3); until then the file is empty. The auxiliary vector the program was started
+/// with comes from the same record by the same rule, as the words on its stack: a debugger finds where a
+/// position-independent program went from it.
+/// Safety: `vn` is an environ or auxv vnode of this filesystem.
 @export("procfs_environ_open")
 unsafe fn environOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = f;
-    let p = getVisible(inoPid(Ptr.toBorrow(vn as *vnode).ino));
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    let vector = inoKind(ino) == PROC_AUXV;
+    let p = getVisible(inoPid(ino));
     if (p.isNull()) {
         return -ESRCH; // the path resolved; the process did not (P3)
     }
@@ -1309,14 +1316,25 @@ unsafe fn environOpen(vn: *mut vnode, f: *mut file) -> i32 {
     }
     let r = process_exec_record(p);
     process_put(p);
-    let len = if (r.isNull()) 0 else Ptr.toBorrow(r as *exec_record).env_len as usize;
+    var len: usize = 0;
+    var from = 0 as *void;
+    if (!r.isNull()) {
+        let rec = Ptr.toBorrow(r as *exec_record);
+        if (vector) {
+            len = rec.auxv_words as usize * layoutOf<u64>().size;
+            from = borrow rec.auxv as *[u64; 64] as *void;
+        } else {
+            len = rec.env_len as usize;
+            from = exec_record_env(r as *exec_record) as *void;
+        }
+    }
     let t = kmalloc(TEXT_AT + len + 1, 0);
     if (t.isNull()) {
         exec_record_put(r);
         return -ENOMEM;
     }
     if (len != 0) {
-        let _ = memcpy((t as *mut u8).add(TEXT_AT) as *mut void, exec_record_env(r as *exec_record) as *void, len);
+        let _ = memcpy((t as *mut u8).add(TEXT_AT) as *mut void, from, len);
     }
     (t as *mut u8).add(TEXT_AT + len).write(0);
     (t as *mut usize).write(len);
@@ -1729,6 +1747,9 @@ unsafe fn pidLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vn
     if (equals(s, "environ")) {
         return ownFile(d.mnt, pid, PROC_ENVIRON, OPS_ENVIRON, out);
     }
+    if (equals(s, "auxv")) {
+        return ownFile(d.mnt, pid, PROC_AUXV, OPS_ENVIRON, out);
+    }
     if (equals(s, "cwd")) {
         return procLink(d.mnt, pid, PROC_CWD, out);
     }
@@ -1756,17 +1777,17 @@ unsafe fn pidLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vn
     return -ENOENT; // a file appears here only when somebody adds one (P2)
 }
 
-const PID_FILES: [StringView; 14] = [
+const PID_FILES: [StringView; 15] = [
     "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "comm",
-    "mounts",
+    "mounts", "auxv",
 ];
-const PID_KINDS: [u32; 14] = [
+const PID_KINDS: [u32; 15] = [
     PROC_STATUS, PROC_LIMITS, PROC_FD_DIR, PROC_PID_STAT, PROC_CMDLINE, PROC_ENVIRON, PROC_CWD, PROC_EXE, PROC_ROOT_LINK,
-    PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS,
+    PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS, PROC_AUXV,
 ];
-const PID_TYPES: [u32; 14] = [
+const PID_TYPES: [u32; 15] = [
     VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_LNK, VNODE_LNK, VNODE_LNK, VNODE_REG,
-    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG,
+    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG,
 ];
 
 /// A name of this file's own, zero-terminated, for the reader.
@@ -1782,7 +1803,7 @@ unsafe fn pidReaddir(
 ) -> i32 {
     let ino = Ptr.toBorrow(dir as *vnode).ino;
     let pid = inoPid(ino);
-    while (pos.read() < 15) {
+    while (pos.read() < 16) {
         let i = pos.read();
         let rc = if (i == 0) emit(cb, arg, ".\0".ptr as *CChar, 1, ino, VNODE_DIR)
             else if (i == 1) emit(cb, arg, "..\0".ptr as *CChar, 2, PROC_ROOT_INO, VNODE_DIR)

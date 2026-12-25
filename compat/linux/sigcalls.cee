@@ -863,6 +863,13 @@ fn fillSiginfo(info: borrow Info) -> SigInfo {
     return si;
 }
 
+/// A struct signal_info as the 128 bytes of the guest's siginfo.
+/// Safety: `info` is one, and `out` has room.
+@export("lx_siginfo_of")
+unsafe fn siginfoOf(info: *void, out: *mut void) {
+    (out as *mut SigInfo).write(fillSiginfo(Ptr.toBorrow(info as *Info)));
+}
+
 /// Where the frame goes: the alternate stack when the action asks for it and the thread is not already on it, else
 /// below the current stack.
 fn frameBase(t: borrow thread, act: borrow Act, sp: u64) -> u64 {

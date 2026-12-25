@@ -1,0 +1,1556 @@
+// ptrace.cee - One process watching and changing another's threads (ptrace(2) is Linux's name for it), in CeeSafe:
+// docs/kernel/process/design.md, "Tracing". compat/linux/lxptrace.cee speaks Linux's requests over it.
+//
+// A traced thread has a Trace. It stops itself, at a return to user mode or at a place inside a call, with its registers
+// copied into the Trace; tells its tracer as a child tells its parent; and sleeps until the tracer answers. Whatever the
+// tracer asks of a stopped thread's memory or vector registers the thread does itself, before it goes on: no other
+// thread ever runs on its address space or touches its saved state.
+//
+// LOCK guards every Trace, the list of them and every thread's `trace` word. A process's lock may be held around it,
+// never taken inside it.
+
+@header(
+    "arch/irq.h", "arch/user.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/process.h",
+    "kernel/sched.h", "kernel/signal.h", "kernel/spinlock.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vmm.h", "kernel/wait.h",
+)
+extern "C" {
+    struct waitqueue;
+    struct vm_space;
+    struct arch_trap_frame;
+    struct arch_user_regs;
+    struct personality;
+    struct credentials {
+        ruid: u32;
+        euid: u32;
+        suid: u32;
+        rgid: u32;
+        egid: u32;
+        sgid: u32;
+        privs: u32;
+    }
+    struct signal_info;
+    struct list_node {
+        next: *mut list_node;
+    }
+    struct process {
+        pid: u32;
+        parent: *mut process;
+        pers: *personality;
+        space: *mut vm_space;
+        cred: credentials;
+        lock: spinlock_t;
+        threads: list_node;
+        child_wq: waitqueue;
+        state: u32;
+        kill_sig: i32;
+        exit_status: i32;
+        pgid: u32;
+        stopped: bool;
+        dumpable: u8;
+    }
+    struct thread {
+        syscall_nr: u64;
+        proc: *mut process;
+        proc_link: list_node;
+        sig_must_stop: bool;
+        user_tid: u32;
+        state: u32;
+        trace: u64;
+        single_step: bool;
+    }
+    @cvalue("PROCESS_RUNNING")
+    const PROCESS_RUNNING: u32 = 0;
+    const PROCESS_WAIT_KEEP: u32 = 16;
+    const PROCESS_WAIT_GROUP: u32 = 32;
+    @cvalue(
+        "sizeof(struct signal_info) == 32 && offsetof(struct signal_info, sig) == 0 && offsetof(struct signal_info, source) == 4 && offsetof(struct signal_info, fault_addr) == 8 && offsetof(struct signal_info, code) == 16 && offsetof(struct signal_info, sender_pid) == 20 && offsetof(struct signal_info, sender_uid) == 24 && offsetof(struct signal_info, status) == 28 && sizeof(enum signal_source) == 4",
+    )
+    const SIGNAL_INFO_LAYOUT: bool = true;
+    @cvalue(
+        "sizeof(struct arch_user_regs) <= 34 * sizeof(uint64_t) && _Alignof(struct arch_user_regs) <= sizeof(uint64_t)",
+    )
+    const REGS_FIT: bool = true;
+    @cvalue("SIGSRC_USER")
+    const SIGSRC_USER: u32 = 0;
+    @cvalue("SIGSRC_CHILD")
+    const SIGSRC_CHILD: u32 = 4;
+    const PRIV_PROC: u32 = 8;
+    const SIGNAL_NO_RESTART: u64 = 0xffffffffffffffff;
+    const EPERM: i32 = 1;
+    const ESRCH: i32 = 3;
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    fn kzalloc(size: usize) -> *mut void;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn thread_current() -> *mut thread;
+    fn process_current() -> *mut process;
+    fn process_get(p: *mut process);
+    fn process_put(p: *mut process);
+    fn process_kill(p: *mut process, sig: i32);
+    fn process_is_init(p: *process) -> bool;
+    fn cred_has(c: *credentials, privs: u32) -> bool;
+    fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
+    fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
+    fn signal_blocked() -> u64;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void);
+    fn sched_wake(t: *mut thread) -> bool;
+    fn arch_irq_enabled() -> bool;
+    fn arch_irq_enable();
+    fn arch_irq_disable();
+    fn arch_user_regs_from_syscall(frame: *void, r: *mut arch_user_regs);
+    fn arch_user_regs_to_syscall(frame: *mut void, r: *arch_user_regs);
+    fn arch_user_regs_from_trap(frame: *arch_trap_frame, r: *mut arch_user_regs);
+    fn arch_user_regs_to_trap(frame: *mut arch_trap_frame, r: *arch_user_regs);
+    fn arch_user_regs_sanitize(r: *mut arch_user_regs);
+    fn arch_user_regs_step(r: *mut arch_user_regs, on: bool);
+    fn arch_user_regs_restart_syscall(r: *mut arch_user_regs, nr: u64, arg0: u64);
+    fn arch_user_regs_result(r: *arch_user_regs) -> i64;
+    fn arch_user_regs_set_result(r: *mut arch_user_regs, v: i64);
+    fn arch_get_tls_base() -> usize;
+    fn arch_set_tls_base(base: usize);
+    fn arch_user_fpu_image_size() -> usize;
+    fn arch_user_fpu_image_save(buf: *mut void) -> bool;
+    fn arch_user_fpu_image_restore(buf: *void) -> bool;
+    /// vmm.c: writes into the caller's own space where its pages do not allow it.
+    fn vm_user_poke(space: *mut vm_space, addr: u64, src: *void, len: usize) -> i32;
+}
+
+/// A stop's events, in the byte above its signal: Linux's numbers. An option is 1 << its event.
+const EVENT_FORK: u32 = 1;
+const EVENT_VFORK: u32 = 2;
+const EVENT_CLONE: u32 = 3;
+const EVENT_EXEC: u32 = 4;
+const EVENT_EXIT: u32 = 6;
+const EVENT_SECCOMP: u32 = 7;
+const EVENT_STOP: u32 = 128;
+const OPTION_SYSGOOD: u32 = 1;
+const OPTION_EXITKILL: u32 = 1 << 20;
+const OPTIONS: u32 = 0xff | OPTION_EXITKILL;
+
+const SIGKILL: i32 = 9;
+const SIGTRAP: u32 = 5;
+const SIGCHLD: i32 = 17;
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
+const EINTR: i64 = 4;
+
+/// How a thread goes on.
+public const GO: u32 = 0;
+public const GO_TO_CALL: u32 = 1; // to the next system call's start or end
+public const GO_ONE_STEP: u32 = 2;
+public const LISTEN: u32 = 3; // stay in the group's stop, and say when it ends
+
+/// What a Trace's thread does.
+const RUNNING: u32 = 0;
+const STOPPED: u32 = 1;
+const LISTENING: u32 = 2;
+const LEFT: u32 = 3; // it is gone, the first of a process that is not
+const DEAD: u32 = 4; // it is gone, and `code` is its status
+
+/// Where a stopped thread is in a call.
+public const PHASE_NONE: u32 = 0;
+public const PHASE_ENTRY: u32 = 1;
+public const PHASE_EXIT: u32 = 2;
+public const PHASE_SECCOMP: u32 = 3;
+
+/// Where its registers are kept while it is in the kernel.
+const IN_CALL: u32 = 0;
+const IN_TRAP: u32 = 1;
+const IN_REGS: u32 = 2; // a new thread's first ones
+
+/// What a tracer asks a stopped thread to do for it.
+const JOB_NONE: u32 = 0;
+const JOB_READ: u32 = 1;
+const JOB_WRITE: u32 = 2;
+const JOB_FPU_READ: u32 = 3;
+const JOB_FPU_WRITE: u32 = 4;
+
+/// A struct signal_info (SIGNAL_INFO_LAYOUT).
+struct Info {
+    sig: i32;
+    source: u32;
+    faultAddr: u64;
+    code: u32;
+    senderPid: u32;
+    senderUid: u32;
+    status: i32;
+}
+
+const NO_INFO: Info = Info { sig: 0, source: 0, faultAddr: 0, code: 0, senderPid: 0, senderUid: 0, status: 0 };
+
+struct Trace {
+    next: *mut Trace;     // in ALL
+    count: u32;           // the list's, the thread's word's, and whoever looks at it now
+    tracer: *mut process; // held; null once it let go
+    thread: *mut thread;  // null once it is gone
+    proc: *mut process;   // the thread's: alive as long as the thread is
+    parent: *mut process; // who will be told of its end anyway (compared, never read)
+    tid: u32;
+    pid: u32;
+    group: u32; // its process's group, when it stopped
+    uid: u32;   // its real uid, when it stopped or ended
+    options: u32;
+    state: u32;
+    seized: bool;
+    /// It has it from its maker, and so stops before its first instruction.
+    born: bool;
+    report: bool; // a wait has yet to tell of `code`
+    code: u32;    // a stop's signal, and its event from bit 8; a status when DEAD
+    message: u64;
+    hasInfo: bool;
+    info: Info;
+    phase: u32;
+    nr: u64;  // the call the thread is in, or ~0
+    how: u32; // the tracer's answers
+    signal: i32;
+    changed: bool; // the registers
+    tls: u64;
+    interrupt: bool; // stop as soon as it can
+    leftGroup: bool; // it runs on in a stopped process
+    kept: u32;       // IN_CALL, IN_TRAP or IN_REGS
+    frame: *mut void;
+    job: u32;
+    jobAddress: u64;
+    jobBuffer: *mut u8;
+    jobLength: usize;
+    jobAnswer: i32;
+    regs: [u64; 34];
+}
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("ptrace\0".ptr as *CChar);
+static mut ALL: *mut Trace = 0 as *mut Trace;
+static mut QUEUE: waitqueue = waitqueue {};
+static mut QUEUE_READY: bool = false;
+/// How many Traces there are: the hooks outside a traced thread do nothing more while there are none.
+static TRACES: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: the lock is static.
+unsafe fn lock() -> *mut spinlock_t => borrow mut LOCK as *mut spinlock_t;
+
+/// Stopped threads, and tracers that wait for one of them to do something, sleep here.
+/// Safety: made with the first Trace.
+unsafe fn queue() -> *mut waitqueue => borrow mut QUEUE as *mut waitqueue;
+
+/// Safety: always.
+unsafe fn wake() {
+    let _ = waitqueue_wake_all(queue());
+}
+
+/// What a thread's `trace` word holds: 0, a Trace, or GONE once it is past its last hook and nobody may trace it.
+const GONE: u64 = 1;
+
+/// Safety: `t` is a live thread.
+unsafe fn wordOf(t: *mut thread) -> *AtomicU64 => borrow mut Ptr.toBorrowMut(t).trace as *mut u64 as *AtomicU64;
+
+/// Safety: LOCK held; `tr` is counted by the caller, who does not use it again.
+unsafe fn dropLocked(tr: *mut Trace) {
+    let r = Ptr.toBorrowMut(tr);
+    r.count -= 1;
+    if (r.count == 0) {
+        KernelHeap {}.deallocate(tr as *mut u8, layoutOf<Trace>());
+        TRACES.fetchSubWith(1, Ordering.Relaxed);
+    }
+}
+
+/// Safety: `tr` is counted by the caller, who does not use it again.
+unsafe fn drop_(tr: *mut Trace) {
+    let s = spin_lock_irqsave(lock());
+    dropLocked(tr);
+    spin_unlock_irqrestore(lock(), s);
+}
+
+/// Takes `tr` off the list.
+/// Safety: LOCK held; the caller counts it too.
+unsafe fn unlist(tr: *mut Trace) {
+    var at = borrow mut ALL as *mut *mut Trace;
+    while (!at.read().isNull()) {
+        let here = at.read();
+        if (here == tr) {
+            at.write(Ptr.toBorrow(here as *Trace).next);
+            dropLocked(tr);
+            return;
+        }
+        at = borrow mut Ptr.toBorrowMut(here).next as *mut *mut Trace;
+    }
+}
+
+/// The caller's own Trace, counted, or null when nobody traces it. One whose tracer let go is given up here.
+/// Safety: `me` is the caller.
+unsafe fn mine(me: *mut thread) -> *mut Trace {
+    if (Ptr.toBorrow(wordOf(me)).loadWith(LoadOrdering.Acquire) <= GONE) {
+        return 0 as *mut Trace;
+    }
+    let s = spin_lock_irqsave(lock());
+    let word = Ptr.toBorrow(wordOf(me)).loadWith(LoadOrdering.Relaxed);
+    var tr = if (word <= GONE) 0 as *mut Trace else word as usize as *mut Trace;
+    if (!tr.isNull()) {
+        if (Ptr.toBorrow(tr as *Trace).tracer.isNull()) {
+            Ptr.toBorrow(wordOf(me)).storeWith(0, StoreOrdering.Release);
+            dropLocked(tr);
+            tr = 0 as *mut Trace;
+        } else {
+            let held = Ptr.toBorrowMut(tr);
+            held.count += 1;
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return tr;
+}
+
+/// Lets go of a thread: it goes on, untraced from its next hook.
+/// Safety: LOCK held, `tr` on the list. The tracer is handed back to be put once LOCK is free.
+unsafe fn letGo(tr: *mut Trace) -> *mut process {
+    let r = Ptr.toBorrowMut(tr);
+    let tracer = r.tracer;
+    r.tracer = 0 as *mut process;
+    r.report = false;
+    if (r.state == STOPPED || r.state == LISTENING) {
+        r.state = RUNNING;
+    }
+    unlist(tr);
+    return tracer;
+}
+
+// --- starting ---
+
+/// A Trace of `t` for `tracer`, not yet anyone's: null without memory.
+/// Safety: both are live.
+unsafe fn make(t: *mut thread, tracer: *mut process, seized: bool, options: u32) -> *mut Trace {
+    match (KernelHeap {}.allocate(layoutOf<Trace>())) {
+        Ok(p) => {
+            let tr = p as *mut Trace;
+            let th = Ptr.toBorrow(t as *thread);
+            let proc = Ptr.toBorrow(th.proc as *process);
+            tr.write(
+                Trace {
+                    next: 0 as *mut Trace, count: 2, tracer: tracer, thread: t, proc: th.proc, parent: proc.parent,
+                    tid: th.user_tid, pid: proc.pid, group: proc.pgid, uid: proc.cred.ruid, options: options, state: RUNNING,
+                    seized: seized, born: false, report: false, code: 0, message: 0, hasInfo: false, info: NO_INFO,
+                    phase: PHASE_NONE, nr: ~0u64, how: GO, signal: 0, changed: false, tls: 0, interrupt: false,
+                    leftGroup: false, kept: IN_CALL, frame: 0 as *mut void, job: JOB_NONE, jobAddress: 0,
+                    jobBuffer: 0 as *mut u8, jobLength: 0, jobAnswer: 0, regs: [0; 34],
+                },
+            );
+            TRACES.fetchAddWith(1, Ordering.Relaxed);
+            return tr;
+        }
+        Err(_) => { return 0 as *mut Trace; }
+    }
+}
+
+/// Puts `tr` on its thread and on the list, unless somebody traces the thread or it is leaving.
+/// Safety: `tr` is `make`'s; the thread's process's lock is held, or the thread has not run.
+unsafe fn begin(tr: *mut Trace) -> bool {
+    let r = Ptr.toBorrowMut(tr);
+    let s = spin_lock_irqsave(lock());
+    if (!QUEUE_READY) {
+        waitqueue_init(queue(), "ptrace\0".ptr as *CChar);
+        QUEUE_READY = true;
+    }
+    let word = Ptr.toBorrow(wordOf(r.thread));
+    let had = word.loadWith(LoadOrdering.Relaxed);
+    var free = had == 0;
+    if (had > GONE && Ptr.toBorrow(had as usize as *Trace).tracer.isNull()) {
+        dropLocked(had as usize as *mut Trace); // its last tracer let go, and it has not noticed
+        free = true;
+    }
+    if (free) {
+        process_get(r.tracer);
+        r.next = ALL;
+        ALL = tr;
+        word.storeWith(tr as usize as u64, StoreOrdering.Release);
+    } else {
+        r.count = 1;
+        dropLocked(tr);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return free;
+}
+
+/// The caller asks its parent to trace it.
+/// Safety: in a user thread.
+@export("trace_me")
+unsafe fn traceMe() -> i32 {
+    let me = thread_current();
+    let p = process_current();
+    let self_ = Ptr.toBorrowMut(p);
+    let plock = borrow mut self_.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(plock);
+    let parent = self_.parent;
+    if (!parent.isNull()) {
+        process_get(parent);
+    }
+    spin_unlock_irqrestore(plock, s);
+    if (parent.isNull()) {
+        return -EPERM;
+    }
+    let tr = make(me, parent, false, 0);
+    let rc = if (tr.isNull()) -ENOMEM else if (begin(tr)) 0 else -EPERM;
+    process_put(parent);
+    return rc;
+}
+
+/// Whether the caller may trace `p`: Linux's rule for it, which is /proc's P5 (procfs.cee's mayInspect) and that `p`
+/// holds no privilege the caller does not.
+/// Safety: `p` is held.
+unsafe fn allowed(p: *mut process) -> bool {
+    let me = Ptr.toBorrow(process_current() as *process);
+    let its = Ptr.toBorrowMut(p);
+    if (p == process_current() || its.pers != me.pers || process_is_init(p)) {
+        return false; // a native program's calls and registers mean something else, and init ends the system
+    }
+    if (cred_has(borrow me.cred as *credentials, PRIV_PROC)) {
+        return true;
+    }
+    let plock = borrow mut its.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(plock);
+    let uid = me.cred.euid;
+    let gid = me.cred.egid;
+    let t = borrow its.cred;
+    let same = uid == t.ruid && uid == t.euid && uid == t.suid && gid == t.rgid && gid == t.egid && gid == t.sgid &&
+        (t.privs & ~me.cred.privs) == 0;
+    let dumpable = its.dumpable != 0;
+    spin_unlock_irqrestore(plock, s);
+    return same && dumpable;
+}
+
+/// The caller traces thread `tid` of `p`. Seized, the thread runs on; otherwise it gets a SIGSTOP.
+/// Safety: `p` is held by the caller.
+@export("trace_attach")
+unsafe fn attach(p: *mut process, tid: u32, seized: bool, options: u32) -> i32 {
+    if ((options & ~OPTIONS) != 0) {
+        return -EIO;
+    }
+    if (!allowed(p)) {
+        return -EPERM;
+    }
+    let self_ = Ptr.toBorrowMut(p);
+    let plock = borrow mut self_.lock as *mut spinlock_t;
+    let head = borrow mut self_.threads as *mut list_node;
+    let s = spin_lock_irqsave(plock);
+    var rc = -ESRCH;
+    var node = Ptr.toBorrow(head as *list_node).next;
+    var found = 0 as *mut thread;
+    while (node != head && self_.state == PROCESS_RUNNING) {
+        let t = (node as *mut u8).sub(offsetOf<thread>(proc_link)) as *mut thread;
+        if (Ptr.toBorrow(
+            t as *thread,
+        ).user_tid == tid && Ptr.toBorrow(wordOf(t)).loadWith(LoadOrdering.Acquire) != GONE) {
+            found = t;
+            break;
+        }
+        node = Ptr.toBorrow(node as *list_node).next;
+    }
+    if (!found.isNull()) {
+        let tr = make(found, process_current(), seized, options);
+        rc = if (tr.isNull()) -ENOMEM else if (begin(tr)) 0 else -EPERM;
+    }
+    let stopped = self_.stopped;
+    if (rc == 0 && stopped) {
+        let held = Ptr.toBorrowMut(found);
+        held.sig_must_stop = true; // in its group's stop already: to say so to its tracer
+    }
+    spin_unlock_irqrestore(plock, s);
+    if (rc == 0 && !seized) {
+        sendStop(p, tid);
+    }
+    return rc;
+}
+
+/// SIGSTOP from the caller to thread `tid` of `p`, if it is still there.
+/// Safety: `p` is held.
+unsafe fn sendStop(p: *mut process, tid: u32) {
+    let t = process_find_thread(p, tid);
+    if (!t.isNull()) {
+        let info = fromCaller(SIGSTOP);
+        let _ = signal_send_thread(t, SIGSTOP, borrow info as *Info as *signal_info);
+    }
+}
+
+extern "C" {
+    fn process_find_thread(p: *mut process, tid: u32) -> *mut thread;
+}
+
+/// A signal as the caller would send it.
+/// Safety: in a user thread.
+unsafe fn fromCaller(sig: i32) -> Info =>
+    Info {
+        sig: sig, source: SIGSRC_USER, faultAddr: 0, code: 0, senderPid: Ptr.toBorrow(
+            process_current() as *process,
+        ).pid,
+        senderUid: 0, status: 0,
+    };
+
+/// A new thread or process of a traced one: traced as well where its maker's tracer asked for that. True when it is,
+/// and then its maker says so with trace_made once the new one may run.
+/// Safety: `t` has not run; the caller is making it.
+@export("trace_inherit")
+unsafe fn inherit(t: *mut thread, event: u32) -> bool {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return false;
+    }
+    let r = Ptr.toBorrow(tr as *Trace);
+    var follows = false;
+    if ((r.options & (1u32 << event)) != 0) {
+        let s = spin_lock_irqsave(lock());
+        let tracer = r.tracer;
+        let seized = r.seized;
+        let options = r.options;
+        if (!tracer.isNull()) {
+            process_get(tracer);
+        }
+        spin_unlock_irqrestore(lock(), s);
+        if (!tracer.isNull()) {
+            let its = make(t, tracer, seized, options);
+            if (!its.isNull()) {
+                let made = Ptr.toBorrowMut(its);
+                made.born = true;
+                follows = begin(its);
+            }
+            process_put(tracer);
+        }
+    }
+    drop_(tr);
+    return follows;
+}
+
+// --- stopping ---
+
+/// What a parked thread waits for: its tracer's answer, a job, or its end.
+/// Safety: `arg` is a counted Trace whose thread is the caller.
+@callback
+unsafe fn mayGo(arg: *mut void) -> bool {
+    let r = Ptr.toBorrow(arg as *Trace);
+    let p = Ptr.toBorrow(r.proc as *process);
+    let state = Ptr.toBorrow(borrow r.state as *u32 as *AtomicU32).loadWith(LoadOrdering.Acquire);
+    let job = Ptr.toBorrow(borrow r.job as *u32 as *AtomicU32).loadWith(LoadOrdering.Acquire);
+    return state == RUNNING || job != JOB_NONE || ending(p);
+}
+
+/// Whether the process is on its way out: nothing holds its threads then.
+/// Safety: the two words are read as atomics, as the C writes them.
+fn ending(p: borrow process) -> bool =>
+    unsafe { Ptr.toBorrow(borrow p.kill_sig as *i32 as *AtomicU32).loadWith(LoadOrdering.Acquire) != 0 ||
+        Ptr.toBorrow(borrow p.state as *u32 as *AtomicU32).loadWith(LoadOrdering.Acquire) != PROCESS_RUNNING };
+
+/// Does what the tracer asked for, in the thread's own space and with its own registers live.
+/// Safety: the caller is the Trace's thread, parked; `jobBuffer` is the tracer's until `job` is JOB_NONE again.
+unsafe fn serve(tr: *mut Trace) {
+    let r = Ptr.toBorrowMut(tr);
+    var rc: i32 = 0;
+    if (r.job == JOB_READ) {
+        rc = copy_from_user(r.jobBuffer as *mut void, r.jobAddress, r.jobLength);
+    } else if (r.job == JOB_WRITE) {
+        rc = copy_to_user(r.jobAddress, r.jobBuffer as *void, r.jobLength);
+        var first: u8 = 0;
+        if (rc != 0 && copy_from_user(borrow mut first as *mut u8 as *mut void, r.jobAddress, 1) == 0) { // the page is there now
+            rc = vm_user_poke(Ptr.toBorrow(r.proc as *process).space, r.jobAddress, r.jobBuffer as *void, r.jobLength);
+        }
+    } else if (r.job == JOB_FPU_READ) {
+        rc = if (arch_user_fpu_image_save(r.jobBuffer as *mut void)) 0 else -EIO;
+    } else if (r.job == JOB_FPU_WRITE) {
+        rc = if (arch_user_fpu_image_restore(r.jobBuffer as *void)) 0 else -EIO;
+    }
+    let s = spin_lock_irqsave(lock());
+    r.jobAnswer = rc;
+    r.job = JOB_NONE;
+    spin_unlock_irqrestore(lock(), s);
+    wake();
+}
+
+/// Tells the tracer: SIGCHLD, and its waits look again.
+/// Safety: `tracer` is held by the caller, who gives it up here; no lock is held.
+unsafe fn tell(tracer: *mut process, tid: u32, cause: u32, status: i32) {
+    let info = Info {
+        sig: SIGCHLD, source: SIGSRC_CHILD, faultAddr: 0, code: cause, senderPid: tid, senderUid: 0, status: status,
+    };
+    let _ = signal_send(tracer, SIGCHLD, borrow info as *Info as *signal_info);
+    let _ = waitqueue_wake_all(borrow mut Ptr.toBorrowMut(tracer).child_wq as *mut waitqueue);
+    process_put(tracer);
+}
+
+const CLD_TRAPPED: u32 = 4;
+
+/// The thread stops with `code` and sleeps until its tracer answers. False when nobody traces it any more, or it is
+/// being ended: it goes on as if there had been no stop. The caller holds nothing; the return from a page fault comes
+/// here with interrupts off, and what the tracer asks for sleeps and reaches other CPUs.
+/// Safety: `tr` is `mine`'s; its `kept` and `frame` are the thread's registers now.
+unsafe fn stop(tr: *mut Trace, code: u32, message: u64, info: *Info, phase: u32) -> bool {
+    let on = arch_irq_enabled();
+    arch_irq_enable();
+    let answered = stands(tr, code, message, info, phase);
+    if (!on) {
+        arch_irq_disable();
+    }
+    return answered;
+}
+
+/// Safety: stop's, interrupts on.
+unsafe fn stands(tr: *mut Trace, code: u32, message: u64, info: *Info, phase: u32) -> bool {
+    let r = Ptr.toBorrowMut(tr);
+    let regs = borrow mut r.regs as *mut [u64; 34] as *mut u64 as *mut arch_user_regs;
+    if (r.frame.isNull()) {
+        return false; // traced since it entered the kernel, and not yet at a place that knows its registers
+    }
+    if (r.kept == IN_CALL) {
+        arch_user_regs_from_syscall(r.frame as *void, regs);
+    } else if (r.kept == IN_TRAP) {
+        arch_user_regs_from_trap(r.frame as *arch_trap_frame, regs);
+    } else {
+        copyRegs(r.frame as *u64, borrow mut r.regs as *mut [u64; 34] as *mut u64);
+    }
+    if (cfg("ARCH_X86_64")) {
+        if (phase == PHASE_ENTRY || phase == PHASE_SECCOMP) {
+            // A call not made yet has its number aside and -ENOSYS for an answer, which stands if there is to be none.
+            arch_user_regs_set_result(regs, -38);
+        }
+    }
+    if (Ptr.toBorrow(r.thread as *thread).single_step) {
+        arch_user_regs_step(regs, false);
+        r.changed = true;
+        putRegs(tr);
+    }
+    r.tls = arch_get_tls_base() as u64;
+
+    let s = spin_lock_irqsave(lock());
+    let tracer = r.tracer;
+    if (tracer.isNull() || ending(Ptr.toBorrow(r.proc as *process))) {
+        spin_unlock_irqrestore(lock(), s);
+        return false;
+    }
+    process_get(tracer);
+    r.code = code;
+    r.message = message;
+    r.hasInfo = !info.isNull();
+    r.info = if (info.isNull()) NO_INFO else info.read();
+    r.phase = phase;
+    r.signal = 0;
+    r.how = GO;
+    r.changed = false;
+    r.group = Ptr.toBorrow(r.proc as *process).pgid;
+    r.uid = Ptr.toBorrow(r.proc as *process).cred.ruid;
+    r.report = true;
+    setState(tr, STOPPED);
+    spin_unlock_irqrestore(lock(), s);
+    tell(tracer, r.tid, CLD_TRAPPED, truncate<i32>(code & 0x7f));
+
+    while (true) {
+        wait_floor_until(queue(), mayGo, tr as *mut void);
+        if (r.job != JOB_NONE) {
+            serve(tr);
+            continue;
+        }
+        break;
+    }
+    let s2 = spin_lock_irqsave(lock());
+    let answered = r.state == RUNNING;
+    setState(tr, RUNNING);
+    r.report = false;
+    r.phase = PHASE_NONE;
+    spin_unlock_irqrestore(lock(), s2);
+    if (answered && r.changed) {
+        arch_set_tls_base(r.tls as usize);
+        putRegs(tr);
+    }
+    return answered;
+}
+
+/// Safety: LOCK held.
+unsafe fn setState(tr: *mut Trace, state: u32) {
+    Ptr.toBorrow(
+        borrow mut Ptr.toBorrowMut(tr).state as *mut u32 as *AtomicU32,
+    ).storeWith(state, StoreOrdering.Release);
+}
+
+/// A struct arch_user_regs in words: x86-64's sixteen registers, rip and rflags; AArch64's x0 to x30, sp, pc and pstate.
+fn regsWords() -> usize {
+    if (cfg("ARCH_X86_64")) {
+        return 18;
+    }
+    return 34;
+}
+
+/// Safety: both are a struct arch_user_regs.
+unsafe fn copyRegs(from: *u64, to: *mut u64) {
+    for (i in 0..regsWords()) {
+        to.add(i).write(from.add(i).read());
+    }
+}
+
+/// The Trace's registers back to where the thread will load them from.
+/// Safety: the caller is the Trace's thread, its `frame` still its self_.
+unsafe fn putRegs(tr: *mut Trace) {
+    let r = Ptr.toBorrowMut(tr);
+    let regs = borrow mut r.regs as *mut [u64; 34] as *mut u64 as *mut arch_user_regs;
+    arch_user_regs_sanitize(regs);
+    if (r.kept == IN_CALL) {
+        arch_user_regs_to_syscall(r.frame, regs as *arch_user_regs);
+    } else if (r.kept == IN_TRAP) {
+        arch_user_regs_to_trap(r.frame as *mut arch_trap_frame, regs as *arch_user_regs);
+    } else {
+        copyRegs(borrow mut r.regs as *mut [u64; 34] as *mut u64 as *u64, r.frame as *mut u64);
+    }
+}
+
+// --- the hooks: a thread at its stops ---
+
+/// A stop inside a call or at its ends, with the event's number and what goes with it.
+/// Safety: `tr` is `mine`'s, in a call the dispatcher told `atCall` about.
+unsafe fn eventStop(tr: *mut Trace, event: u32, message: u64) {
+    let r = Ptr.toBorrow(tr as *Trace);
+    if (stop(tr, SIGTRAP | event << 8, message, 0 as *Info, PHASE_NONE)) {
+        injected(r.signal);
+    }
+}
+
+/// The signal a tracer gave with its answer, where the stop was none's delivery: the thread gets it like any other.
+/// Safety: in the traced thread.
+unsafe fn injected(sig: i32) {
+    if (sig > 0) {
+        let info = fromCaller(sig);
+        let _ = signal_send_thread(thread_current(), sig, borrow info as *Info as *signal_info);
+    }
+}
+
+/// Where the thread's registers are, for the stops to come: a call's frame, or a trap's.
+/// Safety: `frame` is the caller's, good until it leaves the kernel.
+@export("trace_at")
+unsafe fn at(frame: *mut void, isCall: bool) {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    r.frame = frame;
+    r.kept = if (isCall) IN_CALL else IN_TRAP;
+    if (!isCall) {
+        r.nr = ~0u64;
+    }
+    drop_(tr);
+}
+
+/// The words of a struct arch_user_regs that hold a call's six arguments.
+fn argumentAt(i: usize) -> usize {
+    if (cfg("ARCH_X86_64")) {
+        return if (i == 0) 5 else if (i == 1) 4 else if (i == 2) 3 else if (i == 3) 10 else if (i == 4) 8 else 9;
+    }
+    return i;
+}
+
+/// A call begins: the tracer that asked to see calls does, and may change its number (~0 for none at all) and its
+/// arguments. False when there is to be no call: its answer is in `answer`.
+/// Safety: the dispatcher's: `me` is the caller, `args` its own six words, `frame` its registers.
+@export("trace_call")
+unsafe fn callBegins(me: *mut thread, nr: *mut u64, args: *mut u64, frame: *mut void, answer: *mut i64) -> bool {
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return true;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    r.frame = frame;
+    r.kept = IN_CALL;
+    r.nr = nr.read();
+    var goes = true;
+    if (r.how == GO_TO_CALL) {
+        goes = changedCall(
+            tr,
+            PHASE_ENTRY,
+            SIGTRAP | (if ((r.options & OPTION_SYSGOOD) != 0) 0x80u32 else 0),
+            0,
+            nr,
+            args,
+            answer,
+        );
+    }
+    drop_(tr);
+    return goes;
+}
+
+/// A stop at a call's start, and what the tracer made of the call.
+/// Safety: as callBegins; `tr` is `mine`'s.
+unsafe fn changedCall(
+    tr: *mut Trace,
+    phase: u32,
+    code: u32,
+    message: u64,
+    nr: *mut u64,
+    args: *mut u64,
+    answer: *mut i64,
+) -> bool {
+    let r = Ptr.toBorrowMut(tr);
+    if (!stop(tr, code, message, 0 as *Info, phase)) {
+        return true;
+    }
+    nr.write(r.nr);
+    if (r.changed) {
+        for (i in 0..6usize) {
+            args.add(i).write(r.regs[argumentAt(i)]);
+        }
+    }
+    injected(r.signal);
+    if (truncate<u32>(r.nr) == ~0u32) { // no call: the answer is what the tracer left for it, or -ENOSYS
+        answer.write(
+            if (r.changed) arch_user_regs_result(
+                borrow mut r.regs as *mut [u64; 34] as *mut u64 as *arch_user_regs,
+            ) else -38,
+        );
+        return false;
+    }
+    return true;
+}
+
+/// A call has ended with `result`, before any signal is looked at: the answer the program gets.
+/// Safety: the dispatcher's.
+@export("trace_call_end")
+unsafe fn callEnds(me: *mut thread, frame: *mut void, result: i64) -> i64 {
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return result;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    r.frame = frame;
+    r.kept = IN_CALL;
+    var answer = result;
+    if (r.how == GO_TO_CALL) {
+        arch_user_regs_set_result_in_frame(frame, result);
+        if (stop(tr, SIGTRAP | (if ((r.options & OPTION_SYSGOOD) != 0) 0x80u32 else 0), 0, 0 as *Info, PHASE_EXIT)) {
+            injected(r.signal);
+            answer = arch_user_regs_result_in_frame(frame as *void);
+        }
+    }
+    drop_(tr);
+    return answer;
+}
+
+extern "C" {
+    fn arch_user_regs_set_result_in_frame(frame: *mut void, v: i64);
+    fn arch_user_regs_result_in_frame(frame: *void) -> i64;
+}
+
+/// The last thing before the thread goes back to user mode: a tracer that asked for one instruction gets it. What
+/// `frame` holds is what the thread will run with.
+/// Safety: as `at`.
+@export("trace_leaves")
+unsafe fn leaves(frame: *mut void, isCall: bool) {
+    let me = thread_current();
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    if (r.how == GO_ONE_STEP) {
+        r.frame = frame;
+        r.kept = if (isCall) IN_CALL else IN_TRAP;
+        let regs = borrow mut r.regs as *mut [u64; 34] as *mut u64 as *mut arch_user_regs;
+        if (isCall) {
+            arch_user_regs_from_syscall(frame as *void, regs);
+        } else {
+            arch_user_regs_from_trap(frame as *arch_trap_frame, regs);
+        }
+        let held = Ptr.toBorrowMut(me);
+        held.single_step = true;
+        arch_user_regs_step(regs, true);
+        putRegs(tr);
+        r.how = GO;
+    }
+    drop_(tr);
+}
+
+/// A filter's SECCOMP_RET_TRACE: true when a tracer that asked for it saw the call, which then goes as it left it.
+/// Safety: as callBegins.
+@export("trace_seccomp")
+unsafe fn filtered(
+    me: *mut thread,
+    message: u32,
+    nr: *mut u64,
+    args: *mut u64,
+    answer: *mut i64,
+    goes: *mut bool,
+) -> bool {
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return false;
+    }
+    let asked = (Ptr.toBorrow(tr as *Trace).options & (1u32 << EVENT_SECCOMP)) != 0;
+    if (asked) {
+        goes.write(changedCall(tr, PHASE_SECCOMP, SIGTRAP | EVENT_SECCOMP << 8, message as u64, nr, args, answer));
+    }
+    drop_(tr);
+    return asked;
+}
+
+/// The caller made the process or thread `id`, which is traced too (trace_inherit).
+/// Safety: in the maker's call.
+@export("trace_made")
+unsafe fn made(event: u32, id: u32) {
+    let tr = mine(thread_current());
+    if (!tr.isNull()) {
+        eventStop(tr, event, id as u64);
+        drop_(tr);
+    }
+}
+
+/// The caller runs a new program: it was thread `was` and is the process's first now.
+/// Safety: at the end of a successful exec.
+@export("trace_exec")
+unsafe fn executed(was: u32) {
+    let me = thread_current();
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    let s = spin_lock_irqsave(lock());
+    r.tid = r.pid;
+    // The process's old first thread, if it left before: this one has its place.
+    var node = ALL;
+    while (!node.isNull()) {
+        let other = Ptr.toBorrow(node as *Trace);
+        let next = other.next;
+        if (node != tr && other.proc == r.proc && other.state == LEFT) {
+            let old = letGo(node);
+            if (old == r.tracer) {
+                process_put(old); // `tr` holds one more, so this is not the last
+            }
+        }
+        node = next;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if ((r.options & (1u32 << EVENT_EXEC)) != 0) {
+        eventStop(tr, EVENT_EXEC, was as u64);
+    } else if (!r.seized) {
+        let info = fromCaller(truncate<i32>(SIGTRAP));
+        let _ = signal_send_thread(me, truncate<i32>(SIGTRAP), borrow info as *Info as *signal_info);
+    }
+    drop_(tr);
+}
+
+/// A signal is about to reach the thread: what its tracer makes of it, 0 for none.
+/// Safety: signal_deliver's: `info` is the signal's, the caller's self_.
+@export("trace_signal")
+unsafe fn signalled(sig: i32, info: *mut signal_info) -> i32 {
+    let me = thread_current();
+    let tr = mine(me);
+    if (tr.isNull() || sig == SIGKILL) {
+        if (!tr.isNull()) {
+            drop_(tr);
+        }
+        return sig;
+    }
+    let r = Ptr.toBorrow(tr as *Trace);
+    var now = sig;
+    if (stop(tr, truncate<u32>(sig), 0, info as *Info, PHASE_NONE)) {
+        now = r.signal;
+        if (now > 0 && now != sig) {
+            (info as *mut Info).write(fromTracer(tr, now));
+        } else if (now > 0) {
+            (info as *mut Info).write(r.info);
+        }
+        if (now > 0 && (signal_blocked() >> (now - 1) & 1) != 0) {
+            let _ = signal_send_thread(me, now, info as *signal_info); // it waits like any other
+            now = 0;
+        }
+    }
+    drop_(tr);
+    return now;
+}
+
+/// Safety: `tr` is counted by the caller.
+unsafe fn fromTracer(tr: *mut Trace, sig: i32) -> Info {
+    let s = spin_lock_irqsave(lock());
+    let tracer = Ptr.toBorrow(tr as *Trace).tracer;
+    let pid = if (tracer.isNull()) 0u32 else Ptr.toBorrow(tracer as *process).pid;
+    spin_unlock_irqrestore(lock(), s);
+    return Info { sig: sig, source: SIGSRC_USER, faultAddr: 0, code: 0, senderPid: pid, senderUid: 0, status: 0 };
+}
+
+/// The thread has something to look at (its sig_must_stop): a tracer's wish that it stop now. True when it did.
+/// Safety: signal_deliver's.
+@export("trace_interrupted")
+unsafe fn interrupted() -> bool {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return false;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    let asked = r.interrupt;
+    r.interrupt = false;
+    if (asked) {
+        let held = Ptr.toBorrowMut(r.thread);
+        held.sig_must_stop = false;
+        eventStop(tr, EVENT_STOP, 0);
+    }
+    drop_(tr);
+    return asked;
+}
+
+/// The process is stopped by `sig` and this thread parks for it: a traced one is its tracer's to let go. True when its
+/// tracer saw it, false when it is to park like any other.
+/// Safety: process_stop_park's.
+@export("trace_group_stop")
+unsafe fn groupStop(sig: i32) -> bool {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return false;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    let code = truncate<u32>(sig) | (if (r.seized) EVENT_STOP << 8 else 0);
+    let seen = stop(tr, code, 0, 0 as *Info, PHASE_NONE);
+    if (seen) {
+        r.leftGroup = Ptr.toBorrow(r.proc as *process).stopped;
+        injected(r.signal);
+    }
+    drop_(tr);
+    return seen;
+}
+
+/// Whether the tracer let this thread run on although its process is stopped.
+/// Safety: signal_deliver's, in a stopped process.
+@export("trace_runs_on")
+unsafe fn runsOn() -> bool {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return false;
+    }
+    let left = Ptr.toBorrow(tr as *Trace).leftGroup;
+    drop_(tr);
+    return left;
+}
+
+/// The process goes on after a stop: its threads whose tracers listen for that stop once more to say so.
+/// Safety: no lock is held; `p` is held.
+@export("trace_group_goes")
+unsafe fn groupGoes(p: *mut process) {
+    if (TRACES.loadWith(LoadOrdering.Relaxed) == 0) {
+        return;
+    }
+    let s = spin_lock_irqsave(lock());
+    var at = ALL;
+    while (!at.isNull()) {
+        let r = Ptr.toBorrowMut(at);
+        if (r.proc == p) {
+            r.leftGroup = false;
+            if (r.state == LISTENING) {
+                r.interrupt = true;
+                let held = Ptr.toBorrowMut(r.thread);
+                held.sig_must_stop = true;
+                setState(at, RUNNING);
+            }
+        }
+        at = r.next;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    wake();
+}
+
+/// A new thread before its first instruction, with the registers it will start with: a traced one stops here.
+/// Safety: user_thread_main's; `regs` is its self_.
+@export("trace_first")
+unsafe fn first(regs: *mut arch_user_regs) {
+    let me = thread_current();
+    let tr = mine(me);
+    if (tr.isNull()) {
+        return;
+    }
+    let r = Ptr.toBorrowMut(tr);
+    if (!r.born) { // somebody found it before it ran: it was not to stop, or has a SIGSTOP waiting
+        drop_(tr);
+        return;
+    }
+    r.frame = regs as *mut void;
+    r.kept = IN_REGS;
+    var info = fromTracer(tr, SIGSTOP);
+    info.senderPid = 0;
+    let seen = if (r.seized) stop(tr, SIGTRAP | EVENT_STOP << 8, 0, 0 as *Info, PHASE_NONE)
+        else stop(tr, truncate<u32>(SIGSTOP), 0, borrow info as *Info, PHASE_NONE);
+    if (seen) {
+        injected(r.signal);
+        if (r.how == GO_ONE_STEP) {
+            let held = Ptr.toBorrowMut(me);
+            held.single_step = true;
+            arch_user_regs_step(regs, true);
+            r.how = GO;
+        }
+    }
+    r.frame = 0 as *mut void; // it is on the stack of a function that does not return
+    drop_(tr);
+}
+
+/// The thread is about to end with `status`.
+/// Safety: in the thread, which holds nothing.
+@export("trace_ending")
+unsafe fn endingHook(status: i32) {
+    let tr = mine(thread_current());
+    if (tr.isNull()) {
+        return;
+    }
+    if ((Ptr.toBorrow(tr as *Trace).options & (1u32 << EVENT_EXIT)) != 0) {
+        eventStop(tr, EVENT_EXIT, truncate<u32>(status) as u64);
+    }
+    drop_(tr);
+}
+
+/// The thread's last hook: nobody can trace it from here. Its tracer hears of the end of a thread, and of a process's
+/// first thread when the process is gone (trace_process_gone).
+/// Safety: in the thread, past its last stop.
+@export("trace_gone")
+unsafe fn gone(me: *mut thread, status: i32) {
+    let s = spin_lock_irqsave(lock());
+    let word = Ptr.toBorrow(wordOf(me)).loadWith(LoadOrdering.Relaxed);
+    Ptr.toBorrow(wordOf(me)).storeWith(GONE, StoreOrdering.Release);
+    var tracer = 0 as *mut process;
+    var tid: u32 = 0;
+    if (word > GONE) {
+        let tr = word as usize as *mut Trace;
+        let r = Ptr.toBorrowMut(tr);
+        r.thread = 0 as *mut thread;
+        r.frame = 0 as *mut void;
+        r.uid = Ptr.toBorrow(r.proc as *process).cred.ruid;
+        r.code = truncate<u32>(status);
+        r.job = JOB_NONE;
+        r.jobAnswer = -ESRCH;
+        tid = r.tid;
+        if (r.tid == r.pid) {
+            r.report = false;
+            setState(tr, LEFT);
+        } else {
+            r.report = true;
+            setState(tr, DEAD);
+            tracer = r.tracer;
+            if (!tracer.isNull()) {
+                process_get(tracer);
+            }
+        }
+        dropLocked(tr);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (word > GONE) {
+        wake();
+    }
+    if (!tracer.isNull()) {
+        tell(tracer, tid, 1, status); // CLD_EXITED
+    }
+}
+
+/// The process is gone, with `status`: whoever traced its first thread hears of it, unless its parent did, who hears
+/// anyway; and whatever it traced itself goes on alone, or ends where it had asked for that.
+/// Safety: the reaper's, with no lock held, before the process's parent is told.
+@export("trace_process_gone")
+unsafe fn processGone(p: *mut process, status: i32) {
+    if (TRACES.loadWith(LoadOrdering.Relaxed) == 0) {
+        return;
+    }
+    let uid = Ptr.toBorrow(p as *process).cred.ruid;
+    while (true) {
+        var put = 0 as *mut process;  // a tracer whose hold ends here
+        var told = 0 as *mut process; // one to tell
+        var tid: u32 = 0;
+        var end = 0 as *mut process; // a traced process that is not to outlive `p`
+        let s = spin_lock_irqsave(lock());
+        var at = ALL;
+        while (!at.isNull()) {
+            let r = Ptr.toBorrowMut(at);
+            if (r.proc == p && r.state == LEFT) {
+                r.code = truncate<u32>(status);
+                r.uid = uid;
+                tid = r.tid;
+                if (r.tracer == r.parent) {
+                    put = letGo(at);
+                } else {
+                    r.report = true;
+                    setState(at, DEAD);
+                    told = r.tracer;
+                    process_get(told);
+                }
+                break;
+            }
+            if (r.tracer == p) {
+                if ((r.options & OPTION_EXITKILL) != 0 && !r.thread.isNull()) {
+                    end = r.proc;
+                    process_get(end);
+                }
+                put = letGo(at);
+                break;
+            }
+            at = r.next;
+        }
+        spin_unlock_irqrestore(lock(), s);
+        if (at.isNull()) {
+            return;
+        }
+        wake();
+        if (!told.isNull()) {
+            tell(told, tid, 1, status);
+        }
+        if (!end.isNull()) {
+            process_kill(end, SIGKILL);
+            process_put(end);
+        }
+        if (!put.isNull()) {
+            process_put(put);
+        }
+    }
+}
+
+/// Whether a signal to `p`, or to its thread `t` alone, is for a tracer to see first: it is then queued whatever its
+/// action is.
+/// Safety: `p`'s lock is held.
+@export("trace_wants")
+unsafe fn wants(p: *mut process, t: *mut thread) -> bool {
+    if (TRACES.loadWith(LoadOrdering.Relaxed) == 0) {
+        return false;
+    }
+    if (!t.isNull()) {
+        return Ptr.toBorrow(wordOf(t)).loadWith(LoadOrdering.Acquire) > GONE;
+    }
+    let head = borrow mut Ptr.toBorrowMut(p).threads as *mut list_node;
+    var node = Ptr.toBorrow(head as *list_node).next;
+    while (node != head) {
+        let one = (node as *mut u8).sub(offsetOf<thread>(proc_link)) as *mut thread;
+        if (Ptr.toBorrow(wordOf(one)).loadWith(LoadOrdering.Acquire) > GONE) {
+            return true;
+        }
+        node = Ptr.toBorrow(node as *list_node).next;
+    }
+    return false;
+}
+
+// --- what the tracer asks ---
+
+/// The caller's Trace of thread `tid`, or null. (A thread that left first keeps its number until its process is gone.)
+/// Safety: LOCK held; in a user thread.
+unsafe fn find(tid: u32) -> *mut Trace {
+    let me = process_current();
+    var at = ALL;
+    while (!at.isNull()) {
+        let r = Ptr.toBorrow(at as *Trace);
+        if (r.tid == tid && r.tracer == me && r.state != DEAD && r.state != LEFT) {
+            return at;
+        }
+        at = r.next;
+    }
+    return 0 as *mut Trace;
+}
+
+/// The same one, stopped, or null.
+/// Safety: LOCK held; in a user thread.
+unsafe fn findStopped(tid: u32) -> *mut Trace {
+    let tr = find(tid);
+    return if (tr.isNull() || Ptr.toBorrow(tr as *Trace).state != STOPPED) 0 as *mut Trace else tr;
+}
+
+/// A stopped thread goes on as `how` says, with `sig` (0 for none) in place of the signal it stopped for.
+/// Safety: in a user thread.
+@export("trace_resume")
+unsafe fn resume(tid: u32, how: u32, sig: i32) -> i32 {
+    if (sig < 0 || sig > 64) {
+        return -EIO;
+    }
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    var rc = -ESRCH;
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        rc = 0;
+        if (how == LISTEN) {
+            // Only a seized thread in its group's stop.
+            if (!r.seized || r.code >> 8 != EVENT_STOP) {
+                rc = -EIO;
+            } else if (Ptr.toBorrow(r.proc as *process).stopped) {
+                r.report = false;
+                setState(tr, LISTENING);
+            } else { // it is over already
+                r.interrupt = true;
+                let held = Ptr.toBorrowMut(r.thread);
+                held.sig_must_stop = true;
+                setState(tr, RUNNING);
+            }
+        } else {
+            r.how = how;
+            r.signal = sig;
+            r.report = false;
+            setState(tr, RUNNING);
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (rc == 0) {
+        wake();
+    }
+    return rc;
+}
+
+/// The caller lets a stopped thread go, with `sig` as in trace_resume.
+/// Safety: in a user thread.
+@export("trace_detach")
+unsafe fn detach(tid: u32, sig: i32) -> i32 {
+    if (sig < 0 || sig > 64) {
+        return -EIO;
+    }
+    let s = spin_lock_irqsave(lock());
+    var tr = find(tid);
+    if (!tr.isNull() && Ptr.toBorrow(tr as *Trace).state == RUNNING) {
+        tr = 0 as *mut Trace;
+    }
+    var tracer = 0 as *mut process;
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        r.how = GO;
+        r.signal = sig;
+        r.interrupt = false;
+        tracer = letGo(tr);
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (tracer.isNull()) {
+        return -ESRCH;
+    }
+    wake();
+    process_put(tracer);
+    return 0;
+}
+
+/// A seized thread is to stop as soon as it can.
+/// Safety: in a user thread.
+@export("trace_interrupt")
+unsafe fn interrupt(tid: u32) -> i32 {
+    let s = spin_lock_irqsave(lock());
+    let tr = find(tid);
+    var rc = -ESRCH;
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        rc = if (r.seized) 0 else -EIO;
+        if (rc == 0) {
+            r.interrupt = true;
+            let held = Ptr.toBorrowMut(r.thread);
+            held.sig_must_stop = true;
+            if (r.state == LISTENING) {
+                setState(tr, RUNNING);
+            }
+            let _ = sched_wake(r.thread);
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    wake();
+    return rc;
+}
+
+/// Which events a stopped thread's tracer wants to hear of.
+/// Safety: in a user thread.
+@export("trace_options")
+unsafe fn setOptions(tid: u32, options: u32) -> i32 {
+    if ((options & ~OPTIONS) != 0) {
+        return -22;
+    }
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    if (!tr.isNull()) {
+        let held = Ptr.toBorrowMut(tr);
+        held.options = options;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return if (tr.isNull()) -ESRCH else 0;
+}
+
+/// What a stop was: trace_stop_of's answer, as lxptrace.cee reads it.
+struct StopNow {
+    code: u32;
+    phase: u32;
+    message: u64;
+    hasInfo: u32;
+    reserved: u32;
+    info: Info;
+}
+
+/// Safety: in a user thread; `out` is a StopNow.
+@export("trace_stop_of")
+unsafe fn stopOf(tid: u32, out: *mut void) -> i32 {
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrow(tr as *Trace);
+        (out as *mut StopNow).write(
+            StopNow {
+                code: r.code, phase: r.phase, message: r.message, hasInfo: if (r.hasInfo) 1 else 0, reserved: 0,
+                info: r.info,
+            },
+        );
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return if (tr.isNull()) -ESRCH else 0;
+}
+
+/// Another account of the signal a thread stopped for.
+/// Safety: in a user thread; `info` is an Info.
+@export("trace_set_info")
+unsafe fn setInfo(tid: u32, info: *void) -> i32 {
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    var rc = -ESRCH;
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        rc = if (r.hasInfo) 0 else -22;
+        if (rc == 0) {
+            r.info = (info as *Info).read();
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return rc;
+}
+
+/// A stopped thread's registers (a struct arch_user_regs), its thread pointer and the number of the call it is in, read
+/// or written.
+/// Safety: in a user thread; `regs` holds a struct arch_user_regs.
+@export("trace_registers")
+unsafe fn registers(tid: u32, regs: *mut u64, tls: *mut u64, nr: *mut u64, write: bool) -> i32 {
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        if (write) {
+            copyRegs(regs as *u64, borrow mut r.regs as *mut [u64; 34] as *mut u64);
+            r.tls = tls.read();
+            r.nr = nr.read();
+            r.changed = true;
+            if (r.phase == PHASE_NONE && truncate<u32>(r.nr) == ~0u32) {
+                let held = Ptr.toBorrowMut(r.thread);
+                held.syscall_nr = SIGNAL_NO_RESTART;
+            }
+        } else {
+            copyRegs(borrow mut r.regs as *mut [u64; 34] as *mut u64 as *u64, regs);
+            tls.write(r.tls);
+            nr.write(r.nr);
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return if (tr.isNull()) -ESRCH else 0;
+}
+
+/// A stopped thread does a job for the caller, which waits for it: the buffer is the caller's all that time.
+/// Safety: in a user thread; `buffer` holds `length` bytes of the kernel's.
+unsafe fn have(tid: u32, job: u32, address: u64, buffer: *mut u8, length: usize) -> i32 {
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    var free = false;
+    if (!tr.isNull()) {
+        let r = Ptr.toBorrowMut(tr);
+        free = r.job == JOB_NONE; // else another of the caller's threads asks the same one
+        if (free) {
+            r.count += 1;
+            r.jobAddress = address;
+            r.jobBuffer = buffer;
+            r.jobLength = length;
+            r.jobAnswer = -ESRCH;
+            Ptr.toBorrow(borrow mut r.job as *mut u32 as *AtomicU32).storeWith(job, StoreOrdering.Release);
+        }
+    }
+    spin_unlock_irqrestore(lock(), s);
+    if (!free) {
+        return -ESRCH;
+    }
+    wake();
+    // Not killable: the thread does it before anything else, and its end answers too (`gone`).
+    wait_floor_until(queue(), done, tr as *mut void);
+    let rc = Ptr.toBorrow(tr as *Trace).jobAnswer;
+    drop_(tr);
+    return rc;
+}
+
+/// Safety: `arg` is a counted Trace.
+@callback
+unsafe fn done(arg: *mut void) -> bool =>
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(arg as *mut Trace).job as *mut u32 as *AtomicU32).loadWith(
+        LoadOrdering.Acquire,
+    ) == JOB_NONE;
+
+/// `length` bytes of a stopped thread's memory, at most a page and within one, read into `buffer` or written from it. A
+/// write goes also where the program itself may not (its code, for a breakpoint), into a copy of its self_.
+/// Safety: as have.
+@export("trace_memory")
+unsafe fn memory(tid: u32, address: u64, buffer: *mut u8, length: usize, write: bool) -> i32 =>
+    have(tid, if (write) JOB_WRITE else JOB_READ, address, buffer, length);
+
+/// A stopped thread's vector registers, as a signal frame has them (arch_user_fpu_image_size bytes).
+/// Safety: as have.
+@export("trace_vectors")
+unsafe fn vectors(tid: u32, buffer: *mut u8, write: bool) -> i32 =>
+    have(tid, if (write) JOB_FPU_WRITE else JOB_FPU_READ, 0, buffer, arch_user_fpu_image_size());
+
+/// Whether `tid` is a thread the caller traces that is stopped now.
+/// Safety: in a user thread.
+@export("trace_is_stopped")
+unsafe fn isStopped(tid: u32) -> bool {
+    let s = spin_lock_irqsave(lock());
+    let tr = findStopped(tid);
+    spin_unlock_irqrestore(lock(), s);
+    return !tr.isNull();
+}
+
+/// The pid of whoever traces the first thread of `p`, 0 for nobody.
+/// Safety: `p` is held.
+@export("trace_tracer_of")
+unsafe fn tracerOf(p: *mut process) -> u32 {
+    if (TRACES.loadWith(LoadOrdering.Relaxed) == 0) {
+        return 0;
+    }
+    var pid: u32 = 0;
+    let s = spin_lock_irqsave(lock());
+    var at = ALL;
+    while (!at.isNull()) {
+        let r = Ptr.toBorrow(at as *Trace);
+        if (r.proc == p && r.tid == r.pid && !r.tracer.isNull()) {
+            pid = Ptr.toBorrow(r.tracer as *process).pid;
+        }
+        at = r.next;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return pid;
+}
+
+/// What the caller's wait (process_wait_child, with its `pid` and `flags`) has to tell of the threads `cur` traces: 2
+/// with one's id and real uid in `who` and its status, 1 when there are some it names but none with news, 0 for none. A
+/// stop's status is TRACE_STATUS with Linux's own word; an end's is the kernel's.
+/// Safety: `cur` is the caller's process.
+@export("trace_wait")
+unsafe fn waitFor(cur: *mut process, pid: i32, flags: u32, who: *mut u32, status: *mut i32) -> i32 {
+    if (TRACES.loadWith(LoadOrdering.Relaxed) == 0) {
+        return 0;
+    }
+    var found = 0;
+    let s = spin_lock_irqsave(lock());
+    var at = ALL;
+    while (!at.isNull()) {
+        let r = Ptr.toBorrowMut(at);
+        let named = if ((flags & PROCESS_WAIT_GROUP) != 0) !r.thread.isNull() && r.group == truncate<u32>(pid)
+            else pid <= 0 || r.tid == truncate<u32>(pid);
+        if (r.tracer == cur && named && (r.state != LEFT || r.tracer != r.parent)) {
+            found = 1;
+            if (r.report) {
+                found = 2;
+                who.write(r.tid);
+                who.add(1).write(r.uid);
+                status.write(
+                    if (r.state == DEAD) truncate<i32>(r.code) else truncate<i32>(TRACE_STATUS | r.code << 8 | 0x7f),
+                );
+                if ((flags & PROCESS_WAIT_KEEP) == 0) {
+                    r.report = false;
+                    if (r.state == DEAD) {
+                        let tracer = letGo(at);
+                        spin_unlock_irqrestore(lock(), s);
+                        process_put(tracer);
+                        return found;
+                    }
+                }
+                break;
+            }
+        }
+        at = r.next;
+    }
+    spin_unlock_irqrestore(lock(), s);
+    return found;
+}
+
+/// The bit of a status that says its low 24 bits are Linux's wait word for a traced thread's stop (lxconv.cee).
+const TRACE_STATUS: u32 = 0x40000000;

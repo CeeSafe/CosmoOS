@@ -36,6 +36,7 @@ extern "C" {
         syscall_arg0: u64;
         sig_restore_blocked: bool;
         seccomp: u64;
+        trace: u64;
     }
     // syscall.h's (uapi), errno.h's.
     const COSMO_SYSCALL_MASK_WORDS: u32 = 8;
@@ -66,7 +67,10 @@ extern "C" {
 
 extern "C" {
     /// seccomp.cee: asks the caller's own filters.
-    fn seccomp_enter(me: *mut thread, nr: u64, args: *u64, frame: *void, rc: *mut i64) -> bool;
+    fn seccomp_enter(me: *mut thread, nr: *mut u64, args: *mut u64, frame: *void, rc: *mut i64) -> bool;
+    /// ptrace.cee: a traced thread's call begins, and ends.
+    fn trace_call(me: *mut thread, nr: *mut u64, args: *mut u64, frame: *mut void, answer: *mut i64) -> bool;
+    fn trace_call_end(me: *mut thread, frame: *mut void, result: i64) -> i64;
 }
 
 /// struct syscall_args, built here: ARGS_SIZE, ARGS_A_AT and ARGS_FRAME_AT are its offsets, which the C compiler checks.
@@ -188,7 +192,8 @@ unsafe fn blocksPersonality(p: *mut process, childIsNative: bool) -> bool {
     }
     let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    let filtered = filterInForce(p as *process) || Ptr.toBorrow(thread_current() as *thread).seccomp != 0;
+    let me = thread_current();
+    let filtered = filterInForce(p as *process) || Ptr.toBorrow(me as *thread).seccomp != 0 || isTraced(me);
     spin_unlock_irqrestore(lock, s);
     return filtered;
 }
@@ -237,9 +242,21 @@ fn syscallCount() -> u64 => CALLS.loadWith(LoadOrdering.Relaxed);
 @export("syscall_unknown_count")
 fn syscallUnknownCount() -> u64 => UNKNOWN.loadWith(LoadOrdering.Relaxed);
 
+/// Whether somebody watches this thread's calls (thread.h: 1 is a thread that is leaving).
+/// Safety: `t` is the caller.
+unsafe fn isTraced(t: *mut thread) -> bool =>
+    Ptr.toBorrow(borrow mut Ptr.toBorrowMut(t).trace as *mut u64 as *AtomicU64).loadWith(LoadOrdering.Relaxed) > 1;
+
 /// What the user gets for a call that came to `result`, after whatever signal is due.
 /// Safety: the caller's thread, at the end of a call; `frame` is its saved registers.
-unsafe fn afterCall(frame: *mut void, result: i64) -> i64 {
+unsafe fn afterCall(frame: *mut void, was: i64) -> i64 {
+    var result = was;
+    if (isTraced(thread_current())) {
+        result = trace_call_end(thread_current(), frame, result);
+        arch_user_regs_set_result_in_frame(frame, result);
+        signal_deliver(frame, true); // looks at the tracer's wishes too: a step
+        return arch_user_regs_result_in_frame(frame as *void);
+    }
     // A signal that arrived (or a kill, or an exiting process) is acted on here, on the system-call frame: a handler
     // frame, a restart of an interrupted call, or the end of the process. The result register is set first so the
     // frame the handler returns into carries it. A temporary mask (ppoll's) ends here too, whether or not a signal came:
@@ -275,19 +292,45 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
     let proc = Ptr.toBorrowMut(p);
     proc.syscalls = proc.syscalls + 1;
 
-    // The filters a Linux program put on itself, asked of every number, one the kernel does not have among them, as Linux
-    // does. A trap's signal is delivered here: the call it stopped is over.
+    // A tracer sees the call first, then the filters a Linux program put on itself, asked of every number, one the kernel
+    // does not have among them: Linux's order. Both may answer it themselves, and a tracer may change it.
     let me = thread_current();
-    if (Ptr.toBorrow(borrow mut Ptr.toBorrowMut(me).seccomp as *mut u64 as *AtomicU64).loadWith(LoadOrdering.Relaxed) !=
-        0) {
+    if (isTraced(me) || Ptr.toBorrow(borrow mut Ptr.toBorrowMut(me).seccomp as *mut u64 as *AtomicU64).loadWith(
+        LoadOrdering.Relaxed,
+    ) != 0) {
+        var call = nr;
+        var given: [u64; 6] = [0; 6];
+        for (i in 0..6usize) {
+            given[i] = args.add(i).read();
+        }
         var answer: i64 = 0;
-        if (!seccomp_enter(me, nr, args, frame as *void, borrow mut answer as *mut i64)) {
-            let caller = Ptr.toBorrowMut(me);
-            caller.syscall_nr = nr;
+        if (!trace_call(
+            me,
+            borrow mut call as *mut u64,
+            borrow mut given as *mut [u64; 6] as *mut u64,
+            frame,
+            borrow mut answer as *mut i64,
+        ) ||
+            !seccomp_enter(
+                me,
+                borrow mut call as *mut u64,
+                borrow mut given as *mut [u64; 6] as *mut u64,
+                frame as *void,
+                borrow mut answer as *mut i64,
+            )) {
+            let w1 = Ptr.toBorrowMut(me);
+            w1.syscall_nr = nr;
             return afterCall(frame, answer);
         }
+        return perform(p, call, borrow given as *[u64; 6] as *u64, frame);
     }
+    return perform(p, nr, args, frame);
+}
 
+/// Makes the call, after what may have changed it.
+/// Safety: as syscallDispatch.
+unsafe fn perform(p: *mut process, nr: u64, args: *u64, frame: *mut void) -> i64 {
+    let proc = Ptr.toBorrowMut(p);
     let pers = Ptr.toBorrow(proc.pers);
     if (nr >= pers.count as u64 || handlerOf(pers, nr).read().isNull()) {
         UNKNOWN.fetchAddWith(1, Ordering.Relaxed);
@@ -301,7 +344,7 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
         cText(mut line, pers.name);
         line.text(")");
         KernelLog.send(LogLevel.Debug, line);
-        return -ENOSYS as i64;
+        return if (isTraced(thread_current())) afterCall(frame, -ENOSYS as i64) else -ENOSYS as i64;
     }
 
     // The filter (docs/kernel/security/design.md §1f), asked only of calls that exist. A filter takes away authority

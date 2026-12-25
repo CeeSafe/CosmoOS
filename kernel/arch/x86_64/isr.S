@@ -21,9 +21,14 @@
  * remembering the decision for the exit. Nothing on that path may
  * schedule or deliver signals (x86_trap_paranoid). Documented in
  * docs/kernel/arch/design.md and invariants I-ARCH-7, I-ARCH-15.
+ *
+ * A #DB from ring 3 (a tracer's single step) is in no such window, and its
+ * signal must reach the program before the next instruction does: isr_debug
+ * moves its frame to the thread's kernel stack and takes the common path.
  */
 
 #define MSR_GS_BASE 0xC0000101
+#define PERCPU_KERNEL_STACK_TOP 8   /* asserted in kernel/percpu.h */
 
     .section .text, "ax", @progbits
 
@@ -40,7 +45,9 @@ x86_isr_stubs:
     pushq $0
     .endif
     pushq $vec
-    .if vec == 1 || vec == 2 || vec == 8 || vec == 18
+    .if vec == 1
+    jmp isr_debug
+    .elseif vec == 2 || vec == 8 || vec == 18
     jmp isr_paranoid
     .else
     jmp isr_common
@@ -48,6 +55,28 @@ x86_isr_stubs:
     .set vec, vec + 1
     .endr
     .size x86_isr_stubs, . - x86_isr_stubs
+
+    /* The stub's vector and error code, then rip, cs, rflags, rsp and ss,
+     * on the debug IST stack. The kernel stack is empty: ring 3 was running. */
+    .type isr_debug, @function
+isr_debug:
+    testb $3, 24(%rsp)
+    jz isr_paranoid
+    swapgs
+    pushq %rax
+    movq %rsp, %rax
+    movq %gs:PERCPU_KERNEL_STACK_TOP, %rsp
+    pushq 56(%rax)              /* ss */
+    pushq 48(%rax)
+    pushq 40(%rax)
+    pushq 32(%rax)
+    pushq 24(%rax)              /* rip */
+    pushq 16(%rax)
+    pushq 8(%rax)               /* vector */
+    movq (%rax), %rax
+    swapgs                      /* isr_common does its own */
+    jmp isr_common
+    .size isr_debug, . - isr_debug
 
     /*
      * Paranoid entry: on an IST stack (the IDT put us here), interrupts

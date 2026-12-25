@@ -35,11 +35,15 @@ typedef uint32_t pid_t;
 /* What /proc/<pid>/environ keeps of envp: the first this many bytes, a
  * page less the byte procfs keeps for a terminator (shell completeness S3). */
 #define PROCESS_ENVIRON_MAX 4095
+/* The auxiliary vector's room on the initial stack, in words: 32 pairs.
+ * Linux's vector is 19 pairs here; it was 40 words, which a vector of 20
+ * pairs (its AT_NULL among them) would have overrun. */
+#define PERSONALITY_AUXV_WORDS 64
 
 /*
  * What exec recorded for /proc (shell completeness S3; process design,
- * "The exec record"): the executable's traversed name and the
- * environment it was given. Made once per exec (and spawn), never
+ * "The exec record"): the executable's traversed name, the environment
+ * it was given and the auxiliary vector it was started with. Made once per exec (and spawn), never
  * written after, and shared by reference: a fork child takes a reference
  * to its parent's rather than a copy. `p->exec_rec` is read and replaced
  * under `p->lock`; a reader takes a reference there and copies outside.
@@ -50,6 +54,8 @@ struct exec_record {
     uint32_t refs;      /* atomic */
     uint16_t exe_len;   /* 0: no name (an image from the boot archive) */
     uint16_t env_len;
+    uint32_t auxv_words;                     /* 0: none */
+    uint64_t auxv[PERSONALITY_AUXV_WORDS];   /* as on the initial stack, its AT_NULL pair last */
     char data[];        /* the name, its NUL, then env_len bytes of NUL-terminated strings */
 };
 static inline const char *exec_record_exe(const struct exec_record *r)
@@ -106,10 +112,6 @@ struct sigaction_k;
 struct signal_info;
 struct elf_info;
 struct process;
-/* The auxiliary vector's room on the initial stack, in words: 32 pairs.
- * Linux's vector is 19 pairs here; it was 40 words, which a vector of 20
- * pairs (its AT_NULL among them) would have overrun. */
-#define PERSONALITY_AUXV_WORDS 64
 
 /* What the initial-stack builder has placed for the auxiliary vector. */
 struct personality_auxv_args {
@@ -294,9 +296,9 @@ struct process {
     char cmdline[PROCESS_CMDLINE_MAX];
     uint16_t cmdline_len;
     uint64_t start_ns;                 /* clock_now_ns when made (spawn or fork); exec keeps it */
-    /* Linux's "dumpable" (prctl PR_SET_DUMPABLE/PR_GET_DUMPABLE): recorded
-     * and reported, nothing more -- there are no core dumps and no ptrace
-     * here for it to govern. 1 when made, inherited by fork, 1 again at
+    /* Linux's "dumpable" (prctl PR_SET_DUMPABLE/PR_GET_DUMPABLE): who may
+     * look into it (/proc's P5) or trace it (ptrace.cee); there are no core
+     * dumps. 1 when made, inherited by fork, 1 again at
      * exec (as Linux, for a program that does not change ids). Atomic. */
     uint8_t dumpable;
     /* What the last exec recorded (above); under `lock`, referenced. NULL

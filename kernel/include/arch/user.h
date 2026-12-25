@@ -39,7 +39,7 @@ struct arch_user_regs {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rip, rflags;
 };
-#define X86_RFLAGS_USER_MASK 0xcd5ull   /* CF PF AF ZF SF TF DF OF */
+#define X86_RFLAGS_USER_MASK 0xcd5ull   /* CF PF AF ZF SF DF OF; TF only for a tracer (arch_user_regs_step) */
 #define X86_RFLAGS_FIXED     0x202ull   /* IF and the reserved bit 1 */
 #elif defined(ARCH_AARCH64)
 struct arch_user_regs {
@@ -83,6 +83,9 @@ int64_t arch_user_regs_result_in_frame(const void *frame);
 /* Switch the calling thread to user mode with every register loaded from
  * `r` (the thread pointer is the thread's tls_base). Never returns. */
 void arch_user_enter_regs(const struct arch_user_regs *r) __noreturn;
+/* The calling thread, on its way to user mode with `r`, traps after one
+ * instruction (`on`, with its single_step set) or runs on. */
+void arch_user_regs_step(struct arch_user_regs *r, bool on);
 /* Sanitise a register set that came from user memory (segment selectors,
  * privileged flag bits) so that loading it cannot escalate. */
 void arch_user_regs_sanitize(struct arch_user_regs *r);

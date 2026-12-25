@@ -139,6 +139,8 @@ struct thread {
     struct arch_user_regs *init_regs;   /* a clone's first register set, freed at its first user entry */
     uint64_t sig_pending, sig_blocked;  /* under proc->lock */
     uint64_t seccomp;   /* the filters its calls go through, 0 for none (kernel/syscall/seccomp.cee) */
+    uint64_t trace;                     /* its tracer's record of it, 0 for none, 1 past its last hook (ptrace.cee) */
+    bool single_step;                   /* it runs one instruction for its tracer: the CPU's step control while it is on it */
     uint64_t sig_saved_blocked;         /* the mask to restore after a temporary one (sig_restore_blocked) */
     bool sig_restore_blocked;
     /* Job control (docs/kernel/process/design.md, "Stopping"): set on
@@ -247,5 +249,25 @@ bool thread_reaper_idle(void);
 /* seccomp.cee: a new thread takes its maker's filters (under the process's lock when they share one), and gives them back. */
 void seccomp_inherit(struct thread *t, struct thread *from);
 void seccomp_free(struct thread *t);
+
+/* ptrace.cee: the hooks of a traced thread (docs/kernel/process/design.md, "Tracing"). Each does nothing for any other. */
+enum trace_event { TRACE_FORK = 1, TRACE_VFORK = 2, TRACE_CLONE = 3 };
+void trace_at(void *frame, bool is_syscall);
+void trace_leaves(void *frame, bool is_syscall);
+void trace_first(struct arch_user_regs *regs);
+int trace_signal(int sig, struct signal_info *info);
+bool trace_interrupted(void);
+bool trace_group_stop(int sig);
+bool trace_runs_on(void);
+void trace_group_goes(struct process *p);
+bool trace_wants(struct process *p, struct thread *t);
+bool trace_inherit(struct thread *t, uint32_t event);
+void trace_made(uint32_t event, uint32_t id);
+void trace_exec(uint32_t was);
+void trace_ending(int status);
+void trace_gone(struct thread *me, int status);
+void trace_process_gone(struct process *p, int status);
+bool trace_seccomp(struct thread *me, uint32_t message, uint64_t *nr, uint64_t *args, int64_t *answer, bool *goes);
+int trace_wait(struct process *cur, int pid, unsigned flags, uint32_t who[2], int *status);
 
 #endif /* KERNEL_THREAD_H */

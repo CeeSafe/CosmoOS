@@ -43,7 +43,7 @@ one is decided by `arch_trap_unhandled`. **Checked by** `idt_init`
 looping over `IDT_VECTORS` and by `start.c` ordering `idt_init` before
 `kernel_main` (which is where `arch_irq_enable` is first called).
 
-## I-ARCH-7: `#DF`, NMI, `#MC` and `#DB` run on their own IST stacks and take the paranoid entry
+## I-ARCH-7: `#DF`, NMI, `#MC` and `#DB` run on their own IST stacks and take the paranoid entry; a user's `#DB` leaves it at once
 
 The gates for vectors 8, 2, 18 and 1 reference `IST_DOUBLE_FAULT`,
 `IST_NMI`, `IST_MACHINE_CHECK` and `IST_DEBUG`; each CPU's TSS holds
@@ -55,7 +55,11 @@ base: `x86_cpu_enable_features` clears and asserts `CR4.FSGSBASE` off
 and the Linux personality refuses `ARCH_SET_GS`; enabling either requires
 a different paranoid rule first. `x86_trap_paranoid` neither preempts
 nor delivers a kill, and a paranoid handler must not fault or single-step
-(the IST stacks are not re-entrant).
+(the IST stacks are not re-entrant). One case leaves the path before any
+of this: a `#DB` whose saved CS is ring 3's, a tracer's single step, was in
+no window, and `isr_debug` moves its frame to the thread's kernel stack and
+goes to `isr_common`, so its signal is delivered before the next
+instruction.
 **Checked by** `idt_init`, `gdt_init`, and the `trap-paranoid` self-test
 (a software NMI from kernel context and one with the user's GS base
 live); a stack-overflow crash test is future work.

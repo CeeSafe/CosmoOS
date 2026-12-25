@@ -350,6 +350,10 @@ int vm_user_protect(struct vm_space *space, uint64_t base, size_t size, vm_prot_
 void vm_user_sync_icache(struct vm_space *space, uint64_t base, size_t size);
 void user_shootdown(struct vm_space *space, vaddr_t va, size_t len);   /* PTEs changed; the lock is dropped */
 
+/* Writes `len` bytes at `va` of the caller's own space, inside one page of a
+ * private mapping, whatever its protection: a tracer's breakpoint. */
+int vm_user_poke(struct vm_space *space, uint64_t va, const void *src, size_t len);
+
 /* Number of regions in a user space (tests). */
 unsigned vm_user_region_count(struct vm_space *space);
 

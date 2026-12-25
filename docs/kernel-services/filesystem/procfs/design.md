@@ -69,6 +69,7 @@ is readable by anything.
   /proc/<pid>/stat       Linux's one-line record (top, ps)
   /proc/<pid>/cmdline    argv, NUL-separated
   /proc/<pid>/environ    envp as exec gave it (shell completeness S3)
+  /proc/<pid>/auxv       the auxiliary vector it was started with
   /proc/<pid>/cwd, root, exe   links: where it stands and what it runs (S3)
   /proc/<pid>/maps       its memory, a line per region (the linux-devices unit)
   /proc/<pid>/statm, comm, mounts   its size in pages, its name, the mounts
@@ -162,8 +163,7 @@ one was `ENOENT`.
 
 A process's environment, and where its working directory, root and
 executable are, say more than whether it exists. Linux guards them with
-its ptrace read check; there is no ptrace here, and the rule is that
-check's (P5): the process itself; a holder of `PRIV_PROC`; or a reader
+its ptrace read check, and the rule is that check's (P5): the process itself; a holder of `PRIV_PROC`; or a reader
 whose effective uid and gid are all three of the target's ids, while the
 target is dumpable. A process that cleared `PR_SET_DUMPABLE` -- OpenSSH's
 `sftp-server` does -- keeps these from its own user, and so does one that
