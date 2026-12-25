@@ -43,6 +43,8 @@ extern "C" {
         map_stores: u64;
         last_store_in: *cfs_inode;
         last_store_n: u32;
+        orphans: *mut u64;
+        nr_orphans: u32;
         @cfg("CONFIG_DEBUG")
         fbig_injected: bool;
     }
@@ -52,6 +54,9 @@ extern "C" {
         lblk: u32;
     }
     struct cfs_inode {
+        mode: u32;
+        nlink: u32;
+        size: u64;
         ino: u64;
         compress_algo: u32;
     }
@@ -67,6 +72,7 @@ extern "C" {
     }
 
     fn cfs_map_ext(fs: *mut cfs, inode: *cfs_inode, lblk: u64, out: *mut cfs_extent) -> i32;
+    fn cfs_map_end(fs: *mut cfs, inode: *cfs_inode, end: *mut u64) -> i32;
     fn cfs_data_read_verified(fs: *mut cfs, inode: *mut cfs_inode, lblk: u64, dva: u64, buf: *mut void) -> i32;
     fn cfs_record_read(fs: *mut cfs, inode: *mut cfs_inode, e: *cfs_extent, out: *mut u8) -> i32;
     fn cfs_record_write(fs: *mut cfs, inode: *mut cfs_inode, lblk0: u64, data: *u8, n: u32, compress: bool) -> i32;
@@ -82,6 +88,7 @@ extern "C" {
     fn cfs_commit(fs: *mut cfs) -> i32;
     fn cfs_clone_by_id(fs: *mut cfs, id: u64) -> *mut cfs_clone;
     fn cfs_inode_write(fs: *mut cfs, ino: u64, inode: *cfs_inode) -> i32;
+    fn cfs_inode_read_raw(fs: *mut cfs, ino: u64, out: *mut cfs_inode) -> i32;
     fn cfs_orphan_remove(fs: *mut cfs, ino: u64);
     fn cfs_fail(fs: *mut cfs, rc: i32);
     fn pagecache_truncate(vn: *mut vnode, size: u64);
@@ -94,6 +101,9 @@ extern "C" {
     fn cfs_max_extents(fs: *cfs) -> u32;
     fn cfs_map_tree_possible(fs: *cfs) -> bool;
     fn cfs_map_is_tree(fs: *cfs, inode: *cfs_inode) -> bool;
+    /// cosmofs_alloc.cee's: whether the open transaction holds the frees one takes, and where a cut stops next (CF36).
+    fn cfs_txn_full(fs: *cfs) -> bool;
+    fn cfs_txn_cut(top: u64, keep: u64) -> u64;
 }
 
 // ---- errno.h, vfs.h, cosmofs_format.h and cosmofs_internal.h values (asserted in tests/host/test_cfsfile.c) ----
@@ -472,6 +482,79 @@ unsafe fn writeBegin(fs: *mut cfs, vn: *mut vnode) -> i32 {
     return rc;
 }
 
+/// A transaction that holds the frees one takes is committed, where the inode names what its pages were written to
+/// (CF36): a file written over frees a block a page, and nothing else ends the transaction before every dirty page of
+/// the mount is in it. A commit that fails is whoever syncs next's to hear of; the pages are stored either way.
+/// Safety: as noteRuns, the inode stored.
+unsafe fn relieve(fs: *mut cfs) {
+    if (cfs_txn_full(fs as *cfs)) {
+        let _ = cfs_commit(fs);
+    }
+}
+
+/// A cut of `vn`'s file to `keep` blocks, as far as its last step. Each step before that one takes the blocks down to
+/// the multiple of a step below the map's end (cfs_txn_cut; the map's, since a length may be set far past any data,
+/// and a step over a hole frees nothing), and the file is that long from then on; when the steps have filled the
+/// transaction, the inode is stored at that length and the transaction committed. A stop there leaves the file cut to
+/// a length between the old one and the one asked, which a cut made of smaller cuts may (CF36). The last step is the
+/// caller's.
+///
+/// With `letGo` the tree is let go and taken again after such a commit, so that nothing on the mount waits for the
+/// whole cut: a truncate's, whose caller holds the vnode's lock and a reference that keeps the mount. An eviction's
+/// vnode is in no table an unmount looks at, and the filesystem's lock is all that keeps the mount's state under it:
+/// it keeps the lock.
+///
+/// A failure is of a step, of the map's read or of the inode's store. `held` is cleared when the tree could not be
+/// taken again (a clone's, deleted meanwhile) or the inode not made writable again: the tree is then not locked.
+/// Without `letGo`, an inode that cannot be made writable again ends the steps, and what is left is the last one's.
+/// Safety: as truncateFile, the tree locked and the inode made writable.
+unsafe fn cutSteps(fs: *mut cfs, vn: *mut vnode, keep: u64, letGo: bool, held: borrow mut bool) -> i32 {
+    let v = Ptr.toBorrowMut(vn);
+    var top = (v.size + CFS_BLOCK - 1) / CFS_BLOCK;
+    var rc = 0;
+    while (rc == 0) {
+        var end: u64 = 0;
+        rc = cfs_map_end(fs, inodeOf(vn) as *cfs_inode, borrow mut end as *mut u64);
+        if (rc != 0) {
+            break;
+        }
+        if (end < top) {
+            top = end;
+        }
+        let next = cfs_txn_cut(top, keep);
+        if (next <= keep) {
+            break;
+        }
+        rc = cfs_truncate_blocks(fs, inodeOf(vn), next);
+        if (rc != 0) {
+            break;
+        }
+        top = next;
+        v.size = top * CFS_BLOCK;
+        if (!cfs_txn_full(fs as *cfs)) {
+            continue;
+        }
+        rc = cfs_vnode_inode_sync(fs, vn);
+        if (rc != 0) {
+            break; // the slot names blocks the transaction frees: nothing may commit it
+        }
+        let _ = cfs_commit(fs);
+        noteRuns(fs, vn);
+        if (!letGo) {
+            if (cfs_vnode_prepare(fs, vn) != 0) {
+                break;
+            }
+            continue;
+        }
+        cfs_unlock_tree(fs);
+        rc = writeBegin(fs, vn);
+        if (rc != 0) {
+            held = false;
+        }
+    }
+    return rc;
+}
+
 /// The VFS `writepage` operation.
 /// Safety: `vn` is a vnode of this filesystem; `buf` CFS_BLOCK bytes.
 @export("cfs_writepage")
@@ -491,6 +574,9 @@ unsafe fn writepage(vn: *mut vnode, index: u64, buf: *void) -> i32 {
     rc = syncAfterWrite(fs, vn, rc);
     noteRuns(fs, vn);
     stuckPage(fs, vn, index, rc);
+    if (rc == 0) {
+        relieve(fs);
+    }
     cfs_unlock_tree(fs);
     return rc;
 }
@@ -542,6 +628,9 @@ unsafe fn writepages(vn: *mut vnode, index: u64, pages: **mut void, n: u32, done
     rc = syncAfterWrite(fs, vn, rc);
     noteRuns(fs, vn);
     stuckPage(fs, vn, index, rc);
+    if (rc == 0) {
+        relieve(fs);
+    }
     cfs_unlock_tree(fs);
     return rc;
 }
@@ -592,7 +681,14 @@ unsafe fn truncateFile(vn: *mut vnode, size: u64) -> i32 {
         return lrc;
     }
     let keep = (size + CFS_BLOCK - 1) / CFS_BLOCK;
-    var rc = cfs_truncate_blocks(fs, inodeOf(vn), keep);
+    var held = true;
+    var rc = cutSteps(fs, vn, keep, true, mut held);
+    if (!held) {
+        return rc; // cut part of the way, and stored so
+    }
+    if (rc == 0) {
+        rc = cfs_truncate_blocks(fs, inodeOf(vn), keep);
+    }
     // The last block may now be partial. What is past the new end has to read as zeros if the file grows again, and
     // the page cache only cleared its own copy, so the block itself is cleared here -- on disk, where a later read will
     // look for it.
@@ -623,12 +719,15 @@ unsafe fn truncateFile(vn: *mut vnode, size: u64) -> i32 {
         v.size = size;
         v.mtime_ns = vfs_now_ns();
         rc = cfs_vnode_inode_sync(fs, vn);
+        if (rc == 0) {
+            relieve(fs); // cuts too small for steps add up as well
+        }
     } else {
         // A cut that fails part way has changed the open inode all the same: a tree's leaves go one at a time, each
         // a change of its own that may copy the root (`indirect` names the copy, and the old root is queued free), and
         // a list's record cut at the end is mapped before the list is stored. Left unstored, the inode the commit
-        // writes names blocks the same commit frees. Stored as after a write-back that fails, with the size it had:
-        // what was released reads as a hole.
+        // writes names blocks the same commit frees. Stored as after a write-back that fails, with the size it had,
+        // or the one the steps before the failure cut it to: what was released below that reads as a hole.
         rc = syncAfterWrite(fs, vn, rc);
     }
     noteRuns(fs, vn);
@@ -707,8 +806,23 @@ unsafe fn evict(vn: *mut vnode) {
         cfs_lock_tree_w(fs, vn) == 0) {
         // The last link and the last reference are gone: release the data blocks and the inode slot. (A tree lock
         // refused means its clone went since the check above: nothing here is the live tree's.)
-        let trc = cfs_truncate_blocks(fs, inodeOf(vn), 0);
-        if (trc != 0) {
+        // In steps, a transaction committed when they have filled it (CF36): the orphan record names the inode until
+        // its slot is cleared, so a stop between two steps leaves a mount to release the rest (cfs_orphans_finish).
+        // The lock is kept from the first step to the last: this vnode keeps no unmount away.
+        // Only a file with more mapped than a step frees has steps, and only that one's inode is made writable for
+        // them; without the memory for that there are none, and the whole file is one transaction's.
+        var held = true;
+        var end: u64 = 0;
+        let steps = cfs_map_end(fs, inodeOf(vn) as *cfs_inode, borrow mut end as *mut u64) == 0 &&
+            cfs_txn_cut(end, 0) != 0;
+        var trc = if (steps && cfs_vnode_prepare(fs, vn) == 0) cutSteps(fs, vn, 0, false, mut held) else 0;
+        if (trc == 0 && held) {
+            trc = cfs_truncate_blocks(fs, inodeOf(vn), 0);
+        }
+        if (!held) {
+            // The tree is not this vnode's to take any more, or its inode could not be made writable: what is left of
+            // the file is the orphan record's, where there is one.
+        } else if (trc != 0) {
             // The same hazard as a failed slot write, one step earlier: the truncate frees every extent before storing
             // the shortened list, so a failure leaves blocks queued free under an inode that still names them.
             cfs_fail(fs, trc);
@@ -724,14 +838,91 @@ unsafe fn evict(vn: *mut vnode) {
                     f.sb.inode_count -= 1;
                 }
                 cfs_orphan_remove(fs, ino);
+                relieve(fs); // files too small for steps add up as well: a directory of them deleted
             } else {
                 // The blocks are queued to be freed and the slot still names them: no root may publish that.
                 cfs_fail(fs, -EIO);
             }
         }
-        cfs_unlock_tree(fs);
+        if (held) {
+            cfs_unlock_tree(fs);
+        }
     }
     kfree(cv as *mut void);
     let v = Ptr.toBorrowMut(vn);
     v.fs_priv = 0 as *mut void;
+}
+
+// ---- What a mount found owed (CF36) ----
+
+/// One step of an owed inode's release, under the lock: its file cut to the multiple of a step below its end and the
+/// slot stored at that length, or, at the last step, what cfs_evict does at its end. False when nothing is left to do
+/// for it: released, or not what the replay took it for (the lock was let go since), or the transaction abandoned.
+/// Safety: `fs` is a mounted filesystem's state, its lock held; `inode` a slot's room.
+unsafe fn owedStep(fs: *mut cfs, ino: u64, inode: *mut cfs_inode) -> bool {
+    if (failed(fs) || cfs_inode_read_raw(fs, ino, inode) != 0) {
+        return false;
+    }
+    let n = Ptr.toBorrowMut(inode);
+    if (n.nlink != 0 || (n.mode == 0 && n.size == 0 && n.ino == 0)) {
+        return false;
+    }
+    var end: u64 = 0;
+    var rc = cfs_map_end(fs, inode as *cfs_inode, borrow mut end as *mut u64);
+    let blocks = (n.size + CFS_BLOCK - 1) / CFS_BLOCK;
+    let next = if (rc == 0) cfs_txn_cut(if (end < blocks) end else blocks, 0) else 0;
+    if (rc == 0) {
+        rc = cfs_truncate_blocks(fs, inode, next);
+    }
+    if (rc == 0 && next != 0) {
+        n.size = next * CFS_BLOCK;
+        rc = cfs_inode_write(fs, ino, inode as *cfs_inode);
+    } else if (rc == 0) {
+        var empty = [0u64; 32];
+        rc = cfs_inode_write(fs, ino, borrow empty as *[u64; 32] as *cfs_inode);
+        if (rc == 0) {
+            let f = Ptr.toBorrowMut(fs);
+            if (f.sb.inode_count > 0) {
+                f.sb.inode_count -= 1;
+            }
+            cfs_orphan_remove(fs, ino);
+        }
+    }
+    if (rc != 0) {
+        cfs_fail(fs, rc); // as cfs_evict: blocks queued free under a slot that still names them
+        return false;
+    }
+    return next != 0;
+}
+
+/// The inodes the mount's replay left owed, released now that the mount is live and can commit: each is a file with no
+/// name and more blocks than one step frees (cfs_orphan_replay), which a stop in the middle of its delete left, or a
+/// stop while it was unlinked and open. Released as cfs_evict releases a file, in steps, the transaction committed
+/// when they have filled it and the lock let go between two. Every entry of the orphan list is one of them: nothing
+/// has unlinked a file on this mount yet. The mount waits for it, as it waits for its replay.
+/// Safety: `fs` is a mounted filesystem's state, writable and live, its lock not held.
+@export("cfs_orphans_finish")
+unsafe fn orphansFinish(fs: *mut cfs) {
+    mutex_lock(lockOf(fs));
+    let n = Ptr.toBorrow(fs as *cfs).nr_orphans as usize;
+    let inos = if (n != 0) kmalloc(n * 8, 0) as *mut u64 else 0 as *mut u64;
+    if (!inos.isNull()) {
+        memcpy(inos as *mut void, Ptr.toBorrow(fs as *cfs).orphans as *void, n * 8);
+    }
+    mutex_unlock(lockOf(fs));
+    if (inos.isNull()) {
+        return; // none, or no memory to list them: they stay owed, and the next mount finds them
+    }
+    var slot = [0u64; 32];
+    let inode = borrow mut slot as *mut [u64; 32] as *mut cfs_inode;
+    for (i in 0usize..n) {
+        var more = true;
+        while (more) {
+            mutex_lock(lockOf(fs));
+            more = owedStep(fs, inos.add(i).read(), inode);
+            relieve(fs);
+            mutex_unlock(lockOf(fs));
+        }
+    }
+    kfree(inos as *mut void);
 }

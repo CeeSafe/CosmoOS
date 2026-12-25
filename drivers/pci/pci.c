@@ -298,7 +298,7 @@ static void pci_device_release(struct device *dev)
 static void scan_function(uint8_t bus, uint8_t slot, uint8_t func, struct device *parent, unsigned depth)
 {
     uint32_t id = cfg_read(bus, slot, func, PCI_VENDOR_ID, 4);
-    if ((id & 0xffff) == 0xffff)
+    if ((id & 0xffff) == 0xffff || pci_left_out(bus, slot, func))
         return;
     if (g_count == PCI_MAX_DEVICES) {
         kwarn("pci: more than %u devices; ignoring %02x:%02x.%u", PCI_MAX_DEVICES, bus, slot, func);

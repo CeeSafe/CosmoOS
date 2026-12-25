@@ -37,6 +37,7 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/aarch64/pl011.c \
 	kernel/arch/aarch64/fwcfg.c \
 	kernel/arch/aarch64/pci.c \
+	kernel/arch/aarch64/acpi_event.c \
 	kernel/arch/aarch64/i8042.c \
 	kernel/arch/aarch64/modreloc.c \
 	kernel/arch/aarch64/backtrace.c \

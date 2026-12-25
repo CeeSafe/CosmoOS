@@ -21,8 +21,10 @@ its randomness and keeps the right time. To try it: create a virtual
 machine for "Other Linux", ARM64, with UEFI; put `cosmoos-aarch64.img`
 on a disk of the "plain" (raw) type and attach it as an **NVMe** disk,
 and add a second, blank NVMe disk of 1 GiB or more to install on.
-Parallels' SATA disks are not PCI devices, so the kernel would not see
-the live disk and `cosmo-install` would have no ESP to copy. Any amount
+Parallels' SATA disks are not PCI devices, and the published images do
+not see them: `cosmo-install` would have no ESP to copy. (Since 2026-12-24
+the sources have a driver for them, tested under QEMU and not yet run on
+Parallels.) Any amount
 of memory works since v1.0.5 (run with 2, 4 and 8 GB); **v1.0.4 and
 earlier need 2 GB**: with Parallels' default of 4 GB their loader lost
 its own code at the handover and nothing followed its last line
@@ -88,7 +90,7 @@ platform: firmware OEM 'PRLS  '; console PL011 at 0x2110000 (DBG2, polled); GICv
 | | |
 |---|---|
 | Works | verified boot; both CPUs; the console on the screen, at the window's size (the virtio-gpu adapter) and on the VM's serial port (set it to a file or a socket); the USB keyboard; the live shell; installing on an NVMe disk and booting it (the controller offers only MSI: one vector for every queue); the network (the adapter is a legacy virtio-net) with DHCP, DNS, `wget` and ssh; randomness (no CPU instruction, firmware generator or virtio-rng: the timing-jitter source seeds the pool in milliseconds); the wall clock (the firmware's time at boot); power-off (`exit`, `poweroff`: PSCI) |
-| Does not work | SATA disks (not on PCI: a platform AHCI described only in the DSDT, which needs an AML interpreter); the sound, USB 2.0 (EHCI) and vsock devices have no driver, and the graphics adapter (virtio-gpu) only carries the text console (no 3D, cursor or display interface for programs); the debug self-test suite assumes QEMU's machine; adding or removing a disk while the VM runs (Parallels refuses it, and its NVMe controller sits on bus 0 with no hot-plug slot) |
+| Does not work | SATA disks in the published images (not on PCI: a platform AHCI described only in the DSDT; the sources drive it since 2026-12-24, not yet run there); the sound, USB 2.0 (EHCI) and vsock devices have no driver, and the graphics adapter (virtio-gpu) only carries the text console (no 3D, cursor or display interface for programs); the debug self-test suite assumes QEMU's machine; adding or removing a disk while the VM runs (Parallels refuses it, and its NVMe controller sits on bus 0 with no hot-plug slot) |
 
 v1.0.4, the published image, was run there on 2026-10-18 (Parallels
 Desktop 27.0.3, 4 CPUs, 2 GB): it installed itself on a 512 MiB NVMe
