@@ -4908,3 +4908,10 @@ See the [history index](README.md).
     `acpi-button` on ARM64.
   - Backlog DRV-4 narrowed.
   - Report: `docs/audit/2026-12-24-acpi-devices-report.md`.
+- **Directories as deep as they come** (2026-12-25, `deep-dirs`):
+  - Seventy-two directories nested on the root, which any user can make, kept an
+    installed system from starting again: its check of the root called itself
+    for each and ran out of stack. It goes down eight now and does the rest after.
+  - The same for a `ramfs` that is unmounted, and for a rename that has to find
+    out whether a directory goes into itself; paths have no limit of 40 names.
+  - Backlog VFS-18, CFS-44. Report: `docs/audit/2026-12-25-deep-dirs-report.md`.

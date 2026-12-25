@@ -1047,7 +1047,10 @@ jobs:
     # OpenSSL and Python among them building it took 17.4 minutes on a slow
     # runner, where the limit cancelled the aarch64 job in test-be with
     # nothing failed (PR #662's 159767379645); it was 9.5 before those two.
-    timeout-minutes: 60
+    # 60 for some hours: the set took 27.1 minutes and test-be, 21.7 beside
+    # it, was cut off with nothing failed (PR #672's 159958848049; #669's
+    # job passed after 54.3).
+    timeout-minutes: 90
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:

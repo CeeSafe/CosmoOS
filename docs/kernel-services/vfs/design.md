@@ -97,7 +97,10 @@ its root). A path ending in a slash requires its last component to be a
 directory (`-ENOTDIR` otherwise; `vfs_open` treats it as
 `O_DIRECTORY`). Components
 are limited to `VFS_NAME_MAX` (255) bytes and paths to `VFS_PATH_MAX`
-(1024); more than 40 components or a walk through a dead vnode fails.
+(1024); a walk through a dead vnode fails. How many components a path has,
+and how deep directories nest, has no limit of its own: `rename` climbs all
+the way up to see that a directory does not go into itself, and `ramfs`
+releases a tree at unmount without a call per level.
 Symbolic links are followed by the walk (`docs/audit/next-subsystem-symlink.md`).
 
 A mountpoint carries the mounts covering it on a list, `vnode.covers`:

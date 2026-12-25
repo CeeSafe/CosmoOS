@@ -326,9 +326,9 @@ const COUNTS_PER_CHUNK: u64 = 1024; // CFS_BLOCK / sizeof(uint32_t)
 /// No metadata chain in a sound filesystem is this long; one that is has a cycle, and the walk says so rather than
 /// following it forever.
 const CFS_CHECK_MAX_CHAIN: u32 = 4096;
-/// A directory tree deeper than this is a cycle the reachability map did not catch, or a filesystem no path could name
-/// anyway (VFS_MAX_COMPONENTS).
-const CFS_CHECK_MAX_DEPTH: u32 = 64;
+/// How many directories the walk goes down before it leaves the ones below for later (Check.later): each takes from the
+/// kernel's stack, of which there are 16 KiB, and a program can nest them without end.
+const CFS_CHECK_NEST: u32 = 8;
 /// 4 KiB, so a directory of a hundred names collides a few per cent of the time and pays a re-scan for it. Sized once
 /// for the whole pass.
 const CFS_CHECK_NAMEBITS: u32 = 32768;
@@ -539,6 +539,8 @@ struct Check {
     seen: *mut cfs_bits;  // claimed by anything, live or snapshot
     live: *mut cfs_bits;  // claimed by the live generation
     reach: *mut cfs_bits; // inode numbers reachable from the root
+    later: *mut cfs_bits; // directories reached and not walked yet (walkLater), `laters` of them
+    laters: u64;
     alive: *mut cfs_bits; // inode numbers the map holds, whatever their nlink
     links: Counts;        // directory entries naming each inode
     nlink: Counts;        // what each inode says its link count is
@@ -1328,14 +1330,10 @@ unsafe fn checkDupNames(ck: borrow mut Check, ino: u64, dir: *cfs_inode) {
     // next directory was about to use, which panicked in the slab.
 }
 
-/// Every entry of one directory, counting references and validating shape. Recursion is bounded by the tree's own
-/// depth; a cycle is caught by the reachability map, which refuses to walk an inode twice.
+/// Every entry of one directory, counting references and validating shape, and of those in it, CFS_CHECK_NEST deep. A
+/// cycle is caught by the reachability map, which refuses to walk an inode twice.
 /// Safety: as claim; `dir` an inode.
 unsafe fn walkDir(ck: borrow mut Check, ino: u64, dir: *cfs_inode, depth: u32) {
-    if (depth > CFS_CHECK_MAX_DEPTH) {
-        nameIt(mut repOf(ck.rep).chain_cycle, ino);
-        return;
-    }
     let block = kmalloc(CFS_BLOCK, 0) as *mut u8;
     if (block.isNull()) {
         setPartial(ck.rep);
@@ -1397,7 +1395,12 @@ unsafe fn walkDir(ck: borrow mut Check, ino: u64, dir: *cfs_inode, depth: u32) {
                 countsAdd(borrow ck.links, eIno, 1); // its own "."
                 countsAdd(borrow ck.links, ino, 1);  // its ".." names this directory
                 if (!bitsSet(ck.reach, eIno)) {
-                    walkDir(mut ck, eIno, child as *cfs_inode, depth + 1);
+                    if (depth < CFS_CHECK_NEST) {
+                        walkDir(mut ck, eIno, child as *cfs_inode, depth + 1);
+                    } else {
+                        bitsSet(ck.later, eIno);
+                        ck.laters += 1;
+                    }
                 } else {
                     nameIt(mut repOf(ck.rep).dir_bad, eIno); // a directory with two parents
                 }
@@ -1407,6 +1410,33 @@ unsafe fn walkDir(ck: borrow mut Check, ino: u64, dir: *cfs_inode, depth: u32) {
         }
     }
     kfree(block as *mut void);
+}
+
+/// Walks the directories that walkDir left, and those that these leave, until there are none.
+/// Safety: as claim.
+unsafe fn walkLater(ck: borrow mut Check) {
+    let b = bitsOf(ck.later);
+    while (ck.laters != 0) {
+        for (c in 0u32..b.nchunks) {
+            let words = b.chunk.add(c as usize).read() as *mut u64;
+            for (w in 0..(BITS_PER_CHUNK / 64) as usize) {
+                loop {
+                    let v = words.add(w).read();
+                    if (v == 0) {
+                        break;
+                    }
+                    words.add(w).write(v & v.wrappingSub(1));
+                    ck.laters -= 1;
+                    let ino = c as u64 * BITS_PER_CHUNK + w as u64 * 64 + v.trailingZeros() as u64;
+                    var slot = [0u64; 32];
+                    let dir = borrow mut slot as *mut [u64; 32] as *mut cfs_inode;
+                    if (inodeExists(ck, ino, dir)) { // as it did a moment ago
+                        walkDir(mut ck, ino, dir as *cfs_inode, 0);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---- The comparison ----
@@ -1679,6 +1709,7 @@ unsafe fn release(ck: borrow mut Check) {
     bitsFree(ck.seen);
     bitsFree(ck.live);
     bitsFree(ck.reach);
+    bitsFree(ck.later);
     bitsFree(ck.alive);
     countsFree(mut ck.links);
     countsFree(mut ck.nlink);
@@ -1754,6 +1785,7 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
     var seenSlot = [0u64; 2];
     var liveSlot = [0u64; 2];
     var reachSlot = [0u64; 2];
+    var laterSlot = [0u64; 2];
     var aliveSlot = [0u64; 2];
     var ck = Check {
         fs: fs,
@@ -1761,6 +1793,8 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
         seen: borrow mut seenSlot as *mut [u64; 2] as *mut cfs_bits,
         live: borrow mut liveSlot as *mut [u64; 2] as *mut cfs_bits,
         reach: borrow mut reachSlot as *mut [u64; 2] as *mut cfs_bits,
+        later: borrow mut laterSlot as *mut [u64; 2] as *mut cfs_bits,
+        laters: 0,
         alive: borrow mut aliveSlot as *mut [u64; 2] as *mut cfs_bits,
         links: Counts { chunk: 0 as *mut *mut u8, nchunks: 0 },
         nlink: Counts { chunk: 0 as *mut *mut u8, nchunks: 0 },
@@ -1796,6 +1830,9 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
         rc = bitsAlloc(ck.reach, inos);
     }
     if (rc == 0) {
+        rc = bitsAlloc(ck.later, inos);
+    }
+    if (rc == 0) {
         rc = bitsAlloc(ck.alive, inos);
     }
     if (rc == 0) {
@@ -1826,6 +1863,7 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
         return rc; // -ENOMEM before the walk, never half way through it
     }
     let chunks = bitsOf(ck.seen).nchunks as u64 + bitsOf(ck.live).nchunks as u64 + bitsOf(ck.reach).nchunks as u64 +
+        bitsOf(ck.later).nchunks as u64 +
         bitsOf(ck.alive).nchunks as u64 + ck.links.nchunks as u64 + ck.nlink.nchunks as u64;
     let rp = repOf(rep);
     rp.bytes_allocated = chunks * (CFS_BLOCK as u64) + (CFS_CHECK_NAMEBYTES as u64) + 2 * (CFS_BLOCK as u64);
@@ -1894,6 +1932,7 @@ unsafe fn check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> 
     } else if (cfs_inode_read(fs, CFS_ROOT_INO, root) == 0) {
         bitsSet(ck.reach, CFS_ROOT_INO);
         walkDir(mut ck, CFS_ROOT_INO, root as *cfs_inode, 0);
+        walkLater(mut ck);
     } else {
         nameIt(mut repOf(rep).unreadable, CFS_ROOT_INO);
         setPartial(rep);

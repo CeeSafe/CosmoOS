@@ -15,8 +15,7 @@ referenced and the caller owns that reference.
 ## VFS core (`kernel/include/kernel/vfs.h`)
 
 Constants: `VFS_NAME_MAX` 255 (one component), `VFS_PATH_MAX` 1024
-(the whole path, NUL included), `VFS_MAX_COMPONENTS` 40 (directories
-walked before the last one), `VNODE_HASH` 64 (per-mount vnode buckets).
+(the whole path, NUL included), `VFS_MAX_SYMLINKS` 40, `VNODE_HASH` 64 (per-mount vnode buckets).
 
 ### Types
 
@@ -285,7 +284,7 @@ component require a directory.
 
 **`int vfs_lookup(struct vnode *start, const char *path, struct vnode **out)`**
 `-ENAMETOOLONG` (path ≥ 1024 or a component > 255), `-ELOOP` (more than
-40 components), `-ENOTDIR` (a non-directory in the middle, or a trailing
+40 links), `-ENOTDIR` (a non-directory in the middle, or a trailing
 slash on a file), `-ENOENT`.
 
 **`int vfs_open(struct vnode *start, const char *path, unsigned flags, uint32_t mode, struct file **out)`**

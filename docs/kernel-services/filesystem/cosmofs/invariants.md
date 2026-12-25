@@ -206,7 +206,7 @@ empty and `partial` false. With `COSMOFS_CHECK_REPAIR`, only
 `alloc_not_seen`, `orphan`, `nlink_wrong` and `counter_wrong` are
 repaired, from the full maps; anything the walk had to skip sets
 `repair_refused` and nothing is repaired. Every chain walk is bounded
-(`CFS_CHECK_MAX_CHAIN` 4096, `CFS_CHECK_MAX_DEPTH` 64, the extent chain
+(`CFS_CHECK_MAX_CHAIN` 4096, the extent chain
 by `CFS_MAX_EXTENTS / CFS_EXTENTS_PER_BLOCK + 2`) and duplicate-name
 confirmations by `CFS_CHECK_MAX_DUP_CONFIRMS` (256) per directory. All
 maps are allocated before the walk. Check: `cosmofs-check-clean`,
@@ -218,9 +218,10 @@ or malformed entry is present),
 `cosmofs-check-partial` (an unreadable directory: partial, repair
 refused, nothing it named freed), `cosmofs-check-snapshot` (a snapshot's
 shared blocks are neither leaks nor cross-links), `fsctl-check`. Gap:
-of the five walkers that can report `chain_cycle`, only the extent
-chain's has a test; the deadlist, imap and directory-depth guards are
-untested.
+of the four walkers that can report `chain_cycle`, only the extent
+chain's has a test; the deadlist and imap guards are untested. The walk of
+the directories has no limit: a cycle there is met by the map of what was
+reached (`test_cfscheck`'s chain of 72, `test-install`'s hundred).
 
 **CF13. A directory is a set of well-formed entries in a tree.** An
 entry's `namelen` is 1..47 below format version 15 and 1..255 from it,

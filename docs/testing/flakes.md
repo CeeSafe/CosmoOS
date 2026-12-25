@@ -6538,6 +6538,11 @@ base system's ports alone. The jobs that build the release set for a test of
 it (mirror, large-file, upgrade, pkg-net) use the server ports' cache now, as
 the ports test and the release-set job do.
 
+The upgrade job once more, on the same day: `upgrade test (aarch64)` of PR #672
+(job 159958848049), cut off by its 60 minutes in `test-be`, nothing failed. Its
+set took 27.1 minutes to build and #669's 23.1, whose job passed after 54.3.
+PRs #670 and #671 took 42.6 and 47.9. Its limit is 90 since, the release set's.
+
 ## `mirror test (x86_64)`: QEMU ends by itself, 2026-12-25
 
 CI, PR #664 at `d5f10f6b` (job 159793442456), stage `replace` of

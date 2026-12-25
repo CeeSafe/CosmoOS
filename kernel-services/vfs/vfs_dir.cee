@@ -108,7 +108,6 @@ extern "C" {
     const ENOTSUP: i32 = 95;
     const VNODE_SOCK: u32 = 5;
     const VNODE_LNK: u32 = 6;
-    const VFS_MAX_COMPONENTS: u32 = 40;
     const VFS_MAY_EXEC: u32 = 1;
     const VFS_MAY_WRITE: u32 = 2;
     const PRIV_SYS_ADMIN: u32 = 2;
@@ -417,8 +416,7 @@ unsafe fn isAncestor(anc: *mut vnode, vn: *mut vnode) -> bool {
     var p = vn;
     vnode_get(p);
     var yes = false;
-    var d: u32 = 0;
-    while (d < VFS_MAX_COMPONENTS) {
+    loop { // as deep as the tree is, which has a top
         if (p == anc) {
             yes = true;
             break;
@@ -435,7 +433,6 @@ unsafe fn isAncestor(anc: *mut vnode, vn: *mut vnode) -> bool {
             return false;
         }
         p = up;
-        d += 1;
     }
     vnode_put(p);
     return yes;

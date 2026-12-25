@@ -170,7 +170,7 @@ extern "C" {
     const VFS_MOUNT_FACT_5: bool = true;
     /// vfs_walk.cee's vfs.h and cred.h values
     @cvalue(
-        "VNODE_SOCK == 5 && VNODE_LNK == 6 && VFS_MAX_COMPONENTS == 40 && VFS_MAX_SYMLINKS == 8 && VFS_MAY_EXEC == 1 && VFS_MAY_WRITE == 2 && VFS_MAY_READ == 4 && VFS_SET_MODE == 1 && VFS_SET_MTIME == 2 && VFS_SET_MTIME_NOW == 4 && VFS_ID_KEEP == 0xffffffffu && PRIV_SYS_ADMIN == 2 && CRED_ROOT_UID == 0",
+        "VNODE_SOCK == 5 && VNODE_LNK == 6 && VFS_MAX_SYMLINKS == 40 && VFS_MAY_EXEC == 1 && VFS_MAY_WRITE == 2 && VFS_MAY_READ == 4 && VFS_SET_MODE == 1 && VFS_SET_MTIME == 2 && VFS_SET_MTIME_NOW == 4 && VFS_ID_KEEP == 0xffffffffu && PRIV_SYS_ADMIN == 2 && CRED_ROOT_UID == 0",
     )
     const VFS_MOUNT_FACT_6: bool = true;
     /// vfs_walk.cee's syscall.h values

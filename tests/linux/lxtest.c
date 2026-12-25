@@ -1091,6 +1091,27 @@ static void mount_tests(void)
     sc1(LX_close, fd);
     CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 0) == 0, 0);
     CHECKV(sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmnt/f", LX_O_RDONLY, 0) == -2, 0);   /* the ramfs went with it */
+    /* Directories 400 deep: a path through all of them, no way to put one
+     * into itself, and an unmount that takes them down. */
+    CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 0, 0) == 0, 0);
+    static char deep[11 + 2 * 400 + 1] = "/tmp/lxmnt";
+    int depth = 0;
+    for (long at = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmnt", LINUX_O_DIRECTORY, 0); at >= 0 && depth < 400; depth++) {
+        deep[10 + 2 * depth] = '/', deep[11 + 2 * depth] = 'd';
+        long made = sc3(LX_mkdirat, at, "d", 0755), next = sc4(LX_openat, at, "d", LINUX_O_DIRECTORY, 0);
+        sc1(LX_close, at);
+        at = next;
+        if (made != 0 || next < 0)
+            break;
+        if (depth == 399)
+            sc1(LX_close, next);
+    }
+    CHECKV(depth == 400, depth);
+    struct lx_stat ds;
+    CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, deep, &ds, 0) == 0, sc4(LX_newfstatat, LX_AT_FDCWD, deep, &ds, 0));
+    deep[sizeof(deep) - 2] = 'e';
+    CHECKV(sc4(LX_renameat, LX_AT_FDCWD, "/tmp/lxmnt/d", LX_AT_FDCWD, deep) == -22, 0);
+    CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 0) == 0, 0);
     /* MS_RDONLY, with BusyBox's MS_SILENT and the old magic. */
     CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 0xc0ed0000L | 32768 | 1, 0) == 0, 0);
     CHECKV(sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmnt/f", LX_O_WRONLY | LX_O_CREAT, 0644) == -30, 0);   /* EROFS */

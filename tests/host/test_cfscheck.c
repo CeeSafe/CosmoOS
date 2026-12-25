@@ -4,7 +4,7 @@
  * two: an inode map of one or two levels with slots that do and do not name themselves, files whose runs are in
  * order, out of order, overlapping and compressed, extent chains (one in a loop), checksum trees of one and two
  * levels, directories written with the format's own entry encoder -- long names, repeats, names whose hashes collide,
- * malformed and dangling entries, a directory with two parents, a tree too deep -- snapshots and clones with their
+ * malformed and dangling entries, a directory with two parents, a deep tree -- snapshots and clones with their
  * member tables and deadlists, rollback records and holds, the free and orphan records, the open transaction's
  * pending blocks, and an allocation bitmap that does and does not agree. The check runs on a mount, plain, repairing,
  * offline and at boot, and on an unmounted device whose superblock slots, mount and pool vary; the page allocator and
@@ -76,8 +76,10 @@ _Static_assert(sizeof(struct cfs_bits) <= 2 * 8 && sizeof(struct cfs_inode) <= 3
                    sizeof(struct cfs_snapshot) <= 16 * 8 && sizeof(struct cfs_rollback) <= 32 * 8,
                "cosmofs_check.cee's stack slots");
 
-/* The digest of the C (cosmofs_check.c, 2026-11-06), which the CeeSafe port gives. */
-#define CHECK_DIGEST 0xe84d1de85355a449ull
+/* The digest of the C (cosmofs_check.c, 2026-11-06), which the CeeSafe port gave, was 0xe84d1de85355a449. This one has a
+ * map more, whose memory can be refused too, and a deep tree is walked to its end (2026-12-25): with no memory refused and
+ * no deep tree both give one digest over the 6000 rounds. */
+#define CHECK_DIGEST 0xd28472712fdb880cull
 #define ROUNDS 6000u
 #define SEED 0xC4EC4C0FF5EE2026ull
 
@@ -778,7 +780,7 @@ struct mino {
 
 static struct mino g_mi[MAXINO];
 static unsigned g_k;
-static bool g_deep, g_wide;   /* a chain of directories too deep to walk; inodes past the map's first index block */
+static bool g_deep, g_wide;   /* a chain of 72 directories; inodes past the map's first index block */
 static unsigned g_live_inodes;
 static char g_collide[2][16];      /* two names whose hashes collide */
 
@@ -1242,7 +1244,7 @@ static void build(struct cfs *fs)
     unsigned shape = pick(14);
     g_deep = g_level >= 2 && shape == 0;
     if (g_deep)
-        g_level = 0;   /* a sound tree, too deep: nothing else in the way of the walk */
+        g_level = 0;   /* a sound tree: nothing else in the way of the walk */
     g_wide = shape == 1;
     unsigned late = pick(3);
     g_late = g_level == 1 && late == 0;
@@ -1526,6 +1528,8 @@ static void test_digest(void)
                 starve(left);
             rc = cosmofs_check(&mnt, so == 0 ? NULL : &rep, flags);
             unstarve();
+            if (so != 0 && rc == 0 && g_deep && !rep.partial)   /* walked to its end, which is no fault of it */
+                EXPECT(rep.chain_cycle.count == 0 && rep.dirs_seen == g_k);
             if (so != 0)
                 mix_report(&rep);   /* untouched when the check returned before writing it */
         }
