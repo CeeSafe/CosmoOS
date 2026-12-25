@@ -785,15 +785,14 @@ the service alone is a restart, not a stop. Then the service itself,
 whose pid the supervisor records in `/run/svc/<name>.child` for exactly
 this purpose.
 
-The supervisor does not do the second kill, and that used to be a fact
-about this kernel rather than a choice: `svc` installs no signal
-handler, so being told to stop kills it where it stands with no chance
-to tidy up. Since the signals unit a native process *can* catch
-`SIGTERM`; teaching the supervisor to is a change to `svc`, which
-nothing has asked for yet.
-`svc` therefore removes the pid files as well. The first version of this
-did signal only the supervisor, and a `sleep 30` service outlived its
-own stop by half a minute.
+It has ended when `svc stop` returns, or `svc restart` would start the new
+one beside the old one, which still has the port and the files (USR-17). A
+service has 30 seconds of its own after `SIGTERM`; then it is killed, and
+`svc` says so. `svc start` waits for the service to be up or to have failed,
+10 seconds at the most.
+
+The supervisor does not do the second kill: it installs no signal handler, so
+`SIGTERM` ends it where it stands, and `svc` removes the pid files.
 
 ### Order
 
