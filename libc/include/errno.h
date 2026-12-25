@@ -41,6 +41,7 @@ int *__errno_location(void);
 #define EROFS COSMO_EROFS
 #define ETXTBSY COSMO_ETXTBSY
 #define EPIPE COSMO_EPIPE
+#define EDOM 33   /* the C library's own: no system call returns it */
 #define ERANGE COSMO_ERANGE
 #define ENAMETOOLONG COSMO_ENAMETOOLONG
 #define ENOSYS COSMO_ENOSYS

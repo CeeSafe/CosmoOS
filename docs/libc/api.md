@@ -68,7 +68,18 @@ turn them into calls to themselves. `ctype.h`: `isalpha`, `isdigit`,
   detects `0x` and a leading `0`; `ERANGE` on overflow with the
   saturated value; `*end` is `s` when no digits were read), `abs`,
   `labs`, `qsort` (quicksort with insertion sort below nine elements).
+- `strtod`, `strtof`, `atof`: decimal and hexadecimal (`0x1.8p3`) numbers,
+  `inf`, `infinity`, `nan` and `nan(...)`, to the nearest double or float
+  ([math.md](math.md)); `ERANGE` for an overflow, and where so small a
+  result lost digits.
 - `EXIT_SUCCESS` 0, `EXIT_FAILURE` 1.
+
+## math.h
+
+C11's functions for `double` and `float`, POSIX's `lgamma_r` and `signgam`, the
+classification macros and the `M_` constants ([math.md](math.md)). A result is
+the nearest double or, rarely, the next one; the same on both processors. `EDOM`
+and `ERANGE` in `errno`. No `long double`, `<complex.h>` or `<fenv.h>`.
 
 ## stdio.h
 
@@ -92,16 +103,14 @@ the console returns one typed line per system call.
 
 Formats: `%[flags][width][.prec][h|hh|l|ll|z|j|t][d i u x X o c s p %]`
 with flags `-`, `0`, `+`, space, `#`, and `*` for width and precision.
-`%s` with NULL prints `(null)`. `%f`, `%e` and `%g` (and their capital
+`%s` with NULL prints `(null)`. `%f`, `%e`, `%g` and `%a` (and their capital
 forms) take a `double`, with `inf` and `nan` spelled out and the sign
-before any zero padding; precision defaults to 6 and is capped at 17,
-the digits a `double` carries; `#` keeps the decimal point that a
-precision of zero would drop and `%g`'s trailing zeros. No `long
-double`, no `%a`, no libm: the
-conversion scales and divides, which is exact enough for diagnostics and
-does not claim an exactly rounded last digit. A value whose integer part
-will not fit 64 bits is printed in exponent form whatever was asked for.
-An unknown conversion prints the `%` and the character.
+before any zero padding; precision defaults to 6 and has no upper bound;
+`#` keeps the decimal point that a
+precision of zero would drop and `%g`'s trailing zeros. `%a` is the
+hexadecimal form, normalised whatever the exponent. Every digit is right,
+rounded once with a tie to the even one ([math.md](math.md)). There is no
+`long double`. An unknown conversion prints the `%` and the character.
 
 ## unistd.h, fcntl.h, sys/stat.h, dirent.h, sys/mount.h, sys/mman.h, time.h
 

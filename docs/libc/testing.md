@@ -123,6 +123,25 @@ Prints `libc  ok` or `libc  FAIL (n)` with one line per failed check.
 Result: 6 host binaries pass (`test_buddy`, `test_slab`, `test_crypto`,
 `test_modelf`, `test_cosmofs`, `test_libc`).
 
+## Mathematics (`tests/host/test_math.c`, `userland/tests/mathtest.cee`)
+
+`test_math` links `math.cee` and `fpconv.cee` under names of their own
+(`tests/host/math/names.h`) beside the host's library:
+
+- 1,100 rows from `tools/libm-tables.py`, worked out at 240 bits: each within one
+  place, and at most one in 200 off at all;
+- the exact functions bit for bit against the host's, `fma` with sums chosen so
+  that rounding twice goes wrong, and every function at some 50 special values and
+  their pairs; with glibc also `errno`, and the inexact functions within 8 places;
+- printing and reading against the host's: every conversion, flag and precision up
+  to 1,200, and texts halfway between two numbers and hundreds of digits long;
+- the digest of L11.
+
+20,000 arguments of each kind by default, or as many as its argument says.
+
+`mathtest` runs in every boot test (`rc.test`; `MATHTEST: PASS`): 200 of the
+rows, the digest, 2,000 doubles printed and read back, and an overflow's `errno`.
+
 ## Target (`init --selftest`)
 
 `fs_selftest` uses `fopen`/`fprintf`/`fgets`/`feof`/`fclose` on

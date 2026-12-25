@@ -98,7 +98,7 @@ ordinary Unix C: `printf`, `fopen`, `strtol`, `malloc`, `open`, `read`,
   you have done the thing". Spurious wakeups are permitted, so a caller
   waits in a `while` on its own predicate -- an `if` there is a bug that
   passes every test on an unloaded machine.
-- Floating point, `<math.h>`, locales, wide characters, `time.h`
+- `long double`, `<complex.h>`, `<fenv.h>`, locales, wide characters, `time.h`
   calendar functions (`clock_gettime` gives `CLOCK_MONOTONIC` and the
   wall clock, `CLOCK_REALTIME`, which the Linux personality's
   `settimeofday` and `clock_settime` set since shell completeness S5).

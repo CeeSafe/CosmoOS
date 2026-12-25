@@ -45,9 +45,28 @@ LIBC_SRCS := \
 	libc/src/socket.c \
 	libc/src/cosmo.c
 
-LIBC_OBJS := $(call objs_of,$(LIBC_SRCS)) $(OUT)/libc/src/string.o
+# In CeeSafe (scripts/cee-gen.py's PORTS): <math.h>, and the conversions between doubles and text. They are exact only
+# as written, so nothing is contracted into a fused multiply-add, and no loop or rounding becomes a call to the very
+# function it is in.
+LIBC_FLOAT_SRCS := libc/src/math.c libc/src/fpconv.c
+LIBC_FLOAT_CFLAGS = $(USER_CFLAGS) $(CEE_CFLAGS) -ffp-contract=off -fno-builtin -fno-math-errno
+
+# What code generated from CeeSafe needs in a program: its runtime, built for user mode apart from the kernel's object
+# of the same source, and the panic hook. A program that has its own is linked with that (pkg), since the linker looks
+# in the archive last.
+LIBC_CEE_RT := $(OUT)/userland/cee/ceesafe_rt_core.o
+LIBC_CEE_PANIC := $(OUT)/userland/lib/ceesafe_panic.o
+USER_CEE_CFLAGS = $(USER_CFLAGS) $(CEE_CFLAGS)
+
+LIBC_OBJS := $(call objs_of,$(LIBC_SRCS) $(LIBC_FLOAT_SRCS)) $(OUT)/libc/src/string.o $(LIBC_CEE_RT) $(LIBC_CEE_PANIC)
 
 $(eval $(call compile_rules,$(call objs_of,$(LIBC_SRCS)),USER_CFLAGS))
+$(eval $(call compile_rules,$(call objs_of,$(LIBC_FLOAT_SRCS)),LIBC_FLOAT_CFLAGS))
+$(eval $(call compile_rules,$(LIBC_CEE_PANIC),USER_CEE_CFLAGS))
+$(LIBC_CEE_RT): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c $(OUT)/gen/USER_CEE_CFLAGS.flags | $(CEE_STAMP)
+	$(call log,CC,$<)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(CC) $(USER_CEE_CFLAGS) -MMD -MP -c $< -o $@
 $(eval $(call compile_rules,$(OUT)/libc/src/string.o,LIBC_STRING_CFLAGS))
 $(eval $(call assemble_rules,$(LIBC_CRT0),USER_CFLAGS))
 

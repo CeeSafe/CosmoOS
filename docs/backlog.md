@@ -50,10 +50,10 @@ Open lines (struck lines are not counted):
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
 | Security and isolation | 0 | 9 | 1 | 3 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
-| Commands | 1 | 0 | 3 | 1 | 5 |
+| Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **40** | **114** | **217** |
+| **all** | **43** | **20** | **40** | **115** | **218** |
 
 ## Block devices
 
@@ -441,6 +441,7 @@ Open lines (struck lines are not counted):
 - **USR-13** usability, S. An installed system has no `/var/run` (only `/run`), so sshd logs `Couldn't create pid file "/var/run/sshd.pid": No such file or directory` at every start (v1.1.2-rc2 on the Parallels VM); it runs on under `svc`. Make `/var/run` a link to `/run`, or set `PidFile` in the package's `sshd_config`.
 - ~~**USR-14** correctness, S. `signal-async` fails under Hyper-V generation 2 with two vCPUs ("the signal probe reported a failure"). Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).~~ Fixed by the Hyper-V tests unit (2026-12-07): the parent's spin was bounded at 4e7 iterations, which at native speed ran out before the child's 20 ms sleep (any fast CPU); now 1e9.
 - ~~**USR-15** usability, L. `cosmo-install --free` needs a free stretch already on the disk: nothing shrinks a partition (NTFS in particular) to make one, so Windows' Disk Management must first (the owner's plan, 2026-12-20: `cosmo-shrink`, without moving data, refusing BitLocker, a dirty volume or a hibernated Windows).~~ Done 2026-12-20: `cosmo-shrink` (docs/audit/2026-12-20-ntfs-shrink-report.md).
+- **USR-16** nice-to-have, M. The native C library's mathematics, the rest: the Bessel functions, `<complex.h>`, `<fenv.h>`, `<tgmath.h>` and `long double`; and speed, a fifth of glibc's for most functions (docs/libc/math.md). An empty `libm.a` for a build that names `-lm`, once a compiler on the target links native programs.
 - ~~**USR-17** correctness, S. `svc stop` sent SIGTERM and returned at once, so in `svc restart` the new service met the old one still ending: a port in use, or a client answered by the one that was about to go. CI's `test-ports` failed so with Valkey, which saves its data as it stops. And `svc start` gave a service 200 ms to be up, which a busy machine can need for the spawn alone.~~ Done 2026-12-25: a stop returns when the service has ended, or is killed after 30 s; a start waits 10 s; `rc.test`, `tools/svc-stop-probe.py`.
 
 ## VFS

@@ -15,8 +15,7 @@ locked for threaded programs, and `errno` is per-thread: it lives in a
 block behind the thread pointer that `SYS_set_tls` installs, one for the
 first thread and one beside each created thread's stack
 (`docs/libc/invariants.md` L8). No
-`fork`. Floating point is there since the FP/SIMD unit: `%f`, `%e` and
-`%g` over `double`, converted by scaling and integer division -- no
-`long double`, no `%a`, no libm, and no claim of an exactly rounded last
-digit. Host test:
-`tests/host/test_libc.c`.
+`fork`. `<math.h>`, printf's `%f`, `%e`, `%g` and `%a`, and `strtod` are
+CeeSafe, exact or within a hair of it, and the same on both processors
+(`docs/libc/math.md`); there is no `long double`. Host tests:
+`tests/host/test_libc.c` and `tests/host/test_math.c`.

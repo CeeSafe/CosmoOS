@@ -684,6 +684,10 @@ PORTS = [
      True),
     ("kernel/arch/aarch64/acpi_event.cee", "kernel/arch/aarch64/acpi_event.c",
      "ACPI's fixed registers: none on AArch64", None, False),
+    ("libc/src/math.cee", "libc/src/math.c",
+     "the native C library's <math.h> (docs/libc/math.md)", None, False),
+    ("libc/src/fpconv.cee", "libc/src/fpconv.c",
+     "a double as text and text as a double: printf's float conversions, strtod, strtof and atof", None, False),
     ("userland/system/cosmo-grow.cee", "userland/system/cosmo-grow.c",
      "cosmo-grow: a copied disk image's partition table moved to the disk's end, its root grown (roadmap 1.3 R2)",
      None, False),
@@ -714,6 +718,8 @@ PORTS = [
      "polltest: SYS_poll as an event loop uses it, a whole user program (rc.test; POLLTEST: PASS)", None, False),
     ("userland/system/trunctest.cee", "userland/system/trunctest.c",
      "trunctest: SYS_ftruncate from a program: grown, cut, refused (rc.test; TRUNCTEST: PASS)", None, False),
+    ("userland/tests/mathtest.cee", "userland/tests/mathtest.c",
+     "mathtest: <math.h>, printf's and strtod's doubles on the machine itself (rc.test; MATHTEST: PASS)", None, False),
     ("userland/system/locktest.cee", "userland/system/locktest.c",
      "locktest: SYS_file_lock from programs: excluded, shared, cut, waited for, given up (rc.test; LOCKTEST: PASS)",
      None, False),
@@ -806,6 +812,12 @@ def ceesafec() -> str:
     return exe
 
 
+# The ports that may use floating point: the C library's, for programs, whose vector registers the kernel saves, and
+# their test. The kernel itself must not touch them (scripts/check-fpregs.sh), so every other port is compiled with
+# --no-float.
+FLOATS = {"libc/src/math.cee", "libc/src/fpconv.cee", "userland/tests/mathtest.cee"}
+
+
 def generated(exe: str, work: Path) -> dict[str, str]:
     """Every generated file, by its path in the tree, as the pinned ceesafec makes it now."""
     files: dict[str, str] = {}
@@ -814,7 +826,8 @@ def generated(exe: str, work: Path) -> dict[str, str]:
         # The exports header is included by its name under kernel/include (kernel/handle_types.h): the generated C
         # includes it by that name rather than defining its structs again, and its guard comes from it (CeeSafe ADR 0030).
         include = None if header is None else str(Path(header).relative_to("kernel/include"))
-        subprocess.run([exe, "build", "--profile", "freestanding", "--no-float", *(["--kernel", "cosmoos"] if kernel else []),
+        subprocess.run([exe, "build", "--profile", "freestanding", *([] if source in FLOATS else ["--no-float"]),
+                        *(["--kernel", "cosmoos"] if kernel else []),
                         *(["--exports-header", include] if include else []), "--emit", "c", "-o", out, source],
                        cwd=ROOT, check=True)
         main = (out / "main.c").read_text()
