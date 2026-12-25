@@ -479,8 +479,9 @@ the pcb and its queue; `-EAFNOSUPPORT`).
 
 **`int udp_bind(pcb, local)`** Registers (address, port) in the global
 pcb list under the UDP spinlock; port 0 picks an ephemeral port.
-`-EINVAL` (already bound, wrong family), `-EADDRINUSE` (the same port
-with an equal or wildcard address), `-EADDRNOTAVAIL` (an address we
+`-EINVAL` (already bound), `-EAFNOSUPPORT` (another family, but for a
+dual pcb IPv4), `-EADDRINUSE` (the port is held at an address in
+common, by one that does not share it: design.md, "Who holds a port"), `-EADDRNOTAVAIL` (an address we
 do not own). Any context. **`void udp_unbind(pcb)`** removes it and
 drains the queue.
 
@@ -504,7 +505,7 @@ The caller frees it.
 
 **`void udp_input(nif, m, ip4, ip6)`** Worker only: length and
 checksum checks (`rx_bad_len`, `rx_bad_cksum`), lookup by destination
-port and address (exact, then wildcard), enqueue (`rx_queue_full`) and
+port and address (connected, exact, wildcard, dual), enqueue (`rx_queue_full`) and
 wake the socket; no listener earns an ICMP port unreachable on v4
 unicast (`rx_no_port`). **`udp_get_stats`**: `rx`, `rx_bad_len`,
 `rx_bad_cksum`, `rx_no_port`, `rx_queue_full`, `tx`.
@@ -573,8 +574,8 @@ reference last. Thread context.
 
 **`int tcp_bind(pcb, local)`** Records the local address and port
 (ephemeral when 0). `-EAFNOSUPPORT` (family), `-EINVAL` (not CLOSED),
-`-EADDRINUSE` (a pcb other than a TIME_WAIT one uses the port with an
-overlapping address), `-EADDRNOTAVAIL`.
+`-EADDRINUSE` (a pcb other than a TIME_WAIT one or a listener's child
+holds the port at an address in common, and does not share it), `-EADDRNOTAVAIL`.
 
 **`int tcp_listen(pcb, backlog)`** LISTEN with `backlog` clamped to
 `1..TCP_MAX_BACKLOG` and a SYN cache allocated. `-EINVAL` unless bound
@@ -603,7 +604,7 @@ is asynchronous: the worker moves the pcb to ESTABLISHED (or sets
 `sock_wake`. `-EAFNOSUPPORT` (family), `-EINVAL` (unspecified peer),
 `-EALREADY` (SYN already sent), `-EISCONN` (not CLOSED otherwise),
 `-ENETUNREACH` (no route or interface down), `-EADDRINUSE` (no free
-port), output errors. Thread context.
+port, or a connection between the same two ends), output errors. Thread context.
 
 **`int64_t tcp_send(pcb, data, len)`** Copies into `sndbuf`, which grows
 while the network takes more than it holds, and
@@ -855,9 +856,12 @@ reach the same two). A value is an `int`, except `SO_LINGER`'s: -1 off,
 else its seconds, and the two time limits', microseconds with 0 for none.
 The socket keeps its own (`setOwn`): the time limits, on sockets of every
 kind; `SO_BROADCAST`, a datagram or raw socket's leave to send to
-255.255.255.255 (`-EACCES` without it); and `SO_LINGER`'s seconds
-(`sock_last_closed`). The TCP options are the connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
-`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT`), `SO_KEEPALIVE` (on by default), `SO_LINGER` on with 0 seconds (`close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way; it sends what a cork holds), `TCP_CORK` (less than a segment is held until it is cleared, the connection is closed, or 200 ms are over: design.md, "Corking"), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings), and `IPV6_V6ONLY` (1 only: an IPv6 socket never carries IPv4). A child takes its listener's keepalive, linger, nodelay, cork, buffer and time
+255.255.255.255 (`-EACCES` without it); `SO_LINGER`'s seconds
+(`sock_last_closed`); `SO_REUSEPORT`, and `SO_REUSEADDR` of a datagram
+socket, which share a port; and `IPV6_V6ONLY`, an IPv6 socket's until it is
+bound or connected (`-EINVAL` after): 1 at first, and with 0 the socket
+serves IPv4 too (design.md, "Who holds a port"). The TCP options are the connection's (`tcp_setopt`, `tcp_getopt`, under the pcb lock):
+`SO_REUSEADDR` (reads 1: bind already reuses a port left in `TIME_WAIT` or held by a listener's children alone), `SO_KEEPALIVE` (on by default), `SO_LINGER` on with 0 seconds (`close` resets the connection), `SO_SNDBUF` and `SO_RCVBUF` (how far the buffer may grow, between 64 KiB and the machine's bound; its size now is what reads back), `TCP_NODELAY` (kept: no send is delayed either way; it sends what a cork holds), `TCP_CORK` (less than a segment is held until it is cleared, the connection is closed, or 200 ms are over: design.md, "Corking"), `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (the connection's own keepalive timings). A child takes its listener's keepalive, linger, nodelay, cork, buffer and time
 settings when the handshake completes, as Linux's do. Any other option, or
 one this kind of socket does not have, is `-ENOPROTOOPT`; a
 value out of range is `-EINVAL`. Nothing is taken and then ignored.

@@ -42,6 +42,12 @@ extern "C" {
         pkt: mbuf_pkt;
     }
     struct mbufq;
+    struct net_use {
+        uid: u32;
+        dual: AtomicU8;
+        addr: AtomicU8;
+        port: AtomicU8;
+    }
     struct waitqueue;
     struct credentials;
     struct unix_sock;
@@ -52,6 +58,7 @@ extern "C" {
         remote: netaddr;
         rxq: mbufq;
         sock: *mut socket;
+        @cname("use") use_: net_use;
     }
     struct tcp_pcb {
         state: u32;
@@ -61,6 +68,7 @@ extern "C" {
         /// Written with __atomic_store_n by tcp.c; read here through tcpError.
         error: i32;
         sock: *mut socket;
+        @cname("use") use_: net_use;
     }
     struct raw_pcb {
         rxq: mbufq;
@@ -130,6 +138,9 @@ extern "C" {
     fn m_freem(m: *mut mbuf);
     fn socket_floor_type() -> *kobject_type;
 
+    fn netaddr_is_mapped(a: *netaddr) -> bool;
+    fn netaddr_unmap(a: *mut netaddr);
+    fn netaddr_map(a: *mut netaddr);
     fn udp_pcb_init(pcb: *mut udp_pcb, family: u16) -> i32;
     fn udp_unbind(pcb: *mut udp_pcb);
     fn udp_bind(pcb: *mut udp_pcb, local: *netaddr) -> i32;
@@ -200,6 +211,7 @@ const SOL_SOCKET: i32 = 1;
 // What a socket is, read only, by Linux's numbers.
 const SO_TYPE: i32 = 3;
 const SO_REUSEADDR: i32 = 2;
+const SO_REUSEPORT: i32 = 15;
 const SO_BROADCAST: i32 = 6;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
@@ -243,6 +255,7 @@ const TCP_CLOSE_WAIT: u32 = 7;
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
 const EACCES: i32 = 13;
+const ENETUNREACH: i32 = 101;
 const ETIMEDOUT: i32 = 110;
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
@@ -665,6 +678,41 @@ unsafe fn settleConnecting(s: *mut socket) {
     mutex_unlock(lockOf(s));
 }
 
+/// How a TCP or UDP socket holds its port.
+/// Safety: `s` is a live socket of one of the two.
+unsafe fn useOf(s: *mut socket) -> *mut net_use =>
+    if (Ptr.toBorrow(s as *socket).kind == SOCK_DGRAM) borrow mut Ptr.toBorrowMut(s).udp.use_ as *mut net_use
+        else borrow mut Ptr.toBorrowMut(Ptr.toBorrow(s as *socket).tcp).use_ as *mut net_use;
+
+/// Whether `s` is an IPv6 socket that serves IPv4 too (IPV6_V6ONLY off).
+/// Safety: `s` is a live socket, not a raw or unix one.
+unsafe fn isDual(s: *mut socket) -> bool =>
+    Ptr.toBorrow(useOf(s) as *net_use).dual.loadWith(LoadOrdering.Relaxed) != 0;
+
+/// An address a program gave the socket, as the protocols take it, in `words`: an IPv4 address named in IPv6's way
+/// becomes one. Null when that is asked of a socket of IPv6 alone.
+/// Safety: `s` is a live inet socket; `addr` points to a netaddr; `words` outlives the pointer.
+unsafe fn plainAddr(s: *mut socket, addr: *netaddr, words: borrow mut [u32; 5]) -> *netaddr {
+    if (Ptr.toBorrow(s as *socket).family != AF_INET6 || !netaddr_is_mapped(addr)) {
+        return addr;
+    }
+    if (!isDual(s)) {
+        return 0 as *netaddr;
+    }
+    let plain = words as *mut [u32; 5] as *mut netaddr;
+    copyAddr(plain, addr);
+    netaddr_unmap(plain);
+    return plain as *netaddr;
+}
+
+/// An address the socket tells its program: an IPv6 socket names an IPv4 one in IPv6's way.
+/// Safety: `s` is a live socket; `a` is null or points to a netaddr of the caller's.
+unsafe fn named(s: *mut socket, a: *mut netaddr) {
+    if (!a.isNull() && Ptr.toBorrow(s as *socket).family == AF_INET6) {
+        netaddr_map(a);
+    }
+}
+
 /// socket.h's ksock_bind. Reserved ports are judged on the caller's credentials now, not on who made the socket.
 /// Safety: `s` is a live socket; `addr` points to a netaddr.
 @export("ksock_bind")
@@ -680,13 +728,18 @@ unsafe fn bind(s: *mut socket, addr: *netaddr) -> i32 {
     if (a.port != 0 && a.port < 1024 && !cred_use(PRIV_NET, "bind a port below 1024\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM;
     }
+    var words = [0u32; 5];
+    let at = plainAddr(s, addr, borrow mut words);
+    if (at.isNull()) {
+        return -EINVAL;
+    }
     mutex_lock(lockOf(s));
     var rc = -EINVAL;
     if (Ptr.toBorrowMut(s).state == SS_UNCONNECTED) {
         rc = if (Ptr.toBorrowMut(s).kind == SOCK_DGRAM) udp_bind(
             borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb,
-            addr,
-        ) else tcp_bind(Ptr.toBorrowMut(s).tcp, addr);
+            at,
+        ) else tcp_bind(Ptr.toBorrowMut(s).tcp, at);
         if (rc == 0) {
             setState(s, SS_BOUND);
         }
@@ -771,6 +824,7 @@ unsafe fn accept(s: *mut socket, out: *mut *mut socket, peer: *mut netaddr) -> i
     setState(c, SS_CONNECTED);
     if (!peer.isNull()) {
         copyAddr(peer, borrow Ptr.toBorrow(child as *tcp_pcb).remote as *netaddr);
+        named(s, peer);
     }
     let o = SliceMut.fromRaw(out, 1);
     o[0] = c;
@@ -802,11 +856,16 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
     if (Ptr.toBorrowMut(s).kind == SOCK_RAW) {
         return -EOPNOTSUPP;
     }
+    var words = [0u32; 5];
+    let at = plainAddr(s, addr, borrow mut words);
+    if (at.isNull()) {
+        return -ENETUNREACH;
+    }
     mutex_lock(lockOf(s));
     var rc: i32 = 0;
     let state = Ptr.toBorrowMut(s).state;
     if (Ptr.toBorrowMut(s).kind == SOCK_DGRAM) {
-        rc = udp_connect(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, addr);
+        rc = udp_connect(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, at);
         if (rc == 0) {
             setState(s, SS_CONNECTED);
         }
@@ -826,7 +885,7 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
             rc = connectOutcome(s);
         }
     } else {
-        rc = tcp_connect(Ptr.toBorrowMut(s).tcp, addr);
+        rc = tcp_connect(Ptr.toBorrowMut(s).tcp, at);
         if (rc == 0 && io_nonblocking(nonblockOf(s))) {
             let st = tcp_state_of(Ptr.toBorrowMut(s).tcp);
             if (st == TCP_SYN_SENT || st == TCP_SYN_RCVD) {
@@ -905,6 +964,11 @@ unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -
                 return -ENOTCONN as i64;
             }
             dst = borrow Ptr.toBorrowMut(s).udp.remote as *netaddr;
+        }
+        var words = [0u32; 5];
+        dst = plainAddr(s, dst, borrow mut words);
+        if (dst.isNull()) {
+            return -ENETUNREACH as i64;
         }
         if (!mayReach(s, dst)) {
             return -EACCES as i64;
@@ -1027,6 +1091,7 @@ unsafe fn datagram(
             return w as i64;
         }
     }
+    named(s, from);
     cut = truncate<u64>(whole) > len as u64;
     return if (cut && (how & TRUNC) == 0) truncate<i64>(len) else whole;
 }
@@ -1075,6 +1140,7 @@ unsafe fn receive(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr
         if (n > 0) {
             if (!from.isNull()) {
                 copyAddr(from, borrow Ptr.toBorrow(pcb as *tcp_pcb).remote as *netaddr);
+                named(s, from);
             }
             return n;
         }
@@ -1129,6 +1195,33 @@ unsafe fn shutdown(s: *mut socket, how: i32) -> i32 {
     return rc;
 }
 
+/// The flag an option sets that lets sockets share a port: SO_REUSEPORT on TCP and UDP, SO_REUSEADDR on UDP (TCP's
+/// reads 1 whatever it is set to: tcp_setopt). Null for any other.
+/// Safety: `s` is a live socket.
+unsafe fn sharedBy(s: *mut socket, opt: i32) -> *AtomicU8 {
+    let b = Ptr.toBorrow(s as *socket);
+    if (b.family == AF_UNIX || b.kind == SOCK_RAW) {
+        return 0 as *AtomicU8;
+    }
+    let u = Ptr.toBorrow(useOf(s) as *net_use);
+    return if (opt == SO_REUSEPORT) borrow u.port as *AtomicU8
+        else if (opt == SO_REUSEADDR && b.kind == SOCK_DGRAM) borrow u.addr as *AtomicU8 else 0 as *AtomicU8;
+}
+
+/// IPV6_V6ONLY on an IPv6 socket: before it has an address, since that decides which it may have.
+/// Safety: `s` is a live socket of IPv6.
+unsafe fn setOnlyV6(s: *mut socket, only: bool) -> i32 {
+    mutex_lock(lockOf(s));
+    let b = Ptr.toBorrow(s as *socket);
+    let port = if (b.kind == SOCK_DGRAM) b.udp.local.port else Ptr.toBorrow(b.tcp as *tcp_pcb).local.port;
+    let rc = if (b.state != SS_UNCONNECTED || port != 0) -EINVAL else 0;
+    if (rc == 0) {
+        Ptr.toBorrow(useOf(s) as *net_use).dual.storeWith(if (only) 0 else 1, StoreOrdering.Relaxed);
+    }
+    mutex_unlock(lockOf(s));
+    return rc;
+}
+
 /// The options that are the socket's own, whatever carries its bytes: how long a call waits, who may be reached, and
 /// how long a close lingers. Null for any other, or one that this kind of socket does not have.
 /// Safety: `s` is a live socket.
@@ -1152,12 +1245,19 @@ unsafe fn setOwn(s: *mut socket, opt: i32, value: i64) -> i32? {
         b.linger.storeWith(truncate<u32>(wait), StoreOrdering.Relaxed);
         return tcp_setopt(b.tcp, SOL_SOCKET, SO_LINGER, if (value > 0) -1 else value); // 0 aborts, and that is TCP's
     }
+    let how = sharedBy(s, opt);
+    if (!how.isNull()) {
+        let u = Ptr.toBorrowMut(useOf(s));
+        u.uid = b.uid; // the same for good: whose sockets may share
+        Ptr.toBorrow(how).storeWith(if (value != 0) 1 else 0, StoreOrdering.Relaxed);
+        return 0;
+    }
     return null;
 }
 
 /// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
-/// The time limits are every socket's, SO_BROADCAST a datagram's, the rest a connection's (tcp_setopt); IPV6_V6ONLY is
-/// a fact of this stack, whose IPv6 sockets never carry IPv4, so 1 is taken and 0 refused. Any other option, or one on
+/// The time limits are every socket's, SO_BROADCAST a datagram's, IPV6_V6ONLY an IPv6 one's (it starts at 1, and Linux's
+/// door sets 0), the rest a connection's (tcp_setopt). Any other option, or one on
 /// a socket it does not apply to, is -ENOPROTOOPT: an option taken and then ignored would be worse than a refusal
 /// (lx_setsockopt's reasoning).
 /// Safety: `s` is a live socket.
@@ -1174,7 +1274,7 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
         if (family != AF_INET6 || opt != IPV6_V6ONLY) {
             return -ENOPROTOOPT;
         }
-        return if (value != 0) 0 else -EINVAL;
+        return setOnlyV6(s, value != 0);
     }
     if (family == AF_UNIX || Ptr.toBorrowMut(s).kind != SOCK_STREAM || Ptr.toBorrowMut(s).tcp.isNull()) {
         return -ENOPROTOOPT;
@@ -1216,6 +1316,10 @@ unsafe fn about(s: *mut socket, opt: i32) -> i64? {
     if (opt == SO_LINGER && b.linger.loadWith(LoadOrdering.Relaxed) != 0) {
         return b.linger.loadWith(LoadOrdering.Relaxed) as i64;
     }
+    let shared = sharedBy(s, opt);
+    if (!shared.isNull()) {
+        return Ptr.toBorrow(shared).loadWith(LoadOrdering.Relaxed) as i64;
+    }
     if (opt == SO_DOMAIN) {
         return b.family as i64;
     }
@@ -1239,7 +1343,7 @@ unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
         v = about(s, opt) ?? 0;
     } else if (level == IPPROTO_IPV6) {
         if (family == AF_INET6 && opt == IPV6_V6ONLY) {
-            v = 1;
+            v = if (isDual(s)) 0 else 1;
         }
     } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {
         v = tcp_getopt(Ptr.toBorrowMut(s).tcp, level, opt);
@@ -1270,6 +1374,7 @@ unsafe fn getSockName(s: *mut socket, out: *mut netaddr) -> i32 {
     } else {
         copyAddr(out, borrow Ptr.toBorrow(Ptr.toBorrowMut(s).tcp as *tcp_pcb).local as *netaddr);
     }
+    named(s, out);
     return 0;
 }
 
@@ -1292,6 +1397,7 @@ unsafe fn getPeerName(s: *mut socket, out: *mut netaddr) -> i32 {
     } else {
         copyAddr(out, borrow Ptr.toBorrow(Ptr.toBorrowMut(s).tcp as *tcp_pcb).remote as *netaddr);
     }
+    named(s, out);
     return 0;
 }
 

@@ -9,6 +9,9 @@
  *   limits  SO_RCVTIMEO and SO_SNDTIMEO: receive, accept and send
  *   many    sendmmsg and recvmmsg
  *   close   SO_LINGER, and SO_BROADCAST before a broadcast
+ *   both    an IPv6 socket that serves IPv4 too, and one that does not
+ *   share   one port held by several sockets, and by a server that starts
+ *           again while its old connections live
  */
 
 #include "lxabi.h"
@@ -22,13 +25,16 @@
 #define NR_sendmmsg N(307, 269)
 #define NR_recvmmsg N(299, 243)
 #define NR_getsockname N(51, 204)
+#define NR_getpeername N(52, 205)
 
-enum { UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2, SOL_SOCKET = 1, SO_BROADCAST = 6, SO_LINGER = 13, SO_RCVTIMEO = 20,
-       SO_SNDTIMEO = 21 };
+enum { UNIX = 1, INET = 2, INET6 = 10, STREAM = 1, DGRAM = 2, SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_BROADCAST = 6,
+       SO_LINGER = 13, SO_REUSEPORT = 15, SO_RCVTIMEO = 20, SO_SNDTIMEO = 21, IPPROTO_IPV6 = 41, V6ONLY = 26 };
 enum { OOB = 1, PEEK = 2, TRUNC = 0x20, DONTWAIT = 0x40, WAITALL = 0x100, ERRQUEUE = 0x2000, WAITFORONE = 0x10000 };
-enum { E_AGAIN = 11, E_ACCES = 13, E_FAULT = 14, E_INVAL = 22, E_DOM = 33, E_OPNOTSUPP = 95, E_CONNRESET = 104 };
+enum { E_AGAIN = 11, E_ACCES = 13, E_FAULT = 14, E_INVAL = 22, E_DOM = 33, E_OPNOTSUPP = 95, E_ADDRINUSE = 98,
+       E_NETUNREACH = 101, E_CONNRESET = 104, E_CONNREFUSED = 111 };
 
 struct inet { uint16_t family, port; uint32_t addr; uint8_t zero[8]; };
+struct inet6 { uint16_t family, port; uint32_t flow; uint8_t addr[16]; uint32_t scope; };
 struct vec { void *base; size_t len; };
 struct msg {
     void *name;
@@ -340,6 +346,174 @@ static void closes(void)
     sc1(LX_close, s);
 }
 
+static int set(int s, int level, int opt, int on) { return (int)sc5(LX_setsockopt, s, level, opt, &on, sizeof(on)); }
+
+static int get(int s, int level, int opt)
+{
+    int v = -1;
+    uint32_t len = sizeof(v);
+    return sc5(LX_getsockopt, s, level, opt, &v, &len) == 0 ? v : -1;
+}
+
+/* Is `a` ::ffff:127.0.0.1 at this port? */
+static int is_mapped_loopback(const struct inet6 *a, uint16_t port)
+{
+    const char want[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 127, 0, 0, 1 };
+    return a->family == INET6 && a->port == port && same((const char *)a->addr, want, 16);
+}
+
+/* An IPv6 socket at :: and a port of the kernel's choice; `only` as V6ONLY, or -1 to leave it. */
+static int bound6(int type, int only, struct inet6 *at)
+{
+    int s = (int)sc3(LX_socket, INET6, type, 0);
+    uint32_t len = sizeof(*at);
+    *at = (struct inet6){ .family = INET6 };
+    CHECK(s >= 0 && get(s, IPPROTO_IPV6, V6ONLY) == 0 && (only < 0 || set(s, IPPROTO_IPV6, V6ONLY, only) == 0));
+    CHECK(sc3(LX_bind, s, at, sizeof(*at)) == 0 && sc3(NR_getsockname, s, at, &len) == 0 && len == sizeof(*at));
+    CHECK(set(s, IPPROTO_IPV6, V6ONLY, 1) == -E_INVAL);                /* it has its address */
+    return s;
+}
+
+static void both(void)
+{
+    struct inet6 at, peer, name;
+    struct inet v4 = { .family = INET, .addr = 0x0100007f }, from;
+    uint32_t len = sizeof(peer);
+    char b[8];
+    int l = bound6(STREAM, -1, &at), c = (int)sc3(LX_socket, INET, STREAM, 0), x = (int)sc3(LX_socket, INET, STREAM, 0);
+    CHECK(sc2(LX_listen, l, 4) == 0);
+    v4.port = at.port;
+    CHECK(sc3(LX_bind, x, &v4, sizeof(v4)) == -E_ADDRINUSE);           /* the port is the IPv6 socket's in both */
+    CHECK(sc3(LX_connect, c, &v4, sizeof(v4)) == 0);
+    int a = (int)sc4(LX_accept4, l, &peer, &len, 0);
+    len = sizeof(from);
+    CHECK(a >= 0 && sc3(NR_getsockname, c, &from, &len) == 0 && is_mapped_loopback(&peer, from.port));
+    len = sizeof(name);
+    CHECK(sc3(NR_getsockname, a, &name, &len) == 0 && is_mapped_loopback(&name, at.port) && len == sizeof(name));
+    CHECK(get(a, IPPROTO_IPV6, V6ONLY) == 0 && put(c, "four", 4, 0) == 4 && take(a, b, 4, 0) == 4 && same(b, "four", 4));
+    sc1(LX_close, a);
+    sc1(LX_close, c);
+
+    /* An IPv6 socket is a client of an IPv4 address too, by the same name. */
+    c = (int)sc3(LX_socket, INET6, STREAM, 0);
+    CHECK(sc3(LX_connect, c, &name, sizeof(name)) == 0);
+    len = sizeof(peer);
+    CHECK(sc3(NR_getpeername, c, &peer, &len) == 0 && is_mapped_loopback(&peer, at.port));
+    sc1(LX_close, c);
+    c = (int)sc3(LX_socket, INET6, STREAM, 0);
+    CHECK(set(c, IPPROTO_IPV6, V6ONLY, 1) == 0 && sc3(LX_connect, c, &name, sizeof(name)) == -E_NETUNREACH);
+    CHECK(sc3(LX_bind, c, &name, sizeof(name)) == -E_INVAL);
+    sc1(LX_close, c);
+    sc1(LX_close, l);
+
+    /* One of IPv6 alone leaves the port to IPv4. */
+    l = bound6(STREAM, 1, &at);
+    v4.port = at.port;
+    CHECK(sc2(LX_listen, l, 4) == 0 && sc3(LX_bind, x, &v4, sizeof(v4)) == 0);
+    c = (int)sc3(LX_socket, INET, STREAM, 0);
+    CHECK(sc3(LX_connect, c, &v4, sizeof(v4)) == -E_CONNREFUSED);
+    sc1(LX_close, c);
+    sc1(LX_close, x);
+    sc1(LX_close, l);
+
+    /* Datagrams: from an IPv4 socket, and back to it. */
+    int s = bound6(DGRAM, -1, &at), t = bound(DGRAM, &from);
+    v4.port = at.port;
+    CHECK(sc6(LX_sendto, t, "ask", 3, 0, &v4, sizeof(v4)) == 3);
+    len = sizeof(peer);
+    CHECK(sc6(LX_recvfrom, s, b, 8, PEEK, &peer, &len) == 3 && is_mapped_loopback(&peer, from.port));
+    len = sizeof(peer);
+    CHECK(sc6(LX_recvfrom, s, b, 8, 0, &peer, &len) == 3 && is_mapped_loopback(&peer, from.port));
+    CHECK(sc6(LX_sendto, s, "reply", 5, 0, &peer, sizeof(peer)) == 5);
+    len = sizeof(from);
+    CHECK(sc6(LX_recvfrom, t, b, 8, 0, &from, &len) == 5 && from.family == INET && from.port == at.port);
+    sc1(LX_close, s);
+    sc1(LX_close, t);
+}
+
+static void share(void)
+{
+    enum { FLOWS = 40 };
+    char b[4];
+    for (int type = STREAM; type <= DGRAM; type++) {
+        struct inet at;
+        int one = (int)sc3(LX_socket, INET, type, 0), two = (int)sc3(LX_socket, INET, type, 0);
+        int three = (int)sc3(LX_socket, INET, type, 0), c[FLOWS], seen[FLOWS + 1] = { 0 }, owner[FLOWS + 1] = { 0 };
+        uint16_t port[FLOWS];
+        uint32_t len = sizeof(at);
+        at = (struct inet){ .family = INET, .addr = 0x0100007f };
+        CHECK(set(one, SOL_SOCKET, SO_REUSEPORT, 1) == 0 && set(two, SOL_SOCKET, SO_REUSEPORT, 5) == 0);
+        CHECK(get(two, SOL_SOCKET, SO_REUSEPORT) == 1 && get(three, SOL_SOCKET, SO_REUSEPORT) == 0);
+        CHECK(sc3(LX_bind, one, &at, sizeof(at)) == 0 && sc3(NR_getsockname, one, &at, &len) == 0);
+        CHECK(sc3(LX_bind, two, &at, sizeof(at)) == 0 && sc3(LX_bind, three, &at, sizeof(at)) == -E_ADDRINUSE);
+        if (type == STREAM)
+            CHECK(sc2(LX_listen, one, FLOWS) == 0 && sc2(LX_listen, two, FLOWS) == 0);
+        for (int i = 0; i < FLOWS; i++) {
+            c[i] = (int)sc3(LX_socket, INET, type, 0);
+            CHECK(sc3(LX_connect, c[i], &at, sizeof(at)) == 0 && put(c[i], "a", 1, 0) == 1 && put(c[i], "b", 1, 0) == 1);
+            struct inet mine;
+            len = sizeof(mine);
+            CHECK(sc3(NR_getsockname, c[i], &mine, &len) == 0);
+            port[i] = mine.port;
+        }
+        int got[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++) {
+            int s = k == 0 ? one : two;
+            CHECK(limit(s, SO_RCVTIMEO, 300) == 0);
+            for (;;) {
+                struct inet from = { .port = 0 };
+                uint32_t size = sizeof(from);
+                long r = type == STREAM ? sc4(LX_accept4, s, 0, 0, 0) : sc6(LX_recvfrom, s, b, 4, 0, &from, &size);
+                if (r < 0)
+                    break;
+                if (type == DGRAM) {   /* all of a flow comes to one and in order, but two flows may be mixed */
+                    int i = 0;
+                    while (i < FLOWS && port[i] != from.port)
+                        i++;
+                    CHECK(i < FLOWS && r == 1 && seen[i] < 2 && b[0] == 'a' + seen[i] && (seen[i] == 0 || owner[i] == k));
+                    owner[i] = k;
+                    got[k] += seen[i]++;
+                    continue;
+                }
+                got[k]++;
+                CHECK(take((int)r, b, 2, WAITALL) == 2 && b[0] == 'a' && b[1] == 'b');
+                sc1(LX_close, r);
+            }
+        }
+        CHECK(got[0] + got[1] == FLOWS && got[0] >= 5 && got[1] >= 5);
+        for (int i = 0; i < FLOWS; i++)
+            sc1(LX_close, c[i]);
+        sc1(LX_close, one);
+        sc1(LX_close, two);
+        sc1(LX_close, three);
+    }
+
+    /* SO_REUSEADDR: datagram sockets that all ask share; a listener's port is free again while its connections live. */
+    struct inet at;
+    int u = bound(DGRAM, &at), v = (int)sc3(LX_socket, INET, DGRAM, 0), w = (int)sc3(LX_socket, INET, DGRAM, 0);
+    CHECK(set(v, SOL_SOCKET, SO_REUSEADDR, 1) == 0 && sc3(LX_bind, v, &at, sizeof(at)) == -E_ADDRINUSE);
+    CHECK(set(u, SOL_SOCKET, SO_REUSEADDR, 1) == 0 && sc3(LX_bind, v, &at, sizeof(at)) == 0);
+    CHECK(sc6(LX_sendto, w, "x", 1, 0, &at, sizeof(at)) == 1 && take(v, b, 4, 0) == 1);   /* the last one's */
+    sc1(LX_close, u);
+    sc1(LX_close, v);
+    sc1(LX_close, w);
+    uint32_t len = sizeof(at);
+    int l = (int)sc3(LX_socket, INET, STREAM, 0), n = (int)sc3(LX_socket, INET, STREAM, 0);
+    int c = (int)sc3(LX_socket, INET, STREAM, 0);
+    at = (struct inet){ .family = INET, .addr = 0x0100007f };
+    CHECK(set(l, SOL_SOCKET, SO_REUSEADDR, 1) == 0 && set(n, SOL_SOCKET, SO_REUSEADDR, 1) == 0);
+    CHECK(sc3(LX_bind, l, &at, sizeof(at)) == 0 && sc3(NR_getsockname, l, &at, &len) == 0 && sc2(LX_listen, l, 1) == 0);
+    CHECK(sc3(LX_connect, c, &at, sizeof(at)) == 0);
+    int a = (int)sc4(LX_accept4, l, 0, 0, 0);
+    CHECK(a >= 0 && sc3(LX_bind, n, &at, sizeof(at)) == -E_ADDRINUSE);
+    sc1(LX_close, l);
+    CHECK(sc3(LX_bind, n, &at, sizeof(at)) == 0 && sc2(LX_listen, n, 1) == 0);
+    CHECK(put(c, "old", 3, 0) == 3 && take(a, b, 3, WAITALL) == 3);
+    sc1(LX_close, a);
+    sc1(LX_close, c);
+    sc1(LX_close, n);
+}
+
 static void part(const char *name, void (*fn)(void))
 {
     int before = g_failed;
@@ -360,6 +534,13 @@ int main(int argc, char **argv)
     part("limits", limits);
     part("many", many);
     part("close", closes);
+    long six = sc3(LX_socket, INET6, STREAM, 0);
+    sc1(LX_close, six);
+    if (six == -97)                                                    /* a Linux without IPv6 */
+        lx_puts("lxmsg: both not asked: no IPv6 here\n");
+    else
+        part("both", both);
+    part("share", share);
     lx_puts(g_failed ? "lxmsg: FAIL\n" : "lxmsg: ok\n");
     return g_failed;
 }

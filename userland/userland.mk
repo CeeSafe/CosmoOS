@@ -103,7 +103,7 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # same runtime and hook: USER_CEE_LINKED.
 USER_CEE_PROGRAMS := hostname cosmo-grow cosmo-seed cosmo-shrink netcfg ip sync syslogd vmmtest polltest trunctest \
 	locktest
-USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-upgrade vmctl
+USER_CEE_LINKED := $(USER_CEE_PROGRAMS) cosmo-install blkid cosmo-key cosmo-upgrade vmctl
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1)) \
 	$(if $(filter $(1),$(USER_CEE_LINKED)),userland/lib/ceesafe_panic.c)
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)

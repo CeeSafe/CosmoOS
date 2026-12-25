@@ -616,6 +616,8 @@ LINUXTEST_MARKERS = [
     r"^lxmsg: limits ok$",
     r"^lxmsg: many ok$",
     r"^lxmsg: close ok$",
+    r"^lxmsg: both ok$",
+    r"^lxmsg: share ok$",
     r"^lxmsg: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"

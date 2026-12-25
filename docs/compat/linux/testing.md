@@ -233,8 +233,12 @@ UDP and both kinds of unix socket: `peek` (the bytes stay), `wait`
 (`MSG_DONTWAIT`; `MSG_WAITALL` across a writer's pieces and to the end),
 `trunc` (a datagram's whole length, a stream's bytes thrown away), `limits`
 (`SO_RCVTIMEO` and `SO_SNDTIMEO`: receive, accept, send), `many` (`sendmmsg`,
-`recvmmsg`) and `close` (`SO_LINGER` with seconds and with none,
-`SO_BROADCAST`), then `lxmsg: ok`; on Linux too.
+`recvmmsg`), `close` (`SO_LINGER` with seconds and with none,
+`SO_BROADCAST`), `both` (an IPv6 socket that serves IPv4: the names it gives,
+the port it holds in both, as a client, with datagrams; one of IPv6 alone) and
+`share` (`SO_REUSEPORT` listeners and datagram sockets each get flows;
+`SO_REUSEADDR`; a listener's port while its connections live), then `lxmsg:
+ok`; on Linux too.
 `tools/lx-msg-flags-probe.py` proves the first two against the old answers.
 
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the

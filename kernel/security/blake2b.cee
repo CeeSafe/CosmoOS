@@ -1,0 +1,169 @@
+// blake2b.cee - BLAKE2b (RFC 7693), plain and keyed (kernel/blake2b.h). Ported from blake2b.c.
+//
+// The 64-bit word version: twelve rounds of add-rotate-xor over a 128-byte block, with no table that a secret indexes
+// -- the same work for every input.
+
+@header("kernel/blake2b.h", "kernel/string.h")
+extern "C" {
+    struct blake2b {
+        h: [u64; 8];
+        t: [u64; 2];
+        buf: [u8; 128];
+        buflen: usize;
+        outlen: usize;
+    }
+    fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
+}
+
+const IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1,
+    0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+
+/// Which message word each step of a round takes: ten rounds' worth, the last two rounds taking the first two again.
+static SIGMA: [[u8; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+fn rotr(x: u64, n: u32) -> u64 => (x >> n) | (x << (64 - n));
+
+/// Eight bytes from `at`, little-endian: written out, since the compiler then reads them as one load.
+fn word(b: borrow [u8; 128], at: usize) -> u64 =>
+    (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24) |
+        ((b[at + 4] as u64) << 32) | ((b[at + 5] as u64) << 40) | ((b[at + 6] as u64) << 48) |
+        ((b[at + 7] as u64) << 56);
+
+/// The mixing of four words of the work vector with two of the message.
+fn mix(v: borrow mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrappingAdd(v[b]).wrappingAdd(x);
+    v[d] = rotr(v[d] ^ v[a], 32);
+    v[c] = v[c].wrappingAdd(v[d]);
+    v[b] = rotr(v[b] ^ v[c], 24);
+    v[a] = v[a].wrappingAdd(v[b]).wrappingAdd(y);
+    v[d] = rotr(v[d] ^ v[a], 16);
+    v[c] = v[c].wrappingAdd(v[d]);
+    v[b] = rotr(v[b] ^ v[c], 63);
+}
+
+/// The buffer's block into the state; `last` for the final one.
+fn compress(s: borrow mut blake2b, last: bool) {
+    var m = [0u64; 16];
+    for (i in 0..m.length) {
+        m[i] = word(s.buf, i * 8);
+    }
+    var v = [0u64; 16];
+    for (i in 0..IV.length) {
+        v[i] = s.h[i];
+        v[i + 8] = IV[i];
+    }
+    v[12] ^= s.t[0];
+    v[13] ^= s.t[1];
+    if (last) {
+        v[14] ^= 0xffffffffffffffff;
+    }
+    for (r in 0..12usize) {
+        let z = borrow SIGMA[r % SIGMA.length];
+        mix(borrow mut v, 0, 4, 8, 12, m[z[0] as usize], m[z[1] as usize]);
+        mix(borrow mut v, 1, 5, 9, 13, m[z[2] as usize], m[z[3] as usize]);
+        mix(borrow mut v, 2, 6, 10, 14, m[z[4] as usize], m[z[5] as usize]);
+        mix(borrow mut v, 3, 7, 11, 15, m[z[6] as usize], m[z[7] as usize]);
+        mix(borrow mut v, 0, 5, 10, 15, m[z[8] as usize], m[z[9] as usize]);
+        mix(borrow mut v, 1, 6, 11, 12, m[z[10] as usize], m[z[11] as usize]);
+        mix(borrow mut v, 2, 7, 8, 13, m[z[12] as usize], m[z[13] as usize]);
+        mix(borrow mut v, 3, 4, 9, 14, m[z[14] as usize], m[z[15] as usize]);
+    }
+    for (i in 0..IV.length) {
+        s.h[i] ^= v[i] ^ v[i + 8];
+    }
+}
+
+/// `n` more bytes counted: 128 bits of them.
+fn count(s: borrow mut blake2b, n: u64) {
+    s.t[0] = s.t[0].wrappingAdd(n);
+    if (s.t[0] < n) {
+        s.t[1] = s.t[1].wrappingAdd(1);
+    }
+}
+
+fn absorb(s: borrow mut blake2b, input: Slice<u8>) {
+    var rest = input;
+    while (rest.length > 0) {
+        // The last block is compressed by final, with the flag: keep a full buffer until more input proves it is not
+        // the last.
+        if (s.buflen == 128) {
+            count(s, 128);
+            compress(s, false);
+            s.buflen = 0;
+        }
+        let room = 128 - s.buflen;
+        let take = if (room < rest.length) room else rest.length;
+        s.buf[s.buflen..s.buflen + take].copyFrom(rest[..take]);
+        s.buflen += take;
+        rest = rest[take..];
+    }
+}
+
+/// Safety: `s` is writable; `key` has `keylen` readable bytes, at most 64, or is null.
+@export("blake2b_init_key")
+unsafe fn initKey(s: *mut blake2b, outlen: usize, key: *void, keylen: usize) {
+    let used: usize = if (key.isNull()) 0 else keylen;
+    memset(s as *mut void, 0, layoutOf<blake2b>().size);
+    let b = Ptr.toBorrowMut(s);
+    b.h = IV;
+    // The parameter block's first word: digest length, key length, fanout 1, depth 1 (RFC 7693 section 2.5).
+    b.h[0] ^= 0x01010000 ^ ((used as u64) << 8) ^ (outlen as u64);
+    b.outlen = outlen;
+    // A key is the first block of input, zero-padded to 128 bytes.
+    if (used != 0) {
+        absorb(b, Slice.fromRaw(key as *u8, used));
+        b.buflen = 128; // the rest of the buffer is zeros
+    }
+}
+
+/// Safety: `s` is writable.
+@export("blake2b_init")
+unsafe fn init(s: *mut blake2b, outlen: usize) {
+    initKey(s, outlen, 0 as *void, 0);
+}
+
+/// Safety: `s` was initialised; `input` has `n` readable bytes outside it.
+@export("blake2b_update")
+unsafe fn update(s: *mut blake2b, input: *void, n: usize) {
+    if (n != 0) {
+        absorb(Ptr.toBorrowMut(s), Slice.fromRaw(input as *u8, n));
+    }
+}
+
+/// Safety: `s` was initialised; `out` has room for its `outlen` bytes. The state is wiped.
+@export("blake2b_final")
+unsafe fn final(s: *mut blake2b, out: *mut u8) {
+    let b = Ptr.toBorrowMut(s);
+    let used = b.buflen;
+    count(b, used as u64);
+    b.buf[used..].fill(0);
+    compress(b, true);
+    let to = SliceMut.fromRaw(out, b.outlen);
+    for (i in 0..to.length) {
+        to[i] = truncate<u8>(b.h[i / 8] >> truncate<u32>(i % 8 * 8));
+    }
+    memset(s as *mut void, 0, layoutOf<blake2b>().size);
+}
+
+/// Safety: `out` has room for `outlen` bytes, at most 64; `input` has `inlen` readable bytes.
+@export("blake2b")
+unsafe fn whole(out: *mut u8, outlen: usize, input: *void, inlen: usize) {
+    var s: blake2b;
+    let state = borrow mut s as *mut blake2b;
+    init(state, outlen);
+    update(state, input, inlen);
+    final(state, out);
+}

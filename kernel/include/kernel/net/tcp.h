@@ -152,6 +152,8 @@ struct tcp_pcb {
     /* bookkeeping */
     struct socket *sock;
     struct list_node hash_link;    /* the table bucket for local.port; empty when not in the table */
+    struct net_use use;            /* how it holds that port */
+    bool passive;                  /* a listener's child: its port stays free for the next listener */
     /* Reported by send/recv/poll, and by SO_ERROR through ksock_error.
      * Written only under pcb->lock and only with __atomic_store_n, because
      * two readers run without that lock -- output_result's fast path and
