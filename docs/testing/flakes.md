@@ -27,6 +27,14 @@ ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
 `ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
 waits for that now, 10 s at the most.
 
+**Fixed: `lxswap` had finished counting before it swapped (2026-12-25):**
+`lxswap: FAIL bad == 0 && rounds > 0` on x86-64, in PR #698's run. Two threads
+counted in 64 pages while a third sent the pages out, and the third asked that
+it had done so at least once. The two needed so little time that they were
+often done first: on a release kernel in 1999 of 2000 tries. No count was ever
+wrong. They count now until all pages have gone out eight times, and both must
+have counted on in between.
+
 **Fixed: `test-ports` lost a command it had typed (2026-12-25):** `no line
 matching '^tmux-gone=1$'` on x86-64, in the runs of PRs #679, #691 and #692.
 The first was put down to tmux's server ending late, and the test has waited
