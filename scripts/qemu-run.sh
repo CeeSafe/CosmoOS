@@ -15,6 +15,10 @@
 #               installed system's boots (make test-install, roadmap M2);
 #               default: every scratch disk below, and on virt a read-only
 #               boot disk. A USB disk that QEMU_USBDISK names stays
+#   QEMU_DISK_BUS  scsi: the boot disk is a disk on a virtio-SCSI host, as
+#               Google Cloud's and Proxmox's are (make test-cloud), instead
+#               of q35's SATA and virt's virtio-blk; more can be plugged
+#               into its bus, scsi0.0, while the machine runs
 #   QEMU_WRAP   a command QEMU is run through, word-split (for example
 #               `taskpolicy -b` on macOS to pin the whole process to the
 #               efficiency cores; docs/development.md, "Benchmark runs")
@@ -99,11 +103,17 @@ x86_drive="format=${QEMU_IMAGE_FORMAT:-raw}"
 a64_drive="if=none,id=boot,format=${QEMU_IMAGE_FORMAT:-raw}${boot_ro}"
 a64_bus=""
 a64_dev="-device virtio-blk-pci,drive=boot"
+x86_dev=""
 if [ "${QEMU_BOOT_MEDIA:-disk}" = cdrom ]; then
     x86_drive="media=cdrom,readonly=on,format=raw"
     a64_drive="if=none,id=boot,media=cdrom,readonly=on,format=raw"
     a64_bus="-device virtio-scsi-pci,id=scsi0"
     a64_dev="-device scsi-cd,drive=boot,bus=scsi0.0"
+elif [ "${QEMU_DISK_BUS:-}" = scsi ]; then
+    a64_bus="-device virtio-scsi-pci,id=scsi0"
+    a64_dev="-device scsi-hd,drive=boot,bus=scsi0.0,serial=boot-disk"
+    x86_drive="if=none,id=boot,format=${QEMU_IMAGE_FORMAT:-raw}"
+    x86_dev="$a64_bus $a64_dev"
 fi
 testdisk=${QEMU_TESTDISK:-$outdir/testdisk.img}
 test_devs=""
@@ -414,6 +424,7 @@ exec ${QEMU_WRAP:-} qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$firmware" \
     $vars_drive \
     -drive "$x86_drive,file=$image" \
+    $x86_dev \
     $test_devs \
     $nvme_devs \
     $rng_dev $trace \

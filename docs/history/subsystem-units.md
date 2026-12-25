@@ -5005,6 +5005,12 @@ See the [history index](README.md).
     it is there (`userland/system/metadata.cee`).
   - `test_metadata`; `make test-cloud` has the stages `amazon`, `google` and `silent`.
   - Report: `docs/audit/2026-12-24-cloud-metadata-report.md`.
+- **virtio_scsi: SCSI disks of a virtual machine** (2026-12-24, `virtio-scsi`):
+  - The module `virtio_scsi`, in CeeSafe: the disks and CD-ROMs of a virtio SCSI host
+    (Google Cloud, Proxmox), also those attached or detached while the machine runs.
+  - `test_virtio_scsi`; `make test-cloud`'s stage `google` has its root on such a disk.
+  - Backlog DRV-34 opened.
+  - Report: `docs/audit/2026-12-24-virtio-scsi-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.
