@@ -74,6 +74,8 @@ PORTS = [
     ("boot/uefi/memory_types.cee", "boot/uefi/memory_types.c",
      "Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low)", None, False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),
+    ("kernel/block/mbr.cee", "kernel/block/mbr.c", "The older partition table, a master boot record's",
+     "kernel/include/kernel/mbr.h", False),
     ("kernel/block/blk.cee", "kernel/block/blk.c",
      "The block layer: the registry, bio checks, the pending queue, timeouts, resets, unregistration, the flush "
      "sequences, the synchronous helpers (blk.h)", None, True),
@@ -332,6 +334,8 @@ PORTS = [
      True),
     ("kernel-services/filesystem/procfs/procfs.cee", "kernel-services/filesystem/procfs/procfs.c",
      "/proc: processes, their files, links and handles, the system files and /proc/net's paths (vfs.h)", None, True),
+    ("kernel-services/filesystem/fat/fat.cee", "kernel-services/filesystem/fat/fat.c",
+     "FAT12, FAT16 and FAT32 volumes, read only (vfs.h)", "kernel/include/kernel/fat.h", True),
     ("kernel-services/filesystem/cosmofs/cosmofs.cee", "kernel-services/filesystem/cosmofs/cosmofs.c",
      "cosmofs's directory blocks, the .snapshots directory and the tree locks (cosmofs_internal.h)", None, True),
     ("kernel-services/filesystem/cosmofs/cosmofs_vnode.cee", "kernel-services/filesystem/cosmofs/cosmofs_vnode.c",

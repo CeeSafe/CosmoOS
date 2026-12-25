@@ -33,7 +33,7 @@ Open lines (struck lines are not counted):
 
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
-| Block devices | 3 | 0 | 2 | 4 | 9 |
+| Block devices | 3 | 0 | 1 | 4 | 8 |
 | Boot chain and verified boot | 0 | 6 | 3 | 1 | 10 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **20** | **46** | **109** | **217** |
+| **all** | **42** | **20** | **45** | **109** | **216** |
 
 ## Block devices
 
@@ -61,7 +61,7 @@ Open lines (struck lines are not counted):
 - **BLK-2** correctness, S. USB storage: the timeout path clears `recovering`/`broken` after a failed BOT reset recovery; prove the state under a failed recovery and keep it.
 - **BLK-3** correctness, M. No bounce buffers: a 32- or 44-bit DMA device refuses page-cache pages above its mask with `-EINVAL` once RAM is above 4 GiB.
 - **BLK-4** usability, S. GPT: a disk whose primary or backup table alone is valid gets no partitions; recover from the good copy.
-- **BLK-5** usability, S. No partition scan when a disk registers after boot (USB, hot-plug); only `/dev/blkctl` RESCAN. Roadmap 1.2 B3's third PR scans a disk that arrives with a PCIe hot-plug slot's device; a USB disk that arrives late is still not scanned until asked.
+- ~~**BLK-5** usability, S. No partition scan when a disk registers after boot (USB, hot-plug); only `/dev/blkctl` RESCAN.~~ Done: a PCIe slot's disks in roadmap 1.2 B3, a USB disk's 2026-12-23, with the older partition table that sticks have ([report](audit/2026-12-23-fat-files-report.md)).
 - **BLK-6** nice-to-have, M. AHCI NCQ, deferred until a real disk shows it pays (four streams reach 87 % of NVMe without it).
 - **BLK-7** nice-to-have, S. USB storage scatter-gather beyond 16 segments, deferred (within noise of NVMe).
 - **BLK-8** nice-to-have, L. The rest of the NVMe feature set, only for a demonstrated device or workload.

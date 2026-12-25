@@ -47,6 +47,7 @@ FUZZ_USB_DESC_SRCS := tests/fuzz/fuzz_usb_desc.c drivers/usb/usb_desc.c kernel/c
 FUZZ_FBVALID_SRCS := tests/fuzz/fuzz_fbvalid.c kernel/core/fbvalid.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_CPUTIME_SRCS := tests/fuzz/fuzz_cputime.c kernel/process/cputime.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
 FUZZ_GPT_SRCS := tests/fuzz/fuzz_gpt.c kernel/block/gpt.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_DRIVER)
+FUZZ_FAT_SRCS := tests/fuzz/fuzz_fat.c kernel-services/filesystem/fat/fat.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_COSMOFS_SRCS := tests/fuzz/fuzz_cosmofs.c tests/fuzz/shim_fs.c \
 	kernel-services/filesystem/cosmofs/cosmofs_core.c \
 	kernel-services/filesystem/cosmofs/cosmofs.c \
@@ -94,7 +95,7 @@ FUZZ_DHCP_DNS_SRCS := tests/fuzz/fuzz_dhcp_dns.c tests/fuzz/shim_net.c kernel-se
 FUZZ_NET_FRAME_CORPUS := $(ROOT)/tests/fuzz/corpus/net_frame
 
 FUZZ_TARGETS := $(FUZZ_OUT)/fuzz_modelf $(FUZZ_OUT)/fuzz_elf $(FUZZ_OUT)/fuzz_pkg $(FUZZ_OUT)/fuzz_linux \
-	$(FUZZ_OUT)/fuzz_virtq $(FUZZ_OUT)/fuzz_cosmofs $(FUZZ_OUT)/fuzz_lz4 $(FUZZ_OUT)/fuzz_usb_desc $(FUZZ_OUT)/fuzz_fbvalid $(FUZZ_OUT)/fuzz_gpt $(FUZZ_OUT)/fuzz_cputime \
+	$(FUZZ_OUT)/fuzz_virtq $(FUZZ_OUT)/fuzz_cosmofs $(FUZZ_OUT)/fuzz_fat $(FUZZ_OUT)/fuzz_lz4 $(FUZZ_OUT)/fuzz_usb_desc $(FUZZ_OUT)/fuzz_fbvalid $(FUZZ_OUT)/fuzz_gpt $(FUZZ_OUT)/fuzz_cputime \
 	$(FUZZ_OUT)/fuzz_net_frame $(FUZZ_OUT)/fuzz_tcp_segments $(FUZZ_OUT)/fuzz_dhcp_dns $(FUZZ_OUT)/fuzz_net_config
 
 $(FUZZ_OUT)/fuzz_gpt: $(call src_paths,$(FUZZ_GPT_SRCS)) | $(CEE_STAMP)
@@ -149,6 +150,11 @@ $(FUZZ_OUT)/fuzz_usb_desc: $(call src_paths,$(FUZZ_USB_DESC_SRCS)) | $(CEE_STAMP
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(ROOT)/drivers/include $(call src_paths,$(FUZZ_USB_DESC_SRCS)) $(FUZZ_LDFLAGS) -o $@
+
+$(FUZZ_OUT)/fuzz_fat: $(call src_paths,$(FUZZ_FAT_SRCS)) $(ROOT)/tests/host/fat_host.h | $(CEE_STAMP)
+	$(call log,FUZZCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) $(call src_paths,$(FUZZ_FAT_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
 $(FUZZ_OUT)/fuzz_cosmofs: $(call src_paths,$(FUZZ_COSMOFS_SRCS)) | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)

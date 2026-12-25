@@ -56,7 +56,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   `-s`, work since roadmap 1.2 A2.)
 - `/proc` has the process directories and a fixed set of system files
   (`meminfo`, `stat`, `loadavg`, `uptime`, `mounts`, `version`,
-  `cpuinfo`). A process's nice value weighs its threads' share of a CPU
+  `cpuinfo`, `filesystems`). A process's nice value weighs its threads' share of a CPU
   but does not move them between CPUs (the balancer counts threads, not
   weights), and its user/system split of CPU
   time is sampled by the 250 Hz tick (the total is exact); `ps`'s `TT` column is a pair of Linux device numbers (`5,1`
@@ -111,6 +111,8 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   mirror holds at most four copies (backlog CFS-27), and a copy missing when the pool is
   mounted is rebuilt whole when it returns, not caught up (backlog
   CFS-29; [Mirrors](mirrors.md)).
+- A USB stick or memory card with a FAT file system is read, not written,
+  and exFAT, NTFS and ext4 are not read.
 - A root disk that appears late (USB storage) is not waited for: init
   stays on the live root and says so.
 

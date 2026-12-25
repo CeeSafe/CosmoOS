@@ -197,6 +197,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/block/blkserial.c \
 	kernel/block/bootvol.c \
 	kernel/block/gpt.c \
+	kernel/block/mbr.c \
 	kernel/ceesafe/ceesafe_rt_core.c \
 	kernel/ceesafe/ceesafe_panic.c \
 	kernel/ceesafe/crash_test.c \
@@ -232,6 +233,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/mountns.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
+	kernel-services/filesystem/fat/fat.c \
 	kernel-services/vfs/pagecache.c \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \

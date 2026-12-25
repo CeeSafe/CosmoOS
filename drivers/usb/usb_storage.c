@@ -29,6 +29,7 @@
 
 #include <drivers/usb.h>
 #include <kernel/diskid.h>
+#include <kernel/part_types.h>
 
 #define USBS_CBW_SIG      0x43425355u   /* "USBC" */
 #define USBS_CSW_SIG      0x53425355u   /* "USBS" */
@@ -709,6 +710,7 @@ static int usbs_probe(struct usb_device *udev, struct usb_interface *intf, const
     udev->drvdata = s;
     kinfo("usb-storage: %s is %s: %s %s %s, %llu blocks of %u bytes%s", udev->dev.name, s->bd.name, s->vendor,
           s->product, s->rev, (unsigned long long)capacity, bs, wp ? ", write-protected" : "");
+    blk_part_scan_late(s->bd.name);
     return 0;
 
 fail:

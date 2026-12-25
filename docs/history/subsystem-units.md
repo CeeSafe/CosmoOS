@@ -4720,6 +4720,15 @@ See the [history index](README.md).
     step l.
   - Backlog SEC-2 closed.
   - Report: `docs/audit/2026-12-23-audit-log-report.md`.
+- **USB sticks and memory cards** (2026-12-23, `fat-files`):
+  - `kernel-services/filesystem/fat/fat.cee`: FAT12, FAT16 and FAT32 with
+    long names, read only, as `vfat`.
+  - `kernel/block/mbr.cee`: the partition table a stick has; a stick plugged
+    in while the system runs has its partitions at once.
+  - `/proc/filesystems`, so `mount /dev/sda1 /media` finds the type.
+  - `test_fat`, `test_mbr` (host), `fuzz_fat`, `make test-net-login` step m.
+  - Backlog BLK-5 closed.
+  - Report: `docs/audit/2026-12-23-fat-files-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

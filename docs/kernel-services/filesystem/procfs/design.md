@@ -73,7 +73,7 @@ is readable by anything.
   /proc/<pid>/maps       its memory, a line per region (the linux-devices unit)
   /proc/<pid>/statm, comm, mounts   its size in pages, its name, the mounts
   /proc/self             a link to the reader's own directory
-  /proc/meminfo, stat, loadavg, uptime, mounts, version, cpuinfo
+  /proc/meminfo, stat, loadavg, uptime, mounts, version, cpuinfo, filesystems
                          the system files (P4)
   /proc/net/dev, route, arp, tcp, tcp6, udp, udp6, if_inet6
                          the network stack's tables (P4, shell completeness S1)

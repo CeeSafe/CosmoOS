@@ -86,6 +86,11 @@ Exit 0 PASS, 1 FAIL.
      kernel's messages, are in /var/log/messages, which others cannot read.
      On the reboot (e) the log is still there, crond has started by itself,
      and `deluser` leaves nothing of alice.
+  m. A USB stick, on the net boot, as one comes from another system: the
+     older partition table and a FAT partition, made here with mtools.
+     `mount /dev/sda1 /media` finds the type; a 3 MB file is read by its
+     long name in either case and its SHA-256 is right; writes are refused,
+     and so is umount while a shell is in it.
 """
 
 import argparse
@@ -882,6 +887,63 @@ def blank_disk_env(work):
             f" -drive if=none,id=blank,format=raw,file={path} -device virtio-blk-pci,drive=blank").strip()
 
 
+STICK_MIB = 48
+STICK_NAME = "Holiday photos 2026.jpeg"
+
+
+def usb_stick(work):
+    """m: a USB stick as they come: the older partition table, and one FAT
+    partition written by another system. Returns its path and the SHA-256
+    of the picture on it."""
+    path = os.path.join(work, "stick.img")
+    first = 2048
+    count = (STICK_MIB << 11) - first
+    table = bytearray(512)
+    table[440:444] = bytes.fromhex("efbeadde")
+    table[446:462] = bytes([0x80, 0, 0, 0, 0x0c, 0, 0, 0]) + first.to_bytes(4, "little") + count.to_bytes(4, "little")
+    table[510:512] = b"\x55\xaa"
+    with open(path, "wb") as f:
+        f.write(table)
+        f.truncate(STICK_MIB << 20)
+    picture = os.path.join(work, "picture")
+    data = os.urandom(3000001)
+    with open(picture, "wb") as f:
+        f.write(data)
+    vol = f"{path}@@{first * 512}"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", LC_ALL="C.UTF-8")
+    for cmd in (["mformat", "-i", vol, "-T", str(count), "-h", "64", "-s", "32", "-c", "4", "-v", "STICK", "::"],
+                ["mmd", "-i", vol, "::/DCIM"],
+                ["mcopy", "-i", vol, picture, f"::/DCIM/{STICK_NAME}"]):
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise Fail(f"{cmd[0]}: {p.stderr}")
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def stage_stick(b, results, sha):
+    """m: the stick, mounted without being told its type; read, listed by
+    its long name, refused writes, and let go of."""
+    out = b.run("dmesg | grep 'sda1'; lsblk")
+    need(out, r"part: sda1: sda partition 1, sectors 2048-\d+, type 0x0c, partuuid deadbeef-0000-0000-0000-0{11}1$",
+         "the stick's partition in the log")
+    need(out, r"^`-sda1\s+\S+\s+0\s+part", "lsblk: sda1")
+    out = b.status("mkdir -p /media && mount /dev/sda1 /media && grep ' /media ' /proc/mounts", "mnt")
+    need(out, r"^/dev/sda1 /media vfat ro 0 0$", "the stick in /proc/mounts")
+    need(out, r"^mnt=0$", "mount /dev/sda1 /media, the type found")
+    out = b.run(f"ls /media /media/DCIM; sha256sum '/media/dcim/{STICK_NAME.upper()}'; df /media")
+    need(out, rf"^{re.escape(STICK_NAME)}$", "the picture's name")
+    need(out, rf"^{sha}  ", "the picture's SHA-256, by its name in the other case")
+    out = b.run("touch /media/x; rm /media/DCIM/*; ls /media/DCIM | wc -l")
+    if len(re.findall(r"Read-only file system", out)) != 2:
+        raise Fail(f"the stick took a write: {out!r}")
+    need(out, r"^1$", "the picture still there")
+    out = b.status("(cd /media/DCIM && ! umount /media) && umount /media && ls -A /media | wc -l", "um")
+    need(out, r"^0$", "/media empty again")
+    need(out, r"^um=0$", "umount refused while a shell is there, and then done")
+    results.append("m. a USB stick with an MBR and a FAT16 partition from mtools: sda1, mounted with no type given; a "
+                   "3 MB file by its long name in either case, its SHA-256 right; writes refused; unmounted")
+
+
 def lsblk_rows(out):
     """k: lsblk's rows as (tree prefix, name, size, ro, type, mountpoint)."""
     rows = []
@@ -1060,9 +1122,11 @@ def stage_net(args, results, inst):
     want = hashlib.sha256(blob).hexdigest()
     srv, port = start_http(www)
     ssh_port = free_port()   # after the HTTP server has its port, so the two cannot be the same
+    stick, picture = usb_stick(work)
     b = Boot("net", inst["target"], work,
              {"QEMU_DISKS": "boot", "QEMU_NET_HOSTFWD": f"tcp:127.0.0.1:{ssh_port}-:22",
-              "QEMU_NET_HOSTNAME": HOSTNAME, "QEMU_EXTRA": blank_disk_env(work)}, args.timeout)
+              "QEMU_NET_HOSTNAME": HOSTNAME, "QEMU_EXTRA": blank_disk_env(work), "QEMU_USBDISK": stick},
+                          args.timeout)
     try:
         b.wait_prompt("the first prompt")
         log = b.text()
@@ -1125,6 +1189,7 @@ def stage_net(args, results, inst):
         stage_accounts(work, ssh_port, b)
         inst["nonce"] = os.urandom(8).hex()
         inst["blank"] = stage_mounting(b, results, inst)
+        stage_stick(b, results, picture)
         job_ran(b, results)
 
         rc = b.finish()

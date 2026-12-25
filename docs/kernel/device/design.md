@@ -244,6 +244,20 @@ from one good copy: either copy damaged and the disk has no partitions
 (logged with the check that failed). Recovery is recorded in the
 inventory, not done; the installer writes both copies.
 
+A disk that is "not GPT" may have the older table, a PC's master boot
+record, as USB sticks and memory cards do: `mbr_parse`
+(`kernel/block/mbr.cee`) reads it from the sector `gpt_parse` has already
+read, into the same `struct gpt_table`. The four primary partitions keep
+their numbers, and those in an extended partition are 5 onwards, found by
+its chain of further tables, which is only ever followed forwards and inside
+the extended partition. A partition's type is the table's type byte and
+fifteen zeros (`type 0x0c` in the log), and its PARTUUID the disk's signature
+and its number. A first sector that is a file system's own, a stick formatted
+without partitions, is no table: it is told apart by its description of a FAT
+volume, by exFAT's name, and by entries whose status byte no table has. As
+with a GPT, a table is taken whole or refused whole: a partition off the disk
+or over another, or a broken chain.
+
 `part.cee` registers each used entry as a `struct blkdev` of its own,
 named after the disk and the entry's number (not its position among the
 used ones): `vda` → `vda1`, `nvme0n1` → `nvme0n1p1`, `ahci0p0` →
@@ -268,11 +282,13 @@ partitions first and is refused with `-EBUSY` while any of them is in use
 first (D17). A disk that arrives with a device a PCIe hot-plug slot adds
 is scanned too (roadmap 1.2 B3, BLK-5): the hotplug thread lists the
 whole disks before the new functions probe and scans each one that is
-there after it, logging `part: vdc registered after boot: 2
-partition(s)`. Not every registration after boot is scanned: the
-self-tests unbind and rebind disks and count when each is released, and
-a scan holding one would change the count. A USB disk that arrives late
-is still scanned only when asked (`/dev/blkctl` RESCAN; backlog BLK-5).
+there after it (`blk_part_scan_late`), logging `part: vdc registered after
+boot: 2 partition(s)`. A USB disk's driver calls the same function when the
+disk has registered, in the thread that found it: before the boot scan it
+does nothing, and after it a stick's partitions are there as soon as the
+stick is. Not every registration after boot is scanned: the self-tests
+unbind and rebind disks and count when each is released, and a scan holding
+one would change the count. The USB driver's is over before its probe is.
 
 The boot scan first registers the boot volume when the boot archive
 carries one (`bootvol_register`, `kernel/block/bootvol.cee`; an installer

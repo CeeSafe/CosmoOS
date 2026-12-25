@@ -33,6 +33,7 @@ off one.
 | `/proc/uptime` | file, 0444 | seconds since boot and the CPUs' idle seconds summed, to 1/100 s |
 | `/proc/version` | file, 0444 | `Linux version`, uname's release (`6.0.0-cosmo`), the compiler in parentheses, then uname's version (`CosmoOS`, its version, the build) (shell completeness S3) |
 | `/proc/cpuinfo` | file, 0444, beyond a page on a machine of more than a few dozen CPUs | a block per online CPU: `processor\t: N`, then the boot CPU's identification in Linux's names -- x86-64 `vendor_id`, `cpu family`, `model`, `model name`, `stepping`; AArch64 `CPU implementer`, `CPU architecture`, `CPU variant`, `CPU part`, `CPU revision` -- and a blank line |
+| `/proc/filesystems` | file, 0444 | the types `mount` takes, one a line, `nodev` before those that take no device |
 | `/proc/mounts` | file, 0444 | one line per mount the reader's namespace sees, root first: source (`/dev/<disk>` or the filesystem's name), path (space, tab, newline and backslash as `\ooo`), type, `rw` or `ro`, `0 0` |
 | `/proc/sys` | dir, 0555 | `kernel` (`ostype`, `osrelease`, `version`, `hostname`, `pid_max`, `ngroups_max`, `cap_last_cap`, `random/boot_id`, `random/uuid`, `random/entropy_avail`, `random/poolsize`), `vm` (`overcommit_memory`, `max_map_count`), `fs` (`file-max`, `nr_open`), `net` (`core/somaxconn`, `ipv4/ip_local_port_range`, `ipv4/tcp_syncookies`): directories, and files of one line, 0444 |
 | `/proc/net` | dir, 0555 | `.`, `..` (`/proc`), and the files below (shell completeness S1) |

@@ -49,9 +49,8 @@ unsigned procfs_texts_live(void);
  * listing ends at offset 1026, not 66, and the walk's later picks follow
  * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
- * /proc/sys. And for smaps in a process's list: without it, it is
- * 0x41a078342c4d98e2 still. */
-#define PROCFS_DIGEST 0x97a6a23f7f2fc81full
+ * /proc/sys; and again that day for /proc/filesystems. */
+#define PROCFS_DIGEST 0xd235406a7a3f00f2ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
