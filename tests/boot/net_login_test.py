@@ -760,7 +760,7 @@ def wait_text(b, pattern, start, what):
         if m:
             return m
         if b.proc.poll() is not None:
-            raise Fail(f"{b.name}: QEMU exited (code {b.proc.returncode}) waiting for {what}")
+            raise b.qemu_gone(what)
         time.sleep(0.1)
     raise Fail(f"{b.name}: no {what} before the deadline")
 
