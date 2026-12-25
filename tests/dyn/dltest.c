@@ -7,7 +7,7 @@
  *     - libdltest.so found through RUNPATH: dltest_answer() is 42, its
  *       data symbol is reachable, dlclose succeeds;
  *     - a library that does not exist: dlopen is NULL, dlerror names it;
- *     - libtextrel.so (a text relocation): refused under W^X;
+ *     - libtextrel.so (a text relocation): written and then run, by turns;
  *     - LD_LIBRARY_PATH naming a shadow libdltest.so (answer 7) is
  *       honoured, and ignored when AT_SECURE (effective uid not the real);
  *     - ASLR: two runs of `dynhello addr` and of `dltest addr` place
@@ -113,12 +113,19 @@ int main(int argc, char **argv)
     const char *e = dlerror();
     CHECK(e != NULL && strstr(e, "libcosmo-missing.so") != NULL);
 
-    /* A text relocation: refused (W^X), with the reason dlerror gives. */
-    CHECK(dlopen(DIR "/libtextrel.so", RTLD_NOW) == NULL);
-    e = dlerror();
-    CHECK(e != NULL && strstr(e, "libtextrel.so") != NULL);
-    if (e)
-        printf("dltest: libtextrel.so refused: %s\n", e);
+    /* A text relocation: the linker writes the library's text, and code in
+     * the same page runs after it (memory by turns, lxjit.c). */
+    void *rel = dlopen(DIR "/libtextrel.so", RTLD_NOW);
+    CHECK(rel != NULL);
+    if (rel != NULL) {
+        int **ptr = dlsym(rel, "textrel_ptr");
+        int *target = dlsym(rel, "textrel_target");
+        int (*twenty)(void) = (int (*)(void))dlsym(rel, "textrel_code");
+        CHECK(ptr != NULL && target != NULL && *ptr == target && twenty != NULL);
+        if (ptr != NULL && twenty != NULL)
+            printf("dltest: libtextrel.so relocated: %d\n", **ptr + twenty());
+        CHECK(dlclose(rel) == 0);
+    }
 
     /* LD_LIBRARY_PATH: honoured, then ignored when AT_SECURE. */
     char out[256];

@@ -52,6 +52,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/memory/pmm.c \
 	kernel/memory/bootframes.c \
 	kernel/memory/directmap.c \
+	kernel/memory/turn.c \
 	kernel/memory/vmm.c \
 	kernel/memory/slab.c \
 	kernel/memory/kmalloc.c \

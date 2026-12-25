@@ -15,9 +15,10 @@
  * distinct each time.
  *
  * Then W^X (decision 4): code copied to the stack does not run (SIGSEGV),
- * and neither mmap nor mprotect will make memory writable and executable:
+ * and memory that is asked to be writable and executable is granted, each by
+ * turns (tests/linux/lxjit.c; aslr-native.c is refused it):
  *
- *   aslr: wx stack-exec=SIGSEGV mmap-wx=EINVAL mprotect-wx=EINVAL
+ *   aslr: wx stack-exec=SIGSEGV mmap-wx=mapped mprotect-wx=changed
  */
 
 #include <errno.h>

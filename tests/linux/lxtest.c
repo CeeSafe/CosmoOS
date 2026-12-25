@@ -2014,7 +2014,8 @@ int main(int argc, char **argv)
     CHECK(w[0] == 7);
     CHECKV(sc2(LX_munmap, m, 8192) == 0, 0);
     CHECKV(sc6(LX_mmap, 0, 4096, LX_PROT_READ, LX_MAP_PRIVATE, 77, 0) == -9, 0);   /* file mapping: bad fd */
-    CHECKV(sc6(LX_mmap, 0, 4096, LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0) == -22, 0);
+    long wx = sc6(LX_mmap, 0, 4096, LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0);
+    CHECKV(wx > 0 && sc2(LX_munmap, wx, 4096) == 0, wx);   /* granted; lxjit.c uses it */
     long fixed = sc6(LX_mmap, 0x30000000000UL, 4096, LX_PROT_READ | LX_PROT_WRITE, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
     CHECKV(fixed == 0x30000000000L, fixed);
     if (fixed > 0) {

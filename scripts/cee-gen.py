@@ -137,6 +137,9 @@ PORTS = [
     ("kernel/memory/directmap.cee", "kernel/memory/directmap.c",
      "The kernel's direct map of the boot memory's RAM and the boot framebuffer (directmap.h; vmm.c's map_direct_map)",
      "kernel/include/kernel/directmap.h", True),
+    ("kernel/memory/turn.cee", "kernel/memory/turn.c",
+     "Memory that is writable and executable by turns, and the check of a new image's protections (turn.h)",
+     "kernel/include/kernel/turn.h", True),
     ("kernel/memory/bootframes.cee", "kernel/memory/bootframes.c",
      "The physical memory manager's walks of the boot memory map: the deferred frames, and the frames where "
      "boot-time code ran written in place (bootframes.h)", "kernel/include/kernel/bootframes.h", True),

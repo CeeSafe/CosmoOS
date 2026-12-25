@@ -201,13 +201,14 @@ signal trampoline page (AArch64 only) is drawn the same way, a random
 page of the mmap range per exec; until SEC-4 it was at the fixed
 `0x7FFFFFFF1000` (docs/compat/linux/design.md, "The signal trampoline").
 
-W^X (decision 4): the map and protect paths already refuse a writable
-and executable request (`vm_user_map_*`, `vm_user_protect`, native and
-Linux `mmap`/`mprotect` with `-EINVAL`), the stack and the initial stack
+W^X (decision 4): the map and protect paths refuse a native program's
+writable and executable request (`vm_user_map_*`, `vm_user_protect`:
+`-EINVAL`) and grant a Linux program's by turns, no page being both at once
+([design](../memory/design.md#9-writable-and-executable-by-turns-turncee)); the stack and the initial stack
 are mapped RW; debug builds also walk every region of every image
 `image_build` makes and panic on a W+X region or an executable stack
 (`vm_user_wx_violations`, compiled only under `CONFIG_DEBUG`). `make test-security` shows both on release
-builds: code copied to the stack faults, a W+X `mmap` or `mprotect` is
+builds: code copied to the stack faults, a native W+X `mmap` or `mprotect` is
 `EINVAL`.
 
 `user_thread_start()` (kernel side of a user thread's first run): the
@@ -434,7 +435,7 @@ archive as `init`, `bin/<name>`, `sbin/<name>` and `etc/<name>`
 | a mapping beyond `COSMO_RLIMIT_AS`, a populated load beyond `MEM`, a handle beyond `NOFILE` | `-ENOMEM`, `-ENOMEM`, `-EMFILE` |
 | a demand-zero touch beyond `COSMO_RLIMIT_MEM` | status 139 (a system call's copy: `-EFAULT`) |
 | user fault without region | process terminated with status 139, logged |
-| user W+X mmap | `-EINVAL` |
+| user W+X mmap | `-EINVAL`; a Linux program: granted by turns |
 | syscall with kernel pointer | `-EFAULT` |
 | syscall on closed handle | `-EBADF` |
 | handle table full | `-EMFILE` |

@@ -24,7 +24,9 @@ typedef unsigned vm_prot_t;
 #define VM_PROT_EXEC  (1u << 2)
 #define VM_PROT_RW    (VM_PROT_READ | VM_PROT_WRITE)
 #define VM_PROT_RX    (VM_PROT_READ | VM_PROT_EXEC)
+#define VM_PROT_RWX   (VM_PROT_RW | VM_PROT_EXEC)
 #define VM_PROT_USER  (1u << 3)   /* accessible from user mode; reported by query */
+#define VM_PROT_TURNS (1u << 4)   /* a door's word that WRITE and EXEC together mean by turns (turn.cee) */
 
 typedef enum vm_cache {
     VM_CACHE_WB,   /* write-back: normal memory */
@@ -176,9 +178,8 @@ size_t arch_mmu_large_page_sizes(void);
  * point of unification, invalidate the instruction cache for the range
  * and isb; on x86-64 nothing, its instruction cache is coherent with
  * stores. Called from the owning process's context (the range must
- * translate in the current regime) with the pages readable; the kernel
- * does this, not the caller, because EL0 may not run the maintenance
- * instructions unless SCTLR_EL1.UCI is set, which it is not. */
+ * translate in the current regime) with the pages readable. The kernel
+ * does it for a program that does not do it itself, as EL0 may. */
 void arch_mmu_sync_icache_user(vaddr_t va, size_t len);
 
 /* The same maintenance for a KERNEL address -- a page cache frame's

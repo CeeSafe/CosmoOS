@@ -27,6 +27,7 @@
 #include <kernel/sched.h>
 #include <kernel/printf.h>
 #include <kernel/string.h>
+#include <kernel/turn.h>
 #include <kernel/vmm.h>
 
 #include <arch/cpu.h>
@@ -820,7 +821,7 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             /* Installed clean, dirty now (phase two marked it): the one
              * in-place upgrade. The PTE already holds its reference. */
             KASSERT(present == cache);
-            int prc = arch_mmu_protect(&space->mmu, va, PAGE_SIZE, r->prot);
+            int prc = arch_mmu_protect(&space->mmu, va, PAGE_SIZE, vm_face(r->prot));
             KASSERT(prc == 0);
             (void)prc;
             pmm_page_put(cache);
@@ -845,7 +846,7 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             (void)urc;
             space->file_pages--;
             to_put = present;
-            int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, r->prot, r->cache, mflags);
+            int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, vm_face(r->prot), r->cache, mflags);
             if (mrc)
                 panic("cannot map %p in region '%s' (%d)", (void *)va, r->name, mrc);
             space->anon_pages++;
@@ -868,7 +869,7 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             pagecache_unlock(vn);
             return -ENOMEM;
         }
-        int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, r->prot, r->cache, mflags);
+        int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, vm_face(r->prot), r->cache, mflags);
         if (mrc)
             panic("cannot map %p in region '%s' (%d)", (void *)va, r->name, mrc);
         space->anon_pages++;
@@ -880,7 +881,7 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
          * dirtied it; otherwise read-only, so the first write faults and
          * the page is marked dirty then (the rule: a shared page's PTE
          * gains write only here). */
-        vm_prot_t prot = (shared && write) ? r->prot : (r->prot & ~VM_PROT_WRITE);
+        vm_prot_t prot = (shared && write) ? vm_face(r->prot) : (r->prot & ~VM_PROT_WRITE);
         int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(cache), PAGE_SIZE, prot, r->cache, mflags);
         if (mrc)
             panic("cannot map %p in region '%s' (%d)", (void *)va, r->name, mrc);
@@ -934,7 +935,7 @@ static int cow_write_locked(struct vm_space *space, const struct vm_region *r, v
     if (cur & VM_PROT_WRITE)
         return 0;         /* another thread resolved it */
     if (__atomic_load_n(&pg->refcount, __ATOMIC_ACQUIRE) == 1) {
-        int prc = arch_mmu_protect(&space->mmu, va, PAGE_SIZE, r->prot);
+        int prc = arch_mmu_protect(&space->mmu, va, PAGE_SIZE, vm_face(r->prot));
         KASSERT(prc == 0);
         (void)prc;
         *shoot = true;   /* a stale read-only translation must not keep faulting */
@@ -948,7 +949,7 @@ static int cow_write_locked(struct vm_space *space, const struct vm_region *r, v
     int urc = arch_mmu_unmap(&space->mmu, va, PAGE_SIZE);
     KASSERT(urc == 0);
     (void)urc;
-    int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, r->prot, r->cache, ARCH_MMU_MAP_USER);
+    int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, vm_face(r->prot), r->cache, ARCH_MMU_MAP_USER);
     if (mrc)
         panic("cannot map %p in region '%s' (%d)", (void *)va, r->name, mrc);
     /* anon_pages is unchanged: one anonymous frame replaced another. */
@@ -996,7 +997,7 @@ int vm_user_poke(struct vm_space *space, uint64_t va, const void *src, size_t le
         frame_uncount(space, put);
         rc = arch_mmu_unmap(&space->mmu, at, PAGE_SIZE);
         if (rc == 0)
-            rc = arch_mmu_map(&space->mmu, at, page_to_phys(copy), PAGE_SIZE, r->prot, r->cache, ARCH_MMU_MAP_USER);
+            rc = arch_mmu_map(&space->mmu, at, page_to_phys(copy), PAGE_SIZE, vm_face(r->prot), r->cache, ARCH_MMU_MAP_USER);
         if (rc)
             panic("cannot map %p in region '%s' (%d)", (void *)at, r->name, rc);
         space->anon_pages++;
@@ -1084,6 +1085,19 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             if (!from_user)
                 goto unserviced;
             sched_yield();
+            return;
+        }
+
+        /* A page of a region that is writable and executable, by turns. */
+        int turn = r != NULL && from_user ? vm_turn(&space->mmu, r->prot, page, fl, arch_trap_frame_pc(frame)) : 0;
+        if (turn != 0) {
+            spin_unlock_irqrestore(&space->lock, s);
+            r = NULL;
+            if (turn < 0)
+                goto unserviced;
+            arch_irq_enable();   /* as the FILE arm: user code runs with them on */
+            user_shootdown(space, page, PAGE_SIZE);
+            arch_irq_disable();
             return;
         }
 
@@ -1221,7 +1235,7 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                 goto unserviced;
             }
             unsigned mflags = space->user ? ARCH_MMU_MAP_USER : ARCH_MMU_MAP_GLOBAL;
-            int rc = arch_mmu_map(&space->mmu, page, page_to_phys(frame_page), PAGE_SIZE, r->prot,
+            int rc = arch_mmu_map(&space->mmu, page, page_to_phys(frame_page), PAGE_SIZE, vm_face(r->prot),
                                   r->cache, mflags);
             if (rc) {
                 spin_unlock_irqrestore(&space->lock, s);
@@ -1947,11 +1961,11 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
     } else if (!user_range_valid(base, size)) {
         return -EINVAL;
     }
-    if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC))
+    if (!vm_prot_allowed(prot))
         return -EINVAL;
 
     unsigned rflags = VM_REGION_USER | (flags & (VM_REGION_POPULATED | VM_REGION_GUARD_BELOW));
-    struct vm_region *r = region_new((vaddr_t)base, size, prot & ~VM_PROT_USER, VM_CACHE_WB, VM_REGION_ANON,
+    struct vm_region *r = region_new((vaddr_t)base, size, prot & VM_PROT_RWX, VM_CACHE_WB, VM_REGION_ANON,
                                      rflags, 0, name);
     if (r == NULL)
         return -ENOMEM;
@@ -1990,7 +2004,7 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
             struct page *page = NULL;
             if (space->anon_pages < space->limit_anon_pages)   /* COSMO_RLIMIT_MEM */
                 page = pmm_alloc_page(PMM_FLAGS_ZERO);
-            rc = page ? arch_mmu_map(&space->mmu, va, page_to_phys(page), PAGE_SIZE, r->prot, VM_CACHE_WB,
+            rc = page ? arch_mmu_map(&space->mmu, va, page_to_phys(page), PAGE_SIZE, vm_face(r->prot), VM_CACHE_WB,
                                      ARCH_MMU_MAP_USER)
                       : -ENOMEM;
             if (rc) {
@@ -2460,7 +2474,7 @@ int vm_user_map_anon_replace(struct vm_space *space, uint64_t base, size_t size,
     KASSERT(space->user);
     if (!user_range_valid(base, size))
         return -EINVAL;
-    if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC))
+    if (!vm_prot_allowed(prot))
         return -EINVAL;
     /*
      * Populating allocates frames and can fail; the swap must not be
@@ -2474,7 +2488,7 @@ int vm_user_map_anon_replace(struct vm_space *space, uint64_t base, size_t size,
      * is a failure that has changed nothing.
      */
     unsigned rflags = VM_REGION_USER | (flags & VM_REGION_GUARD_BELOW);
-    struct vm_region *fresh = region_new((vaddr_t)base, size, prot & ~VM_PROT_USER, VM_CACHE_WB,
+    struct vm_region *fresh = region_new((vaddr_t)base, size, prot & VM_PROT_RWX, VM_CACHE_WB,
                                          VM_REGION_ANON, rflags, 0, name);
     if (fresh == NULL)
         return -ENOMEM;
@@ -2507,10 +2521,10 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
     }
     if (!is_page_aligned(off) || off + size < off)
         return -EINVAL;
-    prot &= ~VM_PROT_USER;
-    maxprot &= ~VM_PROT_USER;
-    if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC))
+    if (!vm_prot_allowed(prot))
         return -EINVAL;
+    prot &= VM_PROT_RWX;
+    maxprot &= VM_PROT_RWX;
     if (prot & ~maxprot)
         return -EINVAL;
 
@@ -2869,7 +2883,7 @@ void vm_file_map_writeprotect(struct vm_file_map *m, uint64_t index, unsigned n)
         vm_prot_t cur;
         if (!arch_mmu_query(&space->mmu, p, NULL, &cur, NULL, NULL) || !(cur & VM_PROT_WRITE))
             continue;
-        int rc = arch_mmu_protect(&space->mmu, p, PAGE_SIZE, r->prot & ~VM_PROT_WRITE);
+        int rc = arch_mmu_protect(&space->mmu, p, PAGE_SIZE, vm_face(r->prot) & ~VM_PROT_WRITE);
         KASSERT(rc == 0);
         (void)rc;
         changed = true;
@@ -2884,9 +2898,10 @@ int vm_user_protect(struct vm_space *space, uint64_t base, size_t size, vm_prot_
     KASSERT(space->user);
     if (!user_range_valid(base, size))
         return -EINVAL;
-    if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC))
+    if (!vm_prot_allowed(prot))
         return -EINVAL;
-    prot &= ~VM_PROT_USER;
+    prot &= VM_PROT_RWX;
+    vm_prot_t face = vm_face(prot);   /* of a region that says both, every page starts its next turn writable */
 
     struct vm_region *spares[2] = { region_new(0, 0, 0, VM_CACHE_WB, VM_REGION_ANON, 0, 0, NULL),
                                     region_new(0, 0, 0, VM_CACHE_WB, VM_REGION_ANON, 0, 0, NULL) };
@@ -2961,7 +2976,7 @@ int vm_user_protect(struct vm_space *space, uint64_t base, size_t size, vm_prot_
                 paddr_t pa;
                 if (arch_mmu_query(&space->mmu, p, &pa, NULL, NULL, NULL)) {
                     rc = arch_mmu_protect(&space->mmu, p, PAGE_SIZE,
-                                          frame_shared_anon(phys_to_page(pa)) ? (prot & ~VM_PROT_WRITE) : prot);
+                                          frame_shared_anon(phys_to_page(pa)) ? (face & ~VM_PROT_WRITE) : face);
                     KASSERT(rc == 0);
                 }
                 p += PAGE_SIZE;
@@ -2985,7 +3000,7 @@ int vm_user_protect(struct vm_space *space, uint64_t base, size_t size, vm_prot_
                 continue;
             struct page *pg = phys_to_page(pa);
             bool keep_ro = (pg->flags & PG_PAGECACHE) != 0 || frame_shared_anon(pg);   /* a cache frame, or a copy fork shares */
-            rc = arch_mmu_protect(&space->mmu, p, PAGE_SIZE, keep_ro ? (prot & ~VM_PROT_WRITE) : prot);
+            rc = arch_mmu_protect(&space->mmu, p, PAGE_SIZE, keep_ro ? (face & ~VM_PROT_WRITE) : face);
             KASSERT(rc == 0);
         }
     }
@@ -3104,27 +3119,6 @@ uint64_t vm_user_find_free(struct vm_space *space, uint64_t from, size_t size)
     spin_unlock_irqrestore(&space->lock, s);
     return result;
 }
-
-#if CONFIG_DEBUG
-unsigned vm_user_wx_violations(struct vm_space *space, uint64_t *first)
-{
-    KASSERT(space->user);
-    unsigned n = 0;
-    arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-    struct vm_region *r;
-    list_for_each_entry(r, &space->regions, link) {
-        bool wx = (r->prot & VM_PROT_WRITE) && (r->prot & VM_PROT_EXEC);
-        bool xstack = (r->prot & VM_PROT_EXEC) && r->name != NULL && strcmp(r->name, "stack") == 0;
-        if (wx || xstack) {
-            if (n == 0 && first != NULL)
-                *first = r->base;
-            n++;
-        }
-    }
-    spin_unlock_irqrestore(&space->lock, s);
-    return n;
-}
-#endif
 
 bool vm_user_range_mapped(struct vm_space *space, uint64_t addr, size_t len, vm_prot_t prot)
 {

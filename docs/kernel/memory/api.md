@@ -421,7 +421,7 @@ may unlink or split one: `vm_user_protect` answers `-EBUSY`, and
 `vm_user_unmap` and a fork wait. Invariants **M40** and **M57**.
 
 Every fallible step precedes the first change, so the finishing swap
-cannot fail. `-EINVAL` for a bad range, W+X, or `VM_REGION_POPULATED`
+cannot fail. `-EINVAL` for a bad range, W+X without `VM_PROT_TURNS`, or `VM_REGION_POPULATED`
 (populating allocates, and nothing fallible may run after the point of
 no return); `-ENOMEM` if the region or a split spare cannot be
 allocated or `COSMO_RLIMIT_AS` would be exceeded — in which case
@@ -439,7 +439,7 @@ file, seen by `read()` and every other mapping), otherwise the mapping
 is private, copy-on-write. `VM_MAP_REPLACE` is `MAP_FIXED` with the
 range owned throughout (M40) instead of `-EEXIST`. `maxprot` bounds what
 `vm_user_protect` may later grant; `prot` must lie within it and not be
-W+X. Takes its own reference to the vnode for the mapping's life and
+W+X without `VM_PROT_TURNS`. Takes its own reference to the vnode for the mapping's life and
 links a `struct vm_file_map` on `vn->pc.mappings` before the region is
 inserted. The caller has checked the file's type and rights (both
 syscall doors do, with their own errnos). `-EINVAL`, `-EEXIST`,
@@ -496,7 +496,7 @@ Release builds: no-ops, and the sysctl is `-ENOENT`.
 Change the protection of every page of `[base, base+size)`: splits
 regions at the ends so the range is covered by whole regions, rewrites
 their `prot` and the leaf permissions, shoots down, and merges equal
-neighbours afterwards. `-EINVAL` for W+X or a bad range; `-EACCES` if a
+neighbours afterwards. `-EINVAL` for W+X without `VM_PROT_TURNS` or a bad range; `-EACCES` if a
 FILE region in the range has a `maxprot` that does not cover `prot`
 (a shared mapping of a file opened read-only), checked over the whole
 range before anything changes; `-ENOMEM` if a

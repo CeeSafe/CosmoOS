@@ -27,6 +27,7 @@
 #include <kernel/tty.h>
 #include <kernel/timer.h>
 #include <kernel/vfs.h>
+#include <kernel/turn.h>
 #include <kernel/vmm.h>
 
 #include <arch/irq.h>

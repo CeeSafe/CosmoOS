@@ -4867,6 +4867,13 @@ See the [history index](README.md).
   - The user window starts at 64 KiB (`VM_USER_LO`), as Linux's: a program that
     clang and lld link by themselves runs.
   - Report: `docs/audit/2026-12-23-low-programs-report.md`.
+- **Code that a program writes as it runs** (2026-12-23, `linux-jit`):
+  - A Linux program may ask for memory that is writable and executable. Each
+    page is one or the other by turns, so the hardware's rule has no exception
+    (`kernel/memory/turn.cee`, memory M53). Native programs are refused, as before.
+  - Node runs; a library with text relocations loads.
+  - Backlog LX-42, filed and closed.
+  - Report: `docs/audit/2026-12-23-linux-jit-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.
