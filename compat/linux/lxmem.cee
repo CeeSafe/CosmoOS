@@ -83,7 +83,7 @@ extern "C" {
         "sizeof(struct lx_shm_attach) == 40 && sizeof(vm_prot_t) == sizeof(uint32_t) && sizeof(enum vnode_type) == sizeof(uint32_t) && sizeof(unsigned long) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__",
     )
     const WORDS: bool = true;
-    const USER_LO: u64 = 0x0000000000400000;
+    const USER_LO: u64 = 0x10000;
     const USER_HI: u64 = 0x00007FFFFFFFF000;
     const VNODE_REG: u32 = 1;
     const COSMO_O_ACCMODE: u32 = 0x0003;

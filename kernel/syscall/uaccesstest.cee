@@ -20,7 +20,7 @@ extern "C" {
         cur_space: *mut vm_space;
     }
     // process.h's user window, errno.h's, types.h's PAGE_SIZE, mmu.h's and vmm.h's.
-    const USER_LO: u64 = 0x400000;
+    const USER_LO: u64 = 0x10000;
     const USER_HI: u64 = 0x7FFFFFFFF000;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;

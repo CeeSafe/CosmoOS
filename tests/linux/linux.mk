@@ -30,6 +30,15 @@ $(LINUX_TEST_OUT)/$(1).elf: $(ROOT)/tests/linux/$(1).c $(ROOT)/tests/linux/lxabi
 endef
 $(foreach p,$(LINUX_TEST_PROGRAMS),$(eval $(call linux_test_rule,$(p))))
 
+# lxlow: linked where lld puts a program by itself, 2 MiB, with no linker script.
+LINUX_TEST_PROGRAMS += lxlow
+$(LINUX_TEST_OUT)/lxlow.elf: $(ROOT)/tests/linux/lxlow.c $(ROOT)/tests/linux/lxabi.h $(ROOT)/compat/linux/linux_abi.h
+	$(call log,CC,$<)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(CC) $(LINUX_TEST_CFLAGS) -c $< -o $@.o
+	$(call log,LD,$@)
+	$(Q)$(LD) $(filter-out -pie,$(USER_LDFLAGS)) --image-base=0x200000 -o $@ $@.o
+
 # lxnointerp (roadmap 1.1 P4): a position-independent executable whose
 # PT_INTERP names a file that does not exist; lxtest requires its execve
 # to fail with ENOENT. Freestanding, laid out by lld (no user.ld). The

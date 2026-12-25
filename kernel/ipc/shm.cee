@@ -51,7 +51,7 @@ extern "C" {
     @cvalue("PAGE_SIZE")
     const PAGE_SIZE: u64 = 4096;
     @cvalue("VM_USER_LO")
-    const VM_USER_LO: u64 = 0x0000000000400000;
+    const VM_USER_LO: u64 = 0x10000;
     @cvalue("VM_USER_HI")
     const VM_USER_HI: u64 = 0x00007FFFFFFFF000;
     @cvalue("LX_IPC_PRIVATE")
@@ -78,16 +78,16 @@ extern "C" {
 struct Seg {
     link: list_node; // on SEGMENTS while not removed
     id: i32;
-    key: i32; // 0 for an IPC_PRIVATE (keyless) segment
+    key: i32;       // 0 for an IPC_PRIVATE (keyless) segment
     vn: *mut vnode; // the anonymous ramfs file
-    size: usize; // page-rounded, for mapping
+    size: usize;    // page-rounded, for mapping
     reqSize: usize; // as requested, for IPC_STAT and the size check
-    mode: u32; // low nine bits of shmflg
+    mode: u32;      // low nine bits of shmflg
     cuid: u32;
     cgid: u32;
-    nattch: u32; // live attaches, for IPC_STAT
+    nattch: u32;   // live attaches, for IPC_STAT
     removed: bool; // IPC_RMID seen: unlinked, dropped on last ref
-    refs: u32; // registry (while !removed) + one per live attach
+    refs: u32;     // registry (while !removed) + one per live attach
 }
 
 static mut SEGMENTS: list_node = list_node {

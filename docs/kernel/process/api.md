@@ -393,7 +393,7 @@ process_handle_map { int child, parent; }`
 `struct process_spawn_attr` are the spawn inputs; `PROCESS_WAIT_NOHANG`
 is the wait flag.
 
-Constants: `USER_LO` = `VM_USER_LO` (4 MiB), `USER_HI` = `VM_USER_HI`,
+Constants: `USER_LO` = `VM_USER_LO` (64 KiB), `USER_HI` = `VM_USER_HI`,
 `USER_STACK_TOP` = `0x00007FFFFFFF0000`, `USER_STACK_SIZE` = 8 MiB,
 `USER_MMAP_BASE` = `0x0000100000000000`, `USER_PIE_BASE` =
 `0x0000555500000000`, `USER_INTERP_BASE` = `0x00007F0000000000` (unused
@@ -514,7 +514,7 @@ no process every user address faults and is `-EFAULT`.
 
 ## kernel/vmm.h additions
 
-- `VM_USER_LO` (`0x400000`), `VM_USER_HI` (`0x00007FFFFFFFF000`),
+- `VM_USER_LO` (`0x10000`), `VM_USER_HI` (`0x00007FFFFFFFF000`),
   `VM_REGION_USER` flag, `struct vm_space.user`, `.anon_pages`.
 - `int vm_space_create_user(struct vm_space **out)`: `-ENOMEM`; the
   new root mirrors kernel PML4 entries 256–511.
