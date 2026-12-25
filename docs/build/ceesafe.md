@@ -285,18 +285,22 @@ port, `seed.cee`, through its C exports, which the host test links too.
 - **No `main` in freestanding CeeSafe** (N0293): the program exports
   `cosmo_program_main(argc, argv)`, and its link names that `main`
   (`--defsym`), which crt0 calls.
-- **The runtime**: `userland.mk` compiles CeeSafe's runtime for user mode
+- **The runtime**: `libc.a` has CeeSafe's runtime, compiled for user mode
   (`$(OUT)/userland/cee/ceesafe_rt_core.o`, apart from the kernel's object
-  of the same source) and links the programs' panic hook,
-  `userland/lib/ceesafe_panic.c` (FLOOR, as the kernel's is). A C program
-  that links generated C (`install_gpt.c`'s GPT code) is in
-  `USER_CEE_LINKED` and links the same two.
+  of the same source), and the programs' panic hook,
+  `userland/lib/ceesafe_panic.c` (FLOOR, as the kernel's is): the library has
+  CeeSafe of its own (`libc/src/math.cee`, `fpconv.cee`). A C program that
+  links generated C (`install_gpt.c`'s GPT code) has nothing to ask for.
+- **Floating point** is off (`--no-float`) but for the sources in
+  `scripts/cee-gen.py`'s `FLOATS`: the C library's two and their test. The kernel
+  must not touch the vector registers.
 - **libc**: declare what you call in `extern "C"` under `@header`. A
   variadic function is declared with `...` (`fn open(path: *CChar, flags:
   i32, ...) -> i32;`); a struct whose C name is reserved (stdio's `_FILE`)
   cannot be imported. Output is `TextWriter` (CeeSafe's core library) and
-  `write(2)`, not `printf`. errno cannot be read: `__errno_location` is a
-  reserved name (N0292), so a failure's reason is `perror`'s.
+  `write(2)`, not `printf`. errno is `errnoPlace().read()`, with
+  `@cname("__errno_location") fn errnoPlace() -> *mut i32;`; or let `perror`
+  say it.
 - **Imported structs**: CeeSafe does not copy or build one but as a
   `static mut` initialiser, so a program's records live in a static and
   are filled field by field.

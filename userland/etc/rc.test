@@ -180,6 +180,8 @@ polltest || FAILS=1
 trunctest || FAILS=1
 # SYS_file_lock: two open files and two processes on one file's bytes.
 locktest || FAILS=1
+# <math.h>, printf's doubles and strtod: known results, and the same bits as the host test's on either processor.
+/boot/tests/native/mathtest || FAILS=1
 /boot/tests/native/cwdtest || FAILS=1
 
 vmctl probe || echo "HVTEST: skipped"

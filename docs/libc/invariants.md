@@ -305,12 +305,21 @@ in a child so any load through the pointer is a status. Each rule's
 removal is a hang that a bounded join reports; the publication order is
 by argument, as `seq`'s is.
 
+**L11. A number's value does not depend on the processor or the compiler.**
+Every function of `<math.h>`, printf's digits and what `strtod` reads are the
+same bits on x86-64 and AArch64, NaNs' own bits aside. So `math.cee` and
+`fpconv.cee` are compiled with no contraction into fused multiply-adds, no
+builtin put in place of a call, and no `-ffast-math`, and use nothing but IEEE
+754's own operations ([math.md](math.md)).
+
+*Checked by*: one digest over every function at 400 arguments, which the host's
+`test_math` and the target's `mathtest` must both arrive at, on each
+architecture in every boot test.
+
 ## Gaps (documented, not invariants)
 
-- No `<math.h>`, locales, wide characters or a wall clock
-  (`clock_gettime` is monotonic only). `printf` does format doubles
-  (`%f`, `%e`, `%g`) since the FP/SIMD unit; this line said "no floating
-  point" until the job-control report swept it.
+- No `long double`, `<complex.h>`, `<fenv.h>`, locales, wide characters or a
+  wall clock (`clock_gettime` is monotonic only).
 - No `fork`, `exec*`, `system`, `popen`, `setjmp`, `getpwnam`, dynamic
   linking. (`signal` and `sigaction` arrived with the signals unit; job
   control added `WUNTRACED`/`WIFSTOPPED` and the session calls;

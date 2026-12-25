@@ -4897,6 +4897,14 @@ See the [history index](README.md).
   - `test_udp`, `test_socket`, `test_ipv4`, `test_ipv6`; `lxdgram` in every boot.
   - Backlog NET-34, filed and closed; NET-35 opened.
   - Report: `docs/audit/2026-12-23-packet-info-report.md`.
+- **The native C library's mathematics** (2026-12-23, `math-library`):
+  - `<math.h>` for `double` and `float` (`math.cee`), the nearest double or rarely
+    the next, and the same bits on both processors (libc L11); `EDOM`.
+  - `strtod`, `strtof`, `atof`, `%a`, and `%f`, `%e` and `%g` with every digit
+    right (`fpconv.cee`); CeeSafe's runtime is part of `libc.a`.
+  - `test_math`; `mathtest` in every boot; `tools/libm-tables.py`.
+  - Backlog USR-16 opened.
+  - Report: `docs/audit/2026-12-23-math-library-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

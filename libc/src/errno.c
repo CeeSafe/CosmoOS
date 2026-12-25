@@ -45,6 +45,7 @@ static const char *const messages[] = {
     [ESPIPE] = "Illegal seek",
     [EROFS] = "Read-only file system",
     [EPIPE] = "Broken pipe",
+    [EDOM] = "Argument out of domain",
     [ERANGE] = "Result out of range",
     [ENAMETOOLONG] = "File name too long",
     [ENOSYS] = "Function not implemented",

@@ -16,6 +16,8 @@ libc/
     malloc.c        the allocator
     stdlib.c        __libc_start, exit/atexit/abort/__assert_fail, getenv/setenv/unsetenv
     conv.c          atoi/strtol/strtoul/strtoll/strtoull, abs/labs, qsort (also compiled on the host by test_libc)
+    math.cee        <math.h> (math.md)
+    fpconv.cee      a double as text and back: printf's %f %e %g %a, strtod, strtof, atof (math.md)
     printf.c        vsnprintf core; printf/fprintf/dprintf/snprintf on top
     stdio.c         FILE, buffering, fopen/fread/fgets/..., puts/putchar
     unistd.c        open/read/write/close/lseek/stat/fstat/dup/dup2/pipe/chdir/getcwd/isatty/...
@@ -140,7 +142,7 @@ time (a `read` on the console returns one line, so an interactive
 sink with a `put` function, so `printf` formats into a 256-byte stack
 buffer in pieces (no allocation), `dprintf` writes to a handle directly,
 `snprintf` writes to the caller's buffer and returns the full length.
-Supported: `%[flags][width][.prec](l|ll|z|h)?[diuxXocsp%]`; `%s` with
+Supported: `%[flags][width][.prec](l|ll|z|h)?[diuxXocspfega%]`; `%s` with
 NULL prints `(null)`; unknown conversions print the raw text.
 
 ## unistd and friends
@@ -289,8 +291,8 @@ Irrelevant at this scale; the allocator is O(n) in free blocks per call,
 - Threads: done -- the allocator and stdio take locks (threads unit), and
   `errno` is a field of the per-thread block behind the thread pointer
   (`cosmo/tcb.h`, `SYS_set_tls`).
-- Floating point once user FPU state is saved: `%f/%g/%e`, `strtod`,
-  `<math.h>`.
+- Floating point: done -- `%f/%g/%e/%a`, `strtod` and `<math.h>`, exact
+  and in CeeSafe ([math.md](math.md)).
 - Linux compatibility lives in `compat/linux/` (Phase 11), not here
   (invariant 7): this library is the native one, and its `crt0.S`
   carries the note that marks a program as native.

@@ -333,17 +333,17 @@ int main(void)
     CHECK(p0 != NULL);
     c_free(p0);
 
-    /* The three floating conversions (libc/src/printf.c). Diagnostics,
-     * not numerics: fixed precision, `double` only, no libm -- so the
-     * checks are the shape of the output and the cases a naive
-     * implementation gets wrong, not the last bit of the mantissa. */
+    /* The floating conversions (libc/src/fpconv.cee), as printf lays them out: width, padding and flags. Every
+     * digit against the host's is test_math's. */
     char f[64];
     c_snprintf(f, sizeof(f), "%f", 3.14159265);
     CHECK(strcmp(f, "3.141593") == 0);
     c_snprintf(f, sizeof(f), "%.2f", 3.14159265);
     CHECK(strcmp(f, "3.14") == 0);
     c_snprintf(f, sizeof(f), "%.0f", 2.5);
-    CHECK(strcmp(f, "3") == 0);            /* rounds up into the next digit */
+    CHECK(strcmp(f, "2") == 0);            /* a tie goes to the even digit */
+    c_snprintf(f, sizeof(f), "%.0f", 3.5);
+    CHECK(strcmp(f, "4") == 0);
     c_snprintf(f, sizeof(f), "%.2f", 9.999);
     CHECK(strcmp(f, "10.00") == 0);        /* the carry reaches the integer part */
     c_snprintf(f, sizeof(f), "%f", 0.0);
@@ -372,10 +372,18 @@ int main(void)
     CHECK(strcmp(f, "1e-05") == 0);        /* past the exponent where %g switches */
     c_snprintf(f, sizeof(f), "%g", 1234567.0);
     CHECK(strcmp(f, "1.23457e+06") == 0);
-    /* A value with no integer part a 64-bit split could hold: exponent
-     * form rather than a wrong answer. */
     c_snprintf(f, sizeof(f), "%f", 1e30);
-    CHECK(f[0] == '1' && strchr(f, 'e') != NULL);
+    CHECK(strcmp(f, "1000000000000000019884624838656.000000") == 0);   /* in full, whatever its size */
+    CHECK(c_snprintf(f, sizeof(f), "%.400f", 0.1) == 402);             /* zeros past the last digit there is */
+    CHECK(c_snprintf(f, sizeof(f), "%-60.20e|", 1.0) == 61 && f[59] == ' ' && f[60] == '|');
+    c_snprintf(f, sizeof(f), "%.20g", 0.1);
+    CHECK(strcmp(f, "0.10000000000000000555") == 0);
+    c_snprintf(f, sizeof(f), "%a", -1.5);
+    CHECK(strcmp(f, "-0x1.8p+0") == 0);
+    c_snprintf(f, sizeof(f), "%012A", 10.0);
+    CHECK(strcmp(f, "0X00001.4P+3") == 0);
+    c_snprintf(f, sizeof(f), "%.20a|%5.1f|", 1.0, 2.0);
+    CHECK(strcmp(f, "0x1.00000000000000000000p+0|  2.0|") == 0);
     /* '#' keeps the decimal point a precision of zero would drop, and
      * keeps %g's trailing zeros. */
     c_snprintf(f, sizeof(f), "%#.0f", 1.0);
@@ -395,6 +403,8 @@ int main(void)
     CHECK(strcmp(f, "-inf") == 0);
     c_snprintf(f, sizeof(f), "%F", zero / zero);
     CHECK(strcmp(f, "NAN") == 0);
+    c_snprintf(f, sizeof(f), "%06f|%-6f|", 1.0 / zero, zero / zero);
+    CHECK(strcmp(f, "   inf|nan   |") == 0);   /* no zeros before a word */
 
     if (g_failures) {
         printf("libc                          FAIL (%d)\n", g_failures);

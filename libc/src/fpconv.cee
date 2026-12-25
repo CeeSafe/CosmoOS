@@ -1,0 +1,749 @@
+// fpconv.cee - a double as text and text as a double, both exact (docs/libc/math.md): printf's %f, %e, %g and %a, and
+// strtod, strtof and atof.
+//
+// A double is a whole number times a power of two, so it has a finite decimal expansion, at most 767 digits long.
+// Printing works all of it out in whole numbers and rounds it once, a tie to the even digit, so every digit is right
+// however many are asked for. Reading does the reverse: the digits and the power of ten as whole numbers, their
+// quotient to 64 bits and whether anything was left, and one rounding. Digits past the 800th only count as not
+// being zero, which is all they can matter.
+
+@header("errno.h")
+extern "C" {
+    @cname("__errno_location")
+    fn errnoPlace() -> *mut i32;
+    @cvalue("ERANGE")
+    const ERANGE: i32 = 34;
+}
+
+/// Safety: the C library's errno, which each thread has one of.
+fn setRange() {
+    unsafe {
+        errnoPlace().write(ERANGE);
+    }
+}
+
+const FRACTION: u64 = 0x000fffffffffffff;
+const IMPLICIT: u64 = 0x0010000000000000;
+
+// --- whole numbers of up to 3200 bits -----------------------------------------------------------------------------
+
+const WORDS: usize = 100;
+
+/// A whole number, its lowest word first; words from n on are 0.
+struct Big {
+    w: [u32; 100];
+    n: usize;
+}
+
+fn bigOf(v: u64) -> Big {
+    var b = Big { w: [0; 100], n: 0 };
+    b.w[0] = truncate<u32>(v & 0xffffffff);
+    b.w[1] = truncate<u32>(v >> 32);
+    b.n = if (b.w[1] != 0) { 2 } else if (b.w[0] != 0) { 1 } else { 0 };
+    return b;
+}
+
+/// b * by + more.
+fn grow(b: borrow mut Big, by: u32, more: u32) {
+    var carry = more as u64;
+    var i: usize = 0;
+    while (i < b.n) {
+        let v = b.w[i] as u64 * by as u64 + carry;
+        b.w[i] = truncate<u32>(v & 0xffffffff);
+        carry = v >> 32;
+        i += 1;
+    }
+    if (carry != 0) {
+        b.w[b.n] = truncate<u32>(carry);
+        b.n += 1;
+    }
+}
+
+/// b / by, and what is left.
+fn shrink(b: borrow mut Big, by: u32) -> u32 {
+    var rest: u64 = 0;
+    var i = b.n;
+    while (i > 0) {
+        i -= 1;
+        let v = rest << 32 | b.w[i] as u64;
+        b.w[i] = truncate<u32>(v / by as u64);
+        rest = v % by as u64;
+    }
+    while (b.n > 0 && b.w[b.n - 1] == 0) {
+        b.n -= 1;
+    }
+    return truncate<u32>(rest);
+}
+
+fn timesFive(b: borrow mut Big, times: i32) {
+    var k = times;
+    while (k >= 13) {
+        grow(mut b, 1220703125, 0); // 5^13
+        k -= 13;
+    }
+    while (k > 0) {
+        grow(mut b, 5, 0);
+        k -= 1;
+    }
+}
+
+fn shiftUp(b: borrow mut Big, by: usize) {
+    if (b.n == 0) {
+        return;
+    }
+    let whole = by / 32;
+    let part = truncate<u32>((by & 31) as u64);
+    var i = b.n + whole + 1;
+    while (i > 0) {
+        i -= 1;
+        if (i >= WORDS) {
+            continue; // nothing reaches it: callers stay within WORDS
+        }
+        let high: u64 = if (i >= whole && i - whole < b.n) { b.w[i - whole] as u64 } else { 0 };
+        let low: u64 = if (i >= whole + 1 && i - whole - 1 < b.n) { b.w[i - whole - 1] as u64 } else { 0 };
+        b.w[i] = truncate<u32>((high << 32 | low) << part >> 32 & 0xffffffff);
+    }
+    b.n = (b.n + whole + 1).min(WORDS);
+    while (b.n > 0 && b.w[b.n - 1] == 0) {
+        b.n -= 1;
+    }
+}
+
+fn bitsOf(b: borrow Big) -> usize {
+    if (b.n == 0) {
+        return 0;
+    }
+    return b.n * 32 - truncate<usize>(b.w[b.n - 1].leadingZeros() as u64);
+}
+
+fn notBelow(a: borrow Big, b: borrow Big) -> bool {
+    if (a.n != b.n) {
+        return a.n > b.n;
+    }
+    var i = a.n;
+    while (i > 0) {
+        i -= 1;
+        if (a.w[i] != b.w[i]) {
+            return a.w[i] > b.w[i];
+        }
+    }
+    return true;
+}
+
+/// a - b, for a >= b.
+fn takeAway(a: borrow mut Big, b: borrow Big) {
+    var owed: u64 = 0;
+    var i: usize = 0;
+    while (i < a.n) {
+        let v = (a.w[i] as u64).wrappingSub(b.w[i] as u64).wrappingSub(owed);
+        a.w[i] = truncate<u32>(v & 0xffffffff);
+        owed = v >> 63;
+        i += 1;
+    }
+    while (a.n > 0 && a.w[a.n - 1] == 0) {
+        a.n -= 1;
+    }
+}
+
+// --- a double's digits --------------------------------------------------------------------------------------------
+
+/// 0.d[0]d[1]... times 10^point, the first digit not 0 (none at all for 0). As digits, not characters.
+struct Digits {
+    d: [u8; 810];
+    n: usize;
+    point: i32;
+}
+
+/// Every digit of the finite v >= 0.
+fn digitsOf(v: f64, out: borrow mut Digits) {
+    let bits = v.bits();
+    let field = truncate<i32>(bits >> 52 & 0x7ff);
+    let m = if (field == 0) { bits & FRACTION } else { bits & FRACTION | IMPLICIT };
+    let e = if (field == 0) { -1074 } else { field - 1075 };
+    out.n = 0;
+    out.point = 1;
+    if (m == 0) {
+        return;
+    }
+    // m * 2^e, or m * 5^-e / 10^-e: a whole number either way, and a place for the point
+    var b = bigOf(m);
+    if (e >= 0) {
+        shiftUp(mut b, truncate<usize>(e as i64));
+    } else {
+        timesFive(mut b, -e);
+    }
+    var at: usize = 810;
+    while (b.n > 0) {
+        var part = shrink(mut b, 1000000000);
+        var i = 0;
+        while (i < 9 && (b.n > 0 || part != 0)) {
+            at -= 1;
+            out.d[at] = truncate<u8>(part % 10);
+            part /= 10;
+            i += 1;
+        }
+    }
+    let n = 810 - at;
+    var i: usize = 0;
+    while (i < n) {
+        out.d[i] = out.d[at + i];
+        i += 1;
+    }
+    out.n = n;
+    out.point = truncate<i32>(n as u64) + (if (e < 0) { e } else { 0 });
+    trim(mut out);
+}
+
+/// Zeros at the end say nothing.
+fn trim(d: borrow mut Digits) {
+    while (d.n > 0 && d.d[d.n - 1] == 0) {
+        d.n -= 1;
+    }
+}
+
+/// d to its first `keep` digits, to the nearest, a tie to the even one.
+fn rounded(d: borrow mut Digits, keep: i64) {
+    if (keep >= truncate<i64>(d.n as u64)) {
+        return;
+    }
+    if (keep < 0) {
+        d.n = 0;
+        return;
+    }
+    let k = truncate<usize>(keep);
+    let next = d.d[k];
+    let odd = k > 0 && d.d[k - 1] & 1 != 0;
+    let up = next > 5 || (next == 5 && (k + 1 < d.n || odd)); // the last digit kept in d is not 0
+    d.n = k;
+    if (!up) {
+        trim(mut d);
+        return;
+    }
+    while (d.n > 0 && d.d[d.n - 1] == 9) {
+        d.n -= 1;
+    }
+    if (d.n == 0) {
+        d.d[0] = 1;
+        d.n = 1;
+        d.point += 1;
+        return;
+    }
+    d.d[d.n - 1] += 1;
+}
+
+// --- text ---------------------------------------------------------------------------------------------------------
+
+/// Where the characters go. What does not fit is dropped; cosmo_fp_format's caller gives room for all there can be.
+struct Text<region r> {
+    to: SliceMut<r, u8>;
+    n: usize;
+}
+
+fn add(t: borrow mut Text, c: u8) {
+    if (t.n < t.to.length) {
+        t.to[t.n] = c;
+        t.n += 1;
+    }
+}
+
+fn addWord(t: borrow mut Text, word: StringView) {
+    for (c in word.bytes()) {
+        add(mut t, c);
+    }
+}
+
+/// A sign, and at least `least` digits.
+fn addExponent(t: borrow mut Text, e: i32, least: i32) {
+    add(mut t, if (e < 0) { '-' } else { '+' });
+    let a = e.abs();
+    if (a >= 1000) {
+        add(mut t, 48 + truncate<u8>(a / 1000));
+    }
+    if (a >= 100) {
+        add(mut t, 48 + truncate<u8>(a / 100 % 10));
+    }
+    if (a >= 10 || least > 1) {
+        add(mut t, 48 + truncate<u8>(a / 10 % 10));
+    }
+    add(mut t, 48 + truncate<u8>(a % 10));
+}
+
+const ALT: u32 = 1;
+const PLUS: u32 = 2;
+const SPACE: u32 = 4;
+const UPPER: u32 = 8;
+
+/// `n` digits from the at-th on, which can be before the first. The zeros after the last one are counted and not
+/// written: a precision can ask for any number of them.
+fn addDigits(t: borrow mut Text, d: borrow Digits, at: i64, n: i64) -> i64 {
+    var i: i64 = 0;
+    while (i < n) {
+        let k = at + i;
+        if (k >= truncate<i64>(d.n as u64)) {
+            return n - i;
+        }
+        add(mut t, 48 + (if (k < 0) { 0 } else { d.d[truncate<usize>(k)] }));
+        i += 1;
+    }
+    return 0;
+}
+
+/// %a: the significand's bits as hexadecimal digits, one before the point.
+fn hexadecimal(t: borrow mut Text, v: f64, precision: i32, flags: u32) -> i64 {
+    let bits = v.bits() & 0x7fffffffffffffff;
+    let field = truncate<i32>(bits >> 52);
+    var m = if (field == 0) { bits & FRACTION } else { bits & FRACTION | IMPLICIT };
+    var e = if (field == 0) { -1022 } else { field - 1023 };
+    if (m == 0) {
+        e = 0;
+    }
+    while (m != 0 && m < IMPLICIT) {
+        m <<= 1;
+        e -= 1;
+    }
+    if (precision >= 0 && precision < 13) {
+        let gone = truncate<u32>(4 * (13 - precision));
+        let half = 1u64 << (gone - 1);
+        let rest = m & ((1u64 << gone) - 1);
+        m >>= gone;
+        if (rest > half || (rest == half && m & 1 != 0)) {
+            m += 1;
+        }
+        m <<= gone;
+    }
+    var n = 13;
+    if (precision < 0) {
+        while (n > 0 && m >> truncate<u32>(4 * (13 - n)) & 15 == 0) {
+            n -= 1;
+        }
+    } else if (precision < 13) {
+        n = precision;
+    }
+    let letters: u8 = if (flags & UPPER != 0) { 'A' - 10 } else { 'a' - 10 };
+    add(mut t, '0');
+    add(mut t, if (flags & UPPER != 0) { 'X' } else { 'x' });
+    add(mut t, 48 + truncate<u8>(m >> 52));
+    if (n > 0 || precision > 0 || flags & ALT != 0) {
+        add(mut t, '.');
+    }
+    var i = 0;
+    while (i < n) {
+        let digit = truncate<u8>(m >> truncate<u32>(48 - 4 * i) & 15);
+        add(mut t, digit + (if (digit > 9) { letters } else { 48 }));
+        i += 1;
+    }
+    let zeros = (precision as i64 - 13).max(0);
+    return zeros * 65536 + truncate<i64>(e + 32768); // both, for the one caller
+}
+
+/// A conversion of printf's: `conversion` is 'f', 'e', 'g' or 'a', a negative `precision` is none. The characters go to
+/// `buf` and their number is the result, but for `*zeros` more '0's that belong at `*at`: only so many digits of a double
+/// are not 0. 1100 characters hold any %e, %g and %a, and 1400 any %f.
+/// Safety: `buf` has room for `room` characters, and `at` and `zeros` are each an int to write.
+@export("cosmo_fp_format")
+unsafe fn format(
+    buf: *mut u8,
+    room: usize,
+    v: f64,
+    conversion: i32,
+    precision: i32,
+    flags: u32,
+    at: *mut i32,
+    zeros: *mut i32,
+) -> usize {
+    var t = Text { to: unsafe { SliceMut.fromRaw(buf, room) }, n: 0 };
+    var padding: i64 = 0;
+    var place: usize = 0;
+    let nan = v != v;
+    if (!nan && v.bits() >> 63 != 0) {
+        add(mut t, '-');
+    } else if (flags & PLUS != 0) {
+        add(mut t, '+');
+    } else if (flags & SPACE != 0) {
+        add(mut t, ' ');
+    }
+    let size = v.abs();
+    if (nan || size > 1.7976931348623157e308) {
+        let upper = flags & UPPER != 0;
+        addWord(mut t, if (nan) { if (upper) { "NAN" } else { "nan" } } else if (upper) { "INF" } else { "inf" });
+        place = t.n;
+    } else if (conversion == 97) {
+        let r = hexadecimal(mut t, v, precision, flags);
+        padding = r / 65536;
+        place = t.n;
+        add(mut t, if (flags & UPPER != 0) { 'P' } else { 'p' });
+        addExponent(mut t, truncate<i32>(r % 65536) - 32768, 1);
+    } else {
+        var d = Digits { d: [0; 810], n: 0, point: 1 };
+        digitsOf(size, mut d);
+        var places = if (precision < 0) { 6i64 } else { precision as i64 };
+        var plain = conversion == 102;
+        if (conversion == 103) {
+            // %g: this many digits in all, the exponent (after rounding) picks the form, and the zeros at the end go.
+            let all = places.max(1);
+            rounded(mut d, all);
+            let e = d.point as i64 - 1;
+            plain = e >= -4 && e < all;
+            places = if (plain) { all - 1 - e } else { all - 1 };
+            if (flags & ALT == 0) {
+                let n = truncate<i64>(d.n as u64);
+                places = places.min(if (plain) { n - d.point as i64 } else { n - 1 }).max(0);
+            }
+        } else {
+            rounded(mut d, if (plain) { d.point as i64 + places } else { places + 1 });
+        }
+        if (plain) {
+            if (d.point <= 0) {
+                add(mut t, '0');
+            } else {
+                var left = addDigits(mut t, d, 0, d.point as i64);
+                while (left > 0) {
+                    add(mut t, '0');
+                    left -= 1;
+                }
+            }
+        } else {
+            add(mut t, 48 + (if (d.n > 0) { d.d[0] } else { 0 }));
+        }
+        if (places > 0 || flags & ALT != 0) {
+            add(mut t, '.');
+        }
+        padding = addDigits(mut t, d, if (plain) { d.point as i64 } else { 1 }, places);
+        place = t.n;
+        if (!plain) {
+            add(mut t, if (flags & UPPER != 0) { 'E' } else { 'e' });
+            addExponent(mut t, d.point - 1, 2);
+        }
+    }
+    unsafe {
+        at.write(truncate<i32>(place as u64));
+        zeros.write(truncate<i32>(padding));
+    }
+    return t.n;
+}
+
+// --- reading ------------------------------------------------------------------------------------------------------
+
+/// A binary format: its significand's bits, the exponent of its smallest number, and the exponent's largest field.
+struct Kind {
+    bits: i32;
+    least: i32;
+    top: i32;
+}
+
+const DOUBLE: Kind = Kind { bits: 53, least: -1074, top: 2047 };
+const SINGLE: Kind = Kind { bits: 24, least: -149, top: 255 };
+
+/// q * 2^e, and a little more if `more`, to the nearest number of the kind, as its bits without a sign. ERANGE where it
+/// overflows, or is so small that digits are lost.
+fn packed(q: u64, more: bool, e: i32, kind: Kind) -> u64 {
+    if (q == 0) {
+        if (more) {
+            setRange();
+        }
+        return 0;
+    }
+    let zeros = q.leadingZeros();
+    let m = q << zeros;
+    let last = e - truncate<i32>(zeros); // what m's last bit is worth
+    // The result's last bit is worth 2^unit.
+    let unit = (last + 64 - kind.bits).max(kind.least);
+    let gone = unit - last;
+    if (gone > 64) {
+        setRange();
+        return 0;
+    }
+    let half = 1u64 << truncate<u32>(gone - 1);
+    var kept = if (gone == 64) { 0 } else { m >> truncate<u32>(gone) };
+    let rest = m & (half | (half - 1));
+    let lost = rest != 0 || more;
+    if (rest > half || (rest == half && (more || kept & 1 != 0))) {
+        kept += 1;
+    }
+    let one = 1u64 << truncate<u32>(kind.bits - 1);
+    if (lost && kept < one) {
+        setRange();
+    }
+    // With the implicit bit in `kept`, the exponent's field is one less, and a carry out of it adds itself.
+    let field = unit - kind.least;
+    let bits = (truncate<u64>(field as i64) << truncate<u32>(kind.bits - 1)) + kept;
+    let infinite = truncate<u64>(kind.top as i64) << truncate<u32>(kind.bits - 1);
+    if (bits >= infinite) {
+        setRange();
+        return infinite;
+    }
+    return bits;
+}
+
+/// 0.d... * 10^point as the nearest number of the kind.
+fn fromDecimal(d: borrow Digits, kind: Kind) -> u64 {
+    if (d.n == 0) {
+        return 0;
+    }
+    if (d.point > 310) {
+        return packed(1u64 << 63, false, 2000, kind);
+    }
+    if (d.point < -330) {
+        return packed(0, true, 0, kind);
+    }
+    var num = bigOf(0);
+    var i: usize = 0;
+    while (i < d.n) {
+        if (num.n == 0) {
+            num = bigOf(d.d[i] as u64);
+        } else {
+            grow(mut num, 10, d.d[i] as u32);
+        }
+        i += 1;
+    }
+    // num * 10^k = num * 5^k * 2^k; a negative k puts the fives below the line.
+    let k = d.point - truncate<i32>(d.n as u64);
+    var den = bigOf(1);
+    if (k >= 0) {
+        timesFive(mut num, k);
+    } else {
+        timesFive(mut den, -k);
+    }
+    // Both to the same length, then 64 bits of the quotient, the first or the second of them set.
+    let a = bitsOf(num);
+    let b = bitsOf(den);
+    if (a < b) {
+        shiftUp(mut num, b - a);
+    } else {
+        shiftUp(mut den, a - b);
+    }
+    var q: u64 = 0;
+    var n = 0;
+    while (n < 64) {
+        q <<= 1;
+        if (notBelow(num, den)) {
+            takeAway(mut num, den);
+            q |= 1;
+        }
+        shiftUp(mut num, 1);
+        n += 1;
+    }
+    return packed(q, num.n != 0, k + truncate<i32>(a as u64) - truncate<i32>(b as u64) - 63, kind);
+}
+
+/// Safety: `s` is a string, and `i` is not past its end.
+unsafe fn charAt(s: *u8, i: usize) -> u8 => unsafe { s.add(i).read() };
+
+fn lower(c: u8) -> u8 => if (c >= 'A' && c <= 'Z') { c + 32 } else { c };
+fn isDigit(c: u8) -> bool => c >= '0' && c <= '9';
+
+/// A hexadecimal digit's value, or 16.
+fn nibble(c: u8) -> u8 {
+    let l = lower(c);
+    return if (isDigit(c)) { c - 48 } else if (l >= 'a' && l <= 'f') { l - 87 } else { 16 };
+}
+
+/// Whether the string goes on with `word`, in either case.
+/// Safety: as charAt.
+unsafe fn goesOn(s: *u8, from: usize, word: StringView) -> bool {
+    var i: usize = 0;
+    for (c in word.bytes()) {
+        if (lower(unsafe { charAt(s, from + i) }) != c) { // the string's end is no letter, so this stops there
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// What was read, as the kind's bits without a sign, and where the text went on.
+struct Read {
+    bits: u64;
+    end: usize; // 0: nothing was a number
+    below: bool;
+}
+
+/// An exponent's digits after its letter at `at`, if there are any: the value, held to a million, and where it ends.
+/// Safety: as charAt.
+unsafe fn exponentAt(s: *u8, at: usize) -> [i64; 2] {
+    var i = at + 1;
+    let sign = unsafe { charAt(s, i) };
+    if (sign == '+' || sign == '-') {
+        i += 1;
+    }
+    if (!isDigit(unsafe { charAt(s, i) })) {
+        return [0, truncate<i64>(at as u64)];
+    }
+    var e: i64 = 0;
+    while (isDigit(unsafe { charAt(s, i) })) {
+        e = (e * 10 + (unsafe { charAt(s, i) } - 48) as i64).min(1000000);
+        i += 1;
+    }
+    return [if (sign == '-') { -e } else { e }, truncate<i64>(i as u64)];
+}
+
+/// Safety: `s` is a string.
+unsafe fn read(s: *u8, kind: Kind) -> Read {
+    var i: usize = 0;
+    while (true) {
+        let c = unsafe { charAt(s, i) };
+        if (c != ' ' && (c < 9 || c > 13)) {
+            break;
+        }
+        i += 1;
+    }
+    let first = unsafe { charAt(s, i) };
+    let below = first == '-';
+    if (below || first == '+') {
+        i += 1;
+    }
+    let infinite = truncate<u64>(kind.top as i64) << truncate<u32>(kind.bits - 1);
+    if (unsafe { goesOn(s, i, "inf") }) {
+        return Read {
+            bits: infinite,
+            end: i + (if (unsafe { goesOn(s, i, "infinity") }) { 8 } else { 3 }),
+            below: below,
+        };
+    }
+    if (unsafe { goesOn(s, i, "nan") }) {
+        i += 3;
+        if (unsafe { charAt(s, i) } == '(') { // letters, digits and _ up to a ), or it is not part of the number
+            var j = i + 1;
+            while (true) {
+                let c = unsafe { charAt(s, j) };
+                if (!isDigit(c) && !(lower(c) >= 'a' && lower(c) <= 'z') && c != '_') {
+                    break;
+                }
+                j += 1;
+            }
+            if (unsafe { charAt(s, j) } == ')') {
+                i = j + 1;
+            }
+        }
+        return Read {
+            bits: infinite | infinite >> 1 & ~infinite | 1u64 << truncate<u32>(kind.bits - 2),
+            end: i,
+            below: below,
+        };
+    }
+    let hex = unsafe { charAt(s, i) == '0' && lower(
+        charAt(s, i + 1),
+    ) == 'x' && (nibble(charAt(s, i + 2)) < 16 || (charAt(s, i + 2) == '.' && nibble(charAt(s, i + 3)) < 16)) };
+    if (hex) {
+        return unsafe { readHexadecimal(s, i + 2, below, kind) };
+    }
+    var d = Digits { d: [0; 810], n: 0, point: 0 };
+    var any = false;
+    var pointed = false;
+    var point: i64 = 0; // digits before the point, less the zeros after it that come before any other digit
+    while (true) {
+        let c = unsafe { charAt(s, i) };
+        if (c == '.' && !pointed) {
+            pointed = true;
+            i += 1;
+            continue;
+        }
+        if (!isDigit(c)) {
+            break;
+        }
+        any = true;
+        i += 1;
+        if (c == '0' && d.n == 0) {
+            if (pointed) {
+                point -= 1;
+            }
+            continue;
+        }
+        if (!pointed) {
+            point += 1;
+        }
+        if (d.n < 800) {
+            d.d[d.n] = c - 48;
+            d.n += 1;
+        } else if (c != '0') {
+            d.d[800] = 1; // more than the 800 digits say
+        }
+    }
+    if (!any) {
+        return Read { bits: 0, end: 0, below: false };
+    }
+    if (d.d[800] != 0) {
+        d.n = 801;
+    }
+    trim(mut d);
+    if (lower(unsafe { charAt(s, i) }) == 'e') {
+        let e = unsafe { exponentAt(s, i) };
+        point += e[0];
+        i = truncate<usize>(e[1]);
+    }
+    d.point = truncate<i32>(point.max(-1000000).min(1000000));
+    return Read { bits: fromDecimal(d, kind), end: i, below: below };
+}
+
+/// The digits after 0x: sixteen of them, and whether a later one is not 0.
+/// Safety: as charAt; one digit at least is there.
+unsafe fn readHexadecimal(s: *u8, from: usize, below: bool, kind: Kind) -> Read {
+    var i = from;
+    var q: u64 = 0;
+    var more = false;
+    var pointed = false;
+    var e: i64 = 0;
+    while (true) {
+        let c = unsafe { charAt(s, i) };
+        if (c == '.' && !pointed) {
+            pointed = true;
+            i += 1;
+            continue;
+        }
+        let digit = nibble(c);
+        if (digit > 15) {
+            break;
+        }
+        i += 1;
+        if (q >> 60 == 0) {
+            q = q << 4 | digit as u64;
+            if (pointed) {
+                e -= 4;
+            }
+        } else {
+            more = more || digit != 0;
+            if (!pointed) {
+                e += 4;
+            }
+        }
+    }
+    if (lower(unsafe { charAt(s, i) }) == 'p') {
+        let p = unsafe { exponentAt(s, i) };
+        e += p[0];
+        i = truncate<usize>(p[1]);
+    }
+    return Read {
+        bits: if (q == 0) { 0 } else { packed(q, more, truncate<i32>(e.max(-100000).min(100000)), kind) }, end: i,
+        below: below,
+    };
+}
+
+/// Safety: `s` is a string, and `end` is null or a pointer to write.
+unsafe fn readTo(s: *u8, end: *mut *u8, kind: Kind) -> Read {
+    let r = unsafe { read(s, kind) };
+    if (end as usize != 0) {
+        unsafe {
+            end.write(s.add(r.end) as *mut u8 as *u8);
+        }
+    }
+    return r;
+}
+
+/// Safety: `s` is a string, and `end` is null or a pointer to write.
+@export("strtod")
+unsafe fn strtod(s: *u8, end: *mut *u8) -> f64 {
+    let r = unsafe { readTo(s, end, DOUBLE) };
+    return f64.fromBits(if (r.below) { r.bits | 1u64 << 63 } else { r.bits });
+}
+
+/// Safety: `s` is a string, and `end` is null or a pointer to write.
+@export("strtof")
+unsafe fn strtof(s: *u8, end: *mut *u8) -> f32 {
+    let r = unsafe { readTo(s, end, SINGLE) };
+    let bits = truncate<u32>(r.bits);
+    return f32.fromBits(if (r.below) { bits | 1u32 << 31 } else { bits });
+}
+
+/// Safety: `s` is a string.
+@export("atof")
+unsafe fn atof(s: *u8) -> f64 => unsafe { strtod(s, 0 as *mut *u8) };
