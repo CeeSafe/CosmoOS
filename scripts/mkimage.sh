@@ -35,6 +35,16 @@ if [ "${MKIMAGE_ESP:-}" = fit ]; then
     [ "$need" -gt "$size_mib" ] && size_mib=$need
 fi
 
+# An upgrade holds two sets on the boot partition at once, and every installed system's is 64 MiB: from a set that is
+# more than half of what is there nobody could upgrade. MKIMAGE_TWO_SETS (a release build) refuses one.
+if [ -n "${MKIMAGE_TWO_SETS:-}" ]; then
+    set_bytes=$(cat "$kernel" "$archive" "$cmdline" "$manifest" | wc -c)
+    if [ "$set_bytes" -gt 31457280 ]; then
+        echo "mkimage: a boot set of $set_bytes bytes: two do not fit on an installed system's 64 MiB boot partition" >&2
+        exit 1
+    fi
+fi
+
 esp="$out.esp.tmp"
 rm -f "$esp"
 dd if=/dev/zero of="$esp" bs=1048576 count=$size_mib status=none 2>/dev/null \

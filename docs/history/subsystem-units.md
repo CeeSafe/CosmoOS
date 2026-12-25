@@ -5053,3 +5053,8 @@ See the [history index](README.md).
     ways in which a signal ends a process; they had it the other way round.
   - `tools/kill-status-probe.py`; `lxtrace` found it in CI.
   - Backlog SMP-9. Report: `docs/audit/2026-12-25-kill-status-report.md`.
+- **A boot set that fits twice** (2026-12-25, `small-set`):
+  - Programs, libraries and modules in the boot archive have no debug sections: 14 MiB in
+    place of 27, on the disk, in the download and in the live system's memory.
+  - `mkimage.sh` refuses a release's set above 30 MiB: an upgrade needs room for two.
+  - Backlog PKG-13. Report: `docs/audit/2026-12-25-small-set-report.md`.

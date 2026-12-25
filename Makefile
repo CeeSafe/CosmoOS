@@ -152,7 +152,7 @@ $(ARCHIVE_STAMP): archive-stamp-force
 
 $(BOOT_ARCHIVE): $(ARCHIVE_STAMP) $(USER_ARCHIVE_DEPS) $(MUSL_ARCHIVE_DEPS) $(TCC_ARCHIVE_DEPS) $(DYN_TEST_ELFS) $(BUSYBOX_ARCHIVE_DEPS) $(DROPBEAR_ARCHIVE_DEPS) $(OPENSSH_ARCHIVE_DEPS) $(MBEDTLS_ARCHIVE_DEPS) $(PKG_ELF) $(PKG_INDEX) $(LINUX_TEST_ELFS) $(SECURITY_TEST_ELFS) $(HV_GUEST_BINS) $(MODULE_KOS) $(LOADER_EFI) $(ROOT)/scripts/mkbootarchive.py
 	$(call log,ARCHIVE,$@)
-	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py $@ $(BOOT_ARCHIVE_ENTRIES)
+	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) $@ $(BOOT_ARCHIVE_ENTRIES)
 
 # The command line, \cosmo\cmdline (docs/boot/design.md, "The command
 # line"). It is signed with the kernel and the archive, so it is fixed at
@@ -180,7 +180,7 @@ $(MANIFEST): $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MODSIGN_KEY) $
 
 $(IMAGE): $(KERNEL_SHIP_ELF) $(LOADER_EFI) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST) $(ROOT)/scripts/mkimage.sh $(ROOT)/scripts/mkgpt.py
 	$(call log,IMAGE,$@)
-	$(Q)$(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST)
+	$(Q)MKIMAGE_TWO_SETS=$(filter release,$(BUILD)) $(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST)
 
 # The installer ISO (roadmap 1.3 R1; docs/boot/design.md, "The installer
 # ISO"; scripts/mkiso.py). It boots from a CD the kernel cannot read, so its
@@ -202,7 +202,7 @@ $(ISO_BOOTVOL) &: $(IMAGE) $(ROOT)/scripts/mkiso.py
 	$(Q)$(PYTHON) $(ROOT)/scripts/mkiso.py bootvol $(IMAGE) $(ISO_DIR)/bootvol >/dev/null
 $(ISO_ARCHIVE): $(BOOT_ARCHIVE) $(ISO_BOOTVOL) $(ROOT)/scripts/mkbootarchive.py
 	$(call log,ARCHIVE,$@)
-	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py $@ $(BOOT_ARCHIVE_ENTRIES) \
+	$(Q)$(PYTHON) $(ROOT)/scripts/mkbootarchive.py --strip $(OBJCOPY) $@ $(BOOT_ARCHIVE_ENTRIES) \
 		bootvol/esp.img=$(ISO_DIR)/bootvol/esp.img bootvol/sectors=$(ISO_DIR)/bootvol/sectors
 $(ISO_MANIFEST): $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(MODSIGN_KEY) $(SIGNING_STAMP) $(ROOT)/scripts/mkmanifest.py \
 		$(ROOT)/scripts/modsign.py

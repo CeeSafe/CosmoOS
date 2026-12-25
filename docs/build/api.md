@@ -34,7 +34,10 @@ Outputs: `$(OUT)/cosmoos.img`, a 64 MiB FAT32 image containing
 sections (`llvm-objcopy --strip-debug`), since an upgrade holds two
 sets on the 64 MiB ESP at once. Its loaded bytes, symbols and addresses
 are `kernel.elf`'s, which crash logs are symbolized against. A debug
-build ships `kernel.elf` itself.
+build ships `kernel.elf` itself. The archive's programs, libraries and modules have
+no debug sections in any build (`mkbootarchive.py --strip`, `build/module.mk`): they
+are in `$(OUT)`, in the files that were linked. `mkimage.sh` refuses a release build's
+set that is larger than 30 MiB, because from that system nobody could upgrade.
 Failure: mtools missing (`check-tools` reports it) or a write error;
 the image is built as `cosmoos.img.tmp` and renamed only on success.
 
