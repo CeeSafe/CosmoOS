@@ -43,10 +43,13 @@ controller: a port has no identity of its own, so it is not a
 ## Responsibilities
 
 - Binding PCI class `01/06` and accepting only programming interface
-  `01` (`ahci_ids`, `ahci_probe`).
+  `01` (`ahci_ids`, `ahci_probe`), and a device of the bus `acpi` with
+  that class (`ahci_acpi_ids`): a controller that only the machine's
+  tables name, as under Parallels. The two differ in where the registers
+  are and how the interrupt is taken (`ahci_start`, `irq_start`).
 - Controller bring-up: BIOS/OS handoff when `CAP2.BOH`, `GHC.AE`, HBA
   reset, `CAP` facts, the DMA mask (64-bit when `CAP.S64A`), one
-  interrupt (MSI-X entry 0, else single-message MSI), and `GHC.IE` only
+  interrupt (MSI-X entry 0, else single-message MSI, or the tables' line), and `GHC.IE` only
   after the ports and the worker exist (A7).
 - Per port: stop, allocate and program the command list, received-FIS
   area and command tables (`port_alloc`, `port_init`), start, and read

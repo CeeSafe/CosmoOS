@@ -644,6 +644,8 @@ static void walk_index(struct walk *w, uint64_t no, uint32_t level, uint64_t lo,
 
 /* The whole map: sound, every run the model's, every mapped block of the model in a run, and the metadata blocks the
  * code holds exactly the ones reached. */
+static unsigned g_ends_tree;   /* the trees whose map's end verify() has checked */
+
 static void verify(void)
 {
     struct walk w;
@@ -702,6 +704,13 @@ static void verify(void)
     bool was = g_faults;
     g_faults = false;
     EXPECT(cfs_extents_count(&g_fs, &g_in, &counted) == 0 && counted == w.runs);
+    /* Where the map ends, which a cut in steps counts from (CF36): after the last block the model maps. */
+    uint64_t last = 0, end = UINT64_MAX;
+    for (uint32_t l = 0; l < SPACE; l++)
+        if (m_blk[l] != 0 || m_rec[l] != 0)
+            last = (uint64_t)l + 1;
+    EXPECT(cfs_map_end(&g_fs, &g_in, &end) == 0 && end == last);
+    g_ends_tree += last != 0 && tree;
     g_faults = was;
 }
 
@@ -1014,6 +1023,7 @@ static void test_deep(void)
     printf("  %u ops, %u maps made trees, deepest %u levels, %u emptied part way\n", g_stat.ops, g_stat.made_tree,
            g_stat.deepest, g_stat.emptied);
     EXPECT(g_stat.made_tree == 6 && g_stat.deepest >= 4 && g_raises >= 1);
+    EXPECT(g_ends_tree >= 6);   /* the end of a tree's map was checked, in every round at least */
 }
 
 /* The same with what can fail failing: reads, the set-aside, new blocks, the raise, kmalloc. */
@@ -1191,9 +1201,11 @@ static void test_first_entry(void)
 static void test_ends(void)
 {
     reset(40, 32, false, 16);
-    uint64_t old = 0, pblk = 0;
+    uint64_t old = 0, pblk = 0, end = 1;
+    EXPECT(cfs_map_end(&g_fs, &g_in, &end) == 0 && end == 0);   /* a map of nothing ends at 0 */
     EXPECT(cfs_set_block(&g_fs, &g_in, 0xFFFFFFFFull, DATA_FIRST + 5, &old) == 0);
     EXPECT(cfs_map(&g_fs, &g_in, 0xFFFFFFFFull, &pblk) == 1 && pblk == DATA_FIRST + 5);
+    EXPECT(!cfs_map_is_tree(&g_fs, &g_in) && cfs_map_end(&g_fs, &g_in, &end) == 0 && end == 0x100000000ull);
     struct cfs_extent ne = { .start = DATA_FIRST + 100, .count = 8, .lblk = 0xFFFFFFFCu };
     EXPECT(cfs_set_extent(&g_fs, &g_in, &ne, NULL) == -EFBIG);
     /* The same in a tree: blocks at both ends of a map of many runs. */
@@ -1201,6 +1213,7 @@ static void test_ends(void)
         EXPECT(cfs_set_block(&g_fs, &g_in, 16 + k * 2, DATA_FIRST + 1000 + k * 2, NULL) == 0);
     EXPECT(cfs_map_is_tree(&g_fs, &g_in));
     EXPECT(cfs_map(&g_fs, &g_in, 0xFFFFFFFFull, &pblk) == 1 && pblk == DATA_FIRST + 5);
+    EXPECT(cfs_map_end(&g_fs, &g_in, &end) == 0 && end == 0x100000000ull);
     EXPECT(cfs_set_block(&g_fs, &g_in, 0xFFFFFFFEull, DATA_FIRST + 6, &old) == 0 && old == 0);
     EXPECT(cfs_set_block(&g_fs, &g_in, 0, DATA_FIRST + 7, &old) == 0 && old == 0);
     EXPECT(cfs_map(&g_fs, &g_in, 0xFFFFFFFEull, &pblk) == 1 && pblk == DATA_FIRST + 6);

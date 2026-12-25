@@ -1,0 +1,333 @@
+// aml_hw.cee - What the machine's own programs reach (aml.cee): memory, ports, PCI settings, time, and the lock that
+// the kernel shares with the firmware's code.
+//
+// An OperationRegion says any address it likes. What is the kernel's stays the kernel's: memory that the loader gave it
+// (free pages, its own image, the boot archive, page tables) and the registers of the interrupt controllers, the timer
+// and PCI's address port, which are ones that no table has a use for while a kernel drives them.
+
+@header("kernel/bootinfo.h", "kernel/vmm.h", "kernel/timer.h", "kernel/wait.h", "kernel/kmalloc.h", "drivers/pci.h")
+extern "C" {
+    struct cosmoboot_mem_entry {
+        base: u64;
+        length: u64;
+        @cname("type")
+        kind: u32;
+    }
+    struct pci_device {
+        bus: u8;
+        slot: u8;
+        func: u8;
+    }
+    fn bootinfo_mem_map(count: *mut u32) -> *cosmoboot_mem_entry;
+    fn vm_map_phys(pa: u64, size: usize, prot: u32, cache: u32) -> usize;
+    fn vm_unmap_phys(base: usize);
+    const VM_PROT_READ: u32 = 1;
+    const VM_PROT_WRITE: u32 = 2;
+    const VM_CACHE_WB: u32 = 0;
+    const VM_CACHE_UC: u32 = 2;
+    fn clock_now_ns() -> u64;
+    fn udelay(us: u64);
+    fn thread_sleep_ns(ns: u64);
+    fn kmalloc(size: usize, flags: u32) -> *mut void;
+    const KMEM_ZERO: u32 = 1;
+    fn pci_cfg_read8(p: *pci_device, offset: u16) -> u8;
+    fn pci_cfg_read16(p: *pci_device, offset: u16) -> u16;
+    fn pci_cfg_read32(p: *pci_device, offset: u16) -> u32;
+    fn pci_cfg_write8(p: *pci_device, offset: u16, v: u8);
+    fn pci_cfg_write16(p: *pci_device, offset: u16, v: u16);
+    fn pci_cfg_write32(p: *pci_device, offset: u16, v: u32);
+}
+
+@header("kernel/acpi_sleep_types.h")
+extern "C" {
+    struct acpi_soft_off {
+        facs: u64;
+    }
+    fn acpi_soft_off_get() -> *acpi_soft_off;
+}
+
+// kernel/arch/<arch>/acpi_event.cee's.
+extern "C" {
+    /// One access to a port: false where the architecture has none.
+    fn arch_acpi_port(port: u16, bits: u32, write: bool, value: *mut u32) -> bool;
+    /// The kernel gave the lock back while the firmware waited for it.
+    fn arch_acpi_lock_released();
+}
+
+const E_HARDWARE: i32 = -6;
+const E_SUPPORT: i32 = -7;
+
+// Address spaces (ACPI 6.5, 5.5.2.4).
+const MEMORY: u32 = 0;
+const IO: u32 = 1;
+const PCI: u32 = 2;
+
+const PAGE: u64 = 4096;
+
+/// COSMOBOOT_MEM_*: what a kind of memory is to a table's program.
+enum Whose { Kernel, Firmware, Device }
+
+fn whose(kind: u32) -> Whose => match (kind) {
+    1 | 6 | 7 | 8 | 9 | 13 | 14 => Whose.Kernel, // free, the loader's, the image, boot's own, the archive, the EL2 stub
+    3 | 4 | 10 => Whose.Firmware,                // ACPI's tables and storage, the runtime services
+    _ => Whose.Device,
+};
+
+/// Whose the bytes from `pa` are. Nothing's in the map is a device's.
+/// Safety: after bootinfo_init.
+unsafe fn ownerOf(pa: u64, n: u64) -> Whose {
+    var count: u32 = 0;
+    let map = bootinfo_mem_map(borrow mut count as *mut u32);
+    var out = Whose.Device;
+    for (i in 0..count) {
+        let e = Ptr.toBorrow(map.add(i as usize));
+        if (pa >= e.base.wrappingAdd(e.length) || pa + n <= e.base) {
+            continue;
+        }
+        match (whose(e.kind)) {
+            Whose.Kernel => { return Whose.Kernel; }
+            Whose.Firmware => { out = Whose.Firmware; }
+            Whose.Device => {}
+        }
+    }
+    return out;
+}
+
+/// Pages that were asked for lately and stay mapped, since a method reads one register at a time.
+struct Window {
+    page: u64;
+    at: usize; // 0: free
+}
+
+const WINDOWS: usize = 16;
+static mut KEPT: [Window; 16] = [Window { page: 0, at: 0 }; 16];
+static mut OLDEST: usize = 0;
+
+/// Where the page of `pa` is mapped, 0 when it cannot be.
+/// Safety: under the namespace's lock (acpi_ns.cee), as every function here; thread context.
+unsafe fn windowOf(pa: u64, owner: Whose) -> usize {
+    let page = pa & ~(PAGE - 1);
+    for (i in 0..WINDOWS) {
+        if (KEPT[i].at != 0 && KEPT[i].page == page) {
+            return KEPT[i].at;
+        }
+    }
+    let cache = match (owner) {
+        Whose.Firmware => VM_CACHE_WB, // the firmware's own code has it in its caches
+        _ => VM_CACHE_UC,
+    };
+    let at = vm_map_phys(page, PAGE as usize, VM_PROT_READ | VM_PROT_WRITE, cache);
+    if (at == 0) {
+        return 0;
+    }
+    if (KEPT[OLDEST].at != 0) {
+        vm_unmap_phys(KEPT[OLDEST].at);
+    }
+    KEPT[OLDEST] = Window { page: page, at: at };
+    OLDEST = (OLDEST + 1) % WINDOWS;
+    return at;
+}
+
+/// One access to memory, in one piece where it is aligned.
+/// Safety: as windowOf; `value` is writable.
+unsafe fn memory(pa: u64, bits: u32, write: bool, value: *mut u64) -> i32 {
+    let n = (bits / 8) as u64;
+    if (pa > ~0u64 - n) {
+        return E_HARDWARE;
+    }
+    let owner = ownerOf(pa, n);
+    match (owner) {
+        Whose.Kernel => { return E_HARDWARE; }
+        _ => {}
+    }
+    if (pa % n != 0) { // byte by byte: a device's memory takes no other unaligned access on ARM64
+        var v: u64 = 0;
+        for (i in 0..n) {
+            var b = value.read() >> truncate<u32>(8 * i) & 0xff;
+            let rc = memory(pa + i, 8, write, borrow mut b as *mut u64);
+            if (rc != 0) {
+                return rc;
+            }
+            v |= (b & 0xff) << truncate<u32>(8 * i);
+        }
+        if (!write) {
+            value.write(v);
+        }
+        return 0;
+    }
+    let base = windowOf(pa, owner);
+    if (base == 0) {
+        return E_HARDWARE;
+    }
+    let at = base + truncate<usize>(pa % PAGE);
+    if (write) {
+        let v = value.read();
+        match (bits) {
+            8 => { (at as *mut u8).writeVolatile(truncate<u8>(v & 0xff)); }
+            16 => { (at as *mut u16).writeVolatile(truncate<u16>(v & 0xffff)); }
+            32 => { (at as *mut u32).writeVolatile(truncate<u32>(v & 0xffff_ffff)); }
+            _ => { (at as *mut u64).writeVolatile(v); }
+        }
+        return 0;
+    }
+    value.write(match (bits) {
+        8 => (at as *u8).readVolatile() as u64,
+        16 => (at as *u16).readVolatile() as u64,
+        32 => (at as *u32).readVolatile() as u64,
+        _ => (at as *u64).readVolatile(),
+    });
+    return 0;
+}
+
+/// Ports that the kernel drives: the interrupt controllers, the timer, and PCI's address and data.
+fn kept(port: u64, n: u64) -> bool {
+    let ranges: [u16; 10] = [0x20, 0x21, 0x40, 0x43, 0xa0, 0xa1, 0x4d0, 0x4d1, 0xcf8, 0xcff];
+    for (i in 0..5) {
+        if (port <= ranges[2 * i + 1] as u64 && port + n > ranges[2 * i] as u64) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Safety: as memory.
+unsafe fn ports(port: u64, bits: u32, write: bool, value: *mut u64) -> i32 {
+    let n = (bits / 8) as u64;
+    if (port > 0xffff || port + n > 0x10000 || bits > 32 || kept(port, n)) {
+        return E_HARDWARE;
+    }
+    var v = truncate<u32>(value.read() & 0xffff_ffff);
+    if (!arch_acpi_port(truncate<u16>(port), bits, write, borrow mut v as *mut u32)) {
+        return E_SUPPORT;
+    }
+    if (!write) {
+        value.write(v as u64);
+    }
+    return 0;
+}
+
+static mut FUNCTION: *mut pci_device = 0 as *mut pci_device; // which one an access means; no device of the model's
+
+/// The address as aml.cee writes it: the segment from bit 32, the bus from 20, the device from 15, the function from 12.
+/// Safety: as memory.
+unsafe fn settings(address: u64, bits: u32, write: bool, value: *mut u64) -> i32 {
+    let offset = truncate<u16>(address & 0xfff);
+    if ((address >> 32) != 0 || bits > 32 || offset as u32 + bits / 8 > 4096) {
+        return E_HARDWARE;
+    }
+    if (FUNCTION.isNull()) {
+        FUNCTION = kmalloc(layoutOf<pci_device>().size, KMEM_ZERO) as *mut pci_device;
+        if (FUNCTION.isNull()) {
+            return E_HARDWARE;
+        }
+    }
+    let f = Ptr.toBorrowMut(FUNCTION);
+    f.bus = truncate<u8>(address >> 20 & 0xff);
+    f.slot = truncate<u8>(address >> 15 & 31);
+    f.func = truncate<u8>(address >> 12 & 7);
+    let p = FUNCTION as *pci_device;
+    let v = value.read();
+    if (write) {
+        match (bits) {
+            8 => { pci_cfg_write8(p, offset, truncate<u8>(v & 0xff)); }
+            16 => { pci_cfg_write16(p, offset, truncate<u16>(v & 0xffff)); }
+            _ => { pci_cfg_write32(p, offset, truncate<u32>(v & 0xffff_ffff)); }
+        }
+        return 0;
+    }
+    value.write(match (bits) {
+        8 => pci_cfg_read8(p, offset) as u64,
+        16 => pci_cfg_read16(p, offset) as u64,
+        _ => pci_cfg_read32(p, offset) as u64,
+    });
+    return 0;
+}
+
+/// Safety: as memory.
+unsafe fn access(space: u32, address: u64, bits: u32, write: bool, value: *mut u64) -> i32 => match (space) {
+    MEMORY => memory(address, bits, write, value),
+    IO => ports(address, bits, write, value),
+    PCI => settings(address, bits, write, value),
+    _ => E_SUPPORT,
+};
+
+/// Safety: as memory.
+@export("aml_hw_read")
+unsafe fn read(space: u32, address: u64, bits: u32, value: *mut u64) -> i32 {
+    value.write(0);
+    return access(space, address, bits, false, value);
+}
+
+/// Safety: as memory.
+@export("aml_hw_write")
+unsafe fn write(space: u32, address: u64, bits: u32, value: u64) -> i32 {
+    var v = value;
+    return access(space, address, bits, true, borrow mut v as *mut u64);
+}
+
+/// Safety: thread context, interrupts on.
+@export("aml_hw_sleep")
+unsafe fn sleep(ms: u64) => thread_sleep_ns(ms * 1_000_000);
+
+/// Safety: any context.
+@export("aml_hw_stall")
+unsafe fn stall(us: u64) => udelay(if (us < 1000) us else 1000);
+
+/// Safety: any context.
+@export("aml_hw_time")
+unsafe fn time() -> u64 => clock_now_ns() / 100;
+
+// The FACS's lock word: the owner's bit, and one that says somebody waits.
+const PENDING: u32 = 1;
+const OWNED: u32 = 2;
+const LOCK_AT: u64 = 16;
+const TRIES: u32 = 1000; // one a millisecond
+
+static mut LOCK_WORD: *AtomicU32 = 0 as *AtomicU32;
+
+/// Takes the lock that the firmware's own code (in SMM, or an embedded controller's) shares, or gives it back. A machine
+/// without one has nobody to share with. False when the firmware kept it for a second.
+/// Safety: as memory; the kernel takes it once at a time.
+@export("aml_hw_global_lock")
+unsafe fn globalLock(take: bool) -> bool {
+    if (LOCK_WORD.isNull()) {
+        let facs = Ptr.toBorrow(acpi_soft_off_get()).facs;
+        if (facs == 0) {
+            return true;
+        }
+        let owner = ownerOf(facs, 64);
+        let ours = match (owner) { Whose.Kernel => true, _ => false };
+        if (ours || facs % 4 != 0 || facs % PAGE + 64 > PAGE) {
+            return true;
+        }
+        let at = vm_map_phys(facs & ~(PAGE - 1), PAGE as usize, VM_PROT_READ | VM_PROT_WRITE, VM_CACHE_WB);
+        if (at == 0) {
+            return true;
+        }
+        LOCK_WORD = (at + truncate<usize>(facs % PAGE + LOCK_AT)) as *AtomicU32;
+    }
+    let word = Ptr.toBorrow(LOCK_WORD);
+    var tries: u32 = 0;
+    loop {
+        let was = word.load();
+        let owned = (was & OWNED) != 0;
+        let next = if (!take) was & ~(PENDING | OWNED) else if (owned) was | PENDING else (was & ~PENDING) | OWNED;
+        if (!word.compareExchange(was, next).isOk()) {
+            continue;
+        }
+        if (!take) {
+            if ((was & PENDING) != 0) {
+                arch_acpi_lock_released();
+            }
+            return true;
+        }
+        if (!owned) {
+            return true;
+        }
+        tries += 1;
+        if (tries == TRIES) {
+            return false;
+        }
+        thread_sleep_ns(1_000_000);
+    }
+}
