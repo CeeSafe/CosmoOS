@@ -4997,3 +4997,10 @@ See the [history index](README.md).
   - The same for a `ramfs` that is unmounted, and for a rename that has to find
     out whether a directory goes into itself; paths have no limit of 40 names.
   - Backlog VFS-18, CFS-44. Report: `docs/audit/2026-12-25-deep-dirs-report.md`.
+- **ceessh 0.1.5** (2026-12-25, `ceessh-0.1.5`):
+  - `ports/ceessh/`: the package goes from 0.1.3 to 0.1.5. Its rsync is off,
+    and does not work here yet: CeeSafe's library cannot list a folder
+    where it is built without `linux/openat2.h`.
+  - Its README no longer says that there is no seccomp: the server's process
+    without rights is held to its filter.
+  - Report: `docs/audit/2026-12-25-ceessh-0.1.5-report.md`.
