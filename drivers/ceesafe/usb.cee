@@ -1,0 +1,104 @@
+// The USB device API for CeeSafe class drivers (drivers/include/drivers/usb.h, docs/drivers/usb/). As the PCI bus's, the
+// bus's structs are imported, never made: a driver's registration is a `static mut` usb_driver, and its per-device state
+// hangs from the device's `drvdata`. A transfer is a usb_request in the driver's own memory, the controller's from
+// usb_submit until its `done` has run (or usb_cancel answered). Every function here is exported by the xhci module.
+
+@header("drivers/usb.h")
+extern "C" {
+    public struct usb_interface_descriptor {
+        bInterfaceNumber: u8;
+        bAlternateSetting: u8;
+        bInterfaceClass: u8;
+        bInterfaceSubClass: u8;
+        bInterfaceProtocol: u8;
+    }
+    public struct usb_endpoint_descriptor {
+        bEndpointAddress: u8;
+        bmAttributes: u8;
+        wMaxPacketSize: u16;
+        bInterval: u8;
+    }
+    public struct usb_endpoint {
+        desc: usb_endpoint_descriptor;
+    }
+    public struct usb_interface {
+        desc: usb_interface_descriptor;
+        ep: [usb_endpoint; 8];
+        nr_ep: u32;
+    }
+    public struct usb_device {
+        dev: device;
+        intf: [usb_interface; 4];
+        nr_intf: u32;
+        raw_config: [u8; 512];
+        raw_len: u32;
+        drvdata: *mut void;
+    }
+    public struct usb_request {
+        udev: *mut usb_device;
+        ep: u8;
+        buf: *mut void;
+        len: u32;
+        actual: u32;
+        status: i32;
+        done: extern "C" fn(*mut usb_request);
+        arg: *mut void;
+    }
+    public struct usb_id {
+        class: u8;
+        subclass: u8;
+        protocol: u8;
+        flags: u32;
+    }
+    public struct usb_driver {
+        drv: device_driver;
+        ids: *usb_id;
+        probe: extern "C" fn(*mut usb_device, *mut usb_interface, *usb_id) -> i32;
+        remove: extern "C" fn(*mut usb_device);
+    }
+
+    // Registration walks the bus and probes, which may sleep.
+    @effects(sleep)
+    fn usb_register_driver(d: *mut usb_driver) -> i32;
+    @effects(sleep)
+    fn usb_unregister_driver(d: *mut usb_driver);
+    // Any context (usb.h): the request is the controller's until `done` runs, unless this fails.
+    @effects()
+    fn usb_submit(r: *mut usb_request) -> i32;
+    // Takes a request back: 0 or -ENOENT once its `done` has finished, -EIO when it is never handed back (U10).
+    @effects(sleep)
+    fn usb_cancel(r: *mut usb_request, status: i32) -> i32;
+    @effects(sleep)
+    fn usb_clear_halt(udev: *mut usb_device, ep: u8) -> i32;
+    @effects(sleep)
+    fn usb_control_msg(
+        udev: *mut usb_device, requestType: u8, request: u8, value: u16, index: u16, buf: *mut void, len: u16,
+        timeoutNs: u64,
+    ) -> i32;
+    @effects()
+    fn usb_note_quarantine(udev: *mut usb_device, what: *CChar, bytes: usize);
+}
+
+/// usb.h's USB_ID_CLASS (match an interface's class, subclass and protocol), and USB_ID_END's flags.
+public const USB_ID_CLASS: u32 = 2;
+public const USB_ID_END_FLAGS: u32 = 0xffffffff;
+/// Endpoint descriptors (USB 2.0 9.6.6): the direction in the address, the kind in the attributes, and the packet size.
+public const USB_EP_IN: u8 = 0x80;
+public const USB_EP_KIND: u8 = 0x03;
+public const USB_EP_BULK: u8 = 2;
+public const USB_EP_INTERRUPT: u8 = 3;
+public const USB_EP_PACKET: u16 = 0x07ff;
+/// Request types (USB 2.0 9.3): the direction, the kind and the recipient.
+public const USB_IN: u8 = 0x80;
+public const USB_CLASS_REQUEST: u8 = 0x20;
+public const USB_TO_INTERFACE: u8 = 0x01;
+public const USB_GET_DESCRIPTOR: u8 = 6;
+public const USB_SET_INTERFACE: u8 = 11;
+public const USB_DT_STRING: u16 = 3;
+
+public struct Usb {
+    /// The device's name, "usb0-3" (device.h's name[], always terminated).
+    /// Safety: `u` is a live USB device (the bus passes one to probe and remove).
+    public unsafe fn nameOf(u: *mut usb_device) -> *CChar =>
+        cosmo_drv_device_name(borrow Ptr.toBorrow(u as *usb_device).dev as *device);
+}

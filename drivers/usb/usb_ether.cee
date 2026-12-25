@@ -1,0 +1,1040 @@
+// usb_ether.cee - USB network adapters that speak the class protocol, module `usb_ether` (scripts/cee-gen.py's MODULES;
+// docs/drivers/usb/design.md, "The network adapter").
+//
+// A CDC Ethernet Control Model function (USB CDC 1.2 and its ECM 1.2 subclass): a communications interface that names
+// the station address and says when the link changes, and a data interface whose second setting carries whole Ethernet
+// frames on one bulk pipe each way. One driver for every maker's: Realtek's RTL8152 and RTL8153, which most USB and
+// USB-C adapters and docks hold, offer it as their second configuration (the core chooses it: usb_config.cee), and a
+// phone or a small board that shares its network over USB often does as its only one. QEMU's usb-net is one too.
+//
+// What it does, and no more:
+//   - 32 receive requests, each with a buffer a frame fits in, resubmitted from their own completion; 32 transmit
+//     requests a frame is copied into. A frame is a transfer, which a packet shorter than the endpoint's ends, so one of
+//     a whole number of packets is sent with a zero byte after it (as Linux and the BSDs do) rather than with an empty
+//     packet, which some devices do not take;
+//   - the link from the device's notifications. One that never sends any (QEMU's) is taken to have a link;
+//   - a worker thread that clears a halted endpoint, submits what could not be, and takes back frames a device has
+//     stopped taking;
+//   - no checksum offload (the stack finishes its own), no multicast filter list (all multicast is asked for).
+//   Not here: NCM (several frames to a transfer), MBIM, RNDIS and makers' own protocols.
+//
+// A request is the controller's from usb_submit until its `done` has run. `Shared` says which are, under the lock that
+// remove sets `stopping` under, so that nothing is submitted after remove has begun to take them back.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const ECANCELED: i32 = 125;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+
+// ---- The class's numbers (CDC 1.2 tables 2, 13 and 19; ECM 1.2 tables 1, 3, 6 and 8) ----
+
+const CLASS_COMM: u8 = 0x02;
+const CLASS_DATA: u8 = 0x0A;
+const SUBCLASS_ECM: u8 = 0x06;
+const DT_INTERFACE: u8 = 4;
+const DT_CS_INTERFACE: u8 = 0x24;
+const FUNC_UNION: u8 = 0x06;
+const FUNC_ETHERNET: u8 = 0x0F;
+const SET_PACKET_FILTER: u8 = 0x43;
+const FILTER_ALL_MULTICAST: u16 = 0x02;
+const FILTER_DIRECTED: u16 = 0x04;
+const FILTER_BROADCAST: u16 = 0x08;
+const NOTIFY_TYPE: u8 = 0xA1;
+const NOTIFY_CONNECTION: u8 = 0x00;
+const NOTIFY_SPEED: u8 = 0x2A;
+const NOTIFY_HEAD: u32 = 8;
+
+const RX_REQS: usize = 32;
+const TX_REQS: usize = 32;
+const BUF: usize = 2048;
+/// A 1500-byte MTU's frame with a VLAN tag; the byte that ends a transfer comes on top.
+const FRAME_MAX: u32 = 1518;
+const NOTIFY_BUF: u32 = 64;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const TX_HUNG_POLLS: u32 = 50;   // 5 s with frames outstanding and none taken
+const FIRST_WORD_POLLS: u32 = 3; // probe's wait for the device to say anything about its link,
+const LINK_WAIT_POLLS: u32 = 10; // and, when it said there is none, for one
+const HALT_TRIES: u32 = 10;      // clears in a row with no frame between them, after which the endpoint is given up
+
+/// A request, its buffer and where it belongs. It never moves, and is freed once the controller cannot reach it.
+struct Xfer {
+    req: usb_request; // C state, zero-filled when made
+    owner: *mut Eth;
+    index: u32;
+    buf: *mut u8;
+}
+
+/// What the completions, the transmit path and the worker share, under the device's lock.
+struct Shared {
+    /// The interface may send.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// Remove has begun: nothing is submitted any more.
+    stopping: bool;
+    link: bool;
+    /// Mb/s as the device last said, 0 when it has not.
+    speed: u32;
+    /// The device has said something about its link.
+    heard: bool;
+    /// The worker has a link change to log.
+    linkEvent: bool;
+    /// Bytes of a notification's data still to come in packets of their own.
+    notifyRest: u32;
+    rxBusy: [bool; 32];
+    txBusy: [bool; 32];
+    notifyBusy: bool;
+    txUsed: u32;
+    txNext: u32;
+    txStalled: u32;
+    /// An endpoint an error halted: receive, transmit, notifications. The worker clears it.
+    halted: [bool; 3];
+    /// Clears of each since it last carried anything.
+    tries: [u32; 3];
+}
+
+/// One device. Everything but the lock's contents is set by probe before anything else can run, and only read after.
+struct Eth {
+    nif: netif; // C state, zero-filled when made
+    udev: *mut usb_device;
+    comm: u8;
+    data: u8;
+    epIn: u8;
+    epOut: u8;
+    epNotify: u8; // 0: the device has none
+    packet: u32;  // the transmit endpoint's packet size
+    notifyLen: u32;
+    rx: [*mut Xfer; 32];
+    tx: [*mut Xfer; 32];
+    notify: *mut Xfer;
+    worker: *mut thread;
+    stopThread: AtomicU32;
+    state: Box<IrqSpinLock<Shared>, KernelHeap>;
+}
+
+const HALT_RX: usize = 0;
+const HALT_TX: usize = 1;
+const HALT_NOTIFY: usize = 2;
+
+// ---- The function's descriptors ----
+
+/// What the communications interface's functional descriptors say.
+struct Function {
+    data: u8; // the data interface's number
+    hasUnion: bool;
+    macString: u8; // the station address's string descriptor, 0 for none
+    segment: u16;
+}
+
+/// Reads the functional descriptors that follow interface `comm`'s first setting (ECM 1.2 5.4, CDC 1.2 5.2.3). The core
+/// has walked these bytes once already (usb_desc.cee) and refused any that do not walk; this checks again.
+fn functionOf(p: Slice<u8>, comm: u8) -> Function {
+    var f = Function { data: comm.wrappingAdd(1), hasUnion: false, macString: 0, segment: 0 };
+    var inside = false;
+    var off: usize = 0;
+    while (off + 2 <= p.length) {
+        let n = p[off] as usize;
+        if (n < 2 || off + n > p.length) {
+            break;
+        }
+        let d = p[off..off + n];
+        if (d[1] == DT_INTERFACE && n >= 9) {
+            inside = d[2] == comm && d[3] == 0;
+        } else if (inside && d[1] == DT_CS_INTERFACE && n >= 5 && d[2] == FUNC_UNION) {
+            if (d[3] == comm) {
+                f.data = d[4];
+                f.hasUnion = true;
+            }
+        } else if (inside && d[1] == DT_CS_INTERFACE && n >= 13 && d[2] == FUNC_ETHERNET) {
+            f.macString = d[3];
+            f.segment = d[8] as u16 | (d[9] as u16) << 8;
+        }
+        off += n;
+    }
+    return f;
+}
+
+/// A hexadecimal digit's value, or 16.
+fn hexOf(c: u8) -> u8 {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30;
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10;
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10;
+    }
+    return 16;
+}
+
+/// The station address from its string descriptor, twelve hexadecimal digits of UTF-16 (ECM 1.2 5.4): None for anything
+/// else, an address of zeroes, or a group's.
+fn macOf(s: Slice<u8>) -> [u8; 6]? {
+    if (s.length < 26 || s[0] < 26 || s[1] as u16 != USB_DT_STRING) {
+        return null;
+    }
+    var mac: [u8; 6] = [0; 6];
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        let at = 2 + i * 4;
+        let high = hexOf(s[at]);
+        let low = hexOf(s[at + 2]);
+        if (high > 15 || low > 15 || s[at + 1] != 0 || s[at + 3] != 0) {
+            return null;
+        }
+        mac[i] = high << 4 | low;
+        any |= mac[i];
+    }
+    if (any == 0 || (mac[0] & 1) != 0) {
+        return null;
+    }
+    return mac;
+}
+
+// ---- Requests ----
+
+/// Interface `a`'s name, for the log.
+fn nameOf(a: borrow Eth) -> *CChar => borrow a.nif.name as *[u8; 8] as *CChar;
+
+/// Gives the controller request `x` for `length` bytes of its buffer. Whether it took it.
+/// Safety: `x` is one of the device's requests, which it holds until remove has taken every one back; the caller holds
+/// the lock and has seen that the controller does not have it.
+@context(irq)
+fn give(x: *mut Xfer, length: u32) -> bool {
+    var rc: i32 = 0;
+    unsafe {
+        let b = Ptr.toBorrowMut(x);
+        b.req.len = length;
+        rc = usb_submit(borrow mut b.req as *mut usb_request);
+    }
+    return rc == 0;
+}
+
+/// Submits receive request `i`, unless it is out already, its endpoint is halted or the device is going.
+@context(irq)
+fn rxGive(a: borrow Eth, s: borrow mut Shared, i: usize) {
+    if (s.stopping || s.halted[HALT_RX] || s.rxBusy[i]) {
+        return;
+    }
+    s.rxBusy[i] = give(a.rx[i], truncate<u32>(BUF));
+}
+
+/// The same for the notifications' one.
+@context(irq)
+fn notifyGive(a: borrow Eth, s: borrow mut Shared) {
+    if (a.epNotify == 0 || s.stopping || s.halted[HALT_NOTIFY] || s.notifyBusy) {
+        return;
+    }
+    s.notifyBusy = give(a.notify, a.notifyLen);
+}
+
+/// What a completion says of its endpoint `which`: that it works, that it is halted (any error of a transfer's halts
+/// it), or nothing, when the request was taken back or the device is gone. Whether it was an error.
+@context(irq)
+fn endpointSays(s: borrow mut Shared, which: usize, status: i32) -> bool {
+    if (status == 0) {
+        s.tries[which] = 0;
+        return false;
+    }
+    if (status == -ECANCELED || status == -ENODEV) {
+        return false;
+    }
+    s.halted[which] = true;
+    return true;
+}
+
+/// One received frame, copied into a fresh cluster and handed up.
+/// Safety: the completed request's buffer is the driver's again and holds `length` <= BUF bytes; a cluster has
+/// MCLBYTES - NET_HEADROOM bytes after its data pointer, more than FRAME_MAX; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Eth, buf: *u8, length: u32) {
+    let stats = borrow a.nif.stats;
+    if (length < ETH_HLEN || length > FRAME_MAX) {
+        if (length != 0) {
+            stats.rx_dropped.fetchAdd(1); // nothing at all is the empty packet that ends a frame of whole packets
+        }
+        return;
+    }
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize).copyFrom(Slice.fromRaw(buf, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// A receive request is done: the frame goes up and the request back.
+/// Safety: the controller calls it with a request probe filled in, whose `arg` is its Xfer; the Xfer and its owner
+/// outlive every request (remove).
+@callback
+@context(irq)
+fn rxDone(r: *mut usb_request) {
+    let q = unsafe { Ptr.toBorrow(r as *usb_request) };
+    let x = unsafe { Ptr.toBorrow(q.arg as *Xfer) };
+    let a = unsafe { Ptr.toBorrow(x.owner as *Eth) };
+    let status = q.status;
+    let length = q.actual;
+    var open = false;
+    {
+        var guard = a.state.lock();
+        open = guard.data().rxOpen;
+    }
+    if (status == 0) {
+        if (open) {
+            deliver(a, x.buf as *u8, length);
+        } else if (length != 0) {
+            a.nif.stats.rx_dropped.fetchAdd(1);
+        }
+    }
+    let i = x.index as usize;
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.rxBusy[i] = false;
+    if (endpointSays(s, HALT_RX, status)) {
+        a.nif.stats.rx_errors.fetchAdd(1);
+    }
+    if (status == 0) {
+        rxGive(a, s, i);
+    }
+}
+
+/// A transmit request is done: its buffer is free.
+/// Safety: as rxDone.
+@callback
+@context(irq)
+fn txDone(r: *mut usb_request) {
+    let q = unsafe { Ptr.toBorrow(r as *usb_request) };
+    let x = unsafe { Ptr.toBorrow(q.arg as *Xfer) };
+    let a = unsafe { Ptr.toBorrow(x.owner as *Eth) };
+    var guard = a.state.lock();
+    let s = guard.data();
+    let i = x.index as usize;
+    if (s.txBusy[i]) {
+        s.txBusy[i] = false;
+        s.txUsed -= 1;
+    }
+    s.txStalled = 0;
+    if (endpointSays(s, HALT_TX, q.status)) {
+        a.nif.stats.tx_errors.fetchAdd(1);
+    }
+}
+
+/// A notification (CDC 1.2 6.3, ECM 1.2 6.3): whether there is a link, and how fast. One whose data does not fit the
+/// endpoint's packet comes in several, of which only the first says anything here.
+@context(irq)
+fn heard(s: borrow mut Shared, b: Slice<u8>) {
+    let n = truncate<u32>(b.length);
+    if (s.notifyRest > 0) {
+        s.notifyRest = s.notifyRest.saturatingSub(n);
+        return;
+    }
+    if (n < NOTIFY_HEAD || b[0] != NOTIFY_TYPE) {
+        return;
+    }
+    if (b[1] == NOTIFY_CONNECTION) {
+        let up = b[2] != 0;
+        s.heard = true;
+        if (up != s.link) {
+            s.link = up;
+            s.linkEvent = true;
+            s.txStalled = 0;
+        }
+    } else if (b[1] == NOTIFY_SPEED) {
+        if (n >= NOTIFY_HEAD + 8) {
+            let bits = b[12] as u32 | (b[13] as u32) << 8 | (b[14] as u32) << 16 | (b[15] as u32) << 24;
+            s.speed = bits / 1000000;
+        } else {
+            s.notifyRest = NOTIFY_HEAD + 8 - n;
+        }
+    }
+}
+
+/// The notification request is done.
+/// Safety: as rxDone; the buffer holds NOTIFY_BUF bytes, of which `actual` <= notifyLen came.
+@callback
+@context(irq)
+fn notifyDone(r: *mut usb_request) {
+    let q = unsafe { Ptr.toBorrow(r as *usb_request) };
+    let x = unsafe { Ptr.toBorrow(q.arg as *Xfer) };
+    let a = unsafe { Ptr.toBorrow(x.owner as *Eth) };
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.notifyBusy = false;
+    let _ = endpointSays(s, HALT_NOTIFY, q.status);
+    if (q.status == 0) {
+        let n = if (q.actual < a.notifyLen) q.actual else a.notifyLen;
+        heard(s, unsafe { Slice.fromRaw(x.buf as *u8, n as usize) });
+        notifyGive(a, s);
+    }
+}
+
+// ---- The interface's operations ----
+
+/// The interface's transmit: the frame is copied into a free request's buffer and submitted. Consumes the packet on
+/// every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Eth, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn ethTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Eth) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    var rc: i32 = 0;
+    if (total == 0) {
+        rc = -EINVAL;
+    } else if (total > FRAME_MAX) {
+        rc = -EMSGSIZE;
+    } else {
+        var guard = a.state.lock();
+        rc = txPut(a, guard.data(), m, total);
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into a free request and submits it.
+/// Safety: `total` <= FRAME_MAX is the sum of the chain's lengths, so the copies and the byte after them stay inside the
+/// BUF-byte buffer; the request is the driver's (not busy).
+@context(irq)
+fn txPut(a: borrow Eth, s: borrow mut Shared, m: *mut mbuf, total: u32) -> i32 {
+    if (!s.running || !s.link || s.stopping) {
+        return -ENETUNREACH;
+    }
+    if (s.halted[HALT_TX] || s.txUsed as usize == TX_REQS) {
+        return -ENOBUFS;
+    }
+    var i = s.txNext as usize;
+    while (s.txBusy[i]) { // one is free: txUsed counts the busy ones
+        i = (i + 1) % TX_REQS;
+    }
+    let x = a.tx[i];
+    let buffer = unsafe { Ptr.toBorrow(x as *Xfer) }.buf;
+    var done: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(done), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            done += n;
+        }
+        c = part.next;
+    }
+    var length = total;
+    if (total % a.packet == 0) {
+        unsafe { buffer.add(done).write(0); } // the last packet is a short one, which ends the frame
+        length += 1;
+    }
+    if (!give(x, length)) {
+        return -ENOBUFS;
+    }
+    s.txBusy[i] = true;
+    s.txUsed += 1;
+    s.txNext = truncate<u32>((i + 1) % TX_REQS);
+    return 0;
+}
+
+/// The interface's release: the last reference is gone, so the state goes.
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn ethRelease(nif: *mut netif) {
+    let state: Box<Eth, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Eth) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_REQS (a statistic).
+/// Safety: as ethTransmit; `capacity` is the caller's.
+@callback
+fn ethTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Eth) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(truncate<u32>(TX_REQS)); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: ethTransmit, release: ethRelease, tx_pending: ethTxPending };
+
+// ---- The worker ----
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is terminated.
+fn logLink(a: borrow Eth) {
+    var up = false;
+    var speed: u32 = 0;
+    {
+        var guard = a.state.lock();
+        let s = guard.data();
+        up = s.link;
+        speed = s.speed;
+    }
+    if (!up) {
+        unsafe { klog(KLOG_INFO, "usb_ether: %s: link down\0".ptr as *CChar, nameOf(a)); }
+    } else if (speed != 0) {
+        unsafe { klog(KLOG_INFO, "usb_ether: %s: link up, %u Mb/s\0".ptr as *CChar, nameOf(a), speed); }
+    } else {
+        unsafe { klog(KLOG_INFO, "usb_ether: %s: link up\0".ptr as *CChar, nameOf(a)); }
+    }
+}
+
+/// Takes back every transmit request that is out. False when the controller keeps one for good (U10).
+/// Safety: from the worker or remove; the requests are the device's, and one that is not out answers at once.
+fn takeBackTx(a: borrow Eth) -> bool {
+    var all = true;
+    for (i in 0..TX_REQS) {
+        if (unsafe { usb_cancel(borrow mut Ptr.toBorrowMut(a.tx[i]).req as *mut usb_request, -ECANCELED) } == -EIO) {
+            all = false;
+        }
+    }
+    return all;
+}
+
+/// Clears halted endpoint `which`: everything on it comes back first, and the pass that follows submits it again.
+/// Safety: from the worker, with no lock held; the device lives until remove has joined the worker.
+fn clear(a: borrow Eth, which: usize) {
+    let ep = if (which == HALT_RX) a.epIn else if (which == HALT_TX) a.epOut else a.epNotify;
+    var tries: u32 = 0;
+    {
+        var guard = a.state.lock();
+        let s = guard.data();
+        tries = s.tries[which];
+        if (tries > HALT_TRIES) {
+            return;
+        }
+        s.tries[which] = tries + 1;
+        if (tries == HALT_TRIES && which != HALT_NOTIFY) {
+            s.running = false;
+        }
+    }
+    if (tries == HALT_TRIES) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "usb_ether: %s: endpoint 0x%02x halts again and again; given up\0".ptr as *CChar, nameOf(a),
+                ep as u32,
+            );
+        }
+        return;
+    }
+    if (unsafe { usb_clear_halt(a.udev, ep) } != 0) {
+        return; // the next pass tries again
+    }
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.halted[which] = false;
+}
+
+/// One pass of the worker.
+/// Safety: klog copies its arguments.
+fn poll(a: borrow Eth) {
+    var halted: [bool; 3] = [false; 3];
+    var hung = false;
+    var said = false;
+    {
+        var guard = a.state.lock();
+        let s = guard.data();
+        halted = s.halted;
+        said = s.linkEvent;
+        s.linkEvent = false;
+        if (s.running && s.link && s.txUsed > 0) {
+            s.txStalled = s.txStalled.saturatingAdd(1);
+            if (s.txStalled >= TX_HUNG_POLLS) {
+                s.txStalled = 0;
+                hung = true;
+            }
+        }
+    }
+    if (hung) {
+        unsafe {
+            klog(KLOG_WARN, "usb_ether: %s: the device stopped taking frames; taken back\0".ptr as *CChar, nameOf(a));
+        }
+        if (!takeBackTx(a)) {
+            var guard = a.state.lock();
+            let s = guard.data();
+            s.running = false; // the controller itself is dead (U14)
+        }
+    }
+    for (k in 0..3usize) {
+        if (halted[k]) {
+            clear(a, k);
+        }
+    }
+    {
+        var guard = a.state.lock();
+        let s = guard.data();
+        for (i in 0..RX_REQS) {
+            rxGive(a, s, i);
+        }
+        notifyGive(a, s);
+    }
+    if (said) {
+        logLink(a);
+    }
+}
+
+/// The worker thread: polls until remove sets `stopThread`.
+/// Safety: started by probe with the device's Eth, which remove keeps until thread_join has returned.
+@callback
+fn ethWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Eth) };
+    while (a.stopThread.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopThread.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        poll(a);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeEth(udev: *mut usb_device) -> Result<Box<Eth, KernelHeap>, AllocError> {
+    let shared = IrqSpinLock<Shared>.create("usb-ether\0".ptr as *CChar, Shared {
+        running: false,
+        rxOpen: false,
+        stopping: false,
+        link: true, // until the device says otherwise
+        speed: 0,
+        heard: false,
+        linkEvent: false,
+        notifyRest: 0,
+        rxBusy: [false; 32],
+        txBusy: [false; 32],
+        notifyBusy: false,
+        txUsed: 0,
+        txNext: 0,
+        txStalled: 0,
+        halted: [false; 3],
+        tries: [0; 3],
+    })?;
+    return Box.createIn(KernelHeap {}, Eth {
+        udev: udev,
+        comm: 0,
+        data: 0,
+        epIn: 0,
+        epOut: 0,
+        epNotify: 0,
+        packet: 0,
+        notifyLen: 0,
+        rx: [0 as *mut Xfer; 32],
+        tx: [0 as *mut Xfer; 32],
+        notify: 0 as *mut Xfer,
+        worker: 0 as *mut thread,
+        stopThread: AtomicU32.create(0),
+        state: shared,
+    });
+}
+
+/// One request with a buffer of `size` bytes, for endpoint `ep`; null when there is no memory.
+/// Safety: `raw` is the state being probed, which the request goes with; `done` is one of the completions above.
+unsafe fn makeXfer(
+    raw: *mut Eth, ep: u8, index: usize, size: usize, done: extern "C" fn(*mut usb_request),
+) -> *mut Xfer {
+    let buf = kmalloc(size, 0) as *mut u8;
+    if (buf.isNull()) {
+        return 0 as *mut Xfer;
+    }
+    match (Box.createIn(KernelHeap {}, Xfer { owner: raw, index: truncate<u32>(index), buf: buf })) {
+        Ok(b) => {
+            let x = Box.intoRaw(b);
+            let r = borrow mut Ptr.toBorrowMut(x).req;
+            r.udev = Ptr.toBorrow(raw as *Eth).udev;
+            r.ep = ep;
+            r.buf = buf as *mut void;
+            r.done = done;
+            r.arg = x as *mut void;
+            return x;
+        }
+        Err(e) => {
+            kfree(buf as *mut void);
+            return 0 as *mut Xfer;
+        }
+    }
+}
+
+/// Every request and its buffer. False when any is missing.
+/// Safety: as makeXfer.
+unsafe fn makeXfers(raw: *mut Eth) -> bool {
+    let a = Ptr.toBorrowMut(raw);
+    for (i in 0..RX_REQS) {
+        a.rx[i] = makeXfer(raw, a.epIn, i, BUF, rxDone);
+        if (a.rx[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_REQS) {
+        a.tx[i] = makeXfer(raw, a.epOut, i, BUF, txDone);
+        if (a.tx[i].isNull()) {
+            return false;
+        }
+    }
+    if (a.epNotify != 0) {
+        a.notify = makeXfer(raw, a.epNotify, 0, NOTIFY_BUF as usize, notifyDone);
+        if (a.notify.isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Takes request `x` back and frees it with its buffer. False when the controller keeps it for good: then neither may
+/// go, nor the state its completion would use (U10).
+/// Safety: `x` is null or one of the device's requests, which nothing submits again.
+unsafe fn dropXfer(x: *mut Xfer) -> bool {
+    if (x.isNull()) {
+        return true;
+    }
+    if (usb_cancel(borrow mut Ptr.toBorrowMut(x).req as *mut usb_request, -ENODEV) == -EIO) {
+        return false;
+    }
+    kfree(Ptr.toBorrow(x as *Xfer).buf as *mut void);
+    let gone: Box<Xfer, KernelHeap> = Box.fromRaw(x);
+    return true;
+}
+
+/// Every request taken back and freed. False when the controller keeps any.
+/// Safety: `stopping` is set and the worker is gone, so nothing submits.
+unsafe fn dropXfers(udev: *mut usb_device, raw: *mut Eth) -> bool {
+    let a = Ptr.toBorrowMut(raw);
+    var kept: usize = 0;
+    for (i in 0..RX_REQS) {
+        if (dropXfer(a.rx[i])) {
+            a.rx[i] = 0 as *mut Xfer;
+        } else {
+            kept += 1;
+        }
+    }
+    for (i in 0..TX_REQS) {
+        if (dropXfer(a.tx[i])) {
+            a.tx[i] = 0 as *mut Xfer;
+        } else {
+            kept += 1;
+        }
+    }
+    if (dropXfer(a.notify)) {
+        a.notify = 0 as *mut Xfer;
+    } else {
+        kept += 1;
+    }
+    if (kept != 0) {
+        usb_note_quarantine(udev, "network transfers\0".ptr as *CChar, kept * BUF);
+    }
+    return kept == 0;
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Eth) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Finds the data interface and the endpoints (ECM 1.2 4.2), from what the core recorded: the data interface's first
+/// setting that has endpoints. Its number and setting, or null when the function is not one this driver can drive.
+fn endpoints(a: borrow mut Eth, u: borrow usb_device, comm: borrow usb_interface, f: borrow Function) -> u8? {
+    for (k in 0..comm.nr_ep as usize) {
+        let e = borrow comm.ep[k].desc;
+        if ((e.bmAttributes & USB_EP_KIND) == USB_EP_INTERRUPT && (e.bEndpointAddress & USB_EP_IN) != 0 &&
+            a.epNotify == 0) {
+            let packet = (e.wMaxPacketSize & USB_EP_PACKET) as u32;
+            a.epNotify = e.bEndpointAddress;
+            a.notifyLen = if (packet == 0 || packet > NOTIFY_BUF) NOTIFY_BUF else packet;
+        }
+    }
+    for (i in 0..u.nr_intf as usize) {
+        let d = borrow u.intf[i];
+        if (d.desc.bInterfaceClass != CLASS_DATA || (f.hasUnion && d.desc.bInterfaceNumber != f.data)) {
+            continue;
+        }
+        for (k in 0..d.nr_ep as usize) {
+            let e = borrow d.ep[k].desc;
+            if ((e.bmAttributes & USB_EP_KIND) != USB_EP_BULK) {
+                continue;
+            }
+            if ((e.bEndpointAddress & USB_EP_IN) != 0) {
+                a.epIn = e.bEndpointAddress;
+            } else {
+                a.epOut = e.bEndpointAddress;
+                a.packet = (e.wMaxPacketSize & USB_EP_PACKET) as u32;
+            }
+        }
+        if (a.epIn == 0 || a.epOut == 0 || a.packet == 0) {
+            return null;
+        }
+        a.data = d.desc.bInterfaceNumber;
+        return d.desc.bAlternateSetting;
+    }
+    return null;
+}
+
+/// The station address, from the string the function names, in the first language the device has.
+/// Safety: `udev` is the live device being probed; the core copies into the buffer no more than it is told it holds.
+unsafe fn readMac(udev: *mut usb_device, index: u8) -> [u8; 6]? {
+    if (index == 0) {
+        return null;
+    }
+    var b: [u8; 64] = [0; 64];
+    let p = borrow mut b as *mut [u8; 64] as *mut void;
+    var language: u16 = 0x0409;
+    if (usb_control_msg(udev, USB_IN, USB_GET_DESCRIPTOR, USB_DT_STRING << 8, 0, p, 64, 0) >= 4) {
+        language = b[2] as u16 | (b[3] as u16) << 8;
+    }
+    let n = usb_control_msg(udev, USB_IN, USB_GET_DESCRIPTOR, USB_DT_STRING << 8 | index as u16, language, p, 64, 0);
+    if (n < 0 || n > 64) {
+        return null;
+    }
+    return macOf(b[0..truncate<usize>(n)]);
+}
+
+/// Waits, if the device has just said that it has no link, for it to say otherwise, so DHCP's first DISCOVER is sent.
+/// Safety: thread context (its effect is checked).
+fn waitLink(a: borrow Eth) {
+    if (a.epNotify == 0) {
+        return;
+    }
+    for (i in 0..LINK_WAIT_POLLS) {
+        {
+            var guard = a.state.lock();
+            let s = guard.data();
+            if (if (s.heard) s.link else i >= FIRST_WORD_POLLS) {
+                break;
+            }
+        }
+        unsafe { thread_sleep_ns(POLL_NS); }
+    }
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.linkEvent = false;
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `udev` is the device being probed, `intf` its communications interface and `raw` its state, not yet shared.
+unsafe fn start(udev: *mut usb_device, intf: *mut usb_interface, raw: *mut Eth) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let u = Ptr.toBorrow(udev as *usb_device);
+    let comm = Ptr.toBorrow(intf as *usb_interface);
+    let name = Usb.nameOf(udev);
+    a.comm = comm.desc.bInterfaceNumber;
+    let n = if (u.raw_len as usize <= u.raw_config.length) u.raw_len as usize else u.raw_config.length;
+    let f = functionOf(u.raw_config[0..n], a.comm);
+    let setting = endpoints(a, u, comm, borrow f) ?? 255;
+    if (setting == 255) {
+        klog(KLOG_ERROR, "usb_ether: %s: no data interface with a pipe each way\0".ptr as *CChar, name);
+        return -ENODEV;
+    }
+    let zero: [u8; 6] = [0; 6];
+    let mac = readMac(udev, f.macString) ?? zero;
+    if (mac[0] == 0 && mac[1] == 0 && mac[2] == 0 && mac[3] == 0 && mac[4] == 0 && mac[5] == 0) {
+        klog(KLOG_ERROR, "usb_ether: %s: no station address\0".ptr as *CChar, name);
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+    // The setting with the pipes starts the function (ECM 1.2 4.2). The core gave the controller its endpoints.
+    if (setting != 0) {
+        let rc = usb_control_msg(
+            udev, USB_TO_INTERFACE, USB_SET_INTERFACE, setting as u16, a.data as u16, 0 as *mut void, 0, 0,
+        );
+        if (rc < 0) {
+            klog(KLOG_ERROR, "usb_ether: %s: SET_INTERFACE %u: %d\0".ptr as *CChar, name, setting as u32, rc);
+            return -EIO;
+        }
+    }
+    // Every multicast group, which IPv6's neighbour discovery needs. A device may refuse: then it filters nothing.
+    let _ = usb_control_msg(
+        udev, USB_CLASS_REQUEST | USB_TO_INTERFACE, SET_PACKET_FILTER,
+        FILTER_ALL_MULTICAST | FILTER_DIRECTED | FILTER_BROADCAST, a.comm as u16, 0 as *mut void, 0, 0,
+    );
+    if (!makeXfers(raw)) {
+        klog(KLOG_ERROR, "usb_ether: %s: no memory for the transfers\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    let a2 = Ptr.toBorrow(raw as *Eth);
+    {
+        var guard = a2.state.lock();
+        let s = guard.data();
+        notifyGive(a2, s);
+        for (i in 0..RX_REQS) {
+            rxGive(a2, s, i);
+        }
+        if (!s.rxBusy[0]) {
+            klog(KLOG_ERROR, "usb_ether: %s: the controller took no transfer\0".ptr as *CChar, name);
+            return -EIO;
+        }
+    }
+    waitLink(a2);
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = if (f.segment >= 590 && f.segment < 1514) f.segment as u32 - ETH_HLEN else 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;
+    let a3 = Ptr.toBorrow(raw as *Eth);
+    klog(
+        KLOG_INFO, "usb_ether: %s is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u-byte packets\0".ptr as *CChar, name,
+        nameOf(a3), mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32, a3.packet,
+    );
+    logLink(a3);
+    {
+        var guard = a3.state.lock();
+        let s = guard.data();
+        s.running = true;
+    }
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "usb_ether: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let s = guard.data();
+        s.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(ethWorker, raw as *mut void, "usb-ether\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        klog(KLOG_WARN, "usb_ether: %s: no worker thread: an error will stop it\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Nothing is submitted from here on.
+fn close(a: borrow Eth) {
+    var guard = a.state.lock();
+    let s = guard.data();
+    s.running = false;
+    s.rxOpen = false;
+    s.stopping = true;
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, and the interface IDS matched.
+@callback
+fn ethProbe(udev: *mut usb_device, intf: *mut usb_interface, id: *usb_id) -> i32 {
+    match (makeEth(udev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(udev, intf, raw) };
+            if (rc != 0) {
+                close(unsafe { Ptr.toBorrow(raw as *Eth) });
+                if (unsafe { dropXfers(udev, raw) }) {
+                    let failed: Box<Eth, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                }
+                return rc;
+            }
+            unsafe {
+                let u = Ptr.toBorrowMut(udev);
+                u.drvdata = raw as *mut void;
+            }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, every request taken back; the state goes with the
+/// interface's last reference (ethRelease). A device still there is told to stop.
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Eth.
+@callback
+fn ethRemove(udev: *mut usb_device) {
+    let raw = unsafe { Ptr.toBorrow(udev as *usb_device) }.drvdata as *mut Eth;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Eth) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    close(a);
+    a.stopThread.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    unsafe {
+        let u = Ptr.toBorrowMut(udev);
+        u.drvdata = 0 as *mut void;
+        if (!dropXfers(udev, raw)) {
+            return; // what the controller keeps uses the state: neither goes
+        }
+        let _ = usb_control_msg(udev, USB_TO_INTERFACE, USB_SET_INTERFACE, 0, a.data as u16, 0 as *mut void, 0, 0);
+        klog(KLOG_INFO, "usb_ether: %s removed\0".ptr as *CChar, nameOf(a));
+        // The creator's reference; ethRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [usb_id; 2] = [
+    usb_id { class: CLASS_COMM, subclass: SUBCLASS_ECM, protocol: 0, flags: USB_ID_CLASS },
+    usb_id { flags: USB_ID_END_FLAGS },
+];
+
+static mut DRIVER: usb_driver = usb_driver {
+    drv: device_driver { name: "usb-ether\0".ptr as *CChar },
+    ids: borrow IDS[0] as *usb_id,
+    probe: ethProbe,
+    remove: ethRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("usb_ether_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { usb_register_driver(borrow mut DRIVER as *mut usb_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("usb_ether_module_shutdown")
+fn moduleShutdown() {
+    unsafe { usb_unregister_driver(borrow mut DRIVER as *mut usb_driver); }
+}

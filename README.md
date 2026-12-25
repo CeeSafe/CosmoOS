@@ -83,7 +83,7 @@ machine, not on a computer you depend on.
   and lockdep in debug builds.
 - PCI with MSI-X, VirtIO (block, network, console, RNG, GPU), NVMe,
   AHCI, Intel, Realtek, Atheros and VMware Ethernet, USB (xHCI, mass
-  storage, hubs, keyboards), and DMA remapping (Intel VT-d, ARM SMMUv3).
+  storage, hubs, keyboards, network adapters), and DMA remapping (Intel VT-d, ARM SMMUv3).
 - `/dev/vmm`, a hypervisor interface: an AArch64 EL2 backend that boots
   Linux guests, and an AMD SVM backend.
 

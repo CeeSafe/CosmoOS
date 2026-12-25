@@ -3,8 +3,10 @@
 // The bytes come from the device: the decoder never reads past what was received (raw_len, itself no more than the
 // USB_CONFIG_MAX bytes of raw_config) or records more than the static limits hold. It walks the configuration by
 // bLength: every descriptor must fit in what was read and be at least its own header long, or the whole is refused.
-// Interfaces and endpoints beyond the limits are counted, for the caller to log, and dropped; alternate settings other
-// than 0 and unknown descriptor types are skipped by their bLength. Each descriptor is recorded field by field from
+// Interfaces and endpoints beyond the limits are counted, for the caller to log, and dropped; unknown descriptor types
+// are skipped by their bLength. Of an interface's settings one is recorded: setting 0, or, when that has no endpoints,
+// the first after it that says it has some (a network function's data interface; the class driver selects it with
+// SET_INTERFACE). Each descriptor is recorded field by field from
 // its bytes (little-endian, as USB's are). tests/host/test_usbdesc.c holds this to the C it replaced: the same digest
 // over 20,000 seeded configurations; tests/fuzz/fuzz_usb_desc.c drives it against hostile bytes.
 
@@ -121,6 +123,20 @@ fn setConfig(c: borrow mut usb_config_descriptor, p: borrow [u8; 512]) {
     c.bMaxPower = p[8];
 }
 
+/// The interface whose recorded setting `d`, not setting 0, takes the place of: the last of the `count` recorded, if
+/// this is the same interface's and has endpoints where that had none. NONE, and its endpoints are skipped, otherwise.
+fn instead(intf: borrow mut [usb_interface; 4], count: u32, d: borrow [u8; 9]) -> u32 {
+    if (count == 0) {
+        return NONE;
+    }
+    let f = borrow mut intf[count as usize - 1];
+    if (f.nr_ep != 0 || f.desc.bInterfaceNumber != d[2] || d[4] == 0) {
+        return NONE;
+    }
+    setInterface(borrow mut f.desc, d);
+    return count - 1;
+}
+
 fn decode(u: borrow mut usb_device, me: *mut usb_device) -> Parsed {
     let len = u.raw_len;
     u.nr_intf = 0;
@@ -144,14 +160,14 @@ fn decode(u: borrow mut usb_device, me: *mut usb_device) -> Parsed {
             return Parsed { rc: -EINVAL, dropped: dropped };
         }
         if (dtype == DT_INTERFACE && dlen >= INTERFACE_LEN) {
-            if (p[at + 3] != 0) {
-                cur = NONE; // alternate settings are recorded nowhere; their endpoints are skipped
+            var d: [u8; 9] = [0; 9];
+            d[..].copyFrom(p[at..at + 9]);
+            if (d[3] != 0) {
+                cur = instead(borrow mut u.intf, u.nr_intf, borrow d);
             } else if (u.nr_intf < MAX_INTERFACES) {
                 cur = u.nr_intf;
                 u.nr_intf += 1;
                 let f = borrow mut u.intf[cur as usize];
-                var d: [u8; 9] = [0; 9];
-                d[..].copyFrom(p[at..at + 9]);
                 setInterface(borrow mut f.desc, borrow d);
                 for (k in 0..MAX_ENDPOINTS) {
                     clearEndpoint(borrow mut f.ep[k as usize].desc);

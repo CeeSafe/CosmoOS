@@ -341,34 +341,9 @@ static int usb_enumerate(struct usb_device *udev)
         goto out;
     }
 
-    rc = usb_get_descriptor(udev, USB_DT_CONFIG, 0, tmp, sizeof(struct usb_config_descriptor));
-    if (rc < (int)sizeof(struct usb_config_descriptor)) {
-        kerror("usb: %s: configuration descriptor header: %d", udev->dev.name, rc);
-        rc = rc < 0 ? rc : -EIO;
+    rc = usb_read_config(udev);   /* usb_config.cee: which one, read and parsed */
+    if (rc)
         goto out;
-    }
-    unsigned total = ((const struct usb_config_descriptor *)tmp)->wTotalLength;
-    if (total < sizeof(struct usb_config_descriptor) || total > USB_CONFIG_MAX) {
-        kerror("usb: %s: configuration of %u bytes refused (limit %u)", udev->dev.name, total, USB_CONFIG_MAX);
-        rc = -EINVAL;
-        goto out;
-    }
-    rc = usb_get_descriptor(udev, USB_DT_CONFIG, 0, udev->raw_config, (uint16_t)total);
-    if (rc < (int)total) {
-        kerror("usb: %s: configuration descriptor (%u bytes): %d", udev->dev.name, total, rc);
-        rc = rc < 0 ? rc : -EIO;
-        goto out;
-    }
-    udev->raw_len = total;
-    unsigned dropped;
-    rc = usb_parse_config(udev, &dropped);
-    if (rc) {
-        kerror("usb: %s: malformed configuration descriptor", udev->dev.name);
-        goto out;
-    }
-    if (dropped)
-        kwarn("usb: %s: %u interface(s)/endpoint(s) beyond the limits were dropped", udev->dev.name, dropped);
-
     rc = hcd->ops->configure(hcd, udev);
     if (rc) {
         kerror("usb: %s: configure endpoints: %d", udev->dev.name, rc);

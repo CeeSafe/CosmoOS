@@ -4964,6 +4964,16 @@ See the [history index](README.md).
     part `card`.
   - Backlog VFS-14 narrowed.
   - Report: `docs/audit/2026-12-23-exfat-files-report.md`.
+- **USB network adapters** (2026-12-23, `usb-ether`):
+  - `drivers/usb/usb_ether.cee`, the module `usb_ether`: adapters of the standard
+    class, CDC Ethernet, as `ethN`; the first USB class driver in CeeSafe, on
+    `drivers/ceesafe/usb.cee`.
+  - The core chooses a configuration that starts with a standard class
+    (`usb_config.cee`, out of `usb.c`) and records an interface's setting that has
+    endpoints.
+  - `test_usb_ether`; `QEMU_NIC=usb` boots with that adapter alone.
+  - Backlog DRV-30 opened.
+  - Report: `docs/audit/2026-12-23-usb-ether-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

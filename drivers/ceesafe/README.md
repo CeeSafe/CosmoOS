@@ -11,7 +11,7 @@ initialiser names its `@callback` probe and remove and its id table.
 | Part | Where | What it is |
 |---|---|---|
 | The driver | `drivers/<bus>/<name>.cee` | probe, remove, the device's state, and two exports: `<name>_module_init` and `<name>_module_shutdown` |
-| The device API | `drivers/ceesafe/driver.cee`, `virtio.cee`, `pci.cee`, `netif.cee` | the kernel's structs and functions a driver uses, imported from its headers (never redefined), with the safe wrappers over them: the device core, virtio, the PCI bus (driver registration, BARs, configuration space, MSI, DMA) and network interfaces (`netif`, mbufs) |
+| The device API | `drivers/ceesafe/driver.cee`, `virtio.cee`, `pci.cee`, `netif.cee`, `usb.cee` | the kernel's structs and functions a driver uses, imported from its headers (never redefined), with the safe wrappers over them: the device core, virtio, the PCI bus (driver registration, BARs, configuration space, MSI, DMA), network interfaces (`netif`, mbufs) and USB devices (class drivers, transfers) |
 | The kernel library | in ceesafec (`--kernel cosmoos`) | `KernelHeap`, `SpinLock`, `IrqSpinLock`, `Mutex`, `KRef` and the rest (`docs/build/ceesafe.md`) |
 | The module entry | generated | `scripts/cee-gen.py` compiles the driver with the device API into one C file and appends its `COSMO_MODULE` line from `MODULES` |
 | The runtime | generated | `drivers/ceesafe/ceesafe_rt_core.c`, CeeSafe's runtime, compiled once with the module flags and linked into every CeeSafe module |
