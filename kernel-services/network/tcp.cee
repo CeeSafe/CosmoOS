@@ -56,6 +56,10 @@ extern "C" {
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        tos: AtomicU8;
+        tclass: AtomicU8;
+        ttl: AtomicU32;
+        hops: AtomicU32;
     }
     struct netif {
         obj: kobject;
@@ -267,6 +271,7 @@ extern "C" {
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
     fn net_use_conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool;
     fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
+    fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
@@ -1432,6 +1437,7 @@ unsafe fn buildSegment(
     // The pcb's own addresses, read in place (copying them into values first cost the send path its 5%).
     let local = borrow pb.local as *netaddr;
     let remote = borrow pb.remote as *netaddr;
+    net_use_mark(borrow pb.use_ as *net_use, m, pb.local.family != AF_INET);
     segChecksumNet(m, local, remote);
     pb.segs_out += 1;
     return batchPushNet(b, m, local, remote);
@@ -3083,6 +3089,10 @@ unsafe fn listenInput(
         cb.use_.uid = lb.use_.uid;
         cb.use_.dual.storeWith(lb.use_.dual.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
         cb.use_.port.storeWith(lb.use_.port.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+        cb.use_.tos.storeWith(lb.use_.tos.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+        cb.use_.tclass.storeWith(lb.use_.tclass.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+        cb.use_.ttl.storeWith(lb.use_.ttl.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
+        cb.use_.hops.storeWith(lb.use_.hops.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
         cb.snd_most = lb.snd_most;
         cb.rcv_most = lb.rcv_most;
         establishedLocked(c, now);
@@ -3154,7 +3164,11 @@ unsafe fn listenInput(
         }
     }
     let ours = if (scale == TCP_SCALE_NONE) scale else TCP_SCALE;
-    buildRaw(b, local, remote, TH_SYN | TH_ACK, iss, g.seq.wrappingAdd(1), TCP_RCVBUF, pathMssValue, ours, sack);
+    let next = g.seq.wrappingAdd(1);
+    if (buildRaw(b, local, remote, TH_SYN | TH_ACK, iss, next, TCP_RCVBUF, pathMssValue, ours, sack) == 0) {
+        let sent = b.segs[b.n - 1].m as *mut mbuf;
+        net_use_mark(borrow lq.use_ as *net_use, sent, local.family != AF_INET); // the listener's TTL and TOS
+    }
     return 0 as *mut tcp_pcb;
 }
 

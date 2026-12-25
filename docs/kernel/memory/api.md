@@ -617,5 +617,5 @@ host tests in `tests/host/`.
 | Header | Contents |
 |---|---|
 | `kernel/memory/buddy.h` | `buddy_zone_init`, `buddy_alloc_block`, `buddy_free_block`, `buddy_free_range`, `buddy_zone_check`; every function requires `zone->lock` held (asserted) |
-| `kernel/memory/bootmem.h` | `bootmem_init`, `bootmem_alloc`, `bootmem_release_all`, `bootmem_seal`, `bootmem_allocated_bytes`; valid only inside `pmm_init` |
+| `kernel/bootmem.h` (generated from `bootmem.cee`) | `bootmem_init`, `bootmem_alloc`, `bootmem_release_all`, `bootmem_seal`; valid only inside `pmm_init` |
 | `kernel/memory/slab.h` | `struct slab`, `slab_bootstrap`, `slab_of`, `slab_dump`, `slab_total_pages` |

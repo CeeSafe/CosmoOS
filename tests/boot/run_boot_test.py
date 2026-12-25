@@ -617,6 +617,8 @@ LINUXTEST_MARKERS = [
     r"^lxmsg: many ok$",
     r"^lxmsg: close ok$",
     r"^lxmsg: both ok$",
+    r"^lxmsg: marks ok$",
+    r"^lxmsg: queue ok$",
     r"^lxmsg: share ok$",
     r"^lxmsg: ok$",
 ]

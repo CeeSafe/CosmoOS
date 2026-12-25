@@ -13,6 +13,7 @@
 #include "harness.h"
 
 #include <kernel/errno.h>
+#include <kernel/mbuf.h>
 #include <kernel/net/inet.h>
 
 #include <stdio.h>
@@ -272,11 +273,42 @@ static void test_mapped(void)
     EXPECT(net_use_hash(&a, &b) == net_use_hash(&d, &b) && net_use_hash(&a, &b) != net_use_hash(&b, &a));
 }
 
+/* What a socket's packets carry: each option's range and default, and the marks of the packet's own family. */
+static void test_marks(void)
+{
+    enum { V4 = 0, V6 = 41, TOS = 1, TTL = 2, HOPS = 16, TCLASS = 67 };
+    struct net_use u = { 0 };
+    EXPECT(net_use_getopt(&u, V4, TTL) == 64 && net_use_getopt(&u, V6, HOPS) == 64);
+    EXPECT(net_use_getopt(&u, V4, TOS) == 0 && net_use_getopt(&u, V6, TCLASS) == 0);
+    for (int v = -3; v < 260; v++) {
+        bool in = v >= -1 && v <= 255;
+        EXPECT(net_use_setopt(&u, V4, TTL, v) == (in && v != 0 ? 0 : -EINVAL));
+        EXPECT(!in || v == 0 || net_use_getopt(&u, V4, TTL) == (v == -1 ? 64 : v));
+        EXPECT(net_use_setopt(&u, V6, HOPS, v) == (in ? 0 : -EINVAL));
+        EXPECT(!in || net_use_getopt(&u, V6, HOPS) == (v == -1 ? 64 : v));
+        EXPECT(net_use_setopt(&u, V4, TOS, v) == 0 && net_use_getopt(&u, V4, TOS) == (v & 0xff));
+        EXPECT(net_use_setopt(&u, V6, TCLASS, v) == (in ? 0 : -EINVAL));
+        EXPECT(!in || net_use_getopt(&u, V6, TCLASS) == (v == -1 ? 0 : v));
+    }
+    static const int none[][2] = { { V4, 0 }, { V4, HOPS }, { V4, TCLASS }, { V6, TOS }, { V6, TTL }, { 6, TOS } };
+    for (unsigned i = 0; i < sizeof(none) / sizeof(none[0]); i++)
+        EXPECT(net_use_setopt(&u, none[i][0], none[i][1], 1) == -ENOPROTOOPT &&
+               net_use_getopt(&u, none[i][0], none[i][1]) == -ENOPROTOOPT);
+    struct mbuf m = { 0 };
+    EXPECT(net_use_setopt(&u, V4, TTL, 7) == 0 && net_use_setopt(&u, V4, TOS, 8) == 0);
+    EXPECT(net_use_setopt(&u, V6, HOPS, 0) == 0 && net_use_setopt(&u, V6, TCLASS, 9) == 0);
+    net_use_mark(&u, &m, false);
+    EXPECT(m.pkt.hops == 8 && m.pkt.tos == 8);
+    net_use_mark(&u, &m, true);
+    EXPECT(m.pkt.hops == 1 && m.pkt.tos == 9);
+}
+
 static const struct host_test tests[] = {
     { "inet digest", test_digest },
     { "inet shared ports", test_use },
     { "inet mapped addresses", test_mapped },
     { "inet strings", test_strings },
+    { "inet marks", test_marks },
 };
 
 int main(void)

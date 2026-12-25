@@ -237,8 +237,11 @@ UDP and both kinds of unix socket: `peek` (the bytes stay), `wait`
 `SO_BROADCAST`), `both` (an IPv6 socket that serves IPv4: the names it gives,
 the port it holds in both, as a client, with datagrams; one of IPv6 alone) and
 `share` (`SO_REUSEPORT` listeners and datagram sockets each get flows;
-`SO_REUSEADDR`; a listener's port while its connections live), then `lxmsg:
-ok`; on Linux too.
+`SO_REUSEADDR`; a listener's port while its connections live), `marks`
+(`IP_TTL` and `IP_TOS` as a raw socket finds them, in an echo and in the header
+an error quotes; every option's range and length) and `queue` (a datagram
+socket's `SO_RCVBUF` and `SO_SNDBUF`, and how many datagrams wait), then
+`lxmsg: ok`; on Linux too.
 `tools/lx-msg-flags-probe.py` proves the first two against the old answers.
 
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the

@@ -1,0 +1,181 @@
+// bootmem.cee - One-shot allocator used while the page array is being built. Ported from bootmem.c. Its C interface,
+// kernel/include/kernel/bootmem.h, is ceesafec's.
+//
+// bootmem_init at the start of pmm_init, bootmem_alloc for the page array, bootmem_release_all to hand the rest to the
+// buddy, and bootmem_seal, after which none of it may be called.
+//
+// Free ranges come from the USABLE and LOADER_RECLAIMABLE entries of the memory map, clipped to [1 MiB, the direct
+// map's limit). Allocation is top-down from the highest range that fits, keeping low memory (ZONE_DMA) untouched.
+// Allocated memory is never freed: the page descriptors default to reserved, so an allocation here is reserved by
+// omission when the remaining ranges are released into the buddy. It all happens on the boot CPU, before any other.
+
+@header("kernel/bootinfo.h", "kernel/page.h", "kernel/pmm.h", "kernel/string.h")
+extern "C" {
+    struct cosmoboot_mem_entry {
+        base: u64;
+        length: u64;
+        @cname("type") kind: u32;
+    }
+    static pmm_hhdm_limit: u64;
+    fn bootinfo_mem_map(count: *mut u32) -> *cosmoboot_mem_entry;
+    /// page.h's direct map (an inline function).
+    fn phys_to_virt(pa: u64) -> *mut void;
+    fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
+
+    // The values the C compiler checks (ADR 0080 §3.1).
+    const COSMOBOOT_MEM_USABLE: u32 = 1;
+    const COSMOBOOT_MEM_LOADER_RECLAIMABLE: u32 = 6;
+    const PAGE_SIZE: u64 = 4096;
+    const PAGE_SHIFT: u32 = 12;
+}
+
+const MAX_RANGES: usize = 256;
+const LOW_LIMIT: u64 = 0x100000;
+
+struct Range {
+    start: u64;
+    end: u64; // exclusive
+}
+
+struct Ranges {
+    at: [Range; 256];
+    n: usize;
+    allocated: u64;
+    sealed: bool;
+}
+
+static mut FREE: Ranges = Ranges { at: [Range { start: 0, end: 0 }; 256], n: 0, allocated: 0, sealed: false };
+
+/// The table, while it may be used: from bootmem_init to bootmem_seal.
+/// Safety: the boot CPU's, before any other runs.
+unsafe fn table() -> *mut Ranges {
+    let r = borrow mut FREE as *mut Ranges;
+    if (Ptr.toBorrow(r as *Ranges).sealed) {
+        numbered("bootmem: used after it was sealed, with ", Ptr.toBorrow(r as *Ranges).n as u64, " ranges", true);
+    }
+    return r;
+}
+
+/// Stops the boot, or says how it went: `text` with one number in it.
+fn numbered(before: StringView, n: u64, after: StringView, fatal: bool) {
+    var buffer = [0u8; 128];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text(before);
+    line.decimal(n);
+    line.text(after);
+    if (fatal) {
+        KernelLog.panic(line);
+    }
+    KernelLog.send(LogLevel.Debug, line);
+}
+
+/// [start, end) added behind the others, or to the last where they meet: the map is sorted.
+fn add(r: borrow mut Ranges, start: u64, end: u64) {
+    if (start >= end) {
+        return;
+    }
+    if (r.n > 0 && r.at[r.n - 1].end == start) {
+        r.at[r.n - 1].end = end;
+        return;
+    }
+    if (r.n == MAX_RANGES) {
+        numbered("bootmem: more than ", MAX_RANGES as u64, " free ranges", true);
+    }
+    r.at[r.n] = Range { start: start, end: end };
+    r.n += 1;
+}
+
+/// The table made from the memory map.
+/// Safety: at the start of pmm_init, on the boot CPU.
+@export("bootmem_init")
+unsafe fn init() {
+    let r = Ptr.toBorrowMut(borrow mut FREE as *mut Ranges);
+    r.n = 0;
+    r.allocated = 0;
+    r.sealed = false;
+    var n: u32 = 0;
+    let map = bootinfo_mem_map(borrow mut n as *mut u32);
+    let limit = pmm_hhdm_limit;
+    for (i in 0..n) {
+        let e = Ptr.toBorrow(map.add(i as usize));
+        if (e.kind != COSMOBOOT_MEM_USABLE && e.kind != COSMOBOOT_MEM_LOADER_RECLAIMABLE) {
+            continue;
+        }
+        let end = e.base + e.length;
+        add(r, if (e.base < LOW_LIMIT) LOW_LIMIT else e.base, if (end > limit) limit else end);
+    }
+    var total: u64 = 0;
+    for (i in 0..r.n) {
+        total += r.at[i].end - r.at[i].start;
+    }
+    numbered("bootmem: ", total >> 10, " KiB available", false);
+}
+
+/// `size` bytes at a multiple of `align` out of the highest range that has them, so that the DMA zone is the last to be
+/// touched; null when none has. What is left above them becomes a range of its own.
+fn take(r: borrow mut Ranges, size: u64, align: u64) -> u64? {
+    var i = r.n;
+    while (i > 0) {
+        i -= 1;
+        let start = r.at[i].start;
+        let end = r.at[i].end;
+        if (end - start < size) {
+            continue;
+        }
+        let top = (end - size) & ((align - 1) ^ 0xffffffffffffffff);
+        if (top < start) {
+            continue;
+        }
+        if (top + size < end) {
+            if (r.n == MAX_RANGES) {
+                numbered("bootmem: a split needs more than ", MAX_RANGES as u64, " ranges", true);
+            }
+            r.at[r.n] = Range { start: top + size, end: end };
+            r.n += 1;
+        }
+        r.at[i].end = top;
+        r.allocated += size;
+        return top;
+    }
+    return null;
+}
+
+/// Zeroed memory, reserved for good, by its direct-map address. Stops the boot when there is none: nothing can go on
+/// without it.
+/// Safety: between bootmem_init and bootmem_seal, on the boot CPU.
+@export("bootmem_alloc")
+unsafe fn alloc(size: usize, align: usize) -> *mut void {
+    if (size == 0 || align == 0 || (align & (align - 1)) != 0) {
+        numbered("bootmem: no size, or an alignment that is no power of two: ", align as u64, "", true);
+    }
+    let at = take(Ptr.toBorrowMut(table()), size as u64, align as u64);
+    if (at == null) {
+        numbered("bootmem: no free range holds ", size as u64, " bytes", true);
+    }
+    let va = phys_to_virt(at ?? 0);
+    memset(va, 0, size);
+    return va;
+}
+
+/// `release` called for every range that is left, whole pages alone.
+/// Safety: as bootmem_alloc; `release` takes frames that nothing uses.
+@export("bootmem_release_all")
+unsafe fn releaseAll(release: extern "C" fn(u64, u64)) {
+    let r = Ptr.toBorrow(table() as *Ranges);
+    for (i in 0..r.n) {
+        let from = r.at[i].start;
+        let to = r.at[i].end;
+        if (to > from) {
+            release((from + (PAGE_SIZE - 1)) >> PAGE_SHIFT, to >> PAGE_SHIFT); // whole pages alone
+        }
+    }
+}
+
+/// The end of the allocator.
+/// Safety: as bootmem_alloc.
+@export("bootmem_seal")
+unsafe fn seal() {
+    let r = Ptr.toBorrowMut(table());
+    r.sealed = true;
+    numbered("bootmem: sealed, ", r.allocated >> 10, " KiB permanently allocated", false);
+}

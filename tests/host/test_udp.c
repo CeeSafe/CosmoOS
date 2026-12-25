@@ -47,8 +47,10 @@
 
 /* The digest of the C (udp.c, 2026-11-03), which the CeeSafe port gave, was 0x653e074bd035e785 until a packet's
  * marks went with its start (test_mbuf.c, "mbuf marks", 2026-12-23): a datagram whose header was in two buffers lost
- * its broadcast mark, and drew a port unreachable, or the firewall's, and reached a listener. */
-#define UDP_DIGEST 0xc0f1d8faf4171173ull
+ * its broadcast mark, and drew a port unreachable, or the firewall's, and reached a listener. Then
+ * 0xc0f1d8faf4171173, until a socket's queue was bounded by its bytes (SO_RCVBUF) and no more by 64 datagrams; with
+ * that bound put back, the new code still gives it. */
+#define UDP_DIGEST 0xca8f1b12ff24f92eull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0017ull
 #define NPCB 8u

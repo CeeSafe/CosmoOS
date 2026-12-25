@@ -8,13 +8,13 @@
 
 #include <kernel/bootframes.h>
 #include <kernel/bootinfo.h>
+#include <kernel/bootmem.h>
 #include <kernel/log.h>
 #include <kernel/page.h>
 #include <kernel/panic.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 
-#include "bootmem.h"
 #include "buddy.h"
 
 struct page *pmm_page_array;

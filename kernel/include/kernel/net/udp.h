@@ -17,7 +17,7 @@ struct udp_hdr {
     uint16_t cksum;
 } __packed;
 
-#define UDP_RXQ_MAX 64
+#define UDP_RCVBUF 212992u   /* SO_RCVBUF until it is set, as Linux's: bytes of buffers, about 90 datagrams */
 #define NET_EPHEMERAL_LO 49152u
 #define NET_EPHEMERAL_HI 65535u
 

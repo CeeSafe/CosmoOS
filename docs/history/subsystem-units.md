@@ -4843,6 +4843,17 @@ See the [history index](README.md).
   - A listener's port is free again while its old connections live.
   - `kernel/security/blake2b.cee`: ported from C.
   - Report: `docs/audit/2026-12-23-dual-stack-report.md`.
+- **What a socket's packets carry, and how much waits for a datagram socket**
+  (2026-12-23, `socket-options`):
+  - `IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` (`inet.cee`,
+    `struct net_use`), marked on each packet and written by IPv4's and IPv6's
+    output, in every fragment; a forwarded datagram keeps its TOS.
+  - `SO_RCVBUF` and `SO_SNDBUF` of a datagram or raw socket. A UDP socket's
+    queue is bounded by the memory it holds, no more by 64 datagrams
+    (`mbufq_bound`).
+  - `kernel/memory/bootmem.cee`: ported from C.
+  - Backlog LX-8 closed.
+  - Report: `docs/audit/2026-12-23-socket-options-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

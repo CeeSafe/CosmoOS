@@ -6,7 +6,7 @@
 // first four bytes of `v6`'s storage, in network order. The conversions copy those bytes through `v6.s6_addr`, so they
 // are the bytes C's memcpy copied whatever the host's byte order.
 
-@header("kernel/net/inet.h")
+@header("kernel/net/inet.h", "kernel/mbuf.h")
 extern "C" {
     struct in6_addr {
         s6_addr: [u8; 16];
@@ -19,11 +19,22 @@ extern "C" {
             v6: in6_addr;
         }
     }
+    struct mbuf_pkt {
+        hops: u16;
+        tos: u8;
+    }
+    struct mbuf {
+        pkt: mbuf_pkt;
+    }
     struct net_use {
         uid: u32;
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        tos: AtomicU8;
+        tclass: AtomicU8;
+        ttl: AtomicU32;
+        hops: AtomicU32;
     }
     /// uapi/cosmo/syscall.h: the address a socket call takes and gives.
     struct cosmo_sockaddr {
@@ -243,6 +254,73 @@ unsafe fn hashC(local: *netaddr, remote: *netaddr) -> u32 {
     var h = folded(Ptr.toBorrow(remote)).wrappingMul(0xbf58476d1ce4e5b9) ^ folded(Ptr.toBorrow(local));
     h = (h ^ (h >> 31)).wrappingMul(0x94d049bb133111eb);
     return truncate<u32>(h >> 32);
+}
+
+/// uapi/cosmo/syscall.h's levels and options, which are Linux's.
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_IPV6: i32 = 41;
+const IP_TOS: i32 = 1;
+const IP_TTL: i32 = 2;
+const IPV6_UNICAST_HOPS: i32 = 16;
+const IPV6_TCLASS: i32 = 67;
+/// ip.h's IP_DEFAULT_TTL, and kernel/errno.h's.
+const DEFAULT_TTL: i64 = 64;
+const EINVAL: i32 = 22;
+const ENOPROTOOPT: i32 = 92;
+
+/// The two kinds of mark, for each family: which option each is.
+fn isLimit(level: i32, opt: i32) -> bool =>
+    (level == IPPROTO_IP && opt == IP_TTL) || (level == IPPROTO_IPV6 && opt == IPV6_UNICAST_HOPS);
+
+fn isClass(level: i32, opt: i32) -> bool =>
+    (level == IPPROTO_IP && opt == IP_TOS) || (level == IPPROTO_IPV6 && opt == IPV6_TCLASS);
+
+/// The options that say what a socket's packets carry, with Linux's ranges: a limit is 1 (0 for IPv6) to 255, or -1 for
+/// the default; a traffic class 0 to 255, or -1 for 0; and of a TOS only the low byte is looked at.
+/// Safety: `u` is live.
+@export("net_use_setopt")
+unsafe fn setOpt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32 {
+    let b = Ptr.toBorrow(u as *net_use);
+    let six = level == IPPROTO_IPV6;
+    let inRange = value >= -1 && value <= 255;
+    if (isLimit(level, opt)) {
+        if (!inRange || (value == 0 && !six)) {
+            return -EINVAL;
+        }
+        (if (six) borrow b.hops else borrow b.ttl).storeWith(truncate<u32>(value + 1), StoreOrdering.Relaxed);
+        return 0;
+    }
+    if (!isClass(level, opt)) {
+        return -ENOPROTOOPT;
+    }
+    if (six && !inRange) {
+        return -EINVAL;
+    }
+    let class = if (six && value == -1) 0u8 else truncate<u8>(value);
+    (if (six) borrow b.tclass else borrow b.tos).storeWith(class, StoreOrdering.Relaxed);
+    return 0;
+}
+
+/// Safety: `u` is live.
+@export("net_use_getopt")
+unsafe fn getOpt(u: *net_use, level: i32, opt: i32) -> i64 {
+    let b = Ptr.toBorrow(u);
+    let six = level == IPPROTO_IPV6;
+    if (isLimit(level, opt)) {
+        let set = (if (six) borrow b.hops else borrow b.ttl).loadWith(LoadOrdering.Relaxed) as i64;
+        return if (set == 0) DEFAULT_TTL else set - 1;
+    }
+    return if (isClass(level, opt)) (if (six) borrow b.tclass else borrow b.tos).loadWith(LoadOrdering.Relaxed) as i64
+        else -(ENOPROTOOPT as i64);
+}
+
+/// Safety: `u` is live; `m` is a packet of the caller's.
+@export("net_use_mark")
+unsafe fn mark(u: *net_use, m: *mut mbuf, v6: bool) {
+    let b = Ptr.toBorrow(u);
+    let p = Ptr.toBorrowMut(m);
+    p.pkt.hops = truncate<u16>((if (v6) borrow b.hops else borrow b.ttl).loadWith(LoadOrdering.Relaxed));
+    p.pkt.tos = (if (v6) borrow b.tclass else borrow b.tos).loadWith(LoadOrdering.Relaxed);
 }
 
 /// Safety: inet.h's contract: both point to live addresses.

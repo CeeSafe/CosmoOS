@@ -817,6 +817,9 @@ fn optNumber(level: i32, opt: i32) -> i32 =>
 fn optSize(level: i32, opt: i32) -> u32 =>
     if (isLimit(level, opt)) 16 else if (level == LX_SOL_SOCKET && opt == LX_SO_LINGER) 8 else 4;
 
+/// IPv4's own options, of which Linux takes a single byte too.
+const LX_IPPROTO_IP: i32 = 0;
+
 const EDOM: i32 = 33;
 
 /// ksock_setopt's value for a time limit: microseconds, 0 for none, or -EDOM. A negative number of seconds is no wait at
@@ -850,11 +853,17 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
     let level = arg32(a, 1);
     let opt = arg32(a, 2);
     let size = optSize(level, opt);
+    let given = truncate<u32>(arg(a, 4));
+    let byte = level == LX_IPPROTO_IP && given >= 1 && given < 4;
     var words = [0i64; 2]; // a struct timeval, a struct linger or an int
     var rc: i32 = 0;
-    if (truncate<u32>(arg(a, 4)) < size) {
+    if (given < size && !byte) {
         rc = -EINVAL;
-    } else if (copy_from_user(borrow mut words as *mut [i64; 2] as *mut void, arg(a, 3), size as usize) != 0) {
+    } else if (copy_from_user(
+        borrow mut words as *mut [i64; 2] as *mut void,
+        arg(a, 3),
+        if (byte) 1 else size as usize,
+    ) != 0) {
         rc = -EFAULT;
     } else {
         let low = truncate<i32>(words[0]);
@@ -884,7 +893,8 @@ unsafe fn optOut(a: *mut syscall_args, s: *mut socket) -> i32 {
     if (ulen != 0 && copy_from_user(borrow mut room as *mut u32 as *mut void, ulen, 4) != 0) {
         return -EFAULT;
     }
-    if (room < size) {
+    // An int is cut to the room there is for it, and one of IPv4's to a byte, as on Linux; a struct is not.
+    if (room < size && (size != 4 || truncate<i32>(room) < 0)) {
         return -EINVAL;
     }
     var words = [0i32; 4];
@@ -897,8 +907,8 @@ unsafe fn optOut(a: *mut syscall_args, s: *mut socket) -> i32 {
     } else {
         words[0] = saturatingTruncate<i32>(v);
     }
-    var len: u32 = size;
-    if (copy_to_user(arg(a, 3), borrow words as *[i32; 4] as *void, size as usize) != 0 ||
+    var len: u32 = if (room >= size) size else if (level == LX_IPPROTO_IP && room != 0) 1 else room;
+    if (copy_to_user(arg(a, 3), borrow words as *[i32; 4] as *void, len as usize) != 0 ||
         (ulen != 0 && copy_to_user(ulen, borrow len as *u32 as *void, 4) != 0)) {
         return -EFAULT;
     }

@@ -254,12 +254,14 @@ length honoured, full size reported). `setsockopt` and `getsockopt`
 take the native `SYS_setsockopt`'s options with the same numbers
 (`ksock_setopt`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_LINGER`,
 `SO_RCVTIMEO` and `SO_SNDTIMEO` on any socket, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `TCP_NODELAY`, `TCP_CORK`, the keepalive timings,
-`IPV6_V6ONLY`, `SO_REUSEPORT`, a datagram socket's `SO_REUSEADDR`) and
+`IPV6_V6ONLY`, `SO_REUSEPORT`, a datagram socket's `SO_REUSEADDR`,
+`IP_TTL`, `IP_TOS`, `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`) and
 refuse the rest with `-ENOPROTOOPT`; an IPv6 socket starts with
 `IPV6_V6ONLY` 0 here, as on Linux, and the native ABI's with 1;
 `epoll_*` are built since the epoll unit (`docs/kernel/io/design.md`), as are `poll`, `ppoll`, `select` and `pselect6`; `sendmsg`/`recvmsg`/`socketpair`
 are built since the unix-sockets unit (with `AF_UNIX` and `SCM_RIGHTS`).
 `getsockopt(SO_PEERCRED)` answers on a connected unix stream socket.
+IPv4's options are taken and given as one byte too, as on Linux.
 
 What a program asks of one call reaches the socket since the linux-sockets
 unit (`docs/kernel-services/network/api.md`, `ksock_recv`). `MSG_PEEK`,

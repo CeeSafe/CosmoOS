@@ -29,6 +29,8 @@ extern "C" {
     }
     struct mbuf_pkt {
         len: u32;
+        hops: u16;
+        tos: u8;
         proto: u16;
         csum_flags: u16;
         csum_start: u16;
@@ -347,7 +349,7 @@ unsafe fn outputBy(
     var flow: [u16; 20] = [0; 20]; // struct fw_host_flow6: two addresses, two ports, the protocol
     let flowAt = borrow mut flow as *mut [u16; 20] as *mut fw_host_flow6;
     let track = fw_host_flow6_of(flags, m, from, dst, proto, flowAt);
-    let rc = outputOn(nif, m, from, dst, proto, hoplimit);
+    let rc = outputOn(nif, m, from, dst, proto, markOf(m, hoplimit));
     if (track && rc == 0) {
         fw_host_record6(flowAt as *fw_host_flow6);
     }
@@ -355,18 +357,29 @@ unsafe fn outputBy(
     return rc;
 }
 
-/// The fixed header of a packet of `length` bytes behind it.
+/// What the packet's socket asked its headers to carry, taken off it: the TTL or hop limit, `limit` where it asked for
+/// none, and the TOS or traffic class above it.
+/// Safety: `m` is a packet of the caller's.
+unsafe fn markOf(m: *mut mbuf, limit: u8) -> u32 {
+    let p = Ptr.toBorrowMut(m);
+    let mark = ((p.pkt.tos as u32) << 8) | (if (p.pkt.hops != 0) (p.pkt.hops as u32 - 1) & 0xff else limit as u32);
+    p.pkt.hops = 0; // over loopback the packet comes back in, and may be sent on as an answer
+    p.pkt.tos = 0;
+    return mark;
+}
+
+/// The fixed header of a packet of `length` bytes behind it (`mark`: as markOf's).
 /// Safety: `at` points to IPV6_HLEN writable bytes, `source` and `dst` to addresses.
-unsafe fn putHeader(at: *mut u8, length: u32, next: u8, hoplimit: u8, source: *in6_addr, dst: *in6_addr) {
+unsafe fn putHeader(at: *mut u8, length: u32, next: u8, mark: u32, source: *in6_addr, dst: *in6_addr) {
     let h = SliceMut.fromRaw(at, IPV6_HLEN as usize);
-    h[0] = 0x60; // version 6, no traffic class, no flow label
-    h[1] = 0;
+    h[0] = 0x60 | truncate<u8>(mark >> 12); // version 6, the traffic class, no flow label
+    h[1] = truncate<u8>(mark >> 4) & 0xf0;
     h[2] = 0;
     h[3] = 0;
     h[4] = truncate<u8>(length >> 8);
     h[5] = truncate<u8>(length);
     h[6] = next;
-    h[7] = hoplimit;
+    h[7] = truncate<u8>(mark);
     h[8..24].copyFrom(Slice.fromRaw(source as *u8, 16));
     h[24..40].copyFrom(Slice.fromRaw(dst as *u8, 16));
 }
@@ -392,7 +405,7 @@ unsafe fn cut(
     source: *in6_addr,
     dst: *in6_addr,
     proto: u8,
-    hoplimit: u8,
+    mark: u32,
 ) -> *mut mbuf {
     let nothing = 0 as *mut mbuf;
     let length = Ptr.toBorrow(packet).pkt.len;
@@ -427,7 +440,7 @@ unsafe fn cut(
             return nothing;
         }
         let p = Ptr.toBorrowMut(m);
-        putHeader(p.data, take + FRAGMENT_HLEN, IPPROTO_FRAGMENT, hoplimit, source, dst);
+        putHeader(p.data, take + FRAGMENT_HLEN, IPPROTO_FRAGMENT, mark, source, dst);
         let f = SliceMut.fromRaw(p.data.offset(IPV6_HLEN as isize), FRAGMENT_HLEN as usize);
         let field = at | (if (take < left) 1 else 0);
         f[0] = proto;
@@ -463,7 +476,7 @@ unsafe fn outputOn(
     source: *in6_addr,
     dst: *in6_addr,
     proto: u8,
-    hoplimit: u8,
+    mark: u32,
 ) -> i32 {
     let length = Ptr.toBorrow(packet).pkt.len;
     let total = length as u64 + IPV6_HLEN as u64;
@@ -483,7 +496,7 @@ unsafe fn outputOn(
     }
     var m = packet;
     if (total > limit as u64) {
-        m = cut(packet, limit, source, dst, proto, hoplimit);
+        m = cut(packet, limit, source, dst, proto, mark);
         if (m.isNull()) {
             return -ENOMEM;
         }
@@ -493,7 +506,7 @@ unsafe fn outputOn(
             return -ENOMEM;
         }
         let p = Ptr.toBorrowMut(m);
-        putHeader(p.data, length, proto, hoplimit, source, dst);
+        putHeader(p.data, length, proto, mark, source, dst);
         p.pkt.proto = ETH_P_IPV6;
         if ((p.pkt.csum_flags & NET_CSUM_TX) != 0) {
             p.pkt.csum_start = p.pkt.csum_start.wrappingAdd(truncate<u16>(IPV6_HLEN)); // as the C's u16 sum

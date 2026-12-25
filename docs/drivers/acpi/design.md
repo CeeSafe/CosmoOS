@@ -131,7 +131,7 @@ either direct-map addresses (`phys_to_virt`) or windows created by
 `vm_map_phys`; neither is ever unmapped, so every pointer
 `acpi_find_table` returns is valid for the life of the kernel. The
 memory behind a RAM-resident table stays reserved because
-`kernel/memory/pmm.c` and `kernel/memory/bootmem.c` take free memory
+`kernel/memory/pmm.c` and `kernel/memory/bootmem.cee` take free memory
 only from
 `COSMOBOOT_MEM_USABLE` and `COSMOBOOT_MEM_LOADER_RECLAIMABLE` ranges;
 `COSMOBOOT_MEM_ACPI_RECLAIMABLE` and `COSMOBOOT_MEM_ACPI_NVS` are never

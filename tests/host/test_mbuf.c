@@ -427,10 +427,40 @@ static void test_peek(void)
     m_freem(m);
 }
 
+/* A queue bounded by the memory its packets hold: a byte costs a whole buffer, one always fits, and what is taken out
+ * makes room. */
+static void test_bound(void)
+{
+    struct mbufq q;
+    mbufq_init(&q, 2, "bound");
+    struct mbuf *m = m_getcl();
+    uint32_t each = m->size + 256;
+    EXPECT(m_append(m, "x", 1) == 0 && mbufq_enqueue(&q, m));
+    EXPECT(mbufq_enqueue(&q, m_getcl()) && !mbufq_enqueue(&q, m_getcl()));   /* by its packets, until it is told */
+    mbufq_bound(&q, 3 * each);
+    EXPECT(q.bytes == 2 * each);
+    unsigned n = 0;
+    while (n < 10 && mbufq_enqueue(&q, m_getcl()))
+        n++;
+    EXPECT(n == 2 && mbufq_len(&q) == 4 && q.bytes == 4 * each);   /* taken while what is there is not past it */
+    m_freem(mbufq_dequeue(&q));
+    static uint8_t big[5000];
+    m = m_getcl();
+    EXPECT(m_append(m, big, sizeof(big)) == 0 && m->next != NULL && mbufq_enqueue(&q, m));
+    uint32_t held = q.bytes;
+    EXPECT(held > 5 * each && !mbufq_enqueue(&q, m_getcl()) && q.bytes == held);
+    mbufq_bound(&q, 1);
+    EXPECT(q.bytes == held && !mbufq_enqueue(&q, m_getcl()));
+    mbufq_drain(&q);
+    EXPECT(q.bytes == 0 && mbufq_enqueue(&q, m_getcl()) && !mbufq_enqueue(&q, m_getcl()));
+    mbufq_drain(&q);
+}
+
 static const struct host_test tests[] = {
     { "mbuf digest", test_digest },
     { "mbuf marks", test_marks },
     { "mbuf peek", test_peek },
+    { "mbuf queue by bytes", test_bound },
 };
 
 int main(void)
