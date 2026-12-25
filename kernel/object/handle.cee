@@ -26,6 +26,7 @@ extern "C" {
     fn handle_floor_flush(obj: *mut kobject, closer: *void) -> i32;
     fn handle_floor_last_closed(obj: *mut kobject);
     fn handle_floor_fatal(what: *CChar);
+    fn arch_index_nospec(index: u64, count: u64) -> u64; // arch/cpu.h
 }
 
 /// Slots inline in every table (HANDLE_TABLE_SIZE in handle.h, which checks it).
@@ -89,6 +90,12 @@ fn inRange(h: i32) -> bool => h >= 0 && h < HANDLE_TABLE_MAX;
 /// The slot of a handle that inRange accepted.
 fn slot(h: i32) -> usize => truncate<usize>(h);
 
+/// The same below `capacity`, and slot 0 on a path where the processor only guesses that `h` was checked: programs
+/// choose the handle (docs/kernel/security/speculation.md).
+/// Safety: as arch_index_nospec: none beyond the call.
+unsafe fn heldSlot(h: i32, capacity: u32) -> usize =>
+    arch_index_nospec(truncate<u64>(h), capacity as u64) as usize;
+
 /// Whether slot `h` exists yet: a handle at or past the capacity is free.
 /// Safety: the caller holds `t`'s lock; `h` is in range.
 unsafe fn exists(t: *mut handle_table, h: i32) -> bool => truncate<u32>(h) < Ptr.toBorrow(t as *handle_table).capacity;
@@ -98,9 +105,9 @@ unsafe fn exists(t: *mut handle_table, h: i32) -> bool => truncate<u32>(h) < Ptr
 unsafe fn at(t: *mut handle_table, h: i32) -> *mut handle_entry {
     let table = Ptr.toBorrowMut(t);
     if (table.more.isNull()) {
-        return borrow mut table.entries[slot(h)] as *mut handle_entry;
+        return borrow mut table.entries[heldSlot(h, truncate<u32>(table.entries.length))] as *mut handle_entry;
     }
-    return table.more.add(slot(h));
+    return table.more.add(heldSlot(h, table.capacity));
 }
 
 /// The object in slot `h`, null when free or not there yet.

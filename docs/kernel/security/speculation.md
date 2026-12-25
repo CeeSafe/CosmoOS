@@ -1,0 +1,119 @@
+# Speculative execution
+
+A processor runs ahead of the program: past a branch it has not decided, into
+the target it expects, with a value it has not checked. It takes back what was
+wrong, but not the traces in its caches and buffers, and another program can
+time those. This page says what CosmoOS assumes, what it does, and what it
+leaves open. The code is `kernel/arch/<arch>/spec.cee`, which decides, and
+`spec_ops.S`, which has the instructions; the boot log says the outcome on the
+machine at hand.
+
+## What is assumed
+
+- **The attacker** runs code of their own in user mode, native or Linux, on
+  any CPU, for as long as they like, and can read the clock to the cycle.
+- **What is protected** is the kernel's memory, and another program's.
+- **Between threads of one program** nothing is: a program that runs somebody
+  else's code beside its secrets needs a process for it.
+- **Microcode and firmware are up to date.** Several of the defences below are
+  instructions that only updated microcode gives a meaning, or calls that only
+  recent Trusted Firmware answers. The kernel loads no microcode; the
+  machine's firmware does.
+- **Two threads of one core** share more than can be kept apart. Where they
+  are not from the same owner, turn SMT off in the firmware.
+- **Guests of the hypervisor** are not treated as attackers yet: SEC-18.
+
+## What the image does on every machine
+
+| Against | What | Where |
+|---|---|---|
+| Branch target injection (Spectre v2), x86-64 | Retpolines: every indirect jump and call is a return whose guess is a loop of the kernel's own. Jump tables are off with them. | `-mretpoline`, `build/arch/x86_64.mk`; `scripts/check-retpoline.sh` reads the kernel and every module |
+| The return stack left by another program, x86-64 | 32 calls whose returns lead to a fence, when a CPU goes to another program | `x86_spec_refill_returns` |
+| Bounds check bypass (Spectre v1), system-call numbers and handles | `arch_index_nospec`: the index is 0 past the end by arithmetic, so also where the check was only guessed | `syscall.cee`, `handle.cee` |
+| The same, addresses given to the kernel | A fence between the range check and the copy: `lfence`, `dsb nsh; isb` | `arch_user_access_begin` |
+| `swapgs` skipped on a guessed path, x86-64 | `lfence` after the decision, on each of the three entries that has one | `isr.S` |
+| Values user mode left in registers, x86-64 | Zeroed once they are in the frame | `syscall_entry.S`, `isr.S` |
+| L1 terminal fault, x86-64 | A page-table entry without access keeps its frame's address inverted: no memory is there | `pte_make`, `mmu.c` |
+
+An index that user code chooses and the kernel uses in another table is not
+masked by these. There are few, each bounded by a check, and a new one that
+leads to memory the caller should not see takes `arch_index_nospec` too.
+
+## What it does where the processor offers it
+
+### x86-64
+
+`x86_spec_decide` reads CPUID and `IA32_ARCH_CAPABILITIES`. No register is
+written that was not announced, since that is a fault.
+
+- **IBRS all the time** where the processor says that is how it is meant
+  (Intel's enhanced IBRS, `IA32_SPEC_CTRL`), or **automatic IBRS** (AMD from
+  Zen 4, `EFER.AIBRSE`): user code cannot train what the kernel follows.
+- **STIBP** where there is no enhanced IBRS: one thread of a core does not
+  train the other. It costs, and is on for every program: this kernel has no
+  way yet to ask which ones need it.
+- **`BHI_DIS_S` and `RRSBA_DIS_S`** where enhanced IBRS leaves branch history,
+  or returns that fall back on the indirect predictor.
+- **IBPB** when a CPU goes from one program to another: what the first taught
+  is forgotten. A program is its page tables and its pid, so `exec` counts and
+  so does a process given a dead one's tables; kernel threads in between, and
+  the threads of one process, do not.
+- **`VERW`** on every way out to user mode, and before the idle halt, where
+  microcode makes it clear the buffers that MDS, TAA, MMIO stale data, RFDS
+  or AMD's TSA read. A debug build does it on every processor, so that the
+  emulated boots take that way out as well.
+
+### AArch64
+
+`aarch64_spec_decide` reads the identification registers, and asks the
+firmware through SMCCC 1.1. Each CPU adds what its own core needs, and the
+entry serves the neediest: a thread runs on any of them.
+
+- **Branch history (Spectre-BHB).** An entry from user mode begins with what
+  Arm gives for the core: a run of branches that fills the history (8 on
+  Cortex-A72, 24 on Neoverse N1, 32 on V1, 132 on V2), `CLRBHB`, or the
+  firmware's `SMCCC_ARCH_WORKAROUND_3`. Cores with FEAT_ECBHB or FEAT_CSV2_3
+  need none of them, and cores that run in order never did.
+- **Branch targets between programs (Spectre v2).** Cores without FEAT_CSV2
+  share the predictor; `SMCCC_ARCH_WORKAROUND_1` empties it when a CPU goes to
+  another program, where the firmware has it.
+
+## What stays open
+
+The second line of the boot log names these for the processor it runs on, as a
+warning where one of the first three is among them.
+
+- **Meltdown.** The kernel is mapped, without access, while user code runs. On
+  Intel processors without `RDCL_NO` (most before 2019) and Arm's Cortex-A75
+  user code can read it all the same. The answer is page tables of its own for
+  user mode, SEC-16. Until then such a machine should run no code its owner
+  does not trust.
+- **Internal buffers** on an Intel processor whose microcode has no
+  `MD_CLEAR`: update the firmware.
+- **Returns** (Retbleed, SRSO) on AMD before Zen 5 and Intel's Skylake
+  generation, whose own remedy, IBRS set at each entry, is not done: SEC-16.
+- **Branch history** on a processor that has neither a control nor an entry
+  sequence this kernel knows.
+- **Branches between programs** where there is no IBPB and no firmware call.
+- **Store bypass** (Spectre v4): a load may read what an older store is about
+  to replace, within one program. Linux lets a program ask for it to be off
+  with `prctl(PR_SET_SPECULATION_CTRL)`; this kernel answers `EINVAL`, SEC-17.
+- **Not looked at:** gather data sampling and indirect target selection on
+  Intel, which are microcode's to fix, and Inception's phantom calls.
+
+## Tests
+
+- `test_spec` (host): 13 x86 processors and 14 Arm cores, each written from
+  its maker's documents, get exactly the registers, bits and entry they should,
+  and the boot log names what is open; a simulated x86 processor faults on
+  anything it did not announce, over 200,000 random combinations; a machine
+  with two kinds of core; firmware too old to be asked.
+- `uaccess` and `uaccess-guard` (boot): the masked index over all 64 bits, and
+  a page without access keeps its frame.
+- Every boot test requires both log lines. QEMU's Cortex-A72 needs the entry
+  sequence, so every AArch64 boot runs it; the debug x86-64 boots run `VERW`,
+  the refill and the retpolines.
+- `make analyze` runs `check-retpoline.sh`.
+
+What none of this shows is that a secret cannot be read: that takes the real
+processors and the published attacks. Nothing here has run on one yet.

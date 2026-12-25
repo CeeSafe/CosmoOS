@@ -4805,6 +4805,21 @@ See the [history index](README.md).
     adapter on a real one.
   - Backlog DRV-22 closed; DRV-26 and DRV-27 opened.
   - Report: `docs/audit/2026-12-23-hyperv-nic-report.md`.
+- **What the kernel does about speculative execution** (2026-12-23,
+  `cpu-mitigations`):
+  - `kernel/arch/<arch>/spec.cee` (new): decides from CPUID and the
+    architectural capabilities, or the identification registers and the
+    firmware, what to turn on, and names at boot what stays open. The hardening
+    lines moved there from `cpu.c`.
+  - `kernel/arch/<arch>/spec_ops.S` (new): the return-stack refill, `VERW`,
+    `arch_index_nospec`, the firmware calls.
+  - x86-64: retpolines (`scripts/check-retpoline.sh`), fenced entries and
+    zeroed registers, `VERW` on the ways out, IBPB between programs, inverted
+    addresses in entries without access.
+  - AArch64: the branch-history sequence at each entry from EL0.
+  - `docs/kernel/security/speculation.md` (new): the assumptions and the
+    policy. Backlog SEC-8 closed; SEC-16, SEC-17 and SEC-18 opened.
+  - Report: `docs/audit/2026-12-23-cpu-mitigations-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

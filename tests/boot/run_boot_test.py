@@ -333,6 +333,12 @@ if GUARD:
     else:
         REQUIRED_MARKERS += [r"^\[ INFO\] hardening: x86-64: nx smep smap umip$", r"^usertest: umip: enforced$"]
     REQUIRED_MARKERS += [r"^\[ INFO\] selftest: uaccess-guard: guard live"]
+# The speculation policy in force (docs/kernel/security/speculation.md): the
+# emulated processors have none of x86-64's registers, and QEMU's
+# Cortex-A72 fills its branch history with 8 branches at each entry.
+REQUIRED_MARKERS += [r"^\[ INFO\] speculation: x86-64: retpolines, fenced entries, return stack refilled"
+                     if ARCH == "x86_64" else r"^\[ INFO\] speculation: aarch64: fenced user copies",
+                     r"^\[ *(INFO|WARN)\] speculation: open on this processor: "]
 # NVMe: one MSI-X vector (QEMU_NVME_OPTS=,msix_qsize=1; make test-smp2)
 # is the driver's one-vector mode, one I/O queue sharing the admin
 # queue's vector (docs/drivers/nvme/design.md); otherwise a vector per

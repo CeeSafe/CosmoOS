@@ -593,9 +593,9 @@ What the CPU is asked to enforce, and where it is proved
     `CRASH_TEST=4` kernel overruns a stack buffer on purpose and the
     harness requires the stack protector's panic.
 - **Not done, and named:** UAO, E0PD, BTI and PAC are unused; an SError
-  from EL0 still panics (no deterministic trigger under TCG); no KASLR or
-  speculative-execution mitigation
-  (`docs/audit/2026-09-deferred-work-inventory.md`).
+  from EL0 still panics (no deterministic trigger under TCG); what the
+  processor's speculation still leaves open is in
+  [speculation.md](speculation.md).
 
 ## 6. Randomness
 

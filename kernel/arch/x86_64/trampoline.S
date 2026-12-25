@@ -86,7 +86,8 @@ tr_lm64:
     xorl %ebp, %ebp
     pushq $0
     pushq $0
-    jmp *%rax
+    pushq %rax
+    ret                         /* to the entry; no indirect jumps in the kernel (speculation.md) */
 
     /* --- GDT for the transition --- */
     .balign 8

@@ -55,6 +55,8 @@ extern "C" {
     fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
     fn vm_space_switch(from: *mut vm_space, to: *mut vm_space);
     fn vm_space_destroy(space: *mut vm_space);
+    fn vm_user_protect(space: *mut vm_space, base: u64, size: usize, prot: u32) -> i32;
+    fn arch_index_nospec(index: u64, count: u64) -> u64;
     fn arch_mmu_query(
         ctx: *arch_mmu_context,
         va: usize,
@@ -90,6 +92,12 @@ fn failed(reason: *mut *CChar, why: StringView) -> bool {
 /// Safety: the runner's: a kernel thread with no process, `reason` writable.
 @export("selftest_uaccess")
 unsafe fn selftestUaccess(reason: *mut *CChar) -> bool {
+    // The masked index: itself below the count, 0 at it and past it, over all 64 bits.
+    if (arch_index_nospec(0, 1) != 0 || arch_index_nospec(6, 7) != 6 || arch_index_nospec(7, 7) != 0 ||
+        arch_index_nospec(~0u64, 7) != 0 || arch_index_nospec(1 << 63, 1 << 63) != 0 ||
+        arch_index_nospec((1 << 63) - 1, 1 << 63) != (1 << 63) - 1 || arch_index_nospec(3, 0) != 0) {
+        return failed(reason, "check failed: arch_index_nospec\0");
+    }
     if (!process_current().isNull()) {
         return failed(reason, "check failed: process_current() == NULL\0");
     }
@@ -227,6 +235,19 @@ unsafe fn selftestUaccessGuard(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: arch_mmu_query(&sp->mmu, VA, &pa, NULL, NULL, NULL)\0");
     }
     memset(phys_to_virt(pa), 0x5A, PAGE_SIZE);
+    // Without access and back: x86-64 keeps the address of such a page turned around (speculation.md), and the bracketed
+    // read below finds the byte only if it came back whole.
+    var paWithout: u64 = 0;
+    if (vm_user_protect(sp, va, PAGE_SIZE, 0) != 0 || !arch_mmu_query(
+        mmu,
+        va as usize,
+        borrow mut paWithout as *mut u64,
+        0 as *mut u32,
+        0 as *mut vm_cache_t,
+        0 as *mut usize,
+    ) || paWithout != pa || vm_user_protect(sp, va, PAGE_SIZE, VM_PROT_RW) != 0) {
+        return failed(reason, "check failed: a page without access keeps its frame\0");
+    }
 
     var inByte: u8 = 0;
     var outByte: u8 = 0;

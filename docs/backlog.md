@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 8 | 1 | 2 | 11 |
+| Security and isolation | 0 | 9 | 1 | 3 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 6 | 3 | 12 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **19** | **45** | **113** | **220** |
+| **all** | **43** | **20** | **45** | **114** | **222** |
 
 ## Block devices
 
@@ -364,7 +364,7 @@ Open lines (struck lines are not counted):
 - ~~**SEC-5** security, M. Native programs and static BusyBox are `ET_EXEC`: ASLR does not move their code (static-PIE).~~ Done by the `program-slide` unit.
 - **SEC-6** security, S. No SP 800-90B health tests on RDSEED/RNDRRS, the firmware seed or virtio-rng.
 - **SEC-7** security, M. AArch64 UAO, E0PD, BTI and PAC unused.
-- **SEC-8** security, M. No documented speculative-execution policy or tested mitigations.
+- ~~**SEC-8** security, M. No documented speculative-execution policy or tested mitigations.~~ Done 2026-12-23: [the policy](kernel/security/speculation.md), retpolines, fences, masked indexes, and what each processor offers ([report](audit/2026-12-23-cpu-mitigations-report.md)).
 - **SEC-9** security, S. musl leaves `libc.so`'s own RELRO writable on AArch64 (`PAGE_SIZE` 0 when recorded).
 - **SEC-10** security, L. Network and IPC namespaces, cgroups-style accounting, capabilities beyond handle rights.
 - **SEC-11** usability, L. Container tooling over the existing primitives (with syscall filtering); Docker/Kubernetes compatibility after it.
@@ -372,6 +372,9 @@ Open lines (struck lines are not counted):
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
 - ~~**SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).~~ Done by the `spawn-once` unit: each byte is read once; `tools/spawn-request-probe.py`.
 - **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1, 0.95.67 and 0.95.69 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
+- **SEC-16** security, L. Meltdown on Intel processors without `RDCL_NO` and on Cortex-A75: user mode needs page tables that leave the kernel out. With the entry it takes, IBRS set at each entry for Skylake's returns (Retbleed), and AMD's return thunks (Retbleed, SRSO).
+- **SEC-17** nice-to-have, M. No `prctl(PR_SET_SPECULATION_CTRL)` or seccomp default: a program cannot turn store bypass off for itself (Spectre v4), nor say that it needs no STIBP.
+- **SEC-18** security, M. A guest of the hypervisor is not kept from the host's predictors and buffers: IBPB, `VERW` and the L1 flush at VM entry, the return-stack refill at VM exit, and the same for EL2.
 - ~~**SEC-19** security, S. On AArch64 a program's `brk` instruction panicked the kernel: any user could stop the machine.~~ Found and fixed 2026-12-23 (docs/audit/2026-12-23-user-breakpoint-report.md).
 - ~~**SEC-21** security, S. A Linux program confined to a process domain could signal processes outside it, those of its own user or, with the privilege, anyone's: the Linux personality's `kill`, `tgkill` and `tkill` asked for the credentials and not for the domain, as the native `kill` does; `capget` read their privileges.~~ Done by the `domain-signals` unit; `tools/domain-signals-probe.py`.
 

@@ -24,6 +24,11 @@ struct aarch64_cpu_info {
 void aarch64_cpu_init(void);
 const struct aarch64_cpu_info *aarch64_cpu_info(void);
 
+/* --- spec.cee / spec_ops.S: the speculation policy --- */
+void aarch64_spec_init(int conduit);
+void aarch64_spec_cpu_start(void);
+void aarch64_spec_run(uint32_t cpu, int32_t pid, uint64_t root);
+
 /* --- start.c / smp.c --- */
 void aarch64_start(const void *info) __attribute__((noreturn));
 void aarch64_ap_entry(unsigned cpu) __attribute__((noreturn));

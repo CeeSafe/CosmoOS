@@ -45,17 +45,9 @@ hv_hypercall_page:
     .globl hv_cpuid
     .type hv_cpuid, @function
 hv_cpuid:
-    push %rbx
-    mov %rsi, %r8
-    mov %edi, %eax
-    xor %ecx, %ecx
-    cpuid
-    mov %eax, 0(%r8)
-    mov %ebx, 4(%r8)
-    mov %ecx, 8(%r8)
-    mov %edx, 12(%r8)
-    pop %rbx
-    ret
+    mov %rsi, %rdx
+    xor %esi, %esi
+    jmp x86_spec_cpuid     /* spec_ops.S */
     .size hv_cpuid, . - hv_cpuid
 
     .globl hv_rdmsr

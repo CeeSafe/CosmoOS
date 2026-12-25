@@ -46,6 +46,12 @@ void x86_cpu_enable_features(void);
 
 const struct x86_cpu_info *x86_cpu_info(void);
 
+/* The speculation policy: spec.cee decides, spec_ops.S has the instructions. */
+void x86_spec_init(void);
+void x86_spec_cpu_start(void);
+void x86_spec_run(uint32_t cpu, int32_t pid, uint64_t root);
+void x86_spec_clear_buffers(void);
+
 /* AP entry from the trampoline, on the bootstrap stack, interrupts off. */
 void x86_ap_entry(unsigned cpu) __noreturn;
 

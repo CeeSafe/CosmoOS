@@ -6,6 +6,8 @@ KERNEL_ARCH_SRCS := \
 	kernel/arch/aarch64/vectors.S \
 	kernel/arch/aarch64/switch.S \
 	kernel/arch/aarch64/uaccess.S \
+	kernel/arch/aarch64/spec_ops.S \
+	kernel/arch/aarch64/spec.c \
 	kernel/arch/aarch64/hvcall.S \
 	kernel/arch/aarch64/fpuregs.S \
 	kernel/arch/aarch64/trampoline.S \

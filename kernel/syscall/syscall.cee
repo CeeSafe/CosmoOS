@@ -55,6 +55,7 @@ extern "C" {
     fn process_current() -> *mut process;
     fn thread_current() -> *mut thread;
     fn arch_irq_enabled() -> bool;
+    fn arch_index_nospec(index: u64, count: u64) -> u64;
     fn process_kill(p: *mut process, sig: i32);
     fn process_check_kill();
     fn signal_pending() -> bool;
@@ -329,23 +330,26 @@ unsafe fn syscallDispatch(nr: u64, args: *u64, frame: *mut void) -> i64 {
 
 /// Makes the call, after what may have changed it.
 /// Safety: as syscallDispatch.
-unsafe fn perform(p: *mut process, nr: u64, args: *u64, frame: *mut void) -> i64 {
+unsafe fn perform(p: *mut process, asked: u64, args: *u64, frame: *mut void) -> i64 {
     let proc = Ptr.toBorrowMut(p);
     let pers = Ptr.toBorrow(proc.pers);
-    if (nr >= pers.count as u64 || handlerOf(pers, nr).read().isNull()) {
+    if (asked >= pers.count as u64 || handlerOf(pers, arch_index_nospec(asked, pers.count as u64)).read().isNull()) {
         UNKNOWN.fetchAddWith(1, Ordering.Relaxed);
         var buffer: [u8; 96] = [0; 96];
         var line = TextWriter.create(mut buffer[..]);
         line.text("syscall: pid ");
         line.decimal(proc.pid as u64);
         line.text(" unknown number ");
-        line.decimal(nr);
+        line.decimal(asked);
         line.text(" (");
         cText(mut line, pers.name);
         line.text(")");
         KernelLog.send(LogLevel.Debug, line);
         return if (isTraced(thread_current())) afterCall(frame, -ENOSYS as i64) else -ENOSYS as i64;
     }
+
+    // The caller chose the number: on a path where the processor only guesses that the check above passed, it is 0.
+    let nr = arch_index_nospec(asked, pers.count as u64);
 
     // The filter (docs/kernel/security/design.md §1f), asked only of calls that exist. A filter takes away authority
     // the process would otherwise have; it does not invent a death for a call nobody can make, and a number the kernel

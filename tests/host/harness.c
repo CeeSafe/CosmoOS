@@ -186,6 +186,13 @@ void pmm_free_pages(struct page *page, unsigned order)
 
 /* --- runner --- */
 
+/* arch/cpu.h: the kernel's are assembly. */
+uint64_t arch_index_nospec(uint64_t index, uint64_t count);
+uint64_t arch_index_nospec(uint64_t index, uint64_t count)
+{
+    return index < count ? index : 0;
+}
+
 void harness_fail(const char *file, int line, const char *expr)
 {
     harness_failures++;
