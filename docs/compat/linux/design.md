@@ -251,7 +251,8 @@ literal number for the architecture.
 
 ### Sockets
 
-`socket` (`AF_INET` 2, `AF_INET6` 10, `SOCK_STREAM` 1 | `SOCK_DGRAM` 2;
+`socket` (`AF_INET` 2, `AF_INET6` 10, `SOCK_STREAM` 1 | `SOCK_DGRAM` 2,
+`AF_NETLINK` 16 with `NETLINK_ROUTE`, below;
 `SOCK_NONBLOCK` makes the socket non-blocking, `SOCK_CLOEXEC` marks the
 handle close-on-exec, as `accept4`'s and `socketpair`'s do and
 `MSG_CMSG_CLOEXEC` does for handles received in a message), `bind`, `connect` (`-EINPROGRESS`/`-EALREADY` on a
@@ -273,6 +274,16 @@ refuse the rest with `-ENOPROTOOPT`; an IPv6 socket starts with
 are built since the unix-sockets unit (with `AF_UNIX` and `SCM_RIGHTS`).
 `getsockopt(SO_PEERCRED)` answers on a connected unix stream socket.
 IPv4's options are taken and given as one byte too, as on Linux.
+
+`AF_NETLINK` with `NETLINK_ROUTE` is how `ip`, Go's `net` package and
+`getifaddrs` learn of interfaces, addresses and routes, and how `ip` changes them
+(LX-7). The messages and what each does are in the
+[network design](../../kernel-services/network/design.md), "Netlink". Options of
+`SOL_NETLINK`: a group joined and left, `NETLINK_CAP_ACK`, `NETLINK_NO_ENOBUFS`;
+`NETLINK_EXT_ACK` is taken and no such words are sent, and
+`NETLINK_GET_STRICT_CHK` is `-ENOPROTOOPT`, so programs filter dumps themselves.
+There are no other netlink protocols: `udev`'s events, the audit's and netfilter's
+are `-EPROTONOSUPPORT`.
 
 What a program asks of one call reaches the socket since the linux-sockets
 unit (`docs/kernel-services/network/api.md`, `ksock_recv`). `MSG_PEEK`,

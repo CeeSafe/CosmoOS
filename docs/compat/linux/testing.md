@@ -271,6 +271,13 @@ writes the code) and `self` (code that writes its own page: Linux lets it, here
 it ends by `SIGSEGV` and the test says `lxjit: no page is both at once`, which
 the boot test requires), then `lxjit: ok`; on Linux too, but for that line.
 
+`lxnetlink` (`tests/linux/lxnetlink.c`) asks for the network by netlink:
+`ports`, `links` (all of them, one by its name, one there is not), `addrs` (as
+musl asks, with one byte behind the header), `routes`, `reads` (`MSG_TRUNC`,
+`MSG_DONTWAIT`, `poll`), `refused` (an unknown message, another protocol, a change
+by a user) and `news` (one socket changes `lo`'s MTU and another hears of it),
+then `lxnetlink: ok`; on Linux too, in a network of its own.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

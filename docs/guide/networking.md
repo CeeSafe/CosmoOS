@@ -78,8 +78,9 @@ cosmo$ hostname
 cosmo
 ```
 
-`ip` only shows: it is CosmoOS's own, because BusyBox's `ip` needs
-netlink, which the kernel does not have. `ifconfig eth0 down` and
+`ip` only shows: it is CosmoOS's own. A Linux distribution's `ip` runs here too
+and changes the network as well (`ip link set`, `ip addr`, `ip route`, `ip neigh`,
+`ip monitor`), as root: it speaks netlink. `ifconfig eth0 down` and
 `ifconfig eth0 up` take the link down and up again, and `ifconfig eth0
 10.0.2.20 netmask 255.255.255.0` sets an address by hand until the DHCP
 lease changes; each needs the `net` privilege (see

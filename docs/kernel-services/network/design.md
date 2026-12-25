@@ -2125,8 +2125,8 @@ change; here the address change makes them suspect).
 Linux programs learn the network's state from four places this kernel
 did not have: `/proc/net/*` (BusyBox's `netstat`, `route`, `arp`, and
 `ifconfig`'s counters), the interface ioctls (`ifconfig`), netlink
-(`ip`) and `sethostname`. S1 adds the first two and `sethostname`, and a
-native `ip` over the netctl snapshot in place of netlink. One rule
+(`ip`; the next section) and `sethostname`. S1 added the first two and
+`sethostname`, and a native `ip` over the netctl snapshot. One rule
 makes all of them agree: **every view is rendered from the same five
 listings, each a copy taken under its table's own lock and formatted
 after the lock is released.**
@@ -2218,6 +2218,54 @@ as a lease's change does. The
 command is PRIV_NET's, like every tapctl write, written whole at its
 struct's size. No record or snapshot changed, so `COSMO_NETCTL_VERSION`
 stayed 8; a kernel without the command answers `-EINVAL`.
+
+## Netlink (`netlink.cee`, `rtnetlink.cee`; LX-7)
+
+Programs made for Linux read and change the network by messages to the kernel:
+`ip`, Go's `net.Interfaces`, musl's and glibc's `getifaddrs`, language runtimes
+that wait for the network to change. `netlink.cee` is the socket family
+(`AF_NETLINK`, `SOCK_RAW` and `SOCK_DGRAM` alike), `rtnetlink.cee` its one
+protocol, `NETLINK_ROUTE`. Any other is `-EPROTONOSUPPORT`.
+
+**The socket is a datagram socket.** Its queue is the UDP control block's, so
+receiving, `poll`, `MSG_PEEK`, `MSG_TRUNC`, time limits and `SO_RCVBUF` are the
+ones UDP has. Its own are a port (the process's number for its first socket,
+then numbers from the top down, or the one it binds), a mask of the 32 groups
+whose news it hears, and the list of all such sockets under one spin lock. A
+`struct netaddr` of family 16 keeps the port and the groups in its address
+words, and `lxconv.cee` makes it a `struct sockaddr_nl`. The native ABI has no
+such family: `netctl` is its door.
+
+**A send is served before it returns.** Each message in it is answered in turn:
+a dump by datagrams of at most a page and `NLMSG_DONE`, the rest by an
+`NLMSG_ERROR` with 0 or an errno, which carries the message back. A message whose
+length does not fit ends the walk. A socket whose queue is full loses the
+message and finds `-ENOBUFS` at its next receive, as on Linux: it must ask again.
+
+**Everything is a list of items first** (`collect`), copied from the listings
+of the section above, so netlink agrees with `/proc/net`, `netctl` and
+`ifconfig`. A dump writes the items asked for. News is the difference of two such
+lists: whatever changes the network calls `rtnetlink_changed`, any context, which
+is one load when nobody listens and else wakes a network worker. The worker
+collects, compares with what it told last, and sends each listener what is gone
+and what is new. So a change is told whoever made it, several at once are told
+once, and what comes and goes between two looks is not told at all.
+
+| Message | What it does here |
+|---|---|
+| `RTM_GETLINK`, `GETADDR`, `GETROUTE`, `GETNEIGH` with `NLM_F_DUMP` | all of the family asked for |
+| `RTM_GETLINK` | one link, by index or name |
+| `RTM_GETROUTE` | where a packet to one address goes, by which gateway and from which address |
+| `RTM_NEWLINK`, `RTM_SETLINK` | up, down, MTU |
+| `RTM_NEWADDR`, `RTM_DELADDR` | an IPv6 address; the one IPv4 address (`NLM_F_REPLACE` for another) |
+| `RTM_NEWROUTE`, `RTM_DELROUTE` | a route in the main table |
+| `RTM_NEWNEIGH`, `RTM_DELNEIGH` | an IPv4 neighbour set by hand |
+
+A change needs `PRIV_NET` (a record in the audit log, as `netctl`'s), and goes
+to the calls that `netctl` and the interface requests use. What this network
+does not have is `-EOPNOTSUPP` and not taken in silence: a second IPv4 address, a
+new kind of link, another table, rules, an attribute it does not know. The groups
+that are told are links, and the addresses and routes of each family.
 
 ## Autoconfiguring the guest: DHCP and a DNS proxy (`tapsvc.c`; audit unit "autoconfiguring the guest")
 

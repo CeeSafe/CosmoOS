@@ -365,6 +365,11 @@ int main(void)
           na.v6.s6_addr[15] == 1);
     uint16_t unix_family = 1;
     CHECK(lx_sockaddr_to_netaddr(&unix_family, 2, &na) == -EAFNOSUPPORT);
+    uint32_t nl[3] = { 16, 0x01020304, 0x11 };   /* struct sockaddr_nl: a port and groups */
+    CHECK(lx_sockaddr_to_netaddr(nl, 11, &na) == -EINVAL);
+    CHECK(lx_sockaddr_to_netaddr(nl, 12, &na) == 0 && na.family == 16 && memcmp(na.v6.s6_addr, &nl[1], 8) == 0);
+    uint32_t nl_back[4] = { 0, 0, 0, 7 };
+    CHECK(lx_sockaddr_from_netaddr(&na, nl_back, sizeof(nl_back)) == 12 && memcmp(nl, nl_back, 12) == 0 && nl_back[3] == 7);
     /* sockaddr out */
     struct netaddr out4 = { .family = COSMO_AF_INET, .port = 40000, .v4 = 0x0100007f };
     unsigned char buf[32];

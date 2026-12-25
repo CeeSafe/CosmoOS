@@ -880,6 +880,12 @@ any context: wake all waiters (and record `err`, atomically — see
 `udp_error_notify`'s ICMP path and the self-tests. **`unsigned
 socket_count(void)`** live sockets (tests check for leaks).
 
+`ksock_create_netlink(protocol, uid, out)` makes a netlink socket for the Linux
+personality (design.md, "Netlink"); every other call then takes it as it takes a
+datagram socket, with addresses of family 16. `rtnetlink_changed()` is what a
+change to an interface, an address or a route calls afterwards, from any context.
+Both are CeeSafe's own, with no C header.
+
 ## System calls (`kernel/include/uapi/cosmo/syscall.h`, `kernel/syscall/native.c`)
 
 **ABI stability: stable.** Numbers 23–31; `SYS_COUNT` was 32 after this

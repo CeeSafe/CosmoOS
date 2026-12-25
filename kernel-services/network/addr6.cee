@@ -76,6 +76,8 @@ extern "C" {
     fn m_getcl() -> *mut mbuf;
     fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_freem(m: *mut mbuf);
+    /// rtnetlink.cee: a load, unless a program listens for news.
+    fn rtnetlink_changed();
     fn netif_find_index(index: u32) -> *mut netif;
     /// Reads the clock: callable in any context.
     @effects()
@@ -1137,6 +1139,7 @@ unsafe fn age(now: u64) {
         solicit(nif, a.kind, borrow a.addr);
         kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
     }
+    rtnetlink_changed(); // whatever this file has changed since the last pass, by itself or by hand
 }
 
 // ---- The listings (tap.cee's snapshot, procnet.cee) ----

@@ -49,6 +49,8 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxtask || exit 1
 # Code a program writes as it runs, in memory that is writable and executable (lxjit.c).
 /boot/tests/linux/lxjit || exit 1
+# The network's interfaces, addresses and routes by netlink (lxnetlink.c).
+/boot/tests/linux/lxnetlink || exit 1
 # The musl programs, where the build had musl-gcc (both or neither): an
 # inner shell skips the section when the first is absent and fails it when
 # either program fails, the same shape rc.test uses to run this script.

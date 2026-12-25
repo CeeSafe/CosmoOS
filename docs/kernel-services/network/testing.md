@@ -1218,6 +1218,16 @@ two defects, both fixed:
 `tools/net-fuzz-probe.py --old pf-clear|tap-release-order` puts each one
 back. `tools/fuzz-coverage.py` reports a target's line coverage by file.
 
+## Netlink (`tests/host/test_netlink.c`)
+
+`netlink.cee` and `rtnetlink.cee` over real mbufs and lists of interfaces,
+addresses, routes and neighbours that are the test's: `dumps` (every item once, in
+whole messages), `single`, `changes` (what each asks of the stack and what is
+refused), `news`, `overflow` (a full queue says so), `memory` (each allocation
+failing in turn) and `noise` (60,000 messages with bytes changed at random, each
+in a buffer of exactly its length). On the system and on Linux it is `lxnetlink`
+([Linux personality](../../compat/linux/testing.md)).
+
 ## Over a link (`tests/host/test_tcp_link.c`)
 
 Both ends of a connection on the host tests' stack: every frame the client

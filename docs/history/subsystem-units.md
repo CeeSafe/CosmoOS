@@ -4874,6 +4874,13 @@ See the [history index](README.md).
   - Node runs; a library with text relocations loads.
   - Backlog LX-42, filed and closed.
   - Report: `docs/audit/2026-12-23-linux-jit-report.md`.
+- **Netlink** (2026-12-23, `netlink`):
+  - `AF_NETLINK` with `NETLINK_ROUTE` for Linux programs: interfaces, addresses,
+    routes and neighbours read and changed, and changes told to who listens
+    (`kernel-services/network/netlink.cee`, `rtnetlink.cee`, network N35).
+  - `test_netlink`; `lxnetlink` in every boot.
+  - Backlog LX-7 closed.
+  - Report: `docs/audit/2026-12-23-netlink-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.
