@@ -59,6 +59,8 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxswap || exit 1
 # The same disk by its file in /dev (lxdisk.c).
 /boot/tests/linux/lxdisk || exit 1
+# Volumes that Linux made, on it (lxext.c).
+/boot/tests/linux/lxext || exit 1
 # The musl programs, where the build had musl-gcc (both or neither): an
 # inner shell skips the section when the first is absent and fails it when
 # either program fails, the same shape rc.test uses to run this script.

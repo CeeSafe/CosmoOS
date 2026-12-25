@@ -58,9 +58,11 @@ unsigned procfs_texts_live(void);
  * positions in /proc that follow from the pids, not from their places in
  * the table. Before it was 0x3992419da2895db7. And for swap (MEM-10):
  * /proc/swaps, the totals in meminfo, and VmSwap; it was
- * 0x4613f46d9fac5e38. And for
+ * 0x4613f46d9fac5e38.
+ * And for the three names of ext.cee in /proc/filesystems: without them it is
+ * 0xdad8dbd7c1a9eb00 still. And for
  * smaps in a process's list. */
-#define PROCFS_DIGEST 0x8212c5ea0b0e1b8dull
+#define PROCFS_DIGEST 0x7a41bf4742adeb4dull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

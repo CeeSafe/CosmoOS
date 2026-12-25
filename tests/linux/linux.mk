@@ -6,7 +6,7 @@
 # musl-tools); HAVE_MUSL tells the boot harness to require its output.
 
 LINUX_TEST_OUT := $(OUT)/tests/linux
-LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls lxdev lxbig lxtimer lxwatch lxseccomp lxtrace lxmsg lxtask lxjit lxnetlink lxsysfs lxdgram lxswap lxdisk
+LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls lxdev lxbig lxtimer lxwatch lxseccomp lxtrace lxmsg lxtask lxjit lxnetlink lxsysfs lxdgram lxswap lxdisk lxext
 LINUX_TEST_CFLAGS := $(USER_CFLAGS) -fno-pic -fno-pie -Wno-missing-prototypes
 # At a fixed address, as Linux programs may be: nothing would relocate them.
 LINUX_TEST_LDFLAGS := $(filter-out -pie,$(USER_LDFLAGS)) --defsym=USER_BASE=0x400000
@@ -29,6 +29,15 @@ $(LINUX_TEST_OUT)/$(1).elf: $(ROOT)/tests/linux/$(1).c $(ROOT)/tests/linux/lxabi
 	$$(Q)$$(LD) $$(LINUX_TEST_LDFLAGS) -T $(USER_LD) -o $$@ $$@.o
 endef
 $(foreach p,$(LINUX_TEST_PROGRAMS),$(eval $(call linux_test_rule,$(p))))
+
+# lxext's volumes, which Linux's own tools made once.
+$(LINUX_TEST_OUT)/ext_seeds.h: $(ROOT)/tests/host/ext_images.py $(ROOT)/tests/host/fat_images.py $(ROOT)/tests/host/ext_volumes.xz
+	$(call log,SEEDS,$@)
+	$(Q)$(PYTHON) $< --seeds $@
+$(LINUX_TEST_OUT)/lxext.elf: $(LINUX_TEST_OUT)/ext_seeds.h
+# Their directory is named the same wherever it is, for `make reproducible`: on both sides of the tree's own map, since
+# which of two that match wins has differed between clangs (build/cee.mk).
+$(LINUX_TEST_OUT)/lxext.elf: LINUX_TEST_CFLAGS := -ffile-prefix-map=$(OUT)=/cosmo/out $(LINUX_TEST_CFLAGS) -I$(LINUX_TEST_OUT) -ffile-prefix-map=$(OUT)=/cosmo/out
 
 # lxlow: linked where lld puts a program by itself, 2 MiB, with no linker script.
 LINUX_TEST_PROGRAMS += lxlow

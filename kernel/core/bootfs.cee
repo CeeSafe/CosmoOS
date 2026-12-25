@@ -22,7 +22,7 @@ extern "C" {
     static GPT_TYPE_COSMO_ROOT: [u8; 16];
 }
 
-@header("kernel/vfs.h", "kernel/bootfs.h", "kernel/fat.h")
+@header("kernel/vfs.h", "kernel/bootfs.h", "kernel/fat.h", "kernel/ext.h")
 extern "C" {
     struct fs_type;
     struct mount;
@@ -32,6 +32,12 @@ extern "C" {
     static mut PROCFS_FS_TYPE: fs_type;
     @cname("fat_fs_type")
     static mut FAT_FS_TYPE: fs_type;
+    @cname("ext4_fs_type")
+    static mut EXT4_FS_TYPE: fs_type;
+    @cname("ext3_fs_type")
+    static mut EXT3_FS_TYPE: fs_type;
+    @cname("ext2_fs_type")
+    static mut EXT2_FS_TYPE: fs_type;
     fn vfs_register_fs(fs: *mut fs_type) -> i32;
     fn vfs_mount_root(fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32;
     fn vfs_mount_internal(fsname: *CChar, out: *mut *mut mount) -> i32;
@@ -132,6 +138,11 @@ unsafe fn initC() {
     }
     if (vfs_register_fs(borrow mut FAT_FS_TYPE as *mut fs_type) != 0) {
         panic("bootfs: cannot register vfat\0".ptr as *CChar);
+    }
+    if (vfs_register_fs(borrow mut EXT4_FS_TYPE as *mut fs_type) != 0 ||
+        vfs_register_fs(borrow mut EXT3_FS_TYPE as *mut fs_type) != 0 ||
+        vfs_register_fs(borrow mut EXT2_FS_TYPE as *mut fs_type) != 0) {
+        panic("bootfs: cannot register ext4\0".ptr as *CChar);
     }
     cosmofs_init();
     // The live root, always: a ramfs holding the boot archive. A disk root replaces it later, from init, never from
