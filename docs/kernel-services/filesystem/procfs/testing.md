@@ -86,10 +86,9 @@ the mount from its root: every directory listed, from the start and
 resumed where the callback stopped it, every listed name and the names
 that must miss (`01`, `1x`, ten digits, `.x`) looked up, every file read
 page by page, every link read into buffers of every size, `environ`
-opened once and twice, while allocations and the vnode cache fail now
-and then. Every call into the kernel, with its arguments, and every
-result go into a digest (0x750297368390729d, clang and gcc; every line
-of the C),
+opened once and twice, `comm` written and `mem` read and written, while
+allocations and the vnode cache fail now and then. Every call into the kernel, with its arguments, and every
+result go into a digest (`PROCFS_DIGEST`, whose comment has its history),
 and every vnode, text, process, terminal, record and handle reference is
 given back. It found that `parse_pid`'s "not a pid", -1 in an unsigned
 `pid_t`, was looked up as pid 4294967295 rather than refused; it is 0
@@ -98,5 +97,11 @@ now, which no process has.
 Not covered: concurrent readdir against process creation and exit (the
 listing is a snapshot taken under the table lock, so it can name a pid
 that exits before it is opened — which reads as `ESRCH`, the same
-answer as any other race with an exit). More than 256 visible processes
-in one listing is covered on the host only.
+answer as any other race with an exit).
+
+Threads, names, memory and long listings (LX-41) have host tests that say what
+is expected: who is in `task` and in what order, each file's thread, a thread
+that ends, `thread-self`; whose `comm` may be written; `mem` across pages, at
+the end of what is mapped, by another user, by a tracer of a stopped thread and
+after; and 5,000 processes listed a few at a time while others end, each that
+stays told once. `lxtask` (docs/compat/linux/testing.md) asks the same in a boot.

@@ -33,7 +33,8 @@ until shell completeness S3 added both, and `maps`, then `smaps`, until
 a program needed each.) `/proc/sys` holds only what a Linux program reads
 there, and none of it can be written (P4).
 
-**P3. A file's length and its text come from the same rendering.** Each
+**P3. A file's length and its text come from the same rendering.** (`mem`
+has neither: it is the memory itself.) Each
 open renders once and every read of that handle returns that text. The
 alternative -- measuring at open and rendering at read -- lets a process
 whose text grew between the two be truncated to the older length, and
@@ -106,3 +107,18 @@ reads a process's own `environ` (a variable `env` set), `exe`
 with `sys_admin` dropped (and nothing with `proc` dropped too). Confirmed against the bug: with the dumpable
 test removed from the rule, the reader's `EACCES` check fails (its exit
 status 3) and `LINUXTEST: FAIL`.
+
+**P6. An entry's place in a listing is its number's.** A process or a thread
+that ends between two reads of a directory moves no other, so none that stays is
+missed or told twice, however many there are.
+
+Check: `procfs_crowd` in `test_procfs.c`, with 5,000 processes, and `lxtask`'s
+`crowd` in a boot, with 300.
+
+**P7. `mem` reaches no memory that `ptrace` would not.** The process's own, or a
+stopped thread's by its tracer, asked at every read and write and not only at
+the open, which has P5's rule.
+
+Check: `procfs_memory` in `test_procfs.c`: the open file in another process's
+hands, another user's open, a thread that is not stopped and one that no longer
+is; `lxtask`'s `memory`.

@@ -572,6 +572,8 @@ A character device may keep state per open, not just per node: `chrdev_ops`
 refuse (`-EBUSY`, `-ENOSPC`); it sets `struct file`'s `priv` to the device's
 per-open instance. `read_file`/`write_file`, preferred over `read`/`write` by
 `file_pread`/`pwrite`, carry the `struct file` so the device reaches `priv`.
+A regular file whose filesystem gives it either hook is served by it too, with
+the file's position and no page cache: `/proc/<pid>/mem`, and writes to `comm`.
 `release` runs exactly once, when the last reference to that `struct file`
 drops — the file is a `kobject`, so "last close" is a defined moment. A
 refused `open` drops the file without running `release` (the `dev_open` flag

@@ -51,8 +51,13 @@ unsigned procfs_texts_live(void);
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
  * /proc/sys; and again that day for /proc/filesystems, and for
  * /proc/net/ipv6_route: without that name it is 0xc29df0459c2c3897 still;
- * and for a process's auxv: without that name it is 0x0de30a4c5fc7c44a. */
-#define PROCFS_DIGEST 0x01db64ad95c764dcull
+ * and for a process's auxv: without that name it is 0x0de30a4c5fc7c44a.
+ * And for a process's threads (LX-41): task, mem, thread-self, a comm that
+ * is written, threads in the random tables, one directory deeper, and
+ * positions in /proc that follow from the pids, not from their places in
+ * the table. Before it was 0x3992419da2895db7. And for
+ * smaps in a process's list. */
+#define PROCFS_DIGEST 0x41f583b5c71f3396ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -278,8 +283,17 @@ const struct credentials *cred_current(void)
     return g_current ? &g_current->cred : &g_kernel_cred;
 }
 
+/* Set: a table of so many processes, in the order they started. */
+static pid_t *g_crowd;
+static unsigned g_crowd_n;
+
 unsigned process_list_visible(pid_t *out, unsigned max)
 {
+    if (g_crowd != NULL) {
+        for (unsigned i = 0; i < g_crowd_n && i < max; i++)
+            out[i] = g_crowd[i];
+        return g_crowd_n;
+    }
     note(14, max);
     unsigned total = 0;
     if (pick(8) == 0) {   /* more than a listing names */
@@ -356,6 +370,55 @@ uint64_t sched_thread_run_ns(struct thread *t, uint64_t now)
     note(24, now);
     return next() % 1000000000ull;
 }
+
+/* The split a thread's times are given by: here, the run time whole as user time. */
+void cputime_adjust(uint64_t run_ns, const struct cputime_pair *sample, struct cputime_pair *reported)
+{
+    note(27, sample->user_ns + sample->system_ns);
+    reported->user_ns = run_ns;
+    reported->system_ns = sample->system_ns;
+}
+
+static struct thread g_reader = { .user_tid = 65543 };
+
+static struct percpu g_cpu = { .current = &g_reader };
+
+struct percpu *arch_percpu_get(void) { return &g_cpu; }
+
+/* Another process's memory, and the reader's own: byte `a` of either is a's
+ * low eight bits, and there is none past MEMORY_END. */
+#define MEMORY_END 0x7000u
+static uint32_t g_stopped_tid;   /* a thread the reader traces, stopped */
+static unsigned g_poked;
+
+bool trace_is_stopped(uint32_t tid)
+{
+    note(28, tid);
+    return tid != 0 && tid == g_stopped_tid;
+}
+
+static int at_memory(uint64_t address, void *buf, size_t n, bool write)
+{
+    EXPECT(n != 0 && address / PAGE_SIZE == (address + n - 1) / PAGE_SIZE);
+    if (address >= MEMORY_END)
+        return -EFAULT;
+    for (size_t i = 0; i < n; i++) {
+        if (write)
+            g_poked += ((uint8_t *)buf)[i];
+        else
+            ((uint8_t *)buf)[i] = (uint8_t)(address + i);
+    }
+    return 0;
+}
+
+int trace_memory(uint32_t tid, uint64_t address, uint8_t *buf, size_t n, bool write)
+{
+    EXPECT(tid == g_stopped_tid);
+    return at_memory(address, buf, n, write);
+}
+
+int copy_from_user(void *dst, uint64_t src, size_t n) { return at_memory(src, dst, n, false); }
+int copy_to_user(uint64_t dst, const void *src, size_t n) { return at_memory(dst, (void *)src, n, true); }
 
 struct exec_record *process_exec_record(struct process *p)
 {
@@ -700,8 +763,11 @@ static void make_world(void)
         p->nr_threads = nt;
         p->main_thread = nt ? &f->t[0] : NULL;
         for (unsigned t = 0; t < nt; t++) {
-            f->t[t].state = (enum thread_state)pick(4);
+            f->t[t].state = (enum thread_state)pick(5);
             f->t[t].cpu = pick(5) == 0 ? -1 : (int)pick(8);
+            f->t[t].user_tid = t == 0 ? (uint32_t)p->pid : 65536 + i * NTHREAD + (t ^ 3);
+            f->t[t].cpu_sample = (struct cputime_pair){ next() % 1000, next() % 1000 };
+            ksnprintf(f->t[t].name, sizeof(f->t[t].name), "worker%u", t);
             list_push_back(&p->threads, &f->t[t].proc_link);
         }
         p->cputime.gone_run_ns = next() % 1000000000;
@@ -876,6 +942,19 @@ static void explore(struct vnode *vn, unsigned depth)
     }
     if (o->readpage != NULL)
         read_pages(vn);
+    if (o->read_file != NULL) {
+        uint8_t some[64];
+        memset(some, 0x33, sizeof(some));
+        g_stopped_tid = pick(2) ? (uint32_t)(vn->ino >> 8) : 0;
+        note(102, (uint64_t)o->read_file(vn, NULL, PAGE_SIZE - pick(64), some, 1 + pick(64)));
+        mix(some, sizeof(some));
+    }
+    if (o->write_file != NULL) {
+        note(103, (uint64_t)o->write_file(vn, NULL, pick(3) * (uint64_t)MEMORY_END / 2, "a-thread's-new-name", 1 + pick(19)));
+        note(104, g_poked);
+    }
+    if (o->truncate != NULL)
+        note(105, (uint64_t)(int64_t)o->truncate(vn, 0));
     if (o->readlink != NULL) {
         static const size_t sizes[] = { 0, 1, 3, 64, VFS_PATH_MAX };
         for (unsigned k = 0; k < 2; k++) {
@@ -892,13 +971,13 @@ static void explore(struct vnode *vn, unsigned depth)
             mix(buf, len + 4);
         }
     }
-    if (o->readdir == NULL || o->lookup == NULL || depth >= 3)
+    if (o->readdir == NULL || o->lookup == NULL || depth >= 4)
         return;
     struct listing *l = calloc(1, sizeof(*l));
     EXPECT(l != NULL);
     list_dir(vn, l);
     static const char *const extra[] = { "..", "", "0", "01", "1x", "1234567890", "999999999", "statu", "status",
-                                         "limits", "stat", "cmdline", "fd", "environ", "cwd", "exe", "root", "self",
+                                         "limits", "stat", "cmdline", "fd", "environ", "cwd", "exe", "root", "self", "thread-self", "task", "mem",
                                          "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "auxv", "sys", "kernel", "007", "63", "64", "100", "1000", "99999", "x",
                                          ".x" };
     for (unsigned i = 0; i < l->n; i++)
@@ -954,6 +1033,252 @@ static void test_walk(void)
     EXPECT(g_digest == PROCFS_DIGEST);
 }
 
+/* ---- a process's threads, and a listing longer than one read ---- */
+
+static struct vnode *g_root;
+static struct mount g_mnt;
+
+static struct vnode *at_path(const char *path)
+{
+    struct vnode *vn = g_root;
+    vnode_get(vn);
+    while (*path != '\0') {
+        size_t n = 0;
+        while (path[n] != '\0' && path[n] != '/')
+            n++;
+        struct vnode *child = NULL;
+        int rc = vn->ops->lookup(vn, path, n, &child);
+        vnode_put(vn);
+        if (rc != 0)
+            return NULL;
+        vn = child;
+        path += n + (path[n] == '/');
+    }
+    return vn;
+}
+
+static const char *text_at(const char *path)
+{
+    static char page[PAGE_SIZE + 1];
+    struct vnode *vn = at_path(path);
+    EXPECT(vn != NULL);
+    EXPECT(vn->ops->readpage(vn, 0, page) == 0);
+    EXPECT(strlen(page) == vn->size);
+    vnode_put(vn);
+    return page;
+}
+
+static int64_t write_at(const char *path, const char *text)
+{
+    struct vnode *vn = at_path(path);
+    EXPECT(vn != NULL);
+    int64_t n = vn->ops->write_file(vn, NULL, 0, text, strlen(text));
+    vnode_put(vn);
+    return n;
+}
+
+static bool starts(const char *s, const char *with) { return strncmp(s, with, strlen(with)) == 0; }
+
+static bool holds(const char *s, const char *what)
+{
+    for (; *s != '\0'; s++)
+        if (starts(s, what))
+            return true;
+    return false;
+}
+
+static void small_world(void)
+{
+    g_rng = SEED;
+    g_faults = false;
+    make_world();
+    for (unsigned i = 0; i < NPROC; i++)
+        g_procs[i]->exists = i < 2;
+    for (unsigned i = 0; i < 2; i++) {
+        struct process *p = &g_procs[i]->p;
+        p->pid = i == 0 ? 40 : 50;
+        p->state = PROCESS_RUNNING;
+        p->stopped = false;
+        p->cred = (struct credentials){ .ruid = 1000 + i, .euid = 1000 + i, .suid = 1000 + i };
+        p->dumpable = true;
+        p->nr_threads = NTHREAD;
+        p->main_thread = &g_procs[i]->t[0];
+        ksnprintf(p->name, sizeof(p->name), "server%u", i);
+        list_init(&p->threads);
+        g_procs[i]->visible = true;
+        for (unsigned t = 0; t < NTHREAD; t++) {
+            struct thread *th = &g_procs[i]->t[t];
+            th->user_tid = t == 0 ? (uint32_t)p->pid : 70000 + 10 * i - t;   /* not in their order */
+            th->state = t == 2 ? THREAD_BLOCKED : THREAD_RUNNING;
+            th->cpu = (int)t + 1;
+            ksnprintf(th->name, sizeof(th->name), "worker%u", t);
+            list_push_back(&p->threads, &th->proc_link);
+        }
+    }
+    g_current = &g_procs[0]->p;
+    g_reader.user_tid = 69999;
+    memset(&g_mnt, 0, sizeof(g_mnt));
+    EXPECT(procfs_fs_type.mount(&procfs_fs_type, NULL, 0, &g_mnt) == 0);
+    g_root = g_mnt.root;
+}
+
+static void end_world(void)
+{
+    EXPECT(procfs_fs_type.unmount(&g_mnt) == 0);
+    vnode_put(g_root);
+    EXPECT(procfs_texts_live() == 0 && g_vnodes == 0 && g_live == 0);
+    free_world();
+}
+
+static void test_threads(void)
+{
+    small_world();
+    struct vnode *task = at_path("40/task");
+    EXPECT(task != NULL && task->uid == 1000);
+    static struct listing l;
+    l.n = 0;
+    l.stop_at = 0;
+    uint64_t pos = 0;
+    EXPECT(task->ops->readdir(task, &pos, on_dirent, &l) == 0);
+    EXPECT(l.n == 5 && strcmp(l.names[2], "40") == 0 && strcmp(l.names[3], "69998") == 0 &&
+           strcmp(l.names[4], "69999") == 0);
+    vnode_put(task);
+
+    EXPECT(strcmp(text_at("40/task/69999/comm"), "worker1\n") == 0);
+    EXPECT(strcmp(text_at("40/task/40/comm"), "server0\n") == 0);   /* the first thread's name is the process's */
+    EXPECT(starts(text_at("40/task/69998/stat"), "69998 (worker2) S "));
+    EXPECT(holds(text_at("40/task/69998/stat"), " 0 -1 3 "));        /* no signal at its end; its CPU */
+    EXPECT(starts(text_at("40/task/69999/stat"), "69999 (worker1) R "));
+    EXPECT(starts(text_at("40/stat"), "40 (server0) R ") && holds(text_at("40/stat"), " 0 17 1 "));
+    EXPECT(holds(text_at("40/task/69999/status"), "\nTgid:\t40\n") &&
+           holds(text_at("40/task/69999/status"), "\nPid:\t69999\n") &&
+           starts(text_at("40/task/69999/status"), "Name:\tworker1\n"));
+    struct vnode *line = at_path("40/task/69999/cmdline");   /* the process's file */
+    EXPECT(line != NULL && line->ino == (40ull << 8 | 8u));
+    vnode_put(line);
+
+    static const char *const none[] = { "40/task/50", "40/task/69989", "40/task/0", "40/task/x", "40/task/40/task",
+                                        "50/task/40", "60/task", "40/task/69999/nothing" };
+    for (unsigned i = 0; i < sizeof(none) / sizeof(none[0]); i++)
+        EXPECT(at_path(none[i]) == NULL);
+    struct vnode *up = at_path("40/task/69999/../../stat");
+    EXPECT(up != NULL && up->ino == (40u << 8 | 7u));
+    vnode_put(up);
+
+    /* A thread that ends takes its directory along. */
+    struct vnode *gone = at_path("40/task/69998");
+    g_procs[0]->t[2].state = THREAD_EXITED;
+    EXPECT(at_path("40/task/69998") == NULL);
+    struct vnode *none_there = NULL;
+    EXPECT(gone->ops->lookup(gone, "stat", 4, &none_there) == -ENOENT);
+    vnode_put(gone);
+
+    char buf[40];
+    struct vnode *own = at_path("thread-self");
+    EXPECT(own != NULL && own->size == 13);
+    EXPECT(own->ops->readlink(own, buf, sizeof(buf)) == 13 && memcmp(buf, "40/task/69999", 13) == 0);
+    vnode_put(own);
+    end_world();
+}
+
+static void test_names(void)
+{
+    small_world();
+    /* A thread names another of its process: pthread_setname_np. */
+    EXPECT(write_at("40/task/69999/comm", "reader") == 6);
+    EXPECT(strcmp(g_procs[0]->t[1].name, "reader") == 0 && strcmp(g_procs[0]->p.name, "server0") == 0);
+    EXPECT(strcmp(text_at("40/task/69999/comm"), "reader\n") == 0);
+    EXPECT(write_at("40/comm", "a-name-longer-than-fifteen") == 26);
+    EXPECT(strcmp(g_procs[0]->p.name, "a-name-longer-t") == 0 && strcmp(g_procs[0]->t[0].name, "a-name-longer-t") == 0);
+    EXPECT(write_at("40/task/40/comm", "main") == 4 && strcmp(g_procs[0]->p.name, "main") == 0);
+    /* Another process's are not its to name. */
+    EXPECT(write_at("50/comm", "mine") == -EINVAL && write_at("50/task/70009/comm", "mine") == -EINVAL);
+    EXPECT(strcmp(g_procs[1]->p.name, "server1") == 0 && strcmp(g_procs[1]->t[1].name, "worker1") == 0);
+    end_world();
+}
+
+static void test_memory(void)
+{
+    small_world();
+    static uint8_t some[3 * PAGE_SIZE];
+    struct vnode *mem = at_path("40/mem");
+    EXPECT(mem != NULL && mem->ops->open(mem, NULL) == 0);
+    EXPECT(mem->ops->read_file(mem, NULL, 0x1ff0, some, 0x1020) == 0x1020);   /* across three pages */
+    for (unsigned i = 0; i < 0x1020; i++)
+        EXPECT(some[i] == (uint8_t)(0xf0 + i));
+    EXPECT(mem->ops->read_file(mem, NULL, MEMORY_END - 16, some, 64) == 16);  /* what there is */
+    EXPECT(mem->ops->read_file(mem, NULL, MEMORY_END, some, 64) == -EIO);
+    g_poked = 0;
+    EXPECT(mem->ops->write_file(mem, NULL, 0x2000, "\1\2\3", 3) == 3 && g_poked == 6);
+    /* The open file handed to another process reads nothing there. */
+    g_current = &g_procs[1]->p;
+    EXPECT(mem->ops->read_file(mem, NULL, 0x1000, some, 8) == -EIO);
+    EXPECT(mem->ops->write_file(mem, NULL, 0x1000, "x", 1) == -EIO);
+    vnode_put(mem);
+
+    /* Another user's: refused at the open. The same user's: opened, and read while a thread is traced and stopped. */
+    mem = at_path("40/task/69999/mem");
+    EXPECT(mem != NULL && mem->ops->open(mem, NULL) == -EACCES);
+    g_procs[1]->p.cred = g_procs[0]->p.cred;
+    EXPECT(mem->ops->open(mem, NULL) == 0);
+    EXPECT(mem->ops->read_file(mem, NULL, 0x1000, some, 8) == -EIO);
+    g_stopped_tid = 69999;
+    EXPECT(mem->ops->read_file(mem, NULL, 0x1005, some, 8) == 8 && some[0] == 5);
+    g_stopped_tid = 0;
+    EXPECT(mem->ops->read_file(mem, NULL, 0x1005, some, 8) == -EIO);
+    vnode_put(mem);
+    end_world();
+}
+
+/* Processes that end while a reader is between two reads of /proc move none
+ * of the others: each that stays is told once. The old listing named 256 at
+ * most, by their places in the table, and passed over one for every one
+ * that ended. */
+static void test_crowd(void)
+{
+    enum { CROWD = 5000 };
+    static pid_t crowd[CROWD];
+    static uint8_t told[2 * CROWD + 2], ended[2 * CROWD + 2];
+    small_world();
+    memset(told, 0, sizeof(told));
+    memset(ended, 0, sizeof(ended));
+    for (unsigned i = 0; i < CROWD; i++)
+        crowd[i] = (pid_t)(i == 3 ? 1 : 2 + 2 * i);   /* init after some of the kernel's own */
+    g_crowd = crowd;
+    g_crowd_n = CROWD;
+    static struct listing l;
+    uint64_t pos = 0;
+    int rc;
+    do {
+        l.n = 0;
+        l.stop_at = 1 + pick(60);
+        rc = g_root->ops->readdir(g_root, &pos, on_dirent, &l);
+        for (unsigned i = 0; i < l.n; i++) {
+            unsigned pid = 0;
+            for (const char *c = l.names[i]; *c >= '0' && *c <= '9'; c++)
+                pid = pid * 10 + (unsigned)(*c - '0');
+            EXPECT(pid < sizeof(told));
+            told[pid]++;
+        }
+        for (unsigned k = pick(4); k > 0 && g_crowd_n > 100; k--) {
+            unsigned at = pick(g_crowd_n);
+            ended[crowd[at]] = 1;
+            for (unsigned i = at + 1; i < g_crowd_n; i++)
+                crowd[i - 1] = crowd[i];
+            g_crowd_n--;
+        }
+    } while (rc != 0);
+    unsigned stayed = 0;
+    for (unsigned i = 0; i < CROWD; i++) {
+        unsigned pid = i == 3 ? 1 : 2 + 2 * i;
+        EXPECT(told[pid] <= 1 && (told[pid] == 1 || ended[pid]));
+        stayed += !ended[pid];
+    }
+    EXPECT(stayed > 4000 && stayed < CROWD);
+    g_crowd = NULL;
+    end_world();
+}
+
 /* smaps: a gigabyte with four of its pages in memory, and a file's two pages. */
 int procmore_maps(struct process *p, bool detail, char **out);
 static void test_smaps(void)
@@ -1000,6 +1325,10 @@ int main(void)
     static const struct host_test tests[] = {
         { "procfs_walk", test_walk },
         { "procfs_smaps", test_smaps },
+        { "procfs_threads", test_threads },
+        { "procfs_names", test_names },
+        { "procfs_memory", test_memory },
+        { "procfs_crowd", test_crowd },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

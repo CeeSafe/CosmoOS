@@ -175,6 +175,12 @@ personalities. `image_build` draws 24 bytes from the pool
 | `ET_DYN` interpreter | the first free range at or above the mmap base, as Linux puts it among the mappings (it was `USER_INTERP_BASE`) | with the mmap base |
 | Linux break | `brk_start = page_up(info.hi) + r * PAGE_SIZE`, `r < 2^13` (`linux_process_init`) | 13 (32 MiB) |
 
+Every `r` is 0 in a process that asked for that (`fixed_layout`, Linux's
+`personality(ADDR_NO_RANDOMIZE)`): gdb and `setarch -R` ask, so that a program is
+at the same addresses in each run. It is the process's own, copied by fork and
+kept by exec; no exec here gives a program more than its caller had, so there is
+none to refuse it to.
+
 The system's programs are static `ET_DYN` images, native and BusyBox and
 the ports alike (`program-slide`, 2026-12-24): their start code relocates
 them (docs/libc/design.md, "Program start"; musl's `rcrt1.o`). An

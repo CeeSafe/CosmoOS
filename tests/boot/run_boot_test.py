@@ -621,6 +621,12 @@ LINUXTEST_MARKERS = [
     r"^lxmsg: queue ok$",
     r"^lxmsg: share ok$",
     r"^lxmsg: ok$",
+    # lxtask: a program's threads and memory by name, and /proc with many processes.
+    r"^lxtask: threads ok$",
+    r"^lxtask: memory ok$",
+    r"^lxtask: layout ok$",
+    r"^lxtask: crowd ok$",
+    r"^lxtask: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

@@ -38,6 +38,8 @@ extern "C" {
         space: *mut vm_space;
         linux: *mut linux_state;
         dumpable: AtomicU8;
+        /// personality's ADDR_NO_RANDOMIZE.
+        fixed_layout: u8;
         name: [u8; 32];
     }
     struct thread {
@@ -155,7 +157,8 @@ unsafe fn processInit(p: *mut process, info: *elf_info) -> i32 {
     // randomize_va_space=2); the gap below it stays unmapped. Drawn once per exec. The image is loaded already: a
     // fixed-address interpreter there pushes the start to the first free page above the draw, so brk(0) never names a
     // page someone else maps (PR #369 review).
-    let pages = random_u64() & (((1 as u64) << ASLR_BRK_BITS) - 1);
+    let drawn = if (proc.fixed_layout != 0) 0 else random_u64(); // personality(ADDR_NO_RANDOMIZE)
+    let pages = drawn & (((1 as u64) << ASLR_BRK_BITS) - 1);
     let brk = page_align_up(Ptr.toBorrow(info).hi).wrappingAdd(pages << PAGE_SHIFT);
     let free = vm_user_find_free(proc.space, brk, truncate<usize>(PAGE_SIZE));
     state.brk_start = if (free != 0) free else brk;

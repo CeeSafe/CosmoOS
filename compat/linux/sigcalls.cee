@@ -50,6 +50,8 @@ extern "C" {
         cred: credentials;
         space: *mut vm_space;
         signalfd_wqh: waitqueue;
+        /// personality's ADDR_NO_RANDOMIZE.
+        fixed_layout: u8;
     }
     struct waitqueue;
     struct sigaction_k;
@@ -1269,7 +1271,8 @@ unsafe fn sigtrampMap(p: *mut process, out: *mut u64) -> i32 {
         return 0;
     }
     let code: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4]; // mov x8,#139; svc #0
-    let hint = USER_MMAP_BASE + ((random_u64() & ((1u64 << ASLR_MMAP_BITS) - 1)) << PAGE_SHIFT);
+    let drawn = if (Ptr.toBorrow(p as *process).fixed_layout != 0) 0 else random_u64();
+    let hint = USER_MMAP_BASE + ((drawn & ((1u64 << ASLR_MMAP_BITS) - 1)) << PAGE_SHIFT);
     let space = Ptr.toBorrow(p as *process).space;
     let at = vm_user_find_free(space, hint, PAGE_SIZE);
     if (at == 0) {

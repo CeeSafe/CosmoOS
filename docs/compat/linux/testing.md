@@ -244,6 +244,17 @@ socket's `SO_RCVBUF` and `SO_SNDBUF`, and how many datagrams wait), then
 `lxmsg: ok`; on Linux too.
 `tools/lx-msg-flags-probe.py` proves the first two against the old answers.
 
+`lxtask` (`tests/linux/lxtask.c`) looks at programs from outside, as debuggers
+and `top` do: `threads` (`/proc/<pid>/task` has the three there are, each with
+its own `stat`, `status` and `comm`; one thread names another; `thread-self`; a
+thread that ends is gone), `memory` (`/proc/<pid>/mem` of the program itself,
+across pages and at an address with nothing, and of a child it traces),
+`layout` (`personality(ADDR_NO_RANDOMIZE)`: the stack, the break and a mapping
+of two runs are the same, and without it not) and `crowd` (300 children are each
+told once by a listing of `/proc` while some of them end), then `lxtask: ok`; on
+Linux too. `tools/proc-listing-probe.py` proves the last against the listing
+that stopped at 256.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow
