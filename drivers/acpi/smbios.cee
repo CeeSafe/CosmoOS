@@ -1,0 +1,452 @@
+// smbios.cee - What the firmware says the machine is: its maker, model, serial number and firmware version, from the
+// SMBIOS tables (DMTF DSP0134), read once at boot.
+//
+// UEFI names the tables in its system table, which the loader hands on (bootinfo's firmware_system_table), so memory
+// is not searched for them. smbios_init copies them, checked, into the kernel's memory; nothing changes after that, and
+// every reader may look with no lock. /sys has them where Linux programs look (sysfs.cee: class/dmi/id and
+// firmware/dmi/tables).
+//
+// The tables are the firmware's, or a hypervisor's: every length and string number in them is held to what was copied.
+// A machine without them is no error. tests/host/test_smbios.c and tests/fuzz/fuzz_smbios.c test the reader.
+
+@header("kernel/bootinfo.h", "kernel/acpi.h", "kernel/kmalloc.h")
+extern "C" {
+    struct cosmoboot_info {
+        firmware_system_table: u64;
+    }
+    fn bootinfo_get() -> *cosmoboot_info;
+    fn acpi_map(pa: u64, len: usize) -> *void;
+}
+
+const SYSTEM_TABLE: usize = 120; // sizeof(EFI_SYSTEM_TABLE) on a 64-bit machine
+const CONFIGURATION: usize = 24; // one entry of its configuration table: a GUID and an address
+const CONFIGURATIONS_MAX: u64 = 512;
+/// The most table kept. Servers of many boards have some tens of KiB.
+const TABLE_MAX: usize = 262144;
+const ENTRY_MAX: usize = 32;
+const HEADER: usize = 4; // a structure's: type, length, handle
+const END_OF_TABLE: u8 = 127;
+
+/// GUIDs as they lie in memory: SMBIOS3_TABLE_GUID, and SMBIOS_TABLE_GUID for the 2.x entry.
+const GUID_3: [u8; 16] = [
+    0x44,
+    0x15,
+    0xfd,
+    0xf2,
+    0x94,
+    0x97,
+    0x2c,
+    0x4a,
+    0x99,
+    0x2e,
+    0xe5,
+    0xbb,
+    0xcf,
+    0x20,
+    0xe3,
+    0x94,
+];
+const GUID_2: [u8; 16] = [
+    0x31,
+    0x2d,
+    0x9d,
+    0xeb,
+    0x88,
+    0x2d,
+    0xd3,
+    0x11,
+    0x9a,
+    0x16,
+    0x00,
+    0x90,
+    0x27,
+    0x3f,
+    0xc1,
+    0x4d,
+];
+
+/// What was found: `table` is the kernel's copy, 0 long on a machine that says nothing.
+struct Kept {
+    entry: [u8; 32];
+    entryLength: usize;
+    table: *u8;
+    length: usize;
+    major: u8;
+    minor: u8;
+}
+
+static mut KEPT: Kept = Kept { entry: [0; 32], entryLength: 0, table: 0 as *u8, length: 0, major: 0, minor: 0 };
+
+/// Safety: written by smbios_init alone, before anything reads it.
+unsafe fn kept() -> borrow(static) Kept => Ptr.toBorrow(borrow KEPT as *Kept);
+
+fn le16(b: Slice<u8>, at: usize) -> u32 => b[at] as u32 | (b[at + 1] as u32) << 8;
+
+fn le32(b: Slice<u8>, at: usize) -> u32 => le16(b, at) | le16(b, at + 2) << 16;
+
+fn le64(b: Slice<u8>, at: usize) -> u64 => le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32;
+
+/// A block's bytes sum to 0, modulo 256.
+fn sumsToZero(b: Slice<u8>) -> bool {
+    var s: u32 = 0;
+    for (i in 0..b.length) {
+        s = (s + b[i] as u32) & 0xff;
+    }
+    return s == 0;
+}
+
+fn begins(b: Slice<u8>, text: StringView) -> bool => b.length >= text.length && b[..text.length] == text.bytes();
+
+// ---- The entry point ----
+
+/// Where an entry point says the table is.
+struct Entry {
+    length: usize; // the entry point's own
+    address: u64;
+    room: u32; // the table's length, or for 3.x the most it can be
+    exact: bool;
+    major: u8;
+    minor: u8;
+}
+
+/// The entry point in `b`; its length is 0 when it is none, or is damaged.
+fn entryOf(b: Slice<u8>) -> Entry {
+    var e = Entry { length: 0, address: 0, room: 0, exact: false, major: 0, minor: 0 };
+    if (b.length >= 24 && begins(b, "_SM3_")) {
+        let n = b[6] as usize;
+        if (n < 24 || n > ENTRY_MAX || n > b.length || !sumsToZero(b[..n])) {
+            return e;
+        }
+        e = Entry { length: n, address: le64(b, 16), room: le32(b, 12), exact: false, major: b[7], minor: b[8] };
+    } else if (b.length >= 31 && begins(b, "_SM_")) {
+        // Some firmware says 30 for the length, the number a misprint in version 2.1 gave.
+        let n: usize = if (b[5] == 30) 31 else b[5] as usize;
+        if (n < 31 || n > ENTRY_MAX || n > b.length || !sumsToZero(b[..n]) || !begins(b[16..], "_DMI_") ||
+            !sumsToZero(b[16..31])) {
+            return e;
+        }
+        e = Entry {
+            length: n, address: le32(b, 24) as u64, room: le16(b, 22), exact: true, major: b[6], minor: b[7],
+        };
+    }
+    return e;
+}
+
+// ---- The table ----
+
+/// The end of the structure at `at`: past its strings, which two zeros end. 0 when it does not lie in the table.
+fn endOf(t: Slice<u8>, at: usize) -> usize {
+    if (t.length - at < HEADER) {
+        return 0;
+    }
+    let n = t[at + 1] as usize;
+    if (n < HEADER || n > t.length - at) {
+        return 0;
+    }
+    var i = at + n;
+    while (i + 1 < t.length) {
+        if (t[i] == 0 && t[i + 1] == 0) {
+            return i + 2;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// How much of `t` is whole structures, to the one that ends the table.
+fn measure(t: Slice<u8>) -> usize {
+    var at: usize = 0;
+    while (at < t.length) {
+        let end = endOf(t, at);
+        if (end == 0) {
+            break;
+        }
+        let last = t[at] == END_OF_TABLE;
+        at = end;
+        if (last) {
+            break;
+        }
+    }
+    return at;
+}
+
+/// A structure's place in the table, its strings included; `to` is 0 for none.
+struct Place {
+    from: usize;
+    to: usize;
+}
+
+/// The first structure of type `kind` that is long enough to hold a byte at `offset`.
+fn find(t: Slice<u8>, kind: u8, offset: usize) -> Place {
+    var at: usize = 0;
+    while (at < t.length) {
+        let end = endOf(t, at);
+        if (end == 0) {
+            break;
+        }
+        if (t[at] == kind && t[at + 1] as usize > offset) {
+            return Place { from: at, to: end };
+        }
+        at = end;
+    }
+    return Place { from: 0, to: 0 };
+}
+
+/// String `number` of the structure `s`, from 1 up; empty for 0, for one that is not there and, as Linux has it, for
+/// one of blanks alone.
+fn string(s: Slice<u8>, number: u8) -> Slice<u8> {
+    var at = s[1] as usize;
+    var left = number;
+    while (left != 0 && at < s.length && s[at] != 0) {
+        var end = at;
+        var blank = true;
+        while (end < s.length && s[end] != 0) {
+            blank = blank && s[end] == 0x20;
+            end += 1;
+        }
+        left -= 1;
+        if (left == 0) {
+            return if (blank) s[..0] else s[at..end];
+        }
+        at = end + 1;
+    }
+    return s[..0];
+}
+
+// ---- What can be asked ----
+
+const TEXT: u8 = 0;
+const RELEASE: u8 = 1;   // two bytes, "major.minor"
+const ENCLOSURE: u8 = 2; // a chassis' type, a number
+const UUID: u8 = 3;
+
+/// One thing a machine says of itself: Linux's name for it, and where it is.
+struct Field<region r> {
+    name: StringView<r>;
+    kind: u8;   // the structure's type
+    offset: u8; // and the place in it
+    form: u8;
+    /// Only the superuser may read it: it tells this machine from every other.
+    secret: bool;
+}
+
+const FIELDS: u32 = 21;
+
+fn text<region r>(name: StringView<r>, kind: u8, offset: u8) -> Field<r> =>
+    Field { name: name, kind: kind, offset: offset, form: TEXT, secret: false };
+
+fn serial<region r>(name: StringView<r>, kind: u8, offset: u8) -> Field<r> =>
+    Field { name: name, kind: kind, offset: offset, form: TEXT, secret: true };
+
+/// The fields, by number, in the order of their names: the zeros are C's.
+fn field(i: u32) -> Field<static> => match (i) {
+    0 => text("bios_date\0", 0, 8),
+    1 => Field { name: "bios_release\0", kind: 0, offset: 20, form: RELEASE, secret: false },
+    2 => text("bios_vendor\0", 0, 4),
+    3 => text("bios_version\0", 0, 5),
+    4 => text("board_asset_tag\0", 2, 8),
+    5 => text("board_name\0", 2, 5),
+    6 => serial("board_serial\0", 2, 7),
+    7 => text("board_vendor\0", 2, 4),
+    8 => text("board_version\0", 2, 6),
+    9 => text("chassis_asset_tag\0", 3, 8),
+    10 => serial("chassis_serial\0", 3, 7),
+    11 => Field { name: "chassis_type\0", kind: 3, offset: 5, form: ENCLOSURE, secret: false },
+    12 => text("chassis_vendor\0", 3, 4),
+    13 => text("chassis_version\0", 3, 6),
+    14 => text("product_family\0", 1, 26),
+    15 => text("product_name\0", 1, 5),
+    16 => serial("product_serial\0", 1, 7),
+    17 => text("product_sku\0", 1, 25),
+    18 => Field { name: "product_uuid\0", kind: 1, offset: 8, form: UUID, secret: true },
+    19 => text("product_version\0", 1, 6),
+    _ => text("sys_vendor\0", 1, 4),
+};
+const PRODUCT_NAME: u32 = 15;
+const BIOS_VENDOR: u32 = 2;
+const BIOS_VERSION: u32 = 3;
+const SYS_VENDOR: u32 = 20;
+
+/// A UUID's 16 bytes as text. Since version 2.6 its first three numbers are little-endian, as UEFI writes a GUID.
+fn uuidText(w: borrow mut TextWriter, b: Slice<u8>, swapped: bool) {
+    let order: [u8; 16] =
+        if (swapped) [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+            else [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    for (i in 0..16usize) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            w.byte(0x2d);
+        }
+        w.hex(b[order[i] as usize] as u64, 2);
+    }
+}
+
+/// Field `i` of the table `t`, of SMBIOS version `major`.`minor`, into `w`; false when the table does not say.
+fn write(t: Slice<u8>, major: u8, minor: u8, i: u32, w: borrow mut TextWriter) -> bool {
+    let f = field(i);
+    let at = f.offset as usize;
+    let last = at + (if (f.form == RELEASE) 1usize else if (f.form == UUID) 15 else 0);
+    let its = find(t, f.kind, last);
+    if (its.to == 0) {
+        return false;
+    }
+    let s = t[its.from..its.to];
+    if (f.form == TEXT) {
+        w.bytes(string(s, s[at]));
+    } else if (f.form == RELEASE) {
+        if (s[at] == 0xff && s[at + 1] == 0xff) {
+            return false; // it has no such number
+        }
+        w.decimal(s[at] as u64);
+        w.byte(0x2e);
+        w.decimal(s[at + 1] as u64);
+    } else if (f.form == ENCLOSURE) {
+        w.decimal((s[at] & 0x7f) as u64); // the top bit says whether it has a lock
+    } else {
+        var zeros = true;
+        var ones = true;
+        for (k in 0..16usize) {
+            zeros = zeros && s[at + k] == 0;
+            ones = ones && s[at + k] == 0xff;
+        }
+        if (zeros || ones) {
+            return false; // not set, not there
+        }
+        uuidText(mut w, s[at..at + 16], major > 2 || major == 2 && minor >= 6);
+    }
+    return true;
+}
+
+// ---- At boot ----
+
+/// `out.length` bytes of physical memory at `pa`; false when they cannot be read.
+/// Safety: boot, one thread, after vmm_init.
+unsafe fn copy(pa: u64, out: SliceMut<u8>) -> bool {
+    if (pa == 0) {
+        return false;
+    }
+    let at = acpi_map(pa, out.length);
+    if (at.isNull()) {
+        return false;
+    }
+    out.copyFrom(Slice.fromRaw(at as *u8, out.length));
+    return true;
+}
+
+/// The address the firmware's configuration table has for the tables: the 3.x entry point's, or else the 2.x one's. 0
+/// for none.
+/// Safety: as copy.
+unsafe fn entryAddress(system: u64) -> u64 {
+    var head = [0u8; 120];
+    if (!copy(system, mut head[..]) || !begins(head[..], "IBI SYST")) {
+        return 0;
+    }
+    let count = le64(head[..], 104);
+    let first = le64(head[..], 112);
+    if (count > CONFIGURATIONS_MAX) {
+        return 0;
+    }
+    var old: u64 = 0;
+    for (i in 0..count) {
+        var c = [0u8; 24];
+        if (!copy(first.wrappingAdd(i * CONFIGURATION as u64), mut c[..])) {
+            break;
+        }
+        if (c[..16] == GUID_3[..]) {
+            return le64(c[..], 16);
+        }
+        if (c[..16] == GUID_2[..]) {
+            old = le64(c[..], 16);
+        }
+    }
+    return old;
+}
+
+/// Read the tables of the machine and keep them. Called once, by bootfs_init.
+/// Safety: boot, one thread, after acpi_init.
+@export("smbios_init")
+unsafe fn init() {
+    let k = Ptr.toBorrowMut(borrow mut KEPT as *mut Kept);
+    k.entryLength = 0;
+    k.length = 0;
+    let pa = entryAddress(Ptr.toBorrow(bootinfo_get()).firmware_system_table);
+    if (pa == 0) {
+        KernelLog.write(LogLevel.Info, "smbios: the firmware has no tables");
+        return;
+    }
+    var e = Entry { length: 0, address: 0, room: 0, exact: false, major: 0, minor: 0 };
+    if (copy(pa, mut k.entry[..])) {
+        e = entryOf(k.entry[..]);
+    }
+    let room: usize = if (e.room as usize > TABLE_MAX) TABLE_MAX else e.room as usize;
+    let from = if (e.length != 0 && room >= HEADER) acpi_map(e.address, room) else 0 as *void;
+    // Linux gives a 2.x table's length as the entry point has it, and a 3.x one's to the structure that ends it.
+    let length =
+        if (from.isNull()) 0 else if (e.exact) room else measure(Slice.fromRaw(from as *u8, room));
+    let mine = if (length != 0) kmalloc(length, 0) as *mut u8 else 0 as *mut u8;
+    var line = [0u8; 256];
+    var w = TextWriter.create(mut line[..]);
+    w.text("smbios: ");
+    if (mine.isNull()) {
+        w.text("the tables at 0x");
+        w.hex(pa, 0);
+        w.text(" are unusable");
+        KernelLog.send(LogLevel.Warn, borrow w);
+        return;
+    }
+    SliceMut.fromRaw(mine, length).copyFrom(Slice.fromRaw(from as *u8, length));
+    k.entryLength = e.length;
+    k.table = mine as *u8;
+    k.length = length;
+    k.major = e.major;
+    k.minor = e.minor;
+    w.decimal(e.major as u64);
+    w.byte(0x2e);
+    w.decimal(e.minor as u64);
+    w.text(", ");
+    let t = Slice.fromRaw(mine as *u8, length);
+    let _ = write(t, e.major, e.minor, SYS_VENDOR, mut w);
+    w.text(" ");
+    let _ = write(t, e.major, e.minor, PRODUCT_NAME, mut w);
+    w.text(", firmware ");
+    let _ = write(t, e.major, e.minor, BIOS_VENDOR, mut w);
+    w.text(" ");
+    let _ = write(t, e.major, e.minor, BIOS_VERSION, mut w);
+    KernelLog.send(LogLevel.Info, borrow w);
+}
+
+// ---- For everyone ----
+
+/// Linux's name of field `i`, terminated; null past the last.
+/// Safety: any context.
+@export("smbios_field_name")
+unsafe fn fieldName(i: u32) -> *CChar => if (i < FIELDS) field(i).name.ptr as *CChar else 0 as *CChar;
+
+/// Whether field `i` is for the superuser alone.
+/// Safety: any context.
+@export("smbios_field_secret")
+unsafe fn fieldSecret(i: u32) -> bool => i < FIELDS && field(i).secret;
+
+/// Field `i` into `out`, cut at `room`, with no zero: its length, or -1 when this machine does not say.
+/// Safety: after smbios_init, any context; `out` holds `room` bytes.
+@export("smbios_field_text")
+unsafe fn fieldText(i: u32, out: *mut u8, room: usize) -> i32 {
+    let k = kept();
+    if (i >= FIELDS || k.length == 0) {
+        return -1;
+    }
+    var w = TextWriter.create(SliceMut.fromRaw(out, room));
+    if (!write(Slice.fromRaw(k.table, k.length), k.major, k.minor, i, mut w)) {
+        return -1;
+    }
+    return truncate<i32>(w.written().length);
+}
+
+/// The entry point (`entry`) or the table as the firmware has them, for programs that read them themselves; its length,
+/// 0 on a machine without.
+/// Safety: after smbios_init, any context; `at` is writable.
+@export("smbios_raw")
+unsafe fn raw(entry: bool, at: *mut *u8) -> usize {
+    let k = kept();
+    at.write(if (entry) borrow k.entry as *[u8; 32] as *u8 else k.table);
+    return if (entry) k.entryLength else k.length;
+}

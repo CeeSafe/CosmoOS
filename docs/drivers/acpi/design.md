@@ -124,6 +124,35 @@ the interpreter (DRV-4).
 AArch64 machines are turned off through PSCI, and their FADTs give no PM1
 registers.
 
+## What the machine is (SMBIOS)
+
+`drivers/acpi/smbios.cee` reads what the firmware says the machine is: its maker,
+model, serial number, UUID and firmware version (DMTF DSP0134). Programs ask for it
+to know a cloud or a hypervisor from a computer on a desk, and a person asks for it
+to know which computer it is.
+
+The loader needs no change for it. It hands on the address of UEFI's system table,
+which stays readable after `ExitBootServices`, and that table's configuration table
+has the address of an entry point: version 3's, or else version 2's. `bootfs_init`
+calls `smbios_init` once, before `/sys` can be mounted:
+
+1. The system table's signature, and a configuration table of at most 512 entries.
+2. The entry point: its signature, length and sums. Version 2's length of 30, a
+   misprint in the standard that firmware copied, is read as 31.
+3. The table, from where the entry point says, at most 256 KiB. Version 3 gives a
+   most and not a length, so there it ends with the structure that says so.
+4. A copy in the kernel's memory, and one line: `smbios: 3.0, QEMU Standard PC (Q35
+   + ICH9, 2009), firmware EDK II ...`.
+
+Nothing changes after that, so readers take no lock. A field is looked for in the copy
+at each read: the first structure of its type that is long enough to have it, as Linux
+does. `smbios_field_name` has Linux's names for them, in order, and
+`smbios_field_secret` says which are for the superuser alone: the serial numbers and
+the UUID, which tell this machine from every other. `/sys` is the only reader
+([its design](../../kernel-services/filesystem/sysfs/design.md)).
+
+No table, or a damaged one, is no error: a line says so, and `/sys` has no `dmi`.
+
 ## Ownership and lifetime
 
 The driver owns nothing it allocates explicitly. Table pointers are
@@ -210,8 +239,8 @@ AArch64 `timer.c`, `pl011.c` and `smp.c`, `arm_smmuv3.c` and, since
 roadmap M6, `pci.c`'s `setup_ecam` compare it with a minimum length; a
 MADT shorter than its 44 bytes of fixed fields is ignored).
 
-The table contents are not reachable from user space: no system call or
-device file exposes them.
+The ACPI tables' contents are not reachable from user space: no system call or
+device file exposes them. SMBIOS' are, below `/sys`, to the superuser.
 
 ## Future extensibility
 

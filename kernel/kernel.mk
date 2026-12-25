@@ -359,6 +359,7 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi.c \
 	drivers/acpi/acpi_parse.c \
 	drivers/acpi/acpi_sleep.c \
+	drivers/acpi/smbios.c \
 	drivers/acpi/acpi_ns.c \
 	drivers/acpi/aml.c \
 	drivers/acpi/aml_hw.c \

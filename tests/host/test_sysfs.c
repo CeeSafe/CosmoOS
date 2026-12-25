@@ -1,7 +1,8 @@
 /*
  * test_sysfs.c - /sys (kernel-services/filesystem/sysfs/sysfs.c) on the host.
  * The machine is the test's: three processors of which one is off, two
- * interfaces, two disks with three partitions, two PCI devices.
+ * interfaces, two disks with three partitions, two PCI devices, and a firmware
+ * that says four things of it, or nothing.
  *
  *   texts   what each kind of file says, to the byte
  *   walk    the whole tree from its root: every name a listing gives is found
@@ -10,6 +11,8 @@
  *           and in pieces
  *   gone    a device that has left is -ENODEV to who holds its files, and in
  *           no listing
+ *   dmi     what the firmware says, who may read it, its tables whole; a
+ *           machine whose firmware says nothing has none of it
  *   memory  each allocation failing in turn
  *
  * Every vnode and allocation is given back.
@@ -147,6 +150,28 @@ int device_for_each(struct bus_type *bus, int (*fn)(struct device *dev, void *ar
 }
 uint32_t pci_cfg_read32(const struct pci_device *p, uint16_t off) { return (uint32_t)p->vendor << 16 | off; }
 
+/* What the firmware says (drivers/acpi/smbios.cee has its own test). */
+static const struct { const char *name, *text; bool secret; } g_field[4] = {
+    { "board_name", "B 1", false }, { "chassis_asset_tag", NULL, false }, { "product_serial", "s-1", true }, { "sys_vendor", "", false },
+};
+static bool g_dmi;
+static uint8_t g_entry[24], g_table[5000];
+const char *smbios_field_name(uint32_t i) { return i < 4 ? g_field[i].name : NULL; }
+bool smbios_field_secret(uint32_t i) { return g_field[i].secret; }
+int32_t smbios_field_text(uint32_t i, uint8_t *out, size_t room)
+{
+    if (!g_dmi || i >= 4 || g_field[i].text == NULL)
+        return -1;
+    size_t n = strlen(g_field[i].text);
+    memcpy(out, g_field[i].text, n < room ? n : room);
+    return (int32_t)(n < room ? n : room);
+}
+size_t smbios_raw(bool entry, const uint8_t **at)
+{
+    *at = entry ? g_entry : g_table;
+    return !g_dmi ? 0 : entry ? sizeof(g_entry) : sizeof(g_table);
+}
+
 /* ---- */
 
 static struct mount g_mnt;
@@ -281,9 +306,9 @@ static void walk(struct vnode *dir, struct vnode *up, int depth)
         if (v->type == VNODE_DIR) {
             walk(v, dir, depth + 1);
         } else {
-            char all[4096], piece[4096];
+            static char all[8192], piece[8192];
             int64_t n = reads(v, all, sizeof(all)), at = 0, got;
-            EXPECT(n > 0 && n <= 4096 && (all[n - 1] == '\n' || n == 256));
+            EXPECT(n > 0 && n <= 5000 && (all[n - 1] == '\n' || (uint64_t)n == v->size));
             while ((got = v->ops->read_file(v, NULL, (uint64_t)at, piece + at, 7)) > 0)
                 at += got;
             EXPECT(got == 0 && at == n && memcmp(all, piece, (size_t)n) == 0);
@@ -330,6 +355,36 @@ static void test_gone(void)
     g_nif = 2, g_nblk = 5, g_npci = 2;
 }
 
+static void test_dmi(void)
+{
+    static char b[8192];
+    struct vnode *v;
+    EXPECT(find("class/dmi", &v) == -ENOENT && find("firmware/dmi", &v) == -ENOENT);
+    g_dmi = true;
+    for (unsigned i = 0; i < sizeof(g_table); i++)
+        g_table[i] = (uint8_t)(i * 7 + i / 256);
+    memcpy(g_entry, "_SM3_", 5);
+    says("class/dmi/id/board_name", "B 1\n");
+    says("class/dmi/id/sys_vendor", "\n");   /* said, and empty */
+    EXPECT(find("class/dmi/id/chassis_asset_tag", &v) == -ENOENT && find("class/dmi/id/bios_date", &v) == -ENOENT);
+    EXPECT(find("class/dmi/id/product_serial", &v) == 0 && v->mode == 0400 && reads(v, b, 64) == 4 && memcmp(b, "s-1\n", 4) == 0);
+    put(v);
+    EXPECT(find("firmware/dmi/tables/smbios_entry_point", &v) == 0 && v->mode == 0400 && v->size == 24);
+    EXPECT(reads(v, b, 64) == 24 && memcmp(b, g_entry, 24) == 0);
+    put(v);
+    EXPECT(find("firmware/dmi/tables/DMI", &v) == 0 && v->mode == 0400 && v->size == 5000);
+    EXPECT(reads(v, b, sizeof(b)) == 5000 && memcmp(b, g_table, 5000) == 0);
+    EXPECT(v->ops->read_file(v, NULL, 4990, b, 64) == 10 && memcmp(b, g_table + 4990, 10) == 0);
+    put(v);
+    unsigned kept = g_nblk;
+    g_nblk = 0;
+    g_dirs = g_files = 0;
+    walk(g_mnt.root, g_mnt.root, 0);
+    EXPECT(g_dirs == 32 + 4 && g_files == 113 + 3 + 2);
+    g_nblk = kept;
+    g_dmi = false;
+}
+
 static void test_memory(void)
 {
     char b[64];
@@ -353,7 +408,7 @@ static void test_memory(void)
 int main(void)
 {
     static const struct host_test tests[] = {
-        { "texts", test_texts }, { "walk", test_walk }, { "gone", test_gone }, { "memory", test_memory },
+        { "texts", test_texts }, { "walk", test_walk }, { "gone", test_gone }, { "dmi", test_dmi }, { "memory", test_memory },
     };
     EXPECT(sysfs_init() == 0 && g_fs != NULL && strcmp(g_fs->name, "sysfs") == 0);
     EXPECT(g_fs->mount(g_fs, (struct blkdev *)&g_mnt, 0, &g_mnt) == -EINVAL);

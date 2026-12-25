@@ -696,6 +696,8 @@ PORTS = [
      True),
     ("kernel/arch/aarch64/acpi_event.cee", "kernel/arch/aarch64/acpi_event.c",
      "ACPI's fixed registers: none on AArch64", None, False),
+    ("drivers/acpi/smbios.cee", "drivers/acpi/smbios.c",
+     "What the firmware's SMBIOS tables say the machine is, for /sys (bootfs_init calls smbios_init)", None, True),
     ("libc/src/math.cee", "libc/src/math.c",
      "the native C library's <math.h> (docs/libc/math.md)", None, False),
     ("libc/src/fpconv.cee", "libc/src/fpconv.c",

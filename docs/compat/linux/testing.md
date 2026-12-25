@@ -278,7 +278,7 @@ musl asks, with one byte behind the header), `routes`, `reads` (`MSG_TRUNC`,
 by a user) and `news` (one socket changes `lo`'s MTU and another hears of it),
 then `lxnetlink: ok`; on Linux too, in a network of its own.
 
-`lxsysfs` (`tests/linux/lxsysfs.c`) reads `/sys`: `files` and `lists`, then
+`lxsysfs` (`tests/linux/lxsysfs.c`) reads `/sys`: `files`, `lists` and `dmi`, then
 `lxsysfs: ok`; on Linux too
 ([/sys](../../kernel-services/filesystem/sysfs/testing.md)).
 
