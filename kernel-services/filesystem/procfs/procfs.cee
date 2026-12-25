@@ -18,7 +18,7 @@
     "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/mountns.h",
     "kernel/net/procnet.h", "kernel/pagecache.h", "kernel/percpu.h", "kernel/pmm.h", "kernel/process.h",
     "kernel/sched.h", "kernel/string.h", "kernel/thread.h", "kernel/timer.h", "kernel/tty.h", "kernel/vfs.h",
-    "arch/cpu.h", "kernel/swap.h", "kernel/version.h", "kernel/procmore_types.h",
+    "arch/cpu.h", "kernel/blk.h", "kernel/swap.h", "kernel/version.h", "kernel/procmore_types.h",
 )
 extern "C" {
     enum vnode_type: u32;
@@ -34,7 +34,11 @@ extern "C" {
         read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
         write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
     }
-    struct blkdev;
+    struct blkdev {
+        name: [u8; 16];
+        sector_size: u32;
+        capacity: u64;
+    }
     /// vfs.h's filesystem type: procfs's name, magic and operations.
     struct fs_type {
         name: *CChar;
@@ -145,6 +149,9 @@ extern "C" {
     fn process_list_visible(out: *mut u32, max: u32) -> u32;
     fn process_last_pid() -> u32;
     fn vm_swap_totals(out: *mut u64);
+    fn blk_nth(i: u32) -> *mut blkdev;
+    fn blkdev_put(bd: *mut blkdev);
+    fn disk_nodes_minor(name: *CChar) -> u32;
     fn vm_swap_nth(i: u32, name: *mut u8, total: *mut u64, used: *mut u64) -> bool;
     fn process_space_usage(p: *mut process, pages: *mut u64) -> bool;
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
@@ -378,6 +385,7 @@ const PROC_TASK_DIR: u32 = 31;
 /// A thread's, whose inode numbers have its number where the others have the pid.
 const PROC_THREAD_DIR: u32 = 32;
 const PROC_SWAPS: u32 = 37;
+const PROC_PARTITIONS: u32 = 38;
 const PROC_THREAD_STATUS: u32 = 33;
 const PROC_THREAD_STAT: u32 = 34;
 const PROC_THREAD_COMM: u32 = 35;
@@ -1016,6 +1024,31 @@ unsafe fn renderMeminfo(out: SliceMut<u8>) -> i32 {
     return result(w.wanted());
 }
 
+/// The disks and their partitions as Linux lists them: the numbers their files in /dev have, and their sizes in KiB.
+/// Safety: thread context.
+unsafe fn renderPartitions(out: SliceMut<u8>) -> i32 {
+    var w = TextWriter.create(mut out);
+    w.text("major minor  #blocks  name\n\n");
+    var i: u32 = 0;
+    loop {
+        let bd = blk_nth(i);
+        if (bd.isNull()) {
+            break;
+        }
+        let b = Ptr.toBorrow(bd as *blkdev);
+        w.text(" 259 ");
+        padded(mut w, disk_nodes_minor(borrow b.name as *[u8; 16] as *CChar) as u64, 8);
+        w.byte(32);
+        padded(mut w, b.capacity.wrappingMul((b.sector_size / 512) as u64) / 2, 10);
+        w.byte(32);
+        w.bytes(untilZero(b.name[..]));
+        w.byte(10);
+        blkdev_put(bd);
+        i += 1;
+    }
+    return result(w.wanted());
+}
+
 /// The disks that memory is swapped to, as Linux lists them; their names are the ones swapon takes. Every one has the
 /// priority its place gives it, from -2 down, as Linux numbers those that were given none.
 /// Safety: none beyond the swap's own.
@@ -1257,6 +1290,9 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
     }
     if (kind == PROC_SWAPS) {
         return renderSwaps(mut out);
+    }
+    if (kind == PROC_PARTITIONS) {
+        return renderPartitions(mut out);
     }
     if (kind == PROC_CPUINFO) {
         return renderCpuinfo(mut out);
@@ -2566,13 +2602,13 @@ unsafe fn selfReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
 }
 
 /// The system files (P4): a fixed list, by Linux's names.
-const SYSTEM_FILES: [StringView; 9] = [
+const SYSTEM_FILES: [StringView; 10] = [
     "meminfo", "stat", "loadavg", "uptime", "mounts", "version", "cpuinfo", "filesystems",
-    "swaps",
+    "swaps", "partitions",
 ];
-const SYSTEM_KINDS: [u32; 9] = [
+const SYSTEM_KINDS: [u32; 10] = [
     PROC_MEMINFO, PROC_STAT, PROC_LOADAVG, PROC_UPTIME, PROC_MOUNTS, PROC_VERSION, PROC_CPUINFO, PROC_FILESYSTEMS,
-    PROC_SWAPS,
+    PROC_SWAPS, PROC_PARTITIONS,
 ];
 
 /// Safety: `dir` is /proc; `name` holds `len` bytes; `out` writable.

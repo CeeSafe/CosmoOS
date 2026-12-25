@@ -34,7 +34,8 @@ the directory: there is no `devices/pci0000:00/`. A program that follows the lin
 to learn an interface's PCI address does not learn it.
 
 Block devices have major number 259, Linux's for those without one of their own,
-and their place in the list as the minor. No node in `/dev` has these numbers.
+and the minor that their file in `/dev` has (`stat`'s `st_rdev`,
+[Disks as files](../../vfs/design.md)).
 
 ## How
 

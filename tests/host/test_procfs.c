@@ -11,6 +11,7 @@
 
 #include "harness.h"
 
+#include <kernel/blk.h>
 #include <kernel/cred.h>
 #include <kernel/errno.h>
 #include <kernel/handle.h>
@@ -318,6 +319,21 @@ unsigned process_last_pid(void)
     note(16, g_last_pid);
     return g_last_pid;
 }
+
+/* Two disks and a partition, one disk of sectors of 4096 bytes. */
+static struct blkdev g_blk[3] = {
+    { .obj = { .refcount = 1 }, .name = "vda", .sector_size = 512, .capacity = 4194304 },
+    { .obj = { .refcount = 1 }, .name = "vda1", .sector_size = 512, .capacity = 4194207 },
+    { .obj = { .refcount = 1 }, .name = "nvme0n1", .sector_size = 4096, .capacity = 1000000000 },
+};
+struct blkdev *blk_nth(unsigned i)
+{
+    if (i > 2)
+        return NULL;
+    blkdev_get(&g_blk[i]);
+    return &g_blk[i];
+}
+uint32_t disk_nodes_minor(const char *name) { return name[0] == 'n' ? 1048575 : name[3] ? 21 : 20; }
 
 /* Two disks of swap, the second half full. */
 void vm_swap_totals(uint64_t *out)
@@ -1300,6 +1316,18 @@ static void test_crowd(void)
     end_world();
 }
 
+/* The disks as fdisk -l and blkid read them. */
+static void test_partitions(void)
+{
+    small_world();
+    EXPECT(strcmp(text_at("partitions"), "major minor  #blocks  name\n\n"
+                                         " 259       20    2097152 vda\n"
+                                         " 259       21    2097103 vda1\n"
+                                         " 259  1048575 4000000000 nvme0n1\n") == 0);
+    EXPECT(g_blk[0].obj.refcount == 1 && g_blk[1].obj.refcount == 1 && g_blk[2].obj.refcount == 1);
+    end_world();
+}
+
 /* Swap as free, swapon --show and htop read it. */
 static void test_swap(void)
 {
@@ -1370,6 +1398,7 @@ int main(void)
         { "procfs_memory", test_memory },
         { "procfs_crowd", test_crowd },
         { "procfs_swap", test_swap },
+        { "procfs_partitions", test_partitions },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

@@ -163,3 +163,8 @@ crond crontab
 # Accounts: /etc/passwd, /etc/shadow and /etc/group edited under BusyBox's
 # lock. Each needs root.
 adduser addgroup deluser delgroup
+
+# Swap (docs/kernel/memory/design.md, section 10) to a disk or partition by its
+# file in /dev; swapon -a takes those that /etc/fstab lists with the type swap.
+# blockdev asks a disk its size and its sectors'. Each needs root.
+mkswap swapon swapoff blockdev

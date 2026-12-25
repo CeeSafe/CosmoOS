@@ -1,0 +1,11 @@
+--- a/util-linux/blockdev.c
++++ b/util-linux/blockdev.c
+@@ -45,7 +45,7 @@
+ //	--getfra		BLKFRAGET	Get filesystem readahead
+ 
+ #include "libbb.h"
+-#include <linux/fs.h>
++#include <sys/mount.h> /* the BLK* numbers, with no kernel headers */
+ 
+ /* Takes less space is separate arrays than one array of struct */
+ static const char bdcmd_names[] ALIGN1 =

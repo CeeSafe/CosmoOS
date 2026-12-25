@@ -126,7 +126,8 @@ when everything succeeded, 1 otherwise, 2 for usage errors.
 ## Scripts (`/etc`)
 
 `/etc/rc`: prints `CosmoOS userland ready`, runs `mount -a` (the
-filesystems `/etc/fstab` lists; shell completeness S6) and, when `/etc/rc.test`
+filesystems `/etc/fstab` lists; shell completeness S6), `swapon -a` (its disks
+to swap to) and, when `/etc/rc.test`
 exists (`ls /etc/rc.test 2> /tmp/.rc.probe && sh /etc/rc.test`; the
 probe file is removed afterwards), runs it. `/etc/rc.test`:
 the shell's own test (`docs/userland/testing.md`), ending with

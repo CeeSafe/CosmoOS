@@ -352,6 +352,8 @@ PORTS = [
      "/dev/null and /dev/zero (vfs.h)", None, True),
     ("kernel-services/vfs/devnodes.cee", "kernel-services/vfs/devnodes.c",
      "/dev/random, /dev/urandom, /dev/full, /dev/shm and the descriptors' names (vfs.h)", None, True),
+    ("kernel-services/vfs/disknodes.cee", "kernel-services/vfs/disknodes.c",
+     "The disks and their partitions as files in /dev (vfs.h)", None, True),
     ("kernel-services/filesystem/sysfs/sysfs.cee", "kernel-services/filesystem/sysfs/sysfs.c",
      "/sys: processors, disks, network interfaces and PCI devices at Linux's paths (vfs.h)", None, True),
     ("kernel-services/filesystem/procfs/procmore.cee", "kernel-services/filesystem/procfs/procmore.c",

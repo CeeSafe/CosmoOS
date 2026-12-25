@@ -34,6 +34,7 @@ extern "C" {
         rename: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode, *mut vnode, *CChar, usize, *mut vnode) -> i32;
         rmdir: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
         set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+        sync: extern "C" fn(*mut vnode) -> i32;
         symlink: extern "C" fn(*mut vnode, *CChar, usize, *CChar, *mut *mut vnode) -> i32;
         truncate: extern "C" fn(*mut vnode, u64) -> i32;
         unlink: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
@@ -86,6 +87,8 @@ extern "C" {
         ready: extern "C" fn(*mut vnode, *mut file) -> u32;
         poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
         set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+        sync: extern "C" fn(*mut vnode) -> i32;
+        block: bool;
     }
     struct credentials {
         euid: u32;
@@ -150,6 +153,7 @@ extern "C" {
     const VNODE_REG: u32 = 1;
     const VNODE_DIR: u32 = 2;
     const VNODE_CHR: u32 = 3;
+    const VNODE_BLK: u32 = 7;
     const VNODE_FIFO: u32 = 4;
     const VNODE_SOCK: u32 = 5;
     const VNODE_LNK: u32 = 6;
@@ -253,6 +257,7 @@ static mut RAMFS_OPS: [vnode_ops; 6] = [
         ready: chrReady,
         poll_wq: chrPollWq,
         set_nonblock: chrSetNonblock,
+        sync: chrSync,
         evict: evict,
     },
 ];
@@ -871,6 +876,13 @@ unsafe fn chrSetNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 {
     return if (dev.set_nonblock.isNull()) -ENOTSUP else dev.set_nonblock(vn, f, on);
 }
 
+/// Safety: as devOf.
+@export("ramfs_chr_sync")
+unsafe fn chrSync(vn: *mut vnode) -> i32 {
+    let dev = devOf(vn);
+    return if (dev.sync.isNull()) 0 else dev.sync(vn);
+}
+
 /// The device table of a ramfs character node; null for any other vnode.
 /// Safety: `vn` is a live vnode.
 @export("ramfs_chr_ops_of")
@@ -954,7 +966,8 @@ unsafe fn mkchrAt(
     let nl = strlen(name);
     mutex_lock(lockOf(dir));
     var vn = 0 as *mut vnode;
-    let rc = createCommon(dir, name, nl, mode, VNODE_CHR, borrow mut vn as *mut *mut vnode);
+    let kind = if (Ptr.toBorrow(ops).block) VNODE_BLK else VNODE_CHR;
+    let rc = createCommon(dir, name, nl, mode, kind, borrow mut vn as *mut *mut vnode);
     if (rc == 0) {
         let node = Ptr.toBorrowMut(nodeOf(vn));
         node.chr = ops;

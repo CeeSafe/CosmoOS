@@ -33,15 +33,14 @@ struct vnode;
 enum vnode_type {
     VNODE_REG = COSMO_DT_REG,
     VNODE_DIR = COSMO_DT_DIR,
-    VNODE_CHR = COSMO_DT_CHR,
+    VNODE_CHR = COSMO_DT_CHR, VNODE_BLK = COSMO_DT_BLK,   /* a device: of bytes, or a disk */
     VNODE_LNK = COSMO_DT_LNK,
     VNODE_SOCK = COSMO_DT_SOCK,   /* a unix socket's name: made by bind through mknod; open() is -ENXIO */
     VNODE_FIFO = COSMO_DT_FIFO,   /* a named pipe: the pipe's ring behind a node (kernel/ipc/fifo.cee) */
 };
 
-/* How many symbolic links one path resolution may expand before it is
- * called a loop (-ELOOP): as many as Linux. How deep directories nest has no
- * limit of its own; a path is at most VFS_PATH_MAX bytes long. */
+/* How many symbolic links one path resolution may expand before it is called a loop (-ELOOP): as many as Linux. How deep
+ * directories nest has no limit of its own; a path is at most VFS_PATH_MAX bytes long. */
 #define VFS_MAX_SYMLINKS 40u
 
 /* readdir callback: return nonzero to stop. readdir then returns 0, or that number if it is above 0. */
@@ -605,25 +604,24 @@ struct chrdev_ops {
      * are used instead of read/write and receive the file. */
     int (*open)(struct vnode *vn, struct file *f);
     void (*release)(struct vnode *vn, struct file *f);
-    /* Roadmap M5: the privilege (PRIV_*, kernel/cred.h) an open needs, on
-     * top of the node's mode, or 0. A raw device -- one that configures
-     * the machine rather than reading or writing a stream -- names one, so
-     * root without it cannot open it, and chmod cannot change that. */
+    /* Roadmap M5: the privilege (PRIV_*, kernel/cred.h) an open needs, on top of the node's mode, or 0. A raw
+     * device -- one that configures the machine rather than reading or writing a stream -- names one, so root
+     * without it cannot open it, and chmod cannot change that. */
     uint32_t open_priv;
     int64_t (*read_file)(struct vnode *vn, struct file *f, uint64_t off, void *buf, size_t len);
     int64_t (*write_file)(struct vnode *vn, struct file *f, uint64_t off, const void *buf, size_t len);
     /* Every read returns all it was offered at once (/dev/zero): a large
      * read is filled by several calls (kobject_io_type.read_filled). */
     bool fills;
-    /* Optional readiness (the named-pipes unit): a device whose read_file
-     * can block may say so. No existing device sets them yet. */
+    bool block;   /* a disk (VNODE_BLK): its files have a position, and its size is the vnode's */
+    /* Optional readiness (the named-pipes unit): a device whose read_file can block may say so. */
     unsigned (*ready)(struct vnode *vn, struct file *f);
     struct waitqueue *(*poll_wq)(struct vnode *vn, struct file *f, unsigned events);
     int (*set_nonblock)(struct vnode *vn, struct file *f, int on);
-    /* Optional (shell completeness S5): a request in Linux's numbering,
-     * which only the Linux personality's ioctl calls; -ENOTTY for one the
-     * device does not know. /dev/rtc0 sets it. */
+    /* Optional (shell completeness S5): a request in Linux's numbering, which only the Linux
+     * personality's ioctl calls; -ENOTTY for one the device does not know. /dev/rtc0 sets it. */
     int64_t (*ioctl)(struct vnode *vn, struct file *f, unsigned req, uint64_t arg);
+    int (*sync)(struct vnode *vn);   /* optional: fsync, for a device that keeps what it was given */
 };
 int ramfs_mkchr(const char *path, uint32_t mode, const struct chrdev_ops *ops, void *priv, struct vnode **out);
 /* /dev/null and /dev/zero (memdev.cee), and the rest (devnodes.cee). */
@@ -660,6 +658,7 @@ unsigned vfs_mount_count(void);
 /* Create /dev/fsctl. Called once at boot, after the ramfs has /dev. */
 void fsctl_dev_init(void);
 /* /dev/blkctl: the operator's channel to block devices (uapi/cosmo/blkctl.h). */
+void disk_nodes_init(void); void disk_nodes_settle(void); uint32_t disk_nodes_minor(const char *name);   /* /dev/vda */
 void blkctl_dev_init(void); void input_dev_init(void);   /* and /dev/input, /dev/display, PS/2 (input.cee) */
 
 /* Whether `bd`, the disk it is a partition of, or a partition of it is

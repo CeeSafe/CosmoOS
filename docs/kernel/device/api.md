@@ -276,7 +276,10 @@ Referenced pointer or NULL; drop with `blkdev_put`. Sleeps.
 `blk_count()` and `blk_dump()` report the registry. `blk_nth(i)` returns
 the i'th device, referenced, or NULL past the end -- for enumeration
 that tolerates a changing registry, which is how a storage pool finds
-its other members by reading each candidate's label.
+its other members by reading each candidate's label. `blk_nth_name(i, name,
+bytes)` copies its name and size instead and takes no reference: it's what the
+thread that keeps `/dev` looks with, whose own hold on a partition would make it
+look in use to a rescan.
 
 ### `struct bio`
 `dev`, `sector`, `nsectors`, `dir`, `flags`, `buf` or `vecs`/`nr_vecs`

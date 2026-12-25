@@ -105,6 +105,7 @@ extern "C" {
     fn blk_write(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *void) -> i32;
     fn blk_flush(bd: *mut blkdev) -> i32;
     fn vfs_bdev_mounted(bd: *blkdev) -> bool;
+    fn disk_nodes_settle();
     fn vfs_format(fsname: *CChar, bd: *mut blkdev, label: *CChar) -> i32;
     fn vfs_format_mirror(fsname: *CChar, bd: *mut *mut blkdev, n: u32, label: *CChar) -> i32;
     fn vfs_format_keyed(
@@ -575,6 +576,7 @@ unsafe fn command(o: *mut void, buf: *u8, len: usize) -> i64 {
     } else if (op == OP_RESCAN) {
         var nparts: u32 = 0;
         rc = blk_part_scan(bd, borrow mut nparts as *mut u32) as i64;
+        disk_nodes_settle(); // the caller goes on to open them
         if (rc == 0) {
             let r = kmalloc(RESCAN_SIZE, KMEM_ZERO) as *mut cosmo_blkctl_rescan;
             if (r.isNull()) {

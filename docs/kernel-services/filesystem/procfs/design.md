@@ -75,7 +75,7 @@ is readable by anything.
   /proc/<pid>/statm, comm, mounts   its size in pages, its name, the mounts
   /proc/self             a link to the reader's own directory
   /proc/meminfo, stat, loadavg, uptime, mounts, version, cpuinfo, filesystems,
-  swaps                  the system files (P4)
+  swaps, partitions      the system files (P4)
   /proc/net/dev, route, arp, tcp, tcp6, udp, udp6, if_inet6, ipv6_route
                          the network stack's tables (P4, shell completeness S1)
   /proc/sys/...          the few settings programs read before they start

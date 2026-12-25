@@ -295,9 +295,13 @@ int blk_flush(struct blkdev *bd)
     return chance(6) ? -EIO : 0;
 }
 
+static unsigned g_scans, g_settled;
+void disk_nodes_settle(void) { g_settled++; }   /* after a rescan, so that a partition's file is there */
+
 int blk_part_scan(struct blkdev *disk, unsigned *nparts)
 {
     note(21, dev_index(disk));
+    g_scans++;
     if (chance(5))
         return -EBUSY;
     *nparts = pick(5);
@@ -565,7 +569,7 @@ static void test_sessions(void)
     harness_klog_min = min;
     harness_klog_hook = NULL;
     printf("blkctl digest 0x%016llx\n", (unsigned long long)g_digest);
-    EXPECT(g_live == 0);
+    EXPECT(g_live == 0 && g_scans > 0 && g_settled == g_scans);
     EXPECT(g_digest == BLKCTL_DIGEST);
 }
 

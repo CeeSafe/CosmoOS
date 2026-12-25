@@ -59,7 +59,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   `-s`, work since roadmap 1.2 A2.)
 - `/proc` has the process directories and a fixed set of system files
   (`meminfo`, `stat`, `loadavg`, `uptime`, `mounts`, `version`,
-  `cpuinfo`, `filesystems`). A process's nice value weighs its threads' share of a CPU
+  `cpuinfo`, `filesystems`, `swaps`, `partitions`). A process's nice value weighs its threads' share of a CPU
   but does not move them between CPUs (the balancer counts threads, not
   weights), and its user/system split of CPU
   time is sampled by the 250 Hz tick (the total is exact); `ps`'s `TT` column is a pair of Linux device numbers (`5,1`
@@ -69,7 +69,8 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - The terminal driver honours the common modes (canonical input, echo,
   signals, raw mode, window size); most other termios flags and control
   characters are accepted and ignored (inventory 1.4).
-- No swap.
+- Swap goes to a disk or a partition, not to a file, and what is in `/tmp` stays
+  in memory ([Swap](shell.md#swap)).
 
 ## Networking
 

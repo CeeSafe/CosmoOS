@@ -24,6 +24,7 @@
 #include <kernel/selftest.h>
 #include <arch/cpu.h>
 #include <kernel/string.h>
+#include <kernel/vfs.h>
 
 #include <arch/irq.h>
 #include <arch/testhooks.h>
@@ -1302,14 +1303,13 @@ int selftest_run_all(void)
     const char *slowest = "-";
     for (size_t i = 0; i < ARRAY_SIZE(tests); i++) {
         const char *reason = "";
+        disk_nodes_settle();   /* the file of a disk that the test before took out or put back: not this one's object */
         /* The threads the test before joined are counted until the reaper has them: not in this one's thread_count(). */
         for (uint64_t end = clock_now_ns() + 2000000000ull; !thread_reaper_idle() && clock_now_ns() < end;)
             sched_yield();
-        /* A test that hangs is worth more with a scheduler dump than as a
-         * bare harness timeout. Armed, not kicked: an arming fires once, so
-         * one armed for the whole run was spent by the first test to go
-         * quiet for 8 s -- `cosmofs-replay`, in every debug boot -- and
-         * the tests after it had none. */
+        /* A test that hangs is worth more with a scheduler dump than as a bare harness timeout. Armed, not kicked: an
+         * arming fires once, so one armed for the whole run was spent by the first test to go quiet for 8 s
+         * -- `cosmofs-replay`, in every debug boot -- and the tests after it had none. */
         sched_watchdog_arm((uint64_t)selftest_budget_ms(tests[i].name) * 1000 * 1000);
         uint64_t t0 = clock_now_ns();
         /* The network before the test: a test is judged by what it

@@ -48,7 +48,8 @@ BUSYBOX_CONFIG := $(ROOT)/ports/busybox/busybox.config
 # with git apply: the CI image has git and no patch. GIT_CEILING_DIRECTORIES
 # keeps git from taking bb-src for part of this checkout, which would make
 # the patch's paths relative to the checkout's top.
-BUSYBOX_PATCHES := $(ROOT)/ports/busybox/wget-ssl-client.patch
+BUSYBOX_PATCHES := $(ROOT)/ports/busybox/wget-ssl-client.patch \
+	$(ROOT)/ports/busybox/blockdev-header.patch
 BUSYBOX_APPLETS := $(shell grep -v '^\#' $(ROOT)/ports/busybox/applets)
 
 # compiler-rt's generic builtins, each file of lib/builtins that is not an

@@ -33,6 +33,7 @@ off one.
 | `/proc/<pid>/task/<tid>` | dir, the process's own | what `/proc/<pid>` has but `task`; `stat`, `status` and `comm` are the thread's (its number as the pid, its name, state, processor and CPU time, `-1` where `stat` has the signal of a process's end), and `mem` asks whether that thread is stopped |
 | `/proc/<pid>/mounts` | file, 0444 | as `/proc/mounts`, for the reader |
 | `/proc/meminfo` | file, 0444 | `MemTotal`, `MemFree`, `MemAvailable` (= MemFree), `Buffers` (0), `Cached` (the page cache), `SwapTotal` and `SwapFree` (the disks swapped to, [memory](../../../kernel/memory/design.md), section 10), `SReclaimable` (0), in kB |
+| `/proc/partitions` | file, 0444 | Linux's header, then a line per disk and partition: 259, the minor number its file in `/dev` has, its size in KiB, its name |
 | `/proc/swaps` | file, 0444 | Linux's header, then a line per disk or partition swapped to: its `/dev` name, `partition`, its size and what is used of it in kB, and the priority Linux gives by the order they were named (-2, -3), which is only the order here |
 | `/proc/stat` | file, 0444 | `cpu` and `cpuN` lines (user = busy, idle; the other columns 0) in 1/100 s, `ctxt`, `btime`, `processes` (the last pid), `procs_running`, `procs_blocked` (0) |
 | `/proc/loadavg` | file, 0444 | the 1, 5 and 15 minute averages, `running/threads`, the last pid |

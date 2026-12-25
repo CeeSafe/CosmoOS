@@ -58,6 +58,7 @@ extern "C" {
         st_mode: u32;
         st_uid: u32;
         st_gid: u32;
+        st_rdev: u64;
         st_size: i64;
         @cfg("LX_ABI_IS_X86_64")
         st_blksize: i64;
@@ -93,6 +94,8 @@ extern "C" {
         stx_blocks: u64;
         stx_ctime: lx_statx_timestamp;
         stx_mtime: lx_statx_timestamp;
+        stx_rdev_major: u32;
+        stx_rdev_minor: u32;
         stx_dev_major: u32;
         stx_dev_minor: u32;
     }
@@ -225,7 +228,7 @@ extern "C" {
     )
     const LX_DIRENT_LAYOUT: bool = true;
     @cvalue(
-        "COSMO_DT_REG == 1 && COSMO_DT_DIR == 2 && COSMO_DT_CHR == 3 && COSMO_DT_FIFO == 4 && COSMO_DT_SOCK == 5 && COSMO_DT_LNK == 6 && LX_DT_REG == 8 && LX_DT_DIR == 4 && LX_DT_CHR == 2 && LX_DT_FIFO == 1 && LX_DT_SOCK == 12 && LX_DT_LNK == 10 && LX_DT_UNKNOWN == 0",
+        "COSMO_DT_REG == 1 && COSMO_DT_DIR == 2 && COSMO_DT_CHR == 3 && COSMO_DT_FIFO == 4 && COSMO_DT_SOCK == 5 && COSMO_DT_LNK == 6 && COSMO_DT_BLK == 7 && LX_DT_REG == 8 && LX_DT_DIR == 4 && LX_DT_CHR == 2 && LX_DT_BLK == 6 && LX_DT_FIFO == 1 && LX_DT_SOCK == 12 && LX_DT_LNK == 10 && LX_DT_UNKNOWN == 0",
     )
     const DIRENT_TYPES: bool = true;
 
@@ -235,11 +238,13 @@ extern "C" {
     const COSMO_DT_FIFO: u32 = 4;
     const COSMO_DT_SOCK: u32 = 5;
     const COSMO_DT_LNK: u32 = 6;
+    const COSMO_DT_BLK: u32 = 7;
     const LX_S_IFSOCK: u32 = 0xC000;
     const LX_S_IFLNK: u32 = 0xA000;
     const LX_S_IFREG: u32 = 0x8000;
     const LX_S_IFDIR: u32 = 0x4000;
     const LX_S_IFCHR: u32 = 0x2000;
+    const LX_S_IFBLK: u32 = 0x6000;
     const LX_S_IFIFO: u32 = 0x1000;
     const LX_STATX_BYTES: usize = 256;
     @cvalue("sizeof(struct lx_statx)")
@@ -337,6 +342,7 @@ fn direntType(native: u8) -> u8 => match (native) {
     4 => 1,  // FIFO
     5 => 12, // socket
     6 => 10, // symbolic link
+    7 => 6,  // block device
     _ => 0,
 };
 
@@ -510,6 +516,11 @@ fn makedev(major: u32, minor: u32) -> u64 =>
     ((major & 0xFFFFF000) as u64) << 32 | ((major & 0xFFF) as u64) << 8 | ((minor & 0xFFFFFF00) as u64) << 12 |
         (minor & 0xFF) as u64;
 
+/// A disk's numbers: Linux's major for disks that have none of their own, and its node's inode number as far as a minor
+/// goes (disk_nodes_minor, which /sys and /proc/partitions ask, takes the same bits).
+const DISK_MAJOR: u32 = 259;
+const DISK_MINORS: u64 = 0xFFFFF;
+
 /// A COSMO_DT_* as the S_IF* bits of a Linux mode; anything else is a regular file.
 fn modeType(kind: u32) -> u32 {
     if (kind == COSMO_DT_DIR) {
@@ -517,6 +528,9 @@ fn modeType(kind: u32) -> u32 {
     }
     if (kind == COSMO_DT_CHR) {
         return LX_S_IFCHR;
+    }
+    if (kind == COSMO_DT_BLK) {
+        return LX_S_IFBLK;
     }
     if (kind == COSMO_DT_FIFO) {
         return LX_S_IFIFO;
@@ -544,8 +558,12 @@ fn statFromNative(st: borrow cosmo_stat, out: borrow mut lx_stat, narrow: borrow
     out.st_mode = modeType(st.kind) | (st.mode & 0xFFF);
     out.st_uid = st.uid;
     out.st_gid = st.gid;
-    out.st_size = truncate<i64>(st.size);
-    out.st_blocks = truncate<i64>((st.size + 511) / 512);
+    if (st.kind == COSMO_DT_BLK) {
+        out.st_rdev = makedev(DISK_MAJOR, truncate<u32>(st.ino & DISK_MINORS)); // and no size, which is the ioctls' to tell
+    } else {
+        out.st_size = truncate<i64>(st.size);
+        out.st_blocks = truncate<i64>((st.size + 511) / 512);
+    }
     out.st_mtime = truncate<i64>(st.mtime_ns / 1000000000);
     out.st_mtime_nsec = truncate<i64>(st.mtime_ns % 1000000000);
     out.st_ctime = truncate<i64>(st.ctime_ns / 1000000000);
@@ -566,9 +584,14 @@ fn statxFromNative(st: borrow cosmo_stat, out: borrow mut lx_statx) {
     out.stx_ino = st.ino;
     out.stx_dev_major = 0;
     out.stx_dev_minor = st.dev; // makedev(0, dev): what st_dev says
-    out.stx_size = st.size;
     out.stx_blksize = 4096;
-    out.stx_blocks = (st.size + 511) / 512;
+    if (st.kind == COSMO_DT_BLK) {
+        out.stx_rdev_major = DISK_MAJOR;
+        out.stx_rdev_minor = truncate<u32>(st.ino & DISK_MINORS);
+    } else {
+        out.stx_size = st.size;
+        out.stx_blocks = (st.size + 511) / 512;
+    }
     out.stx_mtime.tv_sec = truncate<i64>(st.mtime_ns / 1000000000);
     out.stx_mtime.tv_nsec = truncate<u32>(st.mtime_ns % 1000000000);
     out.stx_ctime.tv_sec = truncate<i64>(st.ctime_ns / 1000000000);

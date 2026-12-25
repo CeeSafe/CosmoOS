@@ -345,9 +345,31 @@ unsafe fn registerLocked(bd: *mut blkdev) {
     }
 }
 
+/// Whom to tell that a device came or went; null for nobody.
+static mut CHANGED: extern "C" fn() = 0 as extern "C" fn();
+/// CHANGED is there to be read.
+static HEARD: AtomicBool = AtomicBool.constant(false);
+
+/// blk.h's blk_on_change.
+/// Safety: called once; `told` can be called from any thread, with the device model's lock held.
+@export("blk_on_change")
+unsafe fn onChange(told: extern "C" fn()) {
+    CHANGED = told;
+    HEARD.storeWith(true, StoreOrdering.Release);
+}
+
+/// Safety: thread context, without the registry's lock.
+unsafe fn tellChange() {
+    if (HEARD.loadWith(LoadOrdering.Acquire)) {
+        let told = CHANGED;
+        told();
+    }
+}
+
 /// "blk: <name>: <n> sectors of <size> bytes (<MiB> MiB)[, read-only]".
 /// Safety: `bd` is registered.
 unsafe fn announce(bd: *mut blkdev) {
+    tellChange();
     let d = Ptr.toBorrow(bd as *blkdev);
     var buffer = [0u8; 160];
     var line = TextWriter.create(mut buffer[..]);
@@ -738,6 +760,7 @@ fn testPark() -> bool {
 /// "blk: <name> removed".
 /// Safety: `bd` is a live blkdev.
 unsafe fn announceRemoved(bd: *mut blkdev) {
+    tellChange();
     var buffer = [0u8; 64];
     var line = TextWriter.create(mut buffer[..]);
     line.text("blk: ");
@@ -1300,6 +1323,19 @@ unsafe fn find(name: *CChar) -> *mut blkdev {
     return found;
 }
 
+/// The i'th registered device, or null past the end.
+/// Safety: the registry's lock is held.
+unsafe fn nthLocked(i: u32) -> *mut blkdev {
+    var at: u32 = 0;
+    let head = blkdevs();
+    var node = List.first(head as *list_node);
+    while (!node.isNull() && at != i) {
+        at += 1;
+        node = List.next(head as *list_node, node);
+    }
+    return if (node.isNull()) 0 as *mut blkdev else ofLink(node);
+}
+
 /// blk.h's blk_nth: the i'th registered device, referenced, or null past the end. The registry can change between
 /// calls, so this is for enumeration that tolerates a moving set: pool assembly, which matches labels and rejects
 /// what it does not recognise.
@@ -1308,22 +1344,30 @@ unsafe fn find(name: *CChar) -> *mut blkdev {
 fn nth(i: u32) -> *mut blkdev {
     unsafe {
         mutex_lock(blkLock());
-        var found = 0 as *mut blkdev;
-        var at: u32 = 0;
-        let head = blkdevs();
-        var node = List.first(head as *list_node);
-        while (!node.isNull()) {
-            if (at == i) {
-                found = ofLink(node);
-                kobject_get(objOf(found));
-                break;
-            }
-            at += 1;
-            node = List.next(head as *list_node, node);
+        let found = nthLocked(i);
+        if (!found.isNull()) {
+            kobject_get(objOf(found));
         }
         mutex_unlock(blkLock());
         return found;
     }
+}
+
+/// blk.h's blk_nth_name: its name and its size in bytes, for one that looks by itself and has no use for the device: a
+/// reference of its own, however short, would make a partition look in use to a scan, and a removed disk outlive its
+/// last user. False past the end.
+/// Safety: `name` holds 16 bytes and `bytes` is writable; thread context.
+@export("blk_nth_name")
+unsafe fn nthName(i: u32, name: *mut CChar, bytes: *mut u64) -> bool {
+    mutex_lock(blkLock());
+    let found = nthLocked(i);
+    if (!found.isNull()) {
+        let d = Ptr.toBorrow(found as *blkdev);
+        (name as *mut [u8; 16]).write(d.name);
+        bytes.write(d.capacity.wrappingMul(d.sector_size as u64));
+    }
+    mutex_unlock(blkLock());
+    return !found.isNull();
 }
 
 /// Safety: the count is read under the registry lock.

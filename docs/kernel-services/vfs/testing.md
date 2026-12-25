@@ -105,6 +105,13 @@ files. Every call, result and byte read back, and the statistics after each step
 entry and reference is given back. Every line runs (the branches left are other threads' races); clang and gcc give
 the same digest, for the C and for the port.
 
+`test_disknodes` runs `disknodes.cee` over a block layer, a `/dev` and disks of its
+own: disks that come and go while the thread looks at them, reads and writes at any
+place and length compared with a copy, a disk replaced by another of its name while
+a file is open, refusals, every answer, and no reference or byte kept. Five
+deliberate faults each fail it. `lxdisk`, in every boot
+([Linux personality](../../compat/linux/testing.md)), does it on the test disk.
+
 ## Self-tests (`kernel-services/vfs/vfstest_*.cee`, `kernel-services/filesystem/cosmofs/cosmofstest_*.cee`)
 
 **`crc32c`**: the standard vector and incremental update.

@@ -1,4 +1,5 @@
-# /etc/fstab - filesystems /etc/rc mounts at boot with `mount -a`
+# /etc/fstab - filesystems /etc/rc mounts at boot with `mount -a`, and disks
+# it swaps to with `swapon -a`
 # (shell completeness S6; docs/userland/design.md, "Mounting").
 #
 # device      directory  type     options   dump  pass
@@ -9,3 +10,4 @@
 # the one option is ro (or rw, defaults). For example:
 #
 # /dev/vdb    /data      cosmofs  defaults  0     0
+# /dev/vdc1   none       swap     defaults  0     0

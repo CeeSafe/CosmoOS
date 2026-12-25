@@ -168,10 +168,32 @@ be read but not written. Plug it in, find its partition in what `lsblk`
 prints (`sda1`, say), and `mount /dev/sda1 /mnt`; its files are under
 `/mnt` by the names they had. `umount /mnt` before you take it out.
 
+## Swap
+
+A machine with little memory can keep what programs use least on a disk. Give
+it a disk or a partition of its own, here `/dev/vdb`. **Everything on it is
+lost.**
+
+```text
+mkswap /dev/vdb
+swapon /dev/vdb
+free
+```
+
+`free` then shows it under `Swap`. For the same at every boot, add a line to
+`/etc/fstab`:
+
+```text
+/dev/vdb  none  swap  defaults  0  0
+```
+
+What is written there is encrypted with a key that is gone when the machine
+stops. `swapoff /dev/vdb` gives the disk back.
+
 ## What is missing compared with Linux
 
 The shell and its applets behave as on Linux, but the system around them
-is smaller. Among what you will notice: no `ping6`; no swap; no `sudo`. [Known limitations](limitations.md) has the full
+is smaller. Among what you will notice: no `ping6`; no `sudo`. [Known limitations](limitations.md) has the full
 list.
 
 Power off with `poweroff`, which works from any shell; QEMU exits once

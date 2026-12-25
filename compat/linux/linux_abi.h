@@ -41,10 +41,8 @@
 #define LX_O_TRUNC 01000
 #define LX_O_APPEND 02000
 #define LX_O_NONBLOCK 04000
-/* Three flags arm64 numbers differently from x86-64 (Linux's
- * arch/arm64/include/uapi/asm/fcntl.h): with the x86 values, musl's
- * opendir on AArch64 asked for an unknown flag and got -EINVAL (roadmap
- * M3, BusyBox ls). */
+/* Three flags arm64 numbers differently from x86-64 (Linux's arch/arm64/include/uapi/asm/fcntl.h): with the x86
+ * values, musl's opendir on AArch64 asked for an unknown flag and got -EINVAL (roadmap M3, BusyBox ls). */
 #if defined(__aarch64__)
 #define LX_O_DIRECTORY 040000
 #define LX_O_NOFOLLOW 0100000
@@ -70,6 +68,7 @@
 #define LX_S_IFREG 0100000
 #define LX_S_IFDIR 0040000
 #define LX_S_IFCHR 0020000
+#define LX_S_IFBLK 0060000
 #define LX_S_IFIFO 0010000
 
 /* --- rlimits (getrlimit/setrlimit/prlimit64) --- */
@@ -724,6 +723,7 @@ struct lx_utsname {              /* 6 x 65 bytes */
 #define LX_DT_FIFO    1
 #define LX_DT_CHR     2
 #define LX_DT_DIR     4
+#define LX_DT_BLK     6
 #define LX_DT_REG     8
 #define LX_DT_LNK     10
 #define LX_DT_SOCK    12
