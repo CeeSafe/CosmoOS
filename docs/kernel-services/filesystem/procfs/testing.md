@@ -22,7 +22,7 @@ covers what the files say and what the namespace refuses:
   smaller than init's; `uptime` is a number; `mounts` has `/` and
   `/proc procfs`; `/proc` lists `meminfo` and `mounts`; `version` starts
   `Linux version 6.0.0-cosmo ` and `cpuinfo` with `processor\t: 0`.
-- `/proc/kallsyms`, `/proc/self/smaps`, `/proc/0`, `/proc/01` and
+- `/proc/kallsyms`, `/proc/self/pagemap`, `/proc/0`, `/proc/01` and
   `/proc/99999` are all `ENOENT`. `01` matters: a name that is not a
   pid must miss rather than be rounded into one.
 - `lxdev` (`docs/compat/linux/testing.md`) reads `maps`, `statm`, `comm`,

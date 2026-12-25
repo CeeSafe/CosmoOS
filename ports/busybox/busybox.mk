@@ -57,6 +57,10 @@ BUSYBOX_APPLETS := $(shell grep -v '^\#' $(ROOT)/ports/busybox/applets)
 BB_RT_EXCLUDE_aarch64 := divxc3 fixunsxfdi fixunsxfsi fixunsxfti fixxfdi fixxfti floatdixf floattixf floatundixf \
 	floatuntixf mulxc3 powixf2
 BB_RT_EXCLUDE_x86_64 :=
+# What __builtin_cpu_supports reads (Valkey picks its vector code by it) is
+# in a directory of its own.
+BB_RT_EXTRA_aarch64 :=
+BB_RT_EXTRA_x86_64 := src/lib/builtins/cpu_model/x86.c
 
 $(BUSYBOX_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(BUSYBOX_SHA256) $(BUSYBOX_URL) $(PINNED_MIRROR)/$(notdir $(BUSYBOX_TAR))
@@ -96,7 +100,7 @@ $(BB_BUILTINS): $(CRT_TAR) $(BB_HEADERS) $(ROOT)/ports/busybox/busybox.mk
 	$(Q)rm -rf $(BB_DIR)/rt
 	$(Q)mkdir -p $(BB_DIR)/rt/src
 	$(Q)tar -xJf $(CRT_TAR) -C $(BB_DIR)/rt/src --strip-components=1 compiler-rt-$(CRT_VERSION).src/lib/builtins
-	$(Q)cd $(BB_DIR)/rt && for f in src/lib/builtins/*.c; do \
+	$(Q)cd $(BB_DIR)/rt && for f in src/lib/builtins/*.c $(BB_RT_EXTRA_$(ARCH)); do \
 		b=$$(basename $$f .c); \
 		case " $(BB_RT_EXCLUDE_$(ARCH)) " in *" $$b "*) continue ;; esac; \
 		$(CC) --target=$(BB_TARGET) -nostdinc -isystem $(BB_SYSROOT)/include -isystem $(CLANG_RESOURCE_INC) \

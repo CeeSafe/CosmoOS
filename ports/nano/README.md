@@ -40,6 +40,6 @@ ordinary terminal.
   no notion of a configuration file, so your own settings go in
   `~/.nanorc`.
 
-The terminal must be one of the three ncurses knows (`ports/ncurses/`):
-`xterm-256color`, `vt100` or `linux`. With any other `TERM`, nano says
+The terminal must be one of the four ncurses knows (`ports/ncurses/`):
+`xterm-256color`, `tmux-256color`, `vt100` or `linux`. With any other `TERM`, nano says
 `Error opening terminal` and exits.
