@@ -1,28 +1,33 @@
 #!/bin/bash
-# hyperv-vmbus-test.sh - DRV-20's acceptance test: CosmoOS's VMBus storage (storvsc) on Hyper-V generation 2
-# (drivers/vmbus/vmbus.cee; docs/drivers/vmbus/).
+# hyperv-vmbus-test.sh - DRV-20's and DRV-22's acceptance test: CosmoOS's VMBus storage (storvsc) and network
+# adapter (netvsc) on Hyper-V generation 2 (drivers/vmbus/; docs/drivers/vmbus/).
 #
 # Run inside WSL on a Windows host with Hyper-V, from the repository's root, like tools/hyperv-vmx-run.sh (which it
 # runs, with the same --dir, --name, --cpus, --memory and --no-build):
 #
-#   tools/hyperv-vmbus-test.sh [--dir 'D:\CosmoOS\hyperv'] [--name CosmoOS-C1] [--no-build] ...
+#   tools/hyperv-vmbus-test.sh [--dir 'D:\CosmoOS\hyperv'] [--name CosmoOS-C1] [--switch NAME] [--no-build] ...
 #
 # Three more drives go on the VM's SCSI controller beside the boot disk: a data disk and a CD image, each with
 # random contents after a marker block ("COSMOOS VMBUS DATA"), and a scratch disk ("COSMOOS VMBUS SCRATCH"). The
 # kernel (storvsc's harness check) logs the FNV-1a hash of the data disk's and the CD's first 4 MiB, and writes,
 # flushes and reads back 256 KiB of the scratch disk. It passes when the boot disk's partition is found, both hashes
 # are the files' own, the scratch check succeeds and the scratch VHDX holds the written pattern when read on this side.
+#
+# A network adapter goes on the virtual switch --switch names ("Default Switch", which answers DHCP, on a Windows
+# client; a server has only the switches it was given). It passes when netvsc brings it up and DHCP answers over it.
 set -u
 dir='C:\cosmoos-hyperv'
 name=CosmoOS-VMX
+switch='Default Switch'
 pass=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) dir="$2"; pass+=("$1" "$2"); shift 2 ;;
         --name) name="$2"; pass+=("$1" "$2"); shift 2 ;;
         --cpus|--memory) pass+=("$1" "$2"); shift 2 ;;
+        --switch) switch="$2"; shift 2 ;;
         --no-build) pass+=("$1"); shift ;;
-        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--dir WINDOWS_DIR] [--name VM] [--cpus N] [--memory GiB] [--switch NAME] [--no-build]" >&2; exit 2 ;;
     esac
 done
 wdir=$(wslpath -u "$dir")
@@ -97,12 +102,15 @@ qemu-img convert -f raw -O vhdx -o subformat=dynamic "$wdir/vmbus-data.img" "$wd
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$wdir/vmbus-scratch.img" "$wdir/vmbus-scratch.vhdx" || fail "qemu-img"
 
 tools/hyperv-vmx-run.sh "${pass[@]}" --until 'root: |KERNEL PANIC|ceesafe panic' \
-    --disk "$dir\\vmbus-data.vhdx" --disk "$dir\\vmbus-scratch.vhdx" --dvd "$dir\\vmbus-cd.iso" > /dev/null 2>&1
+    --disk "$dir\\vmbus-data.vhdx" --disk "$dir\\vmbus-scratch.vhdx" --dvd "$dir\\vmbus-cd.iso" --switch "$switch" > /dev/null 2>&1
 log=out/x86_64-debug/hyperv-serial.log
 [ -s "$log" ] || fail "no serial log"
-grep -aE "vmbus:|storvsc:" "$log" | sed 's/^\[[^]]*\] //'
+grep -aE "vmbus:|storvsc:|netvsc:|dhcp: eth" "$log" | sed 's/^\[[^]]*\] //'
 
 grep -aq "vmbus: connected, protocol" "$log" || fail "VMBus did not connect"
+nic=$(grep -aoE "netvsc: channel [0-9]+ is eth[0-9]+, MAC [0-9a-f:]+, link up" "$log" | grep -oE "eth[0-9]+" | head -1)
+[ -n "$nic" ] || fail "no network adapter with its link up"
+grep -aqE "dhcp: $nic: bound to " "$log" || fail "no DHCP lease on $nic"
 grep -aqE "part: sda1: sda partition 1" "$log" || fail "the boot disk's partition was not found"
 grep -aqE "storvsc: [a-z0-9]+: data disk: 4 MiB read, FNV-1a $data_hash\$" "$log" || fail "the data disk's hash is not $data_hash"
 grep -aqE "storvsc: LUN [0-9]+: CD-ROM sd[a-z]+, [0-9]+ blocks of 2048 bytes" "$log" || fail "no 2048-byte CD-ROM"
