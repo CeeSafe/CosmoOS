@@ -4896,6 +4896,11 @@ See the [history index](README.md).
   - `test_aml` holds the interpreter to ACPICA's answers
     (`tools/aml-cases.py`); `make test-platforms` has three boots more.
   - Report: `docs/audit/2026-12-24-aml-report.md`.
+- **A stopped service has ended** (2026-12-25, `svc-stop`):
+  - `svc stop` returns when the service has ended, and kills one that has not
+    after 30 seconds; `svc start` waits 10 seconds instead of 200 ms.
+  - `rc.test` stops a service that takes a second; `tools/svc-stop-probe.py`.
+  - Backlog USR-17. Report: `docs/audit/2026-12-25-svc-stop-report.md`.
 - **Devices that only the tables name** (2026-12-24, `acpi-devices`):
   - `drivers/acpi/acpi_bus.cee`: the bus `acpi`, with the devices of the DSDT
     and the SSDTs and what `_CRS` gives them. The AHCI driver takes a
