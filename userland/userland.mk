@@ -168,6 +168,8 @@ userland: $(USER_ELFS)
 
 -include $(USER_OBJS:.o=.d)
 
-# install_gpt.c includes the GPT code generated from kernel/block/gpt.cee, and CeeSafe's runtime, and
-# blkid_crc32c.c the CRC-32C from kernel/core/crc32c.cee, from where the build generated them (build/cee.mk).
-$(foreach f,install_gpt blkid_crc32c,$(OUT)/userland/system/$(f).o $(OUT)/userland/system/$(f).analyzed): EXTRA_CFLAGS += -I$(CEE_GEN) $(CEE_CFLAGS)
+# install_gpt.c includes the GPT code generated from kernel/block/gpt.cee, and CeeSafe's runtime, blkid_crc32c.c the
+# CRC-32C from kernel/core/crc32c.cee, and lib/blake2b.c BLAKE2b from kernel/security/blake2b.cee, from where the build
+# generated them (build/cee.mk). By a path relative to the file itself each would be found, but under another name in a
+# tarball's tree, and `make reproducible` would find the programs different.
+$(foreach f,system/install_gpt system/blkid_crc32c lib/blake2b,$(OUT)/userland/$(f).o $(OUT)/userland/$(f).analyzed): EXTRA_CFLAGS += -I$(CEE_GEN) $(CEE_CFLAGS)
