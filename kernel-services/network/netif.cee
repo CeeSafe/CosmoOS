@@ -1650,6 +1650,26 @@ unsafe fn infoByName(name: *CChar, out: *mut netif_info) -> bool => infoFind(nam
 @export("netif_info_by_index")
 unsafe fn infoByIndex(index: u32, out: *mut netif_info) -> bool => infoFind(0 as *CChar, index, out);
 
+/// Whether there is an interface of this number.
+/// Safety: the registry's lock is taken here.
+@export("netif_known")
+unsafe fn known(index: u32) -> bool => anyWhere((n) => n.index == index);
+
+/// The first IPv4 address, in network order, of the interface of this number; 0 for none.
+/// Safety: the registry's lock is taken here.
+@export("netif_addr_of")
+unsafe fn addrOfIndex(index: u32) -> u32 {
+    var found: u32 = 0;
+    anyWhere((n) => {
+        if (n.index != index) {
+            return false;
+        }
+        found = n.ip4.addr.loadWith(LoadOrdering.Relaxed);
+        return true;
+    });
+    return found;
+}
+
 /// netif.h's netif_dump: each interface's line, then the workers'.
 /// Safety: the registry's lock is taken here.
 @export("netif_dump")

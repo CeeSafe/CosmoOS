@@ -19,6 +19,8 @@
 #include "buddy.h"
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
+
 int harness_failures;
 jmp_buf harness_panic_jmp;
 bool harness_expect_panic;
@@ -212,6 +214,30 @@ int harness_run(const struct host_test *tests, size_t count)
     }
     printf("%s: %s\n", count ? "host-test" : "host-test (no tests)", total_failures ? "FAIL" : "PASS");
     return total_failures ? 1 : 0;
+}
+
+/* What udp.c, raw.c and ipv4.c ask of files that not every test of theirs has: nothing known, nothing in the way. */
+bool netif_known(uint32_t index);
+bool ipv4_goes_by(uint32_t dst, uint32_t index);
+bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index);
+uint32_t ipv4_width(uint32_t dst, bool learnt);
+uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
+int net_via_refused(const struct net_via *via, const struct netaddr *to);
+__attribute__((weak)) bool netif_known(uint32_t index) { (void)index; return true; }
+__attribute__((weak)) bool ipv4_goes_by(uint32_t dst, uint32_t index) { (void)dst, (void)index; return true; }
+__attribute__((weak)) bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index) { (void)dst, (void)index; return true; }
+__attribute__((weak)) uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst, (void)learnt; return 1500; }
+__attribute__((weak)) uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst, (void)learnt; return 1500; }
+__attribute__((weak)) bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
+{
+    (void)local, (void)remote;
+    return false;
+}
+__attribute__((weak)) int net_via_refused(const struct net_via *via, const struct netaddr *to)
+{
+    (void)via, (void)to;
+    return 0;
 }
 
 /* rtnetlink.c's, for a test of what calls it and not of what it tells. */

@@ -4888,6 +4888,15 @@ See the [history index](README.md).
   - `test_sysfs`; `lxsysfs` in every boot.
   - Backlog LX-38 closed.
   - Report: `docs/audit/2026-12-23-sysfs-report.md`.
+- **What came with a datagram, and what became of one** (2026-12-23, `packet-info`):
+  - `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_RECVERR` and `MSG_ERRQUEUE`,
+    `IP_MTU_DISCOVER`, `IP_MTU`, `SO_TIMESTAMP` and IPv6's of each, and one
+    message's own source, limit and class (`netinfo.cee`, `lxcmsg.cee`, network
+    N36). Programs with glibc resolve names.
+  - A router's "too large" about a UDP datagram is heard over IPv4 too.
+  - `test_udp`, `test_socket`, `test_ipv4`, `test_ipv6`; `lxdgram` in every boot.
+  - Backlog NET-34, filed and closed; NET-35 opened.
+  - Report: `docs/audit/2026-12-23-packet-info-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

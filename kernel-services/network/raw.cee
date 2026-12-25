@@ -7,7 +7,7 @@
 // allocates under a spin lock with interrupts off; the next batch starts after the last id taken. A pcb travels with
 // its socket's reference: the socket's release frees it, so it lives as long as that reference.
 
-@header("kernel/net/raw.h", "kernel/socket.h", "kernel/kmalloc.h")
+@header("kernel/net/raw.h", "kernel/net/netinfo.h", "kernel/netif.h", "kernel/socket.h", "kernel/kmalloc.h")
 extern "C" {
     struct in6_addr {
         s6_addr: [u8; 16];
@@ -20,9 +20,25 @@ extern "C" {
         v6: in6_addr;
     }
     /// kernel/include/kernel/mbuf.h: the fields raw sockets write.
+    struct netif {
+        index: u32;
+    }
     struct mbuf_pkt {
         len: u32;
+        hops: u16;
+        tos: u8;
+        rcvif: *mut netif;
+        rx_ns: u64;
+        rxif: u32;
         src: netaddr;
+        dst: netaddr;
+    }
+    /// netinfo.cee's: what one message is to be sent with, over what its socket was told.
+    struct net_via {
+        src: [u32; 5];
+        ifindex: u32;
+        limit: i32;
+        tos: i32;
     }
     struct mbuf {
         data: *mut u8;
@@ -48,7 +64,10 @@ extern "C" {
     /// ip.h's header, packed: the fields delivery reads.
     struct ipv4_hdr {
         vhl: u8;
+        tos: u8;
+        ttl: u8;
         src: u32;
+        dst: u32;
     }
     struct raw_stats {
         rx_delivered: u64;
@@ -76,6 +95,11 @@ extern "C" {
     fn sock_wake(s: *mut socket);
 }
 
+extern "C" {
+    /// udp.cee: why a message may not go as `via` asks, or 0.
+    fn net_via_refused(via: *net_via, to: *netaddr) -> i32;
+}
+
 // ---- Constants (the C headers') ----
 
 /// uapi/cosmo/syscall.h.
@@ -86,6 +110,8 @@ const IP_DEFAULT_TTL: u8 = 64;
 const IPV4_HLEN: usize = 20;
 /// raw.h.
 const RAW_RXQ_MAX: u32 = 64;
+/// inet.cee's marks in mbuf_pkt.hops above the limit.
+const MARK_BITS: u16 = 0x7000;
 /// Raw sockets taken per batch of delivery.
 const DELIVER_MAX: usize = 16;
 /// kernel/errno.h.
@@ -175,10 +201,17 @@ unsafe fn pcbFree(pcb: *mut raw_pcb) {
 
 // ---- Sending and receiving ----
 
-/// raw.h's raw_sendto: `len` bytes (the ICMP message, as built) to `to`.
-/// Safety: `pcb` is a pcb raw_pcb_new made; `data` has `len` readable bytes; `to` is null or points to a netaddr.
+/// raw.h's raw_sendto.
+/// Safety: as sendVia.
 @export("raw_sendto")
-unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i32 {
+unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i32 =>
+    sendVia(pcb, data, len, to, 0 as *net_via);
+
+/// `len` bytes (the ICMP message, as built) to `to`; `via`, if not null, over what the socket was told.
+/// Safety: `pcb` is a pcb raw_pcb_new made; `data` has `len` readable bytes; `to` is null or points to a netaddr; `via`
+/// is null or live.
+@export("raw_sendto_via")
+unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32 {
     if (to.isNull()) {
         return -EDESTADDRREQ;
     }
@@ -192,7 +225,16 @@ unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i3
     if (len > 65535 - IPV4_HLEN) {
         return -EMSGSIZE;
     }
-    let src = ipv4_source_for(t.v4);
+    var src: u32 = 0;
+    if (!via.isNull()) {
+        let refused = net_via_refused(via, to);
+        if (refused != 0) {
+            return refused;
+        }
+        let v = Ptr.toBorrow(via);
+        src = if (v.src[0] != 0) v.src[1] else 0;
+    }
+    src = if (src != 0) src else ipv4_source_for(t.v4);
     if (src == 0) {
         return -ENETUNREACH;
     }
@@ -209,6 +251,11 @@ unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i3
         return rc;
     }
     net_use_mark(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, m, false);
+    if (!via.isNull()) {
+        let v = Ptr.toBorrow(via);
+        mb.pkt.hops = if (v.limit >= 0) (mb.pkt.hops & MARK_BITS) | (truncate<u16>(v.limit) + 1) else mb.pkt.hops;
+        mb.pkt.tos = if (v.tos >= 0) truncate<u8>(v.tos) else mb.pkt.tos;
+    }
     count(borrow TX);
     return ipv4_output(m, src, t.v4, Ptr.toBorrow(pcb as *raw_pcb).proto, IP_DEFAULT_TTL);
 }
@@ -236,6 +283,17 @@ unsafe fn deliver(m: *mbuf, iph: *ipv4_hdr, hlen: u32, pcb: *mut raw_pcb, sock: 
     from.port = 0;
     from.v6.s6_addr = [0; 16];
     from.v4 = Ptr.toBorrow(iph).src;
+    let h = Ptr.toBorrow(iph);
+    let to = Ptr.toBorrowMut(borrow mut cb.pkt.dst as *mut netaddr);
+    to.family = AF_INET;
+    to.port = 0;
+    to.v6.s6_addr = [0; 16];
+    to.v4 = h.dst;
+    cb.pkt.hops = h.ttl as u16;
+    cb.pkt.tos = h.tos;
+    let nif = Ptr.toBorrow(m).pkt.rcvif;
+    cb.pkt.rxif = if (nif.isNull()) 0 else Ptr.toBorrow(nif as *netif).index;
+    cb.pkt.rx_ns = Ptr.toBorrow(m).pkt.rx_ns;
     let p = Ptr.toBorrowMut(pcb);
     if (mbufq_enqueue(borrow mut p.rxq as *mut mbufq, c)) {
         count(borrow RX_DELIVERED);

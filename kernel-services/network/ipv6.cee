@@ -282,6 +282,36 @@ unsafe fn sourceFor(dst: *in6_addr, src: *mut in6_addr) {
 /// Whether an address means something beyond a link: neither link-local nor a group of the link's or the host's.
 fn reachesFar(a: Slice<u8>) -> bool => !isLinkLocal(a) && !(isMulticast(a) && (a[1] & 0xf) <= 2);
 
+/// Whether what goes to `dst` leaves by interface `index`, or is for this host.
+/// Safety: `dst` points to an address; the route's interface is referenced until it is put.
+@export("ipv6_goes_by")
+unsafe fn goesBy(dst: *in6_addr, index: u32) -> bool {
+    let nif = route(dst);
+    if (nif.isNull()) {
+        return false;
+    }
+    let yes = Ptr.toBorrow(nif).index == index || (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0;
+    put(nif);
+    return yes;
+}
+
+/// What a packet to `dst` may carry whole: by the interface and what its link's router said, and, with `learnt`, by
+/// what has been heard of the way; the least there may be where there is none.
+/// Safety: as goesBy.
+@export("ipv6_width")
+unsafe fn width(dst: *in6_addr, learnt: bool) -> u32 {
+    let nif = route(dst);
+    if (nif.isNull()) {
+        return IPV6_MTU_MIN;
+    }
+    let mtu = Ptr.toBorrow(nif).mtu.loadWith(LoadOrdering.Relaxed);
+    let said = addr6_link_mtu(Ptr.toBorrow(nif).index);
+    put(nif);
+    let near = if (said != 0 && said < mtu) said else mtu;
+    let far = if (learnt) ipv6_pmtu_learnt(dst) else 0;
+    return if (far != 0 && far < near) far else near;
+}
+
 // ---- Output ----
 
 /// Safety: ip.h's contract: `m` is a packet the caller hands over; `src`, if not NULL, and `dst` point to addresses.
@@ -358,11 +388,14 @@ unsafe fn outputBy(
 }
 
 /// What the packet's socket asked its headers to carry, taken off it: the TTL or hop limit, `limit` where it asked for
-/// none, and the TOS or traffic class above it.
+/// none; the TOS or traffic class above it; and above that how a packet too large for the way is treated, as
+/// ipv4.cee's `manner` has it.
 /// Safety: `m` is a packet of the caller's.
 unsafe fn markOf(m: *mut mbuf, limit: u8) -> u32 {
     let p = Ptr.toBorrowMut(m);
-    let mark = ((p.pkt.tos as u32) << 8) | (if (p.pkt.hops != 0) (p.pkt.hops as u32 - 1) & 0xff else limit as u32);
+    let asked = p.pkt.hops as u32 & 0xfff;
+    let mark = ((p.pkt.hops as u32 >> 12) << 16) | ((p.pkt.tos as u32) << 8) |
+        (if (asked != 0) (asked - 1) & 0xff else limit as u32);
     p.pkt.hops = 0; // over loopback the packet comes back in, and may be sent on as an answer
     p.pkt.tos = 0;
     return mark;
@@ -467,8 +500,8 @@ unsafe fn cut(
 }
 
 /// The header in front of `packet`, then out through the loopback or through neighbour discovery and Ethernet. What the
-/// interface, or a smaller path MTU learnt, cannot take whole goes in fragments, TCP's segments apart: those are
-/// refused, and TCP cuts its data anew.
+/// interface, or a smaller path MTU learnt, cannot take whole goes in fragments, but for TCP's segments and what its
+/// socket will not have cut: those are refused, and TCP cuts its data anew.
 /// Safety: `nif` is referenced by the caller; `source` points to the address chosen; the rest as ipv6_output.
 unsafe fn outputOn(
     nif: *mut netif,
@@ -486,13 +519,14 @@ unsafe fn outputOn(
         limit = if (said != 0 && said < limit) said else limit;
     }
     let loopback = (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0;
-    if (length > 65535 || (proto == IPPROTO_TCP && total > limit as u64)) {
-        m_freem(packet);
-        return -EMSGSIZE;
-    }
-    if (proto != IPPROTO_TCP && total > IPV6_MTU_MIN as u64 && !loopback) {
+    let how = (mark >> 16) ^ 1; // IPV6_MTU_DISCOVER's numbers
+    if (proto != IPPROTO_TCP && how <= 2 && total > IPV6_MTU_MIN as u64 && !loopback) {
         let learnt = ipv6_pmtu_learnt(dst);
         limit = if (learnt != 0 && learnt < limit) learnt else limit;
+    }
+    if (length > 65535 || ((proto == IPPROTO_TCP || (how >= 2 && how <= 4)) && total > limit as u64)) {
+        m_freem(packet);
+        return -EMSGSIZE;
     }
     var m = packet;
     if (total > limit as u64) {

@@ -282,6 +282,15 @@ then `lxnetlink: ok`; on Linux too, in a network of its own.
 `lxsysfs: ok`; on Linux too
 ([/sys](../../kernel-services/filesystem/sysfs/testing.md)).
 
+`lxdgram` (`tests/linux/lxdgram.c`) asks what came with a datagram and what became
+of one: `came` and `came6` (the address and interface, the limit, the class, the
+time; IPv4's on a socket for both), `room` (a control buffer too small, cut where
+Linux cuts), `sends` and `sends6` (one message's own source, limit and class, and
+what is refused), `failed` and `failed6` (a refusal read from the error queue with
+the packet's bytes, connected or not) and `whole` (`IP_MTU_DISCOVER`, `IP_MTU`),
+then `lxdgram: ok`; on Linux 6.18 too, where the three about IPv6 have not run: the
+machine at hand has none, and they follow Linux's source.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

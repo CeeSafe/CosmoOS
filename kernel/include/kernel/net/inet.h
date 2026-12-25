@@ -74,8 +74,8 @@ void netaddr_map(struct netaddr *a);
 struct net_use {
     uint32_t uid;
     uint8_t dual, addr, port;
-    uint8_t tos, tclass;       /* what its packets carry: IP_TOS and IPV6_TCLASS, */
-    uint32_t ttl, hops;        /* and 1 + IP_TTL and IPV6_UNICAST_HOPS, 0 for the default */
+    uint8_t tos, tclass, pmtu, pmtu6;   /* what its packets carry: IP_TOS and IPV6_TCLASS, how a large one is treated, */
+    uint32_t ttl, hops, wants; /* and 1 + IP_TTL and IPV6_UNICAST_HOPS, 0 for the default; what its program asked to be told (netinfo.cee) */
 };
 /* Those four options; -ENOPROTOOPT for another, -EINVAL for a value out of range. And the marks onto a packet. */
 int net_use_setopt(struct net_use *use, int level, int opt, int64_t value);

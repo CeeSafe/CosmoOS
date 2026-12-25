@@ -31,48 +31,48 @@ HOST_CRYPTO_SRCS := $(HOST_COMMON_SRCS) kernel/security/sha512.c kernel/security
 HOST_RELSIG_SRCS := $(HOST_COMMON_SRCS) kernel/security/sha512.c kernel/security/ed25519.c userland/system/relsig.c tests/host/test_relsig.c
 HOST_MODELF_SRCS := $(HOST_COMMON_SRCS) kernel/module/modelf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_modelf.c
 HOST_COSMOFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/cosmofs/cfsparse.c kernel/core/crc32c.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cosmofs.c
-HOST_NETIF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netif.c kernel-services/network/mbuf.c \
+HOST_NETIF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netif.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netif.c
-HOST_MBUF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/mbuf.c kernel/ceesafe/ceesafe_rt_core.c \
+HOST_MBUF_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_mbuf.c
-HOST_LOOPBACK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/loopback.c kernel-services/network/mbuf.c \
+HOST_LOOPBACK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/loopback.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_loopback.c
-HOST_ETHER_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ether.c kernel-services/network/mbuf.c \
+HOST_ETHER_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ether.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_ether.c
-HOST_ARP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/arp.c kernel-services/network/mbuf.c \
+HOST_ARP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/arp.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_arp.c
-HOST_ND_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nd.c kernel-services/network/mbuf.c \
+HOST_ND_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nd.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_nd.c
 HOST_DISKID_SRCS := $(HOST_COMMON_SRCS) drivers/storage/diskid.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_diskid.c
 HOST_IPV6_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv6.c kernel-services/network/icmp6.c \
-	kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
+	kernel-services/network/ipfrag.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_ipv6.c
 HOST_ADDR6_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/addr6.c kernel-services/network/ipv6.c \
-	kernel-services/network/icmp6.c kernel-services/network/nd.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
+	kernel-services/network/icmp6.c kernel-services/network/nd.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_addr6.c
-HOST_IPV4_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv4.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
+HOST_IPV4_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv4.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_ipv4.c
-HOST_UDP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/udp.c kernel-services/network/mbuf.c \
+HOST_UDP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/udp.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel-services/network/inet.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_udp.c
 HOST_SYSFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/sysfs/sysfs.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_sysfs.c
 HOST_NETLINK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netlink.c kernel-services/network/rtnetlink.c \
-	kernel-services/network/mbuf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netlink.c
-HOST_RAW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/raw.c kernel-services/network/mbuf.c \
+	kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netlink.c
+HOST_RAW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/raw.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/inet.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_raw.c
-HOST_FW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/fw.c kernel-services/network/mbuf.c \
+HOST_FW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/fw.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_fw.c
-HOST_NAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nat.c kernel-services/network/mbuf.c \
+HOST_NAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nat.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_nat.c
 HOST_SOCKET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/inet.c kernel-services/network/socket.c kernel-services/network/socket_floor.c \
-	kernel-services/network/mbuf.c \
+	kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_socket.c
 # TCP over the TCP fuzz target's host (tests/fuzz/shim_net.c) and the rest of the stack as the kernel's.
 HOST_TCP_SRCS := $(HOST_COMMON_SRCS) tests/fuzz/shim_net.c kernel-services/network/ether.c kernel-services/network/arp.c \
@@ -81,7 +81,7 @@ HOST_TCP_SRCS := $(HOST_COMMON_SRCS) tests/fuzz/shim_net.c kernel-services/netwo
 	kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c kernel-services/network/tcp_ring.c \
 	kernel-services/network/tcp_ranges.c \
 	kernel-services/network/tcp_floor.c kernel-services/network/nat.c kernel-services/network/fw.c \
-	kernel-services/network/mbuf.c kernel-services/network/cksum.c kernel-services/network/inet.c \
+	kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel-services/network/cksum.c kernel-services/network/inet.c \
 	kernel-services/network/dhcp.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_tcp.c
 # TCP's two ends over a link of the test's: the same host.
@@ -92,7 +92,7 @@ HOST_DHCP_SRCS := $(filter-out tests/host/test_tcp.c,$(HOST_TCP_SRCS)) tests/hos
 HOST_TAPSVC_SRCS := $(filter-out tests/host/test_dhcp.c,$(HOST_DHCP_SRCS)) kernel-services/network/tapsvc.c \
 	tests/host/test_tapsvc.c
 # The tap and its devices alone, over real mbufs: everything else is the test's.
-HOST_TAP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/tap.c kernel-services/network/mbuf.c \
+HOST_TAP_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/tap.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_tap.c
 # /proc/net's renderer alone: the listings and the allocator are the test's.
 HOST_PROCNET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/procnet.c kernel-services/network/procnet_floor.c kernel/core/printf.c kernel/ceesafe/ceesafe_rt_core.c \

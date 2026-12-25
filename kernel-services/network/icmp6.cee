@@ -7,7 +7,7 @@
 // could have sent: from an address of ours, and for TCP a segment still in flight (RFC 5927), for UDP a socket that is
 // there. A path MTU below IPv6's 1280 bytes is never believed (RFC 8201 §4), so what a forger can win is little.
 
-@header("kernel/net/ip.h", "kernel/net/cksum.h", "kernel/net/tcp.h", "kernel/net/udp.h")
+@header("kernel/net/ip.h", "kernel/net/cksum.h", "kernel/net/netinfo.h", "kernel/net/tcp.h", "kernel/net/udp.h")
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields ICMPv6 reads and writes.
     struct mbuf {
@@ -18,6 +18,21 @@ extern "C" {
     }
     struct mbuf_pkt {
         len: u32;
+        rx_ns: u64;
+    }
+    /// netinfo.cee's: what is said of a datagram that failed.
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
     }
     struct in6_addr {
         s6_addr: [u8; 16];
@@ -30,6 +45,7 @@ extern "C" {
     }
     /// ip.h's IPv6 header (packed: 40 bytes), read through a received copy.
     struct ipv6_hdr {
+        vtcfl: u32;
         hoplimit: u8;
         src: in6_addr;
         dst: in6_addr;
@@ -59,7 +75,14 @@ extern "C" {
     fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn tcp_pmtu_notify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
-    fn udp_error_notify(local: *netaddr, remote: *netaddr, err: i32) -> bool;
+    fn udp_error_notify(
+        local: *netaddr,
+        remote: *netaddr,
+        err: i32,
+        what: *mut net_info,
+        m: *mbuf,
+        at: u32,
+    ) -> bool;
     /// Reads the clock: callable in any context.
     @effects()
     fn clock_now_ns() -> u64;
@@ -79,6 +102,8 @@ extern "C" {
         proto: u8,
         hoplimit: u8,
     ) -> i32;
+    /// netinfo.cee: an error as an errno.
+    fn net_info_errno(six: bool, kind: u8, code: u8) -> u32;
     /// addr6.cee: a router's advertisement.
     fn addr6_input_advertisement(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
@@ -91,6 +116,8 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
 const COSMO_AF_INET6: u32 = 10;
+/// netinfo.cee's: an ICMPv6 message is where it is known from.
+const ORIGIN_ICMP6: u8 = 3;
 const ICMPV6_DEST_UNREACH: u8 = 1;
 const ICMPV6_TOO_BIG: u8 = 2;
 const ICMPV6_TIME_EXCEEDED: u8 = 3;
@@ -117,6 +144,7 @@ const PMTU_TTL_NS: u64 = 600 * 1000000000;
 /// mbuf.h's flags; errno.h's codes.
 const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
+const EMSGSIZE: i32 = 90;
 const EACCES: i32 = 13;
 const ENETUNREACH: i32 = 101;
 const ECONNREFUSED: i32 = 111;
@@ -306,6 +334,7 @@ struct QuotedFlow {
     peer: [u8; 16];
     proto: u8;
     seq: u32;
+    body: u32; // where the transport's data begins in the message
 }
 
 /// Null unless the quote is the start of a packet this host could have sent, up to the transport's first 8 bytes.
@@ -336,14 +365,44 @@ unsafe fn quotedFlow(m: *mut mbuf) -> QuotedFlow? {
         peer: peer,
         proto: proto,
         seq: truncate<u32>(l4 >> 32),
+        body: ICMP_HLEN + at + 8,
     };
+}
+
+/// Tells the UDP socket whose flow `f` is what ICMPv6 message `m` says of it; `err` to one connected, and all of it to
+/// a program that asked. True if one took it.
+/// Safety: as quotedFlow; `ip6` is the message's own header.
+unsafe fn tell(m: *mut mbuf, ip6: *ipv6_hdr, f: borrow QuotedFlow, err: i32, last: u32) -> bool {
+    let ic = Slice.fromRaw(Ptr.toBorrow(m).data as *u8, ICMP_HLEN as usize);
+    let h = Ptr.toBorrow(ip6);
+    let src = h.src.s6_addr[..];
+    var words = [0u64; 9]; // a struct net_info
+    let what = borrow mut words as *mut [u64; 9] as *mut net_info;
+    let w = Ptr.toBorrowMut(what);
+    w.from = [COSMO_AF_INET6, word(src, 0), word(src, 4), word(src, 8), word(src, 12)];
+    w.rx_ns = Ptr.toBorrow(m).pkt.rx_ns;
+    w.err = net_info_errno(true, ic[0], ic[1]);
+    w.info = last;
+    w.ttl = h.hoplimit;
+    w.tos = truncate<u8>((h.vtcfl & 0xf) << 4 | ((h.vtcfl >> 12) & 0xf));
+    w.origin = ORIGIN_ICMP6;
+    w.kind = ic[0];
+    w.code = ic[1];
+    return udp_error_notify(
+        borrow f.local as *[u32; 5] as *netaddr,
+        borrow f.remote as *[u32; 5] as *netaddr,
+        err,
+        what,
+        m as *mbuf,
+        f.body,
+    );
 }
 
 /// Packet too big (RFC 8201): remembered once TCP confirms that the quoted segment is one of ours still in flight, or,
 /// for a datagram, that the socket it says it came from is there. Unlike IPv4's routers, IPv6's never cut a packet, so
 /// a datagram's sender must learn it or lose every one.
-/// Safety: as quotedFlow; `mtu` is the header's second word.
-unsafe fn tooBig(m: *mut mbuf, mtu: u32) {
+/// Safety: as quotedFlow; `ip6` is the message's own header, `mtu` the ICMPv6 header's second word.
+unsafe fn tooBig(m: *mut mbuf, ip6: *ipv6_hdr, mtu: u32) {
     count(borrow TOO_BIG_RCVD);
     if (mtu < IPV6_MTU_MIN) {
         return; // no IPv6 link takes less
@@ -357,13 +416,16 @@ unsafe fn tooBig(m: *mut mbuf, mtu: u32) {
     let told = truncate<u16>(if (mtu > 65535) 65535 else mtu);
     if (if (f.proto == IPPROTO_TCP) tcp_pmtu_notify(local, remote, f.seq, told) else udp_has_socket(local, remote)) {
         record(borrow f.peer, mtu);
+        if (f.proto == IPPROTO_UDP) {
+            tell(m, ip6, borrow f, -EMSGSIZE, mtu);
+        }
     }
 }
 
 /// Any other error, for a flow of this host's: only a connected UDP socket takes one. TCP keeps its verdict from the
 /// segments themselves (RFC 5927).
-/// Safety: as quotedFlow.
-unsafe fn failed(m: *mut mbuf, kind: u8, code: u8) {
+/// Safety: as quotedFlow; `ip6` is the message's own header, `last` the ICMPv6 header's second word.
+unsafe fn failed(m: *mut mbuf, ip6: *ipv6_hdr, kind: u8, code: u8, last: u32) {
     let f = match (quotedFlow(m)) {
         Some(v) => v,
         null => { return; }
@@ -383,7 +445,7 @@ unsafe fn failed(m: *mut mbuf, kind: u8, code: u8) {
             err = -EACCES;
         }
     }
-    if (udp_error_notify(borrow f.local as *[u32; 5] as *netaddr, borrow f.remote as *[u32; 5] as *netaddr, err)) {
+    if (tell(m, ip6, borrow f, err, last)) {
         count(borrow ERRORS_DELIVERED);
     }
 }
@@ -438,9 +500,9 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
         addr6_input_advertisement(nif, m, ip6);
     } else {
         if (kind == ICMPV6_TOO_BIG) {
-            tooBig(m, be32(ic, 4));
+            tooBig(m, ip6, be32(ic, 4));
         } else if (kind == ICMPV6_DEST_UNREACH || kind == ICMPV6_TIME_EXCEEDED || kind == ICMPV6_PARAM_PROBLEM) {
-            failed(m, kind, ic[1]);
+            failed(m, ip6, kind, ic[1], be32(ic, 4));
         }
         m_freem(m);
     }

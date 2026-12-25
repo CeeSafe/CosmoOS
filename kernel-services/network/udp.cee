@@ -8,7 +8,14 @@
 // family, the port, and the address as the 16 bytes of v6, which the union's v4 shares. One this file builds is a
 // local array of five words, its C size. The UDP header is bytes.
 
-@header("kernel/net/udp.h", "kernel/net/cksum.h", "kernel/netif.h", "kernel/random.h", "kernel/socket.h")
+@header(
+    "kernel/net/udp.h",
+    "kernel/net/cksum.h",
+    "kernel/net/netinfo.h",
+    "kernel/netif.h",
+    "kernel/random.h",
+    "kernel/socket.h",
+)
 extern "C" {
     struct in6_addr {
         s6_addr: [u8; 16];
@@ -23,7 +30,12 @@ extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields UDP reads and writes.
     struct mbuf_pkt {
         len: u32;
+        hops: u16;
+        tos: u8;
+        rx_ns: u64;
+        rxif: u32;
         src: netaddr;
+        dst: netaddr;
     }
     struct mbuf {
         data: *mut u8;
@@ -39,15 +51,41 @@ extern "C" {
         port: AtomicU8;
         tos: AtomicU8;
         tclass: AtomicU8;
+        pmtu: AtomicU8;
+        pmtu6: AtomicU8;
         ttl: AtomicU32;
         hops: AtomicU32;
+        wants: AtomicU32;
+    }
+    /// netinfo.cee's: what was said of a datagram that failed, and what one is to be sent with.
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
+    }
+    struct net_via {
+        src: [u32; 5];
+        ifindex: u32;
+        limit: i32;
+        tos: i32;
     }
     struct socket;
-    struct netif;
+    struct netif {
+        index: u32;
+    }
     struct udp_pcb {
         local: netaddr;
         remote: netaddr;
         rxq: mbufq;
+        errq: mbufq;
         sock: *mut socket;
         link: list_node;
         rx_dropped: u64;
@@ -56,10 +94,14 @@ extern "C" {
     /// ip.h's headers, packed: the fields UDP reads.
     struct ipv4_hdr {
         vhl: u8;
+        tos: u8;
+        ttl: u8;
         src: u32;
         dst: u32;
     }
     struct ipv6_hdr {
+        vtcfl: u32;
+        hoplimit: u8;
         src: in6_addr;
         dst: in6_addr;
     }
@@ -92,6 +134,7 @@ extern "C" {
     fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_adj(m: *mut mbuf, n: i32);
+    fn m_copydata(m: *mbuf, off: u32, len: u32, out: *mut void) -> bool;
     fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
     fn cksum_fold(sum: u32) -> u16;
     fn cksum_pseudo4(src: u32, dst: u32, proto: u8, len: u16) -> u32;
@@ -119,6 +162,14 @@ extern "C" {
 extern "C" {
     /// icmp6.cee: an error about a packet with its fixed header in the first mbuf, which stays the caller's.
     fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
+    /// netif.cee: whether there is an interface of this number.
+    fn netif_known(index: u32) -> bool;
+    /// ipv4.cee's and ipv6.cee's: whether what goes to `dst` leaves by that interface, or stays here; and what one
+    /// packet there may carry, by the interface alone or by what has been learnt of the way too.
+    fn ipv4_goes_by(dst: u32, index: u32) -> bool;
+    fn ipv6_goes_by(dst: *in6_addr, index: u32) -> bool;
+    fn ipv4_width(dst: u32, learnt: bool) -> u32;
+    fn ipv6_width(dst: *in6_addr, learnt: bool) -> u32;
 }
 
 // ---- Constants (the C headers') ----
@@ -134,6 +185,15 @@ const ICMP_UNREACH_PORT: u8 = 3;
 const M_BCAST: u32 = 4;
 const M_CSUM_OK: u32 = 16;
 const M_FW_QUIET: u32 = 32;
+/// inet.cee's marks in mbuf_pkt.hops above the limit: how a packet too large for the way is treated.
+const MARK_BITS: u16 = 0x7000;
+/// netinfo.cee's: a program that asked for the errors of IPv4, of IPv6; and this host's own word as where one is from.
+const WANT_ERR4: u32 = 32;
+const WANT_ERR6: u32 = 512;
+const ORIGIN_LOCAL: u8 = 1;
+/// The most that wait for a program to read them, and the most of a packet's own bytes with each.
+const ERRQ_MAX: u32 = 64;
+const QUOTE_MOST: u32 = 1200;
 /// udp.h.
 const UDP_HLEN: u32 = 8;
 const IPV6_HLEN: u32 = 40;
@@ -144,6 +204,7 @@ const EPHEMERAL_LO: u32 = 49152;
 const EPHEMERAL_HI: u32 = 65535;
 /// kernel/errno.h.
 const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const EMSGSIZE: i32 = 90;
 const EAFNOSUPPORT: i32 = 97;
@@ -194,6 +255,8 @@ unsafe fn linkAfter(node: *mut list_node) -> *mut list_node => Ptr.toBorrow(node
 unsafe fn ofLink(node: *mut list_node) -> *mut udp_pcb => containerOf(node, offsetOf<udp_pcb>(link)) as *mut udp_pcb;
 
 // ---- Bytes and addresses ----
+
+fn swap32(v: u32) -> u32 => ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24);
 
 fn putBe16(b: SliceMut<u8>, at: usize, v: u32) {
     b[at] = truncate<u8>(v >> 8);
@@ -248,10 +311,14 @@ unsafe fn pcbInit(pcb: *mut udp_pcb, family: u16) -> i32 {
     p.use_.port.storeWith(0, StoreOrdering.Relaxed);
     p.use_.tos.storeWith(0, StoreOrdering.Relaxed);
     p.use_.tclass.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.pmtu.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.pmtu6.storeWith(0, StoreOrdering.Relaxed);
     p.use_.ttl.storeWith(0, StoreOrdering.Relaxed);
     p.use_.hops.storeWith(0, StoreOrdering.Relaxed);
+    p.use_.wants.storeWith(0, StoreOrdering.Relaxed);
     mbufq_init(borrow mut p.rxq as *mut mbufq, 0, "udp-rxq\0".ptr as *CChar);
     mbufq_bound(borrow mut p.rxq as *mut mbufq, UDP_RCVBUF);
+    mbufq_init(borrow mut p.errq as *mut mbufq, ERRQ_MAX, "udp-errq\0".ptr as *CChar);
     List.init(borrow mut p.link as *mut list_node);
     return 0;
 }
@@ -363,6 +430,7 @@ unsafe fn unbind(pcb: *mut udp_pcb) {
     }
     spin_unlock_irqrestore(pcbsLock(), s);
     mbufq_drain(borrow mut p.rxq as *mut mbufq);
+    mbufq_drain(borrow mut p.errq as *mut mbufq);
 }
 
 /// udp.h's udp_set_remote: the peer, written under the lock input's lookup and udp_list read it under.
@@ -459,10 +527,47 @@ fn checksumField(sum: u32) -> u16 {
     return if (c == 0) 0xffff else c;
 }
 
-/// udp.h's udp_sendto: one datagram to `to`, binding an ephemeral port first if the pcb has none.
-/// Safety: `pcb` is a pcb udp_pcb_init made; `data` has `len` readable bytes; `to` points to a netaddr.
+/// udp.h's udp_sendto.
+/// Safety: as sendVia.
 @export("udp_sendto")
-unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i32 {
+unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i32 =>
+    sendVia(pcb, data, len, to, 0 as *net_via);
+
+/// 0 where a datagram may go as it asks, or why not: from an address of this host's, and by the interface the route to `to` takes,
+/// which is the one way out there is for it.
+/// Safety: both are live.
+@export("net_via_refused")
+unsafe fn mayGo(via: *net_via, to: *netaddr) -> i32 {
+    let v = Ptr.toBorrow(via);
+    let t = Ptr.toBorrow(to);
+    let four = t.family == AF_INET;
+    let src = Ptr.toBorrow(borrow v.src as *[u32; 5] as *netaddr);
+    if (v.ifindex != 0 && !netif_known(v.ifindex)) {
+        return -ENODEV;
+    }
+    if (src.family != 0) {
+        if (src.family != t.family) {
+            return -EINVAL;
+        }
+        if (four && !netif_owns_ipv4(src.v4)) {
+            return -ENETUNREACH;
+        }
+        if (!four && !netif_owns_ipv6(borrow src.v6 as *in6_addr)) {
+            return -EINVAL;
+        }
+    }
+    let goes = v.ifindex == 0 ||
+        (if (four) ipv4_goes_by(t.v4, v.ifindex) else ipv6_goes_by(borrow t.v6 as *in6_addr, v.ifindex));
+    return if (goes) 0 else -ENETUNREACH;
+}
+
+/// One datagram to `to`, binding an ephemeral port first if the pcb has none; `via`, if not null, over what the socket
+/// was told. One too large for the way, of a socket that will not have it cut, is refused, and noted for a program that
+/// asked for its errors.
+/// Safety: `pcb` is a pcb udp_pcb_init made; `data` has `len` readable bytes; `to` points to a netaddr; `via` is null
+/// or live.
+@export("udp_sendto_via")
+unsafe fn sendVia(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32 {
     let t = Ptr.toBorrow(to);
     let family = Ptr.toBorrow(pcb as *udp_pcb).local.family;
     if (!speaks(pcb, t.family)) {
@@ -473,6 +578,12 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
     }
     if (len > (65535 - UDP_HLEN) as usize) {
         return -EMSGSIZE;
+    }
+    if (!via.isNull()) {
+        let may = mayGo(via, to);
+        if (may != 0) {
+            return may;
+        }
     }
     if (Ptr.toBorrow(pcb as *udp_pcb).local.port == 0) {
         let rc = bindAny(pcb);
@@ -500,7 +611,13 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
         return rc;
     }
     net_use_mark(borrow Ptr.toBorrow(pcb as *udp_pcb).use_ as *net_use, m, t.family != AF_INET);
-    let local = borrow Ptr.toBorrow(pcb as *udp_pcb).local as *netaddr;
+    var local = borrow Ptr.toBorrow(pcb as *udp_pcb).local as *netaddr;
+    if (!via.isNull()) {
+        let v = Ptr.toBorrow(via);
+        mb.pkt.hops = if (v.limit >= 0) (mb.pkt.hops & MARK_BITS) | (truncate<u16>(v.limit) + 1) else mb.pkt.hops;
+        mb.pkt.tos = if (v.tos >= 0) truncate<u8>(v.tos) else mb.pkt.tos;
+        local = if (v.src[0] != 0) borrow v.src as *[u32; 5] as *netaddr else local;
+    }
     if (t.family == AF_INET) {
         let src = if (netaddr_is_unspecified(local)) ipv4_source_for(t.v4) else Ptr.toBorrow(local).v4;
         if (src == 0) {
@@ -515,7 +632,7 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
         );
         putNative16(h, 6, checksumField(sum));
         count(borrow TX);
-        return ipv4_output(m, src, t.v4, IPPROTO_UDP, IP_DEFAULT_TTL);
+        return noted(pcb, to, ipv4_output(m, src, t.v4, IPPROTO_UDP, IP_DEFAULT_TTL));
     }
     var chosen: [u8; 16] = [0; 16];
     let srcAt = borrow mut chosen as *mut [u8; 16] as *mut in6_addr;
@@ -541,7 +658,7 @@ unsafe fn sendTo(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i3
     );
     putNative16(h, 6, checksumField(sum));
     count(borrow TX);
-    return ipv6_output(m, src, borrow t.v6 as *in6_addr, IPPROTO_UDP, IP_DEFAULT_TTL);
+    return noted(pcb, to, ipv6_output(m, src, borrow t.v6 as *in6_addr, IPPROTO_UDP, IP_DEFAULT_TTL));
 }
 
 /// udp.h's udp_recv: one queued datagram, or null; its pkt.src is the sender.
@@ -588,24 +705,115 @@ unsafe fn lookup(dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_
     return best;
 }
 
+/// What was said of a datagram as it waits in `errq`: the record, then what of the datagram's own bytes there is, `m`
+/// from `at` on. Null without memory.
+/// Safety: `what` is live; `m` is null or a packet.
+unsafe fn faultPacket(what: *net_info, m: *mbuf, at: u32) -> *mut mbuf {
+    let size = truncate<u32>(layoutOf<net_info>().size);
+    let whole = if (m.isNull()) 0 else Ptr.toBorrow(m).pkt.len;
+    let left = if (whole > at) whole - at else 0;
+    let n = if (left < QUOTE_MOST) left else QUOTE_MOST;
+    let e = m_getcl();
+    if (!e.isNull()) {
+        let b = Ptr.toBorrowMut(e);
+        SliceMut.fromRaw(b.data, size as usize).copyFrom(Slice.fromRaw(what as *u8, size as usize));
+        b.len = size + n;
+        b.pkt.len = size + n;
+        if (n != 0 && !m_copydata(m, at, n, b.data.add(size as usize) as *mut void)) {
+            b.len = size;
+            b.pkt.len = size;
+        }
+    }
+    return e;
+}
+
+/// Whether the program of `pcb` asked for the errors that packets to `remote`'s family draw.
+/// Safety: both are live.
+unsafe fn asked(pcb: *mut udp_pcb, remote: *netaddr) -> bool {
+    let bit = if (Ptr.toBorrow(remote).family == AF_INET) WANT_ERR4 else WANT_ERR6;
+    return (Ptr.toBorrow(pcb as *udp_pcb).use_.wants.loadWith(LoadOrdering.Relaxed) & bit) != 0;
+}
+
+/// Whether `pcb` will not have its datagrams to `remote`'s family cut: IP_PMTUDISC_DO, _PROBE and _INTERFACE.
+/// Safety: both are live.
+unsafe fn staysWhole(pcb: *mut udp_pcb, remote: *netaddr) -> bool {
+    let u = borrow Ptr.toBorrow(pcb as *udp_pcb).use_;
+    let how = (if (Ptr.toBorrow(remote).family == AF_INET) borrow u.pmtu else borrow u.pmtu6).loadWith(
+        LoadOrdering.Relaxed,
+    ) ^ 1;
+    return how >= 2 && how <= 4;
+}
+
 /// udp.h's udp_error_notify: an ICMP error quoting one of this host's flows becomes the pending error of the socket
-/// connected on that four-tuple, which is woken; true if one took it. Only a connected pcb qualifies (RFC 5927).
-/// Safety: `local` and `remote` point to netaddrs.
+/// connected on that four-tuple, which is woken; true if one took it. Only a connected pcb qualifies (RFC 5927), unless
+/// its program asked for the errors of what it sends, whoever it sends it to: then `what` waits for it too, with the
+/// bytes of `m` from `at` on, and is the error. `err` 0 is no news to any other; nor is -EMSGSIZE, unless its datagrams
+/// are not to be cut.
+/// Safety: `local` and `remote` point to netaddrs; `what` is live; `m` is a packet.
 @export("udp_error_notify")
-unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
+unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32, what: *mut net_info, m: *mbuf, at: u32) -> bool {
+    copyAddr(borrow mut Ptr.toBorrowMut(what).dst as *mut [u32; 5] as *mut netaddr, remote);
+    let e = faultPacket(what as *net_info, m, at); // before the lock, though few need it
+    var given = false;
+    var word: i32 = 0;
     let s = spin_lock_irqsave(pcbsLock());
-    let pcb = lookup(local, remote, true);
+    let pcb = lookup(local, remote, false);
+    if (!pcb.isNull()) {
+        if (asked(pcb, remote)) {
+            word = 0 - truncate<i32>(Ptr.toBorrow(what as *net_info).err);
+            given = !e.isNull();
+            if (given) {
+                mbufq_enqueue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq, e); // or freed, too many waiting
+            }
+        } else if (Ptr.toBorrow(pcb as *udp_pcb).remote.port != 0 && (err != -EMSGSIZE || staysWhole(pcb, remote))) {
+            word = err;
+        }
+    }
     // Held across the unlock: a release takes the pcb off the list under the lock, and frees the socket after its last
     // wake (design.md, "UDP").
-    let sock = if (pcb.isNull()) 0 as *mut socket else sock_wake_ref(Ptr.toBorrow(pcb as *udp_pcb).sock);
+    let sock = if (word == 0) 0 as *mut socket else sock_wake_ref(Ptr.toBorrow(pcb as *udp_pcb).sock);
     spin_unlock_irqrestore(pcbsLock(), s);
+    if (!given && !e.isNull()) {
+        m_freem(e);
+    }
     if (sock.isNull()) {
         return false;
     }
-    sock_set_error(sock, err); // wakes; invariant N21
+    sock_set_error(sock, word); // wakes; invariant N21
     sock_wake_unref(sock);
     return true;
 }
+
+/// The answer of a send to `to`; of one refused for its size, a program that asked for its errors is told the way's
+/// width too.
+/// Safety: `pcb` is a live pcb, whose socket the caller holds; `to` points to a netaddr.
+unsafe fn noted(pcb: *mut udp_pcb, to: *netaddr, rc: i32) -> i32 {
+    if (rc != -EMSGSIZE || !asked(pcb, to)) {
+        return rc;
+    }
+    let t = Ptr.toBorrow(to);
+    let u = borrow Ptr.toBorrow(pcb as *udp_pcb).use_;
+    let learnt = (if (t.family == AF_INET) borrow u.pmtu else borrow u.pmtu6).loadWith(LoadOrdering.Relaxed) ^ 1 <= 2;
+    var words = [0u64; 9]; // a struct net_info
+    let what = borrow mut words as *mut [u64; 9] as *mut net_info;
+    let w = Ptr.toBorrowMut(what);
+    w.err = truncate<u32>(EMSGSIZE);
+    w.info = if (t.family == AF_INET) ipv4_width(t.v4, learnt) else ipv6_width(borrow t.v6 as *in6_addr, learnt);
+    w.origin = ORIGIN_LOCAL;
+    copyAddr(borrow mut w.dst as *mut [u32; 5] as *mut netaddr, to);
+    let e = faultPacket(what as *net_info, 0 as *mbuf, 0);
+    if (!e.isNull()) {
+        mbufq_enqueue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq, e);
+        sock_wake(Ptr.toBorrow(pcb as *udp_pcb).sock);
+    }
+    return rc;
+}
+
+/// The oldest thing said of a datagram that failed, or null: a struct net_info, then the datagram's own bytes.
+/// Safety: `pcb` is a pcb udp_pcb_init made.
+@export("udp_recv_error")
+unsafe fn recvError(pcb: *mut udp_pcb) -> *mut mbuf =>
+    mbufq_dequeue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq);
 
 /// Whether a socket is bound to `local`, and connected to nobody else than `remote`: what a "packet too big" about a
 /// datagram must name before it is believed (icmp6.cee).
@@ -699,6 +907,18 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     var sock = 0 as *mut socket;
     if (!pcb.isNull()) {
         let p = Ptr.toBorrowMut(pcb);
+        // What its program may ask for besides (net_info_of): nothing below reads these again.
+        copyAddr(borrow mut mb.pkt.dst as *mut netaddr, dst as *netaddr);
+        mb.pkt.rxif = if (nif.isNull()) 0 else Ptr.toBorrow(nif as *netif).index;
+        if (ip4.isNull()) {
+            let six = Ptr.toBorrow(ip6);
+            mb.pkt.hops = six.hoplimit as u16;
+            mb.pkt.tos = truncate<u8>(swap32(six.vtcfl) >> 20);
+        } else {
+            let four = Ptr.toBorrow(ip4);
+            mb.pkt.hops = four.ttl as u16;
+            mb.pkt.tos = four.tos;
+        }
         if (mbufq_enqueue(borrow mut p.rxq as *mut mbufq, m)) {
             // The wake happens after the unlock; hold the socket across it. Its release takes the pcb off the list
             // under the lock, and frees the socket after its last wake (design.md, "UDP").

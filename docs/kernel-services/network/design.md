@@ -814,6 +814,52 @@ segments themselves give. The path-MTU case is the exception that proves
 the shape: it changes nothing unless `tcp_pmtu_notify` confirms a live
 connection.
 
+A program that asked for the errors of what it sends (`IP_RECVERR`,
+`IPV6_RECVERR`) is the other exception, below.
+
+### What came with a datagram, and what was said of one that failed (2026-12-23)
+
+glibc sets `IP_RECVERR` on the socket it asks a name server through, and gives
+the look-up up when that is refused: here no program with glibc could resolve a
+name. A name server or a QUIC server that listens on the wildcard address must
+know which of its addresses a datagram came to, and answer from that one.
+`traceroute` lives on the errors alone.
+
+`netinfo.cee` has the two records and the options that ask for them. A socket's
+program asks by `ksock_info_setopt`, a bit each in `struct net_use`'s `wants`:
+
+- **What came** (`struct net_info`). `udp_input` and the raw sockets' delivery
+  note on the packet they queue where it was sent (`pkt.dst`), its limit and
+  class (`pkt.hops`, `pkt.tos`, which on the way out are the marks below) and the
+  interface's number, since the interface itself may be gone when the program
+  reads. `net_info_of` copies them out as the packet is taken, or looked at.
+- **What one message asks** (`struct net_via`): a source, an interface, a limit,
+  a class, over what the socket was told. `net_via_refused` holds the source to
+  this host's own addresses. The interface must be the one the route takes: there
+  is one way to any address here, so another is `ENETUNREACH`.
+- **What failed.** The ICMP inputs hand `udp_error_notify` the error and the
+  message that quotes the datagram. For a program that asked, the record and up to
+  1200 of the datagram's bytes wait in the pcb's second queue, `errq`, 64 at most,
+  and the errno is the socket's pending error. That holds for an unconnected
+  socket too, and for errors that are no news to any other, such as a limit that
+  ran out: the program said that it wants to know what becomes of each packet, and
+  gets the packet with it. What a forger can do is then no more than one pending
+  error for a datagram whose ports it guessed. `ksock_recv_info` with
+  `MSG_ERRQUEUE`'s bit takes the oldest and never waits; the pending error goes
+  with the last of them, unless another came meanwhile (`ksock_error_delivered`'s
+  token). A socket with one waiting is ready with `IO_ERROR`.
+
+`compat/linux/lxcmsg.cee` writes all this as Linux's control messages. A native
+program is refused the options: nothing would tell it.
+
+**How a large packet is treated** (`IP_MTU_DISCOVER`, `IPV6_MTU_DISCOVER`) is a
+mark on the packet too, above the limit in `pkt.hops`, and `ipv4.cee`'s `manner`
+reads it: cut on the way if need be (0, no DF), cut here alone (1, the default),
+refused when it is wider than the way as it is known (2) or than the interface
+alone (3, 4), or cut to the interface's (5). One refused here is `EMSGSIZE`, and a
+program that asked for its errors finds this host's own word of it with the way's
+width. `IP_MTU` and `IPV6_MTU` read that width for a connected socket.
+
 ### Fragments
 
 A datagram too long for its link, or for a smaller path MTU learnt, goes
@@ -863,8 +909,11 @@ connection it cannot see), lowers `path_mss` and `mss` to `mtu − 40`
 cache is written only after that confirmation: a message the quoted
 connection does not vouch for changes nothing, so a blind sender
 cannot lower the MSS of future connections to a destination of its
-choosing for ten minutes. Quotes of other protocols are ignored (no
-consumer of the cache exists for them yet).
+choosing for ten minutes. A quote of UDP counts when the socket it names
+is there (2026-12-23), as IPv6's does: until then a datagram that fitted
+its link and not a later one was lost each time, since DF forbade the
+router to cut it and nobody heard the answer. Quotes of other protocols
+are ignored.
 `pmtu_updates` counts accepted messages.
 
 ### IPv6's headers, errors and sizes (`ipv6.cee`, `icmp6.cee`)
