@@ -4911,6 +4911,13 @@ See the [history index](README.md).
   - `test_vmxnet3`; `QEMU_NIC=vmxnet3` boots with that adapter alone.
   - Backlog DRV-28 opened.
   - Report: `docs/audit/2026-12-23-vmxnet3-report.md`.
+- **Intel's server and 2.5-gigabit adapters** (2026-12-23, `igb`):
+  - `drivers/network/igb.cee`, the module `igb`: the 82576, 82580, I350, I210,
+    I211, I225 and I226 with a twisted-pair port, one queue each way,
+    transport checksums both ways.
+  - `test_igb`; `QEMU_NIC=igb` boots with an 82576 alone.
+  - Backlog DRV-29 opened.
+  - Report: `docs/audit/2026-12-23-igb-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

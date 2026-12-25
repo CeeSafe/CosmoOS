@@ -768,6 +768,8 @@ MODULES = [
      "Realtek RTL8168/RTL8111 gigabit Ethernet (module rtl8168)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("vmxnet3", "drivers/network/vmxnet3.cee", "drivers/network/vmxnet3.c",
      "VMware's paravirtual Ethernet (module vmxnet3)", "1.0", "", "MODULE_CAP_DRIVER"),
+    ("igb", "drivers/network/igb.cee", "drivers/network/igb.c",
+     "Intel 82576 to I226 Ethernet (module igb)", "1.0", "", "MODULE_CAP_DRIVER"),
 ]
 MODULE_RUNTIME = ("ceesafe_rt_core.c", "drivers/ceesafe/ceesafe_rt_core.c")
 # The driver template (drivers/ceesafe/README.md): never built, but checked with the device API on every run but the

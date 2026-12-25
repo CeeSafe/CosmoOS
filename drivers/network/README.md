@@ -95,3 +95,40 @@ stopped queues, completions out of place, descriptors passed over, a hung transm
 and in, and every way probe can fail, with nothing left held.
 
 VMware itself has not run it yet.
+
+## igb: Intel's server and 2.5-gigabit adapters
+
+`igb.cee` is the module `igb`, written in CeeSafe on the pattern of `vmxnet3.cee`. It drives the Intel adapters that came
+after the ones `e1000e.c` knows, which most servers and small computers with Intel's network have: the 82576 and 82580,
+the I350, the I210 and I211, and the I225 and I226 (with the I220 and I221) at 2.5 Gb/s. FreeBSD has two drivers for them,
+`igb` and `igc`, whose registers and descriptors are the same in all this driver uses; what differs is the reset, where
+the PHY is, and how 2500 Mb/s is offered. The interface comes from those two and OpenBSD's `igc(4)`; the code cites the
+function each step follows.
+
+- 128 frames in flight, each copied into its own DMA buffer, and each two descriptors: a context, which says where the
+  transport header is, and the data. 256 receive descriptors with fixed buffers, each frame copied into a fresh mbuf
+  cluster. A longer frame than one buffer is dropped.
+- Transport checksums both ways (`NETIF_CAP_TXCSUM`, `NETIF_CAP_RXCSUM`): the device knows TCP's and UDP's places in a
+  header; any other is finished in software.
+- One MSI, at most 20,000 a second. A worker reads the link when the device says it changed and once a second, takes what
+  an interrupt left in the rings every 100 ms, and restarts the device after another port's reset of the whole adapter or
+  a transmit hung for 5 s.
+- The PHY is shared with the adapter's management firmware, so it is reached under their semaphore. A PHY the firmware
+  keeps is left as the adapter's settings have it, with a line in the log: it negotiates by itself.
+
+Not in it: ports wired to a fibre module, a backplane or an SGMII PHY (refused at probe), the 82575, the repair the BSDs
+make to an I210 whose PLL does not start, several queues with receive-side scaling, segmentation offload, VLAN tags in the
+descriptor, jumbo frames, flow control, Energy-Efficient Ethernet's settings, virtual functions, wake-on-LAN, and INTx (a
+machine without MSI). Backlog DRV-29.
+
+It logs at probe, for example:
+
+    igb: pci:01:00.0: I210 is eth0, MAC a0:36:9f:xx:xx:xx, MSI vector N
+    igb: eth0: link up, 1000 Mb/s, full duplex
+
+`QEMU_NIC=igb make test` runs the whole network suite over QEMU's 82576. `make host-test` runs the whole driver against a
+simulated device (`tests/host/test_igb.c`) that is each of the 27 adapters in turn, and for what QEMU's does not do: a PHY
+the firmware keeps, frames over several buffers, a hung transmitter, another port's reset, a device off the bus, the link
+out and in at every speed, and every way probe can fail, with nothing left held.
+
+No real adapter has run it yet.

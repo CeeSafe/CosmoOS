@@ -401,6 +401,13 @@ if NIC == "vmxnet3":
         r"^\[ INFO\] vmxnet3: pci:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: revision 1 is eth0, ",
         r"^\[ INFO\] vmxnet3: eth0: link up, \d+ Mb/s$",
     ]
+# And igb, for Intel's 82576 (QEMU_NIC=igb: that NIC alone).
+REQUIRED_MARKERS += [r"^\[ INFO\] module: loaded igb 1\.0 "]
+if NIC == "igb":
+    REQUIRED_MARKERS += [
+        r"^\[ INFO\] igb: pci:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: 82576 is eth0, ",
+        r"^\[ INFO\] igb: eth0: link up, 1000 Mb/s, full duplex$",
+    ]
 # The xHCI driver loads on every boot; a device enumerates when QEMU was
 # given the controller (QEMU_USB qemu or nec; docs/drivers/usb/).
 USB = os.environ.get("QEMU_USB", "qemu")
