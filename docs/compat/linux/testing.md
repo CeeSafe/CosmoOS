@@ -134,15 +134,15 @@ against musl's `libc.so`, `PT_INTERP` `/lib/ld-musl-$ARCH.so.1`, run by
   (an 8 KiB relocated table makes it at least a page) and, on x86-64, to
   libc.so's (the range musl protects; on AArch64 musl leaves the linker's
   own empty, `PAGE_SIZE` being 0 when it records it) kills a child with
-  `SIGSEGV`; an RWX `mmap` and an RWX `mprotect` of its text are
-  `EINVAL`; a second thread's `__thread` variable is its own. Prints
+  `SIGSEGV`; an RWX `mmap` is granted, an RWX `mprotect` of its own
+  text is `EACCES`; a second thread's `__thread` variable is its own. Prints
   `dynhello: ok`.
 - `dltest`: `dlopen("libdltest.so")` finds `/boot/tests/dyn/lib/
   libdltest.so` through its `RUNPATH`; `dlsym` of a function (42) and of
   data, `dlclose`; a missing library is `NULL` with `dlerror` naming it;
   `libtextrel.so` (an absolute address in `.text`, linked `-z notext`)
-  is refused, its `dlerror` printed (`dltest: libtextrel.so refused:
-  ...`); with `LD_LIBRARY_PATH` naming a shadow library (answer 7) a run
+  gets its address written and its code run (`dltest: libtextrel.so
+  relocated: 21`); with `LD_LIBRARY_PATH` naming a shadow library (answer 7) a run
   finds it, and a run with real uid 1000 and effective uid 0 (`AT_SECURE`
   1) finds the shipped one; two runs each of `dynhello addr` and `dltest
   addr` place libc.so, the executable and libdltest.so at different
@@ -260,6 +260,17 @@ told once by a listing of `/proc` while some of them end), then `lxtask: ok`; on
 Linux too. `tools/proc-listing-probe.py` proves the last against the listing
 that stopped at 256.
 
+`lxjit` (`tests/linux/lxjit.c`) writes code and runs it in memory that is
+writable and executable, as V8 and Java do: `turns` (written, run, written over
+200 times, by `mmap` and by `mprotect`, and back to each of the two alone),
+`beside` (code that writes the page next to its own), `threads` (one runs a
+page's code while another adds to the page), `fork` (each process its own code,
+from a page in either turn), `file` (a private mapping of a file; the file stays
+as it was), `shared` (one process writes, the other runs), `read` (the kernel
+writes the code) and `self` (code that writes its own page: Linux lets it, here
+it ends by `SIGSEGV` and the test says `lxjit: no page is both at once`, which
+the boot test requires), then `lxjit: ok`; on Linux too, but for that line.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow
@@ -337,7 +348,7 @@ The harness requires in self-test builds (`LINUXTEST_MARKERS`):
 | `^hello from linux abi$` | `lxhello` |
 | `^LINUXTEST: PASS$` | `lxtest` |
 | `^lxtest: auxv ok$` | the vector, `AT_SECURE`, a missing interpreter |
-| `^dynhello: ok$`, `^dltest: libtextrel\.so refused: `, `^dltest: aslr: `, `^dltest: ok$` | shared libraries (`tests/dyn/`) |
+| `^dynhello: ok$`, `^dltest: libtextrel\.so relocated: 21$`, `^dltest: aslr: `, `^dltest: ok$` | shared libraries (`tests/dyn/`) |
 | `^lxsig <mode>: <status>$` (eight lines) | `lxsig` through `rc.linux` |
 | `^hello from musl on Linux x86_64 \(pid \d+\)$` (`MUSL_MARKER`) | `hello_musl`; required only when the environment has `HAVE_MUSL=1`, which `make test` sets from `tests/linux/linux.mk` |
 | `^epoll musl: auto-removal ok$` (`EPOLL_MUSL_MARKER`) | `epoll_musl` (`tests/linux/epoll_musl.c`, built and run as `hello_musl` is): an event loop's assumption through musl's wrappers -- a pipe's reader registered in an epoll set and closed without `EPOLL_CTL_DEL` leaves the writer with `EPIPE` (`SIGPIPE` ignored), a socket pair's registered end closed leaves its peer at end-of-file, a `dup` keeps the registration until the last close (the epoll-close unit, invariant A9); then a set in a set: the outer sees the inner's member become readable and adding the outer to the inner is `ELOOP` (the epoll-callback unit) |

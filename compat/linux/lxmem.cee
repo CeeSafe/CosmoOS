@@ -6,7 +6,7 @@
 // local. The process's Linux state (struct linux_state, linux_internal.h) is syscalls.c's to make and release.
 
 @header(
-    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/object.h", "kernel/page.h", "kernel/pmm.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/object.h", "kernel/page.h", "kernel/pmm.h",
     "kernel/process.h", "kernel/shm.h", "kernel/spinlock.h", "kernel/syscall.h", "kernel/types.h", "kernel/uaccess.h",
     "kernel/vfs.h", "kernel/vmm.h", "uapi/cosmo/syscall.h", "convert.h", "linux_abi.h", "linux_internal.h",
 )
@@ -48,12 +48,10 @@ extern "C" {
     struct linux_state {
         brk_start: u64;
         brk: u64;
-        wx_logged: u32; // swapped atomically (wxRefused)
         shm_attaches: *mut lx_shm_attach;
         shm_lock: spinlock_t;
     }
     struct process {
-        pid: u32;
         cred: credentials;
         handles: handle_table;
         space: *mut vm_space;
@@ -93,6 +91,7 @@ extern "C" {
     const VM_PROT_READ: u32 = 1;
     const VM_PROT_WRITE: u32 = 2;
     const VM_PROT_EXEC: u32 = 4;
+    const VM_PROT_TURNS: u32 = 16;
     const VM_PROT_RW: u32 = 3;
     const VM_MAP_SHARED: u32 = 1;
     const VM_MAP_REPLACE: u32 = 2;
@@ -118,7 +117,6 @@ extern "C" {
     const VM_REGION_QUIESCED: u32 = 16;
     const LX_SHM_RDONLY: u32 = 0o10000;
     const LX_SHM_REMAP: u32 = 0o40000;
-    const KLOG_INFO: u32 = 1;
     const ENOMEM: i32 = 12;
     const EBADF: i32 = 9;
     const EACCES: i32 = 13;
@@ -282,29 +280,6 @@ unsafe fn brk(a: *mut syscall_args) -> i64 {
     return truncate<i64>(want);
 }
 
-/// W^X (decision 4): no page is writable and executable at once, so a mapping or a protection asking for both is
-/// -EINVAL. The one program that asks in earnest is a dynamic linker relocating a library with text relocations
-/// (musl's mprotect(PROT_READ|PROT_WRITE|PROT_EXEC) for DT_TEXTREL): its dlopen fails with EINVAL, and this line says
-/// why -- once per exec, so a program probing for RWX in a loop (a JIT) cannot flood the console and the dmesg ring
-/// (#414's review).
-///
-/// Safety: in a process's thread; `call` is terminated.
-unsafe fn wxRefused(call: *CChar) -> i64 {
-    let ls = state();
-    if (!ls.isNull()) {
-        let logged = Ptr.toBorrow(borrow mut Ptr.toBorrowMut(ls).wx_logged as *mut u32 as *AtomicU32);
-        if (logged.swapWith(1, Ordering.Relaxed) == 0) {
-            klog(
-                KLOG_INFO,
-                "linux: pid %u: %s with PROT_WRITE|PROT_EXEC refused (W^X): a library with text relocations cannot be loaded here; build it -fPIC\0".ptr as *CChar,
-                Ptr.toBorrow(process_current() as *process).pid,
-                call,
-            );
-        }
-    }
-    return -EINVAL as i64;
-}
-
 /// Linux's protection bits as the VM's, or a refusal.
 struct Prot {
     rc: i64; // 0, or what the call answers
@@ -312,17 +287,18 @@ struct Prot {
     write: bool;
 }
 
-/// Safety: in a process's thread; `call` is terminated.
-unsafe fn protOf(lxProt: u32, call: *CChar) -> Prot {
+/// Writable and executable together is granted, by turns (turn.cee): no page is both at once, which a JIT that asks
+/// for both (V8's, Java's) and a dynamic linker that relocates text cannot tell from Linux. Such memory is readable
+/// too, as on every machine Linux grants it on.
+///
+/// Safety: in a process's thread.
+unsafe fn protOf(lxProt: u32) -> Prot {
     var native: i32 = 0;
     if (lx_prot(lxProt, borrow mut native as *mut i32) < 0) {
         return Prot { rc: -EINVAL as i64, vprot: 0, write: false };
     }
     let nprot = truncate<u32>(native);
     let write = (nprot & COSMO_PROT_WRITE) != 0;
-    if (write && (nprot & COSMO_PROT_EXEC) != 0) {
-        return Prot { rc: wxRefused(call), vprot: 0, write: write };
-    }
     var vprot: u32 = 0;
     if ((nprot & COSMO_PROT_READ) != 0) {
         vprot |= VM_PROT_READ;
@@ -331,7 +307,7 @@ unsafe fn protOf(lxProt: u32, call: *CChar) -> Prot {
         vprot |= VM_PROT_WRITE;
     }
     if ((nprot & COSMO_PROT_EXEC) != 0) {
-        vprot |= VM_PROT_EXEC;
+        vprot |= if (write) VM_PROT_READ | VM_PROT_EXEC | VM_PROT_TURNS else VM_PROT_EXEC;
     }
     return Prot { rc: 0, vprot: vprot, write: write };
 }
@@ -419,7 +395,7 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
         return -EINVAL as i64;
     }
     let len = page_align_up(rawLen);
-    let pr = protOf(truncate<u32>(arg(a, 2)), "mmap\0".ptr as *CChar);
+    let pr = protOf(truncate<u32>(arg(a, 2)));
     if (pr.rc != 0) {
         return pr.rc;
     }
@@ -741,7 +717,7 @@ unsafe fn mprotect(a: *mut syscall_args) -> i64 {
     if (!is_page_aligned(addr) || len == 0) {
         return -EINVAL as i64;
     }
-    let pr = protOf(truncate<u32>(arg(a, 2)), "mprotect\0".ptr as *CChar);
+    let pr = protOf(truncate<u32>(arg(a, 2)));
     if (pr.rc != 0) {
         return pr.rc;
     }
@@ -753,8 +729,8 @@ unsafe fn mprotect(a: *mut syscall_args) -> i64 {
         return rc as i64;
     }
     // The same rule as the native door: a range made executable gets its instruction stream synchronised by the
-    // kernel, because a Linux JIT cannot do it from EL0 here either.
-    if ((pr.vprot & VM_PROT_EXEC) != 0) {
+    // kernel, for a program that did not do it itself. Memory writable too gets it at each page's turn (turn.cee).
+    if ((pr.vprot & VM_PROT_EXEC) != 0 && !pr.write) {
         vm_user_sync_icache(space(), addr, len);
     }
     return 0;

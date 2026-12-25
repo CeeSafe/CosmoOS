@@ -31,7 +31,9 @@ from every other run's, the bits that vary must lie inside the range the
 design randomises and nearly all of them must vary; the PIE's load address
 varies the same way and the ET_EXEC and native images stay at their link
 address. Every run also reports code on its stack faulting with SIGSEGV
-and a writable-and-executable mmap or mprotect refused with EINVAL.
+and a writable-and-executable mmap or mprotect: refused with EINVAL to a
+native program, granted to a Linux one, whose pages are each by turns
+(tests/linux/lxjit.c shows that none is both).
 
 Stage `priv` (operation-specific privileges, docs/kernel/security/design.md
 §1): one boot runs /boot/tests/security/priv.sh with BusyBox ash as root.
@@ -319,7 +321,7 @@ def stage_aslr(args, results):
                 if prog == "aslr-native":
                     need(out, r"^aslr: wx mmap-wx=EINVAL mprotect-wx=EINVAL$", f"{prog} run {i + 1}")
                 else:
-                    need(out, r"^aslr: wx stack-exec=SIGSEGV mmap-wx=EINVAL mprotect-wx=EINVAL$",
+                    need(out, r"^aslr: wx stack-exec=SIGSEGV mmap-wx=mapped mprotect-wx=changed$",
                          f"{prog} run {i + 1}")
             kind = runs[0].group(1)
             vals = {f: [int(r.group(k), 16) for r in runs] for f, k in (("stack", 2), ("sp", 3), ("mmap", 4),
@@ -351,7 +353,7 @@ def stage_aslr(args, results):
         b.kill()
         raise
     results.append(f"aslr: PASS in {b.elapsed():.1f}s, {RUNS} runs each: " + "; ".join(summary) +
-                   "; W^X: stack code SIGSEGV, W+X mmap/mprotect EINVAL")
+                   "; W^X: stack code SIGSEGV, W+X mmap/mprotect EINVAL to native programs, by turns to Linux ones")
 
 
 ALL_PRIVS = "mount sys_admin net proc cred device"

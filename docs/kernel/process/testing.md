@@ -910,4 +910,5 @@ each show the first line of their `/proc/self/maps` ten times, whose
 address must vary as a PIE's does. `aslr-native relro` writes to a
 constant that the start code relocated, and must end with 139. Every run also reports `stack-exec=SIGSEGV`
 (a `ret` copied to the stack and called) and `mmap-wx=EINVAL
-mprotect-wx=EINVAL` (decision 4).
+mprotect-wx=EINVAL` from the native program (decision 4), `mapped` and
+`changed` from the Linux ones, whose pages are each by turns (`lxjit`).

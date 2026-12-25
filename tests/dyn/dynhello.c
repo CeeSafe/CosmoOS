@@ -175,13 +175,13 @@ int main(int argc, char **argv)
     }
 #endif
 
-    /* W^X: no page writable and executable, by mmap or by mprotect. */
-    errno = 0;
-    CHECK(mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED &&
-          errno == EINVAL);
+    /* Memory that is writable and executable is granted, by turns
+     * (lxjit.c); the program's own text, which others run too, is not. */
+    char *wx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(wx != MAP_FAILED && munmap(wx, 4096) == 0);
     errno = 0;
     CHECK(mprotect((void *)((uintptr_t)main & ~(uintptr_t)4095), 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 &&
-          errno == EINVAL);
+          errno == EACCES);
 
     /* TLS: the main thread's copy and a second thread's are distinct. */
     pthread_t t;

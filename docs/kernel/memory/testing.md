@@ -599,3 +599,13 @@ mapping of a ramfs file, forked:
 Write faults are resolved with `vm_test_write_fault` (the handler's own
 `cow_write_locked`): no process runs these spaces. Faults taken by real
 processes after a fork are M3 PR 2's tests.
+
+## Memory by turns (`tests/host/test_turn.c`, `tests/linux/lxjit.c`)
+
+`test_turn` (`make host-test`) plays the page table and the fault handler
+around `turn.cee` and accesses one page in any order: no entry is ever
+writable and executable, no access takes more than two faults, and the bytes
+are visible to instruction fetch before every turn to run. `lxjit`, in every
+boot test, is a program that needs the memory
+([its parts](../../compat/linux/testing.md)); the last one shows on the real
+page tables that no page is both.

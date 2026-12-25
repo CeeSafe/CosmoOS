@@ -1011,3 +1011,39 @@ and limits are charged once.
 The phase-B copy runs with interrupts off for the whole parent, which is a
 latency cost proportional to its populated pages (performance work on fork
 is outside M3).
+
+## 9. Writable and executable, by turns (`turn.cee`)
+
+A just-in-time compiler writes code and runs it. Some map the memory
+writable, then ask for it to be executable instead (`mprotect`), and that
+always worked. V8 (Node) and Java's compiler ask for both at once and
+write into a page while other threads run what is in it. A Linux program may
+ask that; a native one is refused, as before.
+
+The region says writable and executable. No page table entry ever does:
+
+| A page of such a region | Its entry | What moves it on |
+|---|---|---|
+| nothing there | none | a write or a read installs it writable; so does a fetch, and then faults again |
+| its turn to be written | read, write | an instruction fetched from it faults: `vm_turn` makes its bytes visible to instruction fetch and turns it |
+| its turn to be run | read, execute | a write faults, and the path of a copy-on-write page (`cow_write_locked`) gives it write back, without execute |
+
+Each turn is one fault and one shootdown, and nothing at all while a page
+stays in one of them. A file's page is read-only in the page tables until it
+is written, so a private file mapping starts with the turn to be run.
+
+So M13's rule keeps no exception, and AArch64 keeps `SCTLR_EL1.WXN`, which
+would take execute away from any page that a user program may write. What such a
+program gives up is Linux's to give too: a flaw that lets an attacker write
+into its code memory lets them run what they wrote.
+
+**An instruction that writes the page it is in** can have neither turn: the two
+would follow each other for ever. `vm_turn` sees it (the fault's page is the
+program counter's) and the program gets `SIGSEGV`. An x86-64 instruction that
+lies across two pages and writes the second is not seen; it repeats until a
+signal ends it. Compilers write code from code that is elsewhere.
+
+**Another processor** may store through the writable translation until the
+shootdown reaches it, after the bytes were made visible to instruction fetch.
+A program that writes a page's code while another thread runs that code cleans
+the caches itself, as on Linux (`__clear_cache`; EL0 may).

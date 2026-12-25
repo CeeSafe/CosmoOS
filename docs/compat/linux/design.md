@@ -110,6 +110,17 @@ unmapped pages (0); `mprotect` takes any range whose pages are all
 mapped, splitting and merging regions, and is `-ENOMEM` across a hole,
 as on Linux; a `MAP_FIXED` mapping replaces whatever was there.
 
+#### Writable and executable memory
+
+`PROT_WRITE|PROT_EXEC` is granted, by turns: a page of such memory is
+writable until an instruction is fetched from it, and executable until it is
+written ([design](../../kernel/memory/design.md#9-writable-and-executable-by-turns-turncee)).
+V8 and Java's compiler ask for it, and so does musl for a library with text
+relocations. A program sees three differences from Linux: a turn costs a
+fault, so code and data that are written all the time are better in different
+pages; an instruction that writes the page it is in ends the program with
+`SIGSEGV`; and the program's own text cannot be made writable (`EACCES`).
+
 ### futex (`kernel/ipc/futex.c`)
 
 A native primitive: `futex_wait(space, uaddr, val, timeout_ns,
@@ -632,10 +643,8 @@ static programs. Libraries land among the mappings above the random
 mmap base, so their addresses move with it from one run to the next.
 The stand-in interpreter that ran before (`lxinterp`, which applied
 `RELATIVE` relocations only) is gone. A library with text relocations
-asks for a writable and executable text, which W^X refuses (L12): its
-`dlopen` fails with `EINVAL`, and the kernel logs, once per exec, `linux: pid N:
-mprotect with PROT_WRITE|PROT_EXEC refused (W^X): a library with text
-relocations cannot be loaded here; build it -fPIC`. musl tells two
+asks for a writable and executable text, and gets it by turns ("Writable and
+executable memory" below). musl tells two
 libraries apart by `st_dev` and `st_ino`, so `stat` reports the
 mount's id as the device (`makedev(0, id)`, the native `cosmo_stat.dev`),
 not 0: an inode number is unique within one filesystem only.

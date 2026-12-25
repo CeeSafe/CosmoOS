@@ -397,14 +397,14 @@ the split each kill one of them.
 **M41. A user range made executable has its instruction stream
 synchronised by the kernel, at the syscall door.** W^X is enforced per
 call — `WRITE|EXEC` together is `-EINVAL` at `vm_user_map_anon`,
-`vm_user_map_anon_replace` and `vm_user_protect` — and *not*
-historically: a page may be written and then made executable, which is
+`vm_user_map_anon_replace` and `vm_user_protect`, but for a Linux
+program's memory by turns (M53) — and *not* historically: a page may be written and then made executable, which is
 what the ELF loader does and what a JIT needs. Bytes written as data
 are not necessarily visible to instruction fetch on AArch64 until the
 data cache is cleaned to the point of unification, the instruction
-cache invalidated for the range, and an `isb` executed; user code
-cannot do that here, because EL0 may run `dc cvau`/`ic ivau` only when
-`SCTLR_EL1.UCI` is set and this kernel does not set it. So both
+cache invalidated for the range, and an `isb` executed. User code can do
+that itself (`SCTLR_EL1.UCI` is set, since roadmap 1.2 A1), and a program
+that does not is served all the same: both
 `mprotect` doors call `arch_mmu_sync_icache_user` after a successful
 protect that adds `VM_PROT_EXEC`, line by line from `CTR_EL0`, inside
 the user-access bracket — kept because the rule everywhere else is
@@ -569,6 +569,16 @@ slow path (design.md §2.5; backlog TEST-28). **Checked by**
 `pmm-boot-code` (the frames written equal the LOADER_RECLAIMABLE frames
 the direct map reaches, counted from the memory map, and there is at
 least one: the loader's own image).
+
+**M53. A user page is writable or executable, never both, also where a
+program was granted both.** A region holds `VM_PROT_WRITE` and
+`VM_PROT_EXEC` together only when a door passed `VM_PROT_TURNS`, which
+Linux's `mmap` and `mprotect` do and nothing else does. Every entry of such a
+region is made from `vm_face` (without execute) or without write, and only
+`vm_turn` adds execute, taking write away in the same change and after making
+the page's bytes visible to instruction fetch (design.md §9). **Checked by**
+`lxjit` on both architectures, whose last part writes the page it runs from
+and has to end by `SIGSEGV`: with write kept, or execute kept, it would finish.
 
 **M57. A range is free only when its pages are gone.** `vm_user_unmap`
 claims the regions of the range (`VM_REGION_QUIESCED`, with

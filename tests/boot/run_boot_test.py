@@ -526,7 +526,7 @@ LINUXTEST_MARKERS = [
     # The target's C compiler (roadmap 1.2 A1): rc.test's programs cc built.
     r"^cc-hello: static, built on this system by cc$",
     r"^cc-hello: dynamic, built on this system by cc$",
-    r"^dltest: libtextrel\.so refused: ",
+    r"^dltest: libtextrel\.so relocated: 21$",
     r"^dltest: aslr: ",
     r"^dltest: ok$",
     # lxsig (docs/compat/linux/testing.md): each mode dies by its signal.
@@ -631,6 +631,17 @@ LINUXTEST_MARKERS = [
     r"^lxtask: layout ok$",
     r"^lxtask: crowd ok$",
     r"^lxtask: ok$",
+    # lxjit: memory that is writable and executable, by turns.
+    r"^lxjit: turns ok$",
+    r"^lxjit: beside ok$",
+    r"^lxjit: threads ok$",
+    r"^lxjit: fork ok$",
+    r"^lxjit: file ok$",
+    r"^lxjit: shared ok$",
+    r"^lxjit: read ok$",
+    r"^lxjit: no page is both at once$",
+    r"^lxjit: self ok$",
+    r"^lxjit: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

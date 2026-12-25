@@ -182,20 +182,19 @@ end's rights);
 review. Gap: no hostile-pointer sweep over the Linux table like `init
 --selftest`'s over the native one.
 
-**L12. W^X holds for Linux mappings.** `mmap` and `mprotect` refuse
-`PROT_WRITE|PROT_EXEC` with `-EINVAL` before reaching the VMM, and log
-it naming text relocations, the one case a dynamic linker asks; the
-loader's rules (W^X segments, no executable stack) apply to Linux images
-and their interpreter unchanged. Check: `lxtest` requests an RWX
-anonymous mapping and gets `-EINVAL`; `dynhello` (roadmap 1.1 P4) an RWX
-`mmap` and an RWX `mprotect` of its own text, and finds its RELRO pages
-and libc.so's read-only; `dltest`'s `dlopen` of `libtextrel.so` fails;
-the loader tests in `docs/kernel/process/testing.md`. Gap: a program that maps RW, writes
-code and `mprotect`s to RX (a JIT) works, as on Linux; nothing prevents
-it, by design — and since the native `mprotect` unit the kernel
-synchronises the instruction stream when a range becomes executable
-(kernel invariant M41), for this door as for the native one, because
-a Linux JIT cannot do the maintenance from EL0 here either.
+**L12. W^X holds for Linux mappings, page by page.** `mmap` and
+`mprotect` grant `PROT_WRITE|PROT_EXEC` together, and each page is one or
+the other by turns (kernel invariant M53); until 2026-12-23 they refused it,
+so Node stopped at the first JavaScript it compiled. The loader's rules (W^X
+segments, no executable stack) apply to Linux images and their interpreter
+unchanged, and an image's own text, whose pages are the file's, never becomes
+writable (`-EACCES`). Check: `lxjit`, whose last part shows that no page is
+both; `dynhello` (roadmap 1.1 P4) an RWX `mmap`, an RWX `mprotect` of its own
+text refused, and its RELRO pages and libc.so's read-only; `dltest` opens
+`libtextrel.so`, whose text the dynamic linker writes, and runs its code; the
+loader tests in `docs/kernel/process/testing.md`. The kernel synchronises the
+instruction stream when a range or a page becomes executable (M41), for a JIT
+that does not do it itself.
 
 ## Milestone 10
 

@@ -1,0 +1,137 @@
+// turn.cee - Memory that a Linux program asks to be writable and executable: it is one or the other, a page and a turn
+// at a time (invariant M53, docs/kernel/memory/design.md, "Writable and executable, by turns"). Its C interface,
+// kernel/include/kernel/turn.h, is ceesafec's; vmm.c calls it, with the space's lock held where it says so.
+//
+// The region says both, the page tables never do. A page of such a region is installed writable; the first
+// instruction fetched from it faults, and the page turns executable and read-only, its bytes made visible to
+// instruction fetch; the next write turns it back, through the path that a copy-on-write page takes (cow_write_locked).
+// So the hardware's rule (M13: no leaf is writable and executable) has no exception, and AArch64 keeps WXN.
+//
+// An instruction that writes the page it is in can have neither turn: the two would follow each other for ever.
+// The program is told so, with SIGSEGV. A compiler that writes code while running does it from code elsewhere.
+
+@header("arch/mmu.h", "kernel/spinlock.h", "kernel/string.h", "kernel/vmm.h")
+extern "C" {
+    struct arch_mmu_context;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    struct vm_region {
+        link: list_node;
+        base: u64;
+        prot: u32;
+        name: *CChar;
+    }
+    struct vm_space {
+        regions: list_node;
+        lock: spinlock_t;
+    }
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context,
+        va: usize,
+        pa: *mut u64,
+        prot: *mut u32,
+        cache: *mut vm_cache_t,
+        size: *mut usize,
+    ) -> bool;
+    fn arch_mmu_protect(ctx: *mut arch_mmu_context, va: usize, len: usize, prot: u32) -> i32;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn arch_mmu_sync_icache_user(va: usize, len: usize);
+
+    // The values the C compiler checks (ADR 0080 §3.1).
+    const VM_PROT_READ: u32 = 1;
+    const VM_PROT_WRITE: u32 = 2;
+    const VM_PROT_EXEC: u32 = 4;
+    const VM_PROT_TURNS: u32 = 16;
+    const VM_FAULT_PRESENT: u32 = 1;
+    const VM_FAULT_WRITE: u32 = 2;
+    const VM_FAULT_EXEC: u32 = 4;
+    const VM_FAULT_RESERVED: u32 = 16;
+    const PAGE_SIZE: usize = 4096;
+}
+
+const BOTH: u32 = VM_PROT_WRITE | VM_PROT_EXEC;
+const NOT: u32 = 0xFFFFFFFF;
+
+/// Whether a user mapping may have the protection `prot`: writable and executable together only from a door that says
+/// it means by turns (Linux's; the native one never does).
+@export("vm_prot_allowed")
+fn allowed(prot: u32) -> bool => (prot & BOTH) != BOTH || (prot & VM_PROT_TURNS) != 0;
+
+/// The protection a page of a region has in the page tables when it is installed, or given back its write: the
+/// region's, but writable first where it says both.
+@export("vm_face")
+fn face(prot: u32) -> u32 => if ((prot & BOTH) == BOTH) prot & (VM_PROT_EXEC ^ NOT) else prot;
+
+/// What vm_turn answers.
+const NOT_BY_TURNS: i32 = 0; // the fault is another's to serve
+const TURNED: i32 = 1;       // shoot the page's translations down and run the instruction again
+const OWN_PAGE: i32 = -1;    // an instruction writes the page it is in: it can never finish
+
+/// A user-mode fault at `page`, in a region whose protection is `prot`, taken by the instruction at `pc`. An
+/// instruction fetch from a page whose turn is to be written makes it executable. Another CPU that still holds the
+/// writable translation can store to the page until the shootdown; a program that does that while another thread runs
+/// the page's code has to clean its caches itself, as on Linux.
+///
+/// Safety: `ctx` is the current space's, its lock held.
+@export("vm_turn")
+unsafe fn turn(ctx: *mut arch_mmu_context, prot: u32, page: usize, fl: u32, pc: usize) -> i32 {
+    if ((prot & BOTH) != BOTH || (fl & VM_FAULT_PRESENT) == 0 || (fl & VM_FAULT_RESERVED) != 0) {
+        return NOT_BY_TURNS;
+    }
+    if ((fl & VM_FAULT_WRITE) != 0) {
+        return if ((pc & ((PAGE_SIZE - 1) ^ 0xFFFFFFFFFFFFFFFF)) == page) OWN_PAGE else NOT_BY_TURNS;
+    }
+    if ((fl & VM_FAULT_EXEC) == 0) {
+        return NOT_BY_TURNS;
+    }
+    // The page tables are asked, not the fault: another thread may have turned the page, or unmapped it, since.
+    let none = 0 as *mut void;
+    if (arch_mmu_query(
+        ctx as *arch_mmu_context,
+        page,
+        none as *mut u64,
+        none as *mut u32,
+        none as *mut vm_cache_t,
+        none as *mut usize,
+    )) {
+        arch_mmu_sync_icache_user(page, PAGE_SIZE);
+        if (arch_mmu_protect(ctx, page, PAGE_SIZE, prot & (VM_PROT_WRITE ^ NOT)) != 0) {
+            var buffer: [u8; 64] = [0; 64];
+            var line = TextWriter.create(mut buffer[..]);
+            line.text("vm_turn: a present page's protection was refused");
+            KernelLog.panic(borrow line);
+        }
+    }
+    return TURNED;
+}
+
+/// Regions of a new program image that break its rule (decision 4: no segment writable and executable, no executable
+/// stack), and in `first` the first one's base. Debug builds ask it of every image (image_build). A program may map
+/// such memory once it runs; its image may not hold any.
+///
+/// Safety: `space` is a user space that nothing runs in; `first` is writable or null.
+@export("vm_user_wx_violations")
+unsafe fn violations(space: *mut vm_space, first: *mut u64) -> u32 {
+    let s = Ptr.toBorrowMut(space);
+    let lock = borrow mut s.lock as *mut spinlock_t;
+    let state = spin_lock_irqsave(lock);
+    let head = borrow mut s.regions as *mut list_node;
+    var at = Ptr.toBorrow(head as *list_node).next;
+    var n: u32 = 0;
+    while (at != head) {
+        let r = Ptr.toBorrow(containerOf(at, offsetOf<vm_region>(link)) as *vm_region);
+        let exec = (r.prot & VM_PROT_EXEC) != 0;
+        if (exec && ((r.prot & VM_PROT_WRITE) != 0 || (!r.name.isNull() && strcmp(
+            r.name,
+            "stack\0".ptr as *CChar,
+        ) == 0))) {
+            if (n == 0 && !first.isNull()) {
+                first.write(r.base);
+            }
+            n += 1;
+        }
+        at = Ptr.toBorrow(at as *list_node).next;
+    }
+    spin_unlock_irqrestore(lock, state);
+    return n;
+}

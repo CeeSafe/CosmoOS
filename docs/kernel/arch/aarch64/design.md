@@ -432,7 +432,8 @@ EL1 and EL0 whatever its leaf says. Only there, because the loader's
 tables, active until that write, map RAM writable and executable (the
 loader clears the bit for that reason) and the kernel's own tables are
 W^X (M13). Nothing legitimate is denied: modules are remapped RX before
-they run, the AP trampoline is RX, user W+X is refused at every door.
+they run, the AP trampoline is RX, user W+X is refused, or granted by turns to a Linux
+program, so no user page is ever both (memory M53).
 `make test-wxn` proves the bit denies (`testing.md`, "WXN"), and the
 `hardening:` boot line reports it read back from `SCTLR_EL1`.
 

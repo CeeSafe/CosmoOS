@@ -150,7 +150,6 @@ struct linux_state {
     uint64_t brk_start, brk;
     uint64_t sigtramp;   /* the trampoline page, drawn per exec (SEC-4); 0 on x86-64 */
     unsigned unknown_syscalls;
-    uint32_t wx_logged;   /* W^X's refusal has said why, once per exec; swapped atomically (lxmem.cee), so a word */
     struct lx_shm_attach *shm_attaches;   /* singly linked; head insert */
     spinlock_t shm_lock;                  /* guards shm_attaches (threads share it) */
 };

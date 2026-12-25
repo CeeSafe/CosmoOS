@@ -24,13 +24,15 @@ Check: `lxlow` (a program at 2 MiB, memory at 64 KiB); assert in `vm_user_map_an
 
 **P3. W^X for user mappings.** `elf_validate` refuses a W+X segment
 and an executable `PT_GNU_STACK`; `vm_user_map_anon` and
-`vm_user_protect` refuse W+X; `sys_mmap` refuses
-`PROT_WRITE|PROT_EXEC`. The stack region is RW. Check: tests `elf`
+`vm_user_protect` refuse W+X, and `sys_mmap` refuses
+`PROT_WRITE|PROT_EXEC`; Linux's `mmap` and `mprotect` grant it, each page
+one or the other by turns (memory M53). The stack region is RW. Check: tests `elf`
 (W^X rule string), `process-user` (`mmap` W+X `-EINVAL`). Since roadmap M5 debug builds also
 walk every region of every image `image_build` makes and panic on a W+X
 region or an executable stack (`vm_user_wx_violations`), and `make
 test-security` runs code on the stack (SIGSEGV) and asks for W+X
-through both doors' `mmap` and `mprotect` (`EINVAL`), on release builds.
+through both doors' `mmap` and `mprotect` (`EINVAL` from the native one),
+on release builds.
 
 **P4. ELF bytes are copied through the direct map.** `elf_load_into`
 resolves each destination page with `arch_mmu_query` and writes via
