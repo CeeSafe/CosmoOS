@@ -322,9 +322,10 @@ interrupts off and the other CPUs stopped, and only writes ports:
 
 It logs `shutdown: power off through ACPI S5 (port 0x0604, type 0)` before
 the writes. A machine still running a second later is logged as refusing,
-one whose tables give no soft off as such, and the caller halts. `\_PTS`
-is not run (it needs an AML interpreter: DRV-4), so firmware that does
-part of the work there may stay on.
+one whose tables give no soft off as such, and the caller halts. The
+firmware's own preparation, `\_PTS`, has run by then: `kernel_shutdown`
+asks for it before it stops the other CPUs (`docs/drivers/acpi/design.md`,
+"The machine's own programs").
 
 `arch_restart` (shell completeness S5, `kernel_reboot`'s restart) tries
 what Linux's x86 reboot tries, about 50 ms each (writes to port 0x80):

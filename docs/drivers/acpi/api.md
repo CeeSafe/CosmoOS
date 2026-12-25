@@ -150,3 +150,18 @@ call outside RAM consumes kernel arena space and a `vm_region`. Takes
 `kernel_space.lock` with interrupts saved and may allocate on that
 path; requires `vmm_init` to have run (`vm_map_phys` asserts it). Not
 for interrupt context on the non-RAM path. Only `acpi.c` calls it.
+
+### `void acpi_ns_init(void)`
+
+Loads the DSDT and the SSDTs and starts what they describe
+([design.md](design.md), "The machine's own programs"). Called once, from
+`kernel_main`, after `pci_init` and `smp_init`; sleeps. Never fails: what
+does not work is logged.
+
+### Between the CeeSafe parts
+
+`acpi_ns_prepare_off()` (called by `kernel_shutdown`), `acpi_button_pressed()`
+(by the SCI's handler; any context) and `acpi_aml_table(i, &length)` (the DSDT,
+then the SSDTs) are exports without a C header: no C file calls them. The
+interpreter's own calls (`aml_load`, `aml_find`, `aml_evaluate` and the rest) are
+used under `acpi_ns.cee`'s mutex alone.

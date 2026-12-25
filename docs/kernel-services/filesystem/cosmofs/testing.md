@@ -126,6 +126,41 @@ nothing else changed, each was still the digest of the C
 (`test_cfscore`'s also holds the line `cosmofs_init` logs, which names
 the version and carries the marker).
 
+The bound on what a transaction frees (CFS-41, CF36) on the host:
+
+- `test_cfsalloc` and `test_cfscommit` run the real `cosmofs_alloc.cee`
+  and hold every logged line in their digests. Both were recorded again
+  when the line for a block the free list has no memory for changed its
+  words and came to be said once and at each doubling: with the old line
+  put back and nothing else changed, each was still the digest of the C.
+- `test_cfsfile` (`cut_steps`, `orphans_finish`) runs the real
+  `cosmofs_file.cee` over doubles of `cfs_txn_full`, `cfs_txn_cut` and
+  `cfs_map_end` that give a step of 16 blocks and a transaction that is
+  full whenever asked: a file of 60 blocks under a length of 1 TiB is
+  cut at 48, 32, 16 and the length asked, with the inode stored and a
+  commit after each; a truncate takes the tree three times more than a
+  cut of one step does, a delete once; with no transaction full the
+  steps are the same and nothing is committed; a file of 10 blocks is
+  deleted with no step and no inode made writable; an inode a mount left
+  owed is released at 32, 16 and 0 and its slot cleared. Its digest is
+  unchanged: with a cut of one step and no transaction full, the calls
+  are the C's.
+- `test_cfscommit` (`orphan_owed`) runs the real replay of the orphan
+  record with the bound at 16: inodes 100 blocks long with 50 mapped
+  stay on the list with nothing of them touched; with 3 mapped all are
+  released.
+- `test_cfscore` (`orphans_owed`): a mount whose replay left an inode
+  owed releases it (`cfs_orphans_finish`) when it comes up writable, and
+  not when it is read-only or for maintenance.
+- `test_cfsmap` checks `cfs_map_end` against its model wherever it
+  verifies a map, a list or a tree, and at both ends of the 32-bit
+  block space (`map_ends`).
+
+These are run by `make host-test`. A binary under `out/` left by an
+earlier build is not evidence: the tests of this unit were first
+counted as passing from binaries a day old, which linked none of it
+(the report of 2026-12-24).
+
 ## Target self-tests
 
 All are registered in `kernel/core/selftest.c` and run in debug builds.
@@ -236,6 +271,7 @@ writeback thread off so that generation counts are exact.
 | `cosmofs-extent-fail` | CF16, CF17: one `set_extent` of a write-back fails with `-ENOMEM` and with `-EFBIG` (`FI_COSMOFS_EXTENT_NOMEM`/`FBIG`) over plain blocks (the fifth), over a compressed record (its own mapping), on an encrypted pool, and inside a record the plain fallback dropped (the third block); every block the open inode maps verifies (`cosmofs_test_verify_file`), the retry writes the pages left dirty, a remount reads the file back with no checksum failure and a clean scrub; the dropped record abandons the transaction and reads back whole (`tools/cosmofs-extent-fail-probe.py`); `evict`: the plain rewrite released with every `set_extent` failing, so its pages are dropped, then a commit: `cosmofs_check` finds no leaked and no free-in-use block and the first four pages read back new after a remount (`tools/cosmofs-partial-write-probe.py`) |
 | `cosmofs-map-tree` | CFS-40, CF35, with the format's own leaves and index blocks and a list of 256 runs (`cosmofs_test_set_max_extents`, the one seam, there before the tree: filling the format's 4096 took 13 s of a debug boot): 1500 pages, each at the start of a record's place and so a run of its own, written to one file and committed every 256 (before version 16 the write that would pass the list was refused `-EFBIG`); the map counts 1500 runs or more; 115 of the pages written over; after a remount the size, every page and holes between; the check clean and the scrub with nothing unrecoverable; a cut in the middle of a page in the middle of the map (751 runs, the page's first half kept), 199 pages written past it, and the file emptied (no run, the check clean: no block that nothing reaches) |
 | `cosmofs-map-deep` | CF35 on a mount whose seams make a list of 40 runs, leaves of 32 and index blocks of 4 (`cosmofs_test_set_max_extents`, `cosmofs_test_set_map_tree`): an 8 MiB file written in single pages of noise and compressible records where a generator says, a commit every 60 writes, each block held to what the test knows of it (every block read three times, one in four elsewhere); after 1000 writes a tree of at least three levels over more than 512 runs (`cosmofs_test_map_levels`); the same after a remount; 200 writes under a snapshot, the check and the scrub clean, the snapshot deleted; 100 writes whose transaction the unmount drops (`cosmofs_test_discard_on_unmount`): the file is the one last committed; a cut inside a record's place and 120 more writes; the root's level raised and its second entry put at block 0 (`COSMOFS_CORRUPT_MAP_LEVEL`, `_ORDER`): a read is `-EIO`, the check reports `dir_bad`, and with the transaction dropped the file reads whole; emptied, no run and no level |
+| `cosmofs-free-bound` | CFS-41, CF36, with `g_cosmofs_txn_frees` lowered to 32, the one seam (65536 blocks are 256 MiB, and a debug boot under emulation writes about 1 MiB a second): 192 pages written and synced, then written over, which frees a block a page and takes at least 2 commits (192 frees cannot fit fewer transactions of 80: the bound, a step of 16 and 32 for metadata); a cut to 96 pages, at least 1 more; the delete of those, at least 1; six files of 16 pages, none large enough for steps, deleted one after another, at least 1; after each, the open transaction holds 80 frees at most; a file of one page made 1 TiB long is cut to nothing, made so again and deleted (2^24 steps for a cut that walked the length, which the test's budget would not see the end of); the check is clean and the blocks free are what they were before the file. Then a file of 176 pages unlinked while open and committed, its release left in a transaction that a forced unmount drops: the mount finds it on the orphan record and releases it in at least 2 commits before it returns, and the free count is back again. Measured 7, 3, 3, 3 and 5 commits and 24 frees at most (x86-64 under QEMU, 2026-12-24); before the bound the pages written over took one commit (`tools/cosmofs-free-bound-probe.py --old`) |
 | `cosmofs-crypt` | plaintext absent from the disk; wrong key `-EKEYREJECTED`; a bent block refused; a keyless scrub reads and repairs; rotation (`cosmofs_rekey`) keeps files readable; a keyless remount refuses lookups (`-ENOKEY`); eight writes of one block give eight ciphertexts; a block moved to another offset is refused. On an unseeded boot it instead asserts that the encrypted format is `-EAGAIN` and the device untouched |
 
 ### The structural check and `/dev/fsctl`
@@ -601,6 +637,10 @@ one case).
   the tree as it was when `cosmofs-map-tree` was added and the map was
   still a list, in a throwaway worktree; the self-test then fails at the
   write that would pass the list.
+- `tools/cosmofs-free-bound-probe.py [--old] [--arch ...]`: `--old`
+  builds the tree as it was when `cosmofs-free-bound` was added and
+  nothing bounded a transaction's frees, in a throwaway worktree; the
+  self-test then fails at the pages written over, which took one commit.
 - `tools/b1-rollback-probe.py [--old] [--arch ...]`: `--old` commits a
   rollback's record on its own before its safety snapshot, in a
   throwaway worktree; `cosmofs-rollback-atomic` then fails at its

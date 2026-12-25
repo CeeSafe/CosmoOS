@@ -5651,6 +5651,23 @@ every trace above is that one. The loader holds the timers off since
 in seconds ([report](../audit/2026-12-24-firmware-rng-report.md)). A stop
 here after that change is something else.
 
+**A stop after that change, 2026-12-24:** local x86-64 release `make
+test-fsck` on the CFS-41 branch (`cosmofs-free-runs` on `9f219724`, which
+has `firmware-rng`; QEMU 11.1.3, this developer's machine under other
+work's load), the `class-extent-overlap` boot, after the install boot and
+twelve class boots had passed: `no prompt after the first prompt before
+the deadline (301 s from launch; the last line at 16.5 s)`. The console
+ends with the loader's `verified boot: \cosmo\kernel.elf matches the
+manifest`, and no line of the kernel's. The harness's register dump has
+CPU 0 at `RIP=0xea2b19c` with interrupts off, on the firmware's page
+tables (`CR3=0xf801000`), and the other three halted at `0xeb66af1`: not
+in the kernel. The virtio-rng trace has 28 requests of 4 bytes, each
+answered, three of 0 bytes, the last line one of those, and no request of
+64 bytes: the loader's own had not been made, or made no request. The
+branch changes cosmofs only. The same build's next `test-fsck` passed
+(688.9 s, the load average above 90). The logs were kept on that machine
+only. Not attributed.
+
 ## `test-mirror`'s `esp-repaired`: no line of the loader's on the console, 2026-11-19
 
 One sighting: CI run 44450372856 (PR #532 at `28123075`, a documentation
@@ -6393,6 +6410,62 @@ right after, and main's CI. VM0 changes no network code. Recorded, not
 attributed: a sender of IPv4 to A's tap in that window is the thing to find.
 Its x86-64 `test-harness-retry` failed `process-user`'s 15 s bound (17.9 s)
 at a load of 8.5, the known host-load flake.
+
+**Again, 2026-12-24:** x86-64 debug, `QEMU_SMP=1`, `cosmofs-free-runs` at
+`dec2d427` on main `df25f89f`, on the Mac: `net-firewall ... FAIL: check
+failed: net-firewall: from B (379 ms)`, the only failure of 544. The load
+average was 7 when the boot began and 50 when it ended (other work). The
+next boot of the same build, begun at a load of 6, passed (`ok`, 1752 ms).
+The branch changes no network code. The same time, 379 ms, as on 2026-12-07.
+
+## Ticks lost under Hyper-V on a busy host, 2026-12-24
+
+CeeVM's deploy rehearsal (a debug kernel under Hyper-V on the test PC, 2
+processors, 4 GiB, COM1 read from its named pipe by a PowerShell process)
+logged, in the hour in which a 2 GiB file is copied and a guest boots:
+
+```
+[ WARN] timer: cpu 0: no tick for 2774 ms; interrupts came back at pc 0xffffffff8014ea30 (last tick interrupted pc 0xffffffff8014ea30, thread 'reaper')
+[ WARN] sched: sleep of 500 ms took 4680 ms: 'blk-timeout' armed on cpu 0, woke on cpu 1 (t->cpu 1)
+```
+
+222 `no tick` lines of 1 to 5 s in one run (`cosmofs-free-runs` at
+`9406e57d`), 2 in the next (main `9f219724`), none in one the night before.
+**Attributed to the host, by a paired run:** that branch's head and main
+`df25f89f` at the same time in two VMs with the same settings, the PC at a
+mean of 80% of its 12 processors under other work, gave 77 and 89 `no tick`
+lines, 75 and 90 slow sleeps, 50 and 85 `sched: stall`. Both runs passed.
+
+Which path loses the ticks was read and not measured. `console_write_log`
+(`kernel/core/console.c`) holds the console lock with interrupts off while
+the sinks write a line, and the serial sink's `serial_putc`
+(`kernel/arch/x86_64/serial.c`) waits for the transmitter with no limit; a
+host that reads the pipe late keeps it waiting. In the first run 205 of the
+222 were on the threads that log a line a second (`reaper`, `busybox`,
+`syslogd`), and 190 came back at `arch_irq_restore_hw`, where the lock is let
+go. What would show it: the time each hold of the console lock takes, kept
+as a maximum beside `console_test_hold_max`'s bytes. Such a line in a
+Hyper-V log from a busy PC is not evidence against the change under test:
+run the base beside it.
+
+## `sched-fair`: nice 19 ran 0 ms in 800, AArch64, 2026-12-24
+
+One sighting, on the Mac, AArch64 debug, `QEMU_SMP=1`, the same branch and
+commit as the entry above, the boot after it:
+
+```
+[ INFO] selftest: sched-fair: nice 0 ran 862 ms, nice 19 ran 0 ms, on CPU 0
+SELFTEST: sched-fair       ... FAIL: check failed: b > 0 && a >= b * 15 at line 1782 (2888 ms)
+```
+
+The pair before it in the same run was as it should be (nice -5 456 ms,
+nice 0 146 ms). Nice 19's share of 800 ms is about 12 ms, three ticks; the
+measure gave it none and the other thread 862 ms, more than the window. The
+load average was 7 when the boot began and 27 when it ended. The next boot
+of the same build, begun at a load of 4, passed: `nice 0 ran 794 ms, nice 19
+ran 8 ms`. The branch changes no scheduler code. Recorded as a host-load
+sighting, not explained: whether a guest whose host stops it for tens of
+milliseconds can account a window to one thread alone was not looked at.
 
 ## The x86-64 build job over its 60-minute limit, 2026-12-23
 
