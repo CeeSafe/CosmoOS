@@ -314,15 +314,15 @@ static void cpu(void)
     struct setting s;
     int p = make(PROCESS_CPU, SIGNAL, RT, 1, 0), t = make(THREAD_CPU, SIGNAL, RT, 2, 0);
     volatile unsigned long work = 0;
+    uint64_t began = now(PROCESS_CPU); /* before it is set: a busy host's time between the two is the process's own */
     CHECK(p >= 0 && t >= 0 && set(p, 30 * MS, 0) == 0);
     /* Asleep the time does not pass. */
     CHECK(wait_for(RT, &i, 100) == -E_AGAIN);
     CHECK(sc2(NR_timer_gettime, p, &s) == 0 && ns_of(s.first) > 0 && ns_of(s.first) <= 30 * MS);
-    uint64_t began = now(PROCESS_CPU);
     while (wait_for(RT, &i, 0) != RT)
         for (int n = 0; n < 1000; n++)
             work += (unsigned long)n;
-    CHECK(i.value == 1 && now(PROCESS_CPU) - began >= 25 * MS);
+    CHECK(i.value == 1 && now(PROCESS_CPU) - began >= 30 * MS);
     began = now(THREAD_CPU);
     CHECK(set(t, 10 * MS, 10 * MS) == 0);
     for (int hits = 0; hits < 3;)
