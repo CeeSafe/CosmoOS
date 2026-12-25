@@ -89,7 +89,7 @@ tried without the right to. Only root can read it:
 
 <!-- test: console -->
 ```console
-cosmo$ mount -t tmpfs none /mnt && umount /mnt
+cosmo$ mount -t ramfs none /mnt && umount /mnt
 cosmo$ sleep 3; grep -c 'mount /mnt' /var/log/audit
 2
 ```
