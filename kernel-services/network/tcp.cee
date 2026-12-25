@@ -52,6 +52,8 @@ extern "C" {
         pkt: mbuf_pkt;
     }
     struct netif {
+        obj: kobject;
+        mtu: AtomicU32;
         flags: AtomicU32;
     }
     struct socket;
@@ -257,6 +259,7 @@ extern "C" {
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
     fn ipv4_path_mtu(dst: u32) -> u32;
+    fn ipv6_route(dst: *in6_addr) -> *mut netif;
     fn ipv4_source_for(dst: u32) -> u32;
     fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
@@ -405,6 +408,7 @@ const EPHEMERAL_LO: u32 = 49152;
 const EPHEMERAL_HI: u32 = 65535;
 /// kernel/errno.h.
 const EPERM: i32 = 1;
+const EMSGSIZE: i32 = 90;
 const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
@@ -1141,8 +1145,26 @@ unsafe fn pathMss(family: u16, remote: *netaddr) -> u16 {
         return truncate<u16>(if (mss < cap) mss else cap);
     }
     let v6 = borrow r.v6 as *in6_addr;
-    let lo = in6_is_loopback(v6) || netif_owns_ipv6(v6);
-    return if (lo) truncate<u16>(TCP_MSS_LO) else TCP_MSS_V6;
+    let nif = ipv6_route(v6);
+    if (nif.isNull()) {
+        return TCP_MSS_V6;
+    }
+    let mss = linkMss(nif as *netif, family);
+    kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject); // netif_put
+    return mss;
+}
+
+/// The segments a connection over `nif` may have: its MTU less the headers, the family's default at most, and
+/// TCP_MSS_LO on the loopback.
+/// Safety: `nif` is an interface the caller holds.
+unsafe fn linkMss(nif: *netif, family: u16) -> u16 {
+    let n = Ptr.toBorrow(nif);
+    let overhead: u32 = if (family == AF_INET) 40 else 60;
+    let mtu = n.mtu.loadWith(LoadOrdering.Relaxed);
+    let mss = if (mtu > overhead + 256) mtu - overhead else 256;
+    let lo = (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0;
+    let cap = if (lo) TCP_MSS_LO else familyMss(family) as u32;
+    return truncate<u16>(if (mss < cap) mss else cap);
 }
 
 /// One segment of a batch: its packet and its addresses.
@@ -1442,6 +1464,29 @@ unsafe fn challengeAck(p: *mut tcp_pcb, b: borrow mut Batch) {
     }
 }
 
+/// The sequence number of a segment about to go, whose header is in its first buffer; 0 for one too short to have one.
+/// Safety: `m` is a packet of the batch's.
+unsafe fn seqOf(m: *mbuf) -> u32 {
+    let b = Ptr.toBorrow(m);
+    if (b.len < 20) {
+        return 0;
+    }
+    let h = Slice.fromRaw(b.data as *u8, 20);
+    return ((h[4] as u32) << 24) | ((h[5] as u32) << 16) | ((h[6] as u32) << 8) | (h[7] as u32);
+}
+
+/// No lock. A segment of the connection (local, remote) was too long for the interface it goes by; true
+/// when it was cut anew and sent.
+/// Safety: thread context.
+unsafe fn tooLong(local: borrow Addr, remote: borrow Addr, seq: u32) -> bool {
+    var lw: [u32; 5] = [0; 5];
+    var rw: [u32; 5] = [0; 5];
+    let r = naOf(mut rw, remote) as *netaddr;
+    let overhead: u32 = if (local.family == AF_INET) 40 else 60;
+    let mtu = pathMss(local.family, r) as u32 + overhead;
+    return shorten(naOf(mut lw, local) as *netaddr, r, seq, truncate<u16>(mtu), true); // all before it has left
+}
+
 /// No lock. The only place TCP transmits: a quiet batch is freed, whatever it holds, and counted. Returns the
 /// segments that reached the link, or the last error the link said (a segment that left supersedes an earlier
 /// refusal, and a refusal an earlier success; the firewall's OUTPUT verdict is -EPERM).
@@ -1463,6 +1508,7 @@ fn sendBatch(b: borrow mut Batch) -> i32 {
         let seg = borrow b.segs[i];
         var rc: i32 = 0;
         unsafe {
+            let seq = seqOf(seg.m as *mbuf); // read while the packet is ours
             if (seg.src.family == AF_INET) {
                 rc = ipv4_output(
                     seg.m as *mut mbuf,
@@ -1479,6 +1525,11 @@ fn sendBatch(b: borrow mut Batch) -> i32 {
                     IPPROTO_TCP,
                     IP_DEFAULT_TTL,
                 );
+            }
+            if (rc == -EMSGSIZE) {
+                // The interface's MTU was lowered under the connection (netif_set_mtu): it cuts its data anew, as for a
+                // router's word that a segment was too long, and there is nothing more to send of this batch's size.
+                rc = if (tooLong(borrow seg.src, borrow seg.dst, seq)) 0 else rc;
             }
         }
         if (rc == 0) {
@@ -2826,7 +2877,7 @@ struct In {
     len: u32;
     win: u16;
     flags: u8;
-    viaLo: bool;
+    mss: u16; // what a connection it opens may send at a time: the interface it came by decides (linkMss)
 }
 
 /// Listener lock held. A SYN is answered from the SYN cache or with a cookie and creates nothing; the ACK that
@@ -2881,7 +2932,7 @@ unsafe fn listenInput(
             // The first segment after the handshake starts at irs + 1.
             iss = g.ack.wrappingSub(1);
             irs = g.seq.wrappingSub(1);
-            pathMssValue = if (g.viaLo) truncate<u16>(TCP_MSS_LO) else familyMss(local.family);
+            pathMssValue = g.mss;
             count(borrow SYN_COOKIES_OK);
         } else {
             count(borrow SYN_BAD_ACK);
@@ -2967,7 +3018,7 @@ unsafe fn listenInput(
         return 0 as *mut tcp_pcb;
     }
     // A SYN: remembered, or answered statelessly.
-    let pathMssValue = if (g.viaLo) truncate<u16>(TCP_MSS_LO) else familyMss(local.family);
+    let pathMssValue = g.mss;
     let peerMss = netparse_tcp_mss(borrow g.opts as *[u8; 40] as *u8, g.optlen, familyMss(local.family));
     let said = netparse_tcp_syn(borrow g.opts as *[u8; 40] as *u8, g.optlen);
     var scale = TCP_SCALE_NONE; // what the SYN-ACK agrees to
@@ -3035,11 +3086,11 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
         len: 0,
         win: 0,
         flags: 0,
-        viaLo: false,
+        mss: 0,
     };
-    // A segment that arrived through `lo` came from this host: a connection it opens is a local one (the MSS cap is
-    // decided from the interface here, never by a registry lookup under a lock).
-    g.viaLo = (Ptr.toBorrow(nif as *netif).flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0;
+    // Decided from the interface here, never by a registry lookup under a lock. A segment that arrived through `lo`
+    // came from this host: a connection it opens is a local one.
+    g.mss = linkMss(nif as *netif, if (ip6.isNull()) AF_INET else AF_INET6);
     // The host firewall's DROP rides on the segment (M_FW_QUIET): it is processed like any other but rejected
     // silently, until an existing connection accepts it.
     let quiet = (Ptr.toBorrow(packet as *mbuf).flags & M_FW_QUIET) != 0;
@@ -3530,7 +3581,13 @@ unsafe fn inputLocked(
 /// quoted segment is one of ours still in flight (RFC 5927) -- and resends what was too large. True if it did.
 /// Safety: both point to netaddrs.
 @export("tcp_pmtu_notify")
-unsafe fn pmtuNotify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool {
+unsafe fn pmtuNotify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool =>
+    shorten(local, remote, seq, mtu, false);
+
+/// pmtuNotify, or its like for a segment that our own interface refused: then what goes again starts with that one
+/// (`only`), where a router's word leaves open what of the segments before it got through.
+/// Safety: as pmtuNotify.
+unsafe fn shorten(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16, only: bool) -> bool {
     let p = lookup(local, remote);
     if (p.isNull()) {
         return false;
@@ -3558,7 +3615,7 @@ unsafe fn pmtuNotify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> b
     // What was too large, resent in the new size.
     pb.loss.recovering = false;
     pb.loss.recover = pb.snd_max;
-    pb.snd_nxt = pb.snd_una;
+    pb.snd_nxt = if (only) seq else pb.snd_una;
     pb.fin_sent = false;
     outputLocked(p, borrow mut b);
     spin_unlock_irqrestore(lockOf(p), s);

@@ -1225,6 +1225,11 @@ to measure another version's TCP; this is main before and after 2026-12-23:
 | a peer without the options, 40 ms | 1,561 | 1,582 |
 | the same, 20 in a row lost, 10 ms | 4,952 | 5,395 |
 
+`tcp-link-mtu` runs over an interface whose MTU is 1,400 from the start, and
+over one that is lowered to 1,400 and to 576 in the middle of a transfer:
+every frame is held to the MTU of its moment, and what was cut for longer
+frames is cut again without a timeout.
+
 `tcp-ranges` holds the sets of sequence numbers, and what a sender does with
 them, to a model with one flag a byte; `tcp-ring` a ring that grows while it
 is used to a plain array.

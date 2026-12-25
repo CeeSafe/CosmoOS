@@ -4697,6 +4697,15 @@ See the [history index](README.md).
   - `make test-ports`, steps q, v and u: a database two processes use, a
     server across a restart, a session found again from a second connection.
   - Report: `docs/audit/2026-12-23-server-packages-report.md`.
+- **An interface's MTU** (2026-12-23, `interface-mtu`):
+  - `netif_set_mtu`: from 576 to what the device registered with, by
+    `SIOCSIFMTU` (`ifconfig`) and by the DHCP lease (option 26).
+  - TCP takes a connection's MSS from its route's interface, IPv6 too, and
+    cuts an open connection's segments anew when the MTU is lowered under it.
+  - `test_tcp_link` "tcp-link-mtu", `test_dhcp` "dhcp mtu" (host),
+    `make test-net-login` step g.
+  - Backlog NET-9 narrowed to the hardware address.
+  - Report: `docs/audit/2026-12-23-interface-mtu-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

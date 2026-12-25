@@ -65,22 +65,19 @@ struct netif {
     struct netif_stats stats;
     struct list_node link;
     spinlock_t lock;
+    uint32_t mtu_max;                   /* the driver's `mtu`, which netif_register keeps: what the device takes */
 };
 
 void net_init(void);          /* mbufs, CPU 0's worker, loopback, protocols */
 void net_start_workers(void); /* after SMP bring-up: one pinned worker per online CPU (unit 11) */
 
-/* The registry's capacity: every listing (netif_list's readers, the
- * routes, netctl's interface section) is sized to it, so none can leave an
- * interface out (N32). lo, the NICs and a tap per guest (at most 8) fit
- * with room to spare. */
+/* The registry's capacity: every listing (netif_list's readers, the routes, netctl's interface section) is sized to it,
+ * so none can leave an interface out (N32). lo, the NICs and a tap per guest (at most 8) fit with room to spare. */
 #define NETIF_MAX 32
 
-/* Register an interface prepared by the driver (name, mac, mtu, ops with
- * transmit and release). Assigns index and the IPv6 link-local address;
- * the registry takes its own reference, the creator keeps reference 1.
- * -EINVAL (bad fields, no release), -EEXIST on a duplicate name, -ENOSPC
- * with NETIF_MAX registered. */
+/* Register an interface prepared by the driver (name, mac, mtu, ops with transmit and release). Assigns index and the
+ * IPv6 link-local address; the registry takes its own reference, the creator keeps reference 1. -EINVAL (bad fields, no
+ * release), -EEXIST on a duplicate name, -ENOSPC with NETIF_MAX registered. */
 int netif_register(struct netif *nif);
 /* Take the interface down for good: no transmit or receive after this
  * returns, no packet of its left in the receive queue or on the worker,
@@ -89,6 +86,12 @@ int netif_register(struct netif *nif);
  * release frees the memory when the last holder is gone. Sleeps. */
 void netif_unregister(struct netif *nif);
 void netif_release_static(struct netif *nif);
+/* The largest IP datagram the interface sends whole, from NETIF_MTU_MIN
+ * to what its driver registered it with; -EINVAL past either. Learnt path
+ * MTUs are forgotten; a connection with longer segments cuts them anew at
+ * its next send. Thread context. */
+#define NETIF_MTU_MIN 576u   /* what IPv4 asks of every link (RFC 791); below 1280 IPv6 has no large segments */
+int netif_set_mtu(struct netif *nif, uint32_t mtu);
 
 /* Lookups return a referenced pointer (netif_put when done) or NULL. */
 struct netif *netif_find(const char *name);
@@ -178,14 +181,11 @@ unsigned netif_rxq_count(const struct netif *nif);
 bool netif_tx_pending(struct netif *nif, unsigned *pending, unsigned *capacity);
 
 /*
- * Where a send spends its time: while the probe is set, netif_transmit
- * times each call the setting thread makes into the named interface's
- * transmit (the ring write and, on a device model that transmits
- * synchronously, the backend behind it) and counts the ones the driver
- * refused for want of a descriptor. Other threads' and other
- * interfaces' sends are not counted. For net-nicbench, which reads it
- * around each send to split the send's cost into the stack's share and
- * the driver's; off by default so no other boot pays the clock reads.
+ * Where a send spends its time: while the probe is set, netif_transmit times each call the setting thread makes into
+ * the named interface's transmit (the ring write and, on a device model that transmits synchronously, the backend
+ * behind it) and counts the ones the driver refused for want of a descriptor. Other threads' and other interfaces'
+ * sends are not counted. For net-nicbench, which reads it around each send to split the send's cost into the stack's
+ * share and the driver's; off by default so no other boot pays the clock reads.
  */
 struct netif_tx_probe {
     uint64_t calls;         /* transmits timed */
