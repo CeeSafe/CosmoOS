@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 2 | 6 | 8 | 19 |
+| Network | 3 | 2 | 6 | 9 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **40** | **113** | **216** |
+| **all** | **43** | **20** | **40** | **114** | **217** |
 
 ## Block devices
 
@@ -311,6 +311,8 @@ Open lines (struck lines are not counted):
 - ~~**NET-30** correctness, S. NET-29 resets a completing ACK that finds the accept queue full, and per-CPU workers can handle one client's last ACK after the next client's SYN: the SYN finds room and is answered, and its ACK is reset. A sequential client saw ECONNRESET (`net-accept-race` under Hyper-V, one run in three; on main, a hang).~~ Fixed 2026-12-19: a handshake the SYN cache answered is admitted past the backlog (docs/audit/2026-12-19-net26-accept-race-report.md).
 - ~~**NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).~~ (done 2026-12-23: the check waits for the held ACK, and the accepted end stays open until the client has been looked at; `tools/accept-hold-probe.py`, [report](audit/2026-12-23-main-checks-report.md))
 - **NET-32** nice-to-have, M. The rest of a host's IPv6: neighbour unreachability detection, redirects, scope ids (a link-local address on an interface other than the default), temporary addresses, MLD. (DHCPv6 is NET-18's, `ping6` NET-11's, forwarding and NAT NET-17's.)
+- ~~**NET-34** correctness, M. `IP_RECVERR` was refused, so no program with glibc could resolve a name (its resolver sets the option and gives up when it fails); no `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS`, `SO_TIMESTAMP`, their IPv6 kin, `MSG_ERRQUEUE` or `IP_MTU_DISCOVER`, which name servers, QUIC and `traceroute` need; and a datagram with DF that a later link could not take was lost each time, unheard.~~ Done 2026-12-23 (`packet-info`; docs/audit/2026-12-23-packet-info-report.md).
+- **NET-35** nice-to-have, S. What a program may be told, the rest: the error queue of TCP and raw sockets, the address an error came to, times on unix sockets, `IP_FREEBIND`, `SO_BINDTODEVICE`, `UDP_SEGMENT` and `UDP_GRO`; and a message sent by an interface other than its route's is `ENETUNREACH`.
 - ~~**NET-33** correctness, S. The self-tests `net-tcp-rfc5961` and `net-icmp-limit` added to TCP's sequence numbers with sums that stop the kernel when they pass 2^32: about one boot in 40,000, and one of GitHub's on 2026-12-23.~~ Fixed 2026-12-23: the four sums wrap, as the stack's own do; `tools/tcp-test-wrap-probe.py`.
 - ~~**NET-36** usability, S. No `TCP_CORK`: nginx with `tcp_nopush on`, which Debian's and Ubuntu's configuration has, closed each connection without an answer.~~ Found and done 2026-12-24 ([report](audit/2026-12-24-tcp-cork-report.md)).
 - ~~**NET-38** correctness, S. A listener's port was not always free when its `close` returned: a network worker that had just woken the socket still held it, and the close was done by whoever let go last. A server that started again at once could be refused its port, and a connection's last bytes could wait for the worker.~~ Found and done 2026-12-25 ([report](audit/2026-12-25-listener-close-report.md)).

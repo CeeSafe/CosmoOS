@@ -705,6 +705,17 @@ program gives is followed beyond what it sent. Check: `test_netlink`'s `news`,
 `news` in every boot test. Gap: a new way to change the network that forgets the
 call is not told until the next change; nothing finds that by itself.
 
+**N36. What is said of a datagram that failed reaches the socket that sent it
+alone, and waits in bounded memory.**
+An error counts only when the packet it quotes is from an address of this host's
+and a port a socket holds; a socket that is not connected takes one only if its
+program asked for them. At most 64 wait, each in one buffer with at most 1200 of
+the datagram's bytes, and more are dropped; they go with the socket, or when the
+program wants them no more. Check: `test_udp`'s `faults` and `test_socket`'s `told`
+under the address sanitizer; `test_ipv4`'s `what failed` and `test_ipv6`'s `errors`
+for the quotes; `lxdgram` in every boot test. Gap: a stranger that guesses both
+ports can put an error there, as on Linux.
+
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**
 `/proc/net/*`, the Linux interface ioctls and netctl's version-8

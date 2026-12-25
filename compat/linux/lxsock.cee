@@ -193,6 +193,54 @@ const ENOTSOCK: i32 = 88;
 /// The most elements a vector may have.
 const IOV_MAX: u64 = 1024;
 
+@header("kernel/net/netinfo.h")
+extern "C" {
+    /// netinfo.cee's: what a datagram came with, or what was said of one that failed; and what one is to be sent with.
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
+    }
+    struct net_via {
+        src: [u32; 5];
+        ifindex: u32;
+        limit: i32;
+        tos: i32;
+    }
+}
+
+extern "C" {
+    /// netinfo.cee: whether an option asks to be told what a datagram came with, or says how large ones are treated;
+    /// socket.cee: setting and reading those, what was asked for, and the calls that carry it.
+    fn net_info_option(level: i32, opt: i32) -> bool;
+    fn ksock_info_setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32;
+    fn ksock_info_getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32;
+    fn ksock_wants(s: *mut socket) -> u32;
+    fn ksock_send_via(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32, via: *net_via) -> i64;
+    fn ksock_recv_info(
+        s: *mut socket,
+        buf: *mut void,
+        len: usize,
+        from: *mut netaddr,
+        how: u32,
+        flags: *mut u32,
+        info: *mut net_info,
+    ) -> i64;
+    /// lxcmsg.cee: a program's control messages read, and what it is told written as them.
+    fn lx_via_read(control: u64, length: u64, four: bool, six: bool, asks: bool, via: *mut net_via) -> i32;
+    fn lx_info_write(control: u64, room: u64, six: bool, wants: u32, what: *net_info, flags: *mut u32) -> i64;
+    /// inet.cee: ::ffff:a.b.c.d.
+    fn netaddr_is_mapped(a: *netaddr) -> bool;
+}
+
 extern "C" {
     /// socket.cee: a netlink socket, SOCK_RAW or SOCK_DGRAM alike.
     fn ksock_create_netlink(protocol: i32, uid: u32, out: *mut *mut socket) -> i32;
@@ -681,16 +729,19 @@ unsafe fn sendto(a: *mut syscall_args) -> i64 {
 /// What a receive's flags ask of the kernel's sockets: a look (MSG_PEEK), no wait, and for a message its whole length.
 /// Safety: `s` is a live socket.
 unsafe fn recvHow(s: *mut socket, flags: u32) -> u32 =>
-    flags & (LX_MSG_PEEK | LX_MSG_DONTWAIT | (if (isStream(s)) 0 else LX_MSG_TRUNC));
+    flags & (LX_MSG_PEEK | LX_MSG_DONTWAIT | (if (isStream(s)) 0 else LX_MSG_TRUNC | LX_MSG_ERRQUEUE));
 
-/// The answer to a receive of what this stack never has: a stream's urgent byte (-EINVAL, as Linux's when none was
-/// sent; a datagram socket takes no notice of the flag) and queued errors (-EAGAIN); 0 for any other.
+/// The answer to a receive of what a socket never has: a stream's urgent byte (-EINVAL, as Linux's when none was
+/// sent; a datagram socket takes no notice of the flag) and queued errors, which are an inet datagram socket's alone
+/// (-EAGAIN); 0 for any other.
 /// Safety: `s` is a live socket.
 unsafe fn recvRefused(s: *mut socket, flags: u32) -> i32 =>
-    if ((flags & LX_MSG_OOB) != 0 && isStream(s)) -EINVAL else if ((flags & LX_MSG_ERRQUEUE) != 0) -EAGAIN else 0;
+    if ((flags & LX_MSG_OOB) != 0 && isStream(s)) -EINVAL else if ((flags & LX_MSG_ERRQUEUE) != 0 &&
+        (isStream(s) || isUnix(s))) -EAGAIN else 0;
 
 /// One receive by the family's transport into a kernel buffer.
-/// Safety: `s` is a live socket; `tmp` has room for `want` bytes; `fp` is live, `hp` live or null, `oflags` writable.
+/// Safety: `s` is a live socket; `tmp` has room for `want` bytes; `fp` is live, `hp` and `info` live or null, `oflags`
+/// writable.
 unsafe fn recvPiece(
     s: *mut socket,
     tmp: *mut u8,
@@ -699,11 +750,12 @@ unsafe fn recvPiece(
     hp: *mut unix_handles,
     how: u32,
     oflags: *mut u32,
+    info: *mut net_info,
 ) -> i64 {
     if (isUnix(s)) {
         return unix_recv(s, tmp as *mut void, want, uaMut(fp), hp, oflags, how);
     }
-    return ksock_recv(s, tmp as *mut void, want, naMut(fp), how, oflags);
+    return ksock_recv_info(s, tmp as *mut void, want, naMut(fp), how, oflags, info);
 }
 
 /// recvfrom. MSG_WAITALL on a stream takes piece after piece until the buffer is full, the stream ends, or a signal,
@@ -745,6 +797,7 @@ unsafe fn recvfrom(a: *mut syscall_args) -> i64 {
             0 as *mut unix_handles,
             recvHow(s, flags),
             borrow mut oflags as *mut u32,
+            0 as *mut net_info,
         );
         more = all && n > 0 && done + truncate<usize>(n) < len;
         let got = if (n <= 0) 0 else if (truncate<usize>(n) < want) truncate<usize>(n) else want;
@@ -880,6 +933,7 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
         let value: i64 = if (size == 16) limitOf(words[0], words[1]) else if (size == 4) low as i64
             else if (low == 0) -1 else high as i64;
         rc = if (size == 16 && value < 0) truncate<i32>(value) else if (size == 8 && low != 0 && high < 0) -EINVAL
+            else if (net_info_option(level, opt)) ksock_info_setopt(s, level, opt, value)
             else ksock_setopt(s, level, optNumber(level, opt), value);
     }
     sockPut(s);
@@ -892,7 +946,8 @@ unsafe fn optOut(a: *mut syscall_args, s: *mut socket) -> i32 {
     let level = arg32(a, 1);
     let opt = arg32(a, 2);
     var v: i64 = 0;
-    let rc = ksock_getopt(s, level, optNumber(level, opt), borrow mut v as *mut i64);
+    let rc = if (net_info_option(level, opt)) ksock_info_getopt(s, level, opt, borrow mut v as *mut i64)
+        else ksock_getopt(s, level, optNumber(level, opt), borrow mut v as *mut i64);
     if (rc != 0) {
         return rc;
     }
@@ -1056,8 +1111,15 @@ unsafe fn msgHandlesIn(control: u64, controllen: u64, hp: *mut unix_handles) -> 
 }
 
 /// A datagram's or raw socket's sendmsg: gathered into one buffer and sent once, handles and all.
-/// Safety: in a process's thread; `s` is referenced; `m` is the call's header; `to` and `hp` are live or null.
-unsafe fn sendGathered(s: *mut socket, m: *MsgHdr, to: *AnyAddr, hp: *mut unix_handles, how: u32) -> i64 {
+/// Safety: in a process's thread; `s` is referenced; `m` is the call's header; `to`, `hp` and `via` are live or null.
+unsafe fn sendGathered(
+    s: *mut socket,
+    m: *MsgHdr,
+    to: *AnyAddr,
+    hp: *mut unix_handles,
+    how: u32,
+    via: *net_via,
+) -> i64 {
     let msg = Ptr.toBorrow(m);
     var iov = Iovec { base: 0, len: 0 };
     let ip = borrow mut iov as *mut Iovec;
@@ -1095,7 +1157,7 @@ unsafe fn sendGathered(s: *mut socket, m: *MsgHdr, to: *AnyAddr, hp: *mut unix_h
         if (isUnix(s)) {
             rc = unix_send(s, tmp as *void, at, uaOf(to), hp, how);
         } else {
-            rc = ksock_send(s, tmp as *void, at, naOf(to), how);
+            rc = ksock_send_via(s, tmp as *void, at, naOf(to), how, via);
         }
     }
     kfree(tmp as *mut void);
@@ -1141,6 +1203,15 @@ unsafe fn sendElements(s: *mut socket, m: *MsgHdr, to: *AnyAddr, hp: *mut unix_h
     return if (done > 0) done else rc;
 }
 
+/// Whether a datagram of an IPv6 socket's goes to an IPv4 address: `to`, or where that is null the socket's peer.
+/// Safety: `s` is a live inet socket; `to` is null or live.
+unsafe fn goesToFour(s: *mut socket, to: *netaddr) -> bool {
+    var peer = [0u32; 5]; // a struct netaddr
+    let p = borrow mut peer as *mut [u32; 5] as *mut netaddr;
+    ksock_getpeername(s, p); // or nothing, where it has none
+    return netaddr_is_mapped(if (to.isNull()) p as *netaddr else to);
+}
+
 /// Safety: the dispatcher's.
 @export("lx_sendmsg")
 unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
@@ -1168,7 +1239,18 @@ unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
     }
     var words = [0u64; 49]; // a struct unix_handles, nr 0
     let hp = borrow mut words as *mut [u64; 49] as *mut unix_handles;
-    var rc = msgHandlesIn(m.control, m.controllen, hp) as i64;
+    var ask = [0u64; 4]; // a struct net_via
+    let via = borrow mut ask as *mut [u64; 4] as *mut net_via;
+    let six = Ptr.toBorrow(s).family == LX_AF_INET6;
+    let inet = six || Ptr.toBorrow(s).family == LX_AF_INET;
+    var rc = (if (!inet) msgHandlesIn(m.control, m.controllen, hp) else lx_via_read(
+        m.control,
+        m.controllen,
+        !six || goesToFour(s, if (haveTo) naOf(tp as *AnyAddr) else 0 as *netaddr),
+        six,
+        !isStream(s),
+        via,
+    )) as i64;
     if (rc == 0 && !isUnix(s) && Ptr.toBorrow(hp as *unix_handles).nr > 0) {
         rc = -EINVAL as i64;
     }
@@ -1179,7 +1261,14 @@ unsafe fn sendmsg(a: *mut syscall_args) -> i64 {
     let dest = if (haveTo) tp as *AnyAddr else 0 as *AnyAddr;
     if (rc == 0) {
         rc = if (isStream(s)) sendElements(s, mp as *MsgHdr, dest, hp, how)
-            else sendGathered(s, mp as *MsgHdr, dest, hp, how);
+            else sendGathered(
+                s,
+                mp as *MsgHdr,
+                dest,
+                hp,
+                how,
+                if (inet && m.control != 0) via as *net_via else 0 as *net_via,
+            );
     }
     unix_handles_drop(hp); // whatever no message took
     sockPut(s);
@@ -1244,8 +1333,21 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     if (!un) {
         hs.nr = 0;
     }
+    var came = [0u64; 9]; // a struct net_info
+    let info = borrow mut came as *mut [u64; 9] as *mut net_info;
+    let family = Ptr.toBorrow(s).family;
+    let told = !isStream(s) && (family == LX_AF_INET || family == LX_AF_INET6);
     if (n == 0) {
-        n = recvPiece(s, tmp, want, fp, hp, recvHow(s, flags), borrow mut oflags as *mut u32);
+        n = recvPiece(
+            s,
+            tmp,
+            want,
+            fp,
+            hp,
+            recvHow(s, flags),
+            borrow mut oflags as *mut u32,
+            if (told) info else 0 as *mut net_info,
+        );
     }
     if (isStream(s) && (flags & (LX_MSG_WAITALL | LX_MSG_PEEK)) == LX_MSG_WAITALL && hs.nr == 0) {
         // The rest, as recvfrom's; bytes that bring handles are left for the next call, which has room for them.
@@ -1261,6 +1363,7 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
                 0 as *mut unix_handles,
                 recvHow(s, flags),
                 borrow mut later as *mut u32,
+                0 as *mut net_info,
             );
             oflags = oflags | later;
             n += if (k > 0) k else 0;
@@ -1332,6 +1435,20 @@ unsafe fn recvmsg(a: *mut syscall_args) -> i64 {
     }
     if ((oflags & COSMO_MSG_TRUNC) != 0) {
         mflags = mflags | LX_MSG_TRUNC;
+    }
+    if (n >= 0 && told) {
+        // What the program asked to be told of a datagram, or of one that failed.
+        let used = lx_info_write(
+            m.control,
+            m.controllen,
+            family == LX_AF_INET6,
+            ksock_wants(s),
+            info as *net_info,
+            borrow mut mflags as *mut u32,
+        );
+        controllen = if (used > 0) truncate<u64>(used) else 0;
+        n = if (used < 0) used else n;
+        mflags = mflags | (if ((flags & LX_MSG_ERRQUEUE) != 0) LX_MSG_ERRQUEUE else 0);
     }
     if (n >= 0 && m.name != 0 && m.namelen != 0) {
         // The sender's name, bounded by msg_namelen, the full size back.

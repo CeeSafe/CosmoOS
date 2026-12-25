@@ -12,6 +12,7 @@
 
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
@@ -138,7 +139,11 @@ bool tcp_pmtu_notify(const struct netaddr *l, const struct netaddr *r, uint32_t 
     (void)l; (void)r; (void)s; (void)m;
     return false;
 }
-bool udp_error_notify(const struct netaddr *l, const struct netaddr *r, int e) { (void)l; (void)r; (void)e; return false; }
+bool udp_error_notify(const struct netaddr *l, const struct netaddr *r, int e, struct net_info *w, const struct mbuf *m, uint32_t at)
+{
+    (void)l, (void)r, (void)e, (void)w, (void)m, (void)at;
+    return false;
+}
 bool udp_has_socket(const struct netaddr *l, const struct netaddr *r) { (void)l; (void)r; return false; }
 bool icmp_ratelimit_allow(void) { return true; }
 uint32_t fw_input_verdict6(struct netif *n, struct mbuf *m, const struct in6_addr *s, const struct in6_addr *d, uint8_t p,

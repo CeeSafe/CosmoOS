@@ -18,6 +18,7 @@ extern "C" {
     "kernel/socket.h",
     "kernel/net/tcp.h",
     "kernel/net/raw.h",
+    "kernel/net/netinfo.h",
     "kernel/cred.h",
     "kernel/thread.h",
     "kernel/unix.h",
@@ -49,6 +50,28 @@ extern "C" {
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        wants: AtomicU32;
+    }
+    /// netinfo.cee's: what is said of a datagram that failed.
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
+    }
+    /// What one message is to be sent with, over what its socket was told.
+    struct net_via {
+        src: [u32; 5];
+        ifindex: u32;
+        limit: i32;
+        tos: i32;
     }
     struct waitqueue;
     struct credentials;
@@ -59,6 +82,7 @@ extern "C" {
         local: netaddr;
         remote: netaddr;
         rxq: mbufq;
+        errq: mbufq;
         sock: *mut socket;
         @cname("use") use_: net_use;
     }
@@ -143,6 +167,7 @@ extern "C" {
     fn net_use_setopt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32;
     fn net_use_getopt(u: *net_use, level: i32, opt: i32) -> i64;
     fn mbufq_len(q: *mut mbufq) -> u32;
+    fn mbufq_drain(q: *mut mbufq);
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
     fn m_freem(m: *mut mbuf);
     fn socket_floor_type() -> *kobject_type;
@@ -153,11 +178,9 @@ extern "C" {
     fn udp_pcb_init(pcb: *mut udp_pcb, family: u16) -> i32;
     fn udp_unbind(pcb: *mut udp_pcb);
     fn udp_bind(pcb: *mut udp_pcb, local: *netaddr) -> i32;
-    fn udp_sendto(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr) -> i32;
     fn udp_recv(pcb: *mut udp_pcb) -> *mut mbuf;
     fn raw_pcb_new(sock: *mut socket, proto: u8) -> *mut raw_pcb;
     fn raw_pcb_free(pcb: *mut raw_pcb);
-    fn raw_sendto(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i32;
     fn raw_recv(pcb: *mut raw_pcb) -> *mut mbuf;
     fn tcp_pcb_new(family: u16) -> *mut tcp_pcb;
     fn tcp_close(pcb: *mut tcp_pcb);
@@ -208,8 +231,20 @@ extern "C" {
 }
 
 extern "C" {
-    /// mbuf.cee: the head packet's bytes and sender, left on the queue; its length, or -1.
-    fn mbufq_peek(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr) -> i64;
+    /// mbuf.cee: the head packet's bytes, sender and the rest it came with, left on the queue; its length, or -1.
+    fn mbufq_peek(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr, info: *mut net_info) -> i64;
+    /// netinfo.cee: what a packet came with; which options ask to be told of it, and setting and reading them.
+    fn net_info_of(m: *mbuf, out: *mut net_info);
+    fn net_info_errors(level: i32, opt: i32) -> bool;
+    fn net_info_setopt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32;
+    fn net_info_getopt(u: *net_use, level: i32, opt: i32) -> i64;
+    /// udp.cee and raw.cee: a send with what one message asks; and the oldest thing said of a datagram that failed.
+    fn udp_sendto_via(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
+    fn raw_sendto_via(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
+    fn udp_recv_error(pcb: *mut udp_pcb) -> *mut mbuf;
+    /// ipv4.cee and ipv6.cee: what one packet to an address may carry.
+    fn ipv4_width(dst: u32, learnt: bool) -> u32;
+    fn ipv6_width(dst: *in6_addr, learnt: bool) -> u32;
     /// tcp.cee: tcp_recv's answer without its effect; whether everything sent is acknowledged, a FIN too.
     fn tcp_peek(pcb: *mut tcp_pcb, data: *mut void, len: usize, peerClosed: *mut bool) -> i64;
     fn tcp_all_acked(pcb: *mut tcp_pcb) -> bool;
@@ -247,6 +282,12 @@ const SO_SNDTIMEO: i32 = 21;
 const PEEK: u32 = 0x02;
 const TRUNC: u32 = 0x20;
 const DONTWAIT: u32 = 0x40;
+/// MSG_ERRQUEUE: the next thing said of what was sent, in place of what came.
+const FAULTS: u32 = 0x2000;
+const IP_MTU: i32 = 14;
+const IPV6_MTU: i32 = 24;
+const IP_MTU_DISCOVER: i32 = 10;
+const IPV6_MTU_DISCOVER: i32 = 23;
 /// No deadline (sock_deadline), and the longest time limit kept: 100 years.
 const NEVER: u64 = ~0u64;
 const LIMIT_MOST_US: i64 = 3_153_600_000_000_000;
@@ -1015,7 +1056,13 @@ unsafe fn mayReach(s: *mut socket, to: *netaddr) -> bool =>
 /// socket.h's ksock_send: a datagram, or a stream's bytes (blocking until all are queued, unless non-blocking).
 /// Safety: `s` is a live socket; `buf` has `len` readable bytes; `to` is null or points to a netaddr.
 @export("ksock_send")
-unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -> i64 {
+unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -> i64 =>
+    sendVia(s, buf, len, to, how, 0 as *net_via);
+
+/// The same, of a datagram, with what this one message asks (`via`, or null).
+/// Safety: as send; `via` is null or live.
+@export("ksock_send_via")
+unsafe fn sendVia(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32, via: *net_via) -> i64 {
     if (Ptr.toBorrowMut(s).family == AF_UNIX) {
         if (!to.isNull()) {
             return -EAFNOSUPPORT as i64; // an inet address cannot name a unix peer
@@ -1036,7 +1083,7 @@ unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -
         if (!to.isNull() && !mayReach(s, to)) {
             return -EACCES as i64;
         }
-        let rc = raw_sendto(Ptr.toBorrowMut(s).raw, buf, len, to); // -EDESTADDRREQ without `to`
+        let rc = raw_sendto_via(Ptr.toBorrowMut(s).raw, buf, len, to, via); // -EDESTADDRREQ without `to`
         return if (rc != 0) rc as i64 else truncate<i64>(len);
     }
     if (kind == SOCK_DGRAM) {
@@ -1056,7 +1103,7 @@ unsafe fn send(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32) -
             return -EACCES as i64;
         }
         mutex_lock(lockOf(s));
-        let rc = udp_sendto(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, buf, len, dst);
+        let rc = udp_sendto_via(borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb, buf, len, dst, via);
         if (rc == 0 && Ptr.toBorrowMut(s).state == SS_UNCONNECTED) {
             setState(s, SS_BOUND);
         }
@@ -1116,6 +1163,51 @@ unsafe fn deliverDatagram(m: *mut mbuf, buf: *mut void, len: usize, from: *mut n
     return n as i64;
 }
 
+/// The next thing said of a datagram that failed (udp.cee's queue of them), into the same places as a datagram. The
+/// error that a call would have returned goes with the last of them, unless another came meanwhile.
+/// Safety: as receiveInfo.
+unsafe fn fault(
+    s: *mut socket,
+    buf: *mut void,
+    len: usize,
+    from: *mut netaddr,
+    flags: *mut u32,
+    info: *mut net_info,
+) -> i64 {
+    let b = Ptr.toBorrowMut(s);
+    if (b.kind != SOCK_DGRAM || b.family == AF_NETLINK) {
+        return -EAGAIN as i64;
+    }
+    var token: u64 = 0;
+    errorPeek(s, borrow mut token as *mut u64);
+    let m = udp_recv_error(borrow mut b.udp as *mut udp_pcb);
+    if (m.isNull()) {
+        return -EAGAIN as i64;
+    }
+    let size = layoutOf<net_info>().size;
+    var words = [0u64; 9]; // a struct net_info
+    let what = borrow mut words as *mut [u64; 9] as *mut net_info;
+    m_copydata(m as *mbuf, 0, truncate<u32>(size), what as *mut void);
+    let whole = Ptr.toBorrow(m as *mbuf).pkt.len as usize - size;
+    let n = if (whole < len) whole else len;
+    m_copydata(m as *mbuf, truncate<u32>(size), truncate<u32>(n), buf);
+    m_freem(m);
+    if (mbufq_len(borrow mut b.udp.errq as *mut mbufq) == 0) {
+        errorDelivered(s, token);
+    }
+    if (!from.isNull()) {
+        copyAddr(from, borrow Ptr.toBorrow(what as *net_info).dst as *[u32; 5] as *netaddr);
+        named(s, from);
+    }
+    if (!flags.isNull() && whole > len) {
+        flags.write(TRUNC);
+    }
+    if (!info.isNull()) {
+        SliceMut.fromRaw(info as *mut u64, 9).copyFrom(words[..]);
+    }
+    return truncate<i64>(n);
+}
+
 /// socket.h's ksock_recvfrom.
 /// Safety: as receive.
 @export("ksock_recvfrom")
@@ -1140,19 +1232,23 @@ unsafe fn datagram(
     from: *mut netaddr,
     how: u32,
     cut: borrow mut bool,
+    info: *mut net_info,
 ) -> i64 {
     let raw = Ptr.toBorrow(s as *socket).kind == SOCK_RAW;
     let until = deadline(s, false);
     var whole: i64 = -1;
     loop {
         if ((how & PEEK) != 0) {
-            whole = mbufq_peek(queueOf(s), buf, saturatingTruncate<u32>(len), from);
+            whole = mbufq_peek(queueOf(s), buf, saturatingTruncate<u32>(len), from, info);
         } else {
             let m = if (raw) raw_recv(Ptr.toBorrowMut(s).raw) else udp_recv(
                 borrow mut Ptr.toBorrowMut(s).udp as *mut udp_pcb,
             );
             if (!m.isNull()) {
                 whole = Ptr.toBorrow(m as *mbuf).pkt.len as i64;
+                if (!info.isNull()) {
+                    net_info_of(m as *mbuf, info);
+                }
                 deliverDatagram(m, buf, len, from);
             }
         }
@@ -1182,7 +1278,22 @@ unsafe fn datagram(
 /// every return, since the doors copy it out even for 0.
 /// Safety: `s` is a live socket; `buf` has room for `len` bytes; `from` and `flags` are null or writable.
 @export("ksock_recv")
-unsafe fn receive(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr, how: u32, flags: *mut u32) -> i64 {
+unsafe fn receive(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr, how: u32, flags: *mut u32) -> i64 =>
+    receiveInfo(s, buf, len, from, how, flags, 0 as *mut net_info);
+
+/// The same, and what a datagram came with into `info`, if that is not null; or, with FAULTS, the next thing said of a
+/// datagram that was sent: its own bytes, where it was going as `from`, and the rest in `info`; -EAGAIN for none.
+/// Safety: as receive; `info` is null or writable.
+@export("ksock_recv_info")
+unsafe fn receiveInfo(
+    s: *mut socket,
+    buf: *mut void,
+    len: usize,
+    from: *mut netaddr,
+    how: u32,
+    flags: *mut u32,
+    info: *mut net_info,
+) -> i64 {
     if (!from.isNull()) {
         clearAddr(from);
     }
@@ -1193,13 +1304,16 @@ unsafe fn receive(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr
         return unix_recv(s, buf, len, 0 as *mut unix_addr, 0 as *mut unix_handles, flags, how);
     }
     let kind = Ptr.toBorrowMut(s).kind;
+    if ((how & FAULTS) != 0) {
+        return fault(s, buf, len, from, flags, info);
+    }
     if (kind != SOCK_STREAM) {
         let family = Ptr.toBorrowMut(s).family;
         if (kind == SOCK_DGRAM && family != AF_NETLINK && Ptr.toBorrowMut(s).udp.local.port == 0) {
             return -EINVAL as i64; // unbound: nothing can arrive
         }
         var cut = false;
-        let n = datagram(s, buf, len, from, how, borrow mut cut);
+        let n = datagram(s, buf, len, from, how, borrow mut cut, info);
         if (cut && !flags.isNull()) {
             flags.write(TRUNC);
         }
@@ -1360,6 +1474,70 @@ unsafe fn setOwn(s: *mut socket, opt: i32, value: i64) -> i32? {
     return null;
 }
 
+/// netinfo.cee's options, set: what a program that reads recvmsg's control messages wants to be told, and how large
+/// packets are treated. A connection's are never cut and its segments keep to the way's width, whichever of the two
+/// manners that say so is asked for. A native program is refused the rest of them: nothing would tell it.
+/// Safety: `s` is a live socket; net_info_option(level, opt).
+@export("ksock_info_setopt")
+unsafe fn setInfoOpt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
+    let b = Ptr.toBorrowMut(s);
+    if (!(isMark(s, level) || (level == SOL_SOCKET && b.family != AF_UNIX && b.family != AF_NETLINK))) {
+        return -ENOPROTOOPT;
+    }
+    if (b.kind == SOCK_STREAM) {
+        return if (!isDiscover(level, opt)) -ENOPROTOOPT
+            else if (value < 0 || value > 5) -EINVAL
+            else if (value == 1 || value == 2) net_info_setopt(useOf(s), level, opt, value)
+            else -ENOPROTOOPT;
+    }
+    let errors = net_info_errors(level, opt);
+    if (errors && b.kind != SOCK_DGRAM) {
+        return -ENOPROTOOPT;
+    }
+    let rc = net_info_setopt(useOf(s), level, opt, value);
+    if (errors && value == 0) {
+        mbufq_drain(borrow mut b.udp.errq as *mut mbufq);
+    }
+    return rc;
+}
+
+/// Safety: as setInfoOpt; `value` is writable.
+@export("ksock_info_getopt")
+unsafe fn getInfoOpt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
+    let b = Ptr.toBorrow(s as *socket);
+    let told = b.kind != SOCK_STREAM && (b.kind == SOCK_DGRAM || !net_info_errors(level, opt));
+    if (!(isMark(s, level) || (level == SOL_SOCKET && b.family != AF_UNIX && b.family != AF_NETLINK)) ||
+        !(told || isDiscover(level, opt))) {
+        return -ENOPROTOOPT;
+    }
+    value.write(net_info_getopt(useOf(s) as *net_use, level, opt));
+    return 0;
+}
+
+fn isDiscover(level: i32, opt: i32) -> bool =>
+    (level == IPPROTO_IP && opt == IP_MTU_DISCOVER) || (level == IPPROTO_IPV6 && opt == IPV6_MTU_DISCOVER);
+
+/// What the program of an inet socket asked to be told: netinfo.cee's WANT_*.
+/// Safety: `s` is a live inet socket.
+@export("ksock_wants")
+unsafe fn wants(s: *mut socket) -> u32 => if (Ptr.toBorrow(s as *socket).kind == SOCK_STREAM) 0
+    else Ptr.toBorrow(useOf(s) as *net_use).wants.loadWith(LoadOrdering.Relaxed);
+
+/// IP_MTU and IPV6_MTU: what a packet to the peer may carry; -ENOTCONN without one.
+/// Safety: `s` is a live inet socket.
+unsafe fn widthTo(s: *mut socket) -> i64 {
+    var words = [0u32; 5];
+    let peer = borrow mut words as *mut [u32; 5] as *mut netaddr;
+    if (Ptr.toBorrow(s as *socket).state != SS_CONNECTED || getPeerName(s, peer) != 0) {
+        return -ENOTCONN as i64;
+    }
+    if (netaddr_is_mapped(peer as *netaddr)) {
+        netaddr_unmap(peer);
+    }
+    return if (Ptr.toBorrow(peer as *netaddr).family as i32 == AF_INET) ipv4_width(words[1], true) as i64
+        else ipv6_width(borrow Ptr.toBorrow(peer as *netaddr).v6 as *in6_addr, true) as i64;
+}
+
 /// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
 /// The time limits are every socket's, SO_BROADCAST a datagram's, IPV6_V6ONLY an IPv6 one's (it starts at 1, and Linux's
 /// door sets 0), the rest a connection's (tcp_setopt). Any other option, or one on
@@ -1465,6 +1643,11 @@ unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
         v = about(s, opt) ?? 0;
     } else if (level == IPPROTO_IPV6 && family == AF_INET6 && opt == IPV6_V6ONLY) {
         v = if (isDual(s)) 0 else 1;
+    } else if (isMark(s, level) && opt == (if (level == IPPROTO_IP) IP_MTU else IPV6_MTU)) {
+        v = widthTo(s);
+        if (v < 0) {
+            return truncate<i32>(v);
+        }
     } else if (isMark(s, level)) {
         v = net_use_getopt(useOf(s) as *net_use, level, opt);
     } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {
@@ -1547,6 +1730,9 @@ unsafe fn ready(s: *mut socket) -> u32 {
     } else if (kind == SOCK_DGRAM) {
         if (mbufq_len(borrow mut Ptr.toBorrowMut(s).udp.rxq as *mut mbufq) > 0) {
             r |= IO_READABLE;
+        }
+        if (mbufq_len(borrow mut Ptr.toBorrowMut(s).udp.errq as *mut mbufq) > 0) {
+            r |= IO_ERROR;
         }
         r |= IO_WRITABLE;
     } else {

@@ -49,6 +49,7 @@ extern "C" {
         maxbytes: u32;
         lock: spinlock_t;
     }
+    struct net_info;
     struct mbuf_stats {
         mbufs_alive: u64;
         clusters_alive: u64;
@@ -60,6 +61,11 @@ extern "C" {
     /// compiler.h: whether this is a debug build (CONFIG_DEBUG).
     @constant
     fn COSMO_CONFIG_DEBUG() -> bool;
+}
+
+extern "C" {
+    /// netinfo.cee: what came with a packet besides its bytes.
+    fn net_info_of(m: *mbuf, out: *mut net_info);
 }
 
 /// mbuf.h's sizes and flags.
@@ -640,7 +646,7 @@ unsafe fn dequeue(q: *mut mbufq) -> *mut mbuf {
 /// and its whole length returned; -1 for an empty queue. Under the queue's lock, since a reader may take the packet.
 /// Safety: as mbufq_dequeue; `to` has room for `len` bytes.
 @export("mbufq_peek")
-unsafe fn peekHead(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr) -> i64 {
+unsafe fn peekHead(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr, info: *mut net_info) -> i64 {
     let lock = queueLock(q);
     let state = spin_lock_irqsave(lock);
     let m = Ptr.toBorrow(q as *mbufq).head as *mbuf;
@@ -654,6 +660,9 @@ unsafe fn peekHead(q: *mut mbufq, to: *mut void, len: u32, src: *mut netaddr) ->
             sender.family = b.pkt.src.family;
             sender.port = b.pkt.src.port;
             sender.v6.s6_addr = b.pkt.src.v6.s6_addr;
+        }
+        if (!info.isNull()) {
+            net_info_of(m, info);
         }
     }
     spin_unlock_irqrestore(lock, state);

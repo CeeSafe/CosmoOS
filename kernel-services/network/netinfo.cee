@@ -1,0 +1,217 @@
+// netinfo.cee - What a datagram came with and what its sender may say of it besides its bytes, in CeeSafe: the address
+// and interface it came to, its limit, class and time; and, of one that failed, what the network said. Here are the
+// records that UDP, the raw sockets, ICMP and the socket layer hand each other, which of it a socket's program asked
+// for (ip(7), ipv6(7), socket(7)), and what an ICMP error means as an errno. compat/linux/lxcmsg.cee writes them as
+// recvmsg's control messages and reads sendmsg's.
+
+@header("kernel/net/inet.h", "kernel/mbuf.h")
+extern "C" {
+    struct in6_addr {
+        s6_addr: [u8; 16];
+    }
+    struct netaddr {
+        family: u16;
+        port: u16;
+        v6: in6_addr;
+    }
+    struct mbuf_pkt {
+        hops: u16;
+        tos: u8;
+        rx_ns: u64;
+        rxif: u32;
+        dst: netaddr;
+    }
+    struct mbuf {
+        pkt: mbuf_pkt;
+    }
+    /// inet.h: `wants` holds WANT_* below; `pmtu` and `pmtu6` how large packets are treated, by Linux's numbers with the
+    /// lowest bit turned, so that 0 is its default.
+    struct net_use {
+        pmtu: AtomicU8;
+        pmtu6: AtomicU8;
+        wants: AtomicU32;
+    }
+}
+
+/// What a datagram came with; or, where `err` is not 0, what was said of one that was sent, of which `dst` is where it
+/// was going. An address is a struct netaddr's five words.
+@repr(C)
+struct net_info {
+    dst: [u32; 5];
+    /// Who said that it failed; family 0 where that is this host's own word.
+    from: [u32; 5];
+    /// When it came, by clock_now_ns; 0: not known.
+    rx_ns: u64;
+    ifindex: u32;
+    /// An errno, positive; and what goes with it: how wide the way is.
+    err: u32;
+    info: u32;
+    ttl: u8;
+    tos: u8;
+    /// ORIGIN_*, and the ICMP message's type and code.
+    origin: u8;
+    kind: u8;
+    code: u8;
+}
+
+/// What one message is to be sent with, over what its socket was told: a source (family 0: none named), an interface
+/// (0: any), a limit and a class (-1: the socket's).
+@repr(C)
+struct net_via {
+    src: [u32; 5];
+    ifindex: u32;
+    limit: i32;
+    tos: i32;
+}
+
+const EHOSTDOWN: u32 = 112;
+const EACCES: u32 = 13;
+const EINVAL: i32 = 22;
+const ENONET: u32 = 64;
+const EPROTO: u32 = 71;
+const EMSGSIZE: u32 = 90;
+const ENOPROTOOPT: i32 = 92;
+const EOPNOTSUPP: u32 = 95;
+const ENETUNREACH: u32 = 101;
+const ECONNREFUSED: u32 = 111;
+const EHOSTUNREACH: u32 = 113;
+
+const IPPROTO_IP: i32 = 0;
+const SOL_SOCKET: i32 = 1;
+const IPPROTO_IPV6: i32 = 41;
+
+/// What a program can ask to be told, a bit each, IPv4's and IPv6's apart: in the order in which Linux writes them.
+const WANT_TIME_US: u32 = 1;
+const WANT_TIME_NS: u32 = 2;
+const WANT_ADDR4: u32 = 4;
+const WANT_TTL: u32 = 8;
+const WANT_TOS: u32 = 16;
+const WANT_ERR4: u32 = 32;
+const WANT_ADDR6: u32 = 64;
+const WANT_HOPS: u32 = 128;
+const WANT_CLASS: u32 = 256;
+const WANT_ERR6: u32 = 512;
+
+const IP_MTU_DISCOVER: i32 = 10;
+const IPV6_MTU_DISCOVER: i32 = 23;
+const MTU_DISCOVER_LAST: i64 = 5;
+
+/// The option that asks for each, as Linux numbers them; 0 for any other.
+fn wantOf(level: i32, opt: i32) -> u32 {
+    if (level == SOL_SOCKET) {
+        return if (opt == 29 || opt == 63) WANT_TIME_US else if (opt == 35 || opt == 64) WANT_TIME_NS else 0;
+    }
+    if (level == IPPROTO_IP) {
+        return if (opt == 8) WANT_ADDR4 else if (opt == 12) WANT_TTL else if (opt == 13) WANT_TOS
+            else if (opt == 11) WANT_ERR4 else 0;
+    }
+    if (level == IPPROTO_IPV6) {
+        return if (opt == 49) WANT_ADDR6 else if (opt == 51) WANT_HOPS else if (opt == 66) WANT_CLASS
+            else if (opt == 25) WANT_ERR6 else 0;
+    }
+    return 0;
+}
+
+fn isDiscover(level: i32, opt: i32) -> bool =>
+    (level == IPPROTO_IP && opt == IP_MTU_DISCOVER) || (level == IPPROTO_IPV6 && opt == IPV6_MTU_DISCOVER);
+
+/// Whether an option is one of this file's.
+@export("net_info_option")
+fn isOption(level: i32, opt: i32) -> bool => wantOf(level, opt) != 0 || isDiscover(level, opt);
+
+/// Whether it asks for the errors that come back, which only UDP keeps.
+@export("net_info_errors")
+fn asksErrors(level: i32, opt: i32) -> bool => (wantOf(level, opt) & (WANT_ERR4 | WANT_ERR6)) != 0;
+
+/// One of them set: 0, or -EINVAL for a way of treating large packets that there is not.
+/// Safety: `u` is live; isOption(level, opt).
+@export("net_info_setopt")
+unsafe fn setOpt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32 {
+    let b = Ptr.toBorrow(u as *net_use);
+    if (isDiscover(level, opt)) {
+        if (value < 0 || value > MTU_DISCOVER_LAST) {
+            return -EINVAL;
+        }
+        (if (level == IPPROTO_IPV6) borrow b.pmtu6 else borrow b.pmtu).storeWith(
+            truncate<u8>(value) ^ 1,
+            StoreOrdering.Relaxed,
+        );
+        return 0;
+    }
+    let bit = wantOf(level, opt);
+    // The time in one form at once.
+    let other = if ((bit & (WANT_TIME_US | WANT_TIME_NS)) != 0) WANT_TIME_US | WANT_TIME_NS else bit;
+    b.wants.fetchAndWith(other ^ 0xffffffff, Ordering.Relaxed);
+    if (value != 0) {
+        b.wants.fetchOrWith(bit, Ordering.Relaxed);
+    }
+    return 0;
+}
+
+/// Safety: as setOpt.
+@export("net_info_getopt")
+unsafe fn getOpt(u: *net_use, level: i32, opt: i32) -> i64 {
+    let b = Ptr.toBorrow(u);
+    if (isDiscover(level, opt)) {
+        let set = (if (level == IPPROTO_IPV6) borrow b.pmtu6 else borrow b.pmtu).loadWith(LoadOrdering.Relaxed);
+        return (set ^ 1) as i64;
+    }
+    return if ((b.wants.loadWith(LoadOrdering.Relaxed) & wantOf(level, opt)) != 0) 1 else 0;
+}
+
+/// What came with the packet `m`, as its protocol noted it when it queued it.
+/// Safety: `m` is a packet; `out` is writable.
+@export("net_info_of")
+unsafe fn infoOf(m: *mbuf, out: *mut net_info) {
+    let p = borrow Ptr.toBorrow(m).pkt;
+    out.write(net_info {
+        dst: [0; 5],
+        from: [0; 5],
+        rx_ns: p.rx_ns,
+        ifindex: p.rxif,
+        err: 0,
+        info: 0,
+        ttl: truncate<u8>(p.hops),
+        tos: p.tos,
+        origin: 0,
+        kind: 0,
+        code: 0,
+    });
+    let d = Ptr.toBorrowMut(borrow mut Ptr.toBorrowMut(out).dst as *mut [u32; 5] as *mut netaddr);
+    d.family = p.dst.family;
+    d.port = p.dst.port;
+    d.v6.s6_addr = p.dst.v6.s6_addr;
+}
+
+const ICMP_UNREACH: u8 = 3;
+const ICMP_TIME_EXCEEDED: u8 = 11;
+const ICMP_PARAM_PROBLEM: u8 = 12;
+const ICMP6_UNREACH: u8 = 1;
+const ICMP6_TOO_BIG: u8 = 2;
+const ICMP6_TIME_EXCEEDED: u8 = 3;
+const ICMP6_PARAM_PROBLEM: u8 = 4;
+
+/// What Linux makes of an ICMP error, for a program that asked for them: an errno; 0 for what is no error.
+@export("net_info_errno")
+fn errnoOf(six: bool, kind: u8, code: u8) -> u32 {
+    if (six) {
+        let unreach = [ENETUNREACH, EACCES, EHOSTUNREACH, EHOSTUNREACH, ECONNREFUSED, EACCES, EACCES];
+        return if (kind == ICMP6_UNREACH) (if (code < 7) unreach[code as usize] else EPROTO)
+            else if (kind == ICMP6_TOO_BIG) EMSGSIZE
+            else if (kind == ICMP6_TIME_EXCEEDED) EHOSTUNREACH
+            else if (kind == ICMP6_PARAM_PROBLEM) EPROTO
+            else 0;
+    }
+    // Network, host, protocol, port, too large, source route; then unknown, isolated, forbidden, for the class, by a
+    // filter or a precedence.
+    let unreach = [
+        ENETUNREACH, EHOSTUNREACH, truncate<u32>(
+            ENOPROTOOPT,
+        ), ECONNREFUSED, EMSGSIZE, EOPNOTSUPP, ENETUNREACH, EHOSTDOWN, ENONET,
+        ENETUNREACH, EHOSTUNREACH, ENETUNREACH, EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH,
+    ];
+    return if (kind == ICMP_UNREACH) (if (code < 16) unreach[code as usize] else 0)
+        else if (kind == ICMP_TIME_EXCEEDED) EHOSTUNREACH
+        else if (kind == ICMP_PARAM_PROBLEM) EPROTO
+        else 0;
+}

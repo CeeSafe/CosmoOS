@@ -38,6 +38,7 @@
 
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
@@ -65,8 +66,9 @@
  * made it this: a fragment is held or refused by its address, and a UDP datagram past the MTU goes out in fragments.
  * With fragments dropped as they are counted and such datagrams refused, the new code gives the C's. A packet's marks
  * going with its start (test_mbuf.c, "mbuf marks") made it 0x78536580b815e6d3 from 0x9b7bede2f92564b1; an ICMP error
- * about a datagram to the loopback net, which it used to swallow, made it this. */
-#define IPV4_DIGEST 0xa12abff052ce23fdull
+ * about a datagram to the loopback net, which it used to swallow, made it 0xa12abff052ce23fd; and one that quotes up to
+ * 548 bytes of what failed, not 28, this. */
+#define IPV4_DIGEST 0x95e853e3d48ee2a6ull
 #define ROUNDS 20000u
 #define FRAG_TTL_NS (30ull * 1000000000ull)   /* ipfrag.cee's TTL_NS */
 #define SEED 0xC05F5FA2026B0012ull
@@ -412,8 +414,30 @@ void raw_icmp_input(const struct mbuf *m, const struct ipv4_hdr *iph)
     mix(iph, sizeof(*iph));
 }
 
-bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err)
+static bool g_has_socket;
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
 {
+    (void)local, (void)remote;
+    return g_has_socket;
+}
+
+/* The last thing said of a datagram, and what of it was quoted. */
+static struct net_info g_said;
+static uint8_t g_quote[16];
+static uint32_t g_quoted;
+static unsigned g_said_n;
+
+bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
+                      const struct mbuf *m, uint32_t at)
+{
+    g_said = *what;
+    g_quoted = m->pkt.len > at ? m->pkt.len - at : 0;
+    if (g_quoted != 0)
+        m_copydata(m, at, g_quoted < 16 ? g_quoted : 16, g_quote);
+    g_said_n++;
+    if (err == 0 || err == -EMSGSIZE)
+        return false;   /* the C did not call for these: not in the digest */
     mix(local, sizeof(*local));
     mix(remote, sizeof(*remote));
     note(24, (uint64_t)(int64_t)err);
@@ -1318,10 +1342,105 @@ static void test_fragments(void)
     EXPECT(g_live == live);
 }
 
+uint32_t ipv4_width(uint32_t dst, bool learnt);
+bool ipv4_goes_by(uint32_t dst, uint32_t index);
+
+/* `len` bytes for `far`, sent in one manner of IP_MTU_DISCOVER's: the packets that go, or the error; whether the first
+ * says that it may not be cut. */
+static int sent_as(unsigned how, uint32_t len, uint32_t far, bool *sealed)
+{
+    struct mbuf *m = payload_of(len);
+    m->pkt.hops = (uint16_t)((how ^ 1) << 12);
+    int rc = ipv4_output(m, 0, far, IPPROTO_UDP, 9);
+    uint8_t h[20] = { 0 };
+    if (g_nkept != 0)
+        EXPECT(m_copydata(g_kept[0], 0, 20, h) && h[8] == 9 && g_kept[0]->pkt.hops == 0);
+    *sealed = (h[6] & 0x40) != 0;
+    rc = rc != 0 ? rc : (int)g_nkept;
+    drop_kept();
+    return rc;
+}
+
+/* An ICMP error about a datagram of ours to `far`, port 9, from port 4660, that said "ping". */
+static void error_about(uint32_t far, uint8_t kind, uint8_t code, uint16_t word, uint8_t proto)
+{
+    uint8_t b[20 + 8 + 28 + 4] = { 0 };
+    const uint32_t us = g_nifs[ETH0].ip4.addr;
+    header(b + 28, 20, 32, 1, proto, us, far);
+    memcpy(b + 48, (const uint8_t[]){ 0x12, 0x34, 0, 9, 0, 12, 0, 0, 'p', 'i', 'n', 'g' }, 12);
+    b[20] = kind, b[21] = code, b[26] = (uint8_t)(word >> 8), b[27] = (uint8_t)word;
+    uint16_t c = in_cksum(b + 20, sizeof(b) - 20);
+    memcpy(b + 22, &c, 2);
+    header(b, 20, sizeof(b), 57, IPPROTO_ICMP, A(10, 0, 2, 7), us);
+    g_said_n = 0;
+    ipv4_input(&g_nifs[ETH0], packet(b, sizeof(b)));
+}
+
+static void test_failed(void)
+{
+    g_rng = SEED;
+    setup();
+    ipv4_pmtu_flush();
+    long live = g_live;
+    g_policy = 0;
+    g_arp_answer = 0;
+    g_tx_rc = 0;
+    g_has_default = true;
+    g_benching = true;   /* the digest is not this test's */
+    g_keep = true;
+    const uint32_t far = A(93, 184, 1, 1);
+    /* How a packet too large for the interface is treated, and one too large for the way as it was learnt. */
+    static const struct { int link, way; bool sealed; } manners[] = {
+        { 2, 2, false }, { 2, 2, true }, { -EMSGSIZE, -EMSGSIZE, true }, { -EMSGSIZE, 1, true }, { -EMSGSIZE, 1, false },
+        { 2, 1, false },
+    };
+    for (unsigned how = 0; how < 6; how++) {
+        bool sealed;
+        ipv4_pmtu_flush();
+        EXPECT(sent_as(how, 1480, far, &sealed) == 1 && sealed == manners[how].sealed);
+        EXPECT(sent_as(how, 1481, far, &sealed) == manners[how].link && !sealed);
+        ipv4_pmtu_update(far, 1000);
+        EXPECT(sent_as(how, 981, far, &sealed) == manners[how].way);
+        EXPECT(sent_as(how, 980, far, &sealed) == 1 && sealed == manners[how].sealed);
+    }
+    EXPECT(ipv4_width(far, true) == 1000 && ipv4_width(far, false) == 1500);
+    EXPECT(ipv4_goes_by(far, g_nifs[ETH0].index) && !ipv4_goes_by(far, 9999));
+
+    /* What the network says of a datagram: each kind, who says it, and the datagram's own bytes. */
+    static const struct { uint8_t kind, code; uint32_t err; } said[] = {
+        { 3, 0, 101 }, { 3, 1, 113 }, { 3, 2, 92 }, { 3, 3, 111 }, { 3, 5, 95 }, { 3, 13, 113 }, { 11, 0, 113 },
+        { 11, 1, 113 }, { 12, 0, 71 },
+    };
+    for (unsigned i = 0; i < sizeof(said) / sizeof(said[0]); i++) {
+        error_about(far, said[i].kind, said[i].code, 0, IPPROTO_UDP);
+        EXPECT(g_said_n == 1 && g_said.err == said[i].err && g_said.kind == said[i].kind && g_said.code == said[i].code);
+        EXPECT(g_said.origin == 2 && g_said.ttl == 57 && g_said.from[0] == COSMO_AF_INET &&
+               g_said.from[1] == A(10, 0, 2, 7) && g_quoted == 4 && memcmp(g_quote, "ping", 4) == 0);
+    }
+    error_about(far, 3, 77, 0, IPPROTO_UDP);
+    EXPECT(g_said_n == 0);
+    error_about(far, 11, 0, 0, IPPROTO_TCP);
+    EXPECT(g_said_n == 0);
+    /* Too large for a router: believed for a socket that is there, and then everything to that address is cut to it. */
+    ipv4_pmtu_flush();
+    error_about(far, 3, 4, 1200, IPPROTO_UDP);
+    EXPECT(g_said_n == 0 && ipv4_width(far, true) == 1500);
+    g_has_socket = true;
+    error_about(far, 3, 4, 1200, IPPROTO_UDP);
+    EXPECT(g_said_n == 1 && g_said.err == 90 && g_said.info == 1200 && ipv4_width(far, true) == 1200);
+    g_has_socket = false;
+    ipv4_pmtu_flush();
+    drop_kept();
+    g_keep = false;
+    g_benching = false;
+    EXPECT(g_live == live);
+}
+
 static const struct host_test tests[] = {
     { "ipv4 digest", test_digest },
     { "added routes", test_routes },
     { "fragments", test_fragments },
+    { "ipv4 what failed", test_failed },
 };
 
 int main(void)

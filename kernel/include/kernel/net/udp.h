@@ -21,12 +21,12 @@ struct udp_hdr {
 #define NET_EPHEMERAL_LO 49152u
 #define NET_EPHEMERAL_HI 65535u
 
-struct socket;
+struct socket; struct net_info;
 
 struct udp_pcb {
     struct netaddr local;          /* family always set; port 0 = unbound */
     struct netaddr remote;         /* connected peer or unspecified */
-    struct mbufq rxq;
+    struct mbufq rxq, errq;        /* errq: what was said of what it sent, a struct net_info and the packet's bytes each */
     struct socket *sock;
     struct list_node link;
     uint64_t rx_dropped;
@@ -48,13 +48,13 @@ void udp_set_remote(struct udp_pcb *pcb, const struct netaddr *remote);
 int udp_sendto(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to);
 /* Dequeue one datagram (or NULL). The mbuf's pkt.src is the sender. */
 struct mbuf *udp_recv(struct udp_pcb *pcb);
-/* An ICMP error quoting one of this host's flows: set it as the pending
- * error of the socket that owns the flow, and wake it. Only a *connected*
+/* An ICMP error quoting one of this host's flows: `err` becomes the pending
+ * error of the socket that owns the flow, which is woken. Only a *connected*
  * pcb matching the whole four-tuple qualifies -- an unconnected socket has
  * no flow for the message to be about, and admitting one would let anything
- * on the path kill a socket by quoting a plausible port (RFC 5927; the same
- * bar N16 sets for a reset). True if a socket took it. */
-bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err);
+ * on the path kill a socket by quoting a plausible port (RFC 5927). One that
+ * asked for its errors gets any, `what` with the packet's bytes (`m` from `at`). True if a socket took it. */
+bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what, const struct mbuf *m, uint32_t at);
 void udp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, const struct ipv6_hdr *ip6);
 struct udp_stats {
     uint64_t rx, rx_bad_len, rx_bad_cksum, rx_no_port, rx_queue_full, tx;

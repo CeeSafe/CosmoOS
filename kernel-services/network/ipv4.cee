@@ -18,6 +18,7 @@
     "kernel/net/raw.h",
     "kernel/net/tcp.h",
     "kernel/net/udp.h",
+    "kernel/net/netinfo.h",
     "arch/cpu.h",
 )
 extern "C" {
@@ -33,9 +34,24 @@ extern "C" {
         len: u32;
         hops: u16;
         tos: u8;
+        rx_ns: u64;
         proto: u16;
         csum_flags: u16;
         csum_start: u16;
+    }
+    /// netinfo.cee's: what is said of a datagram that failed.
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
     }
     /// kernel/include/kernel/netif.h: the flag word and the IPv4 triple, which other CPUs change atomically (ADR 0041
     /// §3.1); the MTU too (netif_set_mtu); the index, fixed while the interface is registered.
@@ -172,7 +188,14 @@ extern "C" {
     fn nat_in(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32, total: u16) -> bool;
     fn dhcp_client_input(nif: *mut netif, m: *mut mbuf, ihl: u32) -> bool;
     fn raw_icmp_input(m: *mbuf, iph: *ipv4_hdr);
-    fn udp_error_notify(local: *netaddr, remote: *netaddr, err: i32) -> bool;
+    fn udp_error_notify(
+        local: *netaddr,
+        remote: *netaddr,
+        err: i32,
+        what: *mut net_info,
+        m: *mbuf,
+        at: u32,
+    ) -> bool;
     fn tcp_pmtu_notify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
     fn udp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn tcp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
@@ -183,6 +206,13 @@ extern "C" {
     fn arch_cpu_relax();
 }
 
+extern "C" {
+    /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
+    fn udp_has_socket(local: *netaddr, remote: *netaddr) -> bool;
+    /// netinfo.cee: an error as an errno.
+    fn net_info_errno(six: bool, kind: u8, code: u8) -> u32;
+}
+
 const IPV4_HLEN: u32 = 20;
 /// The header's flag bits: don't fragment, more fragments. An offset counts units of eight bytes.
 const DONT_FRAGMENT: u32 = 0x4000;
@@ -190,6 +220,8 @@ const MORE_FRAGMENTS: u32 = 0x2000;
 /// What m_getcl's cluster holds behind its headroom (mbuf.h's MCLBYTES less NET_HEADROOM): a fragment's data at most.
 const CLUSTER_ROOM: u32 = 1920;
 const ICMP_HLEN: u32 = 8;
+/// An ICMP error's most bytes, its own IP header with it (RFC 1812, 4.3.2.3).
+const ERROR_MOST: u32 = 576;
 const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_TCP: u8 = 6;
@@ -200,6 +232,9 @@ const ICMP_DEST_UNREACH: u8 = 3;
 const ICMP_ECHO: u8 = 8;
 const ICMP_TIME_EXCEEDED: u8 = 11;
 const ICMP_TIMXCEED_INTRANS: u8 = 0;
+const ICMP_PARAM_PROBLEM: u8 = 12;
+/// netinfo.cee's: an ICMP message is where it is known from.
+const ORIGIN_ICMP: u8 = 2;
 const ICMP_UNREACH_NET: u8 = 0;
 const ICMP_UNREACH_HOST: u8 = 1;
 const ICMP_UNREACH_PROTO: u8 = 2;
@@ -462,10 +497,15 @@ fn pmtuFlush() {
 }
 
 /// What a datagram to `dst` may carry: the cache's MTU, else the route's, else IPV4_PMTU_MIN.
-/// Safety: the route's interface is referenced until it is put.
+/// Safety: as width.
 @export("ipv4_path_mtu")
-unsafe fn pathMtu(dst: u32) -> u32 {
-    let cached = pmtuLookup(dst);
+unsafe fn pathMtu(dst: u32) -> u32 => width(dst, true);
+
+/// The same, or, without `learnt`, the route's whatever the cache says.
+/// Safety: the route's interface is referenced until it is put.
+@export("ipv4_width")
+unsafe fn width(dst: u32, learnt: bool) -> u32 {
+    let cached = if (learnt) pmtuLookup(dst) else 0;
     if (cached != 0) {
         return cached;
     }
@@ -832,14 +872,34 @@ unsafe fn output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32 {
 }
 
 /// What the packet's socket asked its headers to carry, taken off it: the TTL or hop limit, `limit` where it asked for
-/// none, and the TOS or traffic class above it.
+/// none; the TOS or traffic class above it; and above that how a packet too large for the way is treated (`manner`).
 /// Safety: `m` is a packet of the caller's.
 unsafe fn markOf(m: *mut mbuf, limit: u8) -> u32 {
     let p = Ptr.toBorrowMut(m);
-    let mark = ((p.pkt.tos as u32) << 8) | (if (p.pkt.hops != 0) (p.pkt.hops as u32 - 1) & 0xff else limit as u32);
+    let asked = p.pkt.hops as u32 & 0xfff;
+    let mark = ((p.pkt.hops as u32 >> 12) << 16) | ((p.pkt.tos as u32) << 8) |
+        (if (asked != 0) (asked - 1) & 0xff else limit as u32);
     p.pkt.hops = 0; // over loopback the packet comes back in, and may be sent on as an answer
     p.pkt.tos = 0;
     return mark;
+}
+
+/// IP_MTU_DISCOVER's manner in a mark, by Linux's numbers: 0 cuts a packet that is too large for the way as it is known,
+/// here or on it; 1 cuts it here alone; 2 refuses it. 3 and 4 refuse one too large for the interface, and 5 cuts that,
+/// whatever is known of the way; of these 3 alone says to the routers on it that it may not be cut.
+fn manner(mark: u32) -> u32 => (mark >> 16) ^ 1;
+
+/// Whether what goes to `dst` leaves by interface `index`, or is for this host.
+/// Safety: the route's interface is referenced until it is put.
+@export("ipv4_goes_by")
+unsafe fn goesBy(dst: u32, index: u32) -> bool {
+    let nif = route(dst);
+    if (nif.isNull()) {
+        return false;
+    }
+    let yes = Ptr.toBorrow(nif).index == index || (flagsOf(nif) & NETIF_LOOPBACK) != 0;
+    put(nif);
+    return yes;
 }
 
 /// The 20 bytes in front of a datagram or of one of its fragments (`flags`: the flag bits and the offset; `mark`: as
@@ -930,19 +990,22 @@ unsafe fn cut(packet: *mut mbuf, limit: u32, src: u32, dst: u32, proto: u8, mark
 
 /// The header in front of `packet` (`src` already the address for the wire), then out through the loopback, or ARP and
 /// Ethernet to the destination on the link, to an added route's gateway or to the interface's. What the interface, or a
-/// smaller path MTU learnt, cannot take whole goes in fragments; with `whole` it is refused, and everything sent says
-/// so to the routers on the way (DF), fragments apart.
+/// smaller path MTU learnt, cannot take whole goes in fragments, or is refused where its socket will not have it cut;
+/// `segment`, TCP's, is refused only by the interface's. Everything sent says to the routers on the way that it is not
+/// to be cut (DF), but fragments and what its socket allows.
 /// Safety: `nif` is referenced by the caller; `packet` is handed over.
-unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, mark: u32, whole: bool) -> i32 {
+unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto: u8, mark: u32, segment: bool) -> i32 {
     let total = Ptr.toBorrow(packet).pkt.len as u64 + IPV4_HLEN as u64;
     var limit = mtuOf(nif);
+    let how = manner(mark);
+    if (!segment && how <= 2 && total > IPV4_PMTU_MIN as u64 && (flagsOf(nif) & NETIF_LOOPBACK) == 0) {
+        let learnt = pmtuLookup(dst);
+        limit = if (learnt != 0 && learnt < limit) learnt else limit;
+    }
+    let whole = segment || (how >= 2 && how <= 4);
     if (total > 65535 || (whole && total > limit as u64)) {
         m_freem(packet);
         return -EMSGSIZE;
-    }
-    if (!whole && total > IPV4_PMTU_MIN as u64 && (flagsOf(nif) & NETIF_LOOPBACK) == 0) {
-        let learnt = pmtuLookup(dst);
-        limit = if (learnt != 0 && learnt < limit) learnt else limit;
     }
     var m = packet;
     if (total > limit as u64) {
@@ -956,7 +1019,10 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
             return -ENOMEM;
         }
         let p = Ptr.toBorrowMut(m);
-        putHeader(p.data, truncate<u32>(total), nextId(), DONT_FRAGMENT, mark, proto, src, dst);
+        let sealed = segment || (how >= 1 && how <= 3);
+        putHeader(
+            p.data, truncate<u32>(total), nextId(), if (sealed) DONT_FRAGMENT else 0, mark, proto, src, dst,
+        );
         p.pkt.proto = ETH_P_IP;
         if ((p.pkt.csum_flags & NET_CSUM_TX) != 0) {
             p.pkt.csum_start = p.pkt.csum_start.wrappingAdd(truncate<u16>(IPV4_HLEN)); // as the C's u16 sum
@@ -1005,10 +1071,11 @@ unsafe fn outputOn(nif: *mut netif, packet: *mut mbuf, src: u32, dst: u32, proto
 
 // ---- ICMP ----
 
-/// An error about `orig` back to its sender: the ICMP header (`kind`, `code`), then the original IP header and its
-/// first 8 bytes. `mtu` is the next hop's for a "fragmentation needed" (RFC 1191), else 0. Nothing for a broadcast, nor
-/// past the rate limit. A loopback destination gets one like any other: such a packet came from this host (input drops
-/// one that did not), whose program learns so that nobody listens there.
+/// An error about `orig` back to its sender: the ICMP header (`kind`, `code`), then the original packet from its IP
+/// header on, as much as makes no more than 576 bytes of the error (RFC 1812, 4.3.2.3): a program that asks for its
+/// errors is given its datagram back. `mtu` is the next hop's for a "fragmentation needed" (RFC 1191), else 0. Nothing
+/// for a broadcast, nor past the rate limit. A loopback destination gets one like any other: such a packet came from
+/// this host (input drops one that did not), whose program learns so that nobody listens there.
 /// Safety: `orig` is a packet the caller keeps; `iph` points to its IPv4 header.
 unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u32, sent: borrow AtomicU64) {
     let h = Slice.fromRaw(iph as *u8, IPV4_HLEN as usize);
@@ -1019,8 +1086,7 @@ unsafe fn sendError(orig: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8, mtu: u3
     if (!rateLimitAllow()) {
         return;
     }
-    let ihl = ((h[0] & 0xf) as u32) * 4;
-    var quote = ihl + 8;
+    var quote = ERROR_MOST - IPV4_HLEN - ICMP_HLEN;
     let length = Ptr.toBorrow(orig).pkt.len;
     if (quote > length) {
         quote = length;
@@ -1069,6 +1135,7 @@ struct QuotedFlow {
     remote: [u32; 5];
     proto: u8;
     seq: u32;
+    body: u32; // where the transport's data begins in the message
     quotedLength: u32;
     remoteAddress: u32;
 }
@@ -1101,15 +1168,44 @@ unsafe fn quotedFlow(m: *mut mbuf) -> QuotedFlow? {
         remote: [COSMO_AF_INET | (truncate<u32>(dport) << 16), dst, 0, 0, 0],
         proto: q[9],
         seq: truncate<u32>(l4 >> 32),
+        body: ICMP_HLEN + ihl + 8,
         quotedLength: be16(q, 2),
         remoteAddress: dst,
     };
 }
 
-/// A destination-unreachable for a flow of this host's: only a connected UDP socket takes one. TCP keeps its verdict
-/// from the segments themselves (RFC 1122 §4.2.3.9; RFC 5927).
-/// Safety: as quotedFlow.
-unsafe fn unreachable(m: *mut mbuf, code: u8) {
+/// Tells the UDP socket whose flow `f` is what ICMP message `m` says of it; `err` to one connected, and all of it to a
+/// program that asked. True if one took it.
+/// Safety: as quotedFlow; `iph` is the message's own header.
+unsafe fn tell(m: *mut mbuf, iph: *ipv4_hdr, f: borrow QuotedFlow, err: i32, width: u32) -> bool {
+    let ic = Slice.fromRaw(Ptr.toBorrow(m).data as *u8, ICMP_HLEN as usize);
+    let h = Slice.fromRaw(iph as *u8, IPV4_HLEN as usize);
+    var words = [0u64; 9]; // a struct net_info
+    let what = borrow mut words as *mut [u64; 9] as *mut net_info;
+    let w = Ptr.toBorrowMut(what);
+    w.from = [COSMO_AF_INET, word(h, 12), 0, 0, 0];
+    w.rx_ns = Ptr.toBorrow(m).pkt.rx_ns;
+    w.err = net_info_errno(false, ic[0], ic[1]);
+    w.info = width;
+    w.ttl = h[8];
+    w.tos = h[1];
+    w.origin = ORIGIN_ICMP;
+    w.kind = ic[0];
+    w.code = ic[1];
+    return w.err != 0 && udp_error_notify(
+        borrow f.local as *[u32; 5] as *netaddr,
+        borrow f.remote as *[u32; 5] as *netaddr,
+        err,
+        what,
+        m as *mbuf,
+        f.body,
+    );
+}
+
+/// An error for a flow of this host's: of these only UDP's sockets take any, and one connected takes a
+/// destination-unreachable. TCP keeps its verdict from the segments themselves (RFC 1122 §4.2.3.9; RFC 5927).
+/// Safety: as quotedFlow; `iph` is the message's own header.
+unsafe fn failed(m: *mut mbuf, iph: *ipv4_hdr, kind: u8, code: u8) {
     let f = match (quotedFlow(m)) {
         Some(v) => v,
         null => { return; }
@@ -1118,30 +1214,32 @@ unsafe fn unreachable(m: *mut mbuf, code: u8) {
         return;
     }
     var err: i32 = 0;
-    if (code == ICMP_UNREACH_NET) {
+    var last: u32 = 0;
+    if (kind == ICMP_DEST_UNREACH && code == ICMP_UNREACH_NET) {
         err = -ENETUNREACH;
-    } else if (code == ICMP_UNREACH_HOST) {
+    } else if (kind == ICMP_DEST_UNREACH && code == ICMP_UNREACH_HOST) {
         err = -EHOSTUNREACH;
-    } else if (code == ICMP_UNREACH_PROTO || code == ICMP_UNREACH_PORT) {
+    } else if (kind == ICMP_DEST_UNREACH && (code == ICMP_UNREACH_PROTO || code == ICMP_UNREACH_PORT)) {
         err = -ECONNREFUSED; // nothing speaks UDP there: as refused as a port
-    } else {
-        return;
+    } else if (kind == ICMP_PARAM_PROBLEM) {
+        last = Slice.fromRaw(Ptr.toBorrow(m).data as *u8, ICMP_HLEN as usize)[4] as u32; // which byte of the header
     }
-    if (udp_error_notify(borrow f.local as *[u32; 5] as *netaddr, borrow f.remote as *[u32; 5] as *netaddr, err)) {
+    if (tell(m, iph, borrow f, err, last)) {
         count(borrow UNREACH_DELIVERED);
     }
 }
 
 /// Fragmentation needed (RFC 1191): recorded only after TCP confirms the quoted segment is one of ours still in flight
-/// (RFC 5927), since a blind sender can forge any quote.
-/// Safety: as quotedFlow; `nextHopMtu` is the header's last 16 bits.
-unsafe fn needFragmentation(m: *mut mbuf, nextHopMtu: u32) {
+/// (RFC 5927), since a blind sender can forge any quote; or, for a datagram, that the socket it says it came from is
+/// there: all it says to the routers is that it may not be cut, so its sender must learn it or lose every one.
+/// Safety: as quotedFlow; `iph` is the message's own header, `nextHopMtu` the ICMP header's last 16 bits.
+unsafe fn needFragmentation(m: *mut mbuf, iph: *ipv4_hdr, nextHopMtu: u32) {
     count(borrow NEEDFRAG_RCVD);
     let f = match (quotedFlow(m)) {
         Some(v) => v,
         null => { return; }
     };
-    if (f.proto != IPPROTO_TCP) {
+    if (f.proto != IPPROTO_TCP && f.proto != IPPROTO_UDP) {
         return;
     }
     var mtu = nextHopMtu;
@@ -1152,12 +1250,14 @@ unsafe fn needFragmentation(m: *mut mbuf, nextHopMtu: u32) {
         mtu = IPV4_PMTU_MIN;
     }
     let told = truncate<u16>(if (mtu > 65535) 65535 else mtu);
-    if (tcp_pmtu_notify(
-        borrow f.local as *[u32; 5] as *netaddr,
-        borrow f.remote as *[u32; 5] as *netaddr,
-        f.seq,
-        told,
-    )) {
+    let local = borrow f.local as *[u32; 5] as *netaddr;
+    let remote = borrow f.remote as *[u32; 5] as *netaddr;
+    if (f.proto == IPPROTO_UDP) {
+        if (udp_has_socket(local, remote)) {
+            pmtuUpdate(f.remoteAddress, mtu);
+            tell(m, iph, borrow f, -EMSGSIZE, mtu);
+        }
+    } else if (tcp_pmtu_notify(local, remote, f.seq, told)) {
         pmtuUpdate(f.remoteAddress, mtu); // confirmed by a live connection: remember it for the next ones
     }
 }
@@ -1188,7 +1288,7 @@ unsafe fn icmpInput(nif: *mut netif, received: *mut mbuf, iph: *ipv4_hdr) {
         if (!quiet) {
             raw_icmp_input(m as *mbuf, iph); // raw sockets see it as they see any accepted message (N31)
         }
-        needFragmentation(m, be16(ic, 6)); // admits nothing TCP does not confirm, and answers nothing
+        needFragmentation(m, iph, be16(ic, 6)); // admits nothing TCP does not confirm, and answers nothing
         m_freem(m);
         return;
     }
@@ -1201,8 +1301,8 @@ unsafe fn icmpInput(nif: *mut netif, received: *mut mbuf, iph: *ipv4_hdr) {
     }
     // Raw ICMP sockets get a copy of what the stack accepted, before the echo reply rewrites it in place (N31).
     raw_icmp_input(m as *mbuf, iph);
-    if (kind == ICMP_DEST_UNREACH) {
-        unreachable(m, code); // a connected UDP flow's, or nothing
+    if (kind == ICMP_DEST_UNREACH || kind == ICMP_TIME_EXCEEDED || kind == ICMP_PARAM_PROBLEM) {
+        failed(m, iph, kind, code); // a UDP flow's, or nothing
         m_freem(m);
         return;
     }

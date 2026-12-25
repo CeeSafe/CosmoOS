@@ -24,6 +24,7 @@
 #include "audit_stub.h"
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/cred.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
@@ -418,6 +419,7 @@ int udp_pcb_init(struct udp_pcb *pcb, uint16_t family)
     pcb->local.family = family;
     pcb->remote.family = family;
     mbufq_init(&pcb->rxq, 8, "udp-rxq");
+    mbufq_init(&pcb->errq, 8, "udp-errq");
     return 0;
 }
 
@@ -451,8 +453,13 @@ int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote)
 void udp_local(const struct udp_pcb *pcb, struct netaddr *out);
 void udp_local(const struct udp_pcb *pcb, struct netaddr *out) { *out = pcb->local; }
 
-int udp_sendto(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to)
+/* What the last datagram was sent with. */
+static struct net_via g_via;
+
+int udp_sendto_via(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via);
+int udp_sendto_via(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via)
 {
+    g_via = via != NULL ? *via : (struct net_via){ 0 };
     mix(to, sizeof(*to));
     mix(data, len < 32 ? len : 32);
     note(21, len);
@@ -464,6 +471,15 @@ int udp_sendto(struct udp_pcb *pcb, const void *data, size_t len, const struct n
 }
 
 struct mbuf *udp_recv(struct udp_pcb *pcb) { return mbufq_dequeue(&pcb->rxq); }
+
+struct mbuf *udp_recv_error(struct udp_pcb *pcb);
+struct mbuf *udp_recv_error(struct udp_pcb *pcb) { return mbufq_dequeue(&pcb->errq); }
+
+/* What the two ways carry, by the interface alone and as learnt. */
+uint32_t ipv4_width(uint32_t dst, bool learnt);
+uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst; return learnt ? 1400 : 1500; }
+uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
+uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst; return learnt ? 1300 : 1500; }
 
 struct raw_pcb *raw_pcb_new(struct socket *sock, uint8_t proto)
 {
@@ -487,9 +503,10 @@ void raw_pcb_free(struct raw_pcb *pcb)
     free(pcb);
 }
 
-int raw_sendto(struct raw_pcb *pcb, const void *data, size_t len, const struct netaddr *to)
+int raw_sendto_via(struct raw_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via);
+int raw_sendto_via(struct raw_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via)
 {
-    (void)pcb;
+    (void)pcb, (void)via;
     if (to == NULL)
         return -EDESTADDRREQ;
     mix(data, len < 32 ? len : 32);
@@ -1345,6 +1362,117 @@ static void test_late_wake(void)
     EXPECT(g_live == 0);
 }
 
+/* socket.cee's, which only CeeSafe files call. */
+int ksock_info_setopt(struct socket *s, int level, int opt, int64_t value);
+int ksock_info_getopt(struct socket *s, int level, int opt, int64_t *value);
+uint32_t ksock_wants(struct socket *s);
+int64_t ksock_send_via(struct socket *s, const void *buf, size_t len, const struct netaddr *to, unsigned how,
+                       const struct net_via *via);
+int64_t ksock_recv_info(struct socket *s, void *buf, size_t len, struct netaddr *from, unsigned how, unsigned *flags,
+                        struct net_info *info);
+bool net_info_option(int level, int opt);
+
+enum { IP = 0, V6 = 41, SOCKET = 1, FAULTS = 0x2000 };
+
+static bool can(struct socket *s, int level, int opt)
+{
+    int64_t v = -1;
+    return ksock_info_setopt(s, level, opt, 5) == 0 && ksock_info_getopt(s, level, opt, &v) == 0 && v == 1 &&
+           ksock_info_setopt(s, level, opt, 0) == 0 && ksock_info_getopt(s, level, opt, &v) == 0 && v == 0;
+}
+
+/* What a program may ask to be told of its datagrams: who may ask for what, and what it then reads. */
+static void test_told(void)
+{
+    static const struct { int level, opt; bool errors; } asks[] = {
+        { SOCKET, 29, false }, { SOCKET, 35, false }, { IP, 8, false }, { IP, 12, false }, { IP, 13, false }, { IP, 11, true },
+        { V6, 49, false }, { V6, 51, false }, { V6, 66, false }, { V6, 25, true },
+    };
+    g_policy = 0;
+    g_thread.io_nonblock = false;
+    struct socket *u = made(COSMO_SOCK_DGRAM), *t = made(COSMO_SOCK_STREAM), *six = NULL, *r = NULL;
+    EXPECT(ksock_create(COSMO_AF_INET6, COSMO_SOCK_DGRAM, 0, &six) == 0);
+    g_cred.privs = ~0u;
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMP, 0, &r) == 0);
+    int64_t v = 0;
+    for (unsigned i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        EXPECT(net_info_option(asks[i].level, asks[i].opt) && can(six, asks[i].level, asks[i].opt));
+        EXPECT(can(u, asks[i].level, asks[i].opt) == (asks[i].level != V6));
+        EXPECT(can(r, asks[i].level, asks[i].opt) == (asks[i].level != V6 && !asks[i].errors));
+        EXPECT(!can(t, asks[i].level, asks[i].opt));
+        /* The native call has no way to tell a program: it is refused there. */
+        EXPECT(ksock_setopt(u, asks[i].level, asks[i].opt, 1) == -ENOPROTOOPT);
+        EXPECT(ksock_getopt(u, asks[i].level, asks[i].opt, &v) == -ENOPROTOOPT);
+    }
+    EXPECT(!net_info_option(IP, 1) && !net_info_option(V6, 26) && !net_info_option(SOCKET, 2) && !net_info_option(6, 11));
+    /* The time in one form at once; everything together. */
+    EXPECT(ksock_info_setopt(u, SOCKET, 29, 1) == 0 && ksock_info_setopt(u, SOCKET, 35, 1) == 0 && ksock_wants(u) == 2);
+    EXPECT(ksock_info_setopt(u, IP, 12, 1) == 0 && ksock_wants(u) == (2 | 8) && ksock_wants(t) == 0);
+    /* How large packets are treated: any of six ways, and for a connection the two that are its own. */
+    for (int how = -1; how <= 6; how++) {
+        int want = how < 0 || how > 5 ? -EINVAL : 0;
+        EXPECT(ksock_info_setopt(u, IP, 10, how) == want && ksock_info_setopt(six, V6, 23, how) == want);
+        EXPECT(want != 0 || (ksock_info_getopt(u, IP, 10, &v) == 0 && v == how && u->udp.use.pmtu == (how ^ 1)));
+        EXPECT(ksock_info_setopt(t, IP, 10, how) == (want == 0 && how != 1 && how != 2 ? -ENOPROTOOPT : want));
+    }
+    /* The way's width, for whoever has a peer. */
+    EXPECT(ksock_getopt(u, IP, 14, &v) == -ENOTCONN && ksock_getopt(six, V6, 24, &v) == -ENOTCONN);
+    const struct netaddr peer = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 3) };
+    const struct netaddr peer6 = { .family = COSMO_AF_INET6, .port = 53, .v6 = { { 0x20, 1, [15] = 1 } } };
+    EXPECT(ksock_connect(u, &peer) == 0 && ksock_getopt(u, IP, 14, &v) == 0 && v == 1400);
+    EXPECT(ksock_connect(six, &peer6) == 0 && ksock_getopt(six, V6, 24, &v) == 0 && v == 1300);
+
+    /* What came with a datagram, looked at and taken. */
+    char b[16];
+    struct net_info info;
+    struct netaddr from;
+    unsigned flags = 0;
+    u->udp.local.port = 5000;
+    queue(u, "hello");
+    struct mbuf *m = u->udp.rxq.head;
+    m->pkt.hops = 33, m->pkt.rxif = 2;
+    for (unsigned how = KSOCK_PEEK; how != ~0u; how = how ? 0 : ~0u) {
+        memset(&info, 0x5a, sizeof(info));
+        EXPECT(ksock_recv_info(u, b, sizeof(b), &from, how, &flags, &info) == 5 && info.ttl == 33 && info.ifindex == 2 &&
+               info.err == 0);
+    }
+    const struct net_via via = { .limit = 9, .tos = -1 };
+    EXPECT(ksock_send_via(u, b, 1, NULL, 0, &via) == 1 && g_via.limit == 9 && ksock_send(u, b, 1, NULL, 0) == 1 &&
+           g_via.limit == 0);
+
+    /* What failed: its bytes, where it went, what was said; the pending error goes with the last of them, unless
+     * another came between. Nothing waits for it, and nobody but UDP has any. */
+    g_waits = 0;
+    EXPECT(ksock_recv_info(u, b, 16, &from, FAULTS, &flags, &info) == -EAGAIN);
+    EXPECT(ksock_recv_info(t, b, 16, &from, FAULTS, &flags, &info) == -EAGAIN);
+    EXPECT(ksock_recv_info(r, b, 16, &from, FAULTS, &flags, &info) == -EAGAIN && g_waits == 0);
+    for (int n = 0; n < 2; n++) {
+        struct net_info said = { .err = 111, .origin = 2, .kind = 3, .code = 3 };
+        memcpy(said.dst, &peer, sizeof(said.dst));
+        m = m_getcl();
+        m_append(m, &said, sizeof(said));
+        m_append(m, "ping", 4);
+        EXPECT(mbufq_enqueue(&u->udp.errq, m));
+    }
+    EXPECT((ksock_ready(u) & COSMO_IO_ERROR) != 0 && (ksock_ready(u) & COSMO_IO_READABLE) == 0);
+    sock_set_error(u, -ECONNREFUSED);
+    memset(b, 0, sizeof(b));
+    EXPECT(ksock_recv_info(u, b, 3, &from, FAULTS, &flags, &info) == 3 && flags == COSMO_MSG_TRUNC && b[3] == 0);
+    EXPECT(memcmp(b, "pin", 3) == 0 && netaddr_equal(&from, &peer) && info.err == 111 && info.kind == 3);
+    uint64_t token;
+    EXPECT(ksock_error_peek(u, &token) == -ECONNREFUSED);
+    EXPECT(ksock_recv_info(u, b, 16, &from, FAULTS, &flags, &info) == 4 && flags == 0);
+    EXPECT(ksock_error_peek(u, &token) == 0 && (ksock_ready(u) & COSMO_IO_ERROR) == 0);
+    /* Not wanted any more, they are gone. */
+    m = m_getcl();
+    EXPECT(mbufq_enqueue(&u->udp.errq, m) && ksock_info_setopt(u, IP, 11, 0) == 0 && mbufq_len(&u->udp.errq) == 0);
+    ksock_put(u);
+    ksock_put(t);
+    ksock_put(six);
+    ksock_put(r);
+    EXPECT(g_live == 0);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
@@ -1352,6 +1480,7 @@ static const struct host_test tests[] = {
     { "socket limits", test_limits },
     { "socket dual", test_dual },
     { "socket late wake", test_late_wake },
+    { "socket told", test_told },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

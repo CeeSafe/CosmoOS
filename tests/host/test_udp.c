@@ -30,6 +30,7 @@
 
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
@@ -183,9 +184,11 @@ static void sent(uint32_t which, struct mbuf *m)
 }
 
 static int g_out_rc;
+static struct { uint32_t src4; struct in6_addr src6; uint16_t hops; uint8_t tos; } g_out;   /* the last packet's */
 
 int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl)
 {
+    g_out.src4 = src, g_out.hops = m->pkt.hops, g_out.tos = m->pkt.tos;
     note(5, ((uint64_t)src << 32) | dst);
     note(6, ((uint64_t)proto << 8) | ttl);
     sent(7, m);
@@ -194,6 +197,7 @@ int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8
 
 int ipv6_output(struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto, uint8_t hoplimit)
 {
+    g_out.src6 = *src, g_out.hops = m->pkt.hops, g_out.tos = m->pkt.tos;
     if (!g_benching) {
         mix(src, sizeof(*src));
         mix(dst, sizeof(*dst));
@@ -231,6 +235,18 @@ void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8
 
 bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);   /* udp.cee, for icmp6.cee */
 
+/* Two interfaces, 1 and 2; everything goes out by the first. */
+bool netif_known(uint32_t index);
+bool netif_known(uint32_t index) { return index == 1 || index == 2; }
+bool ipv4_goes_by(uint32_t dst, uint32_t index);
+bool ipv4_goes_by(uint32_t dst, uint32_t index) { (void)dst; return index == 1; }
+bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index);
+bool ipv6_goes_by(const struct in6_addr *dst, uint32_t index) { (void)dst; return index == 1; }
+uint32_t ipv4_width(uint32_t dst, bool learnt);
+uint32_t ipv4_width(uint32_t dst, bool learnt) { (void)dst; return learnt ? 1400 : 1500; }
+uint32_t ipv6_width(const struct in6_addr *dst, bool learnt);
+uint32_t ipv6_width(const struct in6_addr *dst, bool learnt) { (void)dst; return learnt ? 1300 : 1500; }
+
 /* The sockets: one per pcb, some being released (a tryget fails). */
 static struct socket g_socks[NPCB];
 static bool g_dying[NPCB];
@@ -260,7 +276,9 @@ void sock_wake_unref(struct socket *s)
 
 void sock_wake(struct socket *s) { note(13, sock_index(s)); }
 
-void sock_set_error(struct socket *s, int err) { note(14, ((uint64_t)sock_index(s) << 32) | (uint32_t)err); }
+static int g_word[NPCB];
+
+void sock_set_error(struct socket *s, int err) { g_word[sock_index(s)] = err; note(14, ((uint64_t)sock_index(s) << 32) | (uint32_t)err); }
 
 /* ---- the histories ---- */
 
@@ -559,7 +577,13 @@ static void op_error(void)
         address(&remote, family, next() % 2 ? 1234 : 53);
     }
     g_dying[i] = next() % 4 == 0;
-    bool took = udp_error_notify(&local, &remote, -(int)(1 + next() % 120));
+    int err = -(int)(1 + next() % 120);
+    struct net_info what = { .err = (uint32_t)-err };
+    struct mbuf *m = m_getcl();
+    for (unsigned k = 0; k < NPCB; k++)
+        pcb(k)->use.pmtu = 3;   /* all errors are news, as they were to the C */
+    bool took = udp_error_notify(&local, &remote, err, &what, m, 0);
+    m_freem(m);
     g_dying[i] = false;
     note(27, took);
 }
@@ -883,11 +907,143 @@ static void test_dual(void)
     teardown();
 }
 
+int udp_sendto_via(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via);
+struct mbuf *udp_recv_error(struct udp_pcb *pcb);
+
+enum { WANT_ERR4 = 32, WANT_ERR6 = 512 };
+
+/* What a datagram came with is on it as it waits: where it was sent, by which interface, its limit and class. */
+static void test_came(void)
+{
+    fresh();
+    struct netif nif = { .index = 2 };
+    const struct netaddr at = { .family = COSMO_AF_INET, .port = 53 };
+    EXPECT(udp_bind(pcb(0), &at) == 0);
+    uint8_t d[9] = { 4, 0, 0, 53, 0, sizeof(d), 0, 0, 'x' };
+    uint8_t ip4b[20] = { 0x45, 0x28, [8] = 57, [9] = IPPROTO_UDP };
+    struct ipv4_hdr *ip4 = (struct ipv4_hdr *)ip4b;
+    ip4->src = A(10, 0, 2, 7), ip4->dst = A(10, 0, 2, 15);
+    struct mbuf *m = m_getcl();
+    m->pkt.rx_ns = 12345;
+    m_append(m, d, sizeof(d));
+    udp_input(&nif, m, ip4, NULL);
+    struct net_info info;
+    char c = 0;
+    struct netaddr from;
+    EXPECT(mbufq_peek(&pcb(0)->rxq, &c, 1, &from, &info) == 1 && c == 'x' && from.port == 1024);
+    EXPECT(info.dst[0] == (COSMO_AF_INET | 53u << 16) && info.dst[1] == A(10, 0, 2, 15));
+    EXPECT(info.ttl == 57 && info.tos == 0x28 && info.ifindex == 2 && info.rx_ns == 12345 && info.err == 0);
+    /* IPv6's class lies across its first two bytes. */
+    EXPECT(udp_pcb_init(pcb(1), COSMO_AF_INET6) == 0);
+    const struct netaddr at6 = { .family = COSMO_AF_INET6, .port = 54 };
+    EXPECT(udp_bind(pcb(1), &at6) == 0);
+    struct ipv6_hdr ip6 = { .hoplimit = 44, .src = V6_PEER, .dst = V6_OURS };
+    uint8_t first[4] = { 0x64, 0x80, 0, 0 };
+    memcpy(&ip6, first, 4);
+    d[3] = 54, d[6] = 1;
+    m = m_getcl();
+    m->flags |= M_CSUM_OK;
+    m_append(m, d, sizeof(d));
+    udp_input(&nif, m, NULL, &ip6);
+    EXPECT(mbufq_peek(&pcb(1)->rxq, &c, 1, &from, &info) == 1);
+    EXPECT(info.ttl == 44 && info.tos == 0x48 && memcmp(&info.dst[1], &V6_OURS, 16) == 0);
+    teardown();
+}
+
+/* What one message asks: a source of ours, a limit, a class; and what may not be. */
+static void test_via(void)
+{
+    fresh();
+    const struct netaddr to = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 7) };
+    pcb(0)->use.ttl = 10, pcb(0)->use.tos = 8, pcb(0)->use.pmtu = 0x2 ^ 1;
+    EXPECT(udp_sendto(pcb(0), "x", 1, &to) == 0 && g_out.src4 == A(10, 0, 2, 15) && g_out.hops == (3 << 12 | 10) &&
+           g_out.tos == 8);
+    struct net_via v = { .limit = -1, .tos = -1 };
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == 0 && g_out.hops == (3 << 12 | 10) && g_out.tos == 8);
+    v = (struct net_via){ .src = { COSMO_AF_INET, A(127, 0, 0, 1) }, .ifindex = 1, .limit = 33, .tos = 0 };
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == 0 && g_out.src4 == A(127, 0, 0, 1) &&
+           g_out.hops == (3 << 12 | 34) && g_out.tos == 0);
+    v.src[1] = A(1, 2, 3, 4);
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == -ENETUNREACH);
+    v.src[0] = 0, v.ifindex = 2;
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == -ENETUNREACH);   /* not the way there */
+    v.ifindex = 3;
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == -ENODEV);
+    v.ifindex = 0, v.src[0] = COSMO_AF_INET6;
+    EXPECT(udp_sendto_via(pcb(0), "x", 1, &to, &v) == -EINVAL);
+    teardown();
+}
+
+/* `local` was told that a packet to `remote` failed, with these bytes of it. */
+static bool told(const struct netaddr *local, const struct netaddr *remote, int err, uint32_t errno_, const char *bytes)
+{
+    struct net_info what = { .err = errno_, .origin = 2, .kind = 11, .ttl = 9 };
+    struct mbuf *m = m_getcl();
+    m_append(m, "head", 4);
+    m_append(m, bytes, (uint32_t)strlen(bytes));
+    bool took = udp_error_notify(local, remote, err, &what, m, 4);
+    m_freem(m);
+    return took;
+}
+
+static void test_faults(void)
+{
+    fresh();
+    const struct netaddr at = { .family = COSMO_AF_INET, .port = 53 };
+    const struct netaddr local = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 15) };
+    const struct netaddr to = { .family = COSMO_AF_INET, .port = 9, .v4 = A(10, 0, 2, 7) };
+    EXPECT(udp_bind(pcb(0), &at) == 0);
+    pcb(0)->sock = &g_socks[0];
+    memset(g_word, 0, sizeof(g_word));
+    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && udp_recv_error(pcb(0)) == NULL);   /* nobody asked */
+    pcb(0)->use.wants = WANT_ERR6;
+    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && udp_recv_error(pcb(0)) == NULL);
+    /* Asked for: whoever it was sent to, and also what is news to nobody else. */
+    pcb(0)->use.wants = WANT_ERR4;
+    EXPECT(told(&local, &to, 0, 113, "ping") && g_word[0] == -113);
+    struct mbuf *m = udp_recv_error(pcb(0));
+    struct net_info what;
+    char b[4];
+    EXPECT(sizeof(what) == 72);   /* what its readers have room for */
+    EXPECT(m != NULL && m->pkt.len == sizeof(what) + 4 && m_copydata(m, 0, sizeof(what), &what) &&
+           m_copydata(m, sizeof(what), 4, b) && memcmp(b, "ping", 4) == 0);
+    EXPECT(what.err == 113 && what.origin == 2 && what.kind == 11 && what.ttl == 9 && memcmp(what.dst, &to, 20) == 0);
+    m_freem(m);
+    /* So many wait, and no more; the error still comes. */
+    for (unsigned i = 0; i < 70; i++)
+        EXPECT(told(&local, &to, 0, 113, ""));
+    EXPECT(mbufq_len(&pcb(0)->errq) == 64);
+    udp_unbind(pcb(0));
+    EXPECT(mbufq_len(&pcb(0)->errq) == 0 && udp_bind(pcb(0), &at) == 0);
+    /* A packet too large is no news to a socket that lets its packets be cut, unless it asked. */
+    pcb(0)->use.wants = 0;
+    udp_set_remote(pcb(0), &to);
+    EXPECT(!told(&local, &to, -EMSGSIZE, 90, "") && !told(&local, &to, 0, 113, ""));
+    pcb(0)->use.pmtu = 0x2 ^ 1;
+    EXPECT(told(&local, &to, -EMSGSIZE, 90, "") && g_word[0] == -EMSGSIZE);
+    EXPECT(told(&local, &to, -ECONNREFUSED, 111, "") && g_word[0] == -ECONNREFUSED && udp_recv_error(pcb(0)) == NULL);
+    /* One refused here for its size is this host's own word, with the way's width. */
+    g_out_rc = -EMSGSIZE;
+    EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && udp_recv_error(pcb(0)) == NULL);
+    pcb(0)->use.wants = WANT_ERR4;
+    for (unsigned how = 2; how <= 3; how++) {
+        pcb(0)->use.pmtu = (uint8_t)(how ^ 1);
+        EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && (m = udp_recv_error(pcb(0))) != NULL);
+        EXPECT(m_copydata(m, 0, sizeof(what), &what) && m->pkt.len == sizeof(what) && what.err == 90 &&
+               what.origin == 1 && what.info == (how == 2 ? 1400 : 1500) && what.from[0] == 0);
+        m_freem(m);
+    }
+    teardown();
+}
+
 static const struct host_test tests[] = {
     { "udp digest", test_digest },
     { "connect and name", test_connect },
     { "udp shared ports", test_shared },
     { "udp dual", test_dual },
+    { "udp came with", test_came },
+    { "udp sent with", test_via },
+    { "udp faults", test_faults },
 };
 
 int main(void)

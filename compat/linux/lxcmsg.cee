@@ -1,0 +1,357 @@
+// lxcmsg.cee - The control messages of Linux's sendmsg and recvmsg on inet sockets (ip(7), ipv6(7), socket(7),
+// recv(2)'s MSG_ERRQUEUE), in CeeSafe: a struct net_via read from a program's, and a struct net_info written as Linux
+// writes them, in its order and cut where Linux cuts them. netinfo.cee has the two records and says who asked for
+// what. SCM_RIGHTS, which unix sockets carry, is lxsock.cee's own.
+
+@header(
+    "kernel/net/inet.h",
+    "kernel/net/netinfo.h",
+    "kernel/net/ip.h",
+    "kernel/netif.h",
+    "kernel/uaccess.h",
+    "kernel/timer.h",
+)
+extern "C" {
+    struct net_info {
+        dst: [u32; 5];
+        from: [u32; 5];
+        rx_ns: u64;
+        ifindex: u32;
+        err: u32;
+        info: u32;
+        ttl: u8;
+        tos: u8;
+        origin: u8;
+        kind: u8;
+        code: u8;
+    }
+    struct net_via {
+        src: [u32; 5];
+        ifindex: u32;
+        limit: i32;
+        tos: i32;
+    }
+
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn clock_now_ns() -> u64;
+    fn clock_realtime_ns() -> u64;
+    fn netif_owns_ipv4(addr: u32) -> bool;
+}
+
+extern "C" {
+    /// netif.cee: the first address of the interface of this number, 0 for none.
+    fn netif_addr_of(index: u32) -> u32;
+}
+
+const EFAULT: i32 = 14;
+const EINVAL: i32 = 22;
+
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+/// ::ffff:0:0/96's third word, as it lies: how IPv6 names an IPv4 address.
+const MAPPED: u32 = 0xffff0000;
+
+const SOL_SOCKET: i32 = 1;
+const SOL_IP: i32 = 0;
+const SOL_IPV6: i32 = 41;
+const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
+const IP_TOS: i32 = 1;
+const IP_TTL: i32 = 2;
+const IP_PKTINFO: i32 = 8;
+const IP_RECVERR: i32 = 11;
+const IPV6_RECVERR: i32 = 25;
+const IPV6_PKTINFO: i32 = 50;
+const IPV6_HOPLIMIT: i32 = 52;
+const IPV6_TCLASS: i32 = 67;
+const SO_TIMESTAMP: i32 = 29;
+const SO_TIMESTAMPNS: i32 = 35;
+const MSG_CTRUNC: u32 = 8;
+
+/// netinfo.cee's WANT_*.
+const WANT_TIME_US: u32 = 1;
+const WANT_TIME_NS: u32 = 2;
+const WANT_ADDR4: u32 = 4;
+const WANT_TTL: u32 = 8;
+const WANT_TOS: u32 = 16;
+const WANT_ADDR6: u32 = 64;
+const WANT_HOPS: u32 = 128;
+const WANT_CLASS: u32 = 256;
+
+/// sizeof(struct cmsghdr), and what rounds a message's length up to where the next begins.
+const HEAD: u64 = 16;
+const STEP: u64 = 8;
+
+/// A struct cmsghdr.
+struct Head {
+    len: u64;
+    level: i32;
+    kind: i32;
+}
+
+// ---- What one message asks of its own sending ----
+
+/// An int a control message holds.
+/// Safety: in a process's thread.
+unsafe fn intAt(at: u64) -> i32? {
+    var v: i32 = 0;
+    return if (copy_from_user(borrow mut v as *mut i32 as *mut void, at, 4) != 0) null else v;
+}
+
+/// An IPv4 datagram's: IP_PKTINFO, IP_TTL, IP_TOS; and, on a socket for IPv6 too, IPV6_PKTINFO naming an IPv4 address
+/// as IPv6 does. `size` is the message's own length without its head.
+/// Safety: in a process's thread.
+unsafe fn askFour(h: borrow Head, size: u64, at: u64, six: bool, via: borrow mut net_via) -> i32 {
+    var w = [0u32; 5];
+    if (six && h.level == SOL_IPV6 && h.kind == IPV6_PKTINFO) {
+        if (size < 20) {
+            return -EINVAL;
+        }
+        if (copy_from_user(borrow mut w as *mut [u32; 5] as *mut void, at, 20) != 0) {
+            return -EFAULT;
+        }
+        if (w[0] != 0 || w[1] != 0 || w[2] != MAPPED) {
+            return -EINVAL;
+        }
+        via.src = [if (w[3] != 0) AF_INET else 0, w[3], 0, 0, 0];
+        via.ifindex = if (w[4] != 0) w[4] else via.ifindex;
+        return 0;
+    }
+    if (h.level != SOL_IP) {
+        return 0;
+    }
+    if (h.kind == IP_PKTINFO) {
+        if (size != 12) {
+            return -EINVAL;
+        }
+        if (copy_from_user(borrow mut w as *mut [u32; 5] as *mut void, at, 12) != 0) {
+            return -EFAULT;
+        }
+        via.src = [if (w[1] != 0) AF_INET else 0, w[1], 0, 0, 0];
+        via.ifindex = if (w[0] != 0) w[0] else via.ifindex;
+        return 0;
+    }
+    if (h.kind == IP_TOS && size == 1) {
+        var b: u8 = 0;
+        if (copy_from_user(borrow mut b as *mut u8 as *mut void, at, 1) != 0) {
+            return -EFAULT;
+        }
+        via.tos = b as i32;
+        return 0;
+    }
+    if ((h.kind != IP_TTL && h.kind != IP_TOS) || size != 4) {
+        return -EINVAL;
+    }
+    let v = match (intAt(at)) {
+        Some(n) => n,
+        null => { return -EFAULT; }
+    };
+    if (v < (if (h.kind == IP_TTL) 1 else 0) || v > 255) {
+        return -EINVAL;
+    }
+    if (h.kind == IP_TTL) {
+        via.limit = v;
+    } else {
+        via.tos = v;
+    }
+    return 0;
+}
+
+/// An IPv6 datagram's: IPV6_PKTINFO, IPV6_HOPLIMIT, IPV6_TCLASS.
+/// Safety: in a process's thread.
+unsafe fn askSix(h: borrow Head, size: u64, at: u64, via: borrow mut net_via) -> i32 {
+    if (h.level != SOL_IPV6) {
+        return 0;
+    }
+    if (h.kind == IPV6_PKTINFO) {
+        var w = [0u32; 5];
+        if (size < 20) {
+            return -EINVAL;
+        }
+        if (copy_from_user(borrow mut w as *mut [u32; 5] as *mut void, at, 20) != 0) {
+            return -EFAULT;
+        }
+        let named = (w[0] | w[1] | w[2] | w[3]) != 0;
+        via.src = [if (named) AF_INET6 else 0, w[0], w[1], w[2], w[3]];
+        via.ifindex = if (w[4] != 0) w[4] else via.ifindex;
+        return 0;
+    }
+    if ((h.kind != IPV6_HOPLIMIT && h.kind != IPV6_TCLASS) || size != 4) {
+        return -EINVAL;
+    }
+    let v = match (intAt(at)) {
+        Some(n) => n,
+        null => { return -EFAULT; }
+    };
+    if (v < -1 || v > 255) {
+        return -EINVAL;
+    }
+    if (h.kind == IPV6_HOPLIMIT) {
+        via.limit = v;
+    } else {
+        via.tos = v;
+    }
+    return 0;
+}
+
+/// A sendmsg's control buffer: 0 with `via` filled, or an error. `four`: the datagram is IPv4's; `six`: its socket is
+/// an IPv6 one; `asks`: it is a datagram at all: of a connection's only the shape is looked at. A level not known here
+/// is passed over, as on Linux.
+/// Safety: in a process's thread; `via` is writable.
+@export("lx_via_read")
+unsafe fn viaRead(control: u64, length: u64, four: bool, six: bool, asks: bool, via: *mut net_via) -> i32 {
+    let v = Ptr.toBorrowMut(via);
+    v.src = [0; 5];
+    v.ifindex = 0;
+    v.limit = -1;
+    v.tos = -1;
+    var at = control;
+    var left = if (control == 0) 0 else length;
+    while (left >= HEAD) {
+        var h = Head { len: 0, level: 0, kind: 0 };
+        if (copy_from_user(borrow mut h as *mut Head as *mut void, at, 16) != 0) {
+            return -EFAULT;
+        }
+        if (h.len < HEAD || h.len > left) {
+            return -EINVAL;
+        }
+        if (h.level == SOL_SOCKET) {
+            if (h.kind != SCM_CREDENTIALS) {
+                return -EINVAL; // SCM_RIGHTS too, which Linux drops unread: no inet socket carries a descriptor
+            }
+        } else if (asks) {
+            let size = h.len - HEAD;
+            let rc = if (four) askFour(borrow h, size, at.wrappingAdd(HEAD), six, v)
+                else askSix(borrow h, size, at.wrappingAdd(HEAD), v);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        let step = h.len + (STEP - h.len % STEP) % STEP;
+        at = at.wrappingAdd(step);
+        left = if (step < left) left - step else 0;
+    }
+    return 0;
+}
+
+// ---- What a message came with ----
+
+/// A program's control buffer as it fills: Linux's put_cmsg.
+struct Out {
+    at: u64;
+    left: u64;
+    used: u64;
+    flags: u32;
+    fault: bool;
+}
+
+/// One message of `size` bytes. One that has no room for its head is left out, and one with less than it needs is cut,
+/// which its length says; either way MSG_CTRUNC tells the program.
+/// Safety: in a process's thread; `data` points to `size` bytes.
+unsafe fn put(o: borrow mut Out, level: i32, kind: i32, data: *void, size: u64) {
+    if (o.at == 0 || o.left < HEAD) {
+        o.flags = o.flags | MSG_CTRUNC;
+        return;
+    }
+    let whole = HEAD + size;
+    let h = Head { len: if (whole > o.left) o.left else whole, level: level, kind: kind };
+    o.flags = o.flags | (if (whole > o.left) MSG_CTRUNC else 0);
+    if (copy_to_user(o.at, borrow h as *Head as *void, 16) != 0 ||
+        copy_to_user(o.at.wrappingAdd(HEAD), data, truncate<usize>(h.len - HEAD)) != 0) {
+        o.fault = true;
+    }
+    let space = whole + (STEP - whole % STEP) % STEP;
+    let step = if (space > o.left) o.left else space;
+    o.at = o.at.wrappingAdd(step);
+    o.left = o.left - step;
+    o.used = o.used + step;
+}
+
+/// Safety: as put.
+unsafe fn putInt(o: borrow mut Out, level: i32, kind: i32, v: i32) {
+    put(o, level, kind, borrow v as *i32 as *void, 4);
+}
+
+/// An address the way an IPv6 socket names it.
+fn sixWords(a: borrow [u32; 5]) -> [u32; 4] =>
+    if (a[0] & 0xffff == AF_INET) [0, 0, MAPPED, a[1]] else [a[1], a[2], a[3], a[4]];
+
+/// What a program asked to be told of a datagram (`wants`, netinfo.cee's), or of one that failed, into its control
+/// buffer: how much of that is used, or -EFAULT. `flags` gets MSG_CTRUNC where not all of it had room.
+/// Safety: in a process's thread; `what` is live and `flags` writable.
+@export("lx_info_write")
+unsafe fn infoWrite(control: u64, room: u64, six: bool, wants: u32, what: *net_info, flags: *mut u32) -> i64 {
+    let i = Ptr.toBorrow(what);
+    var o = Out { at: control, left: if (control == 0) 0 else room, used: 0, flags: 0, fault: false };
+    let four = i.dst[0] & 0xffff == AF_INET;
+    if ((wants & (WANT_TIME_US | WANT_TIME_NS)) != 0) {
+        // It was noted by the clock that is never set: the same moment by the other.
+        let now = clock_now_ns();
+        let ago = if (i.rx_ns != 0 && i.rx_ns < now) now - i.rx_ns else 0;
+        let real = clock_realtime_ns();
+        let when = if (real > ago) real - ago else 0;
+        let nanos = (wants & WANT_TIME_NS) != 0;
+        let t = [when / 1_000_000_000, when % 1_000_000_000 / (if (nanos) 1 else 1000)];
+        put(
+            borrow mut o,
+            SOL_SOCKET,
+            if (nanos) SO_TIMESTAMPNS else SO_TIMESTAMP,
+            borrow t as *[u64; 2] as *void,
+            16,
+        );
+    }
+    let arrived = i.err == 0; // of an error only the limit and class are known
+    if (arrived && (wants & WANT_ADDR6) != 0) {
+        let a = sixWords(borrow i.dst);
+        let w = [a[0], a[1], a[2], a[3], i.ifindex];
+        put(borrow mut o, SOL_IPV6, IPV6_PKTINFO, borrow w as *[u32; 5] as *void, 20);
+    }
+    if (four) {
+        if (arrived && (wants & WANT_ADDR4) != 0) {
+            // The address it was sent to, and the one to answer from, which for a broadcast is the interface's own.
+            let mine = if (netif_owns_ipv4(i.dst[1])) i.dst[1] else netif_addr_of(i.ifindex);
+            let w = [i.ifindex, mine, i.dst[1]];
+            put(borrow mut o, SOL_IP, IP_PKTINFO, borrow w as *[u32; 3] as *void, 12);
+        }
+        if ((wants & WANT_TTL) != 0) {
+            putInt(borrow mut o, SOL_IP, IP_TTL, i.ttl as i32);
+        }
+        if ((wants & WANT_TOS) != 0) {
+            put(borrow mut o, SOL_IP, IP_TOS, borrow i.tos as *u8 as *void, 1);
+        }
+    } else {
+        if ((wants & WANT_HOPS) != 0) {
+            putInt(borrow mut o, SOL_IPV6, IPV6_HOPLIMIT, i.ttl as i32);
+        }
+        if ((wants & WANT_CLASS) != 0) {
+            putInt(borrow mut o, SOL_IPV6, IPV6_TCLASS, i.tos as i32);
+        }
+    }
+    if (!arrived) {
+        // A struct sock_extended_err, then the address of who said it, in the socket's own family.
+        var w = [0u32; 11];
+        w[0] = i.err;
+        w[1] = i.origin as u32 | (i.kind as u32 << 8) | (i.code as u32 << 16);
+        w[2] = i.info;
+        if (i.from[0] != 0) {
+            let a = sixWords(borrow i.from);
+            w[4] = if (six) AF_INET6 else AF_INET;
+            w[5] = if (six) 0 else i.from[1];
+            w[6] = if (six) a[0] else 0;
+            w[7] = if (six) a[1] else 0;
+            w[8] = if (six) a[2] else 0;
+            w[9] = if (six) a[3] else 0;
+        }
+        put(
+            borrow mut o,
+            if (six) SOL_IPV6 else SOL_IP,
+            if (six) IPV6_RECVERR else IP_RECVERR,
+            borrow w as *[u32; 11] as *void,
+            if (six) 44 else 32,
+        );
+    }
+    let f = SliceMut.fromRaw(flags, 1);
+    f[0] = f[0] | o.flags;
+    return if (o.fault) -EFAULT as i64 else truncate<i64>(o.used);
+}

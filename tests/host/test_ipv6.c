@@ -26,6 +26,7 @@
 
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
@@ -310,8 +311,16 @@ bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, 
     return g_flow_known;
 }
 
-bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err)
+static struct net_info g_said;
+static uint32_t g_said_at;
+
+bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
+                      const struct mbuf *m, uint32_t at)
 {
+    (void)m;
+    g_said = *what, g_said_at = at;
+    if (err == -EMSGSIZE)
+        return false;   /* no news to most, and counted by nobody */
     g_told_local = *local, g_told_remote = *remote, g_told = err, g_told_n++;
     return g_flow_known;
 }
@@ -859,6 +868,8 @@ static void test_errors(void)
     for (unsigned i = 0; i < sizeof(said) / sizeof(said[0]); i++) {
         error_in(said[i].kind, said[i].code, 0, IPPROTO_UDP, i & 1);
         EXPECT(told_of_our_flow() && g_told == said[i].err);
+        EXPECT(g_said.origin == 3 && g_said.kind == said[i].kind && g_said.code == said[i].code && g_said.ttl == 255 &&
+               memcmp(&g_said.from[1], &g_peer, 16) == 0 && g_said_at == (i & 1 ? 64u : 56u));
     }
     EXPECT(COUNTED(icmp_unreach_delivered) == delivered + 9);
     /* Not TCP's, not a later fragment's (it has no ports), and not about an address that is not ours. */
@@ -960,6 +971,14 @@ static void test_path_mtu(void)
     g_flow_known = true;
     error_in(2, 0, 1400, IPPROTO_UDP, 1);        /* quoting the first fragment of one */
     EXPECT(told_of_our_flow() && COUNTED(pmtu_updates) == learnt + 1);
+    EXPECT(g_said.err == 90 && g_said.info == 1400);
+    /* A socket that will not have its packets cut is refused one too large for the way as it is known (2), or for the
+     * interface alone (3). */
+    g_hops = (0x2 ^ 1) << 12;
+    EXPECT(sends(1360, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && sends(1361, IPPROTO_UDP, 0) == -EMSGSIZE);
+    g_hops = (3 ^ 1) << 12;
+    EXPECT(sends(1460, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && sends(1461, IPPROTO_UDP, 0) == -EMSGSIZE);
+    g_hops = 0;
     EXPECT(sends(1360, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && g_kept[0].len == 1400);
     EXPECT(sends(1361, IPPROTO_UDP, 0) == 0 && in_pieces(1361, 1400));
     /* Larger than what is known changes nothing; under IPv6's least it is not even looked at. */

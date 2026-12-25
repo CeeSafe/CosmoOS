@@ -654,6 +654,15 @@ LINUXTEST_MARKERS = [
     r"^lxsysfs: files ok$",
     r"^lxsysfs: lists ok$",
     r"^lxsysfs: ok$",
+    r"^lxdgram: came ok$",
+    r"^lxdgram: came6 ok$",
+    r"^lxdgram: room ok$",
+    r"^lxdgram: sends ok$",
+    r"^lxdgram: sends6 ok$",
+    r"^lxdgram: failed ok$",
+    r"^lxdgram: failed6 ok$",
+    r"^lxdgram: whole ok$",
+    r"^lxdgram: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

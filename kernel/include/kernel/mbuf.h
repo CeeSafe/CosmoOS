@@ -43,7 +43,7 @@
 #define NET_CSUM_UDP (1u << 1)
 #define NET_CSUM_TX  (NET_CSUM_TCP | NET_CSUM_UDP)
 
-struct netif;
+struct netif; struct net_info;
 
 struct mbuf {
     struct mbuf *next;
@@ -56,16 +56,16 @@ struct mbuf {
     uint32_t size;
     struct mbuf_pkt {          /* named, so CeeSafe can import it (its type-system.md §31.1) */
         uint32_t len;
-        uint16_t hops;         /* transmit: 1 + the TTL or hop limit its socket asked for, 0 the sender's own */
-        uint8_t tos;           /* transmit: the IPv4 TOS or IPv6 traffic class */
+        uint16_t hops;         /* transmit: 1 + the TTL or hop limit asked for (0 the sender's own), and NET_MARK_*; queued for a socket: the TTL */
+        uint8_t tos;           /* the IPv4 TOS or IPv6 traffic class: transmit, and queued for a socket */
         struct netif *rcvif;
         uint64_t rx_ns;
         uint16_t proto;
         uint16_t csum_flags;   /* NET_CSUM_* (transmit) */
         uint16_t csum_start;   /* transmit offload: the transport header's offset from data (layers add theirs) */
         uint16_t csum_offset;  /* the checksum field's offset within the transport header */
-        uint32_t flow_hash;    /* set by netif_rx: the receive-steering hash (unit 11) */
-        struct netaddr src;    /* UDP: sender, set by udp_input */
+        uint32_t flow_hash, rxif; /* set by netif_rx: the receive-steering hash (unit 11); queued for a socket: rcvif's index */
+        struct netaddr src, dst; /* queued for a socket: the sender, and where it was sent */
         uint64_t dma;          /* a driver's dma_map of this buffer while the device holds it (unmapped on return) */
     } pkt;
     struct mbuf_cluster *cl;   /* M_EXT */
@@ -124,7 +124,7 @@ bool mbufq_enqueue(struct mbufq *q, struct mbuf *m);
 struct mbuf *mbufq_dequeue(struct mbufq *q);
 /* The packet at the head, which stays: up to `len` of its bytes to `to` and its sender to `src` (NULL or out). Its
  * whole length, or -1 for an empty queue. */
-int64_t mbufq_peek(struct mbufq *q, void *to, uint32_t len, struct netaddr *src);
+int64_t mbufq_peek(struct mbufq *q, void *to, uint32_t len, struct netaddr *src, struct net_info *info);
 void mbufq_drain(struct mbufq *q);
 unsigned mbufq_len(struct mbufq *q);
 

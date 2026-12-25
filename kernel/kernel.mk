@@ -107,6 +107,7 @@ KERNEL_GENERIC_SRCS := \
 	compat/linux/syscalls.c \
 	compat/linux/netioctl.c \
 	compat/linux/sigcalls.c \
+	compat/linux/lxcmsg.c \
 	compat/linux/lxsock.c \
 	compat/linux/lxident.c \
 	compat/linux/lxtime.c \
@@ -313,6 +314,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/network/addr6.c \
 	kernel-services/network/udp.c \
 	kernel-services/network/raw.c \
+	kernel-services/network/netinfo.c \
 	kernel-services/network/netlink.c \
 	kernel-services/network/rtnetlink.c \
 	kernel-services/network/tcp.c \
@@ -437,13 +439,14 @@ $(OUT)/kernel/kernel.ship.elf: $(KERNEL_ELF)
 
 -include $(KERNEL_OBJS:.o=.d)
 
-# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
+# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxcmsg.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
 # headers they include by name (convert.h, linux_abi.h, linux_internal.h): their objects and analyses look in
 # compat/linux too.
 $(OUT)/compat/linux/lxconv.o $(OUT)/compat/linux/lxconv.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/netioctl.o $(OUT)/compat/linux/netioctl.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/sigcalls.o $(OUT)/compat/linux/sigcalls.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxsock.o $(OUT)/compat/linux/lxsock.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
+$(OUT)/compat/linux/lxcmsg.o $(OUT)/compat/linux/lxcmsg.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxident.o $(OUT)/compat/linux/lxident.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxtime.o $(OUT)/compat/linux/lxtime.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxproc.o $(OUT)/compat/linux/lxproc.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux

@@ -15,6 +15,7 @@
 
 #include "harness.h"
 
+#include <kernel/net/netinfo.h>
 #include <kernel/kmalloc.h>
 #include <kernel/mbuf.h>
 
@@ -406,8 +407,9 @@ static void test_peek(void)
     static uint8_t in[3000], out[3000];
     struct mbufq q;
     struct netaddr from = { 0 };
+    struct net_info info;
     mbufq_init(&q, 4, "peek");
-    EXPECT(mbufq_peek(&q, out, sizeof(out), &from) == -1);
+    EXPECT(mbufq_peek(&q, out, sizeof(out), &from, NULL) == -1);
     for (size_t i = 0; i < sizeof(in); i++)
         in[i] = (uint8_t)(i * 7 + 1);
     struct mbuf *m = m_getcl();
@@ -415,15 +417,19 @@ static void test_peek(void)
     m->pkt.src.family = COSMO_AF_INET;
     m->pkt.src.port = 4242;
     m->pkt.src.v4 = 0x0a000203;
+    m->pkt.dst = (struct netaddr){ .family = COSMO_AF_INET, .port = 53, .v4 = 0x0a000204 };
+    m->pkt.hops = 57, m->pkt.tos = 0x28, m->pkt.rxif = 3, m->pkt.rx_ns = 99;
     EXPECT(mbufq_enqueue(&q, m));
     for (unsigned k = 0; k < 2; k++) {
         memset(out, 0, sizeof(out));
-        EXPECT(mbufq_peek(&q, out, 2500, k == 0 ? &from : NULL) == 3000);
+        EXPECT(mbufq_peek(&q, out, 2500, k == 0 ? &from : NULL, k == 0 ? &info : NULL) == 3000);
         EXPECT(memcmp(out, in, 2500) == 0 && out[2500] == 0);
-        EXPECT(mbufq_peek(&q, NULL, 0, NULL) == 3000 && mbufq_len(&q) == 1);
+        EXPECT(mbufq_peek(&q, NULL, 0, NULL, NULL) == 3000 && mbufq_len(&q) == 1);
     }
     EXPECT(from.family == COSMO_AF_INET && from.port == 4242 && from.v4 == 0x0a000203);
-    EXPECT(mbufq_dequeue(&q) == m && mbufq_peek(&q, out, 1, NULL) == -1);
+    EXPECT(memcmp(info.dst, &m->pkt.dst, 20) == 0 && info.ttl == 57 && info.tos == 0x28 && info.ifindex == 3 &&
+           info.rx_ns == 99 && info.err == 0 && info.from[0] == 0);
+    EXPECT(mbufq_dequeue(&q) == m && mbufq_peek(&q, out, 1, NULL, NULL) == -1);
     m_freem(m);
 }
 

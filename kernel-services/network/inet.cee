@@ -33,6 +33,8 @@ extern "C" {
         port: AtomicU8;
         tos: AtomicU8;
         tclass: AtomicU8;
+        pmtu: AtomicU8;
+        pmtu6: AtomicU8;
         ttl: AtomicU32;
         hops: AtomicU32;
     }
@@ -319,7 +321,9 @@ unsafe fn getOpt(u: *net_use, level: i32, opt: i32) -> i64 {
 unsafe fn mark(u: *net_use, m: *mut mbuf, v6: bool) {
     let b = Ptr.toBorrow(u);
     let p = Ptr.toBorrowMut(m);
-    p.pkt.hops = truncate<u16>((if (v6) borrow b.hops else borrow b.ttl).loadWith(LoadOrdering.Relaxed));
+    // 1 + the limit in the low bits (0 to 256), and how a large packet is treated above it (netinfo.cee's setOpt).
+    let how = (if (v6) borrow b.pmtu6 else borrow b.pmtu).loadWith(LoadOrdering.Relaxed) as u16;
+    p.pkt.hops = truncate<u16>((if (v6) borrow b.hops else borrow b.ttl).loadWith(LoadOrdering.Relaxed)) | (how << 12);
     p.pkt.tos = (if (v6) borrow b.tclass else borrow b.tos).loadWith(LoadOrdering.Relaxed);
 }
 
