@@ -5048,3 +5048,8 @@ See the [history index](README.md).
     socket itself, so the close that a program makes is the one that frees the port.
   - `test_socket` ("socket late wake"), `tools/listener-close-probe.py`.
   - Backlog NET-38. Report: `docs/audit/2026-12-25-listener-close-report.md`.
+- **A killed process says so** (2026-12-25, `kill-status`):
+  - `process_doom_locked` writes the status before `kill_sig`, for each of the four
+    ways in which a signal ends a process; they had it the other way round.
+  - `tools/kill-status-probe.py`; `lxtrace` found it in CI.
+  - Backlog SMP-9. Report: `docs/audit/2026-12-25-kill-status-report.md`.

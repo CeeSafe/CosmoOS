@@ -1916,19 +1916,29 @@ int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out
     }
 }
 
-void process_kill(struct process *p, int sig)
+/*
+ * p->lock held: `sig` ends the process. The status is written before the
+ * signal, because whoever sees kill_sig reads exit_status without the lock
+ * (process_check_kill, signal.c's deliver) and ends the process with it: the
+ * other way round a killed process could say that it ended well.
+ */
+void process_doom_locked(struct process *p, int sig)
 {
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    if (p->state != PROCESS_RUNNING || p->kill_sig != 0) {
-        spin_unlock_irqrestore(&p->lock, s);
+    if (p->kill_sig != 0)
         return;
-    }
-    p->kill_sig = sig;
     p->exit_status = 128 + sig;
+    __atomic_store_n(&p->kill_sig, sig, __ATOMIC_RELEASE);
     /* Kick every blocked thread; wait_event_killable re-checks the flag. */
     struct thread *t;
     list_for_each_entry(t, &p->threads, proc_link)
         sched_wake(t);
+}
+
+void process_kill(struct process *p, int sig)
+{
+    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
+    if (p->state == PROCESS_RUNNING)
+        process_doom_locked(p, sig);
     spin_unlock_irqrestore(&p->lock, s);
 }
 

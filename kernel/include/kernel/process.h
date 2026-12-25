@@ -488,6 +488,7 @@ int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out
 
 /* Terminate `p` asynchronously with status 128 + sig. */
 void process_kill(struct process *p, int sig);
+void process_doom_locked(struct process *p, int sig);   /* the same with p->lock held, p RUNNING */
 /* Delivery points: system-call boundary, return to user mode, killable waits.
  * process_return_to_user takes the frame about to be returned to (a trap
  * frame) so a signal handler frame can be set up on it; the architecture's
