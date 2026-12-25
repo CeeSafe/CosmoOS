@@ -468,4 +468,4 @@ EXPORT_SYMBOL(device_map_mmio);
 EXPORT_SYMBOL(device_unmap_mmio);
 EXPORT_SYMBOL(device_find);
 EXPORT_SYMBOL(device_for_each);
-EXPORT_SYMBOL(device_count);
+EXPORT_SYMBOL(device_count); EXPORT_SYMBOL(device_irq_request); EXPORT_SYMBOL(device_irq_release);

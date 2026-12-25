@@ -48,6 +48,8 @@ struct acpi_soft_off {
     /// The SCI's interrupt, and whether the power button is one of its fixed events.
     button: bool;
     sci: u16;
+    /// The first event of the second general-purpose block.
+    gpe1_base: u8;
     /// The FACS, which has the lock that the firmware's own code shares; 0 where there is none.
     facs: u64;
 }
@@ -176,6 +178,7 @@ fn fadt(t: Slice<u8>, s: borrow mut acpi_soft_off) -> bool {
     s.pm1_event_length = t[88];
     s.gpe0_length = t[92];
     s.gpe1_length = t[93];
+    s.gpe1_base = t[94];
     s.button = (le32(t, 112) & NO_BUTTON) == 0;
     s.sci = t[46] as u16 | (t[47] as u16) << 8;
     s.facs = if (t.length >= 140 && le64(t, 132) != 0) le64(t, 132) else le32(t, 36) as u64;
@@ -221,6 +224,7 @@ static mut SOFT_OFF: acpi_soft_off = acpi_soft_off {
     gpe1_length: 0,
     button: false,
     sci: 0,
+    gpe1_base: 0,
     facs: 0,
 };
 

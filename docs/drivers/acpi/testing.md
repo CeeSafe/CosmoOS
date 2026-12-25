@@ -51,8 +51,12 @@ Marker: `SELFTEST: acpi` (name padded to 16 columns) `... ok (N ms)`.
   itself, with status 0, after `shutdown: power off through ACPI S5
   (port 0x0604, type 0)`.
 
-  Three more: `acpi-button` ends the boot with QEMU's power button
-  (`system_powerdown`); `acpi-prepare` gives QEMU a second table
+  More: `acpi-button` ends the boot with QEMU's power button
+  (`system_powerdown`), on both architectures (a fixed event of q35's, a
+  generic event device's on `virt`); `acpi-event` puts a processor in, which
+  is a general-purpose event; `acpi-disk` starts from q35's SATA disk with the
+  controller left out of PCI and named by a table alone
+  (`tests/host/aml/devices.asl`); `acpi-prepare` gives QEMU a second table
   (`tests/host/aml/power.asl`) whose device says on the serial port that it
   starts and whose `_PTS` says that it ran, beside a device that is not there
   and must say nothing; `acpi-off` boots with `acpi.aml=off`.
@@ -79,6 +83,18 @@ of its own, under ASan and UBSan, on tables compiled from `tests/host/aml/*.asl`
 
 `test_aml TABLE.aml PATH...` loads any compiled table and prints what the
 names are: for a look at a machine's own tables by hand.
+
+## Host test of the devices and events
+
+`tests/host/test_acpi_devices.c` runs `acpi_ns.cee`, `acpi_bus.cee`,
+`acpi_crs.cee`, `acpi_events.cee` and `acpi_clock.cee` over the real
+interpreter and the tables `board.asl` and `devices.asl`; the device model,
+the interrupts and the thread are the test's. "bus": which devices are on it,
+their names, ids and resources, and the ones that no driver may have.
+"events": each of the three sources, level and edge, and what is off while a
+method runs. "clock": times read and set, with a zone. "resources": damaged
+buffers. QEMU has no way to add a table to its ARM64 machine, so the clock and
+the PL061's pins are tested here and not in a boot.
 
 ## Host test of soft off
 

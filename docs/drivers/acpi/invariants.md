@@ -83,3 +83,15 @@ ports of the interrupt controllers, the timer and PCI's address register, is
 an error to the method. Check: review (`aml_hw.cee`, `ownerOf` and `kept`).
 Gap: a device's registers are not guarded: firmware may write to a device
 that a driver also drives, as it may under every other system.
+
+**AC11. A resource is read inside its buffer, and the walk ends.** Every length
+in `_CRS` and `_AEI` is checked against the buffer that the method gave, and
+each step goes on by at least a byte. Check: `test_acpi_devices` "resources":
+200,000 buffers cut short or with bytes changed, under ASan. Gap: none.
+
+**AC12. An event does not flood.** A level's source is off from its interrupt
+until its method has run, and any source that comes more than 200 times in a
+second stays off. Check: `test_acpi_devices` "events"; the
+`acpi-event` and `acpi-button` boots of `make test-platforms`. Gap: an edge
+interrupt of a generic event device stays on, as nothing would be kept of an
+edge that comes while it is off.

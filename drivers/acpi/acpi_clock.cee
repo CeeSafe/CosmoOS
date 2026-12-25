@@ -1,0 +1,150 @@
+// acpi_clock.cee - The clock that a machine's tables name: a "time and alarm device" (ACPI000E, ACPI 6.5, 9.17), whose
+// methods _GRT and _SRT read and set it. For a machine with no clock of its own that the kernel knows by its registers:
+// kernel/arch/aarch64/timer.c asks here second. The time goes as 16 bytes, UEFI's EFI_TIME.
+
+@header("kernel/timer.h", "arch/timer.h", "kernel/vfs.h")
+extern "C" {
+    fn time_days_from_civil(y: i64, m: u32, d: u32) -> i64;
+    fn time_civil_from_days(days: i64, y: *mut i64, m: *mut u32, d: *mut u32);
+    fn arch_rtc_present() -> bool;
+    fn rtcdev_init();
+}
+
+extern "C" {
+    fn aml_find(scope: u32, path: *CChar) -> u32;
+    fn aml_node_kind(n: u32) -> u32;
+    fn aml_name(n: u32) -> u32;
+    fn aml_evaluate(n: u32, args: *u64, count: u32) -> u32;
+    fn aml_give_bytes(n: u32, b: *u8, length: usize) -> u32;
+    fn aml_drop(i: u32);
+    fn aml_kind(i: u32) -> u32;
+    fn aml_integer(i: u32) -> u64;
+    fn aml_bytes(i: u32, length: *mut usize) -> *u8;
+    fn acpi_ns_child(n: u32, name: *CChar) -> u32;
+    fn acpi_ns_following(n: u32, over: bool) -> u32;
+    fn acpi_ns_present(n: u32) -> bool;
+    fn acpi_ns_is(n: u32, id: *CChar) -> bool;
+    fn acpi_ns_enter() -> bool;
+    fn acpi_ns_leave();
+}
+
+const DEVICE: u32 = 6; // aml_node_kind's
+const BUFFER: u32 = 3; // aml_kind's
+const INTEGER: u32 = 1;
+const DAY: u64 = 86400;
+const UNKNOWN_ZONE: u16 = 0x7ff;
+
+static mut CLOCK: u32 = 0; // the device's node
+
+/// Finds it; where the machine has no other clock, /dev/rtc0 is there from now on.
+/// Safety: at boot, under the namespace's lock, once.
+@export("acpi_clock_find")
+unsafe fn find() {
+    var n = aml_find(0, "\\\0".ptr as *CChar);
+    while (n != 0) {
+        var over = false;
+        if (aml_node_kind(n) == DEVICE) {
+            over = !acpi_ns_present(n);
+            if (!over && acpi_ns_is(n, "ACPI000E\0".ptr as *CChar) && acpi_ns_child(n, "_GRT\0".ptr as *CChar) != 0) {
+                let other = arch_rtc_present();
+                CLOCK = n;
+                KernelLog.write(LogLevel.Info, "acpi: the tables name a clock");
+                if (!other) {
+                    rtcdev_init();
+                }
+                return;
+            }
+        }
+        n = acpi_ns_following(n, over);
+    }
+}
+
+/// Safety: after acpi_ns_init for the answer to be more than false.
+@export("acpi_clock_present")
+unsafe fn present() -> bool => CLOCK != 0;
+
+fn two(b: Slice<u8>, at: usize) -> u32 => b[at] as u32 | (b[at + 1] as u32) << 8;
+
+/// Seconds since 1970 of the 16 bytes that _GRT gives; false for a time that is none.
+/// Safety: the C function it calls is arithmetic.
+fn secondsOf(b: Slice<u8>, out: borrow mut u64) -> bool {
+    let year = two(b, 0);
+    let month = b[2] as u32;
+    let day = b[3] as u32;
+    if (b[7] == 0 || year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 || b[4] > 23 ||
+        b[5] > 59 || b[6] > 59) {
+        return false;
+    }
+    let days = unsafe { time_days_from_civil(year as i64, month, day) };
+    var s = days * 86400 + b[4] as i64 * 3600 + b[5] as i64 * 60 + b[6] as i64;
+    let zone = two(b, 10);
+    if (zone != UNKNOWN_ZONE as u32) { // minutes from UTC, a signed number of 16 bits: local time is UTC less it
+        let m: i64 = if (zone >= 0x8000) zone as i64 - 0x10000 else zone as i64;
+        if (m < -1440 || m > 1440) {
+            return false;
+        }
+        s += m * 60;
+    }
+    if (s < 0) {
+        return false;
+    }
+    out = truncate<u64>(s);
+    return true;
+}
+
+/// The clock's time in seconds since 1970. False where there is none, or it holds no time.
+/// Safety: thread context; `seconds` is writable.
+@export("acpi_clock_read")
+unsafe fn read(seconds: *mut u64) -> bool {
+    if (CLOCK == 0 || !acpi_ns_enter()) {
+        return false;
+    }
+    var ok = false;
+    var s: u64 = 0;
+    let v = aml_evaluate(acpi_ns_child(CLOCK, "_GRT\0".ptr as *CChar), 0 as *u64, 0);
+    if (aml_kind(v) == BUFFER) {
+        var length: usize = 0;
+        let b = aml_bytes(v, borrow mut length as *mut usize);
+        ok = length >= 16 && secondsOf(Slice.fromRaw(b, length), mut s);
+    }
+    aml_drop(v);
+    acpi_ns_leave();
+    if (ok) {
+        seconds.write(s);
+    }
+    return ok;
+}
+
+/// Sets it. 0, or a negative error: -ENODEV without a clock, -EINVAL for a time that it cannot hold, -EIO.
+/// Safety: thread context.
+@export("acpi_clock_write")
+unsafe fn write(seconds: u64) -> i32 {
+    if (seconds > 253_402_300_799) { // the end of the year 9999
+        return -22;
+    }
+    if (CLOCK == 0 || !acpi_ns_enter()) {
+        return -19;
+    }
+    var year: i64 = 0;
+    var month: u32 = 0;
+    var day: u32 = 0;
+    time_civil_from_days(
+        truncate<i64>(seconds / DAY), borrow mut year as *mut i64, borrow mut month as *mut u32, borrow mut day as *mut u32,
+    );
+    let t = truncate<u32>(seconds % DAY);
+    let y = truncate<u32>(year);
+    var b: [u8; 16] = [0; 16];
+    b[0] = truncate<u8>(y & 0xff);
+    b[1] = truncate<u8>(y >> 8 & 0xff);
+    b[2] = truncate<u8>(month);
+    b[3] = truncate<u8>(day);
+    b[4] = truncate<u8>(t / 3600);
+    b[5] = truncate<u8>(t / 60 % 60);
+    b[6] = truncate<u8>(t % 60);
+    b[7] = 1;
+    let v = aml_give_bytes(acpi_ns_child(CLOCK, "_SRT\0".ptr as *CChar), borrow b[0] as *u8, 16);
+    let ok = aml_kind(v) == INTEGER && aml_integer(v) == 0;
+    aml_drop(v);
+    acpi_ns_leave();
+    return if (ok) 0 else -5;
+}

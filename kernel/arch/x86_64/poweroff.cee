@@ -8,6 +8,8 @@
 //
 // The power button is a fixed event: a status bit, an enable bit, and the SCI, an interrupt of the chipset's. The
 // handler clears the bit and tells acpi_ns.cee. A virtual machine that is told to shut down has its button pressed.
+// The general-purpose events come by the same interrupt; each that has a method in the tables is on
+// (acpi_events.cee), and off from the moment it comes until its method has run.
 
 @header("kernel/acpi_sleep_types.h")
 extern "C" {
@@ -28,6 +30,7 @@ extern "C" {
         gpe1_length: u8;
         button: bool;
         sci: u16;
+        gpe1_base: u8;
     }
     fn acpi_soft_off_get() -> *acpi_soft_off;
 }
@@ -53,11 +56,14 @@ extern "C" {
 // acpi_ns.cee's.
 extern "C" {
     fn acpi_button_pressed();
+    fn acpi_gpe_came(number: u32);
 }
 
 @header("arch/shutdown.h", "x86/io.h")
 extern "C" {
+    @effects()
     fn outb(port: u16, v: u8);
+    @effects()
     fn inb(port: u16) -> u8;
     fn outl(port: u16, v: u32);
     fn inl(port: u16) -> u32;
@@ -129,8 +135,71 @@ unsafe fn enterMode(s: borrow acpi_soft_off) {
 }
 
 static mut SCI: u32 = 0;     // its interrupt line
+static GPE_LOCK: IrqSpinLock<u8> = IrqSpinLock.constant("acpi-gpe\0".ptr as *CChar, 0u8); // the events' enable bits
 static mut NOTHING: u32 = 0; // how often it came in a row with no event of ours
 const STUCK: u32 = 10000;
+
+/// A general-purpose event block's events that are on and came: each is turned off and passed on. True when any did.
+/// Safety: the SCI's handler; `block` is 0 or the port of a block of `length` bytes.
+unsafe fn gpes(block: u16, length: u8, base: u32) -> bool {
+    if (block == 0) {
+        return false;
+    }
+    let half = length as u16 / 2;
+    var any = false;
+    for (i in 0..half) {
+        var came: u8 = 0;
+        {
+            let held = GPE_LOCK.lock();
+            let on = inb(block + half + i);
+            came = on & inb(block + i);
+            if (came != 0) {
+                outb(block + half + i, on & ~came);
+                outb(block + i, came); // an edge is over; a level sets its bit again, which is off and seen to later
+            }
+        }
+        if (came == 0) {
+            continue;
+        }
+        any = true;
+        for (k in 0..8u32) {
+            if ((came >> k & 1) != 0) {
+                acpi_gpe_came(base + i as u32 * 8 + k);
+            }
+        }
+    }
+    return any;
+}
+
+/// Turns a general-purpose event on or off, its status cleared first where `clear` says. False when there is none.
+/// Safety: x86 port I/O; not the SCI's handler.
+@export("arch_acpi_gpe")
+unsafe fn gpe(number: u32, on: bool, clear: bool) -> bool {
+    let s = Ptr.toBorrow(acpi_soft_off_get());
+    var block = s.gpe0;
+    var half = s.gpe0_length as u16 / 2;
+    var at = number;
+    if (number >= half as u32 * 8) {
+        block = s.gpe1;
+        half = s.gpe1_length as u16 / 2;
+        if (number < s.gpe1_base as u32) {
+            return false;
+        }
+        at = number - s.gpe1_base as u32;
+    }
+    if (block == 0 || at >= half as u32 * 8) {
+        return false;
+    }
+    let reg = truncate<u16>(at / 8);
+    let bit = truncate<u8>(1u32 << (at % 8));
+    let held = GPE_LOCK.lock();
+    if (clear) {
+        outb(block + reg, bit);
+    }
+    let was = inb(block + half + reg);
+    outb(block + half + reg, if (on) was | bit else was & ~bit);
+    return true;
+}
 
 /// The SCI.
 /// Safety: the interrupt's handler.
@@ -146,8 +215,12 @@ unsafe fn event(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
         }
     }
     if (pressed) {
-        NOTHING = 0;
         acpi_button_pressed();
+    }
+    let first = gpes(s.gpe0, s.gpe0_length, 0);
+    let second = gpes(s.gpe1, s.gpe1_length, s.gpe1_base as u32);
+    if (first || second || pressed) {
+        NOTHING = 0;
         return;
     }
     NOTHING += 1;
@@ -157,7 +230,7 @@ unsafe fn event(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
     }
 }
 
-/// ACPI mode and the power button's event. True when a press will come.
+/// ACPI mode, the event interrupt, and the power button's event. True when a press will come.
 /// Safety: boot, thread context, after irq_init and acpi_init, once.
 @export("arch_acpi_start")
 unsafe fn start() -> bool {
@@ -166,7 +239,7 @@ unsafe fn start() -> bool {
         return false;
     }
     enterMode(s);
-    if (!s.button || s.pm1a_event == 0 || s.pm1_event_length < 4 || s.sci == 0) {
+    if (s.sci == 0) {
         return false;
     }
     quietPm1(s.pm1a_event, s.pm1_event_length);
@@ -188,11 +261,14 @@ unsafe fn start() -> bool {
         say(LogLevel.Warn, "acpi: cannot take the event interrupt; no power button");
         return false;
     }
+    if (irq_enable(SCI) != 0 || !s.button || s.pm1a_event == 0 || s.pm1_event_length < 4) {
+        return false;
+    }
     outw(s.pm1a_event + s.pm1_event_length as u16 / 2, PWRBTN);
     if (s.pm1b_event != 0) {
         outw(s.pm1b_event + s.pm1_event_length as u16 / 2, PWRBTN);
     }
-    return irq_enable(SCI) == 0;
+    return true;
 }
 
 /// One access to a port, for the machine's own programs (aml_hw.cee).
