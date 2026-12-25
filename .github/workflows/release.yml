@@ -182,7 +182,9 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
         test: [test-entropy, test-install, test-busybox, test-net-login, test-security, guide]
-    timeout-minutes: 45
+    # 45 until 2026-12-25: each job builds the release set first, about 20
+    # minutes of it with OpenSSL and Python among the packages.
+    timeout-minutes: 60
     steps:
       - name: Check out the tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
