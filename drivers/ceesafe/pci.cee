@@ -9,6 +9,9 @@ extern "C" {
     public struct device_driver {
         name: *CChar;
     }
+    public struct pci_bar {
+        size: u64;
+    }
     public struct pci_device {
         dev: device;
         vendor: u16;
@@ -16,6 +19,7 @@ extern "C" {
         subsys_vendor: u16;
         subsys_id: u16;
         revision: u8;
+        bar: [pci_bar; 6];
     }
     public struct pci_id {
         vendor: u16;

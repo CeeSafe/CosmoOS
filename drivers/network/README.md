@@ -163,3 +163,37 @@ the firmware keeps, frames over several buffers, a hung transmitter, another por
 out and in at every speed, and every way probe can fail, with nothing left held.
 
 No real adapter has run it yet.
+
+## ena: Amazon's Elastic Network Adapter
+
+`ena.cee` is the module `ena`, written in CeeSafe on the pattern of `rtl8125.cee`. It is the only network adapter that an
+EC2 machine of the Nitro kind has (`1d0f:ec20` and three relatives). The interface comes from FreeBSD's `ena(4)`, and the
+code cites the function each step follows.
+
+- The device is spoken to through queues in memory: commands and their answers, events, and two queues each way for frames.
+  Its registers are read through memory too, unless its PCI revision says otherwise.
+- 128 frames in flight and 255 receive buffers posted, each a fixed DMA buffer that a frame is copied to or from. Either
+  way the device names the buffer it has finished with. One it does not have is not followed: the device is restarted.
+- One MSI-X vector for frames. Commands are waited for, and the worker looks for events every 100 ms.
+- The worker restarts the device when it asks, when it has given no sign of life for 6 s (it gives one each second) and when
+  a transmit has hung for 5 s. A cloud machine has no console to repair its network from, so a restart that fails is tried
+  again every 10 s.
+- The device is told what runs here before it will make a queue. The interface has no number for CosmoOS, so the number is
+  Linux's and the name is ours.
+
+Not in it: transmit queues in the device's own memory ("LLQ"), which the newest machines are faster with; several queues
+with receive-side scaling; checksum and segmentation offload; jumbo frames; interrupt moderation; the device's clock and its
+statistics. Backlog DRV-32.
+
+It logs at probe, for example:
+
+    ena: pci:00:05.0 is eth0, MAC 0a:xx:xx:xx:xx:xx, MSI-X vector N
+    ena: eth0: link up
+
+QEMU has no model of the adapter. `make host-test` runs the whole driver against a simulated one (`tests/host/test_ena.c`),
+which refuses what the interface forbids: frames finished out of order, buffers it does not have, a device that is silent,
+hung, asks to be reset or refuses any command, at probe and at a restart, and every way probe can fail, with nothing left
+held. FreeBSD's own code was run over the same simulated device: its commands and descriptors are the same
+(`docs/audit/2026-12-24-ena-report.md`).
+
+No machine at Amazon has run it yet.

@@ -780,6 +780,8 @@ MODULES = [
      "Realtek RTL8168/RTL8111 gigabit Ethernet (module rtl8168)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("rtl8125", "drivers/network/rtl8125.cee", "drivers/network/rtl8125.c",
      "Realtek RTL8125 2.5-gigabit Ethernet (module rtl8125)", "1.0", "", "MODULE_CAP_DRIVER"),
+    ("ena", "drivers/network/ena.cee", "drivers/network/ena.c",
+     "Amazon's Elastic Network Adapter (module ena)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("vmxnet3", "drivers/network/vmxnet3.cee", "drivers/network/vmxnet3.c",
      "VMware's paravirtual Ethernet (module vmxnet3)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("igb", "drivers/network/igb.cee", "drivers/network/igb.c",
