@@ -227,3 +227,104 @@ signature and parses the table itself, as `drivers/pci/pci.c` (MCFG),
 `drivers/iommu/intel_vtd.c` (DMAR) and `drivers/iommu/arm_smmuv3.c`
 (IORT) do. A new MADT entry type is added as a `case` in `parse_madt`
 with a minimum-length check and a field in one of the static records.
+
+## The machine's own programs
+
+The DSDT and the SSDTs are programs in AML (ACPI 6.5, 5.3 and 20). `aml.cee`
+runs them. A run is an explicit machine: a stack of terms being worked on
+(192), one of values (256) and one of method calls (32), so nothing in the
+interpreter recurses on what a table says. Objects and names live in two
+pools of at most 65,536 each, known by number, with a count of holders.
+
+What it takes: every operator of ACPI 6.5 but the ones that load tables at
+run time (`Load`, `LoadTable`, `Unload`) and `Timer`'s users' events;
+fields in memory, ports and PCI settings, index and bank fields, and fields
+in buffers. Other address spaces (an embedded controller, SMBus, GPIO) are
+an error to the method that reads one. `_OSI` says yes to Windows' versions
+to 2022, as Linux does: firmware leaves parts out for a system it does not
+know. A mutex is always free and an event always a timeout, since one
+method runs at a time.
+
+Tables are sold with a term or two that no system can load. Such a term is
+passed over and counted, and the rest of the table loads.
+
+`acpi_ns_init`:
+
+1. `acpi.aml=off` on the command line ends it here.
+2. The DSDT, then every SSDT in the root table's order.
+3. On x86-64, ACPI mode (the FADT's `ACPI_ENABLE` to `SMI_CMD`) where
+   `SCI_EN` is clear; every PM1 and general-purpose event off; the SCI, level
+   and active low unless the MADT's override says otherwise; and the power
+   button's event, where the FADT does not say that the button is a device.
+4. `_REG(2, 1)` of each device with registers in PCI settings.
+5. `\_INI`, then for each device its `_STA` and, where it is there, its
+   `_INI`, those above first. One neither there nor working hides what is
+   under it.
+6. `\_S5` through the interpreter, where the tables' bytes gave none.
+
+7. The devices go on the bus `acpi`, the clock is looked for, and the events
+   are turned on.
+
+It logs one line: `acpi: 286 names from 1 table, 43 devices (29 on the bus),
+power button, 2 events`.
+
+The power button of a PC: the SCI's handler clears the status bit and wakes the
+thread `acpi`, which sends init SIGUSR2, what BusyBox's `poweroff` sends. A
+virtual machine's "shut down" is this button. An SCI that comes 10,000 times
+in a row with no event of ours is turned off. Elsewhere the button is a device
+(`PNP0C0C`), and an event's method says that it was pressed (`Notify`, 0x80):
+the thread then does the same.
+
+`kernel_shutdown` calls `acpi_ns_prepare_off` before it stops the other
+CPUs: `\_PTS(5)`. A caller with interrupts off goes without, and so does one
+that waits two seconds for a method in progress.
+
+## Devices that only the tables name
+
+A device of the namespace becomes a `struct device` on the bus `acpi` when its
+`_STA` says that it is there, everything above it is there too, and it has an
+id: `_HID` or `_CLS`. Its name is `acpi:PRL4010:00`, the last part a count of
+those with the same id. Its memory, ports and interrupts come from `_CRS`; an
+ISA line goes through the MADT's overrides, any other is a GSI.
+
+A driver lists the ids it takes: `PNP0C0C` as `_HID` and the first two of
+`_CID` write them, or `C` and six digits for a class, the same three bytes as
+a PCI function's. The AHCI driver takes `C010601`, which is how Linux finds
+Parallels' controller too. `device_irq_request` gives such a driver its
+interrupt: a line that `_CRS` names, or for a PCI function one message.
+
+A device whose `_CCA`, its own or that of what it is in, is 0 reads and writes
+memory past the processors' caches. No driver here is ready for that, so it is
+on the bus and no driver gets it. An IOMMU that is on lets no such device at
+memory either: nothing tells it which requests are the device's. Both are for
+a machine that has not been met yet.
+
+`pci.ignore=00:1f.2` on the command line has PCI's enumeration pass over a
+function. `make test-platforms` uses it to leave q35's own SATA controller to
+a table that names it.
+
+## Events
+
+| Source | How it comes | Its method |
+|---|---|---|
+| general-purpose event | a bit in the FADT's `GPE0` or `GPE1` block, through the SCI | `\_GPE._Lxx`, `_Exx` |
+| generic event device, `ACPI0013` | an interrupt of its `_CRS` | its `_EVT`, given the interrupt's number |
+| pin of a PL061, `ARMH0061` | the controller's interrupt; `_AEI` lists the pins | `_L0x`, `_E0x`, or `_EVT` |
+
+At most 64 have a method and are turned on; one that `_PRW` names is for
+waking a sleeping machine and stays off. The handler turns the source off (an
+edge interrupt excepted), notes it and wakes the thread. The thread runs the
+method, clears the status of one that is a level, and turns the source on. So
+a source comes once for each run of its method, however fast it is. One that
+comes more than 200 times in a second is one whose method does not see to it:
+it stays off, with a warning.
+
+`Notify` for anything but a power button is a line at debug level: `acpi: C002
+says 0x1`, a processor that was put in.
+
+## A clock that the tables name
+
+`ACPI000E`, the time and alarm device, has `_GRT` and `_SRT`: 16 bytes with the
+date, the time and the zone. Where there is no PL031 (ARM64) it is the clock
+behind `/dev/rtc0`. A PC's is the CMOS clock as before. The first time at boot
+stays the firmware's, which is read before the tables are.

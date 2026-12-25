@@ -114,6 +114,11 @@ extern "C" {
     fn cfs_dva_lin(fs: *cfs, dva: u64) -> u64;
     fn cfs_freelog_count_ok(count: u64) -> bool;
     fn cfs_orphan_count_ok(count: u64) -> bool;
+    fn cfs_orphan_reserve(fs: *mut cfs) -> bool;
+    fn cfs_orphan_add(fs: *mut cfs, ino: u64);
+    fn cfs_txn_full(fs: *cfs) -> bool;
+    fn cfs_txn_cut(top: u64, keep: u64) -> u64;
+    fn cfs_map_end(fs: *mut cfs, inode: *cfs_inode, end: *mut u64) -> i32;
     fn cfs_inode_read_raw(fs: *mut cfs, ino: u64, out: *mut cfs_inode) -> i32;
     fn cfs_inode_write(fs: *mut cfs, ino: u64, inode: *cfs_inode) -> i32;
     fn cfs_truncate_blocks(fs: *mut cfs, inode: *mut cfs_inode, keep_blocks: u64) -> i32;
@@ -862,6 +867,7 @@ unsafe fn orphanReplay(fs: *mut cfs) -> i32 {
     var applied: u32 = 0;
     var gone: u32 = 0;
     var suspect: u32 = 0;
+    var owed: u32 = 0;
     while (at != 0) {
         let over = guard > CFS_ORPHAN_MAX_CHAIN;
         guard += 1;
@@ -941,6 +947,24 @@ unsafe fn orphanReplay(fs: *mut cfs) -> i32 {
                 suspect += 1;
                 continue;
             }
+            // One with more blocks than a step frees, or found when the transaction is full, stays owed (CF36): the
+            // record keeps naming it, and cfs_orphans_finish releases it in steps when the mount is live and can
+            // commit between them. A mount that only reads, or a maintenance mount, leaves it as it was found.
+            // By the map's end, not the length: a length may be set far past any data.
+            var end = (n.size + CFS_BLOCK as u64 - 1) / CFS_BLOCK as u64;
+            var mapped: u64 = 0;
+            if (cfs_map_end(fs, inode as *cfs_inode, borrow mut mapped as *mut u64) == 0 && mapped < end) {
+                end = mapped;
+            }
+            if (cfs_txn_cut(end, 0) != 0 || cfs_txn_full(fs as *cfs)) {
+                if (!cfs_orphan_reserve(fs)) {
+                    kfree(inos as *mut void);
+                    return -ENOMEM;
+                }
+                cfs_orphan_add(fs, ino);
+                owed += 1;
+                continue;
+            }
             // From the truncate on, a failure cannot be skipped. cfs_truncate_blocks frees every extent into
             // pending_free and *then* stores the shortened extent list, so a failure leaves the blocks queued to be
             // freed while the inode still names them -- and the first commit would publish that. The first version of
@@ -984,6 +1008,14 @@ unsafe fn orphanReplay(fs: *mut cfs) -> i32 {
         line.text(" inode(s) unlinked with a handle open (");
         line.decimal(gone as u64);
         line.text(" already gone)");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    if (owed != 0 && !f.rdonly) {
+        var buffer = [0u8; 128];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("cosmofs: ");
+        line.decimal(owed as u64);
+        line.text(" inode(s) unlinked with a handle open are released in steps, each too large for one transaction");
         KernelLog.send(LogLevel.Info, line);
     }
     if (suspect != 0) {

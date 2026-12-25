@@ -113,14 +113,13 @@ struct ahci_port {
 };
 
 struct ahci {
-    struct pci_device *pdev;
+    struct device *dev;                /* a PCI function's, or one that only the ACPI tables name */
     vaddr_t abar;
     unsigned index, nports, nslots;
     uint32_t pi;
     uint16_t version;
     bool s64, sncq;
     int vector;
-    bool msix;
     struct ahci_port ports[AHCI_MAX_PORTS];
     struct thread *worker;
     struct waitqueue wq;
@@ -300,7 +299,7 @@ static void slot_unmap(struct ahci_port *p, unsigned slot)
     if (s->nomap)
         return;
     for (unsigned i = 0; i < s->nsegs; i++)
-        dma_unmap(&p->hba->pdev->dev, s->seg_dma[i], s->seg_len[i], s->dir);
+        dma_unmap(p->hba->dev, s->seg_dma[i], s->seg_len[i], s->dir);
     s->nsegs = 0;
 }
 
@@ -454,7 +453,7 @@ static int cmd_sync(struct ahci_port *p, uint8_t cmd, uint64_t lba, uint32_t cou
         thread_sleep_ms(1);
     dma_addr_t dma = raw_dma;
     if (len > 0 && raw_dma == 0) {
-        dma = dma_map(&p->hba->pdev->dev, buf, len, write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+        dma = dma_map(p->hba->dev, buf, len, write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
         if (dma == 0)
             return -EINVAL;
     }
@@ -465,7 +464,7 @@ static int cmd_sync(struct ahci_port *p, uint8_t cmd, uint64_t lba, uint32_t cou
         bool dead = p->dead;
         spin_unlock_irqrestore(&p->lock, f);
         if (len > 0 && raw_dma == 0)
-            dma_unmap(&p->hba->pdev->dev, dma, len, write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+            dma_unmap(p->hba->dev, dma, len, write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
         return dead ? -ENODEV : busy ? -EBUSY : -EAGAIN;
     }
     struct ahci_slot *s = &p->slots[slot];
@@ -559,7 +558,7 @@ static int disk_attach(struct ahci_port *p)
         kfree(d);
         return rc;
     }
-    d->bd.dev = &p->hba->pdev->dev;   /* the controller does the DMA; a port has no identity of its own */
+    d->bd.dev = p->hba->dev;   /* the controller does the DMA; a port has no identity of its own */
     strlcpy(d->bd.serial, d->serial, sizeof(d->bd.serial));
     d->bd.ops = &ahci_blk_ops;
     d->bd.sector_size = sector;
@@ -1142,7 +1141,7 @@ static void ahci_worker(void *arg)
 
 static int port_alloc(struct ahci_port *p)
 {
-    struct device *dev = &p->hba->pdev->dev;
+    struct device *dev = p->hba->dev;
     void *page = dma_alloc(dev, PAGE_SIZE, &p->cl_dma, DMA_ZERO);   /* 1 KiB command list + 256 B FIS area */
     if (page == NULL)
         return -ENOMEM;
@@ -1160,7 +1159,7 @@ static int port_alloc(struct ahci_port *p)
 
 static void port_free(struct ahci_port *p)
 {
-    struct device *dev = &p->hba->pdev->dev;
+    struct device *dev = p->hba->dev;
     if (p->tables)
         dma_free(dev, AHCI_TABLES_BYTES, p->tables, p->tables_dma);
     if (p->cl)
@@ -1192,18 +1191,12 @@ static int port_init(struct ahci_port *p)
 
 /* --- probe and remove -------------------------------------------------------------------------- */
 
-static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
+static int ahci_start(struct device *dev)
 {
-    (void)id;
-    if (pdev->prog_if != 0x01) {
-        kinfo("ahci: %s: SATA controller with programming interface 0x%02x is not AHCI; not driven", pdev->dev.name,
-              pdev->prog_if);
-        return -ENODEV;
-    }
     struct ahci *h = kzalloc(sizeof(*h));
     if (h == NULL)
         return -ENOMEM;
-    h->pdev = pdev;
+    h->dev = dev;
     h->vector = -1;
     h->index = __atomic_fetch_add(&g_next_index, 1u, __ATOMIC_RELAXED);
     waitqueue_init(&h->wq, "ahci-worker");
@@ -1214,14 +1207,16 @@ static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
         mutex_init(&h->ports[i].hotplug, "ahci-hotplug");
     }
 
-    pci_enable_device(pdev, true);
     int rc = -EIO;
     bool rollback_probe_test = false;
     uint32_t rollback_pending = 0;
     bool retain_dma = false;
-    h->abar = pci_map_bar(pdev, 5);
+    if (dev->bus == &pci_bus)
+        pci_enable_device(to_pci_device(dev), true);
+    h->abar = dev->bus == &pci_bus ? pci_map_bar(to_pci_device(dev), 5)
+                                   : device_map_mmio(dev, device_resource(dev, RES_MMIO, 0));
     if (h->abar == 0) {
-        kerror("ahci%u: %s: cannot map ABAR", h->index, pdev->dev.name);
+        kerror("ahci%u: %s: cannot map ABAR", h->index, dev->name);
         goto fail_free;
     }
 
@@ -1251,24 +1246,13 @@ static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
     h->nports = h->pi != 0 ? 32u - (unsigned)__builtin_clz(h->pi) : CAP_NP(cap) + 1;
     uint32_t vs = rd32(h->abar + AHCI_VS);
     h->version = (uint16_t)(((vs >> 16) & 0xff) << 8 | ((vs >> 8) & 0xff));
-    dma_set_mask(&pdev->dev, h->s64 ? 64 : 32);
+    dma_set_mask(dev, h->s64 ? 64 : 32);
 
-    int granted = pci_msix_enable(pdev, 1);
-    if (granted >= 1) {
-        h->vector = pci_msix_request(pdev, 0, ahci_irq, h, "ahci", IRQ_CPU_ANY);
-        if (h->vector < 0) {
-            pci_msix_disable(pdev);
-            rc = h->vector;
-            goto fail_unmap;
-        }
-        h->msix = true;
-    } else {
-        h->vector = pci_msi_enable(pdev, ahci_irq, h, "ahci", IRQ_CPU_ANY);
-        if (h->vector < 0) {
-            rc = h->vector;
-            kerror("ahci%u: neither MSI-X nor MSI (%d); INTx is not driven", h->index, rc);
-            goto fail_unmap;
-        }
+    h->vector = device_irq_request(dev, 0, ahci_irq, h, "ahci");
+    if (h->vector < 0) {
+        rc = h->vector;
+        kerror("ahci%u: no interrupt (%d)", h->index, rc);
+        goto fail_unmap;
     }
 
     unsigned implemented = 0;
@@ -1286,7 +1270,7 @@ static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
         p->implemented = true;
         implemented++;
     }
-    kinfo("ahci%u: %s: AHCI %x.%x, %u port(s) implemented of %u, %u slots, %s%s", h->index, pdev->dev.name,
+    kinfo("ahci%u: %s: AHCI %x.%x, %u port(s) implemented of %u, %u slots, %s%s", h->index, dev->name,
           h->version >> 8, h->version & 0xff, implemented, h->nports, h->nslots, h->s64 ? "64-bit DMA" : "32-bit DMA",
           h->sncq ? ", NCQ capable" : "");
 
@@ -1315,7 +1299,7 @@ static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
         rc = -ENOMEM;
         goto fail_ports;
     }
-    pdev->dev.drvdata = h;
+    dev->drvdata = h;
     wr32(h->abar + AHCI_IS, 0xffffffffu);
     wr32(h->abar + AHCI_GHC, rd32(h->abar + AHCI_GHC) | GHC_IE);
 
@@ -1355,14 +1339,11 @@ fail_ports:
               ok ? "PASS" : "FAIL", rollback_pending, (ghc & GHC_IE) != 0,
               (unsigned long long)h->irqs, empty);
     }
-    if (h->msix)
-        pci_msix_disable(pdev);
-    else
-        pci_msi_disable(pdev);
+    device_irq_release(dev, 0);
     synchronize_irq((unsigned)h->vector);
     if (retain_dma) {
         kerror("ahci%u: probe rollback retained controller and port DMA after an unacknowledged stop", h->index);
-        device_retain_dma(&pdev->dev);   /* no later probe programs this function (U14) */
+        device_retain_dma(dev);   /* no later probe programs this function (U14) */
         return rc;   /* HBA may still own the command list, FIS page or command tables */
     }
     for (unsigned i = 0; i < h->nports; i++)
@@ -1373,13 +1354,13 @@ fail_unmap:
 fail_free:
     kfree(h);
     if (rollback_probe_test)
-        return ahci_probe(pdev, id);   /* one-shot self-test recovery after the injected rollback */
+        return ahci_start(dev);   /* one-shot self-test recovery after the injected rollback */
     return rc;
 }
 
-static void ahci_remove(struct pci_device *pdev)
+static void ahci_stop(struct device *dev)
 {
-    struct ahci *h = pdev->dev.drvdata;
+    struct ahci *h = dev->drvdata;
     if (h == NULL)
         return;
     /* The worker first, so no probe can attach a disk behind the detach
@@ -1411,19 +1392,16 @@ static void ahci_remove(struct pci_device *pdev)
         }
     }
     int vector = h->vector;
-    if (h->msix)
-        pci_msix_disable(pdev);
-    else
-        pci_msi_disable(pdev);
+    device_irq_release(dev, 0);
     if (vector >= 0)
         synchronize_irq((unsigned)vector);
     for (unsigned i = 0; i < h->nports; i++)
         if (stopped[i])
             slots_fail(&h->ports[i], NULL, 0, -ENODEV);
-    pdev->dev.drvdata = NULL;
+    dev->drvdata = NULL;
     if (retain_dma) {
         kerror("ahci%u: removal retained controller and port DMA after an unacknowledged stop", h->index);
-        device_retain_dma(&pdev->dev);   /* no later probe programs this function (U14) */
+        device_retain_dma(dev);   /* no later probe programs this function (U14) */
         return;   /* keep the ABAR, slots, maps and DMA backing reachable or allocated */
     }
     for (unsigned i = 0; i < h->nports; i++)
@@ -1433,6 +1411,18 @@ static void ahci_remove(struct pci_device *pdev)
     kinfo("ahci%u: removed (%llu interrupts)", h->index, (unsigned long long)h->irqs);
     kfree(h);
 }
+
+static int ahci_probe(struct pci_device *pdev, const struct pci_id *id)
+{
+    (void)id;
+    if (pdev->prog_if == 0x01)
+        return ahci_start(&pdev->dev);
+    kinfo("ahci: %s: SATA controller with programming interface 0x%02x is not AHCI; not driven", pdev->dev.name,
+          pdev->prog_if);
+    return -ENODEV;
+}
+
+static void ahci_remove(struct pci_device *pdev) { ahci_stop(&pdev->dev); }
 
 static const struct pci_id ahci_ids[] = {
     { PCI_ANY, PCI_ANY, 0x01, 0x06, PCI_ID_CLASS },   /* mass storage, SATA; prog_if 0x01 (AHCI) checked in probe */
@@ -1446,13 +1436,23 @@ static struct pci_driver ahci_driver = {
     .remove = ahci_remove,
 };
 
+/* A controller that is on no PCI bus: the ACPI tables give its class (drivers/acpi/acpi_bus.cee). */
+static const char *const ahci_acpi_ids[] = { "C010601", NULL };
+static struct device_driver ahci_acpi_driver = {
+    .name = "ahci-acpi", .match_data = ahci_acpi_ids, .probe = ahci_start, .remove = ahci_stop,
+};
+
 static int ahci_module_init(void)
 {
-    return pci_register_driver(&ahci_driver);
+    ahci_acpi_driver.bus = bus_find("acpi");
+    int rc = pci_register_driver(&ahci_driver);
+    return rc != 0 || ahci_acpi_driver.bus == NULL ? rc : driver_register(&ahci_acpi_driver);
 }
 
 static void ahci_module_shutdown(void)
 {
+    if (ahci_acpi_driver.bus != NULL)
+        driver_unregister(&ahci_acpi_driver);
     pci_unregister_driver(&ahci_driver);
 }
 

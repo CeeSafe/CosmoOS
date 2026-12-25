@@ -543,6 +543,30 @@ of three levels through a remount, a snapshot, a transaction dropped at
 unmount, a cut, and its root broken in two ways, each `-EIO` and named
 by the check); `tools/cosmofs-file-map-probe.py --old`.
 
+**CF36. A write-back, a truncate and a delete leave no transaction with
+more frees than the bound and a step (CFS-41).** After a page or a
+record is written back, and between two steps of a cut, a transaction
+that holds `g_cosmofs_txn_frees` (65536) frees or more is committed,
+with the inode stored as the file then is; a step of a cut frees at most
+half as many logical blocks, in whole records, counted from the end of
+the map and not from the length; and a cut's or a delete's last step
+commits a full transaction as well. So such a transaction
+holds at most the bound, one step, and the metadata blocks either
+replaced. A stop between two steps leaves a file whose map and length
+agree; a deleted file's inode is on the orphan record in every commit
+made between its steps, and the mount that finds an inode there with
+more blocks than a step frees releases it in steps after the mount is
+live (not on a read-only or a maintenance mount). Not covered: deleting
+a snapshot or a clone, a rollback, the check's repair, and a commit for
+the bound that fails (the transaction then grows). **Checked by**
+`cosmofs-free-bound` (the bound lowered to 32: pages written over, a
+cut, a delete, six small files deleted in a row, and the mount after a
+drop with a file unlinked and open each take the commits their frees
+need, the open transaction is seen with 80 frees at most, a file whose
+length is 1 TiB past its one page is cut and deleted, and every block
+is free at the end);
+`tools/cosmofs-free-bound-probe.py --old`.
+
 **CF18. From format version 12 a snapshot's identity is its own: every
 snapshot has a uuid no other snapshot of the filesystem has, and no id
 is handed out twice, across remounts included.** The uuid is drawn when
