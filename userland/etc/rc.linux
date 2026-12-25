@@ -39,6 +39,8 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxwatch || exit 1
 # The filters a program puts on its own calls: seccomp (lxseccomp.c).
 /boot/tests/linux/lxseccomp || exit 1
+# One program watching and changing another: ptrace (lxtrace.c).
+/boot/tests/linux/lxtrace || exit 1
 # The musl programs, where the build had musl-gcc (both or neither): an
 # inner shell skips the section when the first is absent and fails it when
 # either program fails, the same shape rc.test uses to run this script.

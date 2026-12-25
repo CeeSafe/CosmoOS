@@ -36,6 +36,8 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
     }
     if (next->proc)
         WRITE_SYSREG(tpidr_el0, next->tls_base);
+    if (next->single_step != (prev != NULL && prev->single_step))
+        WRITE_SYSREG(mdscr_el1, next->single_step ? MDSCR_SS : 0);   /* only EL0 is stepped: KDE stays clear */
 }
 
 extern char aarch64_boot_stack_bottom[], aarch64_boot_stack_top[];

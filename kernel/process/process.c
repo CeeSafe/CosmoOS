@@ -162,8 +162,8 @@ static void user_exception_handler(unsigned vector, struct arch_trap_frame *fram
 {
     if (process_current() == NULL || !arch_trap_frame_is_user(frame))
         arch_trap_unhandled(vector, frame);
-    else
-        process_user_trap(vector, frame, (int)(uintptr_t)arg, 0);
+    else   /* a step's code is Linux's TRAP_TRACE */
+        process_user_trap(vector, frame, (int)(uintptr_t)arg, (uintptr_t)arg == SIGTRAP ? 2 : 0);
 }
 
 void process_user_trap(unsigned vector, struct arch_trap_frame *frame, int sig, unsigned code)
@@ -173,10 +173,9 @@ void process_user_trap(unsigned vector, struct arch_trap_frame *frame, int sig, 
         kdebug("process: pid %u '%s' %s at %p: signal %d (detail 0x%llx)", p->pid, p->name,
                arch_trap_name(vector), (void *)arch_trap_frame_pc(frame), sig,
                (unsigned long long)arch_trap_frame_detail(frame));
-    /* Queued, not delivered here: the exception may have arrived on the
-     * paranoid path (#DB), interrupt context on an IST stack; the
-     * return-to-user hook or the next tick delivers it (a handler, or the
-     * default termination with 128 + sig; SIGSEGV's is COSMO_EXIT_FAULT). */
+    /* Queued, not delivered here: the return-to-user hook does that (a
+     * handler, or the default termination with 128 + sig; SIGSEGV's is
+     * COSMO_EXIT_FAULT). */
     struct signal_info info = { .sig = sig, .source = SIGSRC_FAULT, .fault_addr = arch_trap_frame_pc(frame), .code = code };
     signal_send_thread(thread_current(), sig, &info);
 }
@@ -243,12 +242,14 @@ static unsigned initial_stack_pages(size_t need)
  * auxv hook, given the credentials `ids` -- ruid, euid, rgid, egid --
  * snapshotted by the caller) and AT_PLATFORM. Publishes the
  * initial user stack pointer on success; returns -E2BIG when the frame
- * does not fit, -ENOMEM for scratch allocation failure.
+ * does not fit, -ENOMEM for scratch allocation failure. The vector goes
+ * into `rec` too, for /proc/<pid>/auxv.
  */
 static int build_initial_stack(struct process *p, const struct personality *pers, struct vm_space *space,
                                const struct elf_info *info, uint64_t stack_top, uint64_t sp_offset,
                                const char *const argv[], const char *const envp[], const char *execfn,
-                               uint64_t interp_base, const uint32_t ids[4], unsigned npages, uint64_t *sp_out)
+                               uint64_t interp_base, const uint32_t ids[4], unsigned npages, struct exec_record *rec,
+                               uint64_t *sp_out)
 {
     unsigned argc, envc;
     size_t need = initial_stack_need(pers, argv, envp, execfn, &argc, &envc) + sp_offset;
@@ -326,7 +327,9 @@ static int build_initial_stack(struct process *p, const struct personality *pers
     struct personality_auxv_args x = { .random_addr = random_addr, .execfn_addr = execfn_addr,
                                        .platform_addr = platform_addr, .interp_base = interp_base,
                                        .ruid = ids[0], .euid = ids[1], .rgid = ids[2], .egid = ids[3] };
-    k += pers->auxv(p, info, &x, w + k, PERSONALITY_AUXV_WORDS);
+    rec->auxv_words = pers->auxv(p, info, &x, w + k, PERSONALITY_AUXV_WORDS);
+    memcpy(rec->auxv, w + k, rec->auxv_words * sizeof(uint64_t));
+    k += rec->auxv_words;
     size_t words = k;
     sp &= ~0xFULL;
     if (((words * 8) & 0xF) != 0)
@@ -403,6 +406,7 @@ static struct exec_record *exec_record_make(const char *exe, const char *const e
     r->refs = 1;
     r->exe_len = (uint16_t)exe_len;
     r->env_len = (uint16_t)env_len;
+    r->auxv_words = 0;   /* build_initial_stack's to fill */
     memcpy(r->data, exe_len ? exe : "", exe_len);
     r->data[exe_len] = '\0';
     char *env = r->data + exe_len + 1;
@@ -491,6 +495,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
 {
     struct elf_info *info = &ib->info, *iinfo = &ib->iinfo;
     const char *why = NULL;
+    ib->rec = NULL;
     name = name ? name : "?";
     cmdline_join(argv, ib);
     int rc = elf_validate(exe->data, exe->size, USER_LO, USER_HI, info, &why);
@@ -621,9 +626,14 @@ static int image_build(struct process *p, const struct process_image *exe, const
         }
         space->anon_pages++;
     }
+    ib->rec = exec_record_make(exe->name, envp);
+    if (ib->rec == NULL) {
+        rc = -ENOMEM;
+        goto fail;
+    }
     cred_ids_snapshot(p, ib->ids);
     rc = build_initial_stack(p, ib->pers, space, info, stack_top, sp_offset, argv, envp, execfn, ib->interp_base,
-                             ib->ids, npages, &ib->sp);
+                             ib->ids, npages, ib->rec, &ib->sp);
     if (rc)
         goto fail;
 #if CONFIG_DEBUG
@@ -634,14 +644,11 @@ static int image_build(struct process *p, const struct process_image *exe, const
         panic("process: '%s': a writable and executable mapping, or an executable stack, at 0x%llx", name,
               (unsigned long long)bad);
 #endif
-    ib->rec = exec_record_make(exe->name, envp);
-    if (ib->rec == NULL) {
-        rc = -ENOMEM;
-        goto fail;
-    }
     return 0;
 
 fail:
+    exec_record_put(ib->rec);
+    ib->rec = NULL;
     vm_space_destroy(space);   /* never active: no thread has run on it */
     ib->space = NULL;
     return rc;
@@ -666,6 +673,7 @@ static void user_thread_main(void *arg)
             (void)copy_to_user(self->set_child_tid, &tid, sizeof(tid));
             self->set_child_tid = 0;
         }
+        trace_first(&regs);
         arch_user_enter_regs(&regs);
     }
     if (self->user_entry == 0)
@@ -1267,12 +1275,16 @@ int process_fork(const struct process_fork_args *a, struct process **out)
     arch_fpu_inherit(t);
     t->clear_child_tid = a->clear_child_tid;
     link_to_parent(p, parent);
+    uint32_t event = (a->flags & PROCESS_FORK_SHARE_SPACE) ? TRACE_VFORK : TRACE_FORK;
+    bool traced = trace_inherit(t, event);
 
     kdebug("process: pid %u '%s' forked from %u%s", p->pid, p->name, parent->pid,
            (a->flags & PROCESS_FORK_SHARE_SPACE) ? " (space shared)" : "");
     process_get(p); /* the table's reference */
     sched_enqueue_new(t);
     *out = p;
+    if (traced)
+        trace_made(event, p->pid);
     return 0;
 
 fail:
@@ -1420,6 +1432,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     p->chrooted_since_exec = false;   /* this exec's name is in the current root */
     __atomic_store_n(&p->dumpable, 1, __ATOMIC_RELAXED);
     p->main_thread = self;
+    uint32_t was = self->user_tid;
     self->user_tid = p->pid;   /* the exec'ing thread becomes the first: its tid is the pid */
     __atomic_store_n(&p->exec_thread, NULL, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&p->lock, s);
@@ -1440,6 +1453,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
         kwarn("process: pid %u exec '%s': personality state failed (%d)", p->pid, p->name, rc);
         process_exit(128 + SIGKILL);
     }
+    trace_exec(was);
     return 0;
 }
 
@@ -1468,6 +1482,7 @@ void process_exit(int status)
     struct process *p = self->proc;
     KASSERT(p != NULL);
 
+    trace_ending(status);
     if (p->pers->thread_exit)
         p->pers->thread_exit(self);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1483,6 +1498,7 @@ void process_exit(int status)
         if (t != self)
             sched_wake(t);
     spin_unlock_irqrestore(&p->lock, s);
+    trace_gone(self, status);
     thread_exit(status);
 }
 
@@ -1511,6 +1527,7 @@ void process_thread_exit(int status)
     struct thread *self = thread_current();
     struct process *p = self->proc;
     KASSERT(p != NULL);
+    trace_ending(status);
     if (p->pers->thread_exit)
         p->pers->thread_exit(self);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1533,6 +1550,7 @@ void process_thread_exit(int status)
      * this is last rather than inside the critical section.
      */
     thread_clear_tid(self);
+    trace_gone(self, status);
     thread_exit(status);
 }
 
@@ -1589,8 +1607,12 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
 
 void process_thread_start(struct thread *t)
 {
+    bool traced = trace_inherit(t, TRACE_CLONE);
+    uint32_t tid = t->user_tid;
     thread_put(t);   /* the creator's reference; the process owns it from here */
     sched_enqueue_new(t);
+    if (traced)
+        trace_made(TRACE_CLONE, tid);
 }
 
 void process_thread_abandon(struct thread *t)
@@ -1772,6 +1794,7 @@ void process_last_thread_gone(struct process *p)
 
     kinfo("process: pid %u '%s' exited with status %d (%llu syscalls)", p->pid, p->name, status,
           (unsigned long long)p->syscalls);
+    trace_process_gone(p, status);
     complete(&p->exited);
     if (zombie)
         process_notify_parent_event(p);   /* SIGCHLD (CLD_EXITED/KILLED) + wake the parent's wait */
@@ -1838,7 +1861,9 @@ static bool child_reapable(struct process *parent, int pid, unsigned flags)
     arch_irq_state_t s = spin_lock_irqsave(&parent->lock);
     struct process *c = find_reapable_locked(parent, pid, flags, &matched, &kind);
     spin_unlock_irqrestore(&parent->lock, s);
-    return c != NULL || !matched;
+    uint32_t who[2];
+    int status, traced = trace_wait(parent, pid, flags | PROCESS_WAIT_KEEP, who, &status);
+    return c != NULL || traced == 2 || (!matched && traced == 0);
 }
 
 int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out, struct cputime_pair *usage)
@@ -1847,6 +1872,9 @@ int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out
     for (;;) {
         bool matched;
         enum wait_event_kind kind;
+        int traced = trace_wait(cur, pid, flags, who, status_out);
+        if (traced == 2)
+            return 0;
         arch_irq_state_t s = spin_lock_irqsave(&cur->lock);
         struct process *c = find_reapable_locked(cur, pid, flags, &matched, &kind);
         if (c && (kind != WAIT_EXITED || (flags & PROCESS_WAIT_KEEP))) {
@@ -1875,7 +1903,7 @@ int process_wait_child(int pid, unsigned flags, uint32_t who[2], int *status_out
             return 0;
         }
         spin_unlock_irqrestore(&cur->lock, s);
-        if (!matched)
+        if (!matched && traced == 0)
             return -ECHILD;
         if (flags & PROCESS_WAIT_NOHANG) {
             who[0] = 0;
@@ -2897,6 +2925,7 @@ bool process_stop_park(void)
      * holding its own -- two process locks nested is not an order this
      * kernel has. */
     bool all = p->nr_stopped >= p->nr_live;
+    int sig = p->stop_sig;
     if (all)
         p->stop_reportable = true;
     spin_unlock_irqrestore(&p->lock, s);
@@ -2905,7 +2934,8 @@ bool process_stop_park(void)
 
     /* Park. A kill must get through, so the wait ends for that too; the
      * caller re-checks everything on return. */
-    wait_event(&p->stopped_wq, !__atomic_load_n(&p->stopped, __ATOMIC_ACQUIRE) ||
+    if (!trace_group_stop(sig))
+        wait_event(&p->stopped_wq, !__atomic_load_n(&p->stopped, __ATOMIC_ACQUIRE) ||
                                    __atomic_load_n(&p->kill_sig, __ATOMIC_ACQUIRE) != 0 ||
                                    __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROCESS_RUNNING);
     s = spin_lock_irqsave(&p->lock);

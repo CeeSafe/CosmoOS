@@ -1,0 +1,647 @@
+// lxptrace.cee - The Linux personality's ptrace, process_vm_readv and process_vm_writev (docs/compat/linux/design.md,
+// "Tracing another program"): Linux's requests and register layouts over kernel/process/ptrace.cee.
+
+/// sigcalls.cee's, which no header has.
+extern "C" {
+    fn lx_process_lookup(pid: u32) -> *mut process;
+}
+
+@header(
+    "arch/user.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/signal.h", "kernel/syscall.h",
+    "kernel/uaccess.h", "linux_abi.h", "linux_internal.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct process {
+        pid: u32;
+    }
+    struct thread;
+    const EPERM: i32 = 1;
+    const ESRCH: i32 = 3;
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    fn process_current() -> *mut process;
+    fn process_put(p: *mut process);
+    fn process_kill(p: *mut process, sig: i32);
+    fn process_find_thread(p: *mut process, tid: u32) -> *mut thread;
+    fn process_list_visible(out: *mut u32, max: u32) -> u32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn arch_user_fpu_image_size() -> usize;
+}
+
+extern "C" {
+    // ptrace.cee.
+    fn trace_me() -> i32;
+    fn trace_attach(p: *mut process, tid: u32, seized: bool, options: u32) -> i32;
+    fn trace_resume(tid: u32, how: u32, sig: i32) -> i32;
+    fn trace_detach(tid: u32, sig: i32) -> i32;
+    fn trace_interrupt(tid: u32) -> i32;
+    fn trace_options(tid: u32, options: u32) -> i32;
+    fn trace_stop_of(tid: u32, out: *mut void) -> i32;
+    fn trace_set_info(tid: u32, info: *void) -> i32;
+    fn trace_registers(tid: u32, regs: *mut u64, tls: *mut u64, nr: *mut u64, write: bool) -> i32;
+    fn trace_memory(tid: u32, address: u64, buffer: *mut u8, length: usize, write: bool) -> i32;
+    fn trace_vectors(tid: u32, buffer: *mut u8, write: bool) -> i32;
+    fn trace_is_stopped(tid: u32) -> bool;
+    // sigcalls.cee: a struct signal_info as the 128 bytes of a siginfo.
+    fn lx_siginfo_of(info: *void, out: *mut void);
+    fn lx_wait_status(nativeStatus: i32) -> i32;
+}
+
+const TRACEME: u32 = 0;
+const PEEKTEXT: u32 = 1;
+const PEEKDATA: u32 = 2;
+const PEEKUSER: u32 = 3;
+const POKETEXT: u32 = 4;
+const POKEDATA: u32 = 5;
+const POKEUSER: u32 = 6;
+const CONT: u32 = 7;
+const KILL: u32 = 8;
+const SINGLESTEP: u32 = 9;
+const GETREGS: u32 = 12;
+const SETREGS: u32 = 13;
+const GETFPREGS: u32 = 14;
+const SETFPREGS: u32 = 15;
+const ATTACH: u32 = 16;
+const DETACH: u32 = 17;
+const SYSCALL: u32 = 24;
+const SETOPTIONS: u32 = 0x4200;
+const GETEVENTMSG: u32 = 0x4201;
+const GETSIGINFO: u32 = 0x4202;
+const SETSIGINFO: u32 = 0x4203;
+const GETREGSET: u32 = 0x4204;
+const SETREGSET: u32 = 0x4205;
+const SEIZE: u32 = 0x4206;
+const INTERRUPT: u32 = 0x4207;
+const LISTEN: u32 = 0x4208;
+const GET_SYSCALL_INFO: u32 = 0x420e;
+
+/// ptrace.cee's ways to go on.
+const GO: u32 = 0;
+const GO_TO_CALL: u32 = 1;
+const GO_ONE_STEP: u32 = 2;
+const GO_LISTEN: u32 = 3;
+const EVENT_EXIT: u32 = 6;
+const EVENT_STOP: u32 = 128;
+const PHASE_ENTRY: u32 = 1;
+const PHASE_EXIT: u32 = 2;
+const PHASE_SECCOMP: u32 = 3;
+
+/// ptrace.cee's StopNow, and its Info behind it.
+struct Stop {
+    code: u32;
+    phase: u32;
+    message: u64;
+    hasInfo: u32;
+    reserved: u32;
+    info: [u64; 4];
+}
+
+const PAGE: u64 = 4096;
+
+fn isX86() -> bool {
+    if (cfg("ARCH_X86_64")) {
+        return true;
+    }
+    return false;
+}
+
+/// Safety: in a system call; `n` bytes at `value`.
+unsafe fn give(user: u64, value: *void, n: usize) -> i64 =>
+    if (copy_to_user(user, value, n) != 0) -EFAULT as i64 else 0;
+
+/// The caller's registers of thread `tid`, in the kernel's order, with the thread pointer and the call's number.
+struct Regs {
+    r: [u64; 34];
+    tls: u64;
+    nr: u64;
+}
+
+/// Safety: in a system call.
+unsafe fn load(tid: u32, out: borrow mut Regs) -> i32 =>
+    trace_registers(
+        tid, borrow mut out.r as *mut [u64; 34] as *mut u64, borrow mut out.tls as *mut u64,
+        borrow mut out.nr as *mut u64, false,
+    );
+
+/// Safety: in a system call.
+unsafe fn store(tid: u32, from: borrow mut Regs) -> i32 =>
+    trace_registers(
+        tid, borrow mut from.r as *mut [u64; 34] as *mut u64, borrow mut from.tls as *mut u64,
+        borrow mut from.nr as *mut u64, true,
+    );
+
+// --- the general registers as Linux lays them out ---
+
+/// Where each word of x86-64's struct user_regs_struct is among the kernel's: r15 first; 100 and up are not registers
+/// the kernel keeps there.
+const NR_WORD: u8 = 100;
+const CS_WORD: u8 = 101;
+const SS_WORD: u8 = 102;
+const FS_BASE_WORD: u8 = 103;
+const ZERO_WORD: u8 = 104;
+const X86_ORDER: [u8; 27] = [
+    15, 14, 13, 12, 6, 1, 11, 10, 9, 8, 0, 2, 3, 4, 5, 100, 16, 101, 17, 7, 102, 103, 104, 104, 104, 104, 104,
+];
+
+/// The words of the general register set: x86-64's user_regs_struct, or AArch64's user_pt_regs, which is the kernel's own.
+fn setWords() -> usize => if (isX86()) 27 else 34;
+
+fn wordOf(regs: borrow Regs, i: usize, inCall: bool) -> u64 {
+    if (!isX86()) {
+        return regs.r[i];
+    }
+    let at = X86_ORDER[i];
+    if (at == NR_WORD) {
+        return regs.nr;
+    } else if (at == CS_WORD) {
+        return 0x33;
+    } else if (at == SS_WORD) {
+        return 0x2b;
+    } else if (at == FS_BASE_WORD) {
+        return regs.tls;
+    } else if (at == ZERO_WORD) {
+        return 0;
+    }
+    return if (at == 0 && inCall) 0u64.wrappingSub(38) else regs.r[at as usize]; // rax before the call: -ENOSYS, as on Linux
+}
+
+fn setWord(regs: borrow mut Regs, i: usize, value: u64) {
+    if (!isX86()) {
+        regs.r[i] = value;
+        return;
+    }
+    let at = X86_ORDER[i];
+    if (at == NR_WORD) {
+        regs.nr = value;
+    } else if (at == FS_BASE_WORD) {
+        regs.tls = value;
+    } else if (at < NR_WORD) {
+        regs.r[at as usize] = value;
+    }
+}
+
+/// Safety: in a system call.
+unsafe fn isInCall(tid: u32) -> bool {
+    var now = Stop { code: 0, phase: 0, message: 0, hasInfo: 0, reserved: 0, info: [0; 4] };
+    return trace_stop_of(tid, borrow mut now as *mut Stop as *mut void) == 0 &&
+        (now.phase == PHASE_ENTRY || now.phase == PHASE_SECCOMP);
+}
+
+/// The first `n` bytes of the general set between the thread and `user`.
+/// Safety: in a system call.
+unsafe fn generalSet(tid: u32, user: u64, n: usize, write: bool) -> i64 {
+    var regs = Regs { r: [0; 34], tls: 0, nr: 0 };
+    let rc = load(tid, mut regs);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    var words: [u64; 34] = [0; 34];
+    let inCall = isInCall(tid);
+    for (i in 0..setWords()) {
+        words[i] = wordOf(borrow regs, i, inCall);
+    }
+    let at = borrow mut words as *mut [u64; 34];
+    if (!write) {
+        return give(user, at as *void, n);
+    }
+    if (copy_from_user(at as *mut void, user, n) != 0) {
+        return -EFAULT as i64;
+    }
+    for (i in 0..setWords()) {
+        setWord(mut regs, i, words[i]);
+    }
+    return store(tid, mut regs) as i64;
+}
+
+/// The bytes of the vector registers' set: x86-64's FXSAVE image, AArch64's user_fpsimd_state.
+fn vectorBytes() -> u64 => if (isX86()) 512 else 528;
+
+/// The vector registers. AArch64's kernel image has the two status words before the registers, Linux's after them.
+/// Safety: in a system call.
+unsafe fn vectorSet(tid: u32, user: u64, n: usize, write: bool) -> i64 {
+    var image: [u64; 66] = [0; 66];
+    let at = borrow mut image as *mut [u64; 66] as *mut u8;
+    if (arch_user_fpu_image_size() > 528) {
+        return -EIO as i64;
+    }
+    let rc = trace_vectors(tid, at, false);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    statusLast(mut image);
+    if (!write) {
+        return give(user, borrow image as *[u64; 66] as *void, n);
+    }
+    if (copy_from_user(borrow mut image as *mut [u64; 66] as *mut void, user, n) != 0) {
+        return -EFAULT as i64;
+    }
+    if (!isX86()) {
+        let status = image[64];
+        var i: usize = 64;
+        while (i > 0) {
+            image[i] = image[i - 1];
+            i -= 1;
+        }
+        image[0] = status;
+    }
+    return trace_vectors(tid, borrow mut image as *mut [u64; 66] as *mut u8, true) as i64;
+}
+
+fn statusLast(image: borrow mut [u64; 66]) {
+    if (isX86()) {
+        return;
+    }
+    let status = image[0];
+    for (i in 0..64usize) {
+        image[i] = image[i + 1];
+    }
+    image[64] = status;
+}
+
+const NT_PRSTATUS: u64 = 1;
+const NT_PRFPREG: u64 = 2;
+const NT_ARM_TLS: u64 = 0x401;
+const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+
+/// PTRACE_GETREGSET and PTRACE_SETREGSET: a set by its number, through a struct iovec that learns how much there was.
+/// Safety: in a system call.
+unsafe fn regset(tid: u32, kind: u64, user: u64, write: bool) -> i64 {
+    var iov: [u64; 2] = [0; 2];
+    if (!trace_is_stopped(tid)) {
+        return -ESRCH as i64;
+    }
+    if (copy_from_user(borrow mut iov as *mut [u64; 2] as *mut void, user, 16) != 0) {
+        return -EFAULT as i64;
+    }
+    let size =
+        if (kind == NT_PRSTATUS) setWords() as u64 * 8 else if (kind == NT_PRFPREG) vectorBytes() else if (isX86()) 0u64
+            else if (kind == NT_ARM_TLS) 8u64 else if (kind == NT_ARM_SYSTEM_CALL) 4u64 else 0u64;
+    if (size == 0 || iov[1] % (if (kind == NT_ARM_SYSTEM_CALL || kind == NT_PRFPREG) 4u64 else 8) != 0) {
+        return -EINVAL as i64;
+    }
+    let n = if (iov[1] < size) iov[1] else size;
+    var rc: i64 = 0;
+    if (kind == NT_PRSTATUS) {
+        rc = generalSet(tid, iov[0], n as usize, write);
+    } else if (kind == NT_PRFPREG) {
+        rc = vectorSet(tid, iov[0], n as usize, write);
+    } else {
+        rc = oneWord(tid, kind, iov[0], n as usize, write);
+    }
+    return if (rc != 0) rc else give(user + 8, borrow n as *u64 as *void, 8);
+}
+
+/// AArch64's thread pointer, or the number of the call the thread is in.
+/// Safety: in a system call.
+unsafe fn oneWord(tid: u32, kind: u64, user: u64, n: usize, write: bool) -> i64 {
+    var regs = Regs { r: [0; 34], tls: 0, nr: 0 };
+    let rc = load(tid, mut regs);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    var word = if (kind == NT_ARM_TLS) regs.tls else regs.nr;
+    if (!write) {
+        return give(user, borrow word as *u64 as *void, n);
+    }
+    if (copy_from_user(borrow mut word as *mut u64 as *mut void, user, n) != 0) {
+        return -EFAULT as i64;
+    }
+    if (kind == NT_ARM_TLS) {
+        regs.tls = word;
+    } else {
+        regs.nr = if (truncate<u32>(word) == ~0u32) ~0u64 else word & 0xffffffff;
+    }
+    return store(tid, mut regs) as i64;
+}
+
+/// PTRACE_PEEKUSER and PTRACE_POKEUSER, x86-64's words of struct user: the registers, and debug registers that are not
+/// offered: they read as 0 and take only that.
+/// Safety: in a system call.
+unsafe fn userWord(tid: u32, at: u64, value: u64, write: bool) -> i64 {
+    if (!isX86() || at % 8 != 0 || at >= 912) {
+        return -EIO as i64;
+    }
+    var regs = Regs { r: [0; 34], tls: 0, nr: 0 };
+    let rc = load(tid, mut regs);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let i = (at / 8) as usize;
+    if (write) {
+        if (i < 27) {
+            setWord(mut regs, i, value);
+            return store(tid, mut regs) as i64;
+        }
+        return if (value == 0) 0 else -EINVAL as i64;
+    }
+    var word = if (i < 27) wordOf(borrow regs, i, isInCall(tid)) else 0u64;
+    return give(value, borrow word as *u64 as *void, 8);
+}
+
+/// PTRACE_PEEKDATA and PTRACE_POKEDATA: one word, which may cross from one page to the next.
+/// Safety: in a system call.
+unsafe fn dataWord(tid: u32, address: u64, value: u64, write: bool) -> i64 {
+    var word = value;
+    let bytes = borrow mut word as *mut u64 as *mut u8;
+    let room = PAGE - address % PAGE;
+    let first = if (room < 8) room as usize else 8usize;
+    if (!trace_is_stopped(tid)) {
+        return -ESRCH as i64;
+    }
+    if (trace_memory(tid, address, bytes, first, write) != 0 ||
+        (first < 8 && trace_memory(tid, address.wrappingAdd(room), bytes.add(first), 8 - first, write) != 0)) {
+        return -EIO as i64;
+    }
+    return if (write) 0 else give(value, bytes as *void, 8);
+}
+
+/// PTRACE_GET_SYSCALL_INFO: what the thread is about to call or was just answered, however the processor holds it.
+/// Safety: in a system call.
+unsafe fn syscallInfo(tid: u32, room: u64, user: u64, now: borrow Stop) -> i64 {
+    var regs = Regs { r: [0; 34], tls: 0, nr: 0 };
+    let rc = load(tid, mut regs);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    let architecture: u64 = 0xC0000000 | (if (isX86()) 62u64 else 183);
+    var out: [u64; 11] = [0; 11];
+    out[0] = now.phase as u64 | architecture << 32;
+    out[1] = regs.r[if (isX86()) 16usize else 32];
+    out[2] = regs.r[if (isX86()) 7usize else 31];
+    var size: u64 = 24;
+    if (now.phase == PHASE_ENTRY || now.phase == PHASE_SECCOMP) {
+        out[3] = regs.nr;
+        out[4] = regs.r[if (isX86()) 5usize else 0];
+        out[5] = regs.r[if (isX86()) 4usize else 1];
+        out[6] = regs.r[if (isX86()) 3usize else 2];
+        out[7] = regs.r[if (isX86()) 10usize else 3];
+        out[8] = regs.r[if (isX86()) 8usize else 4];
+        out[9] = regs.r[if (isX86()) 9usize else 5];
+        size = 80;
+        if (now.phase == PHASE_SECCOMP) {
+            out[10] = now.message;
+            size = 84;
+        }
+    } else if (now.phase == PHASE_EXIT) {
+        out[3] = regs.r[0];
+        out[4] = if (out[3] >= 0u64.wrappingSub(4095)) 1 else 0;
+        size = 33;
+    }
+    let bad = give(user, borrow out as *[u64; 11] as *void, (if (room < size) room else size) as usize);
+    return if (bad != 0) bad else truncate<i64>(size);
+}
+
+/// PTRACE_GETSIGINFO: the signal's, or for a stop that is no signal's what Linux makes up for it.
+/// Safety: in a system call.
+unsafe fn signalInfo(user: u64, now: borrow Stop) -> i64 {
+    var si: [u32; 32] = [0; 32];
+    let sig = now.code & 0x7f;
+    if (now.hasInfo != 0) {
+        lx_siginfo_of(borrow now.info as *[u64; 4] as *void, borrow mut si as *mut [u32; 32] as *mut void);
+    } else if (sig != 5) {
+        return -EINVAL as i64; // the group's stop
+    } else {
+        si[0] = sig;
+        si[2] = now.code;
+        si[4] = Ptr.toBorrow(process_current() as *process).pid;
+    }
+    return give(user, borrow si as *[u32; 32] as *void, 128);
+}
+
+/// PTRACE_SETSIGINFO: a signal as somebody sent it, with its sender.
+/// Safety: in a system call.
+unsafe fn setSignalInfo(tid: u32, user: u64) -> i64 {
+    var si: [u32; 32] = [0; 32];
+    if (copy_from_user(borrow mut si as *mut [u32; 32] as *mut void, user, 128) != 0) {
+        return -EFAULT as i64;
+    }
+    let info: [u32; 8] = [si[0], if (truncate<i32>(si[2]) == -6) 1 else 0, 0, 0, si[2], si[4], si[5], 0]; // SI_TKILL
+    return trace_set_info(tid, borrow info as *[u32; 8] as *void) as i64;
+}
+
+/// The process that has thread `tid`, held, or null. A first thread has its process's number.
+/// Safety: in a system call.
+unsafe fn processOf(tid: u32) -> *mut process {
+    if (tid < 0x10000) {
+        return lx_process_lookup(tid);
+    }
+    match (KernelHeap {}.allocate(Layout { size: 4096, align: 8 })) {
+        Ok(room) => {
+            var found = 0 as *mut process;
+            let n = process_list_visible(room as *mut u32, 1024);
+            for (i in 0..(if (n < 1024) n else 1024)) {
+                let p = lx_process_lookup((room as *mut u32).add(i as usize).read());
+                if (!p.isNull()) {
+                    if (!process_find_thread(p, tid).isNull()) {
+                        found = p;
+                        break;
+                    }
+                    process_put(p);
+                }
+            }
+            KernelHeap {}.deallocate(room, Layout { size: 4096, align: 8 });
+            return found;
+        }
+        Err(_) => { return 0 as *mut process; }
+    }
+}
+
+/// Safety: in a system call.
+unsafe fn attach(tid: u32, seized: bool, options: u64) -> i64 {
+    if (options > 0xffffffff) {
+        return -EIO as i64;
+    }
+    let p = processOf(tid);
+    if (p.isNull()) {
+        return -ESRCH as i64;
+    }
+    let rc = trace_attach(p, tid, seized, truncate<u32>(options));
+    process_put(p);
+    return rc as i64;
+}
+
+/// ptrace(request, pid, address, data).
+/// Safety: the dispatcher's.
+@export("lx_ptrace")
+unsafe fn ptrace(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let wide = args.a[0];
+    let tid = truncate<u32>(args.a[1]);
+    let address = args.a[2];
+    let data = args.a[3];
+    if (wide > 0xffff) {
+        return -EIO as i64;
+    }
+    let request = truncate<u32>(wide);
+    let sig = if (data > 64) 65 else truncate<i32>(truncate<u32>(data));
+    if (request == TRACEME) {
+        return trace_me() as i64;
+    } else if (request == ATTACH) {
+        return attach(tid, false, 0);
+    } else if (request == SEIZE) {
+        return if (address != 0) -EIO as i64 else attach(tid, true, data);
+    } else if (request == INTERRUPT) {
+        return trace_interrupt(tid) as i64;
+    } else if (request == KILL) {
+        let p = processOf(tid);
+        if (p.isNull()) {
+            return -ESRCH as i64;
+        }
+        if (trace_is_stopped(tid)) {
+            process_kill(p, 9);
+        }
+        process_put(p);
+        return 0;
+    } else if (request == CONT) {
+        return trace_resume(tid, GO, sig) as i64;
+    } else if (request == SYSCALL) {
+        return trace_resume(tid, GO_TO_CALL, sig) as i64;
+    } else if (request == SINGLESTEP) {
+        return trace_resume(tid, GO_ONE_STEP, sig) as i64;
+    } else if (request == LISTEN) {
+        return trace_resume(tid, GO_LISTEN, 0) as i64;
+    } else if (request == DETACH) {
+        return trace_detach(tid, sig) as i64;
+    }
+    var now = Stop { code: 0, phase: 0, message: 0, hasInfo: 0, reserved: 0, info: [0; 4] };
+    let rc = trace_stop_of(tid, borrow mut now as *mut Stop as *mut void);
+    if (rc != 0) {
+        return rc as i64;
+    }
+    if (request == PEEKTEXT || request == PEEKDATA) {
+        return dataWord(tid, address, data, false);
+    } else if (request == POKETEXT || request == POKEDATA) {
+        return dataWord(tid, address, data, true);
+    } else if (request == PEEKUSER || request == POKEUSER) {
+        return userWord(tid, address, data, request == POKEUSER);
+    } else if ((request == GETREGS || request == SETREGS) && isX86()) {
+        return generalSet(tid, data, setWords() * 8, request == SETREGS);
+    } else if ((request == GETFPREGS || request == SETFPREGS) && isX86()) {
+        return vectorSet(tid, data, 512, request == SETFPREGS);
+    } else if (request == GETREGSET || request == SETREGSET) {
+        return regset(tid, address, data, request == SETREGSET);
+    } else if (request == SETOPTIONS) {
+        return if (data > 0xffffffff) -EINVAL as i64 else trace_options(tid, truncate<u32>(data)) as i64;
+    } else if (request == GETEVENTMSG) {
+        let word = if (now.code >> 8 == EVENT_EXIT) truncate<u32>(
+            lx_wait_status(truncate<i32>(truncate<u32>(now.message))),
+        ) as u64
+            else now.message;
+        return give(data, borrow word as *u64 as *void, 8);
+    } else if (request == GETSIGINFO) {
+        return signalInfo(data, borrow now);
+    } else if (request == SETSIGINFO) {
+        return setSignalInfo(tid, data);
+    } else if (request == GET_SYSCALL_INFO) {
+        return syscallInfo(tid, address, data, borrow now);
+    }
+    return -EIO as i64;
+}
+
+// --- another process's memory, by the vector ---
+
+const MOST_VECTORS: u64 = 1024;
+
+/// One side of a copy: its vectors, and how far it is.
+struct Side {
+    at: u64;   // the next vector, a user address
+    left: u64; // vectors after it
+    base: u64; // the current one
+    length: u64;
+}
+
+/// Makes `s` have bytes, from its next vectors: 1 when it has, 0 at the end, -EFAULT.
+/// Safety: in a system call.
+unsafe fn fill(s: borrow mut Side) -> i32 {
+    while (s.length == 0) {
+        if (s.left == 0) {
+            return 0;
+        }
+        var iov: [u64; 2] = [0; 2];
+        if (copy_from_user(borrow mut iov as *mut [u64; 2] as *mut void, s.at, 16) != 0) {
+            return -EFAULT;
+        }
+        s.base = iov[0];
+        s.length = iov[1];
+        s.at += 16;
+        s.left -= 1;
+    }
+    return 1;
+}
+
+/// process_vm_readv and process_vm_writev(pid, local, n, remote, m, 0): for the caller itself and for a thread it traces
+/// that is stopped. Linux lets one process read any that it might trace.
+/// Safety: the dispatcher's.
+unsafe fn transfer(a: *mut syscall_args, write: bool) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let tid = truncate<u32>(args.a[0]);
+    if (args.a[5] != 0 || args.a[2] > MOST_VECTORS || args.a[4] > MOST_VECTORS) {
+        return -EINVAL as i64;
+    }
+    let mine = tid == Ptr.toBorrow(process_current() as *process).pid;
+    if (!mine && !trace_is_stopped(tid)) {
+        let p = processOf(tid);
+        if (p.isNull()) {
+            return -ESRCH as i64;
+        }
+        process_put(p);
+        return -EPERM as i64;
+    }
+    var near = Side { at: args.a[1], left: args.a[2], base: 0, length: 0 };
+    var far = Side { at: args.a[3], left: args.a[4], base: 0, length: 0 };
+    match (KernelHeap {}.allocate(Layout { size: 4096, align: 8 })) {
+        Ok(room) => {
+            var done: i64 = 0;
+            var rc: i32 = 0;
+            while (rc == 0) {
+                let one = fill(mut near);
+                let two = if (one > 0) fill(mut far) else one;
+                if (two <= 0) {
+                    rc = two;
+                    break;
+                }
+                var n = PAGE - far.base % PAGE;
+                n = if (near.length < n) near.length else n;
+                n = if (far.length < n) far.length else n;
+                let from = if (write) near.base else far.base;
+                if (write || mine) {
+                    rc = copy_from_user(room as *mut void, from, n as usize);
+                } else {
+                    rc = trace_memory(tid, from, room, n as usize, false);
+                }
+                if (rc == 0) {
+                    if (!write || mine) {
+                        rc = copy_to_user(if (write) far.base else near.base, room as *void, n as usize);
+                    } else {
+                        rc = trace_memory(tid, far.base, room, n as usize, true);
+                    }
+                }
+                if (rc == 0) {
+                    near.base += n;
+                    near.length -= n;
+                    far.base += n;
+                    far.length -= n;
+                    done += truncate<i64>(n);
+                }
+            }
+            KernelHeap {}.deallocate(room, Layout { size: 4096, align: 8 });
+            return if (done == 0) rc as i64 else done;
+        }
+        Err(_) => { return -ENOMEM as i64; }
+    }
+}
+
+/// Safety: the dispatcher's.
+@export("lx_process_vm_readv")
+unsafe fn readv(a: *mut syscall_args) -> i64 => transfer(a, false);
+
+/// Safety: the dispatcher's.
+@export("lx_process_vm_writev")
+unsafe fn writev(a: *mut syscall_args) -> i64 => transfer(a, true);

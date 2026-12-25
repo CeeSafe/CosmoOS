@@ -528,7 +528,8 @@ image came from, a `PT_LOAD` that is not writable and has no zero tail
 (`file_memsz == filesz`) is mapped `VM_MAP_SHARED | VM_MAP_TEXT` over
 that file's page cache, with `maxprot` excluding `W` -- so every process
 running the program shares one set of frames and no `mprotect` can make
-them writable. Such a mapping makes the file **busy**, and busy means
+them writable. A tracer's breakpoint is no exception: `vm_user_poke` puts a
+changed copy in that one process's page and leaves the frame alone. Such a mapping makes the file **busy**, and busy means
 *nothing changes its contents*: `file_pwrite`, an `O_TRUNC` open and
 `vfs_truncate` all answer `-ETXTBSY` while one exists, and a writable
 `MAP_SHARED` mapping of it is refused -- a store through one would

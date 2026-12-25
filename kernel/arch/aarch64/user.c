@@ -15,7 +15,10 @@ void aarch64_user_enter(uint64_t entry, uint64_t sp) __attribute__((noreturn));
 
 void arch_syscall_init_cpu(void)
 {
-    /* SVC is a vector table slot; nothing to program. PAN policy is set in aarch64_cpu_init. */
+    /* SVC is a vector table slot; nothing to program. PAN policy is set in aarch64_cpu_init. A tracer's step
+     * (arch_user_regs_step) needs the OS lock off, which reset leaves on. */
+    WRITE_SYSREG(oslar_el1, 0ull);
+    WRITE_SYSREG(mdscr_el1, 0ull);
 }
 
 void arch_user_enter(uintptr_t entry, uintptr_t sp)
@@ -75,6 +78,21 @@ bool arch_trap_frame_irqs_enabled(const struct arch_trap_frame *frame)
 void aarch64_user_enter_regs(const struct arch_user_regs *r) __attribute__((noreturn));
 
 /* The system-call frame is the trap frame on this architecture. */
+/* What may reach SPSR from a program, with the step bit where its tracer asked for one instruction. */
+static uint64_t user_pstate(uint64_t pstate)
+{
+    return (pstate & AARCH64_PSTATE_USER_MASK) | SPSR_M_EL0T | (thread_current()->single_step ? SPSR_SS : 0);
+}
+
+void arch_user_regs_step(struct arch_user_regs *r, bool on)
+{
+    (void)r;   /* its pstate gets the bit on the way to the frame */
+    arch_irq_state_t s = arch_irq_save();   /* the flag and the register together: a switch between them compares flags */
+    thread_current()->single_step = on;
+    WRITE_SYSREG(mdscr_el1, on ? MDSCR_SS : 0);
+    arch_irq_restore(s);
+}
+
 void arch_user_regs_from_syscall(const void *frame, struct arch_user_regs *r)
 {
     arch_user_regs_from_trap(frame, r);
@@ -98,7 +116,7 @@ void arch_user_regs_to_trap(struct arch_trap_frame *f, const struct arch_user_re
     memcpy(f->x, r->x, sizeof(f->x));
     f->sp = r->sp;
     f->elr = r->pc;
-    f->spsr = (r->pstate & AARCH64_PSTATE_USER_MASK) | SPSR_M_EL0T;
+    f->spsr = user_pstate(r->pstate);
 }
 
 uintptr_t arch_user_regs_pc(const struct arch_user_regs *r) { return (uintptr_t)r->pc; }
@@ -129,7 +147,7 @@ void arch_user_regs_init_thread(struct arch_user_regs *r, uintptr_t entry, uintp
 
 void arch_user_regs_sanitize(struct arch_user_regs *r)
 {
-    r->pstate = (r->pstate & AARCH64_PSTATE_USER_MASK) | SPSR_M_EL0T;
+    r->pstate = user_pstate(r->pstate);
 }
 
 void arch_user_enter_regs(const struct arch_user_regs *r)

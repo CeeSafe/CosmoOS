@@ -971,6 +971,45 @@ static bool cow_candidate(const struct vm_space *space, const struct vm_region *
            (r->kind == VM_REGION_ANON || (r->kind == VM_REGION_FILE && !r->fmap->shared));
 }
 
+/* A tracer's write where the program may not (its code, for a breakpoint;
+ * ptrace.cee): the page is replaced by a copy with the bytes changed, at the
+ * protection it had. In a private mapping, or a program's own code: shared,
+ * but nothing may write it. The page is there: the caller has read it. */
+int vm_user_poke(struct vm_space *space, uint64_t va, const void *src, size_t len)
+{
+    vaddr_t at = page_align_down((vaddr_t)va);
+    if (len > PAGE_SIZE - (va - at))
+        return -EFAULT;
+    struct page *copy = pmm_alloc_page(0), *put = NULL;
+    if (copy == NULL)
+        return -ENOMEM;
+    int rc = -EFAULT;
+    arch_irq_state_t s = spin_lock_irqsave(&space->lock);
+    const struct vm_region *r = space_find(space, at);
+    paddr_t pa;
+    bool text = r != NULL && r->kind == VM_REGION_FILE && r->fmap->text && !(r->flags & VM_REGION_QUIESCED);
+    if ((text || cow_candidate(space, r, VM_FAULT_WRITE | VM_FAULT_PRESENT)) &&
+        arch_mmu_query(&space->mmu, at, &pa, NULL, NULL, NULL)) {
+        put = phys_to_page(pa);
+        memcpy(page_to_virt(copy), page_to_virt(put), PAGE_SIZE);
+        memcpy((uint8_t *)page_to_virt(copy) + (va - at), src, len);
+        frame_uncount(space, put);
+        rc = arch_mmu_unmap(&space->mmu, at, PAGE_SIZE);
+        if (rc == 0)
+            rc = arch_mmu_map(&space->mmu, at, page_to_phys(copy), PAGE_SIZE, r->prot, r->cache, ARCH_MMU_MAP_USER);
+        if (rc)
+            panic("cannot map %p in region '%s' (%d)", (void *)at, r->name, rc);
+        space->anon_pages++;
+        if (r->prot & VM_PROT_EXEC)
+            arch_mmu_sync_icache_user(at, PAGE_SIZE);
+    }
+    spin_unlock_irqrestore(&space->lock, s);
+    if (rc == 0)
+        user_shootdown(space, at, PAGE_SIZE);
+    pmm_page_put(rc == 0 ? put : copy);
+    return rc;
+}
+
 #if CONFIG_SELFTEST
 int vm_test_write_fault(struct vm_space *space, vaddr_t va)
 {

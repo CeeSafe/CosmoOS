@@ -122,12 +122,13 @@ uint64_t signal_blocked(void)
  * thread no longer blocks terminates the process now. */
 static void recheck_defaults_locked(struct process *p, struct thread *t)
 {
-    uint64_t cand = p->sig_shared_pending & ~t->sig_blocked;
+    /* A stop signal stays pending: the return to user mode stops the process (deliver). So does a traced one's. */
+    uint64_t cand = trace_wants(p, t) ? 0 : p->sig_shared_pending & ~t->sig_blocked;
     while (cand) {
         int sig = __builtin_ctzll(cand) + 1;
         cand &= cand - 1;
         const struct sigaction_k *a = action_locked(p, sig);
-        if (a->handler == SIG_DFL && !signal_default_is_ignore(sig)) {
+        if (a->handler == SIG_DFL && !signal_default_is_ignore(sig) && !signal_default_is_stop(sig)) {
             p->sig_shared_pending &= ~SIGMASK(sig);
             if (p->state == PROCESS_RUNNING && p->kill_sig == 0) {
                 p->kill_sig = sig;
@@ -295,6 +296,27 @@ static bool all_block_locked(struct process *p, struct thread *t, int sig)
 
 #define STOP_SIGNALS (SIGMASK(SIGSTOP) | SIGMASK(SIGTSTP) | SIGMASK(SIGTTIN) | SIGMASK(SIGTTOU))
 
+/* p->lock held. `sig` stops the process: every thread parks at its next return to user mode. */
+static void stop_locked(struct process *p, int sig)
+{
+    drop_pending_locked(p, SIGMASK(SIGCONT));
+    if (p->stopped || p->kill_sig != 0)
+        return;
+    p->stopped = true;
+    p->stop_sig = sig;
+    p->nr_stopped = 0;
+    p->cont_reportable = false;
+    /* Not `stop_reportable` here: the process is stopped when its last thread
+     * has parked, and that thread says so (process_stop_park). Set at post
+     * time, a parent could reclaim the terminal while a thread of the job
+     * still runs, and the same stop would be reported twice. */
+    struct thread *o;
+    list_for_each_entry(o, &p->threads, proc_link) {
+        o->sig_must_stop = true;
+        sched_wake(o);
+    }
+}
+
 bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped)
 {
     if (p->state != PROCESS_RUNNING)
@@ -335,6 +357,8 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
             *woke_stopped = true;
         }
     }
+    if (trace_wants(p, t))
+        goto queue;   /* its tracer sees it first, whatever its action (signal_deliver) */
     const struct sigaction_k *a = action_locked(p, sig);
     if (a->handler == SIG_IGN || (a->handler == SIG_DFL && signal_default_is_ignore(sig))) {
         /*
@@ -363,25 +387,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
          * unblocks rather than stopping it now. */
         if (all_block_locked(p, t, sig))
             goto queue;   /* stays pending until one of them unblocks */
-        drop_pending_locked(p, SIGMASK(SIGCONT));
-        if (!p->stopped && p->kill_sig == 0) {
-            p->stopped = true;
-            p->stop_sig = sig;
-            p->nr_stopped = 0;
-            p->cont_reportable = false;
-            /* Not `stop_reportable` here: the process is not stopped
-             * until its last thread has parked, and the thread that
-             * parks last is what says so (process_stop_park). Setting
-             * it at post time lets a parent reclaim the terminal while
-             * a thread of the job is still running, and lets the same
-             * stop be reported twice -- once early, once again when
-             * the last thread arrives and sets it for real. */
-            struct thread *o;
-            list_for_each_entry(o, &p->threads, proc_link) {
-                o->sig_must_stop = true;
-                sched_wake(o);
-            }
-        }
+        stop_locked(p, sig);
         return true;
     }
     if (a->handler == SIG_DFL) {
@@ -428,6 +434,7 @@ void signal_after_route(struct process *p, bool woke_stopped)
 {
     if (woke_stopped) {
         waitqueue_wake_all(&p->stopped_wq);
+        trace_group_goes(p);
         process_notify_parent_event(p);   /* the continue: CLD_CONTINUED to the parent */
     }
     /* A stop's parent notice is NOT sent here: a stop is only posted at this
@@ -520,13 +527,23 @@ static void terminate(struct process *p, int status)
     process_exit(status);
 }
 
-void signal_deliver(void *frame, bool is_syscall)
+/* A call that a stop or a signal nobody handled cut short begins again. */
+static void restart_interrupted(struct thread *t, void *frame, bool is_syscall)
 {
-    struct thread *t = thread_current();
-    struct process *p = t->proc;
-    if (p == NULL)
+    if (!is_syscall || t->syscall_nr == SIGNAL_NO_RESTART)
         return;
+    struct arch_user_regs regs;
+    arch_user_regs_from_syscall(frame, &regs);
+    if (arch_user_regs_result(&regs) != -EINTR)
+        return;
+    arch_user_regs_restart_syscall(&regs, t->syscall_nr & ~SIGNAL_RESTART_NOHAND, t->syscall_arg0);
+    arch_user_regs_to_syscall(frame, &regs);
+}
+
+static void deliver(struct thread *t, struct process *p, void *frame, bool is_syscall)
+{
     for (;;) {
+        trace_at(frame, is_syscall);
         if (__atomic_load_n(&p->kill_sig, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROCESS_RUNNING)
             terminate(p, p->exit_status);
         struct thread *ex = __atomic_load_n(&p->exec_thread, __ATOMIC_ACQUIRE);
@@ -549,21 +566,16 @@ void signal_deliver(void *frame, bool is_syscall)
          * -EINTR. That is unconditional here, because a stop has no
          * action to carry SA_RESTART.
          */
-        if (__atomic_load_n(&t->sig_must_stop, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&p->stopped, __ATOMIC_ACQUIRE)) {
+        bool interrupted = trace_interrupted();
+        if (interrupted || __atomic_load_n(&t->sig_must_stop, __ATOMIC_ACQUIRE) ||
+            (__atomic_load_n(&p->stopped, __ATOMIC_ACQUIRE) && !trace_runs_on())) {
             bool irqs_were_on = arch_irq_enabled();
             arch_irq_enable();   /* parking blocks; the trap tail runs with interrupts off */
-            bool parked = process_stop_park();
+            bool parked = interrupted || process_stop_park();
             if (!irqs_were_on)
                 arch_irq_disable();
-            if (parked && is_syscall && t->syscall_nr != SIGNAL_NO_RESTART) {
-                struct arch_user_regs regs;
-                arch_user_regs_from_syscall(frame, &regs);
-                if (arch_user_regs_result(&regs) == -EINTR) {
-                    arch_user_regs_restart_syscall(&regs, t->syscall_nr & ~SIGNAL_RESTART_NOHAND, t->syscall_arg0);
-                    arch_user_regs_to_syscall(frame, &regs);
-                }
-            }
+            if (parked)
+                restart_interrupted(t, frame, is_syscall);
             continue;   /* everything may have changed: a kill, another stop, a signal */
         }
         struct signal_info info;
@@ -580,8 +592,24 @@ void signal_deliver(void *frame, bool is_syscall)
             }
             return;
         }
-        if (act.handler == SIG_IGN || (act.handler == SIG_DFL && signal_default_is_ignore(sig)))
+        bool ignored = false;
+        if (t->trace > 1) {   /* its tracer sees it, and may make another of it, or none */
+            sig = trace_signal(sig, &info);
+            ignored = sig == 0;
+            if (sig != 0)
+                signal_get_action(p, sig, &act);
+        }
+        if (ignored || act.handler == SIG_IGN || (act.handler == SIG_DFL && signal_default_is_ignore(sig))) {
+            if (t->trace > 1)
+                restart_interrupted(t, frame, is_syscall);
             continue;
+        }
+        if (act.handler == SIG_DFL && signal_default_is_stop(sig)) {   /* it was blocked when it came, or traced */
+            s = spin_lock_irqsave(&p->lock);
+            stop_locked(p, sig);
+            spin_unlock_irqrestore(&p->lock, s);
+            continue;
+        }
         if (act.handler == SIG_DFL || p->pers->signal_frame == NULL)
             terminate(p, 128 + sig);   /* the default, or a personality without handlers */
 
@@ -621,6 +649,15 @@ void signal_deliver(void *frame, bool is_syscall)
     }
 }
 
+void signal_deliver(void *frame, bool is_syscall)
+{
+    struct thread *t = thread_current();
+    if (t->proc == NULL)
+        return;
+    deliver(t, t->proc, frame, is_syscall);
+    trace_leaves(frame, is_syscall);
+}
+
 void signal_fault(int sig, uint64_t addr, struct arch_trap_frame *frame)
 {
     struct signal_info info = { .sig = sig, .source = SIGSRC_FAULT, .fault_addr = addr, .code = 1 };
@@ -637,8 +674,13 @@ void signal_fault_info(const struct signal_info *infop, struct arch_trap_frame *
     uint64_t addr = info.fault_addr;
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     const struct sigaction_k *a = action_locked(p, sig);
-    bool handled = a->handler != SIG_DFL && a->handler != SIG_IGN && !(t->sig_blocked & SIGMASK(sig)) &&
-                   p->pers->signal_frame != NULL;
+    bool traced = trace_wants(p, t);
+    if (traced && (a->handler == SIG_IGN || (t->sig_blocked & SIGMASK(sig)))) {
+        memset(&p->sigactions[sig - 1], 0, sizeof(struct sigaction_k));   /* it cannot be put off: Linux's force_sig */
+        t->sig_blocked &= ~SIGMASK(sig);
+    }
+    bool handled = traced || (a->handler != SIG_DFL && a->handler != SIG_IGN && !(t->sig_blocked & SIGMASK(sig)) &&
+                   p->pers->signal_frame != NULL);
     if (handled) {
         t->sig_pending |= SIGMASK(sig);
         t->sig_info[sig - 1] = info;

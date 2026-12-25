@@ -39,6 +39,8 @@ static inline void yield_hint(void) { __asm__ volatile("yield" ::: "memory"); }
 
 /* SPSR_EL1 */
 #define SPSR_M_EL0T 0x0ull
+#define SPSR_SS     (1ull << 21)   /* one instruction, then a step exception (with MDSCR_SS) */
+#define MDSCR_SS    (1ull << 0)
 #define SPSR_M_EL1T 0x4ull
 #define SPSR_M_EL1H 0x5ull
 #define SPSR_M_MASK 0xFull

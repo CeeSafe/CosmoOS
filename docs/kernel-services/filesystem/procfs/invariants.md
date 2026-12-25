@@ -82,15 +82,15 @@ BusyBox's scripted test runs the programs that read them (`free`, `df`,
 eth0's counters, both routes, dropbear's listener and the gateway.
 
 **P5. Looking inside a process is Linux's ptrace read check.** A
-process's `environ`, and its `cwd`, `root` and `exe` links, are read by
+process's `environ` and `auxv`, and its `cwd`, `root` and `exe` links, are read by
 the process itself, by a holder of `PRIV_PROC`, or by a reader whose
 effective uid and gid are all three of the target's ids while the target
 is dumpable (`PR_SET_DUMPABLE`, which a change of the effective uid or
 gid clears, as on Linux); anyone else who can see the process (P1)
-is refused with `EACCES` -- at the open for `environ`, which stays listed
+is refused with `EACCES` -- at the open for `environ` and `auxv`, which stay listed
 and `stat`able, and at `readlink` for the links. (Shell completeness S3.)
-What is read is the kernel's own record (the exec record: envp and the
-executable's traversed name), never the process's memory, which can be
+What is read is the kernel's own record (the exec record: envp, the
+auxiliary vector and the executable's traversed name), never the process's memory, which can be
 torn down under a reader.
 
 Check: `lxtest`'s inspection section forks two processes that drop from

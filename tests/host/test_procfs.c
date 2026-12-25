@@ -50,8 +50,9 @@ unsigned procfs_texts_live(void);
  * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
  * /proc/sys; and again that day for /proc/filesystems, and for
- * /proc/net/ipv6_route: without that name it is 0xc29df0459c2c3897 still. */
-#define PROCFS_DIGEST 0xde64d55b9383b835ull
+ * /proc/net/ipv6_route: without that name it is 0xc29df0459c2c3897 still;
+ * and for a process's auxv: without that name it is 0x0de30a4c5fc7c44a. */
+#define PROCFS_DIGEST 0x01db64ad95c764dcull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -716,6 +717,9 @@ static void make_world(void)
                 r->data[c] = c == 0 ? '/' : (char)('a' + (c * 3 + i) % 26);
             for (size_t c = 0; c < env; c++)
                 r->data[exe + 1 + c] = c % 9 == 8 ? '\0' : (char)('K' + c % 10);
+            r->auxv_words = 2 * ((unsigned)(exe + env) % 33u);
+            for (unsigned c = 0; c < r->auxv_words; c++)
+                r->auxv[c] = (uint64_t)c * 0x0123456789abcdefull + i;
             f->rec = r;
         }
         p->exec_rec = f->rec;
@@ -895,7 +899,7 @@ static void explore(struct vnode *vn, unsigned depth)
     list_dir(vn, l);
     static const char *const extra[] = { "..", "", "0", "01", "1x", "1234567890", "999999999", "statu", "status",
                                          "limits", "stat", "cmdline", "fd", "environ", "cwd", "exe", "root", "self",
-                                         "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "sys", "kernel", "007", "63", "64", "100", "1000", "99999", "x",
+                                         "net", "dev", "route", "meminfo", "mounts", "maps", "statm", "comm", "auxv", "sys", "kernel", "007", "63", "64", "100", "1000", "99999", "x",
                                          ".x" };
     for (unsigned i = 0; i < l->n; i++)
         if (pick(4) != 0)

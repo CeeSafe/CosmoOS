@@ -39,8 +39,10 @@ static int g_failures;
 
 #define ROUNDS 100000
 #define SEED 0x11C0FFEE5A520261ull
-/* The digest of the C conversions (2026-10-31), which lxconv.cee gives too. */
-#define LINUX_DIGEST 0x3a72da1935783ee6ull
+/* The digest of the C conversions (2026-10-31), which lxconv.cee gives too:
+ * 0x3a72da1935783ee6, until a traced thread's stop was a status whose word is
+ * passed on as it is (2026-12-23). */
+#define LINUX_DIGEST 0xc7d5d2ee0fbc3f85ull
 
 /* x86-64's and AArch64's O_DIRECTORY, O_NOFOLLOW, O_LARGEFILE (linux_abi.h). */
 static const unsigned O_BITS[2][3] = { { 040000, 0100000, 0400000 }, { 0200000, 0400000, 0100000 } };

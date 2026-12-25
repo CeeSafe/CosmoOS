@@ -453,6 +453,8 @@ const P_PID: i32 = 1;
 const P_PGID: i32 = 2;
 const WEXITED: u32 = 4;
 const WNOWAIT: u32 = 0x01000000;
+/// __WNOTHREAD, __WALL and __WCLONE: every child and every traced thread is waited for by any thread as it is.
+const WALL_BITS: u32 = 0xe0000000;
 const SIGCHLD: i32 = 17;
 const SIGCONT: i32 = 18;
 const CLD_EXITED: i32 = 1;
@@ -521,7 +523,7 @@ unsafe fn waitid(a: *mut syscall_args) -> i64 {
     let kind = arg32(a, 0);
     let id = arg32(a, 1);
     let options = argU32(a, 3);
-    if ((options & ~(LX_WNOHANG | LX_WUNTRACED | WEXITED | LX_WCONTINUED | WNOWAIT)) != 0 ||
+    if ((options & ~(LX_WNOHANG | LX_WUNTRACED | WEXITED | LX_WCONTINUED | WNOWAIT | WALL_BITS)) != 0 ||
         (options & (LX_WUNTRACED | WEXITED | LX_WCONTINUED)) == 0 || kind < P_ALL || kind > P_PGID) {
         return -EINVAL as i64;
     }

@@ -237,7 +237,11 @@ half, a user GS base never is), remembering the decision in `rbx`
 handler; it never preempts and never delivers a kill, because the
 interrupted context may be the scheduler holding a run-queue lock or a
 system call with the user's stack live. An unregistered paranoid vector
-panics through `arch_trap_unhandled` like any exception. NMI handlers
+panics through `arch_trap_unhandled` like any exception. A `#DB` from ring
+3 is in neither window (`SFMASK` clears the trap flag, so a stepped
+`SYSCALL` does not trap in the kernel): `isr_debug` moves its frame to the
+thread's kernel stack and takes `isr_common`, whose return delivers the
+signal at that instruction. NMI handlers
 must not send IPIs (see `lapic.c` below). Verified by the `trap-paranoid`
 self-test: a software NMI from kernel context lands on the NMI IST stack
 with `irq_depth 1`, and one raised after a `swapgs` (the user GS base

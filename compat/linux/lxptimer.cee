@@ -2,6 +2,11 @@
 // and the CPU-time clocks named by a process's or a thread's id (docs/compat/linux/design.md, "POSIX timers";
 // kernel/process/ptimer.cee keeps the timers).
 
+/// sigcalls.cee's, which no header has.
+extern "C" {
+    fn lx_process_lookup(pid: u32) -> *mut process;
+}
+
 @header(
     "kernel/errno.h", "kernel/process.h", "kernel/ptimer_types.h", "kernel/signal.h", "kernel/syscall.h", "kernel/timer.h",
     "kernel/thread.h", "kernel/uaccess.h", "linux_internal.h",
@@ -23,7 +28,6 @@ extern "C" {
     const EINVAL: i32 = 22;
     const EOPNOTSUPP: i32 = 95;
     fn process_current() -> *mut process;
-    fn process_lookup(pid: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn thread_current() -> *mut thread;
     fn process_find_thread(p: *mut process, userTid: u32) -> *mut thread;
@@ -113,7 +117,7 @@ unsafe fn cpuClockTime(clk: u32, ns: *mut u64) -> i32 {
         ns.write(ptimers_cpu_time(cur, 0));
         return 0;
     }
-    let p = process_lookup(c.id);
+    let p = lx_process_lookup(c.id);
     if (p.isNull()) {
         return -EINVAL;
     }

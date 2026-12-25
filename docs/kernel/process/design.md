@@ -1690,13 +1690,15 @@ directories, namespaces, the domain, the syscall filter, the umask, the
 pid, the parent and the children are unchanged.
 
 **The exec record** (shell completeness S3; `struct exec_record`,
-`process.h`) is what `/proc/<pid>/environ` and `/proc/<pid>/exe` read:
+`process.h`) is what `/proc/<pid>/environ`, `exe` and `auxv` read:
 the executable's traversed name -- the name the exec's own lookup gave
 the file (`vfs_lookup_named`, P32: `read_executable` asks for it, links
 replaced by where they led, so `/bin/sh` is `/bin/busybox`; for a script,
 its interpreter, which is what runs) -- and envp, joined NUL-terminated
 and cut at `PROCESS_ENVIRON_MAX` (4095 bytes, a page less procfs's
-terminator) as `cmdline` is at 256. `image_build` makes it with
+terminator) as `cmdline` is at 256; and the auxiliary vector as
+`build_initial_stack` puts it on the stack, which a debugger reads to
+find where a position-independent program was loaded. `image_build` makes it with
 everything else that can fail, so an exec that fails leaves the old one
 (P36); spawn installs it before the process is published, exec swaps it
 under `p->lock` and puts the old one after, a fork child takes a
@@ -1734,3 +1736,65 @@ the kernel starts and the parent's for a child of spawn or fork; the
 Linux door's `umask` sets it and its creating calls apply it. The native
 door neither reads nor applies it (native creation passes the mode it
 means).
+
+## Tracing
+
+One process may watch and change another's threads: `strace` and `gdb` are
+made of it. `kernel/process/ptrace.cee` is the core, in terms any
+personality could use; only Linux's has calls for it
+([Linux](../../compat/linux/design.md#tracing-another-program)).
+
+**The traced thread does the work.** It stops itself, at a return to user
+mode or at a place inside a call: before and after the call, after it made
+a process or a thread, at the end of an exec, before it ends. It copies its
+registers from its frame into its `Trace`, tells the tracer as a child
+tells its parent (`SIGCHLD`, and the tracer's `wait` looks again) and
+sleeps. The tracer reads and writes that copy. What needs the thread's
+address space or its live vector registers is a job it does itself before
+it goes on: user copies fault pages in as they always do, and nobody
+switches to a space that is not theirs. When it is let go it writes the
+registers back, sanitised as a signal return's are.
+
+**A signal** to a traced thread is queued whatever its action, ignored ones
+too (`trace_wants`, in `signal_route_locked`), except `SIGKILL`. At delivery
+the tracer sees it first and answers with the same, another or none. A
+fault cannot be put off: blocked or ignored, it is delivered with its
+default action. A call that a dropped signal cut short begins again.
+
+**A group's stop** (`SIGSTOP` and the terminal's) counts a traced thread
+like any other, for the process's parent, and is a stop of its own for its
+tracer, which may let that thread run on in a stopped process, or listen
+until the stop is over.
+
+**One instruction** is the processor's: x86-64's trap flag in the thread's
+own flags, AArch64's `MDSCR_EL1.SS`, set while the thread is on the CPU, with
+`SPSR.SS`. It is set as the thread leaves the kernel and taken off at its
+next stop, so a signal handler's saved registers never carry it.
+
+**A breakpoint** is a write where the program itself may not.
+`vm_user_poke` gives the process its own copy of that page, changed, at the
+protection it had: no page is ever writable and executable, and the file and
+other processes keep theirs. It does so in a private mapping, and in a
+program's code (`VM_MAP_TEXT`), which is a shared one only so that everyone
+running the program has the same frames: nothing may write through it, so a
+private copy there loses nobody's bytes. In any other shared mapping it is
+`-EFAULT`.
+
+**Who may** (`allowed`): whoever may look inside the process by `/proc`'s
+rule (procfs P5: its own user while it is dumpable, or `PRIV_PROC`), and
+holds every privilege it does; never init, oneself, or a program of the
+other personality.
+A traced thread cannot run one either (`process_filter_blocks_personality`).
+
+**Lifetimes.** `thread.trace` is 0, a `Trace`, or 1 once the thread is past
+its last hook. One lock guards those words, every `Trace` and the list of
+them; a process's lock may be held around it and never inside it. The list,
+the thread's word and whoever looks at one count it. A tracer that lets go,
+or ends, clears `tracer`: the thread finds that at its next hook and gives
+the `Trace` up itself, so it is never freed under it. A tracer that ends
+lets everything go, or ends what it asked to (`PTRACE_O_EXITKILL`). A
+thread's end is news for its tracer; a process's is, too, where the tracer
+is not its parent, who hears anyway.
+
+Without a tracer the cost is one load and one branch in a system call, in a
+delivery and in an exit, and one atomic load where a signal is sent.
