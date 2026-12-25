@@ -6,7 +6,7 @@ system's ssh server stays dropbear (`ports/dropbear/`), and OpenSSH's `sshd` sta
 
 | Source | Version | SHA-256 |
 |---|---|---|
-| ceessh, as generated C (`ceessh-0.1.3.tar.gz`, its `tools/dist.sh`) | 0.1.3 | `CEESSH_SHA256` in `ceessh.mk` |
+| ceessh, as generated C (`ceessh-0.1.5.tar.gz`, its `tools/dist.sh`) | 0.1.5 | `CEESSH_SHA256` in `ceessh.mk` |
 
 ## The build (`ceessh.mk`)
 
@@ -39,8 +39,14 @@ up first: it is user and group 65534 (or `sshd` or `nobody`, if there is one), s
 
 **Limits.** The configuration takes keys only and forwards nothing, as `openssh-server`'s. Ports can be forwarded
 where it says so; Unix sockets and an agent cannot, since a message here carries no Unix socket
-(`docs/kernel/ipc/api.md`). The Linux personality has no seccomp, so the process without rights may still make any
-system call. There are no login records (`utmp`).
+(`docs/kernel/ipc/api.md`). There are no login records (`utmp`).
+
+The process without rights also puts a seccomp filter on itself: a system call that it does not need ends it.
+
+The server has an rsync of its own, which the configuration leaves off, and it does not work here yet. CeeSafe's
+library opens a folder, following no link, through `openat2`, and is built without that where there is no
+`linux/openat2.h`, as in the musl sysroot. It then opens folders with `O_PATH`, which cannot be listed. CeeSafe has to
+mend that first.
 
 ## Tests
 
