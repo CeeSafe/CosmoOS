@@ -1,12 +1,12 @@
-// ipfrag.cee - IPv4 reassembly (RFC 791 §3.2, RFC 815's bookkeeping in its simplest form): the datagrams whose fragments
-// are still arriving, in CeeSafe; its C interface is generated, kernel/include/kernel/net/ipfrag_types.h. ipv4_input hands every fragment
-// here, for this host or to forward, and gets the whole datagram back with the last one: the firewall, NAT and the
-// transports only ever see whole datagrams.
+// ipfrag.cee - IPv4 and IPv6 reassembly (RFC 791 §3.2 and RFC 8200 §4.5, RFC 815's bookkeeping in its simplest form):
+// the datagrams whose fragments are still arriving, in CeeSafe; its C interface is generated, ipfrag_types.h (kernel/net/).
+// ipv4_input and ipv6_input hand every fragment here, for this host or to forward, and get the whole datagram back with
+// the last one: the firewall, NAT and the transports only ever see whole datagrams.
 //
-// What a stranger can make this hold is bounded: sixteen datagrams, each of at most 64 fragments (65,535 bytes at the
-// Ethernet MTU take 45), for thirty seconds at most; a new datagram in a full table takes the oldest one's place. A
-// fragment that overlaps another drops its datagram, since overlaps carry only attacks (RFC 3128, RFC 5722 for IPv6);
-// an exact repeat is a retransmission and is ignored.
+// What a stranger can make this hold is bounded, for each of the two: sixteen datagrams, each of at most 64 fragments
+// (65,535 bytes at the Ethernet MTU take 45), for thirty seconds at most; a new datagram in a full table takes the
+// oldest one's place. A fragment that overlaps another drops its datagram, since overlaps carry only attacks (RFC 3128,
+// RFC 5722); an exact repeat is a retransmission and is ignored.
 
 @header("kernel/net/ip.h", "kernel/mbuf.h", "kernel/net/cksum.h")
 extern "C" {
@@ -46,6 +46,9 @@ public struct ipv4_frag_stats {
 
 const IPV4_HLEN: usize = 20;
 const IPV4_HLEN_MAX: usize = 60;
+const IPV6_HLEN: usize = 40;
+/// What is in front of an IPv6 fragment's data besides the headers before it: the fragment header.
+const FRAGMENT_HLEN: u32 = 8;
 /// The largest datagram, its header included.
 const DATAGRAM_MAX: u32 = 65535;
 const MORE_FRAGMENTS: u32 = 0x2000;
@@ -75,15 +78,19 @@ fn noPiece() -> Piece => Piece { packet: 0, start: 0, end: 0 };
 /// What makes fragments one datagram's (RFC 791): and the interface they came in by, so that one link's traffic never
 /// completes another's.
 struct Key {
-    src: u32;
-    dst: u32;
+    src: [u32; 4]; // an IPv4 address is the first
+    dst: [u32; 4];
     id: u32;
-    proto: u8;
+    proto: u8; // 0 for IPv6, whose fragments need not agree on it
     index: u32;
 }
 
+fn sameAddress(a: borrow [u32; 4], b: borrow [u32; 4]) -> bool =>
+    ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0;
+
 fn same(a: borrow Key, b: borrow Key) -> bool =>
-    a.src == b.src && a.dst == b.dst && a.id == b.id && a.proto == b.proto && a.index == b.index;
+    a.id == b.id && a.index == b.index && a.proto == b.proto && sameAddress(borrow a.src, borrow b.src) &&
+        sameAddress(borrow a.dst, borrow b.dst);
 
 struct Slot {
     pieces: [Piece; 64]; // the first `count`, in the order of their offsets
@@ -101,7 +108,7 @@ fn freeSlot() -> Slot =>
     Slot {
         pieces: [noPiece(); 64],
         count: 0,
-        key: Key { src: 0, dst: 0, id: 0, proto: 0, index: 0 },
+        key: Key { src: [0; 4], dst: [0; 4], id: 0, proto: 0, index: 0 },
         since: 0,
         end: 0,
         have: 0,
@@ -115,6 +122,9 @@ struct Table {
 
 static TABLE: IrqSpinLock<Table> =
     IrqSpinLock<Table>.constant("ipv4-frag\0".ptr as *CChar, Table { slots: [freeSlot(); 16] });
+/// IPv6's own, so that a flood of one family's fragments takes nothing from the other's.
+static TABLE6: IrqSpinLock<Table> =
+    IrqSpinLock<Table>.constant("ipv6-frag\0".ptr as *CChar, Table { slots: [freeSlot(); 16] });
 
 fn be16(b: Slice<u8>, at: usize) -> u32 => ((b[at] as u32) << 8) | (b[at + 1] as u32);
 
@@ -219,13 +229,110 @@ unsafe fn join(s: borrow mut Slot) -> *mut mbuf {
     return whole;
 }
 
+/// A fragment to keep: its data [start, end) of the datagram's, behind `skip` bytes of headers, `last` when no other
+/// follows it; and what its datagram is known by.
+struct Given {
+    packet: *mut mbuf;
+    skip: u32;
+    start: u32;
+    end: u32;
+    last: bool;
+    most: u32; // the longest the whole may be, its header included
+    key: Key;
+}
+
+/// The header of a datagram's first fragment, its data's length and its data.
+struct Whole {
+    header: [u8; 60];
+    length: usize;
+    data: *mut mbuf;
+}
+
+/// Takes in a fragment, its header `h` read already; the datagram, its headers cut off, when it was the last one missing.
+/// Safety: the fragment's packet is the caller's, handed over, its first `skip` bytes in the first buffer.
+unsafe fn collect(table: borrow IrqSpinLock<Table>, g: borrow Given, h: Slice<u8>) -> Whole? {
+    var out = Whole { header: [0; 60], length: 0, data: 0 as *mut mbuf };
+    var guard = table.lock();
+    let t = guard.data();
+    let i = slotFor(mut *t, borrow g.key, clock_now_ns());
+    let s = borrow mut t.slots[i];
+    match (fit(borrow *s, g.start, g.end, g.last)) {
+        Fit.Repeat => {
+            m_freem(g.packet);
+            return null;
+        }
+        Fit.Bad => {
+            DROPPED.fetchAddWith(1, Ordering.Relaxed);
+            m_freem(g.packet);
+            clear(mut *s);
+            return null;
+        }
+        Fit.At(at) => {
+            if (g.start == 0) {
+                s.header[..h.length].copyFrom(h);
+                s.headerLength = h.length;
+            }
+            m_adj(g.packet, truncate<i32>(g.skip));
+            var k = s.count;
+            while (k > at) {
+                s.pieces[k] = Piece {
+                    packet: s.pieces[k - 1].packet,
+                    start: s.pieces[k - 1].start,
+                    end: s.pieces[k - 1].end,
+                };
+                k -= 1;
+            }
+            s.pieces[at] = Piece { packet: g.packet as usize, start: g.start, end: g.end };
+            s.count += 1;
+            s.have += g.end - g.start;
+            if (g.last) {
+                s.end = g.end;
+            }
+        }
+    }
+    if (s.end == 0 || s.have != s.end) {
+        return null;
+    }
+    if (s.end + truncate<u32>(s.headerLength) > g.most) {
+        // IPv4's first fragment had options, longer than the last's.
+        DROPPED.fetchAddWith(1, Ordering.Relaxed);
+        clear(mut *s);
+        return null;
+    }
+    out.length = s.headerLength;
+    out.header[..].copyFrom(s.header[..]);
+    out.data = join(mut *s);
+    clear(mut *s);
+    return out;
+}
+
+/// The datagram's header in front of its data, as if it had never been cut; null without memory.
+/// Safety: the data is the caller's.
+unsafe fn rebuild(w: borrow Whole) -> *mut mbuf {
+    let r = m_prepend(w.data, truncate<u32>(w.length)); // or the packet freed
+    if (r.isNull()) {
+        DROPPED.fetchAddWith(1, Ordering.Relaxed);
+        return r;
+    }
+    SliceMut.fromRaw(Ptr.toBorrow(r as *mbuf).data, w.length).copyFrom(w.header[..w.length]);
+    REASSEMBLED.fetchAddWith(1, Ordering.Relaxed);
+    return r;
+}
+
+/// Drops a fragment that no datagram can have.
+/// Safety: `m` is the caller's.
+unsafe fn refuse(m: *mut mbuf) -> *mut mbuf {
+    DROPPED.fetchAddWith(1, Ordering.Relaxed);
+    m_freem(m);
+    return 0 as *mut mbuf;
+}
+
 /// A fragment, checked. Takes the packet; returns the whole datagram with the last fragment, null until then.
 /// Safety: `m` is a packet the caller hands over, exactly `total` bytes of it, its header (`ihl` bytes, checked) in the
 /// first buffer.
 @export("ipv4_reassemble")
 unsafe fn reassemble(m: *mut mbuf, index: u32, ihl: u32, total: u32) -> *mut mbuf {
     RECEIVED.fetchAddWith(1, Ordering.Relaxed);
-    let nothing = 0 as *mut mbuf;
     let h = Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, ihl as usize);
     let field = be16(h, 6);
     let last = (field & MORE_FRAGMENTS) == 0;
@@ -234,93 +341,93 @@ unsafe fn reassemble(m: *mut mbuf, index: u32, ihl: u32, total: u32) -> *mut mbu
     let end = start + length;
     // Every fragment but the last carries whole units of eight bytes, and none reaches past the largest datagram.
     if (length == 0 || (!last && (length & 7) != 0) || end + ihl > DATAGRAM_MAX) {
-        DROPPED.fetchAddWith(1, Ordering.Relaxed);
-        m_freem(m);
-        return nothing;
+        return refuse(m);
     }
-    let key = Key { src: word(h, 12), dst: word(h, 16), id: be16(h, 4), proto: h[9], index: index };
-    var header = [0u8; 60];
-    var headerLength: usize = 0;
-    var whole = nothing;
-    {
-        var guard = TABLE.lock();
-        let t = guard.data();
-        let i = slotFor(mut *t, borrow key, clock_now_ns());
-        let s = borrow mut t.slots[i];
-        match (fit(borrow *s, start, end, last)) {
-            Fit.Repeat => {
-                m_freem(m);
-                return nothing;
-            }
-            Fit.Bad => {
-                DROPPED.fetchAddWith(1, Ordering.Relaxed);
-                m_freem(m);
-                clear(mut *s);
-                return nothing;
-            }
-            Fit.At(at) => {
-                if (start == 0) {
-                    s.header[..ihl as usize].copyFrom(h);
-                    s.headerLength = ihl as usize;
-                }
-                m_adj(m, truncate<i32>(ihl));
-                var k = s.count;
-                while (k > at) {
-                    s.pieces[k] = Piece {
-                        packet: s.pieces[k - 1].packet,
-                        start: s.pieces[k - 1].start,
-                        end: s.pieces[k - 1].end,
-                    };
-                    k -= 1;
-                }
-                s.pieces[at] = Piece { packet: m as usize, start: start, end: end };
-                s.count += 1;
-                s.have += length;
-                if (last) {
-                    s.end = end;
-                }
-            }
-        }
-        if (s.end == 0 || s.have != s.end) {
-            return nothing;
-        }
-        if (s.end + truncate<u32>(s.headerLength) > DATAGRAM_MAX) { // the first fragment's options, longer than the last's
-            DROPPED.fetchAddWith(1, Ordering.Relaxed);
-            clear(mut *s);
-            return nothing;
-        }
-        headerLength = s.headerLength;
-        header[..].copyFrom(s.header[..]);
-        whole = join(mut *s);
-        clear(mut *s);
-    }
-    // The first fragment's header in front again, for a datagram that was never cut.
-    let size = truncate<u32>(headerLength);
-    let bytes = Ptr.toBorrow(whole as *mbuf).pkt.len + size;
-    header[2] = truncate<u8>(bytes >> 8);
-    header[3] = truncate<u8>(bytes);
-    header[6] = 0;
-    header[7] = 0;
-    header[10] = 0;
-    header[11] = 0;
-    let sum = in_cksum(borrow header as *[u8; 60] as *void, headerLength);
-    header[10] = truncate<u8>(sum);
-    header[11] = truncate<u8>(sum >> 8);
-    let r = m_prepend(whole, size); // or the packet freed
-    if (r.isNull()) {
-        DROPPED.fetchAddWith(1, Ordering.Relaxed);
-        return nothing;
-    }
-    SliceMut.fromRaw(Ptr.toBorrow(r as *mbuf).data, headerLength).copyFrom(header[..headerLength]);
-    REASSEMBLED.fetchAddWith(1, Ordering.Relaxed);
-    return r;
+    let g = Given {
+        packet: m,
+        skip: ihl,
+        start: start,
+        end: end,
+        last: last,
+        most: DATAGRAM_MAX,
+        key: Key {
+            src: [word(h, 12), 0, 0, 0],
+            dst: [word(h, 16), 0, 0, 0],
+            id: be16(h, 4),
+            proto: h[9],
+            index: index,
+        },
+    };
+    var w = match (collect(borrow TABLE, borrow g, h)) {
+        Some(v) => v,
+        null => { return 0 as *mut mbuf; }
+    };
+    let bytes = Ptr.toBorrow(w.data as *mbuf).pkt.len + truncate<u32>(w.length);
+    w.header[2] = truncate<u8>(bytes >> 8);
+    w.header[3] = truncate<u8>(bytes);
+    w.header[6] = 0;
+    w.header[7] = 0;
+    w.header[10] = 0;
+    w.header[11] = 0;
+    let sum = in_cksum(borrow w.header as *[u8; 60] as *void, w.length);
+    w.header[10] = truncate<u8>(sum);
+    w.header[11] = truncate<u8>(sum >> 8);
+    return rebuild(borrow w);
 }
 
-/// The worker's pass, twice a second: a datagram still incomplete after TTL_NS is dropped.
+/// IPv6's: `m` is a fragment, exactly `total` bytes, whose fragment header is at `at` and names the fragment `id` from
+/// byte `start` of what was cut, with others behind it when `more`. What comes back is the fixed header and what was
+/// cut: the headers before the fragment header were for each fragment, and ipv6_input has done what they said.
+/// Safety: `m` is a packet the caller hands over, its headers up to and with the fragment header in the first buffer.
+@export("ipv6_reassemble")
+unsafe fn reassemble6(
+    m: *mut mbuf,
+    index: u32,
+    at: u32,
+    total: u32,
+    id: u32,
+    start: u32,
+    more: bool,
+) -> *mut mbuf {
+    RECEIVED.fetchAddWith(1, Ordering.Relaxed);
+    let skip = at + FRAGMENT_HLEN;
+    let length = total - skip;
+    let end = start + length;
+    if (length == 0 || (more && (length & 7) != 0) || end > DATAGRAM_MAX) {
+        return refuse(m);
+    }
+    let h = Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, skip as usize);
+    let g = Given {
+        packet: m,
+        skip: skip,
+        start: start,
+        end: end,
+        last: !more,
+        most: DATAGRAM_MAX + truncate<u32>(IPV6_HLEN), // its length field leaves the header out
+        key: Key {
+            src: [word(h, 8), word(h, 12), word(h, 16), word(h, 20)],
+            dst: [word(h, 24), word(h, 28), word(h, 32), word(h, 36)],
+            id: id,
+            proto: 0,
+            index: index,
+        },
+    };
+    var fixed = [0u8; 40];
+    fixed[..].copyFrom(h[..IPV6_HLEN]);
+    fixed[6] = h[at as usize]; // what the fragment header names, in place of the headers left out
+    var w = match (collect(borrow TABLE6, borrow g, fixed[..])) {
+        Some(v) => v,
+        null => { return 0 as *mut mbuf; }
+    };
+    let bytes = Ptr.toBorrow(w.data as *mbuf).pkt.len;
+    w.header[4] = truncate<u8>(bytes >> 8);
+    w.header[5] = truncate<u8>(bytes);
+    return rebuild(borrow w);
+}
+
 /// Safety: as clear.
-@export("ipv4_frag_age")
-unsafe fn age(now: u64) {
-    var guard = TABLE.lock();
+unsafe fn ageOf(table: borrow IrqSpinLock<Table>, now: u64) {
+    var guard = table.lock();
     let t = guard.data();
     for (i in 0..DATAGRAMS) {
         let s = borrow mut t.slots[i];
@@ -331,11 +438,9 @@ unsafe fn age(now: u64) {
     }
 }
 
-/// An interface that goes takes its unfinished datagrams with it: their packets name it as the one that received them.
 /// Safety: as clear.
-@export("ipv4_frag_flush")
-unsafe fn flush(index: u32) {
-    var guard = TABLE.lock();
+unsafe fn flushOf(table: borrow IrqSpinLock<Table>, index: u32) {
+    var guard = table.lock();
     let t = guard.data();
     for (i in 0..DATAGRAMS) {
         let s = borrow mut t.slots[i];
@@ -344,6 +449,23 @@ unsafe fn flush(index: u32) {
             clear(mut *s);
         }
     }
+}
+
+/// The worker's pass, twice a second: a datagram of either family still incomplete after TTL_NS is dropped. RFC 8200's
+/// sixty seconds are the longest IPv6 may wait, not the least.
+/// Safety: as clear.
+@export("ipv4_frag_age")
+unsafe fn age(now: u64) {
+    ageOf(borrow TABLE, now);
+    ageOf(borrow TABLE6, now);
+}
+
+/// An interface that goes takes its unfinished datagrams with it: their packets name it as the one that received them.
+/// Safety: as clear.
+@export("ipv4_frag_flush")
+unsafe fn flush(index: u32) {
+    flushOf(borrow TABLE, index);
+    flushOf(borrow TABLE6, index);
 }
 
 /// Safety: `out` points to a writable record.

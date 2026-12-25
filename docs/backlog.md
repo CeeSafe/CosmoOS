@@ -278,7 +278,7 @@ Open lines (struck lines are not counted):
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, S. An interface's hardware address is fixed while it is registered: `SIOCSIFHWADDR` takes the current one only. (IPv4 fragments, in and out: 2026-12-23, [report](audit/2026-12-23-ip-fragments-report.md); the MTU, by `SIOCSIFMTU` and by a lease's option 26: 2026-12-23, [report](audit/2026-12-23-interface-mtu-report.md).)
-- **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
+- **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer. (Errors, path MTU discovery, extension headers and fragments: 2026-12-23, [report](audit/2026-12-23-ipv6-errors-report.md).)
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
 - ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
 - **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)

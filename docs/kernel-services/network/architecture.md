@@ -18,7 +18,9 @@ IPv4, IPv6, UDP, TCP, sockets.
         tcp.c         state machine, send/receive buffers, retransmission, congestion control
         udp.c         datagram sockets and demultiplexing
         ipv4.c        IPv4, ICMP (echo, unreachable), route and source selection
-        ipv6.c        IPv6, ICMPv6, neighbour discovery (ND table)
+        ipv6.cee      IPv6: input with its extension headers, output, fragments
+        icmp6.cee     ICMPv6: echo, errors both ways, the path MTU cache
+        nd.cee        neighbour discovery (ND table)
         arp.c         ARP table and resolution
         ether.c       frame parsing and output with address resolution
         netif.c       interfaces, the receive queue, deferred work and the network worker thread

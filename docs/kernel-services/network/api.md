@@ -370,8 +370,9 @@ interface) and packets not for us (`rx_not_for_us`); dispatch on the
 protocol to `icmp_input`/`icmpv6_input`, `udp_input`, `tcp_input`
 (the transport gets `m->data` at its header plus a pointer to the IP
 header still in the buffer); an unknown protocol on a unicast v4
-packet earns "protocol unreachable". IPv6 extension headers are not
-parsed (`rx_unknown_proto`).
+packet earns "protocol unreachable". IPv6's extension headers are read
+first, its fragments held the same way (`ipv6_reassemble`), and an unknown
+protocol, or a header this host cannot use, earns a parameter problem.
 
 **`int ipv4_output(m, src, dst, proto, ttl)`**, **`int ipv6_output(m, src, dst, proto, hoplimit)`**
 Thread context, `m->data` at the transport header; takes the packet.
@@ -432,7 +433,11 @@ observer `fn(src, id, seq)` for incoming echo replies (tests);
 
 **`void icmpv6_input(nif, m, ip6)`** Worker only: checksum (mandatory),
 echo request/reply, NS/NA (hop limit must be 255) to `nd_input_ns` /
-`nd_input_na`.
+`nd_input_na`, errors about this host's own packets to `udp_error_notify` or,
+for packet too big, `tcp_pmtu_notify` and the path MTU cache. In CeeSafe only
+(`icmp6.cee`): `icmpv6_send_error(nif, orig, kind, code, last)` tells the
+sender of `orig`, which stays the caller's, and `ipv6_pmtu_learnt(dst)` is the
+cache's word on a destination, 0 for none.
 
 **Neighbour discovery**: `nd_init`, **`int nd_resolve(nif, ip, mac, m)`**
 (same contract as `arp_resolve`: multicast destinations resolve to

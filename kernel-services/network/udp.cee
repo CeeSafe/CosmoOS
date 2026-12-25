@@ -101,6 +101,11 @@ extern "C" {
     fn sock_set_error(s: *mut socket, err: i32);
 }
 
+extern "C" {
+    /// icmp6.cee: an error about a packet with its fixed header in the first mbuf, which stays the caller's.
+    fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
+}
+
 // ---- Constants (the C headers') ----
 
 /// uapi/cosmo/syscall.h's families.
@@ -116,6 +121,9 @@ const M_CSUM_OK: u32 = 16;
 const M_FW_QUIET: u32 = 32;
 /// udp.h.
 const UDP_HLEN: u32 = 8;
+const IPV6_HLEN: u32 = 40;
+const ICMPV6_DEST_UNREACH: u8 = 1;
+const ICMPV6_UNREACH_PORT: u8 = 4;
 const UDP_RXQ_MAX: u32 = 64;
 const EPHEMERAL_LO: u32 = 49152;
 const EPHEMERAL_HI: u32 = 65535;
@@ -479,6 +487,17 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
     return true;
 }
 
+/// Whether a socket is bound to `local`, and connected to nobody else than `remote`: what a "packet too big" about a
+/// datagram must name before it is believed (icmp6.cee).
+/// Safety: `local` and `remote` point to netaddrs.
+@export("udp_has_socket")
+unsafe fn hasSocket(local: *netaddr, remote: *netaddr) -> bool {
+    let s = spin_lock_irqsave(pcbsLock());
+    let found = !lookup(Ptr.toBorrow(local).family, local, remote, false).isNull();
+    spin_unlock_irqrestore(pcbsLock(), s);
+    return found;
+}
+
 /// udp.h's udp_input: a datagram from IPv4 (`ip4`) or IPv6 (`ip6`), its header at the packet's start.
 /// Safety: `packet` is a packet the caller hands over; exactly one of `ip4` and `ip6` points to its IP header.
 @export("udp_input")
@@ -577,8 +596,19 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
             return;
         }
         count(borrow RX_NO_PORT);
-        if (ip4.isNull() || (flags & M_BCAST) != 0) {
+        if ((flags & M_BCAST) != 0) {
             m_freem(m);
+            return;
+        }
+        if (ip4.isNull()) {
+            let q = m_prepend(m, UDP_HLEN + IPV6_HLEN);
+            if (!q.isNull()) {
+                let d = SliceMut.fromRaw(Ptr.toBorrow(q as *mbuf).data, (IPV6_HLEN + UDP_HLEN) as usize);
+                d[..IPV6_HLEN as usize].copyFrom(Slice.fromRaw(ip6 as *u8, IPV6_HLEN as usize));
+                d[IPV6_HLEN as usize..].copyFrom(quoted[..]);
+                icmpv6_send_error(nif, q, ICMPV6_DEST_UNREACH, ICMPV6_UNREACH_PORT, 0);
+                m_freem(q);
+            }
             return;
         }
         let ihl = ((Ptr.toBorrow(ip4).vhl & 0xf) as u32) * 4;

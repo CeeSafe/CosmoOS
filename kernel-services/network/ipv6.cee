@@ -1,8 +1,9 @@
-// ipv6.cee - IPv6 (RFC 8200) input and output and ICMPv6 echo (RFC 4443) (kernel/include/kernel/net/ip.h's IPv6
-// half), in CeeSafe: roadmap 2.0 SA6. Routing (the loopback for our own addresses, the default interface for
-// link-local and multicast ones, nothing global yet), the source choice, output through neighbour discovery or the
-// loopback, input with its checks and its dispatch to ICMPv6, UDP and TCP, and ICMPv6's echo and the dispatch of
-// neighbour discovery's messages (nd.cee). What arrives and what is sent passes the firewall's chains (fw.cee). tests/host/test_ipv6.c holds it to the digest of the C it replaced.
+// ipv6.cee - IPv6 (RFC 8200) input and output (kernel/include/kernel/net/ip.h's IPv6 half), in CeeSafe: roadmap 2.0
+// SA6. Routing (the loopback for our own addresses, the default interface for link-local and multicast ones, nothing
+// global yet), the source choice, output through neighbour discovery or the loopback, whole or in fragments, and input
+// with its checks, its extension headers and reassembly, and its dispatch to ICMPv6 (icmp6.cee), UDP and TCP. What
+// arrives and what is sent passes the firewall's chains (fw.cee). tests/host/test_ipv6.c holds it to the digest of the
+// C it replaced.
 //
 // A received header is copied to a 40-byte local and handed on by address: `struct ipv6_hdr` is packed, so its C
 // layout is those 40 bytes.
@@ -13,13 +14,16 @@
     "kernel/net/cksum.h",
     "kernel/net/fw.h",
     "kernel/net/fw6_types.h",
+    "kernel/net/netparse_types.h",
     "kernel/net/tcp.h",
     "kernel/net/udp.h",
 )
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields IPv6 reads and writes.
     struct mbuf {
+        nextpkt: *mut mbuf;
         data: *mut u8;
+        len: u32;
         flags: u32;
         pkt: mbuf_pkt;
     }
@@ -36,43 +40,52 @@ extern "C" {
     /// the link-local address, fixed while the interface is registered.
     struct netif {
         obj: kobject;
+        index: u32;
         mtu: AtomicU32;
         flags: AtomicU32;
         ip6_ll: in6_addr;
     }
-    /// ip.h's IPv6 header (packed: 40 bytes), read through a received copy.
-    struct ipv6_hdr {
-        hoplimit: u8;
-        src: in6_addr;
-        dst: in6_addr;
-    }
+    /// ip.h's IPv6 header (packed: 40 bytes): a received copy's address, for the protocols.
+    struct ipv6_hdr;
     struct ipv4_hdr;
     /// ip.h's statistics: the fields IPv6 counts; the others are zero in its copy.
     struct ip_stats {
         rx: u64;
         rx_bad_header: u64;
-        rx_bad_cksum: u64;
         rx_not_for_us: u64;
+        rx_fragments: u64;
         rx_unknown_proto: u64;
         tx: u64;
         tx_no_route: u64;
-        icmp_echo_rcvd: u64;
-        icmp_echo_replied: u64;
         nd_pending_dropped: u64;
         in_filtered: u64;
         tx_filtered: u64;
         hin_quiet: u64;
         hin_filtered: u64;
+        tx_fragments: u64;
     }
     struct fw_host_flow6;
+    /// netparse.cee's reading of the headers behind the fixed one.
+    struct netparse_ip6 {
+        verdict: u8;
+        proto: u8;
+        code: u8;
+        piece: bool;
+        more: bool;
+        fragment: bool;
+        at: u32;
+        pointer: u32;
+        start: u32;
+        id: u32;
+    }
 
     fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn m_adj(m: *mut mbuf, n: i32);
     fn m_freem(m: *mut mbuf);
-    fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
-    fn cksum_fold(sum: u32) -> u16;
-    fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
+    fn m_getcl() -> *mut mbuf;
+    fn m_copydata(m: *mbuf, off: u32, len: u32, out: *mut void) -> bool;
+    fn m_csum_complete(m: *mut mbuf) -> bool;
     fn netparse_ipv6(hdr: *u8, len: u32, plen: *mut u32) -> bool;
     fn netif_loopback() -> *mut netif;
     fn netif_default() -> *mut netif;
@@ -80,8 +93,7 @@ extern "C" {
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn ether_output(nif: *mut netif, m: *mut mbuf, dst: *u8, etype: u16) -> i32;
     fn nd_resolve(nif: *mut netif, ip: *in6_addr, mac: *mut u8, m: *mut mbuf) -> i32;
-    fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
-    fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
+    fn icmpv6_input(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_pending_count() -> u64;
     fn fw_input_verdict6(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, at: u32) -> u32;
     fn fw_host_verdict6(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, at: u32) -> u32;
@@ -97,26 +109,49 @@ extern "C" {
     fn fw_host_record6(f: *fw_host_flow6);
     fn udp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
     fn tcp_input(nif: *mut netif, m: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_hdr);
-    fn icmp_ratelimit_allow() -> bool;
+    fn netparse_ipv6_chain(pkt: *u8, have: u32, out: *mut netparse_ip6);
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
 }
 
+extern "C" {
+    /// random.h: 64 bits from the kernel's generator.
+    fn random_u64() -> u64;
+    /// icmp6.cee: what the path to an address takes, 0 when nothing has been learnt; an error about a packet, which
+    /// stays the caller's; and its part of the statistics.
+    fn ipv6_pmtu_learnt(dst: *in6_addr) -> u32;
+    fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
+    fn icmpv6_get_stats(out: *mut ip_stats);
+    /// ipfrag.cee: takes a fragment, and gives the whole datagram back with the last.
+    fn ipv6_reassemble(m: *mut mbuf, index: u32, at: u32, total: u32, id: u32, start: u32, more: bool) -> *mut mbuf;
+}
+
 const IPV6_HLEN: u32 = 40;
-const ICMP_HLEN: u32 = 8;
+/// A fragment header (RFC 8200 §4.5), and the number that names one.
+const FRAGMENT_HLEN: u32 = 8;
+const IPPROTO_FRAGMENT: u8 = 44;
+/// The least every IPv6 link takes: what a path cannot be said to be under.
+const IPV6_MTU_MIN: u32 = 1280;
+/// How far into a packet its extension headers may reach: past it the packet is dropped (RFC 8504 §5.3 lets a host).
+const HEADERS_MAX: u32 = 1024;
+/// What m_getcl's cluster holds behind its headroom (mbuf.h's MCLBYTES less NET_HEADROOM), in whole units of eight
+/// bytes: a fragment's data at most.
+const CLUSTER_ROOM: u32 = 1920;
 const ETH_ALEN: usize = 6;
 const ETH_P_IPV6: u16 = 0x86DD;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
-const ICMPV6_ECHO: u8 = 128;
-const ICMPV6_ECHO_REPLY: u8 = 129;
-const ICMPV6_NS: u8 = 135;
-const ICMPV6_NA: u8 = 136;
+const IPPROTO_NONE: u8 = 59; // "no next header": nothing follows
+const ICMPV6_PARAM_PROBLEM: u8 = 4;
+const PROBLEM_NEXT_HEADER: u8 = 1;
+/// netparse_ip6.verdict.
+const IP6_GOES_ON: u8 = 0;
+const IP6_DROP: u8 = 1;
+const IP6_PROBLEM: u8 = 2;
 /// netif.h's NETIF_LOOPBACK; mbuf.h's flags and NET_CSUM_TX; errno.h's codes.
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_MASQUERADE: u32 = 64;
 const FW_DROP: u32 = 0;
-const M_BCAST: u32 = 4;
 const M_MCAST: u32 = 8;
 const M_FW_QUIET: u32 = 32;
 const NET_CSUM_TX: u16 = 3;
@@ -130,13 +165,12 @@ const EINPROGRESS: i32 = 115;
 
 static RX: AtomicU64 = AtomicU64.constant(0);
 static RX_BAD_HEADER: AtomicU64 = AtomicU64.constant(0);
-static RX_BAD_CKSUM: AtomicU64 = AtomicU64.constant(0);
 static RX_NOT_FOR_US: AtomicU64 = AtomicU64.constant(0);
+static RX_FRAGMENTS: AtomicU64 = AtomicU64.constant(0);
 static RX_UNKNOWN_PROTO: AtomicU64 = AtomicU64.constant(0);
 static TX: AtomicU64 = AtomicU64.constant(0);
 static TX_NO_ROUTE: AtomicU64 = AtomicU64.constant(0);
-static ECHO_RCVD: AtomicU64 = AtomicU64.constant(0);
-static ECHO_REPLIED: AtomicU64 = AtomicU64.constant(0);
+static TX_FRAGMENTS: AtomicU64 = AtomicU64.constant(0);
 static IN_FILTERED: AtomicU64 = AtomicU64.constant(0);
 static TX_FILTERED: AtomicU64 = AtomicU64.constant(0);
 static HIN_QUIET: AtomicU64 = AtomicU64.constant(0);
@@ -250,6 +284,19 @@ unsafe fn answerRoute(nif: *mut netif, dst: *in6_addr) -> *mut netif {
     return nif;
 }
 
+/// ipv6_output for an answer to what came by `nif` (icmp6.cee).
+/// Safety: as ipv6_output and answerRoute.
+@export("ipv6_output_answer")
+unsafe fn outputAnswer(
+    nif: *mut netif,
+    m: *mut mbuf,
+    src: *in6_addr,
+    dst: *in6_addr,
+    proto: u8,
+    hoplimit: u8,
+) -> i32 =>
+    outputBy(answerRoute(nif, dst), m, src, dst, proto, hoplimit);
+
 /// ipv6_output by `nif`, or by none.
 /// Safety: as ipv6_output; `nif` is NULL or referenced, and the reference is given up here.
 unsafe fn outputBy(
@@ -291,7 +338,107 @@ unsafe fn outputBy(
     return rc;
 }
 
-/// The header in front of `packet`, then out through the loopback or through neighbour discovery and Ethernet.
+/// The fixed header of a packet of `length` bytes behind it.
+/// Safety: `at` points to IPV6_HLEN writable bytes, `source` and `dst` to addresses.
+unsafe fn putHeader(at: *mut u8, length: u32, next: u8, hoplimit: u8, source: *in6_addr, dst: *in6_addr) {
+    let h = SliceMut.fromRaw(at, IPV6_HLEN as usize);
+    h[0] = 0x60; // version 6, no traffic class, no flow label
+    h[1] = 0;
+    h[2] = 0;
+    h[3] = 0;
+    h[4] = truncate<u8>(length >> 8);
+    h[5] = truncate<u8>(length);
+    h[6] = next;
+    h[7] = hoplimit;
+    h[8..24].copyFrom(Slice.fromRaw(source as *u8, 16));
+    h[24..40].copyFrom(Slice.fromRaw(dst as *u8, 16));
+}
+
+/// Frees the packets of one datagram, linked by nextpkt.
+/// Safety: they are the caller's.
+unsafe fn freeAll(first: *mut mbuf) {
+    var m = first;
+    while (!m.isNull()) {
+        let next = Ptr.toBorrow(m).nextpkt;
+        m_freem(m);
+        m = next;
+    }
+}
+
+/// `packet` cut into fragments of at most `limit` bytes with their headers (RFC 8200 §4.5), linked in order by nextpkt;
+/// null without memory. A checksum left to the interface is finished first, since no fragment holds what it covers. The
+/// identification is random: one that can be guessed lets a stranger spoil a datagram (RFC 7739).
+/// Safety: `packet` is handed over: at most 65,535 bytes; `limit` is at least 56. The addresses are readable.
+unsafe fn cut(
+    packet: *mut mbuf,
+    limit: u32,
+    source: *in6_addr,
+    dst: *in6_addr,
+    proto: u8,
+    hoplimit: u8,
+) -> *mut mbuf {
+    let nothing = 0 as *mut mbuf;
+    let length = Ptr.toBorrow(packet).pkt.len;
+    if ((Ptr.toBorrow(packet).pkt.csum_flags & NET_CSUM_TX) != 0 && !m_csum_complete(packet)) {
+        m_freem(packet);
+        return nothing;
+    }
+    let room = (limit - IPV6_HLEN - FRAGMENT_HLEN) & 0xfffffff8; // all but the last carry whole units of eight bytes
+    let unit = if (room > CLUSTER_ROOM) CLUSTER_ROOM else room;
+    let id = truncate<u32>(random_u64());
+    var first = nothing;
+    var tail = nothing;
+    var at: u32 = 0;
+    while (at < length) {
+        let left = length - at;
+        let take = if (left > unit) unit else left;
+        var m = m_getcl();
+        if (!m.isNull()) {
+            let p = Ptr.toBorrowMut(m);
+            if (m_copydata(packet as *mbuf, at, take, p.data as *mut void)) {
+                p.len = take;
+                p.pkt.len = take;
+                m = m_prepend(m, IPV6_HLEN + FRAGMENT_HLEN); // into the headroom
+            } else {
+                m_freem(m);
+                m = nothing;
+            }
+        }
+        if (m.isNull()) {
+            freeAll(first);
+            m_freem(packet);
+            return nothing;
+        }
+        let p = Ptr.toBorrowMut(m);
+        putHeader(p.data, take + FRAGMENT_HLEN, IPPROTO_FRAGMENT, hoplimit, source, dst);
+        let f = SliceMut.fromRaw(p.data.offset(IPV6_HLEN as isize), FRAGMENT_HLEN as usize);
+        let field = at | (if (take < left) 1 else 0);
+        f[0] = proto;
+        f[1] = 0;
+        f[2] = truncate<u8>(field >> 8);
+        f[3] = truncate<u8>(field);
+        f[4] = truncate<u8>(id >> 24);
+        f[5] = truncate<u8>(id >> 16);
+        f[6] = truncate<u8>(id >> 8);
+        f[7] = truncate<u8>(id);
+        p.pkt.proto = ETH_P_IPV6;
+        if (first.isNull()) {
+            first = m;
+        } else {
+            let t = Ptr.toBorrowMut(tail);
+            t.nextpkt = m;
+        }
+        tail = m;
+        count(borrow TX_FRAGMENTS);
+        at += take;
+    }
+    m_freem(packet);
+    return first;
+}
+
+/// The header in front of `packet`, then out through the loopback or through neighbour discovery and Ethernet. What the
+/// interface, or a smaller path MTU learnt, cannot take whole goes in fragments, TCP's segments apart: those are
+/// refused, and TCP cuts its data anew.
 /// Safety: `nif` is referenced by the caller; `source` points to the address chosen; the rest as ipv6_output.
 unsafe fn outputOn(
     nif: *mut netif,
@@ -302,122 +449,60 @@ unsafe fn outputOn(
     hoplimit: u8,
 ) -> i32 {
     let length = Ptr.toBorrow(packet).pkt.len;
-    if (length > 65535 || (length as u64) + (IPV6_HLEN as u64) > (Ptr.toBorrow(nif).mtu.loadWith(
-        LoadOrdering.Relaxed,
-    ) as u64)) {
+    let total = length as u64 + IPV6_HLEN as u64;
+    var limit = Ptr.toBorrow(nif).mtu.loadWith(LoadOrdering.Relaxed);
+    let loopback = (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0;
+    if (length > 65535 || (proto == IPPROTO_TCP && total > limit as u64)) {
         m_freem(packet);
         return -EMSGSIZE;
     }
-    let m = m_prepend(packet, IPV6_HLEN); // room for the header in front, or the packet freed
-    if (m.isNull()) {
-        return -ENOMEM;
+    if (proto != IPPROTO_TCP && total > IPV6_MTU_MIN as u64 && !loopback) {
+        let learnt = ipv6_pmtu_learnt(dst);
+        limit = if (learnt != 0 && learnt < limit) learnt else limit;
     }
-    {
+    var m = packet;
+    if (total > limit as u64) {
+        m = cut(packet, limit, source, dst, proto, hoplimit);
+        if (m.isNull()) {
+            return -ENOMEM;
+        }
+    } else {
+        m = m_prepend(packet, IPV6_HLEN); // room for the header in front, or the packet freed
+        if (m.isNull()) {
+            return -ENOMEM;
+        }
         let p = Ptr.toBorrowMut(m);
-        let h = SliceMut.fromRaw(p.data, IPV6_HLEN as usize);
-        h[0] = 0x60; // version 6, no traffic class, no flow label
-        h[1] = 0;
-        h[2] = 0;
-        h[3] = 0;
-        let plen = p.pkt.len - IPV6_HLEN;
-        h[4] = truncate<u8>(plen >> 8);
-        h[5] = truncate<u8>(plen);
-        h[6] = proto;
-        h[7] = hoplimit;
-        h[8..24].copyFrom(Slice.fromRaw(source as *u8, 16));
-        h[24..40].copyFrom(Slice.fromRaw(dst as *u8, 16));
+        putHeader(p.data, length, proto, hoplimit, source, dst);
         p.pkt.proto = ETH_P_IPV6;
         if ((p.pkt.csum_flags & NET_CSUM_TX) != 0) {
             p.pkt.csum_start = p.pkt.csum_start.wrappingAdd(truncate<u16>(IPV6_HLEN)); // as the C's u16 sum
         }
     }
     count(borrow TX);
-    if ((flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0) {
-        return netif_transmit(nif, m);
-    }
     var mac = [0u8; 6];
-    let rc = nd_resolve(nif, dst, borrow mut mac as *mut [u8; 6] as *mut u8, m);
-    if (rc == -EINPROGRESS) {
-        return 0; // parked: neighbour discovery sends it when the neighbour answers
-    }
-    if (rc != 0) {
-        return rc;
-    }
-    return ether_output(nif, m, borrow mac as *[u8; 6] as *u8, ETH_P_IPV6);
-}
-
-// ---- ICMPv6 ----
-
-/// An ICMPv6 message from `src` to `dst`, answering what came by `nif`: its checksum, then IPv6 output (echo replies). Neighbour discovery sends its
-/// messages to a known link-layer address itself (nd.cee).
-/// Safety: `m` is a packet the caller hands over, its ICMPv6 header in the first mbuf; the addresses are readable.
-unsafe fn icmpSend(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr) -> i32 {
-    let length = Ptr.toBorrow(m).pkt.len;
-    let b = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
-    b[2] = 0;
-    b[3] = 0;
-    let sum = cksum_pseudo6(src, dst, IPPROTO_ICMPV6, length);
-    let folded = cksum_fold(m_cksum_partial(m as *mbuf, 0, length, sum)); // in network order already
-    b[2] = truncate<u8>(folded);
-    b[3] = truncate<u8>(folded >> 8);
-    return outputBy(answerRoute(nif, dst), m, src, dst, IPPROTO_ICMPV6, 255);
-}
-
-/// Safety: ip.h's contract: `nif` is a registered interface, `received` a packet the caller hands over, `ip6` its IPv6
-/// header, copied by ipv6_input.
-@export("icmpv6_input")
-unsafe fn icmpInput(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
-    let length = Ptr.toBorrow(received).pkt.len;
-    if (length < ICMP_HLEN) {
-        m_freem(received);
-        return;
-    }
-    let h = Ptr.toBorrow(ip6);
-    let srcAt = borrow h.src as *in6_addr;
-    let dstAt = borrow h.dst as *in6_addr;
-    let sum = cksum_pseudo6(srcAt, dstAt, IPPROTO_ICMPV6, length);
-    if (cksum_fold(m_cksum_partial(received as *mbuf, 0, length, sum)) != 0) {
-        count(borrow RX_BAD_CKSUM);
-        m_freem(received);
-        return;
-    }
-    let m = m_pullup(received, ICMP_HLEN); // the header in the first mbuf, or the packet freed
-    if (m.isNull()) {
-        return;
-    }
-    let ic = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
-    let kind = ic[0];
-    if (kind == ICMPV6_ECHO) {
-        count(borrow ECHO_RCVD);
-        if (!icmp_ratelimit_allow()) {
-            m_freem(m);
-            return;
+    if (!loopback) {
+        let rc = nd_resolve(nif, dst, borrow mut mac as *mut [u8; 6] as *mut u8, m);
+        if (rc == -EINPROGRESS) {
+            return 0; // parked, every fragment: neighbour discovery sends it when the neighbour answers
         }
-        ic[0] = ICMPV6_ECHO_REPLY;
-        {
-            let p = Ptr.toBorrowMut(m);
-            p.flags = p.flags & ((M_BCAST | M_MCAST) ^ 0xffffffff);
+        if (rc != 0) {
+            return rc;
         }
-        count(borrow ECHO_REPLIED);
-        let from = if (isMulticast(
-            Slice.fromRaw(dstAt as *u8, 16),
-        )) borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr else dstAt;
-        icmpSend(nif, m, from, srcAt);
-    } else if (kind == ICMPV6_NS) {
-        if (h.hoplimit == 255) {
-            nd_input_ns(nif, m, ip6);
-        } else {
-            m_freem(m);
-        }
-    } else if (kind == ICMPV6_NA) {
-        if (h.hoplimit == 255) {
-            nd_input_na(nif, m, ip6);
-        } else {
-            m_freem(m);
-        }
-    } else {
-        m_freem(m);
     }
+    while (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        let next = b.nextpkt;
+        b.nextpkt = 0 as *mut mbuf;
+        let rc = if (loopback) netif_transmit(nif, m) else ether_output(
+            nif, m, borrow mac as *[u8; 6] as *u8, ETH_P_IPV6,
+        );
+        if (rc != 0) {
+            freeAll(next); // of no use without the one refused
+            return rc;
+        }
+        m = next;
+    }
+    return 0;
 }
 
 // ---- Input ----
@@ -429,7 +514,7 @@ static ALL_NODES: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 @export("ipv6_input")
 unsafe fn input(nif: *mut netif, received: *mut mbuf) {
     count(borrow RX);
-    let m = m_pullup(received, IPV6_HLEN); // the header in the first mbuf, or the packet freed
+    var m = m_pullup(received, IPV6_HLEN); // the header in the first mbuf, or the packet freed
     if (m.isNull()) {
         count(borrow RX_BAD_HEADER);
         return;
@@ -476,18 +561,49 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         m_freem(m);
         return;
     }
-    let next = hdr[6];
+    if ((plen as u64) + (IPV6_HLEN as u64) < (length as u64)) {
+        m_adj(m, 0 - truncate<i32>(length - plen - IPV6_HLEN)); // the link's padding after the payload
+    }
+    // The headers behind the fixed one. A fragment waits here for its others, so that everything below, the firewall
+    // first, sees whole datagrams only.
+    var words = [0u32; 6]; // a struct netparse_ip6, which only C makes
+    let chainAt = borrow mut words as *mut [u32; 6] as *mut netparse_ip6;
+    let chain = Ptr.toBorrowMut(chainAt);
+    m = readChain(m, chainAt);
+    if (!m.isNull() && chain.verdict == IP6_GOES_ON && chain.piece) {
+        count(borrow RX_FRAGMENTS);
+        let index = Ptr.toBorrow(nif).index;
+        let total = Ptr.toBorrow(m).pkt.len;
+        m = ipv6_reassemble(m, index, chain.at, total, chain.id, chain.start, chain.more);
+        if (m.isNull()) {
+            return; // its others are still to come
+        }
+        m = readChain(m, chainAt);
+        if (chain.fragment) {
+            chain.verdict = IP6_DROP; // cut again on the way: nobody may do that (RFC 8200 §4.5)
+        }
+    }
+    if (m.isNull()) {
+        count(borrow RX_BAD_HEADER);
+        return;
+    }
+    if (chain.verdict == IP6_DROP) {
+        count(borrow RX_BAD_HEADER);
+        m_freem(m);
+        return;
+    }
+    let next = chain.proto;
     // The firewall: a guest's tap delivering to the host, or a real link; what the host chain drops goes on quiet, for
     // the transport to admit only into what exists (ipv4_input).
     if ((flags & NETIF_MASQUERADE) != 0) {
-        if (fw_input_verdict6(nif, m, asIn6(src), asIn6(dst), next, IPV6_HLEN) == FW_DROP) {
+        if (fw_input_verdict6(nif, m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP) {
             count(borrow IN_FILTERED);
             m_freem(m);
             return;
         }
     } else if ((flags & NETIF_LOOPBACK) == 0 &&
-        fw_host_verdict6(m, asIn6(src), asIn6(dst), next, IPV6_HLEN) == FW_DROP) {
-        if (next != IPPROTO_TCP && next != IPPROTO_UDP) {
+        fw_host_verdict6(m, asIn6(src), asIn6(dst), next, chain.at) == FW_DROP) {
+        if (chain.verdict == IP6_PROBLEM || (next != IPPROTO_TCP && next != IPPROTO_UDP)) {
             count(borrow HIN_FILTERED);
             m_freem(m);
             return;
@@ -496,21 +612,55 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
         let p = Ptr.toBorrowMut(m);
         p.flags = p.flags | M_FW_QUIET;
     }
-    if ((plen as u64) + (IPV6_HLEN as u64) < (length as u64)) {
-        m_adj(m, 0 - truncate<i32>(length - plen - IPV6_HLEN)); // the link's padding after the payload
+    if (chain.verdict == IP6_PROBLEM) {
+        count(borrow RX_BAD_HEADER);
+        icmpv6_send_error(nif, m, ICMPV6_PARAM_PROBLEM, chain.code, chain.pointer);
+        m_freem(m);
+        return;
     }
-    m_adj(m, truncate<i32>(IPV6_HLEN));
+    if (next != IPPROTO_ICMPV6 && next != IPPROTO_UDP && next != IPPROTO_TCP) {
+        count(borrow RX_UNKNOWN_PROTO);
+        if (next != IPPROTO_NONE) {
+            icmpv6_send_error(nif, m, ICMPV6_PARAM_PROBLEM, PROBLEM_NEXT_HEADER, chain.pointer);
+        }
+        m_freem(m);
+        return;
+    }
+    // The headers leave the packet; the copy says what is left, as if there had been none behind the fixed one, so that
+    // an error can quote it.
+    m_adj(m, truncate<i32>(chain.at));
+    let left = Ptr.toBorrow(m).pkt.len;
+    hdr[4] = truncate<u8>(left >> 8);
+    hdr[5] = truncate<u8>(left);
+    hdr[6] = next;
     let at = borrow hdr as *[u8; 40] as *ipv6_hdr;
     if (next == IPPROTO_ICMPV6) {
-        icmpInput(nif, m, at);
+        icmpv6_input(nif, m, at);
     } else if (next == IPPROTO_UDP) {
         udp_input(nif, m, 0 as *ipv4_hdr, at);
-    } else if (next == IPPROTO_TCP) {
-        tcp_input(nif, m, 0 as *ipv4_hdr, at);
     } else {
-        count(borrow RX_UNKNOWN_PROTO); // extension headers are not parsed in this phase
-        m_freem(m);
+        tcp_input(nif, m, 0 as *ipv4_hdr, at);
     }
+}
+
+/// Reads the headers behind the fixed one, which are in the first mbuf afterwards; null when there was no memory for
+/// that, and the packet is freed.
+/// Safety: `m` is a packet the caller hands over, its fixed header in the first mbuf and nothing after its payload;
+/// `chain` is writable.
+unsafe fn readChain(m: *mut mbuf, chain: *mut netparse_ip6) -> *mut mbuf {
+    let first = Slice.fromRaw(Ptr.toBorrow(m).data as *u8, IPV6_HLEN as usize)[6];
+    var have = IPV6_HLEN;
+    var p = m;
+    if (first != IPPROTO_ICMPV6 && first != IPPROTO_UDP && first != IPPROTO_TCP) { // the common case has none
+        let length = Ptr.toBorrow(m).pkt.len;
+        have = if (length < HEADERS_MAX) length else HEADERS_MAX;
+        p = m_pullup(m, have);
+        if (p.isNull()) {
+            return p;
+        }
+    }
+    netparse_ipv6_chain(Ptr.toBorrow(p).data as *u8, have, chain);
+    return p;
 }
 
 /// IPv6's statistics into `out`: its counters, ND's drop count, zero for the rest (IPv4's).
@@ -521,13 +671,13 @@ unsafe fn getStats(out: *mut ip_stats) {
     let s = Ptr.toBorrowMut(out);
     s.rx = RX.loadWith(LoadOrdering.Relaxed);
     s.rx_bad_header = RX_BAD_HEADER.loadWith(LoadOrdering.Relaxed);
-    s.rx_bad_cksum = RX_BAD_CKSUM.loadWith(LoadOrdering.Relaxed);
+    icmpv6_get_stats(out);
     s.rx_not_for_us = RX_NOT_FOR_US.loadWith(LoadOrdering.Relaxed);
     s.rx_unknown_proto = RX_UNKNOWN_PROTO.loadWith(LoadOrdering.Relaxed);
     s.tx = TX.loadWith(LoadOrdering.Relaxed);
     s.tx_no_route = TX_NO_ROUTE.loadWith(LoadOrdering.Relaxed);
-    s.icmp_echo_rcvd = ECHO_RCVD.loadWith(LoadOrdering.Relaxed);
-    s.icmp_echo_replied = ECHO_REPLIED.loadWith(LoadOrdering.Relaxed);
+    s.rx_fragments = RX_FRAGMENTS.loadWith(LoadOrdering.Relaxed);
+    s.tx_fragments = TX_FRAGMENTS.loadWith(LoadOrdering.Relaxed);
     s.nd_pending_dropped = nd_pending_count();
     s.in_filtered = IN_FILTERED.loadWith(LoadOrdering.Relaxed);
     s.tx_filtered = TX_FILTERED.loadWith(LoadOrdering.Relaxed);

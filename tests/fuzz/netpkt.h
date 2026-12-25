@@ -26,6 +26,7 @@
 #define NP_IPV4  20u
 #define NP_IPV6  40u
 #define NP_UDP   8u
+#define NP_FRAGMENT6 44u   /* the next header that says a fragment header follows */
 #define NP_TCP   20u
 
 static inline void np_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }

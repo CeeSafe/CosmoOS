@@ -344,6 +344,11 @@ extern "C" {
 }
 
 extern "C" {
+    /// icmp6.cee: what the path to `dst` takes, 0 when nothing has been learnt.
+    fn ipv6_pmtu_learnt(dst: *in6_addr) -> u32;
+}
+
+extern "C" {
     fn spin_lock_irqsave_nested(lock: *mut spinlock_t, subclass: u32) -> usize;
 }
 
@@ -1150,8 +1155,10 @@ unsafe fn pathMss(family: u16, remote: *netaddr) -> u16 {
         return TCP_MSS_V6;
     }
     let mss = linkMss(nif as *netif, family);
+    let lo = (Ptr.toBorrow(nif).flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0;
     kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject); // netif_put
-    return mss;
+    let learnt = if (lo) 0 else ipv6_pmtu_learnt(v6);                 // 1280 at least when there is one
+    return if (learnt != 0 && learnt - 60 < mss as u32) truncate<u16>(learnt - 60) else mss;
 }
 
 /// The segments a connection over `nif` may have: its MTU less the headers, the family's default at most, and

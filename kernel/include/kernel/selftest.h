@@ -506,6 +506,7 @@ bool selftest_net_nd_retry_unregister(const char **reason);
 bool selftest_net_arp_per_interface(const char **reason);
 bool selftest_net_nd_per_interface(const char **reason);
 bool selftest_net_firewall6(const char **reason);
+bool selftest_net_icmp6(const char **reason);
 bool selftest_net_neigh_down_race(const char **reason);
 bool selftest_net_accept_race(const char **reason);
 bool selftest_net_census_wake_ref(const char **reason);

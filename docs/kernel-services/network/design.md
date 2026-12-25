@@ -142,7 +142,7 @@ request to us or when its entry ages out. ND (`ipv6.c`, `ND_TABLE_SIZE` 32) mirr
 neighbour solicitation/advertisement over ICMPv6 (hop limit 255
 required) and the solicited-node multicast MAC (`33:33:ff:xx:xx:xx`).
 
-### IP (`ipv4.c`, `ipv6.c`; ICMP lives in `ipv4.c`, ICMPv6 and ND in `ipv6.c`)
+### IP (`ipv4.cee`, `ipv6.cee`; ICMP lives in `ipv4.cee`, ICMPv6 in `icmp6.cee`, ND in `nd.cee`)
 
 Input validates version, header length, total length against the mbuf,
 header checksum (v4), hop limit, and destination (our address,
@@ -861,8 +861,46 @@ connection does not vouch for changes nothing, so a blind sender
 cannot lower the MSS of future connections to a destination of its
 choosing for ten minutes. Quotes of other protocols are ignored (no
 consumer of the cache exists for them yet).
-`pmtu_updates` counts accepted messages. IPv6 keeps its minimum-MTU
-behaviour (1280) for now.
+`pmtu_updates` counts accepted messages.
+
+### IPv6's headers, errors and sizes (`ipv6.cee`, `icmp6.cee`)
+
+(`docs/audit/2026-12-23-ipv6-errors-report.md`.)
+
+*Headers between the fixed one and the transport* are read by one decoder
+(`netparse_ipv6_chain`) before the firewall is asked, so its rules see the
+transport wherever it is. A hop-by-hop header is taken only first, options are
+stepped over or refused as their numbers say, a routing header with hops left
+is refused (this host routes for nobody, and type 0 is withdrawn). At most
+eight of them within the packet's first 1,024 bytes; more is dropped in
+silence, as is a header that is cut short.
+
+*Fragments* wait in `ipfrag.cee` with IPv4's rules, in a table of their own:
+sixteen datagrams, 64 pieces each, thirty seconds, an overlap drops all of it.
+What comes back is the fixed header and what had been cut, as if nothing had
+been between them. A fragment that is a whole packet waits for nobody.
+
+*Errors sent* (`icmpv6_send_error`): port unreachable from UDP, and parameter
+problem for a header this host cannot use. Each quotes as much of the packet
+as 1,280 bytes hold, and comes out of the bucket ICMP's errors and echoes
+share. None goes about a packet for a group (an unknown option of the kind
+that asks for it apart) or from no single host, and none about a packet the
+firewall refuses.
+
+*Errors received* count only when they quote a packet of this host's. A
+connected UDP socket takes an unreachable, a time exceeded or a parameter
+problem as its pending error; TCP does not, as for IPv4.
+
+*Packet too big* fills a cache like IPv4's (sixteen destinations, ten minutes).
+TCP must own the quoted segment, exactly as for IPv4. A datagram's quote is
+believed when the socket it names is there: IPv6's routers never cut a packet,
+so a sender that does not listen loses every long datagram. A size under 1,280
+is not believed at all, so a forged one costs its victim little.
+
+*Long datagrams* go out in fragments of the interface's MTU or of what was
+learnt, with a random identification. TCP's segments never do: a segment too
+long comes back as `-EMSGSIZE`, and `tcp_path_mss` starts new connections from
+the cache.
 
 ### An interface's MTU
 
@@ -878,8 +916,7 @@ tells its machines that way, and a machine that does not listen loses every
 full-sized packet it sends.
 
 The field is one atomic word read at each use, so the change takes effect
-with the next packet. IPv4 cuts longer datagrams into fragments, and IPv6
-refuses them with `-EMSGSIZE` as before. New TCP connections take their MSS
+with the next packet. Longer datagrams are cut into fragments. New TCP connections take their MSS
 from the interface of their route, in both directions (`linkMss`). An open
 connection has segments cut for the old MTU, on their way and to be sent
 again. Its next long segment comes back from `ipv4_output` with
@@ -2509,6 +2546,6 @@ paths of the calls. Details in `testing.md`.
 ## Future extensibility
 
 Per-CPU receive queues and RSS; RCU routing table; TCP timestamps; `SO_KEEPALIVE` and per-socket keepalive
-parameters; IPv6 path MTU discovery; a `poll`/`select` built on the
+parameters; a `poll`/`select` built on the
 readiness operation; DHCP; DNS resolver in userland; zero-copy receive
 via page cache-style mappings; more NICs.

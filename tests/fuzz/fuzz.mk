@@ -80,7 +80,7 @@ FUZZ_COSMOFS_SRCS := tests/fuzz/fuzz_cosmofs.c tests/fuzz/shim_fs.c \
 # The network stack on the host (docs/verification/design.md, "The network
 # targets"): the protocol layers unchanged, over tests/fuzz/shim_net.c.
 FUZZ_NET_STACK := kernel-services/network/ether.c kernel-services/network/arp.c kernel-services/network/nd.c kernel-services/network/ipv4.c kernel-services/network/ipfrag.c \
-	kernel-services/network/ipv6.c kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c \
+	kernel-services/network/ipv6.c kernel-services/network/icmp6.c kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c \
 	kernel-services/network/tcp_ring.c kernel-services/network/tcp_ranges.c \
 	kernel-services/network/tcp_floor.c \
 	kernel-services/network/nat.c kernel-services/network/fw.c kernel-services/network/mbuf.c \

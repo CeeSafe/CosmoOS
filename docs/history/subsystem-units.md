@@ -4740,6 +4740,16 @@ See the [history index](README.md).
     `test_vmnet` (host), `net-firewall6`, `tools/ipv6-firewall-probe.py`.
   - Backlog NET-5 closed.
   - Report: `docs/audit/2026-12-23-ipv6-firewall-report.md`.
+- **IPv6's errors and sizes** (2026-12-23, `ipv6-errors`):
+  - `kernel-services/network/icmp6.cee` (new): the errors the host sends and
+    the ones it is sent, and path MTU discovery.
+  - `ipv6.cee` reads extension headers, puts fragments together (with
+    `ipfrag.cee`, now both families') and cuts long datagrams.
+  - `test_ipv6` "ipv6 headers", "ipv6 errors", "ipv6 path mtu" and "ipv6
+    fragments", `test_udp` (host), `net-icmp6`,
+    `tools/ipv6-errors-probe.py`.
+  - The first part of backlog NET-10.
+  - Report: `docs/audit/2026-12-23-ipv6-errors-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

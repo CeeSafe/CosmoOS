@@ -672,9 +672,10 @@ the host from a tap or a real link, and every one the host sends to one, is
 judged, but for discovery (types 133 to 137) and, inward, ICMPv6 errors.
 **Checked by** `test_fw` "fw ipv6" (every prefix length, both ends; the 256
 ICMPv6 types under a default of `DROP`), `test_ipv6` "ipv6 chains" (which
-chain is asked where, and what each answer does) and `net-firewall6`. Gap: a
-transport header behind extension headers is not reached yet: such a datagram
-is dropped as an unknown protocol.
+chain is asked where, and what each answer does) and `net-firewall6`. The
+transport is judged wherever it is: extension headers are read and fragments
+put together before a chain is asked (`test_ipv6` "ipv6 headers", "ipv6
+fragments").
 
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**

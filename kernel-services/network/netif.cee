@@ -199,6 +199,11 @@ extern "C" {
     fn strcmp(a: *CChar, b: *CChar) -> i32;
 }
 
+extern "C" {
+    /// icmp6.cee's twin of ipv4_pmtu_flush.
+    fn ipv6_pmtu_flush();
+}
+
 /// netif.h's flags and capabilities; mbuf.h's NET_CSUM_TX; errno.h's codes; ether.h's EtherTypes and ip.h's
 /// protocols.
 const NETIF_UP: u32 = 1;
@@ -861,6 +866,7 @@ unsafe fn setMtu(nif: *mut netif, mtu: u32) -> i32 {
     }
     if (b.mtu.loadWith(LoadOrdering.Relaxed) != mtu) {
         b.mtu.storeWith(mtu, StoreOrdering.Release);
+        ipv6_pmtu_flush();
         ipv4_pmtu_flush(); // what was learnt may be longer than the link now takes
     }
     return 0;

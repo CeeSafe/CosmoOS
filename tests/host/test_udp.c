@@ -212,6 +212,23 @@ void icmp_send_unreach(struct mbuf *orig, const struct ipv4_hdr *iph, uint8_t co
     mix(iph, sizeof(*iph));
 }
 
+/* IPv6's port unreachable, which the C did not send: not in the digest, but it must quote what arrived. */
+static const struct ipv6_hdr *g_ip6_in;
+static const uint8_t *g_udp_in;
+static unsigned g_unreach6;
+
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last);
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last)
+{
+    uint8_t b[48];
+    EXPECT(nif == NULL && kind == 1 && code == 4 && last == 0 && orig->len >= sizeof(b));
+    m_copydata(orig, 0, sizeof(b), b);
+    EXPECT(g_ip6_in != NULL && memcmp(b, g_ip6_in, 40) == 0 && memcmp(b + 40, g_udp_in, 8) == 0);
+    g_unreach6++;
+}
+
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);   /* udp.cee, for icmp6.cee */
+
 /* The sockets: one per pcb, some being released (a tryget fails). */
 static struct socket g_socks[NPCB];
 static bool g_dying[NPCB];
@@ -469,7 +486,18 @@ static void op_input(void)
         g_dying[i] = next() % 8 == 0;
     g_fail_in = next() % 8 == 0 ? (int)(next() % 3) : -1;
     note(26, ((uint64_t)family << 32) | total);
+    struct udp_stats before, after;
+    udp_get_stats(&before);
+    bool has = udp_has_socket(&dst, &src);
+    g_ip6_in = family == COSMO_AF_INET ? NULL : &ip6;
+    g_udp_in = d;
+    g_unreach6 = 0;
+    bool grouped = (m->flags & M_BCAST) != 0, failing = g_fail_in >= 0;
     udp_input(NULL, m, family == COSMO_AF_INET ? ip4 : NULL, family == COSMO_AF_INET ? NULL : &ip6);
+    udp_get_stats(&after);
+    bool nobody = after.rx_no_port != before.rx_no_port;
+    EXPECT(!(nobody && has));
+    EXPECT(g_unreach6 == (nobody && g_ip6_in != NULL && !grouped) || failing);
     g_fail_in = -1;
     for (unsigned i = 0; i < NPCB; i++)
         g_dying[i] = false;

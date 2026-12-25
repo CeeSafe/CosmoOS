@@ -2,6 +2,8 @@
 // datagrams handed to ipv6_input as its driver would. What every field and every length does is the host tests'
 // (test_fw.c, test_ipv6.c, test_tap.c); this is that the parts meet.
 //
+// net-icmp6 (NET-10; docs/audit/2026-12-23-ipv6-errors-report.md): the errors the host sends, extension headers,
+// fragments in and out, and a path MTU learnt.
 // net-firewall6 (NET-5; docs/audit/2026-12-23-ipv6-firewall-report.md): the rules, written and listed through
 // /dev/net/tapctl, as vmctl does.
 
@@ -119,6 +121,11 @@ extern "C" {
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
     fn ipv6_input(nif: *mut netif, m: *mut mbuf);
     fn ipv6_get_stats(out: *mut ip_stats);
+}
+
+extern "C" {
+    /// icmp6.cee: forgets every path MTU learnt.
+    fn ipv6_pmtu_flush();
 }
 
 const ICMPV6: u8 = 58;
@@ -240,6 +247,50 @@ unsafe fn solicited(src: borrow [u8; 16]) -> bool {
     return give(src, ICMPV6, mut l4[..], 2) && SENT != before && LAST == ADVERT;
 }
 
+/// The link, registered, the socket bound to PORT on it, and both neighbours learned; or what went wrong.
+/// Safety: one test at a time; `stop` undoes it.
+unsafe fn start() -> StringView? {
+    let any: [u8; 16] = [0; 16];
+    let nif = borrow mut LINK as *mut netif;
+    let raw = SliceMut.fromRaw(nif as *mut u8, layoutOf<netif>().size);
+    for (i in 0..raw.length) {
+        raw[i] = 0;
+    }
+    let n = Ptr.toBorrowMut(nif);
+    n.name = [0x66, 0x77, 0x36, 0, 0, 0, 0, 0];
+    n.mtu = 1500;
+    n.ops = borrow LINK_OPS as *netif_ops;
+    n.flags = LINK_FLAGS;
+    n.mac = [0x02, 0x4e, 0x36, 0, 0, 0x36];
+    CTL = 0 as *mut file;
+    SOCK = 0 as *mut socket;
+    if (!nettest_defer_nat_state() || nettest_netif_register(nif) != 0) {
+        return "the link was not registered\0";
+    }
+    if (nettest_vfs_open("/dev/net/tapctl\0".ptr as *CChar, O_RDWR, borrow mut CTL as *mut *mut file) != 0 ||
+        nettest_ksock_create(10, 2, 0, borrow mut SOCK as *mut *mut socket) != 0 ||
+        ksock_bind(SOCK, addressOf(borrow any, PORT)) != 0) {
+        return "the control device or the socket was not opened\0";
+    }
+    ksock_set_nonblock(SOCK, true);
+    let a = neighbour(1);
+    let b = neighbour(2);
+    if (!solicited(borrow a) || !solicited(borrow b)) {
+        return "a neighbour's solicitation was not answered\0";
+    }
+    return null;
+}
+
+/// Safety: start succeeded.
+unsafe fn stop() {
+    let nif = borrow mut LINK as *mut netif;
+    nettest_ksock_put(SOCK);
+    nettest_file_put(CTL);
+    nettest_release_nat_state();
+    nettest_netif_unregister(nif);
+    kobject_put(nif as *mut kobject);
+}
+
 /// Writes a rule with IPv6 addresses, or takes it away: file_write's answer. `src` and `dst` are whole addresses, or
 /// any where their prefix is 0.
 /// Safety: CTL is open.
@@ -320,33 +371,12 @@ unsafe fn firewall6(reason: *mut *CChar) -> bool {
     let a = neighbour(1);
     let b = neighbour(2);
     let any: [u8; 16] = [0; 16];
-    let nif = borrow mut LINK as *mut netif;
-    let raw = SliceMut.fromRaw(nif as *mut u8, layoutOf<netif>().size);
-    for (i in 0..raw.length) {
-        raw[i] = 0;
+    match (start()) {
+        Some(why) => { return failed(reason, why); }
+        null => {}
     }
-    let n = Ptr.toBorrowMut(nif);
-    n.name = [0x66, 0x77, 0x36, 0, 0, 0, 0, 0];
-    n.mtu = 1500;
-    n.ops = borrow LINK_OPS as *netif_ops;
-    n.flags = LINK_FLAGS;
-    n.mac = [0x02, 0x4e, 0x36, 0, 0, 0x36];
-    CTL = 0 as *mut file;
-    SOCK = 0 as *mut socket;
-    if (!nettest_defer_nat_state() || nettest_netif_register(nif) != 0) {
-        return failed(reason, "the link was not registered\0");
-    }
-    if (nettest_vfs_open("/dev/net/tapctl\0".ptr as *CChar, O_RDWR, borrow mut CTL as *mut *mut file) != 0 ||
-        nettest_ksock_create(10, 2, 0, borrow mut SOCK as *mut *mut socket) != 0 ||
-        ksock_bind(SOCK, addressOf(borrow any, PORT)) != 0) {
-        return failed(reason, "the control device or the socket was not opened\0");
-    }
-    ksock_set_nonblock(SOCK, true);
 
-    // With no rule all of it is let in, and both neighbours are learned.
-    if (!solicited(borrow a) || !solicited(borrow b)) {
-        return failed(reason, "a neighbour's solicitation was not answered\0");
-    }
+    // With no rule all of it is let in.
     if (!udpArrives(borrow a) || !udpArrives(borrow b) || echoAnswer(borrow a) != ECHO_REPLY) {
         return failed(reason, "with no rule, a datagram or an echo was not let in\0");
     }
@@ -406,16 +436,159 @@ unsafe fn firewall6(reason: *mut *CChar) -> bool {
         return failed(reason, "a program's datagram past an OUTPUT rule was not refused with EPERM\0");
     }
 
-    nettest_ksock_put(SOCK);
-    nettest_file_put(CTL);
-    nettest_release_nat_state();
-    nettest_netif_unregister(nif);
-    kobject_put(nif as *mut kobject);
+    stop();
     var buffer: [u8; 160] = [0; 160];
     var line = TextWriter.create(mut buffer[..]);
     line.text(
         "selftest: net-firewall6: IPv6 judged by address, by port and by default, in and out; neighbours always found",
     );
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}
+
+/// A packet of the fixed header and `body`, whose first header is `next`, from `src` to the link's own address.
+/// Safety: LINK is registered.
+unsafe fn giveRaw(src: borrow [u8; 16], next: u8, body: Slice<u8>) -> bool {
+    let m = m_getcl();
+    if (m.isNull()) {
+        return false;
+    }
+    let to = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
+    let r = Ptr.toBorrowMut(m);
+    let p = SliceMut.fromRaw(r.data, 40 + body.length);
+    p[..40].fill(0);
+    p[0] = 0x60;
+    p[4] = truncate<u8>(body.length >> 8);
+    p[5] = truncate<u8>(body.length);
+    p[6] = next;
+    p[7] = 255;
+    p[8..24].copyFrom(src[..]);
+    p[24..40].copyFrom(to[..]);
+    p[40..].copyFrom(body);
+    r.len = truncate<u32>(p.length);
+    r.pkt.len = truncate<u32>(p.length);
+    ipv6_input(borrow mut LINK as *mut netif, m);
+    return true;
+}
+
+/// A whole transport message, and one fragment of it.
+static mut WHOLE: [u8; 3000] = [0; 3000];
+static mut PART: [u8; 1408] = [0; 1408];
+
+/// WHOLE's first `length` bytes from `src` in fragments of 1400, the last one first.
+/// Safety: as giveRaw.
+unsafe fn givePieces(src: borrow [u8; 16], proto: u8, id: u8, length: usize) -> bool {
+    var at = (length - 1) / 1400 * 1400;
+    while (true) {
+        let take = if (length - at < 1400) length - at else 1400;
+        let more: usize = if (at + take < length) 1 else 0;
+        PART[..8].copyFrom([proto, 0, truncate<u8>(at >> 8), truncate<u8>(at | more), 0, 0, 0, id][..]);
+        PART[8..8 + take].copyFrom(WHOLE[at..at + take]);
+        if (!giveRaw(src, 44, PART[..8 + take])) {
+            return false;
+        }
+        if (at == 0) {
+            return true;
+        }
+        at -= 1400;
+    }
+    return false;
+}
+
+/// Puts a message's checksum at `ck` of WHOLE's first `length` bytes.
+/// Safety: as giveRaw.
+unsafe fn seal(src: borrow [u8; 16], proto: u8, length: usize, ck: usize) {
+    let to = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
+    WHOLE[ck] = 0;
+    WHOLE[ck + 1] = 0;
+    let c = checksum(src, borrow to, proto, WHOLE[..length]);
+    WHOLE[ck] = truncate<u8>(c >> 8);
+    WHOLE[ck + 1] = truncate<u8>(c);
+}
+
+/// How many packets the link sent for an echo request of `length` bytes that came in fragments.
+/// Safety: as giveRaw.
+unsafe fn echoPackets(src: borrow [u8; 16], id: u8, length: usize) -> u32 {
+    WHOLE[..8].copyFrom([128u8, 0, 0, 0, 0, 7, 0, id][..]);
+    seal(src, ICMPV6, length, 2);
+    let before = SENT;
+    return if (givePieces(src, ICMPV6, id, length)) SENT - before else 0;
+}
+
+/// net-icmp6: a datagram for a port nobody has, a header nobody knows and one with hops left are told to their sender;
+/// a datagram in fragments arrives whole, and a long answer goes out in fragments, shorter ones once a router says so.
+/// Safety: the runner's `reason`.
+@export("selftest_net_icmp6")
+unsafe fn icmp6(reason: *mut *CChar) -> bool {
+    match (start()) {
+        Some(why) => { return failed(reason, why); }
+        null => {}
+    }
+    let a = neighbour(1);
+    for (i in 0..3000usize) {
+        WHOLE[i] = truncate<u8>(i * 7);
+    }
+
+    // What the host cannot use, it says so.
+    var l4: [u8; 12] = [0x1f, 0x90, 0x1d, 0xff, 0, 12, 0, 0, 1, 2, 3, 4];
+    LAST = 0;
+    if (!give(borrow a, UDP, mut l4[..], 6) || LAST != 1) {
+        return failed(reason, "a datagram for a port nobody has was not answered with port unreachable\0");
+    }
+    LAST = 0;
+    if (!giveRaw(borrow a, 132, l4[..]) || LAST != 4) {
+        return failed(reason, "a protocol nobody speaks was not answered with a parameter problem\0");
+    }
+    LAST = 0;
+    if (!giveRaw(borrow a, 43, [17u8, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8][..]) || LAST != 4) {
+        return failed(reason, "a routing header with hops left was not answered with a parameter problem\0");
+    }
+
+    // A datagram behind options the host steps over, and one in three fragments.
+    var got: [u8; 16] = [0; 16];
+    WHOLE[..8].copyFrom([17u8, 0, 5, 2, 0, 0, 1, 0][..]); // destination options: a router alert, PadN
+    var small: [u8; 20] = [0; 20];
+    small[..8].copyFrom(WHOLE[..8]);
+    var inner: [u8; 12] = [0x1f, 0x90, truncate<u8>(PORT >> 8), truncate<u8>(PORT & 0xff), 0, 12, 0, 0, 1, 2, 3, 4];
+    let to = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
+    let c = checksum(borrow a, borrow to, UDP, inner[..]);
+    inner[6] = truncate<u8>(c >> 8);
+    inner[7] = truncate<u8>(c);
+    small[8..].copyFrom(inner[..]);
+    if (!giveRaw(borrow a, 60, small[..]) ||
+        ksock_recvfrom(SOCK, borrow mut got[0] as *mut u8 as *mut void, 16, 0 as *mut netaddr) != 4) {
+        return failed(reason, "a datagram behind destination options did not arrive\0");
+    }
+    WHOLE[..8].copyFrom([0x1f, 0x90, truncate<u8>(PORT >> 8), truncate<u8>(PORT & 0xff), 0x0b, 0xb8, 0, 0][..]);
+    seal(borrow a, UDP, 3000, 6);
+    let room = borrow mut SNAPSHOT[0] as *mut u64 as *mut void;
+    if (!givePieces(borrow a, UDP, 1, 3000) || ksock_recvfrom(SOCK, room, 65536, 0 as *mut netaddr) != 2992 ||
+        ksock_recvfrom(SOCK, room, 65536, 0 as *mut netaddr) != -EAGAIN) {
+        return failed(reason, "a datagram in three fragments did not arrive whole, once\0");
+    }
+
+    // Its answer to a long echo: in three packets, and in two for one that a packet of 1500 takes, once a router has
+    // said that the way takes 1280 bytes. The router quotes a datagram of the bound socket's.
+    if (echoPackets(borrow a, 2, 3000) != 3 || echoPackets(borrow a, 3, 1448) != 1) {
+        return failed(reason, "an echo's answer did not go in as many packets as the link needs\0");
+    }
+    WHOLE[..56].fill(0);
+    WHOLE[..8].copyFrom([2u8, 0, 0, 0, 0, 0, 5, 0][..]);
+    WHOLE[8] = 0x60;
+    WHOLE[14] = UDP;
+    WHOLE[16..32].copyFrom(to[..]);
+    WHOLE[32..48].copyFrom(a[..]);
+    WHOLE[48..52].copyFrom([truncate<u8>(PORT >> 8), truncate<u8>(PORT & 0xff), 0x1f, 0x90][..]);
+    seal(borrow a, ICMPV6, 56, 2);
+    if (!giveRaw(borrow a, ICMPV6, WHOLE[..56]) || echoPackets(borrow a, 4, 1448) != 2) {
+        return failed(reason, "a router's word that the way takes less was not heeded\0");
+    }
+
+    ipv6_pmtu_flush();
+    stop();
+    var buffer: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: net-icmp6: errors told, extension headers read, fragments in and out, the path MTU heeded");
     KernelLog.send(LogLevel.Info, line);
     return true;
 }

@@ -12,6 +12,7 @@
 extern "C" {
     /// kernel/include/kernel/mbuf.h: the fields the messages read and write.
     struct mbuf {
+        nextpkt: *mut mbuf;
         data: *mut u8;
         len: u32;
         pkt: mbuf_pkt;
@@ -94,7 +95,7 @@ struct Entry {
     mac: [u8; 6];
     state: u8;
     updatedNs: u64;
-    pending: usize; // an mbuf the entry owns, parked until the neighbour answers; 0 for none
+    pending: usize; // a datagram the entry owns, parked until the neighbour answers; 0 for none
     tries: u32;
     nif: usize; // the interface, whose flush removes the entry before the interface goes
 }
@@ -149,6 +150,30 @@ fn wipe(e: borrow mut Entry) {
     e.nif = 0;
 }
 
+/// Frees a parked datagram: its one packet, or a fragmented one's, linked in order by nextpkt; nothing for NULL.
+/// Safety: the packets are the caller's.
+unsafe fn freeParked(first: *mut mbuf) {
+    var m = first;
+    while (!m.isNull()) {
+        let next = Ptr.toBorrow(m).nextpkt;
+        m_freem(m);
+        m = next;
+    }
+}
+
+/// Sends a parked datagram, every packet of it.
+/// Safety: as freeParked; `mac` points to ETH_ALEN bytes.
+unsafe fn sendParked(nif: *mut netif, first: *mut mbuf, mac: *u8) {
+    var m = first;
+    while (!m.isNull()) {
+        let b = Ptr.toBorrowMut(m);
+        let next = b.nextpkt;
+        b.nextpkt = 0 as *mut mbuf;
+        ether_output(nif, m, mac, ETH_P_IPV6);
+        m = next;
+    }
+}
+
 /// A free slot, or with `evict` the least recently updated reachable entry (an incomplete one has a resolution in
 /// flight). Without `evict` a full table yields null.
 /// Safety: the table's packets are its own.
@@ -176,7 +201,7 @@ unsafe fn allocate(t: borrow mut Table, ip: borrow [u8; 16], nif: usize, evict: 
     }
     let v = victim?;
     if (t.entries[v].state != FREE) {
-        m_freem(t.entries[v].pending as *mut mbuf);
+        freeParked(t.entries[v].pending as *mut mbuf);
     }
     wipe(mut t.entries[v]);
     t.entries[v].ip = ip;
@@ -331,7 +356,7 @@ unsafe fn resolve(nif: *mut netif, ipAt: *in6_addr, mac: *mut u8, packet: *mut m
             }
             let i = at!;
             if (!packet.isNull()) {
-                m_freem(t.entries[i].pending as *mut mbuf); // the newer packet replaces the parked one, uncounted
+                freeParked(t.entries[i].pending as *mut mbuf); // the newer packet replaces the parked one, uncounted
                 t.entries[i].pending = packet as usize;
             }
             if (sendNow) {
@@ -340,7 +365,7 @@ unsafe fn resolve(nif: *mut netif, ipAt: *in6_addr, mac: *mut u8, packet: *mut m
         }
     }
     if (down) {
-        m_freem(packet);
+        freeParked(packet);
         return -ENETUNREACH;
     }
     if (sendNow) {
@@ -443,7 +468,7 @@ unsafe fn inputSolicitation(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr
         borrow d.mac as *[u8; 6] as *u8,
     );
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8, ETH_P_IPV6);
+        sendParked(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8);
     }
 }
 
@@ -484,7 +509,7 @@ unsafe fn inputAdvertisement(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hd
         }
     }
     if (pending != 0) {
-        ether_output(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8, ETH_P_IPV6);
+        sendParked(nif, pending as *mut mbuf, borrow d.mac as *[u8; 6] as *u8);
     }
 }
 
@@ -579,7 +604,7 @@ unsafe fn flush(nif: *mut netif) {
             if (t.entries[i].pending != 0) {
                 PENDING_DROPPED.fetchAddWith(1, Ordering.Relaxed);
             }
-            m_freem(t.entries[i].pending as *mut mbuf);
+            freeParked(t.entries[i].pending as *mut mbuf);
             wipe(mut t.entries[i]);
         }
     }
@@ -619,7 +644,7 @@ unsafe fn age(now: u64) {
                 if (t.entries[i].pending != 0) {
                     PENDING_DROPPED.fetchAddWith(1, Ordering.Relaxed); // the give-up path, for symmetry
                 }
-                m_freem(t.entries[i].pending as *mut mbuf);
+                freeParked(t.entries[i].pending as *mut mbuf);
                 wipe(mut t.entries[i]);
                 continue;
             }
