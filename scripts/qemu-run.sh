@@ -14,7 +14,7 @@
 #   QEMU_DISKS  boot: the boot disk alone, writable on both machines -- an
 #               installed system's boots (make test-install, roadmap M2);
 #               default: every scratch disk below, and on virt a read-only
-#               boot disk
+#               boot disk. A USB disk that QEMU_USBDISK names stays
 #   QEMU_WRAP   a command QEMU is run through, word-split (for example
 #               `taskpolicy -b` on macOS to pin the whole process to the
 #               efficiency cores; docs/development.md, "Benchmark runs")
@@ -82,11 +82,13 @@ vars_drive=""
 # the image) so the boot test can read it back.
 outdir=$(dirname "$image")
 # An installed system boots from its own disk and nothing else: no
-# scratch disks (and no USB, whose mass-storage device is one), and the
-# boot disk writable, since it is the root filesystem's disk.
+# scratch disks (and no USB, whose mass-storage device is one, unless the
+# caller names its disk), and the boot disk writable, since it is the root
+# filesystem's disk.
 boot_ro=",readonly=on"
 if [ "${QEMU_DISKS:-all}" = boot ]; then
-    QEMU_NVMEDISK=0 QEMU_USB=0 QEMU_SATA=0 QEMU_RMDISK=0 QEMU_TESTDISK=0
+    QEMU_NVMEDISK=0 QEMU_SATA=0 QEMU_RMDISK=0 QEMU_TESTDISK=0
+    [ -n "${QEMU_USBDISK:-}" ] || QEMU_USB=0
     boot_ro=""
 fi
 # The boot image as a disk (the default) or, for the installer ISO, a CD:

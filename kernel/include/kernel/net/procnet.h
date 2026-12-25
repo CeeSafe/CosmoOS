@@ -21,15 +21,14 @@ enum procnet_file {
     PROCNET_UDP,        /* IPv4 UDP sockets */
     PROCNET_UDP6,       /* IPv6 UDP sockets */
     PROCNET_IF_INET6,   /* IPv6 interface addresses */
+    PROCNET_IPV6_ROUTE, /* IPv6 routes */
     PROCNET_COUNT,
 };
 
 extern const char *const procnet_names[PROCNET_COUNT];
 
-/* The most one file renders: a listing longer than this ends at its last
- * whole line, as /proc/mounts does. Just under sixteen pages (400 sockets
- * at /proc/net/tcp's 150 bytes a line), so the text and procfs's header
- * stay inside one 64 KiB allocation. */
+/* The most one file renders: a listing longer than this ends at its last whole line, as /proc/mounts does. Just under
+ * sixteen pages (400 sockets at /proc/net/tcp's 150 bytes a line): the text and procfs's header are one 64 KiB block. */
 #define PROCNET_TEXT_MAX (64u * 1024u - 64u)
 
 /* Render `f` into a buffer that starts at a page and doubles as the text

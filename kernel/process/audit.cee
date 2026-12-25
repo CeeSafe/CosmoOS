@@ -1,0 +1,370 @@
+// audit.cee - What privileges were used for, and refused (docs/kernel/security/design.md, "The audit log"), in
+// CeeSafe. Its C interface is generated from its exports: kernel/include/kernel/audit_types.h.
+//
+// An operation that needs a privilege asks cred_use() in place of cred_has(cred_current(), ...), and names itself: the
+// answer is the same, and a record of it goes into the audit log, which /dev/audit gives to root and `syslogd -k` keeps
+// on disk. The checks that only decide what is shown (another user's process in /proc) stay cred_has: they are asked all
+// the time and change nothing.
+//
+// A record is a line of text, "NAME[PID] uid N: WHAT ON", ": refused" after it when it was, in a ring of its own: the
+// kernel's log is on the console, where these have no business, and anyone who may write to it could write a record.
+// A process that does one thing over and over (an installer writes a disk in thousands of commands) gives one line in
+// ten seconds, and a flood of different ones is held to 32 at once and 8 a second after that. What was left out is
+// counted, and the next line says so.
+
+@header("kernel/cred.h", "kernel/process.h", "kernel/timer.h", "kernel/vfs.h")
+extern "C" {
+    struct vnode;
+    struct credentials {
+        euid: u32;
+        ruid: u32;
+    }
+    struct process {
+        pid: u32;
+        name: [u8; 32];
+    }
+    struct file {
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        open_priv: u32;
+    }
+    @cvalue("PROCESS_NAME_MAX")
+    const PROCESS_NAME_MAX: usize = 32;
+    @cvalue("PRIV_SYS_ADMIN")
+    const PRIV_SYS_ADMIN: u32 = 2;
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn process_current() -> *mut process;
+    fn clock_now_ns() -> u64;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+}
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h")
+extern "C" {
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("KLOG_ERROR")
+    const KLOG_ERROR: i32 = 3;
+}
+
+const RING: usize = 16384;
+const LINE: usize = 192;              // one record; what does not fit is cut
+const ON_MOST: usize = 96;            // of what it is done to
+const AGAIN_NS: u64 = 10_000_000_000; // the same act of the same process is told once in this time
+const BURST: u32 = 32;                // records at once,
+const REFILL_NS: u64 = 125_000_000;   // and one more after each of these
+const RECENT: usize = 16;
+
+/// An act told not long ago.
+struct Told {
+    pid: u32;
+    act: u64; // a hash of its text
+    at: u64;
+}
+
+/// The records, and what decides whether an act becomes one. `text` is a ring: byte n of all there ever were is at
+/// n % RING while end - n <= RING.
+struct Log {
+    text: [u8; RING];
+    end: u64;
+    told: [Told; RECENT];
+    tokens: u32;
+    filled: u64;
+    leftOut: u32;
+}
+
+@constant
+fn emptyLog() -> Log => Log {
+    text: [0; RING], end: 0, told: [Told { pid: 0, act: 0, at: 0 }; RECENT], tokens: BURST, filled: 0, leftOut: 0,
+};
+
+static LOG: IrqSpinLock<Log> = IrqSpinLock<Log>.constant("audit\0".ptr as *CChar, emptyLog());
+
+/// A record being made.
+struct Line {
+    bytes: [u8; LINE];
+    n: usize;
+}
+
+/// One byte, a control character or one past ASCII as '?': a record is one line, whoever named the file.
+fn put(l: borrow mut Line, c: u8) {
+    if (l.n < LINE - 1) {
+        l.bytes[l.n] = if (c < 0x20 || c > 0x7e) 0x3f else c;
+        l.n += 1;
+    }
+}
+
+fn putText(l: borrow mut Line, s: StringView) {
+    for (c in s.bytes()) {
+        put(l, c);
+    }
+}
+
+fn putNumber(l: borrow mut Line, v: u64) {
+    var digits: [u8; 20] = [0; 20];
+    var n: usize = 0;
+    var left = v;
+    loop {
+        digits[n] = 0x30 + truncate<u8>(left % 10);
+        n += 1;
+        left = left / 10;
+        if (left == 0) {
+            break;
+        }
+    }
+    while (n > 0) {
+        n -= 1;
+        put(l, digits[n]);
+    }
+}
+
+/// At most `most` bytes of a C string; null is nothing.
+/// Safety: `s` is null or terminated.
+unsafe fn putString(l: borrow mut Line, s: *CChar, most: usize) {
+    if (s.isNull()) {
+        return;
+    }
+    for (i in 0..most) {
+        let c = (s as *u8).add(i).read();
+        if (c == 0) {
+            break;
+        }
+        put(l, c);
+    }
+}
+
+fn hash(s: Slice<u8>) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (c in s) {
+        h = (h ^ (c as u64)).wrappingMul(0x100000001b3);
+    }
+    return h;
+}
+
+/// Whether an act is told now, or counted as left out.
+fn admit(g: borrow mut Log, pid: u32, act: u64, now: u64) -> bool {
+    var oldest: usize = 0;
+    for (i in 0..RECENT) {
+        let t = borrow g.told[i];
+        if (t.act == act && t.pid == pid && t.at != 0 && now - t.at < AGAIN_NS) {
+            g.leftOut = g.leftOut.saturatingAdd(1);
+            return false;
+        }
+        oldest = if (t.at < g.told[oldest].at) i else oldest;
+    }
+    let more = (now - g.filled) / REFILL_NS;
+    if (more >= BURST as u64) {
+        g.tokens = BURST;
+        g.filled = now;
+    } else if (more > 0) {
+        g.tokens += truncate<u32>(more);
+        g.tokens = if (g.tokens > BURST) BURST else g.tokens;
+        g.filled += more * REFILL_NS;
+    }
+    if (g.tokens == 0) {
+        g.leftOut = g.leftOut.saturatingAdd(1);
+        return false;
+    }
+    g.tokens -= 1;
+    g.told[oldest] = Told { pid: pid, act: act, at: now };
+    return true;
+}
+
+fn at(place: u64) -> usize => truncate<usize>(place % RING as u64);
+
+/// A line into the ring, over the oldest.
+fn append(g: borrow mut Log, l: borrow Line) {
+    for (c in l.bytes[..l.n]) {
+        g.text[at(g.end)] = c;
+        g.end += 1;
+    }
+    g.text[at(g.end)] = 0x0a;
+    g.end += 1;
+}
+
+/// A record with no privilege asked for: an identity taken, an act another rule refused. `on` is what it is done to (a
+/// path, a device, a name), or null; `outcome` follows the text, as ": refused", or is null. A kernel thread is not
+/// recorded. Any context that may take a spin lock.
+/// Safety: the strings are null or terminated.
+@export("audit_note")
+unsafe fn note(what: *CChar, on: *CChar, outcome: *CChar) {
+    let p = process_current();
+    if (p.isNull()) {
+        return; // the kernel's own work
+    }
+    let pid = Ptr.toBorrow(p as *process).pid;
+    var l = Line { bytes: [0; LINE], n: 0 };
+    putString(mut l, borrow Ptr.toBorrow(p as *process).name as *[u8; 32] as *CChar, PROCESS_NAME_MAX);
+    put(mut l, 0x5b);
+    putNumber(mut l, pid as u64);
+    putText(mut l, "] uid ");
+    putNumber(mut l, Ptr.toBorrow(cred_current()).euid as u64);
+    putText(mut l, ": ");
+    putString(mut l, what, ON_MOST);
+    if (!on.isNull()) {
+        put(mut l, 0x20);
+        putString(mut l, on, ON_MOST);
+    }
+    if (!outcome.isNull()) {
+        putText(mut l, ": ");
+        putString(mut l, outcome, ON_MOST);
+    }
+    let act = hash(l.bytes[..l.n]);
+    let now = clock_now_ns();
+    var guard = LOG.lock();
+    let g = guard.data();
+    if (admit(mut *g, pid, act, now)) {
+        if (g.leftOut != 0) {
+            putText(mut l, " (");
+            putNumber(mut l, g.leftOut as u64);
+            putText(mut l, " not told before it)");
+            g.leftOut = 0;
+        }
+        append(mut *g, borrow l);
+    }
+}
+
+/// Whether the calling context may use `priv` for `what`, recorded; the rest as audit_note's.
+/// Safety: the strings are null or terminated.
+@export("cred_use")
+unsafe fn use(priv: u32, what: *CChar, on: *CChar) -> bool {
+    let may = cred_has(cred_current(), priv);
+    note(what, on, if (may) 0 as *CChar else "refused\0".ptr as *CChar);
+    return may;
+}
+
+/// What process_setresuid came to (`rc`) for a process that was `ruid` and `euid`: a record when an id is another now, or
+/// the change was refused.
+/// Safety: in the thread of the process that asked.
+@export("audit_ids")
+unsafe fn ids(rc: i32, ruid: u32, euid: u32) {
+    let c = Ptr.toBorrow(cred_current());
+    if (rc != 0) {
+        note("take another uid\0".ptr as *CChar, 0 as *CChar, "refused\0".ptr as *CChar);
+    } else if (c.ruid != ruid || c.euid != euid) {
+        var l = Line { bytes: [0; LINE], n: 0 };
+        putNumber(mut l, euid as u64); // the line's end is a zero byte: nothing past `n` is written
+        note("took this uid, was\0".ptr as *CChar, borrow l.bytes as *[u8; LINE] as *CChar, 0 as *CChar);
+    }
+}
+
+/// A signal its sender may not send.
+/// Safety: `target` is a referenced process.
+@export("audit_signal_refused")
+unsafe fn signalRefused(target: *process) {
+    let name = borrow Ptr.toBorrow(target).name as *[u8; 32] as *CChar;
+    note("signal\0".ptr as *CChar, name, "refused\0".ptr as *CChar);
+}
+
+/// The records' text from byte `*place` of all there ever were, at most `len`, whole lines; `*place` moves past what was
+/// given. What is gone by then is told in a line of its own.
+/// Safety: `place` is a reader's; `buf` holds `len` bytes.
+@export("audit_read")
+unsafe fn read(place: *mut u64, buf: *mut CChar, len: usize) -> usize {
+    let out = SliceMut.fromRaw(buf as *mut u8, len);
+    var from = place.read();
+    var n: usize = 0; // what is in `out`
+    var guard = LOG.lock();
+    let g = guard.data();
+    if (g.end - from > RING as u64) {
+        // Its place is written over: on at the first whole line there is.
+        var next = g.end - RING as u64;
+        while (g.text[at(next)] != 0x0a) {
+            next += 1; // there is one: no line is as long as the ring
+        }
+        next += 1;
+        var l = Line { bytes: [0; LINE], n: 0 };
+        putNumber(mut l, next - from);
+        putText(mut l, " bytes of older records are lost");
+        if (l.n + 1 > len) {
+            return 0;
+        }
+        for (c in l.bytes[..l.n]) {
+            out[n] = c;
+            n += 1;
+        }
+        out[n] = 0x0a;
+        n += 1;
+        from = next;
+    }
+    var whole = n; // to the end of the last line that fits
+    var next = from;
+    while (next < g.end && n < len) {
+        out[n] = g.text[at(next)];
+        n += 1;
+        next += 1;
+        if (out[n - 1] == 0x0a) {
+            whole = n;
+            from = next;
+        }
+    }
+    place.write(from);
+    return whole;
+}
+
+// ---- /dev/audit ----
+
+/// An open begins at the oldest record there is; its place is its own.
+/// Safety: `f` is the file being opened.
+@callback
+unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let at = kmalloc(8, KMEM_ZERO);
+    if (at.isNull()) {
+        return -ENOMEM;
+    }
+    let opened = Ptr.toBorrowMut(f);
+    opened.priv = at;
+    return 0;
+}
+
+/// Safety: `f` is closed for the last time.
+@callback
+unsafe fn release(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let closed = Ptr.toBorrowMut(f);
+    kfree(closed.priv);
+    closed.priv = 0 as *mut void;
+}
+
+/// Whole records after those already read; 0 when there are none yet. Two threads that read one open file at a time
+/// may each get the same records.
+/// Safety: `buf` holds `len` bytes.
+@callback
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = off;
+    if (len < LINE) {
+        return -EINVAL as i64; // a record might not fit
+    }
+    return truncate<i64>(read(Ptr.toBorrow(f as *file).priv as *mut u64, buf as *mut CChar, len));
+}
+
+/// Safety: the ops table's: refused.
+@callback
+unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 => -EINVAL as i64;
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: open, release: release, read_file: readFile, write_file: writeFile, open_priv: PRIV_SYS_ADMIN,
+};
+
+/// Makes /dev/audit, mode 0400, opened with PRIV_SYS_ADMIN.
+/// Safety: boot, thread context.
+@export("audit_init")
+unsafe fn init() {
+    let rc = ramfs_mkchr(
+        "/dev/audit\0".ptr as *CChar, 0x100, borrow OPS as *chrdev_ops, 0 as *mut void, 0 as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        klog(truncate<u32>(KLOG_ERROR), "audit: /dev/audit: %d\0".ptr as *CChar, rc);
+    }
+}

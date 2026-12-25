@@ -22,7 +22,7 @@ extern "C" {
     static GPT_TYPE_COSMO_ROOT: [u8; 16];
 }
 
-@header("kernel/vfs.h", "kernel/bootfs.h")
+@header("kernel/vfs.h", "kernel/bootfs.h", "kernel/fat.h")
 extern "C" {
     struct fs_type;
     struct mount;
@@ -30,6 +30,8 @@ extern "C" {
     static mut RAMFS_FS_TYPE: fs_type;
     @cname("procfs_fs_type")
     static mut PROCFS_FS_TYPE: fs_type;
+    @cname("fat_fs_type")
+    static mut FAT_FS_TYPE: fs_type;
     fn vfs_register_fs(fs: *mut fs_type) -> i32;
     fn vfs_mount_root(fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32;
     fn vfs_mount_internal(fsname: *CChar, out: *mut *mut mount) -> i32;
@@ -119,6 +121,9 @@ unsafe fn initC() {
     if (vfs_register_fs(borrow mut PROCFS_FS_TYPE as *mut fs_type) != 0) {
         panic("bootfs: cannot register procfs\0".ptr as *CChar);
     }
+    if (vfs_register_fs(borrow mut FAT_FS_TYPE as *mut fs_type) != 0) {
+        panic("bootfs: cannot register vfat\0".ptr as *CChar);
+    }
     cosmofs_init();
     // The live root, always: a ramfs holding the boot archive. A disk root replaces it later, from init, never from
     // here.
@@ -175,7 +180,10 @@ unsafe fn rootDeviceC(out: *mut CChar, len: usize) -> i32 {
         if (rc < 0) { return rc; }
     } else if (startsWith(s, "PARTUUID=")) {
         var uuid: [u8; 16] = [0; 16];
-        if (s.length - 9 != 36 || !gpt_guid_parse((specPtr() as *u8).offset(9) as *CChar, borrow mut uuid[0] as *mut u8)) {
+        if (s.length - 9 != 36 || !gpt_guid_parse(
+            (specPtr() as *u8).offset(9) as *CChar,
+            borrow mut uuid[0] as *mut u8,
+        )) {
             return -EINVAL;
         }
         bd = blk_find_partuuid(borrow uuid[0] as *u8);
@@ -221,15 +229,13 @@ unsafe fn disksReadyC() {
     } else if (r == -EINVAL) {
         klog(
             truncate<u32>(KLOG_ERROR),
-            "root: root=%s is neither boot-disk, PARTUUID=<guid> nor a device name; init stays on the live root\0".ptr
-                as *CChar,
+            "root: root=%s is neither boot-disk, PARTUUID=<guid> nor a device name; init stays on the live root\0".ptr as *CChar,
             specPtr(),
         );
     } else if (r == -EEXIST) {
         klog(
             truncate<u32>(KLOG_ERROR),
-            "root: root=boot-disk: the boot disk has more than one CosmoOS root partition; init stays on the live root\0"
-                .ptr as *CChar,
+            "root: root=boot-disk: the boot disk has more than one CosmoOS root partition; init stays on the live root\0".ptr as *CChar,
         );
     } else if (equals(spec(), "boot-disk")) {
         info("root: root=boot-disk: the boot disk has no CosmoOS root partition; the live root stays\0".ptr as *CChar);

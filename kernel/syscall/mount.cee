@@ -2,6 +2,12 @@
 // native calls mount, umount and switch_root, and syscall_mount and syscall_umount, which the Linux door shares
 // (syscall.h). native.c's table names the calls.
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+    fn audit_note(what: *CChar, on: *CChar, outcome: *CChar);
+}
+
 @header(
     "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mountns.h", "kernel/process.h",
     "kernel/string.h", "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h", "uapi/cosmo/syscall.h",
@@ -77,6 +83,16 @@ unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *sysca
 /// Safety: in a thread with credentials.
 unsafe fn mayMount() -> bool => cred_has(cred_current(), PRIV_MOUNT);
 
+/// An entry's check, before there is a path to name: a refusal is recorded here, a use where the work is done.
+/// Safety: as mayMount.
+unsafe fn mayEnter(what: *CChar) -> bool {
+    let may = mayMount();
+    if (!may) {
+        audit_note(what, 0 as *CChar, "refused\0".ptr as *CChar);
+    }
+    return may;
+}
+
 /// A path from user memory into `buf` (VFS_PATH_MAX bytes); an empty one is -ENOENT.
 /// Safety: `buf` holds VFS_PATH_MAX bytes.
 unsafe fn getPath(uptr: u64, buf: *mut CChar) -> i32 {
@@ -92,7 +108,7 @@ unsafe fn getPath(uptr: u64, buf: *mut CChar) -> i32 {
 /// Safety: in a process's thread; the strings are terminated.
 @export("syscall_mount")
 unsafe fn syscallMount(device: *CChar, target: *CChar, fstype: *CChar, flags: u32) -> i32 {
-    if (!mayMount()) {
+    if (!cred_use(PRIV_MOUNT, "mount\0".ptr as *CChar, target)) {
         return -EPERM;
     }
     var bd = 0 as *mut blkdev;
@@ -126,7 +142,7 @@ unsafe fn syscallMount(device: *CChar, target: *CChar, fstype: *CChar, flags: u3
 /// Safety: in a process's thread; `target` is terminated.
 @export("syscall_umount")
 unsafe fn syscallUmount(target: *CChar, flags: u32) -> i32 {
-    if (!mayMount()) {
+    if (!cred_use(PRIV_MOUNT, "umount\0".ptr as *CChar, target)) {
         return -EPERM;
     }
     let cwd = process_cwd_get();
@@ -140,11 +156,12 @@ unsafe fn syscallUmount(target: *CChar, flags: u32) -> i32 {
 /// Safety: the dispatcher's.
 @export("sys_mount")
 unsafe fn mountCall(a: *mut syscall_args) -> i64 {
-    if (!mayMount()) {
+    if (!mayEnter("mount\0".ptr as *CChar)) {
         return -EPERM as i64;
     }
     let cflags = truncate<u32>(arg(a, 3));
-    if ((cflags & ((COSMO_MOUNT_RDONLY | COSMO_MOUNT_SCRATCH | COSMO_MOUNT_GROW | COSMO_MOUNT_NOBUDGET) ^ 0xFFFFFFFF)) != 0) {
+    if ((cflags &
+        ((COSMO_MOUNT_RDONLY | COSMO_MOUNT_SCRATCH | COSMO_MOUNT_GROW | COSMO_MOUNT_NOBUDGET) ^ 0xFFFFFFFF)) != 0) {
         return -EINVAL as i64; // an unknown flag bit: see sys_mmap
     }
     let flags = (if ((cflags & COSMO_MOUNT_RDONLY) != 0) MOUNT_RDONLY else 0) |
@@ -183,7 +200,7 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("sys_umount")
 unsafe fn umountCall(a: *mut syscall_args) -> i64 {
-    if (!mayMount()) {
+    if (!mayEnter("umount\0".ptr as *CChar)) {
         return -EPERM as i64;
     }
     let flags = truncate<u32>(arg(a, 1));

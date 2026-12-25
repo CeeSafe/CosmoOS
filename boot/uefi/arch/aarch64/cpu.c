@@ -54,6 +54,28 @@ uint64_t cpu_el2_stub(void)
     return g_el2_stub;
 }
 
+bool cpu_random(uint64_t *out)
+{
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+    if ((isar0 >> 60) == 0)
+        return false;
+    for (int i = 0; i < 10; i++) {   /* it may have none ready */
+        uint64_t ok;
+        __asm__ volatile("mrs %0, S3_3_C2_C4_0; cset %1, ne" : "=r"(*out), "=r"(ok) : : "cc");   /* RNDR */
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+uint64_t cpu_counter(void)
+{
+    uint64_t v;
+    __asm__ volatile("isb; mrs %0, CNTVCT_EL0" : "=r"(v));
+    return v;
+}
+
 bool cpu_prepare(void)
 {
     uint64_t el = read_sysreg_current_el();

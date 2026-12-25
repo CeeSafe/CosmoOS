@@ -104,6 +104,28 @@ extern "C" {
     struct cosmo_netctl_neigh {
         addr: u32;
     }
+    struct cosmo_netctl_net6_list {
+        version: u16;
+        addr_count: u16;
+        route_count: u16;
+        neigh_count: u16;
+        dns_count: u16;
+    }
+    struct cosmo_netctl_addr6;
+    struct cosmo_netctl_route6;
+    struct cosmo_netctl_neigh6;
+    struct cosmo_netctl_dns6;
+    struct cosmo_netctl_ip6_list {
+        version: u16;
+        rule_count: u16;
+        flow_count: u16;
+    }
+    struct cosmo_netctl_filter6 {
+        version: u16;
+    }
+    struct cosmo_netctl_flow6 {
+        proto: u8;
+    }
 
     fn nettest_tap_create(name: *CChar, ip: u32, mask: u32, mac: *u8) -> *mut tap;
     fn nettest_tap_destroy(t: *mut tap);
@@ -150,7 +172,7 @@ const TH_SYN: u8 = 0x02;
 const TH_ACK: u8 = 0x10;
 const NAT_QUOTA_PER_GUEST: u16 = 32;
 const NAT_TIMEOUT_TCP_MS: u32 = 30 * 1000;
-const NETCTL_VERSION: u16 = 8;
+const NETCTL_VERSION: u16 = 10;
 const NETCTL_FORWARD_ADD: u16 = 1;
 const NETCTL_FORWARD_DEL: u16 = 2;
 const NETCTL_PROTO_TCP: u8 = 6;
@@ -257,14 +279,14 @@ unsafe fn ifsOff(buf: *u8, pfRules: u32) -> usize {
     return off + layoutOf<cosmo_netctl_lease_list>().size + (ll.count as usize) * layoutOf<cosmo_netctl_lease>().size;
 }
 
-/// The byte length the whole snapshot should have: the seven sections, each section's count read from its own header,
-/// each header's version checked; -1 when one is not this version.
+/// Where the IPv6 firewall's section (version 9) starts, 0 when a header before it is not this version: after the
+/// interfaces, the routes and the neighbours.
 /// Safety: as flowsOff.
-@export("nettest_netctl_snapshot_len")
-unsafe fn snapshotLen(buf: *u8, pfRules: u32) -> i64 {
+@export("nettest_netctl_ip6_off")
+unsafe fn ip6Off(buf: *u8, pfRules: u32) -> usize {
     let ll = header(buf.add(leasesOff(buf, pfRules)));
     if (ll.version != NETCTL_VERSION) {
-        return -1;
+        return 0;
     }
     var off = ifsOff(buf, pfRules);
     let ih = header(buf.add(off));
@@ -273,9 +295,32 @@ unsafe fn snapshotLen(buf: *u8, pfRules: u32) -> i64 {
     off += layoutOf<cosmo_netctl_route_list>().size + (rh.count as usize) * layoutOf<cosmo_netctl_route>().size;
     let nh = header(buf.add(off));
     off += layoutOf<cosmo_netctl_neigh_list>().size + (nh.count as usize) * layoutOf<cosmo_netctl_neigh>().size;
-    if (ih.version != NETCTL_VERSION || rh.version != NETCTL_VERSION || nh.version != NETCTL_VERSION) {
+    return if (ih.version == NETCTL_VERSION && rh.version == NETCTL_VERSION && nh.version == NETCTL_VERSION) off else 0;
+}
+
+/// The byte length the whole snapshot should have: the nine sections, each section's count read from its own header,
+/// each header's version checked; -1 when one is not this version.
+/// Safety: as flowsOff.
+@export("nettest_netctl_snapshot_len")
+unsafe fn snapshotLen(buf: *u8, pfRules: u32) -> i64 {
+    var off = ip6Off(buf, pfRules);
+    if (off == 0) {
         return -1;
     }
+    let six = Ptr.toBorrow(buf.add(off) as *cosmo_netctl_ip6_list);
+    off += layoutOf<cosmo_netctl_ip6_list>().size + (six.rule_count as usize) * layoutOf<cosmo_netctl_filter6>().size +
+        (six.flow_count as usize) * layoutOf<cosmo_netctl_flow6>().size;
+    if (six.version != NETCTL_VERSION) {
+        return -1;
+    }
+    let net = Ptr.toBorrow(buf.add(off) as *cosmo_netctl_net6_list);
+    if (net.version != NETCTL_VERSION) {
+        return -1;
+    }
+    off += layoutOf<cosmo_netctl_net6_list>().size + (net.addr_count as usize) * layoutOf<cosmo_netctl_addr6>().size +
+        (net.route_count as usize) * layoutOf<cosmo_netctl_route6>().size +
+        (net.neigh_count as usize) * layoutOf<cosmo_netctl_neigh6>().size +
+        (net.dns_count as usize) * layoutOf<cosmo_netctl_dns6>().size;
     return truncate<i64>(off);
 }
 

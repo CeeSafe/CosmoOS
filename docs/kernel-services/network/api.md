@@ -370,8 +370,9 @@ interface) and packets not for us (`rx_not_for_us`); dispatch on the
 protocol to `icmp_input`/`icmpv6_input`, `udp_input`, `tcp_input`
 (the transport gets `m->data` at its header plus a pointer to the IP
 header still in the buffer); an unknown protocol on a unicast v4
-packet earns "protocol unreachable". IPv6 extension headers are not
-parsed (`rx_unknown_proto`).
+packet earns "protocol unreachable". IPv6's extension headers are read
+first, its fragments held the same way (`ipv6_reassemble`), and an unknown
+protocol, or a header this host cannot use, earns a parameter problem.
 
 **`int ipv4_output(m, src, dst, proto, ttl)`**, **`int ipv6_output(m, src, dst, proto, hoplimit)`**
 Thread context, `m->data` at the transport header; takes the packet.
@@ -396,8 +397,8 @@ received, the datagrams put together, and those dropped or timed out.
 
 **`uint32_t ipv4_source_for(dst)`, `void ipv6_source_for(dst, src)`**
 Source address selection: the loopback address for loopback
-destinations, the default interface's address (link-local for v6)
-otherwise, 0/unspecified when there is none. **`ipv4_route(dst)`,
+destinations, the address of the route's interface otherwise (for v6 the best
+of several, `addr6_source`), 0/unspecified when there is none. **`ipv4_route(dst)`,
 `ipv6_route(dst)`**: the interface a destination leaves through, or
 NULL. Any context.
 
@@ -432,7 +433,23 @@ observer `fn(src, id, seq)` for incoming echo replies (tests);
 
 **`void icmpv6_input(nif, m, ip6)`** Worker only: checksum (mandatory),
 echo request/reply, NS/NA (hop limit must be 255) to `nd_input_ns` /
-`nd_input_na`.
+`nd_input_na`, errors about this host's own packets to `udp_error_notify` or,
+for packet too big, `tcp_pmtu_notify` and the path MTU cache. In CeeSafe only
+(`icmp6.cee`): `icmpv6_send_error(nif, orig, kind, code, last)` tells the
+sender of `orig`, which stays the caller's, and `ipv6_pmtu_learnt(dst)` is the
+cache's word on a destination, 0 for none.
+
+**IPv6 addresses and routes** (`addr6.cee`, called from CeeSafe only; any
+context but the advertisement's, which is the worker's). `addr6_owns(a)`: an
+address in use here. `addr6_route(dst, hop)`: the interface's index, 0 for no
+route, and the next hop. `addr6_source(index, dst, out)`. `addr6_link_mtu(index)`:
+what a router said, or 0. `addr6_set_address(nif, addr, prefix, add)`,
+`addr6_set_route(nif, dst, prefix, gateway, add)` (0, `-EINVAL`, `-EEXIST`,
+`-ENOENT`, `-ENOSPC`) and `addr6_set_auto(nif, on)` are IP6_SET's.
+`addr6_start(nif)` and `addr6_forget(index, everything)` are the registry's, for
+an interface that comes up, goes down or goes; `addr6_age(now)` is the worker's
+second. The listings (`addr6_list_addresses`, `_routes`, `_servers`, `nd_list`)
+fill netctl's records.
 
 **Neighbour discovery**: `nd_init`, **`int nd_resolve(nif, ip, mac, m)`**
 (same contract as `arp_resolve`: multicast destinations resolve to
@@ -466,6 +483,12 @@ pcb list under the UDP spinlock; port 0 picks an ephemeral port.
 with an equal or wildcard address), `-EADDRNOTAVAIL` (an address we
 do not own). Any context. **`void udp_unbind(pcb)`** removes it and
 drains the queue.
+
+**`int udp_connect(pcb, remote)`** (`udp.cee`, for `ksock_connect`) sets the peer,
+and gives a pcb without a port one. `-ENETUNREACH`, with nothing changed, when the
+pcb has no address of its own and there is no way to `remote`.
+**`void udp_local(pcb, out)`** is `getsockname`: a connected pcb without an address of
+its own says the one its datagrams leave from now. Any context.
 
 **`int udp_sendto(pcb, data, len, to)`** Builds a datagram (binding an
 ephemeral port first when unbound), computes the checksum (generated
@@ -759,7 +782,7 @@ otherwise); write shutdown on a connected stream queues a FIN; wakes
 every waiter.
 
 **`int ksock_getsockname(s, out)`** Always succeeds (port 0 when
-unbound). **`int ksock_getpeername(s, out)`** `-ENOTCONN` unless
+unbound; a connected datagram socket's is `udp_local`'s). **`int ksock_getpeername(s, out)`** `-ENOTCONN` unless
 connected.
 
 **`void ksock_set_nonblock(s, on)`, `unsigned ksock_ready(s)`** Switch
@@ -983,6 +1006,23 @@ link-local address, eight counters; 120 bytes), a
 `COSMO_NETCTL_NEIGH_INCOMPLETE` or `_REACHABLE`; 20 bytes). Bounds
 `COSMO_NETCTL_MAX_IFS` (32, `NETIF_MAX`), `_MAX_ROUTES` (33), `_MAX_NEIGH` (64), in
 `COSMO_NETCTL_SNAPSHOT_MAX`. `ip` reads them (docs/userland).
+
+**netctl version 9**: `COSMO_NETCTL_FILTER6_ADD` (7) and `_FILTER6_DEL` (8),
+each one `struct cosmo_netctl_filter6` (48 bytes: direction `FROM_UPLINK` or
+`OUTPUT`, protocol with `COSMO_NETCTL_PROTO_ICMPV6`, prefixes of 0 to 128, two
+16-byte addresses, the rest as `struct cosmo_netctl_filter`), refused as
+FILTER_ADD's is. Last in the snapshot, a `struct cosmo_netctl_ip6_list`
+(`rule_count`, `flow_count`), the rules in the same struct, `at_index` their
+place among all of the host's, and the flows (`struct cosmo_netctl_flow6`, 44
+bytes). `vmctl filter` and `vmctl flows` read and write them.
+
+**`fw_input_verdict6(nif, m, src, dst, proto, at)`,
+`fw_host_verdict6(m, src, dst, proto, at)`,
+`fw_output_verdict6(out_flags, m, src, dst, proto)`** (`fw.h`): the three
+chains' verdicts on an IPv6 datagram whose transport header starts at `at`;
+`fw_host_flow6_of` and `fw_host_record6` record what the host opened, and
+`fw_rule6_add`, `_del`, `_list` and `fw_flow6_list` are the rules and flows
+with IPv6 addresses. Contexts and locks as the IPv4 calls'.
 
 ## Boot parameters (`kernel/include/kernel/fwcfg.h`, `kernel/include/arch/fwcfg.h`)
 

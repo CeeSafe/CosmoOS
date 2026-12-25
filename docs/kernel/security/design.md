@@ -375,6 +375,60 @@ way to read the current mask back, and any notification to another
 process (seccomp's user notification), which needs a supervisor this
 system does not have.
 
+**A Linux program has Linux's filters** (`kernel/syscall/seccomp.cee`;
+[Linux personality](../../compat/linux/design.md#filters-a-program-puts-on-itself)),
+because its sandbox was written for them. They see a call's arguments, and
+the objection above still holds: they see the six registers, which are fixed
+by then, and never what a pointer points to, which is why such a sandbox
+refuses `openat` whole and has another process open files. They are asked
+before this mask, of every number, and neither loosens the other. Whatever is
+installed is kept through `fork`, new threads and `exec`, and a filtered
+thread cannot run a program of the other personality, whose numbers its
+filter was not written for.
+
+## 1g. The audit log
+
+What a privilege was used for, and what was refused, one line of text each
+(`kernel/process/audit.cee`, its C interface generated as `audit_types.h`):
+
+    mount[212] uid 0: mount /data
+    mount[340] uid 1000: mount: refused
+    sshd-session[91] uid 1000: took this uid, was 0
+
+**What is recorded.** An operation that asks for a privilege and changes the
+machine calls `cred_use(priv, what, on)` where it called
+`cred_has(cred_current(), priv)`: the answer is the same, and the act is on
+record, or its refusal. These are mounting and unmounting, `sysctl` writes,
+the host name, the system clock and the hardware's, `reboot`, the network's
+configuration (`tapctl`, the interface, route and neighbour ioctls), ports
+below 1024, opening `/dev/blkctl` and `/dev/fsctl`, and writing or
+formatting a disk. Beside them: a process whose real or effective uid
+becomes another, a change of uid that is refused, and a signal that is
+refused. An entry that refuses before it has read its path records the act
+without one.
+
+What decides only what is shown (another user's processes in `/proc`), a
+file refused by its mode, and the override of file permissions are not
+recorded: there are too many of them, and they would bury the rest. The
+kernel's own threads are not either.
+
+**The ring.** The records are 16 KiB in the kernel, apart from its log: that
+one is on the console, and any program may write to it. A control character
+in a name is written as `?`, so no file or program name can end a record or
+begin another. The same act of the same process is told once in ten seconds;
+different ones are held to 32 at once and eight a second after that. The next
+record says how many were left out before it.
+
+**Reading it.** `/dev/audit` is root's (0400) and takes `PRIV_SYS_ADMIN` to
+open. A read gives whole records after those already read, and nothing when
+there are none; a reader that falls behind the ring is told how much it
+lost. `klogd` keeps them, with the time, in `/var/log/audit`
+(docs/userland/design.md, "syslogd").
+
+**What it is not.** Whoever holds `PRIV_SYS_ADMIN` can write the file, and a
+process killed with it takes at most two seconds of records along. It says
+what was asked, not whether the operation then succeeded.
+
 ## 2. Resource limits
 
 `struct rlimits` is one 64-bit value per resource, inherited by copy at
@@ -460,7 +514,7 @@ every page until the last close (finding #24).
 ## 4. What this is not
 
 No namespaces, no per-handle rights beyond READ/WRITE, no rights
-reduction on `dup`, no audit log, no per-uid aggregate memory
+reduction on `dup`, no per-uid aggregate memory
 accounting (limits are per process; a user with many processes is
 bounded by `NPROC × MEM`). Each is a future subsystem with this
 milestone's `struct rlimits`, `SETCRED` and the single privilege

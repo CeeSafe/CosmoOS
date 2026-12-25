@@ -43,7 +43,6 @@
 static struct kmem_cache *g_process_cache;
 
 /* Defined with the other syscall-filter helpers, below. */
-static void inherit_syscall_mask(struct process *p, struct process *parent);
 static LIST_HEAD(g_processes);
 
 static spinlock_t g_process_table_lock = SPINLOCK_INIT("process_table");
@@ -998,7 +997,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
      * would make the filter one spawn away from meaningless
      * (docs/kernel/security/design.md §1f).
      */
-    inherit_syscall_mask(p, parent);
+    process_inherit_syscall_mask(p, parent);
 
     /* And the name it reads for the machine, the same way. */
     if (attr && attr->utsns) {
@@ -1200,7 +1199,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
-    inherit_syscall_mask(p, parent);
+    process_inherit_syscall_mask(p, parent);
     p->dumpable = __atomic_load_n(&parent->dumpable, __ATOMIC_RELAXED);
 }
 
@@ -1262,6 +1261,7 @@ int process_fork(const struct process_fork_args *a, struct process **out)
     t->init_regs = regs;
     t->tls_base = a->tls;
     t->sig_blocked = cur->sig_blocked;
+    seccomp_inherit(t, cur);
     t->altstack = cur->altstack;
     t->set_child_tid = a->set_child_tid;
     arch_fpu_inherit(t);
@@ -1451,6 +1451,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
  * process's that it was woken for is another thread's now. */
 static void leaving_locked(struct process *p, struct thread *self)
 {
+    seccomp_free(thread_current());
     if (p->nr_live > 0)
         p->nr_live--;
     uint64_t left = p->sig_shared_pending & ~self->sig_blocked;
@@ -1576,6 +1577,7 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
      * never towards `nr_stopped`, so the process would never be *fully*
      * stopped and a parent's waitpid(WUNTRACED) would wait for ever. */
     t->sig_must_stop = p->stopped;
+    seccomp_inherit(t, cur);
     thread_set_nice(t, p->nice);
     list_push_back(&p->threads, &t->proc_link);
     p->nr_threads++;
@@ -2266,71 +2268,6 @@ struct process *process_current(void)
  * reach, which is exactly the reasoning that produces such bugs, so it
  * is refused rather than assumed away.
  */
-/*
- * Whether `p`'s syscall filter forbids handing it to a child of the
- * other personality. A mask is bits indexed by system call number, and
- * the two personalities number differently -- bit 3 is one call in one
- * and another call in the other -- so carrying the bits across would
- * both allow calls the parent had denied and kill the child for calls
- * the parent allowed. There is no translation between the two
- * numberings and inventing one would be guesswork, so a filtered
- * process simply cannot start a program of the other kind.
- */
-/* Caller holds p->lock. */
-static bool filter_in_force(const struct process *p)
-{
-    for (unsigned i = 0; i < COSMO_SYSCALL_MASK_WORDS; i++)
-        if (p->syscall_mask[i] != ~0ull)
-            return true;
-    return false;
-}
-
-bool process_filter_blocks_personality(struct process *p, bool child_is_native)
-{
-    if ((p->pers == &personality_native) == child_is_native)
-        return false;
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    bool filtered = filter_in_force(p);
-    spin_unlock_irqrestore(&p->lock, s);
-    return filtered;
-}
-
-/*
- * The child's mask, decided and taken in one hold of the parent's lock.
- * Both halves have to be under it together: whether a filter is in
- * force decides which branch runs, so reading that separately lets an
- * install land in between and the child start unrestricted after a
- * filter its parent had already finished installing.
- */
-static void inherit_syscall_mask(struct process *p, struct process *parent)
-{
-    if (parent == NULL) {
-        memset(p->syscall_mask, 0xff, sizeof(p->syscall_mask));
-        return;
-    }
-    arch_irq_state_t s = spin_lock_irqsave(&parent->lock);
-    if (p->pers == parent->pers) {
-        memcpy(p->syscall_mask, parent->syscall_mask, sizeof(p->syscall_mask));
-    } else if (!filter_in_force(parent)) {
-        /* No filter to carry. Every Linux program started by native
-         * init takes this path. */
-        memset(p->syscall_mask, 0xff, sizeof(p->syscall_mask));
-    } else {
-        /*
-         * A filtered parent and a child of the other personality.
-         * process_spawn refuses this with -EPERM, but its check and
-         * this are not one step, so a sibling thread can install a
-         * filter in between. The bits would mean different calls here
-         * than where they were written, so the child gets nothing --
-         * only the calls its personality always allows, which lets it
-         * exit and nothing else. Never the parent's bits, and never
-         * all-ones, which would widen.
-         */
-        memset(p->syscall_mask, 0, sizeof(p->syscall_mask));
-    }
-    spin_unlock_irqrestore(&parent->lock, s);
-}
-
 int process_domain_alloc(uint32_t *out)
 {
     static uint32_t next_domain = 1;

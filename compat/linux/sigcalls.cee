@@ -10,6 +10,11 @@
 // extern block); a struct arch_user_regs, an x86-64 frame and its ucontext are locals of words, sized by the C
 // compiler too, seen through the imported structs. Each architecture's frame code is its build's alone (`@cfg`).
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn audit_signal_refused(target: *process);
+}
+
 @header(
     "arch/mmu.h", "arch/user.h", "kernel/errno.h", "kernel/page.h", "kernel/process.h", "kernel/random.h",
     "kernel/signal.h", "kernel/syscall.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vmm.h", "kernel/wait.h",
@@ -201,6 +206,7 @@ extern "C" {
     const SIGSRC_KERNEL: u32 = 3;
     const SIGSRC_CHILD: u32 = 4;
     const SIGSRC_TIMER: u32 = 5;
+    const SIGSRC_SECCOMP: u32 = 6;
     const SA_ONSTACK: u64 = 0x08000000;
     const SA_RESTORER: u64 = 0x04000000;
     const SIGSEGV: i32 = 11;
@@ -602,6 +608,7 @@ unsafe fn sendToProcess(target: *mut process, sig: i32, src: u32) -> i64 {
         return -ESRCH as i64;
     }
     if (!process_may_signal(cur as *process, target as *process, sig)) {
+        audit_signal_refused(target as *process);
         return -EPERM as i64;
     }
     if (sig == 0) {
@@ -684,6 +691,7 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
 unsafe fn sendToThread(target: *mut process, tid: u32, sig: i32) -> i64 {
     let cur = process_current();
     if (!process_may_signal(cur as *process, target as *process, sig)) {
+        audit_signal_refused(target as *process);
         return -EPERM as i64;
     }
     let t = process_find_thread(target, tid);
@@ -844,6 +852,13 @@ fn fillSiginfo(info: borrow Info) -> SigInfo {
         si.u[1] = truncate<u32>(info.status);
         si.u[2] = truncate<u32>(info.faultAddr);
         si.u[3] = truncate<u32>(info.faultAddr >> 32);
+    } else if (info.source == SIGSRC_SECCOMP) {
+        si.code = truncate<i32>(info.code); // SYS_SECCOMP
+        si.errno = info.status;
+        si.u[0] = truncate<u32>(info.faultAddr); // the call's address, its number, the processor's name for filters
+        si.u[1] = truncate<u32>(info.faultAddr >> 32);
+        si.u[2] = info.senderPid;
+        si.u[3] = info.senderUid;
     }
     return si;
 }

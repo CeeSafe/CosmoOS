@@ -18,6 +18,15 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 
+void *memmove(void *dst, const void *src, size_t n)
+{
+    if ((uintptr_t)dst - (uintptr_t)src >= n)   /* forward is safe: before it, or past its end */
+        return memcpy(dst, src, n);
+    for (size_t i = n; i-- > 0;)
+        ((volatile uint8_t *)dst)[i] = ((const uint8_t *)src)[i];
+    return dst;
+}
+
 void *memset(void *dst, int c, size_t n)
 {
     uint8_t *d = dst;

@@ -29,9 +29,10 @@ Everything here is **internal kernel ABI**.
   image from there. `vmm_init` copies it into
   `kernel_space.near_lo/near_hi`.
 - **AArch64**: `lo` = `__kernel_end` rounded up to 2 MiB, `hi` =
-  `0xFFFFFFFF80000000 + 120 MiB`; every module is within ±128 MiB of every
-  kernel export (`R_AARCH64_CALL26`). x86-64: `0xFFFFFFFF88000000`–
-  `0xFFFFFFFFFF000000`.
+  `__kernel_start + 120 MiB`; every module is within ±128 MiB of every
+  kernel export (`R_AARCH64_CALL26`). x86-64: `__kernel_start + 128 MiB`–
+  `0xFFFFFFFFFF000000`. Both follow the image, which the loader slides at
+  each boot (`docs/boot/design.md`, "The kernel's address").
 - **Outputs**: page aligned, `lo < hi`.
 
 ---

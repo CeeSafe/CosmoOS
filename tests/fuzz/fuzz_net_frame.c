@@ -636,8 +636,11 @@ static bool refused_udp(const struct fz_netif *f, unsigned before)
     uint32_t n = f->last_refused_len;
     if (n >= NP_ETH + NP_IPV4 && np_get16(r + 12) == ETH_P_IP)
         return r[NP_ETH + 9] == IPPROTO_UDP;
-    if (n >= NP_ETH + NP_IPV6 && np_get16(r + 12) == ETH_P_IPV6)
+    if (n >= NP_ETH + NP_IPV6 && np_get16(r + 12) == ETH_P_IPV6) {
+        if (r[NP_ETH + 6] == NP_FRAGMENT6 && n > NP_ETH + NP_IPV6)
+            return r[NP_ETH + NP_IPV6] == IPPROTO_UDP;   /* one longer than the link takes went in fragments */
         return r[NP_ETH + 6] == IPPROTO_UDP;
+    }
     return false;
 }
 

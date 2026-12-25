@@ -729,6 +729,8 @@ bool netif_owns_ipv4(uint32_t addr)
     return false;
 }
 
+bool addr6_owns(const struct in6_addr *a);   /* addr6.cee's, which only CeeSafe calls */
+
 bool netif_owns_ipv6(const struct in6_addr *a)
 {
     if (in6_is_loopback(a))
@@ -736,7 +738,7 @@ bool netif_owns_ipv6(const struct in6_addr *a)
     for (unsigned i = 0; i < g_nifs; i++)
         if (in6_equal(&g_ifs[i]->nif.ip6_ll, a))
             return true;
-    return false;
+    return addr6_owns(a);
 }
 
 int netif_transmit(struct netif *nif, struct mbuf *m)

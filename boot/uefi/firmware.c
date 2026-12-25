@@ -55,21 +55,12 @@ static void fw_time(struct cosmoboot_info *info)
 
 static void fw_seed(struct cosmoboot_info *info)
 {
-    EFI_GUID guid = EFI_RNG_PROTOCOL_GUID;
-    EFI_RNG_PROTOCOL *rng = NULL;
-    EFI_STATUS st = g_bs->LocateProtocol(&guid, NULL, (void **)&rng);
-    if (EFI_ERROR(st) || rng == NULL) {
-        lputs("firmware: no EFI_RNG_PROTOCOL: no seed\n");
-        return;
-    }
-    /* The firmware's network timers ask the same device, and edk2's driver for it waits for ever for the outer of two
-     * requests at once: they are held off (docs/testing/flakes.md, "The kernel stopped in the firmware's RNG call"). */
-    UINTN level = g_bs->RaiseTPL(16);
-    st = rng->GetRNG(rng, NULL, COSMOBOOT_FW_SEED_MAX, info->fw_seed);
-    g_bs->RestoreTPL(level);
+    EFI_STATUS st = loader_take_seed(info->fw_seed);   /* asked for when the kernel's address was picked */
     if (EFI_ERROR(st)) {
-        memset(info->fw_seed, 0, sizeof(info->fw_seed));
-        lprintf("firmware: EFI_RNG_PROTOCOL failed (0x%llx): no seed\n", (unsigned long long)st);
+        if (st == EFI_NOT_FOUND)
+            lputs("firmware: no EFI_RNG_PROTOCOL: no seed\n");
+        else
+            lprintf("firmware: EFI_RNG_PROTOCOL failed (0x%llx): no seed\n", (unsigned long long)st);
         return;
     }
     info->fw_seed_len = COSMOBOOT_FW_SEED_MAX;

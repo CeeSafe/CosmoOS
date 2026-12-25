@@ -142,7 +142,7 @@ request to us or when its entry ages out. ND (`ipv6.c`, `ND_TABLE_SIZE` 32) mirr
 neighbour solicitation/advertisement over ICMPv6 (hop limit 255
 required) and the solicited-node multicast MAC (`33:33:ff:xx:xx:xx`).
 
-### IP (`ipv4.c`, `ipv6.c`; ICMP lives in `ipv4.c`, ICMPv6 and ND in `ipv6.c`)
+### IP (`ipv4.cee`, `ipv6.cee`; ICMP lives in `ipv4.cee`, ICMPv6 in `icmp6.cee`, ND in `nd.cee`)
 
 Input validates version, header length, total length against the mbuf,
 header checksum (v4), hop limit, and destination (our address,
@@ -861,8 +861,101 @@ connection does not vouch for changes nothing, so a blind sender
 cannot lower the MSS of future connections to a destination of its
 choosing for ten minutes. Quotes of other protocols are ignored (no
 consumer of the cache exists for them yet).
-`pmtu_updates` counts accepted messages. IPv6 keeps its minimum-MTU
-behaviour (1280) for now.
+`pmtu_updates` counts accepted messages.
+
+### IPv6's headers, errors and sizes (`ipv6.cee`, `icmp6.cee`)
+
+(`docs/audit/2026-12-23-ipv6-errors-report.md`.)
+
+*Headers between the fixed one and the transport* are read by one decoder
+(`netparse_ipv6_chain`) before the firewall is asked, so its rules see the
+transport wherever it is. A hop-by-hop header is taken only first, options are
+stepped over or refused as their numbers say, a routing header with hops left
+is refused (this host routes for nobody, and type 0 is withdrawn). At most
+eight of them within the packet's first 1,024 bytes; more is dropped in
+silence, as is a header that is cut short.
+
+*Fragments* wait in `ipfrag.cee` with IPv4's rules, in a table of their own:
+sixteen datagrams, 64 pieces each, thirty seconds, an overlap drops all of it.
+What comes back is the fixed header and what had been cut, as if nothing had
+been between them. A fragment that is a whole packet waits for nobody.
+
+*Errors sent* (`icmpv6_send_error`): port unreachable from UDP, and parameter
+problem for a header this host cannot use. Each quotes as much of the packet
+as 1,280 bytes hold, and comes out of the bucket ICMP's errors and echoes
+share. None goes about a packet for a group (an unknown option of the kind
+that asks for it apart) or from no single host, and none about a packet the
+firewall refuses.
+
+*Errors received* count only when they quote a packet of this host's. A
+connected UDP socket takes an unreachable, a time exceeded or a parameter
+problem as its pending error; TCP does not, as for IPv4.
+
+*Packet too big* fills a cache like IPv4's (sixteen destinations, ten minutes).
+TCP must own the quoted segment, exactly as for IPv4. A datagram's quote is
+believed when the socket it names is there: IPv6's routers never cut a packet,
+so a sender that does not listen loses every long datagram. A size under 1,280
+is not believed at all, so a forged one costs its victim little.
+
+*Long datagrams* go out in fragments of the interface's MTU or of what was
+learnt, with a random identification. TCP's segments never do: a segment too
+long comes back as `-EMSGSIZE`, and `tcp_path_mss` starts new connections from
+the cache.
+
+### IPv6 addresses, routes and routers (`addr6.cee`)
+
+(`docs/audit/2026-12-23-ipv6-addresses-report.md`.)
+
+An interface's link-local address stays a field of the interface. Every other
+IPv6 address, and every route and name server, is a row of `addr6.cee`'s
+tables, under one lock (`addr6`, a spinlock taken last), with an interface,
+an origin (a router, or a hand) and an end. The ends are looked at when a row
+is used, so nothing outlives its time because the worker is late; the worker
+(`arp.cee`'s ageing timer, once a second) sweeps.
+
+*A new address* is asked about before it is used (duplicate address
+detection): one solicitation from the unspecified address, and a second of
+silence. Until then nothing is taken for it, sent from it or answered about
+it. A neighbour that answers, or asks the same question, keeps it: the
+address stays listed as a duplicate, unused, until its life ends. An address
+in use is not given up to a word against it, which anyone on the link can
+send. The link-local address is asked about too, and used meanwhile.
+
+*Routers.* An interface that configures itself (`NETIF_AUTOCONF`) asks for
+them within a second of coming up, three times four seconds apart and then
+ever less often, to once an hour, until one answers. An advertisement counts
+when it came over one hop (limit 255) from a link-local address and every
+option in it is whole. Of it are taken: the router, as a default route for
+its lifetime; each prefix, as a route on the link and, when it is 64 bits
+long and says so, an address whose other half is the interface's own; the
+link's MTU, when it is no more than the interface's; and the name servers
+(RFC 8106), for `netcfg`. A prefix's word that an address is over is heeded
+down to two hours and not below, so that a forged one cannot take the
+machine's address away at once (RFC 4862 §5.5.3).
+
+*Bounds.* An interface has four addresses and eight routes from routers, and
+three name servers; the tables hold 24, 32 and 4. A link full of false
+routers fills its own share and no hand's.
+
+*Where a packet goes* (`addr6_route`): the longest prefix, and of two as long
+the one a hand gave. Link-local and multicast destinations go by the default
+interface, as before. *What it says it is from* (`addr6_source`): an address
+of that interface still preferred before one that is not, then the one that
+shares most with the destination; the link-local one for a destination on the
+link, or when there is no other.
+
+*By hand*: `/dev/net/tapctl`'s `COSMO_NETCTL_IP6_SET` (netctl version 10)
+gives and takes an address with its network, or a route, and says whether an
+interface listens to routers; `ip` writes it. Turned off, what routers gave
+goes at once, and it stays off until it is turned on or the machine restarts.
+An interface that goes down loses what routers gave and keeps what a hand did.
+fw_cfg's `opt/cosmo/ipv6`, "off", turns it off for all of them from the start.
+
+Not here: neighbour unreachability detection (an entry ages out in 20 minutes,
+and a neighbour that changes its card before then is lost until it asks),
+redirects, DHCPv6, temporary addresses, a scope id to reach a link-local
+address on an interface other than the default (backlog NET-32), and
+forwarding: this host routes for nobody.
 
 ### An interface's MTU
 
@@ -878,8 +971,7 @@ tells its machines that way, and a machine that does not listen loses every
 full-sized packet it sends.
 
 The field is one atomic word read at each use, so the change takes effect
-with the next packet. IPv4 cuts longer datagrams into fragments, and IPv6
-refuses them with `-EMSGSIZE` as before. New TCP connections take their MSS
+with the next packet. Longer datagrams are cut into fragments. New TCP connections take their MSS
 from the interface of their route, in both directions (`linkMss`). An open
 connection has segments cut for the old MTU, on their way and to be sent
 again. Its next long segment comes back from `ipv4_output` with
@@ -1684,7 +1776,7 @@ egress; the trailing scope and index are recognised by shape, so either order
 reads.
 
 Named and deferred: per-interface chains (a rule naming `eth1` rather than a
-scope); rate-limit and logging targets; IPv6 filtering; full TCP state
+scope); rate-limit and logging targets; full TCP state
 tracking. A verdict TCP's callers can see left this list for a unit of its
 own and is built: see "A refused segment is the connection's business"
 below.
@@ -1702,7 +1794,7 @@ DST[/PREFIX]|any PORT VERDICT [INDEX]`, `policy host world accept|drop`;
 snapshot of another version. No new opcode, no new syscall.
 
 Named and deferred: per-interface host chains (all real links share
-`FROM_UPLINK`); rate-limit and logging targets; IPv6 filtering; full TCP
+`FROM_UPLINK`); rate-limit and logging targets; full TCP
 state tracking; DHCP-client protection, moot until the host has a DHCP
 client. The host's own egress -- and with it the filtering of the host's
 replies to guests -- is the OUTPUT chain, built below.
@@ -1816,7 +1908,44 @@ they are refused, so a retransmission counts again), `out_aborted`,
 
 Named and deferred: a verdict for the *listener* of a refused SYN-ACK, if
 a use for it appears; per-interface chains; rate-limit and logging targets;
-IPv6 filtering; full TCP state tracking in the filter.
+full TCP state tracking in the filter.
+
+**IPv6** (NET-5, `docs/audit/2026-12-23-ipv6-firewall-report.md`). The same
+engine, consulted from `ipv6.cee` where `ipv4.cee` consults it: `INPUT` for
+what a guest's tap delivers to the host, the host chain for a real link's,
+`OUTPUT` for what the host sends out of anything but the loopback. There is no
+FORWARD chain because no IPv6 datagram is forwarded.
+
+- *One representation.* `fw.cee` holds every address as 128 bits, IPv4's as
+  `::ffff:a.b.c.d`, so a rule's prefix, a flow and a lookup are the same code
+  for both. A datagram from the wire whose source or destination is written
+  that way is refused before any chain (`rx_bad_header`), so none is ever
+  taken for the other family's.
+- *What a rule judges.* A rule with addresses judges their family alone. A
+  rule with none (`any` on both sides) judges both: `drop tcp any any 22`
+  closes the port, however it is reached. `icmp` and its types are IPv4's and
+  `icmp6`'s are IPv6's. The defaults are the chain's, for both.
+- *Whose rules may have IPv6 addresses.* The host's. A guest's stay IPv4's: its
+  IPv6 address is one it picks, so the INPUT chain knows it by its tap and
+  judges it by its rules without an address and its default, `DROP`. Before
+  this a guest reached every IPv6 listener of the host's.
+- *What passes no rule.* Router and neighbour discovery (types 133 to 137), as
+  ARP passes none: a rule that stopped it would cut the link, not the traffic.
+  And ICMPv6 errors in (types 1 to 4; RFC 4890, 4.3.1), which are taken only
+  when they quote something this host sent.
+- *State.* The host's own UDP exchanges and echoes are recorded and their
+  answers let in, in the same table and the same share as IPv4's. A refused
+  TCP or UDP datagram is delivered quiet, as IPv4's: nothing answers it, and a
+  connection the host opened goes on.
+- *The link an answer leaves by.* A link-local address means something on its
+  link only, so an echo from one is answered on the interface it came by
+  (`answerRoute`), not on the default one. Before, a guest that pinged the
+  host's link-local address was answered on the host's own network.
+- *The control channel*, version 9: `FILTER6_ADD` and `FILTER6_DEL` carry a
+  `struct cosmo_netctl_filter6`, and the snapshot ends with an IPv6 section,
+  the host's rules with IPv6 addresses and the live IPv6 flows. The host's
+  rules are one ordered list: a rule in the filter section and one in the IPv6
+  section have places in the same numbering.
 
 ## The DHCP client (`dhcp.c`; roadmap M4)
 
@@ -1986,7 +2115,7 @@ interface that is not `lo`, then the added routes whose interface is up.
 The route a listing shows is the route a packet takes.
 
 **`/proc/net`** (`procnet.c`; procfs owns the paths, P4): `dev`, `route`,
-`arp`, `tcp`, `tcp6`, `udp`, `udp6` and `if_inet6` in Linux 6.x's layouts,
+`arp`, `tcp`, `tcp6`, `udp`, `udp6`, `if_inet6` and `ipv6_route` in Linux 6.x's layouts,
 field for field and padded as Linux pads them, because BusyBox parses
 them with `sscanf`. What the stack does not have is written as Linux
 writes its absence: the FIFO, frame, compression, multicast, collision
@@ -2015,8 +2144,9 @@ so before S1, against a write under the socket's mutex alone.)
 **netctl version 8** carries the same listings to native programs: the
 interface, route and neighbour sections after the lease section, and a
 host name in each lease. `/sbin/ip` prints them in iproute2's format. Netlink
-is not added: `ip` is the substitute until it is. IPv6's neighbours and
-routes beyond the link are not listed (there are none of the latter).
+is not added: `ip` is the substitute until it is. Version 10's last section
+has IPv6's addresses, routes, neighbours and routers' name servers, each copied
+in one hold of its table's lock.
 
 ### A static address from user space (roadmap 1.3 R2)
 
@@ -2037,8 +2167,8 @@ mask and gateway as the fw_cfg path does, with its `net:` line, and
 `arp_flush` drops the neighbours learned under the old address or router,
 as a lease's change does. The
 command is PRIV_NET's, like every tapctl write, written whole at its
-struct's size. No record or snapshot changes, so `COSMO_NETCTL_VERSION`
-stays 8; a kernel without the command answers `-EINVAL`.
+struct's size. No record or snapshot changed, so `COSMO_NETCTL_VERSION`
+stayed 8; a kernel without the command answers `-EINVAL`.
 
 ## Autoconfiguring the guest: DHCP and a DNS proxy (`tapsvc.c`; audit unit "autoconfiguring the guest")
 
@@ -2472,6 +2602,6 @@ paths of the calls. Details in `testing.md`.
 ## Future extensibility
 
 Per-CPU receive queues and RSS; RCU routing table; TCP timestamps; `SO_KEEPALIVE` and per-socket keepalive
-parameters; IPv6 path MTU discovery; a `poll`/`select` built on the
+parameters; a `poll`/`select` built on the
 readiness operation; DHCP; DNS resolver in userland; zero-copy receive
 via page cache-style mappings; more NICs.

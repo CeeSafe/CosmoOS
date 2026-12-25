@@ -1146,7 +1146,7 @@ synchronously before it is freed.
 
 ### CPU time
 
-`kernel/process/cpu_account.c`, with the arithmetic and the CPU-time
+`kernel/process/cpu_account.cee`, with the arithmetic and the CPU-time
 timers' state machine in CeeSafe (`kernel/process/cputime.cee`, from which `make cee` generates
 `kernel/process/cputime.c`; the API and structs are
 `kernel/include/kernel/cputime.h`). Roadmap 1.2 A5's first PR;

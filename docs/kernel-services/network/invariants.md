@@ -663,6 +663,31 @@ is refused), and `lxtest`'s protocol checks. Gap: the
 fragmentation-needed copy is not exercised (nothing on loopback sends
 one).
 
+**N33. A datagram's family decides which rules judge it, and nothing of one
+family is taken for the other's.** Addresses are compared as 128 bits, IPv4's
+mapped (`fw.cee`'s `Ip`), and `ipv6_input` refuses a mapped source or
+destination from the wire, so a rule or a flow with addresses matches its own
+family only; a rule with none matches both. Every IPv6 datagram that reaches
+the host from a tap or a real link, and every one the host sends to one, is
+judged, but for discovery (types 133 to 137) and, inward, ICMPv6 errors.
+**Checked by** `test_fw` "fw ipv6" (every prefix length, both ends; the 256
+ICMPv6 types under a default of `DROP`), `test_ipv6` "ipv6 chains" (which
+chain is asked where, and what each answer does) and `net-firewall6`. The
+transport is judged wherever it is: extension headers are read and fragments
+put together before a chain is asked (`test_ipv6` "ipv6 headers", "ipv6
+fragments").
+
+**N34. An IPv6 address is used once the link has been asked and has not
+answered, and no longer than it was given for.** `addr6_owns`, `addr6_source`
+and the neighbour answers read the address's state and end under the one lock;
+what a router says fills its interface's share of the tables and nothing else,
+and takes an address away no sooner than two hours. The link-local address is
+the exception: used while it is asked about. **Checked by** `test_addr6`
+("addr6 advertisement", "duplicates", "lives", "bounds": 200 routers with eight
+networks each and 200,000 random advertisements beside an address by hand),
+`net-addr6` and `test-net-login` stage n. Gap: a neighbour that is asleep when
+the question is asked is not heard, as in every host that follows RFC 4862.
+
 **N32. Every view of the stack's state is rendered from one listing's
 copy, taken under that table's lock and formatted outside it.**
 `/proc/net/*`, the Linux interface ioctls and netctl's version-8

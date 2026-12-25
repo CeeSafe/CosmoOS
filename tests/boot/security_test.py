@@ -3,7 +3,7 @@
 (docs/boot/testing.md, "test-security").
 
     security_test.py --image cosmoos.img --noverify-loader BOOTX64.EFI \\
-        --key signing.key --workdir DIR [--stages verify]
+        --key signing.key --workdir DIR [--stages verify,aslr,priv,kaslr]
 
 Stage `verify` (verified boot, docs/boot/design.md):
   signed      the image as built: the loader checks the manifest's
@@ -41,6 +41,13 @@ PRIV_MOUNT alone, fails for uid 1000; sysctl kernel.hostname=... and
 kill of another user's process (native kill and ash's builtin) behave the
 same with PRIV_SYS_ADMIN and PRIV_PROC; an unprivileged process reads no
 kernel log and no kernel address anywhere in /proc or the sysctls.
+
+Stage `kaslr` (the kernel's own address, docs/boot/design.md, "The kernel's
+address"): three boots of the signed image start the kernel at three
+different addresses, each a whole step above the linked one and inside the
+window, and root reads the same address in the kernel's log as the loader
+printed. A fourth, with "kaslr=off" on its command line (signed again), runs
+at the linked address and says so.
 
 The image's files are read and written through mtools at partition 1's
 offset (scripts/mkmanifest.py). Every boot's serial log is kept in the
@@ -410,13 +417,63 @@ def stage_priv(args, results):
                    f"no klog; {eperm} EPERM lines)")
 
 
+KERNEL_LINKED = 0xffffffff80000000
+SLIDE_STEP, SLIDE_WINDOW = 0x10000, 0x40000000   # boot/uefi/elf.cee
+
+
+def kernel_base(args, results, name, image):
+    """Boots `image` to its prompt: (where the loader put the kernel, its word for what it picked with)."""
+    b = Boot(name, image, args.workdir, {}, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        log = b.text()
+        base = int(need(log, r"^kernel: virt 0x([0-9a-f]{16})-", name).group(1), 16)
+        m = need(log, r"^kernel: slid by 0x([0-9a-f]+) \((.*)\)$", name)
+        if KERNEL_LINKED + int(m.group(1), 16) != base:
+            raise Fail(f"{name}: slid by 0x{m.group(1)}, but at {base:#x}")
+        out = b.run("dmesg | grep 'kernel image: virt'")
+        need(out, rf"kernel image: virt {base:#018x} ", f"{name}: the kernel's log, read as root")
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"{name}: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    return base, m.group(2)
+
+
+def stage_kaslr(args, results):
+    image = variant(args, "kaslr")
+    bases = []
+    for i in range(3):
+        base, source = kernel_base(args, results, f"kaslr-{i + 1}", image)
+        slide = base - KERNEL_LINKED
+        if slide % SLIDE_STEP or not 0 <= slide < SLIDE_WINDOW:
+            raise Fail(f"kaslr: a slide of {slide:#x}")
+        bases.append(base)
+    if len(set(bases)) != 3:
+        raise Fail(f"kaslr: three boots at {[hex(b) for b in bases]}")
+    line = f"kaslr: PASS (three boots at {', '.join(hex(b) for b in bases)}, picked with {source}"
+    if args.key:
+        image = variant(args, "kaslr-off", image)
+        text = mkmanifest.esp_get(image, "::/cosmo/cmdline") or b""
+        text = text.split(b"\0")[0].rstrip(b"\n")
+        mkmanifest.esp_put(image, "::/cosmo/cmdline", (text + b" kaslr=off").lstrip() + b"\n")
+        mkmanifest.resign_image(image, modsign.read_hex_key(args.key, "key"))
+        base, source = kernel_base(args, results, "kaslr-off", image)
+        if base != KERNEL_LINKED or source != "kaslr=off":
+            raise Fail(f"kaslr=off: at {base:#x} ({source})")
+        line += f"; kaslr=off at {base:#x}"
+    results.append(line + ")")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--noverify-loader", required=True)
     ap.add_argument("--key", help="the build's signing key (MODSIGN_KEY); the verify stage alone needs it")
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--stages", default="verify,aslr,priv")
+    ap.add_argument("--stages", default="verify,aslr,priv,kaslr")
     ap.add_argument("--timeout", type=float, default=240.0, help="per boot")
     args = ap.parse_args()
     if "verify" in args.stages.split(",") and not args.key:
@@ -433,6 +490,8 @@ def main():
             stage_aslr(args, results)
         if "priv" in stages:
             stage_priv(args, results)
+        if "kaslr" in stages:
+            stage_kaslr(args, results)
     except Fail as e:
         for r in results:
             print(f"test-security: {r}")

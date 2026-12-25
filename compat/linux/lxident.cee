@@ -5,6 +5,11 @@
 //
 // A struct lx_rlimit is two words and a struct lx_rusage eighteen; the C compiler checks both (the extern block).
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn audit_ids(rc: i32, ruid: u32, euid: u32);
+}
+
 @header(
     "arch/cpu.h", "kernel/cputime.h", "kernel/cred.h", "kernel/errno.h", "kernel/process.h", "kernel/sched.h",
     "kernel/syscall.h", "kernel/uaccess.h", "convert.h", "linux_abi.h", "linux_internal.h", "uapi/cosmo/syscall.h",
@@ -238,10 +243,21 @@ unsafe fn prlimit64(a: *mut syscall_args) -> i64 {
 
 // --- credentials -----------------------------------------------------------------------------------------------------
 
+/// process_setresuid, and a record of who the process was before.
+/// Safety: in a process's thread.
+unsafe fn become(ruid: i64, euid: i64, suid: i64) -> i64 {
+    let c = Ptr.toBorrow(cred_current());
+    let r = c.ruid;
+    let e = c.euid;
+    let rc = process_setresuid(ruid, euid, suid);
+    audit_ids(rc, r, e);
+    return rc as i64;
+}
+
 /// Safety: the dispatcher's.
 @export("lx_setresuid")
 unsafe fn setresuid(a: *mut syscall_args) -> i64 =>
-    process_setresuid(id(arg(a, 0)), id(arg(a, 1)), id(arg(a, 2))) as i64;
+    become(id(arg(a, 0)), id(arg(a, 1)), id(arg(a, 2)));
 
 /// Safety: the dispatcher's.
 @export("lx_setresgid")
@@ -254,9 +270,9 @@ unsafe fn setresgid(a: *mut syscall_args) -> i64 =>
 unsafe fn setuid(a: *mut syscall_args) -> i64 {
     let u = id(arg(a, 0));
     if (cred_has(cred_current(), PRIV_CRED)) {
-        return process_setresuid(u, u, u) as i64;
+        return become(u, u, u);
     }
-    return process_setresuid(-1, u, -1) as i64;
+    return become(-1, u, -1);
 }
 
 /// Safety: the dispatcher's.
@@ -284,7 +300,7 @@ unsafe fn setreuid(a: *mut syscall_args) -> i64 {
     let c = cred();
     let r = id(arg(a, 0));
     let e = id(arg(a, 1));
-    return process_setresuid(r, e, savedId(r, e, c.ruid, c.euid)) as i64;
+    return become(r, e, savedId(r, e, c.ruid, c.euid));
 }
 
 /// Safety: the dispatcher's.

@@ -250,7 +250,7 @@ _Static_assert(FW_DROP == 0 && FW_ACCEPT == 1 && FW_DIR_TO_GUEST == 2 && FW_DIR_
                FW_ICMP_TYPE_ANY == 0xffff && FW_MAX_GUESTS == 8 && FW_RULES_PER_GUEST == 32 &&
                NETIF_FORWARD == (1u << 5) && COSMO_O_RDWR == 0x0002 && COSMO_O_NONBLOCK == 0x0800,
                "nettest_fwd.cee's fw.h, netif.h and syscall.h values");
-_Static_assert(COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 &&
+_Static_assert(COSMO_NETCTL_VERSION == 10 && COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 &&
                COSMO_NETCTL_FILTER_POLICY == 5 && COSMO_NETCTL_PROTO_ICMP == 1 && COSMO_NETCTL_PROTO_TCP == 6 &&
                COSMO_NETCTL_PROTO_UDP == 17 && COSMO_NETCTL_DIR_TO_GUEST == 2 && COSMO_NETCTL_VERDICT_DROP == 0 &&
                COSMO_NETCTL_VERDICT_ACCEPT == 1 && COSMO_NETCTL_SNAPSHOT_MAX <= 65536,
@@ -289,7 +289,7 @@ _Static_assert(ENOENT == 2 && EAGAIN == 11 && EINVAL == 22 && ECONNRESET == 104 
                TH_PSH == 0x08 && TH_ACK == 0x10 && TCP_CHALLENGE_PER_SEC == 100,
                "nettest_hostin.cee's errno.h, ip.h and tcp.h values");
 _Static_assert(FW_DROP == 0 && FW_ACCEPT == 1 && FW_DIR_ANY == 0 && FW_DIR_TO_HOST == 3 && FW_DIR_FROM_UPLINK == 4 &&
-               FW_HOST_GUEST_IP == 0 && COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FILTER_ADD == 3 &&
+               FW_HOST_GUEST_IP == 0 && COSMO_NETCTL_VERSION == 10 && COSMO_NETCTL_FILTER_ADD == 3 &&
                COSMO_NETCTL_FILTER_DEL == 4 && COSMO_NETCTL_PROTO_TCP == 6 && COSMO_NETCTL_DIR_TO_HOST == 3 &&
                COSMO_NETCTL_DIR_FROM_UPLINK == 4 && COSMO_NETCTL_VERDICT_DROP == 0 &&
                COSMO_NETCTL_VERDICT_ACCEPT == 1 && COSMO_NETCTL_HOST_ADDR == 0 && COSMO_O_RDWR == 0x0002 &&
@@ -323,7 +323,7 @@ _Static_assert(IPPROTO_TCP == 6 && IPPROTO_UDP == 17 && TH_SYN == 0x02 && TH_ACK
                    FW_DIR_TO_GUEST == 2 && FW_HOST_GUEST_IP == 0 && FW_FLOW_QUOTA_PER_GUEST == 32 &&
                    FW_FLOW_QUOTA_HOST == 64 && FW_FLOW_MAX == 320,
                "nettest_flows.cee's ip.h, tcp.h, nat.h and fw.h values");
-_Static_assert(COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FLOW_NAT == 1 && COSMO_NETCTL_FLOW_FW == 2 &&
+_Static_assert(COSMO_NETCTL_VERSION == 10 && COSMO_NETCTL_FLOW_NAT == 1 && COSMO_NETCTL_FLOW_FW == 2 &&
                    COSMO_NETCTL_FLOW_MASQ == 1 && COSMO_NETCTL_FLOW_GUEST == 3 && COSMO_NETCTL_FLOW_HOST == 4 &&
                    COSMO_NETCTL_FLOW_ESTABLISHED == 0x01 && COSMO_NETCTL_PROTO_TCP == 6 &&
                    COSMO_NETCTL_PROTO_UDP == 17 && COSMO_NETCTL_HOST_ADDR == 0 && COSMO_O_RDWR == 0x0002 &&
@@ -349,7 +349,7 @@ _Static_assert(EPERM == 1 && EAGAIN == 11 && EINVAL == 22 && EMSGSIZE == 90 && E
 _Static_assert(FW_DROP == 0 && FW_ACCEPT == 1 && FW_DIR_TO_HOST == 3 && FW_DIR_FROM_UPLINK == 4 && FW_DIR_OUTPUT == 5 &&
                    FW_SCOPE_ANY == 0 && FW_SCOPE_WORLD == 1 && FW_SCOPE_GUEST == 2 && FW_HOST_GUEST_IP == 0,
                "nettest_output.cee's fw.h values");
-_Static_assert(COSMO_NETCTL_VERSION == 8 && COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 &&
+_Static_assert(COSMO_NETCTL_VERSION == 10 && COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 &&
                    COSMO_NETCTL_PROTO_UDP == 17 && COSMO_NETCTL_DIR_OUTPUT == 5 && COSMO_NETCTL_VERDICT_DROP == 0 &&
                    COSMO_NETCTL_VERDICT_ACCEPT == 1 && COSMO_NETCTL_SCOPE_GUEST == 2 && COSMO_NETCTL_HOST_ADDR == 0 &&
                    COSMO_O_RDWR == 0x0002 && COSMO_O_NONBLOCK == 0x0800 && COSMO_AF_INET == 2 &&

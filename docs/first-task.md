@@ -132,7 +132,8 @@ loader-provided:
   (`alloc_pages_low()`), zeroes it, and types kernel, bootinfo, and
   page-table memory with loader-defined EFI types `0x80000000` to
   `0x80000002`, falling back to `EfiLoaderData` with a warning.
-- The kernel image is mapped at `0xFFFFFFFF80000000` (`linker.ld`) with
+- The kernel image is mapped at `0xFFFFFFFF80000000` (`linker.ld`) plus
+  a slide the loader picks at each boot, with
   permissions from the ELF program headers; physical placement is
   wherever the firmware had room.
 - The higher-half direct map at `0xFFFF800000000000` covers physical
@@ -175,7 +176,7 @@ boot/protocol/cosmoboot.h        boot protocol (shared)
 boot/uefi/efi.h                  minimal UEFI definitions
 boot/uefi/loader.h               loader-internal declarations
 boot/uefi/main.c                 efi_main: sequence described in docs/boot/design.md
-boot/uefi/elf.c                  ELF64 validation and segment copy
+boot/uefi/elf.cee                ELF64 validation, segment copy, the kernel's random address
 boot/uefi/paging.c               bootstrap page tables
 boot/uefi/memory.c               alloc_pages_low()
 boot/uefi/cpu.c                  CPUID/NX/WP, cpu_jump_to_kernel()

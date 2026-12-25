@@ -13,7 +13,10 @@
  * answers: resolved, pending, refused; with and without the headroom the
  * header needs), the routing and source choices, and the statistics.
  *
- * mbuf.c, the checksum and netparse are real; the interface registry, ND,
+ * Then, by hand: the firewall's chains; the extension headers; the errors sent
+ * and received; path MTU discovery; fragments in and out.
+ *
+ * mbuf.c, the checksum, ipfrag.cee and netparse are real; the interface registry, ND,
  * UDP, TCP, the transmits and the rate limit are stubs that fold each call
  * into the digest. Every mbuf is freed and every interface reference given
  * back at the end.
@@ -28,20 +31,26 @@
 #include <kernel/mbuf.h>
 #include <kernel/net/cksum.h>
 #include <kernel/net/ether.h>
+#include <kernel/net/fw.h>
+#include <kernel/net/fw6_types.h>
 #include <kernel/net/ip.h>
+#include <kernel/net/ipfrag_types.h>
 #include <kernel/net/tcp.h>
 #include <kernel/net/udp.h>
 #include <kernel/netif.h>
 #include <kernel/object.h>
+#include <kernel/random.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-/* The digest of the C (ipv6.c, 2026-11-03), which the CeeSafe port gave, was 0x58f5b59e3be23bcc until a packet's
- * marks went with its start (test_mbuf.c, "mbuf marks", 2026-12-23). */
-#define IPV6_DIGEST 0x8692ba70ca80d5c4ull
+/* The digest. The C's (ipv6.c, 2026-11-03) was 0x58f5b59e3be23bcc. On 2026-12-23 it became 0x8692ba70ca80d5c4 (a
+ * packet's marks go with its start: test_mbuf.c, "mbuf marks"), 0x58c7d4be001a281c (a multicast source and a mapped
+ * address are refused), and this (extension headers are read, errors sent and taken, and datagrams cut). With those
+ * switched off again it still gives the ones before. */
+#define IPV6_DIGEST 0x4802dbfb507f65b1ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0011ull
 
@@ -139,9 +148,28 @@ bool netif_owns_ipv6(const struct in6_addr *a)
     return owns;
 }
 
+/* What went to a transport or out, whole, for the tests by hand (`which` as sent()'s). */
+#define KEPT_MAX 50u
+struct kept { uint32_t which, len; uint8_t bytes[2048]; };
+static struct kept g_kept[KEPT_MAX];
+static unsigned g_kept_n;
+static bool g_keeping;
+
+static struct mbuf *g_taken;     /* the last packet that went on: to a transport, or out */
+static unsigned g_flags_seen;    /* and its flags */
+
 /* What leaves: the interface, the bytes, the packet header's fields. */
 static void sent(uint32_t which, const struct netif *nif, struct mbuf *m)
 {
+    g_taken = m;
+    g_flags_seen = m->flags;
+    if (g_keeping && g_kept_n < KEPT_MAX) {
+        struct kept *k = &g_kept[g_kept_n++];
+        k->which = which;
+        k->len = m_length(m);
+        EXPECT(k->len == m->pkt.len && m->nextpkt == NULL);
+        m_copydata(m, 0, k->len < sizeof(k->bytes) ? k->len : (uint32_t)sizeof(k->bytes), k->bytes);
+    }
     if (!g_benching) {
         uint8_t bytes[96];
         uint32_t n = m_length(m);
@@ -189,10 +217,15 @@ int nd_resolve(struct netif *nif, const struct in6_addr *ip, uint8_t *mac, struc
         memset(mac, 0x42, ETH_ALEN);
         return 0;
     }
-    if (g_nd_answer == -EINPROGRESS)
-        sent(5, nif, m);   /* parked: it is ND's now */
-    else
-        m_freem(m);
+    while (m != NULL) {      /* a datagram's one packet, or its fragments */
+        struct mbuf *rest = m->nextpkt;
+        m->nextpkt = NULL;
+        if (g_nd_answer == -EINPROGRESS)
+            sent(5, nif, m);   /* parked: it is ND's now */
+        else
+            m_freem(m);
+        m = rest;
+    }
     return g_nd_answer;
 }
 
@@ -235,6 +268,107 @@ bool icmp_ratelimit_allow(void)
     note(12, g_rate_ok);
     return g_rate_ok;
 }
+
+static uint64_t g_now = 1000000000ull;
+uint64_t clock_now_ns(void) { return g_now; }
+uint64_t random_u64(void) { return 0x1122334455667788ull; }
+
+/* addr6.cee (test_addr6.c): this host has the link-local addresses alone here. */
+uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop);
+uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop) { (void)dst; (void)hop; return 0; }
+bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out);
+bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out)
+{
+    (void)index; (void)dst; (void)out;
+    return false;
+}
+uint32_t addr6_link_mtu(uint32_t index);
+uint32_t addr6_link_mtu(uint32_t index) { (void)index; return 0; }
+bool addr6_solicited(uint32_t index, uint8_t a, uint8_t b, uint8_t c);
+bool addr6_solicited(uint32_t index, uint8_t a, uint8_t b, uint8_t c)
+{
+    (void)index; (void)a; (void)b; (void)c;
+    return false;
+}
+void addr6_input_advertisement(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6);
+void addr6_input_advertisement(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6)
+{
+    (void)nif; (void)ip6;
+    m_freem(m);
+}
+struct netif *netif_find_index(unsigned index) { EXPECT(index == 0); return NULL; }
+
+/* TCP's and UDP's word on what an ICMPv6 error quotes: whether the flow is theirs. */
+static bool g_flow_known;
+static struct netaddr g_told_local, g_told_remote;
+static uint32_t g_told_seq;
+static int g_told, g_told_n;   /* the MTU or the error */
+
+bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu)
+{
+    g_told_local = *local, g_told_remote = *remote, g_told_seq = seq, g_told = mtu, g_told_n++;
+    return g_flow_known;
+}
+
+bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err)
+{
+    g_told_local = *local, g_told_remote = *remote, g_told = err, g_told_n++;
+    return g_flow_known;
+}
+
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
+bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
+{
+    g_told_local = *local, g_told_remote = *remote, g_told_n++;
+    return g_flow_known;
+}
+
+/* The firewall's answers (fw.cee's own are test_fw.c's): ACCEPT, and no flow, throughout the digest. */
+static uint32_t g_verdict = FW_ACCEPT;
+static bool g_track;
+static unsigned g_asked, g_recorded;   /* 1 INPUT, 2 host, 4 OUTPUT */
+static struct in6_addr g_judged_src;
+static uint8_t g_judged_proto;
+static uint32_t g_judged_at;
+
+uint32_t fw_input_verdict6(struct netif *nif, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                           uint8_t proto, uint32_t at)
+{
+    (void)nif; (void)m; (void)src; (void)dst;
+    g_judged_proto = proto;
+    g_judged_at = at;
+    g_asked |= 1;
+    return g_verdict;
+}
+
+uint32_t fw_host_verdict6(struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto,
+                          uint32_t at)
+{
+    (void)m; (void)src; (void)dst;
+    g_judged_proto = proto;
+    g_judged_at = at;
+    g_asked |= 2;
+    return g_verdict;
+}
+
+uint32_t fw_output_verdict6(uint32_t flags, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                            uint8_t proto)
+{
+    (void)m; (void)dst; (void)proto;
+    EXPECT((flags & NETIF_LOOPBACK) == 0);
+    g_asked |= 4;
+    g_judged_src = *src;
+    return g_verdict;
+}
+
+bool fw_host_flow6_of(uint32_t flags, struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst,
+                      uint8_t proto, struct fw_host_flow6 *f)
+{
+    (void)flags; (void)m; (void)src; (void)dst; (void)proto; (void)f;
+    return g_track;
+}
+
+void fw_host_record6(const struct fw_host_flow6 *f) { (void)f; g_recorded++; }
 
 /* ---- the histories ---- */
 
@@ -446,10 +580,472 @@ static void test_digest(void)
     op_stats();
     mix64((uint64_t)g_refs[0]);
     mix64((uint64_t)g_refs[1]);
+    ipv4_frag_flush(g_eth.index);   /* the fragments that came alone, the loopback's too */
     printf("  ipv6 digest 0x%016llx over %u rounds\n", (unsigned long long)g_digest, ROUNDS);
     EXPECT(g_digest == IPV6_DIGEST);
     EXPECT(g_live == 0);
     EXPECT(g_refs[0] == 0 && g_refs[1] == 0);
+}
+
+/* One datagram in on `nif`, of `proto`, from a link-local neighbour to `dst`; what became of it. */
+static bool give(struct netif *nif, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto)
+{
+    uint8_t d[60] = { 0x60, 0, 0, 0, 0, 20, proto, 64 };
+    memcpy(d + 8, src, 16);
+    memcpy(d + 24, dst, 16);
+    if (proto == IPPROTO_ICMPV6) {
+        d[40] = ICMPV6_ECHO;
+        icmp_checksum(d + 40, 20, src, dst);
+    }
+    g_taken = NULL;
+    g_asked = 0;
+    ipv6_input(nif, packet(d, sizeof(d)));
+    return g_taken != NULL;
+}
+
+static uint64_t counted(size_t field)
+{
+    struct ip_stats s;
+    ipv6_get_stats(&s);
+    return *(const uint64_t *)((const char *)&s + field);
+}
+#define COUNTED(f) counted(offsetof(struct ip_stats, f))
+
+static void test_chains(void)
+{
+    g_rng = SEED;
+    setup();
+    g_rate_ok = true;
+    g_nd_answer = g_tx_rc = 0;
+    struct in6_addr peer = g_eth.ip6_ll, mapped = { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 2 } };
+    peer.s6_addr[15] ^= 1;
+
+    /* A real link: the host chain. ACCEPT delivers as it came; DROP delivers TCP and UDP quiet, and nothing else. */
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 2 && (g_flags_seen & M_FW_QUIET) == 0);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_ICMPV6) && g_asked == (2 | 4));   /* the reply passes OUTPUT */
+    g_verdict = FW_DROP;
+    uint64_t quiet = COUNTED(hin_quiet), filtered = COUNTED(hin_filtered), in = COUNTED(in_filtered);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && (g_flags_seen & M_FW_QUIET) != 0);
+    EXPECT(give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_UDP) && (g_flags_seen & M_FW_QUIET) != 0);
+    EXPECT(!give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_ICMPV6) && g_asked == 2);
+    EXPECT(!give(&g_eth, &peer, &g_all_nodes, IPPROTO_ICMPV6));
+    EXPECT(COUNTED(hin_quiet) == quiet + 2 && COUNTED(hin_filtered) == filtered + 2);
+    /* A guest's tap: the INPUT chain, whose DROP delivers nothing. */
+    g_eth.flags |= NETIF_MASQUERADE;
+    EXPECT(!give(&g_eth, &peer, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 1 && COUNTED(in_filtered) == in + 1);
+    g_eth.flags &= ~NETIF_MASQUERADE;
+    /* The loopback passes no chain. */
+    EXPECT(give(&g_lo, &g_eth.ip6_ll, &g_eth.ip6_ll, IPPROTO_TCP) && g_asked == 0);
+
+    /* OUTPUT: refused with -EPERM and nothing sent; judged by the address the datagram will carry. */
+    uint64_t tx = COUNTED(tx), out = COUNTED(tx_filtered);
+    struct mbuf *m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == -EPERM);
+    EXPECT(COUNTED(tx) == tx && COUNTED(tx_filtered) == out + 1);
+    EXPECT(memcmp(&g_judged_src, &g_eth.ip6_ll, 16) == 0);
+    g_verdict = FW_ACCEPT;
+    /* A flow is recorded once its datagram is accepted for transmission, and not for one refused. */
+    g_track = true;
+    g_recorded = 0;
+    m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == 0 && g_recorded == 1);
+    g_nd_answer = -ENETUNREACH;
+    m = m_getcl();
+    m_append(m, &peer, sizeof(peer));
+    EXPECT(ipv6_output(m, NULL, &peer, IPPROTO_UDP, 64) == -ENETUNREACH && g_recorded == 1);
+    g_nd_answer = 0;
+    g_track = false;
+
+    /* From a group, or as an IPv4 address: refused before any chain. */
+    uint64_t bad = COUNTED(rx_bad_header);
+    EXPECT(!give(&g_eth, &g_all_nodes, &g_eth.ip6_ll, IPPROTO_UDP) && g_asked == 0);
+    EXPECT(!give(&g_eth, &mapped, &g_eth.ip6_ll, IPPROTO_UDP) && g_asked == 0);
+    EXPECT(COUNTED(rx_bad_header) == bad + 2);
+    EXPECT(g_live == 0 && g_refs[0] == 0 && g_refs[1] == 0);
+}
+
+/* ---- extension headers, errors, path MTU, fragments ---- */
+
+void ipv6_pmtu_flush(void);   /* icmp6.cee */
+
+static struct in6_addr g_peer;
+
+/* A packet from the neighbour to `dst`: `next` in the fixed header, then `body`. */
+static void arrives(struct netif *nif, const struct in6_addr *dst, uint8_t next_header, const void *body, uint32_t len)
+{
+    static uint8_t d[4096];
+    memset(d, 0, 40);
+    d[0] = 0x60;
+    put16(d + 4, (uint16_t)len);
+    d[6] = next_header;
+    d[7] = 255;
+    memcpy(d + 8, &g_peer, 16);
+    memcpy(d + 24, dst, 16);
+    memcpy(d + 40, body, len);
+    struct mbuf *m = m_getcl();
+    m_append(m, d, 40 + len < 1500 ? 40 + len : 1500);
+    if (40 + len > 1500)
+        m_append(m, d + 1500, 40 + len - 1500);
+    g_kept_n = 0;
+    g_asked = 0;
+    g_told_n = 0;
+    ipv6_input(nif, m);
+}
+
+static void by_hand(void)
+{
+    g_rng = SEED;
+    setup();
+    g_rate_ok = true;
+    g_nd_answer = g_tx_rc = 0;
+    g_verdict = FW_ACCEPT;
+    g_keeping = true;
+    g_flow_known = false;
+    ipv6_pmtu_flush();
+    g_peer = g_eth.ip6_ll;
+    g_peer.s6_addr[15] ^= 1;
+}
+
+static void by_hand_ends(void)
+{
+    g_keeping = false;
+    ipv4_frag_flush(g_eth.index);
+    ipv6_pmtu_flush();
+    EXPECT(g_live == 0 && g_refs[0] == 0 && g_refs[1] == 0);
+}
+
+/* The one packet out is an ICMPv6 error to the neighbour from `src`, whose checksum is right, of this kind, about
+ * `quote`: `len` bytes of what arrived. */
+static bool error_out(const struct in6_addr *src, uint8_t kind, uint8_t code, uint32_t word, uint32_t len)
+{
+    const struct kept *k = &g_kept[0];
+    const uint8_t *b = k->bytes;
+    if (g_kept_n != 1 || k->which != 3 || k->len != 40 + 8 + len || b[6] != IPPROTO_ICMPV6 || b[7] != 255 ||
+        memcmp(b + 8, src, 16) != 0 || memcmp(b + 24, &g_peer, 16) != 0)
+        return false;
+    uint32_t w = (uint32_t)b[44] << 24 | (uint32_t)b[45] << 16 | (uint32_t)b[46] << 8 | b[47];
+    if (cksum_fold(cksum_partial(b + 40, 8 + len, cksum_pseudo6(src, &g_peer, IPPROTO_ICMPV6, 8 + len))) != 0)
+        return false;
+    return b[40] == kind && b[41] == code && w == word && b[48] == 0x60 && memcmp(b + 56, &g_peer, 16) == 0;
+}
+
+/* The one packet that reached a transport (UDP's is 9, TCP's 11) is `len` bytes that begin with `first`. */
+static bool reached(uint32_t which, uint32_t len, uint8_t first)
+{
+    return g_kept_n == 1 && g_kept[0].which == which && g_kept[0].len == len && g_kept[0].bytes[0] == first;
+}
+
+static void test_headers(void)
+{
+    by_hand();
+    const struct in6_addr *us = &g_eth.ip6_ll;
+    uint64_t bad = COUNTED(rx_bad_header), unknown = COUNTED(rx_unknown_proto);
+
+    /* Hop-by-hop with padding and an option to step over (router alert), a spent routing header, destination options
+     * twice, and a fragment header around a whole packet: UDP gets its datagram, and the firewall was told where. */
+    uint8_t all[] = {
+        43, 0, 0, 5, 2, 0, 0, 0,             /* hop by hop: Pad1, router alert, Pad1 */
+        60, 0, 0, 0, 0, 0, 0, 0,             /* routing, no hops left */
+        44, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* destination options: PadN of 12 */
+        60, 0, 0, 0, 9, 9, 9, 9,             /* a fragment that is the whole */
+        17, 0, 0x1e, 4, 1, 2, 3, 4,          /* destination options: one to step over */
+        0xab, 1, 2, 3, 4, 5, 6, 7,
+    };
+    arrives(&g_eth, us, 0, all, sizeof(all));
+    EXPECT(reached(9, 8, 0xab) && g_asked == 2 && g_judged_proto == IPPROTO_UDP && g_judged_at == 40 + 48);
+    EXPECT(COUNTED(rx_bad_header) == bad);
+
+    /* Hops left in a routing header: this host routes for nobody. The error points at the field. */
+    uint8_t routing[] = { 17, 0, 0, 1, 0, 0, 0, 0, 0xab, 1, 2, 3, 4, 5, 6, 7 };
+    arrives(&g_eth, us, 43, routing, sizeof(routing));
+    EXPECT(error_out(us, 4, 0, 42, 40 + sizeof(routing)) && COUNTED(rx_bad_header) == bad + 1);
+
+    /* Hop-by-hop anywhere but first; and a protocol nobody speaks here. */
+    uint8_t late[] = { 0, 0, 1, 4, 0, 0, 0, 0, 17, 0, 1, 4, 0, 0, 0, 0 };
+    arrives(&g_eth, us, 60, late, sizeof(late));
+    EXPECT(error_out(us, 4, 1, 40, 40 + sizeof(late)));
+    arrives(&g_eth, us, 132, late, sizeof(late));
+    EXPECT(error_out(us, 4, 1, 6, 40 + sizeof(late)) && COUNTED(rx_unknown_proto) == unknown + 1);
+    arrives(&g_eth, us, 59, late, sizeof(late));   /* nothing follows: nothing to say */
+    EXPECT(g_kept_n == 0 && COUNTED(rx_unknown_proto) == unknown + 2);
+
+    /* An option not known: its number says to step over it, to drop, to tell, or to tell unless it was for a group. */
+    for (unsigned action = 0; action < 4; action++) {
+        uint8_t option[] = { 17, 0, 0, (uint8_t)(action << 6 | 0x1e), 2, 0, 0, 0, 0xab, 1, 2, 3, 4, 5, 6, 7 };
+        arrives(&g_eth, us, 60, option, sizeof(option));
+        EXPECT(action == 0 ? reached(9, 8, 0xab) : action == 1 ? g_kept_n == 0
+                                                               : error_out(us, 4, 2, 43, 40 + sizeof(option)));
+        arrives(&g_eth, &g_all_nodes, 60, option, sizeof(option));
+        EXPECT(action == 0 ? reached(9, 8, 0xab) : action == 2 ? error_out(us, 4, 2, 43, 40 + sizeof(option))
+                                                               : g_kept_n == 0);
+    }
+
+    /* Headers longer than the packet, an option longer than its header, too many headers, and more than a kilobyte of
+     * them: dropped without a word. */
+    uint8_t longer[] = { 17, 3, 1, 4, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    arrives(&g_eth, us, 60, longer, sizeof(longer));
+    EXPECT(g_kept_n == 0);
+    uint8_t outside[] = { 17, 0, 1, 5, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    arrives(&g_eth, us, 60, outside, sizeof(outside));
+    EXPECT(g_kept_n == 0);
+    static uint8_t many[2100];
+    for (unsigned headers = 8; headers <= 9; headers++) {
+        for (unsigned i = 0; i < headers; i++)
+            memcpy(many + 8 * i, (const uint8_t[]){ i + 1 < headers ? 60 : 17, 0, 1, 4, 0, 0, 0, 0 }, 8);
+        many[8 * headers] = 0xab;
+        arrives(&g_eth, us, 60, many, 8 * headers + 8);
+        EXPECT(headers == 8 ? reached(9, 8, 0xab) : g_kept_n == 0);
+    }
+    memset(many, 0, sizeof(many));
+    many[0] = 17, many[1] = 127;    /* 1024 bytes of padding */
+    arrives(&g_eth, us, 60, many, 1100);
+    EXPECT(g_kept_n == 0);
+
+    /* The firewall's DROP is not talked round by a packet that is wrong: no error leaves. */
+    g_verdict = FW_DROP;
+    arrives(&g_eth, us, 43, routing, sizeof(routing));
+    EXPECT(g_kept_n == 0 && g_asked == 2);
+    arrives(&g_eth, us, 132, late, sizeof(late));
+    EXPECT(g_kept_n == 0);
+    by_hand_ends();
+}
+
+/* The first bytes of a packet of ours to the neighbour, as an error quotes it: ports 0x1234 to 0x5678, sequence
+ * 0x01020304; in a first or a later fragment when `piece` is 1 or 2. Returns its length. */
+static uint32_t quote_of(uint8_t *q, uint8_t proto, unsigned piece)
+{
+    memset(q, 0, 40);
+    q[0] = 0x60;
+    q[6] = piece ? 44 : proto;
+    memcpy(q + 8, &g_eth.ip6_ll, 16);
+    memcpy(q + 24, &g_peer, 16);
+    uint32_t at = 40;
+    if (piece) {
+        memcpy(q + 40, (const uint8_t[]){ proto, 0, piece == 1 ? 0 : 5, 1, 9, 9, 9, 9 }, 8);
+        at = 48;
+    }
+    memcpy(q + at, (const uint8_t[]){ 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4 }, 8);
+    return at + 8;
+}
+
+/* An error of the network's about such a packet. */
+static void error_in(uint8_t kind, uint8_t code, uint32_t word, uint8_t proto, unsigned piece)
+{
+    uint8_t b[8 + 60] = { kind, code, 0, 0, (uint8_t)(word >> 24), (uint8_t)(word >> 16), (uint8_t)(word >> 8),
+                          (uint8_t)word };
+    uint32_t len = 8 + quote_of(b + 8, proto, piece);
+    icmp_checksum(b, len, &g_peer, &g_eth.ip6_ll);
+    arrives(&g_eth, &g_eth.ip6_ll, IPPROTO_ICMPV6, b, len);
+}
+
+static bool told_of_our_flow(void)
+{
+    return g_told_n == 1 && g_told_local.family == COSMO_AF_INET6 && g_told_remote.family == COSMO_AF_INET6 &&
+           g_told_local.port == 0x1234 && g_told_remote.port == 0x5678 &&
+           memcmp(&g_told_local.v6, &g_eth.ip6_ll, 16) == 0 && memcmp(&g_told_remote.v6, &g_peer, 16) == 0;
+}
+
+static void test_errors(void)
+{
+    by_hand();
+    g_flow_known = true;
+    uint64_t delivered = COUNTED(icmp_unreach_delivered);
+    static const struct { uint8_t kind, code; int err; } said[] = {
+        { 1, 0, -ENETUNREACH }, { 1, 1, -EACCES }, { 1, 2, -EHOSTUNREACH }, { 1, 3, -EHOSTUNREACH },
+        { 1, 4, -ECONNREFUSED }, { 1, 5, -EACCES }, { 1, 6, -EACCES }, { 3, 0, -EHOSTUNREACH }, { 4, 1, -ECONNREFUSED },
+    };
+    for (unsigned i = 0; i < sizeof(said) / sizeof(said[0]); i++) {
+        error_in(said[i].kind, said[i].code, 0, IPPROTO_UDP, i & 1);
+        EXPECT(told_of_our_flow() && g_told == said[i].err);
+    }
+    EXPECT(COUNTED(icmp_unreach_delivered) == delivered + 9);
+    /* Not TCP's, not a later fragment's (it has no ports), and not about an address that is not ours. */
+    error_in(1, 4, 0, IPPROTO_TCP, 0);
+    EXPECT(g_told_n == 0);
+    error_in(1, 4, 0, IPPROTO_UDP, 2);
+    EXPECT(g_told_n == 0);
+    struct in6_addr ours = g_eth.ip6_ll;
+    uint8_t b[8 + 48] = { 1, 4 };
+    quote_of(b + 8, IPPROTO_UDP, 0);
+    b[8 + 8] ^= 1;
+    icmp_checksum(b, sizeof(b), &g_peer, &ours);
+    arrives(&g_eth, &ours, IPPROTO_ICMPV6, b, sizeof(b));
+    EXPECT(g_told_n == 0);
+    icmp_checksum(b, 40, &g_peer, &ours);        /* a quote cut short */
+    arrives(&g_eth, &ours, IPPROTO_ICMPV6, b, 40);
+    EXPECT(g_told_n == 0);
+
+    /* What no single host sent draws no error (RFC 4443 §2.4), nor does anything once the second's are spent. */
+    const uint8_t strange[16] = { 0 };
+    arrives(&g_eth, &ours, 132, strange, sizeof(strange));
+    EXPECT(g_kept_n == 1);
+    g_rate_ok = false;
+    arrives(&g_eth, &ours, 132, strange, sizeof(strange));
+    EXPECT(g_kept_n == 0);
+    g_rate_ok = true;
+    memset(&g_peer, 0, sizeof(g_peer));
+    arrives(&g_eth, &ours, 132, strange, sizeof(strange));
+    EXPECT(g_kept_n == 0);
+    by_hand_ends();
+}
+
+/* A datagram of `len` bytes to the neighbour; what went out is in g_kept. */
+static int sends(uint32_t len, uint8_t proto, uint16_t csum_flags)
+{
+    static uint8_t payload[70000];
+    for (uint32_t i = 0; i < len; i++)
+        payload[i] = (uint8_t)(i * 7 + i / 251);
+    struct mbuf *m = m_getcl();
+    m->flags |= M_PKTHDR;
+    m_append(m, payload, len);
+    m->pkt.csum_flags = csum_flags;
+    g_kept_n = 0;
+    return ipv6_output(m, &g_eth.ip6_ll, &g_peer, proto, 64);
+}
+
+/* What went out is `len` bytes in fragments of at most `limit`, each as RFC 8200 §4.5 has it. */
+static bool in_pieces(uint32_t len, uint32_t limit)
+{
+    uint32_t at = 0;
+    for (unsigned i = 0; i < g_kept_n; i++) {
+        const struct kept *k = &g_kept[i];
+        const uint8_t *b = k->bytes;
+        uint32_t take = k->len - 48;
+        bool last = i + 1 == g_kept_n;
+        uint32_t field = (uint32_t)b[42] << 8 | b[43];
+        if (k->len > limit || b[6] != 44 || ((uint32_t)b[4] << 8 | b[5]) != take + 8 || b[40] != IPPROTO_UDP ||
+            field != (at | !last) || (!last && take % 8 != 0) || memcmp(b + 44, "\x55\x66\x77\x88", 4) != 0)
+            return false;
+        for (uint32_t j = 0; j < take; j++)
+            if (b[48 + j] != (uint8_t)((at + j) * 7 + (at + j) / 251))
+                return false;
+        at += take;
+    }
+    return at == len && g_kept_n > 1;
+}
+
+static void test_path_mtu(void)
+{
+    by_hand();
+    uint64_t heard = COUNTED(icmp_needfrag_rcvd), learnt = COUNTED(pmtu_updates);
+
+    /* What the link takes goes whole, a byte more in fragments; TCP's segment is refused instead. */
+    EXPECT(sends(1460, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && g_kept[0].len == 1500);
+    EXPECT(sends(1461, IPPROTO_UDP, 0) == 0 && in_pieces(1461, 1500) && g_kept_n == 2);
+    EXPECT(sends(1461, IPPROTO_TCP, 0) == -EMSGSIZE && g_kept_n == 0);
+    EXPECT(sends(65535, IPPROTO_UDP, 0) == 0 && in_pieces(65535, 1500));
+    EXPECT(sends(65536, IPPROTO_UDP, 0) == -EMSGSIZE);
+
+    /* A router says 1400: believed when the socket is there, not otherwise. */
+    error_in(2, 0, 1400, IPPROTO_UDP, 0);
+    EXPECT(told_of_our_flow() && COUNTED(icmp_needfrag_rcvd) == heard + 1 && COUNTED(pmtu_updates) == learnt);
+    EXPECT(sends(1460, IPPROTO_UDP, 0) == 0 && g_kept_n == 1);
+    g_flow_known = true;
+    error_in(2, 0, 1400, IPPROTO_UDP, 1);        /* quoting the first fragment of one */
+    EXPECT(told_of_our_flow() && COUNTED(pmtu_updates) == learnt + 1);
+    EXPECT(sends(1360, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && g_kept[0].len == 1400);
+    EXPECT(sends(1361, IPPROTO_UDP, 0) == 0 && in_pieces(1361, 1400));
+    /* Larger than what is known changes nothing; under IPv6's least it is not even looked at. */
+    error_in(2, 0, 1450, IPPROTO_UDP, 0);
+    EXPECT(sends(1361, IPPROTO_UDP, 0) == 0 && g_kept_n == 2);
+    error_in(2, 0, 1279, IPPROTO_UDP, 0);
+    EXPECT(g_told_n == 0);
+    EXPECT(sends(1360, IPPROTO_UDP, 0) == 0 && g_kept_n == 1);
+    /* TCP is told, with the sequence number that proves the quote. */
+    error_in(2, 0, 1280, IPPROTO_TCP, 0);
+    EXPECT(told_of_our_flow() && g_told == 1280 && g_told_seq == 0x01020304);
+    EXPECT(sends(1240, IPPROTO_UDP, 0) == 0 && g_kept_n == 1 && sends(1241, IPPROTO_UDP, 0) == 0 && g_kept_n == 2);
+    /* Forgotten after ten minutes. */
+    g_now += 600ull * 1000000000ull;
+    EXPECT(sends(1460, IPPROTO_UDP, 0) == 0 && g_kept_n == 1);
+
+    /* Parked while the neighbour is asked, or refused, every fragment. */
+    g_nd_answer = -EINPROGRESS;
+    EXPECT(sends(3000, IPPROTO_UDP, 0) == 0 && g_kept_n == 3 && g_kept[2].which == 5);
+    g_nd_answer = -ENETUNREACH;
+    EXPECT(sends(3000, IPPROTO_UDP, 0) == -ENETUNREACH && g_kept_n == 0);
+    g_nd_answer = 0;
+    for (int fail = 0, rc = -ENOMEM; rc == -ENOMEM; fail++) {   /* no memory for one of them: none goes */
+        static uint8_t payload[3000];
+        struct mbuf *m = m_getcl();
+        m_append(m, payload, sizeof(payload));
+        g_fail_in = fail;
+        g_kept_n = 0;
+        rc = ipv6_output(m, &g_eth.ip6_ll, &g_peer, IPPROTO_UDP, 64);
+        g_fail_in = -1;
+        EXPECT(rc == 0 ? g_kept_n == 3 && fail >= 3 : g_kept_n == 0);
+    }
+    by_hand_ends();
+}
+
+/* A fragment of the neighbour's: `len` bytes from `start` of a datagram whose bytes are their own places. */
+static void piece_in(uint32_t id, uint32_t start, uint32_t len, bool more, uint8_t proto)
+{
+    uint8_t b[8 + 1500] = { proto, 0, (uint8_t)(start >> 8), (uint8_t)(start | more), 0, 0, 0, (uint8_t)id };
+    for (uint32_t i = 0; i < len; i++)
+        b[8 + i] = (uint8_t)((start + i) * 13 + 1);
+    arrives(&g_eth, &g_eth.ip6_ll, 44, b, 8 + len);
+}
+
+static bool whole(uint32_t len)
+{
+    if (g_kept_n != 1 || g_kept[0].which != 9 || g_kept[0].len != len)
+        return false;
+    for (uint32_t i = 0; i < len && i < sizeof(g_kept[0].bytes); i++)
+        if (g_kept[0].bytes[i] != (uint8_t)(i * 13 + 1))
+            return false;
+    return true;
+}
+
+static void test_fragments(void)
+{
+    by_hand();
+    uint64_t in = COUNTED(rx_fragments);
+    piece_in(1, 800, 400, false, 17);            /* in any order; the firewall is asked once, about the whole */
+    EXPECT(g_kept_n == 0 && g_asked == 0);
+    piece_in(1, 0, 400, true, 17);
+    piece_in(1, 0, 400, true, 17);               /* said twice */
+    EXPECT(g_kept_n == 0 && g_asked == 0);
+    piece_in(1, 400, 400, true, 17);
+    EXPECT(whole(1200) && g_asked == 2 && g_judged_proto == IPPROTO_UDP && g_judged_at == 40);
+    EXPECT(COUNTED(rx_fragments) == in + 4);
+
+    piece_in(2, 0, 400, true, 17);               /* an overlap: none of it, and nothing said */
+    piece_in(2, 392, 400, true, 17);
+    piece_in(2, 400, 400, false, 17);
+    EXPECT(g_kept_n == 0);
+    piece_in(3, 0, 401, true, 17);               /* not whole units of eight */
+    piece_in(3, 400, 8, false, 17);
+    EXPECT(g_kept_n == 0);
+    piece_in(4, 65528, 16, false, 17);           /* past the longest there is */
+    EXPECT(g_kept_n == 0);
+    struct ipv4_frag_stats f0, f1;
+    ipv4_frag_get_stats(&f0);
+    g_now += 30ull * 1000000000ull;              /* what is left waits thirty seconds */
+    ipv4_frag_age(g_now);
+    ipv4_frag_get_stats(&f1);
+    EXPECT(f1.timeouts == f0.timeouts + 2);
+
+    /* Cut again on the way: a fragment header inside what was put together. */
+    uint8_t inner[16 + 8] = { 44, 0, 0, 1, 0, 0, 0, 7, 17, 0, 0, 0, 0, 0, 0, 8 };
+    arrives(&g_eth, &g_eth.ip6_ll, 44, inner, 16);
+    memset(inner + 8, 0, 16);
+    inner[3] = 8;
+    arrives(&g_eth, &g_eth.ip6_ll, 44, inner, 16);
+    EXPECT(g_kept_n == 0);
+
+    /* The longest datagram, out and in again. */
+    static struct kept out[KEPT_MAX];
+    EXPECT(sends(65535, IPPROTO_UDP, 0) == 0);
+    unsigned n = g_kept_n;
+    EXPECT(n == 46);
+    memcpy(out, g_kept, sizeof(out));
+    for (unsigned i = 0; i < n; i++)
+        arrives(&g_eth, &g_eth.ip6_ll, 44, out[i].bytes + 40, out[i].len - 40);
+    EXPECT(g_kept_n == 1 && g_kept[0].which == 9 && g_kept[0].len == 65535);
+    by_hand_ends();
 }
 
 /* IPV6_BENCH=1: the median of nine runs, 100,000 packets each. */
@@ -514,6 +1110,11 @@ static void ipv6_bench(void)
 
 static const struct host_test tests[] = {
     { "ipv6 digest", test_digest },
+    { "ipv6 chains", test_chains },
+    { "ipv6 headers", test_headers },
+    { "ipv6 errors", test_errors },
+    { "ipv6 path mtu", test_path_mtu },
+    { "ipv6 fragments", test_fragments },
 };
 
 int main(void)

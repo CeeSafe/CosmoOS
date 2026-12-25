@@ -467,9 +467,8 @@ Benchmarks: module ELF 1.02x the C on arm64 (1.10x on x86-64 under
 Rosetta); the executable validator 1.09x on arm64 and 1.12x under
 Rosetta, from 2.5x before each header was copied out once and decoded
 from an array of known length, the rest code-generation quality:
-accepted by the owner at 1.09x (2026-11-01), as the rule allows. The UEFI loader's ELF reader (`boot/uefi/elf.c`) is
-not in this family: no fuzz target drives it, and the loader is not
-built with ceesafec.
+accepted by the owner at 1.09x (2026-11-01), as the rule allows. The UEFI loader's ELF reader
+followed on 2026-12-23 with KASLR (`boot/uefi/elf.cee`, `fuzz_kernel_elf`).
 cosmofs metadata, batch 1 (2026-11-01):
 `kernel-services/filesystem/cosmofs/cfsparse.cee` -- metadata headers and
 their CRC32C, directory entries, block addresses and extents, the checks
@@ -1868,7 +1867,8 @@ Roadmap 1.2 deferred these as C2, C4, C5 and C6; they move here.
 
 ### HW1 KASLR and Secure Boot
 
-KASLR (1.2's C2, BOOT-1): a relocatable kernel, the slide chosen by the
+KASLR (1.2's C2, BOOT-1; done 2026-12-23,
+[report](audit/2026-12-23-kernel-slide-report.md)): a relocatable kernel, the slide chosen by the
 loader from `EFI_RNG_PROTOCOL` or the CPU, symbolisation adjusted. The
 loader signed for UEFI Secure Boot with a documented key enrolment
 (BOOT-2). The relocation processing in the loader is written in CeeSafe (an
@@ -2273,6 +2273,10 @@ a syscall filter in the style of seccomp for Linux programs, multiple
 users with login, and audit logging of privileged operations (SEC-2).
 Fix the `/etc` escalation (SEC-1). The filter's rule language and its
 evaluator are in CeeSafe.
+
+The filter for Linux programs is done (2026-12-23,
+`kernel/syscall/seccomp.cee`, `lxseccomp`: a program is killed on a denied
+call).
 
 - [ ] **Acceptance:** a process in capability mode cannot open a path it
   holds no directory handle for, on both personalities; OpenSSH's

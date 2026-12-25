@@ -189,7 +189,9 @@ DBG2's; the DBG2 path has run on Parallels Desktop 27 only
 
 ## BT17. The firmware's seed has one live copy once the kernel runs
 
-The loader writes it into the boot info (protocol v10); `bootinfo_init`
+The loader asks the firmware once, for the seed and for the number the
+kernel's address is picked with (BT18), and `loader_take_seed` moves the seed
+into the boot info (protocol v10) and wipes both; `bootinfo_init`
 copies it into the kernel and wipes the boot info's copy before
 anything else can read the page, and `bootinfo_take_fw_seed` hands it to
 `random_init` once and wipes the kernel's copy, which `random_init`
@@ -199,3 +201,15 @@ reader of the page could recompute the pool's first state from. Check:
 review of `bootinfo.c` and `random.c` (the wipes use volatile stores);
 the ordinary boots log `random: firmware seed: 64 bytes` once. Gap: no
 test reads the page back after `bootinfo_init`.
+
+## BT18. The kernel runs at the address `kernel_virt_base` says, and every address in it has moved with it
+
+`elf_load` adds one slide, a multiple of 64 KiB, to the image's base, end,
+entry and segments, and to every place `.cosmo.slide` lists; the image stays
+below `0xFFFFFFFFC0000000`. A list that names a place outside the image, or
+one that holds no address of the top 2 GiB, stops the boot. No kernel code may
+hold the linked address as a constant: it takes `__kernel_start`, or
+`kernel_virt_base`. Check: `scripts/kernel-slide.py` at every link (the moved
+image is the one the linker makes there); `test_kernel_elf` and
+`fuzz_kernel_elf`; the `bootinfo` self-test (`kernel_virt_base ==
+__kernel_start`); `make test-security`'s `kaslr` stage.

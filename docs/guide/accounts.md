@@ -83,6 +83,17 @@ cosmo$ sleep 1; grep backup: /var/log/messages
 
 Each service's own output is in `/var/log/svc`, by the service's name.
 
+What privileges were used for, and refused, is in `/var/log/audit`: disks
+mounted, the clock and the network set, a login becoming its user, and who
+tried without the right to. Only root can read it:
+
+<!-- test: console -->
+```console
+cosmo$ mount -t ramfs none /mnt && umount /mnt
+cosmo$ sleep 3; grep -c 'mount /mnt' /var/log/audit
+2
+```
+
 ## The clock
 
 The clock is set at boot from the machine's own and then drifts, and a

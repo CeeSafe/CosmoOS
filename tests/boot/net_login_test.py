@@ -86,6 +86,18 @@ Exit 0 PASS, 1 FAIL.
      kernel's messages, are in /var/log/messages, which others cannot read.
      On the reboot (e) the log is still there, crond has started by itself,
      and `deluser` leaves nothing of alice.
+  m. A USB stick, on the net boot, as one comes from another system: the
+     older partition table and a FAT partition, made here with mtools.
+     `mount /dev/sda1 /media` finds the type; a 3 MB file is read by its
+     long name in either case and its SHA-256 is right; writes are refused,
+     and so is umount while a shell is in it.
+  n. IPv6 (NET-10), on the net boot, after g: slirp's router gives eth0 an
+     address, its network and a default route (`ip -6 a`, `ip -6 r`,
+     /proc/net/if_inet6, ipv6_route); wget fetches the 1 MiB file from
+     [fec0::2], slirp's alias for this host's ::1, when this host has one;
+     a name with an address of each family is reached over IPv4 first;
+     an address and a route are given and taken by hand, and what the router
+     gave goes with `ip -6 addr auto off` and comes back with `on`.
 """
 
 import argparse
@@ -525,15 +537,15 @@ def stage_inspect(b, results):
     need(out, r"^default via 10\.0\.2\.2 dev eth0 proto dhcp src 10\.0\.2\.15$", "ip r: the default route")
     need(out, r"^10\.0\.2\.0/24 dev eth0 proto kernel scope link src 10\.0\.2\.15$", "ip r: the subnet")
     out = b.run("ip -6 r")
-    # IPv6 routes the link through the default interface alone (ipv6_route);
-    # eth1 is up too, and must not be listed.
+    # Link-local destinations go by the default interface alone (ipv6_route);
+    # eth1 is up too, and its own link must not be listed.
     need(out, r"^fe80::/64 dev eth0 proto kernel metric 256 pref medium$", "ip -6 r: eth0's link-local route")
-    if "dev eth1" in out:
-        raise Fail(f"ip -6 r lists eth1, which IPv6 never routes through: {out!r}")
+    if "fe80::/64 dev eth1" in out:
+        raise Fail(f"ip -6 r lists eth1's link, which IPv6 never routes through: {out!r}")
     out = b.run("ip neigh")
     gw_mac = need(out, r"^10\.0\.2\.2 dev eth0 lladdr ([0-9a-f:]{17}) REACHABLE$", "ip neigh: the gateway").group(1)
     out = b.status("ip addr add 10.0.2.99/24 dev eth0", "ip-add")
-    need(out, r"this ip only shows", "ip refusing a change")
+    need(out, r"this ip changes only IPv6", "ip refusing a change of IPv4's")
     need(out, r"^ip-add=2$", "ip addr add's status")
     results.append(f"g. ip: eth0 10.0.2.15/24 dynamic, {MAC}, fe80::5054:ff:fec0:5f05; default via 10.0.2.2 "
                    f"proto dhcp; neigh 10.0.2.2 {gw_mac}; ip addr add refused")
@@ -676,6 +688,76 @@ def stage_inspect(b, results):
     results.append("g. routes: add -net by a gateway and -host by a link (EPERM without PRIV_NET; EEXIST, ENETUNREACH "
                    "and ESRCH), route -n and ip r list them; a host route through a host that is not there stops the "
                    "gateway's ping, route del brings it back; default taken away and added again")
+
+
+def stage_ipv6(b, results, www, port):
+    """n: IPv6 from slirp's router (NET-10): an address in its network, the
+    default route and the neighbour, a file over it where this host has IPv6
+    itself, and an address, a route and listening to routers by hand."""
+    addr = "fec0::5054:ff:fec0:5f05"
+    out = b.run("ip -6 a show eth0")
+    need(out, rf"^    inet6 {addr}/64 scope site dynamic mngtmpaddr$", "ip -6 a: an address from the router")
+    need(out, r"^       valid_lft \d+sec preferred_lft \d+sec$", "ip -6 a: its lifetimes")
+    out = b.run("ip -6 r")
+    need(out, r"^default via fe80::2 dev eth0 proto ra metric 1024 expires \d+sec pref medium$", "ip -6 r: the router")
+    need(out, r"^fec0::/64 dev eth0 proto kernel metric 256 expires \d+sec pref medium$", "ip -6 r: its network")
+    out = b.run("cat /proc/net/if_inet6 /proc/net/ipv6_route")
+    need(out, r"^fec0000000000000505400fffec05f05 02 40 40 00     eth0$", "/proc/net/if_inet6")
+    need(out, r"^0{32} 00 0{32} 00 fe80000000000000000000000000000[12] 00000400 00000000 00000000 00450003     eth0$",
+         "/proc/net/ipv6_route")
+
+    class V6(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    handler = lambda *a, **k: QuietHandler(*a, directory=www, **k)  # noqa: E731
+    said = "not fetched over: this host has no IPv6"
+    try:
+        srv = V6(("::1", 0), handler)
+    except OSError:
+        srv = None
+    if srv is not None:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with open(os.path.join(www, "blob.bin"), "rb") as f:
+            want = hashlib.sha256(f.read()).hexdigest()
+        out = b.status(f"wget -q -O /tmp/blob6.bin 'http://[fec0::2]:{srv.server_port}/blob.bin'", "wget6")
+        need(out, r"^wget6=0$", "wget's status over IPv6")
+        need(b.run("sha256sum /tmp/blob6.bin; ip -6 n"), rf"^{want} ", "the file's SHA-256 over IPv6")
+        srv.shutdown()
+        said = f"1 MiB from [fec0::2], SHA-256 {want[:16]}... matches"
+
+    # A name with an address of each family. slirp's network is site-local, so its IPv6 address does not match the name's
+    # global one and IPv4 goes first (RFC 6724, by getaddrinfo from what connect and getsockname say): the way to the
+    # other address leads to a neighbour that is not there, for whom cosmo-fetch would wait 30 seconds.
+    out = b.status("test ! -e /etc/hosts && echo '2001:db8:79::80 both.test' > /etc/hosts && "
+                   "echo '10.0.2.2 both.test' >> /etc/hosts && ip route add 2001:db8:79::/48 via fe80::dead dev eth0", "both-set")
+    need(out, r"^both-set=0$", "a name with two addresses")
+    t0 = time.monotonic()
+    out = b.status(f"cosmo-fetch -i http://both.test:{port}/blob.bin /tmp/both.bin", "both-get")
+    need(out, r"^both-get=0$", "a file from the name with two addresses")
+    if time.monotonic() - t0 > 20:
+        raise Fail("the IPv6 address of both.test was tried before the IPv4 one, from a site-local address: "
+                   f"{time.monotonic() - t0:.1f} s")
+    out = b.status("rm /etc/hosts && ip route del 2001:db8:79::/48 dev eth0", "both-back")
+    need(out, r"^both-back=0$", "the name and the route taken away")
+
+    out = b.status("ip addr add 2001:db8:77::5/64 dev eth0 && ip route add 2001:db8:78::/48 via 2001:db8:77::1", "ip6-add")
+    need(out, r"^ip6-add=0$", "an address and a route by hand")
+    out = b.run("sleep 2; ip -6 a; ip -6 r")
+    need(out, r"^    inet6 2001:db8:77::5/64 scope global$", "the address given by hand, used")
+    need(out, r"^2001:db8:78::/48 via 2001:db8:77::1 dev eth0 proto static metric 1024 pref medium$", "the route by hand")
+    out = b.status("ip -6 addr auto off dev eth0", "ip6-off")
+    need(out, r"^ip6-off=0$", "an interface told not to listen to routers")
+    out = b.run("ip -6 a show eth0; ip -6 r show eth0")
+    if "fec0::" in out or "via fe80::2" in out or "2001:db8:77::5" not in out:
+        raise Fail(f"what the router gave did not go, or what a hand gave did: {out!r}")
+    out = b.status("ip route del 2001:db8:78::/48 && ip addr del 2001:db8:77::5 dev eth0 && ip -6 addr auto on dev eth0", "ip6-back")
+    need(out, r"^ip6-back=0$", "it all undone")
+    out = b.run("sleep 4; ip -6 a show eth0; ip -6 r")
+    need(out, rf"^    inet6 {addr}/64 scope site dynamic mngtmpaddr$", "the router heard again")
+    if "2001:db8" in out:
+        raise Fail(f"an address or a route stayed: {out!r}")
+    results.append(f"n. IPv6: {addr}/64 and the default route from slirp's router; {said}; a name with an "
+                   "address of each family by IPv4 first; an address and a route by hand, and listening turned off and on")
 
 
 def stage_processes(b, results):
@@ -882,6 +964,63 @@ def blank_disk_env(work):
             f" -drive if=none,id=blank,format=raw,file={path} -device virtio-blk-pci,drive=blank").strip()
 
 
+STICK_MIB = 48
+STICK_NAME = "Holiday photos 2026.jpeg"
+
+
+def usb_stick(work):
+    """m: a USB stick as they come: the older partition table, and one FAT
+    partition written by another system. Returns its path and the SHA-256
+    of the picture on it."""
+    path = os.path.join(work, "stick.img")
+    first = 2048
+    count = (STICK_MIB << 11) - first
+    table = bytearray(512)
+    table[440:444] = bytes.fromhex("efbeadde")
+    table[446:462] = bytes([0x80, 0, 0, 0, 0x0c, 0, 0, 0]) + first.to_bytes(4, "little") + count.to_bytes(4, "little")
+    table[510:512] = b"\x55\xaa"
+    with open(path, "wb") as f:
+        f.write(table)
+        f.truncate(STICK_MIB << 20)
+    picture = os.path.join(work, "picture")
+    data = os.urandom(3000001)
+    with open(picture, "wb") as f:
+        f.write(data)
+    vol = f"{path}@@{first * 512}"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", LC_ALL="C.UTF-8")
+    for cmd in (["mformat", "-i", vol, "-T", str(count), "-h", "64", "-s", "32", "-c", "4", "-v", "STICK", "::"],
+                ["mmd", "-i", vol, "::/DCIM"],
+                ["mcopy", "-i", vol, picture, f"::/DCIM/{STICK_NAME}"]):
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise Fail(f"{cmd[0]}: {p.stderr}")
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def stage_stick(b, results, sha):
+    """m: the stick, mounted without being told its type; read, listed by
+    its long name, refused writes, and let go of."""
+    out = b.run("dmesg | grep 'sda1'; lsblk")
+    need(out, r"part: sda1: sda partition 1, sectors 2048-\d+, type 0x0c, partuuid deadbeef-0000-0000-0000-0{11}1$",
+         "the stick's partition in the log")
+    need(out, r"^`-sda1\s+\S+\s+0\s+part", "lsblk: sda1")
+    out = b.status("mkdir -p /media && mount /dev/sda1 /media && grep ' /media ' /proc/mounts", "mnt")
+    need(out, r"^/dev/sda1 /media vfat ro 0 0$", "the stick in /proc/mounts")
+    need(out, r"^mnt=0$", "mount /dev/sda1 /media, the type found")
+    out = b.run(f"ls /media /media/DCIM; sha256sum '/media/dcim/{STICK_NAME.upper()}'; df /media")
+    need(out, rf"^{re.escape(STICK_NAME)}$", "the picture's name")
+    need(out, rf"^{sha}  ", "the picture's SHA-256, by its name in the other case")
+    out = b.run("touch /media/x; rm /media/DCIM/*; ls /media/DCIM | wc -l")
+    if len(re.findall(r"Read-only file system", out)) != 2:
+        raise Fail(f"the stick took a write: {out!r}")
+    need(out, r"^1$", "the picture still there")
+    out = b.status("(cd /media/DCIM && ! umount /media) && umount /media && ls -A /media | wc -l", "um")
+    need(out, r"^0$", "/media empty again")
+    need(out, r"^um=0$", "umount refused while a shell is there, and then done")
+    results.append("m. a USB stick with an MBR and a FAT16 partition from mtools: sda1, mounted with no type given; a "
+                   "3 MB file by its long name in either case, its SHA-256 right; writes refused; unmounted")
+
+
 def lsblk_rows(out):
     """k: lsblk's rows as (tree prefix, name, size, ro, type, mountpoint)."""
     rows = []
@@ -966,6 +1105,16 @@ def stage_accounts(work, port, b):
     need(out, r"^-rw-r----- ", "/var/log/messages closed to others")
     out = b.run("grep -c ' kern\\.' /var/log/messages")
     need(out, r"^[1-9]\d*$", "the kernel's messages in /var/log/messages")
+    # What alice may not do, and what root did, are in the audit log, which is not alice's to read.
+    out = b.run("su alice -c 'mount -t tmpfs none /mnt; cat /dev/audit; cat /var/log/audit'; hostname $(hostname); "
+                "sleep 3; cat /var/log/audit; ls -l /var/log/audit /dev/audit")
+    if len(re.findall(r"audit.*Permission denied", out)) != 2:
+        raise Fail(f"alice read the audit log: {out!r}")
+    need(out, r"^\S+Z mount\[\d+\] uid 1000: mount.*: refused$", "alice's mount in the audit log")
+    need(out, r"^\S+Z \S+\[\d+\] uid 1000: took this uid, was 0$", "su's change of user in the audit log")
+    need(out, r"^\S+Z hostname\[\d+\] uid 0: set the host name$", "root's act in the audit log")
+    need(out, r"^-rw-r----- .* /var/log/audit$", "/var/log/audit closed to others")
+    need(out, r"^cr-------- .* /dev/audit$", "/dev/audit root's to read")
     with open(os.path.join(work, "id_ed25519.pub")) as f:
         pub = f.read().strip()
     out = b.status(f"mkdir -m 700 /home/alice/.ssh && echo '{pub}' > /home/alice/.ssh/authorized_keys && "
@@ -994,7 +1143,8 @@ def job_ran(b, results):
     else:
         raise Fail(f"crond ran no job in 90 s: {out[-400:]}")
     results.append("l. adduser and addgroup: alice (1000) at the console and over ssh, refused root's files; a "
-                   "job of alice's ran as uid 1000 within its minute; /var/log/messages has alice's message and the kernel's")
+                   "job of alice's ran as uid 1000 within its minute; /var/log/messages has alice's message and the kernel's, "
+                   "/var/log/audit alice's refused mount")
 
 
 def after_accounts(b):
@@ -1049,9 +1199,11 @@ def stage_net(args, results, inst):
     want = hashlib.sha256(blob).hexdigest()
     srv, port = start_http(www)
     ssh_port = free_port()   # after the HTTP server has its port, so the two cannot be the same
+    stick, picture = usb_stick(work)
     b = Boot("net", inst["target"], work,
              {"QEMU_DISKS": "boot", "QEMU_NET_HOSTFWD": f"tcp:127.0.0.1:{ssh_port}-:22",
-              "QEMU_NET_HOSTNAME": HOSTNAME, "QEMU_EXTRA": blank_disk_env(work)}, args.timeout)
+              "QEMU_NET_HOSTNAME": HOSTNAME, "QEMU_EXTRA": blank_disk_env(work), "QEMU_USBDISK": stick},
+                          args.timeout)
     try:
         b.wait_prompt("the first prompt")
         log = b.text()
@@ -1109,11 +1261,13 @@ def stage_net(args, results, inst):
         console_jobs(b, results)
         stage_ssh(args, results, b, ssh_port)
         stage_inspect(b, results)
+        stage_ipv6(b, results, www, port)
         stage_processes(b, results)
         stage_ownership(b, results)
         stage_accounts(work, ssh_port, b)
         inst["nonce"] = os.urandom(8).hex()
         inst["blank"] = stage_mounting(b, results, inst)
+        stage_stick(b, results, picture)
         job_ran(b, results)
 
         rc = b.finish()

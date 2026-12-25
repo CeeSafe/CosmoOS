@@ -23,7 +23,7 @@ int cosmo_program_main(int argc, char **argv);
 /* --- the files --- */
 #define FILES 6
 static struct {
-    char name[64], data[600];
+    char name[64], data[800];
     size_t size;
     bool there;
 } g_files[FILES];
@@ -66,6 +66,8 @@ static struct cosmo_netctl_lease g_lease[COSMO_NETCTL_MAX_LEASES];
 static unsigned g_leases;
 static unsigned char g_snap[4096];
 static size_t g_snap_len;
+static struct cosmo_netctl_dns6 g_dns6[COSMO_NETCTL_MAX_DNS6];
+static unsigned g_servers6;
 static int g_lie;              /* which count says more than there is */
 
 static void *add(size_t n)
@@ -76,7 +78,16 @@ static void *add(size_t n)
     return p;
 }
 
-/* A rule, a guest with two filter rules and three flows stand before the leases, an interface section after. */
+/* A section whose records no one here reads: `n` of `size` bytes. */
+static void others(unsigned n, size_t size, unsigned lie)
+{
+    struct cosmo_netctl_if_list h = { .version = COSMO_NETCTL_VERSION, .count = (uint16_t)(g_lie == (int)lie ? 900 : n) };
+    memcpy(add(sizeof(h)), &h, sizeof(h));
+    memset(add(n * size), 0xa5, n * size);
+}
+
+/* A rule, a guest with two filter rules and three flows stand before the leases; the interfaces, routes, neighbours,
+ * IPv6's rules, flows, addresses, routes and neighbours between them and the routers' name servers. */
 static void snapshot(void)
 {
     g_snap_len = 0;
@@ -96,8 +107,19 @@ static void snapshot(void)
     h->version = COSMO_NETCTL_VERSION;
     h->count = (uint16_t)(g_lie == 4 ? 900 : g_leases);
     memcpy(add(g_leases * sizeof(g_lease[0])), g_lease, g_leases * sizeof(g_lease[0]));
-    if (g_lie == 0)
-        memset(add(64), 0xa5, 64);
+    others(2, sizeof(struct cosmo_netctl_if), 5);
+    others(1, sizeof(struct cosmo_netctl_route), 6);
+    others(3, sizeof(struct cosmo_netctl_neigh), 7);
+    struct cosmo_netctl_ip6_list six = { .version = COSMO_NETCTL_VERSION, .rule_count = g_lie == 10 ? 900 : 1, .flow_count = g_lie == 11 ? 900 : 2 };
+    memcpy(add(sizeof(six)), &six, sizeof(six));
+    n = sizeof(struct cosmo_netctl_filter6) + 2 * sizeof(struct cosmo_netctl_flow6);
+    memset(add(n), 0xa5, n);
+    struct cosmo_netctl_net6_list net = { .version = COSMO_NETCTL_VERSION, .addr_count = g_lie == 12 ? 900 : 3, .route_count = 1, .neigh_count = 2,
+                                          .dns_count = (uint16_t)(g_lie == 13 ? g_servers6 + 1 : g_servers6) };
+    memcpy(add(sizeof(net)), &net, sizeof(net));
+    n = 3 * sizeof(struct cosmo_netctl_addr6) + sizeof(struct cosmo_netctl_route6) + 2 * sizeof(struct cosmo_netctl_neigh6);
+    memset(add(n), 0xa5, n);
+    memcpy(add(g_servers6 * sizeof(g_dns6[0])), g_dns6, g_servers6 * sizeof(g_dns6[0]));
 }
 
 static struct cosmo_netctl_lease *give(unsigned i, const char *ifname, uint8_t state, const char *dns0, const char *dns1,
@@ -241,6 +263,7 @@ static void fresh(void)
     memset(g_files, 0, sizeof(g_files));
     memset(g_lease, 0, sizeof(g_lease));
     g_leases = 0;
+    g_servers6 = 0;
     g_lie = 0;
     g_full = false;
     g_asleep = NULL;
@@ -304,7 +327,7 @@ static void test_refused(void)
     give(0, "eth0", COSMO_NETCTL_DHCP_BOUND, NULL, NULL, "");
     put_file("/etc/resolv.conf", "mine\n");
     EXPECT(netcfg("") == 1 && holds("/etc/resolv.conf", "mine\n") && g_writes == 0);
-    EXPECT(strcmp(g_err, "netcfg: no lease names a DNS server; left as it was: /etc/resolv.conf\n") == 0);
+    EXPECT(strcmp(g_err, "netcfg: no lease and no router names a DNS server; left as it was: /etc/resolv.conf\n") == 0);
     give(0, "eth0", COSMO_NETCTL_DHCP_BOUND, "1.2.3.4", NULL, "");
     g_full = true;
     EXPECT(netcfg("") == 1 && holds("/etc/resolv.conf", "mine\n") && holds("/etc/resolv.conf.netcfg", NULL));
@@ -313,12 +336,44 @@ static void test_refused(void)
     static const char *const wrong[] = { "--wait", "--wait x", "--wait 601", "--wait 1x", "--wait 6000", "--resolv", "shout" };
     for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++)
         EXPECT(netcfg(wrong[i]) == 2 && g_err[0] != '\0' && g_writes == 0);
-    for (g_lie = 1; g_lie <= 4; g_lie++)
+    for (g_lie = 1; g_lie <= 13; g_lie += g_lie == 7 ? 3 : 1)
         EXPECT(netcfg("show") == 1 && strcmp(g_err, "netcfg: the snapshot is shorter than its counts say\n") == 0);
     g_lie = 8;
     EXPECT(netcfg("show") == 1 && strstr(g_err, "netcfg: cannot open /dev/net/tapctl: ") == g_err);
     g_lie = 9;
     EXPECT(netcfg("show") == 1 && strstr(g_err, "version") != NULL);
+}
+
+/* A router's servers (RFC 8106): after the leases', and alone when no lease names one. */
+static void test_routers(void)
+{
+    fresh();
+    give(0, "eth0", COSMO_NETCTL_DHCP_BOUND, "10.0.2.3", NULL, "");
+    g_dns6[0] = (struct cosmo_netctl_dns6){ .ifname = "eth0", .addr = { 0x20, 1, 0xd, 0xb8, [15] = 0x53 }, .expires_ms = 9 };
+    g_dns6[1] = (struct cosmo_netctl_dns6){ .ifname = "eth1", .addr = { 0xfe, 0x80, [15] = 1 }, .expires_ms = 9 };
+    g_servers6 = 2;
+    EXPECT(netcfg("") == 0 && strstr(g_out, "3 nameserver(s)") != NULL);
+    EXPECT(holds("/etc/resolv.conf", HEAD "nameserver 10.0.2.3\nnameserver 2001:db8::53\nnameserver fe80::1%eth1\n"));
+    EXPECT(netcfg("show") == 0 && strstr(g_out, "eth0: a router's dns 2001:db8::53\neth1: a router's dns fe80::1%eth1\n") != NULL);
+    g_leases = 0;
+    EXPECT(netcfg("") == 0 && g_slept == 0 && holds("/etc/resolv.conf", HEAD "nameserver 2001:db8::53\nnameserver fe80::1%eth1\n"));
+    /* All there can be: twelve and four. */
+    for (unsigned i = 0; i < 4; i++) {
+        char a[3][24];
+        for (unsigned k = 0; k < 3; k++)
+            snprintf(a[k], sizeof(a[k]), "255.255.25%u.25%u", k, i);
+        struct cosmo_netctl_lease *l = give(i, "eth0", COSMO_NETCTL_DHCP_BOUND, a[0], a[1], "");
+        l->dns[2] = inet_addr(a[2]);
+        l->dns_count = 3;
+        g_dns6[i] = (struct cosmo_netctl_dns6){ .ifname = "longname", .expires_ms = 9 };
+        memset(g_dns6[i].addr, 0xfe, 16);
+        g_dns6[i].addr[1] = 0x80;
+    }
+    g_servers6 = 4;
+    EXPECT(netcfg("") == 0 && strstr(g_out, "16 nameserver(s)") != NULL);
+    int f = file_at("/etc/resolv.conf");
+    EXPECT(f >= 0 && g_files[f].size > 560 && memcmp(g_files[f].data + g_files[f].size - 15, "fefe%longname\n", 14) != 0 &&
+           memcmp(g_files[f].data + g_files[f].size - 14, "fefe%longname\n", 14) == 0);
 }
 
 static void bound_late(unsigned n)
@@ -397,7 +452,8 @@ static void test_watch(void)
 }
 
 static const struct host_test tests[] = {
-    { "netcfg show", test_show },       { "netcfg once", test_once },   { "netcfg refused", test_refused },
+    { "netcfg show", test_show },       { "netcfg once", test_once },
+    { "netcfg routers", test_routers },   { "netcfg refused", test_refused },
     { "netcfg wait", test_wait },       { "netcfg watch", test_watch },
 };
 

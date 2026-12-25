@@ -312,6 +312,7 @@ int main(int argc, char **argv)
             break;
         add_input(buf, n);
     }
+    free(buf);
     unsigned nr_seeds = g_nr_inputs;
     bool replay_only = false;
     for (unsigned i = 0; i < nr_paths; i++) {
@@ -347,7 +348,6 @@ int main(int argc, char **argv)
     printf("fuzz: %u seed(s), %u corpus input(s), %lu mutation(s): no failure\n", nr_seeds, g_nr_inputs - nr_seeds,
            runs);
     free(mut);
-    free(buf);
     for (unsigned i = 0; i < g_nr_inputs; i++)
         free(g_inputs[i].data);
     return 0;

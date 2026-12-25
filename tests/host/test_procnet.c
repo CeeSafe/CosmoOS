@@ -28,6 +28,7 @@
 #include <kernel/net/udp.h>
 #include <kernel/netif.h>
 #include <kernel/printf.h>
+#include <uapi/cosmo/netctl.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -40,10 +41,13 @@
 /* The values procnet.cee writes as its own constants, each the header's. */
 _Static_assert(PROCNET_TEXT_MAX == 64u * 1024u - 64u && PROCNET_DEV == 0 && PROCNET_ROUTE == 1 && PROCNET_ARP == 2 &&
                PROCNET_TCP == 3 && PROCNET_TCP6 == 4 && PROCNET_UDP == 5 && PROCNET_UDP6 == 6 &&
-               PROCNET_IF_INET6 == 7 && PROCNET_COUNT == 8, "procnet.cee's procnet.h values");
+               PROCNET_IF_INET6 == 7 && PROCNET_IPV6_ROUTE == 8 && PROCNET_COUNT == 9, "procnet.cee's procnet.h values");
 _Static_assert(NETIF_MAX == 32 && NETIF_LOOPBACK == 2 && IPV4_ROUTES_MAX == 65 && ARP_TABLE_SIZE == 64 &&
                COSMO_AF_INET == 2 && COSMO_AF_INET6 == 10 && ENOENT == 2 && ENOMEM == 12,
                "procnet.cee's interface, route, ARP, family and errno values");
+_Static_assert(NETIF_UP == 1 && NETIF_NODEFAULT == 16 && COSMO_NETCTL_MAX_ADDRS6 == 24 && COSMO_NETCTL_MAX_ROUTES6 == 32 &&
+               COSMO_NETCTL_ADDR6_TENTATIVE == 1 && COSMO_NETCTL_ADDR6_DUPLICATE == 3 && COSMO_NETCTL_ORIGIN6_LINK == 0 &&
+               COSMO_NETCTL_ORIGIN6_ROUTER == 1, "procnet.cee's IPv6 values");
 _Static_assert(TCP_CLOSED == 0 && TCP_LISTEN == 1 && TCP_SYN_SENT == 2 && TCP_SYN_RCVD == 3 && TCP_ESTABLISHED == 4 &&
                TCP_FIN_WAIT_1 == 5 && TCP_FIN_WAIT_2 == 6 && TCP_CLOSE_WAIT == 7 && TCP_CLOSING == 8 &&
                TCP_LAST_ACK == 9 && TCP_TIME_WAIT == 10, "procnet.cee's enum tcp_state");
@@ -106,10 +110,13 @@ static uint64_t magnitude(void)
 
 static int g_fail_in = -1;
 static long g_live;
+static bool g_six;   /* test_inet6: the listings are its own */
 
 void *kmalloc(size_t size, unsigned flags)
 {
-    if (g_fail_in >= 0 && g_fail_in-- == 0) {
+    /* if_inet6's second listing (NET-10) came after the digest was recorded, and is not counted; test_inet6 fails it. */
+    bool later = size == COSMO_NETCTL_MAX_ADDRS6 * sizeof(struct cosmo_netctl_addr6) && !g_six;
+    if (!later && g_fail_in >= 0 && g_fail_in-- == 0) {
         /* The routes' listing had room for NETIF_MAX + 1 when the digest was recorded. */
         if (size == IPV4_ROUTES_MAX * sizeof(struct ipv4_route_info))
             size = (NETIF_MAX + 1) * sizeof(struct ipv4_route_info);
@@ -153,8 +160,30 @@ static void name(char *out, size_t n)
     snprintf(out, n, "%s", names[pick(sizeof(names) / sizeof(names[0]))]);
 }
 
+/* IPv6's addresses and routes: none while the digest is taken. */
+static struct netif_info g_ifs[4];
+static struct cosmo_netctl_addr6 g_addrs[4];
+static struct cosmo_netctl_route6 g_routes[4];
+static unsigned g_nifs, g_naddrs, g_nroutes;
+uint32_t addr6_list_addresses(struct cosmo_netctl_addr6 *out, uint32_t most)
+{
+    EXPECT(most == COSMO_NETCTL_MAX_ADDRS6);
+    memcpy(out, g_addrs, g_naddrs * sizeof(g_addrs[0]));
+    return g_naddrs;
+}
+uint32_t addr6_list_routes(struct cosmo_netctl_route6 *out, uint32_t most)
+{
+    EXPECT(most == COSMO_NETCTL_MAX_ROUTES6);
+    memcpy(out, g_routes, g_nroutes * sizeof(g_routes[0]));
+    return g_nroutes;
+}
+
 unsigned netif_list(struct netif_info *out, unsigned max)
 {
+    if (g_six) {
+        memcpy(out, g_ifs, g_nifs * sizeof(g_ifs[0]));
+        return g_nifs;
+    }
     unsigned n = count(max);
     if (n > max)
         n = max;   /* netif_list writes and returns at most max: the registry holds no more */
@@ -291,13 +320,14 @@ static void check_form(enum procnet_file f, const char *text, int len)
     note(7, lines);
 }
 
-static void render(enum procnet_file f)
+/* `noted` is the file's number in the digest, `f` the one now. */
+static void render(enum procnet_file noted, enum procnet_file f)
 {
     char *out = NULL;
     g_fail_in = pick(12) == 0 ? (int)pick(6) : -1;
     int rc = procnet_render(f, &out);
     g_fail_in = -1;
-    note(8, ((uint64_t)f << 32) | (uint32_t)rc);
+    note(8, ((uint64_t)noted << 32) | (uint32_t)rc);
     if (rc < 0) {
         EXPECT(rc == -ENOMEM || rc == -ENOENT);
         return;
@@ -307,15 +337,20 @@ static void render(enum procnet_file f)
     kfree(out);
 }
 
+/* The digest was recorded with these files, the ninth number naming none. */
+#define DIGEST_FILES 8u
+
 static void test_digest(void)
 {
     g_rng = SEED;
     g_digest = 0xcbf29ce484222325ull;
     long baseline = g_live;
-    for (unsigned f = 0; f < PROCNET_COUNT; f++)
+    for (unsigned f = 0; f < DIGEST_FILES; f++)
         mix(procnet_names[f], strlen(procnet_names[f]) + 1);
-    for (unsigned r = 0; r < ROUNDS; r++)
-        render((enum procnet_file)pick(PROCNET_COUNT + 1));   /* PROCNET_COUNT: no such file */
+    for (unsigned r = 0; r < ROUNDS; r++) {
+        unsigned f = pick(DIGEST_FILES + 1);
+        render((enum procnet_file)f, f < DIGEST_FILES ? (enum procnet_file)f : PROCNET_COUNT);
+    }
     EXPECT(g_live == baseline);
     printf("  procnet digest 0x%016llx over %u rounds\n", (unsigned long long)g_digest, ROUNDS);
     EXPECT(g_digest == PROCNET_DIGEST);
@@ -367,8 +402,81 @@ static void procnet_bench(void)
     printf("  bench /proc/net/tcp %.1f ns, /proc/net/dev %.1f ns\n", t[4], d[4]);
 }
 
+static void shows(enum procnet_file f, const char *want)
+{
+    char *out = NULL;
+    int rc = procnet_render(f, &out);
+    EXPECT(rc == (int)strlen(want) && strcmp(out, want) == 0);
+    kfree(out);
+}
+
+/* IPv6's two files (NET-10): lo, eth0 with every kind of address there is, a guest's tap. */
+static void test_inet6(void)
+{
+    g_six = true;
+    long baseline = g_live;
+    static const struct { const char *name; unsigned flags; uint8_t ll; } ifs[] = {
+        { "lo", NETIF_UP | NETIF_LOOPBACK, 0 }, { "tap0", NETIF_UP | NETIF_NODEFAULT, 9 }, { "eth0", NETIF_UP, 1 }, { "eth1", NETIF_UP, 0 },
+    };
+    for (g_nifs = 0; g_nifs < 4; g_nifs++) {
+        struct netif_info *f = &g_ifs[g_nifs];
+        memcpy(f->name, ifs[g_nifs].name, strlen(ifs[g_nifs].name));
+        f->index = g_nifs + 1;
+        f->flags = ifs[g_nifs].flags;
+        if (ifs[g_nifs].ll != 0)
+            f->ip6_ll = (struct in6_addr){ { 0xfe, 0x80, [15] = ifs[g_nifs].ll } };
+    }
+    const uint8_t net[16] = { 0x20, 0x01, 0x0d, 0xb8 };
+    static const struct { uint8_t state, origin; uint32_t valid, preferred; } addrs[] = {
+        { COSMO_NETCTL_ADDR6_VALID, COSMO_NETCTL_ORIGIN6_MANUAL, 0xffffffff, 0xffffffff },
+        { COSMO_NETCTL_ADDR6_TENTATIVE, COSMO_NETCTL_ORIGIN6_ROUTER, 5000, 0 },
+        { COSMO_NETCTL_ADDR6_DUPLICATE, COSMO_NETCTL_ORIGIN6_ROUTER, 5000, 4000 },
+        { COSMO_NETCTL_ADDR6_TENTATIVE, COSMO_NETCTL_ORIGIN6_LINK, 0xffffffff, 0xffffffff },
+    };
+    for (g_naddrs = 0; g_naddrs < 4; g_naddrs++) {
+        struct cosmo_netctl_addr6 *a = &g_addrs[g_naddrs];
+        *a = (struct cosmo_netctl_addr6){ .ifname = "eth0", .prefix = 64, .state = addrs[g_naddrs].state,
+                                          .origin = addrs[g_naddrs].origin, .valid_ms = addrs[g_naddrs].valid,
+                                          .preferred_ms = addrs[g_naddrs].preferred };
+        memcpy(a->addr, net, 16);
+        a->addr[15] = (uint8_t)(g_naddrs + 1);
+    }
+    shows(PROCNET_IF_INET6, "00000000000000000000000000000001 01 80 10 80       lo\n"
+                            "fe800000000000000000000000000009 02 40 20 80     tap0\n"
+                            "20010db8000000000000000000000001 03 40 00 80     eth0\n"
+                            "20010db8000000000000000000000002 03 40 00 60     eth0\n"
+                            "20010db8000000000000000000000003 03 40 00 48     eth0\n"
+                            "fe800000000000000000000000000001 03 40 20 c0     eth0\n");
+    const uint8_t router[16] = { 0xfe, 0x80, [15] = 2 };
+    g_routes[0] = (struct cosmo_netctl_route6){ .ifname = "eth0", .origin = COSMO_NETCTL_ORIGIN6_ROUTER, .expires_ms = 9000 };
+    memcpy(g_routes[0].gateway, router, 16);
+    g_routes[1] = (struct cosmo_netctl_route6){ .ifname = "eth0", .prefix = 64, .origin = COSMO_NETCTL_ORIGIN6_ROUTER, .expires_ms = 0xffffffff };
+    memcpy(g_routes[1].dst, net, 16);
+    g_routes[2] = (struct cosmo_netctl_route6){ .ifname = "eth1", .prefix = 128, .origin = COSMO_NETCTL_ORIGIN6_MANUAL, .expires_ms = 0xffffffff };
+    memcpy(g_routes[2].dst, net, 16);
+    memcpy(g_routes[2].gateway, router, 16);
+    g_nroutes = 3;
+#define NONE "00000000000000000000000000000000"
+    shows(PROCNET_IPV6_ROUTE,
+          NONE " 00 " NONE " 00 fe800000000000000000000000000002 00000400 00000000 00000000 00450003     eth0\n"
+          "20010db8000000000000000000000000 40 " NONE " 00 " NONE " 00000100 00000000 00000000 00040001     eth0\n"
+          "20010db8000000000000000000000000 80 " NONE " 00 fe800000000000000000000000000002 00000400 00000000 00000000 00000007     eth1\n"
+          "fe800000000000000000000000000000 40 " NONE " 00 " NONE " 00000100 00000000 00000000 00000001     eth0\n");
+    for (unsigned f = PROCNET_IF_INET6; f <= PROCNET_IPV6_ROUTE; f++)
+        for (int at = 0; at < 3; at++) {
+            char *out;
+            g_fail_in = at;
+            EXPECT(procnet_render((enum procnet_file)f, &out) == -ENOMEM);
+            g_fail_in = -1;
+        }
+    EXPECT(g_live == baseline);
+    g_six = false;
+    g_naddrs = g_nroutes = g_nifs = 0;
+}
+
 static const struct host_test tests[] = {
     { "procnet digest", test_digest },
+    { "procnet inet6", test_inet6 },
 };
 
 int main(void)

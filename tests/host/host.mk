@@ -46,9 +46,14 @@ HOST_ND_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nd.c kernel-services
 	tests/host/ceesafe_panic.c tests/host/test_nd.c
 HOST_DISKID_SRCS := $(HOST_COMMON_SRCS) drivers/storage/diskid.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_diskid.c
-HOST_IPV6_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv6.c kernel-services/network/mbuf.c \
+HOST_IPV6_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv6.c kernel-services/network/icmp6.c \
+	kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_ipv6.c
+HOST_ADDR6_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/addr6.c kernel-services/network/ipv6.c \
+	kernel-services/network/icmp6.c kernel-services/network/nd.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
+	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
+	tests/host/ceesafe_panic.c tests/host/test_addr6.c
 HOST_IPV4_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/ipv4.c kernel-services/network/ipfrag.c kernel-services/network/mbuf.c \
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_ipv4.c
@@ -68,6 +73,7 @@ HOST_SOCKET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/socket.c kernel-
 # TCP over the TCP fuzz target's host (tests/fuzz/shim_net.c) and the rest of the stack as the kernel's.
 HOST_TCP_SRCS := $(HOST_COMMON_SRCS) tests/fuzz/shim_net.c kernel-services/network/ether.c kernel-services/network/arp.c \
 	kernel-services/network/nd.c kernel-services/network/ipv4.c kernel-services/network/ipfrag.c kernel-services/network/ipv6.c \
+	kernel-services/network/icmp6.c kernel-services/network/addr6.c \
 	kernel-services/network/udp.c kernel-services/network/raw.c kernel-services/network/tcp.c kernel-services/network/tcp_ring.c \
 	kernel-services/network/tcp_ranges.c \
 	kernel-services/network/tcp_floor.c kernel-services/network/nat.c kernel-services/network/fw.c \
@@ -134,6 +140,11 @@ HOST_RELOC_A64_SRCS := $(HOST_COMMON_SRCS) kernel/arch/aarch64/modreloc.c tests/
 HOST_RELOC_X64_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/modreloc.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
 	tests/host/test_reloc_x86_64.c
 HOST_VIRTQ_SRCS := $(HOST_COMMON_SRCS) drivers/virtio/virtqueue.c drivers/virtio/virtq_used.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_virtq.c
+HOST_MBR_SRCS := $(HOST_COMMON_SRCS) kernel/block/mbr.c kernel/block/gpt.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_mbr.c
+# FAT volumes made by mtools, as the boot disk is.
+HOST_FAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/fat/fat.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_fat.c
+HOST_SECCOMP_SRCS := $(HOST_COMMON_SRCS) kernel/syscall/seccomp.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_seccomp.c
+HOST_AUDIT_SRCS := $(HOST_COMMON_SRCS) kernel/process/audit.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_audit.c
 HOST_CRED_SRCS := $(HOST_COMMON_SRCS) kernel/process/cred.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cred.c
 HOST_QUIESCE_SRCS := $(HOST_COMMON_SRCS) tests/host/test_quiesce.c
 HOST_SYNC_SRCS := $(HOST_COMMON_SRCS) kernel/scheduler/wait.c kernel/scheduler/wait_floor.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c kernel/scheduler/completion.c kernel/scheduler/completion_floor.c kernel/scheduler/semaphore.c \
@@ -144,7 +155,7 @@ HOST_FBVALID_SRCS := $(HOST_COMMON_SRCS) kernel/core/fbvalid.c kernel/ceesafe/ce
 HOST_DISPLAY_SRCS := $(HOST_COMMON_SRCS) boot/uefi/display_pick.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
 	tests/host/test_display.c
 # Partitions alone: the block layer, the GPT parser, the threads and the allocator are the test's.
-HOST_PART_SRCS := $(HOST_COMMON_SRCS) kernel/block/part.c kernel/core/printf.c kernel/ceesafe/ceesafe_rt_core.c \
+HOST_PART_SRCS := $(HOST_COMMON_SRCS) kernel/block/part.c kernel/block/mbr.c kernel/core/printf.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_part.c
 # The RAM block device alone: the block layer, the threads and the allocator are the test's.
 HOST_RAMBLK_SRCS := $(HOST_COMMON_SRCS) kernel/block/ramblk.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
@@ -165,6 +176,7 @@ HOST_SEED_SRCS := userland/system/seed.c kernel/ceesafe/ceesafe_rt_core.c tests/
 # cosmo-upgrade's CeeSafe parts, generated from upgrade_parts.cee, alone.
 HOST_NTFS_SHRINK_SRCS := userland/system/ntfs_shrink.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_ntfs_shrink.c
 HOST_LOAD_OPTION_SRCS := boot/uefi/load_option.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_load_option.c
+HOST_KERNEL_ELF_SRCS := boot/uefi/elf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_kernel_elf.c
 HOST_INSTALL_TABLE_SRCS := userland/system/install_table.c kernel/block/gpt.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_install_table.c
 HOST_UPGRADE_PARTS_SRCS := userland/system/upgrade_parts.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_upgrade_parts.c
 HOST_NETPARSE_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netparse.c
@@ -281,7 +293,9 @@ HOST_JITTER_SRCS := $(HOST_COMMON_SRCS) kernel/core/jitter.c kernel/ceesafe/cees
 
 HOST_NETCFG_SRCS := $(HOST_COMMON_SRCS) userland/system/netcfg.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_netcfg.c
-HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsmap $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_aml $(HOST_OUT)/test_acpi_devices $(HOST_OUT)/test_acpi $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_sync
+HOST_VMNET_SRCS := $(subst netcfg,vmnet,$(HOST_NETCFG_SRCS))
+HOST_IP_SRCS := $(subst netcfg,ip,$(HOST_NETCFG_SRCS))
+HOST_TESTS := $(HOST_OUT)/test_cksum $(HOST_OUT)/test_inet $(HOST_OUT)/test_ether $(HOST_OUT)/test_loopback $(HOST_OUT)/test_mbuf $(HOST_OUT)/test_netif $(HOST_OUT)/test_arp $(HOST_OUT)/test_nd $(HOST_OUT)/test_diskid $(HOST_OUT)/test_ipv6 $(HOST_OUT)/test_addr6 $(HOST_OUT)/test_ipv4 $(HOST_OUT)/test_udp $(HOST_OUT)/test_raw $(HOST_OUT)/test_fw $(HOST_OUT)/test_nat $(HOST_OUT)/test_socket $(HOST_OUT)/test_tcp $(HOST_OUT)/test_dhcp $(HOST_OUT)/test_tapsvc $(HOST_OUT)/test_tap $(HOST_OUT)/test_procnet $(HOST_OUT)/test_procfs $(HOST_OUT)/test_memdev $(HOST_OUT)/test_mountns $(HOST_OUT)/test_blkctl $(HOST_OUT)/test_pagecache $(HOST_OUT)/test_ramfs $(HOST_OUT)/test_fsctl $(HOST_OUT)/test_vfs $(HOST_OUT)/test_interrupt $(HOST_OUT)/test_buddy $(HOST_OUT)/test_slab $(HOST_OUT)/test_crypto $(HOST_OUT)/test_relsig $(HOST_OUT)/test_modelf $(HOST_OUT)/test_cosmofs $(HOST_OUT)/test_libc $(HOST_OUT)/test_pkg $(HOST_OUT)/test_linux $(HOST_OUT)/test_hv $(HOST_OUT)/test_vmx $(HOST_OUT)/test_hv_s2 $(HOST_OUT)/test_reloc_aarch64 $(HOST_OUT)/test_reloc_x86_64 $(HOST_OUT)/test_virtq $(HOST_OUT)/test_cred $(HOST_OUT)/test_audit $(HOST_OUT)/test_seccomp $(HOST_OUT)/test_fat $(HOST_OUT)/test_mbr $(HOST_OUT)/test_quiesce $(HOST_OUT)/test_lockdep $(HOST_OUT)/test_lockdep_threads $(HOST_OUT)/test_lockup $(HOST_OUT)/test_lz4 $(HOST_OUT)/test_chacha20 $(HOST_OUT)/test_keyslot $(HOST_OUT)/test_fbvalid $(HOST_OUT)/test_display $(HOST_OUT)/test_load_option $(HOST_OUT)/test_kernel_elf $(HOST_OUT)/test_fdt $(HOST_OUT)/test_vblk_dev $(HOST_OUT)/test_vnet_dev $(HOST_OUT)/test_gpt $(HOST_OUT)/test_part $(HOST_OUT)/test_ramblk $(HOST_OUT)/test_blk $(HOST_OUT)/test_pool $(HOST_OUT)/test_cputime $(HOST_OUT)/test_nice $(HOST_OUT)/test_fair $(HOST_OUT)/test_upgrade_be $(HOST_OUT)/test_seed $(HOST_OUT)/test_upgrade_parts $(HOST_OUT)/test_install_table $(HOST_OUT)/test_ntfs_shrink $(HOST_OUT)/test_pci_bar $(HOST_OUT)/test_jitter $(HOST_OUT)/test_handles $(HOST_OUT)/test_netparse $(HOST_OUT)/test_elf $(HOST_OUT)/test_cfsparse $(HOST_OUT)/test_cfsreach $(HOST_OUT)/test_cfsclone $(HOST_OUT)/test_cfsrollback $(HOST_OUT)/test_cfsscrub $(HOST_OUT)/test_cfscrypt $(HOST_OUT)/test_cfsresilver $(HOST_OUT)/test_cfsmember $(HOST_OUT)/test_cfscheck $(HOST_OUT)/test_cfssnap $(HOST_OUT)/test_cfsbuf $(HOST_OUT)/test_cfsalloc $(HOST_OUT)/test_cfscommit $(HOST_OUT)/test_cfsformat $(HOST_OUT)/test_cfscorrupt $(HOST_OUT)/test_cfshooks $(HOST_OUT)/test_cfscore $(HOST_OUT)/test_cfssnapctl $(HOST_OUT)/test_cfscsum $(HOST_OUT)/test_cfsdata $(HOST_OUT)/test_cfsfile $(HOST_OUT)/test_cfsvnode $(HOST_OUT)/test_cfsdirblk $(HOST_OUT)/test_cfsdir $(HOST_OUT)/test_usbdesc $(HOST_OUT)/test_rtl8168 $(HOST_OUT)/test_aml $(HOST_OUT)/test_acpi_devices $(HOST_OUT)/test_acpi $(HOST_OUT)/test_wallclock $(HOST_OUT)/test_syslogd $(HOST_OUT)/test_tcp_link $(HOST_OUT)/test_netcfg $(HOST_OUT)/test_vmnet $(HOST_OUT)/test_ip $(HOST_OUT)/test_spawn_request $(HOST_OUT)/test_cfsmap $(HOST_OUT)/test_sync
 
 $(HOST_OUT)/test_fbvalid: $(call src_paths,$(HOST_FBVALID_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -319,6 +333,11 @@ $(HOST_OUT)/test_load_option: $(call src_paths,$(HOST_LOAD_OPTION_SRCS)) | $(CEE
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $^ $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_kernel_elf: $(call src_paths,$(HOST_KERNEL_ELF_SRCS)) $(ROOT)/tests/host/kernel_image.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I$(ROOT)/boot/uefi -I$(ROOT)/boot/protocol $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_ntfs_shrink: $(call src_paths,$(HOST_NTFS_SHRINK_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -498,7 +517,7 @@ $(HOST_OUT)/test_elf: $(call src_paths,$(HOST_ELF_SRCS)) | $(CEE_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(call src_paths,$(HOST_ELF_SRCS)) $(HOST_LDFLAGS) -o $@
 
-# Its cosmo/syscall.h is the test's (tests/host/syslogd), before libc's.
+# Their cosmo/syscall.h is the tests' (tests/host/syslogd), before libc's.
 $(HOST_OUT)/test_syslogd: $(call src_paths,$(HOST_SYSLOGD_SRCS)) $(ROOT)/tests/host/syslogd/cosmo/syscall.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
@@ -508,11 +527,20 @@ $(HOST_OUT)/test_wallclock: $(call src_paths,$(HOST_WALLCLOCK_SRCS)) $(ROOT)/ker
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(call src_paths,$(HOST_WALLCLOCK_SRCS)) $(HOST_LDFLAGS) -o $@
-# Its cosmo/syscall.h is the test's (tests/host/netcfg), before libc's.
+# Their cosmo/syscall.h is the tests' (tests/host/netcfg), before libc's.
 $(HOST_OUT)/test_netcfg: $(call src_paths,$(HOST_NETCFG_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_NETCFG_SRCS)) $(HOST_LDFLAGS) -o $@
+$(HOST_OUT)/test_vmnet: $(call src_paths,$(HOST_VMNET_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_VMNET_SRCS)) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_ip: $(call src_paths,$(HOST_IP_SRCS)) $(ROOT)/tests/host/netcfg/cosmo/syscall.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(ROOT)/tests/host/netcfg $(call src_paths,$(HOST_IP_SRCS)) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_aml: $(call src_paths,$(HOST_AML_SRCS)) $(wildcard $(ROOT)/tests/host/aml/*.h) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
@@ -688,6 +716,30 @@ $(HOST_OUT)/test_handles: $(call src_paths,$(HOST_HANDLES_SRCS)) $(ROOT)/kernel/
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(call src_paths,$(HOST_HANDLES_SRCS)) $(HOST_LDFLAGS) -o $@
 
+$(HOST_OUT)/test_mbr: $(call src_paths,$(HOST_MBR_SRCS)) | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(call src_paths,$(HOST_MBR_SRCS)) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/fat/fat32k.txt: $(ROOT)/tests/host/fat_images.py
+	$(call log,FATIMG,$(dir $@))
+	$(Q)$(PYTHON) $< $(dir $@)
+
+$(HOST_OUT)/test_fat: $(call src_paths,$(HOST_FAT_SRCS)) $(ROOT)/tests/host/fat_host.h $(HOST_OUT)/fat/fat32k.txt | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -DFAT_IMAGES='"$(HOST_OUT)/fat"' $(call src_paths,$(HOST_FAT_SRCS)) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_seccomp: $(call src_paths,$(HOST_SECCOMP_SRCS)) $(ROOT)/kernel/include/kernel/thread.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -DARCH_X86_64=1 $(call src_paths,$(HOST_SECCOMP_SRCS)) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_audit: $(call src_paths,$(HOST_AUDIT_SRCS)) | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(call src_paths,$(HOST_AUDIT_SRCS)) $(HOST_LDFLAGS) -o $@
+
 $(HOST_OUT)/test_cred: $(call src_paths,$(HOST_CRED_SRCS)) $(ROOT)/kernel/include/kernel/cred.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
@@ -746,6 +798,11 @@ $(HOST_OUT)/test_diskid: $(call src_paths,$(HOST_DISKID_SRCS)) | $(CEE_STAMP)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_ipv6: $(call src_paths,$(HOST_IPV6_SRCS)) $(ROOT)/kernel/include/kernel/net/ip.h | $(CEE_STAMP)
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
+
+$(HOST_OUT)/test_addr6: $(call src_paths,$(HOST_ADDR6_SRCS)) $(ROOT)/kernel/include/kernel/net/ip.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@

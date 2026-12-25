@@ -24,6 +24,7 @@
 #include <kernel/mutex.h>
 #include <kernel/object.h>
 #include <kernel/part.h>
+#include <kernel/part_types.h>
 #include <kernel/thread.h>
 #include <kernel/wait.h>
 
@@ -251,6 +252,14 @@ struct blkdev *blk_nth(unsigned i)
     return g_reg[i];
 }
 
+struct blkdev *blk_find(const char *name)
+{
+    for (unsigned i = 0; i < g_nreg; i++)
+        if (strcmp(g_reg[i]->name, name) == 0)
+            return blk_nth(i);
+    return NULL;
+}
+
 /* ---- the disks' driver: bios accepted, refused, completed now or queued ---- */
 
 #define QUEUE_MAX 64
@@ -381,12 +390,17 @@ static const uint8_t *draw_type(void)
 }
 
 static int g_read_fail_pct;
+static const uint8_t *g_first_sector;   /* test_stick's: a disk with an older table (mbr.cee, the kernel's own) */
 
 int blk_read(struct blkdev *bd, uint64_t sector, uint32_t nsectors, void *buf)
 {
     note(25, sector);
     note(26, nsectors);
     mix(bd->name, strlen(bd->name));
+    if (g_first_sector != NULL) {
+        memcpy(buf, g_first_sector, bd->sector_size);
+        return 0;
+    }
     if ((int)pick(100) < g_read_fail_pct)
         return -EIO;
     memset(buf, 0x5a, (size_t)nsectors * bd->sector_size);
@@ -401,6 +415,8 @@ enum gpt_result gpt_parse(uint32_t sector_size, uint64_t nsectors, gpt_read_fn r
     EXPECT(scratch != NULL && out != NULL && why != NULL);
     if (read(ctx, 1, 1, scratch) != 0)
         return GPT_IO;
+    if (g_first_sector != NULL)
+        return GPT_NONE;   /* and the sector in `scratch`, as gpt.cee leaves it */
     unsigned r = pick(10);
     if (r == 0)
         return GPT_NONE;
@@ -799,8 +815,45 @@ static void test_digest(void)
     EXPECT(g_digest == PART_DIGEST);
 }
 
+/* A USB stick plugged in after boot: no GPT, a master boot record with one FAT partition. */
+static void test_stick(void)
+{
+    static uint8_t first[4096];
+    memcpy(first + 440, "\xef\xbe\xad\xde", 4);
+    memcpy(first + 446, "\x80\0\0\0\x0c\0\0\0\x20\0\0\0\x40\0\0\0", 16);   /* sectors 32-95 */
+    first[510] = 0x55;
+    first[511] = 0xaa;
+    g_first_sector = first;
+    g_read_fail_pct = g_thread_fail_pct = 0;
+    g_refuse_pct = 0;
+    g_disk_serial = 0;
+    add_disk(0);
+    if (g_disks[0] == NULL) {
+        EXPECT(!"a disk");
+        return;
+    }
+    struct blkdev *disk = &g_disks[0]->bd;
+    char name[BLKDEV_NAME_MAX + 4];
+    size_t n = strlen(disk->name);
+    snprintf(name, sizeof(name), "%s%s1", disk->name, disk->name[n - 1] >= '0' && disk->name[n - 1] <= '9' ? "p" : "");
+    blk_part_scan_late("no such disk");
+    blk_part_scan_late(disk->name);
+    struct blkdev *part = blk_find(name);
+    EXPECT(part != NULL);
+    if (part != NULL) {
+        struct blk_part_info info;
+        EXPECT(part->capacity == 64 && part->sector_size == disk->sector_size);
+        EXPECT(blk_part_info(part, &info) && info.index == 1 && info.start == 32 && info.type[0] == 0x0c);
+        blkdev_put(part);
+    }
+    remove_disk(0);
+    EXPECT(g_nreg == 0 && g_live == 0);
+    g_first_sector = NULL;
+}
+
 static const struct host_test tests[] = {
     { "part digest", test_digest },
+    { "a stick after boot", test_stick },
 };
 
 int main(void)

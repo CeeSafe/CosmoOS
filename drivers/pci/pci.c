@@ -18,6 +18,7 @@ void pci_route_usb3_ports(void);   /* pch_usb.cee: Intel's switchable USB ports 
 #include <kernel/blk.h>
 #include <kernel/mutex.h>
 #include <kernel/part.h>
+#include <kernel/part_types.h>
 #include <kernel/string.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
@@ -658,13 +659,7 @@ static void scan_new_disks(char (*before)[BLKDEV_NAME_MAX], unsigned nbefore)
             old = strcmp(now[i], before[k]) == 0;
         if (old)
             continue;
-        struct blkdev *bd = blk_find(now[i]);
-        if (bd == NULL)
-            continue;
-        unsigned parts = 0;
-        int rc = blk_part_scan(bd, &parts);
-        kinfo("part: %s registered after boot: %u partition(s)%s", bd->name, parts, rc == 0 ? "" : " (no table)");
-        blkdev_put(bd);
+        blk_part_scan_late(now[i]);
     }
 }
 

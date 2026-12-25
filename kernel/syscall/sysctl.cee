@@ -5,6 +5,11 @@
 // fit, and its full length reported. The statistics records are locals of u64 words at least their size, which the C
 // compiler checks (the extern block).
 
+@header("kernel/audit_types.h")
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+}
+
 @header(
     "arch/cpu.h", "kernel/blk.h", "kernel/bootfs.h", "kernel/bootinfo.h", "kernel/cosmofs.h", "kernel/cred.h",
     "kernel/errno.h", "kernel/faultinject.h", "kernel/hv.h", "kernel/netif.h", "kernel/pagecache.h", "kernel/percpu.h",
@@ -507,7 +512,7 @@ unsafe fn sysctlSet(a: *mut syscall_args) -> i64 {
     let faultErrors = isName(name, "fs.fault_errors");
     let resilverRate = isName(name, "fs.resilver_rate");
     if (faultErrors || resilverRate || isName(name, "fs.scrub_rate")) {
-        if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+        if (!cred_use(PRIV_SYS_ADMIN, "sysctl\0".ptr as *CChar, np as *CChar)) {
             return -EPERM as i64;
         }
         let len = truncate<usize>(arg(a, 2));
@@ -541,7 +546,7 @@ unsafe fn sysctlSet(a: *mut syscall_args) -> i64 {
     if (!isName(name, "kernel.hostname")) {
         return -EROFS as i64;
     }
-    if (!cred_has(cred_current(), PRIV_SYS_ADMIN)) {
+    if (!cred_use(PRIV_SYS_ADMIN, "sysctl\0".ptr as *CChar, np as *CChar)) {
         return -EPERM as i64;
     }
     let len = truncate<usize>(arg(a, 2));

@@ -1,0 +1,373 @@
+// elf.cee - The kernel's ELF file, checked and copied into memory, and the address it runs at (loader.h;
+// docs/boot/design.md, "Loading the kernel" and "The kernel's address"), in CeeSafe since 2026-12-23.
+//
+// The input is an untrusted buffer read from the boot volume: every offset and size is checked against it before it is
+// used. The kernel is linked for one higher-half address and runs at that address plus a slide picked at each boot, so
+// its file carries the places in its image that hold an address, in a section of its own (.cosmo.slide, which
+// scripts/kernel-slide.py writes and checks). Physically it lands wherever the firmware has room; the bootstrap page
+// tables bridge the two. tests/host/test_kernel_elf.c and fuzz_kernel_elf hold it to this.
+
+@header("loader.h", "cosmoboot.h")
+extern "C" {
+    struct elf_segment {
+        vaddr: u64;
+        size: u64;
+        flags: u32;
+    }
+    struct elf_image {
+        entry: u64;
+        virt_base: u64;
+        virt_end: u64;
+        phys_base: u64;
+        slide: u64;
+        note_version: u32;
+        segment_count: u32;
+        segments: [elf_segment; 8];
+    }
+    @cvalue("ELF_MAX_SEGMENTS")
+    const MAX_SEGMENTS: u32 = 8;
+    @cvalue("COSMOBOOT_VERSION")
+    const VERSION: u32 = 10;
+    @cvalue("COSMOBOOT_NOTE_TYPE")
+    const NOTE_TYPE: u32 = 1;
+    @cvalue("EFI_LOAD_ERROR")
+    const LOAD_ERROR: u64 = 0x8000000000000001;
+    @cvalue("EFI_UNSUPPORTED")
+    const UNSUPPORTED: u64 = 0x8000000000000003;
+    @cvalue("EFI_MEMORY_TYPE_COSMO_KERNEL")
+    const MEMORY_KERNEL: u32 = 0x80000000;
+    fn alloc_pages_low(pages: u64, kind: u32, out: *mut u64, fallbackUsed: *mut bool) -> u64;
+    fn lputs(s: *CChar);
+}
+
+const PAGE: u64 = 4096;
+const EHDR: usize = 64;
+const PHDR: u64 = 56;
+const SHDR: u64 = 64;
+const ET_EXEC: u16 = 2;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_ALL: u32 = 7;
+
+/// The kernel moves in steps of this: more than any alignment inside it, and whole pages.
+const SLIDE_STEP: u64 = 0x10000;
+/// The image stays inside this much above its linked address; modules go above the image (arch_mmu_near_arena).
+const SLIDE_WINDOW: u64 = 0x4000_0000;
+/// The .cosmo.slide section: "COSMOSLD", how many 8-byte places it lists and how many 4-byte ones (u32 each), then their
+/// offsets in the image, the 8-byte ones first (u32 each).
+const SLIDE_HEAD: usize = 16;
+
+fn le16(b: Slice<u8>, at: usize) -> u16 => b[at] as u16 | (b[at + 1] as u16) << 8;
+
+fn le32(b: Slice<u8>, at: usize) -> u32 => le16(b, at) as u32 | (le16(b, at + 2) as u32) << 16;
+
+fn le64(b: Slice<u8>, at: usize) -> u64 => le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32;
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    for (i in 0..4usize) {
+        b[at + i] = truncate<u8>(v >> truncate<u32>(i * 8));
+    }
+}
+
+/// Whether `len` bytes at `off` lie inside a file of `size` bytes.
+fn inFile(off: u64, len: u64, size: usize) -> bool => off <= size as u64 && len <= size as u64 - off;
+
+fn matches(b: Slice<u8>, at: usize, want: Slice<u8>) -> bool {
+    for (i in 0..want.length) {
+        if (b[at + i] != want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Prints why, for the status to give up with.
+/// Safety: `why` ends in a zero byte.
+fn refuse(why: Slice<u8>) -> u64 {
+    unsafe { lputs(why.ptr as *CChar); }
+    return LOAD_ERROR;
+}
+
+/// Prints `n` in decimal.
+/// Safety: the text it hands over ends in a zero byte.
+fn number(n: u32) {
+    var text: [u8; 11] = [0; 11];
+    var at: usize = 10;
+    var rest = n;
+    while (true) {
+        at -= 1;
+        text[at] = truncate<u8>(rest % 10) + 48;
+        rest /= 10;
+        if (rest == 0) {
+            break;
+        }
+    }
+    unsafe { lputs(borrow text[at] as *u8 as *CChar); }
+}
+
+/// A program header's fields.
+struct Phdr {
+    kind: u32;
+    flags: u32;
+    offset: u64;
+    vaddr: u64;
+    fileSize: u64;
+    memSize: u64;
+}
+
+/// Header `i` of the table, which the caller checked against the file.
+fn phdr(f: Slice<u8>, i: u16) -> Phdr {
+    let at = (le64(f, 32) + i as u64 * PHDR) as usize;
+    return Phdr {
+        kind: le32(f, at),
+        flags: le32(f, at + 4),
+        offset: le64(f, at + 8),
+        vaddr: le64(f, at + 16),
+        fileSize: le64(f, at + 32),
+        memSize: le64(f, at + 40),
+    };
+}
+
+fn up4(n: u32) -> u64 => (n as u64 + 3) / 4 * 4;
+
+/// The boot protocol version a PT_NOTE segment (inside the file) carries, 0 for none.
+fn noteVersion(f: Slice<u8>, ph: borrow Phdr) -> u32 {
+    let name = "COSMO\0".bytes();
+    var at = ph.offset;
+    let end = ph.offset + ph.fileSize;
+    while (at + 12 <= end) {
+        let nameSize = le32(f, at as usize);
+        let descSize = le32(f, at as usize + 4);
+        let descAt = at + 12 + up4(nameSize);
+        let next = descAt + up4(descSize);
+        if (next > end) {
+            break;
+        }
+        if (le32(f, at as usize + 8) == NOTE_TYPE && nameSize as usize == name.length && descSize == 4 &&
+            matches(f, at as usize + 12, name)) {
+            return le32(f, descAt as usize);
+        }
+        at = next;
+    }
+    return 0;
+}
+
+/// Checks the file and fills `img` but for where it goes: 0, or the status to give up with, the reason said.
+/// Safety: `machineName` is a string; it is only printed.
+fn check(f: Slice<u8>, machine: u16, machineName: *CChar, img: borrow mut elf_image) -> u64 {
+    if (f.length < EHDR) {
+        return LOAD_ERROR;
+    }
+    if (f[0] != 0x7f || f[1] != 0x45 || f[2] != 0x4c || f[3] != 0x46 || f[4] != 2 || f[5] != 1 || f[6] != 1) {
+        return refuse("cosmoboot: not an ELF64 little-endian file\n\0".bytes());
+    }
+    if (le16(f, 16) != ET_EXEC) {
+        return refuse("cosmoboot: kernel must be ET_EXEC\n\0".bytes());
+    }
+    if (le16(f, 18) != machine) {
+        let _ = refuse("cosmoboot: kernel is not \0".bytes());
+        unsafe { lputs(machineName); }
+        return refuse("\n\0".bytes());
+    }
+    let count = le16(f, 56);
+    if (le16(f, 54) as u64 != PHDR || count == 0 || !inFile(le64(f, 32), count as u64 * PHDR, f.length)) {
+        return refuse("cosmoboot: bad program header table\n\0".bytes());
+    }
+    // Every PT_LOAD, and the virtual span they make.
+    var lo = 0xffff_ffff_ffff_ffffu64;
+    var hi: u64 = 0;
+    for (i in 0..count) {
+        let ph = phdr(f, i);
+        if (ph.kind == PT_NOTE && inFile(ph.offset, ph.fileSize, f.length)) {
+            let v = noteVersion(f, borrow ph);
+            if (v != 0) {
+                img.note_version = v;
+            }
+        }
+        if (ph.kind != PT_LOAD) {
+            continue;
+        }
+        let last = ph.vaddr.checkedAdd(ph.memSize) ?? 0;
+        if (ph.memSize < ph.fileSize || !inFile(ph.offset, ph.fileSize, f.length) || last < ph.vaddr ||
+            last > 0xffff_ffff_ffff_f000) {
+            return refuse("cosmoboot: PT_LOAD out of bounds\n\0".bytes());
+        }
+        if (img.segment_count >= MAX_SEGMENTS) {
+            return refuse("cosmoboot: too many PT_LOAD segments\n\0".bytes());
+        }
+        if ((ph.flags & PF_W) != 0 && (ph.flags & PF_X) != 0) {
+            return refuse("cosmoboot: refusing writable+executable segment (W^X)\n\0".bytes());
+        }
+        let from = ph.vaddr / PAGE * PAGE;
+        let to = (last + PAGE - 1) / PAGE * PAGE;
+        // Segments with different permissions must not share a page.
+        for (j in 0..img.segment_count as usize) {
+            let o = borrow img.segments[j];
+            if (from < o.vaddr + o.size && o.vaddr < to) {
+                return refuse("cosmoboot: PT_LOAD segments overlap at page granularity\n\0".bytes());
+            }
+        }
+        let s = borrow mut img.segments[img.segment_count as usize];
+        s.vaddr = from;
+        s.size = to - from;
+        s.flags = ph.flags & PF_ALL;
+        img.segment_count += 1;
+        lo = if (from < lo) from else lo;
+        hi = if (to > hi) to else hi;
+    }
+    if (img.segment_count == 0) {
+        return refuse("cosmoboot: no PT_LOAD segments\n\0".bytes());
+    }
+    // The entry must land inside an executable segment: gaps between segments are unmapped and the others are not
+    // executable, so any other entry would fault on the first instruction.
+    let entry = le64(f, 24);
+    var entryOk = false;
+    for (j in 0..img.segment_count as usize) {
+        let o = borrow img.segments[j];
+        if ((o.flags & PF_X) != 0 && entry >= o.vaddr && entry < o.vaddr + o.size) {
+            entryOk = true;
+        }
+    }
+    if (!entryOk) {
+        return refuse("cosmoboot: entry point not inside an executable segment\n\0".bytes());
+    }
+    if (img.note_version == 0) {
+        return refuse("cosmoboot: kernel carries no .note.cosmoboot\n\0".bytes());
+    }
+    if (img.note_version != VERSION) {
+        let _ = refuse("cosmoboot: kernel wants boot protocol v\0".bytes());
+        number(img.note_version);
+        let _ = refuse(", loader speaks v\0".bytes());
+        number(VERSION);
+        let _ = refuse("\n\0".bytes());
+        return UNSUPPORTED;
+    }
+    img.virt_base = lo;
+    img.virt_end = hi;
+    img.entry = entry;
+    return 0;
+}
+
+/// The file's .cosmo.slide section, or nothing: a kernel without one runs where it was linked.
+fn slideTable(f: Slice<u8>) -> Slice<u8>? {
+    let table = le64(f, 40);
+    let count = le16(f, 60);
+    let names = le16(f, 62);
+    if (le16(f, 58) as u64 != SHDR || names >= count || !inFile(table, count as u64 * SHDR, f.length)) {
+        return null;
+    }
+    let strings = (table + names as u64 * SHDR) as usize;
+    let stringsAt = le64(f, strings + 24);
+    let stringsSize = le64(f, strings + 32);
+    if (!inFile(stringsAt, stringsSize, f.length)) {
+        return null;
+    }
+    let want = ".cosmo.slide\0".bytes();
+    for (i in 0..count) {
+        let at = (table + i as u64 * SHDR) as usize;
+        let name = le32(f, at) as u64;
+        if (name + want.length as u64 > stringsSize || !matches(f, (stringsAt + name) as usize, want)) {
+            continue;
+        }
+        let from = le64(f, at + 24);
+        let size = le64(f, at + 32);
+        if (!inFile(from, size, f.length)) {
+            return null;
+        }
+        return f[from as usize..(from + size) as usize];
+    }
+    return null;
+}
+
+/// How far the kernel moves: a multiple of SLIDE_STEP that keeps it inside the window, from a random number.
+fn pick(random: u64, span: u64) -> u64 {
+    if (span >= SLIDE_WINDOW) {
+        return 0;
+    }
+    return random % ((SLIDE_WINDOW - span) / SLIDE_STEP + 1) * SLIDE_STEP;
+}
+
+/// Adds `slide` to every address the table lists in `image`: false, with the image in pieces, when the table does not
+/// fit it.
+fn moveBy(image: SliceMut<u8>, table: Slice<u8>, slide: u64) -> bool {
+    if (table.length < SLIDE_HEAD || !matches(table, 0, "COSMOSLD".bytes())) {
+        return false;
+    }
+    let wide = le32(table, 8) as u64;
+    let all = wide + le32(table, 12) as u64;
+    if (table.length as u64 != SLIDE_HEAD as u64 + all * 4) {
+        return false;
+    }
+    for (i in 0..all) {
+        let at = le32(table, SLIDE_HEAD + i as usize * 4) as usize;
+        let size: usize = if (i < wide) 8 else 4;
+        if (at + size > image.length) {
+            return false;
+        }
+        // Both kinds hold an address of the top 2 GiB, whose low half is all that a slide inside it changes.
+        let old = le32(image[..], at);
+        let sum = old as u64 + slide;
+        if (old < 0x8000_0000 || sum > 0xffff_ffff || (size == 8 && le32(image[..], at + 4) != 0xffff_ffff)) {
+            return false;
+        }
+        put32(image, at, truncate<u32>(sum));
+    }
+    return true;
+}
+
+/// Checks the kernel's file and copies it into memory of its own: `img` says where. With `random` not 0 it goes to a
+/// random address, when the file says how.
+/// Safety: `file` holds `size` bytes, `machineName` is a string, `out` and `fallbackUsed` are writable.
+@export("elf_load")
+unsafe fn load(
+    file: *u8,
+    size: usize,
+    machine: u16,
+    machineName: *CChar,
+    random: u64,
+    out: *mut elf_image,
+    fallbackUsed: *mut bool,
+) -> u64 {
+    let img = Ptr.toBorrowMut(out);
+    let f = Slice.fromRaw(file, size);
+    let status = check(f, machine, machineName, img);
+    if (status != 0) {
+        return status;
+    }
+    // One contiguous physical span keeps the relation of the two addresses a single offset, which is all the bootstrap
+    // page tables need. The pages come zeroed: .bss and the gaps between the segments need no more.
+    let span = img.virt_end - img.virt_base;
+    var phys: u64 = 0;
+    let got = alloc_pages_low(span / PAGE, MEMORY_KERNEL, borrow mut phys as *mut u64, fallbackUsed);
+    if ((got >> 63) != 0) {
+        return got;
+    }
+    img.phys_base = phys;
+    let image = SliceMut.fromRaw(phys as usize as *mut u8, span as usize);
+    for (i in 0..le16(f, 56)) {
+        let ph = phdr(f, i);
+        if (ph.kind == PT_LOAD) {
+            let at = (ph.vaddr - img.virt_base) as usize;
+            let n = ph.fileSize as usize;
+            image[at..at + n].copyFrom(f[ph.offset as usize..ph.offset as usize + n]);
+        }
+    }
+    let table = slideTable(f) ?? { return 0; };
+    if (random == 0) {
+        return 0;
+    }
+    let slide = pick(random, span);
+    if (!moveBy(image, table, slide)) {
+        return refuse("cosmoboot: the kernel's list of its addresses does not fit it\n\0".bytes());
+    }
+    img.slide = slide;
+    img.virt_base += slide;
+    img.virt_end += slide;
+    img.entry += slide;
+    for (j in 0..img.segment_count as usize) {
+        img.segments[j].vaddr += slide;
+    }
+    return 0;
+}

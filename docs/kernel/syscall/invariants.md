@@ -77,7 +77,7 @@ under a mask that omits them are not tested.
 with atomic stores, and only narrows; the dispatcher reads it word by
 word with atomic loads and no lock.** `syscall_filter_install` stores
 `old & new` for every word (words not supplied count as zero);
-`inherit_syscall_mask` decides and copies the child's mask in one hold
+`process_inherit_syscall_mask` decides and copies the child's mask in one hold
 of the parent's lock. Check: `widen` (a second, wider mask restores
 nothing; confirmed against the bug by replacing the intersection with
 an assignment, S14); review of the two lock sites. Gap: no test races

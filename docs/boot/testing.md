@@ -64,6 +64,19 @@ merged map); and the entry containing `kernel_phys_base` is not typed
 rejected loader types). A failure prints `SELFTEST: bootinfo ... FAIL:
 <check>` and the harness fails the run.
 
+## The kernel's file and its address
+
+`test_kernel_elf` (`make host-test`) runs `elf.cee` on a small kernel file:
+the image lands byte for byte, 60,000 random numbers put it on every part of
+the window with the slide added to the listed addresses and to nothing else,
+and each rule refuses with its own line. `fuzz_kernel_elf` (`make fuzz`) gives
+it any file. `make test-security`'s `kaslr` stage boots three times and
+requires three addresses, each also read in the kernel's log as root, then
+once more with `kaslr=off`.
+
+Every other boot test runs the kernel at a random address too, and
+`make test-crash` requires a panic there to name its functions.
+
 ## Panic-path test through the boot mappings
 
 ```sh
@@ -82,7 +95,9 @@ nothing more, and that NX/WP did not interfere with the report. See
 
 `scripts/check-kernel-elf.sh` (run by the kernel link rule) verifies the
 three PT_LOAD segments are W^X and that PT_NOTE exists, which is exactly
-what `elf_load()` will check again at boot. A regression is caught
+what `elf_load()` will check again at boot. `scripts/kernel-slide.py`, run
+before it, lists the addresses in the image and proves the list against a
+second link. A regression is caught
 without a QEMU run.
 
 ## Manual inspection
@@ -212,10 +227,6 @@ a boot starts from the other one
 - The boot entry on real firmware (the laptop's, Hyper-V's): the code
   asks nothing of a firmware's variable store that OVMF and AAVMF do not.
 
-- Host-side fuzzing of `elf_load()` and `parse_notes()` with malformed
-  inputs. Both are pure functions of a byte buffer apart from the
-  allocation call, so a harness that stubs `alloc_pages_low()` can run
-  them natively; this is the highest-value next test for this subsystem.
 - Firmware that rejects loader-defined memory types (the fallback path is
   implemented but only exercised by inspection; OVMF accepts them).
 - Firmware that places the framebuffer or the ACPI tables above the top

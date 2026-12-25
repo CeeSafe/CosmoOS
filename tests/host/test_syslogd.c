@@ -48,8 +48,14 @@ static void forget_files(void)
     g_full = g_no_var = false;
 }
 
+static char g_audit[4096];   /* /dev/audit: what it has not given yet */
+
 long cosmo_open(const char *path, int flags, unsigned mode)
 {
+    if (strcmp(path, "/dev/audit") == 0) {
+        EXPECT(flags == COSMO_O_RDONLY);
+        return 5;
+    }
     EXPECT(flags == (COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_APPEND) && mode == 0640);
     if (g_no_var)
         return -COSMO_ENOENT;
@@ -202,6 +208,13 @@ static long (*g_next)(void *buf, size_t len);   /* the next datagram, or the end
 
 long cosmo_read(int h, void *buf, size_t len)
 {
+    if (h == 5) {
+        size_t n = strlen(g_audit);
+        EXPECT(n < len);
+        memcpy(buf, g_audit, n);
+        g_audit[0] = '\0';
+        return (long)n;
+    }
     EXPECT(h == 4 && len == 1024);
     long n = g_next(buf, len);
     if (n == END)
@@ -526,8 +539,17 @@ static void test_kernel(void)
     ring_add("[ INFO] one\n");
     ring_add("[DEBUG] not this\n");
     ring_add("[ WARN] two\n[ERROR] three\nfour\n");
+    strcpy(g_audit, "sh[12] uid 0: mount /data\nmallory[40] uid 1000: set the clock: refused\n");
+    forget_files();
+    g_seconds = 1798034709;   /* 2026-12-23T14:05:09Z */
     EXPECT(run(2, k) == -1);
     EXPECT(g_rounds == 5);
+    int i = file_at("/var/log/audit");
+    static const char want[] = "2026-12-23T14:05:09Z sh[12] uid 0: mount /data\n"
+                               "2026-12-23T14:05:09Z mallory[40] uid 1000: set the clock: refused\n";
+    EXPECT(i >= 0 && g_files[i].size == sizeof(want) - 1 && memcmp(g_files[i].data, want, sizeof(want) - 1) == 0);
+    EXPECT(strstr(g_sent, "mallory") == NULL);   /* not through the socket */
+    forget_files();
 }
 
 static const struct host_test tests[] = {

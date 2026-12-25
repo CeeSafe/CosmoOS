@@ -49,9 +49,9 @@ unsigned procfs_texts_live(void);
  * listing ends at offset 1026, not 66, and the walk's later picks follow
  * from those offsets. Recorded again on 2026-12-23, from the CeeSafe, when
  * procmore.cee's files came: maps, statm, comm and mounts of a process, and
- * /proc/sys. And for smaps in a process's list: without it, it is
- * 0x41a078342c4d98e2 still. */
-#define PROCFS_DIGEST 0x97a6a23f7f2fc81full
+ * /proc/sys; and again that day for /proc/filesystems, and for
+ * /proc/net/ipv6_route: without that name it is 0xc29df0459c2c3897 still. */
+#define PROCFS_DIGEST 0xde64d55b9383b835ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -545,6 +545,7 @@ int vfs_mounts_render(char *out, size_t n)
 const char *const procnet_names[PROCNET_COUNT] = {
     [PROCNET_DEV] = "dev",   [PROCNET_ROUTE] = "route", [PROCNET_ARP] = "arp",   [PROCNET_TCP] = "tcp",
     [PROCNET_TCP6] = "tcp6", [PROCNET_UDP] = "udp",     [PROCNET_UDP6] = "udp6", [PROCNET_IF_INET6] = "if_inet6",
+    [PROCNET_IPV6_ROUTE] = "ipv6_route",
 };
 
 int procnet_render(enum procnet_file f, char **out)

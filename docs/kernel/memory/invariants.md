@@ -226,7 +226,7 @@ freeing everything).
 
 **M30. The near arena lies above the kernel image and within the
 architecture's branch reach of it.** The bounds come from
-`arch_mmu_near_arena()` (x86-64: `0xFFFFFFFF88000000` –
+`arch_mmu_near_arena()` (x86-64: `__kernel_start` + 128 MiB –
 `0xFFFFFFFFFF000000`, the top 2 GiB, so code built with
 `-mcmodel=kernel` addresses itself and the image with sign-extended
 32-bit relocations; AArch64: `align2M(__kernel_end)` – image base +

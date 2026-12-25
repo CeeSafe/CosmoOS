@@ -5643,6 +5643,10 @@ boots the next line is `firmware: 64-byte seed from EFI_RNG_PROTOCOL`
 the registers, so the loop at `0xeceb319` is not confirmed here. #623 changes
 a CI job's limit and this file only. The same job passed on main's next
 commit, `0e9a319f` (run 51380218277, job 158779258582). Still not attributed.
+**Since 2026-12-23** (`kernel-slide`) the loader makes this call earlier,
+before it unpacks the kernel, so a boot stopped in it ends after the loader's
+`boot volume:` line and has no `kernel: virt` line. One that still ends at
+`paging: root at` is stopped somewhere else.
 **Thirteenth sighting, 2026-12-24, and the cause:** CI, PR #631 at `41979770`
 (run 51510851083, job 159193095867, `encrypted root test (x86_64, snapshot
 pkgtx fsck)`), `test-fsck`'s `readonly-ro` boot, after 25 boots of that test
@@ -6533,3 +6537,26 @@ The download was one that every run repeats: the job's cache was keyed on the
 base system's ports alone. The jobs that build the release set for a test of
 it (mirror, large-file, upgrade, pkg-net) use the server ports' cache now, as
 the ports test and the release-set job do.
+
+## `mirror test (x86_64)`: QEMU ends by itself, 2026-12-25
+
+CI, PR #664 at `d5f10f6b` (job 159793442456), stage `replace` of
+`test-mirror`: `QEMU exited (code -6) waiting for 'cosmo-install --list'`, 31 s
+after the stage before it began. Signal 6 is QEMU's own `abort`. What it said
+is in the job's `boot-replace-qemu.log` alone, which nobody read before the
+next push; the failure prints it since (`Boot.qemu_gone`,
+`tests/boot/install_test.py`). The same build, with the same QEMU 10.0.13,
+passed the stage 14 times on another host, and the next run of the job
+passed. Recorded, not attributed: read the `QEMU:` lines of the next one.
+
+## `dma` over its budget on a host that stood still, AArch64, 2026-12-25
+
+CI, PR #667 at `3f92c8a8` (job 159840454365, `entropy boots (aarch64)`):
+`[WATCHDOG] no progress for 8000 ms` in the self-test `dma`, which took 9983
+ms; it takes 6 to 14 ms in the other boots at hand. Every other self-test passed. The
+report shows all four CPUs idle and `kmain` waiting for the completion of a
+request: the test's end reads 128 KiB from `vda`, writes 8 KiB and flushes, and
+the flush is the host's `fsync`. In the same seconds three CPUs had no timer
+tick for 1.9 s, all at once, in `idle`, which a guest cannot do to itself.
+Attributed: the runner's disk and CPU, not the PR, which changes neither
+blocks nor DMA. Not widened: the budget is a thousand times the test's time.

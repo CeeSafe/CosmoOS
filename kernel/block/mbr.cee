@@ -1,0 +1,227 @@
+// mbr.cee - The older partition table, a PC's master boot record, as USB sticks and memory cards still have
+// (docs/kernel/device/design.md, "Partitions"). In CeeSafe; part.cee asks it about a disk that has no GPT.
+//
+// Four entries at byte 446 of the first sector, one of which may be an extended partition: a region with a chain of
+// partitions in it, each behind a sector with a table of its own. The disk is untrusted: the chain is followed inside
+// its region, for no more partitions than a gpt_table holds, and a table is taken whole or refused whole. A disk whose
+// first sector is a file system's (a stick formatted without partitions) carries the same two bytes at its end; it is
+// told apart by its description of a FAT volume, and by entries no table would have.
+//
+// The answer is gpt.h's: a partition's type GUID is the table's type byte and zeros, and its own GUID the disk's
+// signature and the partition's number, which is what Linux calls such a partition's PARTUUID.
+
+@header("kernel/gpt.h")
+extern "C" {
+    struct gpt_part {
+        index: u32;
+        first_lba: u64;
+        last_lba: u64;
+        @cname("type") kind: [u8; 16];
+        uuid: [u8; 16];
+        attrs: u64;
+    }
+    struct gpt_table {
+        nparts: u32;
+        parts: [gpt_part; 32];
+        backup_lba: u64;
+    }
+}
+
+/// gpt.h's gpt_result and GPT_MAX_PARTS.
+const GPT_OK: u32 = 0;
+const GPT_NONE: u32 = 1;
+const GPT_BAD: u32 = 2;
+const GPT_IO: u32 = 3;
+const MAX_PARTS: u32 = 32;
+
+const ENTRIES: usize = 446;
+const FIRST_LOGICAL: u32 = 5; // the numbers of an extended region's partitions begin here
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+/// One entry: what kind it is, 0 for none, and where, counted from the table's own reckoning.
+struct Entry {
+    active: u8;
+    kind: u8;
+    first: u32;
+    count: u32;
+}
+
+fn entryAt(b: Slice<u8>, i: usize) -> Entry {
+    let at = ENTRIES + 16 * i;
+    let count = le32(b, at + 12);
+    return Entry { active: b[at], kind: if (count == 0) 0 else b[at + 4], first: le32(b, at + 8), count: count };
+}
+
+fn signed(b: Slice<u8>) -> bool => b[510] == 0x55 && b[511] == 0xaa;
+
+fn extended(kind: u8) -> bool => kind == 0x05 || kind == 0x0f || kind == 0x85;
+
+/// Whether a first sector is a FAT, exFAT or NTFS volume's own: a jump, and then either the volume's description or
+/// the name both others give.
+fn isVolume(b: Slice<u8>) -> bool {
+    if (b[0] != 0xeb && b[0] != 0xe9) {
+        return false;
+    }
+    let sector = (b[11] as u32) | ((b[12] as u32) << 8);
+    let described = sector >= 512 && sector <= 4096 && (sector & (sector - 1)) == 0 && b[13] != 0 &&
+        (b[21] == 0xf0 || b[21] >= 0xf8);
+    let exfat = b[3] == 0x45 && b[4] == 0x58 && b[5] == 0x46 && b[6] == 0x41 && b[7] == 0x54; // "EXFAT"
+    return described || exfat;
+}
+
+/// Why a table is refused.
+enum Failure {
+    Io,
+    PastTheEnd,
+    Overlap,
+    Chain,
+}
+
+/// Adds a partition; the caller has made sure of the room.
+fn add(out: borrow mut gpt_table, number: u32, kind: u8, first: u64, count: u64, signature: Slice<u8>) {
+    let p = borrow mut out.parts[out.nparts as usize];
+    p.index = number;
+    p.first_lba = first;
+    p.last_lba = first + count - 1;
+    p.kind[..].fill(0);
+    p.kind[0] = kind;
+    p.uuid[..].fill(0);
+    p.uuid[..4].copyFrom(signature);
+    p.uuid[15] = truncate<u8>(number);
+    p.attrs = 0;
+    out.nparts += 1;
+}
+
+/// The partitions of the extended region at `base`: each behind a sector of its own that says how far after it the
+/// partition is, and where in the region the next such sector is.
+fn logicals(
+    read: borrow fn(u64, SliceMut<u8>) -> bool, sector: SliceMut<u8>, base: u64, count: u64, signature: Slice<u8>,
+    out: borrow mut gpt_table,
+) -> Failure? {
+    var at: u64 = 0;
+    var number = FIRST_LOGICAL;
+    while (out.nparts < MAX_PARTS) {
+        if (!read(base + at, mut sector)) {
+            return Failure.Io;
+        }
+        if (!signed(sector)) {
+            // An empty region is one whose first sector was never written.
+            return if (at == 0) null else Failure.Chain;
+        }
+        let here = entryAt(sector, 0);
+        let next = entryAt(sector, 1);
+        if (here.kind != 0 && !extended(here.kind)) {
+            let from = at + here.first as u64;
+            if (here.first == 0 || from + here.count as u64 > count) {
+                return Failure.PastTheEnd;
+            }
+            add(mut out, number, here.kind, base + from, here.count as u64, signature);
+            number += 1;
+        }
+        if (!extended(next.kind)) {
+            return null;
+        }
+        if (next.first as u64 <= at || next.first as u64 >= count) {
+            return Failure.Chain; // only ever forward, so it ends
+        }
+        at = next.first as u64;
+    }
+    return null;
+}
+
+fn overlapping(t: borrow gpt_table) -> bool {
+    for (i in 0..t.nparts as usize) {
+        for (j in 0..i) {
+            if (t.parts[i].first_lba <= t.parts[j].last_lba && t.parts[j].first_lba <= t.parts[i].last_lba) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// The table in `sector`, the first of a disk of `sectors`: whether there is one, or why it is refused.
+fn parse(
+    sectors: u64, read: borrow fn(u64, SliceMut<u8>) -> bool, sector: SliceMut<u8>, out: borrow mut gpt_table,
+) -> Result<bool, Failure> {
+    out.nparts = 0;
+    out.backup_lba = if (sectors > 0) sectors - 1 else 0; // there is none: "where a backup belongs"
+    if (!signed(sector) || isVolume(sector)) {
+        return Ok(false);
+    }
+    var signature = [0u8; 4];
+    signature[..].copyFrom(sector[440..444]);
+    var region: Entry? = null;
+    var used = false;
+    for (i in 0..4usize) {
+        let e = entryAt(sector, i);
+        if (e.active != 0 && e.active != 0x80) {
+            return Ok(false); // a boot sector's code, not a table
+        }
+        if (e.kind == 0) {
+            continue;
+        }
+        used = true;
+        if (e.first == 0 || e.first as u64 + e.count as u64 > sectors) {
+            return Err(Failure.PastTheEnd);
+        }
+        if (!extended(e.kind)) {
+            add(mut out, truncate<u32>(i) + 1, e.kind, e.first as u64, e.count as u64, signature[..]);
+        } else if (region == null) {
+            region = e;
+        }
+    }
+    match (region) {
+        null => {}
+        Some(r) => {
+            // The region is one more partition as far as the others are concerned, and then none.
+            for (i in 0..out.nparts as usize) {
+                if (out.parts[i].first_lba < r.first as u64 + r.count as u64 &&
+                    out.parts[i].last_lba >= r.first as u64) {
+                    return Err(Failure.Overlap);
+                }
+            }
+            let failed = logicals(read, sector, r.first as u64, r.count as u64, signature[..], mut out);
+            match (failed) {
+                null => {}
+                Some(f) => { return Err(f); }
+            }
+        }
+    }
+    if (overlapping(out)) {
+        return Err(Failure.Overlap);
+    }
+    return Ok(used);
+}
+
+fn reasonText(f: Failure) -> StringView => match (f) {
+    Failure.Io => "\0",
+    Failure.PastTheEnd => "a partition is not on the disk\0",
+    Failure.Overlap => "two partitions overlap\0",
+    Failure.Chain => "the extended partition's chain is broken\0",
+};
+
+/// The MBR's table, as gpt_parse gives a GPT's: `sector` is a sector of `ss` bytes, the disk's first when this is
+/// called, and is used for more.
+/// Safety: `read` reads `count` sectors from `lba` into its buffer (0 on success), given `ctx`; `sector` is `ss`
+/// writable bytes; `out` is a table nothing else uses during the call; `why` is writable.
+@export("mbr_parse")
+unsafe fn parseC(
+    ss: u32, n: u64, read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32, ctx: *mut void, sector: *mut void,
+    out: *mut gpt_table, why: *mut *CChar,
+) -> u32 {
+    if (ss < 512) {
+        return GPT_NONE;
+    }
+    let reader = (lba: u64, buffer: SliceMut<u8>) => unsafe { read(ctx, lba, 1, buffer.ptr as *mut void) } == 0;
+    match (parse(n, reader, SliceMut.fromRaw(sector as *mut u8, ss as usize), Ptr.toBorrowMut(out))) {
+        Ok(found) => { return if (found) GPT_OK else GPT_NONE; }
+        Err(Failure.Io) => { return GPT_IO; }
+        Err(f) => {
+            why.write(reasonText(f).ptr as *CChar);
+            return GPT_BAD;
+        }
+    }
+}

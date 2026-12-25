@@ -65,8 +65,8 @@ past the gates, and checks a transmitted frame's. The targets' input formats,
 oracles and corpus are in `docs/audit/2026-10-07-net-fuzz-report.md`; the
 network testing notes carry the summary. `fuzz_net_frame` also reads the
 checked-in corpus `tests/fuzz/corpus/net_frame` (frames from a boot's
-capture, one per shape, made by `tools/pcap-to-seeds.py`), which `make fuzz`
-passes to it.
+capture, one per shape, made by `tools/pcap-to-seeds.py`, and inputs that
+failed once), which `make fuzz` passes to it.
 
 ### Driver
 

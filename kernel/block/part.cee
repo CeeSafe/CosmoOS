@@ -11,7 +11,15 @@
 // it. Each partition holds a reference on its disk until it is released. A partition is a C object this file defines
 // (CeeSafe's ADR 0042), its blkdev first: the block layer reaches it through the blkdev's `priv`.
 
-@header("kernel/blk.h", "kernel/bootvol.h", "kernel/gpt.h", "kernel/part.h", "kernel/thread.h", "kernel/wait.h")
+@header(
+    "kernel/blk.h",
+    "kernel/bootvol.h",
+    "kernel/gpt.h",
+    "kernel/mbr.h",
+    "kernel/part.h",
+    "kernel/thread.h",
+    "kernel/wait.h",
+)
 extern "C" {
     struct device;
     struct bio_vec;
@@ -72,6 +80,7 @@ extern "C" {
     fn bio_complete(b: *mut bio, status: i32);
     fn blk_read(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *mut void) -> i32;
     fn blk_nth(i: u32) -> *mut blkdev;
+    fn blk_find(name: *CChar) -> *mut blkdev;
     fn bootvol_register();
     fn gpt_parse(
         ss: u32,
@@ -79,6 +88,15 @@ extern "C" {
         read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32,
         ctx: *mut void,
         scratch: *mut void,
+        out: *mut gpt_table,
+        why: *mut *CChar,
+    ) -> u32;
+    fn mbr_parse(
+        ss: u32,
+        n: u64,
+        read: extern "C" fn(*mut void, u64, u32, *mut void) -> i32,
+        ctx: *mut void,
+        sector: *mut void,
         out: *mut gpt_table,
         why: *mut *CChar,
     ) -> u32;
@@ -100,6 +118,7 @@ const BIO_FLUSH: u32 = 2;
 const KMEM_ZERO: u32 = 1;
 const BLKDEV_NAME_MAX: usize = 16;
 const GPT_OK: u32 = 0;
+const GPT_NONE: u32 = 1;
 const GPT_BAD: u32 = 2;
 const GPT_IO: u32 = 3;
 const GPT_SCRATCH_BYTES: usize = 36864;
@@ -168,6 +187,8 @@ static mut PARTS: list_node = list_node {
     prev: borrow mut PARTS as *mut list_node,
 };
 static mut PART_LOCK: mutex = mutex {};
+/// Not 0 once the disks there at boot are being scanned: one that comes later is its driver's to have scanned.
+static mut SCANNED: u32 = 0;
 
 static mut PART_OPS: blkdev_ops = blkdev_ops { submit: partSubmit, release: partRelease };
 
@@ -309,6 +330,16 @@ unsafe fn partRelease(bd: *mut blkdev) {
 @callback
 unsafe fn readDisk(ctx: *mut void, lba: u64, count: u32, buf: *mut void) -> i32 =>
     blk_read(ctx as *mut blkdev, lba, count, buf);
+
+/// The type byte of an older table's partition (mbr.cee gives it and fifteen zeros); null for a GPT's GUID.
+fn mbrType(kind: Slice<u8>) -> u8? {
+    for (b in kind[1..]) {
+        if (b != 0) {
+            return null;
+        }
+    }
+    return kind[0];
+}
 
 /// The name of a partition type in the log.
 fn typeName(kind: Slice<u8>) -> StringView {
@@ -459,7 +490,13 @@ unsafe fn registerOne(disk: *mut blkdev, gp: borrow gpt_part) -> i32 {
     line.byte(45); // '-'
     line.decimal(gp.last_lba);
     line.text(", type ");
-    line.text(typeName(gp.kind[..]));
+    match (mbrType(gp.kind[..])) {
+        null => { line.text(typeName(gp.kind[..])); }
+        Some(byte) => {
+            line.text("0x");
+            line.hex(byte as u64, 2);
+        }
+    }
     line.text(", partuuid ");
     line.bytes(cText(uuid[..GPT_GUID_TEXT]));
     KernelLog.send(LogLevel.Info, line);
@@ -478,7 +515,7 @@ unsafe fn warnDisk(disk: *mut blkdev, text: StringView) {
     KernelLog.send(LogLevel.Warn, line);
 }
 
-/// part.h's blk_part_scan: read `disk`'s GPT and register a blkdev for each partition, replacing the ones a scan
+/// part.h's blk_part_scan: read `disk`'s GPT, or its older table when it has none, and register a blkdev for each partition, replacing the ones a scan
 /// registered before (refused with -EBUSY while one of them is in use). `nparts`, when not null, receives how many
 /// were registered.
 /// Safety: `disk` is a live, registered blkdev; `nparts` is null or writable.
@@ -516,7 +553,7 @@ unsafe fn scan(disk: *mut blkdev, nparts: *mut u32) -> i32 {
 
     var why = "\0".ptr as *CChar;
     let d = Ptr.toBorrow(disk as *blkdev);
-    let r = gpt_parse(
+    var r = gpt_parse(
         d.sector_size,
         d.capacity,
         readDisk,
@@ -525,6 +562,13 @@ unsafe fn scan(disk: *mut blkdev, nparts: *mut u32) -> i32 {
         t,
         borrow mut why as *mut *CChar,
     );
+    if (r == GPT_NONE && d.capacity >= 6) {
+        // Not a GPT disk, and its first sector, which that took reading, is in the scratch memory: a USB stick or a
+        // memory card, most likely, with the older table.
+        r = mbr_parse(
+            d.sector_size, d.capacity, readDisk, disk as *mut void, scratch, t, borrow mut why as *mut *CChar,
+        );
+    }
     var rc: i32 = 0;
     if (r == GPT_IO) {
         warnDisk(disk, "cannot read the partition table");
@@ -592,7 +636,11 @@ unsafe fn scan(disk: *mut blkdev, nparts: *mut u32) -> i32 {
 /// Safety: blk_nth hands back a referenced blkdev or null; each is put once.
 @export("blk_part_scan_all")
 fn scanAll() {
-    unsafe { bootvol_register(); }
+    unsafe {
+        // First: a disk that registers during the walk is scanned twice rather than not at all.
+        Ptr.toBorrow(borrow mut SCANNED as *mut u32 as *AtomicU32).storeWith(1, StoreOrdering.Release);
+        bootvol_register();
+    }
     // Partitions are appended to the registry as they register and are skipped here, so walking by position while
     // the set grows is safe.
     var i: u32 = 0;
@@ -609,6 +657,34 @@ fn scanAll() {
         }
         i += 1;
     }
+}
+
+/// The partitions of a disk that arrived after every disk was scanned at boot, a USB stick or a hot-added one: its
+/// driver's thread reads them now, without being asked. Before that it does nothing, and the boot's scan finds them.
+/// Safety: `name` is a disk's name; its driver answers requests.
+@export("blk_part_scan_late")
+unsafe fn scanLate(name: *CChar) {
+    if (Ptr.toBorrow(borrow mut SCANNED as *mut u32 as *AtomicU32).loadWith(LoadOrdering.Acquire) == 0) {
+        return;
+    }
+    let bd = blk_find(name);
+    if (bd.isNull()) {
+        return;
+    }
+    var n: u32 = 0;
+    let rc = scan(bd, borrow mut n as *mut u32);
+    var buffer = [0u8; 128];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("part: ");
+    writeName(mut line, bd as *blkdev);
+    line.text(" registered after boot: ");
+    line.decimal(n as u64);
+    line.text(" partition(s)");
+    if (rc != 0) {
+        line.text(" (no table)");
+    }
+    KernelLog.send(LogLevel.Info, line);
+    blkdevPut(bd);
 }
 
 /// part.h's blk_part_remove: unregister `disk`'s partitions (none, for a partition).

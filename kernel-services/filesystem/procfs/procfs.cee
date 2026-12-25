@@ -4,7 +4,7 @@
 // The rule that keeps this from becoming the dumping ground the constitution's section 56 warns about: a file belongs
 // here if it describes a process, or if it is one of a fixed list of Linux's own system files that Linux programs read
 // by that path (meminfo, stat, loadavg, uptime, mounts: what free, top, df and uptime open) or that the shell's users
-// read by name (version, cpuinfo), in Linux's format (P4). Anything else system-wide stays in sysctl, whose names are
+// read by name (version, cpuinfo, filesystems), in Linux's format (P4). Anything else system-wide stays in sysctl, whose names are
 // a curated list; the log stays in dmesg; device nodes stay in /dev. What this adds that procinfo does not is
 // addressability: a process's facts at a path, readable by anything that reads files.
 //
@@ -180,7 +180,7 @@ extern "C" {
     const KERNEL_VERSION: *CChar;
     const COSMO_BUILD_ID: *CChar;
     /// procnet.h's file names under /proc/net.
-    static procnet_names: [*CChar; 8];
+    static procnet_names: [*CChar; 9];
     /// sched.h's 1, 5 and 15 minute averages with `shift` fractional bits.
     fn sched_loadavg(out: *mut CULong, shift: u32);
     /// A kobject's type is its first member (object.h).
@@ -206,7 +206,7 @@ extern "C" {
     const THREAD_READY: u32 = 0;
     const THREAD_RUNNING: u32 = 1;
     const PRIV_PROC: u32 = 8;
-    const PROCNET_COUNT: u32 = 8;
+    const PROCNET_COUNT: u32 = 9;
     /// procfs.cee's vfs.h values
     @cvalue("offsetof(struct vnode, type) == 56 && sizeof(((struct vnode *)0)->type) == 4")
     const PROCFS_FACT_0: bool = true;
@@ -345,6 +345,7 @@ const PROC_COMM: u32 = 24;
 const PROC_PID_MOUNTS: u32 = 25;
 const PROC_SYS_DIR: u32 = 26;
 const PROC_SYS_FILE: u32 = 27;
+const PROC_FILESYSTEMS: u32 = 28;
 
 fn procIno(pid: u32, kind: u32) -> u64 => ((pid as u64) << 8) | kind as u64;
 
@@ -1049,6 +1050,10 @@ unsafe fn renderVersion(out: SliceMut<u8>) -> i32 {
     return result(w.wanted());
 }
 
+/// What mount(2) takes, as Linux lists it: what `mount` tries in turn on a device whose type it was not told, after
+/// those that take none. bootfs.cee registers them.
+const FILESYSTEMS: StringView = "nodev\tproc\nnodev\tramfs\n\tcosmofs\n\tvfat\n";
+
 /// A block per online CPU: its index, then the architecture's lines (arch_cpu_info, the boot CPU's identification),
 /// then a blank line.
 /// Safety: none beyond the architecture's own.
@@ -1087,6 +1092,11 @@ unsafe fn render(ino: u64, out: SliceMut<u8>) -> i32 {
     let kind = inoKind(ino);
     if (kind == PROC_VERSION) {
         return renderVersion(mut out);
+    }
+    if (kind == PROC_FILESYSTEMS) {
+        var w = TextWriter.create(mut out);
+        w.text(FILESYSTEMS);
+        return result(w.wanted());
     }
     if (kind == PROC_CPUINFO) {
         return renderCpuinfo(mut out);
@@ -2014,9 +2024,11 @@ unsafe fn selfReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
 }
 
 /// The system files (P4): a fixed list, by Linux's names.
-const SYSTEM_FILES: [StringView; 7] = ["meminfo", "stat", "loadavg", "uptime", "mounts", "version", "cpuinfo"];
-const SYSTEM_KINDS: [u32; 7] = [
-    PROC_MEMINFO, PROC_STAT, PROC_LOADAVG, PROC_UPTIME, PROC_MOUNTS, PROC_VERSION, PROC_CPUINFO,
+const SYSTEM_FILES: [StringView; 8] = [
+    "meminfo", "stat", "loadavg", "uptime", "mounts", "version", "cpuinfo", "filesystems",
+];
+const SYSTEM_KINDS: [u32; 8] = [
+    PROC_MEMINFO, PROC_STAT, PROC_LOADAVG, PROC_UPTIME, PROC_MOUNTS, PROC_VERSION, PROC_CPUINFO, PROC_FILESYSTEMS,
 ];
 
 /// Safety: `dir` is /proc; `name` holds `len` bytes; `out` writable.
@@ -2094,7 +2106,7 @@ unsafe fn rootReaddir(
         }
         pos.write(i + 1);
     }
-    while (pos.read() < 12) {
+    while (pos.read() < 13) {
         let i = (pos.read() - 5) as usize;
         let rc = emitNamed(cb, arg, SYSTEM_FILES[i], procIno(0, SYSTEM_KINDS[i]), VNODE_REG);
         if (rc != 0) {
@@ -2112,7 +2124,7 @@ unsafe fn rootReaddir(
     }
     let listed = Slice.fromRaw(pids as *u32, total as usize);
     var rc: i32 = 0;
-    var i = truncate<u32>(pos.read() - 12);
+    var i = truncate<u32>(pos.read() - 13);
     while (i < total) {
         var name: [u8; 12] = [0; 12];
         let n = digitsOf(listed[i as usize] as u64, mut name[..]);

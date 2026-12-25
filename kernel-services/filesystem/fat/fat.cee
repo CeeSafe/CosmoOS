@@ -1,0 +1,890 @@
+// fat.cee - FAT12, FAT16 and FAT32 volumes, read only (docs/kernel-services/filesystem/fat/design.md): USB sticks, memory
+// cards and the EFI system partition, as `mount -t vfat`. In CeeSafe.
+//
+// Everything on the disk is somebody else's: each number read from it is checked before it is used, a chain of clusters
+// is followed for at most as many steps as the volume has clusters, and a directory has at most 65,536 entries, which is
+// FAT's own limit. Nothing is ever written, so no bad volume can be made worse, and nothing is locked: an operation
+// keeps what it reads in a window of its own, and the page cache keeps the files.
+//
+// A vnode's inode number is where its directory entry is on the disk, in units of an entry: unique, and the same at
+// every mount. The root, which has no entry, is 1.
+
+@header("kernel/vfs.h", "kernel/blk.h", "kernel/bootfs.h", "kernel/mutex.h", "kernel/timer.h")
+extern "C" {
+    enum vnode_type: u32;
+    struct blkdev {
+        sector_size: u32;
+        capacity: u64;
+    }
+    /// vfs.h's operations, the members this file system sets.
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        readdir: extern "C" fn(*mut vnode, *mut u64, extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, *mut void,) -> i32;
+        readpage: extern "C" fn(*mut vnode, u64, *mut void) -> i32;
+        evict: extern "C" fn(*mut vnode);
+    }
+    struct vfs_statfs {
+        bsize: u32;
+        blocks: u64;
+        bfree: u64;
+        bavail: u64;
+        namelen: u32;
+    }
+    struct fs_type {
+        name: *CChar;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+        statfs: extern "C" fn(*mut mount, *mut vfs_statfs) -> i32;
+    }
+    struct mount {
+        root: *mut vnode;
+        bdev: *mut blkdev;
+        fs_priv: *mut void;
+        flags: u32;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+        mode: u32;
+        nlink: u32;
+        size: u64;
+        mtime_ns: u64;
+        ctime_ns: u64;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+        flags: u32;
+    }
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_hash_insert(vn: *mut vnode);
+    fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_register_fs(fs: *mut fs_type) -> i32;
+    fn blk_read(bd: *mut blkdev, sector: u64, n: u32, buf: *mut void) -> i32;
+    fn time_days_from_civil(y: i64, m: u32, d: u32) -> i64;
+    @cvalue("offsetof(struct vnode, type)")
+    const VN_TYPE: usize = 56;
+    @cvalue("VNODE_REG")
+    const VNODE_REG: u32 = 1;
+    @cvalue("VNODE_DIR")
+    const VNODE_DIR: u32 = 2;
+    @cvalue("VNODE_PINNED")
+    const VNODE_PINNED: u32 = 1;
+    @cvalue("MOUNT_RDONLY")
+    const MOUNT_RDONLY: u32 = 1;
+    @cvalue("VFS_NAME_MAX")
+    const NAME_MOST: usize = 255;
+}
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h")
+extern "C" {
+    @cvalue("ENOENT")
+    const ENOENT: i32 = 2;
+    @cvalue("EIO")
+    const EIO: i32 = 5;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+}
+
+const PAGE: usize = 4096;
+const ENTRY: usize = 32;         // one directory entry
+const ENTRIES_MOST: u32 = 65536; // of one directory
+const ROOT_INO: u64 = 1;         // before any entry's: the first sector is the volume's description
+const LONG_UNITS: usize = 13;    // UTF-16 units in one entry of a long name
+const LONG_MOST: usize = 20;     // and as many entries, for 255 units
+
+const ATTR_VOLUME: u8 = 0x08;
+const ATTR_DIR: u8 = 0x10;
+const ATTR_LONG: u8 = 0x0f;
+
+fn le16(b: Slice<u8>, at: usize) -> u32 => (b[at] as u32) | ((b[at + 1] as u32) << 8);
+fn le32(b: Slice<u8>, at: usize) -> u32 => le16(b, at) | (le16(b, at + 2) << 16);
+
+// ---- the volume ----
+
+/// A volume, from its first sector. Places are in bytes from the start of the device.
+struct Volume {
+    width: u32;     // an allocation table entry's bits, 12, 16 or 32: the number of clusters alone decides it
+    cluster: u64;   // bytes in a cluster
+    clusters: u32;  // numbered from 2
+    table: u64;     // the first allocation table,
+    tableSize: u64; // and its length
+    rootAt: u64;    // FAT12 and FAT16: the root directory, a run of its own
+    rootSize: u64;
+    rootCluster: u32; // FAT32: the root directory's chain
+    data: u64;        // where cluster 2 begins
+    info: u64;        // FAT32's own count of its free clusters, or 0 for none
+    free: u64;        // free clusters, 0 when nothing says
+}
+
+fn powerOfTwo(n: u32) -> bool => n != 0 && (n & (n - 1)) == 0;
+
+/// The volume whose first sector `b` begins, on a device of `bytes` in sectors of `unit`; null for anything a careful
+/// reader cannot use.
+fn volumeFrom(b: Slice<u8>, bytes: u64, unit: u32) -> Volume? {
+    if (b.length < 512 || b[510] != 0x55 || b[511] != 0xaa || (b[0] != 0xeb && b[0] != 0xe9)) {
+        return null;
+    }
+    let sector = le16(b, 11);
+    let perCluster = b[13] as u32;
+    let reserved = le16(b, 14);
+    let tables = b[16] as u32;
+    let rootEntries = le16(b, 17);
+    let sectors16 = le16(b, 19);
+    let tableSectors16 = le16(b, 22);
+    if (!powerOfTwo(sector) || sector < 512 || sector > 4096 || sector < unit || !powerOfTwo(perCluster) ||
+        reserved == 0 || tables == 0 || tables > 4) {
+        return null;
+    }
+    let sectors = if (sectors16 != 0) sectors16 else le32(b, 32);
+    let tableSectors = if (tableSectors16 != 0) tableSectors16 else le32(b, 36);
+    let rootSectors = (rootEntries * 32 + sector - 1) / sector;
+    let before = reserved as u64 + tables as u64 * tableSectors as u64 + rootSectors as u64;
+    if (tableSectors == 0 || before >= sectors as u64 || sectors as u64 * sector as u64 > bytes) {
+        return null;
+    }
+    let clusters = truncate<u32>((sectors as u64 - before) / perCluster as u64);
+    if (clusters == 0 || clusters > 0x0ffffff4) {
+        return null;
+    }
+    let width = if (clusters < 4085) 12u32 else if (clusters < 65525) 16u32 else 32u32;
+    let needs = ((clusters as u64 + 2) * width as u64 + 7) / 8;
+    let size = sector as u64;
+    if (needs > tableSectors as u64 * size) {
+        return null;
+    }
+    var v = Volume {
+        width: width,
+        cluster: perCluster as u64 * size,
+        clusters: clusters,
+        table: reserved as u64 * size,
+        tableSize: tableSectors as u64 * size,
+        rootAt: (reserved as u64 + tables as u64 * tableSectors as u64) * size,
+        rootSize: rootEntries as u64 * 32,
+        rootCluster: 0,
+        data: before * size,
+        info: 0,
+        free: 0,
+    };
+    if (width == 32) {
+        v.rootCluster = le32(b, 44);
+        let info = le16(b, 48);
+        if (rootEntries != 0 || !holds(borrow v, v.rootCluster)) {
+            return null;
+        }
+        v.info = if (info != 0 && info < reserved) info as u64 * size else 0;
+    } else if (rootEntries == 0) {
+        return null;
+    }
+    return v;
+}
+
+/// Whether `c` is a cluster of the volume.
+fn holds(v: borrow Volume, c: u32) -> bool => c >= 2 && c - 2 < v.clusters;
+
+/// Where cluster `c`, which the volume holds, begins.
+fn placeOf(v: borrow Volume, c: u32) -> u64 => v.data + (c - 2) as u64 * v.cluster;
+
+// ---- what is read ----
+
+/// Four kilobytes of the device, read when a byte of them is first asked for.
+struct Window {
+    bd: *mut blkdev;
+    buf: *mut u8;
+    at: u64;
+    loaded: bool;
+}
+
+/// A mounted volume. `table` holds the last piece of the allocation table that was read, under `lock`.
+struct Mounted {
+    v: Volume;
+    lock: mutex;
+    table: Window;
+}
+
+/// What a vnode of a volume adds to it. `hint` is a cluster of the file's chain and its number there, in one word, so
+/// that reading a file from its beginning to its end follows the chain once. Any such pair is right, so readers may
+/// race for it.
+struct Node {
+    first: u32; // its first cluster; 0 for none, and for FAT12's and FAT16's root
+    depth: u32; // how far below the root it was found
+    hint: u64;
+}
+
+/// Safety: `bd` is a device the caller holds. The caller frees `buf`, which may be null.
+unsafe fn openWindow(bd: *mut blkdev) -> Window =>
+    Window { bd: bd, buf: kmalloc(PAGE, 0) as *mut u8, at: 0, loaded: false };
+
+/// The bytes at `at`, as many of `want` as lie in one window; null when the device failed.
+/// Safety: `w` has a buffer.
+unsafe fn bytesAt(w: borrow mut Window, at: u64, want: usize) -> Slice<u8>? {
+    let base = at - at % PAGE as u64;
+    if (!w.loaded || w.at != base) {
+        w.loaded = false;
+        let d = Ptr.toBorrow(w.bd as *blkdev);
+        let unit = d.sector_size as u64;
+        let first = base / unit;
+        if (first >= d.capacity) {
+            return null;
+        }
+        let all = PAGE as u64 / unit;
+        let have = d.capacity - first;
+        let n = truncate<u32>(if (have < all) have else all);
+        if (blk_read(w.bd, first, n, w.buf as *mut void) != 0) {
+            return null;
+        }
+        if (n as u64 < all) {
+            SliceMut.fromRaw(w.buf, PAGE)[n as usize * unit as usize..].fill(0);
+        }
+        w.at = base;
+        w.loaded = true;
+    }
+    let from = truncate<usize>(at - base);
+    return Slice.fromRaw(w.buf as *u8, PAGE)[from..if (want < PAGE - from) from + want else PAGE];
+}
+
+/// The allocation table's entry for cluster `c`, below the volume's last; null when the device failed.
+/// Safety: `w` is the table's window, the caller's alone.
+unsafe fn tableEntry(v: borrow Volume, w: borrow mut Window, c: u32) -> u32? {
+    let bit = c as u64 * v.width as u64;
+    let bytes: u32 = if (v.width == 32) 4 else 2;
+    var raw: u32 = 0;
+    for (i in 0..bytes) { // one by one: FAT12's lie across the ends of sectors
+        let b = bytesAt(w, v.table + bit / 8 + i as u64, 1)?;
+        raw = raw | ((b[0] as u32) << (8 * i));
+    }
+    if (v.width == 12) {
+        return (raw >> truncate<u32>(bit % 8)) & 0xfff;
+    }
+    return raw & (if (v.width == 16) 0xffff else 0x0fffffff);
+}
+
+const END: u32 = 0;
+
+/// What follows cluster `c`, which the volume holds, in its chain: a cluster or END; null when the device failed.
+/// Safety: `m` is a mounted volume.
+unsafe fn after(m: *mut Mounted, c: u32) -> u32? {
+    let mounted = Ptr.toBorrowMut(m);
+    let lock = borrow mut mounted.lock as *mut mutex;
+    mutex_lock(lock);
+    let v = Ptr.toBorrow(borrow mounted.v as *Volume);
+    let next = tableEntry(v, mut mounted.table, c);
+    mutex_unlock(lock);
+    let n = next?;
+    return if (holds(v, n)) n else END;
+}
+
+// ---- directories ----
+
+/// What a directory entry says.
+struct Entry {
+    ino: u64;
+    name: [u8; 256];
+    length: usize;
+    short: [u8; 12];
+    shortLength: usize;
+    directory: bool;
+    first: u32; // its first cluster, or 0
+    size: u32;
+    mtime: u64;
+}
+
+fn emptyEntry() -> Entry => Entry {
+    ino: 0, name: [0; 256], length: 0, short: [0; 12], shortLength: 0, directory: false, first: 0, size: 0, mtime: 0,
+};
+
+/// A walk over a directory's entries.
+struct Walk {
+    m: *mut Mounted;
+    w: Window;
+    cluster: u32; // the one the walk is in; 0 in FAT12's and FAT16's root
+    index: u32;   // the entry it comes to next
+    steps: u32;   // clusters gone through
+    place: u64;   // where on the device the entry it last came to is
+}
+
+/// The bytes of the entry the walk comes to, or none at the directory's end; null when the device failed.
+/// Safety: the walk is of a mounted volume and has a buffer.
+unsafe fn step(k: borrow mut Walk) -> Slice<u8>? {
+    let v = Ptr.toBorrow(borrow Ptr.toBorrow(k.m as *Mounted).v as *Volume);
+    let none = Slice.fromRaw(k.w.buf as *u8, 0);
+    if (k.index >= ENTRIES_MOST) {
+        return none;
+    }
+    let offset = k.index as u64 * ENTRY as u64;
+    if (k.cluster == 0) {
+        if (offset >= v.rootSize) {
+            return none;
+        }
+        k.place = v.rootAt + offset;
+    } else {
+        while (offset / v.cluster > k.steps as u64) {
+            let next = after(k.m, k.cluster)?;
+            if (next == END) {
+                return none;
+            }
+            k.cluster = next;
+            k.steps += 1;
+        }
+        k.place = placeOf(v, k.cluster) + offset % v.cluster;
+    }
+    k.index += 1;
+    return bytesAt(mut k.w, k.place, ENTRY); // whole: both it and the window are aligned
+}
+
+/// The checksum of a short name that each part of its long name carries.
+fn checksum(short: Slice<u8>) -> u8 {
+    var sum: u32 = 0;
+    for (c in short) {
+        sum = (((sum & 1) << 7) + (sum >> 1) + c as u32) & 0xff;
+    }
+    return truncate<u8>(sum);
+}
+
+fn lower(c: u8) -> u8 => if (c >= 0x41 && c <= 0x5a) c + 32 else c;
+
+/// "NAME.EXT" of an entry's eleven bytes. Bits 3 and 4 of its byte 12 say that the name and the extension were typed in
+/// small letters. A letter past ASCII depends on a code page the disk does not name: '_'.
+fn shortName(e: Slice<u8>, out: borrow mut [u8; 12]) -> usize {
+    var n: usize = 0;
+    var dotted = false;
+    for (i in 0..11usize) {
+        let raw = if (i == 0 && e[0] == 0x05) 0xe5u8 else e[i];
+        if (raw == 0x20) {
+            continue; // the padding
+        }
+        if (i >= 8 && !dotted) {
+            out[n] = 0x2e;
+            n += 1;
+            dotted = true;
+        }
+        let small = (e[12] & (if (i < 8) 0x08u8 else 0x10u8)) != 0;
+        out[n] = if (raw >= 0x7f || raw <= 0x20 || raw == 0x2f) 0x5fu8 else if (small) lower(raw) else raw;
+        n += 1;
+    }
+    return n;
+}
+
+/// `units` as UTF-8; 0 when it is not UTF-16, does not fit in a name, or is one no directory can hold.
+fn longName(units: Slice<u16>, out: borrow mut [u8; 256]) -> usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < units.length && units[i] != 0) {
+        var c = units[i] as u32;
+        i += 1;
+        if (c >= 0xd800 && c < 0xe000) {
+            if (c >= 0xdc00 || i >= units.length || units[i] < 0xdc00 || units[i] >= 0xe000) {
+                return 0;
+            }
+            c = 0x10000 + ((c - 0xd800) << 10) + (units[i] as u32 - 0xdc00);
+            i += 1;
+        }
+        if (c < 0x20 || c == 0x2f || c == 0x7f) {
+            return 0;
+        }
+        let more: u32 = if (c < 0x80) 0 else if (c < 0x800) 1 else if (c < 0x10000) 2 else 3;
+        if (n + more as usize + 1 > NAME_MOST) {
+            return 0;
+        }
+        let lead: u32 = if (more == 0) 0 else (0xff00u32 >> (more + 1)) & 0xff;
+        out[n] = truncate<u8>(lead | (c >> (6 * more)));
+        n += 1;
+        for (k in 0..more) {
+            out[n] = truncate<u8>(0x80 | ((c >> (6 * (more - 1 - k))) & 0x3f));
+            n += 1;
+        }
+    }
+    let dots = (n == 1 || n == 2 && out[1] == 0x2e) && out[0] == 0x2e;
+    return if (dots) 0 else n;
+}
+
+/// A FAT date and time, taken as UTC, in nanoseconds since 1970; 0 for one that is no date.
+/// Safety: time_days_from_civil only computes.
+fn stamp(date: u32, time: u32) -> u64 {
+    let month = (date >> 5) & 15;
+    let day = date & 31;
+    let hour = time >> 11;
+    let minute = (time >> 5) & 63;
+    let second = (time & 31) * 2;
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) {
+        return 0;
+    }
+    let days = unsafe { truncate<u64>(time_days_from_civil((1980 + (date >> 9)) as i64, month, day)) };
+    return (((days * 24 + hour as u64) * 60 + minute as u64) * 60 + second as u64) * 1000000000;
+}
+
+/// The next file or directory of a directory: 1, 0 at its end, or -EIO.
+/// Safety: as step.
+unsafe fn nextEntry(k: borrow mut Walk, e: borrow mut Entry) -> i32 {
+    var units: [u16; 260] = [0xffff; 260]; // LONG_MOST * LONG_UNITS
+    var parts: usize = 0;                  // of the long name before the entry it belongs to,
+    var wanted: usize = 0;                 // the next one's number,
+    var sum: u8 = 0;                       // and the checksum each carries
+    let wide = Ptr.toBorrow(k.m as *Mounted).v.width == 32;
+    loop {
+        let Some(b) = step(mut k) else { return -EIO; };
+        if (b.length != ENTRY || b[0] == 0) {
+            return 0; // its end, or a place where, and after which, there never was anything
+        }
+        let attr = b[11];
+        if (b[0] == 0xe5) {
+            parts = 0;
+            continue; // erased
+        }
+        if ((attr & 0x3f) == ATTR_LONG) {
+            // The last part comes first.
+            let number = (b[0] & 0x1f) as usize;
+            if ((b[0] & 0x40) != 0) {
+                parts = if (number >= 1 && number <= LONG_MOST) number else 0;
+                wanted = parts;
+                sum = b[13];
+            }
+            if (parts == 0 || number == 0 || number != wanted || b[13] != sum) {
+                parts = 0;
+                continue;
+            }
+            for (i in 0..LONG_UNITS) {
+                let at = if (i < 5) 1 + 2 * i else if (i < 11) 14 + 2 * (i - 5) else 28 + 2 * (i - 11);
+                units[(number - 1) * LONG_UNITS + i] = truncate<u16>(le16(b, at));
+            }
+            wanted -= 1;
+            continue;
+        }
+        if ((attr & ATTR_VOLUME) != 0 || b[0] == 0x2e) {
+            parts = 0;
+            continue; // the volume's name; `.` and `..`
+        }
+        e.shortLength = shortName(b, mut e.short);
+        e.length = 0;
+        if (parts != 0 && wanted == 0 && checksum(b[..11]) == sum) {
+            e.length = longName(units[..parts * LONG_UNITS], mut e.name);
+        }
+        parts = 0;
+        if (e.length == 0) {
+            e.length = e.shortLength;
+            for (i in 0..e.shortLength) {
+                e.name[i] = e.short[i];
+            }
+        }
+        if (e.length == 0) {
+            continue;
+        }
+        e.directory = (attr & ATTR_DIR) != 0;
+        e.first = le16(b, 26) | (if (wide) le16(b, 20) << 16 else 0);
+        e.size = le32(b, 28);
+        e.mtime = stamp(le16(b, 24), le16(b, 22));
+        e.ino = k.place / ENTRY as u64;
+        return 1;
+    }
+}
+
+/// The first cluster a directory's own `..` names: its parent's, 0 for the root; null when it has none.
+/// Safety: as step; the walk is at the directory's beginning.
+unsafe fn dotDot(k: borrow mut Walk) -> u32? {
+    let v = Ptr.toBorrow(borrow Ptr.toBorrow(k.m as *Mounted).v as *Volume);
+    k.index = 1;
+    let b = step(mut k)?;
+    if (b.length != ENTRY || b[0] != 0x2e || b[1] != 0x2e || b[2] != 0x20) {
+        return null;
+    }
+    let c = le16(b, 26) | (if (v.width == 32) le16(b, 20) << 16 else 0);
+    if (c == 0 || c == v.rootCluster) {
+        return 0;
+    }
+    return if (holds(v, c)) c else null;
+}
+
+// ---- vnodes ----
+
+/// Safety: `vn` is a vnode of this file system.
+unsafe fn nodeOf(vn: *mut vnode) -> *mut Node => Ptr.toBorrow(vn as *vnode).fs_priv as *mut Node;
+
+/// Safety: `vn` is a vnode of this file system.
+unsafe fn mountedOf(vn: *mut vnode) -> *mut Mounted =>
+    Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).fs_priv as *mut Mounted;
+
+/// A walk from the beginning of the directory whose first cluster is `first`, 0 for the root's; the caller frees its
+/// window, which may be null.
+/// Safety: `m` is a mounted volume.
+unsafe fn walkFrom(m: *mut Mounted, first: u32) -> Walk {
+    let mounted = Ptr.toBorrow(m as *Mounted);
+    return Walk {
+        m: m,
+        w: openWindow(mounted.table.bd),
+        cluster: if (first == 0) mounted.v.rootCluster else first,
+        index: 0,
+        steps: 0, place: 0,
+    };
+}
+
+/// A new vnode, with one reference and in the mount's table of them; null without the memory.
+/// Safety: `mnt` is a mount of this file system.
+unsafe fn newNode(mnt: *mut mount, ino: u64, directory: bool, first: u32, depth: u32) -> *mut vnode {
+    let n = kmalloc(layoutOf<Node>().size, KMEM_ZERO) as *mut Node;
+    if (n.isNull()) {
+        return 0 as *mut vnode;
+    }
+    let vn = vnode_alloc(mnt, ino);
+    if (vn.isNull()) {
+        kfree(n as *mut void);
+        return vn;
+    }
+    n.write(Node { first: first, depth: depth, hint: first as u64 });
+    ((vn as *mut u8).add(VN_TYPE) as *mut u32).write(if (directory) VNODE_DIR else VNODE_REG);
+    let v = Ptr.toBorrowMut(vn);
+    v.mode = 0x1ed; // 0755, root's: the volume says nothing of owners
+    v.ops = if (directory) borrow DIR_OPS as *vnode_ops else borrow FILE_OPS as *vnode_ops;
+    v.fs_priv = n as *mut void;
+    vnode_hash_insert(vn);
+    return vn;
+}
+
+/// The vnode of what `e` describes, `depth` below the root.
+/// Safety: `mnt` is a mount of this file system; `out` writable.
+unsafe fn vnodeFor(mnt: *mut mount, e: borrow Entry, depth: u32, out: *mut *mut vnode) -> i32 {
+    var vn = vnode_lookup_cached(mnt, e.ino);
+    if (vn.isNull()) {
+        let v = Ptr.toBorrow(borrow Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs_priv as *Mounted).v as *Volume);
+        let chained = holds(v, e.first);
+        if (!chained && (e.directory || e.size != 0)) {
+            return -EIO; // something with nowhere to be
+        }
+        vn = newNode(mnt, e.ino, e.directory, if (chained) e.first else 0, depth);
+        if (vn.isNull()) {
+            return -ENOMEM;
+        }
+        let n = Ptr.toBorrowMut(vn);
+        n.size = if (e.directory) 0 else e.size as u64;
+        n.mtime_ns = e.mtime;
+        n.ctime_ns = e.mtime;
+    }
+    out.write(vn);
+    return 0;
+}
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (lower(a[i]) != lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The directory above `dir`. A directory's `..` says where its parent begins, not where the parent's own entry is, so
+/// that entry is looked for in the grandparent. A volume whose `..`s go round in a circle must not have a path walk go
+/// round it: each step up comes out nearer the root than it began, or at the root.
+/// Safety: `dir` is a directory of this file system; `out` writable.
+unsafe fn parentOf(dir: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let m = mountedOf(dir);
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    let n = Ptr.toBorrow(nodeOf(dir) as *Node);
+    var above: u32 = 0;
+    if (n.depth > 1) {
+        var k = walkFrom(m, n.first);
+        if (k.w.buf.isNull()) {
+            return -ENOMEM;
+        }
+        let parent = dotDot(mut k);
+        kfree(k.w.buf as *mut void);
+        above = parent ?? { return -EIO; };
+    }
+    if (above == 0) {
+        let root = Ptr.toBorrow(mnt as *mount).root;
+        vnode_get(root);
+        out.write(root);
+        return 0;
+    }
+    var up = walkFrom(m, above);
+    if (up.w.buf.isNull()) {
+        return -ENOMEM;
+    }
+    let grand = dotDot(mut up);
+    let buf = up.w.buf;
+    var rc: i32 = -EIO;
+    match (grand) {
+        null => {}
+        Some(g) => {
+            var k = Walk {
+                m: m, w: Window { bd: up.w.bd, buf: buf, at: 0, loaded: false },
+                cluster: if (g == 0) Ptr.toBorrow(m as *Mounted).v.rootCluster else g, index: 0, steps: 0, place: 0,
+            };
+            var e = emptyEntry();
+            loop {
+                rc = nextEntry(mut k, mut e);
+                if (rc != 1) {
+                    rc = -EIO; // the parent is in no directory
+                    break;
+                }
+                if (e.directory && e.first == above) {
+                    rc = vnodeFor(mnt, borrow e, n.depth - 1, out);
+                    break;
+                }
+            }
+        }
+    }
+    kfree(buf as *mut void);
+    if (rc == 0 && Ptr.toBorrow(nodeOf(*Ptr.toBorrow(out)) as *Node).depth >= n.depth) {
+        vnode_put(*Ptr.toBorrow(out));
+        rc = -EIO;
+    }
+    return rc;
+}
+
+/// The VFS `lookup`. A name matches in either case, as FAT means it to, by its long form or its short one.
+/// Safety: `dir` is a directory of this file system; `name` is `len` bytes; `out` writable.
+@export("fat_lookup")
+unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let want = Slice.fromRaw(name as *u8, len);
+    if (len == 2 && want[0] == 0x2e && want[1] == 0x2e) {
+        return parentOf(dir, out);
+    }
+    let n = Ptr.toBorrow(nodeOf(dir) as *Node);
+    var k = walkFrom(mountedOf(dir), n.first);
+    if (k.w.buf.isNull()) {
+        return -ENOMEM;
+    }
+    var e = emptyEntry();
+    var rc: i32 = 0;
+    loop {
+        rc = nextEntry(mut k, mut e);
+        if (rc != 1) {
+            rc = if (rc == 0) -ENOENT else rc;
+            break;
+        }
+        if (same(want, e.name[..e.length]) || same(want, e.short[..e.shortLength])) {
+            rc = vnodeFor(Ptr.toBorrow(dir as *vnode).mnt, borrow e, n.depth + 1, out);
+            break;
+        }
+    }
+    kfree(k.w.buf as *mut void);
+    return rc;
+}
+
+/// The VFS `readdir`: `*pos` is 0 and 1 for `.` and `..`, then two more than the entry to go on from.
+/// Safety: `dir` is a directory of this file system; `pos` writable; `cb` a vfs_dirent_cb.
+@export("fat_readdir")
+unsafe fn readdir(
+    dir: *mut vnode, pos: *mut u64, cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, arg: *mut void,
+) -> i32 {
+    let ino = Ptr.toBorrow(dir as *vnode).ino;
+    if (pos.read() == 0) {
+        if (cb(arg, ".\0".ptr as *CChar, 1, ino, VNODE_DIR as vnode_type) != 0) {
+            return 0;
+        }
+        pos.write(1);
+    }
+    if (pos.read() == 1) {
+        var above: *mut vnode = 0 as *mut vnode;
+        var number = ROOT_INO;
+        if (parentOf(dir, borrow mut above as *mut *mut vnode) == 0) {
+            number = Ptr.toBorrow(above as *vnode).ino;
+            vnode_put(above);
+        }
+        if (cb(arg, "..\0".ptr as *CChar, 2, number, VNODE_DIR as vnode_type) != 0) {
+            return 0;
+        }
+        pos.write(2);
+    }
+    if (pos.read() >= ENTRIES_MOST as u64 + 2) {
+        return 0;
+    }
+    var k = walkFrom(mountedOf(dir), Ptr.toBorrow(nodeOf(dir) as *Node).first);
+    if (k.w.buf.isNull()) {
+        return -ENOMEM;
+    }
+    k.index = truncate<u32>(pos.read() - 2);
+    var e = emptyEntry();
+    var rc: i32 = 0;
+    loop {
+        rc = nextEntry(mut k, mut e);
+        if (rc != 1) {
+            break;
+        }
+        let kind = if (e.directory) VNODE_DIR else VNODE_REG;
+        if (cb(arg, borrow e.name as *[u8; 256] as *CChar, e.length, e.ino, kind as vnode_type) != 0) {
+            break; // given again next time: `*pos` has not passed it
+        }
+        pos.write(k.index as u64 + 2);
+    }
+    kfree(k.w.buf as *mut void);
+    return if (rc == 1) 0 else rc;
+}
+
+/// The VFS `readpage`: page `index` of the file, zeros past its end.
+/// Safety: `vn` is a file of this file system; `buf` one writable page.
+@export("fat_readpage")
+unsafe fn readpage(vn: *mut vnode, index: u64, buf: *mut void) -> i32 {
+    let m = mountedOf(vn);
+    let v = Ptr.toBorrow(borrow Ptr.toBorrow(m as *Mounted).v as *Volume);
+    let bd = Ptr.toBorrow(m as *Mounted).table.bd;
+    let unit = Ptr.toBorrow(bd as *blkdev).sector_size as u64;
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    let hint = Ptr.toBorrow(borrow n.hint as *u64 as *AtomicU64);
+    let size = Ptr.toBorrow(vn as *vnode).size;
+    let page = SliceMut.fromRaw(buf as *mut u8, PAGE);
+    page.fill(0);
+    var at = index * PAGE as u64;
+    let end = if (size < at + PAGE as u64) size else at + PAGE as u64;
+    var done: usize = 0;
+    while (at < end) {
+        let want = truncate<u32>(at / v.cluster);
+        let from = hint.loadWith(LoadOrdering.Relaxed);
+        var number = truncate<u32>(from >> 32);
+        var c = truncate<u32>(from & 0xffffffff);
+        if (number > want) {
+            number = 0;
+            c = n.first;
+        }
+        while (number < want) {
+            c = after(m, c) ?? { return -EIO; };
+            if (c == END) {
+                return -EIO; // the chain is shorter than the file
+            }
+            number += 1;
+        }
+        hint.storeWith((number as u64 << 32) | c as u64, StoreOrdering.Relaxed);
+        let inside = at % v.cluster;
+        let room = v.cluster - inside;
+        let rest = (PAGE - done) as u64;
+        let take = if (room < rest) room else rest;
+        let rc = blk_read(
+            bd, (placeOf(v, c) + inside) / unit, truncate<u32>(take / unit), (buf as *mut u8).add(done) as *mut void,
+        );
+        if (rc != 0) {
+            return rc;
+        }
+        at += take;
+        done += truncate<usize>(take);
+    }
+    let kept = truncate<usize>(end - (if (end < index * PAGE as u64) end else index * PAGE as u64));
+    page[kept..].fill(0); // what the last cluster holds past the file is somebody's old data
+    return 0;
+}
+
+/// Safety: `vn` is a vnode of this file system on its way out.
+@export("fat_evict")
+unsafe fn evict(vn: *mut vnode) {
+    let v = Ptr.toBorrowMut(vn);
+    kfree(v.fs_priv);
+    v.fs_priv = 0 as *mut void;
+}
+
+static DIR_OPS: vnode_ops = vnode_ops { lookup: lookup, readdir: readdir, evict: evict };
+static FILE_OPS: vnode_ops = vnode_ops { readpage: readpage, evict: evict };
+
+// ---- mounts ----
+
+/// How many clusters are free: FAT32 keeps a count, which is a hint and is taken if it can be true; the table of a
+/// FAT12 or FAT16 volume, 128 KB at the most, is read. 0 when nothing says.
+/// Safety: `m` is a volume being mounted.
+unsafe fn freeClusters(m: *mut Mounted) -> u64 {
+    let mounted = Ptr.toBorrowMut(m);
+    let v = Ptr.toBorrow(borrow mounted.v as *Volume);
+    if (v.width == 32) {
+        if (v.info == 0) {
+            return 0;
+        }
+        let b = bytesAt(mut mounted.table, v.info, 512) ?? { return 0; };
+        if (b.length != 512 || le32(b, 0) != 0x41615252 || le32(b, 484) != 0x61417272) {
+            return 0;
+        }
+        let count = le32(b, 488);
+        return if (count <= v.clusters) count as u64 else 0;
+    }
+    var free: u64 = 0;
+    for (c in 2..v.clusters + 2) {
+        let e = tableEntry(v, mut mounted.table, c) ?? { return 0; };
+        free += if (e == 0) 1 else 0;
+    }
+    return free;
+}
+
+/// Safety: `mnt` is the mount being made, of `bdev`, which the caller holds and has claimed.
+@export("fat_mount")
+unsafe fn mountVolume(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 {
+    let _ = fs;
+    let _ = flags;
+    if (bdev.isNull()) {
+        return -EINVAL;
+    }
+    let d = Ptr.toBorrow(bdev as *blkdev);
+    if (d.sector_size < 512 || d.sector_size > 4096 || d.capacity > 0xFFFFFFFFFFFFFFFF / d.sector_size as u64) {
+        return -EINVAL;
+    }
+    let m = kmalloc(layoutOf<Mounted>().size, KMEM_ZERO) as *mut Mounted;
+    if (m.isNull()) {
+        return -ENOMEM;
+    }
+    let mounted = Ptr.toBorrowMut(m);
+    mutex_init(borrow mut mounted.lock as *mut mutex, "vfat-table\0".ptr as *CChar);
+    mounted.table = openWindow(bdev);
+    var rc: i32 = -ENOMEM;
+    if (!mounted.table.buf.isNull()) {
+        rc = readVolume(mut mounted.v, mut mounted.table, d.capacity * d.sector_size as u64, d.sector_size);
+    }
+    if (rc == 0) {
+        mounted.v.free = freeClusters(m);
+        let t = Ptr.toBorrowMut(mnt);
+        t.fs_priv = m as *mut void;
+        t.root = newNode(mnt, ROOT_INO, true, mounted.v.rootCluster, 0);
+        t.flags = t.flags | MOUNT_RDONLY;
+        rc = if (t.root.isNull()) -ENOMEM else 0;
+    }
+    if (rc != 0) {
+        let t = Ptr.toBorrowMut(mnt);
+        t.fs_priv = 0 as *mut void;
+        kfree(mounted.table.buf as *mut void);
+        kfree(m as *mut void);
+    }
+    return rc;
+}
+
+/// Safety: as bytesAt.
+unsafe fn readVolume(v: borrow mut Volume, w: borrow mut Window, bytes: u64, unit: u32) -> i32 {
+    let first = bytesAt(mut w, 0, 512) ?? { return -EIO; };
+    *v = volumeFrom(first, bytes, unit) ?? { return -EINVAL; };
+    return 0;
+}
+
+/// Safety: `mnt` is a mount of this file system that nothing but its root uses.
+@export("fat_unmount")
+unsafe fn unmount(mnt: *mut mount) -> i32 {
+    let t = Ptr.toBorrowMut(mnt);
+    let m = t.fs_priv as *mut Mounted;
+    kfree(Ptr.toBorrow(m as *Mounted).table.buf as *mut void);
+    kfree(m as *mut void);
+    t.fs_priv = 0 as *mut void;
+    return 0;
+}
+
+/// Safety: `mnt` is a mount of this file system; `out` writable.
+@export("fat_statfs")
+unsafe fn statfs(mnt: *mut mount, out: *mut vfs_statfs) -> i32 {
+    let v = Ptr.toBorrow(borrow Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs_priv as *Mounted).v as *Volume);
+    let o = Ptr.toBorrowMut(out);
+    o.bsize = truncate<u32>(v.cluster);
+    o.blocks = v.clusters as u64;
+    o.bfree = v.free;
+    o.bavail = v.free;
+    o.namelen = truncate<u32>(NAME_MOST);
+    return 0;
+}
+
+/// The file system's type, `extern struct fs_type fat_fs_type`, under the name Linux gives FAT with long names.
+@export("fat_fs_type")
+static mut FAT_FS_TYPE: fs_type = fs_type {
+    magic: 0x4d44, // Linux's MSDOS_SUPER_MAGIC
+    name: "vfat\0".ptr as *CChar,
+    mount: mountVolume,
+    unmount: unmount,
+    statfs: statfs,
+};

@@ -211,6 +211,3 @@ indirectly.
   in-kernel self-tests).
 - Booting on real hardware or under Parallels (QEMU is the defined test
   platform; hardware is a later milestone).
-- Fuzzing of the ELF loader's input parsing. `elf.c` is small and fully
-  bounds-checked, but a host-side fuzz harness is the right next step for
-  it once `tools/` exists.

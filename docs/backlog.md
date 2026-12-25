@@ -33,27 +33,27 @@ Open lines (struck lines are not counted):
 
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
-| Block devices | 3 | 0 | 2 | 4 | 9 |
+| Block devices | 3 | 0 | 1 | 4 | 8 |
 | Boot chain and verified boot | 0 | 6 | 3 | 1 | 10 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 4 | 0 | 2 | 12 | 18 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 12 | 8 | 26 |
+| Linux personality | 6 | 0 | 12 | 9 | 27 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 3 | 7 | 7 | 20 |
+| Network | 3 | 2 | 6 | 8 | 19 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 9 | 1 | 2 | 12 |
+| Security and isolation | 0 | 8 | 1 | 2 | 11 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **21** | **46** | **109** | **218** |
+| **all** | **42** | **19** | **44** | **111** | **216** |
 
 ## Block devices
 
@@ -61,7 +61,7 @@ Open lines (struck lines are not counted):
 - **BLK-2** correctness, S. USB storage: the timeout path clears `recovering`/`broken` after a failed BOT reset recovery; prove the state under a failed recovery and keep it.
 - **BLK-3** correctness, M. No bounce buffers: a 32- or 44-bit DMA device refuses page-cache pages above its mask with `-EINVAL` once RAM is above 4 GiB.
 - **BLK-4** usability, S. GPT: a disk whose primary or backup table alone is valid gets no partitions; recover from the good copy.
-- **BLK-5** usability, S. No partition scan when a disk registers after boot (USB, hot-plug); only `/dev/blkctl` RESCAN. Roadmap 1.2 B3's third PR scans a disk that arrives with a PCIe hot-plug slot's device; a USB disk that arrives late is still not scanned until asked.
+- ~~**BLK-5** usability, S. No partition scan when a disk registers after boot (USB, hot-plug); only `/dev/blkctl` RESCAN.~~ Done: a PCIe slot's disks in roadmap 1.2 B3, a USB disk's 2026-12-23, with the older partition table that sticks have ([report](audit/2026-12-23-fat-files-report.md)).
 - **BLK-6** nice-to-have, M. AHCI NCQ, deferred until a real disk shows it pays (four streams reach 87 % of NVMe without it).
 - **BLK-7** nice-to-have, S. USB storage scatter-gather beyond 16 segments, deferred (within noise of NVMe).
 - **BLK-8** nice-to-have, L. The rest of the NVMe feature set, only for a demonstrated device or workload.
@@ -73,7 +73,7 @@ Open lines (struck lines are not counted):
 
 ## Boot chain and verified boot
 
-- **BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.
+- ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
 - **BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.
 - **BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
@@ -88,6 +88,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-16** correctness, S. About one x86-64 boot in thousands stops in the firmware's random number call, `paging: root at` its last line (thirteen since 2026-10-20).~~ Found and fixed 2026-12-24 by the `firmware-rng` unit: edk2's virtio-rng driver waits for ever when a timer of its network code asks it too; `tools/firmware-rng-probe.py` ([report](audit/2026-12-24-firmware-rng-report.md)). The firmware could do the same to itself before the loader; its network is off in the x86-64 boots of the tests ([report](audit/2026-12-24-firmware-net-report.md)).
 - ~~**BOOT-17** correctness, S. In rare x86-64 boots nothing the loader says reaches the serial console (two since 2026-11-19).~~ Found and fixed 2026-12-24: a timer of the firmware's took the byte the loader tests the port with ([report](audit/2026-12-24-loader-serial-report.md)).
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
+- **BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.
 
 ## Build and tooling
 
@@ -235,6 +236,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-36** usability, S. No `timer_create` and its family: a program with a timer of its own per thread gets `-ENOSYS` (glibc's and musl's `timer_create`, Go's CPU profiler). `setitimer` and `timerfd` are there.~~ Done 2026-12-23: `kernel/process/ptimer.cee`, `lxptimer.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - ~~**LX-37** usability, M. No `inotify`: `tail -f` polls, and file watchers (build tools, editors) fail or poll.~~ Done 2026-12-23: `kernel-services/vfs/notify.cee`, `lxinotify.cee` (docs/audit/2026-12-23-linux-events-report.md).
 - **LX-38** nice-to-have, S. No `/sys`: `lscpu`, `lsblk` and udev's readers find nothing. What they ask is in `/proc/cpuinfo`, `sysctl` and `blkid`.
+- **LX-39** nice-to-have, M. No supervisor for a filtered program (`SECCOMP_RET_USER_NOTIF`, `SECCOMP_FILTER_FLAG_NEW_LISTENER`): container runtimes that answer a call for the program inside cannot. The rest of seccomp is there (docs/compat/linux/design.md).
 - ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.
@@ -275,23 +277,23 @@ Open lines (struck lines are not counted):
 - **NET-2** correctness, S. `mbufq_enqueue`'s `false` means both "freed" and "untouched"; give callers a distinct result.
 - **NET-3** correctness, S. virtio-net posts RX before `netif_register` with no purge on a failed registration; prove whether an escaped `rcvif` outlives the device.
 - **NET-4** correctness, S. An interface's IPv4 configuration is published field by field and read with plain loads; packet paths need a consistent snapshot.
-- **NET-5** security, M. The filter does not inspect IPv6.
+- ~~**NET-5** security, M. The filter does not inspect IPv6.~~ Fixed 2026-12-23: the INPUT, host and OUTPUT chains judge it, and the host's rules may have IPv6 addresses (docs/audit/2026-12-23-ipv6-firewall-report.md).
 - ~~**NET-6** security, S. The SYN-cookie secret is drawn once at `tcp_init`, possibly before the pool seeds; rekey at seeding.~~ Done by roadmap 1.2's first unit ("Always"), its third PR: the first cookie made or checked after the pool seeds draws the secret again (`cookie_secret`); `net-syncookie-seeded`.
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, S. An interface's hardware address is fixed while it is registered: `SIOCSIFHWADDR` takes the current one only. (IPv4 fragments, in and out: 2026-12-23, [report](audit/2026-12-23-ip-fragments-report.md); the MTU, by `SIOCSIFMTU` and by a lease's option 26: 2026-12-23, [report](audit/2026-12-23-interface-mtu-report.md).)
-- **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.
+- ~~**NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.~~ Done 2026-12-23: errors, path MTU discovery, extension headers and fragments ([report](audit/2026-12-23-ipv6-errors-report.md)), then addresses, routes and name servers from routers or by hand, with duplicate detection ([report](audit/2026-12-23-ipv6-addresses-report.md)). What is left of a host's IPv6 is NET-32.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
 - ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
 - **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)
 - **NET-14** usability, S. The control channel cannot set forwarding, masquerade, the resolver or tap up/down.
 - **NET-15** usability, S. `ip` needs `PRIV_NET` (`/dev/net/tapctl`); Linux's `ip a` is unprivileged.
 - **NET-16** nice-to-have, M. Filter: per-interface host chains, rate-limit and log targets, full TCP state tracking.
-- **NET-17** nice-to-have, L. IPv6 NAT and DNAT, hairpin NAT, an L2 bridge, per-guest limits beyond the NAT quota.
+- **NET-17** nice-to-have, L. IPv6 forwarding, NAT and DNAT, hairpin NAT, an L2 bridge, per-guest limits beyond the NAT quota.
 - **NET-18** nice-to-have, L. A DHCP server, caching resolver, DHCPv6, DNS over TCP, DNSSEC.
 - **NET-19** nice-to-have, L. Faster data paths (zero-copy, multiqueue, TSO/LRO, jumbo, NAPI, interrupt moderation, busy polling), only with measured benefit.
 - **NET-20** nice-to-have, M. Routing and protocol lookups on the epoch read side (constitution §22).
-- **NET-21** nice-to-have, S. Small forwarding and listing gaps: route tie between two interfaces, UDP length mismatch relayed, IP id/options rebuilt, IPv6 neighbours unlisted, `SIOCSIFFLAGS` only `UP`, `/proc/net` uid/inode 0 and UDP receive queues in datagrams, not bytes.
+- **NET-21** nice-to-have, S. Small forwarding and listing gaps: route tie between two interfaces, UDP length mismatch relayed, IP id/options rebuilt, `SIOCSIFFLAGS` only `UP`, `/proc/net` uid/inode 0 and UDP receive queues in datagrams, not bytes.
 - **NET-22** nice-to-have, S. e1000e checksum offload (measured at about 2 %).
 - ~~**NET-23** correctness, S. `net-tcp-delack` asserts no retransmission with the host-wide `tcp_get_stats` counter, so another pcb's retransmission fails it (AArch64 SMP4, 2026-10-24, flakes.md); count the client pcb's own.~~ Fixed 2026-12-20: the test counts the client pcb's own segments in and retransmissions, for the delay as well as the retransmission check (docs/audit/2026-12-20-net23-delack-own-counts-report.md).
 - **NET-24** usability, S. The kernel returns `ENETUNREACH` (101) and `ENOBUFS` (105) to user space, but neither `uapi/cosmo/syscall.h` nor `libc/include/errno.h` names them.
@@ -302,6 +304,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-29** correctness, S. A listener whose accept queue is full drops the ACK that completes a handshake (`listenInput`: "the client retransmits"), but a client with nothing to send never sends it again, and the SYN cache does not resend its SYN-ACK: the client stays established with no server side until it sends. Linux keeps the request and resends the SYN-ACK. Found with NET-28.~~ Fixed 2026-12-19: a SYN that finds the queue full goes unanswered, and a completing ACK that does is reset (docs/audit/2026-12-19-net29-full-queue-report.md).
 - ~~**NET-30** correctness, S. NET-29 resets a completing ACK that finds the accept queue full, and per-CPU workers can handle one client's last ACK after the next client's SYN: the SYN finds room and is answered, and its ACK is reset. A sequential client saw ECONNRESET (`net-accept-race` under Hyper-V, one run in three; on main, a hang).~~ Fixed 2026-12-19: a handshake the SYN cache answered is admitted past the backlog (docs/audit/2026-12-19-net26-accept-race-report.md).
 - ~~**NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).~~ (done 2026-12-23: the check waits for the held ACK, and the accepted end stays open until the client has been looked at; `tools/accept-hold-probe.py`, [report](audit/2026-12-23-main-checks-report.md))
+- **NET-32** nice-to-have, M. The rest of a host's IPv6: neighbour unreachability detection, redirects, scope ids (a link-local address on an interface other than the default), temporary addresses, MLD. (DHCPv6 is NET-18's, `ping6` NET-11's, forwarding and NAT NET-17's.)
 - ~~**NET-33** correctness, S. The self-tests `net-tcp-rfc5961` and `net-icmp-limit` added to TCP's sequence numbers with sums that stop the kernel when they pass 2^32: about one boot in 40,000, and one of GitHub's on 2026-12-23.~~ Fixed 2026-12-23: the four sums wrap, as the stack's own do; `tools/tcp-test-wrap-probe.py`.
 - ~~**NET-36** usability, S. No `TCP_CORK`: nginx with `tcp_nopush on`, which Debian's and Ubuntu's configuration has, closed each connection without an answer.~~ Found and done 2026-12-24 ([report](audit/2026-12-24-tcp-cork-report.md)).
 
@@ -350,7 +353,7 @@ Open lines (struck lines are not counted):
 ## Security and isolation
 
 - **SEC-1** security, M. A root session with fewer privileges can rewrite `/etc/svc` and init's scripts, which run with all of them at the next boot.
-- **SEC-2** security, M. No audit logging of privileged operations, logins or denials.
+- ~~**SEC-2** security, M. No audit logging of privileged operations, logins or denials.~~ Done 2026-12-23: `/dev/audit` and `/var/log/audit` ([report](audit/2026-12-23-audit-log-report.md)); logins are what sshd and `su` tell syslog, and the change of uid.
 - **SEC-3** security, M. A confined walk's `..` can pass the root under a concurrent rename (needs a rename sequence count).
 - ~~**SEC-4** security, S. The Linux signal trampoline is executable at the fixed `0x7FFFFFFF1000` in every Linux process.~~ Done by roadmap 1.2's first unit, its third PR: AArch64's trampoline is at a random page per exec, and x86-64 has none (a frame needs `SA_RESTORER`).
 - ~~**SEC-5** security, M. Native programs and static BusyBox are `ET_EXEC`: ASLR does not move their code (static-PIE).~~ Done by the `program-slide` unit.

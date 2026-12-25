@@ -1,0 +1,461 @@
+// icmp6.cee - ICMPv6 (RFC 4443) (kernel/include/kernel/net/ip.h's icmpv6_input) and path MTU discovery for IPv6 (RFC
+// 8201), in CeeSafe: echo, the errors this host sends about what it was sent, the errors it is sent about what it
+// sent, and the dispatch of neighbour discovery's messages (nd.cee). ipv6.cee has the input, the output and the
+// extension headers. tests/host/test_ipv6.c drives the two together.
+//
+// An error from the network is a claim anybody can make. It counts only when the packet it quotes is one this host
+// could have sent: from an address of ours, and for TCP a segment still in flight (RFC 5927), for UDP a socket that is
+// there. A path MTU below IPv6's 1280 bytes is never believed (RFC 8201 §4), so what a forger can win is little.
+
+@header("kernel/net/ip.h", "kernel/net/cksum.h", "kernel/net/tcp.h", "kernel/net/udp.h")
+extern "C" {
+    /// kernel/include/kernel/mbuf.h: the fields ICMPv6 reads and writes.
+    struct mbuf {
+        data: *mut u8;
+        len: u32;
+        flags: u32;
+        pkt: mbuf_pkt;
+    }
+    struct mbuf_pkt {
+        len: u32;
+    }
+    struct in6_addr {
+        s6_addr: [u8; 16];
+    }
+    /// kernel/include/kernel/netif.h: the MTU and the link-local address.
+    struct netif {
+        obj: kobject;
+        mtu: AtomicU32;
+        ip6_ll: in6_addr;
+    }
+    /// ip.h's IPv6 header (packed: 40 bytes), read through a received copy.
+    struct ipv6_hdr {
+        hoplimit: u8;
+        src: in6_addr;
+        dst: in6_addr;
+    }
+    struct netaddr;
+    /// ip.h's statistics: the fields ICMPv6 counts.
+    struct ip_stats {
+        rx_bad_cksum: u64;
+        icmp_echo_rcvd: u64;
+        icmp_echo_replied: u64;
+        icmp_unreach_sent: u64;
+        icmp_needfrag_rcvd: u64;
+        pmtu_updates: u64;
+        icmp_unreach_delivered: u64;
+    }
+
+    fn m_getcl() -> *mut mbuf;
+    fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
+    fn m_freem(m: *mut mbuf);
+    fn m_copydata(m: *mbuf, off: u32, len: u32, out: *mut void) -> bool;
+    fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
+    fn cksum_fold(sum: u32) -> u16;
+    fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
+    fn netif_owns_ipv6(a: *in6_addr) -> bool;
+    fn ipv6_route(dst: *in6_addr) -> *mut netif;
+    fn icmp_ratelimit_allow() -> bool;
+    fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
+    fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
+    fn tcp_pmtu_notify(local: *netaddr, remote: *netaddr, seq: u32, mtu: u16) -> bool;
+    fn udp_error_notify(local: *netaddr, remote: *netaddr, err: i32) -> bool;
+    /// Reads the clock: callable in any context.
+    @effects()
+    fn clock_now_ns() -> u64;
+}
+
+extern "C" {
+    /// netparse.cee's reading of a quoted packet's first 48 bytes: its transport and where it is, or 0.
+    fn netparse_ipv6_quote(q: *u8, at: *mut u32) -> u8;
+    /// Its ports and sequence number: 16, 16 and 32 bits, the source port lowest.
+    fn netparse_l4_flow(l4: *u8, len: u32) -> u64;
+    /// ipv6.cee: ipv6_output for an answer to what came by `nif`.
+    fn ipv6_output_answer(
+        nif: *mut netif,
+        m: *mut mbuf,
+        src: *in6_addr,
+        dst: *in6_addr,
+        proto: u8,
+        hoplimit: u8,
+    ) -> i32;
+    /// addr6.cee: a router's advertisement.
+    fn addr6_input_advertisement(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
+    /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
+    fn udp_has_socket(local: *netaddr, remote: *netaddr) -> bool;
+}
+
+const IPV6_HLEN: u32 = 40;
+const ICMP_HLEN: u32 = 8;
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
+const IPPROTO_ICMPV6: u8 = 58;
+const COSMO_AF_INET6: u32 = 10;
+const ICMPV6_DEST_UNREACH: u8 = 1;
+const ICMPV6_TOO_BIG: u8 = 2;
+const ICMPV6_TIME_EXCEEDED: u8 = 3;
+const ICMPV6_PARAM_PROBLEM: u8 = 4;
+const ICMPV6_ECHO: u8 = 128;
+const ICMPV6_ECHO_REPLY: u8 = 129;
+const ICMPV6_RA: u8 = 134;
+const ICMPV6_NS: u8 = 135;
+const ICMPV6_NA: u8 = 136;
+/// Destination unreachable's codes (RFC 4443 §3.1).
+const UNREACH_NO_ROUTE: u8 = 0;
+const UNREACH_PROHIBITED: u8 = 1;
+const UNREACH_PORT: u8 = 4;
+const UNREACH_POLICY: u8 = 5;
+const UNREACH_REJECT: u8 = 6;
+/// Parameter problem's codes for a next header not known, and for an option not known, the one error a multicast packet
+/// may draw.
+const PROBLEM_NEXT_HEADER: u8 = 1;
+const PROBLEM_OPTION: u8 = 2;
+/// The least every IPv6 link takes, and the most an error may be (RFC 4443 §2.4 (c)).
+const IPV6_MTU_MIN: u32 = 1280;
+const PMTU_ENTRIES: usize = 16;
+const PMTU_TTL_NS: u64 = 600 * 1000000000;
+/// mbuf.h's flags; errno.h's codes.
+const M_BCAST: u32 = 4;
+const M_MCAST: u32 = 8;
+const EACCES: i32 = 13;
+const ENETUNREACH: i32 = 101;
+const ECONNREFUSED: i32 = 111;
+const EHOSTUNREACH: i32 = 113;
+
+static BAD_CKSUM: AtomicU64 = AtomicU64.constant(0);
+static ECHO_RCVD: AtomicU64 = AtomicU64.constant(0);
+static ECHO_REPLIED: AtomicU64 = AtomicU64.constant(0);
+static ERRORS_SENT: AtomicU64 = AtomicU64.constant(0);
+static ERRORS_DELIVERED: AtomicU64 = AtomicU64.constant(0);
+static TOO_BIG_RCVD: AtomicU64 = AtomicU64.constant(0);
+static PMTU_UPDATES: AtomicU64 = AtomicU64.constant(0);
+
+fn count(c: borrow AtomicU64) {
+    c.fetchAddWith(1, Ordering.Relaxed);
+}
+
+fn isMulticast(a: Slice<u8>) -> bool => a[0] == 0xff;
+
+fn isUnspecified(a: Slice<u8>) -> bool {
+    var any: u8 = 0;
+    for (i in 0..16usize) {
+        any = any | a[i];
+    }
+    return any == 0;
+}
+
+/// Four bytes as they lie, as the kernel's u32.
+fn word(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+fn be32(b: Slice<u8>, at: usize) -> u32 =>
+    ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
+
+// ---- The path MTU cache (RFC 8201) ----
+
+struct PmtuEntry {
+    dst: [u8; 16];
+    mtu: u32;
+    expiresNs: u64; // 0: free
+}
+
+struct PmtuCache {
+    entries: [PmtuEntry; 16];
+}
+
+@constant
+fn freePmtu() -> PmtuEntry => PmtuEntry { dst: [0; 16], mtu: 0, expiresNs: 0 };
+
+static PMTU: IrqSpinLock<PmtuCache> =
+    IrqSpinLock<PmtuCache>.constant("ipv6-pmtu\0".ptr as *CChar, PmtuCache { entries: [freePmtu(); 16] });
+
+fn sameAddress(a: borrow [u8; 16], b: borrow [u8; 16]) -> bool {
+    var diff: u8 = 0;
+    for (i in 0..16usize) {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+/// What the cache knows of `dst`: its MTU, or 0.
+/// Safety: `dst` points to an address.
+@export("ipv6_pmtu_learnt")
+unsafe fn learnt(dst: *in6_addr) -> u32 {
+    let to = Ptr.toBorrow(dst).s6_addr;
+    let now = clock_now_ns();
+    var guard = PMTU.lock();
+    let c = guard.data();
+    for (i in 0..PMTU_ENTRIES) {
+        let e = borrow c.entries[i];
+        if (now < e.expiresNs && sameAddress(borrow e.dst, borrow to)) {
+            return e.mtu;
+        }
+    }
+    return 0;
+}
+
+/// Records `mtu` for `dst`: its own entry, a free or expired one, or the one nearest expiry. A live entry only lowers.
+/// Safety: clock_now_ns only reads the clock.
+fn record(dst: borrow [u8; 16], mtu: u32) {
+    let now = unsafe { clock_now_ns() };
+    {
+        var guard = PMTU.lock();
+        let c = guard.data();
+        var slot: usize = 0;
+        for (i in 0..PMTU_ENTRIES) {
+            let e = borrow c.entries[i];
+            if (now < e.expiresNs && sameAddress(borrow e.dst, dst)) {
+                slot = i;
+                break;
+            }
+            if (e.expiresNs < c.entries[slot].expiresNs) { // a free one's is 0, an expired one's past
+                slot = i;
+            }
+        }
+        let e = borrow mut c.entries[slot];
+        if (now >= e.expiresNs || !sameAddress(borrow e.dst, dst) || mtu < e.mtu) {
+            e.mtu = mtu;
+        }
+        e.dst = dst;
+        e.expiresNs = now + PMTU_TTL_NS;
+    }
+    count(borrow PMTU_UPDATES);
+}
+
+@export("ipv6_pmtu_flush")
+fn pmtuFlush() {
+    var guard = PMTU.lock();
+    let c = guard.data();
+    for (i in 0..PMTU_ENTRIES) {
+        c.entries[i] = freePmtu();
+    }
+}
+
+// ---- Sending ----
+
+/// An ICMPv6 message from `src` to `dst`, answering what came by `nif`: its checksum, then IPv6 output. Neighbour discovery sends its messages to a
+/// known link-layer address itself (nd.cee).
+/// Safety: `m` is a packet the caller hands over, its ICMPv6 header in the first mbuf; the addresses are readable.
+unsafe fn send(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr) -> i32 {
+    let length = Ptr.toBorrow(m).pkt.len;
+    let b = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
+    b[2] = 0;
+    b[3] = 0;
+    let sum = cksum_pseudo6(src, dst, IPPROTO_ICMPV6, length);
+    let folded = cksum_fold(m_cksum_partial(m as *mbuf, 0, length, sum)); // in network order already
+    b[2] = truncate<u8>(folded);
+    b[3] = truncate<u8>(folded >> 8);
+    return ipv6_output_answer(nif, m, src, dst, IPPROTO_ICMPV6, 255);
+}
+
+/// Tells the sender of `orig`, a packet with its fixed header in the first buffer, what became of it: `last` is the
+/// error's second word. As much of the packet is quoted as an error may hold. Nothing goes about a packet for a group,
+/// an unknown option apart, or from no single host (RFC 4443 §2.4 (e)); and nothing about an error, since no caller has
+/// one: what this host sends has no options, so two hosts cannot answer each other for ever.
+/// Safety: `orig` stays the caller's; `nif` is the interface it came by.
+@export("icmpv6_send_error")
+unsafe fn sendError(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32) {
+    let h = Slice.fromRaw(Ptr.toBorrow(orig).data as *u8, IPV6_HLEN as usize);
+    let toGroup = isMulticast(h[24..40]) || (Ptr.toBorrow(orig).flags & (M_BCAST | M_MCAST)) != 0;
+    if ((toGroup && !(kind == ICMPV6_PARAM_PROBLEM && code == PROBLEM_OPTION)) || isMulticast(h[8..24]) ||
+        isUnspecified(h[8..24]) || !icmp_ratelimit_allow()) {
+        return;
+    }
+    let most = IPV6_MTU_MIN - IPV6_HLEN - ICMP_HLEN;
+    let length = Ptr.toBorrow(orig).pkt.len;
+    let quote = if (length < most) length else most;
+    let m = m_getcl();
+    if (m.isNull()) {
+        return;
+    }
+    let data = Ptr.toBorrow(m).data;
+    let ic = SliceMut.fromRaw(data, ICMP_HLEN as usize);
+    ic.fill(0);
+    ic[0] = kind;
+    ic[1] = code;
+    ic[4] = truncate<u8>(last >> 24);
+    ic[5] = truncate<u8>(last >> 16);
+    ic[6] = truncate<u8>(last >> 8);
+    ic[7] = truncate<u8>(last);
+    if (!m_copydata(orig as *mbuf, 0, quote, data.offset(ICMP_HLEN as isize) as *mut void)) {
+        m_freem(m);
+        return;
+    }
+    {
+        let p = Ptr.toBorrowMut(m);
+        p.len = ICMP_HLEN + quote; // its one buffer
+        p.pkt.len = ICMP_HLEN + quote;
+    }
+    var from = [0u8; 16];
+    var to = [0u8; 16];
+    from[..].copyFrom(h[24..40]);
+    to[..].copyFrom(h[8..24]);
+    if (isMulticast(from[..])) {
+        from = Ptr.toBorrow(nif).ip6_ll.s6_addr;
+    }
+    count(borrow ERRORS_SENT);
+    send(nif, m, borrow from as *[u8; 16] as *in6_addr, borrow to as *[u8; 16] as *in6_addr);
+}
+
+// ---- What the network says of what we sent ----
+
+/// The flow an error quotes, as this host's own: the quoted packet's source is our end and its destination the peer.
+struct QuotedFlow {
+    local: [u32; 5]; // struct netaddr: family and port, then the address (20 bytes)
+    remote: [u32; 5];
+    peer: [u8; 16];
+    proto: u8;
+    seq: u32;
+}
+
+/// Null unless the quote is the start of a packet this host could have sent, up to the transport's first 8 bytes.
+/// Safety: `m` holds an ICMPv6 message whose header is in the first mbuf.
+unsafe fn quotedFlow(m: *mut mbuf) -> QuotedFlow? {
+    var quote = [0u8; 48]; // the fixed header and a fragment header or the transport's start
+    if (!m_copydata(m as *mbuf, ICMP_HLEN, 48, borrow mut quote as *mut [u8; 48] as *mut void)) {
+        return null;
+    }
+    var at: u32 = 0;
+    let q = quote[..];
+    let proto = netparse_ipv6_quote(borrow quote as *[u8; 48] as *u8, borrow mut at as *mut u32);
+    if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || !netif_owns_ipv6(q[8..24].ptr as *in6_addr)) {
+        return null;
+    }
+    var th = [0u8; 8];
+    if (!m_copydata(m as *mbuf, ICMP_HLEN + at, 8, borrow mut th as *mut [u8; 8] as *mut void)) {
+        return null;
+    }
+    let l4 = netparse_l4_flow(borrow th as *[u8; 8] as *u8, 8);
+    let sport = truncate<u32>(l4 & 0xffff);
+    let dport = truncate<u32>((l4 >> 16) & 0xffff);
+    var peer = [0u8; 16];
+    peer[..].copyFrom(q[24..40]);
+    return QuotedFlow {
+        local: [COSMO_AF_INET6 | (sport << 16), word(q, 8), word(q, 12), word(q, 16), word(q, 20)],
+        remote: [COSMO_AF_INET6 | (dport << 16), word(q, 24), word(q, 28), word(q, 32), word(q, 36)],
+        peer: peer,
+        proto: proto,
+        seq: truncate<u32>(l4 >> 32),
+    };
+}
+
+/// Packet too big (RFC 8201): remembered once TCP confirms that the quoted segment is one of ours still in flight, or,
+/// for a datagram, that the socket it says it came from is there. Unlike IPv4's routers, IPv6's never cut a packet, so
+/// a datagram's sender must learn it or lose every one.
+/// Safety: as quotedFlow; `mtu` is the header's second word.
+unsafe fn tooBig(m: *mut mbuf, mtu: u32) {
+    count(borrow TOO_BIG_RCVD);
+    if (mtu < IPV6_MTU_MIN) {
+        return; // no IPv6 link takes less
+    }
+    let f = match (quotedFlow(m)) {
+        Some(v) => v,
+        null => { return; }
+    };
+    let local = borrow f.local as *[u32; 5] as *netaddr;
+    let remote = borrow f.remote as *[u32; 5] as *netaddr;
+    let told = truncate<u16>(if (mtu > 65535) 65535 else mtu);
+    if (if (f.proto == IPPROTO_TCP) tcp_pmtu_notify(local, remote, f.seq, told) else udp_has_socket(local, remote)) {
+        record(borrow f.peer, mtu);
+    }
+}
+
+/// Any other error, for a flow of this host's: only a connected UDP socket takes one. TCP keeps its verdict from the
+/// segments themselves (RFC 5927).
+/// Safety: as quotedFlow.
+unsafe fn failed(m: *mut mbuf, kind: u8, code: u8) {
+    let f = match (quotedFlow(m)) {
+        Some(v) => v,
+        null => { return; }
+    };
+    if (f.proto != IPPROTO_UDP) {
+        return;
+    }
+    var err = -EHOSTUNREACH;
+    if (kind == ICMPV6_PARAM_PROBLEM && code == PROBLEM_NEXT_HEADER) {
+        err = -ECONNREFUSED; // nothing speaks UDP there: as refused as a port
+    } else if (kind == ICMPV6_DEST_UNREACH) {
+        if (code == UNREACH_NO_ROUTE) {
+            err = -ENETUNREACH;
+        } else if (code == UNREACH_PORT) {
+            err = -ECONNREFUSED;
+        } else if (code == UNREACH_PROHIBITED || code == UNREACH_POLICY || code == UNREACH_REJECT) {
+            err = -EACCES;
+        }
+    }
+    if (udp_error_notify(borrow f.local as *[u32; 5] as *netaddr, borrow f.remote as *[u32; 5] as *netaddr, err)) {
+        count(borrow ERRORS_DELIVERED);
+    }
+}
+
+// ---- Input ----
+
+/// Safety: ip.h's contract: `nif` is a registered interface, `received` a packet the caller hands over, `ip6` its IPv6
+/// header, copied by ipv6_input.
+@export("icmpv6_input")
+unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
+    let length = Ptr.toBorrow(received).pkt.len;
+    if (length < ICMP_HLEN) {
+        m_freem(received);
+        return;
+    }
+    let h = Ptr.toBorrow(ip6);
+    let srcAt = borrow h.src as *in6_addr;
+    let dstAt = borrow h.dst as *in6_addr;
+    let sum = cksum_pseudo6(srcAt, dstAt, IPPROTO_ICMPV6, length);
+    if (cksum_fold(m_cksum_partial(received as *mbuf, 0, length, sum)) != 0) {
+        count(borrow BAD_CKSUM);
+        m_freem(received);
+        return;
+    }
+    let m = m_pullup(received, ICMP_HLEN); // the header in the first mbuf, or the packet freed
+    if (m.isNull()) {
+        return;
+    }
+    let ic = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
+    let kind = ic[0];
+    if (kind == ICMPV6_ECHO) {
+        count(borrow ECHO_RCVD);
+        if (!icmp_ratelimit_allow()) {
+            m_freem(m);
+            return;
+        }
+        ic[0] = ICMPV6_ECHO_REPLY;
+        {
+            let p = Ptr.toBorrowMut(m);
+            p.flags = p.flags & ((M_BCAST | M_MCAST) ^ 0xffffffff);
+        }
+        count(borrow ECHO_REPLIED);
+        let from = if (isMulticast(
+            Slice.fromRaw(dstAt as *u8, 16),
+        )) borrow Ptr.toBorrow(nif).ip6_ll as *in6_addr else dstAt;
+        send(nif, m, from, srcAt);
+    } else if (kind == ICMPV6_NS && h.hoplimit == 255) { // from the link itself: a router would have lowered it
+        nd_input_ns(nif, m, ip6);
+    } else if (kind == ICMPV6_NA && h.hoplimit == 255) {
+        nd_input_na(nif, m, ip6);
+    } else if (kind == ICMPV6_RA && h.hoplimit == 255) {
+        addr6_input_advertisement(nif, m, ip6);
+    } else {
+        if (kind == ICMPV6_TOO_BIG) {
+            tooBig(m, be32(ic, 4));
+        } else if (kind == ICMPV6_DEST_UNREACH || kind == ICMPV6_TIME_EXCEEDED || kind == ICMPV6_PARAM_PROBLEM) {
+            failed(m, kind, ic[1]);
+        }
+        m_freem(m);
+    }
+}
+
+/// ICMPv6's part of ipv6_get_stats.
+/// Safety: `out` points to a writable record.
+@export("icmpv6_get_stats")
+unsafe fn getStats(out: *mut ip_stats) {
+    let s = Ptr.toBorrowMut(out);
+    s.rx_bad_cksum = BAD_CKSUM.loadWith(LoadOrdering.Relaxed);
+    s.icmp_echo_rcvd = ECHO_RCVD.loadWith(LoadOrdering.Relaxed);
+    s.icmp_echo_replied = ECHO_REPLIED.loadWith(LoadOrdering.Relaxed);
+    s.icmp_unreach_sent = ERRORS_SENT.loadWith(LoadOrdering.Relaxed);
+    s.icmp_needfrag_rcvd = TOO_BIG_RCVD.loadWith(LoadOrdering.Relaxed);
+    s.pmtu_updates = PMTU_UPDATES.loadWith(LoadOrdering.Relaxed);
+    s.icmp_unreach_delivered = ERRORS_DELIVERED.loadWith(LoadOrdering.Relaxed);
+}
