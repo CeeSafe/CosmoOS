@@ -4997,3 +4997,8 @@ See the [history index](README.md).
   - The same for a `ramfs` that is unmounted, and for a rename that has to find
     out whether a directory goes into itself; paths have no limit of 40 names.
   - Backlog VFS-18, CFS-44. Report: `docs/audit/2026-12-25-deep-dirs-report.md`.
+- **A listener's port is free when it is closed** (2026-12-25, `listener-close`):
+  - A network worker that wakes a socket keeps its memory and no longer the
+    socket itself, so the close that a program makes is the one that frees the port.
+  - `test_socket` ("socket late wake"), `tools/listener-close-probe.py`.
+  - Backlog NET-38. Report: `docs/audit/2026-12-25-listener-close-report.md`.

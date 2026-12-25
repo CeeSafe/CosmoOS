@@ -503,8 +503,11 @@ take only the work lock and atomics, so spinning on them under the pcb
 lock cannot deadlock); a TCP child dequeued by `tcp_accept` is attached
 to its socket under the listener's and its own lock in the same step, so
 no reset can end it under the accepting thread; sockets woken after a
-protocol lock is dropped are held with `kobject_tryget` (the release
-clears `pcb->sock` under that lock but starts at count zero). A TCP pcb
+protocol lock is dropped are kept in memory by a count of such wakes,
+which is not one of the object's references (the release clears
+`pcb->sock` under that lock; were the wake a reference, a close could
+return with its port still taken, until the worker is through with the
+wake). A TCP pcb
 outlives its socket in TIME_WAIT and ends when the timer fires with
 `sock` NULL. If the application still
 holds the socket when TIME_WAIT ends (shutdown without close), or the
@@ -582,7 +585,7 @@ reference, drops the table lock, then locks the pcb. If the pcb ended
 in between (state `CLOSED`) the segment is treated as if no pcb matched.
 A child never takes its listener's lock; the listener's fields a child
 needs (`sock` for the accept wake-up) are read through `sock_ref`'s
-`kobject_tryget`, and the listener clears `c->listener` under the
+count of wakes, and the listener clears `c->listener` under the
 child's lock when it closes. Segments are still built under the pcb
 lock into a `struct tcp_batch` and sent after unlock (N5); the batch's
 data copy uses the mbuf cluster directly instead of a 1500-byte stack

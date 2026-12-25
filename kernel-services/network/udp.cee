@@ -595,8 +595,8 @@ unsafe fn lookup(dst: *netaddr, src: *netaddr, connectedOnly: bool) -> *mut udp_
 unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32) -> bool {
     let s = spin_lock_irqsave(pcbsLock());
     let pcb = lookup(local, remote, true);
-    // Held across the unlock, and a tryget: a release clears pcb->sock under the lock but starts at count zero
-    // (design.md, "UDP").
+    // Held across the unlock: a release takes the pcb off the list under the lock, and frees the socket after its last
+    // wake (design.md, "UDP").
     let sock = if (pcb.isNull()) 0 as *mut socket else sock_wake_ref(Ptr.toBorrow(pcb as *udp_pcb).sock);
     spin_unlock_irqrestore(pcbsLock(), s);
     if (sock.isNull()) {
@@ -700,8 +700,8 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     if (!pcb.isNull()) {
         let p = Ptr.toBorrowMut(pcb);
         if (mbufq_enqueue(borrow mut p.rxq as *mut mbufq, m)) {
-            // The wake happens after the unlock; hold the socket across it. Its release clears pcb->sock under the
-            // lock but starts at count zero, so only a tryget is safe here (design.md, "UDP").
+            // The wake happens after the unlock; hold the socket across it. Its release takes the pcb off the list
+            // under the lock, and frees the socket after its last wake (design.md, "UDP").
             sock = sock_wake_ref(p.sock);
         } else {
             p.rx_dropped += 1;

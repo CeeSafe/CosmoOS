@@ -282,9 +282,13 @@ wire). Gap: the virtio-net header writes and `NEEDS_CSUM` completion run
 only where a backend offers the features (not QEMU user-mode), so they
 are reviewed, not tested.
 
-**N-L4. A socket woken outside a protocol lock is referenced with
-`kobject_tryget` for the wake.** `sock_ref` (TCP) and `udp_input`. Check:
-review; `net-lo-udp`, `net-lo-tcp` exercise both.
+**N-L4. A socket woken outside a protocol lock stays in memory for the
+wake, and no longer open.** `sock_wake_ref` counts the wake in the socket,
+under the lock that its release takes to detach it, and the memory goes with
+the last wake. The close itself waits for none: when it returns, the port is
+free. A raw socket, which has no port and whose delivery uses the pcb, is
+referenced with `kobject_tryget`. Check: `test_socket` ("socket late wake"),
+`tools/listener-close-probe.py`; `net-lo-udp`, `net-lo-tcp` exercise both.
 
 **N21. A socket's pending error is never lost, never invented, and
 cleared exactly once — by the reader it reached.** Two of those are

@@ -1367,15 +1367,15 @@ counts each test's passing checks (50 tests counted), and `--force
 last|mid LOG` makes each counted test fail at that check, in one boot.
 
 **A worker's wake reference is not a leftover.** TCP and UDP wake a
-socket after dropping their own lock, holding a reference taken under it
-(`sock_wake_ref`, a tryget) until after the wake (`sock_wake_unref`). A
+socket after dropping their own lock, holding its memory from under it
+(`sock_wake_ref`) until after the wake (`sock_wake_unref`). A
 test that has put every socket of its can return while a network worker
 is between the two, and the socket count is then one high for a socket
 the test does not own: `net-accept-race` failed so on main's CI (run
 37679564267, x86-64 under the chaos migrator, `sockets 0 -> 1`, every
 check passing). The census counts sockets only at an instant no wake
-reference is held (`socket_wake_refs`, counted before the tryget and
-uncounted after the put, so none exists uncounted): it runs a barrier
+reference is held (`socket_wake_refs`, counted before it is taken and
+uncounted after it is given back, so none exists uncounted): it runs a barrier
 through every worker (`net_workers_barrier`, the one `netif_unregister`
 uses), which ends any window a worker had open, and waits out a reference
 a thread holds across its own wake, to 2 s. The counter decides, not the
