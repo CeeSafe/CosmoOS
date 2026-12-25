@@ -28,15 +28,17 @@
 _Static_assert(ENOENT == 2 && EIO == 5 && ENOSPC == 28 && EROFS == 30, "cosmofs_alloc's errno.h values");
 _Static_assert(CFS_DVA_VDEV_SHIFT == 56 && CFS_DVA_BLK_MASK == 0x00FFFFFFFFFFFFFFull && CFS_MHDR_SIZE == 32 &&
                    CFS_PTRS_PER_BLOCK == 508 && CFS_INODES_PER_BLOCK == 15 && CFS_INODE_SIZE == 256 &&
-                   CFS_BITS_PER_BITMAP == 32512 && CFS_MAX_INODES == 3870960 && CFS_SNAP_INO_SHIFT == 48 &&
+                   CFS_BITS_PER_BITMAP == 32512 && CFS_RECORD_BLOCKS == 8 && CFS_MAX_INODES == 3870960 && CFS_SNAP_INO_SHIFT == 48 &&
                    CFS_KIND_IMAP1 == 1 && CFS_KIND_IMAP0 == 2 && CFS_KIND_INODES == 3 && CFS_ALLOC_META == 0 &&
                    CFS_ALLOC_DATA == 1,
                "cosmofs_alloc's cosmofs_format.h and cosmofs_internal.h values");
 _Static_assert(sizeof(struct cfs_inode) == 256 && offsetof(struct cfs_inode, ino) == 48,
                "cosmofs_alloc.cee copies an inode whole and reads its number here");
 
-/* The digest of the C (cosmofs_alloc.c, 2026-11-07), which the CeeSafe port gives. */
-#define ALLOC_DIGEST 0x583d1da8b67f7b98ull
+/* The digest of the C (cosmofs_alloc.c, 2026-11-07) was 0x583d1da8b67f7b98, which the CeeSafe port gave. Recorded
+ * again when the line for a block the free list has no memory for changed its words and came to be said once and at each
+ * doubling (CFS-41): with the old line put back, the old digest. */
+#define ALLOC_DIGEST 0xff61118725465d4bull
 #define ROUNDS 3000u
 #define SEED 0xA110CA7E2026B0B0ull
 
