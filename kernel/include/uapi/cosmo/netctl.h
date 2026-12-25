@@ -16,9 +16,9 @@
  * ones before it: 1 the port-forwards; 2 the filter section and FILTER_*; 3 DIR_TO_HOST, and an ICMP rule's dst_port
  * as its ICMP type; 4 the host's chain, DIR_FROM_UPLINK and source prefixes; 5 DIR_OUTPUT and `scope`; 6 the flow
  * section; 7 the lease section; 8 a lease's host name, the interface, route and neighbour sections, and IPV4_SET;
- * 9 the IPv6 section and FILTER6_*, and a rule that names no address judges IPv6 too (docs/audit/README.md has each
- * one's design). */
-#define COSMO_NETCTL_VERSION 9
+ * 9 the IPv6 section and FILTER6_*, and a rule that names no address judges IPv6 too; 10 the IPv6 network section and
+ * IP6_SET (docs/audit/README.md has each one's design). */
+#define COSMO_NETCTL_VERSION 10
 /* A lease section time that is finite but beyond what 32 bits of
  * milliseconds hold (0xffffffff is an infinite lease). */
 #define COSMO_NETCTL_LEASE_MS_MAX 0xfffffffeu
@@ -34,6 +34,7 @@
 #define COSMO_NETCTL_IPV4_SET      6   /* an interface's static IPv4 address; its DHCP client stops */
 #define COSMO_NETCTL_FILTER6_ADD   7   /* insert a rule of the host's with IPv6 addresses */
 #define COSMO_NETCTL_FILTER6_DEL   8
+#define COSMO_NETCTL_IP6_SET       9   /* an interface's IPv6 address, route or configuring of itself */
 
 /* Protocol values (the IANA IP protocol numbers, stable). PROTO_ANY is a
  * filter wildcard only; FORWARD_* accept TCP/UDP. */
@@ -106,6 +107,19 @@ struct cosmo_netctl_ipv4 {
     uint32_t gateway;      /* network byte order; 0: none */
     uint8_t  prefix;       /* 1..32 */
     uint8_t  reserved[3];  /* must be 0 */
+};
+
+/* IP6_SET, on the machine's own interface. */
+#define COSMO_NETCTL_IP6_ADDR  1       /* addr/prefix, with its network on the link */
+#define COSMO_NETCTL_IP6_ROUTE 2       /* addr/prefix through `gateway`, or on the link when that is zero */
+#define COSMO_NETCTL_IP6_AUTO  3       /* whether it listens to routers; addr, prefix and gateway zero */
+struct cosmo_netctl_ip6 {
+    uint16_t version, op;
+    char     ifname[16];   /* NUL-terminated */
+    uint8_t  what;         /* COSMO_NETCTL_IP6_* */
+    uint8_t  on;           /* 1 adds it or turns it on, 0 takes it away */
+    uint8_t  prefix, reserved;
+    uint8_t  addr[16], gateway[16];
 };
 
 /* The read snapshot: this header, then `count` rules. */
@@ -372,7 +386,7 @@ struct cosmo_netctl_route {
 
 /*
  * The neighbour section (version 8), after the route section: the ARP
- * table, copied under its lock. IPv6's neighbours are not listed.
+ * table, copied under its lock. IPv6's are in its own section.
  */
 #define COSMO_NETCTL_NEIGH_INCOMPLETE 1   /* resolution in progress; mac zero */
 #define COSMO_NETCTL_NEIGH_REACHABLE  2
@@ -411,6 +425,49 @@ struct cosmo_netctl_flow6 {
     uint8_t  src[16], dst[16];
 };
 
+/*
+ * The IPv6 network section (version 10), the last: a header, then the addresses beyond the link-local ones, the
+ * routes, the neighbours and the name servers routers named. A time is in milliseconds from the read, all ones for
+ * ever; an ifname ends in a NUL.
+ */
+#define COSMO_NETCTL_ADDR6_TENTATIVE 1 /* the link is being asked whether it is another's */
+#define COSMO_NETCTL_ADDR6_VALID     2
+#define COSMO_NETCTL_ADDR6_DUPLICATE 3 /* it is: not used */
+#define COSMO_NETCTL_ORIGIN6_LINK   0  /* the interface's own link-local address, listed while asked about */
+#define COSMO_NETCTL_ORIGIN6_ROUTER 1
+#define COSMO_NETCTL_ORIGIN6_MANUAL 2
+struct cosmo_netctl_net6_list {
+    uint16_t version;              /* COSMO_NETCTL_VERSION */
+    uint16_t addr_count, route_count, neigh_count, dns_count;
+    uint16_t reserved;
+};
+struct cosmo_netctl_addr6 {
+    char     ifname[8];
+    uint8_t  addr[16];
+    uint8_t  prefix, state, origin, reserved;
+    uint32_t valid_ms, preferred_ms;
+};
+struct cosmo_netctl_route6 {
+    char     ifname[8];
+    uint8_t  dst[16], gateway[16];  /* gateway zero: on the link */
+    uint8_t  prefix, origin, reserved[2];
+    uint32_t expires_ms;
+};
+struct cosmo_netctl_neigh6 {
+    char     ifname[8];
+    uint8_t  addr[16], mac[6];
+    uint8_t  state, reserved;       /* COSMO_NETCTL_NEIGH_* */
+};
+struct cosmo_netctl_dns6 {
+    char     ifname[8];
+    uint8_t  addr[16];
+    uint32_t expires_ms;
+};
+#define COSMO_NETCTL_MAX_ADDRS6  24
+#define COSMO_NETCTL_MAX_ROUTES6 32
+#define COSMO_NETCTL_MAX_NEIGH6  32    /* ND_TABLE_SIZE */
+#define COSMO_NETCTL_MAX_DNS6    4
+
 /* The snapshot's bounds, so a reader can size its buffer for every valid
  * configuration rather than guess (the kernel refuses a short buffer with
  * -EMSGSIZE and never returns a partial snapshot). These mirror the kernel's
@@ -434,6 +491,10 @@ struct cosmo_netctl_flow6 {
      sizeof(struct cosmo_netctl_route_list) + COSMO_NETCTL_MAX_ROUTES * sizeof(struct cosmo_netctl_route) + \
      sizeof(struct cosmo_netctl_neigh_list) + COSMO_NETCTL_MAX_NEIGH * sizeof(struct cosmo_netctl_neigh) + \
      sizeof(struct cosmo_netctl_ip6_list) + COSMO_NETCTL_MAX_RULES_PER_GUEST * sizeof(struct cosmo_netctl_filter6) + \
-     COSMO_NETCTL_MAX_FW6_FLOWS * sizeof(struct cosmo_netctl_flow6))
+     COSMO_NETCTL_MAX_FW6_FLOWS * sizeof(struct cosmo_netctl_flow6) + \
+     sizeof(struct cosmo_netctl_net6_list) + COSMO_NETCTL_MAX_ADDRS6 * sizeof(struct cosmo_netctl_addr6) + \
+     COSMO_NETCTL_MAX_ROUTES6 * sizeof(struct cosmo_netctl_route6) + \
+     COSMO_NETCTL_MAX_NEIGH6 * sizeof(struct cosmo_netctl_neigh6) + \
+     COSMO_NETCTL_MAX_DNS6 * sizeof(struct cosmo_netctl_dns6))
 
 #endif /* UAPI_COSMO_NETCTL_H */

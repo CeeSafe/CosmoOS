@@ -166,6 +166,8 @@ void kobject_put(struct kobject *obj)
 static const char *g_fwcfg;
 bool fwcfg_get_string(const char *key, char *buf, size_t len)
 {
+    if (strcmp(key, "ipv6") == 0)   /* the C did not ask: whether IPv6 may configure itself (addr6.cee) */
+        return false;
     mix(key, strlen(key));
     if (g_fwcfg == NULL)
         return false;
@@ -188,6 +190,14 @@ void ipv4_frag_flush(uint32_t index) { (void)index; }
 void ipv4_pmtu_flush(void) { }
 void ipv6_pmtu_flush(void);
 void ipv6_pmtu_flush(void) { }
+bool addr6_owns(const struct in6_addr *a);
+bool addr6_owns(const struct in6_addr *a) { (void)a; return false; }
+void addr6_start(struct netif *nif);
+void addr6_start(struct netif *nif) { (void)nif; }
+void addr6_forget(uint32_t index, bool everything);
+void addr6_forget(uint32_t index, bool everything) { (void)index; (void)everything; }
+void addr6_disable(void);
+void addr6_disable(void) { }
 void nd_flush(struct netif *nif) { note(12, slot_of(nif)); }
 void arp_init(void) { note(13, 0); }
 void nd_init(void) { note(14, 0); }

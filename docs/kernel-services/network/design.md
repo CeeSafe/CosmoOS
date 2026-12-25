@@ -902,6 +902,61 @@ learnt, with a random identification. TCP's segments never do: a segment too
 long comes back as `-EMSGSIZE`, and `tcp_path_mss` starts new connections from
 the cache.
 
+### IPv6 addresses, routes and routers (`addr6.cee`)
+
+(`docs/audit/2026-12-23-ipv6-addresses-report.md`.)
+
+An interface's link-local address stays a field of the interface. Every other
+IPv6 address, and every route and name server, is a row of `addr6.cee`'s
+tables, under one lock (`addr6`, a spinlock taken last), with an interface,
+an origin (a router, or a hand) and an end. The ends are looked at when a row
+is used, so nothing outlives its time because the worker is late; the worker
+(`arp.cee`'s ageing timer, once a second) sweeps.
+
+*A new address* is asked about before it is used (duplicate address
+detection): one solicitation from the unspecified address, and a second of
+silence. Until then nothing is taken for it, sent from it or answered about
+it. A neighbour that answers, or asks the same question, keeps it: the
+address stays listed as a duplicate, unused, until its life ends. An address
+in use is not given up to a word against it, which anyone on the link can
+send. The link-local address is asked about too, and used meanwhile.
+
+*Routers.* An interface that configures itself (`NETIF_AUTOCONF`) asks for
+them within a second of coming up, three times four seconds apart and then
+ever less often, to once an hour, until one answers. An advertisement counts
+when it came over one hop (limit 255) from a link-local address and every
+option in it is whole. Of it are taken: the router, as a default route for
+its lifetime; each prefix, as a route on the link and, when it is 64 bits
+long and says so, an address whose other half is the interface's own; the
+link's MTU, when it is no more than the interface's; and the name servers
+(RFC 8106), for `netcfg`. A prefix's word that an address is over is heeded
+down to two hours and not below, so that a forged one cannot take the
+machine's address away at once (RFC 4862 §5.5.3).
+
+*Bounds.* An interface has four addresses and eight routes from routers, and
+three name servers; the tables hold 24, 32 and 4. A link full of false
+routers fills its own share and no hand's.
+
+*Where a packet goes* (`addr6_route`): the longest prefix, and of two as long
+the one a hand gave. Link-local and multicast destinations go by the default
+interface, as before. *What it says it is from* (`addr6_source`): an address
+of that interface still preferred before one that is not, then the one that
+shares most with the destination; the link-local one for a destination on the
+link, or when there is no other.
+
+*By hand*: `/dev/net/tapctl`'s `COSMO_NETCTL_IP6_SET` (netctl version 10)
+gives and takes an address with its network, or a route, and says whether an
+interface listens to routers; `ip` writes it. Turned off, what routers gave
+goes at once, and it stays off until it is turned on or the machine restarts.
+An interface that goes down loses what routers gave and keeps what a hand did.
+fw_cfg's `opt/cosmo/ipv6`, "off", turns it off for all of them from the start.
+
+Not here: neighbour unreachability detection (an entry ages out in 20 minutes,
+and a neighbour that changes its card before then is lost until it asks),
+redirects, DHCPv6, temporary addresses, a scope id to reach a link-local
+address on an interface other than the default (backlog NET-32), and
+forwarding: this host routes for nobody.
+
 ### An interface's MTU
 
 `netif_set_mtu(nif, mtu)` changes what an interface sends at a time, from
@@ -2060,7 +2115,7 @@ interface that is not `lo`, then the added routes whose interface is up.
 The route a listing shows is the route a packet takes.
 
 **`/proc/net`** (`procnet.c`; procfs owns the paths, P4): `dev`, `route`,
-`arp`, `tcp`, `tcp6`, `udp`, `udp6` and `if_inet6` in Linux 6.x's layouts,
+`arp`, `tcp`, `tcp6`, `udp`, `udp6`, `if_inet6` and `ipv6_route` in Linux 6.x's layouts,
 field for field and padded as Linux pads them, because BusyBox parses
 them with `sscanf`. What the stack does not have is written as Linux
 writes its absence: the FIFO, frame, compression, multicast, collision
@@ -2089,8 +2144,9 @@ so before S1, against a write under the socket's mutex alone.)
 **netctl version 8** carries the same listings to native programs: the
 interface, route and neighbour sections after the lease section, and a
 host name in each lease. `/sbin/ip` prints them in iproute2's format. Netlink
-is not added: `ip` is the substitute until it is. IPv6's neighbours and
-routes beyond the link are not listed (there are none of the latter).
+is not added: `ip` is the substitute until it is. Version 10's last section
+has IPv6's addresses, routes, neighbours and routers' name servers, each copied
+in one hold of its table's lock.
 
 ### A static address from user space (roadmap 1.3 R2)
 

@@ -74,11 +74,13 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   (`/etc/ssl/certs/ca-certificates.crt`, as built); nothing updates them,
   and there is no certificate revocation check
   ([Networking](networking.md)).
-- The address comes from DHCP. There is no runtime tool to set one by
-  hand; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
+- The address comes from DHCP, or by hand from `ifconfig`; the DHCP client does no ARP probe or DECLINE, no INIT-REBOOT and
   no RELEASE (inventory 2.5).
-- IPv6 is link-local (the firewall judges it, `vmctl filter`); there is no IPv6 routing beyond the link,
-  and no TCP timestamps or ECN (inventory 2.5).
+- IPv6 configures itself from the network's routers, or by hand
+  (`ip -6 addr add`, `ip -6 route add`), and the firewall judges it
+  (`vmctl filter`). There is no DHCPv6, no `ping6`, and no forwarding between
+  IPv6 networks, a guest's included. TCP has no timestamps or ECN (inventory
+  2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;
   no port forwarding ([ssh](ssh.md)).
 

@@ -1,6 +1,6 @@
 // ipv6.cee - IPv6 (RFC 8200) input and output (kernel/include/kernel/net/ip.h's IPv6 half), in CeeSafe: roadmap 2.0
-// SA6. Routing (the loopback for our own addresses, the default interface for link-local and multicast ones, nothing
-// global yet), the source choice, output through neighbour discovery or the loopback, whole or in fragments, and input
+// SA6. Routing (the loopback for our own addresses, the default interface for link-local and multicast ones, addr6.cee's
+// routes for the rest), the source choice, output through neighbour discovery or the loopback, whole or in fragments, and input
 // with its checks, its extension headers and reassembly, and its dispatch to ICMPv6 (icmp6.cee), UDP and TCP. What
 // arrives and what is sent passes the firewall's chains (fw.cee). tests/host/test_ipv6.c holds it to the digest of the
 // C it replaced.
@@ -90,6 +90,7 @@ extern "C" {
     fn netif_loopback() -> *mut netif;
     fn netif_default() -> *mut netif;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
+    fn netif_find_index(index: u32) -> *mut netif;
     fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
     fn ether_output(nif: *mut netif, m: *mut mbuf, dst: *u8, etype: u16) -> i32;
     fn nd_resolve(nif: *mut netif, ip: *in6_addr, mac: *mut u8, m: *mut mbuf) -> i32;
@@ -121,6 +122,12 @@ extern "C" {
     fn ipv6_pmtu_learnt(dst: *in6_addr) -> u32;
     fn icmpv6_send_error(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32);
     fn icmpv6_get_stats(out: *mut ip_stats);
+    /// addr6.cee: the interface a destination goes out by, 0 for none, and the next hop; the address to send from; what a
+    /// router said the link takes, or 0; whether an address of the interface's ends in these bytes.
+    fn addr6_route(dst: *in6_addr, hop: *mut in6_addr) -> u32;
+    fn addr6_source(index: u32, dst: *in6_addr, out: *mut in6_addr) -> bool;
+    fn addr6_link_mtu(index: u32) -> u32;
+    fn addr6_solicited(index: u32, a: u8, b: u8, c: u8) -> bool;
     /// ipfrag.cee: takes a fragment, and gives the whole datagram back with the last.
     fn ipv6_reassemble(m: *mut mbuf, index: u32, at: u32, total: u32, id: u32, start: u32, more: bool) -> *mut mbuf;
 }
@@ -149,6 +156,7 @@ const IP6_GOES_ON: u8 = 0;
 const IP6_DROP: u8 = 1;
 const IP6_PROBLEM: u8 = 2;
 /// netif.h's NETIF_LOOPBACK; mbuf.h's flags and NET_CSUM_TX; errno.h's codes.
+const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_MASQUERADE: u32 = 64;
 const FW_DROP: u32 = 0;
@@ -230,7 +238,7 @@ unsafe fn flagsOf(nif: *netif) -> u32 => Ptr.toBorrow(nif).flags.loadWith(LoadOr
 // ---- Routing ----
 
 /// A referenced interface (netif_put when done) or NULL: the loopback for the loopback address and our own, the
-/// default interface for link-local and multicast ones, nothing for the rest (no global routing in this phase).
+/// default interface for link-local and multicast ones, and the route's (addr6.cee) for the rest.
 /// Safety: `dst` points to an address.
 @export("ipv6_route")
 unsafe fn route(dst: *in6_addr) -> *mut netif {
@@ -241,11 +249,17 @@ unsafe fn route(dst: *in6_addr) -> *mut netif {
     if (isLinkLocal(d) || isMulticast(d)) {
         return netif_default();
     }
-    return 0 as *mut netif;
+    let nif = netif_find_index(addr6_route(dst, 0 as *mut in6_addr));
+    if (!nif.isNull() && (flagsOf(nif as *netif) & NETIF_UP) == 0) {
+        put(nif);
+        return 0 as *mut netif;
+    }
+    return nif;
 }
 
 /// The source address for `dst` into `src`: the unspecified address without a route; the destination itself when it is
-/// one of ours, on the loopback; otherwise the route's link-local address.
+/// one of ours, on the loopback; otherwise an address of the route's interface, its link-local one for a destination on the
+/// link or when it has no other.
 /// Safety: `dst` points to an address and `src` to a writable one.
 @export("ipv6_source_for")
 unsafe fn sourceFor(dst: *in6_addr, src: *mut in6_addr) {
@@ -257,11 +271,14 @@ unsafe fn sourceFor(dst: *in6_addr, src: *mut in6_addr) {
     }
     if ((flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0 && netif_owns_ipv6(dst)) {
         out.s6_addr = bytesOf(dst);
-    } else {
+    } else if (!reachesFar(Slice.fromRaw(dst as *u8, 16)) || !addr6_source(Ptr.toBorrow(nif).index, dst, src)) {
         out.s6_addr = Ptr.toBorrow(nif).ip6_ll.s6_addr;
     }
     put(nif);
 }
+
+/// Whether an address means something beyond a link: neither link-local nor a group of the link's or the host's.
+fn reachesFar(a: Slice<u8>) -> bool => !isLinkLocal(a) && !(isMulticast(a) && (a[1] & 0xf) <= 2);
 
 // ---- Output ----
 
@@ -451,6 +468,10 @@ unsafe fn outputOn(
     let length = Ptr.toBorrow(packet).pkt.len;
     let total = length as u64 + IPV6_HLEN as u64;
     var limit = Ptr.toBorrow(nif).mtu.loadWith(LoadOrdering.Relaxed);
+    if (total > IPV6_MTU_MIN as u64) {
+        let said = addr6_link_mtu(Ptr.toBorrow(nif).index); // by the link's router
+        limit = if (said != 0 && said < limit) said else limit;
+    }
     let loopback = (flagsOf(nif as *netif) & NETIF_LOOPBACK) != 0;
     if (length > 65535 || (proto == IPPROTO_TCP && total > limit as u64)) {
         m_freem(packet);
@@ -481,7 +502,15 @@ unsafe fn outputOn(
     count(borrow TX);
     var mac = [0u8; 6];
     if (!loopback) {
-        let rc = nd_resolve(nif, dst, borrow mut mac as *mut [u8; 6] as *mut u8, m);
+        // The next hop: a router's address, or the destination itself on the link. The routes may have changed since the
+        // interface was chosen; then the destination is asked for on it, and nobody answers.
+        var hop = bytesOf(dst);
+        let hopAt = borrow mut hop as *mut [u8; 16] as *mut in6_addr;
+        if (reachesFar(Slice.fromRaw(dst as *u8, 16)) && !isMulticast(Slice.fromRaw(dst as *u8, 16)) &&
+            addr6_route(dst, hopAt) != Ptr.toBorrow(nif).index) {
+            hop = bytesOf(dst);
+        }
+        let rc = nd_resolve(nif, hopAt as *in6_addr, borrow mut mac as *mut [u8; 6] as *mut u8, m);
         if (rc == -EINPROGRESS) {
             return 0; // parked, every fragment: neighbour discovery sends it when the neighbour answers
         }
@@ -550,7 +579,8 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf) {
                 allNodes = false;
             }
         }
-        forUs = allNodes || solicited;
+        forUs = allNodes || solicited || (dst[11] == 1 && dst[12] == 0xff &&
+            addr6_solicited(Ptr.toBorrow(nif).index, dst[13], dst[14], dst[15]));
         if (forUs) {
             let p = Ptr.toBorrowMut(m);
             p.flags = p.flags | M_MCAST;

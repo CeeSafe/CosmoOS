@@ -21,6 +21,18 @@ extern "C" {
     fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
 }
 
+extern "C" {
+    fn kzalloc(size: usize) -> *mut void;
+    /// addr6.cee and nd.cee: what IP6_SET does, and the IPv6 network section's lists.
+    fn addr6_set_address(nif: *mut netif, addr: *in6_addr, prefix: u8, add: bool) -> i32;
+    fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
+    fn addr6_set_auto(nif: *mut netif, on: bool) -> i32;
+    fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
+    fn addr6_list_routes(out: *mut cosmo_netctl_route6, most: u32) -> u32;
+    fn addr6_list_servers(out: *mut cosmo_netctl_dns6, most: u32) -> u32;
+    fn nd_list(out: *mut cosmo_netctl_neigh6, most: u32) -> u32;
+}
+
 @header(
     "kernel/net/tap.h",
     "kernel/net/tapsvc.h",
@@ -276,6 +288,26 @@ extern "C" {
         dst: [u8; 16];
         src: [u8; 16];
     }
+    struct cosmo_netctl_ip6 {
+        ifname: [u8; 16];
+        what: u8;
+        on: u8;
+        prefix: u8;
+        reserved: u8;
+        addr: [u8; 16];
+        gateway: [u8; 16];
+    }
+    struct cosmo_netctl_net6_list {
+        version: u16;
+        addr_count: u16;
+        route_count: u16;
+        neigh_count: u16;
+        dns_count: u16;
+    }
+    struct cosmo_netctl_addr6;
+    struct cosmo_netctl_route6;
+    struct cosmo_netctl_neigh6;
+    struct cosmo_netctl_dns6;
     struct cosmo_netctl_ip6_list {
         version: u16;
         rule_count: u16;
@@ -524,7 +556,16 @@ const COSMO_IO_READABLE: u32 = 1;
 const COSMO_IO_WRITABLE: u32 = 2;
 const KMEM_ZERO: u32 = 1;
 
-const NETCTL_VERSION: u16 = 9;
+const NETCTL_VERSION: u16 = 10;
+/// netctl.h's IP6_SET, what it sets, and the IPv6 network section's bounds.
+const IP6_SET: u16 = 9;
+const IP6_ADDR: u8 = 1;
+const IP6_ROUTE: u8 = 2;
+const IP6_AUTO: u8 = 3;
+const ADDRS6: u32 = 24;
+const ROUTES6: u32 = 32;
+const NEIGHS6: u32 = 32;
+const DNS6: u32 = 4;
 const FORWARD_ADD: u16 = 1;
 const FORWARD_DEL: u16 = 2;
 const FILTER_ADD: u16 = 3;
@@ -1200,6 +1241,51 @@ unsafe fn ctlIpv4(buf: *void, len: usize) -> i64 {
     return rc;
 }
 
+/// Whether all of an address's bytes are zero.
+fn noAddress(a: borrow [u8; 16]) -> bool {
+    var any: u8 = 0;
+    for (i in 0..16usize) {
+        any = any | a[i];
+    }
+    return any == 0;
+}
+
+/// An interface's IPv6 address or route, or whether it configures itself (IP6_SET): exactly one struct
+/// cosmo_netctl_ip6, and as IPV4_SET the machine's own interface only.
+/// Safety: `buf` points to `len` readable bytes.
+unsafe fn ctlIp6Set(buf: *void, len: usize) -> i64 {
+    if (len != layoutOf<cosmo_netctl_ip6>().size) {
+        return -EINVAL as i64;
+    }
+    var s = scratchFrom(buf, len);
+    let c = Ptr.toBorrow(recordAt(mut s, len) as *mut cosmo_netctl_ip6 as *cosmo_netctl_ip6);
+    var n: usize = 0;
+    while (n < 15 && c.ifname[n] != 0) {
+        n += 1;
+    }
+    if (n == 0 || c.ifname[n] != 0 || c.on > 1 || c.reserved != 0) {
+        return -EINVAL as i64;
+    }
+    let nif = netif_find(borrow c.ifname as *[u8; 16] as *CChar);
+    if (nif.isNull()) {
+        return -ENOENT as i64;
+    }
+    let addr = borrow c.addr as *[u8; 16] as *in6_addr;
+    let flags = Ptr.toBorrow(nif as *netif).flags.loadWith(LoadOrdering.Acquire);
+    var rc = -EINVAL;
+    if ((flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) == 0) {
+        if (c.what == IP6_ADDR && noAddress(borrow c.gateway)) {
+            rc = addr6_set_address(nif, addr, c.prefix, c.on == 1);
+        } else if (c.what == IP6_ROUTE) {
+            rc = addr6_set_route(nif, addr, c.prefix, borrow c.gateway as *[u8; 16] as *in6_addr, c.on == 1);
+        } else if (c.what == IP6_AUTO && c.prefix == 0 && noAddress(borrow c.addr) && noAddress(borrow c.gateway)) {
+            rc = addr6_set_auto(nif, c.on == 1);
+        }
+    }
+    kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
+    return if (rc != 0) rc as i64 else truncate<i64>(len);
+}
+
 /// /dev/net/tapctl's write: every command begins (version, op); each op is exactly its own struct, applied whole --
 /// a short, long or wrong-versioned write changes nothing.
 /// Safety: `buf` points to `len` readable bytes.
@@ -1228,6 +1314,9 @@ unsafe fn ctlWrite(vn: *mut vnode, off: u64, buf: *void, len: usize) -> i64 {
     }
     if (op == IPV4_SET) {
         return ctlIpv4(buf, len);
+    }
+    if (op == IP6_SET) {
+        return ctlIp6Set(buf, len);
     }
     return -EINVAL as i64;
 }
@@ -1614,6 +1703,47 @@ unsafe fn ctlIp6(p: *mut u8, room: usize, r: borrow mut TapRecord, rules: *fw_ru
     return truncate<i64>(need);
 }
 
+/// The IPv6 network section (version 10): each list written where it goes by the table's owner, in one hold of its lock.
+/// Safety: `p` has room for `room` bytes.
+unsafe fn ctlNet6(p: *mut u8, room: usize, r: borrow mut TapRecord) -> i64 {
+    let headSize = layoutOf<cosmo_netctl_net6_list>().size;
+    let need = headSize + ADDRS6 as usize * layoutOf<cosmo_netctl_addr6>().size +
+        ROUTES6 as usize * layoutOf<cosmo_netctl_route6>().size +
+        NEIGHS6 as usize * layoutOf<cosmo_netctl_neigh6>().size +
+        DNS6 as usize * layoutOf<cosmo_netctl_dns6>().size;
+    if (room < headSize) {
+        return -EMSGSIZE as i64;
+    }
+    let all = kzalloc(need) as *mut u8;
+    if (all.isNull()) {
+        return -ENOMEM as i64;
+    }
+    var at = headSize;
+    let addrs = addr6_list_addresses(all.add(at) as *mut cosmo_netctl_addr6, ADDRS6);
+    at += addrs as usize * layoutOf<cosmo_netctl_addr6>().size;
+    let routes = addr6_list_routes(all.add(at) as *mut cosmo_netctl_route6, ROUTES6);
+    at += routes as usize * layoutOf<cosmo_netctl_route6>().size;
+    let neighs = nd_list(all.add(at) as *mut cosmo_netctl_neigh6, NEIGHS6);
+    at += neighs as usize * layoutOf<cosmo_netctl_neigh6>().size;
+    let servers = addr6_list_servers(all.add(at) as *mut cosmo_netctl_dns6, DNS6);
+    at += servers as usize * layoutOf<cosmo_netctl_dns6>().size;
+    if (room < at) {
+        kfree(all as *mut void);
+        return -EMSGSIZE as i64;
+    }
+    r = record();
+    let h = Ptr.toBorrowMut(recordAt(r, headSize) as *mut cosmo_netctl_net6_list);
+    h.version = NETCTL_VERSION;
+    h.addr_count = truncate<u16>(addrs);
+    h.route_count = truncate<u16>(routes);
+    h.neigh_count = truncate<u16>(neighs);
+    h.dns_count = truncate<u16>(servers);
+    put(p, r, headSize);
+    SliceMut.fromRaw(p.add(headSize), at - headSize).copyFrom(Slice.fromRaw(all.add(headSize) as *u8, at - headSize));
+    kfree(all as *mut void);
+    return truncate<i64>(at);
+}
+
 /// /dev/net/tapctl's read: the whole snapshot -- the port-forward list (a struct cosmo_netctl_list header and its
 /// rules) followed by the filter section (a struct cosmo_netctl_filter_list; the host record (guest_addr 0) and then
 /// the attached guests' policies; then every rule in evaluation order, the host's first), then the flow section
@@ -1773,6 +1903,12 @@ unsafe fn snapshot(buf: *mut void, len: usize, six: *mut fw_rule6) -> i64 {
     p = p.add(truncate<usize>(rc));
     room = room - truncate<usize>(rc);
     rc = ctlIp6(p, room, mut r, six as *fw_rule6, n6);
+    if (rc < 0) {
+        return rc;
+    }
+    p = p.add(truncate<usize>(rc));
+    room = room - truncate<usize>(rc);
+    rc = ctlNet6(p, room, mut r);
     if (rc < 0) {
         return rc;
     }

@@ -4750,6 +4750,17 @@ See the [history index](README.md).
     `tools/ipv6-errors-probe.py`.
   - The first part of backlog NET-10.
   - Report: `docs/audit/2026-12-23-ipv6-errors-report.md`.
+- **IPv6 addresses, routes and routers** (2026-12-23, `ipv6-addresses`):
+  - `kernel-services/network/addr6.cee` (new): addresses from routers or by
+    hand, each asked about first, routes by the longest prefix, the router, the
+    link's MTU and the name servers.
+  - netctl version 10: `COSMO_NETCTL_IP6_SET` and the snapshot's IPv6 network
+    section. `ip` is CeeSafe (`userland/system/ip.cee`), shows all of it and
+    changes it; `netcfg` writes routers' name servers; `/proc/net/ipv6_route`.
+  - `test_addr6`, `test_ip` (host), `net-addr6`, `make test-net-login` step n,
+    `tools/ipv6-addresses-probe.py`.
+  - Backlog NET-10 closed; NET-32 opened.
+  - Report: `docs/audit/2026-12-23-ipv6-addresses-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

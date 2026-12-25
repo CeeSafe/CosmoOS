@@ -318,7 +318,7 @@ struct process {
     uint64_t itimer_interval_ns;       /* atomic */
     uint64_t ptimers;                  /* timer_create's timers: a struct ptimers' address (ptimer.cee), or 0 */
     /* CPU time, split into user and system time, and the CPU-time timers
-     * ITIMER_VIRTUAL and ITIMER_PROF (kernel/process/cpu_account.c; the
+     * ITIMER_VIRTUAL and ITIMER_PROF (kernel/process/cpu_account.cee; the
      * arithmetic is CeeSafe's, kernel/process/cputime.c). Under `lock`: the
      * tick takes it in interrupt context, as signal_send does. A fork
      * starts zeroed; exec keeps it all. */
@@ -767,7 +767,7 @@ void process_itimer_set(struct process *p, uint64_t value_ns, uint64_t interval_
                         uint64_t *old_interval);
 void process_itimer_get(struct process *p, uint64_t *value, uint64_t *interval);
 void process_itimer_stop(struct process *p);
-/* CPU time (kernel/process/cpu_account.c; docs/kernel/process/design.md,
+/* CPU time (kernel/process/cpu_account.cee; docs/kernel/process/design.md,
  * "CPU time").
  * tick: the scheduler tick's sample of the thread it interrupted, by the
  * mode `frame` was in; sends SIGVTALRM and SIGPROF when their timers fire.

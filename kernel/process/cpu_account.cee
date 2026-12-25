@@ -1,0 +1,225 @@
+// cpu_account.cee - CPU time split into user and system time, and the CPU-time interval timers ITIMER_VIRTUAL and
+// ITIMER_PROF (docs/kernel/process/design.md, "CPU time"; kernel/include/kernel/cputime.h, process.h). In CeeSafe since
+// 2026-12-23.
+//
+// The process side: the tick's hook, the totals a report reads, a waited-for child's time reaching its parent, and the
+// timers' system-call entry points. The arithmetic and the timers' state machine are cputime.cee's, called under the
+// process's lock.
+//
+// The tick samples the thread it interrupted: TICK_NS of user time if it interrupted user mode, of system time
+// otherwise. That runs in interrupt context, before the tick takes the run-queue lock (a leaf, S2): the process's lock
+// is taken there already by signal_send (tty_input, the ITIMER_REAL callback), and it is released before a timer's
+// signal is sent.
+
+@header(
+    "kernel/cputime.h", "kernel/process.h", "kernel/ptimer_types.h", "kernel/sched.h", "kernel/signal.h",
+    "kernel/spinlock.h", "kernel/thread.h", "kernel/timer.h", "arch/user.h",
+)
+extern "C" {
+    struct arch_trap_frame;
+    struct signal_info;
+    struct cputime_pair {
+        user_ns: u64;
+        system_ns: u64;
+    }
+    struct cputime {
+        sample: cputime_pair;
+        reported: cputime_pair;
+        gone_run_ns: u64;
+        children: cputime_pair;
+    }
+    struct list_node {
+        next: *mut list_node;
+    }
+    struct process {
+        lock: spinlock_t;
+        threads: list_node;
+        cputime: cputime;
+    }
+    struct thread {
+        proc: *mut process;
+        proc_link: list_node;
+        cpu_sample: cputime_pair;
+        cpu_reported: cputime_pair;
+    }
+    @cvalue("TICK_NS")
+    const TICK_NS: u64 = 4_000_000;
+    @cvalue("CPUTIME_DUE_VIRT")
+    const DUE_VIRT: u32 = 1;
+    @cvalue("CPUTIME_DUE_PROF")
+    const DUE_PROF: u32 = 2;
+    @cvalue("SIGVTALRM")
+    const SIGVTALRM: i32 = 26;
+    @cvalue("SIGPROF")
+    const SIGPROF: i32 = 27;
+    @effects() // called in interrupt context
+    fn thread_current() -> *mut thread;
+    @effects() // called in interrupt context
+    fn arch_trap_frame_is_user(frame: *arch_trap_frame) -> bool;
+    @effects() // called in interrupt context
+    fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
+    @effects() // called in interrupt context
+    fn sched_thread_run_ns(t: *mut thread, nowNs: u64) -> u64;
+    @effects() // called in interrupt context
+    fn clock_now_ns() -> u64;
+    @effects() // called in interrupt context
+    fn cputime_tick(ct: *mut cputime, user: bool, tickNs: u64) -> u32;
+    fn cputime_adjust(run: u64, sample: *cputime_pair, reported: *mut cputime_pair);
+    fn cputime_itimer_set(
+        ct: *mut cputime, which: u32, value: u64, interval: u64, tickNs: u64, oldValue: *mut u64, oldInterval: *mut u64,
+    ) -> bool;
+    fn cputime_itimer_get(ct: *cputime, which: u32, tickNs: u64, value: *mut u64, interval: *mut u64) -> bool;
+}
+
+extern "C" {
+    /// ptimer.cee: the POSIX timers on CPU time.
+    @effects() // called in interrupt context
+    fn ptimers_tick(p: *mut process, t: *mut thread);
+}
+
+/// Safety: `p` is a live process.
+unsafe fn lockOf(p: *mut process) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+
+/// Safety: `p` is a live process, its lock held by who uses the struct.
+unsafe fn timeOf(p: *mut process) -> *mut cputime => borrow mut Ptr.toBorrowMut(p).cputime as *mut cputime;
+
+/// A thread's samples as words another CPU could be reading: only the tick of the CPU it runs on writes them, and
+/// thread_cpu_times loads them, from the thread itself.
+/// Safety: `n` is a field of a live thread.
+unsafe fn word(n: borrow mut u64) -> *AtomicU64 => n as *mut u64 as *AtomicU64;
+
+/// Safety: the tick's: `frame` is what it interrupted, interrupts off.
+@export("process_cputime_tick")
+@context(irq)
+unsafe fn tick(frame: *arch_trap_frame) {
+    let t = thread_current();
+    if (t.isNull()) {
+        return;
+    }
+    let th = Ptr.toBorrowMut(t);
+    let p = th.proc;
+    if (p.isNull()) {
+        return; // a kernel thread, or the idle thread: no process to charge
+    }
+    let user = arch_trap_frame_is_user(frame);
+    let slot = Ptr.toBorrow(word(if (user) borrow mut th.cpu_sample.user_ns else borrow mut th.cpu_sample.system_ns));
+    slot.storeWith(slot.loadWith(LoadOrdering.Relaxed) + TICK_NS, StoreOrdering.Relaxed);
+    let s = spin_lock_irqsave(lockOf(p));
+    let due = cputime_tick(timeOf(p), user, TICK_NS);
+    spin_unlock_irqrestore(lockOf(p), s);
+    if ((due & DUE_VIRT) != 0) {
+        let _ = signal_send(p, SIGVTALRM, 0 as *signal_info); // the kernel's
+    }
+    if ((due & DUE_PROF) != 0) {
+        let _ = signal_send(p, SIGPROF, 0 as *signal_info);
+    }
+    ptimers_tick(p, t);
+}
+
+/// The run time of every thread the process has had, with the running ones' current stretch (sched_thread_run_ns; the
+/// run queue's lock nests inside the process's). A thread's own is folded into gone_run_ns when it leaves the process
+/// (thread_put), under the same lock.
+/// Safety: `p` is live and its lock held.
+unsafe fn runLocked(p: *mut process, now: u64) -> u64 {
+    var run = Ptr.toBorrow(timeOf(p) as *cputime).gone_run_ns;
+    let head = borrow mut Ptr.toBorrowMut(p).threads as *mut list_node;
+    var node = Ptr.toBorrow(head as *list_node).next;
+    while (node != head) {
+        run += sched_thread_run_ns((node as *mut u8).sub(offsetOf<thread>(proc_link)) as *mut thread, now);
+        node = Ptr.toBorrow(node as *list_node).next;
+    }
+    return run;
+}
+
+/// Safety: `p` is a live process, its lock free.
+@export("process_cpu_run_ns")
+unsafe fn runNs(p: *mut process) -> u64 {
+    let now = clock_now_ns();
+    let s = spin_lock_irqsave(lockOf(p));
+    let run = runLocked(p, now);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return run;
+}
+
+/// Safety: `p` is live and its lock held; `out` is writable, and `children` too unless NULL.
+@export("process_cpu_times_locked")
+unsafe fn timesLocked(p: *mut process, now: u64, out: *mut cputime_pair, children: *mut cputime_pair) {
+    let run = runLocked(p, now);
+    let c = Ptr.toBorrowMut(timeOf(p));
+    cputime_adjust(run, borrow c.sample as *cputime_pair, borrow mut c.reported as *mut cputime_pair);
+    store(out, c.reported.user_ns, c.reported.system_ns);
+    if (!children.isNull()) {
+        store(children, c.children.user_ns, c.children.system_ns);
+    }
+}
+
+/// Safety: `to` is writable.
+unsafe fn store(to: *mut cputime_pair, user: u64, system: u64) {
+    let o = Ptr.toBorrowMut(to);
+    o.user_ns = user;
+    o.system_ns = system;
+}
+
+/// Safety: as timesLocked, but `p`'s lock is free.
+@export("process_cpu_times")
+unsafe fn times(p: *mut process, out: *mut cputime_pair, children: *mut cputime_pair) {
+    let now = clock_now_ns();
+    let s = spin_lock_irqsave(lockOf(p));
+    timesLocked(p, now, out, children);
+    spin_unlock_irqrestore(lockOf(p), s);
+}
+
+/// The child's lock, then the parent's, never both: a waiter holds neither when it calls this (process_wait_child, after
+/// taking the child off its list). Another thread of the parent reading RUSAGE_CHILDREN meanwhile sees the total without
+/// this child, as it would a moment earlier.
+/// Safety: both processes are live; `usage`, unless NULL, is writable.
+@export("process_cputime_reap")
+unsafe fn reap(parent: *mut process, child: *mut process, usage: *mut cputime_pair) {
+    var words: [u64; 4] = [0; 4]; // the child's own pair, and its children's
+    let pairs = borrow mut words[0] as *mut u64 as *mut cputime_pair;
+    times(child, pairs, pairs.add(1));
+    let user = words[0] + words[2];
+    let system = words[1] + words[3];
+    let s = spin_lock_irqsave(lockOf(parent));
+    let c = Ptr.toBorrowMut(timeOf(parent));
+    c.children.user_ns += user;
+    c.children.system_ns += system;
+    spin_unlock_irqrestore(lockOf(parent), s);
+    if (!usage.isNull()) {
+        store(usage, user, system);
+    }
+}
+
+/// Safety: thread context; `out` is writable.
+@export("thread_cpu_times")
+unsafe fn threadTimes(out: *mut cputime_pair) {
+    let t = thread_current();
+    let th = Ptr.toBorrowMut(t);
+    let sample: [u64; 2] = [
+        Ptr.toBorrow(word(borrow mut th.cpu_sample.user_ns)).loadWith(LoadOrdering.Relaxed),
+        Ptr.toBorrow(word(borrow mut th.cpu_sample.system_ns)).loadWith(LoadOrdering.Relaxed),
+    ];
+    let run = sched_thread_run_ns(t, clock_now_ns());
+    cputime_adjust(run, borrow sample[0] as *u64 as *cputime_pair, borrow mut th.cpu_reported as *mut cputime_pair);
+    store(out, th.cpu_reported.user_ns, th.cpu_reported.system_ns);
+}
+
+/// Safety: `p` is a live process; the old values' pointers are writable or NULL.
+@export("process_cputimer_set")
+unsafe fn timerSet(
+    p: *mut process, which: u32, value: u64, interval: u64, oldValue: *mut u64, oldInterval: *mut u64,
+) -> bool {
+    let s = spin_lock_irqsave(lockOf(p));
+    let ok = cputime_itimer_set(timeOf(p), which, value, interval, TICK_NS, oldValue, oldInterval);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return ok;
+}
+
+/// Safety: `p` is a live process; `value` and `interval` are writable.
+@export("process_cputimer_get")
+unsafe fn timerGet(p: *mut process, which: u32, value: *mut u64, interval: *mut u64) -> bool {
+    let s = spin_lock_irqsave(lockOf(p));
+    let ok = cputime_itimer_get(timeOf(p) as *cputime, which, TICK_NS, value, interval);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return ok;
+}

@@ -180,7 +180,7 @@ extern "C" {
     const KERNEL_VERSION: *CChar;
     const COSMO_BUILD_ID: *CChar;
     /// procnet.h's file names under /proc/net.
-    static procnet_names: [*CChar; 8];
+    static procnet_names: [*CChar; 9];
     /// sched.h's 1, 5 and 15 minute averages with `shift` fractional bits.
     fn sched_loadavg(out: *mut CULong, shift: u32);
     /// A kobject's type is its first member (object.h).
@@ -206,7 +206,7 @@ extern "C" {
     const THREAD_READY: u32 = 0;
     const THREAD_RUNNING: u32 = 1;
     const PRIV_PROC: u32 = 8;
-    const PROCNET_COUNT: u32 = 8;
+    const PROCNET_COUNT: u32 = 9;
     /// procfs.cee's vfs.h values
     @cvalue("offsetof(struct vnode, type) == 56 && sizeof(((struct vnode *)0)->type) == 4")
     const PROCFS_FACT_0: bool = true;

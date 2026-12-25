@@ -1,0 +1,1212 @@
+// addr6.cee - IPv6 addresses beyond the link's own, the routes they are used on, and the name servers a router names
+// (RFC 4861's host part, RFC 4862, RFC 8106), in CeeSafe. An interface's link-local address stays the interface's
+// (netif.cee); everything here has a prefix, a life and an origin: a router's advertisement, or root's hand
+// (/dev/net/tapctl, COSMO_NETCTL_IP6_SET). ipv6.cee asks it where a packet goes and what it says it is from, nd.cee
+// whether a neighbour's question is about us.
+//
+// An address is this host's once a question to the link has gone a second without an answer (duplicate address
+// detection); until then nothing is taken or sent for it. The link-local address is asked about too, and used
+// meanwhile: it comes from the card's number, and a second one of those is a fault to report, not to negotiate.
+//
+// Only an interface that is to configure itself (NETIF_AUTOCONF) listens to routers, and only while that is on. What
+// one says has bounds: four addresses and eight routes an interface, tables of a fixed size, and a life of what
+// it granted.
+
+@header("kernel/net/ip.h", "kernel/netif.h", "kernel/mbuf.h", "kernel/random.h", "uapi/cosmo/netctl.h")
+extern "C" {
+    struct mbuf {
+        data: *mut u8;
+        len: u32;
+        pkt: mbuf_pkt;
+    }
+    struct mbuf_pkt {
+        len: u32;
+    }
+    struct in6_addr {
+        s6_addr: [u8; 16];
+    }
+    struct netif {
+        obj: kobject;
+        name: [u8; 8];
+        mac: [u8; 6];
+        index: u32;
+        mtu: AtomicU32;
+        flags: AtomicU32;
+        ip6_ll: in6_addr;
+    }
+    struct ipv6_hdr {
+        src: in6_addr;
+    }
+    /// netctl.h's records of the snapshot's second IPv6 section.
+    struct cosmo_netctl_addr6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        prefix: u8;
+        state: u8;
+        origin: u8;
+        valid_ms: u32;
+        preferred_ms: u32;
+    }
+    struct cosmo_netctl_route6 {
+        ifname: [u8; 8];
+        dst: [u8; 16];
+        gateway: [u8; 16];
+        prefix: u8;
+        origin: u8;
+        expires_ms: u32;
+    }
+    struct cosmo_netctl_dns6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        expires_ms: u32;
+    }
+    @cvalue("COSMO_NETCTL_ADDR6_TENTATIVE")
+    const TENTATIVE: u8 = 1;
+    @cvalue("COSMO_NETCTL_ADDR6_VALID")
+    const VALID: u8 = 2;
+    @cvalue("COSMO_NETCTL_ADDR6_DUPLICATE")
+    const DUPLICATE: u8 = 3;
+    @cvalue("COSMO_NETCTL_ORIGIN6_LINK")
+    const FROM_LINK: u8 = 0;
+    @cvalue("COSMO_NETCTL_ORIGIN6_ROUTER")
+    const FROM_ROUTER: u8 = 1;
+    @cvalue("COSMO_NETCTL_ORIGIN6_MANUAL")
+    const FROM_HAND: u8 = 2;
+
+    fn m_getcl() -> *mut mbuf;
+    fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
+    fn m_freem(m: *mut mbuf);
+    fn netif_find_index(index: u32) -> *mut netif;
+    /// Reads the clock: callable in any context.
+    @effects()
+    fn clock_now_ns() -> u64;
+    fn random_u64() -> u64;
+}
+
+extern "C" {
+    /// nd.cee: an ICMPv6 message of neighbour discovery's, from `src` to `dst` at `mac`, its checksum and header added.
+    fn nd_send(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, mac: *u8) -> i32;
+}
+
+const NETIF_UP: u32 = 1;
+const NETIF_LOOPBACK: u32 = 2;
+const NETIF_AUTOCONF: u32 = 128;
+const ROUTER_SOLICIT: u8 = 133;
+const NEIGHBOUR_SOLICIT: u8 = 135;
+const OPTION_SOURCE_MAC: u8 = 1;
+const OPTION_PREFIX: u8 = 3;
+const OPTION_MTU: u8 = 5;
+const OPTION_DNS: u8 = 25;
+const PREFIX_ON_LINK: u8 = 0x80;
+const PREFIX_AUTONOMOUS: u8 = 0x40;
+const IPV6_MTU_MIN: u32 = 1280;
+/// A router advertisement's fixed part; the longest one read whole (an Ethernet frame's).
+const RA_LEN: usize = 16;
+const RA_MAX: u32 = 1500;
+const SECOND: u64 = 1000000000;
+/// How long a question about an address goes unanswered before it is ours (RFC 4862's RetransTimer).
+const PROBE_NS: u64 = SECOND;
+/// Router solicitations: three, four seconds apart, then at twice the time before, an hour at most (RFC 7559).
+const SOLICIT_NS: u64 = 4 * SECOND;
+const SOLICIT_MAX_NS: u64 = 3600 * SECOND;
+/// What an unauthenticated advertisement may shorten a life to (RFC 4862 §5.5.3 (e)).
+const TWO_HOURS: u64 = 7200 * SECOND;
+const FOREVER: u64 = 0xffffffffffffffff;
+const ADDRESSES: usize = 24;
+const ROUTES: usize = 32;
+const SERVERS: usize = 4;
+const LINKS: usize = 8;
+/// What one interface's routers may fill.
+const ROUTER_ADDRESSES: usize = 4;
+const ROUTER_ROUTES: usize = 8;
+const ROUTER_SERVERS: usize = 3;
+const EEXIST: i32 = 17;
+const EINVAL: i32 = 22;
+const ENOENT: i32 = 2;
+const ENOSPC: i32 = 28;
+
+struct Address {
+    index: u32; // its interface's; 0: free
+    name: [u8; 8];
+    addr: [u8; 16];
+    prefix: u8;
+    state: u8;
+    origin: u8;
+    validNs: u64;     // until when it is ours
+    preferredNs: u64; // until when it is chosen for what is new
+    probeNs: u64;     // when the question about it goes out, or has gone long enough unanswered
+    asked: bool;
+}
+
+struct Route {
+    index: u32; // 0: free
+    name: [u8; 8];
+    dst: [u8; 16];
+    prefix: u8;
+    gateway: [u8; 16]; // all zero: on the link
+    origin: u8;
+    untilNs: u64;
+}
+
+struct Server {
+    index: u32; // 0: free
+    name: [u8; 8];
+    addr: [u8; 16];
+    untilNs: u64;
+}
+
+/// An interface that configures itself.
+struct Link {
+    index: u32;  // 0: free
+    off: bool;   // by hand: it listens to nobody, up or down, until told to again
+    heard: bool; // a router has answered
+    nextNs: u64; // the next solicitation
+    waitNs: u64; // and how long after the one before
+    sent: u32;
+    mtu: u32; // what a router said this link takes; 0: nothing
+}
+
+struct Table {
+    addresses: [Address; 24];
+    routes: [Route; 32];
+    servers: [Server; 4];
+    links: [Link; 8];
+}
+
+@constant
+fn noAddress() -> Address =>
+    Address {
+        index: 0,
+        name: [0; 8],
+        addr: [0; 16],
+        prefix: 0,
+        state: 0,
+        origin: 0,
+        validNs: 0,
+        preferredNs: 0,
+        probeNs: 0,
+        asked: false,
+    };
+
+@constant
+fn noRoute() -> Route =>
+    Route { index: 0, name: [0; 8], dst: [0; 16], prefix: 0, gateway: [0; 16], origin: 0, untilNs: 0 };
+
+@constant
+fn noServer() -> Server => Server { index: 0, name: [0; 8], addr: [0; 16], untilNs: 0 };
+
+@constant
+fn noLink() -> Link => Link { index: 0, off: false, heard: false, nextNs: 0, waitNs: 0, sent: 0, mtu: 0 };
+
+static TABLE: IrqSpinLock<Table> = IrqSpinLock<Table>.constant(
+    "ipv6-addr\0".ptr as *CChar,
+    Table {
+        addresses: [noAddress(); 24],
+        routes: [noRoute(); 32],
+        servers: [noServer(); 4],
+        links: [noLink(); 8],
+    },
+);
+
+/// "opt/cosmo/ipv6" said off at boot: no interface starts by itself. Through netctl one still can be told to.
+static AUTO_OFF: AtomicU32 = AtomicU32.constant(0);
+
+// ---- Addresses as bytes ----
+
+fn same(a: borrow [u8; 16], b: borrow [u8; 16]) -> bool {
+    var diff: u8 = 0;
+    for (i in 0..16usize) {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+fn isZero(a: borrow [u8; 16]) -> bool => same(a, borrow [0u8; 16]);
+
+fn isLinkLocal(a: borrow [u8; 16]) -> bool => a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
+
+fn isMulticast(a: borrow [u8; 16]) -> bool => a[0] == 0xff;
+
+/// How many bits two addresses begin with in common.
+fn common(a: borrow [u8; 16], b: borrow [u8; 16]) -> u32 {
+    var bits: u32 = 0;
+    for (i in 0..16usize) {
+        let d = a[i] ^ b[i];
+        if (d == 0) {
+            bits += 8;
+            continue;
+        }
+        var mask: u8 = 0x80;
+        while ((d & mask) == 0) {
+            bits += 1;
+            mask = mask >> 1;
+        }
+        return bits;
+    }
+    return bits;
+}
+
+/// `a` with every bit past the first `prefix` cleared.
+fn network(a: borrow [u8; 16], prefix: u8) -> [u8; 16] {
+    var out = [0u8; 16];
+    for (i in 0..16usize) {
+        let before = truncate<u32>(i) * 8;
+        let keep = if (prefix as u32 >= before + 8) 8u32 else if (prefix as u32 > before) prefix as u32 - before else 0;
+        out[i] = a[i] & truncate<u8>(0xff00u32 >> keep);
+    }
+    return out;
+}
+
+/// An address a program or a router may name for this host: a unicast one, not the loopback's or the link's, nor an
+/// IPv4 one in IPv6's clothes.
+fn isUsable(a: borrow [u8; 16]) -> bool {
+    if (isMulticast(a) || isLinkLocal(a)) {
+        return false;
+    }
+    var high: u8 = 0;
+    for (i in 0..10usize) {
+        high = high | a[i];
+    }
+    return high != 0; // ::, ::1, ::ffff:a.b.c.d and the like are all under ::/80
+}
+
+/// An address as people write it (RFC 5952): the longest run of zero groups left out.
+fn text(w: borrow mut TextWriter, a: borrow [u8; 16]) {
+    var best: usize = 8;
+    var bestLength: usize = 1; // a single zero group is written
+    var at: usize = 0;
+    while (at < 8) {
+        var end = at;
+        while (end < 8 && a[2 * end] == 0 && a[2 * end + 1] == 0) {
+            end += 1;
+        }
+        if (end - at > bestLength) {
+            best = at;
+            bestLength = end - at;
+        }
+        at = end + 1;
+    }
+    var i: usize = 0;
+    while (i < 8) {
+        if (i == best) {
+            w.text("::");
+            i += bestLength;
+            continue;
+        }
+        if (i > 0 && !(best < 8 && i == best + bestLength)) {
+            w.text(":");
+        }
+        let group = ((a[2 * i] as u64) << 8) | (a[2 * i + 1] as u64);
+        w.hex(group, if (group > 0xfff) 4 else if (group > 0xff) 3 else if (group > 0xf) 2 else 1);
+        i += 1;
+    }
+}
+
+/// "net: NAME: ADDRESS/PREFIX WHAT" in the kernel's log.
+fn say(level: LogLevel, name: borrow [u8; 8], a: borrow [u8; 16], prefix: u8, what: StringView) {
+    var buffer: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("net: ");
+    var n: usize = 0;
+    while (n < 8 && name[n] != 0) {
+        n += 1;
+    }
+    line.bytes(name[..n]);
+    line.text(": ");
+    text(mut line, a);
+    line.text("/");
+    line.decimal(prefix as u64);
+    line.text(what);
+    KernelLog.send(level, line);
+}
+
+// ---- Time ----
+
+/// A router's lifetime in seconds from `now`; all ones is for ever.
+fn after(now: u64, seconds: u32) -> u64 => if (seconds == 0xffffffff) FOREVER else now + seconds as u64 * SECOND;
+
+/// What is left of a life, in milliseconds for a listing: all ones for ever, and one less when it is longer than that.
+fn left(now: u64, until: u64) -> u32 {
+    if (until == FOREVER) {
+        return 0xffffffff;
+    }
+    let ms = if (until > now) (until - now + 999999) / 1000000 else 0;
+    return if (ms > 0xfffffffe) 0xfffffffe else truncate<u32>(ms);
+}
+
+// ---- What the packet paths ask ----
+
+/// Whether `a` is an address of this host's here: one that has been found to be nobody else's.
+/// Safety: `a` points to an address.
+@export("addr6_owns")
+unsafe fn owns(a: *in6_addr) -> bool {
+    let wanted = Ptr.toBorrow(a).s6_addr;
+    if (!isUsable(borrow wanted)) {
+        return false;
+    }
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index != 0 && e.state == VALID && e.origin != FROM_LINK && same(borrow e.addr, borrow wanted)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What a neighbour's message about `target` on interface `index` is about: 0 none of ours, 1 one of ours, 2 one we are
+/// still asking about.
+/// Safety: as owns.
+@export("addr6_target")
+unsafe fn target(index: u32, targetAt: *in6_addr) -> u32 {
+    let wanted = Ptr.toBorrow(targetAt).s6_addr;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index == index && e.index != 0 && same(borrow e.addr, borrow wanted)) {
+            return if (e.state == VALID) 1 else if (e.state == TENTATIVE) 2 else 0;
+        }
+    }
+    return 0;
+}
+
+/// Somebody else on the link has `target`, or asks for it at this moment: an address still asked about is not ours.
+/// Safety: as owns.
+@export("addr6_conflict")
+unsafe fn conflict(index: u32, targetAt: *in6_addr) {
+    let wanted = Ptr.toBorrow(targetAt).s6_addr;
+    var name = [0u8; 8];
+    var prefix: u8 = 0;
+    var found = false;
+    {
+        var guard = TABLE.lock();
+        let t = guard.data();
+        for (i in 0..ADDRESSES) {
+            let e = borrow mut t.addresses[i];
+            if (e.index == index && e.index != 0 && e.state == TENTATIVE && same(borrow e.addr, borrow wanted)) {
+                e.state = DUPLICATE;
+                name = e.name;
+                prefix = e.prefix;
+                found = true;
+            }
+        }
+    }
+    if (found) {
+        say(LogLevel.Warn, borrow name, borrow wanted, prefix, " is another host's: not used");
+    }
+}
+
+/// Whether a packet for the solicited-node group that ends in these three bytes is for an address of `index`'s.
+@export("addr6_solicited")
+fn solicited(index: u32, a: u8, b: u8, c: u8) -> bool {
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index == index && e.index != 0 && e.state != DUPLICATE && e.addr[13] == a && e.addr[14] == b &&
+            e.addr[15] == c) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The route to `dst`: the longest prefix, and of two as long the one put there by hand, or the first.
+fn routeFor(t: borrow Table, dst: borrow [u8; 16], now: u64) -> usize? {
+    var best: usize? = null;
+    var bestBits: u32 = 0;
+    for (i in 0..ROUTES) {
+        let r = borrow t.routes[i];
+        if (r.index == 0 || now >= r.untilNs || common(borrow r.dst, dst) < r.prefix as u32) {
+            continue;
+        }
+        let rank = r.prefix as u32 * 2 + (if (r.origin == FROM_HAND) 1u32 else 0);
+        match (best) {
+            null => {}
+            Some(_) => {
+                if (rank <= bestBits) {
+                    continue;
+                }
+            }
+        }
+        best = i;
+        bestBits = rank;
+    }
+    return best;
+}
+
+/// The index of the interface `dst` goes out by, or 0; the next hop into `hop`: the gateway, or `dst` on its link.
+/// Safety: `dst` points to an address and `hop`, unless NULL, to a writable one.
+@export("addr6_route")
+unsafe fn route(dst: *in6_addr, hop: *mut in6_addr) -> u32 {
+    let to = Ptr.toBorrow(dst).s6_addr;
+    let now = clock_now_ns();
+    var guard = TABLE.lock();
+    let t = guard.data();
+    match (routeFor(borrow *t, borrow to, now)) {
+        Some(i) => {
+            if (!hop.isNull()) {
+                let next = Ptr.toBorrowMut(hop);
+                next.s6_addr = if (isZero(borrow t.routes[i].gateway)) to else t.routes[i].gateway;
+            }
+            return t.routes[i].index;
+        }
+        null => { return 0; }
+    }
+}
+
+/// The address of interface `index` to send to `dst` from into `out` (RFC 6724's rules that apply here: one that is
+/// still preferred, then the one with the most in common with `dst`); false when it has none.
+/// Safety: `dst` points to an address and `out` to a writable one.
+@export("addr6_source")
+unsafe fn source(index: u32, dst: *in6_addr, out: *mut in6_addr) -> bool {
+    let to = Ptr.toBorrow(dst).s6_addr;
+    let now = clock_now_ns();
+    var best: usize? = null;
+    var bestRank: u32 = 0;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index != index || e.index == 0 || e.state != VALID || e.origin == FROM_LINK) {
+            continue;
+        }
+        let rank = common(borrow e.addr, borrow to) + (if (now < e.preferredNs) 256u32 else 1);
+        if (rank > bestRank) {
+            best = i;
+            bestRank = rank;
+        }
+    }
+    match (best) {
+        Some(i) => {
+            let from = Ptr.toBorrowMut(out);
+            from.s6_addr = t.addresses[i].addr;
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+/// What a router said interface `index`'s link takes, or 0.
+@export("addr6_link_mtu")
+fn linkMtu(index: u32) -> u32 {
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..LINKS) {
+        if (t.links[i].index == index && index != 0) {
+            return t.links[i].mtu;
+        }
+    }
+    return 0;
+}
+
+// ---- Changes ----
+
+/// Adds an address, or gives one that is there its new life; 0, or -ENOSPC. `most` bounds how many of its origin the
+/// interface may have.
+fn putAddress(
+    t: borrow mut Table,
+    index: u32,
+    name: borrow [u8; 8],
+    addr: borrow [u8; 16],
+    prefix: u8,
+    origin: u8,
+    valid: u64,
+    preferred: u64,
+    now: u64,
+    most: usize,
+) -> i32 {
+    var slot: usize? = null;
+    var ofOrigin: usize = 0;
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index == 0) {
+            if (slot.isNull()) {
+                slot = i;
+            }
+        } else if (e.index == index) {
+            if (same(borrow e.addr, addr)) {
+                return -EEXIST;
+            }
+            if (e.origin == origin) {
+                ofOrigin += 1;
+            }
+        }
+    }
+    if (ofOrigin >= most) {
+        return -ENOSPC;
+    }
+    let i = slot ?? { return -ENOSPC; };
+    t.addresses[i] = Address {
+        index: index,
+        name: name,
+        addr: addr,
+        prefix: prefix,
+        state: TENTATIVE,
+        origin: origin,
+        validNs: valid,
+        preferredNs: preferred,
+        probeNs: now,
+        asked: false,
+    };
+    return 0;
+}
+
+/// Adds a route, or gives one that is there its new life; `until` in the past takes it away. 0, -EEXIST for one by hand
+/// that is there, or -ENOSPC.
+fn putRoute(
+    t: borrow mut Table,
+    index: u32,
+    name: borrow [u8; 8],
+    dst: borrow [u8; 16],
+    prefix: u8,
+    gateway: borrow [u8; 16],
+    origin: u8,
+    until: u64,
+    now: u64,
+    most: usize,
+) -> i32 {
+    let to = network(dst, prefix);
+    var slot: usize? = null;
+    var ofOrigin: usize = 0;
+    for (i in 0..ROUTES) {
+        let r = borrow mut t.routes[i];
+        if (r.index != 0 && now >= r.untilNs) {
+            t.routes[i] = noRoute();
+        }
+        let e = borrow mut t.routes[i];
+        if (e.index == 0) {
+            if (slot.isNull()) {
+                slot = i;
+            }
+        } else if (e.index == index && e.origin == origin) {
+            if (e.prefix == prefix && same(borrow e.dst, borrow to) && same(borrow e.gateway, gateway)) {
+                if (until <= now) {
+                    t.routes[i] = noRoute();
+                } else if (origin == FROM_HAND) {
+                    return -EEXIST;
+                } else {
+                    e.untilNs = until;
+                }
+                return 0;
+            }
+            ofOrigin += 1;
+        }
+    }
+    if (until <= now) {
+        return -ENOENT;
+    }
+    if (ofOrigin >= most) {
+        return -ENOSPC;
+    }
+    let i = slot ?? { return -ENOSPC; };
+    t.routes[i] = Route {
+        index: index,
+        name: name,
+        dst: to,
+        prefix: prefix,
+        gateway: gateway,
+        origin: origin,
+        untilNs: until,
+    };
+    return 0;
+}
+
+/// Forgets what interface `index` has from an origin of `routers` (or everything): it is down, or gone.
+@export("addr6_forget")
+fn forget(index: u32, everything: bool) {
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        if (t.addresses[i].index == index && (everything || t.addresses[i].origin != FROM_HAND)) {
+            t.addresses[i] = noAddress();
+        }
+    }
+    for (i in 0..ROUTES) {
+        if (t.routes[i].index == index && (everything || t.routes[i].origin != FROM_HAND)) {
+            t.routes[i] = noRoute();
+        }
+    }
+    for (i in 0..SERVERS) {
+        if (t.servers[i].index == index) {
+            t.servers[i] = noServer();
+        }
+    }
+    for (i in 0..LINKS) {
+        if (t.links[i].index == index && (everything || !t.links[i].off)) {
+            t.links[i] = noLink();
+        }
+    }
+}
+
+/// An interface comes up: its link-local address is asked about, and if it configures itself, routers are asked for.
+/// Safety: `nif` is a registered interface.
+@export("addr6_start")
+unsafe fn start(nif: *mut netif) {
+    let flags = Ptr.toBorrow(nif as *netif).flags.loadWith(LoadOrdering.Relaxed);
+    if ((flags & (NETIF_AUTOCONF | NETIF_LOOPBACK)) == NETIF_AUTOCONF && AUTO_OFF.loadWith(LoadOrdering.Relaxed) == 0) {
+        listen(nif);
+    }
+}
+
+/// Safety: as start.
+unsafe fn listen(nif: *mut netif) {
+    let n = Ptr.toBorrow(nif as *netif);
+    let now = clock_now_ns();
+    let wait = random_u64() % SECOND; // so that a room of machines does not ask at once (RFC 4861 §6.3.7)
+    var guard = TABLE.lock();
+    let t = guard.data();
+    var slot: usize? = null;
+    for (i in 0..LINKS) {
+        if (t.links[i].index == n.index) {
+            return; // asking already, or told not to
+        }
+        if (t.links[i].index == 0 && slot.isNull()) {
+            slot = i;
+        }
+    }
+    let i = slot ?? { return; };
+    t.links[i] = Link {
+        index: n.index,
+        off: false,
+        heard: false,
+        nextNs: now + wait,
+        waitNs: SOLICIT_NS,
+        sent: 0,
+        mtu: 0,
+    };
+    putAddress(
+        t, n.index, borrow n.name, borrow n.ip6_ll.s6_addr, 64, FROM_LINK, FOREVER, FOREVER, now, ADDRESSES,
+    );
+}
+
+/// "opt/cosmo/ipv6=off": no interface configures itself.
+@export("addr6_disable")
+fn disable() {
+    AUTO_OFF.storeWith(1, StoreOrdering.Relaxed);
+}
+
+// ---- By hand (tap.cee's COSMO_NETCTL_IP6_SET) ----
+
+/// Adds an address with its on-link prefix to `nif`, or takes both away: 0, -EINVAL, -EEXIST, -ENOENT or -ENOSPC.
+/// Safety: `nif` is a registered interface; `addr` points to an address.
+@export("addr6_set_address")
+unsafe fn setAddress(nif: *mut netif, addrAt: *in6_addr, prefix: u8, add: bool) -> i32 {
+    let addr = Ptr.toBorrow(addrAt).s6_addr;
+    let n = Ptr.toBorrow(nif as *netif);
+    if (!isUsable(borrow addr) || prefix == 0 || prefix > 128 ||
+        (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0) {
+        return -EINVAL;
+    }
+    let now = clock_now_ns();
+    let link = [0u8; 16];
+    var guard = TABLE.lock();
+    let t = guard.data();
+    if (add) {
+        let rc = putAddress(
+            t, n.index, borrow n.name, borrow addr, prefix, FROM_HAND, FOREVER, FOREVER, now, ADDRESSES,
+        );
+        if (rc != 0) {
+            return rc;
+        }
+        let routed = putRoute(
+            t, n.index, borrow n.name, borrow addr, prefix, borrow link, FROM_HAND, FOREVER, now, ROUTES,
+        );
+        if (routed == -ENOSPC) {
+            dropAddress(t, n.index, borrow addr);
+            return routed;
+        }
+        return 0; // -EEXIST: another address has the same network
+    }
+    if (!dropAddress(t, n.index, borrow addr)) {
+        return -ENOENT;
+    }
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index == n.index && e.origin == FROM_HAND && e.prefix == prefix &&
+            same(borrow network(borrow e.addr, prefix), borrow network(borrow addr, prefix))) {
+            return 0; // the network is still another's
+        }
+    }
+    putRoute(t, n.index, borrow n.name, borrow addr, prefix, borrow link, FROM_HAND, 0, now, ROUTES);
+    return 0;
+}
+
+fn dropAddress(t: borrow mut Table, index: u32, addr: borrow [u8; 16]) -> bool {
+    for (i in 0..ADDRESSES) {
+        if (t.addresses[i].index == index && t.addresses[i].origin == FROM_HAND &&
+            same(borrow t.addresses[i].addr, addr)) {
+            t.addresses[i] = noAddress();
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `nif` configures itself from now on: turned off, what routers gave it goes; turned on, they are asked again.
+/// Safety: `nif` is a registered interface.
+@export("addr6_set_auto")
+unsafe fn setAuto(nif: *mut netif, on: bool) -> i32 {
+    let n = Ptr.toBorrow(nif as *netif);
+    let flags = n.flags.loadWith(LoadOrdering.Relaxed);
+    if ((flags & NETIF_AUTOCONF) == 0) {
+        return -EINVAL;
+    }
+    {
+        var guard = TABLE.lock();
+        let t = guard.data();
+        for (i in 0..LINKS) {
+            if (t.links[i].index == n.index) {
+                t.links[i] = noLink();
+            }
+        }
+    }
+    forget(n.index, false);
+    if (on) {
+        if ((flags & NETIF_UP) != 0) {
+            listen(nif);
+        }
+        return 0;
+    }
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..LINKS) {
+        if (t.links[i].index == 0) {
+            t.links[i].index = n.index;
+            t.links[i].off = true;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+/// Adds or takes away a route by hand: `gateway` all zero for one on the link. As setAddress.
+/// Safety: as setAddress; `gateway` points to an address.
+@export("addr6_set_route")
+unsafe fn setRoute(nif: *mut netif, dstAt: *in6_addr, prefix: u8, gatewayAt: *in6_addr, add: bool) -> i32 {
+    let dst = Ptr.toBorrow(dstAt).s6_addr;
+    let gateway = Ptr.toBorrow(gatewayAt).s6_addr;
+    let n = Ptr.toBorrow(nif as *netif);
+    if (prefix > 128 || isMulticast(
+        borrow dst,
+    ) || (prefix != 0 && !isUsable(borrow dst)) || isMulticast(borrow gateway) ||
+        !same(borrow network(borrow dst, prefix), borrow dst) ||
+        (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0) {
+        return -EINVAL;
+    }
+    let now = clock_now_ns();
+    var guard = TABLE.lock();
+    return putRoute(
+        guard.data(), n.index, borrow n.name, borrow dst, prefix, borrow gateway, FROM_HAND,
+        if (add) FOREVER else 0, now, ROUTES,
+    );
+}
+
+// ---- Router advertisements (RFC 4861 §6.3.4, RFC 4862 §5.5.3, RFC 8106) ----
+
+fn be16(b: Slice<u8>, at: usize) -> u32 => ((b[at] as u32) << 8) | (b[at + 1] as u32);
+
+fn be32(b: Slice<u8>, at: usize) -> u32 => (be16(b, at) << 16) | be16(b, at + 2);
+
+fn addressAt(b: Slice<u8>, at: usize) -> [u8; 16] {
+    var a = [0u8; 16];
+    a[..].copyFrom(b[at..at + 16]);
+    return a;
+}
+
+/// Whether every option of the message fits it, each of a length that is not zero.
+fn optionsFit(ra: Slice<u8>) -> bool {
+    var at = RA_LEN;
+    while (at < ra.length) {
+        if (at + 2 > ra.length || ra[at + 1] == 0 || at + ra[at + 1] as usize * 8 > ra.length) {
+            return false;
+        }
+        at += ra[at + 1] as usize * 8;
+    }
+    return true;
+}
+
+/// An address made of a router's prefix and the interface's own number, taken up or given its new life.
+fn autonomous(
+    t: borrow mut Table,
+    index: u32,
+    name: borrow [u8; 8],
+    ll: borrow [u8; 16],
+    prefix: borrow [u8; 16],
+    valid: u32,
+    preferred: u32,
+    now: u64,
+) {
+    var addr = [0u8; 16];
+    addr[..8].copyFrom(prefix[..8]);
+    addr[8..].copyFrom(ll[8..]);
+    for (i in 0..ADDRESSES) {
+        let e = borrow mut t.addresses[i];
+        if (e.index != index || !same(borrow e.addr, borrow addr)) {
+            continue;
+        }
+        if (e.origin != FROM_ROUTER) {
+            return; // by hand: a router has no say
+        }
+        e.preferredNs = after(now, preferred);
+        // An advertisement nobody signed may not take an address away at a stroke: two hours are left at least.
+        let until = after(now, valid);
+        if (until > now + TWO_HOURS || until > e.validNs) {
+            e.validNs = until;
+        } else if (e.validNs > now + TWO_HOURS) {
+            e.validNs = now + TWO_HOURS;
+        }
+        return;
+    }
+    if (valid != 0) {
+        putAddress(
+            t, index, name, borrow addr, 64, FROM_ROUTER, after(now, valid), after(now, preferred), now,
+            ROUTER_ADDRESSES,
+        );
+    }
+}
+
+fn nameServer(t: borrow mut Table, index: u32, name: borrow [u8; 8], addr: borrow [u8; 16], until: u64, now: u64) {
+    var slot: usize? = null;
+    var here: usize = 0;
+    for (i in 0..SERVERS) {
+        let e = borrow mut t.servers[i];
+        if (e.index != 0 && now >= e.untilNs) {
+            t.servers[i] = noServer();
+        }
+        let s = borrow mut t.servers[i];
+        if (s.index == index && same(borrow s.addr, addr)) {
+            s.untilNs = until;
+            if (until <= now) {
+                t.servers[i] = noServer();
+            }
+            return;
+        }
+        if (s.index == index) {
+            here += 1;
+        }
+        if (s.index == 0 && slot.isNull()) {
+            slot = i;
+        }
+    }
+    if (until <= now || here >= ROUTER_SERVERS) {
+        return;
+    }
+    let i = slot ?? { return; };
+    t.servers[i] = Server { index: index, name: name, addr: addr, untilNs: until };
+}
+
+/// A checked advertisement's word: the default route through `router`, the link's networks and addresses, its MTU and
+/// its name servers.
+fn advertised(
+    t: borrow mut Table,
+    index: u32,
+    name: borrow [u8; 8],
+    ll: borrow [u8; 16],
+    mtu: u32,
+    router: borrow [u8; 16],
+    ra: Slice<u8>,
+    now: u64,
+) {
+    var listening = false;
+    for (i in 0..LINKS) {
+        if (t.links[i].index == index && !t.links[i].off) {
+            t.links[i].heard = true;
+            listening = true;
+        }
+    }
+    if (!listening) {
+        return; // it does not configure itself, or that is off
+    }
+    let zero = [0u8; 16];
+    putRoute(
+        t, index, name, borrow zero, 0, router, FROM_ROUTER, now + be16(ra, 6) as u64 * SECOND, now, ROUTER_ROUTES,
+    );
+    var at = RA_LEN;
+    while (at < ra.length) {
+        let length = ra[at + 1] as usize * 8;
+        let kind = ra[at];
+        if (kind == OPTION_PREFIX && length == 32 && ra[at + 2] <= 128) {
+            let bits = ra[at + 2];
+            let flags = ra[at + 3];
+            let valid = be32(ra, at + 4);
+            let preferred = be32(ra, at + 8);
+            let prefix = network(borrow addressAt(ra, at + 16), bits);
+            if (isUsable(borrow prefix) && preferred <= valid) {
+                if ((flags & PREFIX_ON_LINK) != 0) {
+                    putRoute(
+                        t, index, name, borrow prefix, bits, borrow zero, FROM_ROUTER, after(now, valid), now,
+                        ROUTER_ROUTES,
+                    );
+                }
+                if ((flags & PREFIX_AUTONOMOUS) != 0 && bits == 64) {
+                    autonomous(t, index, name, ll, borrow prefix, valid, preferred, now);
+                }
+            }
+        } else if (kind == OPTION_MTU && length == 8) {
+            let said = be32(ra, at + 4);
+            for (i in 0..LINKS) {
+                if (t.links[i].index == index && said >= IPV6_MTU_MIN && said <= mtu) {
+                    t.links[i].mtu = said;
+                }
+            }
+        } else if (kind == OPTION_DNS && length >= 24) {
+            let until = after(now, be32(ra, at + 4));
+            var k = at + 8;
+            while (k + 16 <= at + length) {
+                let server = addressAt(ra, k);
+                if (!isMulticast(borrow server) && !isZero(borrow server)) {
+                    nameServer(t, index, name, borrow server, until, now);
+                }
+                k += 16;
+            }
+        }
+        at += length;
+    }
+}
+
+/// A router's advertisement, which came with a hop limit of 255: from the link itself.
+/// Safety: `nif` is a registered interface, `received` a packet the caller hands over, its ICMPv6 header first; `ip6` its
+/// IPv6 header, copied.
+@export("addr6_input_advertisement")
+unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
+    let router = Ptr.toBorrow(ip6).src.s6_addr;
+    let length = Ptr.toBorrow(received as *mbuf).pkt.len;
+    if (!isLinkLocal(borrow router) || length < truncate<u32>(RA_LEN) || length > RA_MAX) {
+        m_freem(received);
+        return;
+    }
+    let m = m_pullup(received, length);
+    if (m.isNull()) {
+        return;
+    }
+    let ra = Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, length as usize);
+    let n = Ptr.toBorrow(nif as *netif);
+    if (ra[1] == 0 && optionsFit(ra)) {
+        let now = clock_now_ns();
+        var guard = TABLE.lock();
+        advertised(
+            guard.data(), n.index, borrow n.name, borrow n.ip6_ll.s6_addr, n.mtu.loadWith(LoadOrdering.Relaxed),
+            borrow router, ra, now,
+        );
+    }
+    m_freem(m);
+}
+
+// ---- The worker's pass ----
+
+/// What the pass sends or says once the lock is given back.
+struct Act {
+    index: u32;
+    name: [u8; 8];
+    addr: [u8; 16];
+    prefix: u8;
+    kind: u8; // ROUTER_SOLICIT, NEIGHBOUR_SOLICIT, or 0: the address is ours now
+    origin: u8;
+}
+
+/// Sends a solicitation: for routers from the link-local address with the interface's number, or for `about` from
+/// nobody, since the address is not ours yet.
+/// Safety: `nif` is referenced by the caller.
+unsafe fn solicit(nif: *mut netif, kind: u8, about: borrow [u8; 16]) {
+    let m = m_getcl();
+    if (m.isNull()) {
+        return;
+    }
+    let p = Ptr.toBorrowMut(m);
+    let b = SliceMut.fromRaw(p.data, 24);
+    b.fill(0);
+    b[0] = kind;
+    var from = [0u8; 16];
+    var to = [0u8; 16];
+    to[0] = 0xff;
+    to[1] = 0x02;
+    var mac: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0];
+    if (kind == ROUTER_SOLICIT) {
+        to[15] = 2; // all routers
+        mac[5] = 2;
+        from = Ptr.toBorrow(nif as *netif).ip6_ll.s6_addr;
+        b[8] = OPTION_SOURCE_MAC;
+        b[9] = 1;
+        let card = Ptr.toBorrow(nif as *netif).mac;
+        b[10..16].copyFrom(card[..]);
+        p.len = 16;
+    } else {
+        to[11] = 1; // the address's solicited-node group
+        to[12] = 0xff;
+        mac[2] = 0xff;
+        for (i in 13..16usize) {
+            to[i] = about[i];
+            mac[i - 10] = about[i];
+        }
+        b[8..].copyFrom(about[..]);
+        p.len = 24;
+    }
+    p.pkt.len = p.len;
+    nd_send(
+        nif, m, borrow from as *[u8; 16] as *in6_addr, borrow to as *[u8; 16] as *in6_addr,
+        borrow mac as *[u8; 6] as *u8,
+    );
+}
+
+/// Everything whose time has come: questions about new addresses and for routers, addresses that nobody claimed, and
+/// lives that have ended. At most `acts.length` a pass; the rest is for the next one, half a second later.
+fn due(t: borrow mut Table, now: u64, acts: SliceMut<Act>) -> usize {
+    var n: usize = 0;
+    for (i in 0..ADDRESSES) {
+        let e = borrow mut t.addresses[i];
+        if (e.index == 0) {
+            continue;
+        }
+        if (now >= e.validNs) {
+            t.addresses[i] = noAddress();
+            continue;
+        }
+        if (e.state != TENTATIVE || now < e.probeNs || n == acts.length) {
+            continue;
+        }
+        acts[n].index = e.index;
+        acts[n].name = e.name;
+        acts[n].addr = e.addr;
+        acts[n].prefix = e.prefix;
+        acts[n].origin = e.origin;
+        if (e.asked) {
+            e.state = VALID;
+            acts[n].kind = 0;
+        } else {
+            e.asked = true;
+            e.probeNs = now + PROBE_NS;
+            acts[n].kind = NEIGHBOUR_SOLICIT;
+        }
+        n += 1;
+    }
+    for (i in 0..LINKS) {
+        let l = borrow mut t.links[i];
+        if (l.index == 0 || l.off || l.heard || now < l.nextNs || n == acts.length) {
+            continue;
+        }
+        l.sent += 1;
+        if (l.sent >= 3) {
+            l.waitNs = if (l.waitNs * 2 < SOLICIT_MAX_NS) l.waitNs * 2 else SOLICIT_MAX_NS;
+        }
+        l.nextNs = now + l.waitNs;
+        acts[n].index = l.index;
+        acts[n].kind = ROUTER_SOLICIT;
+        n += 1;
+    }
+    for (i in 0..ROUTES) {
+        if (t.routes[i].index != 0 && now >= t.routes[i].untilNs) {
+            t.routes[i] = noRoute();
+        }
+    }
+    for (i in 0..SERVERS) {
+        if (t.servers[i].index != 0 && now >= t.servers[i].untilNs) {
+            t.servers[i] = noServer();
+        }
+    }
+    return n;
+}
+
+/// The worker's pass, twice a second.
+/// Safety: thread context.
+@export("addr6_age")
+unsafe fn age(now: u64) {
+    var acts = [Act { index: 0, name: [0; 8], addr: [0; 16], prefix: 0, kind: 0, origin: 0 }; 8];
+    var n: usize = 0;
+    {
+        var guard = TABLE.lock();
+        n = due(guard.data(), now, mut acts[..]);
+    }
+    for (i in 0..n) {
+        let a = borrow acts[i];
+        if (a.kind == 0) {
+            if (a.origin != FROM_LINK) {
+                say(
+                    LogLevel.Info, borrow a.name, borrow a.addr, a.prefix,
+                    if (a.origin == FROM_ROUTER) " from a router's advertisement" else " set by hand",
+                );
+            }
+            continue;
+        }
+        let nif = netif_find_index(a.index); // referenced: it may be going at this moment
+        if (nif.isNull()) {
+            continue;
+        }
+        solicit(nif, a.kind, borrow a.addr);
+        kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
+    }
+}
+
+// ---- The listings (tap.cee's snapshot, procnet.cee) ----
+
+/// Safety: `out` has room for `most` records.
+@export("addr6_list_addresses")
+unsafe fn listAddresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32 {
+    let now = clock_now_ns();
+    var n: u32 = 0;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ADDRESSES) {
+        let e = borrow t.addresses[i];
+        if (e.index == 0 || n == most) {
+            continue;
+        }
+        let o = Ptr.toBorrowMut(out.add(n as usize));
+        o.ifname = e.name;
+        o.addr = e.addr;
+        o.prefix = e.prefix;
+        o.state = e.state;
+        o.origin = e.origin;
+        o.valid_ms = left(now, e.validNs);
+        o.preferred_ms = left(now, e.preferredNs);
+        n += 1;
+    }
+    return n;
+}
+
+/// Safety: as listAddresses.
+@export("addr6_list_routes")
+unsafe fn listRoutes(out: *mut cosmo_netctl_route6, most: u32) -> u32 {
+    let now = clock_now_ns();
+    var n: u32 = 0;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..ROUTES) {
+        let e = borrow t.routes[i];
+        if (e.index == 0 || now >= e.untilNs || n == most) {
+            continue;
+        }
+        let o = Ptr.toBorrowMut(out.add(n as usize));
+        o.ifname = e.name;
+        o.dst = e.dst;
+        o.gateway = e.gateway;
+        o.prefix = e.prefix;
+        o.origin = e.origin;
+        o.expires_ms = left(now, e.untilNs);
+        n += 1;
+    }
+    return n;
+}
+
+/// Safety: as listAddresses.
+@export("addr6_list_servers")
+unsafe fn listServers(out: *mut cosmo_netctl_dns6, most: u32) -> u32 {
+    let now = clock_now_ns();
+    var n: u32 = 0;
+    var guard = TABLE.lock();
+    let t = guard.data();
+    for (i in 0..SERVERS) {
+        let e = borrow t.servers[i];
+        if (e.index == 0 || now >= e.untilNs || n == most) {
+            continue;
+        }
+        let o = Ptr.toBorrowMut(out.add(n as usize));
+        o.ifname = e.name;
+        o.addr = e.addr;
+        o.expires_ms = left(now, e.untilNs);
+        n += 1;
+    }
+    return n;
+}

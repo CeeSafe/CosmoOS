@@ -273,6 +273,31 @@ static uint64_t g_now = 1000000000ull;
 uint64_t clock_now_ns(void) { return g_now; }
 uint64_t random_u64(void) { return 0x1122334455667788ull; }
 
+/* addr6.cee (test_addr6.c): this host has the link-local addresses alone here. */
+uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop);
+uint32_t addr6_route(const struct in6_addr *dst, struct in6_addr *hop) { (void)dst; (void)hop; return 0; }
+bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out);
+bool addr6_source(uint32_t index, const struct in6_addr *dst, struct in6_addr *out)
+{
+    (void)index; (void)dst; (void)out;
+    return false;
+}
+uint32_t addr6_link_mtu(uint32_t index);
+uint32_t addr6_link_mtu(uint32_t index) { (void)index; return 0; }
+bool addr6_solicited(uint32_t index, uint8_t a, uint8_t b, uint8_t c);
+bool addr6_solicited(uint32_t index, uint8_t a, uint8_t b, uint8_t c)
+{
+    (void)index; (void)a; (void)b; (void)c;
+    return false;
+}
+void addr6_input_advertisement(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6);
+void addr6_input_advertisement(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6)
+{
+    (void)nif; (void)ip6;
+    m_freem(m);
+}
+struct netif *netif_find_index(unsigned index) { EXPECT(index == 0); return NULL; }
+
 /* TCP's and UDP's word on what an ICMPv6 error quotes: whether the flow is theirs. */
 static bool g_flow_known;
 static struct netaddr g_told_local, g_told_remote;

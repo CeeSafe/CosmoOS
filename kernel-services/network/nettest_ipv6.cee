@@ -2,6 +2,8 @@
 // datagrams handed to ipv6_input as its driver would. What every field and every length does is the host tests'
 // (test_fw.c, test_ipv6.c, test_tap.c); this is that the parts meet.
 //
+// net-addr6 (NET-10; docs/audit/2026-12-23-ipv6-addresses-report.md): an address and a network from a router, one that
+// is another host's, a route by hand, and all of it gone when the interface no longer listens.
 // net-icmp6 (NET-10; docs/audit/2026-12-23-ipv6-errors-report.md): the errors the host sends, extension headers,
 // fragments in and out, and a path MTU learnt.
 // net-firewall6 (NET-5; docs/audit/2026-12-23-ipv6-firewall-report.md): the rules, written and listed through
@@ -59,6 +61,9 @@ extern "C" {
         verdict: u8;
         dst_port: u16;
     }
+    struct cosmo_netctl_ip6_list {
+        rule_count: u16;
+    }
     struct cosmo_netctl_filter6 {
         version: u16;
         op: u16;
@@ -72,8 +77,19 @@ extern "C" {
         dst: [u8; 16];
         src: [u8; 16];
     }
+    struct cosmo_netctl_addr6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        state: u8;
+    }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 9;
+    const VERSION: u16 = 10;
+    @cvalue("COSMO_NETCTL_MAX_ADDRS6")
+    const ADDRS6_MAX: u32 = 24;
+    @cvalue("COSMO_NETCTL_ADDR6_DUPLICATE")
+    const DUPLICATE: u8 = 3;
+    @cvalue("NETIF_AUTOCONF")
+    const AUTOCONF: u32 = 128;
     @cvalue("COSMO_NETCTL_FILTER_ADD")
     const FILTER_ADD: u16 = 3;
     @cvalue("COSMO_NETCTL_FILTER_DEL")
@@ -116,6 +132,7 @@ extern "C" {
     fn ksock_recvfrom(s: *mut socket, buf: *mut void, len: usize, from: *mut netaddr) -> i64;
     fn file_read(f: *mut file, buf: *mut void, len: usize) -> i64;
     fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
+    fn thread_sleep_ns(ns: u64);
     fn m_getcl() -> *mut mbuf;
     fn m_freem(m: *mut mbuf);
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
@@ -124,8 +141,14 @@ extern "C" {
 }
 
 extern "C" {
+    fn nettest_netctl_ip6_off(buf: *u8, forwards: u32) -> usize; // nettest_ctl.cee
     /// icmp6.cee: forgets every path MTU learnt.
     fn ipv6_pmtu_flush();
+    // addr6.cee.
+    fn addr6_set_auto(nif: *mut netif, on: bool) -> i32;
+    fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
+    fn addr6_owns(a: *in6_addr) -> bool;
+    fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
 }
 
 const ICMPV6: u8 = 58;
@@ -137,9 +160,12 @@ const ADVERT: u8 = 136;
 
 static mut LINK: netif = netif { mtu: 1500 };
 static mut LINK_OPS: netif_ops = netif_ops { transmit: transmit, release: release };
-/// What the link sent: how many frames, and the last one's ICMPv6 type.
+/// What the link sent: how many frames, and the last one's ICMPv6 type, the last byte of the MAC it went to, and the
+/// address it came from.
 static mut SENT: u32 = 0;
 static mut LAST: u8 = 0;
+static mut TO: u8 = 0;
+static mut FROM: [u8; 16] = [0; 16];
 static mut CTL: *mut file = 0 as *mut file;
 static mut SOCK: *mut socket = 0 as *mut socket;
 static mut SNAPSHOT: [u64; 8192] = [0; 8192];
@@ -153,6 +179,8 @@ unsafe fn transmit(nif: *mut netif, m: *mut mbuf) -> i32 {
     var b: [u8; 1] = [0; 1];
     let at: u32 = 14 + 40; // the ICMPv6 type, past the Ethernet and IPv6 headers
     LAST = if (m_copydata(m as *mbuf, at, 1, borrow mut b[0] as *mut u8 as *mut void)) b[0] else 0;
+    let _ = m_copydata(m as *mbuf, 5, 1, borrow mut TO as *mut u8 as *mut void);
+    let _ = m_copydata(m as *mbuf, 22, 16, borrow mut FROM[0] as *mut u8 as *mut void);
     SENT += 1;
     m_freem(m);
     return 0;
@@ -191,12 +219,18 @@ fn checksum(src: borrow [u8; 16], dst: borrow [u8; 16], proto: u8, l4: Slice<u8>
 /// A datagram of `l4` from `src` to the link's own address, in on the link. Its checksum goes at `ck`.
 /// Safety: LINK is registered.
 unsafe fn give(src: borrow [u8; 16], proto: u8, l4: SliceMut<u8>, ck: usize) -> bool {
+    let home = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
+    return giveTo(src, borrow home, proto, mut l4, ck);
+}
+
+/// The same, to `to`.
+/// Safety: as give.
+unsafe fn giveTo(src: borrow [u8; 16], to: borrow [u8; 16], proto: u8, l4: SliceMut<u8>, ck: usize) -> bool {
     let m = m_getcl();
     if (m.isNull()) {
         return false;
     }
-    let to = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
-    let c = checksum(src, borrow to, proto, l4[..]);
+    let c = checksum(src, to, proto, l4[..]);
     l4[ck] = truncate<u8>(c >> 8);
     l4[ck + 1] = truncate<u8>(c);
     let r = Ptr.toBorrowMut(m);
@@ -403,7 +437,12 @@ unsafe fn firewall6(reason: *mut *CChar) -> bool {
     if (got < size || got != nettest_netctl_snapshot_len(p as *u8, 0)) {
         return failed(reason, "the snapshot is not as long as its sections say\0");
     }
-    let at = p.add(truncate<usize>(got - size)) as *cosmo_netctl_filter6; // the last record: the test has no flow yet
+    let section = p.add(nettest_netctl_ip6_off(p as *u8, 0));
+    let count = Ptr.toBorrow(section as *cosmo_netctl_ip6_list).rule_count as usize;
+    if (count == 0) {
+        return failed(reason, "the snapshot has no IPv6 rule\0");
+    }
+    let at = (section.add(layoutOf<cosmo_netctl_ip6_list>().size) as *cosmo_netctl_filter6).add(count - 1);
     let l = Ptr.toBorrow(at);
     if (l.direction != FROM_UPLINK || l.dst_port != PORT || l.src_prefix != 128 || l.src[15] != 1 || l.at_index != 1) {
         return failed(reason, "the snapshot does not list the IPv6 rule at its place\0");
@@ -589,6 +628,134 @@ unsafe fn icmp6(reason: *mut *CChar) -> bool {
     var buffer: [u8; 160] = [0; 160];
     var line = TextWriter.create(mut buffer[..]);
     line.text("selftest: net-icmp6: errors told, extension headers read, fragments in and out, the path MTU heeded");
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}
+
+/// The state of the link's address in network 2001:db8:4e36:`last`::, or 0 when it has none.
+/// Safety: one test at a time.
+unsafe fn stateOf(last: u8) -> u8 {
+    let list = borrow mut SNAPSHOT[0] as *mut u64 as *mut cosmo_netctl_addr6;
+    let n = addr6_list_addresses(list, ADDRS6_MAX);
+    for (i in 0..n as usize) {
+        let a = Ptr.toBorrow(list.add(i) as *cosmo_netctl_addr6);
+        if (a.addr[4] == 0x4e && a.addr[5] == 0x36 && a.addr[7] == last) {
+            return a.state;
+        }
+    }
+    return 0;
+}
+
+/// The link's address in that network: the prefix, and its link-local one's last half.
+/// Safety: LINK is registered.
+unsafe fn addressIn(last: u8) -> [u8; 16] {
+    var a = Ptr.toBorrow(borrow LINK as *netif).ip6_ll.s6_addr;
+    a[..8].copyFrom([0x20u8, 1, 0x0d, 0xb8, 0x4e, 0x36, 0, last][..]);
+    return a;
+}
+
+/// net-addr6: a router's word gives the link an address in each of two networks, one of which a neighbour has; the
+/// other is used once nobody has claimed it, by who sends to it and as the source of what goes to its network and, by
+/// a route a hand gives, beyond it. It goes when the interface stops listening.
+/// Safety: the runner's `reason`.
+@export("selftest_net_addr6")
+unsafe fn addr6(reason: *mut *CChar) -> bool {
+    match (start()) {
+        Some(why) => { return failed(reason, why); }
+        null => {}
+    }
+    let nif = borrow mut LINK as *mut netif;
+    let router = neighbour(1);
+    // Not before it is registered: it would ask a DHCP server for an IPv4 address too.
+    let link = Ptr.toBorrowMut(nif);
+    link.flags = LINK_FLAGS | AUTOCONF;
+    if (addr6_set_auto(nif, true) != 0) {
+        return failed(reason, "the link does not listen to routers\0");
+    }
+    var ra: [u8; 80] = [0; 80];
+    ra[0] = 134;
+    ra[4] = 64; // no lifetime: a router for its networks alone, so that the machine's own default route stands
+    for (k in 0..2usize) {
+        let at = 16 + 32 * k;
+        ra[at..at + 12].copyFrom([3u8, 4, 64, 0xc0, 0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10][..]);
+        ra[at + 16..at + 24].copyFrom([0x20u8, 1, 0x0d, 0xb8, 0x4e, 0x36, 0, truncate<u8>(k + 1)][..]);
+    }
+    if (!give(borrow router, ICMPV6, mut ra[..], 2) || stateOf(1) == 0 || stateOf(2) == 0) {
+        return failed(reason, "a router's two networks gave the link no two addresses\0");
+    }
+    let mine = addressIn(1);
+    let theirs = addressIn(2);
+    if (addr6_owns(borrow mine as *[u8; 16] as *in6_addr)) {
+        return failed(reason, "an address was used before the link was asked about it\0");
+    }
+    // Its owner says so.
+    var na: [u8; 32] = [0; 32];
+    na[0] = ADVERT;
+    na[4] = 0x20;
+    na[8..24].copyFrom(theirs[..]);
+    na[24..32].copyFrom([2u8, 1, 0x02, 0x4e, 0x36, 0, 0, 7][..]);
+    if (!give(borrow theirs, ICMPV6, mut na[..], 2)) {
+        return failed(reason, "no buffer\0");
+    }
+    var tries: u32 = 0;
+    while (!addr6_owns(borrow mine as *[u8; 16] as *in6_addr) && tries < 1000) {
+        thread_sleep_ns(10_000_000);
+        tries += 1;
+    }
+    if (tries == 1000) {
+        return failed(reason, "an address nobody claimed was not used after ten seconds\0");
+    }
+    if (stateOf(2) != DUPLICATE || addr6_owns(borrow theirs as *[u8; 16] as *in6_addr)) {
+        return failed(reason, "another host's address was taken\0");
+    }
+
+    var l4: [u8; 12] = [0x1f, 0x90, truncate<u8>(PORT >> 8), truncate<u8>(PORT & 0xff), 0, 12, 0, 0, 1, 2, 3, 4];
+    var got: [u8; 16] = [0; 16];
+    let room = borrow mut got[0] as *mut u8 as *mut void;
+    if (!giveTo(
+        borrow router,
+        borrow mine,
+        UDP,
+        mut l4[..],
+        6,
+    ) || ksock_recvfrom(SOCK, room, 16, 0 as *mut netaddr) != 4) {
+        return failed(reason, "a datagram for the address did not arrive\0");
+    }
+
+    // To its network, whose neighbour is asked for; and to another, which nothing leads to until a hand says so.
+    var near = addressIn(1);
+    near[15] = 9;
+    let far: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0x4e, 0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    var before = SENT;
+    if (ksock_sendto(SOCK, room as *void, 4, addressOf(borrow near, 9)) != 4 || SENT == before || LAST != SOLICIT) {
+        return failed(reason, "nobody was asked for a neighbour on the router's network\0");
+    }
+    let network: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0x4e, 0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let net = borrow network as *[u8; 16] as *in6_addr;
+    let by = borrow router as *[u8; 16] as *in6_addr;
+    if (addr6_set_route(nif, net, 48, by, true) != 0) {
+        return failed(reason, "a route was not taken\0");
+    }
+    before = SENT;
+    if (ksock_sendto(
+        SOCK,
+        room as *void,
+        4,
+        addressOf(borrow far, 9),
+    ) != 4 || SENT != before + 1 || TO != 1 || FROM != mine) {
+        return failed(reason, "a datagram beyond the link did not go to the route's router from the address\0");
+    }
+
+    if (addr6_set_route(nif, net, 48, by, false) != 0 || addr6_set_auto(nif, false) != 0 || stateOf(1) != 0 ||
+        addr6_owns(borrow mine as *[u8; 16] as *in6_addr)) {
+        return failed(reason, "what a router gave stayed when the link stopped listening\0");
+    }
+    stop();
+    var buffer: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: net-addr6: an address from a router used in ");
+    line.decimal((tries * 10) as u64);
+    line.text(" ms or more, a duplicate not, a route by hand followed");
     KernelLog.send(LogLevel.Info, line);
     return true;
 }

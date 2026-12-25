@@ -397,8 +397,8 @@ received, the datagrams put together, and those dropped or timed out.
 
 **`uint32_t ipv4_source_for(dst)`, `void ipv6_source_for(dst, src)`**
 Source address selection: the loopback address for loopback
-destinations, the default interface's address (link-local for v6)
-otherwise, 0/unspecified when there is none. **`ipv4_route(dst)`,
+destinations, the address of the route's interface otherwise (for v6 the best
+of several, `addr6_source`), 0/unspecified when there is none. **`ipv4_route(dst)`,
 `ipv6_route(dst)`**: the interface a destination leaves through, or
 NULL. Any context.
 
@@ -438,6 +438,18 @@ for packet too big, `tcp_pmtu_notify` and the path MTU cache. In CeeSafe only
 (`icmp6.cee`): `icmpv6_send_error(nif, orig, kind, code, last)` tells the
 sender of `orig`, which stays the caller's, and `ipv6_pmtu_learnt(dst)` is the
 cache's word on a destination, 0 for none.
+
+**IPv6 addresses and routes** (`addr6.cee`, called from CeeSafe only; any
+context but the advertisement's, which is the worker's). `addr6_owns(a)`: an
+address in use here. `addr6_route(dst, hop)`: the interface's index, 0 for no
+route, and the next hop. `addr6_source(index, dst, out)`. `addr6_link_mtu(index)`:
+what a router said, or 0. `addr6_set_address(nif, addr, prefix, add)`,
+`addr6_set_route(nif, dst, prefix, gateway, add)` (0, `-EINVAL`, `-EEXIST`,
+`-ENOENT`, `-ENOSPC`) and `addr6_set_auto(nif, on)` are IP6_SET's.
+`addr6_start(nif)` and `addr6_forget(index, everything)` are the registry's, for
+an interface that comes up, goes down or goes; `addr6_age(now)` is the worker's
+second. The listings (`addr6_list_addresses`, `_routes`, `_servers`, `nd_list`)
+fill netctl's records.
 
 **Neighbour discovery**: `nd_init`, **`int nd_resolve(nif, ip, mac, m)`**
 (same contract as `arp_resolve`: multicast destinations resolve to

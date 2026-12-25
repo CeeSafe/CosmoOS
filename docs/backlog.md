@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 6 | 0 | 12 | 8 | 26 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 2 | 7 | 7 | 19 |
+| Network | 3 | 2 | 6 | 8 | 19 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 1 | 5 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **42** | **19** | **45** | **109** | **215** |
+| **all** | **42** | **19** | **44** | **110** | **215** |
 
 ## Block devices
 
@@ -278,18 +278,18 @@ Open lines (struck lines are not counted):
 - **NET-7** security, M. `wget`'s CA bundle is fixed at build time and nothing checks revocation.
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, S. An interface's hardware address is fixed while it is registered: `SIOCSIFHWADDR` takes the current one only. (IPv4 fragments, in and out: 2026-12-23, [report](audit/2026-12-23-ip-fragments-report.md); the MTU, by `SIOCSIFMTU` and by a lease's option 26: 2026-12-23, [report](audit/2026-12-23-interface-mtu-report.md).)
-- **NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer. (Errors, path MTU discovery, extension headers and fragments: 2026-12-23, [report](audit/2026-12-23-ipv6-errors-report.md).)
+- ~~**NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.~~ Done 2026-12-23: errors, path MTU discovery, extension headers and fragments ([report](audit/2026-12-23-ipv6-errors-report.md)), then addresses, routes and name servers from routers or by hand, with duplicate detection ([report](audit/2026-12-23-ipv6-addresses-report.md)). What is left of a host's IPv6 is NET-32.
 - **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
 - ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
 - **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)
 - **NET-14** usability, S. The control channel cannot set forwarding, masquerade, the resolver or tap up/down.
 - **NET-15** usability, S. `ip` needs `PRIV_NET` (`/dev/net/tapctl`); Linux's `ip a` is unprivileged.
 - **NET-16** nice-to-have, M. Filter: per-interface host chains, rate-limit and log targets, full TCP state tracking.
-- **NET-17** nice-to-have, L. IPv6 NAT and DNAT, hairpin NAT, an L2 bridge, per-guest limits beyond the NAT quota.
+- **NET-17** nice-to-have, L. IPv6 forwarding, NAT and DNAT, hairpin NAT, an L2 bridge, per-guest limits beyond the NAT quota.
 - **NET-18** nice-to-have, L. A DHCP server, caching resolver, DHCPv6, DNS over TCP, DNSSEC.
 - **NET-19** nice-to-have, L. Faster data paths (zero-copy, multiqueue, TSO/LRO, jumbo, NAPI, interrupt moderation, busy polling), only with measured benefit.
 - **NET-20** nice-to-have, M. Routing and protocol lookups on the epoch read side (constitution §22).
-- **NET-21** nice-to-have, S. Small forwarding and listing gaps: route tie between two interfaces, UDP length mismatch relayed, IP id/options rebuilt, IPv6 neighbours unlisted, `SIOCSIFFLAGS` only `UP`, `/proc/net` uid/inode 0 and UDP receive queues in datagrams, not bytes.
+- **NET-21** nice-to-have, S. Small forwarding and listing gaps: route tie between two interfaces, UDP length mismatch relayed, IP id/options rebuilt, `SIOCSIFFLAGS` only `UP`, `/proc/net` uid/inode 0 and UDP receive queues in datagrams, not bytes.
 - **NET-22** nice-to-have, S. e1000e checksum offload (measured at about 2 %).
 - ~~**NET-23** correctness, S. `net-tcp-delack` asserts no retransmission with the host-wide `tcp_get_stats` counter, so another pcb's retransmission fails it (AArch64 SMP4, 2026-10-24, flakes.md); count the client pcb's own.~~ Fixed 2026-12-20: the test counts the client pcb's own segments in and retransmissions, for the delay as well as the retransmission check (docs/audit/2026-12-20-net23-delack-own-counts-report.md).
 - **NET-24** usability, S. The kernel returns `ENETUNREACH` (101) and `ENOBUFS` (105) to user space, but neither `uapi/cosmo/syscall.h` nor `libc/include/errno.h` names them.
@@ -300,6 +300,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-29** correctness, S. A listener whose accept queue is full drops the ACK that completes a handshake (`listenInput`: "the client retransmits"), but a client with nothing to send never sends it again, and the SYN cache does not resend its SYN-ACK: the client stays established with no server side until it sends. Linux keeps the request and resends the SYN-ACK. Found with NET-28.~~ Fixed 2026-12-19: a SYN that finds the queue full goes unanswered, and a completing ACK that does is reset (docs/audit/2026-12-19-net29-full-queue-report.md).
 - ~~**NET-30** correctness, S. NET-29 resets a completing ACK that finds the accept queue full, and per-CPU workers can handle one client's last ACK after the next client's SYN: the SYN finds room and is answered, and its ACK is reset. A sequential client saw ECONNRESET (`net-accept-race` under Hyper-V, one run in three; on main, a hang).~~ Fixed 2026-12-19: a handshake the SYN cache answered is admitted past the backlog (docs/audit/2026-12-19-net26-accept-race-report.md).
 - ~~**NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).~~ (done 2026-12-23: the check waits for the held ACK, and the accepted end stays open until the client has been looked at; `tools/accept-hold-probe.py`, [report](audit/2026-12-23-main-checks-report.md))
+- **NET-32** nice-to-have, M. The rest of a host's IPv6: neighbour unreachability detection, redirects, scope ids (a link-local address on an interface other than the default), temporary addresses, MLD. (DHCPv6 is NET-18's, `ping6` NET-11's, forwarding and NAT NET-17's.)
 - ~~**NET-33** correctness, S. The self-tests `net-tcp-rfc5961` and `net-icmp-limit` added to TCP's sequence numbers with sums that stop the kernel when they pass 2^32: about one boot in 40,000, and one of GitHub's on 2026-12-23.~~ Fixed 2026-12-23: the four sums wrap, as the stack's own do; `tools/tcp-test-wrap-probe.py`.
 - ~~**NET-36** usability, S. No `TCP_CORK`: nginx with `tcp_nopush on`, which Debian's and Ubuntu's configuration has, closed each connection without an answer.~~ Found and done 2026-12-24 ([report](audit/2026-12-24-tcp-cork-report.md)).
 

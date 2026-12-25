@@ -42,7 +42,8 @@ off one.
 | `/proc/net/arp` | file, 0444 | `IP address`, `HW type` (`0x1`), `Flags` (`0x2` complete, `0x0` resolving), `HW address`, `Mask` (`*`), `Device` |
 | `/proc/net/tcp`, `tcp6` | file, 0444 | Linux's header and a line per pcb of that family, padded to 149: slot, local and remote address:port in hex, Linux's state number, the send and receive queues (a listener's backlog and queued children), uid 0, inode 0 |
 | `/proc/net/udp`, `udp6` | file, 0444 | the same for each bound UDP pcb, padded to 127: state `01` connected, else `07`; the receive queue in datagrams; drops last |
-| `/proc/net/if_inet6` | file, 0444 | one line per interface's IPv6 address (`lo`'s `::1`, scope `10`; each other's link-local, scope `20`): the address as 32 hex digits, ifindex, prefix length, scope and flags (`80`) in hex, the name |
+| `/proc/net/if_inet6` | file, 0444 | one line per IPv6 address (`lo`'s `::1`, scope `10`; a link-local one, `20`; any other, `00`, or `40` in `fec0::/10`): the address as 32 hex digits, ifindex, prefix length, scope and flags (`80` lasting, `40` being asked about, `20` deprecated, `08` a duplicate) in hex, the name |
+| `/proc/net/ipv6_route` | file, 0444 | one line per IPv6 route: network and prefix length, `0`/`00`, the next hop, metric, `0`, `0`, Linux's `RTF_*` flags, the interface; the link-local network last |
 
 `status` holds, in Linux's format, `Name`, `Umask` (octal), `State` (the
 letter of `stat` and its word: `R (running)`, `S (sleeping)`, `T

@@ -15,6 +15,7 @@
     "kernel/net/tcp.h",
     "kernel/net/udp.h",
     "kernel/netif.h",
+    "uapi/cosmo/netctl.h",
 )
 extern "C" {
     struct in6_addr {
@@ -70,12 +71,35 @@ extern "C" {
         rxq: u32;
         drops: u64;
     }
+    struct cosmo_netctl_addr6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        prefix: u8;
+        state: u8;
+        origin: u8;
+        valid_ms: u32;
+        preferred_ms: u32;
+    }
+    struct cosmo_netctl_route6 {
+        ifname: [u8; 8];
+        dst: [u8; 16];
+        gateway: [u8; 16];
+        prefix: u8;
+        origin: u8;
+        expires_ms: u32;
+    }
 
     fn netif_list(out: *mut netif_info, max: u32) -> u32;
     fn ipv4_route_list(out: *mut ipv4_route_info, max: u32) -> u32;
     fn arp_list(out: *mut arp_info, max: u32) -> u32;
     fn tcp_list(out: *mut tcp_sock_info, max: u32, family: u16) -> u32;
     fn udp_list(out: *mut udp_sock_info, max: u32, family: u16) -> u32;
+}
+
+extern "C" {
+    // addr6.cee's, which only CeeSafe calls.
+    fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
+    fn addr6_list_routes(out: *mut cosmo_netctl_route6, most: u32) -> u32;
 }
 
 // ---- procnet.h, errno.h, netif.h, ip.h, ether.h, socket.h (test_procnet.c asserts these against the headers) ----
@@ -92,10 +116,21 @@ const PROCNET_TCP6: u32 = 4;
 const PROCNET_UDP: u32 = 5;
 const PROCNET_UDP6: u32 = 6;
 const PROCNET_IF_INET6: u32 = 7;
+const PROCNET_IPV6_ROUTE: u32 = 8;
 const NETIF_MAX: u32 = 32;
+const NETIF_UP: u32 = 1;
 const NETIF_LOOPBACK: u32 = 2;
+const NETIF_NODEFAULT: u32 = 16;
 const IPV4_ROUTES_MAX: u32 = 65;
 const ARP_TABLE_SIZE: u32 = 64;
+/// netctl.h's: the addresses and routes addr6.cee holds, an address's state and origin.
+const ADDRS6_MAX: u32 = 24;
+const ROUTES6_MAX: u32 = 32;
+const ADDR6_TENTATIVE: u8 = 1;
+const ADDR6_DUPLICATE: u8 = 3;
+const ORIGIN6_LINK: u8 = 0;
+const ORIGIN6_ROUTER: u8 = 1;
+const FOREVER: u32 = 0xffffffff;
 const COSMO_AF_INET: u16 = 2;
 const COSMO_AF_INET6: u16 = 10;
 /// enum tcp_state.
@@ -561,50 +596,159 @@ fn unspecified(a: borrow in6_addr) -> bool {
     return true;
 }
 
-/// /proc/net/if_inet6: address, ifindex, prefix length, scope (0x10 host, 0x20 link) and flags (0x80 permanent),
-/// all hex, then the name right-aligned in eight.
-/// Safety: the listing's buffer is allocated and freed here.
+/// /proc/net/if_inet6: address, ifindex, prefix length, scope (0x10 host, 0x20 link, 0x40 the
+/// old site-local, 0 global) and flags (IFA_F_*:
+/// 0x80 one that lasts, 0x40 being asked about, 0x20 no longer preferred, 0x08 another's), all hex, then the name
+/// right-aligned in eight.
+/// Safety: the listings' buffers are allocated and freed here.
 fn renderIfInet6(t: borrow mut Text) -> i32 {
     let ifs = unsafe { kmalloc(NETIF_MAX as usize * layoutOf<netif_info>().size, 0) as *mut netif_info };
-    if (ifs.isNull()) {
+    let more = unsafe { kmalloc(
+        ADDRS6_MAX as usize * layoutOf<cosmo_netctl_addr6>().size,
+        0,
+    ) as *mut cosmo_netctl_addr6 };
+    if (ifs.isNull() || more.isNull()) {
+        unsafe {
+            kfree(ifs as *mut void);
+            kfree(more as *mut void);
+        }
         return -ENOMEM;
     }
     let n = unsafe { netif_list(ifs, NETIF_MAX) }; // every interface: the registry holds no more
+    let m = unsafe { addr6_list_addresses(more, ADDRS6_MAX) };
     for (i in 0..n as usize) {
         let f = unsafe { Ptr.toBorrow(ifs.add(i) as *netif_info) };
-        var a: [u8; 16] = [0; 16];
-        var prefix: u64 = 0;
-        var scope: u64 = 0;
+        var asked: u64 = 0; // about the link-local one, which is listed among the others only then
+        for (k in 0..m as usize) {
+            let a = unsafe { Ptr.toBorrow(more.add(k) as *cosmo_netctl_addr6) };
+            if (a.ifname != f.name) {
+                continue;
+            }
+            let doubt: u64 = if (a.state == ADDR6_TENTATIVE) 0x40 else if (a.state == ADDR6_DUPLICATE) 0x48 else 0;
+            if (a.origin == ORIGIN6_LINK) {
+                asked = doubt;
+                continue;
+            }
+            let flags = doubt | (if (a.valid_ms == FOREVER) 0x80u64 else 0) | (if (a.preferred_ms == 0) 0x20u64 else 0);
+            let scope: u64 = if (a.addr[0] == 0xfe && a.addr[1] >= 0xc0) 0x40 else 0;
+            inet6Line(mut t, borrow a.addr, f.index, a.prefix, scope, flags, borrow f.name);
+        }
         if ((f.flags & NETIF_LOOPBACK) != 0) {
+            var a: [u8; 16] = [0; 16];
             a[15] = 1; // ::1, which netif_owns_ipv6 answers for
-            prefix = 128;
-            scope = 0x10;
+            inet6Line(mut t, borrow a, f.index, 128, 0x10, 0x80, borrow f.name);
         } else if (!unspecified(borrow f.ip6_ll)) {
-            a = f.ip6_ll.s6_addr;
-            prefix = 64;
-            scope = 0x20;
-        } else {
-            continue;
+            inet6Line(mut t, borrow f.ip6_ll.s6_addr, f.index, 64, 0x20, 0x80 | asked, borrow f.name);
         }
-        var lb: [u8; 256] = [0; 256];
-        var l = TextWriter.create(mut lb[..]);
-        for (k in 0..16) {
-            l.hex(a[truncate<usize>(k)] as u64, 2);
-        }
-        l.byte(32);
-        l.hex(f.index as u64, 2);
-        l.byte(32);
-        l.hex(prefix, 2);
-        l.byte(32);
-        l.hex(scope, 2);
-        l.text(" 80 ");
-        let name = f.name;
-        field(mut l, cName(name[..]), 8, false);
-        l.byte(10);
-        append(t, borrow l);
     }
-    unsafe { kfree(ifs as *mut void); }
+    unsafe {
+        kfree(ifs as *mut void);
+        kfree(more as *mut void);
+    }
     return 0;
+}
+
+fn hex16(l: borrow mut TextWriter, a: borrow [u8; 16]) {
+    for (k in 0..16) {
+        l.hex(a[truncate<usize>(k)] as u64, 2);
+    }
+}
+
+fn inet6Line(
+    t: borrow mut Text, a: borrow [u8; 16], index: u32, prefix: u8, scope: u64, flags: u64, name: borrow [u8; 8],
+) {
+    var lb: [u8; 256] = [0; 256];
+    var l = TextWriter.create(mut lb[..]);
+    hex16(mut l, a);
+    let columns: [u64; 4] = [index as u64, prefix as u64, scope, flags];
+    for (k in 0..4usize) {
+        l.byte(32);
+        l.hex(columns[k], 2);
+    }
+    l.byte(32);
+    field(mut l, cName(name[..]), 8, false);
+    l.byte(10);
+    append(mut t, borrow l);
+}
+
+/// /proc/net/ipv6_route: the network, a source network that is always none, the next hop, the metric iproute2's ip
+/// shows, no counts, Linux's flags, and the interface. The link-local network last, by the default interface: the first
+/// that is up and neither lo nor a guest's (ipv6.cee's ipv6_route).
+/// Safety: the listings' buffers are allocated and freed here.
+fn renderIpv6Route(t: borrow mut Text) -> i32 {
+    let ifs = unsafe { kmalloc(NETIF_MAX as usize * layoutOf<netif_info>().size, 0) as *mut netif_info };
+    let routes = unsafe { kmalloc(
+        ROUTES6_MAX as usize * layoutOf<cosmo_netctl_route6>().size,
+        0,
+    ) as *mut cosmo_netctl_route6 };
+    if (ifs.isNull() || routes.isNull()) {
+        unsafe {
+            kfree(ifs as *mut void);
+            kfree(routes as *mut void);
+        }
+        return -ENOMEM;
+    }
+    let none: [u8; 16] = [0; 16];
+    let n = unsafe { addr6_list_routes(routes, ROUTES6_MAX) };
+    for (i in 0..n as usize) {
+        let r = unsafe { Ptr.toBorrow(routes.add(i) as *cosmo_netctl_route6) };
+        let direct = r.gateway == none;
+        let given = r.origin == ORIGIN6_ROUTER;
+        let flags = RTF_UP | (if (direct) 0u64 else RTF_GATEWAY) | (if (r.prefix == 128) RTF_HOST else 0u64) |
+            (if (given) RTF_ADDRCONF else 0u64) | (if (given && !direct) RTF_DEFAULT else 0u64) |
+            (if (r.expires_ms != FOREVER) RTF_EXPIRES else 0u64);
+        let metric: u64 = if (direct && given) 256 else 1024;
+        route6Line(mut t, borrow r.dst, r.prefix, borrow r.gateway, metric, flags, borrow r.ifname);
+    }
+    let m = unsafe { netif_list(ifs, NETIF_MAX) };
+    for (i in 0..m as usize) {
+        let f = unsafe { Ptr.toBorrow(ifs.add(i) as *netif_info) };
+        if ((f.flags & NETIF_UP) != 0 && (f.flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) == 0) {
+            var link: [u8; 16] = [0; 16];
+            link[0] = 0xfe;
+            link[1] = 0x80;
+            route6Line(mut t, borrow link, 64, borrow none, 256, RTF_UP, borrow f.name);
+            break;
+        }
+    }
+    unsafe {
+        kfree(ifs as *mut void);
+        kfree(routes as *mut void);
+    }
+    return 0;
+}
+
+/// Linux's RTF_* (uapi/linux/route.h, ipv6_route.h).
+const RTF_UP: u64 = 1;
+const RTF_GATEWAY: u64 = 2;
+const RTF_HOST: u64 = 4;
+const RTF_DEFAULT: u64 = 0x10000;
+const RTF_ADDRCONF: u64 = 0x40000;
+const RTF_EXPIRES: u64 = 0x400000;
+
+fn route6Line(
+    t: borrow mut Text, dst: borrow [u8; 16], prefix: u8, gateway: borrow [u8; 16], metric: u64, flags: u64,
+    name: borrow [u8; 8],
+) {
+    let none: [u8; 16] = [0; 16];
+    var lb: [u8; 256] = [0; 256];
+    var l = TextWriter.create(mut lb[..]);
+    hex16(mut l, dst);
+    l.byte(32);
+    l.hex(prefix as u64, 2);
+    l.byte(32);
+    hex16(mut l, borrow none);
+    l.text(" 00 ");
+    hex16(mut l, gateway);
+    let columns: [u64; 4] = [metric, 0, 0, flags];
+    for (k in 0..4usize) {
+        l.byte(32);
+        l.hex(columns[k], 8);
+    }
+    l.byte(32);
+    field(mut l, cName(name[..]), 8, false);
+    l.byte(10);
+    append(mut t, borrow l);
 }
 
 /// procnet.h's procnet_render: file `f` into a buffer that starts at a page and doubles as the text needs, up to
@@ -637,6 +781,8 @@ unsafe fn render(f: u32, out: *mut *mut CChar) -> i32 {
         rc = renderUdp(mut t, COSMO_AF_INET6);
     } else if (f == PROCNET_IF_INET6) {
         rc = renderIfInet6(mut t);
+    } else if (f == PROCNET_IPV6_ROUTE) {
+        rc = renderIpv6Route(mut t);
     } else {
         rc = -ENOENT;
     }

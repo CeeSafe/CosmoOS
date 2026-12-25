@@ -109,7 +109,7 @@ extern "C" {
     @cvalue("COSMO_BLKCTL_BOOT")
     const FLAG_BOOT: u32 = 4;
     @cvalue("COSMO_NETCTL_VERSION")
-    const NETCTL_VERSION: u16 = 9;
+    const NETCTL_VERSION: u16 = 10;
     @cvalue("COSMO_NETCTL_IPV4_SET")
     const NETCTL_IPV4_SET: u16 = 6;
     @cvalue("COSMO_NETCTL_IF_LOOPBACK")
@@ -117,7 +117,7 @@ extern "C" {
     @cvalue("COSMO_NETCTL_IF_TAP")
     const IF_TAP: u32 = 8;
     @cvalue("COSMO_NETCTL_SNAPSHOT_MAX")
-    const SNAPSHOT_MAX: usize = 37888;
+    const SNAPSHOT_MAX: usize = 41436;
     // The snapshot's records, walked by size as ip.c walks them: each section's header holds its count at byte 2
     // (the filter section's rules at 2, its guests at 4).
     @cvalue("sizeof(struct cosmo_netctl_list)")
@@ -192,7 +192,7 @@ struct State {
     user: [u8; 65537];
     net: [u8; 65537];
     keys: [u8; 65537];
-    snap: [u8; 37888];
+    snap: [u8; 41436];
     cmd: cosmo_netctl_ipv4;
     status: i32;
     ifsAt: usize;
@@ -221,7 +221,7 @@ static mut STATE: State = State {
     user: [0; 65537],
     net: [0; 65537],
     keys: [0; 65537],
-    snap: [0; 37888],
+    snap: [0; 41436],
     cmd: cosmo_netctl_ipv4 { version: 0, op: 0, ifname: [0; 16], addr: 0, gateway: 0, prefix: 0, reserved: [0; 3] },
     status: 0,
     ifsAt: 0,
@@ -763,7 +763,7 @@ unsafe fn loadIfs() -> bool {
         return false;
     }
     let s = st();
-    let n = read(fd, borrow mut s.snap as *mut [u8; 37888] as *mut void, SNAPSHOT_MAX);
+    let n = read(fd, borrow mut s.snap as *mut [u8; 41436] as *mut void, SNAPSHOT_MAX);
     let _ = close(fd);
     if (n < 0) {
         return false;
@@ -880,7 +880,7 @@ fn macOf(s: Slice<u8>, mac: borrow mut [u8; 6]) -> bool {
 unsafe fn ifRec(i: usize) -> Slice<static, u8> {
     let s = st();
     let at = s.ifsAt + i * SZ_IF;
-    return Slice.fromRaw((borrow s.snap as *[u8; 37888] as *u8).add(at), SZ_IF);
+    return Slice.fromRaw((borrow s.snap as *[u8; 41436] as *u8).add(at), SZ_IF);
 }
 
 /// The interface an ethernets entry names: by `match.macaddress`, or by its id as the interface's name; -1 for none.

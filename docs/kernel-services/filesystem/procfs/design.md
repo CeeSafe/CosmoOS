@@ -46,7 +46,7 @@ variant, part and revision from MIDR_EL1. Every CPU is described by the
 boot CPU's identification (`arch_cpu_info`).
 
 Shell completeness S1 adds a directory of them, `/proc/net`: `dev`,
-`route`, `arp`, `tcp`, `tcp6`, `udp`, `udp6` and `if_inet6`, which
+`route`, `arp`, `tcp`, `tcp6`, `udp`, `udp6`, `if_inet6` and `ipv6_route`, which
 BusyBox's `ifconfig`, `route`, `netstat` and `arp` open. The same bar
 applies -- each is opened by a program here, in Linux's format -- and
 the list is again one array, the network stack's `procnet_names`. procfs
@@ -75,7 +75,7 @@ is readable by anything.
   /proc/self             a link to the reader's own directory
   /proc/meminfo, stat, loadavg, uptime, mounts, version, cpuinfo, filesystems
                          the system files (P4)
-  /proc/net/dev, route, arp, tcp, tcp6, udp, udp6, if_inet6
+  /proc/net/dev, route, arp, tcp, tcp6, udp, udp6, if_inet6, ipv6_route
                          the network stack's tables (P4, shell completeness S1)
   /proc/sys/...          the few settings programs read before they start
 ```

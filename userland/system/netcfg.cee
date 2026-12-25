@@ -3,7 +3,7 @@
 //
 //   netcfg [--wait SECONDS] [--resolv PATH] [--hostname PATH]   write PATH (/etc/resolv.conf)
 //   netcfg --watch [SECONDS]                                    and again whenever the leases say something else
-//   netcfg show                                                 print each lease
+//   netcfg show                                                 print each lease, and each router's name server
 //
 // The kernel's DHCP client (docs/kernel-services/network/design.md, "The DHCP client") holds each interface's lease;
 // /dev/net/tapctl's snapshot lists them in its lease section (version 7). /etc/rc runs `netcfg` once the system is up:
@@ -12,6 +12,9 @@
 // server the leases name: musl's resolver reads that file, and uses the first three. The file is written beside the
 // target and renamed over it, so a reader never sees half of it. No lease with a DNS server leaves the file as it was
 // (exit 1).
+//
+// An IPv6 router names servers too (RFC 8106; the snapshot's last section, version 10). They come after the leases',
+// one with a link-local address with the interface it is on, as musl reads it. musl uses the first three of the file.
 //
 // A lease that names the machine (DHCP option 12, netctl version 8; shell completeness S1) also names it here: the
 // first held lease's name is written to /etc/hostname, the same way, and set with sethostname. /etc/rc applies
@@ -38,11 +41,14 @@ extern "C" {
     fn cosmo_sleep_ns(ns: u64) -> isize;
 }
 
-@header("string.h")
+@header("string.h", "arpa/inet.h")
 extern "C" {
     @effects()
     fn strlen(s: *CChar) -> usize;
     fn strerror(err: i32) -> *mut CChar;
+    @cvalue("AF_INET6")
+    const AF_INET6: i32 = 10;
+    fn inet_ntop(family: i32, from: *void, text: *mut CChar, size: u32) -> *CChar;
 }
 
 @header("uapi/cosmo/netctl.h")
@@ -62,9 +68,16 @@ extern "C" {
         remaining_ms: u32;
         hostname: [u8; 64];
     }
+    struct cosmo_netctl_dns6 {
+        ifname: [u8; 8];
+        addr: [u8; 16];
+        expires_ms: u32;
+    }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 9;
-    @cvalue("COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_DNS == 3 && COSMO_NETCTL_MAX_LEASES == 4")
+    const VERSION: u16 = 10;
+    @cvalue(
+        "COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_DNS == 3 && COSMO_NETCTL_MAX_LEASES == 4 && COSMO_NETCTL_MAX_DNS6 == 4",
+    )
     const BOUNDS: bool = true;
     @cvalue("sizeof(struct cosmo_netctl_rule)")
     const RULE: usize = 12;
@@ -78,6 +91,22 @@ extern "C" {
     const FLOW: usize = 32;
     @cvalue("sizeof(struct cosmo_netctl_lease)")
     const LEASE: usize = 128;
+    @cvalue("sizeof(struct cosmo_netctl_if)")
+    const IF: usize = 120;
+    @cvalue("sizeof(struct cosmo_netctl_route)")
+    const ROUTE: usize = 32;
+    @cvalue("sizeof(struct cosmo_netctl_neigh)")
+    const NEIGH: usize = 20;
+    @cvalue("sizeof(struct cosmo_netctl_filter6)")
+    const FILTER6: usize = 48;
+    @cvalue("sizeof(struct cosmo_netctl_flow6)")
+    const FLOW6: usize = 44;
+    @cvalue("sizeof(struct cosmo_netctl_addr6)")
+    const ADDR6: usize = 36;
+    @cvalue("sizeof(struct cosmo_netctl_route6)")
+    const ROUTE6: usize = 48;
+    @cvalue("sizeof(struct cosmo_netctl_neigh6)")
+    const NEIGH6: usize = 32;
     @cvalue("COSMO_NETCTL_DHCP_BOUND")
     const BOUND: u8 = 4;
     @cvalue("COSMO_NETCTL_DHCP_REBINDING")
@@ -86,14 +115,16 @@ extern "C" {
 
 const LEASES_MAX: usize = 4;
 const DNS_MAX: usize = 3;
+const DNS6_MAX: usize = 4;
 const FOREVER: u32 = 0xffffffff;
 const STATES: [StringView; 7] = ["?", "init", "selecting", "requesting", "bound", "renewing", "rebinding"];
 
 static mut SNAPSHOT: [u64; 8192] = [0; 8192]; // as words: the records in it are aligned to four bytes
 
-/// What the leases ask for: the text of resolv.conf and how many servers it names, and the machine's name.
+/// What the leases and the routers ask for: the text of resolv.conf and how many servers it names, and the machine's
+/// name.
 struct Wanted {
-    text: [u8; 512];
+    text: [u8; 768]; // the comment, twelve servers of the leases' and four with IPv6 addresses
     length: usize;
     servers: usize;
     name: [u8; 64];
@@ -101,7 +132,7 @@ struct Wanted {
 }
 
 @constant
-fn nothing() -> Wanted => Wanted { text: [0; 512], length: 0, servers: 0, name: [0; 64], from: [0; 8] };
+fn nothing() -> Wanted => Wanted { text: [0; 768], length: 0, servers: 0, name: [0; 64], from: [0; 8] };
 
 /// The bytes of a name in a record: up to its zero, or all of them.
 fn cName(name: Slice<u8>) -> Slice<u8> {
@@ -158,41 +189,99 @@ unsafe fn bytes() -> *u8 => borrow SNAPSHOT[0] as *u64 as *u8;
 /// Safety: as bytes, and `at` is inside it.
 unsafe fn half(at: usize) -> usize => bytes().add(at).read() as usize | (bytes().add(at + 1).read() as usize) << 8;
 
-/// Reads the snapshot and walks to its lease section, every count checked against the bytes read before it is trusted:
-/// how many leases, and where the first is; or -1, said.
+/// Where the leases and the routers' name servers start in the snapshot, and how many there are of each.
+struct Found {
+    leases: usize;
+    nleases: usize;
+    servers: usize;
+    nservers: usize;
+}
+
+/// The section at `from`, of a header of `head` bytes and records of `size`: where the next one starts. Past the end of
+/// any snapshot when this one of `n` bytes ends before that, or the version is another.
+/// Safety: as half.
+unsafe fn past(n: usize, from: usize, head: usize, size: usize) -> usize {
+    if (n < from + head || half(from) != VERSION as usize) {
+        return PAST;
+    }
+    let next = from + head + half(from + 2) * size;
+    return if (next > n) PAST else next;
+}
+
+const PAST: usize = 65536;
+
+/// Reads the snapshot and walks to its lease section and its last, every count checked against the bytes read before
+/// it is trusted; null, said, when it could not.
 /// Safety: one thread.
-unsafe fn readLeases(first: borrow mut usize) -> isize {
+unsafe fn read() -> Found? {
     let device = "/dev/net/tapctl\0";
     let fd = cosmo_open(device.ptr as *CChar, O_RDONLY, 0);
     if (fd < 0) {
         complain("cannot open ", device.bytes()[..device.length - 1], fd);
-        return -1;
+        return null;
     }
     let got = cosmo_read(truncate<i32>(fd), borrow mut SNAPSHOT[0] as *mut u64 as *mut void, 65536);
     let _ = cosmo_close(truncate<i32>(fd));
     if (got < 0) {
         complain("reading ", device.bytes()[..device.length - 1], got);
-        return -1;
+        return null;
     }
     let n = truncate<usize>(got);
     if (n >= 4 && half(0) != VERSION as usize) {
         complain("the snapshot's version is not this netcfg's", "".bytes(), 0);
-        return -1;
+        return null;
     }
-    // The header and its rules; the filter's, its guests and rules; the flows'; the leases'.
-    var at: usize = if (n >= 4) 4 + half(2) * RULE else n;
-    at += if (n >= at + 8) 8 + half(at + 4) * GUEST + half(at + 2) * FILTER_RULE else 65536;
-    at += if (n >= at + FLOWS_HEAD) FLOWS_HEAD + half(at + 2) * FLOW else 65536;
-    if (n < at + 8 || half(at) != VERSION as usize || half(at + 2) > LEASES_MAX || n < at + 8 + half(at + 2) * LEASE) {
-        complain("the snapshot is shorter than its counts say", "".bytes(), 0);
-        return -1;
+    // The forwards; the filter's guests and rules; the flows; the leases; the interfaces, routes and neighbours; the
+    // IPv6 rules and flows; IPv6's addresses, routes and neighbours, and its name servers.
+    let filter = past(n, 0, 4, RULE);
+    let guests = if (n >= filter + 8) half(filter + 4) * GUEST else 0;
+    let flows = past(n, filter, 8, FILTER_RULE) + guests;
+    let leases = past(n, flows, FLOWS_HEAD, FLOW);
+    let ifs = past(n, leases, 8, LEASE);
+    let six = past(n, past(n, past(n, ifs, 8, IF), 8, ROUTE), 8, NEIGH);
+    let flows6 = if (n >= six + 8) half(six + 4) * FLOW6 else 0;
+    let net6 = past(n, six, 8, FILTER6) + flows6;
+    var found = Found { leases: leases + 8, nleases: 0, servers: 0, nservers: 0 };
+    if (n >= net6 + 12 && half(net6) == VERSION as usize && half(leases + 2) <= LEASES_MAX) {
+        found.nleases = half(leases + 2);
+        found.servers = net6 + 12 + half(net6 + 2) * ADDR6 + half(net6 + 4) * ROUTE6 + half(net6 + 6) * NEIGH6;
+        found.nservers = half(net6 + 8);
+        if (found.nservers <= DNS6_MAX && found.servers + found.nservers * layoutOf<cosmo_netctl_dns6>().size <= n) {
+            return found;
+        }
     }
-    first = at + 8;
-    return truncate<isize>(half(at + 2));
+    complain("the snapshot is shorter than its counts say", "".bytes(), 0);
+    return null;
 }
 
-/// Safety: readLeases found more than `i` from `first` on.
-unsafe fn lease(first: usize, i: usize) -> *cosmo_netctl_lease => bytes().add(first + i * LEASE) as *cosmo_netctl_lease;
+/// Safety: `f` is read's, with more than `i` servers.
+unsafe fn server(f: borrow Found, i: usize) -> *cosmo_netctl_dns6 =>
+    bytes().add(f.servers + i * layoutOf<cosmo_netctl_dns6>().size) as *cosmo_netctl_dns6;
+
+/// An IPv6 address; the C library reads its sixteen bytes and writes `text` alone.
+/// Safety: any.
+fn colons(w: borrow mut TextWriter, a: borrow [u8; 16]) {
+    var text: [u8; 46] = [0; 46];
+    unsafe {
+        let p = borrow mut text[0] as *mut u8 as *mut CChar;
+        if (!inet_ntop(AF_INET6, borrow a[0] as *u8 as *void, p, 46).isNull()) {
+            w.bytes(string(p as *CChar));
+        }
+    }
+}
+
+/// "ADDRESS", or "ADDRESS%INTERFACE" for one that means something on its link alone.
+fn serverText(w: borrow mut TextWriter, s: borrow cosmo_netctl_dns6) {
+    colons(mut w, borrow s.addr);
+    if (s.addr[0] == 0xfe && (s.addr[1] & 0xc0) == 0x80) {
+        w.text("%");
+        w.bytes(cName(s.ifname[..]));
+    }
+}
+
+/// Safety: `f` is read's, with more than `i` leases.
+unsafe fn lease(f: borrow Found, i: usize) -> *cosmo_netctl_lease =>
+    bytes().add(f.leases + i * LEASE) as *cosmo_netctl_lease;
 
 fn held(l: borrow cosmo_netctl_lease) -> bool => l.state >= BOUND && l.state <= REBINDING;
 
@@ -258,15 +347,15 @@ fn among(seen: Slice<u32>, a: u32) -> bool {
     return found;
 }
 
-/// What the held leases among `n` say, each server once.
-/// Safety: readLeases gave `first` and `n`.
-unsafe fn wantedOf(first: usize, n: usize) -> Wanted {
+/// What the held leases say, each server once, and then the routers.
+/// Safety: `f` is read's.
+unsafe fn wantedOf(f: borrow Found) -> Wanted {
     var want = nothing();
     var seen: [u32; 12] = [0; 12];
     var w = TextWriter.create(mut want.text[..]);
     w.text("# written by netcfg from the DHCP lease\n");
-    for (i in 0..n) {
-        let l = Ptr.toBorrow(lease(first, i));
+    for (i in 0..f.nleases) {
+        let l = Ptr.toBorrow(lease(f, i));
         if (!held(l)) {
             continue;
         }
@@ -284,6 +373,12 @@ unsafe fn wantedOf(first: usize, n: usize) -> Wanted {
                 w.text("\n");
             }
         }
+    }
+    for (i in 0..f.nservers) {
+        w.text("nameserver ");
+        serverText(mut w, Ptr.toBorrow(server(f, i)));
+        w.text("\n");
+        want.servers += 1;
     }
     want.length = w.length();
     return want;
@@ -383,17 +478,23 @@ unsafe fn applyServers(want: borrow Wanted, path: *CChar, tail: StringView) -> b
 
 /// Safety: one thread.
 unsafe fn showAll() -> i32 {
-    var first: usize = 0;
-    let n = readLeases(mut first);
-    if (n < 0) {
-        return 1;
-    }
-    if (n == 0) {
+    let f = read() ?? { return 1; };
+    if (f.nleases == 0) {
         let none = "netcfg: no DHCP clients (every interface is configured otherwise)\n";
         let _ = cosmo_write(1, none.ptr as *void, none.length);
     }
-    for (i in 0..truncate<usize>(n)) {
-        show(Ptr.toBorrow(lease(first, i)));
+    for (i in 0..f.nleases) {
+        show(Ptr.toBorrow(lease(borrow f, i)));
+    }
+    for (i in 0..f.nservers) {
+        let s = Ptr.toBorrow(server(borrow f, i));
+        var out: [u8; 512] = [0; 512];
+        var w = TextWriter.create(mut out[..511]);
+        w.bytes(cName(s.ifname[..]));
+        w.text(": a router's dns ");
+        serverText(mut w, s);
+        let n = w.length();
+        put(1, mut out, n);
     }
     return 0;
 }
@@ -402,18 +503,13 @@ unsafe fn showAll() -> i32 {
 /// otherwise) there is nothing to wait for. Then writes both files.
 /// Safety: the paths are strings; one thread.
 unsafe fn once(waitS: u32, resolv: *CChar, hostname: *CChar) -> i32 {
-    var first: usize = 0;
-    var n: usize = 0;
+    var f = Found { leases: 0, nleases: 0, servers: 0, nservers: 0 };
     var tries: u32 = 0;
     loop {
-        let r = readLeases(mut first);
-        if (r < 0) {
-            return 1;
-        }
-        n = truncate<usize>(r);
+        f = read() ?? { return 1; };
         var all = true;
-        for (i in 0..n) {
-            all = all && held(Ptr.toBorrow(lease(first, i)));
+        for (i in 0..f.nleases) {
+            all = all && held(Ptr.toBorrow(lease(borrow f, i)));
         }
         if (all || tries >= waitS * 10) {
             break;
@@ -421,16 +517,16 @@ unsafe fn once(waitS: u32, resolv: *CChar, hostname: *CChar) -> i32 {
         tries += 1;
         let _ = cosmo_sleep_ns(100_000_000);
     }
-    let want = wantedOf(first, n);
+    let want = wantedOf(borrow f);
     let named = applyName(borrow want, hostname, ".netcfg");
-    for (i in 0..n) {
-        let l = Ptr.toBorrow(lease(first, i));
+    for (i in 0..f.nleases) {
+        let l = Ptr.toBorrow(lease(borrow f, i));
         if (held(l)) {
             show(l);
         }
     }
     if (want.servers == 0) {
-        complain("no lease names a DNS server; left as it was: ", string(resolv), 0);
+        complain("no lease and no router names a DNS server; left as it was: ", string(resolv), 0);
         return 1;
     }
     return if (applyServers(borrow want, resolv, ".netcfg") && named) 0 else 1;
@@ -445,8 +541,8 @@ unsafe fn holds(path: *CChar, text: Slice<u8>) -> bool {
     if (fd < 0) {
         return false;
     }
-    var now: [u8; 512] = [0; 512];
-    let n = cosmo_read(truncate<i32>(fd), borrow mut now[0] as *mut u8 as *mut void, 512);
+    var now: [u8; 768] = [0; 768];
+    let n = cosmo_read(truncate<i32>(fd), borrow mut now[0] as *mut u8 as *mut void, 768);
     let _ = cosmo_close(truncate<i32>(fd));
     return n >= 0 && same(now[..truncate<usize>(n)], text);
 }
@@ -457,12 +553,8 @@ unsafe fn holds(path: *CChar, text: Slice<u8>) -> bool {
 unsafe fn watch(everyS: u32, resolv: *CChar, hostname: *CChar) -> i32 {
     var last = nothing();
     loop {
-        var first: usize = 0;
-        let n = readLeases(mut first);
-        if (n < 0) {
-            return 1; // said; the service starts again
-        }
-        let want = wantedOf(first, truncate<usize>(n));
+        let f = read() ?? { return 1; }; // said; the service starts again
+        let want = wantedOf(borrow f);
         if (want.servers != 0 && !same(want.text[..want.length], last.text[..last.length]) &&
             (holds(resolv, want.text[..want.length]) || applyServers(borrow want, resolv, ".netcfg-watch"))) {
             last.text = want.text;

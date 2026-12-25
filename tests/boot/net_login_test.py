@@ -91,6 +91,12 @@ Exit 0 PASS, 1 FAIL.
      `mount /dev/sda1 /media` finds the type; a 3 MB file is read by its
      long name in either case and its SHA-256 is right; writes are refused,
      and so is umount while a shell is in it.
+  n. IPv6 (NET-10), on the net boot, after g: slirp's router gives eth0 an
+     address, its network and a default route (`ip -6 a`, `ip -6 r`,
+     /proc/net/if_inet6, ipv6_route); wget fetches the 1 MiB file from
+     [fec0::2], slirp's alias for this host's ::1, when this host has one;
+     an address and a route are given and taken by hand, and what the router
+     gave goes with `ip -6 addr auto off` and comes back with `on`.
 """
 
 import argparse
@@ -530,15 +536,15 @@ def stage_inspect(b, results):
     need(out, r"^default via 10\.0\.2\.2 dev eth0 proto dhcp src 10\.0\.2\.15$", "ip r: the default route")
     need(out, r"^10\.0\.2\.0/24 dev eth0 proto kernel scope link src 10\.0\.2\.15$", "ip r: the subnet")
     out = b.run("ip -6 r")
-    # IPv6 routes the link through the default interface alone (ipv6_route);
-    # eth1 is up too, and must not be listed.
+    # Link-local destinations go by the default interface alone (ipv6_route);
+    # eth1 is up too, and its own link must not be listed.
     need(out, r"^fe80::/64 dev eth0 proto kernel metric 256 pref medium$", "ip -6 r: eth0's link-local route")
-    if "dev eth1" in out:
-        raise Fail(f"ip -6 r lists eth1, which IPv6 never routes through: {out!r}")
+    if "fe80::/64 dev eth1" in out:
+        raise Fail(f"ip -6 r lists eth1's link, which IPv6 never routes through: {out!r}")
     out = b.run("ip neigh")
     gw_mac = need(out, r"^10\.0\.2\.2 dev eth0 lladdr ([0-9a-f:]{17}) REACHABLE$", "ip neigh: the gateway").group(1)
     out = b.status("ip addr add 10.0.2.99/24 dev eth0", "ip-add")
-    need(out, r"this ip only shows", "ip refusing a change")
+    need(out, r"this ip changes only IPv6", "ip refusing a change of IPv4's")
     need(out, r"^ip-add=2$", "ip addr add's status")
     results.append(f"g. ip: eth0 10.0.2.15/24 dynamic, {MAC}, fe80::5054:ff:fec0:5f05; default via 10.0.2.2 "
                    f"proto dhcp; neigh 10.0.2.2 {gw_mac}; ip addr add refused")
@@ -681,6 +687,61 @@ def stage_inspect(b, results):
     results.append("g. routes: add -net by a gateway and -host by a link (EPERM without PRIV_NET; EEXIST, ENETUNREACH "
                    "and ESRCH), route -n and ip r list them; a host route through a host that is not there stops the "
                    "gateway's ping, route del brings it back; default taken away and added again")
+
+
+def stage_ipv6(b, results, www):
+    """n: IPv6 from slirp's router (NET-10): an address in its network, the
+    default route and the neighbour, a file over it where this host has IPv6
+    itself, and an address, a route and listening to routers by hand."""
+    addr = "fec0::5054:ff:fec0:5f05"
+    out = b.run("ip -6 a show eth0")
+    need(out, rf"^    inet6 {addr}/64 scope site dynamic mngtmpaddr$", "ip -6 a: an address from the router")
+    need(out, r"^       valid_lft \d+sec preferred_lft \d+sec$", "ip -6 a: its lifetimes")
+    out = b.run("ip -6 r")
+    need(out, r"^default via fe80::2 dev eth0 proto ra metric 1024 expires \d+sec pref medium$", "ip -6 r: the router")
+    need(out, r"^fec0::/64 dev eth0 proto kernel metric 256 expires \d+sec pref medium$", "ip -6 r: its network")
+    out = b.run("cat /proc/net/if_inet6 /proc/net/ipv6_route")
+    need(out, r"^fec0000000000000505400fffec05f05 02 40 40 00     eth0$", "/proc/net/if_inet6")
+    need(out, r"^0{32} 00 0{32} 00 fe80000000000000000000000000000[12] 00000400 00000000 00000000 00450003     eth0$",
+         "/proc/net/ipv6_route")
+
+    class V6(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    handler = lambda *a, **k: QuietHandler(*a, directory=www, **k)  # noqa: E731
+    said = "not fetched over: this host has no IPv6"
+    try:
+        srv = V6(("::1", 0), handler)
+    except OSError:
+        srv = None
+    if srv is not None:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with open(os.path.join(www, "blob.bin"), "rb") as f:
+            want = hashlib.sha256(f.read()).hexdigest()
+        out = b.status(f"wget -q -O /tmp/blob6.bin 'http://[fec0::2]:{srv.server_port}/blob.bin'", "wget6")
+        need(out, r"^wget6=0$", "wget's status over IPv6")
+        need(b.run("sha256sum /tmp/blob6.bin; ip -6 n"), rf"^{want} ", "the file's SHA-256 over IPv6")
+        srv.shutdown()
+        said = f"1 MiB from [fec0::2], SHA-256 {want[:16]}... matches"
+
+    out = b.status("ip addr add 2001:db8:77::5/64 dev eth0 && ip route add 2001:db8:78::/48 via 2001:db8:77::1", "ip6-add")
+    need(out, r"^ip6-add=0$", "an address and a route by hand")
+    out = b.run("sleep 2; ip -6 a; ip -6 r")
+    need(out, r"^    inet6 2001:db8:77::5/64 scope global$", "the address given by hand, used")
+    need(out, r"^2001:db8:78::/48 via 2001:db8:77::1 dev eth0 proto static metric 1024 pref medium$", "the route by hand")
+    out = b.status("ip -6 addr auto off dev eth0", "ip6-off")
+    need(out, r"^ip6-off=0$", "an interface told not to listen to routers")
+    out = b.run("ip -6 a show eth0; ip -6 r show eth0")
+    if "fec0::" in out or "via fe80::2" in out or "2001:db8:77::5" not in out:
+        raise Fail(f"what the router gave did not go, or what a hand gave did: {out!r}")
+    out = b.status("ip route del 2001:db8:78::/48 && ip addr del 2001:db8:77::5 dev eth0 && ip -6 addr auto on dev eth0", "ip6-back")
+    need(out, r"^ip6-back=0$", "it all undone")
+    out = b.run("sleep 4; ip -6 a show eth0; ip -6 r")
+    need(out, rf"^    inet6 {addr}/64 scope site dynamic mngtmpaddr$", "the router heard again")
+    if "2001:db8" in out:
+        raise Fail(f"an address or a route stayed: {out!r}")
+    results.append(f"n. IPv6: {addr}/64 and the default route from slirp's router; {said}; an address and a route by hand, "
+                   "and listening turned off and on")
 
 
 def stage_processes(b, results):
@@ -1184,6 +1245,7 @@ def stage_net(args, results, inst):
         console_jobs(b, results)
         stage_ssh(args, results, b, ssh_port)
         stage_inspect(b, results)
+        stage_ipv6(b, results, www)
         stage_processes(b, results)
         stage_ownership(b, results)
         stage_accounts(work, ssh_port, b)

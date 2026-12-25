@@ -877,6 +877,7 @@ static const struct selftest tests[] = {
     { "net-output",      selftest_net_output },
     { "net-firewall6",   selftest_net_firewall6 },
     { "net-icmp6",       selftest_net_icmp6 },
+    { "net-addr6",       selftest_net_addr6 },
     { "net-tcpverdict",  selftest_net_tcpverdict },
     { "net-fragments",   selftest_net_fragments },
     { "net-second-nic",  selftest_net_second_nic },

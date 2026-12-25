@@ -244,7 +244,7 @@ static void test_lists(void)
     for (unsigned i = 0; i < 8; i++) {
         g_snap[g_heads[i]]++;
         EXPECT(vmctl("filter list") == 1 && g_out[0] == '\0' && g_err[0] != '\0');
-        EXPECT(i != 0 || strcmp(g_err, "vmctl: snapshot version 10, this vmctl speaks 9\n") == 0);
+        EXPECT(i != 0 || strcmp(g_err, "vmctl: snapshot version 11, this vmctl speaks 10\n") == 0);
         g_snap[g_heads[i]]--;
         g_snap[g_heads[i] + 3]++;
         EXPECT(vmctl("filter list") == 1 && g_out[0] == '\0');

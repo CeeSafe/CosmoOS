@@ -125,7 +125,7 @@ extern "C" {
         dst: [u8; 16];
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 9;
+    const VERSION: u16 = 10;
     @cvalue("COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_NAT_FLOWS + COSMO_NETCTL_MAX_FW_FLOWS <= 640")
     const BOUNDS: bool = true;
     @cvalue("sizeof(struct cosmo_netctl_flow_list)")

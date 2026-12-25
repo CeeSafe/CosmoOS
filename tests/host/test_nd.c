@@ -40,8 +40,15 @@
 /* nd.cee's counter, which ipv6.c reads for ip_stats.nd_pending_dropped (no header declares it). */
 uint64_t nd_pending_count(void);
 
-/* The digest of the C (nd.c, 2026-11-03), which the CeeSafe port gives. */
-#define ND_DIGEST 0xc4e59aaf81eb00c3ull
+/* addr6.cee (test_addr6.c): this host has the link-local addresses alone here. */
+uint32_t addr6_target(uint32_t index, const struct in6_addr *target);
+uint32_t addr6_target(uint32_t index, const struct in6_addr *target) { (void)index; (void)target; return 0; }
+void addr6_conflict(uint32_t index, const struct in6_addr *target);
+void addr6_conflict(uint32_t index, const struct in6_addr *target) { (void)index; (void)target; }
+
+/* The digest of the C (nd.c, 2026-11-03) was 0xc4e59aaf81eb00c3; this since who has an address answers one who asks
+ * whether it is free (2026-12-23), and without that it still gives the C's. */
+#define ND_DIGEST 0x4d08cf945a784328ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B000Full
 #define NIFS 3u

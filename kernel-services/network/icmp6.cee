@@ -79,6 +79,8 @@ extern "C" {
         proto: u8,
         hoplimit: u8,
     ) -> i32;
+    /// addr6.cee: a router's advertisement.
+    fn addr6_input_advertisement(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     /// udp.cee: whether a socket is bound to `local`, and connected to nobody else than `remote`.
     fn udp_has_socket(local: *netaddr, remote: *netaddr) -> bool;
 }
@@ -95,6 +97,7 @@ const ICMPV6_TIME_EXCEEDED: u8 = 3;
 const ICMPV6_PARAM_PROBLEM: u8 = 4;
 const ICMPV6_ECHO: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
+const ICMPV6_RA: u8 = 134;
 const ICMPV6_NS: u8 = 135;
 const ICMPV6_NA: u8 = 136;
 /// Destination unreachable's codes (RFC 4443 §3.1).
@@ -431,6 +434,8 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
         nd_input_ns(nif, m, ip6);
     } else if (kind == ICMPV6_NA && h.hoplimit == 255) {
         nd_input_na(nif, m, ip6);
+    } else if (kind == ICMPV6_RA && h.hoplimit == 255) {
+        addr6_input_advertisement(nif, m, ip6);
     } else {
         if (kind == ICMPV6_TOO_BIG) {
             tooBig(m, be32(ic, 4));
