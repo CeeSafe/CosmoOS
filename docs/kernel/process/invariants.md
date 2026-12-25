@@ -226,16 +226,19 @@ reads EOF from a pipe whose only remaining writer was a child that has
 exited but not been reaped. Gap: none.
 
 **P25. Kill is delivered only on the target's own thread, at a
-boundary, and exactly once.** `process_kill` sets `kill_sig` and the
-status under `p->lock` and wakes the thread; the process exits at the
-next `process_check_kill` (system-call entry and exit),
+boundary, and exactly once.** `process_doom_locked` writes the status and
+then, with a release, `kill_sig`, under `p->lock`, and wakes the threads:
+one that sees `kill_sig` reads the status without the lock, and ends the
+process with it. The process exits at the next `process_check_kill` (system-call entry and exit),
 `process_return_to_user` (an interrupt or fault returning to ring 3), or
 `wait_event_killable`/`thread_sleep_ns_killable` returning `-EINTR`. A
 second kill, or a kill of an exiting or exited process, changes nothing.
 The status is `128 + sig`. Check: `process-spawn` (`init --block` in a
 console read dies with 143 within 2 s; `init --spin` dies with 137 at
 a timer tick); `init --selftest` (a `cat` blocked on a pipe dies with
-137). Gap: no test kills a process blocked in a socket wait or a sleep.
+137); `tools/kill-status-probe.py` (the two writes 1 ms apart: `lxtrace`
+finds 137 each time, and a clean exit with the old order). Gap: no test
+kills a process blocked in a socket wait or a sleep.
 
 **P26. `kill` honours credentials and validates its arguments.** Signal
 numbers outside `1..31` and pids `<= 0` are `-EINVAL`, an unknown pid

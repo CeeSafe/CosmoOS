@@ -6585,3 +6585,11 @@ the flush is the host's `fsync`. In the same seconds three CPUs had no timer
 tick for 1.9 s, all at once, in `idle`, which a guest cannot do to itself.
 Attributed: the runner's disk and CPU, not the PR, which changes neither
 blocks nor DMA. Not widened: the budget is a thousand times the test's time.
+
+## `lxtrace: FAIL sc2(NR_kill, c, 9) == 0 && next(c) == 9`, x86-64, 2026-12-25
+
+CI, PR #680 (job 160125941171, `build, boot, analyze (x86_64, stress)`): one of 20
+children that count in a loop was killed, and the log has it as `exited with status
+0`. The kernel's own fault, on main too: the kill was marked before the status it
+leaves, and the child, running on another CPU, saw the mark in between. Fixed in
+`kill-status` (SMP-9).

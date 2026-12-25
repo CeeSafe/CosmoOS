@@ -67,10 +67,10 @@ def main() -> int:
                             f"PORTS_CACHE={ROOT / '.cache' / 'ports'}", "image"], stdin=subprocess.DEVNULL, stdout=log,
                            stderr=subprocess.STDOUT, timeout=3600, check=True)
         sys.path.insert(0, str(ROOT / "tests" / "boot"))
-        os.environ["ARCH"] = a.arch
+        os.environ["QEMU_ARCH"] = a.arch
         from install_test import Boot
         boot = Boot("lxmsg", str(tree / "out" / f"{a.arch}-release" / "cosmoos.img"), str(work),
-                    {"ARCH": a.arch, "QEMU_SMP": str(a.smp)}, 300)
+                    {"QEMU_ARCH": a.arch, "QEMU_SMP": str(a.smp)}, 300)
         try:
             boot.wait_prompt("the prompt")
             said = boot.run("/boot/tests/linux/lxmsg")

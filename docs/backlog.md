@@ -356,6 +356,7 @@ Open lines (struck lines are not counted):
 - **SMP-5** nice-to-have, S. `pick_cpu`'s 2:1 tie rotation, and a CPU whose own sleeper expires every tick never balancing as idle.
 - **SMP-6** nice-to-have, M. Lazy FPU switching (deferred by measurement).
 - **SMP-7** correctness, M. x86-64 under QEMU `-accel kvm -cpu host -smp 4`: the machine resets after `serial: console input on IRQ 4`, where the application processors start (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established.
+- ~~**SMP-9** correctness, S. A process that a signal killed was now and then told as one that ended well: the signal was marked before the status, and a thread of the process on another CPU could see the one without the other, and end with status 0. Seen in CI on 2026-12-25 (`lxtrace`, x86-64).~~ Found and done 2026-12-25 ([report](audit/2026-12-25-kill-status-report.md)).
 
 ## Security and isolation
 
