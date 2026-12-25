@@ -38,5 +38,4 @@ full, receive, malformed messages, and the link. Six faults planted in the
 driver, one at a time, each fail it.
 
 - Whole boots with four CPUs under QEMU: x86-64 197.0 s, ARM64 252.7 s. `make host-test` passes.
-- `tools/udp-name-probe.py` and its `--old` pass on x86-64.
 - The analyser has nothing new to say on either architecture.
