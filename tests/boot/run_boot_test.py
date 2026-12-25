@@ -394,6 +394,13 @@ NIC = os.environ.get("QEMU_NIC", "both")
 REQUIRED_MARKERS += [r"^\[ INFO\] module: loaded e1000e 1\.0 "]
 if NIC in ("both", "e1000e"):
     REQUIRED_MARKERS += [r"^\[ INFO\] e1000e: pci:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] is eth[01] \("]
+# So does VMware's (QEMU_NIC=vmxnet3: that NIC alone; drivers/network/README.md).
+REQUIRED_MARKERS += [r"^\[ INFO\] module: loaded vmxnet3 1\.0 "]
+if NIC == "vmxnet3":
+    REQUIRED_MARKERS += [
+        r"^\[ INFO\] vmxnet3: pci:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: revision 1 is eth0, ",
+        r"^\[ INFO\] vmxnet3: eth0: link up, \d+ Mb/s$",
+    ]
 # The xHCI driver loads on every boot; a device enumerates when QEMU was
 # given the controller (QEMU_USB qemu or nec; docs/drivers/usb/).
 USB = os.environ.get("QEMU_USB", "qemu")

@@ -2,7 +2,7 @@
 
 CosmoOS configures its network itself. The kernel's DHCP client asks for
 an address on each interface as the interface comes up (`eth0` is the
-first virtio-net or e1000e NIC); `/etc/rc` then runs `netcfg`, which
+first network adapter); `/etc/rc` then runs `netcfg`, which
 waits for the lease and writes the DNS servers it names to
 `/etc/resolv.conf`. On QEMU's user-mode network the address is always
 `10.0.2.15/24`, the gateway and your computer are `10.0.2.2`, and the DNS

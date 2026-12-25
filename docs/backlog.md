@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 5 | 0 | 1 | 13 | 19 |
+| Drivers and platforms | 6 | 0 | 1 | 13 | 20 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **43** | **20** | **40** | **115** | **218** |
+| **all** | **44** | **20** | **40** | **115** | **219** |
 
 ## Block devices
 
@@ -191,6 +191,7 @@ Open lines (struck lines are not counted):
 - **DRV-25** correctness, S. The NVMe controller answers no command under Ubuntu's QEMU 8.2.2, 10.1.0 and 10.2.1, on both architectures: `Identify Controller failed (-110)`. QEMU's trace shows it completing the command and raising MSI-X vector 0. v1.1.3 does the same; CI's QEMU 10.0.13 does not. Find whether the driver or those builds are at fault.
 - **DRV-26** correctness, S. `netvsc` has run only against a simulated Hyper-V (`tests/host/test_vmbus.c`), and so has `vmbus.cee` since its channels were split out for it: `tools/hyperv-vmbus-test.sh` on a Hyper-V host is the real test of both, and has not been run since.
 - **DRV-27** nice-to-have, M. VMBus: a disk or adapter added to or taken from a running Hyper-V machine (offers and rescinds after boot), protocols before 5.0, and netvsc's offloads, sub-channels and pass-through adapter (docs/drivers/vmbus/design.md).
+- **DRV-28** correctness, M. `vmxnet3` has run only on QEMU's model and against a simulated device (`tests/host/test_vmxnet3.c`): no VMware machine has been tried. Not in it: several queues with receive-side scaling, segmentation and receive offloads, VLAN tags in the descriptor, jumbo frames, wake-on-LAN and INTx (`drivers/network/README.md`).
 
 ## Kernel modules
 

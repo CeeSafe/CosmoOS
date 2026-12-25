@@ -30,11 +30,15 @@ extern "C" {
     }
     public struct mbuf_pkt {
         len: u32;
+        csum_flags: u16;
+        csum_start: u16;
+        csum_offset: u16;
     }
     public struct mbuf {
         next: *mut mbuf;
         data: *mut u8;
         len: u32;
+        flags: u32;
         size: u32;
         pkt: mbuf_pkt;
     }
@@ -62,6 +66,13 @@ extern "C" {
 
 /// netif.h's NETIF_AUTOCONF: a NIC driver's interface, IPv4 from fw_cfg or DHCP at registration.
 public const NETIF_AUTOCONF: u32 = 128;
+/// netif.h's NETIF_CAP_*: the interface finishes the transport checksums the stack leaves it (mbuf_pkt's csum_*), and may
+/// mark what it received as verified.
+public const NETIF_CAP_TXCSUM: u32 = 1;
+public const NETIF_CAP_RXCSUM: u32 = 2;
+/// mbuf.h's M_CSUM_OK, a flag of a received packet, and NET_CSUM_TX, csum_flags' two kinds together.
+public const M_CSUM_OK: u32 = 16;
+public const NET_CSUM_TX: u16 = 3;
 /// mbuf.h's MCLBYTES, and the headroom m_getcl leaves before a cluster's data (NET_HEADROOM).
 public const MCLBYTES: u32 = 2048;
 public const NET_HEADROOM: u32 = 128;

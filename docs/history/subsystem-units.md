@@ -4905,6 +4905,12 @@ See the [history index](README.md).
   - `test_math`; `mathtest` in every boot; `tools/libm-tables.py`.
   - Backlog USR-16 opened.
   - Report: `docs/audit/2026-12-23-math-library-report.md`.
+- **VMware's network adapter** (2026-12-23, `vmxnet3`):
+  - `drivers/network/vmxnet3.cee`, the module `vmxnet3`: one queue each way,
+    transport checksums both ways, a restart after what the device reports.
+  - `test_vmxnet3`; `QEMU_NIC=vmxnet3` boots with that adapter alone.
+  - Backlog DRV-28 opened.
+  - Report: `docs/audit/2026-12-23-vmxnet3-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

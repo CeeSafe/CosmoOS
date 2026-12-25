@@ -1,0 +1,1312 @@
+// vmxnet3.cee - VMware's paravirtual Ethernet (PCI 15ad:07b0), module `vmxnet3` (scripts/cee-gen.py's MODULES;
+// drivers/network/README.md). The adapter ESXi, Workstation and Fusion give a virtual machine unless it is told to
+// have another, on x86-64 and on AArch64; QEMU models it too.
+//
+// The device's interface -- registers, commands, the shared memory's layout, the descriptors and their generation bits,
+// the order of the bring-up -- is taken from the BSDs' drivers: FreeBSD's vmxnet3 (sys/dev/vmware/vmxnet3/if_vmx.c,
+// if_vmxreg.h) and OpenBSD's vmx(4) (sys/dev/pci/if_vmx.c, if_vmxreg.h), both Tsubai Masanari's, ISC licence. The code
+// is this tree's own; each sequence below names the BSD function it follows. Linux's GPL driver was not read.
+//
+// What it does, and no more (its shape is rtl8168.cee's):
+//   - one queue each way and one MSI, which the device masks when it raises it (automask) and the handler unmasks;
+//   - 128 transmit descriptors, each with its own DMA buffer the frame is copied into; 256 receive descriptors with
+//     fixed DMA buffers, each frame copied into a fresh mbuf cluster. The device wants a second receive ring, whose
+//     buffers continue a frame longer than one of the first's: it has 32, and such a frame is dropped (no jumbo
+//     frames, no large receive);
+//   - transport checksums both ways, as virtio_net offers them; no segmentation offload;
+//   - a worker thread that reads the link when the device says it changed (and once a second), takes what an interrupt
+//     may have left in the rings, and restarts the device after a queue error or a hung transmitter;
+//   - no Wake-on-LAN, no receive-side scaling, no VLAN acceleration.
+//
+// Ownership of a descriptor is its generation bit: it is the device's when the bit equals the ring's generation, which
+// both sides flip each time round, so nothing is ever written back. The device answers in completion rings, whose
+// entries carry a generation bit of their own.
+//
+// Memory is coherent DMA from dma_alloc, and no buffer is mapped or unmapped while the device runs. A device's state is
+// one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv,
+// and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h", "kernel/net/cksum.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+    // Finishes a transport checksum in software (cksum.h).
+    @effects()
+    fn m_csum_complete(m: *mut mbuf) -> bool;
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+const VENDOR_VMWARE: u16 = 0x15AD;
+const VMXNET3: u16 = 0x07B0;
+
+// ---- Registers (if_vmxreg.h) ----
+// BAR0 holds what a running queue touches, BAR1 the control registers. An offset here is BAR0's, or BAR1's with BAR1
+// added, so that one pair of accessors serves both.
+
+const BAR1: usize = 0x10000;
+const IMASK0: usize = 0x000; // interrupt 0's mask: 1 masks it
+const TXH0: usize = 0x600;   // queue 0's transmit head
+const RXH1_0: usize = 0x800; // queue 0's receive heads, ring 1 and ring 2
+const RXH2_0: usize = 0xA00;
+const VRRS: usize = BAR1 + 0x000; // device revisions offered, a bit each; written with the one chosen
+const UVRS: usize = BAR1 + 0x008; // the same for the UPT version
+const DSL: usize = BAR1 + 0x010;  // the shared memory's address
+const DSH: usize = BAR1 + 0x018;
+const CMD: usize = BAR1 + 0x020; // a command; reading it gives the command's answer
+const MACL: usize = BAR1 + 0x028;
+const MACH: usize = BAR1 + 0x030;
+const EVENT: usize = BAR1 + 0x040; // a one clears an event
+const GONE: u32 = 0xFFFFFFFF;      // what every register of a device that left the bus reads
+
+const CMD_ENABLE: u32 = 0xCAFE0000;
+const CMD_DISABLE: u32 = 0xCAFE0001;
+const CMD_RESET: u32 = 0xCAFE0002;
+const CMD_SET_RXMODE: u32 = 0xCAFE0003;
+const CMD_SET_FILTER: u32 = 0xCAFE0004;
+const CMD_GET_STATUS: u32 = 0xF00D0000;
+const CMD_GET_LINK: u32 = 0xF00D0002;
+const CMD_GET_MACL: u32 = 0xF00D0003;
+const CMD_GET_MACH: u32 = 0xF00D0004;
+
+const LINK_UP: u32 = 0x1; // GET_LINK's answer, with the speed in Mb/s above bit 16
+
+// ---- The shared memory (struct vmxnet3_driver_shared, vmxnet3_txq_shared, vmxnet3_rxq_shared) ----
+
+const DS_LEN: usize = 720;
+const DS_MAGIC: usize = 0;
+const REV1_MAGIC: u32 = 0xBABEFEE1;
+const DS_VERSION: usize = 8;
+const DRIVER_VERSION: u32 = 0x00010000;
+const DS_GUEST: usize = 12;
+/// VMXNET3_GOS_FREEBSD and VMXNET3_GOS_64BIT, as both BSDs say: this driver uses the device the way theirs do, and there
+/// is no code for CosmoOS.
+const GUEST: u32 = 0x10 | 0x02;
+const DS_REVISION: usize = 16;
+const DS_UPT_VERSION: usize = 20;
+const DS_UPT_FEATURES: usize = 24;
+const UPT_CSUM: u64 = 0x0001; // receive checksums verified
+const DS_QUEUE_SHARED: usize = 40;
+const DS_QUEUE_SHARED_LEN: usize = 52;
+const DS_MTU: usize = 56;
+const DS_NRXSG: usize = 60;    // 16 bits: a received frame's buffers at most
+const DS_NTXQUEUE: usize = 62; // 8 bits, as NRXQUEUE, AUTOMASK, NINTR, EVINTR and MODLEVEL
+const DS_NRXQUEUE: usize = 63;
+const DS_AUTOMASK: usize = 80;
+const DS_NINTR: usize = 81;
+const DS_EVINTR: usize = 82;
+const DS_MODLEVEL: usize = 83;
+const IMOD_ADAPTIVE: u8 = 8;
+const DS_ICTRL: usize = 108;
+const ICTRL_DISABLE_ALL: u32 = 0x01;
+const DS_RXMODE: usize = 120;
+const RXMODE_UCAST: u32 = 0x01;
+const RXMODE_MCAST: u32 = 0x02;
+const RXMODE_BCAST: u32 = 0x04;
+const RXMODE_ALLMULTI: u32 = 0x08;
+const DS_VLAN_FILTER: usize = 136; // a bit per VLAN; VLAN 0 is a frame with a priority and no VLAN
+const DS_EVENT: usize = 696;
+const EVENT_RQERROR: u32 = 0x01;
+const EVENT_TQERROR: u32 = 0x02;
+const EVENT_LINK: u32 = 0x04;
+
+/// A queue's shared part, one for the transmit queue and one for the receive queue after it.
+const QS_LEN: usize = 256;
+const TS_CMD_RING: usize = 16;
+const TS_COMP_RING: usize = 32;
+const TS_CMD_RING_LEN: usize = 56;
+const TS_COMP_RING_LEN: usize = 64;
+const RS_UPDATE_RXHEAD: usize = 0; // 8 bits: the device wants the receive heads written
+const RS_CMD_RING1: usize = 16;
+const RS_CMD_RING2: usize = 24;
+const RS_COMP_RING: usize = 32;
+const RS_CMD_RING1_LEN: usize = 56;
+const RS_CMD_RING2_LEN: usize = 60;
+const RS_COMP_RING_LEN: usize = 64;
+const QS_STOPPED: usize = 80; // 8 bits
+const QS_ERROR: usize = 84;
+
+// ---- Descriptors (16 bytes each) ----
+
+const DESC: usize = 16;
+// Transmit: the address, then two words.
+const TX_LEN_MASK: u32 = 0x00003FFF;
+const TX_GEN: u32 = 0x00004000;
+const TX_CSUM_POS_SHIFT: u32 = 18; // where the checksum goes, from the frame's first byte
+const TX_CSUM_POS_MAX: u32 = 0x3FFF;
+const TX_START_MAX: u32 = 0x3FF; // word 3's low 10 bits: where the summed part starts
+const TX_OM_CSUM: u32 = 2 << 10;
+const TX_EOP: u32 = 0x1000;
+const TX_COMPREQ: u32 = 0x2000;
+// Transmit completion: word 0 has the frame's last descriptor, word 3 the generation.
+const COMP_INDEX: u32 = 0x00000FFF;
+const COMP_GEN: u32 = 0x80000000;
+// Receive: the address, then the length, the buffer's type and the generation.
+const RX_BODY: u32 = 0x00004000; // continues a frame: ring 2's
+const RX_GEN: u32 = 0x80000000;
+// Receive completion, words 0, 2 and 3.
+const RXC_EOP: u32 = 0x00004000;
+const RXC_SOP: u32 = 0x00008000;
+const RXC_QUEUE_SHIFT: u32 = 16; // 0 for ring 1 of queue 0; the number of queues, 1, for its ring 2
+const RXC_QUEUE_MASK: u32 = 0x3FF;
+const RXC_NO_CSUM: u32 = 0x40000000;
+const RXC_LEN_MASK: u32 = 0x00003FFF;
+const RXC_ERROR: u32 = 0x00004000;
+const RXC_CSUM_OK: u32 = 0x00010000;
+const RXC_UDP: u32 = 0x00020000;
+const RXC_TCP: u32 = 0x00040000;
+const RXC_FRAGMENT: u32 = 0x00400000;
+
+// ---- Memory ----
+
+/// Descriptors per ring. The device takes multiples of 32, and a receive completion ring as long as both rings.
+const TX_RING: u32 = 128;
+const RX_RING: u32 = 256;
+const RX_RING2: u32 = 32;
+const RX_COMP: u32 = RX_RING + RX_RING2;
+/// Transmit descriptors handed out at once: one stays free, as in the BSDs.
+const TX_USABLE: u32 = TX_RING - 1;
+/// One allocation for the shared memory and every ring, page aligned (a ring needs 512 bytes).
+const SHARED_OFF: usize = 0;
+const TXQ_OFF: usize = 1024;
+const RXQ_OFF: usize = TXQ_OFF + QS_LEN;
+const TX_OFF: usize = 4096;
+const TX_COMP_OFF: usize = 6144;
+const RX_OFF: usize = 8192;
+const RX2_OFF: usize = 12288;
+const RX_COMP_OFF: usize = 12800;
+const BLOCK: usize = 20480;
+/// A receive buffer as the device sees it: a 1500-byte MTU's frame with a VLAN tag, rounded up. A cluster holds it.
+const RX_BUF: u32 = 1536;
+const TX_MAX: u32 = 1536;
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: usize = 16;
+const RX_CHUNKS: usize = 18; // ring 1's buffers, then ring 2's
+const TX_CHUNKS: usize = 8;
+/// Completions taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const LINK_POLLS: u32 = 10;      // the link read at least this often
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding
+const LINK_WAIT_POLLS: u32 = 10; // probe waits up to a second for the link before registering
+
+/// Why the worker restarts the device.
+const RESET_QUEUE: u32 = 1;
+const RESET_TX_HUNG: u32 = 2;
+const RESET_COMPLETION: u32 = 3;
+
+/// One receive ring's producer: the descriptor given back next, which is the one the device does not have, and the
+/// generation that gives it.
+struct Fill {
+    next: u32;
+    gen: u32;
+}
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is enabled and its rings may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// The device has a link: transmit only then.
+    link: bool;
+    speed: u32;
+    /// The device said the link changed: the worker reads it.
+    linkEvent: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    txProd: u32;
+    txGen: u32;
+    txCons: u32;
+    txUsed: u32;
+    txStalled: u32;
+    txComp: u32;
+    txCompGen: u32;
+    rxFill: [Fill; 2];
+    rxComp: u32;
+    rxCompGen: u32;
+}
+
+/// One device. Everything but the lock's contents is set by probe before the interrupt or the worker can run, and
+/// only read after.
+struct Vmx {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar0: usize;
+    bar1: usize;
+    /// The device was found to be one this driver knows, and may be told to stop.
+    known: bool;
+    revision: u32;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 18];
+    rxDma: [u64; 18];
+    txBuf: [*mut u8; 8];
+    txDma: [u64; 8];
+    vector: i32;
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+// ---- Registers ----
+// tests/host/test_vmxnet3.c runs this driver against a simulated device by taking the place of these two functions.
+
+/// A register's address.
+fn regAt(a: borrow Vmx, off: usize) -> usize => if (off >= BAR1) a.bar1 + (off - BAR1) else a.bar0 + off;
+
+/// A 32-bit register.
+/// Safety: both BARs are mapped by probe before any caller can run and unmapped only after the worker, the interrupt and
+/// the interface are gone; `off` is a register of if_vmxreg.h, inside its BAR's page.
+@context(irq)
+fn rd32(a: borrow Vmx, off: usize) -> u32 => unsafe { (regAt(a, off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Vmx, off: usize, v: u32) {
+    unsafe { (regAt(a, off) as *mut u32).writeVolatile(v); }
+}
+
+/// Gives the device a command and reads its answer. From probe, the worker and remove, never two at once.
+fn command(a: borrow Vmx, cmd: u32) -> u32 {
+    wr32(a, CMD, cmd);
+    return rd32(a, CMD);
+}
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+// ---- The shared memory ----
+
+/// Byte `off` of the block.
+/// Safety: every offset is a constant of this file, or a ring's with a checked index, below BLOCK.
+@context(irq)
+fn at(a: borrow Vmx, off: usize) -> *mut u8 => unsafe { a.block.add(off) };
+
+/// Safety: `at`'s; the offset is aligned for the width.
+@context(irq)
+fn put8(a: borrow Vmx, off: usize, v: u8) {
+    unsafe { at(a, off).writeVolatile(v); }
+}
+
+/// Safety: as put8.
+@context(irq)
+fn put32(a: borrow Vmx, off: usize, v: u32) {
+    unsafe { (at(a, off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as put8.
+fn put64(a: borrow Vmx, off: usize, v: u64) {
+    unsafe { (at(a, off) as *mut u64).writeVolatile(v); }
+}
+
+/// Safety: as put8.
+@context(irq)
+fn get8(a: borrow Vmx, off: usize) -> u8 => unsafe { (at(a, off) as *u8).readVolatile() };
+
+/// Safety: as put8.
+@context(irq)
+fn get32(a: borrow Vmx, off: usize) -> u32 => unsafe { (at(a, off) as *u32).readVolatile() };
+
+/// A word the device writes last, with everything it wrote before visible after.
+/// Safety: as put8.
+@context(irq)
+fn take32(a: borrow Vmx, off: usize) -> u32 =>
+    unsafe { Ptr.toBorrow(at(a, off) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+
+/// A word the device goes by, with everything written before it visible first.
+/// Safety: as put8.
+@context(irq)
+fn give32(a: borrow Vmx, off: usize, v: u32) {
+    unsafe { Ptr.toBorrow(at(a, off) as *AtomicU32).storeWith(v, StoreOrdering.Release); }
+}
+
+/// The CPU's stores to the block, before a register write that has the device read them.
+/// Safety: the block is the driver's live allocation.
+@context(irq)
+fn sync(a: borrow Vmx) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+}
+
+/// What the device is told once and for all (vmxnet3_dma_init, vmxnet3_init_shared_data): what this driver is, where the
+/// rings are, one interrupt, and which frames it wants. Interrupts are off until enableInterrupts.
+fn sharedInit(a: borrow Vmx) {
+    put32(a, DS_MAGIC, REV1_MAGIC);
+    put32(a, DS_VERSION, DRIVER_VERSION);
+    put32(a, DS_GUEST, GUEST);
+    put32(a, DS_REVISION, 1); // a bit mask of revisions, of which this driver uses the first's features only
+    put32(a, DS_UPT_VERSION, 1);
+    put64(a, DS_UPT_FEATURES, UPT_CSUM);
+    put64(a, DS_QUEUE_SHARED, a.blockDma + TXQ_OFF as u64);
+    put32(a, DS_QUEUE_SHARED_LEN, truncate<u32>(2 * QS_LEN));
+    put32(a, DS_MTU, 1500);
+    put8(a, DS_NRXSG, 1);
+    put8(a, DS_NTXQUEUE, 1);
+    put8(a, DS_NRXQUEUE, 1);
+    put8(a, DS_AUTOMASK, 1);
+    put8(a, DS_NINTR, 1);
+    put8(a, DS_EVINTR, 0);
+    put8(a, DS_MODLEVEL, IMOD_ADAPTIVE);
+    put32(a, DS_ICTRL, ICTRL_DISABLE_ALL);
+    // Frames for this address, broadcast and every multicast (IPv6 neighbour discovery needs multicast).
+    put32(a, DS_RXMODE, RXMODE_UCAST | RXMODE_BCAST | RXMODE_MCAST | RXMODE_ALLMULTI);
+    put32(a, DS_VLAN_FILTER, 1);
+
+    put64(a, TXQ_OFF + TS_CMD_RING, a.blockDma + TX_OFF as u64);
+    put64(a, TXQ_OFF + TS_COMP_RING, a.blockDma + TX_COMP_OFF as u64);
+    put32(a, TXQ_OFF + TS_CMD_RING_LEN, TX_RING);
+    put32(a, TXQ_OFF + TS_COMP_RING_LEN, TX_RING);
+    put64(a, RXQ_OFF + RS_CMD_RING1, a.blockDma + RX_OFF as u64);
+    put64(a, RXQ_OFF + RS_CMD_RING2, a.blockDma + RX2_OFF as u64);
+    put64(a, RXQ_OFF + RS_COMP_RING, a.blockDma + RX_COMP_OFF as u64);
+    put32(a, RXQ_OFF + RS_CMD_RING1_LEN, RX_RING);
+    put32(a, RXQ_OFF + RS_CMD_RING2_LEN, RX_RING2);
+    put32(a, RXQ_OFF + RS_COMP_RING_LEN, RX_COMP);
+}
+
+/// Receive ring `ring`'s length, and where its descriptors and its buffers start.
+@context(irq)
+fn rxLength(ring: usize) -> u32 => if (ring == 0) RX_RING else RX_RING2;
+
+@context(irq)
+fn rxDesc(ring: usize, i: u32) -> usize => (if (ring == 0) RX_OFF else RX2_OFF) + i as usize * DESC;
+
+@context(irq)
+fn rxSlot(ring: usize, i: u32) -> u32 => if (ring == 0) i else RX_RING + i;
+
+/// The block as vmxnet3_txinit and vmxnet3_rxinit leave it: the transmit and completion rings empty, and every receive
+/// descriptor but one the device's, with its buffer. Called with the device stopped.
+/// Safety: the block and the buffers were allocated by allocDma and live until remove frees them; the device is
+/// stopped, so nothing else writes them.
+fn ringsInit(a: borrow Vmx, r: borrow mut Rings) {
+    unsafe { SliceMut.fromRaw(a.block, BLOCK).fill(0); }
+    sharedInit(a);
+    for (i in 0..TX_RING) {
+        put64(a, TX_OFF + i as usize * DESC, slotDma(a.txDma[..], i));
+    }
+    for (ring in 0..2usize) {
+        let n = rxLength(ring);
+        for (i in 0..n) {
+            put64(a, rxDesc(ring, i), slotDma(a.rxDma[..], rxSlot(ring, i)));
+        }
+        r.rxFill[ring] = Fill { next: 0, gen: RX_GEN };
+        for (i in 0..n - 1) {
+            rxGive(a, r, ring);
+        }
+    }
+    r.reset = 0;
+    r.linkEvent = false;
+    r.txProd = 0;
+    r.txGen = TX_GEN;
+    r.txCons = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.txComp = 0;
+    r.txCompGen = COMP_GEN;
+    r.rxComp = 0;
+    r.rxCompGen = COMP_GEN;
+}
+
+// ---- Bring-up ----
+
+/// vmxnet3_init and vmxnet3_reinit's programming: the station address, the shared memory's address, ENABLE, the receive
+/// heads and the filter. Interrupts stay masked. The device's answer: 0, or its error.
+fn hwProgram(a: borrow Vmx) -> u32 {
+    let m = a.nif.mac;
+    wr32(a, MACL, (m[0] as u32) | ((m[1] as u32) << 8) | ((m[2] as u32) << 16) | ((m[3] as u32) << 24));
+    wr32(a, MACH, (m[4] as u32) | ((m[5] as u32) << 8));
+    sync(a);
+    wr32(a, DSL, lo32(a.blockDma + SHARED_OFF as u64));
+    wr32(a, DSH, hi32(a.blockDma + SHARED_OFF as u64));
+    let answer = command(a, CMD_ENABLE);
+    if (answer != 0) {
+        return answer;
+    }
+    wr32(a, RXH1_0, 0);
+    wr32(a, RXH2_0, 0);
+    wr32(a, CMD, CMD_SET_FILTER);
+    wr32(a, CMD, CMD_SET_RXMODE);
+    return 0;
+}
+
+/// vmxnet3_enable_all_intrs.
+fn enableInterrupts(a: borrow Vmx) {
+    put32(a, DS_ICTRL, get32(a, DS_ICTRL) & ~ICTRL_DISABLE_ALL);
+    sync(a);
+    wr32(a, IMASK0, 0);
+}
+
+/// vmxnet3_stop's hardware part: interrupts off, the queues stopped, and a reset, after which the device has forgotten
+/// the shared memory. The commands are done when their write is. False for a device that no longer answers, whose DMA
+/// cannot be known to have stopped.
+fn hwStop(a: borrow Vmx) -> bool {
+    if (!a.block.isNull()) {
+        put32(a, DS_ICTRL, get32(a, DS_ICTRL) | ICTRL_DISABLE_ALL);
+        sync(a);
+    }
+    wr32(a, IMASK0, 1);
+    wr32(a, CMD, CMD_DISABLE);
+    wr32(a, CMD, CMD_RESET);
+    wr32(a, DSL, 0);
+    wr32(a, DSH, 0);
+    return rd32(a, VRRS) != GONE;
+}
+
+// ---- The link ----
+
+/// Takes the link (vmxnet3_link_state) into the shared state. Returns whether it changed. From probe (before the worker
+/// exists) and the worker, never both at once.
+fn linkUpdate(a: borrow Vmx) -> bool {
+    let answer = command(a, CMD_GET_LINK);
+    let up = answer != GONE && (answer & LINK_UP) != 0;
+    let speed = if (up) answer >> 16 else 0;
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (up == r.link && speed == r.speed) {
+        return false;
+    }
+    r.link = up;
+    r.speed = speed;
+    r.txStalled = 0;
+    return true;
+}
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Vmx) {
+    var up = false;
+    var speed: u32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        up = r.link;
+        speed = r.speed;
+    }
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    if (up) {
+        unsafe { klog(KLOG_INFO, "vmxnet3: %s: link up, %u Mb/s\0".ptr as *CChar, name, speed); }
+    } else {
+        unsafe { klog(KLOG_INFO, "vmxnet3: %s: link down\0".ptr as *CChar, name); }
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Buffer `i` of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn slot(chunks: Slice<*mut u8>, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { chunks[k / SLOTS_PER_CHUNK].add((k % SLOTS_PER_CHUNK) * SLOT) };
+}
+
+fn slotDma(chunks: Slice<u64>, i: u32) -> u64 {
+    let k = i as usize;
+    return chunks[k / SLOTS_PER_CHUNK] + ((k % SLOTS_PER_CHUNK) * SLOT) as u64;
+}
+
+/// Gives the device the descriptor of receive ring `ring` it does not have (vmxnet3_rxfill). Its buffer's address stays;
+/// the generation goes last.
+@context(irq)
+fn rxGive(a: borrow Vmx, r: borrow mut Rings, ring: usize) {
+    let f = borrow mut r.rxFill[ring];
+    let kind = if (ring == 0) 0 else RX_BODY;
+    give32(a, rxDesc(ring, f.next) + 8, RX_BUF | kind | f.gen);
+    f.next += 1;
+    if (f.next == rxLength(ring)) {
+        f.next = 0;
+        f.gen ^= RX_GEN;
+    }
+}
+
+/// One received frame: its completion's words 0, 2 and 3. A good frame in one buffer is copied into a fresh cluster and
+/// handed up; the buffer stays where it is.
+/// Safety: `i` is below its ring's length and a buffer holds RX_BUF bytes, at least `length`; a cluster has
+/// MCLBYTES - NET_HEADROOM bytes after its data pointer, more than RX_BUF; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Vmx, open: bool, ring: usize, i: u32, w0: u32, w2: u32, w3: u32) {
+    let stats = borrow a.nif.stats;
+    if ((w2 & RXC_ERROR) != 0) {
+        stats.rx_errors.fetchAdd(1);
+        return;
+    }
+    let length = w2 & RXC_LEN_MASK;
+    let whole = ring == 0 && (w0 & (RXC_SOP | RXC_EOP)) == (RXC_SOP | RXC_EOP);
+    if (!open || !whole || length < ETH_HLEN || length > RX_BUF) {
+        if ((w0 & RXC_EOP) != 0) {
+            stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame over several buffers (no jumbo frames)
+        }
+        return;
+    }
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    let verified = (w0 & RXC_NO_CSUM) == 0 && (w3 & RXC_CSUM_OK) != 0 && (w3 & (RXC_TCP | RXC_UDP)) != 0 &&
+        (w3 & RXC_FRAGMENT) == 0;
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize)
+            .copyFrom(Slice.fromRaw(slot(a.rxBuf[..], rxSlot(ring, i)) as *u8, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        if (verified) {
+            b.flags |= M_CSUM_OK;
+        }
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// vmxnet3_rxintr: the completions the device has written, oldest first, at most RX_BUDGET. A completion names its
+/// descriptor; the one before it, back to the last the device was given, go back to it, so a descriptor the device
+/// skipped is not lost. Whether it stopped at the budget, so there may be more. An index outside its ring is a device
+/// gone wrong: nothing more is taken, and the worker restarts it.
+@context(irq)
+fn rxProcess(a: borrow Vmx, r: borrow mut Rings) -> bool {
+    var more = true;
+    var given = false;
+    for (n in 0..RX_BUDGET) {
+        let c = RX_COMP_OFF + r.rxComp as usize * DESC;
+        let w3 = take32(a, c + 12);
+        if ((w3 & COMP_GEN) != r.rxCompGen || r.reset != 0) {
+            more = false;
+            break;
+        }
+        let w0 = get32(a, c);
+        let w2 = get32(a, c + 8);
+        r.rxComp += 1;
+        if (r.rxComp == RX_COMP) {
+            r.rxComp = 0;
+            r.rxCompGen ^= COMP_GEN;
+        }
+        let i = w0 & COMP_INDEX;
+        let ring: usize = if (((w0 >> RXC_QUEUE_SHIFT) & RXC_QUEUE_MASK) == 0) 0 else 1;
+        if (i >= rxLength(ring)) {
+            r.reset = RESET_COMPLETION;
+            more = false;
+            break;
+        }
+        deliver(a, r.rxOpen, ring, i, w0, w2, w3);
+        for (k in 0..rxLength(ring)) {
+            if (r.rxFill[ring].next == i) {
+                break;
+            }
+            rxGive(a, r, ring);
+            given = true;
+        }
+    }
+    if (given && get8(a, RXQ_OFF + RS_UPDATE_RXHEAD) != 0) {
+        sync(a);
+        wr32(a, RXH1_0, r.rxFill[0].next);
+        wr32(a, RXH2_0, r.rxFill[1].next);
+    }
+    return more;
+}
+
+/// vmxnet3_txintr: the frames the device has sent; their buffers are reused, never freed. One descriptor carries one
+/// frame, so a completion that does not name the oldest outstanding one, or comes with none outstanding, is a device
+/// gone wrong.
+@context(irq)
+fn txReclaim(a: borrow Vmx, r: borrow mut Rings) {
+    for (n in 0..TX_RING) {
+        let c = TX_COMP_OFF + r.txComp as usize * DESC;
+        if ((take32(a, c + 12) & COMP_GEN) != r.txCompGen || r.reset != 0) {
+            return;
+        }
+        let i = get32(a, c) & COMP_INDEX;
+        if (r.txUsed == 0 || i != r.txCons) {
+            r.reset = RESET_COMPLETION;
+            return;
+        }
+        r.txComp += 1;
+        if (r.txComp == TX_RING) {
+            r.txComp = 0;
+            r.txCompGen ^= COMP_GEN;
+        }
+        r.txCons = (r.txCons + 1) % TX_RING;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// The interface's transmit: the frame is copied into its descriptor's buffer and the descriptor given to the
+/// device (vmxnet3_start). Consumes the packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Vmx, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn vmxTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Vmx) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    // Words 2 and 3 of the descriptor: the checksum the stack left to the interface (vmxnet3_tx_offload), or finished
+    // here where the descriptor cannot say where it is.
+    var where2: u32 = 0;
+    var where3: u32 = 0;
+    let p = borrow unsafe { Ptr.toBorrow(m as *mbuf) }.pkt;
+    if ((p.csum_flags & NET_CSUM_TX) != 0) {
+        let start = p.csum_start as u32;
+        let field = start + p.csum_offset as u32;
+        if (start <= TX_START_MAX && field <= TX_CSUM_POS_MAX) {
+            where2 = field << TX_CSUM_POS_SHIFT;
+            where3 = start | TX_OM_CSUM;
+        } else if (!unsafe { m_csum_complete(m) }) {
+            unsafe { m_freem(m); }
+            return -EINVAL;
+        }
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (r.txUsed == TX_USABLE) {
+                txReclaim(a, r);
+            }
+            if (r.txUsed == TX_USABLE) {
+                rc = -ENOBUFS;
+            } else {
+                txPut(a, r, m, total, where2, where3);
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into the next transmit buffer, and gives its descriptor to
+/// the device, with `where2` and `where3` in its last two words. A short frame goes as it is, as the BSDs' does: the
+/// device pads it, and one that finishes a checksum itself (QEMU's) would count padding as the segment's.
+/// Safety: `total` <= TX_MAX, the sum of the chain's lengths, so the copies stay inside the SLOT-byte buffer; the
+/// descriptor is the driver's (the caller counts them).
+@context(irq)
+fn txPut(a: borrow Vmx, r: borrow mut Rings, m: *mut mbuf, total: u32, where2: u32, where3: u32) {
+    let i = r.txProd;
+    let buffer = slot(a.txBuf[..], i);
+    var done: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(done), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            done += n;
+        }
+        c = part.next;
+    }
+    let d = TX_OFF + i as usize * DESC;
+    put32(a, d + 12, where3 | TX_EOP | TX_COMPREQ);
+    give32(a, d + 8, where2 | (total & TX_LEN_MASK) | r.txGen);
+    r.txProd += 1;
+    if (r.txProd == TX_RING) {
+        r.txProd = 0;
+        r.txGen ^= TX_GEN;
+    }
+    r.txUsed += 1;
+    sync(a);
+    wr32(a, TXH0, r.txProd);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn vmxRelease(nif: *mut netif) {
+    let state: Box<Vmx, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Vmx) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_USABLE (a statistic).
+/// Safety: as vmxTransmit; `capacity` is the caller's.
+@callback
+fn vmxTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Vmx) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_USABLE); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: vmxTransmit, release: vmxRelease, tx_pending: vmxTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// vmxnet3_evintr's part that an interrupt may do: the events acknowledged, and what they ask for left to the worker.
+@context(irq)
+fn takeEvents(a: borrow Vmx, r: borrow mut Rings) {
+    let events = take32(a, DS_EVENT);
+    if (events == 0) {
+        return;
+    }
+    wr32(a, EVENT, events);
+    if ((events & EVENT_LINK) != 0) {
+        r.linkEvent = true;
+    }
+    if ((events & (EVENT_TQERROR | EVENT_RQERROR)) != 0) {
+        r.reset = RESET_QUEUE;
+    }
+}
+
+/// The MSI handler (vmxnet3_intr). The device masked the interrupt when it raised it; what comes in meanwhile raises it
+/// again once it is unmasked, so the rings are taken first. A device that needs a restart is left masked.
+/// Safety: registered by probe with the device's Vmx, which outlives the vector (remove disables MSI and waits for the
+/// handler before the state can go).
+@callback
+@context(irq)
+fn vmxIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Vmx) };
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted, which unmasks it again if it should
+    }
+    takeEvents(a, r);
+    for (round in 0..IRQ_ROUNDS) {
+        let more = rxProcess(a, r);
+        txReclaim(a, r);
+        if (!more) {
+            break;
+        }
+    }
+    if (r.reset == 0) {
+        wr32(a, IMASK0, 0);
+    }
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_QUEUE => "queue error\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        RESET_COMPLETION => "a completion out of place\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Logs a queue the device stopped (vmxnet3_evintr).
+/// Safety: klog copies its arguments.
+fn logQueue(a: borrow Vmx, which: *CChar, queue: usize) {
+    if (get8(a, queue + QS_STOPPED) != 0) {
+        unsafe {
+            klog(
+                KLOG_WARN, "vmxnet3: %s: the device stopped the %s queue, error 0x%x\0".ptr as *CChar,
+                borrow a.nif.name as *[u8; 8] as *CChar, which, get32(a, queue + QS_ERROR),
+            );
+        }
+    }
+}
+
+/// Restarts the device after an error (vmxnet3_init from vmxnet3_evintr or vmxnet3_watchdog): stopped, reset, the rings
+/// started over (what was queued to send is lost), programmed again. A device that no longer answers, or that will not
+/// be enabled, is left stopped.
+/// Safety: from the worker; `a.vector` is the device's MSI vector, which probe got.
+fn restart(a: borrow Vmx, reason: u32) {
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.reset = 0;
+    }
+    if (rd32(a, VRRS) == GONE) {
+        unsafe {
+            klog(
+                KLOG_ERROR, "vmxnet3: %s: %s, and the device does not answer; stopped\0".ptr as *CChar, name,
+                resetReason(reason),
+            );
+        }
+        return;
+    }
+    if (reason == RESET_QUEUE) {
+        let _ = command(a, CMD_GET_STATUS); // has the device write each queue's status
+        logQueue(a, "transmit\0".ptr as *CChar, TXQ_OFF);
+        logQueue(a, "receive\0".ptr as *CChar, RXQ_OFF);
+    }
+    unsafe {
+        klog(KLOG_WARN, "vmxnet3: %s: %s; restarting the device\0".ptr as *CChar, name, resetReason(reason));
+    }
+    let stopped = hwStop(a);
+    unsafe { synchronize_irq(truncate<u32>(a.vector)); }
+    if (!stopped) {
+        return; // its DMA may still run: the rings are left alone
+    }
+    {
+        var guard = a.state.lock();
+        ringsInit(a, guard.data());
+    }
+    let answer = hwProgram(a);
+    if (answer != 0) {
+        unsafe {
+            klog(KLOG_ERROR, "vmxnet3: %s: the device refused to start again (0x%x)\0".ptr as *CChar, name, answer);
+        }
+        return;
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    enableInterrupts(a);
+}
+
+/// One pass of the worker: the link, when the device says it changed and every LINK_POLLS passes; the rings (an
+/// interrupt that was not delivered loses nothing for longer than a pass), the transmit watchdog and a restart owed.
+/// `since` counts passes since the link was read.
+fn poll(a: borrow Vmx, since: borrow mut u32) {
+    var reset: u32 = 0;
+    var readLink = false;
+    since += 1;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            takeEvents(a, r);
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+                if (r.txStalled >= TX_HUNG_POLLS && r.reset == 0) {
+                    r.reset = RESET_TX_HUNG;
+                }
+            }
+        }
+        readLink = r.running && (r.linkEvent || since >= LINK_POLLS);
+        r.linkEvent = false;
+        reset = r.reset;
+    }
+    if (reset != 0) {
+        restart(a, reset);
+        readLink = true;
+    }
+    if (readLink) {
+        since = 0;
+        if (linkUpdate(a)) {
+            logLink(a);
+        }
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Vmx, which remove keeps until thread_join has returned.
+@callback
+fn vmxWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Vmx) };
+    var since: u32 = 0;
+    while (a.stopping.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopping.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        poll(a, mut since);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeVmx(pdev: *mut pci_device) -> Result<Box<Vmx, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("vmxnet3\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        speed: 0,
+        linkEvent: false,
+        reset: 0,
+        txProd: 0,
+        txGen: 0,
+        txCons: 0,
+        txUsed: 0,
+        txStalled: 0,
+        txComp: 0,
+        txCompGen: 0,
+        rxFill: [Fill { next: 0, gen: 0 }; 2],
+        rxComp: 0,
+        rxCompGen: 0,
+    })?;
+    return Box.createIn(KernelHeap {}, Vmx {
+        pdev: pdev,
+        bar0: 0,
+        bar1: 0,
+        known: false,
+        revision: 0,
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 18],
+        rxDma: [0; 18],
+        txBuf: [0 as *mut u8; 8],
+        txDma: [0; 8],
+        vector: -1,
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The device's memory: the block and the buffers. False when any is missing.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocDma(a: borrow mut Vmx) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(dev, BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    if (a.block.isNull()) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (stopped, or never started).
+fn freeDma(a: borrow mut Vmx) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Unmaps what start mapped.
+/// Safety: nothing of this driver's touches a register any more.
+unsafe fn unmapBars(a: borrow mut Vmx) {
+    if (a.bar0 != 0) {
+        device_unmap_mmio(a.bar0);
+        a.bar0 = 0;
+    }
+    if (a.bar1 != 0) {
+        device_unmap_mmio(a.bar1);
+        a.bar1 = 0;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Vmx) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists
+/// (vmxnet3_attach). On failure returns the error, having undone nothing (probe's `undo` does, from what the state
+/// records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Vmx) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 64) != 0) {
+        klog(KLOG_ERROR, "vmxnet3: %s: no 64-bit DMA\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.bar0 = pci_map_bar(pdev, 0);
+    a.bar1 = pci_map_bar(pdev, 1);
+    if (a.bar0 == 0 || a.bar1 == 0) {
+        klog(KLOG_ERROR, "vmxnet3: %s: cannot map the registers\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    // The newest revision this driver knows; a later device still offers the older ones.
+    let revisions = rd32(a, VRRS);
+    let upt = rd32(a, UVRS);
+    if (revisions == GONE || (revisions & 0x3) == 0 || (upt & 0x1) == 0) {
+        klog(
+            KLOG_ERROR, "vmxnet3: %s: unknown device revision (0x%x, UPT 0x%x)\0".ptr as *CChar, name, revisions, upt,
+        );
+        return -ENODEV;
+    }
+    a.revision = if ((revisions & 0x2) != 0) 2 else 1;
+    wr32(a, VRRS, a.revision);
+    wr32(a, UVRS, 1);
+    a.known = true;
+    let _ = hwStop(a); // what firmware's network boot may have left running
+
+    let low = command(a, CMD_GET_MACL);
+    let high = command(a, CMD_GET_MACH);
+    let mac: [u8; 6] = [
+        truncate<u8>(low), truncate<u8>(low >> 8), truncate<u8>(low >> 16), truncate<u8>(low >> 24),
+        truncate<u8>(high), truncate<u8>(high >> 8),
+    ];
+    if ((low == 0 && (high & 0xFFFF) == 0) || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "vmxnet3: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "vmxnet3: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    a.vector = pci_msi_enable(pdev, vmxIrq, raw as *mut void, "vmxnet3\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        klog(KLOG_ERROR, "vmxnet3: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, a.vector);
+        return a.vector;
+    }
+
+    let a2 = Ptr.toBorrow(raw as *Vmx);
+    {
+        var guard = a2.state.lock();
+        ringsInit(a2, guard.data());
+    }
+    let answer = hwProgram(a2);
+    if (answer != 0) {
+        klog(KLOG_ERROR, "vmxnet3: %s: the device refused to start (0x%x)\0".ptr as *CChar, name, answer);
+        return -EIO;
+    }
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    for (i in 0..LINK_WAIT_POLLS) {
+        let _ = linkUpdate(a2);
+        {
+            var guard = a2.state.lock();
+            if (guard.data().link) {
+                break;
+            }
+        }
+        thread_sleep_ns(POLL_NS);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = NETIF_CAP_TXCSUM | NETIF_CAP_RXCSUM;
+    {
+        var guard = b.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    let a3 = Ptr.toBorrow(raw as *Vmx);
+    enableInterrupts(a3);
+    klog(
+        KLOG_INFO, "vmxnet3: %s: revision %u is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar,
+        name, a3.revision, borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32,
+        mac[3] as u32, mac[4] as u32, mac[5] as u32, a3.vector,
+    );
+    logLink(a3);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "vmxnet3: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(vmxWorker, raw as *mut void, "vmxnet3\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "vmxnet3: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Vmx) {
+    let a = Ptr.toBorrowMut(raw);
+    var idle = true;
+    if (a.known) {
+        idle = hwStop(Ptr.toBorrow(raw as *Vmx));
+    }
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        freeDma(a);
+    } else {
+        device_retain_dma(Pci.deviceOf(pdev)); // it no longer answers: never probe it again (U14)
+    }
+    unmapBars(a);
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn vmxProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeVmx(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Vmx, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (vmxRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Vmx.
+@callback
+fn vmxRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Vmx;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Vmx) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    a.stopping.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    let idle = hwStop(a);
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // Its DMA may still run: the memory stays the device's, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "vmxnet3: %s: retaining RX/TX DMA: the device does not answer\0".ptr as *CChar,
+                Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(raw);
+        freeDma(b);
+        unmapBars(b);
+        // The creator's reference; vmxRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut b.nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [pci_id; 2] = [
+    pci_id { vendor: VENDOR_VMWARE, device: VMXNET3 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "vmxnet3\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: vmxProbe,
+    remove: vmxRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("vmxnet3_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("vmxnet3_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

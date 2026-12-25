@@ -82,8 +82,8 @@ machine, not on a computer you depend on.
   paging, copy-on-write `fork`, kernel objects with per-handle rights,
   and lockdep in debug builds.
 - PCI with MSI-X, VirtIO (block, network, console, RNG, GPU), NVMe,
-  AHCI, Intel e1000e, USB (xHCI, mass storage, hubs, keyboards), and DMA
-  remapping (Intel VT-d, ARM SMMUv3).
+  AHCI, Intel, Realtek, Atheros and VMware Ethernet, USB (xHCI, mass
+  storage, hubs, keyboards), and DMA remapping (Intel VT-d, ARM SMMUv3).
 - `/dev/vmm`, a hypervisor interface: an AArch64 EL2 backend that boots
   Linux guests, and an AMD SVM backend.
 
@@ -204,7 +204,8 @@ release did there.
 
 Boot `cosmoos-ARCH.iso` in a UEFI virtual machine with an empty disk
 attached. Then run `cosmo-install` on that disk, as from the live image.
-Use VirtIO, NVMe or AHCI disks and a VirtIO or e1000e network adapter.
+Use VirtIO, NVMe or AHCI disks and a VirtIO, e1000e or (VMware) vmxnet3
+network adapter.
 These platforms have not been tried yet; a report of what happens is
 welcome.
 

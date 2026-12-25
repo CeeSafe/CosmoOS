@@ -60,3 +60,38 @@ way; both rings around several times; bad and split frames; a full ring; lost tr
 PCI error, a device off the bus; the cable out and in; and every way probe can fail, with nothing left held.
 
 It has not yet run on the hardware.
+
+## vmxnet3: VMware's own adapter
+
+`vmxnet3.cee` is the module `vmxnet3`, written in CeeSafe on the pattern of `rtl8168.cee`. It is the adapter a virtual
+machine of ESXi, Workstation or Fusion has unless it was given another (`15ad:07b0`), on x86-64 and on AArch64. The
+interface comes from the BSDs' drivers (FreeBSD's `vmxnet3`, OpenBSD's `vmx(4)`); the code cites the function each step
+follows.
+
+The device reads what it is to do from memory the driver shares with it, and takes commands in one register. A descriptor
+is the device's when its generation bit equals the ring's, which flips each time round; the device answers in completion
+rings that work the same way. The driver uses one queue each way and one MSI (the device masks it when it raises it):
+
+- 128 transmit descriptors (127 used at once), each with its own DMA buffer the frame is copied into unpadded, and
+  256 receive descriptors with fixed buffers, each frame copied into a fresh mbuf cluster. The device must have a second
+  receive ring, which continues frames longer than one buffer: such a frame is dropped.
+- Transport checksums both ways (`NETIF_CAP_TXCSUM`, `NETIF_CAP_RXCSUM`): the descriptor says where the sum starts and
+  goes; a sum that starts past byte 1023, which it cannot say, is finished in software.
+- A worker reads the link when the device says it changed and once a second, takes what an interrupt left in the rings
+  every 100 ms, and restarts the device after a queue it stopped, a completion that names no descriptor it can, or a
+  transmit hung for 5 s.
+
+Not in it: several queues with receive-side scaling, segmentation and receive offloads, VLAN tags in the descriptor, jumbo
+frames, wake-on-LAN, and INTx (a machine without MSI). Backlog DRV-28.
+
+It logs at probe, for example:
+
+    vmxnet3: pci:0b:00.0: revision 2 is eth0, MAC 00:0c:29:xx:xx:xx, MSI vector N
+    vmxnet3: eth0: link up, 10000 Mb/s
+
+`QEMU_NIC=vmxnet3 make test` runs the whole network suite over it on QEMU's model, which offers revision 1. `make
+host-test` runs the whole driver against a simulated device (`tests/host/test_vmxnet3.c`), for what QEMU's does not do:
+stopped queues, completions out of place, descriptors passed over, a hung transmitter, a device off the bus, the link out
+and in, and every way probe can fail, with nothing left held.
+
+VMware itself has not run it yet.
