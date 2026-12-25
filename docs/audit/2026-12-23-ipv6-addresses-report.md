@@ -65,7 +65,7 @@ gave `0.0.0.0`.
 
 - `test_udp` "connect and name", `test_socket` "no way to a peer", `lxtest`'s
   connected datagram socket, and in `test-net-login` step n a name with an address
-  of each family, which is reached over IPv4 without a try over IPv6.
+  of each family, which is reached over IPv4 first: 0.3 s, and 30.3 s before.
   `tools/udp-name-probe.py` shows the old answer.
 
 - `test_addr6`: the whole of IPv6 real, the registry and Ethernet the test's.
