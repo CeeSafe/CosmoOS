@@ -1,10 +1,13 @@
-// poweroff.cee - Turning a PC off through ACPI's soft-off state, S5 (arch/shutdown.h).
+// poweroff.cee - ACPI's fixed registers on a PC: turning it off (soft off, S5; arch/shutdown.h), and its power button.
 //
-// The registers and values come from acpi_sleep.cee, read at boot. The writes are those of the ACPI specification's
-// "entering the G2/S5 soft off state", without \_PTS, which needs an AML interpreter (DRV-4): enter ACPI mode where
-// the machine is not in it, turn every wake source off, then SLP_TYP and SLP_EN in the control registers. The write
-// that turns the machine off is the last instruction it runs; a machine still running a second later has refused, and
-// the caller halts.
+// The registers and values come from acpi_sleep.cee, read at boot. Turning it off is the ACPI specification's "entering
+// the G2/S5 soft off state": the machine's own preparation, \_PTS, has run by then (acpi_ns.cee, kernel_shutdown); then
+// ACPI mode where the machine is not in it, every wake source off, and SLP_TYP and SLP_EN in the control registers. The
+// write that turns the machine off is the last instruction it runs; a machine still running a second later has refused,
+// and the caller halts.
+//
+// The power button is a fixed event: a status bit, an enable bit, and the SCI, an interrupt of the chipset's. The
+// handler clears the bit and tells acpi_ns.cee. A virtual machine that is told to shut down has its button pressed.
 
 @header("kernel/acpi_sleep_types.h")
 extern "C" {
@@ -23,19 +26,49 @@ extern "C" {
         pm1_event_length: u8;
         gpe0_length: u8;
         gpe1_length: u8;
+        button: bool;
+        sci: u16;
     }
     fn acpi_soft_off_get() -> *acpi_soft_off;
+}
+
+@header("kernel/acpi.h", "kernel/irq.h")
+extern "C" {
+    struct arch_trap_frame;
+    struct acpi_madt_override {
+        source: u8;
+    }
+    fn acpi_madt_overrides(out: *mut *acpi_madt_override) -> usize;
+    fn irq_legacy_to_gsi(isa: u32, flags: *mut u32) -> u32;
+    fn irq_request(
+        irq: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void, name: *CChar, flags: u32,
+        cpu: u32,
+    ) -> i32;
+    fn irq_enable(irq: u32) -> i32;
+    fn irq_disable(irq: u32) -> i32;
+    const IRQ_TRIGGER_LEVEL: u32 = 1;
+    const IRQ_POLARITY_LOW: u32 = 2;
+}
+
+// acpi_ns.cee's.
+extern "C" {
+    fn acpi_button_pressed();
 }
 
 @header("arch/shutdown.h", "x86/io.h")
 extern "C" {
     fn outb(port: u16, v: u8);
+    fn inb(port: u16) -> u8;
+    fn outl(port: u16, v: u32);
+    fn inl(port: u16) -> u32;
     fn outw(port: u16, v: u16);
     fn inw(port: u16) -> u16;
     fn io_wait();
 }
 
 const SCI_EN: u16 = 1;         // PM1 control: the machine is in ACPI mode
+const GBL_RLS: u16 = 1 << 2;   // PM1 control: the lock that the firmware waits for is free
+const PWRBTN: u16 = 1 << 8;    // PM1 status and enable
 const SLP_TYP_SHIFT: u16 = 10; // bits 10-12
 const SLP_TYP_MASK: u16 = 7 << 10;
 const SLP_EN: u16 = 1 << 13;
@@ -79,6 +112,119 @@ fn say(level: LogLevel, text: StringView) {
     KernelLog.send(level, line);
 }
 
+/// ACPI mode, where the machine is in its legacy one: the power button and the other events come to the kernel.
+/// Safety: x86 port I/O; `s` is the machine's.
+unsafe fn enterMode(s: borrow acpi_soft_off) {
+    if ((inw(s.pm1a_control) & SCI_EN) != 0 || s.smi_cmd == 0 || s.acpi_enable == 0) {
+        return;
+    }
+    say(LogLevel.Info, "acpi: entering ACPI mode");
+    outb(s.smi_cmd, s.acpi_enable);
+    for (i in 0..3000) {
+        if ((inw(s.pm1a_control) & SCI_EN) != 0) {
+            break;
+        }
+        pause(1);
+    }
+}
+
+static mut SCI: u32 = 0;     // its interrupt line
+static mut NOTHING: u32 = 0; // how often it came in a row with no event of ours
+const STUCK: u32 = 10000;
+
+/// The SCI.
+/// Safety: the interrupt's handler.
+@callback
+unsafe fn event(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let s = Ptr.toBorrow(acpi_soft_off_get());
+    let blocks: [u16; 2] = [s.pm1a_event, s.pm1b_event];
+    var pressed = false;
+    for (i in 0..2) {
+        if (blocks[i] != 0 && (inw(blocks[i]) & PWRBTN) != 0) {
+            outw(blocks[i], PWRBTN);
+            pressed = true;
+        }
+    }
+    if (pressed) {
+        NOTHING = 0;
+        acpi_button_pressed();
+        return;
+    }
+    NOTHING += 1;
+    if (NOTHING == STUCK) { // a line held down by something else
+        irq_disable(SCI);
+        say(LogLevel.Warn, "acpi: the event interrupt does not stop, so it is off, and the power button with it");
+    }
+}
+
+/// ACPI mode and the power button's event. True when a press will come.
+/// Safety: boot, thread context, after irq_init and acpi_init, once.
+@export("arch_acpi_start")
+unsafe fn start() -> bool {
+    let s = Ptr.toBorrow(acpi_soft_off_get());
+    if (s.pm1a_control == 0) {
+        return false;
+    }
+    enterMode(s);
+    if (!s.button || s.pm1a_event == 0 || s.pm1_event_length < 4 || s.sci == 0) {
+        return false;
+    }
+    quietPm1(s.pm1a_event, s.pm1_event_length);
+    quietPm1(s.pm1b_event, s.pm1_event_length);
+    quietGpe(s.gpe0, s.gpe0_length);
+    quietGpe(s.gpe1, s.gpe1_length);
+
+    // Low and level, unless an ISA line's override says otherwise.
+    var flags = IRQ_TRIGGER_LEVEL | IRQ_POLARITY_LOW;
+    SCI = s.sci as u32;
+    var list: *acpi_madt_override = 0 as *acpi_madt_override;
+    let count = acpi_madt_overrides(borrow mut list as *mut *acpi_madt_override);
+    for (i in 0..count) {
+        if (Ptr.toBorrow(list.add(i)).source as u16 == s.sci) {
+            SCI = irq_legacy_to_gsi(s.sci as u32, borrow mut flags as *mut u32);
+        }
+    }
+    if (irq_request(SCI, event, 0 as *mut void, "acpi\0".ptr as *CChar, flags, 0) != 0) {
+        say(LogLevel.Warn, "acpi: cannot take the event interrupt; no power button");
+        return false;
+    }
+    outw(s.pm1a_event + s.pm1_event_length as u16 / 2, PWRBTN);
+    if (s.pm1b_event != 0) {
+        outw(s.pm1b_event + s.pm1_event_length as u16 / 2, PWRBTN);
+    }
+    return irq_enable(SCI) == 0;
+}
+
+/// One access to a port, for the machine's own programs (aml_hw.cee).
+/// Safety: x86 port I/O; `value` is writable.
+@export("arch_acpi_port")
+unsafe fn portAccess(port: u16, bits: u32, write: bool, value: *mut u32) -> bool {
+    let v = value.read();
+    if (write) {
+        match (bits) {
+            8 => { outb(port, truncate<u8>(v & 0xff)); }
+            16 => { outw(port, truncate<u16>(v & 0xffff)); }
+            _ => { outl(port, v); }
+        }
+    } else {
+        value.write(match (bits) { 8 => inb(port) as u32, 16 => inw(port) as u32, _ => inl(port) });
+    }
+    return true;
+}
+
+/// The kernel gave the global lock back, and the firmware waits for it.
+/// Safety: x86 port I/O.
+@export("arch_acpi_lock_released")
+unsafe fn lockReleased() {
+    let s = Ptr.toBorrow(acpi_soft_off_get());
+    if (s.pm1a_control != 0) {
+        outw(s.pm1a_control, inw(s.pm1a_control) | GBL_RLS);
+    }
+    if (s.pm1b_control != 0) {
+        outw(s.pm1b_control, inw(s.pm1b_control) | GBL_RLS);
+    }
+}
+
 /// Safety: the end of the kernel: interrupts off, the other CPUs stopped.
 @export("arch_power_off")
 unsafe fn archPowerOff() {
@@ -87,16 +233,7 @@ unsafe fn archPowerOff() {
         say(LogLevel.Warn, "shutdown: this machine's ACPI tables give no soft off");
         return;
     }
-    if ((inw(s.pm1a_control) & SCI_EN) == 0 && s.smi_cmd != 0 && s.acpi_enable != 0) {
-        say(LogLevel.Info, "shutdown: entering ACPI mode");
-        outb(s.smi_cmd, s.acpi_enable);
-        for (i in 0..3000) {
-            if ((inw(s.pm1a_control) & SCI_EN) != 0) {
-                break;
-            }
-            pause(1);
-        }
-    }
+    enterMode(s);
     var out: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut out[..]);
     line.text("shutdown: power off through ACPI S5 (port 0x");

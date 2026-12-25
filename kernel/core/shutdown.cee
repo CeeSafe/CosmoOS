@@ -17,6 +17,11 @@ extern "C" {
     const ARCH_EMULATOR_EXIT_FAILURE: u32 = 0x11;
 }
 
+// drivers/acpi/acpi_ns.cee's.
+extern "C" {
+    fn acpi_ns_prepare_off();
+}
+
 /// enum kernel_exit_status and enum kernel_reboot_cmd (kernel/shutdown.h).
 const KERNEL_EXIT_SUCCESS: u32 = 0;
 const KERNEL_REBOOT_RESTART: u32 = 0;
@@ -38,6 +43,7 @@ unsafe fn kernelShutdown(status: u32) {
     line.text("shutdown: exit status ");
     line.decimal(status as u64);
     KernelLog.send(LogLevel.Info, line);
+    acpi_ns_prepare_off();
     smp_stop_others();
     arch_irq_disable();
     // An emulator's exit carries the status to the test harness; it returns where there is none (hardware, Parallels

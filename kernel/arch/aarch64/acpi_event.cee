@@ -1,0 +1,15 @@
+// acpi_event.cee - ACPI's fixed registers, which AArch64 machines do not have (kernel/arch/x86_64/poweroff.cee): they are
+// "hardware-reduced", without ports, an SCI or a lock shared with firmware code of their own.
+
+/// No fixed events.
+@export("arch_acpi_start")
+fn start() -> bool => false;
+
+/// No ports.
+/// Safety: touches nothing.
+@export("arch_acpi_port")
+unsafe fn portAccess(port: u16, bits: u32, write: bool, value: *mut u32) -> bool => false;
+
+/// Nobody waits.
+@export("arch_acpi_lock_released")
+fn lockReleased() {}

@@ -1,0 +1,390 @@
+// acpi_ns.cee - The machine's own description, loaded and kept: the names in the DSDT and the SSDTs (aml.cee), and what
+// the kernel asks of them.
+//
+// Once at boot, after the PCI bus and before the first driver: every table is loaded, the machine is put in ACPI mode,
+// and what the firmware wants told or run first is (\_REG for PCI settings, \_INI of every device that is there). At the
+// end of the kernel \_PTS(5) runs, which prepares the machine to be turned off. Between them a thread waits for the power
+// button and asks init for an orderly end, as `poweroff` does.
+//
+// Nothing here is needed to run. A table that does not load, or a method that fails, is said once and passed over, and
+// `acpi.aml=off` on the kernel's command line leaves all of it out.
+
+@header(
+    "arch/irq.h", "kernel/acpi_sleep_types.h", "kernel/cmdline.h", "kernel/mutex.h", "kernel/process.h", "kernel/signal.h",
+    "kernel/thread.h", "kernel/timer.h", "kernel/wait.h",
+)
+extern "C" {
+    struct acpi_soft_off {
+        usable: bool;
+    }
+    struct waitqueue;
+    struct thread;
+    struct process;
+    struct signal_info;
+    fn arch_irq_enabled() -> bool;
+    fn cmdline_get(key: *CChar, out: *mut CChar, len: usize) -> i32;
+    fn mutex_trylock(m: *mut mutex) -> bool;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_one(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_sleep_ns(ns: u64);
+    fn clock_now_ns() -> u64;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    const SIGUSR2: i32 = 12;
+}
+
+// acpi_sleep.cee's, aml.cee's and kernel/arch/<arch>'s.
+extern "C" {
+    fn acpi_soft_off_get() -> *acpi_soft_off;
+    fn acpi_soft_off_types(a: u8, b: u8);
+    fn acpi_aml_table(i: usize, length: *mut u32) -> *u8;
+    fn aml_reset(wide: bool) -> i32;
+    fn aml_load(body: *u8, length: u32) -> i32;
+    fn aml_skipped(why: *mut i32, name: *mut u32) -> u32;
+    fn aml_error(at: *mut u32, name: *mut u32) -> i32;
+    fn aml_counts(names: *mut u32, objects: *mut u32);
+    fn aml_find(scope: u32, path: *CChar) -> u32;
+    fn aml_child(n: u32) -> u32;
+    fn aml_next(n: u32) -> u32;
+    fn aml_parent(n: u32) -> u32;
+    fn aml_name(n: u32) -> u32;
+    fn aml_node_kind(n: u32) -> u32;
+    fn aml_region_space(n: u32) -> u32;
+    fn aml_evaluate(n: u32, args: *u64, count: u32) -> u32;
+    fn aml_drop(i: u32);
+    fn aml_kind(i: u32) -> u32;
+    fn aml_integer(i: u32) -> u64;
+    fn aml_element(i: u32, k: usize) -> u32;
+    fn arch_acpi_start() -> bool;
+}
+
+const HEADER: usize = 36;      // a table's, before its AML
+const REVISION_AT: usize = 8;  // of a DSDT below 2, integers have 32 bits
+const INTEGER: u32 = 1;        // aml_kind's
+const DEVICE: u32 = 6;         // aml_node_kind's
+const PCI_CONFIG: u32 = 2;     // an address space
+const PRESENT: u64 = 1;        // _STA's bits
+const WORKS: u64 = 8;
+const START_NS: u64 = 30_000_000_000; // the most that all of the devices' _INI may take
+
+static mut LOCK: mutex = mutex {};
+static mut QUEUE: waitqueue = waitqueue {};
+static mut READY: bool = false; // the tables are loaded: written once, at boot
+static mut COMPLAINTS: u32 = 0;
+static PRESSED: AtomicU32 = AtomicU32.constant(0);
+
+/// One thread at a time runs the machine's programs.
+/// Safety: only its address is taken.
+fn lockOf() -> *mut mutex => unsafe { borrow mut LOCK as *mut mutex };
+
+/// Safety: only its address is taken.
+fn queueOf() -> *mut waitqueue => unsafe { borrow mut QUEUE as *mut waitqueue };
+
+/// A name's four letters.
+fn letters(line: borrow mut TextWriter, name: u32) {
+    let four: [u8; 4] = [
+        truncate<u8>(name & 0xff), truncate<u8>(name >> 8 & 0xff), truncate<u8>(name >> 16 & 0xff), truncate<u8>(name >> 24),
+    ];
+    line.bytes(borrow four[..]);
+}
+
+/// Why a run failed (aml.cee's E_*).
+fn reason(e: i32) -> StringView => match (e) {
+    -1 => "not well formed",
+    -2 => "a name that is not there",
+    -3 => "a value of the wrong kind",
+    -4 => "it ran too long or used too much",
+    -5 => "past the end of something",
+    -6 => "an address that it may not reach",
+    -7 => "registers that nothing here can reach",
+    -8 => "the firmware's own fatal error",
+    _ => "an error",
+};
+
+/// "acpi: PCI0._INI: a name that is not there (FOO_)", for the first few.
+/// Safety: under the lock; the last run failed.
+unsafe fn complain(node: u32) {
+    var at: u32 = 0;
+    var name: u32 = 0;
+    let e = aml_error(borrow mut at as *mut u32, borrow mut name as *mut u32);
+    COMPLAINTS += 1;
+    if (COMPLAINTS > 5) {
+        return;
+    }
+    var out: [u8; 128] = [0; 128];
+    var line = TextWriter.create(mut out[..]);
+    line.text("acpi: ");
+    letters(mut line, aml_name(aml_parent(node)));
+    line.text(".");
+    letters(mut line, aml_name(node));
+    line.text(": ");
+    line.text(reason(e));
+    if (name != 0) {
+        line.text(" (");
+        letters(mut line, name);
+        line.text(")");
+    }
+    KernelLog.send(LogLevel.Warn, line);
+}
+
+/// The child of `n` that is called `name`, which has four letters and a zero; 0 when it has none of its own.
+/// Safety: under the lock.
+unsafe fn childOf(n: u32, name: StringView) -> u32 {
+    let c = aml_find(n, name.ptr as *CChar); // looks upward too
+    return if (c != 0 && aml_parent(c) == n) c else 0;
+}
+
+/// Runs a method for what it does.
+/// Safety: under the lock; `args` has `count` numbers.
+unsafe fn call(node: u32, args: *u64, count: u32) {
+    var at: u32 = 0;
+    var name: u32 = 0;
+    aml_drop(aml_evaluate(node, args, count));
+    if (aml_error(borrow mut at as *mut u32, borrow mut name as *mut u32) != 0) {
+        complain(node);
+    }
+}
+
+/// The number that `name` under `n` is or gives, or `other`.
+/// Safety: under the lock.
+unsafe fn numberOf(n: u32, name: StringView, other: u64) -> u64 {
+    let c = childOf(n, name);
+    if (c == 0) {
+        return other;
+    }
+    let v = aml_evaluate(c, 0 as *u64, 0);
+    let out = if (aml_kind(v) == INTEGER) aml_integer(v) else other;
+    aml_drop(v);
+    return out;
+}
+
+/// The node after `n` in the tree, its children first unless `over`; 0 past the last.
+/// Safety: under the lock.
+unsafe fn following(n: u32, over: bool) -> u32 {
+    if (!over && aml_child(n) != 0) {
+        return aml_child(n);
+    }
+    var at = n;
+    while (at != 0) {
+        if (aml_next(at) != 0) {
+            return aml_next(at);
+        }
+        at = aml_parent(at);
+        if (at == aml_parent(at)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/// Tells each device with registers in PCI settings that they can be reached (_REG).
+/// Safety: under the lock.
+unsafe fn connect() {
+    let args: [u64; 2] = [PCI_CONFIG as u64, 1];
+    var last: u32 = 0; // a device with two such regions is told once
+    var n = aml_find(0, "\\\0".ptr as *CChar);
+    while (n != 0) {
+        if (aml_region_space(n) == PCI_CONFIG && aml_parent(n) != last) {
+            last = aml_parent(n);
+            let told = childOf(last, "_REG\0");
+            if (told != 0) {
+                call(told, borrow args[0] as *u64, 2);
+            }
+        }
+        n = following(n, false);
+    }
+}
+
+/// _INI of every device that is there, those above first. One that is neither there nor working hides what is under it.
+/// Safety: under the lock.
+unsafe fn startDevices() -> u32 {
+    let began = clock_now_ns();
+    var devices: u32 = 0;
+    let root = aml_find(0, "\\\0".ptr as *CChar);
+    var n = root;
+    while (n != 0) {
+        var over = false;
+        if (aml_node_kind(n) == DEVICE || n == root) {
+            let status = if (n == root) PRESENT else numberOf(n, "_STA\0", PRESENT | WORKS);
+            over = (status & (PRESENT | WORKS)) == 0;
+            if ((status & PRESENT) != 0) {
+                devices += (n != root) as u32;
+                let first = childOf(n, "_INI\0");
+                if (first != 0) {
+                    call(first, 0 as *u64, 0);
+                }
+            }
+        }
+        if (clock_now_ns().wrappingSub(began) > START_NS) {
+            KernelLog.write(LogLevel.Warn, "acpi: the devices' own start takes too long, and is left there");
+            return devices;
+        }
+        n = following(n, over);
+    }
+    return devices;
+}
+
+/// \_S5 as the interpreter reads it, where the tables' bytes did not say how to turn the machine off.
+/// Safety: under the lock, at boot.
+unsafe fn softOff() {
+    if (Ptr.toBorrow(acpi_soft_off_get()).usable) {
+        return;
+    }
+    let v = aml_evaluate(aml_find(0, "\\_S5\0".ptr as *CChar), 0 as *u64, 0);
+    let a = aml_element(v, 0);
+    let b = aml_element(v, 1);
+    if (aml_kind(a) == INTEGER) {
+        acpi_soft_off_types(truncate<u8>(aml_integer(a) & 7), truncate<u8>(aml_integer(b) & 7));
+    }
+    aml_drop(a);
+    aml_drop(b);
+    aml_drop(v);
+}
+
+/// Loads the tables and starts what they describe.
+/// Safety: boot, thread context with interrupts on, after pci_init; once.
+@export("acpi_ns_init")
+unsafe fn init() {
+    mutex_init(lockOf(), "acpi\0".ptr as *CChar);
+    waitqueue_init(queueOf(), "acpi-events\0".ptr as *CChar);
+    var word: [u8; 8] = [0; 8];
+    let n = cmdline_get("acpi.aml\0".ptr as *CChar, borrow mut word[0] as *mut u8 as *mut CChar, 8);
+    if (n == 3 && word[0] == 0x6f && word[1] == 0x66 && word[2] == 0x66) { // off
+        KernelLog.write(LogLevel.Info, "acpi: the machine's own programs are off (acpi.aml=off)");
+        return;
+    }
+    var length: u32 = 0;
+    let first = acpi_aml_table(0, borrow mut length as *mut u32);
+    if (first.isNull()) {
+        return;
+    }
+    mutex_lock(lockOf());
+    aml_reset(first.add(REVISION_AT).read() >= 2);
+    var i: usize = 0;
+    loop {
+        let t = acpi_aml_table(i, borrow mut length as *mut u32);
+        if (t.isNull()) {
+            break;
+        }
+        let e = if (length as usize > HEADER) aml_load(t.add(HEADER), length - truncate<u32>(HEADER)) else 0;
+        if (e != 0) {
+            var out: [u8; 96] = [0; 96];
+            var line = TextWriter.create(mut out[..]);
+            line.text("acpi: table ");
+            line.decimal(i as u64);
+            line.text(" loads only in part: ");
+            line.text(reason(e));
+            KernelLog.send(LogLevel.Warn, line);
+        }
+        i += 1;
+    }
+    let events = arch_acpi_start();
+    connect();
+    let devices = startDevices();
+    softOff();
+    READY = true;
+
+    var names: u32 = 0;
+    var objects: u32 = 0;
+    var why: i32 = 0;
+    var missed: u32 = 0;
+    aml_counts(borrow mut names as *mut u32, borrow mut objects as *mut u32);
+    let skipped = aml_skipped(borrow mut why as *mut i32, borrow mut missed as *mut u32);
+    var out: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut out[..]);
+    line.text("acpi: ");
+    line.decimal(names as u64);
+    line.text(" names from ");
+    line.decimal(i as u64);
+    line.text(if (i == 1) " table, " else " tables, ");
+    line.decimal(devices as u64);
+    line.text(" devices");
+    if (events) {
+        line.text(", power button");
+    }
+    if (skipped != 0) {
+        line.text("; ");
+        line.decimal(skipped as u64);
+        line.text(" terms passed over, the first for ");
+        line.text(reason(why));
+        if (missed != 0) {
+            line.text(" (");
+            letters(mut line, missed);
+            line.text(")");
+        }
+    }
+    KernelLog.send(LogLevel.Info, line);
+    mutex_unlock(lockOf());
+    if (events) {
+        thread_create(waitForEvents, 0 as *mut void, "acpi\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    }
+}
+
+/// Safety: wait_floor_until's condition.
+@callback
+unsafe fn anyEvent(arg: *mut void) -> bool => PRESSED.load() != 0;
+
+/// The thread that a press of the power button wakes: init is asked for an orderly end.
+/// Safety: a kernel thread's entry.
+@callback
+unsafe fn waitForEvents(arg: *mut void) {
+    loop {
+        wait_floor_until(queueOf(), anyEvent, 0 as *mut void);
+        PRESSED.store(0);
+        KernelLog.write(LogLevel.Info, "acpi: the power button was pressed; asking init to power off");
+        let p = process_lookup(1);
+        if (!p.isNull()) {
+            signal_send(p, SIGUSR2, 0 as *signal_info);
+            process_put(p);
+        }
+        thread_sleep_ns(1_000_000_000); // a second press before then is the same one
+    }
+}
+
+/// The power button's event came.
+/// Safety: after acpi_ns_init; any context.
+@export("acpi_button_pressed")
+unsafe fn buttonPressed() {
+    PRESSED.store(1);
+    waitqueue_wake_one(queueOf());
+}
+
+/// Has the machine prepare to be turned off, \_PTS(5): what comes next is arch_power_off. A caller that cannot sleep, or
+/// that finds a program running for longer than two seconds, goes without.
+/// Safety: the end of the kernel, before the other CPUs stop.
+@export("acpi_ns_prepare_off")
+unsafe fn prepareOff() {
+    if (!READY || !arch_irq_enabled()) {
+        return;
+    }
+    for (i in 0..200) {
+        if (mutex_trylock(lockOf())) {
+            let node = aml_find(0, "\\_PTS\0".ptr as *CChar);
+            if (node != 0) {
+                let five: u64 = 5;
+                call(node, borrow five as *u64, 1);
+                KernelLog.write(LogLevel.Info, "acpi: the machine prepared to be turned off (_PTS)");
+            }
+            mutex_unlock(lockOf());
+            return;
+        }
+        thread_sleep_ns(10_000_000);
+    }
+}
+
+/// Notify(node, value), from a method: a device says that something about it changed.
+/// Safety: under the lock, inside a run.
+@export("aml_hw_notify")
+unsafe fn notify(node: u32, value: u64) {
+    var out: [u8; 64] = [0; 64];
+    var line = TextWriter.create(mut out[..]);
+    line.text("acpi: ");
+    letters(mut line, aml_name(node));
+    line.text(" says 0x");
+    line.hex(value, 0);
+    KernelLog.send(LogLevel.Debug, line);
+}

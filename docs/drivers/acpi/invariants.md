@@ -66,3 +66,20 @@ packed MPIDR affinity on AArch64, the same encoding
 `arch_smp_boot_hw_id()` returns, so `smp_init` skips exactly one entry.
 Check: `smp-online` (a mismatch would start the boot CPU twice or miss
 an AP, changing the online count). Gap: none.
+
+**AC9. A table's program ends, and leaves nothing.** A run ends with an
+error after 4 million steps, 10 seconds asleep or 20 seconds in all, or when
+a stack, a pool or its 16 MiB of texts and buffers is used up; whatever it
+held is let go of, the firmware's lock given back, and the names a method
+made removed. Starting every device takes at most 30 seconds. Check:
+`test_aml` "limits" (each such program, twice, with the counts of names,
+objects and allocations after it) and "damage" (tables with bytes changed).
+Gap: none known.
+
+**AC10. A table's program does not reach what is the kernel's.** An access to
+memory that the loader gave the kernel (`USABLE`, `LOADER_RECLAIMABLE`,
+`KERNEL`, `BOOTINFO`, `BOOT_PAGETABLES`, `ARCHIVE`, `EL2_STUB`), or to the
+ports of the interrupt controllers, the timer and PCI's address register, is
+an error to the method. Check: review (`aml_hw.cee`, `ownerOf` and `kept`).
+Gap: a device's registers are not guarded: firmware may write to a device
+that a driver also drives, as it may under every other system.

@@ -51,6 +51,35 @@ Marker: `SELFTEST: acpi` (name padded to 16 columns) `... ok (N ms)`.
   itself, with status 0, after `shutdown: power off through ACPI S5
   (port 0x0604, type 0)`.
 
+  Three more: `acpi-button` ends the boot with QEMU's power button
+  (`system_powerdown`); `acpi-prepare` gives QEMU a second table
+  (`tests/host/aml/power.asl`) whose device says on the serial port that it
+  starts and whose `_PTS` says that it ran, beside a device that is not there
+  and must say nothing; `acpi-off` boots with `acpi.aml=off`.
+
+- **Every boot test** requires the namespace's line: `acpi: N names from N
+  table(s)`, with nothing passed over.
+
+## Host test of the interpreter
+
+`tests/host/test_aml.c` runs `aml.cee` against memory, ports and PCI settings
+of its own, under ASan and UBSan, on tables compiled from `tests/host/aml/*.asl`:
+
+- "operators": `ops.asl`, some 180 checks over every operator, conversion and
+  kind of field. What it expects is what ACPICA answers: `tools/aml-cases.py`
+  compiles the sources with `iasl` and refuses one whose `MAIN` fails under
+  `acpiexec`. The compiled bytes are in the tree, so the test needs neither.
+- "limits": programs that never end, call themselves for ever, ask for too
+  much, or read past an end; and no memory at each allocation in turn.
+- "hardware": registers behind a bridge, an address that a method computes, a
+  field narrower than its access, the global lock, an access refused.
+- "names": the walk, the search upward, what is not there.
+- "damage": 600 good tables with a few bytes changed or cut short. `AML_DAMAGE`
+  and `AML_SEED` in the environment make it longer.
+
+`test_aml TABLE.aml PATH...` loads any compiled table and prints what the
+names are: for a look at a machine's own tables by hand.
+
 ## Host test of soft off
 
 `tests/host/test_acpi.c`, "acpi soft off": `\_S5` as QEMU and PC firmware

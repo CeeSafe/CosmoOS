@@ -72,6 +72,7 @@ Keys the kernel reads:
 | `root=PARTUUID=<guid>` | the root filesystem is on the GPT partition with that unique GUID (any case) |
 | `root=<device>` | the root filesystem is on the named block device (`vda2`); for development, since names depend on probe order |
 | `random.firmware=off` | the kernel neither mixes nor credits the firmware's seed (boot protocol v10): for a machine whose firmware is not trusted to generate, and for the entropy boot that must be seeded by its virtio-rng alone (`make test-entropy`) |
+| `acpi.aml=off` | none of the machine's own programs runs (docs/drivers/acpi/design.md, "The machine's own programs"): no `\_PTS`, no power button. For a machine whose tables make trouble |
 | `random.jitter=off` | no timing-jitter collection (docs/kernel/security/design.md §6, "Timing jitter"): on a machine with no other source the pool then stays unseeded, which is what the no-source entropy boot tests |
 | `serial=none` | AArch64: no serial console even when the firmware names one (boot protocol v9, "The serial console"): the framebuffer is the console from the first line. Read by the early console before `bootinfo_init`, with the same bounds. For testing the path a machine without a serial port takes (`make test-platforms`) |
 | `verbose` | the screen shows every line of the kernel's log, as the serial port does; without it the framebuffer console shows the ERROR and PANIC lines and what programs print (docs/kernel/diagnostics/design.md, "The quiet screen"). An image is built with it by `make CMDLINE='root=boot-disk verbose' image` |
