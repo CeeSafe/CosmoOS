@@ -49,7 +49,8 @@ x86_context_start:
     popq %rax               /* entry function */
     xorl %ebp, %ebp
     pushq $0                /* fake return address: backtraces stop here */
-    jmp *%rax
+    pushq %rax              /* a return, not an indirect jump (speculation.md) */
+    ret
     .size x86_context_start, . - x86_context_start
 
     .section .note.GNU-stack, "", @progbits

@@ -51,6 +51,22 @@ x86_syscall_entry:
     pushq %rcx
     pushq $0                    /* flags */
 
+    /* What user mode chose is in the frame and nowhere else: a path the
+     * processor only guesses finds no register to go by. */
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %ebp, %ebp
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
+    xorl %r11d, %r11d
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
     cld
     sti
 
@@ -87,6 +103,10 @@ x86_syscall_entry:
     popq %r11                   /* rflags */
     popq %rsp                   /* user rsp; ss discarded implicitly */
 
+    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
+    je 1f
+    verw x86_spec_selector(%rip)
+1:
     swapgs
     sysretq
 
@@ -109,6 +129,10 @@ full_restore:
     popq %rax
     /* rip cs rflags rsp ss remain: an IRETQ frame. A non-canonical rip
      * faults in user mode here, never in the kernel. */
+    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
+    je 2f
+    verw x86_spec_selector(%rip)
+2:
     swapgs
     iretq
     .size x86_syscall_entry, . - x86_syscall_entry

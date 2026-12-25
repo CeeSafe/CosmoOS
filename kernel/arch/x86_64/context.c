@@ -55,11 +55,12 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
         vm_space_switch(pc->cur_space, space);   /* maintains tlb_cpus around the CR3 write */
         pc->cur_space = space;
     }
-
     /* The user thread pointer (%fs base): kernel code never uses %fs, so
      * kernel threads keep whatever is there. */
-    if (next->proc)
+    if (next->proc) {
         wrmsr(MSR_FS_BASE, next->tls_base);
+        x86_spec_run(this_cpu()->cpu_id, next->proc->pid, space->mmu.root);
+    }
 }
 extern char x86_boot_stack_bottom[], x86_boot_stack_top[];
 

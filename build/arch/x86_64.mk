@@ -14,8 +14,13 @@ LOADER_TARGET := x86_64-unknown-windows
 
 # Kernel: higher-half (top 2 GiB) code model, no red zone (interrupts use
 # the current stack), general registers only (no FPU/SSE state to save),
-# static non-PIC.
+# static non-PIC. -mretpoline: every indirect jump and call goes through a
+# sequence whose guess is a return to a loop of the kernel's own, not one
+# that user code trained (docs/kernel/security/speculation.md); jump tables
+# are off with it. scripts/check-retpoline.sh reads the image for one that
+# does not, which could only be hand-written.
 KERNEL_ARCH_CFLAGS := \
+	-mretpoline \
 	-mcmodel=kernel -mno-red-zone -mgeneral-regs-only \
 	-fno-pic -fno-pie -DARCH_X86_64=1 \
 	$(KERNEL_STACK_PROTECTOR) -mstack-protector-guard=tls \

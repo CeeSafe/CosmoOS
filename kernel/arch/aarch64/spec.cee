@@ -1,0 +1,293 @@
+// spec.cee - What this kernel does about speculative execution on AArch64 (docs/kernel/security/speculation.md).
+//
+// As kernel/arch/x86_64/spec.cee: some defences are in the image on every machine (the fence in front of the user
+// copy, the masked indexes); this file decides the ones that depend on the processor, turns them on, and names at boot
+// what stays open. Two depend on it here:
+//
+//  - Branch history (Spectre-BHB). History written in user mode steers the kernel's indirect branches, so an entry
+//    from EL0 on a processor that does not keep it apart begins with a run of branches that fills it, or with the
+//    instruction or the firmware call that clears it. How many branches a core needs is in Arm's paper on Spectre-BHB.
+//  - Branch targets between programs (Spectre v2). A processor without FEAT_CSV2 shares its predictor; only the
+//    firmware can empty it (SMCCC_ARCH_WORKAROUND_1), when a CPU goes from one program to another.
+//
+// aarch64_spec_decide is pure: tests/host/test_spec.c asks it about real processors.
+
+// spec_ops.S.
+extern "C" {
+    fn aarch64_spec_read_ids(ids: *mut u64);
+    fn aarch64_spec_read_sctlr() -> u64;
+    fn aarch64_smccc(hvc: bool, function: u32, argument: u64) -> i64;
+    fn aarch64_spec_set_entry(how: u32);
+}
+
+/// What the decision rests on: identification registers, in the order aarch64_spec_read_ids writes them, and what the
+/// firmware offers.
+@repr(C)
+struct aarch64_spec_cpu {
+    midr: u64;
+    pfr0: u64;              // ID_AA64PFR0_EL1: CSV2, CSV3
+    mmfr1: u64;             // ID_AA64MMFR1_EL1: ECBHB
+    isar2: u64;             // ID_AA64ISAR2_EL1: CLRBHB
+    firmware_targets: bool; // SMCCC_ARCH_WORKAROUND_1
+    firmware_history: bool; // SMCCC_ARCH_WORKAROUND_3
+}
+
+/// What to do, and what stays open.
+@repr(C)
+struct aarch64_spec_plan {
+    entry: u32;          // for vectors.S: 0, a number of branches, ENTRY_INSTRUCTION, ENTRY_HVC or ENTRY_SMC
+    call_firmware: bool; // SMCCC_ARCH_WORKAROUND_1 between programs
+    open_meltdown: bool; // user code may read what the kernel maps
+    open_history: bool;
+    open_programs: bool; // one program can steer another's branches
+    open_store: bool;    // a load may run ahead of an older store
+}
+
+const ENTRY_INSTRUCTION: u32 = 1 << 31;
+const ENTRY_FIRMWARE: u32 = 1 << 30; // with ENTRY_SMC when the conduit is SMC
+const ENTRY_SMC: u32 = 1 << 29;
+
+const PSCI_FEATURES: u32 = 0x8400_000A;
+const SMCCC_VERSION: u32 = 0x8000_0000;
+const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
+const SMCCC_ARCH_WORKAROUND_1: u32 = 0x8000_8000;
+const SMCCC_ARCH_WORKAROUND_3: u32 = 0x8000_3FFF;
+
+fn field(register: u64, at: u32) -> u32 => truncate<u32>((register >> at) & 0xF);
+
+/// The part number of one of Arm's own cores, 0 for another maker's.
+fn armPart(midr: u64) -> u32 => if (((midr >> 24) & 0xFF) == 0x41) truncate<u32>((midr >> 4) & 0xFFF) else 0;
+
+/// Cortex-A34, A35, A53, A55: in order, nothing to leak from.
+fn inOrder(part: u32) -> bool => part == 0xD02 || part == 0xD04 || part == 0xD03 || part == 0xD05;
+
+/// The branches that fill a core's history, from the table in Arm's "Spectre-BHB: Speculative Target Reuse Attacks
+/// Version 1.7"; 0 for a core it gives another answer for, or none.
+fn historyLength(part: u32) -> u32 {
+    if (part == 0xD07 || part == 0xD08) { // Cortex-A57, A72
+        return 8;
+    }
+    if (part == 0xD0B || part == 0xD0E || part == 0xD0D || part == 0xD0C) { // A76, A76AE, A77, Neoverse N1
+        return 24;
+    }
+    // A78, A78AE, A78C, X1, X1C, X2, A710, Neoverse N2, Neoverse V1
+    if (part == 0xD41 || part == 0xD42 || part == 0xD4B || part == 0xD44 || part == 0xD4C || part == 0xD48 ||
+        part == 0xD47 || part == 0xD49 || part == 0xD40) {
+        return 32;
+    }
+    if (part == 0xD4D || part == 0xD81) { // A715, A720
+        return 38;
+    }
+    if (part == 0xD4E || part == 0xD4F) { // X3, Neoverse V2
+        return 132;
+    }
+    return 0;
+}
+
+/// Decides from what a processor and its firmware say. `smc` is the firmware's conduit.
+/// Safety: `cpu` is readable, `plan` writable.
+@export("aarch64_spec_decide")
+unsafe fn decide(cpu: *aarch64_spec_cpu, smc: bool, plan: *mut aarch64_spec_plan) {
+    let c = Ptr.toBorrow(cpu);
+    let part = armPart(c.midr);
+    let csv2 = field(c.pfr0, 56);
+    var p = aarch64_spec_plan {
+        entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false,
+        open_store: false,
+    };
+    if (!inOrder(part)) {
+        // CSV2 3 keeps history apart as well, ECBHB at an exception; Cortex-A510 and A520 do not run far enough ahead.
+        if (csv2 < 3 && field(c.mmfr1, 60) == 0 && part != 0xD46 && part != 0xD80) {
+            let branches = historyLength(part);
+            if (field(c.isar2, 28) != 0) {
+                p.entry = ENTRY_INSTRUCTION;
+            } else if (branches != 0) {
+                p.entry = branches;
+            } else if (c.firmware_history) {
+                p.entry = ENTRY_FIRMWARE | (if (smc) ENTRY_SMC else 0);
+            } else {
+                p.open_history = true;
+            }
+        }
+        if (csv2 == 0) {
+            p.call_firmware = c.firmware_targets;
+            p.open_programs = !c.firmware_targets;
+        }
+        // Without FEAT_CSV3 only the cores Arm names are known not to: A57, A72, A73.
+        p.open_meltdown = field(c.pfr0, 60) == 0 && part != 0xD07 && part != 0xD08 && part != 0xD09;
+        p.open_store = true;
+    }
+    plan.write(p);
+}
+
+/// The boot CPU's plan with every later CPU's added: a machine may mix cores, and a thread runs on any of them.
+/// Written by one CPU at a time, as each starts.
+static mut PLAN: aarch64_spec_plan = aarch64_spec_plan {
+    entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false, open_store: false,
+};
+static mut FIRMWARE: Firmware = Firmware { present: false, hvc: false, targets: false, history: false };
+
+struct Firmware {
+    present: bool;
+    hvc: bool;
+    targets: bool;
+    history: bool;
+}
+
+/// This CPU's plan.
+/// Safety: AArch64, after the firmware was asked.
+unsafe fn mine() -> aarch64_spec_plan {
+    var ids: [u64; 4] = [0; 4];
+    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 4] as *mut u64);
+    let f = Ptr.toBorrow(borrow mut FIRMWARE as *mut Firmware as *Firmware);
+    let cpu = aarch64_spec_cpu {
+        midr: ids[0], pfr0: ids[1], mmfr1: ids[2], isar2: ids[3], firmware_targets: f.targets,
+        firmware_history: f.history,
+    };
+    var plan = aarch64_spec_plan {
+        entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false,
+        open_store: false,
+    };
+    decide(borrow cpu as *aarch64_spec_cpu, !f.hvc, borrow mut plan as *mut aarch64_spec_plan);
+    return plan;
+}
+
+/// Every CPU's, as it starts, before it runs user code. The entry serves the CPU that needs the most: the largest
+/// value does, since a firmware call or the instruction (which all CPUs that have it accept) is above any count.
+/// Safety: one CPU at a time, on the CPU itself.
+@export("aarch64_spec_cpu_start")
+unsafe fn cpuStart() {
+    let one = mine();
+    let all = Ptr.toBorrowMut(borrow mut PLAN as *mut aarch64_spec_plan);
+    all.entry = if (one.entry > all.entry) one.entry else all.entry;
+    all.call_firmware = all.call_firmware || one.call_firmware;
+    all.open_meltdown = all.open_meltdown || one.open_meltdown;
+    all.open_history = all.open_history || one.open_history;
+    all.open_programs = all.open_programs || one.open_programs;
+    all.open_store = all.open_store || one.open_store;
+    aarch64_spec_set_entry(all.entry);
+}
+
+/// The last program each CPU ran, as `program` names it.
+static mut RAN: [u64; 64] = [0; 64];
+
+/// A program by its tables and its pid: a pid outlives exec, and a freed root comes back in a later process.
+fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
+
+/// This CPU is about to run a thread of process `pid`, whose page tables are at `root`. Where the last program here was
+/// another one (kernel threads between them change nothing), what that one taught the predictors must not steer this.
+/// Safety: with interrupts off, in the switch; `cpu` is the calling one's number.
+@export("aarch64_spec_run")
+unsafe fn run(cpu: u32, pid: i32, root: u64) {
+    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
+    let next = program(pid, root);
+    if (last.read() == next) {
+        return;
+    }
+    last.write(next);
+    if (Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan).call_firmware) {
+        let f = Ptr.toBorrow(borrow mut FIRMWARE as *mut Firmware as *Firmware);
+        aarch64_smccc(f.hvc, SMCCC_ARCH_WORKAROUND_1, 0);
+    }
+}
+
+fn item(line: borrow mut TextWriter, any: borrow mut bool, on: bool, text: StringView) {
+    if (!on) {
+        return;
+    }
+    if (any) {
+        line.text(", ");
+    }
+    any = true;
+    line.text(text);
+}
+
+/// The boot CPU's: asks the firmware what it offers, decides, and says so. `conduit` is aarch64_psci_conduit's: 1 for
+/// HVC, 0 for SMC, below 0 for none.
+/// Safety: once, on the boot CPU, before any other CPU or user code runs.
+@export("aarch64_spec_init")
+unsafe fn init(conduit: i32) {
+    let f = Ptr.toBorrowMut(borrow mut FIRMWARE as *mut Firmware);
+    f.hvc = conduit == 1;
+    // SMCCC 1.1 is asked about through PSCI, which firmware older than it answers too.
+    f.present = conduit >= 0 && aarch64_smccc(f.hvc, PSCI_FEATURES, SMCCC_VERSION as u64) >= 0 &&
+        aarch64_smccc(f.hvc, SMCCC_VERSION, 0) >= 0x10001;
+    if (f.present) {
+        f.targets = aarch64_smccc(f.hvc, SMCCC_ARCH_FEATURES, SMCCC_ARCH_WORKAROUND_1 as u64) >= 0;
+        f.history = aarch64_smccc(f.hvc, SMCCC_ARCH_FEATURES, SMCCC_ARCH_WORKAROUND_3 as u64) >= 0;
+    }
+    cpuStart();
+    let p = Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan);
+    {
+        var out: [u8; 200] = [0; 200];
+        var line = TextWriter.create(mut out[..]);
+        var any = true;
+        line.text("speculation: aarch64: fenced user copies");
+        if (p.entry != 0 && p.entry < ENTRY_SMC) {
+            line.text(", ");
+            line.decimal(p.entry as u64);
+            line.text(" branches at each entry");
+        }
+        item(mut line, mut any, (p.entry & ENTRY_INSTRUCTION) != 0, "history cleared at each entry");
+        item(mut line, mut any, (p.entry & ENTRY_FIRMWARE) != 0, "history cleared by the firmware at each entry");
+        item(mut line, mut any, p.call_firmware, "branch targets cleared by the firmware between programs");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    var out: [u8; 200] = [0; 200];
+    var line = TextWriter.create(mut out[..]);
+    var any = false;
+    line.text("speculation: open on this processor: ");
+    item(mut line, mut any, p.open_meltdown, "Meltdown (no page-table isolation)");
+    item(mut line, mut any, p.open_history, "branch history");
+    item(mut line, mut any, p.open_programs, "branches between programs (the firmware offers no way)");
+    item(mut line, mut any, p.open_store, "store bypass");
+    if (!any) {
+        line.text("nothing this kernel knows of");
+    }
+    KernelLog.send(if (p.open_meltdown || p.open_history) LogLevel.Warn else LogLevel.Info, line);
+}
+
+const SCTLR_WXN: u64 = 1 << 19;
+
+/// The protections in force, for the boot log. SCTLR_EL1 as it is, not as intended: WXN is set by arch_mmu_activate on
+/// the kernel's own tables (the loader's map RAM writable and executable), and this line says whether it was. The guard
+/// boot's harness matches it whole, so the others are lines of their own; the speculation lines come with the platform's,
+/// once the firmware can be asked.
+/// Safety: once the kernel's own tables are active.
+@export("arch_hardening_report")
+unsafe fn hardeningReport() {
+    var ids: [u64; 4] = [0; 4];
+    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 4] as *mut u64);
+    let pan = field(ids[2], 20) != 0;
+    let wxn = (aarch64_spec_read_sctlr() & SCTLR_WXN) != 0;
+    {
+        var out: [u8; 64] = [0; 64];
+        var line = TextWriter.create(mut out[..]);
+        line.text("hardening: aarch64:");
+        line.text(if (pan) " pan" else "");
+        line.text(if (wxn) " wxn" else "");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    // RAS decides what an asynchronous abort can be told apart from: without it ESR_EL1 carries no AET and every SError
+    // is uncontained (invariant I-ARCH-16).
+    let ras = field(ids[1], 28);
+    {
+        var out: [u8; 128] = [0; 128];
+        var line = TextWriter.create(mut out[..]);
+        line.text("async-error: aarch64: FEAT_RAS ");
+        line.text(if (ras != 0) "present" else "absent");
+        line.text(" (ID_AA64PFR0_EL1.RAS ");
+        line.decimal(ras as u64);
+        line.text(if (ras != 0) ")" else ") -- every SError classifies as uncontained");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    if (!pan || !wxn) {
+        var out: [u8; 112] = [0; 112];
+        var line = TextWriter.create(mut out[..]);
+        line.text("hardening: absent:");
+        line.text(if (pan) "" else " pan");
+        line.text(if (wxn) "" else " wxn");
+        line.text(if (pan) "" else " -- kernel access to user memory is unguarded");
+        KernelLog.send(LogLevel.Warn, line);
+    }
+}

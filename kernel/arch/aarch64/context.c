@@ -9,6 +9,7 @@
 #include <arch/context.h>
 #include <arch/mmu.h>
 #include <aarch64/fpu.h>
+#include <aarch64/platform.h>
 #include <aarch64/sysreg.h>
 
 void aarch64_context_start(void);
@@ -34,8 +35,10 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
         vm_space_switch(pc->cur_space, space);   /* maintains tlb_cpus around the TTBR0 write */
         pc->cur_space = space;
     }
-    if (next->proc)
+    if (next->proc) {
         WRITE_SYSREG(tpidr_el0, next->tls_base);
+        aarch64_spec_run(this_cpu()->cpu_id, next->proc->pid, space->mmu.root);
+    }
     if (next->single_step != (prev != NULL && prev->single_step))
         WRITE_SYSREG(mdscr_el1, next->single_step ? MDSCR_SS : 0);   /* only EL0 is stepped: KDE stays clear */
 }

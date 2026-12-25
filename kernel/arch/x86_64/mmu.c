@@ -100,6 +100,19 @@ static inline bool pte_sw_present(pte_t e)
     return (e & (PTE_P | PTE_SW_NONE)) != 0;
 }
 
+/* The address in such an entry stands inverted: a processor with L1TF reads
+ * the first-level cache at a not-present entry's address before it looks at
+ * P, and there is no memory at an address whose top bits are all set
+ * (docs/kernel/security/speculation.md). The two that turn it around: */
+static inline paddr_t pte_pa(pte_t e)
+{
+    return ((e & PTE_P) ? e : ~e) & PTE_ADDR_MASK;
+}
+static inline pte_t pte_make(paddr_t pa, pte_t flags)
+{
+    return (((flags & PTE_P) ? pa : ~pa) & PTE_ADDR_MASK) | flags;
+}
+
 static pte_t leaf_flags(vm_prot_t prot, vm_cache_t cache, unsigned flags, bool large)
 {
     pte_t f = (prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) ? PTE_P : PTE_SW_NONE;
@@ -471,7 +484,7 @@ int arch_mmu_map(struct arch_mmu_context *ctx, vaddr_t va, paddr_t pa, size_t le
         if (pte_sw_present(*e))
             return -EEXIST;   /* a PROT_NONE page is occupied too */
 
-        *e = (pa & PTE_ADDR_MASK) | leaf_flags(prot, cache, flags, level != LEVEL_PT);
+        *e = pte_make(pa, leaf_flags(prot, cache, flags, level != LEVEL_PT));
 
         va += level_size[level];
         pa += level_size[level];
@@ -549,13 +562,13 @@ int arch_mmu_protect(struct arch_mmu_context *ctx, vaddr_t va, size_t len, vm_pr
             v = next_boundary(v, w.level);
             continue;
         }
-        pte_t keep = *w.entry & (PTE_ADDR_MASK | PTE_PS | PTE_G | PTE_PCD | PTE_PWT | PTE_US | PTE_A | PTE_D);
+        pte_t keep = *w.entry & (PTE_PS | PTE_G | PTE_PCD | PTE_PWT | PTE_US | PTE_A | PTE_D);
         pte_t f = (prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) ? PTE_P : PTE_SW_NONE;
         if (prot & VM_PROT_WRITE)
             f |= PTE_RW;
         if (!(prot & VM_PROT_EXEC))
             f |= PTE_NX;
-        *w.entry = keep | f;
+        *w.entry = pte_make(pte_pa(*w.entry), keep | f);
         v += level_size[w.level];
     }
 
@@ -585,7 +598,7 @@ bool arch_mmu_query(const struct arch_mmu_context *ctx, vaddr_t va, paddr_t *pa,
     uint64_t sz = level_size[w.level];
 
     if (pa)
-        *pa = (e & PTE_ADDR_MASK & ~(sz - 1)) | (va & (sz - 1));
+        *pa = (pte_pa(e) & ~(sz - 1)) | (va & (sz - 1));
     if (prot) {
         vm_prot_t p = VM_PROT_NONE;
         if (e & PTE_P) {

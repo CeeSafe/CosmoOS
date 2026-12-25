@@ -47,6 +47,11 @@ void arch_cpu_halt_forever(void) __noreturn;
  * descriptor before its doorbell). x86-64: a store fence; AArch64: dsb sy. */
 void arch_dma_barrier(void);
 
+/* `index` when it is below `count`, else 0, decided by arithmetic rather than
+ * a branch: for an index user code chose, between its check and its use
+ * (docs/kernel/security/speculation.md). */
+uint64_t arch_index_nospec(uint64_t index, uint64_t count);
+
 /* One line per boot naming the CPU's protection features that are on,
  * and a WARN naming what is absent, with the consequence when the
  * missing feature is the guard on kernel access to user memory

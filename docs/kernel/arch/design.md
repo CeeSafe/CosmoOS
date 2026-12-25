@@ -438,8 +438,9 @@ nesting, so a page fault in a thread does not block a later preemption.
   thread switch (`fpu.c`).
 - **Symbolised backtraces**: addresses are resolved offline against
   `out/<arch>-<build>/kernel/kernel.map`.
-- **Speculative-execution mitigations** (IBRS, retpolines, PTI): none;
-  the target is QEMU/TCG. To be revisited with real hardware.
+- **Page-table isolation** (against Meltdown): backlog SEC-16. The other
+  speculative-execution defences are in
+  [speculation.md](../security/speculation.md).
 
 ## AArch64 mapping
 

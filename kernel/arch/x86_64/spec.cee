@@ -1,0 +1,365 @@
+// spec.cee - What this kernel does about speculative execution on x86-64 (docs/kernel/security/speculation.md).
+//
+// A processor runs ahead of what the program says and leaves traces of what it touched there. The defences are of
+// three kinds: ones the image has on every machine (retpolines, the fences at the entries and the user copies, the
+// masked indexes, the return-stack refill, addresses turned around in page-table entries without access), ones a
+// processor offers through a model-specific register or through VERW, and ones this kernel does not have. This file
+// decides the second kind from what CPUID and IA32_ARCH_CAPABILITIES say, turns it on on every CPU, and says all
+// three at boot, the third kind by name.
+//
+// x86_spec_decide is pure: tests/host/test_spec.c asks it about real processors, which QEMU's emulation cannot stand
+// in for (it offers none of these registers).
+
+// spec_ops.S and hvcall.S. CeeSafe has no inline assembly, and x86/cpu.h's would not compile in a host test elsewhere.
+extern "C" {
+    fn hv_rdmsr(msr: u32) -> u64;
+    fn hv_wrmsr(msr: u32, value: u64);
+    fn x86_spec_cpuid(leaf: u32, subleaf: u32, words: *mut u32);
+    fn x86_spec_read_cr4() -> u64;
+    fn x86_spec_set_clear(on: bool); // the byte the ways out to user mode look at
+    fn x86_spec_refill_returns();
+}
+
+/// What the decision rests on: CPUID's words and one register, 0 where the processor has no such leaf or register.
+@repr(C)
+struct x86_spec_cpu {
+    intel: bool; // and Intel's rules for a vendor this file does not know: the cautious reading
+    amd: bool;   // AMD and Hygon
+    family: u32;
+    model: u32;
+    leaf7_ebx: u32;
+    leaf7_edx: u32;
+    leaf7_2_edx: u32;
+    ext8_ebx: u32;
+    ext21_eax: u32;
+    ext21_ecx: u32;
+    arch_caps: u64;
+}
+
+/// What to do, and what stays open.
+@repr(C)
+struct x86_spec_plan {
+    spec_ctrl: u64;      // IA32_SPEC_CTRL on every CPU, 0: leave the register alone (it may not exist)
+    auto_ibrs: bool;     // EFER.AIBRSE: AMD's branch restriction that follows the privilege level
+    ibpb: bool;          // forget branch history when a CPU changes from one program to another
+    clear_buffers: bool; // VERW on every way out to user mode, and before the idle halt
+    open_meltdown: bool; // user code may read what the kernel maps: needs page tables of its own (SEC-16)
+    open_buffers: bool;  // the buffers leak and this processor's microcode has no VERW that clears them
+    open_history: bool;  // branch history from user mode steers the kernel's indirect branches
+    open_returns: bool;  // the kernel's own returns can be steered (Retbleed, SRSO)
+    open_programs: bool; // one program can steer another's branches: no IBPB
+    open_store: bool;    // a load may run ahead of an older store (no per-program switch yet: SEC-17)
+}
+
+// CPUID.7.0:EDX
+const EDX_MD_CLEAR: u32 = 1 << 10;
+const EDX_IBRS_IBPB: u32 = 1 << 26;
+const EDX_STIBP: u32 = 1 << 27;
+const EDX_ARCH_CAPS: u32 = 1 << 29;
+const EBX_RTM: u32 = 1 << 11;
+// CPUID.7.2:EDX
+const EDX2_RRSBA_CTRL: u32 = 1 << 2;
+const EDX2_BHI_CTRL: u32 = 1 << 4;
+// CPUID.80000008:EBX
+const EXT8_IBPB: u32 = 1 << 12;
+const EXT8_STIBP: u32 = 1 << 15;
+const EXT8_SSB_NO: u32 = 1 << 26;
+// CPUID.80000021:EAX and ECX
+const EXT21_VERW_CLEAR: u32 = 1 << 5;
+const EXT21_AUTO_IBRS: u32 = 1 << 8;
+const EXT21_SRSO_NO: u32 = 1 << 29;
+const EXT21_TSA_SQ_NO: u32 = 1 << 1;
+const EXT21_TSA_L1_NO: u32 = 1 << 2;
+// IA32_ARCH_CAPABILITIES
+const CAP_RDCL_NO: u64 = 1 << 0;
+const CAP_IBRS_ALL: u64 = 1 << 1;
+const CAP_RSBA: u64 = 1 << 2;
+const CAP_SSB_NO: u64 = 1 << 4;
+const CAP_MDS_NO: u64 = 1 << 5;
+const CAP_TAA_NO: u64 = 1 << 8;
+const CAP_MMIO_NO: u64 = 7 << 13; // SBDR_SSDP_NO, FBSDP_NO and PSDP_NO
+const CAP_FB_CLEAR: u64 = 1 << 17;
+const CAP_RRSBA: u64 = 1 << 19;
+const CAP_BHI_NO: u64 = 1 << 20;
+const CAP_RFDS_NO: u64 = 1 << 27;
+const CAP_RFDS_CLEAR: u64 = 1 << 28;
+// IA32_SPEC_CTRL
+const CTRL_IBRS: u64 = 1 << 0;
+const CTRL_STIBP: u64 = 1 << 1;
+const CTRL_RRSBA_DIS_S: u64 = 1 << 6;
+const CTRL_BHI_DIS_S: u64 = 1 << 10;
+
+const CR4_UMIP: u64 = 1 << 11;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+const MSR_EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const MSR_MCG_CAP: u32 = 0x179;
+const MSR_SPEC_CTRL: u32 = 0x48;
+const MSR_PRED_CMD: u32 = 0x49;
+const MSR_ARCH_CAPS: u32 = 0x10A;
+const PRED_CMD_IBPB: u64 = 1;
+const EFER_AIBRSE: u64 = 1 << 21;
+
+/// The Atoms that run in order, and everything before the Pentium Pro: nothing to leak from.
+fn inOrder(c: borrow x86_spec_cpu) -> bool =>
+    c.intel && (c.family < 6 || c.family == 6 && (c.model == 0x1C || c.model == 0x26 || c.model == 0x27 ||
+        c.model == 0x35 || c.model == 0x36));
+
+/// Skylake and what was made from it before Intel's enhanced IBRS: a return with an empty return stack asks the
+/// indirect predictor, which user code trains.
+fn returnsAskPredictor(c: borrow x86_spec_cpu) -> bool =>
+    c.family == 6 && (c.model == 0x4E || c.model == 0x5E || c.model == 0x55 || c.model == 0x66 || c.model == 0x8E ||
+        c.model == 0x9E || c.model == 0xA5 || c.model == 0xA6);
+
+/// Whether every way of reading the internal buffers that this processor could have is one it says it does not have.
+fn buffersSafe(c: borrow x86_spec_cpu) -> bool {
+    if (c.amd) {
+        return (c.ext21_eax & EXT21_VERW_CLEAR) == 0 ||
+            (c.ext21_ecx & (EXT21_TSA_SQ_NO | EXT21_TSA_L1_NO)) == (EXT21_TSA_SQ_NO | EXT21_TSA_L1_NO);
+    }
+    return (c.arch_caps & CAP_MDS_NO) != 0 && ((c.leaf7_ebx & EBX_RTM) == 0 || (c.arch_caps & CAP_TAA_NO) != 0) &&
+        ((c.arch_caps & CAP_FB_CLEAR) == 0 || (c.arch_caps & CAP_MMIO_NO) == CAP_MMIO_NO) &&
+        ((c.arch_caps & CAP_RFDS_CLEAR) == 0 || (c.arch_caps & CAP_RFDS_NO) != 0);
+}
+
+/// Decides from what a processor says of itself.
+/// Safety: `cpu` is readable, `plan` writable.
+@export("x86_spec_decide")
+unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
+    let c = Ptr.toBorrow(cpu);
+    var p = x86_spec_plan {
+        spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, open_meltdown: false, open_buffers: false,
+        open_history: false, open_returns: false, open_programs: false, open_store: false,
+    };
+    if (inOrder(c)) {
+        plan.write(p);
+        return;
+    }
+    let enhanced = c.intel && (c.leaf7_edx & EDX_IBRS_IBPB) != 0 && (c.arch_caps & CAP_IBRS_ALL) != 0;
+    p.auto_ibrs = c.amd && (c.ext21_eax & EXT21_AUTO_IBRS) != 0;
+    if (enhanced) {
+        p.spec_ctrl = CTRL_IBRS; // the sibling thread's branches are kept apart with it
+    } else if ((c.leaf7_edx & EDX_STIBP) != 0 || (c.ext8_ebx & EXT8_STIBP) != 0) {
+        p.spec_ctrl = CTRL_STIBP;
+    }
+    if (enhanced && (c.leaf7_2_edx & EDX2_BHI_CTRL) != 0 && (c.arch_caps & CAP_BHI_NO) == 0) {
+        p.spec_ctrl = p.spec_ctrl | CTRL_BHI_DIS_S;
+    }
+    // Retpolines answer branch history too, except where a return falls back on the predictor they avoid.
+    let fallsBack = (c.arch_caps & CAP_RRSBA) != 0;
+    if (enhanced && fallsBack && (c.leaf7_2_edx & EDX2_RRSBA_CTRL) != 0) {
+        p.spec_ctrl = p.spec_ctrl | CTRL_RRSBA_DIS_S;
+    }
+    p.open_history = enhanced && fallsBack && (c.arch_caps & CAP_BHI_NO) == 0 &&
+        (p.spec_ctrl & (CTRL_BHI_DIS_S | CTRL_RRSBA_DIS_S)) == 0;
+
+    p.ibpb = (c.leaf7_edx & EDX_IBRS_IBPB) != 0 || (c.ext8_ebx & EXT8_IBPB) != 0;
+    p.open_programs = !p.ibpb;
+
+    let clears = (c.leaf7_edx & EDX_MD_CLEAR) != 0 || (c.arch_caps & (CAP_FB_CLEAR | CAP_RFDS_CLEAR)) != 0 ||
+        c.amd && (c.ext21_eax & EXT21_VERW_CLEAR) != 0;
+    let safe = buffersSafe(c);
+    p.clear_buffers = clears && !safe;
+    p.open_buffers = !clears && !safe;
+
+    p.open_meltdown = c.intel && (c.arch_caps & CAP_RDCL_NO) == 0;
+    p.open_returns = if (c.amd) c.family >= 0x15 && c.family <= 0x19 && (c.ext21_eax & EXT21_SRSO_NO) == 0
+        else !enhanced && ((c.arch_caps & CAP_RSBA) != 0 || returnsAskPredictor(c));
+    p.open_store = (c.arch_caps & CAP_SSB_NO) == 0 && (c.ext8_ebx & EXT8_SSB_NO) == 0;
+    plan.write(p);
+}
+
+/// Decided by the boot CPU before any other runs, never written after.
+static mut PLAN: x86_spec_plan = x86_spec_plan {
+    spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, open_meltdown: false, open_buffers: false,
+    open_history: false, open_returns: false, open_programs: false, open_store: false,
+};
+
+/// Safety: after x86_spec_init, or in it.
+unsafe fn thePlan() -> *mut x86_spec_plan => borrow mut PLAN as *mut x86_spec_plan;
+
+struct Leaf {
+    eax: u32;
+    ebx: u32;
+    ecx: u32;
+    edx: u32;
+}
+
+/// One leaf's registers, all 0 where the processor's highest leaf of its kind is below it.
+/// Safety: x86.
+unsafe fn leaf(number: u32, sub: u32) -> Leaf {
+    var w: [u32; 4] = [0; 4];
+    x86_spec_cpuid(number & 0x8000_0000, 0, borrow mut w as *mut [u32; 4] as *mut u32);
+    if (w[0] < number) {
+        return Leaf { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    }
+    x86_spec_cpuid(number, sub, borrow mut w as *mut [u32; 4] as *mut u32);
+    return Leaf { eax: w[0], ebx: w[1], ecx: w[2], edx: w[3] };
+}
+
+/// Whether leaf 0's vendor is AuthenticAMD, or HygonGenuine, whose processors are AMD's.
+fn isAmd(l: borrow Leaf) -> bool =>
+    l.ebx == 0x6874_7541 && l.edx == 0x6974_6e65 && l.ecx == 0x444d_4163 ||
+        l.ebx == 0x6f67_7948 && l.edx == 0x6e65_476e && l.ecx == 0x656e_6975;
+
+/// The boot CPU's: asks the processor, decides.
+/// Safety: once, on the boot CPU, before x86_spec_cpu_start on any.
+@export("x86_spec_init")
+unsafe fn init() {
+    let l1 = leaf(1, 0);
+    let l7 = leaf(7, 0);
+    let l72 = if (l7.eax >= 2) leaf(7, 2) else Leaf { eax: 0, ebx: 0, ecx: 0, edx: 0 };
+    let e8 = leaf(0x8000_0008, 0);
+    let e21 = leaf(0x8000_0021, 0);
+    let l0 = leaf(0, 0);
+    let amd = isAmd(l0);
+    let base = (l1.eax >> 8) & 0xF;
+    let cpu = x86_spec_cpu {
+        intel: !amd,
+        amd: amd,
+        family: if (base == 0xF) base + ((l1.eax >> 20) & 0xFF) else base,
+        model: (l1.eax >> 4) & 0xF | (if (base == 0x6 || base == 0xF) ((l1.eax >> 16) & 0xF) << 4 else 0),
+        leaf7_ebx: l7.ebx,
+        leaf7_edx: l7.edx,
+        leaf7_2_edx: l72.edx,
+        ext8_ebx: e8.ebx,
+        ext21_eax: e21.eax,
+        ext21_ecx: e21.ecx,
+        arch_caps: if ((l7.edx & EDX_ARCH_CAPS) != 0) hv_rdmsr(MSR_ARCH_CAPS) else 0,
+    };
+    decide(borrow cpu as *x86_spec_cpu, thePlan());
+    // On in a debug build whatever the processor: VERW does no harm where it clears nothing, and QEMU's emulation, which
+    // announces no such microcode, would otherwise never take that way out.
+    if (cfg("CONFIG_DEBUG")) {
+        x86_spec_set_clear(true);
+    } else {
+        x86_spec_set_clear(Ptr.toBorrow(thePlan() as *x86_spec_plan).clear_buffers);
+    }
+}
+
+/// Every CPU's: the registers are its own.
+/// Safety: on each CPU as it starts, after x86_spec_init.
+@export("x86_spec_cpu_start")
+unsafe fn cpuStart() {
+    let p = Ptr.toBorrow(thePlan() as *x86_spec_plan);
+    if (p.auto_ibrs) {
+        hv_wrmsr(MSR_EFER, hv_rdmsr(MSR_EFER) | EFER_AIBRSE);
+    }
+    if (p.spec_ctrl != 0) {
+        hv_wrmsr(MSR_SPEC_CTRL, p.spec_ctrl);
+    }
+}
+
+/// The last program each CPU ran, as `program` names it.
+static mut RAN: [u64; 64] = [0; 64];
+
+/// A program by its tables and its pid: a pid outlives exec, and a freed root comes back in a later process.
+fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
+
+/// This CPU is about to run a thread of process `pid`, whose page tables are at `root`. Where the last program here was
+/// another one (kernel threads between them change nothing), what that one taught the predictors must not steer this.
+/// Safety: with interrupts off, in the switch; `cpu` is the calling one's number.
+@export("x86_spec_run")
+unsafe fn run(cpu: u32, pid: i32, root: u64) {
+    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
+    let next = program(pid, root);
+    if (last.read() == next) {
+        return;
+    }
+    last.write(next);
+    if (Ptr.toBorrow(thePlan() as *x86_spec_plan).ibpb) {
+        hv_wrmsr(MSR_PRED_CMD, PRED_CMD_IBPB);
+    }
+    x86_spec_refill_returns();
+}
+
+/// Adds `text` to a list, a comma before all but the first.
+fn item(line: borrow mut TextWriter, any: borrow mut bool, on: bool, text: StringView) {
+    if (!on) {
+        return;
+    }
+    if (any) {
+        line.text(", ");
+    }
+    any = true;
+    line.text(text);
+}
+
+/// Safety: after x86_spec_init.
+unsafe fn report() {
+    let p = Ptr.toBorrow(thePlan() as *x86_spec_plan);
+    {
+        var out: [u8; 240] = [0; 240];
+        var line = TextWriter.create(mut out[..]);
+        var any = true;
+        line.text("speculation: x86-64: retpolines, fenced entries, return stack refilled");
+        item(mut line, mut any, (p.spec_ctrl & CTRL_IBRS) != 0, "enhanced IBRS");
+        item(mut line, mut any, p.auto_ibrs, "automatic IBRS");
+        item(mut line, mut any, (p.spec_ctrl & CTRL_STIBP) != 0, "STIBP");
+        item(mut line, mut any, (p.spec_ctrl & CTRL_BHI_DIS_S) != 0, "BHI_DIS_S");
+        item(mut line, mut any, (p.spec_ctrl & CTRL_RRSBA_DIS_S) != 0, "RRSBA_DIS_S");
+        item(mut line, mut any, p.ibpb, "IBPB between programs");
+        item(mut line, mut any, p.clear_buffers, "buffers cleared for user mode");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    var out: [u8; 240] = [0; 240];
+    var line = TextWriter.create(mut out[..]);
+    var any = false;
+    line.text("speculation: open on this processor: ");
+    item(mut line, mut any, p.open_meltdown, "Meltdown (no page-table isolation)");
+    item(mut line, mut any, p.open_buffers, "internal buffers (microcode without MD_CLEAR)");
+    item(mut line, mut any, p.open_history, "branch history");
+    item(mut line, mut any, p.open_returns, "returns (Retbleed, SRSO)");
+    item(mut line, mut any, p.open_programs, "branches between programs (no IBPB)");
+    item(mut line, mut any, p.open_store, "store bypass");
+    if (!any) {
+        line.text("nothing this kernel knows of");
+    }
+    let serious = p.open_meltdown || p.open_buffers || p.open_returns || p.open_history;
+    KernelLog.send(if (serious) LogLevel.Warn else LogLevel.Info, line);
+}
+
+/// The protections in force, for the boot log. What CR4 says, not what CPUID promised: the line is the boot's evidence,
+/// and the guard boot's harness requires it whole, so the others are lines of their own.
+/// Safety: once the kernel's own tables are active.
+@export("arch_hardening_report")
+unsafe fn hardeningReport() {
+    let cr4 = x86_spec_read_cr4();
+    let smep = (cr4 & CR4_SMEP) != 0;
+    let smap = (cr4 & CR4_SMAP) != 0;
+    let umip = (cr4 & CR4_UMIP) != 0;
+    {
+        var out: [u8; 64] = [0; 64];
+        var line = TextWriter.create(mut out[..]);
+        line.text("hardening: x86-64:");
+        line.text(if ((hv_rdmsr(MSR_EFER) & EFER_NXE) != 0) " nx" else "");
+        line.text(if (smep) " smep" else "");
+        line.text(if (smap) " smap" else "");
+        line.text(if (umip) " umip" else "");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    // MCG_CAP's bank count is how much of a machine check this kernel can read (invariant I-ARCH-16); CPUID.1:EDX bit
+    // 14 is MCA.
+    let banks = if ((leaf(1, 0).edx & (1u32 << 14)) != 0) hv_rdmsr(MSR_MCG_CAP) & 0xFF else 0;
+    {
+        var out: [u8; 112] = [0; 112];
+        var line = TextWriter.create(mut out[..]);
+        line.text("async-error: x86-64: ");
+        line.decimal(banks);
+        line.text(if (banks == 1) " machine-check bank" else " machine-check banks");
+        line.text(if (banks != 0) "" else " -- every machine check classifies as uncontained");
+        KernelLog.send(LogLevel.Info, line);
+    }
+    if (!smep || !smap || !umip) {
+        var out: [u8; 112] = [0; 112];
+        var line = TextWriter.create(mut out[..]);
+        line.text("hardening: absent:");
+        line.text(if (smep) "" else " smep");
+        line.text(if (smap) "" else " smap");
+        line.text(if (umip) "" else " umip");
+        line.text(if (smap) "" else " -- kernel access to user memory is unguarded");
+        KernelLog.send(LogLevel.Warn, line);
+    }
+    report();
+}

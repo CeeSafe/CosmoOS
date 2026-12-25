@@ -71,4 +71,5 @@ void aarch64_platform_report(void)
 
     kinfo("platform: firmware OEM '%s'%s; console %s; %s; %s; PSCI %s", oem, qemu ? " (QEMU)" : "", console, gic,
           timer, conduit == 1 ? "HVC" : conduit == 0 ? "SMC" : "none");
+    aarch64_spec_init(conduit);   /* asks the firmware, so once the conduit is known */
 }

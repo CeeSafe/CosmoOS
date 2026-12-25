@@ -41,6 +41,7 @@ void arch_user_access_begin(void)
 {
     if (aarch64_cpu_info()->has_pan)
         __asm__ volatile(".inst 0xd500409f" ::: "memory");   /* msr pan, #0 */
+    __asm__ volatile("dsb nsh; isb" ::: "memory");   /* the range check is decided before the copy starts */
 }
 
 void arch_user_access_end(void)

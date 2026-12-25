@@ -57,6 +57,32 @@
     mrs x21, tpidr_el1
     msr sp_el0, x21
     .endm
+    /* Branch history written at EL0 must not steer the kernel's indirect
+     * branches (Spectre-BHB; spec.cee chooses, spec_ops.S says how to read it).
+     * Before the first of them, with the frame saved: x0-x3 and x21 are
+     * free. The loop is Arm's. */
+    .macro clear_history
+    adrp x21, aarch64_spec_entry
+    ldr w21, [x21, :lo12:aarch64_spec_entry]
+    cbz w21, 5f
+    tbnz w21, #31, 2f
+    tbnz w21, #30, 3f
+1:  b . + 4
+    subs w21, w21, #1
+    b.ne 1b
+    dsb nsh
+    b 4f
+2:  hint #22                    /* CLRBHB */
+    b 4f
+3:  mov w0, #0x3FFF             /* SMCCC_ARCH_WORKAROUND_3 */
+    movk w0, #0x8000, lsl #16
+    tbnz w21, #29, 6f
+    hvc #0
+    b 4f
+6:  smc #0
+4:  isb
+5:
+    .endm
     .macro save_sp_kernel
     add x21, sp, #FRAME_SIZE
     str x21, [sp, #FRAME_OFF_SP]
@@ -140,6 +166,7 @@ el1_irq:
 el0_sync:
     save_frame AARCH64_ENTRY_EL0_SYNC
     save_sp_user
+    clear_history
     mov x0, sp
     bl aarch64_trap_entry
     ldr x21, [sp, #FRAME_OFF_SP]
@@ -151,6 +178,7 @@ el0_sync:
 el0_irq:
     save_frame AARCH64_ENTRY_EL0_IRQ
     save_sp_user
+    clear_history
     mov x0, sp
     bl aarch64_trap_entry
     ldr x21, [sp, #FRAME_OFF_SP]
@@ -177,6 +205,7 @@ el1_serror:
 el0_serror:
     save_frame AARCH64_ENTRY_EL0_SERROR
     save_sp_user
+    clear_history
     mov x0, sp
     bl aarch64_trap_entry
     ldr x21, [sp, #FRAME_OFF_SP]

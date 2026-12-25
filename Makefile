@@ -863,8 +863,11 @@ analysis-gate:
 		--arch $(ARCH) --baseline $(ROOT)/tools/analysis/$(ARCH).json \
 		--inventory $(OUT)/analysis-inventory.json $(ANALYSIS_REPORTS)
 
-analyze: $(KERNEL_ANALYZE) $(LOADER_ANALYZE) $(MODULE_ANALYZE) $(PKG_ANALYZE) $(KERNEL_ELF)
+analyze: $(KERNEL_ANALYZE) $(LOADER_ANALYZE) $(MODULE_ANALYZE) $(PKG_ANALYZE) $(KERNEL_ELF) $(MODULE_KOS)
 	$(Q)$(ROOT)/scripts/check-fpregs.sh $(KERNEL_ELF) $(OBJDUMP)
+ifeq ($(ARCH),x86_64)
+	$(Q)$(ROOT)/scripts/check-retpoline.sh $(OBJDUMP) $(KERNEL_ELF) $(MODULE_KOS)
+endif
 	$(Q)$(MAKE) --no-print-directory analysis-gate
 
 reproducible:

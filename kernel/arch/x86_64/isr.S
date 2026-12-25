@@ -63,6 +63,7 @@ isr_debug:
     testb $3, 24(%rsp)
     jz isr_paranoid
     swapgs
+    lfence                      /* not with the user's GS on a guessed path */
     pushq %rax
     movq %rsp, %rax
     movq %gs:PERCPU_KERNEL_STACK_TOP, %rsp
@@ -112,6 +113,7 @@ isr_paranoid:
     swapgs
     movl $1, %ebx
 1:
+    lfence                      /* the kernel's GS is in before anything goes through it */
     cld
     mov %rsp, %rdi
     call x86_trap_paranoid
@@ -136,6 +138,12 @@ isr_paranoid:
     popq %rbx
     popq %rax
     add $16, %rsp
+    testb $3, 8(%rsp)
+    jz 3f
+    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
+    je 3f
+    verw x86_spec_selector(%rip)
+3:
     iretq
     .size isr_paranoid, . - isr_paranoid
 
@@ -164,6 +172,23 @@ isr_common:
     jz 1f
     swapgs
 1:
+    /* The kernel's GS is in, whichever way that went, before anything goes
+     * through it; and no register still holds what user mode chose (rbp
+     * stays: a backtrace through a kernel frame follows it). */
+    lfence
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
+    xorl %r11d, %r11d
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
     cld
     mov %rsp, %rdi
     call x86_trap_dispatch
@@ -193,6 +218,12 @@ isr_common:
 
     /* Drop vector and error code. */
     add $16, %rsp
+    testb $3, 8(%rsp)
+    jz 3f
+    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
+    je 3f
+    verw x86_spec_selector(%rip)
+3:
     iretq
     .size isr_common, . - isr_common
 

@@ -86,7 +86,10 @@ void arch_user_enter(uintptr_t entry, uintptr_t sp)
         "xorl %%r13d, %%r13d\n\t"
         "xorl %%r14d, %%r14d\n\t"
         "xorl %%r15d, %%r15d\n\t"
-        "iretq\n\t"
+        "cmpb $0, x86_spec_clear(%%rip)\n\t"   /* spec_ops.S */
+        "je 1f\n\t"
+        "verw x86_spec_selector(%%rip)\n\t"
+        "1: iretq\n\t"
         :
         : [ss] "i"(USER_SS), [sp] "r"(sp), [fl] "i"(RFLAGS_IF | 0x2), [cs] "i"(USER_CS), [ip] "r"(entry)
         : "memory");
@@ -111,6 +114,7 @@ void arch_user_access_begin(void)
 {
     if (x86_cpu_info()->has_smap)
         __asm__ volatile("stac" ::: "memory");
+    __asm__ volatile("lfence" ::: "memory");   /* the range check is decided before the copy starts */
 }
 
 void arch_user_access_end(void)
