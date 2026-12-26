@@ -16,6 +16,7 @@
 #include <kernel/cred.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
+#include <kernel/loopdev_types.h>
 #include <kernel/mutex.h>
 #include <kernel/part.h>
 #include <kernel/sched.h>
@@ -66,6 +67,7 @@ void kobject_put(struct kobject *o)
     disk_of((struct blkdev *)o)->refs--;
 }
 
+static bool g_loop_disk;   /* the last disk is loop1's */
 static void come(unsigned i)
 {
     struct disk *d = &g_disks[i];
@@ -76,6 +78,8 @@ static void come(unsigned i)
     d->refs = 1;
     /* Two disks take turns with each name, and are not alike. */
     snprintf(d->bd.name, sizeof(d->bd.name), "vd%c", (char)('a' + i / 2));
+    if (g_loop_disk && i == DISKS - 1)
+        snprintf(d->bd.name, sizeof(d->bd.name), "loop1");
     d->bd.sector_size = i % 3 == 0 ? 4096 : 512;
     d->bd.capacity = (BYTES - (i % 2 ? 512 * (1 + pick(9)) : 0)) / d->bd.sector_size;
     d->bd.read_only = false;
@@ -162,6 +166,33 @@ bool blk_part_info(const struct blkdev *bd, struct blk_part_info *out)
 }
 int blk_part_scan(struct blkdev *bd, unsigned *n) { return (void)n, g_scans++, disk_of(bd)->claimed ? -EBUSY : 0; }
 
+/* ---- the numbers of loopdev.cee: three ---- */
+
+static bool g_kept[3];
+static int g_opens[3];
+static uint32_t g_asked;
+static bool g_asked_ro;
+static bool g_loops;
+void loop_init(void) { g_loops = true; }
+int loop_index(const char *name)
+{
+    return strncmp(name, "loop", 4) == 0 && name[4] >= '0' && name[4] < '3' && !name[5] ? name[4] - '0' : -1;
+}
+bool loop_name(uint32_t i, char *out)
+{
+    memset(out, 0, 16);
+    if (i < 3 && g_kept[i])
+        snprintf(out, 16, "loop%u", i);
+    return i < 3;
+}
+void loop_opened(uint32_t i, bool now) { g_opens[i] += now ? 1 : -1; }
+int64_t loop_request(uint32_t i, uint32_t req, uint64_t arg, bool ro)
+{
+    CHECK(i == 1 && arg == 77);
+    g_asked = req, g_asked_ro = ro;
+    return 5;
+}
+
 /* ---- memory, locks, the user, the audit ---- */
 
 static long g_live;
@@ -186,7 +217,7 @@ void mutex_unlock(struct mutex *m) { (void)m; }
 static bool g_trusted = true;
 bool cred_use(uint32_t priv, const char *what, const char *on)
 {
-    CHECK(priv == PRIV_SYS_ADMIN && what && on && strncmp(on, "vd", 2) == 0);
+    CHECK(priv == PRIV_SYS_ADMIN && what && on && (strncmp(on, "vd", 2) == 0 || loop_index(on) >= 0));
     return g_trusted;
 }
 int copy_to_user(uint64_t to, const void *from, size_t n)
@@ -315,6 +346,13 @@ static void settled(void)
     g_restless = g_troubled = false;
     disk_nodes_settle();
     unsigned disks = 0, nodes = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "loop%u", i);
+        bool disk = i == 1 && g_loop_disk && g_disks[DISKS - 1].registered;
+        CHECK((node_named(name) != NULL) == (g_kept[i] || disk));
+        disks += g_kept[i] && !disk;
+    }
     for (unsigned i = 0; i < DISKS; i++) {
         if (!g_disks[i].registered)
             continue;
@@ -322,7 +360,8 @@ static void settled(void)
         struct node *n = node_named(g_disks[i].bd.name);
         CHECK(n != NULL && n->refs >= 2);
         CHECK(n && n->vn.size == g_disks[i].bd.capacity * g_disks[i].bd.sector_size);
-        CHECK(n && disk_nodes_minor(n->name) == n->vn.ino);
+        CHECK(n && disk_nodes_number(n->name) == (loop_index(n->name) >= 0 ? 7ull << 32 | 1 : 259ull << 32 | n->vn.ino));
+        CHECK(n && disk_nodes_number_at(n->vn.ino) == disk_nodes_number(n->name));
     }
     for (struct node *n = g_nodes; n; n = n->next)
         nodes += n->linked;
@@ -343,7 +382,7 @@ static void test_come_and_go(void)
     come(4);
     CHECK(node_named("vdc") == NULL);   /* the thread's to make, not the one who registers */
     settled();
-    CHECK(node_named("vdc") != NULL && disk_nodes_minor("vdz") == 0);
+    CHECK(node_named("vdc") != NULL && disk_nodes_number("vdz") == 259ull << 32);
     go(0);
     come(1);   /* another disk by the same name, of another size, before anybody looked */
     settled();
@@ -514,10 +553,43 @@ static void test_asks(void)
     close_it(&o);
 }
 
+/* A loop device's number has its file before it is a disk and after: opened then, the file reaches whatever the number
+ * is now. */
+static void test_loops(void)
+{
+    struct open o, ro;
+    uint64_t v = 1;
+    uint8_t b[512];
+    all_go();
+    CHECK(g_loops);
+    g_loop_disk = g_kept[1] = g_kept[2] = true;
+    settled();
+    CHECK(node_named("loop1")->vn.size == 0 && open_it(&o, "loop1", COSMO_O_RDWR) == 0 && g_opens[1] == 1);
+    CHECK(o.n->ops->read_file(o.f.vn, &o.f, 0, b, 512) == 0 && o.n->ops->write_file(o.f.vn, &o.f, 0, b, 512) == -ENOSPC);
+    CHECK(o.n->ops->ioctl(o.f.vn, &o.f, 0x80081272, (uint64_t)(uintptr_t)&v) == 0 && v == 0);
+    CHECK(o.n->ops->ioctl(o.f.vn, &o.f, 0x1268, (uint64_t)(uintptr_t)&v) == -ENXIO && o.n->ops->sync(o.f.vn) == 0);
+    CHECK(o.n->ops->ioctl(o.f.vn, &o.f, 0x4C05, 77) == 5 && g_asked == 0x4C05 && !g_asked_ro);
+    CHECK(open_it(&ro, "loop1", COSMO_O_RDONLY) == 0 && ro.n->ops->ioctl(ro.f.vn, &ro.f, 0x4C00, 77) == 5 && g_asked_ro);
+    come(DISKS - 1);
+    settled();
+    CHECK(o.n->ops->read_file(o.f.vn, &o.f, 512, b, 512) == 512 && memcmp(b, g_disks[DISKS - 1].held + 512, 512) == 0);
+    CHECK(o.n->ops->write_file(o.f.vn, &o.f, 512, b, 512) == 512 && g_disks[DISKS - 1].refs == 1);
+    g_disks[DISKS - 1].bd.read_only = true;
+    CHECK(open_it(&ro, "loop1", COSMO_O_RDWR) == -EROFS && g_opens[1] == 2 && g_disks[DISKS - 1].refs == 1);
+    go(DISKS - 1);
+    settled();
+    CHECK(o.n->ops->read_file(o.f.vn, &o.f, 0, b, 512) == 0 && node_named("loop1") == o.n);
+    CHECK(open_it(&ro, "loop1", COSMO_O_RDONLY) == 0 && g_opens[1] == 3);
+    close_it(&ro), close_it(&ro), close_it(&o);
+    CHECK(g_opens[1] == 0);
+    g_kept[1] = g_kept[2] = g_loop_disk = false;
+    settled();
+}
+
 static void test_nothing_kept(void)
 {
     all_go();
-    CHECK(g_nodes == NULL && g_live == 3);   /* the three names there were */
+    CHECK(g_nodes == NULL && g_live == 5);   /* the five names there were */
     for (unsigned i = 0; i < DISKS; i++)
         CHECK(g_disks[i].refs == 0);
 }
@@ -529,6 +601,7 @@ int main(void)
         { "disks' bytes", test_bytes },
         { "disks refused", test_refused },
         { "disks' answers", test_asks },
+        { "loop devices' files", test_loops },
         { "disks give all back", test_nothing_kept },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));

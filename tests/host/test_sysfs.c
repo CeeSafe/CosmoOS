@@ -121,12 +121,12 @@ bool blkctl_device(unsigned i, struct cosmo_blkctl_dev *out)
 }
 
 /* The disk's file in /dev has the number: here its place, from 40 up. */
-uint32_t disk_nodes_minor(const char *name)
+uint64_t disk_nodes_number(const char *name)
 {
     for (unsigned i = 0; i < g_nblk; i++)
         if (strcmp(g_blk[i].name, name) == 0)
-            return 40 + i;
-    return 0;
+            return 259ull << 32 | (40 + i);
+    return 259ull << 32;
 }
 
 static struct device_driver g_driver = { .name = "ahci" };

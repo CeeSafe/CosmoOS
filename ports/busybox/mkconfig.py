@@ -27,7 +27,7 @@ FOLD PASTE COMM CKSUM BASE64 UNZIP BZIP2 BUNZIP2 XZ UNXZ ZCAT MKTEMP LOGGER SETS
 PS KILL
 CHOWN CHGRP SU
 REBOOT HALT HWCLOCK NTPD
-MOUNT UMOUNT PATCH
+MOUNT UMOUNT PATCH LOSETUP
 NICE RENICE
 LOGIN PASSWD
 ADJTIMEX
@@ -71,14 +71,14 @@ FORCE = {
     # Shell completeness S6: mount and umount over the Linux mount(2) and
     # umount2(2) doors. LABEL= and UUID= need BusyBox's volume_id, which
     # has no cosmofs probe (the native /sbin/blkid reads both, and swapon
-    # takes a disk by its name); there are no loop devices, and
-    # no NFS or CIFS client; /proc/mounts is the mount table.
+    # takes a disk by its name); a loop
+    # device is asked for through /dev/loop-control, which makes its file; no NFS or CIFS client; /proc/mounts is the mount table.
     "FEATURE_MOUNT_LABEL": "n",
     "FEATURE_SWAPONOFF_LABEL": "n",
     "FEATURE_MOUNT_NFS": "n",
     "FEATURE_MOUNT_CIFS": "n",
     "FEATURE_MOUNT_HELPERS": "n",
-    "FEATURE_MOUNT_LOOP": "n",
+    "FEATURE_MOUNT_LOOP": "y",
     "FEATURE_MOUNT_LOOP_CREATE": "n",
     "FEATURE_MTAB_SUPPORT": "n",
     # The console's login: passwd hashes a new password with SHA-512 crypt ($6$), not defconfig's DES, which keeps

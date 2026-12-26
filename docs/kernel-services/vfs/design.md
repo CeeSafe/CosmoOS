@@ -610,8 +610,48 @@ is not seen. Linux allows such writes; here nothing needs them, and they destroy
 filesystem.
 
 **Numbers.** `st_rdev` is Linux's 259 for disks with no major number of their own,
-and the node's inode number as the minor. `/sys/block/*/dev` and
-`/proc/partitions` say the same (`disk_nodes_minor`).
+and the node's inode number as the minor; a loop device has Linux's 7 and its
+number. `/sys/block/*/dev` and `/proc/partitions` say the same
+(`disk_nodes_number`).
+
+## Files as disks (`loopdev.cee`)
+
+A file can be a disk, `/dev/loop0` and on: what `mount -o loop` and `losetup` do
+with an ISO image or a disk image. They are BusyBox's, or any Linux program's; the
+requests are those of `linux/loop.h`, made of `/dev/loop-control` (which number is
+free, one more, one less) and of the number's own file in `/dev`
+(`LOOP_CONFIGURE`, `LOOP_SET_FD`, `LOOP_SET_STATUS64`, `LOOP_GET_STATUS64`,
+`LOOP_SET_CAPACITY`, `LOOP_CLR_FD`). There are 64 numbers.
+
+**A number and a disk.** A disk is registered with the block layer when a file is
+put behind a number, and unregistered when it is taken away, so every registered
+disk has a size and nothing else in the kernel knows of disks that are none. The
+number's file in `/dev` is there from the moment somebody asked for it, because the
+requests that attach are made of it, and an open file of it reaches whatever the
+number is now (a file of any other disk holds the disk it opened).
+
+**A thread for each disk.** The block layer hands over a request with the locks held
+that the filesystem on the disk holds. So `submit` only queues it, and the disk's
+thread, which holds nothing, reads and writes the file as a program would. The two
+filesystems never nest, whichever they are, and a file on a mounted loop device can
+be a disk in its turn. The transfers go through the file's page cache; a flush is
+the file's `fsync`, so what a filesystem on the disk believes safe is safe.
+
+**Memory.** Writers wait when too much is unwritten, and those they wait for may be
+waiting for this thread. It does not wait with them: at the bound it writes its own
+file back and goes on. For the same reason a loop device cannot be swapped to
+(`-EINVAL`): its thread needs memory to write the file.
+
+**Going away.** `LOOP_CLR_FD` on a disk that is mounted, or that somebody else has
+open, makes it go when neither is so any more, and so does `LO_FLAGS_AUTOCLEAR`,
+which `mount -o loop` sets: the unmount (`loop_unused`) and the last close
+(`loop_opened`) look. While the file is a disk it is open, so its own filesystem
+is busy. A file cut short under its disk gives `-EIO` where it ends.
+
+**What differs from Linux.** A file too small for one sector is `-EINVAL`, not a disk
+of no size; only regular files; `LOOP_SET_STATUS64` that would move or resize a
+mounted disk is `-EBUSY`; no direct I/O, no encryption, no `LOOP_CHANGE_FD`; the
+32-bit `LOOP_SET_STATUS` and `LOOP_GET_STATUS` are not there.
 
 ## Per-open character devices
 

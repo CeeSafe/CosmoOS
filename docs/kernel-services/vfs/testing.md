@@ -118,6 +118,16 @@ a file is open, refusals, every answer, and no reference or byte kept. Five
 deliberate faults each fail it. `lxdisk`, in every boot
 ([Linux personality](../../compat/linux/testing.md)), does it on the test disk.
 
+`test_loopdev` runs `loopdev.cee` over files, a block layer and descriptors of its
+own: one file through every request; then 60,000 requests, transfers, opens,
+closes, mounts and unmounts in any order over five numbers and four files, some of
+them failing, compared with a model of which number is what; and every number
+taken. No file is read, written or let go under the driver's lock, no request is
+served in its caller's call, and every reference and allocation is given back.
+Seven deliberate faults each fail it. `lxext`'s part `file`, in every boot, mounts an ISO image from a file and
+writes to a file as a disk; `test-busybox`'s script makes a cosmofs in a file and
+mounts it with `losetup` and with `mount -o loop`.
+
 ## Self-tests (`kernel-services/vfs/vfstest_*.cee`, `kernel-services/filesystem/cosmofs/cosmofstest_*.cee`)
 
 **`crc32c`**: the standard vector and incremental update.

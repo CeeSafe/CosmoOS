@@ -309,6 +309,10 @@ static int bench(void)
     return 0;
 }
 
+/* disknodes.cee: the numbers of the disk whose node has the inode. */
+uint64_t disk_nodes_number_at(uint64_t ino);
+uint64_t disk_nodes_number_at(uint64_t ino) { return 259ull << 32 | (ino & 0xFFFFF); }
+
 int main(void)
 {
     if (getenv("LINUX_BENCH") != NULL)

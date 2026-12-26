@@ -388,6 +388,8 @@ static struct blkdev g_bd[NBD];
 static const struct kobject_type g_bd_type = { .name = "blkdev" };
 
 bool vm_swap_uses(const struct blkdev *bd) { return (void)bd, false; }
+void loop_unused(struct blkdev *bd);
+void loop_unused(struct blkdev *bd) { (void)bd; }   /* loopdev.cee: a disk that is a file */
 const struct blkdev *blk_part_disk(const struct blkdev *bd)
 {
     unsigned i = (unsigned)(bd - g_bd);

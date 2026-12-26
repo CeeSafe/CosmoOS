@@ -1,0 +1,29 @@
+--- a/libbb/loop.c
++++ b/libbb/loop.c
+@@ -8,14 +8,23 @@
+  * Licensed under GPLv2 or later, see file LICENSE in this source tree.
+  */
+ #include "libbb.h"
+-#include <linux/version.h>
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,0)
++#if 1 /* always the 64 bit API, with no kernel headers */
+ 
+ /* For 2.6, use the cleaned up header to get the 64 bit API. */
+ // Commented out per Rob's request
+ //# include "fix_u32.h" /* some old toolchains need __u64 for linux/loop.h */
+-# include <linux/loop.h>
++# define LO_NAME_SIZE 64
++# define LOOP_SET_FD 0x4C00
++# define LOOP_CLR_FD 0x4C01
++# define LOOP_SET_STATUS64 0x4C04
++# define LOOP_GET_STATUS64 0x4C05
++struct loop_info64 { /* linux/loop.h: the ABI */
++	uint64_t lo_device, lo_inode, lo_rdevice, lo_offset, lo_sizelimit;
++	uint32_t lo_number, lo_encrypt_type, lo_encrypt_key_size, lo_flags;
++	uint8_t lo_file_name[64], lo_crypt_name[64], lo_encrypt_key[32];
++	uint64_t lo_init[2];
++};
+ typedef struct loop_info64 bb_loop_info;
+ # define BB_LOOP_SET_STATUS LOOP_SET_STATUS64
+ # define BB_LOOP_GET_STATUS LOOP_GET_STATUS64

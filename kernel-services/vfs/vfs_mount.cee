@@ -196,6 +196,12 @@ extern "C" {
     const VFS_MOUNT_FACT_10: bool = true;
 }
 
+@header("kernel/loopdev_types.h")
+extern "C" {
+    /// loopdev.cee: a disk that is a file goes when nothing uses it, if it was to.
+    fn loop_unused(bd: *mut blkdev);
+}
+
 // What is told to a file's watchers (notify.cee), and the events' values there.
 extern "C" {
     fn notify_unmount(mnt: *mut mount);
@@ -469,6 +475,7 @@ unsafe fn unclaim(mnt: *mut mount) {
     mutex_unlock(lock);
     var i: u32 = 0;
     while (i < n) {
+        loop_unused(held[i as usize]);
         blkdev_put(held[i as usize]);
         i += 1;
     }
@@ -544,6 +551,7 @@ unsafe fn putDevice(mnt: *mut mount) {
         return;
     }
     unclaim(mnt);
+    loop_unused(bd); // a file mounted as a disk is a file again
     blkdev_put(bd);
 }
 

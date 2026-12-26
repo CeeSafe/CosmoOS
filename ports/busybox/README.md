@@ -94,6 +94,8 @@ image has no `patch`) to the unpacked source in order:
   lookup, the resolver's EAGAIN, "Resource temporarily unavailable").
 - `blockdev-header.patch`: `blockdev` takes the numbers of its questions from
   musl's `<sys/mount.h>`; the port has no kernel headers.
+- `loop-header.patch`: for the same reason `mount -o loop` and `losetup` have
+  `linux/loop.h`'s structure and numbers written out.
 
 ## The configuration
 

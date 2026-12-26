@@ -320,6 +320,7 @@ that is swapped to), then `lxdisk: ok`.
 disk and mounts them: `journal` (ext4, its last change only in the journal), `old`
 (ext2, whose type BusyBox's `mount` finds), `circle` (directories below
 themselves), `card` (exFAT), `disc` (ISO 9660, with a directory that was moved),
+`file` (the same image from a file, as a loop device, and a file written to as one),
 `drive` (one in a USB drive, with `QEMU_USBCD=on`) and `refused` (every write, a
 volume with a feature the reader does not know), then `lxext: ok`.
 
