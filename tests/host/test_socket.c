@@ -528,6 +528,8 @@ int raw_set_name(struct raw_pcb *pcb, bool peer, const struct netaddr *a)
     return 0;
 }
 
+bool netif_owns_ipv4(uint32_t addr);
+bool netif_owns_ipv4(uint32_t addr) { return addr == A(10, 0, 2, 15); }
 bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out);
 bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out)
 {
@@ -1433,6 +1435,18 @@ static void test_told(void)
         EXPECT(ksock_getopt(u, asks[i].level, asks[i].opt, &v) == -ENOPROTOOPT);
     }
     EXPECT(!net_info_option(IP, 1) && !net_info_option(V6, 26) && !net_info_option(SOCKET, 2) && !net_info_option(6, 11));
+    /* IP_MULTICAST_IF: an address of this host, or none; read back as an int, whatever its top bit. */
+    static const uint32_t froms[] = { 0x0f02000au, 0x0900007fu, 0xff00007fu, 0 };
+    struct socket *const dgrams[] = { u, r, six };
+    for (unsigned i = 0; i < 3; i++) {
+        EXPECT(ksock_getopt(dgrams[i], IP, COSMO_IP_MULTICAST_IF, &v) == 0 && v == 0);
+        for (unsigned j = 0; j < 4; j++)
+            EXPECT(ksock_setopt(dgrams[i], IP, COSMO_IP_MULTICAST_IF, (int32_t)froms[j]) == 0 &&
+                   ksock_getopt(dgrams[i], IP, COSMO_IP_MULTICAST_IF, &v) == 0 && v == (int32_t)froms[j]);
+        EXPECT(ksock_setopt(dgrams[i], IP, COSMO_IP_MULTICAST_IF, 0x010200c0) == -EADDRNOTAVAIL);
+        EXPECT(ksock_setopt(dgrams[i], V6, COSMO_IP_MULTICAST_IF, 0) == -ENOPROTOOPT);
+    }
+    EXPECT(ksock_setopt(t, IP, COSMO_IP_MULTICAST_IF, 0) == -EINVAL);
     /* The time in one form at once; everything together. */
     EXPECT(ksock_info_setopt(u, SOCKET, 29, 1) == 0 && ksock_info_setopt(u, SOCKET, 35, 1) == 0 && ksock_wants(u) == 2);
     EXPECT(ksock_info_setopt(u, IP, 12, 1) == 0 && ksock_wants(u) == (2 | 8) && ksock_wants(t) == 0);

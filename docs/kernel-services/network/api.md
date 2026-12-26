@@ -864,7 +864,9 @@ serves IPv4 too (design.md, "Who holds a port"). What its packets carry
 (`net_use_setopt`): `IP_TTL` (1 to 255) and `IP_TOS` (the low byte), on an IPv6
 socket for what it sends to IPv4, and `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` (0
 to 255) on an IPv6 one; -1 is a limit's default, 64, and a class's 0; a
-connection's low two bits of either class stay TCP's. A datagram or raw
+connection's low two bits of either class stay TCP's. `IP_MULTICAST_IF`, a datagram or raw socket's, is an address
+of this host (`-EADDRNOTAVAIL` for another, 0 for none), from which what it sends to a group leaves where it is bound
+to no address; the way there stays the route's. A datagram or raw
 socket's `SO_RCVBUF` bounds the memory its waiting packets hold, each buffer
 whole: twice the number given, as on Linux, between 2,304 and 425,984 bytes,
 and 212,992 before it is set; its `SO_SNDBUF` only reads back, for nothing

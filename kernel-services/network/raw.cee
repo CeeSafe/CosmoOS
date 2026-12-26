@@ -98,8 +98,9 @@ extern "C" {
     fn m_copypacket(m: *mbuf) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
-    fn ipv4_source_for(dst: u32) -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
+    fn net_use_group(u: *net_use, dst: u32) -> u32;
+    fn ipv4_source_for(dst: u32) -> u32;
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
     fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
     fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
@@ -348,7 +349,8 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
         ipv6_source_for(borrow t.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(mineAt).v6 as *mut in6_addr);
     } else if (!bound) {
         let m4 = Ptr.toBorrowMut(mineAt);
-        m4.v4 = ipv4_source_for(t.v4);
+        let told = net_use_group(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, t.v4);
+        m4.v4 = if (told != 0) told else ipv4_source_for(t.v4);
     }
     if (!bound && netaddr_is_unspecified(mineAt as *netaddr)) {
         return -ENETUNREACH;

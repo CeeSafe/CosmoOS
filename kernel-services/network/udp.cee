@@ -144,11 +144,12 @@ extern "C" {
     fn net_use_conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool;
     fn net_use_rank(held: *netaddr, how: *net_use, dst: *netaddr) -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
+    fn net_use_group(u: *net_use, dst: u32) -> u32;
+    fn ipv4_source_for(dst: u32) -> u32;
     fn net_use_hash(local: *netaddr, remote: *netaddr) -> u32;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
     fn netif_owns_ipv4(addr: u32) -> bool;
     fn netif_owns_ipv6(a: *in6_addr) -> bool;
-    fn ipv4_source_for(dst: u32) -> u32;
     fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
     fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
@@ -455,7 +456,8 @@ unsafe fn sourceOf(pcb: *udp_pcb, to: *netaddr, out: *mut netaddr) -> i32 {
     if (netaddr_is_unspecified(local)) {
         o.family = Ptr.toBorrow(to).family;
         if (o.family == AF_INET) {
-            o.v4 = ipv4_source_for(Ptr.toBorrow(to).v4);
+            let told = net_use_group(borrow Ptr.toBorrow(pcb).use_ as *net_use, Ptr.toBorrow(to).v4);
+            o.v4 = if (told != 0) told else ipv4_source_for(Ptr.toBorrow(to).v4);
         } else {
             ipv6_source_for(borrow Ptr.toBorrow(to).v6 as *in6_addr, borrow mut o.v6 as *mut in6_addr);
         }
@@ -619,7 +621,9 @@ unsafe fn sendVia(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via:
         local = if (v.src[0] != 0) borrow v.src as *[u32; 5] as *netaddr else local;
     }
     if (t.family == AF_INET) {
-        let src = if (netaddr_is_unspecified(local)) ipv4_source_for(t.v4) else Ptr.toBorrow(local).v4;
+        let told = net_use_group(borrow Ptr.toBorrow(pcb as *udp_pcb).use_ as *net_use, t.v4);
+        let src = if (!netaddr_is_unspecified(local)) Ptr.toBorrow(local).v4 else if (told != 0) told
+            else ipv4_source_for(t.v4);
         if (src == 0) {
             m_freem(m);
             return -ENETUNREACH;

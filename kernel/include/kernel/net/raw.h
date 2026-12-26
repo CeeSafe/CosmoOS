@@ -26,8 +26,7 @@ struct raw_pcb {
     struct netaddr local, remote; uint32_t blocked[8];   /* bound, connected (unspecified: neither), the types not wanted: all under the list lock */
 };
 
-/* A pcb for `proto` on the list, or NULL without memory. Sets sock->raw
- * before the pcb is published. */
+/* A pcb for `proto` on the list, or NULL without memory. Sets sock->raw before the pcb is published. */
 struct raw_pcb *raw_pcb_new(struct socket *sock, uint8_t proto);
 /* Off the list, its queue freed; the pcb with it. */
 void raw_pcb_free(struct raw_pcb *pcb);

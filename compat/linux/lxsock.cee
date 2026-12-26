@@ -948,6 +948,27 @@ unsafe fn filterOut(a: *mut syscall_args, s: *mut socket, size: u32) -> i32 {
     return if (there) 0 else -EFAULT;
 }
 
+/// IP_MULTICAST_IF, whose value is an address, or a struct ip_mreq or ip_mreqn with the address second.
+const LX_IP_MULTICAST_IF: i32 = 32;
+
+/// Safety: the dispatcher's; `s` is a live socket.
+unsafe fn groupIn(a: *mut syscall_args, s: *mut socket) -> i32 {
+    let given = truncate<u32>(arg(a, 4));
+    var words = [0u32; 3];
+    if (given < 4) {
+        return -EINVAL;
+    }
+    let size = if (given >= 12) 12usize else if (given >= 8) 8 else 4;
+    if (copy_from_user(borrow mut words as *mut [u32; 3] as *mut void, arg(a, 3), size) != 0) {
+        return -EFAULT;
+    }
+    let addr = if (size == 4) words[0] else words[1];
+    if (addr == 0 && words[2] != 0) {
+        return -ENOPROTOOPT; // an interface by its number alone
+    }
+    return ksock_setopt(s, LX_IPPROTO_IP, LX_IP_MULTICAST_IF, addr as i64);
+}
+
 /// Changing how a socket behaves is what MANAGE means, and it was asking for nothing
 /// (docs/kernel/object/architecture.md, "Rights").
 ///
@@ -973,6 +994,8 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
     let filter = filterSize(s, level, opt);
     if (filter != 0) {
         rc = filterIn(a, s, filter);
+    } else if (level == LX_IPPROTO_IP && opt == LX_IP_MULTICAST_IF) {
+        rc = groupIn(a, s);
     } else if (given < size && !byte) {
         rc = -EINVAL;
     } else if (copy_from_user(

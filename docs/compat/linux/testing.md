@@ -301,7 +301,8 @@ the first open refused.
 
 `lxraw` (`tests/linux/lxraw.c`) opens what `ping` and `traceroute` open, over the
 loopback interface: `echo` and `echo6` (a request and its answer, ICMPv6's checksum
-filled in), `filter`, `names` (bound and connected), `closed` (the answer to a
+filled in), `filter`, `names` (bound and connected), `group` (`IP_MULTICAST_IF`, which
+`ping -I` sets before it binds), `closed` (the answer to a
 datagram for a port nobody has) and `refused`, then `lxraw: ok`; on Linux 6.18 too,
 without IPv6, which the machine at hand lacks.
 

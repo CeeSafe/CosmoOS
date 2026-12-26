@@ -50,6 +50,7 @@ extern "C" {
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        group: AtomicU32;
         wants: AtomicU32;
     }
     /// netinfo.cee's: what is said of a datagram that failed.
@@ -166,6 +167,7 @@ extern "C" {
     fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
     fn net_use_setopt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32;
     fn net_use_getopt(u: *net_use, level: i32, opt: i32) -> i64;
+    fn netif_owns_ipv4(addr: u32) -> bool;
     fn mbufq_len(q: *mut mbufq) -> u32;
     fn mbufq_drain(q: *mut mbufq);
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
@@ -271,6 +273,7 @@ const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
 const IPPROTO_IP: i32 = 0;
 const IP_TOS: i32 = 1;
+const IP_MULTICAST_IF: i32 = 32;
 const IPV6_TCLASS: i32 = 67;
 const SOL_SOCKET: i32 = 1;
 // What a socket is, read only, by Linux's numbers.
@@ -342,6 +345,7 @@ const EPROTONOSUPPORT: i32 = 93;
 const ESOCKTNOSUPPORT: i32 = 94;
 const EOPNOTSUPP: i32 = 95;
 const EAFNOSUPPORT: i32 = 97;
+const EADDRNOTAVAIL: i32 = 99;
 const EISCONN: i32 = 106;
 const ENOTCONN: i32 = 107;
 const ECONNREFUSED: i32 = 111;
@@ -1562,6 +1566,20 @@ unsafe fn widthTo(s: *mut socket) -> i64 {
         else ipv6_width(borrow Ptr.toBorrow(peer as *netaddr).v6 as *in6_addr, true) as i64;
 }
 
+/// IP_MULTICAST_IF, which `ping -I` sets first: the address of ours that a datagram to a group leaves from where its
+/// socket is bound to none; 0: the way's own. It still leaves by the way there. A connection has no groups.
+/// Safety: `s` is a live socket for IPv4 or IPv6.
+unsafe fn setGroup(s: *mut socket, addr: u32) -> i32 {
+    if (Ptr.toBorrow(s as *socket).kind == SOCK_STREAM) {
+        return -EINVAL;
+    }
+    if (addr != 0 && (addr & 0xff) != 127 && !netif_owns_ipv4(addr)) {
+        return -EADDRNOTAVAIL;
+    }
+    Ptr.toBorrow(useOf(s) as *net_use).group.storeWith(addr, StoreOrdering.Relaxed);
+    return 0;
+}
+
 /// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
 /// The time limits are every socket's, SO_BROADCAST a datagram's, IPV6_V6ONLY an IPv6 one's (it starts at 1, and Linux's
 /// door sets 0), the rest a connection's (tcp_setopt). Any other option, or one on
@@ -1582,6 +1600,9 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
     }
     if (family == AF_NETLINK) {
         return if (level == SOL_NETLINK) netlink_setopt(s, opt, value) else -ENOPROTOOPT;
+    }
+    if (isMark(s, level) && level == IPPROTO_IP && opt == IP_MULTICAST_IF) {
+        return setGroup(s, truncate<u32>(value));
     }
     if (isMark(s, level)) {
         // A connection's congestion bits are TCP's own.
@@ -1672,6 +1693,9 @@ unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
         if (v < 0) {
             return truncate<i32>(v);
         }
+    } else if (isMark(s, level) && level == IPPROTO_IP && opt == IP_MULTICAST_IF) {
+        value.write(truncate<i32>(Ptr.toBorrow(useOf(s) as *net_use).group.loadWith(LoadOrdering.Relaxed)) as i64);
+        return 0;
     } else if (isMark(s, level)) {
         v = net_use_getopt(useOf(s) as *net_use, level, opt);
     } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {

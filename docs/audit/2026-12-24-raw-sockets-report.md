@@ -8,6 +8,7 @@
 |---|---|---|
 | `ping6 ::1`, `traceroute 1.1.1.1`, `traceroute6` | no such command, and no raw ICMPv6 socket | they work |
 | `ping -I 10.0.2.15 10.0.2.2` | `bind: Operation not supported` | sent from that address |
+| `IP_MULTICAST_IF`, which `ping -I` sets first | refused | an address of this host; a datagram to a group leaves from it |
 | `ICMP_FILTER`, `ICMP6_FILTER` | refused | a socket is given the types it wants |
 
 ## How it is done
@@ -34,8 +35,18 @@ RFC 3542 has it.
 - Passed as well: `make host-test`; `make fuzz`; the test of an installed system over the network; the guide's commands.
 - The analyser has nothing new to say on either architecture.
 
+## Found by the checks
+
+The first version of this branch bound the socket and still refused `IP_MULTICAST_IF`, and
+BusyBox's `ping -I` ends there. The scripted BusyBox test has the two steps for it, and it
+had not been run here before the pull request; CI's run of it failed. The option is there now
+(`test_socket`, `test_inet`, `lxraw`'s `group`), and `make test-busybox` was run.
+A stranger's address is refused with BusyBox's words for it, so that step looks for those.
+
 ## Gaps
 
+- Nothing sends IPv4 multicast onto a link yet: a group has no Ethernet address here.
+  `IP_MULTICAST_IF` by an interface's number alone, and joining a group, are refused.
 - `IP_HDRINCL` and other protocols (NET-11).
 - A socket that is connected and not bound says it has no address of its own, where Linux
   names the one it would send from; `getpeername` answers where Linux says `ENOTCONN`.

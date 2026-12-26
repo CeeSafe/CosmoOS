@@ -213,7 +213,7 @@ expect ping-lo 1 "$(ping -c 3 127.0.0.1 | grep -c '3 packets transmitted, 3 pack
 expect ping-noperm 1 "$(priv -d net ping -c 1 127.0.0.1 2>&1 | grep -c 'permission denied')"
 # From an address of ours, and from one that is not.
 expect ping-from 1 "$(ping -c 1 -I 127.0.0.9 127.0.0.1 | grep -c '1 packets received')"
-expect ping-stranger 1 "$(ping -c 1 -I 192.0.2.1 127.0.0.1 2>&1 | grep -c "[Cc]an't assign\|not available")"
+expect ping-stranger 1 "$(ping -c 1 -I 192.0.2.1 127.0.0.1 2>&1 | grep -c "can't set multicast source")"
 # The same over IPv6, and the way there: one hop, by the datagram that nobody takes and by an echo.
 expect ping6-lo 1 "$(ping6 -c 3 ::1 | grep -c '3 packets transmitted, 3 packets received')"
 expect ping6-noperm 1 "$(priv -d net ping6 -c 1 ::1 2>&1 | grep -c 'permission denied')"

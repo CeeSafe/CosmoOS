@@ -7,6 +7,7 @@
  *   echo6    the same over ::1: no header, and the checksum filled in
  *   filter   the types a socket does not want, of both families
  *   names    bound and connected: whose messages come, and where one goes
+ *   group    IP_MULTICAST_IF, which ping -I sets before it binds
  *   closed   a datagram to a port nobody has: what traceroute waits for
  *   refused  addresses that are not this machine's, odd places for a
  *            checksum, and a user who is not the superuser
@@ -194,6 +195,26 @@ static void closed(int six)
     }
 }
 
+/* As an address, as a struct ip_mreq, and as BusyBox's ping gives it: a sockaddr_in, which has its address where a
+ * struct ip_mreqn has it. */
+static void group(void)
+{
+    enum { MULTICAST_IF = 32 };
+    uint32_t mine[4] = { 0, 0x0900007fu, 0, 0 }, far[4] = { 0, 0x010200c0u, 0, 0 }, v = 1, len = 4;
+    int s = opened(INET);
+    CHECK(sc5(LX_getsockopt, s, 0, MULTICAST_IF, &v, &len) == 0 && len == 4 && v == 0);
+    for (int size = 8; size <= 16; size += 4) {
+        CHECK(sc5(LX_setsockopt, s, 0, MULTICAST_IF, mine, size) == 0);
+        CHECK(sc5(LX_getsockopt, s, 0, MULTICAST_IF, &v, &len) == 0 && v == mine[1]);
+        CHECK(sc5(LX_setsockopt, s, 0, MULTICAST_IF, far, size) == -E_ADDRNOTAVAIL);
+    }
+    CHECK(sc5(LX_setsockopt, s, 0, MULTICAST_IF, &far[1], 4) == -E_ADDRNOTAVAIL);
+    CHECK(sc5(LX_setsockopt, s, 0, MULTICAST_IF, &mine[1], 3) == -E_INVAL);
+    CHECK(sc5(LX_setsockopt, s, 0, MULTICAST_IF, &mine[2], 4) == 0);
+    CHECK(sc5(LX_getsockopt, s, 0, MULTICAST_IF, &v, &len) == 0 && v == 0);
+    sc1(LX_close, s);
+}
+
 static void refused(int six)
 {
     struct name far = { INET, 0, { 0x010200c0u } };   /* 192.0.2.1 */
@@ -232,6 +253,7 @@ int main(int argc, char **argv)
         PART("echo6", echo6());
     PART("filter", filter(six));
     PART("names", names());
+    PART("group", group());
     PART("closed", closed(six));
     PART("refused", refused(six));
     lx_puts(g_failed ? "lxraw: FAIL\n" : "lxraw: ok\n");

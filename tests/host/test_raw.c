@@ -141,9 +141,11 @@ uint32_t ipv4_source_for(uint32_t dst)
 }
 
 static int g_out_rc;
+static uint32_t g_out_from;
 
 int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl)
 {
+    g_out_from = src;
     if (!g_benching) {
         uint8_t bytes[96];
         uint32_t n = m_length(m);
@@ -626,6 +628,14 @@ static void test_names(void)
     /* And neither again. */
     EXPECT(raw_set_name(p, true, &any) == 0 && raw_set_name(p, false, &any) == 0);
     EXPECT(raw_set_name(six, true, &any6) == 0 && raw_set_name(six, false, &any6) == 0);
+    /* IP_MULTICAST_IF's address is for a group alone, and for a socket that is bound to none. */
+    const struct netaddr all = at4(A(224, 0, 0, 1));
+    p->use.group = A(10, 9, 9, 9);
+    EXPECT(raw_sendto(p, echo, 8, &all) == 0 && g_out_from == A(10, 9, 9, 9));
+    EXPECT(raw_sendto(p, echo, 8, &them) == 0 && g_out_from == A(10, 0, 2, 15));
+    EXPECT(raw_set_name(p, false, &us) == 0 && raw_sendto(p, echo, 8, &all) == 0 && g_out_from == A(10, 0, 2, 15));
+    EXPECT(raw_set_name(p, false, &any) == 0);
+    p->use.group = 0;
     EXPECT(raw_sendto(p, echo, 8, NULL) == -EDESTADDRREQ && !raw_get_name(six, true, &name));
     arrives4(0, A(10, 0, 2, 3), A(224, 0, 0, 1));
     arrives6(129, &OURS6, &(struct in6_addr){ { 0xff, 2, [15] = 1 } });
