@@ -692,6 +692,7 @@ unsafe fn vnodeFor(mnt: *mut mount, k: borrow mut Walk, f: borrow mut Found, dep
         length = text.length as u64;
         kfree(text.b as *mut void);
         if (text.b.isNull() || text.bad || length == 0) {
+            kfree(list as *mut void);
             return if (text.b.isNull()) -ENOMEM else -EIO;
         }
     }

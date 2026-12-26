@@ -365,6 +365,9 @@ static void test_one(void)
     loop_init();
     CHECK(loop_index("loop0") == 0 && loop_index("loop63") == 63 && loop_index("loop64") == -1);
     CHECK(loop_index("loop07") == -1 && loop_index("loop0p1") == -1 && loop_index("vda") == -1 && loop_index("loop") == -1);
+    CHECK(loop_whole("loop0p1") == 0 && loop_whole("loop63p128") == 63 && loop_whole("loop7") == 7);
+    CHECK(loop_whole("loop64p1") == -1 && loop_whole("vda1") == -1 && loop_whole("loop") == -1 && loop_whole("loopp1") == -1);
+    CHECK(loop_whole("nvme0n1p1") == -1 && loop_whole("") == -1 && loop_whole("loop1234567890123") == -1);
     CHECK(loop_name(0, name) && name[0] == 0 && !loop_name(64, name));
     CHECK(control(GET_FREE, 0) == 0 && control(GET_FREE, 0) == 0);
     CHECK(loop_name(0, name) && strcmp(name, "loop0") == 0);
@@ -437,6 +440,19 @@ static void test_one(void)
     loop_opened(1, false);
     CHECK(disk_named(1) == bd);
     loop_opened(1, false);
+    CHECK(disk_named(1) == NULL && g_live == 0);
+
+    /* Nor while a partition of it is mounted, whose file system is told of alone. */
+    loop_opened(1, true);
+    CHECK(loop_request(1, SET_FD, 11, true) == 0);
+    bd = disk_named(1);
+    g_claimed[disk_at(&bd->obj)] = true;
+    CHECK(ask(1, CLR_FD, NULL) == 0 && disk_named(1) == bd);
+    loop_opened(1, false);
+    CHECK(disk_named(1) == bd);
+    g_claimed[disk_at(&bd->obj)] = false;
+    struct blkdev part = { .name = "loop1p2" };
+    loop_unused(&part);
     CHECK(disk_named(1) == NULL && g_live == 0);
 
     /* The sector size, a file that is only read, and one too small to be a disk. */

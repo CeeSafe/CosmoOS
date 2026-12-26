@@ -39,6 +39,8 @@ int virtio_scsi_module_init(void);
 void virtio_scsi_module_shutdown(void);
 
 static void step(void);
+static bool g_all_at_once;
+static void all_at_once(void);
 static uint64_t g_now;
 
 /* ---- memory ---- */
@@ -126,6 +128,8 @@ void dma_unmap(struct device *dev, dma_addr_t dma, size_t len, enum dma_dir dir)
 {
     (void)dev;
     dma_take(dma, len, (int)dir);
+    if (g_all_at_once)
+        all_at_once();
 }
 
 const char *cosmo_drv_device_name(const struct device *dev) { return dev->name; }
@@ -167,7 +171,7 @@ static struct sim {
     unsigned free_desc;
     struct chain given[QUEUE_MAX], used[QUEUE_MAX], events[16];
     unsigned ngiven, nused, nevents, used_events;
-    bool kicked, ready, hold, reverse, no_report, silent;
+    bool kicked, ready, hold, reverse, reads_stall, no_report, report_lost, silent;
     unsigned silent_target;               /* this one gives no useful answer (busy), +1 */
     unsigned missing_queue;               /* +1 */
     uint32_t seg_max, per_lun, max_target, max_lun;
@@ -323,6 +327,10 @@ static void serve(struct chain *c)
             sense(a, 5, 0x20, 0);
             return;
         }
+        if (S.report_lost) {
+            a[11] = 9;                    /* the transport failed */
+            return;
+        }
         for (unsigned i = 0; i < UNITS; i++) {
             if (!g_unit[i].there || g_unit[i].target != target)
                 continue;
@@ -466,6 +474,11 @@ int virtq_alloc(struct virtio_device *vdev, unsigned index, unsigned max, virtq_
     *out = &S.vq[index];
     return 0;
 }
+unsigned virtq_free_count(struct virtqueue *vq)
+{
+    EXPECT(vq->index == 2 && S.free_desc == S.size);
+    return S.size;
+}
 void virtq_free(struct virtqueue *vq)
 {
     EXPECT(S.made[vq->index] && !S.ready);
@@ -561,6 +574,7 @@ bool timer_cancel_sync(struct timer *t)
     return on;
 }
 uint64_t clock_now_ns(void) { return g_now; }
+uint64_t clock_since_ns(uint64_t stamp) { return g_now > stamp ? g_now - stamp : 0; }
 
 static pthread_t g_worker;
 static pthread_mutex_t g_baton = PTHREAD_MUTEX_INITIALIZER;
@@ -648,6 +662,8 @@ static void step(void)
         S.kicked = false;
         while (S.ngiven > 0) {
             unsigned i = S.reverse ? S.ngiven - 1 : 0;
+            if (S.reads_stall && *((uint8_t *)bus(S.given[i].addr[0], 51, false) + 19) == 0x28)
+                return;
             S.used[S.nused] = S.given[i];
             memmove(&S.given[i], &S.given[i + 1], (S.ngiven - i - 1) * sizeof(S.given[0]));
             S.ngiven--;
@@ -658,11 +674,21 @@ static void step(void)
     }
 }
 
+/* The device answers everything it has, just now. */
+static void all_at_once(void)
+{
+    g_all_at_once = false;
+    S.hold = false;
+    S.kicked = true;
+    step();
+}
+
 /* ---- the block layer ---- */
 
 #define DISKS 80
 static struct blkdev *g_disk[DISKS];      /* registered */
 static unsigned g_registered, g_released, g_refuse_register;
+static bool g_read_stalls;
 static bool g_read_first;                 /* a disk's partition table is read as soon as it comes */
 static unsigned g_scans;
 
@@ -767,7 +793,14 @@ void blk_part_scan_late(const char *name)
     struct blkdev *bd = disk(name);
     EXPECT(bd != NULL);
     g_scans++;
-    if (g_read_first) {
+    if (g_read_stalls) {                  /* by a caller that only the answer sets free */
+        uint8_t first[4096];
+        struct bio *b = submit(bd, BIO_READ, 0, 1, first);
+        for (unsigned i = 0; b->status == -EINPROGRESS && i < 20000; i++)
+            thread_sleep_ns(1000000);
+        EXPECT(b->status == -ENODEV);
+        free(b);
+    } else if (g_read_first) {
         uint8_t *first = malloc(bd->sector_size);
         EXPECT(finish(submit(bd, BIO_READ, 0, 1, first)) == 0);
         free(first);
@@ -803,7 +836,7 @@ static void setup(void)
     g_allocs = g_alloc_fail_at = 0;
     g_maps = g_map_fail_at = 0;
     g_released = g_refuse_register = g_scans = 0;
-    g_read_first = g_no_threads = false;
+    g_read_first = g_read_stalls = g_no_threads = false;
     EXPECT(g_kmallocs == 0 && g_dma_live == 0 && g_registered == 0);
     EXPECT(virtio_scsi_module_init() == 0);
 }
@@ -947,11 +980,36 @@ static void test_segments(void)
     free(mem);
     free(back);
     teardown();
+    /* No more of them than fit in the ring with the command and the answer. */
+    setup();
+    S.size = S.free_desc = 10;
+    add_unit(0, 0, 512, 4096, "x");
+    EXPECT(probe() == 0 && disk("sda")->max_segments == 8);
+    teardown();
+    setup();
+    S.size = S.free_desc = 2;
+    add_unit(0, 0, 512, 4096, "x");
+    EXPECT(probe() == -ENODEV);
+    teardown();
 }
 
 /* More than the slots, the ring and the disks' limits hold: everything is answered, once, and no limit is passed. */
 static void test_full(void)
 {
+    /* The last requests come back between the full ring and the driver's putting back what did not fit. */
+    setup();
+    add_unit(0, 0, 512, 2048, "x");
+    S.size = S.free_desc = 3;
+    EXPECT(probe() == 0);
+    static uint8_t two[2][512];
+    S.hold = true;
+    struct bio *held = submit(disk("sda"), BIO_READ, 0, 1, two[0]);
+    g_all_at_once = true;
+    struct bio *late = submit(disk("sda"), BIO_READ, 1, 1, two[1]);
+    EXPECT(held->status == 0 && !g_all_at_once);
+    EXPECT(finish(late) == 0);
+    free(held);
+    teardown();
     for (unsigned round = 0; round < 4; round++) {
         setup();
         S.per_lun = round == 0 ? 3 : 40;
@@ -1072,6 +1130,12 @@ static void test_again(void)
         u->times = 0;
     }
     EXPECT(w->reads == 9);
+    /* The answer comes on a processor whose clock is a little behind. */
+    say(u, 1, 0, 8, 0, 0);
+    struct bio *early = submit(disk("sda"), BIO_READ, 0, 2, buf);
+    g_now -= 1000;
+    step();
+    EXPECT(early->status == -EINPROGRESS && finish(early) == 0);
     check_works(disk("sda"), u);
     teardown();
 
@@ -1162,6 +1226,21 @@ static void test_hotplug(void)
     EXPECT(disk("sda") != NULL && disk("sda")->sector_size == 4096 && strcmp(disk("sda")->serial, "other") == 0);
     check_works(disk("sda"), a);
 
+    /* A target whose list of units gets lost keeps them too, all of them. */
+    struct unit *seventh = add_unit(0, 7, 512, 100, "seventh");
+    event(1, 1);
+    passes(3);
+    EXPECT(g_registered == 2);
+    S.report_lost = true;
+    event(1, 1);
+    passes(3);
+    EXPECT(g_registered == 2 && g_released == 2);
+    S.report_lost = false;
+    seventh->there = false;
+    event(1, 1);
+    passes(3);
+    EXPECT(g_registered == 1 && g_released == 3);
+
     /* A target that only stalls keeps its disks. */
     S.silent_target = 1;
     event(1, 1);
@@ -1235,6 +1314,16 @@ static void test_remove(void)
     event(1, 1);
     passes(20000);                        /* over ten seconds: a running host is waited for */
     EXPECT(g_registered == 1);
+    teardown();
+    /* And while it reads the partitions of a disk that has just come, which the device never answers. */
+    setup();
+    add_unit(0, 0, 512, 2048, "a");
+    EXPECT(probe() == 0);
+    add_unit(0, 1, 512, 2048, "b");
+    g_read_stalls = S.reads_stall = true;
+    event(1, 1);
+    passes(50);
+    EXPECT(g_registered == 2 && g_scans == 2);
     teardown();
 }
 

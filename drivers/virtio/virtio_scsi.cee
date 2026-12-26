@@ -26,6 +26,7 @@ extern "C" {
     struct thread;
     @effects()
     fn clock_now_ns() -> u64;
+    fn clock_since_ns(stamp: u64) -> u64; // 0 for a stamp of another processor's that is still to come
     // udelay spins (timer.h: usable anywhere).
     @effects()
     fn udelay(us: u64);
@@ -449,7 +450,8 @@ unsafe fn clearAnswer(h: borrow Host, k: u32) {
     a[ANSWER_RESPONSE] = RESPONSE_NONE;
 }
 
-/// Gives slot `k`, whose command is written and whose data is mapped, to the device. False when the ring has no room.
+/// Gives slot `k`, whose command is written and whose data is mapped, to the device. False when the ring has no room, or
+/// the host is dead.
 /// Safety: the caller holds the slot, and `h.requests` is a live queue. The queue keeps the cookie (the slot's number, one
 /// up, since null means none) only to hand it back.
 unsafe fn give(h: borrow Host, k: u32) -> bool {
@@ -469,7 +471,8 @@ unsafe fn give(h: borrow Host, k: u32) -> bool {
     var given = false;
     {
         var guard = h.waiting.lock();
-        given = virtq_add(h.requests, borrow sg[0] as *u64 as *virtq_sg, out, s.segments + 2 - out, cookie) == 0;
+        given = !guard.data().dead &&
+            virtq_add(h.requests, borrow sg[0] as *u64 as *virtq_sg, out, s.segments + 2 - out, cookie) == 0;
         if (given) {
             s.state = SENT; // before the lock is let go: its completion looks
         }
@@ -595,9 +598,10 @@ unsafe fn take(h: borrow Host) -> u32 {
     return h.count;
 }
 
-/// Puts slot `k`'s bio back at the head of the list and lets the slot go.
+/// Puts slot `k`'s bio back at the head of the list and lets the slot go. True when the host is dead: then nobody sends
+/// it, and the caller answers it.
 /// Safety: the caller holds the slot, its data unmapped.
-unsafe fn putBack(h: borrow Host, k: u32) {
+unsafe fn putBack(h: borrow Host, k: u32) -> bool {
     var guard = h.waiting.lock();
     let w = guard.data();
     let s = Ptr.toBorrowMut(slotAt(h, k));
@@ -612,10 +616,27 @@ unsafe fn putBack(h: borrow Host, k: u32) {
     s.b = 0 as *mut bio;
     s.disk = 0 as *mut Disk;
     s.state = FREE;
+    var out = false;
+    for (i in 0..h.count) {
+        out = out || Ptr.toBorrow(slotAt(h, i) as *Slot).state == SENT;
+    }
+    if (!out && !w.dead) {
+        wake(h, w); // the last completions came between the full ring and this
+    }
+    return w.dead;
+}
+
+/// Starts the timer, which ends with a look at what waits.
+/// Safety: `w` is the host's, its lock held: stop closes under it, then cancels.
+unsafe fn wake(h: borrow Host, w: borrow mut Waiting) {
+    if (!w.timed && !w.closed) {
+        w.timed = true;
+        timer_start(borrow h.timer as *timer as *mut timer, POLL_NS);
+    }
 }
 
 /// Sends what waits, as far as slots and the ring reach. When the ring is full, a request that is out holds it, and that
-/// one's completion comes here again.
+/// one's completion comes here again; where none is out any more, the timer does.
 /// Safety: `h` is a live host; any context.
 unsafe fn pump(h: borrow Host) {
     while (true) {
@@ -629,7 +650,9 @@ unsafe fn pump(h: borrow Host) {
         }
         if (!give(h, k)) {
             unmap(h, k);
-            putBack(h, k);
+            if (putBack(h, k)) {
+                failWaiting(h, 0 as *mut Disk);
+            }
             return;
         }
     }
@@ -675,15 +698,12 @@ unsafe fn scsiRelease(bd: *mut blkdev) {
 unsafe fn later(h: borrow Host, k: u32) -> bool {
     var guard = h.waiting.lock();
     let w = guard.data();
-    if (w.closed) {
+    if (w.closed || w.dead) {
         return false;
     }
     let s = Ptr.toBorrowMut(slotAt(h, k));
     s.state = AGAIN;
-    if (!w.timed) {
-        w.timed = true;
-        timer_start(borrow h.timer as *timer as *mut timer, POLL_NS); // under the lock: stop closes, then cancels
-    }
+    wake(h, w);
     return true;
 }
 
@@ -733,6 +753,9 @@ unsafe fn completed(h: borrow Host, k: u32) {
         }
     }
     if (!ours) {
+        if (get(h.stopping) != 0) {
+            return; // answerOut had it first
+        }
         klog(KLOG_ERROR, "virtio-scsi: a completion for a request that is not out (slot %u)\0".ptr as *CChar, k);
         return;
     }
@@ -741,7 +764,7 @@ unsafe fn completed(h: borrow Host, k: u32) {
     if (v.rescan) {
         set(h.rescan, 1);
     }
-    if (v.again && clock_now_ns() - s.since < AGAIN_NS && !isGone(s.disk) && later(h, k)) {
+    if (v.again && clock_since_ns(s.since) < AGAIN_NS && !isGone(s.disk) && later(h, k)) {
         return;
     }
     unmap(h, k);
@@ -835,7 +858,7 @@ unsafe fn ask(h: borrow Host, target: u32, lun: u32, cdb: borrow [u8; 16], lengt
             ins,
             (h.count as usize + 1) as *mut void,
         ) != 0) {
-            if (clock_now_ns() - given > ANSWER_NS) {
+            if (clock_since_ns(given) > ANSWER_NS || get(h.stopping) != 0) {
                 return -ETIMEDOUT; // the ring stayed full: nothing was given to the device
             }
             thread_sleep_ns(1000000);
@@ -846,7 +869,7 @@ unsafe fn ask(h: borrow Host, target: u32, lun: u32, cdb: borrow [u8; 16], lengt
             if (get(h.stopping) != 0) {
                 return -ETIMEDOUT; // the slot and the page are the device's until it is reset
             }
-            if (h.worker.isNull() && clock_now_ns() - given > ANSWER_NS) {
+            if (h.worker.isNull() && clock_since_ns(given) > ANSWER_NS) {
                 {
                     var guard = h.waiting.lock();
                     let w = guard.data();
@@ -872,7 +895,7 @@ unsafe fn ask(h: borrow Host, target: u32, lun: u32, cdb: borrow [u8; 16], lengt
         if (!v.again) {
             return v.status;
         }
-        if (clock_now_ns() - started > ANSWER_NS || get(h.stopping) != 0) {
+        if (clock_since_ns(started) > ANSWER_NS || get(h.stopping) != 0) {
             return -EAGAIN;
         }
         if (a[ANSWER_RESPONSE] != RESPONSE_OK || a[ANSWER_STATUS] != STATUS_CHECK) {
@@ -1107,6 +1130,26 @@ unsafe fn keepTarget(h: borrow Host, target: u32) {
     }
 }
 
+/// Whether a disk of `target` is known.
+/// Safety: as diskAt.
+unsafe fn hasDisk(h: borrow Host, target: u32) -> bool {
+    var has = false;
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        has = has || !d.isNull() && Ptr.toBorrow(d as *Disk).target == target && !isGone(d);
+    }
+    return has;
+}
+
+/// Whether the scan's last question was refused as one that the unit does not know.
+/// Safety: as ask, which has returned.
+unsafe fn unknown(h: borrow Host) -> bool {
+    let a = Slice.fromRaw(shared(h, h.count).add(ANSWER) as *u8, ANSWER_BYTES as usize);
+    let sense = a[ANSWER_SENSE..];
+    let key = sense[if ((sense[0] & 0x7F) >= 0x72) 1 as usize else 2] & 0x0F;
+    return a[ANSWER_RESPONSE] == RESPONSE_OK && a[ANSWER_STATUS] == STATUS_CHECK && key == KEY_ILLEGAL_REQUEST;
+}
+
 /// The units of `target`, asked of its unit 0 (which answers even where nothing is at that number): how many of them are now
 /// in `units`; 0 where there is no target. -EAGAIN when the target gave no answer.
 /// Safety: as ask.
@@ -1125,6 +1168,9 @@ unsafe fn unitsOf(h: borrow Host, target: u32, units: borrow mut [u32; 64]) -> i
         return -EAGAIN;
     }
     if (reported != 0) {
+        if (!unknown(h) && hasDisk(h, target)) {
+            return -EAGAIN; // the question got lost, which says nothing of the disks that there are
+        }
         units[0] = 0; // it does not know the command: it has one unit
         return 1;
     }
@@ -1294,6 +1340,11 @@ fn start(vdev: *mut virtio_device, raw: *mut Host) -> i32 {
     if (rc != 0) {
         return rc;
     }
+    let ring = unsafe { virtq_free_count(h.requests) }; // all of it: a request is its data, the command and the answer
+    if (ring < 3) {
+        return -ENODEV; // no disk's request fits
+    }
+    h.segments = if (h.segments > ring - 2) ring - 2 else h.segments;
     var dma: u64 = 0;
     h.area = allocShared(vdev, (h.count as usize + 1) * SLOT_BYTES, mut dma);
     h.areaDma = dma;
@@ -1332,11 +1383,44 @@ fn start(vdev: *mut virtio_device, raw: *mut Host) -> i32 {
     return 0;
 }
 
-/// Undoes start, however far it came, and remove's work: the worker stopped, the disks gone, the device reset, its queues
-/// freed, what was out answered, the memory given back.
+/// Answers with -ENODEV every bio whose request is out or to be sent again.
+/// Safety: the device is reset and the host dead: it has no request any more, and gets none.
+unsafe fn answerOut(h: borrow Host) {
+    for (k in 0..h.count) {
+        let s = Ptr.toBorrowMut(slotAt(h, k));
+        var ours = false;
+        {
+            var guard = h.waiting.lock();
+            ours = s.state == SENT || s.state == AGAIN;
+            if (ours) {
+                s.state = HELD;
+            }
+        }
+        if (ours) {
+            unmap(h, k);
+            finish(h, k, -ENODEV);
+        }
+    }
+}
+
+/// Undoes start, however far it came, and remove's work: the device reset, what it had and what waited answered, the
+/// worker stopped, the disks gone, the queues freed, the memory given back. The device comes first, for the worker may be
+/// reading a new disk's partitions, and a device that says nothing any more would keep it for ever.
 /// Safety: `h` is `vdev`'s host, and no other thread but its worker uses it.
 fn stop(vdev: *mut virtio_device, h: borrow mut Host) {
     set(h.stopping, 1);
+    unsafe {
+        {
+            var guard = h.waiting.lock();
+            let w = guard.data();
+            w.dead = true;
+        }
+        virtio_device_reset(vdev); // it drops every request
+        if (!h.slots.isNull()) {
+            answerOut(h);
+        }
+        failWaiting(h, 0 as *mut Disk);
+    }
     if (!h.worker.isNull()) {
         let _ = unsafe { thread_join(h.worker) };
     }
@@ -1355,21 +1439,11 @@ fn stop(vdev: *mut virtio_device, h: borrow mut Host) {
             w.closed = true;
         }
         let _ = timer_cancel_sync(borrow mut h.timer as *mut timer);
-        virtio_device_reset(vdev); // it drops every request
-        // The queues, and with each its interrupt and what that left to do, before the slots are walked (virtio_blk's
+        // The queues, and with each its interrupt and what that left to do, before the slots go (virtio_blk's
         // vblk_remove): no callback runs once virtq_free returns.
         for (vq in [h.requests, h.events, h.control]) {
             if (!vq.isNull()) {
                 virtq_free(vq);
-            }
-        }
-        if (!h.slots.isNull()) {
-            for (k in 0..h.count) {
-                let state = Ptr.toBorrow(slotAt(h, k) as *Slot).state;
-                if (state == SENT || state == AGAIN) {
-                    unmap(h, k);
-                    finish(h, k, -ENODEV);
-                }
             }
         }
         if (!h.disks.isNull()) {

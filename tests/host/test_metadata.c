@@ -271,6 +271,11 @@ static void test_answers(void)
     EXPECT(RAW("HTTP/1.1 404 no\r\n\r\n", 100) == -ENOENT);
     EXPECT(RAW("HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\nshort", 100) == -EIO);
     EXPECT(RAW("HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\nshort", 200) == -EIO);
+    /* A chunk's own bytes that look like the end of them all, at every place where a read may stop. */
+    static const char in_chunk[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                   "19\r\nhostname: web0\r\n\r\nusers: \r\n0;last\r\nA-trailer: 0\r\n\r\n";
+    for (size_t n = 0; n < sizeof(in_chunk); n++)
+        EXPECT(metadata_whole((const uint8_t *)in_chunk, n) == (n == sizeof(in_chunk) - 1));
     EXPECT(RAW("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc", 100) == -EIO);
     EXPECT(RAW("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", 100) == -EIO);
     EXPECT(RAW("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\nabc\r\n0\r\n\r\n", 100) == -EIO);

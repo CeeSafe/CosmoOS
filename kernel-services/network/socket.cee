@@ -1113,7 +1113,9 @@ unsafe fn sendVia(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32
     }
     let kind = Ptr.toBorrowMut(s).kind;
     if (kind == SOCK_RAW) {
-        if (!to.isNull() && !mayReach(s, to)) {
+        var peer: netaddr;
+        let named = !to.isNull() || raw_get_name(Ptr.toBorrowMut(s).raw, true, borrow mut peer as *mut netaddr);
+        if (named && !mayReach(s, if (to.isNull()) borrow peer as *netaddr else to)) {
             return -EACCES as i64;
         }
         let rc = raw_sendto_via(Ptr.toBorrowMut(s).raw, buf, len, to, via); // -EDESTADDRREQ without `to`, unless connected
@@ -1673,6 +1675,7 @@ unsafe fn about(s: *mut socket, opt: i32) -> i64? {
         return if (b.family == AF_UNIX || b.family == AF_NETLINK) 0
             else if (b.kind == SOCK_STREAM) 6
             else if (b.kind == SOCK_DGRAM) 17
+            else if (b.family == AF_INET6) IPPROTO_ICMPV6 as i64
             else 1;
     }
     return null;

@@ -113,13 +113,18 @@ LOADER_ANALYZE := $(patsubst %.o,%.analyzed,$(LOADER_OBJS)) $(OUT)/boot/uefi/ver
 
 # Linked, then signed for UEFI Secure Boot (scripts/efisign.py; build/config.mk
 # says with what). Never the loader above: one that checks nothing must not
-# start where Secure Boot is on.
+# start where Secure Boot is on, which goes for the whole image's under VERIFY_BOOT=0 too.
+ifeq ($(VERIFY_BOOT),0)
+LOADER_SIGNED :=
+else
+LOADER_SIGNED := $(SBSIGN_KEY)
+endif
 $(LOADER_EFI): $(LOADER_EFI_UNSIGNED) $(SBSIGN_KEY) $(SBSIGN_CERT) $(SIGNING_STAMP) $(ROOT)/scripts/efisign.py
-ifneq ($(SBSIGN_KEY),)
+ifneq ($(LOADER_SIGNED),)
 	$(call log,EFISIGN,$@)
 	$(Q)$(PYTHON) $(ROOT)/scripts/efisign.py sign --key $(SBSIGN_KEY) --cert $(SBSIGN_CERT) --in $< --out $@
 else
-	$(call log,COPY,$@ (no Secure Boot key: unsigned))
+	$(call log,COPY,$@ (no Secure Boot key, or no checks: unsigned))
 	$(Q)cp $< $@
 endif
 

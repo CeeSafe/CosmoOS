@@ -374,6 +374,20 @@ unsafe fn indexOf(name: *CChar) -> i32 {
     return -1;
 }
 
+/// The number of the loop device that `name` is, or is a partition of; -1 for any other disk.
+/// Safety: as indexOf.
+@export("loop_whole")
+unsafe fn wholeOf(name: *CChar) -> i32 {
+    var one = [0u8; 16];
+    let bytes = name as *u8;
+    var i: usize = 0;
+    while (i < 15 && bytes.add(i).read() != 0 && !(i > 4 && bytes.add(i).read() == 0x70)) { // 'p'
+        one[i] = bytes.add(i).read();
+        i += 1;
+    }
+    return indexOf(borrow one[0] as *u8 as *CChar);
+}
+
 /// What a disk is to be made of.
 struct Wish {
     offset: u64;
@@ -530,19 +544,18 @@ unsafe fn detach(i: usize, mine: u32, idle: bool) -> i32 {
     return if (idle) 0 else rc;
 }
 
-/// A disk that something was mounted on, or that somebody had open, may be one that goes when nobody uses it.
+/// A disk that something was mounted on, or that somebody had open, may be one that goes when nobody uses it, or a
+/// partition of one.
 /// Safety: `bd` is live; no lock held.
 @export("loop_unused")
 unsafe fn unused(bd: *mut blkdev) {
-    if (Ptr.toBorrow(bd as *blkdev).ops == borrow OPS as *blkdev_ops) {
-        let i = indexOf(borrow Ptr.toBorrow(bd as *blkdev).name as *[u8; 16] as *CChar);
-        if (i >= 0) {
-            let _ = detach(truncate<usize>(i), 0, true);
-        }
+    let i = wholeOf(borrow Ptr.toBorrow(bd as *blkdev).name as *[u8; 16] as *CChar);
+    if (i >= 0) {
+        let _ = detach(truncate<usize>(i), 0, true);
     }
 }
 
-/// Number `i`'s file in /dev was opened, or closed.
+/// Number `i`'s file in /dev was opened, or closed, or that of a partition of it.
 /// Safety: `i` < LOOPS; no lock held.
 @export("loop_opened")
 unsafe fn opened(i: u32, now: bool) {

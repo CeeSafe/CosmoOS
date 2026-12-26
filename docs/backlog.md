@@ -70,6 +70,7 @@ Open lines (struck lines are not counted):
 - **BLK-11** robustness, M. The GPT parser takes a table only whole, with no recovery from one copy (gpt.h): a crash while `cosmo-grow` writes the primary (header and entries, 33 sectors) on a grown disk's first boot can leave a primary the kernel refuses beside a valid backup on the last sector, and no root. UEFI's rule (use the backup when the primary fails) and a primary rewritten from it would close it.
 - ~~**BLK-12** correctness, S. `blk-submit-unregister` fails under Hyper-V generation 2 (`threads_settle_blk(threads0)`), with no block device present. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).~~ Fixed by the Hyper-V tests unit (2026-12-07): the lazily started `blk-timeout` thread appeared during the test on a machine with no disk; the baseline is now taken after the registration that starts it.
 - ~~**BLK-13** correctness, S. A completion's resubmission of a waiting bio was not counted in `submitting`: removing a virtio-blk disk with a full queue could send the bio to the driver after its virtqueue was freed (a null pointer read in `virtq_add`). Seen 2026-12-23 in an x86-64 `make test-chaos`.~~ Fixed 2026-12-23: every way into the driver is counted, and refused once the device is gone (docs/audit/2026-12-23-blk-drain-removal-report.md).
+- ~~**BLK-14** correctness, S. A loop device went away under a partition of it that was open, and stayed for ever when it was to go with its partition's unmount.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 
 ## Boot chain and verified boot
 
@@ -90,6 +91,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
 - **BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.
 - **BOOT-15** security, S. Release images' loader is unsigned: the owner makes an RSA key for it (`scripts/efisign.py keygen`), keeps it beside the release key, checks in the certificate, and the release workflow passes `SBSIGN_KEY` and `SBSIGN_CERT`. A shim signed by Microsoft, which would start without enrolling anything, is a request of its own.
+- ~~**BOOT-18** security, S. A loader built with `VERIFY_BOOT=0`, which checks nothing, was signed for Secure Boot like any other.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 
 ## Build and tooling
 
@@ -204,6 +206,7 @@ Open lines (struck lines are not counted):
 - ~~**DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.~~ Done by the `console-keys` unit (`docs/kernel/tty/design.md`, "The console's keys"), key repeat on USB too.
 - **DRV-37** nice-to-have, M. `usb_hid`: absolute pointers (a tablet, which virtual machines like to offer, a touch screen), keyboards that refuse the boot protocol, a keyboard's lights, a mouse's buttons past the eighth. It has run on QEMU's keyboard and mouse and against a simulated receiver; no mouse has been tried on a real machine.
 - ~~**DRV-40** correctness, S. Threads that share an open `/dev/tpm0` could read past the answer, which panics the kernel; and the firmware's table of tables was read after its memory had been given out.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
+- ~~**DRV-41** correctness, S. `virtio_scsi`: a request could wait for ever when the last completions came just as the ring was found full; a ring smaller than the host's `seg_max` took requests that never fit; a lost REPORT LUNS dropped disks in use; removal waited for ever for a new disk's partition table; a clock a little behind failed a request that should have been sent again.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 
 ## Kernel modules
 
@@ -336,6 +339,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-36** usability, S. No `TCP_CORK`: nginx with `tcp_nopush on`, which Debian's and Ubuntu's configuration has, closed each connection without an answer.~~ Found and done 2026-12-24 ([report](audit/2026-12-24-tcp-cork-report.md)).
 - ~~**NET-38** correctness, S. A listener's port was not always free when its `close` returned: a network worker that had just woken the socket still held it, and the close was done by whoever let go last. A server that started again at once could be refused its port, and a connection's last bytes could wait for the worker.~~ Found and done 2026-12-25 ([report](audit/2026-12-25-listener-close-report.md)).
 - ~~**NET-39** correctness, S. A UDP socket that asked for its errors (`IP_RECVERR`) could be told one twice: once by the error queue, and again by `SO_ERROR` or the next call (seen once on CI, 2026-12-26).~~ Fixed 2026-12-26: the pending error is noted before the record waits ([report](audit/2026-12-24-page-isolation-report.md)).
+- ~~**NET-40** correctness, S. A connected raw socket sent to the broadcast address without the permission, and one of ICMPv6 said that its protocol was 1.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 
 ## Observability
 
@@ -470,6 +474,7 @@ Open lines (struck lines are not counted):
 - **USR-16** nice-to-have, M. The native C library's mathematics, the rest: the Bessel functions, `<complex.h>`, `<fenv.h>`, `<tgmath.h>` and `long double`; and speed, a fifth of glibc's for most functions (docs/libc/math.md). An empty `libm.a` for a build that names `-lm`, once a compiler on the target links native programs.
 - ~~**USR-17** correctness, S. `svc stop` sent SIGTERM and returned at once, so in `svc restart` the new service met the old one still ending: a port in use, or a client answered by the one that was about to go. CI's `test-ports` failed so with Valkey, which saves its data as it stops. And `svc start` gave a service 200 ms to be up, which a busy machine can need for the spawn alone.~~ Done 2026-12-25: a stop returns when the service has ended, or is killed after 30 s; a start waits 10 s; `rc.test`, `tools/svc-stop-probe.py`.
 - ~~**USR-18** correctness, S. Keys typed ahead were lost when the terminal changed between lines and single keys, as it does before and after each command of a shell: a command typed while the one before it ended could go missing, or its first letters.~~ Found and done 2026-12-25 ([report](audit/2026-12-25-type-ahead-report.md)).
+- ~~**USR-19** correctness, S. `cosmo-seed` took an answer for whole whose chunk only looked like the end, and one that a reset had cut short.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 
 ## VFS
 

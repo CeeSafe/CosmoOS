@@ -111,6 +111,8 @@ extern "C" {
     const EINPROGRESS: i64 = 115;
     @cvalue("ETIMEDOUT")
     const ETIMEDOUT: i64 = 110;
+    @cvalue("ECONNRESET")
+    const ECONNRESET: i64 = 104;
     @cvalue("O_RDONLY")
     const O_RDONLY: u32 = 0;
     @cvalue("O_WRONLY")
@@ -1412,8 +1414,12 @@ unsafe fn exchange(ctx: *mut void, request: *u8, length: usize, reply: *mut u8, 
             break;
         }
         let n = read(fd, reply.add(got) as *mut void, room - got);
-        if (n <= 0) {
-            break; // the connection's end, or its loss: what came is looked at
+        if (n < 0) {
+            rc = -ECONNRESET; // its loss: what came may be a piece, and an answer to the connection's end does not say
+            break;
+        }
+        if (n == 0) {
+            break; // the connection's end: what came is looked at
         }
         got += truncate<usize>(n);
     }
