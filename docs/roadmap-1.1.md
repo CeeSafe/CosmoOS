@@ -72,8 +72,8 @@ area. None is scheduled; a proposed unit below names the ones it closes.
   records).
 - `prctl` is `PR_SET_DUMPABLE`/`PR_GET_DUMPABLE` only;
   `ITIMER_VIRTUAL` and `ITIMER_PROF` are `-EINVAL`.
-- No `ping6` and no raw IPv6 socket; a raw ICMP socket has no `bind`
-  (`ping -I`), `connect`, `IP_HDRINCL` or `ICMP_FILTER`.
+- A raw ICMP socket has no `IP_HDRINCL`. (`ping6`, raw ICMPv6, `bind`,
+  `connect` and the filters came on 2026-12-24.)
 - `wget`'s CA bundle is fixed at build time and nothing checks
   revocation.
 

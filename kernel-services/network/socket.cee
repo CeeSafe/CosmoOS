@@ -50,6 +50,7 @@ extern "C" {
         dual: AtomicU8;
         addr: AtomicU8;
         port: AtomicU8;
+        group: AtomicU32;
         wants: AtomicU32;
     }
     /// netinfo.cee's: what is said of a datagram that failed.
@@ -166,6 +167,7 @@ extern "C" {
     fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
     fn net_use_setopt(u: *mut net_use, level: i32, opt: i32, value: i64) -> i32;
     fn net_use_getopt(u: *net_use, level: i32, opt: i32) -> i64;
+    fn netif_owns_ipv4(addr: u32) -> bool;
     fn mbufq_len(q: *mut mbufq) -> u32;
     fn mbufq_drain(q: *mut mbufq);
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
@@ -240,6 +242,10 @@ extern "C" {
     fn net_info_getopt(u: *net_use, level: i32, opt: i32) -> i64;
     /// udp.cee and raw.cee: a send with what one message asks; and the oldest thing said of a datagram that failed.
     fn udp_sendto_via(pcb: *mut udp_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
+    fn netaddr_is_unspecified(a: *netaddr) -> bool;
+    fn raw_set_name(pcb: *mut raw_pcb, peer: bool, a: *netaddr) -> i32;
+    fn raw_get_name(pcb: *mut raw_pcb, peer: bool, out: *mut netaddr) -> bool;
+    fn raw_filter(pcb: *mut raw_pcb, set: bool, words: *mut u32);
     fn raw_sendto_via(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
     fn udp_recv_error(pcb: *mut udp_pcb) -> *mut mbuf;
     /// ipv4.cee and ipv6.cee: what one packet to an address may carry.
@@ -267,6 +273,7 @@ const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
 const IPPROTO_IP: i32 = 0;
 const IP_TOS: i32 = 1;
+const IP_MULTICAST_IF: i32 = 32;
 const IPV6_TCLASS: i32 = 67;
 const SOL_SOCKET: i32 = 1;
 // What a socket is, read only, by Linux's numbers.
@@ -311,6 +318,7 @@ const DT_SOCK: u32 = 5;
 const PRIV_NET: u32 = 4;
 /// ip.h.
 const IPPROTO_ICMP: i32 = 1;
+const IPPROTO_ICMPV6: i32 = 58;
 /// socket.h's enum socket_state.
 const SS_UNCONNECTED: u32 = 0;
 const SS_BOUND: u32 = 1;
@@ -337,6 +345,7 @@ const EPROTONOSUPPORT: i32 = 93;
 const ESOCKTNOSUPPORT: i32 = 94;
 const EOPNOTSUPP: i32 = 95;
 const EAFNOSUPPORT: i32 = 97;
+const EADDRNOTAVAIL: i32 = 99;
 const EISCONN: i32 = 106;
 const ENOTCONN: i32 = 107;
 const ECONNREFUSED: i32 = 111;
@@ -546,11 +555,11 @@ unsafe fn create(family: i32, kind: i32, uid: u32, out: *mut *mut socket) -> i32
     return 0;
 }
 
-/// socket.h's ksock_create_raw: AF_INET and ICMP only, and only for a caller holding PRIV_NET.
+/// socket.h's ksock_create_raw: a family's own ICMP only, and only for a caller holding PRIV_NET.
 /// Safety: `out` is writable.
 @export("ksock_create_raw")
 unsafe fn createRaw(family: i32, proto: i32, uid: u32, out: *mut *mut socket) -> i32 {
-    if (family != AF_INET || proto != IPPROTO_ICMP) {
+    if (!(family == AF_INET && proto == IPPROTO_ICMP) && !(family == AF_INET6 && proto == IPPROTO_ICMPV6)) {
         return -EPROTONOSUPPORT;
     }
     if (!cred_has(cred_current(), PRIV_NET)) {
@@ -781,6 +790,17 @@ unsafe fn settleConnecting(s: *mut socket) {
     mutex_unlock(lockOf(s));
 }
 
+/// ICMP_FILTER and ICMP6_FILTER: which types a raw socket is not given, a bit for each of 256.
+/// Safety: `s` is a live socket; `words` has 8 words.
+@export("ksock_raw_filter")
+unsafe fn rawFilter(s: *mut socket, set: bool, words: *mut u32) -> i32 {
+    if (Ptr.toBorrow(s as *socket).kind != SOCK_RAW || Ptr.toBorrow(s as *socket).family == AF_NETLINK) {
+        return -ENOPROTOOPT;
+    }
+    raw_filter(Ptr.toBorrowMut(s).raw, set, words);
+    return 0;
+}
+
 /// How a socket holds its port and marks its packets. A raw one holds none, and only marks.
 /// Safety: `s` is a live socket, not a unix one.
 unsafe fn useOf(s: *mut socket) -> *mut net_use {
@@ -840,7 +860,7 @@ unsafe fn bind(s: *mut socket, addr: *netaddr) -> i32 {
         return netlink_bind(s, addr);
     }
     if (Ptr.toBorrowMut(s).kind == SOCK_RAW) {
-        return -EOPNOTSUPP;
+        return raw_set_name(Ptr.toBorrowMut(s).raw, false, addr);
     }
     if (a.port != 0 && a.port < 1024 && !cred_use(PRIV_NET, "bind a port below 1024\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM;
@@ -974,7 +994,13 @@ unsafe fn connect(s: *mut socket, addr: *netaddr) -> i32 {
         return netlink_connect(s, addr);
     }
     if (Ptr.toBorrowMut(s).kind == SOCK_RAW) {
-        return -EOPNOTSUPP;
+        let rc = if (mayReach(s, addr)) raw_set_name(Ptr.toBorrowMut(s).raw, true, addr) else -EACCES;
+        if (rc == 0) {
+            mutex_lock(lockOf(s));
+            setState(s, if (netaddr_is_unspecified(addr)) SS_UNCONNECTED else SS_CONNECTED);
+            mutex_unlock(lockOf(s));
+        }
+        return rc;
     }
     var words = [0u32; 5];
     let at = plainAddr(s, addr, borrow mut words);
@@ -1083,7 +1109,7 @@ unsafe fn sendVia(s: *mut socket, buf: *void, len: usize, to: *netaddr, how: u32
         if (!to.isNull() && !mayReach(s, to)) {
             return -EACCES as i64;
         }
-        let rc = raw_sendto_via(Ptr.toBorrowMut(s).raw, buf, len, to, via); // -EDESTADDRREQ without `to`
+        let rc = raw_sendto_via(Ptr.toBorrowMut(s).raw, buf, len, to, via); // -EDESTADDRREQ without `to`, unless connected
         return if (rc != 0) rc as i64 else truncate<i64>(len);
     }
     if (kind == SOCK_DGRAM) {
@@ -1410,7 +1436,9 @@ unsafe fn sharedBy(s: *mut socket, opt: i32) -> *AtomicU8 {
 unsafe fn setOnlyV6(s: *mut socket, only: bool) -> i32 {
     mutex_lock(lockOf(s));
     let b = Ptr.toBorrow(s as *socket);
-    let port = if (b.kind == SOCK_DGRAM) b.udp.local.port else Ptr.toBorrow(b.tcp as *tcp_pcb).local.port;
+    // A raw socket's protocol stands where another's port does, so it is always too late for one (Linux's too).
+    let port = if (b.kind == SOCK_DGRAM) b.udp.local.port
+        else if (b.kind == SOCK_STREAM) Ptr.toBorrow(b.tcp as *tcp_pcb).local.port else 1;
     let rc = if (b.state != SS_UNCONNECTED || port != 0) -EINVAL else 0;
     if (rc == 0) {
         Ptr.toBorrow(useOf(s) as *net_use).dual.storeWith(if (only) 0 else 1, StoreOrdering.Relaxed);
@@ -1538,6 +1566,20 @@ unsafe fn widthTo(s: *mut socket) -> i64 {
         else ipv6_width(borrow Ptr.toBorrow(peer as *netaddr).v6 as *in6_addr, true) as i64;
 }
 
+/// IP_MULTICAST_IF, which `ping -I` sets first: the address of ours that a datagram to a group leaves from where its
+/// socket is bound to none; 0: the way's own. It still leaves by the way there. A connection has no groups.
+/// Safety: `s` is a live socket for IPv4 or IPv6.
+unsafe fn setGroup(s: *mut socket, addr: u32) -> i32 {
+    if (Ptr.toBorrow(s as *socket).kind == SOCK_STREAM) {
+        return -EINVAL;
+    }
+    if (addr != 0 && (addr & 0xff) != 127 && !netif_owns_ipv4(addr)) {
+        return -EADDRNOTAVAIL;
+    }
+    Ptr.toBorrow(useOf(s) as *net_use).group.storeWith(addr, StoreOrdering.Relaxed);
+    return 0;
+}
+
 /// socket.h's ksock_setopt: SYS_setsockopt's options (uapi/cosmo/syscall.h), for the native call and Linux's alike.
 /// The time limits are every socket's, SO_BROADCAST a datagram's, IPV6_V6ONLY an IPv6 one's (it starts at 1, and Linux's
 /// door sets 0), the rest a connection's (tcp_setopt). Any other option, or one on
@@ -1558,6 +1600,9 @@ unsafe fn setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32 {
     }
     if (family == AF_NETLINK) {
         return if (level == SOL_NETLINK) netlink_setopt(s, opt, value) else -ENOPROTOOPT;
+    }
+    if (isMark(s, level) && level == IPPROTO_IP && opt == IP_MULTICAST_IF) {
+        return setGroup(s, truncate<u32>(value));
     }
     if (isMark(s, level)) {
         // A connection's congestion bits are TCP's own.
@@ -1642,12 +1687,15 @@ unsafe fn getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32 {
     if (level == SOL_SOCKET && about(s, opt) != null) {
         v = about(s, opt) ?? 0;
     } else if (level == IPPROTO_IPV6 && family == AF_INET6 && opt == IPV6_V6ONLY) {
-        v = if (isDual(s)) 0 else 1;
+        v = if (isDual(s) || Ptr.toBorrowMut(s).kind == SOCK_RAW) 0 else 1; // Linux's answer for a raw one
     } else if (isMark(s, level) && opt == (if (level == IPPROTO_IP) IP_MTU else IPV6_MTU)) {
         v = widthTo(s);
         if (v < 0) {
             return truncate<i32>(v);
         }
+    } else if (isMark(s, level) && level == IPPROTO_IP && opt == IP_MULTICAST_IF) {
+        value.write(truncate<i32>(Ptr.toBorrow(useOf(s) as *net_use).group.loadWith(LoadOrdering.Relaxed)) as i64);
+        return 0;
     } else if (isMark(s, level)) {
         v = net_use_getopt(useOf(s) as *net_use, level, opt);
     } else if (family != AF_UNIX && Ptr.toBorrowMut(s).kind == SOCK_STREAM && !Ptr.toBorrowMut(s).tcp.isNull()) {
@@ -1669,9 +1717,7 @@ unsafe fn getSockName(s: *mut socket, out: *mut netaddr) -> i32 {
     }
     let kind = Ptr.toBorrowMut(s).kind;
     if (kind == SOCK_RAW) {
-        clearAddr(out);
-        let o = Ptr.toBorrowMut(out);
-        o.family = truncate<u16>(Ptr.toBorrowMut(s).family); // never bound: the wildcard, port 0
+        let _ = raw_get_name(Ptr.toBorrowMut(s).raw, false, out);
         return 0;
     }
     if (kind == SOCK_DGRAM) {
@@ -1694,7 +1740,10 @@ unsafe fn getPeerName(s: *mut socket, out: *mut netaddr) -> i32 {
     if (Ptr.toBorrowMut(s).state == SS_CONNECTING) {
         settleConnecting(s);
     }
-    if (kind == SOCK_RAW || Ptr.toBorrowMut(s).state != SS_CONNECTED) {
+    if (kind == SOCK_RAW) {
+        return if (raw_get_name(Ptr.toBorrowMut(s).raw, true, out)) 0 else -ENOTCONN;
+    }
+    if (Ptr.toBorrowMut(s).state != SS_CONNECTED) {
         return -ENOTCONN;
     }
     if (kind == SOCK_DGRAM) {

@@ -165,7 +165,7 @@ wget: error getting response
 - BusyBox's own TLS code checks no certificate; this `wget` does not use
   it.
 
-`ping` sends ICMP echo requests (IPv4 only; no `ping6`). QEMU's user
+`ping` sends ICMP echo requests, `ping6` the same over IPv6. QEMU's user
 network answers a ping to its gateway itself; whether a ping to the
 internet gets through depends on your computer, since QEMU forwards
 those as its own ICMP, which some hosts do not allow:
@@ -176,6 +176,17 @@ cosmo$ ping -c 3 10.0.2.2
 PING 10.0.2.2 (10.0.2.2): 56 data bytes
 64 bytes from 10.0.2.2: seq=0 ttl=...
 ...3 packets transmitted, 3 packets received, 0% packet loss...
+```
+
+`traceroute` and `traceroute6` list the machines on the way to another, `-n`
+without looking up their names and `-I` with echoes, which some firewalls let
+through when they stop the rest:
+
+<!-- test: console -->
+```console
+cosmo$ traceroute -n -q 1 127.0.0.1
+traceroute to 127.0.0.1 (127.0.0.1), 30 hops max, 46 byte packets
+ 1  127.0.0.1  ... ms
 ```
 
 Stop the file server and power off:

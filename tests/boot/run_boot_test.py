@@ -691,6 +691,13 @@ LINUXTEST_MARKERS = [
     r"^lxpath: refused ok$",
     r"^lxpath: rights ok$",
     r"^lxpath: ok$",
+    r"^lxraw: echo ok$",
+    r"^lxraw: echo6 ok$",
+    r"^lxraw: filter ok$",
+    r"^lxraw: names ok$",
+    r"^lxraw: closed ok$",
+    r"^lxraw: refused ok$",
+    r"^lxraw: ok$",
     # lxswap: memory on the test disk.
     r"^lxswap: refuse ok$",
     r"^lxswap: on ok$",

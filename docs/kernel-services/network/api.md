@@ -416,9 +416,8 @@ and dropped.
 unreachable with `code` quoting the original IP header (options
 included; `iph` must point at the whole received header, which
 `ipv4_input` copies out before dispatching) and what follows it, up to 548 bytes
-(RFC 1812);
-`orig` is **borrowed**. Not sent for broadcast/multicast, for 127/8
-destinations, or beyond the rate limit. **`bool icmp_ratelimit_allow(void)`**
+(RFC 1812); `orig` is **borrowed**. Not sent for broadcast/multicast or beyond
+the rate limit. **`bool icmp_ratelimit_allow(void)`**
 One token from the host-wide ICMP bucket (`ICMP_RATE_PER_SEC` 100 per
 second, shared by unreachables and v4/v6 echo replies); a refusal
 counts `icmp_ratelimited`. **`uint32_t ipv4_path_mtu(dst)`** The
@@ -865,7 +864,9 @@ serves IPv4 too (design.md, "Who holds a port"). What its packets carry
 (`net_use_setopt`): `IP_TTL` (1 to 255) and `IP_TOS` (the low byte), on an IPv6
 socket for what it sends to IPv4, and `IPV6_UNICAST_HOPS` and `IPV6_TCLASS` (0
 to 255) on an IPv6 one; -1 is a limit's default, 64, and a class's 0; a
-connection's low two bits of either class stay TCP's. A datagram or raw
+connection's low two bits of either class stay TCP's. `IP_MULTICAST_IF`, a datagram or raw socket's, is an address
+of this host (`-EADDRNOTAVAIL` for another, 0 for none), from which what it sends to a group leaves where it is bound
+to no address; the way there stays the route's. A datagram or raw
 socket's `SO_RCVBUF` bounds the memory its waiting packets hold, each buffer
 whole: twice the number given, as on Linux, between 2,304 and 425,984 bytes,
 and 212,992 before it is set; its `SO_SNDBUF` only reads back, for nothing

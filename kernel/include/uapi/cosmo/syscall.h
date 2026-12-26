@@ -543,7 +543,7 @@ struct cosmo_procinfo {
 #define COSMO_AF_INET6 10
 #define COSMO_SOCK_STREAM 1
 #define COSMO_SOCK_DGRAM  2
-#define COSMO_SOCK_RAW    3   /* raw ICMP over IPv4, made only by the Linux door (PRIV_NET) */
+#define COSMO_SOCK_RAW    3   /* raw ICMP or ICMPv6, made only by the Linux door (PRIV_NET) */
 #define COSMO_SOCK_NONBLOCK 0x800   /* ORed into the type: the socket starts non-blocking */
 
 /*
@@ -628,6 +628,7 @@ struct cosmo_linger { int32_t onoff, seconds; };
 #define COSMO_IPPROTO_IP   0    /* on an IPv6 socket too, for what it sends to IPv4 */
 #define COSMO_IP_TOS       1    /* the low byte; a connection's low two bits stay TCP's */
 #define COSMO_IP_TTL       2    /* 1..255, -1 the default (64) */
+#define COSMO_IP_MULTICAST_IF 32 /* a datagram socket's: an address of this host, as on the wire, that what it sends to a group leaves from; 0 for any */
 
 /* Clocks (SYS_clock_ns). */
 #define COSMO_CLOCK_MONOTONIC 0

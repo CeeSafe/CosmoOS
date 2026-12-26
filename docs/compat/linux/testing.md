@@ -299,6 +299,13 @@ user: a directory that may be passed through but not read, and one that may not
 be entered), then `lxpath: ok`; on Linux too. `tools/o-path-probe.py --old` shows
 the first open refused.
 
+`lxraw` (`tests/linux/lxraw.c`) opens what `ping` and `traceroute` open, over the
+loopback interface: `echo` and `echo6` (a request and its answer, ICMPv6's checksum
+filled in), `filter`, `names` (bound and connected), `group` (`IP_MULTICAST_IF`, which
+`ping -I` sets before it binds), `closed` (the answer to a
+datagram for a port nobody has) and `refused`, then `lxraw: ok`; on Linux 6.18 too,
+without IPv6, which the machine at hand lacks.
+
 `lxswap` (`tests/linux/lxswap.c`) swaps to the test disk and gives it back:
 `refuse` (no header, a header cut short, no disk, a flag that is none, a user
 without the privilege), `on` (`/proc/swaps`, `/proc/meminfo`, `sysinfo`, and

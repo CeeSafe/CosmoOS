@@ -62,11 +62,10 @@ struct socket {
 
 void socket_init(void);
 int ksock_create(int family, int type, uint32_t uid, struct socket **out);
-/* A raw socket (COSMO_SOCK_RAW): COSMO_AF_INET and IPPROTO_ICMP only
- * (-EPROTONOSUPPORT otherwise), and only for a caller holding PRIV_NET
- * (-EPERM), judged on the current credentials (design.md, "Raw ICMP
- * sockets"). bind, connect and listen are -EOPNOTSUPP on one. */
-int ksock_create_raw(int family, int proto, uint32_t uid, struct socket **out);
+/* A raw socket (COSMO_SOCK_RAW): IPPROTO_ICMP of COSMO_AF_INET or IPPROTO_ICMPV6 of COSMO_AF_INET6 only
+ * (-EPROTONOSUPPORT otherwise), and only for a caller holding PRIV_NET (-EPERM), judged on the current credentials
+ * (design.md, "Raw ICMP sockets"); and the types it is not to be given (ICMP_FILTER, ICMP6_FILTER), a bit each. */
+int ksock_create_raw(int family, int proto, uint32_t uid, struct socket **out); int ksock_raw_filter(struct socket *s, bool set, uint32_t words[8]);
 /* The inet entry points below refuse a unix socket with -EAFNOSUPPORT (an
  * inet address cannot name it); the doors call the unix_* entry points
  * of kernel/unix.h for a unix address. The address-free ones -- listen,

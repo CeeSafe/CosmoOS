@@ -301,6 +301,11 @@ static void test_marks(void)
     EXPECT(m.pkt.hops == 8 && m.pkt.tos == 8);
     net_use_mark(&u, &m, true);
     EXPECT(m.pkt.hops == 1 && m.pkt.tos == 9);
+    /* A group is 224.0.0.0 to 239.255.255.255, its first byte the lowest: only there does IP_MULTICAST_IF's address count. */
+    EXPECT(net_use_group(&u, 0x010000e0u) == 0);
+    u.group = 0x0f02000au;
+    for (uint32_t first = 0; first < 256; first++)
+        EXPECT(net_use_group(&u, 0xe0e0e000u | first) == (first >= 224 && first < 240 ? 0x0f02000au : 0));
 }
 
 static const struct host_test tests[] = {
