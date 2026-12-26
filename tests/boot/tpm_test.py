@@ -11,6 +11,8 @@ The image is booted once for each: on x86-64 the command buffers (tpm-crb) and t
   2. lxtpm (tests/linux/lxtpm.c), a Linux program, talks to it;
   3. what it did is summed here: register 16 after an extension is SHA-256 of what it was
      and what it was given, and the chip's hash of 1024 bytes is hashlib's.
+  4. /sys/class/tpm/tpm0 has the registers, and 8 and 9 are what the loader must have
+     measured: the image's own files, summed by scripts/mkmanifest.py.
 Then once with no chip: no line, and no /dev/tpm0.
 
 Exit 0 PASS, 1 FAIL.
@@ -26,6 +28,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+import mkmanifest  # noqa: E402
 from install_test import Boot, Fail, need, EXIT_SUCCESS  # noqa: E402
 
 WAYS = {"x86_64": {"tpm-crb": "command buffers", "tpm-tis": "FIFO"}, "aarch64": {"tpm-tis-device": "FIFO"}}
@@ -72,7 +76,7 @@ def boot(work, image, name, extra, timeout, script):
     os.unlink(copy)
 
 
-def with_chip(way):
+def with_chip(way, expected):
     def script(b):
         maker = need(b.text(), rf"^\[ INFO\] tpm: a TPM 2\.0 by (\S+), {way}\r?$", "the kernel's line").group(1)
         if maker != "IBM":   # swtpm's
@@ -87,6 +91,15 @@ def with_chip(way):
             raise Fail("extend: the register is not SHA-256 of what it was and what it was given")
         if hashlib.sha256(bytes((i * 11 + (i >> 8)) & 255 for i in range(1024))).digest() != summed:
             raise Fail("hash: not SHA-256 of the 1024 bytes")
+        need(b.text(), r"^tpm: measuring the boot files into registers 8 and 9\r?$", "the loader's line")
+        out = b.run("cat /sys/class/tpm/tpm0/tpm_version_major; cd /sys/class/tpm/tpm0/pcr-sha256; grep . 7 8 9 16; cd /")
+        need(out, r"^2$", "the version")
+        seen = {int(n): bytes.fromhex(v) for n, v in re.findall(r"^(\d+):([0-9A-F]{64})\r?$", out, re.M)}
+        if seen.get(16) != after:
+            raise Fail("/sys: register 16 is not what the chip said")
+        for n, value in expected.items():
+            if seen.get(n) != value:
+                raise Fail(f"measured boot: register {n} is {seen.get(n, b'').hex()}, and the image's files make {value.hex()}")
     return script
 
 
@@ -110,14 +123,17 @@ def main():
     if shutil.which("swtpm") is None:
         print("test-tpm: FAIL: no swtpm here: it is the chip (Debian and Ubuntu: apt install swtpm)")
         return 1
+    image_files = [mkmanifest.esp_get(args.image, p) for p in mkmanifest.ESP_PATHS]
+    expected = mkmanifest.registers(mkmanifest.esp_get(args.image, mkmanifest.MANIFEST_PATH), image_files)
     try:
         for device, way in WAYS[arch].items():
             chip = Chip(work, device)
             try:
-                boot(work, args.image, device, chip.options(device), args.timeout, with_chip(way))
+                boot(work, args.image, device, chip.options(device), args.timeout, with_chip(way, expected))
             finally:
                 chip.end()
-            print(f"test-tpm: {device}: found by its {way}, one program at a time, an extension and a hash as hashlib has them")
+            print(f"test-tpm: {device}: found by its {way}, one program at a time, an extension and a hash as hashlib has them; "
+                  "the boot files measured")
         boot(work, args.image, "none", "", args.timeout, without)
         print("test-tpm: no chip: no line and no /dev/tpm0")
     except Exception as e:

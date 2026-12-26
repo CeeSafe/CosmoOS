@@ -34,7 +34,7 @@ Open lines (struck lines are not counted):
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 1 | 4 | 8 |
-| Boot chain and verified boot | 0 | 6 | 3 | 1 | 10 |
+| Boot chain and verified boot | 0 | 5 | 3 | 1 | 9 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **20** | **38** | **121** | **227** |
+| **all** | **48** | **19** | **38** | **121** | **226** |
 
 ## Block devices
 
@@ -75,12 +75,12 @@ Open lines (struck lines are not counted):
 
 - ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
 - ~~**BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.~~ Done 2026-12-24: the build signs it with a key of its own ([report](audit/2026-12-24-secure-boot-report.md)); releases are BOOT-15.
-- **BOOT-3** security, M. No measured boot (the TPM 2.0 has a driver, `drivers/acpi/tpm.cee`): the manifest and boot files are not extended into TPM PCRs.
+- ~~**BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.~~ Done 2026-12-24: the loader measures them into registers 8 and 9, and `/sys/class/tpm` shows them ([report](audit/2026-12-24-measured-boot-report.md)); the firmware's event log is not handed on.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
 - **BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever; needs signature versions and a recovery-safe policy.
 - **BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.
 - **BOOT-7** usability, S. The loader allocates below 4 GiB only (`LOADER_ALLOC_LIMIT`); a machine with all RAM above cannot boot.
-- **BOOT-9** security, M. No TPM-sealed key: an encrypted root (roadmap 1.2 B5) unlocks unattended only through a key file on the unencrypted ESP; sealing the master key to measured PCRs (needs BOOT-3) is out of B5's scope.
+- **BOOT-9** security, M. No TPM-sealed key: an encrypted root (roadmap 1.2 B5) unlocks unattended only through a key file on the unencrypted ESP; sealing the master key to measured PCRs (which BOOT-3 fills) is out of B5's scope.
 - **BOOT-8** nice-to-have, S. `direct_map_size` covers the RSDP's tables, not those reached through the FADT (DSDT, FACS).
 - **BOOT-10** usability, S. The loader prints its progress on the screen; the lines show until the kernel clears it for the quiet screen (`docs/kernel/diagnostics/design.md`, "The quiet screen").
 - ~~**BOOT-12** usability, M. A copy installed with `cosmo-install --free` on a disk whose other ESP holds the firmware's default loader (Windows') starts only when the firmware is told to: nothing writes a UEFI boot entry (`Boot####`, `BootOrder`). The owner's plan (2026-12-20): the loader, in boot services, registers an installed copy it finds.~~ Done 2026-12-20: the loader registers each CosmoOS copy on a fixed disk (docs/audit/2026-12-20-boot-entry-report.md).

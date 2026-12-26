@@ -39,67 +39,6 @@ _Static_assert(COSMOBOOT_CMDLINE_MAX + 1 <= PAGE_SIZE, "the command line must fi
 
 #define HANDOFF_STACK_PAGES 4
 
-/* Read a whole file from the boot volume into a fresh low allocation of
- * the given EFI memory type. */
-static EFI_STATUS read_boot_file(CHAR16 *path, uint32_t mem_type, bool *fallback, uint8_t **out,
-                                 size_t *out_size)
-{
-    EFI_GUID loaded_image_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
-    EFI_GUID sfs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
-    EFI_GUID file_info_guid = EFI_FILE_INFO_GUID;
-    EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
-    EFI_FILE_PROTOCOL *root = NULL;
-    EFI_FILE_PROTOCOL *file = NULL;
-    EFI_STATUS st;
-
-    st = g_bs->HandleProtocol(g_image, &loaded_image_guid, (void **)&li);
-    if (EFI_ERROR(st))
-        return st;
-    st = g_bs->HandleProtocol(li->DeviceHandle, &sfs_guid, (void **)&sfs);
-    if (EFI_ERROR(st))
-        return st;
-    st = sfs->OpenVolume(sfs, &root);
-    if (EFI_ERROR(st))
-        return st;
-    st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(st)) {
-        root->Close(root);
-        return st;
-    }
-
-    /* EFI_FILE_INFO has a variable-length name; 512 bytes is ample. */
-    uint8_t info_buf[512];
-    UINTN info_size = sizeof(info_buf);
-    st = file->GetInfo(file, &file_info_guid, &info_size, info_buf);
-    if (EFI_ERROR(st))
-        goto out;
-    uint64_t file_size = ((EFI_FILE_INFO *)info_buf)->FileSize;
-    if (file_size == 0 || file_size > (64ULL << 20)) {
-        st = EFI_LOAD_ERROR;
-        goto out;
-    }
-
-    EFI_PHYSICAL_ADDRESS buf;
-    st = alloc_pages_low(BYTES_TO_PAGES(file_size), mem_type, &buf, fallback);
-    if (EFI_ERROR(st))
-        goto out;
-
-    UINTN read = (UINTN)file_size;
-    st = file->Read(file, &read, (void *)(uintptr_t)buf);
-    if (!EFI_ERROR(st) && read != file_size)
-        st = EFI_LOAD_ERROR;
-    if (!EFI_ERROR(st)) {
-        *out = (uint8_t *)(uintptr_t)buf;
-        *out_size = (size_t)file_size;
-    }
-
-out:
-    file->Close(file);
-    root->Close(root);
-    return st;
-}
-
 /*
  * Record the framebuffer of the GOP's current mode: the firmware's, or the
  * one display_choose_mode set from the EDID (docs/boot/design.md, "The
@@ -409,16 +348,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     size_t manifest_size = 0;
     uint8_t key_id[COSMOBOOT_KEY_ID_SIZE];
     memset(key_id, 0, sizeof(key_id));
-    static CHAR16 manifest_path[] = MANIFEST_PATH;
-    if (EFI_ERROR(read_boot_file(manifest_path, EfiLoaderData, NULL, &manifest, &manifest_size)))
+    if (EFI_ERROR(read_boot_file(BOOT_FILE_MANIFEST, EfiLoaderData, NULL, &manifest, &manifest_size)))
         manifest = NULL;
     verify_manifest(manifest, manifest_size, key_id);
 
     /* --- kernel file, checked before the ELF parser sees it --- */
     uint8_t *file = NULL;
     size_t file_size = 0;
-    static CHAR16 kernel_path[] = KERNEL_PATH;
-    status = read_boot_file(kernel_path, EfiLoaderData, NULL, &file, &file_size);
+    status = read_boot_file(COSMO_MANIFEST_KERNEL, EfiLoaderData, NULL, &file, &file_size);
     if (EFI_ERROR(status))
         die("cannot read \\cosmo\\kernel.elf from the boot volume", status);
     lprintf("kernel: %u bytes read\n", (unsigned)file_size);
@@ -427,8 +364,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     /* --- boot archive (optional): init and boot-time kernel modules --- */
     uint8_t *archive = NULL;
     size_t archive_size = 0;
-    static CHAR16 archive_path[] = ARCHIVE_PATH;
-    status = read_boot_file(archive_path, EFI_MEMORY_TYPE_COSMO_ARCHIVE, &type_fallback, &archive, &archive_size);
+    status = read_boot_file(COSMO_MANIFEST_ARCHIVE, EFI_MEMORY_TYPE_COSMO_ARCHIVE, &type_fallback, &archive, &archive_size);
     if (EFI_ERROR(status)) {
         lputs("archive: \\cosmo\\boot.tar not found; the kernel will run without init or modules\n");
         archive = NULL;
@@ -444,8 +380,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     uint8_t *cmdline_file = NULL;
     size_t cmdline_file_size = 0;
     size_t cmdline_len = 0;
-    static CHAR16 cmdline_path[] = CMDLINE_PATH;
-    if (EFI_ERROR(read_boot_file(cmdline_path, EfiLoaderData, NULL, &cmdline_file, &cmdline_file_size)))
+    if (EFI_ERROR(read_boot_file(COSMO_MANIFEST_CMDLINE, EfiLoaderData, NULL, &cmdline_file, &cmdline_file_size)))
         cmdline_file = NULL;
     verify_file(COSMO_MANIFEST_CMDLINE, cmdline_file, cmdline_file_size);
     if (cmdline_file != NULL) {

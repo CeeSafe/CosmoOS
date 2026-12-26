@@ -18,11 +18,10 @@
 #define LOADER_NAME    "cosmoboot-uefi"
 #define LOADER_VERSION 1u
 
-/* Paths on the EFI system partition. */
-#define KERNEL_PATH L"\\cosmo\\kernel.elf"
-#define ARCHIVE_PATH L"\\cosmo\\boot.tar"
-#define CMDLINE_PATH L"\\cosmo\\cmdline"
-#define MANIFEST_PATH L"\\cosmo\\manifest"
+/* boot_file.cee: \cosmo's file `which`, a COSMO_MANIFEST_* or the manifest itself, into fresh low memory of the EFI
+ * type `kind`, whole, and measured into the machine's TPM (docs/boot/design.md, "Measured boot"). */
+#define BOOT_FILE_MANIFEST 3u
+EFI_STATUS read_boot_file(unsigned which, uint32_t kind, bool *fallback, uint8_t **out, size_t *out_size);
 
 /* Everything the loader allocates stays below this (low memory exists on
  * every machine it has met, and the x86-64 kernel's AP trampoline wants

@@ -23,6 +23,7 @@ LOADER_SRCS := \
 	boot/uefi/memory.c \
 	boot/uefi/elf.c \
 	boot/uefi/random.c \
+	boot/uefi/boot_file.c \
 	boot/uefi/firmware_info.c \
 	boot/uefi/arch/$(ARCH)/cpu.c \
 	boot/uefi/arch/$(ARCH)/paging.c \
@@ -48,6 +49,7 @@ $(OUT)/boot/uefi/load_option.o $(OUT)/boot/uefi/load_option.analyzed \
 $(OUT)/boot/uefi/boot_entry.o $(OUT)/boot/uefi/boot_entry.analyzed \
 $(OUT)/boot/uefi/elf.o $(OUT)/boot/uefi/elf.analyzed \
 $(OUT)/boot/uefi/random.o $(OUT)/boot/uefi/random.analyzed \
+$(OUT)/boot/uefi/boot_file.o $(OUT)/boot/uefi/boot_file.analyzed \
 $(OUT)/boot/uefi/firmware_info.o $(OUT)/boot/uefi/firmware_info.analyzed \
 $(OUT)/boot/uefi/ceesafe_panic.o $(OUT)/boot/uefi/ceesafe_panic.analyzed: EXTRA_CFLAGS += $(CEE_CFLAGS)
 $(LOADER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)

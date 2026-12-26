@@ -157,7 +157,8 @@ No table, or a damaged one, is no error: a line says so, and `/sys` has no `dmi`
 
 `drivers/acpi/tpm.cee` talks to the machine's security chip, a TPM 2.0 (TCG PC Client
 Platform TPM Profile), and gives programs `/dev/tpm0`, which is what Linux's TPM tools
-open. The kernel itself asks the chip nothing after boot.
+open. The kernel itself asks the chip only what `/sys` shows: `class/tpm/tpm0` has its
+registers, `pcr-sha256/0` to `23`, each read from the chip as it is opened to be read.
 
 `bootfs_disks_ready` calls `tpm_init` once. The firmware's `TPM2` table says that there
 is a chip and which of the ways in it has:
@@ -185,7 +186,7 @@ is done; the answer is read in any pieces, and until it is begun the next write 
 says, `EINVAL`. The kernel does not look at what a command does.
 
 Not there: `/dev/tpmrm0`, Linux's resource manager, which shares the chip between
-programs; the event log and `/sys/class/tpm`.
+programs, and the firmware's event log.
 
 ## Ownership and lifetime
 

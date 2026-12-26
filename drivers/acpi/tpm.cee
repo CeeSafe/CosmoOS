@@ -608,3 +608,31 @@ unsafe fn init() {
         KernelLog.send(LogLevel.Warn, borrow e);
     }
 }
+
+// ---- For /sys (sysfs.cee) ----
+
+/// Safety: any context, after init.
+@export("tpm_there")
+unsafe fn there() -> bool => CHIP.here;
+
+/// The SHA-256 register `i`, 0 to 23, as it is now: false when the chip does not say.
+/// Safety: thread context, and tpm_there; `out` holds 32 bytes.
+@export("tpm_register")
+unsafe fn register(i: u32, out: *mut u8) -> bool {
+    // TPM2_PCR_Read: one selection, SHA-256's, a bit for each register.
+    var command: [u8; 20] = [0x80, 0x01, 0, 0, 0, 20, 0, 0, 0x01, 0x7E, 0, 0, 0, 1, 0, 0x0B, 3, 0, 0, 0];
+    command[17 + (i / 8) as usize] = 1u8 << truncate<u8>(i % 8);
+    let room = kmalloc(MOST, KMEM_ZERO) as *mut u8;
+    if (room.isNull()) {
+        return false;
+    }
+    let answer = SliceMut.fromRaw(room, MOST);
+    // The header, a counter, the selection again, and one digest, the last 32 bytes.
+    let n = askLocked(command[..], answer);
+    let ok = n == 62 && be32(answer, 6) == 0 && answer[29] == 32;
+    if (ok) {
+        SliceMut.fromRaw(out, 32).copyFrom(answer[30..62]);
+    }
+    kfree(room as *mut void);
+    return ok;
+}

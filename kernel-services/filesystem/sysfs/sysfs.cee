@@ -3,9 +3,9 @@
 //
 // Like /proc's system files (procfs.cee, P4), what is here is Linux's: a fixed list of its paths, in its formats, for
 // the programs that read them, and nothing of this system's own, which is in sysctl. Nothing can be written. The tree
-// is a table of names (row) with six places where the names are the machine's own: interfaces, disks, a disk's
-// partitions, processors, PCI devices and what the firmware says the machine is (smbios.cee). Where Linux has symbolic links to the devices themselves, this has the
-// directories. A file's text is made at each read, from the stack's, the block layer's and the device model's own
+// is a table of names (row) with seven places where the names are the machine's own: interfaces, disks, a disk's
+// partitions, processors, PCI devices, what the firmware says the machine is (smbios.cee) and the TPM's registers
+// (tpm.cee). Where Linux has symbolic links to the devices themselves, this has the directories. A file's text is made at each read, from the stack's, the block layer's and the device model's own
 // lists, and nothing is kept.
 
 @header(
@@ -143,6 +143,10 @@ extern "C" {
     fn smbios_field_secret(i: u32) -> bool;
     fn smbios_field_text(i: u32, out: *mut u8, room: usize) -> i32;
     fn smbios_raw(entry: bool, at: *mut *u8) -> usize;
+    // tpm.cee's: whether there is one, and one of its SHA-256 registers.
+    fn tpm_there() -> bool;
+    @effects(sleep)
+    fn tpm_register(i: u32, out: *mut u8) -> bool;
 }
 
 const ENOENT: i32 = 2;
@@ -181,6 +185,9 @@ const CLASS_DMI: u8 = 21;
 const DMI_ID: u8 = 22;
 const DMI: u8 = 23;
 const DMI_TABLES: u8 = 24;
+const CLASS_TPM: u8 = 25;
+const TPM0: u8 = 26;
+const TPM_REGISTERS: u8 = 27;
 /// These are of one interface, processor, disk, partition or PCI device each.
 const NETIF: u8 = 30;
 const STATISTICS: u8 = 31;
@@ -247,6 +254,10 @@ const P_NODE: u8 = 128;
 const M_FIELD: u8 = 140;
 const M_ENTRY: u8 = 141;
 const M_TABLE: u8 = 142;
+/// The TPM's version, and one of its registers, by number.
+const T_VERSION: u8 = 143;
+const T_REGISTER: u8 = 144;
+const REGISTERS: u32 = 24;
 
 /// A name in a directory.
 struct Row<region r> {
@@ -255,7 +266,7 @@ struct Row<region r> {
     name: StringView<r>;
 }
 
-const ROW_COUNT: usize = 99;
+const ROW_COUNT: usize = 103;
 
 fn at<region r>(dir: u8, what: u8, name: StringView<r>) -> Row<r> => Row { dir: dir, what: what, name: name };
 
@@ -359,16 +370,23 @@ fn row(i: usize) -> Row<static> => match (i) {
     95 => at(DMI, DMI_TABLES, "tables"),
     96 => at(DMI_TABLES, M_ENTRY, "smbios_entry_point"),
     97 => at(DMI_TABLES, M_TABLE, "DMI"),
+    98 => at(CLASS, CLASS_TPM, "tpm"),
+    99 => at(CLASS_TPM, TPM0, "tpm0"),
+    100 => at(TPM0, TPM_REGISTERS, "pcr-sha256"),
+    101 => at(TPM0, T_VERSION, "tpm_version_major"),
     _ => at(PARTITION, B_PARTITION, "partition"),
 };
 
 /// Whether a row's directory `dir` is what a node is.
 fn holds(what: u8, dir: u8) -> bool => dir == what || dir == EITHER && (what == DISK || what == PARTITION);
 
-/// Whether a row is there on this machine: the firmware's tables may not be.
+/// Whether a row is there on this machine: the firmware's tables and the TPM may not be.
 /// Safety: any context.
 unsafe fn present(what: u8) -> bool {
     var table = 0 as *u8;
+    if (what == CLASS_TPM) {
+        return tpm_there();
+    }
     return what != CLASS_DMI && what != DMI || smbios_raw(false, borrow mut table as *mut *u8) != 0;
 }
 
@@ -621,6 +639,11 @@ unsafe fn ownName(dir: borrow Node, i: u32, out: borrow mut Node, skip: borrow m
         *skip = smbios_field_text(i, none[..].ptr as *mut u8, 0) < 0; // this machine does not say
         return !smbios_field_name(i).isNull();
     }
+    if (dir.what == TPM_REGISTERS) {
+        out.what = T_REGISTER;
+        out.number = i;
+        return i < REGISTERS;
+    }
     if (dir.what == PCI_DEVICES) {
         let s = searchPci(i, NOWHERE, false);
         out.what = PCI_DEVICE;
@@ -655,13 +678,15 @@ unsafe fn write(n: borrow Node, to: borrow mut [u8; 32]) -> usize {
         }
         return l;
     }
-    if (n.what != CPU && n.what != PCI_DEVICE) {
+    if (n.what != CPU && n.what != PCI_DEVICE && n.what != T_REGISTER) {
         to[..16].copyFrom(n.name[..]);
         return lengthOf(borrow n.name);
     }
     var w = TextWriter.create(mut to[..]);
     if (n.what == CPU) {
         w.text("cpu");
+        w.decimal(n.number as u64);
+    } else if (n.what == T_REGISTER) {
         w.decimal(n.number as u64);
     } else {
         address(mut w, n.number);
@@ -693,6 +718,8 @@ unsafe fn above(n: borrow Node) -> Node {
         return nodeOf(PCI_DEVICES);
     } else if (n.what == M_FIELD) {
         return nodeOf(DMI_ID);
+    } else if (n.what == T_REGISTER) {
+        return nodeOf(TPM_REGISTERS);
     } else if (n.what == DISK) {
         return nodeOf(BLOCK);
     } else if (n.what == QUEUE) {
@@ -1092,7 +1119,15 @@ unsafe fn render(n: borrow Node, out: SliceMut<u8>) -> i64 {
     }
     var w = TextWriter.create(out);
     var there = true;
-    if (n.what >= P_VENDOR) {
+    if (n.what == T_VERSION) {
+        w.decimal(2);
+    } else if (n.what == T_REGISTER) {
+        var value = [0u8; 32];
+        there = tpm_register(n.number, borrow mut value[0] as *mut u8);
+        for (b in value) {
+            upper(mut w, b as u32, 2);
+        }
+    } else if (n.what >= P_VENDOR) {
         there = pciText(n, mut w);
     } else if (n.what >= B_DEV) {
         there = blockText(n, mut w);

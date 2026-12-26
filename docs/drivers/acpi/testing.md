@@ -118,7 +118,7 @@ must say `smbios: ..., QEMU ...`, and `lxsysfs`'s `dmi` reads the files.
 `tests/host/test_tpm.c` is a chip: the driver's register accesses go to a simulation,
 which also fails the test when a rule is broken (a byte past the count, a start without
 the whole command, a register touched without the locality). `absent`, `found`, `fifo`,
-`buffers`, `faults` (AC10), `device` (`/dev/tpm0`'s own rules) and `aml` (a DSDT cut at
+`buffers`, `faults` (AC10), `device` (`/dev/tpm0`'s own rules), `registers` and `aml` (a DSDT cut at
 every byte, and 20,000 with bytes changed).
 
 ## `make test-tpm`
@@ -128,7 +128,8 @@ Ubuntu: `apt install swtpm`), behind each device that QEMU has for the machine: 
 and `tpm-tis` on x86-64, `tpm-tis-device` on ARM64. `lxtpm` (`tests/linux/lxtpm.c`), a
 Linux program, opens `/dev/tpm0`, draws random numbers, extends register 16, which is
 there to be tried out, and has 1024 bytes hashed; the test sums both again with Python's
-`hashlib`. A boot with no chip must have no line and no device. CI runs it in the PCI
+`hashlib`. Registers 8 and 9, read from `/sys`, must be what `mkmanifest.py registers`
+makes of the image's own files ([measured boot](../../boot/design.md)). A boot with no chip must have no line and no device. CI runs it in the PCI
 hotplug job, on that job's build.
 
 No test has a chip with an interrupt, a CRB without localities, or real hardware.
