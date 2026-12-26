@@ -700,6 +700,7 @@ struct cosmo_sockaddr {
 #define COSMO_O_DIRECTORY 0x10000
 #define COSMO_O_NOFOLLOW  0x20000  /* a symbolic link as the last component is ELOOP, not its target */
 #define COSMO_O_NOCTTY    0x40000  /* opening a terminal does not make it the session leader's controlling terminal */
+#define COSMO_O_PATH      0x80000  /* a directory to pass through, not to read (Linux's O_PATH); open itself refuses it */
 
 /* lseek() whence. */
 #define COSMO_SEEK_SET 0

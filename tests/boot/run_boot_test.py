@@ -685,6 +685,12 @@ LINUXTEST_MARKERS = [
     r"^lxdgram: failed6 ok$",
     r"^lxdgram: whole ok$",
     r"^lxdgram: ok$",
+    # lxpath: directories opened only to be passed through (O_PATH).
+    r"^lxpath: walk ok$",
+    r"^lxpath: closed ok$",
+    r"^lxpath: refused ok$",
+    r"^lxpath: rights ok$",
+    r"^lxpath: ok$",
     # lxswap: memory on the test disk.
     r"^lxswap: refuse ok$",
     r"^lxswap: on ok$",

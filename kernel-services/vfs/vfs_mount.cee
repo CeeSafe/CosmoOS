@@ -176,7 +176,7 @@ extern "C" {
     const VFS_MOUNT_FACT_6: bool = true;
     /// vfs_walk.cee's syscall.h values
     @cvalue(
-        "COSMO_O_RDONLY == 0 && COSMO_O_WRONLY == 1 && COSMO_O_ACCMODE == 3 && COSMO_O_CREAT == 0x40 && COSMO_O_EXCL == 0x80 && COSMO_O_TRUNC == 0x200 && COSMO_O_DIRECTORY == 0x10000 && COSMO_O_NOFOLLOW == 0x20000",
+        "COSMO_O_RDONLY == 0 && COSMO_O_WRONLY == 1 && COSMO_O_ACCMODE == 3 && COSMO_O_CREAT == 0x40 && COSMO_O_EXCL == 0x80 && COSMO_O_TRUNC == 0x200 && COSMO_O_DIRECTORY == 0x10000 && COSMO_O_NOFOLLOW == 0x20000 && COSMO_O_PATH == 0x80000",
     )
     const VFS_MOUNT_FACT_7: bool = true;
     /// vfs_file.cee's errno.h, vfs.h and syscall.h values

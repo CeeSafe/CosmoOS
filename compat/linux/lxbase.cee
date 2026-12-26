@@ -29,6 +29,7 @@ extern "C" {
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const HANDLE_RIGHT_MANAGE: u32 = 16;
+    const COSMO_O_PATH: u32 = 0x80000;
     const EPERM: i32 = 1;
     const ENOENT: i32 = 2;
     const EBADF: i32 = 9;
@@ -46,6 +47,7 @@ extern "C" {
     fn kobject_put(obj: *mut kobject);
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn file_put(f: *mut file);
+    fn file_flags(f: *file) -> u32;
     fn file_dir_base_ok(f: *file) -> bool;
     fn vnode_get(vn: *mut vnode);
 }
@@ -140,8 +142,20 @@ unsafe fn atBase(
     return 0;
 }
 
-/// The file descriptor `h` names through a handle with `rights`, referenced; null if there is none or it is not a
-/// file.
+/// `f`, or null and its reference given back if it is a directory opened with O_PATH, which Linux answers -EBADF for
+/// in every call that is on the descriptor itself. The *at calls, fchdir, fstat, dup and fcntl take one.
+///
+/// Safety: `f` is null or a file the caller holds a reference on.
+unsafe fn notPath(f: *mut file) -> *mut file {
+    if (f.isNull() || (file_flags(f as *file) & COSMO_O_PATH) == 0) {
+        return f;
+    }
+    file_put(f);
+    return 0 as *mut file;
+}
+
+/// The file descriptor `h` names through a handle with `rights`, referenced; null if there is none, it is not a file,
+/// or it was opened with O_PATH.
 ///
 /// Safety: in a process's thread.
 @export("lx_file_of")
@@ -154,7 +168,7 @@ unsafe fn fileOf(h: i32, rights: u32) -> *mut file {
     if (f.isNull()) {
         kobject_put(obj);
     }
-    return f;
+    return notPath(f);
 }
 
 /// A file whose metadata the caller changes through a descriptor (fchmod, fchown, fchownat's AT_EMPTY_PATH): the
@@ -175,5 +189,5 @@ unsafe fn fileOfManage(h: i32, err: *mut i32) -> *mut file {
     if (f.isNull()) {
         kobject_put(obj);
     }
-    return f;
+    return notPath(f);
 }

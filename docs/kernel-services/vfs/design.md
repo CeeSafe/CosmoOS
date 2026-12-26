@@ -436,7 +436,7 @@ program may remove what it was told and go on (`rm -r` does, a buffer at
 a time). On disk it is the entry's slot. In `ramfs` each entry gets the
 next number of its directory when it is added (`Dirent.at`) and keeps it,
 also when it is renamed there, so that a reader that renames what it is
-told comes to an end (V41).
+told comes to an end (V42).
 
 ## Hard links
 

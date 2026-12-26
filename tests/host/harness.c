@@ -19,7 +19,11 @@
 #include "buddy.h"
 #include "harness.h"
 
-#include <kernel/net/netinfo.h>
+/* Named only: <kernel/net/netinfo.h> brings in the kernel's signal numbers, which are not those of every host's
+ * <stdlib.h> (macOS's SIGBUS is 10, the kernel's 7: a macro redefined, and no host test built there). */
+struct in6_addr;
+struct netaddr;
+struct net_via;
 
 int harness_failures;
 jmp_buf harness_panic_jmp;
