@@ -667,6 +667,8 @@ LINUXTEST_MARKERS = [
     r"^lxnetlink: ok$",
     r"^lxsysfs: files ok$",
     r"^lxsysfs: lists ok$",
+    r"smbios: \d\.\d, QEMU .+, firmware .+",   # the maker and the model that QEMU gives
+    r"^lxsysfs: dmi ok$",
     r"^lxsysfs: ok$",
     r"^lxdgram: came ok$",
     r"^lxdgram: came6 ok$",

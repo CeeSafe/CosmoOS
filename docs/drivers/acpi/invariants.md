@@ -95,3 +95,10 @@ second stays off. Check: `test_acpi_devices` "events"; the
 `acpi-event` and `acpi-button` boots of `make test-platforms`. Gap: an edge
 interrupt of a generic event device stays on, as nothing would be kept of an
 edge that comes while it is off.
+
+**AC13. Nothing in SMBIOS is believed about its own size.** An entry point is used
+only when its signature and its sums are right; a structure ends where its strings do
+or is not there; a string's number is looked for within its structure. Every reader
+sees the kernel's copy, whose length is the only one used. Check: `test_smbios` cuts a
+table at each byte, gives a structure of each length, and changes bytes 20,000 times;
+`fuzz_smbios` writes the system table and all it leads to.

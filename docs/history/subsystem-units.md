@@ -4994,6 +4994,11 @@ See the [history index](README.md).
     each format.
   - Backlog DRV-33 opened.
   - Report: `docs/audit/2026-12-24-gve-report.md`.
+- **smbios: which machine this is** (2026-12-24, `smbios`):
+  - `drivers/acpi/smbios.cee` reads the firmware's SMBIOS tables at boot;
+    `/sys/class/dmi/id` and `/sys/firmware/dmi/tables` have them.
+  - `test_smbios`, `fuzz_smbios`, `lxsysfs`'s `dmi`.
+  - Report: `docs/audit/2026-12-24-smbios-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

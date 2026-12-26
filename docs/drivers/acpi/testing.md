@@ -105,6 +105,14 @@ at every length; 200,000 rounds of random bytes after the name; the FADT's
 old and extended addresses, a hardware-reduced machine and a register in
 memory. Every table is a heap block of exactly its length, under ASan.
 
+## Host test of SMBIOS
+
+`tests/host/test_smbios.c` writes a firmware's memory: `refused` (no system table, no
+tables, each byte of either entry point wrong), `version3` and `version2` (every field
+to the byte; `dmidecode` 3.5 says the same of the same table), `strings`, `short` and
+`noise` (AC13). `fuzz_smbios` starts from the same machine. In every boot test the kernel
+must say `smbios: ..., QEMU ...`, and `lxsysfs`'s `dmi` reads the files.
+
 ## Running
 
 ```sh

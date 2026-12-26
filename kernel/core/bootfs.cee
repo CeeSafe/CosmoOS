@@ -51,6 +51,8 @@ extern "C" {
 extern "C" {
     /// sysfs.cee: registers itself.
     fn sysfs_init() -> i32;
+    /// smbios.cee: reads the firmware's tables, which /sys then has.
+    fn smbios_init();
 }
 
 @header("kernel/bootinfo.h", "kernel/cmdline.h", "kernel/cosmofs.h", "kernel/errno.h")
@@ -135,6 +137,7 @@ unsafe fn initC() {
         panic("bootfs: cannot register procfs\0".ptr as *CChar);
     }
     // /sys is mounted by /etc/rc, on the root the system ends with: a disk root from before it has no directory for it.
+    smbios_init();
     if (sysfs_init() != 0) {
         panic("bootfs: cannot register sysfs\0".ptr as *CChar);
     }

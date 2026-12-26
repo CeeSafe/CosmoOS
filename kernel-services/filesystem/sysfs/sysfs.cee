@@ -3,8 +3,8 @@
 //
 // Like /proc's system files (procfs.cee, P4), what is here is Linux's: a fixed list of its paths, in its formats, for
 // the programs that read them, and nothing of this system's own, which is in sysctl. Nothing can be written. The tree
-// is a table of names (row) with five places where the names are the machine's own: interfaces, disks, a disk's
-// partitions, processors and PCI devices. Where Linux has symbolic links to the devices themselves, this has the
+// is a table of names (row) with six places where the names are the machine's own: interfaces, disks, a disk's
+// partitions, processors, PCI devices and what the firmware says the machine is (smbios.cee). Where Linux has symbolic links to the devices themselves, this has the
 // directories. A file's text is made at each read, from the stack's, the block layer's and the device model's own
 // lists, and nothing is kept.
 
@@ -137,6 +137,11 @@ extern "C" {
     /// blkctl.cee: block device `i` as LIST tells of it; false past the last.
     fn disk_nodes_minor(name: *CChar) -> u32;
     fn blkctl_device(i: u32, out: *mut cosmo_blkctl_dev) -> bool;
+    /// smbios.cee: what the firmware says the machine is, by Linux's names, and its tables as they are.
+    fn smbios_field_name(i: u32) -> *CChar;
+    fn smbios_field_secret(i: u32) -> bool;
+    fn smbios_field_text(i: u32, out: *mut u8, room: usize) -> i32;
+    fn smbios_raw(entry: bool, at: *mut *u8) -> usize;
 }
 
 const ENOENT: i32 = 2;
@@ -171,6 +176,10 @@ const EFI: u8 = 17;
 const BUS: u8 = 18;
 const PCI: u8 = 19;
 const PCI_DEVICES: u8 = 20;
+const CLASS_DMI: u8 = 21;
+const DMI_ID: u8 = 22;
+const DMI: u8 = 23;
+const DMI_TABLES: u8 = 24;
 /// These are of one interface, processor, disk, partition or PCI device each.
 const NETIF: u8 = 30;
 const STATISTICS: u8 = 31;
@@ -233,6 +242,10 @@ const P_REVISION: u8 = 125;
 const P_UEVENT: u8 = 126;
 const P_CONFIG: u8 = 127;
 const P_NODE: u8 = 128;
+/// A line of what the machine is, by its number; and the firmware's tables.
+const M_FIELD: u8 = 140;
+const M_ENTRY: u8 = 141;
+const M_TABLE: u8 = 142;
 
 /// A name in a directory.
 struct Row<region r> {
@@ -241,7 +254,7 @@ struct Row<region r> {
     name: StringView<r>;
 }
 
-const ROW_COUNT: usize = 93;
+const ROW_COUNT: usize = 99;
 
 fn at<region r>(dir: u8, what: u8, name: StringView<r>) -> Row<r> => Row { dir: dir, what: what, name: name };
 
@@ -339,11 +352,24 @@ fn row(i: usize) -> Row<static> => match (i) {
     89 => at(DISK, QUEUE, "queue"),
     90 => at(DISK, F_ZERO, "removable"),
     91 => at(PARTITION, B_START, "start"),
+    92 => at(CLASS, CLASS_DMI, "dmi"),
+    93 => at(CLASS_DMI, DMI_ID, "id"),
+    94 => at(FIRMWARE, DMI, "dmi"),
+    95 => at(DMI, DMI_TABLES, "tables"),
+    96 => at(DMI_TABLES, M_ENTRY, "smbios_entry_point"),
+    97 => at(DMI_TABLES, M_TABLE, "DMI"),
     _ => at(PARTITION, B_PARTITION, "partition"),
 };
 
 /// Whether a row's directory `dir` is what a node is.
 fn holds(what: u8, dir: u8) -> bool => dir == what || dir == EITHER && (what == DISK || what == PARTITION);
+
+/// Whether a row is there on this machine: the firmware's tables may not be.
+/// Safety: any context.
+unsafe fn present(what: u8) -> bool {
+    var table = 0 as *u8;
+    return what != CLASS_DMI && what != DMI || smbios_raw(false, borrow mut table as *mut *u8) != 0;
+}
 
 // ---- Nodes ----
 
@@ -399,10 +425,18 @@ unsafe fn make(mnt: *mut mount, n: borrow Node, out: *mut *mut vnode) -> i32 {
     let dir = n.what < FILES;
     ((vn as *mut u8).add(VN_TYPE) as *mut u32).write(if (dir) VNODE_DIR else VNODE_REG);
     let v = Ptr.toBorrowMut(vn);
-    v.mode = if (dir) 0x16d else 0x124; // 0555, 0444
+    let secret = n.what == M_ENTRY || n.what == M_TABLE || n.what == M_FIELD && smbios_field_secret(n.number);
+    v.mode = if (dir) 0x16d else if (secret) 0x100 else 0x124; // 0555, 0400, 0444
     v.uid = 0;
     v.gid = 0;
-    v.size = if (dir) 0 else if (n.what == P_CONFIG) CONFIG_SIZE as u64 else FILE_SIZE as u64;
+    var table = 0 as *u8;
+    v.size =
+        if (dir) 0 else if (n.what == P_CONFIG) CONFIG_SIZE as u64
+            else if (n.what == M_ENTRY || n.what == M_TABLE) smbios_raw(
+                n.what == M_ENTRY,
+                borrow mut table as *mut *u8,
+            ) as u64
+            else FILE_SIZE as u64;
     v.ops =
         if (dir) borrow mut DIR_OPS as *mut vnode_ops as *vnode_ops
             else borrow mut FILE_OPS as *mut vnode_ops as *vnode_ops;
@@ -457,19 +491,6 @@ fn lengthOf(name: borrow [u8; 16]) -> usize {
         n += 1;
     }
     return n;
-}
-
-fn equals(name: borrow [u8; 16], s: Slice<u8>) -> bool {
-    let n = lengthOf(name);
-    if (n != s.length) {
-        return false;
-    }
-    for (k in 0..n) {
-        if (name[k] != s[k]) {
-            return false;
-        }
-    }
-    return true;
 }
 
 /// The interface at position `i` of the stack's list.
@@ -592,6 +613,13 @@ unsafe fn ownName(dir: borrow Node, i: u32, out: borrow mut Node, skip: borrow m
         out.number = i;
         return i < cpu_count() && i < CONFIG_MAX_CPUS;
     }
+    if (dir.what == DMI_ID) {
+        out.what = M_FIELD;
+        out.number = i;
+        var none = [0u8; 1];
+        *skip = smbios_field_text(i, none[..].ptr as *mut u8, 0) < 0; // this machine does not say
+        return !smbios_field_name(i).isNull();
+    }
     if (dir.what == PCI_DEVICES) {
         let s = searchPci(i, NOWHERE, false);
         out.what = PCI_DEVICE;
@@ -615,9 +643,19 @@ unsafe fn ownName(dir: borrow Node, i: u32, out: borrow mut Node, skip: borrow m
 }
 
 /// A node's own name as its directory lists it, for those of ownName; its length.
-fn write(n: borrow Node, to: borrow mut [u8; 16]) -> usize {
+/// Safety: `n` is one ownName gave.
+unsafe fn write(n: borrow Node, to: borrow mut [u8; 32]) -> usize {
+    if (n.what == M_FIELD) {
+        let name = smbios_field_name(n.number) as *u8;
+        var l: usize = 0;
+        while (l < 31 && name.add(l).read() != 0) {
+            to[l] = name.add(l).read();
+            l += 1;
+        }
+        return l;
+    }
     if (n.what != CPU && n.what != PCI_DEVICE) {
-        *to = n.name;
+        to[..16].copyFrom(n.name[..]);
         return lengthOf(borrow n.name);
     }
     var w = TextWriter.create(mut to[..]);
@@ -652,6 +690,8 @@ unsafe fn above(n: borrow Node) -> Node {
         return nodeOf(CPUS);
     } else if (n.what == PCI_DEVICE) {
         return nodeOf(PCI_DEVICES);
+    } else if (n.what == M_FIELD) {
+        return nodeOf(DMI_ID);
     } else if (n.what == DISK) {
         return nodeOf(BLOCK);
     } else if (n.what == QUEUE) {
@@ -695,7 +735,7 @@ unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode
     }
     for (i in 0..ROW_COUNT) {
         let r = row(i);
-        if (holds(here.what, r.dir) && r.name.bytes() == s) {
+        if (holds(here.what, r.dir) && r.name.bytes() == s && present(r.what)) {
             var n = here;
             n.what = r.what;
             return make(mnt, borrow n, out);
@@ -708,9 +748,9 @@ unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode
         if (!ownName(borrow here, i, mut n, mut skip)) {
             return -ENOENT;
         }
-        var its = [0u8; 16];
-        let _ = write(borrow n, mut its);
-        if (!skip && equals(borrow its, s)) {
+        var its = [0u8; 32];
+        let l = write(borrow n, mut its);
+        if (!skip && its[..l] == s) {
             return make(mnt, borrow n, out);
         }
         i += 1;
@@ -742,7 +782,7 @@ unsafe fn readdir(
         } else if (place < 2 + ROW_COUNT as u64) {
             let i = truncate<usize>(place - 2);
             let r = row(i);
-            if (holds(here.what, r.dir)) {
+            if (holds(here.what, r.dir) && present(r.what)) {
                 n.what = r.what;
                 len = r.name.length;
                 name[..len].copyFrom(r.name.bytes());
@@ -755,9 +795,7 @@ unsafe fn readdir(
                 return 0;
             }
             if (!skip) {
-                var its = [0u8; 16];
-                len = write(borrow n, mut its);
-                name[..16].copyFrom(its[..]);
+                len = write(borrow n, mut name);
             }
         }
         if (len != 0) {
@@ -1040,6 +1078,14 @@ unsafe fn render(n: borrow Node, out: SliceMut<u8>) -> i64 {
         }
         return if (s.found) truncate<i64>(CONFIG_SIZE as u64) else -ENODEV as i64;
     }
+    if (n.what == M_FIELD) {
+        let l = smbios_field_text(n.number, out.ptr, FILE_SIZE - 1);
+        if (l < 0) {
+            return -ENODEV as i64;
+        }
+        out[truncate<usize>(l)] = 10;
+        return (l + 1) as i64;
+    }
     var w = TextWriter.create(out);
     var there = true;
     if (n.what >= P_VENDOR) {
@@ -1059,11 +1105,21 @@ unsafe fn render(n: borrow Node, out: SliceMut<u8>) -> i64 {
 @export("sysfs_read_file")
 unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
     let _ = f;
+    let n = thisNode(vn);
+    if (n.what == M_ENTRY || n.what == M_TABLE) {
+        var from = 0 as *u8;
+        let whole = smbios_raw(n.what == M_ENTRY, borrow mut from as *mut *u8) as u64;
+        let left = if (off < whole) whole - off else 0;
+        let give = if (left < len as u64) truncate<usize>(left) else len;
+        if (give != 0) {
+            memcpy(buf, from.add(truncate<usize>(off)) as *void, give);
+        }
+        return truncate<i64>(give as u64);
+    }
     let text = kzalloc(FILE_SIZE) as *mut u8;
     if (text.isNull()) {
         return -ENOMEM as i64;
     }
-    let n = thisNode(vn);
     var rc = render(borrow n, SliceMut.fromRaw(text, FILE_SIZE));
     if (rc >= 0) {
         let whole = truncate<u64>(rc);

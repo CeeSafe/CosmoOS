@@ -4,6 +4,8 @@
  *   files  the processors, the loopback interface, a file read in pieces,
  *          one that cannot be written
  *   lists  /sys/class/net has lo, and `..` leads back
+ *   dmi    what the firmware says the machine is: its maker in a line, and
+ *          its tables for the superuser alone (a machine may have none)
  */
 
 #include "lxabi.h"
@@ -83,6 +85,31 @@ static void lists(void)
     sc1(LX_close, fd);
 }
 
+static void dmi(void)
+{
+    char b[4097];
+    long fd = sc4(LX_openat, LX_AT_FDCWD, "/sys/class/dmi/id", LX_O_RDONLY | LX_O_DIRECTORY, 0);
+    if (fd < 0)
+        return;
+    sc1(LX_close, fd);
+    long n = text("/sys/class/dmi/id/sys_vendor", b, sizeof(b));
+    CHECK(n >= 1 && b[n - 1] == '\n');
+    n = text("/sys/firmware/dmi/tables/smbios_entry_point", b, sizeof(b));
+    CHECK(n >= 24 && b[0] == '_' && b[1] == 'S' && b[2] == 'M');
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/sys/firmware/dmi/tables/DMI", LX_O_RDONLY, 0);
+    CHECK(fd >= 0 && sc3(LX_read, fd, b, 4) == 4 && (unsigned char)b[1] >= 4);   /* a structure's header */
+    sc1(LX_close, fd);
+    long pid = sc5(LX_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (pid == 0) {
+        int ok = sc3(LX_setresuid, 1000, 1000, 1000) == 0;
+        ok = ok && sc4(LX_openat, LX_AT_FDCWD, "/sys/firmware/dmi/tables/DMI", LX_O_RDONLY, 0) == -13;
+        ok = ok && text("/sys/class/dmi/id/sys_vendor", b, sizeof(b)) >= 1;
+        sc1(LX_exit_group, ok ? 0 : 1);
+    }
+    int st = -1;
+    CHECK(sc4(LX_wait4, pid, &st, 0, 0) == pid && st == 0);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -94,6 +121,10 @@ int main(int argc, char **argv)
     lists();
     if (g_failed == before)
         lx_part_ok("lxsysfs", "lists");
+    before = g_failed;
+    dmi();
+    if (g_failed == before)
+        lx_part_ok("lxsysfs", "dmi");
     lx_puts(g_failed ? "lxsysfs: FAIL\n" : "lxsysfs: ok\n");
     return g_failed;
 }
