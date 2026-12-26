@@ -5071,6 +5071,11 @@ See the [history index](README.md).
     a native one already did: `ESRCH`.
   - init's domain check asks both ABIs; `tools/domain-signals-probe.py`.
   - Backlog SEC-21. Report: `docs/audit/2026-12-24-domain-signals-report.md`.
+- **The TPM 2.0** (2026-12-24, `tpm`):
+  - `drivers/acpi/tpm.cee`: the FIFO and the command buffers, `/dev/tpm0` as Linux's.
+  - `test_tpm`; `make test-tpm` with `swtpm`, which CI's image has now.
+  - Backlog BOOT-3 and BOOT-9: a step.
+  - Report: `docs/audit/2026-12-24-tpm-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -707,6 +707,10 @@ jobs:
       - name: PCIe hotplug through QMP (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release test-pci-hotplug
 
+      # docs/drivers/acpi/testing.md, "test-tpm": the same build's image with swtpm, the image's, for the chip.
+      - name: TPM 2.0 (release)
+        run: make ARCH=${{ matrix.arch }} BUILD=release test-tpm
+
       - name: Upload the boots' serial logs (on failure)
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -714,6 +718,7 @@ jobs:
           name: test-pci-hotplug-${{ matrix.arch }}
           path: |
             out/${{ matrix.arch }}-release/test-pci-hotplug/*.log
+            out/${{ matrix.arch }}-release/test-tpm/*.log
           if-no-files-found: ignore
   # Roadmap 1.2 B3's acceptance (docs/roadmap-1.2.md; cosmofs testing.md,
   # "test-mirror"): a two-disk mirrored root installed, a disk removed under

@@ -1,0 +1,610 @@
+// tpm.cee - The TPM 2.0, the machine's security chip (docs/drivers/acpi/design.md, "The TPM"), and /dev/tpm0.
+//
+// The chip's commands and answers are byte strings, which a program makes and reads (the TPM 2.0 library's part 3;
+// tpm2-tss does it for tpm2-tools): this driver carries one to the chip and one back. Two ways of doing that are in
+// use, and the firmware's TPM2 table says which a machine has:
+//
+//   FIFO  registers at a fixed address, of which one takes the command and gives the answer a byte at a time (TIS,
+//         the PC Client platform's interface): discrete chips on a PC's board
+//   CRB   a command buffer and an answer buffer, and a register that starts the one and says the other is there:
+//         firmware TPMs (Intel's, AMD's), and QEMU's tpm-crb
+//
+// The chip has localities, askers with ranks; the operating system is locality 0. It is asked for before a command and
+// given back after the answer, since the firmware may want the chip too. No interrupt: a command takes milliseconds,
+// and one that makes a key seconds, and the thread that sent it sleeps between two looks.
+//
+// tests/host/test_tpm.c runs this against a simulated chip of each kind by taking the place of rd8, rd32, wr8 and wr32.
+
+@header("kernel/acpi.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/mutex.h", "kernel/thread.h",
+    "kernel/timer.h", "kernel/vfs.h", "kernel/vmm.h")
+extern "C" {
+    struct vnode;
+    struct acpi_sdt_header {
+        length: u32;
+    }
+    struct file {
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        open_priv: u32;
+    }
+    const EIO: i32 = 5;
+    const E2BIG: i32 = 7;
+    const ENOMEM: i32 = 12;
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
+    const ETIMEDOUT: i32 = 110;
+    const KMEM_ZERO: u32 = 1;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("VM_PROT_RW")
+    const READ_WRITE: u32 = 3;
+    @cvalue("VM_CACHE_UC")
+    const UNCACHED: u32 = 2;
+    fn acpi_find_table(signature: *CChar) -> *acpi_sdt_header;
+    fn acpi_map(pa: u64, len: usize) -> *void;
+    fn vm_map_phys(pa: u64, size: usize, prot: u32, cache: u32) -> usize;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    fn clock_now_ns() -> u64;
+}
+
+/// What the firmware's TPM2 table calls the ways: this driver's are these.
+const START_FIFO: u32 = 6;
+const START_CRB: u32 = 7;
+/// Where a PC's FIFO registers are, for locality 0: the platform fixes it.
+const FIFO_AT: u64 = 0xFED4_0000;
+const PAGE: usize = 4096;
+
+// The FIFO's registers.
+const ACCESS: usize = 0x00;
+const STATUS: usize = 0x18;
+const FIFO: usize = 0x24;
+const VENDOR: usize = 0xF00;
+const ACCESS_VALID: u8 = 0x80;
+const ACCESS_OURS: u8 = 0x20; // read: we have it; written: given back
+const ACCESS_WANTED: u8 = 0x02;
+const STATUS_VALID: u32 = 0x80;
+const STATUS_READY: u32 = 0x40;
+const MAKE_READY: u8 = 0x40; // written: end what is going on, and be ready for a command
+const GO: u8 = 0x20;
+const STATUS_ANSWER: u32 = 0x10;
+const STATUS_MORE: u32 = 0x08; // the command is not whole yet
+
+// The CRB's: the control area's, and before it the locality's.
+const LOCALITY_CONTROL: usize = 0x08;
+const LOCALITY_STATUS: usize = 0x0C;
+const REQUEST: usize = 0x40;
+const CRB_STATUS: usize = 0x44;
+const CANCEL: usize = 0x48;
+const START: usize = 0x4C;
+const COMMAND_SIZE: usize = 0x58;
+const COMMAND_AT: usize = 0x5C;
+const ANSWER_SIZE: usize = 0x64;
+const ANSWER_AT: usize = 0x68;
+const TAKE: u32 = 1;
+const GIVE: u32 = 2;
+const WAKE: u32 = 1;
+const REST: u32 = 2;
+
+const HEADER: usize = 10; // a command's and an answer's: a tag, the length, and what it is
+const MOST: usize = 4096; // the longest command or answer a PC's chip takes
+const ALLOWED_MS: u32 = 2000;    // for everything but a command
+const COMMAND_MS: u32 = 300_000; // a prime for an RSA key can take minutes
+
+/// The chip: which kind it is, and where its registers and its buffers are mapped.
+struct Tpm {
+    here: bool;
+    crb: bool;
+    /// The CRB has the locality registers before its control area.
+    shared: bool;
+    registers: usize;
+    command: usize;
+    commandRoom: usize;
+    answer: usize;
+    answerRoom: usize;
+}
+
+/// One open of /dev/tpm0: the answer that waits to be read, and how much of it was.
+struct Talk {
+    length: usize;
+    taken: usize;
+    text: [u8; 4096];
+}
+
+static mut CHIP: Tpm = Tpm {
+    here: false, crb: false, shared: false, registers: 0, command: 0, commandRoom: 0, answer: 0, answerRoom: 0,
+};
+/// One command at a time: a command can take minutes.
+static mut LOCK: mutex = mutex {};
+/// One open: DOOR is BUSY's.
+static mut DOOR: mutex = mutex {};
+static mut BUSY: bool = false;
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: openIt, release: closeIt, read_file: readIt, write_file: writeIt, open_priv: PRIV_SYS_ADMIN,
+};
+
+/// Safety: `at` is in the registers or a buffer that init mapped, for the kernel's life.
+fn rd8(at: usize) -> u8 => unsafe { (at as *u8).readVolatile() };
+
+/// Safety: as rd8; `at` is aligned.
+fn rd32(at: usize) -> u32 => unsafe { (at as *u32).readVolatile() };
+
+/// Safety: as rd8.
+fn wr8(at: usize, v: u8) {
+    unsafe { (at as *mut u8).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+fn wr32(at: usize, v: u32) {
+    unsafe { (at as *mut u32).writeVolatile(v); }
+}
+
+/// Waits until `at`'s bits `mask` are `want`: looks at once, then sleeps, longer the longer it takes.
+/// Safety: thread context; the clock touches no memory.
+fn waitFor(at: usize, mask: u32, want: u32, ms: u32) -> bool {
+    let end = unsafe { clock_now_ns() } + ms as u64 * 1_000_000;
+    var pause: u64 = 50_000;
+    while (true) {
+        if ((rd32(at) & mask) == want) {
+            return true;
+        }
+        if (unsafe { clock_now_ns() } >= end) {
+            return false;
+        }
+        unsafe { thread_sleep_ns(pause); }
+        pause = if (pause < 10_000_000) pause * 2 else pause;
+    }
+    return false;
+}
+
+/// The same of a register of one byte.
+/// Safety: as waitFor.
+fn waitByte(at: usize, mask: u8, want: u8, ms: u32) -> bool {
+    let end = unsafe { clock_now_ns() } + ms as u64 * 1_000_000;
+    while ((rd8(at) & mask) != want) {
+        if (unsafe { clock_now_ns() } >= end) {
+            return false;
+        }
+        unsafe { thread_sleep_ns(100_000); }
+    }
+    return true;
+}
+
+fn be32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) << 24 | (b[at + 1] as u32) << 16 | (b[at + 2] as u32) << 8 | b[at + 3] as u32;
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    b[at] as u32 | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24;
+
+/// The FIFO's way. The status register's middle bytes say how many bytes the FIFO takes or has now.
+fn count(r: usize) -> usize {
+    let s = rd32(r + STATUS);
+    return (s >> 8 & 0xffff) as usize;
+}
+
+/// The FIFO's count, once it is not 0; 0 when it stays that.
+/// Safety: as waitFor.
+fn room(r: usize) -> usize {
+    let end = unsafe { clock_now_ns() } + ALLOWED_MS as u64 * 1_000_000;
+    while (true) {
+        let n = count(r);
+        if (n != 0 || unsafe { clock_now_ns() } >= end) {
+            return n;
+        }
+        unsafe { thread_sleep_ns(50_000); }
+    }
+    return 0;
+}
+
+/// `n` bytes of the answer, into `out` from `at`.
+fn drain(r: usize, out: SliceMut<u8>, at: usize, n: usize) -> bool {
+    var done: usize = 0;
+    while (done < n) {
+        if (!waitFor(r + STATUS, STATUS_VALID | STATUS_ANSWER, STATUS_VALID | STATUS_ANSWER, ALLOWED_MS)) {
+            return false;
+        }
+        var some = room(r);
+        if (some == 0) {
+            return false;
+        }
+        some = if (some > n - done) n - done else some;
+        for (i in 0..some) {
+            out[at + done + i] = rd8(r + FIFO);
+        }
+        done += some;
+    }
+    return true;
+}
+
+/// The answer's length from its first ten bytes, or 0 for one that cannot be.
+fn lengthOf(b: Slice<u8>, room: usize) -> usize {
+    let n = be32(b, 2) as usize;
+    return if (n < HEADER || n > b.length || n > room) 0 else n;
+}
+
+fn viaFifo(r: usize, command: Slice<u8>, out: SliceMut<u8>) -> i64 {
+    wr8(r + STATUS, MAKE_READY);
+    if (!waitFor(r + STATUS, STATUS_READY, STATUS_READY, ALLOWED_MS)) {
+        return -ETIMEDOUT as i64;
+    }
+    var sent: usize = 0;
+    while (sent < command.length) {
+        var some = room(r);
+        if (some == 0) {
+            return -ETIMEDOUT as i64;
+        }
+        some = if (some > command.length - sent) command.length - sent else some;
+        for (i in sent..sent + some) {
+            // Before the last byte the chip wants more, after it none: else the two do not mean the same command.
+            if (i == command.length - 1 &&
+                !waitFor(r + STATUS, STATUS_VALID | STATUS_MORE, STATUS_VALID | STATUS_MORE, ALLOWED_MS)) {
+                return -EIO as i64;
+            }
+            wr8(r + FIFO, command[i]);
+        }
+        sent += some;
+    }
+    if (!waitFor(r + STATUS, STATUS_VALID | STATUS_MORE, STATUS_VALID, ALLOWED_MS)) {
+        return -EIO as i64;
+    }
+    wr8(r + STATUS, GO);
+    if (!waitFor(r + STATUS, STATUS_VALID | STATUS_ANSWER, STATUS_VALID | STATUS_ANSWER, COMMAND_MS)) {
+        return -ETIMEDOUT as i64;
+    }
+    if (!drain(r, out, 0, HEADER)) {
+        return -EIO as i64;
+    }
+    let n = lengthOf(out, MOST);
+    if (n == 0 || !drain(r, out, HEADER, n - HEADER)) {
+        return -EIO as i64;
+    }
+    // What is left would be another answer's, or this one's end.
+    if (!waitFor(r + STATUS, STATUS_VALID | STATUS_ANSWER, STATUS_VALID, ALLOWED_MS)) {
+        return -EIO as i64;
+    }
+    return truncate<i64>(n);
+}
+
+/// The CRB's way.
+fn viaBuffers(t: borrow Tpm, command: Slice<u8>, out: SliceMut<u8>) -> i64 {
+    let r = t.registers;
+    if (command.length > t.commandRoom) {
+        return -E2BIG as i64;
+    }
+    wr32(r + REQUEST, WAKE);
+    if (!waitFor(r + REQUEST, WAKE, 0, ALLOWED_MS)) {
+        return -ETIMEDOUT as i64;
+    }
+    for (i in 0..command.length) {
+        wr8(t.command + i, command[i]);
+    }
+    wr32(r + CANCEL, 0);
+    wr32(r + START, 1);
+    if (!waitFor(r + START, 1, 0, COMMAND_MS)) {
+        wr32(r + CANCEL, 1); // the chip ends the command, and says so in its answer
+        let ended = waitFor(r + START, 1, 0, ALLOWED_MS);
+        wr32(r + CANCEL, 0);
+        if (!ended) {
+            return -ETIMEDOUT as i64;
+        }
+    }
+    if ((rd32(r + CRB_STATUS) & 1) != 0) {
+        return -EIO as i64;
+    }
+    for (i in 0..HEADER) {
+        out[i] = rd8(t.answer + i);
+    }
+    let n = lengthOf(out, t.answerRoom);
+    if (n == 0) {
+        return -EIO as i64;
+    }
+    for (i in HEADER..n) {
+        out[i] = rd8(t.answer + i);
+    }
+    return truncate<i64>(n);
+}
+
+fn take(t: borrow Tpm) -> bool {
+    let r = t.registers;
+    if (t.crb) {
+        if (!t.shared) {
+            return true;
+        }
+        wr32(r + LOCALITY_CONTROL, TAKE);
+        return waitFor(r + LOCALITY_STATUS, 1, 1, ALLOWED_MS);
+    }
+    wr8(r + ACCESS, ACCESS_WANTED);
+    return waitByte(r + ACCESS, ACCESS_VALID | ACCESS_OURS, ACCESS_VALID | ACCESS_OURS, ALLOWED_MS);
+}
+
+fn give(t: borrow Tpm) {
+    let r = t.registers;
+    if (t.crb) {
+        wr32(r + REQUEST, REST);
+        let _ = waitFor(r + REQUEST, REST, 0, ALLOWED_MS);
+        if (t.shared) {
+            wr32(r + LOCALITY_CONTROL, GIVE);
+        }
+    } else {
+        wr8(r + STATUS, MAKE_READY);
+        wr8(r + ACCESS, ACCESS_OURS);
+    }
+}
+
+/// Has the chip do `command`: the answer's length, or an error. `out` holds MOST bytes.
+fn ask(t: borrow Tpm, command: Slice<u8>, out: SliceMut<u8>) -> i64 {
+    if (!take(t)) {
+        give(t);
+        return -EBUSY as i64;
+    }
+    let n = if (t.crb) viaBuffers(t, command, out) else viaFifo(t.registers, command, out);
+    give(t);
+    return n;
+}
+
+/// The same, one at a time.
+/// Safety: init found the chip; thread context.
+unsafe fn askLocked(command: Slice<u8>, out: SliceMut<u8>) -> i64 {
+    mutex_lock(borrow mut LOCK as *mut mutex);
+    let n = ask(borrow CHIP, command, out);
+    mutex_unlock(borrow mut LOCK as *mut mutex);
+    return n;
+}
+
+// ---- /dev/tpm0 ----
+
+/// The next program may come in.
+/// Safety: thread context.
+unsafe fn leave() {
+    mutex_lock(borrow mut DOOR as *mut mutex);
+    BUSY = false;
+    mutex_unlock(borrow mut DOOR as *mut mutex);
+}
+
+/// One program at a time, as Linux's: what it has loaded into the chip, another would find there.
+/// Safety: `f` is the file being opened.
+@callback
+unsafe fn openIt(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    mutex_lock(borrow mut DOOR as *mut mutex);
+    let free = !BUSY;
+    BUSY = true;
+    mutex_unlock(borrow mut DOOR as *mut mutex);
+    if (!free) {
+        return -EBUSY;
+    }
+    let talk = kmalloc(layoutOf<Talk>().size, KMEM_ZERO);
+    if (talk.isNull()) {
+        leave();
+        return -ENOMEM;
+    }
+    let opened = Ptr.toBorrowMut(f);
+    opened.priv = talk;
+    return 0;
+}
+
+/// Safety: `f` is closed for the last time.
+@callback
+unsafe fn closeIt(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let closed = Ptr.toBorrowMut(f);
+    kfree(closed.priv);
+    closed.priv = 0 as *mut void;
+    leave();
+}
+
+/// A command, whole, in one write: it is done when the write returns. An answer nobody read is in the way of the
+/// next one, as on Linux.
+/// Safety: `buf` holds `len` bytes; the vnode's lock keeps reads and writes apart.
+@callback
+unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = off;
+    let talk = Ptr.toBorrowMut(Ptr.toBorrow(f as *file).priv as *mut Talk);
+    if (len > MOST) {
+        return -E2BIG as i64;
+    }
+    if (len < HEADER) {
+        return -EINVAL as i64;
+    }
+    let command = Slice.fromRaw(buf as *u8, len);
+    let whole = be32(command, 2) as usize;
+    if (whole < HEADER || whole > len) {
+        return -EINVAL as i64;
+    }
+    if (talk.length != 0 && talk.taken == 0) {
+        return -EBUSY as i64;
+    }
+    talk.taken = 0;
+    talk.length = 0;
+    let n = askLocked(command[..whole], mut talk.text[..]);
+    if (n < 0) {
+        return n;
+    }
+    talk.length = truncate<usize>(n);
+    return truncate<i64>(len);
+}
+
+/// The answer, in pieces if the program likes; then 0.
+/// Safety: `buf` holds `len` bytes.
+@callback
+unsafe fn readIt(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = off;
+    let talk = Ptr.toBorrowMut(Ptr.toBorrow(f as *file).priv as *mut Talk);
+    let left = talk.length - talk.taken;
+    let n = if (len < left) len else left;
+    SliceMut.fromRaw(buf as *mut u8, n).copyFrom(talk.text[talk.taken..talk.taken + n]);
+    talk.taken += n;
+    return truncate<i64>(n);
+}
+
+// ---- Finding it ----
+
+/// `bytes` of registers or buffer at `pa`: their address, 0 when they cannot be mapped.
+/// Safety: the firmware says that the chip is there.
+unsafe fn mapped(pa: u64, bytes: usize) -> usize {
+    let first = pa & ~(PAGE as u64 - 1);
+    let skipped = truncate<usize>(pa - first);
+    if (pa == 0 || bytes == 0 || bytes > 64 * PAGE) {
+        return 0;
+    }
+    let base = vm_map_phys(first, (skipped + bytes + PAGE - 1) & ~(PAGE - 1), READ_WRITE, UNCACHED);
+    return if (base == 0) 0 else base + skipped;
+}
+
+/// Where the firmware's AML says the FIFO is: the first fixed piece of memory (a Memory32Fixed descriptor) in the
+/// resources that follow the chip's name, MSFT0101; 0 when it says none. No AML is run: a descriptor made by a method
+/// is not found, and one that is a plain constant, as QEMU's is, reads the same as it lies.
+fn fifoIn(aml: Slice<u8>) -> u64 {
+    let name = "MSFT0101\0".bytes();
+    var at: usize = 0;
+    while (at + name.length <= aml.length) {
+        if (!aml[at..at + name.length].startsWith(name)) {
+            at += 1;
+            continue;
+        }
+        var i = at + name.length;
+        while (i + 12 <= aml.length && i < at + 512) {
+            if (aml[i] == 0x86 && aml[i + 1] == 9 && aml[i + 2] == 0 && aml[i + 3] <= 1) {
+                return le32(aml, i + 4) as u64;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// Where the FIFO's registers are: the same place in every PC; elsewhere the DSDT says it.
+/// Safety: at boot, with the ACPI tables read.
+unsafe fn fifoAt() -> u64 {
+    if (cfg("ARCH_X86_64")) {
+        return FIFO_AT;
+    }
+    let header = acpi_find_table("FACP\0".ptr as *CChar);
+    if (header.isNull()) {
+        return 0;
+    }
+    let fadt = Slice.fromRaw(header as *u8, Ptr.toBorrow(header).length as usize);
+    var pa: u64 = 0;
+    if (fadt.length >= 148) {
+        pa = le32(fadt, 140) as u64 | (le32(fadt, 144) as u64) << 32;
+    }
+    if (pa == 0 && fadt.length >= 44) {
+        pa = le32(fadt, 40) as u64;
+    }
+    let dsdt = acpi_map(pa, 36) as *u8;
+    if (pa == 0 || dsdt.isNull()) {
+        return 0;
+    }
+    let length = le32(Slice.fromRaw(dsdt, 36), 4) as usize;
+    if (length < 36 || length > 0x10_0000) {
+        return 0;
+    }
+    let whole = acpi_map(pa, length) as *u8;
+    return if (whole.isNull()) 0 else fifoIn(Slice.fromRaw(whole, length));
+}
+
+/// The chip that the table describes, in `t`: false for a way this driver does not know, or a chip that does not
+/// answer.
+/// Safety: `table` is the whole TPM2 table.
+unsafe fn find(table: Slice<u8>, t: borrow mut Tpm) -> bool {
+    if (table.length < 52) {
+        return false;
+    }
+    let control = le32(table, 40) as u64 | (le32(table, 44) as u64) << 32;
+    let how = le32(table, 48);
+    t.crb = how == START_CRB;
+    if (how == START_FIFO) {
+        t.registers = mapped(fifoAt(), PAGE);
+        let who = if (t.registers == 0) 0xffff_ffff else rd32(t.registers + VENDOR);
+        return who != 0xffff_ffff && who != 0;
+    }
+    if (how != START_CRB || control < 0x40) {
+        return false;
+    }
+    // The control area is at 0x40 of the locality's page where the chip has localities.
+    t.shared = (control & 0xfff) == 0x40;
+    t.registers = mapped(control - 0x40, PAGE);
+    if (t.registers == 0) {
+        return false;
+    }
+    let r = t.registers;
+    t.commandRoom = rd32(r + COMMAND_SIZE) as usize;
+    t.answerRoom = rd32(r + ANSWER_SIZE) as usize;
+    t.command = mapped(rd32(r + COMMAND_AT) as u64 | (rd32(r + COMMAND_AT + 4) as u64) << 32, t.commandRoom);
+    t.answer = mapped(rd32(r + ANSWER_AT) as u64 | (rd32(r + ANSWER_AT + 4) as u64) << 32, t.answerRoom);
+    return t.command != 0 && t.answer != 0 && t.answerRoom >= HEADER;
+}
+
+/// TPM2_GetCapability for the maker's name, four letters.
+const WHO: [u8; 22] = [0x80, 0x01, 0, 0, 0, 22, 0, 0, 0x01, 0x7A, 0, 0, 0, 6, 0, 0, 0x01, 0x05, 0, 0, 0, 1];
+
+/// TPM2_Startup, for a firmware that left it to the system (as Linux does it).
+const STARTUP: [u8; 12] = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0];
+const NOT_STARTED: u32 = 0x100;
+
+/// Finds the chip, and makes /dev/tpm0 where there is one.
+/// Safety: called once, at boot, in a thread, with the ACPI tables read and /dev there.
+@export("tpm_init")
+unsafe fn init() {
+    mutex_init(borrow mut LOCK as *mut mutex, "tpm\0".ptr as *CChar);
+    mutex_init(borrow mut DOOR as *mut mutex, "tpm-open\0".ptr as *CChar);
+    let table = acpi_find_table("TPM2\0".ptr as *CChar);
+    if (table.isNull()) {
+        return;
+    }
+    var line: [u8; 128] = [0; 128];
+    var w = TextWriter.create(mut line[..]);
+    if (!find(Slice.fromRaw(table as *u8, Ptr.toBorrow(table).length as usize), mut CHIP)) {
+        w.text("tpm: the firmware names a TPM 2.0 that this kernel cannot reach");
+        KernelLog.send(LogLevel.Warn, borrow w);
+        return;
+    }
+    let out = kmalloc(MOST, KMEM_ZERO) as *mut u8;
+    if (out.isNull()) {
+        return;
+    }
+    let answer = SliceMut.fromRaw(out, MOST);
+    var n = askLocked(WHO[..], answer);
+    if (n >= truncate<i64>(HEADER) && be32(answer, 6) == NOT_STARTED) {
+        let _ = askLocked(STARTUP[..], answer);
+        n = askLocked(WHO[..], answer);
+    }
+    if (n < 27 || be32(answer, 6) != 0) {
+        w.text("tpm: the chip does not answer as a TPM 2.0 does: ");
+        w.signed(n);
+        KernelLog.send(LogLevel.Warn, borrow w);
+        kfree(out as *mut void);
+        return;
+    }
+    w.text("tpm: a TPM 2.0 by ");
+    for (i in 23..27usize) {
+        let c = answer[i];
+        if (c > 0x20 && c < 0x7f) {
+            w.bytes(answer[i..i + 1]);
+        }
+    }
+    w.text(if (CHIP.crb) ", command buffers" else ", FIFO");
+    KernelLog.send(LogLevel.Info, borrow w);
+    kfree(out as *mut void);
+    CHIP.here = true;
+    let rc = ramfs_mkchr(
+        "/dev/tpm0\0".ptr as *CChar, 0x180, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, 0 as *mut void,
+        0 as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        var other: [u8; 48] = [0; 48];
+        var e = TextWriter.create(mut other[..]);
+        e.text("tpm: /dev/tpm0: ");
+        e.signed(rc as i64);
+        KernelLog.send(LogLevel.Warn, borrow e);
+    }
+}

@@ -102,3 +102,10 @@ or is not there; a string's number is looked for within its structure. Every rea
 sees the kernel's copy, whose length is the only one used. Check: `test_smbios` cuts a
 table at each byte, gives a structure of each length, and changes bytes 20,000 times;
 `fuzz_smbios` writes the system table and all it leads to.
+
+**AC10. A TPM's answer is as long as it says and no longer than its buffer, and a chip
+that stops costs one command.** The length in an answer's header is used only between
+10 bytes and the smaller of 4096 and the chip's own buffer; every wait has an end; the
+locality is given back on every way out, and the next command starts afresh. Check:
+`test_tpm`'s `faults` stops a simulated chip at each step and gives lengths that cannot
+be, and `fifo` and `buffers` send commands of every length to 200 and more to 4096.
