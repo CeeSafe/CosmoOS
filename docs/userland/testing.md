@@ -540,7 +540,8 @@ ed25519`), and the seeds are written by `tools/mkseed.py`.
   `Google Compute Engine` and whose network is 169.254.0.0/16, where slirp hands each
   connection to 169.254.169.254 to `tests/boot/cloud_service.py`. It refuses a question
   without Amazon's token or Google's header, which fails the stage. The host name and the
-  key come from it; the second is another instance, whose key is there already.
+  key come from it; the second is another instance, whose key is there already. On it the
+  root is on a virtio SCSI disk, and a second one is attached, used and detached (QMP).
 - **silent**: Amazon's machine with nobody at that address: one line, and the boot goes on
   with what it had.
 

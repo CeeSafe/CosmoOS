@@ -25,6 +25,9 @@ last minutes, does not work.
 This was tested with programs that stand in for Amazon's and Google's services. No
 machine at a cloud has run it yet.
 
+Disks that these clouds attach as NVMe, virtio or SCSI disks are found, also while the
+machine runs. In Proxmox, leave the SCSI controller at VirtIO SCSI.
+
 ## Parallels Desktop 27 on Apple Silicon (AArch64)
 
 The AArch64 image boots to the live shell since v1.0.1, and since v1.0.3

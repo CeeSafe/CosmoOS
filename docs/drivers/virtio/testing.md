@@ -9,6 +9,8 @@
 | Interrupt-driven virtqueue (add/kick/pop through an MSI-X vector) | `virtio_blk` I/O in the `blk` self-test; `virtio_rng` completions before the `random` self-test |
 | Polled virtqueue | `virtio_console` transmit on every log line; the harness reads the result back |
 | Block request format, slot pool, splitting | `blk` self-test: `max_sectors + 1` sector transfers, overwrite, flush, statistics |
+| `virtio_scsi`, the whole driver | `tests/host/test_virtio_scsi.c`, against a simulated host: which units become disks; a full ring, no free slot and a disk's own limit; what each kind of answer comes to; a host that is busy; disks attached, taken away with requests out, and exchanged; the device removed at any moment; each allocation failing; a host that answers anything |
+| `virtio_scsi` on QEMU's host | `make test-cloud`'s stage `google`, both architectures: the root on `sda`, and `sdb` attached, written, read back and detached while the system runs |
 | Entropy feed and budget | `random` self-test: `random_source_bytes() > 0` (4104 bytes reach the pool on a normal boot: 64 × 65 completions) |
 | Console sink registration | `virtio-console` self-test and the boot marker `virtio-console: virtioN: registered as a console sink` |
 | Network device: receive posting, transmit chains, header handling | Phase 8 `net-arp` (ARP through `eth0`) and `net-harness` (TCP and UDP echo with the host over QEMU user-mode networking); boot marker `virtio-net: virtioN is eth0` |

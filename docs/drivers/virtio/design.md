@@ -198,6 +198,33 @@ be ordered against it. The hooks are published to the block layer at
 module init (`blk_test_driver_hooks_set`), since the kernel image
 cannot name a module's symbols.
 
+**virtio_scsi** (`virtio_scsi.cee`, in CeeSafe; VirtIO 1.1, 5.6): a SCSI host.
+Google Cloud's persistent disks and the default machine of Proxmox are behind one.
+Every unit of up to 256 targets that is a disk or a CD-ROM is a blkdev (`sda`);
+of the commands it needs INQUIRY, REPORT LUNS, READ CAPACITY, MODE SENSE, READ,
+WRITE and SYNCHRONIZE CACHE. One request queue and 64 slots serve all its disks.
+
+- **A bio is never refused.** One without a slot, or whose disk has as many
+  requests out as the host allows a unit (`cmd_per_lun`), waits in the host's own
+  list. Handed back to the block layer (`-EAGAIN`) it would be tried again when
+  *that disk* completes something, and the slots may all be another disk's.
+- **`verdict`** says what an answer comes to. A unit attention, a busy host or
+  disk, or a request that the host dropped is sent again each 100 ms for a
+  minute, by a timer: the worker could not, since it may be waiting for such a
+  request itself (a new disk's partition table). A transfer whose data did not
+  all move has failed, whatever its status says.
+- **Disks come and go.** An event of the host's (`HOTPLUG`, `CHANGE`), or a unit
+  attention that says that the units changed, has the worker look at every target
+  again. A target that does not answer keeps its disks; one that has another
+  serial number is another disk. A disk that is gone is unregistered at once, and
+  let go when the device has answered everything it had of it.
+- **No request is given up.** The block layer logs one that takes long; there is
+  no timeout handler, because the hypervisor answers every request in the end,
+  and a reset would fail the requests of every disk of the host.
+- **Remove:** the worker stopped, the disks unregistered, the timer closed, the
+  device reset, the queues freed (no callback after that), and what was out
+  answered with `-ENODEV`.
+
 **virtio_rng** (`virtio_rng.cee`, written in CeeSafe since roadmap 2.0 SA4;
 `drivers/ceesafe/README.md`): no features; one queue; a 64-byte DMA
 buffer posted device-writable. Each completion credits `len × 4` bits

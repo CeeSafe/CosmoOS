@@ -300,6 +300,7 @@ Set on the command line (`make BUILD=release test`) or in the environment.
 | `QEMU_FWCFG_NETTEST` | empty | Value of the fw_cfg item `opt/cosmo/nettest` (`tcp=<hostport>`); its presence makes the `net-harness` self-test run and connect back to the host. The boot test sets it |
 | `QEMU_PCAP` | empty | When set, QEMU records every frame on the guest NIC into this pcap file (`filter-dump`), for Wireshark or `tcpdump -r` |
 | `QEMU_IMAGE_FORMAT` | `raw` | The boot disk's format on both machines: `qcow2` and `vmdk` boot the release set's other images (`make test-images`) |
+| `QEMU_DISK_BUS` | none | `scsi` puts the boot disk on a virtio SCSI host (`make test-cloud`), whose bus is `scsi0.0` |
 | `QEMU_BOOT_MEDIA` | `disk` | `cdrom` attaches the boot image as a read-only CD instead (q35's default CD drive; a SCSI CD on `virt`), for the installer ISO (`make test-images`) |
 | `QEMU_VARS` | empty | A writable firmware variable store, the second flash device, so `Boot####` and `BootOrder` last from one boot to the next: on x86 a copy of the VARS template beside the firmware (`OVMF_VARS_4M.fd`), on aarch64 64 MiB of zeros. Without it OVMF keeps variables in `\NvVars` on the ESP, AAVMF for the boot only (test-install's boot entry) |
 | `OVMF_CODE` | auto | Path to the UEFI firmware image; overrides `scripts/find-firmware.sh <arch>`. On aarch64 the image is padded to the 64 MiB `virt` flash size into `out/<arch>-<build>/firmware-aarch64.fd` |

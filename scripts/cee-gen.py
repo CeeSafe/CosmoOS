@@ -779,6 +779,8 @@ DEVICE_API = ["drivers/ceesafe/driver.cee", "drivers/ceesafe/virtio.cee", "drive
 MODULES = [
     ("virtio_rng", "drivers/virtio/virtio_rng.cee", "drivers/virtio/virtio_rng.c",
      "The virtio entropy device (module virtio_rng)", "1.0", "virtio", "MODULE_CAP_DRIVER"),
+    ("virtio_scsi", "drivers/virtio/virtio_scsi.cee", "drivers/virtio/virtio_scsi.c",
+     "The virtio SCSI host and its disks (module virtio_scsi)", "1.0", "virtio", "MODULE_CAP_DRIVER"),
     ("alx", "drivers/network/alx.cee", "drivers/network/alx.c",
      "Qualcomm Atheros AR816x and Killer E2200/E2400/E2500 Ethernet (module alx)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("rtl8168", "drivers/network/rtl8168.cee", "drivers/network/rtl8168.c",

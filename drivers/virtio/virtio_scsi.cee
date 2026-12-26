@@ -1,0 +1,1436 @@
+// virtio_scsi.cee - The virtio SCSI host (VirtIO 1.1 section 5.6) and the disks on it. Module `virtio_scsi`, depends on
+// `virtio` (scripts/cee-gen.py's MODULES; docs/drivers/virtio/design.md, "virtio-scsi").
+//
+// Google Cloud's persistent disks, Oracle's and Hetzner's volumes, and Proxmox's default machine are SCSI disks behind
+// this device, where other hosts give a virtio-blk disk. One device is a SCSI host: up to 256 targets, each with its
+// logical units, and every unit that is a disk or a CD-ROM is a blkdev here ("sda", as every SCSI and USB disk).
+//
+// How it works:
+//   - one request queue. A request takes a slot: 256 bytes of DMA memory for the command and its answer, and the bio's
+//     own buffers mapped. A bio that finds no slot, or whose disk has as many requests out as the host allows one unit,
+//     waits in the host's own list, first come first served: it is never handed back to the block layer, whose queue
+//     is woken by that disk's completions alone, while a slot may be another disk's to free;
+//   - what a request came to is `verdict`'s to say: done, failed, or to be sent again (a unit attention, a host that is
+//     busy), which a timer does a little later, for as long as AGAIN_NS. Not the worker: it may wait for such a request
+//     itself, a new disk's partition table;
+//   - a disk that comes or goes while the machine runs: the host says so on the event queue (or a disk does, with a
+//     unit attention), and the worker looks at every target again;
+//   - no request is given up. The device is the hypervisor's own, which answers every request, late after its storage
+//     stood still for a while; the block layer logs a request that takes long (Linux's driver does the same).
+//
+// A host is one CeeSafe value in a KernelHeap box. A disk is allocated by itself, because the block layer's references
+// outlive the host: the disk's release callback frees it and touches nothing else.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/kmalloc.h")
+extern "C" {
+    struct thread;
+    @effects()
+    fn clock_now_ns() -> u64;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+    // One-shot; the callback runs in interrupt context (timer.h).
+    struct timer {}
+    @effects()
+    fn timer_setup(t: *mut timer, f: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    @effects()
+    fn timer_start(t: *mut timer, delayNs: u64);
+    @effects()
+    fn timer_cancel_sync(t: *mut timer) -> bool;
+    // Zero-filled, or null.
+    @effects(alloc)
+    fn kzalloc(size: usize) -> *mut void;
+}
+
+@header("kernel/dma.h")
+extern "C" {
+    // The bus address of memory the kernel owns, or 0; neither sleeps.
+    @effects()
+    fn dma_map(dev: *mut device, va: *void, len: usize, dir: u32) -> u64;
+    @effects()
+    fn dma_unmap(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+@header("drivers/virtio.h")
+extern "C" {
+    @effects()
+    fn virtio_read_config32(vdev: *mut virtio_device, off: u32) -> u32;
+}
+
+@header("kernel/blk.h")
+extern "C" {
+    struct blkdev_ops {
+        submit: extern "C" fn(*mut blkdev, *mut bio) -> i32;
+        release: extern "C" fn(*mut blkdev);
+    }
+    struct blkdev {
+        name: [u8; 16];
+        dev: *mut device;
+        serial: [u8; 21];
+        ops: *blkdev_ops;
+        sector_size: u32;
+        capacity: u64;
+        max_sectors: u32;
+        read_only: bool;
+        priv: *mut void;
+        max_segments: u32;
+    }
+    struct bio_vec {}
+    struct bio {
+        dev: *mut blkdev;
+        sector: u64;
+        nsectors: u32;
+        dir: u32;
+        nr_vecs: u32;
+        drvpriv: *mut void; // the driver's while it holds the bio
+    }
+    @effects()
+    fn bio_segment(b: *bio, i: u32, out: *mut bio_vec);
+    // Callable from an interrupt (blk.h: a bio's done may run in interrupt context).
+    @effects()
+    fn bio_complete(b: *mut bio, status: i32);
+    @effects(sleep)
+    fn blk_register(bd: *mut blkdev, prefix: *CChar) -> i32;
+    @effects(sleep)
+    fn blk_unregister(bd: *mut blkdev);
+    @effects(sleep)
+    fn blkdev_put(bd: *mut blkdev);
+    // The partitions of a disk that came after the boot's scan; nothing before that. Reads the disk.
+    @effects(sleep)
+    fn blk_part_scan_late(name: *CChar);
+    @effects()
+    fn blk_serial_ascii(chars: *u8, count: u32, stride: u32, out: *mut u8, outLength: u32);
+}
+
+const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EROFS: i32 = 30;
+const ETIMEDOUT: i32 = 110;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_TO_DEVICE: u32 = 0; // enum dma_dir
+const DMA_FROM_DEVICE: u32 = 1;
+const BIO_WRITE: u32 = 1; // enum bio_dir
+const BIO_FLUSH: u32 = 2;
+
+// ---- The device (VirtIO 1.1, 5.6) ----
+
+const VIRTIO_ID_SCSI: u32 = 8;
+const FEATURE_HOTPLUG: u64 = 1u64 << 1;
+const FEATURE_CHANGE: u64 = 1u64 << 2;
+
+/// The device configuration (5.6.4). max_channel and max_target are 16 bits each, read as one word.
+const CFG_SEG_MAX: u32 = 4;
+const CFG_CMD_PER_LUN: u32 = 12;
+const CFG_CHANNEL_TARGET: u32 = 28;
+const CFG_MAX_LUN: u32 = 32;
+
+const QUEUE_CONTROL: u32 = 0;
+const QUEUE_EVENT: u32 = 1;
+const QUEUE_REQUEST: u32 = 2;
+
+/// The command (5.6.6.1): the unit's 8 bytes, an id, three bytes of task attributes, the command block.
+const REQUEST_BYTES: u32 = 51;
+const REQUEST_ID: usize = 8;
+const REQUEST_CDB: usize = 19;
+/// Its answer: the sense data's length, the bytes that did not come, a qualifier, the SCSI status, the host's own
+/// response, the sense data.
+const ANSWER: usize = 64; // where the answer is in a slot's memory
+const ANSWER_BYTES: u32 = 108;
+const ANSWER_RESIDUE: usize = 4;
+const ANSWER_STATUS: usize = 10;
+const ANSWER_RESPONSE: usize = 11;
+const ANSWER_SENSE: usize = 12;
+
+const RESPONSE_OK: u8 = 0;
+const RESPONSE_ABORTED: u8 = 2;
+const RESPONSE_BAD_TARGET: u8 = 3;
+const RESPONSE_RESET: u8 = 4;
+const RESPONSE_BUSY: u8 = 5;
+const RESPONSE_NONE: u8 = 0xFF; // what the driver leaves there before the device answers
+
+/// An event (5.6.6.3): its kind, the unit's 8 bytes, a reason.
+const EVENT_BYTES: usize = 16;
+const EVENTS: u32 = 8;
+
+// ---- SCSI (SPC-4, SBC-3) ----
+
+const STATUS_GOOD: u8 = 0x00;
+const STATUS_CHECK: u8 = 0x02;
+const STATUS_BUSY: u8 = 0x08;
+const STATUS_TASK_SET_FULL: u8 = 0x28;
+const STATUS_TASK_ABORTED: u8 = 0x40;
+
+const KEY_RECOVERED: u8 = 0x1;
+const KEY_NOT_READY: u8 = 0x2;
+const KEY_ILLEGAL_REQUEST: u8 = 0x5;
+const KEY_UNIT_ATTENTION: u8 = 0x6;
+const KEY_DATA_PROTECT: u8 = 0x7;
+const KEY_ABORTED: u8 = 0xB;
+const SENSE_BECOMING_READY: u8 = 0x04;
+const SENSE_NO_SUCH_COMMAND: u8 = 0x20;
+const SENSE_WRITE_PROTECTED: u8 = 0x27;
+const SENSE_UNITS_CHANGED: u8 = 0x3F;
+
+const TYPE_DISK: u8 = 0;
+const TYPE_CDROM: u8 = 5;
+
+// ---- Limits ----
+
+const SLOTS: u32 = 64;
+const SLOT_BYTES: usize = 256;
+const SEGMENTS: u32 = 16;     // a request's data buffers, as virtio_blk's
+const MAX_BYTES: u32 = 65536; // a request's data, as virtio_blk's
+const DISKS: usize = 64;
+const TARGETS: u32 = 256;
+const PAGE: usize = 4096;
+const POLL_NS: u64 = 100000000;     // the worker's period, and how long before a request is sent again: 100 ms
+const AGAIN_NS: u64 = 60000000000;  // how long a request that the host or the disk is not ready for is sent again
+const ANSWER_NS: u64 = 10000000000; // how long the scan waits for one of its own commands
+
+const FREE: u32 = 0;
+const HELD: u32 = 1;  // one thread's or the interrupt's: being sent, or being finished
+const SENT: u32 = 2;  // the device's
+const AGAIN: u32 = 3; // the timer sends it again
+
+/// One request. Its state changes only under the host's lock; the rest is whoever holds it's.
+struct Slot {
+    state: u32;
+    b: *mut bio;
+    disk: *mut Disk;
+    since: u64; // when it was first sent
+    segments: u32;
+    direction: u32;
+    dma: [u64; 16];
+    length: [u32; 16];
+}
+
+/// One disk: its blkdev (the block layer's handle, whose priv is this), where it is, and what is out for it. Made by
+/// kzalloc, never as a value.
+struct Disk {
+    bd: blkdev;
+    host: *mut void; // its Host, for submit
+    target: u32;
+    lun: u32;
+    /// The worker's (and probe's before it): the last scan saw it; it was taken away.
+    seen: bool;
+    gone: AtomicU32;
+    /// Requests in slots, under the host's lock: at most the host's cmd_per_lun.
+    out: u32;
+    /// Bios this driver holds, wherever they are. The disk is not let go before it is 0.
+    held: AtomicU32;
+}
+
+/// The bios that wait for a slot, linked through their drvpriv (the first's and the last's address, 0 when none waits), and
+/// whether the device stopped answering. `timed`: the timer is started; `closed`: it may not be any more.
+struct Waiting {
+    first: usize;
+    last: usize;
+    dead: bool;
+    timed: bool;
+    closed: bool;
+}
+
+/// One device. Everything but the atomics, the slots' states and the lock's contents is set by probe before the queues or
+/// the worker can run, and only read after.
+struct Host {
+    vdev: *mut virtio_device;
+    control: *mut virtqueue;
+    events: *mut virtqueue;
+    requests: *mut virtqueue;
+    /// The slots' DMA memory: one more than `count`, the last for the scan's own commands.
+    area: *mut u8;
+    areaDma: u64;
+    page: *mut u8; // the scan's data
+    pageDma: u64;
+    eventArea: *mut u8;
+    eventDma: u64;
+    slots: *mut Slot;
+    count: u32;
+    segments: u32;
+    perDisk: u32;
+    targets: u32;
+    maxLun: u32;
+    /// Probe's and the worker's.
+    disks: *mut *mut Disk;
+    answered: AtomicU32; // the scan's own command was
+    rescan: AtomicU32;
+    stopping: AtomicU32;
+    worker: *mut thread;
+    timer: timer; // C state; it sends the slots in the state AGAIN
+    waiting: Box<IrqSpinLock<Waiting>, KernelHeap>;
+}
+
+/// What a request came to: a status for its bio, or `again`.
+struct Verdict {
+    status: i32;
+    again: bool;
+    rescan: bool; // the host's units changed
+}
+
+/// A scan's own command's answer: 0 or a negative errno.
+struct Unit {
+    kind: u8;
+    readOnly: bool;
+    blockSize: u32;
+    blocks: u64;
+}
+
+fn get(v: borrow AtomicU32) -> u32 => v.loadWith(LoadOrdering.Acquire);
+
+fn set(v: borrow AtomicU32, to: u32) {
+    v.storeWith(to, StoreOrdering.Release);
+}
+
+/// Whether the disk was taken away.
+/// Safety: `d` is a disk not yet let go: it is on the host's table, or in a slot.
+unsafe fn isGone(d: *mut Disk) -> bool => (borrow Ptr.toBorrow(d as *Disk).gone).loadWith(LoadOrdering.Acquire) != 0;
+
+// ---- Bytes: SCSI is big-endian, the device little-endian ----
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    b[at] = truncate<u8>(v >> 24);
+    b[at + 1] = truncate<u8>(v >> 16);
+    b[at + 2] = truncate<u8>(v >> 8);
+    b[at + 3] = truncate<u8>(v);
+}
+
+fn be32(b: Slice<u8>, at: usize) -> u32 =>
+    ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
+
+fn be64(b: Slice<u8>, at: usize) -> u64 => ((be32(b, at) as u64) << 32) | (be32(b, at + 4) as u64);
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+/// The command as the device takes it: unit `lun` of `target` (5.6.6.1: 1, the target, the unit's number in the flat form),
+/// the slot's number as its id, a simple task.
+fn request(out: SliceMut<u8>, target: u32, lun: u32, id: u32, cdb: borrow [u8; 16]) {
+    out.fill(0);
+    out[0] = 1;
+    out[1] = truncate<u8>(target);
+    out[2] = truncate<u8>(0x40 | (lun >> 8));
+    out[3] = truncate<u8>(lun);
+    out[REQUEST_ID] = truncate<u8>(id);
+    out[REQUEST_ID + 1] = truncate<u8>(id >> 8);
+    for (i in 0..16usize) {
+        out[REQUEST_CDB + i] = cdb[i];
+    }
+}
+
+/// The unit an entry of REPORT LUNS names (SAM-5's peripheral and flat forms); false for any other form.
+fn unitOf(entry: Slice<u8>, lun: borrow mut u32) -> bool {
+    let form = entry[0] >> 6;
+    if (form == 0 && entry[0] == 0) {
+        lun = entry[1] as u32;
+        return true;
+    }
+    if (form == 1) {
+        lun = ((entry[0] as u32 & 0x3F) << 8) | (entry[1] as u32);
+        return true;
+    }
+    return false;
+}
+
+/// READ or WRITE of `count` blocks at `block`: the 10-byte command while it reaches, the 16-byte one beyond (a CD-ROM knows
+/// only the first).
+fn transfer(writing: bool, block: u64, count: u32) -> [u8; 16] {
+    var c: [u8; 16] = [0; 16];
+    if (block + (count as u64) <= 0xFFFFFFFF && count <= 0xFFFF) {
+        c[0] = if (writing) 0x2A else 0x28;
+        put32(mut c[..], 2, truncate<u32>(block));
+        c[7] = truncate<u8>(count >> 8);
+        c[8] = truncate<u8>(count);
+        return c;
+    }
+    c[0] = if (writing) 0x8A else 0x88;
+    put32(mut c[..], 2, truncate<u32>(block >> 32));
+    put32(mut c[..], 6, truncate<u32>(block));
+    put32(mut c[..], 10, count);
+    return c;
+}
+
+/// What the answer `a` (ANSWER_BYTES of it) says of a request. `flushing`: a SYNCHRONIZE CACHE. A read or write whose data
+/// did not all come or go has failed, whatever its status: what is missing would pass for data. `asking`: one of the
+/// scan's questions, which ask for more than there may be.
+fn verdict(a: Slice<u8>, flushing: bool, asking: bool) -> Verdict {
+    let response = a[ANSWER_RESPONSE];
+    if (response == RESPONSE_ABORTED || response == RESPONSE_RESET || response == RESPONSE_BUSY) {
+        return Verdict { status: -EIO, again: true, rescan: false };
+    }
+    if (response == RESPONSE_BAD_TARGET) {
+        return Verdict { status: -ENODEV, again: false, rescan: true };
+    }
+    if (response != RESPONSE_OK) {
+        return Verdict { status: -EIO, again: false, rescan: false };
+    }
+    let status = a[ANSWER_STATUS];
+    let whole = flushing || asking || le32(a, ANSWER_RESIDUE) == 0;
+    if (status == STATUS_GOOD) {
+        return Verdict { status: if (whole) 0 else -EIO, again: false, rescan: false };
+    }
+    if (status == STATUS_BUSY || status == STATUS_TASK_SET_FULL || status == STATUS_TASK_ABORTED) {
+        return Verdict { status: -EIO, again: true, rescan: false };
+    }
+    if (status != STATUS_CHECK) {
+        return Verdict { status: -EIO, again: false, rescan: false };
+    }
+    // The sense data, in its fixed form (0x70, 0x71) or as descriptors (0x72, 0x73).
+    let sense = a[ANSWER_SENSE..];
+    let form = sense[0] & 0x7F;
+    var key: u8 = 0;
+    var code: u8 = 0;
+    if (form == 0x70 || form == 0x71) {
+        key = sense[2] & 0x0F;
+        code = sense[12];
+    } else if (form == 0x72 || form == 0x73) {
+        key = sense[1] & 0x0F;
+        code = sense[2];
+    } else {
+        return Verdict { status: -EIO, again: false, rescan: false };
+    }
+    if (key == KEY_RECOVERED) {
+        return Verdict { status: if (whole) 0 else -EIO, again: false, rescan: false };
+    }
+    if (key == KEY_UNIT_ATTENTION) {
+        return Verdict { status: -EIO, again: true, rescan: code == SENSE_UNITS_CHANGED };
+    }
+    if (key == KEY_ABORTED || (key == KEY_NOT_READY && code == SENSE_BECOMING_READY)) {
+        return Verdict { status: -EIO, again: true, rescan: false };
+    }
+    if (key == KEY_ILLEGAL_REQUEST && flushing && code == SENSE_NO_SUCH_COMMAND) {
+        return Verdict { status: 0, again: false, rescan: false }; // a disk without a cache to empty
+    }
+    if (key == KEY_DATA_PROTECT && code == SENSE_WRITE_PROTECTED) {
+        return Verdict { status: -EROFS, again: false, rescan: false };
+    }
+    return Verdict { status: -EIO, again: false, rescan: false };
+}
+
+// ---- Requests ----
+
+/// Slot `k`'s memory shared with the device.
+/// Safety: `k` is at most `h.count`, so its SLOT_BYTES lie in `h.area`.
+unsafe fn shared(h: borrow Host, k: u32) -> *mut u8 => h.area.add((k as usize) * SLOT_BYTES);
+
+/// Safety: `k` is less than `h.count`; the caller holds the slot, or the host's lock for its state.
+unsafe fn slotAt(h: borrow Host, k: u32) -> *mut Slot => h.slots.add(k as usize);
+
+/// Entry `i` of a request's buffers. CeeSafe cannot make an array of virtio.h's struct virtq_sg (a bus address, then a
+/// 32-bit length), so its two words are written: both processors are little-endian, with 64-bit pointers.
+fn part(sg: SliceMut<u64>, i: usize, at: u64, length: u32) {
+    sg[2 * i] = at;
+    sg[2 * i + 1] = length as u64;
+}
+
+/// The two buffers every request has: the command, and room for the answer.
+fn commandPart(h: borrow Host, k: u32, sg: SliceMut<u64>, i: usize) {
+    part(sg, i, h.areaDma + (k as u64) * (SLOT_BYTES as u64), REQUEST_BYTES);
+}
+
+fn answerPart(h: borrow Host, k: u32, sg: SliceMut<u64>, i: usize) {
+    part(sg, i, h.areaDma + (k as u64) * (SLOT_BYTES as u64) + (ANSWER as u64), ANSWER_BYTES);
+}
+
+/// The answer's place cleared, so that nothing of an earlier request passes for this one's.
+/// Safety: as shared; the device does not have the slot.
+unsafe fn clearAnswer(h: borrow Host, k: u32) {
+    let a = SliceMut.fromRaw(shared(h, k).add(ANSWER), ANSWER_BYTES as usize);
+    a.fill(0);
+    a[ANSWER_RESPONSE] = RESPONSE_NONE;
+}
+
+/// Gives slot `k`, whose command is written and whose data is mapped, to the device. False when the ring has no room.
+/// Safety: the caller holds the slot, and `h.requests` is a live queue. The queue keeps the cookie (the slot's number, one
+/// up, since null means none) only to hand it back.
+unsafe fn give(h: borrow Host, k: u32) -> bool {
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    clearAnswer(h, k);
+    var sg: [u64; 36] = [0; 36];
+    let writing = s.direction == DMA_TO_DEVICE;
+    let answerAt = if (writing) s.segments as usize + 1 else 1;
+    let dataAt: usize = if (writing) 1 else 2;
+    commandPart(h, k, mut sg[..], 0);
+    answerPart(h, k, mut sg[..], answerAt);
+    for (i in 0..s.segments as usize) {
+        part(mut sg[..], dataAt + i, s.dma[i], s.length[i]);
+    }
+    let out = if (writing) s.segments + 1 else 1;
+    let cookie = (k as usize + 1) as *mut void;
+    var given = false;
+    {
+        var guard = h.waiting.lock();
+        given = virtq_add(h.requests, borrow sg[0] as *u64 as *virtq_sg, out, s.segments + 2 - out, cookie) == 0;
+        if (given) {
+            s.state = SENT; // before the lock is let go: its completion looks
+        }
+    }
+    if (given) {
+        virtq_kick(h.requests);
+    }
+    return given;
+}
+
+/// The data buffers' mappings of slot `k` undone.
+/// Safety: the caller holds the slot, and the device is done with it.
+unsafe fn unmap(h: borrow Host, k: u32) {
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    for (i in 0..s.segments as usize) {
+        dma_unmap(Virtio.deviceOf(h.vdev), s.dma[i], s.length[i] as usize, s.direction);
+    }
+    s.segments = 0;
+}
+
+/// Fills slot `k` from its bio: the command, and the bio's buffers mapped. False when a buffer cannot be.
+/// Safety: the caller holds the slot, whose bio and disk are set; the block layer checked the bio against the disk's limits
+/// (max_sectors, max_segments).
+unsafe fn fill(h: borrow Host, k: u32) -> bool {
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    let b = Ptr.toBorrow(s.b as *bio);
+    let d = Ptr.toBorrow(s.disk as *Disk);
+    var cdb: [u8; 16] = [0; 16];
+    s.segments = 0;
+    s.direction = DMA_FROM_DEVICE;
+    if (b.dir == BIO_FLUSH) {
+        cdb[0] = 0x35; // SYNCHRONIZE CACHE, all of it
+    } else {
+        let writing = b.dir == BIO_WRITE;
+        cdb = transfer(writing, b.sector, b.nsectors);
+        s.direction = if (writing) DMA_TO_DEVICE else DMA_FROM_DEVICE;
+        let n = if (b.nr_vecs == 0) 1 else b.nr_vecs;
+        if (n > h.segments) {
+            return false;
+        }
+        for (i in 0..n) {
+            var v: [u64; 2] = [0; 2]; // blk.h's struct bio_vec: a pointer, then a 32-bit length, over a zero
+            bio_segment(s.b as *bio, i, borrow mut v[0] as *mut u64 as *mut bio_vec);
+            let length = truncate<u32>(v[1]);
+            let at = dma_map(
+                Virtio.deviceOf(h.vdev), truncate<usize>(v[0]) as *void, length as usize, s.direction,
+            );
+            if (at == 0) {
+                unmap(h, k);
+                return false;
+            }
+            s.dma[i as usize] = at;
+            s.length[i as usize] = length;
+            s.segments += 1;
+        }
+    }
+    request(SliceMut.fromRaw(shared(h, k), REQUEST_BYTES as usize), d.target, d.lun, k, borrow cdb);
+    return true;
+}
+
+/// Lets slot `k` go and answers its bio.
+/// Safety: the caller holds the slot, its data unmapped. The disk is not touched after `held` is counted down: the worker
+/// may let it go from then on.
+unsafe fn finish(h: borrow Host, k: u32, status: i32) {
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    let b = s.b;
+    let d = s.disk;
+    {
+        var guard = h.waiting.lock();
+        s.b = 0 as *mut bio;
+        s.disk = 0 as *mut Disk;
+        s.state = FREE;
+        let disk = Ptr.toBorrowMut(d);
+        disk.out -= 1;
+    }
+    bio_complete(b, status);
+    let _ = Ptr.toBorrow(d as *Disk).held.fetchSubWith(1, Ordering.Release);
+}
+
+/// The first waiting bio whose disk may have another request, taken off the list into a free slot, which the caller then
+/// holds; `count` when there is none.
+/// Safety: the bios on the list are this driver's, each of a disk that is held.
+unsafe fn take(h: borrow Host) -> u32 {
+    var guard = h.waiting.lock();
+    let w = guard.data();
+    if (w.first == 0) {
+        return h.count;
+    }
+    var k: u32 = 0;
+    while (k < h.count && Ptr.toBorrow(slotAt(h, k) as *Slot).state != FREE) {
+        k += 1;
+    }
+    if (k == h.count) {
+        return k;
+    }
+    var before = 0 as *mut bio;
+    var b = w.first as *mut bio;
+    while (!b.isNull()) {
+        let next = Ptr.toBorrow(b as *bio).drvpriv as *mut bio;
+        let d = Ptr.toBorrow(Ptr.toBorrow(b as *bio).dev as *blkdev).priv as *mut Disk;
+        let disk = Ptr.toBorrowMut(d);
+        if (disk.out < h.perDisk) {
+            if (before.isNull()) {
+                w.first = next as usize;
+            } else {
+                let p = Ptr.toBorrowMut(before);
+                p.drvpriv = next as *mut void;
+            }
+            if (next.isNull()) {
+                w.last = before as usize;
+            }
+            disk.out += 1;
+            let s = Ptr.toBorrowMut(slotAt(h, k));
+            s.state = HELD;
+            s.b = b;
+            s.disk = d;
+            s.since = clock_now_ns();
+            return k;
+        }
+        before = b;
+        b = next;
+    }
+    return h.count;
+}
+
+/// Puts slot `k`'s bio back at the head of the list and lets the slot go.
+/// Safety: the caller holds the slot, its data unmapped.
+unsafe fn putBack(h: borrow Host, k: u32) {
+    var guard = h.waiting.lock();
+    let w = guard.data();
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    let b = Ptr.toBorrowMut(s.b);
+    b.drvpriv = w.first as *mut void;
+    w.first = s.b as usize;
+    if (w.last == 0) {
+        w.last = s.b as usize;
+    }
+    let disk = Ptr.toBorrowMut(s.disk);
+    disk.out -= 1;
+    s.b = 0 as *mut bio;
+    s.disk = 0 as *mut Disk;
+    s.state = FREE;
+}
+
+/// Sends what waits, as far as slots and the ring reach. When the ring is full, a request that is out holds it, and that
+/// one's completion comes here again.
+/// Safety: `h` is a live host; any context.
+unsafe fn pump(h: borrow Host) {
+    while (true) {
+        let k = take(h);
+        if (k == h.count) {
+            return;
+        }
+        if (!fill(h, k)) {
+            finish(h, k, -EIO);
+            continue;
+        }
+        if (!give(h, k)) {
+            unmap(h, k);
+            putBack(h, k);
+            return;
+        }
+    }
+}
+
+/// The disks' submit: the bio joins the list, and the list is sent.
+/// Safety: `bd` is a disk this driver registered, and blk_unregister waits for this call before the host may go; `b` is a bio
+/// the block layer checked against it.
+@callback
+unsafe fn scsiSubmit(bd: *mut blkdev, b: *mut bio) -> i32 {
+    let d = Ptr.toBorrow(Ptr.toBorrow(bd as *blkdev).priv as *Disk);
+    let h = Ptr.toBorrow(d.host as *Host);
+    {
+        var guard = h.waiting.lock();
+        let w = guard.data();
+        if (w.dead) {
+            return -EIO;
+        }
+        let _ = d.held.fetchAddWith(1, Ordering.Relaxed);
+        let item = Ptr.toBorrowMut(b);
+        item.drvpriv = 0 as *mut void;
+        if (w.first == 0) {
+            w.first = b as usize;
+        } else {
+            let last = Ptr.toBorrowMut(w.last as *mut bio);
+            last.drvpriv = b as *mut void;
+        }
+        w.last = b as usize;
+    }
+    pump(h);
+    return 0;
+}
+
+/// The last reference to a disk is gone.
+/// Safety: `bd` is the first field of a Disk that kzalloc made, unregistered, with no bio held.
+@callback
+unsafe fn scsiRelease(bd: *mut blkdev) {
+    kfree(Ptr.toBorrow(bd as *blkdev).priv);
+}
+
+/// Slot `k`, which the caller holds, is to be sent again, and the timer sees to it. False when the host is going away.
+/// Safety: `h` is a live host; any context.
+unsafe fn later(h: borrow Host, k: u32) -> bool {
+    var guard = h.waiting.lock();
+    let w = guard.data();
+    if (w.closed) {
+        return false;
+    }
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    s.state = AGAIN;
+    if (!w.timed) {
+        w.timed = true;
+        timer_start(borrow h.timer as *timer as *mut timer, POLL_NS); // under the lock: stop closes, then cancels
+    }
+    return true;
+}
+
+/// The timer: sends what is to be sent again.
+/// Safety: started by `later` with the host, which stop keeps until timer_cancel_sync has returned.
+@callback
+fn scsiAgain(t: *mut timer, arg: *mut void) {
+    let h = unsafe { Ptr.toBorrow(arg as *Host) };
+    {
+        var guard = h.waiting.lock();
+        let w = guard.data();
+        w.timed = false;
+    }
+    for (k in 0..h.count) {
+        let s = unsafe { Ptr.toBorrowMut(slotAt(h, k)) };
+        var ours = false;
+        {
+            var guard = h.waiting.lock();
+            ours = s.state == AGAIN;
+            if (ours) {
+                s.state = HELD;
+            }
+        }
+        if (!ours) {
+            continue;
+        }
+        unsafe {
+            if (isGone(s.disk) || (!give(h, k) && !later(h, k))) {
+                unmap(h, k);
+                finish(h, k, -ENODEV);
+            }
+        }
+    }
+    unsafe { pump(h); } // a disk that went may have left its slots
+}
+
+/// Slot `k` came back: its bio is answered, or it is sent again.
+/// Safety: the queue popped the slot's cookie, so the device is done with it.
+unsafe fn completed(h: borrow Host, k: u32) {
+    let s = Ptr.toBorrowMut(slotAt(h, k));
+    var ours = false;
+    {
+        var guard = h.waiting.lock();
+        ours = s.state == SENT;
+        if (ours) {
+            s.state = HELD;
+        }
+    }
+    if (!ours) {
+        klog(KLOG_ERROR, "virtio-scsi: a completion for a request that is not out (slot %u)\0".ptr as *CChar, k);
+        return;
+    }
+    let a = Slice.fromRaw(shared(h, k).add(ANSWER) as *u8, ANSWER_BYTES as usize);
+    let v = verdict(a, Ptr.toBorrow(s.b as *bio).dir == BIO_FLUSH, false);
+    if (v.rescan) {
+        set(h.rescan, 1);
+    }
+    if (v.again && clock_now_ns() - s.since < AGAIN_NS && !isGone(s.disk) && later(h, k)) {
+        return;
+    }
+    unmap(h, k);
+    finish(h, k, v.status);
+}
+
+/// The request queue's callback.
+/// Safety: the queue's device is bound to this driver while its queue exists, so its priv is the Host.
+@callback
+fn scsiDone(vq: *mut virtqueue, budget: u32) -> u32 {
+    let h = unsafe { Ptr.toBorrow(Virtio.privOf(Virtio.deviceOfQueue(vq)) as *Host) };
+    var n: u32 = 0;
+    while (n < budget) {
+        var len: u32 = 0;
+        let cookie = unsafe { virtq_pop(vq, borrow mut len as *mut u32) } as usize;
+        if (cookie == 0) {
+            break;
+        }
+        n += 1;
+        let k = truncate<u32>(cookie - 1);
+        if (k == h.count) {
+            set(h.answered, 1);
+        } else {
+            unsafe { completed(h, k); }
+        }
+    }
+    if (n > 0) {
+        unsafe { pump(h); }
+    }
+    return n;
+}
+
+/// The event queue's callback. Whatever an event says (a unit came, went or changed, or events were lost), the answer is to
+/// look at every target again; its buffer goes back to the device.
+/// Safety: as scsiDone.
+@callback
+fn scsiEvent(vq: *mut virtqueue, budget: u32) -> u32 {
+    let h = unsafe { Ptr.toBorrow(Virtio.privOf(Virtio.deviceOfQueue(vq)) as *Host) };
+    var n: u32 = 0;
+    while (n < budget) {
+        var len: u32 = 0;
+        let cookie = unsafe { virtq_pop(vq, borrow mut len as *mut u32) } as usize;
+        if (cookie == 0) {
+            break;
+        }
+        n += 1;
+        set(h.rescan, 1);
+        unsafe { postEvent(h, truncate<u32>(cookie - 1)); }
+    }
+    if (n > 0) {
+        unsafe { virtq_kick(vq); }
+    }
+    return n;
+}
+
+/// Safety: `i` is less than EVENTS, the device does not have that buffer, and `h.events` is a live queue.
+unsafe fn postEvent(h: borrow Host, i: u32) {
+    var sg: [u64; 2] = [0; 2];
+    part(mut sg[..], 0, h.eventDma + (i as u64) * (EVENT_BYTES as u64), truncate<u32>(EVENT_BYTES));
+    let _ = virtq_add(h.events, borrow sg[0] as *u64 as *virtq_sg, 0, 1, (i as usize + 1) as *mut void);
+}
+
+// ---- The scan ----
+
+/// Runs a command that reads up to `length` bytes into the scan's page, zero-filled first; 0, or a negative errno: -ENODEV
+/// where there is no such target, -ETIMEDOUT when the device did not answer, after which nothing is asked of it.
+/// Safety: from probe or the worker, one at a time; `length` is at most a page.
+unsafe fn ask(h: borrow Host, target: u32, lun: u32, cdb: borrow [u8; 16], length: u32) -> i32 {
+    let started = clock_now_ns();
+    while (true) {
+        {
+            var guard = h.waiting.lock();
+            if (guard.data().dead) {
+                return -ETIMEDOUT;
+            }
+        }
+        SliceMut.fromRaw(h.page, PAGE).fill(0);
+        clearAnswer(h, h.count);
+        request(SliceMut.fromRaw(shared(h, h.count), REQUEST_BYTES as usize), target, lun, h.count, cdb);
+        var sg: [u64; 6] = [0; 6];
+        commandPart(h, h.count, mut sg[..], 0);
+        answerPart(h, h.count, mut sg[..], 1);
+        part(mut sg[..], 2, h.pageDma, length);
+        set(h.answered, 0);
+        let given = clock_now_ns();
+        let ins: u32 = if (length > 0) 2 else 1;
+        while (virtq_add(
+            h.requests,
+            borrow sg[0] as *u64 as *virtq_sg,
+            1,
+            ins,
+            (h.count as usize + 1) as *mut void,
+        ) != 0) {
+            if (clock_now_ns() - given > ANSWER_NS) {
+                return -ETIMEDOUT; // the ring stayed full: nothing was given to the device
+            }
+            thread_sleep_ns(1000000);
+        }
+        virtq_kick(h.requests);
+        var spins: u32 = 0;
+        while (get(h.answered) == 0) {
+            if (get(h.stopping) != 0) {
+                return -ETIMEDOUT; // the slot and the page are the device's until it is reset
+            }
+            if (h.worker.isNull() && clock_now_ns() - given > ANSWER_NS) {
+                {
+                    var guard = h.waiting.lock();
+                    let w = guard.data();
+                    w.dead = true;
+                }
+                klog(
+                    KLOG_ERROR, "virtio-scsi: %s: no answer in 10 s; every request fails\0".ptr as *CChar,
+                    Virtio.nameOf(h.vdev),
+                );
+                return -ETIMEDOUT;
+            }
+            if (spins < 100) {
+                udelay(10); // most hosts answer at once, and a scan asks hundreds of times
+                spins += 1;
+            } else {
+                thread_sleep_ns(1000000);
+            }
+        }
+        // A short answer to a question is an answer: only the status counts, and what did not come is zero.
+        var a: [u8; 108] = [0; 108];
+        a[..].copyFrom(Slice.fromRaw(shared(h, h.count).add(ANSWER) as *u8, ANSWER_BYTES as usize));
+        let v = verdict(a[..], false, true);
+        if (!v.again) {
+            return v.status;
+        }
+        if (clock_now_ns() - started > ANSWER_NS || get(h.stopping) != 0) {
+            return -EAGAIN;
+        }
+        if (a[ANSWER_RESPONSE] != RESPONSE_OK || a[ANSWER_STATUS] != STATUS_CHECK) {
+            thread_sleep_ns(POLL_NS); // busy; a unit attention is told once, and the next try gets through
+        }
+    }
+    return -EIO;
+}
+
+/// A page of the unit's "vital product data" with its serial number, into `out` as a C string ("" when it has none).
+/// Safety: as ask.
+unsafe fn serialOf(h: borrow Host, target: u32, lun: u32, out: borrow mut [u8; 21]) -> i32 {
+    out[..].fill(0);
+    let cdb: [u8; 16] = [0x12, 1, 0x80, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let rc = ask(h, target, lun, borrow cdb, 255);
+    if (rc != 0) {
+        return rc;
+    }
+    let p = Slice.fromRaw(h.page as *u8, 255);
+    if (p[1] != 0x80) {
+        return 0;
+    }
+    // Spaces fill it up at either end.
+    var from: usize = 4;
+    var to: usize = 4 + (if (p[3] > 250) 250 else p[3] as usize);
+    while (from < to && p[from] == 0x20) {
+        from += 1;
+    }
+    while (to > from && p[to - 1] == 0x20) {
+        to -= 1;
+    }
+    blk_serial_ascii(h.page.add(from) as *u8, truncate<u32>(to - from), 1, borrow mut out[0] as *mut u8, 21);
+    return 0;
+}
+
+/// What unit `lun` of `target` is. False when it is no disk or CD-ROM, or has no medium.
+/// Safety: as ask.
+unsafe fn describe(h: borrow Host, target: u32, lun: u32, u: borrow mut Unit) -> bool {
+    let inquiry: [u8; 16] = [0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if (ask(h, target, lun, borrow inquiry, 36) != 0) {
+        return false;
+    }
+    let first = h.page.read();
+    u.kind = first & 0x1F;
+    if ((first >> 5) != 0 || (u.kind != TYPE_DISK && u.kind != TYPE_CDROM)) {
+        return false; // nothing is at this number, or something else
+    }
+    let capacity10: [u8; 16] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if (ask(h, target, lun, borrow capacity10, 8) != 0) {
+        return false;
+    }
+    var last = be32(Slice.fromRaw(h.page as *u8, 8), 0) as u64;
+    u.blockSize = be32(Slice.fromRaw(h.page as *u8, 8), 4);
+    if (last == 0xFFFFFFFF) {
+        let capacity16: [u8; 16] = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0];
+        if (ask(h, target, lun, borrow capacity16, 32) != 0) {
+            return false;
+        }
+        last = be64(Slice.fromRaw(h.page as *u8, 32), 0);
+        u.blockSize = be32(Slice.fromRaw(h.page as *u8, 32), 8);
+    }
+    u.blocks = if (last == 0xFFFFFFFFFFFFFFFF) 0 else last + 1;
+    u.readOnly = u.kind == TYPE_CDROM;
+    if (u.kind == TYPE_DISK) {
+        // MODE SENSE, every page: the header's third byte says whether the disk is write-protected. One that does not
+        // answer is taken as writable, and a write it refuses fails with EROFS.
+        let mode: [u8; 16] = [0x1A, 0x08, 0x3F, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if (ask(h, target, lun, borrow mode, 192) == 0) {
+            u.readOnly = (h.page.add(2).read() & 0x80) != 0;
+        }
+    }
+    return u.blocks > 0;
+}
+
+/// Unit `lun` of `target`, if it is a disk or a CD-ROM with a medium: a blkdev for it.
+/// Safety: as ask; `raw` is the host's box.
+unsafe fn addDisk(raw: *mut Host, target: u32, lun: u32) {
+    let h = Ptr.toBorrow(raw as *Host);
+    var place: usize = 0;
+    while (place < DISKS && !h.disks.add(place).read().isNull()) {
+        place += 1;
+    }
+    var u = Unit { kind: 0, readOnly: false, blockSize: 0, blocks: 0 };
+    if (!describe(h, target, lun, mut u)) {
+        return;
+    }
+    let name = Virtio.nameOf(h.vdev);
+    if (u.blockSize < 512 || u.blockSize > 4096 || (u.blockSize & (u.blockSize - 1)) != 0) {
+        klog(
+            KLOG_WARN, "virtio-scsi: %s: target %u unit %u: blocks of %u bytes; left out\0".ptr as *CChar, name, target,
+            lun, u.blockSize,
+        );
+        return;
+    }
+    if (place == DISKS) {
+        klog(
+            KLOG_WARN,
+            "virtio-scsi: %s: more than 64 disks; target %u unit %u left out\0".ptr as *CChar,
+            name,
+            target,
+            lun,
+        );
+        return;
+    }
+    var serial: [u8; 21] = [0; 21];
+    let _ = serialOf(h, target, lun, mut serial);
+    let d = kzalloc(layoutOf<Disk>().size) as *mut Disk;
+    if (d.isNull()) {
+        return;
+    }
+    let disk = Ptr.toBorrowMut(d);
+    disk.host = raw as *mut void;
+    disk.target = target;
+    disk.lun = lun;
+    disk.seen = true;
+    disk.bd.priv = d as *mut void;
+    disk.bd.dev = Virtio.deviceOf(h.vdev);
+    disk.bd.ops = borrow DISK_OPS as *blkdev_ops;
+    disk.bd.serial = serial;
+    disk.bd.sector_size = u.blockSize;
+    disk.bd.capacity = u.blocks;
+    disk.bd.max_sectors = MAX_BYTES / u.blockSize;
+    disk.bd.max_segments = h.segments;
+    disk.bd.read_only = u.readOnly;
+    if (blk_register(borrow mut disk.bd as *mut blkdev, "sd\0".ptr as *CChar) != 0) {
+        kfree(d as *mut void);
+        return;
+    }
+    h.disks.add(place).write(d);
+    klog(
+        KLOG_INFO, "virtio-scsi: %s: target %u unit %u is %s, a %s of %llu MiB%s%s%s\0".ptr as *CChar, name, target, lun,
+        borrow disk.bd.name[0] as *u8 as *CChar,
+        (if (u.kind == TYPE_CDROM) "CD-ROM\0" else "disk\0").ptr as *CChar, u.blocks * (u.blockSize as u64) / 1048576,
+        (if (u.readOnly) ", read-only\0" else "\0").ptr as *CChar,
+        (if (serial[0] != 0) ", serial \0" else "\0").ptr as *CChar, borrow serial[0] as *u8 as *CChar,
+    );
+    blk_part_scan_late(borrow disk.bd.name[0] as *u8 as *CChar);
+}
+
+/// The disk at `place` is no longer there: its blkdev goes, and what waited for it fails. What the device has is still its to
+/// answer; `reap` lets the disk go after that.
+/// Safety: from the worker or remove; there is a disk at `place`, not gone.
+unsafe fn dropDisk(h: borrow Host, place: usize) {
+    let d = h.disks.add(place).read();
+    let disk = Ptr.toBorrowMut(d);
+    klog(
+        KLOG_INFO, "virtio-scsi: %s: %s (target %u unit %u) is gone\0".ptr as *CChar, Virtio.nameOf(h.vdev),
+        borrow disk.bd.name[0] as *u8 as *CChar, disk.target, disk.lun,
+    );
+    set(disk.gone, 1);
+    blk_unregister(borrow mut disk.bd as *mut blkdev); // no submit is inside the driver after this
+    failWaiting(h, d);
+}
+
+/// Answers the waiting bios of `d`, or of every disk when `d` is null, with -ENODEV.
+/// Safety: as take.
+unsafe fn failWaiting(h: borrow Host, d: *mut Disk) {
+    var failed = 0 as *mut bio;
+    {
+        var guard = h.waiting.lock();
+        let w = guard.data();
+        var before = 0 as *mut bio;
+        var b = w.first as *mut bio;
+        while (!b.isNull()) {
+            let item = Ptr.toBorrowMut(b);
+            let next = item.drvpriv as *mut bio;
+            if (d.isNull() || Ptr.toBorrow(item.dev as *blkdev).priv == d as *mut void) {
+                if (before.isNull()) {
+                    w.first = next as usize;
+                } else {
+                    let p = Ptr.toBorrowMut(before);
+                    p.drvpriv = next as *mut void;
+                }
+                item.drvpriv = failed as *mut void;
+                failed = b;
+            } else {
+                before = b;
+            }
+            b = next;
+        }
+        w.last = before as usize;
+    }
+    while (!failed.isNull()) {
+        let b = failed;
+        failed = Ptr.toBorrow(b as *bio).drvpriv as *mut bio;
+        let owner = Ptr.toBorrow(Ptr.toBorrow(b as *bio).dev as *blkdev).priv as *mut Disk;
+        bio_complete(b, -ENODEV);
+        let _ = Ptr.toBorrow(owner as *Disk).held.fetchSubWith(1, Ordering.Release);
+    }
+}
+
+/// Lets go the disks that are gone and of which nothing is held.
+/// Safety: from the worker or remove.
+unsafe fn reap(h: borrow Host) {
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        if (d.isNull()) {
+            continue;
+        }
+        let disk = Ptr.toBorrowMut(d);
+        if (get(disk.gone) == 1 && get(disk.held) == 0) {
+            h.disks.add(place).write(0 as *mut Disk);
+            blkdev_put(borrow mut disk.bd as *mut blkdev); // the creator's reference
+        }
+    }
+}
+
+/// The disk at (target, lun), or null.
+/// Safety: from probe, the worker or remove.
+unsafe fn diskAt(h: borrow Host, target: u32, lun: u32) -> *mut Disk {
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        if (!d.isNull()) {
+            let disk = Ptr.toBorrow(d as *Disk);
+            if (disk.target == target && disk.lun == lun && get(disk.gone) == 0) {
+                return d;
+            }
+        }
+    }
+    return 0 as *mut Disk;
+}
+
+/// Marks every disk of `target` as seen: the target did not answer, which is no news of its disks.
+/// Safety: as diskAt.
+unsafe fn keepTarget(h: borrow Host, target: u32) {
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        if (!d.isNull() && Ptr.toBorrow(d as *Disk).target == target) {
+            let disk = Ptr.toBorrowMut(d);
+            disk.seen = true;
+        }
+    }
+}
+
+/// The units of `target`, asked of its unit 0 (which answers even where nothing is at that number): how many of them are now
+/// in `units`; 0 where there is no target. -EAGAIN when the target gave no answer.
+/// Safety: as ask.
+unsafe fn unitsOf(h: borrow Host, target: u32, units: borrow mut [u32; 64]) -> i32 {
+    let inquiry: [u8; 16] = [0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let rc = ask(h, target, 0, borrow inquiry, 36);
+    if (rc == -ENODEV) {
+        return 0;
+    }
+    if (rc != 0) {
+        return -EAGAIN;
+    }
+    let report: [u8; 16] = [0xA0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]; // up to a page
+    let reported = ask(h, target, 0, borrow report, truncate<u32>(PAGE));
+    if (reported == -EAGAIN || reported == -ETIMEDOUT) {
+        return -EAGAIN;
+    }
+    if (reported != 0) {
+        units[0] = 0; // it does not know the command: it has one unit
+        return 1;
+    }
+    let p = Slice.fromRaw(h.page as *u8, PAGE);
+    let bytes = be32(p, 0) as usize;
+    let entries = (if (bytes > PAGE - 8) PAGE - 8 else bytes) / 8;
+    var n: usize = 0;
+    for (i in 0..entries) {
+        var lun: u32 = 0;
+        if (n < 64 && unitOf(p[8 + i * 8..16 + i * 8], mut lun) && lun <= h.maxLun) {
+            units[n] = lun;
+            n += 1;
+        }
+    }
+    return truncate<i32>(n);
+}
+
+/// Looks at every target: a disk that was not there is added, one that is no longer there is dropped, and so is one whose
+/// place another disk has taken, which the next scan adds.
+/// Safety: as ask; `raw` is the host's box.
+unsafe fn scan(raw: *mut Host) {
+    let h = Ptr.toBorrow(raw as *Host);
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        if (!d.isNull()) {
+            let disk = Ptr.toBorrowMut(d);
+            disk.seen = false;
+        }
+    }
+    for (target in 0..h.targets) {
+        if (get(h.stopping) != 0) {
+            return;
+        }
+        var units: [u32; 64] = [0; 64];
+        let n = unitsOf(h, target, mut units);
+        if (n < 0) {
+            keepTarget(h, target);
+            continue;
+        }
+        for (i in 0..truncate<usize>(n)) {
+            let lun = units[i];
+            let d = diskAt(h, target, lun);
+            if (d.isNull()) {
+                addDisk(raw, target, lun);
+                continue;
+            }
+            let disk = Ptr.toBorrowMut(d);
+            var serial: [u8; 21] = [0; 21];
+            disk.seen = serialOf(h, target, lun, mut serial) != 0 || serial == disk.bd.serial;
+            if (!disk.seen) {
+                set(h.rescan, 1);
+            }
+        }
+    }
+    for (place in 0..DISKS) {
+        let d = h.disks.add(place).read();
+        if (!d.isNull() && !Ptr.toBorrow(d as *Disk).seen && !isGone(d)) {
+            dropDisk(h, place);
+        }
+    }
+}
+
+// ---- The worker ----
+
+/// The worker thread: disks that came or went.
+/// Safety: started by probe with the host's box, which remove keeps until thread_join has returned.
+@callback
+fn scsiWorker(arg: *mut void) {
+    let h = unsafe { Ptr.toBorrow(arg as *Host) };
+    while (get(h.stopping) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (get(h.rescan) != 0) {
+            set(h.rescan, 0);
+            unsafe { scan(arg as *mut Host); }
+        }
+        unsafe { reap(h); }
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+static mut DISK_OPS: blkdev_ops = blkdev_ops { submit: scsiSubmit, release: scsiRelease };
+
+fn makeHost(vdev: *mut virtio_device) -> Result<Box<Host, KernelHeap>, AllocError> {
+    let waiting = IrqSpinLock<Waiting>.create(
+        "virtio-scsi\0".ptr as *CChar,
+        Waiting { first: 0, last: 0, dead: false, timed: false, closed: false },
+    )?;
+    return Box.createIn(KernelHeap {}, Host {
+        vdev: vdev,
+        control: 0 as *mut virtqueue,
+        events: 0 as *mut virtqueue,
+        requests: 0 as *mut virtqueue,
+        area: 0 as *mut u8,
+        areaDma: 0,
+        page: 0 as *mut u8,
+        pageDma: 0,
+        eventArea: 0 as *mut u8,
+        eventDma: 0,
+        slots: 0 as *mut Slot,
+        count: SLOTS,
+        segments: 1,
+        perDisk: 1,
+        targets: 1,
+        maxLun: 0,
+        disks: 0 as *mut *mut Disk,
+        answered: AtomicU32.create(0),
+        rescan: AtomicU32.create(0),
+        stopping: AtomicU32.create(0),
+        worker: 0 as *mut thread,
+        waiting: waiting,
+    });
+}
+
+/// `bytes` of memory shared with the device, and its bus address in `dma`; null when there is none.
+/// Safety: `vdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocShared(vdev: *mut virtio_device, bytes: usize, dma: borrow mut u64) -> *mut u8 {
+    var d: u64 = 0;
+    let p = unsafe { dma_alloc(Virtio.deviceOf(vdev), bytes, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+    dma = d;
+    return p;
+}
+
+/// Queue `index` with its callback; false when the device has none or there is no memory.
+/// Safety: `vdev` is the live device being probed, its priv the Host the callbacks read.
+fn makeQueue(
+    vdev: *mut virtio_device, index: u32, callback: extern "C" fn(*mut virtqueue, u32) -> u32, rc: borrow mut i32,
+) -> *mut virtqueue {
+    var vq = 0 as *mut virtqueue;
+    rc = unsafe { virtq_alloc(vdev, index, 0, callback, borrow mut vq as *mut *mut virtqueue) };
+    return if (rc == 0) vq else 0 as *mut virtqueue;
+}
+
+/// The control queue carries task management, which this driver does not use; a device (Linux's vhost-scsi) may refuse to
+/// start while one of its queues is not set up.
+/// Safety: as scsiDone.
+@callback
+fn scsiControl(vq: *mut virtqueue, budget: u32) -> u32 => 0;
+
+/// Brings the device up and finds its disks.
+/// Safety: `vdev` is the device being probed; `raw` is its Host, already its priv.
+fn start(vdev: *mut virtio_device, raw: *mut Host) -> i32 {
+    let h = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe { timer_setup(borrow mut h.timer as *mut timer, scsiAgain, raw as *mut void); }
+    var rc = unsafe { virtio_device_init(vdev, FEATURE_HOTPLUG | FEATURE_CHANGE) };
+    if (rc != 0) {
+        return rc;
+    }
+    let segments = unsafe { virtio_read_config32(vdev, CFG_SEG_MAX) };
+    h.segments = if (segments == 0) 1 else if (segments > SEGMENTS) SEGMENTS else segments;
+    let perDisk = unsafe { virtio_read_config32(vdev, CFG_CMD_PER_LUN) };
+    h.perDisk = if (perDisk == 0) 1 else perDisk;
+    let targets = (unsafe { virtio_read_config32(vdev, CFG_CHANNEL_TARGET) } >> 16) + 1;
+    h.targets = if (targets > TARGETS) TARGETS else targets;
+    let maxLun = unsafe { virtio_read_config32(vdev, CFG_MAX_LUN) };
+    h.maxLun = if (maxLun > 16383) 16383 else maxLun; // what the flat form holds
+    h.control = makeQueue(vdev, QUEUE_CONTROL, scsiControl, mut rc);
+    if (rc != 0) {
+        return rc;
+    }
+    h.events = makeQueue(vdev, QUEUE_EVENT, scsiEvent, mut rc);
+    if (rc != 0) {
+        return rc;
+    }
+    h.requests = makeQueue(vdev, QUEUE_REQUEST, scsiDone, mut rc);
+    if (rc != 0) {
+        return rc;
+    }
+    var dma: u64 = 0;
+    h.area = allocShared(vdev, (h.count as usize + 1) * SLOT_BYTES, mut dma);
+    h.areaDma = dma;
+    h.page = allocShared(vdev, PAGE, mut dma);
+    h.pageDma = dma;
+    h.eventArea = allocShared(vdev, EVENTS as usize * EVENT_BYTES, mut dma);
+    h.eventDma = dma;
+    h.slots = unsafe { kzalloc((h.count as usize) * layoutOf<Slot>().size) } as *mut Slot;
+    h.disks = unsafe { kzalloc(DISKS * layoutOf<usize>().size) } as *mut *mut Disk;
+    if (h.area.isNull() || h.page.isNull() || h.eventArea.isNull() || h.slots.isNull() || h.disks.isNull()) {
+        return -ENOMEM;
+    }
+    unsafe {
+        virtio_device_ready(vdev);
+        for (i in 0..EVENTS) {
+            postEvent(h, i);
+        }
+        virtq_kick(h.events);
+        scan(raw);
+    }
+    {
+        var guard = h.waiting.lock();
+        if (guard.data().dead) {
+            return -ETIMEDOUT;
+        }
+    }
+    h.worker = unsafe { thread_create(
+        scsiWorker,
+        raw as *mut void,
+        "virtio-scsi\0".ptr as *CChar,
+        SCHED_PRIO_DEFAULT,
+    ) };
+    if (h.worker.isNull()) {
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/// Undoes start, however far it came, and remove's work: the worker stopped, the disks gone, the device reset, its queues
+/// freed, what was out answered, the memory given back.
+/// Safety: `h` is `vdev`'s host, and no other thread but its worker uses it.
+fn stop(vdev: *mut virtio_device, h: borrow mut Host) {
+    set(h.stopping, 1);
+    if (!h.worker.isNull()) {
+        let _ = unsafe { thread_join(h.worker) };
+    }
+    unsafe {
+        if (!h.disks.isNull()) {
+            for (place in 0..DISKS) {
+                let d = h.disks.add(place).read();
+                if (!d.isNull() && !isGone(d)) {
+                    dropDisk(h, place);
+                }
+            }
+        }
+        {
+            var guard = h.waiting.lock();
+            let w = guard.data();
+            w.closed = true;
+        }
+        let _ = timer_cancel_sync(borrow mut h.timer as *mut timer);
+        virtio_device_reset(vdev); // it drops every request
+        // The queues, and with each its interrupt and what that left to do, before the slots are walked (virtio_blk's
+        // vblk_remove): no callback runs once virtq_free returns.
+        for (vq in [h.requests, h.events, h.control]) {
+            if (!vq.isNull()) {
+                virtq_free(vq);
+            }
+        }
+        if (!h.slots.isNull()) {
+            for (k in 0..h.count) {
+                let state = Ptr.toBorrow(slotAt(h, k) as *Slot).state;
+                if (state == SENT || state == AGAIN) {
+                    unmap(h, k);
+                    finish(h, k, -ENODEV);
+                }
+            }
+        }
+        if (!h.disks.isNull()) {
+            reap(h);
+        }
+        let dev = Virtio.deviceOf(vdev);
+        if (!h.area.isNull()) {
+            dma_free(dev, (h.count as usize + 1) * SLOT_BYTES, h.area as *mut void, h.areaDma);
+        }
+        if (!h.page.isNull()) {
+            dma_free(dev, PAGE, h.page as *mut void, h.pageDma);
+        }
+        if (!h.eventArea.isNull()) {
+            dma_free(dev, EVENTS as usize * EVENT_BYTES, h.eventArea as *mut void, h.eventDma);
+        }
+        kfree(h.slots as *mut void);
+        kfree(h.disks as *mut void);
+    }
+}
+
+/// The bus's probe: makes the host, hangs it from `priv`, finds its disks; on failure undoes all of it.
+/// Safety: the bus passes a live device, not yet bound, and reads nothing of `priv`.
+@callback
+fn scsiProbe(vdev: *mut virtio_device) -> i32 {
+    match (makeHost(vdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            unsafe { Virtio.setPriv(vdev, raw as *mut void); }
+            let rc = start(vdev, raw);
+            if (rc != 0) {
+                var failed: Box<Host, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                stop(vdev, borrow mut failed);
+                unsafe { Virtio.setPriv(vdev, 0 as *mut void); }
+            }
+            return rc;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove.
+/// Safety: the bus passes a device this driver probed, whose `priv` is its Host.
+@callback
+fn scsiRemove(vdev: *mut virtio_device) {
+    var h: Box<Host, KernelHeap> = unsafe { Box.fromRaw(Virtio.privOf(vdev) as *mut Host) };
+    stop(vdev, borrow mut h);
+    unsafe { Virtio.setPriv(vdev, 0 as *mut void); }
+}
+
+static mut DRIVER: virtio_driver = VIRTIO_DRIVER_INIT("virtio_scsi\0".ptr as *CChar, VIRTIO_ID_SCSI);
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("virtio_scsi_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { Virtio.register(borrow mut DRIVER as *mut virtio_driver, scsiProbe, scsiRemove) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("virtio_scsi_module_shutdown")
+fn moduleShutdown() {
+    unsafe { virtio_unregister_driver(borrow mut DRIVER as *mut virtio_driver); }
+}

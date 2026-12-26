@@ -24,11 +24,12 @@ $(MODSIGN_KEY) $(SIGNING_PUB) &: $(ROOT)/scripts/devkey.sh $(ROOT)/scripts/modsi
 	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure $(COSMO_KEYDIR)
 endif
 
-MODULES := hello virtio virtio_blk virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 rtl8125 vmxnet3 igb ena gve xhci usb_storage usb_hid usb_hub usb_ether ahci cosmotest cosmotest_dep cosmotest_fail
+MODULES := hello virtio virtio_blk virtio_scsi virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 rtl8125 vmxnet3 igb ena gve xhci usb_storage usb_hid usb_hub usb_ether ahci cosmotest cosmotest_dep cosmotest_fail
 
 MODULE_hello_SRCS          := modules/hello/hello.c
 MODULE_virtio_SRCS         := drivers/virtio/virtio.c drivers/virtio/virtqueue.c drivers/virtio/virtq_used.c drivers/virtio/virtio_pci.c
 MODULE_virtio_blk_SRCS     := drivers/virtio/virtio_blk.c
+MODULE_virtio_scsi_SRCS    := drivers/virtio/virtio_scsi.c   # generated from virtio_scsi.cee (scripts/cee-gen.py)
 MODULE_virtio_rng_SRCS     := drivers/virtio/virtio_rng.c   # generated from virtio_rng.cee (scripts/cee-gen.py)
 MODULE_virtio_console_SRCS := drivers/virtio/virtio_console.c
 MODULE_virtio_net_SRCS     := drivers/virtio/virtio_net.c
@@ -57,6 +58,7 @@ MODULE_ARCHIVE_ENTRIES := \
 	modules/hello.ko=$(MODULE_OUT)/hello.ko \
 	modules/virtio.ko=$(MODULE_OUT)/virtio.ko \
 	modules/virtio_blk.ko=$(MODULE_OUT)/virtio_blk.ko \
+	modules/virtio_scsi.ko=$(MODULE_OUT)/virtio_scsi.ko \
 	modules/virtio_rng.ko=$(MODULE_OUT)/virtio_rng.ko \
 	modules/virtio_console.ko=$(MODULE_OUT)/virtio_console.ko \
 	modules/virtio_net.ko=$(MODULE_OUT)/virtio_net.ko \
@@ -83,7 +85,7 @@ MODULE_ARCHIVE_ENTRIES := \
 # Driver modules written in CeeSafe (roadmap 2.0 SA4; drivers/ceesafe/README.md): their C is generated
 # (scripts/cee-gen.py's MODULES), and each also links CeeSafe's runtime and the driver floor, compiled once here with
 # the module flags.
-CEE_MODULES := virtio_rng alx rtl8168 rtl8125 vmxnet3 igb ena gve usb_ether
+CEE_MODULES := virtio_rng virtio_scsi alx rtl8168 rtl8125 vmxnet3 igb ena gve usb_ether
 CEE_MODULE_COMMON_OBJS := $(call objs_of,drivers/ceesafe/ceesafe_rt_core.c drivers/ceesafe/driver_floor.c)
 $(eval $(call compile_rules,$(CEE_MODULE_COMMON_OBJS),MODULE_CFLAGS))
 $(foreach m,$(CEE_MODULES),$(eval MODULE_$(m)_LINK := $(CEE_MODULE_COMMON_OBJS)))

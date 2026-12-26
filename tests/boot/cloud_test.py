@@ -34,8 +34,12 @@ times its size and booted alone, with a NoCloud seed this harness writes
           the host name and the key from it, and ssh logs in with that key.
   google  The same disk on "Google Compute Engine", another instance: the host
           name is the user-data's, the key is there already, and one that ends
-          some day is left out. Then Amazon's machine with nobody at that
-          address: the boot says so and goes on, and ssh logs in all the same.
+          some day is left out. The disk is a SCSI one now, as Google's are, so
+          the root is on `sda`; while the machine runs another is attached
+          (QMP), is `sdb` with its size, serial and two partitions, takes 6 MiB
+          that read back the same, and is detached, after which `sdb` is gone.
+  silent  Amazon's machine with nobody at that address: the boot says so and
+          goes on, and ssh logs in all the same.
 
 Exit 0 PASS, 1 FAIL.
 """
@@ -56,6 +60,7 @@ import install_test  # noqa: E402
 import net_login_test  # noqa: E402
 from install_test import Boot, Fail, need, no_free_warning, parse_gpt, SS, EXIT_SUCCESS  # noqa: E402
 from net_login_test import MAC, free_port, ssh_run, ssh_wait  # noqa: E402
+from pci_hotplug_test import Qmp, wait_line, write_gpt  # noqa: E402
 
 ADDR = "10.0.2.50"
 GPT_TAIL = 16384 // SS + 1   # the backup entries and header after the last usable sector
@@ -263,11 +268,41 @@ def cloud_env(work, port, cloud, instance, host, serve=True):
     return env
 
 
+def hot_disk(b, work, port):
+    """A disk attached to the running machine's SCSI bus, written, read back and detached."""
+    path = os.path.join(work, "hot.img")
+    write_gpt(path, 16)
+    q = Qmp(b.qmp_path, time.monotonic() + 30)
+    start = len(b.text())
+    q.cmd("blockdev-add", driver="raw", **{"node-name": "hot"}, file={"driver": "file", "filename": path})
+    q.cmd("device_add", driver="scsi-hd", id="hotdisk", bus="scsi0.0", lun=7, drive="hot", serial="added-later")
+    wait_line(b, r"virtio-scsi: \S+: target 0 unit 7 is sdb, a disk of 16 MiB, serial added-later", start, 30,
+              "google: a disk attached while the machine runs")
+    wait_line(b, r"^\[ INFO\] part: sdb registered after boot: 2 partition\(s\)", start, 30, "google: its partitions")
+    # On the console: a login over ssh has no privilege to open a disk (docs/guide/privileges.md).
+    out = b.status("dd if=/dev/urandom of=/tmp/hot bs=64k count=96 && dd if=/tmp/hot of=/dev/sdb2 bs=64k && sync && "
+                   "dd if=/dev/sdb2 bs=64k count=96 | cmp - /tmp/hot && rm /tmp/hot", "hot")
+    need(out, r"^hot=0$", "google: the attached disk's data")
+    with open(path, "rb") as f:
+        f.seek(5 << 20)   # sdb2 begins there
+        if not any(f.read(6 << 20)):
+            raise Fail("google: nothing was written to the attached disk")
+    start = len(b.text())
+    q.cmd("device_del", id="hotdisk")
+    wait_line(b, r"virtio-scsi: \S+: sdb \(target 0 unit 7\) is gone", start, 30, "google: the disk detached")
+    rc, out = ssh_run(work, port, True, "test ! -e /dev/sdb && test -e /dev/sda && echo gone-ok")
+    if rc != 0 or "gone-ok" not in out:
+        raise Fail(f"google: /dev after the disk was detached: status {rc}, output {out!r}")
+
+
 def stage_cloud(args, results, disk, port, cloud, instance, host):
     """`disk` is the unseeded one: its instance was never recorded, or is another cloud's."""
     work = args.workdir
     name = MAKERS[cloud][0 if cloud == "amazon" else 1]
-    b = Boot(cloud, disk, work, cloud_env(work, port, cloud, instance, host), args.timeout)
+    env = cloud_env(work, port, cloud, instance, host)
+    if cloud == "google":
+        env["QEMU_DISK_BUS"] = "scsi"
+    b = Boot(cloud, disk, work, env, args.timeout)
     try:
         b.wait_prompt("the first prompt")
         log = b.text()
@@ -285,6 +320,11 @@ def stage_cloud(args, results, disk, port, cloud, instance, host):
         out = ssh_facts(work, port)
         need(out, rf"^{re.escape(full)}$", f"{cloud}: hostname over ssh")
         need(out, r"^1$", f"{cloud}: the key once in authorized_keys")
+        if cloud == "google":
+            need(log, r"virtio-scsi: \S+: target 0 unit 0 is sda, a disk of \d+ MiB, serial boot-disk",
+                 "google: the SCSI disk")
+            need(log, r"^init: switched to the disk root sda\S* \(root=boot-disk\)$", "google: the root on it")
+            hot_disk(b, work, port)
         rc = b.finish()
         if rc != EXIT_SUCCESS:
             raise Fail(f"{cloud}: QEMU exit code {rc}")
@@ -295,7 +335,8 @@ def stage_cloud(args, results, disk, port, cloud, instance, host):
     if any(a.split()[2] not in ("200", "404") for a in asked):
         raise Fail(f"{cloud}: its service refused a request: {asked}")
     results.append(f"{cloud}: PASS in {b.elapsed():.1f}s ({len(asked)} requests; host name {full}; ssh with the key that "
-                   "the service gave)")
+                   "the service gave" + ("; the root on a SCSI disk, another attached and detached" if cloud == "google"
+                                         else "") + ")")
 
 
 def stage_silent(args, results, disk, port, host):
