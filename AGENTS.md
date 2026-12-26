@@ -98,7 +98,9 @@ requires, on x86-64 and AArch64 (`ARCH=aarch64`):
 - `make test-smp2`, `make test-chaos`, `make test-harness-retry`.
 - Release build and boot (`make BUILD=release test`).
 - Branch CI passing on both architectures before completion. After merge,
-  check CI on main's merge commit; a red merge run takes priority. A pull
+  check CI on main's merge commit, or, when a later merge took its run's
+  place ([merges that land close together share a run](docs/build/testing.md#which-jobs-a-pull-request-runs)),
+  on the newest commit's run, which has it; a red run on main takes priority. A pull
   request skips the two long acceptance tests unless it changes a path they
   exercise; label it `full-ci` when a change could reach the file system,
   storage or upgrade path indirectly
@@ -113,7 +115,8 @@ A release is proven on the owner's Parallels VM before it is tagged
 (standing rule since v1.0.10):
 
 1. Merge the release's notes (`docs/releases/vX.Y.Z.md`) and check CI on
-   main's merge commit.
+   main's merge commit. It must be that commit's own run: if a later merge
+   took its place, run CI by hand on main and tag the commit that ran.
 2. Push `vX.Y.Z-rc1` on that commit. The release workflow builds and signs
    it as a GitHub pre-release; the release key is a CI secret, so a
    locally built set is refused by an installed system and cannot stand in.
