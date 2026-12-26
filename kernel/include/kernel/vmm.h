@@ -179,6 +179,7 @@ int vm_space_create_user(struct vm_space **out);
  * Sleeps. -ENOMEM; on failure nothing is left of the child.
  */
 int vm_space_fork(struct vm_space *src, struct vm_space **out);
+uint32_t vm_fork_tables(struct vm_space *src);   /* the page tables that fork clears for the copy beforehand */
 #if CONFIG_SELFTEST
 /* Self-tests: resolve a write fault at `va` in `space` the way the fault
  * handler would for a present read-only page (-EFAULT when it is not a

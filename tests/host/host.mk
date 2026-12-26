@@ -1212,7 +1212,7 @@ $(HOST_OUT)/test_usb_hid: $(HOST_OUT)/usb_hid_host.c $(call src_paths,$(HOST_USB
 $(HOST_OUT)/test_conterm: $(call src_paths,$(HOST_CONTERM_SRCS)) $(ROOT)/kernel/include/kernel/fbcon.h $(ROOT)/kernel/include/kernel/font.h | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(call src_paths,$(HOST_CONTERM_SRCS)) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -UCONFIG_SELFTEST -DCONFIG_SELFTEST=1 $(call src_paths,$(HOST_CONTERM_SRCS)) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_vmbus: $(call src_paths,$(HOST_VMBUS_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)

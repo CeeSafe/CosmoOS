@@ -40,6 +40,7 @@ bool tpm_register(uint32_t i, uint8_t *out);
 
 static uint64_t g_now;
 static int g_lock[2];
+static unsigned g_taken;        /* how often one was */
 static const struct mutex *g_mutex[2];
 static int g_mutexes;
 static const struct chrdev_ops *g_ops;
@@ -80,6 +81,7 @@ void mutex_init(struct mutex *m, const char *name)
 void mutex_lock(struct mutex *m)
 {
     EXPECT(g_lock[which(m)]++ == 0);
+    g_taken++;
 }
 void mutex_unlock(struct mutex *m)
 {
@@ -546,11 +548,13 @@ static void test_device(void)
     /* What follows a command in its write is not the command's. */
     command(40);
     EXPECT(g_ops->write_file(NULL, &g_file, 0, g_send, 60) == 60);
-    EXPECT(g_ops->write_file(NULL, &g_file, 0, g_send, 40) == -EBUSY);
+    unsigned refused = g_taken;
+    EXPECT(g_ops->write_file(NULL, &g_file, 0, g_send, 40) == -EBUSY && g_taken == refused + 1);
     size_t all = 0;
     for (size_t step = 1;; step++) {
+        unsigned taken = g_taken;
         int64_t n = g_ops->read_file(NULL, &g_file, 0, g_back + all, step);
-        EXPECT(n >= 0);
+        EXPECT(n >= 0 && g_taken == taken + 1);   /* two threads may share the file, and the VFS locks neither */
         if (n <= 0)
             break;
         all += (size_t)n;

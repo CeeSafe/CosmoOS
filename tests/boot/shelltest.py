@@ -89,6 +89,8 @@ COMMANDS = [
     # -- is ignored whole. Reading only one byte after `[` left the `~`
     # behind and ran `echo del-ok~`.
     ("echo del-ok\x1b[3~", [r"^del-ok$"]),
+    # F1 and F5 of the machine's own keyboard, as Linux's console sends them.
+    ("echo f1\x1b[[A-ok\x1b[[E", [r"^f1-ok$"]),
     # A sequence that is never finished: Enter cannot be part of a CSI
     # sequence, so it ends it and submits the line. Counting it as a
     # parameter byte swallowed the Enter and the shell looked wedged.

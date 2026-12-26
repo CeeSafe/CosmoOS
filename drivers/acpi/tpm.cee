@@ -399,14 +399,28 @@ unsafe fn closeIt(vn: *mut vnode, f: *mut file) {
     leave();
 }
 
-/// A command, whole, in one write: it is done when the write returns. An answer nobody read is in the way of the
-/// next one, as on Linux.
-/// Safety: `buf` holds `len` bytes; the vnode's lock keeps reads and writes apart.
+/// What a write to /dev/tpm0 does: the command's length, or an error. An answer nobody read is in the way of the next
+/// command, as on Linux.
+/// Safety: LOCK is held, which keeps the threads that share the open file apart.
+unsafe fn told(talk: borrow mut Talk, command: Slice<u8>) -> i64 {
+    if (talk.length != 0 && talk.taken == 0) {
+        return -EBUSY as i64;
+    }
+    talk.taken = 0;
+    talk.length = 0;
+    let n = ask(borrow CHIP, command, mut talk.text[..]);
+    if (n >= 0) {
+        talk.length = truncate<usize>(n);
+    }
+    return n;
+}
+
+/// A command, whole, in one write: it is done when the write returns.
+/// Safety: `buf` holds `len` bytes; `f` is open, so `priv` is its Talk.
 @callback
 unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
     let _ = vn;
     let _ = off;
-    let talk = Ptr.toBorrowMut(Ptr.toBorrow(f as *file).priv as *mut Talk);
     if (len > MOST) {
         return -E2BIG as i64;
     }
@@ -418,30 +432,25 @@ unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize
     if (whole < HEADER || whole > len) {
         return -EINVAL as i64;
     }
-    if (talk.length != 0 && talk.taken == 0) {
-        return -EBUSY as i64;
-    }
-    talk.taken = 0;
-    talk.length = 0;
-    let n = askLocked(command[..whole], mut talk.text[..]);
-    if (n < 0) {
-        return n;
-    }
-    talk.length = truncate<usize>(n);
-    return truncate<i64>(len);
+    mutex_lock(borrow mut LOCK as *mut mutex);
+    let n = told(Ptr.toBorrowMut(Ptr.toBorrow(f as *file).priv as *mut Talk), command[..whole]);
+    mutex_unlock(borrow mut LOCK as *mut mutex);
+    return if (n < 0) n else truncate<i64>(len);
 }
 
 /// The answer, in pieces if the program likes; then 0.
-/// Safety: `buf` holds `len` bytes.
+/// Safety: as writeIt.
 @callback
 unsafe fn readIt(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
     let _ = vn;
     let _ = off;
+    mutex_lock(borrow mut LOCK as *mut mutex);
     let talk = Ptr.toBorrowMut(Ptr.toBorrow(f as *file).priv as *mut Talk);
     let left = talk.length - talk.taken;
     let n = if (len < left) len else left;
     SliceMut.fromRaw(buf as *mut u8, n).copyFrom(talk.text[talk.taken..talk.taken + n]);
     talk.taken += n;
+    mutex_unlock(borrow mut LOCK as *mut mutex);
     return truncate<i64>(n);
 }
 

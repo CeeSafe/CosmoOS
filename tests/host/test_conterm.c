@@ -51,6 +51,8 @@ void console_write(const char *s, size_t n)
 static uint64_t g_now = 1000;
 static struct timer *g_timer;     /* the one timer, when it is pending */
 static uint64_t g_due;
+static bool g_taken;               /* a program has /dev/input open */
+bool input_taken(void) { return g_taken; }
 uint64_t clock_now_ns(void) { return g_now; }
 void timer_setup(struct timer *t, timer_fn fn, void *arg) { t->fn = fn; t->arg = arg; }
 void timer_start(struct timer *t, uint64_t delay)
@@ -216,6 +218,10 @@ static void test_lines(void)
     EXPECT(shows("\033[?7l0123456789ab", "012345678b", 10, 0));
     EXPECT(shows("\033[?7l0123\033[?7h456789ab", "0123456789|ab", 2, 1));
     EXPECT(shows("a\nb\nc\nd\ne\033[H\033Mx", "x|a|b|c|d", 1, 0));
+    /* A wrap that waits is off when the cursor goes to another row by itself. */
+    EXPECT(shows("0123456789\vx", "0123456789|         x", 10, 1));
+    EXPECT(shows("0123456789\033Dx", "0123456789|         x", 10, 1));
+    EXPECT(shows("a\n0123456789\033Mx", "a        x|0123456789", 10, 0));
     /* A region: its bottom scrolls it alone, below it nothing scrolls. */
     EXPECT(shows("a\nb\nc\nd\ne\033[2;4rx", "x|b|c|d|e", 1, 0));
     EXPECT(shows("a\nb\nc\nd\ne\033[2;4r\033[4;1H\nx", "a|c|d|x|e", 1, 3));
@@ -474,6 +480,18 @@ static void test_repeat(void)
     t->fn(t, t->arg);
     EXPECT(g_in_n == 9 && g_timer != NULL);
     (void)console_key_report(none, ab);
+    /* A program opens /dev/input with the key still down, and closes it. */
+    (void)console_key_report(a, none);
+    pass(510);
+    EXPECT(g_in_n == 11);
+    g_taken = true;
+    pass(1000);
+    EXPECT(g_in_n == 11 && g_timer == NULL);
+    g_taken = false;
+    pass(1000);
+    EXPECT(g_in_n == 11);
+    (void)console_key_report(none, a);
+    g_in_n = 9;
     /* While the self-test types. */
     console_keys_still(true);
     (void)console_key_report(a, none);

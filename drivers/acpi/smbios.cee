@@ -13,6 +13,8 @@
 extern "C" {
     struct cosmoboot_info {
         firmware_system_table: u64;
+        hhdm_base: u64;
+        hhdm_size: u64;
     }
     fn bootinfo_get() -> *cosmoboot_info;
     fn acpi_map(pa: u64, len: usize) -> *void;
@@ -318,17 +320,19 @@ fn write(t: Slice<u8>, major: u8, minor: u8, i: u32, w: borrow mut TextWriter) -
 
 // ---- At boot ----
 
-/// `out.length` bytes of physical memory at `pa`; false when they cannot be read.
-/// Safety: boot, one thread, after vmm_init.
+/// Where the entry point is, as smbios_note found it; 0 for none.
+static mut NOTED: u64 = 0;
+
+/// `out.length` bytes of physical memory at `pa`, by the direct map that the loader made; false when it has not all of
+/// them.
+/// Safety: boot, one thread, before the kernel's own page tables.
 unsafe fn copy(pa: u64, out: SliceMut<u8>) -> bool {
-    if (pa == 0) {
+    let b = Ptr.toBorrow(bootinfo_get());
+    let n = out.length as u64;
+    if (pa == 0 || n > b.hhdm_size || pa > b.hhdm_size - n) {
         return false;
     }
-    let at = acpi_map(pa, out.length);
-    if (at.isNull()) {
-        return false;
-    }
-    out.copyFrom(Slice.fromRaw(at as *u8, out.length));
+    out.copyFrom(Slice.fromRaw(truncate<usize>(b.hhdm_base + pa) as *u8, out.length));
     return true;
 }
 
@@ -361,6 +365,14 @@ unsafe fn entryAddress(system: u64) -> u64 {
     return old;
 }
 
+/// Notes where the tables are, while the firmware's configuration table is whole: it may lie in memory of the boot
+/// services, which is the kernel's to give out from pmm_init on. The tables themselves may not (UEFI, 4.6).
+/// Safety: as copy; called once, by kernel_main before pmm_init.
+@export("smbios_note")
+unsafe fn note() {
+    NOTED = entryAddress(Ptr.toBorrow(bootinfo_get()).firmware_system_table);
+}
+
 /// Read the tables of the machine and keep them. Called once, by bootfs_init.
 /// Safety: boot, one thread, after acpi_init.
 @export("smbios_init")
@@ -368,13 +380,15 @@ unsafe fn init() {
     let k = Ptr.toBorrowMut(borrow mut KEPT as *mut Kept);
     k.entryLength = 0;
     k.length = 0;
-    let pa = entryAddress(Ptr.toBorrow(bootinfo_get()).firmware_system_table);
+    let pa = NOTED;
     if (pa == 0) {
         KernelLog.write(LogLevel.Info, "smbios: the firmware has no tables");
         return;
     }
     var e = Entry { length: 0, address: 0, room: 0, exact: false, major: 0, minor: 0 };
-    if (copy(pa, mut k.entry[..])) {
+    let there = acpi_map(pa, ENTRY_MAX) as *u8;
+    if (!there.isNull()) {
+        k.entry[..].copyFrom(Slice.fromRaw(there, ENTRY_MAX));
         e = entryOf(k.entry[..]);
     }
     let room: usize = if (e.room as usize > TABLE_MAX) TABLE_MAX else e.room as usize;

@@ -21,6 +21,7 @@
 
 #define BASE 4096u
 
+void smbios_note(void);
 void smbios_init(void);
 const char *smbios_field_name(uint32_t i);
 int32_t smbios_field_text(uint32_t i, uint8_t *out, size_t room);
@@ -48,11 +49,14 @@ size_t fuzz_max_len(void) { return 2048; }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    uint8_t *mem = malloc(size ? size : 1), out[40], again[40];
+    uint8_t *mem = calloc(1, BASE + size), out[40], again[40];   /* what is below BASE is memory too, and empty */
     const uint8_t *at;
-    memcpy(mem, data, size);
-    g_mem = mem;
+    memcpy(mem + BASE, data, size);
+    g_info.hhdm_base = (uintptr_t)mem;
+    g_info.hhdm_size = BASE + size;
+    g_mem = mem + BASE;
     g_size = size;
+    smbios_note();
     smbios_init();
     size_t n = smbios_raw(false, &at);
     FUZZ_ASSERT(n <= size && (n == 0 || at == g_kept) && (n != 0) == (smbios_raw(true, &at) != 0));

@@ -85,6 +85,7 @@ struct acpi_madt_override {
 
 /* Parse tables. Panics if there is no usable RSDP or no MADT. */
 void acpi_init(void);
+void smbios_note(void);   /* before pmm_init: where the firmware has its tables (drivers/acpi/smbios.cee) */
 bool acpi_available(void);
 bool acpi_clock_present(void); bool acpi_clock_read(uint64_t *seconds); int acpi_clock_write(uint64_t seconds);   /* acpi_clock.cee; may sleep */
 void acpi_ns_init(void);   /* the tables' programs, after pci_init: may sleep (drivers/acpi/acpi_ns.cee) */

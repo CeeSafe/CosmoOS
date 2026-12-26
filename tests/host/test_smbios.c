@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+void smbios_note(void);
 void smbios_init(void);
 const char *smbios_field_name(uint32_t i);
 bool smbios_field_secret(uint32_t i);
@@ -200,7 +201,14 @@ static void start(void)
         kfree(g_copy);   /* what the last start kept: the kernel has one */
     g_copy = NULL;
     g_line[0] = '\0';
+    g_info.hhdm_base = (uintptr_t)g_mem;
+    g_info.hhdm_size = MEMORY;
+    smbios_note();
+    uint8_t was[24 * 4];
+    memcpy(was, g_mem + CONFIG, sizeof(was));
+    memset(g_mem + CONFIG, 0xa5, sizeof(was));   /* it lay in memory that the kernel has given out since */
     smbios_init();
+    memcpy(g_mem + CONFIG, was, sizeof(was));
 }
 
 static void test_refused(void)

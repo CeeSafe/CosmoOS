@@ -1697,8 +1697,8 @@ retry:
     if (rc)
         goto out_maps;
     dst->mmap_base = src->mmap_base;   /* the layout survives fork, as on Linux */
-    /* As many page tables as the parent has, cleared here: copying the regions takes them with interrupts off. */
-    mmu_tables_reserve(&dst->mmu, __atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));
+    /* The page tables cleared here: copying the regions takes them with interrupts off. */
+    mmu_tables_reserve(&dst->mmu, vm_fork_tables(src));
     for (unsigned i = 0; i < nmaps; i++) {
         struct vm_file_map *m = kzalloc(sizeof(*m));
         if (m == NULL) {

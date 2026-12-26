@@ -341,8 +341,9 @@ fn drawsItself() -> bool {
 
 /// The cursor a row down. At the bottom of the scrolling region the region moves up by a row; at the bottom of the
 /// whole screen by a quarter of it, unless a program draws the screen: a scroll costs a screen of writes however far it
-/// goes (fbcon.c).
+/// goes (fbcon.c). A wrap that waited is off, here and in lineUp.
 fn lineDown(s: borrow mut fbcon_screen, raw: bool) {
+    s.cx = column(s);
     if (s.cy + 1 != s.bottom) {
         if (s.cy + 1 < s.rows) {
             s.cy += 1;
@@ -358,6 +359,7 @@ fn lineDown(s: borrow mut fbcon_screen, raw: bool) {
 
 /// The cursor a row up; at the top of the region, the region moves down.
 fn lineUp(s: borrow mut fbcon_screen) {
+    s.cx = column(s);
     if (s.cy == s.top) {
         rowsDown(s, s.top, s.bottom, 1);
     } else if (s.cy > 0) {

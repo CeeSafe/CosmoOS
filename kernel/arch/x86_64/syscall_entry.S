@@ -32,7 +32,9 @@ x86_syscall_entry\suffix:
     .if \pti
     movq %rsp, %gs:ENTRY_USER_RSP
     movq %cr3, %rsp
+#if CONFIG_SELFTEST
     movq %rsp, %gs:ENTRY_CR3_CALL
+#endif
     andq $~CR3_USER, %rsp
     movq %rsp, %cr3
     .else

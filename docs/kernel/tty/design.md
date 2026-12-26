@@ -450,7 +450,7 @@ The modifiers, Caps Lock and Num Lock (on at the start) are one state for all
 keyboards; their lights are not driven. A USB keyboard reports only what is held
 (`console_key_report`), so a timer repeats the last key pressed: after half a
 second, then thirty times a second, until it is let go, another is pressed, the
-keyboard goes or a program takes it (`console_keys_up`). A PS/2 keyboard repeats
+keyboard goes or a program takes it (`console_keys_up`; a repeat that is due looks whether one has). A PS/2 keyboard repeats
 by itself and says only what goes down and up (`console_key`). The bytes go to
 `tty_input` with none of this file's locks held.
 

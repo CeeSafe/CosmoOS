@@ -30,6 +30,8 @@ extern "C" {
     fn timer_cancel(t: *mut timer) -> bool;
     @effects()
     fn clock_now_ns() -> u64;
+    @effects()
+    fn input_taken() -> bool; // input.cee's
     @cvalue("TTY_OPOST")
     const TTY_OPOST: u32 = 16;
 }
@@ -277,6 +279,10 @@ fn again(t: *mut timer, arg: *mut void) {
         if (k.repeats == 0 || now < k.due) {
             return;
         }
+        if (unsafe { input_taken() }) {
+            k.repeats = 0; // a program has the keys since this one went down, and will hear of its release
+            return;
+        }
         o = bytesOf(k.repeats, k.usbMods, k.caps, k.num);
         k.due = now + REPEAT_EVERY_NS;
         unsafe { timer_start(borrow mut REPEAT as *mut timer, REPEAT_EVERY_NS); }
@@ -390,11 +396,13 @@ fn keysUp() {
 @export("console_keys_still")
 @context(irq)
 fn keysStill(still: bool) {
-    var guard = KEYS.lock();
-    let k = guard.data();
-    k.still = still;
-    if (still && k.repeats != 0) {
-        repeat(k, 0);
+    if (cfg("CONFIG_SELFTEST")) {
+        var guard = KEYS.lock();
+        let k = guard.data();
+        k.still = still;
+        if (still && k.repeats != 0) {
+            repeat(k, 0);
+        }
     }
 }
 

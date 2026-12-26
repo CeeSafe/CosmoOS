@@ -1,6 +1,5 @@
 /*
- * cpu.c - CPU identification, protection features, and the generic
- * arch/cpu.h + arch/irq.h interfaces for x86-64.
+ * cpu.c - CPU identification, protection features, and the generic arch/cpu.h + arch/irq.h interfaces for x86-64.
  */
 
 #include <kernel/log.h>
@@ -105,15 +104,16 @@ void x86_cpu_init(void)
 
 void x86_cpu_enable_features(void)
 {
-    /* Protection features. The loader already set WP and NXE on the
-     * boot CPU; asserting them here makes every CPU independent of who
-     * started it. */
+    /* Protection features. The loader already set WP and NXE on the boot CPU; asserting them here makes every CPU
+     * independent of who started it. */
     write_cr0(read_cr0() | CR0_WP);
     if (g_cpu.has_nx)
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
 
     uint64_t cr4 = read_cr4();
-    if (g_cpu.has_pge && !x86_pti_on)   /* a global entry of the kernel's would outlive the way to a program's tables */
+    if (x86_pti_on)
+        cr4 &= ~CR4_PGE;   /* the firmware's too: a global entry of the kernel's would outlive the way to a program's tables */
+    else if (g_cpu.has_pge)
         cr4 |= CR4_PGE;
     if (g_cpu.has_smep)
         cr4 |= CR4_SMEP;
@@ -122,13 +122,10 @@ void x86_cpu_enable_features(void)
     if (g_cpu.has_umip)
         cr4 |= CR4_UMIP;
     /*
-     * PCID, when INVPCID is there too (the shootdown names a PCID that is
-     * not current; mmu.c). The boot CPU decides, before vmm_init asks
-     * arch_mmu_asid_bits(); every other CPU follows it, so a tag means the
-     * same on all of them. Setting PCIDE needs CR3[11:0] zero, which the
-     * kernel's root (and the trampoline's) is. TCG offers neither feature,
-     * so a QEMU boot keeps the untagged path; the C1 laptop (Hyper-V,
-     * Intel) is where the tagged one runs.
+     * PCID, when INVPCID is there too (the shootdown names a PCID that is not current; mmu.c). The boot CPU decides,
+     * before vmm_init asks arch_mmu_asid_bits(); every other CPU follows it, so a tag means the same on all of them.
+     * Setting PCIDE needs CR3[11:0] zero, which the kernel's root (and the trampoline's) is. TCG offers neither
+     * feature, so a QEMU boot keeps the untagged path; the C1 laptop (Hyper-V, Intel) is where the tagged one runs.
      */
     static bool pcid_decided;   /* by the first caller: the boot CPU, before any AP starts */
     if (!pcid_decided) {
@@ -144,7 +141,7 @@ void x86_cpu_enable_features(void)
      * (no FSGSBASE, no ARCH_SET_GS). Assert the first half here. */
     cr4 &= ~CR4_FSGSBASE;
     write_cr4(cr4);
-    KASSERT((read_cr4() & CR4_FSGSBASE) == 0);
+    KASSERT((read_cr4() & (CR4_FSGSBASE | (x86_pti_on ? CR4_PGE : 0))) == 0);
 
     /* Floating-point/SIMD configuration: identical on every CPU, never
      * inherited from the firmware or the AP trampoline (fpu.c). */

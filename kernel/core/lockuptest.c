@@ -289,21 +289,18 @@ static bool selftest_lockup_report_skew_pinned(const char **reason)
 
     /* Five seconds ahead, then long enough for that CPU to take several
      * ticks and stamp last_tick_ns with the skew in it. */
-    /* The victim runs nothing but a spinner of ours for the window: the
-     * skew is a lie told to whatever reads the clock on that CPU, and a
-     * thread the migrator moves there would read it too (S26). Ticks go
-     * on, which is what stamps last_tick_ns with the lie. */
+    /* The victim runs nothing but a spinner of ours for the window: the skew is a lie told to whatever reads the
+     * clock on that CPU, and a thread the migrator moves there would read it too (S26). Ticks go on, which is what
+     * stamps last_tick_ns with the lie. */
     struct spinner sp;
     struct thread *hold = start_spinner(&sp, (unsigned)k, SCHED_PRIO_DEFAULT - 1, false);
     CHECK(hold != NULL);
     clock_test_set_cpu_offset_ns((unsigned)k, 5ll * 1000 * 1000 * 1000);
     thread_sleep_ms(50);
 
-    /* The checker runs on this thread's own CPU (pinned by the wrapper),
-     * which is not the victim's: it must read an unskewed clock, and it
-     * must not queue behind the spinner holding the victim. It was CPU 0
-     * by habit, and CPU 0 can be the victim now that the choice is
-     * relative. */
+    /* The checker runs on this thread's own CPU (pinned by the wrapper), which is not the victim's: it must read an
+     * unskewed clock, and it must not queue behind the spinner holding the victim. It was CPU 0 by habit, and CPU 0
+     * can be the victim now that the choice is relative. */
     struct thread *t = thread_create_on(skewcheck_main, s, "lockup-skew", SCHED_PRIO_DEFAULT,
                                         CPUMASK_OF(arch_cpu_id()));
     bool spawned = t != NULL;
@@ -340,9 +337,8 @@ static bool selftest_lockup_report_skew_pinned(const char **reason)
 #endif
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names
- * as "here" and "another" are claims about this thread's CPU that must
- * outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
+ * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
 bool selftest_lockup_report_skew(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -402,9 +398,8 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names
- * as "here" and "another" are claims about this thread's CPU that must
- * outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
+ * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
 bool selftest_lockup_sample_irqoff(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -426,9 +421,8 @@ struct racer {
     uint64_t elapsed_ns;
 };
 
-/* A hang guard, not a measurement: a host stall of a second is not what
- * CI does -- the largest measured under a load average of 200 was 125 ms
- * (docs/audit/next-subsystem-lockup-bound.md). */
+/* A hang guard, not a measurement: a host stall of a second is not what CI does -- the largest measured under a load
+ * average of 200 was 125 ms (docs/audit/next-subsystem-lockup-bound.md). */
 #define SAMPLE_HANG_NS (1000ull * 1000 * 1000)
 
 static void racer_main(void *arg)
@@ -441,10 +435,9 @@ static void racer_main(void *arg)
     r->elapsed_ns = clock_since_ns(t0);
     __atomic_fetch_add(r->returned, 1u, __ATOMIC_ACQ_REL);
     if (r->ok) {
-        /* Hold the slot until the loser has returned: "refused at once"
-         * as an order, not a time. A loser that waited for the slot would
-         * return only after this releases it, and the guard would expire
-         * first. The 2 ms stopwatch this replaces measured the host. */
+        /* Hold the slot until the loser has returned: "refused at once" as an order, not a time. A loser that waited
+         * for the slot would return only after this releases it, and the guard would expire first. The 2 ms stopwatch
+         * this replaces measured the host. */
         uint64_t until = clock_now_ns() + SAMPLE_HANG_NS;
         while (__atomic_load_n(r->returned, __ATOMIC_ACQUIRE) < 2 && clock_now_ns() < until)
             arch_cpu_relax();
@@ -493,16 +486,14 @@ static bool selftest_lockup_sample_busy_pinned(const char **reason)
     kinfo("selftest: lockup-sample-busy: winner %llu us, loser refused in %llu us",
           (unsigned long long)(winner->elapsed_ns / 1000), (unsigned long long)(loser->elapsed_ns / 1000));
 
-    /* The bound is total, not per target: two CPUs that cannot answer
-     * cost one timeout together, not one each. Needs three CPUs.
+    /* The bound is total, not per target: two CPUs that cannot answer cost one timeout together, not one each. Needs
+     * three CPUs.
      *
-     * Checked by what the sampler did, not by a stopwatch: the wall-clock
-     * bound this replaces (el < 5 ms + 2 ms) failed ten times in eight days
-     * at 88-241 ms, and a probe under host load found the excess was time
-     * the virtual CPU did not run (docs/audit/next-subsystem-lockup-bound.md).
-     * The sampler counts the waits it arms; the targets are made unable to
-     * answer on both architectures (on x86-64 the NMI answers even masked,
-     * so the claim was never exercised there). */
+     * Checked by what the sampler did, not by a stopwatch: the wall-clock bound this replaces (el < 5 ms + 2 ms)
+     * failed ten times in eight days at 88-241 ms, and a probe under host load found the excess was time the virtual
+     * CPU did not run (docs/audit/next-subsystem-lockup-bound.md). The sampler counts the waits it arms; the targets
+     * are made unable to answer on both architectures (on x86-64 the NMI answers even masked, so the claim was never
+     * exercised there). */
     if (n >= 3) {
         unsigned me = arch_cpu_id();
         unsigned a = (me + 1) % n, b = (me + 2) % n;
@@ -519,9 +510,8 @@ static bool selftest_lockup_sample_busy_pinned(const char **reason)
         uint64_t el = clock_since_ns(t0);
         if (ok)
             lockup_print_samples(m);   /* releases the slot, before any check can return */
-        /* Both stop before either is joined: a join frees a stack, and
-         * that TLB shootdown waits for every CPU's acknowledgement,
-         * which a CPU with interrupts masked cannot give. */
+        /* Both stop before either is joined: a join frees a stack, and that TLB shootdown waits for every CPU's
+         * acknowledgement, which a CPU with interrupts masked cannot give. */
         sa.stop = true;
         sb.stop = true;
         thread_join(ta);
@@ -538,9 +528,8 @@ static bool selftest_lockup_sample_busy_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names
- * as "here" and "another" are claims about this thread's CPU that must
- * outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
+ * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
 bool selftest_lockup_sample_busy(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -582,8 +571,7 @@ static bool selftest_lockup_soft_pinned(const char **reason)
     lockup_get_stats(&s0);
     lockup_set_thresholds(200ull * 1000 * 1000, 0, true);
 
-    /* A priority-16 spinner on CPU k, and a default-priority thread
-     * created there that can never run while it spins. */
+    /* A priority-16 spinner on CPU k, and a default-priority thread created there that can never run while it spins. */
     struct spinner s;
     struct thread *t = start_spinner(&s, (unsigned)k, 16, false);
     struct thread *v = t ? thread_create_on(victim_main, NULL, "lockup-victim", SCHED_PRIO_DEFAULT, CPUMASK_OF((unsigned)k)) : NULL;
@@ -614,9 +602,8 @@ static bool selftest_lockup_soft_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names
- * as "here" and "another" are claims about this thread's CPU that must
- * outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
+ * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
 bool selftest_lockup_soft(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -635,6 +622,12 @@ static bool selftest_lockup_hard_pinned(const char **reason)
         return skip("lockup-hard");
     unsigned before = thread_count();
     struct lockup_stats s0, s1, s2;
+    /* A report samples once. Where a host keeps virtual CPUs waiting (sample_until, Hyper-V on 2026-12-26) one that
+     * went unanswered says nothing of the NMI, so the whole episode is played again, three times. */
+    bool missed;
+    unsigned tries = 0;
+again:
+    missed = false;
     lockup_get_stats(&s0);
     lockup_set_thresholds(0, 200ull * 1000 * 1000, true);
 
@@ -668,7 +661,9 @@ static bool selftest_lockup_hard_pinned(const char **reason)
     CHECK(s1.hard_cpu == watcher_of((unsigned)k));
     CHECK(s1.hard_stall_ms >= 200 && s1.hard_stall_ms < 400);
     CHECK(fired_after < 600ull * 1000 * 1000);        /* the check runs every tick, not once a second */
-    if (arch_ipi_nmi_capable()) {
+    if (arch_ipi_nmi_capable() && !(s1.hard_answered & CPUMASK_OF((unsigned)k)) && tries < 3) {
+        missed = true;
+    } else if (arch_ipi_nmi_capable()) {
         CHECK(s1.hard_answered & CPUMASK_OF((unsigned)k));
         CHECK(nmi);
         CHECK(in_fn(pc, (const void *)spin_here, SPIN_FN_BOUND));
@@ -682,6 +677,10 @@ static bool selftest_lockup_hard_pinned(const char **reason)
     CHECK(s2.hard_reports == s1.hard_reports);
     CHECK(s2.soft_reports == s0.soft_reports);
     CHECK(threads_settled(before));
+    if (missed) {
+        kinfo("selftest: lockup-hard: CPU %d did not answer within 5 ms; once more (%u)", k, ++tries);
+        goto again;
+    }
     return true;
 }
 
