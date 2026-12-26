@@ -1,9 +1,7 @@
 /*
- * lockuptest.c - Self-tests of the lockup unit (docs/kernel/diagnostics/
- * testing.md, "Lockups"): a spinner in a known function on a known CPU,
- * whose sampled program counter must lie in that function; the same
- * with interrupts masked, with the outcome stated per architecture; the
- * single-reporter rule; the two detectors against a lowered threshold;
+ * lockuptest.c - Self-tests of the lockup unit (docs/kernel/diagnostics/testing.md, "Lockups"): a spinner in a known
+ * function on a known CPU, whose sampled program counter must lie in that function; the same with interrupts masked,
+ * with the outcome stated per architecture; the single-reporter rule; the two detectors against a lowered threshold;
  * and the quiet control that must report nothing.
  */
 
@@ -34,23 +32,17 @@
 #define STR(x)  STR_(x)
 
 /*
- * "Every thread this test made is gone" is an EVENTUAL condition, and
- * asserting it the instant a join returns was wrong.
- * `thread_join` returns on the exiting thread's `complete(&self->exited)`;
- * the count falls in `thread_unregister`, which runs from the LAST
- * `thread_put` -- and the exiting thread's own reference is dropped by
- * the reaper after it has switched away (kernel/scheduler/thread.c). So
- * between a join returning and the count falling there is a window the
- * implementation genuinely has, and six checks here had no allowance for
- * it. It fired for the first time on 2026-09-20, on the branch that put
- * a thread-creating self-test immediately before these
- * (`virtio-remove-inflight`), which is a change of timing and not of
- * mechanism: the window was always there.
+ * "Every thread this test made is gone" is an EVENTUAL condition, and asserting it the instant a join returns was
+ * wrong. `thread_join` returns on the exiting thread's `complete(&self->exited)`; the count falls in
+ * `thread_unregister`, which runs from the LAST `thread_put` -- and the exiting thread's own reference is dropped by
+ * the reaper after it has switched away (kernel/scheduler/thread.c). So between a join returning and the count
+ * falling there is a window the implementation genuinely has, and six checks here had no allowance for it. It fired
+ * for the first time on 2026-09-20, on the branch that put a thread-creating self-test immediately before these
+ * (`virtio-remove-inflight`), which is a change of timing and not of mechanism: the window was always there.
  *
- * Waiting for the condition is no weaker than asserting it -- the bound
- * is finite, so a test that really leaks a thread still fails -- and it
- * is the repair `docs/testing/flakes.md` prescribes for this shape,
- * already made once for `lxtest`'s tgkill-after-join.
+ * Waiting for the condition is no weaker than asserting it -- the bound is finite, so a test that really leaks a
+ * thread still fails -- and it is the repair `docs/testing/flakes.md` prescribes for this shape, already made once
+ * for `lxtest`'s tgkill-after-join.
  */
 static bool threads_settled(unsigned before)
 {
@@ -63,9 +55,8 @@ static bool threads_settled(unsigned before)
     return true;
 }
 
-/* The spinner is a dozen instructions at -O1 on either architecture; a
- * compile that grew it past this bound fails the range check loudly
- * rather than letting a wrong PC pass. */
+/* The spinner is a dozen instructions at -O1 on either architecture; a compile that grew it past this bound fails the
+ * range check loudly rather than letting a wrong PC pass. */
 #define SPIN_FN_BOUND 128u
 
 struct spinner {
@@ -81,9 +72,8 @@ struct spinner {
  * the CPU is inside it names that function, not this one. */
 static __noinline void spin_here(struct spinner *s)
 {
-    /* Record the exact address this call returns to in spinner_main. That
-     * one address marks the spinner's frame on any sampled stack, with no
-     * reliance on a function-size bound. */
+    /* Record the exact address this call returns to in spinner_main. That one address marks the spinner's frame on
+     * any sampled stack, with no reliance on a function-size bound. */
     s->ret = (uintptr_t)__builtin_return_address(0);
     s->running = true;
     while (!s->stop)
@@ -110,11 +100,10 @@ static bool in_fn(uintptr_t pc, const void *fn, unsigned bound)
     return pc >= (uintptr_t)fn && pc < (uintptr_t)fn + bound;
 }
 
-/* A masked spinner's CPU cannot take a TLB shootdown's IPI, so none may be
- * in flight: the reaper freeing the stack of a thread joined just before
- * (this test's racers, the test before's spinner) did one on CPU 0 while
- * the next spinner waited behind it, and the shootdown's deadline panicked
- * (docs/testing/flakes.md, the TLB shootdown deadline, 2026-10-31). */
+/* A masked spinner's CPU cannot take a TLB shootdown's IPI, so none may be in flight: the reaper freeing the stack of
+ * a thread joined just before (this test's racers, the test before's spinner) did one on CPU 0 while the next spinner
+ * waited behind it, and the shootdown's deadline panicked (docs/testing/flakes.md, the TLB shootdown deadline,
+ * 2026-10-31). */
 static struct thread *start_spinner(struct spinner *s, unsigned cpu, int prio, bool masked)
 {
     for (uint64_t end = clock_now_ns() + 2000000000ull; masked && !thread_reaper_idle() && clock_now_ns() < end;)
@@ -216,15 +205,12 @@ static bool selftest_lockup_sample_pinned(const char **reason)
     CHECK(m & CPUMASK_OF((unsigned)k));
     CHECK(own);
     CHECK(depth >= 2);
-    /* The spinner's own frame is on the sampled stack, whether the sample
-     * caught it in its loop or inside an interrupt. spin_here records the
-     * exact address it returns to in spinner_main; either the leaf is in
-     * spin_here with that return just above it (uninterrupted), or the leaf
-     * is elsewhere and that return appears below it (interrupted -- on
-     * x86-64 an NMI can sample the spinner while an ordinary interrupt runs
-     * on its CPU, and the leaf is then the handler's). Neither cares what
-     * the leaf is; a sample that named the wrong CPU, or reached a stack
-     * without the spinner's frame, still fails. */
+    /* The spinner's own frame is on the sampled stack, whether the sample caught it in its loop or inside an
+     * interrupt. spin_here records the exact address it returns to in spinner_main; either the leaf is in spin_here
+     * with that return just above it (uninterrupted), or the leaf is elsewhere and that return appears below it
+     * (interrupted -- on x86-64 an NMI can sample the spinner while an ordinary interrupt runs on its CPU, and the
+     * leaf is then the handler's). Neither cares what the leaf is; a sample that named the wrong CPU, or reached a
+     * stack without the spinner's frame, still fails. */
     {
         uintptr_t ret = s.ret;
         bool ret_below = false;
@@ -239,9 +225,8 @@ static bool selftest_lockup_sample_pinned(const char **reason)
     return true;
 }
 
-/* Pinned to the CPU it starts on for the whole test: the CPUs it names
- * as "here" and "another" are claims about this thread's CPU that must
- * outlive its sleeps (S25). The pin is the affinity the check honours. */
+/* Pinned to the CPU it starts on for the whole test: the CPUs it names as "here" and "another" are claims about this
+ * thread's CPU that must outlive its sleeps (S25). The pin is the affinity the check honours. */
 bool selftest_lockup_sample(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -263,10 +248,9 @@ struct skewcheck {
 };
 
 /*
- * Pinned away from the skewed CPU on purpose: the whole question is what
- * a *different* CPU's clock makes of that CPU's timestamp, and a checker
- * that happened to run on the victim would read the same skewed clock
- * and see nothing wrong.
+ * Pinned away from the skewed CPU on purpose: the whole question is what a *different* CPU's clock makes of that
+ * CPU's timestamp, and a checker that happened to run on the victim would read the same skewed clock and see nothing
+ * wrong.
  */
 static void skewcheck_main(void *arg)
 {
@@ -282,15 +266,12 @@ static void skewcheck_main(void *arg)
 /*
  * The operator's one diagnostic, on a machine whose CPUs disagree.
  *
- * `lockup_print_samples` prints each CPU's "last tick N ms ago" from a
- * timestamp that CPU wrote and this one reads. With a plain subtraction
- * a CPU whose clock runs ahead makes that N about 584 years -- in the
- * one report somebody reads while the machine is wedged, next to the
- * numbers they are trying to act on.
+ * `lockup_print_samples` prints each CPU's "last tick N ms ago" from a timestamp that CPU wrote and this one reads.
+ * With a plain subtraction a CPU whose clock runs ahead makes that N about 584 years -- in the one report somebody
+ * reads while the machine is wedged, next to the numbers they are trying to act on.
  *
- * The real print path is run here, not just the arithmetic: a version of
- * this that only checked `clock_since_ns` would pass while the report
- * itself still computed the age some other way.
+ * The real print path is run here, not just the arithmetic: a version of this that only checked `clock_since_ns`
+ * would pass while the report itself still computed the age some other way.
  */
 static bool selftest_lockup_report_skew_pinned(const char **reason)
 {
