@@ -1262,11 +1262,20 @@ had changed. `renew` then has the chip seal the kept bytes for what was started 
 upgrade, or a new command line, asks once. It is also why the bytes are kept:
 without them every such change would need `enroll` and a new slot.
 
+**Enrolling again** draws new bytes, and the old ones do until all of the new is in its
+place. The chip seals them before anything is written. They go to `/etc/cosmo-tpm.key.new`,
+then the slot is written, then `\cosmo.tpm`, and then the file takes the old one's name.
+Where `\cosmo.tpm` can't be written the old slot is put back. If the machine stops in
+between, the next start asks for the passphrase, and `renew` finds in one of the two
+files the bytes that open the slot, and finishes: `\cosmo.tpm` ends in the salt of the slot
+that it is for, so an old one is known.
+
 **The slot** is a passphrase's by its kind, with the least cost Argon2id has (one pass over
-8 KiB), so the pool's format does not change and every kernel and tool that reads version
-14 reads it. The secret has 256 bits, so there is nothing to guess. That cost is also how
-the slot is known: `cosmo-key list` calls it the TPM's, `add` and `change` refuse so low
-a cost, and it does not count as a passphrase when the last one is to be removed.
+8 KiB for each lane), so the pool's format does not change and every kernel and tool that reads
+version 14 reads it. The secret has 256 bits, so there is nothing to guess. It is known by its
+two lanes, since every slot that `cosmo-key` and `cosmo-install` make has one: `cosmo-key
+list` calls it the TPM's, and it does not count as a passphrase when the last one is to be
+removed.
 
 **Which registers.**
 

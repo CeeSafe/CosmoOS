@@ -17,8 +17,11 @@ swtpm is the chip, one for the whole test, as a machine has one.
             gets nothing, since init closed register 11 before the shell;
   changed   the disk with another command line, signed again: the passphrase is asked for, once,
   again     and then it starts by itself;
+  unwritable  with a \\cosmo.tpm that enroll can't write over: it says so, and the slot is as it was;
+  kept      so that with the old file the root opens as before;
   no-chip   the disk in a machine with no TPM: the passphrase is asked for;
-  removed   the slot removed (on the boot before): the passphrase is asked for, and nothing said of a TPM;
+  removed   the slot removed (on the boot before), and the passphrase's given the least cost there is: it is
+            asked for, and nothing said of a TPM;
   signed    the disk under firmware with Secure Boot on, and enrolled again: now the signer counts,
   upgraded  so that yet another command line, properly signed, changes nothing;
   unsigned  and the firmware without Secure Boot does: the passphrase is asked for.
@@ -50,6 +53,7 @@ from tpm_test import firmware as chips_firmware  # noqa: E402
 DEVICE = {"x86_64": "tpm-crb", "aarch64": "tpm-tis-device"}
 DISK_MIB = 512
 CMDLINE = "::/cosmo/cmdline"
+SECRET = "::/cosmo.tpm"
 OPENED = r"^cosmo-tpm: unlocked with slot 1, which the TPM keeps\r?$"
 CHANGED = r"^cosmo-tpm: changed since the TPM was given the key: the command line, the kernel, the boot archive or the manifest; asking for a passphrase\r?$"
 CLOSED = r"^cosmo-tpm: the TPM gives nothing more until the next start; asking for a passphrase\r?$"
@@ -179,10 +183,28 @@ def main():
         need(b.text(), CHANGED, "the changed command line")
         need(b.text(), SEALED, "the key sealed again")
 
+    def keeps(b, what):
+        """The secret's one file in /etc."""
+        need(b.run("echo /etc/cosmo-tpm.key*"), r"^/etc/cosmo-tpm\.key\r?$", what)
+
+    def unwritable(b):
+        need(b.text(), r"^cosmo-tpm: no \\cosmo\.tpm on the ESP; asking for a passphrase\r?$", "a file that is not the TPM's")
+        need(enroll(b, PASS1, 1), r"^cosmo-tpm: \\cosmo\.tpm could not be written to the ESP\r?$", "why")
+        keeps(b, "the secret of a slot that was taken back")
+
+    def stopped(b):
+        """As if the machine had stopped after the slot, and before the new secret had its place."""
+        alone(b)
+        b.run("mv /etc/cosmo-tpm.key /etc/cosmo-tpm.key.new")
+
     def no_chip(b):
         need(b.text(), r"^cosmo-tpm: this machine has no TPM that the kernel can reach; asking for a passphrase\r?$", "no chip")
+        keeps(b, "the secret whose place was not taken")
         out = converse(b, "cosmo-key remove 1", [("a passphrase for cosmo-root: ", PASS1)], "cosmo-key remove 1")
         need(out + b.run("echo remove=$?"), r"^remove=0\r?$", "cosmo-key remove 1")
+        out = converse(b, "cosmo-key change --memory 8", [("current passphrase for cosmo-root: ", PASS1), ("new passphrase: ", PASS1),
+                       ("new passphrase again: ", PASS1)], "cosmo-key change")
+        need(out + b.run("echo change=$?"), r"^change=0\r?$", "cosmo-key change")
 
     def removed(b):
         if re.search(r"^cosmo-tpm: ", b.text(), re.M):
@@ -220,6 +242,11 @@ def main():
         another_command_line(b" more=1")
         run(args, "changed", [disk], changed, [PASS1])
         run(args, "again", [disk], alone)
+        kept = mkmanifest.esp_get(disk, SECRET)
+        mkmanifest.esp_put(disk, SECRET, kept[:-1])
+        run(args, "unwritable", [disk], unwritable, [PASS1])
+        mkmanifest.esp_put(disk, SECRET, kept)
+        run(args, "kept", [disk], stopped)
         run(args, "no-chip", [disk], no_chip, [PASS1], chip=False)
         run(args, "removed", [disk], removed, [PASS1])
         if pair is None:

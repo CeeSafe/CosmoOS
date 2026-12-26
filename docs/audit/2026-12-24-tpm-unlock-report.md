@@ -33,9 +33,18 @@ and also where there is no root to unlock. The pool's format does not change.
   used it for any other firmware too, so a disk booted once without Secure Boot could not be
   booted with it. There is one copy for each firmware now.
 
+## What the review found
+
+- The slot was known by its cost of 8 KiB, which `cosmo-key change --memory 8` could give a
+  passphrase's before: such a root would have asked for nothing and stayed closed. It is known
+  by its two lanes now, which no other slot has, and `--memory 8` is allowed as before.
+- Enrolling again wrote the new slot first, so a chip or an ESP that then failed left a root that
+  asked at every start. The chip seals before anything is written, and the old slot comes back
+  when the ESP fails. The boots `unwritable` and `kept` are that case.
+
 ## Validation
 
-- `make test-tpm-unlock`, twelve boots with swtpm, three of them for Secure Boot: pass on x86-64 (each 10 to
+- `make test-tpm-unlock`, fourteen boots with swtpm, three of them for Secure Boot: pass on x86-64 (each 10 to
   21 s) and ARM64 (14 to 21 s).
 - `tpm2.cee` on the host against swtpm: what was sealed comes back the same 20 times; with
   other registers named, after register 11 is extended, and with a byte of the sealed

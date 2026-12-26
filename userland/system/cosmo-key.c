@@ -49,7 +49,7 @@ static double now(void)
 }
 
 /* A slot that a passphrase opens, and not the TPM's secret. */
-static bool typed(const struct cosmo_keyslot *s) { return s->kind == COSMO_KEYSLOT_PASSPHRASE && s->m_cost_kib != KEYSLOT_M_TPM; }
+static bool typed(const struct cosmo_keyslot *s) { return s->kind == COSMO_KEYSLOT_PASSPHRASE && s->lanes != KEYSLOT_LANES_TPM; }
 
 /* A pool's name in what this prints: its label, or the device. */
 static void pool_name(const struct cosmo_fsctl_keyinfo *k, const char *dev, char *out, size_t n)
@@ -420,7 +420,7 @@ int main(int argc, char **argv)
             else
                 return usage();
         }
-        if (t < 1 || m <= KEYSLOT_M_TPM)
+        if (t < 1 || m < 8 * KEYSLOT_LANES_DEFAULT)
             return usage();
         return add_or_change(strcmp(cmd, "change") == 0, path, t, m);
     }
