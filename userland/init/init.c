@@ -6740,11 +6740,12 @@ static void esp_check(void)
         (void)waitpid(pid, &rc, 0);
 }
 
-static void boot_complete(void)
+static void boot_complete(bool disk_root)
 {
-    /* The loader may start nothing older from now on (docs/boot/design.md, "Older systems"). */
+    /* The loader may start nothing older from now on (docs/boot/design.md, "Older systems"); a live system says no such thing. */
     const char *done[] = { "cosmo-done", NULL };
-    run_and_wait("cosmo-done", "/sbin/cosmo-done", done, false);
+    if (disk_root)
+        run_and_wait("cosmo-done", "/sbin/cosmo-done", done, false);
     int fd = open("/dev/fsctl", O_RDWR);
     if (fd < 0)
         return;
@@ -6885,7 +6886,7 @@ int main(int argc, char **argv)
         printf("init: rc exited with status %d\n", status);
         fflush(stdout);
         if (status == 0 && kept) {
-            boot_complete();
+            boot_complete(disk_root);
             pkg_undone_prune();
         }
     }

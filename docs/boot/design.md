@@ -244,7 +244,8 @@ The sysctl `kernel.security_version` is the running kernel's.
 `CosmoFloor` of CosmoOS's own GUID, which only boot services can read or write: no program
 of a running system reaches it, root's neither. A variable of that name which running systems
 can write was made by one of them before there was a floor: it counts for nothing, and is
-deleted, or it would keep this one from being made. Once the three files are checked,
+deleted, or it would keep this one from being made. When the firmware answers a read with
+an error, other than that there is no variable, nothing starts: there may be a floor. Once the three files are checked,
 `start_floor` (`boot/uefi/floor.cee`) gives up on a kernel below it, naming both numbers.
 
 **It goes up only behind a system that works.** When `/etc/rc` has ended well on a disk root,
@@ -260,7 +261,13 @@ kernel is below `\cosmo.ver` is refused before anything is written.
 **Modules.** The module ABI's number has the security version in its upper half, and the kernel
 takes only its own number: an older release's module, however well signed, is refused.
 
-**What it does not do.** A machine with Secure Boot off can be given another loader, which
+A live system, from a stick or because the disk's root could not be used, writes nothing: it is
+no system of this machine's.
+
+**What it does not do.** Only the loader can raise the floor, so it holds from the newer system's
+second start on. Until then `\cosmo.ver` keeps `cosmo-upgrade` from going back, but an older
+stick, or an older set that someone puts on the ESP, still starts: whoever wants the floor at
+once restarts once more. A machine with Secure Boot off can be given another loader, which
 looks at no floor. A signed loader from before the floor would do as well: none was ever
 released, and one's own is taken out with `dbx`. Restoring the firmware's settings may clear
 the variable. The first version is 0: nothing is refused until a release raises it.

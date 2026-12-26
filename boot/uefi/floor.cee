@@ -41,6 +41,10 @@ extern "C" {
     const VIOLATION: u64 = 0x800000000000001A;
     @cvalue("EFI_NOT_FOUND")
     const NOT_FOUND: u64 = 0x800000000000000E;
+    @cvalue("EFI_BUFFER_TOO_SMALL")
+    const TOO_LONG: u64 = 0x8000000000000005;
+    @cvalue("EFI_UNSUPPORTED")
+    const UNSUPPORTED: u64 = 0x8000000000000003;
 }
 
 /// EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS, and not RUNTIME_ACCESS.
@@ -103,11 +107,14 @@ unsafe fn startFloor(version: u32) {
     let st = calls.GetVariable(
         variable, vendor, borrow mut kept as *mut u32, borrow mut size as *mut u64, borrow mut floor as *mut u32 as *mut void,
     );
-    if (st != 0 || size != 4 || kept != KEPT) {
+    if (st == TOO_LONG || st == 0 && (size != 4 || kept != KEPT)) { // nothing that this function wrote
         floor = 0;
-        if (st != NOT_FOUND) {
-            let _ = calls.SetVariable(variable, vendor, 0, 0, 0 as *mut void); // no access at all deletes it
-        }
+        let _ = calls.SetVariable(variable, vendor, 0, 0, 0 as *mut void); // no access at all deletes it
+    } else if (st == NOT_FOUND || st == UNSUPPORTED) {
+        floor = 0;
+    } else if (st != 0) { // there may be one: a floor that is not known is no reason to start what it would refuse
+        die("verified boot: the lowest security version that this machine starts could not be read\0".ptr as *CChar, st);
+        return;
     }
     if (version < floor) {
         say("verified boot: this system's security version is ", version, ", and this machine starts none below ", floor,

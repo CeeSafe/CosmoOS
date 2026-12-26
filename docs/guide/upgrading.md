@@ -314,8 +314,9 @@ format 11 at most (`no boot environment: ...`).
 
 Now and then a release closes a hole in verified boot itself. Such a release has a higher
 *security version* than those before it (`sysctl kernel.security_version`), and once it has
-started well on a computer, that computer starts nothing with a lower one. Otherwise anyone
-who can write to the disk could bring the hole back. `cosmo-upgrade` then refuses the older
+started well on a computer, that computer starts nothing with a lower one from the next
+start on: restart once more after such an upgrade. Otherwise anyone who can write to the disk
+could bring the hole back. `cosmo-upgrade` then refuses the older
 release:
 
 ```text

@@ -7,6 +7,7 @@ One variable store for every boot, as one machine has. A kernel's security versi
 "another release" is the same kernel with another number there, and the manifest signed again.
 
   install   the image as it was built installs itself on a blank disk;
+  stick     the live image with security version 3 boots, and says nothing on its ESP: it is no system of this machine's;
   newer     the disk with security version 2 boots, and only then says so on its ESP: nothing is refused yet. Before that
             the store got a floor of 9 as a running system can make one: it counts for nothing, and goes;
   raised    its next start raises the floor to 2. cosmo-upgrade then refuses a properly signed set of the older version
@@ -131,6 +132,9 @@ def main():
         dev = dev_by_size(b.run("cosmo-install --list"), DISK_MIB, "the disk")
         need(b.status(f"cosmo-install {dev}", "install"), r"^install=0\r?$", "cosmo-install")
 
+    def stick(b):
+        need(b.run("sysctl kernel.security_version"), r"^kernel\.security_version = 3\r?$", "the version")
+
     def newer(b):
         if re.search(r"^verified boot: .*security version", b.text(), re.M):
             raise Fail("the loader spoke of security versions before one completed a boot")
@@ -153,6 +157,11 @@ def main():
         boots("install", [live, disk], install)
         if kept_version(disk) != 0 or kept_version(live) != 0:
             raise Fail("version 0 was written down")
+        release(live, 3)
+        boots("stick", [live], stick)
+        if kept_version(live) != 0:
+            raise Fail("a live system says that it completed a boot")
+        release(live, 0)
         release(disk, 2)
         efivars.add(variables, variables, efivars.variable("CosmoFloor", FLOOR, struct.pack("<I", 9), 0x07))
         boots("newer", [disk], newer)

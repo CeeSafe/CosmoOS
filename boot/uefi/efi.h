@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(EFI_OF_A_TEST)   /* its functions are called as its own */
 #define EFIAPI __attribute__((ms_abi))
 #else
 #define EFIAPI

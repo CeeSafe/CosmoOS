@@ -23,6 +23,7 @@ unsigned code in, or a signed system be started with it.
 - `make test-floor`, six starts of one machine: pass on both processors. In between the store
   gets a `CosmoFloor` of 9 such as a running system can make: it neither refuses anything nor
   keeps the floor from going up.
+- `test_floor` on the host: every state of the variable, with every version, and a firmware that fails.
 - `test_kernel_elf`, `test_upgrade_parts` on the host.
 
 - Whole boots with four CPUs under QEMU: x86-64 241.1 s, ARM64 320.3 s, with the time limits of the self-tests and of the boot doubled, because the host had become slower. CI has the usual limits.
