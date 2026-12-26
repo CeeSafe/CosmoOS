@@ -37,8 +37,11 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      with the host key sshd made, so the host's known_hosts still holds. A
      key login, an exit status, a login shell on a terminal, a forward
      refused, `scp` of 2000000 bytes both ways and an `sftp` batch (its own
-     sftp server), and the target's own ssh over loopback; then the package
-     removed and dropbear back on port 22.
+     sftp server), and the target's own ssh over loopback. Then its own
+     rsync, turned on in its configuration: each rsync the host has (rsync,
+     and macOS's openrsync) copies a tree there and back three times, with
+     changes, `--delete` and `-z` between, and it is the same each time.
+     Then the package removed and dropbear back on port 22.
   q. `pkg install sqlite`; a database in write-ahead-log mode with an index
      and a full-text table, ten thousand rows written in one transaction,
      read back by a second process, and found sound (`integrity_check`).
@@ -68,6 +71,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import struct
 import subprocess
@@ -526,11 +530,105 @@ def stage_openssh(work, b, results, port):
                    f"to its own sshd over loopback")
 
 
+def host_rsyncs():
+    """Each rsync this host has, with what it calls itself: (path, "rsync 3.5.1") or (path, "openrsync")."""
+    found, seen = [], set()
+    for path in (shutil.which("rsync"), "/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "/usr/bin/rsync"):
+        if not path or not os.path.exists(path) or os.path.realpath(path) in seen:
+            continue
+        seen.add(os.path.realpath(path))
+        said = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        said = (said.stdout + said.stderr).decode(errors="replace")
+        version = re.search(r"version (\d[\w.]*)", said.split("\n")[0])
+        found.append((path, "openrsync" if "openrsync" in said else f"rsync {version.group(1) if version else '?'}"))
+    return found
+
+
+def tree_of(d):
+    """Every name under d, with what it is: a link's target, a folder's mode, a file's mode, time and bytes."""
+    found = {}
+    for top, dirs, files in os.walk(d):
+        for n in dirs + files:
+            q = os.path.join(top, n)
+            k = os.path.relpath(q, d)
+            if os.path.islink(q):
+                found[k] = ("link", os.readlink(q))
+            elif os.path.isdir(q):
+                found[k] = ("folder", os.stat(q).st_mode)
+            else:
+                found[k] = ("file", os.stat(q).st_mode, int(os.stat(q).st_mtime), open(q, "rb").read())
+    return found
+
+
+def ceessh_rsync(work, b, port, until):
+    """ceesshd's own rsync, with each rsync of the host: a tree there and back three times. Returns the clients' names.
+
+    The server walks a path one directory at a time, each opened with O_PATH (CeeSafe's library, where there is no
+    openat2): the Linux personality refused that flag until 2026-12-26, and the upload ended at `/`."""
+    tools = host_rsyncs()
+    if not tools:
+        raise Fail("ceessh's rsync: this host has no rsync to copy with (ci/Dockerfile has one; "
+                   "docs/guide/installing.md)")
+    out = b.status("printf 'Subsystem rsync internal-rsync\\n' >> /etc/ssh/ceesshd_config; "
+                   "svc stop ceesshd; svc start ceesshd", "crs")
+    need(out, r"^crs=0$", "svc start ceesshd with its rsync on")
+    until("SSH-2.0-OpenSSH.compatible_ceessh_", "a restart with rsync on")
+    ssh_wait(work, port, strict=True)
+    remote = shlex.join(ssh_base(work, port, True)[:-1])
+    for at, (tool, who) in enumerate(tools):
+
+        def rs(*args):
+            p = subprocess.run([tool, "-e", remote, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
+            if p.returncode != 0:
+                raise Fail(f"{who} {' '.join(args)}: status {p.returncode}: "
+                           f"{(p.stdout + p.stderr).decode(errors='replace')[-900:]}")
+            return p.stdout.decode(errors="replace")
+
+        src, there = os.path.join(work, f"rs-{at}"), f"root@127.0.0.1:/root/rs-{at}/"
+        for i in range(60):
+            os.makedirs(os.path.join(src, f"d{i % 7}", "deep"), exist_ok=True)
+            with open(os.path.join(src, f"d{i % 7}", "deep" if i % 2 else ".", f"f{i}"), "wb") as f:
+                f.write(os.urandom(i * 91))
+        with open(os.path.join(src, "big"), "wb") as f:
+            f.write(os.urandom(3000000))
+        os.chmod(os.path.join(src, "d1", "f8"), 0o600)
+        os.symlink("d1/f8", os.path.join(src, "link"))
+
+        def both(n, *args):
+            rs("-a", *args, src + "/", there)
+            back = os.path.join(work, f"rs-{at}-{n}")
+            rs("-a", there, back + "/")
+            a, z = tree_of(src), tree_of(back)
+            if a != z:
+                raise Fail(f"{who}, round {n}: what came back is not what was sent: "
+                           f"{sorted(k for k in a.keys() | z.keys() if a.get(k) != z.get(k))[:9]}")
+            # Nothing is left to do, by the files' sums too.
+            left = rs("-a", "-n", "-i", "-c", "--delete", src + "/", there)
+            if left.strip():
+                raise Fail(f"{who}, round {n}: still to do after the copy: {left[-400:]!r}")
+
+        both(1)
+        with open(os.path.join(src, "big"), "r+b") as f:
+            f.seek(1234567)
+            f.write(b"changed")
+        os.remove(os.path.join(src, "d2", "deep", "f9"))
+        shutil.rmtree(os.path.join(src, "d3"))
+        with open(os.path.join(src, "new"), "wb") as f:
+            f.write(b"new" * 5000)
+        both(2, "--delete")
+        with open(os.path.join(src, "big"), "ab") as f:
+            f.write(b"more " * 40000)
+        both(3, "-z")
+        out = b.status(f"test ! -e /root/rs-{at}/d3 && test -f /root/rs-{at}/new && rm -r /root/rs-{at}", "crm")
+        need(out, r"^crm=0$", f"what --delete took is gone there, and the tree removed ({who})")
+    return " and ".join(who for _, who in tools)
+
+
 def stage_ceessh(work, b, results, port):
-    """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp and sftp; and back."""
+    """t: ceesshd in sshd's place, with its host key; a login, its status, a terminal, scp, sftp and rsync; and back."""
     out = b.status("pkg install ceessh", "cinst")
     need(out, r"^cinst=0$", "pkg install ceessh")
-    need(out, r"^pkg: installing ceessh-0\.1\.5 \(\d+ files?\)$", "ceessh installed")
+    need(out, r"^pkg: installing ceessh-0\.1\.6 \(\d+ files?\)$", "ceessh installed")
     out = b.status("svc start ceesshd", "cstart")
     need(out, r"^cstart=0$", "svc start ceesshd")
 
@@ -612,6 +710,7 @@ def stage_ceessh(work, b, results, port):
     out = b.status(f"timeout 90 ssh {loop} root@127.0.0.1 'echo cee-loop; id -u'", "cloop")
     need(out, r"^cloop=0$", "the target's ssh to its own ceesshd")
     need(out, r"^cee-loop$", "the target's ssh to its own ceesshd ran the command")
+    copied = ceessh_rsync(work, b, port, until)
     # And back to dropbear.
     out = b.status("svc stop ceesshd && pkg remove ceessh && svc start dropbear", "cback")
     need(out, r"^cback=0$", "ceessh removed and dropbear started")
@@ -621,7 +720,8 @@ def stage_ceessh(work, b, results, port):
                    f"and back byte for byte; 24000000 bytes to a program, intact ({len(adjusts)} window adjustments, the "
                    f"largest {max(adjusts, default=0)}); an endless program ended {cut:.1f} s after its reader went away; "
                    f"sftp's mkdir, rename, chmod, symlink, ls, df and rm; the target's own ssh over "
-                   f"loopback; removed, and dropbear back on port 22")
+                   f"loopback; its own rsync with {copied}: a tree there and back three times, the same; removed, and "
+                   f"dropbear back on port 22")
 
 
 def stage_ports(args, results, inst):
