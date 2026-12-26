@@ -44,6 +44,7 @@ extern "C" {
     fn vfs_umount2(path: *CChar, flags: u32) -> i32;
     fn vfs_mount_count() -> u32;
     fn vfs_vnode_count() -> u32;
+    fn disk_nodes_settle();
     fn vfs_mount_acquire(id: u64, out: *mut *mut mount) -> i32;
     fn vfs_mount_release(mnt: *mut mount);
     fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
@@ -552,6 +553,7 @@ unsafe fn selftestVfsPutRace(reason: *mut *CChar) -> bool {
         return true;
     }
     let racers = if (ncpu - 1 > 8) 8 else ncpu - 1;
+    disk_nodes_settle(); // a disk's node in /dev comes and goes a moment after the disk
     let vnodes0 = vfs_vnode_count();
     var rootv = 0 as *mut vnode;
     if (!(vfs_lookup(0 as *mut vnode, c("/\0"), borrow mut rootv as *mut *mut vnode) == 0)) {
@@ -622,6 +624,7 @@ unsafe fn selftestVfsPutRace(reason: *mut *CChar) -> bool {
     }
     vnode_put(rootv);
     // Every vnode was released exactly once and left the hash: the census is back where it started.
+    disk_nodes_settle();
     if (!(vfs_vnode_count() == vnodes0)) {
         return failed(reason, "check failed: vfs_vnode_count() == vnodes0 at line 588\0");
     }

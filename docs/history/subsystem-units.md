@@ -5247,3 +5247,7 @@ See the [history index](README.md).
     A page takes an eighth of the time to clear or to copy.
   - `tests/host/test_string.c`.
   - Backlog MEM-17. Report: `docs/audit/2026-12-26-word-copies-report.md`.
+- **The tests wait for the disks' nodes before they count** (2026-12-26, `vnode-count`):
+  - `cosmofs-replay` and three more self-tests counted vnodes while `/dev` could still have,
+    or lack, the node of a disk that had just come or gone.
+  - `tools/vnode-count-probe.py`. Backlog TEST-38. Report: `docs/audit/2026-12-26-vnode-count-report.md`.
