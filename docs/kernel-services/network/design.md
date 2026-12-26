@@ -858,7 +858,11 @@ program asks by `ksock_info_setopt`, a bit each in `struct net_use`'s `wants`:
   error for a datagram whose ports it guessed. `ksock_recv_info` with
   `MSG_ERRQUEUE`'s bit takes the oldest and never waits; the pending error goes
   with the last of them, unless another came meanwhile (`ksock_error_delivered`'s
-  token). A socket with one waiting is ready with `IO_ERROR`.
+  token). A socket with one waiting is ready with `IO_ERROR`. The pending error and
+  the record are written together under the pcbs' lock (`sock_note_error`), the error
+  first, and `udp_recv_error` takes the record and the error's token under it: whoever
+  has seen one of the two finds the other. Before, a program that took the record at
+  once was told the error again.
 
 `compat/linux/lxcmsg.cee` writes all this as Linux's control messages. A native
 program is refused the options: nothing would tell it.

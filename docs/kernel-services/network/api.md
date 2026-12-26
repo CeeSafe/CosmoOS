@@ -879,7 +879,9 @@ value out of range is `-EINVAL`. Nothing is taken and then ignored.
 **`void sock_wake(s)`, `void sock_set_error(s, err)`** Protocol side,
 any context: wake all waiters (and record `err`, atomically — see
 `ksock_error` and N21). `sock_set_error`'s callers today are
-`udp_error_notify`'s ICMP path and the self-tests. **`unsigned
+netlink's overflow and the self-tests. **`void sock_note_error(s, err)`** records
+without waking, for a caller that holds its protocol's lock and wakes after it:
+`udp_error_notify`'s ICMP path. **`unsigned
 socket_count(void)`** live sockets (tests check for leaks).
 
 `ksock_create_netlink(protocol, uid, out)` makes a netlink socket for the Linux

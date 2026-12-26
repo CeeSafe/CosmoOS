@@ -161,6 +161,19 @@ fn unreachDelivered(room: borrow mut StatsRoom) -> u64 {
     }
 }
 
+/// Whether exactly `want` have been delivered: the count goes up a moment after the socket has its error, so it is given
+/// half a second to come that far.
+/// Safety: from a thread that may sleep.
+unsafe fn deliveredIs(room: borrow mut StatsRoom, want: u64) -> bool {
+    let deadline = clock_now_ns() + 500000000;
+    var n = unreachDelivered(mut room);
+    while (n < want && clock_now_ns() < deadline) {
+        thread_sleep_ns(1000000);
+        n = unreachDelivered(mut room);
+    }
+    return n == want;
+}
+
 /// Put the socket in a slot, if any.
 /// Safety: the slot holds null or a socket of the test's.
 unsafe fn putSlot(s: *mut socket) {
@@ -359,7 +372,7 @@ unsafe fn sockerrUdp(reason: *mut *CChar) -> bool {
     if (!pass) {
         return false;
     }
-    if (unreachDelivered(mut room) != d0 + 2) {
+    if (!deliveredIs(mut room, d0 + 2)) {
         return failed(reason, "check failed: net-sockerr-udp: two unreachables were delivered\0");
     }
     says(
@@ -477,7 +490,7 @@ unsafe fn sockerrSpoof(reason: *mut *CChar) -> bool {
     if (!pass) {
         return false;
     }
-    if (unreachDelivered(mut room) != d0 + 1) {
+    if (!deliveredIs(mut room, d0 + 1)) {
         return failed(reason, "check failed: net-sockerr-spoof: one of seven was delivered\0");
     }
     says(

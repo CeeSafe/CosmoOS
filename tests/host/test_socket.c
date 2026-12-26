@@ -473,8 +473,15 @@ int udp_sendto_via(struct udp_pcb *pcb, const void *data, size_t len, const stru
 
 struct mbuf *udp_recv(struct udp_pcb *pcb) { return mbufq_dequeue(&pcb->rxq); }
 
-struct mbuf *udp_recv_error(struct udp_pcb *pcb);
-struct mbuf *udp_recv_error(struct udp_pcb *pcb) { return mbufq_dequeue(&pcb->errq); }
+struct mbuf *udp_recv_error(struct udp_pcb *pcb, uint64_t *token);
+struct mbuf *udp_recv_error(struct udp_pcb *pcb, uint64_t *token)
+{
+    ksock_error_peek(container_of(pcb, struct socket, udp), token);
+    struct mbuf *m = mbufq_dequeue(&pcb->errq);
+    if (m == NULL || mbufq_len(&pcb->errq) > 0)
+        *token = 0;
+    return m;
+}
 
 /* What the two ways carry, by the interface alone and as learnt. */
 uint32_t ipv4_width(uint32_t dst, bool learnt);

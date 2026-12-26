@@ -32,6 +32,16 @@ same macros as the first.
 - Passed as well, on both processors: `make test-guard` and `make test-smp2`; and `make host-test`, with every fuzz target for 1,000 runs.
 - The analyser has nothing new to say on either architecture.
 
+## Found by the checks
+
+`lxdgram` failed once on CI, on ARM64: `SO_ERROR` told an error that the program had just read
+from the error queue (`IP_RECVERR`). `udp_error_notify` put the record in the queue, which makes
+the socket ready, and set the socket's pending error only after it had let go of the lock. A
+program on another CPU could take the record in between. Both are written under the lock now, the
+error first, and a reader takes the record and forgets the error under it too (NET-39,
+`sock_note_error`, `udp_recv_error`). `test_udp` checks the order, and fails with the old one.
+`tools/error-order-probe.py` makes the moment 5 ms long: with `--old`, `lxdgram` fails each time.
+
 ## Gaps
 
 - No processor that has the fault has run it, and no published attack was tried: QEMU's

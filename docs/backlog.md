@@ -332,6 +332,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-33** correctness, S. The self-tests `net-tcp-rfc5961` and `net-icmp-limit` added to TCP's sequence numbers with sums that stop the kernel when they pass 2^32: about one boot in 40,000, and one of GitHub's on 2026-12-23.~~ Fixed 2026-12-23: the four sums wrap, as the stack's own do; `tools/tcp-test-wrap-probe.py`.
 - ~~**NET-36** usability, S. No `TCP_CORK`: nginx with `tcp_nopush on`, which Debian's and Ubuntu's configuration has, closed each connection without an answer.~~ Found and done 2026-12-24 ([report](audit/2026-12-24-tcp-cork-report.md)).
 - ~~**NET-38** correctness, S. A listener's port was not always free when its `close` returned: a network worker that had just woken the socket still held it, and the close was done by whoever let go last. A server that started again at once could be refused its port, and a connection's last bytes could wait for the worker.~~ Found and done 2026-12-25 ([report](audit/2026-12-25-listener-close-report.md)).
+- ~~**NET-39** correctness, S. A UDP socket that asked for its errors (`IP_RECVERR`) could be told one twice: once by the error queue, and again by `SO_ERROR` or the next call (seen once on CI, 2026-12-26).~~ Fixed 2026-12-26: the pending error is noted before the record waits ([report](audit/2026-12-24-page-isolation-report.md)).
 
 ## Observability
 

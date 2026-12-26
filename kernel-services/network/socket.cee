@@ -247,7 +247,7 @@ extern "C" {
     fn raw_get_name(pcb: *mut raw_pcb, peer: bool, out: *mut netaddr) -> bool;
     fn raw_filter(pcb: *mut raw_pcb, set: bool, words: *mut u32);
     fn raw_sendto_via(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32;
-    fn udp_recv_error(pcb: *mut udp_pcb) -> *mut mbuf;
+    fn udp_recv_error(pcb: *mut udp_pcb, token: *mut u64) -> *mut mbuf;
     /// ipv4.cee and ipv6.cee: what one packet to an address may carry.
     fn ipv4_width(dst: u32, learnt: bool) -> u32;
     fn ipv6_width(dst: *in6_addr, learnt: bool) -> u32;
@@ -613,10 +613,18 @@ fn errVal(w: u64) -> i32 => truncate<i32>(truncate<u32>(w));
 
 fn errGen(w: u64) -> u32 => truncate<u32>(w >> 32);
 
-/// socket.h's sock_set_error: `err` pending, a new generation, and the waiters woken.
+/// socket.h's sock_set_error: noteError, and the waiters woken.
 /// Safety: `s` is a live socket.
 @export("sock_set_error")
 unsafe fn setError(s: *mut socket, err: i32) {
+    noteError(s, err);
+    wake(s);
+}
+
+/// socket.h's sock_note_error: `err` pending, a new generation. No lock, and no wake: the caller's own follows.
+/// Safety: `s` is a live socket.
+@export("sock_note_error")
+unsafe fn noteError(s: *mut socket, err: i32) {
     let word = borrow Ptr.toBorrow(s as *socket).error;
     var old = word.loadWith(LoadOrdering.Relaxed);
     var done = false;
@@ -626,7 +634,6 @@ unsafe fn setError(s: *mut socket, err: i32) {
             Err(seen) => { old = seen; } // reloaded by the failed exchange
         }
     }
-    wake(s);
 }
 
 /// Whether an error is pending: a test, never a clear (a wait's condition, a readiness mask).
@@ -1205,8 +1212,7 @@ unsafe fn fault(
         return -EAGAIN as i64;
     }
     var token: u64 = 0;
-    errorPeek(s, borrow mut token as *mut u64);
-    let m = udp_recv_error(borrow mut b.udp as *mut udp_pcb);
+    let m = udp_recv_error(borrow mut b.udp as *mut udp_pcb, borrow mut token as *mut u64);
     if (m.isNull()) {
         return -EAGAIN as i64;
     }
@@ -1218,9 +1224,7 @@ unsafe fn fault(
     let n = if (whole < len) whole else len;
     m_copydata(m as *mbuf, truncate<u32>(size), truncate<u32>(n), buf);
     m_freem(m);
-    if (mbufq_len(borrow mut b.udp.errq as *mut mbufq) == 0) {
-        errorDelivered(s, token);
-    }
+    errorDelivered(s, token);
     if (!from.isNull()) {
         copyAddr(from, borrow Ptr.toBorrow(what as *net_info).dst as *[u32; 5] as *netaddr);
         named(s, from);

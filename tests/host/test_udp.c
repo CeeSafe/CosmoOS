@@ -274,11 +274,25 @@ void sock_wake_unref(struct socket *s)
     g_wake_refs--;
 }
 
-void sock_wake(struct socket *s) { note(13, sock_index(s)); }
-
 static int g_word[NPCB];
+static const struct socket *g_told;     /* whose error was noted last, and nobody woken since */
+static unsigned g_first;                /* how many records waited then: the error must be there before its own */
 
-void sock_set_error(struct socket *s, int err) { g_word[sock_index(s)] = err; note(14, ((uint64_t)sock_index(s) << 32) | (uint32_t)err); }
+void sock_wake(struct socket *s)
+{
+    if (g_told != s)
+        note(13, sock_index(s));         /* one with its error noted is one event, as it was to the C */
+    g_told = NULL;
+}
+
+/* The word's token: which socket's, and the error. It is read with the lock held, as it is written. */
+int ksock_error_peek(struct socket *s, uint64_t *token)
+{
+    *token = ((uint64_t)(sock_index(s) + 1) << 32) | (uint32_t)g_word[sock_index(s)];
+    return g_word[sock_index(s)];
+}
+
+void sock_note_error(struct socket *s, int err) { g_told = s, g_first = mbufq_len(&s->udp.errq), g_word[sock_index(s)] = err; note(14, ((uint64_t)sock_index(s) << 32) | (uint32_t)err); }
 
 /* ---- the histories ---- */
 
@@ -908,7 +922,11 @@ static void test_dual(void)
 }
 
 int udp_sendto_via(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via);
-struct mbuf *udp_recv_error(struct udp_pcb *pcb);
+struct mbuf *udp_recv_error(struct udp_pcb *pcb, uint64_t *token);
+
+/* The oldest record, and in g_token what the socket is to forget with it. */
+static uint64_t g_token;
+static struct mbuf *taken(struct udp_pcb *p) { return udp_recv_error(p, &g_token); }
 
 enum { WANT_ERR4 = 32, WANT_ERR6 = 512 };
 
@@ -995,13 +1013,15 @@ static void test_faults(void)
     EXPECT(udp_bind(pcb(0), &at) == 0);
     pcb(0)->sock = &g_socks[0];
     memset(g_word, 0, sizeof(g_word));
-    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && udp_recv_error(pcb(0)) == NULL);   /* nobody asked */
+    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && taken(pcb(0)) == NULL);   /* nobody asked */
     pcb(0)->use.wants = WANT_ERR6;
-    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && udp_recv_error(pcb(0)) == NULL);
+    EXPECT(!told(&local, &to, -ECONNREFUSED, 111, "ping") && taken(pcb(0)) == NULL);
     /* Asked for: whoever it was sent to, and also what is news to nobody else. */
     pcb(0)->use.wants = WANT_ERR4;
-    EXPECT(told(&local, &to, 0, 113, "ping") && g_word[0] == -113);
-    struct mbuf *m = udp_recv_error(pcb(0));
+    g_first = 9;
+    EXPECT(told(&local, &to, 0, 113, "ping") && g_word[0] == -113 && g_first == 0);   /* the error before its record */
+    struct mbuf *m = taken(pcb(0));
+    EXPECT(g_token == ((1ull << 32) | (uint32_t)-113));     /* the last record takes the error with it */
     struct net_info what;
     char b[4];
     EXPECT(sizeof(what) == 72);   /* what its readers have room for */
@@ -1013,6 +1033,8 @@ static void test_faults(void)
     for (unsigned i = 0; i < 70; i++)
         EXPECT(told(&local, &to, 0, 113, ""));
     EXPECT(mbufq_len(&pcb(0)->errq) == 64);
+    m_freem(taken(pcb(0)));
+    EXPECT(g_token == 0 && mbufq_len(&pcb(0)->errq) == 63); /* and one that isn't the last leaves it */
     udp_unbind(pcb(0));
     EXPECT(mbufq_len(&pcb(0)->errq) == 0 && udp_bind(pcb(0), &at) == 0);
     /* A packet too large is no news to a socket that lets its packets be cut, unless it asked. */
@@ -1021,14 +1043,14 @@ static void test_faults(void)
     EXPECT(!told(&local, &to, -EMSGSIZE, 90, "") && !told(&local, &to, 0, 113, ""));
     pcb(0)->use.pmtu = 0x2 ^ 1;
     EXPECT(told(&local, &to, -EMSGSIZE, 90, "") && g_word[0] == -EMSGSIZE);
-    EXPECT(told(&local, &to, -ECONNREFUSED, 111, "") && g_word[0] == -ECONNREFUSED && udp_recv_error(pcb(0)) == NULL);
+    EXPECT(told(&local, &to, -ECONNREFUSED, 111, "") && g_word[0] == -ECONNREFUSED && taken(pcb(0)) == NULL);
     /* One refused here for its size is this host's own word, with the way's width. */
     g_out_rc = -EMSGSIZE;
-    EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && udp_recv_error(pcb(0)) == NULL);
+    EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && taken(pcb(0)) == NULL);
     pcb(0)->use.wants = WANT_ERR4;
     for (unsigned how = 2; how <= 3; how++) {
         pcb(0)->use.pmtu = (uint8_t)(how ^ 1);
-        EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && (m = udp_recv_error(pcb(0))) != NULL);
+        EXPECT(udp_sendto(pcb(0), "x", 1, &to) == -EMSGSIZE && (m = taken(pcb(0))) != NULL);
         EXPECT(m_copydata(m, 0, sizeof(what), &what) && m->pkt.len == sizeof(what) && what.err == 90 &&
                what.origin == 1 && what.info == (how == 2 ? 1400 : 1500) && what.from[0] == 0);
         m_freem(m);
