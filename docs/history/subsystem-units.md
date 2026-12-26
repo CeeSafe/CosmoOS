@@ -5217,3 +5217,9 @@ See the [history index](README.md).
   - Step t of `make test-ports` turns it on and copies a tree there and back
     with each `rsync` the host has; the CI image has Debian's.
   - Report: `docs/audit/2026-12-26-ceessh-0.1.6-report.md`.
+- **Evicting a page costs one step** (2026-12-26, `reclaim-walk`):
+  - A full page cache looked for each page it evicted on the list of all of them, with
+    interrupts off, and could read an entry another thread had freed. The victim is now
+    locked while it is found.
+  - `test_pagecache`'s `busy_victim` and `evict_cost`, `tools/reclaim-walk-probe.py`.
+  - Backlog MEM-16. Report: `docs/audit/2026-12-26-reclaim-walk-report.md`.

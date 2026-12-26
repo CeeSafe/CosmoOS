@@ -413,8 +413,10 @@ fn limit() -> u64 => LIMIT.loadWith(LoadOrdering.Relaxed);
 
 /// Evict from the LRU tail. Runs with no cache mutex held: the victim's vnode is pinned with a tryget (one already on
 /// its way out is skipped) and its cache locked with a trylock (a busy one is skipped), so no thread ever waits on a
-/// cache lock while holding another of the same class. Under the victim's lock the entry is re-checked: still clean,
-/// still on the LRU, still this vnode's.
+/// cache lock while holding another of the same class. Both are tried under the LRU lock. An entry leaves the LRU before
+/// it is dirtied or freed, and that needs its cache's lock: with both, it is what it was when it was found, and nothing
+/// has to look for it again. (It was looked for on the whole LRU, up to a quarter of the machine's pages, for each page
+/// evicted, with interrupts off: MEM-16.)
 /// Safety: no cache lock held.
 @export("pagecache_reclaim")
 unsafe fn reclaim(max: u32) -> u32 {
@@ -423,7 +425,7 @@ unsafe fn reclaim(max: u32) -> u32 {
     let lru = lru();
     let lruLock = lruLock();
     while (done < max && skipped < 16) {
-        var s = spin_lock_irqsave(lruLock);
+        let s = spin_lock_irqsave(lruLock);
         if (List.isEmpty(lru as *list_node)) {
             spin_unlock_irqrestore(lruLock, s);
             break;
@@ -437,47 +439,29 @@ unsafe fn reclaim(max: u32) -> u32 {
             skipped += 1;
             continue;
         }
-        spin_unlock_irqrestore(lruLock, s);
-
         let pc = pcOf(vn);
         if (!mutex_trylock(lockOf(pc))) {
-            // Busy: move it to the head so the next candidate differs.
-            s = spin_lock_irqsave(lruLock);
-            if (Ptr.toBorrow(e as *pc_entry).on_lru && Ptr.toBorrow(e as *pc_entry).vn == vn) {
-                lruToHead(e);
-            }
+            // Busy: moved to the head so the next candidate differs.
+            lruToHead(e);
             spin_unlock_irqrestore(lruLock, s);
             vnode_put(vn);
             skipped += 1;
             continue;
         }
-        // The entry may have been dirtied, freed or reused since: it is looked for on the LRU before it is read.
-        var valid = false;
-        var pinned = false;
-        s = spin_lock_irqsave(lruLock);
-        var node = List.first(lru as *list_node);
-        while (!node.isNull()) {
-            if (node == lruOf(e)) {
-                let entry = Ptr.toBorrow(e as *pc_entry);
-                valid = entry.vn == vn && !entry.dirty;
-                // A mapping holds the frame (a reference per PTE, taken under the mutex this holds): left alone, and
-                // moved to the head so the next candidate differs.
-                let refs = Ptr.toBorrow(borrow mut Ptr.toBorrowMut(entry.page).refcount as *mut u32 as *AtomicU32);
-                if (valid && refs.loadWith(LoadOrdering.Acquire) != 1) {
-                    valid = false;
-                    pinned = true;
-                    lruToHead(e);
-                }
-                break;
-            }
-            node = List.next(lru as *list_node, node);
+        // A mapping holds the frame (a reference per PTE, taken under the mutex this holds): left alone, and moved to
+        // the head so the next candidate differs.
+        let entry = Ptr.toBorrow(e as *pc_entry);
+        let refs = Ptr.toBorrow(borrow mut Ptr.toBorrowMut(entry.page).refcount as *mut u32 as *AtomicU32);
+        let pinned = refs.loadWith(LoadOrdering.Acquire) != 1;
+        check(!entry.dirty, "!e->dirty");
+        if (pinned) {
+            lruToHead(e);
         }
         spin_unlock_irqrestore(lruLock, s);
         if (pinned) {
             statAdd(Stat.PinnedSkips, 1);
             skipped += 1;
-        }
-        if (valid) {
+        } else {
             removeEntry(pc, e);
             statAdd(Stat.Reclaimed, 1);
             done += 1;

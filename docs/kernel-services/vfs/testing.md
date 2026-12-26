@@ -107,7 +107,9 @@ the frames, reclaim under a changing limit with references that cannot be had an
 bound's throttle with a write-back thread that runs while the writer sleeps, and a frame allocator smaller than the
 files. Every call, result and byte read back, and the statistics after each step, are in the digest; every frame,
 entry and reference is given back. Every line runs (the branches left are other threads' races); clang and gcc give
-the same digest, for the C and for the port.
+the same digest, for the C and for the port. Beside the digest, `busy_victim` has the holder of the victim's lock drop
+the file's pages while the reclaim tries that lock, which it can only do when the LRU's lock is free, and `evict_cost`
+evicts 16 pages of 1,024 and of 16,384: the second may take four times the first (it took 28 times: MEM-16).
 
 `test_disknodes` runs `disknodes.cee` over a block layer, a `/dev` and disks of its
 own: disks that come and go while the thread looks at them, reads and writes at any
