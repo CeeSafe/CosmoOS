@@ -193,8 +193,17 @@ AArch64 in run 40398038325) and the encrypted root's `encrypt` part
 - **A pull request** runs every job except those two, unless it changes a
   path they exercise (`HEAVY_PATHS` in the script: the file system, block,
   storage and memory code, booting, installing, upgrading and keys, the
-  boot harness and tests, the build and CI) or carries the **`full-ci`**
-  label. Adding the label starts a full run; another label starts nothing.
+  build and CI; and the scripts the two tests themselves run, which the
+  gate finds from their imports) or carries the **`full-ci`**
+  label. Three files under those paths do not count (`REGISTRIES`):
+  `build/module.mk`, `scripts/cee-gen.py` and `scripts/qemu-run.sh`, the
+  lists a new driver adds itself to, which every job builds and boots
+  through. Nor do the boot test's harness (`tests/boot/run_boot_test.py`)
+  and the other acceptance tests' scripts. Until 2026-12-26 all of these
+  ran the long tests: each of sixteen pull requests of 2026-12-25 and 26
+  did (#694 to #712), eight of them for the lists and the harness alone.
+  `tests/host/test_ci_gate.py` holds the rule.
+  Adding the label starts a full run; another label starts nothing.
   The skipped tests show as skipped (the large-file job) or as an
   `encrypt` part whose build and test steps were skipped.
 - **A pull request's newer push cancels its older run**, which can only
@@ -214,7 +223,8 @@ AArch64 in run 40398038325) and the encrypted root's `encrypt` part
 A regression the gate lets through, from a path it does not list, is
 caught by the full run on main after the merge. Label the pull request
 `full-ci` when a change could reach the file system or the upgrade path
-indirectly.
+indirectly, and when it changes one of the three lists in more than a
+new entry.
 
 ## What is not tested yet
 
