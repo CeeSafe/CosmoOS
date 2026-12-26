@@ -24,7 +24,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "kernel/memory/vmm.c"
-SET_ASIDE = "    mmu_tables_reserve(&dst->mmu, __atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));\n"
+SET_ASIDE = "    mmu_tables_reserve(&dst->mmu, vm_fork_tables(src));\n"
 CLEARED = "page_cleared_take(cleared)"
 UNDER_THE_LOCK = "((void)cleared, pmm_alloc_page(PMM_FLAGS_ZERO))"
 FIRST = r"        pages_clear\(&cleared, size / PAGE_SIZE, [A-Z_ |]*\);\n"

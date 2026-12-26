@@ -114,7 +114,8 @@ in a register and put it back.
 
 **What it costs.** Two more writes of CR3 for each entry from user mode. The
 kernel's translations may not stay in the TLB while the program runs, so global
-pages are off, and so are tags (PCID): with both off each write empties the TLB.
+pages are off (each CPU clears CR4.PGE, which the firmware may have left set), and
+so are tags (PCID): with both off each write empties the TLB.
 Tags for the two halves would save most of that, and are SEC-20.
 
 **What a program still learns:** where those pages are, and with that where the

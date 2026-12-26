@@ -1,23 +1,17 @@
 /*
  * sh.c - The CosmoOS shell (docs/userland/design.md).
  *
- * Reads lines, tokenises them (words with single/double quotes and
- * backslash escapes, '#' comments), expands $VAR ${VAR} $? $$ $0..$9 $#,
- * parses lists of pipelines with redirections, and runs them: builtins in
- * this process, programs through spawn with an explicit handle map.
- * There is no fork: pipelines are built by spawning every stage with its
- * pipe ends mapped, then waiting for all of them.
+ * Reads lines, tokenises them (words with single/double quotes and backslash escapes, '#' comments), expands $VAR
+ * ${VAR} $? $$ $0..$9 $#, parses lists of pipelines with redirections, and runs them: builtins in this process,
+ * programs through spawn with an explicit handle map. There is no fork: pipelines are built by spawning every stage
+ * with its pipe ends mapped, then waiting for all of them.
  *
- * No control flow, globbing or command substitution in this phase; the
- * structures are shaped so they slot in.
+ * No control flow, globbing or command substitution in this phase; the structures are shaped so they slot in.
  *
- * An interactive shell also runs the terminal: it starts a session of
- * its own, puts each pipeline in a process group of its own, and hands
- * the terminal to that group while it runs. That is what makes ^C
- * interrupt the command and not the shell -- the kernel sends SIGINT to
- * the terminal's foreground group, and the shell has arranged for that
- * to be the job (docs/kernel/process/design.md, "Sessions and process
- * groups").
+ * An interactive shell also runs the terminal: it starts a session of its own, puts each pipeline in a process group
+ * of its own, and hands the terminal to that group while it runs. That is what makes ^C interrupt the command and not
+ * the shell -- the kernel sends SIGINT to the terminal's foreground group, and the shell has arranged for that to be
+ * the job (docs/kernel/process/design.md, "Sessions and process groups").
  */
 
 #include <errno.h>
@@ -1414,6 +1408,11 @@ static ssize_t read_line(char *buf, size_t cap)
             if (eof) {
                 result = -1;
                 break;
+            }
+            if (!aborted && params == 0 && b2 == '[' && read(0, &b2, 1) == 1) {
+                /* F1 to F5 of the machine's own keyboard: `Esc [ [` and a letter, as Linux's console. */
+                have_pending = b2 < 'A' || b2 > 'E', pending = b2;
+                continue;
             }
             if (aborted || params != 0)
                 continue;   /* abandoned, or parameterised: not one of the four */

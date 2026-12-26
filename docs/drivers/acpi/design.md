@@ -133,10 +133,13 @@ to know which computer it is.
 
 The loader needs no change for it. It hands on the address of UEFI's system table,
 which stays readable after `ExitBootServices`, and that table's configuration table
-has the address of an entry point: version 3's, or else version 2's. `bootfs_init`
-calls `smbios_init` once, before `/sys` can be mounted:
+has the address of an entry point: version 3's, or else version 2's. That table may
+lie in memory of the boot services, which the kernel gives out, so `smbios_note` takes
+the address before `pmm_init`. The tables it leads to may not (UEFI 2.10, 4.6), and
+`bootfs_init` calls `smbios_init` once, before `/sys` can be mounted:
 
-1. The system table's signature, and a configuration table of at most 512 entries.
+1. The system table's signature, and a configuration table of at most 512 entries
+   (`smbios_note`).
 2. The entry point: its signature, length and sums. Version 2's length of 30, a
    misprint in the standard that firmware copied, is read as 31.
 3. The table, from where the entry point says, at most 256 KiB. Version 3 gives a
@@ -179,7 +182,8 @@ Only the polling of registers waits, asleep between looks, for 2 seconds at each
 and 5 minutes for the command itself: a prime for an RSA key takes long. A command
 that takes longer is cancelled. The chip's interrupt is not used.
 
-`/dev/tpm0` is Linux's: one open at a time (`EBUSY`), since what one program loaded into
+`/dev/tpm0` is Linux's: one open at a time (`EBUSY`; threads that share the open file
+take turns, a read waiting for the command before it), since what one program loaded into
 the chip the next would find there; a command goes in one write, which returns once it
 is done; the answer is read in any pieces, and until it is begun the next write gets
 `EBUSY`. A command longer than 4096 bytes is `E2BIG`; one cut short, or shorter than it

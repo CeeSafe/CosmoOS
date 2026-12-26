@@ -5295,3 +5295,10 @@ See the [history index](README.md).
   - `cosmofs-replay` and three more self-tests counted vnodes while `/dev` could still have,
     or lack, the node of a disk that had just come or gone.
   - `tools/vnode-count-probe.py`. Backlog TEST-38. Report: `docs/audit/2026-12-26-vnode-count-report.md`.
+- **What a review found in the kernel** (2026-12-26, `review-kernel`):
+  - Ten findings in pull requests 704 to 725, each with its test: global pages with page tables
+    of their own, threads that share `/dev/tpm0`, the firmware's configuration table read too
+    late, `fork`'s page tables, a held key and `/dev/input`, F1 to F5 in the shell.
+  - `lockup-hard` plays an episode again whose one sample a host held up (Hyper-V).
+  - `tools/review-fixes-probe.py` undoes the fixes one by one.
+  - Backlog SEC-26, DRV-40, MEM-19, TEST-40. Report: `docs/audit/2026-12-26-review-kernel-report.md`.

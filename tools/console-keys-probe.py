@@ -28,7 +28,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-SUBJECT = "console: the machine's screen and keyboard are a terminal"
+SUBJECT = "The machine's screen and keyboard are a terminal"
 sys.path.insert(0, str(ROOT / "tests" / "boot"))
 import display_test as dt  # noqa: E402
 

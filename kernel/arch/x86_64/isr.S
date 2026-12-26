@@ -127,7 +127,9 @@ isr_move\suffix:
     pushq %rax
     .if \pti
     movq %cr3, %rax
+#if CONFIG_SELFTEST
     movq %rax, %gs:ENTRY_CR3_TRAP
+#endif
     andq $~CR3_USER, %rax
     movq %rax, %cr3
     .endif

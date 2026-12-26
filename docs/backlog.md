@@ -203,6 +203,7 @@ Open lines (struck lines are not counted):
 - **DRV-35** nice-to-have, M. Disc drives: one on SATA (ATAPI) is refused with a line by `ahci`; a drive on USB is a disk only if a disc is in it when it is plugged in, and a disc that is changed is not noticed; nothing burns one. No real drive has been tried.
 - ~~**DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.~~ Done by the `console-keys` unit (`docs/kernel/tty/design.md`, "The console's keys"), key repeat on USB too.
 - **DRV-37** nice-to-have, M. `usb_hid`: absolute pointers (a tablet, which virtual machines like to offer, a touch screen), keyboards that refuse the boot protocol, a keyboard's lights, a mouse's buttons past the eighth. It has run on QEMU's keyboard and mouse and against a simulated receiver; no mouse has been tried on a real machine.
+- ~~**DRV-40** correctness, S. Threads that share an open `/dev/tpm0` could read past the answer, which panics the kernel; and the firmware's table of tables was read after its memory had been given out.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 
 ## Kernel modules
 
@@ -293,6 +294,7 @@ Open lines (struck lines are not counted):
 - ~~**MEM-16** correctness, S. Each page evicted from a full page cache was looked for on the list of all cached pages, up to a quarter of the machine's memory, under a spinlock with interrupts off: reading more files than fit crawled, and a busy machine could stop with `TLB shootdown ... acknowledged by 0 of 1 CPUs`.~~ Found and done 2026-12-26 ([report](audit/2026-12-26-reclaim-walk-report.md)).
 - ~~**MEM-18** correctness, S. Pages were cleared with interrupts off, under a space's lock: a fork's page tables, the 49 pages of a new program's arguments, a thread's stack, a region that is populated at once. In a virtual machine that is slow to write, that took over a second, and the kernel stopped: `TLB shootdown ... acknowledged by 2 of 3 CPUs`.~~ Found and fixed 2026-12-26: they are cleared before the locks ([report](audit/2026-12-26-fork-window-report.md)).
 - ~~**MEM-17** performance, S. The kernel copied and cleared memory one byte at a time: 0.8 us for a page, for every new page of a program, every page read from a file and every copy after a fork.~~ Found and done 2026-12-26: eight bytes at a time, 0.1 us ([report](audit/2026-12-26-word-copies-report.md)).
+- ~~**MEM-19** correctness, S. `fork` set aside as many page tables as its parent had ever used, which under memory pressure left none for the copy itself.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 
 ## Network
 
@@ -403,6 +405,7 @@ Open lines (struck lines are not counted):
 - ~~**SEC-19** security, S. On AArch64 a program's `brk` instruction panicked the kernel: any user could stop the machine.~~ Found and fixed 2026-12-23 (docs/audit/2026-12-23-user-breakpoint-report.md).
 - **SEC-20** nice-to-have, M. With page tables of their own for programs (old Intel processors), PCID is off and each way in and out empties the TLB: two tags for each program, one for each half, would keep it.
 - ~~**SEC-21** security, S. A Linux program confined to a process domain could signal processes outside it, those of its own user or, with the privilege, anyone's: the Linux personality's `kill`, `tgkill` and `tkill` asked for the credentials and not for the domain, as the native `kill` does; `capget` read their privileges.~~ Done by the `domain-signals` unit; `tools/domain-signals-probe.py`.
+- ~~**SEC-26** security, S. Where the firmware had left CR4.PGE set, the kernel's global translations outlived the way to a program's own page tables on a processor with Meltdown.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 
 ## Testing and CI
 
@@ -445,6 +448,7 @@ Open lines (struck lines are not counted):
 - **TEST-37** correctness, S. `make host-test` does not build on macOS: `tests/host/test_ntfs_shrink.c` defines `_POSIX_C_SOURCE`, which hides `mkdtemp` there. With `HOST_CC` a wrapper that passes `-D_DARWIN_C_SOURCE` it builds and passes (2026-12-23). On 2026-12-24 `test_syslogd`, `test_dhcp` and `test_procfs` did not compile there either, with or without the wrapper.
 - ~~**TEST-38** correctness, S. `cosmofs-replay` and three more self-tests compare the number of vnodes with an earlier one, and a disk's node in `/dev` comes and goes a moment after the disk: on a busy host the count could be one off (seen once, 2026-12-26).~~ Fixed 2026-12-26: they wait for the nodes first ([report](audit/2026-12-26-vnode-count-report.md)).
 - ~~**TEST-39** correctness, S. `init`'s test of a refused non-blocking connection wants the second `connect` to tell the first one's end, also when the first call has told it (seen once, 2026-12-26).~~ Fixed 2026-12-26: it takes both answers ([report](audit/2026-12-24-usb-mouse-report.md)).
+- ~~**TEST-40** correctness, S. `lockup-hard` fails when the host keeps a virtual CPU waiting for 5 ms at the wrong moment (Hyper-V, 2026-12-26).~~ Fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 
 ## Commands
 

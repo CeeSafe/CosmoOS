@@ -49,6 +49,7 @@ const LONGEST: u64 = 300000000; // well under the second that a shootdown waits
 static LOCK: SpinLock<u8> = SpinLock<u8>.constant("shootdown-masked\0".ptr as *CChar, 0);
 static MASKED: AtomicU32 = AtomicU32.constant(0); // the other processor's interrupts are
 static OVER: AtomicU32 = AtomicU32.constant(0); // the shootdown is
+static HELD: AtomicU32 = AtomicU32.constant(0); // LOCK is the runner's, which waits needs before it asks for it
 static SEEN: AtomicU32 = AtomicU32.constant(0); // and was before they came back
 
 /// Safety: the runner's thread waits for this one.
@@ -84,6 +85,9 @@ unsafe fn writes(arg: *mut void) {
 @callback
 unsafe fn waits(arg: *mut void) {
     let _ = arg;
+    while (HELD.loadWith(LoadOrdering.Acquire) == 0) {
+        arch_cpu_relax();
+    }
     let off = IrqGuard.enter();
     MASKED.storeWith(1, StoreOrdering.Release);
     let held = LOCK.lock();
@@ -95,6 +99,7 @@ unsafe fn waits(arg: *mut void) {
 unsafe fn shoot(entry: extern "C" fn(*mut void), on: u64) -> bool {
     MASKED.storeWith(0, StoreOrdering.Relaxed);
     OVER.storeWith(0, StoreOrdering.Relaxed);
+    HELD.storeWith(0, StoreOrdering.Relaxed);
     SEEN.storeWith(0, StoreOrdering.Relaxed);
     let page = pmm_alloc_pages(0, 0);
     if (page.isNull()) {
@@ -107,6 +112,7 @@ unsafe fn shoot(entry: extern "C" fn(*mut void), on: u64) -> bool {
     }
     {
         let held = LOCK.lock();
+        HELD.storeWith(1, StoreOrdering.Release);
         while (MASKED.loadWith(LoadOrdering.Acquire) == 0) {
             arch_cpu_relax();
         }

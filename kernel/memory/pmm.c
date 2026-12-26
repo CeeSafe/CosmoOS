@@ -280,7 +280,7 @@ struct page *pmm_alloc_pages(unsigned order, unsigned flags)
         size_t bytes = PAGE_SIZE << order;
         KASSERT(phys_in_direct_map(page_to_phys(page) + bytes - 1));
         bool masked = !arch_irq_enabled();
-        if (masked)
+        if (CONFIG_SELFTEST && masked)   /* vm-populate's count */
             __atomic_fetch_add(&g_cleared_masked, 1u << order, __ATOMIC_RELAXED);
         for (size_t at = 0, n = masked ? 512 : bytes; at < bytes; at += n) {
             memset((uint8_t *)page_to_virt(page) + at, 0, n);

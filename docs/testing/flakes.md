@@ -6723,3 +6723,14 @@ answers now. Nothing in the kernel was wrong: Linux answers the same way.
 datagram waited in the error queue before the socket's pending error was set, so a program that
 took it at once was told the error again. A real defect, on any computer with two CPUs.
 `tools/error-order-probe.py --old` shows it each time.
+
+## `lockup-hard`: no answer to the one sample, Hyper-V, 2026-12-26
+
+`check failed: s1.hard_answered & CPUMASK_OF((unsigned)k) at line 672 (1394 ms)`, once, in a
+machine of Hyper-V's with nested VT-x, on main `5820c03a`. 552 others passed, among them
+`lockup-sample-irqoff`, which asks the same of the same spinner with the same NMI, but up to ten
+times. **Attributed to the host**: the report samples once and waits 5 ms, and a virtual CPU that
+the host does not run for that long cannot answer. It is what `sample_until` was written for the
+same day. The machine isolates page tables since that commit, but the NMI's way in is the one that
+`lockup-sample-irqoff` took and passed. The test plays an episode whose sample went unanswered
+again, three times at most; four in a row still fail it. Not run under Hyper-V since.

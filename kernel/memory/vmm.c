@@ -829,13 +829,10 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             shoot = true;
             __atomic_fetch_add(&g_stats.file_dirty_faults, 1, __ATOMIC_RELAXED);
         } else if (!shared && write && (present->flags & PG_PAGECACHE)) {
-            /* A private read installed the cache frame read-only; the
-             * write must not go through it. The PTE is REPLACED by the
-             * copy, never raised. The copy is anonymous memory and
-             * counts against COSMO_RLIMIT_MEM like the not-present
-             * copy below: a process could otherwise read every page of
-             * a private mapping and then write them all past its limit
-             * (review found the check missing here). */
+            /* A private read installed the cache frame read-only; the write must not go through it. The PTE is
+             * REPLACED by the copy, never raised. The copy is anonymous memory and counts against COSMO_RLIMIT_MEM
+             * like the not-present copy below: a process could otherwise read every page of a private mapping and
+             * then write them all past its limit (review found the check missing here). */
             if (over_anon_limit(space)) {
                 spin_unlock_irqrestore(&space->lock, s);
                 pmm_free_page(copy);   /* the present frame's reference is the PTE's, not ours */
@@ -1107,8 +1104,7 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                     goto unserviced;
                 }
                 if (shoot) {
-                    /* With interrupts on, as the interrupted context had
-                     * them (the FILE arm does the same). */
+                    /* With interrupts on, as the interrupted context had them (the FILE arm does the same). */
                     arch_irq_enable();
                     user_shootdown(space, page, PAGE_SIZE);
                     arch_irq_disable();
@@ -1133,12 +1129,10 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
         }
 
         /*
-         * A file's page: phase one of the FILE fault. Everything the
-         * cache half needs is copied out under the lock -- the vnode
-         * (referenced), the file index, the sharing, the region's
-         * protection -- and the lock is released, because the page may
-         * have to be read from disk and that sleeps. The region is found
-         * AGAIN under the lock before anything is installed (file_fault).
+         * A file's page: phase one of the FILE fault. Everything the cache half needs is copied out under the lock --
+         * the vnode (referenced), the file index, the sharing, the region's protection -- and the lock is released,
+         * because the page may have to be read from disk and that sleeps. The region is found AGAIN under the lock
+         * before anything is installed (file_fault).
          */
         if (r != NULL && r->kind == VM_REGION_FILE && !(fl & VM_FAULT_RESERVED) && access_allowed(r, fl) &&
             space->user) {
@@ -1150,15 +1144,11 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             spin_unlock_irqrestore(&space->lock, s);
 
             /*
-             * A trap runs with interrupts masked as the hardware left
-             * them, which the anonymous arm never minded: it neither
-             * sleeps nor shoots down. This arm does both, so it runs
-             * with interrupts as the interrupted context had them --
-             * enabled for user code and for a copy inside a system
-             * call, and left masked for a fault taken with them masked,
-             * which is a context that must not sleep and which
-             * might_sleep() then reports. Found by the shared-futex
-             * unit's tests, as a shootdown asserting arch_irq_enabled().
+             * A trap runs with interrupts masked as the hardware left them, which the anonymous arm never minded: it
+             * neither sleeps nor shoots down. This arm does both, so it runs with interrupts as the interrupted
+             * context had them -- enabled for user code and for a copy inside a system call, and left masked for a
+             * fault taken with them masked, which is a context that must not sleep and which might_sleep() then
+             * reports. Found by the shared-futex unit's tests, as a shootdown asserting arch_irq_enabled().
              */
             bool enable = arch_trap_frame_irqs_enabled(frame);
             if (enable)
@@ -1176,9 +1166,8 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                 r = NULL;
                 goto unserviced;
             }
-            /* The file could not supply the page: past its end, or a read
-             * that failed. SIGBUS for user code; a kernel copy takes its
-             * fixup and reports -EFAULT, which is the truth. */
+            /* The file could not supply the page: past its end, or a read that failed. SIGBUS for user code; a kernel
+             * copy takes its fixup and reports -EFAULT, which is the truth. */
             __atomic_fetch_add(&g_stats.file_sigbus, 1, __ATOMIC_RELAXED);
             fatal_sig = SIGBUS;
             r = NULL;
@@ -1188,23 +1177,17 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
         if (r != NULL && r->kind == VM_REGION_ANON && !(fl & (VM_FAULT_PRESENT | VM_FAULT_RESERVED)) &&
             access_allowed(r, fl)) {
             /*
-             * The fault flags are the hardware's snapshot from the moment
-             * the trap was taken, so "not present" is what WAS true, not
-             * what is true now. Two threads of one process faulting the
-             * same anonymous page both arrive here saying not-present;
-             * the second takes the lock after the first has installed the
-             * page. The PTE is the authority, so it is asked under the
-             * lock: a page already standing here means another thread
-             * served this fault, and the instruction simply runs again.
-             * Mapping over it would return -EEXIST, which this path used
-             * to panic on -- reachable since the ELF loader began
-             * demand-paging the zero tail of a segment (the bss) instead
-             * of populating it at load time.
+             * The fault flags are the hardware's snapshot from the moment the trap was taken, so "not present" is
+             * what WAS true, not what is true now. Two threads of one process faulting the same anonymous page both
+             * arrive here saying not-present; the second takes the lock after the first has installed the page. The
+             * PTE is the authority, so it is asked under the lock: a page already standing here means another thread
+             * served this fault, and the instruction simply runs again. Mapping over it would return -EEXIST, which
+             * this path used to panic on -- reachable since the ELF loader began demand-paging the zero tail of a
+             * segment (the bss) instead of populating it at load time.
              */
-            /* Held only for a fault taken with interrupts enabled:
-             * waiting sleeps, and a fault taken with them masked is a
-             * context that must not. The region is found again on the
-             * way out, because the wait let the world move. */
+            /* Held only for a fault taken with interrupts enabled: waiting sleeps, and a fault taken with them masked
+             * is a context that must not. The region is found again on the way out, because the wait let the world
+             * move. */
             if (arch_trap_frame_irqs_enabled(frame) && anon_hold_take(space, page)) {
                 spin_unlock_irqrestore(&space->lock, s);
                 arch_irq_enable();
@@ -1224,11 +1207,9 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                 return;
             }
             struct page *frame_page = NULL;
-            /* A page already attached with PROT_NONE cannot reach here (its
-             * region's prot forbids the access); a fresh page is allocated.
-             * Debug builds can inject the allocation failure on user spaces
-             * (FI_DEMAND_PAGE for user-mode faults, FI_DEMAND_COPY for a
-             * kernel-mode fault inside a user copy) to exercise the paths
+            /* A page already attached with PROT_NONE cannot reach here (its region's prot forbids the access); a
+             * fresh page is allocated. Debug builds can inject the allocation failure on user spaces (FI_DEMAND_PAGE
+             * for user-mode faults, FI_DEMAND_COPY for a kernel-mode fault inside a user copy) to exercise the paths
              * below. */
             bool over_limit = space->user && over_anon_limit(space);
             if (!over_limit && !(space->user && faultinject_should_fail(from_user ? FI_DEMAND_PAGE : FI_DEMAND_COPY)))
@@ -1265,10 +1246,9 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
     }
 
 unserviced:
-    /* A fault raised by user code that no region services ends the
-     * process; the kernel never panics on user behaviour. This includes
-     * running out of memory on a demand-zero page: the process, not the
-     * kernel, is what runs out. */
+    /* A fault raised by user code that no region services ends the process; the kernel never panics on user
+     * behaviour. This includes running out of memory on a demand-zero page: the process, not the kernel, is what runs
+     * out. */
     if (from_user && g_user_hooks != NULL) {
         g_user_hooks->fatal(addr, fl, frame, fatal_sig);
         return;   /* a handler frame was set up */
@@ -1665,6 +1645,23 @@ static int fork_copy_pages(struct vm_space *src, struct vm_space *dst, const str
     return 0;
 }
 
+/* How many page tables a copy of the space can take: those for its regions, and no more than it has itself, which counts
+ * those that empty ranges left behind. */
+uint32_t vm_fork_tables(struct vm_space *src)
+{
+    uint64_t n = 0, next[3] = { 0 };
+    arch_irq_state_t s = spin_lock_irqsave(&src->lock);
+    struct vm_region *r;
+    list_for_each_entry(r, &src->regions, link)
+        for (unsigned l = 0; l < 3; l++) {
+            uint64_t lo = r->base >> (21 + 9 * l), hi = (r->base + r->size - 1) >> (21 + 9 * l);
+            n += hi >= next[l] ? hi + 1 - MAX(lo, next[l]) : 0;   /* the regions are in order */
+            next[l] = hi + 1;
+        }
+    spin_unlock_irqrestore(&src->lock, s);
+    return (uint32_t)MIN(n, (uint64_t)__atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));
+}
+
 int vm_space_fork(struct vm_space *src, struct vm_space **out)
 {
     KASSERT(src->user);
@@ -1697,8 +1694,8 @@ retry:
     if (rc)
         goto out_maps;
     dst->mmap_base = src->mmap_base;   /* the layout survives fork, as on Linux */
-    /* As many page tables as the parent has, cleared here: copying the regions takes them with interrupts off. */
-    mmu_tables_reserve(&dst->mmu, __atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));
+    /* The page tables cleared here: copying the regions takes them with interrupts off. */
+    mmu_tables_reserve(&dst->mmu, vm_fork_tables(src));
     for (unsigned i = 0; i < nmaps; i++) {
         struct vm_file_map *m = kzalloc(sizeof(*m));
         if (m == NULL) {

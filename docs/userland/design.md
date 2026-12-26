@@ -370,7 +370,9 @@ Three details are load-bearing:
   `0x40`-`0x7e`. Reading a single byte after `[` was right only for the
   four arrow keys and left the tail of everything else on the line, so
   Delete (`Esc [ 3 ~`) typed a `~`; the shell now reads to the final
-  byte and ignores what it does not know. A byte that no CSI sequence
+  byte and ignores what it does not know. F1 to F5 of the machine's own
+  keyboard are Linux's console's, `Esc [ [` and one letter, and go whole
+  too. A byte that no CSI sequence
   can contain -- a control byte, Enter among them -- ends the sequence
   and is given back, so an unfinished `Esc [` cannot swallow the Enter
   that would have submitted the line. A byte after `Escape` that is

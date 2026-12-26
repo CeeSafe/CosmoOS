@@ -219,6 +219,7 @@ void kernel_main(const struct cosmoboot_info *info)
     /* Memory, in dependency order: frames, then a heap on the bootstrap
      * direct map, then kernel-owned page tables (which need the heap for
      * region records and install the page-fault handler). */
+    smbios_note();   /* before the firmware's memory is anyone's */
     pmm_init();
     kmalloc_init();
     vmm_init();

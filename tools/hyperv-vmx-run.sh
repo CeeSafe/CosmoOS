@@ -78,7 +78,11 @@ hv=$(grep -a -c 'SELFTEST: hv-' "$log" || true)
 hvbad=$(grep -a 'SELFTEST: \(hv\|asid\)-' "$log" | grep -av '\.\.\. ok' || true)
 if [ -n "$hvbad" ]; then echo "FAIL hv-/asid- self-tests:"; echo "$hvbad"; bad=1; else echo "ok   $hv hv-* self-tests and the asid-* ones"; fi
 if grep -aq 'pcid=1 invpcid=1' "$log"; then
-    grep -aq 'asid: 12-bit tags' "$log" && echo "ok   PCID tags on (12-bit)" || { echo "FAIL the CPU has PCID and INVPCID but tags are off"; bad=1; }
+    if grep -aq "user-tables: a program's view" "$log"; then
+        echo "ok   no PCID tags: the CPU needs page tables of the programs' own (docs/kernel/security/speculation.md)"
+    else
+        grep -aq 'asid: 12-bit tags' "$log" && echo "ok   PCID tags on (12-bit)" || { echo "FAIL the CPU has PCID and INVPCID but tags are off"; bad=1; }
+    fi
 else
     echo "note the CPU offers no PCID+INVPCID: the asid-* tests skipped"
 fi

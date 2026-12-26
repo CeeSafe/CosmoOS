@@ -100,13 +100,15 @@ unsafe fn inputKey(usage: u8, down: bool) -> bool {
 unsafe fn inputPointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool {
     let x = truncate<u16>(dx);
     let y = truncate<u16>(dy);
-    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
-    MOVED[0] += 1;
-    MOVED[1] += dx as i64;
-    MOVED[2] += dy as i64;
-    MOVED[3] += wheel as i64;
-    MOVED[4] += if (buttons != 0) 1 else 0;
-    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (cfg("CONFIG_SELFTEST")) {
+        let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+        MOVED[0] += 1;
+        MOVED[1] += dx as i64;
+        MOVED[2] += dy as i64;
+        MOVED[3] += wheel as i64;
+        MOVED[4] += if (buttons != 0) 1 else 0;
+        spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    }
     return put([
         KIND_POINTER, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(
             x >> 8,
@@ -114,7 +116,12 @@ unsafe fn inputPointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool {
     ]);
 }
 
-/// What the pointers have done (MOVED), for hid-mouse.
+/// Whether a program has /dev/input open, and so the keys: a glance, for the console's key repeat.
+/// Safety: any context.
+@export("input_taken")
+unsafe fn taken() -> bool => (borrow OPEN as *bool).readVolatile();
+
+/// What the pointers have done (MOVED), for hid-mouse: nothing without the self-tests.
 /// Safety: `out` is five writable values; any context.
 @export("input_moved")
 unsafe fn inputMoved(out: *mut i64) {

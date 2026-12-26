@@ -230,6 +230,8 @@ static bool typed(const char *s)
 static bool g_open;                   /* a program holds /dev/input */
 static unsigned g_key_reports;
 static uint8_t g_now[8], g_was[8];
+bool input_taken(void);
+bool input_taken(void) { return false; }
 bool input_hid_report(const uint8_t *now, const uint8_t *was);
 bool input_hid_report(const uint8_t *now, const uint8_t *was)
 {

@@ -57,6 +57,7 @@ extern "C" {
         space: *mut vm_space, from: u64, size: usize, prot: u32, maxprot: u32, flags: u32, vn: *mut vnode, off: u64,
         name: *CChar, base: *mut u64,
     ) -> i32;
+    fn vm_fork_tables(space: *mut vm_space) -> u32;
     fn vm_user_unmap(space: *mut vm_space, base: u64, size: usize, flags: u32) -> i32;
     fn arch_mmu_query(
         ctx: *arch_mmu_context, va: usize, pa: *mut u64, prot: *mut u32, cache: *mut vm_cache_t, pageSize: *mut usize,
@@ -78,6 +79,7 @@ const BIG: usize = 256 * PAGE_SIZE;
 const FEW: usize = 8;
 const ROUNDS: u32 = 100;
 const PAGES: usize = 64; // vm-populate's
+const FAR: u64 = 0x200000; // what one table maps
 
 /// What the threads share: the giver's last base, and that it is done. Each count but REFUSED is one thread's.
 static mut SPACE: *mut vm_space = 0 as *mut vm_space;
@@ -305,15 +307,32 @@ unsafe fn populate(reason: *mut *CChar) -> bool {
         borrow mut at as *mut u64,
     );
     let mapped = Ptr.toBorrow(space as *vm_space).anon_pages;
+    let cleared = masked() - before; // before the page tables below, which are cleared so
+    // A table each for 64 pages far apart, which stay when the pages go: a fork needs those of what is left alone.
+    let whole = vm_fork_tables(space);
+    var apart: u32 = 0;
+    for (i in 1u64..PAGES as u64 + 1) {
+        var there: u64 = 0;
+        let made = vm_user_map_anon_free(
+            space, FROM + i * FAR, PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "vm-populate\0".ptr as *CChar,
+            borrow mut there as *mut u64,
+        );
+        let most = vm_fork_tables(space);
+        apart += if (made == 0 && most == whole + 1 && vm_user_unmap(space, there, PAGE_SIZE, 0) == 0) 1 else 0;
+    }
+    let left = vm_fork_tables(space);
     vm_space_destroy(space);
     if (rc != 0 || mapped != PAGES as u64) {
         return failed(reason, "check failed: 64 pages of a program's\0");
+    }
+    if (apart as usize != PAGES || left != whole) {
+        return failed(reason, "a fork sets page tables aside for what is not mapped any more\0");
     }
     if (dirty != 0) {
         return failed(reason, "a populated page was not zero\0");
     }
     // Three times 64, less the few that page tables, and other processors meanwhile, may take.
-    if (masked() - before >= PAGES as u64) {
+    if (cleared >= PAGES as u64) {
         return failed(reason, "a populated region's pages were cleared with interrupts off\0");
     }
     return true;
