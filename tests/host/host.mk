@@ -901,6 +901,16 @@ $(HOST_OUT)/test_nd: $(call src_paths,$(HOST_ND_SRCS)) $(ROOT)/kernel/include/ke
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE $(filter %.c,$^) $(HOST_LDFLAGS) -o $@
 
+# The kernel's string.c under other names, as x86-64 has it and as AArch64 does; it is freestanding, as in the kernel.
+STRING_NAMES := memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strlcpy strchr strstr
+HOST_TESTS += $(HOST_OUT)/test_string
+$(HOST_OUT)/test_string: $(call src_paths,$(HOST_COMMON_SRCS) tests/host/test_string.c) $(ROOT)/kernel/core/string.c
+	$(call log,HOSTCC,$@)
+	$(Q)mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -ffreestanding $(foreach n,$(STRING_NAMES),-D$(n)=w_$(n)) -c $(ROOT)/kernel/core/string.c -o $@.w.o
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -ffreestanding -DSTRING_ALIKE $(foreach n,$(STRING_NAMES),-D$(n)=a_$(n)) -c $(ROOT)/kernel/core/string.c -o $@.a.o
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter-out %/kernel/core/string.c,$^) $@.w.o $@.a.o $(HOST_LDFLAGS) -o $@
+
 $(HOST_OUT)/test_diskid: $(call src_paths,$(HOST_DISKID_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)

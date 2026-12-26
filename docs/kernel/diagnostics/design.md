@@ -431,10 +431,18 @@ table cannot make the crash test pass. The harness runs with
 
 ## string.c
 
-Byte loops for `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`,
-`strnlen`, `strcmp`, `strncmp`, `strlcpy`. They carry the standard names
-because the compiler emits calls to them for aggregate copies; word-sized
-fast paths wait for a measurement (coding rule 9).
+`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strnlen`, `strcmp`,
+`strncmp`, `strlcpy`. They carry the standard names because the compiler
+emits calls to them for aggregate copies.
+
+The three that move memory do it eight bytes at a time once the
+destination is aligned (MEM-17): every new page is zeroed and every page
+read from a file or copied after a fork goes through them, and a page took
+0.8 us a byte at a time and takes 0.1 us. On x86-64 the source may be at
+any address. On AArch64 a word is moved only between ends that are aligned
+alike, because an unaligned access faults while the MMU is off and on device
+memory; the rest goes by bytes there. No vector registers: the kernel does
+not save them for itself. The others are loops of bytes.
 
 ## lockup.c: a program counter seen from another CPU
 

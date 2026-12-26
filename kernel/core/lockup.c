@@ -1,22 +1,16 @@
 /*
- * lockup.c - A CPU's program counter, seen from another CPU; the soft-
- * and hard-lockup detectors (docs/kernel/diagnostics/design.md,
- * "Lockups").
+ * lockup.c - A CPU's program counter, seen from another CPU; the soft- and hard-lockup detectors
+ * (docs/kernel/diagnostics/design.md, "Lockups").
  *
- * The rule, stated once: a CPU's interrupted context is recorded by
- * that CPU, in its own handler, into its own per-CPU buffer, without a
- * lock and without printing; whoever asked reads the buffers and
- * prints. It follows from what an NMI may do (nothing that blocks,
- * nothing that takes a lock the interrupted code may hold -- the
- * console's included) and from what a frame-pointer walk needs (the
- * walker's checks are written for the local thread's stack; another
- * CPU's live stack cannot be walked from outside).
+ * The rule, stated once: a CPU's interrupted context is recorded by that CPU, in its own handler, into its own
+ * per-CPU buffer, without a lock and without printing; whoever asked reads the buffers and prints. It follows from
+ * what an NMI may do (nothing that blocks, nothing that takes a lock the interrupted code may hold -- the console's
+ * included) and from what a frame-pointer walk needs (the walker's checks are written for the local thread's stack;
+ * another CPU's live stack cannot be walked from outside).
  *
- * There is one reporter at a time and nobody waits to become it: a
- * reporter may be waiting with interrupts off (the tick is where the
- * detectors run), and a second CPU spinning for the slot with its own
- * interrupts off would stop its own ticks and, on AArch64, its own
- * answers -- a diagnostic that manufactures the stall it diagnoses.
+ * There is one reporter at a time and nobody waits to become it: a reporter may be waiting with interrupts off (the
+ * tick is where the detectors run), and a second CPU spinning for the slot with its own interrupts off would stop its
+ * own ticks and, on AArch64, its own answers -- a diagnostic that manufactures the stall it diagnoses.
  */
 
 #include <kernel/lockdep.h>
@@ -47,10 +41,9 @@ static bool g_expected;                     /* a test asked for the report it is
 static struct lockup_stats g_stats;         /* the reports' facts: under g_stats_lock */
 static uint64_t g_samples, g_samples_busy;   /* the sample counters: atomic, outside the lock */
 static uint64_t g_samples_waits;             /* deadlines armed: the bound is total, so one per sample */
-/* Every report writes its fields and bumps its counter under this leaf
- * lock, and the reader takes it too, so a snapshot is one report's, never
- * two watchers' fields mixed (a soft and a hard report may land in the
- * same tick on different CPUs). Never held across a sample or a print. */
+/* Every report writes its fields and bumps its counter under this leaf lock, and the reader takes it too, so a
+ * snapshot is one report's, never two watchers' fields mixed (a soft and a hard report may land in the same tick on
+ * different CPUs). Never held across a sample or a print. */
 static spinlock_t g_stats_lock = SPINLOCK_INIT("lockup-stats");
 
 /* --- the sample --- */
@@ -97,10 +90,9 @@ bool lockup_sample_all_info(const struct arch_trap_frame *self, uint64_t timeout
     if (info == NULL)
         info = &local;
     *info = (struct lockup_sample_info){ 0 };
-    /* From the tick this runs with interrupts off; a self-test calls it
-     * from a thread, and "me" -- excluded from the targets, and the
-     * sample recorded locally -- must be one CPU throughout (S25). The
-     * wait spins with interrupts on, which preemption off allows. */
+    /* From the tick this runs with interrupts off; a self-test calls it from a thread, and "me" -- excluded from the
+     * targets, and the sample recorded locally -- must be one CPU throughout (S25). The wait spins with interrupts
+     * on, which preemption off allows. */
     preempt_disable();
     unsigned me = arch_cpu_id();
     int expected = 0;
@@ -117,9 +109,8 @@ bool lockup_sample_all_info(const struct arch_trap_frame *self, uint64_t timeout
     uint64_t seq = __atomic_add_fetch(&g_sample_seq, 1, __ATOMIC_ACQ_REL);
     cpumask_t targets = cpu_online_mask() & ~CPUMASK_OF(me);
 
-    /* The claim, then the interrupt, per target: a target that answers
-     * an earlier NMI in between sees this request pending and answers
-     * it too, which is the right outcome. */
+    /* The claim, then the interrupt, per target: a target that answers an earlier NMI in between sees this request
+     * pending and answers it too, which is the right outcome. */
     for (unsigned c = 0; c < cpu_count(); c++) {
         if (!(targets & CPUMASK_OF(c)))
             continue;
@@ -132,14 +123,11 @@ bool lockup_sample_all_info(const struct arch_trap_frame *self, uint64_t timeout
     record(&this_cpu()->sample, self, seq, false);
 
     /* One wait for every target together: the bound is total. */
-    /* The raw clock: this window is LOCKUP_SAMPLE_TIMEOUT_NS (5 ms),
-     * barely above the 4 ms tick that clock_deadline_ns falls back to on
-     * a machine whose counter is not common -- a deadline that coarse
-     * would fire a tick early and report a CPU as unresponsive that had
-     * simply not been asked yet. The sample runs in a controlled window
-     * on one CPU; a diagnostic that is occasionally wrong about a
-     * nanosecond is better than one that is regularly wrong about a
-     * CPU. */
+    /* The raw clock: this window is LOCKUP_SAMPLE_TIMEOUT_NS (5 ms), barely above the 4 ms tick that
+     * clock_deadline_ns falls back to on a machine whose counter is not common -- a deadline that coarse would fire a
+     * tick early and report a CPU as unresponsive that had simply not been asked yet. The sample runs in a controlled
+     * window on one CPU; a diagnostic that is occasionally wrong about a nanosecond is better than one that is
+     * regularly wrong about a CPU. */
     uint64_t armed = clock_now_ns();
     uint64_t deadline = armed + timeout_ns;
     __atomic_fetch_add(&g_samples_waits, 1, __ATOMIC_RELAXED);   /* the one wait, counted where it is armed */
@@ -147,9 +135,8 @@ bool lockup_sample_all_info(const struct arch_trap_frame *self, uint64_t timeout
     info->wait_ns = deadline - armed;   /* the interval actually armed, read back from the deadline */
     cpumask_t got = 0;
     for (;;) {
-        /* Read the deadline before the response sweep. A clock read can
-         * be interrupted (or its vCPU descheduled) while answers arrive.
-         * Even on expiry, collect those publications before returning. */
+        /* Read the deadline before the response sweep. A clock read can be interrupted (or its vCPU descheduled)
+         * while answers arrive. Even on expiry, collect those publications before returning. */
         bool expired = clock_now_ns() >= deadline;
         for (unsigned c = 0; c < cpu_count(); c++) {
             if ((targets & CPUMASK_OF(c)) && !(got & CPUMASK_OF(c)) &&
@@ -179,14 +166,11 @@ bool lockup_sample_cpu(unsigned cpu, uint64_t timeout_ns, struct cpu_sample *out
     __atomic_store_n(&pc->sample.want, seq, __ATOMIC_RELEASE);
     if (!arch_ipi_send_nmi(cpu))
         ipi_send(cpu, IPI_SAMPLE);
-    /* The raw clock: this window is LOCKUP_SAMPLE_TIMEOUT_NS (5 ms),
-     * barely above the 4 ms tick that clock_deadline_ns falls back to on
-     * a machine whose counter is not common -- a deadline that coarse
-     * would fire a tick early and report a CPU as unresponsive that had
-     * simply not been asked yet. The sample runs in a controlled window
-     * on one CPU; a diagnostic that is occasionally wrong about a
-     * nanosecond is better than one that is regularly wrong about a
-     * CPU. */
+    /* The raw clock: this window is LOCKUP_SAMPLE_TIMEOUT_NS (5 ms), barely above the 4 ms tick that
+     * clock_deadline_ns falls back to on a machine whose counter is not common -- a deadline that coarse would fire a
+     * tick early and report a CPU as unresponsive that had simply not been asked yet. The sample runs in a controlled
+     * window on one CPU; a diagnostic that is occasionally wrong about a nanosecond is better than one that is
+     * regularly wrong about a CPU. */
     uint64_t deadline = clock_now_ns() + timeout_ns;
     bool got = false;
     for (;;) {
@@ -238,9 +222,8 @@ void lockup_print_sample(unsigned cpu, const struct cpu_sample *s)
 
 void lockup_print_samples(cpumask_t answered)
 {
-    /* No local `now`: every age below is a stamp another CPU wrote, and
-     * clock_since_ns reads the clock itself so the subtraction cannot
-     * underflow (docs/audit/next-subsystem-cpu-clock.md). */
+    /* No local `now`: every age below is a stamp another CPU wrote, and clock_since_ns reads the clock itself so the
+     * subtraction cannot underflow (docs/audit/next-subsystem-cpu-clock.md). */
     unsigned n = cpu_count();
     for (unsigned c = 0; c < n; c++) {
         struct percpu *pc = percpu_get(c);
@@ -322,10 +305,9 @@ void lockup_tick(struct arch_trap_frame *frame, uint64_t now)
     if (rq == NULL)
         return;
 
-    /* Soft: this CPU has not switched while something waits. The reads
-     * are unlocked: `switches` and `nr_running` change under the
-     * run-queue lock another CPU may hold; a torn read is a late report,
-     * never a false one, because the counter only grows. */
+    /* Soft: this CPU has not switched while something waits. The reads are unlocked: `switches` and `nr_running`
+     * change under the run-queue lock another CPU may hold; a torn read is a late report, never a false one, because
+     * the counter only grows. */
     uint64_t sw = __atomic_load_n(&rq->switches, __ATOMIC_RELAXED);
     unsigned runnable = __atomic_load_n(&rq->nr_running, __ATOMIC_RELAXED);
     if (rq->current != rq->idle && runnable > 0 && sw == pc->last_switches) {
@@ -374,9 +356,8 @@ void lockup_init(void)
 
 void lockup_get_stats(struct lockup_stats *out)
 {
-    /* The reports' fields under their lock; the two sample counters live
-     * outside the struct and are read atomically, so no field is read two
-     * ways at once. */
+    /* The reports' fields under their lock; the two sample counters live outside the struct and are read atomically,
+     * so no field is read two ways at once. */
     arch_irq_state_t st = spin_lock_irqsave(&g_stats_lock);
     *out = g_stats;
     spin_unlock_irqrestore(&g_stats_lock, st);

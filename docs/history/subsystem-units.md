@@ -5236,3 +5236,8 @@ See the [history index](README.md).
     the lock that a sleeping processor needs to wake.
   - `arch_mmu_shootdown_poll`, `arch_cpu_relax_long`, `shootdown-masked`, `tools/masked-shootdown-probe.py`.
   - Backlog SMP-10. Report: `docs/audit/2026-12-26-masked-shootdown-report.md`.
+- **Memory moves a word at a time** (2026-12-26, `word-copies`):
+  - The kernel's `memcpy`, `memmove` and `memset` go eight bytes at a time; they went one.
+    A page takes an eighth of the time to clear or to copy.
+  - `tests/host/test_string.c`.
+  - Backlog MEM-17. Report: `docs/audit/2026-12-26-word-copies-report.md`.

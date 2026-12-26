@@ -207,7 +207,7 @@ indirectly.
 
 ## What is not tested yet
 
-- Host-side unit tests of `printf.c` and `string.c` (they run only as
+- Host-side unit tests of `printf.c` (it runs only as
   in-kernel self-tests).
 - Booting on real hardware or under Parallels (QEMU is the defined test
   platform; hardware is a later milestone).

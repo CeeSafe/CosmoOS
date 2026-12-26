@@ -1,22 +1,39 @@
 /*
  * string.c - Freestanding memory and string primitives.
  *
- * Plain C loops. The compiler is told these are the real memcpy/memset
- * (they carry the standard names) so it must not turn their bodies back
- * into calls to themselves; -ffreestanding guarantees that. Word-sized
- * fast paths can come later behind measurements, per coding rule 9.
+ * Plain C loops, built so that the compiler does not turn their bodies back into calls to themselves
+ * (-ffreestanding). What is copied or set goes eight bytes at a time where it can (KM-1): AArch64 takes an
+ * unaligned word as a fault while its MMU is off, so there both ends must be aligned alike.
  */
-
 #include <kernel/string.h>
 
 #include <stdint.h>
 
-void *memcpy(void *dst, const void *src, size_t n)
+#if defined(__x86_64__) && !defined(STRING_ALIKE)
+struct word { uint64_t v; } __attribute__((packed, may_alias));   /* at any address */
+#define WORDS(d, s) 1
+#else
+struct word { uint64_t v; } __attribute__((may_alias));
+#define WORDS(d, s) ((((uintptr_t)(d) ^ (uintptr_t)(s)) & 7) == 0)
+#endif
+#define W(p) (((struct word *)(uintptr_t)(p))->v)
+
+/* From the first byte on: also right where `d` is below `s` and they overlap. */
+static inline void forward(uint8_t *d, const uint8_t *s, size_t n)
 {
-    uint8_t *d = dst;
-    const uint8_t *s = src;
+    if (WORDS(d, s)) {
+        for (; n != 0 && ((uintptr_t)d & 7) != 0; n--)
+            *d++ = *s++;
+        for (; n >= 8; n -= 8, d += 8, s += 8)
+            W(d) = W(s);
+    }
     while (n--)
         *d++ = *s++;
+}
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    forward(dst, src, n);
     return dst;
 }
 
@@ -24,25 +41,29 @@ void *memmove(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
     const uint8_t *s = src;
-
-    if (d == s || n == 0)
+    if (d <= s) {
+        forward(d, s, n);
         return dst;
-
-    if (d < s) {
-        while (n--)
-            *d++ = *s++;
-    } else {
-        d += n;
-        s += n;
-        while (n--)
-            *--d = *--s;
     }
+    d += n, s += n;
+    if (WORDS(d, s)) {
+        for (; n != 0 && ((uintptr_t)d & 7) != 0; n--)
+            *--d = *--s;
+        for (; n >= 8; n -= 8)
+            d -= 8, s -= 8, W(d) = W(s);
+    }
+    while (n--)
+        *--d = *--s;
     return dst;
 }
 
 void *memset(void *dst, int c, size_t n)
 {
     uint8_t *d = dst;
+    for (; n != 0 && ((uintptr_t)d & 7) != 0; n--)
+        *d++ = (uint8_t)c;
+    for (uint64_t v = (uint8_t)c * 0x0101010101010101ull; n >= 8; n -= 8, d += 8)
+        W(d) = v;
     while (n--)
         *d++ = (uint8_t)c;
     return dst;
