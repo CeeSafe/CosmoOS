@@ -10,6 +10,8 @@
  * reference is given back.
  */
 
+#include <time.h>
+
 #include "harness.h"
 
 #include <kernel/errno.h>
@@ -195,9 +197,16 @@ void mutex_lock(struct mutex *m)
     g_held[i] = true;
 }
 
+/* A cache's lock that another thread holds: what that thread does while somebody tries it. */
+static void (*g_busy)(struct mutex *m);
+
 bool mutex_trylock(struct mutex *m)
 {
     unsigned i = mutex_slot(m);
+    if (g_busy != NULL) {
+        g_busy(m);
+        return false;
+    }
     if (g_held[i] || chance(6)) {
         note(31, 0);
         return false;
@@ -723,10 +732,89 @@ static void test_pagecache_sessions(void)
     host_arena_destroy();
 }
 
+/* ---- the reclaim's victim (MEM-16) ---- */
+
+static void fill_file(struct vnode *vn, unsigned from, unsigned n)
+{
+    static uint8_t b[PAGE_SIZE];
+    vn->size = (uint64_t)(from + n) * PAGE_SIZE;
+    for (unsigned i = from; i < from + n; i++)
+        EXPECT(pagecache_read(vn, (uint64_t)i * PAGE_SIZE, b, PAGE_SIZE) == PAGE_SIZE);
+}
+
+static unsigned g_tried;
+
+/* The thread that has the victim's cache locked drops its pages, the victim among them. It can only while nobody holds
+ * the LRU lock, as each of them leaves the LRU first. */
+static void busy_drops(struct mutex *m)
+{
+    struct vnode *vn = &g_vn[1];
+    EXPECT(m == &vn->pc.lock);
+    g_tried++;
+    if (harness_locks_held() != 0)
+        return;
+    g_busy = NULL;
+    pagecache_truncate(vn, 0);
+    g_busy = busy_drops;
+}
+
+static void test_busy_victim(void)
+{
+    g_faults = false;
+    host_arena_init((size_t)ARENA_PAGES * PAGE_SIZE);
+    pagecache_set_limit(0);
+    setup();
+    fill_file(&g_vn[1], 0, 4);
+    g_tried = 0;
+    g_busy = busy_drops;
+    /* Sixteen tries, each a page of a file that is busy; none is read after its lock could not be had. */
+    EXPECT(pagecache_reclaim(8) == 0 && g_tried == 16);
+    g_busy = NULL;
+    EXPECT(g_vn[1].pc.nr_pages == 4 && pagecache_reclaim(8) == 4 && g_vn[1].pc.nr_pages == 0);
+    EXPECT(g_live == 0);
+    host_arena_destroy();
+}
+
+static double evict_us(unsigned pages)
+{
+    struct vnode *vn = &g_vn[1];
+    double best = 1e9;
+    unsigned have = vn->pc.nr_pages;
+    fill_file(vn, have, pages - have);
+    for (unsigned round = 0; round < 16; round++) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        EXPECT(pagecache_reclaim(16) == 16);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        double us = (double)(b.tv_sec - a.tv_sec) * 1e6 + (double)(b.tv_nsec - a.tv_nsec) / 1e3;
+        best = us < best ? us : best;
+    }
+    return best;
+}
+
+/* What one page costs to evict does not follow how many are cached: it did, a step for each of them, under a lock with
+ * interrupts off. Sixteen times the pages, so sixteen times the steps; four times is what is let pass. */
+static void test_evict_cost(void)
+{
+    enum { FEW = 1024, MANY = 16 * FEW };
+    g_faults = false;
+    host_arena_init((size_t)(MANY + 64) * PAGE_SIZE);
+    pagecache_set_limit(0);
+    setup();
+    double few = evict_us(FEW), many = evict_us(MANY);
+    printf("  16 pages evicted of %u in %.1f us, of %u in %.1f us\n", FEW, few, MANY, many);
+    EXPECT(many < 4 * few + 20);
+    pagecache_drop(&g_vn[1], false);
+    EXPECT(g_live == 0);
+    host_arena_destroy();
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "pagecache_sessions", test_pagecache_sessions },
+        { "busy_victim", test_busy_victim },
+        { "evict_cost", test_evict_cost },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

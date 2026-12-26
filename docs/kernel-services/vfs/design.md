@@ -249,8 +249,13 @@ dirty pages in ascending index order and puts them back on the LRU.
 Before a read, write or page get/put locks a cache,
 `reclaim_if_needed` evicts clean LRU-tail pages while the global count
 is at or above `pagecache_limit()` (a quarter of RAM at boot;
-`docs/kernel/security/design.md` §3). The frame is addressed through the
-direct map. Memory: 48 bytes of entry per cached page plus the page.
+`docs/kernel/security/design.md` §3). Both of the victim's holds, a
+reference to its vnode and its cache's lock, are tried under the LRU's
+spinlock: a page leaves the LRU before it is dirtied or freed, and that
+takes the cache's lock, so the victim cannot change between being found
+and being taken. An eviction costs the same however many pages are cached
+(MEM-16: it looked the victim up on the whole LRU). The frame is
+addressed through the direct map. Memory: 48 bytes of entry per cached page plus the page.
 
 **Mapped into user space (the file-regions unit,
 `docs/kernel/memory/design.md` §7).** A cache frame carries

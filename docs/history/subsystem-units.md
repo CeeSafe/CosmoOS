@@ -5210,3 +5210,9 @@ See the [history index](README.md).
     directory itself, and `read` and `getdents64` through it are `-EBADF`.
   - `lxpath`, in every boot test; `tools/o-path-probe.py`.
   - Backlog LX-47. Report: `docs/audit/2026-12-25-linux-o-path-report.md`.
+- **Evicting a page costs one step** (2026-12-26, `reclaim-walk`):
+  - A full page cache looked for each page it evicted on the list of all of them, with
+    interrupts off, and could read an entry another thread had freed. The victim is now
+    locked while it is found.
+  - `test_pagecache`'s `busy_victim` and `evict_cost`, `tools/reclaim-walk-probe.py`.
+  - Backlog MEM-16. Report: `docs/audit/2026-12-26-reclaim-walk-report.md`.
