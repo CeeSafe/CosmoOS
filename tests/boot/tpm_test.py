@@ -57,6 +57,16 @@ class Chip:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def firmware(arch):
+    """Has QEMU start a firmware that knows the chip and measures into it, unless OVMF_CODE names one. Debian's plain
+    ARM64 firmware (edk2 2025.02 on) does not; the one it builds for Secure Boot does, and starts anything while it has
+    no keys. Before that release both did."""
+    known = {"aarch64": ("/usr/share/AAVMF/AAVMF_CODE.secboot.fd", "/usr/share/AAVMF/AAVMF_CODE.ms.fd")}
+    for path in known.get(arch, ()):
+        if os.path.exists(path):
+            os.environ.setdefault("OVMF_CODE", path)
+
+
 def boot(work, image, name, extra, timeout, script):
     copy = os.path.join(work, f"{name}.img")
     shutil.copyfile(image, copy)
@@ -116,6 +126,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=300.0)
     args = ap.parse_args()
     arch = os.environ.get("QEMU_ARCH", "x86_64")
+    firmware(arch)
     work = args.workdir
     if os.path.isdir(work):
         shutil.rmtree(work)

@@ -29,6 +29,9 @@ read before it gives it to anyone. `/sys/class/tpm` is in `sysfs.cee`, over `tpm
 
 ## Gaps
 
+- Debian's plain ARM64 firmware since edk2 2025.02 does not know the chip, so nothing is
+  measured there and the loader says nothing. The test starts the one built for Secure
+  Boot, which does.
 - The firmware's event log is not handed to programs, so what registers 0 to 7 hold can
   be compared but not explained.
 - No real machine has been tried.
