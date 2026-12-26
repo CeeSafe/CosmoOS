@@ -4999,6 +4999,12 @@ See the [history index](README.md).
     `/sys/class/dmi/id` and `/sys/firmware/dmi/tables` have them.
   - `test_smbios`, `fuzz_smbios`, `lxsysfs`'s `dmi`.
   - Report: `docs/audit/2026-12-24-smbios-report.md`.
+- **A cloud's own settings at first boot** (2026-12-24, `cloud-metadata`):
+  - `cosmo-seed` asks the settings service of Amazon, Google, DigitalOcean or OpenStack
+    for the SSH keys, the host name and user-data, on a machine whose firmware says that
+    it is there (`userland/system/metadata.cee`).
+  - `test_metadata`; `make test-cloud` has the stages `amazon`, `google` and `silent`.
+  - Report: `docs/audit/2026-12-24-cloud-metadata-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

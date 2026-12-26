@@ -491,6 +491,12 @@ that file. Each stage boots the one installed disk; logs in
 | `pending` | an upgrade to B stopped after its set switch: `--repair` finishes its base pass; then B, B |
 | `last` | on a disk of its own, from the published `BE_LAST_TAG` (v1.0.14), the release before this build (roadmap 1.3 R0): it installs itself, its own `cosmo-upgrade` takes the environment and switches to A; A boots verified on its own base system, whose version `--list` gives and which is not v1.0.14's, and `--list` names the environment; A's `--rollback` reboots into v1.0.14 verified with the release key, with the `/etc` file as it was before the upgrade. `BE_ONLY=last` runs it alone |
 
+## `test_metadata` (host)
+
+`metadata.cee` against four clouds of the test's: each setting by a length, in chunks and
+to the connection's end, what an instance does not have, a token that would be a header of
+its own, answers that are damaged or too long, and each answer cut at each byte.
+
 ## `make test-cloud` (`tests/boot/cloud_test.py`)
 
 Roadmap 1.3 R2's acceptance (design.md, "First boot without a console").
@@ -530,6 +536,13 @@ ed25519`), and the seeds are written by `tools/mkseed.py`.
   disk root, the growth lines, not one `cosmo-seed:` line, eth0 bound by
   the kernel's DHCP client to `10.0.2.15`, `df -k /` the grown size, and
   no `/var/lib/cloud`.
+- **amazon**, **google**: that disk, on a machine whose SMBIOS says `Amazon EC2` or
+  `Google Compute Engine` and whose network is 169.254.0.0/16, where slirp hands each
+  connection to 169.254.169.254 to `tests/boot/cloud_service.py`. It refuses a question
+  without Amazon's token or Google's header, which fails the stage. The host name and the
+  key come from it; the second is another instance, whose key is there already.
+- **silent**: Amazon's machine with nobody at that address: one line, and the boot goes on
+  with what it had.
 
 ## `make test-net-login` (`tests/boot/net_login_test.py`)
 

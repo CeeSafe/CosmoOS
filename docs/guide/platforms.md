@@ -13,6 +13,18 @@ no memory above 4 GiB, a CPU with and without the RNDR instruction, no
 serial port -- and both architectures with 1, 4 and 8 GiB of RAM, by
 `make test-platforms`.
 
+## In a cloud
+
+The cloud image, `cosmoos-ARCH-cloud.qcow2`, starts without a console: it takes its SSH key
+and its host name from a seed disk or, at Amazon, Google, DigitalOcean and in OpenStack,
+from the cloud's own settings, as other systems do. Name your key when you create the
+machine and log in as root: `ssh root@ADDRESS`. At Google the key has to be in the
+machine's or the project's metadata with no end; the console's SSH button, whose keys
+last minutes, does not work.
+
+This was tested with programs that stand in for Amazon's and Google's services. No
+machine at a cloud has run it yet.
+
 ## Parallels Desktop 27 on Apple Silicon (AArch64)
 
 The AArch64 image boots to the live shell since v1.0.1, and since v1.0.3

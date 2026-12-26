@@ -1,13 +1,15 @@
 // cosmo-seed.cee - first boot without a console: the SSH key, the host name and the network from a cloud-init NoCloud
-// seed (roadmap 1.3 R2; docs/userland/design.md, "First boot without a console"). A whole user program in CeeSafe
-// (docs/build/ceesafe.md, "User programs"); the seed's readers and YAML are seed.cee's, linked beside it.
+// seed, or the key and the name from the cloud that the machine is in (roadmap 1.3 R2; docs/userland/design.md, "First
+// boot without a console"). A whole user program in CeeSafe (docs/build/ceesafe.md, "User programs"); the seed's readers
+// and YAML are seed.cee's and a cloud's answers are read by metadata.cee, both linked beside it.
 //
 //   cosmo-seed
 //
 // /etc/rc runs it before `svc boot` (dropbear must find the key when it starts) and before `hostname -F`. It reads
 // every block device /dev/blkctl lists that is not mounted and not the boot device, by sectors, for one seed: an ISO
-// 9660 volume or a FAT volume labelled `cidata`. No seed: nothing is printed and the boot is as before. More than one:
-// none is used, and a line says which.
+// 9660 volume or a FAT volume labelled `cidata`. More than one: none is used, and a line says which. No seed, on a
+// machine whose firmware says that it is in a cloud known here (/sys/class/dmi/id): the cloud's settings service is
+// asked, for at most half a minute. Otherwise nothing is printed and the boot is as before.
 //
 // meta-data (instance-id, local-hostname), user-data when its first line is `#cloud-config` (hostname,
 // ssh_authorized_keys) and network-config version 2 (ethernets: dhcp4, one IPv4 address, the default gateway, name
@@ -23,6 +25,7 @@
 @header(
     "uapi/cosmo/blkctl.h",
     "uapi/cosmo/netctl.h",
+    "cosmo/syscall.h",
     "errno.h",
     "fcntl.h",
     "stdio.h",
@@ -80,8 +83,34 @@ extern "C" {
     fn unlink(path: *CChar) -> i32;
     fn mkdir(path: *CChar, mode: u32) -> i32;
     fn chmod(path: *CChar, mode: u32) -> i32;
+    fn usleep(us: u64) -> i32;
     fn sethostname(name: *CChar, len: usize) -> i32;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
 
+    @cvalue("SYS_socket")
+    const SYS_SOCKET: i64 = 23;
+    @cvalue("SYS_connect")
+    const SYS_CONNECT: i64 = 27;
+    @cvalue("SYS_poll")
+    const SYS_POLL: i64 = 120;
+    @cvalue("SYS_clock_ns")
+    const SYS_CLOCK_NS: i64 = 6;
+    @cvalue("COSMO_AF_INET")
+    const AF_INET: i64 = 2;
+    @cvalue("COSMO_SOCK_STREAM | COSMO_SOCK_NONBLOCK")
+    const STREAM_NONBLOCK: i64 = 0x801;
+    @cvalue("COSMO_IO_READABLE")
+    const READABLE: u16 = 1;
+    @cvalue("COSMO_IO_WRITABLE")
+    const WRITABLE: u16 = 2;
+    @cvalue("sizeof(struct cosmo_pollfd) == 8")
+    const POLLFD_LAYOUT: bool = true;
+    @cvalue("sizeof(struct cosmo_sockaddr) == 28 && offsetof(struct cosmo_sockaddr, port) == 2")
+    const SOCKADDR_LAYOUT: bool = true;
+    @cvalue("EINPROGRESS")
+    const EINPROGRESS: i64 = 115;
+    @cvalue("ETIMEDOUT")
+    const ETIMEDOUT: i64 = 110;
     @cvalue("O_RDONLY")
     const O_RDONLY: u32 = 0;
     @cvalue("O_WRONLY")
@@ -169,6 +198,25 @@ extern "C" {
     fn yaml_str(slot: u32, from: i32, path: *CChar) -> *CChar;
 }
 
+// metadata.cee's exports.
+extern "C" {
+    fn metadata_cloud(maker: *CChar, product: *CChar) -> i32;
+    fn metadata_cloud_name(cloud: i32) -> *CChar;
+    fn metadata_whole(reply: *u8, length: usize) -> bool;
+    fn metadata_start(
+        cloud: i32,
+        exchange: extern "C" fn(*mut void, *u8, usize, *mut u8, usize) -> i64,
+        ctx: *mut void,
+        scratch: *mut u8,
+        room: usize,
+    ) -> i32;
+    fn metadata_text(what: i32, out: *mut u8, room: usize) -> i64;
+    fn metadata_keys(out: *mut u8, room: usize, scratch: *mut u8, space: usize, passing: *mut u32) -> i64;
+}
+const CLOUD_ID: i32 = 0;
+const CLOUD_HOSTNAME: i32 = 1;
+const CLOUD_USER_DATA: i32 = 2;
+
 const SEED_ISO: i32 = 1;
 const YAML_SCALAR: i32 = 1;
 const YAML_MAP: i32 = 2;
@@ -192,6 +240,7 @@ struct State {
     user: [u8; 65537];
     net: [u8; 65537];
     keys: [u8; 65537];
+    given: [u8; 65537]; // a cloud's keys
     snap: [u8; 41436];
     cmd: cosmo_netctl_ipv4;
     status: i32;
@@ -221,6 +270,7 @@ static mut STATE: State = State {
     user: [0; 65537],
     net: [0; 65537],
     keys: [0; 65537],
+    given: [0; 65537],
     snap: [0; 41436],
     cmd: cosmo_netctl_ipv4 { version: 0, op: 0, ifname: [0; 16], addr: 0, gateway: 0, prefix: 0, reserved: [0; 3] },
     status: 0,
@@ -663,6 +713,90 @@ fn hasLine(text: Slice<u8>, want: Slice<u8>) -> bool {
     return false;
 }
 
+/// Keys being added to /root/.ssh/authorized_keys, whose text is the state's `keys`.
+struct Adding {
+    length: usize;
+    added: u64;
+    kept: u64;
+    full: bool;
+}
+
+/// Read the file of keys there is, for a source that has some to add.
+/// Safety: as st.
+unsafe fn keysBegin(k: borrow mut Adding) -> bool {
+    var buffer = [0u8; 256];
+    if (mkdir("/root/.ssh\0".ptr as *CChar, 448) < 0 && !exists("/root/.ssh\0".ptr as *CChar)) {
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("cosmo-seed: /root/.ssh");
+        fail(mut line);
+        problem();
+        return false;
+    }
+    let _ = chmod("/root/.ssh\0".ptr as *CChar, 448);
+    let s = st();
+    let have = readSmall("/root/.ssh/authorized_keys\0".ptr as *CChar, mut s.keys[..]);
+    if (have < 0) {
+        s.keys[0] = 0;
+    } else {
+        k.length = truncate<usize>(have);
+    }
+    return true;
+}
+
+/// Add `key`, one line, unless the file has it.
+/// Safety: as st; after keysBegin.
+unsafe fn keysAdd(k: borrow mut Adding, key: Slice<u8>) {
+    let s = st();
+    if (hasLine(s.keys[..k.length], key)) {
+        k.kept += 1;
+        return;
+    }
+    if (k.full || k.length + key.length + 2 >= 65537) {
+        if (!k.full) {
+            var buffer = [0u8; 256];
+            var line = TextWriter.create(mut buffer[..]);
+            line.text("cosmo-seed: /root/.ssh/authorized_keys would pass 64 KiB; a key is not added\n");
+            emit(borrow line);
+            problem();
+        }
+        k.full = true;
+        return;
+    }
+    if (k.length > 0 && s.keys[k.length - 1] != 10) {
+        s.keys[k.length] = 10;
+        k.length += 1;
+    }
+    s.keys[k.length..k.length + key.length].copyFrom(key);
+    k.length += key.length;
+    s.keys[k.length] = 10;
+    k.length += 1;
+    s.keys[k.length] = 0;
+    k.added += 1;
+}
+
+/// Write the file, and say how many keys are new.
+/// Safety: as st; after keysBegin.
+unsafe fn keysEnd(k: borrow Adding) {
+    let path = "/root/.ssh/authorized_keys\0".ptr as *CChar;
+    let s = st();
+    if (k.added > 0 && !writeWhole(path, s.keys[..k.length], 384)) {
+        problem();
+        return;
+    }
+    let _ = chmod(path, 384);
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("cosmo-seed: ");
+    line.decimal(k.added);
+    line.text(" SSH key(s) added to /root/.ssh/authorized_keys");
+    if (k.kept > 0) {
+        line.text(" (others already there)");
+    }
+    line.text("\n");
+    emit(borrow line);
+}
+
+/// The keys a document's list has.
 /// Safety: as st; the document was parsed.
 unsafe fn applyKeys(slot: u32, list: i32) {
     let kind = yaml_type(slot, list);
@@ -677,25 +811,10 @@ unsafe fn applyKeys(slot: u32, list: i32) {
         problem();
         return;
     }
-    if (mkdir("/root/.ssh\0".ptr as *CChar, 448) < 0 && !exists("/root/.ssh\0".ptr as *CChar)) {
-        var line = TextWriter.create(mut buffer[..]);
-        line.text("cosmo-seed: /root/.ssh");
-        fail(mut line);
-        problem();
+    var a = Adding { length: 0, added: 0, kept: 0, full: false };
+    if (!keysBegin(mut a)) {
         return;
     }
-    let _ = chmod("/root/.ssh\0".ptr as *CChar, 448);
-    let path = "/root/.ssh/authorized_keys\0".ptr as *CChar;
-    let s = st();
-    var len: usize = 0;
-    let have = readSmall(path, mut s.keys[..]);
-    if (have < 0) {
-        s.keys[0] = 0;
-    } else {
-        len = truncate<usize>(have);
-    }
-    var added: u64 = 0;
-    var kept: u64 = 0;
     var k = yaml_child(slot, list);
     while (k >= 0) {
         let tp = yaml_text(slot, k);
@@ -711,44 +830,34 @@ unsafe fn applyKeys(slot: u32, list: i32) {
             line.text("cosmo-seed: user-data: an ssh_authorized_keys entry that is not one line; skipped\n");
             emit(borrow line);
             problem();
-        } else if (hasLine(s.keys[..len], key)) {
-            kept += 1;
         } else {
-            let need = key.length + 2;
-            if (len + need >= 65537) {
-                var line = TextWriter.create(mut buffer[..]);
-                line.text("cosmo-seed: /root/.ssh/authorized_keys would pass 64 KiB; a key is not added\n");
-                emit(borrow line);
-                problem();
-                break;
-            }
-            if (len > 0 && s.keys[len - 1] != 10) {
-                s.keys[len] = 10;
-                len += 1;
-            }
-            s.keys[len..len + key.length].copyFrom(key);
-            len += key.length;
-            s.keys[len] = 10;
-            len += 1;
-            s.keys[len] = 0;
-            added += 1;
+            keysAdd(mut a, key);
         }
         k = yaml_next(slot, k);
     }
-    if (added > 0 && !writeWhole(path, s.keys[..len], 384)) {
-        problem();
+    keysEnd(borrow a);
+}
+
+/// The keys in `text`, a line each.
+/// Safety: as st.
+unsafe fn applyKeyLines(text: Slice<u8>) {
+    var a = Adding { length: 0, added: 0, kept: 0, full: false };
+    if (text.length == 0 || !keysBegin(mut a)) {
         return;
     }
-    let _ = chmod(path, 384);
-    var line = TextWriter.create(mut buffer[..]);
-    line.text("cosmo-seed: ");
-    line.decimal(added);
-    line.text(" SSH key(s) added to /root/.ssh/authorized_keys");
-    if (kept > 0) {
-        line.text(" (others already there)");
+    var from: usize = 0;
+    while (from < text.length) {
+        var to = from;
+        while (to < text.length && text[to] != 10) {
+            to += 1;
+        }
+        let key = trimmed(text[from..to]);
+        if (key.length > 0) {
+            keysAdd(mut a, key);
+        }
+        from = to + 1;
     }
-    line.text("\n");
-    emit(borrow line);
+    keysEnd(borrow a);
 }
 
 // ---- Every boot: the network ----
@@ -1159,13 +1268,313 @@ unsafe fn applyNetwork(slot: u32) {
     }
 }
 
+// ---- An instance's settings, applied once ----
+
+/// Parse the state's user-data when it is a #cloud-config, and name the keys that are ignored.
+/// Safety: as st; the text is terminated.
+unsafe fn parseUser() -> bool {
+    let s = st();
+    let u = s.user[..];
+    let c = u[13];
+    if (u[..13] != "#cloud-config".bytes() || !(c == 10 || c == 13 || c == 0 || c == ' ' as u8)) {
+        var buffer = [0u8; 128];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("cosmo-seed: user-data is not #cloud-config; it is ignored\n");
+        emit(borrow line);
+        return false;
+    }
+    if (!parse(USER, borrow mut s.user as *mut [u8; 65537] as *mut u8, "user-data\0".ptr as *CChar)) {
+        return false;
+    }
+    unknownKeys(USER, yaml_root(USER), " hostname ssh_authorized_keys ", "user-data".bytes());
+    return true;
+}
+
+/// Whether instance `iid` is the one whose settings this system has.
+/// Safety: as st.
+unsafe fn isApplied(iid: Slice<u8>) -> bool {
+    var last = [0u8; 256];
+    let n = readSmall("/var/lib/cloud/instance-id\0".ptr as *CChar, mut last[..]);
+    return n >= 0 && trimmed(last[..truncate<usize>(n)]) == iid;
+}
+
+/// Safety: as st.
+unsafe fn sayApplied(iid: Slice<u8>, what: StringView) {
+    var buffer = [0u8; 512];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("cosmo-seed: instance ");
+    line.bytes(iid);
+    line.text(what);
+    emit(borrow line);
+}
+
+/// The host name (user-data's, or else `host` where it is not null) and the keys (user-data's and the lines `keys`), and
+/// that the instance has them.
+/// Safety: as st; `host` is null or a terminated string; user-data was parsed when `userOk`.
+unsafe fn applyInstance(iid: Slice<u8>, host: *CChar, userOk: bool, keys: Slice<u8>) {
+    if (mkdir("/var/lib\0".ptr as *CChar, 493) < 0 && !exists("/var/lib\0".ptr as *CChar)) {
+        problem();
+    }
+    if (mkdir("/var/lib/cloud\0".ptr as *CChar, 493) < 0 && !exists("/var/lib/cloud\0".ptr as *CChar)) {
+        var buffer = [0u8; 128];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("cosmo-seed: /var/lib/cloud");
+        fail(mut line);
+        problem();
+        return;
+    }
+    // The instance is recorded only if all of it applied: a failure here (problem()) leaves it to the next boot.
+    let sw = st();
+    let was = sw.status;
+    sw.status = 0;
+    var name = if (userOk) yaml_str(USER, -1, "hostname\0".ptr as *CChar) else 0 as *CChar;
+    if (name.isNull()) {
+        name = host;
+    }
+    if (!name.isNull() && strlen(name) > 0) {
+        applyHostname(name);
+    }
+    if (userOk) {
+        applyKeys(USER, yaml_get(USER, -1, "ssh_authorized_keys\0".ptr as *CChar));
+    }
+    applyKeyLines(keys);
+    let sa = st();
+    let applied = sa.status == 0;
+    if (was != 0) {
+        sa.status = was;
+    }
+    var text = [0u8; 256];
+    let keep = if (iid.length < 250) iid.length else 250;
+    text[..keep].copyFrom(iid[..keep]);
+    text[keep] = 10;
+    if (!applied) {
+        sayApplied(iid, " not recorded: what failed is tried again at the next boot\n");
+    } else if (writeWhole("/var/lib/cloud/instance-id\0".ptr as *CChar, text[..keep + 1], 420)) {
+        sayApplied(iid, " applied\n");
+    } else {
+        problem();
+    }
+}
+
+// ---- A cloud's settings service ----
+
+const MS: i64 = 1000000;
+/// How long one exchange may take, and how long the first is tried again: the network may only now be up.
+const EXCHANGE_MS: i64 = 5000;
+const FIRST_MS: i64 = 30000;
+
+/// A struct cosmo_pollfd (POLLFD_LAYOUT).
+struct PollFd {
+    handle: i32;
+    events: u16;
+    revents: u16;
+}
+
+/// Safety: a raw system call; each use passes what that call takes.
+unsafe fn sys(nr: i64, a1: i64, a2: i64, a3: i64) -> i64 => cosmo_syscall6(nr, a1, a2, a3, 0, 0, 0);
+
+/// Safety: as sys.
+unsafe fn now() -> i64 => sys(SYS_CLOCK_NS, 0, 0, 0);
+
+/// Wait until `fd` is ready for `events` or the time is `end`.
+/// Safety: as sys.
+unsafe fn ready(fd: i32, events: u16, end: i64) -> bool {
+    var p = PollFd { handle: fd, events: events, revents: 0 };
+    let left = end - now();
+    return left > 0 && sys(SYS_POLL, truncate<i64>(borrow mut p as *mut PollFd as usize), 1, left) == 1;
+}
+
+/// metadata.cee's exchange, by TCP with 169.254.169.254, port 80.
+/// Safety: `request` holds `length` bytes and `reply` `room`.
+@callback
+unsafe fn exchange(ctx: *mut void, request: *u8, length: usize, reply: *mut u8, room: usize) -> i64 {
+    let _ = ctx;
+    let end = now() + EXCHANGE_MS * MS;
+    let handle = sys(SYS_SOCKET, AF_INET, STREAM_NONBLOCK, 0);
+    if (handle < 0) {
+        return handle;
+    }
+    let fd = truncate<i32>(handle);
+    // A struct cosmo_sockaddr: the family, the port in the machine's order, a flow, the address, a scope.
+    let to: [u32; 7] = [truncate<u32>(AF_INET) | 80 << 16, 0, 0xFEA9FEA9, 0, 0, 0, 0];
+    var rc = sys(SYS_CONNECT, handle, truncate<i64>(borrow to as *[u32; 7] as usize), 28);
+    if (rc == -EINPROGRESS) {
+        rc = if (ready(fd, WRITABLE, end)) 0 else -ETIMEDOUT;
+    }
+    // The request fits the socket's empty buffer.
+    if (rc == 0 && write(fd, request as *void, length) != truncate<isize>(length)) {
+        rc = -ETIMEDOUT;
+    }
+    var got: usize = 0;
+    while (rc == 0 && got < room && !metadata_whole(reply as *u8, got)) {
+        if (!ready(fd, READABLE, end)) {
+            rc = -ETIMEDOUT;
+            break;
+        }
+        let n = read(fd, reply.add(got) as *mut void, room - got);
+        if (n <= 0) {
+            break; // the connection's end, or its loss: what came is looked at
+        }
+        got += truncate<usize>(n);
+    }
+    let _ = close(fd);
+    return if (rc == 0) truncate<i64>(got) else rc;
+}
+
+/// "cosmo-seed: CLOUD: what: why"; no why for an `error` of 0.
+/// Safety: as st.
+unsafe fn cloudFailed(cloud: i32, what: StringView, error: i64) {
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("cosmo-seed: ");
+    line.bytes(cs(metadata_cloud_name(cloud)));
+    line.text(": ");
+    line.text(what);
+    if (error != 0) {
+        line.text(": ");
+        line.bytes(cs(strerror(truncate<i32>(0 - error))));
+    }
+    line.text("\n");
+    emit(borrow line);
+    problem();
+}
+
+/// A name that the cloud gives, one line, cut to its first part where the whole is too long for a host name.
+/// Safety: as st.
+unsafe fn cloudHostname(out: SliceMut<u8>) -> i64 {
+    let n = metadata_text(CLOUD_HOSTNAME, out.ptr, out.length - 1);
+    if (n < 0) {
+        return n;
+    }
+    let name = trimmed(out[..truncate<usize>(n)]);
+    var length = name.length;
+    if (length > 64) {
+        for (i in 0..name.length) {
+            if (name[i] == '.' as u8) {
+                length = i;
+                break;
+            }
+        }
+    }
+    let from = name.ptr;
+    for (i in 0..length) {
+        out[i] = from.add(i).read();
+    }
+    out[length] = 0;
+    return truncate<i64>(length);
+}
+
+/// The settings of the cloud that this machine's firmware names, if it is one that is known here.
+/// Safety: as st.
+unsafe fn cloud() -> i32 {
+    var maker = [0u8; 128];
+    var product = [0u8; 128];
+    let m = readSmall("/sys/class/dmi/id/sys_vendor\0".ptr as *CChar, mut maker[..]);
+    let p = readSmall("/sys/class/dmi/id/product_name\0".ptr as *CChar, mut product[..]);
+    if (m <= 0 || p <= 0) {
+        return 0;
+    }
+    maker[truncate<usize>(m) - 1] = 0; // the line's end
+    product[truncate<usize>(p) - 1] = 0;
+    let which = metadata_cloud(borrow maker as *[u8; 128] as *CChar, borrow product as *[u8; 128] as *CChar);
+    if (which == 0) {
+        return 0;
+    }
+    let s = st();
+    let raw = borrow mut s.raw as *mut [u8; 65537] as *mut u8;
+    let end = now() + FIRST_MS * MS;
+    var iid = [0u8; 256];
+    var n: i64 = 0;
+    loop {
+        n = metadata_start(which, exchange, 0 as *mut void, raw, 65537) as i64;
+        if (n == 0) {
+            n = metadata_text(CLOUD_ID, raw, 65537);
+        }
+        if (n >= 0 || now() >= end) {
+            break;
+        }
+        let _ = usleep(500000);
+    }
+    if (n < 0) {
+        cloudFailed(which, "no answer from its settings service", n);
+        return 1;
+    }
+    let id = trimmed(s.raw[..truncate<usize>(n)]);
+    if (id.length == 0 || id.length > 250) {
+        cloudFailed(which, "what it gives is no instance id", 0);
+        return 1;
+    }
+    for (i in 0..id.length) {
+        if (id[i] <= ' ' as u8 || id[i] > 126) {
+            cloudFailed(which, "what it gives is no instance id", 0);
+            return 1;
+        }
+    }
+    let idLength = id.length;
+    iid[..idLength].copyFrom(id);
+    if (isApplied(iid[..idLength])) {
+        sayApplied(iid[..idLength], " already applied\n");
+        return st().status;
+    }
+    var buffer = [0u8; 256];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("cosmo-seed: ");
+    line.bytes(cs(metadata_cloud_name(which)));
+    line.text("\n");
+    emit(borrow line);
+
+    // Everything is read before anything is applied: a service that stops half-way leaves the instance to the next boot.
+    var passing: u32 = 0;
+    let given = borrow mut s.given as *mut [u8; 65537] as *mut u8;
+    let keys = metadata_keys(given, 65536, raw, 65537, borrow mut passing as *mut u32);
+    if (keys < 0) {
+        cloudFailed(which, "its SSH keys", keys);
+        return 1;
+    }
+    var host = [0u8; 1024];
+    let named = cloudHostname(mut host[..]);
+    if (named < 0 && named != -(ENOENT as i64)) {
+        cloudFailed(which, "its host name", named);
+        return 1;
+    }
+    let u = metadata_text(CLOUD_USER_DATA, borrow mut s.user as *mut [u8; 65537] as *mut u8, 65536);
+    if (u < 0 && u != -(ENOENT as i64)) {
+        cloudFailed(which, "its user-data", u);
+        return 1;
+    }
+    var userOk = false;
+    if (u > 0) {
+        let length = truncate<usize>(u);
+        var binary = false;
+        for (i in 0..length) {
+            binary = binary || s.user[i] == 0;
+        }
+        s.user[if (binary) 0usize else length] = 0; // a NUL would end it early: then it is no text
+        userOk = parseUser();
+    }
+    if (passing > 0) {
+        var left = TextWriter.create(mut buffer[..]);
+        left.text("cosmo-seed: ");
+        left.decimal(passing as u64);
+        left.text(" SSH key(s) that end some day are left out\n");
+        emit(borrow left);
+    }
+    applyInstance(
+        iid[..idLength],
+        if (named > 0) borrow host as *[u8; 1024] as *CChar else 0 as *CChar,
+        userOk,
+        s.given[..truncate<usize>(keys)],
+    );
+    return st().status;
+}
+
 // ---- The program ----
 
 /// Safety: `argv` holds `argc` strings (none are read).
 @export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, USER_CEE_PROGRAMS)
 unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
     if (!listDevices()) {
-        return 0; // no block devices to look at: nothing to do
+        return cloud(); // no block devices to look at
     }
     var buffer = [0u8; 512];
     let s = st();
@@ -1188,7 +1597,7 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
         seen += 1;
     }
     if (seen == 0) {
-        return 0;
+        return cloud();
     }
     if (seen > 1) {
         var line = TextWriter.create(mut buffer[..]);
@@ -1251,79 +1660,12 @@ unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
     }
     let iid = cs(iidp);
 
-    var userOk = false;
-    if (seedText("user-data\0".ptr as *CChar, mut s.user[..])) {
-        let head = "#cloud-config".bytes();
-        let u = s.user[..];
-        let c = u[13];
-        if (u[..13] == head && (c == 10 || c == 13 || c == 0 || c == ' ' as u8)) {
-            userOk = parse(USER, borrow mut s.user as *mut [u8; 65537] as *mut u8, "user-data\0".ptr as *CChar);
-        } else {
-            var ul = TextWriter.create(mut buffer[..]);
-            ul.text("cosmo-seed: user-data is not #cloud-config; it is ignored\n");
-            emit(borrow ul);
-        }
-    }
-    if (userOk) {
-        unknownKeys(USER, yaml_root(USER), " hostname ssh_authorized_keys ", "user-data".bytes());
-    }
-
-    var last = [0u8; 256];
-    let n = readSmall("/var/lib/cloud/instance-id\0".ptr as *CChar, mut last[..]);
-    if (n >= 0 && trimmed(last[..truncate<usize>(n)]) == iid) {
-        var al = TextWriter.create(mut buffer[..]);
-        al.text("cosmo-seed: instance ");
-        al.bytes(iid);
-        al.text(" already applied\n");
-        emit(borrow al);
+    let haveUser = seedText("user-data\0".ptr as *CChar, mut s.user[..]);
+    let userOk = haveUser && parseUser();
+    if (isApplied(iid)) {
+        sayApplied(iid, " already applied\n");
     } else {
-        if (mkdir("/var/lib\0".ptr as *CChar, 493) < 0 && !exists("/var/lib\0".ptr as *CChar)) {
-            problem();
-        }
-        if (mkdir("/var/lib/cloud\0".ptr as *CChar, 493) < 0 && !exists("/var/lib/cloud\0".ptr as *CChar)) {
-            var cl = TextWriter.create(mut buffer[..]);
-            cl.text("cosmo-seed: /var/lib/cloud");
-            fail(mut cl);
-            return 1;
-        }
-        // The instance is recorded only if all of it applied: a failure here (problem()) leaves it to the next boot.
-        let sw = st();
-        let was = sw.status;
-        sw.status = 0;
-        var host = if (userOk) yaml_str(USER, -1, "hostname\0".ptr as *CChar) else 0 as *CChar;
-        if (host.isNull()) {
-            host = yaml_str(META, -1, "local-hostname\0".ptr as *CChar);
-        }
-        if (!host.isNull() && strlen(host) > 0) {
-            applyHostname(host);
-        }
-        if (userOk) {
-            applyKeys(USER, yaml_get(USER, -1, "ssh_authorized_keys\0".ptr as *CChar));
-        }
-        let sa = st();
-        let applied = sa.status == 0;
-        if (was != 0) {
-            sa.status = was;
-        }
-        var text = [0u8; 256];
-        let keep = if (iid.length < 250) iid.length else 250;
-        text[..keep].copyFrom(iid[..keep]);
-        text[keep] = 10;
-        if (!applied) {
-            var nl = TextWriter.create(mut buffer[..]);
-            nl.text("cosmo-seed: instance ");
-            nl.bytes(iid);
-            nl.text(" not recorded: what failed is tried again at the next boot\n");
-            emit(borrow nl);
-        } else if (writeWhole("/var/lib/cloud/instance-id\0".ptr as *CChar, text[..keep + 1], 420)) {
-            var al = TextWriter.create(mut buffer[..]);
-            al.text("cosmo-seed: instance ");
-            al.bytes(iid);
-            al.text(" applied\n");
-            emit(borrow al);
-        } else {
-            problem();
-        }
+        applyInstance(iid, yaml_str(META, -1, "local-hostname\0".ptr as *CChar), userOk, "".bytes());
     }
 
     if (seedText("network-config\0".ptr as *CChar, mut s.net[..]) &&
