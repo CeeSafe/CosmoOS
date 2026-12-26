@@ -1190,6 +1190,8 @@ host-test: $(HOST_TESTS)
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_seed.py $(HOST_OUT)/test_seed
 	@echo "== $(ROOT)/tests/host/test_boot_harness.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_boot_harness.py
+	@echo "== $(ROOT)/tests/host/test_ci_gate.py"
+	$(Q)$(PYTHON) $(ROOT)/tests/host/test_ci_gate.py
 	@echo "== $(ROOT)/tests/host/test_publish_repo.py"
 	$(Q)$(PYTHON) $(ROOT)/tests/host/test_publish_repo.py
 	@echo "== $(ROOT)/tests/host/test_pkgbuild_libs.py"
