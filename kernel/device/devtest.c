@@ -234,7 +234,8 @@ bool selftest_pci(const char **reason)
 
 /* --- DMA ------------------------------------------------------------------ */
 
-bool selftest_dma(const char **reason)
+/* The counts are the whole machine's: a driver's own transfer meanwhile moves them, and *again says so. */
+static bool dma_counted(const char **reason, bool *again)
 {
     struct dma_stats before, after;
     dma_get_stats(&before);
@@ -244,12 +245,9 @@ bool selftest_dma(const char **reason)
     CHECK(va != NULL && dma != 0 && dma + 8192 <= 0x100000000ULL);
     CHECK(((uintptr_t)va & (PAGE_SIZE - 1)) == 0 && (dma & (PAGE_SIZE - 1)) == 0);
     CHECK(virt_is_direct_map((vaddr_t)va) && virt_to_phys(va) == dma);
-    bool zero = true;
     for (unsigned i = 0; i < 8192; i++)
-        zero = zero && va[i] == 0;
-    CHECK(zero);
-    va[0] = 1;
-    va[8191] = 2;
+        CHECK(va[i] == 0);
+    va[0] = va[8191] = 1;
     CHECK(dma_map(NULL, va, 8192, DMA_TO_DEVICE) == dma);
     CHECK(dma_map(NULL, va + 100, 50, DMA_FROM_DEVICE) == dma + 100);
     dma_unmap(NULL, dma, 8192, DMA_TO_DEVICE);
@@ -267,17 +265,13 @@ bool selftest_dma(const char **reason)
     void *lva = dma_alloc(&tiny, 4096, &low, 0);
     struct pmm_stats zs;
     pmm_get_stats(&zs);
-    if (zs.zone_free[PMM_ZONE_DMA] > 0) {
-        CHECK(lva != NULL && low + 4096 <= 0x1000000ULL);
+    CHECK(zs.zone_free[PMM_ZONE_DMA] > 0 ? lva != NULL && low + 4096 <= 0x1000000ULL : lva == NULL);   /* none: QEMU virt */
+    if (lva)
         dma_free(&tiny, 4096, lva, low);
-    } else {
-        CHECK(lva == NULL);   /* no RAM below 16 MiB on this platform (QEMU virt) */
-    }
     CHECK(dma_set_mask(&tiny, 64) == 0 && tiny.dma_mask == UINT64_MAX);
 
-    /* kmalloc memory maps; arena memory and a stack address do not. For
-     * the 64-bit device: kmalloc may hand out RAM above 4 GiB, which the
-     * NULL device's 32-bit default mask refuses (test-platforms mem4g). */
+    /* kmalloc memory maps; arena memory and a stack address do not. For the 64-bit device: kmalloc may hand out RAM
+     * above 4 GiB, which the NULL device's 32-bit default mask refuses (test-platforms mem4g). */
     void *kb = kmalloc(256, 0);
     CHECK(kb != NULL && dma_map(&tiny, kb, 256, DMA_TO_DEVICE) == virt_to_phys(kb));
     dma_unmap(&tiny, virt_to_phys(kb), 256, DMA_TO_DEVICE);
@@ -286,19 +280,16 @@ bool selftest_dma(const char **reason)
     CHECK(arena != 0 && dma_map(NULL, (void *)arena, 64, DMA_TO_DEVICE) == 0);
     vm_kernel_free(arena);
     int on_stack = 0;
-    CHECK(dma_map(NULL, &on_stack, sizeof(on_stack), DMA_TO_DEVICE) == 0);
-    CHECK(dma_map(NULL, NULL, 0, DMA_TO_DEVICE) == 0);
+    CHECK(dma_map(NULL, &on_stack, sizeof(on_stack), DMA_TO_DEVICE) == 0 && dma_map(NULL, NULL, 0, DMA_TO_DEVICE) == 0);
 
     dma_get_stats(&after);
     unsigned tiny_ok = lva != NULL ? 1u : 0u;   /* the 24-bit allocation exists only with a DMA zone */
-    CHECK(after.allocs == before.allocs + 1 + tiny_ok && after.frees == before.frees + 1 + tiny_ok);
     kobject_discard(&tiny.obj);   /* never registered, on this stack: the object census */
-    CHECK(after.bytes_allocated == before.bytes_allocated);
-    CHECK(after.maps == before.maps + 3 && after.map_failures == before.map_failures + 3);
-    CHECK(after.unmaps == before.unmaps + 3);
+    *again = after.allocs != before.allocs + 1 + tiny_ok || after.frees != before.frees + 1 + tiny_ok ||
+             after.maps != before.maps + 3 || after.map_failures != before.map_failures + 3 ||
+             after.unmaps != before.unmaps + 3 || after.bytes_allocated != before.bytes_allocated;
 
-    /* Every mapping a driver takes for a request is undone at completion:
-     * a burst of I/O on the real disk leaves maps - unmaps where it was. */
+    /* Each mapping of a request is undone at its end: I/O on the real disk leaves maps - unmaps where it was. */
     struct blkdev *bd = blk_find_test("vda");
     if (bd) {
         uint8_t *buf = kmalloc(8192, 0);
@@ -308,12 +299,21 @@ bool selftest_dma(const char **reason)
             CHECK(blk_read(bd, 2048 + i * 16, 16, buf) == 0);
         CHECK(blk_write(bd, 2048, 16, buf) == 0 && blk_flush(bd) == 0);
         dma_get_stats(&after);
-        CHECK(after.maps - after.unmaps == before.maps - before.unmaps);
         CHECK(after.maps > before.maps);
+        *again |= after.maps - after.unmaps != before.maps - before.unmaps;
         kfree(buf);
         blkdev_put(bd);
     }
     return true;
+}
+
+bool selftest_dma(const char **reason)
+{
+    bool ok = true, again = true;
+    for (unsigned i = 0; i < 20 && ok && again; i++)
+        ok = dma_counted(reason, &again);
+    CHECK(!ok || !again);   /* a count that is wrong is wrong each time */
+    return ok;
 }
 
 /* --- entropy -------------------------------------------------------------- */
@@ -2419,7 +2419,7 @@ static int usb_enum_visit(struct device *dev, void *arg)
     if (class == USB_CLASS_MASS_STORAGE && (w->storage == NULL || udev->root_port < w->storage->root_port)) {
         device_get(dev); if (w->storage != NULL) usb_device_put(w->storage);
         w->storage = udev;
-    } else if (class == USB_CLASS_HID && w->keyboard == NULL) {
+    } else if (class == USB_CLASS_HID && udev->intf[0].desc.bInterfaceProtocol == 1 && w->keyboard == NULL) {
         device_get(dev);
         w->keyboard = udev;
     } else if (class == USB_CLASS_HUB && w->hub == NULL) {

@@ -21,7 +21,7 @@ framework in `kernel/device/`. Drivers contain no generic bus logic.
   E2200) and `rtl8168` (Realtek), Realtek's 2.5-gigabit `rtl8125`, Intel's server and 2.5-gigabit adapters,
   `igb`, VMware's own, `vmxnet3`, Amazon's, `ena`, and Google's, `gve`.
   `network/README.md`.
-- `usb/`: the `xhci` module (USB core and controller driver) and the modules of its class drivers, `usb_storage`, `usb_hid`, `usb_hub` and `usb_ether` (network adapters): the first bus whose devices arrive, leave and have a parent. `docs/drivers/usb/`.
+- `usb/`: the `xhci` module (USB core and controller driver) and the modules of its class drivers, `usb_storage`, `usb_hid` (keyboards and mice), `usb_hub` and `usb_ether` (network adapters): the first bus whose devices arrive, leave and have a parent. `docs/drivers/usb/`.
 - `vmbus/`: Hyper-V's VMBus, its SCSI disks (storvsc) and its network
   adapters (netvsc), in CeeSafe, in the kernel image; `vmbus_init` runs at `bootfs_disks_ready`. `docs/drivers/vmbus/`.
 - `storage/`: the `ahci` module: SATA disks through an AHCI host bus adapter, one blkdev per port (`ahci0p1`), the controller as the DMA device. `docs/drivers/ahci/`.
