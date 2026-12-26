@@ -11,7 +11,7 @@ extern "C" {
 
 @header(
     "kernel/cred.h", "kernel/errno.h", "kernel/pmm.h", "kernel/printf.h", "kernel/process.h", "kernel/random.h",
-    "kernel/sched.h", "kernel/string.h", "kernel/syscall.h", "kernel/timer.h", "kernel/uaccess.h", "kernel/utsns.h",
+    "kernel/sched.h", "kernel/string.h", "kernel/swap.h", "kernel/syscall.h", "kernel/timer.h", "kernel/uaccess.h", "kernel/utsns.h",
     "kernel/version.h", "linux_abi.h", "linux_internal.h", "uapi/cosmo/syscall.h",
 )
 extern "C" {
@@ -60,6 +60,7 @@ extern "C" {
     fn pmm_get_stats(out: *mut pmm_stats);
     fn sched_loadavg(out: *mut u64, shift: u32);
     fn process_count() -> u32;
+    fn vm_swap_totals(out: *mut u64);
     fn random_ready() -> bool;
     fn random_wait_ready(timeoutNs: u64) -> i32;
     fn random_get_bytes(buf: *mut void, len: usize);
@@ -83,8 +84,8 @@ unsafe fn sysinfo(a: *mut syscall_args) -> i64 {
     pmm_get_stats(borrow mut st as *mut pmm_stats);
     var loads = [0u64; 3];
     sched_loadavg(borrow mut loads as *mut [u64; 3] as *mut u64, 16); // Linux's SI_LOAD_SHIFT
-    // A struct lx_sysinfo's words: uptime, loads[3], totalram, freeram, then sharedram, bufferram, totalswap and
-    // freeswap (none here), procs with its pad in the low half of word 10, totalhigh and freehigh (none), and
+    // A struct lx_sysinfo's words: uptime, loads[3], totalram, freeram, sharedram and bufferram (none here), totalswap,
+    // freeswap, procs with its pad in the low half of word 10, totalhigh and freehigh (none), and
     // mem_unit in the low half of the last.
     var si = [0u64; 14];
     si[0] = clock_now_ns() / 1000000000;
@@ -93,6 +94,10 @@ unsafe fn sysinfo(a: *mut syscall_args) -> i64 {
     si[3] = loads[2];
     si[4] = st.total_pages * PAGE_SIZE;
     si[5] = st.free_pages * PAGE_SIZE;
+    var swap = [0u64; 4];
+    vm_swap_totals(borrow mut swap as *mut [u64; 4] as *mut u64);
+    si[8] = swap[0] * PAGE_SIZE;
+    si[9] = swap[1] * PAGE_SIZE;
     si[10] = (process_count() & 0xFFFF) as u64;
     si[13] = 1; // report bytes
     return if (copy_to_user(arg(a, 0), borrow si as *[u64; 14] as *void, 112) != 0) -EFAULT as i64 else 0;

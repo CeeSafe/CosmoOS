@@ -42,7 +42,7 @@ Open lines (struck lines are not counted):
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
-| Memory | 1 | 0 | 0 | 7 | 8 |
+| Memory | 1 | 0 | 1 | 6 | 8 |
 | Network | 3 | 2 | 6 | 9 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **45** | **20** | **40** | **115** | **220** |
+| **all** | **45** | **20** | **41** | **114** | **220** |
 
 ## Block devices
 
@@ -270,14 +270,15 @@ Open lines (struck lines are not counted):
 - **MEM-3** nice-to-have, S. `VM_KALLOC_POPULATE` fills every page under the kernel space spinlock with IRQs off. The window grows with the allocation: in A1's clang evaluation (an experimental kernel with exec's 16 MiB cap raised; `docs/audit/2026-10-27-a1-clang-eval-report.md`), exec's populate of an 84 MB image held a CPU's interrupts off for over 1 s and a TLB shootdown panicked.
 - **MEM-4** nice-to-have, L. User huge pages.
 - **MEM-5** nice-to-have, L. NUMA: topology (SRAT), node-aware allocation and placement.
-- **MEM-6** nice-to-have, L. Swap, compression and deduplication.
+- **MEM-6** nice-to-have, L. Compression and deduplication of memory. (Swap, which was here too, is MEM-10.)
 - ~~**MEM-7** nice-to-have, M. x86-64 PCID, once a test path exists (TCG has none).~~ Done by roadmap 1.2 C1: PCID with INVPCID, 12-bit tags; the `asid-*` tests and `asid-shootdown` (a CPU that switched away) pass on the Intel host; TCG keeps the untagged path (MEM-13 follows).
 - **MEM-8** nice-to-have, S. Thread guard page by map-then-protect instead of reserve-and-replace (no benefit shown).
-- **MEM-10** nice-to-have, S. There is no swap; when there is, it should be encrypted (an encrypted root's pages would otherwise reach the disk in the clear; out of roadmap 1.2 B5's scope).
+- ~~**MEM-10** nice-to-have, S. There is no swap; when there is, it should be encrypted (an encrypted root's pages would otherwise reach the disk in the clear; out of roadmap 1.2 B5's scope).~~ Done 2026-12-23 (`swap`): anonymous memory goes to disks and partitions in Linux's swap format, always encrypted, with a key that only memory has. [Report](audit/2026-12-23-swap-report.md)
 - ~~**MEM-9** correctness, M. Dirty page-cache pages are not bounded by memory or by the filesystem's free space: `dd` to a file on a 256 MiB root wrote ~470 MB before it was killed by a fault, and every spawn after was `ENOMEM` (test-pkgtx's first fill, 2026-10-20). A write should meet `ENOSPC` when the pool cannot hold it, and writeback should throttle a writer. It also costs time: 1 GiB written to an encrypted root with one `sync` at the end took 1275 s on x86-64 under QEMU (256 MiB of memory), against 386 s with a `sync` after each 32 MiB (2026-10-24; test-encrypt now syncs every 32 MiB).~~ Done in v1.0.14: dirty pages of reclaimable mounts are bounded at an eighth of RAM, a writer at the bound writes its own file back and sleeps holding no lock (V40), and a page of a regular file is charged at the write against the pool's free blocks above the reserve, so a full pool refuses the write `ENOSPC` with no page lost (CF34): `make test-fill` (512 MiB with no sync on a 256 MiB guest, nothing killed; one `dd` filling a 256 MiB root stopped by `ENOSPC` after 170 MiB with 16 KiB left), both architectures, 2026-10-25.
 - ~~**MEM-11** usability, M. Exec reads the whole program into kernel memory (`vm_kernel_alloc` populated) and refuses one over 16 MiB (`SPAWN_IMAGE_MAX`, `kernel/process/spawn.c`) with an `-ENOEXEC` it does not log, so a shell then runs the ELF as a script: a static clang (79-84 MB) and lld (47-50 MB) cannot run, and every exec costs its size in kernel memory and time. Map the PT_LOAD segments from the page cache, as a file `mmap` is (A1's clang evaluation, `docs/audit/2026-10-27-a1-clang-eval-report.md`).~~ (done 2026-12-23, `program-size`: only the headers are read into the kernel, the segments come from the page cache; [report](audit/2026-12-23-program-size-report.md))
 - ~~**MEM-12** correctness, S. `vm-replace-race` sometimes fails under Hyper-V generation 2 (`e.probes > 0`, line 832), seen in two of about ten boots on 2026-12-06 (roadmap C1's runs, one and two vCPUs), never in QEMU.~~ Fixed by the Hyper-V tests unit (2026-12-07): on a fast CPU the hole replacer could finish before the filler ran; it now goes on until the filler has (bounded).
 - **MEM-13** performance, S. With PCID on (MEM-7), a kernel TLB invalidation drops every PCID and the global entries on each CPU (`arch_mmu_invalidate`), because some kernel mappings are not global (the AP trampoline's, `vmm.c` `map_flags`) and INVLPG reaches only the current PCID. Make every upper-half kernel mapping global and invalidate the lower-half ones under PCID 0 only, then measure kernel shootdowns per second on the laptop.
+- **MEM-14** usability, M. What swap leaves out: swap files, shared memory and tmpfs (their pages stay in memory), reading ahead, and priorities. `mkswap` and `swapon` as commands wait for block device nodes.
 - ~~**MEM-15** correctness, S. `munmap` unlinked a range before it took the pages down, so another thread's `mmap(NULL, ...)` was given the range and lost its new pages to the rest of the teardown: a new thread found its stack and thread block zero, and Podman crashed in 9 of 25 starts on four CPUs. A `fork` beside a file mapping could also halt the machine on `vm_space_fork`'s claim assertion.~~ Fixed 2026-12-24 by the `unmap-claim` unit: the range stays claimed until its pages are gone, and whoever claims holds `replace_lock` (M57; [report](audit/2026-12-24-unmap-claim-report.md)).
 
 ## Network

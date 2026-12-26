@@ -27,6 +27,14 @@ ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
 `ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
 waits for that now, 10 s at the most.
 
+**Fixed: `lxswap` had finished counting before it swapped (2026-12-25):**
+`lxswap: FAIL bad == 0 && rounds > 0` on x86-64, in PR #698's run. Two threads
+counted in 64 pages while a third sent the pages out, and the third asked that
+it had done so at least once. The two needed so little time that they were
+often done first: on a release kernel in 1999 of 2000 tries. No count was ever
+wrong. They count now until all pages have gone out eight times, and both must
+have counted on in between.
+
 **Fixed: `test-ports` lost a command it had typed (2026-12-25):** `no line
 matching '^tmux-gone=1$'` on x86-64, in the runs of PRs #679, #691 and #692.
 The first was put down to tmux's server ending late, and the test has waited
@@ -6631,3 +6639,16 @@ when it ended, low, but it had been far higher before (other builds: the
 doing was not measured. Recorded as a sighting, not explained: the
 host's I/O is the guess, and the same test's time over several boots on a
 quiet host with the log on a slow disk would test it. Not widened.
+
+## `test-snapshot`: no boot after the rollback, AArch64, 2026-12-26
+
+One sighting, CI, PR #708 at `3117f963` (run 51898373617, job 160455907005,
+`install test (aarch64)`): `rollback: no /etc/rc of the boot after the rollback
+before the deadline`. The six sightings of that line above are x86-64's, where
+the firmware's network code was the likely cause; on AArch64 the restart is
+PSCI's `SYSTEM_RESET`, and `Boot`'s watch for a stalled restart printed nothing.
+Not explained: the job's own log said no more than that line, so whether the old
+system or the new one stood still is not known.
+Ten runs of the test on that commit passed here, two beside each other.
+`Boot.late` prints the system's last 20 lines and where the processors stand
+since, in every test that waits for something.

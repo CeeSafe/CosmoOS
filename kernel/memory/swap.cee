@@ -1,0 +1,1639 @@
+// swap.cee - Memory that programs have not used lately, kept on a disk so that others can have its frames
+// (docs/kernel/memory/design.md, "Swap"). Its C interface, kernel/include/kernel/swap.h, is ceesafec's; vmm.c calls it
+// where a page is missing, copied for a fork or given back, and compat/linux/lxswap.cee has the calls.
+//
+// What is swapped: a private page that one process alone holds (an anonymous one, or its copy of a file's page). Never
+// a page two processes share since a fork, a page of the page cache, or the kernel's own memory.
+//
+// A page leaves in two steps, so that no processor's accessed bits are needed. First it is taken out of the page
+// tables and set aside, its frame kept: a program that still uses it faults, and has it back at once. The pages set
+// aside are kept in order, and only the oldest are written out and their frames given back. So a page that is in use
+// costs a fault now and then, and one that is not goes.
+//
+// Where a page went is kept beside the page tables, not in them: a "leaf" of 512 words for each 2 MiB of a space that
+// has pages out, found by the space and the address. A word is 0, a frame that is set aside, or a slot on a disk.
+//
+// A disk's slots are encrypted, each time one is written, with a key made when the disk is taken into use and
+// forgotten when it is given back (or the power goes): what was swapped out cannot be read from the disk afterwards.
+//
+// Locks, outermost first: SPACES (a mutex: the spaces, and which one is being looked at), a space's own lock, LOCK
+// (every leaf, word, slot count and the queue). One thread, `swapd`, sets pages aside and writes them; a program
+// that faults on one reads it back itself, and one that finds no memory waits for swapd.
+
+@header(
+    "arch/mmu.h", "kernel/blk.h", "kernel/chacha20.h", "kernel/kmalloc.h", "kernel/mutex.h",
+    "kernel/page.h", "kernel/pagecache.h", "kernel/pmm.h", "kernel/random.h", "kernel/spinlock.h", "kernel/string.h",
+    "kernel/thread.h", "kernel/turn.h", "kernel/vmm.h", "kernel/wait.h",
+)
+extern "C" {
+    struct arch_mmu_context;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    struct page {
+        flags: u32;
+        refcount: AtomicU32;
+    }
+    struct vm_file_map {
+        shared: bool;
+    }
+    enum vm_region_kind: u32;
+    struct vm_region {
+        link: list_node;
+        base: u64;
+        size: usize;
+        prot: u32;
+        kind: vm_region_kind;
+        flags: u32;
+        fmap: *mut vm_file_map;
+    }
+    struct vm_space {
+        regions: list_node;
+        lock: spinlock_t;
+        anon_pages: u64;
+        limit_anon_pages: u64;
+        tlb_cpus: u64;
+        swap: *mut void;
+    }
+    struct blkdev {
+        name: [u8; 16];
+        sector_size: u32;
+        capacity: u64;
+        read_only: bool;
+    }
+    struct pmm_stats {
+        total_pages: u64;
+        free_pages: u64;
+    }
+    struct pagecache_stats {
+        pages: u64;
+    }
+    struct waitqueue;
+    struct thread;
+
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context,
+        va: usize,
+        pa: *mut u64,
+        prot: *mut u32,
+        cache: *mut vm_cache_t,
+        size: *mut usize,
+    ) -> bool;
+    fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
+    fn arch_mmu_map(
+        ctx: *mut arch_mmu_context,
+        va: usize,
+        pa: u64,
+        len: usize,
+        prot: u32,
+        cache: u32,
+        flags: u32,
+    ) -> i32;
+    fn arch_mmu_unmap(ctx: *mut arch_mmu_context, va: usize, len: usize) -> i32;
+    fn user_shootdown(space: *mut vm_space, va: usize, len: usize);
+    fn arch_mmu_sync_icache_user(va: usize, len: usize);
+    fn arch_irq_enable();
+    fn arch_irq_disable();
+    fn phys_to_page(pa: u64) -> *mut page;
+    fn page_to_phys(p: *page) -> u64;
+    fn page_to_virt(p: *page) -> *mut void;
+    fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
+    fn pmm_page_get(p: *mut page);
+    fn pmm_page_put(p: *mut page);
+    fn pmm_get_stats(out: *mut pmm_stats);
+    fn pagecache_get_stats(out: *mut pagecache_stats);
+    fn pagecache_reclaim(max: u32) -> u32;
+    fn vm_kernel_alloc(size: usize, flags: u32, prot: u32) -> usize;
+    fn vm_kernel_free(base: usize);
+    fn blk_read(bd: *mut blkdev, sector: u64, n: u32, buf: *mut void) -> i32;
+    fn blk_write(bd: *mut blkdev, sector: u64, n: u32, buf: *void) -> i32;
+    fn blk_part_disk(bd: *blkdev) -> *blkdev;
+    fn blkdev_get(bd: *mut blkdev);
+    fn blkdev_put(bd: *mut blkdev);
+    fn chacha20_xor(key: *u8, counter: u32, nonce: *u8, input: *void, output: *mut void, len: usize);
+    fn random_get_bytes(buf: *mut void, len: usize);
+    fn memcmp(a: *void, b: *void, n: usize) -> i32;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until_timeout(
+        wq: *mut waitqueue,
+        cond: extern "C" fn(*mut void) -> bool,
+        arg: *mut void,
+        ns: u64,
+    ) -> bool;
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_sleep_ns(ns: u64);
+    fn vm_face(prot: u32) -> u32;
+
+    // The values and layout the C compiler checks (ADR 0080 §3.1).
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
+    const EPERM: i32 = 1;
+    const EROFS: i32 = 30;
+    const PAGE_SIZE: usize = 4096;
+    const PG_PAGECACHE: u32 = 128;
+    const PMM_FLAGS_ZERO: u32 = 4;
+    const KLOG_ERROR: u32 = 3;
+    const KLOG_INFO: u32 = 1;
+    const VM_PROT_EXEC: u32 = 4;
+    const VM_PROT_RW: u32 = 3;
+    const VM_REGION_ANON: vm_region_kind = 1;
+    const VM_REGION_FILE: vm_region_kind = 2;
+    const VM_REGION_QUIESCED: u32 = 16;
+    const VM_KALLOC_POPULATE: u32 = 2;
+    const ARCH_MMU_MAP_USER: u32 = 4;
+    const VM_CACHE_WB: u32 = 0;
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+}
+
+/// A space's part of this: vm_space.swap.
+struct Part {
+    link: list_node;   // SPACES' list: every user space
+    leaves: list_node; // its leaves
+    space: *mut vm_space;
+    pages: u64;        // pages set aside or written out; under LOCK, and raised only under the space's lock too
+    cursor: u64;       // where swapd goes on looking
+    keep: AtomicU32;   // not 0: nothing more of this space is swapped
+    locked: AtomicU32; // 1: the program itself is one of `keep` (mlockall)
+    over: u64;         // the page that comes back though the program is at its limit; under the space's lock
+}
+
+/// 512 words for the 2 MiB at `base` of a space. Exists while one of them is not 0.
+struct Leaf {
+    link: list_node;
+    space: *mut vm_space;
+    base: u64;
+    next: *mut Leaf; // in its bucket
+    used: u32;
+    words: *mut u64; // a page
+    page: *mut page;
+}
+
+/// A disk in use.
+struct Area {
+    bd: *mut blkdev; // null: this place is free
+    slots: u32;
+    free: u32;
+    next: u32;      // where the search for a free slot goes on
+    draining: bool; // being given back: no new slots
+    busy: u32;      // reads and writes in progress
+    failed: u32;    // slots that could not be written, and are not tried again
+    refs: *mut u16; // per slot: the words that name it, and reads in progress
+    seq: *mut u64;  // per slot: the number of the write that is in it, the cipher's nonce
+    key: [u8; 32];
+}
+
+const PAGE: usize = PAGE_SIZE;
+const AREAS: usize = 4;
+const NO_SLOT: u16 = 0xFFFF; // slot 0 (the header) and one that could not be written
+const MOST_REFS: u16 = 0xFFF0;
+
+const LEAF_SPAN: u64 = 2097152;
+const LEAF_WORDS: u64 = 512;
+const BUCKETS: usize = 1024;
+/// A word's low bits: a frame set aside, one being written, a slot.
+const HELD: u64 = 1;
+const WRITING: u64 = 2;
+const SLOT: u64 = 4;
+const KIND: u64 = 7;
+const AREA_SHIFT: u32 = 40; // a slot's word: the area above, the slot above bit 3
+
+/// Pages set aside at most, a place in the queue each.
+const QUEUE: u32 = 4096;
+/// Written at once at most; the bounce buffer holds as many.
+const RUN: u32 = 16;
+const RUN_ORDER: u32 = 4;
+/// Pages set aside in one hold of a space's lock.
+const TAKE: u32 = 64;
+const LIMIT_TAKE: u32 = 256; // and from a program at its own limit
+/// Past every address.
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF;
+const WAIT_NS: u64 = 250000000;        // swapd looks at the memory this often
+const FAULT_WAIT_NS: u64 = 5000000000; // a program that finds no memory waits this long at most
+
+struct Queued {
+    space: *mut vm_space;
+    va: u64;
+}
+
+/// One page of a run being written.
+struct Written {
+    space: *mut vm_space;
+    va: u64;
+    frame: *mut page;
+    word: u64;
+}
+
+static mut SPACES: list_node = list_node {
+    next: borrow mut SPACES as *mut list_node,
+    prev: borrow mut SPACES as *mut list_node,
+};
+static mut SPACES_LOCK: mutex = mutex {};
+static mut LOCK: spinlock_t = SPINLOCK_INIT("swap\0".ptr as *CChar);
+static mut LEAVES: [*mut Leaf; 1024] = [0 as *mut Leaf; 1024];
+static mut AREA: [Area; 4] = [Area {
+    bd: 0 as *mut blkdev,
+    slots: 0,
+    free: 0,
+    next: 0,
+    draining: false,
+    busy: 0,
+    failed: 0,
+    refs: 0 as *mut u16,
+    seq: 0 as *mut u64,
+    key: [0; 32],
+}; 4];
+static mut AHEAD: [Queued; 4096] = [Queued { space: 0 as *mut vm_space, va: 0 }; 4096];
+/// Under LOCK: the queue's oldest and its length, and the last write's number.
+static mut QUEUE_FIRST: u32 = 0;
+static mut QUEUE_LENGTH: u32 = 0;
+static mut WRITES: u64 = 0;
+/// Under LOCK: how many the queue has given up since the machine started, and how many it is to, whatever memory there
+/// is (vm_swap_out).
+static mut LEFT_QUEUE: u64 = 0;
+static mut TO_LEAVE: u64 = 0;
+/// swapd's alone.
+static mut BOUNCE: *mut u8 = 0 as *mut u8;
+static mut SPARE: *mut Leaf = 0 as *mut Leaf;
+
+/// Disks in use; 0: nothing here does anything.
+static ACTIVE: AtomicU32 = AtomicU32.constant(0);
+static STARTED: AtomicU32 = AtomicU32.constant(0);
+/// Frames swapd gave back, and passes in which it could give none: what a program that waits for memory waits on.
+static FREED: AtomicU64 = AtomicU64.constant(0);
+static BARREN: AtomicU64 = AtomicU64.constant(0);
+/// Times settle has finished.
+static SETTLED: AtomicU64 = AtomicU64.constant(0);
+static WANTED: AtomicU32 = AtomicU32.constant(0);
+static PAGES_OUT: AtomicU64 = AtomicU64.constant(0);
+static PAGES_IN: AtomicU64 = AtomicU64.constant(0);
+static mut SWAPD_WQ: waitqueue = waitqueue {};
+static mut MEMORY_WQ: waitqueue = waitqueue {};
+
+/// Safety: LOCK is a live spinlock.
+unsafe fn lockAll() -> usize => spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+
+/// Safety: the caller took it.
+unsafe fn unlockAll(state: usize) {
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, state);
+}
+
+/// Safety: `space` is live.
+unsafe fn tables(space: *mut vm_space) -> *mut arch_mmu_context => space as *mut arch_mmu_context;
+
+/// Safety: as tables.
+unsafe fn part(space: *mut vm_space) -> *mut Part => Ptr.toBorrow(space as *vm_space).swap as *mut Part;
+
+/// Safety: `i` is below AREAS.
+unsafe fn area(i: usize) -> *mut Area => borrow mut AREA[i] as *mut Area;
+
+/// The machine's frames, and those that are free.
+struct Memory {
+    total: u64;
+    free: u64;
+}
+
+fn low() -> bool {
+    let m = memory();
+    return m.free < mark(m.total);
+}
+
+/// Safety: pmm_get_stats fills what it is given.
+fn memory() -> Memory {
+    var st: pmm_stats;
+    unsafe { pmm_get_stats(borrow mut st as *mut pmm_stats); }
+    return Memory { total: st.total_pages, free: st.free_pages };
+}
+
+/// swapd starts below this many free frames and stops at twice as many: a 32nd of the machine's, 256 KiB at least and
+/// 64 MiB at most. A program that takes a frame below a quarter of it waits for swapd first.
+fn mark(total: u64) -> u64 {
+    let part = total / 32;
+    return if (part < 64) 64 else if (part > 16384) 16384 else part;
+}
+
+// ---- Leaves and words (all under LOCK) ----
+
+fn bucketOf(space: *mut vm_space, base: u64) -> usize {
+    let mixed = ((space as usize as u64) >> 6) ^ ((base / LEAF_SPAN).wrappingMul(0x9E3779B97F4A7C15) >> 20);
+    return truncate<usize>(mixed % BUCKETS as u64);
+}
+
+/// Safety: under LOCK.
+unsafe fn leafOf(space: *mut vm_space, va: u64) -> *mut Leaf {
+    let base = va & ~(LEAF_SPAN - 1);
+    var at = LEAVES[bucketOf(space, base)];
+    while (!at.isNull()) {
+        let l = Ptr.toBorrow(at as *Leaf);
+        if (l.space == space && l.base == base) {
+            return at;
+        }
+        at = l.next;
+    }
+    return at;
+}
+
+/// The word of page `va`; null when its leaf does not exist, and then it is 0.
+/// Safety: under LOCK.
+unsafe fn wordOf(space: *mut vm_space, va: u64) -> *mut u64 {
+    let leaf = leafOf(space, va);
+    if (leaf.isNull()) {
+        return 0 as *mut u64;
+    }
+    return Ptr.toBorrow(leaf as *Leaf).words.add(truncate<usize>((va / PAGE as u64) % LEAF_WORDS));
+}
+
+/// A leaf not yet anyone's, or null.
+/// Safety: allocates without sleeping.
+unsafe fn leafMake() -> *mut Leaf {
+    let leaf = kmalloc(layoutOf<Leaf>().size, 0) as *mut Leaf;
+    if (leaf.isNull()) {
+        return leaf;
+    }
+    let p = pmm_alloc_pages(0, PMM_FLAGS_ZERO);
+    if (p.isNull()) {
+        kfree(leaf as *mut void);
+        return 0 as *mut Leaf;
+    }
+    leaf.write(Leaf {
+        space: 0 as *mut vm_space,
+        base: 0,
+        next: 0 as *mut Leaf,
+        used: 0,
+        words: page_to_virt(p as *page) as *mut u64,
+        page: p,
+    });
+    return leaf;
+}
+
+/// Safety: `leaf` is leafMake's and no space's; under LOCK.
+unsafe fn leafJoin(leaf: *mut Leaf, space: *mut vm_space, va: u64) {
+    let l = Ptr.toBorrowMut(leaf);
+    l.space = space;
+    l.base = va & ~(LEAF_SPAN - 1);
+    let b = bucketOf(space, l.base);
+    l.next = LEAVES[b];
+    LEAVES[b] = leaf;
+    List.pushBack(
+        borrow mut Ptr.toBorrowMut(part(space)).leaves as *mut list_node, borrow mut l.link as *mut list_node,
+    );
+}
+
+/// Sets the word of page `va` to 0; the last of a leaf takes the leaf with it.
+/// Safety: under LOCK; the word is not 0.
+unsafe fn forget(space: *mut vm_space, va: u64) {
+    let leaf = leafOf(space, va);
+    let l = Ptr.toBorrowMut(leaf);
+    l.words.add(truncate<usize>((va / PAGE as u64) % LEAF_WORDS)).write(0);
+    l.used -= 1;
+    {
+        let t = Ptr.toBorrowMut(part(space));
+        t.pages -= 1;
+    }
+    if (l.used != 0) {
+        return;
+    }
+    List.remove(borrow mut l.link as *mut list_node);
+    var at = borrow mut LEAVES[bucketOf(space, l.base)] as *mut *mut Leaf;
+    while (at.read() != leaf) {
+        at = borrow mut Ptr.toBorrowMut(at.read()).next as *mut *mut Leaf;
+    }
+    at.write(l.next);
+    pmm_page_put(l.page);
+    kfree(leaf as *mut void);
+}
+
+/// Safety: `word` is not a slot's.
+unsafe fn frameOf(word: u64) -> *mut page => truncate<usize>(word & ~KIND) as *mut page;
+
+fn slotWord(a: usize, slot: u32) -> u64 => ((a as u64) << AREA_SHIFT) | ((slot as u64) << 3) | SLOT;
+
+fn areaOfWord(word: u64) -> usize => truncate<usize>(word >> AREA_SHIFT);
+
+fn slotOfWord(word: u64) -> u32 => truncate<u32>((word >> 3) & 0xFFFFFFFF);
+
+// ---- Slots (under LOCK) ----
+
+/// One use of a slot fewer; the last frees it.
+/// Safety: under LOCK; the word is a slot's that is in use.
+unsafe fn slotPut(word: u64) {
+    let a = Ptr.toBorrowMut(area(areaOfWord(word)));
+    let refs = a.refs.add(slotOfWord(word) as usize);
+    let left = refs.read() - 1;
+    refs.write(left);
+    if (left == 0) {
+        a.free += 1;
+    }
+}
+
+/// Safety: as slotPut. False when as many use it as can be counted.
+unsafe fn slotGet(word: u64) -> bool {
+    let refs = Ptr.toBorrow(area(areaOfWord(word)) as *Area).refs.add(slotOfWord(word) as usize);
+    if (refs.read() >= MOST_REFS) {
+        return false;
+    }
+    refs.write(refs.read() + 1);
+    return true;
+}
+
+/// A free slot of the first disk that has one, taken once; 0 when all are full.
+/// Safety: under LOCK.
+unsafe fn slotTake() -> u64 {
+    for (i in 0..AREAS) {
+        let a = Ptr.toBorrowMut(area(i));
+        if (a.bd.isNull() || a.draining || a.free == 0) {
+            continue;
+        }
+        var slot = a.next;
+        for (n in 0..a.slots) {
+            if (slot >= a.slots) {
+                slot = 1;
+            }
+            if (a.refs.add(slot as usize).read() == 0) {
+                a.refs.add(slot as usize).write(1);
+                a.free -= 1;
+                a.next = slot + 1;
+                return slotWord(i, slot);
+            }
+            slot += 1;
+        }
+    }
+    return 0;
+}
+
+/// Gives a page's word up: its frame, or its use of a slot.
+/// Safety: under LOCK; the word was the page's and is no longer.
+unsafe fn wordDrop(word: u64) {
+    if ((word & SLOT) != 0) {
+        slotPut(word);
+    } else {
+        pmm_page_put(frameOf(word)); // swapd holds one of its own while a processor may still reach it, or it writes it
+    }
+}
+
+// ---- Spaces ----
+
+/// Before the first user space.
+/// Safety: called once, by vmm_init.
+@export("vm_swap_init")
+unsafe fn init() {
+    mutex_init(borrow mut SPACES_LOCK as *mut mutex, "swap-spaces\0".ptr as *CChar);
+    waitqueue_init(borrow mut SWAPD_WQ as *mut waitqueue, "swapd\0".ptr as *CChar);
+    waitqueue_init(borrow mut MEMORY_WQ as *mut waitqueue, "swap-memory\0".ptr as *CChar);
+}
+
+/// A new user space. 0 or -ENOMEM.
+/// Safety: `space` is not yet anyone's.
+@export("vm_swap_add")
+unsafe fn add(space: *mut vm_space) -> i32 {
+    let mine = kmalloc(layoutOf<Part>().size, 0) as *mut Part;
+    if (mine.isNull()) {
+        return -ENOMEM;
+    }
+    mine.write(
+        Part { space: space, pages: 0, cursor: 0, keep: AtomicU32.create(0), locked: AtomicU32.create(0), over: ALL },
+    );
+    {
+        let s = Ptr.toBorrowMut(space);
+        s.swap = mine as *mut void;
+    }
+    List.init(borrow mut Ptr.toBorrowMut(part(space)).leaves as *mut list_node);
+    let lock = borrow mut SPACES_LOCK as *mut mutex;
+    mutex_lock(lock);
+    List.pushBack(borrow mut SPACES as *mut list_node, borrow mut Ptr.toBorrowMut(part(space)).link as *mut list_node);
+    mutex_unlock(lock);
+    return 0;
+}
+
+/// A space about to be destroyed: swapd looks at it no more, and what it had out is given up.
+/// Safety: nothing runs in the space.
+@export("vm_swap_remove")
+unsafe fn remove(space: *mut vm_space) {
+    let lock = borrow mut SPACES_LOCK as *mut mutex;
+    mutex_lock(lock);
+    List.remove(borrow mut Ptr.toBorrowMut(part(space)).link as *mut list_node);
+    mutex_unlock(lock);
+    discard(space, 0, 0xFFFFFFFFFFFFFFFF);
+    let state = lockAll();
+    for (n in 0..QUEUE_LENGTH) { // its address may be another space's next
+        let i = ((QUEUE_FIRST + n) % QUEUE) as usize;
+        if (AHEAD[i].space == space) {
+            AHEAD[i].space = 0 as *mut vm_space;
+        }
+    }
+    unlockAll(state);
+    kfree(part(space) as *mut void);
+}
+
+/// The pages of [base, base + size) are being unmapped: what is out of them is given up. The caller has made sure that
+/// no fault can bring one back: their region is unlinked, or claimed by a replacement, or it holds the space's lock.
+/// Safety: `space` is live.
+@export("vm_swap_drop")
+unsafe fn discard(space: *mut vm_space, base: u64, size: u64) {
+    if (Ptr.toBorrow(part(space) as *Part).pages == 0) {
+        return;
+    }
+    let end = base.saturatingAdd(size);
+    let state = lockAll();
+    let head = borrow mut Ptr.toBorrowMut(part(space)).leaves as *mut list_node;
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        let leaf = containerOf(node, offsetOf<Leaf>(link)) as *mut Leaf;
+        node = List.next(head as *list_node, node); // forget may free the leaf
+        let first = Ptr.toBorrow(leaf as *Leaf).base;
+        if (first >= end || first + LEAF_SPAN <= base) {
+            continue;
+        }
+        var left = Ptr.toBorrow(leaf as *Leaf).used;
+        for (i in 0..LEAF_WORDS) {
+            let va = first + i * PAGE as u64;
+            if (left == 0 || va >= end) {
+                break;
+            }
+            let word = Ptr.toBorrow(leaf as *Leaf).words.add(truncate<usize>(i)).read();
+            if (word == 0) {
+                continue;
+            }
+            left -= 1;
+            if (va >= base) {
+                forget(space, va);
+                wordDrop(word);
+            }
+        }
+    }
+    unlockAll(state);
+}
+
+/// fork: what the parent has out of a region. A page set aside goes back into the parent's tables, where the caller's
+/// copy finds it; one on a disk becomes both's, and each reads it back for itself.
+/// Safety: both spaces' locks are held; `r` is the parent's region.
+@export("vm_swap_fork")
+unsafe fn fork(src: *mut vm_space, dst: *mut vm_space, r: *vm_region) -> i32 {
+    if (Ptr.toBorrow(part(src) as *Part).pages == 0) {
+        return 0;
+    }
+    let region = Ptr.toBorrow(r);
+    let end = region.base + region.size as u64;
+    var rc: i32 = 0;
+    let state = lockAll();
+    let head = borrow mut Ptr.toBorrowMut(part(src)).leaves as *mut list_node;
+    var node = List.first(head as *list_node);
+    while (!node.isNull() && rc == 0) {
+        let leaf = containerOf(node, offsetOf<Leaf>(link)) as *mut Leaf;
+        node = List.next(head as *list_node, node);
+        let first = Ptr.toBorrow(leaf as *Leaf).base;
+        if (first >= end || first + LEAF_SPAN <= region.base) {
+            continue;
+        }
+        var left = Ptr.toBorrow(leaf as *Leaf).used;
+        for (i in 0..LEAF_WORDS) {
+            let va = first + i * PAGE as u64;
+            if (left == 0 || va >= end || rc != 0) {
+                break;
+            }
+            let word = Ptr.toBorrow(leaf as *Leaf).words.add(truncate<usize>(i)).read();
+            if (word == 0) {
+                continue;
+            }
+            left -= 1;
+            if (va < region.base) {
+                continue;
+            }
+            rc = if ((word & SLOT) != 0) share(dst, va, word) else restore(src, va, word, region);
+        }
+    }
+    unlockAll(state);
+    return rc;
+}
+
+/// Page `va` of `dst` is slot `word` too.
+/// Safety: under LOCK, with the space's lock held.
+unsafe fn share(dst: *mut vm_space, va: u64, word: u64) -> i32 {
+    var leaf = leafOf(dst, va);
+    if (leaf.isNull()) {
+        leaf = leafMake();
+        if (leaf.isNull()) {
+            return -ENOMEM;
+        }
+        leafJoin(leaf, dst, va);
+    }
+    let l = Ptr.toBorrowMut(leaf);
+    if (!slotGet(word)) {
+        if (l.used == 0) {
+            l.words.add(truncate<usize>((va / PAGE as u64) % LEAF_WORDS)).write(word);
+            l.used = 1;
+            {
+                let t = Ptr.toBorrowMut(part(dst));
+                t.pages += 1;
+            }
+            forget(dst, va); // the empty leaf goes the one way there is
+        }
+        return -ENOMEM;
+    }
+    l.words.add(truncate<usize>((va / PAGE as u64) % LEAF_WORDS)).write(word);
+    l.used += 1;
+    {
+        let t = Ptr.toBorrowMut(part(dst));
+        t.pages += 1;
+    }
+    return 0;
+}
+
+/// A page set aside, back in the page tables, with the protection its region has now.
+/// Safety: under LOCK, with the space's lock held; `word` is page `va`'s, and holds its frame.
+unsafe fn restore(space: *mut vm_space, va: u64, word: u64, r: borrow vm_region) -> i32 {
+    let at = truncate<usize>(va);
+    let prot = vm_face(r.prot);
+    let rc = arch_mmu_map(
+        tables(space), at, page_to_phys(frameOf(word) as *page), PAGE, prot, VM_CACHE_WB, ARCH_MMU_MAP_USER,
+    );
+    if (rc != 0) {
+        return -ENOMEM; // no frame for a table
+    }
+    forget(space, va);
+    {
+        let t = Ptr.toBorrowMut(space);
+        t.anon_pages += 1;
+    }
+    if ((prot & VM_PROT_EXEC) != 0) {
+        arch_mmu_sync_icache_user(at, PAGE); // it may have been made executable while it was out
+    }
+    return 0;
+}
+
+/// Pages of a space that are set aside or on a disk: none of the kernel's own space, which has no part in this.
+/// Safety: `space` is a live space.
+@export("vm_swap_pages")
+unsafe fn pagesOut(space: *mut vm_space) -> u64 =>
+    if (part(space).isNull()) 0 else Ptr.toBorrow(part(space) as *Part).pages;
+
+/// Whether page `va` is.
+/// Safety: the space's lock is held.
+@export("vm_swap_has")
+unsafe fn has(space: *mut vm_space, va: u64) -> bool {
+    if (pagesOut(space) == 0) {
+        return false;
+    }
+    let state = lockAll();
+    let at = wordOf(space, va);
+    let out = !at.isNull() && at.read() != 0;
+    unlockAll(state);
+    return out;
+}
+
+/// Nothing more of the space is swapped until as many calls with `on` false; what is out stays there until it is
+/// used. For a program that locks its memory, and for code that writes a page through its frame.
+/// Safety: `space` is a live user space; not with one's lock held.
+@export("vm_swap_keep")
+unsafe fn keep(space: *mut vm_space, on: bool) {
+    let mine = Ptr.toBorrow(part(space) as *Part);
+    if (!on) {
+        let _ = mine.keep.fetchSub(1);
+        return;
+    }
+    let _ = mine.keep.fetchAdd(1);
+    let lock = borrow mut SPACES_LOCK as *mut mutex; // a look that has begun ends first
+    mutex_lock(lock);
+    mutex_unlock(lock);
+}
+
+/// The program's own word that its memory is to stay (mlock, mlockall), or no longer.
+/// Safety: as keep.
+@export("vm_swap_lock")
+unsafe fn lockSpace(space: *mut vm_space, on: bool) {
+    let mine = Ptr.toBorrow(part(space) as *Part);
+    let from: u32 = if (on) 0 else 1;
+    match (mine.locked.compareExchange(from, 1 - from)) {
+        Ok(_) => { keep(space, on); }
+        Err(_) => {} // it is so already
+    }
+}
+
+// ---- A page comes back ----
+
+/// What vm_swap_fault answers besides 0 (run the instruction again) and an error.
+const NOT_OUT: i32 = 1;
+
+/// A fault at `address`, whose page is not in the page tables. NOT_OUT: it is not out, and the space's lock is still held.
+/// Otherwise the lock has been given back (with `state`): 0, and the instruction runs again; -ENOMEM; or -EIO, the
+/// disk did not give the page. A page on a disk is read into a frame that is then set aside, and the instruction,
+/// which faults once more, takes it from there: so the page tables change in one place, under the lock, with the
+/// region as it then is. `sleeps`: the fault was taken where it may; otherwise a page on a disk is -EFAULT.
+/// Safety: `space`'s lock is held; `r` is the region of `address` and allows the access.
+@export("vm_swap_fault")
+unsafe fn fault(space: *mut vm_space, r: *vm_region, address: usize, sleeps: bool, spaceState: usize) -> i32 {
+    let va = (address & ~(PAGE - 1)) as u64;
+    let lock = borrow mut Ptr.toBorrowMut(space).lock as *mut spinlock_t;
+    if (Ptr.toBorrow(part(space) as *Part).pages == 0) {
+        return NOT_OUT;
+    }
+    let state = lockAll();
+    let at = wordOf(space, va);
+    let word = if (at.isNull()) 0 else at.read();
+    if (word == 0) {
+        unlockAll(state);
+        return NOT_OUT;
+    }
+    if ((word & SLOT) == 0) {
+        // It counts as in memory again. A program at its own limit has others set aside for it first; when none can
+        // go it comes back all the same, since the program had it, and only new pages are refused.
+        let mine = Ptr.toBorrowMut(part(space));
+        let full = Ptr.toBorrow(space as *vm_space).anon_pages >= Ptr.toBorrow(space as *vm_space).limit_anon_pages;
+        if (full && sleeps && mine.over != va) {
+            unlockAll(state);
+            spin_unlock_irqrestore(lock, spaceState);
+            arch_irq_enable();
+            let more = shrink(space);
+            arch_irq_disable();
+            if (!more) {
+                let again = spin_lock_irqsave(lock);
+                mine.over = va;
+                spin_unlock_irqrestore(lock, again);
+            }
+            return 0;
+        }
+        mine.over = ALL;
+        let rc = restore(space, va, word, Ptr.toBorrow(r));
+        unlockAll(state);
+        spin_unlock_irqrestore(lock, spaceState);
+        return rc;
+    }
+    let mine = sleeps && slotGet(word);
+    if (mine) {
+        {
+            let t = Ptr.toBorrowMut(area(areaOfWord(word)));
+            t.busy += 1;
+        }
+    }
+    unlockAll(state);
+    spin_unlock_irqrestore(lock, spaceState);
+    if (!mine) {
+        return if (sleeps) -ENOMEM else -EFAULT;
+    }
+    arch_irq_enable();
+    let rc = bring(space, va, word);
+    arch_irq_disable();
+    return rc;
+}
+
+/// Reads slot `word` into a fresh frame and makes that page `va`'s, if `word` is still what it is; the caller's use of
+/// the slot is given back.
+/// Safety: thread context, no lock held; `space` is live, the slot is held once by the caller and its disk `busy`.
+unsafe fn bring(space: *mut vm_space, va: u64, word: u64) -> i32 {
+    var frame = pmm_alloc_pages(0, 0);
+    while (frame.isNull() && waitForMemory(true)) {
+        frame = pmm_alloc_pages(0, 0);
+    }
+    var rc = if (frame.isNull()) -ENOMEM else readSlot(word, frame);
+    let state = lockAll();
+    if (rc == 0) {
+        let at = wordOf(space, va);
+        if (!at.isNull() && at.read() == word) {
+            at.write(frame as usize as u64 | HELD);
+            slotPut(word);
+            enqueue(space, va);
+            frame = 0 as *mut page;
+        }
+    }
+    slotPut(word);
+    {
+        let t = Ptr.toBorrowMut(area(areaOfWord(word)));
+        t.busy -= 1;
+    }
+    unlockAll(state);
+    if (!frame.isNull()) {
+        pmm_page_put(frame); // another thread was first, or the page is gone
+    }
+    return rc;
+}
+
+/// The cipher's nonce for a slot: the number of the write that filled it, which no other write has had under this key,
+/// and the slot.
+fn nonceOf(seq: u64, slot: u32) -> [u8; 12] {
+    var n: [u8; 12] = [0; 12];
+    for (i in 0..8usize) {
+        n[i] = truncate<u8>(seq >> truncate<u32>(i * 8));
+    }
+    for (i in 0..4usize) {
+        n[8 + i] = truncate<u8>(slot >> truncate<u32>(i * 8));
+    }
+    return n;
+}
+
+/// Safety: `out` holds a page; the slot is in use, so its number and its disk stay.
+unsafe fn cipher(word: u64, input: *void, out: *mut void) {
+    let a = Ptr.toBorrow(area(areaOfWord(word)) as *Area);
+    let slot = slotOfWord(word);
+    let nonce = nonceOf(a.seq.add(slot as usize).read(), slot);
+    chacha20_xor(borrow a.key as *[u8; 32] as *u8, 0, borrow nonce as *[u8; 12] as *u8, input, out, PAGE);
+}
+
+/// Safety: thread context; `frame` is the caller's own, and the slot is in use.
+unsafe fn readSlot(word: u64, frame: *mut page) -> i32 {
+    let bd = Ptr.toBorrow(area(areaOfWord(word)) as *Area).bd;
+    let per = truncate<u32>(PAGE) / Ptr.toBorrow(bd as *blkdev).sector_size;
+    let at = page_to_virt(frame as *page);
+    if (blk_read(bd, slotOfWord(word) as u64 * per as u64, per, at) != 0) {
+        klog(
+            KLOG_ERROR, "swap: %s: slot %u could not be read\0".ptr as *CChar,
+            borrow Ptr.toBorrow(bd as *blkdev).name as *[u8; 16] as *CChar, slotOfWord(word),
+        );
+        return -EIO;
+    }
+    cipher(word, at as *void, at);
+    let _ = PAGES_IN.fetchAdd(1);
+    return 0;
+}
+
+// ---- swapd: pages leave ----
+
+/// Puts a page that has been set aside at the end of the queue; one that finds it full is not written out until it has
+/// come back and been set aside again.
+/// Safety: under LOCK.
+unsafe fn enqueue(space: *mut vm_space, va: u64) {
+    if (QUEUE_LENGTH == QUEUE) {
+        return;
+    }
+    AHEAD[((QUEUE_FIRST + QUEUE_LENGTH) % QUEUE) as usize] = Queued { space: space, va: va };
+    QUEUE_LENGTH += 1;
+}
+
+/// Whether region `r` holds pages that may go: anonymous memory, and a private mapping of a file, for the pages the
+/// program has its own copies of.
+/// Safety: `r` is a live region, its space locked.
+unsafe fn regionGoes(r: borrow vm_region) -> bool {
+    if ((r.flags & VM_REGION_QUIESCED) != 0) {
+        return false;
+    }
+    return r.kind == VM_REGION_ANON || (r.kind == VM_REGION_FILE && !Ptr.toBorrow(r.fmap as *vm_file_map).shared);
+}
+
+/// Whether the frame is one page table entry's alone.
+/// Safety: `p` is a frame a locked space maps.
+unsafe fn alone(p: *page) -> bool {
+    let f = Ptr.toBorrow(p);
+    return (f.flags & PG_PAGECACHE) == 0 && f.refcount.loadWith(LoadOrdering.Acquire) == 1;
+}
+
+/// The first region of `space` that ends after `at`, or null.
+/// Safety: the space's lock is held.
+unsafe fn regionAfter(space: *mut vm_space, at: u64) -> *vm_region {
+    let head = borrow mut Ptr.toBorrowMut(space).regions as *mut list_node;
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        let r = containerOf(node, offsetOf<vm_region>(link)) as *vm_region;
+        if (Ptr.toBorrow(r).base + Ptr.toBorrow(r).size as u64 > at) {
+            return r;
+        }
+        node = List.next(head as *list_node, node);
+    }
+    return 0 as *vm_region;
+}
+
+/// Sets aside up to `want` pages of a space below `stop`, from where the last look at it ended. How many.
+/// Safety: SPACES is held, so the space stays, and nobody else is in here; no other lock is.
+unsafe fn setAside(space: *mut vm_space, want: u32, stop: u64) -> u32 {
+    let mine = Ptr.toBorrowMut(part(space));
+    let lock = borrow mut Ptr.toBorrowMut(space).lock as *mut spinlock_t;
+    var frames: [*mut page; 64] = [0 as *mut page; 64];
+    var taken: u32 = 0;
+    // One pass over the space at most: its regions and tables are stepped over quickly, its pages one by one.
+    for (step in 0..1024u32) {
+        if (taken >= want || queueFull()) {
+            break;
+        }
+        if (SPARE.isNull()) {
+            SPARE = leafMake();
+            if (SPARE.isNull()) {
+                break;
+            }
+        }
+        var n: u32 = 0;
+        var from: u64 = 0;
+        var to: u64 = 0;
+        let state = spin_lock_irqsave(lock);
+        let r = regionAfter(space, mine.cursor);
+        if (r.isNull() || Ptr.toBorrow(r).base >= stop || mine.cursor >= stop) {
+            mine.cursor = 0;
+            spin_unlock_irqrestore(lock, state);
+            break;
+        }
+        let region = Ptr.toBorrow(r);
+        var end = region.base + region.size as u64;
+        end = if (end < stop) end else stop;
+        from = if (mine.cursor > region.base) mine.cursor else region.base;
+        let absent = if (regionGoes(region)) arch_mmu_absent_span(
+            tables(space) as *arch_mmu_context,
+            truncate<usize>(from),
+        ) as u64
+            else end - from;
+        if (absent > 0) {
+            mine.cursor = if (absent >= end - from) end else from + absent;
+            spin_unlock_irqrestore(lock, state);
+            continue;
+        }
+        let leafEnd = (from & ~(LEAF_SPAN - 1)) + LEAF_SPAN;
+        to = if (end < leafEnd) end else leafEnd;
+        var va = from;
+        while (va < to && n < TAKE && taken + n < want) {
+            let frame = take(space, va);
+            if (!frame.isNull()) {
+                frames[n as usize] = frame;
+                n += 1;
+            }
+            va += PAGE as u64;
+        }
+        mine.cursor = va;
+        spin_unlock_irqrestore(lock, state);
+        if (n == 0) {
+            continue;
+        }
+        // Until this is done a processor may still write to a page through a translation it holds: its frame is kept
+        // by the reference `take` got, whatever becomes of the page.
+        user_shootdown(space, truncate<usize>(from), truncate<usize>(va - from));
+        for (i in 0..n) {
+            pmm_page_put(frames[i as usize]);
+        }
+        taken += n;
+    }
+    return taken;
+}
+
+/// Whether the queue has no place for another TAKE pages.
+/// Safety: takes LOCK.
+unsafe fn queueFull() -> bool {
+    let state = lockAll();
+    let full = QUEUE_LENGTH + TAKE > QUEUE;
+    unlockAll(state);
+    return full;
+}
+
+/// Page `va` out of the page tables and set aside, when it is one that may go: its frame, with a reference of the
+/// caller's; null when it stays.
+/// Safety: the space's lock is held, `va` is in a region that goes, and SPARE is not null.
+unsafe fn take(space: *mut vm_space, va: u64) -> *mut page {
+    let none = 0 as *mut page;
+    var pa: u64 = 0;
+    let there = arch_mmu_query(
+        tables(space) as *arch_mmu_context, truncate<usize>(va), borrow mut pa as *mut u64, 0 as *mut u32,
+        0 as *mut vm_cache_t, 0 as *mut usize,
+    );
+    if (!there) {
+        return none;
+    }
+    let frame = phys_to_page(pa);
+    if (frame.isNull() || !alone(frame as *page)) {
+        return none;
+    }
+    let state = lockAll();
+    var leaf = leafOf(space, va);
+    if (leaf.isNull()) {
+        if (SPARE.isNull()) {
+            unlockAll(state);
+            return none;
+        }
+        leaf = SPARE;
+        SPARE = 0 as *mut Leaf;
+        leafJoin(leaf, space, va);
+    }
+    let l = Ptr.toBorrowMut(leaf);
+    l.words.add(truncate<usize>((va / PAGE as u64) % LEAF_WORDS)).write(frame as usize as u64 | HELD);
+    l.used += 1;
+    {
+        let t = Ptr.toBorrowMut(part(space));
+        t.pages += 1;
+    }
+    enqueue(space, va);
+    unlockAll(state);
+    pmm_page_get(frame);
+    let _ = arch_mmu_unmap(tables(space), truncate<usize>(va), PAGE);
+    {
+        let t = Ptr.toBorrowMut(space);
+        t.anon_pages -= 1;
+    }
+    return frame;
+}
+
+/// The oldest pages set aside, written to a disk, and their frames given back: one run. How many frames.
+/// Safety: swapd's.
+unsafe fn writeOut() -> u32 {
+    var run: [Written; 16] = [Written {
+        space: 0 as *mut vm_space,
+        va: 0,
+        frame: 0 as *mut page,
+        word: 0,
+    }; 16];
+    var n: u32 = 0;
+    var state = lockAll();
+    while (n < RUN && QUEUE_LENGTH > 0) {
+        let q = AHEAD[QUEUE_FIRST as usize];
+        if (q.space.isNull()) {
+            QUEUE_FIRST = (QUEUE_FIRST + 1) % QUEUE;
+            QUEUE_LENGTH -= 1;
+            LEFT_QUEUE += 1;
+            continue;
+        }
+        let at = wordOf(q.space, q.va);
+        let word = if (at.isNull()) 0 else at.read();
+        if (word == 0 || (word & KIND) != HELD) {
+            QUEUE_FIRST = (QUEUE_FIRST + 1) % QUEUE; // it came back, or it is gone
+            QUEUE_LENGTH -= 1;
+            LEFT_QUEUE += 1;
+            continue;
+        }
+        let slot = slotTake();
+        if (slot == 0) {
+            break; // every disk is full
+        }
+        if (n > 0 && slot != run[(n - 1) as usize].word + (1 << 3)) {
+            slotPut(slot);
+            {
+                let t = Ptr.toBorrowMut(area(areaOfWord(slot)));
+                t.next = slotOfWord(slot);
+            }
+            break; // not beside the last: the next run's
+        }
+        QUEUE_FIRST = (QUEUE_FIRST + 1) % QUEUE;
+        QUEUE_LENGTH -= 1;
+        LEFT_QUEUE += 1;
+        at.write(word | WRITING);
+        pmm_page_get(frameOf(word)); // while it is read, whatever becomes of the page
+        let a = Ptr.toBorrow(area(areaOfWord(slot)) as *Area);
+        WRITES += 1;
+        a.seq.add(slotOfWord(slot) as usize).write(WRITES);
+        run[n as usize] = Written {
+            space: q.space,
+            va: q.va,
+            frame: frameOf(word),
+            word: slot,
+        };
+        n += 1;
+    }
+    if (n > 0) {
+        {
+            let t = Ptr.toBorrowMut(area(areaOfWord(run[0].word)));
+            t.busy += 1;
+        }
+    }
+    unlockAll(state);
+    if (n == 0) {
+        return 0;
+    }
+    for (i in 0..n) {
+        let w = borrow run[i as usize];
+        cipher(w.word, page_to_virt(w.frame as *page) as *void, BOUNCE.add(i as usize * PAGE) as *mut void);
+    }
+    let a = area(areaOfWord(run[0].word));
+    let bd = Ptr.toBorrow(a as *Area).bd;
+    let per = truncate<u32>(PAGE) / Ptr.toBorrow(bd as *blkdev).sector_size;
+    let rc = blk_write(bd, slotOfWord(run[0].word) as u64 * per as u64, n * per, BOUNCE as *void);
+    var freed: u32 = 0;
+    state = lockAll();
+    for (i in 0..n) {
+        let w = borrow run[i as usize];
+        let at = wordOf(w.space, w.va);
+        let same = !at.isNull() && at.read() == (w.frame as usize as u64 | HELD | WRITING);
+        if (rc != 0) {
+            Ptr.toBorrow(a as *Area).refs.add(slotOfWord(w.word) as usize).write(NO_SLOT); // not tried again
+            {
+                let t = Ptr.toBorrowMut(a);
+                t.failed += 1;
+            }
+            if (same) {
+                at.write(w.frame as usize as u64 | HELD);
+                enqueue(w.space, w.va);
+            }
+        } else if (same) {
+            at.write(w.word);
+            pmm_page_put(w.frame); // the page's
+            freed += 1;
+        } else {
+            slotPut(w.word);
+        }
+    }
+    {
+        let t = Ptr.toBorrowMut(a);
+        t.busy -= 1;
+    }
+    unlockAll(state);
+    for (i in 0..n) {
+        pmm_page_put(run[i as usize].frame);
+    }
+    if (rc != 0) {
+        klog(
+            KLOG_ERROR, "swap: %s: %u slots from %u could not be written, and are not used again (%d)\0".ptr as *CChar,
+            borrow Ptr.toBorrow(bd as *blkdev).name as *[u8; 16] as *CChar, n, slotOfWord(run[0].word), rc,
+        );
+    }
+    let _ = PAGES_OUT.fetchAdd(freed as u64);
+    return freed;
+}
+
+/// Pages set aside from the spaces in turn, a sixteenth of what each holds at a time. How many.
+/// Safety: swapd's.
+unsafe fn lookAround(want: u32) -> u32 {
+    let lock = borrow mut SPACES_LOCK as *mut mutex;
+    let head = borrow mut SPACES as *mut list_node;
+    var taken: u32 = 0;
+    mutex_lock(lock);
+    var left: u32 = 0;
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        left += 1;
+        node = List.next(head as *list_node, node);
+    }
+    while (left > 0 && taken < want) {
+        left -= 1;
+        node = List.first(head as *list_node);
+        List.remove(node);
+        List.pushBack(head, node); // the next look begins with the next one
+        let mine = Ptr.toBorrow(containerOf(node, offsetOf<Part>(link)) as *Part);
+        let space = mine.space;
+        let s = Ptr.toBorrow(space as *vm_space);
+        // A space nothing has run in yet is being filled by exec or fork, through its frames.
+        if (s.tlb_cpus == 0 || mine.keep.load() != 0 || s.anon_pages == 0) {
+            continue;
+        }
+        let share = truncate<u32>(s.anon_pages / 16) + 16;
+        taken += setAside(space, if (share < want - taken) share else want - taken, 0xFFFFFFFFFFFFFFFF);
+    }
+    mutex_unlock(lock);
+    return taken;
+}
+
+/// How many pages are kept set aside: a 64th of the machine's, for the pages in use to be asked for again.
+fn asideFor(total: u64) -> u32 =>
+    if (total / 64 < 64) 64 else if (total / 64 > 2048) 2048 else truncate<u32>(total / 64);
+
+/// Writes out what vm_swap_out has asked for, and says so to it.
+/// Safety: swapd's.
+unsafe fn settle() {
+    if (LEFT_QUEUE >= TO_LEAVE) {
+        return;
+    }
+    var before = LEFT_QUEUE + 1;
+    while (ACTIVE.load() != 0 && LEFT_QUEUE < TO_LEAVE && LEFT_QUEUE != before) { // as it was: every disk is full
+        before = LEFT_QUEUE;
+        let _ = writeOut();
+    }
+    let _ = SETTLED.fetchAdd(1);
+    let _ = waitqueue_wake_all(borrow mut MEMORY_WQ as *mut waitqueue);
+}
+
+/// Frees frames until there are twice as many as the mark, or no more can be had.
+/// Safety: swapd's.
+unsafe fn balance() {
+    var dry: u32 = 0;
+    while (ACTIVE.load() != 0) {
+        let m = memory();
+        if (m.free >= 2 * mark(m.total)) {
+            return;
+        }
+        var freed: u32 = 0;
+        // Pages of files that are only a copy of the disk go first, down to a 16th of the machine's.
+        var pc: pagecache_stats;
+        pagecache_get_stats(borrow mut pc as *mut pagecache_stats);
+        if (pc.pages > m.total / 16) {
+            freed = pagecache_reclaim(32);
+        }
+        let aside = asideFor(m.total);
+        if (QUEUE_LENGTH < aside + RUN) {
+            let _ = lookAround(aside + RUN - QUEUE_LENGTH);
+        }
+        if (QUEUE_LENGTH > aside || freed == 0) {
+            freed += writeOut();
+        }
+        if (freed != 0) {
+            dry = 0;
+            let _ = FREED.fetchAdd(freed as u64);
+            let _ = waitqueue_wake_all(borrow mut MEMORY_WQ as *mut waitqueue);
+            continue;
+        }
+        dry += 1;
+        if (dry >= 2) { // a second look: the first may have found every page in the queue's way
+            let _ = BARREN.fetchAdd(1);
+            let _ = waitqueue_wake_all(borrow mut MEMORY_WQ as *mut waitqueue);
+            return;
+        }
+    }
+}
+
+/// Only that somebody asked: with memory low and nothing left to give, swapd looks again at its own pace.
+/// Safety: a wait condition; reads an atomic.
+@callback
+fn swapdWanted(arg: *mut void) -> bool => WANTED.load() != 0;
+
+/// Safety: the thread's; it never ends.
+@callback
+fn swapd(arg: *mut void) {
+    while (true) {
+        let _ = unsafe { wait_floor_until_timeout(
+            borrow mut SWAPD_WQ as *mut waitqueue,
+            swapdWanted,
+            0 as *mut void,
+            WAIT_NS,
+        ) };
+        if (WANTED.load() != 0 || low()) {
+            WANTED.store(0);
+            unsafe { settle(); balance(); }
+        }
+    }
+}
+
+/// What a program that waits for memory has seen: FREED and BARREN when it began.
+struct Seen {
+    freed: u64;
+    barren: u64;
+}
+
+/// Safety: `arg` is the waiter's Seen, on its stack.
+@callback
+fn memoryMoved(arg: *mut void) -> bool {
+    let seen = unsafe { Ptr.toBorrow(arg as *Seen) };
+    return FREED.load() != seen.freed || BARREN.load() != seen.barren;
+}
+
+/// Safety: `arg` is the waiter's u64, on its stack.
+@callback
+fn settledSince(arg: *mut void) -> bool => SETTLED.load() != unsafe { *Ptr.toBorrow(arg as *u64) };
+
+/// Asks swapd for memory and waits until it has given some back. Whether it did: the caller tries again, or takes the
+/// answer it would have had without swap.
+/// Safety: no lock held; sleeps only when `sleeps`.
+unsafe fn waitForMemory(sleeps: bool) -> bool {
+    if (!sleeps || ACTIVE.load() == 0) {
+        return false;
+    }
+    var seen = Seen { freed: FREED.load(), barren: BARREN.load() };
+    WANTED.store(1);
+    let _ = waitqueue_wake_all(borrow mut SWAPD_WQ as *mut waitqueue);
+    let _ = wait_floor_until_timeout(
+        borrow mut MEMORY_WQ as *mut waitqueue, memoryMoved, borrow mut seen as *mut Seen as *mut void, FAULT_WAIT_NS,
+    );
+    return FREED.load() != seen.freed;
+}
+
+/// A fault found no frame, or its program has as many as it may, with no lock held and interrupts off. True: there may
+/// be one now, and the instruction runs again. `sleeps`: the fault was taken where it may.
+/// Safety: vmm.c's, from the fault handler.
+@export("vm_swap_wait")
+unsafe fn faultWait(space: *mut vm_space, sleeps: bool) -> bool {
+    if (!sleeps || ACTIVE.load() == 0) {
+        return false;
+    }
+    let s = Ptr.toBorrow(space as *vm_space);
+    arch_irq_enable();
+    let more = if (s.anon_pages >= s.limit_anon_pages) shrink(space) else waitForMemory(true);
+    arch_irq_disable();
+    return more;
+}
+
+/// A program at the limit of what it may have in memory: some of its own pages go to make place for the next. False
+/// when none can, or no disk has place for them.
+/// Safety: thread context, interrupts on, no lock held; `space` is the caller's.
+unsafe fn shrink(space: *mut vm_space) -> bool {
+    var there: [u64; 4] = [0; 4];
+    totals(borrow mut there as *mut [u64; 4] as *mut u64);
+    if (there[1] == 0 || part(space).isNull() || Ptr.toBorrow(part(space) as *Part).keep.load() != 0) {
+        return false;
+    }
+    let lock = borrow mut SPACES_LOCK as *mut mutex;
+    mutex_lock(lock);
+    var n = setAside(space, LIMIT_TAKE, 0xFFFFFFFFFFFFFFFF);
+    if (n == 0) { // the look before had come to the end
+        n = setAside(space, LIMIT_TAKE, 0xFFFFFFFFFFFFFFFF);
+    }
+    mutex_unlock(lock);
+    if (n != 0) {
+        writeAside();
+    }
+    return n != 0;
+}
+
+/// Waits until swapd has written what is set aside now, or cannot, or takes long.
+/// Safety: thread context, no lock held.
+unsafe fn writeAside() {
+    var seen = SETTLED.load();
+    let state = lockAll();
+    TO_LEAVE = LEFT_QUEUE + QUEUE_LENGTH as u64;
+    unlockAll(state);
+    WANTED.store(1);
+    let _ = waitqueue_wake_all(borrow mut SWAPD_WQ as *mut waitqueue);
+    let _ = wait_floor_until_timeout(
+        borrow mut MEMORY_WQ as *mut waitqueue, settledSince, borrow mut seen as *mut u64 as *mut void, WAIT_NS,
+    );
+}
+
+/// A fault has taken a frame. When few are left swapd is woken, and when very few are the program waits for it, so
+/// that the kernel's own allocations, which cannot wait, find some.
+/// Safety: as faultWait.
+@export("vm_swap_balance")
+unsafe fn faultDone(space: *mut vm_space, sleeps: bool) {
+    if (ACTIVE.load() == 0) {
+        return;
+    }
+    let m = memory();
+    let least = mark(m.total);
+    if (m.free >= least) {
+        return;
+    }
+    if (m.free < least / 4) {
+        let _ = faultWait(space, sleeps);
+    } else {
+        WANTED.store(1);
+        let _ = waitqueue_wake_all(borrow mut SWAPD_WQ as *mut waitqueue);
+    }
+}
+
+/// The pages of [base, base + size) are not needed soon, a program says (MADV_PAGEOUT): those that may go are set
+/// aside, and swapd writes them out, whatever memory there is. Returns when it has, or cannot, or takes long.
+/// Safety: thread context, no lock held; `space` is the caller's; the range is page-aligned.
+@export("vm_swap_out")
+unsafe fn out(space: *mut vm_space, base: u64, size: u64) {
+    let mine = Ptr.toBorrowMut(part(space));
+    let lock = borrow mut SPACES_LOCK as *mut mutex;
+    var at = base;
+    while (at < base + size && ACTIVE.load() != 0 && mine.keep.load() == 0) {
+        mutex_lock(lock);
+        let was = mine.cursor;
+        mine.cursor = at;
+        let n = setAside(space, TAKE, base + size);
+        at = if (mine.cursor > at) mine.cursor else base + size;
+        mine.cursor = was;
+        mutex_unlock(lock);
+        if (n != 0) {
+            writeAside();
+        }
+    }
+}
+
+// ---- Disks ----
+
+/// Safety: nothing else uses the memory.
+unsafe fn wipe(at: *mut u8, n: usize) {
+    for (i in 0..n) {
+        at.add(i).writeVolatile(0);
+    }
+}
+
+/// What mkswap writes: a page whose last ten bytes name it, and from byte 1024 a version, the last page and how many
+/// bad ones there are, which it never records. The number of slots, slot 0 (this page) among them; or -EINVAL.
+/// Safety: `at` is a page's bytes.
+unsafe fn header(at: *u8, pages: u64) -> i64 {
+    let word = (at.add(1024) as *u32);
+    if (memcmp(at.add(PAGE - 10) as *void, "SWAPSPACE2".ptr as *void, 10) != 0 || word.read() != 1 ||
+        word.add(2).read() != 0) {
+        return -EINVAL as i64;
+    }
+    let slots = word.add(1).read() as u64 + 1;
+    return if (slots < 2 || slots > pages) -EINVAL as i64 else truncate<i64>(slots);
+}
+
+/// Takes a disk (or a partition) that mkswap has written into use. -EINVAL: it is not one, -EBUSY: it is in use, or
+/// AREAS are. The caller has seen to it that nothing has it mounted.
+/// Safety: `bd` is a live device; thread context, no lock held.
+@export("vm_swap_on")
+unsafe fn swapOn(bd: *mut blkdev) -> i32 {
+    let d = Ptr.toBorrow(bd as *blkdev);
+    if (d.read_only) {
+        return -EROFS;
+    }
+    if (d.sector_size as usize > PAGE) {
+        return -EINVAL;
+    }
+    let per = truncate<u32>(PAGE) / d.sector_size;
+    let pages = d.capacity / per as u64;
+    let first = pmm_alloc_pages(0, 0);
+    if (first.isNull()) {
+        return -ENOMEM;
+    }
+    let at = page_to_virt(first as *page);
+    var slots: i64 = if (pages > 1 && blk_read(bd, 0, per, at) == 0) header(at as *u8, pages) else -EINVAL as i64;
+    pmm_page_put(first);
+    if (slots < 0) {
+        return truncate<i32>(slots);
+    }
+    if (slots > 0x4000000) {
+        slots = 0x4000000; // 256 GiB of one disk
+    }
+    let n = truncate<u32>(truncate<u64>(slots));
+    let refs = vm_kernel_alloc(up(n as usize * 2), VM_KALLOC_POPULATE, VM_PROT_RW);
+    let seq = vm_kernel_alloc(up(n as usize * 8), VM_KALLOC_POPULATE, VM_PROT_RW);
+    var rc = if (refs == 0 || seq == 0) -ENOMEM else prepare();
+    if (rc == 0) {
+        rc = -EBUSY;
+        var state = lockAll();
+        var place = AREAS;
+        for (i in 0..AREAS) {
+            let a = Ptr.toBorrow(area(i) as *Area);
+            if (a.bd == bd) {
+                place = AREAS;
+                break;
+            }
+            if (a.bd.isNull() && place == AREAS) {
+                place = i;
+            }
+        }
+        if (place != AREAS) {
+            let a = Ptr.toBorrowMut(area(place));
+            a.slots = n;
+            a.free = n - 1;
+            a.next = 1;
+            a.draining = false;
+            a.busy = 0;
+            a.failed = 0;
+            a.refs = refs as *mut u16;
+            a.seq = seq as *mut u64;
+            a.refs.write(NO_SLOT);
+            random_get_bytes(borrow mut a.key as *mut [u8; 32] as *mut void, 32);
+            blkdev_get(bd);
+            a.bd = bd;
+            rc = 0;
+        }
+        unlockAll(state);
+    }
+    if (rc != 0) {
+        if (refs != 0) {
+            vm_kernel_free(refs);
+        }
+        if (seq != 0) {
+            vm_kernel_free(seq);
+        }
+        return rc;
+    }
+    let _ = ACTIVE.fetchAdd(1);
+    klog(
+        KLOG_INFO, "swap: %s: %u pages (%u MiB), encrypted\0".ptr as *CChar,
+        borrow d.name as *[u8; 16] as *CChar, n - 1, n / 256,
+    );
+    return 0;
+}
+
+fn up(n: usize) -> usize => (n + PAGE - 1) & ~(PAGE - 1);
+
+/// swapd and its buffer, once.
+/// Safety: thread context.
+unsafe fn prepare() -> i32 {
+    if (STARTED.fetchAdd(1) != 0) {
+        return if (BOUNCE.isNull()) -EBUSY else 0;
+    }
+    let p = pmm_alloc_pages(RUN_ORDER, 0);
+    if (p.isNull()) {
+        STARTED.store(0);
+        return -ENOMEM;
+    }
+    BOUNCE = page_to_virt(p as *page) as *mut u8;
+    if (thread_create(swapd, 0 as *mut void, "swapd\0".ptr as *CChar, SCHED_PRIO_DEFAULT).isNull()) {
+        BOUNCE = 0 as *mut u8;
+        pmm_page_put(p);
+        STARTED.store(0);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/// Gives a disk back: every page on it is read into memory first. -EINVAL: it is not in use, -ENOMEM: there is no
+/// memory for what is on it, and it stays in use.
+/// Safety: as swapOn.
+@export("vm_swap_off")
+unsafe fn swapOff(bd: *mut blkdev) -> i32 {
+    var place = AREAS;
+    var state = lockAll();
+    for (i in 0..AREAS) {
+        let a = Ptr.toBorrowMut(area(i));
+        if (a.bd == bd && !a.draining) {
+            a.draining = true;
+            place = i;
+        }
+    }
+    unlockAll(state);
+    if (place == AREAS) {
+        return -EINVAL;
+    }
+    let a = Ptr.toBorrowMut(area(place));
+    var bucket: usize = 0;
+    var rc: i32 = 0;
+    while (bucket < BUCKETS && rc == 0) {
+        rc = emptyBucket(place, borrow mut bucket as *mut usize);
+    }
+    if (rc != 0) {
+        state = lockAll();
+        a.draining = false;
+        unlockAll(state);
+        return rc;
+    }
+    while (true) { // a program's read of a page that was found gone, or swapd's last run
+        state = lockAll();
+        let idle = a.busy == 0;
+        unlockAll(state);
+        if (idle) {
+            break;
+        }
+        thread_sleep_ns(1000000);
+    }
+    let _ = ACTIVE.fetchSub(1);
+    state = lockAll();
+    let refs = a.refs;
+    let seq = a.seq;
+    a.bd = 0 as *mut blkdev;
+    wipe(borrow mut a.key as *mut [u8; 32] as *mut u8, 32);
+    unlockAll(state);
+    vm_kernel_free(refs as usize);
+    vm_kernel_free(seq as usize);
+    blkdev_put(bd);
+    return 0;
+}
+
+/// Brings back one page of disk `place` whose leaf is in bucket `at`; moves `at` on when there is none.
+/// Safety: swapOff's; no lock held. The space may be destroyed meanwhile: `bring` only compares its address, and the
+/// slot that is held cannot become another page's.
+unsafe fn emptyBucket(place: usize, at: *mut usize) -> i32 {
+    let state = lockAll();
+    var leaf = LEAVES[at.read()];
+    while (!leaf.isNull()) {
+        let l = Ptr.toBorrow(leaf as *Leaf);
+        for (i in 0..LEAF_WORDS) {
+            let word = l.words.add(truncate<usize>(i)).read();
+            if ((word & SLOT) == 0 || areaOfWord(word) != place) {
+                continue;
+            }
+            let space = l.space;
+            let va = l.base + i * PAGE as u64;
+            let mine = slotGet(word);
+            {
+                let t = Ptr.toBorrowMut(area(place));
+                t.busy += if (mine) 1 else 0;
+            }
+            unlockAll(state);
+            return if (mine) bring(space, va, word) else -ENOMEM;
+        }
+        leaf = l.next;
+    }
+    unlockAll(state);
+    at.write(at.read() + 1);
+    return 0;
+}
+
+/// A line of /proc/swaps: disk `i`'s name, its pages and those in use. False past the last.
+/// Safety: `name` holds 16 bytes; the others are the caller's.
+@export("vm_swap_nth")
+unsafe fn nth(i: u32, name: *mut u8, total: *mut u64, used: *mut u64) -> bool {
+    var seen: u32 = 0;
+    let state = lockAll();
+    for (k in 0..AREAS) {
+        let a = Ptr.toBorrow(area(k) as *Area);
+        if (a.bd.isNull()) {
+            continue;
+        }
+        if (seen == i) {
+            let d = Ptr.toBorrow(a.bd as *blkdev);
+            SliceMut.fromRaw(name, 16).copyFrom(d.name[..]);
+            total.write((a.slots - 1) as u64);
+            used.write((a.slots - 1 - a.free - a.failed) as u64);
+            unlockAll(state);
+            return true;
+        }
+        seen += 1;
+    }
+    unlockAll(state);
+    return false;
+}
+
+/// All of it, in pages, for /proc/meminfo and sysinfo; and the pages read back and written since the machine started.
+/// Safety: `out` holds four words.
+@export("vm_swap_totals")
+unsafe fn totals(out: *mut u64) {
+    var total: u64 = 0;
+    var free: u64 = 0;
+    let state = lockAll();
+    for (k in 0..AREAS) {
+        let a = Ptr.toBorrow(area(k) as *Area);
+        if (!a.bd.isNull()) {
+            total += (a.slots - 1) as u64;
+            free += a.free as u64;
+        }
+    }
+    unlockAll(state);
+    out.write(total);
+    out.add(1).write(free);
+    out.add(2).write(PAGES_IN.load());
+    out.add(3).write(PAGES_OUT.load());
+}
+
+/// Whether `bd`, its disk or one of its partitions is in use here: what writes to a disk directly refuses it, and so
+/// does mount.
+/// Safety: `bd` is a live device, or null.
+@export("vm_swap_uses")
+unsafe fn uses(bd: *blkdev) -> bool {
+    var found = false;
+    let state = lockAll();
+    for (k in 0..AREAS) {
+        let mine = Ptr.toBorrow(area(k) as *Area).bd as *blkdev;
+        found = found || (!mine.isNull() && !bd.isNull() &&
+            (mine == bd || blk_part_disk(mine) == bd || blk_part_disk(bd) == mine));
+    }
+    unlockAll(state);
+    return found;
+}

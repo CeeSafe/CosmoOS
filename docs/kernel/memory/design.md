@@ -1047,3 +1047,78 @@ signal ends it. Compilers write code from code that is elsewhere.
 shootdown reaches it, after the bytes were made visible to instruction fetch.
 A program that writes a page's code while another thread runs that code cleans
 the caches itself, as on Linux (`__clear_cache`; EL0 may).
+
+## 10. Swap (`swap.cee`)
+
+Memory that programs have not used for a while, kept on a disk so that others
+can have its frames. A machine that runs short gets slower where it used to end
+a program. There is none until `swapon` names a disk or a partition that
+`mkswap` has written.
+
+**What goes.** A private page that one page table entry alone holds: anonymous
+memory, and a program's own copy of a file's page. Never a page of the page
+cache (its disk copy is the file, and the cache gives it back itself), a page
+that two processes share since a `fork`, shared memory, or the kernel's own.
+
+**How a page goes.** In two steps, so that no processor's *accessed* bit is
+needed, which the two architectures keep differently and Arm's older cores not
+at all:
+
+1. `swapd` takes it out of the page tables and **sets it aside**: its frame and
+   its bytes stay. A program that still uses it faults and has it back at once,
+   without a disk. The pages set aside are queued, a 64th of memory of them.
+2. The oldest are **written out**, up to 16 beside each other in one request,
+   and their frames are free.
+
+So a page in use costs a fault now and then, and one that is not in use goes.
+`swapd` works below a mark of free frames (a 32nd of them, 256 KiB to 64 MiB)
+until twice as many are free. It takes pages from all spaces in turn, a
+sixteenth of what each holds at a time, from where it left off. Before that it
+has the page cache give back what is past a 16th of memory.
+
+**Where a page went** is kept beside the page tables, not in them, so no
+architecture's table code knows of it: a leaf of 512 words for each 2 MiB of a
+space that has pages out, found by the space and the address. A word is a frame
+set aside, one being written, or a disk and a slot.
+
+**A fault** looks there first, before it takes the page for new memory. A page
+set aside goes back into the page tables, with the protection its region has
+*now*. One on a disk is read into a new frame that is then set aside, with no
+lock held, and the instruction runs again: it faults once more and takes the
+frame from there. So page tables change in one place, under the space's lock,
+whatever `munmap`, `mprotect` or another thread did during the read.
+
+**What meets it:**
+
+| | |
+|---|---|
+| `munmap`, `mmap` over it, `MADV_DONTNEED`, a truncated file | the words of the range are dropped with its pages (`vm_swap_drop`) |
+| `fork` | a page set aside goes back and is shared like any other; one on a disk becomes both processes', by a count on its slot, and each reads its own copy |
+| the limit on a program's memory (`COSMO_RLIMIT_MEM`) | it counts what is in memory. A program that reaches it has some of its own pages set aside and written (`vm_swap_wait`), while a disk has place; so has one whose own page comes back to it (`vm_swap_fault`), though that page comes back also when no other can go; so the limit, three quarters of the machine's memory unless changed, does not keep a program from using the disk, and one that never stops asking still ends at it when the disk is full |
+| `mlockall`, `mlock` with `PRIV_PROC` | nothing more of the program goes until `munlockall` |
+| code that writes a page through its frame (exec, before the program runs) | a space that no processor has run is left alone |
+
+**No memory at a fault.** The program waits for `swapd`, five seconds at most,
+and tries again; only when `swapd` finds nothing to give does it get the answer
+it always got. A fault that leaves very few frames waits too, before it goes on,
+because the kernel's own allocations cannot wait and must find some.
+
+**Encryption.** What is written is encrypted, each time, with ChaCha20: the key
+is made at `swapon`, kept in memory only and wiped at `swapoff`; the nonce is the
+number of the write, which never repeats, and the slot. So a disk that is taken
+out, or read after a restart, tells nothing. That holds whether or not the root
+filesystem is encrypted, so no option asks for it. It keeps a secret; it does
+not detect a changed disk.
+
+**A disk that fails.** A slot that could not be written is not used again, and
+the page stays in memory. One that cannot be read is `SIGBUS` for the program
+that touches it.
+
+**Locks**, outermost first: `swap-spaces` (a mutex: the spaces and which is
+being looked at), a space's lock, `swap` (every leaf, word, slot count and the
+queue). `swapd` writes and programs read with none of them held.
+
+**What is not there.** Swap files: a cosmofs file has a new place on the disk
+after every write, and finding one needs the memory that swap is to find.
+Shared memory and tmpfs, which stay in memory. Reading neighbours ahead.
+Compression (MEM-6).

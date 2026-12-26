@@ -208,7 +208,7 @@ DEBUG (`linux: pid N (NAME): unimplemented system call NR`).
 | 26 | `msync` | `vm_user_msync` over the page-rounded range with `MS_SYNC`: the dirty pages of every file mapped in it are written and waited for; `MS_ASYNC` returns at once (the cache already owns the pages), `MS_INVALIDATE` is nothing to do (the mapping is the cache); an anonymous range is skipped | `MS_SYNC|MS_ASYNC` or an undefined bit `-EINVAL`; `addr` unaligned `-EINVAL`; a page of the range unmapped `-ENOMEM`, before anything is written |
 | 11 | `munmap` | `vm_user_unmap` of the page-rounded range | `-EINVAL` unless `addr` is page aligned, `len` non-zero and the range is a user range |
 | 10 | `mprotect` | `vm_user_protect` | writable and executable together by turns, as `mmap`; `len` rounded up to a page (the native call requires a multiple); regions split and merge as needed and a hole is `-ENOMEM`, `-EBUSY` if a `MAP_FIXED` replacement holds part of the range; adding `PROT_EXEC` makes the kernel synchronise the instruction stream (invariant M41). This row used to say the range had to be exactly one region — that has not been true since `vm_user_protect` learned to split, and `design.md` said so while this row did not |
-| 28 | `madvise` | `MADV_DONTNEED` on private anonymous memory: its pages are given back and read as zeros | other known advice 0, without effect; unknown advice and an unaligned address `-EINVAL`; a range with a hole `-ENOMEM`, the mapped parts done |
+| 28 | `madvise` | `MADV_DONTNEED` on private anonymous memory: its pages are given back and read as zeros; `MADV_PAGEOUT`: they are swapped out, where there is swap | other known advice 0, without effect; unknown advice and an unaligned address `-EINVAL`; a range with a hole `-ENOMEM`, the mapped parts done |
 
 ### Process, identity, signals
 
@@ -294,7 +294,8 @@ sizes" and "Smaller calls", has the rules.
 | 142 to 148 / 118 to 121, 125 to 127 | `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `_min`, `sched_rr_get_interval` | one policy, `SCHED_OTHER` at priority 0 | a real-time policy `-EPERM` |
 | 309 / 168 | `getcpu` | the CPU now, node 0 | |
 | 324 / 283 | `membarrier` | the query says none | every command `-EINVAL` |
-| 149 to 152, 325 / 228 to 231, 284 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` | the range checked: `-ENOMEM` for a hole | no `RLIMIT_MEMLOCK` |
+| 167, 168 / 224, 225 | `swapon`, `swapoff` | `vm_swap_on`, `vm_swap_off` on `/dev/NAME` | without `PRIV_SYS_ADMIN` `-EPERM`; a file, or a disk without `mkswap`'s page, `-EINVAL`; one that is mounted or in use `-EBUSY` |
+| 149 to 152, 325 / 228 to 231, 284 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2` | the range checked: `-ENOMEM` for a hole; with `PRIV_PROC` the whole program stays in memory until `munlockall` | no `RLIMIT_MEMLOCK` |
 | 125, 126 / 90, 91 | `capget`, `capset` | the privileges as sets of capabilities | per process; no inheritable or ambient set |
 | 135 / 92 | `personality` | 0, Linux's own; `ADDR_NO_RANDOMIZE`: what the process runs from now on is at the same addresses each time (`fixed_layout`); all ones asks | any other flag `-EINVAL` |
 | 436 | `close_range` | each descriptor closed, or with `CLOSE_RANGE_CLOEXEC` marked | `CLOSE_RANGE_UNSHARE` `-EINVAL` |
@@ -477,6 +478,7 @@ loads the incoming one's (milestone 10). A clone's thread pointer is
 | `compat/linux/syscalls.c` | the table and `personality_linux` (C: an array of C functions, roadmap 1.3 K1's exception) |
 | `compat/linux/lxlock.cee` | the file locks: `flock` and `fcntl`'s lock commands |
 | `compat/linux/lxcopy.cee` | copies between descriptors, vectors at an offset, a file's size |
+| `compat/linux/lxswap.cee` | `swapon`, `swapoff`, and what locking memory means |
 | `compat/linux/lxmore.cee` | scheduling policies, `mlock`, capabilities, `close_range`, extended attributes, and `lx_more`, the calls by number |
 | `compat/linux/lxhooks.cee` | the hooks the record names, `prctl`, `lx_unknown`, which also hands on the calls the C table has no line for (`flock`, `clock_getres`, and `lx_more`'s); `struct linux_state` is in `linux_internal.h` |
 | `compat/linux/lxbase.cee`, `lxio.cee`, `lxstat.cee`, `lxdir.cee`, `lxname.cee`, `lxattr.cee`, `lxfd.cee`, `lxtty.cee`, `lxmount.cee` | the `lx_*` handlers on paths, files and descriptors, in CeeSafe |

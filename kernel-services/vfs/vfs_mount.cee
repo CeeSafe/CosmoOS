@@ -19,7 +19,7 @@
     "kernel/blk.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/log.h", "kernel/mountns.h",
     "kernel/mutex.h", "kernel/object.h", "kernel/pagecache.h", "kernel/part.h", "kernel/printf.h", "kernel/string.h",
     "kernel/notify_types.h", "kernel/vfs.h", "kernel/cred.h", "kernel/lockdep.h", "kernel/pmm.h", "kernel/process.h", "kernel/sched.h",
-    "kernel/spinlock.h", "kernel/thread.h", "kernel/timer.h", "kernel/wait.h", "vfs_internal.h",
+    "kernel/spinlock.h", "kernel/swap.h", "kernel/thread.h", "kernel/timer.h", "kernel/wait.h", "vfs_internal.h",
 )
 extern "C" {
     struct cosmo_keyslot;
@@ -97,6 +97,7 @@ extern "C" {
     fn kprintf(format: *CChar, ...);
     fn mutex_lock_nested(m: *mut mutex, subclass: u32);
     fn blkdev_get(bd: *mut blkdev);
+    fn vm_swap_uses(bd: *blkdev) -> bool;
     fn blkdev_put(bd: *mut blkdev);
     fn blk_part_disk(bd: *blkdev) -> *blkdev;
     fn mountns_current() -> *mut mount_ns;
@@ -424,11 +425,17 @@ unsafe fn claimCovers(mnt: *mut mount, bd: *mut blkdev) -> bool {
     return false;
 }
 
-/// Claim `mnt`'s device, or -EBUSY: it, its disk or one of its partitions is another mount's.
+/// Claim `mnt`'s device, or -EBUSY: it, its disk or one of its partitions is another mount's, or memory is swapped to
+/// it. That is asked with the claims locked, and swapon looks at them once it has begun (lxswap.cee), so of the two at
+/// once one gives way.
 /// Safety: `mnt` is a mount with a device, not claimed.
 unsafe fn claim(mnt: *mut mount) -> i32 {
     let lock = claimLock();
     mutex_lock(lock);
+    if (vm_swap_uses(Ptr.toBorrow(mnt as *mount).bdev as *blkdev)) {
+        mutex_unlock(lock);
+        return -EBUSY;
+    }
     let head = claims();
     var node = List.first(head as *list_node);
     while (!node.isNull()) {
@@ -491,6 +498,12 @@ unsafe fn setHeld(mnt: *mut mount, bd: **mut blkdev, n: u32) -> i32 {
         }
         node = List.next(head as *list_node, node);
     }
+    for (k in 0..n) {
+        if (vm_swap_uses(*Ptr.toBorrow(bd.add(k as usize)) as *blkdev)) {
+            mutex_unlock(lock);
+            return -EBUSY;
+        }
+    }
     var i: u32 = 0;
     while (i < n) {
         blkdev_get(*Ptr.toBorrow(bd.add(i as usize)));
@@ -537,7 +550,11 @@ unsafe fn putDevice(mnt: *mut mount) {
 /// The device claims, not g_mounts: a mount still being set up or still being torn down holds its device too (V38).
 /// Safety: `bd` is live.
 @export("vfs_bdev_mounted")
-unsafe fn deviceMounted(bd: *blkdev) -> bool => deviceMountedExcept(bd, 0 as *mount);
+unsafe fn deviceMounted(bd: *blkdev) -> bool => deviceMountedExcept(bd, 0 as *mount) || vm_swap_uses(bd);
+
+/// Safety: `bd` is live.
+@export("vfs_bdev_claimed")
+unsafe fn deviceClaimed(bd: *blkdev) -> bool => deviceMountedExcept(bd, 0 as *mount);
 
 /// Safety: `bd` is live; `self` is null or a mount.
 @export("vfs_bdev_mounted_except")

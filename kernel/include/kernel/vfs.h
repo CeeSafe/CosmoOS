@@ -664,9 +664,10 @@ void blkctl_dev_init(void); void input_dev_init(void);   /* and /dev/input, /dev
 
 /* Whether `bd`, the disk it is a partition of, or a partition of it is
  * the device of a mount right now, or one the mount's filesystem holds
- * (another copy of a mounted pool, or its spare: CFS-5). A snapshot: the
- * caller decides on it without holding the mount table. */
+ * (another copy of a mounted pool, or its spare: CFS-5), or memory is
+ * swapped to it. A snapshot. */
 bool vfs_bdev_mounted(const struct blkdev *bd);
+bool vfs_bdev_claimed(const struct blkdev *bd);   /* the same, swap left out */
 /* The same, leaving out what mount `self` holds: whether another mount
  * has `bd` (a checker's own detached mount holds its pool's devices). */
 bool vfs_bdev_mounted_except(const struct blkdev *bd, const struct mount *self);

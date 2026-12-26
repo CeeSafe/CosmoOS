@@ -76,7 +76,7 @@ never calls the VMM or heap. Generic code reaches the MMU only through
 - User address spaces, anonymous private memory, copy-on-write, file
   backed mappings (Phase 4, needs processes and VFS). The region and
   fault machinery is shaped for them but only kernel regions exist.
-- Swapping, compression, deduplication, huge-page promotion policy.
+- Compression, deduplication, huge-page promotion policy.
 - NUMA placement policy (the node structure exists; there is one node).
 - IOMMU and DMA address translation (Phase 6 DMA API sits on the PMM).
 - TLB shootdown across CPUs (Phase 3 SMP; single-CPU invalidation now).

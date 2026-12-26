@@ -104,6 +104,7 @@ struct vm_space {
      * the kernel space never replaces.
      */
     struct mutex replace_lock;
+    void *swap;              /* user: what of it is swapped out (swap.cee) */
     vaddr_t arena_lo;        /* kernel VA arena for dynamic allocations */
     vaddr_t arena_hi;
     vaddr_t near_lo;         /* arena inside the top 2 GiB, above the image (modules) */

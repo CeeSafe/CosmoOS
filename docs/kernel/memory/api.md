@@ -609,6 +609,22 @@ Usable size of a live allocation; 0 if `ptr` is not heap memory.
 `live_objects` across the size classes, `slab_pages` across all caches,
 `large_pages`. Take the relevant locks briefly.
 
+## Swap (`kernel/swap.h`, generated from `swap.cee`)
+
+Of the memory manager, called from `vmm.c`: `vm_swap_add`, `vm_swap_remove`
+(a space's beginning and end), `vm_swap_drop` (a range unmapped), `vm_swap_fork`,
+`vm_swap_fault`, `vm_swap_wait`, `vm_swap_balance`, `vm_swap_has`,
+`vm_swap_pages`. For others:
+
+| | |
+|---|---|
+| `int vm_swap_on(struct blkdev *)` | takes a disk that `mkswap` has written into use, with a reference; `-EINVAL` when it is none, `-EBUSY` in use already or four are, `-EROFS`, `-ENOMEM`. The caller has seen that nothing has it mounted |
+| `int vm_swap_off(struct blkdev *)` | gives it back once all of its pages are in memory; `-ENOMEM` when they do not fit, and it stays; `-EINVAL` when it is not in use |
+| `bool vm_swap_uses(const struct blkdev *)` | whether it, its disk or one of its partitions is in use; `vfs_bdev_mounted` and a mount's claim ask |
+| `void vm_swap_out(space, base, size)` | the range goes now, as far as it may (`MADV_PAGEOUT`) |
+| `void vm_swap_keep(space, on)`, `vm_swap_lock(space, on)` | nothing more of the space goes; the second is the program's own word, which counts once |
+| `bool vm_swap_nth(i, name, total, used)`, `void vm_swap_totals(out)` | for `/proc/swaps`, `/proc/meminfo` and `sysinfo`, in pages |
+
 ## Private headers
 
 Not part of the kernel API; included only by `kernel/memory/*.c` and the

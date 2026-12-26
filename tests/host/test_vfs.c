@@ -387,6 +387,7 @@ void pmm_get_stats(struct pmm_stats *out)
 static struct blkdev g_bd[NBD];
 static const struct kobject_type g_bd_type = { .name = "blkdev" };
 
+bool vm_swap_uses(const struct blkdev *bd) { return (void)bd, false; }
 const struct blkdev *blk_part_disk(const struct blkdev *bd)
 {
     unsigned i = (unsigned)(bd - g_bd);

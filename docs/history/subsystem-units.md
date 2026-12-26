@@ -4918,6 +4918,16 @@ See the [history index](README.md).
   - `test_igb`; `QEMU_NIC=igb` boots with an 82576 alone.
   - Backlog DRV-29 opened.
   - Report: `docs/audit/2026-12-23-igb-report.md`.
+- **Swap** (2026-12-23, `swap`):
+  - `kernel/memory/swap.cee` and `spacelook.cee`: a program's anonymous memory
+    goes to disks and partitions in Linux's swap format, by `swapd` as frames run
+    low or when a program asks (`MADV_PAGEOUT`), encrypted with ChaCha20 under a key
+    that only memory has (memory M54-M56).
+  - `swapon`, `swapoff`, `mlock` that holds, `/proc/swaps`, and swap in
+    `/proc/meminfo`, `status` and `sysinfo`.
+  - `test_swap`; `lxswap` in every boot; `tools/swap-probe.py`.
+  - Backlog MEM-10 closed; MEM-14 opened.
+  - Report: `docs/audit/2026-12-23-swap-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

@@ -55,9 +55,11 @@ unsigned procfs_texts_live(void);
  * And for a process's threads (LX-41): task, mem, thread-self, a comm that
  * is written, threads in the random tables, one directory deeper, and
  * positions in /proc that follow from the pids, not from their places in
- * the table. Before it was 0x3992419da2895db7. And for
+ * the table. Before it was 0x3992419da2895db7. And for swap (MEM-10):
+ * /proc/swaps, the totals in meminfo, and VmSwap; it was
+ * 0x4613f46d9fac5e38. And for
  * smaps in a process's list. */
-#define PROCFS_DIGEST 0x41f583b5c71f3396ull
+#define PROCFS_DIGEST 0x8212c5ea0b0e1b8dull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -317,11 +319,30 @@ unsigned process_last_pid(void)
     return g_last_pid;
 }
 
-bool process_space_usage(struct process *p, uint64_t *mapped, uint64_t *resident)
+/* Two disks of swap, the second half full. */
+void vm_swap_totals(uint64_t *out)
+{
+    out[0] = 3 * 256;
+    out[1] = 2 * 256;
+    out[2] = out[3] = 7;
+}
+
+bool vm_swap_nth(uint32_t i, uint8_t *name, uint64_t *total, uint64_t *used)
+{
+    if (i > 1)
+        return false;
+    memcpy(name, i == 0 ? "vdb" : "nvme0n1p3", i == 0 ? 4 : 10);
+    *total = i == 0 ? 256 : 512;
+    *used = i == 0 ? 0 : 256;
+    return true;
+}
+
+bool process_space_usage(struct process *p, uint64_t *pages)
 {
     note(17, (uint64_t)p->pid);
-    *mapped = next() % 100000;
-    *resident = next() % 50000;
+    pages[0] = next() % 100000;
+    pages[1] = next() % 50000;
+    pages[2] = pages[1] / 3;
     return p->state != PROCESS_EXITED && pick(6) != 0;
 }
 
@@ -1279,6 +1300,25 @@ static void test_crowd(void)
     end_world();
 }
 
+/* Swap as free, swapon --show and htop read it. */
+static void test_swap(void)
+{
+    small_world();
+    EXPECT(strcmp(text_at("swaps"),
+                  "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+                  "/dev/vdb                                partition\t1024\t\t0\t\t-2\n"
+                  "/dev/nvme0n1p3                          partition\t2048\t\t1024\t\t-3\n") == 0);
+    EXPECT(holds(text_at("meminfo"), "SwapTotal:          3072 kB\nSwapFree:           2048 kB\n"));
+    unsigned with = 0;   /* a process that is ending has no memory lines */
+    for (unsigned i = 0; i < 20; i++) {
+        const char *text = text_at("40/status");
+        with += holds(text, " kB\nVmSwap:\t");
+        EXPECT(holds(text, "VmRSS") == holds(text, "VmSwap"));
+    }
+    EXPECT(with > 0);
+    end_world();
+}
+
 /* smaps: a gigabyte with four of its pages in memory, and a file's two pages. */
 int procmore_maps(struct process *p, bool detail, char **out);
 static void test_smaps(void)
@@ -1329,6 +1369,7 @@ int main(void)
         { "procfs_names", test_names },
         { "procfs_memory", test_memory },
         { "procfs_crowd", test_crowd },
+        { "procfs_swap", test_swap },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }

@@ -683,6 +683,17 @@ LINUXTEST_MARKERS = [
     r"^lxpath: refused ok$",
     r"^lxpath: rights ok$",
     r"^lxpath: ok$",
+    # lxswap: memory on the test disk.
+    r"^lxswap: refuse ok$",
+    r"^lxswap: on ok$",
+    r"^lxswap: out ok$",
+    r"^lxswap: fork ok$",
+    r"^lxswap: code ok$",
+    r"^lxswap: race ok$",
+    r"^lxswap: limit ok$",
+    r"^lxswap: locked ok$",
+    r"^lxswap: off ok$",
+    r"^lxswap: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

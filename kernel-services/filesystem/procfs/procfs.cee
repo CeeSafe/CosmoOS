@@ -18,7 +18,7 @@
     "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/mountns.h",
     "kernel/net/procnet.h", "kernel/pagecache.h", "kernel/percpu.h", "kernel/pmm.h", "kernel/process.h",
     "kernel/sched.h", "kernel/string.h", "kernel/thread.h", "kernel/timer.h", "kernel/tty.h", "kernel/vfs.h",
-    "arch/cpu.h", "kernel/version.h", "kernel/procmore_types.h",
+    "arch/cpu.h", "kernel/swap.h", "kernel/version.h", "kernel/procmore_types.h",
 )
 extern "C" {
     enum vnode_type: u32;
@@ -144,7 +144,9 @@ extern "C" {
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn process_list_visible(out: *mut u32, max: u32) -> u32;
     fn process_last_pid() -> u32;
-    fn process_space_usage(p: *mut process, mapped: *mut u64, resident: *mut u64) -> bool;
+    fn vm_swap_totals(out: *mut u64);
+    fn vm_swap_nth(i: u32, name: *mut u8, total: *mut u64, used: *mut u64) -> bool;
+    fn process_space_usage(p: *mut process, pages: *mut u64) -> bool;
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
     fn process_getsid(pid: u32, out: *mut u32) -> i32;
     fn process_nice_get(p: *mut process) -> i32;
@@ -375,6 +377,7 @@ const PROC_THREAD_SELF: u32 = 30;
 const PROC_TASK_DIR: u32 = 31;
 /// A thread's, whose inode numbers have its number where the others have the pid.
 const PROC_THREAD_DIR: u32 = 32;
+const PROC_SWAPS: u32 = 37;
 const PROC_THREAD_STATUS: u32 = 33;
 const PROC_THREAD_STAT: u32 = 34;
 const PROC_THREAD_COMM: u32 = 35;
@@ -781,9 +784,8 @@ unsafe fn ttyOf(sid: u32) -> Tty {
 /// lines are there while the process has a space (P38), and absent after, as Linux leaves them out of a zombie's.
 /// Safety: `p` is a live process, referenced.
 unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads, out: SliceMut<u8>) -> i32 {
-    var mapped: u64 = 0;
-    var resident: u64 = 0;
-    let space = process_space_usage(p, borrow mut mapped as *mut u64, borrow mut resident as *mut u64);
+    var sizes: [u64; 3] = [0; 3]; // mapped, resident, swapped out
+    let space = process_space_usage(p, borrow mut sizes as *mut [u64; 3] as *mut u64);
     let pp = proc(p);
     let c = borrow pp.cred;
     var privs: [u8; 64] = [0; 64];
@@ -833,9 +835,11 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
     if (space && used < n) {
         var w = TextWriter.create(mut out[at(used, out.length)..]);
         w.text("VmSize:\t");
-        padded(mut w, mapped.wrappingMul(4), 8);
+        padded(mut w, sizes[0].wrappingMul(4), 8);
         w.text(" kB\nVmRSS:\t");
-        padded(mut w, resident.wrappingMul(4), 8);
+        padded(mut w, sizes[1].wrappingMul(4), 8);
+        w.text(" kB\nVmSwap:\t");
+        padded(mut w, sizes[2].wrappingMul(4), 8);
         w.text(" kB\n");
         used += w.wanted();
     }
@@ -892,9 +896,8 @@ fn ticks(ns: u64) -> u64 => ns / 10000000;
 /// both 0 once the space is gone.
 /// Safety: `p` is a live process, referenced.
 unsafe fn renderPidStat(p: *mut process, whom: borrow Subject, th: borrow Threads, out: SliceMut<u8>) -> i32 {
-    var mapped: u64 = 0;
-    var resident: u64 = 0;
-    let _ = process_space_usage(p, borrow mut mapped as *mut u64, borrow mut resident as *mut u64);
+    var sizes: [u64; 3] = [0; 3]; // mapped, resident, swapped out
+    let _ = process_space_usage(p, borrow mut sizes as *mut [u64; 3] as *mut u64);
     let pp = proc(p);
     // Under g_process_table_lock, as every other reader takes them.
     var pgid: u32 = 0;
@@ -936,9 +939,9 @@ unsafe fn renderPidStat(p: *mut process, whom: borrow Subject, th: borrow Thread
     w.text(" 0 ");
     w.decimal(ticks(pp.start_ns));
     w.byte(32);
-    w.decimal(mapped.wrappingMul(PAGE_SIZE as u64));
+    w.decimal(sizes[0].wrappingMul(PAGE_SIZE as u64));
     w.byte(32);
-    w.decimal(resident);
+    w.decimal(sizes[1]);
     // The signal its end sends: SIGCHLD, a process's; none, a thread's.
     w.text(" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 ");
     w.text(if (whom.thread) "-1 " else "17 ");
@@ -967,13 +970,12 @@ unsafe fn renderCmdline(p: *mut process, out: SliceMut<u8>) -> i32 {
 /// statm: the pages mapped and resident; what is shared, text or data is not told apart, and is 0.
 /// Safety: `p` is a live process.
 unsafe fn renderStatm(p: *mut process, out: SliceMut<u8>) -> i32 {
-    var mapped: u64 = 0;
-    var resident: u64 = 0;
-    let _ = process_space_usage(p, borrow mut mapped as *mut u64, borrow mut resident as *mut u64);
+    var sizes: [u64; 3] = [0; 3]; // mapped, resident, swapped out
+    let _ = process_space_usage(p, borrow mut sizes as *mut [u64; 3] as *mut u64);
     var w = TextWriter.create(mut out);
-    w.decimal(mapped);
+    w.decimal(sizes[0]);
     w.byte(32);
-    w.decimal(resident);
+    w.decimal(sizes[1]);
     w.text(" 0 0 0 0 0\n");
     return result(w.wanted());
 }
@@ -993,7 +995,7 @@ fn kbLine(w: borrow mut TextWriter, label: StringView, kb: u64) {
 }
 
 /// Memory in kB. The page cache gives back pages only past its own limit, not when the allocator runs short, so
-/// nothing it holds is counted as available: MemAvailable is MemFree. There is no swap.
+/// nothing it holds is counted as available: MemAvailable is MemFree.
 /// Safety: none beyond the allocators' own.
 unsafe fn renderMeminfo(out: SliceMut<u8>) -> i32 {
     var st: [u64; 16] = [0; 16];
@@ -1006,9 +1008,48 @@ unsafe fn renderMeminfo(out: SliceMut<u8>) -> i32 {
     kbLine(mut w, "MemAvailable:   ", st[PMM_FREE].wrappingMul(4));
     kbLine(mut w, "Buffers:        ", 0);
     kbLine(mut w, "Cached:         ", pc[PC_PAGES].wrappingMul(4));
-    kbLine(mut w, "SwapTotal:      ", 0);
-    kbLine(mut w, "SwapFree:       ", 0);
+    var swap: [u64; 4] = [0; 4]; // all of it, what is free, and the pages read and written
+    vm_swap_totals(borrow mut swap as *mut [u64; 4] as *mut u64);
+    kbLine(mut w, "SwapTotal:      ", swap[0].wrappingMul(4));
+    kbLine(mut w, "SwapFree:       ", swap[1].wrappingMul(4));
     kbLine(mut w, "SReclaimable:   ", 0);
+    return result(w.wanted());
+}
+
+/// The disks that memory is swapped to, as Linux lists them; their names are the ones swapon takes. Every one has the
+/// priority its place gives it, from -2 down, as Linux numbers those that were given none.
+/// Safety: none beyond the swap's own.
+unsafe fn renderSwaps(out: SliceMut<u8>) -> i32 {
+    var w = TextWriter.create(mut out);
+    w.text("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    var i: u32 = 0;
+    loop {
+        var name: [u8; 16] = [0; 16];
+        var total: u64 = 0;
+        var used: u64 = 0;
+        if (!vm_swap_nth(
+            i,
+            borrow mut name as *mut [u8; 16] as *mut u8,
+            borrow mut total as *mut u64,
+            borrow mut used as *mut u64,
+        )) {
+            break;
+        }
+        w.text("/dev/");
+        let shown = untilZero(name[..]);
+        w.bytes(shown);
+        for (column in shown.length..35) {
+            w.byte(32); // 40 columns with "/dev/", as in Linux
+        }
+        w.text("partition\t");
+        w.decimal(total.wrappingMul(4));
+        w.text("\t\t");
+        w.decimal(used.wrappingMul(4));
+        w.text("\t\t-");
+        w.decimal(i as u64 + 2);
+        w.byte(10);
+        i += 1;
+    }
     return result(w.wanted());
 }
 
@@ -1213,6 +1254,9 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
         var w = TextWriter.create(mut out);
         w.text(FILESYSTEMS);
         return result(w.wanted());
+    }
+    if (kind == PROC_SWAPS) {
+        return renderSwaps(mut out);
     }
     if (kind == PROC_CPUINFO) {
         return renderCpuinfo(mut out);
@@ -2522,11 +2566,13 @@ unsafe fn selfReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
 }
 
 /// The system files (P4): a fixed list, by Linux's names.
-const SYSTEM_FILES: [StringView; 8] = [
+const SYSTEM_FILES: [StringView; 9] = [
     "meminfo", "stat", "loadavg", "uptime", "mounts", "version", "cpuinfo", "filesystems",
+    "swaps",
 ];
-const SYSTEM_KINDS: [u32; 8] = [
+const SYSTEM_KINDS: [u32; 9] = [
     PROC_MEMINFO, PROC_STAT, PROC_LOADAVG, PROC_UPTIME, PROC_MOUNTS, PROC_VERSION, PROC_CPUINFO, PROC_FILESYSTEMS,
+    PROC_SWAPS,
 ];
 
 /// Safety: `dir` is /proc; `name` holds `len` bytes; `out` writable.

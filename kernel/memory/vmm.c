@@ -27,6 +27,7 @@
 #include <kernel/sched.h>
 #include <kernel/printf.h>
 #include <kernel/string.h>
+#include <kernel/swap.h>
 #include <kernel/turn.h>
 #include <kernel/vmm.h>
 
@@ -251,6 +252,7 @@ void vmm_init(void)
     if (rc)
         panic("vmm: cannot register page fault handler (%d)", rc);
 
+    vm_swap_init();
     g_initialized = true;
 
     struct pmm_stats st;
@@ -748,6 +750,12 @@ static inline void anon_hold_release(struct vm_space *space, vaddr_t va) { (void
  * the teardown does not need to know which it holds beyond the counter
  * it credits.
  */
+/* COSMO_RLIMIT_MEM: what is in memory; what swap has is not (vm_swap_wait makes place). */
+static bool over_anon_limit(struct vm_space *space)
+{
+    return space->anon_pages >= space->limit_anon_pages;
+}
+
 static void frame_uncount(struct vm_space *space, struct page *page)
 {
     if (page->flags & PG_PAGECACHE)
@@ -801,7 +809,8 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
     struct vm_region *r = space_find(space, va);
     bool same = r != NULL && r->kind == VM_REGION_FILE && !(r->flags & VM_REGION_QUIESCED) &&
                 r->fmap->vn == vn && r->fmap->shared == shared &&
-                (va - r->fmap->base + r->fmap->off) / PAGE_SIZE == index && access_allowed(r, fl);
+                (va - r->fmap->base + r->fmap->off) / PAGE_SIZE == index && access_allowed(r, fl) &&
+                !vm_swap_has(space, va);   /* a copy made here and set aside meanwhile */
     if (!same) {
         spin_unlock_irqrestore(&space->lock, s);
         if (copy)
@@ -835,11 +844,11 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
              * copy below: a process could otherwise read every page of
              * a private mapping and then write them all past its limit
              * (review found the check missing here). */
-            if (space->anon_pages >= space->limit_anon_pages) {   /* COSMO_RLIMIT_MEM */
+            if (over_anon_limit(space)) {
                 spin_unlock_irqrestore(&space->lock, s);
                 pmm_free_page(copy);   /* the present frame's reference is the PTE's, not ours */
                 pagecache_unlock(vn);
-                return -ENOMEM;
+                return -ENOMEM;   /* over the limit */
             }
             int urc = arch_mmu_unmap(&space->mmu, va, PAGE_SIZE);
             KASSERT(urc == 0);
@@ -863,11 +872,11 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             __atomic_fetch_add(&g_stats.file_fault_retries, 1, __ATOMIC_RELAXED);
         }
     } else if (!shared && write) {
-        if (space->anon_pages >= space->limit_anon_pages) {   /* COSMO_RLIMIT_MEM */
+        if (over_anon_limit(space)) {
             spin_unlock_irqrestore(&space->lock, s);
             pmm_free_page(copy);
             pagecache_unlock(vn);
-            return -ENOMEM;
+            return -ENOMEM;   /* over the limit */
         }
         int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(copy), PAGE_SIZE, vm_face(r->prot), r->cache, mflags);
         if (mrc)
@@ -1114,6 +1123,8 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             if (crc != -EAGAIN) {
                 spin_unlock_irqrestore(&space->lock, s);
                 if (crc == -ENOMEM) {
+                    if (vm_swap_wait(space, true))
+                        return;
                     oom = true;   /* the anonymous rule: the process runs out, not the kernel */
                     goto unserviced;
                 }
@@ -1127,6 +1138,19 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                 if (put)
                     pmm_page_put(put);
                 return;
+            }
+        }
+
+        /* Is the page out, or set aside to go (swap.cee)? Unless it is neither, the lock has been given back. */
+        if (r != NULL && space->user && !(fl & (VM_FAULT_PRESENT | VM_FAULT_RESERVED)) && access_allowed(r, fl)) {
+            int src = vm_swap_fault(space, r, page, arch_trap_frame_irqs_enabled(frame), s);
+            if (src == 0)
+                return;   /* back, or on its way: the instruction runs again */
+            if (src < 0) {
+                oom = src == -ENOMEM;
+                fatal_sig = src == -EIO ? SIGBUS : SIGSEGV;
+                r = NULL;
+                goto unserviced;
             }
         }
 
@@ -1167,6 +1191,8 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             vnode_put(vn);
             if (frc == 0)
                 return;   /* installed, or the world changed and the instruction retries */
+            if (frc == -ENOMEM && vm_swap_wait(space, enable))
+                return;
             if (frc == -ENOMEM) {
                 oom = true;   /* memory for a private copy: the anonymous rule applies */
                 r = NULL;
@@ -1214,7 +1240,7 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
                     return;   /* the world changed; the instruction runs again */
                 }
             }
-            if (arch_mmu_query(&space->mmu, page, NULL, NULL, NULL, NULL)) {
+            if (arch_mmu_query(&space->mmu, page, NULL, NULL, NULL, NULL) || vm_swap_has(space, page)) {
                 spin_unlock_irqrestore(&space->lock, s);
                 __atomic_fetch_add(&g_stats.anon_fault_retries, 1, __ATOMIC_RELAXED);
                 return;
@@ -1226,11 +1252,13 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
              * (FI_DEMAND_PAGE for user-mode faults, FI_DEMAND_COPY for a
              * kernel-mode fault inside a user copy) to exercise the paths
              * below. */
-            bool over_limit = space->user && space->anon_pages >= space->limit_anon_pages;   /* COSMO_RLIMIT_MEM */
+            bool over_limit = space->user && over_anon_limit(space);
             if (!over_limit && !(space->user && faultinject_should_fail(from_user ? FI_DEMAND_PAGE : FI_DEMAND_COPY)))
                 frame_page = pmm_alloc_page(PMM_FLAGS_ZERO);
             if (frame_page == NULL) {
                 spin_unlock_irqrestore(&space->lock, s);
+                if (vm_swap_wait(space, space->user && arch_trap_frame_irqs_enabled(frame)))
+                    return;
                 oom = true;
                 goto unserviced;
             }
@@ -1248,6 +1276,7 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             g_stats.faults_handled++;
             spin_unlock_irqrestore(&space->lock, s);
             anon_hold_release(space, page);   /* a fault held on THIS page waits for exactly this */
+            vm_swap_balance(space, space->user && arch_trap_frame_irqs_enabled(frame));
             return;
         }
 
@@ -1316,7 +1345,9 @@ int vm_space_create_user(struct vm_space **out)
     space->limit_mapped_pages = UINT64_MAX;
     space->limit_anon_pages = UINT64_MAX;
 
-    int rc = arch_mmu_context_init_user(&space->mmu, &kernel_space.mmu);
+    int rc = vm_swap_add(space);
+    if (rc == 0 && (rc = arch_mmu_context_init_user(&space->mmu, &kernel_space.mmu)) != 0)
+        vm_swap_remove(space);
     if (rc) {
         kmem_cache_free(g_space_cache, space);
         return rc;
@@ -1404,6 +1435,8 @@ static uint64_t user_range_teardown(struct vm_space *space, vaddr_t base, size_t
 {
     uint64_t queried = 0;
     vaddr_t end = base + size, va = base;
+    if (!dying)
+        vm_swap_drop(space, base, size);
     while (va < end) {
         size_t chunk = MIN((size_t)(TEARDOWN_CHUNK_PAGES * PAGE_SIZE), (size_t)(end - va));
         struct page *frames[TEARDOWN_CHUNK_PAGES];
@@ -1496,6 +1529,7 @@ uint64_t vm_space_destroy_counted(struct vm_space *space)
      * needs no shootdown before it frees a frame.
      */
     arch_mmu_invalidate_asid(&space->mmu, space->tlb_cpus);
+    vm_swap_remove(space);
 
     uint64_t queried = 0;
     for (;;) {
@@ -1760,7 +1794,9 @@ retry:
             list_push_back(&dst->regions, &c->link);   /* in order: the parent's list is sorted */
             dst->mapped_pages += r->size / PAGE_SIZE;
             bool shot = false;
-            rc = fork_copy_pages(src, dst, r, &shot);
+            rc = vm_swap_fork(src, dst, r);
+            if (rc == 0)
+                rc = fork_copy_pages(src, dst, r, &shot);
             if (shot) {
                 shots[nshots].base = r->base;
                 shots[nshots].size = r->size;
@@ -2002,7 +2038,7 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
     if ((flags & VM_REGION_POPULATED) && prot != VM_PROT_NONE) {
         for (vaddr_t va = (vaddr_t)base; va < base + size; va += PAGE_SIZE) {
             struct page *page = NULL;
-            if (space->anon_pages < space->limit_anon_pages)   /* COSMO_RLIMIT_MEM */
+            if (!over_anon_limit(space))
                 page = pmm_alloc_page(PMM_FLAGS_ZERO);
             rc = page ? arch_mmu_map(&space->mmu, va, page_to_phys(page), PAGE_SIZE, vm_face(r->prot), VM_CACHE_WB,
                                      ARCH_MMU_MAP_USER)
@@ -2808,8 +2844,10 @@ void vm_file_map_truncate(struct vm_file_map *m, uint64_t keep)
             if (r == NULL || r->fmap != m)
                 continue;   /* a piece since unmapped or remapped to something else */
             paddr_t pa;
-            if (!arch_mmu_query(&space->mmu, p, &pa, NULL, NULL, NULL))
+            if (!arch_mmu_query(&space->mmu, p, &pa, NULL, NULL, NULL)) {
+                vm_swap_drop(space, p, PAGE_SIZE);
                 continue;
+            }
             struct page *page = phys_to_page(pa);
             frames[n++] = page;
             frame_uncount(space, page);
@@ -3069,34 +3107,12 @@ void vm_user_sync_icache(struct vm_space *space, uint64_t base, size_t size)
     }
 }
 
-uint64_t vm_user_mapped_pages_sum(struct vm_space *space)
-{
-    uint64_t n = 0;
-    arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-    struct vm_region *r;
-    list_for_each_entry(r, &space->regions, link)
-        n += r->size / PAGE_SIZE;
-    spin_unlock_irqrestore(&space->lock, s);
-    return n;
-}
-
 bool vm_user_range_quiesced(struct vm_space *space, uint64_t base, size_t size)
 {
     arch_irq_state_t s = spin_lock_irqsave(&space->lock);
     bool q = range_quiesced(space, (vaddr_t)base, size);
     spin_unlock_irqrestore(&space->lock, s);
     return q;
-}
-
-unsigned vm_user_region_count(struct vm_space *space)
-{
-    unsigned n = 0;
-    arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-    struct vm_region *r;
-    list_for_each_entry(r, &space->regions, link)
-        n++;
-    spin_unlock_irqrestore(&space->lock, s);
-    return n;
 }
 
 /*
@@ -3118,36 +3134,6 @@ uint64_t vm_user_find_free(struct vm_space *space, uint64_t from, size_t size)
     uint64_t result = range_first_fit_locked(space, from, size);
     spin_unlock_irqrestore(&space->lock, s);
     return result;
-}
-
-bool vm_user_range_mapped(struct vm_space *space, uint64_t addr, size_t len, vm_prot_t prot)
-{
-    KASSERT(space->user);
-    if (len == 0)
-        return true;
-    uint64_t end = addr + len;
-    if (end < addr)
-        return false;
-
-    arch_irq_state_t s = spin_lock_irqsave(&space->lock);
-    uint64_t cursor = page_align_down(addr);
-    struct vm_region *r;
-    bool ok = false;
-    list_for_each_entry(r, &space->regions, link) {
-        if (r->base + r->size <= cursor)
-            continue;
-        if (r->base > cursor)
-            break; /* gap */
-        if ((r->prot & prot) != prot)
-            break;
-        cursor = r->base + r->size;
-        if (cursor >= end) {
-            ok = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&space->lock, s);
-    return ok;
 }
 
 /*

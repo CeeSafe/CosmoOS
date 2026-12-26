@@ -257,7 +257,7 @@ class Boot:
             if self.proc.poll() is not None:
                 raise self.qemu_gone(what)
             time.sleep(0.1)
-        raise Fail(f"{self.name}: no {needle!r} for {what} before the deadline")
+        raise self.late(f"{needle!r} for {what}")
 
     def qemu_gone(self, what):
         """The failure for a QEMU that ended by itself, with the last of what it said: an assertion of its own is
@@ -268,6 +268,15 @@ class Boot:
                 said = f.read().decode("utf-8", errors="replace").splitlines()
         return Fail(f"{self.name}: QEMU exited (code {self.proc.returncode}) waiting for {what}"
                     + "".join(f"\n  QEMU: {line}" for line in said[-10:]))
+
+    def late(self, what, more=""):
+        """The failure for something that did not come in time, with the system's last lines and QEMU's word on where
+        its processors stand: a CI run's other files are hard to come by."""
+        said = self.text().splitlines()[-20:]
+        if getattr(self, "qmp_path", None):   # a Boot built without __init__ (test_boot_deadline.py) has none
+            stall_diag.capture(self.qmp_path, self.diag_path)
+            said.append(f"CPUs at {' '.join(stall_diag.where(self.diag_path))}")
+        return Fail(f"{self.name}: no {what} before the deadline{more}" + "".join(f"\n  | {line}" for line in said))
 
     def text(self):
         with self.lock:
@@ -284,10 +293,8 @@ class Boot:
             if self.proc.poll() is not None:
                 raise self.qemu_gone(what)
             time.sleep(0.1)
-        if getattr(self, "qmp_path", None):   # a Boot built without __init__ (test_boot_deadline.py) has none
-            stall_diag.capture(self.qmp_path, self.diag_path)
-        raise Fail(f"{self.name}: no prompt after {what} before the deadline ({time.monotonic() - self.t0:.0f} s from "
-                   f"launch; the last line at {self.last_line_s:.1f} s)")
+        raise self.late(f"prompt after {what}", f" ({time.monotonic() - self.t0:.0f} s from launch; the last line at "
+                                                f"{self.last_line_s:.1f} s)")
 
     def per_command(self, seconds):
         """From now on each command has `seconds` of its own to answer in,
