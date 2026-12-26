@@ -4937,6 +4937,14 @@ See the [history index](README.md).
   - `test_disknodes`; `lxdisk` in every boot.
   - Backlog VFS-7 and MEM-14 narrowed.
   - Report: `docs/audit/2026-12-23-disk-nodes-report.md`.
+- **Linux's disks, read** (2026-12-23, `ext-files`):
+  - `ext4`, `ext3` and `ext2` (`ext.cee`): read only, with a journal that was left
+    unfinished read from where it lies, and nothing written
+    (`docs/kernel-services/filesystem/ext/`).
+  - `test_ext` over volumes that e2fsprogs made, kept packed in the tree; `fuzz_ext`;
+    `lxext` in every boot.
+  - Backlog VFS-14 opened.
+  - Report: `docs/audit/2026-12-23-ext-files-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

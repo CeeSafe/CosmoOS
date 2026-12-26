@@ -1,0 +1,1476 @@
+// ext.cee - Linux's ext2, ext3 and ext4 volumes, read only (docs/kernel-services/filesystem/ext/design.md), as
+// `mount -t ext4`. In CeeSafe. Written from the published description of the layout; no Linux source was used.
+//
+// Everything on the disk is somebody else's: each number read from it is checked before it is used, a tree is followed
+// for five levels at most, and a directory for as many bytes as it says it has. Nothing is ever written, so no bad
+// volume can be made worse, and nothing is locked but the piece of metadata that the mount keeps.
+//
+// A volume that was not unmounted has its last changes in its journal and not yet in their places. Those are found once,
+// at the mount, and from then on a block that the journal has a newer copy of is read from there.
+
+@header("kernel/vfs.h", "kernel/blk.h", "kernel/bootfs.h", "kernel/crc32c.h", "kernel/mutex.h", "kernel/string.h")
+extern "C" {
+    enum vnode_type: u32;
+    struct file;
+    struct blkdev {
+        sector_size: u32;
+        capacity: u64;
+    }
+    /// vfs.h's operations, the members this file system sets.
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        readdir: extern "C" fn(*mut vnode, *mut u64, extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, *mut void,) -> i32;
+        readlink: extern "C" fn(*mut vnode, *mut CChar, usize) -> i32;
+        readpage: extern "C" fn(*mut vnode, u64, *mut void) -> i32;
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        evict: extern "C" fn(*mut vnode);
+    }
+    struct vfs_statfs {
+        bsize: u32;
+        blocks: u64;
+        bfree: u64;
+        bavail: u64;
+        namelen: u32;
+    }
+    struct fs_type {
+        name: *CChar;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+        statfs: extern "C" fn(*mut mount, *mut vfs_statfs) -> i32;
+    }
+    struct mount {
+        root: *mut vnode;
+        bdev: *mut blkdev;
+        fs_priv: *mut void;
+        flags: u32;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+        mode: u32;
+        uid: u32;
+        gid: u32;
+        nlink: u32;
+        size: u64;
+        mtime_ns: u64;
+        ctime_ns: u64;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+    }
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_hash_insert(vn: *mut vnode);
+    fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn blk_read(bd: *mut blkdev, sector: u64, n: u32, buf: *mut void) -> i32;
+    fn crc32c_update(crc: u32, data: *void, len: usize) -> u32;
+    fn memcpy(d: *mut void, s: *void, n: usize) -> *mut void;
+    @cvalue("offsetof(struct vnode, type)")
+    const VN_TYPE: usize = 56;
+    @cvalue("VNODE_REG")
+    const VNODE_REG: u32 = 1;
+    @cvalue("VNODE_DIR")
+    const VNODE_DIR: u32 = 2;
+    @cvalue("VNODE_CHR")
+    const VNODE_CHR: u32 = 3;
+    @cvalue("VNODE_FIFO")
+    const VNODE_FIFO: u32 = 4;
+    @cvalue("VNODE_SOCK")
+    const VNODE_SOCK: u32 = 5;
+    @cvalue("VNODE_LNK")
+    const VNODE_LNK: u32 = 6;
+    @cvalue("VNODE_BLK")
+    const VNODE_BLK: u32 = 7;
+    @cvalue("MOUNT_RDONLY")
+    const MOUNT_RDONLY: u32 = 1;
+}
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h")
+extern "C" {
+    const ENOENT: i32 = 2;
+    const EIO: i32 = 5;
+    const ENXIO: i32 = 6;
+    const ENOMEM: i32 = 12;
+    const EINVAL: i32 = 22;
+    const ENOTSUP: i32 = 95;
+    const ENOKEY: i32 = 126;
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: i32 = 2;
+}
+
+const PAGE: usize = 4096;
+const ROOT_INO: u32 = 2;
+const SUPER_AT: usize = 1024; // the volume's description, from the start of the device
+const MAP: usize = 60;        // an inode's own part of its map, or a short link's text
+const LINK_MOST: u64 = 4095;
+const DEEPEST: u32 = 5;           // levels below an extent tree's root
+const OVERLAY_MOST: u32 = 262144; // blocks that an unfinished journal may hold: 1 GiB of them, 4 MiB of memory
+
+// What a volume may have that a reader must know of; one with anything else is refused.
+const HAS_JOURNAL: u32 = 0x4;       // a compatible one
+const SPARSE_BACKUPS2: u32 = 0x200; // and another
+const NEEDS_REPLAY: u32 = 0x4;
+const FILE_KINDS: u32 = 0x2;
+const META_GROUPS: u32 = 0x10;
+const WIDE: u32 = 0x80;
+const SEED: u32 = 0x2000;
+/// ..., extents, multiple mount protection, flexible groups, large values, a seed, large directories, encryption, and
+/// names that match in either case, which here match as they are written.
+const KNOWN: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x4000 | 0x10000 | 0x20000;
+const SPARSE_BACKUPS: u32 = 0x1; // read-only compatible
+
+const FILE_ENCRYPTED: u32 = 0x800;
+const FILE_EXTENTS: u32 = 0x80000;
+const FILE_INLINE: u32 = 0x10000000;
+
+fn le16(b: Slice<u8>, at: usize) -> u32 => (b[at] as u32) | ((b[at + 1] as u32) << 8);
+fn le32(b: Slice<u8>, at: usize) -> u32 => le16(b, at) | (le16(b, at + 2) << 16);
+fn be16(b: Slice<u8>, at: usize) -> u32 => ((b[at] as u32) << 8) | (b[at + 1] as u32);
+fn be32(b: Slice<u8>, at: usize) -> u32 => (be16(b, at) << 16) | be16(b, at + 2);
+
+// ---- the volume ----
+
+struct Volume {
+    block: u32; // bytes in a block
+    blocks: u64;
+    first: u32; // the first block of group 0
+    perGroup: u32;
+    groups: u32;
+    inodes: u32;
+    inodesPerGroup: u32;
+    inodeSize: u32;
+    describe: u32; // bytes of a group's description
+    needs: u32;    // the "incompatible" features
+    sparse: bool;  // not every group has a copy of the volume's description
+    sparse2: bool; // two groups at most have: these
+    backups: [u32; 2];
+    metaFrom: u32; // META_GROUPS: the first block of descriptions that lies in its own groups
+    free: u64;
+    available: u64;
+    journal: u32; // the journal's inode, or 0
+}
+
+/// The volume that the 1024 bytes `s` describe, on a device of `bytes` in sectors of `unit`; null for anything a careful
+/// reader cannot use.
+fn volumeFrom(s: Slice<u8>, bytes: u64, unit: u32) -> Volume? {
+    if (s.length < 1024 || le16(s, 56) != 0xef53) {
+        return null;
+    }
+    let scale = le32(s, 24);
+    if (scale > 6) {
+        return null;
+    }
+    let block = 1024u32 << scale;
+    let old = le32(s, 76) == 0; // a volume from before there were features
+    let needs = if (old) 0 else le32(s, 96);
+    let compat = if (old) 0 else le32(s, 92);
+    let ro = if (old) 0 else le32(s, 100);
+    let high = if ((needs & WIDE) != 0) le32(s, 336) else 0;
+    let blocks = (high as u64 << 32) | le32(s, 4) as u64;
+    let first = le32(s, 20);
+    let perGroup = le32(s, 32);
+    let inodes = le32(s, 0);
+    let inodesPerGroup = le32(s, 40);
+    let inodeSize = if (old) 128 else le16(s, 88);
+    let describe = if ((needs & WIDE) != 0) le16(s, 254) else 32;
+    if (block < unit || (needs & ~KNOWN) != 0 || first != (if (block == 1024) 1u32 else 0) || perGroup == 0 ||
+        perGroup > block * 8 || inodesPerGroup == 0 || inodesPerGroup > block * 8 || inodeSize < 128 ||
+        inodeSize > block || (inodeSize & (inodeSize - 1)) != 0 || describe < 32 || describe > 1024 ||
+        (describe & (describe - 1)) != 0 || ((needs & WIDE) != 0 && describe < 64)) {
+        return null;
+    }
+    if (blocks <= first as u64 || blocks > bytes / block as u64) {
+        return null;
+    }
+    let groups = (blocks - first as u64 + perGroup as u64 - 1) / perGroup as u64;
+    if (groups > 0xFFFFFFFF || inodes == 0 || inodes as u64 != groups * inodesPerGroup as u64) {
+        return null;
+    }
+    let free = (if ((needs & WIDE) != 0) le32(s, 344) as u64 << 32 else 0) | le32(s, 12) as u64;
+    let kept = (if ((needs & WIDE) != 0) le32(s, 340) as u64 << 32 else 0) | le32(s, 8) as u64; // for root
+    return Volume {
+        block: block,
+        blocks: blocks,
+        first: first,
+        perGroup: perGroup,
+        groups: truncate<u32>(groups),
+        inodes: inodes,
+        inodesPerGroup: inodesPerGroup,
+        inodeSize: inodeSize,
+        describe: describe,
+        needs: needs,
+        sparse: (ro & SPARSE_BACKUPS) != 0,
+        sparse2: (compat & SPARSE_BACKUPS2) != 0,
+        backups: [le32(s, 588), le32(s, 592)],
+        metaFrom: le32(s, 260),
+        free: if (free <= blocks) free else 0,
+        available: if (free <= blocks && kept < free) free - kept else 0,
+        journal: if ((compat & HAS_JOURNAL) != 0) le32(s, 224) else 0,
+    };
+}
+
+fn powerOf(n: u32, base: u32) -> bool {
+    var v = n;
+    while (v % base == 0) {
+        v /= base;
+    }
+    return v == 1;
+}
+
+/// Whether group `g` begins with a copy of the volume's description.
+fn hasBackup(v: borrow Volume, g: u32) -> bool {
+    if (g == 0) {
+        return true;
+    }
+    if (v.sparse2) {
+        return g == v.backups[0] || g == v.backups[1];
+    }
+    return !v.sparse || g == 1 || powerOf(g, 3) || powerOf(g, 5) || powerOf(g, 7);
+}
+
+/// The block that holds group `g`'s description, and where in it, in bytes from the start of the volume.
+fn descriptionAt(v: borrow Volume, g: u32) -> u64 {
+    let per = v.block / v.describe;
+    let n = g / per;
+    let into = ((g % per) * v.describe) as u64;
+    if ((v.needs & META_GROUPS) == 0 || n < v.metaFrom) {
+        return (v.first as u64 + 1 + n as u64) * v.block as u64 + into;
+    }
+    let from = n as u64 * per as u64;
+    let copy = if (hasBackup(v, truncate<u32>(from))) 1u64 else 0;
+    return (v.first as u64 + from * v.perGroup as u64 + copy) * v.block as u64 + into;
+}
+
+// ---- what is read ----
+
+/// A block with a newer copy in the journal. `from` is the copy's place, in blocks; `order` counts them as they were
+/// written, times two, plus one if the copy's first four bytes were taken out (they would have looked like the
+/// journal's own mark).
+struct Newer {
+    block: u64;
+    from: u64;
+    order: u64;
+}
+
+/// Four kilobytes of the volume, read when a byte of them is first asked for.
+struct Window {
+    buf: *mut u8;
+    at: u64;
+    loaded: bool;
+}
+
+/// A mounted volume. `meta` holds the last piece of a file's map that was read, under `lock`.
+struct Mounted {
+    v: Volume;
+    bd: *mut blkdev;
+    unit: u32;
+    newerCount: u32;
+    newer: *mut Newer; // sorted by block, each block once
+    lock: mutex;
+    meta: Window;
+}
+
+/// What a vnode of a volume adds to it.
+struct Node {
+    flags: u32;
+    depth: u32; // how far below the root it was found
+    map: [u8; 60];
+}
+
+const JOURNAL_MARK: u32 = 0xc03b3998;
+
+/// Where block `block` is to be read from, and whether its first four bytes are the mark that was taken out.
+/// Safety: `m` is a mounted volume.
+unsafe fn placeOf(m: borrow Mounted, block: u64, marked: borrow mut bool) -> u64 {
+    *marked = false;
+    var low: usize = 0;
+    var high = m.newerCount as usize;
+    while (low < high) {
+        let mid = (low + high) / 2;
+        let e = Ptr.toBorrow(m.newer.add(mid) as *Newer);
+        if (e.block == block) {
+            *marked = (e.order & 1) != 0;
+            return e.from;
+        }
+        if (e.block < block) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return block;
+}
+
+/// `len` bytes at `at` of the volume, whole sectors, into `buf`; -EIO for a place it does not have.
+/// Safety: `m` is a mounted volume; `buf` holds them.
+unsafe fn read(m: borrow Mounted, at: u64, len: usize, buf: *mut u8) -> i32 {
+    let block = m.v.block as u64;
+    var done: usize = 0;
+    while (done < len) {
+        let here = at + done as u64;
+        if (here / block >= m.v.blocks) {
+            return -EIO;
+        }
+        // Block by block when the journal has some of them, else as much as there is.
+        let room = if (m.newerCount == 0) m.v.blocks * block - here else block - here % block;
+        let take = if (room < (len - done) as u64) truncate<usize>(room) else len - done;
+        var marked = false;
+        let from = placeOf(m, here / block, mut marked) * block + here % block;
+        let rc = blk_read(
+            m.bd,
+            from / m.unit as u64,
+            truncate<u32>(take / m.unit as usize),
+            buf.add(done) as *mut void,
+        );
+        if (rc != 0) {
+            return rc;
+        }
+        if (marked && here % block == 0) {
+            let mark: [u8; 4] = [0xc0, 0x3b, 0x39, 0x98];
+            let _ = memcpy(buf.add(done) as *mut void, borrow mark as *[u8; 4] as *void, 4);
+        }
+        done += take;
+    }
+    return 0;
+}
+
+/// The caller frees `buf`, which may be null.
+/// Safety: thread context.
+unsafe fn openWindow() -> Window => Window { buf: kmalloc(PAGE, 0) as *mut u8, at: 0, loaded: false };
+
+/// The bytes at `at` of the volume, as many of `want` as lie in one window, fewer at the volume's end; null when the
+/// device failed or there are none.
+/// Safety: `m` is a mounted volume; `w` has a buffer.
+unsafe fn bytesAt<region r>(m: borrow Mounted, w: borrow mut(r) Window, at: u64, want: usize) -> Slice<r, u8>? {
+    let base = at - at % PAGE as u64;
+    let end = m.v.blocks * m.v.block as u64;
+    if (at >= end) {
+        return null;
+    }
+    let have = if (end - base < PAGE as u64) truncate<usize>(end - base) else PAGE;
+    if (!w.loaded || w.at != base) {
+        w.loaded = false;
+        if (read(m, base, have, w.buf) != 0) {
+            return null;
+        }
+        w.at = base;
+        w.loaded = true;
+    }
+    let from = truncate<usize>(at - base);
+    return Slice.fromRaw(w.buf as *u8, PAGE)[from..if (want < have - from) from + want else have];
+}
+
+/// `out.length` bytes at `at`, across windows; false when they cannot be had.
+/// Safety: as bytesAt.
+unsafe fn copyAt(m: borrow Mounted, w: borrow mut Window, at: u64, out: SliceMut<u8>) -> bool {
+    var done: usize = 0;
+    while (done < out.length) {
+        let Some(b) = bytesAt(m, mut w, at + done as u64, out.length - done) else { return false; };
+        for (i in 0..b.length) {
+            out[done + i] = b[i];
+        }
+        done += b.length;
+    }
+    return true;
+}
+
+// ---- inodes ----
+
+struct Inode {
+    mode: u32;
+    uid: u32;
+    gid: u32;
+    links: u32;
+    size: u64;
+    flags: u32;
+    mtime: u64;
+    ctime: u64;
+    map: [u8; 60];
+}
+
+fn emptyInode() -> Inode =>
+    Inode { mode: 0, uid: 0, gid: 0, links: 0, size: 0, flags: 0, mtime: 0, ctime: 0, map: [0; 60] };
+
+/// Seconds and what a larger inode adds to them, two more bits of seconds and the nanoseconds, since 1970; 0 for a
+/// time before it.
+fn stamp(seconds: u32, more: u32) -> u64 {
+    var s = seconds as u64 + ((more & 3) as u64 << 32);
+    if (seconds >= 0x80000000) { // a negative number, as the first inodes had it
+        if ((more & 3) == 0) {
+            return 0;
+        }
+        s -= 0x100000000;
+    }
+    let ns = more >> 2;
+    return s * 1000000000 + (if (ns < 1000000000) ns as u64 else 0);
+}
+
+/// Inode `ino`; -EIO when the volume has none such, or the device failed.
+/// Safety: as bytesAt.
+unsafe fn readInode(m: borrow Mounted, w: borrow mut Window, ino: u32, out: borrow mut Inode) -> i32 {
+    let v = borrow m.v;
+    if (ino == 0 || ino > v.inodes) {
+        return -EIO;
+    }
+    var d: [u8; 64] = [0; 64];
+    let size = if (v.describe < 64) 32usize else 64;
+    if (!copyAt(m, mut w, descriptionAt(v, (ino - 1) / v.inodesPerGroup), mut d[..size])) {
+        return -EIO;
+    }
+    let table = le32(d[..], 8) as u64 | (if ((v.needs & WIDE) != 0) le32(d[..], 40) as u64 << 32 else 0);
+    if (table <= v.first as u64 || table >= v.blocks) {
+        return -EIO;
+    }
+    var b: [u8; 160] = [0; 160];
+    let kept = if (v.inodeSize < 160) 128usize else 160;
+    let at = table * v.block as u64 + ((ino - 1) % v.inodesPerGroup) as u64 * v.inodeSize as u64;
+    if (!copyAt(m, mut w, at, mut b[..kept])) {
+        return -EIO;
+    }
+    let i = b[..];
+    out.mode = le16(i, 0);
+    out.uid = le16(i, 2) | (le16(i, 120) << 16);
+    out.gid = le16(i, 24) | (le16(i, 122) << 16);
+    out.links = le16(i, 26);
+    out.size = le32(i, 4) as u64 | (le32(i, 108) as u64 << 32);
+    out.flags = le32(i, 32);
+    let extra = if (kept == 160) le16(i, 128) else 0;
+    out.ctime = stamp(le32(i, 12), if (extra >= 8) le32(i, 132) else 0);
+    out.mtime = stamp(le32(i, 16), if (extra >= 12) le32(i, 136) else 0);
+    for (k in 0..MAP) {
+        out.map[k] = b[40 + k];
+    }
+    return 0;
+}
+
+// ---- where a file's blocks are ----
+
+/// `count` blocks of a file from the one that was asked for: at `from` on the volume, or nowhere, which reads as zeros,
+/// for 0.
+struct Run {
+    from: u64;
+    count: u64;
+}
+
+/// A run that lies on the volume, and not where its description is.
+fn runOf(v: borrow Volume, from: u64, count: u64) -> Run? {
+    if (from <= v.first as u64 || from >= v.blocks || count == 0 || count > v.blocks - from) {
+        return null;
+    }
+    return Run { from: from, count: count };
+}
+
+/// The run of an extent tree that has block `n`. Null for a tree that cannot be one, or a device that failed.
+/// Safety: as bytesAt.
+unsafe fn extentRun(m: borrow Mounted, w: borrow mut Window, map: borrow [u8; 60], n: u64) -> Run? {
+    var block: u64 = 0; // of the level we are at; 0 for the root, in the inode
+    var above = DEEPEST + 1;
+    loop {
+        var head: [u8; 12] = [0; 12];
+        let room = if (block == 0) MAP as u64 else m.v.block as u64;
+        let base = block * m.v.block as u64;
+        if (block == 0) {
+            for (i in 0..12) {
+                head[i] = map[i];
+            }
+        } else if (!copyAt(m, mut w, base, mut head[..])) {
+            return null;
+        }
+        let entries = le16(head[..], 2);
+        let depth = le16(head[..], 6);
+        if (le16(head[..], 0) != 0xf30a || 12 + entries as u64 * 12 > room || depth >= above ||
+            (block != 0 && depth + 1 != above)) {
+            return null;
+        }
+        // The last entry that begins at or before `n`, and the one after it.
+        var low: u32 = 0;
+        var high = entries;
+        var e: [u8; 12] = [0; 12];
+        var here: [u8; 12] = [0; 12];
+        var next: u64 = 0xFFFFFFFFFFFFFFFF;
+        while (low < high) {
+            let mid = (low + high) / 2;
+            let at = 12 + mid as usize * 12;
+            if (block == 0) {
+                for (i in 0..12) {
+                    e[i] = map[at + i];
+                }
+            } else if (!copyAt(m, mut w, base + at as u64, mut e[..])) {
+                return null;
+            }
+            let begins = le32(e[..], 0) as u64;
+            if (begins <= n) {
+                here = e;
+                low = mid + 1;
+            } else {
+                next = begins;
+                high = mid;
+            }
+        }
+        if (low == 0) { // nothing so early
+            return Run { from: 0, count: if (next == 0xFFFFFFFFFFFFFFFF) 1 else next - n };
+        }
+        let begins = le32(here[..], 0) as u64;
+        if (depth != 0) {
+            block = le32(here[..], 4) as u64 | (le16(here[..], 8) as u64 << 32);
+            above = depth;
+            if (block <= m.v.first as u64 || block >= m.v.blocks) {
+                return null;
+            }
+            continue;
+        }
+        let length = le16(here[..], 4);
+        let empty = length > 32768; // set aside and never written
+        let count = (if (empty) length - 32768 else length) as u64;
+        let into = n - begins;
+        if (into >= count) { // between two
+            return Run { from: 0, count: if (next == 0xFFFFFFFFFFFFFFFF) 1 else next - n };
+        }
+        if (empty) {
+            return Run { from: 0, count: count - into };
+        }
+        let from = le32(here[..], 8) as u64 | (le16(here[..], 6) as u64 << 32);
+        return runOf(borrow m.v, from + into, count - into);
+    }
+}
+
+/// Block `n` by the older map: twelve numbers of blocks, then one, two and three levels of blocks of numbers.
+/// Safety: as bytesAt.
+unsafe fn listedRun(m: borrow Mounted, w: borrow mut Window, map: borrow [u8; 60], n: u64) -> Run? {
+    let per = m.v.block as u64 / 4;
+    var left = n;
+    var slot: usize = 0;
+    var levels: u32 = 0;
+    var span: u64 = 1; // blocks that one entry of the level stands for
+    if (left < 12) {
+        slot = truncate<usize>(left);
+        left = 0;
+    } else {
+        left -= 12;
+        levels = 1;
+        while (left >= span * per) {
+            left -= span * per;
+            span *= per;
+            levels += 1;
+            if (levels > 3) {
+                return null;
+            }
+        }
+        slot = 11 + levels as usize;
+    }
+    var at = le32(map[..], slot * 4) as u64;
+    while (at != 0 && levels > 0) {
+        if (at <= m.v.first as u64 || at >= m.v.blocks) {
+            return null;
+        }
+        var e: [u8; 4] = [0; 4];
+        if (!copyAt(m, mut w, at * m.v.block as u64 + (left / span) * 4, mut e[..])) {
+            return null;
+        }
+        at = le32(e[..], 0) as u64;
+        left %= span;
+        span /= per;
+        levels -= 1;
+    }
+    return if (at == 0) Run { from: 0, count: 1 } else runOf(borrow m.v, at, 1);
+}
+
+/// Safety: as bytesAt.
+unsafe fn runAt(m: borrow Mounted, w: borrow mut Window, flags: u32, map: borrow [u8; 60], n: u64) -> Run? {
+    if (n > 0xFFFFFFFF) {
+        return null;
+    }
+    return if ((flags & FILE_EXTENTS) != 0) extentRun(m, mut w, map, n) else listedRun(m, mut w, map, n);
+}
+
+// ---- directories ----
+
+/// What a directory entry says.
+struct Entry {
+    ino: u32;
+    name: [u8; 256];
+    length: usize;
+    kind: u32;  // a vnode_type, or 0 where the volume does not say
+    place: u64; // where in the directory it is
+}
+
+fn emptyEntry() -> Entry => Entry { ino: 0, name: [0; 256], length: 0, kind: 0, place: 0 };
+
+/// A walk over a directory's entries. A large directory's index lies in blocks that look like empty ones to a reader
+/// who does not know of it, so all of it is gone through.
+struct Walk {
+    m: *mut Mounted;
+    w: Window;     // the directory's,
+    trees: Window; // and its map's
+    flags: u32;
+    map: [u8; 60];
+    size: u64;
+    at: u64;    // the entry it comes to next
+    block: u64; // the block of the directory that `from` is of, plus one; 0 for none
+    from: u64;
+    hole: u64; // blocks that are not there, from that one, when `from` is 0
+}
+
+fn kindOf(b: u8) -> u32 {
+    if (b == 1) {
+        return VNODE_REG;
+    }
+    if (b == 2) {
+        return VNODE_DIR;
+    }
+    if (b == 3) {
+        return VNODE_CHR;
+    }
+    if (b == 4) {
+        return VNODE_BLK;
+    }
+    if (b == 5) {
+        return VNODE_FIFO;
+    }
+    if (b == 6) {
+        return VNODE_SOCK;
+    }
+    return if (b == 7) VNODE_LNK else 0;
+}
+
+/// The next entry: 1, 0 at the directory's end, or -EIO.
+/// Safety: the walk is of a mounted volume and has its buffers.
+unsafe fn nextEntry(k: borrow mut Walk, e: borrow mut Entry) -> i32 {
+    let m = Ptr.toBorrow(k.m as *Mounted);
+    let block = m.v.block as u64;
+    while (k.at < k.size) {
+        let n = k.at / block;
+        let into = k.at % block;
+        if (k.block != n + 1) {
+            let run = runAt(m, mut k.trees, k.flags, borrow k.map, n) ?? { return -EIO; };
+            k.from = run.from;
+            k.hole = run.count;
+            k.block = n + 1;
+        }
+        if (k.from == 0) {
+            k.at = (n + k.hole) * block;
+            continue;
+        }
+        let place = k.from * block + into;
+        var head: [u8; 8] = [0; 8];
+        if (block - into < 8 || !copyAt(m, mut k.w, place, mut head[..])) {
+            return -EIO;
+        }
+        let ino = le32(head[..], 0);
+        var step = le16(head[..], 4) as u64;
+        if (block == 65536 && (step == 0 || step == 65535)) {
+            step = 65536; // which 16 bits cannot say
+        }
+        let kinds = (m.v.needs & FILE_KINDS) != 0;
+        let length = if (kinds) head[6] as u32 else le16(head[..], 6);
+        if (step < 12 || step % 4 != 0 || step > block - into || length as u64 + 8 > step || length > 255) {
+            return -EIO;
+        }
+        e.place = k.at;
+        k.at += step;
+        if (ino == 0 || length == 0) {
+            continue;
+        }
+        e.ino = ino;
+        e.kind = if (kinds) kindOf(head[7]) else 0;
+        e.length = length as usize;
+        if (!copyAt(m, mut k.w, place + 8, mut e.name[..e.length])) {
+            return -EIO;
+        }
+        var odd = false;
+        for (c in e.name[..e.length]) {
+            odd = odd || c == 0 || c == 0x2f;
+        }
+        if (!odd) { // a name that no path can hold is left out
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- vnodes ----
+
+/// Safety: `vn` is a vnode of this file system.
+unsafe fn nodeOf(vn: *mut vnode) -> *mut Node => Ptr.toBorrow(vn as *vnode).fs_priv as *mut Node;
+
+/// Safety: `vn` is a vnode of this file system.
+unsafe fn mountedOf(vn: *mut vnode) -> *mut Mounted =>
+    Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).fs_priv as *mut Mounted;
+
+/// The kind of file that an inode's mode says it is; 0 for none.
+fn kindOfMode(mode: u32) -> u32 {
+    let k = mode >> 12;
+    if (k == 8) {
+        return VNODE_REG;
+    }
+    if (k == 4) {
+        return VNODE_DIR;
+    }
+    if (k == 10) {
+        return VNODE_LNK;
+    }
+    if (k == 2) {
+        return VNODE_CHR;
+    }
+    if (k == 6) {
+        return VNODE_BLK;
+    }
+    if (k == 1) {
+        return VNODE_FIFO;
+    }
+    return if (k == 12) VNODE_SOCK else 0;
+}
+
+/// The vnode of inode `ino`, found `depth` below the root, with a reference.
+/// Safety: `mnt` is a mount of this file system; `w` has a buffer; `out` writable.
+unsafe fn vnodeFor(mnt: *mut mount, w: borrow mut Window, ino: u32, depth: u32, out: *mut *mut vnode) -> i32 {
+    let known = vnode_lookup_cached(mnt, ino as u64);
+    if (!known.isNull()) {
+        out.write(known);
+        return 0;
+    }
+    var i = emptyInode();
+    let rc = readInode(Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs_priv as *Mounted), mut w, ino, mut i);
+    if (rc != 0) {
+        return rc;
+    }
+    let kind = kindOfMode(i.mode);
+    let volume = borrow Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs_priv as *Mounted).v;
+    if (kind == 0 || i.links == 0 || i.size > 0x7FFFFFFFFFFFFFFF ||
+        (kind == VNODE_DIR && i.size / volume.block as u64 > volume.blocks)) {
+        return -EIO; // nothing a name can lead to, or a directory larger than the volume, which it is not worth reading
+    }
+    let n = kmalloc(layoutOf<Node>().size, KMEM_ZERO) as *mut Node;
+    if (n.isNull()) {
+        return -ENOMEM;
+    }
+    let vn = vnode_alloc(mnt, ino as u64);
+    if (vn.isNull()) {
+        kfree(n as *mut void);
+        return -ENOMEM;
+    }
+    n.write(Node { flags: i.flags, depth: depth, map: i.map });
+    ((vn as *mut u8).add(VN_TYPE) as *mut u32).write(kind);
+    let v = Ptr.toBorrowMut(vn);
+    // Who owns it, and who may use it, as the volume says; but nobody becomes somebody else by a program on a disk that
+    // was written elsewhere.
+    v.mode = i.mode & 0x3ff;
+    v.uid = i.uid;
+    v.gid = i.gid;
+    v.nlink = i.links;
+    v.size = if (kind == VNODE_REG || kind == VNODE_LNK || kind == VNODE_DIR) i.size else 0;
+    v.mtime_ns = i.mtime;
+    v.ctime_ns = i.ctime;
+    v.ops =
+        if (kind == VNODE_DIR) borrow DIR_OPS as *vnode_ops else if (kind == VNODE_REG) borrow FILE_OPS as *vnode_ops
+            else if (kind == VNODE_LNK) borrow LINK_OPS as *vnode_ops else borrow DEVICE_OPS as *vnode_ops;
+    v.fs_priv = n as *mut void;
+    vnode_hash_insert(vn);
+    out.write(vn);
+    return 0;
+}
+
+/// What a file's map cannot be asked for: one that is encrypted, or that lies in its inode.
+fn unreadable(flags: u32) -> i32 =>
+    if ((flags & FILE_ENCRYPTED) != 0) -ENOKEY else if ((flags & FILE_INLINE) != 0) -ENOTSUP else 0;
+
+/// A walk over `dir` from byte `at` of it; closeWalk frees its buffers, which may be null.
+/// Safety: `dir` is a directory of this file system.
+unsafe fn walkFrom(dir: *mut vnode, at: u64) -> Walk {
+    let n = Ptr.toBorrow(nodeOf(dir) as *Node);
+    return Walk {
+        m: mountedOf(dir), w: openWindow(), trees: openWindow(), flags: n.flags, map: n.map,
+        size: Ptr.toBorrow(dir as *vnode).size, at: at, block: 0, from: 0, hole: 0,
+    };
+}
+
+fn ready(k: borrow Walk) -> bool => !k.w.buf.isNull() && !k.trees.buf.isNull();
+
+/// Safety: the walk's buffers are used no more.
+unsafe fn closeWalk(k: borrow Walk) {
+    kfree(k.w.buf as *mut void);
+    kfree(k.trees.buf as *mut void);
+}
+
+/// Whether `name` is `..`, or `.`.
+fn dots(name: Slice<u8>, count: usize) -> bool {
+    for (c in name) {
+        if (c != 0x2e) {
+            return false;
+        }
+    }
+    return name.length == count;
+}
+
+/// The VFS `lookup`. A step up comes out in a directory nearer the root than it began, or at the root, or it is
+/// refused: on a damaged volume the links upwards can go in a circle, and a path walk must not go round it.
+/// Safety: `dir` is a directory of this file system; `name` is `len` bytes; `out` writable.
+@export("ext_lookup")
+unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let want = Slice.fromRaw(name as *u8, len);
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    let n = Ptr.toBorrow(nodeOf(dir) as *Node);
+    let up = dots(want, 2);
+    if (up && n.depth <= 1) {
+        let root = Ptr.toBorrow(mnt as *mount).root;
+        vnode_get(root);
+        out.write(root);
+        return 0;
+    }
+    let refused = unreadable(n.flags);
+    if (refused != 0) {
+        return refused;
+    }
+    var k = walkFrom(dir, 0);
+    var e = emptyEntry();
+    var rc: i32 = -ENOMEM;
+    while (ready(borrow k)) {
+        rc = nextEntry(mut k, mut e);
+        if (rc != 1) {
+            rc = if (rc == 0) -ENOENT else rc;
+            break;
+        }
+        if (e.length != len || !same(want, e.name[..len])) {
+            continue;
+        }
+        rc = vnodeFor(mnt, mut k.trees, e.ino, if (up) n.depth - 1 else n.depth + 1, out);
+        k.trees.loaded = false;
+        break;
+    }
+    closeWalk(borrow k);
+    if (rc == 0 && up) {
+        let above = *Ptr.toBorrow(out);
+        let kind = ((above as *u8).add(VN_TYPE) as *u32).read();
+        if (kind != VNODE_DIR || Ptr.toBorrow(nodeOf(above) as *Node).depth >= n.depth) {
+            vnode_put(above);
+            out.write(0 as *mut vnode);
+            rc = -EIO;
+        }
+    }
+    return rc;
+}
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool {
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The VFS `readdir`: `*pos` is the place in the directory to go on from. The volume has `.` and `..` itself.
+/// Safety: `dir` is a directory of this file system; `pos` writable; `cb` a vfs_dirent_cb.
+@export("ext_readdir")
+unsafe fn readdir(
+    dir: *mut vnode, pos: *mut u64, cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, arg: *mut void,
+) -> i32 {
+    let refused = unreadable(Ptr.toBorrow(nodeOf(dir) as *Node).flags);
+    if (refused != 0) {
+        return refused;
+    }
+    var k = walkFrom(dir, pos.read());
+    var e = emptyEntry();
+    var rc: i32 = -ENOMEM;
+    while (ready(borrow k)) {
+        rc = nextEntry(mut k, mut e);
+        if (rc != 1) {
+            pos.write(k.at);
+            break;
+        }
+        let kind = if (e.kind != 0) e.kind else kindFound(mut k, e.ino);
+        if (cb(arg, borrow e.name as *[u8; 256] as *CChar, e.length, e.ino as u64, kind as vnode_type) != 0) {
+            pos.write(e.place);
+            rc = 0;
+            break;
+        }
+        pos.write(k.at);
+    }
+    closeWalk(borrow k);
+    return rc;
+}
+
+/// The kind of inode `ino`, for a directory that does not say.
+/// Safety: as nextEntry.
+unsafe fn kindFound(k: borrow mut Walk, ino: u32) -> u32 {
+    var i = emptyInode();
+    k.trees.loaded = false;
+    let rc = readInode(Ptr.toBorrow(k.m as *Mounted), mut k.trees, ino, mut i);
+    return if (rc == 0) kindOfMode(i.mode) else 0;
+}
+
+/// What `vn` holds at `at`, zeros included, into `buf`: whole blocks, or the part of one that a page is, `len` bytes.
+/// Safety: `vn` is a vnode of this file system with a map; `buf` holds `len` bytes, a page at the most.
+unsafe fn fileBytes(vn: *mut vnode, at: u64, len: usize, buf: *mut u8) -> i32 {
+    let mounted = Ptr.toBorrowMut(mountedOf(vn));
+    let lock = borrow mut mounted.lock as *mut mutex;
+    let block = mounted.v.block as u64;
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    var done: usize = 0;
+    while (done < len) {
+        let here = at + done as u64;
+        var w = openedMeta(mountedOf(vn), lock);
+        let found = runAt(Ptr.toBorrow(mountedOf(vn) as *Mounted), mut w, n.flags, borrow n.map, here / block);
+        closeMeta(mountedOf(vn), lock, w);
+        let run = found ?? { return -EIO; };
+        let room = run.count.saturatingMul(block) - here % block;
+        let take = if (room < (len - done) as u64) truncate<usize>(room) else len - done;
+        if (run.from == 0) {
+            SliceMut.fromRaw(buf.add(done), take).fill(0);
+        } else {
+            let from = run.from * block + here % block;
+            let rc = read(Ptr.toBorrow(mountedOf(vn) as *Mounted), from, take, buf.add(done));
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        done += take;
+    }
+    return 0;
+}
+
+/// The mount's window, the caller's alone until closeMeta.
+/// Safety: `m` is a mounted volume, `lock` its own.
+unsafe fn openedMeta(m: *mut Mounted, lock: *mut mutex) -> Window {
+    mutex_lock(lock);
+    let w = borrow Ptr.toBorrow(m as *Mounted).meta;
+    return Window { buf: w.buf, at: w.at, loaded: w.loaded };
+}
+
+/// Safety: `w` came from openedMeta.
+unsafe fn closeMeta(m: *mut Mounted, lock: *mut mutex, w: Window) {
+    let mounted = Ptr.toBorrowMut(m);
+    mounted.meta.at = w.at;
+    mounted.meta.loaded = w.loaded;
+    mutex_unlock(lock);
+}
+
+/// The VFS `readpage`.
+/// Safety: `vn` is a regular file of this file system; `buf` is a page.
+@export("ext_readpage")
+unsafe fn readpage(vn: *mut vnode, index: u64, buf: *mut void) -> i32 {
+    let page = SliceMut.fromRaw(buf as *mut u8, PAGE);
+    let size = Ptr.toBorrow(vn as *vnode).size;
+    let refused = unreadable(Ptr.toBorrow(nodeOf(vn) as *Node).flags);
+    if (refused != 0) {
+        return refused;
+    }
+    if (index >= size / PAGE as u64 + 1 || index * PAGE as u64 >= size) {
+        page.fill(0);
+        return 0;
+    }
+    let rc = fileBytes(vn, index * PAGE as u64, PAGE, buf as *mut u8);
+    let have = size - index * PAGE as u64;
+    if (rc == 0 && have < PAGE as u64) {
+        page[truncate<usize>(have)..].fill(0); // what the last block holds past the file is somebody's old data
+    }
+    return rc;
+}
+
+/// The VFS `readlink`: a short link's text is where a file's map would be.
+/// Safety: `vn` is a symbolic link of this file system; `buf` holds `len` bytes.
+@export("ext_readlink")
+unsafe fn readlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    let size = Ptr.toBorrow(vn as *vnode).size;
+    let refused = unreadable(n.flags);
+    if (refused != 0) {
+        return refused;
+    }
+    if (size == 0 || size > LINK_MOST) {
+        return -EIO;
+    }
+    let all = truncate<usize>(size);
+    let give = if (all < len) all else len;
+    if (all < MAP && (n.flags & FILE_EXTENTS) == 0) {
+        let _ = memcpy(buf as *mut void, borrow n.map as *[u8; 60] as *void, give);
+        return truncate<i32>(give);
+    }
+    let page = kmalloc(PAGE, 0) as *mut u8;
+    if (page.isNull()) {
+        return -ENOMEM;
+    }
+    let rc = fileBytes(vn, 0, PAGE, page);
+    if (rc == 0) {
+        let _ = memcpy(buf as *mut void, page as *void, give);
+    }
+    kfree(page as *mut void);
+    return if (rc == 0) truncate<i32>(give) else rc;
+}
+
+/// A device, a pipe or a socket has its name and no more: what it would lead to is the other computer's.
+/// Safety: an open hook.
+@export("ext_open_device")
+unsafe fn openDevice(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    return -ENXIO;
+}
+
+/// Safety: `vn` is a vnode of this file system on its way out.
+@export("ext_evict")
+unsafe fn evict(vn: *mut vnode) {
+    let v = Ptr.toBorrowMut(vn);
+    kfree(v.fs_priv);
+    v.fs_priv = 0 as *mut void;
+}
+
+static DIR_OPS: vnode_ops = vnode_ops { lookup: lookup, readdir: readdir, evict: evict };
+static FILE_OPS: vnode_ops = vnode_ops { readpage: readpage, evict: evict };
+static LINK_OPS: vnode_ops = vnode_ops { readlink: readlink, evict: evict };
+static DEVICE_OPS: vnode_ops = vnode_ops { open: openDevice, evict: evict };
+
+// ---- the journal ----
+
+/// Records that a list grows by, and how many it has room for.
+struct List {
+    at: *mut Newer;
+    count: u32;
+    room: u32;
+}
+
+/// Safety: `l` is a list of this file.
+unsafe fn push(l: borrow mut List, e: Newer) -> bool {
+    if (l.count == l.room) {
+        let room = if (l.room == 0) 128 else l.room * 2;
+        if (room > OVERLAY_MOST) {
+            return false;
+        }
+        let bigger = kmalloc(room as usize * layoutOf<Newer>().size, 0) as *mut Newer;
+        if (bigger.isNull()) {
+            return false;
+        }
+        if (l.count != 0) {
+            let _ = memcpy(bigger as *mut void, l.at as *void, l.count as usize * layoutOf<Newer>().size);
+        }
+        kfree(l.at as *mut void);
+        l.at = bigger;
+        l.room = room;
+    }
+    l.at.add(l.count as usize).write(e);
+    l.count += 1;
+    return true;
+}
+
+fn before(a: borrow Newer, b: borrow Newer) -> bool => a.block < b.block || (a.block == b.block && a.order < b.order);
+
+/// By block, and the records of one block in the order they were written: a heap sort, which needs no memory.
+/// Safety: as push.
+unsafe fn sort(l: borrow List) {
+    let n = l.count as usize;
+    var start = n / 2;
+    var end = n;
+    while (end > 1) {
+        if (start > 0) {
+            start -= 1;
+        } else {
+            end -= 1;
+            let last = l.at.add(end).read();
+            l.at.add(end).write(l.at.read());
+            l.at.write(last);
+        }
+        var root = start;
+        while (root * 2 + 1 < end) {
+            var child = root * 2 + 1;
+            if (child + 1 < end && before(
+                Ptr.toBorrow(l.at.add(child) as *Newer),
+                Ptr.toBorrow(l.at.add(child + 1) as *Newer),
+            )) {
+                child += 1;
+            }
+            let c = l.at.add(child).read();
+            let r = l.at.add(root).read();
+            if (!before(borrow r, borrow c)) {
+                break;
+            }
+            l.at.add(root).write(c);
+            l.at.add(child).write(r);
+            root = child;
+        }
+    }
+}
+
+/// The transaction whose number a record's `order` begins with.
+fn transactionOf(order: u64) -> u64 => order >> 32;
+
+/// The last transaction that gave block `block` up, plus one; 0 for none.
+/// Safety: `gone` is sorted.
+unsafe fn givenUp(gone: borrow List, block: u64) -> u64 {
+    var low: usize = 0;
+    var high = gone.count as usize;
+    while (low < high) { // the first record past the block's
+        let mid = (low + high) / 2;
+        if (Ptr.toBorrow(gone.at.add(mid) as *Newer).block <= block) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if (low == 0) {
+        return 0;
+    }
+    let e = Ptr.toBorrow(gone.at.add(low - 1) as *Newer);
+    return if (e.block == block) transactionOf(e.order) + 1 else 0;
+}
+
+/// The checksum as the volume has it: CRC-32C with neither end turned over.
+/// Safety: only computes.
+fn crc(seed: u32, b: Slice<u8>) -> u32 => unsafe { ~crc32c_update(~seed, b.ptr as *void, b.length) };
+
+/// Whether block `b` of the journal is what its checksum at `at`, four bytes counted as zeros, says.
+fn sound(seed: u32, b: Slice<u8>, at: usize) -> bool {
+    let zeros: [u8; 4] = [0; 4];
+    return crc(crc(crc(seed, b[..at]), zeros[..]), b[at + 4..]) == be32(b, at);
+}
+
+/// A journal: a file of the volume, gone round in.
+struct Journal {
+    flags: u32;
+    map: [u8; 60];
+    first: u32;
+    length: u32;
+    wide: bool; // numbers of blocks have 64 bits
+    sums: u32;  // 0, or 2 or 3 for the ways its blocks are checked
+    seed: u32;
+    buf: *mut u8;  // a block of it
+    data: *mut u8; // and another
+    failed: i32;   // why it could not be read to its end
+}
+
+const JOURNAL_KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
+
+/// Block `n` of the journal into `buf`; where on the volume it is, or 0 when it cannot be had, which `j.failed` says.
+/// Safety: `m` is a volume being mounted; `buf` holds a block.
+unsafe fn journalBlock(m: borrow Mounted, w: borrow mut Window, j: borrow mut Journal, n: u32, buf: *mut u8) -> u64 {
+    j.failed = -EIO;
+    let run = runAt(m, mut w, j.flags, borrow j.map, n as u64) ?? { return 0; };
+    if (run.from == 0 || read(m, run.from * m.v.block as u64, m.v.block as usize, buf) != 0) {
+        return 0;
+    }
+    j.failed = 0;
+    return run.from;
+}
+
+fn afterIn(j: borrow Journal, n: u32) -> u32 => if (n + 1 >= j.length) j.first else n + 1;
+
+/// The records of a descriptor, which is in `j.buf`: the blocks that follow it from `at` on, and where each belongs. The
+/// journal's next block, or 0 when something in it is not as it should be, which is where the journal ends.
+/// Safety: as journalBlock.
+unsafe fn described(
+    m: borrow Mounted, w: borrow mut Window, j: borrow mut Journal, at: u32, sequence: u32, transaction: u64,
+    newer: borrow mut List, steps: borrow mut u32,
+) -> u32 {
+    let b = Slice.fromRaw(j.buf as *u8, m.v.block as usize);
+    let end = b.length - (if (j.sums != 0) 4usize else 0);
+    let tag = if (j.sums == 3) 16usize else 8 + (if (j.wide) 4usize else 0) + (if (j.sums == 2) 2usize else 0);
+    var next = at;
+    var t: usize = 12;
+    while (t + tag <= end && *steps < j.length) {
+        let marks = if (j.sums == 3) be32(b, t + 4) else be16(b, t + 6);
+        let high = if (j.wide) be32(b, t + 8) else 0;
+        let block = be32(b, t) as u64 | (high as u64 << 32);
+        let from = journalBlock(m, mut w, j, next, j.data);
+        if (from == 0) {
+            return 0;
+        }
+        if (j.sums != 0) {
+            let number: [u8; 4] = [
+                truncate<u8>(sequence >> 24), truncate<u8>((sequence >> 16) & 255),
+                truncate<u8>((sequence >> 8) & 255), truncate<u8>(sequence & 255),
+            ];
+            let sum = crc(crc(j.seed, number[..]), Slice.fromRaw(j.data as *u8, m.v.block as usize));
+            if (if (j.sums == 3) sum != be32(b, t + 12) else (sum & 0xffff) != be16(b, t + 4)) {
+                return 0;
+            }
+        }
+        let order = (transaction << 32) | (newer.count as u64 << 1) | (if ((marks & 1) != 0) 1u64 else 0);
+        if (block >= m.v.blocks) {
+            return 0;
+        }
+        if (!push(mut newer, Newer { block: block, from: from, order: order })) {
+            j.failed = -ENOMEM;
+            return 0;
+        }
+        *steps += 1;
+        next = afterIn(j, next);
+        if ((marks & 8) != 0) {
+            return next; // that was the last
+        }
+        t += tag + (if ((marks & 2) == 0) 16usize else 0);
+    }
+    return 0;
+}
+
+/// Goes through the journal once: the blocks that whole transactions wrote into `newer`, and those they gave up, whose
+/// earlier copies are of no use, into `gone`.
+/// Safety: as journalBlock.
+unsafe fn follow(
+    m: borrow Mounted, w: borrow mut Window, j: borrow mut Journal, start: u32, sequence: u32, newer: borrow mut List,
+    gone: borrow mut List,
+) {
+    let b = Slice.fromRaw(j.buf as *u8, m.v.block as usize);
+    let end = b.length - (if (j.sums != 0) 4usize else 0);
+    var at = start;
+    var expected = sequence;
+    var transaction: u64 = 0;
+    var whole: u32 = 0; // records of transactions that are
+    var wholeGone: u32 = 0;
+    var steps: u32 = 0;
+    while (steps < j.length) {
+        if (journalBlock(m, mut w, j, at, j.buf) == 0 || be32(b, 0) != JOURNAL_MARK || be32(b, 8) != expected) {
+            break;
+        }
+        steps += 1;
+        let kind = be32(b, 4);
+        if (kind == 1) {
+            if (j.sums != 0 && !sound(j.seed, b, end)) {
+                break;
+            }
+            at = described(m, mut w, j, afterIn(j, at), expected, transaction, mut newer, mut steps);
+            if (at == 0) {
+                break;
+            }
+            continue;
+        }
+        if (kind == 2) {
+            if (j.sums != 0 && !sound(j.seed, b, 16)) {
+                break;
+            }
+            whole = newer.count;
+            wholeGone = gone.count;
+            transaction += 1;
+            expected = expected.wrappingAdd(1);
+        } else if (kind == 5) {
+            let used = be32(b, 12) as usize;
+            let size = if (j.wide) 8usize else 4;
+            if ((j.sums != 0 && !sound(j.seed, b, end)) || used > end) {
+                break;
+            }
+            var r: usize = 16;
+            var room = true;
+            while (r + size <= used && room) {
+                let block = if (j.wide) (be32(b, r) as u64 << 32) | be32(b, r + 4) as u64 else be32(b, r) as u64;
+                room = push(mut gone, Newer { block: block, from: 0, order: transaction << 32 });
+                r += size;
+            }
+            if (!room) {
+                j.failed = -ENOMEM;
+                break;
+            }
+        } else {
+            break;
+        }
+        at = afterIn(j, at);
+    }
+    newer.count = whole;
+    gone.count = wholeGone;
+}
+
+/// Finds what the journal has and the volume has not, and leaves it in `out`, sorted by block, each block once.
+/// Safety: as journalBlock; the caller frees `out.at`, and `j`'s buffers.
+unsafe fn unfinished(m: borrow Mounted, w: borrow mut Window, j: borrow mut Journal, out: borrow mut List) -> i32 {
+    var i = emptyInode();
+    let rc = readInode(m, mut w, m.v.journal, mut i);
+    if (rc != 0) {
+        return rc;
+    }
+    j.flags = i.flags;
+    j.map = i.map;
+    if (journalBlock(m, mut w, j, 0, j.buf) == 0) {
+        return j.failed;
+    }
+    let b = Slice.fromRaw(j.buf as *u8, m.v.block as usize);
+    let kind = be32(b, 4);
+    let needs = if (kind == 4) be32(b, 40) else 0;
+    j.first = be32(b, 20);
+    j.length = be32(b, 16);
+    let sequence = be32(b, 24);
+    let start = be32(b, 28);
+    if (be32(b, 0) != JOURNAL_MARK || (kind != 3 && kind != 4) || be32(b, 12) != m.v.block ||
+        (needs & ~JOURNAL_KNOWN) != 0 || j.first == 0 || j.first >= j.length ||
+        j.length as u64 > i.size / m.v.block as u64 || start >= j.length) {
+        return -EINVAL;
+    }
+    j.wide = (needs & 2) != 0;
+    j.sums = if ((needs & 0x10) != 0) 3 else if ((needs & 8) != 0) 2 else 0;
+    j.seed = crc(0xffffffff, b[48..64]);
+    if (start == 0) {
+        return 0; // there is nothing in it
+    }
+    var gone = List { at: 0 as *mut Newer, count: 0, room: 0 };
+    follow(m, mut w, j, start, sequence, mut out, mut gone);
+    if (j.failed != 0) {
+        kfree(gone.at as *mut void);
+        return j.failed;
+    }
+    sort(out);
+    sort(borrow gone);
+    var kept: u32 = 0;
+    for (k in 0..out.count) {
+        let e = out.at.add(k as usize).read();
+        let last = k + 1 == out.count || Ptr.toBorrow(out.at.add(k as usize + 1) as *Newer).block != e.block;
+        if (last && givenUp(borrow gone, e.block) <= transactionOf(e.order)) {
+            out.at.add(kept as usize).write(e);
+            kept += 1;
+        }
+    }
+    out.count = kept;
+    kfree(gone.at as *mut void);
+    return 0;
+}
+
+// ---- mounts ----
+
+/// Reads the volume's description, and what its journal has left to do.
+/// Safety: `m` is a volume being mounted, whose window has a buffer.
+unsafe fn readVolume(m: *mut Mounted, bytes: u64) -> i32 {
+    let mounted = Ptr.toBorrowMut(m);
+    let first = truncate<u32>(PAGE) / mounted.unit; // the description, 1024 bytes at 1024
+    if (bytes < PAGE as u64 || blk_read(mounted.bd, 0, first, mounted.meta.buf as *mut void) != 0) {
+        return -EIO;
+    }
+    let s = Slice.fromRaw(mounted.meta.buf as *u8, PAGE)[SUPER_AT..SUPER_AT + 1024];
+    let unmounted = (le16(s, 58) & 1) != 0;
+    mounted.v = volumeFrom(s, bytes, mounted.unit) ?? { return -EINVAL; };
+    if ((mounted.v.needs & NEEDS_REPLAY) == 0) {
+        if (!unmounted) {
+            klog(
+                truncate<u32>(KLOG_WARN),
+                "ext4: the volume was not unmounted, and has no journal: some of it may be wrong\n\0".ptr as *CChar,
+            );
+        }
+        return 0;
+    }
+    if (mounted.v.journal == 0) {
+        klog(
+            truncate<u32>(KLOG_WARN),
+            "ext4: the volume's journal is on another device: its last changes are not seen\n\0".ptr as *CChar,
+        );
+        return 0;
+    }
+    var j = Journal {
+        flags: 0, map: [0; 60], first: 0, length: 0, wide: false, sums: 0, seed: 0, failed: 0,
+        buf: kmalloc(mounted.v.block as usize, 0) as *mut u8, data: kmalloc(mounted.v.block as usize, 0) as *mut u8,
+    };
+    var found = List { at: 0 as *mut Newer, count: 0, room: 0 };
+    var rc: i32 = -ENOMEM;
+    if (!j.buf.isNull() && !j.data.isNull()) {
+        var w = Window { buf: mounted.meta.buf, at: 0, loaded: false };
+        rc = unfinished(Ptr.toBorrow(m as *Mounted), mut w, mut j, mut found);
+    }
+    kfree(j.buf as *mut void);
+    kfree(j.data as *mut void);
+    if (rc != 0) {
+        kfree(found.at as *mut void);
+        return rc;
+    }
+    mounted.newer = found.at;
+    mounted.newerCount = found.count;
+    klog(
+        truncate<u32>(KLOG_WARN),
+        "ext4: the volume was not unmounted: %u blocks are read from its journal\n\0".ptr as *CChar,
+        found.count,
+    );
+    // The volume's own description may be one of them: its counts, which are all of it that changes.
+    var w = Window { buf: mounted.meta.buf, at: 0, loaded: false };
+    var again: [u8; 1024] = [0; 1024];
+    if (!copyAt(Ptr.toBorrow(m as *Mounted), mut w, SUPER_AT as u64, mut again[..])) {
+        return -EIO;
+    }
+    let v = volumeFrom(again[..], bytes, mounted.unit) ?? { return -EINVAL; };
+    mounted.v.free = v.free;
+    mounted.v.available = v.available;
+    return 0;
+}
+
+/// Safety: `mnt` is the mount being made, of `bdev`, which the caller holds and has claimed.
+@export("ext_mount")
+unsafe fn mountVolume(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 {
+    let _ = fs;
+    let _ = flags;
+    if (bdev.isNull()) {
+        return -EINVAL;
+    }
+    let d = Ptr.toBorrow(bdev as *blkdev);
+    if (d.sector_size < 512 || d.sector_size > 4096 || d.capacity > 0xFFFFFFFFFFFFFFFF / d.sector_size as u64) {
+        return -EINVAL;
+    }
+    let m = kmalloc(layoutOf<Mounted>().size, KMEM_ZERO) as *mut Mounted;
+    if (m.isNull()) {
+        return -ENOMEM;
+    }
+    let mounted = Ptr.toBorrowMut(m);
+    mutex_init(borrow mut mounted.lock as *mut mutex, "ext-map\0".ptr as *CChar);
+    mounted.bd = bdev;
+    mounted.unit = d.sector_size;
+    mounted.meta = openWindow();
+    let t = Ptr.toBorrowMut(mnt);
+    var rc: i32 = -ENOMEM;
+    if (!mounted.meta.buf.isNull()) {
+        rc = readVolume(m, d.capacity * d.sector_size as u64);
+    }
+    if (rc == 0) {
+        mounted.meta.loaded = false;
+        t.fs_priv = m as *mut void;
+        t.flags = t.flags | MOUNT_RDONLY;
+        var root = 0 as *mut vnode;
+        rc = vnodeFor(mnt, mut mounted.meta, ROOT_INO, 0, borrow mut root as *mut *mut vnode);
+        if (rc == 0 && ((root as *u8).add(VN_TYPE) as *u32).read() != VNODE_DIR) {
+            vnode_put(root);
+            rc = -EIO;
+        }
+        if (rc == 0) {
+            t.root = root;
+        }
+    }
+    if (rc != 0) {
+        t.fs_priv = 0 as *mut void;
+        freeMounted(m);
+    }
+    return rc;
+}
+
+/// Safety: `m` is used no more.
+unsafe fn freeMounted(m: *mut Mounted) {
+    let mounted = Ptr.toBorrow(m as *Mounted);
+    kfree(mounted.meta.buf as *mut void);
+    kfree(mounted.newer as *mut void);
+    kfree(m as *mut void);
+}
+
+/// Safety: `mnt` is a mount of this file system that nothing but its root uses.
+@export("ext_unmount")
+unsafe fn unmount(mnt: *mut mount) -> i32 {
+    let t = Ptr.toBorrowMut(mnt);
+    freeMounted(t.fs_priv as *mut Mounted);
+    t.fs_priv = 0 as *mut void;
+    return 0;
+}
+
+/// Safety: `mnt` is a mount of this file system; `out` writable.
+@export("ext_statfs")
+unsafe fn statfs(mnt: *mut mount, out: *mut vfs_statfs) -> i32 {
+    let v = Ptr.toBorrow(borrow Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs_priv as *Mounted).v as *Volume);
+    let o = Ptr.toBorrowMut(out);
+    o.bsize = v.block;
+    o.blocks = v.blocks;
+    o.bfree = v.free;
+    o.bavail = v.available;
+    o.namelen = 255;
+    return 0;
+}
+
+const MAGIC: u32 = 0xef53; // Linux's EXT4_SUPER_MAGIC, and the older two's
+
+/// The file system's types, one reader under the three names Linux has for it.
+@export("ext4_fs_type")
+static mut EXT4_FS_TYPE: fs_type =
+    fs_type { magic: MAGIC, name: "ext4\0".ptr as *CChar, mount: mountVolume, unmount: unmount, statfs: statfs };
+@export("ext3_fs_type")
+static mut EXT3_FS_TYPE: fs_type =
+    fs_type { magic: MAGIC, name: "ext3\0".ptr as *CChar, mount: mountVolume, unmount: unmount, statfs: statfs };
+@export("ext2_fs_type")
+static mut EXT2_FS_TYPE: fs_type =
+    fs_type { magic: MAGIC, name: "ext2\0".ptr as *CChar, mount: mountVolume, unmount: unmount, statfs: statfs };

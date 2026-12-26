@@ -1,11 +1,11 @@
 /*
- * fat_host.h - What kernel-services/filesystem/fat/fat.c calls, over a device in memory, for its host test and its
- * fuzz target: the vnode table, the device, the heap with a count of what is live, and mutexes for one thread that
- * notice a second lock and a missing unlock.
+ * fs_host.h - What a read-only file system on a disk calls, over a device in memory, for its host test and its fuzz
+ * target (fat.cee, ext.cee): the vnode table, the device, the heap with a count of what is live, and mutexes for one
+ * thread that notice a second lock and a missing unlock. HOST_FS names the file system's type.
  */
 
-#ifndef COSMO_FAT_HOST_H
-#define COSMO_FAT_HOST_H
+#ifndef COSMO_FS_HOST_H
+#define COSMO_FS_HOST_H
 
 #include "harness.h"
 
@@ -32,7 +32,7 @@ int printf(const char *fmt, ...);
         }                                                                      \
     } while (0)
 
-extern struct fs_type fat_fs_type;
+extern struct fs_type HOST_FS;
 
 /* ---- the device ---- */
 
@@ -173,7 +173,7 @@ int64_t time_days_from_civil(int64_t y, unsigned m, unsigned d)
 
 static struct mount g_mnt;
 
-static int fat_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
+static int fs_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
 {
     g_disk = disk;
     memset(&g_dev, 0, sizeof(g_dev));
@@ -181,8 +181,8 @@ static int fat_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
     g_dev.capacity = bytes / sector;
     memset(&g_mnt, 0, sizeof(g_mnt));
     g_mnt.bdev = &g_dev;
-    g_mnt.fs = &fat_fs_type;
-    int rc = fat_fs_type.mount(&fat_fs_type, &g_dev, 0, &g_mnt);
+    g_mnt.fs = &HOST_FS;
+    int rc = HOST_FS.mount(&HOST_FS, &g_dev, 0, &g_mnt);
     if (rc != 0)
         TEST_CHECK(g_live == 0 && g_vnodes == NULL);   /* a refused mount keeps nothing */
     else
@@ -190,10 +190,10 @@ static int fat_try(const uint8_t *disk, uint64_t bytes, unsigned sector)
     return rc;
 }
 
-static void fat_done(void)
+static void fs_done(void)
 {
     TEST_CHECK(g_vnodes != NULL && g_vnodes->next == NULL && &g_vnodes->vn == g_mnt.root && g_vnodes->refs == 1);
-    TEST_CHECK(fat_fs_type.unmount(&g_mnt) == 0);
+    TEST_CHECK(HOST_FS.unmount(&g_mnt) == 0);
     vnode_put(g_mnt.root);
     TEST_CHECK(g_live == 0 && g_vnodes == NULL);
 }

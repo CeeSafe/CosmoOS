@@ -243,6 +243,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/filesystem/procfs/procmore.c \
 	kernel-services/filesystem/sysfs/sysfs.c \
 	kernel-services/filesystem/fat/fat.c \
+	kernel-services/filesystem/ext/ext.c \
 	kernel-services/vfs/pagecache.c \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \

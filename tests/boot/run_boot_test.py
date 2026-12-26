@@ -701,6 +701,12 @@ LINUXTEST_MARKERS = [
     r"^lxdisk: refused ok$",
     r"^lxdisk: swap ok$",
     r"^lxdisk: ok$",
+    # lxext: ext2, ext3 and ext4 volumes that Linux made.
+    r"^lxext: journal ok$",
+    r"^lxext: old ok$",
+    r"^lxext: circle ok$",
+    r"^lxext: refused ok$",
+    r"^lxext: ok$",
 ]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves

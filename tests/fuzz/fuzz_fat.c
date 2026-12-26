@@ -11,7 +11,8 @@
 
 #include "fuzz.h"
 
-#include "../host/fat_host.h"
+#define HOST_FS fat_fs_type
+#include "../host/fs_host.h"
 
 #define SECTORS 72000u
 #define RECORD (4u + 512u)
@@ -106,14 +107,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     g_input = data;
     g_records = size / RECORD;
     g_sector = input_sector;
-    if (fat_try(NULL, (uint64_t)SECTORS * 512, 512) != 0)
+    if (fs_try(NULL, (uint64_t)SECTORS * 512, 512) != 0)
         return 0;
     struct vfs_statfs st;
     FUZZ_ASSERT(fat_fs_type.statfs(&g_mnt, &st) == 0);
     FUZZ_ASSERT(st.bfree <= st.blocks && st.blocks * st.bsize < (uint64_t)SECTORS * 512);
     unsigned budget = 48;
     walk(g_mnt.root, 0, &budget);
-    fat_done();
+    fs_done();
     return 0;
 }
 
