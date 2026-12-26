@@ -29,7 +29,6 @@ struct fbcon_stats {
     uint64_t bytes;     /* bytes handed to the sink */
     uint64_t glyphs;    /* cells drawn */
     uint64_t scrolls;
-    uint64_t repaints;
 };
 
 void fbcon_get_stats(struct fbcon_stats *out);
@@ -108,15 +107,20 @@ int fbcon_log_floor(void);
 size_t fbcon_drop_hidden(char *buf, size_t n, int floor);
 uint32_t fbcon_pack(const struct bootinfo_framebuffer *fb, uint32_t r, uint32_t g, uint32_t b);
 uint32_t fbcon_scale(uint32_t width, uint32_t height, uint32_t max);
-/* fbrules.cee, the escapes the screen obeys (design.md, "Colours and escapes"). */
-struct fbcon_esc { uint32_t state, count, p0, p1, p2, p3, fg, bg, bold, a, n, kind; };
-enum { FBCON_ESC_PUT, FBCON_ESC_NONE, FBCON_ESC_CLEAR, FBCON_ESC_MOVE, FBCON_ESC_REL, FBCON_ESC_ERASE };
-uint32_t fbcon_esc_feed(struct fbcon_esc *e, uint32_t b);
-void fbcon_esc_reset(struct fbcon_esc *e);
-uint32_t fbcon_esc_attr(const struct fbcon_esc *e);
-void fbcon_esc_place(const struct fbcon_esc *e, uint32_t *cx, uint32_t *cy, uint32_t cols, uint32_t rows);
+/* fbscreen.cee, the screen as a terminal (design.md): `cols` by `rows` cells, `text` two bytes for each (the characters, then
+ * their colours). It calls fbcon_draw_cell for each cell that changes. `scrolls` counts, for fbcon.c to take. */
+struct fbcon_screen {
+    char *text;
+    uint32_t cols, rows, scroll_rows;
+    void *ctx;
+    uint32_t cx, cy, top, bottom, state, count, p[16], fg, bg, flags, g0, g1, shift, need, point, least, saved[7], shown, scrolls;
+};
+void fbcon_draw_cell(void *ctx, uint32_t col, uint32_t row, uint32_t ch, uint32_t attr);
+void fbcon_screen_start(struct fbcon_screen *s);
+void fbcon_screen_write(struct fbcon_screen *s, const char *text, size_t n);
+void fbcon_screen_carry(struct fbcon_screen *s, const struct fbcon_screen *from);
+uint32_t font_cell(uint32_t cp);
 void fbcon_palette(const struct bootinfo_framebuffer *fb, uint32_t *out);
 size_t fbcon_tail_start(const char *buf, size_t n, uint32_t rows);
-uint32_t fbcon_rows_used(const char *text, uint32_t cols, uint32_t rows, uint32_t cy);
 
 #endif /* KERNEL_FBCON_H */

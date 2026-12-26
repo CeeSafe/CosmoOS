@@ -215,8 +215,7 @@ background nothing is handed over); `tools/spawn-foreground-probe.py
   keystroke rather than swallowed, so nothing is lost -- but the pause
   is real, and only `VTIME` removes it.
 - Output processing is `OPOST`'s newline to CR LF and nothing else (no
-  tab expansion, no `OCRNL`); on the console the serial sink does it
-  whatever the mode.
+  tab expansion, no `OCRNL`).
 - The control characters are fixed: `^C`, `^\`, `^Z`, `^U`, `^W` and
   backspace cannot be reassigned, so `c_cc` carries only `VMIN`/`VTIME`.
 - Line editing does not know the terminal's width: a line longer than
@@ -230,6 +229,4 @@ background nothing is handed over); `tools/spawn-foreground-probe.py
 - `/dev/tty` pins its terminal at open for its poll queue; a session
   that takes a terminal after opening `/dev/tty` is answered by each call
   but has no queue to sleep on through that open.
-- Only the UART feeds the tty; the virtio-console receive queue and a
-  keyboard driver are future producers.
-- Output processing is the serial sink's `\n` to `\r\n` only.
+- The virtio-console receive queue does not feed the tty.

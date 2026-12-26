@@ -383,13 +383,10 @@ eight bytes -- modifiers, a reserved byte, six keys -- whatever its report
 descriptor says. `SET_IDLE(0)` asks it to report only when something changes,
 which is what makes an idle keyboard free. A report is the set of keys held
 right now rather than a stream of events, so a press is a key in this report
-that was not in the last one; a key held down therefore repeats nothing, and
-auto-repeat is something the tty would have to want. Modifiers give shift (a
-second table) and control (control-letter becomes the control byte the tty
-already understands, so `^D` ends a line and `^U` clears it). A key with no
-character -- a function key, control-digit -- is counted and dropped, because
-the tty has no way to say what it is. Escape has one, which `vi` cannot do
-without.
+that was not in the last one. What a press sends, and the repeat of a key held
+down, are the console's (`console_key_report`, docs/kernel/tty/design.md, "The
+console's keys"), which every keyboard shares. A key the console has no use for
+is counted and dropped.
 
 **A mouse** speaks its own protocol. A boot report has three buttons, eight
 bits of motion and no wheel, and mice have had more for as long as there has
@@ -407,10 +404,9 @@ screen's report means nothing to anyone who takes it for a mouse's.
 
 **Who hears.** A report goes first to `/dev/input`
 (`kernel-services/input/input.cee`), which takes it while a program holds the
-device. Otherwise a key is `tty_input(tty_console(), &byte, 1)` from interrupt
-context, which is exactly what `serial.c` and `pl011.c` do: a key from the
-keyboard and a byte from a serial line arrive by the same door, and nothing in
-userland knows the difference. Motion then goes nowhere, and is only counted.
+device. Otherwise a key is bytes to the console's `tty_input` from interrupt
+context, as `serial.c`'s and `pl011.c`'s are: a key from the
+keyboard and a byte from a serial line arrive by the same door. Motion then goes nowhere, and is only counted.
 A device pulled out with a key or a button down lets go of it, or a program
 that holds `/dev/input` would think it held for ever.
 

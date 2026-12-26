@@ -69,7 +69,7 @@ drawn in the tree (`tools/mkfont.py` generates `kernel/core/font8x16.cee`
 from glyph art in the script); until v1.0.2 it was 5x7 glyphs in 8x8
 cells, a dot-matrix look that scaled up badly on Parallels Desktop's
 screen; copying a font table in is the borrowed artifact "a new
-operating system from scratch" excludes. A byte outside 0x20..0x7e draws
+operating system from scratch" excludes. A character it has no glyph of draws
 a box, so nothing is silently invisible.
 
 **The scale.** The face is drawn one-to-one up to 1920x1080: Parallels'
@@ -87,9 +87,9 @@ Two things shape the rest. The sink runs on the panic path, so it
 allocates nothing, sleeps never, and holds no lock of its own --
 `console.c` already serialises sinks and drops that lock for good in
 panic mode, which is the same arrangement the serial sinks rely on. And
-it keeps the screen as characters in RAM (`cols x rows` bytes, allocated
-once at init), which makes a scroll a memmove of the shadow followed by
-a repaint from it: writes only, no reads of the framebuffer, which are
+it keeps the screen as characters in RAM (`fbscreen.cee`; allocated
+once at init), which makes a scroll a move of the shadow and a redraw of
+the cells that differ: writes only, no reads of the framebuffer, which are
 several times more expensive uncached.
 
 **A display driver's surface** (the virtio-gpu unit). `fbcon_attach`
@@ -211,52 +211,81 @@ Not changed: the loader's own lines, which are on the screen until the
 kernel clears it (backlog BOOT-10), and what init and the services
 print, which the screen shows as they print it (backlog USR-9).
 
-## Colours and escapes
+## The screen as a terminal
 
-The framebuffer console obeys the escape sequences a terminal program
-writes for colour and for the screen's layout, as the Linux console
-does, so a program can colour its output and clear the screen
-(`clear`, the welcome screen). Each cell keeps an attribute byte beside
-its character (`fbcon.attr`, in the same allocation as `fbcon.text`):
-a foreground and a background, each one of sixteen colours, and a
-scroll, a repaint and a surface switch carry it with the character.
-
-What a byte means is decided in CeeSafe, `fbcon_esc_feed` in
-`kernel/core/fbrules.cee`, from the bytes before it (`struct
-fbcon_esc`, one per console); `fbcon.c` does what it says:
+The framebuffer console is the Linux console's terminal, as far as programs
+use it, and the console's session says so: `TERM=linux`
+(`userland/system/cosmo-console.sh`). An editor, a pager or `top` works on a
+machine's own screen as in an ssh session. Everything that is not a pixel is
+CeeSafe, `kernel/core/fbscreen.cee`: the text, the colours, the cursor and
+the escape sequences (`struct fbcon_screen`, one in each console).
+`fbcon.c` hands it the bytes and draws the cells it names
+(`fbcon_draw_cell`).
 
 | Sequence | Effect |
 |---|---|
-| `ESC [ … m` | colours: 0 resets, 1 makes the eight colours bright, 22 undoes it, 30-37 and 90-97 the foreground, 40-47 and 100-107 the background, 39 and 49 the defaults; others ignored |
-| `ESC [ 2 J`, `ESC [ 3 J` | clear the screen in the current background, the cursor to the top left |
-| `ESC c` | reset the colours and clear |
-| `ESC [ r ; c H`, `ESC [ r ; c f` | the cursor to row r, column c (1-based, kept on the screen) |
-| `ESC [ n A` to `D` | the cursor up, down, right, left by n (1 when absent), kept on the screen |
-| `ESC [ K` | blank from the cursor to the end of its row in the current background; a pending wrap (the cursor past the last column) blanks the last cell and is cancelled |
+| `ESC [ … m` | 0 resets; 1 makes the eight colours bright; 2 dim and 4 underlined, which this face shows as dark grey and cyan; 7 reverse; 22, 24, 27 undo them; 30-37 and 90-97 the foreground, 40-47 and 100-107 the background, 39 and 49 the defaults; `38 ; 5 ; n` and `38 ; 2 ; r ; g ; b` (48 for the background) the nearest of the sixteen |
+| `ESC [ n J` | erase from the cursor to the end (0), from the start to the cursor (1), everything (2, 3); the cursor stays |
+| `ESC [ n K` | the same for the row |
+| `ESC [ n X`, `P`, `@` | n characters from the cursor blank, deleted, inserted |
+| `ESC [ n L`, `M`, `S`, `T` | n rows inserted or deleted at the cursor; the region moved up or down |
+| `ESC [ r ; c H`, `f`; `ESC [ c G`, `` ` ``; `ESC [ r d` | the cursor to a row and column, a column, a row (from 1, kept on the screen) |
+| `ESC [ n A` to `F`, `a`, `e`, `I`, `Z` | the cursor moved by rows, columns, tabs |
+| `ESC [ t ; b r` | the scrolling region, rows t to b |
+| `ESC D`, `E`, `M` | a line down, a new line, a line up, which move the region at its edge |
+| `ESC 7`, `8`; `ESC [ s`, `u` | save and restore the cursor, the colours and the character sets |
+| `ESC [ ? 25 h` and `l`; `? 7`; `ESC [ 4 h` and `l` | the cursor shown and hidden; the wrap at the last column; insert mode |
+| `ESC ( 0`, `ESC ) 0`, SO, SI | the VT100's graphics set, which draws lines; `B` and any other is ASCII |
+| `ESC c` | everything as at the start |
 
-A blank cell takes the colours being written, as on the Linux console:
-an erase, a clear and the rows a scroll opens. A screen's setup and a
-surface switch start from the defaults.
+Any other sequence is read to its end and draws nothing: a CSI with another
+final byte or with a private or intermediate byte (`ESC [ > 4 ; 1 m`), an ESC
+with intermediate bytes, and a control string (`ESC ]`, OSC, and DCS, SOS,
+PM, APC), to its BEL or its ST (`ESC \`). Nothing answers a question
+(`ESC [ 6 n`): the console never calls into the tty. A control byte that
+cannot be part of a sequence ends it and is obeyed as itself; an ESC ends it
+and begins the next. A control string ended by a control byte other than BEL
+is a choice the Linux console does not make: it keeps reading, and a string a
+program never ends would hide every later line.
 
-Any other sequence is read to its end and draws nothing; before this the
-console dropped the ESC and drew the rest (`[?25l`). That is a CSI
-sequence with another final byte, or with a private or intermediate
-byte anywhere in it, whatever its final byte would mean without one
-(`ESC [ ? 25 l`, `ESC [ ? 2 J`, `ESC [ > 4 ; 1 m`); an ESC with
-intermediate bytes, to the byte after them (`ESC ( B`); and a control
-string (`ESC ]`, OSC, and DCS, SOS, PM, APC), to its BEL or its ST
-(`ESC \`). A control byte that cannot be part of a sequence ends it and
-is drawn or obeyed as itself; an ESC ends it and begins the next. A
-control string ended by a control byte other than BEL is a choice the
-Linux console does not make: it keeps reading, and a string a program
-never ends would hide every later line. The colours are the PC's (`fbcon_palette`),
-but for light grey, which is the 0xd0 grey the console has always drawn
-in; the default is light grey on black (attribute 0x07).
+**The cursor** is its cell with the colours exchanged, drawn after each write
+and taken away before the next.
+
+**Characters.** A cell is a byte, which names a glyph: ASCII, and from 0x80
+the characters that programs draw lines and bars with (`EXTRA` in
+`tools/mkfont.py`). Bytes are UTF-8, one character to a cell however many
+bytes it has, two for the wide scripts and none for a combining mark, so that
+an editor's columns are right whatever a file holds. What there is no glyph
+of is a box; quotation marks, dashes and double lines are drawn as their
+plain forms.
+
+**Colours.** Each cell keeps an attribute byte beside its character (in the
+same allocation, after the characters): a foreground and a background, each
+one of sixteen colours. A blank cell takes the colours being written, but not
+reverse video's exchange, as on the Linux console. The palette is the PC's
+(`fbcon_palette`), but for light grey, which is the 0xd0 grey the console has
+always drawn in; the default is light grey on black (0x07).
+
+**What a change costs.** A change is made cell by cell, and a cell that shows
+what it should already is not drawn: a scroll by one row, which an editor
+makes for every line it moves, costs the characters that differ. A new line
+at the bottom moves a quarter of the screen at once (above), except while the
+console's program reads bytes rather than lines (`ICANON` off): it draws the
+screen itself, and counts on one row.
+
+A new line (LF) goes to the first column too: the kernel and the tty write no
+carriage return. With output processing off (`OPOST`) a program means a line
+feed alone, and `tty_console_output` (docs/kernel/tty/design.md) sends a
+vertical tab for it, which this terminal and every other takes for that.
 
 The serial port is not a screen: what a program writes reaches it as
 written, escapes and all, for the terminal at the other end. The log
 ring holds no escapes the kernel wrote; a program's escapes go to the
 console's sinks, not the ring.
+
+Before 2026-12-24 the console obeyed colours, `2 J`, `K` to the end of the
+row and the four arrows' moves. `clear`, which sends `ESC [ H ESC [ J`,
+erased nothing (backlog DRV-19), and there was no cursor.
 
 The unit moved `kernel/core/cmdline.c` to CeeSafe (`cmdline.cee`, the
 same parser, held to `tests/host/test_gpt.c`'s cases) so that the

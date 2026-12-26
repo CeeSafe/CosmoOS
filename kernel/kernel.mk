@@ -18,6 +18,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/core/fbvalid.c \
 	kernel/core/fbcon.c \
 	kernel/core/fbrules.c \
+	kernel/core/fbscreen.c \
 	kernel/core/fbtest.c \
 	kernel/core/font8x16.c \
 	kernel/core/utsns.c \
@@ -87,6 +88,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/object/console_obj.c \
 	kernel/device/hidtest.c \
 	kernel/tty/tty.c \
+	kernel/tty/contty.c \
 	kernel/tty/ttydev.c \
 	kernel/tty/pty.c \
 	kernel/tty/ttytest.c \

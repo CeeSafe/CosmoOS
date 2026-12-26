@@ -119,23 +119,30 @@ for its four writes and restores it: a release kernel's log starts at
 INFO and would not write the two DEBUG lines.
 
 **`fb-escapes`** (both architectures, any machine; CeeSafe,
-`kernel/core/fbrules.cee`): the escape parser alone. `ESC [ 1 ; 31 m`
-draws nothing and makes the attribute bright red (0x09), `ESC [ 44 m`
-adds a blue background (0x49), `ESC [ 0 m` restores 0x07; `ESC [ 2 J`
-is a clear; `ESC [ 5 ; 10 H` moves to row 4, column 9; `ESC [ 300 C`
-from column 120 of 128 stops at 127; `ESC [ K` erases; `ESC [ ? 25 l`
-is read past and the next byte drawn; a newline ends an unfinished
-`ESC [ 1` and is obeyed; the last two rows of `a\nb\nc` start at `b`.
-`ESC [ 66 ; 1 H` is a move to row 65, not a move down (rows 65 to 68
-are the letters A to D), the last row of a 48-row screen; `ESC [ 1 D`
-from a pending wrap (column 128 of 128) reaches 126; `ESC [ > 4 ; 1 m`
-leaves the attribute 0x07 and `ESC [ ? 2 J` does not clear; `ESC ( B`,
-`ESC ] 0 ; title BEL` and `ESC ] 0 ; t ESC \` draw nothing and the next
-byte is drawn; an ESC ends an unfinished `ESC [ 1` and `ESC [ 31 m` then
-makes red; a surface switch keeps rows through the cursor's and the last
-with text (`fbcon_rows_used`).
+`kernel/core/fbscreen.cee`): a screen of ten columns by four rows, in memory
+and drawn nowhere, given what terminal programs write, and its text, its
+cursor and its colours compared: bright red on blue, the default, its reverse
+and red of 256; `ESC [ H ESC [ J` leaves it empty; the erases to the cursor
+and from it; the cursor kept on the screen; characters inserted, deleted and
+blanked; a scrolling region that moves alone; rows moved down; the cursor
+saved and a tab over text; lines drawn in the VT100's set and in UTF-8, and a
+box for the rest; sequences read past whole; a long line and a scroll.
 
-`make test-display` also prints `colour-check RED grey` with `RED` in
+**`tests/host/test_conterm.c`** has the same functions on the build machine,
+under the sanitizers: some two hundred screens, each compared whole; every
+glyph a character can name; a surface of another size taking over in the
+middle of a sequence; and eighty thousand random pieces of sequences on four
+hundred screens of 1 by 1 to 40 by 12, after each of which every pixel cell must
+say what the text does, the cursor's inverted. Twenty thousand random
+screens were also compared with tmux's and pyte's once, when it was written.
+
+`make test-display` runs an editor on the screen, from the machine's own
+keyboard (check g): `clear` must leave the prompt on the first row and
+nothing else; then `vi` is typed at through QMP, and what the arrows, Home,
+End, Delete, Caps Lock and a key held down make of three lines must be on the
+screen, with the one inverted cell where the cursor belongs, and in the file.
+
+It also prints `colour-check RED grey` with `RED` in
 bright red through BusyBox `printf` and reads the screendump: the word
 `RED` is drawn in red pixels only, `grey` after the reset in grey, and
 the row reads back with no escape drawn.

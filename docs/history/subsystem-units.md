@@ -5060,6 +5060,12 @@ See the [history index](README.md).
   - `make test-security`, stage `secureboot`; `test_upgrade_parts`.
   - Backlog BOOT-2 closed, BOOT-15 opened.
   - Report: `docs/audit/2026-12-24-secure-boot-report.md`.
+- **The machine's screen and keyboard as a terminal** (2026-12-24, `console-keys`):
+  - The framebuffer console obeys the Linux console's sequences (`fbscreen.cee`), draws
+    lines and a cursor; the keyboards send its keys (`contty.cee`); `TERM=linux`.
+  - `test_conterm`, `test_usb_hid`; `fb-escapes`; `make test-display`, check g.
+  - Backlog DRV-19 and DRV-36 closed.
+  - Report: `docs/audit/2026-12-24-console-keys-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

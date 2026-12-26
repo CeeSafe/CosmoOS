@@ -205,10 +205,18 @@ void tty_input(struct tty *t, const uint8_t *buf, size_t len);
 struct tty *tty_console(void) { return (struct tty *)&g_console; }
 void tty_input(struct tty *t, const uint8_t *buf, size_t len)
 {
-    EXPECT(t == tty_console() && len == 1 && g_nconsole < sizeof(g_console) - 1);
-    g_console[g_nconsole++] = (char)*buf;
+    EXPECT(t == tty_console() && len > 0 && g_nconsole + len < sizeof(g_console));
+    memcpy(g_console + g_nconsole, buf, len);
+    g_nconsole += (unsigned)len;
     g_console[g_nconsole] = '\0';
 }
+/* The console's keys (contty.cee) are the kernel's own here; test_conterm.c has their repeat, whose timer never comes due. */
+void console_write(const char *text, size_t n) { (void)text; (void)n; EXPECT(false); }
+uint64_t clock_now_ns(void) { return 1; }
+static bool g_repeating;
+void timer_setup(struct timer *t, timer_fn fn, void *arg) { t->fn = fn; t->arg = arg; }
+void timer_start(struct timer *t, uint64_t delay_ns) { EXPECT(!g_repeating && t->fn != NULL && delay_ns > 0); g_repeating = true; }
+bool timer_cancel(struct timer *t) { (void)t; bool was = g_repeating; g_repeating = false; return was; }
 static bool typed(const char *s)
 {
     bool same = strcmp(g_console, s) == 0;
@@ -438,10 +446,10 @@ static void test_keyboard(void)
     REPORT(1, 0x11, 0, 0x06, 0, 0, 0, 0, 0);       /* ^C with both */
     REPORT(1, 0x01, 0, 0x1e, 0, 0, 0, 0, 0);       /* ^1 is nothing */
     REPORT(1, 0x03, 0, 0x18, 0, 0, 0, 0, 0);       /* ^U, shift or not */
-    REPORT(1, 0, 0, 0x29, 0x28, 0x2a, 0x2b, 0x2c, 0x3a);   /* Escape, Enter, Backspace, Tab, space, and F1: nothing */
-    EXPECT(typed("\x04\x03\x15\x1b\n\b\t "));
+    REPORT(1, 0, 0, 0x29, 0x28, 0x2a, 0x2b, 0x2c, 0x3a);   /* Escape, Enter, Backspace, Tab, space, and F1 */
+    EXPECT(typed("\x04\x03\x15\x1b\r\x7f\t \x1b[[A"));
     REPORT(1, 0, 0, 1, 1, 1, 1, 1, 1);             /* more keys than a report holds: none is new */
-    REPORT(1, 0, 0, 0xff, 0x39, 0x32, 0x64, 0, 0); /* usages past the table, and two with no character in it */
+    REPORT(1, 0, 0, 0xff, 0x46, 0x48, 0x65, 0, 0); /* a usage past the table, and three keys the console has no use for */
     EXPECT(typed(""));
     REPORT(1, 0, 0, 0x04);                         /* short: says nothing, and the next is asked for */
     EXPECT(typed("") && S.out[1] != NULL);
@@ -457,7 +465,7 @@ static void test_keyboard(void)
     unplug();
     static const uint8_t none[8];
     EXPECT(g_key_reports == 3 && memcmp(g_now, none, 8) == 0 && g_was[2] == 4 && g_was[3] == 5);
-    EXPECT(logged("usb-hid: usb0-3 removed (19 reports, 13 keys, 6 dropped, 1 errors)\n"));
+    EXPECT(logged("usb-hid: usb0-3 removed (19 reports, 14 keys, 5 dropped, 1 errors)\n"));
 
     /* One that refuses the boot protocol is not driven, and is still let go. */
     SETUP(cfg_keyboard);

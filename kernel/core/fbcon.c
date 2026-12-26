@@ -47,14 +47,9 @@ struct fbcon {
     uint32_t width, height;      /* pixels */
     uint32_t scale;              /* each font pixel is scale x scale screen pixels */
     uint32_t cell_w, cell_h;     /* FONT_WIDTH * scale, FONT_HEIGHT * scale */
-    uint32_t cols, rows;         /* cells */
-    uint32_t cx, cy;             /* cursor, in cells */
+    struct fbcon_screen s;       /* the text, the cursor and the escapes (fbscreen.cee) */
     uint32_t fg, bg;             /* packed pixel values: the default colours */
     uint32_t palette[16];        /* packed: the 16 colours an attribute names */
-    char *text;                  /* cols * rows cells, the screen as characters */
-    uint8_t *attr;               /* cols * rows: each cell's colours (fbcon_esc_attr), after text */
-    struct fbcon_esc esc;        /* the escape sequence being read (fbrules.cee) */
-    uint32_t scroll_rows;        /* cell rows moved by one scroll */
     bool ready;
     /* A driver's surface (fbcon_attach), or NULL for the boot framebuffer. */
     const struct fbcon_surface *surface;
@@ -202,143 +197,30 @@ static FBCON_DRAW void fbcon_draw_glyph(struct fbcon *c, uint32_t col, uint32_t 
     g_stats.glyphs++;
 }
 
-/* Draw every cell from the text shadow. Writes only: reading an uncached
- * framebuffer costs several times what writing it does, so the screen is
- * never a source, only a destination. */
-static FBCON_DRAW void fbcon_draw_repaint(struct fbcon *c)
+/* A cell of the screen's text changed, or the cursor came or went (fbscreen.cee). */
+void fbcon_draw_cell(void *ctx, uint32_t col, uint32_t row, uint32_t ch, uint32_t attr)
 {
-    for (uint32_t i = 0; i < c->rows * c->cols; i++)
-        fbcon_draw_glyph(c, i % c->cols, i / c->cols, (unsigned char)c->text[i], c->attr[i]);
-    g_stats.repaints++;
-}
-
-/*
- * Move the screen up by `scroll_rows` cell rows. The text moves in RAM and
- * the screen is repainted from it, so a scroll costs one screen of writes
- * and no reads.
- *
- * Several rows go at once because a scroll is the expensive operation and
- * its cost does not depend on how far it moves: one row at a time would
- * repaint the screen for every line printed, which on a boot of several
- * hundred lines is most of a gigabyte of bus traffic to draw frames
- * nobody sees. The cost per line falls with the chunk; what it buys is
- * paid for in blank space at the bottom, which the next lines fill.
- * (docs/kernel/diagnostics/testing.md, "Benchmarks".)
- */
-static void scroll(struct fbcon *c)
-{
-    uint32_t n = c->scroll_rows;
-    if (n > c->rows)
-        n = c->rows;
-    size_t keep = (size_t)(c->rows - n) * c->cols;
-
-    memmove(c->text, c->text + (size_t)n * c->cols, keep);
-    memset(c->text + keep, ' ', (size_t)n * c->cols);
-    memmove(c->attr, c->attr + (size_t)n * c->cols, keep);
-    memset(c->attr + keep, fbcon_esc_attr(&c->esc), (size_t)n * c->cols);   /* the erase colours, as a clear's */
-    fbcon_draw_repaint(c);
-    damage(c, 0, c->rows * c->cell_h);
-    g_stats.scrolls++;
-}
-
-static void newline(struct fbcon *c)
-{
-    c->cx = 0;
-    if (c->cy + 1 < c->rows) {
-        c->cy++;
-        return;
-    }
-    scroll(c);
-    c->cy = c->rows - c->scroll_rows;
+    struct fbcon *c = ctx;
+    fbcon_draw_glyph(c, col, row, (unsigned char)ch, (uint8_t)attr);
+    damage(c, row * c->cell_h, (row + 1) * c->cell_h);
 }
 
 static void fbcon_start(struct fbcon *c)
 {
-    c->attr = (uint8_t *)c->text + (size_t)c->cols * c->rows;
-    memset(c->text, ' ', (size_t)c->cols * c->rows);
-    memset(c->attr, 0x07, (size_t)c->cols * c->rows);
-    /* A scroll repaints the screen. With 16-row cells a screen holds few
-     * rows, so it moves a quarter of itself at once rather than the eighth
-     * it moved with 8x8 cells: the same repaints per line of text. */
-    c->scroll_rows = c->rows / 4 ? c->rows / 4 : 1;
+    c->s.ctx = c;
+    fbcon_screen_start(&c->s);
     c->ready = true;
-    fbcon_draw_clear_rows(c, 0, c->rows);
+    fbcon_draw_clear_rows(c, 0, c->s.rows);
     damage(c, 0, c->height);
-}
-
-/* Cells [from, to) of the cursor's row blank, in the colours being written (as the Linux console erases). */
-static void blank(struct fbcon *c, uint32_t from, uint32_t to)
-{
-    for (uint32_t x = from; x < to && x < c->cols; x++) {
-        c->text[c->cy * c->cols + x] = ' ';
-        c->attr[c->cy * c->cols + x] = (uint8_t)fbcon_esc_attr(&c->esc);
-        fbcon_draw_glyph(c, x, c->cy, ' ', c->attr[c->cy * c->cols + x]);
-    }
-    damage(c, c->cy * c->cell_h, (c->cy + 1) * c->cell_h);
-}
-
-static void putc(struct fbcon *c, char ch)
-{
-    unsigned char b = (unsigned char)ch;
-
-    switch (fbcon_esc_feed(&c->esc, b)) {
-    case FBCON_ESC_PUT:
-        break;
-    case FBCON_ESC_CLEAR:   /* in the colours being written; ESC c has reset them */
-        memset(c->text, ' ', (size_t)c->cols * c->rows);
-        memset(c->attr, fbcon_esc_attr(&c->esc), (size_t)c->cols * c->rows);
-        fbcon_draw_repaint(c);
-        damage(c, 0, c->height);
-        c->cx = c->cy = 0;
-        return;
-    case FBCON_ESC_MOVE:
-    case FBCON_ESC_REL:
-        fbcon_esc_place(&c->esc, &c->cx, &c->cy, c->cols, c->rows);
-        return;
-    case FBCON_ESC_ERASE:
-        c->cx = c->cx < c->cols ? c->cx : c->cols - 1;   /* a pending wrap (cx == cols): the last cell, and no wrap */
-        blank(c, c->cx, c->cols);
-        return;
-    default:
-        return;
-    }
-    switch (b) {
-    case '\n':
-        newline(c);
-        return;
-    case '\r':
-        c->cx = 0;
-        return;
-    case '\b':
-        if (c->cx > 0)
-            c->cx--;
-        return;   /* the tty erases by writing "\b \b"; the space does the clearing */
-    case '\t':
-        do {
-            putc(c, ' ');
-        } while ((c->cx % 8) != 0 && c->cx != 0);
-        return;
-    default:
-        break;
-    }
-    if (b < 0x20 && b != 0)
-        return;   /* other control bytes are not drawn */
-
-    if (c->cx >= c->cols)
-        newline(c);
-    c->text[c->cy * c->cols + c->cx] = (char)b;
-    c->attr[c->cy * c->cols + c->cx] = (uint8_t)fbcon_esc_attr(&c->esc);
-    fbcon_draw_glyph(c, c->cx, c->cy, b, c->attr[c->cy * c->cols + c->cx]);
-    damage(c, c->cy * c->cell_h, (c->cy + 1) * c->cell_h);
-    c->cx++;
 }
 
 static void fbcon_put(struct fbcon *c, const char *s, size_t len)
 {
     if (!c->ready)
         return;
-    for (size_t i = 0; i < len; i++)
-        putc(c, s[i]);
+    fbcon_screen_write(&c->s, s, len);
+    g_stats.scrolls += c->s.scrolls;
+    c->s.scrolls = 0;
     g_stats.bytes += len;
     /* No thread will flush during a panic: the surface does it now. */
     if (c->surface != NULL && c->surface->panic_flush != NULL && c->dmg_y0 != c->dmg_y1 &&
@@ -386,7 +268,7 @@ static void replay_log(struct fbcon *c)
     if (buf == NULL)
         return;
     size_t n = fbcon_drop_hidden(buf, klog_copy(buf, KLOG_RING_SIZE - 1), fbcon_log_floor());
-    size_t start = fbcon_tail_start(buf, n, c->rows);
+    size_t start = fbcon_tail_start(buf, n, c->s.rows);
     fbcon_put(c, buf + start, n - start);
     kfree(buf);
 }
@@ -421,14 +303,12 @@ static bool fbcon_setup(struct fbcon *c, const struct bootinfo_framebuffer *fb, 
     c->scale = fbcon_scale(fb->width, fb->height, FBCON_SCALE_MAX);
     c->cell_w = FONT_WIDTH * c->scale;
     c->cell_h = FONT_HEIGHT * c->scale;
-    c->cols = fb->width / c->cell_w;
-    c->rows = fb->height / c->cell_h;
-    c->cx = c->cy = 0;
-    fbcon_esc_reset(&c->esc);
+    c->s.cols = fb->width / c->cell_w;
+    c->s.rows = fb->height / c->cell_h;
     fbcon_palette(fb, c->palette);
     c->fg = c->palette[7];
     c->bg = c->palette[0];
-    if (c->cols == 0 || c->rows == 0) {
+    if (c->s.cols == 0 || c->s.rows == 0) {
         kwarn("fbcon: %ux%u is smaller than one character cell", c->width, c->height);
         return false;
     }
@@ -456,16 +336,16 @@ void fbcon_early_init(void)
     struct fbcon *c = &g_boot_fbcon;
     if (!fbcon_setup(c, fb, (volatile uint8_t *)bootinfo_phys_to_virt(fb->phys)))
         return;
-    if ((size_t)c->cols * c->rows > FBCON_EARLY_CELLS / 2) {
-        c->rows = FBCON_EARLY_CELLS / 2 / c->cols;   /* a very large mode: use the top of it */
-        if (c->rows == 0)
+    if ((size_t)c->s.cols * c->s.rows > FBCON_EARLY_CELLS / 2) {
+        c->s.rows = FBCON_EARLY_CELLS / 2 / c->s.cols;   /* a very large mode: use the top of it */
+        if (c->s.rows == 0)
             return;
     }
-    c->text = g_early_text;
+    c->s.text = g_early_text;
     fbcon_start(c);
     sink_register();
-    kinfo("fbcon: no serial console: the framebuffer is the console from the first line (%ux%u cells)", c->cols,
-          c->rows);
+    kinfo("fbcon: no serial console: the framebuffer is the console from the first line (%ux%u cells)", c->s.cols,
+          c->s.rows);
 }
 
 void fbcon_init(void)
@@ -500,17 +380,17 @@ void fbcon_init(void)
 
     /* The screen as characters. Allocated once, here: the sink itself
      * runs in interrupt and panic context and never allocates. */
-    c->text = kmalloc((size_t)c->cols * c->rows * 2, 0);
-    if (c->text == NULL) {
-        kwarn("fbcon: cannot allocate a %ux%u text buffer", c->cols, c->rows);
+    c->s.text = kmalloc((size_t)c->s.cols * c->s.rows * 2, 0);
+    if (c->s.text == NULL) {
+        kwarn("fbcon: cannot allocate a %ux%u text buffer", c->s.cols, c->s.rows);
         vm_unmap_phys(va);
         return;
     }
     fbcon_start(c);
     replay_log(c);
     sink_register();
-    kinfo("fbcon: %ux%u cells of %ux%u pixels at %p, scrolling %u rows at a time", c->cols, c->rows,
-          c->cell_w, c->cell_h, (void *)(uintptr_t)c->base, c->scroll_rows);
+    kinfo("fbcon: %ux%u cells of %ux%u pixels at %p, scrolling %u rows at a time", c->s.cols, c->s.rows,
+          c->cell_w, c->cell_h, (void *)(uintptr_t)c->base, c->s.scroll_rows);
 }
 
 bool fbcon_present(void)
@@ -545,11 +425,11 @@ bool fbcon_geometry(struct fbcon_geometry *out)
     out->width = g_fb->width;
     out->height = g_fb->height;
     out->scale = g_fb->scale;
-    out->cols = g_fb->cols;
-    out->rows = g_fb->rows;
+    out->cols = g_fb->s.cols;
+    out->rows = g_fb->s.rows;
     out->fg = g_fb->fg;
     out->bg = g_fb->bg;
-    out->scroll_rows = g_fb->scroll_rows;
+    out->scroll_rows = g_fb->s.scroll_rows;
     out->surface = g_fb->surface != NULL;
     console_release(st);
     return true;
@@ -564,36 +444,10 @@ void fbcon_cursor(uint32_t *col, uint32_t *row)
 {
     arch_irq_state_t st = console_hold();
     if (col)
-        *col = g_fb->cx;
+        *col = g_fb->s.cx;
     if (row)
-        *row = g_fb->cy;
+        *row = g_fb->s.cy;
     console_release(st);
-}
-
-/*
- * The screen a switch replaces, onto `c` (just started, blank): its rows
- * through the cursor's and through any below it with text (a program may
- * have moved the cursor up), the newest at the bottom when they do not all
- * fit but the cursor's row kept, each cut or padded to c's width, and the
- * cursor where it was on its row. What a program wrote to the terminal (tty.c writes the sinks, not
- * the log ring) and a line being typed stay on the screen. Not reflowed:
- * a row wider than the new screen loses its end.
- */
-static void carry_text(struct fbcon *c, const struct fbcon *prev)
-{
-    uint32_t used = fbcon_rows_used(prev->text, prev->cols, prev->rows, prev->cy);
-    uint32_t n = used < c->rows ? used : c->rows;
-    uint32_t first = used - n < prev->cy ? used - n : prev->cy;
-    uint32_t w = prev->cols < c->cols ? prev->cols : c->cols;
-    for (uint32_t i = 0; i < n; i++) {
-        memcpy(c->text + (size_t)i * c->cols, prev->text + (size_t)(first + i) * prev->cols, w);
-        memcpy(c->attr + (size_t)i * c->cols, prev->attr + (size_t)(first + i) * prev->cols, w);
-    }
-    c->esc = prev->esc;
-    c->cy = prev->cy - first;
-    c->cx = prev->cx < c->cols ? prev->cx : c->cols;
-    fbcon_draw_repaint(c);
-    damage(c, 0, c->height);
 }
 
 /*
@@ -613,7 +467,7 @@ static bool switch_done(void)
  * A display driver's surface (fbcon.h). The new text buffer is allocated
  * first, in thread context. The new console is built whole in the surface
  * slot not shown and then published (g_fb); the build and the publish are
- * one hold of the console lock, so no line written meanwhile is lost. Those contents are the screen it replaces (carry_text) when
+ * one hold of the console lock, so no line written meanwhile is lost. Those contents are the screen it replaces (fbcon_screen_carry) when
  * fbcon was drawing one, else the log's newest screenful (the ring's lock
  * nests inside the console's): every line is either in that copy or
  * written after the release onto the new surface, and a line put in the
@@ -638,8 +492,8 @@ int fbcon_attach(const struct fbcon_surface *s)
     memset(&next, 0, sizeof(next));
     if (!fbcon_setup(&next, &fb, (volatile uint8_t *)s->base))
         return -EINVAL;
-    next.text = kmalloc((size_t)next.cols * next.rows * 2, 0);
-    if (next.text == NULL)
+    next.s.text = kmalloc((size_t)next.s.cols * next.s.rows * 2, 0);
+    if (next.s.text == NULL)
         return -ENOMEM;
     next.surface = s;
     char *log = kmalloc(KLOG_RING_SIZE, 0);
@@ -648,7 +502,7 @@ int fbcon_attach(const struct fbcon_surface *s)
     if (console_in_panic_mode()) {
         console_release(st);
         kfree(log);
-        kfree(next.text);
+        kfree(next.s.text);
         return -EBUSY;
     }
     struct fbcon *prev = g_fb;
@@ -656,21 +510,21 @@ int fbcon_attach(const struct fbcon_surface *s)
     *n = next;   /* not shown: no writer, in panic mode or not, reads it */
     fbcon_start(n);
     if (prev->ready) {
-        carry_text(n, prev);
+        fbcon_screen_carry(&n->s, &prev->s);
     } else if (log != NULL) {
         /* No screen before: the newest screenful, as fbcon_init shows it. */
         size_t log_len = fbcon_drop_hidden(log, klog_copy(log, KLOG_RING_SIZE - 1), fbcon_log_floor());
-        size_t start = fbcon_tail_start(log, log_len, n->rows);
+        size_t start = fbcon_tail_start(log, log_len, n->s.rows);
         fbcon_put(n, log + start, log_len - start);
     }
     __atomic_store_n(&g_fb, n, __ATOMIC_RELEASE);
     bool panicking = switch_done();
     if (!g_registered)
         sink_register();   /* writers walk the list under this lock */
-    char *old_text = prev->surface != NULL && !panicking ? prev->text : NULL;
-    bool resized = !prev->ready || prev->cols != n->cols || prev->rows != n->rows;
+    char *old_text = prev->surface != NULL && !panicking ? prev->s.text : NULL;
+    bool resized = !prev->ready || prev->s.cols != n->s.cols || prev->s.rows != n->s.rows;
     uint32_t gen = resized ? __atomic_add_fetch(&g_switches, 1, __ATOMIC_RELEASE) : 0;
-    uint32_t cols = n->cols, rows = n->rows, cell_w = n->cell_w, cell_h = n->cell_h, scroll = n->scroll_rows;
+    uint32_t cols = n->s.cols, rows = n->s.rows, cell_w = n->cell_w, cell_h = n->cell_h, scroll = n->s.scroll_rows;
     console_release(st);
     kfree(log);
     kfree(old_text);
@@ -694,11 +548,11 @@ void fbcon_detach(const struct fbcon_surface *s)
         /* The boot framebuffer was not drawn while the surface was: it
          * gets the surface's screen before it is shown again. */
         fbcon_start(c);
-        carry_text(c, prev);
+        fbcon_screen_carry(&c->s, &prev->s);
     }
     __atomic_store_n(&g_fb, c, __ATOMIC_RELEASE);
-    char *old_text = switch_done() ? NULL : prev->text;
-    bool resized = !c->ready || prev->cols != c->cols || prev->rows != c->rows;
+    char *old_text = switch_done() ? NULL : prev->s.text;
+    bool resized = !c->ready || prev->s.cols != c->s.cols || prev->s.rows != c->s.rows;
     uint32_t gen = resized ? __atomic_add_fetch(&g_switches, 1, __ATOMIC_RELEASE) : 0;
     console_release(st);
     kfree(old_text);

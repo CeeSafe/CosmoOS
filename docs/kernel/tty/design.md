@@ -334,8 +334,11 @@ What differs is where its bytes come from and go:
   or `-EAGAIN` non-blocking), `get`/`put`. NULL ops is the console,
   whose output is `console_write`.
 - **Output processing** is a mode now, `OPOST`: a newline goes out as CR
-  LF. A pty applies it; the console's serial sink always did, so the
-  console's bit is reported and changes nothing.
+  LF. A pty applies it. On the console each sink does (the serial ports, the
+  screen), whatever writes; so with the bit off `tty_console_output`
+  (`contty.cee`) writes a vertical tab for a program's newline, which
+  terminals take for a line feed alone. Until 2026-12-24 the bit changed
+  nothing there.
 
 The master's read returns what is queued, blocks when nothing is, and is
 `-EIO` once a slave has been opened and every slave open has closed --
@@ -411,23 +414,49 @@ console object, `/dev/console`, `/dev/tty`, a slave.
 
 ## Where the bytes come from
 
-`tty_input` has three callers now, and they are all the same shape: a
-device driver with a byte in interrupt context.
+`tty_input`'s callers are all the same shape: a device driver with bytes
+in interrupt context.
 
 - `kernel/arch/x86_64/serial.c` and `kernel/arch/aarch64/pl011.c`: a
   UART interrupt, one byte at a time.
-- `drivers/usb/usb_hid.cee`: a USB keyboard's interrupt endpoint, whose
-  eight-byte reports the driver turns into presses and then characters,
-  including the control bytes this line discipline already understands
-  (`^D`, `^U`, backspace). It is a module, which is why `tty_console`
-  and `tty_input` are exported.
+- `drivers/usb/usb_hid.cee`, a USB keyboard's interrupt endpoint, and
+  `kernel/arch/x86_64/i8042.cee`, a PS/2 one, through the console's keys
+  (below).
 
 Nothing above the tty can tell them apart, which is the point: the
 shell blocks in `tty_read` on a machine with a serial cable and on a
 machine with a keyboard, and the same test script drives both. The line
-discipline gained nothing for the keyboard -- no key codes, no modifier
-state, no event queue -- because a keyboard driver's job is to produce
-characters, and everything else it might produce has no consumer (§21).
+discipline knows nothing of the keyboard: no key codes, no modifier state.
+
+### The console's keys
+
+`kernel/tty/contty.cee` stands between the keyboards' drivers and
+`tty_input`. A driver knows keys, as USB HID usages; a program reads bytes.
+What a key sends is what the Linux console's does, so that terminfo's
+`linux` describes this terminal, screen and keys:
+
+| Key | Bytes |
+|---|---|
+| a character's | the US layout's character, with Shift or, for a letter, Caps Lock |
+| with Control | the control character: a letter's place in the alphabet, and those of `@ [ \ ] ^ _` on the keys that have them and on the digits 2 to 8 |
+| with Alt | an ESC, then the character |
+| Enter, Backspace, Shift with Tab | CR, DEL, ESC and a tab |
+| the arrows | `ESC [ A` to `D` |
+| Home, Insert, Delete, End, Page Up, Page Down | `ESC [ 1 ~` to `ESC [ 6 ~` |
+| F1 to F5, F6 to F12, Shift with F1 to F8 | `ESC [ [ A` to `E`, `ESC [ 17 ~` and up |
+| the keypad | digits; with Shift, or Num Lock off, the keys above them |
+
+The modifiers, Caps Lock and Num Lock (on at the start) are one state for all
+keyboards; their lights are not driven. A USB keyboard reports only what is held
+(`console_key_report`), so a timer repeats the last key pressed: after half a
+second, then thirty times a second, until it is let go, another is pressed, the
+keyboard goes or a program takes it (`console_keys_up`). A PS/2 keyboard repeats
+by itself and says only what goes down and up (`console_key`). The bytes go to
+`tty_input` with none of this file's locks held.
+
+On a serial line the terminal at the other end has its own keys. Most send
+`ESC [ H` for Home, which programs that ask terminfo for `linux` do not know;
+`TERM=xterm-256color` in that shell puts it right.
 
 ## Ownership and lifetime
 
@@ -478,7 +507,7 @@ foreground process group with `^C`/`^Z`, and pseudo-terminals, once
 listed here, have shipped (see the sections above). Still open:
 
 - `VTIME` (accepted, not implemented).
-- More producers: PS/2 keyboard (scancode translation lives in the
-  driver, the tty sees bytes), virtio-console receive.
+- More producers: virtio-console receive. Keyboard layouts other than the
+  US one, and the lock keys' lights.
 - Device nodes (`/dev/console`, `/dev/tty`) once the VFS has them; the
   console kobject then becomes the file's backing object.

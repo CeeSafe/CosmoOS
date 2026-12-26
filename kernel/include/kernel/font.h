@@ -5,8 +5,8 @@
  * A glyph is 16 rows of 8 pixels with the leftmost pixel in bit 7, the
  * proportions of a PC or Linux text console: drawn in 7 columns and rows
  * 2 to 14, so the spare column and rows are the spacing between cells.
- * The table covers 0x20..0x7e and ends with a box for every byte the
- * console cannot draw.
+ * The table covers 0x20..0x7e, then the lines and bars (FONT_EXTRA of them,
+ * cells 0x80 and up), and ends with a box for what the console cannot draw.
  */
 
 #ifndef KERNEL_FONT_H
@@ -18,14 +18,17 @@
 #define FONT_HEIGHT 16u
 #define FONT_FIRST  0x20u
 #define FONT_LAST   0x7eu
-#define FONT_GLYPHS (FONT_LAST - FONT_FIRST + 2u)   /* + the replacement box */
+#define FONT_EXTRA  36u
+#define FONT_GLYPHS (FONT_LAST - FONT_FIRST + 1u + FONT_EXTRA + 1u)   /* + the replacement box */
 #define FONT_BOX    (FONT_GLYPHS - 1u)
 
 const uint8_t *font_glyph(unsigned index);   /* FONT_HEIGHT rows (font8x16.cee) */
 
-/* The glyph index for a byte: its own, or the box. */
+/* The glyph index for a cell: its own, or the box. */
 static inline unsigned font_index(unsigned char c)
 {
+    if (c >= 0x80u && c < 0x80u + FONT_EXTRA)
+        return FONT_LAST - FONT_FIRST + 1u + (c - 0x80u);
     return (c >= FONT_FIRST && c <= FONT_LAST) ? (unsigned)(c - FONT_FIRST) : FONT_BOX;
 }
 

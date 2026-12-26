@@ -32,6 +32,13 @@ own face (tools/mkfont.py), ink being any channel above half. It requires:
      read back with the marker and its command still on it (fbcon carries
      the screen across the switch).
 
+  g. in `virtio`, an editor on that screen, from the machine's keyboard:
+     `clear` leaves the prompt on the first row and nothing else; then vi,
+     typed at through QMP, must put on the screen, with the cursor where it
+     belongs, and in the file what the arrows, Home, End, Delete, Caps Lock
+     and a key held down make of three lines (docs/kernel/tty/design.md,
+     "The console's keys").
+
 With --panic-image (a CRASH_TEST=1 image; x86-64, where QEMU_DEBUG_EXIT=0
 leaves the exit device out so a panic halts with QEMU running):
 
@@ -75,6 +82,11 @@ def load_face():
     for code, _, rows in mkfont.table(mkfont.parse()):
         if code is not None:
             face[tuple(rows)] = chr(code)
+    # The cursor's cell, and reverse video: the same characters, inverted. A
+    # space's is the full block, which nothing here draws.
+    for rows, ch in list(face.items()):
+        if ord(ch) < 0x80:
+            face[tuple(r ^ 0xff for r in rows)] = ch
     return face
 
 
@@ -367,6 +379,8 @@ def check_shape(args, face, shape, want_w, want_h, results):
                        f"the marker at row {at} under its command, and on the serial console")
         if shape == "virtio":
             check_colour(b, sock, shot, face, want_w, want_h, scale, results)
+            check_editor(b, sock, shot, face, want_w, want_h, scale, results)
+            b.run(f"echo '{marker}'")   # the editor's `clear` took it away
             check_resize(args, face, b, sock, vnc, want_w, want_h, marker, results)
         rc = b.finish()
         if rc != install_test.EXIT_SUCCESS:
@@ -409,6 +423,70 @@ def check_colour(b, sock, shot, face, w, h, scale, results):
         raise Fail(f"colour: 'grey' after the reset is drawn in {sorted(grey)}, not grey")
     results.append(f"colour: ESC [ 1 ; 31 m drew 'RED' in {sorted(red)[0]} and ESC [ 0 m the next word in "
                    f"{sorted(grey)[0]}, at row {row}, the escapes themselves drawing nothing")
+
+
+def press(sock, *keys, held=60):
+    """Keys on the machine's keyboard, each pressed and let go: QEMU's names
+    for them, or `shift-` before one."""
+    for key in keys:
+        names = key.split("-", 1) if key.startswith("shift-") else [key]
+        qmp(sock, "send-key", {"keys": [{"type": "qcode", "data": k} for k in names], "hold-time": held})
+        time.sleep(held / 1000 + 0.06)   # the release, and a guest that polls behind it
+
+
+def write_keys(text):
+    names = {" ": "spc", "/": "slash", ".": "dot", ":": "shift-semicolon", "!": "shift-1", "\n": "ret"}
+    return [names.get(c, c) for c in text]
+
+
+def check_editor(b, sock, shot, face, w, h, scale, results):
+    """g: `clear`, then vi from the keyboard."""
+    rows = h // (16 * scale)
+
+    def wait(shown, what):
+        lines = screen_until(sock, shot, face, w, h, scale, shown, budget=30.0)
+        if not shown(lines):
+            raise Fail(f"editor: {what}; the screen's rows:\n" + "\n".join(ln for ln in lines if ln))
+        return lines
+
+    b.run("clear")
+    lines = wait(lambda ls: ls[0].startswith(("cosmo$", "/ #", "#")) and not any(ls[1:]), "`clear` left something")
+    prompt = lines[0]
+    press(sock, *write_keys("vi /tmp/keys\n"))
+    wait(lambda ls: ls[1] == "~" and ls[rows - 2] == "~" and "/tmp/keys" in ls[rows - 1], "vi did not draw its screen")
+    press(sock, *write_keys("ione\ntwo\ntree"))
+    press(sock, "left", "left", "left", "h")
+    press(sock, "up", "home", *write_keys("2 "), "end", *write_keys("!"))
+    press(sock, "up", "home", "delete", "caps_lock", "a", "caps_lock", "b")
+    press(sock, "x", held=1200)
+    want = re.compile(r"^Ab(x+)ne$")
+    lines = wait(lambda ls: want.match(ls[0]) and ls[1] == "2 two!" and ls[2] == "three" and ls[3] == "~", "vi shows other text")
+    # The guest may be behind: the key has been let go here, and its last repeats are still to be drawn.
+    while True:
+        time.sleep(1)
+        before, lines = lines, screen(sock, shot, face, w, h, scale)
+        if lines == before:
+            break
+    held = len(want.match(lines[0]).group(1))
+    # Half a second, then about thirty a second: twenty or so. The machine is emulated on a shared one: a few will do.
+    if not 4 <= held <= 40:
+        raise Fail(f"editor: a key held for 1.2 s made {held} characters")
+    _, _, px = read_ppm(shot)
+    cw, ch = 8 * scale, 16 * scale
+    # Every character's top left pixel is blank, so it is lit in a cell drawn inverted and in no other.
+    lit = [(c, r) for r in range(4) for c in range(w // cw) if max(px[(r * ch * w + c * cw) * 3:][:3]) > 0x80]
+    if lit != [(held + 2, 0)]:
+        raise Fail(f"editor: the cursor is at {lit}, not in column {held + 2} of the first row")
+    press(sock, "esc")
+    time.sleep(0.5)
+    press(sock, *write_keys(":wq\n"))
+    wait(lambda ls: ls[rows - 1].startswith(prompt.split()[0]), "no prompt after vi")
+    b.wait_prompt("vi")
+    out = b.run("cat /tmp/keys")
+    need(out, rf"^Ab{'x' * held}ne\r?\n2 two!\r?\nthree\r?$", "the file that vi wrote")
+    results.append(f"editor: `clear` left the prompt alone; vi, typed at on the machine's keyboard, drew {rows} rows and wrote what "
+                   f"the arrows, Home, End, Delete, Caps Lock and a held key ({held} characters in 1.2 s) made of three lines, the "
+                   "cursor after the last one typed")
 
 
 def check_resize(args, face, b, sock, vnc, w0, h0, marker, results):

@@ -1,0 +1,424 @@
+// contty.cee - The console terminal's keyboard and its output (docs/kernel/tty/design.md, "The console's keys").
+//
+// A keyboard's driver knows keys, as USB HID usages, and what is held; the console's programs read bytes. What a key
+// sends is the Linux console's, so that `TERM=linux` describes this terminal: a character of the US layout, a control
+// character, or an escape sequence for a key that has none (the arrows, Home, the function keys). USB keyboards
+// (drivers/usb/usb_hid.cee) and PS/2 ones (kernel/arch/x86_64/i8042.cee) share all of it, Caps Lock's state too.
+//
+// A key held down repeats. A PS/2 keyboard does that itself; a USB one says only what is held, so a timer here repeats
+// its last key, half a second after the press and then thirty times a second.
+//
+// Context: interrupts and threads. The bytes go to tty_input with no lock of this file's held.
+
+@header("kernel/console.h", "kernel/selftest.h", "kernel/timer.h", "kernel/tty.h")
+extern "C" {
+    struct tty {
+        flags: u32;
+    }
+    struct timer;
+    @effects()
+    fn tty_console() -> *mut tty;
+    @effects()
+    fn tty_input(t: *mut tty, bytes: *u8, n: usize);
+    @effects()
+    fn console_write(s: *CChar, n: usize);
+    @effects()
+    fn timer_setup(t: *mut timer, run: extern "C" fn(*mut timer, *mut void), arg: *mut void);
+    @effects()
+    fn timer_start(t: *mut timer, delay: u64);
+    @effects()
+    fn timer_cancel(t: *mut timer) -> bool;
+    @effects()
+    fn clock_now_ns() -> u64;
+    @cvalue("TTY_OPOST")
+    const TTY_OPOST: u32 = 16;
+}
+
+// ---- What a key sends ----
+
+// A boot report's modifiers: bit n is usage 0xe0 + n, left Control, Shift, Alt and GUI, then the right ones.
+const CTRL: u8 = 0x11;
+const SHIFT: u8 = 0x22;
+const ALT: u8 = 0x44;
+
+const USAGE_A: u8 = 0x04;
+const USAGE_Z: u8 = 0x1d;
+const USAGE_ENTER: u8 = 0x28;
+const USAGE_BACKSPACE: u8 = 0x2a;
+const USAGE_TAB: u8 = 0x2b;
+const USAGE_SPACE: u8 = 0x2c;
+const USAGE_CAPS_LOCK: u8 = 0x39;
+const USAGE_F1: u8 = 0x3a;
+const USAGE_F12: u8 = 0x45;
+const USAGE_INSERT: u8 = 0x49;
+const USAGE_NUM_LOCK: u8 = 0x53;
+const USAGE_KEYPAD: u8 = 0x54;
+const USAGE_KEYPAD_1: u8 = 0x59;
+const USAGE_KEYPAD_DOT: u8 = 0x63;
+const USAGE_102ND: u8 = 0x64;
+const USAGE_LEFT_CTRL: u8 = 0xe0;
+
+const ESC: u8 = 27;
+const DEL: u8 = 127;
+
+// Usages 0x00-0x38 (HID Usage Tables 10) as a US layout's characters, plain and shifted. 0: none, or a key of its own.
+const PLAIN: [u8; 57] = [
+    0, 0, 0, 0, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c,             // 00-0f
+    0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x31, 0x32, // 10-1f
+    0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x0d, 0x1b, 0x7f, 0x09, 0x20, 0x2d, 0x3d, 0x5b, // 20-2f
+    0x5d, 0x5c, 0x5c, 0x3b, 0x27, 0x60, 0x2c, 0x2e, 0x2f,                                           // 30-38
+];
+const SHIFTED: [u8; 57] = [
+    0, 0, 0, 0, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c,             // 00-0f
+    0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x21, 0x40, // 10-1f
+    0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x0d, 0x1b, 0x7f, 0x09, 0x20, 0x5f, 0x2b, 0x7b, // 20-2f
+    0x7d, 0x7c, 0x7c, 0x3a, 0x22, 0x7e, 0x3c, 0x3e, 0x3f,                                           // 30-38
+];
+/// F6 to F20 as `ESC [ n ~`; F13 to F20 are F1 to F8 with Shift.
+const FUNCTION: [u8; 15] = [17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34];
+/// Insert, Home, Page Up, Delete, End and Page Down (usages 0x49 to 0x4e) as `ESC [ n ~`.
+const EDITING: [u8; 6] = [2, 1, 5, 3, 4, 6];
+/// The keypad's keys without Num Lock, 1 to 9, 0 and the point: the usages of the keys above them, and none for the 5.
+const KEYPAD_OFF: [u8; 11] = [0x4d, 0x51, 0x4e, 0x50, 0, 0x4f, 0x4a, 0x52, 0x4b, 0x49, 0x4c];
+
+/// What a key sends: at most six bytes.
+struct Bytes {
+    b: [u8; 8];
+    n: usize;
+}
+
+fn none() -> Bytes => Bytes { b: [0; 8], n: 0 };
+
+fn add(o: borrow mut Bytes, c: u8) {
+    if (o.n < o.b.length) {
+        o.b[o.n] = c;
+        o.n += 1;
+    }
+}
+
+/// `ESC [ n ~`.
+fn numbered(n: u8) -> Bytes {
+    var o = none();
+    add(mut o, ESC);
+    add(mut o, 91);
+    if (n >= 10) {
+        add(mut o, 48 + n / 10);
+    }
+    add(mut o, 48 + n % 10);
+    add(mut o, 126);
+    return o;
+}
+
+/// `ESC [ c`, or `ESC [ [ c` for F1 to F5.
+fn lettered(c: u8, twice: bool) -> Bytes {
+    var o = none();
+    add(mut o, ESC);
+    add(mut o, 91);
+    if (twice) {
+        add(mut o, 91);
+    }
+    add(mut o, c);
+    return o;
+}
+
+/// The control character of a key with Control held, or -1 for none. A letter's is its place in the alphabet; the digits
+/// 2 to 8 have those of `@ [ \ ] ^ _` and Delete, as on every terminal since the VT220.
+fn control(usage: u8) -> i32 {
+    if (usage >= USAGE_A && usage <= USAGE_Z) {
+        return (usage - USAGE_A) as i32 + 1;
+    }
+    return match (usage) {
+        0x1f => 0,
+        0x20 => 27,
+        0x21 => 28,
+        0x22 => 29,
+        0x23 => 30,
+        0x24 => 31,
+        0x25 => 127,
+        0x28 => 13,
+        0x29 => 27,
+        0x2a => 8,
+        0x2b => 9,
+        0x2c => 0,
+        0x2d => 31,
+        0x2f => 27,
+        0x30 => 29,
+        0x31 => 28,
+        0x32 => 28,
+        0x38 => 31,
+        _ => -1,
+    };
+}
+
+/// The bytes of a key pressed with `mods` held: none for a key the console has no use for.
+fn bytesOf(usage: u8, mods: u8, caps: bool, num: bool) -> Bytes {
+    let shift = (mods & SHIFT) != 0;
+    var c: i32 = -1;
+    if ((usage as usize) < PLAIN.length) {
+        if ((mods & CTRL) != 0) {
+            c = control(usage);
+        } else {
+            let upper = shift != (caps && usage >= USAGE_A && usage <= USAGE_Z);
+            let v = if (upper) SHIFTED[usage as usize] else PLAIN[usage as usize];
+            c = if (v == 0) -1 else v as i32;
+        }
+    } else if (usage == USAGE_102ND) {
+        c = if ((mods & CTRL) != 0) -1 else if (shift) 0x3e else 0x3c; // the key beside the left Shift: `<` and `>`
+    } else if (usage >= USAGE_KEYPAD && usage < USAGE_KEYPAD_1) {
+        c = match (usage) {
+            0x54 => 0x2f,
+            0x55 => 0x2a,
+            0x56 => 0x2d,
+            0x57 => 0x2b,
+            _ => 0x0d,
+        };
+    } else if (usage >= USAGE_KEYPAD_1 && usage <= USAGE_KEYPAD_DOT) {
+        let i = usage - USAGE_KEYPAD_1; // 1 to 9, 0, the point
+        if (num == shift) {
+            return if (KEYPAD_OFF[i as usize] == 0) lettered(71, false) else bytesOf(KEYPAD_OFF[i as usize], mods, caps, num);
+        }
+        c = if (i < 9) 0x31 + i as i32 else if (i == 9) 0x30 else 0x2e;
+    } else if (usage >= USAGE_F1 && usage <= USAGE_F12) {
+        let f = (usage - USAGE_F1) as usize + (if (shift) 12 as usize else 0);
+        if (f < 5) {
+            return lettered(65 + (usage - USAGE_F1), true);
+        }
+        return if (f - 5 < FUNCTION.length) numbered(FUNCTION[f - 5]) else none();
+    } else if (usage >= USAGE_INSERT && (usage - USAGE_INSERT) as usize < EDITING.length) {
+        return numbered(EDITING[(usage - USAGE_INSERT) as usize]);
+    } else if (usage >= 0x4f && usage <= 0x52) {
+        return lettered(match (usage) { // right, left, down, up
+            0x4f => 67,
+            0x50 => 68,
+            0x51 => 66,
+            _ => 65,
+        }, false);
+    }
+    var o = none();
+    if (c < 0) {
+        return o;
+    }
+    // Alt is an ESC before the character, and so is Shift before a tab (terminfo's kcbt for `linux`).
+    if ((mods & ALT) != 0 || usage == USAGE_TAB && shift) {
+        add(mut o, ESC);
+    }
+    add(mut o, truncate<u8>(c));
+    return o;
+}
+
+// ---- The keyboards' state ----
+
+const REPEAT_AFTER_NS: u64 = 500000000;
+const REPEAT_EVERY_NS: u64 = 33000000;
+
+struct Keys {
+    caps: bool;
+    num: bool;
+    /// The lock keys held, which a PS/2 keyboard's own repeat would switch to and fro: bit 0 Caps Lock, bit 1 Num Lock.
+    held: u8;
+    /// What a PS/2 keyboard's modifier keys are: it says only what goes down and up.
+    mods: u8;
+    /// The USB key that repeats, 0 for none, the modifiers of the last report, and when it is next due.
+    repeats: u8;
+    usbMods: u8;
+    due: u64;
+    ready: bool;
+    /// The self-test types at machines so slow that a key pressed and let go is held for half a second.
+    still: bool;
+}
+
+static KEYS: IrqSpinLock<Keys> = IrqSpinLock<Keys>.constant("console-keys\0".ptr as *CChar, Keys {
+    caps: false,
+    num: true,
+    held: 0,
+    mods: 0,
+    repeats: 0,
+    usbMods: 0,
+    due: 0,
+    ready: false,
+    still: false,
+});
+static mut REPEAT: timer = timer {}; // C state, zero-filled; set up once and then started and cancelled, all under KEYS' lock
+
+/// Safety: tty_input copies the bytes; the console's terminal is static.
+fn send(o: borrow Bytes) {
+    if (o.n > 0) {
+        unsafe { tty_input(tty_console(), borrow o.b as *[u8; 8] as *u8, o.n); }
+    }
+}
+
+/// A lock key pressed: its state changes. False for any other key.
+fn lockKey(k: borrow mut Keys, usage: u8) -> bool {
+    let bit: u8 = if (usage == USAGE_CAPS_LOCK) 1 else if (usage == USAGE_NUM_LOCK) 2 else 0;
+    if (bit == 0) {
+        return false;
+    }
+    if ((k.held & bit) == 0) {
+        if (bit == 1) {
+            k.caps = !k.caps;
+        } else {
+            k.num = !k.num;
+        }
+    }
+    return true;
+}
+
+/// The timer's: the key still held once more. One that came too late, after another press or the key's release, finds
+/// that nothing is due.
+/// Safety: REPEAT's callback, in interrupt context on the CPU that started it.
+@callback
+@context(irq)
+fn again(t: *mut timer, arg: *mut void) {
+    var o = none();
+    {
+        var guard = KEYS.lock();
+        let k = guard.data();
+        let now = unsafe { clock_now_ns() };
+        if (k.repeats == 0 || now < k.due) {
+            return;
+        }
+        o = bytesOf(k.repeats, k.usbMods, k.caps, k.num);
+        k.due = now + REPEAT_EVERY_NS;
+        unsafe { timer_start(borrow mut REPEAT as *mut timer, REPEAT_EVERY_NS); }
+    }
+    send(borrow o);
+}
+
+/// Key `usage` repeats from now on, or none for 0.
+/// Safety: the lock is held, so the timer is neither set up, started nor cancelled by anything else.
+@context(irq)
+fn repeat(k: borrow mut Keys, usage: u8) {
+    unsafe {
+        let t = borrow mut REPEAT as *mut timer;
+        if (!k.ready) {
+            timer_setup(t, again, 0 as *mut void);
+            k.ready = true;
+        }
+        let _ = timer_cancel(t);
+        k.repeats = usage;
+        if (usage != 0) {
+            k.due = clock_now_ns() + REPEAT_AFTER_NS;
+            timer_start(t, REPEAT_AFTER_NS);
+        }
+    }
+}
+
+/// A PS/2 key went down or up (tty.h).
+@export("console_key")
+@context(irq)
+fn consoleKey(usage: u8, down: bool) {
+    var o = none();
+    {
+        var guard = KEYS.lock();
+        let k = guard.data();
+        if (usage >= USAGE_LEFT_CTRL && usage < USAGE_LEFT_CTRL + 8) {
+            let bit = (1 as u8) << (usage - USAGE_LEFT_CTRL);
+            k.mods = if (down) k.mods | bit else k.mods & ~bit;
+            return;
+        }
+        if (usage == USAGE_CAPS_LOCK || usage == USAGE_NUM_LOCK) {
+            let bit: u8 = if (usage == USAGE_CAPS_LOCK) 1 else 2;
+            if (down) {
+                let _ = lockKey(k, usage);
+                k.held |= bit;
+            } else {
+                k.held &= ~bit;
+            }
+            return;
+        }
+        if (!down) {
+            return;
+        }
+        o = bytesOf(usage, k.mods, k.caps, k.num);
+    }
+    send(borrow o);
+}
+
+/// A USB keyboard's boot report after the one before it, both eight bytes (tty.h): the presses that sent something, and
+/// in the second byte those the console has no use for.
+/// Safety: tty.h's contract: `now` and `last` are eight readable bytes each.
+@export("console_key_report")
+@context(irq)
+unsafe fn consoleReport(now: *u8, last: *u8) -> u32 {
+    let n = Slice.fromRaw(now, 8);
+    let l = Slice.fromRaw(last, 8);
+    var sent: u32 = 0;
+    var unused: u32 = 0;
+    for (i in 2..8usize) {
+        let usage = n[i];
+        // 0 is no key; 1 to 3 are errors, such as more keys held than the report can say.
+        if (usage <= 3 || l[2..8].indexOfByte(usage) != null) {
+            continue;
+        }
+        var o = none();
+        {
+            var guard = KEYS.lock();
+            let k = guard.data();
+            if (lockKey(k, usage)) {
+                continue;
+            }
+            k.usbMods = n[0];
+            o = bytesOf(usage, n[0], k.caps, k.num);
+            if (o.n > 0 && !k.still) {
+                repeat(k, usage);
+            }
+        }
+        send(borrow o);
+        if (o.n > 0) { sent += 1; } else { unused += 1; }
+    }
+    var guard = KEYS.lock();
+    let k = guard.data();
+    k.usbMods = n[0];
+    if (k.repeats != 0 && n[2..8].indexOfByte(k.repeats) == null) {
+        repeat(k, 0);
+    }
+    return sent | unused << 8;
+}
+
+/// No USB key is held any more, as far as the console knows: the keyboard is gone, or a program has it (tty.h).
+@export("console_keys_up")
+@context(irq)
+fn keysUp() {
+    var guard = KEYS.lock();
+    let k = guard.data();
+    if (k.repeats != 0) {
+        repeat(k, 0);
+    }
+}
+
+/// The self-test's: no repeats while it types (tty.h).
+@export("console_keys_still")
+@context(irq)
+fn keysStill(still: bool) {
+    var guard = KEYS.lock();
+    let k = guard.data();
+    k.still = still;
+    if (still && k.repeats != 0) {
+        repeat(k, 0);
+    }
+}
+
+// ---- What is written to the console ----
+
+/// A program's output to the console's sinks, each of which takes a new line for a carriage return and a line feed. With
+/// the output processing off, a new line moves down and nothing more, which a line's end cannot say to them: it goes out
+/// as a vertical tab, which every terminal, the screen's too, takes for the line feed alone.
+/// Safety: tty.h's contract: `t` is the console's terminal and `text` `n` readable bytes.
+@export("tty_console_output")
+unsafe fn output(t: *mut tty, text: *CChar, n: usize) {
+    if (((borrow Ptr.toBorrow(t).flags as *u32).readVolatile() & TTY_OPOST) != 0) {
+        console_write(text, n);
+        return;
+    }
+    let bytes = Slice.fromRaw(text as *u8, n);
+    var part: [u8; 128] = [0; 128];
+    var at: usize = 0;
+    while (at < n) {
+        let len = if (n - at < part.length) n - at else part.length;
+        for (i in 0..len) {
+            part[i] = if (bytes[at + i] == 10) 11 else bytes[at + i];
+        }
+        console_write(borrow part as *[u8; 128] as *CChar, len);
+        at += len;
+    }
+}

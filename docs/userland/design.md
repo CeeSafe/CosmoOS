@@ -175,7 +175,8 @@ shell script init runs with BusyBox ash (`/bin/sh /sbin/cosmo-console`:
 init's spawn takes a program, not a script) in place of the console shell
 when it exists (the console shell, `/etc/console-shell` or
 `/bin/cosmo-sh`, still runs `/etc/rc`). It leads the console's session as the shell did, with the
-same environment.
+same environment and `TERM=linux`, which is what the machine's screen and keyboard are
+(docs/kernel/diagnostics/design.md, "The screen as a terminal").
 
 - **The live system** (the root is in memory, not cosmofs): the welcome
   screen (`/bin/cosmo-welcome`), then `exec` of the console shell, as
@@ -196,7 +197,7 @@ and shows the welcome screen. `/bin/cosmo-welcome` clears the screen and
 prints the CosmoOS logo with the machine's facts beside it, each read
 from what any user may read (`uname`, `/proc`, `stty`, `ip`, `pkg`), in
 colour on a framebuffer console (docs/kernel/diagnostics/design.md,
-"Colours and escapes").
+"The screen as a terminal").
 
 Logging out (`exit`) brings the login screen back, so it no longer ends
 the boot: `poweroff` does (init's SIGUSR2), from any shell that holds

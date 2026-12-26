@@ -1,0 +1,966 @@
+// fbscreen.cee - The framebuffer console's screen: what the bytes written to it do to a grid of characters
+// (docs/kernel/diagnostics/design.md, "The screen as a terminal"). fbcon.c owns the pixels, the sink and the surfaces;
+// this owns the text, the colours, the cursor and the escape sequences, and asks fbcon.c to draw each cell it changes.
+//
+// It is the Linux console's terminal, `TERM=linux`, as far as programs use it: colours and reverse video, the cursor
+// placed, moved, saved and hidden, the screen and the line erased in every direction, characters and lines inserted and
+// deleted, a scrolling region, line drawing (the VT100's graphics set, and UTF-8), and tabs that move over text.
+// A sequence it does not obey is read whole and draws nothing.
+//
+// A change is made cell by cell, and a cell that already shows what it should is not drawn again: the screen is slow
+// memory that is only ever written (docs/kernel/diagnostics/testing.md, "Benchmarks"), and a scroll by one line, which
+// an editor makes for every line it moves, then costs the characters that differ.
+//
+// Context: any, the panic's included. No lock (the console's is held, or there is none any more), no allocation, bounded.
+
+@header("kernel/fbcon.h", "kernel/font.h", "kernel/selftest.h", "kernel/tty.h")
+extern "C" {
+    /// fbcon.h's; every field is this file's, but for the first five, which fbcon.c sets once.
+    struct fbcon_screen {
+        text: *mut CChar;
+        cols: u32;
+        rows: u32;
+        scroll_rows: u32;
+        ctx: *mut void;
+        cx: u32;
+        cy: u32;
+        top: u32;
+        bottom: u32;
+        state: u32;
+        count: u32;
+        p: [u32; 16];
+        fg: u32;
+        bg: u32;
+        flags: u32;
+        g0: u32;
+        g1: u32;
+        shift: u32;
+        need: u32;
+        point: u32;
+        least: u32;
+        saved: [u32; 7];
+        shown: u32;
+        scrolls: u32;
+    }
+    /// fbcon.c: the cell's glyph onto the pixels.
+    @effects()
+    fn fbcon_draw_cell(ctx: *mut void, col: u32, row: u32, ch: u32, attr: u32);
+    /// font8x16.cee: the cell a code point is kept as.
+    @effects()
+    fn font_cell(cp: u32) -> u32;
+    struct tty {
+        flags: u32;
+        name: *CChar;
+    }
+    @effects()
+    fn tty_console() -> *mut tty;
+    @cvalue("TTY_ICANON")
+    const TTY_ICANON: u32 = 4;
+}
+
+const SPACE: u8 = 32;
+/// The cell for what there is no glyph of (tools/mkfont.py's BOX_CELL).
+const BOX: u32 = 0x7f;
+const DEFAULT_FG: u32 = 7;
+const DEFAULT_BG: u32 = 0;
+/// Light grey on black.
+const PLAIN: u8 = 0x07;
+
+// `flags`: the attributes, as SGR sets them, and the modes.
+const BOLD: u32 = 1;
+const DIM: u32 = 2;
+const UNDERLINE: u32 = 4;
+const REVERSE: u32 = 8;
+const ATTRIBUTES: u32 = 15;
+const HIDDEN: u32 = 16; // no cursor (`ESC [ ? 25 l`)
+const NO_WRAP: u32 = 32; // the last column is written over (`ESC [ ? 7 l`)
+const INSERT: u32 = 64; // a character moves the rest of its line right (`ESC [ 4 h`)
+
+// The parser's states.
+const GROUND: u32 = 0;
+const ESCAPE: u32 = 1;
+const CSI: u32 = 2;
+/// A CSI sequence that began with `?`: the modes, of which three are obeyed.
+const CSI_PRIVATE: u32 = 3;
+/// A CSI sequence with another private byte, or an intermediate one (`ESC [ > 4 ; 1 m`): read to its final byte and not
+/// obeyed, whatever that byte means without them.
+const CSI_SKIP: u32 = 4;
+/// ESC and an intermediate byte, which chooses a character set (`ESC ( B`): read to the byte that ends it.
+const ESC_G0: u32 = 5;
+const ESC_G1: u32 = 6;
+const ESC_INTER: u32 = 7;
+/// A control string (`ESC ] 0 ; title BEL`, and DCS, SOS, PM, APC): read to its BEL or its ST (`ESC \`).
+const STRING: u32 = 8;
+/// ESC in a control string: `\` ends the string; any other byte goes on as the byte after an ESC.
+const STRING_ESC: u32 = 9;
+/// A parameter's ceiling: larger numbers saturate rather than wrap.
+const PARAM_MAX: u32 = 9999;
+
+// ---- Cells ----
+
+fn cellsOf(s: borrow fbcon_screen) -> usize => s.cols as usize * s.rows as usize;
+
+/// The character cell (x, y) holds.
+/// Safety: the screen's memory is `cols` * `rows` characters and then as many colours (fbcon.h).
+fn charAt(s: borrow fbcon_screen, x: u32, y: u32) -> u8 {
+    let i = y as usize * s.cols as usize + x as usize;
+    return if (i < cellsOf(s)) unsafe { (s.text as *u8).add(i).read() } else SPACE;
+}
+
+/// Its colours: the foreground in the low half, the background in the high one.
+/// Safety: as charAt.
+fn colourAt(s: borrow fbcon_screen, x: u32, y: u32) -> u8 {
+    let i = y as usize * s.cols as usize + x as usize;
+    return if (i < cellsOf(s)) unsafe { (s.text as *u8).add(cellsOf(s) + i).read() } else PLAIN;
+}
+
+/// Safety: `ctx` is fbcon.c's own, or null for a screen nobody sees (the self-test's).
+fn draw(s: borrow fbcon_screen, x: u32, y: u32, ch: u8, colour: u8) {
+    if (!s.ctx.isNull()) {
+        unsafe { fbcon_draw_cell(s.ctx, x, y, ch as u32, colour as u32); }
+    }
+}
+
+/// Cell (x, y) becomes `ch` in `colour`, drawn if that is news.
+/// Safety: as charAt.
+fn put(s: borrow fbcon_screen, x: u32, y: u32, ch: u8, colour: u8) {
+    let n = cellsOf(s);
+    let i = y as usize * s.cols as usize + x as usize;
+    if (i >= n) {
+        return;
+    }
+    unsafe {
+        let c = (s.text as *mut u8).add(i);
+        let a = (s.text as *mut u8).add(n + i);
+        if (c.read() == ch && a.read() == colour) {
+            return;
+        }
+        c.write(ch);
+        a.write(colour);
+        draw(s, x, y, ch, colour);
+    }
+}
+
+fn least(a: u32, b: u32) -> u32 => if (a < b) a else b;
+
+/// Cells [from, to) of row `y` blank, in the colours being written, as the Linux console erases.
+fn blank(s: borrow fbcon_screen, y: u32, from: u32, to: u32) {
+    let colour = eraseColour(s);
+    for (x in from..least(to, s.cols)) {
+        put(s, x, y, SPACE, colour);
+    }
+}
+
+fn blankRows(s: borrow fbcon_screen, from: u32, to: u32) {
+    for (y in from..least(to, s.rows)) {
+        blank(s, y, 0, s.cols);
+    }
+}
+
+/// The rows [top, bottom) move up by `n`, and the `n` at the bottom are blank.
+fn rowsUp(s: borrow fbcon_screen, top: u32, bottom: u32, n: u32) {
+    if (top >= bottom || bottom > s.rows) {
+        return;
+    }
+    let by = least(n, bottom - top);
+    for (y in top..bottom - by) {
+        for (x in 0..s.cols) {
+            put(s, x, y, charAt(s, x, y + by), colourAt(s, x, y + by));
+        }
+    }
+    blankRows(s, bottom - by, bottom);
+}
+
+/// The rows [top, bottom) move down by `n`, and the `n` at the top are blank.
+fn rowsDown(s: borrow fbcon_screen, top: u32, bottom: u32, n: u32) {
+    if (top >= bottom || bottom > s.rows) {
+        return;
+    }
+    let by = least(n, bottom - top);
+    var y = bottom;
+    while (y > top + by) {
+        y -= 1;
+        for (x in 0..s.cols) {
+            put(s, x, y, charAt(s, x, y - by), colourAt(s, x, y - by));
+        }
+    }
+    blankRows(s, top, top + by);
+}
+
+/// The rest of row `y` from `x` moves right by `n`: what passes the edge is gone, and the gap is blank.
+fn cellsRight(s: borrow fbcon_screen, x: u32, y: u32, n: u32) {
+    let by = least(n, s.cols - x);
+    var i = s.cols;
+    while (i > x + by) {
+        i -= 1;
+        put(s, i, y, charAt(s, i - by, y), colourAt(s, i - by, y));
+    }
+    blank(s, y, x, x + by);
+}
+
+/// `n` cells of row `y` go from `x` on, and the rest moves left over them.
+fn cellsLeft(s: borrow fbcon_screen, x: u32, y: u32, n: u32) {
+    let by = least(n, s.cols - x);
+    for (i in x..s.cols - by) {
+        put(s, i, y, charAt(s, i + by, y), colourAt(s, i + by, y));
+    }
+    blank(s, y, s.cols - by, s.cols);
+}
+
+// ---- Colours ----
+
+/// The colours an erased cell takes: those being written, but for reverse video's exchange.
+fn eraseColour(s: borrow fbcon_screen) -> u8 => truncate<u8>((s.fg & 15) | (s.bg & 15) << 4);
+
+/// The colours a character is written in. Bold is the bright version of the eight colours; a dim or an underlined
+/// character, which this face has no other way to show, is dark grey or cyan unless it has a colour of its raw, as on the
+/// Linux console.
+fn colour(s: borrow fbcon_screen) -> u8 {
+    var fg = s.fg & 15;
+    let bg = s.bg & 15;
+    if (fg == DEFAULT_FG && (s.flags & UNDERLINE) != 0) {
+        fg = 6;
+    }
+    if (fg == DEFAULT_FG && (s.flags & DIM) != 0) {
+        fg = 8;
+    }
+    if ((s.flags & BOLD) != 0 && fg < 8) {
+        fg += 8;
+    }
+    if ((s.flags & REVERSE) != 0) {
+        return truncate<u8>(bg | (s.fg & 15) << 4);
+    }
+    return truncate<u8>(fg | bg << 4);
+}
+
+/// The nearest of the sixteen colours to an eight-bit red, green and blue.
+fn nearest(r: u32, g: u32, b: u32) -> u32 {
+    let most = if (r > g) (if (r > b) r else b) else if (g > b) g else b;
+    let low = least(least(r, g), b);
+    if (most - low < 0x20) {
+        return if (most < 0x30) 0 else if (most < 0x90) 8 else if (most < 0xe0) 7 else 15;
+    }
+    let half = most / 2;
+    let hue = (if (r > half) 1 as u32 else 0) + (if (g > half) 2 as u32 else 0) + (if (b > half) 4 as u32 else 0);
+    return if (most >= 0xd0) hue + 8 else hue;
+}
+
+/// Colour `n` of a terminal's 256: the sixteen, a cube of six levels each way, and 24 greys.
+fn ofPalette(n: u32) -> u32 {
+    if (n < 16) {
+        return n;
+    }
+    if (n >= 232) {
+        let v = 8 + (least(n, 255) - 232) * 10;
+        return nearest(v, v, v);
+    }
+    let c = n - 16;
+    return nearest(level(c / 36), level(c / 6 % 6), level(c % 6));
+}
+
+fn level(n: u32) -> u32 => if (n == 0) 0 else 55 + 40 * n;
+
+/// The parameters of a colour sequence, ECMA-48 8.3.117 as the Linux console reads it.
+fn sgr(s: borrow mut fbcon_screen) {
+    var i: u32 = 0;
+    while (i <= s.count) {
+        let v = param(s, i);
+        i += 1;
+        if (v == 0) {
+            s.fg = DEFAULT_FG;
+            s.bg = DEFAULT_BG;
+            s.flags &= ~ATTRIBUTES;
+        } else if (v == 1) {
+            s.flags = s.flags & ~DIM | BOLD;
+        } else if (v == 2) {
+            s.flags = s.flags & ~BOLD | DIM;
+        } else if (v == 4) {
+            s.flags |= UNDERLINE;
+        } else if (v == 7) {
+            s.flags |= REVERSE;
+        } else if (v == 22) {
+            s.flags &= ~(BOLD | DIM);
+        } else if (v == 24) {
+            s.flags &= ~UNDERLINE;
+        } else if (v == 27) {
+            s.flags &= ~REVERSE;
+        } else if (v >= 30 && v <= 37) {
+            s.fg = v - 30;
+        } else if (v == 39) {
+            s.fg = DEFAULT_FG;
+        } else if (v >= 40 && v <= 47) {
+            s.bg = v - 40;
+        } else if (v == 49) {
+            s.bg = DEFAULT_BG;
+        } else if (v >= 90 && v <= 97) {
+            s.fg = v - 90 + 8;
+        } else if (v >= 100 && v <= 107) {
+            s.bg = v - 100 + 8;
+        } else if (v == 38 || v == 48) {
+            // One of 256 (`38 ; 5 ; n`), or a red, a green and a blue (`38 ; 2 ; r ; g ; b`).
+            let kind = param(s, i);
+            var c: u32 = 0;
+            if (kind == 5) {
+                c = ofPalette(param(s, i + 1));
+                i += 2;
+            } else if (kind == 2) {
+                c = nearest(
+                    least(param(s, i + 1), 255), least(param(s, i + 2), 255),
+                    least(param(s, i + 3), 255),
+                );
+                i += 4;
+            } else {
+                return;
+            }
+            if (v == 38) {
+                s.fg = c;
+            } else {
+                s.bg = c;
+            }
+        }
+    }
+}
+
+// ---- The cursor ----
+
+/// The cursor's column on the screen: one past the last column is a wrap that waits for the next character.
+fn column(s: borrow fbcon_screen) -> u32 => if (s.cx < s.cols) s.cx else s.cols - 1;
+
+fn moveTo(s: borrow mut fbcon_screen, x: u32, y: u32) {
+    s.cx = least(x, s.cols - 1);
+    s.cy = least(y, s.rows - 1);
+}
+
+/// Whether the console's program reads bytes and not lines, and so draws its own screen: it expects a new line at the
+/// bottom to move the screen by one. Before the terminal is set up there is no such program.
+/// Safety: the console's terminal is static; its modes are one word, read once.
+fn drawsItself() -> bool {
+    let t = unsafe { Ptr.toBorrow(tty_console()) };
+    return !t.name.isNull() && (unsafe { (borrow t.flags as *u32).readVolatile() } & TTY_ICANON) == 0;
+}
+
+/// The cursor a row down. At the bottom of the scrolling region the region moves up by a row; at the bottom of the
+/// whole screen by a quarter of it, unless a program draws the screen: a scroll costs a screen of writes however far it
+/// goes (fbcon.c).
+fn lineDown(s: borrow mut fbcon_screen, raw: bool) {
+    if (s.cy + 1 != s.bottom) {
+        if (s.cy + 1 < s.rows) {
+            s.cy += 1;
+        }
+        return;
+    }
+    let whole = s.top == 0 && s.bottom == s.rows;
+    let n = if (whole && !raw) least(s.scroll_rows, s.rows) else 1;
+    rowsUp(s, s.top, s.bottom, n);
+    s.cy = s.bottom - n;
+    s.scrolls = s.scrolls.wrappingAdd(1);
+}
+
+/// The cursor a row up; at the top of the region, the region moves down.
+fn lineUp(s: borrow mut fbcon_screen) {
+    if (s.cy == s.top) {
+        rowsDown(s, s.top, s.bottom, 1);
+    } else if (s.cy > 0) {
+        s.cy -= 1;
+    }
+}
+
+/// `ESC 7` and `ESC [ s`: the cursor's place, the colours and the character sets.
+fn save(s: borrow mut fbcon_screen) {
+    s.saved = [s.cx, s.cy, s.fg, s.bg, s.flags & ATTRIBUTES, s.g0 | s.g1 << 1, s.shift];
+}
+
+fn restore(s: borrow mut fbcon_screen) {
+    s.cx = least(s.saved[0], s.cols);
+    s.cy = least(s.saved[1], s.rows - 1);
+    s.fg = s.saved[2];
+    s.bg = s.saved[3];
+    s.flags = s.flags & ~ATTRIBUTES | s.saved[4] & ATTRIBUTES;
+    s.g0 = s.saved[5] & 1;
+    s.g1 = s.saved[5] >> 1 & 1;
+    s.shift = s.saved[6];
+}
+
+/// Everything but the text, as at the start.
+fn reset(s: borrow mut fbcon_screen) {
+    s.state = GROUND;
+    s.count = 0;
+    s.fg = DEFAULT_FG;
+    s.bg = DEFAULT_BG;
+    s.flags = 0;
+    s.g0 = 0;
+    s.g1 = 0;
+    s.shift = 0;
+    s.need = 0;
+    s.top = 0;
+    s.bottom = s.rows;
+    s.saved = [0, 0, DEFAULT_FG, DEFAULT_BG, 0, 0, 0];
+}
+
+// ---- Characters ----
+
+/// The VT100's graphics set (`ESC ( 0`), which `TERM=linux` draws lines with: the code point of byte `b`, or `b`.
+fn graphic(b: u32) -> u32 {
+    return match (b) {
+        0x2b => 0x2192, // + , - . are the arrows
+        0x2c => 0x2190,
+        0x2d => 0x2191,
+        0x2e => 0x2193,
+        0x30 => 0x2588,
+        0x60 => 0x25c6, // `
+        0x61 => 0x2592, // a
+        0x66 => 0x00b0, // f
+        0x67 => 0x00b1, // g
+        0x6a => 0x2518, // j k l m n: the corners and the cross
+        0x6b => 0x2510,
+        0x6c => 0x250c,
+        0x6d => 0x2514,
+        0x6e => 0x253c,
+        0x6f => 0x23ba, // o p q r s: the scan lines, the middle one a line
+        0x70 => 0x23bb,
+        0x71 => 0x2500,
+        0x72 => 0x23bc,
+        0x73 => 0x23bd,
+        0x74 => 0x251c, // t u v w x
+        0x75 => 0x2524,
+        0x76 => 0x2534,
+        0x77 => 0x252c,
+        0x78 => 0x2502,
+        0x79 => 0x2264, // y z { | } ~
+        0x7a => 0x2265,
+        0x7b => 0x03c0,
+        0x7c => 0x2260,
+        0x7d => 0x00a3,
+        0x7e => 0x00b7,
+        _ => b,
+    };
+}
+
+/// The columns a code point takes where programs count them: none for a mark on the character before it, two for the
+/// scripts and pictures drawn wide.
+fn width(cp: u32) -> u32 {
+    if (cp >= 0x300 && cp <= 0x36f || cp >= 0x200b && cp <= 0x200f || cp >= 0xfe00 && cp <= 0xfe0f || cp == 0xfeff) {
+        return 0;
+    }
+    let wide = cp >= 0x1100 && cp <= 0x115f || cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f ||
+        cp >= 0xac00 && cp <= 0xd7a3 || cp >= 0xf900 && cp <= 0xfaff || cp >= 0xfe30 && cp <= 0xfe6f ||
+        cp >= 0xff00 && cp <= 0xff60 || cp >= 0x1f300 && cp <= 0x1f64f || cp >= 0x1f900 && cp <= 0x1f9ff ||
+        cp >= 0x20000 && cp <= 0x3fffd;
+    return if (wide) 2 else 1;
+}
+
+/// A character at the cursor, which moves on; from past the last column, on the next row.
+/// Safety: font_cell only computes.
+fn show(s: borrow mut fbcon_screen, cp: u32, raw: bool) {
+    let ch = truncate<u8>(unsafe { font_cell(cp) } & 0xff);
+    for (_i in 0..width(cp)) {
+        if (s.cx >= s.cols) {
+            if ((s.flags & NO_WRAP) != 0) {
+                s.cx = s.cols - 1;
+            } else {
+                s.cx = 0;
+                lineDown(s, raw);
+            }
+        }
+        if ((s.flags & INSERT) != 0) {
+            cellsRight(s, s.cx, s.cy, 1);
+        }
+        put(s, s.cx, s.cy, ch, colour(s));
+        s.cx += 1;
+    }
+}
+
+/// A byte that is part of no escape sequence.
+fn plain(s: borrow mut fbcon_screen, b: u32, raw: bool) {
+    if (s.need > 0) {
+        if ((b & 0xc0) == 0x80) {
+            s.point = s.point << 6 | (b & 0x3f);
+            s.need -= 1;
+            if (s.need == 0) {
+                let good = s.point >= s.least && s.point <= 0x10ffff && !(s.point >= 0xd800 && s.point <= 0xdfff);
+                show(s, if (good) s.point else 0xfffd, raw);
+            }
+            return;
+        }
+        s.need = 0; // cut short: a box for it, and then this byte
+        show(s, 0xfffd, raw);
+    }
+    if (b >= 0x80) {
+        if (b >= 0xc2 && b <= 0xdf) {
+            s.need = 1;
+            s.point = b & 0x1f;
+            s.least = 0x80;
+        } else if (b >= 0xe0 && b <= 0xef) {
+            s.need = 2;
+            s.point = b & 0x0f;
+            s.least = 0x800;
+        } else if (b >= 0xf0 && b <= 0xf4) {
+            s.need = 3;
+            s.point = b & 0x07;
+            s.least = 0x10000;
+        } else {
+            show(s, 0xfffd, raw);
+        }
+        return;
+    }
+    if (b >= 0x20 && b < 0x7f) {
+        let set = if (s.shift != 0) s.g1 else s.g0;
+        show(s, if (set != 0) graphic(b) else b, raw);
+        return;
+    }
+    if (b == 10) { // a new line, for which the kernel and the terminal write no carriage return
+        s.cx = 0;
+        lineDown(s, raw);
+    } else if (b == 11 || b == 12) { // a line feed alone
+        lineDown(s, true);
+    } else if (b == 13) {
+        s.cx = 0;
+    } else if (b == 8) { // the tty erases by writing "\b \b"; the space does the clearing
+        if (s.cx > 0) {
+            s.cx -= 1;
+        }
+    } else if (b == 9) {
+        s.cx = least((column(s) / 8 + 1) * 8, s.cols - 1);
+    } else if (b == 14 || b == 15) {
+        s.shift = 15 - b;
+    }
+}
+
+// ---- Escape sequences ----
+
+/// The `i`th parameter, 0 when absent.
+fn param(s: borrow fbcon_screen, i: u32) -> u32 => if (i <= s.count && (i as usize) < s.p.length) s.p[i as usize] else 0;
+
+/// The first parameter as a count: 1 when it is absent or 0.
+fn times(s: borrow fbcon_screen) -> u32 => if (s.p[0] > 0) s.p[0] else 1;
+
+/// The `i`th as a place on the screen, which a program counts from 1.
+fn place(s: borrow fbcon_screen, i: u32) -> u32 => param(s, i).saturatingSub(1);
+
+/// The byte after an ESC (or after an ESC in a control string that is not its ST).
+fn afterEsc(s: borrow mut fbcon_screen, b: u32, raw: bool) {
+    s.state = GROUND;
+    if (b < 32) {
+        plain(s, b, raw);
+        return;
+    }
+    if (b == 91) { // '['
+        s.state = CSI;
+        s.count = 0;
+        s.p = [0; 16];
+    } else if (b == 93 || b == 80 || b == 88 || b == 94 || b == 95) { // ']' OSC, 'P' DCS, 'X' SOS, '^' PM, '_' APC
+        s.state = STRING;
+    } else if (b == 40) { // '('
+        s.state = ESC_G0;
+    } else if (b == 41) { // ')'
+        s.state = ESC_G1;
+    } else if (b < 48) {
+        s.state = ESC_INTER;
+    } else if (b == 99) { // 'c': everything as at the start
+        reset(s);
+        blankRows(s, 0, s.rows);
+        moveTo(s, 0, 0);
+    } else if (b == 55) { // '7'
+        save(s);
+    } else if (b == 56) { // '8'
+        restore(s);
+    } else if (b == 68) { // 'D'
+        lineDown(s, true);
+    } else if (b == 69) { // 'E'
+        s.cx = 0;
+        lineDown(s, true);
+    } else if (b == 77) { // 'M'
+        lineUp(s);
+    }
+}
+
+/// `ESC [ n J`: from the cursor to the end (0), to the cursor from the start (1), or everything (2, 3). The cursor
+/// stays.
+fn eraseScreen(s: borrow fbcon_screen) {
+    let x = column(s);
+    if (s.p[0] == 0) {
+        blank(s, s.cy, x, s.cols);
+        blankRows(s, s.cy + 1, s.rows);
+    } else if (s.p[0] == 1) {
+        blankRows(s, 0, s.cy);
+        blank(s, s.cy, 0, x + 1);
+    } else if (s.p[0] == 2 || s.p[0] == 3) {
+        blankRows(s, 0, s.rows);
+    }
+}
+
+/// A CSI sequence's final byte, its parameters read.
+fn csiFinal(s: borrow mut fbcon_screen, b: u32) {
+    let n = times(s);
+    let x = column(s);
+    let y = s.cy;
+    if (b == 109) { // 'm'
+        sgr(s);
+        return;
+    }
+    if (b == 104 || b == 108) { // 'h', 'l'
+        if (s.p[0] == 4) {
+            s.flags = if (b == 104) s.flags | INSERT else s.flags & ~INSERT;
+        }
+        return;
+    }
+    if (b == 115) { // 's'
+        save(s);
+        return;
+    }
+    if (b == 117) { // 'u'
+        restore(s);
+        return;
+    }
+    // What is left takes a cursor on the screen: a wrap that waited is off.
+    if (b == 72 || b == 102) { // 'H', 'f'
+        moveTo(s, place(s, 1), place(s, 0));
+    } else if (b == 65 || b == 70) { // 'A' up, 'F' to a row's start: at the region's top they stop
+        let edge = if (y >= s.top) s.top else 0;
+        moveTo(s, if (b == 65) x else 0, if (y - edge > n) y - n else edge);
+    } else if (b == 66 || b == 101 || b == 69) { // 'B' and 'e' down, 'E' to a row's start
+        let edge = if (y < s.bottom) s.bottom - 1 else s.rows - 1;
+        moveTo(s, if (b == 69) 0 else x, least(y + n, edge));
+    } else if (b == 67 || b == 97) { // 'C', 'a'
+        moveTo(s, x + n, y);
+    } else if (b == 68) { // 'D'
+        moveTo(s, x.saturatingSub(n), y);
+    } else if (b == 71 || b == 96) { // 'G', '`'
+        moveTo(s, place(s, 0), y);
+    } else if (b == 100) { // 'd'
+        moveTo(s, x, place(s, 0));
+    } else if (b == 73) { // 'I'
+        moveTo(s, (x / 8 + n) * 8, y);
+    } else if (b == 90) { // 'Z'
+        moveTo(s, ((x + 7) / 8).saturatingSub(n) * 8, y);
+    } else if (b == 74) { // 'J'
+        moveTo(s, x, y);
+        eraseScreen(s);
+    } else if (b == 75) { // 'K'
+        moveTo(s, x, y);
+        blank(s, y, if (s.p[0] == 0) x else 0, if (s.p[0] == 1) x + 1 else if (s.p[0] < 3) s.cols else 0);
+    } else if (b == 64) { // '@'
+        moveTo(s, x, y);
+        cellsRight(s, x, y, n);
+    } else if (b == 80) { // 'P'
+        moveTo(s, x, y);
+        cellsLeft(s, x, y, n);
+    } else if (b == 88) { // 'X'
+        moveTo(s, x, y);
+        blank(s, y, x, x + n);
+    } else if (b == 76 && y >= s.top && y < s.bottom) { // 'L'
+        moveTo(s, x, y);
+        rowsDown(s, y, s.bottom, n);
+    } else if (b == 77 && y >= s.top && y < s.bottom) { // 'M'
+        moveTo(s, x, y);
+        rowsUp(s, y, s.bottom, n);
+    } else if (b == 83) { // 'S'
+        rowsUp(s, s.top, s.bottom, n);
+    } else if (b == 84) { // 'T'
+        rowsDown(s, s.top, s.bottom, n);
+    } else if (b == 114) { // 'r': the scrolling region, at least two rows of the screen
+        let top = place(s, 0);
+        let bottom = if (param(s, 1) == 0) s.rows else param(s, 1);
+        if (top + 1 < bottom && bottom <= s.rows) {
+            s.top = top;
+            s.bottom = bottom;
+            moveTo(s, 0, 0);
+        }
+    }
+}
+
+/// `ESC [ ? n h` and `l`: the cursor shown (25) and the wrap at the last column (7).
+fn mode(s: borrow mut fbcon_screen, on: bool) {
+    for (i in 0..least(s.count + 1, 16)) {
+        let v = param(s, i);
+        let bit = if (v == 25) HIDDEN else if (v == 7) NO_WRAP else 0;
+        s.flags = if (on) s.flags & ~bit else s.flags | bit;
+    }
+}
+
+/// One byte of what is written to the console. A control byte that cannot be in a sequence ends the sequence and is
+/// obeyed; an ESC ends it and begins the next.
+fn feed(s: borrow mut fbcon_screen, b: u32, raw: bool) {
+    if (s.state == GROUND) {
+        if (b == 27) {
+            s.state = ESCAPE;
+        } else {
+            plain(s, b, raw);
+        }
+        return;
+    }
+    if (b == 27) {
+        s.state = if (s.state == STRING) STRING_ESC else ESCAPE;
+        return;
+    }
+    if (s.state == ESCAPE) {
+        afterEsc(s, b, raw);
+        return;
+    }
+    if (s.state == STRING_ESC) {
+        if (b == 92) { // '\\': the string's ST
+            s.state = GROUND;
+        } else {
+            afterEsc(s, b, raw);
+        }
+        return;
+    }
+    if (s.state == STRING) {
+        if (b >= 32) {
+            return; // the string, UTF-8 included
+        }
+        s.state = GROUND;
+        if (b != 7) { // BEL ends it, and any other control byte too
+            plain(s, b, raw);
+        }
+        return;
+    }
+    if (b < 32 || b > 126) {
+        s.state = GROUND;
+        plain(s, b, raw); // not a sequence after all
+        return;
+    }
+    if (s.state >= ESC_G0 && s.state <= ESC_INTER) {
+        if (b < 48) {
+            s.state = ESC_INTER; // another intermediate byte
+            return;
+        }
+        let set: u32 = if (b == 48) 1 else 0; // '0' is the graphics set, every other one is ASCII here
+        if (s.state == ESC_G0) {
+            s.g0 = set;
+        } else if (s.state == ESC_G1) {
+            s.g1 = set;
+        }
+        s.state = GROUND;
+        return;
+    }
+    // CSI: parameters, then one final byte.
+    if (b >= 64) {
+        let was = s.state;
+        s.state = GROUND;
+        if (was == CSI) {
+            csiFinal(s, b);
+        } else if (was == CSI_PRIVATE && (b == 104 || b == 108)) {
+            mode(s, b == 104);
+        }
+        return;
+    }
+    if (s.state == CSI_SKIP) {
+        return;
+    }
+    if (b >= 48 && b <= 57) { // a digit
+        if ((s.count as usize) < s.p.length) {
+            s.p[s.count as usize] = least(s.p[s.count as usize] * 10 + (b - 48), PARAM_MAX);
+        }
+    } else if (b == 59) { // ';'
+        if ((s.count as usize) < s.p.length) {
+            s.count += 1;
+        }
+    } else if (b == 63 && s.state == CSI && s.count == 0 && s.p[0] == 0) { // '?'
+        s.state = CSI_PRIVATE;
+    } else {
+        s.state = CSI_SKIP; // '>', ':', an intermediate byte
+    }
+}
+
+// ---- What fbcon.c calls ----
+
+/// The cursor's cell drawn with its colours exchanged, or as it is.
+fn drawCursor(s: borrow mut fbcon_screen, on: bool) {
+    if (!on) {
+        if (s.shown > 0) {
+            let i = s.shown - 1;
+            s.shown = 0;
+            let x = i % s.cols;
+            let y = i / s.cols;
+            draw(s, x, y, charAt(s, x, y), colourAt(s, x, y));
+        }
+        return;
+    }
+    if ((s.flags & HIDDEN) == 0) {
+        let x = column(s);
+        let y = s.cy;
+        let c = colourAt(s, x, y);
+        draw(s, x, y, charAt(s, x, y), c >> 4 | (c & 15) << 4);
+        s.shown = y * s.cols + x + 1;
+    }
+}
+
+/// Safety: fbcon.h's contract: `sp` is a screen started, `text` `n` readable bytes, and nothing else uses either.
+@export("fbcon_screen_write")
+unsafe fn writeC(sp: *mut fbcon_screen, text: *CChar, n: usize) {
+    let s = Ptr.toBorrowMut(sp);
+    let bytes = Slice.fromRaw(text as *u8, n);
+    let raw = drawsItself();
+    drawCursor(s, false);
+    for (i in 0..n) {
+        feed(s, bytes[i] as u32, raw);
+    }
+    drawCursor(s, true);
+}
+
+/// A screen of `cols` by `rows` cells, both at least 1, blank in light grey on black, which its pixels already show.
+/// Safety: fbcon.h's contract: `text` holds two bytes a cell, `ctx` is fbcon_draw_cell's.
+@export("fbcon_screen_start")
+unsafe fn startC(sp: *mut fbcon_screen) {
+    let s = Ptr.toBorrowMut(sp);
+    let n = cellsOf(s);
+    let cells = SliceMut.fromRaw(s.text as *mut u8, n * 2);
+    for (i in 0..n) {
+        cells[i] = SPACE;
+        cells[n + i] = PLAIN;
+    }
+    // A scroll repaints the screen. With 16-row cells a screen holds few rows, so it moves a quarter of itself at once.
+    s.scroll_rows = if (s.rows / 4 > 0) s.rows / 4 else 1;
+    s.cx = 0;
+    s.cy = 0;
+    s.shown = 0;
+    s.scrolls = 0;
+    reset(s);
+}
+
+/// The rows of the screen to keep when another replaces it, from the top: through the cursor's and through the last row
+/// below it with a character other than a space, which a program that moved the cursor up left there.
+fn rowsUsed(s: borrow fbcon_screen) -> u32 {
+    var used = least(s.cy + 1, s.rows);
+    for (y in used..s.rows) {
+        for (x in 0..s.cols) {
+            if (charAt(s, x, y) != SPACE) {
+                used = y + 1;
+            }
+        }
+    }
+    return used;
+}
+
+/// The screen a switch replaces, `from`, onto `sp`, just started: its rows with text, the newest at the bottom when they
+/// do not all fit but the cursor's row kept, each cut or padded to the new width, and the cursor where it was on its row.
+/// What a program wrote to the terminal (tty.c writes the sinks, not the log ring) and a line being typed stay on the
+/// screen. Not reflowed: a row wider than the new screen loses its end. The colours, the modes and a sequence half read
+/// go with it; a scrolling region, which is of the old size, does not.
+/// Safety: as writeC, of both.
+@export("fbcon_screen_carry")
+unsafe fn carryC(sp: *mut fbcon_screen, from: *fbcon_screen) {
+    let s = Ptr.toBorrowMut(sp);
+    let old = Ptr.toBorrow(from);
+    let used = rowsUsed(old);
+    let n = least(used, s.rows);
+    let first = least(used - n, old.cy);
+    for (y in 0..n) {
+        for (x in 0..least(old.cols, s.cols)) {
+            put(s, x, y, charAt(old, x, first + y), colourAt(old, x, first + y));
+        }
+    }
+    s.state = old.state;
+    s.count = old.count;
+    s.p = old.p;
+    s.fg = old.fg;
+    s.bg = old.bg;
+    s.flags = old.flags;
+    s.g0 = old.g0;
+    s.g1 = old.g1;
+    s.shift = old.shift;
+    s.need = old.need;
+    s.point = old.point;
+    s.least = old.least;
+    s.saved = old.saved;
+    s.cy = least(old.cy - first, s.rows - 1);
+    s.cx = least(old.cx, s.cols);
+    drawCursor(s, true);
+}
+
+// ---- The self-test fb-escapes ----
+
+const TEST_COLS: u32 = 10;
+const TEST_ROWS: u32 = 4;
+const TEST_CELLS: usize = 40;
+static mut TEST_TEXT: [u8; 80] = [0; 80];
+
+/// A blank screen given `written`, then its text compared with `want`, whose rows end at `|` (spaces after the last
+/// character of a row may be left out), and its cursor with (x, y).
+/// Safety: the self-test's memory, which only its one thread uses.
+unsafe fn gives(s: borrow mut fbcon_screen, written: StringView, want: StringView, x: u32, y: u32) -> bool {
+    s.text = borrow mut TEST_TEXT as *mut [u8; 80] as *mut CChar;
+    s.cols = TEST_COLS;
+    s.rows = TEST_ROWS;
+    s.ctx = 0 as *mut void;
+    startC(s as *mut fbcon_screen);
+    let bytes = written.bytes();
+    writeC(s as *mut fbcon_screen, written.ptr as *CChar, bytes.length);
+    let w = want.bytes();
+    var at: usize = 0;
+    for (row in 0..TEST_ROWS) {
+        var ended = false;
+        for (col in 0..TEST_COLS) {
+            ended = ended || at >= w.length || w[at] == 124;
+            let expected = if (ended) SPACE else w[at];
+            if (!ended) {
+                at += 1;
+            }
+            let c = charAt(s, col, row);
+            if (c != expected && !(expected == 63 && c >= 0x7f)) { // `?`: a cell that is no ASCII character
+                return false;
+            }
+        }
+        if (at < w.length) {
+            at += 1; // the row's `|`
+        }
+    }
+    return s.cx == x && s.cy == y;
+}
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal.
+unsafe fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    reason.write(why.ptr as *CChar);
+    return false;
+}
+
+/// fb-escapes: a small screen, in memory, against what terminal programs write: colours, the erases in every direction,
+/// the cursor placed and moved and kept on the screen, insertion and deletion, a scrolling region, line drawing, and what
+/// is read past.
+/// Safety: the self-test runner's call; `reason` is its.
+@export("selftest_fb_escapes")
+unsafe fn escapesTest(reason: *mut *CChar) -> bool {
+    var s: fbcon_screen;
+    if (!gives(borrow mut s, "\u{1b}[1;31;44mR\u{1b}[0mn\u{1b}[7mv\u{1b}[0;38;5;196mc", "Rnvc", 4, 0) ||
+        colourAt(borrow s, 0, 0) != 0x49 || colourAt(borrow s, 1, 0) != 0x07 || colourAt(borrow s, 2, 0) != 0x70 ||
+        colourAt(borrow s, 3, 0) != 0x09) {
+        return failed(reason, "check failed: bright red on blue, the default, its reverse, and red of 256\0");
+    }
+    if (!gives(borrow mut s, "one\ntwo\nthree\nfour\u{1b}[H\u{1b}[J", "", 0, 0)) {
+        return failed(reason, "check failed: ESC [ H ESC [ J leaves an empty screen\0");
+    }
+    if (!gives(borrow mut s, "one\ntwo\nthree\nfour\u{1b}[2;2H\u{1b}[1J", "|  o|three|four", 1, 1)) {
+        return failed(reason, "check failed: ESC [ 1 J blanks to the cursor and no further\0");
+    }
+    if (!gives(borrow mut s, "abcdef\u{1b}[3G\u{1b}[1K\u{1b}[2;3HX\u{1b}[K", "   def|  X", 3, 1)) {
+        return failed(reason, "check failed: ESC [ 1 K blanks to the cursor, ESC [ K from it\0");
+    }
+    if (!gives(borrow mut s, "\u{1b}[99;99HZ\u{1b}[99AA\u{1b}[99Dl", "l        A|||         Z", 1, 0)) {
+        return failed(reason, "check failed: the cursor stays on the screen\0");
+    }
+    if (!gives(borrow mut s, "abcdef\u{1b}[1;3H\u{1b}[2@\u{1b}[1;7H\u{1b}[P\u{1b}[1;1H\u{1b}[2X", "    cdf", 0, 0)) {
+        return failed(reason, "check failed: ESC [ 2 @, ESC [ P and ESC [ 2 X insert, delete and blank\0");
+    }
+    if (!gives(borrow mut s, "a\nb\nc\nd\u{1b}[2;3r\u{1b}[3;1H\nX", "a|c|X|d", 1, 2)) {
+        return failed(reason, "check failed: a new line at the bottom of a region moves the region alone\0");
+    }
+    if (!gives(borrow mut s, "a\nb\nc\nd\u{1b}[H\u{1b}M0\u{1b}[3;1H\u{1b}[L", "0|a||b", 0, 2)) {
+        return failed(reason, "check failed: ESC M at the top and ESC [ L move the rows down\0");
+    }
+    if (!gives(borrow mut s, "a\u{1b}7\u{1b}[4;4Hb\u{1b}8c\td", "ac      d|||   b", 9, 0)) {
+        return failed(reason, "check failed: ESC 7 and ESC 8 save the cursor, and a tab goes to column 8\0");
+    }
+    if (!gives(borrow mut s, "\u{1b})0\u{0e}q\u{0f}q\u{1b}(0x\u{1b}(Bx\u{2502}\u{e9}", "?q?x??", 6, 0) ||
+        charAt(borrow s, 0, 0) != 0x80 || charAt(borrow s, 4, 0) != 0x81 || charAt(borrow s, 5, 0) != 0x7f) {
+        return failed(reason, "check failed: line drawing, in the VT100's set and in UTF-8, and a box for the rest\0");
+    }
+    if (!gives(borrow mut s, "a\u{1b}[?25lb\u{1b}[>4;1mc\u{1b}]0;t\u{07}d\u{1b}Pq\u{1b}\\e\u{1b}(Bf\u{1b}[1\ng", "abcdef|g", 1, 1) ||
+        colourAt(borrow s, 2, 0) != 0x07 || (s.flags & HIDDEN) == 0) {
+        return failed(reason, "check failed: what the screen does not obey is read whole and draws nothing\0");
+    }
+    if (!gives(borrow mut s, "0123456789ab\n\n\nc", "ab|||c", 1, 3)) {
+        return failed(reason, "check failed: a long line goes on in the next row, and the screen scrolls\0");
+    }
+    return true;
+}

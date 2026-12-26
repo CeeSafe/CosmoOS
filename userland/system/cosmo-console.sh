@@ -7,6 +7,10 @@
 # shows the login screen; a login runs root's shell (/etc/passwd), whose /etc/profile shows the welcome. Logging out
 # brings the login screen back, as on other systems: `poweroff` ends the boot.
 
+# What the screen and the keys are to a program that asks (docs/kernel/tty/design.md, "The console's keys"). A terminal at
+# the other end of a serial line obeys the same sequences, but for the names of a few keys.
+export TERM="${TERM:-linux}"
+
 shell=$(cat /etc/console-shell 2>/dev/null)
 case "$shell" in
 /*) ;;

@@ -4,10 +4,10 @@
 
     error-order-probe.py [--old] [--arch x86_64|aarch64] [--smp 4] [--tree REV]
 
-One debug boot of `make test` whose kernel spends 5 ms between the two halves of telling a UDP socket of an ICMP error:
+One debug boot of `make test` whose kernel spends 5 to 20 ms between the two halves of telling a UDP socket of an ICMP error:
 the record for `MSG_ERRQUEUE`, which makes the socket ready, and the socket's pending error:
   fixed  the pending error is there first: `lxdgram` passes, as does everything else.
-  --old  the record is there first: the program takes it, and is told the same error again by `SO_ERROR`.
+  --old  the record is there first: the program takes it, and is then told the same error again by `SO_ERROR`.
 
 The boot runs in a throwaway worktree; its log stays under
 out/error-order-probe/<arch>-<mode>. Exit 0 when the mode shows what it
@@ -31,6 +31,10 @@ WAKE = "    sock_wake(sock);\n    sock_wake_unref(sock);\n    return true;\n"
 WAIT = "    let until = clock_now_ns() + 5000000;\n    while (clock_now_ns() < until) {}\n"
 
 
+# A program that waits is woken for the record, and the wait ends when it has taken it: the error comes right behind.
+TAKEN = "while (mbufq_len(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq) > 0 && "
+
+
 def swap(tree: Path, name: str, old: str, new: str) -> None:
     text = (tree / name).read_text()
     if text.count(old) != 1:
@@ -41,7 +45,8 @@ def swap(tree: Path, name: str, old: str, new: str) -> None:
 def slow(tree: Path, old: bool) -> None:
     if old:
         swap(tree, UDP, NOTE, "")
-        swap(tree, UDP, WAKE, WAIT + "    sock_note_error(sock, word);\n" + WAKE)
+        swap(tree, UDP, WAKE, "    sock_wake(sock);\n" + WAIT.replace("5000000", "20000000").replace("while (", TAKEN) +
+             "    sock_note_error(sock, word);\n" + WAKE)
     else:
         swap(tree, UDP, NOTE, NOTE + WAIT)
     if "fn clock_now_ns" not in (tree / UDP).read_text():

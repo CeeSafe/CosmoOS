@@ -7,13 +7,13 @@
 // 9-bit motion; a touchpad starts in that compatibility mode and stays in it (no vendor protocol here).
 //
 // A key becomes its USB HID usage (input.cee's currency) and goes to /dev/input when a program holds it, else to the
-// console tty as the character a US layout gives it, as usb_hid.c does; the pointer goes to /dev/input only. No
+// console tty as what the console's keys send (contty.cee, which usb_hid.cee shares); the pointer goes to /dev/input
+// only. The keyboard repeats a key held down by itself. No
 // controller (Hyper-V generation 2, most servers): the status port floats to 0xff or the self-test does not answer 0x55,
 // and the driver says so once and does nothing.
 
 @header("x86/io.h", "kernel/irq.h", "kernel/tty.h")
 extern "C" {
-    struct tty;
     struct arch_trap_frame;
     fn outb(port: u16, v: u8);
     fn inb(port: u16) -> u8;
@@ -23,8 +23,7 @@ extern "C" {
         cpu: u32,
     ) -> i32;
     fn irq_enable(irq: u32) -> i32;
-    fn tty_console() -> *mut tty;
-    fn tty_input(t: *mut tty, buf: *u8, len: usize);
+    fn console_key(usage: u8, down: bool);
     fn input_key(usage: u8, down: bool) -> bool;
     fn input_pointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool;
 }
@@ -52,25 +51,9 @@ const SET1: [u8; 89] = [
     0x5a, 0x5b, 0x62, 0x63, 0x00, 0x00, 0x64, 0x44, 0x45, // 50-58
 ];
 
-// The US layout's characters for usages 0x00-0x38, plain and shifted (usb_hid.c's tables); 0: none.
-const PLAIN: [u8; 57] = [
-    0, 0, 0, 0, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, // 00-0f
-    0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x31, 0x32, // 10-1f
-    0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x2d, 0x3d, 0x5b, // 20-2f
-    0x5d, 0x5c, 0, 0x3b, 0x27, 0x60, 0x2c, 0x2e, 0x2f, // 30-38
-];
-const SHIFTED: [u8; 57] = [
-    0, 0, 0, 0, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, // 00-0f
-    0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x21, 0x40, // 10-1f
-    0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x5f, 0x2b, 0x7b, // 20-2f
-    0x7d, 0x7c, 0, 0x3a, 0x22, 0x7e, 0x3c, 0x3e, 0x3f, // 30-38
-];
-
 static mut PRESENT: bool = false;
 static mut EXTENDED: bool = false; // the last byte was 0xe0
 static mut PAUSE: u32 = 0; // bytes of the Pause key's 0xe1 sequence still to skip
-static mut SHIFT: u32 = 0; // shift keys held (console characters only)
-static mut CTRL: u32 = 0;
 static mut PACKET: [u8; 3] = [0; 3];
 static mut PACKET_AT: usize = 0;
 
@@ -219,39 +202,13 @@ unsafe fn drain() {
     }
 }
 
-/// A key's usage went down or up: /dev/input's, or the console's character.
+/// A key's usage went down or up: /dev/input's, or the console's. A modifier let go is the console's to know in any case:
+/// one pressed before a program took the keys is held no longer.
 /// Safety: interrupt context.
 unsafe fn key(usage: u8, down: bool) {
-    if (usage == 0 || input_key(usage, down)) {
-        return;
+    if (usage != 0 && (!input_key(usage, down) || (usage >= 0xe0 && !down))) {
+        console_key(usage, down);
     }
-    if (usage == 0xe1 || usage == 0xe5) {
-        SHIFT = if (down) SHIFT + 1 else if (SHIFT > 0) SHIFT - 1 else 0;
-        return;
-    }
-    if (usage == 0xe0 || usage == 0xe4) {
-        CTRL = if (down) CTRL + 1 else if (CTRL > 0) CTRL - 1 else 0;
-        return;
-    }
-    if (!down || usage as usize >= PLAIN.length) {
-        return;
-    }
-    var c = if (SHIFT > 0) SHIFTED[usage as usize] else PLAIN[usage as usize];
-    if (c == 0) {
-        return;
-    }
-    if (CTRL > 0) {
-        // Control-letter is the tty's control byte (^C, ^D, ^U); anything else with control held is dropped.
-        if (c >= 0x61 && c <= 0x7a) {
-            c = c - 0x60;
-        } else if (c >= 0x41 && c <= 0x5a) {
-            c = c - 0x40;
-        } else {
-            return;
-        }
-    }
-    let byte = [c];
-    tty_input(tty_console(), borrow byte as *[u8; 1] as *u8, 1);
 }
 
 /// A keyboard byte (scan code set 1).
