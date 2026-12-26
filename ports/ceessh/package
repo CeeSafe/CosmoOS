@@ -1,7 +1,7 @@
 # ceessh: the package (ports/ceessh/README.md). Paths are in the stage ceessh.mk makes, and are installed at the same
 # path.
 name: ceessh
-version: 0.1.5
+version: 0.1.6
 summary: The ssh server written in CeeSafe, in dropbear's place on port 22 (svc start ceesshd)
 file: usr/sbin/ceesshd 0755
 file: etc/ssh/ceesshd_config 0644

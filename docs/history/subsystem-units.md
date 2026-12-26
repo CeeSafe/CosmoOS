@@ -5210,6 +5210,13 @@ See the [history index](README.md).
     directory itself, and `read` and `getdents64` through it are `-EBADF`.
   - `lxpath`, in every boot test; `tools/o-path-probe.py`.
   - Backlog LX-47. Report: `docs/audit/2026-12-25-linux-o-path-report.md`.
+- **ceessh 0.1.6, and its rsync** (2026-12-26, `ceessh-0.1.6`):
+  - `ports/ceessh/`: the package goes from 0.1.5 to 0.1.6, made with ceesafec
+    0.95.124. With `linux-o-path` above, the server's own rsync works here; the
+    configuration still leaves it off.
+  - Step t of `make test-ports` turns it on and copies a tree there and back
+    with each `rsync` the host has; the CI image has Debian's.
+  - Report: `docs/audit/2026-12-26-ceessh-0.1.6-report.md`.
 - **Evicting a page costs one step** (2026-12-26, `reclaim-walk`):
   - A full page cache looked for each page it evicted on the list of all of them, with
     interrupts off, and could read an entry another thread had freed. The victim is now

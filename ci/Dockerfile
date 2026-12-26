@@ -14,14 +14,15 @@
 # virtualization tests; docs/development.md). `sudo` because the user
 # guide's commands use it and the guide job runs them as written; `gh` for
 # the release workflow's publish step; `qemu-utils` for qemu-img, which makes
-# the release set's QCOW2 and VMDK (scripts/mkvmimages.py).
+# the release set's QCOW2 and VMDK (scripts/mkvmimages.py); `rsync` for the
+# ports test, which copies with it to ceessh's own rsync (step t).
 FROM public.ecr.aws/docker/library/debian:trixie@sha256:913f6706df59a68922d1dd08f78c2476560a8d367897200a6005b00e5f67c2d5 AS toolchain
 LABEL org.opencontainers.image.source=https://github.com/CeeSafe/CosmoOS
 LABEL org.opencontainers.image.description="CosmoOS CI toolchain (clang, lld, QEMU, UEFI firmware, ceesafec)"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git ca-certificates clang lld llvm libclang-rt-dev make mtools ntfs-3g python3 musl-tools bzip2 xz-utils \
-      qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils openssh-client sudo gh \
+      qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils openssh-client rsync sudo gh \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /usr/share/cosmoos-ci \
  && dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/cosmoos-ci/packages.txt
