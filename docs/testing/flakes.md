@@ -27,6 +27,13 @@ ms is due. `BBTEST: FAIL ps-sleep: want [498 S 1] got [498 R 1]` (AArch64):
 `ps` saw a `sleep 63 &` that had not yet got as far as its sleep. The test
 waits for that now, 10 s at the most.
 
+**Fixed: `test-ports` lost a command it had typed (2026-12-25):** `no line
+matching '^tmux-gone=1$'` on x86-64, in the runs of PRs #679, #691 and #692.
+The first was put down to tmux's server ending late, and the test has waited
+for that since. The cause was the kernel's: a shell's prompt changes the
+terminal's mode, and that dropped what had been typed before it
+(docs/audit/2026-12-25-type-ahead-report.md).
+
 **Fixed: a Linux test's result line cut by a kernel message (2026-12-23):**
 an x86-64 `test-smp4` failed on `missing marker /^lxlock: posix ok$/`, with
 every part passed: the program wrote `lxlock: `, `posix` and ` ok` in three

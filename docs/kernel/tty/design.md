@@ -172,10 +172,15 @@ silently different behaviour.
 canonical mode the ring holds records (a line's bytes plus a
 terminator) and `lines` counts records; in raw mode it holds bare bytes
 and `lines` counts bytes. A reader takes a record in the first and up to
-its buffer's worth of bytes in the second. The two cannot be told apart
-by looking, so **changing `ICANON` drops whatever is queued** -- which is
-what POSIX's `TCSAFLUSH` does, and the only honest option when a
-reader would otherwise be handed a mixture.
+its buffer's worth of bytes in the second.
+
+**Changing `ICANON` keeps what is queued**, in the new mode's shape, as Linux
+does: a shell is raw while it reads a command and canonical while the
+command runs, and what is typed ahead of either belongs to whoever reads
+next. To raw, the lines and the line under edit become bytes, without
+their `^D` marks. To canonical, the bytes become lines at their newlines;
+what follows the last one can be read at once, as after a `^D`, because the
+edit that would end it is over. `TCSETSF` drops the queue, as asked.
 
 `ISIG` and `ICANON` are independent: a program that wants `^C` as a byte
 turns both off, and `cfmakeraw` does. Turning `ISIG` off does **not**
