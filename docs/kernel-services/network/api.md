@@ -416,9 +416,8 @@ and dropped.
 unreachable with `code` quoting the original IP header (options
 included; `iph` must point at the whole received header, which
 `ipv4_input` copies out before dispatching) and what follows it, up to 548 bytes
-(RFC 1812);
-`orig` is **borrowed**. Not sent for broadcast/multicast, for 127/8
-destinations, or beyond the rate limit. **`bool icmp_ratelimit_allow(void)`**
+(RFC 1812); `orig` is **borrowed**. Not sent for broadcast/multicast or beyond
+the rate limit. **`bool icmp_ratelimit_allow(void)`**
 One token from the host-wide ICMP bucket (`ICMP_RATE_PER_SEC` 100 per
 second, shared by unreachables and v4/v6 echo replies); a refusal
 counts `icmp_ratelimited`. **`uint32_t ipv4_path_mtu(dst)`** The

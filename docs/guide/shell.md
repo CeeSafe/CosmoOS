@@ -120,10 +120,10 @@ base64 basename bunzip2 bzip2 cal cat chgrp chmod chown cksum clear cmp
 comm cp crond crontab cut date dd delgroup deluser df diff dirname du
 echo env expr false find fold free grep gunzip gzip head hexdump
 hostname id ifconfig install kill killall less ln logger losetup ls md5sum mkdir
-mktemp more mv netstat nl nohup nslookup od paste patch pgrep pidof ping pkill
+mktemp more mv netstat nl nohup nslookup od paste patch pgrep pidof ping ping6 pkill
 poweroff printf ps pwd readlink realpath rev rm rmdir route sed seq
 setsid sha256sum sleep sort split stat strings stty su tac tail tar tee
-test time timeout top touch tr true tty uname uniq unxz unzip uptime vi
+test time timeout top touch tr traceroute traceroute6 true tty uname uniq unxz unzip uptime vi
 watch wc wget which whoami xargs xz yes zcat` (`ports/busybox/applets`; `xz`
 decompresses only); `/sbin` holds CosmoOS's own `cosmo-install`, `dmesg`,
 `fsctl`, `hostname`, `ip`, `kill`, `mount`, `netcfg`, `pkg`, `priv`,
@@ -209,7 +209,7 @@ stops. `swapoff /dev/vdb` gives the disk back.
 ## What is missing compared with Linux
 
 The shell and its applets behave as on Linux, but the system around them
-is smaller. Among what you will notice: no `ping6`; no `sudo`. [Known limitations](limitations.md) has the full
+is smaller. Among what you will notice: no `sudo`. [Known limitations](limitations.md) has the full
 list.
 
 Power off with `poweroff`, which works from any shell; QEMU exits once

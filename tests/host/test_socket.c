@@ -53,8 +53,9 @@
  * lx-msg-flags (2026-12-23): a receive of no bytes from a stream returns at
  * once (0x76a3fcfb0029219b with that line out); and with dual-stack
  * (2026-12-23): an IPv6 socket names an IPv4 sender ::ffff:a.b.c.d
- * (0x9154285662f54964 without). */
-#define SOCKET_DIGEST 0xb37101e56d2d2afeull
+ * (0x9154285662f54964 without); and with raw-sockets (2026-12-24): a raw
+ * socket can be bound and connected (0xb37101e56d2d2afe with both refused). */
+#define SOCKET_DIGEST 0x1d931e851cecb997ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B001Bull
 #define NSOCK 8u
@@ -488,6 +489,7 @@ struct raw_pcb *raw_pcb_new(struct socket *sock, uint8_t proto)
     struct raw_pcb *p = calloc(1, sizeof(*p));
     g_live++;
     p->proto = proto;
+    p->local.family = p->remote.family = proto == IPPROTO_ICMPV6 ? COSMO_AF_INET6 : COSMO_AF_INET;
     p->sock = sock;
     mbufq_init(&p->rxq, 8, "raw-rxq");
     sock->raw = p;
@@ -506,8 +508,8 @@ void raw_pcb_free(struct raw_pcb *pcb)
 int raw_sendto_via(struct raw_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via);
 int raw_sendto_via(struct raw_pcb *pcb, const void *data, size_t len, const struct netaddr *to, const struct net_via *via)
 {
-    (void)pcb, (void)via;
-    if (to == NULL)
+    (void)via;
+    if (to == NULL && netaddr_is_unspecified(&pcb->remote))
         return -EDESTADDRREQ;
     mix(data, len < 32 ? len : 32);
     note(22, len);
@@ -515,6 +517,32 @@ int raw_sendto_via(struct raw_pcb *pcb, const void *data, size_t len, const stru
 }
 
 struct mbuf *raw_recv(struct raw_pcb *pcb) { return mbufq_dequeue(&pcb->rxq); }
+
+/* The names and the filter are kept, and nothing is asked of them here. */
+int raw_set_name(struct raw_pcb *pcb, bool peer, const struct netaddr *a);
+int raw_set_name(struct raw_pcb *pcb, bool peer, const struct netaddr *a)
+{
+    if (a->family != pcb->local.family)
+        return -EAFNOSUPPORT;
+    *(peer ? &pcb->remote : &pcb->local) = *a;
+    return 0;
+}
+
+bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out);
+bool raw_get_name(struct raw_pcb *pcb, bool peer, struct netaddr *out)
+{
+    *out = peer ? pcb->remote : pcb->local;
+    return !netaddr_is_unspecified(out);
+}
+
+void raw_filter(struct raw_pcb *pcb, bool set, uint32_t *words);
+void raw_filter(struct raw_pcb *pcb, bool set, uint32_t *words)
+{
+    if (set)
+        memcpy(pcb->blocked, words, sizeof(pcb->blocked));
+    else
+        memcpy(words, pcb->blocked, sizeof(pcb->blocked));
+}
 
 int unix_create(struct socket *s)
 {
@@ -1473,6 +1501,44 @@ static void test_told(void)
     EXPECT(g_live == 0);
 }
 
+/* Raw sockets: each family's own ICMP and no other, names, and the filter that no other kind has. */
+static void test_raw_kind(void)
+{
+    g_policy = 0;
+    g_thread.io_nonblock = true;
+    struct socket *four = NULL, *six = NULL, *none = NULL, *u = made(COSMO_SOCK_DGRAM);
+    g_cred.privs = 0;
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &none) == -EPERM);
+    g_cred.privs = ~0u;
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMP, 0, &none) == -EPROTONOSUPPORT);
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMPV6, 0, &none) == -EPROTONOSUPPORT);
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, 255, 0, &none) == -EPROTONOSUPPORT && none == NULL);
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMP, 0, &four) == 0);
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &six) == 0);
+    int64_t only = 9;   /* its protocol stands where another's port does: too late, and never a panic */
+    EXPECT(ksock_setopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == -EINVAL);
+    EXPECT(ksock_getopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, &only) == 0 && only == 0);
+    EXPECT(four->raw->proto == IPPROTO_ICMP && six->raw->proto == IPPROTO_ICMPV6);
+
+    const struct netaddr us = { .family = COSMO_AF_INET, .v4 = A(10, 0, 2, 15) }, any = { .family = COSMO_AF_INET };
+    const struct netaddr them6 = { .family = COSMO_AF_INET6, .v6 = { { 0x20, 1, [15] = 1 } } };
+    struct netaddr name;
+    EXPECT(ksock_getsockname(four, &name) == 0 && name.family == COSMO_AF_INET && name.v4 == 0 && name.port == 0);
+    EXPECT(ksock_bind(four, &us) == 0 && ksock_getsockname(four, &name) == 0 && name.v4 == us.v4);
+    EXPECT(ksock_bind(four, &them6) == -EAFNOSUPPORT && ksock_connect(six, &us) == -EAFNOSUPPORT);
+    EXPECT(ksock_getpeername(six, &name) == -ENOTCONN && ksock_sendto(six, "12345678", 8, NULL) == -EDESTADDRREQ);
+    EXPECT(ksock_connect(six, &them6) == 0 && ksock_getpeername(six, &name) == 0 && memcmp(&name.v6, &them6.v6, 16) == 0);
+    EXPECT(ksock_sendto(six, "12345678", 8, NULL) == 8);
+    EXPECT(ksock_connect(four, &us) == 0 && ksock_connect(four, &any) == 0 && ksock_getpeername(four, &name) == -ENOTCONN);
+
+    uint32_t words[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, back[8];
+    EXPECT(ksock_raw_filter(six, true, words) == 0 && ksock_raw_filter(six, false, back) == 0);
+    EXPECT(memcmp(words, back, sizeof(words)) == 0 && ksock_raw_filter(u, true, words) == -ENOPROTOOPT);
+    ksock_put(four);
+    ksock_put(six);
+    ksock_put(u);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
@@ -1481,6 +1547,7 @@ static const struct host_test tests[] = {
     { "socket dual", test_dual },
     { "socket late wake", test_late_wake },
     { "socket told", test_told },
+    { "socket raw", test_raw_kind },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

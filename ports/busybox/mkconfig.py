@@ -20,7 +20,7 @@ HEAD TAIL WC SORT UNIQ CUT TR GREP SED AWK FIND XARGS TAR GZIP GUNZIP DIFF BASEN
 READLINK UNAME ID SHA256SUM WHICH BUSYBOX
 WGET NSLOOKUP STTY TTY
 VI LESS TOP FREE DF DU UPTIME WHOAMI CLEAR MD5SUM DD CMP HEXDUMP
-PING POWEROFF
+PING PING6 TRACEROUTE TRACEROUTE6 POWEROFF
 IFCONFIG ROUTE NETSTAT ARP HOSTNAME
 MORE NL OD STRINGS REV TAC YES CAL TIME TIMEOUT WATCH NOHUP KILLALL PGREP PKILL PIDOF INSTALL REALPATH SPLIT
 FOLD PASTE COMM CKSUM BASE64 UNZIP BZIP2 BUNZIP2 XZ UNXZ ZCAT MKTEMP LOGGER SETSID
@@ -33,7 +33,7 @@ LOGIN PASSWD
 ADJTIMEX
 CROND CRONTAB ADDUSER ADDGROUP DELUSER DELGROUP
 MKSWAP SWAPON SWAPOFF BLOCKDEV""".split())
-# M4 (decision 5); v1.0.2's everyday commands; ping over raw ICMP sockets; poweroff; shell completeness S1's
+# M4 (decision 5); v1.0.2's everyday commands; ping and traceroute over raw ICMP sockets; poweroff; shell completeness S1's
 # network inspection, S2's applets, S3's process tools, S4's ownership, S5's power and clock, S6's mounting,
 # roadmap 1.2 A5's nice values, the console's login (docs/userland/design.md, "The console's session"),
 # adjtimex beside ntpd, scheduled jobs and accounts (docs/userland/design.md, "Scheduled jobs" and "Accounts"),

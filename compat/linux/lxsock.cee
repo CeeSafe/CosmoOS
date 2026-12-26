@@ -69,7 +69,6 @@ extern "C" {
     const LX_SOCK_STREAM: u32 = 1;
     const LX_SOCK_DGRAM: u32 = 2;
     const LX_SOCK_RAW: u32 = 3;
-    const LX_IPPROTO_ICMP: i32 = 1;
     const LX_IPPROTO_TCP: i32 = 6;
     const LX_IPPROTO_UDP: i32 = 17;
     const LX_SO_PEERCRED: i32 = 17;
@@ -87,6 +86,7 @@ extern "C" {
     const COSMO_AF_INET6: i32 = 10;
     const COSMO_SOCK_STREAM: i32 = 1;
     const COSMO_SOCK_DGRAM: i32 = 2;
+    const COSMO_SOCK_RAW: i32 = 3;
     const COSMO_MSG_HTRUNC: u32 = 0x08;
     const COSMO_MSG_TRUNC: u32 = 0x20;
     const COSMO_RIGHTS_SAME: u32 = 0;
@@ -221,6 +221,7 @@ extern "C" {
     /// netinfo.cee: whether an option asks to be told what a datagram came with, or says how large ones are treated;
     /// socket.cee: setting and reading those, what was asked for, and the calls that carry it.
     fn net_info_option(level: i32, opt: i32) -> bool;
+    fn ksock_raw_filter(s: *mut socket, set: bool, words: *mut u32) -> i32;
     fn ksock_info_setopt(s: *mut socket, level: i32, opt: i32, value: i64) -> i32;
     fn ksock_info_getopt(s: *mut socket, level: i32, opt: i32, value: *mut i64) -> i32;
     fn ksock_wants(s: *mut socket) -> u32;
@@ -561,13 +562,9 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
     if (family == LX_AF_NETLINK && (kind == LX_SOCK_RAW || kind == LX_SOCK_DGRAM)) {
         rc = ksock_create_netlink(proto, euid, borrow mut s as *mut *mut socket);
     } else if (kind == LX_SOCK_RAW && family != LX_AF_UNIX) {
-        // Raw ICMP over IPv4, what ping opens (PRIV_NET; design.md, "Raw ICMP sockets"); any other protocol or IPv6
-        // is -EPROTONOSUPPORT.
-        if (family == LX_AF_INET && proto == LX_IPPROTO_ICMP) {
-            rc = ksock_create_raw(cfamily, LX_IPPROTO_ICMP, euid, borrow mut s as *mut *mut socket);
-        } else {
-            rc = -EPROTONOSUPPORT;
-        }
+        // Raw ICMP and ICMPv6, what ping opens (PRIV_NET; design.md, "Raw ICMP sockets"); any other protocol is
+        // -EPROTONOSUPPORT.
+        rc = ksock_create_raw(cfamily, proto, euid, borrow mut s as *mut *mut socket);
     } else if ((kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM) || family == LX_AF_NETLINK) {
         // A known type this family lacks (SEQPACKET, RAW, RDM, DCCP, PACKET), or no type at all: Linux's two answers.
         return if (kind >= 1 && kind <= 10) -ESOCKTNOSUPPORT as i64 else -EINVAL as i64;
@@ -897,6 +894,60 @@ fn limitOf(seconds: i64, micros: i64) -> i64 {
     return (if (seconds > most) most else seconds) * 1_000_000 + micros;
 }
 
+/// A raw socket's own options (linux/icmp.h, linux/icmpv6.h, linux/in6.h).
+const LX_SOL_RAW: i32 = 255;
+const LX_IPPROTO_ICMPV6: i32 = 58;
+const LX_ICMP_FILTER: i32 = 1; // on SOL_RAW and on IPPROTO_ICMPV6 alike
+const LX_IPV6_CHECKSUM: i32 = 7;
+
+/// How many bytes of a filter there are: ICMP_FILTER has a bit for the first 32 types, ICMP6_FILTER one for each; 0
+/// if the option is neither, or not of this socket's family.
+/// Safety: `s` is a live socket.
+unsafe fn filterSize(s: *mut socket, level: i32, opt: i32) -> u32 {
+    let family = Ptr.toBorrow(s as *socket).family;
+    return if (opt != LX_ICMP_FILTER) 0 else if (level == LX_SOL_RAW && family == COSMO_AF_INET) 4
+        else if (level == LX_IPPROTO_ICMPV6 && family == COSMO_AF_INET6) 32 else 0;
+}
+
+/// Safety: the dispatcher's; `s` is a live socket; `size` is filterSize's.
+unsafe fn filterIn(a: *mut syscall_args, s: *mut socket, size: u32) -> i32 {
+    let given = truncate<u32>(arg(a, 4));
+    var words = [0u32; 8];
+    let at = borrow mut words as *mut [u32; 8] as *mut u32;
+    if (size == 4 && given < 4) {
+        return -EINVAL;
+    }
+    let rc = ksock_raw_filter(s, false, at); // a shorter one leaves the rest as it is, as on Linux
+    if (rc != 0) {
+        return rc;
+    }
+    if (copy_from_user(at as *mut void, arg(a, 3), (if (given < size) given else size) as usize) != 0) {
+        return -EFAULT;
+    }
+    return ksock_raw_filter(s, true, at);
+}
+
+/// Safety: as filterIn.
+unsafe fn filterOut(a: *mut syscall_args, s: *mut socket, size: u32) -> i32 {
+    var words = [0u32; 8];
+    let at = borrow mut words as *mut [u32; 8] as *mut u32;
+    let rc = ksock_raw_filter(s, false, at);
+    if (rc != 0) {
+        return rc;
+    }
+    var room: u32 = 0;
+    if (copy_from_user(borrow mut room as *mut u32 as *mut void, arg(a, 4), 4) != 0) {
+        return -EFAULT;
+    }
+    if (truncate<i32>(room) < 0) {
+        return -EINVAL;
+    }
+    room = if (room < size) room else size;
+    let there = copy_to_user(arg(a, 3), at as *void, room as usize) == 0 &&
+        copy_to_user(arg(a, 4), borrow mut room as *mut u32 as *void, 4) == 0;
+    return if (there) 0 else -EFAULT;
+}
+
 /// Changing how a socket behaves is what MANAGE means, and it was asking for nothing
 /// (docs/kernel/object/architecture.md, "Rights").
 ///
@@ -919,7 +970,10 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
     let byte = level == LX_IPPROTO_IP && given >= 1 && given < 4;
     var words = [0i64; 2]; // a struct timeval, a struct linger or an int
     var rc: i32 = 0;
-    if (given < size && !byte) {
+    let filter = filterSize(s, level, opt);
+    if (filter != 0) {
+        rc = filterIn(a, s, filter);
+    } else if (given < size && !byte) {
         rc = -EINVAL;
     } else if (copy_from_user(
         borrow mut words as *mut [i64; 2] as *mut void,
@@ -932,7 +986,13 @@ unsafe fn setsockopt(a: *mut syscall_args) -> i64 {
         let high = truncate<i32>(truncate<u64>(words[0]) >> 32);
         let value: i64 = if (size == 16) limitOf(words[0], words[1]) else if (size == 4) low as i64
             else if (low == 0) -1 else high as i64;
-        rc = if (size == 16 && value < 0) truncate<i32>(value) else if (size == 8 && low != 0 && high < 0) -EINVAL
+        // ICMPv6's checksum is filled in whatever is asked (RFC 3542); where in the message, there is no choice.
+        let summed = level == LX_SOL_RAW && opt == LX_IPV6_CHECKSUM && Ptr.toBorrow(
+            s as *socket,
+        ).kind == COSMO_SOCK_RAW &&
+            Ptr.toBorrow(s as *socket).family == COSMO_AF_INET6;
+        rc = if (summed) (if (value > 0 && value % 2 != 0) -EINVAL else 0)
+            else if (size == 16 && value < 0) truncate<i32>(value) else if (size == 8 && low != 0 && high < 0) -EINVAL
             else if (net_info_option(level, opt)) ksock_info_setopt(s, level, opt, value)
             else ksock_setopt(s, level, optNumber(level, opt), value);
     }
@@ -1018,7 +1078,10 @@ unsafe fn getsockopt(a: *mut syscall_args) -> i64 {
     let uval = arg(a, 3);
     let ulen = arg(a, 4);
     var rc: i32 = 0;
-    if (arg32(a, 1) == LX_SOL_SOCKET && arg32(a, 2) == LX_SO_PEERCRED) {
+    let filter = filterSize(s, arg32(a, 1), arg32(a, 2));
+    if (filter != 0) {
+        rc = filterOut(a, s, filter);
+    } else if (arg32(a, 1) == LX_SOL_SOCKET && arg32(a, 2) == LX_SO_PEERCRED) {
         rc = peerCred(a, s);
     } else if (arg32(a, 1) != LX_SOL_SOCKET || arg32(a, 2) != LX_SO_ERROR) {
         rc = optOut(a, s); // setsockopt's options, read back

@@ -7,8 +7,16 @@
 // could have sent: from an address of ours, and for TCP a segment still in flight (RFC 5927), for UDP a socket that is
 // there. A path MTU below IPv6's 1280 bytes is never believed (RFC 8201 §4), so what a forger can win is little.
 
-@header("kernel/net/ip.h", "kernel/net/cksum.h", "kernel/net/netinfo.h", "kernel/net/tcp.h", "kernel/net/udp.h")
+@header(
+    "kernel/net/ip.h",
+    "kernel/net/cksum.h",
+    "kernel/net/netinfo.h",
+    "kernel/net/raw.h",
+    "kernel/net/tcp.h",
+    "kernel/net/udp.h",
+)
 extern "C" {
+    fn raw_icmp6_input(m: *mbuf, ip6: *ipv6_hdr);
     /// kernel/include/kernel/mbuf.h: the fields ICMPv6 reads and writes.
     struct mbuf {
         data: *mut u8;
@@ -476,6 +484,7 @@ unsafe fn input(nif: *mut netif, received: *mut mbuf, ip6: *ipv6_hdr) {
     }
     let ic = SliceMut.fromRaw(Ptr.toBorrow(m).data, ICMP_HLEN as usize);
     let kind = ic[0];
+    raw_icmp6_input(m as *mbuf, ip6); // whatever the kernel then does of it, as with ICMP (N31)
     if (kind == ICMPV6_ECHO) {
         count(borrow ECHO_RCVD);
         if (!icmp_ratelimit_allow()) {

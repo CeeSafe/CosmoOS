@@ -43,7 +43,7 @@ Open lines (struck lines are not counted):
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
-| Network | 3 | 2 | 6 | 9 | 20 |
+| Network | 3 | 2 | 5 | 10 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **20** | **39** | **118** | **226** |
+| **all** | **49** | **20** | **38** | **119** | **226** |
 
 ## Block devices
 
@@ -303,7 +303,7 @@ Open lines (struck lines are not counted):
 - **NET-8** usability, M. TCP timestamps, ECN, CUBIC, sender Nagle, and telling a reordered segment from a lost one. (Window scaling, buffers that grow, SACK and fast recovery: 2026-12-23, [report](audit/2026-12-23-tcp-windows-report.md).)
 - **NET-9** usability, S. An interface's hardware address is fixed while it is registered: `SIOCSIFHWADDR` takes the current one only. (IPv4 fragments, in and out: 2026-12-23, [report](audit/2026-12-23-ip-fragments-report.md); the MTU, by `SIOCSIFMTU` and by a lease's option 26: 2026-12-23, [report](audit/2026-12-23-interface-mtu-report.md).)
 - ~~**NET-10** usability, L. IPv6 beyond the link: routing, router discovery, ND against a real peer.~~ Done 2026-12-23: errors, path MTU discovery, extension headers and fragments ([report](audit/2026-12-23-ipv6-errors-report.md)), then addresses, routes and name servers from routers or by hand, with duplicate detection ([report](audit/2026-12-23-ipv6-addresses-report.md)). What is left of a host's IPv6 is NET-32.
-- **NET-11** usability, M. No `ping6` or raw IPv6 socket (`ICMP6_FILTER`, ancillary data); raw ICMP has no `bind`, `connect`, `IP_HDRINCL`, `ICMP_FILTER`.
+- **NET-11** nice-to-have, S. Raw sockets are of ICMP and ICMPv6 only: no `IP_HDRINCL` and no other protocol, which `nmap`, `tcptraceroute` and a user-space router would ask for. (`ping6`, `traceroute`, raw ICMPv6, `bind`, `connect` and the filters: 2026-12-24, [report](audit/2026-12-24-raw-sockets-report.md).)
 - ~~**NET-12** usability, M. No routing table or static neighbours: `route add/del`, `arp -s/-d` are `-ENOTTY`.~~ Done 2026-12-23: 32 routes added by hand or by a lease, the longest prefix first, and neighbours that stay; [report](audit/2026-12-23-net-routes-report.md).
 - **NET-13** usability, M. DHCP client: no ARP probe/DECLINE, INIT-REBOOT, RELEASE. (Option 121, and `resolv.conf` rewritten on renewal: 2026-12-23, [report](audit/2026-12-23-net-routes-report.md).)
 - **NET-14** usability, S. The control channel cannot set forwarding, masquerade, the resolver or tap up/down.
@@ -324,7 +324,7 @@ Open lines (struck lines are not counted):
 - ~~**NET-29** correctness, S. A listener whose accept queue is full drops the ACK that completes a handshake (`listenInput`: "the client retransmits"), but a client with nothing to send never sends it again, and the SYN cache does not resend its SYN-ACK: the client stays established with no server side until it sends. Linux keeps the request and resends the SYN-ACK. Found with NET-28.~~ Fixed 2026-12-19: a SYN that finds the queue full goes unanswered, and a completing ACK that does is reset (docs/audit/2026-12-19-net29-full-queue-report.md).
 - ~~**NET-30** correctness, S. NET-29 resets a completing ACK that finds the accept queue full, and per-CPU workers can handle one client's last ACK after the next client's SYN: the SYN finds room and is answered, and its ACK is reset. A sequential client saw ECONNRESET (`net-accept-race` under Hyper-V, one run in three; on main, a hang).~~ Fixed 2026-12-19: a handshake the SYN cache answered is admitted past the backlog (docs/audit/2026-12-19-net26-accept-race-report.md).
 - ~~**NET-31** correctness, S. The self-test `net-accept-order` fails now and then on two or more CPUs, through two races of its own in `fullQueueAck` (`kernel-services/network/nettest_accept.cee`). "the first client connected, its last ACK held": the client is writable before the worker its flow hashes to has taken its ACK, and the hold is asked for once; repeated 300 times a boot it failed 6 and 9 times with the stock NICs, 3 and 4 with an RTL8168. "the first client accepted, not reset": the test closes the accepted socket and then takes `IO_HANGUP` on the client for a reset, but its FIN sets that too; with 5 ms put before the check it failed 289 times in 300. Seen 2026-12-22 in six ordinary boots, on both architectures, in QEMU under TCG (`docs/audit/2026-12-22-rtl8168-report.md`).~~ (done 2026-12-23: the check waits for the held ACK, and the accepted end stays open until the client has been looked at; `tools/accept-hold-probe.py`, [report](audit/2026-12-23-main-checks-report.md))
-- **NET-32** nice-to-have, M. The rest of a host's IPv6: neighbour unreachability detection, redirects, scope ids (a link-local address on an interface other than the default), temporary addresses, MLD. (DHCPv6 is NET-18's, `ping6` NET-11's, forwarding and NAT NET-17's.)
+- **NET-32** nice-to-have, M. The rest of a host's IPv6: neighbour unreachability detection, redirects, scope ids (a link-local address on an interface other than the default), temporary addresses, MLD. (DHCPv6 is NET-18's, forwarding and NAT NET-17's.)
 - ~~**NET-34** correctness, M. `IP_RECVERR` was refused, so no program with glibc could resolve a name (its resolver sets the option and gives up when it fails); no `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS`, `SO_TIMESTAMP`, their IPv6 kin, `MSG_ERRQUEUE` or `IP_MTU_DISCOVER`, which name servers, QUIC and `traceroute` need; and a datagram with DF that a later link could not take was lost each time, unheard.~~ Done 2026-12-23 (`packet-info`; docs/audit/2026-12-23-packet-info-report.md).
 - **NET-35** nice-to-have, S. What a program may be told, the rest: the error queue of TCP and raw sockets, the address an error came to, times on unix sockets, `IP_FREEBIND`, `SO_BINDTODEVICE`, `UDP_SEGMENT` and `UDP_GRO`; and a message sent by an interface other than its route's is `ENETUNREACH`.
 - ~~**NET-33** correctness, S. The self-tests `net-tcp-rfc5961` and `net-icmp-limit` added to TCP's sequence numbers with sums that stop the kernel when they pass 2^32: about one boot in 40,000, and one of GitHub's on 2026-12-23.~~ Fixed 2026-12-23: the four sums wrap, as the stack's own do; `tools/tcp-test-wrap-probe.py`.
