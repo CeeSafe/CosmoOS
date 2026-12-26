@@ -940,7 +940,7 @@ static int cow_write_locked(struct vm_space *space, const struct vm_region *r, v
     struct page *copy = pmm_alloc_page(0);
     if (copy == NULL)
         return -ENOMEM;
-    memcpy(page_to_virt(copy), page_to_virt(pg), PAGE_SIZE);
+    pmm_copy_page(copy, pg);
     int urc = arch_mmu_unmap(&space->mmu, va, PAGE_SIZE);
     KASSERT(urc == 0);
     (void)urc;

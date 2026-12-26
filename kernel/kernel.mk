@@ -61,7 +61,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/memory/kmalloc.c \
 	kernel/memory/memtest.c \
 	kernel/memory/asidtest.c \
-	kernel/memory/unmaptest.c \
+	kernel/memory/unmaptest.c kernel/memory/maskedtest.c \
 	kernel/memory/forktest.c \
 	kernel/timer/clocktest.c \
 	kernel/timer/rtcdev.c \

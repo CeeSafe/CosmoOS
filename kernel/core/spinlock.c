@@ -1,10 +1,9 @@
 /*
  * spinlock.c - Test-and-set spinlock with owner diagnostics.
  *
- * Acquire is an atomic exchange with acquire ordering; release is a store
- * with release ordering. The owner field is written after acquire and
- * cleared before release, under the lock, so it is only ever read by a
- * contender for diagnostics.
+ * Acquire is an atomic exchange with acquire ordering; release is a store with release ordering. The owner field is
+ * written after acquire and cleared before release, under the lock, so it is only ever read by a contender for
+ * diagnostics.
  */
 
 #include <kernel/lockdep.h>
@@ -13,11 +12,11 @@
 #include <kernel/spinlock.h>
 
 #include <arch/cpu.h>
+#include <arch/mmu.h>
 
 #if CONFIG_SELFTEST
-/* Only the owning CPU writes its slot, with preemption disabled. A
- * nested interrupt contender saves/restores the interrupted wait. This
- * is an observation for tests, not an ownership or lifetime reference. */
+/* Only the owning CPU writes its slot, with preemption disabled. A nested interrupt contender saves/restores the
+ * interrupted wait. This is an observation for tests, not an ownership or lifetime reference. */
 static const spinlock_t *g_test_waiting[CONFIG_MAX_CPUS];
 
 bool spin_test_waiting_on(unsigned cpu, const spinlock_t *lock)
@@ -41,37 +40,33 @@ static inline bool try_acquire(spinlock_t *lock)
 }
 
 /*
- * Holding a spinlock disables preemption on this CPU: a preempted holder
- * would leave every other contender spinning until it happened to run
- * again, and on one CPU that is forever.
+ * Holding a spinlock disables preemption on this CPU: a preempted holder would leave every other contender spinning
+ * until it happened to run again, and on one CPU that is forever.
  */
 /*
- * With the checker on, ownership and the held-stack push (and, in unlock,
- * the pop and the release) happen with interrupts masked: a handler that
- * ran between the two would see an owned lock as not held and record no
- * dependency from it. Without the checker there is nothing to keep in step
- * and the masking is compiled out.
+ * With the checker on, ownership and the held-stack push (and, in unlock, the pop and the release) happen with
+ * interrupts masked: a handler that ran between the two would see an owned lock as not held and record no dependency
+ * from it. Without the checker there is nothing to keep in step and the masking is compiled out.
  */
 static void lock_common(spinlock_t *lock, unsigned subclass, uintptr_t ip)
 {
     preempt_disable();
     unsigned cpu = arch_cpu_id();
     bool irqs_on = arch_irq_enabled();
+    unsigned looks = 0;
 #if CONFIG_SELFTEST
     bool waiting = false;
     const spinlock_t *previous = NULL;
 #endif
-    /* The order check runs before the wait: a deadlocking acquisition is
-     * reported instead of hanging. The push waits for ownership: while we
-     * spin with interrupts enabled a handler may run here and must not see
-     * this lock as held. */
+    /* The order check runs before the wait: a deadlocking acquisition is reported instead of hanging. The push waits
+     * for ownership: while we spin with interrupts enabled a handler may run here and must not see this lock as held. */
     lockdep_acquire_check(lock, &lock->class, lock->name, LOCKDEP_KIND_SPIN, subclass, irqs_on, ip);
 
     for (;;) {
 #if CONFIG_LOCKDEP
         arch_irq_state_t s = arch_irq_save();
 #endif
-        if (try_acquire(lock)) {
+        if (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED) == 0 && try_acquire(lock)) {
 #if CONFIG_SELFTEST
             if (waiting)
                 __atomic_store_n(&g_test_waiting[cpu], previous, __ATOMIC_RELEASE);
@@ -95,7 +90,8 @@ static void lock_common(spinlock_t *lock, unsigned subclass, uintptr_t ip)
             waiting = true;
         }
 #endif
-        arch_cpu_relax();
+        arch_mmu_shootdown_poll();   /* with interrupts masked no other answer reaches the CPU that shoots down */
+        arch_cpu_relax_long(&looks);
     }
 }
 

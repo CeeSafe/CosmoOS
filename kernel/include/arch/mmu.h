@@ -178,9 +178,14 @@ void arch_mmu_shootdown_stats(struct arch_mmu_shootdown_stats *out);
 void arch_mmu_shootdown_test_hold(unsigned cpu, uint64_t ns);
 #endif
 
-/* Body of the IPI_TLB_FLUSH handler; called by the generic IPI layer on
- * the target CPU in interrupt context. */
+/* Body of the IPI_TLB_FLUSH handler; called by the generic IPI layer on the target CPU in interrupt context. The poll
+ * does the same for a CPU that waits for a lock, or clears or copies a page, with interrupts masked (SMP7). */
 void arch_mmu_shootdown_ipi_handler(void);
+#if defined(__x86_64__)
+void arch_mmu_shootdown_poll(void);
+#else
+static inline void arch_mmu_shootdown_poll(void) {}
+#endif
 
 /* Bitmask of supported leaf sizes beyond 4 KiB: PAGE_2M_SIZE | PAGE_1G_SIZE. */
 size_t arch_mmu_large_page_sizes(void);

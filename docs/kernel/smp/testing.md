@@ -61,6 +61,16 @@ single-chunk region; the address no longer translates. Single CPU:
 acknowledgement accounting; it does not prove a stale translation is
 gone, which would require an access that faults.
 
+### `shootdown-masked` (`kernel/memory/maskedtest.cee`)
+A thread on another CPU masks its interrupts and clears pages for up to
+300 ms. This one unmaps a page meanwhile. The shootdown must be over
+while they are still masked. Then again with the thread writing lines to
+the console, below every console's level, and once more with it waiting for a spinlock that this one holds until its
+shootdown is over: without the poll neither would end. It passes
+unasked on one CPU, and on AArch64, which waits for no CPU.
+`tools/masked-shootdown-probe.py --old` takes the poll away, and the
+first part fails.
+
 ### `smp-wake`
 A thread pinned to another CPU (the target) blocks in `semaphore_down`.
 The test posts once two things read true:

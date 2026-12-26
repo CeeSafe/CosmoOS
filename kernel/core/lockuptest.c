@@ -148,6 +148,19 @@ static unsigned watcher_of(unsigned k)
     return k;
 }
 
+/* A sample that CPU k answers; its start in t0. In one of fifty the host kept a virtual CPU for longer than the 5 ms,
+ * with others busy (docs/testing/flakes.md, 2026-12-26), so a miss is printed and asked again, nine times. */
+static bool sample_until(int k, cpumask_t *m, uint64_t *t0)
+{
+    for (unsigned tries = 0;; tries++) {
+        *t0 = clock_now_ns();
+        bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, m);
+        if (!ok || (*m & CPUMASK_OF((unsigned)k)) || tries == 9)
+            return ok;
+        lockup_print_samples(*m);
+    }
+}
+
 /* A CPU other than the caller's, online. */
 static int other_cpu(void)
 {
@@ -178,9 +191,9 @@ static bool selftest_lockup_sample_pinned(const char **reason)
     struct thread *t = start_spinner(&s, (unsigned)k, SCHED_PRIO_DEFAULT, false);
     CHECK(t != NULL);
 
-    uint64_t t0 = clock_now_ns();
+    uint64_t t0;
     cpumask_t m = 0;
-    bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
+    bool ok = sample_until(k, &m, &t0);
     uint64_t t1 = clock_now_ns();
     /* Only an acknowledged response has published its fields. A late
      * responder may still be writing when the returned mask omits it. */
@@ -372,7 +385,8 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
     thread_sleep_ms(20);            /* 20 ms into the mask: at least four ticks missed */
 
     cpumask_t m = 0;
-    bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
+    uint64_t t0;
+    bool ok = arch_ipi_nmi_capable() ? sample_until(k, &m, &t0) : lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
     const struct percpu *pk = percpu_get((unsigned)k);
     bool answered = (m & CPUMASK_OF((unsigned)k)) != 0;
     bool nmi = pk->sample.nmi;
@@ -384,7 +398,7 @@ static bool selftest_lockup_sample_irqoff_pinned(const char **reason)
     /* Then it restores, and the next sample answers on both. */
     stop_spinner(&s, t);
     cpumask_t m2 = 0;
-    bool ok2 = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m2);
+    bool ok2 = sample_until(k, &m2, &t0);
     if (ok2)
         lockup_print_samples(m2);
 

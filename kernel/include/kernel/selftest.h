@@ -81,7 +81,7 @@ bool selftest_smp_shootdown(const char **reason);
 bool selftest_smp_wake(const char **reason);
 bool selftest_smp_ticks(const char **reason);
 bool selftest_smp_mutex(const char **reason);
-bool selftest_smp_ipi_storm(const char **reason);
+bool selftest_smp_ipi_storm(const char **reason); bool selftest_shootdown_masked(const char **reason);
 /* kernel/core/lockuptest.c (docs/kernel/diagnostics/testing.md, "Lockups") */
 bool selftest_lockup_sample(const char **reason);        /* a spinner's sampled PC lies in the spinner */
 bool selftest_lockup_sample_irqoff(const char **reason); /* through a mask: an NMI answers (x86-64), or the tick sample and its age (AArch64) */

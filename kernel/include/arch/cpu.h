@@ -16,25 +16,32 @@ const char *arch_name(void);
 /* Human-readable processor description, NUL-terminated, truncated to len. */
 void arch_cpu_brand_string(char *buf, size_t len);
 
-/* /proc/cpuinfo's lines for one CPU, after its "processor" line (shell
- * completeness S3): the boot CPU's identification in Linux's field names
- * for this architecture, one "name\t: value" line each. Every CPU is
- * described by the boot CPU's identification. Returns what ksnprintf
- * returns. */
+/* /proc/cpuinfo's lines for one CPU, after its "processor" line (shell completeness S3): the boot CPU's
+ * identification in Linux's field names for this architecture, one "name\t: value" line each. Every CPU is described
+ * by the boot CPU's identification. Returns what ksnprintf returns. */
 int arch_cpu_info(char *buf, size_t len);
 
 /* Logical CPU index of the caller. Always 0 until SMP bring-up.
  *
- * `arch_cpu_id_raw` is the architecture's read, unchecked. `arch_cpu_id`
- * (kernel/core/percpu.c) is the same read and, in debug builds, the
- * check that the answer can be kept: invariant S25 in
- * docs/kernel/scheduler/invariants.md. Code wants `arch_cpu_id`, or
- * `raw_cpu_id` (percpu.h) with a reason. */
+ * `arch_cpu_id_raw` is the architecture's read, unchecked. `arch_cpu_id` (kernel/core/percpu.c) is the same read and,
+ * in debug builds, the check that the answer can be kept: invariant S25 in docs/kernel/scheduler/invariants.md. Code
+ * wants `arch_cpu_id`, or `raw_cpu_id` (percpu.h) with a reason. */
 unsigned arch_cpu_id_raw(void);
 unsigned arch_cpu_id(void);
 
 /* Spin-wait hint. */
 void arch_cpu_relax(void);
+
+/* One look of a wait that may be long. QEMU's emulator takes its one global lock for every hint, and the CPU that is
+ * waited for needs that lock too, to take an interrupt: past the first few looks only every 128th gives the hint. */
+static inline void arch_cpu_relax_long(unsigned *looks)
+{
+    if (++*looks < 128 || *looks % 128 == 0)
+        arch_cpu_relax();
+    else
+        for (unsigned i = 0; i < 32; i++)
+            __asm__ volatile("" ::: "memory");
+}
 
 /* Wait for the next interrupt with interrupts enabled on return only if
  * they were enabled on entry. */

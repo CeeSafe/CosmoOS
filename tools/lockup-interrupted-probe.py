@@ -100,9 +100,9 @@ static bool selftest_lockup_sample_pinned(const char **reason)
 # parked at the sample. Anchored on the unique setup-through-sample block.
 OLD_FORCE = """    CHECK(t != NULL);
 
-    uint64_t t0 = clock_now_ns();
+    uint64_t t0;
     cpumask_t m = 0;
-    bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
+    bool ok = sample_until(k, &m, &t0);
 """
 NEW_FORCE = r"""    CHECK(t != NULL);
     struct thread *lp_th = NULL;   /* LIPROBE --force */
@@ -123,9 +123,9 @@ NEW_FORCE = r"""    CHECK(t != NULL);
                 lp_parked == 1 ? "parked" : "DID NOT PARK", k, (int)third);
     }
 
-    uint64_t t0 = clock_now_ns();
+    uint64_t t0;
     cpumask_t m = 0;
-    bool ok = lockup_sample_all(NULL, LOCKUP_SAMPLE_TIMEOUT_NS, &m);
+    bool ok = sample_until(k, &m, &t0);
     bool lp_was_parked = lp_parked == 1;   /* LIPROBE --force: still inside the handler at the sample */
     lp_release = 1;
     if (lp_th)

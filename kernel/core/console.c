@@ -1,20 +1,18 @@
 /*
  * console.c - Fan-out of kernel text output to registered sinks.
  *
- * A spinlock serialises writes so lines from different CPUs do not
- * interleave. Panic mode drops the lock for good: the panicking CPU has
- * halted the others, one of which may have held it.
+ * A spinlock serialises writes so lines from different CPUs do not interleave. Panic mode drops the lock for good:
+ * the panicking CPU has halted the others, one of which may have held it.
  *
- * The lock is taken with interrupts off, and a sink can take milliseconds
- * a line (fbcon's scroll repaints the screen: 11 ms under QEMU's TCG), so
- * a write is passed to the sinks a line at a time, at most
- * CONSOLE_HOLD_MAX bytes a hold. One hold for a whole write kept
- * interrupts off on the writer's CPU for as long as the write took to
- * draw: `dmesg`'s one 32 KiB write, over a second -- past the second a
- * TLB shootdown waits for an acknowledgement (docs/testing/flakes.md,
- * 2026-10-21).
+ * The lock is taken with interrupts off, and a sink can take milliseconds a line (fbcon's scroll repaints the screen:
+ * 11 ms under QEMU's TCG), so a write is passed to the sinks a line at a time, at most CONSOLE_HOLD_MAX bytes a hold.
+ * One hold for a whole write kept interrupts off on the writer's CPU for as long as the write took to draw: `dmesg`'s
+ * one 32 KiB write, over a second -- past the second a TLB shootdown waits for an acknowledgement
+ * (docs/testing/flakes.md, 2026-10-21). A caller may have them off itself, over many lines: the watchdog's report.
+ * So each hold is followed by a look for a shootdown.
  */
 
+#include <arch/mmu.h>
 #include <kernel/console.h>
 #include <kernel/spinlock.h>
 #include <kernel/string.h>
@@ -105,6 +103,7 @@ void console_write_log(int level, const char *s, size_t len)
             call = ++g_calls;
         write_call(s, n, call, level);
         spin_unlock_irqrestore(&g_console_lock, st);
+        arch_mmu_shootdown_poll();
         s += n;
         len -= n;
     }

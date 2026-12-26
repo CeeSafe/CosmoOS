@@ -637,6 +637,21 @@ thread's stack (four pages) and a user region that is populated at once. **Fixed
 page each (a fault, a copy on write, a page of a file, a pipe's). The deadline is
 unchanged.
 
+One page is not always short either. With those four fixed and the panic replaced by
+a line in the log, one of three builds had a CPU that took 1.03 s, in a page fault
+that cleared one page; another had three shootdowns of 226, 240 and 381 ms, in which
+the CPU that waited looked 300,000 times, never more than 6 ms apart, so the machine as
+a whole was not held. **Fixed by `masked-shootdown`**: a CPU that clears or copies a
+page, or waits for a spinlock, with interrupts masked answers there. Three builds
+more had one shootdown of 1.07 s, whose CPU was asleep with its interrupts on: under
+TCG a CPU needs QEMU's global lock to wake, and each `pause` of the CPUs that wait
+takes it too. They give that hint only now and then since (`arch_cpu_relax_long`).
+Two boots beside six busy processes on the host then showed one more, in one of them with all of
+this in: a self-test's watchdog fired, and its report named 1300 exited threads that
+waited for the reaper, a line each on the serial port, with interrupts masked for 8 s.
+The reaper's shootdown gave up on that CPU. It answers after each line since, and the
+report names 16 such threads and counts the rest.
+
 **The third instrumented sighting, 2026-11-19, CI** (PR #536's run
 44620425095, job "build, boot, analyze (x86_64, stress)", `test-chaos`,
 13 s into the boot; the PR changes no kernel code). Again in `lockup-sample-busy`, its second half, after
@@ -6558,6 +6573,14 @@ answer. The next boot of the same build, on a quieter host, passed all 531
 tests. Probably the host, which can keep a virtual CPU off its own for
 longer than that; the log says nothing of it, so this is not proven. Not
 widened: the limit is the kernel's own, for a machine that hangs.
+
+**Once more, x86-64, 2026-12-26**, beside an AArch64 guest of four CPUs, and
+then measured: with two busy processes and an analyser on the host, 39 of
+2000 samples in a row had no answer of the spinner's CPU in 5 ms, 21 of 1200
+with the wait of `masked-shootdown` and 18 of 800 with the one before it. **Settled for
+the test:** `lockup-sample` and `lockup-sample-irqoff` ask up to ten times,
+each with the kernel's own limit, and print each miss. A CPU that never
+answers still fails them.
 
 ## Jobs over their limits once OpenSSL and Python are packages, 2026-12-25
 

@@ -373,6 +373,7 @@ Open lines (struck lines are not counted):
 - **SMP-6** nice-to-have, M. Lazy FPU switching (deferred by measurement).
 - **SMP-7** correctness, M. x86-64 under QEMU `-accel kvm -cpu host -smp 4`: the machine resets after `serial: console input on IRQ 4`, where the application processors start (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established.
 - ~~**SMP-9** correctness, S. A process that a signal killed was now and then told as one that ended well: the signal was marked before the status, and a thread of the process on another CPU could see the one without the other, and end with status 0. Seen in CI on 2026-12-25 (`lxtrace`, x86-64).~~ Found and done 2026-12-25 ([report](audit/2026-12-25-kill-status-report.md)).
+- ~~**SMP-10** correctness, S. A processor with its interrupts masked could not answer a TLB shootdown, however long it cleared a page or waited for a lock; after a second the kernel stopped. In a virtual machine that is slow to write, one page took that long.~~ Found and fixed 2026-12-26: it answers while it does either or writes to the console ([report](audit/2026-12-26-masked-shootdown-report.md)).
 
 ## Security and isolation
 

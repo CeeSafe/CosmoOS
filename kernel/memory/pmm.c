@@ -14,6 +14,8 @@
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 
+#include <arch/mmu.h>
+
 #include "buddy.h"
 
 struct page *pmm_page_array;
@@ -277,11 +279,24 @@ struct page *pmm_alloc_pages(unsigned order, unsigned flags)
     if (flags & PMM_FLAGS_ZERO) {
         size_t bytes = PAGE_SIZE << order;
         KASSERT(phys_in_direct_map(page_to_phys(page) + bytes - 1));
-        memset(page_to_virt(page), 0, bytes);
-        if (!arch_irq_enabled())
+        bool masked = !arch_irq_enabled();
+        if (masked)
             __atomic_fetch_add(&g_cleared_masked, 1u << order, __ATOMIC_RELAXED);
+        for (size_t at = 0, n = masked ? 512 : bytes; at < bytes; at += n) {
+            memset((uint8_t *)page_to_virt(page) + at, 0, n);
+            arch_mmu_shootdown_poll();
+        }
     }
     return page;
+}
+
+/* A page's bytes, copied with a lock held. */
+void pmm_copy_page(struct page *to, const struct page *from)
+{
+    for (size_t at = 0; at < PAGE_SIZE; at += 512) {
+        memcpy((uint8_t *)page_to_virt(to) + at, (const uint8_t *)page_to_virt(from) + at, 512);
+        arch_mmu_shootdown_poll();
+    }
 }
 
 void pmm_free_pages(struct page *page, unsigned order)

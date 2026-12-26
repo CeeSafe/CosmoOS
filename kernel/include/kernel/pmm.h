@@ -72,6 +72,7 @@ void pmm_init(void);
 
 struct page *pmm_alloc_pages(unsigned order, unsigned flags);
 void pmm_free_pages(struct page *page, unsigned order);
+void pmm_copy_page(struct page *to, const struct page *from);
 
 static inline struct page *pmm_alloc_page(unsigned flags)
 {
