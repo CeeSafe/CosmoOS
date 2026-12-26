@@ -229,6 +229,35 @@ a loader that is found to be bad is revoked only by the machine's owner, in `dbx
 there is no version check (BOOT-5). Someone who can change the firmware's settings
 can turn it off, so those want a password.
 
+## Measured boot
+
+Verified and Secure Boot refuse what is not signed. Measured boot refuses nothing: it
+leaves a record, in the machine's TPM, of what was started, which nothing that runs later
+can take back. A register of the TPM can only be extended, with the hash of what it was
+and what is added. The firmware has extended registers 0 to 7 with itself, its settings
+and the loader before the loader runs.
+
+`read_boot_file` (`boot/uefi/boot_file.cee`) goes on from there. Each of the loader's
+files is measured as soon as it is in memory, before anything looks at it and from the
+bytes that are then used, by the firmware's `HashLogExtendEvent` (`EFI_TCG2_PROTOCOL`),
+which also puts a line in the firmware's event log: type `EV_IPL`, the file's path.
+
+| Register | What is added, in this order |
+|---|---|
+| 8 | `\cosmo\cmdline` |
+| 9 | `\cosmo\manifest`, `\cosmo\kernel.elf`, `\cosmo\boot.tar` |
+
+These are the registers GRUB uses for the same things. `mkmanifest.py registers IMAGE`
+works out their values for an image, and `/sys/class/tpm/tpm0/pcr-sha256/` has the
+running machine's ([the TPM's driver](../drivers/acpi/design.md)).
+
+A machine with no TPM has no such protocol, and nothing is said. A file that the
+firmware fails to measure gives one line, and nothing after it is measured: the boot
+goes on, and the register has a value that no whole boot gives.
+
+**What it does not do.** Nothing hangs on the registers yet: no key is sealed to them
+(BOOT-9). The event log stays with the firmware; the kernel does not hand it to programs.
+
 ## The boot entry (`boot/uefi/boot_entry.cee`)
 
 Backlog BOOT-12 (the owner's plan, 2026-12-20). A copy installed beside
@@ -477,12 +506,13 @@ address and no calling convention across the boundary.
    slow boot.
 2. `HandleProtocol(LoadedImage)` on the loader's own handle: needed for the
    device handle (step 3) and for the image base/size (step 6).
-3. `read_boot_file(KERNEL_PATH, EfiLoaderData, ...)`: LoadedImage →
+3. `read_boot_file(COSMO_MANIFEST_KERNEL, EfiLoaderData, ...)`: LoadedImage →
    `DeviceHandle` → SimpleFileSystem → `OpenVolume` →
    `Open(L"\\cosmo\\kernel.elf", READ)` → `GetInfo` for the size
    (rejected if 0 or above 64 MiB) → `alloc_pages_low` → `Read`,
-   verified to return exactly `FileSize`. Failure is fatal.
-3a. The same function with `ARCHIVE_PATH` (`\cosmo\boot.tar`) and type
+   verified to return exactly `FileSize`; then it is measured ("Measured
+   boot"). Failure to read is fatal.
+3a. The same function with `COSMO_MANIFEST_ARCHIVE` (`\cosmo\boot.tar`) and type
    `EFI_MEMORY_TYPE_COSMO_ARCHIVE`: a missing file is *not* fatal (the
    loader prints `archive: \cosmo\boot.tar not found; the kernel will
    run without init or modules` and passes zeros); any other error is.
@@ -798,6 +828,7 @@ under TCG; byte-wise `memcpy` of a 115 KiB kernel is not measurable.
 - Verified boot (above): the loader refuses a kernel, archive or command
   line that does not match the manifest signed by a key in its ring.
   The loader itself is signed for Secure Boot.
+- Measured boot (above) records what was started; it stops nothing.
 
 ## Known limitations
 

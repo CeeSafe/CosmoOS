@@ -226,14 +226,16 @@ memory map.
 Failure: `EFI_INVALID_PARAMETER` for bad arguments; the firmware's
 status (typically `EFI_OUT_OF_RESOURCES`) otherwise.
 
-### `KERNEL_PATH`, `ARCHIVE_PATH`
+### `EFI_STATUS read_boot_file(unsigned which, uint32_t kind, bool *fallback, uint8_t **out, size_t *out_size)`
 
-`L"\\cosmo\\kernel.elf"` and `L"\\cosmo\\boot.tar"` on the loader's own
-volume (`scripts/mkimage.sh` places both). The kernel is mandatory; the
-archive is optional and read by the same static helper
-(`read_boot_file` in `main.c`) with `EFI_MEMORY_TYPE_COSMO_ARCHIVE`
-(`0x80000003`, `efi.h`). Size limits are the kernel's (0 < size ≤ 64
-MiB).
+The file `which` in `\cosmo` on the loader's own volume (`scripts/mkimage.sh`
+places them), a `COSMO_MANIFEST_*` or `BOOT_FILE_MANIFEST`, whole, in fresh
+pages from `alloc_pages_low` of the EFI type `kind`, measured into the TPM
+(`boot_file.cee`; design, "Measured boot"). The kernel is mandatory; the
+archive is optional and has the type `EFI_MEMORY_TYPE_COSMO_ARCHIVE`
+(`0x80000003`, `efi.h`). A size of 0 or above 64 MiB, or a short read, is
+`EFI_LOAD_ERROR`; other failures are the firmware's. `*out` and `*out_size`
+are set only on success.
 
 ### `EFI_STATUS elf_load(const uint8_t *file, size_t size, uint16_t machine, const char *machine_name, uint64_t random, struct elf_image *img, bool *fallback_used)`
 

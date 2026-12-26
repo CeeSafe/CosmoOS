@@ -296,6 +296,24 @@ VERIFY_BOOT=0 and checked nothing` and logs it as a warning. The release
 images never do. What verified boot does not cover -- the root
 filesystem, rollback -- is in [Known limitations](limitations.md).
 
+## Measured boot
+
+On a computer with a TPM 2.0 (nearly every PC since 2016, and any that
+runs Windows 11), the loader adds what it starts to two of the chip's
+registers: the command line to register 8, and the manifest, the kernel
+and the boot archive to register 9. Nothing that runs later can set them
+back, so two starts of the same system have the same values, and a
+changed kernel has others:
+
+```text
+cosmo$ cat /sys/class/tpm/tpm0/pcr-sha256/9
+0B6D0E9C...
+```
+
+Write both down after an install or an upgrade, and compare. Nothing is
+refused for having other values. Programs made for Linux's `/dev/tpm0`
+can use the chip, as root.
+
 ## Secure Boot
 
 Verified boot starts with the loader, so somebody who can write to the

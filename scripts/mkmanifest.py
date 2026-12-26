@@ -4,6 +4,7 @@
   mkmanifest.py sign   --key K.key --out manifest KERNEL ARCHIVE CMDLINE
   mkmanifest.py verify --pub K.pub manifest KERNEL ARCHIVE CMDLINE
   mkmanifest.py resign --key K.key IMAGE
+  mkmanifest.py registers IMAGE
 
 Layout (boot/protocol/cosmomanifest.h): magic "COSMOMAN", version 1, three
 files -- kernel.elf, boot.tar, cmdline, in that order -- each a 16-byte NUL
@@ -11,6 +12,9 @@ padded name, a u64 size and the SHA-512 of the contents; then the module
 signing trailer (scripts/modsign.py) over those 280 bytes. The UEFI loader
 refuses to boot unless the signature is by a key in its ring and every file
 matches (docs/boot/design.md, "Verified boot").
+
+`registers` prints what a TPM's registers 8 and 9 hold once the loader has
+measured the files in IMAGE (docs/boot/design.md, "Measured boot").
 
 `resign` rewrites the manifest inside a boot disk image (scripts/mkimage.sh)
 from the three files the image holds: what a test does after changing the
@@ -69,6 +73,18 @@ def check(pub, manifest, blobs):
     if body != payload(blobs):
         return "the files do not match"
     return None
+
+
+def registers(manifest, blobs):
+    """The TPM's SHA-256 registers 8 and 9 after the loader (boot/uefi/boot_file.cee) measured these files."""
+    kernel, archive, cmdline = blobs
+
+    def extended(files):
+        value = bytes(32)
+        for f in files:
+            value = hashlib.sha256(value + hashlib.sha256(f).digest()).digest()
+        return value
+    return {8: extended([cmdline]), 9: extended([manifest, kernel, archive])}
 
 
 def read(path):
@@ -137,7 +153,13 @@ def main(argv):
     r = sub.add_parser("resign")
     r.add_argument("--key", required=True)
     r.add_argument("image")
+    m = sub.add_parser("registers")
+    m.add_argument("image")
     args = ap.parse_args(argv[1:])
+    if args.cmd == "registers":
+        for number, value in registers(esp_get(args.image, MANIFEST_PATH), [esp_get(args.image, p) for p in ESP_PATHS]).items():
+            print(f"{number}: {value.hex().upper()}")
+        return 0
     if args.cmd == "sign":
         seed = modsign.read_hex_key(args.key, "secret key")
         write_atomic(args.out, sign(seed, [read(p) for p in args.files]))

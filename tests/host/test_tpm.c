@@ -11,6 +11,7 @@
  *   faults    a chip that stops at each step, an answer with a length that cannot be: an error, and the next command
  *             works
  *   device    one open at a time, whole commands, an answer in pieces
+ *   registers what /sys shows of them
  *   aml       a DSDT cut at every length, and 20,000 with bytes changed: nothing read outside them
  */
 
@@ -28,6 +29,8 @@
 #include <string.h>
 
 void tpm_init(void);
+bool tpm_there(void);
+bool tpm_register(uint32_t i, uint8_t *out);
 
 /* ---- the machine ---- */
 
@@ -156,6 +159,17 @@ static size_t answer(const uint8_t *in, size_t n, uint8_t *out)
         static const uint8_t who[] = { 0, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 1, 5, 'T', 'E', ' ', 'S' };
         memcpy(out + 10, who, sizeof(who));
         len = 10 + sizeof(who);
+    } else if (code == 0x17e) {
+        /* TPM2_PCR_Read: a counter, the selection, one digest, which here is the register's number. */
+        unsigned reg = 0;
+        for (unsigned i = 0; i < 24; i++)
+            if (in[17 + i / 8] & 1u << i % 8)
+                reg = i;
+        memset(out + 10, 0, 4);
+        memcpy(out + 14, in + 10, 10);
+        memcpy(out + 24, (const uint8_t[]){ 0, 0, 0, 1, 0, 32 }, 6);
+        memset(out + 30, (int)reg, 32);
+        len = 62;
     } else {
         for (size_t i = 10; i < n; i++)
             out[i] = in[n - 1 - (i - 10)];
@@ -550,6 +564,26 @@ static void test_device(void)
     EXPECT(g_live == 0);
 }
 
+static void test_registers(void)
+{
+    uint8_t want[32], got[32];
+    for (int crb = 0; crb < 2; crb++) {
+        machine(crb, 3, 16);
+        tpm_init();
+        EXPECT(tpm_there());
+        for (unsigned i = 0; i < 24; i++) {
+            memset(want, (int)i, 32);
+            EXPECT(tpm_register(i, got) && memcmp(got, want, 32) == 0);
+        }
+        g.fault = NO_READY;
+        EXPECT(!tpm_register(9, got));
+        g.fault = NONE;
+        g.unstarted = true;   /* an answer that is an error */
+        EXPECT(!tpm_register(9, got));
+    }
+    EXPECT(g_live == 0);
+}
+
 static void test_aml(void)
 {
     for (size_t len = 0; len < 60 + sizeof(g_aml) + 20; len++) {
@@ -577,7 +611,8 @@ int main(void)
 {
     static const struct host_test tests[] = {
         { "absent", test_absent }, { "found", test_found },   { "fifo", test_fifo }, { "buffers", test_buffers },
-        { "faults", test_faults }, { "device", test_device }, { "aml", test_aml },
+        { "faults", test_faults }, { "device", test_device },
+        { "registers", test_registers }, { "aml", test_aml },
     };
     harness_klog_hook = on_klog;
     harness_klog_min = 99;

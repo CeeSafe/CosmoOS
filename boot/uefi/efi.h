@@ -413,4 +413,13 @@ struct EFI_RNG_PROTOCOL {
                                 uint8_t *RNGValue);
 };
 
+/* TCG2 Protocol (TCG EFI Protocol Specification 6): the machine's TPM, for boot_file.cee. */
+typedef struct EFI_TCG2_PROTOCOL EFI_TCG2_PROTOCOL;
+struct EFI_TCG2_PROTOCOL {
+    void *GetCapability;
+    void *GetEventLog;
+    EFI_STATUS (EFIAPI *HashLogExtendEvent)(EFI_TCG2_PROTOCOL *This, uint64_t Flags, uint64_t DataToHash,
+                                            uint64_t DataToHashLen, uint8_t *EfiTcgEvent);
+};
+
 #endif /* COSMO_BOOT_EFI_H */

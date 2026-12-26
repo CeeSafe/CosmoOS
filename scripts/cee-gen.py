@@ -75,6 +75,8 @@ PORTS = [
      "Which firmware the loader gives its own memory types (loader.h; memory.c's alloc_pages_low)", None, False),
     ("boot/uefi/elf.cee", "boot/uefi/elf.c", "The loader's reader of the kernel's file (loader.h)", None, False),
     ("boot/uefi/firmware_info.cee", "boot/uefi/firmware_info.c", "What the firmware says of itself: ACPI, Secure Boot (loader.h)", None, False),
+    ("boot/uefi/boot_file.cee", "boot/uefi/boot_file.c",
+     "The loader's files, read and measured into the TPM (loader.h; docs/boot/design.md)", None, False),
     ("boot/uefi/random.cee", "boot/uefi/random.c", "The random number the kernel's address is picked with (loader.h)", None,
      False),
     ("kernel/block/gpt.cee", "kernel/block/gpt.c", "The GUID Partition Table (gpt.h)", None, False),

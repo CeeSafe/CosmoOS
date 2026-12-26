@@ -5076,6 +5076,12 @@ See the [history index](README.md).
   - `test_tpm`; `make test-tpm` with `swtpm`, which CI's image has now.
   - Backlog BOOT-3 and BOOT-9: a step.
   - Report: `docs/audit/2026-12-24-tpm-report.md`.
+- **Measured boot** (2026-12-24, `measured-boot`):
+  - `boot/uefi/boot_file.cee` reads the loader's files and has the firmware measure them
+    into the TPM's registers 8 and 9; `/sys/class/tpm`; `mkmanifest.py registers`.
+  - `make test-tpm`; `test_sysfs`; `test_tpm`.
+  - Backlog BOOT-3 closed.
+  - Report: `docs/audit/2026-12-24-measured-boot-report.md`.
 - **Signals and threads that have ended** (2026-12-24, `dead-threads`):
   - A thread that has left takes no signal while it waits to be reaped (`leaving_locked`),
     so a signal that all the living threads block stays pending.

@@ -11,6 +11,7 @@
  *           and in pieces
  *   gone    a device that has left is -ENODEV to who holds its files, and in
  *           no listing
+ *   tpm     its version and registers where there is one
  *   dmi     what the firmware says, who may read it, its tables whole; a
  *           machine whose firmware says nothing has none of it
  *   memory  each allocation failing in turn
@@ -170,6 +171,17 @@ size_t smbios_raw(bool entry, const uint8_t **at)
 {
     *at = entry ? g_entry : g_table;
     return !g_dmi ? 0 : entry ? sizeof(g_entry) : sizeof(g_table);
+}
+
+/* The TPM's registers (drivers/acpi/tpm.cee has its own test). */
+static bool g_tpm, g_tpm_dumb;
+bool tpm_there(void) { return g_tpm; }
+bool tpm_register(uint32_t i, uint8_t *out)
+{
+    EXPECT(g_tpm && i < 24);
+    for (unsigned b = 0; b < 32; b++)
+        out[b] = (uint8_t)(b * 9 + i);
+    return !g_tpm_dumb;
 }
 
 /* ---- */
@@ -385,6 +397,30 @@ static void test_dmi(void)
     g_dmi = false;
 }
 
+static void test_tpm(void)
+{
+    char b[80];
+    struct vnode *v;
+    EXPECT(find("class/tpm", &v) == -ENOENT);
+    g_tpm = true;
+    says("class/tpm/tpm0/tpm_version_major", "2\n");
+    says("class/tpm/tpm0/pcr-sha256/0", "0009121B242D363F48515A636C757E879099A2ABB4BDC6CFD8E1EAF3FC050E17\n");
+    says("class/tpm/tpm0/pcr-sha256/23", "172029323B444D565F68717A838C959EA7B0B9C2CBD4DDE6EFF8010A131C252E\n");
+    EXPECT(find("class/tpm/tpm0/pcr-sha256/24", &v) == -ENOENT && find("class/tpm/tpm0/pcr-sha256/00", &v) == -ENOENT);
+    EXPECT(find("class/tpm/tpm0/pcr-sha256/9", &v) == 0 && v->mode == 0444);
+    g_tpm_dumb = true;
+    EXPECT(reads(v, b, sizeof(b)) == -ENODEV);
+    g_tpm_dumb = false;
+    put(v);
+    unsigned kept = g_nblk;
+    g_nblk = 0;
+    g_dirs = g_files = 0;
+    walk(g_mnt.root, g_mnt.root, 0);
+    EXPECT(g_dirs == 32 + 3 && g_files == 113 + 25);
+    g_nblk = kept;
+    g_tpm = false;
+}
+
 static void test_memory(void)
 {
     char b[64];
@@ -408,7 +444,7 @@ static void test_memory(void)
 int main(void)
 {
     static const struct host_test tests[] = {
-        { "texts", test_texts }, { "walk", test_walk }, { "gone", test_gone }, { "dmi", test_dmi }, { "memory", test_memory },
+        { "texts", test_texts }, { "walk", test_walk }, { "gone", test_gone }, { "dmi", test_dmi }, { "tpm", test_tpm }, { "memory", test_memory },
     };
     EXPECT(sysfs_init() == 0 && g_fs != NULL && strcmp(g_fs->name, "sysfs") == 0);
     EXPECT(g_fs->mount(g_fs, (struct blkdev *)&g_mnt, 0, &g_mnt) == -EINVAL);

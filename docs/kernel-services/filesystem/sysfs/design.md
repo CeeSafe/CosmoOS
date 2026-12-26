@@ -23,6 +23,7 @@ here: a setting is `sysctl`'s, an interface's is netlink's or `netctl`'s.
 | `bus/pci/devices/0000:BB:DD.F/` | vendor, device, class, revision, `uevent` with the driver's name, the first 256 bytes of `config` | the device model's PCI bus |
 | `class/dmi/id/` | the machine's maker, model, serial number, UUID and firmware, as far as the firmware says | `smbios_field_text` ([SMBIOS](../../../drivers/acpi/design.md)) |
 | `firmware/dmi/tables/` | the firmware's tables as they are, for `dmidecode` | `smbios_raw` |
+| `class/tpm/tpm0/` | the TPM's version, 2, and its SHA-256 registers, `pcr-sha256/0` to `23` | `tpm_register` ([the TPM](../../../drivers/acpi/design.md)) |
 | `kernel/mm/transparent_hugepage/` | `never`, and the size one would have | this kernel makes none |
 | `firmware/efi/fw_platform_size` | 64: every machine here starts by UEFI | |
 | `fs/cgroup/` | an empty directory: there are no control groups | |
@@ -37,7 +38,7 @@ to learn an interface's PCI address does not learn it.
 
 A serial number, the UUID and the tables are for the superuser alone (mode 0400), as on
 Linux. A machine whose firmware has no tables has neither `dmi` directory, and a field
-that its firmware does not have has no file.
+that its firmware does not have has no file. A machine with no TPM has no `class/tpm`.
 
 Block devices have major number 259, Linux's for those without one of their own,
 and the minor that their file in `/dev` has (`stat`'s `st_rdev`,
