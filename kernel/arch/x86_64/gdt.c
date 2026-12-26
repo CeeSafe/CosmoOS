@@ -3,8 +3,8 @@
  *
  * The GDT layout is identical on every CPU; only the TSS descriptor
  * points at a different TSS, whose IST1 is that CPU's double-fault
- * stack. CPU 0's tables are static so they exist before the heap; APs'
- * tables are allocated by the boot CPU before each AP is started.
+ * stack. They are in the page before the CPU's struct percpu, its entry
+ * page (x86/entry.inc), which a program's own page tables map too.
  */
 
 #include <kernel/errno.h>
@@ -17,6 +17,7 @@
 #include <arch/cpu.h>
 
 #include <x86/gdt.h>
+#include <x86/pti.h>
 
 /* 64-bit code/data descriptors. Base and limit are ignored in long mode
  * except for the TSS. Flags: P, DPL, S, type; L for 64-bit code. */
@@ -64,10 +65,12 @@ struct x86_cpu_tables {
     struct gdt gdt;
     struct tss tss __attribute__((aligned(16)));
     uintptr_t ist_top[IST_COUNT];   /* index = IST slot - 1 */
+    uint64_t words[4] __attribute__((aligned(256)));   /* x86/entry.inc's: ENTRY_USER_RSP and on */
+    uint8_t stack[] __attribute__((aligned(16)));      /* the entry stack: the rest of the page, down from its end */
 };
+_Static_assert(offsetof(struct x86_cpu_tables, words) == 0x100, "entry.inc's words");
 
-static struct x86_cpu_tables g_boot_tables __attribute__((aligned(16)));
-static uint8_t g_boot_ist_stacks[IST_COUNT][IST_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t g_boot_ist_stacks[IST_COUNT][IST_STACK_SIZE] __attribute__((aligned(4096)));
 static struct x86_cpu_tables *g_tables[CONFIG_MAX_CPUS];
 
 static void set_tss_descriptor(struct gdt *g, const struct tss *t)
@@ -137,29 +140,24 @@ __no_stack_protector void gdt_init(void)   /* before the per-CPU block (BUILD-1)
     uintptr_t tops[IST_COUNT];
     for (unsigned i = 0; i < IST_COUNT; i++)
         tops[i] = (uintptr_t)(g_boot_ist_stacks[i] + IST_STACK_SIZE);
-    tables_init(&g_boot_tables, tops);
-    g_tables[0] = &g_boot_tables;
-    tables_load(&g_boot_tables);
+    g_tables[0] = percpu_boot_entry_page();
+    tables_init(g_tables[0], tops);
+    tables_load(g_tables[0]);
 }
 
-int gdt_alloc_cpu(unsigned cpu)
+int gdt_alloc_cpu(unsigned cpu, void *page)
 {
     KASSERT(cpu > 0 && cpu < CONFIG_MAX_CPUS);
     if (g_tables[cpu] != NULL)
         return 0;
 
-    struct x86_cpu_tables *t = kmalloc(sizeof(*t), KMEM_ZERO);
-    if (t == NULL)
-        return -ENOMEM;
-    KASSERT(((uintptr_t)t & 0xF) == 0);
-
+    struct x86_cpu_tables *t = page;
     uintptr_t tops[IST_COUNT] = { 0 };
     for (unsigned i = 0; i < IST_COUNT; i++) {
         vaddr_t stack = vm_kernel_alloc(IST_STACK_SIZE, VM_KALLOC_GUARD | VM_KALLOC_POPULATE, VM_PROT_RW);
         if (stack == 0) {
             for (unsigned j = 0; j < i; j++)
                 vm_kernel_free(tops[j] - IST_STACK_SIZE);
-            kfree(t);
             return -ENOMEM;
         }
         tops[i] = stack + IST_STACK_SIZE;
@@ -167,6 +165,7 @@ int gdt_alloc_cpu(unsigned cpu)
 
     tables_init(t, tops);
     g_tables[cpu] = t;
+    x86_pti_add_cpu(t, tops);
     return 0;
 }
 
@@ -184,6 +183,8 @@ __no_stack_protector void gdt_init_cpu(unsigned cpu)   /* before the per-CPU blo
 
 void gdt_set_kernel_stack(uint64_t rsp0)
 {
+    /* A program with page tables of its own cannot reach its thread's
+     * stack: there every trap starts at the end of the entry page. */
     struct x86_cpu_tables *t = g_tables[arch_cpu_id()];
-    t->tss.rsp[0] = rsp0;
+    t->tss.rsp[0] = x86_pti_on ? (uintptr_t)t + PAGE_SIZE : rsp0;
 }

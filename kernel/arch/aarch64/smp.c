@@ -130,8 +130,9 @@ uint32_t arch_smp_boot_hw_id(void)
     return (uint32_t)MPIDR_AFFINITY(READ_SYSREG(mpidr_el1));
 }
 
-int arch_smp_prepare_cpu(unsigned cpu)
+int arch_smp_prepare_cpu(unsigned cpu, void *entry_page)
 {
+    (void)entry_page;
     (void)cpu;
     return 0;
 }

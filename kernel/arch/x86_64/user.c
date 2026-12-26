@@ -16,6 +16,7 @@
 
 #include <x86/cpu.h>
 #include <x86/gdt.h>
+#include <x86/pti.h>
 #include <x86/trapframe.h>
 
 #define MSR_STAR           0xC0000081u
@@ -33,6 +34,7 @@
 #define USER_SS (GDT_USER_DATA | 3)
 
 void x86_syscall_entry(void);
+void x86_user_return(const struct arch_trap_frame *frame) __noreturn;   /* isr.S */
 
 void arch_syscall_init_cpu(void)
 {
@@ -40,7 +42,7 @@ void arch_syscall_init_cpu(void)
     /* SYSCALL: CS = 0x08, SS = 0x10. SYSRET: CS = 0x10 + 16 = 0x20 (|3),
      * SS = 0x10 + 8 = 0x18 (|3). The GDT layout was chosen for this. */
     wrmsr(MSR_STAR, ((uint64_t)GDT_KERNEL_DATA << 48) | ((uint64_t)GDT_KERNEL_CODE << 32));
-    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)x86_syscall_entry);
+    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)(x86_pti_on ? x86_syscall_entry_pti : x86_syscall_entry));
     wrmsr(MSR_SFMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT);
     /* While in the kernel GS_BASE is the per-CPU block and the "other"
      * base (swapped in on return to user) is 0. */
@@ -49,51 +51,10 @@ void arch_syscall_init_cpu(void)
 
 void arch_user_enter(uintptr_t entry, uintptr_t sp)
 {
-    struct thread *t = thread_current();
-    KASSERT(t != NULL && t->proc != NULL);
-
-    arch_irq_disable();
-
-    /* Publish this thread's kernel stack for the SYSCALL entry and for
-     * traps from ring 3 (TSS rsp0), in case we got here without a
-     * switch. */
-    uintptr_t kstack = t->stack_base + t->stack_size;
-    this_cpu()->kernel_stack_top = kstack;
-    gdt_set_kernel_stack(kstack);
-
-    /* IRETQ frame: ss, rsp, rflags (IF set, everything else clear),
-     * cs, rip. General registers are zeroed so nothing kernel-side
-     * leaks to the first user instruction. */
-    __asm__ volatile(
-        "swapgs\n\t"
-        "pushq %[ss]\n\t"
-        "pushq %[sp]\n\t"
-        "pushq %[fl]\n\t"
-        "pushq %[cs]\n\t"
-        "pushq %[ip]\n\t"
-        "xorl %%eax, %%eax\n\t"
-        "xorl %%ebx, %%ebx\n\t"
-        "xorl %%ecx, %%ecx\n\t"
-        "xorl %%edx, %%edx\n\t"
-        "xorl %%esi, %%esi\n\t"
-        "xorl %%edi, %%edi\n\t"
-        "xorl %%ebp, %%ebp\n\t"
-        "xorl %%r8d, %%r8d\n\t"
-        "xorl %%r9d, %%r9d\n\t"
-        "xorl %%r10d, %%r10d\n\t"
-        "xorl %%r11d, %%r11d\n\t"
-        "xorl %%r12d, %%r12d\n\t"
-        "xorl %%r13d, %%r13d\n\t"
-        "xorl %%r14d, %%r14d\n\t"
-        "xorl %%r15d, %%r15d\n\t"
-        "cmpb $0, x86_spec_clear(%%rip)\n\t"   /* spec_ops.S */
-        "je 1f\n\t"
-        "verw x86_spec_selector(%%rip)\n\t"
-        "1: iretq\n\t"
-        :
-        : [ss] "i"(USER_SS), [sp] "r"(sp), [fl] "i"(RFLAGS_IF | 0x2), [cs] "i"(USER_CS), [ip] "r"(entry)
-        : "memory");
-    __builtin_unreachable();
+    /* Everything else zero, so nothing of the kernel's reaches the first
+     * user instruction. */
+    struct arch_user_regs r = { .rip = entry, .rsp = sp };
+    arch_user_enter_regs(&r);
 }
 
 void x86_syscall_return_check(struct x86_syscall_frame *frame);
@@ -244,35 +205,9 @@ void arch_user_enter_regs(const struct arch_user_regs *r)
     this_cpu()->kernel_stack_top = kstack;
     gdt_set_kernel_stack(kstack);
     wrmsr(0xC0000100u, t->tls_base);   /* MSR_FS_BASE for this thread */
-    /* Build the IRETQ frame, then load every general register from the
-     * copy with rax as the base pointer, rax itself last. */
-    __asm__ volatile(
-        "swapgs\n\t"
-        "pushq %[ss]\n\t"
-        "pushq 0x38(%%rax)\n\t"   /* rsp */
-        "pushq 0x88(%%rax)\n\t"   /* rflags */
-        "pushq %[cs]\n\t"
-        "pushq 0x80(%%rax)\n\t"   /* rip */
-        "movq 0x08(%%rax), %%rbx\n\t"
-        "movq 0x10(%%rax), %%rcx\n\t"
-        "movq 0x18(%%rax), %%rdx\n\t"
-        "movq 0x20(%%rax), %%rsi\n\t"
-        "movq 0x28(%%rax), %%rdi\n\t"
-        "movq 0x30(%%rax), %%rbp\n\t"
-        "movq 0x40(%%rax), %%r8\n\t"
-        "movq 0x48(%%rax), %%r9\n\t"
-        "movq 0x50(%%rax), %%r10\n\t"
-        "movq 0x58(%%rax), %%r11\n\t"
-        "movq 0x60(%%rax), %%r12\n\t"
-        "movq 0x68(%%rax), %%r13\n\t"
-        "movq 0x70(%%rax), %%r14\n\t"
-        "movq 0x78(%%rax), %%r15\n\t"
-        "movq 0x00(%%rax), %%rax\n\t"
-        "iretq\n\t"
-        :
-        : "a"(&regs), [ss] "i"(USER_SS), [cs] "i"(USER_CS)
-        : "memory");
-    __builtin_unreachable();
+    struct arch_trap_frame f = { 0 };
+    arch_user_regs_to_trap(&f, &regs);
+    x86_user_return(&f);   /* isr.S */
 }
 
 /* Decide the return path after a system call (docs/kernel/process/design.md

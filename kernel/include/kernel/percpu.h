@@ -73,6 +73,13 @@ struct percpu {
     bool hard_reported;
 };
 
+/* A CPU's block and the page before it, which is the architecture's (x86-64's entry page: x86/entry.inc). */
+struct percpu_area {
+    uint8_t entry[4096];
+    struct percpu pc;
+} __attribute__((aligned(4096)));
+void *percpu_boot_entry_page(void);
+
 /* Assembly (syscall entry) relies on these offsets. */
 STATIC_ASSERT(offsetof(struct percpu, self) == 0, "percpu.self offset");
 STATIC_ASSERT(offsetof(struct percpu, kernel_stack_top) == 8, "percpu.kernel_stack_top offset");

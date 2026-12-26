@@ -23,6 +23,7 @@
 #include <kernel/percpu.h>
 #include <kernel/pmm.h>
 #include <kernel/spinlock.h>
+#include <kernel/string.h>
 #include <kernel/timer.h>
 
 #include <arch/cpu.h>
@@ -30,6 +31,7 @@
 
 #include <x86/cpu.h>
 #include <x86/paging.h>
+#include <x86/pti.h>
 
 #define LEVEL_PML4 4u
 #define LEVEL_PDPT 3u
@@ -177,6 +179,8 @@ static pte_t *descend(struct arch_mmu_context *ctx, vaddr_t va, unsigned target_
                 return NULL;
             }
             *e = child | PTE_P | PTE_RW | (user ? PTE_US : 0);
+            if (level == LEVEL_PML4 && user && x86_pti_on)
+                e[PT_ENTRIES] = *e;   /* the program's own table, on the page after */
         } else if (level != LEVEL_PML4 && (*e & PTE_PS)) {
             *rc = -EEXIST; /* a large page already covers this range */
             return NULL;
@@ -194,7 +198,7 @@ int arch_mmu_context_init(struct arch_mmu_context *ctx)
     probe();
     /* The root must sit below 4 GiB: the AP trampoline loads it into
      * CR3 from 32-bit protected mode before entering long mode. */
-    struct page *page = pmm_alloc_page(PMM_FLAGS_ZERO | PMM_FLAGS_ZONE_DMA32);
+    struct page *page = pmm_alloc_pages(x86_pti_on, PMM_FLAGS_ZERO | PMM_FLAGS_ZONE_DMA32);   /* on: two, the first even */
     if (page == NULL)
         return -ENOMEM;
     page->flags |= PG_PAGETABLE;
@@ -213,6 +217,8 @@ int arch_mmu_context_init_user(struct arch_mmu_context *ctx, const struct arch_m
     const pte_t *src = table_at(kernel->root);
     for (unsigned i = PT_ENTRIES / 2; i < PT_ENTRIES; i++)
         dst[i] = src[i];
+    if (x86_pti_on)
+        x86_pti_fill(dst + PT_ENTRIES);
     g_user_contexts_exist = true;
     return 0;
 }
@@ -274,11 +280,13 @@ void arch_mmu_context_destroy(struct arch_mmu_context *ctx)
         free_table_tree(pml4[i] & PTE_ADDR_MASK, LEVEL_PDPT);
         pml4[i] = 0;
     }
+    if (x86_pti_on)
+        memset(pml4 + PT_ENTRIES, 0, PAGE_SIZE);   /* no copy of what is freed */
 
     struct page *root = phys_to_page(ctx->root);
     KASSERT(root != NULL);
     root->flags &= ~PG_PAGETABLE;
-    pmm_free_page(root);
+    pmm_free_pages(root, x86_pti_on);
     ctx->root = 0;
 }
 

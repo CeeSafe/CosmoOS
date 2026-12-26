@@ -6715,3 +6715,11 @@ boot with one CPU. **Attributed and fixed the same day** (`usb-mouse`): the refu
 before the first non-blocking `connect` returned, which told it, so the second one was a new
 attempt. `tools/refused-connect-probe.py --old` makes that happen each time. The test takes both
 answers now. Nothing in the kernel was wrong: Linux answers the same way.
+
+## `lxdgram`: an error told twice, ARM64, 2026-12-26
+
+`lxdgram: FAIL get(s, SOCKET, SO_ERROR) == 0 (line 300)`, once, in CI's `entropy boots`.
+**Attributed and fixed the same day** (NET-39, on `page-isolation`): the record of a failed
+datagram waited in the error queue before the socket's pending error was set, so a program that
+took it at once was told the error again. A real defect, on any computer with two CPUs.
+`tools/error-order-probe.py --old` shows it each time.

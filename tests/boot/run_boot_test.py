@@ -331,7 +331,9 @@ if GUARD:
     if ARCH == "aarch64":
         REQUIRED_MARKERS += [r"^\[ INFO\] hardening: aarch64: pan wxn$"]
     else:
-        REQUIRED_MARKERS += [r"^\[ INFO\] hardening: x86-64: nx smep smap umip$", r"^usertest: umip: enforced$"]
+        REQUIRED_MARKERS += [r"^\[ INFO\] hardening: x86-64: nx smep smap umip$", r"^usertest: umip: enforced$",
+                             r"^\[ INFO\] speculation: x86-64: .*page tables of their own for programs",
+                             r"^\[ INFO\] selftest: user-tables: a program's view of the kernel is \d+ pages"]
     REQUIRED_MARKERS += [r"^\[ INFO\] selftest: uaccess-guard: guard live"]
 # The speculation policy in force (docs/kernel/security/speculation.md): the
 # emulated processors have none of x86-64's registers, and QEMU's

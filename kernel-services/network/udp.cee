@@ -157,7 +157,8 @@ extern "C" {
     fn sock_wake_ref(s: *mut socket) -> *mut socket;
     fn sock_wake_unref(s: *mut socket);
     fn sock_wake(s: *mut socket);
-    fn sock_set_error(s: *mut socket, err: i32);
+    fn sock_note_error(s: *mut socket, err: i32);
+    fn ksock_error_peek(s: *mut socket, token: *mut u64) -> i32;
 }
 
 extern "C" {
@@ -766,9 +767,6 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32, what: *mut ne
         if (asked(pcb, remote)) {
             word = 0 - truncate<i32>(Ptr.toBorrow(what as *net_info).err);
             given = !e.isNull();
-            if (given) {
-                mbufq_enqueue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq, e); // or freed, too many waiting
-            }
         } else if (Ptr.toBorrow(pcb as *udp_pcb).remote.port != 0 && (err != -EMSGSIZE || staysWhole(pcb, remote))) {
             word = err;
         }
@@ -776,6 +774,12 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32, what: *mut ne
     // Held across the unlock: a release takes the pcb off the list under the lock, and frees the socket after its last
     // wake (design.md, "UDP").
     let sock = if (word == 0) 0 as *mut socket else sock_wake_ref(Ptr.toBorrow(pcb as *udp_pcb).sock);
+    if (!sock.isNull()) {
+        sock_note_error(sock, word); // before the record, which makes the socket ready: SO_ERROR may be asked next (N21)
+    }
+    if (given) {
+        mbufq_enqueue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq, e); // or freed, too many waiting
+    }
     spin_unlock_irqrestore(pcbsLock(), s);
     if (!given && !e.isNull()) {
         m_freem(e);
@@ -783,7 +787,7 @@ unsafe fn errorNotify(local: *netaddr, remote: *netaddr, err: i32, what: *mut ne
     if (sock.isNull()) {
         return false;
     }
-    sock_set_error(sock, word); // wakes; invariant N21
+    sock_wake(sock);
     sock_wake_unref(sock);
     return true;
 }
@@ -813,11 +817,23 @@ unsafe fn noted(pcb: *mut udp_pcb, to: *netaddr, rc: i32) -> i32 {
     return rc;
 }
 
-/// The oldest thing said of a datagram that failed, or null: a struct net_info, then the datagram's own bytes.
-/// Safety: `pcb` is a pcb udp_pcb_init made.
+/// The oldest thing said of a datagram that failed, or null: a struct net_info, then the datagram's own bytes. With the
+/// last of them goes the socket's pending error: `token` names it (ksock_error_delivered), else 0. Under the lock, as
+/// errorNotify writes the two: whoever has seen one of them finds the other here.
+/// Safety: `pcb` is a pcb udp_pcb_init made, of a live socket; `token` is writable.
 @export("udp_recv_error")
-unsafe fn recvError(pcb: *mut udp_pcb) -> *mut mbuf =>
-    mbufq_dequeue(borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq);
+unsafe fn recvError(pcb: *mut udp_pcb, token: *mut u64) -> *mut mbuf {
+    let q = borrow mut Ptr.toBorrowMut(pcb).errq as *mut mbufq;
+    let s = spin_lock_irqsave(pcbsLock());
+    ksock_error_peek(Ptr.toBorrow(pcb as *udp_pcb).sock, token);
+    let m = mbufq_dequeue(q);
+    if (m.isNull() || mbufq_len(q) > 0) {
+        let none = SliceMut.fromRaw(token, 1);
+        none[0] = 0;
+    }
+    spin_unlock_irqrestore(pcbsLock(), s);
+    return m;
+}
 
 /// Whether a socket is bound to `local`, and connected to nobody else than `remote`: what a "packet too big" about a
 /// datagram must name before it is believed (icmp6.cee).

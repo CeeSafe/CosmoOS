@@ -94,7 +94,7 @@ P8's assert depends on it.
 **P11. SWAPGS exactly once per direction.** `x86_syscall_entry` swaps
 on entry and before `sysretq`; `isr_common` swaps on entry and before
 `iretq` only when the saved CS at frame offset 144 has RPL 3;
-`arch_user_enter` swaps once before `iretq`. `KERNEL_GS_BASE` is 0 while
+`x86_user_return`, which `arch_user_enter` ends in, swaps once before `iretq`. `KERNEL_GS_BASE` is 0 while
 the kernel runs, so a double swap would leave GS at 0 and the next
 per-CPU access would fault at address 0. Check: test `process-user`
 (43 syscalls plus a tick-driven preemption of user code, all returning
@@ -106,7 +106,9 @@ single-step trap, forward string direction, SMAP enforced, and no
 nested-task flag. Check: review of `arch_syscall_init_cpu`.
 
 **P13. The syscall entry's kernel stack is always the current thread's.**
-`percpu.kernel_stack_top` (offset 8) and TSS `rsp0` are written by
+`percpu.kernel_stack_top` (offset 8) and TSS `rsp0` (which is the entry
+page's stack for every thread where programs have page tables of their own;
+`isr.S` then takes offset 8 too) are written by
 `arch_thread_switch_prepare` before every context switch and by
 `arch_user_enter`; `syscall_entry.S` reads offset 8 and parks the user
 rsp at offset 16. Check: build (`STATIC_ASSERT` on the offsets), test

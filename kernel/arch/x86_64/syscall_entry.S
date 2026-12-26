@@ -12,24 +12,41 @@
  *   r9 r8 r10 rdx rsi rdi     arguments 6..1
  *   rax                       number in / result out
  *   rip cs rflags rsp ss      user return state
+ *
+ * x86_syscall_entry_pti is the same where programs have page tables of
+ * their own (isr.S): until the kernel's are in force, only the entry page
+ * and this section can be reached, and rsp is the one register to spare.
  */
 
-#define PERCPU_KERNEL_STACK_TOP 8
-#define PERCPU_USER_RSP_SCRATCH 16
+#include <x86/entry.inc>
+
 #define USER_CS 0x23
 #define USER_SS 0x1b
 
-    .section .text, "ax", @progbits
-    .globl x86_syscall_entry
-    .type x86_syscall_entry, @function
-x86_syscall_entry:
+    .section .entry.text, "ax", @progbits
+    .macro SYSCALL_ENTRY suffix, pti
+    .globl x86_syscall_entry\suffix
+    .type x86_syscall_entry\suffix, @function
+x86_syscall_entry\suffix:
     swapgs
+    .if \pti
+    movq %rsp, %gs:ENTRY_USER_RSP
+    movq %cr3, %rsp
+    movq %rsp, %gs:ENTRY_CR3_CALL
+    andq $~CR3_USER, %rsp
+    movq %rsp, %cr3
+    .else
     movq %rsp, %gs:PERCPU_USER_RSP_SCRATCH
+    .endif
     movq %gs:PERCPU_KERNEL_STACK_TOP, %rsp
 
     /* iret-style return state */
     pushq $USER_SS
+    .if \pti
+    pushq %gs:ENTRY_USER_RSP
+    .else
     pushq %gs:PERCPU_USER_RSP_SCRATCH
+    .endif
     pushq %r11                  /* rflags */
     pushq $USER_CS
     pushq %rcx                  /* rip */
@@ -82,7 +99,7 @@ x86_syscall_entry:
      * X86_SYSCALL_FULL_RESTORE when the frame must be returned through
      * IRETQ: a rewritten register set, or a rip SYSRET may not load. */
     testq $1, (%rsp)
-    jnz full_restore
+    jnz 3f
     addq $24, %rsp              /* flags, rcx, r11: SYSRET reloads the latter two from rip/rflags */
     popq %r15
     popq %r14
@@ -101,16 +118,18 @@ x86_syscall_entry:
     popq %rcx                   /* rip */
     addq $8, %rsp               /* cs */
     popq %r11                   /* rflags */
+    CLEAR_BUFFERS
+    .if \pti
+    popq %gs:ENTRY_USER_RSP
+    TO_USER_TABLES %rsp
+    movq %gs:ENTRY_USER_RSP, %rsp
+    .else
     popq %rsp                   /* user rsp; ss discarded implicitly */
-
-    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
-    je 1f
-    verw x86_spec_selector(%rip)
-1:
+    .endif
     swapgs
     sysretq
 
-full_restore:
+3:
     addq $8, %rsp               /* flags */
     popq %rcx
     popq %r11
@@ -127,14 +146,13 @@ full_restore:
     popq %rsi
     popq %rdi
     popq %rax
-    /* rip cs rflags rsp ss remain: an IRETQ frame. A non-canonical rip
-     * faults in user mode here, never in the kernel. */
-    cmpb $0, x86_spec_clear(%rip)   /* spec_ops.S */
-    je 2f
-    verw x86_spec_selector(%rip)
-2:
-    swapgs
-    iretq
-    .size x86_syscall_entry, . - x86_syscall_entry
+    /* rip cs rflags rsp ss remain: an IRETQ frame, whose rip is canonical
+     * (arch_user_regs_sanitize) or faults in user mode. */
+    IRET_TO_USER \pti
+    .size x86_syscall_entry\suffix, . - x86_syscall_entry\suffix
+    .endm
+
+    SYSCALL_ENTRY , 0
+    SYSCALL_ENTRY _pti, 1
 
     .section .note.GNU-stack, "", @progbits

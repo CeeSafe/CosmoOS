@@ -62,13 +62,14 @@ struct x86_sim {
     /* what the policy must come to */
     uint64_t spec_ctrl;
     bool auto_ibrs, ibpb, clear;
+    bool tables;            /* programs get page tables without the kernel */
     const char *open;       /* the line after "open on this processor: " */
 };
 
 static const struct x86_sim *g_x86;
 static uint64_t g_spec_ctrl, g_efer;
 static unsigned g_ibpbs, g_refills;
-static int g_clear;
+static int g_clear, g_tables, g_starts;
 
 void x86_spec_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *w)
 {
@@ -147,6 +148,16 @@ void x86_spec_set_clear(bool on)
     g_clear = on;
 }
 
+void x86_pti_set(bool on)
+{
+    g_tables = on;
+}
+
+void x86_pti_start(void)
+{
+    g_starts++;
+}
+
 void x86_spec_refill_returns(void)
 {
     g_refills++;
@@ -163,9 +174,9 @@ void x86_spec_refill_returns(void)
 static const struct x86_sim x86_processors[] = {
     { .name = "Core i7-6700 (Skylake), microcode of 2019", .vendor = INTEL, .signature = 0x506E3, .leaf7_ebx = BIT(11),
       .leaf7_edx = SPEC_EDX, .spec_ctrl = 2, .ibpb = true, .clear = true,
-      .open = "Meltdown (no page-table isolation), returns (Retbleed, SRSO), store bypass" },
+      .tables = true, .open = "returns (Retbleed, SRSO), store bypass" },
     { .name = "Core i7-4770 (Haswell) as it was sold", .vendor = INTEL, .signature = 0x306C3, .leaf7_ebx = BIT(11),
-      .open = "Meltdown (no page-table isolation), internal buffers (microcode without MD_CLEAR), "
+      .tables = true, .open = "internal buffers (microcode without MD_CLEAR), "
               "branches between programs (no IBPB), store bypass" },
     /* RDCL_NO, IBRS_ALL, SKIP_L1DFL_VMENTRY and MDS_NO, but TSX, whose abort reads the same buffers */
     { .name = "Xeon Gold 6230 (Cascade Lake)", .vendor = INTEL, .signature = 0x50657, .leaf7_ebx = BIT(11),
@@ -201,7 +212,7 @@ static const struct x86_sim x86_processors[] = {
       .open = "branches between programs (no IBPB), store bypass" },
     /* a maker this file does not know gets the cautious reading */
     { .name = "an unknown maker", .vendor = "CentaurHauls", .signature = 0x006FE,
-      .open = "Meltdown (no page-table isolation), internal buffers (microcode without MD_CLEAR), "
+      .tables = true, .open = "internal buffers (microcode without MD_CLEAR), "
               "branches between programs (no IBPB), store bypass" },
 };
 
@@ -229,7 +240,8 @@ static void every_x86_processor_gets_what_it_offers_and_no_more(void)
         g_spec_ctrl = 0;
         g_efer = BIT(11);
         g_ibpbs = g_refills = 0;
-        g_clear = -1;
+        g_clear = g_tables = -1;
+        g_starts = 0;
         g_log[0] = '\0';
         x86_spec_init();
         x86_spec_cpu_start();
@@ -238,7 +250,8 @@ static void every_x86_processor_gets_what_it_offers_and_no_more(void)
         arch_hardening_report();
         const char *open = strstr(g_log, "open on this processor: ");
         bool ok = g_spec_ctrl == p->spec_ctrl && !!(g_efer & BIT(21)) == p->auto_ibrs && g_ibpbs == p->ibpb &&
-                  g_clear == 1 && plan_of(p).clear_buffers == p->clear && g_refills == 1 && open != NULL &&
+                  g_clear == 1 && g_tables == p->tables && g_starts == 1 &&
+                  !!strstr(g_log, "page tables of their own for programs") == p->tables && plan_of(p).clear_buffers == p->clear && g_refills == 1 && open != NULL &&
                   strncmp(open + 24, p->open, strlen(p->open)) == 0 && open[24 + strlen(p->open)] == '\n';
         if (!ok)
             fprintf(stderr, "%s: spec_ctrl 0x%llx efer 0x%llx ibpb %u clear %d\n%s", p->name,
@@ -292,7 +305,7 @@ static void no_combination_of_announcements_faults_or_hides(void)
         if ((s.signature & 0xF00) == 0x600)
             atom = m == 0x1C || m == 0x26 || m == 0x27 || m == 0x35 || m == 0x36;
         if ((n & 1) && !atom) {
-            EXPECT(p.open_meltdown == !(s.arch_caps & 1));
+            EXPECT(p.own_tables == !(s.arch_caps & 1));
             EXPECT((s.arch_caps & BIT(5)) || p.clear_buffers || p.open_buffers);
         }
     }

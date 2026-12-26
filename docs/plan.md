@@ -557,7 +557,7 @@ Sources: inventory §§2.9 and 3 and [security design](kernel/security/design.md
   semantics, and a no-entropy boot in CI. Source health tests (SP 800-90B
   repetition and adaptive-proportion) remain open in the inventory §2.9.
 - [x] **Implementation/validation — speculative-execution policy.** Document
-  supported CPUs, threat assumptions and the mitigations that must be enabled/tested. *2026-12-23: [the policy](kernel/security/speculation.md); what is left is [backlog](backlog.md) SEC-16 to SEC-18.*
+  supported CPUs, threat assumptions and the mitigations that must be enabled/tested. *2026-12-23: [the policy](kernel/security/speculation.md); what is left is [backlog](backlog.md) SEC-16 to SEC-18 and SEC-20.*
 - [ ] **Implementation — module anti-rollback.** Add signature versioning and
   policy for rejecting obsolete signed modules without breaking recovery workflows. *2026-10-20: open; [backlog](backlog.md) BOOT-5.*
 

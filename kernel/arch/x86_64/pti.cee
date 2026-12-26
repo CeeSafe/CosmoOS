@@ -1,0 +1,291 @@
+// pti.cee - Page tables of their own for programs (x86/pti.h; docs/kernel/security/speculation.md, "Page tables of
+// their own").
+//
+// The kernel is mapped, without access, in every address space, so that entering it changes no tables. An Intel
+// processor without RDCL_NO lets a load run ahead of that check, and a program can time what it found (Meltdown). There
+// each program's space has two top-level tables, side by side (mmu.c): the kernel's view of it, which is as ever, and
+// the program's own on the page after. Both have the program's half; of the kernel's half the program's own has only
+// what a processor touches before the kernel's tables are in force again, and after they no longer are:
+//
+//   - the entries' text (.entry.text: isr.S and syscall_entry.S) and the IDT, which are every CPU's;
+//   - of each CPU, its entry page (GDT, TSS, three words and the entry stack: gdt.c) and its four IST stacks.
+//
+// VIEW is a table with those and nothing else, built once; the upper half of each program's own table is a copy of
+// VIEW's, whose tables below it are therefore shared by all.
+//
+// What a program can still learn is where these are, and so where the kernel's image is (kernel-slide): what is in the
+// entry page and the IST stacks is its own registers and the kernel's while it was interrupted by an NMI.
+
+@header(
+    "arch/cpu.h", "arch/mmu.h", "arch/user.h", "kernel/page.h", "kernel/percpu.h", "kernel/pmm.h", "kernel/selftest.h",
+    "kernel/vmm.h", "x86/gdt.h", "x86/idt.h", "x86/pti.h",
+)
+extern "C" {
+    struct arch_mmu_context {
+        root: u64;
+    }
+    struct vm_space;
+    struct percpu;
+    struct page;
+    @ctype("vm_cache_t")
+    struct vm_cache_t;
+    const VM_PROT_READ: u32 = 1;
+    const VM_PROT_RW: u32 = 3;
+    const VM_PROT_RX: u32 = 5;
+    const VM_CACHE_WB: u32 = 0;
+    const ARCH_MMU_MAP_USER: u32 = 4;
+    const PMM_FLAGS_ZERO: u32 = 4;
+    /// vm_space's page tables are its first member: a space's address is its mmu context's.
+    @cvalue("offsetof(struct vm_space, mmu)")
+    const MMU_AT: usize = 0;
+    static kernel_space: vm_space;
+    static x86_pti_on: bool;
+    fn x86_pti_text(end: bool) -> usize;
+    fn x86_idt_page() -> *mut void;
+    @effects()
+    fn idt_init();
+    fn gdt_ist_top(ist: u32) -> usize;
+    @effects()
+    fn gdt_set_kernel_stack(rsp0: u64);
+    @effects()
+    fn arch_syscall_init_cpu();
+    fn percpu_boot_entry_page() -> *mut void;
+    fn percpu_get(cpu: u32) -> *mut percpu;
+    fn cpu_count() -> u32;
+    fn arch_mmu_context_init(ctx: *mut arch_mmu_context) -> i32;
+    fn arch_mmu_context_init_user(ctx: *mut arch_mmu_context, kernel: *arch_mmu_context) -> i32;
+    fn arch_mmu_context_destroy(ctx: *mut arch_mmu_context);
+    fn arch_mmu_map(
+        ctx: *mut arch_mmu_context,
+        va: usize,
+        pa: u64,
+        size: usize,
+        prot: u32,
+        cache: u32,
+        flags: u32,
+    ) -> i32;
+    fn arch_mmu_query(
+        ctx: *arch_mmu_context,
+        va: usize,
+        pa: *mut u64,
+        prot: *mut u32,
+        cache: *mut vm_cache_t,
+        pageSize: *mut usize,
+    ) -> bool;
+    fn arch_mmu_absent_span(ctx: *arch_mmu_context, va: usize) -> usize;
+    fn arch_mmu_kernel_base() -> usize;
+    fn phys_to_virt(pa: u64) -> *mut void;
+    fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
+    fn pmm_free_pages(p: *mut page, order: u32);
+    fn page_to_phys(p: *page) -> u64;
+}
+
+const PAGE: usize = 4096;
+const HALF: usize = 256; // entries of a top-level table that are a program's
+const IST_COUNT: u32 = 4;
+const IST_STACK_SIZE: usize = 8192;
+/// x86/entry.inc: ENTRY_CR3_TRAP's and ENTRY_CR3_CALL's places in the entry page, and CR3_USER.
+const CR3_TRAP: usize = 0x110;
+const CR3_CALL: usize = 0x118;
+const CR3_USER: u64 = 0x1000;
+
+static mut VIEW: arch_mmu_context = arch_mmu_context { root: 0 };
+/// Pages in it, for the self-test.
+static mut MAPPED: usize = 0;
+/// The self-test's space: the kernel's view and the program's.
+static mut MADE: arch_mmu_context = arch_mmu_context { root: 0 };
+static mut THEIRS: arch_mmu_context = arch_mmu_context { root: 0 };
+
+/// The kernel's own tables.
+/// Safety: an address and nothing read.
+fn kernelTables() -> *arch_mmu_context =>
+    unsafe { (borrow kernel_space as *vm_space as usize + MMU_AT) as *arch_mmu_context };
+
+/// Gives VIEW the pages from `va` on, as the kernel's own tables have them.
+/// Safety: x86_pti_start has made VIEW; the range is mapped for as long as the machine runs.
+unsafe fn show(va: usize, size: usize, prot: u32) {
+    var at = va;
+    while (at < va + size) {
+        var pa: u64 = 0;
+        if (!arch_mmu_query(
+            kernelTables(), at, borrow mut pa as *mut u64, 0 as *mut u32, 0 as *mut vm_cache_t, 0 as *mut usize,
+        ) || arch_mmu_map(borrow mut VIEW as *mut arch_mmu_context, at, pa, PAGE, prot, VM_CACHE_WB, 0) != 0) {
+            panic("pti: cannot map %p for programs\0".ptr as *CChar, at as *void);
+            return;
+        }
+        MAPPED += 1;
+        at += PAGE;
+    }
+}
+
+/// A CPU that is about to start, or the first: its entry page and its IST stacks.
+/// Safety: `entry` is the page before its struct percpu, `tops` the ends of its IST_COUNT stacks; neither is ever freed.
+@export("x86_pti_add_cpu")
+unsafe fn addCpu(entry: *mut void, tops: *usize) {
+    if (!x86_pti_on) {
+        return;
+    }
+    show(entry as usize, PAGE, VM_PROT_RW);
+    for (i in 0..IST_COUNT) {
+        show(tops.add(i as usize).read() - IST_STACK_SIZE, IST_STACK_SIZE, VM_PROT_RW);
+    }
+}
+
+/// Builds VIEW and changes the boot CPU over to the entries that expect a program's tables. The others start with them.
+/// Safety: once, on the boot CPU, with the kernel's own tables in force (whose root is on an even page) and before the
+/// first program's space.
+@export("x86_pti_start")
+unsafe fn start() {
+    if (!x86_pti_on) {
+        return;
+    }
+    if (arch_mmu_context_init(borrow mut VIEW as *mut arch_mmu_context) != 0) {
+        panic("pti: no memory\0".ptr as *CChar);
+        return;
+    }
+    show(x86_pti_text(false), x86_pti_text(true) - x86_pti_text(false), VM_PROT_RX);
+    show(x86_idt_page() as usize, PAGE, VM_PROT_READ);
+    var tops: [usize; 4] = [0; 4];
+    for (i in 0..IST_COUNT) {
+        tops[i as usize] = gdt_ist_top(i + 1);
+    }
+    addCpu(percpu_boot_entry_page(), borrow tops[0] as *usize);
+    let off = IrqGuard.enter();
+    idt_init();
+    arch_syscall_init_cpu();
+    gdt_set_kernel_stack(0);
+}
+
+/// The kernel's half of a program's own top-level table.
+/// Safety: `table` is a new space's second top-level table.
+@export("x86_pti_fill")
+unsafe fn fill(table: *mut u64) {
+    let from = phys_to_virt(Ptr.toBorrow(borrow mut VIEW as *mut arch_mmu_context as *arch_mmu_context).root) as *u64;
+    for (i in HALF..2 * HALF) {
+        table.add(i).write(from.add(i).read());
+    }
+}
+
+// ---- The self-test user-tables ----
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// Safety: `t` is a live table.
+unsafe fn sees(t: borrow arch_mmu_context, va: usize) -> bool =>
+    arch_mmu_query(t as *arch_mmu_context, va, 0 as *mut u64, 0 as *mut u32, 0 as *mut vm_cache_t, 0 as *mut usize);
+
+/// Every page of the kernel's half that table `t` maps, one by one, or 0 when one of them is larger than a page.
+/// Safety: `t` is a live table.
+unsafe fn pagesOf(t: borrow arch_mmu_context) -> usize {
+    var n: usize = 0;
+    var va = arch_mmu_kernel_base();
+    while (va != 0) {
+        var size: usize = 0;
+        if (arch_mmu_query(
+            t as *arch_mmu_context, va, 0 as *mut u64, 0 as *mut u32, 0 as *mut vm_cache_t, borrow mut size as *mut usize,
+        )) {
+            if (size != PAGE) {
+                return 0;
+            }
+            n += 1;
+            va = va.wrappingAdd(PAGE);
+        } else {
+            va = va.wrappingAdd(arch_mmu_absent_span(t as *arch_mmu_context, va));
+        }
+    }
+    return n;
+}
+
+/// The tables themselves, for a space made for it.
+/// Safety: MADE is a user space's context that nothing runs; `frame` a page of the caller's.
+unsafe fn checkTables(frame: u64, reason: *mut *CChar) -> bool {
+    let at: usize = 0x40_0000;
+    if (arch_mmu_map(
+        borrow mut MADE as *mut arch_mmu_context,
+        at,
+        frame,
+        PAGE,
+        VM_PROT_RW,
+        VM_CACHE_WB,
+        ARCH_MMU_MAP_USER,
+    ) != 0) {
+        return failed(reason, "user-tables: a page can be mapped\0");
+    }
+    let c = Ptr.toBorrow(borrow mut MADE as *mut arch_mmu_context as *arch_mmu_context);
+    THEIRS.root = c.root + PAGE as u64;
+    let theirs = Ptr.toBorrow(borrow mut THEIRS as *mut arch_mmu_context as *arch_mmu_context);
+    if ((c.root & CR3_USER) != 0 || !sees(c, at) || !sees(theirs, at)) {
+        return failed(reason, "user-tables: both views have the program's page\0");
+    }
+    // The stack this runs on, the per-CPU block, the kernel's data and text, and all of memory by the direct map.
+    let secrets = [
+        borrow frame as *u64 as usize, percpu_get(0) as usize, borrow kernel_space as *vm_space as usize,
+        x86_pti_text(true), phys_to_virt(frame) as usize, phys_to_virt(c.root) as usize,
+    ];
+    for (i in 0..6usize) {
+        if (!sees(c, secrets[i])) {
+            return failed(reason, "user-tables: the kernel's view has the kernel\0");
+        }
+        if (sees(theirs, secrets[i])) {
+            return failed(reason, "user-tables: the program's view has nothing of the kernel's\0");
+        }
+    }
+    if (!sees(theirs, x86_pti_text(false)) || pagesOf(theirs) != MAPPED) {
+        return failed(reason, "user-tables: of the kernel's half, the entries' pages and no other\0");
+    }
+    return true;
+}
+
+/// That programs run with their own tables and not merely have them: each entry from user mode has noted the CR3 it
+/// found (x86/entry.inc). And that the tables hold what they should.
+/// Safety: the runner's `reason`; after programs have run.
+@export("selftest_user_tables")
+unsafe fn selftest(reason: *mut *CChar) -> bool {
+    var out: [u8; 160] = [0; 160];
+    var line = TextWriter.create(mut out[..]);
+    if (!x86_pti_on) {
+        line.text("selftest: user-tables: this processor does not need them");
+        KernelLog.send(LogLevel.Info, line);
+        return true;
+    }
+    let page = pmm_alloc_pages(0, PMM_FLAGS_ZERO);
+    if (page.isNull() || arch_mmu_context_init_user(borrow mut MADE as *mut arch_mmu_context, kernelTables()) != 0) {
+        return failed(reason, "user-tables: no memory\0");
+    }
+    let good = checkTables(page_to_phys(page as *page), reason);
+    arch_mmu_context_destroy(borrow mut MADE as *mut arch_mmu_context);
+    pmm_free_pages(page, 0);
+    if (!good) {
+        return false;
+    }
+    var traps: u32 = 0;
+    var calls: u32 = 0;
+    for (cpu in 0..cpu_count()) {
+        let entry = percpu_get(cpu) as usize - PAGE;
+        let trap = ((entry + CR3_TRAP) as *u64).readVolatile();
+        let call = ((entry + CR3_CALL) as *u64).readVolatile();
+        if (trap != 0 && (trap & CR3_USER) == 0 || call != 0 && (call & CR3_USER) == 0) {
+            return failed(reason, "user-tables: programs run with their own tables\0");
+        }
+        traps += if (trap != 0) 1 else 0;
+        calls += if (call != 0) 1 else 0;
+    }
+    if (traps == 0 || calls == 0) {
+        return failed(reason, "user-tables: programs have run and come back both ways\0");
+    }
+    line.text("selftest: user-tables: a program's view of the kernel is ");
+    line.decimal(MAPPED as u64);
+    line.text(" pages; ");
+    line.decimal(calls as u64);
+    line.text(" CPUs were called from it and ");
+    line.decimal(traps as u64);
+    line.text(" interrupted in it");
+    KernelLog.send(LogLevel.Info, line);
+    return true;
+}

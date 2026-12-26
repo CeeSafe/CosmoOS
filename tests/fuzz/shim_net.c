@@ -443,6 +443,19 @@ void sock_set_error(struct socket *s, int err)
     g_sock_wakes++;
 }
 
+void sock_note_error(struct socket *s, int err)
+{
+    (void)s;
+    (void)err;
+}
+
+int ksock_error_peek(struct socket *s, uint64_t *token)
+{
+    (void)s;
+    *token = 0;
+    return 0;
+}
+
 unsigned fz_sock_wakes(void)
 {
     return g_sock_wakes;

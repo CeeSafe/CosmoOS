@@ -190,6 +190,8 @@ PORTS = [
     ("kernel/arch/x86_64/spec.cee", "kernel/arch/x86_64/spec.c",
      "The speculative-execution policy on x86-64 (docs/kernel/security/speculation.md)",
      "kernel/include/kernel/x86_spec_types.h", True),
+    ("kernel/arch/x86_64/pti.cee", "kernel/arch/x86_64/pti.c",
+     "Page tables of their own for programs, where Meltdown needs them (x86/pti.h)", None, True),
     ("kernel/arch/aarch64/spec.cee", "kernel/arch/aarch64/spec.c",
      "The speculative-execution policy on AArch64 (docs/kernel/security/speculation.md)",
      "kernel/include/kernel/aarch64_spec_types.h", True),

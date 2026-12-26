@@ -12,6 +12,7 @@
 
 #include <x86/gdt.h>
 #include <x86/idt.h>
+#include <x86/pti.h>
 
 struct idt_entry {
     uint16_t offset_low;
@@ -33,7 +34,9 @@ struct idtr {
 #define GATE_INTERRUPT_DPL0 0x8Eu /* P=1 DPL=0 type=0xE (interrupt gate, IF cleared) */
 #define GATE_INTERRUPT_DPL3 0xEEu /* P=1 DPL=3 type=0xE */
 
-static struct idt_entry g_idt[IDT_VECTORS] __attribute__((aligned(16)));
+static struct idt_entry g_idt[IDT_VECTORS] __attribute__((aligned(4096)));   /* a page of its own: x86/entry.inc */
+
+void *x86_idt_page(void) { return g_idt; }
 
 static void set_gate(unsigned vector, uintptr_t handler, uint8_t type_attr, uint8_t ist)
 {
@@ -49,10 +52,8 @@ static void set_gate(unsigned vector, uintptr_t handler, uint8_t type_attr, uint
 
 void idt_init(void)
 {
-    memset(g_idt, 0, sizeof(g_idt));
-
     for (unsigned v = 0; v < IDT_VECTORS; v++) {
-        uintptr_t stub = (uintptr_t)x86_isr_stubs + (uintptr_t)v * X86_ISR_STUB_SIZE;
+        uintptr_t stub = (uintptr_t)(x86_pti_on ? x86_isr_stubs_pti : x86_isr_stubs) + (uintptr_t)v * X86_ISR_STUB_SIZE;
         uint8_t attr = GATE_INTERRUPT_DPL0;
         uint8_t ist = IST_NONE;
 

@@ -50,25 +50,26 @@ void smp_init(void)
         }
 
         unsigned cpu = next;
-        struct percpu *pc = kmalloc(sizeof(*pc), KMEM_ZERO);
-        if (pc == NULL) {
+        struct percpu_area *area = (void *)vm_kernel_alloc(sizeof(*area), VM_KALLOC_POPULATE, VM_PROT_RW);
+        if (area == NULL) {
             kwarn("smp: out of memory for CPU %u", cpu);
             break;
         }
         vaddr_t stack = vm_kernel_alloc(THREAD_STACK_SIZE, VM_KALLOC_GUARD | VM_KALLOC_POPULATE, VM_PROT_RW);
         if (stack == 0) {
-            kfree(pc);
+            vm_kernel_free((vaddr_t)area);
             kwarn("smp: out of memory for CPU %u stack", cpu);
             break;
         }
-        int rc = arch_smp_prepare_cpu(cpu);
+        int rc = arch_smp_prepare_cpu(cpu, area->entry);
         if (rc) {
             vm_kernel_free(stack);
-            kfree(pc);
+            vm_kernel_free((vaddr_t)area);
             kwarn("smp: cannot prepare CPU %u (%d)", cpu, rc);
             break;
         }
 
+        struct percpu *pc = &area->pc;
         pc->boot_stack = stack;
         pc->stack_canary = random_u64() & ~0xFFull;   /* the AP's bring-up frames, until it switches to its idle thread (BUILD-1) */
         pc->hw_id = cpus[i].apic_id;

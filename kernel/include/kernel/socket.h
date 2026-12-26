@@ -39,15 +39,12 @@ struct socket {
     struct raw_pcb *raw;        /* SOCK_RAW: ICMP over IPv4 (net/raw.h) */
     struct unix_sock *un;       /* COSMO_AF_UNIX: the transport in kernel/ipc/unix.c; every ksock_* dispatches on the family (netlink.cee's Peer) */
     struct waitqueue wait;
-    /* Pending asynchronous error, delivered once (invariant N21). Written
-     * by sock_set_error from any context -- including packet receive,
-     * where s->lock cannot be taken -- and read by ksock_error, which
-     * exchanges it for 0. Neither holds s->lock: three of the five
-     * readers hold that mutex and two do not, so it cannot serve as this
-     * field's rule. Atomic accessors only, and never by hand: the low 32
-     * bits are the errno and the high 32 a generation bumped by every
-     * write, so a delivery can tell the verdict it carried from an
-     * identical errno that arrived while it was being copied out. */
+    /* Pending asynchronous error, delivered once (invariant N21). Written by sock_set_error and sock_note_error from any
+     * context -- including packet receive, where s->lock cannot be taken -- and read by ksock_error, which exchanges it
+     * for 0. Neither holds s->lock: three of the five readers hold that mutex and two do not, so it cannot serve as this
+     * field's rule. Atomic accessors only, and never by hand: the low 32 bits are the errno and the high 32 a generation
+     * bumped by every write, so a delivery can tell the verdict it carried from an identical errno that arrived while it
+     * was being copied out. */
     uint64_t error;
     unsigned shut;              /* 1 = RD, 2 = WR */
     uint64_t rcvtimeo, sndtimeo;   /* SO_RCVTIMEO and SO_SNDTIMEO in ns, 0 for none: atomic accessors only */
@@ -112,6 +109,7 @@ void sock_wake(struct socket *s);
 struct socket *sock_wake_ref(struct socket *s);
 void sock_wake_unref(struct socket *s);
 void sock_set_error(struct socket *s, int err);   /* and wake */
+void sock_note_error(struct socket *s, int err);  /* and wake nobody: for under a protocol's lock */
 /* The pending asynchronous error, read once: returns it and clears it, as
  * SO_ERROR does, so two readers cannot both be told the same verdict. A
  * stream socket's own pcb error is reported *without* clearing, because a

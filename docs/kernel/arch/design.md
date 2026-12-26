@@ -180,9 +180,19 @@ The TSS (`struct tss`, 104 bytes, `_Static_assert`ed) holds
 `GDT_KERNEL_DATA` and `FS/GS` to 0, then `ltr`. `gdt_set_kernel_stack`
 exists so Phase 4 can set `rsp0` without touching this file.
 
+GDT and TSS are in the CPU's **entry page**, the page before its `struct
+percpu`, with three words and a small stack that ends where the page does. A
+program's own page tables, where it has them, map that page and nothing else of
+the CPU's but the IST stacks
+([speculation.md, "Page tables of their own"](../security/speculation.md)). Then
+`rsp0` is the end of that stack for every thread, and `isr.S` moves the frame to
+the thread's.
+
 ## idt.c: gates
 
-All 256 entries point at `x86_isr_stubs + vector * X86_ISR_STUB_SIZE`.
+All 256 entries point at `x86_isr_stubs + vector * X86_ISR_STUB_SIZE`, or, with
+page tables of their own for programs, at the same place in
+`x86_isr_stubs_pti`: `isr.S` makes the two sets from one macro.
 Attributes:
 
 - interrupt gate type 0xE (IF cleared on entry), present, DPL 0 →
@@ -438,8 +448,8 @@ nesting, so a page fault in a thread does not block a later preemption.
   thread switch (`fpu.c`).
 - **Symbolised backtraces**: addresses are resolved offline against
   `out/<arch>-<build>/kernel/kernel.map`.
-- **Page-table isolation** (against Meltdown): backlog SEC-16. The other
-  speculative-execution defences are in
+- **Page-table isolation on Cortex-A75** (against Meltdown): backlog SEC-16.
+  x86-64 has it, with the other speculative-execution defences:
   [speculation.md](../security/speculation.md).
 
 ## AArch64 mapping
