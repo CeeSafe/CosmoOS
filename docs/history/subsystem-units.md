@@ -4981,6 +4981,12 @@ See the [history index](README.md).
     writes to set each revision up.
   - Backlog DRV-31 opened.
   - Report: `docs/audit/2026-12-23-rtl8125-report.md`.
+- **ena: Amazon's Elastic Network Adapter** (2026-12-24, `ena`):
+  - The module `ena`, in CeeSafe, from FreeBSD's `ena(4)`: one queue each way,
+    commands and events by polling, and a restart that is tried until it works.
+  - `test_ena` runs the whole driver against a simulated device.
+  - Backlog DRV-32 opened.
+  - Report: `docs/audit/2026-12-24-ena-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

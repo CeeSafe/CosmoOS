@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 9 | 0 | 1 | 13 | 23 |
+| Drivers and platforms | 10 | 0 | 1 | 13 | 24 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **47** | **20** | **39** | **116** | **222** |
+| **all** | **48** | **20** | **39** | **116** | **223** |
 
 ## Block devices
 
@@ -195,6 +195,7 @@ Open lines (struck lines are not counted):
 - **DRV-29** correctness, M. `igb` has run only on QEMU's model of the 82576 and against a simulated device of each family (`tests/host/test_igb.c`): no real adapter has been tried, and the I210, I350 and I225 have parts QEMU does not model (the PHY's power, 2500 Mb/s). Not in it: fibre, backplane and SGMII ports, the 82575, the BSDs' repair of an I210 whose PLL does not start, several queues with receive-side scaling, segmentation offload, VLAN tags in the descriptor, jumbo frames, flow control, Energy-Efficient Ethernet's settings, virtual functions, wake-on-LAN and INTx (`drivers/network/README.md`).
 - **DRV-30** correctness, M. `usb_ether` has run only on QEMU's `usb-net` and against a simulated device (`tests/host/test_usb_ether.c`): no real USB network adapter has been tried. Not in it: CDC-NCM (which 2.5-gigabit adapters offer, and some phones instead of ECM), RNDIS and makers' protocols, and an adapter's `ifconfig hw ether`.
 - **DRV-31** correctness, M. `rtl8125` has run only against a simulated device (`tests/host/test_rtl8125.c`): QEMU has no model of the chip, and no real one has been tried. Not in it: Realtek's patches for the chip's own processors, the RTL8126 and RTL8127, checksum and segmentation offload, several queues, VLAN tags in the descriptor, jumbo frames, Energy-Efficient Ethernet, wake-on-LAN and INTx (`drivers/network/README.md`).
+- **DRV-32** correctness, M. `ena` has run only against a simulated device (`tests/host/test_ena.c`): QEMU has no model of the adapter, and no EC2 machine has been tried. Not in it: transmit queues in the device's memory (LLQ), which the newest machines are faster with, several queues with receive-side scaling, checksum and segmentation offload, jumbo frames and interrupt moderation (`drivers/network/README.md`).
 
 ## Kernel modules
 

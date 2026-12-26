@@ -1,0 +1,1506 @@
+// ena.cee - Amazon's Elastic Network Adapter (PCI 1d0f:ec20 and its relatives), module `ena`
+// (scripts/cee-gen.py's MODULES; drivers/network/README.md). It is the only network adapter an EC2 machine of the Nitro
+// kind has, which is every type since 2018.
+//
+// The interface -- registers, the admin queue and its commands, the event queue, the descriptors, how to reset -- is taken
+// from FreeBSD's ena(4) (sys/dev/ena and sys/contrib/ena-com; Amazon, BSD licence). The code is this tree's own; every
+// step below names the function it follows. Linux's GPL driver was not read.
+//
+// What it does, and no more (as rtl8125.cee, whose shape it has):
+//   - probe: the device reset, its admin queue set up, who runs here told, the station address and limits asked, one
+//     completion and one submission queue each way, one MSI-X vector for both directions;
+//   - 128 frames in flight, each copied into its own DMA buffer, and 255 receive buffers posted, each frame copied into a
+//     fresh mbuf cluster; both queues in this machine's memory (the device's faster "low latency" queues are its own
+//     memory: not used), no offloads, no jumbo frames;
+//   - a worker every 100 ms takes the device's events (the link, a sign of life each second, a request to be reset) and
+//     what an interrupt may have left, and restarts a device that is hung, silent or asks for it.
+//
+// A machine in a cloud has no console to repair its network from, so a restart that fails is tried again.
+//
+// Memory is coherent DMA from dma_alloc, and no buffer is mapped or unmapped while the device runs. A device's state is
+// one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv,
+// and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+@header("drivers/pci.h")
+extern "C" {
+    // The table is mapped, which may sleep; how many vectors there are, or a negative errno.
+    @effects(sleep)
+    fn pci_msix_enable(p: *mut pci_device, want: u32) -> i32;
+    @effects(alloc)
+    fn pci_msix_request(
+        p: *mut pci_device, index: u32, handler: extern "C" fn(u32, *mut arch_trap_frame, *mut void), arg: *mut void,
+        name: *CChar, cpu: u32,
+    ) -> i32;
+    // Every vector released, once its handler has returned.
+    @effects(sleep)
+    fn pci_msix_disable(p: *mut pci_device);
+    @effects()
+    fn pci_requester_id(p: *pci_device) -> u32;
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const ETIMEDOUT: i32 = 110;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+// ---- Devices (ena_vendor_info_array) ----
+
+const VENDOR_AMAZON: u16 = 0x1D0F;
+const ENA_PF: u16 = 0x0EC2;
+const ENA_PF_LLQ: u16 = 0x1EC2;
+const ENA_VF: u16 = 0xEC20;
+const ENA_VF_LLQ: u16 = 0xEC21;
+/// The PCI revision's bit for a device whose registers are read plainly (ENA_MMIO_DISABLE_REG_READ).
+const REVISION_PLAIN_READS: u8 = 0x01;
+
+// ---- Registers (ena_regs_defs.h; offsets from BAR0) ----
+
+const REG_VERSION: usize = 0x00;
+const REG_CONTROLLER: usize = 0x04;
+const CONTROLLER_MIN: u32 = 0x000001; // 0.0.1
+const REG_CAPS: usize = 0x08;         // 5:1 the reset's time limit in 100 ms, 15:8 address bits, 19:16 a command's
+const REG_AQ_LO: usize = 0x10;        // the admin queue: commands
+const REG_AQ_HI: usize = 0x14;
+const REG_AQ_CAPS: usize = 0x18;
+const REG_ACQ_LO: usize = 0x20; // and their completions
+const REG_ACQ_HI: usize = 0x24;
+const REG_ACQ_CAPS: usize = 0x28;
+const REG_AQ_DB: usize = 0x2C;
+const REG_AENQ_CAPS: usize = 0x34; // the event queue
+const REG_AENQ_LO: usize = 0x38;
+const REG_AENQ_HI: usize = 0x3C;
+const REG_AENQ_DB: usize = 0x40;
+const REG_INTR_MASK: usize = 0x4C;
+const INTR_MASK_ADMIN: u32 = 0x00000001;
+const REG_DEV_CTL: usize = 0x54;
+const DEV_CTL_RESET: u32 = 0x00000001; // 31:28 the reason
+const REG_DEV_STS: usize = 0x58;
+const DEV_STS_READY: u32 = 0x00000001;
+const DEV_STS_RESETTING: u32 = 0x00000008;
+const REG_READ: usize = 0x5C;    // a register to read: 31:16 which, 15:0 the request's number
+const REG_READ_LO: usize = 0x60; // where the answer goes
+const REG_READ_HI: usize = 0x64;
+/// What a read that got no answer gives.
+const NO_ANSWER: u32 = 0xFFFFFFFF;
+const READ_TIMEOUT_US: u32 = 200000; // ENA_REG_READ_TIMEOUT
+
+/// Why the device is reset (ena_regs_reset_reason_types).
+const RESET_NORMAL: u32 = 0;
+const RESET_SILENT: u32 = 1;    // KEEP_ALIVE_TO
+const RESET_TX_HUNG: u32 = 3;   // MISS_TX_CMPL
+const RESET_BAD_RX_ID: u32 = 4; // INV_RX_REQ_ID
+const RESET_BAD_TX_ID: u32 = 5; // INV_TX_REQ_ID
+const RESET_AGAIN: u32 = 7;     // INIT_ERR
+const RESET_SHUTDOWN: u32 = 11; // SHUTDOWN
+const RESET_ASKED: u32 = 13;    // GENERIC: its own number is only for devices that know it
+
+// ---- Commands (ena_admin_defs.h) ----
+
+const CREATE_SQ: u32 = 1;
+const CREATE_CQ: u32 = 3;
+const GET_FEATURE: u32 = 8;
+const SET_FEATURE: u32 = 9;
+
+const FEATURE_ATTRIBUTES: u32 = 1;
+const FEATURE_QUEUES: u32 = 2;
+const FEATURE_QUEUES_EXT: u32 = 7; // the same question, where the device has it
+const FEATURE_TABLE: u32 = 12;     // which queue a received frame goes to
+const FEATURE_MTU: u32 = 14;
+const FEATURE_EVENTS: u32 = 26;
+const FEATURE_HOST: u32 = 28;
+
+/// A command's flag: its data is in memory, where its second to fourth words say.
+const DATA_IN_MEMORY: u32 = 0x04;
+const NO_ENTRY: u32 = 0xFFFFFFFF; // the table as a whole
+
+const SQ_TX: u32 = 1;
+const SQ_RX: u32 = 2;
+const SQ_IN_HOST_MEMORY: u32 = 0x01;
+const SQ_CONTIGUOUS: u32 = 0x01;
+const CQ_INTERRUPTS: u32 = 0x20;
+
+/// Groups of events (ena_admin_aenq_group).
+const EVENT_LINK: u32 = 0;
+const EVENT_FATAL: u32 = 1;
+const EVENT_ALIVE: u32 = 4;
+const EVENT_RESET_ME: u32 = 7;
+const EVENTS_WANTED: u32 = 1 << EVENT_LINK | 1 << EVENT_FATAL | 1 << EVENT_ALIVE | 1 << EVENT_RESET_ME;
+
+// ---- Descriptors (ena_eth_io_defs.h) ----
+
+const TX_PHASE: u32 = 24; // bit numbers
+const TX_FIRST: u32 = 1 << 26;
+const TX_LAST: u32 = 1 << 27;
+const TX_REPORT: u32 = 1 << 28;
+const TX_ID: u32 = 22;
+const RX_PHASE: u32 = 24;
+const RX_WHOLE: u32 = 1 << 26 | 1 << 27;         // a completion's: the frame's first buffer and its last
+const RX_POST: u32 = (0x04 | 0x08 | 0x10) << 24; // a descriptor's: one buffer, for which a completion is asked
+const INTR_UNMASK: u32 = 1 << 30;
+
+// ---- The driver's rings ----
+
+/// Entries in each of the four queues: the least FreeBSD gives the device (ENA_MIN_RING_SIZE).
+const RING: u32 = 256;
+/// Frames in flight, and receive buffers posted: a queue holds one less than its size (ena_com_free_q_entries).
+const TX_SLOTS: u32 = 128;
+const RX_SLOTS: u32 = 255;
+const TX_DESC: usize = 16;
+const TX_DONE: usize = 8;
+const RX_DESC: usize = 16;
+const RX_DONE: usize = 16;
+/// The admin queue's depth and the event queue's; a command and a completion are 64 bytes, and so is an event.
+const COMMANDS: u32 = 32;
+const EVENTS: u32 = 16;
+const ENTRY: usize = 64;
+
+/// One receive buffer: with its CRC gone, a frame of 1500 bytes of payload and two VLAN tags fits.
+const RX_BUF: u32 = 2048;
+const TX_MAX: u32 = 1536;
+/// Short frames are not padded: ena(4) leaves that to the device.
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: usize = 16;
+const RX_CHUNKS: usize = 16;
+const TX_CHUNKS: usize = 8;
+/// The block, a page for each: commands, completions, events with the register reads' answer after them, the host's
+/// page, the four queues, and the table of receive queues.
+const AQ_OFF: usize = 0;
+const ACQ_OFF: usize = 4096;
+const AENQ_OFF: usize = 8192;
+const ANSWER_OFF: usize = 10240;
+const HOST_OFF: usize = 12288;
+const TX_RING_OFF: usize = 16384;
+const TX_DONE_OFF: usize = 20480;
+const RX_RING_OFF: usize = 24576;
+const RX_DONE_OFF: usize = 28672;
+const TABLE_OFF: usize = 32768;
+const BLOCK: usize = 36864;
+/// The table's entries are 4 bytes, so a page holds two to the power of this.
+const TABLE_LOG_MAX: u32 = 10;
+/// The device's pointers are 48 bits (ENA_MAX_PHYS_ADDR_SIZE_BITS).
+const ADDRESS_BITS: u32 = 48;
+
+/// Frames taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding (ENA_DEFAULT_TX_CMP_TO)
+const SILENT_POLLS: u32 = 60;    // 6 s without a sign of life (ENA_DEFAULT_KEEP_ALIVE_TO)
+const AGAIN_POLLS: u32 = 100;    // 10 s after a restart that failed
+const LINK_WAIT_POLLS: u32 = 50; // probe waits up to 5 s for the link before registering
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is programmed and its queues may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    link: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    /// Polls since the device last said that it lives, or since a restart failed: then its signs of life don't count.
+    silent: u32;
+    /// Where the device put the doorbells of the two submission queues and the interrupt's register, in BAR0.
+    txDoor: usize;
+    rxDoor: usize;
+    unmask: usize;
+    /// Descriptors given to the device and completions taken from it since the queues were made. A queue's place is the
+    /// count modulo RING, and its phase bit is the count's next bit, inverted.
+    txGiven: u32;
+    txTaken: u32;
+    rxGiven: u32;
+    rxTaken: u32;
+    txUsed: u32;
+    txStalled: u32;
+    /// The free transmit buffers are the first TX_SLOTS - txUsed of these. A device may finish out of order.
+    txFree: [u8; 128];
+    txBusy: [bool; 128];
+    rxPosted: [bool; 255];
+}
+
+/// One device. Everything but the atomics and the lock's contents is set by probe before the interrupt or the worker can
+/// run, and only read after.
+struct Ena {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    bar: usize;
+    barSize: usize;
+    /// Registers are read through memory (ena_com_reg_bar_read32), not from the BAR.
+    readless: bool;
+    /// The worker's own (and probe's before it, and remove's after): commands sent, events taken, register reads, how long
+    /// a command may take in ms, and whether the device promised signs of life.
+    commands: AtomicU32;
+    events: AtomicU32;
+    reads: AtomicU32;
+    patience: AtomicU32;
+    pulse: AtomicU32;
+    /// One more than the logarithm of the receive table's size, 0 for a device without one.
+    table: AtomicU32;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 16];
+    rxDma: [u64; 16];
+    txBuf: [*mut u8; 8];
+    txDma: [u64; 8];
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+/// A command's words, or its answer's.
+struct Words {
+    w: [u32; 16];
+}
+
+/// What the device answered about itself.
+struct About {
+    features: u32;
+    addressBits: u32;
+    mac: [u8; 6];
+}
+
+// ---- Registers ----
+// tests/host/test_ena.c runs this driver against a simulated device by taking the place of these two functions.
+
+/// A register.
+/// Safety: `a.bar` is BAR0, mapped by probe before any caller can run and unmapped only after the worker, the interrupt
+/// and the interface are gone; `off` is a register of ena_regs_defs.h, or was checked against the BAR's size by doorbell.
+@context(irq)
+fn rd32(a: borrow Ena, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Ena, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// A word of the block, which the device may write at any time.
+/// Safety: `off` is a multiple of 4 inside the block (constants, and a count reduced modulo its queue's size).
+@context(irq)
+fn word(a: borrow Ena, off: usize) -> u32 =>
+    unsafe { Ptr.toBorrow(a.block.add(off) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+
+/// Safety: as word.
+@context(irq)
+fn setWord(a: borrow Ena, off: usize, v: u32) {
+    unsafe { Ptr.toBorrow(a.block.add(off) as *AtomicU32).storeWith(v, StoreOrdering.Release); }
+}
+
+/// The block's stores ordered before the register write that follows.
+/// Safety: the block is live and mapped for the device.
+@context(irq)
+fn toDevice(a: borrow Ena) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+}
+
+/// The phase bit of the entry that `count` entries came before: 1 in the first round of a queue of `size`, then turned
+/// over each time around.
+@context(irq)
+fn phaseOf(count: u32, size: u32) -> u32 => ((count / size) & 1) ^ 1;
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+fn get(v: borrow AtomicU32) -> u32 => v.loadWith(LoadOrdering.Acquire);
+
+fn set(v: borrow AtomicU32, to: u32) {
+    v.storeWith(to, StoreOrdering.Release);
+}
+
+/// A warning naming the device.
+/// Safety: klog copies its arguments: `fmt` is a static format with one "%s", then two 32-bit values.
+fn warn(a: borrow Ena, fmt: *CChar, one: u32, two: u32) {
+    unsafe { klog(KLOG_WARN, fmt, Pci.nameOf(a.pdev), one, two); }
+}
+
+// ---- The device as a whole ----
+
+/// Where the answers to register reads go (ena_com_mmio_reg_read_request_write_dev_addr). A reset forgets it.
+fn answersHere(a: borrow Ena) {
+    wr32(a, REG_READ_LO, lo32(a.blockDma + ANSWER_OFF as u64));
+    wr32(a, REG_READ_HI, hi32(a.blockDma + ANSWER_OFF as u64));
+}
+
+/// ena_com_reg_bar_read32: the read is asked for by a write, and the device puts the answer in memory. NO_ANSWER when
+/// none comes.
+fn regRead(a: borrow Ena, reg: usize) -> u32 {
+    if (!a.readless) {
+        return rd32(a, reg);
+    }
+    let n = (get(a.reads) + 1) & 0xFFFF;
+    set(a.reads, n);
+    setWord(a, ANSWER_OFF, (n + 0xDEAD) & 0xFFFF); // not this request's number
+    toDevice(a);
+    wr32(a, REG_READ, truncate<u32>(reg) << 16 | n);
+    for (i in 0..READ_TIMEOUT_US) {
+        let said = word(a, ANSWER_OFF);
+        if ((said & 0xFFFF) == n) {
+            return if ((said >> 16) as usize == reg) word(a, ANSWER_OFF + 4) else NO_ANSWER;
+        }
+        delay(1);
+    }
+    return NO_ANSWER;
+}
+
+/// wait_for_reset_state: up to `tenths` tenths of a second for the reset to be under way, or over.
+fn awaitReset(a: borrow Ena, tenths: u32, underway: bool) -> bool {
+    for (i in 0..100 * tenths + 1) {
+        let status = regRead(a, REG_DEV_STS);
+        if (status == NO_ANSWER) {
+            return false;
+        }
+        if (((status & DEV_STS_RESETTING) != 0) == underway) {
+            return true;
+        }
+        sleepMs(1);
+    }
+    return false;
+}
+
+/// ena_com_dev_reset: every queue gone, and nothing more read or written. False when the device did not say so (logged):
+/// its DMA may still run.
+fn reset(a: borrow Ena, reason: u32) -> bool {
+    let status = regRead(a, REG_DEV_STS);
+    let caps = regRead(a, REG_CAPS);
+    if (status == NO_ANSWER || caps == NO_ANSWER || (status & DEV_STS_READY) == 0) {
+        warn(a, "ena: %s: not ready to be reset (status 0x%08x, capabilities 0x%08x)\0".ptr as *CChar, status, caps);
+        return false;
+    }
+    let tenths = (caps >> 1) & 0x1F;
+    if (tenths == 0) {
+        warn(
+            a,
+            "ena: %s: no time limit for a reset (status 0x%08x, capabilities 0x%08x)\0".ptr as *CChar,
+            status,
+            caps,
+        );
+        return false;
+    }
+    wr32(a, REG_DEV_CTL, DEV_CTL_RESET | reason << 28);
+    answersHere(a);
+    if (!awaitReset(a, tenths, true)) {
+        warn(a, "ena: %s: the reset did not start in %u ms (reason %u)\0".ptr as *CChar, 100 * tenths, reason);
+        return false;
+    }
+    wr32(a, REG_DEV_CTL, 0);
+    if (!awaitReset(a, tenths, false)) {
+        warn(a, "ena: %s: the reset did not end in %u ms (reason %u)\0".ptr as *CChar, 100 * tenths, reason);
+        return false;
+    }
+    let command = (caps >> 16) & 0x0F;
+    set(a.patience, if (command != 0) 100 * command else 3000); // ADMIN_CMD_TIMEOUT_US
+    return true;
+}
+
+/// ena_com_admin_init, ena_com_admin_init_aenq and ena_com_admin_aenq_enable: the command and event queues. Their
+/// interrupt stays masked, as in ena_com_set_admin_polling_mode: commands are waited for, and the worker looks for events.
+/// Safety: the device was just reset, so nothing else touches the block.
+fn adminInit(a: borrow Ena) -> bool {
+    let status = regRead(a, REG_DEV_STS);
+    if (status == NO_ANSWER || (status & DEV_STS_READY) == 0) {
+        warn(
+            a,
+            "ena: %s: not ready after its reset (status 0x%08x, limit %u ms)\0".ptr as *CChar,
+            status,
+            get(a.patience),
+        );
+        return false;
+    }
+    unsafe { SliceMut.fromRaw(a.block, ANSWER_OFF).fill(0); }
+    set(a.commands, 0);
+    set(a.events, 0);
+    toDevice(a);
+    wr32(a, REG_AQ_LO, lo32(a.blockDma + AQ_OFF as u64));
+    wr32(a, REG_AQ_HI, hi32(a.blockDma + AQ_OFF as u64));
+    wr32(a, REG_ACQ_LO, lo32(a.blockDma + ACQ_OFF as u64));
+    wr32(a, REG_ACQ_HI, hi32(a.blockDma + ACQ_OFF as u64));
+    wr32(a, REG_AQ_CAPS, COMMANDS | (truncate<u32>(ENTRY)) << 16);
+    wr32(a, REG_ACQ_CAPS, COMMANDS | (truncate<u32>(ENTRY)) << 16);
+    wr32(a, REG_AENQ_LO, lo32(a.blockDma + AENQ_OFF as u64));
+    wr32(a, REG_AENQ_HI, hi32(a.blockDma + AENQ_OFF as u64));
+    wr32(a, REG_AENQ_CAPS, EVENTS | (truncate<u32>(ENTRY)) << 16);
+    wr32(a, REG_INTR_MASK, INTR_MASK_ADMIN);
+    wr32(a, REG_AENQ_DB, EVENTS); // every entry is the device's
+    return true;
+}
+
+// ---- Commands ----
+
+/// ena_com_execute_admin_command: `c`'s words, of which the first is filled in here but for its flags, to the device, and its answer's into
+/// `answer`. One at a time: from probe, then the worker. 0, -EIO when the device refuses (logged) or -ETIMEDOUT.
+fn command(a: borrow Ena, op: u32, c: borrow Words, answer: borrow mut Words) -> i32 {
+    let n = get(a.commands);
+    let id = n % COMMANDS;
+    let at = AQ_OFF + id as usize * ENTRY;
+    let done = ACQ_OFF + id as usize * ENTRY;
+    let phase = phaseOf(n, COMMANDS);
+    for (i in 1..16usize) {
+        setWord(a, at + 4 * i, c.w[i]);
+    }
+    setWord(a, at, c.w[0] | id | op << 16 | phase << 24);
+    set(a.commands, n + 1);
+    toDevice(a);
+    wr32(a, REG_AQ_DB, (n + 1) & 0xFFFF);
+    let limit = get(a.patience);
+    var waited: u32 = 0;
+    while (((word(a, done) >> 24) & 1) != phase) {
+        if (waited >= limit) {
+            warn(a, "ena: %s: no answer to command %u in %u ms\0".ptr as *CChar, op, limit);
+            return -ETIMEDOUT;
+        }
+        sleepMs(1);
+        waited += 1;
+    }
+    for (i in 0..16usize) {
+        answer.w[i] = word(a, done + 4 * i);
+    }
+    let status = (answer.w[0] >> 16) & 0xFF;
+    if ((answer.w[0] & 0x0FFF) != id || status != 0) {
+        warn(a, "ena: %s: command %u was refused (status %u)\0".ptr as *CChar, op, status);
+        return -EIO;
+    }
+    return 0;
+}
+
+/// ena_com_get_feature: what the device says of `feature`, its words from the third on.
+fn getFeature(a: borrow Ena, feature: u32, version: u32, answer: borrow mut Words) -> i32 {
+    var c = Words { w: [0; 16] };
+    c.w[4] = feature << 8 | version << 16;
+    return command(a, GET_FEATURE, borrow c, mut answer);
+}
+
+/// SET_FEATURE with `one` and `two`, the first words of what it is set to.
+fn setFeature(a: borrow Ena, feature: u32, one: u32, two: u32) -> i32 {
+    var c = Words { w: [0; 16] };
+    var answer = Words { w: [0; 16] };
+    c.w[4] = feature << 8;
+    c.w[5] = one;
+    c.w[6] = two;
+    return command(a, SET_FEATURE, borrow c, mut answer);
+}
+
+/// ena_config_host_info and ena_com_set_host_attributes: a page that says what runs here. The interface has no number for
+/// this system, and devices exist that refuse to make a queue for one they do not know, or for a driver whose first
+/// version number is not 2 (iPXE found both); so the number is Linux's, the version 2.0.0, and the name is ours. The
+/// driver claims none of the optional abilities.
+/// Safety: the page is inside the block; the device reads it when told where it is.
+fn tellHost(a: borrow Ena) {
+    let name = "CosmoOS\0";
+    unsafe {
+        SliceMut.fromRaw(a.block.add(HOST_OFF), 4096).fill(0);
+        SliceMut.fromRaw(a.block.add(HOST_OFF + 4), name.length).copyFrom(Slice.fromRaw(name.ptr, name.length));
+    }
+    setWord(a, HOST_OFF, 1);       // os_type
+    setWord(a, HOST_OFF + 172, 2); // driver_version: 2.0.0
+    let where_ = unsafe { pci_requester_id(a.pdev as *pci_device) };
+    setWord(a, HOST_OFF + 184, 0x0200 | (where_ & 0xFFFF) << 16); // the interface's version 2.0, and the function
+    setWord(a, HOST_OFF + 188, 1);                                // num_cpus: one queue, so one
+    let page = a.blockDma + HOST_OFF as u64;
+    let _ = setFeature(a, FEATURE_HOST, lo32(page), hi32(page)); // a device that does not take it has logged so
+}
+
+/// ena_device_init: from a reset to a device that has said what it is. Every step's failure is logged.
+fn bringUp(a: borrow Ena, reason: u32, about: borrow mut About) -> bool {
+    if (!reset(a, reason)) {
+        return false;
+    }
+    let version = regRead(a, REG_VERSION);
+    let controller = regRead(a, REG_CONTROLLER);
+    if (version == NO_ANSWER || controller == NO_ANSWER || (controller & 0x00FFFFFF) < CONTROLLER_MIN) {
+        warn(a, "ena: %s: unknown version 0x%08x, controller 0x%08x\0".ptr as *CChar, version, controller);
+        return false;
+    }
+    let caps = regRead(a, REG_CAPS);
+    let bits = (caps >> 8) & 0xFF;
+    if (caps == NO_ANSWER || bits < 32 || bits > ADDRESS_BITS ||
+        ((a.blockDma + BLOCK as u64 - 1) >> bits as u64) != 0) {
+        warn(a, "ena: %s: its addresses have %u bits (capabilities 0x%08x)\0".ptr as *CChar, bits, caps);
+        return false;
+    }
+    about.addressBits = bits;
+    if (!adminInit(a)) {
+        return false;
+    }
+    tellHost(a);
+    var answer = Words { w: [0; 16] };
+    if (getFeature(a, FEATURE_ATTRIBUTES, 0, mut answer) != 0) {
+        return false;
+    }
+    about.features = answer.w[4];
+    about.mac = [
+        truncate<u8>(answer.w[8]), truncate<u8>(answer.w[8] >> 8), truncate<u8>(answer.w[8] >> 16),
+        truncate<u8>(answer.w[8] >> 24), truncate<u8>(answer.w[9]), truncate<u8>(answer.w[9] >> 8),
+    ];
+    if (!queuesFit(a, about.features) || getFeature(a, FEATURE_EVENTS, 0, mut answer) != 0) {
+        return false;
+    }
+    let events = answer.w[2] & EVENTS_WANTED;
+    if (setFeature(a, FEATURE_EVENTS, 0, events) != 0) {
+        return false;
+    }
+    set(a.pulse, if ((events & (1u32 << EVENT_ALIVE)) != 0) 1 else 0);
+    set(a.table, 0);
+    if ((about.features & (1u32 << FEATURE_TABLE)) != 0) {
+        if (getFeature(a, FEATURE_TABLE, 1, mut answer) != 0) {
+            return false;
+        }
+        let least = answer.w[2] & 0xFFFF;
+        let most = answer.w[2] >> 16;
+        let size = if (most > TABLE_LOG_MAX) TABLE_LOG_MAX else most;
+        if (size < least) {
+            warn(
+                a,
+                "ena: %s: its receive table has 2^%u entries, more than 2^%u\0".ptr as *CChar,
+                least,
+                TABLE_LOG_MAX,
+            );
+            return false;
+        }
+        set(a.table, size + 1);
+    }
+    if ((about.features & (1u32 << FEATURE_MTU)) != 0) {
+        let _ = setFeature(a, FEATURE_MTU, 1500, 0); // logged; the device's own is no less
+    }
+    return true;
+}
+
+/// ena_calc_io_queue_size, for queues of one size: whether the device takes RING entries in each.
+fn queuesFit(a: borrow Ena, features: u32) -> bool {
+    var answer = Words { w: [0; 16] };
+    var least: u32 = 0xFFFFFFFF;
+    if ((features & (1u32 << FEATURE_QUEUES_EXT)) != 0) {
+        if (getFeature(a, FEATURE_QUEUES_EXT, 1, mut answer) != 0) {
+            return false;
+        }
+        for (i in 7..11usize) { // the depth of each kind
+            least = if (answer.w[i] < least) answer.w[i] else least;
+        }
+    } else {
+        if (getFeature(a, FEATURE_QUEUES, 0, mut answer) != 0) {
+            return false;
+        }
+        least = if (answer.w[3] < answer.w[5]) answer.w[3] else answer.w[5];
+    }
+    if (least < RING) {
+        warn(a, "ena: %s: its queues have %u entries, and %u are needed\0".ptr as *CChar, least, RING);
+        return false;
+    }
+    return true;
+}
+
+// ---- The queues ----
+
+/// An offset in BAR0 that the device gave for a register of a queue's: 0 when it is none.
+fn doorbell(a: borrow Ena, off: u32) -> usize {
+    if (off == 0 || (off & 3) != 0 || off as usize + 4 > a.barSize) {
+        warn(a, "ena: %s: a queue's register at 0x%x, in %u bytes\0".ptr as *CChar, off, truncate<u32>(a.barSize));
+        return 0;
+    }
+    return off as usize;
+}
+
+/// ena_com_create_io_cq: a completion queue at `off` in the block, on the vector 1. Its number and the register that
+/// lets its interrupt come again, or false.
+fn makeCompletions(a: borrow Ena, off: usize, entry: usize, index: borrow mut u32, unmask: borrow mut usize) -> bool {
+    var c = Words { w: [0; 16] };
+    var answer = Words { w: [0; 16] };
+    let at = a.blockDma + off as u64;
+    c.w[1] = CQ_INTERRUPTS | (truncate<u32>(entry / 4)) << 8 | RING << 16;
+    c.w[2] = 1;
+    c.w[3] = lo32(at);
+    c.w[4] = hi32(at);
+    if (command(a, CREATE_CQ, borrow c, mut answer) != 0) {
+        return false;
+    }
+    index = answer.w[2] & 0xFFFF;
+    unmask = doorbell(a, answer.w[5]);
+    return unmask != 0;
+}
+
+/// ena_com_create_io_sq: a submission queue at `off`, whose completions go to `index`. Its number and its doorbell, 0 for
+/// none.
+fn makeSubmissions(a: borrow Ena, off: usize, direction: u32, index: u32, number: borrow mut u32) -> usize {
+    var c = Words { w: [0; 16] };
+    var answer = Words { w: [0; 16] };
+    let at = a.blockDma + off as u64;
+    c.w[1] = direction << 5 | SQ_IN_HOST_MEMORY << 16 | SQ_CONTIGUOUS << 24;
+    c.w[2] = index | RING << 16;
+    c.w[3] = lo32(at);
+    c.w[4] = hi32(at);
+    if (command(a, CREATE_SQ, borrow c, mut answer) != 0) {
+        return 0;
+    }
+    number = answer.w[2] & 0xFFFF;
+    return doorbell(a, answer.w[3]);
+}
+
+/// ena_rss_configure and ena_com_indirect_table_set, for one queue: every received frame to submission queue `number`.
+/// What the table holds after a reset is not said anywhere. The hash that chooses an entry is then of no matter.
+fn setTable(a: borrow Ena, number: u32) -> bool {
+    let log = get(a.table);
+    if (log == 0) {
+        return true;
+    }
+    let entries = 1u32 << (log - 1);
+    for (i in 0..entries as usize) {
+        setWord(a, TABLE_OFF + 4 * i, number);
+    }
+    var c = Words { w: [0; 16] };
+    var answer = Words { w: [0; 16] };
+    let at = a.blockDma + TABLE_OFF as u64;
+    c.w[0] = DATA_IN_MEMORY << 24;
+    c.w[1] = 4 * entries;
+    c.w[2] = lo32(at);
+    c.w[3] = hi32(at);
+    c.w[4] = FEATURE_TABLE << 8;
+    c.w[6] = log - 1;
+    c.w[7] = NO_ENTRY;
+    return command(a, SET_FEATURE, borrow c, mut answer) == 0;
+}
+
+/// ena_create_io_queues and ena_up: the four queues, empty, then every receive buffer posted. Called with `running` off.
+/// Safety: the device has no queues, so nothing else touches the block's last five pages.
+fn queuesUp(a: borrow Ena) -> bool {
+    unsafe { SliceMut.fromRaw(a.block.add(TX_RING_OFF), BLOCK - TX_RING_OFF).fill(0); }
+    toDevice(a);
+    var txIndex: u32 = 0;
+    var rxIndex: u32 = 0;
+    var unmask: usize = 0;
+    var unused: usize = 0; // one register serves the vector, the transmit queue's (ena_unmask_all_io_irqs)
+    if (!makeCompletions(a, TX_DONE_OFF, TX_DONE, mut txIndex, mut unmask)) {
+        return false;
+    }
+    var number: u32 = 0;
+    let txDoor = makeSubmissions(a, TX_RING_OFF, SQ_TX, txIndex, mut number);
+    if (txDoor == 0 || !makeCompletions(a, RX_DONE_OFF, RX_DONE, mut rxIndex, mut unused)) {
+        return false;
+    }
+    let rxDoor = makeSubmissions(a, RX_RING_OFF, SQ_RX, rxIndex, mut number);
+    if (rxDoor == 0 || !setTable(a, number)) {
+        return false;
+    }
+    var guard = a.state.lock();
+    let r = guard.data();
+    r.txDoor = txDoor;
+    r.rxDoor = rxDoor;
+    r.unmask = unmask;
+    r.txGiven = 0;
+    r.txTaken = 0;
+    r.rxGiven = 0;
+    r.rxTaken = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.silent = 0;
+    r.reset = 0;
+    r.link = false; // until the device says so
+    for (i in 0..TX_SLOTS) {
+        r.txFree[i as usize] = truncate<u8>(TX_SLOTS - 1 - i);
+        r.txBusy[i as usize] = false;
+    }
+    for (i in 0..RX_SLOTS) {
+        rxPost(a, r, i);
+    }
+    toDevice(a);
+    wr32(a, rxDoor, r.rxGiven & 0xFFFF);
+    return true;
+}
+
+/// The one vector, for frames either way: the second of the device's, as its first is the admin queue's.
+/// Safety: `raw` outlives the vector (irqOff, before the state can go).
+unsafe fn irqOn(raw: *mut Ena) -> i32 {
+    let a = Ptr.toBorrow(raw as *Ena);
+    let n = pci_msix_enable(a.pdev, 2);
+    if (n < 0) {
+        return n;
+    }
+    if (n < 2) {
+        pci_msix_disable(a.pdev);
+        return -ENODEV;
+    }
+    let vector = pci_msix_request(a.pdev, 1, enaIrq, raw as *mut void, "ena\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (vector < 0) {
+        pci_msix_disable(a.pdev);
+    }
+    return vector;
+}
+
+/// No interrupt after this, and none still being handled.
+/// Safety: thread context; `a.pdev` is the live device.
+fn irqOff(a: borrow Ena) {
+    unsafe { pci_msix_disable(a.pdev); }
+}
+
+// ---- Events ----
+
+/// What the device said since last asked.
+struct News {
+    linkSaid: bool;
+    link: bool;
+    alive: bool;
+    /// A restart it needs (RESET_*), 0 for none.
+    reset: u32;
+}
+
+/// ena_com_aenq_intr_handler: the events, at most a queue's worth, and their entries given back.
+fn takeNews(a: borrow Ena) -> News {
+    var news = News { linkSaid: false, link: false, alive: false, reset: 0 };
+    var n = get(a.events);
+    let before = n;
+    while (n - before < EVENTS) {
+        let at = AENQ_OFF + (n % EVENTS) as usize * ENTRY;
+        if ((word(a, at + 4) & 1) != phaseOf(n, EVENTS)) {
+            break;
+        }
+        let group = word(a, at) & 0xFFFF;
+        if (group == EVENT_LINK) {
+            news.linkSaid = true;
+            news.link = (word(a, at + 16) & 1) != 0;
+        } else if (group == EVENT_ALIVE) {
+            news.alive = true;
+        } else if (group == EVENT_FATAL || group == EVENT_RESET_ME) {
+            news.reset = RESET_ASKED;
+        }
+        n += 1;
+    }
+    if (n != before) {
+        set(a.events, n);
+        wr32(a, REG_AENQ_DB, (n + EVENTS) & 0xFFFF);
+    }
+    return news;
+}
+
+/// Logs the link.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Ena, up: bool) {
+    unsafe {
+        klog(
+            KLOG_INFO, "ena: %s: link %s\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+            (if (up) "up\0" else "down\0").ptr as *CChar,
+        );
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Buffer `i` of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn slot(chunks: Slice<*mut u8>, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { chunks[k / SLOTS_PER_CHUNK].add((k % SLOTS_PER_CHUNK) * SLOT) };
+}
+
+@context(irq)
+fn slotDma(chunks: Slice<u64>, i: u32) -> u64 {
+    let k = i as usize;
+    return chunks[k / SLOTS_PER_CHUNK] + ((k % SLOTS_PER_CHUNK) * SLOT) as u64;
+}
+
+/// ena_com_add_single_rx_desc: receive buffer `i` to the device. The doorbell is the caller's.
+@context(irq)
+fn rxPost(a: borrow Ena, r: borrow mut Rings, i: u32) {
+    let at = RX_RING_OFF + (r.rxGiven % RING) as usize * RX_DESC;
+    let dma = slotDma(a.rxDma[..], i);
+    setWord(a, at + 4, i);
+    setWord(a, at + 8, truncate<u32>(dma));
+    setWord(a, at + 12, truncate<u32>(dma >> 32));
+    setWord(a, at, RX_BUF | RX_POST | phaseOf(r.rxGiven, RING) << 24);
+    r.rxGiven += 1;
+    r.rxPosted[i as usize] = true;
+}
+
+/// One received buffer: its completion's first word, the bytes in it, and where in it they start. A whole frame is copied
+/// into a fresh cluster and handed up; the buffer stays where it is.
+/// Safety: `i` < RX_SLOTS, and `offset` + `bytes` <= RX_BUF <= SLOT; a cluster has MCLBYTES - NET_HEADROOM bytes after its
+/// data pointer, no less than TX_MAX; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Ena, open: bool, i: u32, status: u32, bytes: u32, offset: u32) {
+    let stats = borrow a.nif.stats;
+    if (!open || (status & RX_WHOLE) != RX_WHOLE || bytes < ETH_HLEN || bytes > TX_MAX || offset + bytes > RX_BUF) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or a frame longer than the MTU allows
+        return;
+    }
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, bytes as usize)
+            .copyFrom(Slice.fromRaw(slot(a.rxBuf[..], i).add(offset as usize) as *u8, bytes as usize));
+        b.len = bytes;
+        b.pkt.len = bytes;
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// ena_com_rx_pkt and ena_refill_rx_bufs: the buffers the device has filled, oldest first, at most RX_BUDGET, each posted
+/// again. Whether it stopped at the budget, so there may be more. A number that is no posted buffer's is the device's
+/// fault, and it is restarted.
+@context(irq)
+fn rxProcess(a: borrow Ena, r: borrow mut Rings) -> bool {
+    var n: u32 = 0;
+    while (n < RX_BUDGET && r.reset == 0) {
+        let at = RX_DONE_OFF + (r.rxTaken % RING) as usize * RX_DONE;
+        let status = word(a, at);
+        if (((status >> RX_PHASE) & 1) != phaseOf(r.rxTaken, RING)) {
+            break;
+        }
+        let what = word(a, at + 4);
+        let id = what >> 16;
+        r.rxTaken += 1;
+        if (id >= RX_SLOTS || !r.rxPosted[id as usize]) {
+            r.reset = RESET_BAD_RX_ID;
+            break;
+        }
+        r.rxPosted[id as usize] = false;
+        deliver(a, r.rxOpen, id, status, what & 0xFFFF, (word(a, at + 12) >> 16) & 0xFF);
+        rxPost(a, r, id);
+        n += 1;
+    }
+    if (n > 0) {
+        toDevice(a);
+        wr32(a, r.rxDoor, r.rxGiven & 0xFFFF);
+    }
+    return n == RX_BUDGET;
+}
+
+/// ena_com_tx_comp_req_id_get: the frames the device has sent; their buffers are free again.
+@context(irq)
+fn txReclaim(a: borrow Ena, r: borrow mut Rings) {
+    while (r.txUsed > 0 && r.reset == 0) {
+        let said = word(a, TX_DONE_OFF + (r.txTaken % RING) as usize * TX_DONE);
+        if (((said >> 24) & 1) != phaseOf(r.txTaken, RING)) {
+            return;
+        }
+        let id = said & 0xFFFF;
+        r.txTaken += 1;
+        if (id >= TX_SLOTS || !r.txBusy[id as usize]) {
+            r.reset = RESET_BAD_TX_ID;
+            return;
+        }
+        r.txBusy[id as usize] = false;
+        r.txUsed -= 1;
+        r.txFree[(TX_SLOTS - 1 - r.txUsed) as usize] = truncate<u8>(id);
+        r.txStalled = 0;
+    }
+}
+
+/// The interface's transmit: the frame is copied into a free buffer and its descriptor given to the device. Consumes the
+/// packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Ena, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn enaTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Ena) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (r.txUsed == TX_SLOTS) {
+                txReclaim(a, r);
+            }
+            if (r.txUsed == TX_SLOTS) {
+                rc = -ENOBUFS;
+            } else {
+                txPut(a, r, m, total);
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into a free buffer and gives it to the device (ena_com_prepare_tx,
+/// ena_com_write_sq_doorbell). A queue has room for twice the buffers there are.
+/// Safety: `total` <= TX_MAX, the sum of the chain's lengths, so the copies stay inside the SLOT-byte buffer; the buffer is
+/// the driver's until its descriptor is given.
+@context(irq)
+fn txPut(a: borrow Ena, r: borrow mut Rings, m: *mut mbuf, total: u32) {
+    let i = r.txFree[(TX_SLOTS - 1 - r.txUsed) as usize] as u32;
+    r.txBusy[i as usize] = true;
+    r.txUsed += 1;
+    let buffer = slot(a.txBuf[..], i);
+    var done: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(done), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            done += n;
+        }
+        c = part.next;
+    }
+    let at = TX_RING_OFF + (r.txGiven % RING) as usize * TX_DESC;
+    let dma = slotDma(a.txDma[..], i);
+    setWord(a, at + 4, i << TX_ID); // no offloads; the number's bits past the tenth would go in the first word
+    setWord(a, at + 8, truncate<u32>(dma));
+    setWord(a, at + 12, truncate<u32>(dma >> 32)); // and no header length: the device finds it
+    setWord(a, at, total | phaseOf(r.txGiven, RING) << TX_PHASE | TX_FIRST | TX_LAST | TX_REPORT);
+    r.txGiven += 1;
+    toDevice(a);
+    wr32(a, r.txDoor, r.txGiven & 0xFFFF);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn enaRelease(nif: *mut netif) {
+    let state: Box<Ena, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Ena) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_SLOTS (a statistic).
+/// Safety: as enaTransmit; `capacity` is the caller's.
+@callback
+fn enaTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Ena) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_SLOTS); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: enaTransmit, release: enaRelease, tx_pending: enaTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// Lets the interrupt come again: it masks itself when it comes (ena_com_unmask_intr). A completion that came meanwhile
+/// brings it at once.
+@context(irq)
+fn unmaskIrq(a: borrow Ena, r: borrow mut Rings) {
+    wr32(a, r.unmask, INTR_UNMASK);
+}
+
+/// The vector's handler (ena_handle_msix, ena_cleanup): both queues, and again while there are more, then the interrupt
+/// let back in. A device at fault is left masked, for the worker to restart.
+/// Safety: registered by irqOn with the device's Ena, which outlives the vector.
+@callback
+@context(irq)
+fn enaIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Ena) };
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted, which lets it back in if it should
+    }
+    for (round in 0..IRQ_ROUNDS) {
+        let more = rxProcess(a, r);
+        txReclaim(a, r);
+        if (!more) {
+            break;
+        }
+    }
+    if (r.reset == 0) {
+        unmaskIrq(a, r);
+    }
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_SILENT => "no sign of life\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        RESET_BAD_RX_ID => "a receive buffer that was not posted\0",
+        RESET_BAD_TX_ID => "a frame that was not sent\0",
+        RESET_ASKED => "a restart asked for by the device\0",
+        RESET_AGAIN => "trying again\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device (ena_reset_task: ena_destroy_device, ena_restore_device): stopped, set up from the start, its
+/// queues made anew (what was queued to send is lost). When that fails the worker tries again after AGAIN_POLLS.
+/// Safety: from the worker, whose `raw` is the device's Ena.
+unsafe fn restart(raw: *mut Ena, reason: u32) {
+    let a = Ptr.toBorrow(raw as *Ena);
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.link = false;
+        r.reset = 0;
+        r.silent = 0;
+    }
+    klog(
+        KLOG_WARN, "ena: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+        resetReason(reason),
+    );
+    irqOff(a);
+    var about = About { features: 0, addressBits: 0, mac: [0; 6] };
+    if (!bringUp(a, reason, mut about)) {
+        return; // logged; the queues are left alone, as a device that was not reset may still use them
+    }
+    let vector = irqOn(raw);
+    if (vector < 0) {
+        warn(a, "ena: %s: no interrupt (%d, reason %u)\0".ptr as *CChar, truncate<u32>(vector), reason);
+        return;
+    }
+    if (!queuesUp(a)) {
+        return; // logged
+    }
+    var guard = a.state.lock();
+    let r = guard.data();
+    r.running = true;
+    unmaskIrq(a, r);
+}
+
+/// One pass of the worker: the device's events, the queues (an interrupt that was not delivered loses nothing for longer
+/// than a pass), the watchdogs and a restart owed.
+/// Safety: as restart.
+unsafe fn poll(raw: *mut Ena) {
+    let a = Ptr.toBorrow(raw as *Ena);
+    let news = takeNews(a);
+    var owed: u32 = 0;
+    var linkChanged = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.silent = if (news.alive && r.running) 0 else r.silent.saturatingAdd(1);
+        if (r.running) {
+            if (news.linkSaid && news.link != r.link) {
+                r.link = news.link;
+                r.txStalled = 0;
+                linkChanged = true;
+            }
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+            }
+            owed = if (r.reset != 0) r.reset
+                else if (news.reset != 0) news.reset
+                else if (r.txStalled >= TX_HUNG_POLLS) RESET_TX_HUNG
+                else if (get(a.pulse) != 0 && r.silent >= SILENT_POLLS) RESET_SILENT
+                else 0;
+        } else if (r.silent >= AGAIN_POLLS) {
+            owed = RESET_AGAIN;
+        }
+    }
+    if (linkChanged) {
+        logLink(a, news.link);
+    }
+    if (owed != 0) {
+        restart(raw, owed);
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Ena, which remove keeps until thread_join has returned.
+@callback
+fn enaWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Ena) };
+    while (get(a.stopping) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (get(a.stopping) != 0) {
+            break;
+        }
+        unsafe { poll(arg as *mut Ena); }
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeEna(pdev: *mut pci_device) -> Result<Box<Ena, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("ena\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        reset: 0,
+        silent: 0,
+        txDoor: 0,
+        rxDoor: 0,
+        unmask: 0,
+        txGiven: 0,
+        txTaken: 0,
+        rxGiven: 0,
+        rxTaken: 0,
+        txUsed: 0,
+        txStalled: 0,
+        txFree: [0; 128],
+        txBusy: [false; 128],
+        rxPosted: [false; 255],
+    })?;
+    return Box.createIn(KernelHeap {}, Ena {
+        pdev: pdev,
+        bar: 0,
+        barSize: 0,
+        readless: true,
+        commands: AtomicU32.create(0),
+        events: AtomicU32.create(0),
+        reads: AtomicU32.create(0),
+        patience: AtomicU32.create(0),
+        pulse: AtomicU32.create(0),
+        table: AtomicU32.create(0),
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 16],
+        rxDma: [0; 16],
+        txBuf: [0 as *mut u8; 8],
+        txDma: [0; 8],
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The block. False when there is no memory.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocBlock(a: borrow mut Ena) -> bool {
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(Pci.deviceOf(a.pdev), BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    return !a.block.isNull();
+}
+
+/// The frames' buffers. False when any is missing.
+/// Safety: as allocBlock.
+fn allocBuffers(a: borrow mut Ena) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocBlock and allocBuffers got.
+/// Safety: the device no longer uses the memory (its engines stopped, or never started).
+fn freeDma(a: borrow mut Ena) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Ena) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists. On failure
+/// returns the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Ena) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), ADDRESS_BITS) != 0) {
+        klog(KLOG_ERROR, "ena: %s: no DMA with 48-bit addresses\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.bar = pci_map_bar(pdev, 0);
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "ena: %s: its registers cannot be mapped\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.barSize = truncate<usize>(Ptr.toBorrow(pdev as *pci_device).bar[0].size);
+    a.readless = (Ptr.toBorrow(pdev as *pci_device).revision & REVISION_PLAIN_READS) == 0;
+    if (!allocBlock(a)) {
+        klog(KLOG_ERROR, "ena: %s: cannot allocate the queues\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    var about = About { features: 0, addressBits: 0, mac: [0; 6] };
+    {
+        let b = Ptr.toBorrow(raw as *Ena);
+        answersHere(b);
+        if (!bringUp(b, RESET_NORMAL, mut about)) {
+            return -EIO; // logged
+        }
+    }
+    let mac = about.mac;
+    var any: u8 = 0;
+    for (i in 0..6usize) {
+        any |= mac[i];
+    }
+    if (any == 0 || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "ena: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+    if (dma_set_mask(Pci.deviceOf(pdev), about.addressBits) != 0 || !allocBuffers(a)) {
+        klog(KLOG_ERROR, "ena: %s: cannot allocate the buffers\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    let vector = irqOn(raw);
+    if (vector < 0) {
+        klog(KLOG_ERROR, "ena: %s: no two MSI-X vectors (%d)\0".ptr as *CChar, name, vector);
+        return vector;
+    }
+    let a2 = Ptr.toBorrow(raw as *Ena);
+    if (!queuesUp(a2)) {
+        return -EIO; // logged
+    }
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    var up = false;
+    for (i in 0..LINK_WAIT_POLLS) {
+        let news = takeNews(a2);
+        up = if (news.linkSaid) news.link else up;
+        if (up) {
+            break;
+        }
+        thread_sleep_ns(POLL_NS);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = 0;               // no offloads
+    let a3 = Ptr.toBorrow(raw as *Ena);
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.link = up;
+        r.running = true;
+        unmaskIrq(a3, r);
+    }
+    klog(
+        KLOG_INFO, "ena: %s is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI-X vector %d\0".ptr as *CChar, name,
+        borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        mac[4] as u32, mac[5] as u32, vector,
+    );
+    logLink(a3, up);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "ena: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(enaWorker, raw as *mut void, "ena\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "ena: %s: no worker thread: the device will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Ena) {
+    let a = Ptr.toBorrowMut(raw);
+    if (!a.block.isNull()) {
+        irqOff(Ptr.toBorrow(raw as *Ena));
+        if (reset(Ptr.toBorrow(raw as *Ena), RESET_AGAIN)) {
+            freeDma(a);
+        } else {
+            device_retain_dma(Pci.deviceOf(pdev)); // it did not stop: never probe it again (U14)
+        }
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS.
+@callback
+fn enaProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeEna(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Ena, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (enaRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Ena.
+@callback
+fn enaRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Ena;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Ena) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    set(a.stopping, 1);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    irqOff(a);
+    let idle = reset(a, RESET_SHUTDOWN);
+    unsafe { Pci.setDrvdata(pdev, 0 as *mut void); }
+    if (!idle) {
+        // It may still run: the memory stays its own, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "ena: %s: retaining RX/TX DMA: the device did not stop\0".ptr as *CChar, Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    freeDma(unsafe { Ptr.toBorrowMut(raw) });
+    unsafe {
+        device_unmap_mmio(a.bar);
+        // The creator's reference; enaRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut Ptr.toBorrowMut(raw).nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [pci_id; 5] = [
+    pci_id { vendor: VENDOR_AMAZON, device: ENA_VF },
+    pci_id { vendor: VENDOR_AMAZON, device: ENA_VF_LLQ },
+    pci_id { vendor: VENDOR_AMAZON, device: ENA_PF },
+    pci_id { vendor: VENDOR_AMAZON, device: ENA_PF_LLQ },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "ena\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: enaProbe,
+    remove: enaRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("ena_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("ena_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}
