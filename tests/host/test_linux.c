@@ -328,6 +328,12 @@ int main(void)
           n == (COSMO_O_RDWR | COSMO_O_APPEND | COSMO_O_EXCL | COSMO_O_DIRECTORY | COSMO_O_NONBLOCK));   /* O_NONBLOCK reaches the kernel since the named-pipes unit */
     CHECK(lx_open_flags(3, &n) < 0);            /* bad access mode */
     CHECK(lx_open_flags(0x80000000u, &n) < 0);  /* unknown flag */
+    /* O_PATH: a directory's, and nothing else asked with it counts */
+    CHECK(lx_open_flags(LX_O_PATH | LX_O_DIRECTORY | LX_O_CLOEXEC, &n) == 0 && n == (COSMO_O_PATH | COSMO_O_DIRECTORY));
+    CHECK(lx_open_flags(LX_O_PATH | LX_O_DIRECTORY | LX_O_NOFOLLOW | LX_O_CREAT | LX_O_TRUNC | 3, &n) == 0 &&
+          n == (COSMO_O_PATH | COSMO_O_DIRECTORY | COSMO_O_NOFOLLOW));
+    CHECK(lx_open_flags(LX_O_PATH, &n) < 0 && lx_open_flags(LX_O_PATH | LX_O_NOFOLLOW, &n) < 0);
+    CHECK(lx_open_flags(LX_O_PATH | LX_O_DIRECTORY | 0x80000000u, &n) < 0);
 
     /* stat */
     struct cosmo_stat st = { .ino = 7, .type = COSMO_DT_DIR, .mode = 0755, .nlink = 2, .uid = 1, .gid = 2, .size = 4096,

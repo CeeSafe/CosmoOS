@@ -83,7 +83,6 @@ void exec_record_put(struct exec_record *r);
 #define USER_STACK_SIZE ((size_t)8 << 20)
 #define USER_MMAP_BASE  0x0000100000000000ULL   /* hint-less mmap searches upward from here */
 #define USER_PIE_BASE    0x0000555500000000ULL   /* an ET_DYN executable's load bias (milestone 10) */
-#define USER_INTERP_BASE 0x00007F0000000000ULL   /* unused since M5: the interpreter goes at the mmap base */
 #define ASLR_STACK_BITS 22u
 #define ASLR_MMAP_BITS  28u
 #define ASLR_PIE_BITS   28u

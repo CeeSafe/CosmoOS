@@ -55,6 +55,8 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxsysfs || exit 1
 # What came with a datagram, and what the network said of one that failed (lxdgram.c).
 /boot/tests/linux/lxdgram || exit 1
+# Directories opened only to be passed through: O_PATH (lxpath.c).
+/boot/tests/linux/lxpath || exit 1
 # Memory on a disk, the test disk: swapon, what goes and comes back, swapoff (lxswap.c).
 /boot/tests/linux/lxswap || exit 1
 # The same disk by its file in /dev (lxdisk.c).

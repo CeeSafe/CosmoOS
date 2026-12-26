@@ -255,6 +255,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.
+- ~~**LX-47** correctness, S. `open` with `O_PATH` was `-EINVAL`, so a program that walks a path one directory at a time to follow no link (musl's `O_SEARCH`; ceessh's rsync) failed at `/`.~~ Done 2026-12-25 for directories (`linux-o-path`, docs/audit/2026-12-25-linux-o-path-report.md). `O_PATH` without `O_DIRECTORY` is still refused.
 
 ## Lock validator and concurrency
 

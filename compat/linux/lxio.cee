@@ -549,8 +549,9 @@ unsafe fn lseek(a: *mut syscall_args) -> i64 {
         if (obj.isNull()) {
             return -EBADF as i64;
         }
+        let isFile = !file_from_kobject(obj).isNull(); // one opened with O_PATH
         kobject_put(obj);
-        return -ESPIPE as i64;
+        return (if (isFile) -EBADF else -ESPIPE) as i64;
     }
     let rc = file_seek(f, truncate<i64>(arg(a, 1)), arg32(a, 2)); // SEEK_* values coincide
     file_put(f);
