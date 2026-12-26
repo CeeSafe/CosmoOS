@@ -137,6 +137,8 @@ PORTS = [
     ("kernel/memory/directmap.cee", "kernel/memory/directmap.c",
      "The kernel's direct map of the boot memory's RAM and the boot framebuffer (directmap.h; vmm.c's map_direct_map)",
      "kernel/include/kernel/directmap.h", True),
+    ("kernel/memory/mmutables.cee", "kernel/memory/mmutables.c",
+     "Page tables, cleared before a fork takes its locks (arch/mmu.h)", None, True),
     ("kernel/memory/turn.cee", "kernel/memory/turn.c",
      "Memory that is writable and executable by turns, and the check of a new image's protections (turn.h)",
      "kernel/include/kernel/turn.h", True),

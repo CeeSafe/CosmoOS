@@ -1,9 +1,8 @@
 /*
  * vmm.c - Kernel address space, regions, the VA arena, and page faults.
  *
- * The region list is sorted by base and scanned linearly; with a handful
- * of kernel regions that is the right structure. It becomes a tree when a
- * process has thousands of mappings, behind the same functions.
+ * The region list is sorted by base and scanned linearly; with a handful of kernel regions that is the right
+ * structure. It becomes a tree when a process has thousands of mappings, behind the same functions.
  */
 
 #include <kernel/asid.h>
@@ -221,9 +220,8 @@ void vmm_init(void)
 
     map_kernel_image(info);
     map_direct_map(info);
-    /* Every kernel-half top-level entry a later mapping could need exists
-     * now, before the first user root copies the kernel half (P9,
-     * design.md §6.5). */
+    /* Every kernel-half top-level entry a later mapping could need exists now, before the first user root copies the
+     * kernel half (P9, design.md §6.5). */
     if (arch_mmu_prepopulate(&kernel_space.mmu, kernel_space.arena_lo, kernel_space.arena_hi - kernel_space.arena_lo))
         panic("vmm: cannot pre-populate the arena's page tables");
 
@@ -277,7 +275,7 @@ static void free_populated_frames(struct vm_region *r)
     }
 }
 
-vaddr_t vm_kernel_alloc(size_t size, unsigned flags, vm_prot_t prot)
+static vaddr_t kernel_alloc(size_t size, unsigned flags, vm_prot_t prot, paddr_t *cleared)
 {
     KASSERT(g_initialized);
     if (size == 0 || !is_page_aligned(size) || prot == VM_PROT_NONE)
@@ -310,7 +308,7 @@ vaddr_t vm_kernel_alloc(size_t size, unsigned flags, vm_prot_t prot)
 
     if (flags & VM_KALLOC_POPULATE) {
         for (vaddr_t va = base; va < base + size; va += PAGE_SIZE) {
-            struct page *page = pmm_alloc_page(PMM_FLAGS_ZERO);
+            struct page *page = page_cleared_take(cleared);
             int rc = page ? arch_mmu_map(&kernel_space.mmu, va, page_to_phys(page), PAGE_SIZE, prot,
                                          VM_CACHE_WB, ARCH_MMU_MAP_GLOBAL)
                           : -ENOMEM;
@@ -332,14 +330,22 @@ vaddr_t vm_kernel_alloc(size_t size, unsigned flags, vm_prot_t prot)
     return base;
 }
 
+vaddr_t vm_kernel_alloc(size_t size, unsigned flags, vm_prot_t prot)
+{
+    paddr_t cleared = 0;   /* its pages, cleared while interrupts are still on (MEM-18) */
+    if (flags & VM_KALLOC_POPULATE)
+        pages_clear(&cleared, size / PAGE_SIZE, PMM_FLAGS_ZERO);
+    vaddr_t va = kernel_alloc(size, flags, prot, &cleared);
+    pages_cleared_free(&cleared);
+    return va;
+}
+
 #define TEARDOWN_CHUNK_PAGES 32u
 
 /*
- * Tear down a region's mappings in chunks. Each chunk is unmapped under
- * the space lock (local invalidation), then, with the lock released so
- * other CPUs can take interrupts, shot down everywhere; only then are
- * the frames returned. Frames are never reused while a stale
- * translation to them may exist.
+ * Tear down a region's mappings in chunks. Each chunk is unmapped under the space lock (local invalidation), then,
+ * with the lock released so other CPUs can take interrupts, shot down everywhere; only then are the frames returned.
+ * Frames are never reused while a stale translation to them may exist.
  */
 static void region_teardown(struct vm_region *r, bool free_frames)
 {
@@ -412,8 +418,7 @@ int vm_kernel_protect(vaddr_t base, vm_prot_t prot)
     if (rc)
         return rc;
 
-    /* Dropping write or adding execute must reach every CPU before the
-     * caller relies on it. */
+    /* Dropping write or adding execute must reach every CPU before the caller relies on it. */
     arch_mmu_shootdown(&kernel_space.mmu, base, size);
     return 0;
 }
@@ -477,8 +482,7 @@ vaddr_t vm_map_direct_ranges(void *const *va_in, const size_t *size, unsigned n,
         spin_unlock_irqrestore(&kernel_space.lock, s);
         return 0;
     }
-    /* One region; its recorded address is the first range's (teardown
-     * unmaps by virtual range and never reads it). */
+    /* One region; its recorded address is the first range's (teardown unmaps by virtual range and never reads it). */
     struct vm_region *r = region_new(base, total, prot, cache, VM_REGION_PHYS, 0, pa[0], "direct-ranges");
     if (r == NULL || space_insert(&kernel_space, r)) {
         if (r)
@@ -488,8 +492,7 @@ vaddr_t vm_map_direct_ranges(void *const *va_in, const size_t *size, unsigned n,
     }
     vaddr_t va = base;
     for (unsigned i = 0; i < n; i++) {
-        /* Pages, never blocks: vm_unmap_phys tears down 128 KiB at a
-         * time, and neither MMU splits a block (selftest
+        /* Pages, never blocks: vm_unmap_phys tears down 128 KiB at a time, and neither MMU splits a block (selftest
          * vm-direct-ranges). */
         int rc = arch_mmu_map(&kernel_space.mmu, va, pa[i], size[i], prot, cache, ARCH_MMU_MAP_GLOBAL);
         if (rc) {
@@ -634,14 +637,11 @@ static inline void file_hold_release(struct vm_space *space) { (void)space; }
 /* --- the debug seam: an ANON fault held before it installs --- */
 
 /*
- * The anonymous arm services a fault under the space lock in one
- * stretch, so it cannot be held in the middle the way a FILE fault is.
- * What this seam holds is the fault BEFORE it installs, with the fault
- * flags the hardware already gave it -- which is the whole point: while
- * it waits, another thread installs that very page, and the held thread
- * then resumes still believing the page is absent. That is the race the
- * present-check stands against, and it is why the seam must resume into
- * the same fault rather than return and take a fresh one.
+ * The anonymous arm services a fault under the space lock in one stretch, so it cannot be held in the middle the way
+ * a FILE fault is. What this seam holds is the fault BEFORE it installs, with the fault flags the hardware already
+ * gave it -- which is the whole point: while it waits, another thread installs that very page, and the held thread
+ * then resumes still believing the page is absent. That is the race the present-check stands against, and it is why
+ * the seam must resume into the same fault rather than return and take a fresh one.
  */
 #if CONFIG_DEBUG
 static struct {
@@ -669,8 +669,7 @@ unsigned vm_test_anon_hold_state(void)
     return __atomic_load_n(&g_anon_hold.state, __ATOMIC_ACQUIRE);
 }
 
-/* True when this fault has become the held one; the caller must then
- * drop the space lock and call anon_hold_wait(). */
+/* True when this fault has become the held one; the caller must then drop the space lock and call anon_hold_wait(). */
 static bool anon_hold_take(struct vm_space *space, vaddr_t va)
 {
     if (__atomic_load_n(&g_anon_hold.state, __ATOMIC_ACQUIRE) != 1)
@@ -716,9 +715,8 @@ static void anon_hold_wait(void)
     spin_unlock_irqrestore(&g_anon_hold.lock, s);
 }
 
-/* The event that releases a held fault: another thread of the same space
- * installed THE armed page -- the collision itself, not any nearby
- * fault. Called with no lock held. */
+/* The event that releases a held fault: another thread of the same space installed THE armed page -- the collision
+ * itself, not any nearby fault. Called with no lock held. */
 static void anon_hold_release(struct vm_space *space, vaddr_t va)
 {
     if (__atomic_load_n(&g_anon_hold.state, __ATOMIC_ACQUIRE) != 2)
@@ -742,13 +740,10 @@ static inline void anon_hold_release(struct vm_space *space, vaddr_t va) { (void
 /* --- the FILE fault, phases two and three --- */
 
 /*
- * A frame installed in a user space is owned two ways: a page-cache
- * frame (PG_PAGECACHE) is the cache's, and the mapping holds one
- * reference to it per PTE; an anonymous frame -- demand-zero, populated,
- * or a copy-on-write copy -- is the mapping's alone at reference 1. Both
- * are released with pmm_page_put, which frees on the last reference, so
- * the teardown does not need to know which it holds beyond the counter
- * it credits.
+ * A frame installed in a user space is owned two ways: a page-cache frame (PG_PAGECACHE) is the cache's, and the
+ * mapping holds one reference to it per PTE; an anonymous frame -- demand-zero, populated, or a copy-on-write copy --
+ * is the mapping's alone at reference 1. Both are released with pmm_page_put, which frees on the last reference, so
+ * the teardown does not need to know which it holds beyond the counter it credits.
  */
 /* COSMO_RLIMIT_MEM: what is in memory; what swap has is not (vm_swap_wait makes place). */
 static bool over_anon_limit(struct vm_space *space)
@@ -765,13 +760,10 @@ static void frame_uncount(struct vm_space *space, struct page *page)
 }
 
 /*
- * Phase two under the cache mutex, phase three under the space lock
- * nested inside it (docs/audit/next-subsystem-file-regions.md, "The
- * fault, in two phases under one lock order"). Returns 0 when the page
- * is installed OR when the world changed and the instruction should
- * simply retry; -ENOMEM when a private copy could not be allocated (the
- * anonymous rule); any other error when the file could not supply the
- * page (SIGBUS).
+ * Phase two under the cache mutex, phase three under the space lock nested inside it
+ * (docs/audit/next-subsystem-file-regions.md, "The fault, in two phases under one lock order"). Returns 0 when the
+ * page is installed OR when the world changed and the instruction should simply retry; -ENOMEM when a private copy
+ * could not be allocated (the anonymous rule); any other error when the file could not supply the page (SIGBUS).
  */
 static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vnode *vn, uint64_t index,
                       bool shared, bool from_user)
@@ -886,10 +878,8 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
             arch_mmu_sync_icache_user(va, PAGE_SIZE);   /* M41: bytes just copied become instructions */
         __atomic_fetch_add(&g_stats.file_cow_faults, 1, __ATOMIC_RELAXED);
     } else {
-        /* The cache frame itself. Writable only for a shared write that
-         * dirtied it; otherwise read-only, so the first write faults and
-         * the page is marked dirty then (the rule: a shared page's PTE
-         * gains write only here). */
+        /* The cache frame itself. Writable only for a shared write that dirtied it; otherwise read-only, so the first
+         * write faults and the page is marked dirty then (the rule: a shared page's PTE gains write only here). */
         vm_prot_t prot = (shared && write) ? vm_face(r->prot) : (r->prot & ~VM_PROT_WRITE);
         int mrc = arch_mmu_map(&space->mmu, va, page_to_phys(cache), PAGE_SIZE, prot, r->cache, mflags);
         if (mrc)
@@ -912,22 +902,18 @@ static int file_fault(struct vm_space *space, vaddr_t va, unsigned fl, struct vn
 }
 
 /*
- * A write to a present, read-only anonymous frame in a private region
- * whose protection allows the write: a frame vm_space_fork left shared
- * (roadmap M3; design.md, "fork"). Space lock held, `r` found under it.
+ * A write to a present, read-only anonymous frame in a private region whose protection allows the write: a frame
+ * vm_space_fork left shared (roadmap M3; design.md, "fork"). Space lock held, `r` found under it.
  *
- * While another mapping holds the frame (refcount above one) the writer
- * gets a copy; when this mapping is the last user it takes the frame back
- * writable. The count is safe to decide on: only a vm_space_fork of a
- * space that maps the frame can raise it, and for this space that fork
- * holds this lock; a fork of another space mapping it raises a count that
- * is already above one, where the answer -- copy -- is the same.
+ * While another mapping holds the frame (refcount above one) the writer gets a copy; when this mapping is the last
+ * user it takes the frame back writable. The count is safe to decide on: only a vm_space_fork of a space that maps
+ * the frame can raise it, and for this space that fork holds this lock; a fork of another space mapping it raises a
+ * count that is already above one, where the answer -- copy -- is the same.
  *
- * Returns 0 when the write may proceed (copied, taken back, or already
- * writable because another thread got here first), -ENOMEM when no frame
- * could be had for the copy, -EAGAIN when the PTE is not this case (the
- * caller goes on to the other arms). *put is the frame whose reference
- * the caller drops after unlocking; *shoot asks for a shootdown of `va`.
+ * Returns 0 when the write may proceed (copied, taken back, or already writable because another thread got here
+ * first), -ENOMEM when no frame could be had for the copy, -EAGAIN when the PTE is not this case (the caller goes on
+ * to the other arms). *put is the frame whose reference the caller drops after unlocking; *shoot asks for a shootdown
+ * of `va`.
  */
 static int cow_write_locked(struct vm_space *space, const struct vm_region *r, vaddr_t va, struct page **put,
                             bool *shoot)
@@ -981,10 +967,9 @@ static bool cow_candidate(const struct vm_space *space, const struct vm_region *
            (r->kind == VM_REGION_ANON || (r->kind == VM_REGION_FILE && !r->fmap->shared));
 }
 
-/* A tracer's write where the program may not (its code, for a breakpoint;
- * ptrace.cee): the page is replaced by a copy with the bytes changed, at the
- * protection it had. In a private mapping, or a program's own code: shared,
- * but nothing may write it. The page is there: the caller has read it. */
+/* A tracer's write where the program may not (its code, for a breakpoint; ptrace.cee): the page is replaced by a copy
+ * with the bytes changed, at the protection it had. In a private mapping, or a program's own code: shared, but
+ * nothing may write it. The page is there: the caller has read it. */
 int vm_user_poke(struct vm_space *space, uint64_t va, const void *src, size_t len)
 {
     vaddr_t at = page_align_down((vaddr_t)va);
@@ -1055,9 +1040,8 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
     const struct vm_region *r = NULL;
     char desc[128];
 
-    /* User code touching the kernel half is fatal at once: kernel_space is
-     * never selected on a user frame's behalf (a lazily mapped kernel
-     * region must not be populated by an unprivileged process). */
+    /* User code touching the kernel half is fatal at once: kernel_space is never selected on a user frame's behalf (a
+     * lazily mapped kernel region must not be populated by an unprivileged process). */
     if (from_user && kernel_addr && g_user_hooks != NULL) {
         g_user_hooks->fatal(addr, fl, frame, SIGSEGV);
         return;   /* a handler frame was set up */
@@ -1078,16 +1062,12 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
         r = space_find(space, addr);
 
         /*
-         * A replacement owns this range and is tearing its pages down.
-         * Installing one now would hand the teardown a page belonging to
-         * the mapping that replaces it -- it would query it, unmap it and
-         * free it, leaving a live region holding a freed frame. So:
-         * nothing is installed. A user fault returns and the instruction
-         * runs again, by which time the claim is normally gone; the yield
-         * is there so a single CPU cannot spin out the replacer. A
-         * kernel-mode fault inside a user copy must NOT retry -- it could
-         * be uninterruptible -- so it takes the fixup and reports -EFAULT,
-         * which is the truth: that memory is being replaced.
+         * A replacement owns this range and is tearing its pages down. Installing one now would hand the teardown a
+         * page belonging to the mapping that replaces it -- it would query it, unmap it and free it, leaving a live
+         * region holding a freed frame. So: nothing is installed. A user fault returns and the instruction runs
+         * again, by which time the claim is normally gone; the yield is there so a single CPU cannot spin out the
+         * replacer. A kernel-mode fault inside a user copy must NOT retry -- it could be uninterruptible -- so it
+         * takes the fixup and reports -EFAULT, which is the truth: that memory is being replaced.
          */
         if (r != NULL && (r->flags & VM_REGION_QUIESCED)) {
             spin_unlock_irqrestore(&space->lock, s);
@@ -1110,12 +1090,10 @@ static void vm_fault_handler(unsigned vector, struct arch_trap_frame *frame, voi
             return;
         }
 
-        /* A write to a frame fork left shared (cow_write_locked). Only
-         * for a fault taken with interrupts enabled -- every user-mode
-         * fault, and a kernel copy in an ordinary system call: resolving
-         * it needs a shootdown, which needs them on. A kernel copy with
-         * them masked takes its fixup (-EFAULT) below rather than
-         * resolve a fault it cannot complete safely. */
+        /* A write to a frame fork left shared (cow_write_locked). Only for a fault taken with interrupts enabled --
+         * every user-mode fault, and a kernel copy in an ordinary system call: resolving it needs a shootdown, which
+         * needs them on. A kernel copy with them masked takes its fixup (-EFAULT) below rather than resolve a fault
+         * it cannot complete safely. */
         if (cow_candidate(space, r, fl) && access_allowed(r, fl) && arch_trap_frame_irqs_enabled(frame)) {
             struct page *put;
             bool shoot;
@@ -1719,6 +1697,8 @@ retry:
     if (rc)
         goto out_maps;
     dst->mmap_base = src->mmap_base;   /* the layout survives fork, as on Linux */
+    /* As many page tables as the parent has, cleared here: copying the regions takes them with interrupts off. */
+    mmu_tables_reserve(&dst->mmu, __atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));
     for (unsigned i = 0; i < nmaps; i++) {
         struct vm_file_map *m = kzalloc(sizeof(*m));
         if (m == NULL) {
@@ -1821,6 +1801,8 @@ retry:
         rc = -EAGAIN;
 
 out_maps:
+    if (dst != NULL)
+        mmu_tables_release(&dst->mmu);   /* those the copy did not need */
     for (unsigned i = 0; i < nmaps; i++) {
         vnode_put(maps[i].vn);   /* the snapshot's reference */
         if (maps[i].child != NULL && maps[i].child->regions == 0)
@@ -1987,8 +1969,8 @@ static uint64_t range_first_fit_locked(struct vm_space *space, uint64_t from, si
  * request that named no address (docs/audit/next-subsystem-mmap-place.md,
  * "Measured").
  */
-static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t size, vm_prot_t prot,
-                    unsigned flags, const char *name, uint64_t *placed)
+static int map_cleared(struct vm_space *space, uint64_t base, uint64_t from, size_t size, vm_prot_t prot,
+                       unsigned flags, const char *name, uint64_t *placed, paddr_t *cleared)
 {
     KASSERT(space->user);
     if (placed) {
@@ -2039,7 +2021,7 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
         for (vaddr_t va = (vaddr_t)base; va < base + size; va += PAGE_SIZE) {
             struct page *page = NULL;
             if (!over_anon_limit(space))
-                page = pmm_alloc_page(PMM_FLAGS_ZERO);
+                page = page_cleared_take(cleared);
             rc = page ? arch_mmu_map(&space->mmu, va, page_to_phys(page), PAGE_SIZE, vm_face(r->prot), VM_CACHE_WB,
                                      ARCH_MMU_MAP_USER)
                       : -ENOMEM;
@@ -2064,6 +2046,20 @@ static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t
     for (unsigned i = 0; i < nf; i++)
         kmem_cache_free(g_region_cache, freed[i]);
     return 0;
+}
+
+/* A populated region's pages are cleared before the lock (MEM-18), no more of them than the space may have. */
+static int map_anon(struct vm_space *space, uint64_t base, uint64_t from, size_t size, vm_prot_t prot,
+                    unsigned flags, const char *name, uint64_t *placed)
+{
+    paddr_t cleared = 0;
+    uint64_t limit = __atomic_load_n(&space->limit_anon_pages, __ATOMIC_RELAXED);
+    uint64_t has = __atomic_load_n(&space->anon_pages, __ATOMIC_RELAXED);
+    if ((flags & VM_REGION_POPULATED) && prot != VM_PROT_NONE && has <= limit && size / PAGE_SIZE <= limit - has)
+        pages_clear(&cleared, size / PAGE_SIZE, PMM_FLAGS_ZERO);
+    int rc = map_cleared(space, base, from, size, prot, flags, name, placed, &cleared);
+    pages_cleared_free(&cleared);
+    return rc;
 }
 
 int vm_user_map_anon(struct vm_space *space, uint64_t base, size_t size, vm_prot_t prot, unsigned flags,

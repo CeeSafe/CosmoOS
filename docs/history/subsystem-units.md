@@ -5223,3 +5223,9 @@ See the [history index](README.md).
     locked while it is found.
   - `test_pagecache`'s `busy_victim` and `evict_cost`, `tools/reclaim-walk-probe.py`.
   - Backlog MEM-16. Report: `docs/audit/2026-12-26-reclaim-walk-report.md`.
+- **Pages are cleared before the locks** (2026-12-26, `fork-window`):
+  - A fork's page tables, a new program's arguments, a thread's stack and a populated region were
+    cleared with interrupts off, which under QEMU could last longer than the second that a TLB
+    shootdown waits: the kernel stopped while make built a program.
+  - `kernel/memory/mmutables.cee`, `vm-fork`, `vm-populate`, `tools/fork-window-probe.py`.
+  - Backlog MEM-18. Report: `docs/audit/2026-12-26-fork-window-report.md`.

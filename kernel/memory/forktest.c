@@ -108,6 +108,9 @@ static bool fork_setup(struct vm_space **src_out, struct vm_space **dst_out, str
     CHECK(vm_user_map_file(src, FT_SHARED, PAGE_SIZE, VM_PROT_RW, VM_PROT_RW, VM_MAP_SHARED, vn, 0, "ft-shared") == 0);
     CHECK(vm_user_map_file(src, FT_PRIV, PAGE_SIZE, VM_PROT_READ, VM_PROT_RW, 0, vn, 0, "ft-priv") == 0);
     CHECK(vm_space_fork(src, dst_out) == 0);
+    /* Its page tables were cleared before the locks, and what was set aside is given back. */
+    const struct arch_mmu_context *m = &(*dst_out)->mmu;
+    CHECK(m->late == 0 && m->spare == 0 && m->tables > 0 && m->tables <= src->mmu.tables);
     return true;
 }
 

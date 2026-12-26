@@ -326,7 +326,11 @@ pre-allocation.
 `vm_kernel_alloc(size, flags, prot)`:
 - `VM_KALLOC_GUARD`: one unmapped page below and above.
 - `VM_KALLOC_POPULATE`: allocate and map zeroed frames now; otherwise the
-  region is `VM_REGION_ANON` and populates on first touch.
+  region is `VM_REGION_ANON` and populates on first touch. The frames are
+  allocated and cleared before the lock is taken (`pages_clear`,
+  `mmutables.cee`; MEM-18), and only mapped under it: a thread's stack is
+  four of them, a program's arguments are 49. A user space's populated
+  regions do the same.
 - `VM_KALLOC_NEAR_KERNEL`: search the near arena instead of the main one.
 - Returns the base virtual address (after the lower guard) or 0.
 
@@ -949,7 +953,12 @@ claimed range (M45's QUIESCED regions cannot be met).
   pages, the rule `map_file` keeps, so truncate and write-back never miss a
   child page. The child record keeps the parent's `tag` (a SysV shm attach
   is the same attach in the child) and `text` (the `-ETXTBSY` interlock;
-  linking a text record takes `vn->lock` as `map_file` does).
+  linking a text record takes `vn->lock` as `map_file` does). As many page
+  tables as the parent has are allocated and cleared here too, on the
+  child's list of spare ones (`mmutables.cee`): phase B needs them with
+  interrupts off, and clearing is most of what a table costs (MEM-18). A
+  table that is not on the list is made as it is needed, as before; what is
+  left over is freed at the end.
 - **Phase B, both space locks.** The parent's lock, then the child's,
   nested (`spin_lock_nested`, subclass 1; the only place two space locks
   are held). Regions are copied in order; each present page is shared per
@@ -1010,7 +1019,7 @@ and limits are charged once.
 
 The phase-B copy runs with interrupts off for the whole parent, which is a
 latency cost proportional to its populated pages (performance work on fork
-is outside M3).
+is outside M3). Its page tables are no longer part of that (8.2).
 
 ## 9. Writable and executable, by turns (`turn.cee`)
 

@@ -48,6 +48,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/interrupt/irqtest.c \
 	kernel/memory/bootmem.c \
 	kernel/memory/asid.c \
+	kernel/memory/mmutables.c \
 	kernel/memory/buddy.c \
 	kernel/memory/pmm.c \
 	kernel/memory/bootframes.c \

@@ -1,0 +1,100 @@
+// mmutables.cee - Pages that are cleared before a lock is taken, and page tables, which come from them, on both
+// architectures. Its C interface is arch/mmu.h's. An address space's tables and the pages of a populated region are
+// put in place with the space's lock held and interrupts off. Clearing them is most of the work, and for a fork, a
+// thread's stack or a program's arguments they are many, so that is done first (MEM-18).
+
+@header("arch/mmu.h", "kernel/page.h", "kernel/pmm.h", "kernel/vmm.h")
+extern "C" {
+    struct arch_mmu_context {
+        spare: u64;
+        tables: u32;
+        late: u32;
+    }
+    struct page {
+        flags: u32;
+    }
+    fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
+    fn pmm_free_pages(page: *mut page, order: u32);
+    fn page_to_phys(page: *page) -> u64;
+    fn phys_to_page(pa: u64) -> *mut page;
+    fn phys_to_virt(pa: u64) -> *mut void;
+
+    @cvalue("ARCH_MMU_TABLE_FLAGS")
+    const TABLE_FLAGS: u32;
+    @cvalue("PG_PAGETABLE")
+    const PG_PAGETABLE: u32;
+}
+
+/// A list of cleared pages is the first one's address, or 0; the next one's stands in a page's first word.
+/// Safety: `pa` is a page on such a list, or a cleared one.
+unsafe fn nextOf(pa: u64) -> *mut u64 => phys_to_virt(pa) as *mut u64;
+
+/// Puts `n` cleared pages on `list`, or as many as there is memory for.
+/// Safety: `list` is the caller's own; no lock is held, for this may take a while.
+@export("pages_clear")
+unsafe fn clear(list: *mut u64, n: u64, flags: u32) {
+    for (i in 0..n) {
+        let page = pmm_alloc_pages(0, flags);
+        if (page.isNull()) {
+            return;
+        }
+        let pa = page_to_phys(page as *page);
+        nextOf(pa).write(list.read());
+        list.write(pa);
+    }
+}
+
+/// A page off `list`, all of it zero; null when the list is empty.
+/// Safety: `list` is the caller's own, or its lock is held.
+@export("page_cleared_take")
+unsafe fn takePage(list: *mut u64) -> *mut page {
+    let pa = list.read();
+    if (pa == 0) {
+        return 0 as *mut page;
+    }
+    list.write(nextOf(pa).read());
+    nextOf(pa).write(0);
+    return phys_to_page(pa);
+}
+
+/// Frees what is on `list`.
+/// Safety: `list` is the caller's own.
+@export("pages_cleared_free")
+unsafe fn freeList(list: *mut u64) {
+    while (list.read() != 0) {
+        pmm_free_pages(takePage(list), 0);
+    }
+}
+
+/// An empty table for `ctx`: a spare one, or a page cleared now. 0 without memory.
+/// Safety: `ctx` is the caller's own, or its space's lock is held.
+@export("mmu_table_take")
+unsafe fn take(ctx: *mut arch_mmu_context) -> u64 {
+    let c = Ptr.toBorrowMut(ctx);
+    var page = takePage(borrow mut c.spare as *mut u64);
+    if (page.isNull()) {
+        page = pmm_alloc_pages(0, TABLE_FLAGS);
+        if (page.isNull()) {
+            return 0;
+        }
+        c.late = c.late.wrappingAdd(1);
+    }
+    let p = Ptr.toBorrowMut(page);
+    p.flags |= PG_PAGETABLE;
+    c.tables = c.tables.wrappingAdd(1);
+    return page_to_phys(page as *page);
+}
+
+/// Sets `n` empty tables aside for `ctx`, or as many as there is memory for: take does without.
+/// Safety: `ctx` is the caller's own; no lock is held.
+@export("mmu_tables_reserve")
+unsafe fn reserve(ctx: *mut arch_mmu_context, n: u32) {
+    clear(borrow mut Ptr.toBorrowMut(ctx).spare as *mut u64, n as u64, TABLE_FLAGS);
+}
+
+/// Frees what mmu_tables_reserve set aside and nothing took.
+/// Safety: as mmu_tables_reserve's.
+@export("mmu_tables_release")
+unsafe fn release(ctx: *mut arch_mmu_context) {
+    freeList(borrow mut Ptr.toBorrowMut(ctx).spare as *mut u64);
+}

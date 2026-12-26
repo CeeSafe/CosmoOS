@@ -1,11 +1,9 @@
 /*
  * selftest.c - Boot-time self-tests for the Phase 0/1 kernel.
  *
- * These exercise exactly the subsystems that exist: the formatter, string
- * primitives, boot data validation, interrupt enable state, and the trap
- * path end to end (a real #BP taken through the IDT, the stub, the
- * dispatcher, and a registered handler). Every test restores the state
- * it changed.
+ * These exercise exactly the subsystems that exist: the formatter, string primitives, boot data validation, interrupt
+ * enable state, and the trap path end to end (a real #BP taken through the IDT, the stub, the dispatcher, and a
+ * registered handler). Every test restores the state it changed.
  */
 
 #include <kernel/bootinfo.h>
@@ -1062,6 +1060,7 @@ static const struct selftest tests[] = {
     { "process-rlimit",  selftest_process_rlimit },
     { "mmap-place-race", selftest_mmap_place_race },
     { "munmap-race",     selftest_munmap_race },
+    { "vm-populate",     selftest_vm_populate },
     { "vm-file-fault-hold", selftest_vm_file_fault_hold },
     { "vm-file-readpage-fail", selftest_vm_file_readpage_fail },
     { "cwd-hold-native", selftest_cwd_hold_native },

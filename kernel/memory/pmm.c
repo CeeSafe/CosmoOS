@@ -1,9 +1,8 @@
 /*
  * pmm.c - Physical memory manager front end.
  *
- * Turns the boot memory map into the page array and zones, then serves
- * allocations from the buddy with zone fallback. Reserved and deferred
- * accounting lives here; the buddy itself is in buddy.c.
+ * Turns the boot memory map into the page array and zones, then serves allocations from the buddy with zone fallback.
+ * Reserved and deferred accounting lives here; the buddy itself is in buddy.c.
  */
 
 #include <kernel/bootframes.h>
@@ -24,7 +23,7 @@ paddr_t pmm_hhdm_limit;
 
 static struct pmm_node g_node;
 static uint64_t g_reserved_pages;
-static uint64_t g_deferred_pages;
+static uint64_t g_deferred_pages, g_cleared_masked;   /* the second atomic */
 static bool g_initialized;
 
 static const char *const zone_names[PMM_ZONE_COUNT] = {
@@ -52,8 +51,7 @@ static struct pmm_zone *zone_for_pfn(pfn_t pfn)
     return &g_node.zones[pmm_zone_of(pfn_to_phys(pfn))];
 }
 
-/* Release [start, end) into the buddy, splitting at zone boundaries.
- * Pages must currently be reserved or deferred. */
+/* Release [start, end) into the buddy, splitting at zone boundaries. Pages must currently be reserved or deferred. */
 static void release_range(pfn_t start, pfn_t end)
 {
     while (start < end) {
@@ -107,9 +105,8 @@ void pmm_init(void)
     if (pmm_max_pfn == 0)
         panic("pmm: memory map describes no RAM");
 
-    /* The loader must have typed the kernel image so it is never freed;
-     * a map that lists it as usable or reclaimable would let bootmem
-     * hand out the pages this code runs from. */
+    /* The loader must have typed the kernel image so it is never freed; a map that lists it as usable or reclaimable
+     * would let bootmem hand out the pages this code runs from. */
     {
         uint32_t n;
         const struct cosmoboot_mem_entry *map = bootinfo_mem_map(&n);
@@ -158,20 +155,15 @@ void pmm_init(void)
 }
 
 /*
- * Page poisoning (CONFIG_DEBUG). A frame written after it was freed --
- * by a DMA engine still holding the buffer, by a direct-map pointer kept
- * past the free -- corrupts whoever is given the frame next, and that
- * victim crashes long after the culprit has gone: a sleeping process
- * wakes to find its text page holds someone else's bytes. So a freed
- * frame is filled with a pattern and stamped with the address of the
- * code that freed it, and the next allocation checks the pattern. A
- * mismatch is reported at the reuse -- with the offset, the bytes found
- * there, and the last freer -- which is as close to the culprit as the
- * frame itself can point.
+ * Page poisoning (CONFIG_DEBUG). A frame written after it was freed -- by a DMA engine still holding the buffer, by a
+ * direct-map pointer kept past the free -- corrupts whoever is given the frame next, and that victim crashes long
+ * after the culprit has gone: a sleeping process wakes to find its text page holds someone else's bytes. So a freed
+ * frame is filled with a pattern and stamped with the address of the code that freed it, and the next allocation
+ * checks the pattern. A mismatch is reported at the reuse -- with the offset, the bytes found there, and the last
+ * freer -- which is as close to the culprit as the frame itself can point.
  *
- * Only the frames the direct map reaches are poisoned (the rest cannot
- * be written from here either), and only a frame this code poisoned is
- * checked: memory free since boot carries no pattern and no flag.
+ * Only the frames the direct map reaches are poisoned (the rest cannot be written from here either), and only a frame
+ * this code poisoned is checked: memory free since boot carries no pattern and no flag.
  */
 #if CONFIG_DEBUG
 #define POISON_BYTE  0x5au
@@ -286,6 +278,8 @@ struct page *pmm_alloc_pages(unsigned order, unsigned flags)
         size_t bytes = PAGE_SIZE << order;
         KASSERT(phys_in_direct_map(page_to_phys(page) + bytes - 1));
         memset(page_to_virt(page), 0, bytes);
+        if (!arch_irq_enabled())
+            __atomic_fetch_add(&g_cleared_masked, 1u << order, __ATOMIC_RELAXED);
     }
     return page;
 }
@@ -397,6 +391,7 @@ void pmm_get_stats(struct pmm_stats *out)
     }
     out->reserved_pages = g_reserved_pages;
     out->deferred_pages = g_deferred_pages;
+    out->cleared_masked = __atomic_load_n(&g_cleared_masked, __ATOMIC_RELAXED);
 }
 
 void pmm_dump(void)
