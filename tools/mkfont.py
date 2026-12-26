@@ -18,8 +18,11 @@ the space between lines. Within the art (rows 0 to 12 below = cell rows
     11-12   descenders
 
 A byte per row holds a whole line with the leftmost pixel in bit 7. The
-table is 96 glyphs of 16 bytes: 0x20..0x7e, plus a box at the end for
-anything the console cannot draw.
+table is 0x20..0x7e, then the characters programs draw lines and bars with
+(EXTRA: they fill the cell to its edges, so that a line goes on from one cell
+to the next), then a box for anything the console cannot draw. The screen
+keeps a byte a cell: a character of EXTRA is 0x80 and its place in the list,
+which font_cell, generated from the same list, gives for a code point.
 
 Each glyph is a name line (the character, "SP" for the space, "BOX" for
 the replacement) followed by rows written as `R pattern` or `R-S pattern`
@@ -34,6 +37,7 @@ The output is checked in; regenerate it when the art changes.
 
 import argparse
 import sys
+import unicodedata
 
 WIDTH = 8
 HEIGHT = 16
@@ -42,6 +46,35 @@ ART_ROWS = 13
 ART_TOP = 2          # art row 0 is cell row 2
 FIRST = 0x20
 LAST = 0x7E
+
+# The characters past ASCII, in the order of their cells from 0x80: a line's
+# arms (up, down, left, right), sixteen rows, or art below under this name.
+EXTRA = [
+    ("\u2500", "lr"), ("\u2502", "ud"), ("\u250c", "dr"), ("\u2510", "dl"),
+    ("\u2514", "ur"), ("\u2518", "ul"), ("\u251c", "udr"), ("\u2524", "udl"),
+    ("\u252c", "dlr"), ("\u2534", "ulr"), ("\u253c", "udlr"),
+    ("\u2588", [0xFF] * 16), ("\u2580", [0xFF] * 8 + [0] * 8), ("\u2584", [0] * 8 + [0xFF] * 8),
+    ("\u258c", [0xF0] * 16), ("\u2590", [0x0F] * 16),
+    ("\u2591", [0x88, 0x22] * 8), ("\u2592", [0xAA, 0x55] * 8), ("\u2593", [0x77, 0xDD] * 8),
+    # A VT100's scan lines 1, 3, 7 and 9 (the graphics set's o, p, r, s).
+    ("\u23ba", [0] + [0xFF] + [0] * 14), ("\u23bb", [0] * 5 + [0xFF] + [0] * 10),
+    ("\u23bc", [0] * 11 + [0xFF] + [0] * 4), ("\u23bd", [0] * 14 + [0xFF] + [0]),
+    ("\u25c6", None), ("\u00b0", None), ("\u00b1", None), ("\u00b7", None),
+    ("\u2264", None), ("\u2265", None), ("\u2260", None), ("\u03c0", None), ("\u00a3", None),
+    ("\u2190", None), ("\u2191", None), ("\u2192", None), ("\u2193", None),
+]
+EXTRA_CELL = 0x80
+BOX_CELL = 0x7F
+
+# Characters drawn as another one: typography ASCII has a plain form of, and
+# shapes near enough to one of the above.
+LIKE = {
+    "\u00a0": " ", "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-",
+    "\u2212": "-", "\u2018": "'", "\u2019": "'", "\u201a": ",", "\u201c": '"', "\u201d": '"', "\u201e": '"',
+    "\u2022": "\u00b7", "\u2219": "\u00b7", "\u25cf": "\u00b7", "\u2026": ".", "\u2039": "<", "\u203a": ">",
+    "\u25a0": "\u2588", "\u25b2": "^", "\u25b4": "^", "\u25b6": ">", "\u25b8": ">", "\u25ba": ">",
+    "\u25bc": "v", "\u25be": "v", "\u25c0": "<", "\u25c2": "<", "\u25c4": "<",
+}
 
 ART = r"""
 SP
@@ -588,6 +621,84 @@ BOX
 1 #######
 2-9 #.....#
 10 #######
+◆
+3 ...#...
+4 ..###..
+5 .#####.
+6 #######
+7 .#####.
+8 ..###..
+9 ...#...
+°
+1 ..##...
+2-3 .#..#..
+4 ..##...
+±
+3-4 ...#...
+5 .#####.
+6-7 ...#...
+10 .#####.
+·
+5-6 ..##...
+≤
+2 .....#.
+3 ...##..
+4 .##....
+5 #......
+6 .##....
+7 ...##..
+8 .....#.
+10 ######.
+≥
+2 #......
+3 .##....
+4 ...##..
+5 .....#.
+6 ...##..
+7 .##....
+8 #......
+10 ######.
+≠
+3 .....#.
+4 ######.
+5 ...#...
+6 ..#....
+7 ######.
+8 #......
+π
+4 #######
+5-9 .#...#.
+10 .#...##
+£
+1 ...###.
+2-3 ..#...#
+4 ..#....
+5 #####..
+6-8 ..#....
+9 .#.....
+10 #######
+←
+4 ..#....
+5 .#.....
+6 #######
+7 .#.....
+8 ..#....
+↑
+2 ...#...
+3 ..###..
+4 .#.#.#.
+5-10 ...#...
+→
+4 ....#..
+5 .....#.
+6 #######
+7 .....#.
+8 ....#..
+↓
+2-7 ...#...
+8 .#.#.#.
+9 ..###..
+10 ...#...
 """
 
 
@@ -635,6 +746,59 @@ def rows_to_bytes(art):
     return vals
 
 
+def arms_to_bytes(arms):
+    """A box-drawing character from the cell's middle to the edges in `arms`: column 3 and row 8."""
+    vals = [0] * HEIGHT
+    for y in range(HEIGHT):
+        if (y <= 8 and "u" in arms) or (y >= 8 and "d" in arms):
+            vals[y] |= 0x10
+    vals[8] |= (0xF0 if "l" in arms else 0) | (0x1F if "r" in arms else 0)
+    return vals
+
+
+def cell_of(ch):
+    """The byte the screen keeps for a character it can draw."""
+    if FIRST <= ord(ch) <= LAST:
+        return ord(ch)
+    return EXTRA_CELL + [c for c, _ in EXTRA].index(ch)
+
+
+def line_cells():
+    """The cells of U+2500 to U+259F: every box-drawing character, whatever its weight, as the light line with the same
+    arms, and every block as the nearest of the five there are."""
+    by_arms = {frozenset(how): cell_of(ch) for ch, how in EXTRA if isinstance(how, str)}
+    cells = []
+    for cp in range(0x2500, 0x25A0):
+        name = unicodedata.name(chr(cp))
+        if cp >= 0x2580:
+            if chr(cp) in {c for c, _ in EXTRA}:
+                cells.append(cell_of(chr(cp)))
+            elif name.startswith("LOWER"):
+                cells.append(cell_of("\u2584" if cp < 0x2586 else "\u2588"))
+            elif name.startswith("UPPER"):
+                cells.append(cell_of("\u2580"))
+            elif name.startswith("LEFT"):
+                cells.append(cell_of("\u258c" if cp >= 0x258B else "\u2588"))
+            elif name.startswith("RIGHT"):
+                cells.append(cell_of("\u2590"))
+            else:
+                cells.append(cell_of("\u2592"))   # quadrants
+            continue
+        if "DIAGONAL" in name:
+            cells.append(ord({0x2571: "/", 0x2572: "\\", 0x2573: "X"}[cp]))
+            continue
+        arms = set()
+        for word, arm in (("HORIZONTAL", "lr"), ("VERTICAL", "ud"), ("UP", "u"), ("DOWN", "d"), ("LEFT", "l"), ("RIGHT", "r")):
+            if word in name.split():
+                arms |= set(arm)
+        if arms <= {"l", "r"}:
+            arms = {"l", "r"}   # half a line, or a dashed one
+        elif arms <= {"u", "d"}:
+            arms = {"u", "d"}
+        cells.append(by_arms[frozenset(arms)])
+    return cells
+
+
 def table(glyphs):
     out = []
     for code in range(FIRST, LAST + 1):
@@ -642,21 +806,30 @@ def table(glyphs):
         if name not in glyphs:
             sys.exit(f"mkfont: no glyph for 0x{code:02x} ({name!r})")
         out.append((code, name, rows_to_bytes(glyphs[name])))
+    for ch, how in EXTRA:
+        rows = rows_to_bytes(glyphs[ch]) if how is None else arms_to_bytes(how) if isinstance(how, str) else how
+        if len(rows) != HEIGHT:
+            sys.exit(f"mkfont: glyph {ch!r}: {len(rows)} rows")
+        out.append((ord(ch), ch, rows))
     out.append((None, "BOX", rows_to_bytes(glyphs["BOX"])))
-    extra = set(glyphs) - {name_of(c) for c in range(FIRST, LAST + 1)} - {"BOX"}
+    extra = set(glyphs) - {name_of(c) for c in range(FIRST, LAST + 1)} - {"BOX"} - {ch for ch, how in EXTRA if how is None}
     if extra:
         sys.exit(f"mkfont: glyphs for no character: {sorted(extra)}")
     return out
 
 
 def emit_cee(entries, path):
-    """The table in CeeSafe, and font_glyph, through which font.h gives it to C."""
+    """The table in CeeSafe, font_glyph, through which font.h gives it to C, and font_cell."""
+    lines_table = line_cells()
+    others = sorted([(ord(c), cell_of(c)) for c, _ in EXTRA if not 0x2500 <= ord(c) < 0x25A0] +
+                    [(ord(c), cell_of(to)) for c, to in LIKE.items() if not 0x2500 <= ord(c) < 0x25A0])
     lines = [
         "// font8x16.cee - The kernel console face. GENERATED by tools/mkfont.py; edit the glyph art there and",
         "// regenerate, never this file.",
         "//",
-        f"// {len(entries)} glyphs of {HEIGHT} rows: 0x{FIRST:02x}..0x{LAST:02x} and a box for everything else. The leftmost pixel",
-        "// of a row is bit 7. C reads it through font_glyph (kernel/include/kernel/font.h).",
+        f"// {len(entries)} glyphs of {HEIGHT} rows: 0x{FIRST:02x}..0x{LAST:02x}, {len(EXTRA)} characters lines and bars are drawn with (cells",
+        f"// 0x{EXTRA_CELL:02x} and up) and a box for everything else. The leftmost pixel of a row is bit 7. C reads it through",
+        "// font_glyph (kernel/include/kernel/font.h).",
         "",
         "/// The glyph's 16 rows; an index past the table is the box's (font.h's font_index gives one in range).",
         '@export("font_glyph")',
@@ -664,6 +837,27 @@ def emit_cee(entries, path):
         "    let i = if (index as usize < FONT.length) index as usize else FONT.length - 1;",
         "    return borrow FONT[i] as *[u8; 16] as *u8;",
         "}",
+        "",
+        "/// The cell a character of the screen is kept as: itself in ASCII, 0x80 and up for the others there are glyphs of,",
+        f"/// 0x{BOX_CELL:02x} (the box) for the rest.",
+        '@export("font_cell")',
+        "fn cell(cp: u32) -> u32 {",
+        f"    if (cp >= 0x{FIRST:02x} && cp <= 0x{LAST:02x}) {{",
+        "        return cp;",
+        "    }",
+        "    if (cp >= 0x2500 && cp < 0x25a0) {",
+        "        return LINES[(cp - 0x2500) as usize] as u32;",
+        "    }",
+        "    return match (cp) {",
+        *[f"        0x{cp:04x} => 0x{c:02x}," for cp, c in others],
+        f"        _ => 0x{BOX_CELL:02x},",
+        "    };",
+        "}",
+        "",
+        "/// U+2500 to U+259F, the lines and the blocks.",
+        "static LINES: [u8; 160] = [",
+        *["    " + ", ".join(f"0x{c:02x}" for c in lines_table[i:i + 16]) + "," for i in range(0, 160, 16)],
+        "];",
         "",
         f"static FONT: [[u8; {HEIGHT}]; {len(entries)}] = [",
     ]

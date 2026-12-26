@@ -77,11 +77,11 @@ static bool cells_are(const struct fbcon_geometry *g, uint32_t col, uint32_t row
 /*
  * Write `s` at the start of a fresh line and report where it landed. The
  * leading newline puts the cursor at column 0 so the caller knows the
- * column; the row is read back because a scroll may have moved it.
- */
+ * column; the row is read back because a scroll may have moved it. The
+ * cursor, which is drawn over its cell, is hidden meanwhile. */
 static void write_line(const char *s, uint32_t *row)
 {
-    console_puts("\n");
+    console_puts("\x1b[?25l\n");
     console_puts(s);
     uint32_t col = 0;
     fbcon_cursor(&col, row);
@@ -189,6 +189,7 @@ bool selftest_fb_console(const char **reason)
     }
     CHECK(scrolled);
 
+    console_puts("\x1b[?25h");
     kinfo("selftest: fb-console: %ux%u cells, %llu glyphs and %llu scrolls so far", g->cols, g->rows,
           (unsigned long long)after.glyphs, (unsigned long long)after.scrolls);
     return true;

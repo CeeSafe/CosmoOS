@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 11 | 0 | 2 | 16 | 29 |
+| Drivers and platforms | 10 | 0 | 1 | 16 | 27 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **20** | **39** | **121** | **229** |
+| **all** | **48** | **20** | **38** | **121** | **227** |
 
 ## Block devices
 
@@ -184,7 +184,7 @@ Open lines (struck lines are not counted):
 - **DRV-16** nice-to-have, L. A display interface for programs, cursor, 3D; Wi-Fi and Bluetooth; a desktop -- when hardware and a use case exist.
 - **DRV-17** nice-to-have, M. Hot-removal of a device that is not on PCIe (a USB disk under a mounted pool is handled by its own driver's disconnect only); roadmap 1.2 B3 did PCIe (out of its scope).
 - **DRV-18** correctness, M. x86-64 under QEMU `-accel kvm` with the emulated VT-d (`QEMU_IOMMU=1`, the default): the virtio block driver's first interrupt-driven queue never completes and the boot stops there (`docs/audit/2026-11-12-t2-faster-boot-report.md`). Cause not established; real hardware has a VT-d.
-- **DRV-19** correctness, S. The framebuffer console ignores `ESC [ J` and `ESC [ 1J` (`kernel/core/fbrules.cee` clears only for `2J`/`3J`), so BusyBox `clear` (`ESC [ H ESC [ J`) homes the cursor and erases nothing on a virtual machine's window; seen on Parallels 2026-11-15. `cosmo-welcome` clears with `2J` and is unaffected.
+- ~~**DRV-19** correctness, S. The framebuffer console ignores `ESC [ J` and `ESC [ 1J` (`kernel/core/fbrules.cee` clears only for `2J`/`3J`), so BusyBox `clear` (`ESC [ H ESC [ J`) homes the cursor and erases nothing on a virtual machine's window; seen on Parallels 2026-11-15. `cosmo-welcome` clears with `2J` and is unaffected.~~ Done by the `console-keys` unit: the screen is the Linux console's terminal (`docs/kernel/diagnostics/design.md`).
 - ~~**DRV-20** usability, L. Hyper-V generation-2 VMs: no PCI devices (storage and network are on VMBus), so `pci` fails (`pci_device_count() >= 1`) and there is no disk or NIC; VMBus storvsc/netvsc drivers would be needed. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs). The `pci` self-test no longer fails there: a machine with no MCFG and no device skips it (2026-12-07); the drivers are still to write.~~ Storage done by the VMBus unit (2026-12-09): `drivers/vmbus/vmbus.cee` connects to VMBus and drives the SCSI controllers (storvsc), so the boot disk, more disks and DVDs are `sd<letter>`; the network part is DRV-22.
 - ~~**DRV-22** usability, M. Hyper-V generation 2 has no NIC CosmoOS drives: network adapters are VMBus channels (netvsc, class f8615163-df3e-46c5-913f-f2d2f965ed0e) and `drivers/vmbus/vmbus.cee` opens only SCSI controllers.~~ Done by `hyperv-nic` (2026-12-23): `drivers/vmbus/netvsc.cee`. No real Hyper-V has run it yet: DRV-26.
 - ~~**DRV-21** correctness, S. `irq-route` fails under Hyper-V generation 2 ("did not deliver five interrupts before its deadline"); the machine has no PIT and no PCI devices, so the route it tests may not exist there. Seen 2026-12-06 under Hyper-V (a generation-2 VM, Intel Core i7-4700HQ, nested VT-x; roadmap C1's runs).~~ Fixed by the Hyper-V tests unit (2026-12-07): x86's periodic test source checks the PIT is there; without one `irq-route` skips.
@@ -201,7 +201,7 @@ Open lines (struck lines are not counted):
 - **DRV-33** correctness, M. `gve` has run only against a simulated device (`tests/host/test_gve.c`): QEMU has no model of the adapter, and no machine at Google has been tried. Not in it: several queues with receive-side scaling, checksum and segmentation offload, and jumbo frames (`drivers/network/README.md`).
 - **DRV-34** nice-to-have, M. `virtio_scsi`: a disk that grows while it is attached keeps its old size until it is attached again or the machine restarts (the block layer has no way to change it); one request queue where the host may offer one for each processor; disks with 520-byte or T10-protected blocks; tapes and changers.
 - **DRV-35** nice-to-have, M. Disc drives: one on SATA (ATAPI) is refused with a line by `ahci`; a drive on USB is a disk only if a disc is in it when it is plugged in, and a disc that is changed is not noticed; nothing burns one. No real drive has been tried.
-- **DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.
+- ~~**DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.~~ Done by the `console-keys` unit (`docs/kernel/tty/design.md`, "The console's keys"), key repeat on USB too.
 - **DRV-37** nice-to-have, M. `usb_hid`: absolute pointers (a tablet, which virtual machines like to offer, a touch screen), keyboards that refuse the boot protocol, a keyboard's lights, a mouse's buttons past the eighth. It has run on QEMU's keyboard and mouse and against a simulated receiver; no mouse has been tried on a real machine.
 
 ## Kernel modules

@@ -110,6 +110,17 @@ struct tty *tty_console(void);
 /* Deliver received bytes. Any context; never blocks, allocates or logs. */
 void tty_input(struct tty *t, const uint8_t *bytes, size_t n);
 
+/* contty.cee: a keyboard's keys, as USB HID usages, to the console terminal as what the Linux console sends for them.
+ * console_key: a PS/2 key went down or up. console_key_report: a USB keyboard's boot report after the one before it, eight
+ * bytes each; the presses that sent something in the low byte of the result, those that did not in the next; the last key
+ * held repeats until console_keys_up. console_keys_still: no repeats (the self-test). Interrupt context or thread. */
+void console_key(uint8_t usage, bool down);
+uint32_t console_key_report(const uint8_t *now, const uint8_t *last);
+void console_keys_up(void);
+void console_keys_still(bool still);
+/* What a program writes to the console, to its sinks: a new line is a line feed alone while OPOST is off. */
+void tty_console_output(struct tty *t, const char *text, size_t n);
+
 /* Thread context. Blocks until a complete line exists; returns at most
  * one line (or a prefix of it when `len` is smaller), 0 at an EOF mark,
  * -EINTR when the calling process is being killed. */

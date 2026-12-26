@@ -36,6 +36,7 @@ extern "C" {
     fn tty_get_stats(t: *mut tty, out: *mut tty_stats);
     fn tty_get_termios(t: *mut tty, out: *mut cosmo_termios);
     fn tty_set_termios(t: *mut tty, input: *cosmo_termios);
+    fn console_keys_still(still: bool);
     fn fwcfg_get_string(key: *CChar, buf: *mut CChar, len: usize) -> bool;
     fn console_puts(s: *CChar);
     fn clock_now_ns() -> u64;
@@ -131,6 +132,7 @@ unsafe fn hidArm(reason: *mut *CChar) -> bool {
     tty_get_termios(tty_console(), borrow mut QUIET as *mut cosmo_termios);
     QUIET.modes = QUIET.modes & (COSMO_TTY_ECHO ^ 0xFFFFFFFF); // echo only: the line discipline stays canonical
     tty_set_termios(tty_console(), borrow QUIET as *cosmo_termios);
+    console_keys_still(true); // nor may a key the harness lets go of late be typed twice
     ARMED = true;
     MOUSE = want[0] == '2';
     input_moved(borrow mut MOVED_BEFORE[0] as *mut i64);
@@ -229,6 +231,7 @@ unsafe fn hidKeyboard(reason: *mut *CChar) -> bool {
     // produced.
     var second: [u8; 64] = [0; 64];
     let got2 = readALine(mut second);
+    console_keys_still(false);
     let pair = if (got2 > 0) second[..truncate<usize>(got2)] else second[..0];
     if (got2 <= 0 || pair != KEYTEST_ROLLOVER.bytes()) {
         var out: [u8; 224] = [0; 224];

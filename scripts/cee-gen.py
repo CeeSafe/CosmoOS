@@ -507,6 +507,11 @@ PORTS = [
     ("kernel/core/fbrules.cee", "kernel/core/fbrules.c",
      "The framebuffer console's rules that draw nothing: the log lines the screen shows, a colour as a pixel, the "
      "font's scale; the self-test console-log-floor (fbcon.h, console.h)", None, False),
+    ("kernel/core/fbscreen.cee", "kernel/core/fbscreen.c",
+     "The framebuffer console's screen: the text, the cursor and the escape sequences, as the Linux console's terminal; "
+     "the self-test fb-escapes (fbcon.h)", None, True),
+    ("kernel/tty/contty.cee", "kernel/tty/contty.c",
+     "The console terminal's keys, as the Linux console's, their repeat, and its output's new lines (tty.h)", None, True),
     ("kernel/core/cmdline.cee", "kernel/core/cmdline.c", "The kernel command line (cmdline.h)", None, False),
     ("kernel/core/lz4_decode.cee", "kernel/core/lz4_decode.c", "The LZ4 block decoder (lz4.h)", None, False),
     ("kernel/core/lz4.cee", "kernel/core/lz4.c", "The LZ4 block compressor (lz4.h)", None, False),

@@ -69,6 +69,21 @@ the line limit), `eofs` (empty `^D` records committed).
   the panic path; `waitqueue_wake_all` on a commit is interrupt-safe.
 - Failure modes: none reported; overflow is counted.
 
+### `void console_key(uint8_t usage, bool down)`, `uint32_t console_key_report(const uint8_t *now, const uint8_t *last)`, `void console_keys_up(void)`, `void console_keys_still(bool still)`
+- Purpose: a keyboard's keys, as USB HID usages, to the console terminal
+  as the bytes in `design.md`, "The console's keys".
+- `console_key`: a PS/2 key went down or up; the keyboard repeats it.
+- `console_key_report`: a USB keyboard's boot report and the one before it,
+  eight bytes each. Returns the presses that sent something, plus 256 for
+  each that did not. The last key held repeats until a report without it,
+  or `console_keys_up`. Both are exported to modules.
+- `console_keys_still`: no repeats while true (the self-test `hid-keyboard`).
+- Concurrency: interrupt context or a thread, no lock of the tty's held.
+
+### `void tty_console_output(struct tty *t, const char *text, size_t n)`
+`tty_write`'s on the console: `console_write`, with a vertical tab for each
+newline while `OPOST` is off.
+
 ### `bool tty_has_line(struct tty *t)`
 True when a complete line or an end-of-file mark waits in the ring --
 non-canonically, when any byte does. Any context, no lock (a relaxed

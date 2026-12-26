@@ -116,7 +116,7 @@ Whether the sink is registered and drawing.
 
 The mapped base, pitch, pixel size, cell grid, the two packed colours and
 the scroll chunk; where the cursor is; and how much has been drawn
-(`bytes`, `glyphs`, `scrolls`, `repaints`). These exist for the
+(`bytes`, `glyphs`, `scrolls`). These exist for the
 self-test, which reads pixels back and compares them against the font
 table -- which is what makes a display testable with no screen and no
 screenshot. Nothing else should need them.
@@ -156,22 +156,21 @@ channel wider than 32 bits or shifted past bit 31 contributes 0), and
 how many screen pixels a font pixel is each way on a screen of that
 size, 1 to `max`.
 
-### `uint32_t fbcon_esc_feed(struct fbcon_esc *e, uint32_t b)` and the rest of the escape parser
+### `void fbcon_screen_start(struct fbcon_screen *s)` and the rest of the screen
 
-`kernel/core/fbrules.cee`, for `fbcon.c` ("Colours and escapes" in
-`design.md`). `fbcon_esc_feed` says what byte `b` means after the bytes
-before it: `FBCON_ESC_PUT` (draw or obey it as itself), `NONE` (part of
-a sequence), `CLEAR`, `MOVE` (row `e->a`, column `e->n`, from 0), `REL`
-(direction `e->a`, 'A' to 'D', by `e->n`) or `ERASE`; `e->kind` says
-which of MOVE and REL `e->a` belongs to.
-`fbcon_esc_place` turns a MOVE or REL into the cursor's new cell on a
-screen of `cols` by `rows`; `fbcon_esc_attr` is the attribute byte the
-state draws with (foreground | background << 4); `fbcon_esc_reset`
-restores the defaults; `fbcon_palette` writes `fb`'s sixteen colours;
-`fbcon_tail_start` is where the last `rows` lines of a text start;
-`fbcon_rows_used` is how many rows of a screen's text a surface switch
-keeps (through the cursor's row and the last row with a character). The
-caller owns `e` and serialises its calls (the console lock).
+`kernel/core/fbscreen.cee`, for `fbcon.c` ("The screen as a terminal" in
+`design.md`). The caller owns `s`, sets `text` (two bytes for each of `cols`
+by `rows` cells) and `ctx`, and serialises its calls (the console lock).
+`fbcon_screen_start` makes the screen blank, which its pixels already are.
+`fbcon_screen_write(s, text, n)` is what `n` bytes do to it, and counts in
+`s->scrolls`; `fbcon_screen_carry(s, from)` puts the text, the cursor and
+the modes of another screen on one just started. Each calls
+`fbcon_draw_cell(ctx, col, row, ch, attr)` for a cell that changes; `ctx`
+null draws nothing. `font_cell(cp)` (`font8x16.cee`) is the cell of a code
+point, 0x7f for the box.
+
+`fbcon_palette` (`fbrules.cee`) writes `fb`'s sixteen colours;
+`fbcon_tail_start` is where the last `rows` lines of a text start.
 
 ## `kernel/log.h`
 

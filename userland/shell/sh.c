@@ -1265,7 +1265,7 @@ static ssize_t read_line(char *buf, size_t cap)
         return n;
     }
     raw = cooked;
-    cfmakeraw(&raw);
+    cfmakeraw(&raw), raw.c_oflag |= OPOST;   /* the lines this writes end in a new line alone */
     if (tcsetattr(0, TCSANOW, &raw) != 0) {
         ssize_t n = read(0, buf, cap - 1);
         if (n <= 0)

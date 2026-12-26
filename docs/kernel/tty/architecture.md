@@ -84,8 +84,7 @@ since 2026-12-08: calls into `tty.c` and `pty.c` with no lock of its own), and t
 USB HID keyboard as a producer (`drivers/usb/usb_hid.cee` →
 `tty_input`). What the tty still does not do:
 
-- Output processing beyond what the serial sink already does (`\n` →
-  `\r\n`).
+- Output processing beyond `OPOST`'s newline (`\n` → `\r\n`).
 - `VTIME`: accepted in `termios` and not implemented
   (`kernel/include/uapi/cosmo/syscall.h`).
 - Virtio-console receive: the console's input comes from the UART, the
