@@ -72,7 +72,7 @@ enum usbs_phase { USBS_IDLE, USBS_CBW, USBS_DATA, USBS_CSW };
 
 struct usbs {
     struct usb_device *udev;
-    uint8_t ep_in, ep_out, ifnum;
+    uint8_t ep_in, ep_out, ifnum, cb_least;   /* cb_least: bytes a command has at the least */
     struct blkdev bd;
     bool registered;
 
@@ -107,7 +107,7 @@ static void cbw_fill(struct usbs *s, const uint8_t *cb, unsigned cb_len, uint32_
     c->data_len = data_len;
     c->flags = in ? 0x80 : 0;
     c->lun = 0;
-    c->cb_len = (uint8_t)cb_len;
+    c->cb_len = (uint8_t)(cb_len > s->cb_least ? cb_len : s->cb_least);
     memcpy(c->cb, cb, cb_len);
 }
 
@@ -590,7 +590,8 @@ static int usbs_identify(struct usbs *s, uint64_t *capacity, uint32_t *block_siz
         goto out;
     if (rc == 0 && got >= 36) {
         uint32_t type = scsi_inquiry_decode(buf, s->vendor, s->product, s->rev);   /* diskid.h */
-        if (type != 0x00 && type != 0x0e) {
+        *write_protect = type == 0x05;   /* a CD or DVD drive */
+        if (type != 0x00 && type != 0x05 && type != 0x0e) {
             kwarn("usb-storage: %s: peripheral type 0x%02x is not a disk; refused", s->udev->dev.name, type);
             rc = -ENOTSUP;
             goto out;
@@ -634,13 +635,11 @@ static int usbs_identify(struct usbs *s, uint64_t *capacity, uint32_t *block_siz
     *capacity = (uint64_t)last + 1;
     *block_size = bs;
 
-    /* Write protect: MODE SENSE (6), header byte 2 bit 7. Many devices
-     * refuse the command; then the disk is assumed writable. */
+    /* Write protect: MODE SENSE (6), header byte 2 bit 7. A disk that refuses the command is assumed writable. */
     uint8_t ms[6] = { SCSI_MODE_SENSE_6, 0, 0x3f, 0, 4, 0 };
-    *write_protect = false;
     rc = usbs_sync(s, ms, sizeof(ms), buf, 4, true, &got);
     if (rc == 0 && got >= 4)
-        *write_protect = (buf[2] & 0x80) != 0;
+        *write_protect |= (buf[2] & 0x80) != 0;
     rc = 0;
 out:
     kfree(buf);
@@ -679,6 +678,7 @@ static int usbs_probe(struct usb_device *udev, struct usb_interface *intf, const
     s->ep_in = ep_in;
     s->ep_out = ep_out;
     s->ifnum = intf->desc.bInterfaceNumber;
+    s->cb_least = intf->desc.bInterfaceSubClass == 0x02 ? 12 : 0;   /* as on the bus such a drive has inside */
     spinlock_init(&s->lock, "usb-storage");
 
     uint64_t capacity = 0;
@@ -766,7 +766,7 @@ static void usbs_remove(struct usb_device *udev)
 
 static const struct usb_id usbs_ids[] = {
     { 0, 0, USB_CLASS_MASS_STORAGE, 0x06, 0x50, USB_ID_CLASS },   /* SCSI transparent, bulk-only */
-    USB_ID_END,
+    { 0, 0, USB_CLASS_MASS_STORAGE, 0x02, 0x50, USB_ID_CLASS }, USB_ID_END,   /* the same, as many disc drives say it */
 };
 
 static struct usb_driver usbs_driver = {

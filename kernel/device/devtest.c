@@ -2398,9 +2398,9 @@ bool selftest_blk_lifetime(const char **reason)
 
 /* --- the USB bus (docs/drivers/usb/testing.md) ------------------------------------- */
 
-/* The bus holds more than one kind of device now (a disk and a keyboard),
- * so a walk picks the one it means by interface class rather than taking
- * whichever enumerated first. */
+/* The bus holds more than one kind of device, so a walk picks by interface
+ * class, and of two disks (QEMU_USBCD) the one on the first port, whichever
+ * enumerated last: a disk that was unplugged comes back behind the other. */
 struct usb_enum_walk {
     unsigned devices;
     struct usb_device *storage;
@@ -2416,8 +2416,8 @@ static int usb_enum_visit(struct device *dev, void *arg)
     if (udev->nr_intf == 0)
         return 0;
     uint8_t class = udev->intf[0].desc.bInterfaceClass;
-    if (class == USB_CLASS_MASS_STORAGE && w->storage == NULL) {
-        device_get(dev);
+    if (class == USB_CLASS_MASS_STORAGE && (w->storage == NULL || udev->root_port < w->storage->root_port)) {
+        device_get(dev); if (w->storage != NULL) usb_device_put(w->storage);
         w->storage = udev;
     } else if (class == USB_CLASS_HID && w->keyboard == NULL) {
         device_get(dev);

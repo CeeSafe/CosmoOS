@@ -419,6 +419,12 @@ if USB != "0":
         r"^\[ INFO\] usb-storage: usb0-\d+ is sda: ",
         r"^\[ INFO\] blk: sda: 16384 sectors of 512 bytes",
     ]
+# QEMU_USBCD=on: a disc drive on USB too, with a disc of tests/host/iso_images.py in it.
+USBCD = USB != "0" and os.environ.get("QEMU_USBCD", "0") == "on"
+if USBCD:
+    REQUIRED_MARKERS += [
+        r"^\[ INFO\] usb-storage: usb0-\d+(\.\d+)? is sdb: QEMU QEMU CD-ROM .*, \d+ blocks of 2048 bytes, write-protected$",
+    ]
 # The keyboard driver loads on every boot; a keyboard enumerates when QEMU
 # was given one (QEMU_KBD root or hub; docs/drivers/usb/, "The keyboard").
 KBD = os.environ.get("QEMU_KBD", "root") if USB != "0" else "0"
@@ -703,14 +709,17 @@ LINUXTEST_MARKERS = [
     r"^lxdisk: refused ok$",
     r"^lxdisk: swap ok$",
     r"^lxdisk: ok$",
-    # lxext: ext2, ext3, ext4 and exFAT volumes that another system made.
+    # lxext: ext2, ext3, ext4, exFAT and ISO 9660 volumes that another system made.
     r"^lxext: journal ok$",
     r"^lxext: old ok$",
     r"^lxext: circle ok$",
     r"^lxext: card ok$",
+    r"^lxext: disc ok$",
     r"^lxext: refused ok$",
     r"^lxext: ok$",
 ]
+if USBCD:
+    LINUXTEST_MARKERS += [r"^lxext: drive ok$"]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves
 # every epoll set it was in (the epoll-close unit).
@@ -1270,6 +1279,12 @@ def main():
             f.truncate(4 * 1024 * 1024)
         env["QEMU_RMDISK"] = rmdisk
     env["QEMU_USBDISK"] = usbdisk
+    if USBCD:
+        maker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host", "iso_images.py")
+        subprocess.run([sys.executable, maker, args.log + ".discs"], check=True)
+        env["QEMU_USBCD"] = os.path.join(args.log + ".discs", "tiny-deep.img")
+    else:
+        env.pop("QEMU_USBCD", None)
     env["QEMU_SATADISK"] = satadisk
     env["QEMU_VCON"] = vcon
 

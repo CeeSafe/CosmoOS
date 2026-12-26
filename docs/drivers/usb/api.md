@@ -17,7 +17,7 @@ adapters' driver registers.
 | Controller | bus `pci`, class `0c/03` (serial bus, USB) with programming interface `0x30` checked in probe; UHCI/OHCI/EHCI functions are refused `-ENODEV` (the model logs `probe failed`) |
 | Devices | bus `usb`, one `struct usb_device` per attached device, named `usb<controller>-<port>` on a root port (`usb0-1`) and `<hub>.<port>` below one (`usb0-6.1`); `parent` = the controller's PCI device, or the hub |
 | Class driver | `struct usb_driver` with a `struct usb_id` table: `USB_ID_CLASS` matches an interface's class/subclass/protocol, `USB_ID_VENDOR` the device's `idVendor`/`idProduct` |
-| Storage | interface `08/06/50`; registers a `struct blkdev` under the prefix `sd` (`sda`), `dev` = the controller |
+| Storage | interface `08/06/50` or `08/02/50` (disc drives, whose commands are 12 bytes at the least); registers a `struct blkdev` under the prefix `sd` (`sda`), `dev` = the controller. A CD or DVD drive with a disc in it is one that cannot be written |
 | Keyboard | interface `03/01/01` (HID, boot protocol, keyboard); no device of its own -- characters go to the console tty through `tty_input`. A HID interface with another subclass is refused with a line |
 | Network adapter | interface `02/06/00` (CDC Ethernet); registers a `struct netif` named the first free `ethN`, configured like any other |
 | Hub | interface `09/00/xx`; enumerates the devices on its ports as children of itself |
@@ -155,6 +155,10 @@ boot test does not require the device lines). QEMU attaches the disk to
 a USB3 port, so it enumerates at super speed with 1024-byte bulk
 packets; a `usb-storage` on a USB2-only controller would be high speed
 with 512.
+
+`QEMU_USBCD=FILE` adds a disc drive with that image in it (a `scsi-cd` on
+a `usb-bot`); for `make test` the value is `on`, and the harness makes the
+disc.
 
 `QEMU_NIC=usb` gives the machine a `usb-net` on port 4 of the controller
 as its only network adapter, so that the whole network suite runs over
