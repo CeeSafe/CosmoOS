@@ -537,12 +537,15 @@ the same disk is not isolation but corruption. `follow_mount` crosses
 only a mount the walker's namespace can see, so a mount made after a
 split is invisible on the other side of it, in both directions.
 
-The visibility set lives under the same lock as the mount's place on its
-mountpoint — where a mount is attached and who can see it are one
-question — which is why a walker holding the mountpoint's lock reads
-both without taking `g_mounts_lock` inside a vnode lock and inverting
-the order. The root mount is not in the machinery at all: every
-namespace has it and none may unmount it.
+Where a mount is attached and who can see it are one record for each
+pair (`struct mount_ns_ref`), so one namespace moves a mount, or makes
+it its root, and it stays where it was in the others. A walker going down
+finds it on the directory's own list, under the directory's lock; one
+going up finds it on the mount's, under the mount's `lock`. Neither
+takes `g_mounts_lock` inside a vnode lock, which would invert the order.
+The system's root is in the machinery only for a namespace that has made
+another mount its root: every other has it, and none of those may
+unmount it.
 
 Unlink and rename ask the weaker question — is this a mountpoint in
 *any* namespace — and refuse if it is. A mount is attached to the vnode

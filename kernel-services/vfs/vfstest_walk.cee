@@ -5,7 +5,7 @@
 
 @header(
     "kernel/kmalloc.h", "kernel/log.h", "kernel/mutex.h", "kernel/string.h", "kernel/thread.h", "kernel/timer.h",
-    "kernel/vfs.h", "kernel/wait.h", "kernel/completion.h", "kernel/errno.h", "kernel/faultinject.h", "kernel/handle.h",
+    "kernel/mountns.h", "kernel/vfs.h", "kernel/wait.h", "kernel/completion.h", "kernel/errno.h", "kernel/faultinject.h", "kernel/handle.h",
     "kernel/pagecache.h", "kernel/syscall.h", "kernel/types.h", "kernel/utsns.h", "kernel/page.h", "uapi/cosmo/fsctl.h",
 )
 extern "C" {
@@ -17,17 +17,18 @@ extern "C" {
     struct mount {
         id: u64;
         root: *mut vnode;
-        mountpoint: *mut vnode;
         unmounting: bool;
     }
     struct file;
     struct thread;
     struct blkdev;
+    struct mount_ns;
     struct cosmo_stat {
         ino: u64;
     }
 
     fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn mountns_initial() -> *mut mount_ns;
     fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
     fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vfs_lookup_named(
@@ -62,6 +63,11 @@ extern "C" {
     const O_WRONLY: u32 = 0x0001;
     @cvalue("COSMO_O_CREAT")
     const O_CREAT: u32 = 0x0040;
+}
+
+// mountns.cee's.
+extern "C" {
+    fn mountns_below(mnt: *mut mount, ns: *mut mount_ns) -> *mut vnode;
 }
 
 // errno.h, syscall.h, vfs.h and thread.h, which the C compiler checks.
@@ -472,7 +478,7 @@ unsafe fn selftestVfsUmountOnce(reason: *mut *CChar) -> bool {
     }
     let deadline = clock_now_ns() + 2000 * MS;
     var seen = false;
-    let mp = Ptr.toBorrow(mnt as *mount).mountpoint;
+    let mp = mountns_below(mnt, mountns_initial()); // what it covers
     let mpLock = borrow mut Ptr.toBorrowMut(mp).lock as *mut mutex;
     while (!seen && clock_now_ns() < deadline) {
         mutex_lock(mpLock);
@@ -482,6 +488,7 @@ unsafe fn selftestVfsUmountOnce(reason: *mut *CChar) -> bool {
             thread_sleep_ns(MS);
         }
     }
+    vnode_put(mp);
 
     // The second, from inside: "d/.." from the mount's root, a path that names that root only from there -- resolved
     // from anywhere else it is -ENOENT (there is no `d`), not the -EBUSY the root filesystem gives "." (found by a

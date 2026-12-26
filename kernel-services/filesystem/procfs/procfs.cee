@@ -33,6 +33,7 @@ extern "C" {
         truncate: extern "C" fn(*mut vnode, u64) -> i32;
         read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
         write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        follow: extern "C" fn(*mut vnode, *mut *mut vnode) -> i32;
     }
     struct blkdev {
         name: [u8; 16];
@@ -118,6 +119,7 @@ extern "C" {
         domain: u32;
         root: *mut vnode;
         mntns: *mut mount_ns;
+        cwd_locked: *mut vnode;
         cwd_path_locked: [u8; 1024];
         stopped: bool;
         main_thread: *mut thread;
@@ -140,6 +142,14 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn strlen(s: *CChar) -> usize;
+    fn mountns_root(ns: *mount_ns) -> *mut mount;
+    fn nsfs_count() -> u32;
+    fn nsfs_name(i: u32, out: *mut CChar) -> usize;
+    fn nsfs_number(p: *mut process, i: u32) -> u64;
+    fn nsfs_file(p: *mut process, i: u32, out: *mut *mut vnode) -> i32;
+    fn pid_meant(number: u32) -> u32;
+    fn pid_own(number: u32) -> u32;
+    fn pid_shown(pid: u32) -> u32;
     fn process_lookup(pid: u32) -> *mut process;
     fn process_visible_to_current(p: *process) -> bool;
     fn process_put(p: *mut process);
@@ -183,13 +193,15 @@ extern "C" {
     fn tty_put(t: *mut tty);
     fn tty_name_of_open(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool;
     fn handle_get(t: *mut handle_table, h: i32, rights: *mut u32) -> *mut kobject;
+    fn file_named(f: *mut file) -> *mut vnode;
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
     fn vfs_root() -> *mut vnode;
     fn vfs_current_root() -> *mut vnode;
-    fn vfs_mounts_render(out: *mut CChar, n: usize) -> i32;
+    fn vfs_mounts_render(ns: *mut mount_ns, info: bool, out: *mut CChar, n: usize) -> i32;
+    fn vfs_mount_count() -> u32;
     fn mountns_initial() -> *mut mount_ns;
     fn procnet_render(f: u32, out: *mut *mut CChar) -> i32;
     fn procmore_maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32;
@@ -258,15 +270,15 @@ extern "C" {
 
 /// The operations, in OPS_* order: /proc, /proc/<pid>, /proc/<pid>/fd, an fd's link, a rendered file, environ, cwd/exe/
 /// root, /proc/net, self, /proc/sys's directories, maps, /proc/<pid>/task, a thread's directory there, thread-self,
-/// comm and mem.
-static mut OPS: [vnode_ops; 16] = [
+/// comm, mem, /proc/<pid>/ns and a namespace's link.
+static mut OPS: [vnode_ops; 18] = [
     vnode_ops { lookup: rootLookup, readdir: rootReaddir },
     vnode_ops { lookup: pidLookup, readdir: pidReaddir },
     vnode_ops { lookup: fdLookup, readdir: fdReaddir },
-    vnode_ops { readlink: fdReadlink },
+    vnode_ops { readlink: fdReadlink, follow: fdFollow },
     vnode_ops { readpage: readpage, evict: evict },
     vnode_ops { readpage: readpage, evict: evict, open: environOpen },
-    vnode_ops { readlink: linkReadlink },
+    vnode_ops { readlink: linkReadlink, follow: linkFollow },
     vnode_ops { lookup: netLookup, readdir: netReaddir },
     vnode_ops { readlink: selfReadlink },
     vnode_ops { lookup: sysLookup, readdir: sysReaddir },
@@ -276,6 +288,8 @@ static mut OPS: [vnode_ops; 16] = [
     vnode_ops { readlink: threadSelfReadlink },
     vnode_ops { readpage: readpage, evict: evict, truncate: keepSize, write_file: commWrite },
     vnode_ops { evict: forgetPid, open: memOpen, read_file: memRead, write_file: memWrite },
+    vnode_ops { lookup: nsLookup, readdir: nsReaddir },
+    vnode_ops { readlink: nsReadlink, follow: nsFollow },
 ];
 
 /// The operation table `which` (OPS_*).
@@ -342,6 +356,10 @@ const PC_PAGES: usize = 3;
 
 // ---- the inode number: what a vnode is ----
 
+// Everything here goes by the machine's process numbers; the names and the texts have the reader's (domain.cee). On Linux
+// they are those of the namespace that mounted this /proc: a container's own /proc, read from outside it, shows there
+// what the container sees, and here what the reader does.
+//
 // The inode number carries what the vnode is: a pid and which of its files. Nothing else is stored, so a vnode needs
 // no private state and the filesystem holds no table that could disagree with the process table.
 const PROC_ROOT: u32 = 0;
@@ -376,6 +394,9 @@ const PROC_SMAPS: u32 = 60;
 const PROC_STATM: u32 = 23;
 const PROC_COMM: u32 = 24;
 const PROC_PID_MOUNTS: u32 = 25;
+const PROC_MOUNTINFO: u32 = 39;
+const PROC_NS_DIR: u32 = 40;
+const PROC_NS_LINK: u32 = 41; // nsfs.cee's number of the name above the pid
 const PROC_SYS_DIR: u32 = 26;
 const PROC_SYS_FILE: u32 = 27;
 const PROC_FILESYSTEMS: u32 = 28;
@@ -395,6 +416,9 @@ fn procIno(pid: u32, kind: u32) -> u64 => ((pid as u64) << 8) | kind as u64;
 
 /// An fd link carries its handle number above the pid as well.
 fn procInoFd(pid: u32, fd: i32) -> u64 => procIno(pid, PROC_FD_LINK) | (truncate<u64>(fd as i64) << 40);
+
+/// So does a namespace's link its name's.
+fn procInoNs(pid: u32, which: u32) -> u64 => procIno(pid, PROC_NS_LINK) | ((which as u64) << 40);
 
 fn inoPid(ino: u64) -> u32 => truncate<u32>(ino >> 8);
 
@@ -424,6 +448,8 @@ const OPS_THREAD_DIR: u32 = 12;
 const OPS_THREAD_SELF: u32 = 13;
 const OPS_COMM: u32 = 14;
 const OPS_MEM: u32 = 15;
+const OPS_NS_DIR: u32 = 16;
+const OPS_NS_LINK: u32 = 17;
 
 // Rendered text is at most a page: a status block is a few hundred bytes, /proc/stat a line per CPU, /proc/mounts a
 // line per mount (a listing longer than this ends at the last whole line). Two exceptions: a /proc/net file, a line
@@ -782,7 +808,7 @@ unsafe fn ttyOf(sid: u32) -> Tty {
         out.nr = (major << 8) | (minor & 0xff) | truncate<u32>(((minor & 0xFFFFFF00) as u64) << 12);
     }
     if (fg != 0) {
-        out.tpgid = asInt(fg);
+        out.tpgid = asInt(pid_shown(fg));
     }
     return out;
 }
@@ -816,11 +842,11 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
         w.text(" (");
         w.text(word);
         w.text(")\nTgid:\t");
-        w.decimal(pp.pid as u64);
+        w.decimal(pid_own(pp.pid) as u64);
         w.text("\nPid:\t");
-        w.decimal(whom.id as u64);
+        w.decimal(pid_own(whom.id) as u64);
         w.text("\nPPid:\t");
-        w.decimal(pp.parent_pid as u64);
+        w.decimal(pid_shown(pp.parent_pid) as u64);
         w.text("\nUid:\t");
         w.decimal(c.ruid as u64);
         w.byte(9);
@@ -915,17 +941,17 @@ unsafe fn renderPidStat(p: *mut process, whom: borrow Subject, th: borrow Thread
     let t = ttyOf(sid);
     let nice = process_nice_get(p) as i64;
     var w = TextWriter.create(mut out);
-    w.decimal(whom.id as u64);
+    w.decimal(pid_own(whom.id) as u64);
     w.text(" (");
     w.bytes(untilZero(whom.name[..]));
     w.text(") ");
     w.byte(whom.state);
     w.byte(32);
-    w.decimal(pp.parent_pid as u64);
+    w.decimal(pid_shown(pp.parent_pid) as u64);
     w.byte(32);
-    w.signed(asInt(pgid));
+    w.signed(asInt(pid_shown(pgid)));
     w.byte(32);
-    w.signed(asInt(sid));
+    w.signed(asInt(pid_shown(sid)));
     w.byte(32);
     w.decimal(t.nr as u64);
     w.byte(32);
@@ -1185,7 +1211,7 @@ unsafe fn renderLoadavg(out: SliceMut<u8>) -> i32 {
         l[i] = l[i].wrappingAdd(10);
     }
     let threads = thread_count();
-    let last = process_last_pid();
+    let last = pid_own(process_last_pid());
     var w = TextWriter.create(mut out);
     load(mut w, l[0]);
     w.byte(32);
@@ -1279,6 +1305,16 @@ unsafe fn renderCpuinfo(out: SliceMut<u8>) -> i32 {
     return result(used);
 }
 
+/// The mounts of `p`'s namespace, which `p->lock` keeps: a process changes it under that lock.
+/// Safety: `p` is a live process.
+unsafe fn renderMounts(p: *mut process, info: bool, out: SliceMut<u8>) -> i32 {
+    let s = spin_lock_irqsave(lockOf(p));
+    let ns = proc(p).mntns;
+    let n = vfs_mounts_render(if (ns.isNull()) mountns_initial() else ns, info, out.ptr as *mut CChar, out.length);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return n;
+}
+
 /// The text of `pid`'s file of this `kind`, of its thread `tid` if that is not 0, into `out`: its length, or what ksnprintf would have wanted when it does not fit; -ESRCH for
 /// a process that is gone.
 /// Safety: none beyond the process table's own.
@@ -1313,7 +1349,7 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
         return renderUptime(mut out);
     }
     if (kind == PROC_MOUNTS) {
-        return vfs_mounts_render(out.ptr as *mut CChar, out.length);
+        return vfs_mounts_render(0 as *mut mount_ns, false, out.ptr as *mut CChar, out.length);
     }
     if (kind == PROC_SYS_FILE) {
         return procsys_render(pid, out.ptr as *mut CChar, out.length);
@@ -1335,7 +1371,7 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
     }
     let len = if (kind == PROC_CMDLINE) renderCmdline(p, mut out)
         else if (kind == PROC_STATM) renderStatm(p, mut out)
-        else if (kind == PROC_PID_MOUNTS) vfs_mounts_render(out.ptr as *mut CChar, out.length)
+        else if (kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) renderMounts(p, kind == PROC_MOUNTINFO, mut out)
         else renderLimits(p, mut out);
     process_put(p);
     return len;
@@ -1416,10 +1452,16 @@ unsafe fn netText(f: u32, out: *mut *mut void) -> i32 {
 /// One CPU's block of cpuinfo: x86-64's is about 170 bytes.
 const PROC_CPUINFO_BLOCK: usize = 512;
 
+/// A mount's line, of two names that are seldom long.
+const PROC_MOUNT_LINE: usize = 512;
+
 /// The buffer a file renders into: a page, except cpuinfo, a block per online CPU that a page does not hold past
-/// about two dozen of them.
+/// about two dozen of them, and the lists of mounts.
 /// Safety: none.
 unsafe fn textCap(kind: u32) -> usize {
+    if (kind == PROC_MOUNTS || kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) {
+        return PROC_TEXT_MAX + vfs_mount_count() as usize * PROC_MOUNT_LINE;
+    }
     if (kind != PROC_CPUINFO) {
         return PROC_TEXT_MAX;
     }
@@ -1705,6 +1747,41 @@ unsafe fn linkReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     return giveLink(tmp[..], n, buf, len);
 }
 
+/// What a cwd or root link leads to: the directory itself, whether or not its name says anything here -- it may be on a
+/// mount that only that process sees, or be gone. exe has its name alone.
+/// Safety: as linkReadlink; `out` is writable.
+@export("procfs_link_follow")
+unsafe fn linkFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    if (inoKind(ino) == PROC_EXE) {
+        return 1;
+    }
+    let p = getVisible(inoPid(ino));
+    if (p.isNull()) {
+        return -ENOENT;
+    }
+    let may = mayInspect(p);
+    let s = spin_lock_irqsave(lockOf(p));
+    var at = if (inoKind(ino) == PROC_CWD) proc(p).cwd_locked else proc(p).root;
+    if (at.isNull() && inoKind(ino) == PROC_ROOT_LINK && !proc(p).mntns.isNull()) {
+        at = Ptr.toBorrow(mountns_root(proc(p).mntns as *mount_ns) as *mount).root;
+    }
+    if (!at.isNull()) {
+        vnode_get(at);
+    }
+    spin_unlock_irqrestore(lockOf(p), s);
+    process_put(p);
+    if (at.isNull()) {
+        return if (may) -ENOENT else -EACCES;
+    }
+    if (!may) {
+        vnode_put(at);
+        return -EACCES;
+    }
+    out.write(at);
+    return 0;
+}
+
 /// The link is there for any process the reader may see, as Linux lists it; reading it is what the rule decides (a
 /// refused link's size is 0).
 /// Safety: `mnt` is this filesystem's mount; `out` writable.
@@ -1797,6 +1874,38 @@ unsafe fn fdReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     let n = fdTarget(p, inoFd(ino), mut tmp[..]);
     process_put(p);
     return giveLink(tmp[..], n, buf, len);
+}
+
+/// What it leads to: the file that the handle has open, by whatever name it had. A terminal has its path, and nothing
+/// else that a handle can be is a file.
+/// Safety: as fdReadlink; `out` is writable.
+@export("procfs_fd_follow")
+unsafe fn fdFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    let p = getOwn(inoPid(ino));
+    if (p.isNull()) {
+        return -ENOENT;
+    }
+    var rights: u32 = 0;
+    let obj = handle_get(
+        borrow mut Ptr.toBorrowMut(p).handles as *mut handle_table, inoFd(ino), borrow mut rights as *mut u32,
+    );
+    process_put(p);
+    if (obj.isNull()) {
+        return -ENOENT;
+    }
+    var rc: i32 = 1;
+    let f = file_from_kobject(obj);
+    var tmp: [u8; 64] = [0; 64];
+    if (!f.isNull() && !Ptr.toBorrow(f as *file).vn.isNull() &&
+        !tty_name_of_open(obj, borrow mut tmp as *mut [u8; 64] as *mut CChar, 64)) {
+        let to = file_named(f); // through the mount it was opened through
+        vnode_get(to);
+        out.write(to);
+        rc = 0;
+    }
+    kobject_put(obj);
+    return rc;
 }
 
 /// Safety: `dir` is an fd directory of this filesystem; `name` holds `len` bytes; `out` writable.
@@ -1916,6 +2025,129 @@ unsafe fn fdDir(mnt: *mut mount, pid: u32, out: *mut *mut vnode) -> i32 {
     return 0;
 }
 
+// ---- a process's namespaces: /proc/<pid>/ns ----
+//
+// A link for each (nsfs.cee has the names), which leads to a file that holds it. The names are there for whoever sees
+// the process; what they lead to, and the numbers, only for whoever may look inside.
+
+/// Safety: `mnt` is this filesystem's mount; `out` writable.
+unsafe fn nsDir(mnt: *mut mount, pid: u32, out: *mut *mut vnode) -> i32 {
+    if (!hasThread(pid, 0)) {
+        return -ENOENT;
+    }
+    let vn = newVnode(mnt, procIno(pid, PROC_NS_DIR), VNODE_DIR, 0x149, OPS_NS_DIR); // 0511
+    if (vn.isNull()) {
+        return -ENOMEM;
+    }
+    ownedBy(Ptr.toBorrowMut(vn), pid);
+    out.write(vn);
+    return 0;
+}
+
+/// Safety: `dir` is an ns directory; `name` holds `len` bytes; `out` writable.
+@export("procfs_ns_lookup")
+unsafe fn nsLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let d = Ptr.toBorrow(dir as *vnode);
+    let pid = inoPid(d.ino);
+    let s = nameOf(name, len);
+    if (isDotDot(s)) {
+        return pidDir(d.mnt, pid, out);
+    }
+    for (i in 0..nsfs_count()) {
+        var known: [u8; 20] = [0; 20];
+        let n = nsfs_name(i, borrow mut known as *mut [u8; 20] as *mut CChar);
+        if (equalBytes(s, known[0..n])) {
+            let vn = newVnode(d.mnt, procInoNs(pid, i), VNODE_LNK, 0x1ff, OPS_NS_LINK);
+            if (vn.isNull()) {
+                return -ENOMEM;
+            }
+            ownedBy(Ptr.toBorrowMut(vn), pid);
+            out.write(vn);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+/// Safety: `dir` is an ns directory; `pos` writable; `cb` a vfs_dirent_cb.
+@export("procfs_ns_readdir")
+unsafe fn nsReaddir(
+    dir: *mut vnode,
+    pos: *mut u64,
+    cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32,
+    arg: *mut void,
+) -> i32 {
+    let ino = Ptr.toBorrow(dir as *vnode).ino;
+    let pid = inoPid(ino);
+    while (pos.read() < nsfs_count() as u64 + 2) {
+        let i = pos.read();
+        var rc: i32 = 0;
+        if (i < 2) {
+            rc = if (i == 0) emit(cb, arg, ".\0".ptr as *CChar, 1, ino, VNODE_DIR)
+                else emit(cb, arg, "..\0".ptr as *CChar, 2, procIno(pid, PROC_PID_DIR), VNODE_DIR);
+        } else {
+            var known: [u8; 20] = [0; 20];
+            let which = truncate<u32>(i - 2);
+            let n = nsfs_name(which, borrow mut known as *mut [u8; 20] as *mut CChar);
+            rc = emit(cb, arg, borrow known as *[u8; 20] as *CChar, n, procInoNs(pid, which), VNODE_LNK);
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        pos.write(i + 1);
+    }
+    return 0;
+}
+
+/// The process of link `vn`, referenced, or null with `rc` when it is gone or not the reader's to look into.
+/// Safety: `vn` is an ns link.
+unsafe fn nsSubject(vn: *mut vnode, rc: borrow mut i32) -> *mut process {
+    let p = getVisible(inoPid(Ptr.toBorrow(vn as *vnode).ino));
+    *rc = if (p.isNull()) -ENOENT else if (!mayInspect(p)) -EACCES else 0;
+    if (*rc != 0 && !p.isNull()) {
+        process_put(p);
+    }
+    return if (*rc != 0) 0 as *mut process else p;
+}
+
+/// `mnt:[number]`, as Linux writes it.
+/// Safety: `vn` is an ns link; `buf` holds `len` bytes.
+@export("procfs_ns_readlink")
+unsafe fn nsReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
+    var rc: i32 = 0;
+    let p = nsSubject(vn, mut rc);
+    if (p.isNull()) {
+        return rc;
+    }
+    let which = truncate<u32>(Ptr.toBorrow(vn as *vnode).ino >> 40);
+    let number = nsfs_number(p, which);
+    process_put(p);
+    var name: [u8; 20] = [0; 20];
+    var n = nsfs_name(which, borrow mut name as *mut [u8; 20] as *mut CChar);
+    n = if (n > 3 && equals(name[0..3], "pid")) 3 else n; // pid_for_children is a pid namespace
+    var tmp: [u8; 48] = [0; 48];
+    var w = TextWriter.create(mut tmp[..]);
+    w.bytes(name[0..n]);
+    w.text(":[");
+    w.decimal(number);
+    w.byte(93);
+    let used = w.length();
+    return giveLink(tmp[..], result(used), buf, len);
+}
+
+/// Safety: `vn` is an ns link; `out` writable.
+@export("procfs_ns_follow")
+unsafe fn nsFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
+    var rc: i32 = 0;
+    let p = nsSubject(vn, mut rc);
+    if (p.isNull()) {
+        return rc;
+    }
+    rc = nsfs_file(p, truncate<u32>(Ptr.toBorrow(vn as *vnode).ino >> 40), out);
+    process_put(p);
+    return rc;
+}
+
 // ---- a process's directory ----
 
 /// Safety: `dir` is the vnode whose mount's root is wanted; `out` writable.
@@ -1993,21 +2225,27 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
     if (equals(s, "mounts")) {
         return procFile(mnt, pid, 0, PROC_PID_MOUNTS, out);
     }
+    if (equals(s, "mountinfo")) {
+        return procFile(mnt, pid, 0, PROC_MOUNTINFO, out);
+    }
+    if (equals(s, "ns")) {
+        return nsDir(mnt, pid, out);
+    }
     return -ENOENT; // a file appears here only when somebody adds one (P2)
 }
 
-const PID_FILES: [StringView; 17] = [
+const PID_FILES: [StringView; 19] = [
     "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "comm",
-    "mounts", "auxv", "mem", "task",
+    "mounts", "auxv", "mem", "mountinfo", "ns", "task", // the last is no thread's
 ];
-const PID_KINDS: [u32; 17] = [
+const PID_KINDS: [u32; 19] = [
     PROC_STATUS, PROC_LIMITS, PROC_FD_DIR, PROC_PID_STAT, PROC_CMDLINE, PROC_ENVIRON, PROC_CWD, PROC_EXE, PROC_ROOT_LINK,
     PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_COMM, PROC_PID_MOUNTS, PROC_AUXV,
-    PROC_MEM, PROC_TASK_DIR,
+    PROC_MEM, PROC_MOUNTINFO, PROC_NS_DIR, PROC_TASK_DIR,
 ];
-const PID_TYPES: [u32; 17] = [
+const PID_TYPES: [u32; 19] = [
     VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_LNK, VNODE_LNK, VNODE_LNK, VNODE_REG,
-    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_DIR,
+    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_DIR,
 ];
 
 /// A name of this file's own, zero-terminated, for the reader.
@@ -2156,7 +2394,7 @@ unsafe fn taskLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut v
     if (isDotDot(s)) {
         return pidDir(d.mnt, pid, out);
     }
-    let tid = parsePid(s);
+    let tid = pid_meant(parsePid(s));
     if (tid == 0 || !hasThread(pid, tid)) {
         return -ENOENT;
     }
@@ -2289,9 +2527,9 @@ unsafe fn threadPath(out: SliceMut<u8>) -> usize {
         return 0;
     }
     var w = TextWriter.create(mut out);
-    w.decimal(proc(me).pid as u64);
+    w.decimal(pid_own(proc(me).pid) as u64);
     w.text("/task/");
-    w.decimal(Ptr.toBorrow(thread_current() as *thread).user_tid as u64);
+    w.decimal(pid_own(Ptr.toBorrow(thread_current() as *thread).user_tid) as u64);
     return w.length();
 }
 
@@ -2600,7 +2838,7 @@ unsafe fn selfReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
         return -ENOENT;
     }
     var pid: [u8; 12] = [0; 12];
-    let n = digitsOf(proc(me).pid as u64, mut pid[..]);
+    let n = digitsOf(pid_own(proc(me).pid) as u64, mut pid[..]);
     return giveLink(pid[..], result(n), buf, len); // relative: the reader's directory beside this link
 }
 
@@ -2663,11 +2901,11 @@ unsafe fn rootLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut v
         // (found in review). The vnode is not hashed, so this is the looker's own pid.
         var pid: [u8; 12] = [0; 12];
         let v = Ptr.toBorrowMut(vn);
-        v.size = digitsOf(proc(me).pid as u64, mut pid[..]) as u64;
+        v.size = digitsOf(pid_own(proc(me).pid) as u64, mut pid[..]) as u64;
         out.write(vn);
         return 0;
     }
-    let pid = parsePid(s);
+    let pid = pid_meant(parsePid(s));
     if (pid == 0) {
         return -ENOENT;
     }
@@ -2757,7 +2995,7 @@ unsafe fn emitNumbers(
             continue;
         }
         var name: [u8; 12] = [0; 12];
-        let digits = digitsOf(id as u64, mut name[..]);
+        let digits = digitsOf(pid_own(id) as u64, mut name[..]);
         let rc = emit(cb, arg, borrow name as *[u8; 12] as *CChar, digits, procIno(id, kind), VNODE_DIR);
         if (rc != 0) {
             return rc;

@@ -8,6 +8,7 @@
  */
 
 #include <kernel/compiler.h>
+#include <kernel/domain_types.h>
 #include <kernel/elf.h>
 #include <kernel/errno.h>
 #include <kernel/handle.h>
@@ -109,11 +110,12 @@ static int read_executable_named(const char *path, struct process_image *img)
         vnode_put(exe);
         return -EACCES;
     }
-    rc = vfs_permission(exe, VFS_MAY_EXEC);
+    rc = (vfs_mount_opts(exe->mnt) & MOUNT_NOEXEC) ? -EACCES : vfs_permission(exe, VFS_MAY_EXEC);
     if (rc) {
         vnode_put(exe);
         return rc;
     }
+    vnode_settle(&exe);
     /* The loader maps this file's pages rather than copying them, so the
      * image keeps a reference of its own for the load's duration
      * (docs/audit/next-subsystem-elf-shared-text.md): the lookup's. */
@@ -172,15 +174,17 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
         return -EPERM;
     uint32_t domain = 0;
     if (new_domain) {
-        int drc = process_domain_alloc(&domain);
+        int drc = domain_alloc(cur->child_domain, false, &domain);
         if (drc)
             return drc;
     }
     struct uts_ns *utsns = NULL;
     if (new_utsns) {
         int urc = utsns_create(utsns_current(), &utsns);
-        if (urc)
+        if (urc) {
+            domain_put(domain);
             return urc;
+        }
     }
     struct mount_ns *mntns = NULL;
     if (new_mountns) {
@@ -189,6 +193,7 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
          * failure here costs nothing that has to be undone. */
         int nrc = mountns_create(mountns_current(), &mntns);
         if (nrc) {
+            domain_put(domain);
             utsns_put(utsns);
             return nrc;
         }
@@ -332,7 +337,7 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
     struct process *p = NULL;
     rc = process_create_from_images(&exe, peek.has_interp ? &interp : NULL, basename_of(path), argv, envp, &attr, &p);
     if (rc == 0) {
-        *pid_out = p->pid;
+        *pid_out = domain_number(cur->domain, p->pid);
         process_put(p);   /* the creator's reference; the table and the thread hold theirs */
     }
     if (interp.data)
@@ -354,6 +359,7 @@ out_cwd:
         mountns_put(mntns);     /* likewise; on failure this is the last one */
     if (utsns)
         utsns_put(utsns);
+    domain_put(domain);
     kfree(cwd_path);
     return rc;
 }

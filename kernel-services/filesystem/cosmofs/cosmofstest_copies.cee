@@ -19,6 +19,7 @@ extern "C" {
     struct blkdev {
         name: [u8; 16];
     }
+    struct mount_ns;
     struct mount {
         fs_priv: *mut void;
     }
@@ -112,7 +113,7 @@ extern "C" {
     fn vfs_mount(path: *CChar, fsname: *CChar, bd: *mut blkdev, flags: u32) -> i32;
     fn vfs_umount2(path: *CChar, flags: u32) -> i32;
     fn vfs_sync() -> i32;
-    fn vfs_mounts_render(out: *mut CChar, n: usize) -> i32;
+    fn vfs_mounts_render(ns: *mut mount_ns, info: bool, out: *mut CChar, n: usize) -> i32;
     fn vfs_bdev_mounted(bd: *blkdev) -> bool;
     fn vfs_format(fsname: *CChar, bd: *mut blkdev, label: *CChar) -> i32;
     fn file_read(f: *mut file, buf: *mut void, len: usize) -> i64;
@@ -551,7 +552,7 @@ unsafe fn mountsLineHas(path: StringView, opt: *CChar) -> bool {
     if (buf.isNull()) {
         return false;
     }
-    let n = vfs_mounts_render(buf as *mut CChar, 4096);
+    let n = vfs_mounts_render(0 as *mut mount_ns, false, buf as *mut CChar, 4096);
     var found = false;
     var keyBuf = [0u8; 64];
     var key = TextWriter.create(mut keyBuf[..]);

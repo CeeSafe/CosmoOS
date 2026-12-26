@@ -5,12 +5,9 @@
  * The calls themselves are CeeSafe's: every entry validates its arguments,
  * converts Linux structures and flags (lxconv.cee), and calls the same
  * VFS, socket, process and memory services the native personality uses.
- * linux_internal.h declares them, by file: sigcalls.cee, lxsock.cee,
- * lxident.cee, lxtime.cee, lxproc.cee, lxsys.cee, lxpoll.cee, lxmount.cee,
- * lxbase.cee, lxmem.cee, lxattr.cee, lxname.cee, lxtty.cee, lxio.cee,
- * lxstat.cee, lxfd.cee, lxdir.cee, netioctl.cee and lxhooks.cee, which
- * also holds the hooks the record names. Nothing here is reachable by a
- * native process, and nothing native depends on this file.
+ * linux_internal.h declares them, by file; lxhooks.cee also holds the hooks
+ * the record names. Nothing here is reachable by a native process, and
+ * nothing native depends on this file.
  *
  * The table is an array of C functions, which CeeSafe cannot write yet
  * (roadmap 1.3 K1's one exception, C2's to move).
@@ -50,14 +47,10 @@ static const syscall_fn linux_table[LX_NR_MAX] = {
 #endif
     [LX_lseek] = lx_lseek,
     [LX_mmap] = lx_mmap,
-    [LX_mprotect] = lx_mprotect,
-    [LX_munmap] = lx_munmap,
-    [LX_mremap] = lx_mremap,
-    [LX_msync] = lx_msync,
-    [LX_shmget] = lx_shmget,
-    [LX_shmat] = lx_shmat,
-    [LX_shmdt] = lx_shmdt,
-    [LX_shmctl] = lx_shmctl,
+    [LX_mprotect] = lx_mprotect, [LX_munmap] = lx_munmap,
+    [LX_mremap] = lx_mremap, [LX_msync] = lx_msync,
+    [LX_shmget] = lx_shmget, [LX_shmat] = lx_shmat,
+    [LX_shmdt] = lx_shmdt, [LX_shmctl] = lx_shmctl,
     [LX_brk] = lx_brk,
     [LX_rt_sigaction] = lx_rt_sigaction,
     [LX_rt_sigprocmask] = lx_rt_sigprocmask,
@@ -93,8 +86,7 @@ static const syscall_fn linux_table[LX_NR_MAX] = {
 #ifdef LX_dup2
     [LX_dup2] = lx_dup2,
 #endif
-    [LX_nanosleep] = lx_nanosleep,
-    [LX_getpid] = lx_getpid,
+    [LX_nanosleep] = lx_nanosleep, [LX_getpid] = lx_getpid,
     [LX_socket] = lx_socket,
     [LX_connect] = lx_connect,
     [LX_accept] = lx_accept,
@@ -103,12 +95,9 @@ static const syscall_fn linux_table[LX_NR_MAX] = {
     [LX_shutdown] = lx_shutdown,
     [LX_bind] = lx_bind,
     [LX_listen] = lx_listen,
-    [LX_getsockname] = lx_getsockname,
-    [LX_getpeername] = lx_getpeername,
-    [LX_setsockopt] = lx_setsockopt,
-    [LX_getsockopt] = lx_getsockopt,
-    [LX_sendmsg] = lx_sendmsg,
-    [LX_recvmsg] = lx_recvmsg,
+    [LX_getsockname] = lx_getsockname, [LX_getpeername] = lx_getpeername,
+    [LX_setsockopt] = lx_setsockopt, [LX_getsockopt] = lx_getsockopt,
+    [LX_sendmsg] = lx_sendmsg, [LX_recvmsg] = lx_recvmsg,
     [LX_socketpair] = lx_socketpair,
     [LX_clone] = lx_clone,
 #ifdef LX_fork
@@ -249,6 +238,8 @@ static const syscall_fn linux_table[LX_NR_MAX] = {
     [LX_reboot] = lx_reboot,
     [LX_mount] = lx_mount,
     [LX_umount2] = lx_umount2,
+    [LX_pivot_root] = lx_pivot_root,
+    [LX_unshare] = lx_unshare, [LX_setns] = lx_setns,
 #ifdef LX_chmod
     [LX_chmod] = lx_chmod,
 #endif

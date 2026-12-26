@@ -91,6 +91,16 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
     return 0;
 }
 
+/* The caller has the machine's numbers. */
+uint32_t pid_meant(uint32_t n)
+{
+    return n;
+}
+uint32_t pid_shown(uint32_t n)
+{
+    return n;
+}
+
 void *kzalloc(size_t size)
 {
     return calloc(1, size);
@@ -116,6 +126,7 @@ UNUSED(aio_submit)
 UNUSED(aio_wait)
 UNUSED(copy_to_user)
 UNUSED(cred_current)
+UNUSED(domain_sees)
 UNUSED(exec_args_alloc)
 UNUSED(exec_args_copy)
 UNUSED(exec_args_free)
@@ -138,6 +149,8 @@ UNUSED(process_find_thread)
 UNUSED(process_getpgid)
 UNUSED(process_group_next)
 UNUSED(process_info)
+UNUSED(process_number_in)
+UNUSED(pid_own)
 UNUSED(process_lookup)
 UNUSED(process_may_signal)
 UNUSED(process_wait_child)

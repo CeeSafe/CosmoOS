@@ -45,6 +45,7 @@ extern "C" {
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
 
+    fn pid_own(number: u32) -> u32;
     fn process_current() -> *mut process;
     fn thread_current() -> *mut thread;
     fn process_exit(status: i32);        // __noreturn
@@ -104,7 +105,7 @@ unsafe fn exit(a: *mut syscall_args) -> i64 {
 @export("sys_getpid")
 unsafe fn getpid(a: *mut syscall_args) -> i64 {
     let _ = a;
-    return Ptr.toBorrow(process_current() as *process).pid as i64;
+    return pid_own(Ptr.toBorrow(process_current() as *process).pid) as i64;
 }
 
 /// The caller's own thread id: the pid for a process's first thread, so a single-threaded program's answer is its pid,
@@ -113,7 +114,7 @@ unsafe fn getpid(a: *mut syscall_args) -> i64 {
 @export("sys_thread_self")
 unsafe fn threadSelf(a: *mut syscall_args) -> i64 {
     let _ = a;
-    return Ptr.toBorrow(thread_current() as *thread).user_tid as i64;
+    return pid_own(Ptr.toBorrow(thread_current() as *thread).user_tid) as i64;
 }
 
 /// Wait while the word still holds `val`, and wake waiters on it. The futex itself requires 4-byte alignment

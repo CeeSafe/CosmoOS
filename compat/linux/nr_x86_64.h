@@ -187,5 +187,8 @@
 /* Mounting (shell completeness S6). */
 #define LX_mount 165
 #define LX_umount2 166
+#define LX_pivot_root 155
+#define LX_unshare 272
+#define LX_setns 308
 
 #endif /* COMPAT_LINUX_NR_X86_64_H */

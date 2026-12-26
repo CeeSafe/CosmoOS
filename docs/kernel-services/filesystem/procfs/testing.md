@@ -30,6 +30,11 @@ covers what the files say and what the namespace refuses:
   stack are each in a line of the map with the right modes, and a range it
   unmapped is in none. `tests/host/test_procfs.c` renders maps of random
   address spaces, past the room a first copy has.
+- `tests/host/test_procfs.c` reads `/proc` as a process of a domain with
+  numbers of its own does: the names, `stat`, `status`, `self` and `task`
+  have its numbers, its parent outside is 0 and has no directory; and the
+  links of `ns` read as Linux's and lead to the file itself. `lxns` has it
+  in the system.
 - BusyBox's scripted test (`tests/busybox/ash.sh`) runs the programs
   that read these files: `free`, `df /`, `uptime`, `top -b -n 1`; and,
   since shell completeness S3, `ps` (a background `sleep` with its pid,

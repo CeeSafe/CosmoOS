@@ -38,6 +38,7 @@ extern "C" {
     struct pagecache {
         nr_dirty: u32;
     }
+    struct mount_ns;
     struct mount {
         flags: u32;
     }
@@ -55,6 +56,7 @@ extern "C" {
     struct file {
         obj: kobject;
         vn: *mut vnode;
+        via: *mut vnode;
         pos: u64;
         flags: AtomicU32;
         lock: mutex;
@@ -85,6 +87,11 @@ extern "C" {
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn strlen(s: *CChar) -> usize;
     fn vnode_put(vn: *mut vnode);
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vfs_root() -> *mut vnode;
+    fn mountns_current() -> *mut mount_ns;
+    fn mountns_sees(ns: *mut mount_ns, mnt: *mut mount) -> bool;
     fn vnode_stat(vn: *mut vnode, st: *mut cosmo_stat);
     fn vfs_now_ns() -> u64;
     fn vfs_current_root() -> *mut vnode;
@@ -221,7 +228,7 @@ unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn)
 unsafe fn fileLock(f: *mut file) -> *mut mutex => borrow mut Ptr.toBorrowMut(f).lock as *mut mutex;
 
 /// Safety: `f` is live.
-unsafe fn vnOf(f: *mut file) -> *mut vnode => Ptr.toBorrow(f as *file).vn;
+unsafe fn vnOf(f: *mut file) -> *mut vnode => vnode_real(Ptr.toBorrow(f as *file).vn);
 
 /// Safety: `vn` is live.
 unsafe fn opsOf(vn: *mut vnode) -> *vnode_ops => Ptr.toBorrow(vn as *vnode).ops;
@@ -282,7 +289,11 @@ unsafe fn release(obj: *mut kobject) {
     locksDrop(f as usize, 0);
     let _ = Ptr.toBorrow(vn as *vnode).opens.fetchSub(1);
     notify_gone(vn);
-    vnode_put(vn);
+    let named = Ptr.toBorrow(f as *file);
+    if (!named.via.isNull()) {
+        vnode_put(named.via);
+    }
+    vnode_put(named.vn);
     kfree(f as *mut void);
 }
 
@@ -907,15 +918,23 @@ unsafe fn runOpen(f: *mut file) -> i32 {
 /// A file for `vn`, taking the caller's reference.
 /// Safety: `vn` is a vnode the caller holds a reference on.
 @export("vfs_file_alloc")
-unsafe fn alloc(vn: *mut vnode, flags: u32) -> *mut file {
+unsafe fn alloc(named: *mut vnode, flags: u32) -> *mut file {
     let f = kzalloc(layoutOf<file>().size) as *mut file;
     if (f.isNull()) {
         return f;
     }
     kobject_init(borrow mut Ptr.toBorrowMut(f).obj as *mut kobject, fileType());
+    // The caller's reference is the file's: a directory is held as it was reached, since it can be a walk's start, and
+    // of anything else the file it is, beside the bind that led there.
+    let vn = vnode_real(named);
+    let through = vn != named && kindOf(named) != VNODE_DIR;
+    if (through) {
+        vnode_get(vn);
+    }
     {
         let x = Ptr.toBorrowMut(f);
-        x.vn = vn; // takes the caller's reference
+        x.vn = if (through) vn else named;
+        x.via = if (through) named else 0 as *mut vnode;
         let _ = Ptr.toBorrow(vn as *vnode).opens.fetchAdd(1);
         x.flags.storeWith(flags, StoreOrdering.Relaxed);
     }
@@ -933,6 +952,15 @@ unsafe fn alloc(vn: *mut vnode, flags: u32) -> *mut file {
     return f;
 }
 
+/// The vnode that `f` was opened as, a bind's where it was opened through one: what a change of its mode or owner is
+/// asked of, since the mount may refuse it.
+/// Safety: `f` is live.
+@export("file_named")
+unsafe fn namedOf(f: *mut file) -> *mut vnode {
+    let x = Ptr.toBorrow(f as *file);
+    return if (x.via.isNull()) x.vn else x.via;
+}
+
 /// Safety: `f` is live.
 @export("file_dir_base_ok")
 unsafe fn dirBaseOk(f: *file) -> bool {
@@ -941,7 +969,14 @@ unsafe fn dirBaseOk(f: *file) -> bool {
         return true;
     }
     let root = vfs_current_root();
-    let ok = root == dirRoot;
+    var ok = root == dirRoot;
+    if (!ok) {
+        // The namespace has another root than when this was opened (pivot_root, or its opener is of another one). For a
+        // process that nothing confines to a part of it, a directory of a mount that it holds is one it can name.
+        let top = vfs_root();
+        ok = root == top && mountns_sees(mountns_current(), Ptr.toBorrow(namedOf(f as *mut file) as *vnode).mnt);
+        vnode_put(top);
+    }
     vnode_put(root);
     return ok;
 }

@@ -46,6 +46,7 @@ extern "C" {
         root: *mut vnode;
         flags: u32;
         rename_lock: mutex;
+        moves: AtomicU64;
         cache_pages: AtomicU64;
         cache_limit_pages: AtomicU64;
     }
@@ -83,7 +84,12 @@ extern "C" {
     ) -> i32;
     fn vfs_dot_name(name: *CChar, len: usize) -> bool;
     fn vfs_text_busy_locked(vn: *mut vnode) -> bool;
-    fn vfs_covering_mount(dir: *vnode) -> *mut mount;
+    fn vfs_covered(vn: *vnode) -> bool;
+    fn vfs_sealed(vn: *mut vnode) -> bool;
+    fn vfs_mount_opts(mnt: *mut mount) -> u32;
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_settle(vnp: *mut *mut vnode);
+    fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
     fn vfs_entry_is_mountpoint(vn: *mut vnode, held1: *mut vnode, held2: *mut vnode) -> bool;
 
     // The values and layout the C compiler checks (ADR 0080 §3.1), which the floor asserted.
@@ -161,7 +167,7 @@ unsafe fn markDead(vn: *mut vnode) {
 }
 
 /// Safety: `vn` is live.
-unsafe fn readOnly(vn: *mut vnode) -> bool => (Ptr.toBorrow(mountOf(vn) as *mount).flags & MOUNT_RDONLY) != 0;
+unsafe fn readOnly(vn: *mut vnode) -> bool => vfs_sealed(vn);
 
 /// A lookup through the directory's operations.
 /// Safety: `dir` is a live directory with its lock held; `name` holds `len` bytes; `out` is writable.
@@ -201,13 +207,37 @@ unsafe fn mayWriteDir(dir: *mut vnode, name: *CChar, len: usize, what: u32) -> i
         return rc;
     }
     var vn = 0 as *mut vnode;
-    mutex_lock(lockOf(dir));
-    let found = if (dead(dir)) -ENOENT else opLookup(dir, name, len, borrow mut vn as *mut *mut vnode);
-    mutex_unlock(lockOf(dir));
+    let found = entryOf(dir, name, len, borrow mut vn as *mut *mut vnode);
     if (found == 0) {
         vnode_put(vn);
     }
     return if (what == MADE && found == 0) -EEXIST else if (what == TAKEN && found == -ENOENT) -ENOENT else rc;
+}
+
+/// What the directory `dir` has as `name`: the real file, a bind's too.
+/// Safety: `dir` is a live directory whose lock is not held; `name` holds `len` bytes; `out` is writable.
+unsafe fn entryOf(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let d = vnode_real(dir);
+    mutex_lock(lockOf(d));
+    let rc = if (dead(d)) -ENOENT else opLookup(d, name, len, out);
+    mutex_unlock(lockOf(d));
+    return rc;
+}
+
+/// Whether something is mounted on `name` in the bind's directory `dir`: the entry itself is another file system's, or
+/// another bind's, to take away, and does not know.
+/// Safety: as entryOf.
+unsafe fn coveredHere(dir: *mut vnode, name: *CChar, len: usize) -> bool {
+    var vn = 0 as *mut vnode;
+    if (entryOf(dir, name, len, borrow mut vn as *mut *mut vnode) != 0 ||
+        vfs_bind_wrap(mountOf(dir), vn, borrow mut vn as *mut *mut vnode) != 0) {
+        return false;
+    }
+    mutex_lock(lockOf(vn));
+    let yes = vfs_covered(vn as *vnode);
+    mutex_unlock(lockOf(vn));
+    vnode_put(vn);
+    return yes;
 }
 
 /// Resolve the parent directory for a mutation. The last component is copied into `namebuf` (VFS_NAME_MAX + 1) and is
@@ -216,6 +246,17 @@ unsafe fn mayWriteDir(dir: *mut vnode, name: *CChar, len: usize, what: u32) -> i
 unsafe fn parentForMutation(
     start: *mut vnode, path: *CChar, what: u32, namebuf: *mut CChar, parent: *mut *mut vnode,
     len: *mut usize,
+) -> i32 {
+    var by = 0 as *mut mount;
+    return parentThrough(start, path, what, namebuf, parent, len, mut by);
+}
+
+/// parentForMutation, which also says by which mount the directory was reached, to compare: two binds of one
+/// filesystem are two mounts to a rename.
+/// Safety: as parentForMutation.
+unsafe fn parentThrough(
+    start: *mut vnode, path: *CChar, what: u32, namebuf: *mut CChar, parent: *mut *mut vnode,
+    len: *mut usize, by: borrow mut *mut mount,
 ) -> i32 {
     var rc = vfs_walk_parent(start, path, namebuf, parent, len, 0 as *mut bool);
     if (rc != 0) {
@@ -232,10 +273,15 @@ unsafe fn parentForMutation(
         return -ENOTDIR;
     }
     rc = mayWriteDir(p, namebuf as *CChar, n, what);
+    if (rc == 0 && what != MADE && vnode_real(p) != p && coveredHere(p, namebuf as *CChar, n)) {
+        rc = -EBUSY;
+    }
     if (rc != 0) {
         vnode_put(p);
         return rc;
     }
+    by = mountOf(p);
+    vnode_settle(parent); // what follows is the filesystem's own directory
     return 0;
 }
 
@@ -316,7 +362,7 @@ unsafe fn removeEntry(start: *mut vnode, path: *CChar, isDir: bool) -> i32 {
             rc = -ENOTDIR;
         } else if (!isDir && kindOf(victim) == VNODE_DIR) {
             rc = -EISDIR;
-        } else if (!vfs_covering_mount(victim as *vnode).isNull() || mountOf(victim) != mountOf(parent)) {
+        } else if (vfs_covered(victim as *vnode) || mountOf(victim) != mountOf(parent)) {
             rc = -EBUSY; // a mountpoint or a mount root; victim->lock is held
         } else if (stickyDenies(parent, victim)) {
             rc = -EACCES; // a sticky directory: only the owner of the entry, the directory or root
@@ -503,9 +549,9 @@ unsafe fn truncate(start: *mut vnode, path: *CChar, size: u64) -> i32 {
         vnode_put(vn);
         return -EINVAL;
     }
-    rc = vfs_permission(vn as *vnode, VFS_MAY_WRITE);
+    rc = if (readOnly(vn)) -EROFS else vfs_permission(vn as *vnode, VFS_MAY_WRITE);
     if (rc == 0) {
-        rc = truncateLocked(vn, size);
+        rc = truncateLocked(vnode_real(vn), size);
     }
     vnode_put(vn);
     return rc;
@@ -544,31 +590,23 @@ unsafe fn renameFrom(
     let nname = borrow mut nlast as *mut [u8; 256] as *mut CChar;
     var olen: usize = 0;
     var nlen: usize = 0;
-    var rc = parentForMutation(
-        ostart,
-        oldpath,
-        MOVED,
-        oname,
-        borrow mut odir as *mut *mut vnode,
-        borrow mut olen as *mut usize,
+    var oby = 0 as *mut mount;
+    var nby = 0 as *mut mount;
+    var rc = parentThrough(
+        ostart, oldpath, MOVED, oname, borrow mut odir as *mut *mut vnode, borrow mut olen as *mut usize, mut oby,
     );
     if (rc != 0) {
         return rc;
     }
-    rc = parentForMutation(
-        nstart,
-        newpath,
-        MOVED,
-        nname,
-        borrow mut ndir as *mut *mut vnode,
-        borrow mut nlen as *mut usize,
+    rc = parentThrough(
+        nstart, newpath, MOVED, nname, borrow mut ndir as *mut *mut vnode, borrow mut nlen as *mut usize, mut nby,
     );
     if (rc != 0) {
         vnode_put(odir);
         return rc;
     }
     let ops = opsOf(odir);
-    if (mountOf(odir) != mountOf(ndir)) {
+    if (oby != nby) {
         rc = -EXDEV;
     } else if (Ptr.toBorrow(ops).rename.isNull()) {
         rc = -ENOTSUP;
@@ -670,7 +708,12 @@ unsafe fn renameLocked(
                 }
             }
             if (rc == 0 && replaced != victim) {
+                // A bind that shows only a part may lose the directory. The count is odd from before that until after it,
+                // and `..` there believes no odd one (bind.cee).
+                let step: u64 = if (odir != ndir && kindOf(victim) == VNODE_DIR) 1 else 0;
+                let _ = Ptr.toBorrow(mountOf(odir) as *mount).moves.fetchAddWith(step, Ordering.SequentiallyConsistent);
                 rc = Ptr.toBorrow(opsOf(odir)).rename(odir, oname, olen, victim, ndir, nname, nlen, replaced);
+                let _ = Ptr.toBorrow(mountOf(odir) as *mount).moves.fetchAddWith(step, Ordering.SequentiallyConsistent);
                 if (rc == 0 && !replaced.isNull() &&
                     (kindOf(replaced) == VNODE_DIR || Ptr.toBorrow(replaced as *vnode).nlink == 0)) {
                     markDead(replaced); // as remove_entry: once its last name is gone
@@ -730,8 +773,8 @@ unsafe fn stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32 {
 
 /// Safety: `vn` is live; `out` writable.
 @export("vnode_statfs")
-unsafe fn vnodeStatfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32 {
-    let mnt = mountOf(vn);
+unsafe fn vnodeStatfs(named: *mut vnode, out: *mut vfs_statfs) -> i32 {
+    let mnt = mountOf(vnode_real(named));
     let fs = Ptr.toBorrow(mnt as *mount).fs;
     let _ = memset(out as *mut void, 0, layoutOf<vfs_statfs>().size);
     {
@@ -739,7 +782,7 @@ unsafe fn vnodeStatfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32 {
         o.magic = Ptr.toBorrow(fs as *fs_type).magic;
         o.bsize = PAGE_SIZE;
         o.namelen = VFS_NAME_MAX;
-        o.flags = Ptr.toBorrow(mnt as *mount).flags & MOUNT_RDONLY;
+        o.flags = vfs_mount_opts(mountOf(named)) | (Ptr.toBorrow(mnt as *mount).flags & MOUNT_RDONLY);
     }
     if (!Ptr.toBorrow(fs as *fs_type).statfs.isNull()) {
         return Ptr.toBorrow(fs as *fs_type).statfs(mnt, out);
@@ -795,6 +838,7 @@ unsafe fn readlink(start: *mut vnode, path: *CChar, buf: *mut CChar, len: usize)
     if (rc != 0) {
         return rc;
     }
+    vnode_settle(borrow mut vn as *mut *mut vnode);
     let ops = opsOf(vn);
     if (kindOf(vn) != VNODE_LNK || Ptr.toBorrow(ops).readlink.isNull()) {
         vnode_put(vn);
@@ -876,6 +920,8 @@ unsafe fn link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath:
         vnode_put(target);
         return -EPERM; // a directory has one name: the tree stays a tree
     }
+    let by = mountOf(target);
+    vnode_settle(borrow mut target as *mut *mut vnode);
     var parent = 0 as *mut vnode;
     var last: [u8; 256] = [0; 256];
     let name = borrow mut last as *mut [u8; 256] as *mut CChar;
@@ -892,10 +938,11 @@ unsafe fn link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath:
         rc = if (len == 0) -EEXIST else -EINVAL;
     } else if (kindOf(parent) != VNODE_DIR) {
         rc = -ENOTDIR;
-    } else if (mountOf(parent) != mountOf(target)) {
+    } else if (mountOf(parent) != by) {
         rc = -EXDEV;
     } else {
         rc = mayWriteDir(parent, name as *CChar, len, MADE);
+        vnode_settle(borrow mut parent as *mut *mut vnode);
     }
     if (rc != 0) {
         vnode_put(parent);

@@ -168,7 +168,7 @@ struct lx_pollfd {
 /* A fork-like clone (no CLONE_THREAD): CLONE_VM only with CLONE_VFORK. */
 #define LX_CLONE_FORK_ALLOWED                                                                                \
     (LX_CLONE_VM | LX_CLONE_VFORK | LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_CLEARTID |       \
-     LX_CLONE_CHILD_SETTID)
+     LX_CLONE_CHILD_SETTID | 0x2C020000ull /* CLONE_NEWNS, NEWUTS, NEWIPC, NEWPID (lxns.cee) */)
 #define LX_CLONE_EXIT_SIGCHLD 17u   /* the only exit signal accepted: Linux's SIGCHLD, this kernel's too */
 
 /* --- wait4, signals --- */

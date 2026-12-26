@@ -132,6 +132,8 @@ extern "C" {
     fn sched_yield();
     fn kernel_reboot(cmd: u32);
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
+    fn domain_sees(viewer: u32, id: u32) -> bool;
+    fn pid_meant(number: u32) -> u32;
     fn process_lookup(pid: u32) -> *mut process;
     fn process_group_next(pgid: u32, after: u32) -> *mut process;
     fn process_user_next(ruid: u32, after: u32) -> *mut process;
@@ -726,12 +728,13 @@ unsafe fn alarm(a: *mut syscall_args) -> i64 {
 /// Safety: in a process's thread.
 unsafe fn prioId(which: u32, who: i32) -> Got {
     let named = truncate<u32>(who) as u64;
+    let meant = if (who < 0) named else pid_meant(truncate<u32>(who)) as u64;
     if (which == LX_PRIO_PROCESS) {
-        return Got { rc: 0, value: if (who != 0) named else Ptr.toBorrow(process_current() as *process).pid as u64 };
+        return Got { rc: 0, value: if (who != 0) meant else Ptr.toBorrow(process_current() as *process).pid as u64 };
     }
     if (which == LX_PRIO_PGRP) {
         if (who != 0) {
-            return Got { rc: 0, value: named };
+            return Got { rc: 0, value: meant };
         }
         var pgid: u32 = 0;
         let rc = process_getpgid(0, borrow mut pgid as *mut u32);
@@ -769,7 +772,7 @@ unsafe fn prioNext(which: u32, id: u32, after: u32) -> *mut process {
             return p;
         }
         let found = Ptr.toBorrow(p as *process);
-        if (mine == 0 || found.domain == mine) {
+        if (domain_sees(mine, found.domain)) {
             return p;
         }
         from = found.pid;

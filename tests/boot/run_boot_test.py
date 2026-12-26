@@ -727,6 +727,17 @@ LINUXTEST_MARKERS = [
     r"^lxext: file ok$",
     r"^lxext: refused ok$",
     r"^lxext: ok$",
+    # lxns: binds, pivot_root and namespaces.
+    r"^lxns: binds ok$",
+    r"^lxns: here ok$",
+    r"^lxns: root ok$",
+    r"^lxns: name ok$",
+    r"^lxns: processes ok$",
+    r"^lxns: memory ok$",
+    r"^lxns: files ok$",
+    r"^lxns: join ok$",
+    r"^lxns: refused ok$",
+    r"^lxns: ok$",
 ]
 if USBCD:
     LINUXTEST_MARKERS += [r"^lxext: drive ok$"]

@@ -4,6 +4,7 @@
 
 /// sigcalls.cee's, which no header has.
 extern "C" {
+    fn pid_meant(number: u32) -> u32;
     fn lx_process_lookup(pid: u32) -> *mut process;
 }
 
@@ -87,12 +88,13 @@ struct CpuClock {
     id: u32; // 0 for the caller
 }
 
-fn cpuClock(clk: u32) -> CpuClock {
+/// Safety: in thread context.
+unsafe fn cpuClock(clk: u32) -> CpuClock {
     if (clk == PROCESS_CPUTIME || clk == THREAD_CPUTIME) {
         return CpuClock { known: true, thread: clk == THREAD_CPUTIME, id: 0 };
     }
     let named = clk >> 31 != 0 && (clk & 3) == 2;
-    return CpuClock { known: named, thread: (clk & 4) != 0, id: ~clk >> 3 };
+    return CpuClock { known: named, thread: (clk & 4) != 0, id: pid_meant(~clk >> 3) };
 }
 
 /// `int lx_cpu_clock_time(uint32_t clk, uint64_t *ns)`: what a CPU-time clock reads, -EINVAL for one of no such process
@@ -175,7 +177,7 @@ unsafe fn create(a: *mut syscall_args) -> i64 {
             return -EINVAL as i64;
         }
         if (notify == SIGEV_THREAD_ID) {
-            k.tid = ev[4];
+            k.tid = pid_meant(ev[4]);
             if (k.tid == 0 || process_find_thread(cur, k.tid).isNull()) {
                 return -EINVAL as i64;
             }

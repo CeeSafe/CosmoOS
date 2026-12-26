@@ -3,9 +3,11 @@
  */
 
 #include <kernel/compiler.h>
+#include <kernel/domain_types.h>
 #include <kernel/elf.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
+#include <kernel/lxns_types.h>
 #include <kernel/log.h>
 #include <kernel/object.h>
 #include <kernel/page.h>
@@ -53,6 +55,22 @@ static unsigned g_process_count;
 
 /* --- object type --- */
 
+/* What `p` sees by, given up: its directories first, since one inside a
+ * mount of its namespace holds that mount, and the namespace's last
+ * reference unmounts what only it could see. */
+static void put_view(struct process *p)
+{
+    if (p->cwd_locked)
+        vnode_put(p->cwd_locked);
+    if (p->root)
+        vnode_put(p->root);
+    mountns_put(p->mntns);
+    utsns_put(p->utsns);
+    domain_put(p->domain);
+    domain_put(p->child_domain);
+    domain_put(p->ipcns);
+}
+
 static void process_release(struct kobject *obj)
 {
     struct process *p = container_of(obj, struct process, obj);
@@ -64,21 +82,7 @@ static void process_release(struct kobject *obj)
     if (p->space != NULL)
         vm_space_put(p->space);
     exec_record_put(p->exec_rec);
-    if (p->cwd_locked)
-        vnode_put(p->cwd_locked);
-    if (p->root)
-        vnode_put(p->root);
-    /* After the directories: a cwd or root inside one of this
-     * namespace's mounts holds that mount, and the namespace's last
-     * reference unmounts what only it could see. */
-    if (p->mntns) {
-        mountns_put(p->mntns);
-        p->mntns = NULL;
-    }
-    if (p->utsns) {
-        utsns_put(p->utsns);
-        p->utsns = NULL;
-    }
+    put_view(p);
     if (p->parent)
         process_put(p->parent);
     if (p->pers != NULL && p->pers->release != NULL)
@@ -646,7 +650,7 @@ static void user_thread_main(void *arg)
             /* Linux CLONE_CHILD_SETTID: in the child's own space, before
              * its first instruction. A fault leaves the word unwritten,
              * as Linux does. */
-            uint32_t tid = self->user_tid;
+            uint32_t tid = domain_number(self->proc->domain, self->user_tid);
             (void)copy_to_user(self->set_child_tid, &tid, sizeof(tid));
             self->set_child_tid = 0;
         }
@@ -737,21 +741,7 @@ static void process_unbuild(struct process *p)
     if (p->space)
         vm_space_put(p->space);
     exec_record_put(p->exec_rec);
-    if (p->cwd_locked)
-        vnode_put(p->cwd_locked);
-    if (p->root)
-        vnode_put(p->root);
-    /* After the directories: a cwd or root inside one of this
-     * namespace's mounts holds that mount, and the namespace's last
-     * reference unmounts what only it could see. */
-    if (p->mntns) {
-        mountns_put(p->mntns);
-        p->mntns = NULL;
-    }
-    if (p->utsns) {
-        utsns_put(p->utsns);
-        p->utsns = NULL;
-    }
+    put_view(p);
     if (p->pers != NULL && p->pers->release != NULL)
         p->pers->release(p);
     signal_process_release(p);
@@ -790,6 +780,11 @@ static int process_publish(struct process *p, struct process *parent, const stru
         p->pid = 1;
     } else {
         p->pid = g_next_pid++;
+        int rc = domain_enter(p->domain, p->pid);   /* the first one there is its init */
+        if (rc) {
+            spin_unlock_irqrestore(&g_process_table_lock, s);
+            return rc;
+        }
     }
     /* The group and the session: a child joins its parent's, and a
      * process with no parent -- init, and anything the kernel starts --
@@ -818,6 +813,7 @@ static int process_publish(struct process *p, struct process *parent, const stru
                     }
             }
             if (!ok) {
+                domain_withdraw(p->domain, p->pid);
                 spin_unlock_irqrestore(&g_process_table_lock, s);
                 return -EPERM;
             }
@@ -837,6 +833,7 @@ static void process_unpublish(struct process *p)
     arch_irq_state_t s = spin_lock_irqsave(&g_process_table_lock);
     list_remove(&p->all_link);
     g_process_count--;
+    domain_withdraw(p->domain, p->pid);
     spin_unlock_irqrestore(&g_process_table_lock, s);
 }
 
@@ -939,13 +936,11 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
-    /* The domain: the one the caller allocated, else the parent's.
-     * Entering one is a one-way door -- nothing takes a process back
-     * out. */
+    /* The domain: the one the caller allocated, else where the parent's
+     * children start. Entering one is a one-way door -- nothing takes a
+     * process back out. */
     if (attr && attr->domain)
-        p->domain = attr->domain;
-    else if (parent)
-        p->domain = parent->domain;
+        p->domain = domain_get(attr->domain);
 
     /*
      * The root: the request's, else the parent's. Confinement is
@@ -968,13 +963,18 @@ int process_create_from_images(const struct process_image *exe, const struct pro
      * shares its parent's view of the filesystems unless the spawn
      * asked for a copy, and the copy was taken when it asked.
      */
-    if (attr && attr->mntns) {
+    if (attr && attr->mntns)
         p->mntns = mountns_get(attr->mntns);
-    } else if (parent) {
+    if (parent) {
         arch_irq_state_t ns = spin_lock_irqsave(&parent->lock);
-        p->mntns = mountns_get(parent->mntns);
+        if (p->mntns == NULL)
+            p->mntns = mountns_get(parent->mntns);
+        if (p->domain == 0)
+            p->domain = domain_get(parent->child_domain);
+        p->ipcns = domain_get(parent->ipcns);
         spin_unlock_irqrestore(&parent->lock, ns);
     }
+    p->child_domain = domain_get(p->domain);
 
     /*
      * The syscall filter: everything allowed until one is installed,
@@ -1158,7 +1158,9 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->cred = parent->cred;
     p->rlim = parent->rlim;
     p->nice = parent->nice;
-    p->domain = parent->domain;
+    p->domain = domain_get(parent->child_domain);
+    p->child_domain = domain_get(parent->child_domain);
+    p->ipcns = domain_get(parent->ipcns);
     p->root = parent->root;
     if (p->root)
         vnode_get(p->root);
@@ -1198,6 +1200,8 @@ int process_fork(const struct process_fork_args *a, struct process **out)
     if (p == NULL)
         return -ENOMEM;
     fork_inherit(p, parent);
+    if (a->view)
+        lx_nsset_enter(p, a->view);
 
     int rc = signal_process_init(p);
     if (rc)
@@ -1469,6 +1473,7 @@ void process_exit(int status)
         p->exit_status = status;
     }
     leaving_locked(p, self);
+    bool last = p->nr_live == 0;
     /* Every other thread leaves at its next return to user mode or
      * killable wait: process_kill_pending is true from here. */
     struct thread *t;
@@ -1476,6 +1481,8 @@ void process_exit(int status)
         if (t != self)
             sched_wake(t);
     spin_unlock_irqrestore(&p->lock, s);
+    if (last)
+        domain_end(p);
     trace_gone(self, status);
     thread_exit(status);
 }
@@ -1528,6 +1535,8 @@ void process_thread_exit(int status)
      * this is last rather than inside the critical section.
      */
     thread_clear_tid(self);
+    if (last)
+        domain_end(p);
     trace_gone(self, status);
     thread_exit(status);
 }
@@ -1556,7 +1565,7 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
     t->sig_blocked = cur->sig_blocked;   /* inherited, as on Linux */
     t->proc = p;
     process_get(p);
-    t->user_tid = 0x10000u + t->tid;   /* past every pid, so the two spaces cannot collide */
+    t->user_tid = PROCESS_TID_FIRST + t->tid;   /* past every pid, so the two spaces cannot collide */
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
     if (p->state != PROCESS_RUNNING || p->nr_live >= PROCESS_MAX_THREADS || p->exec_thread != NULL) {
         spin_unlock_irqrestore(&p->lock, s);
@@ -1651,10 +1660,21 @@ bool process_may_signal(const struct process *sender, const struct process *targ
     return sig == 0 || !process_is_init(target) || cred_has(&sender->cred, PRIV_SYS_ADMIN);
 }
 
-/* Table lock held: init if it is alive and not `except`. */
+/* The table entry for `pid`. Table lock held. */
+static struct process *find_locked(pid_t pid)
+{
+    struct process *p;
+    list_for_each_entry(p, &g_processes, all_link)
+        if (p->pid == pid)
+            return p;
+    return NULL;
+}
+
+/* Table lock held: `except`'s init, if it is alive and not `except` itself. */
 static struct process *find_init_locked(struct process *except)
 {
-    struct process *q = g_init;
+    pid_t first = domain_init(except->domain);   /* its domain's, where that has one */
+    struct process *q = first ? find_locked(first) : g_init;
     if (q && q != except && q->state == PROCESS_RUNNING)
         return q;
     return NULL;
@@ -2191,14 +2211,14 @@ int process_fchdir(struct vnode *dir, const char *path)
  * written out three times is a rule that will differ in one of them,
  * and the one that differs is an information leak.
  *
- * A process outside domain 0 sees only its own domain, whatever its
- * credentials say: being root inside a container is not being root over
+ * A process outside domain 0 sees only its own domain and those inside
+ * it (domain.cee), whatever its credentials say: being root inside a container is not being root over
  * the machine. An unprivileged viewer sees only its own real uid's.
  */
 static bool visible_to(const struct process *p, const struct credentials *viewer, uint32_t domain,
                        bool all)
 {
-    if (domain != 0 && p->domain != domain)
+    if (!domain_sees(domain, p->domain))
         return false;   /* another domain: not merely unreadable, invisible */
     return all || p->cred.ruid == viewer->ruid;
 }
@@ -2249,8 +2269,8 @@ unsigned process_info(struct cosmo_procinfo *buf, unsigned count, const struct c
         if (total < count) {
             struct cosmo_procinfo *pi = &buf[total];
             memset(pi, 0, sizeof(*pi));
-            pi->pid = p->pid;
-            pi->ppid = p->parent_pid;
+            pi->pid = domain_number(domain, p->pid);
+            pi->ppid = p->parent ? process_number_in(domain, p->parent) : 0;
             pi->uid = p->cred.euid;
             pi->gid = p->cred.egid;
             pi->state = (uint32_t)p->state;
@@ -2274,28 +2294,6 @@ struct process *process_current(void)
 {
     struct thread *t = raw_this_cpu()->current;   /* identity: the thread is the same on any CPU that runs it */
     return t ? t->proc : NULL;
-}
-
-/*
- * Domains are numbered from 1 and never reused: reusing one would give a
- * second set of processes the identity of a live domain, and wrapping
- * would eventually hand out 0, which is the domain the system boots in
- * and sees everything. Four billion domains is not a number this will
- * reach, which is exactly the reasoning that produces such bugs, so it
- * is refused rather than assumed away.
- */
-int process_domain_alloc(uint32_t *out)
-{
-    static uint32_t next_domain = 1;
-    arch_irq_state_t s = spin_lock_irqsave(&g_process_table_lock);
-    int rc = -ENOSPC;
-    if (next_domain != 0) {
-        *out = next_domain;
-        next_domain = next_domain == UINT32_MAX ? 0 : next_domain + 1;
-        rc = 0;
-    }
-    spin_unlock_irqrestore(&g_process_table_lock, s);
-    return rc;
 }
 
 const struct credentials *cred_current(void)
@@ -2609,21 +2607,10 @@ void process_test_reap_hook(struct process *p)
  * of them is touched anywhere else. That is the whole locking rule.
  */
 
-/* The table entry for `pid` (0: the caller). Table lock held. */
-static struct process *find_locked(pid_t pid)
-{
-    struct process *p;
-    list_for_each_entry(p, &g_processes, all_link)
-        if (p->pid == pid)
-            return p;
-    return NULL;
-}
-
-/* What the caller may look at: its own domain, unless it is domain 0
- * (docs/kernel/security/design.md, "Process domains"). */
+/* What the caller may look at (domain.cee). */
 static bool domain_visible(const struct process *self, const struct process *p)
 {
-    return self == NULL || self->domain == 0 || self->domain == p->domain;
+    return self == NULL || domain_sees(self->domain, p->domain);
 }
 
 int process_getpgid(pid_t pid, pid_t *out)
@@ -2766,6 +2753,7 @@ static bool in_group(const struct process *p, uint32_t pgid) { return p->pgid ==
  * it: setresuid writes it under the process's own, so a walk racing a uid
  * change sees the process under either id. */
 static bool of_user(const struct process *p, uint32_t ruid) { return p->cred.ruid == ruid; }
+static bool in_domain(const struct process *p, uint32_t domain) { return domain_sees(domain, p->domain); }
 
 struct process *process_group_next(pid_t pgid, pid_t after)
 {
@@ -2775,6 +2763,11 @@ struct process *process_group_next(pid_t pgid, pid_t after)
 struct process *process_user_next(uint32_t ruid, pid_t after)
 {
     return process_set_next(of_user, ruid, after);
+}
+
+struct process *process_domain_next(uint32_t domain, pid_t after)
+{
+    return process_set_next(in_domain, domain, after);
 }
 
 /*
@@ -2858,7 +2851,7 @@ void process_notify_parent_event(struct process *p)
     if (parent == NULL)
         return;
     struct signal_info info = { .sig = SIGCHLD, .source = SIGSRC_CHILD, .code = cld,
-                                .sender_pid = p->pid, .sender_uid = cuid, .status = status };
+                                .sender_pid = domain_number(parent->domain, p->pid), .sender_uid = cuid, .status = status };
     signal_send(parent, SIGCHLD, &info);
     waitqueue_wake_all(&parent->child_wq);
     process_put(parent);

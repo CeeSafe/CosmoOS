@@ -57,7 +57,9 @@ extern "C" {
         space: *mut vm_space;
         linux: *mut linux_state;
     }
+    struct mount;
     struct vnode {
+        mnt: *mut mount;
         @cname("type")
         kind: u32;
     }
@@ -119,7 +121,9 @@ extern "C" {
     const LX_SHM_REMAP: u32 = 0o40000;
     const ENOMEM: i32 = 12;
     const EBADF: i32 = 9;
+    const EPERM: i32 = 1;
     const EACCES: i32 = 13;
+    const MOUNT_NOEXEC: u32 = 0x400;
     const EFAULT: i32 = 14;
     const EEXIST: i32 = 17;
     const ENODEV: i32 = 19;
@@ -137,6 +141,8 @@ extern "C" {
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn file_put(f: *mut file);
     fn file_flags(f: *file) -> u32;
+    fn file_named(f: *mut file) -> *mut vnode;
+    fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_put(vn: *mut vnode);
     fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
     fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
@@ -450,6 +456,14 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
         }
         if (shared && !writable) {
             maxprot &= VM_PROT_WRITE ^ NOT;
+        }
+        // What cannot be run by its name cannot be run by a mapping either, now or later (mprotect).
+        if ((vfs_mount_opts(Ptr.toBorrow(file_named(f) as *vnode).mnt) & MOUNT_NOEXEC) != 0) {
+            if ((pr.vprot & VM_PROT_EXEC) != 0) {
+                file_put(f);
+                return -EPERM as i64;
+            }
+            maxprot &= VM_PROT_EXEC ^ NOT;
         }
     }
     // MAP_SHARED|MAP_ANONYMOUS: Linux's shmem, an unnamed file, so the pages stay shared with a fork child -- a

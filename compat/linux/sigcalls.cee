@@ -283,6 +283,12 @@ extern "C" {
     fn process_group_next(pgid: u32, after: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
+    fn domain_sees(viewer: u32, id: u32) -> bool;
+    fn pid_meant(number: u32) -> u32;
+    fn pid_own(number: u32) -> u32;
+    fn process_number_in(viewer: u32, p: *process) -> u32;
+    @cvalue("PROCESS_TID_FIRST")
+    const PROCESS_TID_FIRST: u32 = 0x08000000;
     fn process_lookup(pid: u32) -> *mut process;
     fn process_find_thread(p: *mut process, userTid: u32) -> *mut thread;
     fn process_thread_exit(status: i32); // __noreturn
@@ -586,11 +592,10 @@ unsafe fn sigaltstack(a: *mut syscall_args) -> i64 {
 /// and not a refusal, which would say that the pid is in use (docs/kernel/security/design.md, "Process domains").
 /// Safety: `target` is a referenced process; the calling thread's.
 unsafe fn outside(target: *mut process) -> bool {
-    let mine = Ptr.toBorrow(process_current() as *process).domain;
-    return mine != 0 && Ptr.toBorrow(target as *process).domain != mine;
+    return !domain_sees(Ptr.toBorrow(process_current() as *process).domain, Ptr.toBorrow(target as *process).domain);
 }
 
-/// The process a program names by `pid`, referenced, or null when there is none that it may know of: every Linux call that
+/// The process with the machine's number `pid` (domain.cee: a program's own is `pid_meant`'s to read), referenced, or null when there is none that it may know of: every Linux call that
 /// takes another process's number asks here, not process_lookup.
 /// Safety: the calling thread's; the caller puts the process returned.
 @export("lx_process_lookup")
@@ -622,7 +627,7 @@ unsafe fn sendToProcess(target: *mut process, sig: i32, src: u32) -> i64 {
         source: src,
         faultAddr: 0,
         code: 0,
-        senderPid: c.pid,
+        senderPid: process_number_in(Ptr.toBorrow(target as *process).domain, cur as *process),
         senderUid: c.cred.ruid,
         status: 0,
     };
@@ -676,11 +681,11 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
                 return rc as i64;
             }
         } else {
-            pgid = truncate<u32>(-(pid as i64));
+            pgid = pid_meant(truncate<u32>(-(pid as i64)));
         }
         return killGroup(pgid, sig);
     }
-    let target = lookup(truncate<u32>(pid));
+    let target = lookup(pid_meant(truncate<u32>(pid)));
     if (target.isNull()) {
         return -ESRCH as i64;
     }
@@ -705,7 +710,7 @@ unsafe fn sendToThread(target: *mut process, tid: u32, sig: i32) -> i64 {
     }
     let c = Ptr.toBorrow(cur as *process);
     let info = Info {
-        sig: sig, source: SIGSRC_TKILL, faultAddr: 0, code: 0, senderPid: c.pid, senderUid: c.cred.ruid, status: 0,
+        sig: sig, source: SIGSRC_TKILL, faultAddr: 0, code: 0, senderPid: process_number_in(Ptr.toBorrow(target as *process).domain, cur as *process), senderUid: c.cred.ruid, status: 0,
     };
     return signal_send_thread(t, sig, borrow info as *Info as *signal_info) as i64;
 }
@@ -722,11 +727,11 @@ unsafe fn tgkill(a: *mut syscall_args) -> i64 {
     if (sig != 0 && !validSig(sig)) {
         return -EINVAL as i64;
     }
-    let target = lookup(truncate<u32>(tgid));
+    let target = lookup(pid_meant(truncate<u32>(tgid)));
     if (target.isNull()) {
         return -ESRCH as i64;
     }
-    let rc = sendToThread(target, truncate<u32>(tid), sig);
+    let rc = sendToThread(target, pid_meant(truncate<u32>(tid)), sig);
     process_put(target);
     return rc;
 }
@@ -745,15 +750,15 @@ unsafe fn tkill(a: *mut syscall_args) -> i64 {
         return -EINVAL as i64;
     }
     let cur = process_current();
-    let utid = truncate<u32>(tid); // positive
-    if (utid == Ptr.toBorrow(cur as *process).pid || utid >= 0x10000) {
+    let utid = pid_meant(truncate<u32>(tid)); // positive
+    if (utid == Ptr.toBorrow(cur as *process).pid || utid >= PROCESS_TID_FIRST) {
         return sendToThread(cur, utid, sig);
     }
     let target = lookup(utid); // another process's main thread
     if (target.isNull()) {
         return -ESRCH as i64;
     }
-    let rc = sendToThread(target, truncate<u32>(tid), sig);
+    let rc = sendToThread(target, utid, sig);
     process_put(target);
     return rc;
 }
@@ -762,7 +767,7 @@ unsafe fn tkill(a: *mut syscall_args) -> i64 {
 @export("lx_gettid")
 unsafe fn gettid(a: *mut syscall_args) -> i64 {
     let _ = a;
-    return Ptr.toBorrow(thread_current() as *thread).user_tid as i64;
+    return pid_own(Ptr.toBorrow(thread_current() as *thread).user_tid) as i64;
 }
 
 /// Safety: the dispatcher's.
@@ -770,7 +775,7 @@ unsafe fn gettid(a: *mut syscall_args) -> i64 {
 unsafe fn setTidAddress(a: *mut syscall_args) -> i64 {
     let t = Ptr.toBorrowMut(thread_current());
     t.clear_child_tid = arg(a, 0);
-    return t.user_tid as i64;
+    return pid_own(t.user_tid) as i64;
 }
 
 /// The exit status argument, (int)a[0] & 0xff.

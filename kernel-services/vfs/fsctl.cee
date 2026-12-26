@@ -183,13 +183,22 @@ extern "C" {
         bdev: *mut blkdev;
         flags: u32;
         state: AtomicU32;
+        root: *mut vnode;
+        lock: spinlock_t;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        real: *mut vnode;
     }
     struct mount_ns {
         id: u64;
         mounts: list_node;
+        root_opts: u32;
     }
     struct mount_ns_ref {
         mnt: *mut mount;
+        at: *mut vnode;
+        opts: u32;
         path: [u8; 1024];
         ns_link: list_node;
     }
@@ -315,7 +324,6 @@ extern "C" {
         csum_errors: u32;
         dev: [u8; 16];
     }
-    struct vnode;
     /// vfs.h's character device operations, the members this device sets.
     struct chrdev_ops {
         open: extern "C" fn(*mut vnode, *mut file) -> i32;
@@ -329,9 +337,12 @@ extern "C" {
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn memchr(p: *void, c: i32, n: usize) -> *mut void;
     fn strlen(s: *CChar) -> usize;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
     fn cred_current() -> *credentials;
     fn mountns_current() -> *mut mount_ns;
+    fn mountns_root(ns: *mount_ns) -> *mut mount;
+    fn vfs_bind_source(mnt: *mut mount) -> *CChar;
     fn vfs_mount_count() -> u32;
     fn vfs_mount_acquire(id: u64, out: *mut *mut mount) -> i32;
     fn vfs_mount_release(mnt: *mut mount);
@@ -360,6 +371,9 @@ extern "C" {
     const PRIV_SYS_ADMIN: u32 = 2;
     const CRED_ROOT_UID: u32 = 0;
     const MOUNT_RDONLY: u32 = 1;
+    const MOUNT_NOSUID: u32 = 0x100;
+    const MOUNT_NODEV: u32 = 0x200;
+    const MOUNT_NOEXEC: u32 = 0x400;
     const MOUNT_STATE_DEGRADED: u32 = 1;
     const COSMOFS_CHECK_REPAIR: u32 = 1;
     const COSMOFS_CHECK_BOOT: u32 = 4;
@@ -603,7 +617,7 @@ unsafe fn list(o: *mut u8) -> i64 {
     mutex_lock(table);
     let ns = mountns_current();
     let nsId = Ptr.toBorrow(ns as *mount_ns).id;
-    let root = g_root_mount;
+    let root = mountns_root(ns as *mount_ns);
     if (!root.isNull()) {
         total += 1;
         if (n < want) {
@@ -676,61 +690,145 @@ unsafe fn moPath(o: borrow mut MountsOut, s: *CChar) {
     }
 }
 
-/// One line, whole or not at all: a line that does not fit is taken back, and `over` stays set so no later line is
-/// written either.
-/// Safety: `mnt` is a live mount; `path` NUL-terminated; as moPut.
-unsafe fn mountsLine(o: borrow mut MountsOut, mnt: *mount, path: *CChar) {
-    let start = o.len;
-    let m = Ptr.toBorrow(mnt);
-    let fsName = Ptr.toBorrow(m.fs as *fs_type).name;
-    if (!m.bdev.isNull()) {
-        moStr(o, "/dev/\0".ptr as *CChar);
-        moStr(o, (m.bdev as *u8).add(offsetOf<blkdev>(name)) as *CChar);
+/// A mount as a namespace has it: where, what is refused through it, and the number of the mount it is on (0: none).
+struct Shown {
+    mnt: *mut mount;
+    path: *CChar;
+    opts: u32;
+    on: u64;
+}
+
+/// Safety: g_mount_list_lock held; `r` is a ref of a visible namespace, or null for the system's root in `ns`.
+unsafe fn shown(ns: *mount_ns, mnt: *mut mount, r: *mut mount_ns_ref) -> Shown {
+    var w = Shown { mnt: mnt, path: "/\0".ptr as *CChar, opts: 0, on: 0 };
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t; // which both may change under
+    let s = spin_lock_irqsave(lock);
+    if (r.isNull()) {
+        w.opts = Ptr.toBorrow(ns).root_opts;
     } else {
-        moStr(o, fsName);
+        let f = Ptr.toBorrow(r as *mount_ns_ref);
+        w.opts = f.opts;
+        w.on = if (f.at.isNull()) 0 else Ptr.toBorrow(Ptr.toBorrow(f.at as *vnode).mnt as *mount).id;
     }
+    spin_unlock_irqrestore(lock, s);
+    if (!r.isNull() && mnt != mountns_root(ns)) {
+        w.path = pathOf(r);
+    }
+    return w;
+}
+
+/// The number, in decimal.
+/// Safety: as moPut.
+unsafe fn moNumber(o: borrow mut MountsOut, v: u64) {
+    var digits = [0u8; 20];
+    var w = TextWriter.create(mut digits[..]);
+    w.decimal(v);
+    let n = w.wanted();
+    moPut(o, borrow digits as *[u8; 20] as *u8, n);
+}
+
+/// What Linux calls a filesystem that has another name here.
+/// Safety: `s` is NUL-terminated.
+unsafe fn moFsName(o: borrow mut MountsOut, s: *CChar) {
+    moStr(o, if (strcmp(s, "procfs\0".ptr as *CChar) == 0) "proc\0".ptr as *CChar
+        else if (strcmp(s, "ramfs\0".ptr as *CChar) == 0) "tmpfs\0".ptr as *CChar
+        else s);
+}
+
+/// One line, whole or not at all: a line that does not fit is taken back, and `over` stays set so no later line is
+/// written either. A bind's shows the filesystem it is of. With `info` it is /proc/PID/mountinfo's, with the mount's
+/// number, that of the mount it is on, its device's as stat gives it, and which directory of the filesystem it shows.
+/// Safety: g_mount_list_lock held; as moPut.
+unsafe fn mountsLine(o: borrow mut MountsOut, w: borrow Shown, info: bool) {
+    let start = o.len;
+    let top = Ptr.toBorrow(w.mnt as *mount).root;
+    let real = if (top.isNull()) top else Ptr.toBorrow(top as *vnode).real;
+    let m = Ptr.toBorrow((if (real.isNull()) w.mnt else Ptr.toBorrow(real as *vnode).mnt) as *mount);
+    let fsName = Ptr.toBorrow(m.fs as *fs_type).name;
+    if (info) {
+        moNumber(o, Ptr.toBorrow(w.mnt as *mount).id);
+        moStr(o, " \0".ptr as *CChar);
+        moNumber(o, w.on);
+        moStr(o, " 0:\0".ptr as *CChar);
+        moNumber(o, m.id);
+        moStr(o, " \0".ptr as *CChar);
+        moPath(o, vfs_bind_source(w.mnt));
+        moStr(o, " \0".ptr as *CChar);
+    } else {
+        moSource(o, m.bdev, fsName);
+        moStr(o, " \0".ptr as *CChar);
+    }
+    moPath(o, w.path);
     moStr(o, " \0".ptr as *CChar);
-    moPath(o, path);
-    moStr(o, " \0".ptr as *CChar);
-    moStr(o, fsName);
-    moStr(o, (if ((m.flags & MOUNT_RDONLY) != 0) " ro\0" else " rw\0").ptr as *CChar);
+    if (!info) {
+        moStr(o, fsName);
+        moStr(o, " \0".ptr as *CChar);
+    }
+    moStr(o, (if (((m.flags | w.opts) & MOUNT_RDONLY) != 0) "ro\0" else "rw\0").ptr as *CChar);
+    moStr(o, (if ((w.opts & MOUNT_NOSUID) != 0) ",nosuid\0" else "\0").ptr as *CChar);
+    moStr(o, (if ((w.opts & MOUNT_NODEV) != 0) ",nodev\0" else "\0").ptr as *CChar);
+    moStr(o, (if ((w.opts & MOUNT_NOEXEC) != 0) ",noexec\0" else "\0").ptr as *CChar);
+    if (info) {
+        moStr(o, " - \0".ptr as *CChar);
+        moFsName(o, fsName);
+        moStr(o, " \0".ptr as *CChar);
+        moSource(o, m.bdev, fsName);
+        moStr(o, (if ((m.flags & MOUNT_RDONLY) != 0) " ro\0" else " rw\0").ptr as *CChar);
+    }
     if ((m.state.loadWith(LoadOrdering.Relaxed) & MOUNT_STATE_DEGRADED) != 0) {
         moStr(o, ",degraded\0".ptr as *CChar);
     }
-    moStr(o, " 0 0\n\0".ptr as *CChar);
+    moStr(o, (if (info) "\n\0" else " 0 0\n\0").ptr as *CChar);
     if (o.over) {
         o.len = start;
     }
 }
 
-/// The walk the listing makes, printed as /proc/mounts (vfs.h). A line that does not fit is left out whole, and so is
-/// every line after it. Under g_mount_list_lock alone: procfs calls this from its lookup, holding the directory's
-/// vnode lock, and g_mounts_lock is taken before vnode locks (vfs_internal.h).
-/// Safety: `out` holds `n` bytes.
+/// What is mounted: the device, or the filesystem's name where there is none.
+/// Safety: `bdev` is null or live; `fsName` NUL-terminated; as moPut.
+unsafe fn moSource(o: borrow mut MountsOut, bdev: *mut blkdev, fsName: *CChar) {
+    if (!bdev.isNull()) {
+        moStr(o, "/dev/\0".ptr as *CChar);
+        moStr(o, (bdev as *u8).add(offsetOf<blkdev>(name)) as *CChar);
+    } else {
+        moStr(o, fsName);
+    }
+}
+
+/// The walk the listing makes, printed as /proc/mounts or, with `info`, /proc/PID/mountinfo (vfs.h). A line that does
+/// not fit is left out whole, and so is every line after it. Under g_mount_list_lock alone: procfs calls this from its
+/// lookup, holding the directory's vnode lock, and g_mounts_lock is taken before vnode locks (vfs_internal.h).
+/// Safety: `out` holds `n` bytes; `ns` is a namespace that lives through the call, or null for the caller's.
 @export("vfs_mounts_render")
-unsafe fn mountsRender(out: *mut CChar, n: usize) -> i32 {
+unsafe fn mountsRender(ns: *mut mount_ns, info: bool, out: *mut CChar, n: usize) -> i32 {
     var o = MountsOut { buf: out as *mut u8, n: n, len: 0, over: n == 0 };
     let lock = borrow mut g_mount_list_lock as *mut spinlock_t;
-    spin_lock(lock);
-    let ns = mountns_current();
-    let root = g_root_mount;
-    if (!root.isNull()) {
-        mountsLine(mut o, root as *mount, "/\0".ptr as *CChar);
-    }
-    let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node;
-    var node = List.first(head as *list_node);
+    let listed = spin_lock_irqsave(lock); // procfs holds a process's lock, which interrupts take
+    let of = Ptr.toBorrowMut(if (ns.isNull()) mountns_current() else ns);
+    let root = mountns_root(of as *mount_ns);
+    let head = borrow mut of.mounts as *mut list_node as *list_node;
+    var rootRef = 0 as *mut mount_ns_ref;
+    var node = List.first(head);
     while (!node.isNull()) {
-        if (o.over) {
-            break;
+        if (Ptr.toBorrow(refOf(node) as *mount_ns_ref).mnt == root) {
+            rootRef = refOf(node);
         }
-        let r = refOf(node);
-        let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
-        if (mnt != root) {
-            mountsLine(mut o, mnt as *mount, pathOf(r));
-        }
-        node = List.next(head as *list_node, node);
+        node = List.next(head, node);
     }
-    spin_unlock(lock);
+    if (!root.isNull()) {
+        let w = shown(of as *mount_ns, root, rootRef);
+        mountsLine(mut o, borrow w, info);
+    }
+    node = List.first(head);
+    while (!node.isNull() && !o.over) {
+        let r = refOf(node);
+        if (r != rootRef) {
+            let w = shown(of as *mount_ns, Ptr.toBorrow(r as *mount_ns_ref).mnt, r);
+            mountsLine(mut o, borrow w, info);
+        }
+        node = List.next(head, node);
+    }
+    spin_unlock_irqrestore(lock, listed);
     if (n > 0) {
         let end = Ptr.toBorrowMut(o.buf.add(o.len));
         *end = 0;

@@ -3,6 +3,9 @@
 
 /// sigcalls.cee's, which no header has.
 extern "C" {
+    fn pid_meant(number: u32) -> u32;
+    fn pid_own(number: u32) -> u32;
+    fn pid_shown(pid: u32) -> u32;
     fn lx_process_lookup(pid: u32) -> *mut process;
 }
 
@@ -81,6 +84,9 @@ const SEIZE: u32 = 0x4206;
 const INTERRUPT: u32 = 0x4207;
 const LISTEN: u32 = 0x4208;
 const GET_SYSCALL_INFO: u32 = 0x420e;
+
+/// The first number of a thread that is not its process's first (process.h).
+const PROCESS_TID_FIRST: u32 = 0x08000000;
 
 /// ptrace.cee's ways to go on.
 const GO: u32 = 0;
@@ -410,7 +416,7 @@ unsafe fn signalInfo(user: u64, now: borrow Stop) -> i64 {
     } else {
         si[0] = sig;
         si[2] = now.code;
-        si[4] = Ptr.toBorrow(process_current() as *process).pid;
+        si[4] = pid_own(Ptr.toBorrow(process_current() as *process).pid);
     }
     return give(user, borrow si as *[u32; 32] as *void, 128);
 }
@@ -429,7 +435,7 @@ unsafe fn setSignalInfo(tid: u32, user: u64) -> i64 {
 /// The process that has thread `tid`, held, or null. A first thread has its process's number.
 /// Safety: in a system call.
 unsafe fn processOf(tid: u32) -> *mut process {
-    if (tid < 0x10000) {
+    if (tid < PROCESS_TID_FIRST) {
         return lx_process_lookup(tid);
     }
     match (KernelHeap {}.allocate(Layout { size: 4096, align: 8 })) {
@@ -473,7 +479,7 @@ unsafe fn attach(tid: u32, seized: bool, options: u64) -> i64 {
 unsafe fn ptrace(a: *mut syscall_args) -> i64 {
     let args = Ptr.toBorrow(a as *syscall_args);
     let wide = args.a[0];
-    let tid = truncate<u32>(args.a[1]);
+    let tid = pid_meant(truncate<u32>(args.a[1]));
     let address = args.a[2];
     let data = args.a[3];
     if (wide > 0xffff) {
@@ -533,6 +539,7 @@ unsafe fn ptrace(a: *mut syscall_args) -> i64 {
         let word = if (now.code >> 8 == EVENT_EXIT) truncate<u32>(
             lx_wait_status(truncate<i32>(truncate<u32>(now.message))),
         ) as u64
+            else if (now.code >> 8 >= 1 && now.code >> 8 <= 4) pid_shown(truncate<u32>(now.message)) as u64 // a new thread's
             else now.message;
         return give(data, borrow word as *u64 as *void, 8);
     } else if (request == GETSIGINFO) {
@@ -581,7 +588,7 @@ unsafe fn fill(s: borrow mut Side) -> i32 {
 /// Safety: the dispatcher's.
 unsafe fn transfer(a: *mut syscall_args, write: bool) -> i64 {
     let args = Ptr.toBorrow(a as *syscall_args);
-    let tid = truncate<u32>(args.a[0]);
+    let tid = pid_meant(truncate<u32>(args.a[0]));
     if (args.a[5] != 0 || args.a[2] > MOST_VECTORS || args.a[4] > MOST_VECTORS) {
         return -EINVAL as i64;
     }

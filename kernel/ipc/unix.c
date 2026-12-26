@@ -446,6 +446,7 @@ static int unix_resolve(const struct unix_addr *a, struct unix_sock **out)
             vnode_put(key);
             return rc;
         }
+        vnode_settle(&key);
     }
     arch_irq_state_t st = spin_lock_irqsave(&g_reg_lock);
     struct unix_sock *u = reg_find_locked(key, a);

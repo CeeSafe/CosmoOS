@@ -63,7 +63,7 @@ extern "C" {
     fn mountns_initial() -> *mut mount_ns;
     fn mountns_create(parent: *mut mount_ns, out: *mut *mut mount_ns) -> i32;
     fn mountns_put(ns: *mut mount_ns);
-    fn mountns_sees(ns: *mount_ns, mnt: *mount) -> bool;
+    fn mountns_sees(ns: *mut mount_ns, mnt: *mut mount) -> bool;
     fn cpu_count() -> u32;
     fn clock_now_ns() -> u64;
     fn sched_yield();
@@ -841,7 +841,7 @@ unsafe fn selftestVfsMountPin(reason: *mut *CChar) -> bool {
     if (!(mountns_create(mountns_initial(), borrow mut racer as *mut *mut mount_ns) == 0)) {
         return failed(reason, "check failed: mountns_create(mountns_initial(), &racer) == 0 at line 801\0");
     }
-    if (!(mountns_sees(racer as *mount_ns, m as *mount))) {
+    if (!(mountns_sees(racer, m))) {
         return failed(reason, "check failed: mountns_sees(racer, m) at line 804\0");
     }
     if (!(!pinDone())) {
@@ -863,7 +863,7 @@ unsafe fn selftestVfsMountPin(reason: *mut *CChar) -> bool {
     if (!(vfs_mount_count() == mountsBefore)) {
         return failed(reason, "check failed: vfs_mount_count() == mounts_before at line 823\0");
     }
-    if (!(mountns_sees(racer as *mount_ns, m as *mount))) {
+    if (!(mountns_sees(racer, m))) {
         return failed(reason, "check failed: mountns_sees(racer, m) at line 826\0");
     }
     if (!(vfs_mount_acquire(pinId, op) == -ENOENT)) { // not ours any more

@@ -1,0 +1,299 @@
+// lxns.cee - The Linux personality's namespaces: unshare, setns and clone's CLONE_NEW* (docs/compat/linux/design.md,
+// "Namespaces"), in CeeSafe. What each kind is lives with what it divides: mounts in mountns.cee, the host name in
+// utsns.cee, processes in domain.cee and System V shared memory in shm.cee; nsfs.cee makes files of them.
+//
+// They belong to a process here, not to a thread as on Linux: a process with more than one thread has to start another
+// to leave them, and is told -EINVAL. Making or joining one needs CAP_SYS_ADMIN, as on Linux outside a user namespace,
+// of which this system has only the machine's own.
+
+@header(
+    "kernel/cred.h", "kernel/domain_types.h", "kernel/errno.h", "kernel/handle.h", "kernel/mountns.h",
+    "kernel/nsfs_types.h", "kernel/object.h", "kernel/process.h", "kernel/spinlock.h", "kernel/syscall.h",
+    "kernel/utsns.h", "kernel/vfs.h",
+)
+extern "C" {
+    struct syscall_args {
+        a: [u64; 6];
+    }
+    struct mount_ns;
+    struct uts_ns;
+    struct handle_table;
+    struct file {
+        vn: *mut vnode;
+    }
+    struct mount {
+        root: *mut vnode;
+    }
+    struct vnode;
+    struct process {
+        lock: spinlock_t;
+        handles: handle_table;
+        nr_live: u32;
+        mntns: *mut mount_ns;
+        utsns: *mut uts_ns;
+        domain: u32;
+        child_domain: u32;
+        ipcns: u32;
+        root: *mut vnode;
+        chrooted_since_exec: bool;
+    }
+    fn process_current() -> *mut process;
+    fn process_fchdir(dir: *mut vnode, path: *CChar) -> i32;
+    fn mountns_current() -> *mut mount_ns;
+    fn mountns_create(parent: *mut mount_ns, out: *mut *mut mount_ns) -> i32;
+    fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
+    fn mountns_put(ns: *mut mount_ns);
+    fn utsns_current() -> *mut uts_ns;
+    fn utsns_create(parent: *mut uts_ns, out: *mut *mut uts_ns) -> i32;
+    fn utsns_get(ns: *mut uts_ns) -> *mut uts_ns;
+    fn utsns_put(ns: *mut uts_ns);
+    fn domain_alloc(parent: u32, numbered: bool, out: *mut u32) -> i32;
+    fn domain_get(id: u32) -> u32;
+    fn domain_put(id: u32);
+    fn domain_sees(viewer: u32, id: u32) -> bool;
+    fn nsfs_of(vn: *mut vnode, out: *mut u64) -> bool;
+    fn vfs_root() -> *mut vnode;
+    fn vnode_put(vn: *mut vnode);
+    fn handle_lookup(t: *mut handle_table, h: i32, need: u32) -> *mut kobject;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    @cvalue("PRIV_SYS_ADMIN")
+    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("PRIV_MOUNT")
+    const PRIV_MOUNT: u32 = 1;
+    @cvalue("EBADF")
+    const EBADF: i32 = 9;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EPERM")
+    const EPERM: i32 = 1;
+}
+
+extern "C" {
+    fn cred_use(privilege: u32, what: *CChar, on: *CChar) -> bool;
+}
+
+const FS: u64 = 0x00000200; // CLONE_FS, CLONE_FILES and CLONE_SYSVSEM: nothing that only one thread has
+const FILES: u64 = 0x00000400;
+const SYSVSEM: u64 = 0x00040000;
+const MNT: u64 = 0x00020000;
+const UTS: u64 = 0x04000000;
+const IPC: u64 = 0x08000000;
+const PID: u64 = 0x20000000;
+const KINDS: u64 = MNT | UTS | IPC | PID;
+
+/// Namespaces to enter, those of `kinds`, with a reference on each: a child's (process_fork_args.view), or the
+/// caller's own next. Outside this file it is five words.
+struct Set {
+    kinds: u64;
+    mnt: *mut mount_ns;
+    uts: *mut uts_ns;
+    pid: u32;
+    ipc: u32;
+}
+
+/// Nothing new.
+fn none() -> Set => Set { kinds: 0, mnt: 0 as *mut mount_ns, uts: 0 as *mut uts_ns, pid: 0, ipc: 0 };
+
+/// New ones of `flags`' kinds, copies of the caller's: 0 and `words`, or the errno and nothing.
+/// Safety: in a process's thread; `words` is a Set's room.
+@export("lx_nsset_make")
+unsafe fn make(flags: u64, words: *mut u64) -> i32 {
+    let out = words as *mut Set;
+    var set = none();
+    set.kinds = flags & KINDS;
+    out.write(none());
+    if (set.kinds == 0) {
+        return 0;
+    }
+    if (!cred_use(PRIV_SYS_ADMIN, "namespaces\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM;
+    }
+    let me = Ptr.toBorrow(process_current() as *process);
+    var rc: i32 = 0;
+    if ((flags & PID) != 0) {
+        // Its children's would have to be inside its own twice over: Linux says the same.
+        rc = if (me.child_domain != me.domain) -EINVAL else domain_alloc(me.domain, true, borrow mut set.pid as *mut u32);
+    }
+    if (rc == 0 && (flags & IPC) != 0) {
+        rc = domain_alloc(0, false, borrow mut set.ipc as *mut u32);
+    }
+    if (rc == 0 && (flags & UTS) != 0) {
+        rc = utsns_create(utsns_current(), borrow mut set.uts as *mut *mut uts_ns);
+    }
+    if (rc == 0 && (flags & MNT) != 0) {
+        rc = mountns_create(mountns_current(), borrow mut set.mnt as *mut *mut mount_ns);
+    }
+    if (rc != 0) {
+        drop_(borrow set as *Set as *u64);
+        return rc;
+    }
+    out.write(set);
+    return 0;
+}
+
+/// Safety: the caller gives up the references of `words`, a Set; it may sleep.
+@export("lx_nsset_drop")
+unsafe fn drop_(words: *u64) {
+    let x = Ptr.toBorrow(words as *Set);
+    mountns_put(x.mnt);
+    utsns_put(x.uts);
+    domain_put(x.pid);
+    domain_put(x.ipc);
+}
+
+/// `p`, a child that nothing else knows of yet, starts in the namespaces of `words`, a Set.
+/// Safety: `p` is being made by the caller; `words` stay the caller's.
+@export("lx_nsset_enter")
+unsafe fn enter(p: *mut process, words: *u64) {
+    let new = Ptr.toBorrow(words as *Set);
+    let x = Ptr.toBorrowMut(p);
+    if ((new.kinds & MNT) != 0) {
+        mountns_put(x.mntns); // its parent holds it too
+        x.mntns = mountns_get(new.mnt);
+    }
+    if ((new.kinds & UTS) != 0) {
+        utsns_put(x.utsns);
+        x.utsns = utsns_get(new.uts);
+    }
+    if ((new.kinds & PID) != 0) {
+        domain_put(x.domain);
+        domain_put(x.child_domain);
+        x.domain = domain_get(new.pid);
+        x.child_domain = domain_get(new.pid);
+    }
+    if ((new.kinds & IPC) != 0) {
+        domain_put(x.ipcns);
+        x.ipcns = domain_get(new.ipc);
+    }
+}
+
+/// The caller's own process takes `set`'s, whose references become its own. Its number stays what it is: a PID
+/// namespace is its children's.
+/// Safety: the caller is its process's one thread.
+unsafe fn take(set: borrow mut Set) {
+    let x = Ptr.toBorrowMut(process_current());
+    let lock = borrow mut x.lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    if ((set.kinds & MNT) != 0) {
+        let old = x.mntns;
+        x.mntns = set.mnt;
+        set.mnt = old;
+    }
+    if ((set.kinds & UTS) != 0) {
+        let old = x.utsns;
+        x.utsns = set.uts;
+        set.uts = old;
+    }
+    if ((set.kinds & PID) != 0) {
+        let old = x.child_domain;
+        x.child_domain = set.pid;
+        set.pid = old;
+    }
+    if ((set.kinds & IPC) != 0) {
+        let old = x.ipcns;
+        x.ipcns = set.ipc;
+        set.ipc = old;
+    }
+    spin_unlock_irqrestore(lock, s);
+    drop_(borrow *set as *Set as *u64);
+}
+
+/// Whether the caller is its process's only thread, which alone can change what the process sees by.
+/// Safety: in a process's thread.
+unsafe fn alone() -> bool =>
+    Ptr.toBorrow(borrow Ptr.toBorrow(process_current() as *process).nr_live as *u32 as *AtomicU32).load() == 1;
+
+/// unshare(flags): namespaces of its own from here on, and a PID namespace for its children.
+/// Safety: the dispatcher's.
+@export("lx_unshare")
+unsafe fn unshare(a: *mut syscall_args) -> i64 {
+    let flags = Ptr.toBorrow(a as *syscall_args).a[0];
+    if ((flags & ~(KINDS | FS | FILES | SYSVSEM)) != 0) {
+        return -EINVAL as i64; // a user, a network or a cgroup namespace among them: not made yet
+    }
+    if ((flags & (KINDS | FS | FILES)) != 0 && !alone()) {
+        return -EINVAL as i64;
+    }
+    var set = none();
+    let rc = make(flags, borrow mut set as *mut Set as *mut u64);
+    if (rc == 0) {
+        take(mut set);
+    }
+    return rc as i64;
+}
+
+/// setns(fd, kind): the namespace that `fd` is a file of (nsfs.cee) becomes the caller's; `kind` 0 takes any.
+/// Safety: the dispatcher's.
+@export("lx_setns")
+unsafe fn setns(a: *mut syscall_args) -> i64 {
+    let args = Ptr.toBorrow(a as *syscall_args);
+    let wanted = truncate<u32>(args.a[1]);
+    let me = Ptr.toBorrowMut(process_current());
+    let obj = handle_lookup(borrow mut me.handles as *mut handle_table, truncate<i32>(args.a[0]), 0);
+    if (obj.isNull()) {
+        return -EBADF as i64;
+    }
+    let f = file_from_kobject(obj);
+    var held = [0u64; 3]; // its kind, number and address
+    var rc: i32 = -EINVAL;
+    if (!f.isNull() && nsfs_of(Ptr.toBorrow(f as *file).vn, borrow mut held as *mut [u64; 3] as *mut u64) &&
+        (wanted == 0 || wanted as u64 == held[0])) {
+        rc = join(held[0], truncate<u32>(held[1]), held[2] as usize as *mut void);
+    }
+    kobject_put(obj);
+    return rc as i64;
+}
+
+/// Safety: as lx_setns; the namespace, `id` or `ptr`, is held by the file.
+unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
+    if (!cred_use(PRIV_SYS_ADMIN, "setns\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM;
+    }
+    if (kind == 0x10000000) {
+        return -EINVAL; // the user namespace that it is in, as Linux answers
+    }
+    // A mount namespace is entered at its root: a way out of a chroot, for whoever may make one.
+    if (kind == MNT && !cred_use(PRIV_MOUNT, "setns\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM;
+    }
+    if (kind == PID && !domain_sees(Ptr.toBorrow(process_current() as *process).domain, id)) {
+        return -EINVAL; // only its own or one inside it
+    }
+    if (!alone()) {
+        return -EINVAL;
+    }
+    var set = none();
+    set.kinds = kind & KINDS; // the machine's one network and cgroup namespace: there already
+    if (kind == MNT) {
+        set.mnt = mountns_get(ptr as *mut mount_ns);
+    } else if (kind == UTS) {
+        set.uts = utsns_get(ptr as *mut uts_ns);
+    } else if (kind == PID) {
+        set.pid = domain_get(id);
+    } else if (kind == IPC) {
+        set.ipc = domain_get(id);
+    }
+    if (kind != MNT) {
+        take(mut set);
+        return 0;
+    }
+    // Its directories are in the other's tree from here: both are that one's root. What it leaves is put after them,
+    // since its last holder unmounts what only it could see.
+    let x = Ptr.toBorrowMut(process_current());
+    let _ = mountns_get(x.mntns);
+    let left = x.mntns;
+    take(mut set);
+    let s = spin_lock_irqsave(borrow mut x.lock as *mut spinlock_t);
+    let old = x.root;
+    x.root = 0 as *mut vnode;
+    x.chrooted_since_exec = true; // the name that it was started by is one in the other namespace
+    spin_unlock_irqrestore(borrow mut x.lock as *mut spinlock_t, s);
+    if (!old.isNull()) {
+        vnode_put(old);
+    }
+    let top = vfs_root();
+    let rc = process_fchdir(top, "/\0".ptr as *CChar);
+    vnode_put(top);
+    mountns_put(left);
+    return rc;
+}

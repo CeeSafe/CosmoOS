@@ -1,8 +1,8 @@
 /*
- * test_mountns.c - Mount namespaces (kernel-services/vfs/mountns.c) on the host: roadmap 2.0 SA7. A digest recorded
- * from the C over random histories: mounts made and seen by some namespaces, namespaces copied from one another while
+ * test_mountns.c - Mount namespaces (kernel-services/vfs/mountns.cee) on the host: roadmap 2.0 SA7. A digest over
+ * random histories: mounts made and seen by some namespaces, namespaces copied from one another while
  * the allocator fails part-way, references taken and dropped until a namespace dies and takes the mounts only it could
- * see with it, newest first, and visibility asked of every pair. Every lock taken and released, every mount detached
+ * see with it, newest first, mounts moved and lifted in one namespace, and visibility and place asked of every pair. Every lock taken and released, every mount detached
  * and orphaned, every result, and each namespace's view and each mount's viewers, in order, are in the digest; every
  * reference allocated is given back.
  */
@@ -24,8 +24,9 @@ void *calloc(size_t n, size_t size);
 void free(void *p);
 int printf(const char *fmt, ...);
 
-/* The digest of the C (mountns.c, 2026-11-07), which the CeeSafe port gives. */
-#define MOUNTNS_DIGEST 0x20d2c61ff98c5c64ull
+/* Recorded 2026-12-24, when a mount's place became each namespace's own; until then it was the digest of the C.
+ * With what is refused through a mount in its ref, eight bytes more, it is this one and nothing else (0x6688d49971dc5fd4). */
+#define MOUNTNS_DIGEST 0x213952a115b6613cull
 #define ROUNDS 6000u
 #define SEED 0x3A7C0FFEE2026117ull
 #define NMOUNTS 24u
@@ -33,6 +34,8 @@ int printf(const char *fmt, ...);
 #define NNS 12u
 
 static uint64_t g_rng, g_digest;
+
+struct mount_ns *mountns_of_file(struct vnode *vn) { (void)vn; return NULL; }   /* nsfs.cee's; test_vfs has some */
 
 static uint64_t next(void)
 {
@@ -101,6 +104,7 @@ void kfree(void *p)
 /* ---- the mount table, the mountpoints and their locks ---- */
 
 struct mutex g_mounts_lock;
+spinlock_t g_mount_list_lock;
 struct list_node g_mounts;
 struct mount *g_root_mount;
 
@@ -145,7 +149,37 @@ static unsigned mount_index(struct mount *mnt)
     return (unsigned)(mnt - g_mnt);
 }
 
-void vfs_mount_detach(struct mount *mnt)
+static int g_vn_refs[NVNODES];
+
+void kobject_get(struct kobject *obj) { g_vn_refs[(struct vnode *)obj - g_vn]++; }   /* vnode_get's */
+
+void vnode_put(struct vnode *vn)
+{
+    EXPECT(--g_vn_refs[vn - g_vn] >= 0);
+}
+
+/* The vnode cache: a file system that makes its nodes anew has none there, until something is mounted on one. */
+static LIST_HEAD(g_cache);
+
+struct vnode *vnode_lookup_cached(struct mount *mnt, uint64_t ino)
+{
+    (void)mnt, (void)ino;
+    return NULL;
+}
+
+void vnode_hash_insert(struct vnode *vn)
+{
+    EXPECT(list_empty(&vn->hash_link));
+    list_push_back(&g_cache, &vn->hash_link);
+}
+
+void mountns_place(struct mount_ns_ref *r, struct vnode *at, bool fresh);
+struct vnode *mountns_lift(struct mount_ns_ref *r);
+struct vnode *mountns_below(struct mount *mnt, struct mount_ns *ns);
+struct mount *mountns_covering(struct vnode *vn, struct mount_ns *ns);
+struct mount_ns_ref *mountns_ref(struct mount_ns *ns, struct mount *mnt);
+
+void vfs_mount_unlist(struct mount *mnt)
 {
     unsigned i = mount_index(mnt);
     EXPECT(g_held[0] && g_mnt_live[i] && mnt != g_root_mount);
@@ -189,7 +223,6 @@ static void make_mount(void)
         return;
     struct mount *mnt = &g_mnt[i];
     memset(mnt, 0, sizeof(*mnt));
-    mnt->mountpoint = &g_vn[pick(NVNODES)];
     list_init(&mnt->ns_refs);
     list_push_back(&g_mounts, &mnt->link);
     g_mnt_live[i] = true;
@@ -204,8 +237,13 @@ static void make_mount(void)
         for (unsigned c = 0; c < len; c++)
             ref->path[c] = (char)('a' + pick(26));
         ref->path[0] = '/';
-        list_push_back(&mnt->ns_refs, &ref->mnt_link);
+        struct vnode *at = pick(8) == 0 ? NULL : &g_vn[pick(NVNODES)];
+        if (at != NULL)
+            vnode_get(at);
+        mutex_lock(&g_mounts_lock);
+        mountns_place(ref, at, true);
         list_push_back(&ref->ns->mounts, &ref->ns_link);
+        mutex_unlock(&g_mounts_lock);
         note(9, holders[h]);
     }
 }
@@ -230,6 +268,8 @@ static void note_view(void)
         list_for_each_entry(r, &g_ns[k]->mounts, ns_link) {
             EXPECT(r->ns == g_ns[k]);
             note(13, mount_index(r->mnt));
+            note(24, r->at ? (uint64_t)(r->at - g_vn) : 99);
+            EXPECT(mountns_ref(g_ns[k], r->mnt) == r);
             mix(r->path, strlen(r->path));
         }
     }
@@ -245,6 +285,16 @@ static void note_view(void)
             note(14, k);
         }
     }
+    /* Each reference to a vnode is a ref's on it, and each of those is on its list. */
+    for (unsigned v = 0; v < NVNODES; v++) {
+        int on = 0;
+        const struct mount_ns_ref *r;
+        list_for_each_entry(r, &g_vn[v].covers, cover_link) {
+            EXPECT(r->at == &g_vn[v]);
+            on++;
+        }
+        EXPECT(on == g_vn_refs[v]);
+    }
 }
 
 static void test_histories(void)
@@ -252,7 +302,10 @@ static void test_histories(void)
     g_rng = SEED;
     g_digest = 0xcbf29ce484222325ull;
     list_init(&g_mounts);
-    g_mnt[0].mountpoint = &g_vn[0];
+    for (unsigned v = 0; v < NVNODES; v++) {
+        list_init(&g_vn[v].covers);
+        list_init(&g_vn[v].hash_link);
+    }
     list_init(&g_mnt[0].ns_refs);
     list_push_back(&g_mounts, &g_mnt[0].link);
     g_mnt_live[0] = true;
@@ -267,7 +320,7 @@ static void test_histories(void)
     EXPECT(mountns_initial()->refs == 1);
 
     for (unsigned round = 0; round < ROUNDS; round++) {
-        unsigned op = pick(10);
+        unsigned op = pick(11);
         if (op <= 2) {
             make_mount();
         } else if (op <= 4) {
@@ -306,8 +359,34 @@ static void test_histories(void)
         } else if (op == 8) {
             for (unsigned k = 0; k < NNS; k++)
                 for (unsigned i = 0; i < NMOUNTS; i++)
-                    if (g_ns[k] && g_mnt_live[i])
+                    if (g_ns[k] && g_mnt_live[i]) {
                         note(20, mountns_sees(g_ns[k], &g_mnt[i]));
+                        struct vnode *below = mountns_below(&g_mnt[i], g_ns[k]);
+                        note(25, below ? (uint64_t)(below - g_vn) : 99);
+                        if (below != NULL)
+                            vnode_put(below);
+                    }
+            for (unsigned k = 0; k < NNS; k++)
+                for (unsigned v = 0; v < NVNODES; v++)
+                    if (g_ns[k]) {
+                        struct mount *on = mountns_covering(&g_vn[v], g_ns[k]);
+                        note(26, on ? mount_index(on) : 99);
+                    }
+        } else if (op == 10) {   /* a mount moved, or lifted off, in one namespace: no other notices */
+            struct mount_ns *ns = g_ns[pick(NNS)];
+            if (ns == NULL || list_empty(&ns->mounts))
+                continue;
+            struct mount_ns_ref *r = list_first_entry(&ns->mounts, struct mount_ns_ref, ns_link);
+            struct vnode *to = pick(4) == 0 ? NULL : &g_vn[pick(NVNODES)];
+            if (to != NULL)
+                vnode_get(to);
+            mutex_lock(&g_mounts_lock);
+            struct vnode *from = mountns_lift(r);
+            mountns_place(r, to, false);
+            mutex_unlock(&g_mounts_lock);
+            if (from != NULL)
+                vnode_put(from);
+            note(27, to ? (uint64_t)(to - g_vn) : 99);
         } else {
             unsigned w = pick(3);
             unsigned k = pick(NNS);
@@ -335,12 +414,18 @@ static void test_histories(void)
     list_for_each_entry_safe(ref, tmp, &mountns_initial()->mounts, ns_link) {
         list_remove(&ref->ns_link);
         list_remove(&ref->mnt_link);
+        if (ref->at != NULL) {
+            list_remove(&ref->cover_link);
+            vnode_put(ref->at);
+        }
         kfree(ref);
     }
     note(23, (uint64_t)g_live);
 
     printf("mountns digest 0x%016llx\n", (unsigned long long)g_digest);
     EXPECT(g_live == 0);
+    for (unsigned v = 0; v < NVNODES; v++)
+        EXPECT(g_vn_refs[v] == 0);
     EXPECT(g_digest == MOUNTNS_DIGEST);
 }
 

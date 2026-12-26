@@ -118,6 +118,9 @@ int64_t lx_select(struct syscall_args *a);
 /* lxmount.cee: mount, umount2, statfs and fstatfs. */
 int64_t lx_mount(struct syscall_args *a);
 int64_t lx_umount2(struct syscall_args *a);
+int64_t lx_pivot_root(struct syscall_args *a);
+int64_t lx_unshare(struct syscall_args *a);
+int64_t lx_setns(struct syscall_args *a);
 int64_t lx_statfs(struct syscall_args *a);
 int64_t lx_fstatfs(struct syscall_args *a);
 

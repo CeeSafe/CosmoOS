@@ -344,7 +344,8 @@ described where the native object it reaches is:
 | `shmget`, `shmat`, `shmdt`, `shmctl` | System V shared memory on memfd segments (`kernel/ipc/shm.cee`): `design.md` here, `docs/kernel/memory/design.md` |
 | `statx`, `statfs`, `fstatfs` | VFS `stat` (`struct cosmo_stat`) and `vnode_statfs` (`put_statfs`: the fsid is the mount's id) |
 | `chown`, `lchown`, `fchown`, `fchownat`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`, `chroot` | the native ownership calls 108-112: `design.md` here, `docs/kernel-services/vfs/design.md`, `docs/kernel/security/design.md` |
-| `mount`, `umount2` | `vfs_mount_at`/`vfs_umount_at`: `docs/kernel-services/vfs/api.md` |
+| `mount`, `umount2`, `pivot_root` | `vfs_mount_at`, `vfs_bind_at`, `vfs_mount_move`, `vfs_remount_at`, `vfs_pivot_root`, `vfs_umount_at`: `docs/kernel-services/vfs/api.md`; the flags in design.md, "Mounting" |
+| `unshare`, `setns`, and `clone`'s `CLONE_NEWNS`, `NEWUTS`, `NEWIPC`, `NEWPID` | `lx_nsset_make` and the kinds' own files: design.md, "Namespaces" |
 | `reboot`, `settimeofday`, `clock_settime` | `SYS_reboot` and the wall clock, under privileges: `design.md` here, `docs/kernel/security/design.md` |
 | `getrlimit`, `setrlimit`, `prlimit64` | rlimits: `docs/kernel/process/api.md`, `docs/kernel/security/api.md` |
 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `getresuid`, `setresgid`, `getresgid`, `getgroups`, `setgroups` | credentials (`kernel/process/cred.cee`): `docs/kernel/process/api.md`, `docs/kernel/security/` |
@@ -481,7 +482,7 @@ loads the incoming one's (milestone 10). A clone's thread pointer is
 | `compat/linux/lxswap.cee` | `swapon`, `swapoff`, and what locking memory means |
 | `compat/linux/lxmore.cee` | scheduling policies, `mlock`, capabilities, `close_range`, extended attributes, and `lx_more`, the calls by number |
 | `compat/linux/lxhooks.cee` | the hooks the record names, `prctl`, `lx_unknown`, which also hands on the calls the C table has no line for (`flock`, `clock_getres`, and `lx_more`'s); `struct linux_state` is in `linux_internal.h` |
-| `compat/linux/lxbase.cee`, `lxio.cee`, `lxstat.cee`, `lxdir.cee`, `lxname.cee`, `lxattr.cee`, `lxfd.cee`, `lxtty.cee`, `lxmount.cee` | the `lx_*` handlers on paths, files and descriptors, in CeeSafe |
+| `compat/linux/lxbase.cee`, `lxio.cee`, `lxstat.cee`, `lxdir.cee`, `lxname.cee`, `lxattr.cee`, `lxfd.cee`, `lxtty.cee`, `lxmount.cee`, `lxns.cee` | the `lx_*` handlers on paths, files and descriptors, in CeeSafe |
 | `compat/linux/lxmem.cee`, `lxident.cee`, `lxproc.cee`, `lxtime.cee`, `lxpoll.cee`, `lxsys.cee`, `lxsock.cee` | the `lx_*` handlers on memory, identity, processes, clocks, waiting, the system and sockets, in CeeSafe |
 | `compat/linux/sigcalls.cee`, `linux_internal.h` | signals, in CeeSafe: the frame builders, `rt_sigreturn`, the trampoline page, the exit hook, `kill`/`tgkill`/`tkill`, `exit`/`exit_group`, `gettid`/`set_tid_address` (milestone 10) |
 | `kernel/ipc/futex.c`, `kernel/include/kernel/futex.h` | the futex primitive |

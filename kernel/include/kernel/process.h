@@ -29,6 +29,7 @@
 
 typedef uint32_t pid_t;
 
+#define PROCESS_TID_FIRST 0x08000000u   /* of all threads but the first, which has the pid: past every pid, and ~n << 3, a CPU clock's id, negative */
 #define PROCESS_NAME_MAX 32
 /* What /proc/<pid>/cmdline keeps of argv: the first this many bytes. */
 #define PROCESS_CMDLINE_MAX 256
@@ -209,12 +210,13 @@ struct process {
      * it, under `lock` with the working directory (P39): read it through
      * vfs_current_root, which takes its reference under the lock. */
     /* The process domain this belongs to: 0 is the one the system boots
-     * in. A process in a domain other than 0 sees and may signal only
-     * processes of the same domain; domain 0 sees all of them, which is
-     * the asymmetry that lets a host manage what it started
-     * (docs/kernel/security/design.md, "Process domains"). Inherited,
-     * and entered only at spawn -- there is no way back out. */
-    uint32_t domain;
+     * in. A process sees and may signal only the processes of its own
+     * and of those inside it, which lets a host manage what it started
+     * (docs/kernel/security/design.md, "Process domains"). Entered only
+     * at its start, and `child_domain`, under `lock`, is where its
+     * children start: its own but after unshare or setns. */
+    uint32_t domain, child_domain;
+    uint32_t ipcns;                   /* whose System V shared memory it names (shm.cee); 0: the system's */
     struct vnode *root;
     /* The mounts this process can see. Referenced; inherited, and a new
      * one is started only at spawn. Never NULL for a user process; NULL
@@ -365,7 +367,7 @@ struct process_spawn_attr {
      * child cannot be given a root its parent could not name, because
      * the caller resolves the path in its own namespace first. */
     struct vnode *root;
-    uint32_t domain;                               /* nonzero: the child's own, from process_domain_alloc */
+    uint32_t domain;                               /* nonzero: the child's own, from domain_alloc */
     /* The child's mount namespace (COSMO_SPAWN_NEWMOUNTNS). NULL: the
      * parent's. Referenced by the caller, handed over on success. */
     struct mount_ns *mntns;
@@ -446,11 +448,9 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
                   bool set_pgid, pid_t pgid, bool new_session, bool foreground, uint32_t priv_drop,
                   pid_t *pid_out);
 
-/* A domain identifier nobody has had. Monotonic and never reused, so a
- * live domain's identity cannot be handed to a second set of processes;
- * -ENOSPC at exhaustion rather than wrapping, because wrapping would
- * eventually assign 0 -- the domain the system boots in. */
-int process_domain_alloc(uint32_t *out);
+/* The process of `domain`, or of one inside it (domain.cee), with the smallest
+ * pid above `after`, referenced; NULL after the last. */
+struct process *process_domain_next(uint32_t domain, pid_t after);
 
 /* Whether `p`'s syscall filter forbids starting a program of the other
  * personality: the mask is indexed by call number and the two number
@@ -617,6 +617,7 @@ struct process_fork_args {
     uint64_t set_child_tid;     /* nonzero: the child writes its tid here before its first instruction */
     uint64_t clear_child_tid;   /* nonzero: zeroed and futex-woken when the child's thread exits */
     unsigned flags;
+    const uint64_t *view;       /* the child's own namespaces, or NULL (lxns.cee) */
 };
 int process_fork(const struct process_fork_args *a, struct process **out);
 

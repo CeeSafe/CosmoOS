@@ -33,6 +33,9 @@ extern "C" {
     const SIZES: bool = true;
     const VFS_PATH_MAX: usize = 1024;
     const VNODE_DIR: u32 = 2;
+    const VNODE_REG: u32 = 1;
+    const VFS_MAY_WRITE: u32 = 2;
+    const EROFS: i32 = 30;
     const HANDLE_TABLE_MAX: i32 = 65536;
     const COSMO_RLIMIT_NOFILE: u32 = 2;
     const HANDLE_RIGHT_READ: u32 = 1;
@@ -97,6 +100,7 @@ extern "C" {
     fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vfs_permission(vn: *vnode, mask: u32) -> i32;
+    fn vfs_sealed(vn: *mut vnode) -> bool;
     fn vfs_link(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar, follow: bool) -> i32;
     fn vfs_rename(start: *mut vnode, oldpath: *CChar, newpath: *CChar) -> i32;
     fn vfs_rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32;
@@ -195,7 +199,9 @@ unsafe fn accessAt(a: *mut syscall_args, flags: u32) -> i64 {
     }
     // R_OK, W_OK and X_OK are the VFS's bits; F_OK (0) asks only whether the name resolves.
     if (mode != 0) {
-        rc = vfs_permission(vn as *vnode, mode);
+        let kind = Ptr.toBorrow(vn as *vnode).kind;
+        rc = if ((mode & VFS_MAY_WRITE) != 0 && (kind == VNODE_REG || kind == VNODE_DIR) && vfs_sealed(vn)) -EROFS
+            else vfs_permission(vn as *vnode, mode);
     }
     vnode_put(vn);
     return rc as i64;

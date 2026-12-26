@@ -85,6 +85,7 @@ extern "C" {
     fn socket_from_kobject(obj: *mut kobject) -> *mut socket;
     fn tty_name_of_open(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool;
     fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn file_named(f: *mut file) -> *mut vnode;
     fn vfs_reopen(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32;
     fn vnode_get(vn: *mut vnode);
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
@@ -397,7 +398,7 @@ unsafe fn openOwn(path: *CChar, lxflags: u32, flags: u32, rc: *mut i64) -> bool 
         (!f.isNull() && Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind == VNODE_DIR)) {
         walk = true;
     } else if (!f.isNull()) {
-        let vn = Ptr.toBorrow(f as *file).vn;
+        let vn = file_named(f); // with what the mount it came by allows
         vnode_get(vn);
         var opened = 0 as *mut file;
         let e = vfs_reopen(vn, flags & (COSMO_O_CREAT ^ NOT), borrow mut opened as *mut *mut file);

@@ -100,6 +100,40 @@ the passes, `-ENOTDIR` (or a lookup error) when the new root lacks a
 directory for a mount that moves. On success `*old_out` is the old root,
 detached.
 
+**`int vfs_bind_at(struct vnode *start, const char *startname, const char
+*src, const char *dst, unsigned opts, bool all)`** `src`, a directory or a
+file, mounted again on `dst` in the caller's namespace, refusing what
+`src`'s own mount refuses and `opts` (`MOUNT_OPTS`) besides; with `all`,
+every mount below `src` too (design.md, "Binds"). `-ENOTDIR` a directory on
+a file or a file on a directory; `-EINVAL` a mount namespace's file in that
+namespace or a newer one; a lookup's error; `-ENOMEM`, with nothing
+mounted. This and the next three take their paths as `vfs_mount_at` does.
+
+**`int vfs_mount_move(...from, to)`** The mount whose root is `from` is at
+`to` from now on, in this namespace alone. `-EINVAL` not a mount's root, the
+namespace's own, or `to` below it.
+
+**`int vfs_remount_at(start, path, opts)`** What is refused through the
+mount at `path`, in this namespace alone: `MOUNT_RDONLY`, `MOUNT_NOEXEC`,
+`MOUNT_NOSUID`, `MOUNT_NODEV`. `-EINVAL` not a mount's root.
+
+**`int vfs_pivot_root(...new_root, put_old)`** The mount at `new_root` is
+the root of the caller's namespace, and the old one is on `put_old`
+(design.md, "A namespace's own root"). `-EINVAL` in the initial namespace,
+for a `new_root` that is no mount's root, or a `put_old` not below it;
+`-EBUSY` for the root itself, or a `put_old` that something is mounted on.
+
+**`unsigned vfs_mount_opts(struct mount *mnt)`**, **`bool vfs_sealed(struct
+vnode *vn)`** What is refused through a mount in the caller's namespace, a
+read-only filesystem's refusal with it; and whether that keeps `vn`, a
+vnode from a walk, from being changed.
+
+**`struct vnode *vnode_real(struct vnode *vn)`**, **`void
+vnode_settle(struct vnode **vnp)`** The file that a vnode from a walk stands
+for (itself, but for a bind's), borrowed; and a reference on the one made a
+reference on the other. Whoever touches a file's content or attributes
+does it to that one.
+
 **`int vfs_release_old_root(struct mount *old)`** Release a detached old
 root: `-EBUSY` (kept, logged) while any of its vnodes is referenced
 beyond the filesystem's own pins; else the filesystem's `unmount`
@@ -170,7 +204,9 @@ failure the mount stays and the error is returned, so nothing is lost
 and the caller can retry), uncover the mountpoint, call `fs->unmount`
 (which only drops state: a deliberately discarded or abandoned
 transaction is dropped here), drop the root, release the device.
-`vfs_umount2(path, VFS_UMOUNT_FORCE)` skips the commit and drops the
+`VFS_UMOUNT_DETACH` takes the mount, and every mount on it, out of the
+caller's namespace whoever still uses them; what no other namespace has is
+torn down when its last user has gone. `vfs_umount2(path, VFS_UMOUNT_FORCE)` skips the commit and drops the
 open transaction: the recovery path when a commit keeps failing (for
 example after cosmofs abandoned a transaction). User space reaches it
 through `umount(target, COSMO_UMOUNT_FORCE)`, uid 0 only. `vfs_umount`

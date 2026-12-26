@@ -16,7 +16,9 @@ extern "C" {
         space: *mut vm_space;
     }
     struct kobject;
+    struct mount;
     struct vnode {
+        mnt: *mut mount;
         @cname("type")
         kind: u32;
     }
@@ -53,7 +55,9 @@ extern "C" {
     const COSMO_MS_SYNC: u32 = 4;
     const EBADF: i32 = 9;
     const ENOMEM: i32 = 12;
+    const EPERM: i32 = 1;
     const EACCES: i32 = 13;
+    const MOUNT_NOEXEC: u32 = 0x400;
     const ENODEV: i32 = 19;
     const EINVAL: i32 = 22;
 
@@ -66,6 +70,8 @@ extern "C" {
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn file_put(f: *mut file);
     fn file_flags(f: *file) -> u32;
+    fn file_named(f: *mut file) -> *mut vnode;
+    fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
     fn vm_user_map_anon_replace(
         space: *mut vm_space,
@@ -153,7 +159,7 @@ struct Mapped {
 /// `out` holds a referenced file and the ceiling a later mprotect may reach: a shared mapping of a file opened
 /// read-only can never be made writable, everything else is bounded by W^X alone.
 /// Safety: in a process's thread.
-unsafe fn mmapFileCheck(fd: i32, shared: bool, write: bool, out: borrow mut Mapped) -> i32 {
+unsafe fn mmapFileCheck(fd: i32, shared: bool, write: bool, exec: bool, out: borrow mut Mapped) -> i32 {
     // ONE lookup, carrying the handle's rights: a second lookup of the same number could resolve to a different file
     // if another thread closed and reopened it in between, and "writable" would then be decided by a file other than
     // the one mapped (review found the first version doing exactly that).
@@ -180,7 +186,13 @@ unsafe fn mmapFileCheck(fd: i32, shared: bool, write: bool, out: borrow mut Mapp
         file_put(f);
         return -EACCES;
     }
-    out.maxprot = VM_PROT_READ | VM_PROT_EXEC | (if (!shared || writable) VM_PROT_WRITE else 0);
+    // What cannot be run by its name cannot be run by a mapping either, now or later (mprotect).
+    let runs = (vfs_mount_opts(Ptr.toBorrow(file_named(f) as *vnode).mnt) & MOUNT_NOEXEC) == 0;
+    if (exec && !runs) {
+        file_put(f);
+        return -EPERM;
+    }
+    out.maxprot = VM_PROT_READ | (if (runs) VM_PROT_EXEC else 0) | (if (!shared || writable) VM_PROT_WRITE else 0);
     out.f = f;
     return 0;
 }
@@ -330,7 +342,9 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
     };
     var m = Mapped { f: 0 as *mut file, maxprot: VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC };
     if (!anon) {
-        let frc = mmapFileCheck(fd, shared, (r.vprot & VM_PROT_WRITE) != 0, mut m);
+        let frc = mmapFileCheck(
+            fd, shared, (r.vprot & VM_PROT_WRITE) != 0, (r.vprot & VM_PROT_EXEC) != 0, mut m,
+        );
         if (frc != 0) {
             return frc as i64;
         }

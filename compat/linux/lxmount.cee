@@ -10,8 +10,8 @@ extern "C" {
 }
 
 @header(
-    "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/object.h", "kernel/process.h",
-    "kernel/string.h", "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h", "linux_abi.h", "linux_internal.h",
+    "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/mountns.h", "kernel/object.h",
+    "kernel/process.h", "kernel/spinlock.h", "kernel/string.h", "kernel/syscall.h", "kernel/uaccess.h", "kernel/vfs.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
     struct syscall_args {
@@ -19,16 +19,26 @@ extern "C" {
     }
     struct credentials;
     struct blkdev;
-    struct kobject;
     struct handle_table;
+    struct mount_ns;
     struct process {
+        pid: u32;
         handles: handle_table;
+        mntns: *mut mount_ns;
+        lock: spinlock_t;
+        root: *mut vnode;
+        cwd_locked: *mut vnode;
+        cwd_path_locked: [u8; 1024];
+        chrooted_since_exec: bool;
     }
     struct mount {
         id: u64;
+        root: *mut vnode;
+        cache_limit_pages: u64;
     }
     struct vnode {
         mnt: *mut mount;
+        @cname("type") kind: u32;
     }
     struct file {
         vn: *mut vnode;
@@ -54,10 +64,21 @@ extern "C" {
     const VFS_PATH_MAX: usize = 1024;
     const LX_ST_RDONLY: u32 = 1;
     const MOUNT_RDONLY: u32 = 1;
+    const MOUNT_SCRATCH: u32 = 4;
+    const MOUNT_NOSUID: u32 = 0x100;
+    const MOUNT_NODEV: u32 = 0x200;
+    const MOUNT_NOEXEC: u32 = 0x400;
+    const MOUNT_STACK: u32 = 0x800;
+    const VFS_SET_MODE: u32 = 1;
+    const VFS_ID_KEEP: u32 = 0xFFFFFFFF;
+    const VNODE_LNK: u32 = 6;
+    const PAGE_SIZE: u64 = 4096;
     const VFS_UMOUNT_FORCE: u32 = 1;
+    const VFS_UMOUNT_DETACH: u32 = 2;
     const PRIV_MOUNT: u32 = 1;
     const EPERM: i32 = 1;
     const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
     const EBADF: i32 = 9;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
@@ -65,6 +86,12 @@ extern "C" {
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn process_current() -> *mut process;
+    fn process_domain_next(domain: u32, after: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn vnode_get(vn: *mut vnode);
+    fn mountns_current() -> *mut mount_ns;
+    fn mountns_initial() -> *mut mount_ns;
+    fn vfs_mount_detach_tree(top: *mut vnode, ns: *mut mount_ns) -> i32;
     fn process_cwd_get() -> *mut vnode;
     fn strcmp(a: *CChar, b: *CChar) -> i32;
     fn strncmp(a: *CChar, b: *CChar, n: usize) -> i32;
@@ -74,23 +101,61 @@ extern "C" {
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn blk_find(name: *CChar) -> *mut blkdev;
     fn blkdev_put(bd: *mut blkdev);
-    fn syscall_mount(device: *CChar, target: *CChar, fstype: *CChar, flags: u32) -> i32;
+    fn syscall_mount(
+        device: *CChar, target: *CChar, fstype: *CChar, flags: u32, root: *mut *mut vnode,
+    ) -> i32;
     fn syscall_umount(target: *CChar, flags: u32) -> i32;
     fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
-    fn kobject_put(obj: *mut kobject);
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vnode_put(vn: *mut vnode);
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_named(
+        start: *mut vnode, startname: *CChar, path: *CChar, out: *mut *mut vnode, name: *mut CChar,
+        n: usize,
+    ) -> i32;
+    fn vfs_setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32;
+    fn vfs_chown(vn: *mut vnode, uid: u32, gid: u32) -> i32;
+    fn vfs_root() -> *mut vnode;
+    fn vfs_current_root() -> *mut vnode;
+    fn vfs_bind_at(
+        start: *mut vnode, startname: *CChar, src: *CChar, dst: *CChar, opts: u32, all: bool,
+    ) -> i32;
+    fn vfs_mount_move(start: *mut vnode, startname: *CChar, from: *CChar, to: *CChar) -> i32;
+    fn vfs_remount_at(start: *mut vnode, path: *CChar, opts: u32) -> i32;
+    fn vfs_pivot_root(start: *mut vnode, startname: *CChar, newRoot: *CChar, putOld: *CChar) -> i32;
+    fn process_cwd_snapshot(path: *mut CChar, n: usize) -> *mut vnode;
+    fn process_fchdir(dir: *mut vnode, path: *CChar) -> i32;
+    fn cred_use(privilege: u32, what: *CChar, on: *CChar) -> bool;
+    fn strlen(s: *CChar) -> usize;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
     fn vnode_statfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32;
 }
 
-// Linux's mount flags: MS_RDONLY is the one a mount takes; MS_SILENT (BusyBox sets it always) and the old MS_MGC_VAL
-// marker in the top half change nothing. MNT_FORCE is umount2's.
+// Linux's mount flags. MS_SILENT (BusyBox sets it always), the old MS_MGC_VAL marker in the top half and the ones
+// about access times, which no filesystem here keeps, change nothing.
 const LX_MS_RDONLY: u64 = 1;
+const LX_MS_NOSUID: u64 = 2;
+const LX_MS_NODEV: u64 = 4;
+const LX_MS_NOEXEC: u64 = 8;
+const LX_MS_REMOUNT: u64 = 32;
+const LX_MS_BIND: u64 = 4096;
+const LX_MS_MOVE: u64 = 8192;
+const LX_MS_REC: u64 = 16384;
 const LX_MS_SILENT: u64 = 32768;
+const LX_MS_UNBINDABLE: u64 = 0x20000;
+const LX_MS_PRIVATE: u64 = 0x40000;
+const LX_MS_SLAVE: u64 = 0x80000;
+const LX_MS_SHARED: u64 = 0x100000;
+const LX_MS_TIMES: u64 = 0x3200C00; // NOATIME, NODIRATIME, RELATIME, STRICTATIME, LAZYTIME
+const LX_MS_SPREAD: u64 = 0x1E0000;
+const LX_MS_KNOWN: u64 = 0x33FF02F;
 const LX_MS_MGC_VAL: u64 = 0xC0ED0000;
 const LX_MS_MGC_MSK: u64 = 0xFFFF0000;
 const LX_MNT_FORCE: u32 = 1;
+const LX_MNT_DETACH: u32 = 2;
+const LX_UMOUNT_NOFOLLOW: u32 = 8;
 const SLASH: i32 = 47;
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
@@ -106,14 +171,161 @@ unsafe fn getPath(uptr: u64, buf: *mut u8) -> i32 {
     return if (buf.read() == 0) -ENOENT else 0;
 }
 
-/// mount(2) (shell completeness S6): the native mount's operation, with its flags and under PRIV_MOUNT as the native
-/// calls are (syscall_mount).
+/// `n` characters into a path.
+/// Safety: `p` holds more than `n` bytes.
+unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n) as *mut CChar;
+
+/// MOUNT_OPTS' bits for Linux's.
+fn optsOf(flags: u64) -> u32 =>
+    (if ((flags & LX_MS_RDONLY) != 0) MOUNT_RDONLY else 0) | (if ((flags & LX_MS_NOSUID) != 0) MOUNT_NOSUID else 0) |
+        (if ((flags & LX_MS_NODEV) != 0) MOUNT_NODEV else 0) | (if ((flags & LX_MS_NOEXEC) != 0) MOUNT_NOEXEC else 0);
+
+/// The caller's directory and its name, which a mount's path is resolved from and recorded by.
+struct Here {
+    dir: *mut vnode;
+    name: *mut CChar;
+}
+
+/// Safety: in a process's thread.
+unsafe fn hereGet(h: borrow mut Here) -> bool {
+    h.name = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
+    if (h.name.isNull()) {
+        return false;
+    }
+    h.dir = process_cwd_snapshot(h.name, VFS_PATH_MAX);
+    return true;
+}
+
+/// Safety: `h` is hereGet's.
+unsafe fn herePut(h: borrow mut Here) {
+    if (!h.dir.isNull()) {
+        vnode_put(h.dir);
+    }
+    kfree(h.name as *mut void);
+}
+
+/// The number after `key` in "a=1,b=2", which ends at a comma or the end, in base 8 or 10, with k, m or g after it (or %,
+/// which nothing here counts in): -1 when the option is not there, -2 when it is no number.
+fn option(text: Slice<u8>, key: StringView, base: u64) -> i64 {
+    var at: usize = 0;
+    while (at < text.length) {
+        var end = at;
+        while (end < text.length && text[end] != ',') {
+            end += 1;
+        }
+        if (end - at > key.length && text[at..at + key.length] == key.bytes()) {
+            var v: u64 = 0;
+            var digits: u32 = 0;
+            for (c in text[at + key.length..end]) {
+                if (c >= '0' && (c - '0') as u64 < base && v < 0x100000000000) {
+                    v = v * base + (c - '0') as u64;
+                    digits += 1;
+                } else if (digits > 0 && (c == 'k' || c == 'K') && v < 0x100000000000) {
+                    v *= 1024;
+                } else if (digits > 0 && (c == 'm' || c == 'M') && v < 0x100000000000) {
+                    v *= 1048576;
+                } else if (digits > 0 && (c == 'g' || c == 'G') && v < 0x100000000) {
+                    v *= 1073741824;
+                } else {
+                    return -2;
+                }
+            }
+            return if (digits == 0) -2 else truncate<i64>(v);
+        }
+        at = end + 1;
+    }
+    return -1;
+}
+
+/// A new tmpfs's mode, owner and size, as its options have them (-1: not said); the others (nr_inodes, huge, inode64)
+/// say how Linux is to do something, and change nothing.
+struct TmpfsOptions {
+    mode: i64;
+    uid: i64;
+    gid: i64;
+    size: i64;
+}
+
+/// Whether `text` could be read.
+fn readOptions(text: Slice<u8>, out: borrow mut TmpfsOptions) -> bool {
+    out.mode = option(text, "mode=", 8);
+    out.uid = option(text, "uid=", 10);
+    out.gid = option(text, "gid=", 10);
+    out.size = option(text, "size=", 10);
+    return out.mode != -2 && out.uid != -2 && out.gid != -2 && out.size != -2;
+}
+
+/// Safety: `root` is the new mount's own root, not a name's: under `.` that would be what the mount covers. In a
+/// process's thread.
+unsafe fn giveOptions(root: *mut vnode, o: borrow TmpfsOptions) -> i32 {
+    var rc: i32 = 0;
+    if (o.mode >= 0) {
+        rc = vfs_setattr(root, VFS_SET_MODE, truncate<u32>(o.mode) & 0o7777, 0);
+    }
+    if (rc == 0 && (o.uid >= 0 || o.gid >= 0)) {
+        rc = vfs_chown(
+            root, if (o.uid >= 0) truncate<u32>(o.uid) else VFS_ID_KEEP,
+            if (o.gid >= 0) truncate<u32>(o.gid) else VFS_ID_KEEP,
+        );
+    }
+    if (rc == 0 && o.size > 0) {
+        let m = Ptr.toBorrowMut(Ptr.toBorrow(root as *vnode).mnt);
+        m.cache_limit_pages = (truncate<u64>(o.size) + PAGE_SIZE - 1) / PAGE_SIZE;
+    }
+    return rc;
+}
+
+/// What a mount(2) of something new mounts: a device by its name in /dev, or a filesystem that has none, whose source
+/// is a label.
+/// Safety: the paths are NUL-terminated; `data` is the options; in a process's thread.
+unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slice<u8>) -> i64 {
+    var device = 0 as *CChar;
+    let name = past(src, 5) as *CChar;
+    if (strncmp(src, "/dev/\0".ptr as *CChar, 5) == 0 && *Ptr.toBorrow(name as *u8) != 0 &&
+        strchr(name, SLASH).isNull()) {
+        device = name;
+        let bd = blk_find(device);
+        if (bd.isNull()) {
+            return -ENOENT as i64; // no such path, as Linux says; -ENODEV is for an unknown type
+        }
+        blkdev_put(bd);
+    } else if (!strchr(src, SLASH).isNull()) {
+        return -ENOENT as i64;
+    }
+    let isTmpfs = strcmp(fst, "tmpfs\0".ptr as *CChar) == 0;
+    if (data.length != 0 && !isTmpfs) {
+        return -EINVAL as i64; // no other filesystem here takes any
+    }
+    var options = TmpfsOptions { mode: -1, uid: -1, gid: -1, size: -1 };
+    if (!readOptions(data, mut options)) {
+        return -EINVAL as i64;
+    }
+    let kind = if (strcmp(fst, "proc\0".ptr as *CChar) == 0) "procfs\0".ptr as *CChar
+        else if (isTmpfs) "ramfs\0".ptr as *CChar
+        else fst;
+    var root = 0 as *mut vnode;
+    var rc = syscall_mount(
+        device, tgt, kind, optsOf(flags) | MOUNT_STACK | (if (isTmpfs) MOUNT_SCRATCH else 0),
+        borrow mut root as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        return rc as i64;
+    }
+    rc = giveOptions(root, borrow options);
+    if (rc != 0) {
+        let _ = vfs_mount_detach_tree(root, mountns_current());
+    } else {
+        vnode_put(root);
+    }
+    return rc as i64;
+}
+
+/// mount(2), under PRIV_MOUNT as the native calls are. Which of its six calls it is goes by the flags, in Linux's
+/// order: what is refused through a mount (MS_REMOUNT), a directory or file mounted again (MS_BIND), who hears of the
+/// mounts made on it, a mount moved (MS_MOVE), and otherwise something new.
 ///
-/// The source is a path: "/dev/NAME" names the block device NAME, as /proc/mounts prints it; anything without a slash
-/// is the label a filesystem with no device ignores ("none", "proc", or none at all); any other path is -ENOENT, since
-/// /dev holds no block device nodes. "proc" is Linux's name for procfs. Every flag but MS_RDONLY, MS_SILENT and the
-/// old marker -- a remount, a bind, nosuid -- is -EINVAL, as an unknown native bit is. No filesystem here takes
-/// options, so a non-empty data string is -EINVAL too.
+/// Mounts here are each namespace's own from the start, which is what MS_PRIVATE and MS_SLAVE ask for on a system where
+/// they need not be; MS_SHARED, which would have others see them, is -EINVAL and not a promise that is not kept.
 ///
 /// Safety: the dispatcher's.
 @export("lx_mount")
@@ -126,55 +338,77 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
     if ((flags & LX_MS_MGC_MSK) == LX_MS_MGC_VAL) {
         flags &= LX_MS_MGC_MSK ^ 0xFFFFFFFFFFFFFFFF;
     }
-    if ((flags & ((LX_MS_RDONLY | LX_MS_SILENT) ^ 0xFFFFFFFFFFFFFFFF)) != 0) {
+    if ((flags & (LX_MS_KNOWN ^ 0xFFFFFFFFFFFFFFFF)) != 0) {
         return -EINVAL as i64;
     }
-    // A source longer than any device path or label here is refused rather than given a second VFS_PATH_MAX on this
-    // stack.
-    var source = [0u8; 64];
-    var target = [0u8; 1024];
+    let spread = flags & LX_MS_SPREAD;
+    let again = (flags & LX_MS_REMOUNT) != 0;
+    let fresh = !again && spread == 0 && (flags & (LX_MS_BIND | LX_MS_MOVE)) == 0;
+    let named = !again && spread == 0; // the source is a path or a label, and not ignored
+    // The strings, off this stack: the source and the target, and what a new one needs.
+    let text = kmalloc(3 * VFS_PATH_MAX, 0) as *mut u8;
+    if (text.isNull()) {
+        return -ENOMEM as i64;
+    }
+    let src = text;
+    let tgt = text.add(VFS_PATH_MAX);
+    let data = text.add(2 * VFS_PATH_MAX);
     var fstype = [0u8; 16];
-    let src = borrow mut source as *mut [u8; 64] as *mut u8;
-    let tgt = borrow mut target as *mut [u8; 1024] as *mut u8;
     let fst = borrow mut fstype as *mut [u8; 16] as *mut u8;
-    var rc = if (arg(a, 0) != 0) strncpy_from_user(src as *mut CChar, arg(a, 0), 64) else 0;
-    if (rc < 0) {
-        return rc as i64;
+    src.write(0);
+    data.write(0);
+    var rc = getPath(arg(a, 1), tgt);
+    if (rc == 0 && named && arg(a, 0) != 0) {
+        let n = strncpy_from_user(src as *mut CChar, arg(a, 0), VFS_PATH_MAX);
+        rc = if (n < 0) n else if (n == 0 && !fresh) -ENOENT else 0;
+    } else if (rc == 0 && named && !fresh) {
+        rc = -EINVAL;
     }
-    rc = getPath(arg(a, 1), tgt);
-    if (rc != 0) {
-        return rc as i64;
-    }
-    rc = strncpy_from_user(fst as *mut CChar, arg(a, 2), 16);
-    if (rc < 0) {
-        return rc as i64;
-    }
-    if (arg(a, 4) != 0) {
-        var first = [0u8; 1]; // only whether the string is empty
-        if (copy_from_user(borrow mut first as *mut [u8; 1] as *mut void, arg(a, 4), 1) != 0) {
-            return -EFAULT as i64;
-        }
-        if (first[0] != 0) {
-            return -EINVAL as i64;
+    if (rc == 0 && fresh) {
+        let n = strncpy_from_user(fst as *mut CChar, arg(a, 2), 16);
+        rc = if (n < 0) n else 0;
+        if (rc == 0 && arg(a, 4) != 0) {
+            let m = strncpy_from_user(data as *mut CChar, arg(a, 4), VFS_PATH_MAX);
+            rc = if (m < 0) m else 0;
         }
     }
-    var device = 0 as *CChar;
-    let name = src.add(5) as *CChar;
-    if (strncmp(src as *CChar, "/dev/\0".ptr as *CChar, 5) == 0 && source[5] != 0 && strchr(name, SLASH).isNull()) {
-        device = name;
-        let bd = blk_find(device);
-        if (bd.isNull()) {
-            return -ENOENT as i64; // no such path, as Linux says; -ENODEV is for an unknown type
-        }
-        blkdev_put(bd);
-    } else if (!strchr(src as *CChar, SLASH).isNull()) {
-        return -ENOENT as i64;
+    var h = Here { dir: 0 as *mut vnode, name: 0 as *mut CChar };
+    if (rc != 0 || !hereGet(mut h)) {
+        kfree(text as *mut void);
+        return if (rc != 0) rc as i64 else -ENOMEM as i64;
     }
-    let kind = if (strcmp(fst as *CChar, "proc\0".ptr as *CChar) == 0) "procfs\0".ptr as *CChar else fst as *CChar;
-    return syscall_mount(device, tgt as *CChar, kind, if ((flags & LX_MS_RDONLY) != 0) MOUNT_RDONLY else 0) as i64;
+    let from = src as *CChar;
+    let to = tgt as *CChar;
+    let name = if (h.dir.isNull()) 0 as *CChar else h.name as *CChar;
+    var out: i64 = 0;
+    if (fresh) {
+        let opts = Slice.fromRaw(data as *u8, strlen(data as *CChar));
+        out = mountNew(from, to, fst as *CChar, flags, opts);
+    } else if (!cred_use(PRIV_MOUNT, "mount\0".ptr as *CChar, to)) {
+        out = -EPERM as i64;
+    } else if (again) {
+        out = vfs_remount_at(h.dir, to, optsOf(flags)) as i64;
+    } else if ((flags & LX_MS_BIND) != 0) {
+        // The flags beside MS_BIND are ignored, as on Linux: a second call, MS_REMOUNT | MS_BIND, gives them.
+        out = vfs_bind_at(h.dir, name, from, to, 0, (flags & LX_MS_REC) != 0) as i64;
+    } else if (spread != 0) {
+        var vn = 0 as *mut vnode;
+        out = vfs_lookup(h.dir, to, borrow mut vn as *mut *mut vnode) as i64;
+        if (out == 0) {
+            let isRoot = Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).root == vn;
+            vnode_put(vn);
+            out = if (!isRoot || (spread & LX_MS_SHARED) != 0) -EINVAL as i64 else 0;
+        }
+    } else {
+        out = vfs_mount_move(h.dir, name, from, to) as i64;
+    }
+    herePut(mut h);
+    kfree(text as *mut void);
+    return out;
 }
 
-/// umount2(2): MNT_FORCE is the native force; MNT_DETACH, MNT_EXPIRE and UMOUNT_NOFOLLOW are -EINVAL.
+/// umount2(2): MNT_FORCE is the native force, and MNT_DETACH takes the mount and what is on it out of the namespace at
+/// once, whoever still uses them; MNT_EXPIRE is -EINVAL.
 ///
 /// Safety: the dispatcher's.
 @export("lx_umount2")
@@ -184,16 +418,144 @@ unsafe fn umount2(a: *mut syscall_args) -> i64 {
         return -EPERM as i64;
     }
     let flags = truncate<u32>(arg(a, 1));
-    if ((flags & (LX_MNT_FORCE ^ 0xFFFFFFFF)) != 0) {
+    if ((flags & ((LX_MNT_FORCE | LX_MNT_DETACH | LX_UMOUNT_NOFOLLOW) ^ 0xFFFFFFFF)) != 0) {
         return -EINVAL as i64;
     }
     var target = [0u8; 1024];
     let tgt = borrow mut target as *mut [u8; 1024] as *mut u8;
-    let rc = getPath(arg(a, 0), tgt);
+    var rc = getPath(arg(a, 0), tgt);
+    if (rc == 0 && (flags & LX_UMOUNT_NOFOLLOW) != 0) {
+        let start = process_cwd_get();
+        var vn = 0 as *mut vnode;
+        rc = vfs_lookup_nofollow(start, tgt as *CChar, borrow mut vn as *mut *mut vnode);
+        vnode_put(start);
+        if (rc == 0) {
+            rc = if (Ptr.toBorrow(vn as *vnode).kind == VNODE_LNK) -EINVAL else 0;
+            vnode_put(vn);
+        }
+    }
     if (rc != 0) {
         return rc as i64;
     }
-    return syscall_umount(tgt as *CChar, if ((flags & LX_MNT_FORCE) != 0) VFS_UMOUNT_FORCE else 0) as i64;
+    return syscall_umount(
+        tgt as *CChar, (if ((flags & LX_MNT_FORCE) != 0) VFS_UMOUNT_FORCE else 0) |
+            (if ((flags & LX_MNT_DETACH) != 0) VFS_UMOUNT_DETACH else 0),
+    ) as i64;
+}
+
+/// Whether `path` is `dir` or below it, and what is left of it then: "" for `dir` itself.
+/// Safety: both are NUL-terminated absolute names.
+unsafe fn below(path: *CChar, dir: *CChar) -> *CChar {
+    let n = if (strlen(dir) == 1) 0 else strlen(dir);
+    let rest = past(path as *CChar, n);
+    let c = *Ptr.toBorrow(rest as *u8);
+    return if (strncmp(path, dir, n) == 0 && (c == 0 || c == 0x2F)) rest else 0 as *CChar;
+}
+
+/// What the processes of the caller's namespace stand by follows its root, from `was` to `now`, as on Linux: a directory
+/// that is the old root is the new one, and a process whose own root is either has none of its own any more, so that it
+/// follows the next change too. The name that a program was started by was one in the old root, so it is none now
+/// (/proc/PID/exe). Whoever has another root of its own keeps it.
+/// Safety: the caller holds both; no lock held.
+unsafe fn rootsFollow(was: *mut vnode, now: *mut vnode) {
+    let ns = mountns_current();
+    var p = process_domain_next(0, 0);
+    while (!p.isNull()) {
+        let x = Ptr.toBorrowMut(p);
+        let lock = borrow mut x.lock as *mut spinlock_t;
+        var root = 0 as *mut vnode;
+        var dir = 0 as *mut vnode;
+        vnode_get(now);
+        let s = spin_lock_irqsave(lock);
+        if ((if (x.mntns.isNull()) mountns_initial() else x.mntns) == ns) {
+            if (x.root == now || x.root == was) {
+                root = x.root;
+                x.root = 0 as *mut vnode;
+            }
+            if (x.root.isNull()) {
+                x.chrooted_since_exec = true;
+            }
+            if (x.cwd_locked == was) {
+                dir = was;
+                x.cwd_locked = now;
+                x.cwd_path_locked[0] = '/';
+                x.cwd_path_locked[1] = 0;
+            }
+        }
+        spin_unlock_irqrestore(lock, s);
+        vnode_put(if (dir.isNull()) now else dir);
+        if (!root.isNull()) {
+            vnode_put(root);
+        }
+        let at = x.pid;
+        process_put(p);
+        p = process_domain_next(0, at);
+    }
+}
+
+/// pivot_root(new_root, put_old): the mount at `new_root` becomes the root of the caller's mount namespace, which must
+/// be one of its own, and the old root goes on `put_old`. The caller's directory stays the directory it is, under the
+/// name that it has now, but for the old root itself.
+///
+/// Safety: the dispatcher's.
+@export("lx_pivot_root")
+unsafe fn pivotRoot(a: *mut syscall_args) -> i64 {
+    if (!cred_use(PRIV_MOUNT, "pivot_root\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM as i64;
+    }
+    let mine = vfs_current_root();
+    let top = vfs_root();
+    let confined = mine != top;
+    vnode_put(mine);
+    let text = kmalloc(5 * VFS_PATH_MAX, 0) as *mut u8;
+    var h = Here { dir: 0 as *mut vnode, name: 0 as *mut CChar };
+    if (confined || text.isNull() || !hereGet(mut h)) {
+        vnode_put(top);
+        kfree(text as *mut void);
+        return if (confined) -EINVAL as i64 else -ENOMEM as i64; // chroot's directory is no mount of the namespace's
+    }
+    let to = text.add(VFS_PATH_MAX) as *mut CChar;
+    let toName = text.add(2 * VFS_PATH_MAX) as *mut CChar;
+    let oldName = text.add(3 * VFS_PATH_MAX) as *mut CChar;
+    let now = text.add(4 * VFS_PATH_MAX) as *mut CChar;
+    let name = if (h.dir.isNull()) 0 as *CChar else h.name as *CChar;
+    var rc = getPath(arg(a, 0), text);
+    if (rc == 0) {
+        rc = getPath(arg(a, 1), to as *mut u8);
+    }
+    var vn = 0 as *mut vnode;
+    if (rc == 0) { // the two names, for the caller's own directory's new one
+        rc = vfs_lookup_named(h.dir, name, text as *CChar, borrow mut vn as *mut *mut vnode, toName, VFS_PATH_MAX);
+    }
+    if (rc == 0) {
+        vnode_put(vn);
+        rc = vfs_lookup_named(h.dir, name, to as *CChar, borrow mut vn as *mut *mut vnode, oldName, VFS_PATH_MAX);
+    }
+    if (rc == 0) {
+        vnode_put(vn);
+        rc = vfs_pivot_root(h.dir, name, text as *CChar, to as *CChar);
+    }
+    if (rc == 0 && !name.isNull()) {
+        let inNew = below(name, toName as *CChar);
+        let put = below(oldName as *CChar, toName as *CChar);
+        var n: usize = 0;
+        if (inNew.isNull() && !put.isNull()) {
+            n = strlcpy(now, put, VFS_PATH_MAX);
+        }
+        if (n < VFS_PATH_MAX) {
+            let _ = strlcpy(past(now as *CChar, n), if (inNew.isNull()) name else inNew, VFS_PATH_MAX - n);
+        }
+        let _ = process_fchdir(h.dir, if (*Ptr.toBorrow(now as *u8) == 0) "/\0".ptr as *CChar else now as *CChar);
+    }
+    if (rc == 0) {
+        let root = vfs_root();
+        rootsFollow(top, root);
+        vnode_put(root);
+    }
+    vnode_put(top);
+    herePut(mut h);
+    kfree(text as *mut void);
+    return rc as i64;
 }
 
 /// statfs(2) and fstatfs(2) over vnode_statfs (df). The fsid is the mount's id, which names one mount for as long as
@@ -216,10 +578,11 @@ unsafe fn putStatfs(ubuf: u64, vn: *mut vnode) -> i32 {
     st[4] = sf.bavail;
     st[5] = sf.files;
     st[6] = sf.ffree;
-    st[7] = Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).id;
+    st[7] = Ptr.toBorrow(Ptr.toBorrow(vnode_real(vn) as *vnode).mnt as *mount).id;
     st[8] = sf.namelen as u64;
     st[9] = sf.bsize as u64;
-    st[10] = if ((sf.flags & MOUNT_RDONLY) != 0) LX_ST_RDONLY as u64 else 0;
+    // ST_RDONLY, ST_NOSUID, ST_NODEV and ST_NOEXEC, whose values are the mount flags' own.
+    st[10] = (if ((sf.flags & MOUNT_RDONLY) != 0) LX_ST_RDONLY as u64 else 0) | ((sf.flags as u64 >> 8) & 7) << 1;
     return if (copy_to_user(ubuf, borrow st as *[u64; 15] as *void, 120) != 0) -EFAULT else 0;
 }
 

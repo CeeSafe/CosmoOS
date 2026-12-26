@@ -465,6 +465,15 @@ service state, `proc` 912 / 939 ms from 235, `fpu` 664 / 665 ms from 4
 `proc-fs`, `syscalls`, and since the file-regions unit `mmap` (264 / 300 ms then; 1186 / 1468 ms since the shared-futex unit added its two-process waits, three deliberate timeouts and the futex bench). Time here is spawning and waiting, not
 checking.
 
+## Process domains (`tests/host/test_domain.c`)
+
+`kernel/process/domain.cee` over 60,000 random steps, against the same tree of domains kept plainly in the test:
+domains started inside others, with numbers of their own and without, processes started in them and ended, first
+processes among them, and references dropped while members remain. After every eighth step each process is asked for by
+every number it has: what it is called in its own domain, in those above and in one that does not see it, both ways,
+and whether a signal from inside ends the first one. When a first process ends, the test's processes take their time
+to go, and nothing may be left in its domain or start there again; at the end nothing is left allocated.
+
 ## The executable validator (`tests/host/test_elf.c`)
 
 `elf_validate_for` (`kernel/process/elfparse.cee`, in CeeSafe; roadmap
