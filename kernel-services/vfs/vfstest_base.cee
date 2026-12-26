@@ -65,6 +65,7 @@ extern "C" {
     fn vfs_umount2(path: *CChar, flags: u32) -> i32;
     fn vfs_mount_count() -> u32;
     fn vfs_vnode_count() -> u32;
+    fn disk_nodes_settle();
     fn vfs_root() -> *mut vnode;
     fn vnode_put(vn: *mut vnode);
     fn file_read(f: *mut file, buf: *mut void, len: usize) -> i64;
@@ -935,6 +936,7 @@ unsafe fn selftestVfsSymlinkNofollow(reason: *mut *CChar) -> bool {
 /// Safety: `reason` is writable; runs at boot, alone, with the boot archive in /boot.
 @export("selftest_vfs_ramfs")
 unsafe fn selftestVfsRamfs(reason: *mut *CChar) -> bool {
+    disk_nodes_settle(); // a disk's node in /dev comes and goes a moment after the disk
     let vnodes0 = vfs_vnode_count();
     var stBytes: [u64; 7] = [0; 7];
     let s = borrow mut stBytes as *mut [u64; 7] as *mut cosmo_stat;
@@ -1247,6 +1249,7 @@ unsafe fn selftestVfsRamfs(reason: *mut *CChar) -> bool {
     if (!(vfs_mount_count() == mounts0)) {
         return failed(reason, "check failed: vfs_mount_count() == mounts0 at line 1108\0");
     }
+    disk_nodes_settle();
     if (!(vfs_vnode_count() == vnodes0)) {
         return failed(reason, "check failed: vfs_vnode_count() == vnodes0 at line 1111\0");
     }
@@ -1592,6 +1595,7 @@ unsafe fn concurrencyPinned(reason: *mut *CChar) -> bool {
             break;
         }
     }
+    disk_nodes_settle(); // a disk's node in /dev comes and goes a moment after the disk
     let vnodes0 = vfs_vnode_count();
     var f = 0 as *mut file;
     let fp = borrow mut f as *mut *mut file;
@@ -1691,6 +1695,7 @@ unsafe fn concurrencyPinned(reason: *mut *CChar) -> bool {
     if (!(rmdir("/tmp/vc\0") == 0)) {
         return failed(reason, "check failed: vfs_rmdir(NULL, \"/tmp/vc\") == 0 at line 1528\0");
     }
+    disk_nodes_settle();
     if (!(vfs_vnode_count() == vnodes0)) {
         return failed(reason, "check failed: vfs_vnode_count() == vnodes0 at line 1531\0");
     }

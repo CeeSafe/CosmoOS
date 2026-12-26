@@ -6698,3 +6698,12 @@ system or the new one stood still is not known.
 Ten runs of the test on that commit passed here, two beside each other.
 `Boot.late` prints the system's last 20 lines and where the processors stand
 since, in every test that waits for something.
+
+## `cosmofs-replay`: one vnode off, x86-64, 2026-12-26
+
+`check failed: vfs_vnode_count() == vnodes0`, once, in a whole boot beside an AArch64 guest, on a
+branch that changes the network only. **Attributed and fixed the same day** (`vnode-count`): a
+disk's node in `/dev` is a vnode, and the thread `devnodes` removes it a moment after the disk is
+gone. The test counted within that moment. `tools/vnode-count-probe.py --old` makes the moment
+200 ms long, and the test fails each time. It waits for the nodes now, as do the three other
+tests that count vnodes.

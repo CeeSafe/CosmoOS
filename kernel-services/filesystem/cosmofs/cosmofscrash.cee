@@ -82,6 +82,7 @@ extern "C" {
     fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_sync() -> i32;
     fn vfs_vnode_count() -> u32;
+    fn disk_nodes_settle();
     fn cosmofs_format(bd: *mut blkdev) -> i32;
     fn cosmofs_check(mnt: *mut mount, out: *mut cosmofs_check_report, flags: u32) -> i32;
     fn cosmofs_test_set_writeback(mnt: *mut mount, on: bool);
@@ -809,6 +810,7 @@ unsafe fn selftestReplay(reason: *mut *CChar) -> bool {
 
 /// Safety: `reason` writable.
 unsafe fn replay(c: borrow mut Crash, reason: *mut *CChar) -> bool {
+    disk_nodes_settle(); // a disk's node in /dev comes and goes a moment after the disk
     let vnodes0 = vfs_vnode_count();
     var p = [0u8; 96];
     let mnt = mntPath(mut p, "");
@@ -916,6 +918,7 @@ unsafe fn replay(c: borrow mut Crash, reason: *mut *CChar) -> bool {
     if (!ok) {
         return failed(reason, "check failed: ok at line 843\0");
     }
+    disk_nodes_settle();
     if (vfs_vnode_count() != vnodes0) {
         return failed(reason, "check failed: vfs_vnode_count() == vnodes0 at line 846\0");
     }
