@@ -20,7 +20,7 @@ import time
 
 READY = b"HID-KEYTEST-READY"
 
-# What is typed, and what kernel/device/hidtest.c expects to read back.
+# What is typed, and what kernel/device/hidtest.cee expects to read back.
 LINE = "cosmo Types 42!"
 
 # A second line, typed with the keys overlapping: x goes down, then y
@@ -64,14 +64,18 @@ def _key_events(ch):
 
 
 class KeyTest:
-    def __init__(self):
+    def __init__(self, mouse=None):
+        self.mouse = mouse               # the port a mouse is on, or None
         self.sock_path = os.path.join(tempfile.mkdtemp(prefix="cosmo-qmp-"), "qmp.sock")
         self.results = {"typed": 0}
         self.error = None
         self.ran = False
 
     def env(self):
-        return {"QEMU_QMP": self.sock_path, "QEMU_FWCFG_KEYTEST": "1"}
+        env = {"QEMU_QMP": self.sock_path, "QEMU_FWCFG_KEYTEST": "1"}
+        if self.mouse is not None:
+            env.update({"QEMU_MOUSE": self.mouse, "QEMU_FWCFG_KEYTEST": "2"})
+        return env
 
     def _connect(self, deadline):
         while time.monotonic() < deadline:
@@ -154,6 +158,24 @@ class KeyTest:
         if shift:
             self._send_key(sock, "shift", False)
 
+    # What hidtest.cee's hid-mouse expects, whole: 12 moves of 30 right and
+    # 7 up, a click, and the wheel turned twice away from the person. The
+    # device adds up what it was told since it was last asked, so only the
+    # sums are the test's; a button needs the gap a key does.
+    def _send_mouse(self, sock):
+        def event(kind, data):
+            self._command(sock, "input-send-event", {"events": [{"type": kind, "data": data}]})
+            time.sleep(self.KEY_GAP_S)
+        for _ in range(12):
+            event("rel", {"axis": "x", "value": 30})
+            event("rel", {"axis": "y", "value": -7})
+        event("btn", {"down": True, "button": "left"})
+        time.sleep(self.ROLLOVER_GAP_S)
+        event("btn", {"down": False, "button": "left"})
+        for _ in range(2):
+            event("btn", {"down": True, "button": "wheel-up"})
+            event("btn", {"down": False, "button": "wheel-up"})
+
     def _wait_ready(self, log_path, proc, deadline):
         while time.monotonic() < deadline and proc.poll() is None:
             try:
@@ -184,6 +206,8 @@ class KeyTest:
                 self.results["typed"] += len(ROLLOVER)
                 self._send_char(sock, "\n")
                 self.results["typed"] += 1
+                if self.mouse is not None:
+                    self._send_mouse(sock)
                 time.sleep(0.3)   # let the last key reach the device before the socket goes
             self.ran = True
         except Exception as e:  # noqa: BLE001

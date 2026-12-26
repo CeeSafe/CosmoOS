@@ -25,11 +25,12 @@ FIX_SUBJECTS = [
     "fix: keep a quarantined USB request on a repeated cancel",
     "fix: return cancelled USB requests only after an acknowledged stop",
 ]
+# Without the fix's one hunk in usb_hid.c: that driver is written anew in CeeSafe
+# (usb_hid.cee), and neither proof uses a keyboard or a mouse.
 SOURCES = [
     "drivers/usb/xhci.c",
     "drivers/usb/usb.c",
     "drivers/usb/usb_storage.c",
-    "drivers/usb/usb_hid.c",
     "drivers/usb/usb_hub.c",
     "drivers/include/drivers/usb.h",
 ]
@@ -62,6 +63,13 @@ def restore_old(tree, shas):
         if not patch.strip():
             raise RuntimeError(f"fix commit {sha} changes none of {SOURCES}")
         subprocess.run(["git", "-C", str(tree), "apply", "-R", "--index"], input=patch, check=True)
+    # The drivers written since call what the fix added: the old tree gets it back, doing nothing.
+    usb, header = tree / "drivers/usb/usb.c", tree / "drivers/include/drivers/usb.h"
+    header.write_text(header.read_text().replace("int usb_cancel(struct usb_request *r, int status);\n",
+                      "int usb_cancel(struct usb_request *r, int status);\n"
+                      "void usb_note_quarantine(struct usb_device *udev, const char *what, size_t bytes);\n", 1))
+    usb.write_text(usb.read_text() + "\nvoid usb_note_quarantine(struct usb_device *udev, const char *what, size_t bytes)\n"
+                   "{\n    (void)udev, (void)what, (void)bytes;\n}\nEXPORT_SYMBOL(usb_note_quarantine);\n")
     xhci = (tree / "drivers/usb/xhci.c").read_text()
     if "td->quarantined" in xhci or "ep_stop_and_drain" not in xhci:
         raise RuntimeError("reverse-applied tree does not have the old cancel")

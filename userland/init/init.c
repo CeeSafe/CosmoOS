@@ -1,12 +1,10 @@
 /*
  * init.c - PID 1 (docs/userland/design.md).
  *
- * Runs /etc/rc through the shell, then the console shell, and exits with
- * the shell's status when it ends (the kernel treats init's exit as the
- * end of the boot). With --selftest it exercises every native system
- * call through libc and reports USERTEST: PASS or FAIL; --crash faults on
- * purpose; --block reads the console and --spin loops, both so the kernel
- * self-test can kill them.
+ * Runs /etc/rc through the shell, then the console shell, and exits with the shell's status when it ends (the kernel
+ * treats init's exit as the end of the boot). With --selftest it exercises every native system call through libc and
+ * reports USERTEST: PASS or FAIL; --crash faults on purpose; --block reads the console and --spin loops, both so the
+ * kernel self-test can kill them.
  */
 
 #include <arpa/inet.h>
@@ -549,7 +547,8 @@ static void net_selftest(void)
         int refused = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
         me.sa_port = 5998;
         rc = connect(refused, &me, sizeof(me));
-        CHECK(rc < 0 && (errno == EINPROGRESS || errno == ECONNREFUSED));
+        int first = errno;
+        CHECK(rc < 0 && (first == EINPROGRESS || first == ECONNREFUSED));
         for (int i = 0; i < 200 && !(cosmo_ioready(refused) & COSMO_IO_ERROR); i++)
             cosmo_sleep_ns(1000000);
         /*
@@ -575,7 +574,8 @@ static void net_selftest(void)
         size_t narrow = 2;
         CHECK(cosmo_getsockopt(refused, COSMO_SOL_SOCKET, COSMO_SO_ERROR, buf, &narrow) == -COSMO_EINVAL);
         CHECK(cosmo_getsockopt(999, COSMO_SOL_SOCKET, COSMO_SO_ERROR, buf, 0) == -COSMO_EBADF);
-        CHECK(connect(refused, &me, sizeof(me)) < 0 && errno == ECONNREFUSED);
+        /* A first call that was refused before it returned has had its answer: the next one is a new attempt. */
+        CHECK(connect(refused, &me, sizeof(me)) < 0 && (errno == ECONNREFUSED || (first == ECONNREFUSED && errno == EINPROGRESS)));
         CHECK(close(refused) == 0);
         CHECK(cosmo_ioready(0) & COSMO_IO_WRITABLE);           /* the console */
         CHECK(cosmo_setnonblock(0, 1) == -COSMO_EOPNOTSUPP);   /* it never blocks a writer */

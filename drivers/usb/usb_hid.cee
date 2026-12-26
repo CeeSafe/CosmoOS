@@ -1,0 +1,962 @@
+// usb_hid.cee - USB keyboards and mice, module `usb_hid` (scripts/cee-gen.py's MODULES; docs/drivers/usb/design.md,
+// "The keyboard and the mouse").
+//
+// One driver for a whole device, since a wireless receiver is one device with a keyboard's interface and a mouse's:
+// every interface this driver knows gets a port of its own, an interrupt IN endpoint with a request resubmitted from its
+// own completion, for as long as the device is there.
+//
+//   - a keyboard speaks the boot protocol: eight bytes, the modifiers, a reserved byte and six keys, which is what a
+//     device sends after SET_PROTOCOL(boot), whatever its report descriptor says;
+//   - a mouse speaks its own protocol, which its report descriptor describes: where the buttons, the motion and the
+//     wheel are, how wide, and in which of the device's reports. Boot reports have no wheel and eight bits of motion, so
+//     they serve only a boot mouse whose descriptor says nothing this driver can use;
+//   - an absolute pointer (a tablet, a touch screen) is not a mouse and is not driven.
+//
+// A report goes first to /dev/input (input.cee), which takes it while a program holds the device; otherwise keys go to
+// the console tty through tty_input, in interrupt context, exactly as the UART drivers' bytes do, and motion goes nowhere.
+//
+// An error of a transfer's (a bad cable, a device that stalls) halts the endpoint. A worker thread, asleep at all other
+// times, clears it and asks again; ten in a row with no report between them, and the port is given up.
+
+@header("kernel/completion.h", "kernel/thread.h", "kernel/timer.h", "kernel/tty.h")
+extern "C" {
+    struct thread;
+    struct tty;
+    struct completion;
+    @effects()
+    fn completion_init(c: *mut completion, name: *CChar);
+    @effects()
+    fn complete(c: *mut completion);
+    @effects(sleep)
+    fn wait_for_completion(c: *mut completion);
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+    @effects()
+    fn tty_console() -> *mut tty;
+    @effects()
+    fn tty_input(t: *mut tty, buf: *u8, len: usize);
+}
+
+/// input.cee's, which no header has: true when /dev/input took it.
+extern "C" {
+    @effects()
+    fn input_hid_report(report: *u8, previous: *u8) -> bool;
+    @effects()
+    fn input_pointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool;
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const ECANCELED: i32 = 125;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+
+// ---- The class's numbers (HID 1.11 4.2, 4.3, 7.1 and 7.2) ----
+
+const CLASS_HID: u8 = 0x03;
+const SUBCLASS_BOOT: u8 = 0x01;
+const PROTOCOL_KEYBOARD: u8 = 0x01;
+const PROTOCOL_MOUSE: u8 = 0x02;
+const DT_INTERFACE: u8 = 4;
+const DT_HID: u8 = 0x21;
+const DT_REPORT: u8 = 0x22;
+const SET_IDLE: u8 = 0x0a;
+const SET_PROTOCOL: u8 = 0x0b;
+const BOOT: u16 = 0;
+const REPORT: u16 = 1;
+
+const PORTS: usize = 4;            // the core's USB_MAX_INTERFACES
+const KEY_REPORT: u32 = 8;         // a boot keyboard's report
+const REPORT_MOST: u32 = 256;      // the longest report taken from a mouse
+const DESCRIPTOR_MOST: u32 = 1024; // the longest report descriptor read
+const RETRY_NS: u64 = 100000000;   // between an error and the clear: 100 ms
+const TRIES: u32 = 10;
+
+// Modifier bits (byte 0 of a boot report): left and right.
+const MOD_CTRL: u8 = 0x11;
+const MOD_SHIFT: u8 = 0x22;
+
+// Usages 0x00-0x38 (HID Usage Tables 10) as a US layout's characters, plain and shifted. 0 means no character: the tty
+// has no use for a function key and no way to say so.
+const PLAIN: [u8; 57] = [
+    0, 0, 0, 0, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c,             // 00-0f
+    0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x31, 0x32, // 10-1f
+    0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x2d, 0x3d, 0x5b, // 20-2f
+    0x5d, 0x5c, 0, 0x3b, 0x27, 0x60, 0x2c, 0x2e, 0x2f,                                              // 30-38
+];
+const SHIFTED: [u8; 57] = [
+    0, 0, 0, 0, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c,             // 00-0f
+    0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x21, 0x40, // 10-1f
+    0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x0a, 0x1b, 0x08, 0x09, 0x20, 0x5f, 0x2b, 0x7b, // 20-2f
+    0x7d, 0x7c, 0, 0x3a, 0x22, 0x7e, 0x3c, 0x3e, 0x3f,                                              // 30-38
+];
+
+/// One key's character with `mods` held, or 0 for none. A control letter is the control byte the tty already
+/// understands (^D ends a line, ^U clears it); any other key with control held is none, rather than its plain character.
+fn characterOf(usage: u8, mods: u8) -> u8 {
+    if (usage as usize >= PLAIN.length) {
+        return 0;
+    }
+    if ((mods & MOD_CTRL) != 0) {
+        let c = PLAIN[usage as usize];
+        return if (c >= 0x61 && c <= 0x7a) c - 0x60 else 0;
+    }
+    return if ((mods & MOD_SHIFT) != 0) SHIFTED[usage as usize] else PLAIN[usage as usize];
+}
+
+// ---- A mouse's report descriptor (HID 1.11 6.2.2) ----
+
+const USAGE_POINTER: u32 = 0x00010001;
+const USAGE_MOUSE: u32 = 0x00010002;
+const USAGE_X: u32 = 0x00010030;
+const USAGE_Y: u32 = 0x00010031;
+const USAGE_WHEEL: u32 = 0x00010038;
+const USAGE_BUTTON_1: u32 = 0x00090001;
+const INPUT_CONSTANT: u32 = 0x01;
+const INPUT_VARIABLE: u32 = 0x02;
+const INPUT_RELATIVE: u32 = 0x04;
+
+/// A value in a report: its first bit, counted from the report's first byte, and its bits; none when it has no bits.
+struct Field {
+    at: u32;
+    size: u32;
+}
+
+/// Where a mouse's report holds what this driver wants.
+struct Layout {
+    /// The report's number, its first byte, when the device numbers its reports; else 0.
+    id: u8;
+    x: Field;
+    y: Field;
+    wheel: Field;
+    buttons: [Field; 8];
+    /// The motion is a place and not a distance: not a mouse.
+    absolute: bool;
+    /// Bytes of the longest report this interface sends, whichever that is.
+    longest: u32;
+}
+
+const NOWHERE: Field = Field { at: 0, size: 0 };
+
+fn emptyLayout(id: u8) -> Layout {
+    return Layout {
+        id: id, x: NOWHERE, y: NOWHERE, wheel: NOWHERE, buttons: [NOWHERE; 8], absolute: false,
+        longest: 0,
+    };
+}
+
+/// The boot protocol's mouse: three buttons and eight bits of motion each way (HID 1.11 B.2).
+fn bootLayout() -> Layout {
+    var l = emptyLayout(0);
+    for (i in 0..3u32) {
+        l.buttons[i as usize] = Field { at: i, size: 1 };
+    }
+    l.x = Field { at: 8, size: 8 };
+    l.y = Field { at: 16, size: 8 };
+    l.longest = 3;
+    return l;
+}
+
+/// The items whose value stays until it is given again.
+struct Globals {
+    page: u32;
+    size: u32;
+    count: u32;
+    id: u8;
+}
+
+/// The items that are the next main item's only: the usages, one by one or a range.
+struct Locals {
+    list: [u32; 16];
+    listed: usize;
+    low: u32;
+    high: u32;
+    ranged: bool;
+}
+
+const NO_LOCALS: Locals = Locals { list: [0; 16], listed: 0, low: 0, high: 0, ranged: false };
+
+/// The usage of element `i` of a field: the usages in their order, of which the last one serves all that are left. One
+/// that names no page is of the page in force.
+fn usageOf(l: borrow Locals, page: u32, i: u32) -> u32 {
+    var u: u32 = 0;
+    if (l.ranged) {
+        let span = l.high.saturatingSub(l.low);
+        u = l.low.wrappingAdd(if (i < span) i else span);
+    } else if (l.listed > 0) {
+        u = l.list[if ((i as usize) < l.listed) i as usize else l.listed - 1];
+    }
+    return if ((u >> 16) == 0) page << 16 | u else u;
+}
+
+/// The first report of a mouse's (or a pointer's) that has motion both ways, or null when there is none, or when the
+/// descriptor does not walk, nests more than this keeps, or has a report longer than this driver takes.
+fn layoutOf(d: Slice<u8>) -> Layout? {
+    var g = Globals { page: 0, size: 0, count: 0, id: 0 };
+    var stack: [Globals; 4] = [Globals { page: 0, size: 0, count: 0, id: 0 }; 4];
+    var stacked: usize = 0;
+    var l = NO_LOCALS;
+    var ids: [u8; 16] = [0; 16]; // the reports seen, and the bits of each so far
+    var bits: [u32; 16] = [0; 16];
+    var reports: usize = 0;
+    var depth: u32 = 0;
+    var inside = false; // in a mouse's application collection
+    var out = emptyLayout(0);
+    var off: usize = 0;
+    while (off < d.length) {
+        let b = d[off];
+        if (b == 0xfe) { // a long item, of which none is defined
+            if (off + 2 >= d.length) {
+                return null;
+            }
+            off += 3 + d[off + 1] as usize;
+            continue;
+        }
+        let n: usize = if ((b & 3) == 3) 4 else (b & 3) as usize;
+        if (off + 1 + n > d.length) {
+            return null;
+        }
+        var v: u32 = 0;
+        for (i in 0..n) {
+            v |= (d[off + 1 + i] as u32) << (truncate<u32>(i) * 8);
+        }
+        off += 1 + n;
+        let tag = b & 0xfc;
+        if (tag == 0x04) {
+            g.page = v & 0xffff;
+        } else if (tag == 0x74) {
+            g.size = v;
+        } else if (tag == 0x94) {
+            g.count = v;
+        } else if (tag == 0x84) {
+            g.id = truncate<u8>(v);
+        } else if (tag == 0xa4) {
+            if (stacked == stack.length) {
+                return null;
+            }
+            stack[stacked] = g;
+            stacked += 1;
+        } else if (tag == 0xb4) {
+            if (stacked == 0) {
+                return null;
+            }
+            stacked -= 1;
+            g = stack[stacked];
+        } else if (tag == 0x08) {
+            if (l.listed < l.list.length) {
+                l.list[l.listed] = v;
+                l.listed += 1;
+            }
+        } else if (tag == 0x18) {
+            l.low = v;
+            l.ranged = true;
+        } else if (tag == 0x28) {
+            l.high = v;
+            l.ranged = true;
+        } else if (tag == 0xa0) {
+            if (depth == 0) {
+                let u = usageOf(borrow l, g.page, 0);
+                inside = v == 1 && (u == USAGE_MOUSE || u == USAGE_POINTER);
+            }
+            depth = depth.saturatingAdd(1);
+            l = NO_LOCALS;
+        } else if (tag == 0xc0) {
+            if (depth == 0) {
+                return null;
+            }
+            depth -= 1;
+            l = NO_LOCALS;
+        } else if (tag == 0x80) {
+            var r: usize = 0;
+            while (r < reports && ids[r] != g.id) {
+                r += 1;
+            }
+            if (r == reports) {
+                if (reports == ids.length) {
+                    return null;
+                }
+                ids[r] = g.id;
+                bits[r] = if (g.id != 0) 8 else 0;
+                reports += 1;
+            }
+            if (g.size > REPORT_MOST * 8 || g.count > REPORT_MOST * 8 || bits[r] + g.size * g.count > REPORT_MOST * 8) {
+                return null;
+            }
+            let wanted = inside && (v & INPUT_CONSTANT) == 0 && (v & INPUT_VARIABLE) != 0;
+            if (wanted && g.size >= 1 && g.size <= 32) {
+                if (g.id != out.id && (out.x.size == 0 || out.y.size == 0)) {
+                    out = emptyLayout(g.id); // the report before had no motion
+                }
+                if (g.id == out.id) {
+                    for (i in 0..g.count) {
+                        place(
+                            mut out,
+                            usageOf(borrow l, g.page, i),
+                            Field { at: bits[r] + i * g.size, size: g.size },
+                            v,
+                        );
+                    }
+                }
+            }
+            bits[r] += g.size * g.count;
+            l = NO_LOCALS;
+        } else if (tag == 0x90 || tag == 0xb0) {
+            l = NO_LOCALS; // an output or a feature: other reports than these
+        }
+    }
+    if (out.x.size == 0 || out.y.size == 0) {
+        return null;
+    }
+    for (r in 0..reports) {
+        let bytes = (bits[r] + 7) / 8;
+        if (bytes > out.longest) {
+            out.longest = bytes;
+        }
+    }
+    return out;
+}
+
+/// Records field `f` of an input with `flags`, if its usage is one this driver wants and it is the first of that usage.
+fn place(out: borrow mut Layout, usage: u32, f: Field, flags: u32) {
+    if (usage == USAGE_X && out.x.size == 0) {
+        out.x = f;
+        out.absolute = (flags & INPUT_RELATIVE) == 0;
+    } else if (usage == USAGE_Y && out.y.size == 0) {
+        out.y = f;
+    } else if (usage == USAGE_WHEEL && out.wheel.size == 0) {
+        out.wheel = f;
+    } else if (usage >= USAGE_BUTTON_1 && usage < USAGE_BUTTON_1 + 8) {
+        let i = (usage - USAGE_BUTTON_1) as usize;
+        if (out.buttons[i].size == 0) {
+            out.buttons[i] = f;
+        }
+    }
+}
+
+/// The field's bits in report `r`, signed; 0 when the report is too short to have it.
+fn valueOf(r: Slice<u8>, f: Field) -> i64 {
+    if (f.size == 0 || (f.at + f.size) as usize > r.length * 8) {
+        return 0;
+    }
+    var v: i64 = 0;
+    for (i in 0..f.size) {
+        let at = f.at + i;
+        if ((r[(at / 8) as usize] >> truncate<u8>(at % 8) & 1) != 0) {
+            let one = truncate<i64>((1 as u64) << i);
+            v += if (i + 1 == f.size && f.size > 1) -one else one;
+        }
+    }
+    return v;
+}
+
+fn within(v: i64, most: i64) -> i64 => if (v > most) most else if (v < -most) -most else v;
+
+// ---- The device ----
+
+/// One interface: a keyboard or a mouse. It never moves, and is freed once the controller cannot reach it.
+struct Port {
+    req: usb_request; // C state, zero-filled when made
+    owner: *mut Hid;
+    index: u32;
+    buf: *mut u8;
+    length: u32;
+    mouse: bool;
+    layout: Layout;
+}
+
+/// What a port's completion and the worker share, under the device's lock.
+struct State {
+    /// A keyboard's last report, to tell a press from a key still held; a mouse's buttons, in the first byte.
+    last: [u8; 8];
+    /// The request is not out: an error halted the endpoint, or the controller did not take it. The worker's to put right.
+    halted: bool;
+    tries: u32;
+}
+
+struct Shared {
+    /// Remove has begun: nothing is submitted any more.
+    stopping: bool;
+    /// `wake` is completed, or about to be: once until the worker makes it new.
+    woken: bool;
+    ports: [State; 4];
+    reports: u64;
+    keys: u64;
+    dropped: u64;
+    errors: u64;
+}
+
+/// One device. Everything but the lock's contents is set by probe before anything else can run, and only read after.
+struct Hid {
+    wake: completion; // C state, zero-filled when made
+    udev: *mut usb_device;
+    ports: [*mut Port; 4];
+    worker: *mut thread;
+    state: Box<IrqSpinLock<Shared>, KernelHeap>;
+}
+
+/// Gives the controller the port's request, unless it has it or the device is going. One it does not take is the
+/// worker's to try again.
+/// Safety: the request is the driver's, which the caller has seen under the lock it holds.
+@context(irq)
+fn give(p: borrow Port, s: borrow mut Shared) {
+    if (s.stopping) {
+        return;
+    }
+    let rc = unsafe { usb_submit(borrow p.req as *usb_request as *mut usb_request) };
+    if (rc != 0 && rc != -ENODEV) {
+        s.ports[p.index as usize].halted = true;
+    }
+}
+
+/// A keyboard's report `now` after `last`. A report is the set of keys held right now and not a stream of events, so a
+/// press is a key in this one that was not in the last. A key held down repeats nothing.
+/// Safety: input_hid_report reads eight bytes of each; tty_input copies the byte.
+@context(irq)
+fn keyboardReport(s: borrow mut Shared, now: borrow [u8; 8], last: borrow [u8; 8]) {
+    if (unsafe { input_hid_report(now as *[u8; 8] as *u8, last as *[u8; 8] as *u8) }) {
+        return; // a program has the keys
+    }
+    for (i in 2..8usize) {
+        let usage = now[i];
+        if (usage <= 3) {
+            continue; // 0 is no key; 1 to 3 are errors, such as more keys held than the report can say
+        }
+        var held = false;
+        for (k in 2..8usize) {
+            held = held || last[k] == usage;
+        }
+        if (held) {
+            continue;
+        }
+        var c = characterOf(usage, now[0]);
+        if (c == 0) {
+            s.dropped += 1;
+            continue;
+        }
+        unsafe { tty_input(tty_console(), borrow c as *u8, 1); }
+        s.keys += 1;
+    }
+}
+
+/// A mouse's report: what changed goes to /dev/input. The buttons held.
+/// Safety: input_pointer takes values, in any context.
+@context(irq)
+fn mouseReport(l: borrow Layout, r: Slice<u8>, held: u8) -> u8 {
+    if (l.id != 0 && (r.length == 0 || r[0] != l.id)) {
+        return held; // another of the device's reports
+    }
+    var buttons: u8 = 0;
+    for (i in 0..8usize) {
+        if (valueOf(r, l.buttons[i]) != 0) {
+            buttons |= (1 as u8) << truncate<u8>(i);
+        }
+    }
+    let dx = truncate<i16>(within(valueOf(r, l.x), 32767));
+    let dy = truncate<i16>(within(valueOf(r, l.y), 32767));
+    let wheel = truncate<i8>(within(valueOf(r, l.wheel), 127));
+    if (buttons != held || dx != 0 || dy != 0 || wheel != 0) {
+        let _ = unsafe { input_pointer(buttons, dx, dy, wheel) };
+    }
+    return buttons;
+}
+
+/// A report has come, or none will: the completion of every port's request.
+/// Safety: the controller calls it with a request probe filled in, whose `arg` is its Port; the Port and its owner
+/// outlive every request (remove), and its buffer holds `length` bytes, of which the controller wrote `actual`.
+@callback
+@context(irq)
+fn reportDone(r: *mut usb_request) {
+    let q = unsafe { Ptr.toBorrow(r as *usb_request) };
+    let p = unsafe { Ptr.toBorrow(q.arg as *Port) };
+    let h = unsafe { Ptr.toBorrow(p.owner as *Hid) };
+    let i = p.index as usize;
+    var wake = false;
+    {
+        var guard = h.state.lock();
+        let s = guard.data();
+        if (q.status == 0) {
+            let n = if (q.actual < p.length) q.actual else p.length;
+            let bytes = unsafe { Slice.fromRaw(p.buf as *u8, n as usize) };
+            s.ports[i].tries = 0;
+            let last = s.ports[i].last;
+            if (p.mouse) {
+                s.ports[i].last[0] = mouseReport(borrow p.layout, bytes, last[0]);
+                s.reports += 1;
+            } else if (n >= KEY_REPORT) {
+                var now: [u8; 8] = [0; 8];
+                for (k in 0..8usize) {
+                    now[k] = bytes[k];
+                }
+                keyboardReport(s, borrow now, borrow last);
+                s.ports[i].last = now;
+                s.reports += 1;
+            } else {
+                s.errors += 1; // a short report says nothing; ask again
+            }
+            give(p, s);
+        } else if (q.status != -ENODEV && q.status != -ECANCELED) {
+            s.errors += 1;
+            s.ports[i].halted = true;
+        }
+        if (s.ports[i].halted && !s.stopping && !s.woken) {
+            s.woken = true;
+            wake = true;
+        }
+    }
+    if (wake) {
+        unsafe { complete(borrow h.wake as *completion as *mut completion); }
+    }
+}
+
+// ---- The worker ----
+
+/// Puts right every port whose request is not out. Whether there is one left to try again.
+/// Safety: from the worker, with no lock held; the device lives until remove has joined the worker.
+fn mend(h: borrow Hid) -> bool {
+    var again = false;
+    for (i in 0..PORTS) {
+        if (h.ports[i].isNull()) {
+            continue;
+        }
+        let p = unsafe { Ptr.toBorrow(h.ports[i] as *Port) };
+        var tries: u32 = 0;
+        {
+            var guard = h.state.lock();
+            let s = guard.data();
+            if (s.stopping || !s.ports[i].halted || s.ports[i].tries > TRIES) {
+                continue;
+            }
+            s.ports[i].tries += 1;
+            tries = s.ports[i].tries;
+        }
+        if (tries > TRIES) {
+            unsafe {
+                klog(
+                    KLOG_ERROR, "usb-hid: %s: endpoint 0x%02x fails again and again; given up\0".ptr as *CChar,
+                    Usb.nameOf(h.udev), p.req.ep as u32,
+                );
+            }
+            continue;
+        }
+        let rc = unsafe { usb_clear_halt(h.udev, p.req.ep) };
+        var guard = h.state.lock();
+        let s = guard.data();
+        if (rc == 0) {
+            s.ports[i].halted = false;
+            give(p, s);
+        }
+        again = again || s.ports[i].halted;
+    }
+    return again;
+}
+
+/// The worker thread: asleep until a completion or remove wakes it.
+/// Safety: started by probe with the device's Hid, which remove keeps until thread_join has returned. `wake` is made new
+/// only here, when wait_for_completion has said that complete() is done with it, and under the lock that `woken` lets
+/// one completer through.
+@callback
+fn hidWorker(arg: *mut void) {
+    let h = unsafe { Ptr.toBorrow(arg as *Hid) };
+    let wake = borrow h.wake as *completion as *mut completion;
+    var running = true;
+    while (running) {
+        unsafe { wait_for_completion(wake); }
+        var again = true;
+        while (again) {
+            {
+                var guard = h.state.lock();
+                running = !guard.data().stopping;
+            }
+            if (!running) {
+                break;
+            }
+            unsafe { thread_sleep_ns(RETRY_NS); }
+            again = mend(h);
+        }
+        if (running) {
+            var guard = h.state.lock();
+            let s = guard.data();
+            // An error that came after its port was looked at found `woken` set, and is looked for here.
+            var missed = s.stopping;
+            for (i in 0..PORTS) {
+                missed = missed || (s.ports[i].halted && s.ports[i].tries <= TRIES);
+            }
+            if (!missed) {
+                unsafe { completion_init(wake, "usb-hid\0".ptr as *CChar); }
+                s.woken = false;
+            }
+        }
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+/// Safety: the completion's memory is the new state's, which nothing shares yet.
+fn makeHid(udev: *mut usb_device) -> Result<Box<Hid, KernelHeap>, AllocError> {
+    let none = State { last: [0; 8], halted: false, tries: 0 };
+    let shared = IrqSpinLock<Shared>.create("usb-hid\0".ptr as *CChar, Shared {
+        stopping: false,
+        woken: false,
+        ports: [none; 4],
+        reports: 0,
+        keys: 0,
+        dropped: 0,
+        errors: 0,
+    })?;
+    return Box.createIn(KernelHeap {}, Hid {
+        udev: udev,
+        ports: [0 as *mut Port; 4],
+        worker: 0 as *mut thread,
+        state: shared,
+    });
+}
+
+/// The length of interface `number`'s report descriptor, as its HID descriptor says (HID 1.11 6.2.1), or 0.
+fn descriptorLength(p: Slice<u8>, number: u8) -> u32 {
+    var inside = false;
+    var off: usize = 0;
+    while (off + 2 <= p.length) {
+        let n = p[off] as usize;
+        if (n < 2 || off + n > p.length) {
+            break;
+        }
+        let d = p[off..off + n];
+        if (d[1] == DT_INTERFACE && n >= 9) {
+            inside = d[2] == number && d[3] == 0;
+        } else if (inside && d[1] == DT_HID) {
+            var at: usize = 6;
+            while (at + 3 <= n) {
+                if (d[at] == DT_REPORT) {
+                    return d[at + 1] as u32 | (d[at + 2] as u32) << 8;
+                }
+                at += 3;
+            }
+        }
+        off += n;
+    }
+    return 0;
+}
+
+/// Reads interface `number`'s report descriptor and finds the mouse in it.
+/// Safety: `udev` is the live device being probed; the core writes no more into the buffer than it is told it holds.
+unsafe fn readLayout(udev: *mut usb_device, number: u8) -> Layout? {
+    let u = Ptr.toBorrow(udev as *usb_device);
+    let n = if (u.raw_len as usize <= u.raw_config.length) u.raw_len as usize else u.raw_config.length;
+    let length = descriptorLength(u.raw_config[0..n], number);
+    if (length == 0 || length > DESCRIPTOR_MOST) {
+        return null;
+    }
+    let buf = kmalloc(length as usize, 0) as *mut u8;
+    if (buf.isNull()) {
+        return null;
+    }
+    var out: Layout? = null;
+    let got = usb_control_msg(
+        udev, USB_IN | USB_TO_INTERFACE, USB_GET_DESCRIPTOR, (DT_REPORT as u16) << 8, number as u16, buf as *mut void,
+        truncate<u16>(length), 0,
+    );
+    if (got == truncate<i32>(length)) {
+        out = layoutOf(Slice.fromRaw(buf as *u8, length as usize));
+    }
+    kfree(buf as *mut void);
+    return out;
+}
+
+/// What an interface needs before its endpoint is asked: a mouse's layout and which protocol it speaks from here. Null
+/// when it is not one this driver drives.
+/// Safety: as readLayout.
+unsafe fn prepare(udev: *mut usb_device, d: borrow usb_interface_descriptor) -> Layout? {
+    let name = Usb.nameOf(udev);
+    let number = d.bInterfaceNumber;
+    let boot = d.bInterfaceSubClass == SUBCLASS_BOOT;
+    if (boot && d.bInterfaceProtocol == PROTOCOL_KEYBOARD) {
+        if (setProtocol(udev, number, BOOT) < 0) {
+            klog(KLOG_ERROR, "usb-hid: %s: SET_PROTOCOL(boot) failed\0".ptr as *CChar, name);
+            return null;
+        }
+        // Report only when something changes: an idle keyboard then costs one NAKed poll per interval instead of a
+        // report. A device that does not implement SET_IDLE is not a problem.
+        let _ = usb_control_msg(
+            udev, USB_CLASS_REQUEST | USB_TO_INTERFACE, SET_IDLE, 0, number as u16, 0 as *mut void, 0, 0,
+        );
+        return emptyLayout(0);
+    }
+    let bootMouse = boot && d.bInterfaceProtocol == PROTOCOL_MOUSE;
+    let l = readLayout(udev, number) ?? emptyLayout(0);
+    if (l.x.size != 0 && l.absolute) {
+        klog(KLOG_INFO, "usb-hid: %s: an absolute pointer; not driven\0".ptr as *CChar, name);
+        return null;
+    }
+    // A boot interface may start in either protocol, so it is told; one that is not has only its own.
+    if (l.x.size != 0 && (!boot || setProtocol(udev, number, REPORT) >= 0)) {
+        return l;
+    }
+    if (bootMouse && setProtocol(udev, number, BOOT) >= 0) {
+        return bootLayout();
+    }
+    return null;
+}
+
+/// Safety: as readLayout.
+unsafe fn setProtocol(udev: *mut usb_device, number: u8, protocol: u16) -> i32 {
+    return usb_control_msg(
+        udev, USB_CLASS_REQUEST | USB_TO_INTERFACE, SET_PROTOCOL, protocol, number as u16, 0 as *mut void, 0, 0,
+    );
+}
+
+/// One port: the interface made ready, a request and its buffer. Null when it is not driven, or there is no memory.
+/// Safety: `raw` is the state being probed, which the port goes with; `intf` is one of the device's interfaces.
+unsafe fn makePort(udev: *mut usb_device, raw: *mut Hid, intf: borrow usb_interface, index: usize) -> *mut Port {
+    var ep: u8 = 0;
+    var interval: u32 = 0;
+    var packet: u32 = 0;
+    for (k in 0..intf.nr_ep as usize) {
+        let e = borrow intf.ep[k].desc;
+        if (ep == 0 && (e.bmAttributes & USB_EP_KIND) == USB_EP_INTERRUPT && (e.bEndpointAddress & USB_EP_IN) != 0) {
+            ep = e.bEndpointAddress;
+            interval = e.bInterval as u32;
+            packet = (e.wMaxPacketSize & USB_EP_PACKET) as u32;
+        }
+    }
+    let name = Usb.nameOf(udev);
+    if (ep == 0 || packet == 0) {
+        klog(KLOG_ERROR, "usb-hid: %s: no interrupt IN endpoint\0".ptr as *CChar, name);
+        return 0 as *mut Port;
+    }
+    let none = Layout {
+        id: 0xff, x: NOWHERE, y: NOWHERE, wheel: NOWHERE, buttons: [NOWHERE; 8], absolute: true,
+        longest: 0,
+    };
+    let l = prepare(udev, borrow intf.desc) ?? none;
+    if (l.absolute) {
+        return 0 as *mut Port;
+    }
+    let mouse = l.x.size != 0;
+    // Whole packets, so that a report longer than its descriptor says is a long report and not an error.
+    let least = if (mouse) l.longest else KEY_REPORT;
+    let length = (least + packet - 1) / packet * packet;
+    let buf = kmalloc(length as usize, 0) as *mut u8;
+    if (buf.isNull()) {
+        return 0 as *mut Port;
+    }
+    match (Box.createIn(KernelHeap {}, Port {
+        owner: raw,
+        index: truncate<u32>(index),
+        buf: buf,
+        length: length,
+        mouse: mouse,
+        layout: l,
+    })) {
+        Ok(b) => {
+            let p = Box.intoRaw(b);
+            let r = borrow mut Ptr.toBorrowMut(p).req;
+            r.udev = udev;
+            r.ep = ep;
+            r.buf = buf as *mut void;
+            r.len = length;
+            r.done = reportDone;
+            r.arg = p as *mut void;
+            if (mouse) {
+                klog(
+                    KLOG_INFO, "usb-hid: %s is a mouse on endpoint 0x%02x, interval %u, %u-bit motion, %s\0".ptr as *CChar,
+                    name, ep as u32, interval, l.x.size,
+                    if (l.wheel.size != 0) "a wheel\0".ptr as *CChar else "no wheel\0".ptr as *CChar,
+                );
+            } else {
+                klog(
+                    KLOG_INFO, "usb-hid: %s is a boot keyboard on endpoint 0x%02x, interval %u\0".ptr as *CChar, name,
+                    ep as u32, interval,
+                );
+            }
+            return p;
+        }
+        Err(e) => {
+            kfree(buf as *mut void);
+            return 0 as *mut Port;
+        }
+    }
+}
+
+/// Tells the worker, and everything that would submit, that the device is going; then waits for the worker.
+/// Safety: probe or remove calls it once; the completion is completed at most once until the worker makes it new.
+fn stop(h: borrow Hid) {
+    var wake = false;
+    {
+        var guard = h.state.lock();
+        let s = guard.data();
+        s.stopping = true;
+        wake = !s.woken;
+        s.woken = true;
+    }
+    if (wake) {
+        unsafe { complete(borrow h.wake as *completion as *mut completion); }
+    }
+    if (!h.worker.isNull()) {
+        let _ = unsafe { thread_join(h.worker) };
+    }
+}
+
+/// Every port taken back and freed. False when the controller keeps any: then neither its request nor the state its
+/// completion would use may go (U10).
+/// Safety: `stop` has returned, so nothing submits.
+unsafe fn dropPorts(udev: *mut usb_device, raw: *mut Hid) -> bool {
+    let h = Ptr.toBorrowMut(raw);
+    var kept: usize = 0;
+    for (i in 0..PORTS) {
+        let p = h.ports[i];
+        if (p.isNull()) {
+            continue;
+        }
+        if (usb_cancel(borrow mut Ptr.toBorrowMut(p).req as *mut usb_request, -ENODEV) == -EIO) {
+            kept += Ptr.toBorrow(p as *Port).length as usize;
+            continue;
+        }
+        kfree(Ptr.toBorrow(p as *Port).buf as *mut void);
+        let gone: Box<Port, KernelHeap> = Box.fromRaw(p);
+        h.ports[i] = 0 as *mut Port;
+    }
+    if (kept != 0) {
+        usb_note_quarantine(udev, "the report requests\0".ptr as *CChar, kept);
+    }
+    return kept == 0;
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, with an interface IDS matched.
+@callback
+fn hidProbe(udev: *mut usb_device, intf: *mut usb_interface, id: *usb_id) -> i32 {
+    match (makeHid(udev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            unsafe { start(udev, raw); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// Makes every port and asks it for its first report. A device with none stays bound and does nothing: it is a HID that
+/// is neither (a volume knob, a power supply), which no other driver here wants.
+/// Safety: `raw` is the new state of the device being probed, not yet shared.
+unsafe fn start(udev: *mut usb_device, raw: *mut Hid) {
+    let h = Ptr.toBorrowMut(raw);
+    let u = Ptr.toBorrow(udev as *usb_device);
+    completion_init(borrow mut h.wake as *mut completion, "usb-hid\0".ptr as *CChar);
+    var found: usize = 0;
+    for (i in 0..u.nr_intf as usize) {
+        let f = borrow u.intf[i];
+        if (f.desc.bInterfaceClass != CLASS_HID || f.desc.bAlternateSetting != 0 || found == PORTS) {
+            continue;
+        }
+        h.ports[found] = makePort(udev, raw, f, found);
+        if (!h.ports[found].isNull()) {
+            found += 1;
+        }
+    }
+    let bound = Ptr.toBorrowMut(udev);
+    bound.drvdata = raw as *mut void;
+    if (found == 0) {
+        klog(KLOG_INFO, "usb-hid: %s: no keyboard and no mouse in it\0".ptr as *CChar, Usb.nameOf(udev));
+        return;
+    }
+    h.worker = thread_create(hidWorker, raw as *mut void, "usb-hid\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (h.worker.isNull()) {
+        klog(KLOG_WARN, "usb-hid: %s: no worker thread: an error will stop it\0".ptr as *CChar, Usb.nameOf(udev));
+    }
+    let shared = Ptr.toBorrow(raw as *Hid);
+    var wake = false;
+    {
+        var guard = shared.state.lock();
+        let s = guard.data();
+        for (i in 0..found) {
+            give(Ptr.toBorrow(shared.ports[i] as *Port), s);
+            wake = wake || s.ports[i].halted;
+        }
+        wake = wake && !s.woken;
+        s.woken = s.woken || wake;
+    }
+    if (wake) {
+        complete(borrow shared.wake as *completion as *mut completion);
+    }
+}
+
+/// The bus's remove: the worker stopped, every request taken back, and whatever was held down let go.
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Hid.
+@callback
+fn hidRemove(udev: *mut usb_device) {
+    let raw = unsafe { Ptr.toBorrow(udev as *usb_device) }.drvdata as *mut Hid;
+    if (raw.isNull()) {
+        return;
+    }
+    let h = unsafe { Ptr.toBorrow(raw as *Hid) };
+    stop(h);
+    unsafe {
+        let bound = Ptr.toBorrowMut(udev);
+        bound.drvdata = 0 as *mut void;
+        var mice: [bool; 4] = [false; 4];
+        for (i in 0..PORTS) {
+            mice[i] = !h.ports[i].isNull() && Ptr.toBorrow(h.ports[i] as *Port).mouse;
+        }
+        let free = dropPorts(udev, raw);
+        {
+            var guard = h.state.lock();
+            let s = guard.data();
+            for (i in 0..PORTS) { // a program with /dev/input open would think them held for ever
+                let last = s.ports[i].last;
+                let none: [u8; 8] = [0; 8];
+                if (last[..] == none[..]) {
+                    continue;
+                }
+                if (mice[i]) {
+                    let _ = input_pointer(0, 0, 0, 0);
+                } else {
+                    let _ = input_hid_report(borrow none as *[u8; 8] as *u8, borrow last as *[u8; 8] as *u8);
+                }
+            }
+            klog(
+                KLOG_INFO, "usb-hid: %s removed (%llu reports, %llu keys, %llu dropped, %llu errors)\0".ptr as *CChar,
+                Usb.nameOf(udev), s.reports, s.keys, s.dropped, s.errors,
+            );
+        }
+        if (free) {
+            let gone: Box<Hid, KernelHeap> = Box.fromRaw(raw);
+        }
+    }
+}
+
+/// Boot keyboards, boot mice, and what is neither: a mouse that speaks only its own protocol is one of the last.
+static IDS: [usb_id; 4] = [
+    usb_id { class: CLASS_HID, subclass: SUBCLASS_BOOT, protocol: PROTOCOL_KEYBOARD, flags: USB_ID_CLASS },
+    usb_id { class: CLASS_HID, subclass: SUBCLASS_BOOT, protocol: PROTOCOL_MOUSE, flags: USB_ID_CLASS },
+    usb_id { class: CLASS_HID, subclass: 0, protocol: 0, flags: USB_ID_CLASS },
+    usb_id { flags: USB_ID_END_FLAGS },
+];
+
+static mut DRIVER: usb_driver = usb_driver {
+    drv: device_driver { name: "usb-hid\0".ptr as *CChar },
+    ids: borrow IDS[0] as *usb_id,
+    probe: hidProbe,
+    remove: hidRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("usb_hid_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { usb_register_driver(borrow mut DRIVER as *mut usb_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("usb_hid_module_shutdown")
+fn moduleShutdown() {
+    unsafe { usb_unregister_driver(borrow mut DRIVER as *mut usb_driver); }
+}

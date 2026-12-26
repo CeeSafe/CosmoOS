@@ -11,14 +11,15 @@ adapters' driver registers.
 | --- | --- |
 | Module `xhci` | `modules/xhci.ko`, `MODULE_CAP_DRIVER`, no dependencies; holds the USB core (`usb.c`) and the controller driver (`xhci.c`) |
 | Module `usb_storage` | `modules/usb_storage.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
-| Module `usb_hid` | `modules/usb_hid.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
+| Module `usb_hid` | `modules/usb_hid.ko`, `MODULE_CAP_DRIVER`, depends on `xhci`; CeeSafe (`usb_hid.cee`) |
 | Module `usb_hub` | `modules/usb_hub.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
 | Module `usb_ether` | `modules/usb_ether.ko`, `MODULE_CAP_DRIVER`, depends on `xhci`; CeeSafe (`usb_ether.cee` with the device API, `drivers/ceesafe/usb.cee`) |
 | Controller | bus `pci`, class `0c/03` (serial bus, USB) with programming interface `0x30` checked in probe; UHCI/OHCI/EHCI functions are refused `-ENODEV` (the model logs `probe failed`) |
 | Devices | bus `usb`, one `struct usb_device` per attached device, named `usb<controller>-<port>` on a root port (`usb0-1`) and `<hub>.<port>` below one (`usb0-6.1`); `parent` = the controller's PCI device, or the hub |
 | Class driver | `struct usb_driver` with a `struct usb_id` table: `USB_ID_CLASS` matches an interface's class/subclass/protocol, `USB_ID_VENDOR` the device's `idVendor`/`idProduct` |
 | Storage | interface `08/06/50` or `08/02/50` (disc drives, whose commands are 12 bytes at the least); registers a `struct blkdev` under the prefix `sd` (`sda`), `dev` = the controller. A CD or DVD drive with a disc in it is one that cannot be written |
-| Keyboard | interface `03/01/01` (HID, boot protocol, keyboard); no device of its own -- characters go to the console tty through `tty_input`. A HID interface with another subclass is refused with a line |
+| Keyboard | interface `03/01/01` (HID, boot protocol, keyboard); no device of its own -- characters go to the console tty through `tty_input`, or every report to `/dev/input` while a program holds it |
+| Mouse | interface `03/01/02`, or `03/00/00` whose report descriptor has a mouse in it; its motion, buttons and wheel go to `/dev/input`. A device may have both. `03/xx/xx` with neither is bound and not driven, with a line |
 | Network adapter | interface `02/06/00` (CDC Ethernet); registers a `struct netif` named the first free `ethN`, configured like any other |
 | Hub | interface `09/00/xx`; enumerates the devices on its ports as children of itself |
 | Interrupt | one MSI-X vector (entry 0) on CPU 0; single-message MSI when the function has no MSI-X; no INTx |
@@ -138,6 +139,10 @@ through `sda` are attributed to the controller's requester id
 
 ## QEMU
 
+`QEMU_MOUSE=PORT` adds `-device usb-mouse` on that port. The boot test sets
+it, to 2, or to 4 when a hub is on 2; it tells the guest with a `2` in
+`opt/cosmo/keytest`, and moves the mouse after the last key.
+
 The keyboard is `-device usb-kbd`, on a root port by default and behind
 `-device usb-hub` with `QEMU_KBD=hub`; `QEMU_KBD=0` leaves it out.
 Nothing types at it by hand: the boot test opens QEMU's monitor protocol
@@ -158,7 +163,7 @@ with 512.
 
 `QEMU_USBCD=FILE` adds a disc drive with that image in it (a `scsi-cd` on
 a `usb-bot`); for `make test` the value is `on`, and the harness makes the
-disc.
+disc. The controller then has six ports of each speed and not four.
 
 `QEMU_NIC=usb` gives the machine a `usb-net` on port 4 of the controller
 as its only network adapter, so that the whole network suite runs over

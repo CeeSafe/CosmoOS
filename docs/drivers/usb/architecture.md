@@ -2,7 +2,7 @@
 
 The subsystem `docs/audit/next-subsystem-usb.md` named: an xHCI host
 controller driver, root-hub enumeration and class drivers, later joined
-by a keyboard, external hubs and network adapters. Constitution sections 25 (drivers
+by keyboards and mice, external hubs and network adapters. Constitution sections 25 (drivers
 never touch bus layout themselves), 26 (DMA through the API), 28 (the
 block layer knows no driver), 21 (no mechanism without a measured need)
 and 60 (no UHCI, OHCI or EHCI driver). Spec: xHCI 1.2; USB mass storage
@@ -14,7 +14,7 @@ Model.
 ```text
    block layer (sda)      console tty          usb devices behind a hub
         │ blk_register       │ tty_input            │ usb_hub_port_connected
-   usb_storage.c          usb_hid.c             usb_hub.c        class drivers
+   usb_storage.c          usb_hid.cee           usb_hub.c        class drivers
                           usb_ether.cee: a struct netif (eth0)
         │  usb_control_msg, usb_bulk_msg, usb_submit, usb_cancel, usb_dma_dev
    usb.c, usb_config.cee, the "usb" bus, struct usb_device, enumeration,
@@ -34,9 +34,9 @@ from the boot archive, after `e1000e`:
 |---|---|---|
 | `xhci` (`modules/xhci.ko`) | `drivers/usb/usb.c`, `usb_config.cee`, `usb_desc.cee`, `xhci.c` | nothing |
 | `usb_storage` | `drivers/usb/usb_storage.c` | `xhci` |
-| `usb_hid` | `drivers/usb/usb_hid.c` | `xhci` |
 | `usb_hub` | `drivers/usb/usb_hub.c` | `xhci` |
 | `usb_ether` | `drivers/usb/usb_ether.cee` | `xhci` |
+| `usb_hid` | `drivers/usb/usb_hid.cee` | `xhci` |
 
 Each is a `COSMO_MODULE(..., MODULE_CAP_DRIVER)` reaching the kernel
 through exported symbols. The interface between the core and class
@@ -44,14 +44,14 @@ drivers is `drivers/include/drivers/usb.h`; the controller's registers
 and context layouts are in `drivers/usb/xhci.h`. `scripts/qemu-run.sh`
 attaches `-device qemu-xhci` with a `usb-storage` disk on both machine
 types (`QEMU_USB`), and a `usb-kbd`, optionally behind a `usb-hub`
-(`QEMU_KBD`); `QEMU_NIC=usb` adds a `usb-net`.
+(`QEMU_KBD`); `QEMU_MOUSE` adds a `usb-mouse` and `QEMU_NIC=usb` a `usb-net`.
 
 ## Purpose
 
 Carry the first bus whose devices arrive after boot, have a parent that
 is itself a device, and leave with I/O in flight; and drive the devices
-on it that the system uses: a disk, a keyboard, hubs and network
-adapters.
+on it that the system uses: a disk, a keyboard, a mouse, hubs
+and network adapters.
 
 ## Responsibilities
 
@@ -73,7 +73,8 @@ adapters.
 - Children removed before their parent, by the bus (U7).
 - Class drivers: bulk-only SCSI storage as a `struct blkdev` under the
   prefix `sd`; a boot-protocol keyboard feeding `tty_input` on
-  `tty_console()`; hubs, whose worker (`usb-hub`) reports port changes
+  `tty_console()` or `/dev/input`; mice, by their report descriptors, feeding
+  `/dev/input`; hubs, whose worker (`usb-hub`) reports port changes
   through `usb_hub_port_connected` and `usb_hub_port_disconnected`;
   network adapters of the standard class as a `struct netif`.
 - Freeing controller and slot DMA only after the controller
@@ -82,7 +83,7 @@ adapters.
 ## Non-responsibilities
 
 - UHCI, OHCI and EHCI functions: refused `-ENODEV` in probe.
-- Isochronous transfers, a HID report-descriptor parser, more than one
+- Isochronous transfers, more of a HID report descriptor than a mouse, more than one
   setting of an interface or more than one configuration of a device in
   use, more than one class driver per device.
 - Hub port power switching, over-current recovery, suspend, link power
@@ -101,6 +102,7 @@ adapters.
 | `struct usb_hcd_ops`, `usb_hcd_register`, `usb_port_connected` and the rest of the HCD side | `drivers/usb.h` | `xhci.c` within the `xhci` module |
 | `struct blkdev_ops`, `blk_register`, `bio_complete` | `kernel/blk.h` | `usb_storage` |
 | `tty_console`, `tty_input` | `kernel/tty.h` | `usb_hid` |
+| `input_hid_report`, `input_pointer` | `kernel-services/input/input.cee` | `usb_hid` |
 | `struct netif_ops`, `netif_register`, `netif_rx` | `kernel/netif.h` | `usb_ether` |
 | `pci_register_driver`, `pci_map_bar`, `pci_msix_*`, `pci_msi_*` | `drivers/pci.h` | `xhci.c` |
 | `dma_set_mask`, `dma_alloc/free`, `dma_map/unmap` | `kernel/dma.h` | `xhci.c`, class drivers through `usb_dma_dev` |
