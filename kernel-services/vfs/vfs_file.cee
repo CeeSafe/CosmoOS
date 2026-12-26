@@ -144,6 +144,8 @@ extern "C" {
     const VNODE_FIFO: u32 = 4;
     const COSMO_O_APPEND: u32 = 0x400;
     const COSMO_O_NONBLOCK: u32 = 0x800;
+    @cvalue("COSMO_O_PATH")
+    const COSMO_O_PATH: u32 = 0x80000;
     const COSMO_IO_READABLE: u32 = 1;
     const COSMO_IO_WRITABLE: u32 = 2;
     const COSMO_SEEK_SET: i32 = 0;
@@ -234,6 +236,10 @@ unsafe fn pcOf(vn: *mut vnode) -> *mut pagecache => borrow mut Ptr.toBorrowMut(v
 /// Safety: `f` is live.
 unsafe fn flagsOf(f: *mut file) -> u32 => Ptr.toBorrow(f as *file).flags.loadWith(LoadOrdering.Relaxed);
 
+/// A directory opened to be passed through (COSMO_O_PATH): nobody has checked that its opener may read it.
+/// Safety: `f` is live.
+unsafe fn passedThrough(f: *mut file) -> bool => (flagsOf(f) & COSMO_O_PATH) != 0;
+
 /// Safety: `f` is live; its lock held, or nothing else moves it.
 unsafe fn setPos(f: *mut file, pos: u64) {
     let x = Ptr.toBorrowMut(f);
@@ -253,7 +259,9 @@ unsafe fn release(obj: *mut kobject) {
     let vn = vnOf(f);
     let ops = opsOf(vn);
     let reads = (flagsOf(f) & COSMO_O_ACCMODE) == COSMO_O_RDONLY;
-    notify_file(vn, if (reads) NOTIFY_CLOSE_NOWRITE else NOTIFY_CLOSE_WRITE);
+    if (!passedThrough(f)) {
+        notify_file(vn, if (reads) NOTIFY_CLOSE_NOWRITE else NOTIFY_CLOSE_WRITE);
+    }
     if (Ptr.toBorrow(f as *file).dev_open && !Ptr.toBorrow(ops).release.isNull()) {
         Ptr.toBorrow(ops).release(vn, f); // once, on the last reference
     }
@@ -948,7 +956,7 @@ unsafe fn pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64 {
         return -EBADF as i64;
     }
     if (kindOf(vn) == VNODE_DIR) {
-        return -EISDIR as i64;
+        return (if (passedThrough(f)) -EBADF else -EISDIR) as i64;
     }
     if (len == 0) {
         return 0;
@@ -1257,6 +1265,9 @@ unsafe fn readdirAs(f: *mut file, buf: *mut void, len: usize, header: usize) -> 
     let vn = vnOf(f);
     if (kindOf(vn) != VNODE_DIR) {
         return -ENOTDIR as i64;
+    }
+    if (passedThrough(f)) {
+        return -EBADF as i64;
     }
     let ops = Ptr.toBorrow(vn as *vnode).ops;
     if (Ptr.toBorrow(ops).readdir.isNull()) {

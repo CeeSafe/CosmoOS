@@ -291,6 +291,14 @@ the packet's bytes, connected or not) and `whole` (`IP_MTU_DISCOVER`, `IP_MTU`),
 then `lxdgram: ok`; on Linux 6.18 too, where the three about IPv6 have not run: the
 machine at hand has none, and they follow Linux's source.
 
+`lxpath` (`tests/linux/lxpath.c`) opens directories with `O_PATH`: `walk` (from
+the root by one name at a time; files read, made and removed through one; listed
+once it is opened again), `closed` (`-EBADF` for what is on the descriptor),
+`refused` (a file, a link, a name that is not there) and `rights` (as another
+user: a directory that may be passed through but not read, and one that may not
+be entered), then `lxpath: ok`; on Linux too. `tools/o-path-probe.py --old` shows
+the first open refused.
+
 `lxswap` (`tests/linux/lxswap.c`) swaps to the test disk and gives it back:
 `refuse` (no header, a header cut short, no disk, a flag that is none, a user
 without the privilege), `on` (`/proc/swaps`, `/proc/meminfo`, `sysinfo`, and

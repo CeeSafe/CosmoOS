@@ -112,6 +112,7 @@ extern "C" {
     const COSMO_O_TRUNC: u32 = 0x200;
     const COSMO_O_DIRECTORY: u32 = 0x10000;
     const COSMO_O_NOFOLLOW: u32 = 0x20000;
+    const COSMO_O_PATH: u32 = 0x80000;
 }
 
 // What is told to a file's watchers (notify.cee), and the events' values there.
@@ -1062,7 +1063,8 @@ unsafe fn openWalk(
             vnode_put(vn);
             vnode_put(parent);
             vn = 0 as *mut vnode;
-            rc = -ELOOP; // Linux's answer for a link opened with O_NOFOLLOW
+            // Linux's answer for a link opened with O_NOFOLLOW; O_PATH takes the link itself, which is no directory.
+            rc = if ((flags & COSMO_O_PATH) != 0) -ENOTDIR else -ELOOP;
             break;
         }
         var expanded = 0 as *u8;
@@ -1116,8 +1118,9 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         return -EROFS;
     }
     // The file itself: read and/or write per the access mode. A file this call just created is the caller's
-    // regardless of the mode it asked for (POSIX), so the check is skipped for it.
-    if (!created) {
+    // regardless of the mode it asked for (POSIX), so the check is skipped for it. A directory that is only passed
+    // through is not read: the walk has searched the ones before it, and what goes through it is checked there.
+    if (!created && (flags & COSMO_O_PATH) == 0) {
         var need: u32 = 0;
         if (acc != COSMO_O_WRONLY) {
             need = need | VFS_MAY_READ;
@@ -1160,7 +1163,9 @@ unsafe fn openVnodeAs(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 {
     if (orc != 0) {
         return orc;
     }
-    notify_file(vn, NOTIFY_OPEN);
+    if ((flags & COSMO_O_PATH) == 0) {
+        notify_file(vn, NOTIFY_OPEN);
+    }
     let slot = Ptr.toBorrowMut(out);
     *slot = f;
     return 0;

@@ -10,6 +10,7 @@ LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls 
 LINUX_TEST_CFLAGS := $(USER_CFLAGS) -fno-pic -fno-pie -Wno-missing-prototypes
 # At a fixed address, as Linux programs may be: nothing would relocate them.
 LINUX_TEST_LDFLAGS := $(filter-out -pie,$(USER_LDFLAGS)) --defsym=USER_BASE=0x400000
+LINUX_TEST_PROGRAMS += lxpath
 
 # musl-gcc produces x86-64 code where the CI runner installs it; on other
 # architectures the canary is not built.

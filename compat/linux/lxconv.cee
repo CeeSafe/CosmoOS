@@ -110,6 +110,7 @@ extern "C" {
     const LX_O_APPEND: u32 = 0x400;
     const LX_O_NONBLOCK: u32 = 0x800;
     const LX_O_CLOEXEC: u32 = 0x80000;
+    const LX_O_PATH: u32 = 0x200000;
     @cvalue(
         "LX_O_RDONLY == 0 && LX_O_WRONLY == 1 && LX_O_RDWR == 2 && COSMO_O_RDONLY == 0 && COSMO_O_WRONLY == 1 && COSMO_O_RDWR == 2",
     )
@@ -122,6 +123,7 @@ extern "C" {
     const COSMO_O_DIRECTORY: u32 = 0x10000;
     const COSMO_O_NOFOLLOW: u32 = 0x20000;
     const COSMO_O_NOCTTY: u32 = 0x40000;
+    const COSMO_O_PATH: u32 = 0x80000;
 
     // PROT_* (the same bits on both sides).
     @cvalue("LX_PROT_READ")
@@ -257,8 +259,18 @@ static STAT_BYTES: usize = LX_STAT_BYTES();
 
 /// Linux open flags to COSMO_O_*, with this architecture's O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE bits; -1 for an
 /// access mode of 3 or a flag the kernel does not know. O_CLOEXEC and O_LARGEFILE are accepted and have no effect.
+/// O_PATH is known with O_DIRECTORY only, and then the access mode and what else is asked do not count, as on Linux.
 fn openFlags(lx: u32, dir: u32, nofollow: u32, largefile: u32, native: borrow mut u32) -> i32 {
     var n: u32 = 0;
+    let known = LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC | LX_O_APPEND | dir | LX_O_CLOEXEC | LX_O_NONBLOCK |
+        LX_O_NOCTTY | largefile | nofollow;
+    if ((lx & LX_O_PATH) != 0) {
+        if ((lx & dir) == 0 || (lx & ((known | LX_O_PATH) ^ 0xffffffff)) != 0) {
+            return -1;
+        }
+        native = COSMO_O_PATH | COSMO_O_DIRECTORY | (if ((lx & nofollow) != 0) COSMO_O_NOFOLLOW else 0);
+        return 0;
+    }
     let mode = lx & LX_O_ACCMODE;
     if (mode == 3) {
         return -1;
@@ -288,8 +300,6 @@ fn openFlags(lx: u32, dir: u32, nofollow: u32, largefile: u32, native: borrow mu
     if ((lx & LX_O_NOCTTY) != 0) {
         n |= COSMO_O_NOCTTY; // a session leader opening a terminal does not take it
     }
-    let known = LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC | LX_O_APPEND | dir | LX_O_CLOEXEC | LX_O_NONBLOCK |
-        LX_O_NOCTTY | largefile | nofollow;
     if ((lx & (known ^ 0xffffffff)) != 0) {
         return -1;
     }

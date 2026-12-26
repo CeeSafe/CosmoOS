@@ -28,8 +28,6 @@
 #endif
 #define LX_NR_MAX 512
 
-/* --- errno (identical to the native values the kernel produces) --- */
-
 /* --- open flags (octal, x86-64) --- */
 #define LX_O_RDONLY 00
 #define LX_O_WRONLY 01
@@ -55,6 +53,7 @@
 #define LX_O_LARGEFILE 0100000
 #endif
 #define LX_O_CLOEXEC 02000000
+#define LX_O_PATH 010000000
 #define LX_AT_FDCWD (-100)
 #define LX_AT_REMOVEDIR 0x200
 #define LX_AT_EMPTY_PATH 0x1000
