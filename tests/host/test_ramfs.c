@@ -9,6 +9,8 @@
  */
 
 #include "harness.h"
+#include <stdio.h>
+
 
 #include <kernel/bootarchive.h>
 #include <kernel/cred.h>
@@ -31,8 +33,10 @@ extern struct fs_type ramfs_fs_type;
 
 #define ANY_TYPE ((enum vnode_type)0)   /* some(): a vnode of any type */
 
-/* The digest of the C (ramfs.c, 2026-11-07), which the CeeSafe port gives. */
-#define RAMFS_DIGEST 0x34bf9feeddcfa426ull
+/* Recorded again when an entry got a place of its own in a listing (VFS-20). With a listing's position counted along
+ * the list again, a renamed entry last in it, and the two sizes that grew (296 for 288, 72 for 64) told as they were,
+ * it is still the digest of the C (ramfs.c, 2026-11-07): 0x34bf9feeddcfa426. */
+#define RAMFS_DIGEST 0xa591e71d2302b058ull
 #define ROUNDS 24000u
 #define EPOCH 3000u
 #define SEED 0x4A3F5C0DE2026110ull
@@ -1005,6 +1009,7 @@ static void session(void)
 
 static void test_ramfs_histories(void)
 {
+    g_faults = true;
     g_rng = SEED;
     g_digest = 0xcbf29ce484222325ull;
     for (unsigned i = 0; i < bootarchive_count(); i++) {
@@ -1026,9 +1031,151 @@ static void test_ramfs_histories(void)
     EXPECT(g_digest == RAMFS_DIGEST);
 }
 
+/* ---- a directory that changes while it is listed (VFS-20) ---- */
+
+enum { ENTRIES = 40 };
+
+/* What one call told: at most `room` names, numbers all but "." and "..". */
+struct told {
+    unsigned room, n;
+    int name[ENTRIES + 2];
+};
+
+static int told_cb(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type)
+{
+    struct told *t = arg;
+    (void)ino;
+    (void)type;
+    if (t->n == t->room)
+        return 1;
+    int v = 0;
+    for (size_t i = 0; i < len; i++)
+        v = v * 10 + name[i] - '0';
+    t->name[t->n++] = name[0] == '.' ? -1 : v;
+    return 0;
+}
+
+static size_t numbered(char *out, int i)
+{
+    return (size_t)snprintf(out, 8, "%d", i);
+}
+
+static void drop(struct vnode *dir, int i)
+{
+    char name[8];
+    size_t n = numbered(name, i);
+    struct vnode *vn = NULL;
+    EXPECT(dir->ops->lookup(dir, name, n, &vn) == 0);
+    EXPECT(dir->ops->unlink(dir, name, n, vn) == 0);
+    vnode_put(vn);
+}
+
+static void fresh_dir(void)
+{
+    g_faults = false;
+    memset(&g_mnt, 0, sizeof(g_mnt));
+    g_mnt.next_ino = 1;
+    EXPECT(ramfs_fs_type.mount(&ramfs_fs_type, NULL, 0, &g_mnt) == 0);
+    for (int i = 0; i < ENTRIES; i++) {
+        char name[8];
+        struct vnode *vn = NULL;
+        EXPECT(g_mnt.root->ops->create(g_mnt.root, name, numbered(name, i), 0600, &vn) == 0);
+        vnode_put(vn);
+    }
+}
+
+static void done_dir(void)
+{
+    do_unmount();
+    EXPECT(g_vnodes == 0 && g_live == 0);
+}
+
+/* `rm -r` on Linux: some names, those removed, the next ones, until there are none. Nothing is left, and nothing is
+ * told twice, however many a call has room for. */
+static void test_removed_while_listed(void)
+{
+    for (unsigned room = 1; room <= ENTRIES + 2; room++) {
+        fresh_dir();
+        struct vnode *dir = g_mnt.root;
+        uint64_t pos = 0;
+        unsigned seen = 0;
+        for (;;) {
+            struct told t = { .room = room };
+            EXPECT(dir->ops->readdir(dir, &pos, told_cb, &t) == 0);
+            if (t.n == 0)
+                break;
+            for (unsigned k = 0; k < t.n; k++) {
+                if (t.name[k] < 0)
+                    continue;
+                EXPECT(t.name[k] == (int)seen);
+                seen++;
+                drop(dir, t.name[k]);
+            }
+        }
+        EXPECT(seen == ENTRIES);
+        done_dir();
+    }
+}
+
+/* Others remove what was told and what was not: each that stays is told once, each that went before its turn not. */
+static void test_others_stay(void)
+{
+    fresh_dir();
+    struct vnode *dir = g_mnt.root;
+    uint64_t pos = 0;
+    struct told t = { .room = 12 };   /* . and .., 0 to 9 */
+    EXPECT(dir->ops->readdir(dir, &pos, told_cb, &t) == 0 && t.n == 12 && t.name[11] == 9);
+    drop(dir, 0);
+    drop(dir, 9);
+    drop(dir, 10);
+    drop(dir, 20);
+    uint64_t kept = pos;
+    for (int again = 0; again < 2; again++) {   /* a position told earlier (telldir) stays good too */
+        pos = kept;
+        t = (struct told){ .room = ENTRIES };
+        EXPECT(dir->ops->readdir(dir, &pos, told_cb, &t) == 0 && t.n == 28);
+        for (int i = 11, k = 0; i < ENTRIES; i++) {
+            if (i != 20) {
+                EXPECT(t.name[k] == i);
+                k++;
+            }
+        }
+    }
+    done_dir();
+}
+
+/* A reader that renames each file it is told (100 more) comes to an end, and has told each name once. */
+static void test_renamed_while_listed(void)
+{
+    fresh_dir();
+    struct vnode *dir = g_mnt.root;
+    uint64_t pos = 0;
+    unsigned calls = 0;
+    for (;; calls++) {
+        struct told t = { .room = 1 };
+        EXPECT(dir->ops->readdir(dir, &pos, told_cb, &t) == 0);
+        if (t.n == 0 || calls > 3 * ENTRIES)
+            break;
+        if (t.name[0] < 0)
+            continue;
+        EXPECT(t.name[0] == (int)calls - 2);
+        char from[8], to[8];
+        size_t fn = numbered(from, t.name[0]), tn = numbered(to, t.name[0] + 100);
+        struct vnode *vn = NULL;
+        EXPECT(dir->ops->lookup(dir, from, fn, &vn) == 0);
+        EXPECT(dir->ops->rename(dir, from, fn, vn, dir, to, tn, NULL) == 0);
+        vnode_put(vn);
+    }
+    EXPECT(calls == ENTRIES + 2);
+    done_dir();
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
+        { "removed_while_listed", test_removed_while_listed },
+        { "others_stay", test_others_stay },
+        { "renamed_while_listed", test_renamed_while_listed },
         { "ramfs_histories", test_ramfs_histories },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));

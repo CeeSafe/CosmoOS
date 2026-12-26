@@ -5189,3 +5189,9 @@ See the [history index](README.md).
     place of 27, on the disk, in the download and in the live system's memory.
   - `mkimage.sh` refuses a release's set above 30 MiB: an upgrade needs room for two.
   - Backlog PKG-13. Report: `docs/audit/2026-12-25-small-set-report.md`.
+- **A listing misses nothing when files go** (2026-12-26, `tmp-listing`):
+  - On `ramfs` a listing's position is the entry's own and no longer its index:
+    `rm -r` of a larger directory in `/tmp` failed. A rename keeps the place.
+  - CosmoFS tells a symbolic link as one.
+  - `test_ramfs`, `test_cfsdir`, `lxcalls`, `tools/tmp-listing-probe.py`.
+  - Backlog VFS-20, CFS-46. Report: `docs/audit/2026-12-26-tmp-listing-report.md`.

@@ -280,6 +280,7 @@ static mut RAMFS_FS_TYPE: fs_type = fs_type {
 struct Dirent {
     link: list_node;
     child: *mut vnode;
+    at: u64; // its place in a listing, its own for as long as it is here (VFS-20)
     len: u8;
     name: [u8; 256];
 }
@@ -289,6 +290,7 @@ struct Node {
     entries: list_node; // directories
     parent: *mut vnode; // unreferenced back pointer, null for the root
     nrEntries: u32;
+    places: u64; // how many entries it was ever given
     chr: *chrdev_ops; // character nodes
     chrPriv: AtomicUSize;
     target: *mut u8; // symbolic links: the path, NUL terminated
@@ -415,6 +417,17 @@ unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode
     return 0;
 }
 
+/// The entry last in the directory, at a place no entry had before it: 0 is ".", 1 is "..".
+/// Safety: `n` is a locked directory's; `e` in no list.
+unsafe fn append(n: *mut Node, e: *mut Dirent) {
+    let node = Ptr.toBorrowMut(n);
+    let entry = Ptr.toBorrowMut(e);
+    entry.at = node.places + 2;
+    node.places += 1;
+    node.nrEntries += 1;
+    List.pushBack(entriesOf(n), linkOf(e));
+}
+
 /// Safety: `dir` is a live ramfs directory, locked; `name` holds `len` bytes, at most VFS_NAME_MAX.
 unsafe fn addEntry(dir: *mut vnode, name: *CChar, len: usize, child: *mut vnode) -> i32 {
     let e = kzalloc(layoutOf<Dirent>().size) as *mut Dirent;
@@ -426,10 +439,7 @@ unsafe fn addEntry(dir: *mut vnode, name: *CChar, len: usize, child: *mut vnode)
     entry.child = child;
     entry.len = truncate<u8>(len);
     let _ = memcpy(nameOf(e) as *mut void, name as *void, len);
-    let n = nodeOf(dir);
-    List.pushBack(entriesOf(n), linkOf(e));
-    let node = Ptr.toBorrowMut(n);
-    node.nrEntries += 1;
+    append(nodeOf(dir), e);
     let fileDir = fileOf(dir);
     fileDir.mtime_ns = vfs_now_ns();
     return 0;
@@ -643,16 +653,15 @@ unsafe fn rename(
         dropEntry(ndir, r);
         mutex_unlock(lockOf(replaced));
     }
-    List.remove(linkOf(e));
-    let on = Ptr.toBorrowMut(nodeOf(odir));
-    on.nrEntries -= 1;
     let entry = Ptr.toBorrowMut(e);
     entry.len = truncate<u8>(nlen);
     let _ = memcpy(nameOf(e) as *mut void, nname as *void, nlen);
-    List.pushBack(entriesOf(nodeOf(ndir)), linkOf(e));
-    let nn = Ptr.toBorrowMut(nodeOf(ndir));
-    nn.nrEntries += 1;
+    // In one directory it keeps its place: at the end, a reader that renames what it lists would never be done.
     if (odir != ndir) {
+        List.remove(linkOf(e));
+        let on = Ptr.toBorrowMut(nodeOf(odir));
+        on.nrEntries -= 1;
+        append(nodeOf(ndir), e);
         let moved = Ptr.toBorrowMut(nodeOf(victim));
         moved.parent = ndir;
         if (Ptr.toBorrow(victim as *vnode).kind == VNODE_DIR) {
@@ -670,8 +679,8 @@ unsafe fn rename(
     return 0;
 }
 
-/// The directory's entries from `*pos` -- 0 is ".", 1 is "..", 2 on the entries in order -- until the reader wants no
-/// more; `*pos` is where the next call starts.
+/// The directory's entries from `*pos` -- 0 is ".", 1 is "..", 2 on the entries' own places, in order -- until the
+/// reader wants no more; `*pos` is where the next call starts. What is removed in between moves no other entry.
 /// Safety: `dir` is a live ramfs directory, locked; `pos` is writable; `arg` is `cb`'s argument.
 @export("ramfs_readdir")
 unsafe fn readdir(
@@ -680,7 +689,6 @@ unsafe fn readdir(
 ) -> i32 {
     let n = nodeOf(dir);
     let at = Ptr.toBorrowMut(pos);
-    var i: u64 = 0;
     if (*at == 0) {
         if (cb(arg, ".\0".ptr as *CChar, 1, Ptr.toBorrow(dir as *vnode).ino, VNODE_DIR as vnode_type) != 0) {
             return 0;
@@ -700,17 +708,15 @@ unsafe fn readdir(
     while (!node.isNull()) {
         let e = entryOf(node);
         node = List.next(head as *list_node, node);
-        if (i + 2 < *at) {
-            i += 1;
+        let entry = Ptr.toBorrow(e as *Dirent);
+        if (entry.at < *at) {
             continue;
         }
-        let entry = Ptr.toBorrow(e as *Dirent);
         let child = Ptr.toBorrow(entry.child as *vnode);
         if (cb(arg, nameOf(e) as *CChar, entry.len as usize, child.ino, child.kind as vnode_type) != 0) {
             return 0;
         }
-        i += 1;
-        *at = i + 2;
+        *at = entry.at + 1;
     }
     return 0;
 }

@@ -7,7 +7,8 @@
  *   copy    sendfile, copy_file_range, preadv, pwritev and their second forms
  *   size    fallocate, truncate, the advisory calls, syncfs
  *   names   faccessat, faccessat2, renameat2, close_range
- *   list    getdents64 of many short names and of /proc, in buffers of several sizes
+ *   list    getdents64 of many short names and of /proc, in buffers of several sizes, and of a directory that
+ *           its reader changes
  *   wait    wait4 for a process group, waitid, rt_sigtimedwait
  *   sched   sched_*, getcpu, membarrier's query, prctl's names
  *   memory  madvise(MADV_DONTNEED), mlock and its family
@@ -510,6 +511,26 @@ static int told(const char *path, int size, unsigned char *seen)
     return n != 0 ? -1 : others;
 }
 
+/* `rm -r`'s way: a buffer of names, each removed, the next buffer, until there are none. With `rename` each gets an x
+ * in front in place of that; a name that has one already is not told again. How many it did. */
+static int changed(const char *path, int rename)
+{
+    int done = 0;
+    long n, d = sc4(LX_openat, -100, path, 0, 0);
+    while ((n = sc3(LX_getdents64, d, g_records, 500)) > 0 && done <= MANY)
+        for (long at = 0; at < n; at += *(unsigned short *)(void *)(g_records + at + 16)) {
+            const char *name = g_records + at + 19;
+            if (name[0] == '.')
+                continue;
+            char to[8] = "x";
+            for (int i = 0; i < 6 && name[i]; i++)
+                to[i + 1] = name[i];
+            done += (rename ? sc5(NR_renameat2, d, name, d, to, 0) : sc3(LX_unlinkat, d, name, 0)) == 0;
+        }
+    sc1(LX_close, d);
+    return n == 0 ? done : -1;
+}
+
 /* /proc makes its entries as they are read, and says itself where a full buffer stopped it. */
 static void list_open_files(void)
 {
@@ -550,10 +571,9 @@ static void list(void)
     long d = sc4(LX_openat, -100, "/tmp/lxcalls.dir", 0, 0);
     CHECK(sc3(LX_getdents64, d, g_records, 16) == -E_INVAL && sc3(LX_getdents64, d, g_records, 24) == 24);
     sc1(LX_close, d);
-    for (int i = 0; i < MANY; i++) {
-        spell(digits, i);
-        CHECK(sc3(LX_unlinkat, -100, path, 0) == 0);
-    }
+    /* A directory that its reader changes: every name is told once, and none is left behind (VFS-20). */
+    CHECK(changed("/tmp/lxcalls.dir", 1) == MANY);
+    CHECK(changed("/tmp/lxcalls.dir", 0) == MANY);
     CHECK(sc3(LX_unlinkat, -100, "/tmp/lxcalls.dir", 0x200) == 0);
     list_open_files();
 }

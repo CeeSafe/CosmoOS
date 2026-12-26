@@ -47,6 +47,10 @@ in a removed directory, no directory renamed into itself). Every call, result, n
 the digest; every vnode, entry and allocation is given back. Every line runs but the link without a target, which no
 symlink can make; clang and gcc give the same digest, for the C and for the port.
 
+Its other three tests change a directory while they list it (V41): what was
+told is removed before the next call, with room for 1 to 42 names; others
+remove entries on both sides of the position; each file is renamed as it is told.
+
 `tests/host/test_fsctl.c` holds `/dev/fsctl` (`fsctl.cee`, roadmap 2.0 SA7) to a digest recorded from the C over random
 sessions: files opened with and without the privilege and while the allocator fails; commands of every op, well
 formed and not (short, long, of the wrong version, with flags an op does not take, names without their NUL, key
