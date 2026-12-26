@@ -839,7 +839,7 @@ def wait_text(b, pattern, start, what):
         if b.proc.poll() is not None:
             raise b.qemu_gone(what)
         time.sleep(0.1)
-    raise Fail(f"{b.name}: no {what} before the deadline")
+    raise b.late(what)
 
 
 def guest_epoch(b, what):

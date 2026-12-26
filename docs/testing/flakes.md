@@ -6639,3 +6639,16 @@ when it ended, low, but it had been far higher before (other builds: the
 doing was not measured. Recorded as a sighting, not explained: the
 host's I/O is the guess, and the same test's time over several boots on a
 quiet host with the log on a slow disk would test it. Not widened.
+
+## `test-snapshot`: no boot after the rollback, AArch64, 2026-12-26
+
+One sighting, CI, PR #708 at `3117f963` (run 51898373617, job 160455907005,
+`install test (aarch64)`): `rollback: no /etc/rc of the boot after the rollback
+before the deadline`. The six sightings of that line above are x86-64's, where
+the firmware's network code was the likely cause; on AArch64 the restart is
+PSCI's `SYSTEM_RESET`, and `Boot`'s watch for a stalled restart printed nothing.
+Not explained: the job's own log said no more than that line, so whether the old
+system or the new one stood still is not known.
+Ten runs of the test on that commit passed here, two beside each other.
+`Boot.late` prints the system's last 20 lines and where the processors stand
+since, in every test that waits for something.

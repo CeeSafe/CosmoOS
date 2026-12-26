@@ -176,7 +176,7 @@ def wait_after(b, start, pattern, what):
         if b.proc.poll() is not None:
             raise Fail(f"{b.name}: QEMU exited waiting for {what}")
         time.sleep(0.1)
-    raise Fail(f"{b.name}: no {what} before the deadline")
+    raise b.late(what)
 
 
 def boot_disk(name, args, inst):

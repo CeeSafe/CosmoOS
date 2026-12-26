@@ -111,7 +111,7 @@ def test_a_stuck_command_still_fails_on_its_budget():
     t0 = time.monotonic()
     err = err or run_all(b, ["hang here"])
     took = time.monotonic() - t0
-    check(err is not None and "'hang here'" in err and 0.4 <= took <= 0.8,
+    check(err is not None and "'hang here'" in err and err.endswith("\n  | cosmo$ ") and 0.4 <= took <= 0.8,
           f"a command that never answers fails {took:.2f} s after it was typed, budget 0.5 s ({err!r})")
 
 

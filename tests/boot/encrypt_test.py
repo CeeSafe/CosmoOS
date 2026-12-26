@@ -191,7 +191,7 @@ def wait_text(b, text, start, what):
         if b.proc.poll() is not None:
             raise b.qemu_gone(f"{text!r} ({what})")
         time.sleep(0.05)
-    raise Fail(f"{b.name}: no {text!r} before the deadline ({what})")
+    raise b.late(f"{text!r} ({what})")
 
 
 def unlock_at_boot(b, replies, what):
