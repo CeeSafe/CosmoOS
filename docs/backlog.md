@@ -34,7 +34,7 @@ Open lines (struck lines are not counted):
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 1 | 4 | 8 |
-| Boot chain and verified boot | 0 | 5 | 3 | 1 | 9 |
+| Boot chain and verified boot | 0 | 4 | 3 | 1 | 8 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **19** | **38** | **121** | **226** |
+| **all** | **48** | **18** | **38** | **121** | **225** |
 
 ## Block devices
 
@@ -81,7 +81,7 @@ Open lines (struck lines are not counted):
 - **BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever; needs signature versions and a recovery-safe policy.
 - **BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.
 - **BOOT-7** usability, S. The loader allocates below 4 GiB only (`LOADER_ALLOC_LIMIT`); a machine with all RAM above cannot boot.
-- **BOOT-9** security, M. No TPM-sealed key: an encrypted root (roadmap 1.2 B5) unlocks unattended only through a key file on the unencrypted ESP; sealing the master key to measured PCRs (which BOOT-3 fills) is out of B5's scope.
+- ~~**BOOT-9** security, M. No TPM-sealed key: an encrypted root unlocks unattended only through a key file on the unencrypted ESP.~~ Done 2026-12-24: `cosmo-tpm enroll` ([report](audit/2026-12-24-tpm-unlock-report.md)); it knows nothing of a TPM on a bus that is listened to.
 - **BOOT-8** nice-to-have, S. `direct_map_size` covers the RSDP's tables, not those reached through the FADT (DSDT, FACS).
 - **BOOT-10** usability, S. The loader prints its progress on the screen; the lines show until the kernel clears it for the quiet screen (`docs/kernel/diagnostics/design.md`, "The quiet screen").
 - ~~**BOOT-12** usability, M. A copy installed with `cosmo-install --free` on a disk whose other ESP holds the firmware's default loader (Windows') starts only when the firmware is told to: nothing writes a UEFI boot entry (`Boot####`, `BootOrder`). The owner's plan (2026-12-20): the loader, in boot services, registers an installed copy it finds.~~ Done 2026-12-20: the loader registers each CosmoOS copy on a fixed disk (docs/audit/2026-12-20-boot-entry-report.md).

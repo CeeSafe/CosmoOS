@@ -138,7 +138,7 @@ def stage_prepare(args, results, inst):
         out = b.status("rm /fsck/old && sync", "rm")
         need(out, r"^rm=0$", "removing a file the snapshot keeps")
         if install_test.ENCRYPT_PASS:
-            out = b.status("cosmo-key add --memory 8 --passes 1", "cheap")
+            out = b.status("cosmo-key add --memory 16 --passes 1", "cheap")
             need(out, r"^cheap=0$", "a slot cheap enough for the damage tool to open")
         rc = b.finish("poweroff")
         if rc != EXIT_SUCCESS:

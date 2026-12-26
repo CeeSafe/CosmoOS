@@ -10,6 +10,10 @@ mkdir -p /sys && mount -t sysfs sysfs /sys
 # and the rest still mount. Then the disks it lists to swap to.
 mount -a
 swapon -a
+# An encrypted root whose key the TPM keeps, opened by a passphrase this
+# time: the TPM keeps it for what was started now (docs/userland/design.md,
+# "A key that the TPM keeps"). Silent when there is nothing to do.
+cosmo-tpm renew
 # A cloud's seed (roadmap 1.3 R2; docs/userland/design.md, "First boot
 # without a console"): the SSH key before dropbear starts, the host name
 # before it is applied below, the network. Silent without a seed.

@@ -16,6 +16,7 @@
 #   make test-snapshot roadmap 1.2 B1: snapshots of the installed root from the shell (CI: BUILD=release)
 #   make test-fsck    roadmap 1.2 B2: fsck at boot and offline, scrub --repair on a mirror (CI: BUILD=release)
 #   make test-tpm         the TPM 2.0's driver and /dev/tpm0, with swtpm for the chip
+#   make test-tpm-unlock an encrypted root that the TPM unlocks, and what it must refuse (CI: BUILD=release)
 #   make test-pci-hotplug roadmap 1.2 B3: PCIe device_del/device_add, idle and under I/O, NVMe, late partition scan
 #   make test-mirror  roadmap 1.2 B3: a two-disk mirrored root, a disk pulled, replaced and resilvered; a spare (CI: BUILD=release)
 #   make test-large   CFS-32: compressible files past the old run bound, read by v1.0.13 (CI: BUILD=release)
@@ -62,7 +63,7 @@ include $(ROOT)/build/cee.mk
 include $(ROOT)/build/toolchain.mk
 include $(ROOT)/build/rules.mk
 
-.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
+.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
 .DEFAULT_GOAL := all
 
 include $(ROOT)/kernel/kernel.mk
@@ -559,6 +560,12 @@ test-tpm: $(IMAGE)
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/tpm_test.py --image $(IMAGE) --workdir $(OUT)/test-tpm \
 		--timeout $(BOOT_TIMEOUT)
+
+# An encrypted root whose key that chip keeps (tests/boot/tpm_unlock_test.py, docs/userland/testing.md).
+test-tpm-unlock: $(IMAGE) $(MODSIGN_KEY)
+	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
+		$(PYTHON) $(ROOT)/tests/boot/tpm_unlock_test.py --image $(IMAGE) --key $(MODSIGN_KEY) \
+		--workdir $(OUT)/test-tpm-unlock --timeout $(BOOT_TIMEOUT)
 
 # Shell completeness S7's acceptance test (tests/boot/upgrade_test.py,
 # docs/userland/testing.md, "test-upgrade"): the published v1.0.3, fetched

@@ -23,6 +23,7 @@
 #define KEYSLOT_T_DEFAULT 3u
 #define KEYSLOT_M_DEFAULT 65536u
 #define KEYSLOT_LANES_DEFAULT 1u
+#define KEYSLOT_M_TPM 8u   /* the least there is: a 256-bit secret that the TPM keeps (cosmo-tpm.cee), and no passphrase */
 
 #define KEYFILE_SIZE 32u
 /* Where slot 0's key file is: the root of the ESP (cosmo-install --key-file). */

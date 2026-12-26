@@ -7,7 +7,7 @@ ARCH=aarch64 run|test|test-crash`):
 
 ```text
 qemu-system-aarch64 -machine virt,gic-version=2,accel=tcg -cpu cortex-a72 -smp 4 -m 256M
-  -drive if=pflash,format=raw,readonly=on,file=out/aarch64-debug/firmware-aarch64.fd
+  -drive if=pflash,format=raw,readonly=on,file=out/aarch64-debug/AAVMF_CODE-aarch64.fd
   -drive if=none,id=testdisk,... -device virtio-blk-pci,drive=testdisk      # vda: the scratch disk
   -drive if=none,id=boot,readonly=on,file=cosmoos.img -device virtio-blk-pci,drive=boot
   -device virtio-rng-pci -device virtio-serial-pci -device virtconsole,chardev=vcon
@@ -40,7 +40,7 @@ qemu-system-aarch64 -machine virt,gic-version=2,accel=tcg -cpu cortex-a72 -smp 4
 - The firmware (`scripts/find-firmware.sh aarch64`: `AAVMF`,
   `qemu-efi-aarch64`, Homebrew `edk2-aarch64-code.fd`) is copied and
   padded to the 64 MiB flash size the `virt` machine expects, into
-  `$(OUT)/firmware-aarch64.fd`; QEMU refuses a smaller image.
+  `$(OUT)/AAVMF_CODE-aarch64.fd` (its own name first); QEMU refuses a smaller image.
 - The scratch disk is attached before the boot image so it is `vda`, as
   on x86, and the storage self-tests format the right device; the boot
   image is read-only.

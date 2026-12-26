@@ -1,0 +1,411 @@
+// tpm2.cee - What cosmo-tpm asks of a TPM 2.0 through /dev/tpm0 (docs/userland/design.md, "A key that the TPM keeps"):
+// a secret sealed so that the chip gives it back only while chosen registers have the values they have now, that
+// secret again, a register read, and one extended. The commands are the TPM 2.0 library's, part 3; each is built whole
+// in a buffer here and checked whole when its answer is read, and nothing is left loaded in the chip afterwards.
+//
+// The sealed thing is of no use to anybody without this chip: it is encrypted by a key that the chip makes again, the
+// same each time, from a seed that never leaves it.
+
+@header("errno.h", "unistd.h")
+extern "C" {
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn cosmo_getrandom(buf: *mut void, len: usize) -> i64;
+    @cvalue("EIO")
+    const EIO: i32 = 5;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EACCES")
+    const EACCES: i32 = 13;
+}
+
+const HEADER: usize = 10;
+const DIGEST: usize = 32;
+/// A register that boots start at zero, and that `cosmo-tpm boot` extends when the time for asking is over.
+const GATE: u32 = 11;
+
+const TAG_PLAIN: u16 = 0x8001;
+const TAG_AUTH: u16 = 0x8002; // with an authorization area
+const OWNER: u32 = 0x4000_0001;
+const NOBODY: u32 = 0x4000_0007;
+const PASSWORD: u32 = 0x4000_0009; // a session that is a password, here the empty one
+const SHA256: u16 = 0x000B;
+const NONE: u16 = 0x0010;
+const CC_CREATE_PRIMARY: u32 = 0x131;
+const CC_CREATE: u32 = 0x153;
+const CC_LOAD: u32 = 0x157;
+const CC_UNSEAL: u32 = 0x15E;
+const CC_FLUSH: u32 = 0x165;
+const CC_START_SESSION: u32 = 0x176;
+const CC_HASH: u32 = 0x17D;
+const CC_PCR_READ: u32 = 0x17E;
+const CC_POLICY_PCR: u32 = 0x17F;
+const CC_PCR_EXTEND: u32 = 0x182;
+/// A command that a policy does not allow now (TPM_RC_POLICY_FAIL), without the bits that say which session.
+const RC_POLICY_FAIL: u32 = 0x09D;
+
+/// The command being built, or its answer.
+static mut TEXT: [u8; 4096] = [0; 4096];
+static mut LENGTH: usize = 0;
+/// The chip's last code that was not 0, for a message.
+static mut CODE: u32 = 0;
+
+/// Safety: a program is one thread, and nothing else touches the statics.
+unsafe fn u8s(b: Slice<u8>) {
+    if (LENGTH + b.length <= TEXT.length) {
+        TEXT[LENGTH..LENGTH + b.length].copyFrom(b);
+    }
+    LENGTH += b.length;
+}
+
+/// Safety: as u8s.
+unsafe fn u8v(v: u8) {
+    let one = [v];
+    u8s(one[..]);
+}
+
+/// Safety: as u8s.
+unsafe fn u16v(v: u16) {
+    let two = [truncate<u8>(v >> 8), truncate<u8>(v)];
+    u8s(two[..]);
+}
+
+/// Safety: as u8s.
+unsafe fn u32v(v: u32) {
+    u16v(truncate<u16>(v >> 16));
+    u16v(truncate<u16>(v));
+}
+
+/// A string of bytes with its length before it.
+/// Safety: as u8s.
+unsafe fn sized(b: Slice<u8>) {
+    u16v(truncate<u16>(b.length));
+    u8s(b);
+}
+
+/// Safety: as u8s.
+unsafe fn begin(tag: u16, command: u32) {
+    LENGTH = 0;
+    u16v(tag);
+    u32v(0);
+    u32v(command);
+}
+
+/// The authorization area: one session, with no nonce and no key.
+/// Safety: as u8s.
+unsafe fn auth(session: u32) {
+    u32v(9);
+    u32v(session);
+    u16v(0);
+    u8v(0);
+    u16v(0);
+}
+
+/// One selection: SHA-256's registers in `set`, a bit for each.
+/// Safety: as u8s.
+unsafe fn selection(set: u32) {
+    u32v(1);
+    u16v(SHA256);
+    u8v(3);
+    u8v(truncate<u8>(set));
+    u8v(truncate<u8>(set >> 8));
+    u8v(truncate<u8>(set >> 16));
+}
+
+fn be16(b: Slice<u8>, at: usize) -> usize => (b[at] as usize) << 8 | b[at + 1] as usize;
+fn be32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) << 24 | (b[at + 1] as u32) << 16 | (b[at + 2] as u32) << 8 | b[at + 3] as u32;
+
+/// Sends the command, and has the answer in TEXT: its length, or -EIO for a chip that fails or says no (CODE).
+/// Safety: `fd` is /dev/tpm0's.
+unsafe fn ask(fd: i32) -> i32 {
+    CODE = 0;
+    if (LENGTH > TEXT.length) {
+        return -EINVAL;
+    }
+    let length = truncate<u32>(LENGTH);
+    TEXT[2] = truncate<u8>(length >> 24);
+    TEXT[3] = truncate<u8>(length >> 16);
+    TEXT[4] = truncate<u8>(length >> 8);
+    TEXT[5] = truncate<u8>(length);
+    if (write(fd, borrow TEXT[0] as *u8 as *void, LENGTH) != truncate<isize>(LENGTH)) {
+        return -EIO;
+    }
+    let n = read(fd, borrow mut TEXT[0] as *mut u8 as *mut void, TEXT.length);
+    if (n < truncate<isize>(HEADER) || be32(TEXT[..], 2) as i64 != n as i64) {
+        return -EIO;
+    }
+    LENGTH = truncate<usize>(n);
+    CODE = be32(TEXT[..], 6);
+    return if (CODE == 0) truncate<i32>(LENGTH) else -EIO;
+}
+
+/// Safety: as ask.
+unsafe fn flush(fd: i32, handle: u32) {
+    let code = CODE;
+    begin(TAG_PLAIN, CC_FLUSH);
+    u32v(handle);
+    let _ = ask(fd);
+    CODE = code;
+}
+
+/// SHA-256 of `text`, by the chip: at most 1024 bytes.
+/// Safety: as ask.
+unsafe fn hash(fd: i32, text: Slice<u8>, out: borrow mut [u8; 32]) -> i32 {
+    begin(TAG_PLAIN, CC_HASH);
+    sized(text);
+    u16v(SHA256);
+    u32v(NOBODY);
+    let n = ask(fd);
+    if (n < 0) {
+        return n;
+    }
+    if (LENGTH < HEADER + 2 + DIGEST || be16(TEXT[..], HEADER) != DIGEST) {
+        return -EIO;
+    }
+    out[..].copyFrom(TEXT[HEADER + 2..HEADER + 2 + DIGEST]);
+    return 0;
+}
+
+/// The SHA-256 register `i`: 0, or an error.
+/// Safety: `fd` is /dev/tpm0's; `out` holds 32 bytes.
+@export("tpm2_register")
+unsafe fn register(fd: i32, i: u32, out: *mut u8) -> i32 {
+    if (i >= 24) {
+        return -EINVAL;
+    }
+    begin(TAG_PLAIN, CC_PCR_READ);
+    selection(1u32 << i);
+    let n = ask(fd);
+    if (n < 0) {
+        return n;
+    }
+    // A counter, the selection, how many digests, and the digest.
+    if (LENGTH != HEADER + 4 + 10 + 4 + 2 + DIGEST || be16(TEXT[..], HEADER + 18) != DIGEST) {
+        return -EIO;
+    }
+    SliceMut.fromRaw(out, DIGEST).copyFrom(TEXT[LENGTH - DIGEST..LENGTH]);
+    return 0;
+}
+
+/// Extends the register `i` with the 32 bytes at `digest`: 0, or an error.
+/// Safety: `fd` is /dev/tpm0's.
+@export("tpm2_extend")
+unsafe fn extend(fd: i32, i: u32, digest: *u8) -> i32 {
+    begin(TAG_AUTH, CC_PCR_EXTEND);
+    u32v(i);
+    auth(PASSWORD);
+    u32v(1);
+    u16v(SHA256);
+    u8s(Slice.fromRaw(digest, DIGEST));
+    let n = ask(fd);
+    return if (n < 0) n else 0;
+}
+
+/// The policy "the registers `set` have the values they have now, and GATE is zero": its digest (part 1, 19.7).
+/// Safety: as ask.
+unsafe fn policy(fd: i32, set: u32, out: borrow mut [u8; 32]) -> i32 {
+    var values: [u8; 768] = [0; 768];
+    var length: usize = 0;
+    for (i in 0..24u32) {
+        if ((set >> i & 1) != 0) {
+            if (i != GATE) {
+                let rc = register(fd, i, borrow mut values[length] as *mut u8);
+                if (rc < 0) {
+                    return rc;
+                }
+            }
+            length += DIGEST;
+        }
+    }
+    var ofValues: [u8; 32] = [0; 32];
+    let rc = hash(fd, values[..length], mut ofValues);
+    if (rc < 0) {
+        return rc;
+    }
+    // The digest before, which is zeros; the command's code; the selection; the hash of the values.
+    var text: [u8; 78] = [0; 78];
+    LENGTH = 0;
+    u32v(CC_POLICY_PCR);
+    selection(set);
+    text[DIGEST..DIGEST + 14].copyFrom(TEXT[..14]);
+    text[DIGEST + 14..].copyFrom(ofValues[..]);
+    return hash(fd, text[..], mut *out);
+}
+
+/// The chip's storage key, made again from its seed: the TCG's for an elliptic curve, P-256.
+/// Safety: as ask; the caller flushes `handle`.
+unsafe fn storageKey(fd: i32, handle: borrow mut u32) -> i32 {
+    begin(TAG_AUTH, CC_CREATE_PRIMARY);
+    u32v(OWNER);
+    auth(PASSWORD);
+    u16v(4); // no password and nothing in it
+    u16v(0);
+    u16v(0);
+    u16v(26);
+    u16v(0x0023); // an elliptic curve's key
+    u16v(SHA256);
+    u32v(0x0003_0472); // it cannot leave, and only decrypts what is kept under it
+    u16v(0);
+    u16v(0x0006); // AES-128 CFB for that
+    u16v(128);
+    u16v(0x0043);
+    u16v(NONE);
+    u16v(0x0003); // P-256
+    u16v(NONE);
+    u16v(0);
+    u16v(0);
+    u16v(0);
+    u32v(0);
+    let n = ask(fd);
+    if (n < 0) {
+        return n;
+    }
+    if (LENGTH < HEADER + 4) {
+        return -EIO;
+    }
+    *handle = be32(TEXT[..], HEADER);
+    return 0;
+}
+
+/// Seals the 32 bytes at `secret`: what the chip needs to give them back goes into `out`, two strings with their
+/// lengths before them. Its length, or an error.
+/// Safety: `fd` is /dev/tpm0's; `out` holds `room` bytes.
+@export("tpm2_seal")
+unsafe fn seal(fd: i32, secret: *u8, set: u32, out: *mut u8, room: usize) -> i32 {
+    var digest: [u8; 32] = [0; 32];
+    var rc = policy(fd, set | 1 << GATE, mut digest);
+    var key: u32 = 0;
+    if (rc < 0) {
+        return rc;
+    }
+    rc = storageKey(fd, mut key);
+    if (rc < 0) {
+        return rc;
+    }
+    begin(TAG_AUTH, CC_CREATE);
+    u32v(key);
+    auth(PASSWORD);
+    u16v(36);
+    u16v(0);
+    sized(Slice.fromRaw(secret, DIGEST));
+    u16v(46);
+    u16v(0x0008); // bytes kept, and no key
+    u16v(SHA256);
+    u32v(0x0000_0492); // it cannot leave, and only the policy opens it
+    sized(digest[..]);
+    u16v(NONE);
+    u16v(0);
+    u16v(0);
+    u32v(0);
+    rc = ask(fd);
+    wipeSecret();
+    if (rc >= 0) {
+        // The answer: the length of what follows, the private string, the public string, and more.
+        rc = -EIO;
+        let from = HEADER + 4;
+        if (LENGTH > from + 2) {
+            let first = 2 + be16(TEXT[..], from);
+            if (LENGTH > from + first + 2) {
+                let both = first + 2 + be16(TEXT[..], from + first);
+                if (LENGTH >= from + both && both <= room) {
+                    SliceMut.fromRaw(out, both).copyFrom(TEXT[from..from + both]);
+                    rc = truncate<i32>(both);
+                }
+            }
+        }
+    }
+    flush(fd, key);
+    return rc;
+}
+
+/// The command that held the secret was overwritten by its answer only as far as that goes.
+/// Safety: as u8s.
+unsafe fn wipeSecret() {
+    var i = LENGTH;
+    while (i < TEXT.length) {
+        (borrow mut TEXT[i] as *mut u8).writeVolatile(0);
+        i += 1;
+    }
+}
+
+/// The secret that tpm2_seal sealed: 0; -EACCES when the registers do not have the values they had; or an error.
+/// Safety: `fd` is /dev/tpm0's; `sealed` holds `length` bytes; `secret` 32.
+@export("tpm2_unseal")
+unsafe fn unseal(fd: i32, sealed: *u8, length: usize, set: u32, secret: *mut u8) -> i32 {
+    let blob = Slice.fromRaw(sealed, length);
+    if (length < 4 || length > 1024 || 2 + be16(blob, 0) + 2 > length ||
+        2 + be16(blob, 0) + 2 + be16(blob, 2 + be16(blob, 0)) != length) {
+        return -EINVAL;
+    }
+    var key: u32 = 0;
+    var rc = storageKey(fd, mut key);
+    if (rc < 0) {
+        return rc;
+    }
+    begin(TAG_AUTH, CC_LOAD);
+    u32v(key);
+    auth(PASSWORD);
+    u8s(blob);
+    rc = ask(fd);
+    let item = if (rc >= truncate<i32>(HEADER) + 4) be32(TEXT[..], HEADER) else 0;
+    flush(fd, key);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = opened(fd, item, set | 1 << GATE, SliceMut.fromRaw(secret, DIGEST));
+    flush(fd, item);
+    return rc;
+}
+
+/// Safety: as ask; `item` is loaded.
+unsafe fn opened(fd: i32, item: u32, set: u32, secret: SliceMut<u8>) -> i32 {
+    var nonce: [u8; 16] = [0; 16];
+    if (cosmo_getrandom(borrow mut nonce[0] as *mut u8 as *mut void, 16) != 16) {
+        return -EIO;
+    }
+    begin(TAG_PLAIN, CC_START_SESSION);
+    u32v(NOBODY);
+    u32v(NOBODY);
+    sized(nonce[..]);
+    u16v(0);
+    u8v(1); // a policy's session
+    u16v(NONE);
+    u16v(SHA256);
+    var rc = ask(fd);
+    if (rc < 0) {
+        return rc;
+    }
+    if (LENGTH < HEADER + 4) {
+        return -EIO;
+    }
+    let session = be32(TEXT[..], HEADER);
+    begin(TAG_PLAIN, CC_POLICY_PCR);
+    u32v(session);
+    u16v(0);
+    selection(set);
+    rc = ask(fd);
+    if (rc >= 0) {
+        begin(TAG_AUTH, CC_UNSEAL);
+        u32v(item);
+        auth(session);
+        rc = ask(fd);
+        let whole = rc >= 0 && LENGTH >= HEADER + 4 + 2 + DIGEST && be16(TEXT[..], HEADER + 4) == DIGEST;
+        if (whole) {
+            secret.copyFrom(TEXT[HEADER + 6..HEADER + 6 + DIGEST]);
+        }
+        LENGTH = 0;
+        wipeSecret();
+        if (whole) {
+            return 0; // and the session ended with the command
+        }
+        rc = if ((CODE & 0x0BF) == RC_POLICY_FAIL) -EACCES else -EIO;
+    }
+    flush(fd, session);
+    return rc;
+}
+
+/// The chip's own code for what went wrong last, 0 when it was not the chip that said no.
+/// Safety: as u8s.
+@export("tpm2_code")
+unsafe fn lastCode() -> u32 => CODE;

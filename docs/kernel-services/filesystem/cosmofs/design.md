@@ -2483,8 +2483,9 @@ snapshot raises to 12; a pool with a version-1 key block refuses
 
 The loader is unchanged: it reads the ESP, which is not encrypted. init
 asks the kernel for the root device's key information before it checks
-or mounts it. For an encrypted root it runs `cosmo-key unlock --boot`,
-which:
+or mounts it. For an encrypted root that has a slot for the TPM it first asks
+the chip (`docs/userland/design.md`, "A key that the TPM keeps"). Otherwise,
+or when the chip refuses, it runs `cosmo-key unlock --boot`, which:
 
 - uses slot 0's key file from the ESP if that slot is a key file and
   the file is there;

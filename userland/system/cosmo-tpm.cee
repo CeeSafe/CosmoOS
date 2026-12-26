@@ -1,0 +1,624 @@
+// cosmo-tpm.cee - An encrypted root whose key the machine's TPM keeps (backlog BOOT-9; docs/userland/design.md, "A key
+// that the TPM keeps"). A whole user program in CeeSafe (docs/build/ceesafe.md, "User programs"); the chip's commands
+// are tpm2.cee's.
+//
+//   cosmo-tpm enroll           a slot of the root's pool that the TPM opens, after a passphrase
+//   cosmo-tpm boot [DEVICE]    init's: unlock DEVICE, by the TPM or else with cosmo-key; then ask no more
+//   cosmo-tpm renew            /etc/rc's: when a passphrase opened the root, seal for what was started now
+//
+// enroll draws a random secret, seals the pool's master key with it into a key slot, and keeps it in a file on the root,
+// which is encrypted. renew has the chip seal it to what was started (tpm2_seal) and writes what the chip made to
+// \cosmo.tpm on the ESP; enroll does the same. The slot is a passphrase's by
+// its kind, so every kernel and tool that knows version 14 knows it; the secret has 256 bits, so its Argon2id has the
+// least cost there is, which no passphrase's slot has (cosmo-key.c refuses it) and by which this one is known.
+//
+// `boot` runs once, in init, before anything that is not in the signed archive, whether or not there is a disk to
+// unlock: when it is done it extends register 11, which the seal wants at zero. Without that, a CosmoOS disk made by
+// anyone, started by the same signed loader and kernel, could ask the chip for the secret of the disk beside it.
+//
+// Exit status of `boot`: cosmo-key unlock's (0 unlocked or not encrypted, 1 failed, 3 three wrong passphrases).
+
+@header(
+    "fskey.h",
+    "keyslot.h",
+    "rootsnap.h",
+    "secret.h",
+    "blkdevs.h",
+    "cosmo/syscall.h",
+    "cosmo/sysctl.h",
+    "errno.h",
+    "fcntl.h",
+    "spawn.h",
+    "stdio.h",
+    "stdlib.h",
+    "string.h",
+    "sys/wait.h",
+    "unistd.h",
+    "upgrade_fat.h",
+)
+extern "C" {
+    struct cosmo_keyslot {
+        kind: u32;
+        t_cost: u32;
+        m_cost_kib: u32;
+        lanes: u32;
+        salt: [u8; 16];
+        wrapped: [u8; 32];
+        tag: [u8; 16];
+        created_ns: u64;
+        reserved: u64;
+    }
+    struct cosmo_fsctl_keyinfo {
+        flags: u32;
+        format: u32;
+        uuid: [u8; 16];
+        label: [u8; 16];
+        generation: u64;
+        nslots: u32;
+        reserved: u32;
+        slot: [cosmo_keyslot; 8];
+    }
+    struct cosmo_blkctl_dev {
+        name: [u8; 16];
+        disk: [u8; 16];
+        sectors: u64;
+        sector_size: u32;
+        flags: u32;
+        start: u64;
+        index: u32;
+        reserved: u32;
+        uuid: [u8; 16];
+        @cname("type") kind: [u8; 16];
+    }
+    struct fat {
+        bps: u32;
+        root: u32;
+    }
+    struct fat_ent {
+        cluster: u32;
+        size: u32;
+    }
+    struct rootsnap {
+        fd: i32;
+        mount_id: u64;
+    }
+    struct spawn_handle;
+
+    static g_blkdevs: [cosmo_blkctl_dev; 128];
+    static g_nblkdevs: u32;
+    fn blkdevs_list() -> i32;
+    fn blkdevs_flush(d: *cosmo_blkctl_dev) -> i32;
+    fn fat_open(f: *mut fat, d: *cosmo_blkctl_dev, err: *mut CChar, errlen: usize) -> i32;
+    fn fat_close(f: *mut fat);
+    fn fat_name83(name: *CChar, out: *mut u8, nt: *mut u8) -> bool;
+    fn fat_lookup(f: *mut fat, dir: u32, name83: *u8, e: *mut fat_ent) -> i32;
+    fn fat_add_file(f: *mut fat, dir: u32, name: *CChar, data: *void, len: usize, now: i64) -> i32;
+    fn fat_cluster_lba(f: *fat, c: u32) -> u64;
+    fn fat_read_sector(f: *fat, lba: u64, buf: *mut void) -> i32;
+    fn fat_write_sector(f: *fat, lba: u64, buf: *void) -> i32;
+
+    fn fskey_info(dev: *CChar, mountId: u64, out: *mut cosmo_fsctl_keyinfo) -> i32;
+    fn fskey_load(dev: *CChar, master: *u8) -> i32;
+    fn fskey_slot(mountId: u64, slot: u32, master: *u8, rec: *cosmo_keyslot) -> i32;
+    fn keyslot_open(uuid: *u8, index: u32, s: *cosmo_keyslot, secret: *void, len: usize, master: *mut u8) -> i32;
+    fn keyslot_seal_passphrase(
+        uuid: *u8, index: u32, t: u32, m: u32, lanes: u32, pw: *void, len: usize, salt: *u8, master: *u8, out: *mut cosmo_keyslot,
+    ) -> i32;
+    fn rootsnap_open(r: *mut rootsnap, path: *CChar) -> i32;
+    fn rootsnap_close(r: *mut rootsnap);
+    fn secret_read(prompt: *CChar, buf: *mut CChar, n: usize) -> i32;
+    fn secret_wipe(p: *mut void, n: usize);
+    fn sysctl_get(name: *CChar, buf: *mut CChar, len: usize) -> i32;
+
+    fn open(path: *CChar, flags: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut void, n: usize) -> isize;
+    fn fsync(fd: i32) -> i32;
+    fn write(fd: i32, buf: *void, n: usize) -> isize;
+    fn perror(s: *CChar);
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn spawnvp(file: *CChar, argv: **CChar, h: *spawn_handle, nh: usize) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn cosmo_getrandom(buf: *mut void, len: usize) -> i64;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+
+    @cvalue("SYS_clock_ns")
+    const SYS_CLOCK_NS: i64 = 6;
+    @cvalue("O_RDONLY")
+    const O_RDONLY: i32 = 0;
+    @cvalue("O_RDWR")
+    const O_RDWR: i32 = 2;
+    @cvalue("O_WRONLY | O_CREAT | O_TRUNC")
+    const O_NEW: i32 = 0x241;
+    @cvalue("EACCES")
+    const EACCES: i32 = 13;
+    @cvalue("COSMO_BLKCTL_BOOT")
+    const FLAG_BOOT: u32 = 4;
+    @cvalue("COSMO_FSCTL_KEY_F_UNLOCKED")
+    const UNLOCKED: u32 = 2;
+    @cvalue("COSMO_FSCTL_KEY_F_MAC")
+    const KEYED: u32 = 4;
+    @cvalue("COSMO_KEYSLOT_PASSPHRASE")
+    const PASSPHRASE: u32 = 1;
+    @cvalue("COSMO_KEYSLOT_EMPTY")
+    const EMPTY: u32 = 0;
+    @cvalue("sizeof(struct fat) <= 128 && sizeof(struct fat_ent) <= 64 && BLKDEVS_MAX == 128")
+    const SIZES: bool = true;
+}
+
+extern "C" {
+    // tpm2.cee's.
+    fn tpm2_register(fd: i32, i: u32, out: *mut u8) -> i32;
+    fn tpm2_extend(fd: i32, i: u32, digest: *u8) -> i32;
+    fn tpm2_seal(fd: i32, secret: *u8, set: u32, out: *mut u8, room: usize) -> i32;
+    fn tpm2_unseal(fd: i32, sealed: *u8, length: usize, set: u32, secret: *mut u8) -> i32;
+    fn tpm2_code() -> u32;
+}
+
+const SLOTS: usize = 8;
+const KEY: usize = 32;
+/// Argon2id's least cost, for a secret of 256 bits: the mark of the TPM's slot.
+const LEAST_KIB: u32 = 8;
+const LEAST_PASSES: u32 = 1;
+/// \cosmo.tpm: "COSMOTPM", its version, the slot, the registers' set, the length of what the chip made, the values that
+/// registers 4, 7, 8 and 9 had, and what the chip made. It has this size always, so that a new one is written over it in
+/// one sector.
+const FILE: usize = 512;
+const VALUES: usize = 24;
+const FILE_HEADER: usize = 152;
+const KNOWN: [u32; 4] = [4, 7, 8, 9];
+/// The secret, on the encrypted root: "slot" is not in it, since the slot is the one that it opens.
+const KEPT: StringView<static> = "/etc/cosmo-tpm.key\0";
+const FILE_NAME: StringView<static> = "cosmo.tpm\0";
+/// Secure Boot's state and the certificate that the loader was let in by; and what was started, the loader, the command
+/// line and the files.
+const BY_SIGNATURE: u32 = 1 << 7;
+const BY_CONTENT: u32 = 1 << 4 | 1 << 8 | 1 << 9;
+const GATE: u32 = 11;
+
+static mut INFO: cosmo_fsctl_keyinfo = cosmo_fsctl_keyinfo { flags: 0, format: 0 };
+static mut MOUNT: rootsnap = rootsnap { fd: -1, mount_id: 0 };
+static mut SLOT: cosmo_keyslot = cosmo_keyslot { kind: 0 };
+static mut MASTER: [u8; 32] = [0; 32];
+static mut SECRET: [u8; 32] = [0; 32];
+static mut SEALED: [u8; 512] = [0; 512];
+static mut FAT_ROOM: [u64; 16] = [0; 16];
+static mut SECTOR: [u8; 4096] = [0; 4096];
+
+/// "cosmo-tpm: " and the line, to `fd`.
+/// Safety: none; the text is a local's.
+unsafe fn say(fd: i32, line: borrow TextWriter) {
+    var buffer = [0u8; 400];
+    var w = TextWriter.create(mut buffer[..]);
+    w.text("cosmo-tpm: ");
+    w.bytes(line.written());
+    w.text("\n");
+    let all = w.written();
+    let _ = write(fd, all.ptr as *void, all.length);
+}
+
+/// Safety: as say.
+unsafe fn tell(fd: i32, text: StringView) {
+    var buffer = [0u8; 300];
+    var w = TextWriter.create(mut buffer[..]);
+    w.text(text);
+    say(fd, borrow w);
+}
+
+/// The chip said no, or did not answer: with its code, for whoever knows them.
+/// Safety: as say.
+unsafe fn chipSays(what: StringView) {
+    var buffer = [0u8; 200];
+    var w = TextWriter.create(mut buffer[..]);
+    w.text(what);
+    if (tpm2_code() != 0) {
+        w.text(" (TPM code 0x");
+        w.hex(tpm2_code() as u64, 3);
+        w.text(")");
+    }
+    say(2, borrow w);
+}
+
+/// Safety: a program is one thread.
+unsafe fn wipe() {
+    secret_wipe(borrow mut MASTER as *mut [u8; 32] as *mut void, KEY);
+    secret_wipe(borrow mut SECRET as *mut [u8; 32] as *mut void, KEY);
+}
+
+/// The ESP the loader was read from, or null.
+/// Safety: as wipe.
+unsafe fn esp() -> *cosmo_blkctl_dev {
+    if (blkdevs_list() >= 0) {
+        for (i in 0..g_nblkdevs as usize) {
+            if ((g_blkdevs[i].flags & FLAG_BOOT) != 0) {
+                return borrow g_blkdevs[i] as *cosmo_blkctl_dev;
+            }
+        }
+    }
+    return 0 as *cosmo_blkctl_dev;
+}
+
+/// Reads \cosmo.tpm into SEALED, or writes SEALED there: whether it did.
+/// Safety: as wipe.
+unsafe fn file(writing: bool) -> bool {
+    let dev = esp();
+    if (dev.isNull()) {
+        return false;
+    }
+    let f = borrow mut FAT_ROOM[0] as *mut u64 as *mut fat;
+    var why = [0u8; 120];
+    if (fat_open(f, dev, borrow mut why[0] as *mut u8 as *mut CChar, 120) < 0) {
+        return false;
+    }
+    let root = Ptr.toBorrow(f as *fat).root;
+    var entRoom = [0u64; 8];
+    let e = borrow mut entRoom[0] as *mut u64 as *mut fat_ent;
+    var name = [0u8; 11];
+    var nt: u8 = 0;
+    var done = false;
+    if (fat_name83(FILE_NAME.ptr as *CChar, borrow mut name[0] as *mut u8, borrow mut nt as *mut u8)) {
+        let there = fat_lookup(f, root, borrow name[0] as *u8, e);
+        if (there == 1 && Ptr.toBorrow(e as *fat_ent).size as usize == FILE) {
+            // One sector, whatever its size.
+            let lba = fat_cluster_lba(f as *fat, Ptr.toBorrow(e as *fat_ent).cluster);
+            let at = borrow mut SECTOR[0] as *mut u8;
+            done = fat_read_sector(f as *fat, lba, at as *mut void) == 0;
+            if (done && writing) {
+                SECTOR[..FILE].copyFrom(SEALED[..]);
+                done = fat_write_sector(f as *fat, lba, at as *void) == 0 && blkdevs_flush(dev) == 0;
+            } else if (done) {
+                SEALED[..].copyFrom(SECTOR[..FILE]);
+            }
+        } else if (there == 0 && writing) {
+            let now = cosmo_syscall6(SYS_CLOCK_NS, 1, 0, 0, 0, 0, 0) / 1_000_000_000;
+            done = fat_add_file(f, root, FILE_NAME.ptr as *CChar, borrow SEALED[0] as *u8 as *void, FILE, now) == 0;
+        }
+    }
+    fat_close(f);
+    return done;
+}
+
+fn le32(b: Slice<u8>, at: usize) -> u32 =>
+    b[at] as u32 | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24;
+
+fn put32(b: SliceMut<u8>, at: usize, v: u32) {
+    for (i in 0..4usize) {
+        b[at + i] = truncate<u8>(v >> truncate<u32>(i * 8));
+    }
+}
+
+fn isOurs(s: borrow cosmo_keyslot) -> bool => s.kind == PASSPHRASE && s.t_cost == LEAST_PASSES && s.m_cost_kib == LEAST_KIB;
+
+fn bit(n: u32) -> u32 => 1u32 << n;
+
+/// The registers' values now into `out`, in KNOWN's order; zeros where one can't be read.
+/// Safety: `tpm` is the chip's.
+unsafe fn valuesNow(tpm: i32, out: SliceMut<u8>) {
+    for (i in 0..KNOWN.length) {
+        if (tpm2_register(tpm, KNOWN[i], borrow mut out[i * 32] as *mut u8) < 0) {
+            out[i * 32..(i + 1) * 32].fill(0);
+        }
+    }
+}
+
+/// Which of the set's registers differ from \cosmo.tpm's, as a set.
+/// Safety: as valuesNow; SEALED is the file.
+unsafe fn changedOf(tpm: i32, set: u32) -> u32 {
+    var now = [0u8; 128];
+    valuesNow(tpm, mut now[..]);
+    var changed: u32 = 0;
+    for (i in 0..KNOWN.length) {
+        if ((set & bit(KNOWN[i])) != 0 && now[i * 32..(i + 1) * 32] != SEALED[VALUES + i * 32..VALUES + (i + 1) * 32]) {
+            changed |= bit(KNOWN[i]);
+        }
+    }
+    return changed;
+}
+
+/// Safety: as changedOf.
+unsafe fn sayChanged(tpm: i32, set: u32) {
+    let changed = changedOf(tpm, set);
+    var buffer = [0u8; 240];
+    var w = TextWriter.create(mut buffer[..]);
+    if (changed == 0) {
+        w.text("the TPM gives nothing more until the next start");
+    } else {
+        w.text("changed since the TPM was given the key:");
+        var first = true;
+        for (i in 0..KNOWN.length) {
+            if ((changed & bit(KNOWN[i])) != 0) {
+                w.text(if (first) " " else ", ");
+                w.text(match (KNOWN[i]) {
+                    4 => "the loader or the way to it",
+                    7 => "Secure Boot or the loader's signer",
+                    8 => "the command line",
+                    _ => "the kernel, the boot archive or the manifest",
+                });
+                first = false;
+            }
+        }
+    }
+    w.text("; asking for a passphrase");
+    say(1, borrow w);
+}
+
+// ---- boot ----
+
+/// Unlocks `dev` with the chip's secret: whether it did. Says something only where there was a slot for it.
+/// Safety: as wipe; `dev` is a terminated string.
+unsafe fn unlock(tpm: i32, dev: *CChar) -> bool {
+    if (fskey_info(dev, 0, borrow mut INFO as *mut cosmo_fsctl_keyinfo) < 0 || (INFO.flags & KEYED) == 0 ||
+        (INFO.flags & UNLOCKED) != 0) {
+        return false;
+    }
+    var any = false;
+    for (i in 0..SLOTS) {
+        any = any || isOurs(borrow INFO.slot[i]);
+    }
+    if (!any) {
+        return false;
+    }
+    if (tpm < 0) {
+        tell(1, "this machine has no TPM that the kernel can reach; asking for a passphrase");
+        return false;
+    }
+    if (!file(false) || SEALED[..8] != "COSMOTPM".bytes() || le32(SEALED[..], 8) != 1) {
+        tell(1, "no \\cosmo.tpm on the ESP; asking for a passphrase");
+        return false;
+    }
+    let slot = le32(SEALED[..], 12);
+    let set = le32(SEALED[..], 16);
+    let length = le32(SEALED[..], 20) as usize;
+    if (slot as usize >= SLOTS || !isOurs(borrow INFO.slot[slot as usize]) || length > FILE - FILE_HEADER) {
+        tell(1, "\\cosmo.tpm on the ESP is not for this pool; asking for a passphrase");
+        return false;
+    }
+    let rc = tpm2_unseal(tpm, borrow SEALED[FILE_HEADER] as *u8, length, set, borrow mut SECRET[0] as *mut u8);
+    if (rc == -EACCES) {
+        sayChanged(tpm, set);
+        return false;
+    }
+    if (rc < 0) {
+        chipSays("the TPM does not open \\cosmo.tpm; asking for a passphrase");
+        return false;
+    }
+    let opened = keyslot_open(
+        borrow INFO.uuid[0] as *u8, slot, borrow INFO.slot[slot as usize] as *cosmo_keyslot, borrow SECRET[0] as *u8 as *void,
+        KEY, borrow mut MASTER[0] as *mut u8,
+    ) == 0 && fskey_load(dev, borrow MASTER[0] as *u8) == 0;
+    wipe();
+    if (!opened) {
+        tell(1, "the TPM's secret does not open this pool; asking for a passphrase");
+        return false;
+    }
+    var buffer = [0u8; 100];
+    var w = TextWriter.create(mut buffer[..]);
+    w.text("unlocked with slot ");
+    w.decimal(slot as u64);
+    w.text(", which the TPM keeps");
+    say(1, borrow w);
+    return true;
+}
+
+/// Safety: as unlock; `dev` may be null.
+unsafe fn boot(dev: *CChar) -> i32 {
+    let tpm = open("/dev/tpm0\0".ptr as *CChar, O_RDWR);
+    var status: i32 = 0;
+    if (!dev.isNull() && !unlock(tpm, dev)) {
+        let argv = [
+            "cosmo-key\0".ptr as *CChar, "unlock\0".ptr as *CChar, "--boot\0".ptr as *CChar, dev, 0 as *CChar,
+        ];
+        let pid = spawnvp("/sbin/cosmo-key\0".ptr as *CChar, argv[..].ptr as **CChar, 0 as *spawn_handle, 0);
+        if (pid < 0 || waitpid(pid, borrow mut status as *mut i32, 0) != pid) {
+            perror("cosmo-tpm: cosmo-key did not run\0".ptr as *CChar);
+            status = 1;
+        }
+    }
+    if (tpm >= 0) {
+        // SHA-256 of "cosmoos: the boot archive is done", for the log of whoever works the register out.
+        let closed: [u8; 32] = [
+            0x85, 0xed, 0x56, 0x16, 0x1b, 0x13, 0xe7, 0x1f, 0xd2, 0x25, 0xb1, 0xb2, 0xa4, 0x32, 0x7d, 0x2c,
+            0x09, 0xac, 0x32, 0x3b, 0xa1, 0xae, 0xa6, 0x2a, 0x3d, 0x84, 0x5d, 0x37, 0x7b, 0x67, 0xab, 0x23,
+        ];
+        if (tpm2_extend(tpm, GATE, borrow closed[0] as *u8) < 0) {
+            chipSays("register 11 not extended: programs could ask the TPM for the root's secret");
+        }
+        let _ = close(tpm);
+    }
+    return status;
+}
+
+// ---- enroll and renew ----
+
+/// The root's pool into INFO: whether it is an encrypted one. Its mount's id goes to `id`.
+/// Safety: as wipe.
+unsafe fn rootPool(id: borrow mut u64) -> bool {
+    if (rootsnap_open(borrow mut MOUNT as *mut rootsnap, "/\0".ptr as *CChar) < 0) {
+        return false;
+    }
+    id = MOUNT.mount_id;
+    rootsnap_close(borrow mut MOUNT as *mut rootsnap);
+    return fskey_info(0 as *CChar, id, borrow mut INFO as *mut cosmo_fsctl_keyinfo) == 0 && (INFO.flags & KEYED) != 0;
+}
+
+/// Seals SECRET, which opens `slot`, to what was started, and writes \cosmo.tpm. With `always` unset it says nothing and
+/// does nothing where the file on the ESP is for just that already.
+/// Safety: as wipe.
+unsafe fn sealNow(tpm: i32, slot: u32, always: bool) -> i32 {
+    // Started from firmware with Secure Boot on, the loader's signature is what counts, and an upgrade by the same
+    // signer changes nothing. Without it anyone could put another loader there, so what was started has to be the same.
+    var state = [0u8; 16];
+    let n = sysctl_get("kernel.secure_boot\0".ptr as *CChar, borrow mut state[0] as *mut u8 as *mut CChar, 16);
+    let signed = n >= 2 && state[..2] == "on".bytes() && (state[2] == 0 || state[2] == 10);
+    let set = if (signed) BY_SIGNATURE else BY_CONTENT;
+    if (!always && file(false) && SEALED[..8] == "COSMOTPM".bytes() && le32(SEALED[..], 8) == 1 &&
+        le32(SEALED[..], 12) == slot && le32(SEALED[..], 16) == set && changedOf(tpm, set) == 0) {
+        return 0;
+    }
+    SEALED = [0; 512];
+    valuesNow(tpm, mut SEALED[VALUES..FILE_HEADER]);
+    var any: u8 = 0;
+    for (b in SEALED[VALUES + 96..FILE_HEADER]) {
+        any |= b;
+    }
+    if (!signed && any == 0) {
+        tell(2, "the firmware did not measure what was started: a secret sealed to it would protect nothing");
+        return 1;
+    }
+    let length = tpm2_seal(tpm, borrow SECRET[0] as *u8, set, borrow mut SEALED[FILE_HEADER] as *mut u8, FILE - FILE_HEADER);
+    if (length < 0) {
+        chipSays("the TPM did not seal the secret");
+        return 1;
+    }
+    SEALED[..8].copyFrom("COSMOTPM".bytes());
+    put32(mut SEALED[..], 8, 1);
+    put32(mut SEALED[..], 12, slot);
+    put32(mut SEALED[..], 16, set);
+    put32(mut SEALED[..], 20, truncate<u32>(length));
+    if (!file(true)) {
+        tell(2, "\\cosmo.tpm could not be written to the ESP");
+        return 1;
+    }
+    var buffer = [0u8; 200];
+    var w = TextWriter.create(mut buffer[..]);
+    w.text("slot ");
+    w.decimal(slot as u64);
+    w.text(if (signed) " opens by the TPM while Secure Boot is on and the loader's signer is the same"
+        else " opens by the TPM while the loader, the kernel and the command line are the same");
+    say(1, borrow w);
+    return 0;
+}
+
+/// /etc/rc's: quiet where nothing was enrolled. The root is open, so whoever started this knew a passphrase, or the
+/// chip opened it and nothing has changed.
+/// Safety: as wipe.
+unsafe fn renew() -> i32 {
+    let fd = open(KEPT.ptr as *CChar, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    let n = read(fd, borrow mut SECRET[0] as *mut u8 as *mut void, KEY);
+    let _ = close(fd);
+    var id: u64 = 0;
+    let tpm = open("/dev/tpm0\0".ptr as *CChar, O_RDWR);
+    var rc: i32 = 0;
+    if (n == truncate<isize>(KEY) && tpm >= 0 && rootPool(mut id)) {
+        for (i in 0..SLOTS) {
+            if (isOurs(borrow INFO.slot[i]) && keyslot_open(
+                borrow INFO.uuid[0] as *u8, truncate<u32>(i), borrow INFO.slot[i] as *cosmo_keyslot,
+                borrow SECRET[0] as *u8 as *void, KEY, borrow mut MASTER[0] as *mut u8,
+            ) == 0) {
+                rc = sealNow(tpm, truncate<u32>(i), false);
+                break;
+            }
+        }
+    }
+    wipe();
+    if (tpm >= 0) {
+        let _ = close(tpm);
+    }
+    return rc;
+}
+
+/// Safety: as wipe.
+unsafe fn enroll() -> i32 {
+    var id: u64 = 0;
+    if (!rootPool(mut id)) {
+        tell(2, "the root is not an encrypted pool (cosmo-install --encrypt makes one)");
+        return 1;
+    }
+    var slot = SLOTS;
+    for (i in 0..SLOTS) {
+        if (isOurs(borrow INFO.slot[i])) {
+            slot = i;
+            break;
+        }
+        if (slot == SLOTS && INFO.slot[i].kind == EMPTY) {
+            slot = i;
+        }
+    }
+    if (slot == SLOTS) {
+        tell(2, "every slot is in use; remove one first (cosmo-key remove)");
+        return 1;
+    }
+    let tpm = open("/dev/tpm0\0".ptr as *CChar, O_RDWR);
+    if (tpm < 0) {
+        perror("cosmo-tpm: /dev/tpm0\0".ptr as *CChar);
+        return 1;
+    }
+    let rc = if (newSlot(id, slot)) sealNow(tpm, truncate<u32>(slot), true) else 1;
+    wipe();
+    let _ = close(tpm);
+    return rc;
+}
+
+/// A new SECRET, in the slot and in its file, after a passphrase.
+/// Safety: as enroll; `slot` is empty or this program's.
+unsafe fn newSlot(id: u64, slot: usize) -> bool {
+    var pass = [0u8; 256];
+    let at = borrow mut pass[0] as *mut u8;
+    let n = secret_read("a passphrase for this pool: \0".ptr as *CChar, at as *mut CChar, 256);
+    var opened = false;
+    for (i in 0..SLOTS) {
+        if (n >= 0 && !opened && INFO.slot[i].kind == PASSPHRASE && !isOurs(borrow INFO.slot[i])) {
+            opened = keyslot_open(
+                borrow INFO.uuid[0] as *u8, truncate<u32>(i), borrow INFO.slot[i] as *cosmo_keyslot, at as *void,
+                truncate<usize>(n), borrow mut MASTER[0] as *mut u8,
+            ) == 0;
+        }
+    }
+    secret_wipe(at as *mut void, 256);
+    if (!opened) {
+        tell(2, "that passphrase opens no slot");
+        return false;
+    }
+    var salt = [0u8; 16];
+    if (cosmo_getrandom(borrow mut salt[0] as *mut u8 as *mut void, 16) != 16 ||
+        cosmo_getrandom(borrow mut SECRET[0] as *mut u8 as *mut void, KEY) != truncate<i64>(KEY)) {
+        tell(2, "no random numbers");
+        return false;
+    }
+    let rec = borrow mut SLOT as *mut cosmo_keyslot;
+    let index = truncate<u32>(slot);
+    if (keyslot_seal_passphrase(
+        borrow INFO.uuid[0] as *u8, index, LEAST_PASSES, LEAST_KIB, 1, borrow SECRET[0] as *u8 as *void, KEY,
+        borrow salt[0] as *u8, borrow MASTER[0] as *u8, rec,
+    ) != 0) {
+        tell(2, "the slot could not be sealed");
+        return false;
+    }
+    SLOT.created_ns = truncate<u64>(cosmo_syscall6(SYS_CLOCK_NS, 1, 0, 0, 0, 0, 0));
+    if (fskey_slot(id, index, borrow MASTER[0] as *u8, rec as *cosmo_keyslot) < 0) {
+        perror("cosmo-tpm: the slot was not written\0".ptr as *CChar);
+        return false;
+    }
+    let fd = open(KEPT.ptr as *CChar, O_NEW, 0o600);
+    let kept = fd >= 0 && write(fd, borrow SECRET[0] as *u8 as *void, KEY) == truncate<isize>(KEY) && fsync(fd) == 0;
+    if (!kept) {
+        perror("cosmo-tpm: /etc/cosmo-tpm.key\0".ptr as *CChar);
+    }
+    if (fd >= 0) {
+        let _ = close(fd);
+    }
+    return kept;
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, USER_CEE_PROGRAMS)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    let word = if (argc >= 2) argv.add(1).read() as *CChar else "\0".ptr as *CChar;
+    let command = Slice.fromRaw(word as *u8, strlen(word));
+    let more = if (argc == 3) argv.add(2).read() as *CChar else 0 as *CChar;
+    if (argc <= 3 && command == "boot".bytes()) {
+        return boot(more);
+    }
+    if (argc == 2 && command == "enroll".bytes()) {
+        return enroll();
+    }
+    if (argc == 2 && command == "renew".bytes()) {
+        return renew();
+    }
+    tell(2, "usage: cosmo-tpm enroll | renew | boot [DEVICE]");
+    return 2;
+}
