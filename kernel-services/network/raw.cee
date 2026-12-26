@@ -1,4 +1,4 @@
-// raw.cee - Raw ICMP sockets over IPv4, what `ping` opens (kernel/include/kernel/net/raw.h;
+// raw.cee - Raw ICMP and ICMPv6 sockets, what `ping` opens (kernel/include/kernel/net/raw.h;
 // docs/kernel-services/network/design.md, "Raw ICMP sockets"; invariant N31), in CeeSafe: roadmap 2.0 SA6. A pcb per
 // socket on this file's list, in id order, under its spin lock; sends as built; and a copy of each ICMP message for
 // every raw ICMP socket. tests/host/test_raw.c holds it to the digest of the C it replaced.
@@ -56,6 +56,11 @@ extern "C" {
         /// Bumped by delivery after the lock, read by none of this file's paths under it.
         rx_dropped: AtomicU64;
         @cname("use") use_: net_use;
+        /// Bound to, connected to (unspecified: neither), and a bit for each type of message it does not want; read by
+        /// delivery and changed under the list's lock.
+        local: netaddr;
+        remote: netaddr;
+        blocked: [u32; 8];
     }
     /// socket.h: the field a raw pcb is published in.
     struct socket {
@@ -68,6 +73,12 @@ extern "C" {
         ttl: u8;
         src: u32;
         dst: u32;
+    }
+    struct ipv6_hdr {
+        vtcfl: u32;
+        hoplimit: u8;
+        src: in6_addr;
+        dst: in6_addr;
     }
     struct raw_stats {
         rx_delivered: u64;
@@ -87,9 +98,17 @@ extern "C" {
     fn m_copypacket(m: *mbuf) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
-    fn ipv4_source_for(dst: u32) -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
+    fn net_use_group(u: *net_use, dst: u32) -> u32;
+    fn ipv4_source_for(dst: u32) -> u32;
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
+    fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
+    fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
+    fn netif_owns_ipv4(ip: u32) -> bool;
+    fn netif_owns_ipv6(ip: *in6_addr) -> bool;
+    fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
+    fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
+    fn cksum_fold(sum: u32) -> u16;
     fn sock_wake_ref(s: *mut socket) -> *mut socket;
     fn sock_wake_unref(s: *mut socket);
     fn sock_wake(s: *mut socket);
@@ -104,8 +123,12 @@ extern "C" {
 
 /// uapi/cosmo/syscall.h.
 const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
 /// ip.h.
 const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_ICMPV6: u8 = 58;
+/// An ICMP message's header, which its type begins and its checksum is the second word of.
+const ICMP_HLEN: usize = 8;
 const IP_DEFAULT_TTL: u8 = 64;
 const IPV4_HLEN: usize = 20;
 /// raw.h.
@@ -120,6 +143,7 @@ const EINVAL: i32 = 22;
 const EDESTADDRREQ: i32 = 89;
 const EMSGSIZE: i32 = 90;
 const EAFNOSUPPORT: i32 = 97;
+const EADDRNOTAVAIL: i32 = 99;
 const ENETUNREACH: i32 = 101;
 
 // ---- The state ----
@@ -160,6 +184,9 @@ unsafe fn ofLink(node: *mut list_node) -> *mut raw_pcb => containerOf(node, offs
 
 // ---- Control blocks ----
 
+/// The family whose messages `proto` is of.
+fn familyOf(proto: u8) -> u16 => if (proto == IPPROTO_ICMPV6) AF_INET6 else AF_INET;
+
 /// raw.h's raw_pcb_new: a pcb for `proto` on the list, or null without memory. Sets sock->raw before the pcb is
 /// published.
 /// Safety: `sock` is a socket being created, which nothing else reaches yet.
@@ -171,6 +198,8 @@ unsafe fn pcbNew(sock: *mut socket, proto: u8) -> *mut raw_pcb {
     }
     let p = Ptr.toBorrowMut(pcb);
     p.proto = proto;
+    p.local.family = familyOf(proto);
+    p.remote.family = familyOf(proto);
     p.sock = sock;
     mbufq_init(borrow mut p.rxq as *mut mbufq, RAW_RXQ_MAX, "raw-rxq\0".ptr as *CChar);
     List.init(borrow mut p.link as *mut list_node);
@@ -199,6 +228,73 @@ unsafe fn pcbFree(pcb: *mut raw_pcb) {
     kfree(pcb as *mut void);
 }
 
+/// What `pcb` is bound to (`peer`: connected to) becomes `a`: messages to other addresses (from others) are not its,
+/// and its own go from (to) there. An address to be bound to is one of this machine's, or unspecified, which undoes it.
+/// Safety: `pcb` is live; `a` points to a netaddr.
+@export("raw_set_name")
+unsafe fn setName(pcb: *mut raw_pcb, peer: bool, a: *netaddr) -> i32 {
+    let p = Ptr.toBorrowMut(pcb);
+    let x = Ptr.toBorrow(a);
+    if (x.family != familyOf(p.proto)) {
+        return -EAFNOSUPPORT;
+    }
+    let mine = netaddr_is_unspecified(a) ||
+        (if (x.family == AF_INET) netif_owns_ipv4(x.v4) else netif_owns_ipv6(borrow x.v6 as *in6_addr));
+    if (!peer && !mine) {
+        return -EADDRNOTAVAIL;
+    }
+    let s = spin_lock_irqsave(pcbsLock());
+    let to = Ptr.toBorrowMut(if (peer) borrow mut p.remote as *mut netaddr else borrow mut p.local as *mut netaddr);
+    to.v6.s6_addr = x.v6.s6_addr;
+    if (x.family == AF_INET) {
+        to.v4 = x.v4;
+    }
+    spin_unlock_irqrestore(pcbsLock(), s);
+    return 0;
+}
+
+/// The same read: into `out`; false if it was never set.
+/// Safety: `pcb` is live; `out` is writable.
+@export("raw_get_name")
+unsafe fn getName(pcb: *mut raw_pcb, peer: bool, out: *mut netaddr) -> bool {
+    let p = Ptr.toBorrow(pcb as *raw_pcb);
+    let from = if (peer) borrow p.remote as *netaddr else borrow p.local as *netaddr;
+    let s = spin_lock_irqsave(pcbsLock());
+    SliceMut.fromRaw(out as *mut u8, layoutOf<netaddr>().size).copyFrom(
+        Slice.fromRaw(from as *u8, layoutOf<netaddr>().size),
+    );
+    spin_unlock_irqrestore(pcbsLock(), s);
+    return !netaddr_is_unspecified(out as *netaddr);
+}
+
+/// Which types of message `pcb` does not want: `words`, a bit for each of 256, taken (`set`) or given back.
+/// Safety: `pcb` is live; `words` has 8 words.
+@export("raw_filter")
+unsafe fn filter(pcb: *mut raw_pcb, set: bool, words: *mut u32) {
+    let p = Ptr.toBorrowMut(pcb);
+    let theirs = SliceMut.fromRaw(words, 8);
+    let s = spin_lock_irqsave(pcbsLock());
+    if (set) {
+        p.blocked[..].copyFrom(theirs);
+    } else {
+        theirs.copyFrom(p.blocked[..]);
+    }
+    spin_unlock_irqrestore(pcbsLock(), s);
+}
+
+/// Whether a message of `type` from `src` to `dst` is one `p` wants. Two unspecified names take any.
+/// Safety: the list's lock is held.
+unsafe fn wants(p: borrow raw_pcb, kind: u8, src: *netaddr, dst: *netaddr) -> bool =>
+    (p.blocked[(kind >> 5) as usize] >> (kind & 31) as u32 & 1) == 0 && isOrAny(borrow p.local, dst) &&
+        isOrAny(borrow p.remote, src);
+
+/// Safety: `is` points to a netaddr of the same family.
+unsafe fn isOrAny(name: borrow netaddr, is: *netaddr) -> bool {
+    let at = Ptr.toBorrow(is);
+    return netaddr_is_unspecified(name as *netaddr) ||
+        (if (name.family == AF_INET) name.v4 == at.v4 else name.v6.s6_addr == at.v6.s6_addr);
+}
+
 // ---- Sending and receiving ----
 
 /// raw.h's raw_sendto.
@@ -207,35 +303,56 @@ unsafe fn pcbFree(pcb: *mut raw_pcb) {
 unsafe fn sendTo(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr) -> i32 =>
     sendVia(pcb, data, len, to, 0 as *net_via);
 
-/// `len` bytes (the ICMP message, as built) to `to`; `via`, if not null, over what the socket was told.
+/// `len` bytes (the ICMP message, as built) to `to`, or to what the socket is connected to if that is null; `via`, if
+/// not null, over what the socket was told.
 /// Safety: `pcb` is a pcb raw_pcb_new made; `data` has `len` readable bytes; `to` is null or points to a netaddr; `via`
 /// is null or live.
 @export("raw_sendto_via")
 unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via: *net_via) -> i32 {
-    if (to.isNull()) {
+    var peer = [0u32; 5]; // a netaddr
+    var mine = [0u32; 5];
+    let peerAt = borrow mut peer as *mut [u32; 5] as *mut netaddr;
+    let mineAt = borrow mut mine as *mut [u32; 5] as *mut netaddr;
+    if (to.isNull() && !getName(pcb, true, peerAt)) {
         return -EDESTADDRREQ;
     }
-    let t = Ptr.toBorrow(to);
-    if (t.family != AF_INET) {
+    let at = if (to.isNull()) peerAt as *netaddr else to;
+    let t = Ptr.toBorrow(at);
+    let proto = Ptr.toBorrow(pcb as *raw_pcb).proto;
+    let six = proto == IPPROTO_ICMPV6;
+    if (t.family != familyOf(proto)) {
         return -EAFNOSUPPORT;
     }
-    if (netaddr_is_unspecified(to)) {
+    if (netaddr_is_unspecified(at)) {
         return -EINVAL;
     }
-    if (len > 65535 - IPV4_HLEN) {
+    if (len > 65535 - (if (six) 0usize else IPV4_HLEN)) {
         return -EMSGSIZE;
     }
-    var src: u32 = 0;
+    if (six && len < ICMP_HLEN) {
+        return -EINVAL; // nowhere for the checksum
+    }
+    // Where it goes from: what this message says, or what the socket is bound to, or what suits where it goes.
+    var bound = getName(pcb, false, mineAt);
     if (!via.isNull()) {
-        let refused = net_via_refused(via, to);
+        let refused = net_via_refused(via, at);
         if (refused != 0) {
             return refused;
         }
         let v = Ptr.toBorrow(via);
-        src = if (v.src[0] != 0) v.src[1] else 0;
+        if (v.src[0] != 0) {
+            mine = v.src;
+            bound = true;
+        }
     }
-    src = if (src != 0) src else ipv4_source_for(t.v4);
-    if (src == 0) {
+    if (!bound && six) {
+        ipv6_source_for(borrow t.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(mineAt).v6 as *mut in6_addr);
+    } else if (!bound) {
+        let m4 = Ptr.toBorrowMut(mineAt);
+        let told = net_use_group(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, t.v4);
+        m4.v4 = if (told != 0) told else ipv4_source_for(t.v4);
+    }
+    if (!bound && netaddr_is_unspecified(mineAt as *netaddr)) {
         return -ENETUNREACH;
     }
     let m = m_getcl();
@@ -250,14 +367,27 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
         m_freem(m);
         return rc;
     }
-    net_use_mark(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, m, false);
+    net_use_mark(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, m, six);
     if (!via.isNull()) {
         let v = Ptr.toBorrow(via);
         mb.pkt.hops = if (v.limit >= 0) (mb.pkt.hops & MARK_BITS) | (truncate<u16>(v.limit) + 1) else mb.pkt.hops;
         mb.pkt.tos = if (v.tos >= 0) truncate<u8>(v.tos) else mb.pkt.tos;
     }
     count(borrow TX);
-    return ipv4_output(m, src, t.v4, Ptr.toBorrow(pcb as *raw_pcb).proto, IP_DEFAULT_TTL);
+    let from = Ptr.toBorrow(mineAt as *netaddr);
+    if (!six) {
+        return ipv4_output(m, from.v4, t.v4, proto, IP_DEFAULT_TTL);
+    }
+    // ICMPv6's checksum covers the addresses, which the program does not know: the kernel's to fill in (RFC 3542, 3.1).
+    let src = borrow from.v6 as *in6_addr;
+    let dst = borrow t.v6 as *in6_addr;
+    let head = SliceMut.fromRaw(mb.data, ICMP_HLEN);
+    head[2] = 0;
+    head[3] = 0;
+    let sum = cksum_fold(m_cksum_partial(m as *mbuf, 0, mb.pkt.len, cksum_pseudo6(src, dst, proto, mb.pkt.len)));
+    head[2] = truncate<u8>(sum & 0xff); // as it was summed: in the order of the bytes in memory
+    head[3] = truncate<u8>(sum >> 8);
+    return ipv6_output(m, src, dst, proto, IP_DEFAULT_TTL);
 }
 
 /// raw.h's raw_recv: one queued message, or null.
@@ -265,32 +395,44 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
 @export("raw_recv")
 unsafe fn recv(pcb: *mut raw_pcb) -> *mut mbuf => mbufq_dequeue(borrow mut Ptr.toBorrowMut(pcb).rxq as *mut mbufq);
 
-/// One copy of the message, its IPv4 header in front and its sender in pkt.src, queued for `pcb`; `sock` woken.
-/// Safety: as raw_icmp_input; `pcb` and `sock` are held by the wake reference taken for them.
-unsafe fn deliver(m: *mbuf, iph: *ipv4_hdr, hlen: u32, pcb: *mut raw_pcb, sock: *mut socket) {
+/// What is known of a message besides its bytes.
+struct About {
+    src: [u32; 5]; // a netaddr
+    dst: [u32; 5];
+    limit: u8;
+    tos: u8;
+    head: *u8; // the header that goes in front of the copies, and its length: IPv4's
+    headLen: u32;
+}
+
+/// Safety: the words are a netaddr's.
+unsafe fn nameIn(words: borrow [u32; 5]) -> *netaddr => words as *[u32; 5] as *netaddr;
+
+/// One copy of the message, its IPv4 header in front if it has one, and its sender in pkt.src, queued for `pcb`; `sock`
+/// woken.
+/// Safety: as input; `pcb` and `sock` are held by the wake reference taken for them.
+unsafe fn deliver(m: *mbuf, about: borrow About, pcb: *mut raw_pcb, sock: *mut socket) {
     var c = m_copypacket(m);
-    if (!c.isNull()) {
-        c = m_prepend(c, hlen);
+    if (!c.isNull() && about.headLen != 0) {
+        c = m_prepend(c, about.headLen);
     }
     if (c.isNull()) {
         count(borrow RX_NOMEM);
         return;
     }
     let cb = Ptr.toBorrowMut(c);
-    SliceMut.fromRaw(cb.data, hlen as usize).copyFrom(Slice.fromRaw(iph as *u8, hlen as usize));
-    let from = Ptr.toBorrowMut(borrow mut cb.pkt.src as *mut netaddr);
-    from.family = AF_INET;
-    from.port = 0;
-    from.v6.s6_addr = [0; 16];
-    from.v4 = Ptr.toBorrow(iph).src;
-    let h = Ptr.toBorrow(iph);
-    let to = Ptr.toBorrowMut(borrow mut cb.pkt.dst as *mut netaddr);
-    to.family = AF_INET;
-    to.port = 0;
-    to.v6.s6_addr = [0; 16];
-    to.v4 = h.dst;
-    cb.pkt.hops = h.ttl as u16;
-    cb.pkt.tos = h.tos;
+    if (about.headLen != 0) {
+        SliceMut.fromRaw(cb.data, about.headLen as usize).copyFrom(Slice.fromRaw(about.head, about.headLen as usize));
+    }
+    let size = layoutOf<netaddr>().size;
+    SliceMut.fromRaw(borrow mut cb.pkt.src as *mut netaddr as *mut u8, size).copyFrom(
+        Slice.fromRaw(nameIn(borrow about.src) as *u8, size),
+    );
+    SliceMut.fromRaw(borrow mut cb.pkt.dst as *mut netaddr as *mut u8, size).copyFrom(
+        Slice.fromRaw(nameIn(borrow about.dst) as *u8, size),
+    );
+    cb.pkt.hops = about.limit as u16;
+    cb.pkt.tos = about.tos;
     let nif = Ptr.toBorrow(m).pkt.rcvif;
     cb.pkt.rxif = if (nif.isNull()) 0 else Ptr.toBorrow(nif as *netif).index;
     cb.pkt.rx_ns = Ptr.toBorrow(m).pkt.rx_ns;
@@ -306,11 +448,45 @@ unsafe fn deliver(m: *mbuf, iph: *ipv4_hdr, hlen: u32, pcb: *mut raw_pcb, sock: 
 }
 
 /// raw.h's raw_icmp_input: from icmp_input, after its checksum and quiet checks, a copy of the message (`m` holds the
-/// ICMP part, `iph` its header) for each raw ICMP socket. `m` is not consumed or changed (N31).
+/// ICMP part, `iph` its header) for each raw ICMP socket that wants it. `m` is not consumed or changed (N31).
 /// Safety: `m` is a packet the caller keeps; `iph` points to its IPv4 header, options included.
 @export("raw_icmp_input")
 unsafe fn icmpInput(m: *mbuf, iph: *ipv4_hdr) {
-    let hlen = ((Ptr.toBorrow(iph).vhl & 0xf) as u32) * 4;
+    let h = Ptr.toBorrow(iph);
+    let about = About {
+        src: [AF_INET as u32, h.src, 0, 0, 0],
+        dst: [AF_INET as u32, h.dst, 0, 0, 0],
+        limit: h.ttl,
+        tos: h.tos,
+        head: iph as *u8,
+        headLen: ((h.vhl & 0xf) as u32) * 4,
+    };
+    input(m, borrow about, IPPROTO_ICMP);
+}
+
+/// The same of ICMPv6, whose program is given no header (RFC 3542, 3).
+/// Safety: `m` is a packet the caller keeps; `ip6` points to its IPv6 header.
+@export("raw_icmp6_input")
+unsafe fn icmp6Input(m: *mbuf, ip6: *ipv6_hdr) {
+    let h = Ptr.toBorrow(ip6);
+    var about = About {
+        src: [AF_INET6 as u32, 0, 0, 0, 0],
+        dst: [AF_INET6 as u32, 0, 0, 0, 0],
+        limit: h.hoplimit,
+        tos: truncate<u8>((h.vtcfl & 0xf) << 4 | ((h.vtcfl >> 12) & 0xf)),
+        head: 0 as *u8,
+        headLen: 0,
+    };
+    let src = Ptr.toBorrowMut(borrow mut about.src as *mut [u32; 5] as *mut netaddr);
+    src.v6.s6_addr = h.src.s6_addr;
+    let dst = Ptr.toBorrowMut(borrow mut about.dst as *mut [u32; 5] as *mut netaddr);
+    dst.v6.s6_addr = h.dst.s6_addr;
+    input(m, borrow about, IPPROTO_ICMPV6);
+}
+
+/// Safety: `m` is a packet the caller keeps, its first byte (the message's type) in the first mbuf.
+unsafe fn input(m: *mbuf, about: borrow About, proto: u8) {
+    let kind = *Ptr.toBorrow(Ptr.toBorrow(m).data as *u8);
     var after: u64 = 0; // the last pcb id visited: the list is in id order
     while (true) {
         var socks: [*mut socket; 16] = [0 as *mut socket; 16];
@@ -323,7 +499,12 @@ unsafe fn icmpInput(m: *mbuf, iph: *ipv4_hdr) {
             let pcb = ofLink(node);
             node = linkAfter(node);
             let p = Ptr.toBorrow(pcb as *raw_pcb);
-            if (p.id <= after || p.proto != IPPROTO_ICMP) {
+            if (p.id <= after || p.proto != proto || !wants(
+                p,
+                kind,
+                nameIn(borrow about.src),
+                nameIn(borrow about.dst),
+            )) {
                 continue;
             }
             if (n == DELIVER_MAX) {
@@ -343,7 +524,7 @@ unsafe fn icmpInput(m: *mbuf, iph: *ipv4_hdr) {
         spin_unlock_irqrestore(pcbsLock(), s);
 
         for (i in 0..n) {
-            deliver(m, iph, hlen, held[i], socks[i]);
+            deliver(m, about, held[i], socks[i]);
             sock_wake_unref(socks[i]);
         }
         if (!more) {

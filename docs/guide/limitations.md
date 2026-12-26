@@ -54,7 +54,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 ## Shell and commands
 
 - The commands are the BusyBox applets listed in [the shell
-  page](shell.md): no `ping6`. `/sys` has processors, disks, network
+  page](shell.md). `/sys` has processors, disks, network
   interfaces and PCI devices, and nothing in it can be written. (Hard links, `ln` without
   `-s`, work since roadmap 1.2 A2.)
 - `/proc` has the process directories and a fixed set of system files
@@ -87,7 +87,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   no RELEASE (inventory 2.5).
 - IPv6 configures itself from the network's routers, or by hand
   (`ip -6 addr add`, `ip -6 route add`), and the firewall judges it
-  (`vmctl filter`). There is no DHCPv6, no `ping6`, and no forwarding between
+  (`vmctl filter`). There is no DHCPv6 and no forwarding between
   IPv6 networks, a guest's included. TCP has no timestamps or ECN (inventory
   2.5).
 - ssh is dropbear with **key login only (Ed25519 or RSA), root only**;

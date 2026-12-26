@@ -65,7 +65,7 @@ HOST_SYSFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/sysfs/sysfs.c 
 HOST_NETLINK_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/netlink.c kernel-services/network/rtnetlink.c \
 	kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_netlink.c
 HOST_RAW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/raw.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
-	kernel-services/network/inet.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_raw.c
+	kernel-services/network/inet.c kernel-services/network/cksum.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_raw.c
 HOST_FW_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/fw.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
 	kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_fw.c
 HOST_NAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nat.c kernel-services/network/mbuf.c kernel-services/network/netinfo.c \

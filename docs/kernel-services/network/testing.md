@@ -173,7 +173,8 @@ server holds its end: the orphaned FIN_WAIT_2 is reaped
 (`fin_wait2_timeouts` +1) within 2 s. Both hooks are restored.
 
 **`net-raw-icmp`** (N31, the ping unit): a raw ICMP socket refuses
-`IPPROTO_UDP`, IPv6, `bind`, `connect` and a send with no address; an
+`IPPROTO_UDP`, IPv4's protocol over IPv6, to be bound to a stranger's
+address and a send with no address; an
 echo it sends to `127.0.0.1` is read back twice -- the request as the
 stack received it and the reply -- each behind a 20-byte IPv4 header
 (`0x45`, protocol 1), from `127.0.0.1` port 0, its id, payload and

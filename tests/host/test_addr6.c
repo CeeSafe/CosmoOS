@@ -50,6 +50,10 @@ uint32_t addr6_list_servers(struct cosmo_netctl_dns6 *out, uint32_t most);
 uint32_t nd_list(struct cosmo_netctl_neigh6 *out, uint32_t most);
 bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
 
+/* No raw sockets here. */
+void raw_icmp6_input(const struct mbuf *m, const struct ipv6_hdr *ip6);
+void raw_icmp6_input(const struct mbuf *m, const struct ipv6_hdr *ip6) { (void)m, (void)ip6; }
+
 #define SEC 1000000000ull
 
 /* ---- the world ---- */

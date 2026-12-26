@@ -4006,9 +4006,12 @@ int main(int argc, char **argv)
     }
     cork_test();
     CHECKV(sc3(LX_socket, LX_AF_INET, LX_SOCK_RAW, LX_IPPROTO_TCP) == -93, 0);
-    CHECKV(sc3(LX_socket, LX_AF_INET6, LX_SOCK_RAW, 58) == -93, 0);   /* raw ICMPv6: not built */
+    CHECKV(sc3(LX_socket, LX_AF_INET6, LX_SOCK_RAW, LX_IPPROTO_TCP) == -93, 0);
     {
         long rs = sc3(LX_socket, LX_AF_INET, LX_SOCK_RAW, LX_IPPROTO_ICMP);   /* lxtest holds PRIV_NET */
+        CHECKV(rs >= 3, rs);
+        sc1(LX_close, rs);
+        rs = sc3(LX_socket, LX_AF_INET6, LX_SOCK_RAW, 58);   /* ICMPv6 (lxraw.c) */
         CHECKV(rs >= 3, rs);
         sc1(LX_close, rs);
     }

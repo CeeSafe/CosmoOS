@@ -5033,6 +5033,12 @@ See the [history index](README.md).
   - `test_loopdev`; `lxext`, "file"; `test-busybox`.
   - Backlog VFS-15 closed.
   - Report: `docs/audit/2026-12-24-loop-devices-report.md`.
+- **ping over IPv6, and traceroute** (2026-12-24, `raw-sockets`):
+  - Raw ICMPv6 sockets; `bind`, `connect`, `ICMP_FILTER` and `ICMP6_FILTER` for both
+    families; BusyBox's `ping6`, `traceroute` and `traceroute6`.
+  - `test_raw`, `test_socket`; `lxraw` in every boot; `test-busybox`.
+  - Backlog NET-11 narrowed.
+  - Report: `docs/audit/2026-12-24-raw-sockets-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

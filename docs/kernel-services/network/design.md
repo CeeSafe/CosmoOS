@@ -176,8 +176,8 @@ need BusyBox patched.
 - **Creating one** (`ksock_create_raw`, type `COSMO_SOCK_RAW`) needs
   `PRIV_NET`, judged on the caller's credentials then, as a reserved
   port is at bind (Linux's `CAP_NET_RAW`): a raw socket sees every ICMP
-  message the host receives. IPv4 and `IPPROTO_ICMP` only; any other
-  family or protocol is `-EPROTONOSUPPORT`.
+  message the host receives. `AF_INET` with `IPPROTO_ICMP` or `AF_INET6`
+  with `IPPROTO_ICMPV6`; any other pair is `-EPROTONOSUPPORT`.
 - **Receiving.** `struct raw_pcb` (allocated, `s->raw`) sits on a
   global list under a spinlock, as UDP's do. `icmp_input` hands every
   message that passed its checksum and the host firewall's quiet check
@@ -194,15 +194,26 @@ need BusyBox patched.
   is published.
 - **Sending.** `ksock_sendto` takes the ICMP message as the caller built
   it (type, code, id, sequence, checksum: the kernel does not rewrite
-  them) and sends it with `ipv4_output` to the address given, which a
-  raw socket must always name (`-EDESTADDRREQ` otherwise): the host
+  them) and sends it with `ipv4_output` to the address given, or to the
+  one it is connected to (`-EDESTADDRREQ` with neither): the host
   firewall's output verdict records an echo's id like any other, so its
   reply is admitted. At most 65515 bytes, the IPv4 payload limit; beyond
   the path MTU it goes in fragments ("Fragments").
-- **Not built:** `bind`, `connect` and `listen` (`-EOPNOTSUPP`), so
-  `ping -I`; `IP_HDRINCL` and `ICMP_FILTER` (a raw socket's options are
-  `IP_TTL`, `IP_TOS`, its buffers, its time limits and `SO_BROADCAST`);
-  raw IPv6 (`ping6` also needs `recvmsg` ancillary data).
+- **ICMPv6** (`ping6`, `traceroute6`) goes the same way through
+  `icmpv6_input` and `ipv6_output`, with RFC 3542's two differences: the
+  copy has no header in front (what it said is in the control messages:
+  "What came with a datagram"), and the checksum, which covers the
+  addresses, is the kernel's to fill in, whatever stood there.
+  `IPV6_CHECKSUM` is taken and changes nothing. A message too short for a
+  checksum is `-EINVAL`.
+- **Names and filters.** Bound to one of this machine's addresses, a socket
+  sends from it and is given only what came to it; connected, it sends to
+  the other when none is named and is given only what that sent. Either is
+  undone with the unspecified address; neither has a port. `ICMP_FILTER`
+  (a bit for each of the first 32 types) and `ICMP6_FILTER` (for each of
+  256) say which types a socket does not want. All of it is read by
+  delivery under the list lock, before a copy is made.
+- **Not built:** `listen` (`-EOPNOTSUPP`), `IP_HDRINCL`, other protocols.
 
 The Linux door now reads `socket`'s protocol argument: 0 or the type's
 own protocol (TCP for a stream, UDP for a datagram, `PF_UNIX` for a unix

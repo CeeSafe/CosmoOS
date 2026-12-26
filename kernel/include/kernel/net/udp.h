@@ -40,20 +40,18 @@ bool udp_port_in_use(uint16_t family, uint16_t port, const struct netaddr *addr)
 /* Bind; port 0 picks an ephemeral one. -EADDRINUSE, -EADDRNOTAVAIL. */
 int udp_bind(struct udp_pcb *pcb, const struct netaddr *local);
 void udp_unbind(struct udp_pcb *pcb);
-/* Connect: the peer every send defaults to and every receive must come
- * from, written under the list lock that input's lookup and udp_list read
- * it under -- a multi-word address, which an unlocked write could tear. */
+/* Connect: the peer every send defaults to and every receive must come from, written under the list lock that input's
+ * lookup and udp_list read it under -- a multi-word address, which an unlocked write could tear. */
 void udp_set_remote(struct udp_pcb *pcb, const struct netaddr *remote);
 /* Build and send a datagram. Binds an ephemeral port if needed. */
 int udp_sendto(struct udp_pcb *pcb, const void *data, size_t len, const struct netaddr *to);
 /* Dequeue one datagram (or NULL). The mbuf's pkt.src is the sender. */
 struct mbuf *udp_recv(struct udp_pcb *pcb);
-/* An ICMP error quoting one of this host's flows: `err` becomes the pending
- * error of the socket that owns the flow, which is woken. Only a *connected*
- * pcb matching the whole four-tuple qualifies -- an unconnected socket has
- * no flow for the message to be about, and admitting one would let anything
- * on the path kill a socket by quoting a plausible port (RFC 5927). One that
- * asked for its errors gets any, `what` with the packet's bytes (`m` from `at`). True if a socket took it. */
+/* An ICMP error quoting one of this host's flows: `err` becomes the pending error of the socket that owns the flow,
+ * which is woken. Only a *connected* pcb matching the whole four-tuple qualifies -- an unconnected socket has no flow
+ * for the message to be about, and admitting one would let anything on the path kill a socket by quoting a plausible
+ * port (RFC 5927). One that asked for its errors gets any, `what` with the packet's bytes (`m` from `at`). True if a
+ * socket took it. */
 bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what, const struct mbuf *m, uint32_t at);
 void udp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, const struct ipv6_hdr *ip6);
 struct udp_stats {

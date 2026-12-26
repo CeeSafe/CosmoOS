@@ -68,9 +68,12 @@ md5sum
 dd
 cmp
 hexdump
-# ping: IPv4 echo over a raw ICMP socket (PRIV_NET; the kernel's network
-# design, "Raw ICMP sockets"). No ping6.
+# ping and the way to a machine, over IPv4 and IPv6: raw ICMP and ICMPv6
+# sockets (PRIV_NET; the kernel's network design, "Raw ICMP sockets").
 ping
+ping6
+traceroute
+traceroute6
 # poweroff: signals init (SIGUSR2), which syncs and exits; the kernel then
 # powers off (PSCI SYSTEM_OFF on AArch64). `-f` syncs and calls reboot(2)
 # itself (shell completeness S5).

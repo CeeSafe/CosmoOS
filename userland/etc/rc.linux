@@ -57,6 +57,8 @@ echo "lxsig session: $?"
 /boot/tests/linux/lxdgram || exit 1
 # Directories opened only to be passed through: O_PATH (lxpath.c).
 /boot/tests/linux/lxpath || exit 1
+# Raw ICMP and ICMPv6: what ping and traceroute ask, over the loopback interface (lxraw.c).
+/boot/tests/linux/lxraw || exit 1
 # Memory on a disk, the test disk: swapon, what goes and comes back, swapoff (lxswap.c).
 /boot/tests/linux/lxswap || exit 1
 # The same disk by its file in /dev (lxdisk.c).

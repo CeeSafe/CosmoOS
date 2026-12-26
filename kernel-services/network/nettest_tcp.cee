@@ -149,6 +149,7 @@ extern "C" {
 const EAGAIN: i32 = 11;
 const EDESTADDRREQ: i32 = 89;
 const EPROTONOSUPPORT: i32 = 93;
+const EADDRNOTAVAIL: i32 = 99;
 const EOPNOTSUPP: i32 = 95;
 const ECONNRESET: i32 = 104;
 const EINVAL: i32 = 22;
@@ -189,6 +190,8 @@ const SCHED_PRIO_DEFAULT: i32 = 32;
 const ETH_P_IP: u16 = 0x0800;
 /// INADDR_LOOPBACK_N: 127.0.0.1 as it lies in a little-endian u32 (ipv4.cee's LOOPBACK_N).
 const LOOPBACK_N: u32 = 0x0100007f;
+/// 192.0.2.1, nobody's (RFC 5737).
+const FAR_N: u32 = 0x010200c0;
 
 // ---- The checks ----
 
@@ -1354,10 +1357,10 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
 
 // ---- net-raw-icmp ----
 //
-// N31; design.md, "Raw ICMP sockets": what ping does, at the socket. A raw ICMP socket refuses another protocol,
-// IPv6, bind, connect and an addressless send; an echo it sends to the loopback address comes back to it twice -- the
-// request as the stack received it and the reply -- each behind its IPv4 header, from 127.0.0.1, port 0. The stack
-// answers as it would with no raw socket. A full raw queue drops the copy, and the stack still takes the message
+// N31; design.md, "Raw ICMP sockets": what ping does, at the socket (ping6's part is lxraw's). A raw ICMP socket
+// refuses another protocol, to be bound to an address that is not ours and an addressless send; an echo it sends to
+// the loopback address comes back to it twice -- the request as the stack received it and the reply -- each behind its
+// IPv4 header, from 127.0.0.1, port 0. The stack answers as it would with no raw socket. A full raw queue drops the copy, and the stack still takes the message
 // (icmp_echo_rcvd). The rate limiter can withhold a reply (net-icmp-limit may have spent the window), so the echo is
 // sent again, a new sequence each time, until one is answered.
 
@@ -1468,7 +1471,7 @@ unsafe fn rawIcmp(reason: *mut *CChar) -> bool {
         0,
         borrow mut s as *mut *mut socket,
     ) != -EPROTONOSUPPORT) {
-        return failed(reason, "check failed: net-raw-icmp: IPv6 is refused\0");
+        return failed(reason, "check failed: net-raw-icmp: IPv4's protocol over IPv6 is refused\0");
     }
     s = rawSocket();
     if (s.isNull()) {
@@ -1476,8 +1479,12 @@ unsafe fn rawIcmp(reason: *mut *CChar) -> bool {
     }
     ksock_set_nonblock(s, true);
     let any = v4addr(0, 0);
-    if (ksock_bind(s, na(borrow any)) != -EOPNOTSUPP || ksock_connect(s, na(borrow any)) != -EOPNOTSUPP) {
-        return failed(reason, "check failed: net-raw-icmp: bind and connect are refused\0");
+    let far = v4addr(FAR_N, 0);
+    if (ksock_bind(s, na(borrow far)) != -EADDRNOTAVAIL || ksock_connect(s, na(borrow far)) != 0) {
+        return failed(reason, "check failed: net-raw-icmp: bound to no address but ours, connected to any\0");
+    }
+    if (ksock_bind(s, na(borrow any)) != 0 || ksock_connect(s, na(borrow any)) != 0) {
+        return failed(reason, "check failed: net-raw-icmp: and to none again\0");
     }
     if (sendLit(s, "x", 0 as *netaddr) != -(EDESTADDRREQ as i64)) {
         return failed(reason, "check failed: net-raw-icmp: an addressless send is refused\0");
@@ -1936,7 +1943,10 @@ unsafe fn nonblockBacklog(reason: *mut *CChar) -> bool {
         nettest_ksock_put(ls3);
         for (i in 0..MANY_QUEUED) {
             if (!waitUntil(Pred.Ready(cs[i], IO_HANGUP), 5000)) {
-                return failed(reason, "check failed: net-nonblock: a client mid-handshake when its listener closes is reset\0");
+                return failed(
+                    reason,
+                    "check failed: net-nonblock: a client mid-handshake when its listener closes is reset\0",
+                );
             }
             nettest_ksock_put(cs[i]);
         }

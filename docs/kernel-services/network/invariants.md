@@ -659,8 +659,13 @@ changes what the stack does with it.** `raw_icmp_input` runs after
 socket reads nothing the stack itself would have refused, and it
 delivers copies: the original goes on to the echo reply, the
 unreachable handling or the free exactly as without raw sockets, and a
-full or absent raw queue costs the stack nothing. Creating one needs
-`PRIV_NET` at the time of the call. Check: `net-raw-icmp` (an echo to
+full or absent raw queue costs the stack nothing. `raw_icmp6_input` in
+`icmpv6_input` is the same. Creating one needs
+`PRIV_NET` at the time of the call. A socket is given only what its names and
+its filter let through. Check: `test_raw` (each family's messages to its own
+sockets, bound, connected and both; each of 256 types let through and
+stopped; ICMPv6's checksum against one computed apart), `lxraw` over the
+loopback interface, `net-raw-icmp` (an echo to
 the loopback address read back with its IPv4 header; the host still
 answers it; twenty raw sockets, more than a delivery batch, each get a
 copy; a queue left full drops copies while the stack still takes the

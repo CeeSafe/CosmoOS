@@ -49,9 +49,10 @@
 
 /* The digest. The C's (ipv6.c, 2026-11-03) was 0x58f5b59e3be23bcc. On 2026-12-23 it became 0x8692ba70ca80d5c4 (a
  * packet's marks go with its start: test_mbuf.c, "mbuf marks"), 0x58c7d4be001a281c (a multicast source and a mapped
- * address are refused), and this (extension headers are read, errors sent and taken, and datagrams cut). With those
+ * address are refused), 0x4802dbfb507f65b1 (extension headers are read, errors sent and taken, and datagrams cut), and
+ * this (raw sockets are given each message: the call noted, it is the one before otherwise). With those
  * switched off again it still gives the ones before. */
-#define IPV6_DIGEST 0x4802dbfb507f65b1ull
+#define IPV6_DIGEST 0xdc3f473db3851630ull
 #define ROUNDS 20000u
 #define SEED 0xC05F5FA2026B0011ull
 
@@ -228,6 +229,16 @@ int nd_resolve(struct netif *nif, const struct in6_addr *ip, uint8_t *mac, struc
         m = rest;
     }
     return g_nd_answer;
+}
+
+/* Every message with a right checksum, before anything else is made of it; the first bytes are together. */
+void raw_icmp6_input(const struct mbuf *m, const struct ipv6_hdr *ip6);
+void raw_icmp6_input(const struct mbuf *m, const struct ipv6_hdr *ip6)
+{
+    EXPECT(m->len >= 8);
+    note(23, m->pkt.len);
+    if (!g_benching)
+        mix(&ip6->src, 16);
 }
 
 void nd_input_ns(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6)
