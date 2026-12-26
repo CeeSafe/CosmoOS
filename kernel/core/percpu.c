@@ -13,7 +13,9 @@
 #include <arch/irq.h>
 #include <arch/percpu.h>
 
-static struct percpu g_boot_percpu;
+static struct percpu_area g_boot_area;
+#define g_boot_percpu g_boot_area.pc
+__no_stack_protector void *percpu_boot_entry_page(void) { return g_boot_area.entry; }
 
 /*
  * The boot context's stack-protector canary (BUILD-1), drawn before the

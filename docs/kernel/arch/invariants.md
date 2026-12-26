@@ -59,7 +59,8 @@ nor delivers a kill, and a paranoid handler must not fault or single-step
 of this: a `#DB` whose saved CS is ring 3's, a tracer's single step, was in
 no window, and `isr_debug` moves its frame to the thread's kernel stack and
 goes to `isr_common`, so its signal is delivered before the next
-instruction.
+instruction. The paranoid entry also changes to the kernel's page tables if it
+finds a program's in force, and puts back the CR3 it found.
 **Checked by** `idt_init`, `gdt_init`, and the `trap-paranoid` self-test
 (a software NMI from kernel context and one with the user's GS base
 live); a stack-overflow crash test is future work.

@@ -1072,6 +1072,9 @@ static const struct selftest tests[] = {
     /* Last: what the harness typed at the keyboard while everything
      * above ran (kernel/device/hidtest.c). */
     { "hid-keyboard",    selftest_hid_keyboard }, { "hid-mouse", selftest_hid_mouse },
+#if defined(ARCH_X86_64)
+    { "user-tables",     selftest_user_tables },   /* after programs have run on every CPU */
+#endif
     /* After the tests that read or write the console.
      *
      * These spawn real programs, and a spawned program prints. Run

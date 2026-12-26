@@ -44,9 +44,9 @@ uintptr_t gdt_ist_top(unsigned ist);
  * with the double-fault IST stack. */
 void gdt_init(void);
 
-/* Boot CPU, before starting `cpu`: allocate that CPU's GDT, TSS, and
- * double-fault stack. Returns 0 or -ENOMEM. */
-int gdt_alloc_cpu(unsigned cpu);
+/* Boot CPU, before starting `cpu`: that CPU's GDT and TSS in `page`, the
+ * one before its struct percpu, and its IST stacks. 0 or -ENOMEM. */
+int gdt_alloc_cpu(unsigned cpu, void *page);
 
 /* Calling AP: load the tables gdt_alloc_cpu prepared for it. Resets the
  * GS base as a side effect; install the per-CPU pointer afterwards. */

@@ -5046,6 +5046,13 @@ See the [history index](README.md).
   - `test_usb_hid`; the self-test `hid-mouse`, for which the harness moves a mouse.
   - Backlog DRV-36 and DRV-37 opened.
   - Report: `docs/audit/2026-12-24-usb-mouse-report.md`.
+- **Page tables of their own for programs, against Meltdown** (2026-12-24, `page-isolation`):
+  - On Intel processors without `RDCL_NO` a program runs with a top-level table that has
+    the entries' pages of the kernel and nothing else (`pti.cee`, `x86/entry.inc`); GDT,
+    TSS and entry stack are in one page of each CPU.
+  - `test_spec`; the self-test `user-tables`; `make test-guard` on x86-64.
+  - Backlog SEC-16 narrowed (Cortex-A75, Retbleed, SRSO), SEC-20 opened.
+  - Report: `docs/audit/2026-12-24-page-isolation-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

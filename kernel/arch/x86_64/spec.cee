@@ -18,6 +18,8 @@ extern "C" {
     fn x86_spec_read_cr4() -> u64;
     fn x86_spec_set_clear(on: bool); // the byte the ways out to user mode look at
     fn x86_spec_refill_returns();
+    fn x86_pti_set(on: bool); // the byte that chooses the entries and the tables (pti.cee)
+    fn x86_pti_start();
 }
 
 /// What the decision rests on: CPUID's words and one register, 0 where the processor has no such leaf or register.
@@ -43,7 +45,7 @@ struct x86_spec_plan {
     auto_ibrs: bool;     // EFER.AIBRSE: AMD's branch restriction that follows the privilege level
     ibpb: bool;          // forget branch history when a CPU changes from one program to another
     clear_buffers: bool; // VERW on every way out to user mode, and before the idle halt
-    open_meltdown: bool; // user code may read what the kernel maps: needs page tables of its own (SEC-16)
+    own_tables: bool;    // user code may read what the kernel maps (Meltdown): it gets page tables without the kernel
     open_buffers: bool;  // the buffers leak and this processor's microcode has no VERW that clears them
     open_history: bool;  // branch history from user mode steers the kernel's indirect branches
     open_returns: bool;  // the kernel's own returns can be steered (Retbleed, SRSO)
@@ -129,7 +131,7 @@ fn buffersSafe(c: borrow x86_spec_cpu) -> bool {
 unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     let c = Ptr.toBorrow(cpu);
     var p = x86_spec_plan {
-        spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, open_meltdown: false, open_buffers: false,
+        spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, own_tables: false, open_buffers: false,
         open_history: false, open_returns: false, open_programs: false, open_store: false,
     };
     if (inOrder(c)) {
@@ -163,7 +165,7 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     p.clear_buffers = clears && !safe;
     p.open_buffers = !clears && !safe;
 
-    p.open_meltdown = c.intel && (c.arch_caps & CAP_RDCL_NO) == 0;
+    p.own_tables = c.intel && (c.arch_caps & CAP_RDCL_NO) == 0;
     p.open_returns = if (c.amd) c.family >= 0x15 && c.family <= 0x19 && (c.ext21_eax & EXT21_SRSO_NO) == 0
         else !enhanced && ((c.arch_caps & CAP_RSBA) != 0 || returnsAskPredictor(c));
     p.open_store = (c.arch_caps & CAP_SSB_NO) == 0 && (c.ext8_ebx & EXT8_SSB_NO) == 0;
@@ -172,7 +174,7 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
 
 /// Decided by the boot CPU before any other runs, never written after.
 static mut PLAN: x86_spec_plan = x86_spec_plan {
-    spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, open_meltdown: false, open_buffers: false,
+    spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, own_tables: false, open_buffers: false,
     open_history: false, open_returns: false, open_programs: false, open_store: false,
 };
 
@@ -229,6 +231,7 @@ unsafe fn init() {
         arch_caps: if ((l7.edx & EDX_ARCH_CAPS) != 0) hv_rdmsr(MSR_ARCH_CAPS) else 0,
     };
     decide(borrow cpu as *x86_spec_cpu, thePlan());
+    x86_pti_set(Ptr.toBorrow(thePlan() as *x86_spec_plan).own_tables);
     // On in a debug build whatever the processor: VERW does no harm where it clears nothing, and QEMU's emulation, which
     // announces no such microcode, would otherwise never take that way out.
     if (cfg("CONFIG_DEBUG")) {
@@ -301,13 +304,13 @@ unsafe fn report() {
         item(mut line, mut any, (p.spec_ctrl & CTRL_RRSBA_DIS_S) != 0, "RRSBA_DIS_S");
         item(mut line, mut any, p.ibpb, "IBPB between programs");
         item(mut line, mut any, p.clear_buffers, "buffers cleared for user mode");
+        item(mut line, mut any, p.own_tables, "page tables of their own for programs");
         KernelLog.send(LogLevel.Info, line);
     }
     var out: [u8; 240] = [0; 240];
     var line = TextWriter.create(mut out[..]);
     var any = false;
     line.text("speculation: open on this processor: ");
-    item(mut line, mut any, p.open_meltdown, "Meltdown (no page-table isolation)");
     item(mut line, mut any, p.open_buffers, "internal buffers (microcode without MD_CLEAR)");
     item(mut line, mut any, p.open_history, "branch history");
     item(mut line, mut any, p.open_returns, "returns (Retbleed, SRSO)");
@@ -316,7 +319,7 @@ unsafe fn report() {
     if (!any) {
         line.text("nothing this kernel knows of");
     }
-    let serious = p.open_meltdown || p.open_buffers || p.open_returns || p.open_history;
+    let serious = p.open_buffers || p.open_returns || p.open_history;
     KernelLog.send(if (serious) LogLevel.Warn else LogLevel.Info, line);
 }
 
@@ -325,6 +328,7 @@ unsafe fn report() {
 /// Safety: once the kernel's own tables are active.
 @export("arch_hardening_report")
 unsafe fn hardeningReport() {
+    x86_pti_start();
     let cr4 = x86_spec_read_cr4();
     let smep = (cr4 & CR4_SMEP) != 0;
     let smap = (cr4 & CR4_SMAP) != 0;

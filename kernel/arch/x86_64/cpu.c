@@ -15,6 +15,7 @@
 
 #include <x86/cpu.h>
 #include <x86/fpu.h>
+#include <x86/pti.h>
 
 static struct x86_cpu_info g_cpu;
 
@@ -112,7 +113,7 @@ void x86_cpu_enable_features(void)
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
 
     uint64_t cr4 = read_cr4();
-    if (g_cpu.has_pge)
+    if (g_cpu.has_pge && !x86_pti_on)   /* a global entry of the kernel's would outlive the way to a program's tables */
         cr4 |= CR4_PGE;
     if (g_cpu.has_smep)
         cr4 |= CR4_SMEP;
@@ -132,7 +133,7 @@ void x86_cpu_enable_features(void)
     static bool pcid_decided;   /* by the first caller: the boot CPU, before any AP starts */
     if (!pcid_decided) {
         pcid_decided = true;
-        g_cpu.pcide = g_cpu.has_pcid && g_cpu.has_invpcid && (read_cr3() & 0xFFFu) == 0;
+        g_cpu.pcide = !x86_pti_on && g_cpu.has_pcid && g_cpu.has_invpcid && (read_cr3() & 0xFFFu) == 0;
     }
     if (g_cpu.pcide) {
         KASSERT((read_cr3() & 0xFFFu) == 0);

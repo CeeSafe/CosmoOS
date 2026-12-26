@@ -284,6 +284,7 @@ bool selftest_fb_switch(const char **reason);      /* kernel/core/fbtest.c: a su
 
 /* kernel/device/hidtest.c: keys typed at the emulated keyboard reach the
  * console tty (the harness types them over QMP). */
+bool selftest_user_tables(const char **reason);   /* kernel/arch/x86_64/pti.cee */
 bool selftest_hid_arm(const char **reason);       /* asks the harness to type */
 bool selftest_hid_keyboard(const char **reason);  /* reads back what it typed, at the end of the run */ bool selftest_hid_mouse(const char **reason);
 /* kernel/device/devtest.c: a hub unplugged with a device behind it. */

@@ -268,7 +268,8 @@ MSRs at `arch_syscall_init_cpu()` (every CPU):
 - `EFER.SCE = 1`
 - `STAR = (0x10 << 48) | (0x08 << 32)`: SYSCALL loads CS 0x08/SS 0x10;
   SYSRET loads CS 0x10+16 = 0x20, SS 0x10+8 = 0x18 (matches the GDT).
-- `LSTAR = x86_syscall_entry`
+- `LSTAR = x86_syscall_entry`, or `x86_syscall_entry_pti` where programs have page
+  tables of their own ([speculation.md](../security/speculation.md))
 - `SFMASK = IF | TF | DF | AC | NT`
 - `KERNEL_GS_BASE = 0` (the user value); `GS_BASE` = percpu while in
   the kernel. SWAPGS on every transition.

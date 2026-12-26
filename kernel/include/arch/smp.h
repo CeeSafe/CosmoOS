@@ -13,7 +13,7 @@ uint32_t arch_smp_boot_hw_id(void);
 
 /* Allocate per-CPU architecture tables for `cpu` on the boot CPU before
  * it is started. Returns 0 or -ENOMEM. */
-int arch_smp_prepare_cpu(unsigned cpu);
+int arch_smp_prepare_cpu(unsigned cpu, void *entry_page);   /* the page before its struct percpu */
 
 /* Start the CPU with hardware id `hw_id` as index `cpu` on the given
  * stack. The new CPU initialises itself and ends in sched_start_cpu().

@@ -58,6 +58,9 @@ written that was not announced, since that is a fault.
   is forgotten. A program is its page tables and its pid, so `exec` counts and
   so does a process given a dead one's tables; kernel threads in between, and
   the threads of one process, do not.
+- **Page tables of their own** for programs on an Intel processor without
+  `RDCL_NO`, which is most of those before 2019, or on one whose maker the
+  kernel does not know (below).
 - **`VERW`** on every way out to user mode, and before the idle halt, where
   microcode makes it clear the buffers that MDS, TAA, MMIO stale data, RFDS
   or AMD's TSA read. A debug build does it on every processor, so that the
@@ -78,16 +81,53 @@ entry serves the neediest: a thread runs on any of them.
   share the predictor; `SMCCC_ARCH_WORKAROUND_1` empties it when a CPU goes to
   another program, where the firmware has it.
 
+## Page tables of their own
+
+The kernel is mapped, without access, while user code runs. An Intel processor
+without `RDCL_NO` lets a load go ahead of that check, and a program can time
+what it found (Meltdown). There, and only there, a program runs with other
+tables than the kernel (`pti.cee`, `x86/entry.inc`).
+
+**Two top-level tables for each space**, side by side: the kernel's view on an
+even page, the program's own on the odd one after it, so that one bit of CR3
+is the difference. `arch_mmu_map` writes an entry for the program's half of the
+address space into both; everything below them is shared, so nothing else in
+the memory manager knows of it.
+
+**What of the kernel a program's own table has** is what a processor touches
+before the kernel's tables are in force, or after they no longer are:
+
+| Mapped | Pages | What it holds |
+|---|---|---|
+| The entries' text: `.entry.text`, from `isr.S` and `syscall_entry.S` | 4 or 5 | code that is public |
+| The IDT | 1, read only | addresses of that code |
+| Each CPU's entry page, the one before its `struct percpu` | 1 | GDT, TSS, three words and a stack for one frame |
+| Each CPU's four stacks for NMI, `#MC`, `#DF` and `#DB` | 8 | the registers of what was interrupted, and that handler's own frames |
+
+**A trap** from user mode arrives on the entry page's stack, changes to the
+kernel's tables, and moves its frame to the thread's kernel stack. **A system
+call** has no frame and no stack: it parks the program's stack pointer in the
+entry page and changes tables with the one register it has. **The way out**
+goes through the same page backwards, after `VERW`. The four vectors that can
+arrive anywhere, between two of those instructions too, keep the CR3 they found
+in a register and put it back.
+
+**What it costs.** Two more writes of CR3 for each entry from user mode. The
+kernel's translations may not stay in the TLB while the program runs, so global
+pages are off, and so are tags (PCID): with both off each write empties the TLB.
+Tags for the two halves would save most of that, and are SEC-20.
+
+**What a program still learns:** where those pages are, and with that where the
+image is ([the slide](../arch/design.md)).
+
 ## What stays open
 
 The second line of the boot log names these for the processor it runs on, as a
 warning where one of the first three is among them.
 
-- **Meltdown.** The kernel is mapped, without access, while user code runs. On
-  Intel processors without `RDCL_NO` (most before 2019) and Arm's Cortex-A75
-  user code can read it all the same. The answer is page tables of its own for
-  user mode, SEC-16. Until then such a machine should run no code its owner
-  does not trust.
+- **Meltdown** on Arm's Cortex-A75: the kernel is mapped, without access, while
+  user code runs, and that core lets it be read all the same, SEC-16. Such a
+  machine should run no code its owner does not trust.
 - **Internal buffers** on an Intel processor whose microcode has no
   `MD_CLEAR`: update the firmware.
 - **Returns** (Retbleed, SRSO) on AMD before Zen 5 and Intel's Skylake
@@ -113,6 +153,13 @@ warning where one of the first three is among them.
 - Every boot test requires both log lines. QEMU's Cortex-A72 needs the entry
   sequence, so every AArch64 boot runs it; the debug x86-64 boots run `VERW`,
   the refill and the retpolines.
+- `make test-guard` on x86-64 has a processor of a maker the kernel does not
+  know, which gets the cautious reading, so all of that boot's programs have page tables of
+  their own. The self-test `user-tables` requires that a program's table has the
+  entries' pages and no other of the kernel's, page by page over the whole half,
+  that the stack, the per-CPU block, the kernel's data and text and the direct
+  map are absent from it, and that programs were running with it when they were
+  interrupted and when they called.
 - `make analyze` runs `check-retpoline.sh`.
 
 What none of this shows is that a secret cannot be read: that takes the real

@@ -58,9 +58,9 @@ uint32_t arch_smp_boot_hw_id(void)
     return x86_cpu_apic_id(0);
 }
 
-int arch_smp_prepare_cpu(unsigned cpu)
+int arch_smp_prepare_cpu(unsigned cpu, void *entry_page)
 {
-    return gdt_alloc_cpu(cpu);
+    return gdt_alloc_cpu(cpu, entry_page);
 }
 
 static void trampoline_install(void)

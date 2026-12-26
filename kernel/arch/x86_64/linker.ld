@@ -28,6 +28,12 @@ SECTIONS
     __text_start = .;
     .text : {
         KEEP(*(.text.entry))
+        /* What a program's own page tables map of the kernel's text (pti.cee). */
+        . = ALIGN(4096);
+        __entry_text_start = .;
+        *(.entry.text)
+        . = ALIGN(4096);
+        __entry_text_end = .;
         *(.text .text.*)
     } :text
     . = ALIGN(4096);

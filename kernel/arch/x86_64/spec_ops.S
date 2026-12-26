@@ -3,7 +3,7 @@
  * (docs/kernel/security/speculation.md; spec.cee decides).
  *
  * x86_spec_clear is the byte the three ways out to user mode test
- * (syscall_entry.S, isr.S, user.c), after the last kernel value has left
+ * (syscall_entry.S, isr.S), after the last kernel value has left
  * the registers: where it is set they run VERW on x86_spec_selector, which
  * microcode with MD_CLEAR (or FB_CLEAR, RFDS_CLEAR, AMD's VERW_CLEAR) makes
  * overwrite the processor's internal buffers. Written once by the boot CPU,
@@ -11,12 +11,16 @@
  */
 
     .section .data, "aw", @progbits
-    .globl x86_spec_clear, x86_spec_selector
+    .globl x86_spec_clear, x86_spec_selector, x86_pti_on
     .balign 8
     .type x86_spec_clear, @object
 x86_spec_clear:
     .byte 0
     .size x86_spec_clear, 1
+    .type x86_pti_on, @object
+x86_pti_on:                     /* x86/pti.h */
+    .byte 0
+    .size x86_pti_on, 1
     .balign 2
     .type x86_spec_selector, @object
 x86_spec_selector:
@@ -24,6 +28,14 @@ x86_spec_selector:
     .size x86_spec_selector, 2
 
     .section .text, "ax", @progbits
+
+    /* void x86_pti_set(bool on) */
+    .globl x86_pti_set
+    .type x86_pti_set, @function
+x86_pti_set:
+    movb %dil, x86_pti_on(%rip)
+    ret
+    .size x86_pti_set, . - x86_pti_set
 
     /* void x86_spec_set_clear(bool on) */
     .globl x86_spec_set_clear

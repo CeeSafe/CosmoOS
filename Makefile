@@ -325,12 +325,17 @@ test: $(IMAGE)
 # harness requires the kernel's own line saying every protection is on
 # (QEMU_GUARD=1; docs/kernel/security/design.md, "Hardening"). The
 # default boot stays the control, where the guard's absence is handled.
+# The x86-64 model also names a maker that is not AMD, whose processors the
+# kernel takes to have Meltdown unless they say otherwise: programs get page
+# tables of their own (docs/kernel/security/speculation.md), which no other
+# boot has. Not Intel's name: the hypervisor's test guest goes by that to use
+# VMCALL, and this processor has AMD's virtualisation.
 test-guard:
 ifeq ($(ARCH),aarch64)
 	$(Q)QEMU_GUARD=1 QEMU_CPU=cortex-a76 $(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) \
 		BOOT_LOG=$(OUT)/boot-test-guard.log test
 else
-	$(Q)QEMU_GUARD=1 QEMU_CPU='qemu64,+nx,+svm,+npt,+smep,+smap,+umip' $(MAKE) --no-print-directory -C $(ROOT) \
+	$(Q)QEMU_GUARD=1 QEMU_CPU='qemu64,vendor=CentaurHauls,+nx,+svm,+npt,+smep,+smap,+umip' $(MAKE) --no-print-directory -C $(ROOT) \
 		ARCH=$(ARCH) BUILD=$(BUILD) BOOT_LOG=$(OUT)/boot-test-guard.log test
 endif
 
