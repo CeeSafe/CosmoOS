@@ -29,7 +29,7 @@ against the code first.
 ## Tests
 
 - New cases in `test_virtio_scsi`, `test_loopdev`, `test_disknodes`, `test_socket`,
-  `test_metadata` and `test_usb_hid`.
+  `test_metadata`, `test_usb_hid` and `test_iso` (a link in two pieces with a wrong text).
 - `tools/review-fixes-probe.py`: every test passes; with `--old` each fix is undone, and its
   own test fails.
 - Whole boots with four CPUs under QEMU: x86-64 243.9 s, ARM64 302.7 s, with the time limits of the self-tests and of the boot doubled, because the host had become slower. CI has the usual limits.
@@ -39,5 +39,4 @@ against the code first.
 
 ## Gaps
 
-- The ISO 9660 leak has no test of its own: no image of the tests has a link in pieces.
 - 27 older probes read self-test lines alone, as the three did.

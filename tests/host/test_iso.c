@@ -36,6 +36,10 @@ static void one_line(const char *name, const char *line, bool rock, const char *
     *path = line + skip;
     struct vnode *vn;
     int rc = walk(*path, &vn);
+    if (line[0] == 'b') {   /* fs_done counts what it left */
+        EXPECT(rc == -EIO);
+        return;
+    }
     if (rc != 0) {
         printf("%s: %s: %d\n", name, *path, rc);
         EXPECT(false);
@@ -137,7 +141,9 @@ static void test_deep(void) { a_volume("tiny-deep", 512, true, 12); }
 /* What neither program writes into a small volume. */
 static void test_by_hand(void)
 {
+    g_refused = "torn";
     a_volume("hand", 512, true, 5);
+    g_refused = "";
     uint64_t size;
     uint8_t *disk = load("hand", ".img", &size);
     static uint8_t page[PAGE];
