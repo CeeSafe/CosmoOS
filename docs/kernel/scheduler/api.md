@@ -119,7 +119,8 @@ them under `runqueue.lock`.
 
 ### `unsigned thread_count(void)` / `void thread_dump_all(void)`
 - Diagnostics over the global list (`thread_list_lock`). Self-tests use
-  `thread_count` to detect leaks.
+  `thread_count` to detect leaks. The dump names the first 16 exited threads
+  and counts the rest: a thousand may wait for the reaper.
 
 ---
 

@@ -562,6 +562,7 @@ static const struct selftest tests[] = {
     { "smp-parallel",    selftest_smp_parallel },
     { "smp-call",        selftest_smp_call },
     { "smp-shootdown",   selftest_smp_shootdown },
+    { "shootdown-masked", selftest_shootdown_masked },
     { "smp-wake",        selftest_smp_wake },
     { "smp-ticks",       selftest_smp_ticks },
     { "smp-mutex",       selftest_smp_mutex },

@@ -5229,3 +5229,10 @@ See the [history index](README.md).
     shootdown waits: the kernel stopped while make built a program.
   - `kernel/memory/mmutables.cee`, `vm-fork`, `vm-populate`, `tools/fork-window-probe.py`.
   - Backlog MEM-18. Report: `docs/audit/2026-12-26-fork-window-report.md`.
+- **A masked processor answers a shootdown** (2026-12-26, `masked-shootdown`):
+  - A processor that clears or copies a page, writes to the console or waits for a spinlock, with interrupts masked,
+    answers a TLB shootdown there; it could stop the kernel, which waits a second for it.
+  - A processor that waits gives the hint for it only now and then: under QEMU each one took
+    the lock that a sleeping processor needs to wake.
+  - `arch_mmu_shootdown_poll`, `arch_cpu_relax_long`, `shootdown-masked`, `tools/masked-shootdown-probe.py`.
+  - Backlog SMP-10. Report: `docs/audit/2026-12-26-masked-shootdown-report.md`.

@@ -1,15 +1,13 @@
 /*
  * mmu.c - 4-level page tables for x86-64: the arch/mmu.h implementation.
  *
- * Tables are reached through the direct map, so every table page must be
- * RAM the direct map covers. That holds by construction: before the VMM
- * takes over only frames below the loader's hhdm_size are allocatable,
- * and afterwards the direct map covers all RAM.
+ * Tables are reached through the direct map, so every table page must be RAM the direct map covers. That holds by
+ * construction: before the VMM takes over only frames below the loader's hhdm_size are allocatable, and afterwards
+ * the direct map covers all RAM.
  *
- * Intermediate entries are always present+writable and never NX; the
- * leaf carries the effective permissions. Large pages are used only when
- * the caller allows them and alignment permits. Empty intermediate
- * tables are not reclaimed on unmap (documented gap).
+ * Intermediate entries are always present+writable and never NX; the leaf carries the effective permissions. Large
+ * pages are used only when the caller allows them and alignment permits. Empty intermediate tables are not reclaimed
+ * on unmap (documented gap).
  */
 
 #include <kernel/kernel.h>
@@ -51,10 +49,9 @@ static bool g_probed;
 static bool g_has_1g;
 
 /*
- * W^X is not optional. Without NX every writable mapping would be
- * executable, so a processor that lacks it is refused here, before any
- * kernel-owned table exists. The loader checks the same bit earlier and
- * reports it on the firmware console; this is the second line.
+ * W^X is not optional. Without NX every writable mapping would be executable, so a processor that lacks it is refused
+ * here, before any kernel-owned table exists. The loader checks the same bit earlier and reports it on the firmware
+ * console; this is the second line.
  */
 static void probe(void)
 {
@@ -81,9 +78,8 @@ static inline pte_t *table_at(paddr_t pa)
     return (pte_t *)phys_to_virt(pa);
 }
 
-/* A PROT_NONE page: the frame stays, the hardware sees a not-present
- * entry, this software bit (ignored by the CPU when P is clear) tells the
- * walker it is a leaf (docs/kernel/memory/design.md §6.2). */
+/* A PROT_NONE page: the frame stays, the hardware sees a not-present entry, this software bit (ignored by the CPU
+ * when P is clear) tells the walker it is a leaf (docs/kernel/memory/design.md §6.2). */
 #define PTE_SW_NONE (1ULL << 9)
 
 static inline bool pte_sw_present(pte_t e)
@@ -91,9 +87,8 @@ static inline bool pte_sw_present(pte_t e)
     return (e & (PTE_P | PTE_SW_NONE)) != 0;
 }
 
-/* The address in such an entry stands inverted: a processor with L1TF reads
- * the first-level cache at a not-present entry's address before it looks at
- * P, and there is no memory at an address whose top bits are all set
+/* The address in such an entry stands inverted: a processor with L1TF reads the first-level cache at a not-present
+ * entry's address before it looks at P, and there is no memory at an address whose top bits are all set
  * (docs/kernel/security/speculation.md). The two that turn it around: */
 static inline paddr_t pte_pa(pte_t e)
 {
@@ -160,10 +155,9 @@ static void walk(const struct arch_mmu_context *ctx, vaddr_t va, struct walk *w)
     }
 }
 
-/* Descend to `target_level`, creating tables. Returns the entry pointer
- * at that level, or NULL with *rc set on conflict/OOM. Intermediate
- * entries for user mappings carry U/S (the leaf decides the rest);
- * kernel intermediates never do. */
+/* Descend to `target_level`, creating tables. Returns the entry pointer at that level, or NULL with *rc set on
+ * conflict/OOM. Intermediate entries for user mappings carry U/S (the leaf decides the rest); kernel intermediates
+ * never do. */
 static bool g_user_contexts_exist;   /* set by the first arch_mmu_context_init_user */
 
 static pte_t *descend(struct arch_mmu_context *ctx, vaddr_t va, unsigned target_level, bool user, int *rc)
@@ -173,9 +167,8 @@ static pte_t *descend(struct arch_mmu_context *ctx, vaddr_t va, unsigned target_
 
     for (unsigned level = LEVEL_PML4; level > target_level; level--) {
         if ((*e & PTE_P) == 0) {
-            /* Invariant P9: a kernel-half PML4 entry created after a user
-             * root copied the kernel half would be missing from that
-             * root. vmm_init pre-populates the arena's slots. */
+            /* Invariant P9: a kernel-half PML4 entry created after a user root copied the kernel half would be
+             * missing from that root. vmm_init pre-populates the arena's slots. */
             if (level == LEVEL_PML4 && !user && g_user_contexts_exist && va >= arch_mmu_kernel_base())
                 panic("mmu: kernel-half PML4 entry for %p created after the first user space (P9)", (void *)va);
             paddr_t child = mmu_table_take(ctx);
@@ -235,10 +228,9 @@ void arch_mmu_invalidate_asid(const struct arch_mmu_context *ctx, cpumask_t cpus
     }
     if (ctx->asid == 0)
         return;   /* never tagged: nothing was cached under a tag of its own */
-    /* The whole tag on every CPU that ran the space (INVPCID reaches only
-     * its own CPU, unlike AArch64's broadcast TLBI). The current tag is the
-     * right one after a rollover too: see the AArch64 note -- a CPU still
-     * holding an older tag of this space would still be running it. */
+    /* The whole tag on every CPU that ran the space (INVPCID reaches only its own CPU, unlike AArch64's broadcast
+     * TLBI). The current tag is the right one after a rollover too: see the AArch64 note -- a CPU still holding an
+     * older tag of this space would still be running it. */
     arch_mmu_shootdown_cpus(ctx, 0, ~(size_t)0 & ~(size_t)(PAGE_SIZE - 1), cpus);
 }
 
@@ -297,16 +289,17 @@ static vaddr_t g_shootdown_va;
 static size_t g_shootdown_len;
 static uint16_t g_shootdown_tag;   /* the space's PCID; 0: the kernel's, or no tags */
 static paddr_t g_shootdown_root;   /* and its tables: a CPU running it may hold it under an older tag */
-/* Who has acknowledged, a bit per CPU rather than a count: when the
- * deadline passes, the panic can name the CPUs that did not and say what
- * each was doing (docs/testing/flakes.md, "the TLB shootdown deadline"). */
-static volatile cpumask_t g_shootdown_acked;
+/* Which shootdown this is; the CPUs that must answer it; and for each the last that it answered. When the deadline
+ * passes, the panic names those that did not and says what each was doing (docs/testing/flakes.md, "the TLB shootdown
+ * deadline"). A CPU answers in the interrupt, or, while it has interrupts masked, in arch_mmu_shootdown_poll: then
+ * the interrupt comes when this one is long over, so an answer names what it is for (SMP7). */
+static uint32_t g_shootdown_seq, g_shootdown_done[CONFIG_MAX_CPUS];
+static cpumask_t g_shootdown_targets;
 static struct arch_mmu_shootdown_stats g_shootdown_stats[CONFIG_MAX_CPUS];
 
 #if CONFIG_DEBUG
-/* Test knob: the next IPI_TLB_FLUSH this CPU takes spins, interrupts
- * masked, for `ns` before acknowledging -- a CPU that does not answer in
- * time, made to order, so the deadline's report can be proved to name it
+/* Test knob: the next IPI_TLB_FLUSH this CPU takes spins, interrupts masked, for `ns` before acknowledging -- a CPU
+ * that does not answer in time, made to order, so the deadline's report can be proved to name it
  * (tools/tlb-shootdown-diag-probe.py). Never set outside a probe build. */
 static uint64_t g_shootdown_test_hold_ns[CONFIG_MAX_CPUS];
 
@@ -316,9 +309,12 @@ void arch_mmu_shootdown_test_hold(unsigned cpu, uint64_t ns)
 }
 #endif
 
-/* IPI_TLB_FLUSH handler: invalidate the pending range and acknowledge. */
-void arch_mmu_shootdown_ipi_handler(void)
+/* Invalidate the pending range and acknowledge. Interrupts are masked. */
+static void shootdown_answer(unsigned me)
 {
+    uint32_t seq = __atomic_load_n(&g_shootdown_seq, __ATOMIC_ACQUIRE);
+    if (g_shootdown_done[me] == seq)
+        return;   /* the poll was first */
     vaddr_t va = g_shootdown_va;
     size_t len = g_shootdown_len;
     uint16_t tag = g_shootdown_tag;
@@ -331,7 +327,6 @@ void arch_mmu_shootdown_ipi_handler(void)
     } else {
         arch_mmu_invalidate(NULL, va, len);
     }
-    unsigned me = arch_cpu_id();
     g_shootdown_stats[me].handled++;
 #if CONFIG_DEBUG
     uint64_t hold = __atomic_exchange_n(&g_shootdown_test_hold_ns[me], 0, __ATOMIC_ACQ_REL);
@@ -341,17 +336,36 @@ void arch_mmu_shootdown_ipi_handler(void)
             arch_cpu_relax();
     }
 #endif
-    __atomic_fetch_or(&g_shootdown_acked, CPUMASK_OF(me), __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_shootdown_done[me], seq, __ATOMIC_RELEASE);
+}
+
+void arch_mmu_shootdown_ipi_handler(void)
+{
+    shootdown_answer(arch_cpu_id());
+}
+
+/* For a CPU that waits or works long with interrupts masked. Nobody shoots down before the CPUs are numbered. */
+void arch_mmu_shootdown_poll(void)
+{
+    if (__atomic_load_n(&g_shootdown_targets, __ATOMIC_RELAXED) != 0 && !arch_irq_enabled() &&
+        (__atomic_load_n(&g_shootdown_targets, __ATOMIC_RELAXED) & CPUMASK_OF(arch_cpu_id())))
+        shootdown_answer(arch_cpu_id());
+}
+
+static cpumask_t shootdown_missing(cpumask_t of, uint32_t seq)
+{
+    cpumask_t missing = 0;
+    for (; of != 0; of &= of - 1)
+        if (__atomic_load_n(&g_shootdown_done[__builtin_ctzll(of)], __ATOMIC_ACQUIRE) != seq)
+            missing |= of & -of;
+    return missing;
 }
 
 /*
- * The deadline's report: for each CPU that has not acknowledged, what it
- * is running, whether it is in an interrupt or has preemption off, when
- * its tick last ran, and -- by the lockup unit's NMI sample, which a CPU
- * with interrupts masked still answers -- where it is now. Then the
- * panic, naming them. Called with g_shootdown_lock held and preemption
- * off, interrupts on; nothing here waits for a silent CPU beyond the
- * sample's own 5 ms bound.
+ * The deadline's report: for each CPU that has not acknowledged, what it is running, whether it is in an interrupt or
+ * has preemption off, when its tick last ran, and -- by the lockup unit's NMI sample, which a CPU with interrupts
+ * masked still answers -- where it is now. Then the panic, naming them. Called with g_shootdown_lock held and
+ * preemption off, interrupts on; nothing here waits for a silent CPU beyond the sample's own 5 ms bound.
  */
 static void shootdown_report_missing(vaddr_t va, size_t len, cpumask_t missing, unsigned targets)
 {
@@ -394,9 +408,8 @@ void arch_mmu_shootdown(const struct arch_mmu_context *ctx, vaddr_t va, size_t l
 
 void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, size_t len, cpumask_t cpus)
 {
-    /* Preemption off from "not me" to the local flush: the CPU excluded
-     * from the interrupts must be the CPU that flushes itself (S25). The
-     * wait below spins with interrupts on, which preemption off allows. */
+    /* Preemption off from "not me" to the local flush: the CPU excluded from the interrupts must be the CPU that
+     * flushes itself (S25). The wait below spins with interrupts on, which preemption off allows. */
     preempt_disable();
     cpumask_t others = cpus & cpu_online_mask() & ~CPUMASK_OF(arch_cpu_id());
     unsigned targets = (unsigned)__builtin_popcountll(others);
@@ -407,9 +420,8 @@ void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, siz
         return;
     }
 
-    /* Waiting with interrupts disabled would deadlock against a target
-     * that is itself spinning with interrupts off; the caller must have
-     * released any such lock. */
+    /* Waiting with interrupts disabled would deadlock against a target that is itself spinning with interrupts off;
+     * the caller must have released any such lock. */
     KASSERT(arch_irq_enabled());
 
     spin_lock(&g_shootdown_lock); /* preemption off, interrupts on */
@@ -417,7 +429,9 @@ void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, siz
     g_shootdown_len = len;
     g_shootdown_tag = (x86_cpu_info()->pcide && ctx != NULL) ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
     g_shootdown_root = ctx != NULL ? ctx->root : 0;
-    __atomic_store_n(&g_shootdown_acked, 0, __ATOMIC_RELEASE);
+    uint32_t seq = g_shootdown_seq + 1;
+    __atomic_store_n(&g_shootdown_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shootdown_targets, others, __ATOMIC_RELEASE);
     g_shootdown_stats[arch_cpu_id()].initiated++;
 
     for (unsigned c = 0; c < CONFIG_MAX_CPUS; c++)
@@ -426,15 +440,17 @@ void arch_mmu_shootdown_cpus(const struct arch_mmu_context *ctx, vaddr_t va, siz
     arch_mmu_invalidate(ctx, va, len);
 
     uint64_t deadline = clock_deadline_ns(1000000000ULL);   /* the bound is a defect's, not a test's: unchanged */
-    while ((__atomic_load_n(&g_shootdown_acked, __ATOMIC_ACQUIRE) & others) != others) {
+    unsigned looks = 0;
+    while (shootdown_missing(others, seq) != 0) {
         if (clock_deadline_passed(deadline)) {
-            cpumask_t missing = others & ~__atomic_load_n(&g_shootdown_acked, __ATOMIC_ACQUIRE);
+            cpumask_t missing = shootdown_missing(others, seq);
             if (missing == 0)
                 break;   /* the last acknowledgement landed on the deadline */
             shootdown_report_missing(va, len, missing, targets);
         }
-        arch_cpu_relax();
+        arch_cpu_relax_long(&looks);
     }
+    __atomic_store_n(&g_shootdown_targets, 0, __ATOMIC_RELAXED);
     g_shootdown_stats[arch_cpu_id()].acks_received += targets;
     spin_unlock(&g_shootdown_lock);
     preempt_enable();
@@ -660,9 +676,8 @@ uint64_t arch_mmu_activate_flushes(void)
 void arch_mmu_activate(const struct arch_mmu_context *ctx, bool flush)
 {
     if (!x86_cpu_info()->pcide) {
-        /* CR3[11:0] must be zero and a load flushes every non-global
-         * translation -- which is what `flush` asks for and this machine
-         * cannot avoid. */
+        /* CR3[11:0] must be zero and a load flushes every non-global translation -- which is what `flush` asks for
+         * and this machine cannot avoid. */
         KASSERT(ctx->asid == 0);
         (void)flush;
         g_activate_flushes[arch_cpu_id()]++;
@@ -684,12 +699,10 @@ void arch_mmu_invalidate(const struct arch_mmu_context *ctx, vaddr_t va, size_t 
     if (x86_cpu_info()->pcide) {
         uint16_t tag = ctx != NULL ? (uint16_t)__atomic_load_n(&ctx->asid, __ATOMIC_RELAXED) : 0;
         if (tag != 0) {
-            /* A user space's tag, current on this CPU or not -- and, when this
-             * CPU runs the space, whatever tag it runs it under: a CPU that has
-             * not switched since a rollover runs it under the old generation's
-             * tag while the space already has a new one elsewhere (the only
-             * space such a CPU holds anything of: asid.h). INVLPG reaches the
-             * current PCID. */
+            /* A user space's tag, current on this CPU or not -- and, when this CPU runs the space, whatever tag it
+             * runs it under: a CPU that has not switched since a rollover runs it under the old generation's tag
+             * while the space already has a new one elsewhere (the only space such a CPU holds anything of: asid.h).
+             * INVLPG reaches the current PCID. */
             bool here = ctx->root != 0 && (read_cr3() & CR3_ADDR_MASK) == ctx->root;
             if (len <= 64 * PAGE_SIZE) {
                 for (vaddr_t v = page_align_down(va); v < va + len; v += PAGE_SIZE) {
@@ -717,8 +730,7 @@ void arch_mmu_invalidate(const struct arch_mmu_context *ctx, vaddr_t va, size_t 
         return;
     }
 
-    /* Full flush including global entries: toggle CR4.PGE if enabled,
-     * otherwise a CR3 reload suffices. */
+    /* Full flush including global entries: toggle CR4.PGE if enabled, otherwise a CR3 reload suffices. */
     uint64_t cr4 = read_cr4();
     if (cr4 & CR4_PGE) {
         write_cr4(cr4 & ~CR4_PGE);
@@ -747,9 +759,8 @@ void arch_mmu_near_arena(vaddr_t *lo, vaddr_t *hi)
 
 void arch_mmu_sync_icache_user(vaddr_t va, size_t len)
 {
-    /* x86-64 keeps the instruction cache coherent with data stores made
-     * through the same address space; a store followed by a branch to
-     * it fetches the new bytes. Nothing to do. */
+    /* x86-64 keeps the instruction cache coherent with data stores made through the same address space; a store
+     * followed by a branch to it fetches the new bytes. Nothing to do. */
     (void)va;
     (void)len;
 }

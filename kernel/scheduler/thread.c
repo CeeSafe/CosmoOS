@@ -451,11 +451,13 @@ void thread_dump_all(void)
     uint64_t now = clock_now_ns();
     arch_irq_state_t s = spin_lock_irqsave(&g_thread_list_lock);
     struct thread *t;
+    unsigned exited = 0;   /* a thousand may wait for the reaper: the first few say whose they are */
     kprintf("%4s %-20s %-8s %3s %3s %10s %8s %s\n", "tid", "name", "state", "pri", "cpu", "run_ms", "switch",
             "waiting_on");
     list_for_each_entry(t, &g_all_threads, all_link) {
-        /* run_time_ns is charged at switch-out: the running thread's
-         * current stretch is added here so the figure is live. */
+        if (t->state == THREAD_EXITED && ++exited > 16)
+            continue;
+        /* Charged at switch-out: the running thread's current stretch is added, so the figure is live. */
         uint64_t run = t->run_time_ns;
         if (t->state == THREAD_RUNNING)
             run += clock_delta_ns(now, t->last_start_ns);
@@ -463,6 +465,8 @@ void thread_dump_all(void)
                 t->cpu, (unsigned long long)(run / 1000000), (unsigned long long)t->switches,
                 t->waiting_on ? (t->waiting_on->lock.name ? t->waiting_on->lock.name : "?") : "-");
     }
+    if (exited > 16)
+        kprintf("and %u more that have exited\n", exited - 16);
     spin_unlock_irqrestore(&g_thread_list_lock, s);
 }
 

@@ -91,7 +91,7 @@ registers handlers with `interrupt_register`. `ipi_send(cpu, kind)` and
   panic after 1 s. The handler runs `fn(arg)` in interrupt context and
   sets `done` with release semantics. Calling one's own CPU runs `fn`
   directly with interrupts disabled.
-- **TLB_FLUSH**: handler calls `x86_shootdown_handle()`.
+- **TLB_FLUSH**: handler calls `arch_mmu_shootdown_ipi_handler()`.
 - **HALT**: handler marks the CPU offline and `arch_cpu_halt_forever()`.
 
 ## 3. TLB shootdown
@@ -104,15 +104,42 @@ void arch_mmu_shootdown(const struct arch_mmu_context *ctx, vaddr_t va, size_t l
 KASSERT(arch_irq_enabled())
 if online CPUs == 1: local invalidate; return
 spin_lock(shootdown.lock)             /* not irqsave: acks arrive as IPIs */
-request = {va, len}; ack = 0; targets = online - 1
-ipi_broadcast_others(IPI_TLB_FLUSH)
+request = {va, len}; seq += 1 (release); targets = the CPUs asked
+send IPI_TLB_FLUSH to each
 local invalidate
-spin while ack < targets (with a 1 s timeout → panic naming the count)
+spin until done[cpu] == seq for each  /* 1 s timeout → panic naming the CPUs */
+targets = none
 spin_unlock
 ```
 
-Handler: read `request`, `arch_mmu_invalidate` locally, atomic increment
-`ack`. Statistics: initiated, acks received, flushes handled per CPU.
+Handler: read `seq`, then `request`; `arch_mmu_invalidate` locally;
+`done[this CPU] = seq` with release. Statistics: initiated, acks
+received, flushes handled per CPU.
+
+**With interrupts masked.** A CPU that clears or copies a page, writes
+to the console or waits for a spinlock may have its interrupts masked, and the time that takes
+is not in its hands: another CPU's work under the lock, or a virtual
+machine that is slow to write. `arch_mmu_shootdown_poll` answers there
+in place of the handler: `spin_lock`'s wait, `pmm_alloc_pages`' zeroing,
+`pmm_copy_page` (every 512 bytes) and the console (after each line, for a
+report that is written from an interrupt) call it. It costs one load while
+nothing is asked. A flush is right at any point, so the poll needs
+nothing from its caller but masked interrupts; nobody may rely on
+masked interrupts to hold a shootdown up. The IPI still arrives, when
+that shootdown is long over and another may have begun. That is why an
+answer names its `seq`: one for a request that has been answered does
+nothing, and one that read the old `seq` cannot stand for the new.
+AArch64 broadcasts its invalidations, and has no such wait.
+
+**How a CPU waits.** The CPU that shoots down, and one that waits for a
+spinlock, look at a word again and again. Between two looks they gave the
+processor the hint for that (`pause`, `yield`). Under QEMU without hardware
+virtualization every hint takes the emulator's one global lock and gives it
+back, a million times a second, and a CPU that sleeps needs the same lock to
+wake for the interrupt it is waited for. On a busy host that took up to a
+second. So past the first 128 looks only every 128th gives the hint
+(`arch_cpu_relax_long`), and the looks between are plain reads: a waiter for a
+lock tries to take it only when it has seen it free.
 
 ### VMM changes
 

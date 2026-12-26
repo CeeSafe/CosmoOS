@@ -46,7 +46,10 @@ Check: review.
 Both wait for other CPUs, and a target spinning on a lock with interrupts
 off can answer only if the initiator did not disable interrupts. Check:
 `KASSERT(arch_irq_enabled())` in `arch_mmu_shootdown` and
-`smp_call_function_single`.
+`smp_call_function_single`. A target whose interrupts are masked answers
+a shootdown all the same while it waits for a spinlock, clears or
+copies a page or writes to the console (`arch_mmu_shootdown_poll`; design.md §3), so masked
+interrupts keep no translation alive. Check: `shootdown-masked`.
 
 **SMP8. Every unmap shoots down after releasing the space lock and
 before freeing frames.** `region_teardown` works in chunks of

@@ -1,10 +1,9 @@
 /*
  * smptest.c - Boot-time self-tests for multiprocessor operation.
  *
- * Run from thread 0 on CPU 0 after smp_init. When only one CPU came up
- * (QEMU -smp 1, or firmware without APs) the tests that need a second
- * CPU report "ok" after checking the single-CPU behaviour, so the suite
- * stays meaningful in both configurations.
+ * Run from thread 0 on CPU 0 after smp_init. When only one CPU came up (QEMU -smp 1, or firmware without APs) the
+ * tests that need a second CPU report "ok" after checking the single-CPU behaviour, so the suite stays meaningful in
+ * both configurations.
  */
 
 #include <kernel/compiler.h>
@@ -48,8 +47,7 @@ static unsigned online_count(void)
     return (unsigned)__builtin_popcountll(cpu_online_mask());
 }
 
-/* Exited threads are freed by the reaper after join returns; wait for
- * the count to settle. */
+/* Exited threads are freed by the reaper after join returns; wait for the count to settle. */
 static bool threads_settle(unsigned expected)
 {
     uint64_t deadline = clock_now_ns() + MS(200);
@@ -146,10 +144,8 @@ static bool selftest_smp_ipi_storm_pinned(const char **reason)
     return true;
 }
 
-/* Pinned for the whole test: "another CPU than mine" is a claim about
- * this thread's CPU that must outlive its sleeps (S25); a holder or a
- * spinner parked on that other CPU must never find this thread queued
- * behind it. */
+/* Pinned for the whole test: "another CPU than mine" is a claim about this thread's CPU that must outlive its sleeps
+ * (S25); a holder or a spinner parked on that other CPU must never find this thread queued behind it. */
 bool selftest_smp_ipi_storm(const char **reason)
 {
     cpumask_t saved = thread_pin_self();
@@ -237,12 +233,10 @@ static void spin_worker(void *arg)
 }
 
 /*
- * The observer of parallelism, pinned to CPU 0: it holds CPU 0 (or is
- * preempted on it -- either way CPU 0 is busy) and watches the CPU 1
- * spinner's counter. The counter can only advance under its eyes if CPU
- * 1 is executing *at the same time*, which is the property. The deadline
- * is a hang guard, not a measurement; on a quiet host the advance is seen
- * in microseconds.
+ * The observer of parallelism, pinned to CPU 0: it holds CPU 0 (or is preempted on it -- either way CPU 0 is busy)
+ * and watches the CPU 1 spinner's counter. The counter can only advance under its eyes if CPU 1 is executing *at the
+ * same time*, which is the property. The deadline is a hang guard, not a measurement; on a quiet host the advance is
+ * seen in microseconds.
  */
 struct spin_observer {
     struct spin_work *watched;
@@ -281,15 +275,12 @@ bool selftest_smp_parallel(const char **reason)
     }
     thread_sleep_ms(50);
 
-    /* Parallelism, observed rather than inferred. This used to be a ratio,
-     * `work[1].iterations > work[0].iterations / 4` ("an AP spinner had
-     * the whole 50 ms"), which is a statement about how the host shared
-     * its own CPUs between two vCPUs, and on a loaded host it failed on a
-     * correct kernel (docs/testing/flakes.md). What the ratio stood for is
-     * that CPU 1 ran its spinner *while* CPU 0 was busy, and that can be
-     * watched directly: an observer pinned to CPU 0 sees CPU 1's counter
-     * move. With both pinned and neither straying, an advance seen from
-     * CPU 0 is two CPUs executing at once. */
+    /* Parallelism, observed rather than inferred. This used to be a ratio, `work[1].iterations > work[0].iterations /
+     * 4` ("an AP spinner had the whole 50 ms"), which is a statement about how the host shared its own CPUs between
+     * two vCPUs, and on a loaded host it failed on a correct kernel (docs/testing/flakes.md). What the ratio stood
+     * for is that CPU 1 ran its spinner *while* CPU 0 was busy, and that can be watched directly: an observer pinned
+     * to CPU 0 sees CPU 1's counter move. With both pinned and neither straying, an advance seen from CPU 0 is two
+     * CPUs executing at once. */
     struct spin_observer obs = { .watched = &work[1], .advanced = false };
     if (n > 1) {
         struct thread *ob = thread_create_on(spin_observe, &obs, "spin-observer", SCHED_PRIO_DEFAULT,
@@ -302,8 +293,7 @@ bool selftest_smp_parallel(const char **reason)
     for (unsigned c = 0; c < n; c++)
         thread_join(t[c]);
 
-    /* Every CPU ran its spinner, where it was pinned, including CPU 0
-     * alongside this thread (slice preemption). */
+    /* Every CPU ran its spinner, where it was pinned, including CPU 0 alongside this thread (slice preemption). */
     for (unsigned c = 0; c < n; c++) {
         CHECK(work[c].iterations > 0);
         CHECK(work[c].strays == 0);
@@ -331,11 +321,9 @@ bool selftest_smp_call(const char **reason)
         unsigned got = 999;
         smp_call_function_single(c, record_cpu, &got);
         CHECK(got == c);
-        /* No bound on the round trip here: the call has its own, one
-         * second, and panics past it (ipi.c), so "the target answered" is
-         * asserted by the return. A `< 100 ms` that used to follow could
-         * distinguish nothing a correct kernel does from what a broken one
-         * does -- a tick-driven reply would be 4 ms -- and could fail only
+        /* No bound on the round trip here: the call has its own, one second, and panics past it (ipi.c), so "the
+         * target answered" is asserted by the return. A `< 100 ms` that used to follow could distinguish nothing a
+         * correct kernel does from what a broken one does -- a tick-driven reply would be 4 ms -- and could fail only
          * when the host held the target vCPU. */
     }
     if (n > 1)
@@ -387,11 +375,9 @@ struct cross_wake {
     struct semaphore sem;
     volatile uint64_t woke_at;
     volatile unsigned on_cpu;
-    /* IPI_RESCHEDULE handled on the target, read on the target (the
-     * waiter is pinned there) after it returns; and the waiter's own
-     * record of its wake (sched_wake, debug builds): whether the wake
-     * asked the target to reschedule, and the target's handled count
-     * just before it sent. */
+    /* IPI_RESCHEDULE handled on the target, read on the target (the waiter is pinned there) after it returns; and the
+     * waiter's own record of its wake (sched_wake, debug builds): whether the wake asked the target to reschedule,
+     * and the target's handled count just before it sent. */
     volatile uint64_t ipis_after, ipi_base;
     volatile bool requested;
 };
@@ -474,11 +460,9 @@ static bool selftest_smp_wake_pinned(const char **reason)
         struct thread *t = thread_create_on(cross_waiter, &cw, "cross-waiter", SCHED_PRIO_DEFAULT,
                                             CPUMASK_OF(target));
         CHECK(t != NULL);
-        /* Blocked, so that the post finds a waiter (a post that finds
-         * none takes the fast path and wakes nobody), and then the target
-         * idle, so that the waiter has switched out. The kernel writes
-         * `state` as a plain store under a lock this test does not hold;
-         * both are reads used to decide when to post, never as claims. */
+        /* Blocked, so that the post finds a waiter (a post that finds none takes the fast path and wakes nobody), and
+         * then the target idle, so that the waiter has switched out. The kernel writes `state` as a plain store under
+         * a lock this test does not hold; both are reads used to decide when to post, never as claims. */
         uint64_t deadline = clock_now_ns() + MS(1000);
         bool ready = false;
         while (!ready && clock_now_ns() < deadline) {
@@ -602,9 +586,8 @@ bool selftest_smp_mutex(const char **reason)
 /* --- placement: where a new thread goes ---------------------------------- */
 
 /*
- * A worker that reports the CPU it landed on and then blocks until told
- * to leave, so that its runqueue entry is gone by the time the next
- * thread is created. Blocking is the point: see selftest_sched_spread.
+ * A worker that reports the CPU it landed on and then blocks until told to leave, so that its runqueue entry is gone
+ * by the time the next thread is created. Blocking is the point: see selftest_sched_spread.
  */
 struct placed {
     struct completion started;
@@ -613,17 +596,13 @@ struct placed {
 };
 
 /*
- * Report the CPU, then block until released -- on a completion, not a
- * sleep loop.
+ * Report the CPU, then block until released -- on a completion, not a sleep loop.
  *
- * The difference is the test. A worker that polls with
- * `thread_sleep_ms(2)` is runnable every 2 ms, so `nr_running` on its
- * CPU is not reliably zero when the next `thread_create` samples it --
- * and a non-zero count is exactly what makes the *old* CPU-0-preferring
- * scan spread threads. The bug-proof would then pass or fail on timing.
- * Blocking on a completion makes the worker stay out of its run queue
- * until cleanup, which is the condition this test needs to be about
- * placement at all.
+ * The difference is the test. A worker that polls with `thread_sleep_ms(2)` is runnable every 2 ms, so `nr_running`
+ * on its CPU is not reliably zero when the next `thread_create` samples it -- and a non-zero count is exactly what
+ * makes the *old* CPU-0-preferring scan spread threads. The bug-proof would then pass or fail on timing. Blocking on
+ * a completion makes the worker stay out of its run queue until cleanup, which is the condition this test needs to be
+ * about placement at all.
  */
 static void placed_main(void *arg)
 {
@@ -639,38 +618,27 @@ static void placed_main(void *arg)
 /*
  * Threads created on an idle machine must not all land on one CPU.
  *
- * The shape of this test is the finding. Threads created back-to-back
- * *already* spread before this unit, because each one raises its
- * target's `nr_running` and the next scan sees it -- so a test that
- * created four spinners would have passed on the broken code and proved
- * nothing. What does not spread is threads that **block**: a kernel
- * thread waits on a queue almost all of its life, the queues drain back
- * to zero between creations, the idle CPUs tie, and a scan that keeps
- * its first winner hands every one of them to the same CPU.
+ * The shape of this test is the finding. Threads created back-to-back *already* spread before this unit, because each
+ * one raises its target's `nr_running` and the next scan sees it -- so a test that created four spinners would have
+ * passed on the broken code and proved nothing. What does not spread is threads that **block**: a kernel thread waits
+ * on a queue almost all of its life, the queues drain back to zero between creations, the idle CPUs tie, and a scan
+ * that keeps its first winner hands every one of them to the same CPU.
  *
- * So each worker here signals and then blocks, and the next is created
- * only once the previous has stopped being runnable. That is the
- * condition this kernel is actually in, and the one the measurement in
- * the report came from: 8 of 14 threads on CPU 0.
+ * So each worker here signals and then blocks, and the next is created only once the previous has stopped being
+ * runnable. That is the condition this kernel is actually in, and the one the measurement in the report came from: 8
+ * of 14 threads on CPU 0.
  *
- * **The creator's CPU does not tie.** Placement reads `sched_cpu_load`,
- * which counts a CPU's running thread (S29), and this thread is running
- * on its own CPU when it creates each worker. So only the *other* online
- * CPUs tie, and the rotation decides among them. This test was written
- * when placement read `nr_running` and every CPU tied (`d2babd03`: 4 of 4
- * CPUs); its `worst > N/2` bound came from then. Under S29 the scan hands
- * the creator's turn to the next CPU in scan order, so with three CPUs one
- * of the two eligible CPUs is due 6 of 8, with four CPUs 4 of 8 -- the old
- * bound failed every three-CPU boot and passed four-CPU boots at exactly
- * its limit (docs/audit/2026-10-05-two-cpu-validation-report.md). The
- * claim kept is the defect's own signature, every worker on one CPU; a
- * scan that stops rotating produces it at any CPU count with two or more
- * eligible CPUs.
+ * **The creator's CPU does not tie.** Placement reads `sched_cpu_load`, which counts a CPU's running thread (S29),
+ * and this thread is running on its own CPU when it creates each worker. So only the *other* online CPUs tie, and the
+ * rotation decides among them. This test was written when placement read `nr_running` and every CPU tied (`d2babd03`:
+ * 4 of 4 CPUs); its `worst > N/2` bound came from then. Under S29 the scan hands the creator's turn to the next CPU
+ * in scan order, so with three CPUs one of the two eligible CPUs is due 6 of 8, with four CPUs 4 of 8 -- the old
+ * bound failed every three-CPU boot and passed four-CPU boots at exactly its limit
+ * (docs/audit/2026-10-05-two-cpu-validation-report.md). The claim kept is the defect's own signature, every worker on
+ * one CPU; a scan that stops rotating produces it at any CPU count with two or more eligible CPUs.
  *
- * **Two CPUs cannot show it.** With one eligible CPU, least-loaded
- * placement sends every worker there whatever the tie rule, so a broken
- * rotation and a working one place identically; the test says so and
- * does not claim anything.
+ * **Two CPUs cannot show it.** With one eligible CPU, least-loaded placement sends every worker there whatever the
+ * tie rule, so a broken rotation and a working one place identically; the test says so and does not claim anything.
  *
  * Pinned, so "the creator's CPU" is one CPU for the whole test.
  */
@@ -705,11 +673,9 @@ static bool sched_spread_pinned(const char **reason)
         made++;
         wait_for_completion(&p[i].started);
         /*
-         * And then until it is *observably* out of its run queue. The
-         * completion above is signalled before the worker blocks, so it
-         * says "running", not "blocked" -- and a fixed sleep here would
-         * be the "N things after a settle" shape this tree has a whole
-         * file about (docs/testing/flakes.md). Wait for the state.
+         * And then until it is *observably* out of its run queue. The completion above is signalled before the worker
+         * blocks, so it says "running", not "blocked" -- and a fixed sleep here would be the "N things after a
+         * settle" shape this tree has a whole file about (docs/testing/flakes.md). Wait for the state.
          */
         for (unsigned w = 0; w < 2000 && __atomic_load_n(&t[i]->state, __ATOMIC_ACQUIRE) != THREAD_BLOCKED; w++)
             thread_sleep_ms(1);
@@ -724,9 +690,8 @@ static bool sched_spread_pinned(const char **reason)
         if (p[i].cpu < CONFIG_MAX_CPUS)
             on_cpu[p[i].cpu]++;
     }
-    /* Release and join everything that was created, on every path: a
-     * worker left blocked here is a kernel thread leaked into whatever
-     * test runs next. */
+    /* Release and join everything that was created, on every path: a worker left blocked here is a kernel thread
+     * leaked into whatever test runs next. */
     for (unsigned i = 0; i < made; i++)
         complete(&p[i].release);
     for (unsigned i = 0; i < made; i++)
@@ -746,11 +711,9 @@ static bool sched_spread_pinned(const char **reason)
         }
     }
     /*
-     * Deliberately not `distinct == eligible`. Other threads in the suite
-     * may be runnable while this runs, and the rule is still "least
-     * loaded first" -- the rotation only decides ties -- so a CPU that
-     * happens to be busy can legitimately be skipped. What the defect
-     * looks like is unmissable: every one of the eight on a single CPU.
+     * Deliberately not `distinct == eligible`. Other threads in the suite may be runnable while this runs, and the
+     * rule is still "least loaded first" -- the rotation only decides ties -- so a CPU that happens to be busy can
+     * legitimately be skipped. What the defect looks like is unmissable: every one of the eight on a single CPU.
      */
     if (distinct < 2) {
         kerror("selftest: sched-spread: %u threads that block after creation used %u of %u CPUs, %u of them on CPU %u "

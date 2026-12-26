@@ -1,0 +1,165 @@
+// maskedtest.cee - shootdown-masked: a processor that has interrupts masked still answers a TLB shootdown, while it
+// clears pages, while it writes to the console and while it waits for a lock (SMP7).
+//
+// The answer used to come in the interrupt alone. A processor that cleared a page under a lock for over a second,
+// which a virtual machine can take, stopped the kernel: the shootdown gives up after that long.
+//
+// A thread on another processor masks its interrupts and clears pages, one after the other, until the shootdown that
+// this one makes meanwhile is over, or for 300 ms. Then it does so again writing to the console, as the watchdog's
+// report does, and waiting for a lock that this one holds. The shootdown must be over while they are still masked.
+// AArch64 waits for no processor, so it passes there as it is.
+
+@header(
+    "arch/cpu.h", "arch/irq.h", "kernel/console.h", "kernel/percpu.h", "kernel/pmm.h", "kernel/selftest.h",
+    "kernel/thread.h", "kernel/timer.h", "kernel/vmm.h",
+)
+extern "C" {
+    struct page;
+    struct thread;
+    const VM_PROT_RW: u32 = 3;
+    const VM_CACHE_WB: u32 = 0;
+    const PMM_FLAGS_ZERO: u32 = 4;
+    @effects()
+    fn arch_cpu_relax();
+    @effects()
+    fn clock_now_ns() -> u64;
+    @effects()
+    fn console_write_log(level: i32, s: *CChar, len: usize);
+    fn cpu_online_mask() -> u64;
+    fn page_to_phys(page: *page) -> u64;
+    @effects()
+    fn pmm_alloc_pages(order: u32, flags: u32) -> *mut page;
+    @effects()
+    fn pmm_free_pages(page: *mut page, order: u32);
+    fn thread_create_on(
+        entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32, affinity: u64,
+    ) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    fn thread_pin_self() -> u64;
+    fn thread_set_affinity_self(affinity: u64);
+    fn vm_map_phys(pa: u64, size: usize, prot: u32, cache: u32) -> usize;
+    @effects()
+    fn vm_unmap_phys(base: usize);
+}
+
+const PAGE_SIZE: usize = 4096;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const LONGEST: u64 = 300000000; // well under the second that a shootdown waits
+
+static LOCK: SpinLock<u8> = SpinLock<u8>.constant("shootdown-masked\0".ptr as *CChar, 0);
+static MASKED: AtomicU32 = AtomicU32.constant(0); // the other processor's interrupts are
+static OVER: AtomicU32 = AtomicU32.constant(0); // the shootdown is
+static SEEN: AtomicU32 = AtomicU32.constant(0); // and was before they came back
+
+/// Safety: the runner's thread waits for this one.
+@callback
+unsafe fn clears(arg: *mut void) {
+    let _ = arg;
+    let off = IrqGuard.enter();
+    MASKED.storeWith(1, StoreOrdering.Release);
+    let from = clock_now_ns();
+    while (OVER.loadWith(LoadOrdering.Acquire) == 0 && clock_now_ns() - from < LONGEST) {
+        let page = pmm_alloc_pages(0, PMM_FLAGS_ZERO);
+        if (!page.isNull()) {
+            pmm_free_pages(page, 0);
+        }
+    }
+    SEEN.storeWith(OVER.loadWith(LoadOrdering.Acquire), StoreOrdering.Release);
+}
+
+/// Safety: as clears. The level is below every console's, so nothing is shown.
+@callback
+unsafe fn writes(arg: *mut void) {
+    let _ = arg;
+    let off = IrqGuard.enter();
+    MASKED.storeWith(1, StoreOrdering.Release);
+    let from = clock_now_ns();
+    while (OVER.loadWith(LoadOrdering.Acquire) == 0 && clock_now_ns() - from < LONGEST) {
+        console_write_log(-1, "\n\0".ptr as *CChar, 1);
+    }
+    SEEN.storeWith(OVER.loadWith(LoadOrdering.Acquire), StoreOrdering.Release);
+}
+
+/// Safety: as clears; the runner's thread holds LOCK until its shootdown is over.
+@callback
+unsafe fn waits(arg: *mut void) {
+    let _ = arg;
+    let off = IrqGuard.enter();
+    MASKED.storeWith(1, StoreOrdering.Release);
+    let held = LOCK.lock();
+    SEEN.storeWith(OVER.loadWith(LoadOrdering.Acquire), StoreOrdering.Release);
+}
+
+/// One shootdown while `entry` runs on the processor of `on`; false without a thread or a page.
+/// Safety: a kernel thread that stays where it is, not on the processor of `on`.
+unsafe fn shoot(entry: extern "C" fn(*mut void), on: u64) -> bool {
+    MASKED.storeWith(0, StoreOrdering.Relaxed);
+    OVER.storeWith(0, StoreOrdering.Relaxed);
+    SEEN.storeWith(0, StoreOrdering.Relaxed);
+    let page = pmm_alloc_pages(0, 0);
+    if (page.isNull()) {
+        return false;
+    }
+    let window = vm_map_phys(page_to_phys(page as *page), PAGE_SIZE, VM_PROT_RW, VM_CACHE_WB);
+    let t = thread_create_on(entry, 0 as *mut void, "shootdown-mask\0".ptr as *CChar, SCHED_PRIO_DEFAULT, on);
+    if (t.isNull() || window == 0) {
+        return false;
+    }
+    {
+        let held = LOCK.lock();
+        while (MASKED.loadWith(LoadOrdering.Acquire) == 0) {
+            arch_cpu_relax();
+        }
+        vm_unmap_phys(window);
+        OVER.storeWith(1, StoreOrdering.Release);
+    }
+    thread_join(t);
+    pmm_free_pages(page, 0);
+    return true;
+}
+
+/// Safety: `reason` is the runner's; `why` is a zero-terminated literal, which outlives the report.
+fn failed(reason: *mut *CChar, why: StringView) -> bool {
+    unsafe {
+        reason.write(why.ptr as *CChar);
+    }
+    return false;
+}
+
+/// Safety: the runner's `reason`; a kernel thread.
+@export("selftest_shootdown_masked")
+unsafe fn shootdownMasked(reason: *mut *CChar) -> bool {
+    let saved = thread_pin_self();
+    let others = cpu_online_mask() & ((1u64 << arch_cpu_id()) ^ 0xFFFFFFFFFFFFFFFF);
+    let other = others & (others ^ 0xFFFFFFFFFFFFFFFF).wrappingAdd(1);
+    var ran = true;
+    var cleared: u32 = 1;
+    var written: u32 = 1;
+    var waited: u32 = 1;
+    if (other != 0) {
+        ran = shoot(clears, other);
+        cleared = SEEN.loadWith(LoadOrdering.Acquire);
+        if (ran && cleared != 0) {
+            ran = shoot(writes, other);
+            written = SEEN.loadWith(LoadOrdering.Acquire);
+        }
+        if (ran && cleared != 0 && written != 0) {
+            ran = shoot(waits, other);
+            waited = SEEN.loadWith(LoadOrdering.Acquire);
+        }
+    }
+    thread_set_affinity_self(saved);
+    if (!ran) {
+        return failed(reason, "check failed: a thread on another processor, and a page\0");
+    }
+    if (cleared == 0) {
+        return failed(reason, "a processor that clears pages with interrupts masked did not answer a shootdown\0");
+    }
+    if (written == 0) {
+        return failed(reason, "a processor that writes to the console with interrupts masked did not answer\0");
+    }
+    if (waited == 0) {
+        return failed(reason, "a processor that waits for a lock with interrupts masked did not answer a shootdown\0");
+    }
+    return true;
+}
