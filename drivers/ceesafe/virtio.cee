@@ -46,6 +46,8 @@ extern "C" {
     ) -> i32;
     @effects(sleep)
     fn virtq_free(vq: *mut virtqueue);
+    @effects()
+    fn virtq_free_count(vq: *mut virtqueue) -> u32;
     // The queue's own lock is an irqsave spinlock: these may run under a driver's spin guard.
     @effects()
     fn virtq_add(vq: *mut virtqueue, sg: *virtq_sg, out: u32, inCount: u32, cookie: *mut void) -> i32;

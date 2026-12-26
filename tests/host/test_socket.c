@@ -1237,6 +1237,23 @@ static void test_flags(void)
     EXPECT(ksock_send(u, b, 1, &all, 0) == 1);
     ksock_put(u);
 
+    /* A raw socket that is connected there asks for the permission at each send, as one that names it. */
+    struct socket *r = NULL;
+    uint64_t could = g_cred.privs;
+    g_cred.privs = ~0u;
+    EXPECT(ksock_create_raw(COSMO_AF_INET, 1, 0, &r) == 0);
+    EXPECT(ksock_getopt(r, COSMO_SOL_SOCKET, 38, &v) == 0 && v == 1);
+    EXPECT(ksock_send(r, b, 1, NULL, 0) == -EDESTADDRREQ);
+    r->raw->remote = all;
+    EXPECT(ksock_send(r, b, 1, NULL, 0) == -EACCES);
+    EXPECT(ksock_setopt(r, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, 1) == 0 && ksock_send(r, b, 1, NULL, 0) == 1);
+    EXPECT(ksock_setopt(r, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, 0) == 0 && ksock_send(r, b, 1, NULL, 0) == -EACCES);
+    ksock_put(r);
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, 58, 0, &r) == 0);
+    EXPECT(ksock_getopt(r, COSMO_SOL_SOCKET, 38, &v) == 0 && v == 58);
+    ksock_put(r);
+    g_cred.privs = could;
+
     struct socket *t = made(COSMO_SOCK_STREAM);
     EXPECT(ksock_setopt(t, COSMO_SOL_SOCKET, COSMO_SO_BROADCAST, 1) == -ENOPROTOOPT);
     __atomic_store_n(&t->state, SS_CONNECTED, __ATOMIC_RELEASE);

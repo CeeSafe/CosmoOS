@@ -24,6 +24,7 @@ extern "C" {
 extern "C" {
     fn loop_init();
     fn loop_index(name: *CChar) -> i32;
+    fn loop_whole(name: *CChar) -> i32;
     fn loop_name(i: u32, out: *mut CChar) -> bool;
     fn loop_opened(i: u32, now: bool);
     fn loop_request(i: u32, req: u32, arg: u64, readOnly: bool) -> i64;
@@ -175,6 +176,15 @@ unsafe fn holdDisk(vn: *mut vnode, f: *mut file) -> *mut blkdev {
     return bd;
 }
 
+/// A partition's file in /dev was opened, or closed: a loop device stays while one of its partitions is open.
+/// Safety: `name` is NUL-terminated; no lock held.
+unsafe fn partOpened(name: *CChar, now: bool) {
+    let of = loop_whole(name);
+    if (of >= 0) {
+        loop_opened(truncate<u32>(of), now);
+    }
+}
+
 /// Safety: `vn` is a node; `f` is the file being opened.
 @callback
 unsafe fn openDisk(vn: *mut vnode, f: *mut file) -> i32 {
@@ -195,6 +205,7 @@ unsafe fn openDisk(vn: *mut vnode, f: *mut file) -> i32 {
     }
     if (number < 0) {
         o.priv = bd as *mut void;
+        partOpened(name, true);
         return 0;
     }
     // The file that asks a loop device to become a disk is open before it is one, and afterwards reads it.
@@ -217,6 +228,7 @@ unsafe fn closeDisk(vn: *mut vnode, f: *mut file) {
     if (!o.priv.isNull()) {
         blkdev_put(o.priv as *mut blkdev);
         o.priv = 0 as *mut void;
+        partOpened(nameOf(recordAt(vn)), false);
     }
 }
 

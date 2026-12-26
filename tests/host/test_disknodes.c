@@ -68,6 +68,7 @@ void kobject_put(struct kobject *o)
 }
 
 static bool g_loop_disk;   /* the last disk is loop1's */
+static bool g_loop_part;   /* a partition of it */
 static void come(unsigned i)
 {
     struct disk *d = &g_disks[i];
@@ -79,7 +80,7 @@ static void come(unsigned i)
     /* Two disks take turns with each name, and are not alike. */
     snprintf(d->bd.name, sizeof(d->bd.name), "vd%c", (char)('a' + i / 2));
     if (g_loop_disk && i == DISKS - 1)
-        snprintf(d->bd.name, sizeof(d->bd.name), "loop1");
+        snprintf(d->bd.name, sizeof(d->bd.name), g_loop_part ? "loop1p1" : "loop1");
     d->bd.sector_size = i % 3 == 0 ? 4096 : 512;
     d->bd.capacity = (BYTES - (i % 2 ? 512 * (1 + pick(9)) : 0)) / d->bd.sector_size;
     d->bd.read_only = false;
@@ -178,6 +179,10 @@ int loop_index(const char *name)
 {
     return strncmp(name, "loop", 4) == 0 && name[4] >= '0' && name[4] < '3' && !name[5] ? name[4] - '0' : -1;
 }
+int loop_whole(const char *name)
+{
+    return strcmp(name, "loop1p1") == 0 ? 1 : loop_index(name);
+}
 bool loop_name(uint32_t i, char *out)
 {
     memset(out, 0, 16);
@@ -217,7 +222,7 @@ void mutex_unlock(struct mutex *m) { (void)m; }
 static bool g_trusted = true;
 bool cred_use(uint32_t priv, const char *what, const char *on)
 {
-    CHECK(priv == PRIV_SYS_ADMIN && what && on && (strncmp(on, "vd", 2) == 0 || loop_index(on) >= 0));
+    CHECK(priv == PRIV_SYS_ADMIN && what && on && (strncmp(on, "vd", 2) == 0 || loop_whole(on) >= 0));
     return g_trusted;
 }
 int copy_to_user(uint64_t to, const void *from, size_t n)
@@ -349,7 +354,7 @@ static void settled(void)
     for (unsigned i = 0; i < 3; i++) {
         char name[16];
         snprintf(name, sizeof(name), "loop%u", i);
-        bool disk = i == 1 && g_loop_disk && g_disks[DISKS - 1].registered;
+        bool disk = i == 1 && g_loop_disk && !g_loop_part && g_disks[DISKS - 1].registered;
         CHECK((node_named(name) != NULL) == (g_kept[i] || disk));
         disks += g_kept[i] && !disk;
     }
@@ -582,14 +587,22 @@ static void test_loops(void)
     CHECK(open_it(&ro, "loop1", COSMO_O_RDONLY) == 0 && g_opens[1] == 3);
     close_it(&ro), close_it(&ro), close_it(&o);
     CHECK(g_opens[1] == 0);
-    g_kept[1] = g_kept[2] = g_loop_disk = false;
+    /* An open partition is an open file of the loop device's, which stays for it. */
+    g_loop_part = true;
+    come(DISKS - 1);
+    settled();
+    CHECK(open_it(&o, "loop1p1", COSMO_O_RDONLY) == 0 && g_opens[1] == 1 && g_disks[DISKS - 1].refs == 2);
+    close_it(&o);
+    CHECK(g_opens[1] == 0 && g_disks[DISKS - 1].refs == 1);
+    go(DISKS - 1);
+    g_kept[1] = g_kept[2] = g_loop_disk = g_loop_part = false;
     settled();
 }
 
 static void test_nothing_kept(void)
 {
     all_go();
-    CHECK(g_nodes == NULL && g_live == 5);   /* the five names there were */
+    CHECK(g_nodes == NULL && g_live == 6);   /* the six names there were */
     for (unsigned i = 0; i < DISKS; i++)
         CHECK(g_disks[i].refs == 0);
 }

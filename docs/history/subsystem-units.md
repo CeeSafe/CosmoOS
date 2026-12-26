@@ -5302,3 +5302,11 @@ See the [history index](README.md).
   - `lockup-hard` plays an episode again whose one sample a host held up (Hyper-V).
   - `tools/review-fixes-probe.py` undoes the fixes one by one.
   - Backlog SEC-26, DRV-40, MEM-19, TEST-40. Report: `docs/audit/2026-12-26-review-kernel-report.md`.
+- **What a review found in drivers, file systems and tools** (2026-12-26, `review-storage`):
+  - `virtio_scsi`: a full ring, small rings, a lost REPORT LUNS, removal while a partition
+    table is read, clocks that differ. Loop devices and their partitions. Raw sockets.
+    Cloud metadata in chunks. Mice whose reports are described in turns. The unverified
+    loader is not signed.
+  - `tools/review-fixes-probe.py` undoes them one by one; `tools/cc-devnull-probe.py`; three
+    probes read the test's own verdict.
+  - Backlog DRV-41, BLK-14, NET-40, BOOT-18, USR-19. Report: `docs/audit/2026-12-26-review-storage-report.md`.

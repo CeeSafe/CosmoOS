@@ -142,7 +142,7 @@ kernel is to put a different loader on the ESP, which is what Secure Boot
 closes, on a machine where it is on (below).
 `$(OUT)/boot/noverify/` holds such a loader in every tree for `make
 test-security`; it is never put in an image unless the build says
-`VERIFY_BOOT=0`.
+`VERIFY_BOOT=0`. Neither is ever signed for Secure Boot.
 
 **Where the root is.** The installed disk's root partition is chosen by
 the installer, after the build, but the command line naming it is signed

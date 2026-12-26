@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prove the faults that the review of pull requests 704 to 726 found, each by its test
-(docs/audit/2026-12-26-review-kernel-report.md).
+(docs/audit/2026-12-26-review-kernel-report.md and -storage-).
 
     review-fixes-probe.py [--old] [--only NAME[,NAME...]] [--arch x86_64|aarch64] [--tree REV]
 
@@ -42,6 +42,58 @@ FAULTS = {
         "drivers/acpi/smbios.cee",
         "    let pa = NOTED;\n",
         "    let pa = entryAddress(Ptr.toBorrow(bootinfo_get()).firmware_system_table);\n")]),
+    "scsi-ring": ("test_virtio_scsi", [(
+        "drivers/virtio/virtio_scsi.cee",
+        "    if (!out && !w.dead) {\n",
+        "    if (false) {\n")]),
+    "scsi-segments": ("test_virtio_scsi", [(
+        "drivers/virtio/virtio_scsi.cee",
+        "    h.segments = if (h.segments > ring - 2) ring - 2 else h.segments;\n",
+        "")]),
+    "scsi-lost-report": ("test_virtio_scsi", [(
+        "drivers/virtio/virtio_scsi.cee",
+        "        if (!unknown(h) && hasDisk(h, target)) {\n",
+        "        if (false) {\n")]),
+    "scsi-clock": ("test_virtio_scsi", [(
+        "drivers/virtio/virtio_scsi.cee",
+        "v.again && clock_since_ns(s.since) < AGAIN_NS",
+        "v.again && clock_now_ns().wrappingSub(s.since) < AGAIN_NS")]),
+    "scsi-remove": ("test_virtio_scsi", [(
+        "drivers/virtio/virtio_scsi.cee",
+        "            answerOut(h);\n        }\n        failWaiting(h, 0 as *mut Disk);\n    }\n    if (!h.worker.isNull()) {\n"
+        "        let _ = unsafe { thread_join(h.worker) };\n    }\n    unsafe {\n",
+        "        }\n    }\n    if (!h.worker.isNull()) {\n        let _ = unsafe { thread_join(h.worker) };\n    }\n"
+        "    unsafe {\n        if (!h.slots.isNull()) {\n            answerOut(h);\n        }\n"
+        "        failWaiting(h, 0 as *mut Disk);\n")]),
+    "loop-unmount": ("test_loopdev", [(
+        "kernel-services/vfs/loopdev.cee",
+        "    let i = wholeOf(borrow Ptr.toBorrow(bd",
+        "    let i = indexOf(borrow Ptr.toBorrow(bd")]),
+    "loop-open": ("test_disknodes", [(
+        "kernel-services/vfs/disknodes.cee",
+        "    if (of >= 0) {\n",
+        "    if (false && of >= 0) {\n")]),
+    "chunks": ("test_metadata", [(
+        "userland/system/metadata.cee",
+        "        return chunksEnd(b[h.body..]);\n",
+        "        return length >= h.body + 5 && b[length - 5..] == \"0\\r\\n\\r\\n\".bytes();\n")]),
+    "raw-broadcast": ("test_socket", [(
+        "kernel-services/network/socket.cee",
+        "        let named = !to.isNull() || raw_get_name(",
+        "        let named = !to.isNull() || false && raw_get_name(")]),
+    "raw-protocol": ("test_socket", [(
+        "kernel-services/network/socket.cee",
+        "            else if (b.family == AF_INET6) IPPROTO_ICMPV6 as i64\n",
+        "")]),
+    "mouse-turns": ("test_usb_hid", [(
+        "drivers/usb/usb_hid.cee",
+        "                if (g.id == out.id) {\n",
+        "                if (g.id != out.id && (out.x.size == 0 || out.y.size == 0)) {\n                    out = emptyLayout(g.id);\n"
+        "                }\n                if (g.id == out.id) {\n")]),
+    "iso-link": ("test_iso", [(
+        "kernel-services/filesystem/iso/iso.cee",
+        "        if (text.b.isNull() || text.bad || length == 0) {\n            kfree(list as *mut void);\n",
+        "        if (text.b.isNull() || text.bad || length == 0) {\n")]),
     "fork-tables": ("boot", r"^SELFTEST: vm-populate\s+\.\.\. FAIL: a fork sets page tables aside", [(
         "kernel/memory/spacelook.cee",
         "    return truncate<u32>(if (n < has) n else has);\n",
@@ -95,21 +147,27 @@ def main() -> int:
                    stdout=subprocess.DEVNULL)
     good = True
     try:
-        for name in names:
-            test, *failure, edits = FAULTS[name]
+        while names:
+            # The CeeSafe sources are translated all at once, so faults with different tests are undone together.
+            tests = [FAULTS[n][0] for n in names]
+            these = [n for i, n in enumerate(names) if tests[i] not in tests[:i]] if a.old else names
+            names = [n for n in names if n not in these]
             before = {}
-            for path, is_, was in edits if a.old else []:
-                text = (tree / path).read_text()
-                if text.count(is_) != 1:
-                    sys.exit(f"{path} has changed: the probe no longer knows how to undo {name}")
-                before.setdefault(path, text)
-                (tree / path).write_text(text.replace(is_, was))
-            passed = boot(tree, work, name, a.arch, failure[0]) if test == "boot" else host(tree, work, name, test)
+            for name in these if a.old else []:
+                for path, is_, was in FAULTS[name][-1]:
+                    text = (tree / path).read_text()
+                    if text.count(is_) != 1:
+                        sys.exit(f"{path} has changed: the probe no longer knows how to undo {name}")
+                    before.setdefault(path, text)
+                    (tree / path).write_text(text.replace(is_, was))
+            for name in these:
+                test, *failure, _ = FAULTS[name]
+                passed = boot(tree, work, name, a.arch, failure[0]) if test == "boot" else host(tree, work, name, test)
+                good = good and passed != a.old
+                print(f"PROBE: {'PASS' if passed != a.old else 'FAIL'} {name} mode={mode}: "
+                      f"{test} {'passes' if passed else 'fails'} ({work})", flush=True)
             for path, text in before.items():
                 (tree / path).write_text(text)
-            good = good and passed != a.old
-            print(f"PROBE: {'PASS' if passed != a.old else 'FAIL'} {name} mode={mode}: "
-                  f"{test} {'passes' if passed else 'fails'} ({work})", flush=True)
         return 0 if good else 1
     finally:
         subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree)])

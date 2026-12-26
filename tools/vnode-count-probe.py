@@ -62,9 +62,9 @@ def main() -> int:
         slow(tree, a.old)
         make = "gmake" if sys.platform == "darwin" else "make"
         with (work / "run.log").open("w") as log:
-            subprocess.run([make, "-C", str(tree), "-j4", f"ARCH={a.arch}", "BUILD=debug", f"QEMU_SMP={a.smp}",
-                            f"PORTS_CACHE={ROOT / '.cache' / 'ports'}", "test"], stdin=subprocess.DEVNULL, stdout=log,
-                           stderr=subprocess.STDOUT, timeout=3600)
+            rc = subprocess.run([make, "-C", str(tree), "-j4", f"ARCH={a.arch}", "BUILD=debug", f"QEMU_SMP={a.smp}",
+                                 f"PORTS_CACHE={ROOT / '.cache' / 'ports'}", "test"], stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, timeout=3600).returncode
         boot = tree / "out" / f"{a.arch}-debug" / "boot-test.log"
         if boot.exists():
             shutil.copy(boot, work)
@@ -73,8 +73,10 @@ def main() -> int:
         failed = re.findall(r"^SELFTEST: (\S+)\s+\.\.\. FAIL(.*)$", said, re.M)
         test = "cosmofs-replay"
         ok = [f[0] for f in failed] == [test] and "vnodes0" in failed[0][1] if a.old else (
-            test in passed and not failed)
-        seen = "; ".join(" ".join(f).strip() for f in failed) or f"{len(passed)} self-tests passed (see {work})"
+            test in passed and not failed and rc == 0)
+        # The failures wanted are those of a run that went to its end: a panic or a timeout beside them is another fault.
+        ok = ok and (not a.old or f"SELFTEST: FAIL (1 of " in said)
+        seen = "; ".join(" ".join(f).strip() for f in failed) or f"{len(passed)} self-tests passed, make said {rc}"
         print(f"PROBE: {'PASS' if ok else 'FAIL'} arch={a.arch} mode={mode} smp={a.smp}: {seen} ({work})")
         return 0 if ok else 1
     finally:

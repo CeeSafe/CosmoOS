@@ -216,14 +216,20 @@ WRITE and SYNCHRONIZE CACHE. One request queue and 64 slots serve all its disks.
 - **Disks come and go.** An event of the host's (`HOTPLUG`, `CHANGE`), or a unit
   attention that says that the units changed, has the worker look at every target
   again. A target that does not answer keeps its disks; one that has another
-  serial number is another disk. A disk that is gone is unregistered at once, and
+  serial number is another disk, and one whose list of units gets lost (any failure of
+  REPORT LUNS but "no such command") keeps those it has. A disk that is gone is unregistered at once, and
   let go when the device has answered everything it had of it.
 - **No request is given up.** The block layer logs one that takes long; there is
   no timeout handler, because the hypervisor answers every request in the end,
   and a reset would fail the requests of every disk of the host.
-- **Remove:** the worker stopped, the disks unregistered, the timer closed, the
-  device reset, the queues freed (no callback after that), and what was out
-  answered with `-ENODEV`.
+- **A full ring.** What does not fit goes back to the head of the list, and the next
+  completion sends it. Where none is out any more, the last ones came in between, and
+  the timer does. No request is larger than the ring: a disk's `max_segments` is at most
+  the ring's descriptors less two.
+- **Remove:** the device reset first, and what was out or waiting answered with
+  `-ENODEV`, because the worker may be reading a new disk's partition table, which a
+  device that has stopped answering would never let it finish. Then the worker stopped,
+  the disks unregistered, the timer closed and the queues freed.
 
 **virtio_rng** (`virtio_rng.cee`, written in CeeSafe since roadmap 2.0 SA4;
 `drivers/ceesafe/README.md`): no features; one queue; a 64-byte DMA

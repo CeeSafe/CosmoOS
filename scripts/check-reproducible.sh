@@ -36,7 +36,7 @@ chmod +x "$noceesafec/ceesafec"
 # files there, and need not come out the same.
 for t in "$a" "$b"; do
     if [ "$t" = "$a" ]; then tree=$root; ceesafec=${CEESAFEC:-}; path=$PATH; else tree=$src; ceesafec=$noceesafec/ceesafec; path=$noceesafec:$PATH; fi
-    PATH=$path CEESAFEC=$ceesafec ${MAKE:-make} -C "$tree" ARCH="$arch" BUILD="$build" OUT="$t" BB_DIR="$t/busybox" DB_DIR="$t/dropbear" OSSH_DIR="$t/openssh" MBEDTLS_DIR="$t/mbedtls" TCC_DIR="$t/tcc" \
+    PATH=$path CEESAFEC=$ceesafec ${MAKE:-make} -C "$tree" ARCH="$arch" BUILD="$build" OUT="$t" BB_DIR="$t/busybox" DB_DIR="$t/dropbear" OSSH_DIR="$t/openssh" MBEDTLS_DIR="$t/mbedtls" TCC_DIR="$t/tcc" GMAKE_DIR="$t/make" \
         ZLIB_DIR="$t/zlib" NC_DIR="$t/ncurses" NANO_DIR="$t/nano" CURL_DIR="$t/curl" GIT_DIR_="$t/git" OSSH_PKG_DIR="$t/openssh-pkg" CEESSH_DIR="$t/ceessh" \
         LIBEVENT_DIR="$t/libevent" TMUX_DIR="$t/tmux" SQLITE_DIR="$t/sqlite" VALKEY_DIR="$t/valkey" \
         OPENSSL_DIR="$t/openssl" CP_DIR="$t/python" \

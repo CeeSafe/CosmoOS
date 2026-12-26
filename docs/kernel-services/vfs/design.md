@@ -645,7 +645,8 @@ file back and goes on. For the same reason a loop device cannot be swapped to
 **Going away.** `LOOP_CLR_FD` on a disk that is mounted, or that somebody else has
 open, makes it go when neither is so any more, and so does `LO_FLAGS_AUTOCLEAR`,
 which `mount -o loop` sets: the unmount (`loop_unused`) and the last close
-(`loop_opened`) look. While the file is a disk it is open, so its own filesystem
+(`loop_opened`) look. A partition of it that is mounted or open counts as the disk
+itself (`loop_whole`). While the file is a disk it is open, so its own filesystem
 is busy. A file cut short under its disk gives `-EIO` where it ends.
 
 **What differs from Linux.** A file too small for one sector is `-EINVAL`, not a disk

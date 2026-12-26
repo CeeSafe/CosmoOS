@@ -393,7 +393,8 @@ bits of motion and no wheel, and mice have had more for as long as there has
 been USB, so the driver reads the report descriptor (HID 1.11 6.2.2) and finds
 in the mouse's application collection the first report with motion both ways:
 where its eight buttons, its X and Y and its wheel are, of any width at any
-bit, and the report's number when the device numbers its reports. Everything
+bit, and the report's number when the device numbers its reports. The fields of
+two reports may be described in turns, so each is read for by itself. Everything
 else in the descriptor only counts towards where those are and how long the
 longest report is. It is untrusted input: a descriptor that does not walk to
 its end, nests more than four deep, or has a report of more than 256 bytes or

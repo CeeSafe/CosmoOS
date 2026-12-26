@@ -152,48 +152,97 @@ fn headOf(b: Slice<u8>) -> Head {
     }
 }
 
+/// What a chunk says of itself: its bytes, 0 for the last one, and where they begin; 0 when the line is not all there, or
+/// is none.
+struct Chunk {
+    size: usize;
+    from: usize;
+}
+
+fn chunkAt(b: Slice<u8>, start: usize) -> Chunk {
+    var at = start;
+    var n: usize = 0;
+    var digits: u32 = 0;
+    while (at < b.length && digits < 8) {
+        let c = lower(b[at]);
+        let v: u32 = if (c >= '0' as u8 && c <= '9' as u8) (c - '0' as u8) as u32
+            else if (c >= 'a' as u8 && c <= 'f' as u8) (c - 'a' as u8 + 10) as u32
+            else 16;
+        if (v == 16) {
+            break;
+        }
+        n = n * 16 + v as usize;
+        digits += 1;
+        at += 1;
+    }
+    while (at < b.length && b[at] != 10) {
+        at += 1; // what a chunk says of itself beside its size
+    }
+    return Chunk { size: n, from: if (digits == 0 || at == b.length) 0 else at + 1 };
+}
+
+/// Past the line end that follows a chunk's bytes at `at`.
+fn pastEnd(b: Slice<u8>, start: usize) -> usize {
+    var at = start;
+    while (at < b.length && at < start + 2 && (b[at] == 13 || b[at] == 10)) {
+        at += 1;
+    }
+    return at;
+}
+
 /// The body `b`, which came in chunks, moved together at its start: its length, -EIO when the last chunk is not there.
 fn unchunk(b: SliceMut<u8>) -> i64 {
     var at: usize = 0;
     var out: usize = 0;
     loop {
-        var n: usize = 0;
-        var digits: u32 = 0;
-        while (at < b.length && digits < 8) {
-            let c = lower(b[at]);
-            let v: u32 = if (c >= '0' as u8 && c <= '9' as u8) (c - '0' as u8) as u32
-                else if (c >= 'a' as u8 && c <= 'f' as u8) (c - 'a' as u8 + 10) as u32
-                else 16;
-            if (v == 16) {
-                break;
-            }
-            n = n * 16 + v as usize;
-            digits += 1;
-            at += 1;
-        }
-        while (at < b.length && b[at] != 10) {
-            at += 1; // what a chunk says of itself beside its size
-        }
-        at += 1;
-        if (digits == 0 || at > b.length) {
+        let c = chunkAt(b[..], at);
+        if (c.from == 0) {
             return -EIO as i64;
         }
-        if (n == 0) {
+        if (c.size == 0) {
             return truncate<i64>(out);
         }
-        if (n > b.length - at) {
+        if (c.size > b.length - c.from) {
             return -EIO as i64;
         }
-        for (i in 0..n) {
-            b[out + i] = b[at + i];
+        for (i in 0..c.size) {
+            b[out + i] = b[c.from + i];
         }
-        out += n;
-        at += n;
-        // The chunk's own line end.
-        while (at < b.length && (b[at] == 13 || b[at] == 10)) {
-            at += 1;
+        out += c.size;
+        at = pastEnd(b[..], c.from + c.size);
+    }
+}
+
+/// Whether the chunks in `b` are all there: the last one, and the empty line after what may follow it. The bytes of a
+/// chunk may look like that end, so it is not looked for but walked to.
+fn chunksEnd(b: Slice<u8>) -> bool {
+    var at: usize = 0;
+    loop {
+        let c = chunkAt(b, at);
+        if (c.from == 0) {
+            return false;
+        }
+        at = c.from;
+        if (c.size == 0) {
+            break;
+        }
+        if (c.size >= b.length - at) {
+            return false;
+        }
+        at = pastEnd(b, at + c.size);
+    }
+    var line: usize = 0; // the bytes of this one
+    for (i in at..b.length) {
+        if (b[i] == 10) {
+            if (line == 0) {
+                return true;
+            }
+            line = 0;
+        } else if (b[i] != 13) {
+            line += 1;
         }
     }
+    return false;
 }
 
 /// Whether the `length` bytes at `reply` are a whole answer already, so that the connection's end need not be waited for.
@@ -206,7 +255,7 @@ unsafe fn whole(reply: *u8, length: usize) -> bool {
         return false;
     }
     if (h.chunked) {
-        return length >= h.body + 5 && b[length - 5..] == "0\r\n\r\n".bytes();
+        return chunksEnd(b[h.body..]);
     }
     return h.length != NO_LENGTH && (length - h.body) as u64 >= h.length;
 }

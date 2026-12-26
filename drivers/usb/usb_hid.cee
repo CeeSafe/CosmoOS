@@ -163,8 +163,28 @@ fn usageOf(l: borrow Locals, page: u32, i: u32) -> u32 {
 }
 
 /// The first report of a mouse's (or a pointer's) that has motion both ways, or null when there is none, or when the
-/// descriptor does not walk, nests more than this keeps, or has a report longer than this driver takes.
+/// descriptor does not walk, nests more than this keeps, or has a report longer than this driver takes. The fields of one
+/// report may stand between those of another, so each report that has a field of a mouse's is read for by itself.
 fn layoutOf(d: Slice<u8>) -> Layout? {
+    var id: u32 = 0;
+    while (id < 256) {
+        var next: u32 = 256;
+        match (reportOf(d, truncate<u8>(id), mut next)) {
+            null => { return null; }
+            Some(one) => {
+                if (one.x.size != 0 && one.y.size != 0) {
+                    return one;
+                }
+            }
+        }
+        id = next;
+    }
+    return null;
+}
+
+/// What report `id` of a mouse's holds, and in `next` the lowest number above it of a report with such a field; null as
+/// layoutOf says.
+fn reportOf(d: Slice<u8>, id: u8, next: borrow mut u32) -> Layout? {
     var g = Globals { page: 0, size: 0, count: 0, id: 0 };
     var stack: [Globals; 4] = [Globals { page: 0, size: 0, count: 0, id: 0 }; 4];
     var stacked: usize = 0;
@@ -174,7 +194,7 @@ fn layoutOf(d: Slice<u8>) -> Layout? {
     var reports: usize = 0;
     var depth: u32 = 0;
     var inside = false; // in a mouse's application collection
-    var out = emptyLayout(0);
+    var out = emptyLayout(id);
     var off: usize = 0;
     while (off < d.length) {
         let b = d[off];
@@ -257,8 +277,8 @@ fn layoutOf(d: Slice<u8>) -> Layout? {
             }
             let wanted = inside && (v & INPUT_CONSTANT) == 0 && (v & INPUT_VARIABLE) != 0;
             if (wanted && g.size >= 1 && g.size <= 32) {
-                if (g.id != out.id && (out.x.size == 0 || out.y.size == 0)) {
-                    out = emptyLayout(g.id); // the report before had no motion
+                if (g.id > id && (g.id as u32) < next) {
+                    next = g.id as u32;
                 }
                 if (g.id == out.id) {
                     for (i in 0..g.count) {
@@ -276,9 +296,6 @@ fn layoutOf(d: Slice<u8>) -> Layout? {
         } else if (tag == 0x90 || tag == 0xb0) {
             l = NO_LOCALS; // an output or a feature: other reports than these
         }
-    }
-    if (out.x.size == 0 || out.y.size == 0) {
-        return null;
     }
     for (r in 0..reports) {
         let bytes = (bits[r] + 7) / 8;
