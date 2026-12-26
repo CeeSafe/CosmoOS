@@ -53,11 +53,13 @@ one longer than `USB_CONFIG_MAX` is refused, not truncated; a
 `bMaxPacketSize0` that is not valid for the speed is refused; a CSW with
 the wrong length, signature or tag fails the exchange and runs the
 reset recovery. Interfaces and endpoints beyond the static limits are
-dropped and counted.
+dropped and counted. A network function's own descriptors and the string with its
+address are walked with every length checked again.
 
 Check: `usb-enum` checks the parsed descriptors against each other and
 the raw length; the descriptor parser's refusals are exercised by the
-host fuzz target (`fuzz/usb_desc`).
+host fuzz target (`fuzz/usb_desc`). `test_usb_ether` damages an adapter's
+descriptors and its address at random and probes each.
 
 **U6. One command in flight; a command that never completes ends the
 controller.** Commands are serialised by a mutex and waited for with a
@@ -148,6 +150,14 @@ Check: review (`xhci_gone`); the shape is exercised by every
 `hid-unplug` and `usb-hub-unplug` teardown, where `remove` cancels and
 frees immediately afterwards. `-EIO`: `xhci-cancel-ack` (quarantine
 case) and `usb-sync-quarantine`.
+
+**U15. A frame on a network adapter's bulk pipe ends with a packet shorter
+than the endpoint's.** Without one the device joins the next frame to it. A
+frame of a whole number of packets goes with a zero byte after it.
+
+Check: `test_usb_ether` refuses a transfer of whole packets, with frames of
+every length; `QEMU_NIC=usb make test` runs the network suite over a device
+that joins them.
 
 **U11. A transfer's buffer is memory the controller can reach.** Every
 buffer handed to `usb_control_msg`, `usb_bulk_msg` or `usb_submit` is

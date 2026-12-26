@@ -74,6 +74,11 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 
 ## Networking
 
+- A USB network adapter works when it speaks USB's standard Ethernet class,
+  CDC-ECM, in one of its configurations, on a USB 3 (xHCI) port. Adapters built
+  on Realtek's RTL8153, which are most of the gigabit ones, are made that way;
+  none has been tried yet (backlog DRV-30). Adapters that offer only the newer
+  CDC-NCM or their maker's own protocol, and Wi-Fi sticks, do not work.
 - **`wget`'s certificate authorities are fixed** in the image
   (`/etc/ssl/certs/ca-certificates.crt`, as built); nothing updates them,
   and there is no certificate revocation check

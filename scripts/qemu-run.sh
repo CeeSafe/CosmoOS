@@ -173,9 +173,10 @@ if [ -n "${QEMU_ASID:-}" ]; then
 fi
 # The NICs (docs/drivers/e1000e/api.md). QEMU_NIC: both (default: virtio-net
 # on n0 as eth0 and an Intel 82574L on its own backend as eth1), virtio (as
-# before the e1000e driver), or e1000e, igb or vmxnet3 (that NIC, Intel's
-# 82574L or 82576 or VMware's, alone, on n0, so it is eth0 and the default
-# interface and the whole network suite runs over it). Port forwards and the pcap filter are on n0 whichever device it is.
+# before the e1000e driver), or e1000e, igb, vmxnet3 or usb (that NIC, Intel's
+# 82574L or 82576, VMware's or a USB adapter on the xHCI controller, alone, on
+# n0, so it is eth0 and the default interface and the whole network suite runs
+# over it). Port forwards and the pcap filter are on n0 whichever device it is.
 # QEMU_VNET_OPTS is appended to the virtio-net device's options
 # (",disable-modern=on": a legacy-only device, registers in an I/O BAR;
 # x86-64's make test-smp2).
@@ -186,6 +187,7 @@ virtio) nic_devs="-netdev $netdev -device $vnet" ;;
 e1000e) nic_devs="-netdev $netdev -device e1000e,netdev=n0,mac=52:54:00:c0:5f:06" ;;
 vmxnet3) nic_devs="-netdev $netdev -device vmxnet3,netdev=n0,mac=52:54:00:c0:5f:07" ;;
 igb) nic_devs="-netdev $netdev -device igb,netdev=n0,mac=52:54:00:c0:5f:08" ;;
+usb) nic_devs="-netdev $netdev" ;;   # the device is with the other USB ones below
 *) nic_devs="-netdev $netdev -device $vnet -netdev user,id=n1,ipv4=on,ipv6=on -device e1000e,netdev=n1,mac=52:54:00:c0:5f:06" ;;
 esac
 # USB (docs/drivers/usb/api.md): an xHCI controller with a mass-storage
@@ -216,6 +218,9 @@ if [ "$usb" != "0" ]; then
     hub) usb_devs="$usb_devs -device usb-hub,id=hub0,bus=xhci0.0,port=2 -device usb-kbd,bus=xhci0.0,port=2.1" ;;
     *)   usb_devs="$usb_devs -device usb-kbd,bus=xhci0.0,port=3" ;;
     esac
+    if [ "$nic" = usb ]; then
+        usb_devs="$usb_devs -device usb-net,bus=xhci0.0,port=4,netdev=n0,mac=52:54:00:c0:5f:09"
+    fi
 fi
 # QMP, so the boot test can inject key events (input-send-event). Nothing
 # else uses it, and without QEMU_QMP the socket is not created at all.

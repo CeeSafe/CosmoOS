@@ -1,8 +1,9 @@
 # USB host stack: API
 
-Two modules and one header. A class driver sees `drivers/include/drivers/usb.h`
-and nothing of the controller; the kernel sees only the `usb` bus and the
-block device the storage driver registers.
+Five modules and one header. A class driver sees `drivers/include/drivers/usb.h`
+and nothing of the controller; the kernel sees only the `usb` bus, the
+block device the storage driver registers and the network interface the
+adapters' driver registers.
 
 ## Binding
 
@@ -12,11 +13,13 @@ block device the storage driver registers.
 | Module `usb_storage` | `modules/usb_storage.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
 | Module `usb_hid` | `modules/usb_hid.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
 | Module `usb_hub` | `modules/usb_hub.ko`, `MODULE_CAP_DRIVER`, depends on `xhci` |
+| Module `usb_ether` | `modules/usb_ether.ko`, `MODULE_CAP_DRIVER`, depends on `xhci`; CeeSafe (`usb_ether.cee` with the device API, `drivers/ceesafe/usb.cee`) |
 | Controller | bus `pci`, class `0c/03` (serial bus, USB) with programming interface `0x30` checked in probe; UHCI/OHCI/EHCI functions are refused `-ENODEV` (the model logs `probe failed`) |
 | Devices | bus `usb`, one `struct usb_device` per attached device, named `usb<controller>-<port>` on a root port (`usb0-1`) and `<hub>.<port>` below one (`usb0-6.1`); `parent` = the controller's PCI device, or the hub |
 | Class driver | `struct usb_driver` with a `struct usb_id` table: `USB_ID_CLASS` matches an interface's class/subclass/protocol, `USB_ID_VENDOR` the device's `idVendor`/`idProduct` |
 | Storage | interface `08/06/50`; registers a `struct blkdev` under the prefix `sd` (`sda`), `dev` = the controller |
 | Keyboard | interface `03/01/01` (HID, boot protocol, keyboard); no device of its own -- characters go to the console tty through `tty_input`. A HID interface with another subclass is refused with a line |
+| Network adapter | interface `02/06/00` (CDC Ethernet); registers a `struct netif` named the first free `ethN`, configured like any other |
 | Hub | interface `09/00/xx`; enumerates the devices on its ports as children of itself |
 | Interrupt | one MSI-X vector (entry 0) on CPU 0; single-message MSI when the function has no MSI-X; no INTx |
 
@@ -111,6 +114,10 @@ count devices enumerated and `usb_device` releases run, for the tests.
 [ INFO] usb-storage: usb0-1: sda removed (N exchanges, N failures, N recoveries)
 [ WARN] usb-storage: sda: command timed out in phase P; resetting
 [ WARN] usb: usb0-1: bulk transfer on ep 0x81 timed out
+[ INFO] usb: usb0-4: configuration 2 of 2, the first of a standard class
+[ INFO] usb_ether: usb0-4 is eth0, MAC 40:54:00:c0:5f:09, 64-byte packets
+[ INFO] usb_ether: eth0: link up
+[ INFO] usb_ether: eth0 removed
 [ERROR] usb: usb0-1: <enumeration step>: <errno>
 [ERROR] xhci0: command type T did not complete in 1000 ms; the controller is dead
 ```
@@ -148,6 +155,12 @@ boot test does not require the device lines). QEMU attaches the disk to
 a USB3 port, so it enumerates at super speed with 1024-byte bulk
 packets; a `usb-storage` on a USB2-only controller would be high speed
 with 512.
+
+`QEMU_NIC=usb` gives the machine a `usb-net` on port 4 of the controller
+as its only network adapter, so that the whole network suite runs over
+it. It is a full-speed device (64-byte packets) with RNDIS as its first
+configuration and CDC Ethernet as its second, and it never says anything
+about its link.
 
 ## Kernel exports added for these modules
 

@@ -208,6 +208,7 @@ works.
   nothing, and `hid-keyboard` skips.
 - `QEMU_USB=nec gmake test`: the `nec-usb-xhci` model (NEC uPD720200)
   instead of `qemu-xhci`; two device models catch what one does not.
+- `QEMU_NIC=usb gmake test`: the network over a USB adapter (below).
 - `ARCH=aarch64`: xHCI on `virt`'s PCI behind the SMMU; the same device
   enumerates the same way; `usb-enum`, `usb-storage`, `usb-unplug` and
   the fault attribution pass with the same figures.
@@ -216,10 +217,12 @@ works.
 - `QEMU_SMP=1`, release, `test-crash`, `analyze`, `reproducible`: the
   usual chain.
 - `gmake host-test`: `test_usbdesc` holds the configuration parser
-  (`drivers/usb/usb_desc.cee`) to the C it replaced: the same FNV-1a
-  digest (`0x7758cfbcf4bd5d6d`) over 20,000 seeded configurations of
-  every field it records, its drop count and its return; and QEMU's
-  mass-storage configuration. `USBDESC_BENCH=1` times it alone.
+  (`drivers/usb/usb_desc.cee`) to a digest over 20,000 seeded
+  configurations of every field it records, its drop count and its
+  return. The C it replaced gave `0x7758cfbcf4bd5d6d`, and so did it until
+  it began to record an interface's first setting with endpoints where
+  setting 0 has none; 12 of the 20,000 differ, each in such an interface.
+  And QEMU's mass-storage configuration, and settings in every order. `USBDESC_BENCH=1` times it alone.
 - `gmake fuzz`: `fuzz_usb_desc` runs the configuration parser
   (`drivers/usb/usb_desc.cee`'s C, the same object the module links) on the
   host under ASan/UBSan against the input as a configuration descriptor:
@@ -375,7 +378,31 @@ commands as 64 KiB pieces, one after another. `max_sectors` is now
 match, and the syscall bounce 260 KiB; one 256 KiB command is one
 contiguous buffer, at most five TRBs in its TD.
 
+## Network adapters
+
+`QEMU_NIC=usb make test` gives the machine QEMU's `usb-net` as its only
+adapter: the configuration is its second, the function's data interface is
+used in its second setting, DHCP gives `eth0` its address over it, and the
+network self-tests, the host's harness and the Linux programs' run over it.
+The device is full speed, so it also runs EP0's size update.
+
+`test_usb_ether` (host, with the sanitizers) runs the driver as the module is
+built, with the core's `usb_config.cee` and `usb_desc.cee`, over a simulated
+device that refuses what a real one could not work with: a request submitted
+twice or on a halted endpoint, a pipe of a setting that is not selected, a
+frame that no short packet ends. Its fourteen tests are the choice of a
+configuration, three kinds of adapter, frames of every length around every
+request, frames that are none, a full queue, the link said early, late, again
+and in two packets, halted endpoints and one that halts for good, a device
+that stops taking frames, a pull with transfers on every pipe, a controller
+that gives nothing back, every way probe can fail with nothing left behind,
+what a device may leave out, and descriptors damaged at random.
+
 ## Not covered
+
+- **A real network adapter.** QEMU's says nothing of its link, never halts an
+  endpoint and is slower than any on the market; the simulated device was
+  written from the same specification as the driver.
 
 - The controller's own reaction to a physical detach: the harness runs
   `-monitor none`, so `usb-unplug` drives the driver's detach function
@@ -403,10 +430,7 @@ contiguous buffer, at most five TRBs in its TD.
   once and an over-current report is a warning.
 - A HID device that refuses the boot protocol, and every non-keyboard
   HID device: refused with a line, by review.
-- Isochronous endpoints, full- and low-speed devices on a *root* port
-  (QEMU attaches the disk to a USB3 port and the hub takes the
-  full-speed path; the EP0 size update path for full speed is written to
-  the specification and untested), 32-bit-DMA controllers (`AC64` = 0;
+- Isochronous endpoints, low-speed devices on a *root* port, 32-bit-DMA controllers (`AC64` = 0;
   the mask is set, the allocator honours it, no model to try it on),
   scratchpad buffers (both QEMU models ask for none: the code path is
   written and untested).

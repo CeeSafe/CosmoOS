@@ -7,8 +7,11 @@
  * lengths that are short, run past the end, leave a trailing byte or
  * disagree with the header. Every result is a line: the return, the drop
  * count and everything the decoder recorded; the lines' FNV-1a digest is
- * recorded below. The C gave it (2026-11-01), and the CeeSafe that
- * replaced it gives the same. USBDESC_DUMP=1 prints the lines;
+ * recorded below. The C gave 0x7758cfbcf4bd5d6d (2026-11-01), and so did the
+ * CeeSafe that replaced it, until the decoder began to record an interface's
+ * first setting with endpoints where setting 0 has none (2026-12-23): 12 of
+ * the 20,000 differ, each in such an interface or its endpoints dropped past
+ * the limit. USBDESC_DUMP=1 prints the lines;
  * USBDESC_BENCH=1 times the decoder. ASan and UBSan.
  */
 
@@ -25,8 +28,7 @@
 
 #define ROUNDS 20000
 #define SEED 0xC05F5FA2026B0005ull
-/* The digest of the C decoder (usb_desc.c, 2026-11-01). */
-#define USBDESC_DIGEST 0x7758cfbcf4bd5d6dull
+#define USBDESC_DIGEST 0xcd07daa8fe22fec6ull
 
 static uint64_t g_rng;
 static uint64_t g_digest;
@@ -184,6 +186,40 @@ static void test_storage(void)
     EXPECT(usb_parse_config(&u, &dropped) == -EINVAL);
 }
 
+/* A network function's data interface: setting 0 has no endpoints, and the first of the others that has is recorded in
+ * its place. Another interface's settings, and one whose setting 0 has endpoints, change nothing. */
+static void test_setting(void)
+{
+    static struct usb_device u;
+    static const uint8_t cfg[] = {
+        9, USB_DT_CONFIG, 9 + 4 * 9 + 5 * 7 + 3 * 9, 0, 2, 1, 0, 0x80, 50,
+        9, USB_DT_INTERFACE, 0, 0, 1, 0x02, 0x06, 0, 0,
+        7, USB_DT_ENDPOINT, 0x81, 0x03, 16, 0, 32,
+        9, USB_DT_INTERFACE, 0, 1, 1, 0x02, 0x06, 0, 0,
+        7, USB_DT_ENDPOINT, 0x84, 0x03, 16, 0, 32,
+        9, USB_DT_INTERFACE, 1, 0, 0, 0x0a, 0, 0, 0,
+        9, USB_DT_INTERFACE, 1, 1, 0, 0x0a, 0, 0, 0,
+        9, USB_DT_INTERFACE, 1, 2, 2, 0x0a, 0, 0, 0,
+        7, USB_DT_ENDPOINT, 0x82, 0x02, 64, 0, 0,
+        7, USB_DT_ENDPOINT, 0x02, 0x02, 64, 0, 0,
+        9, USB_DT_INTERFACE, 1, 3, 1, 0x0a, 0, 0, 0,
+        7, USB_DT_ENDPOINT, 0x83, 0x02, 64, 0, 0,
+        9, USB_DT_INTERFACE, 2, 1, 1, 0x0a, 0, 0, 0,
+    };
+    memset(&u, 0, sizeof(u));
+    memcpy(u.raw_config, cfg, sizeof(cfg));
+    u.raw_len = sizeof(cfg);
+    unsigned dropped = 1;
+    EXPECT(sizeof(cfg) == cfg[2]);
+    EXPECT(usb_parse_config(&u, &dropped) == 0 && dropped == 0);
+    EXPECT(u.nr_intf == 2);
+    EXPECT(u.intf[0].desc.bAlternateSetting == 0 && u.intf[0].nr_ep == 1);
+    EXPECT(u.intf[0].ep[0].desc.bEndpointAddress == 0x81);
+    EXPECT(u.intf[1].desc.bInterfaceNumber == 1 && u.intf[1].desc.bAlternateSetting == 2 && u.intf[1].nr_ep == 2);
+    EXPECT(u.intf[1].ep[0].desc.bEndpointAddress == 0x82 && u.intf[1].ep[1].desc.bEndpointAddress == 0x02);
+    EXPECT(u.intf[1].udev == &u);
+}
+
 static volatile uint64_t g_sink;
 
 /* USBDESC_BENCH=1: the decoder alone on 2,000 configurations made beforehand (best of 15). */
@@ -219,6 +255,7 @@ static int bench(void)
 static const struct host_test tests[] = {
     { "usb_desc digest", test_digest },
     { "usb_desc storage", test_storage },
+    { "usb_desc setting", test_setting },
 };
 
 int main(void)

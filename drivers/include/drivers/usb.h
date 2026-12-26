@@ -320,4 +320,7 @@ void usb_core_init(void);
  * endpoints past the limits, for the caller to log. */
 int usb_parse_config(struct usb_device *udev, unsigned *dropped);
 
+/* Choose a configuration, read it and parse it (usb_config.cee). */
+int usb_read_config(struct usb_device *udev);
+
 #endif /* DRIVERS_USB_H */

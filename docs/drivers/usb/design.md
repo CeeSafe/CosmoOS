@@ -103,8 +103,8 @@ worker is the only caller, so `hcd->lock` serialises it against remove).
    device may say 8, 16, 32 or 64; if it differs from the assumed value
    `update_ep0` (`Evaluate Context`) fixes the EP0 context before
    anything longer is read.
-4. `GET_DESCRIPTOR(device, 18)`, then `GET_DESCRIPTOR(configuration,
-   9)` for `wTotalLength`, then the whole configuration (at most
+4. `GET_DESCRIPTOR(device, 18)`, then the configuration, chosen as the
+   next section says: `GET_DESCRIPTOR(configuration, 9)` for `wTotalLength`, then the whole configuration (at most
    `USB_CONFIG_MAX` = 512 bytes; a device whose configuration is longer
    is refused, not truncated). The parser walks the descriptor chain by
    `bLength`, refusing a length that would run past the buffer or is
@@ -112,8 +112,11 @@ worker is the only caller, so `hcd->lock` serialises it against remove).
    their endpoints up to the limits; unknown descriptor types are
    skipped by their `bLength`.
 5. `configure`: the HCD adds an endpoint context for every endpoint of
-   every interface's alternate setting 0 (`Configure Endpoint`), with a
-   transfer ring each. Only bulk and interrupt endpoints get rings;
+   every interface's recorded setting (`Configure Endpoint`), with a
+   transfer ring each. That is setting 0, or, for an interface whose
+   setting 0 has no endpoints, the first later one that has: the
+   controller knows the endpoints from the start, and the class driver
+   selects the setting in the device (`SET_INTERFACE`) when it is ready. Only bulk and interrupt endpoints get rings;
    isochronous endpoints are recorded in the descriptor and given no
    context (no class driver here uses one).
 6. `SET_CONFIGURATION(bConfigurationValue)`.
@@ -125,6 +128,21 @@ A failure at any step logs which step and leaves the port alone until
 its next status change; there is no retry loop, because a device that
 fails enumeration the same way twice a second would fill the log with
 one fact.
+
+### Choosing a configuration
+
+`usb_config.cee`. Nearly every device has one configuration, and it is
+used. Some have a maker's own protocol, or Microsoft's RNDIS, as the first
+and a standard class as the second: Realtek's network adapters do, and
+QEMU's `usb-net`. When the first configuration begins with an interface of
+class `ff` or with RNDIS (it goes by three names), the later ones are read
+in turn, at most eight in all, and the first that begins otherwise is used.
+Linux chooses the same way. When none does, the first is used, and a later
+one that cannot be read or does not parse is passed over. No class driver
+here speaks a maker's protocol; one that did would match by vendor and
+product, and this rule would have to ask it first.
+
+### Disconnect
 
 **Disconnect** is the reverse, in this order: `udev->gone` is set so any
 new submit fails `-ENODEV`; `device_unregister` runs the class driver's
@@ -450,6 +468,48 @@ that hub's transaction translator named in the slot context; that path
 is written to the specification and untested, because QEMU offers only a
 full-speed hub and a transaction translator belongs to a high-speed one
 (`testing.md`, "Not covered").
+
+## Network adapters (`usb_ether.cee`)
+
+One driver for every adapter that speaks the class protocol, CDC's Ethernet
+Control Model, instead of one for each maker's chip. Two interfaces make a
+function: the communications interface names the station address (a string
+descriptor, twelve hexadecimal digits) and says over an interrupt endpoint
+when the link changes; the data interface's second setting has a bulk
+endpoint each way, and a transfer on it is an Ethernet frame. The union
+descriptor says which data interface it is.
+
+**A frame ends with a short packet.** The device needs one to know where a
+frame of a whole number of packets ends. The driver sends such a frame with a
+zero byte after it, which Ethernet lets the receiver ignore, rather than an
+empty packet, which some devices do not take. Coming in, the empty packet may
+arrive as a transfer of its own, and is ignored.
+
+**Requests.** 32 each way, with a buffer each that a frame is copied from or
+into, as this tree's other adapters' drivers do. A receive request goes back
+from its own completion. The shared state, under one lock, says which requests
+the controller has, and `remove` sets `stopping` under the same lock, so
+nothing is submitted after `remove` has begun to take them back (the
+keyboard's rule). `remove` frees a request only as U10 allows: when the
+controller acknowledges no stop, the requests, their buffers and the state
+their completions use all stay, and are counted.
+
+**The worker.** A thread, every 100 ms: it clears an endpoint that an error
+halted (every request on it comes back first, and goes again), submits what
+could not be submitted, takes back frames that a device with a link has not
+taken for five seconds, and logs the link. An endpoint that halts ten times
+with nothing carried in between is given up, with one line. Joining it from
+`remove` is safe: it never touches the device model (U9).
+
+**The link.** A device that says it has none refuses frames until it says
+otherwise. One that never speaks of it (QEMU's) is taken to have one; `probe`
+waits 300 ms for a first word, and up to a second when that was "no link", so
+that DHCP's first request is not lost.
+
+Not here: NCM, which carries several frames in a transfer and which 2.5-gigabit
+adapters offer beside or instead of ECM, MBIM, RNDIS and makers' protocols;
+checksum offload, which the class has none of; the multicast filter list (every
+group is asked for).
 
 ## The harness
 

@@ -1,0 +1,150 @@
+// usb_config.cee - Which of a device's configurations the core uses, and reading it (docs/drivers/usb/design.md,
+// "Choosing a configuration"; usb.c's enumeration calls usb_read_config).
+//
+// Nearly every device has one. Some have a maker's own protocol, or Microsoft's RNDIS, as the first and a standard class
+// as the second: Realtek's network adapters are one kind. No driver here speaks the first sort, so such a configuration
+// is passed over for the first later one that starts with a standard class, as Linux's usb_choose_configuration does.
+// When none does, the first is used, as it always was.
+
+@header("drivers/usb.h")
+extern "C" {
+    struct usb_device_descriptor {
+        bNumConfigurations: u8;
+    }
+    struct usb_config_descriptor {
+        wTotalLength: u16;
+    }
+    struct usb_interface_descriptor {
+        bInterfaceClass: u8;
+        bInterfaceSubClass: u8;
+        bInterfaceProtocol: u8;
+    }
+    struct usb_interface {
+        desc: usb_interface_descriptor;
+    }
+    struct device {
+        name: [u8; 32];
+    }
+    struct usb_device {
+        dev: device;
+        desc: usb_device_descriptor;
+        config: usb_config_descriptor;
+        intf: [usb_interface; 4];
+        nr_intf: u32;
+        raw_config: [u8; 512];
+        raw_len: u32;
+    }
+    @effects(sleep)
+    fn usb_control_msg(
+        udev: *mut usb_device, requestType: u8, request: u8, value: u16, index: u16, buf: *mut void, len: u16,
+        timeoutNs: u64,
+    ) -> i32;
+    @effects()
+    fn usb_parse_config(udev: *mut usb_device, dropped: *mut u32) -> i32;
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const EINVAL: i32 = 22;
+/// enum klog_level (kernel/log.h).
+const KLOG_INFO: u32 = 1;
+const KLOG_WARN: u32 = 2;
+const KLOG_ERROR: u32 = 3;
+const CONFIG_MAX: u32 = 512; // USB_CONFIG_MAX
+const CONFIG_LEN: u16 = 9;   // sizeof(struct usb_config_descriptor)
+const DT_CONFIG: u16 = 2;
+const GET_DESCRIPTOR: u8 = 6;
+const FROM_DEVICE: u8 = 0x80;
+/// Configurations looked at: no device has more in practice, and one that claims 255 is not asked for them all.
+const MOST: u8 = 8;
+
+/// Whether an interface of this class, subclass and protocol is of a kind that some class driver could speak: not a
+/// maker's own, nor RNDIS under any of the three names it goes by.
+fn standard(d: borrow usb_interface_descriptor) -> bool {
+    let c = d.bInterfaceClass;
+    let s = d.bInterfaceSubClass;
+    let p = d.bInterfaceProtocol;
+    let rndis = (c == 0x02 && s == 0x02 && p == 0xff) || (c == 0xe0 && s == 0x01 && p == 0x03) ||
+        (c == 0xef && s == 0x04 && p == 0x01);
+    return c != 0xff && !rndis;
+}
+
+/// Reads configuration `index` whole into raw_config and has it parsed. `head` is CONFIG_LEN bytes the controller can
+/// reach. 0, or an error it has logged.
+/// Safety: `u` is a device being enumerated, which nothing else uses; its name is terminated.
+unsafe fn readOne(u: *mut usb_device, index: u8, head: *mut u8) -> i32 {
+    let name = borrow Ptr.toBorrow(u as *usb_device).dev.name as *[u8; 32] as *CChar;
+    let which = DT_CONFIG << 8 | index as u16;
+    var rc = usb_control_msg(u, FROM_DEVICE, GET_DESCRIPTOR, which, 0, head as *mut void, CONFIG_LEN, 0);
+    if (rc < CONFIG_LEN as i32) {
+        klog(KLOG_ERROR, "usb: %s: configuration descriptor header: %d\0".ptr as *CChar, name, rc);
+        return if (rc < 0) rc else -EIO;
+    }
+    let b = Slice.fromRaw(head as *u8, CONFIG_LEN as usize);
+    let total = b[2] as u16 | (b[3] as u16) << 8; // wTotalLength
+    if (total < CONFIG_LEN || total as u32 > CONFIG_MAX) {
+        klog(
+            KLOG_ERROR, "usb: %s: configuration of %u bytes refused (limit %u)\0".ptr as *CChar, name,
+            total as u32, CONFIG_MAX,
+        );
+        return -EINVAL;
+    }
+    let d = Ptr.toBorrowMut(u);
+    rc = usb_control_msg(
+        u, FROM_DEVICE, GET_DESCRIPTOR, which, 0, borrow mut d.raw_config as *mut [u8; 512] as *mut void, total, 0,
+    );
+    if (rc < total as i32) {
+        klog(
+            KLOG_ERROR, "usb: %s: configuration descriptor (%u bytes): %d\0".ptr as *CChar, name,
+            total as u32, rc,
+        );
+        return if (rc < 0) rc else -EIO;
+    }
+    d.raw_len = total as u32;
+    var dropped: u32 = 0;
+    rc = usb_parse_config(u, borrow mut dropped as *mut u32);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "usb: %s: malformed configuration descriptor\0".ptr as *CChar, name);
+        return rc;
+    }
+    if (dropped != 0) {
+        klog(
+            KLOG_WARN, "usb: %s: %u interface(s)/endpoint(s) beyond the limits were dropped\0".ptr as *CChar, name, dropped,
+        );
+    }
+    return 0;
+}
+
+/// The choice, with `head` to read into.
+/// Safety: as readOne.
+unsafe fn choose(u: *mut usb_device, head: *mut u8) -> i32 {
+    var rc = readOne(u, 0, head);
+    let d = Ptr.toBorrow(u as *usb_device);
+    let count = if (d.desc.bNumConfigurations < MOST) d.desc.bNumConfigurations else MOST;
+    if (rc != 0 || count < 2 || d.nr_intf == 0 || standard(borrow d.intf[0].desc)) {
+        return rc;
+    }
+    for (index in 1..count) {
+        if (readOne(u, index, head) == 0 && d.nr_intf != 0 && standard(borrow d.intf[0].desc)) {
+            klog(
+                KLOG_INFO, "usb: %s: configuration %u of %u, the first of a standard class\0".ptr as *CChar, borrow d.dev.name as *[u8; 32] as *CChar, index as u32 +
+                    1, count as u32,
+            );
+            return 0;
+        }
+    }
+    return readOne(u, 0, head);
+}
+
+/// Reads the configuration to use into raw_config, config and intf[]. 0, or a negative errno it has logged.
+/// Safety: `udev` is a device being enumerated: addressed, its device descriptor read, not yet registered.
+@export("usb_read_config")
+unsafe fn readConfigC(udev: *mut usb_device) -> i32 {
+    let head = kmalloc(CONFIG_LEN as usize, 0);
+    if (head.isNull()) {
+        return -ENOMEM;
+    }
+    let rc = choose(udev, head as *mut u8);
+    kfree(head);
+    return rc;
+}

@@ -2,11 +2,12 @@
 
 The subsystem `docs/audit/next-subsystem-usb.md` named: an xHCI host
 controller driver, root-hub enumeration and class drivers, later joined
-by a keyboard and external hubs. Constitution sections 25 (drivers
+by a keyboard, external hubs and network adapters. Constitution sections 25 (drivers
 never touch bus layout themselves), 26 (DMA through the API), 28 (the
 block layer knows no driver), 21 (no mechanism without a measured need)
 and 60 (no UHCI, OHCI or EHCI driver). Spec: xHCI 1.2; USB mass storage
-bulk-only transport; HID boot protocol.
+bulk-only transport; HID boot protocol; CDC 1.2 and its Ethernet Control
+Model.
 
 ## Where it sits
 
@@ -14,9 +15,11 @@ bulk-only transport; HID boot protocol.
    block layer (sda)      console tty          usb devices behind a hub
         │ blk_register       │ tty_input            │ usb_hub_port_connected
    usb_storage.c          usb_hid.c             usb_hub.c        class drivers
+                          usb_ether.cee: a struct netif (eth0)
         │  usb_control_msg, usb_bulk_msg, usb_submit, usb_cancel, usb_dma_dev
-   usb.c + usb_desc.cee   the "usb" bus, struct usb_device, enumeration,
-        │                 configuration parsing (CeeSafe), class-driver binding
+   usb.c, usb_config.cee, the "usb" bus, struct usb_device, enumeration,
+   usb_desc.cee           choosing and parsing a configuration (CeeSafe),
+        │                 class-driver binding
         │  struct usb_hcd_ops (internal to the xhci module)
    xhci.c                 rings, contexts, commands, event ring, ports,
         │                 worker thread xhci/<n>
@@ -24,15 +27,16 @@ bulk-only transport; HID boot protocol.
                                      transfer buffers (the controller's device)
 ```
 
-Four modules, built from `build/module.mk` and loaded in this order
+Five modules, built from `build/module.mk` and loaded in this order
 from the boot archive, after `e1000e`:
 
 | Module | Sources | Depends on |
 |---|---|---|
-| `xhci` (`modules/xhci.ko`) | `drivers/usb/usb.c`, `usb_desc.cee`, `xhci.c` | nothing |
+| `xhci` (`modules/xhci.ko`) | `drivers/usb/usb.c`, `usb_config.cee`, `usb_desc.cee`, `xhci.c` | nothing |
 | `usb_storage` | `drivers/usb/usb_storage.c` | `xhci` |
 | `usb_hid` | `drivers/usb/usb_hid.c` | `xhci` |
 | `usb_hub` | `drivers/usb/usb_hub.c` | `xhci` |
+| `usb_ether` | `drivers/usb/usb_ether.cee` | `xhci` |
 
 Each is a `COSMO_MODULE(..., MODULE_CAP_DRIVER)` reaching the kernel
 through exported symbols. The interface between the core and class
@@ -40,13 +44,14 @@ drivers is `drivers/include/drivers/usb.h`; the controller's registers
 and context layouts are in `drivers/usb/xhci.h`. `scripts/qemu-run.sh`
 attaches `-device qemu-xhci` with a `usb-storage` disk on both machine
 types (`QEMU_USB`), and a `usb-kbd`, optionally behind a `usb-hub`
-(`QEMU_KBD`).
+(`QEMU_KBD`); `QEMU_NIC=usb` adds a `usb-net`.
 
 ## Purpose
 
 Carry the first bus whose devices arrive after boot, have a parent that
 is itself a device, and leave with I/O in flight; and drive the devices
-on it that the system uses: a disk, a keyboard and hubs.
+on it that the system uses: a disk, a keyboard, hubs and network
+adapters.
 
 ## Responsibilities
 
@@ -69,16 +74,17 @@ on it that the system uses: a disk, a keyboard and hubs.
 - Class drivers: bulk-only SCSI storage as a `struct blkdev` under the
   prefix `sd`; a boot-protocol keyboard feeding `tty_input` on
   `tty_console()`; hubs, whose worker (`usb-hub`) reports port changes
-  through `usb_hub_port_connected` and `usb_hub_port_disconnected`.
+  through `usb_hub_port_connected` and `usb_hub_port_disconnected`;
+  network adapters of the standard class as a `struct netif`.
 - Freeing controller and slot DMA only after the controller
   acknowledges the stop or halt (U12, U13, U14).
 
 ## Non-responsibilities
 
 - UHCI, OHCI and EHCI functions: refused `-ENODEV` in probe.
-- Isochronous transfers, a HID report-descriptor parser, alternate
-  settings other than 0, configurations other than the first, more
-  than one class driver per device.
+- Isochronous transfers, a HID report-descriptor parser, more than one
+  setting of an interface or more than one configuration of a device in
+  use, more than one class driver per device.
 - Hub port power switching, over-current recovery, suspend, link power
   management, streams, multiple interrupters (design.md, "What is
   deliberately not here").
@@ -95,6 +101,7 @@ on it that the system uses: a disk, a keyboard and hubs.
 | `struct usb_hcd_ops`, `usb_hcd_register`, `usb_port_connected` and the rest of the HCD side | `drivers/usb.h` | `xhci.c` within the `xhci` module |
 | `struct blkdev_ops`, `blk_register`, `bio_complete` | `kernel/blk.h` | `usb_storage` |
 | `tty_console`, `tty_input` | `kernel/tty.h` | `usb_hid` |
+| `struct netif_ops`, `netif_register`, `netif_rx` | `kernel/netif.h` | `usb_ether` |
 | `pci_register_driver`, `pci_map_bar`, `pci_msix_*`, `pci_msi_*` | `drivers/pci.h` | `xhci.c` |
 | `dma_set_mask`, `dma_alloc/free`, `dma_map/unmap` | `kernel/dma.h` | `xhci.c`, class drivers through `usb_dma_dev` |
 | `xhci_test_disable_ack`, `xhci_test_recover_disable_ack`, `xhci_test_halt_ack`, `xhci_test_recover_halt_ack`, `xhci_test_cancel_ack` | `CONFIG_SELFTEST` exports | the kernel's USB self-tests |

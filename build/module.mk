@@ -24,7 +24,7 @@ $(MODSIGN_KEY) $(SIGNING_PUB) &: $(ROOT)/scripts/devkey.sh $(ROOT)/scripts/modsi
 	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure $(COSMO_KEYDIR)
 endif
 
-MODULES := hello virtio virtio_blk virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 vmxnet3 igb xhci usb_storage usb_hid usb_hub ahci cosmotest cosmotest_dep cosmotest_fail
+MODULES := hello virtio virtio_blk virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 vmxnet3 igb xhci usb_storage usb_hid usb_hub usb_ether ahci cosmotest cosmotest_dep cosmotest_fail
 
 MODULE_hello_SRCS          := modules/hello/hello.c
 MODULE_virtio_SRCS         := drivers/virtio/virtio.c drivers/virtio/virtqueue.c drivers/virtio/virtq_used.c drivers/virtio/virtio_pci.c
@@ -39,10 +39,11 @@ MODULE_alx_SRCS            := drivers/network/alx.c   # generated from alx.cee (
 MODULE_rtl8168_SRCS        := drivers/network/rtl8168.c   # generated from rtl8168.cee (scripts/cee-gen.py)
 MODULE_vmxnet3_SRCS        := drivers/network/vmxnet3.c   # generated from vmxnet3.cee (scripts/cee-gen.py)
 MODULE_igb_SRCS            := drivers/network/igb.c   # generated from igb.cee (scripts/cee-gen.py)
-MODULE_xhci_SRCS           := drivers/usb/usb.c drivers/usb/usb_desc.c drivers/usb/xhci.c drivers/usb/xhci_handoff.c
+MODULE_xhci_SRCS           := drivers/usb/usb.c drivers/usb/usb_config.c drivers/usb/usb_desc.c drivers/usb/xhci.c drivers/usb/xhci_handoff.c
 MODULE_usb_storage_SRCS    := drivers/usb/usb_storage.c
 MODULE_usb_hid_SRCS        := drivers/usb/usb_hid.c
 MODULE_usb_hub_SRCS        := drivers/usb/usb_hub.c
+MODULE_usb_ether_SRCS      := drivers/usb/usb_ether.c   # generated from usb_ether.cee (scripts/cee-gen.py)
 MODULE_ahci_SRCS           := drivers/storage/ahci.c
 MODULE_cosmotest_SRCS      := tests/modules/cosmotest.c
 MODULE_cosmotest_dep_SRCS  := tests/modules/cosmotest_dep.c
@@ -67,6 +68,7 @@ MODULE_ARCHIVE_ENTRIES := \
 	modules/usb_storage.ko=$(MODULE_OUT)/usb_storage.ko \
 	modules/usb_hid.ko=$(MODULE_OUT)/usb_hid.ko \
 	modules/usb_hub.ko=$(MODULE_OUT)/usb_hub.ko \
+	modules/usb_ether.ko=$(MODULE_OUT)/usb_ether.ko \
 	modules/ahci.ko=$(MODULE_OUT)/ahci.ko \
 	tests/cosmotest.ko=$(MODULE_OUT)/cosmotest.ko \
 	tests/cosmotest_dep.ko=$(MODULE_OUT)/cosmotest_dep.ko \
@@ -75,11 +77,11 @@ MODULE_ARCHIVE_ENTRIES := \
 # Driver modules written in CeeSafe (roadmap 2.0 SA4; drivers/ceesafe/README.md): their C is generated
 # (scripts/cee-gen.py's MODULES), and each also links CeeSafe's runtime and the driver floor, compiled once here with
 # the module flags.
-CEE_MODULES := virtio_rng alx rtl8168 vmxnet3 igb
+CEE_MODULES := virtio_rng alx rtl8168 vmxnet3 igb usb_ether
 CEE_MODULE_COMMON_OBJS := $(call objs_of,drivers/ceesafe/ceesafe_rt_core.c drivers/ceesafe/driver_floor.c)
 $(eval $(call compile_rules,$(CEE_MODULE_COMMON_OBJS),MODULE_CFLAGS))
 $(foreach m,$(CEE_MODULES),$(eval MODULE_$(m)_LINK := $(CEE_MODULE_COMMON_OBJS)))
-# C modules with a CeeSafe part (roadmap 2.0 SA5's decoders: virtio's virtq_used.cee, xhci's usb_desc.cee) link the
+# C modules with a CeeSafe part (roadmap 2.0 SA5's decoders: virtio's virtq_used.cee, xhci's usb_config.cee and usb_desc.cee) link the
 # same runtime and floor.
 MODULE_virtio_LINK := $(CEE_MODULE_COMMON_OBJS)
 MODULE_xhci_LINK := $(CEE_MODULE_COMMON_OBJS)
