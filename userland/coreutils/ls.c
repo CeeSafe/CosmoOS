@@ -13,7 +13,7 @@ static char type_char(unsigned t)
 {
     switch (t) {
     case DT_DIR: return 'd';
-    case DT_CHR: return 'c';
+    case DT_CHR: return 'c'; case DT_BLK: return 'b';
     case DT_FIFO: return 'p';
     case DT_SOCK: return 's';
     case DT_LNK: return 'l';

@@ -6,6 +6,7 @@
 #define DT_REG COSMO_DT_REG
 #define DT_DIR COSMO_DT_DIR
 #define DT_CHR COSMO_DT_CHR
+#define DT_BLK COSMO_DT_BLK
 #define DT_FIFO COSMO_DT_FIFO
 #define DT_SOCK COSMO_DT_SOCK
 #define DT_LNK COSMO_DT_LNK
@@ -16,6 +17,5 @@ struct dirent {
 };
 typedef struct _DIR DIR;
 DIR *opendir(const char *path);
-struct dirent *readdir(DIR *d);
-int closedir(DIR *d);
+struct dirent *readdir(DIR *d); int closedir(DIR *d);
 #endif

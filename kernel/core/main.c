@@ -275,7 +275,7 @@ void kernel_main(const struct cosmoboot_info *info)
     hv_init();
     tap_dev_init();   /* /dev/net/tap: the owner's bridge to the host stack */
     fsctl_dev_init(); /* /dev/fsctl: the operator's channel to a filesystem's passes */
-    blkctl_dev_init(); input_dev_init(); /* /dev/blkctl (the installer); /dev/input, /dev/display (a VM engine) */
+    blkctl_dev_init(); disk_nodes_init(); input_dev_init(); /* /dev/blkctl (the installer), the disks; /dev/input, /dev/display (a VM engine) */
     arch_console_input_init();
 
     /* Bring up the other CPUs now that this one can take interrupts:

@@ -42,7 +42,7 @@ Open lines (struck lines are not counted):
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
-| Memory | 1 | 0 | 1 | 6 | 8 |
+| Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 6 | 9 | 20 |
 | Observability | 1 | 0 | 0 | 6 | 7 |
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
@@ -51,9 +51,9 @@ Open lines (struck lines are not counted):
 | Security and isolation | 0 | 9 | 1 | 3 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
-| VFS | 3 | 0 | 5 | 3 | 11 |
+| VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **45** | **20** | **41** | **114** | **220** |
+| **all** | **45** | **20** | **39** | **116** | **220** |
 
 ## Block devices
 
@@ -278,7 +278,7 @@ Open lines (struck lines are not counted):
 - ~~**MEM-11** usability, M. Exec reads the whole program into kernel memory (`vm_kernel_alloc` populated) and refuses one over 16 MiB (`SPAWN_IMAGE_MAX`, `kernel/process/spawn.c`) with an `-ENOEXEC` it does not log, so a shell then runs the ELF as a script: a static clang (79-84 MB) and lld (47-50 MB) cannot run, and every exec costs its size in kernel memory and time. Map the PT_LOAD segments from the page cache, as a file `mmap` is (A1's clang evaluation, `docs/audit/2026-10-27-a1-clang-eval-report.md`).~~ (done 2026-12-23, `program-size`: only the headers are read into the kernel, the segments come from the page cache; [report](audit/2026-12-23-program-size-report.md))
 - ~~**MEM-12** correctness, S. `vm-replace-race` sometimes fails under Hyper-V generation 2 (`e.probes > 0`, line 832), seen in two of about ten boots on 2026-12-06 (roadmap C1's runs, one and two vCPUs), never in QEMU.~~ Fixed by the Hyper-V tests unit (2026-12-07): on a fast CPU the hole replacer could finish before the filler ran; it now goes on until the filler has (bounded).
 - **MEM-13** performance, S. With PCID on (MEM-7), a kernel TLB invalidation drops every PCID and the global entries on each CPU (`arch_mmu_invalidate`), because some kernel mappings are not global (the AP trampoline's, `vmm.c` `map_flags`) and INVLPG reaches only the current PCID. Make every upper-half kernel mapping global and invalidate the lower-half ones under PCID 0 only, then measure kernel shootdowns per second on the laptop.
-- **MEM-14** usability, M. What swap leaves out: swap files, shared memory and tmpfs (their pages stay in memory), reading ahead, and priorities. `mkswap` and `swapon` as commands wait for block device nodes.
+- **MEM-14** nice-to-have, M. What swap leaves out: swap files, shared memory and tmpfs (their pages stay in memory), reading ahead, and priorities.
 - ~~**MEM-15** correctness, S. `munmap` unlinked a range before it took the pages down, so another thread's `mmap(NULL, ...)` was given the range and lost its new pages to the rest of the teardown: a new thread found its stack and thread block zero, and Podman crashed in 9 of 25 starts on four CPUs. A `fork` beside a file mapping could also halt the machine on `vm_space_fork`'s claim assertion.~~ Fixed 2026-12-24 by the `unmap-claim` unit: the range stays claimed until its pages are gone, and whoever claims holds `replace_lock` (M57; [report](audit/2026-12-24-unmap-claim-report.md)).
 
 ## Network
@@ -457,7 +457,7 @@ Open lines (struck lines are not counted):
 - ~~**VFS-4** usability, M. No hard links (`link`/`linkat`).~~ Done by roadmap 1.2 A2, its second PR: `link`/`linkat` and the native `SYS_link` over `vfs_link`, on ramfs and cosmofs; a file dies with its last name (`docs/kernel-services/vfs/design.md`, "Hard links").
 - **VFS-5** usability, M. Mount options: `mount(2)` takes `MS_RDONLY` only (no remount, bind, move, `nosuid`...) and no option string; `umount2` refuses `MNT_DETACH`, `MNT_EXPIRE`, `UMOUNT_NOFOLLOW`; no overlay.
 - ~~**VFS-6** usability, S. The native ABI has no `chmod`, `chown`, `chroot`, `utimes` or `umask`; the Linux umask is not applied to native creation.~~ Done by roadmap 1.2 A2, its second PR: `SYS_chmod`, `SYS_chown`, `SYS_chroot`, `SYS_utimes` and `SYS_umask`, and every native creation takes the umask (`docs/kernel/syscall/api.md`).
-- **VFS-7** usability, M. Devices have no numbers (`st_rdev` 0), so `ps` cannot name a terminal and `lsblk` has no `MAJ:MIN`.
+- **VFS-7** nice-to-have, S. Character devices have no numbers (`st_rdev` 0), so `ps` cannot name a terminal. (Disks have them since 2026-12-23, `disk-nodes`.)
 - ~~**VFS-8** usability, S. No `/proc/filesystems` (BusyBox `mount` without `-t` fails).~~ Done 2026-12-23 ([report](audit/2026-12-23-fat-files-report.md)).
 - **VFS-9** nice-to-have, M. A dentry cache and an `(ino, generation)` identity.
 - **VFS-10** nice-to-have, S. No access times; `/proc/<pid>/cwd` and `root` are `ENOENT` across roots.

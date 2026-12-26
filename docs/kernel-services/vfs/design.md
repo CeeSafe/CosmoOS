@@ -564,6 +564,43 @@ other than a mount's named device is not seen (the installer does not
 make multi-device pools). cosmofs's `format` is `cosmofs_format_label`: a
 single-device, unencrypted pool, named or not.
 
+## Disks as files (`disknodes.cee`)
+
+Every disk and partition the block layer has is a file in `/dev` by its name
+(`/dev/vda`, `/dev/vda1`), for the programs that read and write a disk that way:
+`mkswap`, `blockdev`, `dd`, a Linux `mkfs`. Linux calls it a block device and so
+does `stat` (`VNODE_BLK`, `COSMO_DT_BLK`). The mode is 0600, and opening one uses
+`PRIV_SYS_ADMIN`, as `/dev/blkctl` does.
+
+**Who makes them.** One thread, `devnodes`, compares `/dev` with the block layer's
+registry each time that has changed (`blk_on_change`) and makes and removes what
+differs. A driver registers its disk while the device model's lock is held, and no
+lock of a filesystem may be taken under that one, so it only wakes the thread. A
+caller whose user goes on to open a node (a rescan of a disk's partitions, by
+`/dev/blkctl` or `BLKRRPART`) waits for it with `disk_nodes_settle`.
+
+**What a node holds: a name.** An open looks the disk up by it and holds what it
+finds. So a disk's driver can be unloaded while nobody has the disk open, and a
+file opened before another disk took the name never reaches that one: it gets
+`-ENODEV`.
+
+**Reads and writes** go to the disk, in whole sectors, 64 KiB at most at once,
+through a buffer of the kernel's. Nothing is cached: a write that returned is with
+the disk, and `fsync` flushes the disk's own cache. A write that begins or ends
+inside a sector reads the sector first; one lock for each name keeps two such
+writes apart. The file has a position and an end: a read there is 0 bytes, a write
+is `-ENOSPC`.
+
+**A write is refused** (`-EBUSY`) while the disk, the disk it is a part of or a
+partition of it is mounted or swapped to, by the rule and with the exception that
+`/dev/blkctl` has: it is asked for each piece, and a mount made at that very moment
+is not seen. Linux allows such writes; here nothing needs them, and they destroy a
+filesystem.
+
+**Numbers.** `st_rdev` is Linux's 259 for disks with no major number of their own,
+and the node's inode number as the minor. `/sys/block/*/dev` and
+`/proc/partitions` say the same (`disk_nodes_minor`).
+
 ## Per-open character devices
 
 A character device may keep state per open, not just per node: `chrdev_ops`

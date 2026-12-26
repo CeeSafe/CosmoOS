@@ -605,8 +605,8 @@ does, so an unprivileged `ip` is refused where Linux's would answer
 `mount -t cosmofs /dev/vdb /data`, `mount -t ramfs none DIR`, `mount -t
 proc proc DIR`, `-o ro`, `umount [-f] DIR`, and `mount` alone listing
 `/proc/mounts`. Each needs `PRIV_MOUNT`, as the native calls do. A device
-is `/dev/NAME`, the name `lsblk` shows and `/proc/mounts` prints, though
-`/dev` holds no block device nodes: the door reads the name. BusyBox's
+is `/dev/NAME`, the name `lsblk` shows and `/proc/mounts` prints: the door
+reads the name, and the file of it in `/dev` is not opened. BusyBox's
 `LABEL=` and `UUID=` sources need its `volume_id`, which knows no cosmofs
 (off: `FEATURE_MOUNT_LABEL`); so do loop devices, NFS and CIFS, and an
 `/etc/mtab` (the mount table is `/proc/mounts`).
@@ -614,7 +614,8 @@ is `/dev/NAME`, the name `lsblk` shows and `/proc/mounts` prints, though
 **`/etc/fstab`** is read by `mount -a`, which `/etc/rc` runs before the
 services start; the image's lists nothing (the root is init's, from the
 command line), and a line a user adds -- `/dev/vdb /data cosmofs defaults
-0 0` -- is mounted at every boot after. A line that fails is reported on
+0 0` -- is mounted at every boot after. `swapon -a`, right after it, takes the
+lines of type `swap`. A line that fails is reported on
 the console and the rest still mount. The installer copies `/etc`, so an
 installed system starts with the same empty table.
 

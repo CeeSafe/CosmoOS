@@ -18,11 +18,11 @@ struct stat {
 #define S_ISREG(st_type_of) ((st_type_of) == COSMO_DT_REG)
 #define S_ISDIR(st_type_of) ((st_type_of) == COSMO_DT_DIR)
 #define S_ISCHR(st_type_of) ((st_type_of) == COSMO_DT_CHR)
+#define S_ISBLK(st_type_of) ((st_type_of) == COSMO_DT_BLK)
 #define S_ISFIFO(st_type_of) ((st_type_of) == COSMO_DT_FIFO)
 #define S_ISSOCK(st_type_of) ((st_type_of) == COSMO_DT_SOCK)
 #define S_ISLNK(st_type_of) ((st_type_of) == COSMO_DT_LNK)
-int stat(const char *path, struct stat *st);
-int lstat(const char *path, struct stat *st);
+int stat(const char *path, struct stat *st); int lstat(const char *path, struct stat *st);
 int fstat(int fd, struct stat *st);
 int mkdir(const char *path, mode_t mode);
 int mkfifo(const char *path, mode_t mode);   /* a named pipe: SYS_mknod with COSMO_DT_FIFO */

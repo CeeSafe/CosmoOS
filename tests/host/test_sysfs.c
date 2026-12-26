@@ -117,6 +117,15 @@ bool blkctl_device(unsigned i, struct cosmo_blkctl_dev *out)
     return true;
 }
 
+/* The disk's file in /dev has the number: here its place, from 40 up. */
+uint32_t disk_nodes_minor(const char *name)
+{
+    for (unsigned i = 0; i < g_nblk; i++)
+        if (strcmp(g_blk[i].name, name) == 0)
+            return 40 + i;
+    return 0;
+}
+
 static struct device_driver g_driver = { .name = "ahci" };
 static struct pci_device g_pci[2] = {
     { .bus = 0, .slot = 2, .func = 0, .vendor = 0x8086, .device = 0x1237, .class = 6 },
@@ -205,8 +214,9 @@ static void test_texts(void)
     says("block/vda/queue/logical_block_size", "4096\n");
     says("block/vda/vda1/start", "272\n");
     says("class/block/nvme0n1p7/partition", "7\n");
-    says("block/nvme0n1/uevent", "MAJOR=259\nMINOR=2\nDEVNAME=nvme0n1\nDEVTYPE=disk\n");
-    says("block/nvme0n1/nvme0n1p2/uevent", "MAJOR=259\nMINOR=3\nDEVNAME=nvme0n1p2\nDEVTYPE=partition\nPARTN=2\n");
+    says("block/nvme0n1/dev", "259:42\n");
+    says("block/nvme0n1/uevent", "MAJOR=259\nMINOR=42\nDEVNAME=nvme0n1\nDEVTYPE=disk\n");
+    says("block/nvme0n1/nvme0n1p2/uevent", "MAJOR=259\nMINOR=43\nDEVNAME=nvme0n1p2\nDEVTYPE=partition\nPARTN=2\n");
     says("bus/pci/devices/0000:03:1f.7/device", "0x000a\n");
     says("bus/pci/devices/0000:03:1f.7/class", "0x010601\n");
     says("bus/pci/devices/0000:03:1f.7/uevent",

@@ -715,6 +715,7 @@ struct cosmo_sockaddr {
 #define COSMO_DT_FIFO    4
 #define COSMO_DT_SOCK    5
 #define COSMO_DT_LNK     6
+#define COSMO_DT_BLK     7   /* a disk or a partition */
 
 struct cosmo_stat {
     uint64_t ino;

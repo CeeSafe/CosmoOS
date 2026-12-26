@@ -247,6 +247,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/ramfs.c \
 	kernel-services/vfs/memdev.c \
 	kernel-services/vfs/devnodes.c \
+	kernel-services/vfs/disknodes.c \
 	kernel-services/vfs/vfstest_base.c \
 	kernel-services/vfs/vfstest_mount.c \
 	kernel-services/vfs/vfstest_dev.c \

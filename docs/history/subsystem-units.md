@@ -4928,6 +4928,15 @@ See the [history index](README.md).
   - `test_swap`; `lxswap` in every boot; `tools/swap-probe.py`.
   - Backlog MEM-10 closed; MEM-14 opened.
   - Report: `docs/audit/2026-12-23-swap-report.md`.
+- **Disks as files** (2026-12-23, `disk-nodes`):
+  - `/dev/vda` and the rest (`disknodes.cee`): block devices for `stat`, read and
+    written at any place, `BLK*` requests, numbers that `/sys` and
+    `/proc/partitions` share.
+  - BusyBox's `mkswap`, `swapon`, `swapoff` and `blockdev`; `/etc/fstab`'s lines of
+    type `swap` at boot.
+  - `test_disknodes`; `lxdisk` in every boot.
+  - Backlog VFS-7 and MEM-14 narrowed.
+  - Report: `docs/audit/2026-12-23-disk-nodes-report.md`.
 - **Short names that a listing lost** (2026-12-23, `short-names`):
   - `getdents64` counts the entries in the records that the caller will have
     (`file_readdir_as`); it read more short names than fitted, and dropped them.

@@ -80,6 +80,8 @@ attached to that release in the PR that pins it.
 `BUSYBOX_PATCHES` in `busybox.mk`, applied with `git apply -p1` (the CI
 image has no `patch`) to the unpacked source in order:
 
+- `blockdev-header.patch`: `blockdev` takes the numbers of its questions from
+  musl's `<sys/mount.h>`; the port has no kernel headers.
 - `wget-ssl-client.patch`: `wget` execs `ssl_client` (`ports/mbedtls`)
   for every https and FTPS connection, which checks the server's
   certificate. Unpatched, an MMU build runs BusyBox's own TLS in a forked

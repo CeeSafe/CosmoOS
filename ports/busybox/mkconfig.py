@@ -31,11 +31,13 @@ MOUNT UMOUNT
 NICE RENICE
 LOGIN PASSWD
 ADJTIMEX
-CROND CRONTAB ADDUSER ADDGROUP DELUSER DELGROUP""".split())
+CROND CRONTAB ADDUSER ADDGROUP DELUSER DELGROUP
+MKSWAP SWAPON SWAPOFF BLOCKDEV""".split())
 # M4 (decision 5); v1.0.2's everyday commands; ping over raw ICMP sockets; poweroff; shell completeness S1's
 # network inspection, S2's applets, S3's process tools, S4's ownership, S5's power and clock, S6's mounting,
 # roadmap 1.2 A5's nice values, the console's login (docs/userland/design.md, "The console's session"),
-# adjtimex beside ntpd, and scheduled jobs and accounts (docs/userland/design.md, "Scheduled jobs" and "Accounts")
+# adjtimex beside ntpd, scheduled jobs and accounts (docs/userland/design.md, "Scheduled jobs" and "Accounts"),
+# and swap to a disk by its file in /dev
 
 FORCE = {
     "STATIC": "y",                 # decision 6: a static binary
@@ -68,10 +70,11 @@ FORCE = {
     "FEATURE_IFCONFIG_SLIP": "n",
     # Shell completeness S6: mount and umount over the Linux mount(2) and
     # umount2(2) doors. LABEL= and UUID= need BusyBox's volume_id, which
-    # has no cosmofs probe and opens /dev nodes this kernel does not make
-    # (the native /sbin/blkid reads both); there are no loop devices, and
+    # has no cosmofs probe (the native /sbin/blkid reads both, and swapon
+    # takes a disk by its name); there are no loop devices, and
     # no NFS or CIFS client; /proc/mounts is the mount table.
     "FEATURE_MOUNT_LABEL": "n",
+    "FEATURE_SWAPONOFF_LABEL": "n",
     "FEATURE_MOUNT_NFS": "n",
     "FEATURE_MOUNT_CIFS": "n",
     "FEATURE_MOUNT_HELPERS": "n",

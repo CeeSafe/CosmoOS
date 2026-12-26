@@ -309,6 +309,13 @@ threads count in 64 pages while a third sends all of them out, eight times),
 `off`, then `lxswap: ok`. `lxswap need MIB [swap]` is for
 [`tools/swap-probe.py`](../../kernel/memory/testing.md).
 
+`lxdisk` (`tests/linux/lxdisk.c`) uses the test disk by its file in `/dev` and
+leaves on it what it found: `node` (`stat`, `/sys` and `/proc/partitions` agree),
+`bytes` (any place and length, the disk's end), `asks` (the `BLK*` requests and
+`HDIO_GETGEO`), `refused` (another user, a file open for writing only) and `swap`
+(BusyBox's `mkswap`, `swapon`, `swapoff` and `blockdev`, and no write to a disk
+that is swapped to), then `lxdisk: ok`.
+
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the
 threads' filters to their rules and every filter's memory to its return, and
 `fuzz_seccomp` (`make fuzz`) runs each accepted program a second time in a slow

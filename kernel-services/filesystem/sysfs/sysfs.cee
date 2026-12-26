@@ -135,6 +135,7 @@ extern "C" {
 
 extern "C" {
     /// blkctl.cee: block device `i` as LIST tells of it; false past the last.
+    fn disk_nodes_minor(name: *CChar) -> u32;
     fn blkctl_device(i: u32, out: *mut cosmo_blkctl_dev) -> bool;
 }
 
@@ -563,15 +564,13 @@ unsafe fn searchPci(at: u32, address: u32, wantConfig: bool) -> Search {
 
 /// The block device named `name`; or, with `name` empty, the one at position `i`.
 /// Safety: thread context.
-unsafe fn blockDevice(i: u32, name: borrow [u8; 16], position: borrow mut u32, out: *mut cosmo_blkctl_dev) -> bool {
+unsafe fn blockDevice(i: u32, name: borrow [u8; 16], out: *mut cosmo_blkctl_dev) -> bool {
     if (name[0] == 0) {
-        *position = i;
         return blkctl_device(i, out);
     }
     var k: u32 = 0;
     while (blkctl_device(k, out)) {
         if (Ptr.toBorrow(out as *cosmo_blkctl_dev).name == *name) {
-            *position = k;
             return true;
         }
         k += 1;
@@ -661,8 +660,7 @@ unsafe fn above(n: borrow Node) -> Node {
     } else if (n.what == PARTITION) {
         var words = [0u64; 12]; // a struct cosmo_blkctl_dev
         let d = words[..].ptr as *mut cosmo_blkctl_dev;
-        var position: u32 = 0;
-        if (!blockDevice(0, borrow n.name, mut position, d)) {
+        if (!blockDevice(0, borrow n.name, d)) {
             return nodeOf(BLOCK); // it is gone
         }
         up.what = DISK;
@@ -936,16 +934,16 @@ unsafe fn interfaceText(n: borrow Node, w: borrow mut TextWriter) -> bool {
 unsafe fn blockText(n: borrow Node, w: borrow mut TextWriter) -> bool {
     var words = [0u64; 12]; // a struct cosmo_blkctl_dev
     let d = words[..].ptr as *mut cosmo_blkctl_dev;
-    var position: u32 = 0;
-    if (!blockDevice(0, borrow n.name, mut position, d)) {
+    if (!blockDevice(0, borrow n.name, d)) {
         return false;
     }
     let b = Ptr.toBorrow(d as *cosmo_blkctl_dev);
+    let number = disk_nodes_minor(borrow n.name as *[u8; 16] as *CChar);
     let units = (b.sector_size / 512) as u64; // sizes and places here are in 512 bytes, whatever the disk's sectors
     let f = n.what;
     if (f == B_DEV) {
-        w.text("259:"); // Linux's number for disks that have none of their own; no node in /dev has it
-        w.decimal(position as u64);
+        w.text("259:"); // Linux's number for disks that have none of their own; the disk's file in /dev has both
+        w.decimal(number as u64);
     } else if (f == B_SIZE) {
         w.decimal(b.sectors.wrappingMul(units));
     } else if (f == B_RO) {
@@ -959,7 +957,7 @@ unsafe fn blockText(n: borrow Node, w: borrow mut TextWriter) -> bool {
     } else {
         let part = (b.flags & COSMO_BLKCTL_PART) != 0;
         w.text("MAJOR=259\nMINOR=");
-        w.decimal(position as u64);
+        w.decimal(number as u64);
         w.text("\nDEVNAME=");
         w.bytes(n.name[..lengthOf(borrow n.name)]);
         w.text(if (part) "\nDEVTYPE=partition\nPARTN=" else "\nDEVTYPE=disk");

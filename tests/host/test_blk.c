@@ -747,10 +747,19 @@ static void lookups(void)
         blkdev_put(b);
     unsigned count = blk_count();
     note(47, count);
-    b = blk_nth(pick(count + 2));
+    unsigned at = pick(count + 2);
+    b = blk_nth(at);
     note(48, b != NULL ? slot_of(b) + 1 : 0);
-    if (b != NULL)
+    /* The same one by name, with nobody's hold on it but the look's before. */
+    char there[16] = "";
+    uint64_t bytes = 0;
+    unsigned refs = b != NULL ? b->obj.refcount : 0;
+    EXPECT(blk_nth_name(at, there, &bytes) == (b != NULL));
+    if (b != NULL) {
+        EXPECT(memcmp(there, b->name, 16) == 0 && bytes == b->capacity * b->sector_size);
+        EXPECT(b->obj.refcount == refs);
         blkdev_put(b);
+    }
 }
 
 static unsigned g_hook_releases;

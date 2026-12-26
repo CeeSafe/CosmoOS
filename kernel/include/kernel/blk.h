@@ -252,9 +252,9 @@ static inline void blkdev_get(struct blkdev *bd) { kobject_get(&bd->obj); }
 static inline void blkdev_put(struct blkdev *bd) { kobject_put(&bd->obj); }
 /* blk_is_test_disk, blk_find_test (the self-tests' disks), blk_serial_ascii (a device's serial): blkserial.cee's. */
 #include <kernel/blkserial.h>
-/* The i'th registered device, referenced, or NULL past the end; for
- * enumeration that tolerates a changing registry (pool assembly). */
-struct blkdev *blk_nth(unsigned i);
+/* The i'th registered device, referenced, or NULL past the end: a walk of a registry that may change. */
+struct blkdev *blk_nth(unsigned i); bool blk_nth_name(unsigned i, char *name, uint64_t *bytes);   /* referenced; or not even that */
+void blk_on_change(void (*told)(void));   /* after each change of the registry; the device model's lock may be held */
 unsigned blk_count(void);
 void blk_dump(void);
 

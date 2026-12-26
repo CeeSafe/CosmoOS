@@ -41,8 +41,9 @@ static int g_failures;
 #define SEED 0x11C0FFEE5A520261ull
 /* The digest of the C conversions (2026-10-31), which lxconv.cee gives too:
  * 0x3a72da1935783ee6, until a traced thread's stop was a status whose word is
- * passed on as it is (2026-12-23). */
-#define LINUX_DIGEST 0xc7d5d2ee0fbc3f85ull
+ * passed on as it is, and 0xc7d5d2ee0fbc3f85 until 7 was a kind of file, a
+ * block device (2026-12-23 both). */
+#define LINUX_DIGEST 0x806dbc4ed2124737ull
 
 /* x86-64's and AArch64's O_DIRECTORY, O_NOFOLLOW, O_LARGEFILE (linux_abi.h). */
 static const unsigned O_BITS[2][3] = { { 040000, 0100000, 0400000 }, { 0200000, 0400000, 0100000 } };
@@ -200,13 +201,15 @@ static void run_digest(void)
  * hashed. The Linux struct stat differs between the architectures, so
  * there is one recorded digest per layout: this host's (LX_ABI_*). The C
  * gave them (convert.c, 2026-11-10); the CeeSafe that replaced it gives
- * the same.
+ * the same: 0x15ff4a3eb99bf16f and 0x7159817551c8dcff, until 7 was a
+ * kind of file, a block device, which has a number and no size
+ * (2026-12-23).
  */
 #define ENCODER_SEED 0x5A8C0DE5E1F0A7B3ull
 #if defined(LX_ABI_X86_64)
-#define ENCODER_DIGEST 0x15ff4a3eb99bf16full
+#define ENCODER_DIGEST 0xe8f9b283fe6ffb36ull
 #else
-#define ENCODER_DIGEST 0x7159817551c8dcffull
+#define ENCODER_DIGEST 0x09b6dcc5f8c955c6ull
 #endif
 
 static uint64_t g_enc;
