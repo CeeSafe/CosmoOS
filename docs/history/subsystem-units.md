@@ -5068,8 +5068,7 @@ See the [history index](README.md).
   - Backlog VFS-18, CFS-44. Report: `docs/audit/2026-12-25-deep-dirs-report.md`.
 - **ceessh 0.1.5** (2026-12-25, `ceessh-0.1.5`):
   - `ports/ceessh/`: the package goes from 0.1.3 to 0.1.5. Its rsync is off,
-    and does not work here yet: CeeSafe's library cannot list a folder
-    where it is built without `linux/openat2.h`.
+    and does not work here yet (`linux-o-path`, below, has the cause).
   - Its README no longer says that there is no seccomp: the server's process
     without rights is held to its filter.
   - Report: `docs/audit/2026-12-25-ceessh-0.1.5-report.md`.
@@ -5088,3 +5087,11 @@ See the [history index](README.md).
     place of 27, on the disk, in the download and in the live system's memory.
   - `mkimage.sh` refuses a release's set above 30 MiB: an upgrade needs room for two.
   - Backlog PKG-13. Report: `docs/audit/2026-12-25-small-set-report.md`.
+- **Directories that are only passed through** (2026-12-25, `linux-o-path`):
+  - A Linux program may open a directory with `O_PATH`, as one that follows
+    no symbolic link does with each on the way (musl's `O_SEARCH` is the same
+    bit). It was `-EINVAL`, and ceessh's rsync failed at `/`.
+  - `COSMO_O_PATH`, the kernel's own flag: no permission is asked for on the
+    directory itself, and `read` and `getdents64` through it are `-EBADF`.
+  - `lxpath`, in every boot test; `tools/o-path-probe.py`.
+  - Backlog LX-47. Report: `docs/audit/2026-12-25-linux-o-path-report.md`.

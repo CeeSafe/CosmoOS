@@ -6,7 +6,7 @@
 # musl-tools); HAVE_MUSL tells the boot harness to require its output.
 
 LINUX_TEST_OUT := $(OUT)/tests/linux
-LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls lxdev lxbig lxtimer lxwatch lxseccomp lxtrace lxmsg lxtask lxjit lxnetlink lxsysfs lxdgram
+LINUX_TEST_PROGRAMS := lxhello lxtest lxsig lxrights lxcwd lxpty lxlock lxcalls lxdev lxbig lxtimer lxwatch lxseccomp lxtrace lxmsg lxtask lxjit lxnetlink lxsysfs lxdgram lxpath
 LINUX_TEST_CFLAGS := $(USER_CFLAGS) -fno-pic -fno-pie -Wno-missing-prototypes
 # At a fixed address, as Linux programs may be: nothing would relocate them.
 LINUX_TEST_LDFLAGS := $(filter-out -pie,$(USER_LDFLAGS)) --defsym=USER_BASE=0x400000

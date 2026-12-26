@@ -408,6 +408,28 @@ the end the descriptor has, which must allow what is asked (`-EACCES`); a
 socket is `-ENXIO`. The name must be there: in a root without `/dev` it is
 not. Another process's `/proc/<pid>/fd` is walked as text only.
 
+### A directory that is only passed through (`O_PATH`)
+
+A program that follows no symbolic link opens each directory on the way by
+itself, with `O_PATH` or musl's `O_SEARCH`, which is the same bit. With
+`O_DIRECTORY`, `openFlags` makes it `COSMO_O_PATH`, a flag of the kernel's own
+that the native `open` refuses. Then, as on Linux:
+
+- Opening one asks for no permission on the directory itself, only for search
+  on those before it. What goes through it is checked there.
+- So nothing may read through it: `read` and `getdents64` are `-EBADF`, in the
+  VFS (`file_pread`, `file_readdir_as`), whoever holds the handle. Opened again
+  as `"."`, it is read if its permissions allow.
+- The calls on the descriptor itself are `-EBADF` too (`lx_file_of`,
+  `lx_file_of_manage`, `flock`). The `*at` calls, `fchdir`, `fstat`, `dup` and
+  `fcntl` take it, and `F_GETFL` says `O_PATH`.
+- What else is asked with it does not count, `O_CREAT` and the access mode
+  among them. inotify does not tell of it.
+
+Without `O_DIRECTORY`, `O_PATH` is `-EINVAL`, as every unknown flag is: a
+descriptor of a file, a device or a link that is not opened has no form here.
+`fchownat` with `AT_EMPTY_PATH` is `-EBADF` for one, where Linux takes it.
+
 ### Interface ioctls (`netioctl.cee`; shell completeness S1)
 
 BusyBox's `ifconfig` asks about interfaces through netdevice(7)'s

@@ -40,6 +40,8 @@ extern "C" {
     fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
     fn kobject_put(obj: *mut kobject);
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_flags(f: *file) -> u32;
+    const COSMO_O_PATH: u32 = 0x80000;
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
 }
 
@@ -224,6 +226,7 @@ unsafe fn flock(a: *mut syscall_args) -> i64 {
     let op = if (kind == LOCK_UN) UNLOCK else if (kind == LOCK_SH) SHARED else EXCLUSIVE;
     let waits = kind != LOCK_UN && (how & LOCK_NB) == 0;
     let rc = if (f.isNull()) -EINVAL
+        else if ((file_flags(f as *file) & COSMO_O_PATH) != 0) -EBADF
         else vfs_file_lock_as(f, 0 as *void, 0, op | WHOLE | (if (waits) WAIT else 0), 0, 0, 0 as *mut u64);
     kobject_put(obj);
     return rc as i64;

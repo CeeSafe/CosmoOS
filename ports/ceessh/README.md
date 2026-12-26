@@ -43,10 +43,9 @@ where it says so; Unix sockets and an agent cannot, since a message here carries
 
 The process without rights also puts a seccomp filter on itself: a system call that it does not need ends it.
 
-The server has an rsync of its own, which the configuration leaves off, and it does not work here yet. CeeSafe's
-library opens a folder, following no link, through `openat2`, and is built without that where there is no
-`linux/openat2.h`, as in the musl sysroot. It then opens folders with `O_PATH`, which cannot be listed. CeeSafe has to
-mend that first.
+The server has an rsync of its own, which the configuration leaves off. It does not work with this version: the musl
+sysroot has no `linux/openat2.h`, so CeeSafe's library opens the folders of a path one by one, with `O_PATH`, and before
+ceesafec 0.95.124 it also tries to list one that it has opened so. It needs an archive made with a later ceesafec.
 
 ## Tests
 

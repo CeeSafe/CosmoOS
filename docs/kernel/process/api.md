@@ -396,8 +396,7 @@ is the wait flag.
 Constants: `USER_LO` = `VM_USER_LO` (64 KiB), `USER_HI` = `VM_USER_HI`,
 `USER_STACK_TOP` = `0x00007FFFFFFF0000`, `USER_STACK_SIZE` = 8 MiB,
 `USER_MMAP_BASE` = `0x0000100000000000`, `USER_PIE_BASE` =
-`0x0000555500000000`, `USER_INTERP_BASE` = `0x00007F0000000000` (unused
-since M5), `ASLR_STACK_BITS` 22, `ASLR_MMAP_BITS` 28, `ASLR_PIE_BITS`
+`0x0000555500000000`, `ASLR_STACK_BITS` 22, `ASLR_MMAP_BITS` 28, `ASLR_PIE_BITS`
 28, `ASLR_BRK_BITS` 13 (the stack top, mmap base and PIE bias are drawn
 at each exec within those many pages of the constant; design.md §4a),
 `PROCESS_MAX_THREADS` = 256. `user_mmap_base(space)`: where a placement
