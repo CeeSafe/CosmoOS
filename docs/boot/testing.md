@@ -174,6 +174,21 @@ Roadmap M5's acceptance (`tests/boot/security_test.py`, its own CI job,
 | `no-manifest` | the manifest deleted: `cannot read \cosmo\manifest` |
 | `unverified` | `$(OUT)/boot/noverify/` loader on the tampered-kernel image: boots, `UNVERIFIED BOOT` in the banner and a WARN in the log, sysctl `no` |
 
+Stage `secureboot` boots under firmware built with Secure Boot (Debian's `ovmf`
+and `qemu-efi-aarch64`), whose variable store is written with the image's own
+certificate in it and nothing else (`tests/boot/efivars.py`):
+
+| Boot | Expected |
+|---|---|
+| `secure-on` | `Secure Boot: on, this loader's signature was checked`, the kernel's line, `kernel.secure_boot = on`, and verified boot as ever |
+| `secure-setup` | the same firmware with no key in it: `setup` |
+| `secure-changed` | one byte of the loader's code changed: the firmware refuses it, and no line of ours appears |
+| `secure-unsigned` | the signature taken off: refused |
+| `secure-other-key` | signed with a key made for the test: refused |
+
+`test_upgrade_parts` (host) has the upgrader's comparison of two signatures, with
+every byte of one changed and the file cut at every length.
+
 Stage `aslr` (user-space ASLR and W^X) is described in
 `docs/kernel/process/testing.md`, "make test-security, stage aslr".
 

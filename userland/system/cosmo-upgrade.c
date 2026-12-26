@@ -274,6 +274,8 @@ struct member {
 uint64_t upgrade_ustar_octal(const uint8_t *f, size_t n, int32_t *ok);
 bool upgrade_has_dotdot(const char *name);
 int32_t upgrade_address_move(const char *path);
+bool upgrade_loader_trusts(const uint8_t *ldr, size_t len, const uint8_t *manifest);
+bool upgrade_firmware_refuses(const uint8_t *ldr, size_t len, const uint8_t *now, size_t n, const char *what);
 
 /* The archive's regular files and links (mkbootarchive.py's ustar). The
  * count, or -1 with `err`. */
@@ -850,22 +852,6 @@ static const struct member *archive_loader(const struct set *s, struct member **
     if (n < 0)
         return NULL;
     return member_find(*idx, n, "efi/" LOADER);
-}
-
-/* Does loader image `ldr` trust the key that signed set `s`? The loader's
- * ring is a table of { id[8], pub[32], name } (kernel/keyring.h), built
- * from KEYRING_PUBS with revoked keys refused (scripts/gen-keyring.py), so
- * an id followed by a public key that verifies the set's manifest is that
- * key in the loader's ring. */
-static bool loader_trusts(const uint8_t *ldr, size_t len, const struct set *s)
-{
-    struct cosmo_manifest_sig sig;
-    memcpy(&sig, s->file[3] + sizeof(struct cosmo_manifest), sizeof(sig));
-    for (size_t i = 0; i + 8 + 32 <= len; i++)
-        if (ldr[i] == sig.key_id[0] && memcmp(ldr + i, sig.key_id, 8) == 0 &&
-            ed25519_verify(sig.sig, s->file[3], sizeof(struct cosmo_manifest), ldr + i + 8))
-            return true;
-    return false;
 }
 
 /* --- the commands --------------------------------------------------------------------- */
@@ -1870,7 +1856,7 @@ static int upgrade(const char *dir, bool check, const char *stop)
                 dir);
         return EXIT_REFUSED;
     }
-    if (!loader_trusts(loader->data, loader->size, &nw)) {
+    if (!upgrade_loader_trusts(loader->data, loader->size, nw.file[3])) {
         fprintf(stderr, "cosmo-upgrade: %s: its loader does not trust key %s, which signed its set; nothing "
                         "written\n", dir, keyid);
         return EXIT_REFUSED;
@@ -1893,12 +1879,17 @@ static int upgrade(const char *dir, bool check, const char *stop)
         return EXIT_REFUSED;
     }
     /* Between the two switches the new loader starts the current set. */
-    if (!loader_trusts(loader->data, loader->size, &cur)) {
+    if (!upgrade_loader_trusts(loader->data, loader->size, cur.file[3])) {
         fprintf(stderr, "cosmo-upgrade: %s: its loader does not trust key %s, which signed the current set: an "
                         "interruption after the loader switch would leave nothing that boots; nothing written\n",
                 dir, curkey);
         return EXIT_REFUSED;
     }
+    uint8_t *started = NULL;
+    if (esp_read(&e, &e.boot, &started) < 0 ||
+        upgrade_firmware_refuses(loader->data, loader->size, started, e.boot.size, dir))
+        return EXIT_REFUSED;
+    free(started);
     bool same_set = memcmp(cur.file[3], nw.file[3], COSMO_MANIFEST_FILE_SIZE) == 0;
     if (check) {
         say("check: %s; the ESP is %s", same_set ? "this set is already current" : "it would replace the current set",
@@ -2249,8 +2240,10 @@ static int rollback(const char *stop)
         free(bl);
         return EXIT_FAILED;
     }
-    bool set_first = loader_trusts(bl, e.boot.size, &prev);
-    bool loader_first = !set_first && loader_trusts(pl, e.ploader.size, &cur);
+    if (upgrade_firmware_refuses(pl, e.ploader.size, bl, e.boot.size, "\\cosmo\\prev"))
+        return EXIT_REFUSED;
+    bool set_first = upgrade_loader_trusts(bl, e.boot.size, prev.file[3]);
+    bool loader_first = !set_first && upgrade_loader_trusts(pl, e.ploader.size, cur.file[3]);
     free(bl);
     if (!set_first && !loader_first) {
         free(pl);

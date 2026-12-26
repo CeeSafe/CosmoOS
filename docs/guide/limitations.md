@@ -36,10 +36,12 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 ## Boot and security
 
 - Verified boot covers the loader's three files (kernel, boot archive,
-  command line). The **root filesystem is not verified**; the loader is
-  not signed for UEFI **Secure Boot**; there is **no TPM measurement**
-  and **no rollback protection** for manifests or modules (inventory
-  2.9).
+  command line). The **root filesystem is not verified**; there is **no
+  TPM measurement** and **no rollback protection** for manifests or
+  modules (inventory 2.9).
+- **Release images are not signed for UEFI Secure Boot.** They start with
+  it off. An image you build is signed with a key of your own, which you
+  enroll in the machine ([Installing](installing.md), "Secure Boot").
 - **The direct map is at a fixed address.** The kernel itself starts at a
   random one at each boot (KASLR), but its view of all of memory does not
   move. User-space ASLR covers

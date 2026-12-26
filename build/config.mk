@@ -75,6 +75,21 @@ SIGNING_PUB :=
 else
 $(error SIGNING must be dev or release, got '$(SIGNING)')
 endif
+# The loader's own signature, for UEFI Secure Boot (scripts/efisign.py,
+# docs/boot/design.md "Secure Boot"): an RSA key and its certificate, since
+# firmware takes no Ed25519. A developer build has a pair of its own, made on
+# first use like the other. A release build signs with the pair it is given,
+# and without one leaves the loader unsigned, which starts everywhere but
+# under Secure Boot.
+ifeq ($(SIGNING),dev)
+SBSIGN_KEY ?= $(COSMO_KEYDIR)/secureboot.key
+SBSIGN_CERT ?= $(COSMO_KEYDIR)/secureboot.cer
+endif
+SBSIGN_KEY ?=
+SBSIGN_CERT ?=
+ifneq ($(words $(SBSIGN_KEY)),$(words $(SBSIGN_CERT)))
+$(error SBSIGN_KEY and SBSIGN_CERT go together: '$(SBSIGN_KEY)' '$(SBSIGN_CERT)')
+endif
 # The signing identity as a file whose contents change exactly when the
 # key path, the trusted set or the revoked list does (scripts/
 # write-if-changed below, in kernel/kernel.mk): the key ring, every

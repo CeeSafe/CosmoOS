@@ -74,7 +74,7 @@ Open lines (struck lines are not counted):
 ## Boot chain and verified boot
 
 - ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
-- **BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.
+- ~~**BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.~~ Done 2026-12-24: the build signs it with a key of its own ([report](audit/2026-12-24-secure-boot-report.md)); releases are BOOT-15.
 - **BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
 - **BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever; needs signature versions and a recovery-safe policy.
@@ -89,6 +89,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-17** correctness, S. In rare x86-64 boots nothing the loader says reaches the serial console (two since 2026-11-19).~~ Found and fixed 2026-12-24: a timer of the firmware's took the byte the loader tests the port with ([report](audit/2026-12-24-loader-serial-report.md)).
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
 - **BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.
+- **BOOT-15** security, S. Release images' loader is unsigned: the owner makes an RSA key for it (`scripts/efisign.py keygen`), keeps it beside the release key, checks in the certificate, and the release workflow passes `SBSIGN_KEY` and `SBSIGN_CERT`. A shim signed by Microsoft, which would start without enrolling anything, is a request of its own.
 
 ## Build and tooling
 

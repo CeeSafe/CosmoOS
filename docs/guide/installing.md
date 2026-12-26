@@ -294,7 +294,38 @@ A loader built from source with `VERIFY_BOOT=0` checks nothing; the
 kernel then prints the banner `UNVERIFIED BOOT: the loader was built with
 VERIFY_BOOT=0 and checked nothing` and logs it as a warning. The release
 images never do. What verified boot does not cover -- the root
-filesystem, Secure Boot, rollback -- is in [Known
-limitations](limitations.md).
+filesystem, rollback -- is in [Known limitations](limitations.md).
+
+## Secure Boot
+
+Verified boot starts with the loader, so somebody who can write to the
+disk could replace the loader itself. UEFI Secure Boot closes that: the
+firmware then starts only a loader signed with a key it was given. An
+image you build from source (`make image`) has its loader signed with a
+key of your own, made on the first build and kept in
+`~/.config/cosmoos/keys`. The published release images have an unsigned
+loader for now, which starts only with Secure Boot off.
+
+To turn it on for your own image, in the firmware's setup:
+
+1. Find Secure Boot's key management, and enroll the file
+   `cosmo.cer` from the CosmoOS disk's boot partition into
+   `db`. Firmware in setup mode wants a platform key (PK) and a
+   key-exchange key (KEK) too: the same file serves for all three.
+2. Turn Secure Boot on, set a password for the firmware's setup, save
+   and start.
+
+The boot log then says so, and so does the running system:
+
+```text
+Secure Boot: on, this loader's signature was checked
+cosmo$ sysctl kernel.secure_boot
+kernel.secure_boot = on
+```
+
+Keep the maker's keys if another system on the machine needs them:
+Windows does, and so do some graphics cards. With Secure Boot on,
+`cosmo-upgrade` takes only a release whose loader has the same key, and
+says so before it writes anything.
 
 Next: [First boot and the shell](shell.md).

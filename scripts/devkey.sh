@@ -1,5 +1,6 @@
 #!/bin/sh
 # devkey.sh ensure DIR
+# devkey.sh ensure-secureboot DIR
 #
 # Make sure DIR holds a developer signing key pair (dev.key, dev.pub), creating
 # one with scripts/modsign.py keygen if it does not. The build calls this for
@@ -13,12 +14,20 @@
 # private temporary directory and moved into place atomically, and the
 # check afterwards accepts only a complete pair, so both builds end up
 # signing with the same key that the ring embeds.
+#
+# ensure-secureboot does the same for the pair that signs the loader for UEFI
+# Secure Boot (secureboot.key, secureboot.cer; scripts/efisign.py).
 set -eu
 
 cmd=${1:-}
 dir=${2:-}
-if [ "$cmd" != ensure ] || [ -z "$dir" ]; then
-    echo "usage: devkey.sh ensure DIR" >&2
+case "$cmd" in
+    ensure)            key=dev.key; pub=dev.pub ;;
+    ensure-secureboot) key=secureboot.key; pub=secureboot.cer ;;
+    *)                 dir="" ;;
+esac
+if [ -z "$dir" ]; then
+    echo "usage: devkey.sh ensure|ensure-secureboot DIR" >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -33,20 +42,24 @@ case "$dir" in
         exit 1 ;;
 esac
 
-if [ -f "$dir/dev.key" ] && [ -f "$dir/dev.pub" ]; then
+if [ -f "$dir/$key" ] && [ -f "$dir/$pub" ]; then
     exit 0
 fi
 tmp=$(mktemp -d "$dir/.devkey.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-"${PYTHON:-python3}" "$here/modsign.py" keygen --out-key "$tmp/dev.key" --out-pub "$tmp/dev.pub" >/dev/null
-chmod 600 "$tmp/dev.key"
-chmod 644 "$tmp/dev.pub"
-# The key first, then the public half: a reader that sees dev.pub also
-# sees the matching dev.key. A racing generator that got there first wins
-# (mv onto an existing file is atomic; ours is discarded by the check).
-if [ ! -f "$dir/dev.key" ]; then
-    mv "$tmp/dev.key" "$dir/dev.key"
-    mv "$tmp/dev.pub" "$dir/dev.pub"
-    echo "devkey: new development signing key in $dir (private key never leaves this machine)"
+if [ "$cmd" = ensure ]; then
+    "${PYTHON:-python3}" "$here/modsign.py" keygen --out-key "$tmp/$key" --out-pub "$tmp/$pub" >/dev/null
+else
+    "${PYTHON:-python3}" "$here/efisign.py" keygen --out-key "$tmp/$key" --out-cert "$tmp/$pub"
 fi
-[ -f "$dir/dev.key" ] && [ -f "$dir/dev.pub" ]
+chmod 600 "$tmp/$key"
+chmod 644 "$tmp/$pub"
+# The key first, then the public half: a reader that sees the public half
+# also sees the matching key. A racing generator that got there first wins
+# (mv onto an existing file is atomic; ours is discarded by the check).
+if [ ! -f "$dir/$key" ]; then
+    mv "$tmp/$key" "$dir/$key"
+    mv "$tmp/$pub" "$dir/$pub"
+    echo "devkey: new development key $key in $dir (private key never leaves this machine)"
+fi
+[ -f "$dir/$key" ] && [ -f "$dir/$pub" ]

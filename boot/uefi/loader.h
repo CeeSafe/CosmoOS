@@ -103,6 +103,8 @@ EFI_STATUS alloc_pages_low(UINTN pages, uint32_t type, EFI_PHYSICAL_ADDRESS *out
 bool firmware_breaks_on_os_types(const CHAR16 *vendor);
 /* boot_entry.cee: the boot partition's GUID, and the firmware's boot entry
  * for each CosmoOS copy (docs/boot/design.md, "The boot entry"). */
+/* firmware_info.cee: the firmware's system table, its ACPI tables and Secure Boot's state, for the kernel. */
+void firmware_describe(struct cosmoboot_info *info, EFI_SYSTEM_TABLE *st);
 bool boot_partition_guid(EFI_SYSTEM_TABLE *st, EFI_HANDLE device, uint8_t *out);
 void boot_entry_register(EFI_SYSTEM_TABLE *st, EFI_HANDLE image);
 

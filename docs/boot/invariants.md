@@ -166,8 +166,9 @@ and the kernel says so in its banner (`UNVERIFIED BOOT`), its log and
 `kernel.verified_boot`. There is no runtime switch. Check: `make
 test-security` (each file tampered, another key, a forged key id, no
 manifest; the override), and the boot harness's required `verified boot`
-lines and forbidden `UNVERIFIED BOOT` on every boot. Gap: the loader is
-not itself signed for UEFI Secure Boot, so replacing it defeats the check.
+lines and forbidden `UNVERIFIED BOOT` on every boot. The loader itself is the
+firmware's to check: it is signed for UEFI Secure Boot, and where that is off
+replacing it defeats the check.
 
 ## BT16. After `ExitBootServices` the loader writes only to the port the firmware names
 

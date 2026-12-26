@@ -135,6 +135,11 @@
 #define COSMOBOOT_VERIFIED 1u        /* every file matched a manifest signed by verify_key_id */
 #define COSMOBOOT_KEY_ID_SIZE 8u
 
+/* secure_boot values */
+#define COSMOBOOT_SECURE_BOOT_OFF   1u   /* the firmware checked nothing, or has no Secure Boot */
+#define COSMOBOOT_SECURE_BOOT_ON    2u   /* the firmware checked the loader's signature before it started it */
+#define COSMOBOOT_SECURE_BOOT_SETUP 3u   /* off, and the firmware takes keys from anyone (setup mode) */
+
 struct cosmoboot_mem_entry {
     uint64_t base;   /* physical address, page aligned */
     uint64_t length; /* bytes, page multiple */
@@ -245,7 +250,7 @@ struct cosmoboot_info {
      * ring names keys). A loader built with VERIFY_BOOT=0 checks nothing
      * and writes zeros: the kernel then reports an unverified boot. */
     uint32_t verify_flags;    /* COSMOBOOT_VERIFIED */
-    uint32_t reserved3;
+    uint32_t secure_boot;     /* COSMOBOOT_SECURE_BOOT_*; 0 from a loader older than the field (it was reserved, 0) */
     uint8_t  verify_key_id[COSMOBOOT_KEY_ID_SIZE];
 
     /* v9: the serial console the firmware describes (ACPI SPCR; docs/boot/

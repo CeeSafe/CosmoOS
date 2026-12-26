@@ -6,6 +6,8 @@
 // An upgrade replaces /etc/cosmo-release.conf unless it was changed on the machine, and never replaces the `cosmoos`
 // line cosmo-install wrote into /etc/pkg/repos.conf; so after the root is brought to the new release, cosmo-upgrade
 // moves the old prefix in those two files to the new one.
+//
+// And the question whether the machine's firmware would start a new loader, which only the running system can answer.
 
 @header("fcntl.h", "string.h", "unistd.h")
 extern "C" {
@@ -20,6 +22,7 @@ extern "C" {
     fn unlink(path: *CChar) -> i32;
     // upgrade_parts.cee's export.
     fn upgrade_address_move_text(buf: *mut u8, n: usize) -> u32;
+    fn upgrade_same_signer(a: *u8, an: usize, b: *u8, bn: usize) -> bool;
 
     @cvalue("O_RDONLY")
     const O_RDONLY: u32 = 0;
@@ -102,4 +105,33 @@ unsafe fn moveFile(path: *CChar) -> i32 {
         return -1;
     }
     return truncate<i32>(count);
+}
+
+@header("cosmo/syscall.h")
+extern "C" {
+    fn cosmo_sysctl(name: *CChar, buf: *mut CChar, len: usize) -> i64;
+}
+
+/// Safety: `text` is readable to its zero.
+unsafe fn complain(text: *CChar) {
+    write(2, text as *void, strlen(text));
+}
+
+/// Where the firmware checks the loader (Secure Boot is on), whether it would refuse `ldr`, which goes where the loader
+/// `now` is: when it is not signed with the same key. Said on standard error, for the set `what`.
+/// Safety: `ldr` holds `len` bytes, `now` `nowLen`; `what` is a terminated string.
+@export("upgrade_firmware_refuses")
+unsafe fn firmwareRefuses(ldr: *u8, len: usize, now: *u8, nowLen: usize, what: *CChar) -> bool {
+    var said = [0u8; 8];
+    let n = cosmo_sysctl("kernel.secure_boot\0".ptr as *CChar, borrow mut said as *mut [u8; 8] as *mut CChar, 8);
+    if (n < 2 || said[0] != 'o' as u8 || said[1] != 'n' as u8 || upgrade_same_signer(ldr, len, now, nowLen)) {
+        return false;
+    }
+    complain("cosmo-upgrade: \0".ptr as *CChar);
+    complain(what);
+    complain(
+        ": Secure Boot is on, and its loader is not signed with the key of the one that started this machine: the \0".ptr as *CChar,
+    );
+    complain("firmware would refuse it; nothing written\n\0".ptr as *CChar);
+    return true;
 }

@@ -445,7 +445,9 @@ must match the target's real or saved uid, or the caller must hold
   `kernel.rootdev` (the block device that names now, `""` when none;
   `docs/kernel-services/vfs/design.md`, "Boot composition"),
   `kernel.verified_boot` (`yes <key id>` when the loader verified the
-  boot, `no` otherwise; `docs/boot/design.md`, "Verified boot"), `hw.ncpu`,
+  boot, `no` otherwise; `docs/boot/design.md`, "Verified boot"),
+  `kernel.secure_boot` (`on`, `off`, `setup` or `unknown`, as the firmware told the
+  loader; the same page, "Secure Boot"), `hw.ncpu`,
   `vm.page_size`, `vm.pages_total`, `vm.pages_free`, `vm.cache_pages`
   and `vm.cache_limit` (the page cache's size and its reclaim limit,
   `docs/kernel/security/design.md` §3), since the file-regions unit

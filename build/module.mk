@@ -22,6 +22,8 @@ MODSIGN := $(PYTHON) $(ROOT)/scripts/modsign.py
 ifeq ($(SIGNING),dev)
 $(MODSIGN_KEY) $(SIGNING_PUB) &: $(ROOT)/scripts/devkey.sh $(ROOT)/scripts/modsign.py
 	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure $(COSMO_KEYDIR)
+$(COSMO_KEYDIR)/secureboot.key $(COSMO_KEYDIR)/secureboot.cer &: $(ROOT)/scripts/devkey.sh $(ROOT)/scripts/efisign.py
+	$(Q)PYTHON=$(PYTHON) $(ROOT)/scripts/devkey.sh ensure-secureboot $(COSMO_KEYDIR)
 endif
 
 MODULES := hello virtio virtio_blk virtio_scsi virtio_rng virtio_console virtio_net virtio_gpu nvme e1000e alx rtl8168 rtl8125 vmxnet3 igb ena gve xhci usb_storage usb_hub usb_ether usb_hid ahci cosmotest cosmotest_dep cosmotest_fail

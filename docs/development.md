@@ -278,6 +278,7 @@ Set on the command line (`make BUILD=release test`) or in the environment.
 | `SIGNING` | `dev` | `dev`: sign with a per-machine developer key created on first use outside the tree; `release`: `MODSIGN_KEY` and `KEYRING_PUBS` must be given, nothing is generated (`tools/keys/README.md`) |
 | `COSMO_KEYDIR` | `$HOME/.config/cosmoos/keys` | Where `SIGNING=dev` keeps `dev.key` (0600) and `dev.pub`; never inside the repository |
 | `MODSIGN_KEY` | `$(COSMO_KEYDIR)/dev.key` | Ed25519 seed used by `build/module.mk` to sign modules |
+| `SBSIGN_KEY`, `SBSIGN_CERT` | `$(COSMO_KEYDIR)/secureboot.key`, `.cer` | RSA key (PEM) and certificate (DER) the UEFI loader is signed with for Secure Boot (`scripts/efisign.py`, docs/boot/design.md). With `SIGNING=release` they are empty unless given, and the loader is then unsigned |
 | `KEYRING_PUBS` | `$(COSMO_KEYDIR)/dev.pub` + `tools/keys/*.pub` | Public keys compiled into the kernel's trusted ring |
 | `PKGSIGN_KEY` | `$(MODSIGN_KEY)` | Key that signs packages and the `INDEX` |
 | `PKG_TRUST_PUB` | first of `KEYRING_PUBS` | Public key shipped as `/etc/pkg/keys/<name>.pub` for `pkg` |

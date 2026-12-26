@@ -1878,6 +1878,9 @@ ELF relocation parser is untrusted input to the loader).
   different kernel bases, with crash symbolisation still correct; a QEMU
   boot with OVMF's Secure Boot enrolled with the project key boots the
   release image, and refuses a loader with one byte changed.
+  *2026-12-24: `test-security`'s stages `kaslr` and `secureboot` do both, the
+  second with the build's own key; the release image waits for the owner's
+  (BOOT-15; [report](audit/2026-12-24-secure-boot-report.md)).*
 
 Size: about 1.0x.
 

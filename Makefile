@@ -181,7 +181,7 @@ $(MANIFEST): $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MODSIGN_KEY) $
 
 $(IMAGE): $(KERNEL_SHIP_ELF) $(LOADER_EFI) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST) $(ROOT)/scripts/mkimage.sh $(ROOT)/scripts/mkgpt.py
 	$(call log,IMAGE,$@)
-	$(Q)MKIMAGE_TWO_SETS=$(filter release,$(BUILD)) $(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST)
+	$(Q)MKIMAGE_TWO_SETS=$(filter release,$(BUILD)) $(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(BOOT_ARCHIVE) $(CMDLINE_FILE) $(MANIFEST) $(SBSIGN_CERT)
 
 # The installer ISO (roadmap 1.3 R1; docs/boot/design.md, "The installer
 # ISO"; scripts/mkiso.py). It boots from a CD the kernel cannot read, so its
@@ -211,7 +211,7 @@ $(ISO_MANIFEST): $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(MODSIGN_KEY
 	$(Q)$(PYTHON) $(ROOT)/scripts/mkmanifest.py sign --key $(MODSIGN_KEY) --out $@ $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE)
 $(ISO_DISK): $(KERNEL_SHIP_ELF) $(LOADER_EFI) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(ISO_MANIFEST) $(ROOT)/scripts/mkimage.sh $(ROOT)/scripts/mkgpt.py
 	$(call log,IMAGE,$@)
-	$(Q)MKIMAGE_ESP=fit $(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(ISO_MANIFEST)
+	$(Q)MKIMAGE_ESP=fit $(ROOT)/scripts/mkimage.sh $@ $(LOADER_EFI) $(KERNEL_SHIP_ELF) $(ISO_ARCHIVE) $(CMDLINE_FILE) $(ISO_MANIFEST) $(SBSIGN_CERT)
 $(ISO_IMAGE): $(ISO_DISK) $(ROOT)/scripts/mkiso.py
 	$(call log,ISO,$@)
 	$(Q)$(PYTHON) $(ROOT)/scripts/mkiso.py iso $(ISO_DISK) $@ >/dev/null

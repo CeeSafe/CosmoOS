@@ -1,12 +1,15 @@
 #!/bin/sh
-# mkimage.sh OUTPUT.img BOOTX64.EFI kernel.elf boot.tar cmdline manifest
+# mkimage.sh OUTPUT.img BOOTX64.EFI kernel.elf boot.tar cmdline manifest [secureboot.cer]
 #
 # Build the boot disk: a GPT disk whose partition 1 is a FAT32 EFI System
 # Partition holding the UEFI loader at the removable-media fallback path,
 # the kernel where the loader expects it, the boot archive (init and
 # boot-time kernel modules, see mkbootarchive.py), the command line
 # \cosmo\cmdline and the signed manifest \cosmo\manifest over those three
-# (mkmanifest.py; docs/boot/design.md, "Verified boot"). Uses mtools and
+# (mkmanifest.py; docs/boot/design.md, "Verified boot"). A seventh file is
+# the certificate of the loader's own signature, \cosmo.cer (not in
+# \cosmo, where an upgrade allows its own files only): a
+# machine's firmware menu enrolls it from there ("Secure Boot"). Uses mtools and
 # scripts/mkgpt.py, so no root or loop devices are needed on any host. The
 # installer copies partition 1 byte for byte (roadmap M2, M5).
 set -eu
@@ -17,6 +20,7 @@ kernel=$3
 archive=$4
 cmdline=$5
 manifest=$6
+cert=${7:-}
 here=$(cd "$(dirname "$0")" && pwd)
 
 # 64 MiB is the smallest size mformat reliably formats as FAT32. The boot
@@ -58,6 +62,7 @@ mcopy -i "$esp" "$kernel" ::/cosmo/kernel.elf
 mcopy -i "$esp" "$archive" ::/cosmo/boot.tar
 mcopy -i "$esp" "$cmdline" ::/cosmo/cmdline
 mcopy -i "$esp" "$manifest" ::/cosmo/manifest
+[ -z "$cert" ] || mcopy -i "$esp" "$cert" ::/cosmo.cer
 
 python3 "$here/mkgpt.py" "$out.tmp" "$esp"
 rm -f "$esp"

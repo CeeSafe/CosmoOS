@@ -26,6 +26,8 @@
 #               with no serial console attached: make test-platforms)
 #   QEMU_VIRT_OPTS  appended to AArch64's -machine virt options (for example
 #               `,highmem=off`; make test-platforms)
+#   QEMU_Q35_OPTS  the same for x86's -machine q35 (for example ,smm=on, which
+#               firmware with Secure Boot needs)
 #   QEMU_REBOOT 1 lets a guest reset restart the machine (default: QEMU
 #               exits on a reset, -no-reboot)
 #   QEMU_SEMIHOSTING  0 leaves AArch64's semihosting out: the kernel's exit
@@ -426,7 +428,7 @@ iommu_dev=""
 fw_net="-fw_cfg name=opt/org.tianocore/IPv4Support,string=no -fw_cfg name=opt/org.tianocore/IPv6Support,string=no"
 [ "${QEMU_FIRMWARE_NET:-0}" = 1 ] && fw_net=""
 exec ${QEMU_WRAP:-} qemu-system-x86_64 \
-    -machine q35,accel="${QEMU_ACCEL:-tcg}" \
+    -machine "q35,accel=${QEMU_ACCEL:-tcg}${QEMU_Q35_OPTS:-}" \
     $iommu_dev \
     -cpu "${QEMU_CPU:-qemu64,+nx,+svm,+npt}" \
     -smp "${QEMU_SMP:-4}" \

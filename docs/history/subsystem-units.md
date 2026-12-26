@@ -5053,6 +5053,13 @@ See the [history index](README.md).
   - `test_spec`; the self-test `user-tables`; `make test-guard` on x86-64.
   - Backlog SEC-16 narrowed (Cortex-A75, Retbleed, SRSO), SEC-20 opened.
   - Report: `docs/audit/2026-12-24-page-isolation-report.md`.
+- **The loader signed for UEFI Secure Boot** (2026-12-24, `secure-boot`):
+  - `scripts/efisign.py` (keys, certificate, Authenticode, in the standard library); the
+    build signs what it links; `\cosmo.cer`; `kernel.secure_boot`;
+    `cosmo-upgrade` refuses a loader the firmware would not start.
+  - `make test-security`, stage `secureboot`; `test_upgrade_parts`.
+  - Backlog BOOT-2 closed, BOOT-15 opened.
+  - Report: `docs/audit/2026-12-24-secure-boot-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

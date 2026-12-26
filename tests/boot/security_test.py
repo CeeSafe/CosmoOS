@@ -51,6 +51,15 @@ window, and root reads the same address in the kernel's log as the loader
 printed. A fourth, with "kaslr=off" on its command line (signed again), runs
 at the linked address and says so.
 
+Stage `secureboot` (UEFI Secure Boot, docs/boot/design.md, "Secure Boot"):
+firmware that has the key of the image's own certificate and no other starts
+the signed image, and the kernel and the sysctl kernel.secure_boot say so. It
+does not start a loader with one byte changed, one with no signature, or one
+signed by another key: none of them prints a line. The same firmware before
+anyone enrolled a key says "setup". This stage needs firmware built with
+Secure Boot beside an empty variable store (Debian's ovmf and
+qemu-efi-aarch64 have both); without them it is skipped, and says so.
+
 The image's files are read and written through mtools at partition 1's
 offset (scripts/mkmanifest.py). Every boot's serial log is kept in the
 work directory. Exit 0 PASS, 1 FAIL.
@@ -61,6 +70,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -68,6 +78,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import efisign  # noqa: E402
+import efivars  # noqa: E402
 import mkmanifest  # noqa: E402
 import modsign  # noqa: E402
 from install_test import EXIT_SUCCESS, Boot, Fail, need  # noqa: E402
@@ -469,13 +481,118 @@ def stage_kaslr(args, results):
     results.append(line + ")")
 
 
+# Firmware built with Secure Boot, and the empty variable store that goes with it.
+SECURE_FIRMWARE = {
+    "x86_64": [("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+               ("/usr/share/OVMF/OVMF_CODE_4M.ms.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+               ("/usr/share/OVMF/OVMF_CODE.secboot.fd", "/usr/share/OVMF/OVMF_VARS.fd")],
+    "aarch64": [("/usr/share/AAVMF/AAVMF_CODE.secboot.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"),
+                ("/usr/share/AAVMF/AAVMF_CODE.ms.fd", "/usr/share/AAVMF/AAVMF_VARS.fd")],
+}
+CERTIFICATE = "::/cosmo.cer"
+FIRMWARE_REFUSAL = re.compile(r"failed to (?:load|start) Boot\w+ .*: (Access Denied|Security Violation)")
+
+
+def secure_env(arch, firmware, variables):
+    env = {"OVMF_CODE": firmware, "QEMU_VARS": variables}
+    if arch == "x86_64":
+        # The variables are the firmware's alone only in system management mode.
+        env["QEMU_Q35_OPTS"] = ",smm=on"
+        env["QEMU_EXTRA"] = (os.environ.get("QEMU_EXTRA", "") +
+                             " -global driver=cfi.pflash01,property=secure,value=on").strip()
+    return env
+
+
+def secure_boot(args, results, name, env, state):
+    """Boots the image unchanged under `env`: what the loader, the kernel and the sysctl say is `state`."""
+    said = {"on": "Secure Boot: on, this loader's signature was checked",
+            "setup": "Secure Boot: off, the firmware is in setup mode"}[state]
+    b = Boot(name, variant(args, name), args.workdir, env, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        need(b.text(), rf"^{re.escape(said)}$", name)
+        need(b.text(), r"^\[ INFO\] boot: Secure Boot " + ("on: " if state == "on" else "off, the firmware is in setup"),
+             name)
+        out = b.run("sysctl kernel.secure_boot kernel.verified_boot")
+        need(out, rf"^kernel\.secure_boot = {state}$", name)
+        need(out, r"^kernel\.verified_boot = yes ", name)
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"{name}: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    results.append(f"secureboot/{name}: PASS in {b.elapsed():.1f}s (kernel.secure_boot = {state})")
+
+
+def firmware_refuses(args, results, name, env, loader):
+    """The image with `loader` for its own: the firmware says no, and nothing of ours runs."""
+    image = variant(args, name)
+    mkmanifest.esp_put(image, "::/EFI/BOOT/" + os.path.basename(args.noverify_loader), loader)
+    log_path = os.path.join(args.workdir, f"boot-{name}.log")
+    with open(log_path, "wb") as log, open(os.path.join(args.workdir, f"boot-{name}-qemu.log"), "wb") as err:
+        p = subprocess.Popen([os.path.join(ROOT, "scripts", "qemu-run.sh"), image], stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=err, env={**os.environ, **env})
+        try:
+            deadline = time.monotonic() + args.timeout
+            found = None
+            while found is None and time.monotonic() < deadline and p.poll() is None:
+                time.sleep(0.5)
+                with open(log_path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                found = FIRMWARE_REFUSAL.search(text)
+                if "cosmoboot" in text:
+                    raise Fail(f"{name}: the firmware started the loader")
+            if found is None:
+                raise Fail(f"{name}: no refusal from the firmware")
+        finally:
+            p.kill()
+            p.wait()
+    results.append(f"secureboot/{name}: PASS (the firmware: {found.group(1)})")
+
+
+def stage_secureboot(args, results):
+    arch = os.environ.get("QEMU_ARCH", "x86_64")
+    pair = next((p for p in SECURE_FIRMWARE[arch] if all(map(os.path.exists, p))), None)
+    if pair is None:
+        results.append("secureboot: SKIPPED (no firmware with Secure Boot here; Debian: ovmf, qemu-efi-aarch64)")
+        return
+    listing = subprocess.run(["mdir", "-b", "-i", f"{args.image}@@{mkmanifest.esp_offset(args.image)}", "::/"],
+                             check=True, stdout=subprocess.PIPE, text=True).stdout
+    if "cosmo.cer" not in listing.lower():
+        results.append("secureboot: SKIPPED (a build without a Secure Boot key: SBSIGN_KEY)")
+        return
+    cert = mkmanifest.esp_get(args.image, CERTIFICATE)
+    signed = mkmanifest.esp_get(args.image, "::/EFI/BOOT/" + os.path.basename(args.noverify_loader))
+    efisign.verify(signed, cert)
+
+    def variables(name, enrolled=True):
+        path = os.path.join(args.workdir, f"vars-{name}.fd")
+        if enrolled:
+            efivars.enroll(pair[1], path, cert)
+        else:
+            shutil.copyfile(pair[1], path)
+        return secure_env(arch, pair[0], path)
+
+    secure_boot(args, results, "secure-on", variables("on"), "on")
+    secure_boot(args, results, "secure-setup", variables("setup", enrolled=False), "setup")
+    # A byte of its text, which starts at 0x1000 in memory and right behind the headers in the file.
+    firmware_refuses(args, results, "secure-changed", variables("changed"), flip(signed, 0x800))
+    firmware_refuses(args, results, "secure-unsigned", variables("unsigned"), bytes(efisign.unsigned(signed)[0]))
+    key = efisign.rsa_new()
+    other = efisign.certificate(key, "another key")
+    issuer, serial = efisign.cert_fields(other, "another key")[:2]
+    firmware_refuses(args, results, "secure-other-key", variables("other"),
+                     efisign.sign(signed, key[0], key[2], other, issuer, serial))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--noverify-loader", required=True)
     ap.add_argument("--key", help="the build's signing key (MODSIGN_KEY); the verify stage alone needs it")
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--stages", default="verify,aslr,priv,kaslr")
+    ap.add_argument("--stages", default="verify,aslr,priv,kaslr,secureboot")
     ap.add_argument("--timeout", type=float, default=240.0, help="per boot")
     args = ap.parse_args()
     if "verify" in args.stages.split(",") and not args.key:
@@ -494,6 +611,8 @@ def main():
             stage_priv(args, results)
         if "kaslr" in stages:
             stage_kaslr(args, results)
+        if "secureboot" in stages:
+            stage_secureboot(args, results)
     except Fail as e:
         for r in results:
             print(f"test-security: {r}")

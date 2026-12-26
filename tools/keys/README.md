@@ -23,6 +23,10 @@ should carry. `make reproducible` builds twice with the same key
 directory, so the outputs still compare equal. CI uses an ephemeral key
 directory under `/tmp` that is created in the job and never uploaded.
 
+`dev.key`'s neighbours `secureboot.key` and `secureboot.cer` sign the UEFI loader
+for Secure Boot (docs/boot/design.md, "Secure Boot"): an RSA pair made in the same
+way, which only a machine trusts where someone enrolled the certificate.
+
 ## Release signing
 
 The 1.0 release key (roadmap M6): its public half is the one `*.pub`
