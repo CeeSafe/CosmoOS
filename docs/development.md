@@ -549,6 +549,17 @@ exercise an ARM64 host. GitHub's hosted ARM64 runners are not enabled
 for this private repository; when they are, the same matrix can add the
 host dimension.
 
+Every `make` in the workflow builds with four jobs, the hosted runner's
+four CPUs: the workflow sets `MAKEFLAGS: -j4` for all its steps (since
+2026-12-26; until then each build ran on one CPU). A test still boots
+alone on a quiet runner. Each step's `make` names one goal, and make runs
+a goal's recipe, the test and its QEMU, only after everything the goal is
+made from is built. So a new step that builds and tests must run `make`
+once for the build and once for the test, never `make all test`: with
+`-j` the two goals are made side by side and the boot runs beside the
+build, where it fails its timing bounds
+([Running the matrix](#running-the-matrix)).
+
 ## Releases
 
 `make release` (roadmap M6) builds one architecture's release set with
