@@ -176,6 +176,25 @@ a red CI run rather than a quiet skip. The guest prints
 `HID-KEYTEST-READY` and the harness waits for it, so the keys cannot
 arrive while an earlier test still owns the tty.
 
+**`hid-mouse`** (whenever the harness attached one). After the last key the
+harness moves the mouse twelve times, clicks, and turns the wheel twice; the
+test, last but for the console's own, asks `input.cee` what every pointer has
+done since `hid-arm`. The sums must be what the harness sent, whole: the device
+adds up what it was told between two polls, so how many events they came in is
+its own affair. On x86-64 the machine has a PS/2 mouse too, and QEMU sends the
+motion to whichever was polled last, which is the one on USB; on AArch64 there
+is no other.
+
+**`tests/host/test_usb_hid.c`** runs the driver against a simulated device:
+the reports of a keyboard, of a boot mouse, of a wireless receiver with twelve
+bits of motion in the second of its numbered reports; a tablet and a volume
+knob; endpoints that halt once, ten times, for ever, and while the worker is at
+another; removal with a request out, called back late, or kept by the
+controller; no memory at each allocation. Three thousand descriptors are made
+at random from a layout, in the several ways a descriptor can say it, and what
+the mouse reports must come out as it went in; forty thousand are noise.
+Thirteen deliberate faults in the driver are each caught.
+
 **`usb-hub-unplug`** (the `QEMU_KBD=hub` shape). The hub's root port is
 taken away with a device behind it: the hub and its child both leave the
 bus, both releases run, and putting the port back brings the hub and --

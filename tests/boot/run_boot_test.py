@@ -1311,7 +1311,12 @@ def main():
     if not args.expect_panic and args.expect_selftest != "no" and have_kbd:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from keytest import KeyTest
-        keytest = KeyTest()
+        # The mouse takes the port that the hub would; behind a hub's keyboard, the network adapter's when it is free.
+        mouse = "2" if KBD != "hub" else "4" if os.environ.get("QEMU_NIC") != "usb" else None
+        keytest = KeyTest(mouse)
+        if mouse is not None:
+            REQUIRED_MARKERS.append(r"^\[ INFO\] usb-hid: usb0-\d+ is a mouse on endpoint 0x[0-9a-f]{2}, interval \d+, "
+                                    r"8-bit motion, a wheel$")
         env.update(keytest.env())
 
     # Phase 9: the interactive shell harness types at the console prompt

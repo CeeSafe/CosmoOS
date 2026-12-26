@@ -5039,6 +5039,13 @@ See the [history index](README.md).
   - `test_raw`, `test_socket`; `lxraw` in every boot; `test-busybox`.
   - Backlog NET-11 narrowed.
   - Report: `docs/audit/2026-12-24-raw-sockets-report.md`.
+- **USB mice, and receivers with a keyboard and a mouse** (2026-12-24, `usb-mouse`):
+  - `usb_hid` is in CeeSafe: every keyboard and mouse of a device, a mouse by its report
+    descriptor, their reports to `/dev/input`; an endpoint that halts is cleared and asked
+    again. Escape reaches the console.
+  - `test_usb_hid`; the self-test `hid-mouse`, for which the harness moves a mouse.
+  - Backlog DRV-36 and DRV-37 opened.
+  - Report: `docs/audit/2026-12-24-usb-mouse-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

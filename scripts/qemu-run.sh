@@ -220,6 +220,8 @@ if [ "$usb" != "0" ]; then
     nec) xhci_model=nec-usb-xhci ;;
     *)   xhci_model=qemu-xhci ;;
     esac
+    # A disc drive takes a port of its own beside the four that the devices below may.
+    [ -z "${QEMU_USBCD:-}" ] || xhci_model="$xhci_model,p2=6,p3=6"
     usb_devs="-device $xhci_model,id=xhci0 -drive if=none,id=usbdisk,format=raw,file=$usbdisk -device usb-storage,bus=xhci0.0,drive=usbdisk,serial=cosmo-test-usb"
     # The keyboard (docs/drivers/usb/api.md, "The keyboard"): QEMU_KBD is
     # root (default: a usb-kbd on a root port), hub (the same keyboard
@@ -231,6 +233,10 @@ if [ "$usb" != "0" ]; then
     hub) usb_devs="$usb_devs -device usb-hub,id=hub0,bus=xhci0.0,port=2 -device usb-kbd,bus=xhci0.0,port=2.1" ;;
     *)   usb_devs="$usb_devs -device usb-kbd,bus=xhci0.0,port=3" ;;
     esac
+    # QEMU_MOUSE=PORT: a mouse there (the boot test sets it, and moves it over QMP as it types).
+    if [ -n "${QEMU_MOUSE:-}" ]; then
+        usb_devs="$usb_devs -device usb-mouse,bus=xhci0.0,port=$QEMU_MOUSE"
+    fi
     if [ "$nic" = usb ]; then
         usb_devs="$usb_devs -device usb-net,bus=xhci0.0,port=4,netdev=n0,mac=52:54:00:c0:5f:09"
     fi

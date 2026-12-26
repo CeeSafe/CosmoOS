@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 11 | 0 | 1 | 15 | 27 |
+| Drivers and platforms | 11 | 0 | 2 | 16 | 29 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **20** | **38** | **119** | **226** |
+| **all** | **49** | **20** | **39** | **120** | **228** |
 
 ## Block devices
 
@@ -200,6 +200,8 @@ Open lines (struck lines are not counted):
 - **DRV-33** correctness, M. `gve` has run only against a simulated device (`tests/host/test_gve.c`): QEMU has no model of the adapter, and no machine at Google has been tried. Not in it: several queues with receive-side scaling, checksum and segmentation offload, and jumbo frames (`drivers/network/README.md`).
 - **DRV-34** nice-to-have, M. `virtio_scsi`: a disk that grows while it is attached keeps its old size until it is attached again or the machine restarts (the block layer has no way to change it); one request queue where the host may offer one for each processor; disks with 520-byte or T10-protected blocks; tapes and changers.
 - **DRV-35** nice-to-have, M. Disc drives: one on SATA (ATAPI) is refused with a line by `ahci`; a drive on USB is a disk only if a disc is in it when it is plugged in, and a disc that is changed is not noticed; nothing burns one. No real drive has been tried.
+- **DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.
+- **DRV-37** nice-to-have, M. `usb_hid`: absolute pointers (a tablet, which virtual machines like to offer, a touch screen), keyboards that refuse the boot protocol, a keyboard's lights, a mouse's buttons past the eighth. It has run on QEMU's keyboard and mouse and against a simulated receiver; no mouse has been tried on a real machine.
 
 ## Kernel modules
 
@@ -439,6 +441,7 @@ Open lines (struck lines are not counted):
 - ~~**TEST-36** correctness, S. Main's CI has been red on every push since at least 2026-12-14; by 2026-12-22 ten jobs, for PKG-12, BOOT-13 and these: three reports the analyzer baseline lacks (`alx.c` twice, `tcp.c`'s `putKids`), and two lines of the guide that no longer match the system (`cosmo-install --list`'s partition type, sshd's listen queue).~~ Fixed 2026-12-23: the reports reviewed and accepted, the guide corrected (docs/audit/2026-12-23-main-checks-report.md).
 - **TEST-37** correctness, S. `make host-test` does not build on macOS: `tests/host/test_ntfs_shrink.c` defines `_POSIX_C_SOURCE`, which hides `mkdtemp` there. With `HOST_CC` a wrapper that passes `-D_DARWIN_C_SOURCE` it builds and passes (2026-12-23). On 2026-12-24 `test_syslogd`, `test_dhcp` and `test_procfs` did not compile there either, with or without the wrapper.
 - ~~**TEST-38** correctness, S. `cosmofs-replay` and three more self-tests compare the number of vnodes with an earlier one, and a disk's node in `/dev` comes and goes a moment after the disk: on a busy host the count could be one off (seen once, 2026-12-26).~~ Fixed 2026-12-26: they wait for the nodes first ([report](audit/2026-12-26-vnode-count-report.md)).
+- ~~**TEST-39** correctness, S. `init`'s test of a refused non-blocking connection wants the second `connect` to tell the first one's end, also when the first call has told it (seen once, 2026-12-26).~~ Fixed 2026-12-26: it takes both answers ([report](audit/2026-12-24-usb-mouse-report.md)).
 
 ## Commands
 

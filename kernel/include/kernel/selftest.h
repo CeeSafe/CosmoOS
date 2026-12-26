@@ -285,7 +285,7 @@ bool selftest_fb_switch(const char **reason);      /* kernel/core/fbtest.c: a su
 /* kernel/device/hidtest.c: keys typed at the emulated keyboard reach the
  * console tty (the harness types them over QMP). */
 bool selftest_hid_arm(const char **reason);       /* asks the harness to type */
-bool selftest_hid_keyboard(const char **reason);  /* reads back what it typed, at the end of the run */
+bool selftest_hid_keyboard(const char **reason);  /* reads back what it typed, at the end of the run */ bool selftest_hid_mouse(const char **reason);
 /* kernel/device/devtest.c: a hub unplugged with a device behind it. */
 bool selftest_usb_hub_unplug(const char **reason);
 bool selftest_xhci_disable_ack(const char **reason);     /* failed Stop Endpoint / Disable Slot retains DMA */

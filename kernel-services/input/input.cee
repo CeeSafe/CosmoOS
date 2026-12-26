@@ -10,7 +10,8 @@
 //
 //   kind 1, a key:      byte 1 the key's USB HID usage (page 7: 0x04 'a' ... 0xe7 right GUI), byte 2 1 down, 0 up
 //   kind 2, a pointer:  byte 1 the buttons held (bit 0 left, 1 right, 2 middle), byte 3 the wheel (i8),
-//                       bytes 4-5 and 6-7 the motion (i16, little-endian; x right, y down)
+//                       bytes 4-5 and 6-7 the motion (i16, little-endian; x right, y down). The wheel is positive
+//                       away from the person
 //
 // The queue holds QUEUE events; one that finds it full is dropped and counted. Interrupt context puts, thread context
 // takes, under one IRQ-safe lock. One opener at a time (EBUSY); the root of PRIV_SYS_ADMIN only, as /dev/blkctl.
@@ -50,9 +51,12 @@ const MODE: u32 = 0x180;
 static mut LOCK: spinlock_t = SPINLOCK_INIT("input\0".ptr as *CChar);
 static mut OPEN: bool = false;
 static mut EVENTS: [u8; 4096] = [0; 4096]; // QUEUE * EVENT
-static mut HEAD: usize = 0; // the next event to read
+static mut HEAD: usize = 0;                // the next event to read
 static mut COUNT: usize = 0;
 static mut DROPPED: u64 = 0;
+/// What every pointer has done since the start, whether or not a program listened: events, x, y, wheel, and the events
+/// with a button held (the self-test hid-mouse).
+static mut MOVED: [i64; 5] = [0; 5];
 static mut NODE: *mut vnode = 0 as *mut vnode;
 
 static mut OPS: chrdev_ops = chrdev_ops {
@@ -96,9 +100,30 @@ unsafe fn inputKey(usage: u8, down: bool) -> bool {
 unsafe fn inputPointer(buttons: u8, dx: i16, dy: i16, wheel: i8) -> bool {
     let x = truncate<u16>(dx);
     let y = truncate<u16>(dy);
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    MOVED[0] += 1;
+    MOVED[1] += dx as i64;
+    MOVED[2] += dy as i64;
+    MOVED[3] += wheel as i64;
+    MOVED[4] += if (buttons != 0) 1 else 0;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
     return put([
-        KIND_POINTER, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(x >> 8), truncate<u8>(y), truncate<u8>(y >> 8),
+        KIND_POINTER, buttons, 0, truncate<u8>(wheel), truncate<u8>(x), truncate<u8>(
+            x >> 8,
+        ), truncate<u8>(y), truncate<u8>(y >> 8),
     ]);
+}
+
+/// What the pointers have done (MOVED), for hid-mouse.
+/// Safety: `out` is five writable values; any context.
+@export("input_moved")
+unsafe fn inputMoved(out: *mut i64) {
+    let o = SliceMut.fromRaw(out, 5);
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    for (i in 0..5usize) {
+        o[i] = MOVED[i];
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
 }
 
 /// A USB keyboard's boot report (8 bytes: modifiers, reserved, six usages) after `previous`: its changes as key

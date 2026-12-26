@@ -1071,7 +1071,7 @@ static const struct selftest tests[] = {
     { "syscall-fuzz",    selftest_syscall_fuzz },
     /* Last: what the harness typed at the keyboard while everything
      * above ran (kernel/device/hidtest.c). */
-    { "hid-keyboard",    selftest_hid_keyboard },
+    { "hid-keyboard",    selftest_hid_keyboard }, { "hid-mouse", selftest_hid_mouse },
     /* After the tests that read or write the console.
      *
      * These spawn real programs, and a spawned program prints. Run

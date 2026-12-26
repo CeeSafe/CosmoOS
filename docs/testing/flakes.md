@@ -6707,3 +6707,11 @@ disk's node in `/dev` is a vnode, and the thread `devnodes` removes it a moment 
 gone. The test counted within that moment. `tools/vnode-count-probe.py --old` makes the moment
 200 ms long, and the test fails each time. It waits for the nodes now, as do the three other
 tests that count vnodes.
+
+## `process-user`: a refused connection under way again, x86-64, 2026-12-26
+
+`USERTEST: check failed: connect(refused, ...) && errno == ECONNREFUSED (errno 115)`, once, in a
+boot with one CPU. **Attributed and fixed the same day** (`usb-mouse`): the refusal was there
+before the first non-blocking `connect` returned, which told it, so the second one was a new
+attempt. `tools/refused-connect-probe.py --old` makes that happen each time. The test takes both
+answers now. Nothing in the kernel was wrong: Linux answers the same way.

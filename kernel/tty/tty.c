@@ -840,4 +840,4 @@ void tty_get_stats(struct tty *t, struct tty_stats *out)
  * do: usb_hid is the first, and the reason these are exported. */
 #include <kernel/module.h>
 EXPORT_SYMBOL(tty_console);
-EXPORT_SYMBOL(tty_input); bool input_hid_report(const uint8_t *r, const uint8_t *p); EXPORT_SYMBOL(input_hid_report);
+EXPORT_SYMBOL(tty_input); bool input_hid_report(const uint8_t *r, const uint8_t *p); EXPORT_SYMBOL(input_hid_report); bool input_pointer(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel); EXPORT_SYMBOL(input_pointer);

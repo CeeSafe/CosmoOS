@@ -416,7 +416,7 @@ device driver with a byte in interrupt context.
 
 - `kernel/arch/x86_64/serial.c` and `kernel/arch/aarch64/pl011.c`: a
   UART interrupt, one byte at a time.
-- `drivers/usb/usb_hid.c`: a USB keyboard's interrupt endpoint, whose
+- `drivers/usb/usb_hid.cee`: a USB keyboard's interrupt endpoint, whose
   eight-byte reports the driver turns into presses and then characters,
   including the control bytes this line discipline already understands
   (`^D`, `^U`, backspace). It is a module, which is why `tty_console`

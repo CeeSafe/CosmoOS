@@ -242,7 +242,7 @@ PORTS = [
      None, True),
     ("kernel/core/quiesce.cee", "kernel/core/quiesce.c", "Quiescence: epoch-based reclamation (quiesce.h)",
      "kernel/include/kernel/quiesce_types.h", False),
-    ("kernel/device/hidtest.cee", "kernel/device/hidtest.c", "The self-tests hid-arm and hid-keyboard", None, True),
+    ("kernel/device/hidtest.cee", "kernel/device/hidtest.c", "The self-tests hid-arm, hid-keyboard and hid-mouse", None, True),
     ("kernel/ipc/pipetest.cee", "kernel/ipc/pipetest.c", "The self-test ipc-pipe", None, True),
     ("kernel/ipc/pipe.cee", "kernel/ipc/pipe.c", "The pipe's ring, and anonymous pipes over it (pipe.h)",
      "kernel/include/kernel/pipe_types.h", False),
@@ -806,6 +806,8 @@ MODULES = [
      "Intel 82576 to I226 Ethernet (module igb)", "1.0", "", "MODULE_CAP_DRIVER"),
     ("usb_ether", "drivers/usb/usb_ether.cee", "drivers/usb/usb_ether.c",
      "USB network adapters of the standard class, CDC Ethernet (module usb_ether)", "1.0", "xhci", "MODULE_CAP_DRIVER"),
+    ("usb_hid", "drivers/usb/usb_hid.cee", "drivers/usb/usb_hid.c",
+     "USB keyboards and mice (module usb_hid)", "1.0", "xhci", "MODULE_CAP_DRIVER"),
 ]
 MODULE_RUNTIME = ("ceesafe_rt_core.c", "drivers/ceesafe/ceesafe_rt_core.c")
 # The driver template (drivers/ceesafe/README.md): never built, but checked with the device API on every run but the

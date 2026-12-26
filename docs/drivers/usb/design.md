@@ -365,36 +365,64 @@ bookkeeping — then the blkdev's creator reference is dropped.
 `debug_dma`: a `READ (10)` of one block into the caller's address, so
 the IOMMU fault test can make the controller DMA somewhere it may not.
 
-## The keyboard (`usb_hid.c`)
+## The keyboard and the mouse (`usb_hid.cee`)
 
-The first periodic transfer in the tree, and the first input device the
-kernel has that is not a UART.
+One driver for a whole device. The bus gives a device to one driver, and a
+wireless receiver is one device with a keyboard's interface and a mouse's, so
+the driver looks at every interface itself: each keyboard and each mouse it
+finds is a *port*, an interrupt IN endpoint with one `struct usb_request` that
+is resubmitted from its own completion, for as long as the device is there.
+The other HIDs (a volume knob, a power supply) match too, since a mouse need
+not be a boot device: one with nothing in it for this driver stays bound and
+does nothing, with a line that says so. The module is loaded after the other
+class drivers, so that a device with a disk or a network adapter in it as well
+goes to theirs.
 
-`SET_PROTOCOL(boot)` at probe makes the device send the fixed eight-byte
-boot report -- modifiers, a reserved byte, six keycodes -- so **there is
-no report-descriptor parser**. A device that speaks only the report
-protocol gets one log line and no driver; the parser waits for a device
-that needs one (section 21), and this sentence is here so the next unit
-does not have to re-argue it. `SET_IDLE(0)` asks the device to report
-only when something changes, which is what makes an idle keyboard free.
+**A keyboard** speaks the boot protocol: `SET_PROTOCOL(boot)` makes it send
+eight bytes -- modifiers, a reserved byte, six keys -- whatever its report
+descriptor says. `SET_IDLE(0)` asks it to report only when something changes,
+which is what makes an idle keyboard free. A report is the set of keys held
+right now rather than a stream of events, so a press is a key in this report
+that was not in the last one; a key held down therefore repeats nothing, and
+auto-repeat is something the tty would have to want. Modifiers give shift (a
+second table) and control (control-letter becomes the control byte the tty
+already understands, so `^D` ends a line and `^U` clears it). A key with no
+character -- a function key, control-digit -- is counted and dropped, because
+the tty has no way to say what it is. Escape has one, which `vi` cannot do
+without.
 
-One `struct usb_request` on the interrupt IN endpoint is resubmitted
-from its own completion, forever. A report is the set of keys held right
-now rather than a stream of events, so a press is a keycode in this
-report that was not in the last one; a key held down therefore repeats
-nothing, and auto-repeat is something the tty would have to want.
-Modifiers give shift (a second table) and control (control-letter
-becomes the control byte the tty already understands, so `^D` ends a
-line and `^U` clears it). A key with no character -- a function key,
-control-digit -- is counted and dropped, because the tty has no way to
-say what it is.
+**A mouse** speaks its own protocol. A boot report has three buttons, eight
+bits of motion and no wheel, and mice have had more for as long as there has
+been USB, so the driver reads the report descriptor (HID 1.11 6.2.2) and finds
+in the mouse's application collection the first report with motion both ways:
+where its eight buttons, its X and Y and its wheel are, of any width at any
+bit, and the report's number when the device numbers its reports. Everything
+else in the descriptor only counts towards where those are and how long the
+longest report is. It is untrusted input: a descriptor that does not walk to
+its end, nests more than four deep, or has a report of more than 256 bytes or
+more than sixteen of them is refused whole. A boot mouse whose descriptor is
+of no use is asked for the boot protocol instead; any other is not driven. Nor
+is a pointer whose X is a place rather than a distance: a tablet's or a touch
+screen's report means nothing to anyone who takes it for a mouse's.
 
-Delivery is `tty_input(tty_console(), &byte, 1)` from interrupt context,
-which is exactly what `serial.c` and `pl011.c` do. A key from the
-keyboard and a byte from a serial line arrive by the same door: the
-shell reads the tty it always read, and nothing in userland knows the
-difference. The two symbols this needs (`tty_console`, `tty_input`) are
-the module ABI's newest exports.
+**Who hears.** A report goes first to `/dev/input`
+(`kernel-services/input/input.cee`), which takes it while a program holds the
+device. Otherwise a key is `tty_input(tty_console(), &byte, 1)` from interrupt
+context, which is exactly what `serial.c` and `pl011.c` do: a key from the
+keyboard and a byte from a serial line arrive by the same door, and nothing in
+userland knows the difference. Motion then goes nowhere, and is only counted.
+A device pulled out with a key or a button down lets go of it, or a program
+that holds `/dev/input` would think it held for ever.
+
+**An error halts the endpoint** (a stall, a cable, a report too long), and
+clearing it needs a thread. Each device has one, `usb-hid`, which waits on a
+completion and so costs nothing until something goes wrong: it lets 100 ms
+pass, clears the endpoint and asks again. Ten clears with no report between
+them, and the port is given up with one line. The completion is made new under
+the same lock that lets only one completer through, and only once a last look
+finds no port waiting, so an error that arrives while the thread is at another
+port is not lost. Joining the thread from `remove` is safe: it never touches
+the device model (U9).
 
 ## Hubs (`usb_hub.c`)
 
@@ -546,8 +574,8 @@ kernel interface.
   isochronous endpoint gets neither a context nor a ring. (Interrupt
   endpoints had the same status until the keyboard and the hub, which
   are the first clients that code ever had.)
-- **A HID report-descriptor parser**, and therefore mice, gamepads and
-  keyboards that refuse the boot protocol: one log line each.
+- **Absolute pointers, gamepads, keyboards that refuse the boot protocol**,
+  a mouse's buttons past the eighth and its sideways wheel.
 - **Hubs deeper than five tiers**, which is what a route string can say
   and what USB allows; a sixth is refused with `-ELOOP`.
 - **Hub port power switching, over-current recovery, and suspend.**
