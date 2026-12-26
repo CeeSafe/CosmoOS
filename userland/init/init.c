@@ -6385,22 +6385,18 @@ static void grow_root_table(const char *dev)
 }
 
 /*
- * An encrypted root is unlocked before it is checked or mounted (roadmap
- * 1.2 B5; docs/kernel-services/filesystem/cosmofs/design.md, "Boot"):
- * cosmo-key asks for the passphrase on this console -- every output the
- * console has, the serial lines included -- or uses slot 0's key file on
- * the ESP, and hands the master key to the kernel. A root that is not
- * encrypted costs one KEY_INFO. Three wrong passphrases restart the
- * machine with nothing mounted. False when the root stays locked.
+ * An encrypted root is unlocked by the TPM, or by a passphrase that cosmo-key
+ * asks for here (docs/userland/design.md, "A key that the TPM keeps"); false
+ * when it stays locked. Without a root (NULL) it still closes the TPM.
  */
 static bool unlock_root(const char *dev)
 {
-    const char *argv[] = { "cosmo-key", "unlock", "--boot", dev, NULL };
+    const char *argv[] = { "cosmo-tpm", "boot", dev, NULL };
     fflush(stdout);
-    pid_t pid = spawnve("/sbin/cosmo-key", argv, NULL, NULL, 0);
+    pid_t pid = spawnve("/sbin/cosmo-tpm", argv, NULL, NULL, 0);
     int st = -1;
     if (pid < 0 || waitpid(pid, &st, 0) != pid) {
-        printf("init: cosmo-key did not run (%s); the root %s is not unlocked\n", strerror(errno), dev);
+        printf("init: cosmo-tpm did not run (%s); the root %s is not unlocked\n", strerror(errno), dev ? dev : "-");
         return false;
     }
     if (st == 3) {
@@ -6429,9 +6425,10 @@ static bool switch_to_disk_root(void)
     char spec[160], dev[32];
     long n = sysctl_get("kernel.root", spec, sizeof(spec));
     if (n <= 0 || n >= (long)sizeof(spec))
-        return false;   /* no root=: the live system */
+        return unlock_root(NULL) && false;   /* no root=: the live system */
     n = sysctl_get("kernel.rootdev", dev, sizeof(dev));
     if (n <= 0 || n >= (long)sizeof(dev)) {
+        unlock_root(NULL);
         /* root=boot-disk on the live image: its disk has no root partition
          * until the system is installed (roadmap M5), which is no fault. */
         if (strcmp(spec, "boot-disk") == 0)

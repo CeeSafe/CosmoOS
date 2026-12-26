@@ -109,7 +109,7 @@ contract is generalized, not special-cased.
   architecture (`virt` with `virtualization=off`, `gic-version=2` for a
   GICv2 plus a GICv2m MSI frame, `cortex-a72` unless `QEMU_CPU` says
   otherwise, 4 CPUs and 256 MiB, the EDK2 code image padded to the
-  64 MiB flash size in `$(OUT)/firmware-aarch64.fd`, semihosting for the
+  64 MiB flash size in `$(OUT)/AAVMF_CODE-aarch64.fd` (its own name first), semihosting for the
   exit status, the scratch disk attached first so the read-only boot
   image is not `vda`); `run_boot_test.py` reads `COSMO_ARCH` from the
   environment, uses per-architecture panic markers, keeps the x86-only

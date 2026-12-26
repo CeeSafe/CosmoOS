@@ -143,6 +143,7 @@ gmake test-smp2
 gmake ARCH=aarch64 test             # GICv2 virt machine
 gmake ARCH=aarch64 test-gic         # GICv3 (and GICv2m-under-GICv3)
 gmake test-tpm                      # needs swtpm
+gmake test-tpm-unlock               # the same chip, keeping a root's key (docs/userland/testing.md)
 gmake BUILD=release test            # acpi_init on the release build; no self-tests
 ```
 

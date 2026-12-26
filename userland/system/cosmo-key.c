@@ -48,6 +48,9 @@ static double now(void)
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
+/* A slot that a passphrase opens, and not the TPM's secret. */
+static bool typed(const struct cosmo_keyslot *s) { return s->kind == COSMO_KEYSLOT_PASSPHRASE && s->lanes != KEYSLOT_LANES_TPM; }
+
 /* A pool's name in what this prints: its label, or the device. */
 static void pool_name(const struct cosmo_fsctl_keyinfo *k, const char *dev, char *out, size_t n)
 {
@@ -150,7 +153,7 @@ static int unlock(const char *dev, bool boot)
     }
     bool any = false;
     for (unsigned i = 0; i < COSMO_KEY_SLOTS; i++)
-        any = any || k.slot[i].kind == COSMO_KEYSLOT_PASSPHRASE;
+        any = any || typed(&k.slot[i]);
     if (!any) {
         fprintf(stderr, "cosmo-key: %s has no passphrase slot\n", name);
         return 1;
@@ -220,13 +223,13 @@ static int list(const char *path)
     printf("%s: format %u, encrypted, unlocked\n", name, k.format);
     for (unsigned i = 0; i < COSMO_KEY_SLOTS; i++) {
         const struct cosmo_keyslot *s = &k.slot[i];
-        if (s->kind == COSMO_KEYSLOT_PASSPHRASE)
+        if (typed(s))
             printf("slot %u: passphrase, argon2id %u KiB, %u passes, %u lane%s\n", i, s->m_cost_kib, s->t_cost,
                    s->lanes, s->lanes == 1 ? "" : "s");
         else if (s->kind == COSMO_KEYSLOT_KEYFILE)
             printf("slot %u: key file (\\%s on the ESP)\n", i, KEYFILE_NAME);
         else
-            printf("slot %u: empty\n", i);
+            printf("slot %u: %s\n", i, s->kind == COSMO_KEYSLOT_EMPTY ? "empty" : "the TPM (cosmo-tpm)");
     }
     return 0;
 }
@@ -318,12 +321,11 @@ static int remove_slot(unsigned idx, const char *path)
         fprintf(stderr, "cosmo-key: slot %u of %s is empty\n", idx, name);
         return 1;
     }
-    /* Only a passphrase opens add, change and remove: the last one stays,
-     * or a pool booting by its key file could never manage a slot again. */
+    /* Only a passphrase opens add, change and remove: the last one stays. */
     unsigned passphrases = 0;
     for (unsigned i = 0; i < COSMO_KEY_SLOTS; i++)
-        passphrases += k.slot[i].kind == COSMO_KEYSLOT_PASSPHRASE;
-    if (k.slot[idx].kind == COSMO_KEYSLOT_PASSPHRASE && passphrases == 1) {
+        passphrases += typed(&k.slot[i]);
+    if (typed(&k.slot[idx]) && passphrases == 1) {
         fprintf(stderr, "cosmo-key: slot %u of %s not removed: it is the last passphrase\n", idx, name);
         return 1;
     }

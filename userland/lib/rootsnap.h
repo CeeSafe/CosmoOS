@@ -18,7 +18,7 @@
 
 struct rootsnap {
     int fd;                          /* /dev/fsctl */
-    unsigned long long mount_id;
+    uint64_t mount_id;
 };
 
 /* The snapshots of the mount at `path` ("/" for the root). */

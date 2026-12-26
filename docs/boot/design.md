@@ -255,8 +255,8 @@ A machine with no TPM has no such protocol, and nothing is said. A file that the
 firmware fails to measure gives one line, and nothing after it is measured: the boot
 goes on, and the register has a value that no whole boot gives.
 
-**What it does not do.** Nothing hangs on the registers yet: no key is sealed to them
-(BOOT-9). The event log stays with the firmware; the kernel does not hand it to programs.
+An encrypted root's key can be sealed to them (`docs/userland/design.md`, "A key that the
+TPM keeps"). The loader and the kernel refuse nothing for what they hold, and the event log stays with the firmware; the kernel does not hand it to programs.
 
 ## The boot entry (`boot/uefi/boot_entry.cee`)
 

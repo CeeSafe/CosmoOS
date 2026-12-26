@@ -821,6 +821,17 @@ executable at once, which `vm_user_protect` refuses; and on AArch64
 `libc.so`, builds it `-DCONFIG_RUNMEM_RO=1` and carries
 `wchar-arm64.patch` (`ports/tcc/README.md`).
 
+## `make test-tpm-unlock` (`tests/boot/tpm_unlock_test.py`)
+
+BOOT-9's acceptance, with swtpm for the machine's one TPM and fourteen boots: an encrypted
+install; `cosmo-tpm enroll`, refused for a wrong passphrase; starts with no prompt; a
+thief's disk, with the installed one's ESP but no root, and the encrypted root beside it,
+which has the same measurements and ends in the live system's shell, where the chip gives
+nothing; a changed command line, properly signed, which asks once and then not again; enrolling
+again with a `\cosmo.tpm` that can't be written, which leaves the old one working; the
+same disk with no TPM; the slot removed, and a passphrase with the least cost; and, under firmware with Secure Boot on, enrolled again, a new command line that then changes nothing, and Secure Boot off, which
+does. What it does not reach: a TPM that is hardware.
+
 ## Gaps and planned tests
 
 - No test of a redirected builtin (`pwd > file`), of `sh file args`

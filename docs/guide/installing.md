@@ -311,7 +311,8 @@ cosmo$ cat /sys/class/tpm/tpm0/pcr-sha256/9
 ```
 
 Write both down after an install or an upgrade, and compare. Nothing is
-refused for having other values. Programs made for Linux's `/dev/tpm0`
+refused for having other values, but an [encrypted root](encrypted-root.md)
+can be made to open only for the values it knows. Programs made for Linux's `/dev/tpm0`
 can use the chip, as root.
 
 ## Secure Boot

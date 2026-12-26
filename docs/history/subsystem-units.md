@@ -5092,6 +5092,13 @@ See the [history index](README.md).
     whatever the test says: a timer took the byte, and every line of that boot's was lost.
   - `tools/loader-serial-probe.py`.
   - Backlog BOOT-17. Report: `docs/audit/2026-12-24-loader-serial-report.md`.
+- **An encrypted root that the TPM unlocks** (2026-12-24, `tpm-unlock`):
+  - `cosmo-tpm enroll`, `boot` (init's) and `renew` (`/etc/rc`'s); `userland/lib/tpm2.cee`.
+  - A slot whose secret the chip gives only for the registers it knows, and only until init
+    extends register 11, in every boot.
+  - `make test-tpm-unlock`, with the live image as the thief.
+  - Backlog BOOT-9 closed.
+  - Report: `docs/audit/2026-12-24-tpm-unlock-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

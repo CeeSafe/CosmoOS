@@ -126,7 +126,9 @@ refused -- prints one line ending `staying on the live root`, undoes what
 it did, and the boot continues live. When the shell exits on a disk root,
 init calls `sync` and prints `init: disk root synced` before it returns.
 
-Before it checks or mounts the root, init runs `cosmo-key unlock --boot
+Before it checks or mounts the root, init runs `cosmo-tpm boot DEV`, which
+opens an encrypted root with the TPM when it has a slot for that ("A key that
+the TPM keeps", below) and otherwise runs `cosmo-key unlock --boot
 DEV` (roadmap 1.2 B5; `docs/kernel-services/filesystem/cosmofs/design.md`,
 "Boot"). For a root that is not encrypted it does one `KEY_INFO` and
 exits 0. For an encrypted one it uses slot 0's key file from the ESP the
@@ -1236,6 +1238,82 @@ slot. A slot is sealed and opened in user space, by the kernel's own
 ChaCha20-Poly1305 and BLAKE2b compiled for it; the master key is the one
 secret that crosses to the kernel. Exit 0, 1 failed, 2 usage, 3 three
 wrong passphrases (`unlock`).
+
+## A key that the TPM keeps (`userland/system/cosmo-tpm.cee`, `userland/lib/tpm2.cee`; BOOT-9)
+
+    cosmo-tpm enroll
+    cosmo-tpm boot [DEVICE]
+    cosmo-tpm renew
+
+An encrypted root that starts without a passphrase, on the machine it was enrolled on and
+while what is started stays the same.
+
+**Enrolling.** `enroll` asks for a passphrase of the root's, which gives it the master key.
+It draws 32 random bytes, seals the master key with them into a slot, and keeps them in
+`/etc/cosmo-tpm.key` (0600), on the root that they open. It has the TPM seal the 32 bytes
+(`TPM2_Create` under the owner's storage key, which the chip derives again each time)
+with a policy: registers have the values that they have now, and register 11 is zero.
+What the chip gives back goes to `\cosmo.tpm` on the ESP the loader was read from, with
+those values. That file opens nothing by itself, and nothing on another machine.
+
+**Renewing.** `/etc/rc` runs `renew`. Where the registers are not what `\cosmo.tpm` says, the
+TPM did not open the root in this boot: somebody typed a passphrase, knowing that something
+had changed. `renew` then has the chip seal the kept bytes for what was started now. So an
+upgrade, or a new command line, asks once. It is also why the bytes are kept:
+without them every such change would need `enroll` and a new slot.
+
+**Enrolling again** draws new bytes, and the old ones do until all of the new is in its
+place. The chip seals them before anything is written. They go to `/etc/cosmo-tpm.key.new`,
+then the slot is written, then `\cosmo.tpm`, and then the file takes the old one's name.
+Where `\cosmo.tpm` can't be written the old slot is put back. If the machine stops in
+between, the next start asks for the passphrase, and `renew` finds in one of the two
+files the bytes that open the slot, and finishes: `\cosmo.tpm` ends in the salt of the slot
+that it is for, so an old one is known.
+
+**The slot** is a passphrase's by its kind, with the least cost Argon2id has (one pass over
+8 KiB for each lane), so the pool's format does not change and every kernel and tool that reads
+version 14 reads it. The secret has 256 bits, so there is nothing to guess. It is known by its
+two lanes, since every slot that `cosmo-key` and `cosmo-install` make has one: `cosmo-key
+list` calls it the TPM's, and it does not count as a passphrase when the last one is to be
+removed.
+
+**Which registers.**
+
+| Started with | Registers | What asks for the passphrase again |
+|---|---|---|
+| Secure Boot on | 7: its state, its keys, and the certificate the loader was let in by | Secure Boot off, other keys, a loader of another signer |
+| Secure Boot off | 4: the loader; 8: the command line; 9: the manifest, the kernel, the archive | a change in any of them |
+
+With Secure Boot on, the signature holds the rest: the loader starts only what its own key
+ring signed. So an upgrade by the same signer goes on by itself. Without it, anyone could put
+another loader on the ESP, so the files themselves are what counts. Register 4 also holds which
+boot entries the firmware tried before the one that worked, so the start after an
+install, when the loader has just made its entry, can ask once more. Without Secure Boot `enroll`
+refuses when register 9 is zero, since nothing was measured then.
+
+**Register 11** closes the door. All of this is worth nothing if a program can ask the chip:
+the live image has the same loader, kernel, archive and command line as the installed
+system, and a root shell. So init runs `cosmo-tpm boot` once in every boot, before anything that is
+not in the signed archive, whether there is a root to unlock or not, and the last thing it does
+is to extend register 11. From then on until the next reset the chip refuses.
+
+**In boot**, a slot the TPM can't open is said in one line that ends `asking for a passphrase`,
+with its reason: no TPM, no `\cosmo.tpm`, a file of another pool's, or which of the
+things in the table has changed. Then `cosmo-key unlock --boot` runs as ever, and its exit
+status is `cosmo-tpm`'s. A pool with no such slot gives no line.
+
+**Limits.**
+
+- The secret crosses the chip's bus in the clear. On a computer whose TPM is a chip of
+  its own, someone with the right probe on the board can read it as it starts. A
+  TPM inside the processor has no such bus.
+- Whoever has the whole computer can start it: it unlocks, up to its login. The passphrase
+  is what a thief of the whole machine lacks.
+- On a mirror the file is on the ESP that was booted. A start from the other disk's asks for
+  the passphrase, and is then the one that is known.
+- `/etc/cosmo-tpm.key` opens the pool. It is as secret as the ssh host keys beside it: root's
+  alone, and in every backup of `/etc`. `cosmo-key remove SLOT` makes it worthless.
+- An older release that is properly signed counts as the same signer (BOOT-5).
 
 ## Updating (`userland/system/cosmo-upgrade.c`; shell completeness S7)
 

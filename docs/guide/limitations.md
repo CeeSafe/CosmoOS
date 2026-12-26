@@ -38,9 +38,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - Verified boot covers the loader's three files (kernel, boot archive,
   command line). The **root filesystem is not verified**, and there is
   **no rollback protection** for manifests or modules (inventory 2.9).
-- **Measured boot records and refuses nothing**, and the encrypted root's
-  key cannot be sealed to the TPM yet
-  ([Installing](installing.md), "Measured boot").
+- **Measured boot records and refuses nothing** by itself
+  ([Installing](installing.md), "Measured boot"). An encrypted root can have
+  the TPM keep its key, with the limits [that page](encrypted-root.md) gives.
 - **Release images are not signed for UEFI Secure Boot.** They start with
   it off. An image you build is signed with a key of your own, which you
   enroll in the machine ([Installing](installing.md), "Secure Boot").

@@ -344,7 +344,8 @@ fi
 
 if [ "$arch" = aarch64 ]; then
     # The virt machine wants a 64 MiB flash image; pad smaller firmware files.
-    padded="$outdir/firmware-aarch64.fd"
+    # One for each firmware: a disk can be booted with one and then another.
+    padded="$outdir/$(basename "$firmware" .fd)-aarch64.fd"
     if [ ! -f "$padded" ] || [ "$firmware" -nt "$padded" ]; then
         cp "$firmware" "$padded.tmp"
         python3 -c "import sys; f=open(sys.argv[1],'r+b'); f.truncate(64*1024*1024)" "$padded.tmp"

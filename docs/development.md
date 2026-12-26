@@ -30,7 +30,7 @@ make check-tools
 The script installs `clang lld llvm libclang-rt-dev make git mtools
 musl-tools qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils python3`
 with apt, the same set CI installs, but for `swtpm`, which only `make test-tpm`
-needs. The build also runs the pinned CeeSafe
+and `make test-tpm-unlock` need. The build also runs the pinned CeeSafe
 compiler (`docs/build/design.md`, "CeeSafe sources"), which `make
 check-tools` asks for by version; install it with
 `curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | CEESAFE_VERSION=v0.2.0 sh`
@@ -305,7 +305,7 @@ Set on the command line (`make BUILD=release test`) or in the environment.
 | `QEMU_DISK_BUS` | none | `scsi` puts the boot disk on a virtio SCSI host (`make test-cloud`), whose bus is `scsi0.0` |
 | `QEMU_BOOT_MEDIA` | `disk` | `cdrom` attaches the boot image as a read-only CD instead (q35's default CD drive; a SCSI CD on `virt`), for the installer ISO (`make test-images`) |
 | `QEMU_VARS` | empty | A writable firmware variable store, the second flash device, so `Boot####` and `BootOrder` last from one boot to the next: on x86 a copy of the VARS template beside the firmware (`OVMF_VARS_4M.fd`), on aarch64 64 MiB of zeros. Without it OVMF keeps variables in `\NvVars` on the ESP, AAVMF for the boot only (test-install's boot entry) |
-| `OVMF_CODE` | auto | Path to the UEFI firmware image; overrides `scripts/find-firmware.sh <arch>`. On aarch64 the image is padded to the 64 MiB `virt` flash size into `out/<arch>-<build>/firmware-aarch64.fd` |
+| `OVMF_CODE` | auto | Path to the UEFI firmware image; overrides `scripts/find-firmware.sh <arch>`. On aarch64 the image is padded to the 64 MiB `virt` flash size into `out/<arch>-<build>/`, one file for each firmware |
 | `SOURCE_DATE_EPOCH` | `0` | Exported to the compiler for reproducible builds |
 
 ## Running and reading the serial log

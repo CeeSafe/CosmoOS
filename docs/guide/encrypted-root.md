@@ -110,6 +110,44 @@ building, or a disk whose key file you remove (`cosmo-key remove 0`) once
 it is somewhere that matters. Without the file the console asks for the
 passphrase in slot 1. It is off unless you ask for it.
 
+## The computer's own chip instead of a passphrase
+
+A computer with a TPM 2.0 can keep a key for the root and give it only to
+the system that it was made for. As root, on the installed system:
+
+```text
+cosmo$ cosmo-tpm enroll
+a passphrase for this pool:
+cosmo-tpm: slot 1 opens by the TPM while the loader, the kernel and the command line are the same
+```
+
+From then on the root opens by itself:
+
+```text
+cosmo-tpm: unlocked with slot 1, which the TPM keeps
+```
+
+The passphrase still works, and is asked for when the chip refuses. After
+an upgrade, or with another command line, that is once, and the line above
+the question says what changed:
+
+```text
+cosmo-tpm: changed since the TPM was given the key: the kernel, the boot archive or the manifest; asking for a passphrase
+```
+
+The very first start after an install can ask once more too. If you are
+asked and changed nothing, somebody else may have: find out before you
+type it. In another computer the disk always asks. A disk taken out of the machine is as closed as before, and so is
+one beside a CosmoOS started from a USB stick on the same machine.
+
+With UEFI Secure Boot on, the slot is tied to who signed the loader instead,
+and an upgrade by the same signer changes nothing.
+
+Know its limits. **The machine now starts for whoever has it**, up to the
+login. A TPM that is a separate chip can be listened to on the board while
+it starts. On a mirror only the disk that was booted last opens by itself.
+`cosmo-key remove SLOT` takes it back.
+
 ## What it protects, and what it does not
 
 - Encrypted (ChaCha20, each file under a key of its own): file contents
