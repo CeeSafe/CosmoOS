@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 6 | 0 | 1 | 13 | 20 |
+| Drivers and platforms | 7 | 0 | 1 | 13 | 21 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 9 | 9 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 5 | 3 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **44** | **20** | **40** | **115** | **219** |
+| **all** | **45** | **20** | **40** | **115** | **220** |
 
 ## Block devices
 
@@ -192,6 +192,7 @@ Open lines (struck lines are not counted):
 - **DRV-26** correctness, S. `netvsc` has run only against a simulated Hyper-V (`tests/host/test_vmbus.c`), and so has `vmbus.cee` since its channels were split out for it: `tools/hyperv-vmbus-test.sh` on a Hyper-V host is the real test of both, and has not been run since.
 - **DRV-27** nice-to-have, M. VMBus: a disk or adapter added to or taken from a running Hyper-V machine (offers and rescinds after boot), protocols before 5.0, and netvsc's offloads, sub-channels and pass-through adapter (docs/drivers/vmbus/design.md).
 - **DRV-28** correctness, M. `vmxnet3` has run only on QEMU's model and against a simulated device (`tests/host/test_vmxnet3.c`): no VMware machine has been tried. Not in it: several queues with receive-side scaling, segmentation and receive offloads, VLAN tags in the descriptor, jumbo frames, wake-on-LAN and INTx (`drivers/network/README.md`).
+- **DRV-29** correctness, M. `igb` has run only on QEMU's model of the 82576 and against a simulated device of each family (`tests/host/test_igb.c`): no real adapter has been tried, and the I210, I350 and I225 have parts QEMU does not model (the PHY's power, 2500 Mb/s). Not in it: fibre, backplane and SGMII ports, the 82575, the BSDs' repair of an I210 whose PLL does not start, several queues with receive-side scaling, segmentation offload, VLAN tags in the descriptor, jumbo frames, flow control, Energy-Efficient Ethernet's settings, virtual functions, wake-on-LAN and INTx (`drivers/network/README.md`).
 
 ## Kernel modules
 

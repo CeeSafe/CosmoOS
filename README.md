@@ -204,8 +204,8 @@ release did there.
 
 Boot `cosmoos-ARCH.iso` in a UEFI virtual machine with an empty disk
 attached. Then run `cosmo-install` on that disk, as from the live image.
-Use VirtIO, NVMe or AHCI disks and a VirtIO, e1000e or (VMware) vmxnet3
-network adapter.
+Use VirtIO, NVMe or AHCI disks and a VirtIO, e1000e, igb or (VMware)
+vmxnet3 network adapter.
 These platforms have not been tried yet; a report of what happens is
 welcome.
 

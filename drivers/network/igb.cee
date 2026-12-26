@@ -1,0 +1,1412 @@
+// igb.cee - Intel's server and 2.5-gigabit Ethernet: 82576, 82580, I350, I210, I211, I225 and I226, module `igb`
+// (scripts/cee-gen.py's MODULES; drivers/network/README.md). These are the adapters of most Intel server and
+// small-computer boards since 2008 that e1000e.c does not drive. QEMU models the 82576.
+//
+// The register interface, the descriptors and the order of the bring-up are taken from the BSDs' drivers: FreeBSD's igb
+// (sys/dev/e1000: e1000_82575.c, e1000_regs.h, e1000_defines.h, igb_txrx.c), which is Intel's own shared code under the
+// BSD licence, and OpenBSD's igc(4) (sys/dev/pci: if_igc.c, igc_i225.c, igc_phy.c, igc_base.h) for the I225 family.
+// The code is this tree's own; each sequence below names the BSD function it follows. Linux's GPL drivers were not
+// read.
+//
+// What it does, and no more (its shape is vmxnet3.cee's):
+//   - twisted-pair ports only: a port wired to a fibre module, a backplane or an SGMII PHY is refused;
+//   - one queue each way and one MSI, throttled to 20,000 interrupts a second;
+//   - 128 frames in flight, each in its own DMA buffer it is copied into, and always two descriptors: the context,
+//     which says where the checksum is, and the data. 256 receive descriptors with fixed DMA buffers, each frame copied
+//     into a fresh mbuf cluster. No jumbo frames;
+//   - transport checksums both ways, as virtio_net offers them; no segmentation offload;
+//   - the PHY started once with every speed the port has, and otherwise left as the adapter's own memory set it;
+//   - a worker thread that reads the link when the device says it changed (and once a second), takes what an interrupt
+//     may have left in the rings, and restarts the device after another port's reset or a hung transmitter;
+//   - no Wake-on-LAN, no receive-side scaling, no VLAN acceleration, no flow control, no virtual functions.
+//
+// The device writes a used descriptor back with its done bit set: over the transmit data descriptor's last word, and
+// over the whole receive descriptor, which the driver therefore writes again before giving it back.
+//
+// Memory is coherent DMA from dma_alloc, and no buffer is mapped or unmapped while the device runs. A device's state is
+// one CeeSafe value in a KernelHeap box: probe makes it, its address is the device's drvdata and the interface's priv,
+// and the interface's release callback drops it once the last reference is gone.
+
+@header("kernel/timer.h")
+extern "C" {
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+}
+
+@header("kernel/timer.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    @effects(alloc)
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @effects(sleep)
+    fn thread_join(t: *mut thread) -> i32;
+    @effects(sleep)
+    fn thread_exit(code: i32);
+}
+
+@header("kernel/dma.h", "kernel/net/cksum.h")
+extern "C" {
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+    // Finishes a transport checksum in software (cksum.h).
+    @effects()
+    fn m_csum_complete(m: *mut mbuf) -> bool;
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EMSGSIZE: i32 = 90;
+const ENETUNREACH: i32 = 101;
+const ENOBUFS: i32 = 105;
+const SCHED_PRIO_DEFAULT: i32 = 32;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+const VENDOR_INTEL: u16 = 0x8086;
+
+// ---- Registers (e1000_regs.h, e1000_defines.h; igc_regs.h, igc_defines.h) ----
+
+const CTRL: usize = 0x0000;
+const CTRL_MASTER_DISABLE: u32 = 0x00000004;
+const CTRL_SLU: u32 = 0x00000040; // set link up: the MAC follows the PHY
+const CTRL_FRCSPD: u32 = 0x00000800;
+const CTRL_FRCDPX: u32 = 0x00001000;
+const CTRL_RST: u32 = 0x04000000;
+const CTRL_RFCE: u32 = 0x08000000;
+const CTRL_TFCE: u32 = 0x10000000;
+const CTRL_DEV_RST: u32 = 0x20000000;
+const CTRL_VME: u32 = 0x40000000;
+const STATUS: usize = 0x0008;
+const STATUS_FD: u32 = 0x00000001;
+const STATUS_LU: u32 = 0x00000002;
+const STATUS_FUNC_SHIFT: u32 = 2;
+const STATUS_SPEED_100: u32 = 0x00000040;
+const STATUS_SPEED_1000: u32 = 0x00000080;
+const STATUS_MASTER_ENABLE: u32 = 0x00080000;
+const STATUS_SPEED_2500: u32 = 0x00400000; // I225 and I226, with SPEED_1000
+const GONE: u32 = 0xFFFFFFFF;              // what every register of a device that left the bus reads
+const EECD: usize = 0x0010;
+const EECD_AUTO_RD: u32 = 0x00000200; // the adapter has loaded its settings
+const CTRL_EXT: usize = 0x0018;
+const CTRL_EXT_LINK_MODE: u32 = 0x00C00000; // 0: the port's own twisted-pair PHY
+const CTRL_EXT_DRV_LOAD: u32 = 0x10000000;  // tells the management firmware that a driver has the port
+const MDIC: usize = 0x0020;
+const MDIC_DATA: u32 = 0x0000FFFF;
+const MDIC_REG_SHIFT: u32 = 16;
+const MDIC_PHY_SHIFT: u32 = 21;
+const MDIC_WRITE: u32 = 0x04000000;
+const MDIC_READ: u32 = 0x08000000;
+const MDIC_READY: u32 = 0x10000000;
+const MDIC_ERROR: u32 = 0x40000000;
+const ICR: usize = 0x00C0; // reading it clears it
+const IMS: usize = 0x00D0;
+const IMC: usize = 0x00D8;
+const INT_TXDW: u32 = 0x00000001;
+const INT_LSC: u32 = 0x00000004;
+const INT_RXDMT0: u32 = 0x00000010;
+const INT_RXO: u32 = 0x00000040;
+const INT_RXT0: u32 = 0x00000080;
+const INT_DRSTA: u32 = 0x40000000; // another port reset the whole device
+const INTERRUPTS: u32 = INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0 | INT_DRSTA;
+const RCTL: usize = 0x0100;
+const RCTL_EN: u32 = 0x00000002;
+const RCTL_MPE: u32 = 0x00000010; // every multicast (IPv6 neighbour discovery needs multicast)
+const RCTL_BAM: u32 = 0x00008000;
+const RCTL_SECRC: u32 = 0x04000000;
+const FCTTV: usize = 0x0170;
+const TCTL: usize = 0x0400;
+const TCTL_EN: u32 = 0x00000002;
+const TCTL_PSP: u32 = 0x00000008;
+const TCTL_CT: u32 = 0x00000FF0;
+const TCTL_CT_DEFAULT: u32 = 15 << 4;
+const TCTL_RTLC: u32 = 0x01000000;
+const PHPM: usize = 0x0E14; // the PHY's power management: 82580 and later
+const PHPM_GO_LINKD: u32 = 0x00000020;
+const EITR0: usize = 0x1680;
+const EITR_50US: u32 = 50 << 2;
+const FCRTL: usize = 0x2160;
+const FCRTH: usize = 0x2168;
+const DMACR: usize = 0x2508; // DMA coalescing: I350, I210 and I211
+const DMACR_EN: u32 = 0x80000000;
+// Queue 0 of each kind.
+const RDBAL: usize = 0x2800;
+const RDBAH: usize = 0x2804;
+const RDLEN: usize = 0x2808;
+const SRRCTL: usize = 0x280C;
+const SRRCTL_2K_ONEBUF: u32 = 0x02000000 | 2; // advanced descriptors, one buffer of 2 KiB
+const RDH: usize = 0x2810;
+const RDT: usize = 0x2818;
+const RXDCTL: usize = 0x2828;
+const TDBAL: usize = 0x3800;
+const TDBAH: usize = 0x3804;
+const TDLEN: usize = 0x3808;
+const TDH: usize = 0x3810;
+const TDT: usize = 0x3818;
+const TXDCTL: usize = 0x3828;
+const QUEUE_ENABLE: u32 = 0x02000000;
+/// RXDCTL's and TXDCTL's thresholds: prefetch at 8, a host threshold of 1, and each descriptor written back at once.
+const QUEUE_THRESHOLDS: u32 = 8 | (1 << 8) | (1 << 16);
+const RXCSUM: usize = 0x5000;
+const RXCSUM_IPOFL: u32 = 0x00000100;
+const RXCSUM_TUOFL: u32 = 0x00000200;
+const RAL0: usize = 0x5400;
+const RAH0: usize = 0x5404;
+const RAH_AV: u32 = 0x80000000;
+const SWSM: usize = 0x5B50; // the semaphore between this driver, the other ports' and the firmware
+const SWSM_SMBI: u32 = 0x00000001;
+const SWSM_SWESMBI: u32 = 0x00000002;
+const SW_FW_SYNC: usize = 0x5B5C; // what it guards: a bit per resource, the driver's below, the firmware's above
+/// Each port's PHY in SW_FW_SYNC.
+static PHY_SM: [u32; 4] = [0x02, 0x04, 0x20, 0x40];
+
+// ---- The PHY (IEEE 802.3's registers) ----
+
+const MII_BMCR: u32 = 0;
+const BMCR_AUTOEN: u32 = 0x1000;
+const BMCR_STARTNEG: u32 = 0x0200;
+const MII_ANAR: u32 = 4;
+const ANAR_10_100: u32 = 0x01E1; // 10 and 100 Mb/s, both duplexes, no pause frames
+const MII_GTCR: u32 = 9;
+const GTCR_ADV: u32 = 0x0300;
+const GTCR_ADV_1000: u32 = 0x0200; // 1000 Mb/s, full duplex
+const MII_MMDAC: u32 = 13;
+const MII_MMDAAD: u32 = 14;
+const MMDAC_DATA: u32 = 0x4000;
+const MMD_AN: u32 = 7;
+const AN_MULTIGBT_CTRL: u32 = 0x20;
+const ADV_2500: u32 = 0x0080;
+
+// ---- Descriptors (16 bytes each; e1000_82575.h, igb_txrx.c) ----
+
+const DESC: usize = 16;
+// Transmit context: the headers' lengths, 0, the type, 0.
+const CTX_MACLEN_SHIFT: u32 = 9;
+const CTX_IPLEN_MAX: u32 = 511;
+const CTX_TYPE: u32 = 0x20200000; // DEXT, DTYP_CTXT
+const CTX_TCP: u32 = 0x00000800;
+const CTX_IPV4: u32 = 0x00000400;
+// Transmit data: the address, the type and length, then the payload's length and what the device adds.
+const TXD_TYPE: u32 = 0x2B300000; // DEXT, RS, IFCS, EOP, DTYP_DATA
+const TXD_PAYLEN_SHIFT: u32 = 14;
+const TXD_TXSM: u32 = 0x00000200; // insert the TCP or UDP checksum
+const TXD_DD: u32 = 0x00000001;
+// Receive, as the device writes it back: words 2 and 3.
+const RXD_DD: u32 = 0x00000001;
+const RXD_EOP: u32 = 0x00000002;
+const RXD_UDPCS: u32 = 0x00000010;
+const RXD_TCPCS: u32 = 0x00000020;
+const RXD_ERR_TCPE: u32 = 0x20000000;
+const RXD_ERR_IPE: u32 = 0x40000000;
+const RXD_ERR_RXE: u32 = 0x80000000;
+const RXD_LENGTH: u32 = 0x0000FFFF;
+/// Where a transport's checksum field is, from the transport header's first byte.
+const TCP_CSUM: u32 = 16;
+const UDP_CSUM: u32 = 6;
+
+// ---- Memory ----
+
+/// Frames in flight at most, each two descriptors; and receive descriptors.
+const TX_RING: u32 = 128;
+const RX_RING: u32 = 256;
+/// One frame's place stays free, so that a full ring is never the empty one.
+const TX_USABLE: u32 = TX_RING - 1;
+const TX_OFF: usize = 0;
+const TX_BYTES: usize = 4096;
+const RX_OFF: usize = 4096;
+const RX_BYTES: usize = 4096;
+const BLOCK: usize = 8192;
+/// The longest frame taken: a 1500-byte MTU's with a VLAN tag, rounded up. A cluster holds it.
+const RX_MAX: u32 = 1536;
+const TX_MAX: u32 = 1536;
+/// The shortest frame the device takes. It pads one below 60 bytes itself (TCTL_PSP): the driver's padding would be
+/// counted by a device that finishes a checksum from the frame's length (QEMU's).
+const TX_MIN: u32 = 17;
+const SLOT: usize = 2048;
+const CHUNK: usize = 32768; // a dma_alloc of 16 slots
+const SLOTS_PER_CHUNK: usize = 16;
+const RX_CHUNKS: usize = 16;
+const TX_CHUNKS: usize = 8;
+/// Descriptors taken per pass, so one interrupt cannot hold the CPU for long.
+const RX_BUDGET: u32 = 64;
+const IRQ_ROUNDS: u32 = 4;
+const POLL_NS: u64 = 100000000;  // the worker's period: 100 ms
+const LINK_POLLS: u32 = 10;      // the link read at least this often
+const TX_HUNG_POLLS: u32 = 50;   // 5 s without progress with frames outstanding
+const LINK_WAIT_POLLS: u32 = 30; // probe waits up to 3 s for autonegotiation before registering
+
+/// Why the worker restarts the device.
+const RESET_DEVICE: u32 = 1;
+const RESET_TX_HUNG: u32 = 2;
+
+/// What differs between the adapters.
+const FAMILY_82576: u32 = 0;
+const FAMILY_82580: u32 = 1; // and I350, I210, I211
+const FAMILY_I225: u32 = 2;  // and I226
+const FAMILY_NONE: u32 = 3;
+
+struct Model {
+    name: *CChar;
+    family: u32;
+}
+
+/// What the interrupt, the transmit path and the worker share, under the device's lock.
+struct Rings {
+    /// The device is started and its rings may be used.
+    running: bool;
+    /// Received frames go up: set once the interface is registered, cleared before it is unregistered.
+    rxOpen: bool;
+    /// The port has a link: transmit only then.
+    link: bool;
+    speed: u32;
+    fullDuplex: bool;
+    /// The device said the link changed: the worker reads it.
+    linkEvent: bool;
+    /// A restart the worker owes (RESET_*), 0 for none.
+    reset: u32;
+    // In frames, each two descriptors.
+    txProd: u32;
+    txCons: u32;
+    txUsed: u32;
+    txStalled: u32;
+    rxNext: u32;
+    /// The rest of a frame that did not end in its buffer is being dropped.
+    rxSkip: bool;
+}
+
+/// One device. Everything but the lock's contents is set by probe before the interrupt or the worker can run, and
+/// only read after.
+struct Igb {
+    nif: netif; // C state, zero-filled when made
+    pdev: *mut pci_device;
+    model: Model;
+    bar: usize;
+    /// The device was found to be one this driver runs, and may be told to stop.
+    known: bool;
+    block: *mut u8;
+    blockDma: u64;
+    rxBuf: [*mut u8; 16];
+    rxDma: [u64; 16];
+    txBuf: [*mut u8; 8];
+    txDma: [u64; 8];
+    vector: i32;
+    worker: *mut thread;
+    stopping: AtomicU32;
+    state: Box<IrqSpinLock<Rings>, KernelHeap>;
+}
+
+// ---- Registers ----
+// tests/host/test_igb.c runs this driver against a simulated device by taking the place of these two functions.
+
+/// A 32-bit register.
+/// Safety: the BAR is mapped by probe before any caller can run and unmapped only after the worker, the interrupt and
+/// the interface are gone; `off` is a register of e1000_regs.h, inside the BAR's 128 KiB.
+@context(irq)
+fn rd32(a: borrow Igb, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Igb, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps `ms` milliseconds; probe and the worker only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+/// A warning naming the device.
+/// Safety: klog copies its arguments: `fmt` is a static format with one "%s", then one 32-bit value.
+fn warn(a: borrow Igb, fmt: *CChar, value: u32) {
+    unsafe { klog(KLOG_WARN, fmt, Pci.nameOf(a.pdev), value); }
+}
+
+/// Waits up to `ms` milliseconds for `mask` in a register to read `want`.
+fn waitFor(a: borrow Igb, off: usize, mask: u32, want: u32, ms: u32) -> bool {
+    for (i in 0..ms) {
+        if ((rd32(a, off) & mask) == want) {
+            return true;
+        }
+        sleepMs(1);
+    }
+    return (rd32(a, off) & mask) == want;
+}
+
+// ---- The rings' memory ----
+
+/// Byte `off` of the block.
+/// Safety: every offset is a ring's with a checked index, below BLOCK.
+@context(irq)
+fn at(a: borrow Igb, off: usize) -> *mut u8 => unsafe { a.block.add(off) };
+
+/// Safety: `at`'s; the offset is aligned for the width.
+@context(irq)
+fn put32(a: borrow Igb, off: usize, v: u32) {
+    unsafe { (at(a, off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as put32.
+@context(irq)
+fn put64(a: borrow Igb, off: usize, v: u64) {
+    unsafe { (at(a, off) as *mut u64).writeVolatile(v); }
+}
+
+/// Safety: as put32.
+@context(irq)
+fn get32(a: borrow Igb, off: usize) -> u32 => unsafe { (at(a, off) as *u32).readVolatile() };
+
+/// A word the device writes with its done bit, with everything it wrote before visible after.
+/// Safety: as put32.
+@context(irq)
+fn take32(a: borrow Igb, off: usize) -> u32 =>
+    unsafe { Ptr.toBorrow(at(a, off) as *AtomicU32) }.loadWith(LoadOrdering.Acquire);
+
+/// The CPU's stores to the block, before a register write that has the device read them.
+/// Safety: the block is the driver's live allocation.
+@context(irq)
+fn sync(a: borrow Igb) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+}
+
+/// Receive descriptor `i` as the driver gives it: its buffer, and no header buffer, whose word holds the done bit.
+@context(irq)
+fn rxGive(a: borrow Igb, i: u32) {
+    let d = RX_OFF + i as usize * DESC;
+    put64(a, d, slotDma(a.rxDma[..], i));
+    put64(a, d + 8, 0);
+}
+
+/// The rings as a stopped device is started with: nothing to send, and every receive descriptor filled.
+/// Safety: the block was allocated by allocDma and lives until remove frees it; the device is stopped, so nothing else
+/// writes it.
+fn ringsInit(a: borrow Igb, r: borrow mut Rings) {
+    unsafe { SliceMut.fromRaw(a.block, BLOCK).fill(0); }
+    for (i in 0..RX_RING) {
+        rxGive(a, i);
+    }
+    r.reset = 0;
+    r.linkEvent = false;
+    r.txProd = 0;
+    r.txCons = 0;
+    r.txUsed = 0;
+    r.txStalled = 0;
+    r.rxNext = 0;
+    r.rxSkip = false;
+}
+
+// ---- The PHY (e1000_read_phy_reg_mdic, e1000_write_phy_reg_mdic; igc_phy.c has the same) ----
+
+/// The register semaphore (e1000_get_hw_semaphore_generic, igc_get_hw_semaphore_i225): first between the ports'
+/// drivers, then with the firmware. One left taken by whatever ran before is freed once.
+fn semaphoreGet(a: borrow Igb) -> bool {
+    var mine = false;
+    for (attempt in 0..2u32) {
+        for (i in 0..2000u32) {
+            if ((rd32(a, SWSM) & SWSM_SMBI) == 0) { // reading it takes it
+                mine = true;
+                break;
+            }
+            delay(50);
+        }
+        if (mine) {
+            break;
+        }
+        semaphorePut(a);
+    }
+    if (!mine) {
+        return false;
+    }
+    for (i in 0..2000u32) {
+        wr32(a, SWSM, rd32(a, SWSM) | SWSM_SWESMBI);
+        if ((rd32(a, SWSM) & SWSM_SWESMBI) != 0) {
+            return true;
+        }
+        delay(50);
+    }
+    semaphorePut(a);
+    return false;
+}
+
+fn semaphorePut(a: borrow Igb) {
+    wr32(a, SWSM, rd32(a, SWSM) & ~(SWSM_SMBI | SWSM_SWESMBI));
+}
+
+/// Takes the port's PHY from the firmware and the other ports (e1000_acquire_swfw_sync_82575).
+fn phyTake(a: borrow Igb, mask: u32) -> bool {
+    for (i in 0..200u32) {
+        if (!semaphoreGet(a)) {
+            return false;
+        }
+        let v = rd32(a, SW_FW_SYNC);
+        if ((v & (mask | (mask << 16))) == 0) {
+            wr32(a, SW_FW_SYNC, v | mask);
+            semaphorePut(a);
+            return true;
+        }
+        semaphorePut(a);
+        sleepMs(5);
+    }
+    return false;
+}
+
+fn phyRelease(a: borrow Igb, mask: u32) {
+    let locked = semaphoreGet(a);
+    wr32(a, SW_FW_SYNC, rd32(a, SW_FW_SYNC) & ~mask);
+    if (locked) {
+        semaphorePut(a);
+    }
+}
+
+/// One access to a PHY register: `op` is MDIC_READ, or MDIC_WRITE with the value. The register's value, or null.
+fn mdio(a: borrow Igb, reg: u32, op: u32) -> u32? {
+    let phy: u32 = if (a.model.family == FAMILY_I225) 0 else 1;
+    wr32(a, MDIC, (reg << MDIC_REG_SHIFT) | (phy << MDIC_PHY_SHIFT) | op);
+    for (i in 0..1920u32) {
+        delay(50);
+        let v = rd32(a, MDIC);
+        if ((v & MDIC_READY) != 0) {
+            return if ((v & MDIC_ERROR) != 0) null else v & MDIC_DATA;
+        }
+    }
+    return null;
+}
+
+/// Has the PHY offer every speed the port has and negotiate again (e1000_phy_setup_autoneg,
+/// e1000_copper_link_autoneg; igc_phy_setup_autoneg's 2500 Mb/s through igc_write_xmdio_reg). Whether every access
+/// worked.
+fn phyNegotiate(a: borrow Igb) -> bool {
+    var good = true;
+    if (a.model.family == FAMILY_I225) {
+        good = mdio(a, MII_MMDAC, MDIC_WRITE | MMD_AN) != null && good;
+        good = mdio(a, MII_MMDAAD, MDIC_WRITE | AN_MULTIGBT_CTRL) != null && good;
+        good = mdio(a, MII_MMDAC, MDIC_WRITE | MMDAC_DATA | MMD_AN) != null && good;
+        let multi = mdio(a, MII_MMDAAD, MDIC_READ) ?? 0;
+        good = mdio(a, MII_MMDAAD, MDIC_WRITE | multi | ADV_2500) != null && good;
+        good = mdio(a, MII_MMDAC, MDIC_WRITE) != null && good;
+    }
+    good = mdio(a, MII_ANAR, MDIC_WRITE | ANAR_10_100) != null && good;
+    let gigabit = mdio(a, MII_GTCR, MDIC_READ) ?? 0;
+    good = mdio(a, MII_GTCR, MDIC_WRITE | (gigabit & ~GTCR_ADV) | GTCR_ADV_1000) != null && good;
+    // Written whole: no power-down, no isolation, no loopback.
+    good = mdio(a, MII_BMCR, MDIC_WRITE | BMCR_AUTOEN | BMCR_STARTNEG) != null && good;
+    return good;
+}
+
+/// Starts the port's PHY. A PHY that cannot be reached is left as the adapter set it, which is negotiating.
+fn phyStart(a: borrow Igb) {
+    let mask = PHY_SM[((rd32(a, STATUS) >> STATUS_FUNC_SHIFT) & 3) as usize];
+    if (!phyTake(a, mask)) {
+        warn(a, "igb: %s: the firmware keeps the PHY (0x%x); left as it is\0".ptr as *CChar, rd32(a, SW_FW_SYNC));
+        return;
+    }
+    if (!phyNegotiate(a)) {
+        warn(a, "igb: %s: the PHY does not answer (MDIC 0x%x)\0".ptr as *CChar, rd32(a, MDIC));
+    }
+    phyRelease(a, mask);
+}
+
+// ---- Bring-up ----
+
+/// Stops the device and resets it (e1000_reset_hw_82575, e1000_reset_hw_82580, igc_reset_hw_i225): no new DMA, no
+/// interrupts, both directions off, then the reset, after which the adapter loads its settings again. False for a
+/// device that no longer answers, whose DMA cannot be known to have stopped.
+fn hwReset(a: borrow Igb) -> bool {
+    let ctrl = rd32(a, CTRL);
+    if (ctrl == GONE) {
+        return false;
+    }
+    wr32(a, CTRL, ctrl | CTRL_MASTER_DISABLE);
+    if (!waitFor(a, STATUS, STATUS_MASTER_ENABLE, 0, 80)) {
+        warn(a, "igb: %s: requests still pending before the reset (0x%x)\0".ptr as *CChar, rd32(a, STATUS));
+    }
+    wr32(a, IMC, 0xFFFFFFFF);
+    wr32(a, RCTL, 0);
+    wr32(a, TCTL, TCTL_PSP);
+    let _ = rd32(a, STATUS);
+    sleepMs(10);
+    wr32(a, CTRL, ctrl | (if (a.model.family == FAMILY_I225) CTRL_DEV_RST else CTRL_RST));
+    sleepMs(10);
+    let _ = waitFor(a, EECD, EECD_AUTO_RD, EECD_AUTO_RD, 20); // never set without a settings memory: not an error
+    wr32(a, IMC, 0xFFFFFFFF);
+    let _ = rd32(a, ICR);
+    return rd32(a, STATUS) != GONE;
+}
+
+/// Starts a reset device, with the rings filled (e1000_init_hw_82575, e1000_setup_copper_link_82575,
+/// em_initialize_transmit_unit and em_initialize_receive_unit for these adapters). Interrupts stay off. False when a
+/// queue does not start.
+fn hwProgram(a: borrow Igb) -> bool {
+    wr32(a, CTRL_EXT, rd32(a, CTRL_EXT) | CTRL_EXT_DRV_LOAD);
+    let m = a.nif.mac;
+    wr32(a, RAL0, (m[0] as u32) | ((m[1] as u32) << 8) | ((m[2] as u32) << 16) | ((m[3] as u32) << 24));
+    wr32(a, RAH0, (m[4] as u32) | ((m[5] as u32) << 8) | RAH_AV);
+    wr32(a, FCRTL, 0);
+    wr32(a, FCRTH, 0);
+    wr32(a, FCTTV, 0);
+    wr32(a, CTRL, (rd32(a, CTRL) | CTRL_SLU) & ~(CTRL_FRCSPD | CTRL_FRCDPX | CTRL_RFCE | CTRL_TFCE | CTRL_VME));
+    if (a.model.family != FAMILY_82576) {
+        wr32(a, PHPM, rd32(a, PHPM) & ~PHPM_GO_LINKD);
+    }
+    if (a.model.family == FAMILY_82580) {
+        wr32(a, DMACR, rd32(a, DMACR) & ~DMACR_EN);
+    }
+    phyStart(a);
+    wr32(a, EITR0, EITR_50US);
+    sync(a);
+
+    wr32(a, TDBAL, lo32(a.blockDma + TX_OFF as u64));
+    wr32(a, TDBAH, hi32(a.blockDma + TX_OFF as u64));
+    wr32(a, TDLEN, truncate<u32>(TX_BYTES));
+    wr32(a, TDH, 0);
+    wr32(a, TDT, 0);
+    wr32(a, TXDCTL, QUEUE_THRESHOLDS | QUEUE_ENABLE);
+    let sends = waitFor(a, TXDCTL, QUEUE_ENABLE, QUEUE_ENABLE, 10);
+    wr32(a, TCTL, (rd32(a, TCTL) & ~TCTL_CT) | TCTL_CT_DEFAULT | TCTL_PSP | TCTL_RTLC | TCTL_EN);
+
+    wr32(a, RXCSUM, RXCSUM_IPOFL | RXCSUM_TUOFL);
+    wr32(a, SRRCTL, SRRCTL_2K_ONEBUF);
+    wr32(a, RDBAL, lo32(a.blockDma + RX_OFF as u64));
+    wr32(a, RDBAH, hi32(a.blockDma + RX_OFF as u64));
+    wr32(a, RDLEN, truncate<u32>(RX_BYTES));
+    wr32(a, RDH, 0);
+    wr32(a, RDT, 0);
+    wr32(a, RXDCTL, QUEUE_THRESHOLDS | QUEUE_ENABLE);
+    let receives = waitFor(a, RXDCTL, QUEUE_ENABLE, QUEUE_ENABLE, 10);
+    wr32(a, RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
+    wr32(a, RDT, RX_RING - 1); // only now: a queue that is off ignores it
+    return sends && receives;
+}
+
+/// Causes that came in while they were masked interrupt at once.
+fn enableInterrupts(a: borrow Igb) {
+    wr32(a, IMS, INTERRUPTS);
+}
+
+// ---- The link ----
+
+/// Takes the link into the shared state (e1000_get_speed_and_duplex_copper_generic, igc's with 2500 Mb/s): the MAC's
+/// copy, no PHY access. Returns whether it changed. From probe (before the worker exists) and the worker, never both at
+/// once.
+fn linkUpdate(a: borrow Igb) -> bool {
+    let s = rd32(a, STATUS);
+    let up = s != GONE && (s & STATUS_LU) != 0;
+    var speed: u32 = 0;
+    if (up) {
+        speed =
+            if ((s & STATUS_SPEED_1000) != 0) (if (a.model.family == FAMILY_I225 && (s & STATUS_SPEED_2500) != 0) 2500
+                else 1000)
+                else if ((s & STATUS_SPEED_100) != 0) 100 else 10;
+    }
+    let full = up && (s & STATUS_FD) != 0;
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (up == r.link && speed == r.speed && full == r.fullDuplex) {
+        return false;
+    }
+    r.link = up;
+    r.speed = speed;
+    r.fullDuplex = full;
+    r.txStalled = 0;
+    return true;
+}
+
+/// Logs the link as the state has it.
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+fn logLink(a: borrow Igb) {
+    var up = false;
+    var speed: u32 = 0;
+    var full = false;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        up = r.link;
+        speed = r.speed;
+        full = r.fullDuplex;
+    }
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    if (up) {
+        unsafe {
+            klog(
+                KLOG_INFO, "igb: %s: link up, %u Mb/s, %s duplex\0".ptr as *CChar, name, speed,
+                (if (full) "full\0" else "half\0").ptr as *CChar,
+            );
+        }
+    } else {
+        unsafe { klog(KLOG_INFO, "igb: %s: link down\0".ptr as *CChar, name); }
+    }
+}
+
+// ---- Receive and transmit ----
+
+/// Buffer `i` of `chunks`.
+/// Safety: every chunk is CHUNK bytes; the index into `chunks` is checked, and the offset is inside a chunk.
+@context(irq)
+fn slot(chunks: Slice<*mut u8>, i: u32) -> *mut u8 {
+    let k = i as usize;
+    return unsafe { chunks[k / SLOTS_PER_CHUNK].add((k % SLOTS_PER_CHUNK) * SLOT) };
+}
+
+fn slotDma(chunks: Slice<u64>, i: u32) -> u64 {
+    let k = i as usize;
+    return chunks[k / SLOTS_PER_CHUNK] + ((k % SLOTS_PER_CHUNK) * SLOT) as u64;
+}
+
+/// One received frame, whole in buffer `i`: copied into a fresh cluster and handed up; the buffer stays where it is.
+/// `status` and `length` are the descriptor's, as the device wrote it back.
+/// Safety: a buffer holds SLOT bytes, at least `length`; a cluster has MCLBYTES - NET_HEADROOM bytes after its data
+/// pointer, more than RX_MAX; netif_rx takes the packet.
+@context(irq)
+fn deliver(a: borrow Igb, open: bool, i: u32, status: u32, length: u32) {
+    let stats = borrow a.nif.stats;
+    if ((status & RXD_ERR_RXE) != 0) {
+        stats.rx_errors.fetchAdd(1);
+        return;
+    }
+    if (!open || length < ETH_HLEN || length > RX_MAX) {
+        stats.rx_dropped.fetchAdd(1); // not yet registered, or longer than the MTU allows
+        return;
+    }
+    let m = unsafe { m_getcl() };
+    if (m.isNull()) {
+        stats.rx_dropped.fetchAdd(1);
+        return;
+    }
+    let verified = (status & (RXD_TCPCS | RXD_UDPCS)) != 0 && (status & (RXD_ERR_TCPE | RXD_ERR_IPE)) == 0;
+    unsafe {
+        let b = Ptr.toBorrowMut(m);
+        SliceMut.fromRaw(b.data, length as usize)
+            .copyFrom(Slice.fromRaw(slot(a.rxBuf[..], i) as *u8, length as usize));
+        b.len = length;
+        b.pkt.len = length;
+        if (verified) {
+            b.flags |= M_CSUM_OK;
+        }
+        netif_rx(borrow a.nif as *netif as *mut netif, m);
+    }
+}
+
+/// The descriptors the device has written back, oldest first, at most RX_BUDGET (igb_isc_rxd_available,
+/// igb_isc_rxd_pkt_get), each given back to it. Whether it stopped at the budget, so there may be more.
+@context(irq)
+fn rxProcess(a: borrow Igb, r: borrow mut Rings) -> bool {
+    var last = RX_RING;
+    var more = true;
+    for (n in 0..RX_BUDGET) {
+        let i = r.rxNext;
+        let d = RX_OFF + i as usize * DESC;
+        let status = take32(a, d + 8);
+        if ((status & RXD_DD) == 0) {
+            more = false;
+            break;
+        }
+        let length = get32(a, d + 12) & RXD_LENGTH;
+        if ((status & RXD_EOP) == 0) {
+            r.rxSkip = true; // continued in the next buffer: no jumbo frames
+        } else if (r.rxSkip) {
+            r.rxSkip = false;
+            a.nif.stats.rx_dropped.fetchAdd(1);
+        } else {
+            deliver(a, r.rxOpen, i, status, length);
+        }
+        rxGive(a, i);
+        last = i;
+        r.rxNext = (i + 1) % RX_RING;
+    }
+    if (last != RX_RING) {
+        sync(a);
+        wr32(a, RDT, last);
+    }
+    return more;
+}
+
+/// The frames the device has sent, oldest first (igb_isc_txd_credits_update): their buffers are reused, never freed.
+@context(irq)
+fn txReclaim(a: borrow Igb, r: borrow mut Rings) {
+    while (r.txUsed > 0 && (take32(a, txData(r.txCons) + 12) & TXD_DD) != 0) {
+        r.txCons = (r.txCons + 1) % TX_RING;
+        r.txUsed -= 1;
+        r.txStalled = 0;
+    }
+}
+
+/// Where frame `i`'s descriptors are: the context, and the data after it.
+@context(irq)
+fn txContext(i: u32) -> usize => TX_OFF + i as usize * (2 * DESC);
+
+@context(irq)
+fn txData(i: u32) -> usize => txContext(i) + DESC;
+
+/// The interface's transmit: the frame is copied into its place's buffer and its descriptors given to the
+/// device (igb_isc_txd_encap). Consumes the packet on every path (netif.h). Refused while there is no link.
+/// Safety: the stack passes a registered interface of this driver, whose priv is its Igb, and a packet it gives up;
+/// `transmit` runs in a read-side section and does not sleep.
+@callback
+fn igbTransmit(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Igb) };
+    var total: u32 = 0;
+    var b = m;
+    while (!b.isNull()) {
+        let part = unsafe { Ptr.toBorrow(b as *mbuf) };
+        total = total.saturatingAdd(part.len);
+        b = part.next;
+    }
+    if (total == 0 || total > TX_MAX) {
+        unsafe { m_freem(m); }
+        return if (total == 0) -EINVAL else -EMSGSIZE;
+    }
+    // The checksum the stack left to the interface (igb_tx_ctx_setup): where the transport header starts and whether it
+    // is TCP's or UDP's, which is all the context can say; finished here for anything else.
+    var start: u32 = 0;
+    var tcp = false;
+    let p = borrow unsafe { Ptr.toBorrow(m as *mbuf) }.pkt;
+    if ((p.csum_flags & NET_CSUM_TX) != 0) {
+        let from = p.csum_start as u32;
+        let field = p.csum_offset as u32;
+        if (from > ETH_HLEN && from - ETH_HLEN <= CTX_IPLEN_MAX && (field == TCP_CSUM || field == UDP_CSUM)) {
+            start = from;
+            tcp = field == TCP_CSUM;
+        } else if (!unsafe { m_csum_complete(m) }) {
+            unsafe { m_freem(m); }
+            return -EINVAL;
+        }
+    }
+    var rc: i32 = 0;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (!r.running || !r.link) {
+            rc = -ENETUNREACH;
+        } else {
+            if (r.txUsed == TX_USABLE) {
+                txReclaim(a, r);
+            }
+            if (r.txUsed == TX_USABLE) {
+                rc = -ENOBUFS;
+            } else {
+                txPut(a, r, m, total, start, tcp);
+            }
+        }
+    }
+    unsafe { m_freem(m); }
+    return rc;
+}
+
+/// Copies the packet `m` of `total` bytes into the next place's buffer, pads it to TX_MIN, and gives its two
+/// descriptors to the device. `start` is where the transport header starts, 0 for no checksum to finish.
+/// Safety: `total` <= TX_MAX, the sum of the chain's lengths, so the copies stay inside the SLOT-byte buffer, whose
+/// first TX_MIN bytes are written before any is read; the descriptors are the driver's (the caller counts them).
+@context(irq)
+fn txPut(a: borrow Igb, r: borrow mut Rings, m: *mut mbuf, total: u32, start: u32, tcp: bool) {
+    let i = r.txProd;
+    let buffer = slot(a.txBuf[..], i);
+    var done: usize = 0;
+    var c = m;
+    while (!c.isNull()) {
+        let part = unsafe { Ptr.toBorrow(c as *mbuf) };
+        let n = part.len as usize;
+        if (n > 0) {
+            unsafe { SliceMut.fromRaw(buffer.add(done), n).copyFrom(Slice.fromRaw(part.data as *u8, n)); }
+            done += n;
+        }
+        c = part.next;
+    }
+    var length = total;
+    if (length < TX_MIN) {
+        unsafe { SliceMut.fromRaw(buffer.add(done), (TX_MIN - length) as usize).fill(0); }
+        length = TX_MIN;
+    }
+    let ipv4 = unsafe { buffer.add(12).read() == 0x08 && buffer.add(13).read() == 0 };
+    let ipLength = if (start != 0) start - ETH_HLEN else 0;
+    let context = txContext(i);
+    put32(a, context, (ETH_HLEN << CTX_MACLEN_SHIFT) | ipLength);
+    put32(a, context + 4, 0);
+    put32(a, context + 8, CTX_TYPE | (if (tcp) CTX_TCP else 0) | (if (ipv4) CTX_IPV4 else 0));
+    put32(a, context + 12, 0);
+    let data = txData(i);
+    put64(a, data, slotDma(a.txDma[..], i));
+    put32(a, data + 8, TXD_TYPE | length);
+    put32(a, data + 12, (length << TXD_PAYLEN_SHIFT) | (if (start != 0) TXD_TXSM else 0));
+    r.txProd = (i + 1) % TX_RING;
+    r.txUsed += 1;
+    sync(a);
+    wr32(a, TDT, 2 * r.txProd);
+}
+
+/// The interface's release: the last reference is gone, so the state goes (e1000e_release).
+/// Safety: netif.h calls it once, after netif_unregister and remove, with this driver's interface.
+@callback
+fn igbRelease(nif: *mut netif) {
+    let state: Box<Igb, KernelHeap> = unsafe { Box.fromRaw(Ptr.toBorrow(nif as *netif).priv as *mut Igb) };
+}
+
+/// Frames handed to the device and not yet sent, of TX_USABLE (a statistic).
+/// Safety: as igbTransmit; `capacity` is the caller's.
+@callback
+fn igbTxPending(nif: *mut netif, capacity: *mut u32) -> u32 {
+    let a = unsafe { Ptr.toBorrow(Ptr.toBorrow(nif as *netif).priv as *Igb) };
+    var used: u32 = 0;
+    {
+        var guard = a.state.lock();
+        used = guard.data().txUsed;
+    }
+    unsafe { capacity.write(TX_USABLE); }
+    return used;
+}
+
+static OPS: netif_ops = netif_ops { transmit: igbTransmit, release: igbRelease, tx_pending: igbTxPending };
+
+// ---- The interrupt and the worker ----
+
+/// The MSI handler (igb's em_intr). Reading the causes clears them, and what comes in meanwhile raises the next one.
+/// Safety: registered by probe with the device's Igb, which outlives the vector (remove disables MSI and waits for the
+/// handler before the state can go).
+@callback
+@context(irq)
+fn igbIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Igb) };
+    var guard = a.state.lock();
+    let r = guard.data();
+    if (!r.running) {
+        return; // being stopped or restarted
+    }
+    let causes = rd32(a, ICR);
+    if (causes == GONE) {
+        r.linkEvent = true; // off the bus: the worker finds it so
+        return;
+    }
+    if ((causes & INT_LSC) != 0) {
+        r.linkEvent = true;
+    }
+    if ((causes & INT_DRSTA) != 0) {
+        r.reset = RESET_DEVICE;
+        return;
+    }
+    for (round in 0..IRQ_ROUNDS) {
+        let more = rxProcess(a, r);
+        txReclaim(a, r);
+        if (!more) {
+            break;
+        }
+    }
+}
+
+fn resetReason(reason: u32) -> *CChar {
+    let text = match (reason) {
+        RESET_DEVICE => "the device was reset\0",
+        RESET_TX_HUNG => "transmit hung\0",
+        _ => "unknown\0",
+    };
+    return text.ptr as *CChar;
+}
+
+/// Restarts the device after an error (igb's em_if_watchdog_reset): stopped, reset, the rings started over (what was
+/// queued to send is lost), programmed again. A device that no longer answers, or whose queues do not start, is left
+/// stopped.
+/// Safety: from the worker; `a.vector` is the device's MSI vector, which probe got.
+fn restart(a: borrow Igb, reason: u32) {
+    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.reset = 0;
+    }
+    unsafe {
+        klog(KLOG_WARN, "igb: %s: %s; restarting the device\0".ptr as *CChar, name, resetReason(reason));
+    }
+    let stopped = hwReset(a);
+    unsafe { synchronize_irq(truncate<u32>(a.vector)); }
+    if (!stopped) {
+        unsafe { klog(KLOG_ERROR, "igb: %s: the device does not answer; stopped\0".ptr as *CChar, name); }
+        return; // its DMA may still run: the rings are left alone
+    }
+    {
+        var guard = a.state.lock();
+        ringsInit(a, guard.data());
+    }
+    if (!hwProgram(a)) {
+        unsafe { klog(KLOG_ERROR, "igb: %s: the queues did not start again\0".ptr as *CChar, name); }
+        return;
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    enableInterrupts(a);
+}
+
+/// One pass of the worker: the link, when the device says it changed and every LINK_POLLS passes; the rings (an
+/// interrupt that was not delivered loses nothing for longer than a pass), the transmit watchdog and a restart owed.
+/// `since` counts passes since the link was read.
+fn poll(a: borrow Igb, since: borrow mut u32) {
+    var reset: u32 = 0;
+    var readLink = false;
+    since += 1;
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        if (r.running) {
+            let _ = rxProcess(a, r);
+            txReclaim(a, r);
+            if (r.txUsed > 0 && r.link) {
+                r.txStalled = r.txStalled.saturatingAdd(1);
+                if (r.txStalled >= TX_HUNG_POLLS && r.reset == 0) {
+                    r.reset = RESET_TX_HUNG;
+                }
+            }
+        }
+        readLink = r.running && (r.linkEvent || since >= LINK_POLLS);
+        r.linkEvent = false;
+        reset = r.reset;
+    }
+    if (reset != 0) {
+        restart(a, reset);
+        readLink = true;
+    }
+    if (readLink) {
+        since = 0;
+        if (linkUpdate(a)) {
+            logLink(a);
+        }
+    }
+}
+
+/// The worker thread: polls until remove sets `stopping`.
+/// Safety: started by probe with the device's Igb, which remove keeps until thread_join has returned.
+@callback
+fn igbWorker(arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Igb) };
+    var since: u32 = 0;
+    while (a.stopping.loadWith(LoadOrdering.Acquire) == 0) {
+        unsafe { thread_sleep_ns(POLL_NS); }
+        if (a.stopping.loadWith(LoadOrdering.Acquire) != 0) {
+            break;
+        }
+        poll(a, mut since);
+    }
+    unsafe { thread_exit(0); }
+}
+
+// ---- Probe and remove ----
+
+/// The adapter a device id names, all of them twisted-pair ports (the BSDs' id tables); FAMILY_NONE for another.
+fn modelOf(device: u16) -> Model {
+    let family = match (device) {
+        0x10C9 | 0x10E8 | 0x1526 | 0x150A => FAMILY_82576,
+        0x150E | 0x1516 | 0x1521 | 0x1546 | 0x1533 | 0x1534 | 0x1535 | 0x157B | 0x1539 => FAMILY_82580,
+        0x15F2 | 0x15F3 | 0x15F7 | 0x15F8 | 0x0D9F | 0x3100 | 0x3101 | 0x5502 => FAMILY_I225,
+        0x125B | 0x125C | 0x125D | 0x125E | 0x3102 | 0x5503 => FAMILY_I225,
+        _ => FAMILY_NONE,
+    };
+    let name = match (device) {
+        0x10C9 | 0x10E8 | 0x1526 | 0x150A => "82576\0",
+        0x150E | 0x1516 => "82580\0",
+        0x1521 | 0x1546 => "I350\0",
+        0x1533 | 0x1534 | 0x1535 | 0x157B => "I210\0",
+        0x1539 => "I211\0",
+        0x15F7 => "I220\0",
+        0x125E => "I221\0",
+        0x125B | 0x125C | 0x125D | 0x3102 | 0x5503 => "I226\0",
+        _ => "I225\0",
+    };
+    return Model { name: name.ptr as *CChar, family: family };
+}
+
+/// The device's state, with nothing allocated yet.
+fn makeIgb(pdev: *mut pci_device, model: Model) -> Result<Box<Igb, KernelHeap>, AllocError> {
+    let rings = IrqSpinLock<Rings>.create("igb\0".ptr as *CChar, Rings {
+        running: false,
+        rxOpen: false,
+        link: false,
+        speed: 0,
+        fullDuplex: false,
+        linkEvent: false,
+        reset: 0,
+        txProd: 0,
+        txCons: 0,
+        txUsed: 0,
+        txStalled: 0,
+        rxNext: 0,
+        rxSkip: false,
+    })?;
+    return Box.createIn(KernelHeap {}, Igb {
+        pdev: pdev,
+        model: model,
+        bar: 0,
+        known: false,
+        block: 0 as *mut u8,
+        blockDma: 0,
+        rxBuf: [0 as *mut u8; 16],
+        rxDma: [0; 16],
+        txBuf: [0 as *mut u8; 8],
+        txDma: [0; 8],
+        vector: -1,
+        worker: 0 as *mut thread,
+        stopping: AtomicU32.create(0),
+        state: rings,
+    });
+}
+
+/// The device's memory: the block and the buffers. False when any is missing.
+/// Safety: `a.pdev` is the live device being probed; dma_alloc writes the bus address to the local it is given.
+fn allocDma(a: borrow mut Igb) -> bool {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    var dma: u64 = 0;
+    a.block = unsafe { dma_alloc(dev, BLOCK, borrow mut dma as *mut u64, DMA_ZERO) } as *mut u8;
+    a.blockDma = dma;
+    if (a.block.isNull()) {
+        return false;
+    }
+    for (i in 0..RX_CHUNKS) {
+        var d: u64 = 0;
+        a.rxBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.rxDma[i] = d;
+        if (a.rxBuf[i].isNull()) {
+            return false;
+        }
+    }
+    for (i in 0..TX_CHUNKS) {
+        var d: u64 = 0;
+        a.txBuf[i] = unsafe { dma_alloc(dev, CHUNK, borrow mut d as *mut u64, DMA_ZERO) } as *mut u8;
+        a.txDma[i] = d;
+        if (a.txBuf[i].isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Frees what allocDma got.
+/// Safety: the device no longer uses the memory (stopped, or never started).
+fn freeDma(a: borrow mut Igb) {
+    let dev = unsafe { Pci.deviceOf(a.pdev) };
+    for (i in 0..TX_CHUNKS) {
+        if (!a.txBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.txBuf[i] as *mut void, a.txDma[i]); }
+            a.txBuf[i] = 0 as *mut u8;
+        }
+    }
+    for (i in 0..RX_CHUNKS) {
+        if (!a.rxBuf[i].isNull()) {
+            unsafe { dma_free(dev, CHUNK, a.rxBuf[i] as *mut void, a.rxDma[i]); }
+            a.rxBuf[i] = 0 as *mut u8;
+        }
+    }
+    if (!a.block.isNull()) {
+        unsafe { dma_free(dev, BLOCK, a.block as *mut void, a.blockDma); }
+        a.block = 0 as *mut u8;
+    }
+}
+
+/// Unmaps what start mapped.
+/// Safety: nothing of this driver's touches a register any more.
+unsafe fn unmapBar(a: borrow mut Igb) {
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+        a.bar = 0;
+    }
+}
+
+/// Names the interface: the first free ethN (e1000e.c's pick_name).
+/// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
+fn pickName(a: borrow mut Igb) {
+    for (i in 0..16u8) {
+        var name: [u8; 8] = [0; 8];
+        name[0] = 0x65; // "eth"
+        name[1] = 0x74;
+        name[2] = 0x68;
+        if (i < 10) {
+            name[3] = 0x30 + i;
+        } else {
+            name[3] = 0x31;
+            name[4] = 0x30 + (i - 10);
+        }
+        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        if (taken.isNull()) {
+            a.nif.name = name;
+            return;
+        }
+        unsafe { kobject_put(borrow mut Ptr.toBorrowMut(taken).obj as *mut kobject); }
+    }
+}
+
+/// Brings the device up as far as a registered interface: everything probe does after the state exists
+/// (em_if_attach_pre). On failure returns the error, having undone nothing (probe's `undo` does, from what the state
+/// records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Igb) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    pci_enable_device(pdev, true);
+    if (dma_set_mask(Pci.deviceOf(pdev), 64) != 0) {
+        klog(KLOG_ERROR, "igb: %s: no 64-bit DMA\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    a.bar = pci_map_bar(pdev, 0);
+    if (a.bar == 0) {
+        klog(KLOG_ERROR, "igb: %s: cannot map the registers\0".ptr as *CChar, name);
+        return -EIO;
+    }
+    let ext = rd32(a, CTRL_EXT);
+    if (ext == GONE || (a.model.family != FAMILY_I225 && (ext & CTRL_EXT_LINK_MODE) != 0)) {
+        klog(
+            KLOG_ERROR, "igb: %s: not a twisted-pair port (0x%x); only those are supported\0".ptr as *CChar, name, ext,
+        );
+        return -ENODEV;
+    }
+    a.known = true;
+    if (!hwReset(a)) { // with what firmware's network boot may have left running
+        klog(KLOG_ERROR, "igb: %s: the device does not answer after its reset\0".ptr as *CChar, name);
+        return -EIO;
+    }
+
+    // The station address, which the reset loaded from the adapter's settings (e1000_read_mac_addr_generic).
+    let low = rd32(a, RAL0);
+    let high = rd32(a, RAH0);
+    let mac: [u8; 6] = [
+        truncate<u8>(low), truncate<u8>(low >> 8), truncate<u8>(low >> 16), truncate<u8>(low >> 24),
+        truncate<u8>(high), truncate<u8>(high >> 8),
+    ];
+    if ((low == 0 && (high & 0xFFFF) == 0) || (mac[0] & 1) != 0) {
+        klog(
+            KLOG_ERROR, "igb: %s: no station address (%02x:%02x:%02x:%02x:%02x:%02x)\0".ptr as *CChar, name,
+            mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32, mac[4] as u32, mac[5] as u32,
+        );
+        return -ENODEV;
+    }
+    a.nif.mac = mac;
+
+    if (!allocDma(a)) {
+        klog(KLOG_ERROR, "igb: %s: cannot allocate the rings\0".ptr as *CChar, name);
+        return -ENOMEM;
+    }
+    a.vector = pci_msi_enable(pdev, igbIrq, raw as *mut void, "igb\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        klog(KLOG_ERROR, "igb: %s: no MSI (%d); legacy INTx is not supported\0".ptr as *CChar, name, a.vector);
+        return a.vector;
+    }
+
+    let a2 = Ptr.toBorrow(raw as *Igb);
+    {
+        var guard = a2.state.lock();
+        ringsInit(a2, guard.data());
+    }
+    if (!hwProgram(a2)) {
+        klog(KLOG_ERROR, "igb: %s: the queues did not start\0".ptr as *CChar, name);
+        return -EIO;
+    }
+
+    // Wait for the link a while, so DHCP's first DISCOVER is sent.
+    for (i in 0..LINK_WAIT_POLLS) {
+        let _ = linkUpdate(a2);
+        {
+            var guard = a2.state.lock();
+            if (guard.data().link) {
+                break;
+            }
+        }
+        thread_sleep_ns(POLL_NS);
+    }
+
+    let b = Ptr.toBorrowMut(raw);
+    pickName(b);
+    b.nif.mtu = 1500;
+    b.nif.ops = borrow OPS as *netif_ops;
+    b.nif.priv = raw as *mut void;
+    b.nif.flags = NETIF_AUTOCONF; // IPv4 from fw_cfg or DHCP at registration
+    b.nif.caps = NETIF_CAP_TXCSUM | NETIF_CAP_RXCSUM;
+    {
+        var guard = b.state.lock();
+        let r = guard.data();
+        r.running = true;
+    }
+    let a3 = Ptr.toBorrow(raw as *Igb);
+    enableInterrupts(a3);
+    klog(
+        KLOG_INFO, "igb: %s: %s is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar, name,
+        a3.model.name, borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32,
+        mac[3] as u32, mac[4] as u32, mac[5] as u32, a3.vector,
+    );
+    logLink(a3);
+    let rc = netif_register(borrow a3.nif as *netif as *mut netif);
+    if (rc != 0) {
+        klog(KLOG_ERROR, "igb: %s: netif_register (%d)\0".ptr as *CChar, name, rc);
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.running = false;
+        return rc;
+    }
+    {
+        var guard = a3.state.lock();
+        let r = guard.data();
+        r.rxOpen = true;
+    }
+    netif_set_up(borrow a3.nif as *netif as *mut netif, true);
+    let c = Ptr.toBorrowMut(raw);
+    c.worker = thread_create(igbWorker, raw as *mut void, "igb\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+    if (c.worker.isNull()) {
+        // The device works without the worker, but a link change or a hung device would never be seen.
+        klog(KLOG_WARN, "igb: %s: no worker thread: the link will not be watched\0".ptr as *CChar, name);
+    }
+    return 0;
+}
+
+/// Undoes a failed start, from what the state records.
+/// Safety: `pdev` is the device being probed and `raw` its state; the interface was not registered.
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Igb) {
+    let a = Ptr.toBorrowMut(raw);
+    var idle = true;
+    if (a.known) {
+        idle = hwReset(Ptr.toBorrow(raw as *Igb));
+    }
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        freeDma(a);
+    } else {
+        device_retain_dma(Pci.deviceOf(pdev)); // it no longer answers: never probe it again (U14)
+    }
+    unmapBar(a);
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS' row `id`.
+@callback
+fn igbProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    let model = modelOf(unsafe { Ptr.toBorrow(id) }.device);
+    if (model.family == FAMILY_NONE) {
+        return -ENODEV;
+    }
+    match (makeIgb(pdev, model)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Igb, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: the interface unregistered, the worker stopped, the device stopped, its interrupt and memory
+/// given back; the state goes with the interface's last reference (igbRelease).
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Igb.
+@callback
+fn igbRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Igb;
+    if (raw.isNull()) {
+        return;
+    }
+    let a = unsafe { Ptr.toBorrow(raw as *Igb) };
+    unsafe { netif_unregister(borrow a.nif as *netif as *mut netif); } // no transmit or receive after this
+    a.stopping.storeWith(1, StoreOrdering.Release);
+    if (!a.worker.isNull()) {
+        let _ = unsafe { thread_join(a.worker) };
+    }
+    {
+        var guard = a.state.lock();
+        let r = guard.data();
+        r.running = false;
+        r.rxOpen = false;
+        r.link = false;
+    }
+    let idle = hwReset(a);
+    unsafe {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+        Pci.setDrvdata(pdev, 0 as *mut void);
+    }
+    if (!idle) {
+        // Its DMA may still run: the memory stays the device's, and so does the state (as e1000e_remove).
+        unsafe {
+            device_retain_dma(Pci.deviceOf(pdev));
+            klog(
+                KLOG_WARN, "igb: %s: retaining RX/TX DMA: the device does not answer\0".ptr as *CChar,
+                Pci.nameOf(pdev),
+            );
+        }
+        return;
+    }
+    unsafe {
+        let b = Ptr.toBorrowMut(raw);
+        freeDma(b);
+        unmapBar(b);
+        // The creator's reference; igbRelease drops the state when the last holder lets go.
+        kobject_put(borrow mut b.nif.obj as *mut kobject);
+    }
+}
+
+static IDS: [pci_id; 28] = [
+    pci_id { vendor: VENDOR_INTEL, device: 0x10C9 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x10E8 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1526 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x150A },
+    pci_id { vendor: VENDOR_INTEL, device: 0x150E },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1516 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1521 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1546 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1533 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1534 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1535 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x157B },
+    pci_id { vendor: VENDOR_INTEL, device: 0x1539 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x15F2 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x15F3 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x15F7 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x15F8 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x0D9F },
+    pci_id { vendor: VENDOR_INTEL, device: 0x3100 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x3101 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x5502 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x125B },
+    pci_id { vendor: VENDOR_INTEL, device: 0x125C },
+    pci_id { vendor: VENDOR_INTEL, device: 0x125D },
+    pci_id { vendor: VENDOR_INTEL, device: 0x125E },
+    pci_id { vendor: VENDOR_INTEL, device: 0x3102 },
+    pci_id { vendor: VENDOR_INTEL, device: 0x5503 },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "igb\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: igbProbe,
+    remove: igbRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("igb_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("igb_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}
