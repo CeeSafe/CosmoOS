@@ -1,10 +1,9 @@
 /*
  * panic.c - Fatal error reporting.
  *
- * Output order is chosen so that the most useful line comes first even if
- * everything after it is lost: reason, then CPU/context, then registers,
- * then the stack. Symbolisation of addresses is a later diagnostics task;
- * until then the addresses are resolved offline against kernel.map.
+ * Output order is chosen so that the most useful line comes first even if everything after it is lost: reason, then
+ * CPU/context, then registers, then the stack. Symbolisation of addresses is a later diagnostics task; until then the
+ * addresses are resolved offline against kernel.map.
  */
 
 #include <kernel/console.h>
@@ -64,9 +63,8 @@ panic_common(const struct arch_trap_frame *frame, const char *fmt, va_list ap)
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_panicking, &expected, (int)cpu + 1, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        /* Someone else is panicking. If it is this CPU, the panic path
-         * itself faulted; otherwise we lost the race and stay out of
-         * the report. */
+        /* Someone else is panicking. If it is this CPU, the panic path itself faulted; otherwise we lost the race and
+         * stay out of the report. */
         console_set_panic_mode();
         kprintf("\nKERNEL PANIC (%s) on CPU %u: ", expected == (int)cpu + 1 ? "recursive" : "concurrent", cpu);
         kvprintf(fmt, ap);
@@ -76,17 +74,15 @@ panic_common(const struct arch_trap_frame *frame, const char *fmt, va_list ap)
         arch_cpu_halt_forever();
     }
 
-    /* IRQs are masked: current and this CPU's nesting state cannot move.
-     * Capture before stopping peers or printing, without scheduler locks
-     * or allocation. The current thread remains alive on this CPU. */
+    /* IRQs are masked: current and this CPU's nesting state cannot move. Capture before stopping peers or printing,
+     * without scheduler locks or allocation. The current thread remains alive on this CPU. */
     struct percpu *pc = raw_this_cpu();
     struct thread *t = pc->current;
     unsigned irq_depth = pc->irq_depth;
     int preempt_count = pc->preempt_count;
 
-    /* Stop the other CPUs before printing so they cannot interleave or
-     * keep mutating the state being reported, then drop the console lock
-     * (one of them may have been holding it). */
+    /* Stop the other CPUs before printing so they cannot interleave or keep mutating the state being reported, then
+     * drop the console lock (one of them may have been holding it). */
     smp_stop_others();
     console_set_panic_mode();
 
@@ -127,11 +123,10 @@ void panic_frame(const struct arch_trap_frame *frame, const char *fmt, ...)
 }
 
 /*
- * The stack protector's failure (BUILD-1): an instrumented function found
- * its frame's canary changed at its return, so something wrote past a local
- * buffer -- and over the saved frame pointer and return address beside it,
- * which the return would have used. The address named is in the function
- * whose frame it was (its check calls here). Not instrumented itself.
+ * The stack protector's failure (BUILD-1): an instrumented function found its frame's canary changed at its return,
+ * so something wrote past a local buffer -- and over the saved frame pointer and return address beside it, which the
+ * return would have used. The address named is in the function whose frame it was (its check calls here). Not
+ * instrumented itself.
  */
 void __stack_chk_fail(void);
 __no_stack_protector __noreturn void __stack_chk_fail(void)

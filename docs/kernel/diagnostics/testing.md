@@ -298,7 +298,8 @@ hotplug), which is why the rule is tested here.
 
 ## Host-side tests (planned)
 
-`printf.c` and `string.c` are pure C with no kernel dependencies beyond
+`string.c` has `tests/host/test_string.c`: its moves and fills against byte loops, at every short
+length, alignment and overlap, as each architecture builds them. `printf.c` is pure C with no kernel dependencies beyond
 `kernel/compiler.h`; they are the first candidates for a host unit-test
 harness (compile natively, compare against the host `snprintf` on
 generated inputs) and for property/fuzz testing (random format strings
