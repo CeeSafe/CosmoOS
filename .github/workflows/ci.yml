@@ -39,17 +39,34 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
-# A pull request's newer run cancels its older one. Every other run --
-# a push to main, a run by hand, and a pull request's label other than
-# full-ci (which the gate turns into no work) -- is a group of its own,
-# so nothing cancels it.
+# A pull request's newer run cancels its older one.
+# Pushes to main share one group, and nothing cancels a run of it that has
+# started. While one runs, the next push's run waits; a push after that
+# takes the waiting run's place (GitHub cancels a waiting run of a group
+# when a newer one arrives, and only a waiting one). So merges that land
+# close together get the run that was going and one run of the newest
+# commit, which has them all, not a run each: on 2026-12-26 twelve merges
+# in three minutes (07:04 to 07:07 UTC) started twelve full runs, about
+# 14,000 runner-minutes against an account limit of 180 jobs at once. An
+# hour later none of the twelve had finished, four had no runner yet, and
+# neither had the run of a merge made at 07:53 (51918165992) or any pull
+# request's. A failure of such a run is of one of the merges
+# it covers; the pull requests' own runs say which were green. The
+# cee-share job compares a push with the commit before it, so on main it
+# covers the batch's last merge only (each pull request's run covered its
+# own).
+# A run by hand and a pull request's label other than full-ci (which the
+# gate turns into no work) are groups of their own, so nothing cancels or
+# replaces them: a run by hand is how a commit on main gets a run of its
+# own.
 concurrency:
   group: >-
     ci-${{ github.event_name == 'pull_request'
     && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')
     && format('pr-{0}', github.event.pull_request.number)
+    || github.event_name == 'push' && github.ref_name
     || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -198,7 +198,18 @@ AArch64 in run 40398038325) and the encrypted root's `encrypt` part
   The skipped tests show as skipped (the large-file job) or as an
   `encrypt` part whose build and test steps were skipped.
 - **A pull request's newer push cancels its older run**, which can only
-  report on a commit nobody will merge. Other runs never cancel each other.
+  report on a commit nobody will merge. No other run that has started is
+  cancelled.
+- **Merges that land close together share a run on main** (since
+  2026-12-26). While one run of main is going, the next push's run waits
+  behind it, and a push after that takes the waiting run's place: the
+  replaced run shows as cancelled, and the newest commit's run, which has
+  every merge before it, is the one that reports on them. Twelve merges
+  in three minutes had started twelve full runs, and an hour later none
+  had finished and four still had no runner (the account runs 180 jobs
+  at once). A red run on main is then of one of the merges
+  since the last green one. A run by hand (`workflow_dispatch`) is never
+  replaced, and gives main's newest commit a run of its own.
 
 A regression the gate lets through, from a path it does not list, is
 caught by the full run on main after the merge. Label the pull request
