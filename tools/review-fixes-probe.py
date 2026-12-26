@@ -90,6 +90,10 @@ FAULTS = {
         "                if (g.id == out.id) {\n",
         "                if (g.id != out.id && (out.x.size == 0 || out.y.size == 0)) {\n                    out = emptyLayout(g.id);\n"
         "                }\n                if (g.id == out.id) {\n")]),
+    "iso-link": ("test_iso", [(
+        "kernel-services/filesystem/iso/iso.cee",
+        "        if (text.b.isNull() || text.bad || length == 0) {\n            kfree(list as *mut void);\n",
+        "        if (text.b.isNull() || text.bad || length == 0) {\n")]),
     "fork-tables": ("boot", r"^SELFTEST: vm-populate\s+\.\.\. FAIL: a fork sets page tables aside", [(
         "kernel/memory/spacelook.cee",
         "    return truncate<u32>(if (n < has) n else has);\n",

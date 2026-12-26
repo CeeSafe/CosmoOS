@@ -124,7 +124,9 @@ static int collect(void *arg, const char *name, size_t len, uint64_t ino, enum v
     return 0;
 }
 
-/* A directory's names, all of which can be looked up and are what the listing said; the same one at a time. */
+static const char *g_refused = "";   /* the one name that is listed, and that nothing opens */
+
+/* A directory's names, all of which can be looked up but that one, and are what the listing said; the same one at a time. */
 static unsigned check_dir(struct vnode *dir)
 {
     memset(&g_names, 0, sizeof(g_names));
@@ -144,7 +146,8 @@ static unsigned check_dir(struct vnode *dir)
     for (unsigned i = 1; i < all; i++) {
         EXPECT(strcmp(one.name[i], g_names.name[i]) == 0 && one.ino[i] == g_names.ino[i]);
         struct vnode *vn;
-        EXPECT(find(dir, one.name[i], strlen(one.name[i]), &vn) == 0);
+        int rc = find(dir, one.name[i], strlen(one.name[i]), &vn);
+        EXPECT(rc == (strcmp(one.name[i], g_refused) == 0 ? -EIO : 0));
         if (vn == NULL)
             continue;
         EXPECT(vn->ino == one.ino[i] && vn->type == one.type[i]);

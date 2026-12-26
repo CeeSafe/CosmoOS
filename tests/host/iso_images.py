@@ -12,7 +12,7 @@ is another. They are kept packed in iso_volumes.xz, as ext_images.py's are, whos
 
 `hand` is this file's own, for what neither writes into a small volume: a file in three pieces, one with what else is
 kept before its data, one that belongs to another, one in stripes, a compressed one, links whose text is cut up and goes
-on elsewhere, a name in pieces.
+on elsewhere, a name in pieces, a link in two pieces with a wrong text ("b PATH": it is listed, and nothing opens it).
 """
 
 import datetime
@@ -187,6 +187,10 @@ def by_hand(out):
     top += record(b"SUB", sub, B, 2, px(0o40700, 2) + nm(b"sub"))
     top += record(b"LINK.;1", 0, 0, 0, px(0o120777) + nm(b"link") + go(0, len(first)))
     top += record(b"UP.;1", 0, 0, 0, px(0o120777) + nm(b"up") + go(1800, len(up)))
+    # A link in two pieces, whose text has a part longer than what is there.
+    torn = px(0o120777) + nm(b"torn") + field(b"SL", b"\0" + bytes([0, 9]) + b"abc")
+    top += record(b"TORN.;1", 70, B, 0x80, torn) + record(b"TORN.;1", 71, 300, 0, torn)
+    assert len(top) <= B
     put(root, top)
     below = record(b"\0", sub, B, 2, px(0o40700, 2)) + record(b"\1", root, B, 2, px(0o40755, 3))
     below += record(b"X.;1", 80, 3 * B, 0, px(f) + nm(b"x"))
@@ -206,7 +210,8 @@ def by_hand(out):
         for block in range(100):
             f.write(disc.get(block, bytes(B)))
     write(out, "hand", ["f %d 1 /pieces" % (5 * B + 1000), "f 5000 2 /kept", "f 300 3 /name in pieces", "d /sub",
-                        "f %d 4 /sub/x" % (3 * B), "l 900 /link", "o /short piece", "o /packed", "o /stripes", "o /shut", "o /up"])
+                        "f %d 4 /sub/x" % (3 * B), "l 900 /link", "o /short piece", "o /packed", "o /stripes", "o /shut", "o /up",
+                        "b /torn"])
 
 
 def tiny(t):
