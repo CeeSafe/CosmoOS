@@ -143,6 +143,11 @@ for an unverified boot (a `VERIFY_BOOT=0` loader). `bootinfo_init`
 panics on an unknown `verify_flags` bit. Read by the banner, the `boot:`
 log line and the sysctl `kernel.verified_boot` (`yes <id>` / `no`).
 
+`secure_boot` in the same structure is what the firmware said of Secure Boot
+(`COSMOBOOT_SECURE_BOOT_OFF`, `_ON`, `_SETUP`; 0 from a loader older than the
+field). Read through `bootinfo_get()` by the kernel's `boot: Secure Boot` line and
+the sysctl `kernel.secure_boot` (`off`, `on`, `setup`, `unknown`).
+
 ### `unsigned bootinfo_take_fw_seed(uint8_t out[COSMOBOOT_FW_SEED_MAX])`
 
 (v10) The firmware's seed, handed over once: copies it to `out`, wipes

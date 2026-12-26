@@ -60,6 +60,10 @@ extern "C" {
 @header("kernel/bootinfo.h", "kernel/cmdline.h", "kernel/cosmofs.h", "kernel/errno.h")
 extern "C" {
     fn bootinfo_boot_partuuid(out: *mut u8) -> bool;
+    struct cosmoboot_info {
+        secure_boot: u32;
+    }
+    fn bootinfo_get() -> *cosmoboot_info;
     fn cmdline_log();
     fn cmdline_get(key: *CChar, out: *mut CChar, len: usize) -> i32;
     fn cosmofs_init();
@@ -239,6 +243,10 @@ extern "C" {
 unsafe fn disksReadyC() {
     vmbus_init();
     blk_part_scan_all();
+    let secure = Ptr.toBorrow(bootinfo_get()).secure_boot;
+    info((if (secure == 2) "boot: Secure Boot on: the firmware checked the loader\0"
+        else if (secure == 3) "boot: Secure Boot off, the firmware is in setup mode\0"
+        else "boot: Secure Boot off\0").ptr as *CChar);
     cmdline_log();
     let rc = cmdline_get("root\0".ptr as *CChar, borrow mut ROOT_SPEC[0] as *mut u8 as *mut CChar, ROOT_SPEC_LEN);
     if (rc == -2) {

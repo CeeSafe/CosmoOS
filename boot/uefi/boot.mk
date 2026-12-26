@@ -1,6 +1,7 @@
 # UEFI loader component build. Produces a PE/COFF EFI application.
 
 LOADER_EFI := $(OUT)/boot/$(LOADER_EFI_NAME)
+LOADER_EFI_UNSIGNED := $(OUT)/boot/unsigned/$(LOADER_EFI_NAME)
 # The same loader built with VERIFY_BOOT=0, whatever this build's setting:
 # make test-security boots it against a tampered image
 # (docs/boot/testing.md). Built only when asked for; never in an image
@@ -22,6 +23,7 @@ LOADER_SRCS := \
 	boot/uefi/memory.c \
 	boot/uefi/elf.c \
 	boot/uefi/random.c \
+	boot/uefi/firmware_info.c \
 	boot/uefi/arch/$(ARCH)/cpu.c \
 	boot/uefi/arch/$(ARCH)/paging.c \
 	boot/uefi/arch/$(ARCH)/serial.c
@@ -46,6 +48,7 @@ $(OUT)/boot/uefi/load_option.o $(OUT)/boot/uefi/load_option.analyzed \
 $(OUT)/boot/uefi/boot_entry.o $(OUT)/boot/uefi/boot_entry.analyzed \
 $(OUT)/boot/uefi/elf.o $(OUT)/boot/uefi/elf.analyzed \
 $(OUT)/boot/uefi/random.o $(OUT)/boot/uefi/random.analyzed \
+$(OUT)/boot/uefi/firmware_info.o $(OUT)/boot/uefi/firmware_info.analyzed \
 $(OUT)/boot/uefi/ceesafe_panic.o $(OUT)/boot/uefi/ceesafe_panic.analyzed: EXTRA_CFLAGS += $(CEE_CFLAGS)
 $(LOADER_CEE_RT_OBJ): $(CEE_GEN)/kernel/ceesafe/ceesafe_rt_core.c | $(CEE_STAMP)
 	$(call log,CC,$<)
@@ -106,7 +109,19 @@ $(OUT)/boot/uefi/verify.analyzed: $(ROOT)/boot/uefi/verify.c analyze-force
 
 LOADER_ANALYZE := $(patsubst %.o,%.analyzed,$(LOADER_OBJS)) $(OUT)/boot/uefi/verify.analyzed
 
-$(LOADER_EFI): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_VERIFY_LINK)
+# Linked, then signed for UEFI Secure Boot (scripts/efisign.py; build/config.mk
+# says with what). Never the loader above: one that checks nothing must not
+# start where Secure Boot is on.
+$(LOADER_EFI): $(LOADER_EFI_UNSIGNED) $(SBSIGN_KEY) $(SBSIGN_CERT) $(SIGNING_STAMP) $(ROOT)/scripts/efisign.py
+ifneq ($(SBSIGN_KEY),)
+	$(call log,EFISIGN,$@)
+	$(Q)$(PYTHON) $(ROOT)/scripts/efisign.py sign --key $(SBSIGN_KEY) --cert $(SBSIGN_CERT) --in $< --out $@
+else
+	$(call log,COPY,$@ (no Secure Boot key: unsigned))
+	$(Q)cp $< $@
+endif
+
+$(LOADER_EFI_UNSIGNED): $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_VERIFY_LINK)
 	$(call log,LINK,$@)
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(LDLINK) $(LOADER_LDFLAGS) /out:$@ $(LOADER_OBJS) $(LOADER_ASM_OBJS) $(LOADER_CEE_RT_OBJ) $(LOADER_VERIFY_LINK)

@@ -1,0 +1,121 @@
+// firmware_info.cee - What the firmware says of itself, for the kernel: where its system table and its ACPI tables are,
+// and the state of Secure Boot (docs/boot/design.md, "Secure Boot"). Of the last it only reports: with Secure Boot on
+// the firmware has checked this loader's signature before starting it, and what the loader then checks (verify.c) is
+// the same either way.
+
+@header("loader.h", "cosmoboot.h")
+extern "C" {
+    @ctype("EFI_GUID")
+    struct Guid {
+        Data1: u32;
+        Data2: u16;
+        Data3: u16;
+        Data4: [u8; 8];
+    }
+    @ctype("EFI_RUNTIME_SERVICES_HEAD")
+    struct Runtime {
+        GetVariable: extern "C" fn(*mut u16, *mut Guid, *mut u32, *mut u64, *mut void) -> u64;
+    }
+    @ctype("EFI_SYSTEM_TABLE")
+    struct SystemTable {
+        RuntimeServices: *mut void;
+        NumberOfTableEntries: u64;
+        ConfigurationTable: *mut Table;
+    }
+    @ctype("EFI_CONFIGURATION_TABLE")
+    struct Table {
+        VendorGuid: Guid;
+        VendorTable: *mut void;
+    }
+    struct cosmoboot_info {
+        firmware_system_table: u64;
+        acpi_rsdp: u64;
+        secure_boot: u32;
+    }
+    const COSMOBOOT_SECURE_BOOT_OFF: u32 = 1;
+    const COSMOBOOT_SECURE_BOOT_ON: u32 = 2;
+    const COSMOBOOT_SECURE_BOOT_SETUP: u32 = 3;
+    fn lputs(s: *CChar);
+}
+
+/// EFI_GLOBAL_VARIABLE.
+static mut GLOBAL: Guid = Guid {
+    Data1: 0x8BE4DF61,
+    Data2: 0x93CA,
+    Data3: 0x11d2,
+    Data4: [0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
+};
+
+/// EFI_ACPI_20_TABLE_GUID and EFI_ACPI_10_TABLE_GUID, as they are in memory.
+const ACPI_20: [u8; 16] = [
+    0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81,
+];
+const ACPI_10: [u8; 16] = [
+    0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D,
+];
+
+/// Safety: `g` points to a GUID.
+unsafe fn isGuid(g: *Guid, want: [u8; 16]) -> bool {
+    let b = Slice.fromRaw(g as *u8, 16);
+    for (i in 0..16usize) {
+        if (b[i] != want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Where the firmware's ACPI root pointer is: of ACPI 2.0, else of 1.0, else 0.
+/// Safety: `st` is the firmware's system table.
+unsafe fn acpiRoot(st: borrow SystemTable) -> u64 {
+    var old: u64 = 0;
+    for (i in 0..truncate<usize>(st.NumberOfTableEntries)) {
+        let t = Ptr.toBorrow(st.ConfigurationTable.add(i));
+        let at = t.VendorTable as usize as u64;
+        if (isGuid(borrow t.VendorGuid as *Guid, ACPI_20)) {
+            return at;
+        }
+        if (isGuid(borrow t.VendorGuid as *Guid, ACPI_10)) {
+            old = at;
+        }
+    }
+    return old;
+}
+
+/// Whether the firmware's one-byte variable `name` is there and 1.
+/// Safety: `rt` is the firmware's runtime services table, in boot services.
+unsafe fn isSet(rt: *mut Runtime, name: StringView) -> bool {
+    var wide = [0u16; 16];
+    let text = name.bytes();
+    for (i in 0..text.length) {
+        wide[i] = text[i] as u16;
+    }
+    var value: u8 = 0;
+    var size: u64 = 1;
+    var attributes: u32 = 0;
+    let get = Ptr.toBorrow(rt).GetVariable;
+    return get(
+        borrow mut wide as *mut [u16; 16] as *mut u16, borrow mut GLOBAL as *mut Guid,
+        borrow mut attributes as *mut u32, borrow mut size as *mut u64, borrow mut value as *mut u8 as *mut void,
+    ) == 0 &&
+        size == 1 && value == 1;
+}
+
+/// The firmware's part of the boot information: where its tables are, and Secure Boot's state, which is logged.
+/// Safety: `info` is the page being filled; `st` the firmware's system table, in boot services.
+@export("firmware_describe")
+unsafe fn describe(info: *mut cosmoboot_info, st: *mut SystemTable) {
+    let table = Ptr.toBorrow(st);
+    let rt = table.RuntimeServices as *mut Runtime;
+    let on = isSet(rt, "SecureBoot");
+    // In setup mode the firmware has no platform key, checks nothing and takes keys from anyone.
+    let setup = !on && isSet(rt, "SetupMode");
+    let i = Ptr.toBorrowMut(info);
+    i.firmware_system_table = st as usize as u64;
+    i.acpi_rsdp = acpiRoot(table);
+    i.secure_boot = if (on) COSMOBOOT_SECURE_BOOT_ON else if (setup) COSMOBOOT_SECURE_BOOT_SETUP
+        else COSMOBOOT_SECURE_BOOT_OFF;
+    lputs((if (on) "Secure Boot: on, this loader's signature was checked\n\0"
+        else if (setup) "Secure Boot: off, the firmware is in setup mode\n\0"
+        else "Secure Boot: off\n\0").ptr as *CChar);
+}

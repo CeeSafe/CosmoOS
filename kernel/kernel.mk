@@ -392,7 +392,7 @@ KEYRING_OBJ  := $(OUT)/gen/keyring_builtin.o
 signing-stamp-force:
 $(SIGNING_STAMP): signing-stamp-force
 	$(Q)mkdir -p $(dir $@)
-	$(Q)printf '%s\n' 'MODSIGN_KEY=$(abspath $(MODSIGN_KEY))' 'KEYRING_PUBS=$(foreach k,$(KEYRING_PUBS),$(abspath $(k)))' \
+	$(Q)printf '%s\n' 'MODSIGN_KEY=$(abspath $(MODSIGN_KEY))' 'SBSIGN_KEY=$(abspath $(SBSIGN_KEY)) $(abspath $(SBSIGN_CERT))' 'KEYRING_PUBS=$(foreach k,$(KEYRING_PUBS),$(abspath $(k)))' \
 		"REVOKED=$$(cksum < $(ROOT)/tools/keys/REVOKED)" > $@.tmp
 	$(Q)if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 

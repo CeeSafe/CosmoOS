@@ -74,7 +74,8 @@ Kernel side:
   loader allocates, it never frees.
 - Being the kernel's page-table manager. The bootstrap tables are a
   handoff artifact; the Phase 2 VMM replaces them.
-- Secure Boot policy or signature checking of the kernel file.
+- Secure Boot policy: the firmware checks this loader's signature, and the loader
+  only reports whether it did.
 - Multiprocessor start-up. The loader runs on the bootstrap processor
   only; other CPUs are started by the kernel in Phase 3.
 - Anything Parallels-specific. The loader speaks UEFI and nothing else.

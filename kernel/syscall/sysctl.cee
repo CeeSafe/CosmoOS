@@ -79,6 +79,10 @@ extern "C" {
     fn utsns_gethostname(ns: *mut uts_ns, out: *mut CChar, n: usize) -> usize;
     fn utsns_sethostname(ns: *mut uts_ns, name: *CChar, len: usize) -> i32;
     fn bootinfo_cmdline() -> *CChar;
+    struct cosmoboot_info {
+        secure_boot: u32;
+    }
+    fn bootinfo_get() -> *cosmoboot_info;
     fn bootinfo_verified(keyId: *mut u8) -> bool;
     fn bootfs_root_spec() -> *CChar;
     fn bootfs_root_device(out: *mut CChar, len: usize) -> i32;
@@ -110,7 +114,7 @@ const KERNEL_REBOOT_HALT: u32 = 1;
 const KERNEL_REBOOT_POWER_OFF: u32 = 2;
 
 /// Every name, as sysctl.names lists them and a write looks one up.
-const NAMES: usize = 40;
+const NAMES: usize = 41;
 
 fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 1) "kernel.version"
@@ -123,34 +127,35 @@ fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 8) "kernel.root"
     else if (i == 9) "kernel.rootdev"
     else if (i == 10) "kernel.verified_boot"
-    else if (i == 11) "hw.ncpu"
-    else if (i == 12) "vm.page_size"
-    else if (i == 13) "vm.pages_total"
-    else if (i == 14) "vm.pages_free"
-    else if (i == 15) "vm.cache_pages"
-    else if (i == 16) "vm.cache_limit"
-    else if (i == 17) "vm.cache_writebacks"
-    else if (i == 18) "vm.cache_exec_syncs"
-    else if (i == 19) "vm.file_faults"
-    else if (i == 20) "vm.file_cow_faults"
-    else if (i == 21) "vm.file_dirty_faults"
-    else if (i == 22) "vm.file_fault_retries"
-    else if (i == 23) "vm.file_sigbus"
-    else if (i == 24) "vm.futex_shared_keys"
-    else if (i == 25) "vm.anon_fault_retries"
-    else if (i == 26) "hv.backend"
-    else if (i == 27) "hv.vms"
-    else if (i == 28) "hv.vcpus"
-    else if (i == 29) "hv.exits"
-    else if (i == 30) "net.steer"
-    else if (i == 31) "fs.scrub_rate"
-    else if (i == 32) "fs.fault_errors"
-    else if (i == 33) "fs.resilver_rate"
-    else if (i == 34) "sysctl.names"
-    else if (i == 35) "debug.faultinject"
-    else if (i == 36) "debug.preempt_probe"
-    else if (i == 37) "debug.file_fault_hold"
-    else if (i == 38) "debug.anon_fault_hold"
+    else if (i == 11) "kernel.secure_boot"
+    else if (i == 12) "hw.ncpu"
+    else if (i == 13) "vm.page_size"
+    else if (i == 14) "vm.pages_total"
+    else if (i == 15) "vm.pages_free"
+    else if (i == 16) "vm.cache_pages"
+    else if (i == 17) "vm.cache_limit"
+    else if (i == 18) "vm.cache_writebacks"
+    else if (i == 19) "vm.cache_exec_syncs"
+    else if (i == 20) "vm.file_faults"
+    else if (i == 21) "vm.file_cow_faults"
+    else if (i == 22) "vm.file_dirty_faults"
+    else if (i == 23) "vm.file_fault_retries"
+    else if (i == 24) "vm.file_sigbus"
+    else if (i == 25) "vm.futex_shared_keys"
+    else if (i == 26) "vm.anon_fault_retries"
+    else if (i == 27) "hv.backend"
+    else if (i == 28) "hv.vms"
+    else if (i == 29) "hv.vcpus"
+    else if (i == 30) "hv.exits"
+    else if (i == 31) "net.steer"
+    else if (i == 32) "fs.scrub_rate"
+    else if (i == 33) "fs.fault_errors"
+    else if (i == 34) "fs.resilver_rate"
+    else if (i == 35) "sysctl.names"
+    else if (i == 36) "debug.faultinject"
+    else if (i == 37) "debug.preempt_probe"
+    else if (i == 38) "debug.file_fault_hold"
+    else if (i == 39) "debug.anon_fault_hold"
     else "debug.cwd_hold";
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
@@ -265,6 +270,12 @@ unsafe fn value(name: Slice<u8>, cname: *CChar, out: *mut u8) -> i32 {
     }
     if (isName(name, "kernel.nprocs")) {
         return number(out, process_count() as u64);
+    }
+    // Secure Boot, as the firmware told the loader (boot protocol, secure_boot).
+    if (isName(name, "kernel.secure_boot")) {
+        let said = Ptr.toBorrow(bootinfo_get()).secure_boot;
+        return string(out, (if (said == 1) "off\0" else if (said == 2) "on\0" else if (said == 3) "setup\0"
+            else "unknown\0").ptr as *CChar);
     }
     if (isName(name, "hw.ncpu")) {
         return number(out, cpu_count() as u64);

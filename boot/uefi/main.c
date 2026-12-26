@@ -39,11 +39,6 @@ _Static_assert(COSMOBOOT_CMDLINE_MAX + 1 <= PAGE_SIZE, "the command line must fi
 
 #define HANDOFF_STACK_PAGES 4
 
-static bool guid_eq(const EFI_GUID *a, const EFI_GUID *b)
-{
-    return memcmp(a, b, sizeof(EFI_GUID)) == 0;
-}
-
 /* Read a whole file from the boot volume into a fresh low allocation of
  * the given EFI memory type. */
 static EFI_STATUS read_boot_file(CHAR16 *path, uint32_t mem_type, bool *fallback, uint8_t **out,
@@ -103,22 +98,6 @@ out:
     file->Close(file);
     root->Close(root);
     return st;
-}
-
-static uint64_t find_acpi_rsdp(void)
-{
-    EFI_GUID acpi20 = EFI_ACPI_20_TABLE_GUID;
-    EFI_GUID acpi10 = EFI_ACPI_10_TABLE_GUID;
-    uint64_t rsdp10 = 0;
-
-    for (UINTN i = 0; i < g_st->NumberOfTableEntries; i++) {
-        EFI_CONFIGURATION_TABLE *ct = &g_st->ConfigurationTable[i];
-        if (guid_eq(&ct->VendorGuid, &acpi20))
-            return (uint64_t)(uintptr_t)ct->VendorTable;
-        if (guid_eq(&ct->VendorGuid, &acpi10))
-            rsdp10 = (uint64_t)(uintptr_t)ct->VendorTable;
-    }
-    return rsdp10;
 }
 
 /*
@@ -548,10 +527,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     info->el2_stub_phys = cpu_el2_stub();
     info->mem_map_phys = (uint64_t)(uintptr_t)entries;
     info->mem_map_entry_size = sizeof(struct cosmoboot_mem_entry);
-    info->acpi_rsdp = find_acpi_rsdp();
+    firmware_describe(info, st);
     acpi_scan(info);
     arch_serial_configure(info);
-    info->firmware_system_table = (uint64_t)(uintptr_t)st;
     info->archive_phys = (uint64_t)(uintptr_t)archive;
     info->archive_size = archive_size;
     if (cmdline_file != NULL) {

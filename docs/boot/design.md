@@ -138,8 +138,8 @@ console and writes zeros into the v8 fields. The kernel then prints
 `UNVERIFIED BOOT: the loader was built with VERIFY_BOOT=0 and checked
 nothing` in the banner, warns the same in the log, and the sysctl says
 `no`. There is no runtime switch: the only way to boot an unchecked
-kernel is to put a different loader on the ESP, which is exactly what
-Secure Boot of the loader itself (future work) would close.
+kernel is to put a different loader on the ESP, which is what Secure Boot
+closes, on a machine where it is on (below).
 `$(OUT)/boot/noverify/` holds such a loader in every tree for `make
 test-security`; it is never put in an image unless the build says
 `VERIFY_BOOT=0`.
@@ -159,9 +159,9 @@ installer simpler; the GPT itself is no more and no less trusted than
 before (the root filesystem is not verified in 1.0). `root=PARTUUID=`
 and `root=<device>` still work, for images built with another `CMDLINE`.
 
-What verified boot does not cover: the loader itself (`BOOTX64.EFI` is
-not signed for UEFI Secure Boot), the root filesystem, and measured boot;
-see the inventory. Since shell completeness S7 the archive carries a copy
+What verified boot does not cover: the loader itself, which is the
+firmware's to check ("Secure Boot", below), the root filesystem, and
+measured boot; see the inventory. Since shell completeness S7 the archive carries a copy
 of the loader, `efi/BOOTX64.EFI` (`efi/BOOTAA64.EFI`), so the manifest's
 signature covers the loader that `cosmo-upgrade` installs
 (docs/userland/design.md, "Updating"); the loader the firmware starts is
@@ -181,6 +181,53 @@ which is how the installer finds the ESP to copy (roadmap M2), and the
 kernel registers it as a block device like any other partition
 (`ahci0p0p1` on q35, `vdb1` on virt; `docs/kernel/device/design.md`,
 "Partitions").
+
+## Secure Boot
+
+Verified boot begins with the loader, and the loader is a file that anyone with
+the disk can replace. Firmware with UEFI Secure Boot on starts a program only
+when it is signed with a key whose certificate is in the machine's own list
+(`db`). So the loader is signed, and the chain then runs from the firmware to
+every module.
+
+**The signature** is what firmware takes: Authenticode, which is RSA with
+SHA-256 in PKCS #7, at the end of the PE file. The Ed25519 key of the manifest
+cannot make one, so this is a second key pair. `scripts/efisign.py` makes the
+keys, the certificate and the signature with Python's standard library, and the
+build signs what it links (`boot/uefi/boot.mk`: `boot/unsigned/`, then `boot/`):
+
+- `SIGNING=dev`: with `secureboot.key` and `secureboot.cer` in `COSMO_KEYDIR`,
+  made on first use like the developer's other key.
+- `SIGNING=release`: with `SBSIGN_KEY` and `SBSIGN_CERT`, and without them not at
+  all. An unsigned loader starts wherever Secure Boot is off. Releases are not
+  signed yet: backlog BOOT-15.
+
+The loader of `VERIFY_BOOT=0` that `make test-security` uses is never signed: one
+that checks nothing would open what the firmware closed.
+
+**The certificate** is on the boot partition, `\cosmo.cer`, in the form
+firmware menus read (DER). A person enrolls it there, as platform key,
+key-exchange key and `db`, or adds it to `db` beside the maker's
+([the guide](../guide/installing.md)). It is not Microsoft's signature, which
+nearly every PC trusts from the factory and which only Microsoft gives.
+
+**What the system knows of it.** `firmware_info.cee` reads the firmware's variables
+`SecureBoot` and `SetupMode`, prints a line, and writes `secure_boot` in the boot
+information: a word that was reserved and zero before, so no loader or kernel in
+use is made incompatible. The kernel logs it, and the sysctl `kernel.secure_boot`
+answers `on`, `off`, `setup` (off, and the firmware takes keys from anyone) or
+`unknown` (an older loader).
+
+**Upgrades.** A loader by another key, or by none, would leave a machine that does
+not start. With Secure Boot on, `cosmo-upgrade` compares the certificate in the new
+loader's signature with that of the loader the firmware started, and refuses
+before it writes anything; `--rollback` does the same with the previous one
+(`upgrade_same_signer`, `userland/system/upgrade_parts.cee`).
+
+**What it does not do.** The kernel is not checked against the firmware's lists, and
+a loader that is found to be bad is revoked only by the machine's owner, in `dbx`:
+there is no version check (BOOT-5). Someone who can change the firmware's settings
+can turn it off, so those want a password.
 
 ## The boot entry (`boot/uefi/boot_entry.cee`)
 
@@ -750,7 +797,7 @@ under TCG; byte-wise `memcpy` of a 115 KiB kernel is not measurable.
   VMM.
 - Verified boot (above): the loader refuses a kernel, archive or command
   line that does not match the manifest signed by a key in its ring.
-  Secure Boot signing of `BOOTX64.EFI` itself is future work.
+  The loader itself is signed for Secure Boot.
 
 ## Known limitations
 
