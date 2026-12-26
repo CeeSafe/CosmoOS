@@ -235,7 +235,7 @@ static void trunc(void)
         uncouple(p);
     }
     int p[2];
-    char b[8] = "........";
+    char b[9] = "........";   /* 8 bytes and the string's end, which newer compilers want room for */
     couple(0, p);
     CHECK(put(p[0], "skipkeep", 8, 0) == 8);
     CHECK(take(p[1], b, 4, TRUNC | WAITALL) == 4 && same(b, "........", 8));   /* thrown away, not copied */
