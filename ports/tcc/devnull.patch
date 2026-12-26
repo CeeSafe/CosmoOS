@@ -1,0 +1,37 @@
+A device named as the output is written to. tcc removed whatever had the
+name first, so that `cc -o /dev/null x.c`, which configure scripts and
+makefiles run, put a regular file in the place of /dev/null when root ran
+it, and every later `> /dev/null` wrote to that.
+
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "tcc.h"
++#ifndef _WIN32
++#include <sys/stat.h>
++#endif
+ 
+ /* Define this to get some debug output during relocation processing.  */
+ #undef DEBUG_RELOC
+@@ -2819,12 +2822,19 @@
+ {
+     int fd, mode, file_type, ret;
+     FILE *f;
++#ifndef _WIN32
++    struct stat st;
++#endif
+ 
+     file_type = s1->output_type;
+     if (file_type == TCC_OUTPUT_OBJ)
+         mode = 0666;
+     else
+         mode = 0777;
++#ifndef _WIN32
++    /* -o /dev/null writes to the device; it does not put a file in its place */
++    if (lstat(filename, &st) != 0 || S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))
++#endif
+     unlink(filename);
+     fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, mode);
+     if (fd < 0 || (f = fdopen(fd, "wb")) == NULL)

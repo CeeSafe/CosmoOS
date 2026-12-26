@@ -1,0 +1,20 @@
+gcc's -Wp,-MD,FILE and -Wp,-MMD,FILE write what a source includes to FILE.
+kbuild, whose makefiles BusyBox and others have, passes them. tcc took FILE
+for a source.
+
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -2082,6 +2082,13 @@
+                 return -1;
+             break;
+         case TCC_OPTION_Wp:
++            /* kbuild's -Wp,-MD,depfile: the last part is the option's, not a source */
++            if (!strncmp(optarg, "-MD,", 4) || !strncmp(optarg, "-MMD,", 5)) {
++                s->include_sys_deps = optarg[2] == 'D';
++                s->gen_deps = 1;
++                tcc_set_str(&s->deps_outfile, strchr(optarg, ',') + 1);
++                break;
++            }
+             if (argv[0]) /* not with tcc_set_options() */
+                 insert_args(s, &argv, &argc, --optind, optarg, ',');
+             break;

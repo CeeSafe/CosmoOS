@@ -1,0 +1,3 @@
+#!/bin/sh
+# ranlib: a library that ar made has its index already.
+exit 0

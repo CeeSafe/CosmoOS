@@ -887,7 +887,8 @@ jobs:
   # "test-selfhost"): on this build installed, cc builds and runs static,
   # dynamic and dlopen programs; tcc's tests/tests2 pass, less the listed
   # exclusions; tcc rebuilds itself and the rebuilt compiler builds the same
-  # hello byte for byte. Release builds, both architectures.
+  # hello byte for byte; GNU make builds itself there. Release
+  # builds, both architectures.
   selfhost:
     name: selfhost test (${{ matrix.arch }})
     runs-on: ubuntu-24.04
@@ -925,7 +926,7 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/ports
-          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk') }}
+          key: ports-${{ hashFiles('ports/busybox/busybox.mk', 'ports/dropbear/dropbear.mk', 'ports/openssh/openssh.mk', 'ports/ceessh/ceessh.mk', 'ports/mbedtls/mbedtls.mk', 'ports/tcc/tcc.mk', 'ports/make/make.mk') }}
 
       - name: Build (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release all
@@ -1344,7 +1345,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-    timeout-minutes: 40
+    timeout-minutes: 60 # was 40: up to 38 used, 27 of them for building the ports
     env:
       COSMO_KEYDIR: /tmp/cosmo-ci-keys
     steps:

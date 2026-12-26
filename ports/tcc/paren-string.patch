@@ -1,0 +1,79 @@
+A string in parentheses initializes an array of characters, as gcc and clang
+have it. BusyBox's kconfig is written so (its N_("text")).
+
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8062,6 +8062,25 @@
+     }
+ }
+ 
++/* An array of characters may be initialized by a string in parentheses, as
++   gcc has it: static char s[] = ("text"). Takes the parentheses in front of
++   one off and returns how many; leaves anything else as it is. */
++static int string_parens(CType *type)
++{
++    int n = 0, i, bt;
++
++    if (!(type->t & VT_ARRAY) || tok != '(')
++        return 0;
++    while (tok == '(')
++        next(), n++;
++    bt = pointed_type(type)->t & VT_BTYPE;
++    if (tok == TOK_STR ? bt == VT_BYTE : tok == TOK_LSTR && bt != VT_BYTE)
++        return n;
++    for (i = 0; i < n; i++)
++        unget_tok('(');
++    return 0;
++}
++
+ /* 't' contains the type and storage info. 'c' is the offset of the
+    object in section 'sec'. If 'sec' is NULL, it means stack based
+    allocation. 'flags & DIF_FIRST' is true if array '{' must be read (multi
+@@ -8069,7 +8088,7 @@
+    size only evaluation is wanted (only for arrays). */
+ static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags)
+ {
+-    int len, n, no_oblock, i;
++    int len, n, no_oblock, i, parens = 0;
+     int size1, align1;
+     Sym *s, *f;
+     Sym indexsym;
+@@ -8079,6 +8098,8 @@
+     if (debug_modes && !(flags & DIF_SIZE_ONLY) && !p->sec)
+         tcc_debug_line(tcc_state), tcc_tcov_check_line (tcc_state, 1);
+ 
++    if (!(flags & DIF_HAVE_ELEM))
++        parens = string_parens(type);
+     if (!(flags & DIF_HAVE_ELEM) && tok != '{' &&
+ 	/* In case of strings we have special handling for arrays, so
+ 	   don't consume them as initializer value (which would commit them
+@@ -8105,6 +8126,7 @@
+             tok == '{') {
+             skip('{');
+             no_oblock = 0;
++            parens = string_parens(type);
+         }
+ 
+         s = type->ref;
+@@ -8136,12 +8158,19 @@
+                 cstr_cat(&initstr, tokc.str.data, tokc.str.size);
+                 next();
+             }
+-            if (tok != ')' && tok != '}' && tok != ',' && tok != ';'
+-                && tok != TOK_EOF) {
++            for (i = 0; i < parens && tok == ')'; i++)
++                next();
++            if (i < parens
++                || (tok != ')' && tok != '}' && tok != ',' && tok != ';'
++                && tok != TOK_EOF)) {
+                 /* Not a lone literal but part of a bigger expression.  */
++                while (i-- > 0)
++                    unget_tok(')');
+                 unget_tok(size1 == 1 ? TOK_STR : TOK_LSTR);
+                 tokc.str.size = initstr.size;
+                 tokc.str.data = initstr.data;
++                for (i = 0; i < parens; i++)
++                    unget_tok('(');
+                 goto do_init_array;
+             }
+ 

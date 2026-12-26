@@ -38,7 +38,8 @@ its `cc` wrapper, so nothing is built twice:
   `va_list` on x86-64, atomics) built by the target's clang, tcc's own
   switch for doing so, since the tcc just built cannot run on the build
   host.
-- Two patches, both for AArch64 and both applied on both architectures.
+- Six patches, all applied on both architectures, the first two for AArch64
+  and the others for building BusyBox, whose makefiles are the Linux kernel's.
   `armflush-clang.patch`: AArch64's `__clear_cache`
   (`lib/armflush.c`) calls `__arm64_clear_cache`, a builtin only tcc has;
   built by clang it cleans the data cache and invalidates the instruction
@@ -53,6 +54,14 @@ its `cc` wrapper, so nothing is built twice:
   and string literals take the same type. glibc takes `wchar_t` from the
   compiler's `stddef.h`, which is why tcc's own tests on glibc never saw it
   (inferred).
+  `devnull.patch`: a device named as the output is written to. tcc removed
+  whatever had the name first, so `cc -o /dev/null x.c`, which `configure`
+  scripts run, put a file in the place of `/dev/null` when root ran it.
+  `wp-md.patch`: `-Wp,-MD,FILE`, which makefiles of the kbuild kind pass,
+  names the file that says what a source includes; tcc took it for a source.
+  `paren-string.patch`: `char s[] = ("text")`. `link-group.patch`:
+  `-Wl,--start-group` and `--end-group`, whose libraries are gone through
+  until they give no more, and two options that are passed over.
 - `--extra-cflags="-Wall -O2 -DCONFIG_RUNMEM_RO=1 -ffile-prefix-map=..."`:
   configure's own `-Wall -O2`, which `--extra-cflags` replaces;
   `CONFIG_RUNMEM_RO=1`, so `tcc -run` maps the code it generated read and
@@ -69,6 +78,7 @@ its `cc` wrapper, so nothing is built twice:
 | Path | What |
 |---|---|
 | `/usr/bin/tcc`, `/usr/bin/cc` (a link) | the compiler |
+| `/usr/bin/ar`, `ranlib`, `ld` | their usual names for what `tcc` does itself (`tcc -ar`, nothing, `tcc -nostdlib`): scripts here, for the `configure` scripts and makefiles that ask for them |
 | `/usr/lib/tcc/libtcc1.a`, `/usr/lib/tcc/include/` | tcc's runtime and its own headers (`stdarg.h`, `stddef.h`, `float.h`, ...) |
 | `/usr/include/` | musl's headers |
 | `/usr/lib/crt1.o`, `crti.o`, `crtn.o`, `Scrt1.o`, `rcrt1.o` | musl's start files |

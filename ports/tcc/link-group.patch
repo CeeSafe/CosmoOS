@@ -1,0 +1,112 @@
+-Wl,--start-group and --end-group (or -( and -)): the libraries between them
+are gone through again while they leave names undefined that they may have.
+Makefiles of the kbuild kind link so; tcc had it for the GROUP of a linker
+script only. And --warn-common and --verbose are passed over, like the others
+that ask for nothing tcc has.
+
+--- a/tcc.c
++++ b/tcc.c
+@@ -290,6 +290,7 @@
+ {
+     TCCState *s, *s1;
+     int ret, opt, n = 0, t = 0, done;
++    int group = -1, again = 0, sym_offset = 0;
+     unsigned start_time = 0, end_time = 0;
+     const char *first_file;
+     int argc0 = argc;
+@@ -374,7 +375,24 @@
+     while (0 == ret) {
+         struct filespec *f = s->files[n];
+         s->filetype = f->type;
+-        if (f->type & AFF_TYPE_LIB) {
++        if (f->type & AFF_GROUP_START) {
++            group = n;
++            again = 0;
++            sym_offset = s->symtab->data_offset;
++        } else if (f->type & AFF_GROUP_END) {
++            /* the group's libraries once more, while they ask for more */
++            if (group >= 0 && new_undef_sym(s, sym_offset)) {
++                n = group;
++                again = 1;
++                sym_offset = s->symtab->data_offset;
++            } else {
++                group = -1;
++                again = 0;
++            }
++        } else if (again && !(f->type & AFF_TYPE_LIB)
++                   && strcmp(tcc_fileextension(f->name), ".a")) {
++            ; /* an object, which is there already */
++        } else if (f->type & AFF_TYPE_LIB) {
+             ret = tcc_add_library(s, f->name);
+         } else {
+             if (1 == s->verbose)
+--- a/tcc.h
++++ b/tcc.h
+@@ -1018,7 +1018,7 @@
+ };
+ 
+ struct filespec {
+-    char type;
++    short type;
+     char name[1];
+ };
+ 
+@@ -1288,6 +1288,8 @@
+ #define AFF_TYPE_ASMPP  4
+ #define AFF_TYPE_LIB    8
+ #define AFF_TYPE_MASK   (7 | AFF_TYPE_BIN)
++#define AFF_GROUP_START 0x100 /* no file: -Wl,--start-group, */
++#define AFF_GROUP_END   0x200 /* and --end-group */
+ /* values from tcc_object_type(...) */
+ #define AFF_BINTYPE_REL 1
+ #define AFF_BINTYPE_DYN 2
+@@ -1591,6 +1593,7 @@
+ #ifndef ELF_OBJ_ONLY
+ ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level);
+ ST_FUNC int tcc_load_ldscript(TCCState *s1, int fd);
++ST_FUNC int new_undef_sym(TCCState *s1, int sym_offset);
+ ST_FUNC void tccelf_add_crtbegin(TCCState *s1);
+ ST_FUNC void tccelf_add_crtend(TCCState *s1);
+ #endif
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1423,6 +1423,8 @@
+ #define SET_OR_CLEAR_2(v,f1,f2) (v = r > 0 ? v | f1 : v & ~f2)
+ 
+ /* set linker options */
++static void args_parser_add_file(TCCState *s, const char* filename, int filetype);
++
+ static int tcc_set_linker(TCCState *s, const char *optarg)
+ {
+     TCCState *s1 = s;
+@@ -1486,6 +1488,10 @@
+             tcc_set_str(&s->soname, o.arg);
+         } else if (!!(r = link_option(&o, "?whole-archive"))) {
+             SET_OR_CLEAR(s->filetype, AFF_WHOLE_ARCHIVE);
++        } else if (link_option(&o, "start-group|(")) {
++            args_parser_add_file(s, "", AFF_GROUP_START);
++        } else if (link_option(&o, "end-group|)")) {
++            args_parser_add_file(s, "", AFF_GROUP_END);
+         } else if (link_option(&o, "znodelete")) {
+             s->znodelete = 1;
+ #ifdef TCC_TARGET_PE
+@@ -1514,7 +1520,7 @@
+         } else if (link_option(&o, "single_module")) {
+             ignoring = 1;
+ #endif
+-        } else if (link_option(&o, "as-needed")) {
++        } else if (link_option(&o, "as-needed|warn-common|verbose")) {
+             ignoring = 1;
+         } else if (link_option(&o, "O")) {
+             ignoring = 1;
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -4139,7 +4139,7 @@
+ }
+ 
+ /* did static libraries add new undefined symbols? */
+-static int new_undef_sym(TCCState *s1, int sym_offset)
++ST_FUNC int new_undef_sym(TCCState *s1, int sym_offset)
+ {
+     while (sym_offset < s1->symtab->data_offset) {
+         ElfW(Sym) *esym = (void*)(s1->symtab->data + sym_offset);

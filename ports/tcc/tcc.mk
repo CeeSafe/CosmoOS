@@ -24,8 +24,10 @@ TCC_RUNMAIN := $(TCC_DIR)/runmain.o
 TCC_CPU    := $(if $(filter aarch64,$(ARCH)),arm64,x86_64)
 # AArch64's __clear_cache (lib/armflush.c) calls a builtin only tcc has;
 # built by clang, it does the cache maintenance itself. And AArch64 Linux's
-# wchar_t is unsigned int, as musl has it, not tcc's int (README.md).
-TCC_PATCHES := $(ROOT)/ports/tcc/armflush-clang.patch $(ROOT)/ports/tcc/wchar-arm64.patch
+# wchar_t is unsigned int, as musl has it, not tcc's int. And a device named
+# as the output is written to, not replaced; and kbuild's -Wp,-MD,FILE is taken
+# as gcc takes it (README.md).
+TCC_PATCHES := $(addprefix $(ROOT)/ports/tcc/,armflush-clang.patch wchar-arm64.patch devnull.patch wp-md.patch paren-string.patch link-group.patch)
 
 $(TCC_TAR):
 	$(Q)$(PYTHON) $(ROOT)/scripts/fetch-pinned.py $@ $(TCC_SHA256) $(TCC_URL) \
@@ -85,11 +87,12 @@ tcc: $(TCC_ELF) $(TCC_LIBTCC1) $(TCC_RUNMAIN)
 # link to the system's /lib/libc.so for a dynamic link, and musl's empty
 # libm, libpthread, ... so a -lm finds what libc already holds.
 TCC_MUSL_STUBS := crypt dl m pthread resolv rt util xnet
-TCC_ARCHIVE_ENTRIES := usr/bin/tcc=$(TCC_ELF) usr/bin/cc@tcc usr/lib/tcc/libtcc1.a=$(TCC_LIBTCC1) usr/lib/tcc/runmain.o=$(TCC_RUNMAIN) \
+TCC_ARCHIVE_ENTRIES := usr/bin/tcc=$(TCC_ELF) usr/bin/cc@tcc \
+	$(foreach f,ar ranlib ld,usr/bin/$(f)=$(ROOT)/ports/tcc/$(f)) usr/lib/tcc/libtcc1.a=$(TCC_LIBTCC1) usr/lib/tcc/runmain.o=$(TCC_RUNMAIN) \
 	usr/lib/tcc/include/=$(TCC_DIR)/src/include/ usr/include/=$(BB_SYSROOT)/include/ \
 	$(foreach f,crt1.o crti.o crtn.o Scrt1.o rcrt1.o libc.a,usr/lib/$(f)=$(BB_SYSROOT)/lib/$(f)) \
 	usr/lib/libc.so@../../lib/libc.so \
 	$(foreach l,$(TCC_MUSL_STUBS),usr/lib/lib$(l).a=$(BB_SYSROOT)/lib/lib$(l).a)
 # rc.test's first program for it (tests/tcc/hello.c).
 TCC_ARCHIVE_ENTRIES += tests/tcc/hello.c=$(ROOT)/tests/tcc/hello.c
-TCC_ARCHIVE_DEPS := $(TCC_ELF) $(TCC_LIBTCC1) $(TCC_RUNMAIN) $(BB_LIBC) $(ROOT)/tests/tcc/hello.c
+TCC_ARCHIVE_DEPS := $(TCC_ELF) $(TCC_LIBTCC1) $(TCC_RUNMAIN) $(BB_LIBC) $(ROOT)/tests/tcc/hello.c $(addprefix $(ROOT)/ports/tcc/,ar ranlib ld)
