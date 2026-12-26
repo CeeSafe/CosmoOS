@@ -197,3 +197,39 @@ held. FreeBSD's own code was run over the same simulated device: its commands an
 (`docs/audit/2026-12-24-ena-report.md`).
 
 No machine at Amazon has run it yet.
+
+## gve: Google's virtual network adapter (gVNIC)
+
+`gve.cee` is the module `gve`, written in CeeSafe on the pattern of `ena.cee`. Google Cloud's newer machine types, and all
+with an Arm processor, have no other network adapter (`1ae0:0042`); on older ones it can be chosen in place of the virtio
+one. The interface comes from FreeBSD's `gve(4)`, and the code cites the function each step follows.
+
+- The device offers queue formats, and the driver takes the first of three that it finds, as FreeBSD's does: `DQO` with raw
+  bus addresses, `DQO` with page lists, `GQI` with page lists. `DQO` descriptors are little-endian and frames finish in any
+  order, each by name; `GQI`'s are big-endian and finish in order, by a counter. A page list is told to the device before
+  the queue that uses it.
+- The queues have the sizes that the device says. Up to 128 frames are in flight, each in a fixed DMA buffer of its own.
+  `DQO` has 256 receive buffers posted, `GQI` one for each entry, as it must: 4 MiB for the usual 1,024.
+- One MSI-X vector each way. Commands are waited for, and the worker reads the device's status every 100 ms: the link, and
+  whether it asks to be reset.
+- The worker restarts the device when it asks, when a transmit has hung for 5 s, and when it names a frame or a buffer it
+  does not have. A cloud machine has no console to repair its network from, so a restart that fails is tried again every
+  10 s.
+- The MTU is the device's, which is the cloud network's own (1,460 unless it was changed), and 1,500 at most. The device is
+  told so when its own is larger.
+
+Not in it: several queues with receive-side scaling, checksum and segmentation offload, jumbo frames, `GQI` with raw
+addresses (FreeBSD has none either), and the device's statistics. Backlog DRV-33.
+
+It logs at probe, for example:
+
+    gve: pci:00:04.0 is eth0, MAC 42:01:xx:xx:xx:xx, queue format 3, MSI-X vector N
+    gve: eth0: link up
+
+QEMU has no model of the adapter. `make host-test` runs the whole driver against a simulated one (`tests/host/test_gve.c`),
+every test with each of the formats: rings of the least and greatest sizes taken around, frames in parts, numbers the device
+does not have, reports that come late, a frame that arrives as its interrupt is let back in, a restart refused or unanswered
+at every step, every description it does not take, and every way probe can fail, with nothing left held. FreeBSD's own code
+was run over the same simulated device (`docs/audit/2026-12-24-gve-report.md`).
+
+No machine at Google has run it yet.

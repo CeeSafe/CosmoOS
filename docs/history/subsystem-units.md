@@ -4987,6 +4987,13 @@ See the [history index](README.md).
   - `test_ena` runs the whole driver against a simulated device.
   - Backlog DRV-32 opened.
   - Report: `docs/audit/2026-12-24-ena-report.md`.
+- **gve: Google's virtual network adapter** (2026-12-24, `gve`):
+  - The module `gve`, in CeeSafe, from FreeBSD's `gve(4)`: its three queue
+    formats, one queue each way, and a restart that is tried until it works.
+  - `test_gve` runs the whole driver against a simulated device, each test with
+    each format.
+  - Backlog DRV-33 opened.
+  - Report: `docs/audit/2026-12-24-gve-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.
