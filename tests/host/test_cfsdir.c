@@ -47,8 +47,9 @@ _Static_assert(CFS_BLOCK == 4096 && CFS_ROOT_INO == 1 && CFS_TYPE_REG == 1 && CF
 _Static_assert(sizeof(struct cfs_inode) <= 32 * 8 && sizeof(struct cfs_snapshot) <= 16 * 8,
                "cosmofs_dir.cee's stack slots");
 
-/* The digest of the C (cosmofs_dir.c, 2026-11-07), which the CeeSafe port gives. */
-#define DIR_DIGEST 0x00fc036656d8ef7bull
+/* Recorded again when a listing told a link as a link (CFS-46): with its kind noted as a file's again it is the digest
+ * of the C (cosmofs_dir.c, 2026-11-07), 0x00fc036656d8ef7b. */
+#define DIR_DIGEST 0x7a52e24debdb16f3ull
 #define ROUNDS 30000u
 #define SEED 0xD1D1D1D12026D1D1ull
 
@@ -641,12 +642,15 @@ static struct vnode *some_vnode(void)
     return rc == 0 ? vn : NULL;
 }
 
+static unsigned g_links_told;
+
 static int count_cb(void *arg, const char *name, size_t len, uint64_t ino, enum vnode_type type)
 {
     unsigned *left = arg;
     mix(name, len);
     note(60, ino);
     note(61, (uint64_t)type);
+    g_links_told += type == VNODE_LNK;
     if (*left == 0)
         return 1;
     (*left)--;
@@ -811,6 +815,8 @@ static void test_digest(void)
     harness_klog_min = KLOG_WARN;
     printf("  dir digest 0x%016llx over %u rounds\n", (unsigned long long)g_digest, ROUNDS);
     EXPECT(g_digest == DIR_DIGEST);
+    printf("  %u links told\n", g_links_told);
+    EXPECT(g_links_told > 200);   /* a link is a link in a listing too (CFS-46) */
 }
 
 int main(void)

@@ -1158,8 +1158,8 @@ unsafe fn readdir(
                 break;
             }
             let nlen = cfs_dirent_name(d, s, name);
-            let t = if (block.add(s as usize * CFS_DIRENT_SIZE + DIRENT_TYPE).read() as u32 == CFS_TYPE_DIR) VNODE_DIR
-                else VNODE_REG;
+            let kind = block.add(s as usize * CFS_DIRENT_SIZE + DIRENT_TYPE).read() as u32;
+            let t = if (kind == CFS_TYPE_DIR) VNODE_DIR else if (kind == CFS_TYPE_LNK) VNODE_LNK else VNODE_REG;
             if (emit(cb, arg, name as *CChar, nlen as usize, e, t) != 0) {
                 break;
             }

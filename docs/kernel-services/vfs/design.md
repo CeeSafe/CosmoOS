@@ -431,6 +431,13 @@ max); `open` installs the file with `HANDLE_RIGHT_READ`/`WRITE` from the
 access mode, so `read`/`write`/`close` need no change. `mount` names a
 block device (`vda`) and requires uid 0.
 
+A listing's position belongs to an entry, not to a count of them: a
+program may remove what it was told and go on (`rm -r` does, a buffer at
+a time). On disk it is the entry's slot. In `ramfs` each entry gets the
+next number of its directory when it is added (`Dirent.at`) and keeps it,
+also when it is renamed there, so that a reader that renames what it is
+told comes to an end (V42).
+
 ## Hard links
 
 Roadmap 1.2 A2 (VFS-4): `vfs_link(ostart, oldpath, nstart, newpath,

@@ -733,7 +733,6 @@ left all 256) and `test-fill`
 (`tests/boot/fill_test.py`, stage `writer`: 512 MiB written with no sync
 on a 256 MiB guest, nothing killed).
 
-
 **V41. What a directory opened with `COSMO_O_PATH` holds is never read
 through that file.** The open checks no permission on the directory
 itself, so `file_pread` and `file_readdir_as` answer `-EBADF` for such a
@@ -743,3 +742,11 @@ refuses the flag; the Linux door sets it (`openFlags`).
 **Checked by** `lxpath` (parts `closed` and `rights`: as another user, a
 directory of mode 0711 is passed through, not listed, and not opened
 again for reading).
+
+**V42. What is removed from a directory moves no other entry's place in a
+listing.** Every entry that is there from a listing's first call to its last
+is told once, whatever else is added, removed or renamed in between. In
+`ramfs` a place is given once (`append`); it was the entry's index before, so
+each entry removed hid one of the next buffer's. **Checked by** `test_ramfs`
+(`removed_while_listed`, `others_stay`, `renamed_while_listed`) and
+`lxcalls`'s part `list`.
