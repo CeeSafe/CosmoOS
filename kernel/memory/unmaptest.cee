@@ -11,6 +11,8 @@
 // for a few pages at the end of that megabyte, which the teardown comes to last, and looks whether a page is there
 // already: they are not to be filled before they are touched, so there may be none. The forker duplicates the space now
 // and then and the filer maps a file: a fork must meet no range that is only half made or half gone.
+//
+// And vm-populate: a populated region's pages are cleared while interrupts are still on (MEM-18).
 
 @header(
     "arch/mmu.h", "kernel/pmm.h", "kernel/sched.h", "kernel/selftest.h", "kernel/thread.h", "kernel/vfs.h",
@@ -23,6 +25,9 @@ extern "C" {
         file_pages: u64;
     }
     struct arch_mmu_context;
+    struct pmm_stats {
+        cleared_masked: u64;
+    }
     struct thread;
     struct vnode;
     struct file {
@@ -33,11 +38,15 @@ extern "C" {
     const VM_PROT_READ: u32 = 1;
     const VM_PROT_RW: u32 = 3;
     const VM_REGION_POPULATED: u32 = 4;
+    const VM_KALLOC_POPULATE: u32 = 2;
     @cvalue("COSMO_O_RDWR | COSMO_O_CREAT | COSMO_O_TRUNC")
     const OPEN_NEW: u32 = 0x242;
     /// vm_space's page tables are its first member: a space's address is its mmu context's.
     @cvalue("offsetof(struct vm_space, mmu)")
     const MMU_AT: usize = 0;
+    fn pmm_get_stats(out: *mut pmm_stats);
+    fn vm_kernel_alloc(size: usize, flags: u32, prot: u32) -> usize;
+    fn vm_kernel_free(base: usize);
     fn vm_space_create_user(out: *mut *mut vm_space) -> i32;
     fn vm_space_destroy(space: *mut vm_space);
     fn vm_space_fork(src: *mut vm_space, out: *mut *mut vm_space) -> i32;
@@ -68,6 +77,7 @@ const SCHED_PRIO_DEFAULT: i32 = 32;
 const BIG: usize = 256 * PAGE_SIZE;
 const FEW: usize = 8;
 const ROUNDS: u32 = 100;
+const PAGES: usize = 64; // vm-populate's
 
 /// What the threads share: the giver's last base, and that it is done. Each count but REFUSED is one thread's.
 static mut SPACE: *mut vm_space = 0 as *mut vm_space;
@@ -254,6 +264,57 @@ unsafe fn munmapRace(reason: *mut *CChar) -> bool {
     }
     if (left != 0) {
         return failed(reason, "check failed: a space whose maps are all gone counts no page\0");
+    }
+    return true;
+}
+
+/// How many pages were cleared so far with interrupts off.
+/// Safety: none.
+unsafe fn masked() -> u64 {
+    var s: pmm_stats;
+    pmm_get_stats(borrow mut s as *mut pmm_stats);
+    return s.cleared_masked;
+}
+
+/// Safety: the runner's `reason`; a kernel thread.
+@export("selftest_vm_populate")
+unsafe fn populate(reason: *mut *CChar) -> bool {
+    let words = PAGES * PAGE_SIZE / 8;
+    let before = masked();
+    var dirty: u32 = 0;
+    for (round in 0u32..2) {
+        let base = vm_kernel_alloc(PAGES * PAGE_SIZE, VM_KALLOC_POPULATE, VM_PROT_RW);
+        if (base == 0) {
+            return failed(reason, "check failed: 64 pages of the kernel's\0");
+        }
+        let p = base as *mut u64;
+        for (i in 0usize..words) {
+            dirty += if (p.add(i).read() != 0) 1 else 0;
+            p.add(i).write(0x5A5A5A5A5A5A5A5A); // for the second round, which is likely given the same pages
+        }
+        vm_kernel_free(base);
+        let _ = round;
+    }
+    var space = 0 as *mut vm_space;
+    if (vm_space_create_user(borrow mut space as *mut *mut vm_space) != 0) {
+        return failed(reason, "check failed: a space to map in\0");
+    }
+    var at: u64 = 0;
+    let rc = vm_user_map_anon_free(
+        space, FROM, PAGES * PAGE_SIZE, VM_PROT_RW, VM_REGION_POPULATED, "vm-populate\0".ptr as *CChar,
+        borrow mut at as *mut u64,
+    );
+    let mapped = Ptr.toBorrow(space as *vm_space).anon_pages;
+    vm_space_destroy(space);
+    if (rc != 0 || mapped != PAGES as u64) {
+        return failed(reason, "check failed: 64 pages of a program's\0");
+    }
+    if (dirty != 0) {
+        return failed(reason, "a populated page was not zero\0");
+    }
+    // Three times 64, less the few that page tables, and other processors meanwhile, may take.
+    if (masked() - before >= PAGES as u64) {
+        return failed(reason, "a populated region's pages were cleared with interrupts off\0");
     }
     return true;
 }

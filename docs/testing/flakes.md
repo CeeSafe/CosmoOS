@@ -614,6 +614,29 @@ queued and a count finished), and `start_spinner` waits for it, up to 2 s,
 before a masked spinner starts. `lockup-sample-irqoff`'s single masked
 spinner takes the same wait. The deadline is unchanged.
 
+**The third, 2026-12-26, on the development machine** (x86-64 under TCG, four
+CPUs, 256 MB, an installed system on which GNU make and tcc built BusyBox; six
+of eight such builds ended with it, after three to five minutes, with nothing else
+running too). The CPU that did not answer ran `sh` or `make` in the kernel with
+one or two spinlocks held; its NMI sample stood in `memset`, or it did not answer
+the sample in 5 ms either. The stack behind it was `lx_fork`, `vm_space_fork`,
+`arch_mmu_map`, `pmm_alloc_pages`: a fork clearing the child's page tables under
+both spaces' locks. QEMU's own threads, looked at with a debugger in a silence of
+the log, were three virtual CPUs in `tb_invalidate_phys_range_fast` at once: a
+store to a page that QEMU has translated code of looks through all of that code,
+for each store, under a lock that the CPUs share. Pages that held a program's text
+and were given back, now cleared for a page table, are such pages. **Attributed:
+the fork's window with interrupts off**, which every machine has and TCG
+stretches. With the tables cleared before the locks the next build stopped all the
+same: this time the CPU was in `lx_execve`, `exec_args_alloc`, `vm_kernel_alloc`,
+which cleared the 49 pages of a new program's arguments under the kernel space's
+lock. So every page that was cleared or copied with interrupts off was counted over
+such a build, with its callers. More than one page at a time were these two, a new
+thread's stack (four pages) and a user region that is populated at once. **Fixed by
+`fork-window`**: in all four the pages are cleared before the lock. The others are one
+page each (a fault, a copy on write, a page of a file, a pipe's). The deadline is
+unchanged.
+
 **The third instrumented sighting, 2026-11-19, CI** (PR #536's run
 44620425095, job "build, boot, analyze (x86_64, stress)", `test-chaos`,
 13 s into the boot; the PR changes no kernel code). Again in `lockup-sample-busy`, its second half, after

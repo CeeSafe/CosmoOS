@@ -67,15 +67,6 @@ static inline pte_t *table_at(paddr_t pa)
     return (pte_t *)phys_to_virt(pa);
 }
 
-static paddr_t alloc_table(void)
-{
-    struct page *page = pmm_alloc_page(PMM_FLAGS_ZERO | PMM_FLAGS_ZONE_DMA32);
-    if (page == NULL)
-        return 0;
-    page->flags |= PG_PAGETABLE;
-    return page_to_phys(page);
-}
-
 /* A PROT_NONE page: the frame stays, the descriptor is invalid to the
  * hardware, this software bit (ignored when VALID is clear) tells the
  * walker it is a level-3 leaf (docs/kernel/memory/design.md §6.2). */
@@ -155,7 +146,7 @@ static pte_t *descend(struct arch_mmu_context *ctx, vaddr_t va, unsigned target_
     for (unsigned level = LEVEL_L0; level > target_level; level--) {
         pte_t *e = &t[index_at(va, level)];
         if (!(*e & DESC_VALID)) {
-            paddr_t child = alloc_table();
+            paddr_t child = mmu_table_take(ctx);
             if (child == 0) {
                 *rc = -ENOMEM;
                 return NULL;
@@ -183,14 +174,15 @@ static bool va_fits(const struct arch_mmu_context *ctx, vaddr_t va, size_t len)
 int arch_mmu_context_init(struct arch_mmu_context *ctx)
 {
     if (g_empty_root == 0) {
-        g_empty_root = alloc_table();
+        g_empty_root = mmu_table_take(ctx);
         if (g_empty_root == 0)
             return -ENOMEM;
     }
-    paddr_t root = alloc_table();
+    paddr_t root = mmu_table_take(ctx);
     if (root == 0)
         return -ENOMEM;
     ctx->root = root;
+    ctx->tables = ctx->late = 0;
     return 0;
 }
 

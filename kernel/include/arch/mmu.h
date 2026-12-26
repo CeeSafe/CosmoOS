@@ -1,14 +1,12 @@
 /*
  * arch/mmu.h - Page-table interface every architecture implements.
  *
- * A context is one translation tree (an address space). The generic VMM
- * owns policy (which regions exist, what they mean); this layer owns the
- * table format, the TLB, and nothing else. Table pages come from the PMM
- * and are flagged PG_PAGETABLE.
+ * A context is one translation tree (an address space). The generic VMM owns policy (which regions exist, what they
+ * mean); this layer owns the table format, the TLB, and nothing else. Table pages come from the PMM and are flagged
+ * PG_PAGETABLE.
  *
- * All functions are non-blocking. map/unmap/protect may allocate from the
- * PMM (zone spinlock). Callers serialize concurrent modification of one
- * context (the VMM holds vm_space.lock); the implementation does not.
+ * All functions are non-blocking. map/unmap/protect may allocate from the PMM (zone spinlock). Callers serialize
+ * concurrent modification of one context (the VMM holds vm_space.lock); the implementation does not.
  */
 
 #ifndef ARCH_MMU_H
@@ -43,27 +41,41 @@ struct arch_mmu_context {
     paddr_t root;       /* physical address of the top-level table */
     uint32_t asid;      /* address-space tag, 0 = none yet (kernel/asid.h) */
     uint64_t asid_gen;  /* the generation `asid` was issued in; 0 = never */
+    paddr_t spare;      /* tables set aside, cleared (kernel/memory/mmutables.cee); 0 = none */
+    uint32_t tables;    /* the tables below the root */
+    uint32_t late;      /* those of them that were cleared as they were needed, under the space's lock */
 };
+/* Cleared pages, on a list that starts at 0: made before a lock, `n` or as many as there is memory for; one taken with
+ * it held, NULL when there is none left; the rest freed. */
+struct page;
+void pages_clear(paddr_t *list, uint64_t n, unsigned flags);
+struct page *page_cleared_take(paddr_t *list);
+void pages_cleared_free(paddr_t *list);
+paddr_t mmu_table_take(struct arch_mmu_context *ctx);             /* 0 without memory */
+void mmu_tables_reserve(struct arch_mmu_context *ctx, uint32_t n);   /* may take a while: no lock held */
+void mmu_tables_release(struct arch_mmu_context *ctx);            /* the spare ones left */
+#if defined(__aarch64__)
+#define ARCH_MMU_TABLE_FLAGS (PMM_FLAGS_ZERO | PMM_FLAGS_ZONE_DMA32)
+#else
+#define ARCH_MMU_TABLE_FLAGS PMM_FLAGS_ZERO
+#endif
 
 /* Allocate an empty top-level table for the kernel space. Returns 0 or
  * -ENOMEM. */
 /*
- * How many bits of address-space tag this machine can carry: 8 or 16 on
- * AArch64, 12 on x86-64 with PCID, and 0 when tags are unusable (no
- * PCID), which means every switch must keep flushing. Constant after
- * the boot CPU's feature setup.
+ * How many bits of address-space tag this machine can carry: 8 or 16 on AArch64, 12 on x86-64 with PCID, and 0 when
+ * tags are unusable (no PCID), which means every switch must keep flushing. Constant after the boot CPU's feature
+ * setup.
  */
 unsigned arch_mmu_asid_bits(void);
 
 /*
  * Make `ctx` this CPU's translation root, tagged with its ASID.
  *
- * `flush` says this CPU must drop every tag's translations first --
- * `asid_switch_prepare` returns it, true when the tag generation
- * advanced since this CPU last flushed, and always true on a machine
- * with no tags. A CPU that flushes on a false `flush` is merely slow; a
- * CPU that does not flush on a true one runs one address space on
- * another's translations.
+ * `flush` says this CPU must drop every tag's translations first -- `asid_switch_prepare` returns it, true when the
+ * tag generation advanced since this CPU last flushed, and always true on a machine with no tags. A CPU that flushes
+ * on a false `flush` is merely slow; a CPU that does not flush on a true one runs one address space on another's
+ * translations.
  */
 
 int arch_mmu_context_init(struct arch_mmu_context *ctx);

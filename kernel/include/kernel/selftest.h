@@ -1,11 +1,9 @@
 /*
  * selftest.h - Boot-time kernel self-tests.
  *
- * Runs when CONFIG_SELFTEST=1 (debug builds by default). Each test prints
- * one "SELFTEST: <name> ... ok|FAIL" line and the run ends with
- * "SELFTEST: PASS (n tests)" or "SELFTEST: FAIL (k of n)". The QEMU
- * harness keys on these lines. Tests must leave the kernel in the state
- * they found it.
+ * Runs when CONFIG_SELFTEST=1 (debug builds by default). Each test prints one "SELFTEST: <name> ... ok|FAIL" line and
+ * the run ends with "SELFTEST: PASS (n tests)" or "SELFTEST: FAIL (k of n)". The QEMU harness keys on these lines.
+ * Tests must leave the kernel in the state they found it.
  */
 
 #ifndef KERNEL_SELFTEST_H
@@ -218,6 +216,7 @@ bool selftest_cwd_hold_linux(const char **reason);
 bool selftest_dirfd_rights(const char **reason);        /* a narrowed directory handle stays narrowed (P31) */     /* the same through the Linux door */
 bool selftest_mmap_place_race(const char **reason);    /* concurrent placements, both forms (M46) */
 bool selftest_munmap_race(const char **reason);        /* what a thread maps, the others' unmaps leave (M57) */
+bool selftest_vm_populate(const char **reason);        /* a populated region's pages are cleared before the lock (MEM-18) */
 bool selftest_vm_file_fault_hold(const char **reason);   /* a FILE fault held between its phases: a racing install, an unmap */
 bool selftest_vm_file_readpage_fail(const char **reason); /* an injected readpage failure under a mapping is SIGBUS */
 bool selftest_process_nproc(const char **reason);     /* NPROC admission under concurrent spawns */

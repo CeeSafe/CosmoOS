@@ -62,6 +62,7 @@ struct pmm_stats {
     uint64_t free_pages;
     uint64_t reserved_pages;   /* PG_RESERVED */
     uint64_t deferred_pages;   /* PG_DEFERRED, not yet released */
+    uint64_t cleared_masked;   /* cleared since boot while interrupts were off, which holds a shootdown up (MEM-18) */
     uint64_t zone_free[PMM_ZONE_COUNT];
 };
 
@@ -82,8 +83,7 @@ static inline void pmm_free_page(struct page *page)
     pmm_free_pages(page, 0);
 }
 
-/* Reference counting for shared frames. put() frees at zero using the
- * stored allocation order. */
+/* Reference counting for shared frames. put() frees at zero using the stored allocation order. */
 void pmm_page_get(struct page *page);
 void pmm_page_put(struct page *page);
 

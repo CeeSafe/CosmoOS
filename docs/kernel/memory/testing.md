@@ -435,6 +435,14 @@ Planned: a `QEMU_MEM=6G` CI job once the runners allow it, an OOM
 injection hook (`PMM_FLAGS_FAIL_INJECT` under `CONFIG_DEBUG`), a host
 test for `mmu.c` against a fake direct map, and SMP stress with Phase 3.
 
+### `SELFTEST: vm-populate` (`selftest_vm_populate`, `kernel/memory/unmaptest.cee`)
+
+A populated region of 64 pages, twice in the kernel and once in a user
+space. `pmm_stats.cleared_masked` counts the pages that the PMM cleared
+with interrupts off: fewer than 64 may be added (MEM-18), where all 192
+were. Each page must be zero, the second time too, after the first
+region's were written full and given back.
+
 ### `SELFTEST: munmap-race` (`selftest_munmap_race`, `kernel/memory/unmaptest.cee`)
 
 A range is free only when its pages are gone (M57). One kernel thread
@@ -570,6 +578,8 @@ The same table, with the panic lines quoted, is in
 A space with four populated anonymous pages, a `MAP_SHARED` and a private
 mapping of a ramfs file, forked:
 
+- none of the child's page tables was cleared as it was needed
+  (`mmu.late`), and no spare one is left;
 - every anonymous page is the same frame in both, read-only in both, at
   two references; the child's `anon_pages`, `file_pages` and
   `mapped_pages` equal the parent's;

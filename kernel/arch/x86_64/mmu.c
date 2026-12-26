@@ -81,15 +81,6 @@ static inline pte_t *table_at(paddr_t pa)
     return (pte_t *)phys_to_virt(pa);
 }
 
-static paddr_t alloc_table(void)
-{
-    struct page *page = pmm_alloc_page(PMM_FLAGS_ZERO);
-    if (page == NULL)
-        return 0;
-    page->flags |= PG_PAGETABLE;
-    return page_to_phys(page);
-}
-
 /* A PROT_NONE page: the frame stays, the hardware sees a not-present
  * entry, this software bit (ignored by the CPU when P is clear) tells the
  * walker it is a leaf (docs/kernel/memory/design.md §6.2). */
@@ -187,7 +178,7 @@ static pte_t *descend(struct arch_mmu_context *ctx, vaddr_t va, unsigned target_
              * root. vmm_init pre-populates the arena's slots. */
             if (level == LEVEL_PML4 && !user && g_user_contexts_exist && va >= arch_mmu_kernel_base())
                 panic("mmu: kernel-half PML4 entry for %p created after the first user space (P9)", (void *)va);
-            paddr_t child = alloc_table();
+            paddr_t child = mmu_table_take(ctx);
             if (child == 0) {
                 *rc = -ENOMEM;
                 return NULL;
