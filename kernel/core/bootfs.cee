@@ -32,6 +32,8 @@ extern "C" {
     static mut PROCFS_FS_TYPE: fs_type;
     @cname("fat_fs_type")
     static mut FAT_FS_TYPE: fs_type;
+    @cname("exfat_fs_type")
+    static mut EXFAT_FS_TYPE: fs_type;
     @cname("ext4_fs_type")
     static mut EXT4_FS_TYPE: fs_type;
     @cname("ext3_fs_type")
@@ -136,7 +138,8 @@ unsafe fn initC() {
     if (sysfs_init() != 0) {
         panic("bootfs: cannot register sysfs\0".ptr as *CChar);
     }
-    if (vfs_register_fs(borrow mut FAT_FS_TYPE as *mut fs_type) != 0) {
+    if (vfs_register_fs(borrow mut FAT_FS_TYPE as *mut fs_type) != 0 ||
+        vfs_register_fs(borrow mut EXFAT_FS_TYPE as *mut fs_type) != 0) {
         panic("bootfs: cannot register vfat\0".ptr as *CChar);
     }
     if (vfs_register_fs(borrow mut EXT4_FS_TYPE as *mut fs_type) != 0 ||

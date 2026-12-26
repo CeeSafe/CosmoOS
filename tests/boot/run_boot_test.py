@@ -701,10 +701,11 @@ LINUXTEST_MARKERS = [
     r"^lxdisk: refused ok$",
     r"^lxdisk: swap ok$",
     r"^lxdisk: ok$",
-    # lxext: ext2, ext3 and ext4 volumes that Linux made.
+    # lxext: ext2, ext3, ext4 and exFAT volumes that another system made.
     r"^lxext: journal ok$",
     r"^lxext: old ok$",
     r"^lxext: circle ok$",
+    r"^lxext: card ok$",
     r"^lxext: refused ok$",
     r"^lxext: ok$",
 ]

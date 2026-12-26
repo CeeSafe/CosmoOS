@@ -170,10 +170,14 @@ $(FUZZ_OUT)/fuzz_usb_desc: $(call src_paths,$(FUZZ_USB_DESC_SRCS)) | $(CEE_STAMP
 	$(Q)mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(ROOT)/drivers/include $(call src_paths,$(FUZZ_USB_DESC_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
-$(FUZZ_OUT)/fuzz_fat: $(call src_paths,$(FUZZ_FAT_SRCS)) $(ROOT)/tests/host/fs_host.h | $(CEE_STAMP)
+$(FUZZ_OUT)/exfat_seeds.h: $(ROOT)/tests/host/exfat_images.py $(ROOT)/tests/host/fat_images.py
+	$(call log,SEEDS,$@)
+	$(Q)$(PYTHON) $< --seeds $@
+
+$(FUZZ_OUT)/fuzz_fat: $(call src_paths,$(FUZZ_FAT_SRCS)) $(ROOT)/tests/host/fs_host.h $(FUZZ_OUT)/exfat_seeds.h | $(CEE_STAMP)
 	$(call log,FUZZCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) $(call src_paths,$(FUZZ_FAT_SRCS)) $(FUZZ_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(FUZZ_CFLAGS) -I$(FUZZ_OUT) $(call src_paths,$(FUZZ_FAT_SRCS)) $(FUZZ_LDFLAGS) -o $@
 
 $(FUZZ_OUT)/ext_seeds.h: $(ROOT)/tests/host/ext_images.py $(ROOT)/tests/host/fat_images.py $(ROOT)/tests/host/ext_volumes.xz
 	$(call log,SEEDS,$@)

@@ -316,10 +316,10 @@ leaves on it what it found: `node` (`stat`, `/sys` and `/proc/partitions` agree)
 (BusyBox's `mkswap`, `swapon`, `swapoff` and `blockdev`, and no write to a disk
 that is swapped to), then `lxdisk: ok`.
 
-`lxext` (`tests/linux/lxext.c`) puts volumes that Linux's tools made on the test
+`lxext` (`tests/linux/lxext.c`) puts volumes that another system made on the test
 disk and mounts them: `journal` (ext4, its last change only in the journal), `old`
 (ext2, whose type BusyBox's `mount` finds), `circle` (directories below
-themselves) and `refused` (every write, a volume with a feature the reader does
+themselves), `card` (exFAT) and `refused` (every write, a volume with a feature the reader does
 not know), then `lxext: ok`.
 
 `test_seccomp` (`make host-test`) holds the checker, the interpreter and the

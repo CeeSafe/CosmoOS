@@ -4957,6 +4957,13 @@ See the [history index](README.md).
   - `lxcalls`, part `list`; `tools/short-names-probe.py`.
   - Backlog LX-43 and LX-44, filed and closed.
   - Report: `docs/audit/2026-12-23-short-names-report.md`.
+- **exFAT, read** (2026-12-23, `exfat-files`):
+  - `exfat` in `fat.cee`: read only. A directory's `..`, for FAT too, is the one it
+    was found in and no longer what the volume says.
+  - `test_fat` over two volumes that `exfat_images.py` writes; `fuzz_fat`; `lxext`,
+    part `card`.
+  - Backlog VFS-14 narrowed.
+  - Report: `docs/audit/2026-12-23-exfat-files-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.
