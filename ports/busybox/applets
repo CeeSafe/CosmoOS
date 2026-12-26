@@ -168,3 +168,7 @@ adduser addgroup deluser delgroup
 # file in /dev; swapon -a takes those that /etc/fstab lists with the type swap.
 # blockdev asks a disk its size and its sectors'. Each needs root.
 mkswap swapon swapoff blockdev
+
+# Building software: a source that needs changes gets them from a diff (the
+# make package, ports/make/).
+patch

@@ -1,0 +1,3 @@
+#!/bin/sh
+# ar: TinyCC's own, which makes, lists and unpacks static libraries.
+exec tcc -ar "$@"

@@ -51,6 +51,9 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
      programs, threads, processes, fifty asyncio clients, HTTPS and a
      certificate it must refuse; as an ordinary user too, who writes no
      compiled module.
+  m. `pkg install make`: a makefile whose parts are built side by side, only
+     what changed again, and a failure that is one; and zlib, whose own test
+     passes. make itself and BusyBox are test-selfhost's.
   u. `pkg install tmux`; a session started in one ssh connection, detached,
      and found again by the next with its window as it was.
   z. No program a port installs met a system call the Linux personality
@@ -88,7 +91,7 @@ DAY = 86400
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
                  "sshd", "sshd-session", "sshd-auth", "ceesshd", "sqlite3", "valkey-server", "valkey-cli",
-                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3"}
+                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3", "make"}
 
 
 def utc(t):
@@ -624,6 +627,28 @@ def stage_ceessh(work, b, results, port):
                    f"loopback; removed, and dropbear back on port 22")
 
 
+def stage_make(args, b, results, www, server):
+    """m: GNU make, tests/makeport/check.sh's part `package`: a project, and zlib from its source."""
+    for f in (os.path.join(ROOT, "tests", "makeport", "check.sh"), args.zlib_source):
+        shutil.copy(f, www)
+    zlib = os.path.basename(args.zlib_source)
+    out = b.status("pkg install make && make --version", "minst")
+    need(out, r"^minst=0$", "pkg install make")
+    need(out, r"^GNU Make 4\.4\.1$", "make --version")
+    t0 = time.monotonic()
+    url = f"https://10.0.2.2:{server.port}"
+    out = b.status(f"cd /tmp && curl -fsS -O {url}/check.sh && curl -fsS -O {url}/{zlib} && "
+                   f"sh check.sh /tmp/makeport package /tmp/{zlib}", "mk")
+    need(out, r"^mk=0$", "check.sh")
+    for part in ("project", "zlib", "devices"):
+        need(out, rf"^{part} ok$", f"check.sh: {part}")
+    took = time.monotonic() - t0
+    # /tmp is memory, and the steps after this one use it too.
+    need(b.status(f"cd / && rm -rf /tmp/makeport /tmp/{zlib}", "mkrm"), r"^mkrm=0$", "the build's files removed")
+    results.append(f"m. pkg install make: a project built with -j4, then only what changed; zlib built, its own test passed "
+                   f"({took:.0f} s)")
+
+
 def stage_ports(args, results, inst):
     work = args.workdir
     tls, www = os.path.join(work, "tls"), os.path.join(work, "www")
@@ -665,6 +690,7 @@ def stage_ports(args, results, inst):
         stage_valkey(b, results)
         stage_openssl(b, results, server)
         stage_python(b, results, www, server, untrusted)
+        stage_make(args, b, results, www, server)
 
         login_key(work, b)
         waited = ssh_wait(work, port, strict=False)
@@ -712,6 +738,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--repo", required=True, help="the ports repository (make server-ports's SERVER_REPO)")
+    ap.add_argument("--zlib-source", required=True, help="zlib's archive, for step m")
     ap.add_argument("--sign-key", required=True, help="the key the build signed it with (PKGSIGN_KEY)")
     ap.add_argument("--arch", required=True)
     ap.add_argument("--workdir", required=True)

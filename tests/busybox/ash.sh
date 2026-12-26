@@ -233,6 +233,9 @@ nohup sh -c 'echo nohup-ran' > nohup.out 2>&1
 expect nohup nohup-ran "$(cat nohup.out)"
 install -m 0640 l3 inst.txt
 expect install "640 three" "$(stat -c %a inst.txt) $(tail -n 1 inst.txt)"
+cp l3 changed; sed 's/two/TWO/' l3 > l3.new; diff -u l3 l3.new > l3.diff
+patch changed l3.diff > /dev/null
+expect patch "one TWO three" "$(xargs < changed)"
 mkdir rp
 expect realpath "$T/l3" "$(realpath ./rp/../l3)"
 seq 1 10 > ten

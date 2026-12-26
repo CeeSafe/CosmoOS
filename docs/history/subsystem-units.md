@@ -5019,6 +5019,14 @@ See the [history index](README.md).
     `fuzz_ext`; `lxext`, "disc" and "drive".
   - Backlog VFS-15 and DRV-35 opened, VFS-14 narrowed.
   - Report: `docs/audit/2026-12-24-iso-files-report.md`.
+- **GNU make as a package** (2026-12-24, `make-package`):
+  - `ports/make` (4.4.1); `ar`, `ranlib` and `ld` in the base system, which are
+    TinyCC's, and the applet `patch`; four patches to TinyCC, one of which keeps
+    `/dev/null` a device.
+  - `tests/makeport/check.sh`: make built from source on the system, and by itself
+    again (`make test-selfhost`, stage `make`); a project and zlib with the package
+    (`make test-ports`, step m). A part of roadmap 1.2's A2.
+  - Report: `docs/audit/2026-12-24-make-package-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

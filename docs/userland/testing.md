@@ -776,8 +776,8 @@ Roadmap 1.2 A1's acceptance: the C compiler on the installed system
 source the installed tcc was built from -- the pinned tarball with
 `ports/tcc`'s patches, `$(TCC_DIR)/src` packed as `tinycc.tar.gz` -- and
 `tests/tcc` over HTTP; the guest fetches them into `/root/selfhost`, and
-`tests/tcc/selfhost.sh` runs three stages there, each one command with
-its own 30-minute budget (release builds in CI, job `selfhost`, both
+`tests/tcc/selfhost.sh` runs three stages there and
+`tests/makeport/check.sh` a fourth, each one command with its own 30-minute budget (release builds in CI, job `selfhost`, both
 architectures):
 
 - **`programs`**: `cc -static` and `cc` build `tests/tcc/hello.c`, and
@@ -788,8 +788,8 @@ architectures):
 - **`tests2`**: tcc's own `tests/tests2`, each test as its Makefile runs
   it (`-run`, or built and run for its `NORUN` tests; its per-test flags,
   arguments and two-file and shared-library tests), its output compared
-  with the `.expect` file by `diff -Nbu`. There is no `make` on the system
-  yet (A2), so `selfhost.sh` spells the rules out. Excluded:
+  with the `.expect` file by `diff -Nbu`. `make` is a package
+  and not on every system, so `selfhost.sh` spells the rules out. Excluded:
   `tests/tcc/tests2-skip.txt` and `tests2-skip-<arch>.txt`, each line with
   its reason -- only what the Makefile itself skips for this
   configuration (another architecture's, i386's and riscv64's tests;
@@ -800,6 +800,10 @@ architectures):
   builds it again (stage 2): the two must be the same bytes. The installed
   `cc` and stage 1 then build `hello.c`, which must be the same bytes too,
   and run.
+- **`make`** (`tests/makeport/check.sh`, part `itself`): the `make`
+  package's program and `cc` build GNU make from its source, and the result
+  builds it again: the two must be the same bytes. `/dev/null` must still be
+  a device.
 
 Measured (2026-10-27, release, QEMU TCG on the development Mac): x86-64
 programs 3 s, tests2 125 passed and 16 excluded in 93 s, rebuild 9 s

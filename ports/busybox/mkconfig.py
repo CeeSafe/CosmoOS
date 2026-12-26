@@ -27,7 +27,7 @@ FOLD PASTE COMM CKSUM BASE64 UNZIP BZIP2 BUNZIP2 XZ UNXZ ZCAT MKTEMP LOGGER SETS
 PS KILL
 CHOWN CHGRP SU
 REBOOT HALT HWCLOCK NTPD
-MOUNT UMOUNT
+MOUNT UMOUNT PATCH
 NICE RENICE
 LOGIN PASSWD
 ADJTIMEX
@@ -37,7 +37,7 @@ MKSWAP SWAPON SWAPOFF BLOCKDEV""".split())
 # network inspection, S2's applets, S3's process tools, S4's ownership, S5's power and clock, S6's mounting,
 # roadmap 1.2 A5's nice values, the console's login (docs/userland/design.md, "The console's session"),
 # adjtimex beside ntpd, scheduled jobs and accounts (docs/userland/design.md, "Scheduled jobs" and "Accounts"),
-# and swap to a disk by its file in /dev
+# swap to a disk by its file in /dev, and patch for building software
 
 FORCE = {
     "STATIC": "y",                 # decision 6: a static binary

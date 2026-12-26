@@ -2,7 +2,8 @@
 """Roadmap 1.2 A1's acceptance: the C compiler on the installed system
 (docs/userland/testing.md, "test-selfhost"; ports/tcc/README.md).
 
-    selfhost_test.py --image cosmoos.img --workdir DIR --tcc-src SRC [--timeout S]
+    selfhost_test.py --image cosmoos.img --workdir DIR --tcc-src SRC --make MAKE
+                     --make-source ARCHIVE [--timeout S]
 
 This build installed on a disk (install_test.py's install) and booted
 from it; the harness serves the source the installed tcc was built from
@@ -18,6 +19,9 @@ tests/tcc/selfhost.sh runs each stage there:
             (stage 1); stage 1 builds itself (stage 2) and the two are
             the same bytes; the installed cc and stage 1 build the same
             hello, byte for byte, and it runs.
+  make      the `make` package's program (MAKE) and the installed cc build
+            GNU make from its source, and that one itself again, the same
+            bytes (tests/makeport/check.sh).
 
 Exit 0 PASS, 1 FAIL.
 """
@@ -53,11 +57,25 @@ def stage(b, results, name, want):
     results.append(f"{name}: PASS{m.group(1)} ({took:.0f} s)")
 
 
+def stage_make(b, results, source):
+    """GNU make built by the system's cc and the `make` package's program, and by itself (tests/makeport/check.sh)."""
+    t0 = time.monotonic()
+    out = b.status(f"cd {DIR} && chmod +x make && PATH={DIR}:$PATH sh check.sh {DIR}/makeport itself {DIR}/{source}; "
+                   "mk=$?; cd /; ( exit $mk )", "make")
+    need(out, r"^make=0$", "check.sh itself")
+    for part in ("itself", "devices"):
+        need(out, rf"^{part} ok$", f"check.sh: {part}")
+    results.append(f"make: built from source by the system's cc, and again by the make just built, the same byte for byte "
+                   f"({time.monotonic() - t0:.0f} s)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--tcc-src", required=True)
+    ap.add_argument("--make", required=True, help="the make package's program")
+    ap.add_argument("--make-source", required=True, help="GNU make's archive")
     ap.add_argument("--timeout", type=float, default=300.0)
     ap.add_argument("--key", help="unused: install_test.stage_install's signature")
     args = ap.parse_args()
@@ -69,6 +87,9 @@ def main():
         t.add(args.tcc_src, arcname="tinycc")
     for f in SERVED:
         shutil.copyfile(os.path.join(ROOT, "tests", "tcc", f), os.path.join(www, f))
+    build = (args.make, args.make_source, os.path.join(ROOT, "tests", "makeport", "check.sh"))
+    for f in build:
+        shutil.copy(f, www)
     srv, port = net_login_test.start_http(www)
     results = []
     t0 = time.monotonic()
@@ -78,7 +99,7 @@ def main():
         try:
             b.wait_prompt("the first prompt")
             url = f"http://10.0.2.2:{port}"
-            files = " ".join(("tinycc.tar.gz",) + SERVED)
+            files = " ".join(("tinycc.tar.gz",) + SERVED + tuple(os.path.basename(f) for f in build))
             out = b.status(f"mkdir -p {DIR} && cd {DIR} && for f in {files}; do wget -q {url}/$f || exit 1; done "
                            f"&& cd /", "fetch")
             need(out, r"^fetch=0$", "the files fetched from the harness")
@@ -88,6 +109,7 @@ def main():
                                            r"^cc-dlopen: loaded by dlopen, 42$"))
             stage(b, results, "tests2", ())
             stage(b, results, "rebuild", ())
+            stage_make(b, results, os.path.basename(args.make_source))
             rc = b.finish("poweroff")
             if rc != EXIT_SUCCESS:
                 raise Fail(f"selfhost: QEMU exit code {rc}")

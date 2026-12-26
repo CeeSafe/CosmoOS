@@ -1,0 +1,6 @@
+# make: the package (ports/make/README.md; docs/pkg/design.md, "Cross-built ports").
+# Paths are in the staged install make.mk makes, and are installed at the same path.
+name: make
+version: 4.4.1
+summary: GNU make: builds what a Makefile describes, and only what has changed
+file: usr/bin/make 0755

@@ -13,7 +13,7 @@ sshd on port 22 in dropbear's place. `ceessh`, an ssh server written in
 CeeSafe, takes the port the same way (`pkg install ceessh`, then `svc
 start ceesshd`); it has had no outside review.
 
-The release after v1.1.3 adds five more:
+The release after v1.1.3 adds six more:
 
 - `tmux`: a session that outlives your ssh connection. `tmux new -s work`
   starts one, `^B d` leaves it, `tmux attach -t work` finds it again.
@@ -26,6 +26,9 @@ The release after v1.1.3 adds five more:
 - `python`: Python 3.14 (`python3`) and its standard library, with SQLite and
   TLS. Packages from PyPI work if they are pure Python; it cannot load
   compiled ones, and comes without pip.
+- `make`: GNU make, for the compiler that every system has (`cc`, which is
+  TinyCC: C, no C++). Source with a `configure` script often builds with
+  `./configure --disable-shared && make`.
 
 `pkg` checks every index and every package against the public
 keys in `/etc/pkg/keys`, and refuses anything signed by another key or
