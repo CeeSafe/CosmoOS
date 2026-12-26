@@ -55,6 +55,24 @@ permissions:
   contents: read
   packages: read   # the toolchain image on ghcr.io
 
+# Every make below builds with four jobs, one for each CPU of the hosted
+# runner (docs/build/design.md, "Concurrency": `make -j` is safe;
+# scripts/matrix.sh builds with it). Until 2026-12-26 no step passed -j,
+# so every build used one CPU of the four: a release `all` took 4 to 10
+# minutes in some thirty jobs, the server packages 15 to 25 minutes
+# wherever the release set is made (three times in the release-set job,
+# whose two make steps took 46.1 and 18.7 minutes on x86-64), and a run
+# came to about 1250 runner-minutes and 60 to 87 minutes on the clock
+# (PR #709's run 51891722336, main's 51898033275).
+# The boots are still one at a time on a quiet runner: each step's make
+# has one goal, and make starts a goal's recipe -- the test and its QEMU --
+# only when everything that goal is made from is built, so nothing builds
+# beside a boot. A step that would name a build and a test as two goals
+# runs make twice instead (the build part's release build and boot).
+# tcc and Valkey build with one job as before (their rules unset MAKEFLAGS).
+env:
+  MAKEFLAGS: -j4
+
 jobs:
   # What this run runs (scripts/ci-gate.py): `run` false only for a pull
   # request's label other than full-ci; `heavy` true for the long
@@ -319,9 +337,14 @@ jobs:
         if: matrix.part == 'stress'
         run: make ARCH=${{ matrix.arch }} BUILD=debug test-harness-retry
 
+      # Two makes, not `all test`: with -j (MAKEFLAGS above) the two goals
+      # would be made side by side, and the boot would run beside the rest
+      # of the build.
       - name: Build and boot test (release)
         if: matrix.part == 'build'
-        run: make ARCH=${{ matrix.arch }} BUILD=release all test
+        run: |
+          make ARCH=${{ matrix.arch }} BUILD=release all
+          make ARCH=${{ matrix.arch }} BUILD=release test
 
       # The release workflow requires every describe-shaped string in the
       # kernel to be the tag; a message naming another release ("v1.0.7")
