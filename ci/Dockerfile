@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.description="CosmoOS CI toolchain (clang, lld, QE
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git ca-certificates clang lld llvm libclang-rt-dev make mtools ntfs-3g python3 musl-tools bzip2 xz-utils \
-      qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils openssh-client rsync sudo gh \
+      qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils swtpm openssh-client rsync sudo gh \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /usr/share/cosmoos-ci \
  && dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/cosmoos-ci/packages.txt

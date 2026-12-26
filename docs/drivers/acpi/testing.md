@@ -113,6 +113,26 @@ to the byte; `dmidecode` 3.5 says the same of the same table), `strings`, `short
 `noise` (AC13). `fuzz_smbios` starts from the same machine. In every boot test the kernel
 must say `smbios: ..., QEMU ...`, and `lxsysfs`'s `dmi` reads the files.
 
+## Host test of the TPM's driver
+
+`tests/host/test_tpm.c` is a chip: the driver's register accesses go to a simulation,
+which also fails the test when a rule is broken (a byte past the count, a start without
+the whole command, a register touched without the locality). `absent`, `found`, `fifo`,
+`buffers`, `faults` (AC10), `device` (`/dev/tpm0`'s own rules) and `aml` (a DSDT cut at
+every byte, and 20,000 with bytes changed).
+
+## `make test-tpm`
+
+`tests/boot/tpm_test.py` boots the image with a whole TPM 2.0, `swtpm` (Debian and
+Ubuntu: `apt install swtpm`), behind each device that QEMU has for the machine: `tpm-crb`
+and `tpm-tis` on x86-64, `tpm-tis-device` on ARM64. `lxtpm` (`tests/linux/lxtpm.c`), a
+Linux program, opens `/dev/tpm0`, draws random numbers, extends register 16, which is
+there to be tried out, and has 1024 bytes hashed; the test sums both again with Python's
+`hashlib`. A boot with no chip must have no line and no device. CI runs it in the PCI
+hotplug job, on that job's build.
+
+No test has a chip with an interrupt, a CRB without localities, or real hardware.
+
 ## Running
 
 ```sh
@@ -121,6 +141,7 @@ gmake test QEMU_SMP=1               # and QEMU_SMP=2: AC7/AC8 at other counts
 gmake test-smp2
 gmake ARCH=aarch64 test             # GICv2 virt machine
 gmake ARCH=aarch64 test-gic         # GICv3 (and GICv2m-under-GICv3)
+gmake test-tpm                      # needs swtpm
 gmake BUILD=release test            # acpi_init on the release build; no self-tests
 ```
 

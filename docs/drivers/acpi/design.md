@@ -153,6 +153,40 @@ the UUID, which tell this machine from every other. `/sys` is the only reader
 
 No table, or a damaged one, is no error: a line says so, and `/sys` has no `dmi`.
 
+## The TPM 2.0
+
+`drivers/acpi/tpm.cee` talks to the machine's security chip, a TPM 2.0 (TCG PC Client
+Platform TPM Profile), and gives programs `/dev/tpm0`, which is what Linux's TPM tools
+open. The kernel itself asks the chip nothing after boot.
+
+`bootfs_disks_ready` calls `tpm_init` once. The firmware's `TPM2` table says that there
+is a chip and which of the ways in it has:
+
+| Start method | The way | Where |
+|---|---|---|
+| 6 | The FIFO (TIS): one register takes the command's bytes and gives the answer's, as many at a time as the status register says | x86-64: `0xFED40000`, the same in every PC. ARM64: the first fixed piece of memory in the DSDT's resources after the name `MSFT0101`; no AML is run |
+| 7 | The command buffers (CRB): the command and the answer lie in memory, and a register starts the one | the table's control area |
+
+Every other method (an ACPI call, ARM's secure monitor) gives one line, `tpm: the
+firmware names a TPM 2.0 that this kernel cannot reach`, and no device. So do registers
+that read as nothing. Then the driver asks the chip for its maker, starting it first
+(`TPM2_Startup`) where the firmware did not, and says `tpm: a TPM 2.0 by IBM, command
+buffers`.
+
+A command is one call, `ask`: take locality 0, send, start, wait, read, give it back.
+Only the polling of registers waits, asleep between looks, for 2 seconds at each step
+and 5 minutes for the command itself: a prime for an RSA key takes long. A command
+that takes longer is cancelled. The chip's interrupt is not used.
+
+`/dev/tpm0` is Linux's: one open at a time (`EBUSY`), since what one program loaded into
+the chip the next would find there; a command goes in one write, which returns once it
+is done; the answer is read in any pieces, and until it is begun the next write gets
+`EBUSY`. A command longer than 4096 bytes is `E2BIG`; one cut short, or shorter than it
+says, `EINVAL`. The kernel does not look at what a command does.
+
+Not there: `/dev/tpmrm0`, Linux's resource manager, which shares the chip between
+programs; the event log and `/sys/class/tpm`.
+
 ## Ownership and lifetime
 
 The driver owns nothing it allocates explicitly. Table pointers are
@@ -242,12 +276,16 @@ MADT shorter than its 44 bytes of fixed fields is ignored).
 The ACPI tables' contents are not reachable from user space: no system call or
 device file exposes them. SMBIOS' are, below `/sys`, to the superuser.
 
+`/dev/tpm0` is root's, mode 0600, and opening it takes `PRIV_SYS_ADMIN` on top: a program
+that has it can clear the chip, or extend the registers that a sealed secret hangs on.
+What the chip answers is checked for its length alone.
+
 ## Future extensibility
 
 Fuzzing the table parser on the host is listed as remaining work under
 "Implementation — missing fuzz/property coverage" in
 [docs/plan.md](../../plan.md). Nothing else is planned for this
-driver. Not implemented: an AML interpreter, HPET, SRAT/SLIT (NUMA), the
+driver. Not implemented: an AML interpreter, the TPM's other start methods, HPET, SRAT/SLIT (NUMA), the
 FACS reached through the FADT, per-CPU GICR/GICV/GICH frames (only the first entry's are kept),
 more than one ITS or MSI frame, and hot-added CPUs (online-capable
 entries are recorded but nothing brings them up later). A new table

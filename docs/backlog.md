@@ -75,7 +75,7 @@ Open lines (struck lines are not counted):
 
 - ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
 - ~~**BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.~~ Done 2026-12-24: the build signs it with a key of its own ([report](audit/2026-12-24-secure-boot-report.md)); releases are BOOT-15.
-- **BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.
+- **BOOT-3** security, M. No measured boot (the TPM 2.0 has a driver, `drivers/acpi/tpm.cee`): the manifest and boot files are not extended into TPM PCRs.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
 - **BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever; needs signature versions and a recovery-safe policy.
 - **BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.

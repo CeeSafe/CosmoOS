@@ -373,6 +373,7 @@ KERNEL_GENERIC_SRCS := \
 	drivers/acpi/acpi_events.c \
 	drivers/acpi/acpi_clock.c \
 	drivers/pci/pci_ignore.c \
+	drivers/acpi/tpm.c \
 	drivers/pci/pci.c \
 	drivers/pci/pch_usb.c \
 	drivers/vmbus/vmbus.c \

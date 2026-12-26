@@ -55,6 +55,8 @@ extern "C" {
     fn sysfs_init() -> i32;
     /// smbios.cee: reads the firmware's tables, which /sys then has.
     fn smbios_init();
+    /// tpm.cee: finds the chip, and makes /dev/tpm0.
+    fn tpm_init();
 }
 
 @header("kernel/bootinfo.h", "kernel/cmdline.h", "kernel/cosmofs.h", "kernel/errno.h")
@@ -242,6 +244,7 @@ extern "C" {
 @export("bootfs_disks_ready")
 unsafe fn disksReadyC() {
     vmbus_init();
+    tpm_init();
     blk_part_scan_all();
     let secure = Ptr.toBorrow(bootinfo_get()).secure_boot;
     info((if (secure == 2) "boot: Secure Boot on: the firmware checked the loader\0"
