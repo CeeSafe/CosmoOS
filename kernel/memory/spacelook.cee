@@ -1,5 +1,6 @@
 // spacelook.cee - Questions about a user space that its regions answer: how many there are, what they cover, and
-// whether a range is all mapped (vmm.h); and what a process's space holds (process.h). Each is answered under the space's lock and true until it is let go.
+// whether a range is all mapped, how many page tables a copy takes (vmm.h); and what a process's space holds
+// (process.h). Each is answered under the space's lock and true until it is let go.
 
 @header("kernel/process.h", "kernel/spinlock.h", "kernel/swap.h", "kernel/vmm.h")
 extern "C" {
@@ -9,7 +10,11 @@ extern "C" {
         size: usize;
         prot: u32;
     }
+    struct arch_mmu_context {
+        tables: u32;
+    }
     struct vm_space {
+        mmu: arch_mmu_context;
         regions: list_node;
         lock: spinlock_t;
         mapped_pages: u64;
@@ -81,6 +86,33 @@ unsafe fn count(space: *mut vm_space) -> u32 {
     }
     done(mut w);
     return n;
+}
+
+/// How many page tables a copy of the space can take: those for its regions, and no more than it has itself, which
+/// counts those that empty ranges left behind.
+/// Safety: as mappedPages; a user space.
+@export("vm_fork_tables")
+unsafe fn forkTables(space: *mut vm_space) -> u32 {
+    var w = walk(space);
+    var n: u64 = 0;
+    var free: [u64; 3] = [0; 3]; // the first table's number at each level that no region has had so far
+    var r = next(mut w);
+    while (!r.isNull()) {
+        let region = Ptr.toBorrow(r);
+        for (level in 0usize..3) {
+            let shift = 21 + 9 * truncate<u32>(level);
+            let first = region.base >> shift;
+            let last = (region.base + region.size as u64 - 1) >> shift;
+            if (last >= free[level]) { // the regions are in order
+                n += last + 1 - (if (first > free[level]) first else free[level]);
+                free[level] = last + 1;
+            }
+        }
+        r = next(mut w);
+    }
+    done(mut w);
+    let has = Ptr.toBorrow(borrow Ptr.toBorrow(space as *vm_space).mmu.tables as *u32 as *AtomicU32).load() as u64;
+    return truncate<u32>(if (n < has) n else has);
 }
 
 /// Whether [addr, addr + len) is mapped without a gap, each part with at least `prot`.

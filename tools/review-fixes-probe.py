@@ -43,9 +43,9 @@ FAULTS = {
         "    let pa = NOTED;\n",
         "    let pa = entryAddress(Ptr.toBorrow(bootinfo_get()).firmware_system_table);\n")]),
     "fork-tables": ("boot", r"^SELFTEST: vm-populate\s+\.\.\. FAIL: a fork sets page tables aside", [(
-        "kernel/memory/vmm.c",
-        "    return (uint32_t)MIN(n, (uint64_t)__atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED));\n",
-        "    (void)n;\n    return __atomic_load_n(&src->mmu.tables, __ATOMIC_RELAXED);\n")]),
+        "kernel/memory/spacelook.cee",
+        "    return truncate<u32>(if (n < has) n else has);\n",
+        "    return truncate<u32>(if (n > has) n else has);\n")]),
 }
 
 
