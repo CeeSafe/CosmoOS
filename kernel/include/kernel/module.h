@@ -5,22 +5,22 @@
  * COSMO_MODULE() to declare the module, EXPORT_SYMBOL() to export a
  * symbol, and COSMO_MODULE_ABI_VERSION, which the loader compares
  * exactly. The kernel uses the loader API at the bottom. The ABI part is
- * a contract separate from the kernel's internal API (constitution
- * section 24): a module sees only exported symbols, and any incompatible
- * change to the exported set or to a structure an exported function
- * takes bumps COSMO_MODULE_ABI_VERSION. See docs/kernel/module/.
+ * a contract separate from the kernel's internal API: a module sees only
+ * exported symbols, and any incompatible change to that set or to what an
+ * exported function takes bumps it. See docs/kernel/module/.
  */
 
 #ifndef KERNEL_MODULE_H
 #define KERNEL_MODULE_H
 
+#include <cosmoboot.h>
 #include <kernel/compiler.h>
 #include <kernel/list.h>
 #include <kernel/types.h>
 
 /* --- ABI ------------------------------------------------------------- */
 
-#define COSMO_MODULE_ABI_VERSION 12u   /* 2: struct kobject gained `owner`, mandatory release callbacks; 3: spinlock_t and struct mutex gained `class`; 4: struct device_driver gained `reset`; 5: struct kobject gained `handles` and `watchers`; 6: struct wait_entry gained `fn`, struct waitqueue lost `wake_gen`, struct kobject gained `watched`; 7: struct waitqueue gained `callbacks`; 8: struct blk_test_driver_hooks gained `pops_*`; 9: struct device gained `dma_retained`; 10: struct mutex gained `handoff`; 11: struct virtio_transport gained `write_config32`; 12: struct console_sink gained `log_floor` */
+#define COSMO_MODULE_ABI_VERSION (12u + COSMO_SECURITY_VERSION * 0x10000u)   /* 2: struct kobject gained `owner`, mandatory release callbacks; 3: spinlock_t and struct mutex gained `class`; 4: struct device_driver gained `reset`; 5: struct kobject gained `handles` and `watchers`; 6: struct wait_entry gained `fn`, struct waitqueue lost `wake_gen`, struct kobject gained `watched`; 7: struct waitqueue gained `callbacks`; 8: struct blk_test_driver_hooks gained `pops_*`; 9: struct device gained `dma_retained`; 10: struct mutex gained `handoff`; 11: struct virtio_transport gained `write_config32`; 12: struct console_sink gained `log_floor` */
 #define COSMO_MODULE_MAGIC       "COSMOMOD"   /* 8 bytes, compared without a NUL */
 #define COSMO_MODULE_MAGIC_INIT  { 'C', 'O', 'S', 'M', 'O', 'M', 'O', 'D' }
 

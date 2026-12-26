@@ -21,6 +21,7 @@ extern "C" {
         phys_base: u64;
         slide: u64;
         note_version: u32;
+        security_version: u32;
         segment_count: u32;
         segments: [elf_segment; 8];
     }
@@ -30,6 +31,8 @@ extern "C" {
     const VERSION: u32 = 10;
     @cvalue("COSMOBOOT_NOTE_TYPE")
     const NOTE_TYPE: u32 = 1;
+    @cvalue("COSMOBOOT_NOTE_SECURITY")
+    const NOTE_SECURITY: u32 = 2;
     @cvalue("EFI_LOAD_ERROR")
     const LOAD_ERROR: u64 = 0x8000000000000001;
     @cvalue("EFI_UNSUPPORTED")
@@ -132,8 +135,8 @@ fn phdr(f: Slice<u8>, i: u16) -> Phdr {
 
 fn up4(n: u32) -> u64 => (n as u64 + 3) / 4 * 4;
 
-/// The boot protocol version a PT_NOTE segment (inside the file) carries, 0 for none.
-fn noteVersion(f: Slice<u8>, ph: borrow Phdr) -> u32 {
+/// The number that a PT_NOTE segment (inside the file) carries in its note of type `kind`, 0 for none.
+fn noteVersion(f: Slice<u8>, ph: borrow Phdr, kind: u32) -> u32 {
     let name = "COSMO\0".bytes();
     var at = ph.offset;
     let end = ph.offset + ph.fileSize;
@@ -145,7 +148,7 @@ fn noteVersion(f: Slice<u8>, ph: borrow Phdr) -> u32 {
         if (next > end) {
             break;
         }
-        if (le32(f, at as usize + 8) == NOTE_TYPE && nameSize as usize == name.length && descSize == 4 &&
+        if (le32(f, at as usize + 8) == kind && nameSize as usize == name.length && descSize == 4 &&
             matches(f, at as usize + 12, name)) {
             return le32(f, descAt as usize);
         }
@@ -181,9 +184,10 @@ fn check(f: Slice<u8>, machine: u16, machineName: *CChar, img: borrow mut elf_im
     for (i in 0..count) {
         let ph = phdr(f, i);
         if (ph.kind == PT_NOTE && inFile(ph.offset, ph.fileSize, f.length)) {
-            let v = noteVersion(f, borrow ph);
+            let v = noteVersion(f, borrow ph, NOTE_TYPE);
             if (v != 0) {
                 img.note_version = v;
+                img.security_version = noteVersion(f, borrow ph, NOTE_SECURITY);
             }
         }
         if (ph.kind != PT_LOAD) {

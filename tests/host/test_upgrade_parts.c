@@ -16,6 +16,8 @@
 /* upgrade_parts.cee's exports, as cosmo-upgrade.c declares them too. */
 uint64_t upgrade_ustar_octal(const uint8_t *f, size_t n, int32_t *ok);
 bool upgrade_has_dotdot(const char *name);
+uint32_t upgrade_kernel_reads(const uint8_t *elf, size_t len);
+uint32_t upgrade_security_version(const uint8_t *elf, size_t len);
 uint32_t upgrade_address_move_text(uint8_t *buf, size_t n);
 bool upgrade_loader_trusts(const uint8_t *ldr, size_t len, const uint8_t *manifest);
 bool upgrade_same_signer(const uint8_t *a, size_t an, const uint8_t *b, size_t bn);
@@ -148,6 +150,19 @@ int main(void)
     char cut[] = OLD;
     CHECK(upgrade_address_move_text((uint8_t *)cut, strlen(cut) - 1) == 0);   /* a prefix cut short is not one */
     CHECK(upgrade_address_move_text((uint8_t *)"", 0) == 0);
+
+    /* what a kernel image says of itself: the note is found wherever it is, on four bytes, and only whole */
+    static uint8_t elf[4096];
+    static const uint8_t note[24] = { 6, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 'C', 'O', 'S', 'M', 'O', 0, 0, 0, 0x34, 0x12 };
+    CHECK(upgrade_security_version(elf, sizeof(elf)) == 0 && upgrade_kernel_reads(elf, sizeof(elf)) == 11);
+    memcpy(elf + 1000, note, sizeof(note));
+    memcpy(elf + 2001, "cosmofs-format-max=15", 21);
+    CHECK(upgrade_security_version(elf, sizeof(elf)) == 0x1234 && upgrade_kernel_reads(elf, sizeof(elf)) == 15);
+    CHECK(upgrade_security_version(elf, 1023) == 0 && upgrade_security_version(elf, 1024) == 0x1234);
+    CHECK(upgrade_kernel_reads(elf, 2020) == 11 && upgrade_kernel_reads(elf, 2021) == 1);
+    elf[1008] = 1;   /* the protocol's note, not this one */
+    CHECK(upgrade_security_version(elf, sizeof(elf)) == 0);
+    CHECK(upgrade_security_version(elf, 0) == 0 && upgrade_kernel_reads(elf, 3) == 11);
 
     if (g_fail) {
         fprintf(stderr, "test_upgrade_parts: %d failed\n", g_fail);

@@ -214,3 +214,10 @@ hold the linked address as a constant: it takes `__kernel_start`, or
 image is the one the linker makes there); `test_kernel_elf` and
 `fuzz_kernel_elf`; the `bootinfo` self-test (`kernel_virt_base ==
 __kernel_start`); `make test-security`'s `kaslr` stage.
+
+## BT19. No kernel below the floor starts, and the floor is never above a kernel that has started
+
+`start_floor` compares the verified kernel's security version with the firmware's
+`CosmoFloor` before anything of the kernel runs, and writes that variable only with a value
+that is at most the version it is starting and at most one that a completed boot left in
+`\cosmo.ver`. The variable has no runtime access. Check: `make test-floor`.

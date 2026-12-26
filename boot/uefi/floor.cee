@@ -1,0 +1,130 @@
+// floor.cee - The oldest CosmoOS that this machine still starts (backlog BOOT-5; docs/boot/design.md, "Older systems").
+//
+// A signature never ends: a system that was signed once is signed for good, with the holes it had. So each kernel
+// carries a security version in its ELF note (COSMO_SECURITY_VERSION), which goes up when a release closes a hole in
+// what verified boot promises, and the firmware keeps the lowest that may start: a variable that only boot services can
+// read or write, so no program of a running system reaches it. One of that name that a running system can write was
+// made by one, before there was a floor: it counts for nothing, and goes.
+//
+// The floor goes up only behind a system that works. A boot that completes writes the version that it runs to
+// \cosmo.ver on the ESP (cosmo-done.cee), and the next start raises the floor to that, and never above the kernel that it is
+// starting. Nothing signs that file, and nothing has to: writing it can only make this machine refuse what is older than
+// a system that it has just verified.
+
+@header("loader.h")
+extern "C" {
+    @ctype("EFI_GUID")
+    struct Guid {
+        Data1: u32;
+        Data2: u16;
+        Data3: u16;
+        Data4: [u8; 8];
+    }
+    @ctype("EFI_RUNTIME_SERVICES_HEAD")
+    struct Runtime {
+        GetVariable: extern "C" fn(*mut u16, *mut Guid, *mut u32, *mut u64, *mut void) -> u64;
+        SetVariable: extern "C" fn(*mut u16, *mut Guid, u32, u64, *mut void) -> u64;
+    }
+    @ctype("EFI_SYSTEM_TABLE")
+    struct SystemTable {
+        RuntimeServices: *mut void;
+    }
+    static mut g_st: *mut SystemTable;
+    fn read_boot_file(which: u32, kind: u32, fallback: *mut bool, out: *mut *mut u8, outSize: *mut usize) -> u64;
+    fn lputs(s: *CChar);
+    fn die(what: *CChar, status: u64);
+    @cvalue("BOOT_FILE_VERSION")
+    const DONE: u32 = 4;
+    @cvalue("EfiLoaderData")
+    const LOADER_DATA: u32 = 2;
+    @cvalue("EFI_SECURITY_VIOLATION")
+    const VIOLATION: u64 = 0x800000000000001A;
+    @cvalue("EFI_NOT_FOUND")
+    const NOT_FOUND: u64 = 0x800000000000000E;
+}
+
+/// EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS, and not RUNTIME_ACCESS.
+const KEPT: u32 = 3;
+
+/// CosmoOS's own: the variable is nobody else's.
+static mut VENDOR: Guid = Guid {
+    Data1: 0xc05305ec, Data2: 0x5afe, Data3: 0x4b00, Data4: [0x9a, 0x77, 0x43, 0x4f, 0x53, 0x4d, 0x4f, 0x31],
+};
+/// "CosmoFloor".
+static mut NAME: [u16; 11] = [67, 111, 115, 109, 111, 70, 108, 111, 111, 114, 0];
+static mut LINE: [u8; 200] = [0; 200];
+
+/// Prints the parts and the numbers between them.
+/// Safety: boot services are up.
+unsafe fn say(a: StringView, n: u32, b: StringView, m: u32, c: StringView) {
+    var w = TextWriter.create(mut LINE[..199]);
+    w.text(a);
+    w.decimal(n as u64);
+    w.text(b);
+    w.decimal(m as u64);
+    w.text(c);
+    let end = w.written().length;
+    LINE[end] = 0;
+    lputs(borrow LINE[0] as *u8 as *CChar);
+}
+
+/// The version in \cosmo.ver, 0 with none: "COSMOVER", the version, and the version with every bit turned.
+/// Safety: boot services are up.
+unsafe fn completed() -> u32 {
+    var at = 0 as *mut u8;
+    var size: usize = 0;
+    if (read_boot_file(DONE, LOADER_DATA, 0 as *mut bool, borrow mut at as *mut *mut u8, borrow mut size as *mut usize) != 0 ||
+        size < 16) {
+        return 0;
+    }
+    let f = Slice.fromRaw(at as *u8, 16);
+    var words: [u32; 2] = [0; 2];
+    for (i in 0..8usize) {
+        words[i / 4] |= (f[8 + i] as u32) << truncate<u32>(i % 4 * 8);
+    }
+    return if (f[..8] == "COSMOVER".bytes() && words[1] == ~words[0]) words[0] else 0;
+}
+
+/// Gives up on a kernel whose security version is below the floor, and raises the floor behind a system that has
+/// completed a boot. `version` is the verified kernel's.
+/// Safety: boot services are up.
+@export("start_floor")
+unsafe fn startFloor(version: u32) {
+    let rt = Ptr.toBorrow(g_st as *SystemTable).RuntimeServices as *Runtime;
+    if (rt.isNull()) {
+        return;
+    }
+    let calls = Ptr.toBorrow(rt);
+    let variable = borrow mut NAME[0] as *mut u16;
+    let vendor = borrow mut VENDOR as *mut Guid;
+    var floor: u32 = 0;
+    var size: u64 = 4;
+    var kept: u32 = 0;
+    let st = calls.GetVariable(
+        variable, vendor, borrow mut kept as *mut u32, borrow mut size as *mut u64, borrow mut floor as *mut u32 as *mut void,
+    );
+    if (st != 0 || size != 4 || kept != KEPT) {
+        floor = 0;
+        if (st != NOT_FOUND) {
+            let _ = calls.SetVariable(variable, vendor, 0, 0, 0 as *mut void); // no access at all deletes it
+        }
+    }
+    if (version < floor) {
+        say("verified boot: this system's security version is ", version, ", and this machine starts none below ", floor,
+            "\n(docs/guide/upgrading.md, \"When an older system is refused\")\n");
+        die("verified boot: refusing to boot\0".ptr as *CChar, VIOLATION);
+        return;
+    }
+    let done = completed();
+    var next = if (done < version) done else version;
+    if (next > floor) {
+        let rc = calls.SetVariable(variable, vendor, KEPT, 4, borrow mut next as *mut u32 as *mut void);
+        if (rc == 0) {
+            say("verified boot: from now on this machine starts no system whose security version is below ", next,
+                "; it was ", floor, "\n");
+        } else {
+            say("verified boot: the firmware did not keep the security version ", next, "; the lowest that starts stays ",
+                floor, "\n");
+        }
+    }
+}

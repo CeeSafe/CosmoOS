@@ -6742,6 +6742,9 @@ static void esp_check(void)
 
 static void boot_complete(void)
 {
+    /* The loader may start nothing older from now on (docs/boot/design.md, "Older systems"). */
+    const char *done[] = { "cosmo-done", NULL };
+    run_and_wait("cosmo-done", "/sbin/cosmo-done", done, false);
     int fd = open("/dev/fsctl", O_RDWR);
     if (fd < 0)
         return;

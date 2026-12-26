@@ -20,6 +20,15 @@
     .balign 4
     .long COSMOBOOT_VERSION     /* desc */
     .balign 4
+    .long 6
+    .long 4
+    .long COSMOBOOT_NOTE_SECURITY
+    .asciz "COSMO"
+    .balign 4
+    .globl g_security_version   /* kernel.security_version (kernel/syscall/sysctl.cee) */
+g_security_version:
+    .long COSMO_SECURITY_VERSION
+    .balign 4
 
 /* --- entry --- */
     .section .text.entry, "ax", @progbits

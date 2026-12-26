@@ -1313,7 +1313,8 @@ status is `cosmo-tpm`'s. A pool with no such slot gives no line.
   the passphrase, and is then the one that is known.
 - `/etc/cosmo-tpm.key` opens the pool. It is as secret as the ssh host keys beside it: root's
   alone, and in every backup of `/etc`. `cosmo-key remove SLOT` makes it worthless.
-- An older release that is properly signed counts as the same signer (BOOT-5).
+- An older release that is properly signed counts as the same signer, unless its security
+  version is below the machine's floor (`docs/boot/design.md`, "Older systems").
 
 ## Updating (`userland/system/cosmo-upgrade.c`; shell completeness S7)
 

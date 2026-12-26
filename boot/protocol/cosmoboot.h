@@ -57,12 +57,9 @@
  *      COSMOBOOT_MEM_ARCHIVE) holding init and the boot-time kernel modules
  *   4  + boot_pagetable_root_user, for architectures with split roots
  *   5  + el2_stub_phys (AArch64 booted at EL2)
- *   6  + the framebuffer the firmware configured (fb_*), which spends the
- *      reserved words and grows the structure; `size` says how much the
- *      loader wrote and the ELF note pairs kernel and loader exactly
- *   7  + the command line from \cosmo\cmdline (cmdline_phys/cmdline_size,
- *      spending reserved2) and the GPT partition the loader was read
- *      from (boot_partuuid); the structure grows
+ *   6  + the framebuffer the firmware configured (fb_*); the structure grows
+ *   7  + the command line from \cosmo\cmdline (cmdline_phys/cmdline_size) and
+ *      the GPT partition the loader was read from (boot_partuuid)
  *   8  + verified boot (verify_flags, verify_key_id): whether the loader
  *      checked kernel, archive and command line against the signed
  *      manifest, and with which key; the structure grows
@@ -74,10 +71,12 @@
  *      (fw_epoch); the structure grows */
 #define COSMOBOOT_VERSION 10
 
-/* ELF note carried by the kernel so the loader can verify protocol version.
- * Name "COSMO\0", type COSMOBOOT_NOTE_TYPE, desc = uint32_t version. */
-#define COSMOBOOT_NOTE_NAME "COSMO"
+/* ELF notes carried by the kernel, name "COSMO\0", desc = uint32_t: the
+ * protocol version, and the security version (docs/boot/design.md, "Older
+ * systems"), which only a release that closes a hole in verified boot raises. */
 #define COSMOBOOT_NOTE_TYPE 1
+#define COSMOBOOT_NOTE_SECURITY 2
+#define COSMO_SECURITY_VERSION 0
 
 #ifndef __ASSEMBLER__
 

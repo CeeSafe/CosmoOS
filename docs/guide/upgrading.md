@@ -310,6 +310,22 @@ below. For the same reason no environment is taken when its snapshot
 would raise the root to cosmofs format 12 and a kept set's kernel reads
 format 11 at most (`no boot environment: ...`).
 
+## When an older system is refused
+
+Now and then a release closes a hole in verified boot itself. Such a release has a higher
+*security version* than those before it (`sysctl kernel.security_version`), and once it has
+started well on a computer, that computer starts nothing with a lower one. Otherwise anyone
+who can write to the disk could bring the hole back. `cosmo-upgrade` then refuses the older
+release:
+
+```text
+cosmo-upgrade: \cosmo\prev has security version 0, and this machine starts none below 1 since that ran here: nothing written
+```
+
+and a USB stick with an older CosmoOS ends with `verified boot: refusing to boot`. Use a stick
+made from a current release. A new release that does *not* start well can always be rolled
+back. Its notes say when a release raises the number; most do not.
+
 ## Rolling back
 
 With a boot environment for the previous set, `--rollback` returns both

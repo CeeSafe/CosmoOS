@@ -17,7 +17,8 @@
 #define KI_SIZE   0x1800u       /* the file */
 #define KI_SPAN   0x4000u       /* the image: text, rodata, data, .bss's last page */
 #define KI_PH     64u           /* three PT_LOAD, then the PT_NOTE */
-#define KI_NOTE   0x200u
+#define KI_NOTE   0x200u        /* two notes: the protocol version, the security version */
+#define KI_SECURITY 7u
 #define KI_TEXT   0x400u
 #define KI_RODATA 0x800u
 #define KI_DATA   0xc00u
@@ -64,12 +65,17 @@ static void ki_build(uint8_t *f)
     ki_phdr(f, 0, 1, PF_R | PF_X, KI_TEXT, KI_BASE, 0x100, 0x100);
     ki_phdr(f, 1, 1, PF_R, KI_RODATA, KI_BASE + 0x1000, 0x100, 0x100);
     ki_phdr(f, 2, 1, PF_R | PF_W, KI_DATA, KI_BASE + 0x2000, 0x100, 0x1800);
-    ki_phdr(f, 3, 4, PF_R, KI_NOTE, 0, 24, 24);
+    ki_phdr(f, 3, 4, PF_R, KI_NOTE, 0, 48, 48);
     ki32(f, KI_NOTE, 6);
     ki32(f, KI_NOTE + 4, 4);
     ki32(f, KI_NOTE + 8, COSMOBOOT_NOTE_TYPE);
     memcpy(f + KI_NOTE + 12, "COSMO", 6);
     ki32(f, KI_NOTE + 20, COSMOBOOT_VERSION);
+    ki32(f, KI_NOTE + 24, 6);
+    ki32(f, KI_NOTE + 28, 4);
+    ki32(f, KI_NOTE + 32, COSMOBOOT_NOTE_SECURITY);
+    memcpy(f + KI_NOTE + 36, "COSMO", 6);
+    ki32(f, KI_NOTE + 44, KI_SECURITY);
     for (unsigned i = 0; i < 0x100; i++) {
         f[KI_TEXT + i] = (uint8_t)(i * 7 + 1);
         f[KI_RODATA + i] = (uint8_t)(i * 5 + 2);

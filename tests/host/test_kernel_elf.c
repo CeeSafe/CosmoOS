@@ -51,7 +51,8 @@ static void lands(void)
 
     CHECK(load(f, sizeof(f), 0) == 0 && ki_said[0] == 0, "a good file is refused: %s", ki_said);
     CHECK(img.virt_base == KI_BASE && img.virt_end == KI_BASE + KI_SPAN && img.entry == KI_BASE + 0x10 && img.slide == 0 &&
-              img.segment_count == 3 && img.note_version == COSMOBOOT_VERSION && img.phys_base == (uintptr_t)ki_memory,
+              img.segment_count == 3 && img.note_version == COSMOBOOT_VERSION &&
+              img.security_version == KI_SECURITY && img.phys_base == (uintptr_t)ki_memory,
           "where a kernel that does not slide goes");
     CHECK(img.segments[2].vaddr == KI_BASE + 0x2000 && img.segments[2].size == 0x2000 &&
               img.segments[2].flags == (PF_R | PF_W), "the data segment");

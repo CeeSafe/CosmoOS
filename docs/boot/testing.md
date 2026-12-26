@@ -197,6 +197,15 @@ The files are changed through mtools at the ESP's offset
 test also requires the `verified boot` lines and forbids `UNVERIFIED
 BOOT` (`run_boot_test.py`), so CI boots only verified images.
 
+## Older systems: `make test-floor`
+
+`tests/boot/floor_test.py`, with one variable store for all its boots: the image installs itself;
+the disk's kernel gets security version 2 in its note, and its manifest a new signature; its
+first boot refuses nothing and leaves `\cosmo.ver` behind; the second raises the floor, and
+`cosmo-upgrade` refuses a signed set of version 0; the loader refuses the disk with version 0
+and the live image; version 2 starts on. On the host `test_kernel_elf` reads both notes and
+`test_upgrade_parts` finds the number in an image.
+
 ## The display mode: host test `test_display`
 
 `tests/host/test_display.c` (`make host-test`) runs the loader's display

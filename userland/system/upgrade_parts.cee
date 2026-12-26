@@ -207,3 +207,43 @@ unsafe fn moveText(buf: *mut u8, n: usize) -> u32 {
     }
     return count;
 }
+
+// ---- What a kernel image says of itself ----
+
+/// The newest cosmofs format it reads: the marker it carries (cosmofs_core.c, cosmofs_init), or 11 for one from before
+/// format 12.
+/// Safety: `elf` holds `len` bytes.
+@export("upgrade_kernel_reads")
+unsafe fn kernelReads(elf: *u8, len: usize) -> u32 {
+    let b = Slice.fromRaw(elf, len);
+    let tag = "cosmofs-format-max=".bytes();
+    for (i in 0..b.length) {
+        if (b[i] == 'c' && b.length - i > tag.length && b[i..i + tag.length] == tag) {
+            var v: u32 = 0;
+            var k = i + tag.length;
+            while (k < b.length && b[k] >= '0' && b[k] <= '9' && v < 1000) {
+                v = v * 10 + (b[k] - '0') as u32;
+                k += 1;
+            }
+            return v;
+        }
+    }
+    return 11;
+}
+
+/// The security version in its note (kernel/arch/*/entry.S), or 0 for a kernel from before there was one: the note is
+/// four words, the name's length 6, the number's 4 and the type 2, then "COSMO", three zeros and the number.
+/// Safety: `elf` holds `len` bytes.
+@export("upgrade_security_version")
+unsafe fn securityVersion(elf: *u8, len: usize) -> u32 {
+    let b = Slice.fromRaw(elf, len);
+    let head: [u8; 20] = [6, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 'C', 'O', 'S', 'M', 'O', 0, 0, 0];
+    var i: usize = 0;
+    while (i + 24 <= b.length) {
+        if (b[i] == 6 && b[i..i + 20] == head[..]) {
+            return truncate<u32>(le32(b, i + 20));
+        }
+        i += 4;
+    }
+    return 0;
+}

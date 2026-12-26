@@ -1757,22 +1757,11 @@ static int root_format(void)
     return format;
 }
 
-/* The newest cosmofs format a kernel image reads: the marker it carries
- * (cosmofs_core.c, cosmofs_init), or 11 for one from before format 12. */
-static unsigned kernel_reads(const uint8_t *elf, size_t len)
-{
-    static const char tag[] = "cosmofs-format-max=";
-    size_t tl = sizeof(tag) - 1;
-    for (size_t i = 0; i + tl + 1 < len; i++) {
-        if (elf[i] != 'c' || memcmp(elf + i, tag, tl) != 0)
-            continue;
-        unsigned v = 0;
-        for (size_t k = i + tl; k < len && elf[k] >= '0' && elf[k] <= '9' && v < 1000; k++)
-            v = v * 10 + (unsigned)(elf[k] - '0');
-        return v;
-    }
-    return 11;
-}
+/* upgrade_parts.cee: the newest cosmofs format and the security version that a kernel image says; espfile.cee: the
+ * security version of the newest system that completed a boot here. */
+unsigned upgrade_kernel_reads(const uint8_t *elf, size_t len);
+unsigned upgrade_security_version(const uint8_t *elf, size_t len);
+uint32_t esp_version(void);
 
 /*
  * OLDEST_FORMAT: the newest cosmofs format every boot set kept on the ESP
@@ -1787,7 +1776,7 @@ static unsigned kernel_reads(const uint8_t *elf, size_t len)
 
 static int oldest_format_mark(const struct set *a, const struct set *b)
 {
-    unsigned ra = kernel_reads(a->file[0], a->len[0]), rb = b ? kernel_reads(b->file[0], b->len[0]) : ra;
+    unsigned ra = upgrade_kernel_reads(a->file[0], a->len[0]), rb = b ? upgrade_kernel_reads(b->file[0], b->len[0]) : ra;
     char text[16];
     int n = snprintf(text, sizeof(text), "%u\n", ra < rb ? ra : rb);
     mkdir("/var/lib", 0755);
@@ -1802,13 +1791,19 @@ static int oldest_format_mark(const struct set *a, const struct set *b)
     return 0;
 }
 
-/* Refuse a set whose kernel could not mount this root: the lazy raise's
- * price (design.md, "Format version 12"), and an encrypted root's, which is
- * format 14 from the start (roadmap 1.2 B5). */
+/* Refuse a set that the loader would not start here (docs/boot/design.md,
+ * "Older systems"), and one whose kernel could not mount this root: the lazy
+ * raise's price, and an encrypted root's, which is format 14 from the start. */
 static int format_gate(const struct set *s, const char *what)
 {
+    unsigned sv = upgrade_security_version(s->file[0], s->len[0]), least = esp_version();
+    if (sv < least) {
+        fprintf(stderr, "cosmo-upgrade: %s has security version %u, and this machine starts none below %u since that ran "
+                        "here: nothing written\n", what, sv, least);
+        return EXIT_REFUSED;
+    }
     int rf = root_format();
-    unsigned kr = kernel_reads(s->file[0], s->len[0]);
+    unsigned kr = upgrade_kernel_reads(s->file[0], s->len[0]);
     if (rf < 0) {
         fprintf(stderr, "cosmo-upgrade: the root's cosmofs format could not be read from /dev/fsctl: %s; "
                         "%s's kernel might not mount it, so nothing written\n", strerror(errno), what);
@@ -1972,7 +1967,7 @@ static int upgrade(const char *dir, bool check, const char *stop)
          * nor one whose snapshot would raise the root past what a kept
          * set's kernel mounts (B1's lazy raise; pkg's rule, PK11). */
         int rf = root_format();
-        unsigned kn = kernel_reads(nw.file[0], nw.len[0]), kc = kernel_reads(cur.file[0], cur.len[0]);
+        unsigned kn = upgrade_kernel_reads(nw.file[0], nw.len[0]), kc = upgrade_kernel_reads(cur.file[0], cur.len[0]);
         if (!set_reads_be(&cur)) {
             say("no boot environment: the current set's cosmo-upgrade predates them; --rollback returns the set "
                 "and the base system only");

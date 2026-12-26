@@ -342,8 +342,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     if (EFI_ERROR(status))
         die("cannot locate own loaded image", status);
 
-    /* --- the signed manifest, before anything it vouches for (verify.c);
-     * a VERIFY_BOOT=0 loader ignores it --- */
+    /* --- the signed manifest, before anything it vouches for (verify.c) --- */
     uint8_t *manifest = NULL;
     size_t manifest_size = 0;
     uint8_t key_id[COSMOBOOT_KEY_ID_SIZE];
@@ -408,6 +407,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
             (unsigned long long)img.virt_base, (unsigned long long)img.virt_end,
             (unsigned long long)img.phys_base, (unsigned long long)img.entry, img.segment_count);
     lprintf("kernel: slid by 0x%llx (%s)\n", (unsigned long long)img.slide, random_from);
+    if (verify_complete())
+        start_floor(img.security_version);
 
     /* --- allocations that must precede ExitBootServices --- */
     if (!cpu_prepare())
@@ -485,8 +486,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     display_choose_mode();
     find_framebuffer(info);
 
-    /* --- bootstrap page tables, sized now that the framebuffer and the
-     * console are known (direct_map_size) --- */
+    /* --- bootstrap page tables, sized now that the framebuffer and the console are known --- */
     /* The snapshot again: the allocations since, and a mode switch that
      * may have moved or retyped the framebuffer's range, are in it now,
      * and the tables take their RAM and device attributes from it. The
