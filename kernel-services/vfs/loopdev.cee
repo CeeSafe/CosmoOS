@@ -1,0 +1,797 @@
+// loopdev.cee - Loop devices: a file as a disk (docs/kernel-services/vfs/design.md, "Files as disks"). /dev/loop0 and
+// its like, made and taken away through /dev/loop-control and the LOOP_ requests of linux/loop.h, which is what losetup
+// and `mount -o loop` use.
+//
+// A disk is made when a file is put behind a number and removed when it is taken away, so what is in the block layer's
+// registry always has a size. The number's file in /dev is there from the moment somebody asked for the number, disk or
+// no disk (disknodes.cee), because the requests that attach a file are made of it.
+//
+// Every disk has a thread. The block layer hands requests over with whatever locks the filesystem on the disk holds;
+// the thread serves them holding none, by reading and writing the file as a program would. So the file's own
+// filesystem is entered as for any writer, and what is mounted on the disk never nests in it.
+//
+// A flush is the file's fsync: what the filesystem on the disk was told is safe is safe on the file's disk too.
+
+@header(
+    "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/mutex.h", "kernel/pagecache.h",
+    "kernel/part.h", "kernel/process.h", "kernel/sched.h", "kernel/string.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vfs.h",
+    "kernel/wait.h",
+)
+extern "C" {
+    struct thread;
+    struct waitqueue;
+    struct handle_table;
+    struct blkdev_ops {
+        submit: extern "C" fn(*mut blkdev, *mut bio) -> i32;
+        release: extern "C" fn(*mut blkdev);
+    }
+    struct blkdev {
+        name: [u8; 16];
+        ops: *blkdev_ops;
+        sector_size: u32;
+        capacity: u64;
+        max_sectors: u32;
+        read_only: bool;
+        priv: *mut void;
+        max_segments: u32;
+        timeout_ns: u64;
+    }
+    struct bio_vec {
+        buf: *mut void;
+        len: u32;
+    }
+    struct bio {
+        sector: u64;
+        nsectors: u32;
+        dir: u32;
+        nr_vecs: u32;
+        link: list_node;
+    }
+    struct mount {
+        id: u64;
+    }
+    struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+        @cname("type") kind: u32;
+        size: u64;
+    }
+    struct file {
+        vn: *mut vnode;
+        flags: AtomicU32;
+    }
+    struct process {
+        handles: handle_table;
+    }
+    /// vfs.h's character device operations, the members /dev/loop-control sets.
+    struct chrdev_ops {
+        open_priv: u32;
+        ioctl: extern "C" fn(*mut vnode, *mut file, u32, u64) -> i64;
+    }
+
+    const EIO: i32 = 5;
+    const ENXIO: i32 = 6;
+    const EBADF: i32 = 9;
+    const ENOMEM: i32 = 12;
+    const EFAULT: i32 = 14;
+    const EBUSY: i32 = 16;
+    const EEXIST: i32 = 17;
+    const ENODEV: i32 = 19;
+    const EINVAL: i32 = 22;
+    const ENOTTY: i32 = 25;
+    const ENOSPC: i32 = 28;
+    const COSMO_O_ACCMODE: u32 = 3;
+    const COSMO_O_RDONLY: u32 = 0;
+    const COSMO_O_WRONLY: u32 = 1;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("KLOG_INFO")
+    const KLOG_INFO: i32 = 1;
+    @cvalue("KLOG_ERROR")
+    const KLOG_ERROR: i32 = 3;
+    @cvalue("BLKDEV_NAME_MAX == 16 && BIO_READ == 0 && BIO_WRITE == 1 && BIO_FLUSH == 2")
+    const BLOCK_LAYER: bool = true;
+    @cvalue("VNODE_REG")
+    const VNODE_REG: u32 = 1;
+
+    fn memcpy(d: *mut void, s: *void, n: usize) -> *mut void;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_join(t: *mut thread) -> i32;
+    fn blk_register_named(bd: *mut blkdev, name: *CChar) -> i32;
+    fn blk_unregister(bd: *mut blkdev);
+    fn blkdev_get(bd: *mut blkdev);
+    fn blkdev_put(bd: *mut blkdev);
+    fn bio_complete(b: *mut bio, status: i32);
+    fn bio_segment(b: *bio, i: u32, out: *mut bio_vec);
+    fn blk_part_scan(disk: *mut blkdev, nparts: *mut u32) -> i32;
+    fn vfs_bdev_mounted(bd: *blkdev) -> bool;
+    fn process_current() -> *mut process;
+    fn handle_lookup(t: *mut handle_table, h: i32, rights: u32) -> *mut kobject;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_get(f: *mut file);
+    fn file_put(f: *mut file);
+    fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
+    fn file_pwrite_held(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
+    fn file_sync(f: *mut file) -> i32;
+    fn pagecache_dirty_over() -> bool;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    fn disk_nodes_settle();
+}
+
+/// linux/loop.h's struct loop_info64 (232 bytes), as words: where its fields are.
+const INFO_BYTES: usize = 232;
+const INFO_WORDS: usize = 29;
+const I_DEVICE: usize = 0;
+const I_INODE: usize = 1;
+const I_OFFSET: usize = 3;
+const I_LIMIT: usize = 4;
+const I_NUMBER: usize = 5; // lo_number, then lo_encrypt_type
+const I_FLAGS: usize = 6;  // lo_encrypt_key_size, then lo_flags in the upper half
+const I_NAME: usize = 7;   // 64 bytes
+/// struct loop_config: the file and the sector size, the above, and eight reserved words.
+const CONFIG_BYTES: usize = 304;
+const CONFIG_WORDS: usize = 38;
+
+const LO_READ_ONLY: u32 = 1;
+const LO_AUTOCLEAR: u32 = 4;
+const LO_PARTSCAN: u32 = 8;
+const LO_SETTABLE: u32 = 12;
+
+const LOOP_SET_FD: u32 = 0x4C00;
+const LOOP_CLR_FD: u32 = 0x4C01;
+const LOOP_SET_STATUS64: u32 = 0x4C04;
+const LOOP_GET_STATUS64: u32 = 0x4C05;
+const LOOP_SET_CAPACITY: u32 = 0x4C07;
+const LOOP_SET_DIRECT_IO: u32 = 0x4C08;
+const LOOP_CONFIGURE: u32 = 0x4C0A;
+const LOOP_CTL_ADD: u32 = 0x4C80;
+const LOOP_CTL_REMOVE: u32 = 0x4C81;
+const LOOP_CTL_GET_FREE: u32 = 0x4C82;
+
+/// How many numbers there are.
+const LOOPS: usize = 64;
+/// What one request moves at most: 256 KiB, as a stick's.
+const MAX_BYTES: u32 = 262144;
+const MAX_SEGMENTS: u32 = 64;
+const NAME: usize = 64;
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// A file that is a disk. The block layer's part is first.
+@repr(C)
+struct Loop {
+    bd: blkdev;
+    lock: spinlock_t; // the queue
+    queue: list_node;
+    wq: waitqueue;
+    worker: *mut thread;
+    file: *mut file;
+    offset: AtomicU64; // where in the file the disk begins
+    limit: AtomicU64;  // its bytes at most, 0 for as far as the file goes
+    stop: AtomicU32;
+    flags: AtomicU32;
+    label: [u8; 64]; // the file's name, as whoever attached it told it
+}
+
+/// A number: its file in /dev, who has that open, and the disk it is now.
+struct Slot {
+    disk: *mut Loop;
+    opens: u32;
+    node: bool;   // somebody asked for it: its file in /dev stays
+    moving: bool; // a disk is being taken away: the name is not free yet
+}
+
+static mut SLOTS: [Slot; LOOPS] = [Slot { disk: 0 as *mut Loop, opens: 0, node: false, moving: false }; LOOPS];
+/// Guards SLOTS. No disk is read or written, and no file let go, under it.
+static mut LOCK: mutex = mutex {};
+
+static mut OPS: blkdev_ops = blkdev_ops { submit: submit, release: free };
+static mut CONTROL: chrdev_ops = chrdev_ops { open_priv: PRIV_SYS_ADMIN, ioctl: control };
+
+/// Safety: as mutex_lock.
+unsafe fn take() {
+    mutex_lock(borrow mut LOCK as *mut mutex);
+}
+
+/// Safety: take() was called.
+unsafe fn give() {
+    mutex_unlock(borrow mut LOCK as *mut mutex);
+}
+
+/// Safety: LOCK held; `i` < LOOPS.
+unsafe fn slot(i: usize) -> *mut Slot => (borrow mut SLOTS as *mut [Slot; LOOPS] as *mut Slot).add(i);
+
+/// Whether number `i` can be given to a file.
+/// Safety: as slot.
+unsafe fn isFree(i: usize) -> bool {
+    let s = Ptr.toBorrow(slot(i) as *Slot);
+    return s.disk.isNull() && !s.moving;
+}
+
+/// Safety: as slot.
+unsafe fn diskAt(i: usize) -> *mut Loop => Ptr.toBorrow(slot(i) as *Slot).disk;
+
+// ---- the disk: a queue, and the thread that serves it ----
+
+/// Safety: `bd` is a loop device's.
+unsafe fn of(bd: *mut blkdev) -> *mut Loop => Ptr.toBorrow(bd as *blkdev).priv as *mut Loop;
+
+/// Safety: `l` is live.
+unsafe fn queueOf(l: *mut Loop) -> *mut list_node => borrow mut Ptr.toBorrowMut(l).queue as *mut list_node;
+
+/// Safety: `l` is live.
+unsafe fn wqOf(l: *mut Loop) -> *mut waitqueue => borrow mut Ptr.toBorrowMut(l).wq as *mut waitqueue;
+
+/// Safety: `l` is live.
+unsafe fn diskOf(l: *mut Loop) -> *mut blkdev => borrow mut Ptr.toBorrowMut(l).bd as *mut blkdev;
+
+/// Safety: `bd` is a loop device's; `b` a bio the block layer checked against it.
+@callback
+unsafe fn submit(bd: *mut blkdev, b: *mut bio) -> i32 {
+    let l = of(bd);
+    let lock = borrow mut Ptr.toBorrowMut(l).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    List.pushBack(queueOf(l), borrow mut Ptr.toBorrowMut(b).link as *mut list_node);
+    spin_unlock_irqrestore(lock, s);
+    let _ = waitqueue_wake_all(wqOf(l));
+    return 0;
+}
+
+/// The last reference is gone: the file and the thread went before it.
+/// Safety: `bd` is a loop device's.
+@callback
+unsafe fn free(bd: *mut blkdev) {
+    kfree(of(bd) as *mut void);
+}
+
+/// The next request, null if there is none.
+/// Safety: `l` is live.
+unsafe fn next(l: *mut Loop) -> *mut bio {
+    let lock = borrow mut Ptr.toBorrowMut(l).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let node = List.first(queueOf(l) as *list_node);
+    if (!node.isNull()) {
+        List.remove(node);
+        List.init(node);
+    }
+    spin_unlock_irqrestore(lock, s);
+    return if (node.isNull()) 0 as *mut bio else containerOf(node, offsetOf<bio>(link)) as *mut bio;
+}
+
+/// `len` bytes of the file. One cut short under its disk has nothing to answer with.
+/// Safety: `f` is live; `buf` holds `len` bytes; no lock held.
+unsafe fn transfer(f: *mut file, writes: bool, buf: *mut u8, len: usize, at: u64) -> i32 {
+    var done: usize = 0;
+    while (done < len) {
+        let p = buf.add(done) as *mut void;
+        let n = if (writes) file_pwrite_held(f, p as *void, len - done, at + done as u64)
+            else file_pread(f, p, len - done, at + done as u64);
+        if (n < 0) {
+            return truncate<i32>(n);
+        }
+        if (n == 0) {
+            return -EIO;
+        }
+        done += truncate<usize>(n);
+    }
+    return 0;
+}
+
+/// Safety: `l` is live, `b` one of its requests; the thread's.
+unsafe fn serve(l: *mut Loop, b: *mut bio) -> i32 {
+    let x = Ptr.toBorrow(l as *Loop);
+    let q = Ptr.toBorrow(b as *bio);
+    if (q.dir == 2) {
+        return file_sync(x.file);
+    }
+    let writes = q.dir == 1;
+    if (writes && pagecache_dirty_over()) {
+        // Too much is waiting to be written, and those who wait for it to be may be waiting for this thread. So it
+        // does not wait with them (file_throttle): it writes back what it can, which is this file.
+        let rc = file_sync(x.file);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    var at = x.offset.load() + q.sector * x.bd.sector_size as u64;
+    let count = if (q.nr_vecs != 0) q.nr_vecs else 1;
+    for (i in 0..count) {
+        var v = [0u64; 2]; // a struct bio_vec
+        let out = borrow mut v as *mut [u64; 2] as *mut bio_vec;
+        bio_segment(b as *bio, i, out);
+        let seg = Ptr.toBorrow(out as *bio_vec);
+        let rc = transfer(x.file, writes, seg.buf as *mut u8, seg.len as usize, at);
+        if (rc != 0) {
+            return rc;
+        }
+        at += seg.len as u64;
+    }
+    return 0;
+}
+
+/// Safety: a wait condition; `arg` is a live Loop.
+@callback
+unsafe fn busy(arg: *mut void) -> bool {
+    let l = arg as *mut Loop;
+    return Ptr.toBorrow(l as *Loop).stop.load() != 0 || !List.first(queueOf(l) as *list_node).isNull();
+}
+
+/// Until it is told to stop and nothing is left to serve.
+/// Safety: `arg` is a Loop that outlives the thread.
+@callback
+unsafe fn work(arg: *mut void) {
+    let l = arg as *mut Loop;
+    while (true) {
+        wait_floor_until(wqOf(l), busy, arg);
+        let b = next(l);
+        if (!b.isNull()) {
+            bio_complete(b, serve(l, b));
+        } else if (Ptr.toBorrow(l as *Loop).stop.load() != 0) {
+            return;
+        }
+    }
+}
+
+// ---- attaching and taking away ----
+
+/// The sectors that `size` bytes of file hold from `offset`, `limit` bytes at most (0: no such bound).
+fn sectorsOf(size: u64, offset: u64, limit: u64, sectorSize: u32) -> u64 {
+    if (offset >= size) {
+        return 0;
+    }
+    let there = size - offset;
+    return (if (limit != 0 && limit < there) limit else there) / sectorSize as u64;
+}
+
+/// Safety: `f` is live.
+unsafe fn sizeOf(f: *mut file) -> u64 => Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).size;
+
+/// "loop" and the number.
+fn nameOf(i: usize) -> [u8; 16] {
+    var name = [0u8; 16];
+    var w = TextWriter.create(mut name[..]);
+    w.text("loop");
+    w.decimal(i as u64);
+    return name;
+}
+
+/// The number that `name` is, or -1. "loop7", not "loop07" and not "loop7p1".
+/// Safety: `name` is NUL-terminated.
+@export("loop_index")
+unsafe fn indexOf(name: *CChar) -> i32 {
+    for (i in 0..LOOPS) {
+        var one = nameOf(i);
+        if (strcmp(borrow mut one as *mut [u8; 16] as *CChar, name) == 0) {
+            return truncate<i32>(i);
+        }
+    }
+    return -1;
+}
+
+/// What a disk is to be made of.
+struct Wish {
+    offset: u64;
+    limit: u64;
+    sectorSize: u32;
+    flags: u32;
+    label: [u8; 64];
+}
+
+/// The file `f` as a disk under the number `wanted`, or under the first free one if that is negative: its number, or
+/// a negative errno. The disk holds the file open; the caller keeps its own reference.
+/// Safety: `f` is live; no lock held.
+unsafe fn attach(wanted: i32, f: *mut file, wish: borrow Wish) -> i32 {
+    let mode = Ptr.toBorrow(f as *file).flags.load() & COSMO_O_ACCMODE;
+    if (Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind != VNODE_REG || mode == COSMO_O_WRONLY) {
+        return -EINVAL;
+    }
+    let ss = wish.sectorSize;
+    if (ss < 512 || ss > 4096 || (ss & (ss - 1)) != 0 || wish.offset % 512 != 0) {
+        return -EINVAL;
+    }
+    let sectors = sectorsOf(sizeOf(f), wish.offset, wish.limit, ss);
+    if (sectors == 0 || wanted >= truncate<i32>(LOOPS)) {
+        return -EINVAL; // nothing in it to be a disk
+    }
+    let l = kmalloc(layoutOf<Loop>().size, KMEM_ZERO) as *mut Loop;
+    if (l.isNull()) {
+        return -ENOMEM;
+    }
+    let x = Ptr.toBorrowMut(l);
+    spinlock_init(borrow mut x.lock as *mut spinlock_t, "loop-queue\0".ptr as *CChar);
+    List.init(queueOf(l));
+    waitqueue_init(wqOf(l), "loop\0".ptr as *CChar);
+    x.file = f;
+    x.offset.store(wish.offset);
+    x.limit.store(wish.limit);
+    let readOnly = (wish.flags & LO_READ_ONLY) != 0 || mode == COSMO_O_RDONLY;
+    x.flags.store((wish.flags & LO_SETTABLE) | (if (readOnly) LO_READ_ONLY else 0));
+    x.label = wish.label;
+    x.label[NAME - 1] = 0;
+    x.bd.ops = borrow OPS as *blkdev_ops;
+    x.bd.priv = l as *mut void;
+    x.bd.sector_size = ss;
+    x.bd.capacity = sectors;
+    x.bd.max_sectors = MAX_BYTES / ss;
+    x.bd.max_segments = MAX_SEGMENTS;
+    x.bd.read_only = readOnly;
+    x.bd.timeout_ns = NEVER; // the file's own disk has its own patience
+
+    take();
+    var i: usize = if (wanted >= 0) truncate<usize>(wanted) else 0;
+    if (wanted < 0) {
+        while (i < LOOPS && !isFree(i)) {
+            i += 1;
+        }
+    }
+    var rc: i32 = 0;
+    if (i == LOOPS) {
+        rc = -ENOSPC;
+    } else if (!isFree(i)) {
+        rc = -EBUSY;
+    } else {
+        x.worker = thread_create(work, l as *mut void, "loop\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+        rc = if (x.worker.isNull()) -ENOMEM else 0;
+    }
+    if (rc == 0) {
+        file_get(f); // before anybody can ask the disk for anything
+        var name = nameOf(i);
+        rc = blk_register_named(diskOf(l), borrow mut name as *mut [u8; 16] as *CChar);
+        if (rc == 0) {
+            let s = Ptr.toBorrowMut(slot(i));
+            s.disk = l;
+            s.node = true;
+        }
+    }
+    give();
+    if (rc != 0) {
+        if (!x.worker.isNull()) {
+            end(l);
+            file_put(f);
+        }
+        kfree(l as *mut void);
+        return rc;
+    }
+    if ((wish.flags & LO_PARTSCAN) != 0) {
+        let bd = hold(i);
+        if (!bd.isNull()) {
+            let _ = blk_part_scan(bd, 0 as *mut u32);
+            blkdev_put(bd);
+        }
+    }
+    disk_nodes_settle(); // the caller goes on to use it
+    return truncate<i32>(i);
+}
+
+/// The thread serves what it still has, and ends.
+/// Safety: nothing new can come; `l`'s thread was made.
+unsafe fn end(l: *mut Loop) {
+    let x = Ptr.toBorrow(l as *Loop);
+    x.stop.store(1);
+    let _ = waitqueue_wake_all(wqOf(l));
+    let _ = thread_join(x.worker);
+}
+
+/// Number `i`'s disk, referenced; null if it is none now.
+/// Safety: no lock of this file's held.
+unsafe fn hold(i: usize) -> *mut blkdev {
+    take();
+    let l = diskAt(i);
+    let bd = if (l.isNull()) 0 as *mut blkdev else diskOf(l);
+    if (!bd.isNull()) {
+        blkdev_get(bd);
+    }
+    give();
+    return bd;
+}
+
+/// Take number `i`'s disk away. One that is in use -- mounted, swapped to, or open in more than `mine` files -- goes
+/// when it no longer is, as on Linux; with `idle` one that is not to go by itself stays.
+/// Safety: no lock held.
+unsafe fn detach(i: usize, mine: u32, idle: bool) -> i32 {
+    take();
+    let s = Ptr.toBorrowMut(slot(i));
+    let l = s.disk;
+    if (l.isNull()) {
+        give();
+        return -ENXIO;
+    }
+    let flags = Ptr.toBorrow(l as *Loop).flags.load();
+    if (idle && (flags & LO_AUTOCLEAR) == 0) {
+        give();
+        return 0;
+    }
+    if (s.opens > mine || vfs_bdev_mounted(diskOf(l) as *blkdev)) {
+        Ptr.toBorrow(l as *Loop).flags.store(flags | LO_AUTOCLEAR);
+        give();
+        return 0;
+    }
+    s.disk = 0 as *mut Loop;
+    s.moving = true;
+    give();
+
+    let f = Ptr.toBorrow(l as *Loop).file;
+    blk_unregister(diskOf(l));
+    end(l);
+    let rc = file_sync(f); // whoever takes the disk away has the file afterwards
+    take();
+    let after = Ptr.toBorrowMut(slot(i));
+    after.moving = false;
+    give();
+    file_put(f);
+    blkdev_put(diskOf(l)); // the last, unless somebody has it open still
+    disk_nodes_settle();
+    return if (idle) 0 else rc;
+}
+
+/// A disk that something was mounted on, or that somebody had open, may be one that goes when nobody uses it.
+/// Safety: `bd` is live; no lock held.
+@export("loop_unused")
+unsafe fn unused(bd: *mut blkdev) {
+    if (Ptr.toBorrow(bd as *blkdev).ops == borrow OPS as *blkdev_ops) {
+        let i = indexOf(borrow Ptr.toBorrow(bd as *blkdev).name as *[u8; 16] as *CChar);
+        if (i >= 0) {
+            let _ = detach(truncate<usize>(i), 0, true);
+        }
+    }
+}
+
+/// Number `i`'s file in /dev was opened, or closed.
+/// Safety: `i` < LOOPS; no lock held.
+@export("loop_opened")
+unsafe fn opened(i: u32, now: bool) {
+    take();
+    let s = Ptr.toBorrowMut(slot(i as usize));
+    s.opens = if (now) s.opens + 1 else s.opens - 1;
+    give();
+    if (!now) {
+        let _ = detach(i as usize, 0, true);
+    }
+}
+
+/// Number `i`'s name into `out` (16 bytes) if it keeps a file in /dev, disk or no disk, and "" if it does not; false
+/// past the last number.
+/// Safety: `out` holds 16 bytes; no lock held.
+@export("loop_name")
+unsafe fn keptName(i: u32, out: *mut CChar) -> bool {
+    if (i as usize >= LOOPS) {
+        return false;
+    }
+    take();
+    let has = Ptr.toBorrow(slot(i as usize) as *Slot).node;
+    give();
+    let name = if (has) nameOf(i as usize) else [0u8; 16];
+    let _ = memcpy(out as *mut void, borrow name as *[u8; 16] as *void, 16);
+    return true;
+}
+
+/// The first number that is no disk, whose file in /dev there is when this returns.
+/// Safety: no lock held.
+unsafe fn free1() -> i32 {
+    take();
+    var i: usize = 0;
+    while (i < LOOPS && !isFree(i)) {
+        i += 1;
+    }
+    var made = false;
+    if (i < LOOPS) {
+        let s = Ptr.toBorrowMut(slot(i));
+        made = !s.node;
+        s.node = true;
+    }
+    give();
+    if (made) {
+        disk_nodes_settle();
+    }
+    return if (i < LOOPS) truncate<i32>(i) else -ENOSPC;
+}
+
+// ---- the requests ----
+
+/// The regular file behind the caller's descriptor, referenced.
+/// Safety: in a process's thread.
+unsafe fn fileOf(fd: i32) -> *mut file {
+    let p = Ptr.toBorrowMut(process_current());
+    let obj = handle_lookup(borrow mut p.handles as *mut handle_table, fd, 0);
+    if (obj.isNull()) {
+        return 0 as *mut file;
+    }
+    let f = file_from_kobject(obj);
+    if (f.isNull()) {
+        kobject_put(obj);
+    }
+    return f;
+}
+
+/// Safety: `at` is the first of INFO_WORDS words.
+unsafe fn wishOf(at: *u64, sectorSize: u32) -> Wish {
+    let w = Slice.fromRaw(at, INFO_WORDS);
+    var wish = Wish {
+        offset: w[I_OFFSET],
+        limit: w[I_LIMIT],
+        sectorSize: if (sectorSize != 0) sectorSize else 512,
+        flags: truncate<u32>(w[I_FLAGS] >> 32),
+        label: [0; 64],
+    };
+    let _ = memcpy(borrow mut wish.label as *mut [u8; 64] as *mut void, at.add(I_NAME) as *void, NAME);
+    return wish;
+}
+
+/// SET_FD and CONFIGURE.
+/// Safety: in a process's thread.
+unsafe fn attachFd(i: usize, fd: i32, wish: borrow Wish) -> i64 {
+    let f = fileOf(fd);
+    if (f.isNull()) {
+        return -EBADF as i64;
+    }
+    let rc = attach(truncate<i32>(i), f, wish);
+    file_put(f);
+    return if (rc < 0) rc as i64 else 0;
+}
+
+/// GET_STATUS64.
+/// Safety: `arg` is the caller's address.
+unsafe fn status(i: usize, arg: u64) -> i64 {
+    var w = [0u64; INFO_WORDS];
+    take();
+    let l = diskAt(i);
+    if (!l.isNull()) {
+        let x = Ptr.toBorrow(l as *Loop);
+        let vn = Ptr.toBorrow(Ptr.toBorrow(x.file as *file).vn as *vnode);
+        w[I_DEVICE] = Ptr.toBorrow(vn.mnt as *mount).id;
+        w[I_INODE] = vn.ino;
+        w[I_OFFSET] = x.offset.load();
+        w[I_LIMIT] = x.limit.load();
+        w[I_NUMBER] = i as u64;
+        w[I_FLAGS] = x.flags.load() as u64 << 32;
+        let _ = memcpy(
+            (borrow mut w as *mut [u64; INFO_WORDS] as *mut u64).add(I_NAME) as *mut void,
+            borrow x.label as *[u8; 64] as *void, NAME,
+        );
+    }
+    give();
+    if (l.isNull()) {
+        return -ENXIO as i64;
+    }
+    return if (copy_to_user(arg, borrow w as *[u64; INFO_WORDS] as *void, INFO_BYTES) != 0) -EFAULT as i64 else 0;
+}
+
+/// SET_STATUS64 (`wish` whole) and SET_CAPACITY (`wish` with a sector size of 0: only the size is looked at again).
+/// What a mounted disk is does not change under it.
+/// Safety: no lock held.
+unsafe fn change(i: usize, wish: borrow Wish) -> i64 {
+    take();
+    let l = diskAt(i);
+    if (l.isNull()) {
+        give();
+        return -ENXIO as i64;
+    }
+    let x = Ptr.toBorrowMut(l);
+    let again = wish.sectorSize == 0;
+    let offset = if (again) x.offset.load() else wish.offset;
+    let limit = if (again) x.limit.load() else wish.limit;
+    let sectors = sectorsOf(sizeOf(x.file), offset, limit, x.bd.sector_size);
+    var rc: i32 = 0;
+    if (sectors == 0 || offset % 512 != 0) {
+        rc = -EINVAL;
+    } else if (sectors != x.bd.capacity || offset != x.offset.load()) {
+        if (vfs_bdev_mounted(diskOf(l) as *blkdev)) {
+            rc = -EBUSY;
+        } else {
+            x.offset.store(offset);
+            x.bd.capacity = sectors;
+        }
+    }
+    if (rc == 0) {
+        x.limit.store(limit);
+        if (!again) {
+            x.flags.store((x.flags.load() & LO_READ_ONLY) | (wish.flags & LO_SETTABLE));
+            x.label = wish.label;
+            x.label[NAME - 1] = 0;
+        }
+    }
+    give();
+    if (rc != 0) {
+        return rc as i64;
+    }
+    if (!again && (wish.flags & LO_PARTSCAN) != 0) {
+        let bd = hold(i);
+        if (!bd.isNull()) {
+            let _ = blk_part_scan(bd, 0 as *mut u32);
+            blkdev_put(bd);
+        }
+    }
+    disk_nodes_settle();
+    return 0;
+}
+
+/// linux/loop.h's requests of /dev/loop<i>; -ENOTTY for what is none of them. A file attached through a descriptor that
+/// only reads makes a disk that is only read.
+/// Safety: in a process's thread, which has the file open; `arg` is what it gave.
+@export("loop_request")
+unsafe fn request(i: u32, req: u32, arg: u64, readOnly: bool) -> i64 {
+    let n = i as usize;
+    let first = if (readOnly) LO_READ_ONLY else 0;
+    if (req == LOOP_CLR_FD) {
+        return detach(n, 1, false) as i64;
+    } else if (req == LOOP_GET_STATUS64) {
+        return status(n, arg);
+    } else if (req == LOOP_SET_FD) {
+        let plain = Wish { offset: 0, limit: 0, sectorSize: 512, flags: first, label: [0; 64] };
+        return attachFd(n, truncate<i32>(truncate<u32>(arg)), borrow plain);
+    } else if (req == LOOP_SET_CAPACITY) {
+        let same = Wish { offset: 0, limit: 0, sectorSize: 0, flags: 0, label: [0; 64] };
+        return change(n, borrow same);
+    } else if (req == LOOP_SET_DIRECT_IO) {
+        return if (arg == 0) 0 else -EINVAL as i64;
+    } else if (req != LOOP_SET_STATUS64 && req != LOOP_CONFIGURE) {
+        return -ENOTTY as i64;
+    }
+    var w = [0u64; CONFIG_WORDS];
+    let at = borrow mut w as *mut [u64; CONFIG_WORDS] as *mut u64;
+    let whole = req == LOOP_CONFIGURE;
+    if (copy_from_user(at as *mut void, arg, if (whole) CONFIG_BYTES else INFO_BYTES) != 0) {
+        return -EFAULT as i64;
+    }
+    if (!whole) {
+        let wish = wishOf(at as *u64, 512);
+        return change(n, borrow wish);
+    }
+    var wish = wishOf(at.add(1) as *u64, truncate<u32>(w[0] >> 32));
+    wish.flags = wish.flags | first;
+    return attachFd(n, truncate<i32>(truncate<u32>(w[0] & 0xFFFFFFFF)), borrow wish);
+}
+
+/// /dev/loop-control's.
+/// Safety: in a process's thread.
+@callback
+unsafe fn control(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
+    let _ = vn;
+    let _ = f;
+    let number = truncate<i32>(truncate<u32>(arg));
+    if (req == LOOP_CTL_GET_FREE || (req == LOOP_CTL_ADD && number < 0)) {
+        return free1() as i64;
+    } else if (req != LOOP_CTL_ADD && req != LOOP_CTL_REMOVE) {
+        return -ENOTTY as i64;
+    }
+    if (number < 0 || number >= truncate<i32>(LOOPS)) {
+        return -EINVAL as i64;
+    }
+    take();
+    let s = Ptr.toBorrowMut(slot(truncate<usize>(number)));
+    var rc: i32 = 0;
+    if (req == LOOP_CTL_ADD) {
+        rc = if (s.node) -EEXIST else 0;
+        s.node = true;
+    } else if (!s.node) {
+        rc = -ENODEV;
+    } else if (!s.disk.isNull() || s.moving || s.opens != 0) {
+        rc = -EBUSY;
+    } else {
+        s.node = false;
+    }
+    give();
+    if (rc != 0) {
+        return rc as i64;
+    }
+    disk_nodes_settle();
+    return number as i64;
+}
+
+/// Safety: called once, at boot, after /dev is mounted.
+@export("loop_init")
+unsafe fn init() {
+    mutex_init(borrow mut LOCK as *mut mutex, "loop\0".ptr as *CChar);
+    let rc = ramfs_mkchr(
+        "/dev/loop-control\0".ptr as *CChar, 0x180, borrow CONTROL as *chrdev_ops, 0 as *mut void, 0 as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        klog(truncate<u32>(KLOG_ERROR), "loop: no /dev/loop-control: %d\n\0".ptr as *CChar, rc);
+    }
+}

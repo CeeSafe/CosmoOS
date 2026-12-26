@@ -486,6 +486,24 @@ if lsblk | grep -q '^nvme0n1 '; then
 else
     echo "BBTEST: note blkid-label, mount-cosmofs, lsblk-mounted, mount-twice, mkfs-busy: no nvme0n1 here; not run"
 fi
+# A file as a disk (docs/kernel-services/vfs/design.md, "Files as disks"): attached by hand, a filesystem made in it;
+# then mounted as a file, its type found out, and nothing left of the disk when it is unmounted.
+dd if=/dev/zero of=disk.img bs=1M count=16 2> /dev/null
+ld=$(losetup -f)
+losetup $ld $T/disk.img && mkfs.cosmofs -L infile $ld > /dev/null && mount -t cosmofs $ld m4 && echo inside > m4/f
+expect losetup-show "$ld: 0 $T/disk.img" "$(losetup $ld)"
+expect losetup-blkid 1 "$(blkid $ld | grep -c "^$ld: LABEL=\"infile\" UUID=\"[0-9a-f-]*\" TYPE=\"cosmofs\"$")"
+expect losetup-mounted "7 1" "$(awk -v d=${ld#/dev/} '$4 == d { print $1 }' /proc/partitions) $(lsblk | grep -c "^${ld#/dev/} .* disk $T/m4$")"
+umount m4
+losetup -d $ld
+expect losetup-off 1 "$(losetup $ld 2>&1 | grep -c 'No such device or address')"
+mount -o loop disk.img m4 && echo more >> m4/f
+expect mount-loop "inside more 1" "$(xargs < m4/f) $(grep -c "^/dev/loop[0-9]* $T/m4 cosmofs rw " /proc/mounts)"
+umount m4
+expect mount-loop-gone "" "$(losetup -a)$(grep loop /proc/partitions)"
+mount -o loop,ro disk.img m4
+expect mount-loop-ro "inside more 1" "$(xargs < m4/f) $( (echo x > m4/f) 2>&1 | grep -c 'Read-only file system')"
+umount m4
 expect lsblk-root-disk 1 "$(lsblk | grep -c '^NAME  *SIZE RO TYPE MOUNTPOINTS$')"
 
 cd /

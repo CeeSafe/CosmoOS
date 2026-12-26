@@ -1403,6 +1403,11 @@ unsafe fn swapOn(bd: *mut blkdev) -> i32 {
     if (d.sector_size as usize > PAGE) {
         return -EINVAL;
     }
+    if (d.name[0] == 108 && d.name[1] == 111 && d.name[2] == 111 && d.name[3] == 112) {
+        // "loop": a file as a disk (loopdev.cee). Its thread needs memory to write the file, and would wait for
+        // itself when memory is only to be had by writing to it.
+        return -EINVAL;
+    }
     let per = truncate<u32>(PAGE) / d.sector_size;
     let pages = d.capacity / per as u64;
     let first = pmm_alloc_pages(0, 0);

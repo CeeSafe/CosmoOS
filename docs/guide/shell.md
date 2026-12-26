@@ -119,7 +119,7 @@ The applets are `sh` (ash) and `[ addgroup adduser adjtimex arp awk
 base64 basename bunzip2 bzip2 cal cat chgrp chmod chown cksum clear cmp
 comm cp crond crontab cut date dd delgroup deluser df diff dirname du
 echo env expr false find fold free grep gunzip gzip head hexdump
-hostname id ifconfig install kill killall less ln logger ls md5sum mkdir
+hostname id ifconfig install kill killall less ln logger losetup ls md5sum mkdir
 mktemp more mv netstat nl nohup nslookup od paste patch pgrep pidof ping pkill
 poweroff printf ps pwd readlink realpath rev rm rmdir route sed seq
 setsid sha256sum sleep sort split stat strings stty su tac tail tar tee
@@ -172,6 +172,17 @@ owners, by number, so only root may read some of them.
 
 A disc has no partition: it is `/dev/sda` itself. Put it in before you plug the
 drive in. An ISO image that was written to a stick is mounted the same way.
+
+An image that is a file needs no disc and no stick:
+
+```text
+cosmo# mount -o loop debian.iso /mnt
+cosmo# losetup -f -P disk.img
+```
+
+The first mounts it. The second makes a disk of the image of a whole disk, with
+its partitions (`/dev/loop0p1`); `losetup -d /dev/loop0` when you have unmounted
+them.
 
 ## Swap
 

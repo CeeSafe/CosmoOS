@@ -658,7 +658,7 @@ unsigned vfs_mount_count(void);
 /* Create /dev/fsctl. Called once at boot, after the ramfs has /dev. */
 void fsctl_dev_init(void);
 /* /dev/blkctl: the operator's channel to block devices (uapi/cosmo/blkctl.h). */
-void disk_nodes_init(void); void disk_nodes_settle(void); uint32_t disk_nodes_minor(const char *name);   /* /dev/vda */
+void disk_nodes_init(void); void disk_nodes_settle(void); uint64_t disk_nodes_number(const char *name), disk_nodes_number_at(uint64_t ino);   /* /dev/vda */
 void blkctl_dev_init(void); void input_dev_init(void);   /* and /dev/input, /dev/display, PS/2 (input.cee) */
 
 /* Whether `bd`, the disk it is a partition of, or a partition of it is

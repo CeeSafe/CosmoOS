@@ -526,10 +526,13 @@ fn makedev(major: u32, minor: u32) -> u64 =>
     ((major & 0xFFFFF000) as u64) << 32 | ((major & 0xFFF) as u64) << 8 | ((minor & 0xFFFFFF00) as u64) << 12 |
         (minor & 0xFF) as u64;
 
-/// A disk's numbers: Linux's major for disks that have none of their own, and its node's inode number as far as a minor
-/// goes (disk_nodes_minor, which /sys and /proc/partitions ask, takes the same bits).
-const DISK_MAJOR: u32 = 259;
-const DISK_MINORS: u64 = 0xFFFFF;
+extern "C" {
+    /// disknodes.cee: a disk's major and minor by its node's inode, the major in the upper half.
+    fn disk_nodes_number_at(ino: u64) -> u64;
+}
+
+/// Safety: the call takes any number.
+fn diskNumber(ino: u64) -> u64 => unsafe { disk_nodes_number_at(ino) };
 
 /// A COSMO_DT_* as the S_IF* bits of a Linux mode; anything else is a regular file.
 fn modeType(kind: u32) -> u32 {
@@ -569,7 +572,8 @@ fn statFromNative(st: borrow cosmo_stat, out: borrow mut lx_stat, narrow: borrow
     out.st_uid = st.uid;
     out.st_gid = st.gid;
     if (st.kind == COSMO_DT_BLK) {
-        out.st_rdev = makedev(DISK_MAJOR, truncate<u32>(st.ino & DISK_MINORS)); // and no size, which is the ioctls' to tell
+        let number = diskNumber(st.ino);
+        out.st_rdev = makedev(truncate<u32>(number >> 32), truncate<u32>(number & 0xFFFFFFFF)); // no size: the ioctls tell it
     } else {
         out.st_size = truncate<i64>(st.size);
         out.st_blocks = truncate<i64>((st.size + 511) / 512);
@@ -596,8 +600,9 @@ fn statxFromNative(st: borrow cosmo_stat, out: borrow mut lx_statx) {
     out.stx_dev_minor = st.dev; // makedev(0, dev): what st_dev says
     out.stx_blksize = 4096;
     if (st.kind == COSMO_DT_BLK) {
-        out.stx_rdev_major = DISK_MAJOR;
-        out.stx_rdev_minor = truncate<u32>(st.ino & DISK_MINORS);
+        let number = diskNumber(st.ino);
+        out.stx_rdev_major = truncate<u32>(number >> 32);
+        out.stx_rdev_minor = truncate<u32>(number & 0xFFFFFFFF);
     } else {
         out.stx_size = st.size;
         out.stx_blocks = (st.size + 511) / 512;

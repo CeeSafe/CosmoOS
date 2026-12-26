@@ -715,6 +715,7 @@ LINUXTEST_MARKERS = [
     r"^lxext: circle ok$",
     r"^lxext: card ok$",
     r"^lxext: disc ok$",
+    r"^lxext: file ok$",
     r"^lxext: refused ok$",
     r"^lxext: ok$",
 ]

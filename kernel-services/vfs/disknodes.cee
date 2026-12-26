@@ -19,6 +19,16 @@ extern "C" {
     fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
 }
 
+// loopdev.cee: the numbers a file can be a disk under.
+@header("kernel/loopdev_types.h")
+extern "C" {
+    fn loop_init();
+    fn loop_index(name: *CChar) -> i32;
+    fn loop_name(i: u32, out: *mut CChar) -> bool;
+    fn loop_opened(i: u32, now: bool);
+    fn loop_request(i: u32, req: u32, arg: u64, readOnly: bool) -> i64;
+}
+
 @header(
     "kernel/blk.h", "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/log.h", "kernel/mutex.h", "kernel/part.h", "kernel/sched.h",
     "kernel/string.h", "kernel/thread.h", "kernel/uaccess.h", "kernel/vfs.h", "kernel/wait.h",
@@ -89,6 +99,7 @@ extern "C" {
     fn blk_on_change(told: extern "C" fn());
     fn blk_find(name: *CChar) -> *mut blkdev;
     fn blk_nth_name(i: u32, name: *mut CChar, bytes: *mut u64) -> bool;
+    fn blkdev_get(bd: *mut blkdev);
     fn blkdev_put(bd: *mut blkdev);
     fn blk_read(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *mut void) -> i32;
     fn blk_write(bd: *mut blkdev, sector: u64, nsectors: u32, buf: *void) -> i32;
@@ -114,6 +125,7 @@ struct Disk {
     vn: *mut vnode;   // its node, null while there is no such disk
     seen: bool;       // this comparison found it
     minor: AtomicU32; // its node's number, 0 before it has had one
+    number: i32;      // which loop device it is; -1 for every other disk
 }
 
 /// The names, newest first. The thread adds; it alone uses `vn` and `seen`.
@@ -140,42 +152,78 @@ const MODE: u32 = 0x180;
 const PIECE: usize = 65536;
 const LOOK_NS: u64 = 60000000000; // the thread looks again by itself, should a change go untold
 const SETTLE_NS: u64 = 5000000000;
-/// st_rdev's and /proc/partitions' number is this node's inode, as much of it as Linux's minor holds.
+/// st_rdev's and /proc/partitions' number is this node's inode, as much of it as Linux's minor holds, under Linux's
+/// major for disks that have none of their own. Loop devices have one, and programs know them by it.
 const MINORS: u64 = 0xFFFFF;
+const DISK_MAJOR: u64 = 259;
+const LOOP_MAJOR: u64 = 7;
 
 // ---- an open disk ----
 
-/// Safety: `f` is an open file of a node.
-unsafe fn diskOf(f: *mut file) -> *mut blkdev => Ptr.toBorrow(f as *file).priv as *mut blkdev;
+/// Safety: `vn` is a node.
+unsafe fn recordAt(vn: *mut vnode) -> *mut Disk => ramfs_chr_priv(vn as *vnode) as *mut Disk;
+
+/// The disk an open file reaches, referenced: the one it opened; or, a loop device, whatever is that number now, which
+/// may be nothing (null).
+/// Safety: `f` is an open file of the node `vn`.
+unsafe fn holdDisk(vn: *mut vnode, f: *mut file) -> *mut blkdev {
+    let bd = Ptr.toBorrow(f as *file).priv as *mut blkdev;
+    if (bd.isNull()) {
+        return blk_find(nameOf(recordAt(vn)));
+    }
+    blkdev_get(bd);
+    return bd;
+}
 
 /// Safety: `vn` is a node; `f` is the file being opened.
 @callback
 unsafe fn openDisk(vn: *mut vnode, f: *mut file) -> i32 {
-    let name = nameOf(ramfs_chr_priv(vn as *vnode) as *mut Disk);
+    let name = nameOf(recordAt(vn));
+    let number = Ptr.toBorrow(recordAt(vn) as *Disk).number;
     if (!cred_use(PRIV_SYS_ADMIN, "open the disk\0".ptr as *CChar, name)) {
         return -EPERM; // the mode says it too; chmod does not take this one away
     }
     let bd = blk_find(name);
-    if (bd.isNull()) {
+    if (bd.isNull() && number < 0) {
         return -ENXIO;
     }
     let o = Ptr.toBorrowMut(f);
-    if ((o.flags.load() & COSMO_O_ACCMODE) != COSMO_O_RDONLY && Ptr.toBorrow(bd as *blkdev).read_only) {
+    if ((o.flags.load() & COSMO_O_ACCMODE) != COSMO_O_RDONLY && !bd.isNull() &&
+        Ptr.toBorrow(bd as *blkdev).read_only) {
         blkdev_put(bd);
         return -EROFS;
     }
-    o.priv = bd as *mut void;
+    if (number < 0) {
+        o.priv = bd as *mut void;
+        return 0;
+    }
+    // The file that asks a loop device to become a disk is open before it is one, and afterwards reads it.
+    if (!bd.isNull()) {
+        blkdev_put(bd);
+    }
+    loop_opened(truncate<u32>(number), true);
     return 0;
 }
 
 /// Safety: `f` is a file of a node, closed for the last time.
 @callback
 unsafe fn closeDisk(vn: *mut vnode, f: *mut file) {
-    let _ = vn;
+    let number = Ptr.toBorrow(recordAt(vn) as *Disk).number;
+    if (number >= 0) {
+        loop_opened(truncate<u32>(number), false);
+        return;
+    }
     let o = Ptr.toBorrowMut(f);
     if (!o.priv.isNull()) {
         blkdev_put(o.priv as *mut blkdev);
         o.priv = 0 as *mut void;
+    }
+}
+
+/// Safety: `bd` is null or a reference of the caller's, which it gives up.
+unsafe fn letGo(bd: *mut blkdev) {
+    if (!bd.isNull()) {
+        blkdev_put(bd);
     }
 }
 
@@ -214,15 +262,12 @@ unsafe fn within(bd: *mut blkdev, off: u64, len: usize) -> usize {
 /// Safety: `f` is an open file of a node; `buf` holds `len` bytes.
 @callback
 unsafe fn readDisk(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 {
-    let _ = vn;
-    let bd = diskOf(f);
-    let want = within(bd, off, len);
-    if (want == 0) {
-        return 0;
-    }
-    let bounce = kmalloc(PIECE, 0) as *mut u8;
+    let bd = holdDisk(vn, f);
+    let want = if (bd.isNull()) 0usize else within(bd, off, len);
+    let bounce = if (want != 0) kmalloc(PIECE, 0) as *mut u8 else 0 as *mut u8;
     if (bounce.isNull()) {
-        return -ENOMEM as i64;
+        letGo(bd);
+        return if (want != 0) -ENOMEM as i64 else 0;
     }
     var done: usize = 0;
     var rc: i32 = 0;
@@ -236,22 +281,21 @@ unsafe fn readDisk(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: 
         done += p.bytes;
     }
     kfree(bounce as *mut void);
+    blkdev_put(bd);
     return if (done > 0) truncate<i64>(done) else rc as i64;
 }
 
 /// Safety: as readDisk.
 @callback
 unsafe fn writeDisk(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
-    let bd = diskOf(f);
-    let want = within(bd, off, len);
-    if (want == 0) {
-        return -ENOSPC as i64;
-    }
-    let bounce = kmalloc(PIECE, 0) as *mut u8;
+    let bd = holdDisk(vn, f);
+    let want = if (bd.isNull()) 0usize else within(bd, off, len);
+    let bounce = if (want != 0) kmalloc(PIECE, 0) as *mut u8 else 0 as *mut u8;
     if (bounce.isNull()) {
-        return -ENOMEM as i64;
+        letGo(bd);
+        return if (want != 0) -ENOMEM as i64 else -ENOSPC as i64;
     }
-    let lock = borrow mut Ptr.toBorrowMut(ramfs_chr_priv(vn as *vnode) as *mut Disk).lock as *mut mutex;
+    let lock = borrow mut Ptr.toBorrowMut(recordAt(vn)).lock as *mut mutex;
     var done: usize = 0;
     var rc: i32 = 0;
     while (done < want) {
@@ -273,6 +317,7 @@ unsafe fn writeDisk(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
         done += p.bytes;
     }
     kfree(bounce as *mut void);
+    blkdev_put(bd);
     return if (done > 0) truncate<i64>(done) else rc as i64;
 }
 
@@ -280,9 +325,9 @@ unsafe fn writeDisk(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
 /// Safety: `vn` is a node.
 @callback
 unsafe fn syncDisk(vn: *mut vnode) -> i32 {
-    let bd = blk_find(nameOf(ramfs_chr_priv(vn as *vnode) as *mut Disk));
+    let bd = blk_find(nameOf(recordAt(vn)));
     if (bd.isNull()) {
-        return -EIO;
+        return if (Ptr.toBorrow(recordAt(vn) as *Disk).number >= 0) 0 else -EIO;
     }
     let rc = blk_flush(bd);
     blkdev_put(bd);
@@ -296,12 +341,26 @@ unsafe fn answer(arg: u64, value: u64, size: usize) -> i64 {
     return if (copy_to_user(arg, borrow mut v as *mut u64 as *void, size) != 0) -EFAULT as i64 else 0;
 }
 
-/// Linux's requests of a block device (linux/fs.h, and fdisk's HDIO_GETGEO).
+/// Linux's requests of a block device (linux/fs.h, and fdisk's HDIO_GETGEO), and of a loop device (loopdev.cee).
 /// Safety: as answer; `f` is an open file of a node.
 @callback
 unsafe fn request(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
-    let _ = vn;
-    let bd = diskOf(f);
+    let number = Ptr.toBorrow(recordAt(vn) as *Disk).number;
+    if (number >= 0 && (req >> 8) == 0x4C) {
+        let mode = Ptr.toBorrow(f as *file).flags.load() & COSMO_O_ACCMODE;
+        return loop_request(truncate<u32>(number), req, arg, mode == COSMO_O_RDONLY);
+    }
+    let bd = holdDisk(vn, f);
+    if (bd.isNull()) { // a loop device that is no disk: of no size, and nothing more to say of it
+        return if (req == 0x80081272 || req == 0x1260) answer(arg, 0, 8) else -ENXIO as i64;
+    }
+    let rc = requestOf(bd, req, arg);
+    blkdev_put(bd);
+    return rc;
+}
+
+/// Safety: as answer; `bd` is live.
+unsafe fn requestOf(bd: *mut blkdev, req: u32, arg: u64) -> i64 {
     let b = Ptr.toBorrow(bd as *blkdev);
     let bytes = b.capacity.wrappingMul(b.sector_size as u64);
     if (req == 0x80081272) { // BLKGETSIZE64
@@ -359,6 +418,7 @@ unsafe fn recordOf(name: borrow [u8; 16]) -> *mut Disk {
         let r = Ptr.toBorrowMut(d);
         r.next = first();
         r.name = name;
+        r.number = loop_index(borrow r.name as *[u8; 16] as *CChar);
         mutex_init(borrow mut r.lock as *mut mutex, "disk-node\0".ptr as *CChar);
         DISKS.storeWith(d as usize, StoreOrdering.Release);
     }
@@ -367,6 +427,30 @@ unsafe fn recordOf(name: borrow [u8; 16]) -> *mut Disk {
 
 /// Safety: `d` is a record.
 unsafe fn nameOf(d: *mut Disk) -> *CChar => borrow Ptr.toBorrow(d as *Disk).name as *[u8; 16] as *CChar;
+
+/// `rec`, null for want of memory, is a disk of `size` bytes, and has its node.
+/// Safety: as compare.
+unsafe fn keep(rec: *mut Disk, size: u64) {
+    if (rec.isNull()) {
+        return;
+    }
+    let r = Ptr.toBorrowMut(rec);
+    r.seen = true;
+    if (r.vn.isNull() && ramfs_mkchr_at(
+        DEV, nameOf(rec), MODE, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, rec as *mut void,
+        borrow mut r.vn as *mut *mut vnode,
+    ) != 0) {
+        r.vn = 0 as *mut vnode;
+    }
+    if (!r.vn.isNull()) {
+        let v = Ptr.toBorrowMut(r.vn);
+        r.minor.store(truncate<u32>(v.ino & MINORS));
+        let lock = borrow mut v.lock as *mut mutex;
+        mutex_lock(lock);
+        v.size = size;
+        mutex_unlock(lock);
+    }
+}
 
 /// Every disk has its node and every node its disk. A name that something else has taken in /dev stays that.
 /// Safety: the thread's, or boot's before there is one.
@@ -383,26 +467,18 @@ unsafe fn compare() {
     // No disk is held here: one that was would look in use, to a scan of its partitions among others.
     while (blk_nth_name(i, borrow mut name as *mut [u8; 16] as *mut CChar, borrow mut size as *mut u64)) {
         i += 1;
-        let rec = recordOf(borrow name);
-        if (rec.isNull()) {
-            continue;
+        keep(recordOf(borrow name), size);
+    }
+    // A loop device's number that somebody asked for has its file while it is no disk too.
+    i = 0;
+    while (loop_name(i, borrow mut name as *mut [u8; 16] as *mut CChar)) {
+        if (name[0] != 0) {
+            let rec = recordOf(borrow name);
+            if (!rec.isNull() && !Ptr.toBorrow(rec as *Disk).seen) {
+                keep(rec, 0);
+            }
         }
-        let r = Ptr.toBorrowMut(rec);
-        r.seen = true;
-        if (r.vn.isNull() && ramfs_mkchr_at(
-            DEV, nameOf(rec), MODE, borrow mut OPS as *mut chrdev_ops as *chrdev_ops, rec as *mut void,
-            borrow mut r.vn as *mut *mut vnode,
-        ) != 0) {
-            r.vn = 0 as *mut vnode;
-        }
-        if (!r.vn.isNull()) {
-            let v = Ptr.toBorrowMut(r.vn);
-            r.minor.store(truncate<u32>(v.ino & MINORS));
-            let lock = borrow mut v.lock as *mut mutex;
-            mutex_lock(lock);
-            v.size = size;
-            mutex_unlock(lock);
-        }
+        i += 1;
     }
     d = first();
     while (!d.isNull()) {
@@ -459,19 +535,44 @@ unsafe fn settle() {
     let _ = wait_floor_until_timeout(wq, doneSince, borrow mut want as *mut u64 as *mut void, SETTLE_NS);
 }
 
-/// The minor number of the disk `name`, under Linux's major 259: what stat, /sys and /proc/partitions say. 0 for one
-/// without a node.
+/// Safety: `d` is a record.
+unsafe fn numbers(d: *mut Disk) -> u64 {
+    let r = Ptr.toBorrow(d as *Disk);
+    return if (r.number >= 0) LOOP_MAJOR << 32 | truncate<u32>(
+        r.number,
+    ) as u64 else DISK_MAJOR << 32 | r.minor.load() as u64;
+}
+
+/// The numbers that stat, /sys and /proc/partitions tell of the disk `name`: the major in the upper half, the minor
+/// in the lower. A minor of 0 for a disk without a node.
 /// Safety: `name` is NUL-terminated.
-@export("disk_nodes_minor")
-unsafe fn minor(name: *CChar) -> u32 {
+@export("disk_nodes_number")
+unsafe fn numberOf(name: *CChar) -> u64 {
     var d = first();
     while (!d.isNull()) {
         if (strcmp(nameOf(d), name) == 0) {
-            return Ptr.toBorrow(d as *Disk).minor.load();
+            return numbers(d);
         }
         d = Ptr.toBorrow(d as *Disk).next;
     }
-    return 0;
+    return DISK_MAJOR << 32;
+}
+
+/// The same for the node whose inode is `ino`.
+/// Safety: records are never let go.
+@export("disk_nodes_number_at")
+fn numberAt(ino: u64) -> u64 {
+    var d = first();
+    while (!d.isNull()) {
+        unsafe {
+            let r = Ptr.toBorrow(d as *Disk);
+            if (r.number >= 0 && r.minor.load() as u64 == (ino & MINORS)) {
+                return numbers(d);
+            }
+            d = r.next;
+        }
+    }
+    return DISK_MAJOR << 32 | (ino & MINORS);
 }
 
 /// Safety: called once, at boot, after /dev is mounted.
@@ -479,6 +580,7 @@ unsafe fn minor(name: *CChar) -> u32 {
 unsafe fn init() {
     let wq = borrow mut WQ as *mut waitqueue;
     waitqueue_init(wq, "devnodes\0".ptr as *CChar);
+    loop_init();
     let rc = vfs_lookup(0 as *mut vnode, "/dev\0".ptr as *CChar, borrow mut DEV as *mut *mut vnode);
     if (rc == 0) {
         compare();

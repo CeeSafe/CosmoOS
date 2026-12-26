@@ -5027,6 +5027,12 @@ See the [history index](README.md).
     again (`make test-selfhost`, stage `make`); a project and zlib with the package
     (`make test-ports`, step m). A part of roadmap 1.2's A2.
   - Report: `docs/audit/2026-12-24-make-package-report.md`.
+- **Files as disks** (2026-12-24, `loop-devices`):
+  - Loop devices (`loopdev.cee`): `/dev/loop-control`, `/dev/loop0` and on, by Linux's
+    requests; `mount -o loop` and `losetup` are BusyBox's.
+  - `test_loopdev`; `lxext`, "file"; `test-busybox`.
+  - Backlog VFS-15 closed.
+  - Report: `docs/audit/2026-12-24-loop-devices-report.md`.
 - **Signals and domains** (2026-12-24, `domain-signals`):
   - A Linux program confined to a process domain finds no process outside it to signal, as
     a native one already did: `ESRCH`.

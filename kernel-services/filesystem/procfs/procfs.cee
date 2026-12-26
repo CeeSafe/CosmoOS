@@ -151,7 +151,7 @@ extern "C" {
     fn vm_swap_totals(out: *mut u64);
     fn blk_nth(i: u32) -> *mut blkdev;
     fn blkdev_put(bd: *mut blkdev);
-    fn disk_nodes_minor(name: *CChar) -> u32;
+    fn disk_nodes_number(name: *CChar) -> u64;
     fn vm_swap_nth(i: u32, name: *mut u8, total: *mut u64, used: *mut u64) -> bool;
     fn process_space_usage(p: *mut process, pages: *mut u64) -> bool;
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
@@ -1036,8 +1036,10 @@ unsafe fn renderPartitions(out: SliceMut<u8>) -> i32 {
             break;
         }
         let b = Ptr.toBorrow(bd as *blkdev);
-        w.text(" 259 ");
-        padded(mut w, disk_nodes_minor(borrow b.name as *[u8; 16] as *CChar) as u64, 8);
+        let number = disk_nodes_number(borrow b.name as *[u8; 16] as *CChar);
+        padded(mut w, number >> 32, 4);
+        w.byte(32);
+        padded(mut w, number & 0xFFFFFFFF, 8);
         w.byte(32);
         padded(mut w, b.capacity.wrappingMul((b.sector_size / 512) as u64) / 2, 10);
         w.byte(32);
@@ -1243,7 +1245,8 @@ unsafe fn renderVersion(out: SliceMut<u8>) -> i32 {
 
 /// What mount(2) takes, as Linux lists it: what `mount` tries in turn on a device whose type it was not told, after
 /// those that take none. bootfs.cee registers them.
-const FILESYSTEMS: StringView = "nodev\tproc\nnodev\tramfs\n\tcosmofs\n\tvfat\n\texfat\n\text4\n\text3\n\text2\n\tiso9660\n";
+const FILESYSTEMS: StringView =
+    "nodev\tproc\nnodev\tramfs\n\tcosmofs\n\tvfat\n\texfat\n\text4\n\text3\n\text2\n\tiso9660\n";
 
 /// A block per online CPU: its index, then the architecture's lines (arch_cpu_info, the boot CPU's identification),
 /// then a blank line.

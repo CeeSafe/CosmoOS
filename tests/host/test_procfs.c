@@ -335,7 +335,7 @@ struct blkdev *blk_nth(unsigned i)
     blkdev_get(&g_blk[i]);
     return &g_blk[i];
 }
-uint32_t disk_nodes_minor(const char *name) { return name[0] == 'n' ? 1048575 : name[3] ? 21 : 20; }
+uint64_t disk_nodes_number(const char *name) { return 259ull << 32 | (name[0] == 'n' ? 1048575 : name[3] ? 21 : 20); }
 
 /* Two disks of swap, the second half full. */
 void vm_swap_totals(uint64_t *out)

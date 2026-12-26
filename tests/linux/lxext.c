@@ -6,6 +6,7 @@
  *   circle   directories that contain themselves
  *   card     an exFAT volume, as large memory cards have
  *   disc     ISO 9660 volumes, whose type mount(8) finds out too
+ *   file     a disc's image in a file, mounted from there; and a file written to as a disk
  *   drive    a disc in a drive on USB, where the machine has one
  *   refused  every way to write to one, and a damaged one
  */
@@ -17,7 +18,7 @@
 #include "iso_seeds.h"   /* tests/host/iso_images.py --seeds */
 
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, CHLD = 17, SIZE = 4 << 20, RW = 3, PRIVATE_ANON = 0x22 };
-enum { E_NOENT = 2, E_BUSY = 16, E_NODEV = 19, E_INVAL = 22, E_ROFS = 30 };
+enum { E_NOENT = 2, E_NXIO = 6, E_BUSY = 16, E_NODEV = 19, E_INVAL = 22, E_ROFS = 30 };
 
 static int g_failed;
 
@@ -227,6 +228,80 @@ static void disc(void)
     CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
 }
 
+static void copy_name(char *to, const char *from)
+{
+    while ((*to++ = *from++) != 0)
+        ;
+}
+
+/* linux/loop.h's struct loop_config. */
+struct loop {
+    uint32_t fd, block_size;
+    uint64_t device, inode, rdevice, offset, sizelimit;
+    uint32_t number, kind, key_size, flags;
+    char name[64], crypt[64], key[32];
+    uint64_t rest[10];
+};
+enum { CLR_FD = 0x4C01, GET_STATUS = 0x4C05, CONFIGURE = 0x4C0A, GET_FREE = 0x4C82, BY_ITSELF = 4 };
+
+/* The file `name` as a disk from `offset`; the open disk, whose path is in `path` then, or -errno. */
+static long as_disk(const char *name, long mode, uint64_t offset, uint32_t flags, char *path)
+{
+    static struct loop l;
+    long control = sc4(LX_openat, -100, "/dev/loop-control", RDWR, 0), n = sc3(LX_ioctl, control, GET_FREE, 0);
+    long fd = sc4(LX_openat, -100, name, mode, 0), disk;
+    if (n < 0 || n > 9 || fd < 0)
+        return -1;
+    copy_name(path, "/dev/loop0");
+    path[9] = (char)('0' + n);
+    l = (struct loop){ .fd = (uint32_t)fd, .offset = offset, .flags = flags };
+    copy_name(l.name, name);
+    disk = sc4(LX_openat, -100, path, mode, 0);
+    long rc = disk < 0 ? disk : sc3(LX_ioctl, disk, CONFIGURE, &l);
+    sc1(LX_close, fd);
+    sc1(LX_close, control);
+    return rc < 0 ? rc : disk;
+}
+
+static void file(void)
+{
+    static uint8_t b[1024];
+    static struct loop l;
+    static struct lx_stat st;
+    char path[16];
+    uint64_t size = 0;
+    long fd = sc4(LX_openat, -100, "/tmp/ext.iso", CREAT | WRONLY, 0600);
+    CHECK(fd >= 0 && volume(seed_tiny_deep, sizeof(seed_tiny_deep)));
+    for (long at = 0; at < SIZE; at += 65536)
+        CHECK(sc3(LX_write, fd, g_new + at, 65536) == 65536);
+    sc1(LX_close, fd);
+    /* Mounted, closed, unmounted: then it is no disk any more. */
+    long disk = as_disk("/tmp/ext.iso", RDONLY, 0, BY_ITSELF, path);
+    CHECK(disk >= 0 && sc3(LX_ioctl, disk, 0x80081272, &size) == 0 && size == SIZE);
+    CHECK(sc4(LX_newfstatat, -100, path, &st, 0) == 0 && st.st_rdev == (7u << 8 | (unsigned)(path[9] - '0')));
+    CHECK(sc5(LX_mount, path, "/tmp/ext", "iso9660", 1, 0) == 0);
+    sc1(LX_close, disk);
+    its_files();
+    CHECK(sc4(LX_openat, -100, path, RDWR, 0) == -E_ROFS);
+    CHECK(sc2(LX_umount2, "/tmp/ext", 0) == 0);
+    disk = sc4(LX_openat, -100, path, RDONLY, 0);
+    CHECK(disk >= 0 && sc3(LX_ioctl, disk, GET_STATUS, (char *)&l + 8) == -E_NXIO);
+    sc1(LX_close, disk);
+    /* From the middle, written to: the bytes are in the file, and the file keeps them when it is no disk. */
+    disk = as_disk("/tmp/ext.iso", RDWR, 4096, 0, path);
+    for (int i = 0; i < 1024; i++)
+        b[i] = (uint8_t)(i * 7);
+    CHECK(disk >= 0 && sc4(LX_pwrite64, disk, b, 1024, 700) == 1024 && sc1(LX_fsync, disk) == 0);
+    CHECK(sc3(LX_ioctl, disk, GET_STATUS, (char *)&l + 8) == 0 && l.offset == 4096 && l.number == (uint32_t)(path[9] - '0'));
+    CHECK(l.name[0] == '/' && l.name[11] == 'o' && l.name[12] == 0 && sc4(LX_pread64, disk, b, 1, SIZE - 4096) == 0);
+    CHECK(sc3(LX_ioctl, disk, CLR_FD, 0) == 0 && sc3(LX_ioctl, disk, CLR_FD, 0) == -E_NXIO);
+    sc1(LX_close, disk);
+    fd = sc4(LX_openat, -100, "/tmp/ext.iso", RDONLY, 0);
+    CHECK(sc4(LX_pread64, fd, b, 1024, 4096 + 700) == 1024 && b[0] == 0 && b[3] == 21 && b[1023] == (uint8_t)(1023 * 7));
+    sc1(LX_close, fd);
+    CHECK(sc3(LX_unlinkat, -100, "/tmp/ext.iso", 0) == 0);
+}
+
 static void drive(void)
 {
     CHECK(by_mount(g_drive));
@@ -264,6 +339,7 @@ int main(int argc, char **argv)
     part("circle", circle);
     part("card", card);
     part("disc", disc);
+    part("file", file);
     if (g_drive[0] != 0)
         part("drive", drive);
     part("refused", refused);

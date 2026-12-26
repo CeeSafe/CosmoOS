@@ -12,6 +12,10 @@
 
 #include <string.h>
 
+/* A disk's number, for lxconv.cee's st_rdev (kernel-services/vfs/disknodes.cee has it). */
+uint64_t disk_nodes_number_at(uint64_t ino);
+uint64_t disk_nodes_number_at(uint64_t ino) { return 259ull << 32 | (ino & 0xFFFFF); }
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     /* Socket addresses: the guest's bytes, every length up to the input. */
