@@ -36,6 +36,12 @@ On an x86-64 Linux machine, with the package's own program and with one that Tin
 from the same C: each made of CeeSafe's sources at `v0.95.69` the C that is in the
 archive, every file the same.
 
+`tools/tcc-write-errors-probe.py` has TinyCC write an object to a device that is always full, for each
+architecture: it fails and says why, and with `--old`, without the patch, it says nothing.
+
+TinyCC's own tests found that the first form of `atomic-n.patch` kept `stdatomic.h` from being
+included (`make test-selfhost` in CI). It names the fence in another way since, and they pass.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 311.4 s, ARM64 383.7 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

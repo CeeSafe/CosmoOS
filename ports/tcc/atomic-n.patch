@@ -61,7 +61,7 @@ them.
  extern bool __atomic_is_lock_free(size_t size, void *ptr);
 --- a/include/tccdefs.h
 +++ b/include/tccdefs.h
-@@ -340,4 +340,24 @@
+@@ -340,4 +340,25 @@
      __BUILTIN_EXTERN(parity, unsigned)
      #undef __BUILTIN_EXTERN
  
@@ -82,7 +82,8 @@ them.
 +        ({ __typeof__((void)0, *(p)) __val = (v); __atomic_compare_exchange((p), (e), &__val, (w), (s), (f)); })
 +    #define __atomic_test_and_set(p, o) (__atomic_exchange_n((unsigned char *)(p), 1, (o)) != 0)
 +    #define __atomic_clear(p, o) __atomic_store_n((unsigned char *)(p), 0, (o))
-+    void atomic_thread_fence(int);
-+    #define __atomic_thread_fence(o) atomic_thread_fence(o)
++    /* by another name: stdatomic.h declares it with a type of its own */
++    void __tcc_fence(int) __asm__("atomic_thread_fence");
++    #define __atomic_thread_fence(o) __tcc_fence(o)
 +
      #endif /* ndef __TCC_PP__ */
