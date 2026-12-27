@@ -125,6 +125,19 @@ def test_the_boot_deadline_still_applies_when_it_is_later():
     check(b.deadline == before, "a budget shorter than the boot's remaining time leaves its deadline alone")
 
 
+def test_a_missing_line_is_told_with_the_others():
+    """need() without a match: the last 150 lines it looked at are in the failure."""
+    text = "".join(f"line {i}\n" for i in range(200)) + "x root checked, 1 findings\n"
+    said = ""
+    try:
+        install_test.need(text, r"^root checked, (\d+) findings$", "the check")
+    except Fail as e:
+        said = str(e)
+    check(said.startswith("the check: no line matching ") and said.endswith("\n  | x root checked, 1 findings")
+          and "\n  | line 51\n" in said and "\n  | line 50\n" not in said, "a missing line's failure holds the last 150 lines")
+    check(install_test.need(text, r"root checked, (\d+) findings$", "the check").group(1) == "1", "a line that is there is found")
+
+
 if __name__ == "__main__":
     assert install_test.Boot.per_command
     for name, fn in sorted(globals().items()):

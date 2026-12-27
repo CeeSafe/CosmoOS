@@ -363,9 +363,11 @@ class Boot:
 
 
 def need(text, pattern, what):
+    """The match of `pattern`; without one, the failure shows what there was: a CI run's other files are hard to come
+    by, and a line can be missing, be another, or have something in front of it."""
     m = re.search(pattern, text, re.M)
     if not m:
-        raise Fail(f"{what}: no line matching {pattern!r}")
+        raise Fail(f"{what}: no line matching {pattern!r} in" + "".join(f"\n  | {ln}" for ln in text.splitlines()[-150:]))
     return m
 
 
