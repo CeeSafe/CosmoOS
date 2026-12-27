@@ -650,7 +650,7 @@ unsafe fn makeRoom() -> bool {
     let begun = clock_now_ns();
     while (!full().isNull()) {
         let p = Ptr.toBorrow(process_current() as *process);
-        if (ending(p) || clock_now_ns() - begun > 4 * DYING_NS || !endLargest(g)) {
+        if (ending(p) || clock_now_ns().saturatingSub(begun) > 4 * DYING_NS || !endLargest(g)) {
             return false;
         }
         thread_sleep_ns(5 * MS);
