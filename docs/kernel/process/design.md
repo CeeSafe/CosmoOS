@@ -219,20 +219,24 @@ interrupts; it calls `arch_user_enter(entry, sp)` which never returns.
 
 `process_exit(status)` (from `sys_exit`, from a fatal fault, or from a
 kill delivery point): set state EXITING and exit status under
-`process.lock`, then `thread_exit()` on the calling thread. `thread_put`
-of the last thread of a process (reaper context) calls
-`process_last_thread_gone()` → drop the address space, close the handle
-table and drop the working directory (so pipes deliver
-EOF now, not at reaping), reparent the children, state EXITED,
+`process.lock`. The last thread to leave waits for the reaper to release the
+others and then gives up what the process holds (`process_shed`): the
+address space, the handle table and the working directory (so pipes deliver
+EOF now, not at reaping). It does so on its own time and at its own
+priority: the pages of a large program take a while, and so does the last
+close of a file with much to write. Then `thread_exit()` on the calling
+thread. `thread_put` of the last thread of a process (reaper context) calls
+`process_last_thread_gone()` → reparent the children, state EXITED,
 `complete(&exited)`, log `process N ('name')
 exited with status S`; then either keep the table's reference as a
 zombie for the parent's `wait` or, with no parent, `kobject_put`. The
 process type's release destroys the address space (`vm_space_destroy`:
 unmap all regions with frames freed and shootdown, then
 `arch_mmu_context_destroy` frees the lower-half tables) and frees the
-struct. The reaper never runs on the dead process's CR3 because every
+struct. No one runs on the dead process's CR3: the last thread leaves it
+under `process.lock` as it takes the space from the process, and every
 switch activates the next thread's own space (kernel space for kernel
-threads).
+threads, and for a thread whose process has none).
 
 `process_wait_exit(process)` waits on `exited` and returns the status
 (kernel-internal; used by `kernel_main` for `init` and by the tests).
@@ -511,11 +515,11 @@ current process: only system calls reach it.
 
 ### exit, zombies, wait, reparenting
 
-`process_last_thread_gone` (reaper context) puts the address space (P34),
-closes the handle table and drops `cwd` (P40: a pipe whose writer exited
+The last thread puts the address space (P34), closes the handle table and
+drops `cwd` (P40: a pipe whose writer exited
 delivers EOF before the parent waits, and whoever has learnt of the exit
 finds the locks and ports free; the zombie keeps only identity and
-status). Then, under the table lock: set EXITED; detach every child under `p->lock`, then for each
+status). `process_last_thread_gone` (reaper context) does the rest: under the table lock: set EXITED; detach every child under `p->lock`, then for each
 child alone under its own lock hand it to init (`process_set_init`'s
 process, if RUNNING and not the exiting process; `parent_pid` becomes
 init's pid) or make it kernel-owned (`parent = NULL`, and an exited

@@ -49,7 +49,7 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
     /* Address space: a process's own tables, or the kernel's. Skipped
      * when unchanged so kernel-thread to kernel-thread switches do not
      * flush non-global entries needlessly. */
-    struct vm_space *space = next->proc ? next->proc->space : &kernel_space;
+    struct vm_space *space = next->proc && next->proc->space ? next->proc->space : &kernel_space;
     if ((read_cr3() & CR3_ADDR_MASK) != space->mmu.root) {   /* the PCID bits are not the table */
         struct percpu *pc = this_cpu();
         vm_space_switch(pc->cur_space, space);   /* maintains tlb_cpus around the CR3 write */

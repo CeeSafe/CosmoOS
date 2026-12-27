@@ -274,7 +274,9 @@ stack requires a TLB shootdown that waits for other CPUs with interrupts
 enabled, so it calls `thread_reap_later`; the reaper (`reaper_main`,
 priority `SCHED_PRIO_DEFAULT - 8`) performs the final `thread_put`. The
 `rq_link` is reused for the reap list. `thread_count()` therefore
-settles after `thread_join`. Check: review; tests use `threads_settle`.
+settles after `thread_join`. What a process holds is given up before, by its
+last thread (process P34), so what the reaper does is short. Check: review;
+tests use `threads_settle`.
 
 **S27. Balancing is a pull: a CPU moves work to its own queue and never
 away from it.** The CPU that decides is the CPU that receives, so the

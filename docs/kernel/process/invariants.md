@@ -665,10 +665,14 @@ a `CHECK` that returned before its put -- failed every test after it for
 the same pid, 19 in one boot. *Checked by*: `p33-once`.
 
 **P34. An exited process has no address space.** (The exit-space unit,
-`docs/audit/next-subsystem-exit-space.md`.) `process_last_thread_gone`
-tears the space down first -- before it takes the table lock, and before
-it publishes `EXITED`, the state `waitpid` reaps on -- having set
-`p->space` to `NULL` under `p->lock` (P38). Whoever learns that a process has exited (its waiter, its
+`docs/audit/next-subsystem-exit-space.md`.) The process's last thread
+tears the space down itself (`process_shed`), once the reaper has released
+the others, having set `p->space` to `NULL` under `p->lock` (P38) and gone
+over to the kernel's own tables, which a thread without a space runs on.
+That is before `process_last_thread_gone` publishes `EXITED`, the state
+`waitpid` reaps on. (Until 2026-12-24 the reaper did it: one thread, before
+every program, so a large program's end kept a processor from the rest for
+seconds, SMP-8.) Whoever learns that a process has exited (its waiter, its
 parent, `kill(pid, 0)`) learns it after the process's frames are free and
 its text no longer holds its program busy. It used to go only at
 release, when the last reference dropped: a program that waited for a
@@ -680,7 +684,9 @@ own, and `process_release` and `thread_clear_tid` accept `NULL`.
 *Checked by*: `exit-space-order` (a second reap hold, after the teardown
 and before `EXITED`: the program must be writable there and the child
 not yet reapable), and `elf-txtbsy`, whose write after the child's exit
-is now the semantics rather than a race.
+is now the semantics rather than a race; and `process-user`, after whose
+many programs the reaper has found no space to free
+(`process_late_sheds`; `tools/exit-sheds-probe.py`).
 
 **P35. A fork child starts as a copy of its caller and owns nothing of
 it.** Its space is a copy-on-write duplicate or, for vfork, the caller's
@@ -814,9 +820,9 @@ mutation), `../../marker` from outside the root fails.
 - P9 is enforced by construction and review only.
 
 **P40. Whoever learns that a process has exited finds its handles
-closed.** `process_last_thread_gone` closes the handle table and drops the
-working directory after the address space (P34) and before it publishes
-`EXITED`: the exited process's file locks are given up, its ports free and
+closed.** `process_shed` closes the handle table and drops the
+working directory after the address space (P34), before `EXITED` is
+published: the exited process's file locks are given up, its ports free and
 its pipes at their end when `waitpid` returns. It used to close them after:
 a parent that looked just then collected the child and went on while the
 child's files were still open (`locktest`: "an ended process kept its
