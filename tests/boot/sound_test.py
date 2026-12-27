@@ -12,7 +12,7 @@ sides (Goertzel's filter, at the tones played). It requires:
 
   a. the driver's line for the card;
   b. a WAV file of one second, 48000 Hz, stereo, 16 bits, a tone of its own on
-     each side, written with cat: both tones, for a second, on their own sides,
+     each side, written with dd: both tones, for a second, on their own sides,
      as loud as they were written, without a gap;
   c. one of 11025 Hz, mono, 8 bits, a rate the card does not have: its tone on
      both sides at the right pitch and for the right time;
@@ -52,6 +52,9 @@ T0 = time.monotonic()
 CARD_RATE = 48000
 PIECE = CARD_RATE // 50   # 20 ms
 LOUD = 12000
+# In writes of a third of a second. The card starts at the first one, and cat's hold a fiftieth: on a busy machine cat is
+# late with its second, and the gap that is heard then is the player's.
+PLAY = "dd bs=64k of=/dev/dsp if="
 
 
 def tone(freq, rate, n, amplitude=LOUD):
@@ -179,14 +182,14 @@ def main():
         results.append(f"a. {line.group(0)[8:]}")
         for name in files:
             need(b.status(f"wget -q -O /tmp/{name} http://10.0.2.2:{srv.server_port}/{name}", "got"), r"^got=0$", name)
-        need(b.status("cat /tmp/a.wav > /dev/dsp", "a"), r"^a=0$", "a.wav played")
+        need(b.status(f"{PLAY}/tmp/a.wav", "a"), r"^a=0$", "a.wav played")
         b.run("sleep 1")
-        need(b.status("cat /tmp/b.wav > /dev/dsp", "b"), r"^b=0$", "b.wav played")
+        need(b.status(f"{PLAY}/tmp/b.wav", "b"), r"^b=0$", "b.wav played")
         b.run("sleep 1")
-        need(b.status("cat /tmp/c.wav > /dev/dsp & sleep 0.2; cat /tmp/e.wav > /dev/dsp", "two"), r"^two=0$",
+        need(b.status(f"{PLAY}/tmp/c.wav & sleep 0.2; {PLAY}/tmp/e.wav", "two"), r"^two=0$",
              "a second program that plays beside the first")
         b.run("sleep 2")
-        need(b.status("cat /tmp/d.raw > /dev/dsp", "d"), r"^d=0$", "plain samples played")
+        need(b.status(f"{PLAY}/tmp/d.raw", "d"), r"^d=0$", "plain samples played")
         b.run("sleep 1")
         out = b.status("/boot/tests/linux/lxdsp", "lx")
         for part in ("requests", "play", "reset"):
@@ -202,13 +205,13 @@ def main():
         q.cmd("device_add", driver="usb-audio", id="speakers", bus="xhci0.0", audiodev="usbsnd")
         line = say(b, r"\[ INFO\] usb_audio: (\S+): /dev/dsp plays here$", "the speakers' line")
         results.append(f"h. {line.group(0)[8:]}")
-        need(b.status("cat /tmp/a.wav > /dev/dsp", "ua"), r"^ua=0$", "a.wav played on them")
+        need(b.status(f"{PLAY}/tmp/a.wav", "ua"), r"^ua=0$", "a.wav played on them")
         b.run("sleep 1")
-        need(b.status("cat /tmp/b.wav > /dev/dsp", "ub"), r"^ub=0$", "b.wav played on them")
+        need(b.status(f"{PLAY}/tmp/b.wav", "ub"), r"^ub=0$", "b.wav played on them")
         b.run("sleep 1")
         q.cmd("device_del", id="speakers")
         say(b, r"\[ INFO\] usb_audio: \S+ removed$", "the speakers' removal")
-        need(b.status("cat /tmp/d.raw > /dev/dsp", "ud"), r"^ud=0$", "d.raw played on the card again")
+        need(b.status(f"{PLAY}/tmp/d.raw", "ud"), r"^ud=0$", "d.raw played on the card again")
         b.run("sleep 1")
     except Fail as e:
         print(f"test-sound: FAIL: {e} (logs in {args.workdir})")

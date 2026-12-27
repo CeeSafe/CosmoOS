@@ -6,8 +6,12 @@
 
 A check of pull request 762 (`mirror test (aarch64)`) pulled a disk of a mirror and waited 30 seconds for the pool's line
 that says `MISSING`. What the machine said instead is lost: the test did not print it. Reading the pool showed the fault
-below, which fits what was seen. It is not proven to be that failure's cause: with the old code 41 disks were pulled
-under a writer on the development machine, 19 of them with a flush of a second under way, and each was `MISSING`.
+below, which fits what was seen. With the old code 41 disks were pulled under a writer on the development machine, 19 of
+them with a flush of a second under way, and each was `MISSING`.
+
+Later that day the same check failed once more, in a pull request without this fix. 42 more disks were then pulled with the
+old code on ARM64, their flushes taking up to 120 ms, as on a slow disk, and one of them was `FAULTED (-5)`. So this is the
+fault that the check saw.
 
 ## The fault
 
