@@ -220,6 +220,12 @@ unsafe fn isMine(slot: borrow Slot, t: borrow Timer) -> bool {
 unsafe fn isPending(slot: borrow Slot, t: borrow Timer) -> bool =>
     (slot.pending.read() >> truncate<u32>((t.sig - 1) as i64) & 1) != 0;
 
+/// Whether a signal of `t`'s waits in `slot` to be taken. A quiet timer has none, and its signal's number is whatever its
+/// program wrote there.
+/// Safety: as slotOf.
+unsafe fn waits(slot: borrow Slot, t: borrow Timer) -> bool =>
+    !t.quiet && !slot.pending.isNull() && isPending(slot, t) && isMine(slot, t);
+
 /// `t.expired` expiries to its signal: true when they are carried, false when another sender's instance is pending.
 /// Safety: `t` is a live timer whose set's lock is held, its process's free.
 unsafe fn deliver(t: borrow mut Timer) -> bool {
@@ -505,6 +511,14 @@ unsafe fn set(
     t.overrun = 0;
     t.before = 0;
     t.tries = 0;
+    // A signal of the old setting's that nobody has taken yet stays, and counts nothing of it, as the timer does.
+    let ps = spin_lock_irqsave(processLock(p));
+    let slot = slotOf(p, t);
+    if (waits(slot, t)) {
+        let i = Ptr.toBorrowMut(slot.info);
+        i.status = 0;
+    }
+    spin_unlock_irqrestore(processLock(p), ps);
     if (arm) {
         let now = read(t);
         let due = if (relative) now.saturatingAdd(at) else at;
@@ -544,9 +558,9 @@ unsafe fn overrunOf(p: *mut process, id: u32) -> i32 {
     let ps = spin_lock_irqsave(processLock(p));
     let slot = slotOf(p, t);
     // One that is still pending was not taken: the last taken is the one before it.
-    let waits = !slot.pending.isNull() && isPending(slot, t) && isMine(slot, t);
+    let still = waits(slot, t);
     spin_unlock_irqrestore(processLock(p), ps);
-    let n = if (waits) t.before else t.overrun;
+    let n = if (still) t.before else t.overrun;
     spin_unlock_irqrestore(lockOf(h.set), s);
     mutex_unlock(opOf(h.set));
     return truncate<i32>(n);

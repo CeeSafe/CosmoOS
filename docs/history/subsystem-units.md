@@ -5437,3 +5437,9 @@ See the [history index](README.md).
     kernel: `sched_wake` asserted that the thread was on a processor's queue.
   - `sched-wake-unstarted`, `tools/unstarted-wake-probe.py`.
   - Backlog SMP-11. Report: `docs/audit/2026-12-27-unstarted-wake-report.md`.
+- **A timer's overruns** (2026-12-27, `timer-overrun`):
+  - `timer_getoverrun` on a timer without a signal (`SIGEV_NONE`) stopped the kernel, whoever
+    called it. It is 0 now, as on Linux.
+  - A signal that waited while its timer was set anew kept the old setting's overruns.
+  - `lxtimer`, parts `overrun` and `read`. Backlog LX-50. Report:
+    `docs/audit/2026-12-27-timer-overrun-report.md`.

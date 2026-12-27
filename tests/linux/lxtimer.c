@@ -195,10 +195,13 @@ static void overrun(void)
     /* One signal, and in it every expiry it stands for but the first. */
     CHECK(i.overrun >= 10 && (uint64_t)i.overrun < took / (5 * MS));
     CHECK(wait_for(RT, &i, 5000) == RT);
+    nap(20); /* another signal waits, with more than one expiry in it */
     CHECK(set(t, 0, 0) == 0);
+    /* Set anew it counts from nothing, and so does what waits still. */
+    i.overrun = 0;
     while (wait_for(RT, &i, 0) == RT)
         ;
-    CHECK(sc1(NR_timer_getoverrun, t) == i.overrun);
+    CHECK(i.overrun == 0 && sc1(NR_timer_getoverrun, t) == 0);
     /* A very short interval costs no signal per expiry. */
     CHECK(set(t, 1, 100) == 0);
     nap(20);
@@ -280,7 +283,7 @@ static void read_back(void)
 {
     struct setting s = { { 1, 1 }, { 1, 1 } }, old;
     struct info i = { 0 };
-    int t = make(MONOTONIC, SIGNAL, RT, 0, 0), quiet = make(BOOTTIME, NONE, 0, 0, 0);
+    int t = make(MONOTONIC, SIGNAL, RT, 0, 0), quiet = make(BOOTTIME, NONE, 0, 0, 0), odd = make(BOOTTIME, NONE, 1000, 0, 0);
     CHECK(t >= 0 && quiet >= 0);
     CHECK(sc2(NR_timer_gettime, t, &s) == 0 && ns_of(s.first) == 0 && ns_of(s.every) == 0);
     CHECK(set(t, 10000 * MS, 7 * MS) == 0 && sc2(NR_timer_gettime, t, &s) == 0);
@@ -289,7 +292,8 @@ static void read_back(void)
     s = (struct setting){ { 0, 0 }, { 0, 0 } };
     CHECK(sc4(NR_timer_settime, t, 0, &s, &old) == 0 && ns_of(old.first) > 5000 * MS && ns_of(old.every) == 7 * MS);
     CHECK(sc2(NR_timer_gettime, t, &s) == 0 && ns_of(s.first) == 0);
-    /* No signal, and the time left runs all the same. */
+    /* No signal, whatever its number says, so no overruns; and the time left runs all the same. */
+    CHECK(sc1(NR_timer_getoverrun, quiet) == 0 && sc1(NR_timer_getoverrun, odd) == 0 && sc1(NR_timer_delete, odd) == 0);
     CHECK(set(quiet, 10 * MS, 0) == 0);
     nap(20);
     CHECK(sc2(NR_timer_gettime, quiet, &s) == 0 && ns_of(s.first) == 0);

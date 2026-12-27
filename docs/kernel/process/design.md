@@ -1144,7 +1144,8 @@ synchronously before it is freed.
   and tries again. So two timers on one signal, as a C library's
   `SIGEV_THREAD` has them, are both heard, in turn. Expiries that pass
   while the callback is late are overruns too: a timer of 100 ns costs no
-  interrupt per expiry.
+  interrupt per expiry. A timer that is set anew counts from nothing, and
+  so does a signal of its old setting's that waits still.
 - **A thread's signal** is routed under the lock that guards the thread
   list, to the thread that has the number then; with the thread gone the
   expiry is dropped.
