@@ -6748,21 +6748,23 @@ same day. The machine isolates page tables since that commit, but the NMI's way 
 `lockup-sample-irqoff` took and passed. The test plays an episode whose sample went unanswered
 again, three times at most; four in a row still fail it. Not run under Hyper-V since.
 
-## `user guide commands (linux, aarch64)`: a panic at an installed disk's first start, 2026-12-27
+## `user guide commands (linux, aarch64)`: the end of an installed disk's first start, 2026-12-27
 
 `run-guide: FAIL: session 'qemu-system-aarch64 ...' exited (35) waiting for the prompt after the
 session's start`, once, in CI on PR #748 at `8ce3d07c` (run 52102287557, job 161115317911): the
 release image, two CPUs, `shell.md`'s session, the first start of the disk that `installing.md` had
-just made. 35 is the kernel's own word for a panic. It came 7.4 s after QEMU began; in the other
-runs of that day the console asks for a password about then, so nothing says whether the kernel, init or
-`/etc/rc` ran at that moment. **Not explained** (backlog TEST-45): the job's log held none of what the
+just made. 35 is what the kernel leaves with after a panic, and also when init ends with a status that is
+not 0: on an installed disk that is the console's session (`/sbin/cosmo-console`) ending in an error, or init's own
+wait. It came 7.4 s after QEMU began; in the other runs of that day the console has asked for a
+password by then, and the test types it. **Not explained** (backlog TEST-45): the job's log held none of what the
 machine had said, and the re-run of the job passed.
 
 Tried here on the same tree, with the same firmware, sizes and devices: about 140 whole first starts,
 some 900 from a QEMU snapshot taken at the loader's banner (each with a kernel slide of its
-own), 90 of a debug kernel under the chaos migrator, and one with the kernel as high as the loader puts it.
-None panicked. The pull request changes `recvmsg` and the write-back of sparse files, and
+own), 90 of a debug kernel under the chaos migrator, some 500 more from a snapshot at the password's
+prompt, with the answers typed as the test types them (`run_guide.py`), and one with the kernel as high as the loader puts it.
+None ended. The pull request changes `recvmsg` and the write-back of sparse files, and
 nothing that points at either was seen.
 
 `run_guide.py` prints the last 30 lines of a session that ends, or stands still, before its prompt
-since, so the next sighting has the panic's text in the job's log.
+since, so the next sighting has the panic's text, or init's word on the session's status, in the job's log.

@@ -10,9 +10,9 @@ with the session's last 30 lines.
 
 ## Why
 
-CI's guide test on AArch64 failed once with status 35, a panic, at the first start of an installed disk. The job's
-log didn't have the panic. The [flakes' list](../testing/flakes.md) tells what was tried to see it again.
-The panic itself is not explained and not fixed here.
+CI's guide test on AArch64 failed once with status 35 at the first start of an installed disk: a panic, or init's
+end. The job's log didn't say which. The [flakes' list](../testing/flakes.md) tells what was tried to see it again.
+The end itself is not explained and not fixed here.
 
 `tests/boot/install_test.py` has done the same for its own machines since 2026-12-26.
 
