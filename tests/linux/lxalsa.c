@@ -134,7 +134,13 @@ static void card(void)
     CHECK(ask(c, PCM_NEXT, &dev) == 0 && dev == 0 && ask(c, PCM_NEXT, &dev) == 0 && dev == -1);
     sc1(NR_close_, c);
     long fd = pcm(NONBLOCK);
-    CHECK(fd >= 0 && ask(fd, PVERSION, &v) == 0 && v >> 16 == 2 && pcm(NONBLOCK) == -E_BUSY);
+    CHECK(fd >= 0 && ask(fd, PVERSION, &v) == 0 && v >> 16 == 2);
+    long more[8], n = 0;       /* eight programs at once */
+    while (n < 8 && (more[n] = pcm(NONBLOCK)) >= 0)
+        n++;
+    CHECK(n == 7 && more[7] == -E_BUSY);
+    while (n > 0)
+        sc1(NR_close_, more[--n]);
     CHECK(ask(fd, PREPARE, 0) == -E_BADFD);
     sc1(NR_close_, fd);
     if (!g_failed)
