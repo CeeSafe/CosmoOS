@@ -57,10 +57,11 @@ Nothing that runs outside the tests has changed.
   measurement fails both tests.
 - `tools/late-waiter-probe.py` lets each waiter come 60 ms late: the test passes, and the old one
   fails.
-@@CRASH@@
+- The crash test with a processor that takes locks without a pause and keeps the checker's own lock for 100 µs
+  longer each time (by hand): the old one ends in the other panic in 2 of 8 boots, the new one in none of 10.
 - Whole boots with four CPUs under QEMU on both architectures, beside CI, with the first of the
-  two corrections; `waitqueue` had failed in one of them. The second is proven by its probe. CI
-  boots both.
+  corrections; `waitqueue` had failed in one of them. The others are proven as above. CI
+  boots all three.
 - A release image, which builds the tests' files too, on both architectures.
 
 ## Gaps
