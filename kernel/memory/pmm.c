@@ -9,6 +9,7 @@
 #include <kernel/bootinfo.h>
 #include <kernel/bootmem.h>
 #include <kernel/log.h>
+#include <kernel/cgroup_types.h>
 #include <kernel/page.h>
 #include <kernel/panic.h>
 #include <kernel/pmm.h>
@@ -276,6 +277,10 @@ struct page *pmm_alloc_pages(unsigned order, unsigned flags)
         return NULL;
 
     poison_check(page, order);   /* before the zeroing, or the evidence is gone */
+    if ((flags & (PMM_FLAGS_CHARGE | PMM_FLAGS_CHARGE_FILE)) && !cgroup_page_charge(page, flags & PMM_FLAGS_CHARGE_FILE)) {
+        pmm_free_pages(page, order);
+        return NULL;
+    }
     if (flags & PMM_FLAGS_ZERO) {
         size_t bytes = PAGE_SIZE << order;
         KASSERT(phys_in_direct_map(page_to_phys(page) + bytes - 1));
@@ -317,6 +322,8 @@ void pmm_free_pages(struct page *page, unsigned order)
         panic("pmm: pfn %llu allocated order %u, freed as order %u",
               (unsigned long long)page_to_pfn(page), page->order, order);
 
+    if (page->group != 0)
+        cgroup_page_uncharge(page);
     page->refcount = 0;
     poison_fill(page, order, (uint64_t)(uintptr_t)__builtin_return_address(0));
 

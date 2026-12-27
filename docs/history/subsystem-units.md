@@ -5115,6 +5115,16 @@ See the [history index](README.md).
   - `lxns`; `test_domain`, `test_vfs`, `test_mountns`, `test_procfs`.
   - Backlog SEC-10 and VFS-5 narrowed, SEC-22 and SEC-23 opened.
   - Report: `docs/audit/2026-12-24-container-view-report.md`.
+- **A container's limits** (2026-12-24, `container-limits`):
+  - Control groups (`cgroup.cee`): memory by the frame, with swap and an end for the
+    largest; processor time by weight and by quota; the number of threads; stopping and
+    ending all of a group.
+  - Their files, Linux's `cgroup2` (`cgroupfs.cee`), on `/sys/fs/cgroup`;
+    `/proc/PID/cgroup`; `CLONE_NEWCGROUP`.
+  - `lxcgroup`; `test_cgroup`. An independent reading before the pull request found
+    fourteen faults; they are fixed.
+  - Backlog SEC-10 narrowed, SEC-24 opened.
+  - Report: `docs/audit/2026-12-24-container-limits-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

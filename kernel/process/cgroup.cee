@@ -1,0 +1,1647 @@
+// cgroup.cee - Control groups: what a set of processes may use together, of memory, of processor time and in number
+// (docs/kernel/process/cgroups.md), in CeeSafe. Its C interface is generated from its exports:
+// kernel/include/kernel/cgroup_types.h. The files a program sees them by are cgroupfs.cee's.
+//
+// The groups are a tree, and every process is in one. The root, group 0, has no limits and nothing is counted for it,
+// so a system that makes no groups pays a test of one word of the thread here and there. What a process uses is
+// counted for its group and every one above, and a limit holds for the sum below it.
+//
+// Memory. A frame of a program's own memory, or of a file that is nowhere but in memory (a tmpfs, shared memory), is
+// counted once, for the group of whoever first touched it, whose number the frame's record then has (page.h): two
+// processes that share it after a fork use it once, and it is given back when the last of them lets go. A group at its
+// limit gets no frame. Its program's own pages go to swap first, and when that does not help the largest process in the
+// group is ended.
+//
+// Processor time. The scheduler's fair level (fair.cee) shares a processor among threads by weight. A thread in a group
+// has the group's weight there, divided among the threads of it that run, so a group's part is its own whatever it
+// starts. A group that has used up its time for a period stops until the next, and its threads stop on their way back
+// to their program and never in the kernel, where one could hold what others wait for. What it used too much, by up to
+// a tick on each processor, is taken off the next period.
+//
+// Number. Threads are counted, as on Linux, and one too many is not started.
+//
+// A record is under one spin lock, the last of any, which the scheduler takes with a run queue's; the counts of memory
+// are atomics beside it, since a frame is given back anywhere. A record is never freed: a frame can name one long after
+// the group was removed. It is used again, for a new group, once nothing names it.
+
+@header(
+    "arch/irq.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/log.h", "kernel/page.h",
+    "kernel/process.h", "kernel/quiesce.h", "kernel/spinlock.h", "kernel/thread.h", "kernel/timer.h",
+    "kernel/vmm.h", "kernel/wait.h",
+)
+extern "C" {
+    struct process {
+        obj: kobject;
+        lock: spinlock_t;
+        pid: u32;
+        name: [u8; 32];
+        cgroup: u32;
+        cgroupns: u32;
+        kill_sig: i32;
+        state: u32;
+        exec_thread: *mut thread;
+        nr_live: u32;
+        space: *mut vm_space;
+        threads: list_node;
+    }
+    struct thread {
+        proc: *mut process;
+        proc_link: list_node;
+        cgroup: AtomicU64;
+        nice: i32;
+        state: u32;
+    }
+    struct vm_space {
+        anon_pages: u64;
+    }
+    struct page {
+        flags: u32;
+        group: u32;
+    }
+    @effects() // called in interrupt context
+    fn thread_current() -> *mut thread;
+    fn process_current() -> *mut process;
+    fn process_kill(p: *mut process, sig: i32);
+    fn process_put(p: *mut process);
+    fn process_set_next(among: extern "C" fn(*process, u32) -> bool, id: u32, after: u32) -> *mut process;
+    @effects() // called in interrupt context
+    fn fair_weight(nice: i32) -> u32;
+    @effects() // called in interrupt context
+    fn clock_now_ns() -> u64;
+    fn thread_sleep_ns(ns: u64);
+    fn thread_set_nice(t: *mut thread, nice: i32);
+    struct waitqueue;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    @effects() // called in interrupt context
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    fn wait_floor_until_killable_timeout(
+        wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void, ns: u64,
+    ) -> i32;
+    fn wait_floor_until(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void);
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    @cvalue("SCHED_PRIO_DEFAULT")
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    @cvalue("PROCESS_RUNNING")
+    const PROCESS_RUNNING: u32 = 0;
+    @cvalue("THREAD_READY")
+    const THREAD_READY: u32 = 0;
+    @cvalue("THREAD_RUNNING")
+    const THREAD_RUNNING: u32 = 1;
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: i32 = 2;
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("PG_PAGECACHE")
+    const PG_PAGECACHE: u32 = 128;
+    const EAGAIN: i32 = 11;
+    const EBUSY: i32 = 16;
+    const EEXIST: i32 = 17;
+    const EINVAL: i32 = 22;
+    const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
+    const ENOSPC: i32 = 28;
+    const ESRCH: i32 = 3;
+}
+
+extern "C" {
+    /// cgroupfs.cee: something that a program may be watching for has happened to a group.
+    fn cgroupfs_event(id: u32, memory: bool);
+}
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+const SIGKILL: i32 = 9;
+const MS: u64 = 1_000_000;
+/// The most groups there can be, and how deep: the root's children are 1.
+const GROUPS_MAX: u32 = 4096;
+const DEPTH_MAX: u32 = 32;
+/// So many of them only the machine's own namespace can have: a container that makes all it can leaves these.
+const RESERVED: u32 = 512;
+/// A weight of 100, what a group starts with, is a nice value of 0's.
+const WEIGHT_DEFAULT: u64 = 100;
+/// The scheduler's weights are divided to this part of one.
+const FINE: u64 = 1024;
+/// How long an ended process has to go before the next is ended.
+const DYING_NS: u64 = 5000 * MS;
+
+/// What a group can be asked, and what it is set to: cgroup_ask, cgroup_tell.
+@export("CGROUP_PAGES")
+const PAGES: u32 = 0;
+@export("CGROUP_PAGES_PEAK")
+const PAGES_PEAK: u32 = 1;
+@export("CGROUP_PAGES_FILE")
+const PAGES_FILE: u32 = 2;
+@export("CGROUP_SWAPPED")
+const SWAPPED: u32 = 3;
+@export("CGROUP_EV_MAX")
+const EV_MAX: u32 = 4;
+@export("CGROUP_EV_OOM")
+const EV_OOM: u32 = 5;
+@export("CGROUP_EV_OOM_KILL")
+const EV_OOM_KILL: u32 = 6;
+@export("CGROUP_TASKS")
+const TASKS: u32 = 7;
+@export("CGROUP_TASKS_PEAK")
+const TASKS_PEAK: u32 = 8;
+@export("CGROUP_TASKS_REFUSED")
+const TASKS_REFUSED: u32 = 9;
+@export("CGROUP_CPU_NS")
+const CPU_NS: u32 = 10;
+@export("CGROUP_CPU_USER")
+const CPU_USER: u32 = 11;
+@export("CGROUP_CPU_SYSTEM")
+const CPU_SYSTEM: u32 = 12;
+@export("CGROUP_CPU_PERIODS")
+const CPU_PERIODS: u32 = 13;
+@export("CGROUP_CPU_STOPPED")
+const CPU_STOPPED: u32 = 14;
+@export("CGROUP_CPU_STOPPED_NS")
+const CPU_STOPPED_NS: u32 = 15;
+@export("CGROUP_POPULATED")
+const POPULATED: u32 = 16;
+@export("CGROUP_THERE")
+const THERE: u32 = 17;
+@export("CGROUP_DESCENDANTS")
+const DESCENDANTS: u32 = 18;
+@export("CGROUP_ENABLED")
+const ENABLED: u32 = 19;
+@export("CGROUP_PARENT")
+const PARENT: u32 = 20;
+@export("CGROUP_SERIAL")
+const SERIAL: u32 = 21;
+@export("CGROUP_OWNER")
+const OWNER: u32 = 22;
+@export("CGROUP_STILL")
+const STILL: u32 = 23;
+@export("CGROUP_SET_PAGES_MAX")
+const SET_PAGES_MAX: u32 = 32;
+@export("CGROUP_SET_SWAP_MAX")
+const SET_SWAP_MAX: u32 = 33;
+@export("CGROUP_SET_OOM_GROUP")
+const SET_OOM_GROUP: u32 = 34;
+@export("CGROUP_SET_TASKS_MAX")
+const SET_TASKS_MAX: u32 = 35;
+@export("CGROUP_SET_CPU_WEIGHT")
+const SET_CPU_WEIGHT: u32 = 36;
+@export("CGROUP_SET_CPU_QUOTA")
+const SET_CPU_QUOTA: u32 = 37;
+@export("CGROUP_SET_CPU_PERIOD")
+const SET_CPU_PERIOD: u32 = 38;
+@export("CGROUP_SET_FROZEN")
+const SET_FROZEN: u32 = 39;
+@export("CGROUP_SET_GROUPS_MAX")
+const SET_GROUPS_MAX: u32 = 40;
+@export("CGROUP_SET_DEPTH_MAX")
+const SET_DEPTH_MAX: u32 = 41;
+const SETTINGS: u32 = 32;
+/// The controllers, a bit each: processor time, memory, number. cgroupfs.cee has their names.
+const CPU: u32 = 1;
+const MEMORY: u32 = 2;
+const PIDS: u32 = 4;
+
+struct Group {
+    id: u32;
+    parent: *mut Group; // null for the root alone
+    first: *mut Group;  // its newest child, and this one's older sibling
+    next: *mut Group;
+    depth: u32;
+    refs: u32;          // open files and namespaces that name it, and the records of its children, until they are used again
+    below: u32;         // the groups in it, and in those
+    killing: u32;       // whoever ends all of it now: nothing starts in it meanwhile
+    told: bool;         // that it stands still is known to whoever watches
+    there: bool;        // it has not been removed
+    serial: u64;        // which of all groups this is: no other ever has the same
+    owner: u64;         // the uid that made it, and above it the gid
+    name: [u8; 256];
+    set: [u64; 10];     // its settings, by SET_* less SETTINGS
+    enabled: u32;       // the controllers it hands on to the groups in it
+    procs: u32;         // living processes in it, and with those below
+    populated: u32;
+    pages: AtomicU64;
+    pagesFile: AtomicU64;
+    pagesPeak: AtomicU64;
+    swapped: AtomicU64;
+    swapMax: AtomicU64;
+    pagesMax: AtomicU64; // as the setting, for whoever has no lock
+    gated: AtomicU32;    // whether it is frozen or has a quota, for the same
+    events: [AtomicU64; 3];
+    met: AtomicU32;      // memory.events has changed since whoever watches it was told
+    tasks: u64;
+    tasksPeak: u64;
+    tasksRefused: u64;
+    load: u64;          // the weights of its threads, and of the groups in it, that run
+    cpuNs: u64;
+    userNs: u64;        // what the ticks found: their proportion divides cpuNs
+    systemNs: u64;
+    spent: u64;         // in this period, which ends at `until`
+    until: u64;
+    periods: u64;
+    stopped: u64;
+    stoppedNs: u64;
+    stopping: bool;     // it has stopped in this period
+}
+
+static mut LOCK: spinlock_t = SPINLOCK_INIT("cgroups\0".ptr as *CChar);
+static mut TABLE: [*mut Group; 4096] = [0 as *mut Group; 4096]; // set once each, under LOCK
+static mut COUNT: u32 = 1;                                      // places of TABLE that have been used
+static mut SERIALS: u64 = 1;
+static mut LIVE: u32 = 0; // the groups there are
+/// Whoever waits for its group to go on.
+static mut GATE: waitqueue = waitqueue {};
+/// The thread that looks when a group which is told to stop stands still, and whether it is to.
+static mut LOOKER: waitqueue = waitqueue {};
+static LOOKS: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: at boot, once.
+@export("cgroup_init")
+unsafe fn init() {
+    waitqueue_init(borrow mut GATE as *mut waitqueue, "cgroup-gate\0".ptr as *CChar);
+    waitqueue_init(borrow mut LOOKER as *mut waitqueue, "cgroup-looker\0".ptr as *CChar);
+    if (thread_create(looker, 0 as *mut void, "cgroups\0".ptr as *CChar, SCHED_PRIO_DEFAULT).isNull()) {
+        KernelLog.write(LogLevel.Warn, "cgroup: no thread to tell when a group stands still");
+    }
+}
+
+/// Safety: none: the lock is static.
+@context(irq)
+unsafe fn lockAll() -> usize => spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+
+/// Safety: `s` is lockAll's.
+@context(irq)
+unsafe fn unlockAll(s: usize) {
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// The record of group `id`, or null for the root.
+/// Safety: `id` was given out by make().
+@context(irq)
+unsafe fn at(id: u32) -> *mut Group =>
+    if (id == 0 || id >= GROUPS_MAX) 0 as *mut Group else TABLE[id as usize];
+
+/// Safety: `g` is a record.
+@context(irq)
+unsafe fn up(g: *mut Group) -> *mut Group => Ptr.toBorrow(g as *Group).parent;
+
+/// Safety: `g` is a record; LOCK held.
+@context(irq)
+unsafe fn setting(g: *mut Group, which: u32) -> u64 => Ptr.toBorrow(g as *Group).set[(which - SETTINGS) as usize];
+
+/// The group the caller's thread is in. One that has left it on its way out goes on by its process's: it may still
+/// touch a page. The last to leave touches only what goes with it.
+/// Safety: any context.
+@context(irq)
+unsafe fn mine() -> u32 {
+    let t = thread_current();
+    if (t.isNull()) {
+        return 0;
+    }
+    let id = groupOf(Ptr.toBorrow(t as *thread).cgroup.load());
+    let p = Ptr.toBorrow(t as *thread).proc;
+    return if (id != 0 || p.isNull() || Ptr.toBorrow(p as *process).nr_live == 0) id
+        else Ptr.toBorrow(p as *process).cgroup;
+}
+
+/// A thread's word: its group, and above it the weight it is counted with while it runs, 0 while it does not.
+fn groupOf(word: u64) -> u32 => truncate<u32>(word & 0xFFFFFFFF);
+fn runsWith(word: u64) -> u64 => word >> 32;
+
+// ---- Memory ----
+
+/// The frame `pg`, just allocated, is counted for the caller's group: false when that is at its limit, or one above.
+/// Safety: `pg` is the caller's alone.
+@export("cgroup_page_charge")
+@context(irq)
+unsafe fn charge(pg: *mut page, file: bool) -> bool {
+    let p = Ptr.toBorrowMut(pg);
+    p.group = 0;
+    let state = arch_irq_save(); // the group is not used again for another before this is over (make)
+    let id = mine();
+    let from = at(id);
+    var g = from;
+    var ok = true;
+    while (!g.isNull() && ok) {
+        let x = Ptr.toBorrow(g as *Group);
+        let now = x.pages.fetchAdd(1) + 1;
+        if (now > x.pagesMax.load()) {
+            note(g, 0);
+            ok = false;
+            var back = from; // this one, and those below that had taken it
+            while (back != up(g)) {
+                let _ = Ptr.toBorrow(back as *Group).pages.fetchSub(1);
+                back = up(back);
+            }
+        } else {
+            raise(borrow x.pagesPeak, now);
+            g = up(g);
+        }
+    }
+    if (ok && id != 0) {
+        p.group = id | (if (file) FILE else 0);
+        if (file) {
+            countFile(from, true);
+        }
+    }
+    arch_irq_restore(state);
+    return ok;
+}
+
+/// The highest `now` there has been.
+@context(irq)
+fn raise(peak: borrow AtomicU64, now: u64) {
+    var was = peak.load();
+    while (now > was) {
+        match (peak.compareExchange(was, now)) {
+            Ok(_) => { return; }
+            Err(other) => { was = other; },
+        }
+    }
+}
+
+/// memory.events: 0, it met its limit; 1, and nothing could go to swap; 2, a process was ended. A group's are its own and
+/// those of all below it. Whoever watches hears of it from the looker, for this may be anywhere.
+/// Safety: `from` is a record.
+@context(irq)
+unsafe fn note(from: *mut Group, what: usize) {
+    var g = from;
+    while (!g.isNull()) {
+        let _ = Ptr.toBorrow(g as *Group).events[what].fetchAdd(1);
+        g = up(g);
+    }
+    if (!from.isNull()) {
+        Ptr.toBorrow(from as *Group).met.store(1);
+        if (LOOKS.load() == 0) {
+            LOOKS.store(1);
+            let _ = waitqueue_wake_all(borrow mut LOOKER as *mut waitqueue);
+        }
+    }
+}
+
+/// In a frame's record, beside the group: the frame is a file's.
+const FILE: u32 = 0x80000000;
+
+/// Safety: `from` is a group's record.
+@context(irq)
+unsafe fn countFile(from: *mut Group, more: bool) {
+    var g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrow(g as *Group);
+        let _ = if (more) x.pagesFile.fetchAdd(1) else x.pagesFile.fetchSub(1);
+        g = up(g);
+    }
+}
+
+/// The frame `pg`, which was counted, is being freed.
+/// Safety: `pg` is the caller's alone; any context.
+@export("cgroup_page_uncharge")
+@context(irq)
+unsafe fn uncharge(pg: *mut page) {
+    let p = Ptr.toBorrowMut(pg);
+    let from = at(p.group & ~FILE);
+    if ((p.group & FILE) != 0) {
+        countFile(from, false);
+    }
+    p.group = 0;
+    var g = from;
+    while (!g.isNull()) {
+        let above = up(g); // read before: a removed group with no frame left may become another
+        let _ = Ptr.toBorrow(g as *Group).pages.fetchSub(1);
+        g = above;
+    }
+}
+
+/// Whether the pages of `group` may go to no disk any more: it has as many there as it may, or one above it has. What is
+/// set aside already goes yet, so there can be more, by as much as swap.cee's queue holds.
+/// Safety: a frame counted for the group is alive.
+@export("cgroup_swap_full")
+@context(irq)
+unsafe fn swapFull(group: u32) -> bool {
+    var g = at(group & ~FILE);
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).swapped.load() < Ptr.toBorrow(g as *Group).swapMax.load()) {
+        g = up(g);
+    }
+    return !g.isNull();
+}
+
+/// A page of `group` has gone to a disk, or its place there is given up.
+/// Safety: as swapFull, or the page is counted.
+@export("cgroup_swap_count")
+@context(irq)
+unsafe fn swapCount(group: u32, more: bool) {
+    var g = at(group & ~FILE);
+    while (!g.isNull()) {
+        let above = up(g); // read before, as in uncharge
+        let x = Ptr.toBorrow(g as *Group);
+        let _ = if (more) x.swapped.fetchAdd(1) else x.swapped.fetchSub(1);
+        g = above;
+    }
+}
+
+/// The lowest group at its limit of those the caller is in; null when a frame can be had.
+/// Safety: thread context.
+unsafe fn full() -> *mut Group {
+    var g = at(mine());
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).pages.load() < Ptr.toBorrow(g as *Group).pagesMax.load()) {
+        g = up(g);
+    }
+    return g;
+}
+
+/// Whether the caller got no frame for its group's sake.
+/// Safety: thread context.
+@export("cgroup_full")
+unsafe fn isFull() -> bool => !full().isNull();
+
+/// Whether the caller is in a group at all: one that was full a moment ago may have place by now.
+/// Safety: thread context.
+@export("cgroup_limited")
+unsafe fn isLimited() -> bool => mine() != 0;
+
+/// The frame `pg` is counted for `group`, though it may be at its limit: what comes back from a disk that is given up.
+/// Safety: `pg` is the caller's alone and counted for none; something that is counted for `group` stays so meanwhile.
+@export("cgroup_page_charge_to")
+unsafe fn chargeTo(pg: *mut page, group: u32) {
+    let p = Ptr.toBorrowMut(pg);
+    p.group = group;
+    var g = at(group);
+    while (!g.isNull()) {
+        let x = Ptr.toBorrow(g as *Group);
+        raise(borrow x.pagesPeak, x.pages.fetchAdd(1) + 1);
+        g = up(g);
+    }
+}
+
+/// Whether a process is in the group that `id` is, or below it.
+/// Safety: process_set_next's: `p` is live.
+@callback
+unsafe fn below(p: *process, id: u32) -> bool {
+    let s = lockAll();
+    let yes = inside(Ptr.toBorrow(p).cgroup, id);
+    unlockAll(s);
+    return yes;
+}
+
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn inside(id: u32, top: u32) -> bool {
+    var g = at(id);
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).id != top) {
+        g = up(g);
+    }
+    return top == 0 || !g.isNull();
+}
+
+/// Safety: process_set_next's: `p` is live.
+@callback
+unsafe fn within(p: *process, id: u32) -> bool => Ptr.toBorrow(p).cgroup == id;
+
+/// A member of `id` (or, `deep`, of a group in it) with the smallest pid above `after`, referenced; null after the last.
+/// Safety: thread context.
+@export("cgroup_next")
+unsafe fn next(id: u32, deep: bool, after: u32) -> *mut process =>
+    process_set_next(if (deep) below else within, id, after);
+
+/// Whether `p` has been told to end.
+/// Safety: `p` is a live process.
+unsafe fn ending(p: borrow process) -> bool =>
+    Ptr.toBorrow(borrow p.kill_sig as *i32 as *AtomicU32).load() != 0;
+
+/// Whether the calling thread of `p` has to leave: it does not stop for its group then.
+/// Safety: `p` is the caller's process.
+unsafe fn leaves(p: borrow process) -> bool {
+    let alone = p.exec_thread; // the one that execs, which the others make way for
+    return ending(p) || Ptr.toBorrow(borrow p.state as *u32 as *AtomicU32).load() != PROCESS_RUNNING ||
+        (!alone.isNull() && alone != thread_current());
+}
+
+/// SIGKILL to every process in `id` and below.
+/// Safety: thread context; the caller holds the group.
+@export("cgroup_kill")
+unsafe fn killAll(id: u32) => endAll(id, false);
+
+/// Safety: `g` is a record.
+unsafe fn kills(g: *mut Group, more: bool) {
+    let s = lockAll();
+    let x = Ptr.toBorrowMut(g);
+    x.killing = if (more) x.killing + 1 else x.killing - 1;
+    unlockAll(s);
+}
+
+/// Ends all in `id` and below, `starved`: for memory, which each one's own group counts. A process that one of them is
+/// making is either in its group already, and seen here, or is not made any more (join).
+/// Safety: as killAll.
+unsafe fn endAll(id: u32, starved: bool) {
+    let g = at(id);
+    if (g.isNull()) {
+        return;
+    }
+    kills(g, true);
+    var after: u32 = 0;
+    while (true) {
+        let p = next(id, true, after);
+        if (p.isNull()) {
+            break;
+        }
+        after = Ptr.toBorrow(p as *process).pid;
+        if (starved && !ending(Ptr.toBorrow(p as *process))) {
+            starves(p);
+        }
+        process_kill(p, SIGKILL);
+        process_put(p);
+    }
+    kills(g, false);
+    let _ = waitqueue_wake_all(borrow mut GATE as *mut waitqueue); // a stopped one has to go on to end
+}
+
+/// `p` ends for want of memory: its group and those above count it.
+/// Safety: `p` is live; thread context.
+unsafe fn starves(p: *mut process) {
+    note(at(Ptr.toBorrow(p as *process).cgroup), 2);
+}
+
+/// The pages of `p`'s own that are in memory.
+/// Safety: `p` is live; no lock held.
+unsafe fn sizeOf(p: *mut process) -> u64 {
+    let x = Ptr.toBorrowMut(p);
+    let lock = borrow mut x.lock as *mut spinlock_t; // which the space goes under: an exec, or the end
+    let s = spin_lock_irqsave(lock);
+    let n = if (x.space.isNull()) 0 as u64 else Ptr.toBorrow(x.space as *vm_space).anon_pages;
+    spin_unlock_irqrestore(lock, s);
+    return n;
+}
+
+/// Ends the process with the most memory in `g`, or the caller when none has any, for then files have it all; and with
+/// it all of the highest group from there up to `g` that is set so (memory.oom.group). False when the caller ends.
+/// Safety: thread context, no lock held.
+unsafe fn endLargest(g: *mut Group) -> bool {
+    let id = Ptr.toBorrow(g as *Group).id;
+    var after: u32 = 0;
+    var best = 0 as *mut process;
+    var most: u64 = 0;
+    while (true) {
+        let p = next(id, true, after);
+        if (p.isNull()) {
+            break;
+        }
+        let x = Ptr.toBorrow(p as *process);
+        after = x.pid;
+        let size = sizeOf(p);
+        if (ending(x) && size != 0) { // one that is on its way: its memory comes back soon
+            process_put(p);
+            if (!best.isNull()) {
+                process_put(best);
+            }
+            return p != process_current();
+        }
+        if (size > most) {
+            if (!best.isNull()) {
+                process_put(best);
+            }
+            best = p;
+            most = size;
+        } else {
+            process_put(p);
+        }
+    }
+    if (best.isNull()) {
+        best = process_current();
+        kobject_get(borrow mut Ptr.toBorrowMut(best).obj as *mut kobject);
+    }
+    let who = Ptr.toBorrow(best as *process);
+    klog(
+        truncate<u32>(KLOG_WARN),
+        "cgroup: out of memory in '%s' (%llu KiB): ending pid %u '%s' (%llu KiB)\0".ptr as *CChar,
+        borrow Ptr.toBorrow(g as *Group).name as *[u8; 256] as *CChar, Ptr.toBorrow(g as *Group).pages.load() * 4,
+        who.pid, borrow who.name as *[u8; 32] as *CChar, most * 4,
+    );
+    let s = lockAll();
+    var together: u32 = 0;
+    var h = at(who.cgroup);
+    while (!h.isNull()) {
+        if (setting(h, SET_OOM_GROUP) != 0) {
+            together = Ptr.toBorrow(h as *Group).id;
+        }
+        h = if (h == g) 0 as *mut Group else up(h);
+    }
+    unlockAll(s);
+    if (together != 0) {
+        endAll(together, true);
+    } else {
+        starves(best);
+        process_kill(best, SIGKILL);
+    }
+    process_put(best);
+    return !ending(Ptr.toBorrow(process_current() as *process));
+}
+
+/// The caller's group is at its limit and nothing of the caller's own could go to swap: a process of the group is
+/// ended, and what it had waited for. True: there is place now; false: the caller is the one that ends.
+/// Safety: thread context, no lock held, interrupts on.
+@export("cgroup_make_room")
+unsafe fn makeRoom() -> bool {
+    let g = full();
+    if (g.isNull()) {
+        return true;
+    }
+    note(g, 1);
+    let begun = clock_now_ns();
+    while (!full().isNull()) {
+        let p = Ptr.toBorrow(process_current() as *process);
+        if (ending(p) || clock_now_ns() - begun > 4 * DYING_NS || !endLargest(g)) {
+            return false;
+        }
+        thread_sleep_ns(5 * MS);
+    }
+    return true;
+}
+
+// ---- Number, and who is where ----
+
+/// `n` more threads in `g` and above; -EAGAIN, and none, when one of them may have no more. One less with `n` 0.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn countTasks(from: *mut Group, n: u32, force: bool) -> bool {
+    var g = from;
+    while (!g.isNull() && !force) {
+        let x = Ptr.toBorrowMut(g);
+        if (x.tasks + n as u64 > setting(g, SET_TASKS_MAX)) {
+            x.tasksRefused += 1;
+            return false;
+        }
+        g = up(g);
+    }
+    g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        x.tasks += n as u64;
+        if (x.tasks > x.tasksPeak) {
+            x.tasksPeak = x.tasks;
+        }
+        g = up(g);
+    }
+    return true;
+}
+
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn uncountTasks(from: *mut Group, n: u32) {
+    var g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        x.tasks = x.tasks.saturatingSub(n as u64);
+        g = up(g);
+    }
+}
+
+/// One process more or less in `from`, and above. Whether that is the first or the last of all below some group.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn countProcess(from: *mut Group, more: bool) -> bool {
+    if (from.isNull()) {
+        return false;
+    }
+    let f = Ptr.toBorrowMut(from);
+    f.procs = if (more) f.procs + 1 else f.procs.saturatingSub(1);
+    var turned = false;
+    var g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        turned = turned || x.populated == (if (more) 0 else 1);
+        x.populated = if (more) x.populated + 1 else x.populated.saturatingSub(1);
+        g = up(g);
+    }
+    return turned;
+}
+
+/// A new thread `t` of `p`, the first of a new process or another, is in the group of the thread that makes it.
+/// -EAGAIN: the group may have no more, or is being ended.
+/// Safety: neither runs yet; `p`'s lock held but for a new process, which others find by now and nobody changes.
+@export("cgroup_join")
+unsafe fn join(p: *mut process, t: *mut thread, first: bool) -> i32 {
+    if (Ptr.toBorrow(p as *process).cgroup == 0 && mine() == 0) {
+        return 0;
+    }
+    let s = lockAll(); // under which the caller is not moved
+    let id = if (first) mine() else Ptr.toBorrow(p as *process).cgroup;
+    let g = at(id);
+    let ok = !(first && !g.isNull() && ends(g)) && countTasks(g, 1, false);
+    if (ok) {
+        Ptr.toBorrow(t as *thread).cgroup.store(id as u64);
+        if (first) {
+            let x = Ptr.toBorrowMut(p);
+            x.cgroup = id;
+            let _ = countProcess(g, true);
+        }
+    }
+    unlockAll(s);
+    return if (ok) 0 else -EAGAIN;
+}
+
+/// Whether what the caller starts in `from` has to end with it.
+/// Safety: LOCK held; the caller is a process's thread in `from`.
+unsafe fn ends(from: *mut Group) -> bool {
+    var g = from;
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).killing == 0) {
+        g = up(g);
+    }
+    return !g.isNull() || ending(Ptr.toBorrow(process_current() as *process));
+}
+
+/// The calling thread leaves its process, `last` of it: neither is in a group any more.
+/// Safety: `p`'s lock held, which the thread is counted under.
+@export("cgroup_leave")
+unsafe fn leave(p: *mut process, last: bool) {
+    let t = Ptr.toBorrow(thread_current() as *thread);
+    let s = lockAll();
+    let g = at(groupOf(t.cgroup.load()));
+    if (!g.isNull()) {
+        rests(t);
+        t.cgroup.store(0);
+        uncountTasks(g, 1);
+    }
+    if (last) {
+        let _ = countProcess(at(Ptr.toBorrow(p as *process).cgroup), false);
+    }
+    unlockAll(s);
+}
+
+/// After cgroup_leave with `last`, with no lock held: whoever watches the group hears that nothing is in it.
+/// Safety: thread context; `p` is the caller's process.
+@export("cgroup_left")
+unsafe fn left(p: *mut process) {
+    let x = Ptr.toBorrowMut(p);
+    let id = x.cgroup;
+    if (id != 0) {
+        x.cgroup = 0;
+        cgroupfs_event(id, false);
+    }
+}
+
+/// `p` and its threads go to group `id`. -ESRCH: it has ended; -EBUSY: the group's own share goes to those in it.
+/// Safety: thread context, no lock held; the caller holds the group.
+@export("cgroup_move")
+unsafe fn move_(p: *mut process, id: u32) -> i32 {
+    let x = Ptr.toBorrowMut(p);
+    let plock = borrow mut x.lock as *mut spinlock_t;
+    let ps = spin_lock_irqsave(plock);
+    let s = lockAll();
+    let to = at(id);
+    let was = x.cgroup;
+    var rc: i32 = 0;
+    if (x.nr_live == 0) {
+        rc = -ESRCH;
+    } else if (!to.isNull() && !Ptr.toBorrow(to as *Group).there) {
+        rc = -ENOENT;
+    } else if (!to.isNull() && Ptr.toBorrow(to as *Group).enabled != 0) {
+        rc = -EBUSY;
+    } else if (was != id) {
+        let head = borrow mut x.threads as *mut list_node as *list_node;
+        var node = List.first(head);
+        while (!node.isNull()) {
+            let t = Ptr.toBorrow(containerOf(node, offsetOf<thread>(proc_link)) as *thread);
+            let word = t.cgroup.load();
+            if (was == 0 || word != 0) { // not one that has left, which nothing says in the root
+                rests(t);
+                t.cgroup.store(id as u64);
+                countRunning(t);
+            }
+            node = List.next(head, node);
+        }
+        uncountTasks(at(was), x.nr_live);
+        let _ = countTasks(to, x.nr_live, true); // a move is not refused for the number, as on Linux
+        x.cgroup = id;
+        let _ = countProcess(to, true);
+        let _ = countProcess(at(was), false);
+    }
+    let stops = frozen(to) || frozen(at(was));
+    unlockAll(s);
+    spin_unlock_irqrestore(plock, ps);
+    if (stops) {
+        look();
+    }
+    if (rc == 0 && was != id) {
+        if (was != 0) {
+            cgroupfs_event(was, false);
+        }
+        if (id != 0) {
+            cgroupfs_event(id, false);
+        }
+        let _ = waitqueue_wake_all(borrow mut GATE as *mut waitqueue);
+    }
+    return rc;
+}
+
+// ---- Processor time ----
+
+/// What a group weighs for the scheduler: 1024 for one that nobody has set.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn weightOf(g: *mut Group) -> u64 => setting(g, SET_CPU_WEIGHT) * 1024 / WEIGHT_DEFAULT;
+
+/// `w` more or less runs in `from`: a group that begins or ends to run does so in the one above.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn countLoad(from: *mut Group, w: u64, more: bool) {
+    var g = from;
+    var by = w;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        let had = x.load;
+        x.load = if (more) had + by else had.saturatingSub(by);
+        if ((had == 0) == (x.load == 0)) {
+            return;
+        }
+        by = weightOf(g);
+        g = x.parent;
+    }
+}
+
+/// `t` does not run any more, as far as its group goes.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn rests(t: borrow thread) {
+    let word = t.cgroup.load();
+    if (runsWith(word) != 0) {
+        countLoad(at(groupOf(word)), runsWith(word), false);
+        t.cgroup.store(groupOf(word) as u64);
+    }
+}
+
+/// `t`, which has just come into its group, counts there if it runs: alone on its processor it would not be queued
+/// again for a long time. The scheduler sets a thread's state before it says so here, so what is read is either what
+/// it has said, or what it is about to.
+/// Safety: LOCK held.
+unsafe fn countRunning(t: borrow thread) {
+    let state = Ptr.toBorrow(borrow t.state as *u32 as *AtomicU32).load();
+    if (state == THREAD_READY || state == THREAD_RUNNING) {
+        begins(t);
+    }
+}
+
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn begins(t: borrow thread) {
+    let word = t.cgroup.load();
+    if (word != 0 && runsWith(word) == 0) {
+        let w = fair_weight(truncate<i32>(Ptr.toBorrow(borrow t.nice as *i32 as *AtomicU32).load())) as u64;
+        countLoad(at(groupOf(word)), w, true);
+        t.cgroup.store(word | w << 32);
+    }
+}
+
+/// `t` is as nice as `nice` from now on, and counts for its group with what it weighs then.
+/// Safety: `t`'s process is locked.
+@export("cgroup_renice")
+unsafe fn renice(t: *mut thread, nice: i32) {
+    thread_set_nice(t, nice);
+    let x = Ptr.toBorrow(t as *thread);
+    let s = lockAll();
+    if (runsWith(x.cgroup.load()) != 0) {
+        rests(x);
+        begins(x);
+    }
+    unlockAll(s);
+}
+
+/// `t` is to run, or waits from now on (`runs` false). For a thread in a group; sched.c's.
+/// Safety: `t`'s run queue is locked.
+@export("cgroup_runs")
+@context(irq)
+unsafe fn runs(t: *mut thread, isTo: bool) {
+    let x = Ptr.toBorrow(t as *thread);
+    let s = lockAll();
+    if (isTo) {
+        begins(x);
+    } else {
+        rests(x);
+    }
+    unlockAll(s);
+}
+
+/// `t` has run for `ns`: counted for its group, and what it weighs there comes back. Its own weight is a part of its
+/// group's, the group's a part of the one's above, and the topmost group's stands beside those of threads in none.
+/// Safety: `t`'s run queue is locked; often in the tick.
+@export("cgroup_ran")
+@context(irq)
+unsafe fn ran(t: *mut thread, single: u32, ns: u64) -> u32 {
+    let word = Ptr.toBorrow(t as *thread).cgroup.load();
+    let now = clock_now_ns();
+    let s = lockAll();
+    var share = single as u64 * FINE;
+    var weighs = single as u64;
+    var g = at(groupOf(word));
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        let mineToo = weightOf(g);
+        share = share * mineToo / (if (x.load > weighs) x.load else weighs);
+        weighs = mineToo;
+        x.cpuNs += ns;
+        spend(g, ns, now);
+        g = x.parent;
+    }
+    unlockAll(s);
+    let out = share / FINE;
+    return if (out < 2) 2 else if (out > 0x7FFFFFFF) 0x7FFFFFFF else truncate<u32>(out);
+}
+
+/// `ns` of `g`'s time for this period are used, at `now`.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn spend(g: *mut Group, ns: u64, now: u64) {
+    let quota = setting(g, SET_CPU_QUOTA);
+    if (quota == NONE) {
+        return;
+    }
+    let x = Ptr.toBorrowMut(g);
+    renew(g, now);
+    x.spent += ns;
+    if (x.spent >= quota && !x.stopping) {
+        x.stopping = true;
+        x.stopped += 1;
+        x.stoppedNs += x.until.saturatingSub(now);
+    }
+}
+
+/// The period that `now` is in begins, if the last one is over: with what was used too much before.
+/// Safety: LOCK held; `g` has a quota.
+@context(irq)
+unsafe fn renew(g: *mut Group, now: u64) {
+    let x = Ptr.toBorrowMut(g);
+    if (now < x.until) {
+        return;
+    }
+    let period = setting(g, SET_CPU_PERIOD);
+    let quota = setting(g, SET_CPU_QUOTA);
+    let passed = (now - x.until) / period + 1;
+    x.periods += if (x.until == 0) 1 else passed;
+    x.until = if (x.until == 0) now + period else x.until + passed * period;
+    x.spent = x.spent.saturatingSub(quota.saturatingMul(passed));
+    x.stopping = x.spent >= quota;
+}
+
+/// The tick found a thread of the group in its program, or in the kernel for it.
+/// Safety: in the tick, on the thread's processor.
+@export("cgroup_tick")
+@context(irq)
+unsafe fn tick(user: bool, ns: u64) {
+    let from = at(mine());
+    if (from.isNull()) {
+        return;
+    }
+    let s = lockAll();
+    var g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        if (user) {
+            x.userNs += ns;
+        } else {
+            x.systemNs += ns;
+        }
+        g = x.parent;
+    }
+    unlockAll(s);
+}
+
+/// How long the caller's group has to stop yet: 0, not at all; NONE, until it is told to go on.
+/// Safety: thread context.
+unsafe fn stopsFor() -> u64 {
+    var g = at(mine());
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).gated.load() == 0) {
+        g = up(g);
+    }
+    if (g.isNull()) { // nearly always: this is asked at the end of every call
+        return 0;
+    }
+    let now = clock_now_ns();
+    var most: u64 = 0;
+    let s = lockAll();
+    while (!g.isNull() && most != NONE) {
+        if (setting(g, SET_FROZEN) != 0) {
+            most = NONE;
+        } else if (setting(g, SET_CPU_QUOTA) != NONE) {
+            renew(g, now);
+            let x = Ptr.toBorrow(g as *Group);
+            if (x.spent >= setting(g, SET_CPU_QUOTA) && x.until - now > most) {
+                most = x.until - now;
+            }
+        }
+        g = up(g);
+    }
+    unlockAll(s);
+    return most;
+}
+
+/// Safety: a wait condition.
+@callback
+fn goesOn(arg: *mut void) -> bool => unsafe { stopsFor() == 0 };
+
+/// Whether it is news that `g` stands still, or does not any more.
+/// Safety: `g` is a record.
+unsafe fn turns(g: *mut Group) -> bool {
+    let s = lockAll();
+    let x = Ptr.toBorrowMut(g);
+    let now = x.there && frozen(g) && (x.load == 0 || x.told); // one that wakes to go to the gate does not count
+    let news = now != x.told;
+    x.told = now;
+    unlockAll(s);
+    return news;
+}
+
+/// Tells whoever watches of every group that stands still since the last look, or goes on. When some do not stand
+/// still yet a thread goes on looking: the last of a group to stop may do so by waiting for something else, and that is
+/// in the scheduler, where nobody can be told.
+/// Safety: thread context, no lock held.
+unsafe fn look() {
+    if (lookOnce()) {
+        LOOKS.store(1);
+        let _ = waitqueue_wake_all(borrow mut LOOKER as *mut waitqueue);
+    }
+}
+
+/// Whether some that are told to stop do not stand still.
+/// Safety: as look.
+@export("cgroup_look")
+unsafe fn lookOnce() -> bool {
+    var left = false;
+    var i: u32 = 1;
+    while (i < COUNT) { // COUNT only grows
+        let g = TABLE[i as usize];
+        if (turns(g)) {
+            cgroupfs_event(i, false);
+        }
+        let s = lockAll();
+        let x = Ptr.toBorrow(g as *Group);
+        left = left || (x.there && !x.told && frozen(g));
+        unlockAll(s);
+        i += 1;
+    }
+    return left;
+}
+
+/// Tells whoever watches memory.events of every group whose have changed since the last look, once however often.
+/// Safety: thread context, no lock held.
+@export("cgroup_tell_met")
+unsafe fn tellMet() {
+    var i: u32 = 1;
+    while (i < COUNT) {
+        let met = borrow Ptr.toBorrow(TABLE[i as usize] as *Group).met;
+        if (met.load() != 0) {
+            met.store(0); // before they are read
+            cgroupfs_event(i, true);
+        }
+        i += 1;
+    }
+}
+
+/// Safety: a wait condition; reads an atomic.
+@callback
+fn toLook(arg: *mut void) -> bool => LOOKS.load() != 0;
+
+/// Safety: the thread's; it never ends.
+@callback
+fn looker(arg: *mut void) {
+    while (true) {
+        unsafe { wait_floor_until(borrow mut LOOKER as *mut waitqueue, toLook, 0 as *mut void); }
+        LOOKS.store(0);
+        unsafe { tellMet(); }
+        var rest = 5 * MS;
+        while (unsafe { lookOnce() }) {
+            unsafe { thread_sleep_ns(rest); }
+            unsafe { tellMet(); }
+            rest = if (rest < 80 * MS) rest * 2 else rest;
+        }
+        unsafe { thread_sleep_ns(10 * MS); } // a group at its limit meets it again and again
+    }
+}
+
+/// The calling thread is on its way back to its program, and waits here while its group has stopped: for its next
+/// period, or for whoever froze it.
+/// Safety: thread context, no lock held.
+@export("cgroup_gate")
+unsafe fn gate() {
+    let p = Ptr.toBorrow(process_current() as *process);
+    var said = false;
+    while (!leaves(p)) {
+        let ns = stopsFor();
+        if (ns == 0) {
+            return;
+        }
+        if (ns == NONE && !said) { // whoever froze it waits to hear that all of it stands still
+            let s = lockAll();
+            rests(Ptr.toBorrow(thread_current() as *thread));
+            unlockAll(s);
+            var g = at(mine());
+            while (!g.isNull()) {
+                let above = up(g);
+                if (turns(g)) {
+                    cgroupfs_event(Ptr.toBorrow(g as *Group).id, false);
+                }
+                g = above;
+            }
+            said = true;
+        }
+        let rc = wait_floor_until_killable_timeout(
+            borrow mut GATE as *mut waitqueue, goesOn, 0 as *mut void, if (ns == NONE) 3600000 * MS else ns,
+        );
+        if (rc < 0 && !leaves(p)) { // a signal, which its program sees when it goes on
+            thread_sleep_ns(if (ns < 10 * MS) ns else 10 * MS);
+        }
+    }
+}
+
+// ---- The tree ----
+
+/// A record for a new group: one that nothing names any more, or another.
+/// Safety: thread context, no lock held. The caller has it alone.
+unsafe fn record() -> *mut Group {
+    var i: u32 = 1;
+    while (true) {
+        let s = lockAll();
+        while (i < COUNT && !unused(TABLE[i as usize], 0)) {
+            i += 1;
+        }
+        if (i == COUNT) {
+            unlockAll(s);
+            break;
+        }
+        hold(TABLE[i as usize]);
+        unlockAll(s);
+        synchronize_quiesce(); // whoever read the number before it was removed is done
+        if (unused(TABLE[i as usize], 1)) {
+            return TABLE[i as usize];
+        }
+        put(i); // and had counted a frame for it
+        i += 1;
+    }
+    let g = kmalloc(layoutOf<Group>().size, KMEM_ZERO) as *mut Group;
+    if (g.isNull()) {
+        return g;
+    }
+    let s2 = lockAll();
+    if (COUNT == GROUPS_MAX) {
+        unlockAll(s2);
+        kfree(g as *mut void);
+        return 0 as *mut Group;
+    }
+    let x = Ptr.toBorrowMut(g);
+    x.refs = 1;
+    x.id = COUNT;
+    TABLE[COUNT as usize] = g;
+    COUNT += 1;
+    unlockAll(s2);
+    return g;
+}
+
+/// Whether nothing names `g` but `refs` references.
+/// Safety: LOCK held, or one of the references is the caller's.
+unsafe fn unused(g: *mut Group, refs: u32) -> bool {
+    let x = Ptr.toBorrow(g as *Group);
+    return !x.there && x.refs == refs && x.pages.load() == 0 && x.swapped.load() == 0 && x.procs == 0;
+}
+
+/// Whether one more group may be in `above`, `inside` a namespace: its own limits and those above (cgroup.max.*). From
+/// inside, the last RESERVED records are out of reach, and one that something names still is taken as a group's is.
+/// Safety: LOCK held; the caller has the record of the new one.
+unsafe fn mayMake(above: *mut Group, isInside: bool) -> bool {
+    var g = above;
+    var levels: u64 = 1;
+    var taken: u32 = 0;
+    var i: u32 = 1;
+    while (isInside && i < COUNT) {
+        taken += if (unused(TABLE[i as usize], 0)) 0 else 1;
+        i += 1;
+    }
+    var ok = taken <= GROUPS_MAX - RESERVED;
+    while (!g.isNull() && ok) {
+        ok = Ptr.toBorrow(g as *Group).below as u64 < setting(g, SET_GROUPS_MAX) && levels <= setting(g, SET_DEPTH_MAX);
+        levels += 1;
+        g = up(g);
+    }
+    return ok;
+}
+
+/// One group more or less below `from`.
+/// Safety: LOCK held.
+unsafe fn countGroup(from: *mut Group, more: bool) {
+    LIVE = if (more) LIVE + 1 else LIVE - 1;
+    var g = from;
+    while (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        x.below = if (more) x.below + 1 else x.below - 1;
+        g = x.parent;
+    }
+}
+
+/// A group `name` in `parent`, with a reference on it, the caller's.
+/// Safety: thread context, no lock held; the caller holds `parent`; `name` has `len` bytes, at most 255; `out` is
+/// writable.
+@export("cgroup_make")
+unsafe fn make(parent: u32, name: *CChar, len: usize, owner: u64, out: *mut u32) -> i32 {
+    let above = at(parent);
+    let me = process_current();
+    let isInside = !me.isNull() && Ptr.toBorrow(me as *process).cgroupns != 0;
+    let depth = if (above.isNull()) 1 else Ptr.toBorrow(above as *Group).depth + 1;
+    if (depth > DEPTH_MAX) {
+        return -EAGAIN; // Linux's answer at its own limit
+    }
+    let g = record();
+    if (g.isNull()) {
+        return -ENOMEM;
+    }
+    let x = Ptr.toBorrowMut(g);
+    x.owner = owner;
+    x.depth = depth;
+    x.first = 0 as *mut Group;
+    for (i in 0..256) {
+        x.name[i] = if (i < len && i < 255) (name as *u8).add(i).read() else 0;
+    }
+    x.enabled = 0;
+    x.set[(SET_FROZEN - SETTINGS) as usize] = 0;
+    x.set[(SET_GROUPS_MAX - SETTINGS) as usize] = NONE;
+    x.set[(SET_DEPTH_MAX - SETTINGS) as usize] = NONE;
+    x.told = false;
+    free(x, CPU | MEMORY | PIDS);
+    x.pagesPeak.store(0);
+    x.met.store(0);
+    for (i in 0..3) {
+        x.events[i].store(0);
+    }
+    x.tasks = 0;
+    x.tasksPeak = 0;
+    x.tasksRefused = 0;
+    x.load = 0;
+    x.cpuNs = 0;
+    x.userNs = 0;
+    x.systemNs = 0;
+    x.spent = 0;
+    x.until = 0;
+    x.periods = 0;
+    x.stopped = 0;
+    x.stoppedNs = 0;
+    x.stopping = false;
+    let s = lockAll();
+    var rc: i32 = 0;
+    if (!above.isNull() && !Ptr.toBorrow(above as *Group).there) {
+        rc = -ENOENT;
+    } else if (childNamed(parent, name, len) != 0) {
+        rc = -EEXIST;
+    } else if (!mayMake(above, isInside)) {
+        rc = -EAGAIN;
+    } else {
+        if (!x.parent.isNull()) { // of the group that the record was
+            let old = Ptr.toBorrowMut(x.parent);
+            old.refs -= 1;
+        }
+        countGroup(above, true);
+        x.serial = SERIALS;
+        SERIALS += 1;
+        x.parent = above;
+        x.there = true;
+        if (above.isNull()) {
+            x.next = TOPS;
+            TOPS = g;
+        } else {
+            let a = Ptr.toBorrowMut(above);
+            x.next = a.first;
+            a.first = g;
+            a.refs += 1;
+        }
+        out.write(x.id);
+    }
+    if (rc != 0) {
+        x.refs = 0;
+    }
+    unlockAll(s);
+    return rc;
+}
+
+/// `g` has no limits by the controllers of `mask`.
+/// Safety: LOCK held, or nobody else has the group.
+unsafe fn free(g: borrow mut Group, mask: u32) {
+    if ((mask & CPU) != 0) {
+        g.set[(SET_CPU_WEIGHT - SETTINGS) as usize] = WEIGHT_DEFAULT;
+        g.set[(SET_CPU_QUOTA - SETTINGS) as usize] = NONE;
+        g.set[(SET_CPU_PERIOD - SETTINGS) as usize] = 100 * MS;
+        g.gated.store(if (g.set[(SET_FROZEN - SETTINGS) as usize] != 0) 1 else 0);
+    }
+    if ((mask & MEMORY) != 0) {
+        g.set[(SET_PAGES_MAX - SETTINGS) as usize] = NONE;
+        g.set[(SET_SWAP_MAX - SETTINGS) as usize] = NONE;
+        g.set[(SET_OOM_GROUP - SETTINGS) as usize] = 0;
+        g.pagesMax.store(NONE);
+        g.swapMax.store(NONE);
+    }
+    if ((mask & PIDS) != 0) {
+        g.set[(SET_TASKS_MAX - SETTINGS) as usize] = NONE;
+    }
+}
+
+/// Group `id` hands the controllers of `more` on to those in it, and those of `less` no longer, which are then without
+/// limits by them. -EBUSY for a group with processes of its own, which would compete with those of the groups in it,
+/// and for a controller that one of these hands on itself.
+/// Safety: thread context, no lock held; the caller holds the group.
+@export("cgroup_enable")
+unsafe fn enable(id: u32, more: u32, less: u32) -> i32 {
+    let g = at(id);
+    let s = lockAll();
+    let was = if (g.isNull()) ROOT_ENABLED else Ptr.toBorrow(g as *Group).enabled;
+    let now = (was | more) & ~less;
+    var rc: i32 = if (!g.isNull() && (now & ~was) != 0 && Ptr.toBorrow(g as *Group).procs != 0) -EBUSY else 0;
+    var c = firstOf(id);
+    while (!c.isNull() && rc == 0) {
+        if ((Ptr.toBorrow(c as *Group).enabled & ~now) != 0) {
+            rc = -EBUSY;
+        }
+        c = Ptr.toBorrow(c as *Group).next;
+    }
+    if (rc == 0) {
+        c = firstOf(id);
+        while (!c.isNull()) {
+            let weighed = weightOf(c);
+            let x = Ptr.toBorrowMut(c);
+            free(x, was & ~now);
+            reweigh(c, weighed);
+            c = x.next;
+        }
+        if (g.isNull()) {
+            ROOT_ENABLED = now;
+        } else {
+            let x = Ptr.toBorrowMut(g);
+            x.enabled = now;
+        }
+    }
+    unlockAll(s);
+    let _ = waitqueue_wake_all(borrow mut GATE as *mut waitqueue);
+    return rc;
+}
+
+/// `g`'s weight was `was`: what runs in the group above changes by the difference.
+/// Safety: LOCK held.
+unsafe fn reweigh(g: *mut Group, was: u64) {
+    let x = Ptr.toBorrow(g as *Group);
+    if (x.load != 0 && !x.parent.isNull()) {
+        let a = Ptr.toBorrowMut(x.parent);
+        a.load = a.load.saturatingSub(was) + weightOf(g);
+    }
+}
+
+/// The root's children, newest first.
+static mut TOPS: *mut Group = 0 as *mut Group;
+
+/// Safety: LOCK held.
+unsafe fn firstOf(id: u32) -> *mut Group => if (id == 0) TOPS else Ptr.toBorrow(at(id) as *Group).first;
+
+/// Safety: LOCK held; `name` has `len` bytes.
+unsafe fn childNamed(id: u32, name: *CChar, len: usize) -> u32 {
+    var g = firstOf(id);
+    while (!g.isNull()) {
+        let x = Ptr.toBorrow(g as *Group);
+        var i: usize = 0;
+        while (i < len && i < 255 && x.name[i] == (name as *u8).add(i).read()) {
+            i += 1;
+        }
+        if (i == len && x.name[i] == 0) {
+            return x.id;
+        }
+        g = x.next;
+    }
+    return 0;
+}
+
+/// The group `name` in `parent`, referenced; 0: there is none.
+/// Safety: the caller holds `parent`; `name` has `len` bytes.
+@export("cgroup_child")
+unsafe fn child(parent: u32, name: *CChar, len: usize) -> u32 {
+    let s = lockAll();
+    let id = childNamed(parent, name, len);
+    if (id != 0) {
+        hold(at(id));
+    }
+    unlockAll(s);
+    return id;
+}
+
+/// The child of `parent` that was made next after the one with the serial number `after`: its name, and its own serial
+/// number, 0 when there is none.
+/// Safety: the caller holds `parent`; `name` holds 256 bytes.
+@export("cgroup_child_after")
+unsafe fn childAfter(parent: u32, after: u64, name: *mut u8) -> u64 {
+    var best = 0 as *mut Group;
+    var serial: u64 = 0;
+    let s = lockAll();
+    var g = firstOf(parent);
+    while (!g.isNull() && Ptr.toBorrow(g as *Group).serial > after) { // newest first, so the last that passes is the one
+        best = g;
+        g = Ptr.toBorrow(g as *Group).next;
+    }
+    if (!best.isNull()) {
+        let x = Ptr.toBorrow(best as *Group);
+        serial = x.serial;
+        for (i in 0..256) {
+            name.add(i).write(x.name[i]);
+        }
+    }
+    unlockAll(s);
+    return serial;
+}
+
+/// Safety: LOCK held; `g` is a record.
+unsafe fn hold(g: *mut Group) {
+    let x = Ptr.toBorrowMut(g);
+    x.refs += 1;
+}
+
+/// One more reference on `id`; `id` itself, for the caller to keep.
+/// Safety: `id` is a group's, held or a member's.
+@export("cgroup_get")
+unsafe fn get(id: u32) -> u32 {
+    let s = lockAll();
+    let g = at(id);
+    if (!g.isNull()) {
+        hold(g);
+    }
+    unlockAll(s);
+    return id;
+}
+
+/// The group of the caller's process, referenced.
+/// Safety: thread context.
+@export("cgroup_get_mine")
+unsafe fn getMine() -> u32 {
+    let s = lockAll(); // under which nobody is moved
+    let id = Ptr.toBorrow(process_current() as *process).cgroup;
+    if (id != 0) {
+        hold(at(id));
+    }
+    unlockAll(s);
+    return id;
+}
+
+/// Safety: the caller gives up a reference.
+@export("cgroup_put")
+unsafe fn put(id: u32) {
+    let s = lockAll();
+    let g = at(id);
+    if (!g.isNull()) {
+        let x = Ptr.toBorrowMut(g);
+        x.refs -= 1;
+    }
+    unlockAll(s);
+}
+
+/// The group is removed: -EBUSY while a process or a group is in it.
+/// Safety: thread context, no lock held; the caller holds it.
+@export("cgroup_remove")
+unsafe fn remove(id: u32) -> i32 {
+    let g = at(id);
+    let s = lockAll();
+    let x = Ptr.toBorrowMut(g);
+    if (!x.there) {
+        unlockAll(s);
+        return -ENOENT;
+    }
+    if (x.procs != 0 || !x.first.isNull()) {
+        unlockAll(s);
+        return -EBUSY;
+    }
+    x.there = false;
+    var link = if (x.parent.isNull()) borrow mut TOPS as *mut (*mut Group) else borrow mut Ptr.toBorrowMut(x.parent).first as *mut (*mut Group);
+    while (link.read() != g) {
+        link = borrow mut Ptr.toBorrowMut(link.read()).next as *mut (*mut Group);
+    }
+    link.write(x.next); // the reference on what is above stays: `..` leads there as long as somebody stands here
+    countGroup(x.parent, false);
+    unlockAll(s);
+    return 0;
+}
+
+/// What group `id` has or is set to: `what` is one of the numbers above. For the root, what it has of these.
+/// Safety: the caller holds it.
+@export("cgroup_ask")
+unsafe fn ask(id: u32, what: u32) -> u64 {
+    let g = at(id);
+    if (g.isNull()) {
+        return if (what == ENABLED) ROOT_ENABLED as u64 else if (what >= SETTINGS) NONE
+            else if (what == POPULATED || what == THERE) 1 else if (what == DESCENDANTS) LIVE as u64 else 0;
+    }
+    let s = lockAll();
+    let x = Ptr.toBorrow(g as *Group);
+    let v = if (what >= SETTINGS) setting(g, what) else match (what) {
+        0 => x.pages.load(), 1 => x.pagesPeak.load(), 2 => x.pagesFile.load(), 3 => x.swapped.load(),
+        4 => x.events[0].load(), 5 => x.events[1].load(), 6 => x.events[2].load(), 7 => x.tasks, 8 => x.tasksPeak,
+        9 => x.tasksRefused, 10 => x.cpuNs, 11 => x.userNs, 12 => x.systemNs, 13 => x.periods, 14 => x.stopped,
+        15 => x.stoppedNs, 16 => bit(x.populated != 0), 17 => bit(x.there), 18 => x.below as u64, 19 => x.enabled as u64,
+        20 => if (x.parent.isNull()) 0 as u64 else Ptr.toBorrow(x.parent as *Group).id as u64, 21 => x.serial,
+        22 => x.owner, 23 => bit(x.load == 0 && frozen(g)), _ => 0,
+    };
+    unlockAll(s);
+    return v;
+}
+
+fn bit(yes: bool) -> u64 => if (yes) 1 else 0;
+
+/// Whether `g` or one above it has been told to stop.
+/// Safety: LOCK held.
+@context(irq)
+unsafe fn frozen(from: *mut Group) -> bool {
+    var g = from;
+    while (!g.isNull() && setting(g, SET_FROZEN) == 0) {
+        g = up(g);
+    }
+    return !g.isNull();
+}
+
+static mut ROOT_ENABLED: u32 = 0;
+
+/// `value` for `what`, a SET_*, of group `id`.
+/// Safety: thread context, no lock held; the caller holds the group.
+@export("cgroup_tell")
+unsafe fn tell(id: u32, what: u32, value: u64) {
+    let g = at(id);
+    if (g.isNull() || what < SETTINGS) {
+        return;
+    }
+    let s = lockAll();
+    let x = Ptr.toBorrowMut(g);
+    let was = weightOf(g);
+    x.set[(what - SETTINGS) as usize] = value;
+    if (what == SET_PAGES_MAX) {
+        x.pagesMax.store(value);
+    } else if (what == SET_SWAP_MAX) {
+        x.swapMax.store(value);
+    } else if (what == SET_CPU_WEIGHT) {
+        reweigh(g, was);
+    } else if (what == SET_CPU_QUOTA || what == SET_CPU_PERIOD) {
+        x.spent = 0;
+        x.until = 0;
+        x.stopping = false;
+    }
+    x.gated.store(if (setting(g, SET_FROZEN) != 0 || setting(g, SET_CPU_QUOTA) != NONE) 1 else 0);
+    unlockAll(s);
+    let _ = waitqueue_wake_all(borrow mut GATE as *mut waitqueue);
+    if (what == SET_FROZEN) {
+        look();
+    }
+}
+
+/// The path of group `id` as one in a namespace whose root is `root` reads it, with its zero, into `out`: "/" for that
+/// root, "/../b" for one beside it. Its length, or 0 when `out` is too small.
+/// Safety: `out` holds `room` bytes.
+@export("cgroup_path")
+unsafe fn path(id: u32, root: u32, out: *mut u8, room: usize) -> usize {
+    let s = lockAll();
+    var end = room; // from the end backwards
+    var fits = room > 1;
+    if (fits) {
+        end -= 1;
+        out.add(end).write(0);
+    }
+    var g = at(id);
+    while (fits && !g.isNull() && !inside(root, Ptr.toBorrow(g as *Group).id)) {
+        let x = Ptr.toBorrow(g as *Group);
+        var n: usize = 0;
+        while (x.name[n] != 0) {
+            n += 1;
+        }
+        fits = end >= n + 1;
+        if (fits) {
+            end -= n + 1;
+            out.add(end).write(47);
+            for (i in 0..n) {
+                out.add(end + 1 + i).write(x.name[i]);
+            }
+        }
+        g = x.parent;
+    }
+    var r = at(root); // up from the root of the namespace to where the two meet
+    while (fits && r != g && !r.isNull()) {
+        fits = end >= 3;
+        if (fits) {
+            end -= 3;
+            out.add(end).write(47);
+            out.add(end + 1).write(46);
+            out.add(end + 2).write(46);
+        }
+        r = up(r);
+    }
+    unlockAll(s);
+    if (!fits) {
+        return 0;
+    }
+    if (end == room - 1) {
+        end -= 1;
+        out.add(end).write(47);
+    }
+    for (i in 0..room - end) {
+        out.add(i).write(out.add(end + i).read());
+    }
+    return room - end - 1;
+}
+
+/// Whether group `id` is `root` or below it.
+/// Safety: both are groups' numbers.
+@export("cgroup_within")
+unsafe fn isWithin(id: u32, root: u32) -> bool {
+    let s = lockAll();
+    let yes = inside(id, root);
+    unlockAll(s);
+    return yes;
+}

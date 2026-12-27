@@ -386,6 +386,36 @@ bool wait_floor_until_timeout(struct waitqueue *wq, bool (*cond)(void *), void *
     return cond(arg);
 }
 
+/* ---- control groups ---- */
+
+/* Every frame is counted for one of three, by its number, from the start. */
+static int64_t g_swapped[4];
+static bool g_no_swap, g_group_full;
+static unsigned g_rooms;
+void cgroup_swap_count(uint32_t group, bool more)
+{
+    CHECK(group >= 1 && group <= 3);
+    g_swapped[group] += more ? 1 : -1;
+    CHECK(g_swapped[group] >= 0);
+}
+bool cgroup_swap_full(uint32_t group) { return g_no_swap && group != 0; }
+bool cgroup_full(void) { return g_group_full; }
+static bool g_in_group;
+bool cgroup_limited(void) { return g_in_group; }
+static uint32_t g_charged_to[4];   /* by group: the frames that came back when a disk was given up */
+void cgroup_page_charge_to(struct page *pg, uint32_t group)
+{
+    CHECK(group >= 1 && group <= 3 && g_swapped[group] > 0 && harness_locks_held() == 0);   /* the slot still counts */
+    pg->group = group;
+    g_charged_to[group]++;
+}
+bool cgroup_make_room(void)
+{
+    g_rooms++;
+    g_group_full = false;   /* another process of the group has gone */
+    return true;
+}
+
 /* ---- what a program does ---- */
 
 static struct vm_space g_kernel = { .limit_anon_pages = ~0ull };   /* one that is never at its limit */
@@ -610,8 +640,12 @@ static void others(void)
     g_nested = false;
 }
 
+static unsigned swaps(uint64_t *used);
 static void look_over(void)
 {
+    uint64_t used;
+    (void)swaps(&used);
+    CHECK((uint64_t)(g_swapped[1] + g_swapped[2] + g_swapped[3]) == used);
     for (unsigned k = 0; k < SPACES; k++) {
         struct space *p = g_space[k];
         if (p == NULL)
@@ -767,6 +801,60 @@ static void test_limit(void)
     g_quiet = false;
 }
 
+/* A program whose control group is at its limit has its own pages go, and one of the group ends when none can. */
+static void test_group(void)
+{
+    g_quiet = true;
+    uint64_t used;
+    struct space *p = g_space[0] = program();
+    mkswap(0, 512, 700);
+    CHECK(vm_swap_on(&g_disk[0]) == 0);
+    for (unsigned i = 0; i < 300; i++)
+        CHECK(region_of(p, i) == NULL || touch(p, i, true) == 0);
+    CHECK(!g_group_full && vm_swap_wait(&p->s, false) == false);
+    g_group_full = true;
+    uint64_t had = p->s.anon_pages;
+    CHECK(vm_swap_wait(&p->s, true) && g_rooms == 0 && p->s.anon_pages < had);
+    CHECK(swaps(&used) == 1 && used >= had - p->s.anon_pages);
+    CHECK(!vm_swap_wait(&p->s, false) && g_rooms == 0);   /* where it may not sleep */
+    g_no_swap = true;                                     /* memory.swap.max */
+    had = p->s.anon_pages;
+    CHECK(vm_swap_wait(&p->s, true) && g_rooms == 1 && !g_group_full && p->s.anon_pages == had);
+    g_no_swap = false;
+    look_over();
+    /* What a disk held comes back for whoever it was counted for, not for who gives the disk up, and past a limit. */
+    int64_t were[4];
+    memcpy(were, g_swapped, sizeof(were));
+    memset(g_charged_to, 0, sizeof(g_charged_to));
+    g_group_full = true;
+    CHECK(were[1] + were[2] + were[3] > 0 && vm_swap_off(&g_disk[0]) == 0 && g_rooms == 1);
+    for (unsigned g = 1; g <= 3; g++)
+        CHECK(g_charged_to[g] == were[g] && g_swapped[g] == 0);
+    look_over();
+    end_all();
+    /* And with no disk at all. Once it is not at its limit any more, by the time the fault asks, there is place. */
+    p = g_space[0] = program();
+    g_in_group = true;
+    CHECK(touch(p, 0, true) == 0 && vm_swap_wait(&p->s, true) && g_rooms == 2 && !g_group_full);
+    CHECK(vm_swap_wait(&p->s, true) && g_rooms == 2);
+    /* One that is in no group has what it had: there was no frame. */
+    g_in_group = false;
+    CHECK(!vm_swap_wait(&p->s, true));
+    /* And its own limit is no group's: nothing of its own can go. */
+    g_in_group = true;
+    uint64_t limit = p->s.limit_anon_pages;
+    p->s.limit_anon_pages = p->s.anon_pages;
+    CHECK(!vm_swap_wait(&p->s, true));
+    p->s.limit_anon_pages = limit;
+    /* Asked for by no fault: a new program's stack. */
+    struct page *f = vm_page_charged(&p->s);
+    CHECK(f != NULL);
+    pmm_page_put(f);
+    end_all();
+    g_in_group = false;
+    g_quiet = false;
+}
+
 /* What a program says it will not need soon goes, though there is memory. */
 static void test_page_out(void)
 {
@@ -891,12 +979,15 @@ int main(void)
         { "swap disks", test_disks },
         { "swap more than memory", test_more_than_memory },
         { "a program at its limit", test_limit },
+        { "a group at its limit", test_group },
         { "swap on request", test_page_out },
         { "swap memory that stays", test_keep },
         { "swap in any order", test_any_order },
         { "swap gives all back", test_nothing_kept },
     };
     host_arena_init((size_t)FRAMES * PAGE_SIZE);
+    for (unsigned i = 0; i < pmm_max_pfn; i++)
+        pmm_page_array[i].group = 1 + i % 3;
     vm_swap_init();
     int rc = harness_run(tests, sizeof(tests) / sizeof(tests[0]));
     host_arena_destroy();

@@ -2,8 +2,7 @@
  * pmm.h - Physical memory manager: zones and the buddy allocator.
  *
  * Contracts (see docs/kernel/memory/api.md for the full table):
- *   - All functions are non-blocking and interrupt-safe; they take the
- *     zone spinlock with interrupts disabled.
+ *   - All functions are non-blocking and interrupt-safe; they take the zone spinlock with interrupts disabled.
  *   - Allocation failure returns NULL. Misuse (double free, wrong order,
  *     freeing reserved memory) panics.
  *   - Returned blocks are naturally aligned to their order.
@@ -35,6 +34,8 @@ enum pmm_zone_id {
 #define PMM_FLAGS_ZONE_DMA32  (1u << 0)   /* must be below 4 GiB */
 #define PMM_FLAGS_ZONE_DMA    (1u << 1)   /* must be below 16 MiB */
 #define PMM_FLAGS_ZERO        (1u << 2)   /* zero the block through the direct map */
+#define PMM_FLAGS_CHARGE      (1u << 3)   /* a program's own memory, counted for the caller's control group: NULL at its limit */
+#define PMM_FLAGS_CHARGE_FILE (1u << 4)   /* the same, of a file that is only in memory */
 #define PMM_FLAGS_ZONE_MASK   (PMM_FLAGS_ZONE_DMA32 | PMM_FLAGS_ZONE_DMA)
 
 struct pmm_free_area {

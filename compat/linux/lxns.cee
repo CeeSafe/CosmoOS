@@ -34,6 +34,8 @@ extern "C" {
         domain: u32;
         child_domain: u32;
         ipcns: u32;
+        cgroup: u32;
+        cgroupns: u32;
         root: *mut vnode;
         chrooted_since_exec: bool;
     }
@@ -50,6 +52,9 @@ extern "C" {
     fn domain_alloc(parent: u32, numbered: bool, out: *mut u32) -> i32;
     fn domain_get(id: u32) -> u32;
     fn domain_put(id: u32);
+    fn cgroup_get(id: u32) -> u32;
+    fn cgroup_get_mine() -> u32;
+    fn cgroup_put(id: u32);
     fn domain_sees(viewer: u32, id: u32) -> bool;
     fn nsfs_of(vn: *mut vnode, out: *mut u64) -> bool;
     fn vfs_root() -> *mut vnode;
@@ -79,7 +84,8 @@ const MNT: u64 = 0x00020000;
 const UTS: u64 = 0x04000000;
 const IPC: u64 = 0x08000000;
 const PID: u64 = 0x20000000;
-const KINDS: u64 = MNT | UTS | IPC | PID;
+const CGROUP: u64 = 0x02000000;
+const KINDS: u64 = MNT | UTS | IPC | PID | CGROUP;
 
 /// Namespaces to enter, those of `kinds`, with a reference on each: a child's (process_fork_args.view), or the
 /// caller's own next. Outside this file it is five words.
@@ -89,10 +95,11 @@ struct Set {
     uts: *mut uts_ns;
     pid: u32;
     ipc: u32;
+    cgroup: u32; // where one starts: its maker's control group
 }
 
 /// Nothing new.
-fn none() -> Set => Set { kinds: 0, mnt: 0 as *mut mount_ns, uts: 0 as *mut uts_ns, pid: 0, ipc: 0 };
+fn none() -> Set => Set { kinds: 0, mnt: 0 as *mut mount_ns, uts: 0 as *mut uts_ns, pid: 0, ipc: 0, cgroup: 0 };
 
 /// New ones of `flags`' kinds, copies of the caller's: 0 and `words`, or the errno and nothing.
 /// Safety: in a process's thread; `words` is a Set's room.
@@ -113,6 +120,9 @@ unsafe fn make(flags: u64, words: *mut u64) -> i32 {
     if ((flags & PID) != 0) {
         // Its children's would have to be inside its own twice over: Linux says the same.
         rc = if (me.child_domain != me.domain) -EINVAL else domain_alloc(me.domain, true, borrow mut set.pid as *mut u32);
+    }
+    if (rc == 0 && (flags & CGROUP) != 0) {
+        set.cgroup = cgroup_get_mine();
     }
     if (rc == 0 && (flags & IPC) != 0) {
         rc = domain_alloc(0, false, borrow mut set.ipc as *mut u32);
@@ -139,6 +149,7 @@ unsafe fn drop_(words: *u64) {
     utsns_put(x.uts);
     domain_put(x.pid);
     domain_put(x.ipc);
+    cgroup_put(x.cgroup);
 }
 
 /// `p`, a child that nothing else knows of yet, starts in the namespaces of `words`, a Set.
@@ -164,6 +175,10 @@ unsafe fn enter(p: *mut process, words: *u64) {
     if ((new.kinds & IPC) != 0) {
         domain_put(x.ipcns);
         x.ipcns = domain_get(new.ipc);
+    }
+    if ((new.kinds & CGROUP) != 0) {
+        cgroup_put(x.cgroupns);
+        x.cgroupns = cgroup_get(new.cgroup);
     }
 }
 
@@ -194,6 +209,11 @@ unsafe fn take(set: borrow mut Set) {
         x.ipcns = set.ipc;
         set.ipc = old;
     }
+    if ((set.kinds & CGROUP) != 0) {
+        let old = x.cgroupns;
+        x.cgroupns = set.cgroup;
+        set.cgroup = old;
+    }
     spin_unlock_irqrestore(lock, s);
     drop_(borrow *set as *Set as *u64);
 }
@@ -209,7 +229,7 @@ unsafe fn alone() -> bool =>
 unsafe fn unshare(a: *mut syscall_args) -> i64 {
     let flags = Ptr.toBorrow(a as *syscall_args).a[0];
     if ((flags & ~(KINDS | FS | FILES | SYSVSEM)) != 0) {
-        return -EINVAL as i64; // a user, a network or a cgroup namespace among them: not made yet
+        return -EINVAL as i64; // a user or a network namespace among them: not made yet
     }
     if ((flags & (KINDS | FS | FILES)) != 0 && !alone()) {
         return -EINVAL as i64;
@@ -263,7 +283,7 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
         return -EINVAL;
     }
     var set = none();
-    set.kinds = kind & KINDS; // the machine's one network and cgroup namespace: there already
+    set.kinds = kind & KINDS; // the machine's one network namespace: there already
     if (kind == MNT) {
         set.mnt = mountns_get(ptr as *mut mount_ns);
     } else if (kind == UTS) {
@@ -272,6 +292,8 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
         set.pid = domain_get(id);
     } else if (kind == IPC) {
         set.ipc = domain_get(id);
+    } else if (kind == CGROUP) {
+        set.cgroup = cgroup_get(id);
     }
     if (kind != MNT) {
         take(mut set);

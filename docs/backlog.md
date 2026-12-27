@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 10 | 1 | 5 | 16 |
+| Security and isolation | 0 | 10 | 1 | 6 | 17 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **18** | **38** | **122** | **226** |
+| **all** | **48** | **18** | **38** | **123** | **227** |
 
 ## Block devices
 
@@ -398,7 +398,7 @@ Open lines (struck lines are not counted):
 - **SEC-7** security, M. AArch64 UAO, E0PD, BTI and PAC unused.
 - ~~**SEC-8** security, M. No documented speculative-execution policy or tested mitigations.~~ Done 2026-12-23: [the policy](kernel/security/speculation.md), retpolines, fences, masked indexes, and what each processor offers ([report](audit/2026-12-23-cpu-mitigations-report.md)).
 - **SEC-9** security, S. musl leaves `libc.so`'s own RELRO writable on AArch64 (`PAGE_SIZE` 0 when recorded).
-- **SEC-10** security, L. Network namespaces, cgroups-style accounting, capabilities beyond handle rights. (Mount namespaces with places and a root of their own, process domains with numbers of their own, and IPC namespaces: done 2026-12-24, `container-view`, [report](audit/2026-12-24-container-view-report.md).)
+- **SEC-10** security, L. Network namespaces, capabilities beyond handle rights. (Mount namespaces with places and a root of their own, process domains with numbers of their own, and IPC namespaces: done 2026-12-24, `container-view`, [report](audit/2026-12-24-container-view-report.md). Limits on memory, processor time and number: `container-limits`, [report](audit/2026-12-24-container-limits-report.md).)
 - **SEC-11** usability, L. Container tooling over the existing primitives (with syscall filtering); Docker/Kubernetes compatibility after it.
 - **SEC-12** nice-to-have, S. No supplementary groups at login (`initgroups`).
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
@@ -412,6 +412,7 @@ Open lines (struck lines are not counted):
 - ~~**SEC-21** security, S. A Linux program confined to a process domain could signal processes outside it, those of its own user or, with the privilege, anyone's: the Linux personality's `kill`, `tgkill` and `tkill` asked for the credentials and not for the domain, as the native `kill` does; `capget` read their privileges.~~ Done by the `domain-signals` unit; `tools/domain-signals-probe.py`.
 - **SEC-22** security, L. No user namespaces: a container's root is the machine's uid 0, held in by its privileges, its filter and its namespaces, and only a privileged program can make one (`CLONE_NEWUSER` is `-EINVAL`).
 - **SEC-23** nice-to-have, M. Namespaces are a process's and not a thread's: `unshare` and `setns` are `-EINVAL` to a program with more than one thread, where Linux allows some; and the numbers of a PID namespace skip when something starts outside it, which tells that the machine is busy.
+- **SEC-24** nice-to-have, M. Control groups do not count what the kernel allocates for a program (page tables, handles, socket buffers); a group's weight is spread over the machine's processors and not moved to where it runs; `memory.high`, `io` and `cpuset` are not there.
 - ~~**SEC-26** security, S. Where the firmware had left CR4.PGE set, the kernel's global translations outlived the way to a program's own page tables on a processor with Meltdown.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 
 ## Testing and CI

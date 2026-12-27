@@ -74,6 +74,8 @@ extern "C" {
 extern "C" {
     /// ptimer.cee: the POSIX timers on CPU time.
     @effects() // called in interrupt context
+    fn cgroup_tick(user: bool, ns: u64);
+    @effects() // called in interrupt context
     fn ptimers_tick(p: *mut process, t: *mut thread);
 }
 
@@ -114,6 +116,7 @@ unsafe fn tick(frame: *arch_trap_frame) {
         let _ = signal_send(p, SIGPROF, 0 as *signal_info);
     }
     ptimers_tick(p, t);
+    cgroup_tick(user, TICK_NS);
 }
 
 /// The run time of every thread the process has had, with the running ones' current stretch (sched_thread_run_ns; the

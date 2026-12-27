@@ -738,6 +738,15 @@ LINUXTEST_MARKERS = [
     r"^lxns: join ok$",
     r"^lxns: refused ok$",
     r"^lxns: ok$",
+    # lxcgroup: control groups.
+    r"^lxcgroup: tree ok$",
+    r"^lxcgroup: number ok$",
+    r"^lxcgroup: memory ok$",
+    r"^lxcgroup: time ok$",
+    r"^lxcgroup: stop ok$",
+    r"^lxcgroup: watch ok$",
+    r"^lxcgroup: view ok$",
+    r"^lxcgroup: ok$",
 ]
 if USBCD:
     LINUXTEST_MARKERS += [r"^lxext: drive ok$"]

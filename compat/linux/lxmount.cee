@@ -86,7 +86,7 @@ extern "C" {
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn process_current() -> *mut process;
-    fn process_domain_next(domain: u32, after: u32) -> *mut process;
+    fn process_set_next(among: extern "C" fn(*process, u32) -> bool, id: u32, after: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn vnode_get(vn: *mut vnode);
     fn mountns_current() -> *mut mount_ns;
@@ -452,6 +452,10 @@ unsafe fn below(path: *CChar, dir: *CChar) -> *CChar {
     return if (strncmp(path, dir, n) == 0 && (c == 0 || c == 0x2F)) rest else 0 as *CChar;
 }
 
+/// Safety: process_set_next's.
+@callback
+unsafe fn every(p: *process, id: u32) -> bool => true;
+
 /// What the processes of the caller's namespace stand by follows its root, from `was` to `now`, as on Linux: a directory
 /// that is the old root is the new one, and a process whose own root is either has none of its own any more, so that it
 /// follows the next change too. The name that a program was started by was one in the old root, so it is none now
@@ -459,7 +463,7 @@ unsafe fn below(path: *CChar, dir: *CChar) -> *CChar {
 /// Safety: the caller holds both; no lock held.
 unsafe fn rootsFollow(was: *mut vnode, now: *mut vnode) {
     let ns = mountns_current();
-    var p = process_domain_next(0, 0);
+    var p = process_set_next(every, 0, 0);
     while (!p.isNull()) {
         let x = Ptr.toBorrowMut(p);
         let lock = borrow mut x.lock as *mut spinlock_t;
@@ -489,7 +493,7 @@ unsafe fn rootsFollow(was: *mut vnode, now: *mut vnode) {
         }
         let at = x.pid;
         process_put(p);
-        p = process_domain_next(0, at);
+        p = process_set_next(every, 0, at);
     }
 }
 

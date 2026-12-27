@@ -77,6 +77,7 @@ struct thread {
     int priority;                       /* (rq) the effective priority the scheduler keys on */
     int base_prio;                      /* (pi) the created priority; `priority` equals it except while boosted by priority inheritance */
     int32_t nice;                       /* (atomic) its nice value, -20..19: its process's, 0 for a kernel thread */
+    uint64_t cgroup;                    /* (atomic) its control group, and what it weighs there while it runs (cgroup.cee) */
     cpumask_t affinity;
     int cpu;                            /* (rq) run queue this thread belongs to */
     uint64_t slice_left_ns;             /* (rq) */

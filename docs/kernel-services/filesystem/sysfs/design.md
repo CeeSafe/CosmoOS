@@ -26,7 +26,7 @@ here: a setting is `sysctl`'s, an interface's is netlink's or `netctl`'s.
 | `class/tpm/tpm0/` | the TPM's version, 2, and its SHA-256 registers, `pcr-sha256/0` to `23` | `tpm_register` ([the TPM](../../../drivers/acpi/design.md)) |
 | `kernel/mm/transparent_hugepage/` | `never`, and the size one would have | this kernel makes none |
 | `firmware/efi/fw_platform_size` | 64: every machine here starts by UEFI | |
-| `fs/cgroup/` | an empty directory: there are no control groups | |
+| `fs/cgroup/` | an empty directory, on which `/etc/rc` mounts `cgroup2` (`docs/kernel/process/cgroups.md`) | |
 
 Each processor is a core of its own in one package. Linux says which of them
 share a core; this kernel does not ask the processor, so a program that wants one

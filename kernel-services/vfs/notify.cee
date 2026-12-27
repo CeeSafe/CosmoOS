@@ -264,6 +264,21 @@ unsafe fn file(vn: *mut vnode, mask: u32) {
     }
 }
 
+/// File `ino` of `mnt` has changed, says its file system, which has no node of it at hand.
+/// Safety: `mnt` is live.
+@export("notify_number")
+unsafe fn number(mnt: *mut mount, ino: u64, mask: u32) {
+    if (!watched()) {
+        return;
+    }
+    let s = spin_lock_irqsave(lock());
+    let any = tell(mnt as usize, ino, mask, 0, NO_NAME, 0, false, false);
+    spin_unlock_irqrestore(lock(), s);
+    if (any) {
+        let _ = waitqueue_wake_all(queue());
+    }
+}
+
 /// Something happened to a file that only its own watchers hear, and that says of no directory that it is one: its count
 /// of names, its own move.
 /// Safety: as notify_file.

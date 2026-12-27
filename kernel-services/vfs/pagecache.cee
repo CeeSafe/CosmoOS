@@ -127,6 +127,8 @@ extern "C" {
     const MOUNT_CACHE_IS_STORE: u32 = 2;
     const PG_PAGECACHE: u32 = 128;
     const PMM_FLAGS_ZERO: u32 = 4;
+    @cvalue("PMM_FLAGS_CHARGE_FILE")
+    const PMM_FLAGS_CHARGE_FILE: u32 = 16;
     const VNODE_REG: u32 = 1;
     /// pagecache.cee's errno.h, page.h, pagecache.h, pmm.h and vfs.h values
     @cvalue("PAGECACHE_WRITE_RUN == 8 && sizeof(struct pagecache_stats) == 11 * 8")
@@ -614,7 +616,9 @@ unsafe fn get(vn: *mut vnode, index: u64, err: borrow mut i32) -> *mut pc_entry 
     let fields = Ptr.toBorrowMut(e);
     fields.vn = vn;
     List.init(lruOf(e));
-    fields.page = pmm_alloc_pages(0, PMM_FLAGS_ZERO);
+    // What is in memory alone is its writer's, for a control group's limit; what a disk has can be let go.
+    let store = (mnt.flags & MOUNT_CACHE_IS_STORE) != 0;
+    fields.page = pmm_alloc_pages(0, PMM_FLAGS_ZERO | (if (store) PMM_FLAGS_CHARGE_FILE else 0));
     if (fields.page.isNull()) {
         kfree(e as *mut void);
         let _ = mnt.cache_pages.fetchSubWith(1, Ordering.Relaxed);

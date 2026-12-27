@@ -217,6 +217,7 @@ struct process {
      * children start: its own but after unshare or setns. */
     uint32_t domain, child_domain;
     uint32_t ipcns;                   /* whose System V shared memory it names (shm.cee); 0: the system's */
+    uint32_t cgroup, cgroupns;        /* its control group (cgroup.cee), under `lock`, and the one its files start at */
     struct vnode *root;
     /* The mounts this process can see. Referenced; inherited, and a new
      * one is started only at spawn. Never NULL for a user process; NULL
@@ -448,9 +449,8 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
                   bool set_pgid, pid_t pgid, bool new_session, bool foreground, uint32_t priv_drop,
                   pid_t *pid_out);
 
-/* The process of `domain`, or of one inside it (domain.cee), with the smallest
- * pid above `after`, referenced; NULL after the last. */
-struct process *process_domain_next(uint32_t domain, pid_t after);
+/* The process that `in` says belongs to `id` with the smallest pid above `after`, referenced; NULL after the last. */
+struct process *process_set_next(bool (*in)(const struct process *p, uint32_t id), uint32_t id, pid_t after);
 
 /* Whether `p`'s syscall filter forbids starting a program of the other
  * personality: the mask is indexed by call number and the two number

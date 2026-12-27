@@ -17,6 +17,7 @@
  * the rest.
  */
 
+#include <kernel/cgroup_types.h>
 #include <kernel/fair.h>
 #include <kernel/panic.h>
 #include <kernel/percpu.h>
@@ -70,6 +71,8 @@ static void rr_enqueue(struct runqueue *rq, struct thread *t, bool at_head)
     t->yield_pending = false;
     rq->bitmap |= (uint64_t)1 << t->priority;
     rq->nr_running++;
+    if (t->cgroup != 0)
+        cgroup_runs(t, true);
 #if CONFIG_DEBUG
     t->ready_since_ns = clock_now_ns();
 #endif
@@ -138,7 +141,9 @@ static void rr_charge(struct runqueue *rq, struct thread *t, uint64_t now_ns)
     if (t->priority == FAIR_LEVEL) {
         uint64_t from = t->last_start_ns > t->vruntime_stamp_ns ? t->last_start_ns : t->vruntime_stamp_ns;
         int32_t nice = __atomic_load_n(&t->nice, __ATOMIC_RELAXED);
-        t->vruntime = fair_charge(t->vruntime, clock_delta_ns(now_ns, from), fair_weight(nice));
+        uint64_t ran = clock_delta_ns(now_ns, from);
+        uint32_t weight = t->cgroup != 0 ? cgroup_ran(t, fair_weight(nice), ran) : fair_weight(nice);
+        t->vruntime = fair_charge(t->vruntime, ran, weight);
     }
     t->vruntime_stamp_ns = now_ns;
     struct thread *left = fair_leftmost(rq);

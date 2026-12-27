@@ -993,7 +993,9 @@ with.
 - **`setns` into a mount namespace** makes its root the caller's root and
   directory. It takes any fd of `/proc/PID/ns` or of a mounted one, and
   a second argument that is 0 or the kind.
-- **`CLONE_NEWUSER`, `CLONE_NEWNET` and `CLONE_NEWCGROUP`** are `-EINVAL`:
+- **`CLONE_NEWCGROUP`** makes the caller's control group the top of the
+  tree it sees (`docs/kernel/process/cgroups.md`).
+- **`CLONE_NEWUSER` and `CLONE_NEWNET`** are `-EINVAL`:
   not there yet, which is what Linux answers when it is built without
   them.
 - All of it takes `CAP_SYS_ADMIN`, and `setns` into a mount namespace

@@ -32,7 +32,7 @@ struct page {
     uint8_t  order;      /* free: buddy order; allocated: allocation order */
     uint8_t  zone;       /* enum pmm_zone_id */
     uint16_t reserved0;
-    uint32_t reserved1;
+    uint32_t group;      /* the control group it is counted for (cgroup.cee), 0 for none */
     union {
         struct list_node buddy;  /* PG_BUDDY */
         struct slab *slab;       /* PG_SLAB */

@@ -29,6 +29,7 @@ extern "C" {
         domain: u32;
         child_domain: u32;
         ipcns: u32;
+        cgroupns: u32;
     }
     struct vnode_ops {
         evict: extern "C" fn(*mut vnode);
@@ -68,6 +69,8 @@ extern "C" {
     fn utsns_put(ns: *mut uts_ns);
     fn domain_get(id: u32) -> u32;
     fn domain_put(id: u32);
+    fn cgroup_get(id: u32) -> u32;
+    fn cgroup_put(id: u32);
     fn vfs_register_fs(fs: *mut fs_type) -> i32;
     fn vfs_mount_internal(name: *CChar, out: *mut *mut mount) -> i32;
     fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
@@ -91,7 +94,8 @@ const PID: u32 = 0x20000000;
 const NET: u32 = 0x40000000;
 
 /// One namespace, and a reference on it. `ptr` is a mount or a uts namespace; `id` a process domain, or the number of an
-/// IPC namespace, which is one too. The machine has one user, one cgroup and one network namespace, with neither.
+/// IPC namespace, which is one too, or of the control group that a cgroup namespace starts at. The machine has one user
+/// and one network namespace, with neither.
 struct Ns {
     kind: u32;
     id: u32;
@@ -178,6 +182,8 @@ unsafe fn hold(ns: Ns) -> Ns {
         let _ = mountns_get(ns.ptr as *mut mount_ns);
     } else if (ns.kind == UTS) {
         let _ = utsns_get(ns.ptr as *mut uts_ns);
+    } else if (ns.kind == CGROUP) {
+        let _ = cgroup_get(ns.id);
     } else {
         let _ = domain_get(ns.id);
     }
@@ -191,6 +197,8 @@ unsafe fn drop_(ns: *Ns) {
         mountns_put(n.ptr as *mut mount_ns);
     } else if (n.kind == UTS) {
         utsns_put(n.ptr as *mut uts_ns);
+    } else if (n.kind == CGROUP) {
+        cgroup_put(n.id);
     } else {
         domain_put(n.id);
     }
@@ -212,6 +220,8 @@ unsafe fn of(p: *mut process, i: u32) -> Ns {
         out.id = if (i == CHILDREN) x.child_domain else x.domain;
     } else if (kind == IPC) {
         out.id = x.ipcns;
+    } else if (kind == CGROUP) {
+        out.id = x.cgroupns;
     }
     out = hold(out);
     spin_unlock_irqrestore(lock, s);

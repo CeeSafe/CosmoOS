@@ -345,7 +345,7 @@ described where the native object it reaches is:
 | `statx`, `statfs`, `fstatfs` | VFS `stat` (`struct cosmo_stat`) and `vnode_statfs` (`put_statfs`: the fsid is the mount's id) |
 | `chown`, `lchown`, `fchown`, `fchownat`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`, `chroot` | the native ownership calls 108-112: `design.md` here, `docs/kernel-services/vfs/design.md`, `docs/kernel/security/design.md` |
 | `mount`, `umount2`, `pivot_root` | `vfs_mount_at`, `vfs_bind_at`, `vfs_mount_move`, `vfs_remount_at`, `vfs_pivot_root`, `vfs_umount_at`: `docs/kernel-services/vfs/api.md`; the flags in design.md, "Mounting" |
-| `unshare`, `setns`, and `clone`'s `CLONE_NEWNS`, `NEWUTS`, `NEWIPC`, `NEWPID` | `lx_nsset_make` and the kinds' own files: design.md, "Namespaces" |
+| `unshare`, `setns`, and `clone`'s `CLONE_NEWNS`, `NEWUTS`, `NEWIPC`, `NEWPID`, `NEWCGROUP` | `lx_nsset_make` and the kinds' own files: design.md, "Namespaces" |
 | `reboot`, `settimeofday`, `clock_settime` | `SYS_reboot` and the wall clock, under privileges: `design.md` here, `docs/kernel/security/design.md` |
 | `getrlimit`, `setrlimit`, `prlimit64` | rlimits: `docs/kernel/process/api.md`, `docs/kernel/security/api.md` |
 | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `getresuid`, `setresgid`, `getresgid`, `getgroups`, `setgroups` | credentials (`kernel/process/cred.cee`): `docs/kernel/process/api.md`, `docs/kernel/security/` |

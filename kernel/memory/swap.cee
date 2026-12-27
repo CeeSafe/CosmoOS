@@ -32,7 +32,14 @@ extern "C" {
     struct page {
         flags: u32;
         refcount: AtomicU32;
+        group: u32;
     }
+    fn cgroup_full() -> bool;
+    fn cgroup_make_room() -> bool;
+    fn cgroup_limited() -> bool;
+    fn cgroup_page_charge_to(pg: *mut page, group: u32);
+    fn cgroup_swap_full(group: u32) -> bool;
+    fn cgroup_swap_count(group: u32, more: bool);
     struct vm_file_map {
         shared: bool;
     }
@@ -135,6 +142,8 @@ extern "C" {
     const PAGE_SIZE: usize = 4096;
     const PG_PAGECACHE: u32 = 128;
     const PMM_FLAGS_ZERO: u32 = 4;
+    @cvalue("PMM_FLAGS_CHARGE")
+    const PMM_FLAGS_CHARGE: u32 = 8;
     const KLOG_ERROR: u32 = 3;
     const KLOG_INFO: u32 = 1;
     const VM_PROT_EXEC: u32 = 4;
@@ -181,7 +190,8 @@ struct Area {
     busy: u32;      // reads and writes in progress
     failed: u32;    // slots that could not be written, and are not tried again
     refs: *mut u16; // per slot: the words that name it, and reads in progress
-    seq: *mut u64;  // per slot: the number of the write that is in it, the cipher's nonce
+    seq: *mut u64;  // per slot: the number of the write that is in it, the cipher's nonce, and above it the control
+                    // group it is counted for (cgroup.cee)
     key: [u8; 32];
 }
 
@@ -425,6 +435,20 @@ unsafe fn slotPut(word: u64) {
     refs.write(left);
     if (left == 0) {
         a.free += 1;
+        uncount(a, word);
+    }
+}
+
+const GROUP_SHIFT: u32 = 52;
+
+/// The slot of `word` is counted for no group any more.
+/// Safety: under LOCK; nothing reads the slot.
+unsafe fn uncount(a: borrow Area, word: u64) {
+    let seq = a.seq.add(slotOfWord(word) as usize);
+    let group = truncate<u32>(seq.read() >> GROUP_SHIFT);
+    if (group != 0) {
+        cgroup_swap_count(group, false);
+        seq.write(0);
     }
 }
 
@@ -773,18 +797,27 @@ unsafe fn fault(space: *mut vm_space, r: *vm_region, address: usize, sleeps: boo
         return if (sleeps) -ENOMEM else -EFAULT;
     }
     arch_irq_enable();
-    let rc = bring(space, va, word);
+    let rc = bring(space, va, word, false);
     arch_irq_disable();
     return rc;
 }
 
 /// Reads slot `word` into a fresh frame and makes that page `va`'s, if `word` is still what it is; the caller's use of
-/// the slot is given back.
-/// Safety: thread context, no lock held; `space` is live, the slot is held once by the caller and its disk `busy`.
-unsafe fn bring(space: *mut vm_space, va: u64, word: u64) -> i32 {
-    var frame = pmm_alloc_pages(0, 0);
-    while (frame.isNull() && waitForMemory(true)) {
-        frame = pmm_alloc_pages(0, 0);
+/// the slot is given back. The page is counted for the caller, whose space it is; when the disk is given up (`away`)
+/// for whoever the slot was counted for.
+/// Safety: thread context, no lock held; `space` is live unless `away`, the slot is held once by the caller and its
+/// disk `busy`.
+unsafe fn bring(space: *mut vm_space, va: u64, word: u64, away: bool) -> i32 {
+    let flags = if (away) 0 as u32 else PMM_FLAGS_CHARGE;
+    var frame = pmm_alloc_pages(0, flags);
+    while (frame.isNull() && (if (away) waitForMemory(true) else makePlace(space))) {
+        frame = pmm_alloc_pages(0, flags);
+    }
+    if (!frame.isNull() && away) {
+        let group = truncate<u32>(Ptr.toBorrow(area(areaOfWord(word)) as *Area).seq.add(slotOfWord(word) as usize).read() >> GROUP_SHIFT);
+        if (group != 0) {
+            cgroup_page_charge_to(frame, group); // the slot, which the caller holds, still is
+        }
     }
     var rc = if (frame.isNull()) -ENOMEM else readSlot(word, frame);
     let state = lockAll();
@@ -984,7 +1017,7 @@ unsafe fn take(space: *mut vm_space, va: u64) -> *mut page {
         return none;
     }
     let frame = phys_to_page(pa);
-    if (frame.isNull() || !alone(frame as *page)) {
+    if (frame.isNull() || !alone(frame as *page) || cgroup_swap_full(Ptr.toBorrow(frame as *page).group)) {
         return none;
     }
     let state = lockAll();
@@ -1062,7 +1095,11 @@ unsafe fn writeOut() -> u32 {
         pmm_page_get(frameOf(word)); // while it is read, whatever becomes of the page
         let a = Ptr.toBorrow(area(areaOfWord(slot)) as *Area);
         WRITES += 1;
-        a.seq.add(slotOfWord(slot) as usize).write(WRITES);
+        let group = Ptr.toBorrow(frameOf(word) as *page).group;
+        a.seq.add(slotOfWord(slot) as usize).write(WRITES | (group as u64) << GROUP_SHIFT);
+        if (group != 0) {
+            cgroup_swap_count(group, true);
+        }
         run[n as usize] = Written {
             space: q.space,
             va: q.va,
@@ -1097,6 +1134,7 @@ unsafe fn writeOut() -> u32 {
         let same = !at.isNull() && at.read() == (w.frame as usize as u64 | HELD | WRITING);
         if (rc != 0) {
             Ptr.toBorrow(a as *Area).refs.add(slotOfWord(w.word) as usize).write(NO_SLOT); // not tried again
+            uncount(Ptr.toBorrow(a as *Area), w.word);
             {
                 let t = Ptr.toBorrowMut(a);
                 t.failed += 1;
@@ -1280,14 +1318,38 @@ unsafe fn waitForMemory(sleeps: bool) -> bool {
 /// Safety: vmm.c's, from the fault handler.
 @export("vm_swap_wait")
 unsafe fn faultWait(space: *mut vm_space, sleeps: bool) -> bool {
-    if (!sleeps || ACTIVE.load() == 0) {
+    if (!sleeps) {
         return false;
     }
     let s = Ptr.toBorrow(space as *vm_space);
     arch_irq_enable();
-    let more = if (s.anon_pages >= s.limit_anon_pages) shrink(space) else waitForMemory(true);
+    let over = s.anon_pages >= s.limit_anon_pages;
+    let more = if (over) ACTIVE.load() != 0 && shrink(space) else makePlace(space);
     arch_irq_disable();
     return more;
+}
+
+/// There was no frame for the caller, whose space it is: a group at its limit first has the caller's own pages go,
+/// and then ends a process of its own; otherwise swapd is asked. A group that is not at its limit was a moment ago, when
+/// the machine has frames: another process in it has let go of some since. True: try again.
+/// Safety: thread context, interrupts on, no lock held.
+unsafe fn makePlace(space: *mut vm_space) -> bool {
+    if (!cgroup_full()) {
+        return (cgroup_limited() && memory().free != 0) || waitForMemory(true);
+    }
+    return (ACTIVE.load() != 0 && shrink(space)) || cgroup_make_room();
+}
+
+/// A zeroed page of a program's own, counted for the caller's group, where no fault asks for it: as one would, it waits
+/// for place. Null: there is none, or the caller is to end.
+/// Safety: thread context, interrupts on, no lock held; `space` is the caller's, or null when it has none.
+@export("vm_page_charged")
+unsafe fn pageCharged(space: *mut vm_space) -> *mut page {
+    var frame = pmm_alloc_pages(0, PMM_FLAGS_ZERO | PMM_FLAGS_CHARGE);
+    while (frame.isNull() && !space.isNull() && makePlace(space)) {
+        frame = pmm_alloc_pages(0, PMM_FLAGS_ZERO | PMM_FLAGS_CHARGE);
+    }
+    return frame;
 }
 
 /// A program at the limit of what it may have in memory: some of its own pages go to make place for the next. False
@@ -1552,8 +1614,8 @@ unsafe fn swapOff(bd: *mut blkdev) -> i32 {
 }
 
 /// Brings back one page of disk `place` whose leaf is in bucket `at`; moves `at` on when there is none.
-/// Safety: swapOff's; no lock held. The space may be destroyed meanwhile: `bring` only compares its address, and the
-/// slot that is held cannot become another page's.
+/// Safety: swapOff's; no lock held. The space may be destroyed meanwhile: `bring`, `away`, only compares its address,
+/// and the slot that is held cannot become another page's.
 unsafe fn emptyBucket(place: usize, at: *mut usize) -> i32 {
     let state = lockAll();
     var leaf = LEAVES[at.read()];
@@ -1572,7 +1634,7 @@ unsafe fn emptyBucket(place: usize, at: *mut usize) -> i32 {
                 t.busy += if (mine) 1 else 0;
             }
             unlockAll(state);
-            return if (mine) bring(space, va, word) else -ENOMEM;
+            return if (mine) bring(space, va, word, true) else -ENOMEM;
         }
         leaf = l.next;
     }

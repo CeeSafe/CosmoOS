@@ -39,8 +39,9 @@ extern "C" {
     fn process_current() -> *mut process;
     fn process_lookup(pid: u32) -> *mut process;
     fn process_put(p: *mut process);
+    fn cgroup_left(p: *mut process);
     fn process_kill(p: *mut process, sig: i32);
-    fn process_domain_next(domain: u32, after: u32) -> *mut process;
+    fn process_set_next(among: extern "C" fn(*process, u32) -> bool, id: u32, after: u32) -> *mut process;
     fn process_wait_child(pid: i32, flags: u32, who: *mut u32, status: *mut i32, usage: *mut cputime_pair) -> i32;
     fn shm_namespace_gone(ns: u32);
     fn thread_sleep_ns(ns: u64);
@@ -354,12 +355,18 @@ unsafe fn withdraw(id: u32, pid: u32) {
     unlockAll(s);
 }
 
+/// Whether `p` is in domain `id`, or in one inside it.
+/// Safety: process_set_next's: `p` is live.
+@callback
+unsafe fn member(p: *process, id: u32) -> bool => sees(id, Ptr.toBorrow(p).domain);
+
 /// Process `p`, whose last thread is the caller, ends. When it is the init of a domain, so does every other process
 /// there, and it goes only when they are gone: whoever waits for a container's first process then finds nothing of
 /// the container left, no file open and no directory in use.
 /// Safety: `p` is the caller's process, which is exiting; no lock held.
 @export("domain_end")
 unsafe fn end(p: *mut process) {
+    cgroup_left(p);
     let id = Ptr.toBorrow(p as *process).domain;
     let pid = Ptr.toBorrow(p as *process).pid;
     if (id == 0) {
@@ -376,7 +383,7 @@ unsafe fn end(p: *mut process) {
     var wait = MS;
     while (ends) {
         var others: u32 = 0;
-        var q = process_domain_next(id, 0);
+        var q = process_set_next(member, id, 0);
         while (!q.isNull()) {
             let at = Ptr.toBorrow(q as *process).pid;
             if (q != p) {
@@ -384,7 +391,7 @@ unsafe fn end(p: *mut process) {
                 process_kill(q, SIGKILL);
             }
             process_put(q);
-            q = process_domain_next(id, at);
+            q = process_set_next(member, id, at);
         }
         var who: [u32; 2] = [1, 0];
         var status: i32 = 0;

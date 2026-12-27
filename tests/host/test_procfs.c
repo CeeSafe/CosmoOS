@@ -62,9 +62,9 @@ unsigned procfs_texts_live(void);
  * And for exfat, iso9660 and the three names of ext.cee in /proc/filesystems: without them it is
  * 0xdad8dbd7c1a9eb00 still. And for /proc/PID/mountinfo, with a process's mounts read under its lock: it was
  * 0x8d0aa478e6cee59c. And for /proc/PID/ns, with mountinfo listed before task: without both it is
- * 0xb7b670408c428120 still. And for
- * smaps in a process's list. */
-#define PROCFS_DIGEST 0x3ea32605bdf98df2ull
+ * 0xb7b670408c428120 still. And for smaps and cgroup in a process's list: without the two it is
+ * 0xa3c3e9faf4f61c5f still. */
+#define PROCFS_DIGEST 0x7cd196c95ff0cd9bull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -283,6 +283,11 @@ static struct vnode g_ns_file = { .type = VNODE_REG };
 static const char *const g_ns_names[] = { "mnt", "pid_for_children" };
 uint32_t nsfs_count(void) { return 2; }
 size_t nsfs_name(uint32_t i, char *out) { return strlcpy(out, g_ns_names[i], 20); }
+size_t cgroup_path(uint32_t id, uint32_t root, uint8_t *out, size_t room)
+{
+    int n = ksnprintf((char *)out, room, id == root ? "/" : "/%u/%u", root, id);
+    return (size_t)n < room ? (size_t)n : 0;
+}
 uint64_t nsfs_number(struct process *p, uint32_t i) { return 4026531840u + p->pid * 8u + i; }
 int nsfs_file(struct process *p, uint32_t i, struct vnode **out)
 {

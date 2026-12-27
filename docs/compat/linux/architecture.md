@@ -113,7 +113,7 @@ what Linux is.
   `WCONTINUED`.)
 - `ioctl` beyond the terminal requests,
   `epoll`/`select`, writable shared file mappings,
-  user, network and cgroup namespaces: later stages or never.
+  user and network namespaces: later stages or never.
 - Running a Linux distribution's userspace (stage 4).
 - Anything in the native personality or subsystems on behalf of Linux:
   the translation layer adapts to them, never the reverse.

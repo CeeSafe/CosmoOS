@@ -161,6 +161,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/elfparse.c \
 	kernel/process/audit.c \
 	kernel/process/domain.c \
+	kernel/process/cgroup.c \
 	kernel/process/cred.c \
 	kernel/process/process.c \
 	kernel/process/itimer.c \
@@ -248,6 +249,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/bind.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
+	kernel-services/filesystem/cgroupfs/cgroupfs.c \
 	kernel-services/filesystem/sysfs/sysfs.c \
 	kernel-services/filesystem/fat/fat.c \
 	kernel-services/filesystem/ext/ext.c \
