@@ -51,15 +51,15 @@ void nat_portforward_config(const char *cfg);
 void nat_portforward_apply(const char *cfg);
 /* Add one rule (proto IPPROTO_TCP/UDP, ports host order, guest_ip network
  * order). 0 on success; -EINVAL (invalid fields or the target is not on the
- * guest tap's subnet), -EEXIST (already bound), -ENOSPC (table full). */
-int nat_pf_add(uint8_t proto, uint16_t host_port, uint32_t guest_ip, uint16_t guest_port);
+ * guest tap's subnet), -EEXIST (already bound), -ENOSPC (table full). nat_pf_publish's `here`: for the machine's own programs alone. */
+int nat_pf_add(uint8_t proto, uint16_t host_port, uint32_t guest_ip, uint16_t guest_port); int nat_pf_publish(uint8_t proto, uint16_t host_port, uint32_t guest_ip, uint16_t guest_port, bool here);
 /* Remove the rule bound to (proto, host_port) and reap the DNAT conntrack
  * entries it created (so an in-flight flow stops at once). false if none. */
 bool nat_pf_del(uint8_t proto, uint16_t host_port);
-void nat_pf_clear(void);
+void nat_pf_clear(void); bool nat_pf_dialled(uint8_t proto, uint32_t *ip, uint16_t *port);   /* a forwarded port on an address of ours, connected to from here: the guest's */
 
 struct nat_pf_rule {              /* one port-forward rule, for listing */
-    uint8_t proto;
+    uint8_t proto; bool here;
     uint16_t host_port;           /* host order */
     uint16_t guest_port;          /* host order */
     uint32_t guest_ip;            /* network order */

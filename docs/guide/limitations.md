@@ -163,5 +163,6 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   cannot tell, but code that writes the very page it runs from ends with
   `SIGSEGV`. Native CosmoOS programs stay static.
   No desktop software (`docs/plan.md`). What a container is made of is there
-  (namespaces, control groups, networks), but no container tool in a package,
-  and no user namespaces, so it takes root.
+  (namespaces, control groups, networks, layers of images), and Podman's own
+  build for Linux runs containers from ordinary images with it. There is no
+  container tool in a package, and no user namespaces, so it takes root.

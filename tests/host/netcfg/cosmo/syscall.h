@@ -12,5 +12,6 @@ long cosmo_unlink(const char *path);
 long cosmo_rename(const char *from, const char *to);
 long cosmo_sethostname(const char *name, size_t len);
 long cosmo_sleep_ns(uint64_t ns);
+long cosmo_syscall6(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
 
 #endif

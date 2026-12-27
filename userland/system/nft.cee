@@ -1,0 +1,912 @@
+// nft.cee - The part of Linux's nft that container tools need: Netavark, Podman's network tool, hands its rules to a
+// program of that name (docs/userland/design.md, "nft"). A whole user program in CeeSafe.
+//
+//   nft -j -f -                      the commands of a JSON document from standard input, all or none
+//   nft -j list table inet NAME      what a table holds, as nft says it
+//
+// CosmoOS has no nftables. Of what such a table does, the machine does most by itself: it translates what containers
+// send, forwards between its networks and answers their name server. So the rules for that are kept and listed, since
+// Netavark looks for its own to take them away, and the ones that publish a port are put in force through
+// /dev/net/tapctl. A rule that would do something else is refused, and nothing of its document counts: a rule kept
+// and not in force would be a promise broken.
+//
+// The state is /run/nft.state, a line for each chain and rule, as they are listed. It lives as long as the kernel's
+// forwards, until the machine stops.
+
+@header("cosmo/syscall.h", "uapi/cosmo/netctl.h")
+extern "C" {
+    struct cosmo_netctl {
+        version: u16;
+        op: u16;
+        proto: u8;
+        here: u8;
+        host_port: u16;
+        guest_port: u16;
+        reserved2: u16;
+        guest_addr: u32;
+    }
+    struct cosmo_netctl_list {
+        version: u16;
+        count: u16;
+    }
+    struct cosmo_netctl_rule {
+        proto: u8;
+        here: u8;
+        host_port: u16;
+        guest_port: u16;
+        guest_addr: u32;
+    }
+    @cvalue("COSMO_NETCTL_VERSION")
+    const VERSION: u16 = 11;
+    @cvalue("COSMO_NETCTL_FORWARD_ADD")
+    const FORWARD_ADD: u16 = 1;
+    @cvalue("COSMO_NETCTL_FORWARD_DEL")
+    const FORWARD_DEL: u16 = 2;
+    @cvalue("COSMO_NETCTL_PROTO_TCP")
+    const TCP: u8 = 6;
+    @cvalue("COSMO_NETCTL_PROTO_UDP")
+    const UDP: u8 = 17;
+    @cvalue("COSMO_O_WRONLY")
+    const O_WRITE: i32 = 1;
+    @cvalue("COSMO_O_RDONLY")
+    const O_READ: i32 = 0;
+    @cvalue("COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_TRUNC")
+    const O_MAKE: i32 = 0x241;
+    @cvalue("COSMO_O_RDWR | COSMO_O_CREAT")
+    const O_KEEP: i32 = 0x42;
+    @cvalue("SYS_file_lock")
+    const SYS_FILE_LOCK: i64 = 123;
+    const COSMO_ENOENT: i32 = 2;
+    const COSMO_EEXIST: i32 = 17;
+    const COSMO_ENOMEM: i32 = 12;
+    const COSMO_EINVAL: i32 = 22;
+    const COSMO_ENOSPC: i32 = 28;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    fn cosmo_open(path: *CChar, flags: i32, mode: u32) -> isize;
+    fn cosmo_read(h: i32, buf: *mut void, len: usize) -> isize;
+    fn cosmo_write(h: i32, buf: *void, len: usize) -> isize;
+    fn cosmo_close(h: i32) -> isize;
+    fn cosmo_rename(from: *CChar, to: *CChar) -> isize;
+}
+
+@header("string.h", "stdlib.h")
+extern "C" {
+    @effects()
+    fn strlen(s: *CChar) -> usize;
+    fn strerror(err: i32) -> *mut CChar;
+    fn malloc(n: usize) -> *mut void;
+    fn free(p: *mut void);
+    fn memmove(to: *mut void, from: *void, n: usize) -> *mut void;
+}
+
+const STATE: StringView = "/run/nft.state\0";
+const FRESH: StringView = "/run/nft.state.new\0";
+const LOCKED: StringView = "/run/nft.lock\0";
+const DEVICE: StringView = "/dev/net/tapctl\0";
+/// An exclusive lock, waited for.
+const LOCK: i64 = 6;
+/// How long a document, or the state, may be.
+const ROOM: usize = 1048576;
+/// How deep values may be in one another.
+const DEEP: u32 = 32;
+const PORTS: usize = 64;
+/// More than /dev/net/tapctl's snapshot takes.
+const SNAPSHOT: usize = 65536;
+/// Netavark's table. The rules are read as Netavark means them, chains and all; another's would be read wrong.
+const TABLE: StringView = "netavark";
+
+// --- bytes that grow ---
+
+struct Text {
+    base: *mut u8;
+    used: usize;
+    /// More came than there is room for: what is there is not whole.
+    over: bool;
+}
+
+/// Safety: any; without memory the text is over from the start.
+unsafe fn text() -> Text {
+    let base = malloc(ROOM) as *mut u8;
+    return Text { base: base, used: 0, over: base.isNull() };
+}
+
+/// Safety: `t` is text()'s, and the slice is not used after a change to it.
+unsafe fn all(t: borrow Text) -> Slice<static, u8> =>
+    if (t.over) Slice.fromRaw(t.base as *u8, 0) else Slice.fromRaw(t.base as *u8, t.used);
+
+/// `what` put in at `at`. `what` is no part of `t`.
+/// Safety: as all(); `at` is at most `t.used`.
+unsafe fn insert(t: borrow mut Text, at: usize, what: Slice<u8>) {
+    if (t.over || what.length > ROOM - t.used) {
+        t.over = true;
+        return;
+    }
+    let _ = memmove(t.base.add(at + what.length) as *mut void, t.base.add(at) as *void, t.used - at);
+    let _ = memmove(t.base.add(at) as *mut void, what.ptr as *void, what.length);
+    t.used += what.length;
+}
+
+/// Safety: as insert().
+unsafe fn append(t: borrow mut Text, what: Slice<u8>) {
+    let at = t.used;
+    insert(t, at, what);
+}
+
+/// Safety: as all(); `from <= to <= t.used`.
+unsafe fn remove(t: borrow mut Text, from: usize, to: usize) {
+    let _ = memmove(t.base.add(from) as *mut void, t.base.add(to) as *void, t.used - to);
+    t.used -= to - from;
+}
+
+/// All of a file: 0, or a negated errno.
+/// Safety: as text().
+unsafe fn readAll(fd: i32, t: borrow mut Text) -> isize {
+    while (!t.over) {
+        if (t.used == ROOM) {
+            t.over = true;
+            return 0;
+        }
+        let n = cosmo_read(fd, t.base.add(t.used) as *mut void, ROOM - t.used);
+        if (n <= 0) {
+            return n;
+        }
+        t.used += truncate<usize>(n);
+    }
+    return 0;
+}
+
+/// Safety: any.
+unsafe fn writeAll(fd: i32, what: Slice<u8>) -> isize {
+    var done: usize = 0;
+    while (done < what.length) {
+        let n = cosmo_write(fd, what[done..].ptr as *void, what.length - done);
+        if (n <= 0) {
+            return if (n == 0) -5 else n;
+        }
+        done += truncate<usize>(n);
+    }
+    return 0;
+}
+
+// --- JSON, as places in a document ---
+
+fn blank(s: Slice<u8>, from: usize) -> usize {
+    var i = from;
+    while (i < s.length && (s[i] == 32 || s[i] == 10 || s[i] == 13 || s[i] == 9)) {
+        i += 1;
+    }
+    return i;
+}
+
+fn byteAt(s: Slice<u8>, i: usize) -> u8 => if (i < s.length) s[i] else 0;
+
+/// Past the string that starts at `i`, or null.
+fn pastString(s: Slice<u8>, i: usize) -> usize? {
+    var k = i + 1;
+    while (k < s.length && s[k] != 34) {
+        k += if (s[k] == 92) 2 else 1;
+    }
+    return if (k < s.length) k + 1 else null;
+}
+
+/// Past the value that starts at `i`, or null where there is none.
+fn past(s: Slice<u8>, i: usize, deep: u32) -> usize? {
+    let c = byteAt(s, i);
+    if (c == 34) {
+        return pastString(s, i);
+    }
+    if (c == 123 || c == 91) {
+        let end: u8 = c + 2;
+        var k = blank(s, i + 1);
+        if (deep == DEEP) {
+            return null;
+        }
+        if (byteAt(s, k) == end) {
+            return k + 1;
+        }
+        loop {
+            if (c == 123) {
+                if (byteAt(s, k) != 34) {
+                    return null;
+                }
+                k = blank(s, pastString(s, k) ?? { return null; });
+                if (byteAt(s, k) != 58) {
+                    return null;
+                }
+                k = blank(s, k + 1);
+            }
+            k = blank(s, past(s, k, deep + 1) ?? { return null; });
+            if (byteAt(s, k) == end) {
+                return k + 1;
+            }
+            if (byteAt(s, k) != 44) {
+                return null;
+            }
+            k = blank(s, k + 1);
+        }
+    }
+    var k = i;
+    while (k < s.length && (s[k] >= 97 && s[k] <= 122 || s[k] >= 48 && s[k] <= 57 || s[k] == 45 || s[k] == 43 ||
+        s[k] == 46 || s[k] == 69)) {
+        k += 1;
+    }
+    return if (k > i) k else null;
+}
+
+/// The place of the first member or element in the object or array at `i`, 0 when it is empty. The document has been
+/// through past(), so places in it are sound.
+fn first(s: Slice<u8>, i: usize) -> usize {
+    let k = blank(s, i + 1);
+    return if (byteAt(s, k) == 125 || byteAt(s, k) == 93) 0 else k;
+}
+
+/// The one after the member or element whose value is at `value`, or 0.
+fn after(s: Slice<u8>, value: usize) -> usize {
+    let k = blank(s, past(s, value, 0) ?? s.length);
+    return if (byteAt(s, k) == 44) blank(s, k + 1) else 0;
+}
+
+/// The value of the member at `i`.
+fn valueOf(s: Slice<u8>, i: usize) -> usize => blank(s, blank(s, pastString(s, i) ?? s.length) + 1);
+
+/// The words of the string at `i`; empty for something else.
+fn word<region r>(s: Slice<r, u8>, i: usize) -> Slice<r, u8> {
+    let end = if (byteAt(s, i) == 34) pastString(s, i) ?? 0 else 0;
+    return if (end == 0) s[..0] else s[i + 1..end - 1];
+}
+
+fn same(a: Slice<u8>, b: Slice<u8>) -> bool => a.length == b.length && a == b;
+
+fn is(a: Slice<u8>, name: StringView) -> bool => same(a, name.bytes());
+
+/// The value of member `name` of the object at `i`, or 0.
+fn member(s: Slice<u8>, i: usize, name: StringView) -> usize {
+    if (byteAt(s, i) != 123) {
+        return 0;
+    }
+    var k = first(s, i);
+    while (k != 0) {
+        if (is(word(s, k), name)) {
+            return valueOf(s, k);
+        }
+        k = after(s, valueOf(s, k));
+    }
+    return 0;
+}
+
+/// The number at `i`, or null.
+fn number(s: Slice<u8>, i: usize) -> u64? {
+    var v: u64 = 0;
+    var k = i;
+    while (byteAt(s, k) >= 48 && byteAt(s, k) <= 57 && v < 1000000000000) {
+        v = v * 10 + (s[k] - 48) as u64;
+        k += 1;
+    }
+    return if (k == i || k != (past(s, i, 0) ?? 0)) null else v;
+}
+
+// --- the ports a rule publishes ---
+
+struct Port {
+    proto: u8;
+    here: bool;
+    port: u16;
+    to: u16;
+    guest: u32;
+}
+
+struct Ports {
+    list: [Port; PORTS];
+    count: usize;
+}
+
+@constant
+fn noPort() -> Port => Port { proto: 0, here: false, port: 0, to: 0, guest: 0 };
+
+/// Four numbers with points between, as the network has them, or null.
+fn ipv4Of(a: Slice<u8>) -> u32? {
+    var v: u32 = 0;
+    var part: u32 = 256;
+    var parts: u32 = 0;
+    for (i in 0..a.length + 1) {
+        let c = byteAt(a, i);
+        if (c >= 48 && c <= 57) {
+            part = (if (part == 256) 0 else part * 10) + (c - 48) as u32;
+            if (part > 255) {
+                return null;
+            }
+        } else if (part == 256 || (i < a.length && c != 46)) {
+            return null;
+        } else {
+            v |= part << (8 * parts);
+            part = 256;
+            parts += 1;
+            if (parts > 4 || (parts == 4 && i < a.length)) {
+                return null;
+            }
+        }
+    }
+    return if (parts == 4) v else null;
+}
+
+struct Range {
+    low: u64;
+    high: u64;
+}
+
+/// A port, or {"range": [first, last]}.
+fn rangeAt(s: Slice<u8>, i: usize) -> Range? {
+    var low = number(s, i);
+    var high = low;
+    let pair = member(s, i, "range");
+    if (pair != 0 && first(s, pair) != 0) {
+        low = number(s, first(s, pair));
+        high = number(s, after(s, first(s, pair)));
+    }
+    let a = low ?? { return null; };
+    let b = high ?? { return null; };
+    return if (a == 0 || b < a || b > 65535) null else Range { low: a, high: b };
+}
+
+/// What is wrong with a rule, or empty: it is one that the machine keeps by itself, or it publishes ports, which `out`
+/// gets.
+fn judge(s: Slice<u8>, rule: usize, out: borrow mut Ports) -> StringView<static> {
+    let chain = word(s, member(s, rule, "chain"));
+    let expr = member(s, rule, "expr");
+    if (byteAt(s, expr) != 91) {
+        return "a rule without an expression";
+    }
+    if (is(chain, "NETAVARK-ISOLATION-1")) {
+        return "networks that are kept from each other (isolate) are not supported";
+    }
+    var proto: u8 = 0;
+    var here = false;
+    var ports: Range? = null;
+    var narrowed = false; // to something other than a port and 127.0.0.1
+    var invalid = false;  // about packets that belong to no connection
+    var k = first(s, expr);
+    while (k != 0) {
+        let name = word(s, first(s, k));
+        let v = valueOf(s, first(s, k));
+        if (is(name, "match")) {
+            let left = member(s, v, "left");
+            let right = member(s, v, "right");
+            let load = member(s, left, "payload");
+            let field = word(s, member(s, load, "field"));
+            let of = word(s, member(s, load, "protocol"));
+            let equal = is(word(s, member(s, v, "op")), "==");
+            invalid = invalid || is(word(s, right), "invalid");
+            if (is(field, "dport") && equal) {
+                proto = if (is(of, "tcp")) TCP else if (is(of, "udp")) UDP else 0;
+                ports = rangeAt(s, right);
+            } else if (is(field, "daddr") && equal && is(word(s, right), "127.0.0.1")) {
+                here = true;
+            } else {
+                narrowed = true;
+            }
+        } else if (is(name, "dnat")) {
+            let guest = ipv4Of(word(s, member(s, v, "addr"))) ?? {
+                return "only IPv4 addresses can be published to";
+            };
+            if (narrowed) {
+                return "a port is published for everybody or on 127.0.0.1, not on another address";
+            }
+            let from = ports ?? { return "a published port must be of TCP or UDP"; };
+            if (proto == 0) {
+                return "a published port must be of TCP or UDP";
+            }
+            let at = member(s, v, "port");
+            let to = if (at == 0) from else rangeAt(s, at) ?? { return "a published port's other end"; };
+            if (to.high - to.low != from.high - from.low) {
+                return "as many ports must be published as there are behind them";
+            }
+            for (i in 0..(from.high - from.low + 1) as usize) {
+                if (out.count == PORTS) {
+                    return "too many published ports";
+                }
+                out.list[out.count] = Port {
+                    proto: proto,
+                    here: here,
+                    port: truncate<u16>(from.low + i as u64),
+                    to: truncate<u16>(to.low + i as u64),
+                    guest: guest,
+                };
+                out.count += 1;
+            }
+        } else if (is(name, "jump") && is(chain, "NETAVARK-HOSTPORT-DNAT") && narrowed) {
+            return "a port is published for everybody or on 127.0.0.1, not on another address";
+        } else if (is(name, "drop")) {
+            if (!invalid && !is(chain, "NETAVARK-ISOLATION-2") && !is(chain, "NETAVARK-ISOLATION-3")) {
+                return "a rule that drops: vmctl filter has the machine's firewall";
+            }
+        } else if (!is(name, "jump") && !is(name, "accept") && !is(name, "masquerade") && !is(name, "mangle")) {
+            return "a statement that CosmoOS has no counterpart of";
+        }
+        k = after(s, k);
+    }
+    return "";
+}
+
+// --- the state: a line for each chain and rule ---
+
+/// Past the line that starts at `i`.
+fn lineEnd(s: Slice<u8>, i: usize) -> usize {
+    var k = i;
+    while (k < s.length && s[k] != 10) {
+        k += 1;
+    }
+    return if (k < s.length) k + 1 else k;
+}
+
+/// Whether the line at `i` is a `kind` of the table, and of `chain` where that is not empty: its object, or 0.
+fn lineOf(s: Slice<u8>, i: usize, kind: StringView, table: Slice<u8>, chain: Slice<u8>) -> usize {
+    let o = member(s, i, kind);
+    if (o == 0 || !same(word(s, member(s, o, "table")), table)) {
+        return 0;
+    }
+    let its = word(s, member(s, o, if (kind.length == 5) "name" else "chain"));
+    return if (chain.length == 0 || same(its, chain)) o else 0;
+}
+
+/// Every port that the rules of the state publish.
+fn published(s: Slice<u8>) -> Ports {
+    var out = Ports { list: [noPort(); PORTS], count: 0 };
+    var i: usize = 0;
+    while (i < s.length) {
+        let rule = member(s, i, "rule");
+        if (rule != 0) {
+            let _ = judge(s, rule, mut out);
+        }
+        i = lineEnd(s, i);
+    }
+    return out;
+}
+
+fn has(p: borrow Ports, x: borrow Port) -> bool {
+    for (i in 0..p.count) {
+        let e = borrow p.list[i];
+        if (e.proto == x.proto && e.here == x.here && e.port == x.port && e.to == x.to && e.guest == x.guest) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The next handle: one more than the highest there is.
+fn nextHandle(s: Slice<u8>) -> u64 {
+    var most: u64 = 0;
+    var i: usize = 0;
+    while (i < s.length) {
+        let rule = member(s, i, "rule");
+        let o = if (rule != 0) rule else member(s, i, "chain");
+        let n = number(s, member(s, o, "handle")) ?? 0;
+        most = if (n > most) n else most;
+        i = lineEnd(s, i);
+    }
+    return most + 1;
+}
+
+/// The object `o` of `doc` as a line of the state, with a handle of its own.
+/// Safety: as insert(), for `t` and `line`, which are not one.
+unsafe fn keep(t: borrow mut Text, line: borrow mut Text, doc: Slice<u8>, o: usize, kind: StringView, front: bool) {
+    let end = past(doc, o, 0) ?? { return; };
+    let s = all(t);
+    var at = s.length;
+    if (front) { // before the first rule of its chain
+        let table = word(doc, member(doc, o, "table"));
+        let chain = word(doc, member(doc, o, "chain"));
+        var i: usize = 0;
+        while (i < s.length && at == s.length) {
+            if (lineOf(s, i, "rule", table, chain) != 0) {
+                at = i;
+            }
+            i = lineEnd(s, i);
+        }
+    }
+    var digits: [u8; 64] = [0; 64];
+    var w = TextWriter.create(mut digits[..]);
+    w.text(",\"handle\":");
+    w.decimal(nextHandle(s));
+    w.text("}}\n");
+    line.used = 0;
+    append(line, "{\"".bytes());
+    append(line, kind.bytes());
+    append(line, "\":".bytes());
+    let from = line.used;
+    append(line, doc[o..end - 1]);
+    append(line, w.written());
+    if (line.over) {
+        t.over = true;
+        return;
+    }
+    for (i in from..line.used - 1) { // a line is one line
+        let p = line.base.add(i);
+        if (p.read() == 10 || p.read() == 13) {
+            p.write(32);
+        }
+    }
+    insert(t, at, all(line));
+}
+
+/// Takes away the lines of `table`, of a kind and a chain where these are given, and with one handle where that is.
+/// How many went.
+/// Safety: as remove().
+unsafe fn shed(t: borrow mut Text, kind: StringView, table: Slice<u8>, chain: Slice<u8>, handle: u64) -> u32 {
+    var gone: u32 = 0;
+    var i: usize = 0;
+    while (i < t.used) {
+        let s = all(t);
+        let o = lineOf(s, i, kind, table, chain);
+        let end = lineEnd(s, i);
+        if (o != 0 && (handle == 0 || (number(s, member(s, o, "handle")) ?? 0) == handle)) {
+            remove(t, i, end);
+            gone += 1;
+        } else {
+            i = end;
+        }
+    }
+    return gone;
+}
+
+/// One command of the document, on the state: what is wrong with it, or empty.
+/// Safety: as keep().
+unsafe fn obey(t: borrow mut Text, line: borrow mut Text, doc: Slice<u8>, at: usize) -> StringView<static> {
+    if (byteAt(doc, at) != 123 || first(doc, at) == 0) {
+        return "a command that is no object";
+    }
+    let verb = word(doc, first(doc, at));
+    let of = valueOf(doc, first(doc, at));
+    if (is(verb, "metainfo")) {
+        return "";
+    }
+    if (byteAt(doc, of) != 123 || first(doc, of) == 0) {
+        return "a command about nothing";
+    }
+    let kind = word(doc, first(doc, of));
+    let o = valueOf(doc, first(doc, of));
+    let adds = is(verb, "add") || is(verb, "create") || is(verb, "insert");
+    let deletes = is(verb, "delete");
+    let flushes = is(verb, "flush");
+    if (!adds && !deletes && !flushes) {
+        return "a command other than add, create, insert, delete and flush";
+    }
+    if (!is(word(doc, member(doc, o, "family")), "inet")) {
+        return "a table of another family than inet";
+    }
+    if (is(kind, "table")) {
+        let name = word(doc, member(doc, o, "name"));
+        if (!adds) {
+            let _ = shed(t, "rule", name, "".bytes(), 0);
+            if (deletes) {
+                let _ = shed(t, "chain", name, "".bytes(), 0);
+            }
+        }
+        return "";
+    }
+    let table = word(doc, member(doc, o, "table"));
+    if (adds && table.length != 0 && !is(table, TABLE)) {
+        return "a table of another name than netavark";
+    }
+    if (is(kind, "chain")) {
+        let name = word(doc, member(doc, o, "name"));
+        if (table.length == 0 || name.length == 0) {
+            return "a chain without a name";
+        }
+        let policy = member(doc, o, "policy");
+        if (adds && policy != 0 && !is(word(doc, policy), "accept")) {
+            return "a chain that drops: vmctl filter has the machine's firewall";
+        }
+        var there = false;
+        var rules = false;
+        let s = all(t);
+        var i: usize = 0;
+        while (i < s.length) {
+            there = there || lineOf(s, i, "chain", table, name) != 0;
+            rules = rules || lineOf(s, i, "rule", table, name) != 0;
+            i = lineEnd(s, i);
+        }
+        if (adds) {
+            if (!there) {
+                keep(t, line, doc, o, "chain", false);
+            }
+        } else if (!there) {
+            return "no such chain";
+        } else if (flushes) {
+            let _ = shed(t, "rule", table, name, 0);
+        } else if (rules) {
+            return "the chain has rules still";
+        } else {
+            let _ = shed(t, "chain", table, name, 0);
+        }
+        return "";
+    }
+    if (!is(kind, "rule")) {
+        return "something other than a table, a chain or a rule";
+    }
+    if (adds) {
+        var ports = Ports { list: [noPort(); PORTS], count: 0 };
+        let wrong = judge(doc, o, mut ports);
+        if (wrong.length == 0) {
+            keep(t, line, doc, o, "rule", is(verb, "insert"));
+        }
+        return wrong;
+    }
+    let handle = number(doc, member(doc, o, "handle")) ?? 0;
+    return if (deletes && handle != 0 && shed(t, "rule", table, "".bytes(), handle) == 1) "" else "no such rule";
+}
+
+// --- the machine ---
+
+/// "nft: WHAT: errno's words" on stderr; 1.
+/// Safety: any.
+unsafe fn complain(what: StringView, rc: isize) -> i32 {
+    var out: [u8; 256] = [0; 256];
+    var w = TextWriter.create(mut out[..]);
+    w.text("nft: ");
+    w.text(what);
+    if (rc < 0) {
+        let said = strerror(truncate<i32>(0 - rc)) as *CChar;
+        w.text(": ");
+        w.bytes(Slice.fromRaw(said as *u8, strlen(said)));
+    }
+    w.text("\n");
+    let _ = writeAll(2, w.written());
+    return 1;
+}
+
+/// Safety: `fd` is the device's.
+unsafe fn forward(fd: i32, p: borrow Port, add: bool) -> isize {
+    var room: [u64; 2] = [0; 2];
+    let at = borrow mut room[0] as *mut u64 as *mut cosmo_netctl;
+    let c = Ptr.toBorrowMut(at);
+    c.version = VERSION;
+    c.op = if (add) FORWARD_ADD else FORWARD_DEL;
+    c.proto = p.proto;
+    c.host_port = p.port;
+    if (add) {
+        c.here = if (p.here) 1 else 0;
+        c.guest_port = p.to;
+        c.guest_addr = p.guest;
+    }
+    let n = cosmo_write(fd, at as *void, layoutOf<cosmo_netctl>().size);
+    return if (n < 0) n else 0;
+}
+
+/// The ports that the machine leads to guests now, whoever published them.
+/// Safety: any.
+unsafe fn inForce(out: borrow mut Ports) -> isize {
+    let fd = cosmo_open(DEVICE.ptr as *CChar, O_READ, 0);
+    if (fd < 0) {
+        return fd;
+    }
+    let room = malloc(SNAPSHOT) as *mut u8;
+    var n: isize = -(COSMO_ENOMEM as isize);
+    if (!room.isNull()) {
+        n = cosmo_read(truncate<i32>(fd), room as *mut void, SNAPSHOT);
+        let head = Ptr.toBorrow(room as *mut cosmo_netctl_list as *cosmo_netctl_list);
+        let size = layoutOf<cosmo_netctl_rule>().size;
+        if (n >= 0 && (n < 4 || head.version != VERSION || truncate<usize>(n) < 4 + head.count as usize * size)) {
+            n = -(COSMO_EINVAL as isize);
+        }
+        var i: usize = 0;
+        while (n >= 0 && i < head.count as usize && i < PORTS) {
+            let r = Ptr.toBorrow(room.add(4 + i * size) as *mut cosmo_netctl_rule as *cosmo_netctl_rule);
+            out.list[i] = Port { proto: r.proto, here: r.here != 0, port: r.host_port, to: r.guest_port, guest: r.guest_addr };
+            i += 1;
+            out.count = i;
+        }
+        free(room as *mut void);
+    }
+    let _ = cosmo_close(truncate<i32>(fd));
+    return if (n < 0) n else 0;
+}
+
+/// Takes the rules out of the state whose ports are not led to their guests any more: the network of a container that
+/// went without a word took them along, and what is written down is what is in force.
+/// Safety: as remove().
+unsafe fn settle(t: borrow mut Text) -> isize {
+    if (published(all(t)).count == 0) {
+        return 0;
+    }
+    var now = Ports { list: [noPort(); PORTS], count: 0 };
+    let rc = inForce(mut now);
+    if (rc < 0) {
+        return rc;
+    }
+    var i: usize = 0;
+    while (i < t.used) {
+        let s = all(t);
+        let end = lineEnd(s, i);
+        var its = Ports { list: [noPort(); PORTS], count: 0 };
+        let rule = member(s, i, "rule");
+        if (rule != 0) {
+            let _ = judge(s, rule, mut its);
+        }
+        var whole = true;
+        for (k in 0..its.count) {
+            whole = whole && has(borrow now, borrow its.list[k]);
+        }
+        if (whole) {
+            i = end;
+        } else {
+            remove(t, i, end);
+        }
+    }
+    return 0;
+}
+
+/// The machine's forwards from what the old state published to what the new one does. On a failure they are the old
+/// ones again.
+/// Safety: any.
+unsafe fn publish(old: borrow Ports, new: borrow Ports) -> i32 {
+    let fd = truncate<i32>(cosmo_open(DEVICE.ptr as *CChar, O_WRITE, 0));
+    if (fd < 0) {
+        return if (old.count == 0 && new.count == 0) 0 else complain("opening /dev/net/tapctl", fd as isize);
+    }
+    for (i in 0..old.count) {
+        if (!has(new, borrow old.list[i])) {
+            let _ = forward(fd, borrow old.list[i], false); // one whose container's network has gone went with it
+        }
+    }
+    var rc: isize = 0;
+    var i: usize = 0;
+    while (i < new.count && rc == 0) {
+        if (!has(old, borrow new.list[i])) {
+            rc = forward(fd, borrow new.list[i], true);
+        }
+        i += 1;
+    }
+    if (rc != 0) {
+        for (k in 0..i - 1) {
+            if (!has(old, borrow new.list[k])) {
+                let _ = forward(fd, borrow new.list[k], false);
+            }
+        }
+        for (k in 0..old.count) {
+            if (!has(new, borrow old.list[k])) {
+                let _ = forward(fd, borrow old.list[k], true);
+            }
+        }
+    }
+    let _ = cosmo_close(fd);
+    return if (rc == 0) 0
+        else if (rc == -(COSMO_EEXIST as isize)) complain("the port is published already", 0)
+        else if (rc == -(COSMO_ENOSPC as isize)) complain("the machine has no room for another published port", 0)
+        else complain("publishing a port", rc);
+}
+
+/// The state, empty when there is none.
+/// Safety: any.
+unsafe fn load(t: borrow mut Text) -> isize {
+    let fd = cosmo_open(STATE.ptr as *CChar, O_READ, 0);
+    if (fd < 0) {
+        return if (fd == -(COSMO_ENOENT as isize)) 0 else fd;
+    }
+    let rc = readAll(truncate<i32>(fd), t);
+    let _ = cosmo_close(truncate<i32>(fd));
+    return rc;
+}
+
+/// Safety: any.
+unsafe fn store(s: Slice<u8>) -> isize {
+    let fd = cosmo_open(FRESH.ptr as *CChar, O_MAKE, 0x180);
+    if (fd < 0) {
+        return fd;
+    }
+    let rc = writeAll(truncate<i32>(fd), s);
+    let _ = cosmo_close(truncate<i32>(fd));
+    return if (rc != 0) rc else cosmo_rename(FRESH.ptr as *CChar, STATE.ptr as *CChar);
+}
+
+/// `nft -j -f -`, with room for the document, the state and a line of it.
+/// Safety: any.
+unsafe fn apply(doc: borrow mut Text, state: borrow mut Text, line: borrow mut Text) -> i32 {
+    let rc = readAll(0, doc);
+    if (rc < 0 || doc.over) {
+        return complain("reading the document", rc);
+    }
+    let lock = cosmo_open(LOCKED.ptr as *CChar, O_KEEP, 0x180); // until this program ends
+    if (lock < 0 || cosmo_syscall6(SYS_FILE_LOCK, lock as i64, LOCK, 0, 0, 0, 0) != 0) {
+        return complain("/run/nft.lock", lock);
+    }
+    let got = load(state);
+    if (got < 0 || state.over) {
+        return complain("reading /run/nft.state", got);
+    }
+    let settled = settle(state);
+    if (settled < 0) {
+        return complain("reading /dev/net/tapctl", settled);
+    }
+    let old = published(all(state));
+    let s = all(doc);
+    let top = blank(s, 0);
+    let end = past(s, top, 0) ?? { return complain("the document is no JSON", 0); };
+    let list = member(s, top, "nftables");
+    if (blank(s, end) != s.length || list == 0 || byteAt(s, list) != 91) {
+        return complain("the document has no list of commands", 0);
+    }
+    var k = first(s, list);
+    while (k != 0) {
+        let wrong = obey(state, line, s, k);
+        if (wrong.length != 0 || state.over) {
+            return complain(if (state.over) "too many rules" else wrong, 0);
+        }
+        k = after(s, k);
+    }
+    let new = published(all(state));
+    if (publish(borrow old, borrow new) != 0) {
+        return 1;
+    }
+    let kept = store(all(state));
+    if (kept < 0) {
+        let _ = publish(borrow new, borrow old); // what is written down is what there is
+        return complain("writing /run/nft.state", kept);
+    }
+    return 0;
+}
+
+/// `nft -j list table inet NAME`.
+/// Safety: any.
+unsafe fn show(name: Slice<u8>, state: borrow mut Text, out: borrow mut Text) -> i32 {
+    let got = load(state);
+    if (got < 0 || state.over) {
+        return complain("reading /run/nft.state", got);
+    }
+    let settled = settle(state);
+    if (settled < 0) {
+        return complain("reading /dev/net/tapctl", settled);
+    }
+    append(out, "{\"nftables\":[{\"metainfo\":{\"version\":\"1.1.1\",\"release_name\":\"CosmoOS\",\"json_schema_version\":1}}".bytes());
+    let s = all(state);
+    var any = false;
+    var i: usize = 0;
+    while (i < s.length) {
+        let end = lineEnd(s, i);
+        if (lineOf(s, i, "chain", name, "".bytes()) != 0 || lineOf(s, i, "rule", name, "".bytes()) != 0) {
+            if (!any) {
+                append(out, ",{\"table\":{\"family\":\"inet\",\"name\":\"".bytes());
+                append(out, name);
+                append(out, "\",\"handle\":1}}".bytes());
+                any = true;
+            }
+            append(out, ",".bytes());
+            append(out, s[i..end - 1]);
+        }
+        i = end;
+    }
+    append(out, "]}\n".bytes());
+    return if (out.over) complain("too many rules", 0) else if (writeAll(1, all(out)) == 0) 0 else 1;
+}
+
+/// Safety: crt0's call; `argv` has `argc` NUL-terminated strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, PROG_MAIN_<name>)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    var words: [Slice<static, u8>; 6] = ["".bytes(); 6];
+    if (argc >= 2 && argc <= 6) {
+        for (i in 0..truncate<usize>(argc)) {
+            let p = argv.add(i).read() as *CChar;
+            words[i] = Slice.fromRaw(p as *u8, strlen(p));
+        }
+    }
+    if (argc == 4 && is(words[1], "-j") && is(words[2], "-f") && is(words[3], "-")) {
+        var doc = text();
+        var state = text();
+        var line = text();
+        let rc = apply(mut doc, mut state, mut line);
+        free(doc.base as *mut void);
+        free(state.base as *mut void);
+        free(line.base as *mut void);
+        return rc;
+    }
+    if (argc == 6 && is(words[1], "-j") && is(words[2], "list") && is(words[3], "table") && is(words[4], "inet")) {
+        var state = text();
+        var out = text();
+        let rc = show(words[5], mut state, mut out);
+        free(state.base as *mut void);
+        free(out.base as *mut void);
+        return rc;
+    }
+    let usage = "usage: nft -j -f -                     (the rules that publish a container's ports)\n       nft -j list table inet NAME\n";
+    let _ = writeAll(2, usage.bytes());
+    return 2;
+}

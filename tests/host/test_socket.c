@@ -441,6 +441,24 @@ int udp_bind(struct udp_pcb *pcb, const struct netaddr *local)
     return 0;
 }
 
+/* The same to a guest by a published port: nobody else's connect may come this way, nor this one by that. */
+static unsigned g_led;
+int tcp_connect_guest(struct tcp_pcb *pcb, const struct netaddr *remote);
+int tcp_connect_guest(struct tcp_pcb *pcb, const struct netaddr *remote)
+{
+    EXPECT(remote->v4 == A(10, 88, 0, 2));
+    g_led++;
+    return tcp_connect(pcb, remote);
+}
+int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote);
+int udp_connect_guest(struct udp_pcb *pcb, const struct netaddr *remote);
+int udp_connect_guest(struct udp_pcb *pcb, const struct netaddr *remote)
+{
+    EXPECT(remote->v4 == A(10, 88, 0, 2));
+    g_led++;
+    return udp_connect(pcb, remote);
+}
+
 /* udp.cee's, to socket.cee alone. */
 int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote);
 int udp_connect(struct udp_pcb *pcb, const struct netaddr *remote)
@@ -1539,42 +1557,69 @@ static void test_told(void)
     EXPECT(g_live == 0);
 }
 
-/* Raw sockets: each family's own ICMP and no other, names, and the filter that no other kind has. */
-static void test_raw_kind(void)
+/* The port 8080 of the machine is a guest's 80. */
+static bool g_published;
+
+bool nat_pf_dialled(uint8_t proto, uint32_t *ip, uint16_t *port)
+{
+    if (!g_published || *port != (proto == IPPROTO_TCP ? 8080 : 5300) || *ip != INADDR_LOOPBACK_N)
+        return false;
+    *ip = A(10, 88, 0, 2);
+    *port = proto == IPPROTO_TCP ? 80 : 53;
+    return true;
+}
+
+/* A connection to a published port of the machine's goes to the guest, and is told as what was asked for. */
+static void test_dialled(void)
 {
     g_policy = 0;
     g_thread.io_nonblock = true;
-    struct socket *four = NULL, *six = NULL, *none = NULL, *u = made(COSMO_SOCK_DGRAM);
-    g_cred.privs = 0;
-    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &none) == -EPERM);
-    g_cred.privs = ~0u;
-    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMP, 0, &none) == -EPROTONOSUPPORT);
-    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMPV6, 0, &none) == -EPROTONOSUPPORT);
-    EXPECT(ksock_create_raw(COSMO_AF_INET6, 255, 0, &none) == -EPROTONOSUPPORT && none == NULL);
-    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMP, 0, &four) == 0);
-    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &six) == 0);
-    int64_t only = 9;   /* its protocol stands where another's port does: too late, and never a panic */
-    EXPECT(ksock_setopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == -EINVAL);
-    EXPECT(ksock_getopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, &only) == 0 && only == 0);
-    EXPECT(four->raw->proto == IPPROTO_ICMP && six->raw->proto == IPPROTO_ICMPV6);
-
-    const struct netaddr us = { .family = COSMO_AF_INET, .v4 = A(10, 0, 2, 15) }, any = { .family = COSMO_AF_INET };
-    const struct netaddr them6 = { .family = COSMO_AF_INET6, .v6 = { { 0x20, 1, [15] = 1 } } };
-    struct netaddr name;
-    EXPECT(ksock_getsockname(four, &name) == 0 && name.family == COSMO_AF_INET && name.v4 == 0 && name.port == 0);
-    EXPECT(ksock_bind(four, &us) == 0 && ksock_getsockname(four, &name) == 0 && name.v4 == us.v4);
-    EXPECT(ksock_bind(four, &them6) == -EAFNOSUPPORT && ksock_connect(six, &us) == -EAFNOSUPPORT);
-    EXPECT(ksock_getpeername(six, &name) == -ENOTCONN && ksock_sendto(six, "12345678", 8, NULL) == -EDESTADDRREQ);
-    EXPECT(ksock_connect(six, &them6) == 0 && ksock_getpeername(six, &name) == 0 && memcmp(&name.v6, &them6.v6, 16) == 0);
-    EXPECT(ksock_sendto(six, "12345678", 8, NULL) == 8);
-    EXPECT(ksock_connect(four, &us) == 0 && ksock_connect(four, &any) == 0 && ksock_getpeername(four, &name) == -ENOTCONN);
-
-    uint32_t words[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, back[8];
-    EXPECT(ksock_raw_filter(six, true, words) == 0 && ksock_raw_filter(six, false, back) == 0);
-    EXPECT(memcmp(words, back, sizeof(words)) == 0 && ksock_raw_filter(u, true, words) == -ENOPROTOOPT);
-    ksock_put(four);
-    ksock_put(six);
+    g_published = true;
+    const struct netaddr asked = { .family = COSMO_AF_INET, .port = 8080, .v4 = INADDR_LOOPBACK_N };
+    struct netaddr mapped = asked, out;
+    netaddr_map(&mapped);
+    for (unsigned k = 0; k < 40; k++) {
+        bool six = k % 2 != 0;
+        struct socket *s = NULL;
+        EXPECT(ksock_create(six ? COSMO_AF_INET6 : COSMO_AF_INET, COSMO_SOCK_STREAM, 7, &s) == 0);
+        if (six)
+            EXPECT(ksock_setopt(s, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == 0);
+        int rc = ksock_connect(s, six ? &mapped : &asked);
+        EXPECT(s->tcp->remote.family == COSMO_AF_INET && s->tcp->remote.v4 == A(10, 88, 0, 2) && s->tcp->remote.port == 80);
+        if (rc == 0)
+            EXPECT(ksock_getpeername(s, &out) == 0 && netaddr_equal(&out, six ? &mapped : &asked));
+        ksock_put(s);
+    }
+    EXPECT(g_led == 40);
+    struct socket *u = made(COSMO_SOCK_DGRAM);
+    EXPECT(ksock_connect(u, &asked) == 0 && u->udp.remote.v4 == INADDR_LOOPBACK_N && u->udp.remote.port == 8080);
+    EXPECT(ksock_getpeername(u, &out) == 0 && netaddr_equal(&out, &asked) && g_led == 40);
+    /* Datagrams too: the guest's come from the port that was asked for, and what came before from whom it did. */
+    const struct netaddr name = { .family = COSMO_AF_INET, .port = 5300, .v4 = INADDR_LOOPBACK_N };
+    const struct netaddr guest = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 88, 0, 2) };
+    const struct netaddr other = { .family = COSMO_AF_INET, .port = 53, .v4 = A(10, 0, 2, 3) };
+    EXPECT(ksock_connect(u, &name) == 0 && netaddr_equal(&u->udp.remote, &guest) && g_led == 41);
+    EXPECT(ksock_getpeername(u, &out) == 0 && netaddr_equal(&out, &name));
+    u->udp.local.port = 50002; /* as a connect gives it one */
+    const struct netaddr *const senders[] = { &guest, &other, &guest };
+    char b[8];
+    for (unsigned i = 0; i < 3; i++) {
+        struct mbuf *m = m_getcl();
+        m_append(m, "ab", 2);
+        m->pkt.src = *senders[i];
+        EXPECT(mbufq_enqueue(&u->udp.rxq, m));
+    }
+    EXPECT(ksock_recv(u, b, 8, &out, KSOCK_PEEK, NULL) == 2 && netaddr_equal(&out, &name));
+    EXPECT(ksock_recvfrom(u, b, 8, &out) == 2 && netaddr_equal(&out, &name));
+    EXPECT(ksock_recvfrom(u, b, 8, &out) == 2 && netaddr_equal(&out, &other));
+    /* A connect that fails changes nothing of it, and one to somebody else ends it. */
+    g_no_way = true;
+    EXPECT(ksock_connect(u, &other) == -ENETUNREACH && ksock_getpeername(u, &out) == 0 && netaddr_equal(&out, &name));
+    g_no_way = false;
+    EXPECT(ksock_connect(u, &other) == 0 && ksock_getpeername(u, &out) == 0 && netaddr_equal(&out, &other));
+    EXPECT(ksock_recvfrom(u, b, 8, &out) == 2 && netaddr_equal(&out, &guest));
     ksock_put(u);
+    g_published = false;
 }
 
 /* Who may open a ping socket: the groups of net.ipv4.ping_group_range, root's rights or not. */
@@ -1618,16 +1663,55 @@ static void test_pings(void)
     g_cred = (struct credentials){ .euid = 0, .privs = ~0u };
 }
 
+/* Raw sockets: each family's own ICMP and no other, names, and the filter that no other kind has. */
+static void test_raw_kind(void)
+{
+    g_policy = 0;
+    g_thread.io_nonblock = true;
+    struct socket *four = NULL, *six = NULL, *none = NULL, *u = made(COSMO_SOCK_DGRAM);
+    g_cred.privs = 0;
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &none) == -EPERM);
+    g_cred.privs = ~0u;
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMP, 0, &none) == -EPROTONOSUPPORT);
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMPV6, 0, &none) == -EPROTONOSUPPORT);
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, 255, 0, &none) == -EPROTONOSUPPORT && none == NULL);
+    EXPECT(ksock_create_raw(COSMO_AF_INET, IPPROTO_ICMP, 0, &four) == 0);
+    EXPECT(ksock_create_raw(COSMO_AF_INET6, IPPROTO_ICMPV6, 0, &six) == 0);
+    int64_t only = 9;   /* its protocol stands where another's port does: too late, and never a panic */
+    EXPECT(ksock_setopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, 0) == -EINVAL);
+    EXPECT(ksock_getopt(six, COSMO_IPPROTO_IPV6, COSMO_IPV6_V6ONLY, &only) == 0 && only == 0);
+    EXPECT(four->raw->proto == IPPROTO_ICMP && six->raw->proto == IPPROTO_ICMPV6);
+
+    const struct netaddr us = { .family = COSMO_AF_INET, .v4 = A(10, 0, 2, 15) }, any = { .family = COSMO_AF_INET };
+    const struct netaddr them6 = { .family = COSMO_AF_INET6, .v6 = { { 0x20, 1, [15] = 1 } } };
+    struct netaddr name;
+    EXPECT(ksock_getsockname(four, &name) == 0 && name.family == COSMO_AF_INET && name.v4 == 0 && name.port == 0);
+    EXPECT(ksock_bind(four, &us) == 0 && ksock_getsockname(four, &name) == 0 && name.v4 == us.v4);
+    EXPECT(ksock_bind(four, &them6) == -EAFNOSUPPORT && ksock_connect(six, &us) == -EAFNOSUPPORT);
+    EXPECT(ksock_getpeername(six, &name) == -ENOTCONN && ksock_sendto(six, "12345678", 8, NULL) == -EDESTADDRREQ);
+    EXPECT(ksock_connect(six, &them6) == 0 && ksock_getpeername(six, &name) == 0 && memcmp(&name.v6, &them6.v6, 16) == 0);
+    EXPECT(ksock_sendto(six, "12345678", 8, NULL) == 8);
+    EXPECT(ksock_connect(four, &us) == 0 && ksock_connect(four, &any) == 0 && ksock_getpeername(four, &name) == -ENOTCONN);
+
+    uint32_t words[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, back[8];
+    EXPECT(ksock_raw_filter(six, true, words) == 0 && ksock_raw_filter(six, false, back) == 0);
+    EXPECT(memcmp(words, back, sizeof(words)) == 0 && ksock_raw_filter(u, true, words) == -ENOPROTOOPT);
+    ksock_put(four);
+    ksock_put(six);
+    ksock_put(u);
+}
+
 static const struct host_test tests[] = {
     { "socket digest", test_digest },
     { "no way to a peer", test_no_way },
     { "socket flags", test_flags },
-    { "socket pings", test_pings },
     { "socket limits", test_limits },
     { "socket dual", test_dual },
     { "socket late wake", test_late_wake },
     { "socket told", test_told },
     { "socket raw", test_raw_kind },
+    { "socket pings", test_pings },
+    { "socket dialled", test_dialled },
 };
 
 int main(void) { return harness_run(tests, sizeof(tests) / sizeof(tests[0])); }

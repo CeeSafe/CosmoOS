@@ -9,6 +9,7 @@
 
 #include <kernel/cred.h>
 #include <kernel/net/ether.h>
+#include <kernel/net/nat.h>
 #include <kernel/net/raw.h>
 #include <kernel/netif.h>
 #include <kernel/vfs.h>
@@ -64,6 +65,7 @@ WEAK bool netif_flags_set(uint32_t net, uint32_t index, uint32_t among, uint32_t
     (void)net, (void)index, (void)among, (void)on;
     return false;
 }
+WEAK bool nat_pf_dialled(uint8_t proto, uint32_t *ip, uint16_t *port) { (void)proto, (void)ip, (void)port; return false; }
 uint64_t netns_pings(void);
 WEAK uint64_t netns_pings(void) { return 1; }
 void netns_set_pings(uint64_t range);

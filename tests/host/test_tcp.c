@@ -894,8 +894,31 @@ static void tcp_bench(void)
     printf("  bench a segment received and read %.1f ns, a segment sent and acknowledged %.1f ns\n", in[4], out[4]);
 }
 
+/* A guest that a published port leads to: a pcb bound to 127.0.0.1 leaves from the way's address, with its own port. */
+int tcp_connect_guest(struct tcp_pcb *pcb, const struct netaddr *remote);
+static void test_guest(void)
+{
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    setup(0);
+    for (unsigned led = 0; led < 2; led++) {
+        struct conn *c = &g_conns[led];
+        struct tcp_pcb *pcb = tcp_pcb_new(COSMO_AF_INET);
+        own(c, pcb);
+        pcb->sock = &c->sock;
+        struct netaddr lo = { .family = COSMO_AF_INET, .port = (uint16_t)(4000 + led), .v4 = IPV4_ADDR(127, 0, 0, 1) }, a = lo;
+        EXPECT(tcp_bind(pcb, &lo) == 0);
+        a.port = 7000;
+        a.v4 = peer_ip(0);
+        EXPECT((led ? tcp_connect_guest(pcb, &a) : tcp_connect(pcb, &a)) == 0);
+        EXPECT(pcb->local.port == lo.port && (pcb->local.v4 == lo.v4) == !led && pcb->local.v4 != 0);
+    }
+    teardown(baseline);
+}
+
 static const struct host_test tests[] = {
     { "tcp digest", test_digest },
+    { "tcp to a guest", test_guest },
 };
 
 int main(void)

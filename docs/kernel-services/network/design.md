@@ -1368,7 +1368,8 @@ fixed-layout, versioned command (`struct cosmo_netctl` in
 `uapi/cosmo/netctl.h`: a version, an opcode, and the fields), applied whole or
 refused — a short write, an unknown version (`-ENOTSUP`), an unknown opcode or
 an out-of-range field (`-EINVAL`) change nothing. The first opcodes are
-`FORWARD_ADD` and `FORWARD_DEL`. A `read` returns the live rules as a
+`FORWARD_ADD` and `FORWARD_DEL`; `here`, once reserved, has a forward serve
+the machine's own programs alone ([netns.md](netns.md), "A published port"). A `read` returns the live rules as a
 versioned snapshot (a `struct cosmo_netctl_list` header — version and count —
 then that many `struct cosmo_netctl_rule`), the whole snapshot in one read or
 `-EMSGSIZE`, so an operator never sees a half-updated table.

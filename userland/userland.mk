@@ -8,7 +8,7 @@ USER_LD := $(ROOT)/userland/user.ld
 
 # name := directory
 USER_BIN_PROGRAMS  := sh echo cat ls cp mv rm mkdir mkfifo rmdir pwd true false sleep sync
-USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg priv ip syslogd \
+USER_SBIN_PROGRAMS := mount umount ps kill dmesg sysctl vmctl vmmtest polltest trunctest locktest hostname svc fsctl cosmo-install cosmo-upgrade cosmo-verify netcfg nft priv ip syslogd \
 	lsblk blkid mkfs.cosmofs cosmo-snap fsck.cosmofs cosmo-pool cosmo-key cosmo-tpm cosmo-done cosmo-grow cosmo-seed cosmo-shrink
 
 PROG_DIR_sh     := shell
@@ -40,6 +40,7 @@ PROG_DIR_polltest := system
 PROG_DIR_trunctest := system
 PROG_DIR_locktest := system
 PROG_DIR_netcfg := system
+PROG_DIR_nft := system
 PROG_DIR_ip := system
 PROG_DIR_syslogd := system
 PROG_DIR_priv := system
@@ -108,7 +109,7 @@ PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c
 # userland/<dir>/<name>.cee in scripts/cee-gen.py's PORTS; roadmap 1.3 R2) is the C generated from it; freestanding
 # CeeSafe has no main, so it exports cosmo_program_main and the link names that main. CeeSafe's runtime and the
 # programs' panic hook are in libc.a (libc/libc.mk), for these and for a C program with a CeeSafe part.
-USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-grow cosmo-seed cosmo-shrink netcfg ip sync syslogd vmmtest polltest trunctest \
+USER_CEE_PROGRAMS := hostname cosmo-tpm cosmo-done cosmo-grow cosmo-seed cosmo-shrink netcfg nft ip sync syslogd vmmtest polltest trunctest \
 	locktest mathtest
 prog_srcs = userland/$(PROG_DIR_$(1))/$(1).c $(PROG_EXTRA_SRCS_$(1))
 prog_ldflags = $(if $(filter $(1),$(USER_CEE_PROGRAMS)),--defsym=main=cosmo_program_main)
@@ -142,7 +143,7 @@ USER_ARCHIVE_ENTRIES := \
 	etc/rc=$(ROOT)/userland/etc/rc \
 	etc/fstab=$(ROOT)/userland/etc/fstab \
 	etc/passwd=$(ROOT)/userland/etc/passwd \
-	etc/group=$(ROOT)/userland/etc/group \
+	etc/group=$(ROOT)/userland/etc/group etc/hosts=$(ROOT)/userland/etc/hosts \
 	etc/svc/hello=$(ROOT)/userland/etc/svc/hello \
 	etc/svc/greeter=$(ROOT)/userland/etc/svc/greeter \
 	etc/svc/syslogd=$(ROOT)/userland/etc/svc/syslogd etc/svc/klogd=$(ROOT)/userland/etc/svc/klogd \
@@ -156,7 +157,7 @@ USER_ARCHIVE_ENTRIES += etc/rc.test=$(ROOT)/userland/etc/rc.test etc/rc.linux=$(
 	$(foreach p,$(USER_TEST_PROGRAMS),tests/native/$(p)=$(call prog_elf,$(p)))
 endif
 USER_ARCHIVE_DEPS := $(USER_ELFS) $(ROOT)/userland/etc/rc $(ROOT)/userland/etc/fstab $(ROOT)/userland/etc/rc.test $(ROOT)/userland/etc/rc.linux \
-	$(ROOT)/userland/etc/pkg/repos.conf $(ROOT)/userland/etc/pkg/provides $(ROOT)/userland/etc/cosmo-release.conf $(PKG_TRUST_PUBS) $(ROOT)/userland/etc/passwd $(ROOT)/userland/etc/group \
+	$(ROOT)/userland/etc/pkg/repos.conf $(ROOT)/userland/etc/pkg/provides $(ROOT)/userland/etc/cosmo-release.conf $(PKG_TRUST_PUBS) $(ROOT)/userland/etc/passwd $(ROOT)/userland/etc/group $(ROOT)/userland/etc/hosts \
 	$(ROOT)/userland/etc/svc/hello $(ROOT)/userland/etc/svc/greeter $(ROOT)/userland/etc/svc/syslogd $(ROOT)/userland/etc/svc/klogd \
 	$(ROOT)/userland/etc/svc/netcfg $(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/crond \
 	$(ROOT)/userland/system/cosmo-console.sh $(ROOT)/userland/system/cosmo-welcome.sh $(ROOT)/userland/etc/profile

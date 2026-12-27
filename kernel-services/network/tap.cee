@@ -112,6 +112,7 @@ extern "C" {
     struct credentials;
     struct nat_pf_rule {
         proto: u8;
+        here: bool;
         host_port: u16;
         guest_port: u16;
         guest_ip: u32;
@@ -240,7 +241,7 @@ extern "C" {
         version: u16;
         op: u16;
         proto: u8;
-        reserved: u8;
+        here: u8;
         host_port: u16;
         guest_port: u16;
         reserved2: u16;
@@ -252,7 +253,7 @@ extern "C" {
     }
     struct cosmo_netctl_rule {
         proto: u8;
-        reserved: u8;
+        here: u8;
         host_port: u16;
         guest_port: u16;
         reserved2: u16;
@@ -485,7 +486,7 @@ extern "C" {
     fn fwcfg_get_string(key: *CChar, buf: *mut CChar, len: usize) -> bool;
     fn nat_portforward_apply(cfg: *CChar);
     fn nat_guest_purge(guest: u32);
-    fn nat_pf_add(proto: u8, hostPort: u16, guest: u32, guestPort: u16) -> i32;
+    fn nat_pf_publish(proto: u8, hostPort: u16, guest: u32, guestPort: u16, here: bool) -> i32;
     fn nat_pf_del(proto: u8, hostPort: u16) -> bool;
     fn nat_pf_list(out: *mut nat_pf_rule, max: u32) -> u32;
     fn nat_flow_list(out: *mut nat_flow, max: u32, now: u64) -> u32;
@@ -1090,7 +1091,7 @@ unsafe fn ctlForward(buf: *void, len: usize) -> i64 {
     }
     var s = scratchFrom(buf, len);
     let c = Ptr.toBorrow((recordAt(mut s, layoutOf<cosmo_netctl>().size * (1)) as *mut cosmo_netctl) as *cosmo_netctl);
-    if (c.reserved != 0 || c.reserved2 != 0) {
+    if (c.here > 1 || c.reserved2 != 0) {
         return -EINVAL as i64;
     }
     if (c.proto != PROTO_TCP && c.proto != PROTO_UDP) {
@@ -1101,7 +1102,7 @@ unsafe fn ctlForward(buf: *void, len: usize) -> i64 {
         if (c.host_port == 0 || c.guest_port == 0 || c.guest_addr == 0) {
             return -EINVAL as i64;
         }
-        let rc = nat_pf_add(proto, c.host_port, c.guest_addr, c.guest_port);
+        let rc = nat_pf_publish(proto, c.host_port, c.guest_addr, c.guest_port, c.here != 0);
         if (rc != 0) {
             return rc as i64; // -EINVAL off-tap, -EEXIST dup, -ENOSPC full
         }
@@ -1796,6 +1797,7 @@ unsafe fn snapshot(buf: *mut void, len: usize, six: *mut fw_rule6) -> i64 {
         );
         o.proto = if (e.proto == IPPROTO_TCP) PROTO_TCP else PROTO_UDP;
         o.host_port = e.host_port;
+        o.here = if (e.here) 1 else 0;
         o.guest_port = e.guest_port;
         o.guest_addr = e.guest_ip;
         put(base.add(listSize + i * ruleSize), mut r, ruleSize);
