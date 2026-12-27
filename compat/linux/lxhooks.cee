@@ -467,6 +467,10 @@ unsafe fn prctl(a: *mut syscall_args) -> i64 {
         }
         return if (args.a[1] == 2) seccomp_call(1, 0, args.a[2]) else -EINVAL as i64;
     }
+    var answer: i64 = 0;
+    if (lx_prctl_more(truncate<u32>(option), args.a[1], args.a[2], borrow mut answer as *mut i64)) {
+        return answer;
+    }
     if (option == PR_SET_TIMERSLACK || option == PR_SET_THP_DISABLE) {
         return 0; // timers fire on time and pages are 4 KiB, whatever is asked
     }
@@ -478,6 +482,7 @@ extern "C" {
     fn seccomp_call(operation: u32, flags: u32, argument: u64) -> i64; // kernel/syscall/seccomp.cee
     fn seccomp_mode() -> i64;
     fn lx_more(a: *mut syscall_args, rc: *mut i64) -> bool;
+    fn lx_prctl_more(option: u32, first: u64, second: u64, answer: *mut i64) -> bool;
 }
 
 /// The handler of a number the C table has no line for. The calls written since the table was C's last are lxmore.cee's

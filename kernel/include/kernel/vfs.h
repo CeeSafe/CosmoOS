@@ -296,7 +296,7 @@ struct file {
     struct vnode *vn;         /* the real file; a directory's is as the walk found it, a bind's too */
     struct vnode *via;        /* the bind's vnode it was opened through, referenced, or NULL */
     uint64_t pos;
-    unsigned flags;           /* O_*, including O_NONBLOCK as given at open */
+    unsigned flags;           /* O_*, including O_NONBLOCK as given at open, or COSMO_O_PATH: it names vn, unopened */
     struct mutex lock;
     void *priv;               /* a device's per-open instance (chrdev open/release) */
     bool dev_open;            /* the vnode's open hook ran and succeeded; release will run */

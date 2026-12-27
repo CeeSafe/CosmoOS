@@ -59,6 +59,7 @@ extern "C" {
     fn strnlen(s: *CChar, max: usize) -> usize;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
     fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
     fn cred_in_group(c: *credentials, gid: u32) -> bool;
     fn mountns_current() -> *mut mount_ns;
     fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
@@ -126,7 +127,14 @@ extern "C" {
     const VFS_SET_MTIME: u32 = 2;
     const VFS_SET_MTIME_NOW: u32 = 4;
     const VFS_ID_KEEP: u32 = 0xFFFFFFFF;
-    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("CRED_CAP(0)")
+    const CAP_CHOWN: u32 = 0x80000000;
+    @cvalue("CRED_CAP(1)")
+    const CAP_DAC_OVERRIDE: u32 = 0x80000001;
+    @cvalue("CRED_CAP(2)")
+    const CAP_DAC_READ_SEARCH: u32 = 0x80000002;
+    @cvalue("CRED_CAP(3)")
+    const CAP_FOWNER: u32 = 0x80000003;
     const COSMO_O_RDONLY: u32 = 0;
     const COSMO_O_WRONLY: u32 = 1;
     const COSMO_O_ACCMODE: u32 = 3;
@@ -177,13 +185,6 @@ unsafe fn taken(out: *mut *mut vnode) -> *mut vnode => *Ptr.toBorrow(out as **mu
 /// Safety: `dir` is a live directory with its lock held; `name` holds `len` bytes; `out` is writable.
 unsafe fn opLookup(dir: *mut vnode, name: *u8, len: usize, out: *mut *mut vnode) -> i32 =>
     Ptr.toBorrow(Ptr.toBorrow(dir as *vnode).ops).lookup(dir, name as *CChar, len, out);
-
-/// cred.h's cred_has: the bit, and an effective uid of 0.
-/// Safety: `c` is live.
-unsafe fn has(c: *credentials, priv: u32) -> bool {
-    let x = Ptr.toBorrow(c);
-    return (x.privs & priv) == priv && priv != 0 && x.euid == 0;
-}
 
 /// The entry `name` of the directory `dir`, as `dir`'s own mount shows it: a bind's directory is looked in where its
 /// files are, and what is found there is the bind's.
@@ -270,9 +271,10 @@ unsafe fn followMount(vnp: *mut *mut vnode) -> i32 {
 unsafe fn permission(vn: *vnode, mask: u32) -> i32 {
     let c = cred_current();
     let x = Ptr.toBorrow(vnode_real(vn as *mut vnode) as *vnode);
-    if (has(c, PRIV_SYS_ADMIN)) {
-        // PRIV_SYS_ADMIN reads, writes and searches everything (uid 0 alone does not, roadmap M5); executing a
-        // regular file still needs it to be marked executable by someone.
+    let looks = (mask & VFS_MAY_WRITE) == 0 && (x.kind == VNODE_DIR || (mask & VFS_MAY_EXEC) == 0);
+    if (cred_has(c, CAP_DAC_OVERRIDE) || (looks && cred_has(c, CAP_DAC_READ_SEARCH))) {
+        // These parts of PRIV_SYS_ADMIN read, write and search everything (uid 0 alone does not, roadmap M5); executing
+        // a regular file still needs it to be marked executable by someone.
         if ((mask & VFS_MAY_EXEC) != 0 && x.kind == VNODE_REG && (x.mode & 0o111) == 0) {
             return -EACCES;
         }
@@ -313,7 +315,7 @@ unsafe fn store(vn: *mut vnode) -> i32 {
 unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
     var vn = vnode_real(named);
     let c = cred_current();
-    let owner = has(c, PRIV_SYS_ADMIN) || Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
+    let owner = cred_has(c, CAP_FOWNER) || Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
     if ((what & (VFS_SET_MODE | VFS_SET_MTIME)) != 0 && !owner) {
         return -EPERM;
     }
@@ -359,7 +361,7 @@ unsafe fn losesBits(vn: *mut vnode) -> bool {
 @export("vfs_chown")
 unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
     let c = cred_current();
-    let admin = has(c, PRIV_SYS_ADMIN);
+    let admin = cred_has(c, CAP_CHOWN);
     if (sealed(named)) {
         return -EROFS;
     }
@@ -1231,11 +1233,15 @@ unsafe fn openWalk(
             break;
         }
         if ((flags & COSMO_O_NOFOLLOW) != 0) {
+            if ((flags & COSMO_O_PATH) != 0) {
+                vnode_put(parent);
+                nameStep(mut w, lastPtr as *u8, len);
+                break; // the link itself is what is named
+            }
             vnode_put(vn);
             vnode_put(parent);
             vn = 0 as *mut vnode;
-            // Linux's answer for a link opened with O_NOFOLLOW; O_PATH takes the link itself, which is no directory.
-            rc = if ((flags & COSMO_O_PATH) != 0) -ENOTDIR else -ELOOP;
+            rc = -ELOOP; // Linux's answer for a link opened with O_NOFOLLOW
             break;
         }
         var to = 0 as *mut vnode;
@@ -1287,9 +1293,19 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         vnode_put(vn);
         return -ENOTDIR;
     }
-    if (Ptr.toBorrow(vn as *vnode).kind == VNODE_LNK) { // an overlay's mark for a name that is gone
+    if ((flags & COSMO_O_PATH) != 0) { // named, not opened: only the way to it had to be allowed
+        let f = vfs_file_alloc(vn, flags);
+        if (f.isNull()) {
+            vnode_put(vn);
+            return -ENOMEM;
+        }
+        out.write(f);
+        return 0;
+    }
+    if (Ptr.toBorrow(vn as *vnode).kind == VNODE_LNK) { // by a descriptor that names a link
+        rc = if (vfs_is_whiteout(vn)) -ENXIO else -ELOOP;
         vnode_put(vn);
-        return -ENXIO;
+        return rc;
     }
     if (Ptr.toBorrow(vn as *vnode).kind == VNODE_SOCK) {
         vnode_put(vn);
@@ -1309,9 +1325,8 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         return -EACCES;
     }
     // The file itself: read and/or write per the access mode. A file this call just created is the caller's
-    // regardless of the mode it asked for (POSIX), so the check is skipped for it. A directory that is only passed
-    // through is not read: the walk has searched the ones before it, and what goes through it is checked there.
-    if (!created && (flags & COSMO_O_PATH) == 0) {
+    // regardless of the mode it asked for (POSIX), so the check is skipped for it.
+    if (!created) {
         var need: u32 = 0;
         if (acc != COSMO_O_WRONLY) {
             need = need | VFS_MAY_READ;
@@ -1363,9 +1378,7 @@ unsafe fn openVnodeAs(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 {
     if (orc != 0) {
         return orc;
     }
-    if ((flags & COSMO_O_PATH) == 0) {
-        notify_file(vnode_unbound(vn), NOTIFY_OPEN);
-    }
+    notify_file(vnode_unbound(vn), NOTIFY_OPEN);
     let slot = Ptr.toBorrowMut(out);
     *slot = f;
     return 0;

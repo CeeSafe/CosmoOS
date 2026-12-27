@@ -240,6 +240,16 @@ is left in `/proc` of a first thread that has ended),
 without the privilege); then `lxns: ok`. The boot test asks for each
 line. It ends whole domains, so it is run inside the system only.
 
+`lxpriv` (`tests/linux/lxpriv.c`) is what a container's first process gives up
+and keeps, in five parts: `parts` (eleven capabilities kept: what each is for
+goes on, the rest is refused, none comes back, and `/proc/self/status` says the
+same), `bound` (one dropped from the bounding set, gone in the next program),
+`named` (`O_PATH`: what may be done with a file that was not opened, and that
+a pipe's or a device's driver hears nothing of it), `run`
+(`execveat` by a descriptor and from a directory, and what it refuses) and
+`orphans` (who takes in a process whose parent ended, and the signal it asked
+for); then `lxpriv: ok`. It passes on Linux too, as root.
+
 `lxcgroup` (`tests/linux/lxcgroup.c`) limits sets of processes
 (`docs/kernel/process/cgroups.md`), in seven parts: `tree` (groups as
 directories, controllers handed on, what is busy, what cannot be written,

@@ -74,7 +74,7 @@ static bool may_set_cred(const struct credentials *c, uint32_t uid, uint32_t gid
  * `process_cwd_get()` instead, which is the calling process by
  * definition and hands back a *reference* -- so the parameter is gone
  * rather than left unused. */
-static int read_executable_named(const char *path, struct process_image *img)
+static int read_executable_named(const char *path, struct vnode *file, struct process_image *img)
 {
     struct vnode *exe;
     /* The walk names what it reached (P32): /proc/<pid>/exe is that name,
@@ -96,6 +96,14 @@ static int read_executable_named(const char *path, struct process_image *img)
         rc = vfs_lookup(cwd2, path, &exe);
         if (cwd2)
             vnode_put(cwd2);
+    }
+    if (file) {   /* its name is what the walk by the descriptor's gave, if anything */
+        if (rc == 0)
+            vnode_put(exe);
+        vnode_get(exe = file);
+        if (rc)
+            exe_name[0] = '\0';
+        rc = 0;
     }
     if (rc == 0 && exe_name[0] == '/') {
         size_t n = strlen(exe_name) + 1;
@@ -136,9 +144,9 @@ static int read_executable_named(const char *path, struct process_image *img)
 /* The same, with no name left behind on failure: the walk's name is
  * allocated as soon as the lookup succeeds, before the checks that can
  * still refuse the file. */
-static int read_executable(const char *path, struct process_image *img)
+static int read_executable(const char *path, struct vnode *file, struct process_image *img)
 {
-    int rc = read_executable_named(path, img);
+    int rc = read_executable_named(path, file, img);
     if (rc) {
         kfree(img->name);
         img->name = NULL;
@@ -306,7 +314,7 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
      * bit), then read by the kernel on its own authority: like Linux, exec
      * needs x, not r. */
     struct process_image exe = { .path = path }, interp = { 0 };
-    rc = read_executable(path, &exe);
+    rc = read_executable(path, NULL, &exe);
     if (rc)
         goto out_cwd;
     struct elf_info peek;
@@ -327,7 +335,7 @@ int process_spawn(const char *path, const char *const argv[], const char *const 
     }
     if (peek.has_interp) {
         interp.path = peek.interp;
-        rc = read_executable(peek.interp, &interp);
+        rc = read_executable(peek.interp, NULL, &interp);
         if (rc) {
             kwarn("process: '%s': interpreter %s: %d", basename_of(path), peek.interp, rc);
             goto out_exe;
@@ -409,7 +417,11 @@ struct exec_args *exec_args_alloc(void)
 {
     size_t size = (sizeof(struct exec_args) + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
     vaddr_t va = vm_kernel_alloc(size, VM_KALLOC_POPULATE, VM_PROT_RW);
-    return va ? (struct exec_args *)va : NULL;
+    if (va) {
+        ((struct exec_args *)va)->at = false;
+        ((struct exec_args *)va)->file = NULL;
+    }
+    return (struct exec_args *)va;
 }
 
 void exec_args_free(struct exec_args *ea)
@@ -425,7 +437,7 @@ int exec_args_copy(struct exec_args *ea, uint64_t upath, uint64_t uargv, uint64_
     int len = strncpy_from_user(ea->path, upath, sizeof(ea->path));
     if (len < 0)
         return len;
-    if (len == 0)
+    if (len == 0 && !ea->at)
         return -ENOENT;
     int rc = copy_vec(uargv, ea->argv, &ea->argc, ea);
     if (rc)
@@ -497,7 +509,7 @@ int process_execve(struct exec_args *ea, void *syscall_frame)
     int rc;
     for (unsigned depth = 0;; depth++) {
         exe = (struct process_image){ .path = path };
-        rc = read_executable(path, &exe);
+        rc = read_executable(path, depth == 0 ? ea->file : NULL, &exe);
         if (rc)
             return rc;
         const char *next = NULL;
@@ -536,7 +548,7 @@ int process_execve(struct exec_args *ea, void *syscall_frame)
         rc = -EPERM;
     } else if (peek->has_interp) {
         interp.path = peek->interp;
-        rc = read_executable(peek->interp, &interp);
+        rc = read_executable(peek->interp, NULL, &interp);
         if (rc)
             kwarn("process: exec '%s': interpreter %s: %d", basename_of(path), peek->interp, rc);
     }

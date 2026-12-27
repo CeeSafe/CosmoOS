@@ -89,6 +89,7 @@ extern "C" {
     fn process_put(p: *mut process);
     fn process_kill(p: *mut process, sig: i32);
     fn process_is_init(p: *process) -> bool;
+    fn cred_caps(c: *credentials) -> u64;
     fn cred_has(c: *credentials, privs: u32) -> bool;
     fn signal_send(p: *mut process, sig: i32, info: *signal_info) -> i32;
     fn signal_send_thread(t: *mut thread, sig: i32, info: *signal_info) -> i32;
@@ -411,7 +412,7 @@ unsafe fn allowed(p: *mut process) -> bool {
     let gid = me.cred.egid;
     let t = borrow its.cred;
     let same = uid == t.ruid && uid == t.euid && uid == t.suid && gid == t.rgid && gid == t.egid && gid == t.sgid &&
-        (t.privs & ~me.cred.privs) == 0;
+        (cred_caps(t as *credentials) & ~cred_caps(borrow me.cred as *credentials)) == 0;
     let dumpable = its.dumpable != 0;
     spin_unlock_irqrestore(plock, s);
     return same && dumpable;

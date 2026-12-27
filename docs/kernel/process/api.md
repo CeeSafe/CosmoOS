@@ -314,13 +314,6 @@ fault_addr, code (1 unmapped, 2 protection), sender_pid, sender_uid }`.
   `process_cwd_get()` as the VFS start vnode (P29). A spawn's `cwd` is
   named the same way.
 
-### `int path_normalize(const char *base, const char *rel, char *out, size_t n)`
-- No longer names a working directory (P32); kept for its own table.
-  Pure string function: joins `rel` to the absolute `base` (or takes
-  `rel` alone when absolute), drops `.` and empty components, resolves
-  `..` (never above the root), produces `/x/y` or `/`. `-ENAMETOOLONG`
-  when `n` is too small. Tested by `process-spawn`.
-
 ### `unsigned process_info(struct cosmo_procinfo *buf, unsigned count, const struct credentials *viewer)`
 
 Records for every process when `viewer` is privileged, else only for

@@ -64,7 +64,7 @@ extern "C" {
         have: *mut u32,
     ) -> i32;
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
-    fn lx_file_of_manage(h: i32, err: *mut i32) -> *mut file;
+    fn lx_file_of_manage(h: i32, named: bool, err: *mut i32) -> *mut file;
 }
 
 const NOT: u32 = 0xFFFFFFFF;
@@ -153,7 +153,7 @@ unsafe fn fchmodat2(a: *mut syscall_args) -> i64 =>
 @export("lx_fchmod")
 unsafe fn fchmod(a: *mut syscall_args) -> i64 {
     var err = 0;
-    let f = lx_file_of_manage(truncate<i32>(arg(a, 0)), borrow mut err as *mut i32);
+    let f = lx_file_of_manage(truncate<i32>(arg(a, 0)), false, borrow mut err as *mut i32);
     if (f.isNull()) {
         return err as i64;
     }
@@ -194,7 +194,7 @@ unsafe fn fchownatCommon(dirfd: i64, upath: u64, uid: u64, gid: u64, flags: u32)
             return rc as i64;
         }
         var err = 0;
-        let f = lx_file_of_manage(truncate<i32>(dirfd), borrow mut err as *mut i32);
+        let f = lx_file_of_manage(truncate<i32>(dirfd), true, borrow mut err as *mut i32);
         if (f.isNull()) {
             return err as i64;
         }
@@ -231,7 +231,7 @@ unsafe fn lchown(a: *mut syscall_args) -> i64 =>
 @export("lx_fchown")
 unsafe fn fchown(a: *mut syscall_args) -> i64 {
     var err = 0;
-    let f = lx_file_of_manage(truncate<i32>(arg(a, 0)), borrow mut err as *mut i32);
+    let f = lx_file_of_manage(truncate<i32>(arg(a, 0)), false, borrow mut err as *mut i32);
     if (f.isNull()) {
         return err as i64;
     }

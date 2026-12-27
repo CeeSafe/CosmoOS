@@ -22,7 +22,8 @@ extern "C" {
     struct wallclock_adjust;
     @cvalue("sizeof(struct wallclock_adjust) == 72 && offsetof(struct wallclock_adjust, fraction) == 64")
     const ADJUST_LAYOUT: bool = true;
-    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("CRED_CAP(25)")
+    const CAP_SYS_TIME: u32 = 0x80000019;
     const EPERM: i32 = 1;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
@@ -90,7 +91,7 @@ unsafe fn adjust(at: u64) -> i64 {
     };
     let p = borrow mut a as *mut Adjust as *mut wallclock_adjust;
     if (clock_adjust_changes(p as *wallclock_adjust) &&
-        !cred_use(PRIV_SYS_ADMIN, "adjust the clock\0".ptr as *CChar, 0 as *CChar)) {
+        !cred_use(CAP_SYS_TIME, "adjust the clock\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM as i64;
     }
     let state = clock_adjust(p);

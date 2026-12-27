@@ -264,16 +264,17 @@ static STAT_BYTES: usize = LX_STAT_BYTES();
 
 /// Linux open flags to COSMO_O_*, with this architecture's O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE bits; -1 for an
 /// access mode of 3 or a flag the kernel does not know. O_CLOEXEC and O_LARGEFILE are accepted and have no effect.
-/// O_PATH is known with O_DIRECTORY only, and then the access mode and what else is asked do not count, as on Linux.
+/// With O_PATH the access mode and what else is asked do not count, as on Linux.
 fn openFlags(lx: u32, dir: u32, nofollow: u32, largefile: u32, native: borrow mut u32) -> i32 {
     var n: u32 = 0;
     let known = LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC | LX_O_APPEND | dir | LX_O_CLOEXEC | LX_O_NONBLOCK |
         LX_O_NOCTTY | largefile | nofollow;
     if ((lx & LX_O_PATH) != 0) {
-        if ((lx & dir) == 0 || (lx & ((known | LX_O_PATH) ^ 0xffffffff)) != 0) {
+        if ((lx & ((known | LX_O_PATH) ^ 0xffffffff)) != 0) {
             return -1;
         }
-        native = COSMO_O_PATH | COSMO_O_DIRECTORY | (if ((lx & nofollow) != 0) COSMO_O_NOFOLLOW else 0);
+        native = COSMO_O_PATH | (if ((lx & dir) != 0) COSMO_O_DIRECTORY else 0) |
+            (if ((lx & nofollow) != 0) COSMO_O_NOFOLLOW else 0);
         return 0;
     }
     let mode = lx & LX_O_ACCMODE;

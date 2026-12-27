@@ -319,7 +319,8 @@ const IO_WRITABLE: u32 = 2;
 const IO_HANGUP: u32 = 4;
 const IO_ERROR: u32 = 8;
 const DT_SOCK: u32 = 5;
-const PRIV_NET: u32 = 4;
+const CAP_NET_BIND: u32 = 0x8000000A; // cred.h's CRED_CAP(10)
+const CAP_NET_RAW: u32 = 0x8000000D; // cred.h's CRED_CAP(13)
 /// ip.h.
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_ICMPV6: i32 = 58;
@@ -568,7 +569,7 @@ unsafe fn createRaw(family: i32, proto: i32, uid: u32, out: *mut *mut socket) ->
     if (!(family == AF_INET && proto == IPPROTO_ICMP) && !(family == AF_INET6 && proto == IPPROTO_ICMPV6)) {
         return -EPROTONOSUPPORT;
     }
-    if (!cred_has(cred_current(), PRIV_NET)) {
+    if (!cred_has(cred_current(), CAP_NET_RAW)) {
         return -EPERM;
     }
     let s = allocSocket(family, SOCK_RAW, uid, netns_here());
@@ -880,7 +881,7 @@ unsafe fn bind(s: *mut socket, addr: *netaddr) -> i32 {
     if (Ptr.toBorrowMut(s).kind == SOCK_RAW) {
         return raw_set_name(Ptr.toBorrowMut(s).raw, false, addr);
     }
-    if (a.port != 0 && a.port < 1024 && !cred_use(PRIV_NET, "bind a port below 1024\0".ptr as *CChar, 0 as *CChar)) {
+    if (a.port != 0 && a.port < 1024 && !cred_use(CAP_NET_BIND, "bind a port below 1024\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM;
     }
     var words = [0u32; 5];

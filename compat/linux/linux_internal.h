@@ -131,8 +131,8 @@ struct file;
 int lx_get_path(uint64_t uptr, char *buf);
 int lx_at_base(int64_t dirfd, const char *path, unsigned rights, struct vnode **out, char *basepath, size_t n,
                unsigned *have);
-struct file *lx_file_of(int h, unsigned rights);
-struct file *lx_file_of_manage(int h, int *err);
+struct file *lx_file_of(int h, unsigned rights); struct kobject *lx_object_of(int h);
+struct file *lx_file_of_manage(int h, bool named, int *err);
 
 /* One System V shared-memory attach of a process: the address it was
  * mapped at, its size, and a reference-holding pointer to the segment

@@ -18,7 +18,9 @@ extern "C" {
     }
     struct file {
         vn: *mut vnode;
+        flags: u32;
         dir_path: *mut CChar;
+        via: *mut vnode;
     }
 
     @cvalue("VFS_PATH_MAX == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t)")
@@ -142,8 +144,8 @@ unsafe fn atBase(
     return 0;
 }
 
-/// `f`, or null and its reference given back if it is a directory opened with O_PATH, which Linux answers -EBADF for
-/// in every call that is on the descriptor itself. The *at calls, fchdir, fstat, dup and fcntl take one.
+/// `f`, or null and its reference given back if O_PATH named it, which Linux answers -EBADF for in every call that is
+/// on the descriptor itself. The *at calls, fchdir, fstat, dup and fcntl take one.
 ///
 /// Safety: `f` is null or a file the caller holds a reference on.
 unsafe fn notPath(f: *mut file) -> *mut file {
@@ -167,18 +169,48 @@ unsafe fn fileOf(h: i32, rights: u32) -> *mut file {
     let f = file_from_kobject(obj);
     if (f.isNull()) {
         kobject_put(obj);
+        return 0 as *mut file;
     }
     return notPath(f);
+}
+
+/// The object of descriptor `h`, referenced, for a call on the descriptor itself; null when there is none, or when it is
+/// a file that O_PATH named and nobody opened.
+/// Safety: in a process's thread.
+@export("lx_object_of")
+unsafe fn objectOf(h: i32) -> *mut kobject {
+    let obj = handle_lookup(handles(), h, 0);
+    let f = if (obj.isNull()) 0 as *mut file else file_from_kobject(obj);
+    return if (f.isNull() || !notPath(f).isNull()) obj else 0 as *mut kobject;
+}
+
+/// What the descriptor `h` names, open or not (O_PATH), referenced; null when it is not a file's.
+/// Safety: in a process's thread.
+@export("lx_named")
+unsafe fn named(h: i32) -> *mut vnode {
+    let obj = handle_lookup(handles(), h, 0);
+    let f = if (obj.isNull()) 0 as *mut file else file_from_kobject(obj);
+    var vn = 0 as *mut vnode;
+    if (!f.isNull()) {
+        let x = Ptr.toBorrow(f as *file);
+        vn = if (x.via.isNull()) x.vn else x.via; // with what the mount it came by allows
+        vnode_get(vn);
+    }
+    if (!obj.isNull()) {
+        kobject_put(obj);
+    }
+    return vn;
 }
 
 /// A file whose metadata the caller changes through a descriptor (fchmod, fchown, fchownat's AT_EMPTY_PATH): the
 /// handle needs MANAGE -- a change of how the object behaves, not of what it holds -- so a handle delegated without it
 /// cannot change the mode or the owner (found in review). Every Linux open grants MANAGE (HANDLE_RIGHT_OWNER). `err`
-/// is -EPERM for a handle without the right, as sys_setnonblock, else -EBADF.
+/// is -EPERM for a handle without the right, as sys_setnonblock, else -EBADF. An O_PATH descriptor will do only where
+/// `named` says so.
 ///
 /// Safety: in a process's thread; `err` is writable.
 @export("lx_file_of_manage")
-unsafe fn fileOfManage(h: i32, err: *mut i32) -> *mut file {
+unsafe fn fileOfManage(h: i32, named: bool, err: *mut i32) -> *mut file {
     var noRights = false;
     let obj = handle_lookup_rights(handles(), h, HANDLE_RIGHT_MANAGE, borrow mut noRights as *mut bool);
     err.write(if (noRights) -EPERM else -EBADF);
@@ -188,6 +220,7 @@ unsafe fn fileOfManage(h: i32, err: *mut i32) -> *mut file {
     let f = file_from_kobject(obj);
     if (f.isNull()) {
         kobject_put(obj);
+        return 0 as *mut file;
     }
-    return notPath(f);
+    return if (named) f else notPath(f);
 }

@@ -776,11 +776,15 @@ unsafe fn objFlush(obj: *mut kobject, closer: *void) -> i32 {
 
 /// Readiness through the vnode, when it has an opinion (a FIFO, a device that implements it); otherwise a file is
 /// always ready, never changes and cannot be made non-blocking, which is the truth of a regular file and was the file
-/// type's only answer before the named-pipes unit.
+/// type's only answer before the named-pipes unit. One that O_PATH made has not been opened: nothing here may ask its
+/// driver, or a FIFO, which know it by what an open leaves with it.
 /// Safety: `obj` is a file's object.
 @export("vfs_file_obj_ready")
 unsafe fn objReady(obj: *mut kobject) -> u32 {
     let f = obj as *mut file;
+    if (passedThrough(f)) {
+        return 0;
+    }
     let ops = opsOf(vnOf(f));
     if (!Ptr.toBorrow(ops).ready.isNull()) {
         return Ptr.toBorrow(ops).ready(vnOf(f), f);
@@ -793,7 +797,7 @@ unsafe fn objReady(obj: *mut kobject) -> u32 {
 unsafe fn objPollWq(obj: *mut kobject, events: u32) -> *mut waitqueue {
     let f = obj as *mut file;
     let ops = opsOf(vnOf(f));
-    return if (Ptr.toBorrow(ops).poll_wq.isNull()) 0 as *mut waitqueue
+    return if (passedThrough(f) || Ptr.toBorrow(ops).poll_wq.isNull()) 0 as *mut waitqueue
         else Ptr.toBorrow(ops).poll_wq(vnOf(f), f, events);
 }
 
@@ -802,7 +806,7 @@ unsafe fn objPollWq(obj: *mut kobject, events: u32) -> *mut waitqueue {
 unsafe fn objSetNonblock(obj: *mut kobject, on: i32) -> i32 {
     let f = obj as *mut file;
     let ops = opsOf(vnOf(f));
-    return if (Ptr.toBorrow(ops).set_nonblock.isNull()) -ENOTSUP
+    return if (passedThrough(f) || Ptr.toBorrow(ops).set_nonblock.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).set_nonblock(vnOf(f), f, on);
 }
 

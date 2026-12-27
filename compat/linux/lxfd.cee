@@ -130,6 +130,7 @@ extern "C" {
     fn file_put(f: *mut file);
     fn file_named(f: *mut file) -> *mut vnode;
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
+    fn lx_object_of(h: i32) -> *mut kobject;
     fn lx_ns_from_timespec(uptr: u64, ns: *mut u64) -> i32;
     fn lx_put_timespec(uptr: u64, ns: u64) -> i64;
 }
@@ -543,7 +544,7 @@ unsafe fn epollCtl(a: *mut syscall_args) -> i64 {
     }
     // ADD: the member must be a valid fd. A set may be a member of a set (the epoll-callback unit): the object
     // refuses the set itself (-EINVAL) and a loop or a chain deeper than EPOLL_MAX_NESTS (-ELOOP), as Linux.
-    let target = handle_lookup(handles(), fd, 0);
+    let target = lx_object_of(fd);
     if (target.isNull()) {
         kobject_put(ep);
         return -EBADF as i64;

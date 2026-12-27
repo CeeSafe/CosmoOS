@@ -23,6 +23,7 @@ extern "C" {
     }
     struct file {
         vn: *mut vnode;
+        flags: u32;
         dir_path: *mut CChar;
     }
 
@@ -521,6 +522,14 @@ unsafe fn pipe(a: *mut syscall_args) -> i64 => pipeCommon(arg(a, 0), 0);
 @export("lx_pipe2")
 unsafe fn pipe2(a: *mut syscall_args) -> i64 => pipeCommon(arg(a, 0), truncate<u32>(arg(a, 1)));
 
+
+/// Whether `obj` is a file that O_PATH made.
+/// Safety: `obj` is referenced.
+unsafe fn namesOnly(obj: *mut kobject) -> bool {
+    let f = file_from_kobject(obj); // `obj` holds it
+    return !f.isNull() && (file_flags(f as *file) & COSMO_O_PATH) != 0;
+}
+
 /// Safety: the dispatcher's.
 @export("lx_fcntl")
 unsafe fn fcntl(a: *mut syscall_args) -> i64 {
@@ -542,16 +551,15 @@ unsafe fn fcntl(a: *mut syscall_args) -> i64 {
             h,
             if ((truncate<u32>(arg(a, 2)) & LX_FD_CLOEXEC) != 0) HANDLE_FLAG_CLOEXEC else 0,
         ) as i64;
+    } else if (cmd == LX_F_SETFL && namesOnly(obj)) {
+        rc = -EBADF as i64;
     } else if (cmd == LX_F_SETFL) {
         // O_NONBLOCK is the one status flag with an effect; the rest are accepted and dropped.
         let r = kobject_set_nonblock(obj, if ((arg(a, 2) & LX_O_NONBLOCK as u64) != 0) 1 else 0);
         rc = if (r < 0 && r != -EOPNOTSUPP) r as i64 else 0;
+    } else if (cmd == LX_F_GETFL && namesOnly(obj)) {
+        rc = LX_O_PATH; // fdopendir asks for it, to refuse such a descriptor
     } else if (cmd == LX_F_GETFL) {
-        let f = file_from_kobject(obj); // no reference of its own: `obj` holds it
-        if (!f.isNull() && (file_flags(f as *file) & COSMO_O_PATH) != 0) {
-            kobject_put(obj);
-            return LX_O_PATH; // fdopendir asks for it, to refuse such a descriptor
-        }
         let canRead = (rights & HANDLE_RIGHT_READ) != 0;
         let canWrite = (rights & HANDLE_RIGHT_WRITE) != 0;
         rc = if (canRead && canWrite) LX_O_RDWR else if (canWrite) LX_O_WRONLY else LX_O_RDONLY;

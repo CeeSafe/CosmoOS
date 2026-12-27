@@ -297,6 +297,9 @@ struct process {
      * by fork; atomic. And personality's ADDR_NO_RANDOMIZE: exec draws no
      * addresses. Set by the process itself; fork copies it, exec keeps it. */
     uint8_t dumpable, fixed_layout;
+    uint8_t subreaper;       /* takes in its descendants' orphans (prctl's PR_SET_CHILD_SUBREAPER) */
+    uint8_t orphan_signal;   /* sent to it when its parent ends (PR_SET_PDEATHSIG); neither passes to a child */
+    bool orphan_told;        /* under the table lock: it is to get that signal now */
     /* What the last exec recorded (above); under `lock`, referenced. NULL
      * for a process made before this existed in its build. */
     struct exec_record *exec_rec;
@@ -554,7 +557,6 @@ unsigned exec_record_live(void);
 int process_setresuid(int64_t ruid, int64_t euid, int64_t suid);
 int process_setresgid(int64_t rgid, int64_t egid, int64_t sgid);
 int process_setgroups(const uint32_t *groups, unsigned n);
-int path_normalize(const char *base, const char *rel, char *out, size_t n);
 
 /* Introspection for procinfo: fills up to `count` records, returns the total. */
 struct cosmo_procinfo;
@@ -643,6 +645,8 @@ struct exec_args {
     const char *envp[EXEC_ARG_ENTRIES + 1];
     unsigned argc, envc;
     size_t used;
+    bool at;            /* the path is of a descriptor (execveat), and may be empty */
+    struct vnode *file; /* then: what to run, borrowed */
     char strings[EXEC_ARG_MAX + 2048];   /* + the "#!" lines' words */
 };
 /* Copy a path and NULL-terminated argv and envp from user memory;

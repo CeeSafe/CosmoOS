@@ -13,7 +13,9 @@ extern "C" {
 }
 
 @header(
-    "arch/user.h", "kernel/errno.h", "kernel/lxns_types.h", "kernel/percpu.h", "kernel/process.h", "kernel/syscall.h", "kernel/uaccess.h",
+    "arch/user.h", "kernel/errno.h", "kernel/handle.h", "kernel/lxns_types.h", "kernel/percpu.h", "kernel/printf.h", "kernel/process.h",
+    "kernel/syscall.h", "kernel/uaccess.h",
+    "kernel/vfs.h",
     "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
@@ -29,7 +31,15 @@ extern "C" {
         clear_child_tid: u64;
     }
     struct arch_user_regs;
-    struct exec_args;
+    struct exec_args {
+        path: [u8; 1024];
+        at: bool;
+        file: *mut vnode;
+    }
+    struct vnode {
+        @cname("type")
+        kind: u32;
+    }
     struct process_fork_args {
         regs: *arch_user_regs;
         tls: usize;
@@ -60,10 +70,25 @@ extern "C" {
     const LX_CLONE_EXIT_SIGCHLD: u32 = 17;
     const PROCESS_FORK_SHARE_SPACE: u32 = 1;
     const ESRCH: i32 = 3;
+    const EBADF: i32 = 9;
+    const ENAMETOOLONG: i32 = 36;
+    const ELOOP: i32 = 40;
+    const HANDLE_RIGHT_READ: u32 = 1;
+    const LX_AT_FDCWD: i32 = -100;
+    const VNODE_LNK: u32 = 6;
     const ENOMEM: i32 = 12;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
     fn process_current() -> *mut process;
+    fn lx_named(h: i32) -> *mut vnode;
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn lx_at_base(
+        dirfd: i64, path: *CChar, rights: u32, out: *mut *mut vnode, basepath: *mut CChar, n: usize, have: *mut u32,
+    ) -> i32;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn ksnprintf(buf: *mut CChar, size: usize, fmt: *CChar, ...) -> i32;
     fn user_range_ok(addr: u64, len: usize) -> bool;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn arch_get_tls_base() -> usize;
@@ -179,6 +204,75 @@ unsafe fn execve(a: *mut syscall_args) -> i64 {
     }
     exec_args_free(ea);
     return rc as i64;
+}
+
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+/// execveat(dir, path, argv, envp, flags): the program that `path` names from the directory `dir`, or `dir` itself when
+/// it is an open file (or one O_PATH names) and `path` is empty, as fexecve asks. A script's interpreter is given
+/// /dev/fd's name for it, as on Linux.
+/// Safety: the dispatcher's.
+@export("lx_execveat")
+unsafe fn execveat(a: *mut syscall_args) -> i64 {
+    let flags = arg(a, 4);
+    if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0) {
+        return -EINVAL as i64;
+    }
+    let ea = exec_args_alloc();
+    if (ea.isNull()) {
+        return -ENOMEM as i64;
+    }
+    let args = Ptr.toBorrowMut(ea);
+    args.at = (flags & AT_EMPTY_PATH) != 0;
+    var rc = exec_args_copy(ea, arg(a, 1), arg(a, 2), arg(a, 3));
+    var vn = 0 as *mut vnode;
+    if (rc == 0) {
+        rc = programAt(truncate<i32>(arg(a, 0)), args, (flags & AT_SYMLINK_NOFOLLOW) != 0, borrow mut vn as *mut *mut vnode);
+    }
+    if (rc == 0) {
+        args.file = vn;
+        rc = process_execve(ea, Ptr.toBorrow(a as *syscall_args).frame);
+    }
+    if (!vn.isNull()) {
+        vnode_put(vn);
+    }
+    exec_args_free(ea);
+    return rc as i64;
+}
+
+/// What execveat runs, referenced, and in `args` the path to call it by; null for a path that needs no directory.
+/// Safety: in a process's thread; `out` is writable.
+unsafe fn programAt(dir: i32, args: borrow mut exec_args, nofollow: bool, out: *mut *mut vnode) -> i32 {
+    let path = borrow mut args.path as *mut [u8; 1024] as *mut u8;
+    var name = [0u8; 1024];
+    if (args.path[0] == 0) {
+        let vn = lx_named(dir);
+        if (vn.isNull()) {
+            return -EBADF;
+        }
+        out.write(vn);
+    } else {
+        var start = 0 as *mut vnode;
+        var rc = lx_at_base(
+            dir as i64, path as *CChar, HANDLE_RIGHT_READ, borrow mut start as *mut *mut vnode, 0 as *mut CChar, 0,
+            0 as *mut u32,
+        );
+        if (rc == 0) {
+            rc = if (nofollow) vfs_lookup_nofollow(start, path as *CChar, out) else vfs_lookup(start, path as *CChar, out);
+            vnode_put(start);
+        }
+        if (rc == 0 && nofollow && Ptr.toBorrow(out.read() as *vnode).kind == VNODE_LNK) {
+            return -ELOOP;
+        }
+        if (rc != 0 || dir == LX_AT_FDCWD || args.path[0] == 47) {
+            return rc;
+        }
+        strlcpy(borrow mut name as *mut [u8; 1024] as *mut CChar, path as *CChar, 1024);
+    }
+    let n = if (name[0] == 0) ksnprintf(path as *mut CChar, 1024, "/dev/fd/%d\0".ptr as *CChar, dir)
+        else ksnprintf(path as *mut CChar, 1024, "/dev/fd/%d/%s\0".ptr as *CChar, dir, borrow name as *[u8; 1024] as *CChar);
+    return if (n < 1024) 0 else -ENAMETOOLONG;
 }
 
 /// x86-64's table only: AArch64 has no fork.

@@ -81,6 +81,7 @@ extern "C" {
     const ENOTTY: i32 = 25;
     const ENOSPC: i32 = 28;
     const COSMO_O_ACCMODE: u32 = 3;
+    const COSMO_O_PATH: u32 = 0x80000;
     const COSMO_O_RDONLY: u32 = 0;
     const COSMO_O_WRONLY: u32 = 1;
     const PRIV_SYS_ADMIN: u32 = 2;
@@ -115,6 +116,7 @@ extern "C" {
     fn process_current() -> *mut process;
     fn handle_lookup(t: *mut handle_table, h: i32, rights: u32) -> *mut kobject;
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
+    fn file_flags(f: *file) -> u32;
     fn file_get(f: *mut file);
     fn file_put(f: *mut file);
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
@@ -616,8 +618,9 @@ unsafe fn fileOf(fd: i32) -> *mut file {
         return 0 as *mut file;
     }
     let f = file_from_kobject(obj);
-    if (f.isNull()) {
+    if (f.isNull() || (file_flags(f as *file) & COSMO_O_PATH) != 0) {
         kobject_put(obj);
+        return 0 as *mut file;
     }
     return f;
 }
