@@ -19,6 +19,7 @@ extern "C" {
         read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
         set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
         fills: bool;
+        rewinds: bool;
     }
     const EAGAIN: i32 = 11;
     const ENOSPC: i32 = 28;
@@ -43,10 +44,10 @@ static mut RANDOM_OPS: chrdev_ops = chrdev_ops {
     write: randomWrite,
     read_file: randomRead,
     set_nonblock: setNonblock,
-    fills: true,
+    fills: true, rewinds: true,
 };
-static mut URANDOM_OPS: chrdev_ops = chrdev_ops { read: urandomRead, write: randomWrite, fills: true };
-static mut FULL_OPS: chrdev_ops = chrdev_ops { read: zeros, write: noRoom, fills: true };
+static mut URANDOM_OPS: chrdev_ops = chrdev_ops { read: urandomRead, write: randomWrite, fills: true, rewinds: true };
+static mut FULL_OPS: chrdev_ops = chrdev_ops { read: zeros, write: noRoom, fills: true, rewinds: true };
 
 // rw-rw-rw-, and a directory anyone may add to but only a file's owner may take from.
 const MODE_DEVICE: u32 = 0x1B6;

@@ -1,5 +1,6 @@
-// xhci_ep.cee - What an xHCI controller is told of an endpoint before it carries anything (xHCI 1.x section 6.2.3), in
-// CeeSafe; linked into the xhci module. xhci_configure asks for each endpoint of a device's chosen settings.
+// xhci_ep.cee - What an xHCI controller is told of an endpoint before it carries anything (xHCI 1.x section 6.2.3), and
+// which of its events are about a transfer, in CeeSafe; linked into the xhci module. xhci_configure asks for each
+// endpoint of a device's chosen settings, and the event handler for each Transfer Event.
 //
 // Two kinds of isochronous endpoint are driven, a player's and what comes with it (docs/drivers/usb/design.md, "Packets
 // on time"): the one that takes the samples, and the one, of 3 or 4 bytes a packet, on which a device with a clock of
@@ -24,6 +25,13 @@ const INTERRUPT: u8 = 3;
 const SPEED_HIGH: u32 = 3;   // enum usb_speed; super speed is 4, full 1 and low 2
 const PACKET: u16 = 0x07ff;  // bits 12:11 are the packets on top of one in a microframe, which nothing here sends
 const FEEDBACK_MOST: u32 = 4;
+
+// Completion codes (6.4.5) that say something of the endpoint, not of a transfer.
+const RING_UNDERRUN: u32 = 14;
+const RING_OVERRUN: u32 = 15;
+const STOPPED: u32 = 26;
+const STOPPED_LENGTH_INVALID: u32 = 27;
+const STOPPED_SHORT_PACKET: u32 = 28;
 
 /// The endpoint context's type (table 6-9), or 0 for an endpoint that is not driven.
 fn typeOf(e: borrow usb_endpoint_descriptor) -> u32 {
@@ -75,3 +83,12 @@ unsafe fn endpointContext(speed: u32, e: *usb_endpoint_descriptor, dw: *mut u32)
     w[4] = if (bulk) 3072u32 else (if (isoc) packet else 1024u32) | packet << 16;
     return packet;
 }
+
+/// Whether a Transfer Event with this completion code reports on the transfer that its pointer names. Two kinds do not.
+/// An isochronous ring that ran dry is reported with a pointer that is not valid (4.10.3.1): it may hold the place where
+/// the next packet goes, which can be there, unsent, by the time the event is read. And Stop Endpoint names the transfer
+/// that it interrupted, which the cancel that asked for the stop completes.
+@export("xhci_event_of_transfer")
+fn eventOfTransfer(code: u32) -> bool =>
+    code != RING_UNDERRUN && code != RING_OVERRUN && code != STOPPED && code != STOPPED_LENGTH_INVALID &&
+    code != STOPPED_SHORT_PACKET;

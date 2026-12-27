@@ -233,7 +233,10 @@ packets at a time. When the controller could not serve an endpoint in time it
 passes over several TDs and writes one event (Missed Service Error, §4.10.3.2).
 The handler therefore completes every older request of the ring first, with
 `-EXDEV`, and then the one that the event names. A ring that has run dry says
-so in an event without a TRB, which is ignored: the next doorbell goes on.
+so too (Ring Underrun, §4.10.3.1), and that event's pointer is not valid: QEMU's
+names the place of the next TD, which can be there by the time the event is read.
+`xhci_event_of_transfer` (`xhci_ep.cee`) knows the codes that are not about a
+transfer, and such an event changes nothing: the next doorbell goes on.
 
 **Cancel** (a timeout): `Stop Endpoint`, then `Set TR Dequeue Pointer`
 to the ring's enqueue point, completing every request on that ring

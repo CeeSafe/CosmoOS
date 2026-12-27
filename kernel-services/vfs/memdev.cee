@@ -11,6 +11,7 @@ extern "C" {
         read: extern "C" fn(*mut vnode, u64, *mut void, usize) -> i64;
         write: extern "C" fn(*mut vnode, u64, *void, usize) -> i64;
         fills: bool;
+        rewinds: bool;
     }
     fn memset(p: *mut void, c: i32, n: usize) -> *mut void;
     fn strlen(s: *CChar) -> usize;
@@ -22,8 +23,8 @@ const OPS_NULL: u32 = 0;
 const OPS_ZERO: u32 = 1;
 
 /// /dev/null's and /dev/zero's operations: zero's reads fill the buffer.
-static mut NULL_OPS: chrdev_ops = chrdev_ops { read: nullRead, write: sinkWrite };
-static mut ZERO_OPS: chrdev_ops = chrdev_ops { read: zeroRead, write: sinkWrite, fills: true };
+static mut NULL_OPS: chrdev_ops = chrdev_ops { read: nullRead, write: sinkWrite, rewinds: true };
+static mut ZERO_OPS: chrdev_ops = chrdev_ops { read: zeroRead, write: sinkWrite, fills: true, rewinds: true };
 
 // rw-rw-rw-: anyone may read and write either device.
 const MODE: u32 = 0x1B6;

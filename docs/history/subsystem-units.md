@@ -5601,6 +5601,12 @@ See the [history index](README.md).
     (`tools/sound-writes-probe.py`).
   - Backlog TEST-47 closed.
   - Report: `docs/audit/2026-12-27-sound-writes-report.md`.
+- **A USB ring that ran dry** (2026-12-27, `usb-underrun`):
+  - `xhci` took a Ring Underrun event for the end of the packet that stood where
+    it points, and gave that packet back while the controller had it still.
+  - `xhci_event_of_transfer`; `make test-sound`, forty beginnings more;
+    `tools/usb-underrun-probe.py`.
+  - Backlog DRV-42. Report: `docs/audit/2026-12-27-usb-underrun-report.md`.
 - **The audit log's clock** (2026-12-27, `audit-clock`):
   - `kernel/process/audit.cee` reads the time with the log locked: two
     processors with a record each could stop the kernel.
@@ -5619,3 +5625,7 @@ See the [history index](README.md).
     found by a hash; it was 256 KB in a list, and directories were read from the disk each time.
   - `make test-selfhost` builds BusyBox on the installed system, with its tests: roadmap 1.2 A2.
   - Backlog CFS-45. Report: `docs/audit/2026-12-26-metadata-cache-report.md`.
+- **A seek in `/dev/null`** (2026-12-26, `null-seek`):
+  - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
+    Linux, where it refused: `chrdev_ops.rewinds`.
+  - `lxdev`, part `devices`. Backlog LX-48. Report: `docs/audit/2026-12-26-null-seek-report.md`.

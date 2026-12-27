@@ -36,3 +36,5 @@ most of that has been played. What the test asks of the recording is as strict a
 ## Gaps
 
 - A program that writes little at a time can still have such a gap at its start, here as on Linux.
+- The failure came back in CI with this fix in. A late write leaves the same number behind, but what CI saw was the kernel's own
+  fault (`2026-12-27-usb-underrun-report.md`).

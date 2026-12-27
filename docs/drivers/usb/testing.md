@@ -424,7 +424,9 @@ what a device may leave out, and descriptors damaged at random.
 `make test-sound` plugs QEMU's `usb-audio` into the running system, plays two
 files on it, one of which is brought from 11025 Hz, and pulls it out. What the
 device played is a recording of its own: both tones, for as long and as loud as
-they should be, in one piece each, so no packet was late.
+they should be, in one piece each, so no packet was late. Forty short sounds then
+begin one after the other, and no packet may come back with an error: about one
+beginning in eight finds the ring dry (`tools/usb-underrun-probe.py`, DRV-42).
 
 `test_usb_audio` (host, with the sanitizers) runs the driver as the module is
 built, with the core's `usb_desc.cee` and the controller's `xhci_ep.cee`, over a
