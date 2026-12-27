@@ -135,6 +135,7 @@ extern "C" {
     ) -> i64;
     fn unix_getsockname(s: *mut socket, out: *mut unix_addr) -> i32;
     fn unix_getpeername(s: *mut socket, out: *mut unix_addr) -> i32;
+    fn pid_shown(pid: u32) -> u32;
     fn unix_peercred(s: *mut socket, out: *mut cosmo_ucred) -> i32;
     fn unix_socketpair(kind: i32, a: *mut *mut socket, b: *mut *mut socket) -> i32;
     fn unix_addr_from_user(uptr: u64, len: usize, out: *mut unix_addr) -> i32;
@@ -627,6 +628,7 @@ unsafe fn peerCred(a: *mut syscall_args, s: *mut socket) -> i64 {
     if (rc != 0) {
         return rc as i64;
     }
+    uc[0] = pid_shown(uc[0]);
     let ulen = arg(a, 4);
     var room: usize = 12;
     if (ulen != 0 && copy_from_user(borrow mut room as *mut usize as *mut void, ulen, 8) != 0) {

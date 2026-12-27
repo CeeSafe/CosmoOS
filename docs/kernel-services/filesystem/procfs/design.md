@@ -146,6 +146,21 @@ domain's processes exist at all, and an unprivileged viewer sees only
 processes of its own real uid. A pid that fails either test is `ENOENT`
 -- not `EACCES`, which would confirm it exists.
 
+**The numbers are the reader's.** In a domain with numbers of its own
+(`docs/kernel/security/design.md`, §1c) a process is listed, found and
+described by its number there, and so are its parent, its group and its
+session, which are 0 when they are outside. Linux's `/proc` has the
+numbers of the namespace it was mounted in, whoever reads; this one has
+the reader's own through any mount of it, so a container needs no `/proc`
+mounted anew to see its own, and a machine's process that looks in
+through a container's `/proc` sees the machine's numbers.
+
+`/proc/PID/ns`, `fd`, `cwd` and `root` hold links that lead to the thing
+itself (`docs/kernel-services/vfs/design.md`, "Symbolic links and the
+walk"). A mount namespace's are looked at in the reader's own: a walk
+through another process's `root` crosses the mounts that the reader
+sees, not that process's.
+
 `/proc/self` is a symbolic link to the reading process's directory,
 its target (the pid, relative) rendered at each `readlink` -- which is
 how a process reads its own facts without knowing its pid. It was a

@@ -51,8 +51,13 @@ int printf(const char *fmt, ...);
  * looked for since `exists-first` (test_names): a lookup more, and -EEXIST or -ENOENT where it was -EACCES
  * (0x5f1a798f0639f2a1). A path follows 40 links and not 8, and has any number of names (2026-12-25): with 8 the trace
  * was the same but for the one long path (0x18e8c82658fb6354). This one has writes to "bare"'s files, which it could not
- * keep, refused (2026-12-24), and one test of that more. */
-#define VFS_DIGEST 0xddd0bd1b10691274ull
+ * keep, refused (2026-12-24), and one test of that more (0xddd0bd1b10691274). Then a mount's place became each
+ * namespace's own: the nested mounts of test_orphans are other ones, and what a directory was covered by is let go of in
+ * another order. And with binds a vnode, a file and a mount's ref are eight bytes larger, and a directory opened under
+ * another root is a base for one that nothing confines (185, of file_dir_base_ok): that is all that that one differs from
+ * it by (0x8893a40d399a3f11). A mount is eight bytes larger still, and gives its root to whoever asked for it: a put more,
+ * which wakes the orphans' reaper three times. */
+#define VFS_DIGEST 0x1b907fc56b37bb32ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -228,7 +233,22 @@ static void lock(struct mutex *m)
     EXPECT(false);
 }
 
-void mutex_lock(struct mutex *m) { lock(m); }
+/* Another thread's turn: run once, before the mount table's lock is taken. */
+static void (*g_before_table)(void);
+void mutex_lock(struct mutex *m)
+{
+    void (*other)(void) = m == &g_mounts_lock ? g_before_table : NULL;
+    if (other != NULL) {
+        g_before_table = NULL;
+        other();
+    }
+    lock(m);
+}
+
+/* nsfs.cee's: `g_ns_file` is the file of `g_ns_held`. */
+static struct vnode *g_ns_file;
+static struct mount_ns *g_ns_held;
+struct mount_ns *mountns_of_file(struct vnode *vn) { return g_ns_file && vnode_real(vn) == g_ns_file ? g_ns_held : NULL; }
 
 void mutex_lock_nested(struct mutex *m, unsigned subclass)
 {
@@ -609,6 +629,8 @@ static bool g_sync_fails, g_dotdot_fails;   /* the next commit fails; the next "
 static bool g_open_fails;                    /* a device refuses its next open */
 static unsigned g_tree_ids;
 static void (*g_lookup_hook)(struct tree *t, unsigned e);
+static void (*g_up_hook)(struct tree *t, unsigned d);   /* once, as the parent of `d` is asked for */
+static unsigned g_ups;
 
 static struct tree *tree_of(const struct vnode *vn) { return vn->fs_priv; }
 static unsigned node_of(const struct vnode *vn) { return (unsigned)vn->ino - 1; }
@@ -759,6 +781,11 @@ static int t_lookup(struct vnode *dir, const char *name, size_t len, struct vnod
             g_dotdot_fails = false;
             return fail(-EIO);
         }
+        g_ups++;
+        void (*hook)(struct tree *, unsigned) = g_up_hook;
+        g_up_hook = NULL;
+        if (hook != NULL)
+            hook(t, d);
         return node_vnode(t, t->n[d].parent, out);
     }
     int e = find_entry(t, d, name, len);
@@ -1805,7 +1832,7 @@ static void op_mount(void)
     case 0: case 1: case 2: {
         const char *startname;
         struct vnode *start = some_start(&startname);
-        rc = pick(3) ? vfs_mount_at(start, startname, path, fsname, some_bdev(), flags)
+        rc = pick(3) ? vfs_mount_at(start, startname, path, fsname, some_bdev(), flags, NULL)
                      : vfs_mount(path, fsname, some_bdev(), flags);
         break;
     }
@@ -2408,6 +2435,15 @@ static void test_scripted(void)
 static struct mount *g_hook_mnt;
 static int g_hook_kind;
 
+struct mount_ns_ref *mountns_ref(struct mount_ns *ns, struct mount *mnt);
+
+/* What `mnt` is on in the initial namespace, or NULL. */
+static struct vnode *place_of(struct mount *mnt)
+{
+    struct mount_ns_ref *r = mountns_ref(mountns_initial(), mnt);
+    return r != NULL ? r->at : NULL;
+}
+
 /* Between switch_root's passes, in the new root's lookups: a mount that was to move starts unmounting, or the
  * new root leaves the old one. */
 static void switch_hook(struct tree *t, unsigned e)
@@ -2419,7 +2455,7 @@ static void switch_hook(struct tree *t, unsigned e)
     if (g_hook_kind == 0)
         g_moving->unmounting = true;
     else
-        g_hook_mnt->parent = NULL;
+        mountns_ref(mountns_initial(), g_hook_mnt)->at = NULL;
     note(302, (unsigned)g_hook_kind);
 }
 
@@ -2428,6 +2464,16 @@ static struct vnode *must_lookup(const char *path)
     struct vnode *vn = NULL;
     EXPECT(vfs_lookup(NULL, path, &vn) == 0);
     return vn;
+}
+
+/* The mount whose root `path` names. */
+static struct mount *must_mount(const char *path)
+{
+    struct vnode *vn = must_lookup(path);
+    struct mount *mnt = vn->mnt;
+    EXPECT(mnt->root == vn);
+    vnode_put(vn);
+    return mnt;
 }
 
 static void teardown(void);
@@ -2662,12 +2708,12 @@ static void test_edges(void)
     g_hook_mnt = nv->mnt;
     vnode_put(nv);
     for (g_hook_kind = 0; g_hook_kind < 2; g_hook_kind++) {
-        struct mount *parent = g_hook_mnt->parent;
+        struct vnode *was_on = place_of(g_hook_mnt);
         g_lookup_hook = switch_hook;
         note_rc(389, vfs_switch_root(NULL, "/n", &old));
         g_lookup_hook = NULL;
         g_moving->unmounting = false;
-        g_hook_mnt->parent = parent;
+        mountns_ref(mountns_initial(), g_hook_mnt)->at = was_on;
     }
     struct vnode *rroot = must_lookup("/");
     note_rc(390, vfs_switch_root(NULL, "/n", &old));
@@ -2763,29 +2809,30 @@ static void test_orphans(void)
     note(401, vfs_bdev_mounted(&g_bd[3]));
     EXPECT(list_empty(&vfs_orphans));
 
-    /* A mount nested on one only another namespace sees: when that namespace goes, the outer mount waits for the
-     * nested one, whose mountpoint is one of its directories. */
+    /* A mount with another on it: refused, and with VFS_UMOUNT_DETACH both leave the namespace at once. The inner
+     * one waits for a directory of its that is still held; the outer one the other namespace still sees. */
     EXPECT(vfs_mount("/o", "tfs", NULL, 0) == 0);
     EXPECT(vfs_mkdir(NULL, "/o/d", 0755) == 0);
     EXPECT(mountns_create(mountns_initial(), &ns) == 0);   /* sees /o */
     EXPECT(vfs_mount("/o/d", "tfs", NULL, 0) == 0);        /* the initial namespace's alone */
     struct vnode *inner = must_lookup("/o/d");
-    note_rc(404, vfs_umount2("/o", 0));   /* the initial namespace forgets /o; the other still sees it */
-    mountns_put(ns);                       /* /o is an orphan, and /o/d is on it */
-    note(405, vfs_mount_reap_orphans());
-    EXPECT(!list_empty(&vfs_orphans));
+    struct mount *outer = must_mount("/o"), *nested = inner->mnt;
+    EXPECT(vfs_umount2("/o", 0) == -EBUSY);
+    EXPECT(vfs_umount2("/o", VFS_UMOUNT_DETACH) == 0);
+    EXPECT(place_of(outer) == NULL && place_of(nested) == NULL && list_empty(&nested->ns_refs));
+    EXPECT(mountns_sees(ns, outer) && !mountns_sees(ns, nested));
+    EXPECT(vfs_mount_reap_orphans() == 0 && !list_empty(&vfs_orphans));
     struct vnode *up = NULL;
-    int urc = vfs_lookup(inner, "..", &up);   /* out of the nested mount, into the orphan */
-    note_vn(406, urc, up);
-    if (up != NULL) {
-        note_rc(407, vfs_umount_at(up, ".", 0));      /* an orphan is no namespace's to unmount */
-        vnode_put(up);
-    }
-    struct vnode *root = inner->mnt->root;
+    EXPECT(vfs_lookup(inner, "..", &up) == 0 && up == inner);   /* on nothing any more: `..` stays */
+    vnode_put(up);
+    EXPECT(vfs_umount_at(inner, ".", 0) == -EINVAL);            /* an orphan is no namespace's to unmount */
     vnode_put(inner);
-    note_rc(408, vfs_umount_at(root, ".", 0));   /* the nested mount, from inside it */
-    note(405, vfs_mount_reap_orphans());          /* its mountpoint was the orphan's last use */
-    EXPECT(list_empty(&vfs_orphans));
+    EXPECT(vfs_mount_reap_orphans() == 1 && list_empty(&vfs_orphans));
+    struct vnode *od = must_lookup("/o");
+    EXPECT(od->mnt == g_root_mount);
+    vnode_put(od);
+    mountns_put(ns);   /* the last that saw the outer one */
+    EXPECT(list_empty(&vfs_orphans) && vfs_mount_count() == 1);
     teardown();
 }
 
@@ -2807,7 +2854,7 @@ static void teardown(void)
             while (again) {
                 again = false;
                 list_for_each_entry(mnt, &g_mounts, link) {
-                    if (mnt == g_root_mount || mnt->mountpoint == NULL)
+                    if (mnt == g_root_mount || list_empty(&mnt->ns_refs))
                         continue;
                     int rc = vfs_umount_at(mnt->root, ".", VFS_UMOUNT_FORCE);
                     note_rc(354, rc);
@@ -2841,7 +2888,7 @@ static void teardown(void)
         while (again) {
             again = false;
             list_for_each_entry(mnt, &g_mounts, link) {
-                if (mnt == g_root_mount || mnt->mountpoint == NULL)
+                if (mnt == g_root_mount || list_empty(&mnt->ns_refs))
                     continue;
                 /* From inside the mount, "." is its root; the mount's own reference is the one the walk borrows. */
                 int rc = vfs_umount_at(mnt->root, ".", VFS_UMOUNT_FORCE);
@@ -2856,14 +2903,12 @@ static void teardown(void)
     if (vfs_mount_count() != 1) {
         struct mount *mnt;
         list_for_each_entry(mnt, &g_mounts, link) {
-            unsigned refs = 0;
+            printf("  left: mount %llu (%s) root %d, unmounting %d\n", (unsigned long long)mnt->id, mnt->fs->name,
+                   mnt == g_root_mount, mnt->unmounting);
             struct mount_ns_ref *ref;
             list_for_each_entry(ref, &mnt->ns_refs, mnt_link)
-                refs++;
-            printf("  left: mount %llu (%s) root %d on %llu, %u refs, unmounting %d, parent %llu\n",
-                   (unsigned long long)mnt->id, mnt->fs->name, mnt == g_root_mount,
-                   (unsigned long long)(mnt->mountpoint ? mnt->mountpoint->ino : 0), refs, mnt->unmounting,
-                   (unsigned long long)(mnt->parent ? mnt->parent->id : 0));
+                printf("    in namespace %llu on %llu\n", (unsigned long long)ref->ns->id,
+                       (unsigned long long)(ref->at ? ref->at->ino : 0));
             for (unsigned b = 0; b < VNODE_HASH; b++) {
                 struct vnode *vn;
                 list_for_each_entry(vn, &mnt->vnodes[b], hash_link)
@@ -2934,6 +2979,362 @@ static void setup_devices(void)
     }
 }
 
+/* ---- binds, moves, what is refused through one mount, and a namespace's own root (2026-12-24) ---- */
+
+static int try_open(const char *path, unsigned flags)
+{
+    struct file *f = NULL;
+    int rc = vfs_open(NULL, path, flags, 0644, &f);
+    if (rc == 0)
+        file_put(f);
+    return rc;
+}
+
+/* `path`'s name as a walk from the root spells it, and that it is `want`. */
+static bool named(const char *path, const char *want)
+{
+    static char name[VFS_PATH_MAX];
+    struct vnode *vn = NULL;
+    if (vfs_lookup_named(NULL, NULL, path, &vn, name, sizeof(name)) != 0)
+        return false;
+    vnode_put(vn);
+    if (strcmp(name, want) != 0)
+        printf("  %s is %s, not %s\n", path, name, want);
+    return strcmp(name, want) == 0;
+}
+
+/* Whether both name one file. */
+static bool same_file(const char *a, const char *b)
+{
+    struct vnode *x = must_lookup(a), *y = must_lookup(b);
+    bool same = vnode_real(x) == vnode_real(y);
+    vnode_put(x);
+    vnode_put(y);
+    return same;
+}
+
+/* Another thread's rename, in the middle of a `..`: the directory is /r's from here. */
+static unsigned g_r_node;
+static void goes_to_r(struct tree *t, unsigned d)
+{
+    t->n[d].parent = g_r_node;
+    t->mnt->moves += 2;
+}
+
+/* Where the caller's namespace says that its newest mount is. */
+static const char *newest(void)
+{
+    return list_last_entry(&mountns_initial()->mounts, struct mount_ns_ref, ns_link)->path;
+}
+
+/* What another thread does while a call that has found the mount on /b waits for the table's lock. */
+static void leaves_b(void) { EXPECT(vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0); }
+
+/* The faults of an independent reading of the first version (2026-12-26), each as it was found. */
+static void test_reviewed(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    static const char *const dirs[] = { "/a", "/a/d", "/a/d/e", "/a/d/e/c", "/a/m", "/b", "/t", "/r" };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    struct vnode *vn = NULL, *up = NULL;
+
+    /* What is found in a directory that has left the bind is no more inside than that is, and what is reached from it
+     * by `..` is not believed again either. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/d", "/t", 0, false) == 0);
+    struct vnode *e = must_lookup("/t/e");
+    EXPECT(vfs_rename(NULL, "/a/d/e", "/r/e") == 0 && vfs_lookup(e, "c", &vn) == 0);
+    vnode_put(e);
+    EXPECT(vfs_lookup(vn, "..", &up) == -ENOENT && vfs_lookup(vn, "../..", &up) == -ENOENT);
+    EXPECT(vfs_rename(NULL, "/r/e", "/a/d/e") == 0 && vfs_lookup(vn, "../../e/c/..", &up) == 0);
+    vnode_put(up);
+    vnode_put(vn);
+    /* That is asked by climbing once, and again when something has moved: in the middle of the call too. */
+    e = must_lookup("/t/e/c");
+    vn = must_lookup("/r");
+    g_r_node = node_of(vn);
+    vnode_put(vn);
+    for (unsigned k = 0; k < 3; k++) {
+        g_ups = 0;
+        EXPECT(vfs_lookup(e, "..", &up) == 0);
+        vnode_put(up);
+        EXPECT(g_ups == (k ? 1 : 2)); /* the parent, and from there to the top */
+    }
+    unsigned was = tree_of(vnode_real(e))->n[node_of(vnode_real(e))].parent;
+    g_up_hook = goes_to_r;
+    EXPECT(vfs_lookup(e, "..", &up) == -ENOENT);
+    tree_of(vnode_real(e))->n[node_of(vnode_real(e))].parent = was;
+    vnode_put(e);
+    EXPECT(vfs_umount("/t") == 0 && g_root_mount->moves == 6);
+
+    /* A mount is copied by where it is, not by a name that leads elsewhere now, and one beside `src` is not. */
+    EXPECT(vfs_mount("/a/d/e", "tfs", NULL, 0) == 0);
+    make_file("/a/d/e/here", 1);
+    make_file("/a/f", 1);
+    EXPECT(vfs_mount("/a/m", "tfs", NULL, 0) == 0);
+    make_file("/a/m/beside", 1);
+    EXPECT(vfs_mount("/a/d", "tfs", NULL, 0) == 0); /* over /a/d/e */
+    unsigned before = vfs_mount_count();
+    EXPECT(vfs_bind_at(NULL, NULL, "/a", "/b", 0, true) == 0 && vfs_mount_count() == before + 4);
+    EXPECT(try_open("/b/d/e/here", COSMO_O_RDONLY) == -ENOENT && vfs_umount("/b/d") == 0);
+    EXPECT(try_open("/b/d/e/here", COSMO_O_RDONLY) == 0 && try_open("/b/m/beside", COSMO_O_RDONLY) == 0);
+    EXPECT(vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0 && vfs_umount("/a/d") == 0);
+    EXPECT(vfs_rename(NULL, "/a", "/moved") == 0 && vfs_bind_at(NULL, NULL, "/moved/d", "/b", 0, true) == 0);
+    EXPECT(strcmp(newest(), "/b") == 0); /* the old name says nothing about where below /b it is */
+    EXPECT(try_open("/b/e/here", COSMO_O_RDONLY) == 0 && vfs_umount("/b/e") == 0 && vfs_umount("/b") == 0);
+    EXPECT(vfs_mount_count() == before - 1);
+    EXPECT(vfs_bind_at(NULL, NULL, "/moved/f", "/moved/d/f", 0, false) == -ENOENT);
+    make_file("/moved/d/g", 1);
+    EXPECT(vfs_bind_at(NULL, NULL, "/moved/f", "/moved/d/g", 0, false) == 0); /* a file, which has only its name */
+    EXPECT(vfs_bind_at(NULL, NULL, "/moved/d", "/b", 0, true) == 0 && same_file("/b/g", "/moved/f"));
+    EXPECT(strcmp(newest(), "/b/g") == 0 && vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0);
+    EXPECT(vfs_umount("/moved/d/g") == 0 && vfs_umount("/moved/d/e") == 0);
+    /* All of a mount is below its root, whatever its names were when they were given. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/moved/f", "/moved/m/beside", 0, false) == 0);
+    EXPECT(vfs_rename(NULL, "/moved", "/a") == 0 && vfs_bind_at(NULL, NULL, "/a/m", "/b", 0, true) == 0);
+    EXPECT(same_file("/b/beside", "/a/f") && vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0);
+    /* And without the memory for one of them there is none. */
+    for (unsigned k = 0; k < 60; k++) {
+        g_faults = true;
+        int rc = vfs_bind_at(NULL, NULL, "/a", "/b", 0, true);
+        g_faults = false;
+        EXPECT(rc == 0 || rc == -ENOMEM || rc == -EIO);
+        EXPECT(rc != 0 || vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0);
+        (void)vfs_mount_reap_orphans();
+        EXPECT(vfs_mount_count() == 3);
+    }
+    EXPECT(vfs_umount("/a/m/beside") == 0 && vfs_umount("/a/m") == 0);
+    (void)vfs_mount_reap_orphans();
+    EXPECT(vfs_mount_count() == 1);
+
+    /* The new mount itself, which a name for what it is on does not lead to. */
+    struct vnode *start = must_lookup("/t"), *top = NULL;
+    EXPECT(vfs_mount_at(start, "/t", ".", "tfs", NULL, 0, &top) == 0 && top != start && top->mnt->root == top);
+    EXPECT(vfs_lookup(start, ".", &vn) == 0 && vn == start);
+    vnode_put(vn);
+    vnode_put(start);
+    EXPECT(vfs_umount("/t") == -EBUSY);
+    vnode_put(top);
+    EXPECT(vfs_umount("/t") == 0);
+
+    /* A mount that another thread takes away between the walk to it and the table's lock. */
+    for (unsigned k = 0; k < 4; k++) {
+        EXPECT(vfs_mount("/b", "tfs", NULL, 0) == 0);
+        struct vnode *in = must_lookup("/b");
+        g_before_table = leaves_b;
+        int rc = k == 0 ? vfs_mount_move(NULL, NULL, "/b", "/t")
+                 : k == 1 ? vfs_umount_at(in, ".", VFS_UMOUNT_DETACH)
+                 : k == 2 ? vfs_umount_at(in, ".", 0)
+                          : vfs_remount_at(in, ".", MOUNT_RDONLY);
+        EXPECT(rc == -EINVAL && g_before_table == NULL);
+        vnode_put(in);
+        (void)vfs_mount_reap_orphans();
+        EXPECT(vfs_mount_count() == 1);
+    }
+
+    /* A mount namespace's file goes into an older one alone, and into no copy. */
+    struct mount_ns *one = NULL, *two = NULL;
+    EXPECT(mountns_create(mountns_initial(), &one) == 0 && mountns_create(mountns_initial(), &two) == 0);
+    make_file("/ns", 0);
+    make_file("/held", 0);
+    vn = must_lookup("/ns");
+    g_ns_file = vn;
+    g_in_process = true;
+    g_proc.mntns = one;
+    g_ns_held = one;
+    EXPECT(vfs_bind_at(NULL, NULL, "/ns", "/held", 0, false) == -EINVAL);
+    g_ns_held = mountns_initial();
+    EXPECT(vfs_bind_at(NULL, NULL, "/ns", "/held", 0, false) == -EINVAL);
+    g_ns_held = two;
+    EXPECT(vfs_bind_at(NULL, NULL, "/ns", "/held", 0, false) == 0 && same_file("/ns", "/held"));
+    EXPECT(vfs_bind_at(NULL, NULL, "/r", "/b", 0, false) == 0);
+    struct mount_ns *copy = NULL;
+    EXPECT(mountns_create(one, &copy) == 0);
+    g_proc.mntns = copy;
+    EXPECT(!same_file("/ns", "/held") && same_file("/r", "/b"));
+    g_proc.mntns = NULL;
+    g_ns_file = NULL;
+    vnode_put(vn);
+    mountns_put(copy);
+    mountns_put(one);
+    mountns_put(two);
+    (void)vfs_mount_reap_orphans();
+    EXPECT(vfs_mount_count() == 1);
+    g_in_process = false;
+    teardown();
+}
+
+static void test_binds(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    static const char *const dirs[] = { "/a", "/a/d", "/a/d/e", "/a/m", "/b", "/t", "/r" };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    make_file("/a/d/f", 100);
+    make_file("/a/g", 7);
+    EXPECT(vfs_mount("/a/m", "tfs", NULL, 0) == 0);
+    make_file("/a/m/inner", 3);
+    unsigned before = vfs_mount_count();
+
+    /* One directory at two names: what is made, changed and removed by one is there by the other. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a", "/b", 0, false) == 0);
+    EXPECT(vfs_mount_count() == before + 1);
+    EXPECT(same_file("/a/d/f", "/b/d/f") && !same_file("/a", "/r"));
+    make_file("/b/d/new", 20);
+    EXPECT(same_file("/a/d/new", "/b/d/new"));
+    EXPECT(vfs_unlink(NULL, "/a/d/new") == 0 && vfs_unlink(NULL, "/b/d/new") == -ENOENT);
+    EXPECT(vfs_mkdir(NULL, "/b/made", 0755) == 0 && vfs_rename(NULL, "/a/made", "/a/moved") == 0);
+    EXPECT(vfs_rmdir(NULL, "/b/moved") == 0 && vfs_rmdir(NULL, "/a/moved") == -ENOENT);
+    EXPECT(vfs_link(NULL, "/b/g", NULL, "/b/g2", true) == 0 && same_file("/a/g2", "/a/g"));
+    EXPECT(vfs_link(NULL, "/a/g", NULL, "/b/g3", true) == -EXDEV);   /* two mounts, as Linux has it */
+    EXPECT(vfs_rename(NULL, "/a/g2", "/b/g4") == -EXDEV);
+    EXPECT(vfs_unlink(NULL, "/b/g2") == 0);
+    EXPECT(named("/b/d/e/../../..", "/") && named("/b/d/..", "/b") && named("/b/d/e", "/b/d/e"));
+    /* Not the mount on it, without `all`; and the bind's own mountpoint is its own. */
+    EXPECT(try_open("/b/m/inner", COSMO_O_RDONLY) == -ENOENT);
+    EXPECT(vfs_mount("/b/d", "tfs", NULL, 0) == 0);
+    EXPECT(try_open("/b/d/f", COSMO_O_RDONLY) == -ENOENT && try_open("/a/d/f", COSMO_O_RDONLY) == 0);
+    EXPECT(vfs_rmdir(NULL, "/b/d") == -EBUSY);
+    EXPECT(vfs_umount("/b") == -EBUSY && vfs_umount("/b/d") == 0);
+
+    /* A file on a file, and neither on the other kind. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/g", "/b", 0, false) == -ENOTDIR);
+    EXPECT(vfs_bind_at(NULL, NULL, "/a", "/a/g", 0, false) == -ENOTDIR);
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/none", "/t", 0, false) == -ENOENT);
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/d/f", "/a/g", 0, false) == 0);
+    EXPECT(same_file("/a/g", "/a/d/f") && !same_file("/b/g", "/a/d/f"));
+    EXPECT(vfs_unlink(NULL, "/a/g") == -EBUSY);
+    EXPECT(vfs_umount("/a/g") == 0);
+
+    /* What is refused through one mount is allowed through the other. */
+    EXPECT(vfs_remount_at(NULL, "/b/d", MOUNT_RDONLY) == -EINVAL);   /* no mount's root */
+    EXPECT(vfs_remount_at(NULL, "/b", MOUNT_RDONLY | MOUNT_NOEXEC) == 0);
+    struct vnode *vn = must_lookup("/b/g");
+    EXPECT(vfs_sealed(vn) && (vfs_mount_opts(vn->mnt) & MOUNT_OPTS) == (MOUNT_RDONLY | MOUNT_NOEXEC));
+    vnode_put(vn);
+    EXPECT(try_open("/b/g", COSMO_O_RDWR) == -EROFS && try_open("/b/g", COSMO_O_RDONLY) == 0);
+    EXPECT(try_open("/b/fresh", COSMO_O_RDWR | COSMO_O_CREAT) == -EROFS);
+    EXPECT(vfs_mkdir(NULL, "/b/x", 0755) == -EROFS && vfs_unlink(NULL, "/b/g") == -EROFS);
+    EXPECT(vfs_symlink(NULL, "/b/x", "y") == -EROFS && vfs_rename(NULL, "/b/g", "/b/h") == -EROFS);
+    EXPECT(vfs_truncate(NULL, "/b/g", 0) == -EROFS && vfs_truncate(NULL, "/a/g", 5) == 0);
+    EXPECT(try_open("/a/g", COSMO_O_RDWR) == 0 && vfs_mkdir(NULL, "/a/x", 0755) == 0);
+    EXPECT(vfs_rmdir(NULL, "/a/x") == 0);
+    /* A bind of it is refused as much; and given leave again it is not. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/b/d", "/t", 0, false) == 0);
+    EXPECT(try_open("/t/f", COSMO_O_RDWR) == -EROFS && vfs_umount("/t") == 0);
+    EXPECT(vfs_remount_at(NULL, "/b", 0) == 0 && try_open("/b/g", COSMO_O_RDWR) == 0);
+
+    /* A directory moved out of what the bind shows has no way back up into the rest. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/d", "/t", 0, false) == 0);
+    struct vnode *e = must_lookup("/t/e"), *up = NULL;
+    EXPECT(vfs_lookup(e, "..", &up) == 0 && up->mnt == e->mnt);
+    vnode_put(up);
+    EXPECT(vfs_rename(NULL, "/a/d/e", "/r/e") == 0);
+    EXPECT(vfs_lookup(e, "..", &up) == -ENOENT && vfs_lookup(e, "../../a", &up) == -ENOENT);
+    EXPECT(vfs_rename(NULL, "/r/e", "/a/d/e") == 0);
+    EXPECT(vfs_lookup(e, "..", &up) == 0);
+    vnode_put(up);
+    vnode_put(e);
+    EXPECT(vfs_umount("/t") == 0 && vfs_umount("/b") == 0);
+
+    /* With `all`, the mounts below come too, each again; and all go together. */
+    EXPECT(vfs_mkdir(NULL, "/a/m/deep", 0755) == 0 && vfs_mount("/a/m/deep", "tfs", NULL, MOUNT_RDONLY) == 0);
+    before = vfs_mount_count();
+    EXPECT(vfs_bind_at(NULL, NULL, "/a", "/b", 0, true) == 0);
+    EXPECT(vfs_mount_count() == before + 3);
+    EXPECT(same_file("/b/m/inner", "/a/m/inner") && try_open("/b/m/deep/x", COSMO_O_RDWR | COSMO_O_CREAT) == -EROFS);
+    EXPECT(named("/b/m/deep/..", "/b/m") && named("/b/m/..", "/b"));
+    EXPECT(vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0);
+    EXPECT(vfs_mount_reap_orphans() <= 3 && vfs_mount_count() == before);
+    /* A bind of a directory on something inside itself is no endless tree. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a", "/a/d", 0, true) == 0);
+    EXPECT(same_file("/a/d/g", "/a/g") && same_file("/a/d/d/f", "/a/d/d/f"));
+    EXPECT(vfs_umount2("/a/d", VFS_UMOUNT_DETACH) == 0);
+
+    /* The filesystem under a bind stays for as long as the bind does. */
+    EXPECT(vfs_bind_at(NULL, NULL, "/a/m", "/b", 0, false) == 0);
+    EXPECT(vfs_umount2("/a/m", VFS_UMOUNT_DETACH) == 0);
+    EXPECT(try_open("/a/m/inner", COSMO_O_RDONLY) == -ENOENT && try_open("/b/inner", COSMO_O_RDWR) == 0);
+    EXPECT(vfs_umount("/b") == 0);
+    (void)vfs_mount_reap_orphans();
+    EXPECT(vfs_mount_count() == 1);
+
+    /* A mount moved keeps what is on it. */
+    EXPECT(vfs_mount("/b", "tfs", NULL, 0) == 0 && vfs_mkdir(NULL, "/b/s", 0755) == 0);
+    EXPECT(vfs_mount("/b/s", "tfs", NULL, 0) == 0);
+    make_file("/b/s/here", 1);
+    EXPECT(vfs_mount_move(NULL, NULL, "/b", "/b/s") == -ELOOP);
+    EXPECT(vfs_mount_move(NULL, NULL, "/a", "/t") == -EINVAL);
+    EXPECT(vfs_mount_move(NULL, NULL, "/b", "/t") == 0);
+    EXPECT(try_open("/t/s/here", COSMO_O_RDONLY) == 0 && try_open("/b/s/here", COSMO_O_RDONLY) == -ENOENT);
+    EXPECT(named("/t/s/..", "/t") && vfs_umount("/t/s") == 0 && vfs_umount("/t") == 0);
+
+    /* A bind that there is no memory for leaves nothing. */
+    for (unsigned k = 0; k < 40; k++) {
+        g_faults = true;
+        int rc = vfs_bind_at(NULL, NULL, "/a", "/b", 0, true);
+        g_faults = false;
+        EXPECT(rc == 0 || rc == -ENOMEM || rc == -EIO);
+        EXPECT(rc != 0 || vfs_umount2("/b", VFS_UMOUNT_DETACH) == 0);
+        (void)vfs_mount_reap_orphans();
+        EXPECT(vfs_mount_count() == 1);
+    }
+    teardown();
+}
+
+/* What a container's start does: a namespace, its files bound, its own root, and the old one let go of. */
+static void test_pivot(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    static const char *const dirs[] = { "/ct", "/ct/etc", "/ct/old", "/ct/data", "/host", "/other" };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    make_file("/ct/etc/mine", 4);
+    make_file("/host/secret", 4);
+    EXPECT(vfs_mount("/other", "tfs", NULL, 0) == 0);
+    struct mount_ns *ns = NULL;
+    EXPECT(mountns_create(mountns_initial(), &ns) == 0);
+    g_in_process = true;
+    g_proc.mntns = ns;
+
+    EXPECT(vfs_pivot_root(NULL, NULL, "/ct", "/ct/old") == -EINVAL);   /* not a mount yet */
+    EXPECT(vfs_bind_at(NULL, NULL, "/ct", "/ct", 0, true) == 0);
+    EXPECT(vfs_mount("/ct/data", "tfs", NULL, 0) == 0);
+    EXPECT(vfs_pivot_root(NULL, NULL, "/ct", "/host") == -EINVAL);     /* the old root would be out of reach */
+    EXPECT(vfs_pivot_root(NULL, NULL, "/ct", "/ct/old") == 0);
+    EXPECT(try_open("/etc/mine", COSMO_O_RDONLY) == 0 && try_open("/old/host/secret", COSMO_O_RDONLY) == 0);
+    EXPECT(try_open("/host/secret", COSMO_O_RDONLY) == -ENOENT);
+    EXPECT(named("/..", "/") && named("/old/..", "/") && named("/data/..", "/") && named("/old/other/..", "/old"));
+    make_file("/data/kept", 2);
+    EXPECT(vfs_umount2("/old", VFS_UMOUNT_DETACH) == 0);
+    EXPECT(try_open("/old/host/secret", COSMO_O_RDONLY) == -ENOENT && try_open("/data/kept", COSMO_O_RDONLY) == 0);
+    EXPECT(vfs_mkdir(NULL, "/data/x", 0755) == 0 && vfs_remount_at(NULL, "/", MOUNT_RDONLY) == 0);
+    EXPECT(vfs_mkdir(NULL, "/x", 0755) == -EROFS && vfs_mkdir(NULL, "/data/y", 0755) == 0);
+    /* A namespace made from it starts with its root. */
+    struct mount_ns *child = NULL;
+    EXPECT(mountns_create(ns, &child) == 0);
+    g_proc.mntns = child;
+    EXPECT(try_open("/etc/mine", COSMO_O_RDONLY) == 0 && try_open("/data/kept", COSMO_O_RDONLY) == 0);
+    EXPECT(vfs_mkdir(NULL, "/x", 0755) == -EROFS);
+
+    /* The machine's own view is what it was. */
+    g_proc.mntns = NULL;
+    EXPECT(try_open("/host/secret", COSMO_O_RDONLY) == 0 && try_open("/ct/etc/mine", COSMO_O_RDWR) == 0);
+    EXPECT(vfs_mount_count() == 4 && vfs_umount("/other") == 0);
+    mountns_put(ns);
+    mountns_put(child);
+    (void)vfs_mount_reap_orphans();
+    EXPECT(vfs_mount_count() == 1 && list_empty(&vfs_orphans));
+    g_in_process = false;
+    teardown();
+}
+
 /* Before the VFS exists, and twice. Its own function: a longjmp does not cross the sessions' loops. */
 static void test_init(void)
 {
@@ -2988,6 +3389,12 @@ static void test_vfs_sessions(void)
     }
     printf("  vfs digest 0x%016llx\n", (unsigned long long)g_digest);
     EXPECT(g_digest == VFS_DIGEST);
+    test_binds();
+    check_clean();
+    test_pivot();
+    check_clean();
+    test_reviewed();
+    check_clean();
 }
 
 int main(void)

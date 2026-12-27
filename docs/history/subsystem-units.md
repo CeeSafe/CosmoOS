@@ -5107,6 +5107,14 @@ See the [history index](README.md).
   - `make test-floor`.
   - Backlog BOOT-5 closed.
   - Report: `docs/audit/2026-12-24-boot-floor-report.md`.
+- **A container's own view** (2026-12-24, `container-view`):
+  - Binds (`bind.cee`), a mount's place and options in each namespace, `pivot_root`,
+    `MNT_DETACH`; process domains with numbers from 1 (`domain.cee`); System V shared
+    memory by namespace; `/proc/PID/ns` (`nsfs.cee`), `unshare`, `setns` and `clone`'s
+    `CLONE_NEW*` (`lxns.cee`).
+  - `lxns`; `test_domain`, `test_vfs`, `test_mountns`, `test_procfs`.
+  - Backlog SEC-10 and VFS-5 narrowed, SEC-22 and SEC-23 opened.
+  - Report: `docs/audit/2026-12-24-container-view-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

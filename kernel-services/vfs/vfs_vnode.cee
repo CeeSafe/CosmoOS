@@ -114,6 +114,7 @@ extern "C" {
     fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
 
     fn vfs_mount_orphan_kick();
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
     /// wait.h's wait_event_killable_timeout, for a condition a callback tests: 0, -EINTR when the process is being
     /// killed, -ETIMEDOUT after `ns`.
     fn wait_floor_until_killable_timeout(
@@ -383,7 +384,7 @@ unsafe fn put(vn: *mut vnode) {
 @export("vnode_stat")
 unsafe fn stat(vn: *mut vnode, st: *mut cosmo_stat) {
     let _ = memset(st as *mut void, 0, layoutOf<cosmo_stat>().size);
-    let v = Ptr.toBorrow(vn as *vnode);
+    let v = Ptr.toBorrow(vnode_real(vn) as *vnode);
     let o = Ptr.toBorrowMut(st);
     o.ino = v.ino;
     o.kind = v.kind;

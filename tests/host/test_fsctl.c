@@ -34,8 +34,9 @@ void *malloc(size_t size);
 void free(void *p);
 int printf(const char *fmt, ...);
 
-/* The digest of the C (fsctl.c, 2026-11-07), which the CeeSafe port gives. */
-#define FSCTL_DIGEST 0x9be41a29127374e0ull
+/* The digest of the C (fsctl.c, 2026-11-07) was 0x9be41a29127374e0, which the CeeSafe port gives; this one has half of
+ * the listings as /proc/PID/mountinfo (2026-12-24). */
+#define FSCTL_DIGEST 0x38ad40710c43b851ull
 #define ROUNDS 50000u
 #define SEED 0xF5C7C0DE20261107ull
 #define NMNT 6u
@@ -363,6 +364,8 @@ static unsigned g_count_lie;
 static unsigned mount_index(const struct mount *mnt) { return (unsigned)(mnt - g_mnt); }
 
 struct mount_ns *mountns_current(void) { return &g_ns; }
+struct mount *mountns_root(const struct mount_ns *ns) { return ns->root ? ns->root : g_root_mount; }
+const char *vfs_bind_source(struct mount *mnt) { return mnt->flags & MOUNT_RDONLY ? "/a b" : "/"; }
 
 unsigned vfs_mount_count(void)
 {
@@ -563,7 +566,7 @@ static void render(void)
     size_t sizes[] = { 0, 1, 5, 40, 90, 200, 1100, sizeof(out) };
     size_t n = sizes[pick(8)];
     memset(out, 0x7F, sizeof(out));
-    int len = vfs_mounts_render(out, n);
+    int len = vfs_mounts_render(pick(2) ? NULL : &g_ns, pick(2), out, n);
     note(87, n);
     note(88, (uint64_t)(int64_t)len);
     mix(out, n > 0 ? (size_t)len + 1 : 0);   /* the text and its NUL */
@@ -610,6 +613,19 @@ static void test_fsctl_sessions(void)
         EXPECT(g_mutex_held == 0);
         EXPECT(g_mnt_refs == 0 && g_dev_refs == 0);
     }
+    /* A mount on another, bound from below its filesystem's root, in both listings. */
+    list_init(&g_ns.mounts);
+    struct vnode on = { .mnt = &g_mnt[0] };
+    g_root_mount = &g_mnt[0];
+    list_push_back(&g_ns.mounts, &g_ref[2].ns_link);
+    g_ref[2].at = &on;
+    g_ref[2].opts = MOUNT_NOSUID | MOUNT_NODEV | MOUNT_NOEXEC;
+    static char text[600];
+    EXPECT(vfs_mounts_render(NULL, false, text, sizeof(text)) > 0);
+    EXPECT(strcmp(text, "/dev/vda / cosmofs rw 0 0\n/dev/vdb /mnt/my\\040disk cosmofs ro,nosuid,nodev,noexec 0 0\n") == 0);
+    EXPECT(vfs_mounts_render(&g_ns, true, text, sizeof(text)) > 0);
+    EXPECT(strcmp(text, "100 0 0:100 / / rw - cosmofs /dev/vda rw\n"
+                        "114 100 0:114 /a\\040b /mnt/my\\040disk ro,nosuid,nodev,noexec - cosmofs /dev/vdb ro\n") == 0);
     /* A file whose open was refused: no state, reads nothing, writes nothing. */
     struct file none = { 0 };
     note(91, (uint64_t)g_ops->read_file(NULL, &none, 0, NULL, 0));

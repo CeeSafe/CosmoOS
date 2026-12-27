@@ -27,7 +27,8 @@ struct vnode {
     void *fs_priv;
     struct pagecache pc;            /* regular files */
     struct mutex lock;              /* size, links, directory contents, fs_priv */
-    struct list_node covers;        /* mounts whose root replaces this directory */
+    struct list_node covers;        /* the mounts on this directory or file, at most one per namespace (mount_ns_ref) */
+    struct vnode *real;             /* a bind's: the file it stands for ("Binds") */
     struct list_node hash_link;     /* mount->vnodes[ino % VNODE_HASH] */
     unsigned flags;                 /* VNODE_PINNED (fs holds a reference), VNODE_DEAD */
 };
@@ -306,6 +307,15 @@ followed by the remainder, and goes round its own loop.
 - **`..` after an expansion** names the target's parent, because the
   expansion is textual and happens before the component is stepped.
 
+- **A link that is more than its text.** `/proc/PID/fd/N`, `cwd`,
+  `root` and those of `ns` read as a name, and lead to the thing itself,
+  which may have no name any more. Such a link has the operation
+  `follow`, which gives the vnode, and the walk goes on from that one,
+  counting it against the budget as any other. A directory it leads to has
+  to be inside the walk's root (`-EACCES`), the rule for a directory
+  handle that was passed in; the walk's name goes on from what the link
+  reads as, while a file goes by the link's own name.
+
 **The last component is the caller's decision.** `vfs_open` is a loop:
 when the last component is a link it re-enters with the target path, so
 `O_CREAT` creates the target of a dangling link, `O_TRUNC` truncates the
@@ -314,6 +324,105 @@ link named last `ELOOP` and says nothing about links in between;
 `O_CREAT|O_EXCL` on an existing link is `EEXIST`, since that branch runs
 before the expansion. `lstat` and `readlink` never follow; `unlink`,
 `rmdir` and `rename` name an entry in a parent and never did.
+
+### Binds
+
+`mount --bind` shows a directory, or one file, at a second place
+(`kernel-services/vfs/bind.cee`). A bind is a mount of its own, with an id
+and options of its own, and its vnodes stand for another mount's: each
+has the file it stands for in `real`, and nothing of what that file holds.
+So
+
+- `..` from a bind's root leads to where the bind is, and a mount made on
+  one of its directories is on that one alone;
+- a file has one set of pages, locks, sockets and watchers, however it
+  was reached;
+- what is refused through a mount (writing, running programs) is asked of
+  the vnode the file was reached by, and everything else is done to the
+  real one (`vnode_real`, `vnode_settle`). An open file keeps both:
+  `vn`, the real one, and `via`, which `fchmod` and `fchown` ask.
+
+The walk looks a name up in the real directory, with that one's lock
+alone, and wraps what it finds; a mount's hash has each wrapper once. No
+lock of a bind's vnode is ever held with a real one's, so there is no order
+between them to keep.
+
+A bind holds the mount it is of, which cannot be unmounted under it. A
+bind of a bind is of the first one's real directory and depends on
+nothing in between. With `MS_REC` the mounts below the source are
+mounted again too, each at its place, and only those there were before the
+bind, so a directory bound inside itself does not grow without end. They
+are found by the directories that they are on, not by their names: one that
+another mount hides, or whose directory has been renamed since, is copied
+like the rest. A mount on a single file is the exception where only a part
+of a file system is bound, since a file does not know its directory: the
+name that it was mounted by decides.
+
+A directory renamed out of what a bind shows has no parent there. `..`
+from it is asked by climbing the real tree until the bind's top, and is
+`-ENOENT` when the climb does not meet it: otherwise a program that waits
+in a directory while another moves it out of the container would climb
+through all of the filesystem. The climb is made with the renames of that
+file system held off (`rename_lock`), and what it found is remembered with
+the mount's count of moves (`struct mount.moves`): as long as that count is
+the same, `..` does not ask again. The count goes up before a directory is
+taken to another parent and once more after it, and is read again after
+the parent has been found, so a move in the middle of either is noticed.
+A directory that a walk has just found starts without such a memory: that
+its parent was once inside says nothing about where it is now.
+
+### A namespace's own root
+
+`pivot_root(new, old)` makes the mount at `new` the root of the
+caller's mount namespace and puts the old root on `old`, below it (or on
+the new root itself, `pivot_root(".", ".")`, which container programs use
+to need no directory for it); `umount2(old, MNT_DETACH)` then lets the
+machine's files go. Unlike `chroot` there is nothing above the new root in
+that namespace to climb to, and it is changed for every process of the
+namespace that has no root of its own. A process whose own root or working
+directory is the old root itself goes along to the new one, as on Linux
+(`rootsFollow` in `lxmount.cee`), so a `chroot("/")` leaves nobody behind.
+
+The initial namespace refuses it: its root is what `vfs_switch_root`
+gave the system. `new` must be a mount's root, so a program binds a
+directory on itself first.
+
+Where a mount is attached is the record of one mount in one namespace
+(`struct mount_ns_ref`: the directory it covers, its name, its options),
+so all of this, and `MS_MOVE` and `MS_REMOUNT|MS_BIND`, leave every other
+namespace as it was. `MNT_DETACH` takes a mount and everything on it out
+of the caller's namespace at once; what no other namespace has waits as
+an orphan until nothing uses it.
+
+### Namespaces as files
+
+`/proc/PID/ns` has a link for each kind of namespace that the process is
+in, and what each leads to is a file (`kernel-services/vfs/nsfs.cee`)
+that holds that namespace for as long as it is open, or mounted on a
+name (`mount --bind /proc/PID/ns/uts /run/name`). There is nothing in
+it. A mount namespace's file is mounted only in a namespace older than
+that one, and is left out of a new namespace's copy, as on Linux: two that
+held each other, or one that held itself, would never go. Two such files are of the same namespace when their device and
+inode numbers are equal, and the numbers of the machine's own are
+Linux's. `setns` takes one (`docs/compat/linux/design.md`, "Namespaces").
+
+They are on a mount of their own that no namespace shows. Each open
+makes a vnode of its own, which is not hashed, because what it holds is
+all that there is to it. `user`, `net` and `cgroup` are there too, of the
+machine's one each.
+
+### Over a file system that keeps no nodes
+
+`/proc` and `/sys` make a node anew at each lookup, so a mount on the node
+that one lookup made would be passed by every other. What is mounted on
+goes into its file system's hash of nodes (`mountns_place`), and a walk
+that is given a node of such a file system asks the hash for the one with
+its number before it looks for a mount on it (`followMount`). Only a mount
+that has nodes in its hash is asked, so `/proc` with nothing mounted in it
+pays one comparison. A container hides `/proc/kcore` and the like so. A
+namespace that has no mount there goes on with the node that it was given,
+whose text is new, and not with the one that is kept. (A bind of one file
+of `/proc` shows the text of the moment it was made: backlog VFS-5.)
 
 ### Unmounting a filesystem somebody is walking
 

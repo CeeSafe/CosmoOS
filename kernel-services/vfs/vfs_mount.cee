@@ -42,6 +42,7 @@ extern "C" {
     struct vnode {
         obj: kobject;
         mnt: *mut mount;
+        real: *mut vnode;
         ino: u64;
         @cname("type") kind: u32;
         lock: mutex;
@@ -54,8 +55,6 @@ extern "C" {
         id: u64;
         fs: *mut fs_type;
         root: *mut vnode;
-        mountpoint: *mut vnode;
-        parent: *mut mount;
         bdev: *mut blkdev;
         flags: u32;
         vnodes: [list_node; 64];
@@ -63,7 +62,6 @@ extern "C" {
         rename_lock: mutex;
         sync_lock: mutex;
         link: list_node;
-        cover_link: list_node;
         claim_link: list_node;
         nheld: u32;
         ns_refs: list_node;
@@ -78,12 +76,16 @@ extern "C" {
         unmounted: bool;
     }
     struct mount_ns {
+        root_opts: u32;
+        root: *mut mount;
         mounts: list_node;
     }
     struct mount_ns_ref {
         mnt: *mut mount;
         ns: *mut mount_ns;
+        at: *mut vnode;
         path: [u8; 1024];
+        opts: u32;
         mnt_link: list_node;
         ns_link: list_node;
     }
@@ -102,7 +104,13 @@ extern "C" {
     fn blk_part_disk(bd: *blkdev) -> *blkdev;
     fn mountns_current() -> *mut mount_ns;
     fn mountns_initial() -> *mut mount_ns;
-    fn mountns_sees(ns: *mount_ns, mnt: *mount) -> bool;
+    fn mountns_root(ns: *mount_ns) -> *mut mount;
+    fn mountns_ref(ns: *mut mount_ns, mnt: *mut mount) -> *mut mount_ns_ref;
+    fn vfs_follow_mount(vnp: *mut *mut vnode) -> i32;
+    fn mountns_covering(vn: *mut vnode, ns: *mut mount_ns) -> *mut mount;
+    fn mountns_place(r: *mut mount_ns_ref, at: *mut vnode, fresh: bool);
+    fn mountns_lift(r: *mut mount_ns_ref) -> *mut vnode;
+    fn mountns_drop(r: *mut mount_ns_ref, at: *mut *mut vnode) -> bool;
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
     fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
@@ -128,6 +136,8 @@ extern "C" {
     const VNODE_HASH: u32 = 64;
     const SCHED_PRIO_DEFAULT: i32 = 32;
     const ENOENT: i32 = 2;
+    const EROFS: i32 = 30;
+    const ELOOP: i32 = 40;
     const ENOMEM: i32 = 12;
     const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
@@ -141,8 +151,11 @@ extern "C" {
     const VNODE_NESTED_CHILD: u32 = 2;
     const MOUNT_RDONLY: u32 = 1;
     const MOUNT_DETACHED: u32 = 8;
+    const MOUNT_OPTS: u32 = 0x701;
+    const MOUNT_STACK: u32 = 0x800;
     const MOUNT_HELD_MAX: u32 = 12;
     const VFS_UMOUNT_FORCE: u32 = 1;
+    const VFS_UMOUNT_DETACH: u32 = 2;
     const VFS_NAME_MAX: usize = 255;
     const VFS_PATH_MAX: usize = 1024;
     /// vfs_vnode.cee's errno.h values
@@ -307,8 +320,8 @@ unsafe fn totalPages() -> u64 {
 
 // errno.h, vfs.h and lockdep.h's.
 
-/// How many mounts are on the table. Under g_mounts_lock.
-static mut NR_MOUNTS: u32 = 0;
+/// How many mounts are on the table. Changed under g_mounts_lock.
+static NR_MOUNTS: AtomicU32 = AtomicU32.constant(0);
 static mut INITIALIZED: bool = false;
 /// Mount ids, handed out in order and never reused. Atomic rather than under g_mounts_lock because a mount is built
 /// before that lock is taken (do_mount runs, then vfs_mount publishes), so there is no lock here to put it under.
@@ -365,10 +378,6 @@ unsafe fn passes(mnt: *mut mount) -> borrow(static) AtomicU64 =>
 
 /// Safety: `node` is a mount's `link`.
 unsafe fn mountOfLink(node: *mut list_node) -> *mut mount => containerOf(node, offsetOf<mount>(link)) as *mut mount;
-
-/// Safety: `node` is a mount's `cover_link`.
-unsafe fn mountOfCover(node: *mut list_node) -> *mut mount =>
-    containerOf(node, offsetOf<mount>(cover_link)) as *mut mount;
 
 /// Safety: `node` is a mount's `claim_link`.
 unsafe fn mountOfClaim(node: *mut list_node) -> *mut mount =>
@@ -673,16 +682,16 @@ unsafe fn mountAlloc(fs: *mut fs_type, bdev: *mut blkdev, flags: u32) -> *mut mo
     mutex_init(borrow mut Ptr.toBorrowMut(mnt).sync_lock as *mut mutex, "mount-sync\0".ptr as *CChar);
     passesInit(mnt);
     List.init(borrow mut Ptr.toBorrowMut(mnt).link as *mut list_node);
-    List.init(borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node);
     List.init(borrow mut Ptr.toBorrowMut(mnt).claim_link as *mut list_node);
     List.init(borrow mut Ptr.toBorrowMut(mnt).ns_refs as *mut list_node);
     return mnt;
 }
 
+/// The root of the caller's namespace.
 /// Safety: a root is mounted.
 @export("vfs_root")
 unsafe fn root() -> *mut vnode {
-    let r = *Ptr.toBorrow(rootSlot());
+    let r = mountns_root(mountns_current() as *mount_ns);
     if (r.isNull()) {
         check(false, "g_root_mount != NULL"); // panics: the return is for the analyzer, which cannot see that
         return 0 as *mut vnode;
@@ -690,6 +699,11 @@ unsafe fn root() -> *mut vnode {
     vnode_get(Ptr.toBorrow(r as *mount).root);
     return Ptr.toBorrow(r as *mount).root;
 }
+
+/// A mount with no root yet, for a bind (bind.cee).
+/// Safety: `fs` outlives the kernel.
+@export("vfs_mount_new")
+unsafe fn mountNew(fs: *mut fs_type) -> *mut mount => mountAlloc(fs, 0 as *mut blkdev, 0);
 
 /// Instantiate the filesystem. On success the mount holds its root.
 /// Safety: `fs` is a registered type; `bdev` is null or a device the caller holds; `out` is writable.
@@ -726,45 +740,24 @@ unsafe fn doMount(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, out: *mut *mu
     return 0;
 }
 
-/// The mount covering `dir`, or NULL. The caller holds dir->lock, which is what made the old single pointer safe
-/// against a concurrent umount and is what makes this list safe: umount removes its entry under the same lock. With
-/// one namespace the list holds at most one entry.
-/// Safety: `dir` is live and its lock held.
-@export("vfs_covering_mount")
-unsafe fn covering(dir: *vnode) -> *mut mount {
-    let node = List.first(borrow Ptr.toBorrow(dir).covers as *list_node);
-    return if (node.isNull()) 0 as *mut mount else mountOfCover(node);
-}
-
-/// The mount covering this directory *in a namespace*: what a walker follows and what refuses a second mount on the
-/// same directory. The weaker question above -- covered in any namespace at all -- is what unlink and rename ask,
-/// because a mount is attached to the vnode and not to the path, so a namespace that cannot see one is exactly the
-/// one with no basis to decide its fate.
-/// Safety: `dir` is live and its lock held; `ns` is live.
-@export("vfs_covering_mount_ns")
-unsafe fn coveringNs(dir: *vnode, ns: *mount_ns) -> *mut mount {
-    let head = borrow Ptr.toBorrow(dir).covers as *list_node;
-    var node = List.first(head);
-    while (!node.isNull()) {
-        let mnt = mountOfCover(node);
-        if (mountns_sees(ns, mnt as *mount)) {
-            return mnt;
-        }
-        node = List.next(head, node);
-    }
-    return 0 as *mut mount;
-}
+/// Whether a mount is on `vn` in any namespace at all: what unlink and rename ask, because a mount is attached to the
+/// vnode and not to the path, so a namespace that cannot see one is exactly the one with no basis to decide its fate.
+/// What a walker follows, and what a second mount on the same directory goes by, is mountns_covering's narrower one.
+/// The caller holds vn->lock, under which every mount is put on it and taken off.
+/// Safety: `vn` is live and its lock held.
+@export("vfs_covered")
+unsafe fn covered(vn: *vnode) -> bool => !List.isEmpty(borrow Ptr.toBorrow(vn).covers as *list_node);
 
 /// The same question asked of a child whose parent the caller already holds: rename and unlink check whether the
 /// entry they are about to move or remove is a mountpoint. The lock is taken as a child, which is the order the rest
 /// of the VFS uses (V7) and what keeps lockdep satisfied; a caller that already holds the vnode's own lock calls
-/// covering_mount directly instead.
+/// vfs_covered directly instead.
 /// Safety: `vn` is live; its parent's lock is held and its own is not.
 unsafe fn isMountpointChild(vn: *mut vnode) -> bool {
     mutex_lock_nested(lockOf(vn), VNODE_NESTED_CHILD);
-    let covered = !covering(vn as *vnode).isNull();
+    let yes = covered(vn as *vnode);
     mutex_unlock(lockOf(vn));
-    return covered;
+    return yes;
 }
 
 /// And the same question for rename, which holds *both* parents: an entry it looks up can be one of them -- renaming
@@ -775,17 +768,20 @@ unsafe fn isMountpointChild(vn: *mut vnode) -> bool {
 @export("vfs_entry_is_mountpoint")
 unsafe fn entryIsMountpoint(vn: *mut vnode, held1: *mut vnode, held2: *mut vnode) -> bool {
     if (vn == held1 || vn == held2) {
-        return !covering(vn as *vnode).isNull();
+        return covered(vn as *vnode);
     }
     return isMountpointChild(vn);
 }
 
 /// A mount that was built but never attached: give it back to the filesystem and release everything it took. It is
 /// on no list and no namespace can see it, so there is nothing to detach first.
-/// Safety: `mnt` is a mount do_mount returned, not attached.
+/// Safety: `mnt` is a mount do_mount returned, or vfs_mount_new, not attached.
+@export("vfs_mount_undo")
 unsafe fn undoMount(mnt: *mut mount) {
     let _ = Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).fs as *fs_type).unmount(mnt);
-    vnode_put(Ptr.toBorrow(mnt as *mount).root);
+    if (!Ptr.toBorrow(mnt as *mount).root.isNull()) {
+        vnode_put(Ptr.toBorrow(mnt as *mount).root);
+    }
     putDevice(mnt);
     kobject_put(objOf(mnt));
 }
@@ -801,15 +797,57 @@ unsafe fn sayPath(level: LogLevel, before: StringView, path: *CChar, after: Stri
     KernelLog.send(level, line);
 }
 
+/// Whether something is mounted on `vn` in `ns`.
+/// Safety: g_mounts_lock held, no vnode lock; both are live.
+unsafe fn taken(vn: *mut vnode, ns: *mut mount_ns) -> bool {
+    mutex_lock(lockOf(vn));
+    let on = mountns_covering(vn, ns);
+    mutex_unlock(lockOf(vn));
+    return !on.isNull();
+}
+
+/// `mnt` on `at` (whose reference it takes) in the caller's namespace, by the new ref `r`, and onto the mount table; or
+/// -EBUSY, and nothing is taken. `at` may be covered already only by another namespace's mount -- the lookup followed
+/// this one's own, so `at` is that one's root, on which a mount is put with `stack` alone, and on the root never.
+/// Safety: no lock held; `r` is a ref with its path and options, on no list; `mnt` is new; `at` is live.
+@export("vfs_mount_attach")
+unsafe fn attach(r: *mut mount_ns_ref, mnt: *mut mount, at: *mut vnode, stack: bool) -> i32 {
+    let ns = mountns_current();
+    let on = Ptr.toBorrow(at as *vnode).mnt;
+    let table = mountsLock();
+    mutex_lock(table);
+    if (taken(at, ns) ||
+        (Ptr.toBorrow(on as *mount).root == at && (!stack || on == mountns_root(ns as *mount_ns)))) {
+        mutex_unlock(table);
+        return -EBUSY;
+    }
+    {
+        let x = Ptr.toBorrowMut(r);
+        x.mnt = mnt;
+        x.ns = ns;
+    }
+    mountns_place(r, at, true);
+    let listed = spin_lock_irqsave(mountListLock());
+    List.pushBack(
+        borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node,
+        borrow mut Ptr.toBorrowMut(r).ns_link as *mut list_node,
+    );
+    spin_unlock_irqrestore(mountListLock(), listed);
+    List.pushBack(mountsList(), borrow mut Ptr.toBorrowMut(mnt).link as *mut list_node);
+    let _ = NR_MOUNTS.fetchAdd(1);
+    mutex_unlock(table);
+    return 0;
+}
+
 /// Safety: `path` and `fsname` are NUL-terminated; `bdev` is null or a device the caller holds.
 @export("vfs_mount")
 unsafe fn mountPath(path: *CChar, fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32 =>
-    mountAt(0 as *mut vnode, 0 as *CChar, path, fsname, bdev, flags);
+    mountAt(0 as *mut vnode, 0 as *CChar, path, fsname, bdev, flags, 0 as *mut *mut vnode);
 
 /// `path` resolves from `start` as at every other entry point: a relative target names what the caller's own
 /// directory names (docs/audit/next-subsystem-mount-rel.md).
 /// Safety: `start` is null or a directory the caller holds; `startname` null or NUL-terminated; `path` and `fsname`
-/// NUL-terminated; `bdev` null or a device the caller holds.
+/// NUL-terminated; `bdev` null or a device the caller holds; `root` null or writable: the new mount's root, referenced.
 @export("vfs_mount_at")
 unsafe fn mountAt(
     start: *mut vnode,
@@ -818,6 +856,7 @@ unsafe fn mountAt(
     fsname: *CChar,
     bdev: *mut blkdev,
     flags: u32,
+    root: *mut *mut vnode,
 ) -> i32 {
     check(INITIALIZED, "g_initialized");
     let fs = findFs(fsname);
@@ -854,60 +893,28 @@ unsafe fn mountAt(
     }
 
     var mnt = 0 as *mut mount;
-    rc = doMount(fs, bdev, flags, borrow mut mnt as *mut *mut mount);
+    rc = doMount(fs, bdev, flags & ((MOUNT_OPTS | MOUNT_STACK) ^ 0xFFFFFFFF | MOUNT_RDONLY),
+        borrow mut mnt as *mut *mut mount);
     if (rc != 0) {
         vnode_put(dir);
         kfree(r as *mut void);
         return rc;
     }
 
-    let table = mountsLock();
-    mutex_lock(table);
-    mutex_lock(lockOf(dir));
-    // No stacking *in this namespace*: a directory already covered here (the lookup followed it, so `dir` is that
-    // mount's root) or the global root. A mount another namespace has on the same directory is not in the way --
-    // that is what makes them namespaces.
-    let dirMount = Ptr.toBorrow(dir as *vnode).mnt;
-    if (!coveringNs(dir as *vnode, ns as *mount_ns).isNull() || Ptr.toBorrow(dirMount as *mount).root == dir) {
-        mutex_unlock(lockOf(dir));
-        mutex_unlock(table);
+    {
+        let x = Ptr.toBorrowMut(r);
+        x.opts = flags & (MOUNT_OPTS ^ MOUNT_RDONLY); // read-only is the filesystem's own here
+    }
+    let top = Ptr.toBorrow(mnt as *mount).root;
+    vnode_get(top); // before any other thread can unmount it
+    rc = attach(r, mnt, dir, (flags & MOUNT_STACK) != 0); // keeps the lookup's reference
+    if (rc != 0) {
+        vnode_put(top);
         kfree(r as *mut void);
         undoMount(mnt);
         vnode_put(dir);
-        return -EBUSY;
+        return rc;
     }
-    {
-        let x3 = Ptr.toBorrowMut(mnt);
-        x3.mountpoint = dir; // keeps the lookup reference
-    }
-    {
-        let x4 = Ptr.toBorrowMut(mnt);
-        x4.parent = dirMount;
-    }
-    List.pushBack(
-        borrow mut Ptr.toBorrowMut(dir).covers as *mut list_node,
-        borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node,
-    );
-    // Visible in the namespace that made it, and in no other.
-    {
-        let x = Ptr.toBorrowMut(r);
-        x.mnt = mnt;
-        x.ns = ns;
-    }
-    List.pushBack(
-        borrow mut Ptr.toBorrowMut(mnt).ns_refs as *mut list_node,
-        borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node,
-    );
-    spin_lock(mountListLock());
-    List.pushBack(
-        borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node,
-        borrow mut Ptr.toBorrowMut(r).ns_link as *mut list_node,
-    );
-    spin_unlock(mountListLock());
-    mutex_unlock(lockOf(dir));
-    List.pushBack(mountsList(), borrow mut Ptr.toBorrowMut(mnt).link as *mut list_node);
-    NR_MOUNTS += 1;
-    mutex_unlock(table);
     var buffer: [u8; 256] = [0; 256];
     var line = TextWriter.create(mut buffer[..]);
     line.text("vfs: mounted ");
@@ -917,21 +924,22 @@ unsafe fn mountAt(
     line.text(" from ");
     deviceName(mut line, bdev);
     KernelLog.send(LogLevel.Info, line);
+    if (root.isNull()) {
+        vnode_put(top);
+    } else {
+        let slot = Ptr.toBorrowMut(root);
+        *slot = top;
+    }
     return 0;
 }
 
-/// Take a mount off the directory it covers and out of the mount table. g_mounts_lock held; the count lives here, so
-/// the removal does too -- a second place that unlinks a mount is a second place that can forget to say so.
-/// Safety: g_mounts_lock held; `mnt` is attached.
-@export("vfs_mount_detach")
-unsafe fn detach(mnt: *mut mount) {
-    let mp = Ptr.toBorrow(mnt as *mount).mountpoint;
-    mutex_lock(lockOf(mp));
-    List.remove(borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node);
-    List.init(borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node);
-    mutex_unlock(lockOf(mp));
+/// Take a mount that nothing sees out of the mount table. The count lives here, so the removal does too -- a second
+/// place that unlinks a mount is a second place that can forget to say so.
+/// Safety: g_mounts_lock held; `mnt` is on the table.
+@export("vfs_mount_unlist")
+unsafe fn unlist(mnt: *mut mount) {
     List.remove(borrow mut Ptr.toBorrowMut(mnt).link as *mut list_node);
-    NR_MOUNTS -= 1;
+    let _ = NR_MOUNTS.fetchSub(1);
 }
 
 /// The filesystem gives the mount back, under sync_lock: a vfs_sync that took this mount either finishes its
@@ -979,10 +987,6 @@ unsafe fn teardownOrphan(mnt: *mut mount) {
         }
     }
     let urc = teardown(mnt);
-    let mp = Ptr.toBorrow(mnt as *mount).mountpoint;
-    if (!mp.isNull()) {
-        vnode_put(mp);
-    }
     if (urc != 0) {
         var buffer: [u8; 256] = [0; 256];
         var line = TextWriter.create(mut buffer[..]);
@@ -998,9 +1002,9 @@ unsafe fn teardownOrphan(mnt: *mut mount) {
     kobject_put(objOf(mnt));
 }
 
-/// A mount the last namespace that could see it has let go. It is already off `g_mounts` and off its mountpoint, so
+/// A mount the last namespace that could see it has let go. It is already off `g_mounts` and off what it covered, so
 /// nothing can reach it by a path. What still uses it -- a file open on it, a process's directory in it, another
-/// namespace's mount nested on one of its directories (whose mountpoint is a vnode of this mount) -- keeps it: the
+/// namespace's mount nested on one of its directories (which that one's ref holds) -- keeps it: the
 /// mount waits on the orphans' list, whole, and is torn down when its last such reference goes, as Linux's lazy
 /// unmount is. Before this the mount was torn down at once whatever used it, and the first of those to touch it again
 /// used freed memory (found by tests/host/test_vfs.c, 2026-11-08). A namespace's last holder cannot be refused, which
@@ -1043,7 +1047,7 @@ unsafe fn orphaned(mnt: *mut mount) {
 }
 
 /// Tear down every orphan nothing uses any more: the first one found idle, then look again, since tearing one down
-/// puts its mountpoint, which can be what kept another (a mount nested in an orphan). How many.
+/// can let go of what kept another (a file mounted as a disk, the mount a bind is of). How many.
 /// Safety: no lock held.
 @export("vfs_mount_reap_orphans")
 unsafe fn reapOrphans() -> u32 {
@@ -1056,7 +1060,7 @@ unsafe fn reapOrphans() -> u32 {
         var node = List.first(head as *list_node);
         while (!node.isNull()) {
             let cand = mountOfLink(node);
-            if (busyVnodes(cand, false, 0 as *mut u32) == 0) {
+            if (busyVnodes(cand, false, 0 as *mut u32) == 0 && passes(cand).loadWith(LoadOrdering.Acquire) == 0) {
                 idle = cand;
                 break;
             }
@@ -1109,29 +1113,89 @@ unsafe fn reaper(arg: *mut void) {
 @export("vfs_umount2")
 unsafe fn umount2(path: *CChar, flags: u32) -> i32 => umountAt(0 as *mut vnode, path, flags);
 
-/// The namespace's refs to `mnt`: how many there are, and this namespace's own (null: none). Under the mountpoint's
-/// lock.
-/// Safety: `mnt` is live and its mountpoint's lock held.
-unsafe fn countRefs(mnt: *mut mount, ns: *mut mount_ns, mine: *mut *mut mount_ns_ref) -> u32 {
-    var seen: u32 = 0;
-    {
-        let slot3 = Ptr.toBorrowMut(mine);
-        *slot3 = 0 as *mut mount_ns_ref;
-    }
-    let head = borrow mut Ptr.toBorrowMut(mnt).ns_refs as *mut list_node;
-    var node = List.first(head as *list_node);
+/// How many namespaces hold `mnt` by a ref. The system's root is held by every namespace that has it as its own root
+/// too, which no ref says: one more, so that none is ever the last.
+/// Safety: g_mounts_lock held; `mnt` is live.
+unsafe fn countRefs(mnt: *mut mount) -> u32 {
+    var seen: u32 = if (mnt == *Ptr.toBorrow(rootSlot())) 1 else 0;
+    let head = borrow mut Ptr.toBorrowMut(mnt).ns_refs as *mut list_node as *list_node;
+    var node = List.first(head);
     while (!node.isNull()) {
-        let r = refOfMntLink(node);
         seen += 1;
-        if (Ptr.toBorrow(r as *mount_ns_ref).ns == ns) {
-            {
-                let slot4 = Ptr.toBorrowMut(mine);
-                *slot4 = r;
-            }
-        }
-        node = List.next(head as *list_node, node);
+        node = List.next(head, node);
     }
     return seen;
+}
+
+/// The newest ref of `ns` whose mount is on a vnode of `mnt`, or null.
+/// Safety: g_mounts_lock held; both are live.
+unsafe fn nestedIn(mnt: *mut mount, ns: *mut mount_ns) -> *mut mount_ns_ref {
+    let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node as *list_node;
+    var found = 0 as *mut mount_ns_ref;
+    var node = List.first(head);
+    while (!node.isNull()) {
+        let r = refOfNsLink(node);
+        let at = Ptr.toBorrow(r as *mount_ns_ref).at;
+        if (!at.isNull() && Ptr.toBorrow(at as *vnode).mnt == mnt) {
+            found = r;
+        }
+        node = List.next(head, node);
+    }
+    return found;
+}
+
+/// Take the mount whose root `held` is, and every mount on it, out of `ns`, whoever still uses them: MNT_DETACH. What no
+/// other namespace sees is torn down when nothing uses it any more. One at a time, the innermost first, so that no list
+/// of them is needed.
+/// Safety: no lock held; `ns` is the caller's; `held` is live, and its reference, which keeps the mount until here, is
+/// given up.
+@export("vfs_mount_detach_tree")
+unsafe fn detachTree(held: *mut vnode, ns: *mut mount_ns) -> i32 {
+    let mnt = Ptr.toBorrow(held as *vnode).mnt;
+    let table = mountsLock();
+    var rc = -EINVAL; // not this namespace's mount to unmount
+    loop {
+        mutex_lock(table);
+        var r = mountns_ref(ns, mnt);
+        if (r.isNull() || Ptr.toBorrow(r as *mount_ns_ref).at.isNull()) {
+            mutex_unlock(table);
+            vnode_put(held);
+            return rc;
+        }
+        var top = mnt;
+        loop {
+            let inner = nestedIn(top, ns);
+            if (inner.isNull()) {
+                break;
+            }
+            r = inner;
+            top = Ptr.toBorrow(r as *mount_ns_ref).mnt;
+        }
+        if (Ptr.toBorrow(top as *mount).unmounting) {
+            mutex_unlock(table);
+            vnode_put(held);
+            return -EBUSY; // another unmount is deciding it
+        }
+        var at = 0 as *mut vnode;
+        let last = mountns_drop(r, borrow mut at as *mut *mut vnode);
+        if (last) {
+            unlist(top);
+        }
+        mutex_unlock(table);
+        if (!at.isNull()) {
+            vnode_put(at);
+        }
+        if (top == mnt) {
+            vnode_put(held); // not this one's user any more; with `last` nobody else can tear it down
+        }
+        if (last) {
+            orphaned(top);
+        }
+        if (top == mnt) {
+            return 0;
+        }
+        rc = 0;
+    }
 }
 
 /// "vfs: <path>: dropped from this mount namespace; <n> still see it<why>".
@@ -1162,13 +1226,10 @@ unsafe fn busyVnodes(mnt: *mut mount, all: bool, files: *mut u32) -> u32 {
         var node = List.first(head as *list_node);
         while (!node.isNull()) {
             let vn = vnodeOfHash(node);
-            var mine: u32 = 0; // the filesystem's own: a pinned vnode's pin, the mount's reference on the root
-            if ((Ptr.toBorrow(vn as *vnode).flags & VNODE_PINNED) != 0) {
-                mine += 1;
-            }
-            if (vn == Ptr.toBorrow(mnt as *mount).root) {
-                mine += 1;
-            }
+            // The filesystem's own: a pinned vnode's pin, or the mount's reference on the root. A root that is pinned as
+            // well has one for both (ramfs's, procfs's and sysfs's).
+            let mine: u32 = if ((Ptr.toBorrow(vn as *vnode).flags & VNODE_PINNED) != 0 ||
+                vn == Ptr.toBorrow(mnt as *mount).root) 1 else 0;
             if (kobject_refcount(borrow mut Ptr.toBorrowMut(vn).obj as *mut kobject as *kobject) > mine) {
                 busy += 1;
                 if (!all) {
@@ -1189,6 +1250,14 @@ unsafe fn busyVnodes(mnt: *mut mount, all: bool, files: *mut u32) -> u32 {
     return busy;
 }
 
+/// Safety: g_mounts_lock held; `mnt` covers the live `on` in the caller's namespace.
+unsafe fn setUnmounting(mnt: *mut mount, on: *mut vnode, yes: bool) {
+    mutex_lock(lockOf(on));
+    let m = Ptr.toBorrowMut(mnt);
+    m.unmounting = yes;
+    mutex_unlock(lockOf(on));
+}
+
 /// The drain's condition: no pass is running.
 /// Safety: `arg` is a live mount.
 @callback
@@ -1196,80 +1265,73 @@ unsafe fn passesDone(arg: *mut void) -> bool => passes(arg as *mut mount).loadWi
 
 /// As vfs_mount_at: a relative target from `start`. From inside a mount, "." reaches its root without crossing the
 /// mountpoint -- the one way a second unmount can find a mount the first has set `unmounting` on, which is what the
-/// guard below is for.
+/// guard below is for. What is mounted on that root goes first, as on Linux, though "." and "/" do not lead there: after
+/// pivot_root(".", ".") the old root is found so.
 /// Safety: `start` is null or a directory the caller holds; `path` is NUL-terminated.
 @export("vfs_umount_at")
 unsafe fn umountAt(start: *mut vnode, path: *CChar, flags: u32) -> i32 {
     var rootVn = 0 as *mut vnode;
     var rc = vfs_lookup(start, path, borrow mut rootVn as *mut *mut vnode);
+    if (rc == 0) {
+        rc = vfs_follow_mount(borrow mut rootVn as *mut *mut vnode); // which has put it when it fails
+    }
     if (rc != 0) {
         return rc;
     }
     let mnt = Ptr.toBorrow(rootVn as *vnode).mnt;
-    if (Ptr.toBorrow(mnt as *mount).root != rootVn) {
+    let ns = mountns_current();
+    // Not a mount root; or the root filesystem, which stays.
+    rc = if (Ptr.toBorrow(mnt as *mount).root != rootVn) -EINVAL else if (mnt == mountns_root(ns as *mount_ns)) -EBUSY
+        else 0;
+    if (rc != 0) {
         vnode_put(rootVn);
-        return -EINVAL; // not a mount root
+        return rc;
     }
-    if (mnt == *Ptr.toBorrow(rootSlot())) {
-        vnode_put(rootVn);
-        return -EBUSY; // the root filesystem stays
+    if ((flags & VFS_UMOUNT_DETACH) != 0) {
+        return detachTree(rootVn, ns);
     }
-    if (Ptr.toBorrow(mnt as *mount).mountpoint.isNull()) {
-        // The old root after vfs_switch_root, reached from a directory still inside it: on no directory and in no
-        // namespace, so not a namespace's to unmount (vfs_release_old_root releases it). The checks below lock the
-        // mountpoint first, which this mount does not have: that was a NULL dereference (found by
-        // tests/host/test_vfs.c, 2026-11-08).
-        vnode_put(rootVn);
-        return -EINVAL;
-    }
-    vnode_put(rootVn); // the lookup reference; the mount still holds one
 
     let table = mountsLock();
     mutex_lock(table);
     // If another namespace can still see this mount, unmounting is only this namespace forgetting it: the filesystem
     // stays, so there is nothing to commit, nothing to tear down, and no reason to care whether anyone else has a
     // file open on it. The last namespace out does the unmount below.
-    let ns = mountns_current();
-    var mine = 0 as *mut mount_ns_ref;
-    let mp = Ptr.toBorrow(mnt as *mount).mountpoint;
-    mutex_lock(lockOf(mp));
-    var seen = countRefs(mnt, ns, borrow mut mine as *mut *mut mount_ns_ref);
-    if (mine.isNull()) {
-        mutex_unlock(lockOf(mp));
+    //
+    // No ref: another namespace's mount, or the old root after vfs_switch_root, reached from a directory still inside
+    // it, which vfs_release_old_root releases.
+    var mine = mountns_ref(ns, mnt);
+    if (mine.isNull() || Ptr.toBorrow(mine as *mount_ns_ref).at.isNull()) {
         mutex_unlock(table);
+        vnode_put(rootVn); // the last one, where another thread has just unmounted it
         return -EINVAL; // not this namespace's mount to unmount
     }
+    vnode_put(rootVn); // the lookup's; `mine` keeps the mount, which has one
     // One unmount at a time. This used to be free: g_mounts_lock was held unbroken from here to the teardown, so two
     // unmounts of one mount serialised on it and nobody had to ask. The drain below drops that lock, so a second
     // caller could enter the gap, find the mount still listed, and remove the namespace links the first is removing.
     // `restore` clears the flag when an unmount is refused, so a mount that survives one is claimable again.
-    if (Ptr.toBorrow(mnt as *mount).unmounting) {
-        mutex_unlock(lockOf(mp));
+    //
+    // And none under a mount of this namespace's: it would be reached by no path from then on.
+    if (Ptr.toBorrow(mnt as *mount).unmounting || !nestedIn(mnt, ns).isNull()) {
         mutex_unlock(table);
         return -EBUSY;
     }
+    var seen = countRefs(mnt);
+    var at = 0 as *mut vnode;
     if (seen > 1) {
-        List.remove(borrow mut Ptr.toBorrowMut(mine).mnt_link as *mut list_node);
-        mutex_unlock(lockOf(mp));
-        spin_lock(mountListLock());
-        List.remove(borrow mut Ptr.toBorrowMut(mine).ns_link as *mut list_node);
-        spin_unlock(mountListLock());
+        let _ = mountns_drop(mine, borrow mut at as *mut *mut vnode);
         mutex_unlock(table);
-        kfree(mine as *mut void);
+        vnode_put(at);
         sayDropped(path, seen - 1, "");
         return 0;
     }
-    mutex_unlock(lockOf(mp));
 
     // Turn new walkers away first: follow_mount refuses (-EBUSY) while `unmounting` is set and takes the root
-    // reference under the same lock, so the reference scan below is final and nothing falls through to the covered
-    // directory while the decision is pending.
-    mutex_lock(lockOf(mp));
-    {
-        let x7 = Ptr.toBorrowMut(mnt);
-        x7.unmounting = true;
-    }
-    mutex_unlock(lockOf(mp));
+    // reference under the lock of what the mount covers, so the reference scan below is final and nothing falls
+    // through to the covered directory while the decision is pending.
+    let mp = Ptr.toBorrow(mine as *mount_ns_ref).at;
+    vnode_get(mp); // for its lock, whatever becomes of the ref
+    setUnmounting(mnt, mp, true);
 
     // Wait for the maintenance passes to finish. `unmounting` is set, so vfs_mount_acquire refuses from here on and
     // the count can only fall; that is what makes this terminate. g_mounts_lock is dropped across the wait because
@@ -1289,30 +1351,24 @@ unsafe fn umountAt(start: *mut vnode, path: *CChar, flags: u32) -> i32 {
     //
     // So count again. If somebody else can see the mount, this unmount is only this namespace forgetting it, which is
     // the `seen > 1` path above -- taken here rather than there because only now is the count final.
-    mutex_lock(lockOf(mp));
-    seen = countRefs(mnt, ns, borrow mut mine as *mut *mut mount_ns_ref);
+    seen = countRefs(mnt);
+    mine = mountns_ref(ns, mnt);
     if (mine.isNull() || seen > 1) {
-        {
-            let x8 = Ptr.toBorrowMut(mnt);
-            x8.unmounting = false;
-        }
+        setUnmounting(mnt, mp, false);
         if (!mine.isNull()) {
-            List.remove(borrow mut Ptr.toBorrowMut(mine).mnt_link as *mut list_node);
+            let _ = mountns_drop(mine, borrow mut at as *mut *mut vnode);
         }
-        mutex_unlock(lockOf(mp));
+        mutex_unlock(table);
+        vnode_put(mp);
         if (mine.isNull()) {
-            mutex_unlock(table);
             return -EINVAL; // someone else dropped this namespace's view
         }
-        spin_lock(mountListLock());
-        List.remove(borrow mut Ptr.toBorrowMut(mine).ns_link as *mut list_node);
-        spin_unlock(mountListLock());
-        mutex_unlock(table);
-        kfree(mine as *mut void);
+        if (!at.isNull()) {
+            vnode_put(at);
+        }
         sayDropped(path, seen - 1, " (gained during the drain)");
         return 0;
     }
-    mutex_unlock(lockOf(mp));
 
     // Busy if any vnode is referenced beyond what the filesystem itself holds.
     let fs = Ptr.toBorrow(mnt as *mount).fs;
@@ -1335,34 +1391,22 @@ unsafe fn umountAt(start: *mut vnode, path: *CChar, flags: u32) -> i32 {
     }
     if (rc != 0) {
         // Refused or failed: the mount is whole again and reachable.
-        mutex_lock(lockOf(mp));
-        {
-            let x9 = Ptr.toBorrowMut(mnt);
-            x9.unmounting = false;
-        }
-        mutex_unlock(lockOf(mp));
+        setUnmounting(mnt, mp, false);
         mutex_unlock(table);
+        vnode_put(mp);
         return rc;
     }
     if ((flags & VFS_UMOUNT_FORCE) != 0) {
         sayPath(LogLevel.Warn, "vfs: ", path, ": forced unmount, open transaction dropped");
     }
-    mutex_lock(lockOf(mp));
-    List.remove(borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node);
-    List.init(borrow mut Ptr.toBorrowMut(mnt).cover_link as *mut list_node);
-    List.remove(borrow mut Ptr.toBorrowMut(mine).mnt_link as *mut list_node);
-    mutex_unlock(lockOf(mp));
-    spin_lock(mountListLock());
-    List.remove(borrow mut Ptr.toBorrowMut(mine).ns_link as *mut list_node);
-    spin_unlock(mountListLock());
-    kfree(mine as *mut void);
-    List.remove(borrow mut Ptr.toBorrowMut(mnt).link as *mut list_node);
-    NR_MOUNTS -= 1;
+    let _ = mountns_drop(mine, borrow mut at as *mut *mut vnode);
+    unlist(mnt);
     mutex_unlock(table);
 
     // The filesystem releases its pins and private state while the root is still alive; the root's eviction follows
     // and must tolerate mnt->fs_priv being gone.
     let urc = teardown(mnt);
+    vnode_put(at);
     vnode_put(mp);
     if (urc != 0) {
         var buffer: [u8; 256] = [0; 256];
@@ -1380,50 +1424,350 @@ unsafe fn umountAt(start: *mut vnode, path: *CChar, flags: u32) -> i32 {
     return urc;
 }
 
-// --- switching the root (roadmap M2) --------------------------------------------------------------------------------
+// --- a namespace's own view: moved, refused, with another root ------------------------------------------------------
 
-/// A mount attached at the top level of `root`'s filesystem: its one namespace reference names it "/<name>" in the
-/// initial namespace. The name, or NULL.
-/// Safety: `n` is live and its mountpoint's lock held.
-unsafe fn topLevelName(n: *mut mount) -> *u8 {
-    var name = 0 as *u8;
-    var refs: u32 = 0;
-    let head = borrow mut Ptr.toBorrowMut(n).ns_refs as *mut list_node;
-    var node = List.first(head as *list_node);
+/// `n` characters into a path.
+/// Safety: `p` holds more than `n` bytes.
+unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n) as *mut CChar;
+
+/// `opts`' top bit, while a namespace's refs are sorted under g_mounts_lock: this one is under the mount in question.
+const MARK: u32 = 0x80000000;
+
+/// Safety: `r` is live; g_mounts_lock held.
+unsafe fn marked(r: *mut mount_ns_ref) -> bool => (Ptr.toBorrow(r as *mount_ns_ref).opts & MARK) != 0;
+
+/// Mark `top` and every ref of `ns` whose mount is on it, at any depth: a ref is always after the one it is on in its
+/// namespace's list, so one pass finds them all.
+/// Safety: g_mounts_lock held; `top` is `ns`'s.
+unsafe fn markTree(ns: *mut mount_ns, top: *mut mount_ns_ref) {
+    let t = Ptr.toBorrowMut(top);
+    t.opts = t.opts | MARK;
+    let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node as *list_node;
+    var node = List.first(head);
     while (!node.isNull()) {
-        let r = refOfMntLink(node);
-        refs += 1;
-        let p = pathOf(r) as *u8;
-        if (Ptr.toBorrow(r as *mount_ns_ref).ns == mountns_initial() && *Ptr.toBorrow(p) == 0x2F &&
-            *Ptr.toBorrow(p.add(1)) != 0 && strchr(p.add(1) as *CChar, 0x2F).isNull()) {
-            name = p.add(1);
+        let r = refOfNsLink(node);
+        let at = Ptr.toBorrow(r as *mount_ns_ref).at;
+        let below = if (at.isNull()) 0 as *mut mount_ns_ref else mountns_ref(ns, Ptr.toBorrow(at as *vnode).mnt);
+        if (!below.isNull() && marked(below)) {
+            let x = Ptr.toBorrowMut(r);
+            x.opts = x.opts | MARK;
         }
-        node = List.next(head as *list_node, node);
+        node = List.next(head, node);
     }
-    return if (refs == 1) name else 0 as *u8;
 }
 
-/// Safety: the chain of parents from `n` is live.
+/// A path's first `cut` bytes replaced by `head` ("" or "/a"), in place, as a mount's name is; one that would be too
+/// long is cut short, since it is a label. "/" is what is left of a whole name taken away.
+/// Safety: `path` holds VFS_PATH_MAX bytes, NUL-terminated and at least `cut` long; `head` is NUL-terminated; `buf`
+/// holds VFS_PATH_MAX bytes.
+unsafe fn rename(path: *mut CChar, cut: usize, head: *CChar, buf: *mut CChar) {
+    let n = strlcpy(buf, head, VFS_PATH_MAX);
+    if (n < VFS_PATH_MAX) {
+        let rest = past(path as *CChar, cut) as *CChar;
+        // "/" on its own adds nothing to a name that there is already.
+        if (n == 0 || strcmp(rest, "/\0".ptr as *CChar) != 0) {
+            let _ = strlcpy(past(buf as *CChar, n), rest, VFS_PATH_MAX - n);
+        }
+    }
+    if (*Ptr.toBorrow(buf as *u8) == 0) {
+        let _ = strlcpy(buf, "/\0".ptr as *CChar, VFS_PATH_MAX);
+    }
+    let _ = strlcpy(path, buf as *CChar, VFS_PATH_MAX);
+}
+
+/// Every marked ref of `ns` (or every other one, with `marks` false), renamed and unmarked, and with `last` put last in
+/// the list in the order they had, so that what is on something else stays after it.
+/// Safety: g_mounts_lock held; as rename for each of them.
+unsafe fn relabel(ns: *mut mount_ns, marks: bool, last: bool, cut: usize, name: *CChar, buf: *mut CChar) {
+    let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node;
+    var left: u32 = 0;
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        left += 1;
+        node = List.next(head as *list_node, node);
+    }
+    let listed = spin_lock_irqsave(mountListLock());
+    node = List.first(head as *list_node);
+    while (left > 0) {
+        let next = List.next(head as *list_node, node);
+        let r = refOfNsLink(node);
+        if (marked(r) == marks) {
+            rename(pathOf(r) as *mut CChar, cut, name, buf);
+            let x = Ptr.toBorrowMut(r);
+            x.opts = x.opts & (MARK ^ 0xFFFFFFFF);
+            if (last) {
+                List.remove(node);
+                List.pushBack(head, node);
+            }
+        }
+        node = next;
+        left -= 1;
+    }
+    spin_unlock_irqrestore(mountListLock(), listed);
+}
+
+/// The mount whose root `path` names, by that root in `out`, whose reference keeps the mount, or -EINVAL; and the name
+/// the walk gave it.
+/// Safety: as vfs_mount_at; `out` is writable; `name` holds VFS_PATH_MAX bytes.
+unsafe fn mountNamed(
+    start: *mut vnode, startname: *CChar, path: *CChar, out: *mut *mut vnode, name: *mut CChar,
+) -> i32 {
+    let rc = vfs_lookup_named(start, startname, path, out, name, VFS_PATH_MAX);
+    if (rc != 0) {
+        return rc;
+    }
+    let vn = *Ptr.toBorrow(out as **mut vnode);
+    if (Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).root == vn) {
+        return 0;
+    }
+    let slot = Ptr.toBorrowMut(out);
+    *slot = 0 as *mut vnode;
+    vnode_put(vn);
+    return -EINVAL;
+}
+
+/// The mount at `from`, with all that is on it, taken to `to`, in the caller's namespace alone.
+/// Safety: as vfs_mount_at.
+@export("vfs_mount_move")
+unsafe fn moveTo(start: *mut vnode, startname: *CChar, from: *CChar, to: *CChar) -> i32 {
+    let names = kmalloc(3 * VFS_PATH_MAX, 0) as *mut CChar;
+    if (names.isNull()) {
+        return -ENOMEM;
+    }
+    let dst = past(names as *CChar, VFS_PATH_MAX);
+    let ns = mountns_current();
+    var top = 0 as *mut vnode;
+    var at = 0 as *mut vnode;
+    var old = 0 as *mut vnode;
+    var rc = mountNamed(start, startname, from, borrow mut top as *mut *mut vnode, names);
+    if (rc == 0) {
+        rc = vfs_lookup_named(start, startname, to, borrow mut at as *mut *mut vnode, dst, VFS_PATH_MAX);
+    }
+    if (rc == 0) {
+        let mnt = Ptr.toBorrow(top as *vnode).mnt;
+        let table = mountsLock();
+        mutex_lock(table);
+        let r = mountns_ref(ns, mnt); // looked for again: the lookup's reference keeps the mount, not its place
+        let on = Ptr.toBorrow(at as *vnode).mnt;
+        if (r.isNull() || Ptr.toBorrow(r as *mount_ns_ref).at.isNull()) {
+            rc = -EINVAL; // the root, or not this namespace's
+        } else if (Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).root as *vnode).kind != Ptr.toBorrow(at as *vnode).kind) {
+            rc = -ENOTDIR;
+        } else if (taken(at, ns) || Ptr.toBorrow(mnt as *mount).unmounting ||
+            at == Ptr.toBorrow(mountns_root(ns as *mount_ns) as *mount).root) {
+            rc = -EBUSY;
+        } else {
+            markTree(ns, r);
+            let under = mountns_ref(ns, on);
+            if (!under.isNull() && marked(under)) {
+                rc = -ELOOP; // onto itself, or into something that is on it
+                relabel(ns, true, false, 0, "\0".ptr as *CChar, past(dst as *CChar, VFS_PATH_MAX));
+            } else {
+                let cut = strlen(pathOf(r) as *CChar);
+                old = mountns_lift(r);
+                mountns_place(r, at, false);
+                at = 0 as *mut vnode;
+                relabel(ns, true, true, cut, dst as *CChar, past(dst as *CChar, VFS_PATH_MAX));
+            }
+        }
+        mutex_unlock(table);
+    }
+    if (!at.isNull()) {
+        vnode_put(at);
+    }
+    if (!old.isNull()) {
+        vnode_put(old);
+    }
+    if (!top.isNull()) {
+        vnode_put(top);
+    }
+    kfree(names as *mut void);
+    return rc;
+}
+
+/// What is refused through the mount at `path`, from now on and in the caller's namespace alone: `opts`, of MOUNT_OPTS.
+/// A filesystem that was itself mounted read-only stays so (-EROFS). What is open for writing stays open.
+/// Safety: as vfs_mount_at.
+@export("vfs_remount_at")
+unsafe fn remountAt(start: *mut vnode, path: *CChar, opts: u32) -> i32 {
+    var vn = 0 as *mut vnode;
+    var rc = vfs_lookup(start, path, borrow mut vn as *mut *mut vnode);
+    if (rc != 0) {
+        return rc;
+    }
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt;
+    let ns = mountns_current();
+    let table = mountsLock();
+    mutex_lock(table);
+    let r = mountns_ref(ns, mnt);
+    if (Ptr.toBorrow(mnt as *mount).root != vn || (r.isNull() && mnt != mountns_root(ns as *mount_ns))) {
+        rc = -EINVAL;
+    } else if ((Ptr.toBorrow(mnt as *mount).flags & MOUNT_RDONLY) != 0 && (opts & MOUNT_RDONLY) == 0) {
+        rc = -EROFS;
+    } else {
+        let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+        let s = spin_lock_irqsave(lock);
+        if (r.isNull()) {
+            let x = Ptr.toBorrowMut(ns);
+            x.root_opts = opts & MOUNT_OPTS;
+        } else {
+            let x = Ptr.toBorrowMut(r);
+            x.opts = opts & MOUNT_OPTS;
+        }
+        spin_unlock_irqrestore(lock, s);
+    }
+    mutex_unlock(table);
+    if (rc == 0 && (opts & MOUNT_RDONLY) != 0) {
+        // As a filesystem made read-only is on Linux: what was written is on its disk when this returns.
+        let syncLock = borrow mut Ptr.toBorrowMut(mnt).sync_lock as *mut mutex;
+        let fs = Ptr.toBorrow(mnt as *mount).fs;
+        mutex_lock(syncLock);
+        if (!Ptr.toBorrow(fs as *fs_type).sync.isNull() && !Ptr.toBorrow(mnt as *mount).unmounted) {
+            rc = Ptr.toBorrow(fs as *fs_type).sync(mnt);
+        }
+        mutex_unlock(syncLock);
+    }
+    vnode_put(vn); // held the mount until here
+    return rc;
+}
+
+/// pivot_root: the mount at `newRoot` is the caller's namespace's root from now on, and what was its root is on `putOld`,
+/// a directory in the new one or the new root itself. Only a namespace of its own can: the system's root is the one
+/// that vfs_switch_root gave it, for every process that asked for nothing else.
+///
+/// A process of the namespace whose root is the namespace's has the new one at its next walk. One that chroot confined
+/// keeps its own.
+/// Safety: as vfs_mount_at; called for a process whose root is its namespace's.
+@export("vfs_pivot_root")
+unsafe fn pivotRoot(start: *mut vnode, startname: *CChar, newRoot: *CChar, putOld: *CChar) -> i32 {
+    let ns = mountns_current();
+    if (ns == mountns_initial()) {
+        return -EINVAL;
+    }
+    let names = kmalloc(3 * VFS_PATH_MAX, 0) as *mut CChar;
+    var spare = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
+    let old = past(names as *CChar, VFS_PATH_MAX);
+    var top = 0 as *mut vnode;
+    var at = 0 as *mut vnode;
+    var left = 0 as *mut vnode;
+    var rc = if (names.isNull() || spare.isNull()) -ENOMEM
+        else mountNamed(start, startname, newRoot, borrow mut top as *mut *mut vnode, names);
+    if (rc == 0) {
+        rc = vfs_lookup_named(start, startname, putOld, borrow mut at as *mut *mut vnode, old, VFS_PATH_MAX);
+    }
+    if (rc == 0) {
+        let mnt = Ptr.toBorrow(top as *vnode).mnt;
+        let table = mountsLock();
+        mutex_lock(table);
+        let r = mountns_ref(ns, mnt);
+        let was = mountns_root(ns as *mount_ns);
+        let inNew = mountns_ref(ns, Ptr.toBorrow(at as *vnode).mnt);
+        if (mnt == was || taken(at, ns)) {
+            rc = -EBUSY;
+        } else if (r.isNull() || inNew.isNull() || Ptr.toBorrow(mnt as *mount).unmounting) {
+            rc = -EINVAL;
+        } else if (Ptr.toBorrow(at as *vnode).kind != VNODE_DIR ||
+            Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).root as *vnode).kind != VNODE_DIR) {
+            rc = -ENOTDIR;
+        } else {
+            markTree(ns, r);
+            let cut = strlen(pathOf(r) as *CChar);
+            if (!marked(inNew) || strlen(old as *CChar) < cut) {
+                rc = -EINVAL; // the old root must be reached from the new one
+                relabel(ns, true, false, 0, "\0".ptr as *CChar, past(old as *CChar, VFS_PATH_MAX));
+            } else {
+                // The new root comes off what it was on, with its own names; the old one goes on `putOld` with all the
+                // others, after it in the list.
+                left = mountns_lift(r);
+                var o = mountns_ref(ns, was);
+                let fresh = o.isNull();
+                if (fresh) {
+                    o = spare;
+                    spare = 0 as *mut mount_ns_ref;
+                    let x = Ptr.toBorrowMut(o);
+                    x.mnt = was;
+                    x.ns = ns;
+                    x.opts = Ptr.toBorrow(ns as *mount_ns).root_opts;
+                    let _ = strlcpy(pathOf(o) as *mut CChar, "/\0".ptr as *CChar, VFS_PATH_MAX);
+                    let listed = spin_lock_irqsave(mountListLock());
+                    List.pushFront(
+                        borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node,
+                        borrow mut Ptr.toBorrowMut(o).ns_link as *mut list_node,
+                    );
+                    spin_unlock_irqrestore(mountListLock(), listed);
+                }
+                mountns_place(o, at, fresh);
+                at = 0 as *mut vnode;
+                let listed = spin_lock_irqsave(mountListLock());
+                let n = Ptr.toBorrowMut(ns);
+                n.root = mnt;
+                n.root_opts = 0; // the new root's are its ref's
+                spin_unlock_irqrestore(mountListLock(), listed);
+                relabel(ns, false, true, 0, past(old as *CChar, cut) as *CChar, past(old as *CChar, VFS_PATH_MAX));
+                relabel(ns, true, false, cut, "\0".ptr as *CChar, past(old as *CChar, VFS_PATH_MAX));
+            }
+        }
+        mutex_unlock(table);
+    }
+    if (!at.isNull()) {
+        vnode_put(at);
+    }
+    if (!left.isNull()) {
+        vnode_put(left);
+    }
+    if (!top.isNull()) {
+        vnode_put(top);
+    }
+    kfree(spare as *mut void);
+    kfree(names as *mut void);
+    return rc;
+}
+
+// --- switching the root (roadmap M2) --------------------------------------------------------------------------------
+
+/// The mount that `n` is on in the initial namespace, or null.
+/// Safety: g_mounts_lock held; `n` is live.
+unsafe fn parentOf(n: *mut mount) -> *mut mount {
+    let r = mountns_ref(mountns_initial(), n);
+    let at = if (r.isNull()) 0 as *mut vnode else Ptr.toBorrow(r as *mount_ns_ref).at;
+    return if (at.isNull()) 0 as *mut mount else Ptr.toBorrow(at as *vnode).mnt;
+}
+
+/// A mount attached at the top level of the root's filesystem: its one namespace reference names it "/<name>" in the
+/// initial namespace. The name, or NULL.
+/// Safety: g_mounts_lock held; `n` is live.
+unsafe fn topLevelName(n: *mut mount) -> *u8 {
+    let r = mountns_ref(mountns_initial(), n);
+    if (r.isNull() || countRefs(n) != 1) {
+        return 0 as *u8;
+    }
+    let p = pathOf(r) as *u8;
+    return if (*Ptr.toBorrow(p) == 0x2F && *Ptr.toBorrow(p.add(1)) != 0 &&
+        strchr(p.add(1) as *CChar, 0x2F).isNull()) p.add(1) else 0 as *u8;
+}
+
+/// Safety: as parentOf.
 unsafe fn underMount(n: *mut mount, top: *mut mount) -> bool {
     var x = n;
     while (!x.isNull()) {
         if (x == top) {
             return true;
         }
-        x = Ptr.toBorrow(x as *mount).parent;
+        x = parentOf(x);
     }
     return false;
 }
 
 /// The mount at the top level of `r` that `n` is under, or NULL.
-/// Safety: the chain of parents from `n` is live.
+/// Safety: as parentOf.
 unsafe fn topLevelAncestor(n: *mut mount, r: *mut mount) -> *mut mount {
     var a = n;
     while (!a.isNull()) {
-        if (Ptr.toBorrow(a as *mount).parent == r) {
+        let up = parentOf(a);
+        if (up == r) {
             return a;
         }
-        a = Ptr.toBorrow(a as *mount).parent;
+        a = up;
     }
     return 0 as *mut mount;
 }
@@ -1463,7 +1807,7 @@ unsafe fn switchRoot(start: *mut vnode, path: *CChar, oldOut: *mut *mut mount) -
     mutex_lock(table);
     let r = *Ptr.toBorrow(rootSlot());
     let t = Ptr.toBorrow(target as *mount);
-    if (r.isNull() || t.root != v || target == r || t.parent != r || t.mountpoint.isNull() || t.unmounting) {
+    if (r.isNull() || t.root != v || target == r || parentOf(target) != r || t.unmounting) {
         rc = -EINVAL; // not a mount root, the root already, or not on a directory of the root
     }
     let head = mountsList();
@@ -1471,27 +1815,24 @@ unsafe fn switchRoot(start: *mut vnode, path: *CChar, oldOut: *mut *mut mount) -
     while (!node.isNull()) {
         let n = mountOfLink(node);
         nrMounts += 1;
-        let parent = Ptr.toBorrow(n as *mount).parent;
+        let parent = if (n == r) 0 as *mut mount else parentOf(n);
         if (rc == 0 && n != r && n != target && !underMount(n, target)) {
             let top = if (parent != r) topLevelAncestor(n, r) else 0 as *mut mount;
             // Nested in a top-level mount: moves with it, which its own turn checks.
             if (top.isNull() || top == target || Ptr.toBorrow(top as *mount).unmounting) {
                 var name = 0 as *u8;
                 if (parent == r && !Ptr.toBorrow(n as *mount).unmounting) {
-                    let nmp = Ptr.toBorrow(n as *mount).mountpoint;
-                    mutex_lock(lockOf(nmp));
                     name = topLevelName(n);
                     if (!name.isNull() && nmoves < SWITCH_MAX_MOVES && strlen(name as *CChar) <= VFS_NAME_MAX) {
                         let mv = Ptr.toBorrowMut(moves.add(nmoves as usize));
                         let _ = strlcpy(borrow mut mv.name as *mut [u8; 256] as *mut CChar, name as *CChar, 256);
                         mv.dir = 0 as *mut vnode; // looked up in pass 2
                         mv.mnt = n;
-                        mv.oldMp = nmp;
+                        mv.oldMp = Ptr.toBorrow(mountns_ref(mountns_initial(), n) as *mount_ns_ref).at;
                         nmoves += 1;
                     } else {
                         name = 0 as *u8;
                     }
-                    mutex_unlock(lockOf(nmp));
                 }
                 if (name.isNull()) {
                     KernelLog.write(
@@ -1547,14 +1888,15 @@ unsafe fn switchRoot(start: *mut vnode, path: *CChar, oldOut: *mut *mut mount) -
             now += 1;
             node = List.next(head as *list_node, node);
         }
-        let t2 = Ptr.toBorrow(target as *mount);
-        if (now != nrMounts || *Ptr.toBorrow(rootSlot()) != r || t2.parent != r || t2.mountpoint.isNull()) {
+        if (now != nrMounts || *Ptr.toBorrow(rootSlot()) != r || parentOf(target) != r) {
             rc = -EBUSY;
         }
         i = 0;
         while (rc == 0 && i < nmoves) {
             let mv = Ptr.toBorrowMut(moves.add(i as usize));
-            if (Ptr.toBorrow(mv.mnt as *mount).mountpoint != mv.oldMp || Ptr.toBorrow(mv.mnt as *mount).unmounting) {
+            let ref = mountns_ref(mountns_initial(), mv.mnt);
+            if (ref.isNull() || Ptr.toBorrow(ref as *mount_ns_ref).at != mv.oldMp || countRefs(mv.mnt) != 1 ||
+                Ptr.toBorrow(mv.mnt as *mount).unmounting) {
                 rc = -EBUSY;
             }
             i += 1;
@@ -1579,72 +1921,35 @@ unsafe fn switchRoot(start: *mut vnode, path: *CChar, oldOut: *mut *mut mount) -
     i = 0;
     while (i < nmoves) {
         let mv = Ptr.toBorrowMut(moves.add(i as usize));
-        let x = mv.mnt;
-        let xmp = Ptr.toBorrow(x as *mount).mountpoint;
-        mutex_lock(lockOf(xmp));
-        List.remove(borrow mut Ptr.toBorrowMut(x).cover_link as *mut list_node);
-        List.init(borrow mut Ptr.toBorrowMut(x).cover_link as *mut list_node);
-        mutex_unlock(lockOf(xmp));
-        let d = mv.dir;
-        mutex_lock(lockOf(d));
-        List.pushBack(
-            borrow mut Ptr.toBorrowMut(d).covers as *mut list_node,
-            borrow mut Ptr.toBorrowMut(x).cover_link as *mut list_node,
-        );
-        {
-            let x10 = Ptr.toBorrowMut(x);
-            x10.mountpoint = d; // keeps the lookup's reference
-        }
-        {
-            let x11 = Ptr.toBorrowMut(x);
-            x11.parent = target;
-        }
-        mutex_unlock(lockOf(d));
+        let ref = mountns_ref(mountns_initial(), mv.mnt);
+        let _ = mountns_lift(ref); // oldMp, put below
+        mountns_place(ref, mv.dir, false); // keeps the lookup's reference
         i += 1;
     }
-    // The new root: off its mountpoint, and out of the namespaces' lists, because the root mount is visible in every
-    // namespace without one.
-    let oldMp = Ptr.toBorrow(target as *mount).mountpoint;
-    mutex_lock(lockOf(oldMp));
-    List.remove(borrow mut Ptr.toBorrowMut(target).cover_link as *mut list_node);
-    List.init(borrow mut Ptr.toBorrowMut(target).cover_link as *mut list_node);
-    var dead: [u64; 2] = [0; 2]; // a struct list_node: next, prev
-    let deadHead = borrow mut dead as *mut [u64; 2] as *mut list_node;
-    List.init(deadHead);
-    spin_lock(mountListLock());
-    let refs = borrow mut Ptr.toBorrowMut(target).ns_refs as *mut list_node;
-    node = List.first(refs as *list_node);
-    while (!node.isNull()) {
-        let nextNode = List.next(refs as *list_node, node);
-        let ref = refOfMntLink(node);
-        let nsLink = borrow mut Ptr.toBorrowMut(ref).ns_link as *mut list_node;
-        List.remove(nsLink);
-        List.pushBack(deadHead, nsLink); // freed below, outside the leaf lock
-        node = nextNode;
-    }
+    // The new root: off what it covered, and out of the namespaces' lists, because the system's root needs no ref.
     {
         let slot6 = Ptr.toBorrowMut(rootSlot());
+        let listed = spin_lock_irqsave(mountListLock());
         *slot6 = target;
+        spin_unlock_irqrestore(mountListLock(), listed);
     }
-    spin_unlock(mountListLock());
-    node = List.first(deadHead as *list_node);
-    while (!node.isNull()) {
-        let nextNode = List.next(deadHead as *list_node, node);
-        let ref = refOfNsLink(node);
-        List.remove(borrow mut Ptr.toBorrowMut(ref).mnt_link as *mut list_node);
-        kfree(ref as *mut void);
-        node = nextNode;
+    var below: u32 = 0;
+    loop {
+        let refs = borrow mut Ptr.toBorrowMut(target).ns_refs as *mut list_node;
+        node = List.first(refs as *list_node);
+        if (node.isNull()) {
+            break;
+        }
+        var at = 0 as *mut vnode;
+        let _ = mountns_drop(refOfMntLink(node), borrow mut at as *mut *mut vnode);
+        if (!at.isNull()) {
+            // Never the last reference: the old root holds its directories (ramfs pins them) until it is released.
+            vnode_put(at);
+            below += 1;
+        }
     }
-    mutex_unlock(lockOf(oldMp));
-    {
-        let x12 = Ptr.toBorrowMut(target);
-        x12.mountpoint = 0 as *mut vnode;
-    }
-    {
-        let x13 = Ptr.toBorrowMut(target);
-        x13.parent = 0 as *mut mount;
-    }
-    // The old root is reachable from nowhere now: no mountpoint, no namespace. It stays on g_mounts until
+    check(below > 0, "the new root covered a directory of the old one");
+    // The old root is reachable from nowhere now: it is no namespace's. It stays on g_mounts until
     // vfs_release_old_root.
     {
         let x14 = Ptr.toBorrowMut(r);
@@ -1658,7 +1963,6 @@ unsafe fn switchRoot(start: *mut vnode, path: *CChar, oldOut: *mut *mut mount) -
         i += 1;
     }
     kfree(moves as *mut void);
-    vnode_put(oldMp);
     vnode_put(v);
     var buffer: [u8; 256] = [0; 256];
     var line = TextWriter.create(mut buffer[..]);
@@ -1696,7 +2000,7 @@ unsafe fn releaseOldRoot(r: *mut mount) -> i32 {
     let table = mountsLock();
     mutex_lock(table);
     List.remove(borrow mut Ptr.toBorrowMut(r).link as *mut list_node);
-    NR_MOUNTS -= 1;
+    let _ = NR_MOUNTS.fetchSub(1);
     mutex_unlock(table);
     let urc = teardown(r);
     var buffer: [u8; 256] = [0; 256];
@@ -1831,14 +2135,14 @@ unsafe fn mountRoot(fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32 {
         return rc;
     }
     mutex_lock(table);
-    spin_lock(mountListLock());
+    let listed = spin_lock_irqsave(mountListLock());
     {
         let slot8 = Ptr.toBorrowMut(rootSlot());
         *slot8 = r;
     }
-    spin_unlock(mountListLock());
+    spin_unlock_irqrestore(mountListLock(), listed);
     List.pushBack(mountsList(), borrow mut Ptr.toBorrowMut(r).link as *mut list_node);
-    NR_MOUNTS = 1;
+    NR_MOUNTS.store(1);
     mutex_unlock(table);
     sayPath(LogLevel.Info, "vfs: root mounted (", fsname, ")");
     return 0;
@@ -1978,11 +2282,11 @@ unsafe fn acquire(id: u64, out: *mut *mut mount) -> i32 {
     let table = mountsLock();
     mutex_lock(table);
     var found = 0 as *mut mount;
-    let r = *Ptr.toBorrow(rootSlot());
+    let ns = mountns_current();
+    let r = mountns_root(ns as *mount_ns);
     if (!r.isNull() && Ptr.toBorrow(r as *mount).id == id) {
         found = r;
     } else {
-        let ns = mountns_current();
         let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node;
         var node = List.first(head as *list_node);
         while (!node.isNull()) {
@@ -2030,19 +2334,14 @@ unsafe fn releasePass(mnt: *mut mount) {
     // The falling edge is the only one a drain is waiting for.
     if (left == 0) {
         passesWake(mnt);
+        orphanKick(); // or an orphan's last user was this pass
     }
     kobject_put(objOf(mnt));
 }
 
-/// Safety: the VFS is initialised.
+/// Without the lock, which is taken before a vnode's: procfs asks as it looks a name up.
 @export("vfs_mount_count")
-unsafe fn mountCount() -> u32 {
-    let table = mountsLock();
-    mutex_lock(table);
-    let n = NR_MOUNTS;
-    mutex_unlock(table);
-    return n;
-}
+fn mountCount() -> u32 => NR_MOUNTS.load();
 
 /// Safety: the VFS is initialised.
 @export("vfs_vnode_count")
@@ -2065,7 +2364,7 @@ unsafe fn vnodeCount() -> u32 {
 unsafe fn dump() {
     let table = mountsLock();
     mutex_lock(table);
-    kprintf("mounts (%u):\n\0".ptr as *CChar, NR_MOUNTS);
+    kprintf("mounts (%u):\n\0".ptr as *CChar, NR_MOUNTS.load());
     let head = mountsList();
     var node = List.first(head as *list_node);
     while (!node.isNull()) {

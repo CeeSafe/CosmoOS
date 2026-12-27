@@ -42,6 +42,7 @@ extern "C" {
     static mut EXT2_FS_TYPE: fs_type;
     @cname("iso_fs_type")
     static mut ISO_FS_TYPE: fs_type;
+    fn nsfs_init() -> i32;
     fn vfs_register_fs(fs: *mut fs_type) -> i32;
     fn vfs_mount_root(fsname: *CChar, bdev: *mut blkdev, flags: u32) -> i32;
     fn vfs_mount_internal(fsname: *CChar, out: *mut *mut mount) -> i32;
@@ -143,6 +144,9 @@ unsafe fn initC() {
     }
     if (vfs_register_fs(borrow mut PROCFS_FS_TYPE as *mut fs_type) != 0) {
         panic("bootfs: cannot register procfs\0".ptr as *CChar);
+    }
+    if (nsfs_init() != 0) {
+        panic("bootfs: cannot make nsfs\0".ptr as *CChar);
     }
     // /sys is mounted by /etc/rc, on the root the system ends with: a disk root from before it has no directory for it.
     smbios_init();

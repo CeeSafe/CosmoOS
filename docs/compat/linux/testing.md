@@ -216,6 +216,24 @@ thread made before, reached by TSYNC, and one made after; one with a filter of
 its own that stops TSYNC; one that ends alone) and `exec` (the program run
 again still has them), then `lxseccomp: ok`; on Linux too.
 
+`lxns` (`tests/linux/lxns.c`) is what a container is made of, in nine
+parts: `binds` (a directory and a file mounted twice, read-only through
+one name, moved, and as `mountinfo` tells it), `here` (a tmpfs with options
+on `.`, and a mount that runs nothing), `root` (`pivot_root` in a
+namespace of its own, with two more processes that go along, and that the
+machine's is untouched), `name`,
+`processes` (number 1 and 2 inside, `/proc` saying the same, an orphan
+adopted by 1, what 1 is not ended by and what it waits for, and everything
+ended with it),
+`memory` (one key, two segments), `files` (what `/proc/PID/ns` reads as
+and leads to, a namespace kept by a mount with no process in it, one that
+may not hold itself, and a file of `/proc` that one namespace covers and
+another reads on),
+`join` (another process entering all of a running one's), and `refused`
+(files that are no namespaces, kinds that are not there, and a caller
+without the privilege); then `lxns: ok`. The boot test asks for each
+line. It ends whole domains, so it is run inside the system only.
+
 `lxtrace` (`tests/linux/lxtrace.c`) traces its own children: `calls` (seen
 going in and out, a result changed, one not made), `memory` (words, vectors
 that end early, a breakpoint in code the child may not write and its parent

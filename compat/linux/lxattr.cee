@@ -51,6 +51,7 @@ extern "C" {
     fn vfs_chown(vn: *mut vnode, uid: u32, gid: u32) -> i32;
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
+    fn file_named(f: *mut file) -> *mut vnode;
     fn file_put(f: *mut file);
     fn lx_get_path(uptr: u64, buf: *mut CChar) -> i32;
     fn lx_at_base(
@@ -72,8 +73,9 @@ const CWD: i64 = -100; // LX_AT_FDCWD as a register holds it
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
 
+/// What `f` was opened as, whose mount may refuse a change.
 /// Safety: `f` is a live file.
-unsafe fn vnodeOf(f: *mut file) -> *mut vnode => Ptr.toBorrow(f as *file).vn;
+unsafe fn vnodeOf(f: *mut file) -> *mut vnode => file_named(f);
 
 /// A node, or why there is none.
 struct Found {

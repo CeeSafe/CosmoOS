@@ -1,0 +1,402 @@
+// domain.cee - Process domains: which processes a process can see, and by what numbers (docs/kernel/security/design.md,
+// "Process domains" and §1h), in CeeSafe. Its C interface is generated from its exports:
+// kernel/include/kernel/domain_types.h.
+//
+// Domain 0 is the one the system boots in, and sees every process. Every other one was started by a process, inside
+// that process's own: it sees its own members and those of the domains started inside it, and no other.
+//
+// A domain may have numbers of its own, which makes it what Linux calls a PID namespace. The machine's numbers are given
+// out in order and never twice, so one subtraction does: a process is known in the domain by its number less what had
+// been given out before the domain's first process, which is therefore 1. Nothing has to be kept for each process, and a
+// number names one process for the domain's life, as the machine's own do. What a program there can tell from the gaps
+// is that other processes are started, and how often.
+//
+// The first process of such a domain is its init: its members' orphans are its children (process_last_thread_gone),
+// what is sent to it from inside does nothing unless it has a handler, and when it ends every process of the domain ends
+// first (`end`). No other can start there after it.
+//
+// A domain is a record under one spin lock, which is taken inside the process table's and a process's own and takes none
+// itself. It lives for as long as something names it: its members, a process whose children are to start there, an open
+// /proc/PID/ns/pid, and the domains inside it. An IPC namespace (shm.cee) is such a record too, one that no process is
+// in: all that it needs is a number that nothing else had, and to be counted.
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/process.h", "kernel/shm.h", "kernel/signal.h", "kernel/spinlock.h", "kernel/wait.h")
+extern "C" {
+    struct cputime_pair;
+    struct process {
+        pid: u32;
+        domain: u32;
+        parent: *mut process;
+    }
+    struct signal_info {
+        source: u32;
+        sender_pid: u32;
+    }
+    @cvalue("SIGSRC_USER")
+    const SIGSRC_USER: u32 = 0;
+    @cvalue("SIGSRC_TKILL")
+    const SIGSRC_TKILL: u32 = 1;
+    fn process_current() -> *mut process;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn process_kill(p: *mut process, sig: i32);
+    fn process_domain_next(domain: u32, after: u32) -> *mut process;
+    fn process_wait_child(pid: i32, flags: u32, who: *mut u32, status: *mut i32, usage: *mut cputime_pair) -> i32;
+    fn shm_namespace_gone(ns: u32);
+    fn thread_sleep_ns(ns: u64);
+    @cvalue("PROCESS_TID_FIRST")
+    const TID_FIRST: u32 = 0x08000000;
+    const PROCESS_WAIT_NOHANG: u32 = 1;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("ENOSPC")
+    const ENOSPC: i32 = 28;
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+}
+
+const SIGKILL: i32 = 9;
+const MS: u64 = 1_000_000;
+/// A number that no process has: what a number out of a domain's range becomes, which no lookup finds.
+const NOBODY: u32 = 0x7FFFFFFF;
+/// Domains inside domains, as deep as Linux lets PID namespaces be.
+const DEPTH_MAX: u32 = 32;
+
+struct Domain {
+    link: list_node;
+    id: u32;
+    parent: u32;    // 0: the machine's
+    depth: u32;
+    refs: u32;
+    numbered: bool; // it has numbers of its own: `base` is what they are less than the machine's by
+    ending: bool;   // its first process has ended
+    base: u32;
+    init: u32;      // that process's number on the machine; 0 before there is one
+}
+
+static mut DOMAINS: list_node = list_node {
+    next: borrow mut DOMAINS as *mut list_node,
+    prev: borrow mut DOMAINS as *mut list_node,
+};
+static mut LOCK: spinlock_t = SPINLOCK_INIT("process-domains\0".ptr as *CChar);
+static mut NEXT_ID: u32 = 1; // under LOCK; 0 once they have run out
+
+/// Safety: none: the lock is static.
+unsafe fn lockAll() -> usize => spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+
+/// Safety: `s` is lockAll's.
+unsafe fn unlockAll(s: usize) {
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+}
+
+/// The record of `id`, or null: for 0, which has none, and for a number that nothing names any more.
+/// Safety: LOCK held.
+unsafe fn find(id: u32) -> *mut Domain {
+    let head = borrow mut DOMAINS as *mut list_node as *list_node;
+    var node = if (id == 0) 0 as *mut list_node else List.first(head);
+    while (!node.isNull()) {
+        let d = containerOf(node, offsetOf<Domain>(link)) as *mut Domain;
+        if (Ptr.toBorrow(d as *Domain).id == id) {
+            return d;
+        }
+        node = List.next(head, node);
+    }
+    return 0 as *mut Domain;
+}
+
+/// The nearest domain with numbers of its own that a member of `id` is in, or null: the machine's numbers.
+/// Safety: LOCK held.
+unsafe fn numbering(id: u32) -> *mut Domain {
+    var d = find(id);
+    while (!d.isNull() && !Ptr.toBorrow(d as *Domain).numbered) {
+        d = find(Ptr.toBorrow(d as *Domain).parent);
+    }
+    return d;
+}
+
+/// A new domain inside `parent`, with numbers of its own or not, and one reference on it, the caller's. A domain's
+/// number is never used again: a second set of processes would have the identity of the first.
+/// Safety: the caller has a reference on `parent`; `out` is writable.
+@export("domain_alloc")
+unsafe fn create(parent: u32, numbered: bool, out: *mut u32) -> i32 {
+    let d = kmalloc(layoutOf<Domain>().size, KMEM_ZERO) as *mut Domain;
+    if (d.isNull()) {
+        return -ENOMEM;
+    }
+    let s = lockAll();
+    let p = find(parent);
+    let depth = if (p.isNull()) 1 else Ptr.toBorrow(p as *Domain).depth + 1;
+    if (NEXT_ID == 0 || depth > DEPTH_MAX) {
+        unlockAll(s);
+        kfree(d as *mut void);
+        return -ENOSPC;
+    }
+    if (!p.isNull()) {
+        let above = Ptr.toBorrowMut(p);
+        above.refs += 1;
+    }
+    let id = NEXT_ID;
+    NEXT_ID = NEXT_ID.wrappingAdd(1);
+    {
+        let x = Ptr.toBorrowMut(d);
+        x.id = id;
+        x.parent = parent;
+        x.depth = depth;
+        x.refs = 1;
+        x.numbered = numbered;
+    }
+    List.pushBack(borrow mut DOMAINS as *mut list_node, borrow mut Ptr.toBorrowMut(d).link as *mut list_node);
+    unlockAll(s);
+    let slot = Ptr.toBorrowMut(out);
+    *slot = id;
+    return 0;
+}
+
+/// One more reference; `id` itself, for the caller to keep.
+/// Safety: the caller has a reference on `id`, or a lock that keeps the one of its holder.
+@export("domain_get")
+unsafe fn get(id: u32) -> u32 {
+    if (id != 0) {
+        let s = lockAll();
+        let d = find(id);
+        if (!d.isNull()) {
+            let x = Ptr.toBorrowMut(d);
+            x.refs += 1;
+        }
+        unlockAll(s);
+    }
+    return id;
+}
+
+/// Safety: the caller gives up a reference on `id`.
+@export("domain_put")
+unsafe fn put(id: u32) {
+    var at = id;
+    while (at != 0) { // the last one of a domain gives up the one on its parent
+        let s = lockAll();
+        let d = find(at);
+        var gone = 0 as *mut Domain;
+        at = 0;
+        if (!d.isNull()) {
+            let x = Ptr.toBorrowMut(d);
+            x.refs -= 1;
+            if (x.refs == 0) {
+                gone = d;
+                at = x.parent;
+                List.remove(borrow mut x.link as *mut list_node);
+            }
+        }
+        unlockAll(s);
+        if (!gone.isNull()) {
+            shm_namespace_gone(Ptr.toBorrow(gone as *Domain).id); // where the record stood for an IPC namespace
+            kfree(gone as *mut void);
+        }
+    }
+}
+
+/// Whether a member of `viewer` can see one of `id`: the same domain, or one inside it.
+/// Safety: any context.
+@export("domain_sees")
+unsafe fn sees(viewer: u32, id: u32) -> bool {
+    if (viewer == 0 || viewer == id) {
+        return true;
+    }
+    let s = lockAll();
+    var d = find(id);
+    while (!d.isNull() && Ptr.toBorrow(d as *Domain).id != viewer) {
+        d = find(Ptr.toBorrow(d as *Domain).parent);
+    }
+    unlockAll(s);
+    return !d.isNull();
+}
+
+/// Process `pid` starts in `id`: the first one there gives the domain its numbers. -ENOMEM, as on Linux, once the
+/// domain's init has ended.
+/// Safety: the process table's lock is held, under which `pid` was given out.
+@export("domain_enter")
+unsafe fn enter(id: u32, pid: u32) -> i32 {
+    if (id == 0) {
+        return 0;
+    }
+    let s = lockAll();
+    var ended = false; // of any with numbers, up to the machine's
+    var d = numbering(id);
+    while (!d.isNull()) {
+        ended = ended || Ptr.toBorrow(d as *Domain).ending;
+        d = numbering(Ptr.toBorrow(d as *Domain).parent);
+    }
+    let here = find(id);
+    // One that has no init is this one: a domain is started by a process in the one above, which had its own.
+    if (!ended && Ptr.toBorrow(here as *Domain).numbered && Ptr.toBorrow(here as *Domain).init == 0) {
+        let x = Ptr.toBorrowMut(here);
+        x.init = pid;
+        x.base = pid - 1;
+    }
+    unlockAll(s);
+    return if (ended) -ENOMEM else 0;
+}
+
+/// The machine's number of the process that the orphans of `id` go to: the init of the nearest domain that has one, or
+/// 0 for the machine's.
+/// Safety: any context.
+@export("domain_init")
+unsafe fn initOf(id: u32) -> u32 {
+    if (id == 0) {
+        return 0;
+    }
+    let s = lockAll();
+    let d = numbering(id);
+    let pid = if (d.isNull()) 0 else Ptr.toBorrow(d as *Domain).init;
+    unlockAll(s);
+    return pid;
+}
+
+/// What a member of `domain` calls the process with the machine's number `pid`, which it can see: 0 for one from before
+/// the domain. A thread's number is the same everywhere.
+/// Safety: any context.
+@export("domain_number")
+unsafe fn numberIn(domain: u32, pid: u32) -> u32 {
+    if (domain == 0 || pid >= TID_FIRST) {
+        return pid;
+    }
+    let s = lockAll();
+    let d = numbering(domain);
+    let base = if (d.isNull()) 0 else Ptr.toBorrow(d as *Domain).base;
+    unlockAll(s);
+    return if (pid > base) pid - base else 0;
+}
+
+/// The machine's number of what a member of `domain` calls `number`, whether or not there is such a process, or one that
+/// it can see: the lookup says that. 0, which names the caller itself, stays 0.
+/// Safety: any context.
+@export("domain_pid")
+unsafe fn pidOf(domain: u32, number: u32) -> u32 {
+    if (domain == 0 || number == 0 || number >= TID_FIRST) {
+        return number;
+    }
+    let s = lockAll();
+    let d = numbering(domain);
+    let base = if (d.isNull()) 0 else Ptr.toBorrow(d as *Domain).base;
+    unlockAll(s);
+    return if (number < TID_FIRST - base) number + base else NOBODY;
+}
+
+/// The caller's domain, 0 for a kernel thread.
+/// Safety: in thread context.
+@export("domain_current")
+unsafe fn current() -> u32 {
+    let p = process_current();
+    return if (p.isNull()) 0 else Ptr.toBorrow(p as *process).domain;
+}
+
+/// The caller's own number for `number`, its own or one of its children's or threads'.
+/// Safety: in thread context.
+@export("pid_own")
+unsafe fn ofOwn(number: u32) -> u32 => numberIn(current(), number);
+
+/// What the caller calls the process, or the group or session, with the machine's number `pid`: 0 for one that it cannot
+/// see. One that has ended keeps its number, as a group outlives the process that it is named after.
+/// Safety: in thread context, no lock held.
+@export("pid_shown")
+unsafe fn shown(pid: u32) -> u32 {
+    let domain = current();
+    if (domain == 0 || pid == 0 || pid >= TID_FIRST) {
+        return pid;
+    }
+    let p = process_lookup(pid);
+    if (p.isNull()) {
+        return numberIn(domain, pid);
+    }
+    let number = processIn(domain, p as *process);
+    process_put(p);
+    return number;
+}
+
+/// What the caller means by `number` (domain_pid).
+/// Safety: in thread context.
+@export("pid_meant")
+unsafe fn meant(number: u32) -> u32 => pidOf(current(), number);
+
+/// What `viewer`, a domain, calls `p`: 0 when it cannot see it.
+/// Safety: `p` is a live process.
+@export("process_number_in")
+unsafe fn processIn(viewer: u32, p: *process) -> u32 {
+    let x = Ptr.toBorrow(p);
+    return if (sees(viewer, x.domain)) numberIn(viewer, x.pid) else 0;
+}
+
+/// Whether `info`, of a signal without a handler, does nothing to `target`, which is not blocking it (any more): a
+/// program sent it from inside the domain whose init `target` is. Whatever starts a domain can end its init, from
+/// outside; no program inside can by mistake, as none can end the machine's own. A blocked one waits all the same, for
+/// an init that takes its signals with sigwait or a signalfd.
+/// Safety: any context; `target` is a live process, whose lock may be held; `info` is null or live.
+@export("domain_spares")
+unsafe fn spares(target: *process, info: *signal_info) -> bool {
+    let t = Ptr.toBorrow(target);
+    if (t.domain == 0 || info.isNull()) {
+        return false;
+    }
+    let i = Ptr.toBorrow(info); // the sender's number in the target's domain: 0 from outside
+    return (i.source == SIGSRC_USER || i.source == SIGSRC_TKILL) && i.sender_pid != 0 && initOf(t.domain) == t.pid;
+}
+
+/// The process `pid`, given to domain_enter last, never ran: a domain that it was to be the init of has none yet.
+/// Safety: the process table's lock is held; `pid` is in `id`.
+@export("domain_withdraw")
+unsafe fn withdraw(id: u32, pid: u32) {
+    let s = lockAll();
+    let d = find(id);
+    if (!d.isNull() && Ptr.toBorrow(d as *Domain).init == pid) {
+        let x = Ptr.toBorrowMut(d);
+        x.init = 0;
+        x.base = 0;
+    }
+    unlockAll(s);
+}
+
+/// Process `p`, whose last thread is the caller, ends. When it is the init of a domain, so does every other process
+/// there, and it goes only when they are gone: whoever waits for a container's first process then finds nothing of
+/// the container left, no file open and no directory in use.
+/// Safety: `p` is the caller's process, which is exiting; no lock held.
+@export("domain_end")
+unsafe fn end(p: *mut process) {
+    let id = Ptr.toBorrow(p as *process).domain;
+    let pid = Ptr.toBorrow(p as *process).pid;
+    if (id == 0) {
+        return;
+    }
+    let s = lockAll();
+    let d = find(id);
+    let ends = !d.isNull() && Ptr.toBorrow(d as *Domain).init == pid;
+    if (ends) {
+        let x = Ptr.toBorrowMut(d);
+        x.ending = true; // from here none starts, so the walk below ends
+    }
+    unlockAll(s);
+    var wait = MS;
+    while (ends) {
+        var others: u32 = 0;
+        var q = process_domain_next(id, 0);
+        while (!q.isNull()) {
+            let at = Ptr.toBorrow(q as *process).pid;
+            if (q != p) {
+                others += 1;
+                process_kill(q, SIGKILL);
+            }
+            process_put(q);
+            q = process_domain_next(id, at);
+        }
+        var who: [u32; 2] = [1, 0];
+        var status: i32 = 0;
+        while (who[0] != 0 &&
+            process_wait_child(
+                -1, PROCESS_WAIT_NOHANG, borrow mut who as *mut [u32; 2] as *mut u32, borrow mut status as *mut i32,
+                0 as *mut cputime_pair,
+            ) == 0) {}
+        if (others == 0) {
+            return;
+        }
+        thread_sleep_ns(wait);
+        wait = if (wait < 16 * MS) wait * 2 else wait;
+    }
+}

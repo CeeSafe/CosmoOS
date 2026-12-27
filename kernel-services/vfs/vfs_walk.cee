@@ -20,18 +20,22 @@ extern "C" {
         lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
         create: extern "C" fn(*mut vnode, *CChar, usize, u32, *mut *mut vnode) -> i32;
         readlink: extern "C" fn(*mut vnode, *mut CChar, usize) -> i32;
+        follow: extern "C" fn(*mut vnode, *mut *mut vnode) -> i32;
         truncate: extern "C" fn(*mut vnode, u64) -> i32;
         setattr: extern "C" fn(*mut vnode) -> i32;
     }
     struct mount {
         root: *mut vnode;
-        mountpoint: *mut vnode;
         flags: u32;
         unmounting: bool;
+        nr_vnodes: u32;
     }
     struct vnode {
         obj: kobject;
         mnt: *mut mount;
+        ino: u64;
+        hash_link: list_node;
+        real: *mut vnode;
         @cname("type") kind: u32;
         mode: u32;
         uid: u32;
@@ -40,6 +44,7 @@ extern "C" {
         ctime_ns: u64;
         ops: *vnode_ops;
         lock: mutex;
+        covers: list_node;
         flags: u32;
         nlink: u32;
         guest_maps: u32;
@@ -56,12 +61,22 @@ extern "C" {
     fn cred_current() -> *credentials;
     fn cred_in_group(c: *credentials, gid: u32) -> bool;
     fn mountns_current() -> *mut mount_ns;
+    fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vfs_bind_kept(vn: *mut vnode) -> *mut vnode;
     fn vnode_get(vn: *mut vnode);
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_settle(vnp: *mut *mut vnode);
+    fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
+    fn vfs_bind_parent(dir: *mut vnode, out: *mut *mut vnode) -> i32;
+    fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_put(vn: *mut vnode);
     fn vfs_now_ns() -> u64;
     fn vfs_current_root() -> *mut vnode;
     fn vfs_cwd_hold_walk(start: *mut vnode) -> i32;
-    fn vfs_covering_mount_ns(dir: *vnode, ns: *mount_ns) -> *mut mount;
+    fn mountns_covering(vn: *mut vnode, ns: *mut mount_ns) -> *mut mount;
+    fn mountns_below(mnt: *mut mount, ns: *mut mount_ns) -> *mut vnode;
+    fn mountns_root(ns: *mount_ns) -> *mut mount;
+    fn mountns_sees(ns: *mut mount_ns, mnt: *mut mount) -> bool;
     // vfs_file.cee's
     fn vfs_file_alloc(vn: *mut vnode, flags: u32) -> *mut file;
     fn vfs_file_run_open(f: *mut file) -> i32;
@@ -74,6 +89,9 @@ extern "C" {
     const VNODE_REG: u32 = 1;
     const VNODE_DIR: u32 = 2;
     const VNODE_DEAD: u32 = 2;
+    const VNODE_CHR: u32 = 3;
+    const VNODE_BLK: u32 = 7;
+    const MOUNT_NODEV: u32 = 0x200;
     const ENOENT: i32 = 2;
     const ENOMEM: i32 = 12;
     const EBUSY: i32 = 16;
@@ -155,10 +173,6 @@ unsafe fn taken(out: *mut *mut vnode) -> *mut vnode => *Ptr.toBorrow(out as **mu
 unsafe fn opLookup(dir: *mut vnode, name: *u8, len: usize, out: *mut *mut vnode) -> i32 =>
     Ptr.toBorrow(Ptr.toBorrow(dir as *vnode).ops).lookup(dir, name as *CChar, len, out);
 
-/// The global root's vnode.
-/// Safety: a root is mounted.
-unsafe fn globalRoot() -> *mut vnode => Ptr.toBorrow(g_root_mount as *mount).root;
-
 /// cred.h's cred_has: the bit, and an effective uid of 0.
 /// Safety: `c` is live.
 unsafe fn has(c: *credentials, priv: u32) -> bool {
@@ -166,20 +180,63 @@ unsafe fn has(c: *credentials, priv: u32) -> bool {
     return (x.privs & priv) == priv && priv != 0 && x.euid == 0;
 }
 
+/// The entry `name` of the directory `dir`, as `dir`'s own mount shows it: a bind's directory is looked in where its
+/// files are, and what is found there is the bind's.
+/// Safety: `dir` is a live directory, no vnode lock held; `name` holds `len` bytes; `out` is writable.
+unsafe fn find(dir: *mut vnode, name: *u8, len: usize, out: *mut *mut vnode) -> i32 {
+    let d = vnode_real(dir);
+    mutex_lock(lockOf(d));
+    let rc = if ((Ptr.toBorrow(d as *vnode).flags & VNODE_DEAD) != 0) -ENOENT else opLookup(d, name, len, out);
+    mutex_unlock(lockOf(d));
+    return if (rc != 0 || d == dir) rc else vfs_bind_wrap(mountOf(dir), taken(out), out);
+}
+
+/// `..` of a directory that is not its mount's root.
+/// Safety: as find.
+unsafe fn findUp(dir: *mut vnode, out: *mut *mut vnode) -> i32 =>
+    if (Ptr.toBorrow(dir as *vnode).real.isNull()) find(dir, "..".ptr, 2, out) else vfs_bind_parent(dir, out);
+
 // --- crossing into a mount ------------------------------------------------------------------------------------------
+
+/// A file system whose nodes are made anew at each lookup, as /proc's and /sys's are, has one of them kept once
+/// something is mounted on it (mountns_place): that one, in place of `vn`, whose reference it takes, where the caller's
+/// namespace has the mount. To any other it is a file like the rest, whose text is made anew.
+/// Safety: the caller holds a reference on `vn`; no vnode lock held.
+unsafe fn known(vn: *mut vnode) -> *mut vnode {
+    let v = Ptr.toBorrow(vn as *vnode);
+    // A bind's own are kept, but not for a file that is made anew.
+    let of = if (v.real.isNull()) v else Ptr.toBorrow(v.real as *vnode);
+    if (v.mnt.isNull() || Ptr.toBorrow(v.mnt as *mount).nr_vnodes == 0 ||
+        !List.isEmpty(borrow of.hash_link as *list_node)) {
+        return vn;
+    }
+    let kept = if (v.real.isNull()) vnode_lookup_cached(v.mnt, v.ino) else vfs_bind_kept(vn);
+    if (kept.isNull()) {
+        return vn;
+    }
+    mutex_lock(lockOf(kept));
+    let ours = !mountns_covering(kept, mountns_current()).isNull();
+    mutex_unlock(lockOf(kept));
+    vnode_put(if (ours) vn else kept);
+    return if (ours) kept else vn;
+}
 
 /// Cross into a mount whose root covers *vnp. Consumes the reference on failure. -EBUSY while an unmount of that
 /// mount is being decided: the walker must not fall through to the covered directory, since the unmount may yet be
 /// refused and the mount restored.
 /// Safety: *vnp is a vnode the caller holds a reference on; no vnode lock held.
+@export("vfs_follow_mount")
 unsafe fn followMount(vnp: *mut *mut vnode) -> i32 {
-    var dir = taken(vnp);
+    var dir = known(taken(vnp));
     var depth: u32 = 0;
     while (depth < 16) {
+        if (List.isEmpty(borrow Ptr.toBorrow(dir as *vnode).covers as *list_node)) {
+            break; // nothing is mounted here in any namespace, which is nearly every step
+        }
         // Taken under dir->lock: vfs_umount sets `unmounting` and, when it proceeds, removes its cover entry under
         // the same lock, so a walker either already holds the root (the reference scan sees it) or is turned away.
         mutex_lock(lockOf(dir));
-        let mnt = vfs_covering_mount_ns(dir as *vnode, mountns_current() as *mount_ns);
+        let mnt = mountns_covering(dir, mountns_current());
         if (!mnt.isNull() && Ptr.toBorrow(mnt as *mount).unmounting) {
             mutex_unlock(lockOf(dir));
             vnode_put(dir);
@@ -207,7 +264,7 @@ unsafe fn followMount(vnp: *mut *mut vnode) -> i32 {
 @export("vfs_permission")
 unsafe fn permission(vn: *vnode, mask: u32) -> i32 {
     let c = cred_current();
-    let x = Ptr.toBorrow(vn);
+    let x = Ptr.toBorrow(vnode_real(vn as *mut vnode) as *vnode);
     if (has(c, PRIV_SYS_ADMIN)) {
         // PRIV_SYS_ADMIN reads, writes and searches everything (uid 0 alone does not, roadmap M5); executing a
         // regular file still needs it to be marked executable by someone.
@@ -227,6 +284,18 @@ unsafe fn permission(vn: *vnode, mask: u32) -> i32 {
     return if ((bits & mask) == mask) 0 else -EACCES;
 }
 
+/// Whether what `vn` names may not be changed: the filesystem is read-only, or the mount it was reached by.
+/// Safety: `vn` is live; no spinlock of a mount held.
+@export("vfs_sealed")
+unsafe fn sealed(vn: *mut vnode) -> bool {
+    let mnt = mountOf(vn);
+    if (mnt.isNull()) {
+        return false;
+    }
+    let r = mountOf(vnode_real(vn));
+    return (vfs_mount_opts(mnt) & MOUNT_RDONLY) != 0 || (Ptr.toBorrow(r as *mount).flags & MOUNT_RDONLY) != 0;
+}
+
 /// The filesystem's say on a changed inode: its setattr, or none to make.
 /// Safety: `vn` is live, its lock held.
 unsafe fn store(vn: *mut vnode) -> i32 {
@@ -236,7 +305,8 @@ unsafe fn store(vn: *mut vnode) -> i32 {
 
 /// Safety: `vn` is a live vnode the caller holds; no vnode lock held.
 @export("vfs_setattr")
-unsafe fn setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
+unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
+    let vn = vnode_real(named);
     let c = cred_current();
     let owner = has(c, PRIV_SYS_ADMIN) || Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
     if ((what & (VFS_SET_MODE | VFS_SET_MTIME)) != 0 && !owner) {
@@ -245,8 +315,7 @@ unsafe fn setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
     if ((what & VFS_SET_MTIME_NOW) != 0 && !owner && permission(vn as *vnode, VFS_MAY_WRITE) != 0) {
         return -EACCES;
     }
-    let mnt = mountOf(vn);
-    if (!mnt.isNull() && (Ptr.toBorrow(mnt as *mount).flags & MOUNT_RDONLY) != 0) {
+    if (sealed(named)) {
         return -EROFS;
     }
     mutex_lock(lockOf(vn));
@@ -274,11 +343,11 @@ unsafe fn setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 {
 
 /// Safety: `vn` is a live vnode the caller holds; no vnode lock held.
 @export("vfs_chown")
-unsafe fn chown(vn: *mut vnode, uid: u32, gid: u32) -> i32 {
+unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
+    let vn = vnode_real(named);
     let c = cred_current();
     let admin = has(c, PRIV_SYS_ADMIN);
-    let mnt = mountOf(vn);
-    if (!mnt.isNull() && (Ptr.toBorrow(mnt as *mount).flags & MOUNT_RDONLY) != 0) {
+    if (sealed(named)) {
         return -EROFS;
     }
     // The rule reads the owner and group under the lock the change is made under: checked outside it, a group change
@@ -465,11 +534,12 @@ unsafe fn nameStep(w: borrow mut Walk, comp: *u8, len: usize) {
 /// Replace the path being walked with `link`'s target followed by `rest`. Returns the new path through `out` and
 /// whether it is absolute; the caller decides where to continue from. -ELOOP past the budget, -ENAMETOOLONG when the
 /// result would not fit a path.
-/// Safety: `link` is a live link; `rest` null or NUL-terminated; `out` and `absolute` writable.
-unsafe fn walkExpand(w: borrow mut Walk, link: *mut vnode, rest: *u8, out: *mut *u8, absolute: *mut bool) -> i32 {
+/// Safety: `named` is a live link; `rest` null or NUL-terminated; `out` and `absolute` writable.
+unsafe fn walkExpand(w: borrow mut Walk, named: *mut vnode, rest: *u8, out: *mut *u8, absolute: *mut bool) -> i32 {
     if (w.links >= VFS_MAX_SYMLINKS) {
         return -ELOOP;
     }
+    let link = vnode_real(named);
     let ops = Ptr.toBorrow(link as *vnode).ops;
     if (Ptr.toBorrow(ops).readlink.isNull()) {
         return -EIO; // a link this filesystem cannot read is not a link
@@ -524,6 +594,49 @@ unsafe fn walkExpand(w: borrow mut Walk, link: *mut vnode, rest: *u8, out: *mut 
     return 0;
 }
 
+/// Follows link `named` when it leads to a file itself (vnode_ops.follow): 0 with that file in `out`, referenced; 1 when
+/// it is a name like any other, which walkExpand reads; or the errno. A directory has to be inside the walk's root, as
+/// one that a program passes does, and the walk's name goes on from what the link reads as.
+/// Of anything else the name is the link's own, for the caller to add.
+/// Safety: `named` is a live link; `out` is writable; no vnode lock held.
+unsafe fn jump(w: borrow mut Walk, named: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let link = vnode_real(named);
+    let ops = Ptr.toBorrow(Ptr.toBorrow(link as *vnode).ops);
+    if (ops.follow.isNull()) {
+        return 1;
+    }
+    if (w.links >= VFS_MAX_SYMLINKS) {
+        return -ELOOP;
+    }
+    var to = 0 as *mut vnode;
+    let rc = ops.follow(link, borrow mut to as *mut *mut vnode);
+    if (rc != 0) {
+        return rc;
+    }
+    w.links += 1;
+    if (Ptr.toBorrow(to as *vnode).kind == VNODE_DIR && !withinRoot(to, walkRoot(mut w))) {
+        vnode_put(to);
+        return -EACCES;
+    }
+    if (!w.name.isNull() && Ptr.toBorrow(to as *vnode).kind == VNODE_DIR) { // a file is called what the link is
+        let n = ops.readlink(link, w.name as *mut CChar, w.nameCap - 1);
+        w.nameLong = n <= 0 || at(w.name as *u8, 0) != SLASH; // no name to give
+        w.nameLen = if (w.nameLong) 1 else truncate<usize>(n);
+        let end = Ptr.toBorrowMut(w.name.add(w.nameLen));
+        *end = 0;
+    }
+    give(out, to);
+    return 0;
+}
+
+/// The name of `to`, which `comp` led to by jump().
+/// Safety: as nameStep; `to` is live.
+unsafe fn jumpName(w: borrow mut Walk, to: *mut vnode, comp: *u8, len: usize) {
+    if (Ptr.toBorrow(to as *vnode).kind != VNODE_DIR) {
+        nameStep(mut w, comp, len);
+    }
+}
+
 /// One component from `dir` (referenced, consumed). Returns a referenced child. Entering a directory needs search
 /// permission on it. `..` stops at the walk's root.
 /// Safety: `dir` is a directory the caller holds; `name` holds `len` bytes; `out` is writable; no vnode lock held.
@@ -553,25 +666,33 @@ unsafe fn step(w: borrow mut Walk, dir: *mut vnode, name: *u8, len: usize, out: 
             return 0;
         }
 
-        // At a mount root, ".." leaves through the mountpoint.
+        // At a mount's root, ".." leaves through what the mount covers here, which another mount's root may be.
         var base = dir;
-        let mnt = mountOf(dir);
-        if (Ptr.toBorrow(mnt as *mount).root == dir && !Ptr.toBorrow(mnt as *mount).mountpoint.isNull()) {
-            base = Ptr.toBorrow(mnt as *mount).mountpoint;
-            vnode_get(base);
-            vnode_put(dir);
+        while (Ptr.toBorrow(mountOf(base) as *mount).root == base) {
+            let under = mountns_below(mountOf(base), mountns_current());
+            if (under.isNull()) { // the namespace's root, or a mount it no longer holds: stays put
+                let rrc = maySearch(base);
+                if (rrc != 0) {
+                    return rrc;
+                }
+                give(out, base);
+                return 0;
+            }
+            vnode_put(base);
+            base = under;
+            if (base == w.root) { // a mount on this walk's own root: that is as far as it goes
+                let rrc = maySearch(base);
+                if (rrc == 0) {
+                    give(out, base);
+                }
+                return rrc;
+            }
         }
         let rc = maySearch(base);
         if (rc != 0) {
             return rc;
         }
-        if (Ptr.toBorrow(mountOf(base) as *mount).root == base) { // the global root: stays put
-            give(out, base);
-            return 0;
-        }
-        mutex_lock(lockOf(base));
-        let lrc = opLookup(base, "..".ptr, 2, out);
-        mutex_unlock(lockOf(base));
+        let lrc = findUp(base, out);
         vnode_put(base);
         return lrc;
     }
@@ -579,9 +700,7 @@ unsafe fn step(w: borrow mut Walk, dir: *mut vnode, name: *u8, len: usize, out: 
     if (prc != 0) {
         return prc;
     }
-    mutex_lock(lockOf(dir));
-    let rc = if ((Ptr.toBorrow(dir as *vnode).flags & VNODE_DEAD) != 0) -ENOENT else opLookup(dir, name, len, out);
-    mutex_unlock(lockOf(dir));
+    let rc = find(dir, name, len, out);
     if (rc == 0 && notify_active()) {
         notify_name(dir, *Ptr.toBorrow(out as **mut vnode), name as *CChar, len);
     }
@@ -592,14 +711,17 @@ unsafe fn step(w: borrow mut Walk, dir: *mut vnode, name: *u8, len: usize, out: 
     return followMount(out);
 }
 
-/// Whether `dir` lies under `root`: climbing `..` as step() climbs it -- out of a mount through its mountpoint, then
-/// the filesystem's own entry -- meets `root` before the top of the tree. Free for an unconfined walk (`root` is the
-/// global root, which everything is under); for a confined one it costs a lookup per level, bounded by the depth a
-/// path can name.
+/// Whether `dir` lies under `root`: climbing `..` as step() climbs it -- out of a mount through what it covers, then
+/// the filesystem's own entry -- meets `root` before the top of the tree. Free when `root` is the system's root, which
+/// everything is under; when it is one that pivot_root gave the namespace, everything that the namespace holds is
+/// under it, and what it let go of (the old root, reached from a directory opened before) is not. For a walk that
+/// chroot confines it costs a lookup per level, bounded by the depth a path can name.
 /// Safety: `dir` is a directory the caller holds; `root` null or referenced; no vnode lock held.
 unsafe fn withinRoot(dir: *mut vnode, root: *mut vnode) -> bool {
-    if (root.isNull() || root == globalRoot()) {
-        return true;
+    let ns = mountns_current();
+    let top = mountns_root(ns as *mount_ns);
+    if (root.isNull() || root == Ptr.toBorrow(top as *mount).root) {
+        return root.isNull() || top == g_root_mount || mountns_sees(ns, mountOf(dir));
     }
     var cur = dir;
     vnode_get(cur);
@@ -611,19 +733,15 @@ unsafe fn withinRoot(dir: *mut vnode, root: *mut vnode) -> bool {
         }
         let mnt = mountOf(cur);
         if (Ptr.toBorrow(mnt as *mount).root == cur) {
-            let mp = Ptr.toBorrow(mnt as *mount).mountpoint;
+            let mp = mountns_below(mnt, ns);
             if (mp.isNull()) {
                 break; // the top of the tree, and the root was not on the way
             }
-            vnode_get(mp);
             vnode_put(cur);
             cur = mp; // the covered directory, then its own `..`
         } else {
             var parent = 0 as *mut vnode;
-            mutex_lock(lockOf(cur));
-            let rc = if ((Ptr.toBorrow(cur as *vnode).flags & VNODE_DEAD) != 0) -ENOENT
-                else opLookup(cur, "..".ptr, 2, borrow mut parent as *mut *mut vnode);
-            mutex_unlock(lockOf(cur));
+            let rc = findUp(cur, borrow mut parent as *mut *mut vnode);
             vnode_put(cur);
             if (rc != 0) {
                 return false; // removed, or a filesystem that cannot say: not shown to be inside
@@ -743,6 +861,18 @@ unsafe fn walkParent(
             return rc;
         }
         if (Ptr.toBorrow(child as *vnode).kind == VNODE_LNK) {
+            var to = 0 as *mut vnode;
+            let jrc = jump(mut w, child, borrow mut to as *mut *mut vnode);
+            if (jrc <= 0) {
+                vnode_put(child);
+                vnode_put(linkdir);
+                if (jrc != 0) {
+                    return jrc;
+                }
+                cur = to;
+                path = next;
+                continue;
+            }
             var expanded = 0 as *u8;
             var absolute = false;
             let erc = walkExpand(mut w, child, next, borrow mut expanded as *mut *u8, borrow mut absolute as *mut bool);
@@ -796,9 +926,7 @@ unsafe fn lookupIn(dir: *mut vnode, name: *u8, len: usize, out: *mut *mut vnode)
     if (rc != 0) {
         return rc;
     }
-    mutex_lock(lockOf(dir));
-    rc = if ((Ptr.toBorrow(dir as *vnode).flags & VNODE_DEAD) != 0) -ENOENT else opLookup(dir, name, len, out);
-    mutex_unlock(lockOf(dir));
+    rc = find(dir, name, len, out);
     if (rc != 0) {
         return rc;
     }
@@ -862,6 +990,21 @@ unsafe fn resolve(start: *mut vnode, pathIn: *u8, w: borrow mut Walk, flags: u32
             }
             give(out, vn);
             return 0;
+        }
+        var to = 0 as *mut vnode;
+        rc = jump(mut w, vn, borrow mut to as *mut *mut vnode);
+        if (rc <= 0) {
+            vnode_put(vn);
+            vnode_put(parent);
+            if (rc == 0 && trailing && Ptr.toBorrow(to as *vnode).kind != VNODE_DIR) {
+                vnode_put(to);
+                rc = -ENOTDIR;
+            }
+            if (rc == 0) {
+                jumpName(mut w, to, namePtr as *u8, len);
+                give(out, to);
+            }
+            return rc;
         }
         var expanded = 0 as *u8;
         var absolute = false;
@@ -1018,12 +1161,13 @@ unsafe fn openWalk(
             vnode_put(parent);
             break;
         }
-        mutex_lock(lockOf(parent));
-        rc = if ((Ptr.toBorrow(parent as *vnode).flags & VNODE_DEAD) != 0) -ENOENT
-            else opLookup(parent, lastPtr as *u8, len, borrow mut vn as *mut *mut vnode);
+        let dir = vnode_real(parent); // looked in and written to in one hold; a bind's view of what is found, after it
+        mutex_lock(lockOf(dir));
+        rc = if ((Ptr.toBorrow(dir as *vnode).flags & VNODE_DEAD) != 0) -ENOENT
+            else opLookup(dir, lastPtr as *u8, len, borrow mut vn as *mut *mut vnode);
         if (rc == -ENOENT && (flags & COSMO_O_CREAT) != 0) {
-            let ops = Ptr.toBorrow(parent as *vnode).ops;
-            if ((Ptr.toBorrow(mountOf(parent) as *mount).flags & MOUNT_RDONLY) != 0) {
+            let ops = Ptr.toBorrow(dir as *vnode).ops;
+            if (sealed(parent)) {
                 rc = -EROFS;
             } else if (Ptr.toBorrow(ops).create.isNull()) {
                 rc = -ENOTSUP;
@@ -1031,19 +1175,22 @@ unsafe fn openWalk(
                 rc = -EACCES; // creating an entry writes the directory
             } else {
                 rc = Ptr.toBorrow(ops).create(
-                    parent, lastPtr as *CChar, len, mode & 0o7777,
+                    dir, lastPtr as *CChar, len, mode & 0o7777,
                     borrow mut vn as *mut *mut vnode,
                 );
                 created = rc == 0;
                 if (created) {
-                    notify_entry(parent, vn, NOTIFY_CREATE, 0, lastPtr as *CChar, len);
+                    notify_entry(dir, vn, NOTIFY_CREATE, 0, lastPtr as *CChar, len);
                 }
             }
         } else if (rc == 0 && (flags & COSMO_O_CREAT) != 0 && (flags & COSMO_O_EXCL) != 0) {
             vnode_put(vn);
             rc = -EEXIST; // a link counts as existing, as POSIX says
         }
-        mutex_unlock(lockOf(parent));
+        mutex_unlock(lockOf(dir));
+        if (rc == 0 && dir != parent) {
+            rc = vfs_bind_wrap(mountOf(parent), vn, borrow mut vn as *mut *mut vnode);
+        }
         if (rc == 0) {
             rc = followMount(borrow mut vn as *mut *mut vnode);
         }
@@ -1065,6 +1212,17 @@ unsafe fn openWalk(
             vn = 0 as *mut vnode;
             // Linux's answer for a link opened with O_NOFOLLOW; O_PATH takes the link itself, which is no directory.
             rc = if ((flags & COSMO_O_PATH) != 0) -ENOTDIR else -ELOOP;
+            break;
+        }
+        var to = 0 as *mut vnode;
+        rc = jump(mut w, vn, borrow mut to as *mut *mut vnode);
+        if (rc <= 0) {
+            vnode_put(vn);
+            vnode_put(parent);
+            vn = to; // null when it failed
+            if (rc == 0) {
+                jumpName(mut w, to, lastPtr as *u8, len);
+            }
             break;
         }
         var expanded = 0 as *u8;
@@ -1113,9 +1271,14 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         vnode_put(vn);
         return -EISDIR;
     }
-    if (acc != COSMO_O_RDONLY && (Ptr.toBorrow(mountOf(vn) as *mount).flags & MOUNT_RDONLY) != 0) {
+    if (acc != COSMO_O_RDONLY && sealed(vn)) {
         vnode_put(vn);
         return -EROFS;
+    }
+    let isDevice = Ptr.toBorrow(vn as *vnode).kind == VNODE_CHR || Ptr.toBorrow(vn as *vnode).kind == VNODE_BLK;
+    if (isDevice && (vfs_mount_opts(mountOf(vn)) & MOUNT_NODEV) != 0) {
+        vnode_put(vn);
+        return -EACCES;
     }
     // The file itself: read and/or write per the access mode. A file this call just created is the caller's
     // regardless of the mode it asked for (POSIX), so the check is skipped for it. A directory that is only passed
@@ -1135,18 +1298,19 @@ unsafe fn openChecked(vn: *mut vnode, flags: u32, created: bool, out: *mut *mut 
         }
     }
     if ((flags & COSMO_O_TRUNC) != 0 && Ptr.toBorrow(vn as *vnode).kind == VNODE_REG && acc != COSMO_O_RDONLY) {
-        mutex_lock(lockOf(vn));
+        let real = vnode_real(vn);
+        mutex_lock(lockOf(real));
         // Truncating a running program removes the pages it is executing: the same harm the write refuses.
-        let ops = Ptr.toBorrow(vn as *vnode).ops;
-        rc = if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY // or a VM's memory
+        let ops = Ptr.toBorrow(real as *vnode).ops;
+        rc = if (vfs_text_busy_locked(real) || Ptr.toBorrow(real as *vnode).guest_maps != 0) -ETXTBSY // or a VM's memory
             else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
-            else Ptr.toBorrow(ops).truncate(vn, 0);
-        mutex_unlock(lockOf(vn));
+            else Ptr.toBorrow(ops).truncate(real, 0);
+        mutex_unlock(lockOf(real));
         if (rc != 0) {
             vnode_put(vn);
             return rc;
         }
-        notify_file(vn, NOTIFY_MODIFY);
+        notify_file(real, NOTIFY_MODIFY);
     }
     return openVnodeAs(vn, flags, out);
 }
@@ -1164,7 +1328,7 @@ unsafe fn openVnodeAs(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32 {
         return orc;
     }
     if ((flags & COSMO_O_PATH) == 0) {
-        notify_file(vn, NOTIFY_OPEN);
+        notify_file(vnode_real(vn), NOTIFY_OPEN);
     }
     let slot = Ptr.toBorrowMut(out);
     *slot = f;

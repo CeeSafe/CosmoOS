@@ -120,6 +120,7 @@ KERNEL_GENERIC_SRCS := \
 	compat/linux/lxsys.c \
 	compat/linux/lxpoll.c \
 	compat/linux/lxmount.c \
+	compat/linux/lxns.c \
 	compat/linux/lxswap.c \
 	compat/linux/lxbase.c \
 	compat/linux/lxmem.c \
@@ -159,6 +160,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/elf.c \
 	kernel/process/elfparse.c \
 	kernel/process/audit.c \
+	kernel/process/domain.c \
 	kernel/process/cred.c \
 	kernel/process/process.c \
 	kernel/process/itimer.c \
@@ -242,6 +244,8 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/input/input.c \
 	kernel-services/input/display.c \
 	kernel-services/vfs/mountns.c \
+	kernel-services/vfs/nsfs.c \
+	kernel-services/vfs/bind.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
 	kernel-services/filesystem/sysfs/sysfs.c \
@@ -451,7 +455,7 @@ $(OUT)/kernel/kernel.ship.elf: $(KERNEL_ELF)
 
 -include $(KERNEL_OBJS:.o=.d)
 
-# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxcmsg.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxswap.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
+# compat/linux/lxconv.c, netioctl.c, sigcalls.c, lxsock.c, lxcmsg.c, lxident.c, lxtime.c, lxproc.c, lxsys.c, lxpoll.c, lxmount.c, lxns.c, lxswap.c, lxbase.c, lxmem.c, lxattr.c, lxname.c, lxlock.c, lxcopy.c, lxmore.c, lxclock.c, lxptimer.c, lxinotify.c, lxptrace.c, lxtty.c, lxio.c, lxstat.c, lxfd.c, lxdir.c and lxhooks.c are generated from their .cee into out/cee (scripts/cee-gen.py), away from the
 # headers they include by name (convert.h, linux_abi.h, linux_internal.h): their objects and analyses look in
 # compat/linux too.
 $(OUT)/compat/linux/lxconv.o $(OUT)/compat/linux/lxconv.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
@@ -464,6 +468,7 @@ $(OUT)/compat/linux/lxtime.o $(OUT)/compat/linux/lxtime.analyzed: EXTRA_CFLAGS +
 $(OUT)/compat/linux/lxproc.o $(OUT)/compat/linux/lxproc.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxsys.o $(OUT)/compat/linux/lxsys.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxpoll.o $(OUT)/compat/linux/lxpoll.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
+$(OUT)/compat/linux/lxns.o $(OUT)/compat/linux/lxns.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxmount.o $(OUT)/compat/linux/lxmount.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxswap.o $(OUT)/compat/linux/lxswap.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
 $(OUT)/compat/linux/lxbase.o $(OUT)/compat/linux/lxbase.analyzed: EXTRA_CFLAGS += -I$(ROOT)/compat/linux
@@ -523,7 +528,8 @@ $(OUT)/kernel-services/network/nettest_frame.o $(OUT)/kernel-services/network/ne
 
 # kernel-services/vfs/mountns.c, fsctl.c, vfs_mount.c and vfs_walk.c, generated into out/cee, name the VFS's globals vfs_internal.h declares: their
 # objects, and their analyses, look in the vfs directory too.
-$(OUT)/kernel-services/vfs/mountns.o $(OUT)/kernel-services/vfs/mountns.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
+$(OUT)/kernel-services/vfs/mountns.o $(OUT)/kernel-services/vfs/mountns.analyzed \
+$(OUT)/kernel-services/vfs/bind.o $(OUT)/kernel-services/vfs/bind.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/fsctl.o $(OUT)/kernel-services/vfs/fsctl.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/vfs_mount.o $(OUT)/kernel-services/vfs/vfs_mount.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/vfs_walk.o $(OUT)/kernel-services/vfs/vfs_walk.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs

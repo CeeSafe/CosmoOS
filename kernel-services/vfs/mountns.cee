@@ -1,12 +1,13 @@
 // mountns.cee - Mount namespaces (docs/kernel/security/design.md §1d, invariant V28), in CeeSafe: roadmap 2.0 SA7.
-// tests/host/test_mountns.c holds it to the digest of the C it replaced.
+// tests/host/test_mountns.c began as the digest of the C it replaced.
 //
-// A namespace is a set of mounts a process can see. Starting one copies the parent's *view* -- a ref per (mount,
-// namespace) pair -- and never a filesystem: one mount is one vnode cache, one open transaction and one device, and
-// a second instance of those over the same disk is not isolation but corruption.
+// A namespace is a set of mounts a process can see, and where each is attached. Starting one copies the parent's
+// *view* -- a ref per (mount, namespace) pair -- and never a filesystem: one mount is one vnode cache, one open
+// transaction and one device, and a second instance of those over the same disk is not isolation but corruption.
 //
-// Two lists hold the same refs from both ends, because both directions are walked: a walker asks a mount who can see
-// it, and a dying namespace asks itself what it can see.
+// The place is the ref's and not the mount's, so a mount moved in one namespace (or made its root: pivot_root) stays
+// where it was in the others. Three lists hold a ref, because each is walked: a walker going down asks a directory
+// what covers it here, one going up asks a mount what it covers here, and a dying namespace asks itself what it sees.
 //
 // The mounts, the namespaces and their refs stay C (vfs.h, mountns.h). The initial namespace is a static whose list
 // head points into itself, and the VFS's mount table, its lock and the root mount (vfs_internal.h) are imported
@@ -18,23 +19,36 @@
 )
 extern "C" {
     struct vnode {
+        mnt: *mut mount;
+        ino: u64;
+        hash_link: list_node;
+        real: *mut vnode;
         lock: mutex;
+        covers: list_node;
     }
     struct mount {
-        mountpoint: *mut vnode;
+        root: *mut vnode;
+        flags: u32;
+        left: u32;
+        lock: spinlock_t;
         link: list_node;
         ns_refs: list_node;
     }
     struct mount_ns {
         id: u64;
         refs: u32;
+        root_opts: u32;
+        root: *mut mount;
         mounts: list_node;
     }
     struct mount_ns_ref {
         mnt: *mut mount;
         ns: *mut mount_ns;
+        at: *mut vnode;
         path: [u8; 1024];
+        opts: u32;
         mnt_link: list_node;
+        cover_link: list_node;
         ns_link: list_node;
     }
     struct process {
@@ -43,16 +57,23 @@ extern "C" {
     fn process_current() -> *mut process;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
     fn list_move_all(from: *mut list_node, to: *mut list_node);
-    fn vfs_mount_detach(mnt: *mut mount);
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn mountns_of_file(vn: *mut vnode) -> *mut mount_ns;
+    fn vnode_hash_insert(vn: *mut vnode);
+    fn vnode_lookup_cached(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vfs_bind_kept(vn: *mut vnode) -> *mut vnode;
+    fn vfs_mount_unlist(mnt: *mut mount);
     fn vfs_mount_orphaned(mnt: *mut mount);
 
     // vfs_internal.h's mount table, its lock and the root mount.
-    static mut g_mounts: list_node;
+    static mut g_mount_list_lock: spinlock_t;
     static mut g_mounts_lock: mutex;
     static mut g_root_mount: *mut mount;
 
     // The values and layout the C compiler checks (ADR 0080 §3.1), which the floor asserted.
     const ENOMEM: i32 = 12;
+    const MOUNT_RDONLY: u32 = 1;
     const KMEM_ZERO: u32 = 1;
     const VFS_PATH_MAX: usize = 1024;
     /// mountns.cee's errno.h, kmalloc.h and vfs.h values
@@ -65,6 +86,8 @@ extern "C" {
 static mut INIT_NS: mount_ns = mount_ns {
     id: 0,
     refs: 1,
+    root_opts: 0,
+    root: 0 as *mut mount,
     mounts: list_node {
         next: borrow mut INIT_NS.mounts as *mut list_node,
         prev: borrow mut INIT_NS.mounts as *mut list_node,
@@ -87,10 +110,12 @@ fn check(ok: bool, what: StringView) {
     }
 }
 
-/// The lock of the directory `mnt` covers: where it is attached, and who can see it.
+/// Safety: `vn` is live.
+unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn).lock as *mut mutex;
+
+/// The lock of a mount's own list of refs: a leaf.
 /// Safety: `mnt` is a live mount.
-unsafe fn lockOf(mnt: *mut mount) -> *mut mutex =>
-    borrow mut Ptr.toBorrowMut(Ptr.toBorrow(mnt as *mount).mountpoint).lock as *mut mutex;
+unsafe fn refsLock(mnt: *mut mount) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
 
 /// Safety: `mnt` is a live mount.
 unsafe fn refsOf(mnt: *mut mount) -> *mut list_node => borrow mut Ptr.toBorrowMut(mnt).ns_refs as *mut list_node;
@@ -101,6 +126,10 @@ unsafe fn mountsOf(ns: *mut mount_ns) -> *mut list_node => borrow mut Ptr.toBorr
 /// Safety: `node` is a ref's `mnt_link`.
 unsafe fn refOfMntLink(node: *mut list_node) -> *mut mount_ns_ref =>
     containerOf(node, offsetOf<mount_ns_ref>(mnt_link)) as *mut mount_ns_ref;
+
+/// Safety: `node` is a ref's `cover_link`.
+unsafe fn refOfCover(node: *mut list_node) -> *mut mount_ns_ref =>
+    containerOf(node, offsetOf<mount_ns_ref>(cover_link)) as *mut mount_ns_ref;
 
 /// Safety: `node` is a ref's `ns_link`.
 unsafe fn refOfNsLink(node: *mut list_node) -> *mut mount_ns_ref =>
@@ -127,62 +156,220 @@ unsafe fn current() -> *mut mount_ns {
     return Ptr.toBorrow(p as *process).mntns;
 }
 
-/// Whether `ns` can see `mnt`. The root mount answers true without being on any list. Every namespace has a root and
-/// none may unmount it, so a set that always has the same one member is a fact better stated than stored -- and
-/// stating it here keeps the root out of the copy loop, where a failure part-way would otherwise be able to produce a
-/// namespace with no root.
-/// Safety: `mnt` is a live mount; the caller holds its mountpoint's lock unless it is the root.
-@export("mountns_sees")
-unsafe fn sees(ns: *mount_ns, mnt: *mount) -> bool {
-    if (mnt == g_root_mount as *mount) {
-        return true;
-    }
-    let head = refsOf(mnt as *mut mount);
-    var node = List.first(head as *list_node);
-    while (!node.isNull()) {
-        if (Ptr.toBorrow(refOfMntLink(node) as *mount_ns_ref).ns as *mount_ns == ns) {
-            return true;
-        }
-        node = List.next(head as *list_node, node);
-    }
-    return false;
+/// The mount that is `ns`'s root: the system's, unless pivot_root gave it another.
+/// Safety: `ns` is a live namespace, and it is the caller's or g_mounts_lock is held.
+@export("mountns_root")
+unsafe fn rootOf(ns: *mount_ns) -> *mut mount {
+    let r = Ptr.toBorrow(ns).root;
+    return if (r.isNull()) g_root_mount else r;
 }
 
-/// Add `ns` to what can see `mnt`, held at `path` (null: none). Takes the mountpoint's lock, the same lock that
-/// guards where the mount is attached.
-/// Safety: g_mounts_lock held; `ns` and `mnt` are live; `path` is null or a NUL-terminated string.
-unsafe fn nsAdd(ns: *mut mount_ns, mnt: *mut mount, path: *CChar) -> i32 {
+/// `ns`'s ref to `mnt`, or null. The mount's lock held, or g_mounts_lock, which every change is made under too.
+/// Safety: both are live; one of those locks held.
+@export("mountns_ref")
+unsafe fn refIn(ns: *mut mount_ns, mnt: *mut mount) -> *mut mount_ns_ref {
+    let head = refsOf(mnt) as *list_node;
+    var node = List.first(head);
+    while (!node.isNull()) {
+        let r = refOfMntLink(node);
+        if (Ptr.toBorrow(r as *mount_ns_ref).ns == ns) {
+            return r;
+        }
+        node = List.next(head, node);
+    }
+    return 0 as *mut mount_ns_ref;
+}
+
+/// Whether `ns` can see `mnt`. Its root answers true without being on any list: the system's root has no refs but in
+/// a namespace that made another its root and still holds the old one.
+/// Safety: both are live; no spinlock of a mount held.
+@export("mountns_sees")
+unsafe fn sees(ns: *mut mount_ns, mnt: *mut mount) -> bool {
+    if (mnt == rootOf(ns as *mount_ns)) {
+        return true;
+    }
+    let s = spin_lock_irqsave(refsLock(mnt));
+    let r = refIn(ns, mnt);
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    return !r.isNull();
+}
+
+/// What is refused through `mnt` in the caller's namespace (MOUNT_RDONLY and the others of MOUNT_OPTS), a read-only
+/// filesystem's own refusal with it. One that the namespace does not hold (any more), still reached from a file or a
+/// directory opened on it, refuses what it does in any that holds it, and did in any that has let go of it: a mount here
+/// is one for all of them, and does not know by which it was reached.
+/// Safety: `mnt` is live; no spinlock of a mount held.
+@export("vfs_mount_opts")
+unsafe fn optsOf(mnt: *mut mount) -> u32 {
+    let ns = current();
+    let s = spin_lock_irqsave(refsLock(mnt));
+    let r = refIn(ns, mnt);
+    var here = if (!r.isNull()) Ptr.toBorrow(r as *mount_ns_ref).opts else Ptr.toBorrow(mnt as *mount).left;
+    let head = refsOf(mnt) as *list_node;
+    var node = if (r.isNull()) List.first(head) else 0 as *mut list_node;
+    while (!node.isNull()) {
+        here |= Ptr.toBorrow(refOfMntLink(node) as *mount_ns_ref).opts;
+        node = List.next(head, node);
+    }
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    let m = Ptr.toBorrow(mnt as *mount);
+    let all = m.flags & MOUNT_RDONLY;
+    return all | (if (r.isNull() && mnt == rootOf(ns as *mount_ns)) Ptr.toBorrow(ns as *mount_ns).root_opts else here);
+}
+
+/// The mount on `vn` in `ns`, or null: at most one, since a second is on the first one's root.
+/// Safety: `vn` is live and its lock held; `ns` is live.
+@export("mountns_covering")
+unsafe fn covering(vn: *mut vnode, ns: *mut mount_ns) -> *mut mount {
+    let head = borrow mut Ptr.toBorrowMut(vn).covers as *mut list_node as *list_node;
+    var node = List.first(head);
+    while (!node.isNull()) {
+        let r = Ptr.toBorrow(refOfCover(node) as *mount_ns_ref);
+        if (r.ns == ns) {
+            return r.mnt;
+        }
+        node = List.next(head, node);
+    }
+    return 0 as *mut mount;
+}
+
+/// What `mnt` covers in `ns`, referenced: where `..` goes from its root. Null at the namespace's root, and for a mount
+/// that the namespace does not hold (any more).
+/// Safety: both are live; no spinlock held.
+@export("mountns_below")
+unsafe fn below(mnt: *mut mount, ns: *mut mount_ns) -> *mut vnode {
+    let s = spin_lock_irqsave(refsLock(mnt));
+    let r = refIn(ns, mnt);
+    let at = if (r.isNull()) 0 as *mut vnode else Ptr.toBorrow(r as *mount_ns_ref).at;
+    if (!at.isNull()) {
+        vnode_get(at);
+    }
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    return at;
+}
+
+/// Put `r`'s mount on `on`, whose reference it takes (null: on nothing), and into the mount's list if it is not there.
+/// Safety: g_mounts_lock held, no vnode lock; `r` is a ref with its mount and namespace set, on nothing.
+@export("mountns_place")
+unsafe fn place(r: *mut mount_ns_ref, on: *mut vnode, fresh: bool) {
+    let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
+    var at = on;
+    if (!at.isNull() && List.isEmpty(borrow Ptr.toBorrow(at as *vnode).hash_link as *list_node)) {
+        // Of a file system that makes its nodes anew: this one is found again from now on (vfs_walk.cee, known).
+        let v = Ptr.toBorrow(at as *vnode);
+        let kept = vnode_lookup_cached(v.mnt, v.ino);
+        if (kept.isNull()) {
+            vnode_hash_insert(at);
+        } else {
+            vnode_put(at);
+            at = kept;
+        }
+    }
+    if (!at.isNull() && !Ptr.toBorrow(at as *vnode).real.isNull()) { // and so with a bind of one
+        let kept = vfs_bind_kept(at);
+        if (!kept.isNull()) {
+            vnode_put(at);
+            at = kept;
+        }
+    }
+    if (!at.isNull()) {
+        mutex_lock(lockOf(at)); // a walker down either misses the mount or finds it whole
+    }
+    let s = spin_lock_irqsave(refsLock(mnt));
+    let f = Ptr.toBorrowMut(r);
+    f.at = at;
+    if (fresh) {
+        List.pushBack(refsOf(mnt), borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node);
+    }
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    if (!at.isNull()) {
+        List.pushBack(
+            borrow mut Ptr.toBorrowMut(at).covers as *mut list_node,
+            borrow mut Ptr.toBorrowMut(r).cover_link as *mut list_node,
+        );
+        mutex_unlock(lockOf(at));
+    }
+}
+
+/// Take `r`'s mount off what it covers, which is returned with its reference (null: nothing): the ref stays its
+/// mount's and its namespace's.
+/// Safety: g_mounts_lock held, no vnode lock; `r` is a live ref.
+@export("mountns_lift")
+unsafe fn lift(r: *mut mount_ns_ref) -> *mut vnode {
+    let at = Ptr.toBorrow(r as *mount_ns_ref).at;
+    if (at.isNull()) {
+        return at;
+    }
+    let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
+    mutex_lock(lockOf(at));
+    List.remove(borrow mut Ptr.toBorrowMut(r).cover_link as *mut list_node);
+    let s = spin_lock_irqsave(refsLock(mnt));
+    let f = Ptr.toBorrowMut(r);
+    f.at = 0 as *mut vnode;
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    mutex_unlock(lockOf(at));
+    return at;
+}
+
+/// Take a ref off everything and free it. Whether that leaves a mount no namespace can see; what it covered comes
+/// back through `at` with its reference, for the caller to put once it holds no lock.
+/// Safety: g_mounts_lock held, no vnode lock; `r` is a live ref, on its namespace's list; `at` is writable.
+@export("mountns_drop")
+unsafe fn drop_(r: *mut mount_ns_ref, at: *mut *mut vnode) -> bool {
+    let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
+    let slot = Ptr.toBorrowMut(at);
+    *slot = lift(r);
+    let s = spin_lock_irqsave(refsLock(mnt));
+    List.remove(borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node);
+    {
+        let m = Ptr.toBorrowMut(mnt);
+        m.left |= Ptr.toBorrow(r as *mount_ns_ref).opts;
+    }
+    let last = List.isEmpty(refsOf(mnt) as *list_node);
+    spin_unlock_irqrestore(refsLock(mnt), s);
+    let leaf = borrow mut g_mount_list_lock as *mut spinlock_t;
+    let listed = spin_lock_irqsave(leaf);
+    List.remove(borrow mut Ptr.toBorrowMut(r).ns_link as *mut list_node);
+    spin_unlock_irqrestore(leaf, listed);
+    kfree(r as *mut void);
+    return last && mnt != g_root_mount;
+}
+
+/// Whether a new namespace has `from`'s mount too. Not a mount namespace's file, as on Linux: one that held the other
+/// way round as well would keep both for good. Nor, then, what is on it.
+/// Safety: g_mounts_lock held; `ns` is being built, `from` a live ref.
+unsafe fn copied(ns: *mut mount_ns, from: *mut mount_ns_ref) -> bool {
+    let r = Ptr.toBorrow(from as *mount_ns_ref);
+    let on = if (r.at.isNull()) 0 as *mut mount else Ptr.toBorrow(r.at as *vnode).mnt;
+    let left = !on.isNull() && !refIn(r.ns, on).isNull() && refIn(ns, on).isNull();
+    return !left && mountns_of_file(Ptr.toBorrow(r.mnt as *mount).root).isNull();
+}
+
+/// Add `ns` to what can see `mnt`, held as `from` holds it.
+/// Safety: g_mounts_lock held; `ns` is being built; `from` is a live ref.
+unsafe fn nsAdd(ns: *mut mount_ns, from: *mut mount_ns_ref) -> i32 {
     let r = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
     if (r.isNull()) {
         return -ENOMEM;
     }
-    let fields = Ptr.toBorrowMut(r);
-    fields.mnt = mnt;
-    fields.ns = ns;
-    if (!path.isNull()) {
-        let _ = strlcpy(pathOf(r), path, VFS_PATH_MAX);
+    let old = Ptr.toBorrow(from as *mount_ns_ref);
+    let at = old.at;
+    {
+        let fields = Ptr.toBorrowMut(r);
+        fields.mnt = old.mnt;
+        fields.ns = ns;
+        fields.opts = old.opts;
     }
-    mutex_lock(lockOf(mnt));
-    List.pushBack(refsOf(mnt), borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node);
-    mutex_unlock(lockOf(mnt));
+    let _ = strlcpy(pathOf(r), pathOf(from) as *CChar, VFS_PATH_MAX);
+    if (!at.isNull()) {
+        vnode_get(at);
+    }
+    place(r, at, true);
     List.pushBack(mountsOf(ns), borrow mut Ptr.toBorrowMut(r).ns_link as *mut list_node);
     return 0;
 }
 
-/// Take a ref -- already off its namespace's list -- off the mount's too, free it, and say whether that leaves a
-/// mount no namespace can see.
-/// Safety: g_mounts_lock held; `r` is a live ref, on its mount's list and no longer reachable from its namespace.
-unsafe fn nsDrop(r: *mut mount_ns_ref) -> bool {
-    let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
-    mutex_lock(lockOf(mnt));
-    List.remove(borrow mut Ptr.toBorrowMut(r).mnt_link as *mut list_node);
-    let orphaned = List.isEmpty(refsOf(mnt) as *list_node);
-    mutex_unlock(lockOf(mnt));
-    kfree(r as *mut void);
-    return orphaned;
-}
-
-/// A new namespace holding exactly what `parent` can see, built completely or not at all.
+/// A new namespace holding what `parent` can see, but for mount namespaces' files, built completely or not at all.
 /// Safety: `parent` is a live namespace; `out` is writable.
 @export("mountns_create")
 unsafe fn create(parent: *mut mount_ns, out: *mut *mut mount_ns) -> i32 {
@@ -200,48 +387,33 @@ unsafe fn create(parent: *mut mount_ns, out: *mut *mut mount_ns) -> i32 {
     NEXT_NS_ID = id + 1;
     let named = Ptr.toBorrowMut(ns);
     named.id = id;
+    named.root = Ptr.toBorrow(parent as *mount_ns).root;
+    named.root_opts = Ptr.toBorrow(parent as *mount_ns).root_opts;
     var rc = 0;
-    let table = borrow mut g_mounts as *mut list_node;
-    var node = List.first(table as *list_node);
-    while (!node.isNull()) {
-        let mnt = containerOf(node, offsetOf<mount>(link)) as *mut mount;
-        // Not the root (it is seen by every namespace without a ref) and not a mount this namespace's parent cannot
-        // see. A mount that is *being unmounted* is copied like any other: an unmount can still fail and be restored,
-        // and a child that skipped it would then be permanently short a mount its parent has, which is the one thing
-        // a copied view may not be. vfs_umount2 re-counts the references after its drain for exactly this reason
-        // (docs/audit/next-subsystem-fsctl.md).
-        if (mnt != g_root_mount && sees(parent as *mount_ns, mnt as *mount)) {
-            // The child holds it where the parent did: a copied view is the same mounts at the same places, and the
-            // path travels with the reference because nothing can work it out later.
-            var at = 0 as *CChar;
-            let refs = refsOf(mnt);
-            var pr = List.first(refs as *list_node);
-            while (!pr.isNull()) {
-                let r = refOfMntLink(pr);
-                if (Ptr.toBorrow(r as *mount_ns_ref).ns == parent) {
-                    at = pathOf(r) as *CChar;
-                    break;
-                }
-                pr = List.next(refs as *list_node, pr);
-            }
-            rc = nsAdd(ns, mnt, at);
-            if (rc != 0) {
-                break;
-            }
-        }
-        node = List.next(table as *list_node, node);
+    let theirs = mountsOf(parent) as *list_node;
+    var node = List.first(theirs);
+    while (rc == 0 && !node.isNull()) {
+        // The child holds it where the parent does. A mount that is *being unmounted* is copied like any other: an
+        // unmount can still fail and be restored, and a child that skipped it would then be permanently short a mount
+        // its parent has, which is the one thing a copied view may not be. vfs_umount2 re-counts the references after
+        // its drain for exactly this reason (docs/audit/next-subsystem-fsctl.md).
+        rc = if (copied(ns, refOfNsLink(node))) nsAdd(ns, refOfNsLink(node)) else 0;
+        node = List.next(theirs, node);
     }
     if (rc != 0) {
         // A half-copied view is a view of a filesystem set nobody chose, so it is undone rather than handed out.
-        // Nothing here can be orphaned: every one of these mounts is still seen by the namespace it was copied from.
+        // Nothing here can be orphaned, and no put is a vnode's last: the parent holds all of it too.
         let head = mountsOf(ns);
         var dead = List.first(head as *list_node);
         while (!dead.isNull()) {
             let after = List.next(head as *list_node, dead);
-            let _ = nsDrop(refOfNsLink(dead));
+            var at = 0 as *mut vnode;
+            let _ = drop_(refOfNsLink(dead), borrow mut at as *mut *mut vnode);
+            if (!at.isNull()) {
+                vnode_put(at);
+            }
             dead = after;
         }
-        List.init(head);
     }
     mutex_unlock(tableLock);
 
@@ -296,7 +468,6 @@ unsafe fn put(ns: *mut mount_ns) {
     mutex_lock(tableLock);
     list_move_all(mountsOf(ns), head);
     mutex_unlock(tableLock);
-    kfree(ns as *mut void);
 
     // Newest first: a mount nested inside another holds a vnode of the one below it, so the outer one is only
     // releasable once the inner one is gone.
@@ -306,16 +477,20 @@ unsafe fn put(ns: *mut mount_ns) {
         let r = refOfNsLink(node);
         let mnt = Ptr.toBorrow(r as *mount_ns_ref).mnt;
         mutex_lock(tableLock);
-        let orphaned = nsDrop(r);
+        var at = 0 as *mut vnode;
+        let orphaned = drop_(r, borrow mut at as *mut *mut vnode);
         if (orphaned) {
-            // Unreachable from here on: off the mount table and off the directory it covered, before the lock is
-            // dropped.
-            vfs_mount_detach(mnt);
+            // Unreachable from here on: off what it covered, and off the mount table before the lock is dropped.
+            vfs_mount_unlist(mnt);
         }
         mutex_unlock(tableLock);
+        if (!at.isNull()) {
+            vnode_put(at);
+        }
         if (orphaned) {
             vfs_mount_orphaned(mnt);
         }
         node = before;
     }
+    kfree(ns as *mut void); // last: the refs name it, and a new one at its address would find them its own
 }

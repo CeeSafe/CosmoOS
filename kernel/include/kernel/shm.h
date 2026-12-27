@@ -74,4 +74,5 @@ int shm_stat_id(int shmid, const struct credentials *cred, struct shm_stat *out)
  * (cuid) or root (uid 0) may remove. 0, -EINVAL (no such id) or -EPERM. */
 int shm_rmid(int shmid, const struct credentials *cred);
 
+void shm_namespace_gone(uint32_t ns);   /* keys and ids are the caller's IPC namespace's; this one's segments go */
 #endif /* KERNEL_SHM_H */

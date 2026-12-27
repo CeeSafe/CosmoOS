@@ -12,11 +12,15 @@
 // the backing file is made before it is taken and a record freed after it is dropped, the counts wrap rather than
 // trap (as the C's), and the one broken invariant it can find -- a reference dropped below zero -- is the C's
 // KASSERT, a panic. The record is this file's own; C sees only `struct shm_segment *`, never its fields.
+//
+// Keys and ids are those of the caller's IPC namespace (process.h `ipcns`; domain.cee counts them): a segment of another
+// is not found, by either. What is left in a namespace when nobody names it any more goes with it.
 
 @header(
     "kernel/cred.h",
     "kernel/errno.h",
     "kernel/kmalloc.h",
+    "kernel/process.h",
     "kernel/shm.h",
     "kernel/types.h",
     "kernel/vfs.h",
@@ -39,6 +43,10 @@ extern "C" {
         nattch: u32;
     }
 
+    struct process {
+        ipcns: u32;
+    }
+    fn process_current() -> *mut process;
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn cred_in_group(c: *credentials, gid: u32) -> bool;
     fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
@@ -77,6 +85,7 @@ extern "C" {
 /// A segment's record.
 struct Seg {
     link: list_node; // on SEGMENTS while not removed
+    ns: u32;         // the IPC namespace it belongs to
     id: i32;
     key: i32;       // 0 for an IPC_PRIVATE (keyless) segment
     vn: *mut vnode; // the anonymous ramfs file
@@ -123,14 +132,22 @@ fn assertFailed(what: StringView) {
     KernelLog.panic(line);
 }
 
-/// The live record with id `id`, or null.
+/// The caller's IPC namespace.
+/// Safety: in thread context.
+unsafe fn callersNs() -> u32 {
+    let p = process_current();
+    return if (p.isNull()) 0 else Ptr.toBorrow(p as *process).ipcns;
+}
+
+/// The caller's live record with id `id`, or null.
 /// Safety: REGISTRY_LOCK held.
 unsafe fn findByIdLocked(id: i32) -> *mut Seg {
+    let ns = callersNs();
     let head = segments();
     var node = linkAfter(head);
     while (node != head) {
         let s = ofLink(node);
-        if (Ptr.toBorrow(s as *Seg).id == id) {
+        if (Ptr.toBorrow(s as *Seg).id == id && Ptr.toBorrow(s as *Seg).ns == ns) {
             return s;
         }
         node = linkAfter(node);
@@ -138,14 +155,15 @@ unsafe fn findByIdLocked(id: i32) -> *mut Seg {
     return 0 as *mut Seg;
 }
 
-/// The live record with key `key`, or null.
+/// The caller's live record with key `key`, or null.
 /// Safety: REGISTRY_LOCK held.
 unsafe fn findByKeyLocked(key: i32) -> *mut Seg {
+    let ns = callersNs();
     let head = segments();
     var node = linkAfter(head);
     while (node != head) {
         let s = ofLink(node);
-        if (Ptr.toBorrow(s as *Seg).key == key) {
+        if (Ptr.toBorrow(s as *Seg).key == key && Ptr.toBorrow(s as *Seg).ns == ns) {
             return s;
         }
         node = linkAfter(node);
@@ -266,6 +284,7 @@ unsafe fn get(key: i32, size: usize, shmflg: u32, cred: *credentials) -> i32 {
     }
     let r = Ptr.toBorrowMut(seg);
     List.init(borrow mut r.link as *mut list_node);
+    r.ns = callersNs();
     r.key = if (key == IPC_PRIVATE) 0 else key;
     r.vn = vn;
     r.size = truncate<usize>(rsize);
@@ -428,4 +447,32 @@ unsafe fn rmid(shmid: i32, cred: *credentials) -> i32 {
         freeSeg(dead);
     }
     return 0;
+}
+
+/// Nobody names IPC namespace `ns` any more: its segments are removed, as each would be by IPC_RMID.
+/// Safety: the caller may sleep.
+@export("shm_namespace_gone")
+unsafe fn namespaceGone(ns: u32) {
+    let head = segments();
+    var more = true;
+    while (more) {
+        more = false;
+        let s = spin_lock_irqsave(registryLock());
+        var node = linkAfter(head);
+        while (node != head && Ptr.toBorrow(ofLink(node) as *Seg).ns != ns) {
+            node = linkAfter(node);
+        }
+        var dead = 0 as *mut Seg;
+        if (node != head) {
+            more = true;
+            let r = Ptr.toBorrowMut(ofLink(node));
+            List.remove(node);
+            r.removed = true;
+            dead = unrefLocked(ofLink(node));
+        }
+        spin_unlock_irqrestore(registryLock(), s);
+        if (!dead.isNull()) {
+            freeSeg(dead);
+        }
+    }
 }

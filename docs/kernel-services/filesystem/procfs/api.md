@@ -32,6 +32,8 @@ off one.
 | `/proc/<pid>/task` | dir, the process's own | a directory for each of its threads, by the number `gettid` gives |
 | `/proc/<pid>/task/<tid>` | dir, the process's own | what `/proc/<pid>` has but `task`; `stat`, `status` and `comm` are the thread's (its number as the pid, its name, state, processor and CPU time, `-1` where `stat` has the signal of a process's end), and `mem` asks whether that thread is stopped |
 | `/proc/<pid>/mounts` | file, 0444 | as `/proc/mounts`, for the reader |
+| `/proc/<pid>/mountinfo` | file, 0444 | Linux's `mountinfo` of the mounts the reader's namespace sees: the mount's number and that of the one it is on, `0:N`, what of its filesystem it shows (`/`, but for a bind), its path, what is refused through it, `-`, type, source, `rw` or `ro` |
+| `/proc/<pid>/ns` | dir, the process's own | a link for each of its namespaces, `cgroup`, `ipc`, `mnt`, `net`, `pid`, `pid_for_children`, `user` and `uts`: it reads `uts:[NUMBER]` and leads to a file that holds the namespace |
 | `/proc/meminfo` | file, 0444 | `MemTotal`, `MemFree`, `MemAvailable` (= MemFree), `Buffers` (0), `Cached` (the page cache), `SwapTotal` and `SwapFree` (the disks swapped to, [memory](../../../kernel/memory/design.md), section 10), `SReclaimable` (0), in kB |
 | `/proc/partitions` | file, 0444 | Linux's header, then a line per disk and partition: 259, the minor number its file in `/dev` has, its size in KiB, its name |
 | `/proc/swaps` | file, 0444 | Linux's header, then a line per disk or partition swapped to: its `/dev` name, `partition`, its size and what is used of it in kB, and the priority Linux gives by the order they were named (-2, -3), which is only the order here |

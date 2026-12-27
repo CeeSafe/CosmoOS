@@ -123,6 +123,11 @@ extern "C" {
     const ENAMETOOLONG: i32 = 36;
 
     fn process_current() -> *mut process;
+    fn domain_sees(viewer: u32, id: u32) -> bool;
+    fn pid_meant(number: u32) -> u32;
+    fn pid_own(number: u32) -> u32;
+    fn pid_shown(pid: u32) -> u32;
+    fn process_number_in(viewer: u32, p: *process) -> u32;
     fn process_lookup(pid: u32) -> *mut process;
     fn process_put(p: *mut process);
     fn process_group_next(pgid: u32, after: u32) -> *mut process;
@@ -404,7 +409,7 @@ unsafe fn spawnWith(rp: *Spawn, sc: *mut u8, cred: *process_spawn_cred) -> i64 {
         (r.flags & COSMO_SPAWN_NEWUTSNS) != 0,
         if ((r.flags & COSMO_SPAWN_SETCRED) != 0) cred else 0 as *process_spawn_cred,
         (r.flags & COSMO_SPAWN_SETPGID) != 0,
-        r.pgid,
+        pid_meant(r.pgid),
         (r.flags & COSMO_SPAWN_SETSID) != 0,
         (r.flags & COSMO_SPAWN_FOREGROUND) != 0,
         if ((r.flags & COSMO_SPAWN_DROPPRIV) != 0) r.privDrop else 0,
@@ -518,7 +523,7 @@ unsafe fn wait(a: *mut syscall_args) -> i64 {
     var who = [0u32; 2]; // the child's pid and real uid
     var status: i32 = 0;
     let rc = process_wait_child(
-        pid,
+        if (pid < 0) pid else truncate<i32>(pid_meant(truncate<u32>(pid))),
         wf,
         borrow mut who as *mut [u32; 2] as *mut u32,
         borrow mut status as *mut i32,
@@ -527,7 +532,7 @@ unsafe fn wait(a: *mut syscall_args) -> i64 {
     if (rc != 0) {
         return rc as i64;
     }
-    let got = who[0];
+    let got = pid_shown(who[0]);
     if (got != 0 && arg(a, 1) != 0 && copy_to_user(arg(a, 1), borrow status as *i32 as *void, 4) != 0) {
         return -EFAULT as i64;
     }
@@ -546,7 +551,7 @@ unsafe fn killOne(target: *mut process, sig: i32) -> i32 {
     // A process outside domain 0 cannot reach another domain, and is told the target does not exist rather than that
     // it may not touch it: -EPERM would confirm the pid is in use, which is the one thing the domain is meant not to
     // tell it.
-    if (c.domain != 0 && Ptr.toBorrow(target as *process).domain != c.domain) {
+    if (!domain_sees(c.domain, Ptr.toBorrow(target as *process).domain)) {
         return -ESRCH;
     }
     if (!process_may_signal(cur as *process, target as *process, sig)) {
@@ -563,7 +568,7 @@ unsafe fn killOne(target: *mut process, sig: i32) -> i32 {
         source: SIGSRC_USER,
         faultAddr: 0,
         code: 0,
-        senderPid: c.pid,
+        senderPid: process_number_in(Ptr.toBorrow(target as *process).domain, cur as *process),
         senderUid: c.cred.ruid,
         status: 0,
     };
@@ -615,11 +620,11 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
                 return rc as i64;
             }
         } else {
-            pgid = truncate<u32>(0 - pid as i64);
+            pgid = pid_meant(truncate<u32>(0 - pid as i64));
         }
         return killGroup(pgid, sig);
     }
-    let target = process_lookup(argU32(a, 0));
+    let target = process_lookup(pid_meant(argU32(a, 0)));
     if (target.isNull()) {
         return -ESRCH as i64;
     }
@@ -636,7 +641,7 @@ unsafe fn kill(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("sys_thread_kill")
 unsafe fn threadKill(a: *mut syscall_args) -> i64 {
-    let tid = argU32(a, 0);
+    let tid = pid_meant(argU32(a, 0));
     let sig = arg32(a, 1);
     if (sig < 0 || sig >= COSMO_NSIG) {
         return -EINVAL as i64;
@@ -655,7 +660,7 @@ unsafe fn threadKill(a: *mut syscall_args) -> i64 {
         source: SIGSRC_TKILL,
         faultAddr: 0,
         code: 0,
-        senderPid: c.pid,
+        senderPid: pid_own(c.pid),
         senderUid: c.cred.ruid,
         status: 0,
     };
@@ -812,18 +817,7 @@ unsafe fn getppid(a: *mut syscall_args) -> i64 {
     // The process that started a domain has a parent outside it. Naming that pid would leak one number out of the very
     // thing the domain hides, so it reports no parent -- which is also what a process at the top of a tree
     // conventionally reports.
-    let ppid = cur.parent_pid;
-    if (ppid != 0) {
-        let parent = process_lookup(ppid);
-        if (!parent.isNull()) {
-            let outside = cur.domain != 0 && Ptr.toBorrow(parent as *process).domain != cur.domain;
-            process_put(parent);
-            if (outside) {
-                return 0;
-            }
-        }
-    }
-    return cur.parent_pid as i64;
+    return pid_shown(cur.parent_pid) as i64;
 }
 
 /// Safety: the dispatcher's.

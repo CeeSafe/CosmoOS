@@ -27,6 +27,7 @@
 #define VNODE_HASH 64
 
 struct blkdev;
+struct mount_ns;
 struct mount;
 struct vnode;
 
@@ -123,6 +124,8 @@ struct vnode_ops {
      * times, under vn->lock; a filesystem that stores them takes the new
      * values. Without it the change lives in the vnode (ramfs). */
     int (*setattr)(struct vnode *vn);
+    /* A link's: what it leads to itself, referenced, for one that is more than a name (/proc's); 1: readlink's text. */
+    int (*follow)(struct vnode *link, struct vnode **out);
 };
 
 #define VNODE_PINNED (1u << 0)   /* the filesystem holds a reference while linked */
@@ -145,14 +148,13 @@ struct vnode {
     void *fs_priv;
     struct pagecache pc;
     struct mutex lock;
-    /* The mounts covering this directory, at most one per mount
-     * namespace, protected by this vnode's lock. A list rather than a
-     * pointer because a directory can be a mountpoint in one namespace
-     * and an ordinary directory in another
+    /* The mounts on this directory or file, as struct mount_ns_ref, at
+     * most one per mount namespace, under this vnode's lock
      * (docs/kernel-services/vfs/design.md, "Mounts and namespaces"). */
     struct list_node covers;
     struct list_node hash_link;
     unsigned flags;
+    struct vnode *real;           /* a bind's: the file it stands for, which alone holds what is above (vnode_real) */
 };
 
 struct cosmofs_check_report;
@@ -231,24 +233,24 @@ struct fs_type {
 #define MOUNT_GROW (1u << 4)             /* cosmofs: the pool's last member grows to its device (COSMO_MOUNT_GROW) */
 #define MOUNT_NOBUDGET (1u << 5)         /* ramfs: no page budget (COSMO_MOUNT_NOBUDGET; guest memory, VM4) */
 
+/* What is refused through one mount in one namespace, whatever the filesystem allows (with MOUNT_RDONLY): the VFS's own,
+ * and never the filesystem's to see. NOSUID and NODEV, too, are what Linux programs ask for and read back. */
+#define MOUNT_NOSUID (1u << 8)
+#define MOUNT_NODEV (1u << 9)
+#define MOUNT_NOEXEC (1u << 10)
+#define MOUNT_OPTS (MOUNT_RDONLY | MOUNT_NOSUID | MOUNT_NODEV | MOUNT_NOEXEC)
+#define MOUNT_STACK (1u << 11)           /* vfs_mount_at: on what is a mount's root already, too */
+
 #define MOUNT_HELD_MAX 12                /* devices a mount holds beyond its own (a pool: copies and spares) */
 #define MOUNT_STATE_DEGRADED (1u << 0)   /* a mirrored pool runs without one of its copies: /proc/mounts says so */
 
 struct mount {
     struct kobject obj;
-    /*
-     * The mount's name, for anything that acts on one mount rather than
-     * on a path (docs/audit/next-subsystem-fsctl.md). Never reused: a
-     * counter and not an index, so an operator holding a stale id
-     * commands nothing rather than a filesystem they never listed. It
-     * is the same number in every namespace that can see the mount, and
-     * the path is not -- which is the whole reason it exists.
-     */
+    /* The mount's name, for what acts on one mount and not on a path, which differs between namespaces
+     * (docs/audit/next-subsystem-fsctl.md). Never reused, so a stale one names nothing. */
     uint64_t id;
     struct fs_type *fs;
     struct vnode *root;
-    struct vnode *mountpoint;
-    struct mount *parent;
     struct blkdev *bdev;
     void *fs_priv;
     unsigned flags;
@@ -256,50 +258,41 @@ struct mount {
      * its locks (the mount listing): atomics only. */
     uint32_t state;
     struct list_node vnodes[VNODE_HASH];
-    spinlock_t lock;          /* the vnode hash and nr_vnodes only: a leaf below every mutex */
+    spinlock_t lock;          /* the vnode hash, nr_vnodes and ns_refs: a leaf below every mutex */
     struct mutex rename_lock; /* serialises renames on this mount; keeps the ancestry stable */
+    uint64_t moves;           /* under it: two more for a directory taken to another parent, odd meanwhile (bind.cee) */
     struct mutex sync_lock;   /* fs->sync against fs->unmount */
     struct list_node link;
-    struct list_node cover_link;   /* on its mountpoint's `covers` list */
     /* On the device claims (vfs_mount.cee, g_claims) while `bdev` is this
      * mount's: from before fs->mount reads it until after fs->unmount
      * has finished with it (V38; found in S6's review). */
     struct list_node claim_link;
     /* The other devices the filesystem holds besides `bdev` (a pool's
-     * other copies and spares: CFS-5), referenced; on the claims with
-     * it. Set by the filesystem (vfs_mount_set_held) under g_claim_lock. */
+     * other copies and spares: CFS-5), on the claims with it, referenced. Set by vfs_mount_set_held under g_claim_lock. */
     struct blkdev *held[MOUNT_HELD_MAX];
     unsigned nheld;
-    /* The namespaces that can see this mount, as struct mount_ns_ref.
-     * Under the mountpoint's lock, the same lock as cover_link: where a
-     * mount is attached and who can see it are one question, and a
-     * walker holding that lock must be able to ask both without taking
-     * g_mounts_lock inside a vnode lock. The root mount is not on this
-     * machinery at all -- every namespace has it. */
+    uint32_t left;            /* under `lock`: what namespaces that have let go of it refused through it (mountns.cee) */
+    /* The namespaces that can see this mount and where, as struct
+     * mount_ns_ref, under `lock`. The system's root needs none: a
+     * namespace whose root is no other has it. */
     struct list_node ns_refs;
     unsigned nr_vnodes;
     uint64_t next_ino;        /* for filesystems that number in memory */
     uint64_t cache_pages;     /* pages the page cache holds for this mount (atomic) */
     uint64_t cache_dirty;     /* of which dirty (atomic); a filesystem's writeback threshold */
     uint64_t cache_limit_pages;   /* a miss beyond this is -ENOSPC; 0: no budget (docs/kernel/security/design.md §3) */
-    /*
-     * Maintenance passes running against this mount right now
-     * (docs/audit/next-subsystem-fsctl.md). Written under g_mounts_lock,
-     * read atomically by the drain below with that lock dropped. An
-     * unmount sets `unmounting`, which stops a new pass from starting,
-     * and then waits on `passes_quiet` for this to reach zero: a pass
-     * walks the filesystem's buffers and tearing them down under it is
-     * a crash rather than a wrong answer.
-     */
+    /* Maintenance passes running on this mount now (docs/audit/next-subsystem-fsctl.md): written under g_mounts_lock,
+     * read atomically by an unmount, which stops new ones with `unmounting` and waits on `passes_quiet` for zero. */
     uint64_t passes_running;
     struct waitqueue passes_quiet;
-    bool unmounting;          /* set under mountpoint->lock while vfs_umount decides */
+    bool unmounting;          /* set under what it covers' lock while vfs_umount decides */
     bool unmounted;           /* set under sync_lock once fs->unmount ran */
 };
 
 struct file {
     struct kobject obj;
-    struct vnode *vn;
+    struct vnode *vn;         /* the real file; a directory's is as the walk found it, a bind's too */
+    struct vnode *via;        /* the bind's vnode it was opened through, referenced, or NULL */
     uint64_t pos;
     unsigned flags;           /* O_*, including O_NONBLOCK as given at open */
     struct mutex lock;
@@ -343,18 +336,11 @@ int vfs_mount_internal(const char *fsname, struct mount **out);
  */
 int vfs_mount_detached(struct fs_type *fs, struct blkdev *bdev, unsigned flags, struct mount **out);
 int vfs_mount_detached_release(struct mount *mnt, bool commit);
-/*
- * Make the mount whose root `path` names the root of every namespace
- * (roadmap M2; docs/kernel-services/vfs/design.md, "Switching the root").
- * It must be mounted on a directory of the current root. Every other
- * mount on the old root sits at its top level ("/proc", "/dev") and moves
- * to the same name in the new root, which must be a free directory; a
- * mount anywhere else refuses the switch (-EBUSY) before anything
- * changes. The caller -- init, alone -- is responsible for there being
- * no other process. On success *old_out is the old root, detached and
- * reachable from nowhere; the caller moves its own directory off it and
- * then hands it to vfs_release_old_root.
- */
+/* Make the mount whose root `path` names, on a directory of the current root, the root of every namespace that has none
+ * of its own (docs/kernel-services/vfs/design.md, "Switching the root"). The old root's other mounts sit at its top
+ * level and move to the same names in the new one, or -EBUSY before anything changes. The caller -- init, alone --
+ * answers for there being no other process, and hands *old_out, which nothing reaches, to vfs_release_old_root once its
+ * own directory is off it. */
 int vfs_switch_root(struct vnode *start, const char *path, struct mount **old_out);
 /* Release a root vfs_switch_root detached: its contents go. -EBUSY,
  * with the mount kept, while any of its vnodes is still referenced. */
@@ -362,18 +348,9 @@ int vfs_release_old_root(struct mount *old);
 int vfs_register_fs(struct fs_type *fs);
 struct fs_type *vfs_find_fs(const char *name);
 struct vnode *vfs_root(void);                  /* referenced */
-/*
- * The root the calling process sees, referenced. Every absolute path
- * starts here and ".." stops here, so a process given a root below the
- * global one cannot name anything outside it -- filesystem isolation,
- * the first of the container primitives that needs more than a handle
- * (docs/kernel/process/design.md, "Per-process roots").
- *
- * Supplied by the process layer, the way cred_current supplies
- * credentials: the VFS asks for the caller's context rather than having
- * it threaded through every entry point. Falls back to the global root
- * for kernel threads and before there are processes.
- */
+/* The root the calling process sees, referenced: every absolute path starts here and ".." stops here
+ * (docs/kernel/security/design.md, "Per-process roots"). The process layer supplies it, as cred_current does
+ * credentials; its namespace's for a kernel thread and before there are processes. */
 struct vnode *vfs_current_root(void);
 
 /* Mount `fsname` (backed by bdev or NULL) on the directory `path`.
@@ -385,6 +362,7 @@ int vfs_mount(const char *path, const char *fsname, struct blkdev *bdev, unsigne
  * and leaves the mount in place. VFS_UMOUNT_FORCE skips the commit and
  * drops whatever transaction is open (recovery from an abandoned one). */
 #define VFS_UMOUNT_FORCE (1u << 0)
+#define VFS_UMOUNT_DETACH (1u << 1)   /* off this namespace now, with all that is on it; torn down when nothing uses it */
 int vfs_umount2(const char *path, unsigned flags);
 /* vfs_mount / vfs_umount2 with `path` resolved from `start` (NULL: the
  * caller's root), as every other entry point resolves its path. The
@@ -392,8 +370,24 @@ int vfs_umount2(const char *path, unsigned flags);
  * name (`startname`), so the mount records the name the walk reached (P32)
  * -- what /proc/mounts and fsctl list show -- not a relative spelling. */
 int vfs_mount_at(struct vnode *start, const char *startname, const char *path, const char *fsname,
-                 struct blkdev *bdev, unsigned flags);
+                 struct blkdev *bdev, unsigned flags, struct vnode **root);   /* the new root, referenced; NULL: no */
 int vfs_umount_at(struct vnode *start, const char *path, unsigned flags);
+/* The caller's namespace's own view (docs/kernel-services/vfs/design.md, "Binds" and "A namespace's own root"); paths
+ * as vfs_mount_at's. `src`, a directory or a file, mounted again on `dst`, with every mount below it when `all`; a mount
+ * moved; what is refused through one (MOUNT_OPTS); and the mount at `new_root` made the root, the old one on `put_old`. */
+int vfs_bind_at(struct vnode *start, const char *startname, const char *src, const char *dst, unsigned opts, bool all);
+int vfs_mount_move(struct vnode *start, const char *startname, const char *from, const char *to);
+int vfs_remount_at(struct vnode *start, const char *path, unsigned opts);
+int vfs_pivot_root(struct vnode *start, const char *startname, const char *new_root, const char *put_old);
+/* What is refused through `mnt` here, a read-only filesystem's refusal with it; and whether `vn` may not be changed. */
+unsigned vfs_mount_opts(struct mount *mnt);
+bool vfs_sealed(struct vnode *vn);
+/* The file a vnode from a walk stands for (itself, but for a bind's), borrowed; and a reference on the one made one on
+ * the other. Every use of a file's content or attributes is of that one. */
+struct vnode *vnode_real(struct vnode *vn);
+void vnode_settle(struct vnode **vnp);
+/* The vnode `f` was opened as, borrowed: what a change of its mode or owner is asked of. */
+struct vnode *file_named(struct file *f);
 static inline int vfs_umount(const char *path) { return vfs_umount2(path, 0); }
 int vfs_sync(void);
 
@@ -538,10 +532,10 @@ int vfs_stat(struct vnode *start, const char *path, struct cosmo_stat *st);
 /* statfs(2): about the filesystem `path` (or the held vnode `vn`) is on. */
 int vfs_statfs(struct vnode *start, const char *path, struct vfs_statfs *out);
 int vnode_statfs(struct vnode *vn, struct vfs_statfs *out);
-/* /proc/mounts: one Linux-format line per mount the caller's namespace
- * sees, the root first ("<source> <path> <fstype> <rw|ro> 0 0"), into
- * `out`; returns the length, cut at a whole line short of `n`. */
-int vfs_mounts_render(char *out, size_t n);
+/* /proc/mounts, or with `info` /proc/PID/mountinfo: one Linux-format line per mount of `ns` (NULL: the caller's), the
+ * root first, into `out`; returns the length, cut at a whole line short of `n`. No lock taken blocks. */
+int vfs_mounts_render(struct mount_ns *ns, bool info, char *out, size_t n);
+const char *vfs_bind_source(struct mount *mnt);   /* what of its filesystem a mount shows: "/", but for a bind */
 /* stat without following a link named by the last component. */
 int vfs_lstat(struct vnode *start, const char *path, struct cosmo_stat *st);
 /* Create `path` as a symbolic link to `target`. -EEXIST, -EPERM where

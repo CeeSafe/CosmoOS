@@ -86,7 +86,11 @@ allocator fails part-way through the copy, references taken and dropped until a 
 only it could see with it, visibility asked of every pair, and the current namespace with and without a process.
 Every lock, detach, orphaning and result, and each namespace's view and each mount's viewers in order, are in the
 digest; the test checks the lock order and that every reference is freed. Every line runs; clang and gcc give the
-same digest, for the C and for the port.
+same digest, for the C and for the port. A mount's place is each
+namespace's own since binds: the histories move mounts and change what is refused through them in one namespace, and
+ask the others. `test_vfs.c` has binds, detached mounts and `pivot_root` with the real namespaces: a directory seen
+twice with a mount on one of the two, a directory renamed out of a bind and `..` from it, a tree bound inside itself,
+a read-only bind of a writable file, and a namespace whose root is a bind while the machine's stays.
 
 `tests/host/test_blkctl.c` holds `/dev/blkctl` (`blkctl.cee`, roadmap 2.0 SA7) to a digest recorded from the C over
 random sessions: files opened with and without the privilege and while the allocator fails; commands of every op,

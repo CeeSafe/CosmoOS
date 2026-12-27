@@ -1115,10 +1115,12 @@ static void mount_tests(void)
     /* MS_RDONLY, with BusyBox's MS_SILENT and the old magic. */
     CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 0xc0ed0000L | 32768 | 1, 0) == 0, 0);
     CHECKV(sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxmnt/f", LX_O_WRONLY | LX_O_CREAT, 0644) == -30, 0);   /* EROFS */
-    CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 2) == -22, 0);   /* MNT_DETACH */
+    CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 16) == -22, 0);  /* no flag of Linux's */
     CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 1) == 0, 0);     /* MNT_FORCE */
+    CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 2) == -22, 0);   /* MNT_DETACH: nothing is mounted there */
     CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 32, 0) == -22, 0);           /* MS_REMOUNT */
-    CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 2, 0) == -22, 0);            /* MS_NOSUID */
+    CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 2, 0) == 0, 0);              /* MS_NOSUID */
+    CHECKV(sc2(LX_umount2, "/tmp/lxmnt", 2) == 0, 0);     /* MNT_DETACH */
     CHECKV(sc5(LX_mount, "none", "/tmp/lxmnt", "ramfs", 0, "size=1m") == -22, 0);    /* options */
     CHECKV(sc5(LX_mount, "/dev/nosuch", "/tmp/lxmnt", "cosmofs", 0, 0) == -2, 0);    /* no such device */
     CHECKV(sc5(LX_mount, "/tmp/x", "/tmp/lxmnt", "ramfs", 0, 0) == -2, 0);          /* not under /dev */

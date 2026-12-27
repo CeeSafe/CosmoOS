@@ -21,29 +21,27 @@
 struct mount;
 
 /*
- * One (mount, namespace) pair: the mount can be seen in the namespace.
- * On two lists at once -- the mount's `ns_refs` and the namespace's
- * `mounts` -- because both directions are walked: a walker asks a mount
- * whether it is visible, and a dying namespace asks itself what it can
- * see.
+ * One mount in one namespace, and where it is attached there: each
+ * namespace has its own, so that a mount can be moved, or made the root,
+ * in one of them and stay where it was in the others. On three lists,
+ * because each is walked: the mount's, the namespace's and that of the
+ * directory it covers.
  */
 struct mount_ns_ref {
     struct mount *mnt;
     struct mount_ns *ns;
+    struct vnode *at;            /* what it covers, referenced; NULL: it is the namespace's root, or an old root off the tree */
     /*
      * Where this namespace holds this mount. Recorded rather than
-     * derived, because nothing in this tree can derive it: getcwd
-     * returns a string the process remembers, not a path walked back up
-     * from a vnode, and a mount has no single path anyway -- that is the
-     * reason mounts have ids (docs/audit/next-subsystem-fsctl.md).
-     *
-     * It is the path as of the moment the namespace gained the mount. A
-     * later rename of an ancestor does not update it, exactly as it does
-     * not update a remembered cwd. A label for a human; the id is what a
+     * derived: a path as of the moment the namespace gained the mount,
+     * which a later rename of an ancestor does not update, as it does not
+     * update a remembered cwd. A label for a human; the id is what a
      * command names.
      */
     char path[VFS_PATH_MAX];
-    struct list_node mnt_link;   /* on mount->ns_refs, under the mountpoint's lock */
+    uint32_t opts;               /* MOUNT_RDONLY, MOUNT_NOEXEC...: what is refused through it here. Under the mount's `lock` */
+    struct list_node mnt_link;   /* on mount->ns_refs, under the mount's `lock`, which `at` is read under */
+    struct list_node cover_link; /* on at->covers, under at's lock */
     /* On mount_ns->mounts, under g_mounts_lock, and also under
      * g_mount_list_lock while the namespace is visible (vfs_internal.h). */
     struct list_node ns_link;
@@ -55,6 +53,8 @@ struct mount_ns {
      * because a child inherits its parent's namespace while the
      * parent's spinlock is held and a mutex may not be taken there. */
     uint32_t refs;
+    uint32_t root_opts;          /* as mount_ns_ref's, for the system's root, which has none */
+    struct mount *root;          /* pivot_root's; NULL: the system's (g_root_mount). Under both list locks */
     struct list_node mounts;     /* struct mount_ns_ref, oldest first */
 };
 
@@ -84,8 +84,10 @@ struct mount_ns *mountns_get(struct mount_ns *ns);
  */
 void mountns_put(struct mount_ns *ns);
 
-/* Whether `ns` can see `mnt`. The caller holds mnt->mountpoint->lock;
- * the root mount is visible everywhere and answers true without it. */
-bool mountns_sees(const struct mount_ns *ns, const struct mount *mnt);
+/* Whether `ns` can see `mnt`; its root answers true without a ref. */
+bool mountns_sees(struct mount_ns *ns, struct mount *mnt);
+
+/* The mount that is `ns`'s root. */
+struct mount *mountns_root(const struct mount_ns *ns);
 
 #endif /* KERNEL_MOUNTNS_H */

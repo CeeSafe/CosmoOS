@@ -8,6 +8,7 @@
  * same points), or ignore. Every set is under the process lock.
  */
 
+#include <kernel/domain_types.h>
 #include <kernel/errno.h>
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
@@ -130,7 +131,7 @@ static void recheck_defaults_locked(struct process *p, struct thread *t)
         const struct sigaction_k *a = action_locked(p, sig);
         if (a->handler == SIG_DFL && !signal_default_is_ignore(sig) && !signal_default_is_stop(sig)) {
             p->sig_shared_pending &= ~SIGMASK(sig);
-            if (p->state == PROCESS_RUNNING)
+            if (p->state == PROCESS_RUNNING && !domain_spares(p, &p->sig_shared_info[sig - 1]))
                 process_doom_locked(p, sig);
         }
     }
@@ -314,7 +315,7 @@ static void stop_locked(struct process *p, int sig)
 
 bool signal_route_locked(struct process *p, struct thread *t, int sig, const struct signal_info *info, bool *woke_stopped)
 {
-    if (p->state != PROCESS_RUNNING)
+    if (p->state != PROCESS_RUNNING || ((sig == SIGKILL || sig == SIGSTOP) && domain_spares(p, info)))
         return true;
     if (sig == SIGKILL) {
         /* A stopped process is still killable, and needs nothing extra
@@ -349,7 +350,7 @@ bool signal_route_locked(struct process *p, struct thread *t, int sig, const str
     if (trace_wants(p, t))
         goto queue;   /* its tracer sees it first, whatever its action (signal_deliver) */
     const struct sigaction_k *a = action_locked(p, sig);
-    if (a->handler == SIG_IGN || (a->handler == SIG_DFL && signal_default_is_ignore(sig))) {
+    if (a->handler == SIG_IGN || (a->handler == SIG_DFL && (signal_default_is_ignore(sig) || domain_spares(p, info)))) {
         /*
          * An ignored signal is discarded -- unless it is blocked, in which
          * case Linux keeps it pending (so sigwait/rt_sigpending, and a
@@ -582,7 +583,8 @@ static void deliver(struct thread *t, struct process *p, void *frame, bool is_sy
             if (sig != 0)
                 signal_get_action(p, sig, &act);
         }
-        if (ignored || act.handler == SIG_IGN || (act.handler == SIG_DFL && signal_default_is_ignore(sig))) {
+        if (ignored || act.handler == SIG_IGN ||
+            (act.handler == SIG_DFL && (signal_default_is_ignore(sig) || domain_spares(p, &info)))) {
             if (t->trace > 1)
                 restart_interrupted(t, frame, is_syscall);
             continue;

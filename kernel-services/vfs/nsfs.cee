@@ -1,0 +1,298 @@
+// nsfs.cee - A process's namespaces as files: what /proc/PID/ns names (docs/kernel-services/vfs/design.md,
+// "Namespaces as files"), in CeeSafe. Its C interface is generated from its exports:
+// kernel/include/kernel/nsfs_types.h.
+//
+// Such a file holds its namespace: it exists for as long as the file is open, or mounted on a name of its own, whether
+// or not a process is in it. That is how a container's network has a name before the container starts, and how a second
+// program joins one that runs (setns, lxns.cee). There is nothing in the file. Two are the same namespace when their
+// device and their inode number are, which is how Linux's programs tell; the numbers of the machine's own are Linux's.
+//
+// The files are on a mount of their own that no process sees. Every open makes a vnode of its own, which is not hashed,
+// since all that one has is what it holds.
+
+@header(
+    "kernel/domain_types.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mountns.h", "kernel/process.h",
+    "kernel/spinlock.h", "kernel/string.h", "kernel/utsns.h", "kernel/vfs.h",
+)
+extern "C" {
+    struct blkdev;
+    struct mount_ns {
+        id: u64;
+    }
+    struct uts_ns {
+        id: u32;
+    }
+    struct process {
+        lock: spinlock_t;
+        mntns: *mut mount_ns;
+        utsns: *mut uts_ns;
+        domain: u32;
+        child_domain: u32;
+        ipcns: u32;
+    }
+    struct vnode_ops {
+        evict: extern "C" fn(*mut vnode);
+    }
+    struct fs_type {
+        name: *CChar;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+    }
+    struct mount {
+        root: *mut vnode;
+    }
+    struct vnode {
+        real: *mut vnode;
+        mode: u32;
+        nlink: u32;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+    }
+    @cvalue("offsetof(struct vnode, type) == 56 && sizeof(((struct vnode *)0)->type) == 4")
+    const VNODE_TYPE_AT_56: bool = true;
+    const VNODE_REG: u32 = 1;
+    const VNODE_DIR: u32 = 2;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENOENT")
+    const ENOENT: i32 = 2;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn mountns_initial() -> *mut mount_ns;
+    fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
+    fn mountns_put(ns: *mut mount_ns);
+    fn utsns_initial() -> *mut uts_ns;
+    fn utsns_get(ns: *mut uts_ns) -> *mut uts_ns;
+    fn utsns_put(ns: *mut uts_ns);
+    fn domain_get(id: u32) -> u32;
+    fn domain_put(id: u32);
+    fn vfs_register_fs(fs: *mut fs_type) -> i32;
+    fn vfs_mount_internal(name: *CChar, out: *mut *mut mount) -> i32;
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+}
+
+/// What a namespace is of: Linux's CLONE_NEW* bits, which setns takes too.
+@export("NSFS_MNT")
+const MNT: u32 = 0x00020000;
+@export("NSFS_CGROUP")
+const CGROUP: u32 = 0x02000000;
+@export("NSFS_UTS")
+const UTS: u32 = 0x04000000;
+@export("NSFS_IPC")
+const IPC: u32 = 0x08000000;
+@export("NSFS_USER")
+const USER: u32 = 0x10000000;
+@export("NSFS_PID")
+const PID: u32 = 0x20000000;
+@export("NSFS_NET")
+const NET: u32 = 0x40000000;
+
+/// One namespace, and a reference on it. `ptr` is a mount or a uts namespace; `id` a process domain, or the number of an
+/// IPC namespace, which is one too. The machine has one user, one cgroup and one network namespace, with neither.
+struct Ns {
+    kind: u32;
+    id: u32;
+    ptr: *mut void;
+}
+
+struct Name {
+    kind: u32;
+    first: u64; // the machine's own's inode number
+}
+
+const TEXTS: [StringView; 8] = [
+    "cgroup\0", "ipc\0", "mnt\0", "net\0", "pid\0", "pid_for_children\0", "user\0", "uts\0",
+];
+/// The names in /proc/PID/ns, in order, what each is of. pid_for_children is where the process's children start.
+const NAMES: [Name; 8] = [
+    Name { kind: CGROUP, first: 0xEFFFFFFB },
+    Name { kind: IPC, first: 0xEFFFFFFF },
+    Name { kind: MNT, first: 0xF0000000 },
+    Name { kind: NET, first: 0xF0000001 },
+    Name { kind: PID, first: 0xEFFFFFFC },
+    Name { kind: PID, first: 0xEFFFFFFC },
+    Name { kind: USER, first: 0xEFFFFFFD },
+    Name { kind: UTS, first: 0xEFFFFFFE },
+];
+const CHILDREN: u32 = 5;
+/// The others' numbers start here, eight to a count, so that no two kinds share one.
+const NUMBERS: u64 = 0xF0000010;
+
+static mut OPS: vnode_ops = vnode_ops { evict: evict };
+static mut NO_OPS: vnode_ops = vnode_ops {};
+static mut FS: fs_type = fs_type {
+    name: "nsfs\0".ptr as *CChar, magic: 0x6e736673, mount: mountFs, unmount: unmountFs,
+};
+static mut MOUNT: *mut mount = 0 as *mut mount;
+
+/// Safety: `vn` is a fresh vnode.
+unsafe fn typeOf(vn: *mut vnode) -> *mut u32 => (vn as *mut u8).add(56) as *mut u32;
+
+/// The one mount, made at boot: a program cannot mount another.
+/// Safety: `mnt` is a mount being made.
+@callback
+unsafe fn mountFs(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 {
+    if (!MOUNT.isNull()) {
+        return -EINVAL;
+    }
+    let root = vnode_alloc(mnt, 1);
+    if (root.isNull()) {
+        return -ENOMEM;
+    }
+    typeOf(root).write(VNODE_DIR);
+    let r = Ptr.toBorrowMut(root);
+    r.ops = borrow mut NO_OPS as *mut vnode_ops as *vnode_ops;
+    let m = Ptr.toBorrowMut(mnt);
+    m.root = root;
+    return 0;
+}
+
+/// Safety: never called.
+@callback
+unsafe fn unmountFs(mnt: *mut mount) -> i32 => 0;
+
+/// Safety: called once, at boot, with the VFS up.
+@export("nsfs_init")
+unsafe fn init() -> i32 {
+    let rc = vfs_register_fs(borrow mut FS as *mut fs_type);
+    return if (rc != 0) rc else vfs_mount_internal("nsfs\0".ptr as *CChar, borrow mut MOUNT as *mut *mut mount);
+}
+
+/// How many names there are, and name `i`.
+@export("nsfs_count")
+fn count() -> u32 => 8;
+
+/// Safety: `out` holds 20 bytes; `i` is below nsfs_count().
+@export("nsfs_name")
+unsafe fn name(i: u32, out: *mut CChar) -> usize {
+    return strlcpy(out, TEXTS[i as usize].ptr as *CChar, 20);
+}
+
+/// `ns`, with one more reference on it.
+/// Safety: the namespace is held, by a reference or by the lock of a process that has one.
+unsafe fn hold(ns: Ns) -> Ns {
+    if (ns.kind == MNT) {
+        let _ = mountns_get(ns.ptr as *mut mount_ns);
+    } else if (ns.kind == UTS) {
+        let _ = utsns_get(ns.ptr as *mut uts_ns);
+    } else {
+        let _ = domain_get(ns.id);
+    }
+    return ns;
+}
+
+/// Safety: the caller gives up a reference; it may sleep.
+unsafe fn drop_(ns: *Ns) {
+    let n = Ptr.toBorrow(ns);
+    if (n.kind == MNT) {
+        mountns_put(n.ptr as *mut mount_ns);
+    } else if (n.kind == UTS) {
+        utsns_put(n.ptr as *mut uts_ns);
+    } else {
+        domain_put(n.id);
+    }
+}
+
+/// The namespace of `p` that name `i` is of, with a reference.
+/// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
+unsafe fn of(p: *mut process, i: u32) -> Ns {
+    let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let x = Ptr.toBorrow(p as *process);
+    let kind = NAMES[i as usize].kind;
+    var out = Ns { kind: kind, id: 0, ptr: 0 as *mut void };
+    if (kind == MNT) {
+        out.ptr = (if (x.mntns.isNull()) mountns_initial() else x.mntns) as *mut void;
+    } else if (kind == UTS) {
+        out.ptr = (if (x.utsns.isNull()) utsns_initial() else x.utsns) as *mut void;
+    } else if (kind == PID) {
+        out.id = if (i == CHILDREN) x.child_domain else x.domain;
+    } else if (kind == IPC) {
+        out.id = x.ipcns;
+    }
+    out = hold(out);
+    spin_unlock_irqrestore(lock, s);
+    return out;
+}
+
+/// Its inode number.
+/// Safety: `ns` is held.
+unsafe fn numberOf(ns: borrow Ns) -> u64 {
+    let id = if (ns.kind == MNT) Ptr.toBorrow(ns.ptr as *mount_ns).id
+        else if (ns.kind == UTS) Ptr.toBorrow(ns.ptr as *uts_ns).id as u64 else ns.id as u64;
+    for (i in 0..NAMES.length) {
+        if (NAMES[i].kind == ns.kind) {
+            return if (id == 0) NAMES[i].first else NUMBERS + id * 8 + i as u64;
+        }
+    }
+    return 0;
+}
+
+/// The number of `p`'s namespace that name `i` is of.
+/// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
+@export("nsfs_number")
+unsafe fn number(p: *mut process, i: u32) -> u64 {
+    let ns = of(p, i);
+    let n = numberOf(borrow ns);
+    drop_(borrow ns as *Ns);
+    return n;
+}
+
+/// A file that holds it.
+/// Safety: as nsfs_number; `out` is writable.
+@export("nsfs_file")
+unsafe fn fileOf(p: *mut process, i: u32, out: *mut *mut vnode) -> i32 {
+    let room = kmalloc(layoutOf<Ns>().size, 0) as *mut Ns;
+    let ns = of(p, i);
+    let vn = if (room.isNull()) 0 as *mut vnode else vnode_alloc(MOUNT, numberOf(borrow ns));
+    if (vn.isNull()) {
+        drop_(borrow ns as *Ns);
+        kfree(room as *mut void);
+        return -ENOMEM;
+    }
+    room.write(ns);
+    typeOf(vn).write(VNODE_REG);
+    let v = Ptr.toBorrowMut(vn);
+    v.mode = 0o444;
+    v.nlink = 1;
+    v.ops = borrow mut OPS as *mut vnode_ops as *vnode_ops;
+    v.fs_priv = room as *mut void;
+    out.write(vn);
+    return 0;
+}
+
+/// Safety: `vn` is one of these files, being freed.
+@callback
+unsafe fn evict(vn: *mut vnode) {
+    let ns = Ptr.toBorrow(vn as *vnode).fs_priv as *mut Ns;
+    drop_(ns as *Ns);
+    kfree(ns as *mut void);
+}
+
+/// The mount namespace that `vn` is a file of, or null: borrowed, as heldBy's.
+/// Safety: `vn` is live.
+@export("mountns_of_file")
+unsafe fn mountsOf(vn: *mut vnode) -> *mut mount_ns {
+    var held = [0u64; 3];
+    return if (heldBy(vn, borrow mut held as *mut [u64; 3] as *mut u64) && held[0] == MNT as u64)
+        held[2] as usize as *mut mount_ns else 0 as *mut mount_ns;
+}
+
+/// The namespace that `vn` is a file of, itself or as a bind, which holds it: its kind, its number and its address, or
+/// false for any other file.
+/// Safety: `vn` is live, and the namespace is used for as long as it is; `out` holds three words.
+@export("nsfs_of")
+unsafe fn heldBy(vn: *mut vnode, out: *mut u64) -> bool {
+    let real = Ptr.toBorrow(vnode_real(vn) as *vnode);
+    if (real.ops != borrow mut OPS as *mut vnode_ops as *vnode_ops) {
+        return false;
+    }
+    let ns = Ptr.toBorrow(real.fs_priv as *Ns);
+    out.write(ns.kind as u64);
+    out.add(1).write(ns.id as u64);
+    out.add(2).write(ns.ptr as usize as u64);
+    return true;
+}

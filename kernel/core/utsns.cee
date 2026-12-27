@@ -13,6 +13,7 @@ extern "C" {
     const HOST_NAME_MAX: usize = 64;
     struct uts_ns {
         refs: u32;
+        id: u32;
         lock: spinlock_t;
         name: [u8; HOST_NAME_MAX];
     }
@@ -30,12 +31,16 @@ const EINVAL: i32 = 22;
 /// The namespace the system boots in, named "cosmo".
 static mut INITIAL: uts_ns = uts_ns {
     refs: 1,
+    id: 0,
     lock: SPINLOCK_INIT("utsns\0".ptr as *CChar),
     name: [
         0x63, 0x6F, 0x73, 0x6D, 0x6F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ],
 };
+
+/// The number of the last one made (nsfs.cee shows it).
+static LAST_ID: AtomicU32 = AtomicU32.constant(0);
 
 /// A broken invariant (the C's KASSERT): the kernel stops.
 fn assertFailed(what: StringView) {
@@ -80,6 +85,7 @@ unsafe fn create(parent: *mut uts_ns, out: *mut *mut uts_ns) -> i32 {
     }
     let fresh = Ptr.toBorrowMut(ns);
     fresh.refs = 1;
+    fresh.id = LAST_ID.fetchAdd(1) + 1;
     spinlock_init(lockOf(ns), "utsns\0".ptr as *CChar);
     let _ = getHostname(parent, borrow mut Ptr.toBorrowMut(ns).name as *mut [u8; HOST_NAME_MAX] as *mut CChar,
                         HOST_NAME_MAX);

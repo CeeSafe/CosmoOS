@@ -47,6 +47,7 @@ extern "C" {
 
 // vfs_file.cee's own.
 extern "C" {
+    fn pid_shown(pid: u32) -> u32;
     fn vfs_file_lock_as(
         f: *mut file, owner: *void, pid: u32, op: u32, start: u64, length: u64, found: *mut u64,
     ) -> i32;
@@ -174,7 +175,7 @@ unsafe fn fcntlLock(h: i32, obj: *mut kobject, rights: u32, cmd: u32, user: u64)
             w[0] = there | (SEEK_SET as u64) << 16;
             w[1] = found[0];
             w[2] = found[1];
-            w[3] = if (found[3] != 0) found[3] else 0xFFFFFFFF; // an open file's lock is no process's: -1
+            w[3] = if (found[3] != 0) pid_shown(truncate<u32>(found[3])) as u64 else 0xFFFFFFFF; // an open file's lock is no process's: -1
         }
         return if (copy_to_user(user, borrow w as *[u64; 4] as *void, FLOCK_BYTES) != 0) -EFAULT as i64 else 0;
     }

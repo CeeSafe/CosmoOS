@@ -118,6 +118,12 @@ before the lock is taken and a record freed after it is dropped. The
 counts and the next id wrap, as the C's did. A reference dropped below
 zero panics with the C's assertion text.
 
+A segment belongs to an IPC namespace, and a key or an identifier finds
+only those of the caller's (`docs/kernel/security/design.md`, §1h). When
+a namespace's last holder goes, its segments are removed as `IPC_RMID`
+would (`shm_namespace_gone`): one that is still attached stays until it is
+let go of.
+
 ## Named pipes (kernel/ipc/fifo.cee)
 
 `fifo.cee` is CeeSafe (roadmap 2.0 SA3): `make cee` generates `fifo.c` and

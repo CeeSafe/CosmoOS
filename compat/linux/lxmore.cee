@@ -5,6 +5,7 @@
 
 /// sigcalls.cee's, which no header has.
 extern "C" {
+    fn pid_meant(number: u32) -> u32;
     fn lx_process_lookup(pid: u32) -> *mut process;
 }
 
@@ -140,7 +141,7 @@ unsafe fn target(pid: i32) -> i32 {
         return -EINVAL;
     }
     let cur = process_current();
-    let id = truncate<u32>(pid);
+    let id = pid_meant(truncate<u32>(pid));
     if (id == 0 || id == Ptr.toBorrow(cur as *process).pid || !process_find_thread(cur, id).isNull()) {
         return 0;
     }
@@ -307,7 +308,7 @@ unsafe fn capget(a: *mut syscall_args) -> i64 {
         return found as i64;
     }
     var p = process_current();
-    let other = if (head[1] != 0) lx_process_lookup(head[1]) else 0 as *mut process;
+    let other = if (head[1] != 0) lx_process_lookup(pid_meant(head[1])) else 0 as *mut process;
     if (!other.isNull()) {
         p = other;
     }
@@ -343,7 +344,7 @@ unsafe fn capset(a: *mut syscall_args) -> i64 {
         return -EINVAL as i64;
     }
     let p = process_current();
-    if (head[1] != 0 && head[1] != Ptr.toBorrow(p as *process).pid) {
+    if (head[1] != 0 && pid_meant(head[1]) != Ptr.toBorrow(p as *process).pid) {
         return -EPERM as i64;
     }
     if (copy_from_user(borrow mut data as *mut [u32; 6] as *mut void, arg(a, 1), n * 12) != 0) {

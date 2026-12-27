@@ -15,10 +15,9 @@ extern "C" {
     }
     struct vnode;
     struct file;
-    struct cosmo_stat;
 
     @cvalue(
-        "sizeof(struct cosmo_stat) == 7 * sizeof(uint64_t) && VFS_PATH_MAX == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t)",
+        "VFS_PATH_MAX == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t)",
     )
     const SIZES: bool = true;
     const VNODE_FIFO: u32 = 4;
@@ -45,7 +44,6 @@ extern "C" {
     fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
     fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
     fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
-    fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_mknod(start: *mut vnode, path: *CChar, mode: u32, kind: u32, out: *mut *mut vnode) -> i32;
     fn lx_dirents_from_native(src: *u8, inlen: usize, out: *mut u8, outcap: usize) -> usize;
     fn lx_get_path(uptr: u64, buf: *mut CChar) -> i32;
@@ -138,17 +136,14 @@ unsafe fn pathCall(a: *mut syscall_args, op: PathOp) -> i64 {
     if (rc != 0) {
         return rc as i64;
     }
-    // One reference for all four arms, and one release.
+    // One reference for all three arms, and one release.
     let cwd = process_cwd_get();
     if (op == PathOp.Mkdir) {
         rc = vfs_mkdir(cwd, p as *CChar, modeOf(arg(a, 1)));
     } else if (op == PathOp.Rmdir) {
         rc = vfs_rmdir(cwd, p as *CChar);
-    } else if (op == PathOp.Unlink) {
-        rc = vfs_unlink(cwd, p as *CChar);
     } else {
-        var st = [0u64; 7];                                                                 // a struct cosmo_stat
-        rc = vfs_stat(cwd, p as *CChar, borrow mut st as *mut [u64; 7] as *mut cosmo_stat); // access: existence
+        rc = vfs_unlink(cwd, p as *CChar);
     }
     vnode_put(cwd);
     return rc as i64;
@@ -168,11 +163,6 @@ unsafe fn rmdir(a: *mut syscall_args) -> i64 => pathCall(a, PathOp.Rmdir);
 /// Safety: the dispatcher's.
 @export("lx_unlink")
 unsafe fn unlink(a: *mut syscall_args) -> i64 => pathCall(a, PathOp.Unlink);
-
-/// x86-64's table only: AArch64 has faccessat alone.
-/// Safety: the dispatcher's.
-@export("lx_access")
-unsafe fn access(a: *mut syscall_args) -> i64 => pathCall(a, PathOp.Access);
 
 /// Safety: the dispatcher's.
 @export("lx_mkdirat")

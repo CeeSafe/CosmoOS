@@ -19,7 +19,7 @@ struct uts_ns {
     /* Processes holding it. Atomic rather than under a lock, because a
      * child inherits its parent's while the parent's spinlock is held
      * and a mutex may not be taken there. */
-    uint32_t refs;
+    uint32_t refs, id;                     /* id: 0 is the first one's; no two have the same */
     spinlock_t lock;                       /* `name` only; held only to copy it */
     char name[COSMO_HOST_NAME_MAX];        /* NUL-terminated */
 };

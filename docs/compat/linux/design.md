@@ -938,24 +938,66 @@ in `kernel/syscall/native.c`: `PRIV_MOUNT` first, then the target
 resolved from the caller's directory (P27) and named as the walk reached
 it (P32). Neither door can mount what the other cannot.
 
-The translation is the door's. The source is a path on Linux; here
-`/dev/NAME` names the block device `NAME` (what `/proc/mounts` prints and
-`lsblk` shows), although `/dev` holds no block device nodes, and a
-`/dev/NAME` with no such device is `-ENOENT`, as a missing path is on
-Linux. A source without a slash is the label a filesystem with no device
-ignores -- `none`, `proc`, or no source at all; any other path is
-`-ENOENT`. The type `proc` is Linux's name for procfs. Of the flags,
-`MS_RDONLY` is the one a mount takes (the native `COSMO_MOUNT_RDONLY`);
-`MS_SILENT`, which BusyBox sets on every call, and the old `MS_MGC_VAL`
-marker in the top 16 bits change nothing; every other bit -- a remount, a
-bind, a move, `nosuid`, `noexec`, `noatime` -- is `-EINVAL`, as an
-unknown native bit is. No filesystem here takes options, so a non-empty
-data string is `-EINVAL`. `umount2` takes `MNT_FORCE` (the native force);
-`MNT_DETACH`, `MNT_EXPIRE` and `UMOUNT_NOFOLLOW` are `-EINVAL`. The
-source is copied into 64 bytes, not another `VFS_PATH_MAX` on the kernel
-stack; a longer one is `-ENAMETOOLONG`. There is no `/proc/filesystems`,
-so BusyBox `mount` without `-t` (or with `auto`) has no types to try
-(inventory).
+The translation is the door's (`lxmount.cee`), and which of `mount`'s
+calls it is goes by the flags, in Linux's order:
+
+- **`MS_REMOUNT`**: what is refused through the mount at the target, in
+  the caller's namespace alone: `MS_RDONLY`, `MS_NOEXEC`, `MS_NOSUID`,
+  `MS_NODEV`. (No program here gains anything by its set-uid bit, and no
+  filesystem holds device nodes but `/dev`; the last two are kept because
+  programs read them back.)
+- **`MS_BIND`**, with `MS_REC` or without: a directory or file mounted
+  again (`docs/kernel-services/vfs/design.md`, "Binds"). Other flags
+  beside it are ignored, as on Linux; a `MS_REMOUNT|MS_BIND` gives them.
+- **`MS_PRIVATE`, `MS_SLAVE`, `MS_UNBINDABLE`**: 0 at a mount's root, and
+  nothing changes, since no mount here appears in another namespace.
+  `MS_SHARED` asks that they do, and is `-EINVAL`.
+- **`MS_MOVE`**: the mount at the source goes to the target.
+- Otherwise something new. The source is a path on Linux; here
+  `/dev/NAME` names the block device `NAME`, and one with no such device
+  is `-ENOENT`. A source without a slash is the label a filesystem with
+  no device ignores; any other path is `-ENOENT`. The type `proc` is
+  procfs and `tmpfs` is ramfs. A tmpfs takes the options `mode`,
+  `uid`, `gid` and `size` (a limit on its file pages), given to the new
+  mount's own root whatever the target was called, and those that
+  only say how Linux is to do it change nothing; no other filesystem here
+  takes options, so a non-empty string is `-EINVAL`.
+
+`MS_SILENT`, the old `MS_MGC_VAL` marker and the flags about access
+times change nothing, and an unknown bit is `-EINVAL`. `umount2` takes
+`MNT_FORCE`, `MNT_DETACH` and `UMOUNT_NOFOLLOW`; `MNT_EXPIRE` is
+`-EINVAL`. `pivot_root` is Linux's, for a mount namespace other than the
+machine's; a working directory stays the directory it is, but for the old
+root itself, which becomes the new one (every process of the namespace's).
+
+What may not be run through a mount (`MS_NOEXEC`) may not be mapped to run
+either: `mmap` with `PROT_EXEC` is `-EPERM` for a file opened through it, and
+a later `mprotect` is `-EACCES`.
+
+### Namespaces
+
+`unshare`, `setns` and `clone`'s `CLONE_NEWNS`, `CLONE_NEWUTS`,
+`CLONE_NEWIPC` and `CLONE_NEWPID` (`lxns.cee`) make and enter what
+`docs/kernel/security/design.md` describes (§1c to §1e and §1h); each
+kind lives with what it divides. They are what a container is started
+with.
+
+- **They belong to a process here**, and on Linux to a thread. A process
+  with more than one thread is `-EINVAL` to `unshare` and `setns`, for
+  every kind, where Linux refuses it for some. A container program
+  written in a language with threads of its own starts a helper with one
+  thread for this, or uses `clone`.
+- **`CLONE_NEWPID`** gives the child number 1 in the new namespace and the
+  parent its number out here. `unshare` and `setns` change only where the
+  caller's children start (`/proc/self/ns/pid_for_children`).
+- **`setns` into a mount namespace** makes its root the caller's root and
+  directory. It takes any fd of `/proc/PID/ns` or of a mounted one, and
+  a second argument that is 0 or the kind.
+- **`CLONE_NEWUSER`, `CLONE_NEWNET` and `CLONE_NEWCGROUP`** are `-EINVAL`:
+  not there yet, which is what Linux answers when it is built without
+  them.
+- All of it takes `CAP_SYS_ADMIN`, and `setns` into a mount namespace
+  `CAP_SYS_CHROOT` too, as on Linux (`PRIV_MOUNT` here).
 
 ### The AArch64 table
 

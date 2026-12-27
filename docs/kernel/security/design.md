@@ -136,9 +136,9 @@ directory outside its root gives it no way to name anything through it.
 That is a property of the current syscall surface rather than a defence,
 and an `openat` would have to be written with this in mind.
 
-Not done here: mount namespaces (a confined process still sees the same
-mount table), pid and uts namespaces, a working directory for a rooted
-child, and any way to give a running process a new root.
+Mount namespaces (§1d) and process domains (§1c) are apart from it; a
+running process gets a new root by `chroot`, below, or by `pivot_root`,
+which changes the root of its whole mount namespace.
 
 **Abstract unix socket names are scoped by the root** (the unix-sockets
 unit, `docs/kernel/ipc/design.md`). Linux's abstract namespace is
@@ -172,11 +172,13 @@ boundary.
 
 ## 1c. Process domains
 
-A process belongs to a domain. The system boots in domain 0; a spawn may
-start a new one, which the child and its descendants belong to and which
-nothing leaves. A process outside domain 0 sees only its own domain in
-`procinfo` and may signal only its own domain; domain 0 sees and signals
-all of them.
+A process belongs to a domain (`kernel/process/domain.cee`). The system
+boots in domain 0; a spawn may start a new one, which the child and its
+descendants belong to and which nothing leaves. A domain is started
+inside its starter's, so they are a tree, at most 32 deep below domain 0. A
+process sees in `procinfo` and `/proc`, and may signal, the processes of
+its own domain and of those inside it, and no other; so domain 0 sees and
+signals all of them.
 
 That asymmetry is the point: a host has to be able to manage what it
 started, and what it started must not be able to reach back. It is the
@@ -195,26 +197,56 @@ Two details that are choices rather than accidents:
   the thing the domain hides. That is also what a process at the top of
   a tree conventionally reports.
 
-**This is not a pid namespace.** Pids are not renumbered: a process in a
-domain sees its own real pid, not a private 1. Renumbering means a
-translation at every boundary that takes or returns a pid, and the
-isolation here does not need it — nothing outside the domain is
-nameable, so nothing is learned from the number. Saying which of the two
-this is matters more than the word.
-
 Identifiers come from a counter that starts at 1 and never wraps or
 repeats: a reused identifier would merge two sets of processes into one
 domain, and a wrapped one would eventually be 0, which is the host's.
-Exhaustion refuses the spawn.
+Exhaustion refuses the spawn. A domain is a record that is counted: its
+members hold it, and the domains inside it, a process whose children are
+to start in it, and an open file that names it (`/proc/PID/ns/pid`).
 
-Not done here: pid renumbering, a domain-scoped `/proc` (there is no
-`/proc` yet), and any accounting per domain.
+**A domain may have numbers of its own**, and is then what Linux calls a
+PID namespace. The native spawn's (`COSMO_SPAWN_NEWDOMAIN`, a service's
+`domain yes`) has none: its members read the machine's numbers. The
+Linux personality's (`CLONE_NEWPID`) has, because the first process of a
+container must be 1 to itself: init programs ask.
+
+The machine's numbers are given out in order and never twice, so the
+domain's are the same less a constant, what had been given out before
+its first process. Nothing is kept for each process, and a number names
+one process for the domain's life, as the machine's do. It has a cost
+that is accepted: the numbers inside skip whenever something outside
+starts, so a container can tell that the machine is busy, and how busy,
+though not with what. Linux's are dense. The numbers of threads after a
+process's first come from a range of their own, past every pid
+(`PROCESS_TID_FIRST`), and are the same for every reader.
+
+Every call that takes a number or gives one translates it, in both ABIs:
+`pid_meant` for what the caller names, `pid_shown` for what it is told
+(0 for a process outside), `process_number_in` for a process that one of
+another domain will read of (a signal's sender, a socket's peer).
+
+- **The first process is the domain's init.** Orphans inside become its
+  children. A signal from inside that it has no handler for does nothing,
+  SIGKILL and SIGSTOP among them, as Linux has it; from outside they do
+  what they always do. One that init blocks waits for it all the same, since
+  the init programs of containers take their signals with `sigwait` or a
+  signalfd; if init lets it in without a handler, it does nothing then
+  (`domain_spares`, asked where a signal is routed and where it is taken).
+  A first process that never ran, because there was no memory for its
+  thread, was none: the next one is.
+- **When init ends, all of the domain ends first.** `domain_end` runs in
+  its exit: it closes the domain to new processes under the lock that
+  `domain_enter` takes them in under, kills what is there, and waits until
+  they are gone. A domain without its first process would hold processes
+  that nobody inside can adopt.
+
+Not done here: any accounting per domain.
 
 ## 1d. Mount namespaces
 
-A process belongs to a mount namespace: the set of mounts it can see. A
-spawn may start a new one, which begins as a copy of the parent's view
-and diverges from there. A mount made afterwards is visible only in the
+A process belongs to a mount namespace: the set of mounts it can see, and
+where each is. A spawn may start a new one, which begins as a copy of the
+parent's view and diverges from there. A mount made afterwards is visible only in the
 namespace that made it, and an unmount only removes it from the
 namespace that asked.
 
@@ -257,15 +289,26 @@ Three details that are choices rather than accidents:
   answer is to wait, not `-EBUSY`. Before 2026-11-08 the mount was torn
   down at once, and whatever still used it then used freed memory
   (found by `tests/host/test_vfs.c`).
-- **The root filesystem is visible everywhere.** It is not on the
-  visibility machinery at all: every namespace needs a root, no
-  namespace may unmount it, and a set that always has the same one
-  member is a fact better stated than stored.
+- **The system's root is every namespace's until it has another.** It
+  is not on the visibility machinery: a namespace needs a root, and one
+  that has made none of its own (`pivot_root`) has the system's, which
+  it cannot unmount. After `pivot_root` the namespace holds the old root
+  as an ordinary mount, on the directory it named for it, and may let go
+  of it; the processes of other namespaces are not touched
+  (`docs/kernel-services/vfs/design.md`, "A namespace's own root").
 
-Not done here: moving or rebinding a mount between namespaces, mount
-propagation (a shared mount whose children appear in peers), and any
-way to enter an existing namespace -- a namespace is joined by being
-spawned into it and in no other way.
+**Where a mount is belongs to the pair**, not to the mount: each
+namespace has its own record of the directory the mount covers there,
+its name, and what is refused through it (read-only, no programs run). So
+a mount moved, or made read-only, in one namespace is where and what it
+was in the others.
+
+A namespace is entered by being spawned into it, by a Linux program's
+`unshare` and `clone`, and by `setns` on a file that names it (§1h).
+
+Not done here: mount propagation. A mount made in a namespace appears in
+no other, which is what Linux's `MS_PRIVATE` asks for; `MS_SHARED` is
+refused rather than accepted and not done.
 
 ## 1e. The uts namespace, and a hostname to put in it
 
@@ -300,8 +343,7 @@ Two details that are choices rather than accidents:
   records say whatever it liked.
 
 Not done here: any relationship between a hostname and the network
-stack, which does not consult one; and entering an existing namespace,
-which no namespace here offers.
+stack, which does not consult one.
 
 ## 1f. The syscall filter
 
@@ -428,6 +470,40 @@ lost. `klogd` keeps them, with the time, in `/var/log/audit`
 **What it is not.** Whoever holds `PRIV_SYS_ADMIN` can write the file, and a
 process killed with it takes at most two seconds of records along. It says
 what was asked, not whether the operation then succeeded.
+
+## 1h. Namespaces for a Linux program
+
+What §1c to §1e divide, Linux's container programs ask for by name:
+`clone` and `unshare` with `CLONE_NEWNS`, `CLONE_NEWUTS`,
+`CLONE_NEWIPC` and `CLONE_NEWPID`, and `setns` on a file of
+`/proc/PID/ns` (`compat/linux/lxns.cee`,
+[the Linux personality](../../compat/linux/design.md), "Namespaces").
+
+**System V shared memory** has namespaces for this and for nothing else
+(`kernel/ipc/shm.cee`): a key and an identifier name a segment of the
+caller's namespace alone, and a namespace's segments go when its last
+holder does. Being a number that nothing else had, and counted, is all
+that such a namespace is, so it is a record of `domain.cee`'s that no
+process is a member of.
+
+**Making or entering one takes `PRIV_SYS_ADMIN`**, whatever the kind.
+Entering a mount namespace takes `PRIV_MOUNT` as well, which `chroot` does:
+the caller comes out at that namespace's root, whatever root it had. Linux
+lets anybody do it inside a user namespace, where root is root of
+nothing outside. There is no user namespace here, `CLONE_NEWUSER` is
+`-EINVAL`, and a container's root is the machine's uid 0 with whatever
+privileges it was left. So what holds a container's root in is its
+bounding set, its filter and its namespaces, and not its uid: a container
+is to be started without the privileges it has no use for, as container
+programs do by default.
+
+**A process enters no domain that is not inside its own**, so `setns`
+leads down the tree and never up; and the process that calls `unshare` or
+`setns` for a PID namespace stays where it is, with the number it has,
+and its children start there. The other kinds have no tree: whoever has
+a file of one and the privilege goes in, to the machine's own too. A
+container that has neither the privilege nor another's `/proc` has no
+such file.
 
 ## 2. Resource limits
 

@@ -60,9 +60,11 @@ unsigned procfs_texts_live(void);
  * /proc/swaps, the totals in meminfo, and VmSwap; it was
  * 0x4613f46d9fac5e38.
  * And for exfat, iso9660 and the three names of ext.cee in /proc/filesystems: without them it is
- * 0xdad8dbd7c1a9eb00 still. And for
+ * 0xdad8dbd7c1a9eb00 still. And for /proc/PID/mountinfo, with a process's mounts read under its lock: it was
+ * 0x8d0aa478e6cee59c. And for /proc/PID/ns, with mountinfo listed before task: without both it is
+ * 0xb7b670408c428120 still. And for
  * smaps in a process's list. */
-#define PROCFS_DIGEST 0xeeb25129f179b4f9ull
+#define PROCFS_DIGEST 0x3ea32605bdf98df2ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -89,6 +91,9 @@ static void mix(const void *bytes, size_t n)
 
 static void note(uint32_t which, uint64_t value)
 {
+#ifdef PROCFS_TRACE   /* every note, one per line: two runs' first difference is where they part */
+    printf("N %u %llu\n", which, (unsigned long long)value);
+#endif
     mix(&which, sizeof(which));
     mix(&value, sizeof(value));
 }
@@ -265,6 +270,31 @@ struct process *process_lookup(pid_t pid)
             return &g_procs[i]->p;
         }
     return NULL;
+}
+
+/* domain.cee's: the reader's number of a process is its number less g_base; those up to it are from outside. */
+static uint32_t g_base;
+uint32_t pid_own(uint32_t number) { return number < PROCESS_TID_FIRST ? number - g_base : number; }
+uint32_t pid_shown(uint32_t pid) { return pid > g_base ? pid_own(pid) : 0; }
+uint32_t pid_meant(uint32_t number) { return number && number < PROCESS_TID_FIRST ? number + g_base : number; }
+
+/* nsfs.cee's, two of its names, and mountns.cee's root. */
+static struct vnode g_ns_file = { .type = VNODE_REG };
+static const char *const g_ns_names[] = { "mnt", "pid_for_children" };
+uint32_t nsfs_count(void) { return 2; }
+size_t nsfs_name(uint32_t i, char *out) { return strlcpy(out, g_ns_names[i], 20); }
+uint64_t nsfs_number(struct process *p, uint32_t i) { return 4026531840u + p->pid * 8u + i; }
+int nsfs_file(struct process *p, uint32_t i, struct vnode **out)
+{
+    g_ns_file.ino = nsfs_number(p, i);
+    *out = &g_ns_file;
+    return 0;
+}
+struct mount *mountns_root(const struct mount_ns *ns)
+{
+    (void)ns;
+    static struct mount top = { .root = &g_other_root };
+    return &top;
 }
 
 bool process_visible_to_current(const struct process *p)
@@ -535,6 +565,7 @@ int handle_table_slots(struct handle_table *t)
     return NFDS;
 }
 
+struct vnode *file_named(struct file *f) { return f->vn; }
 struct file *file_from_kobject(struct kobject *obj)
 {
     struct fake_obj *o = (struct fake_obj *)obj;
@@ -633,9 +664,12 @@ int arch_cpu_info(char *buf, size_t len)
 
 /* ---- the VFS's mount listing and the network stack's tables ---- */
 
-int vfs_mounts_render(char *out, size_t n)
+unsigned vfs_mount_count(void) { return 0; }
+
+int vfs_mounts_render(struct mount_ns *ns, bool info, char *out, size_t n)
 {
-    note(51, n);
+    (void)ns;
+    note(51 + (info ? 1000 : 0), n);
     if (pick(12) == 0)
         return -ENOMEM;
     unsigned lines = pick(3) == 0 ? 60 + pick(80) : pick(6);
@@ -1220,6 +1254,44 @@ static void test_threads(void)
     end_world();
 }
 
+/* A reader in a domain with numbers of its own (domain.cee): what is 40 on the machine is 10 there. */
+static void test_numbers(void)
+{
+    small_world();
+    g_base = 30;
+    g_procs[0]->p.parent_pid = 7; /* from outside */
+    EXPECT(at_path("40") == NULL && at_path("40/stat") == NULL);
+    EXPECT(starts(text_at("10/stat"), "10 (server0) R 0 "));
+    EXPECT(holds(text_at("10/status"), "\nTgid:\t10\nPid:\t10\nPPid:\t0\n"));
+    char buf[40];
+    struct vnode *own = at_path("self");
+    EXPECT(own->size == 2 && own->ops->readlink(own, buf, sizeof(buf)) == 2 && memcmp(buf, "10", 2) == 0);
+    vnode_put(own);
+    struct vnode *task = at_path("10/task");
+    static struct listing l;
+    l.n = 0;
+    l.stop_at = 0;
+    uint64_t pos = 0;
+    EXPECT(task->ops->readdir(task, &pos, on_dirent, &l) == 0 && strcmp(l.names[2], "10") == 0);
+    vnode_put(task);
+    g_base = 0;
+
+    /* Its namespaces: the names, what a link reads as, and that it leads to the file itself. */
+    struct vnode *dir = at_path("40/ns"), *link = at_path("40/ns/pid_for_children"), *file = NULL;
+    EXPECT(dir != NULL && link != NULL && at_path("40/ns/uts") == NULL && at_path("60/ns") == NULL);
+    l.n = 0;
+    pos = 0;
+    EXPECT(dir->ops->readdir(dir, &pos, on_dirent, &l) == 0 && l.n == 4 && strcmp(l.names[2], "mnt") == 0 &&
+           strcmp(l.names[3], "pid_for_children") == 0);
+    EXPECT(link->ops->readlink(link, buf, sizeof(buf)) == 16 && memcmp(buf, "pid:[4026532161]", 16) == 0);
+    EXPECT(link->ops->follow(link, &file) == 0 && file == &g_ns_file && file->ino == 4026532161u);
+    g_procs[0]->visible = false;
+    EXPECT(link->ops->follow(link, &file) == -ENOENT && link->ops->readlink(link, buf, sizeof(buf)) == -ENOENT);
+    vnode_put(dir);
+    vnode_put(link);
+    end_world();
+}
+
 static void test_names(void)
 {
     small_world();
@@ -1396,6 +1468,7 @@ int main(void)
         { "procfs_walk", test_walk },
         { "procfs_smaps", test_smaps },
         { "procfs_threads", test_threads },
+        { "procfs_numbers", test_numbers },
         { "procfs_names", test_names },
         { "procfs_memory", test_memory },
         { "procfs_crowd", test_crowd },

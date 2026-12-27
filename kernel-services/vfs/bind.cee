@@ -1,0 +1,598 @@
+// bind.cee - A directory or a file that is mounted a second time (mount --bind; docs/kernel-services/vfs/design.md,
+// "Binds"), in CeeSafe.
+//
+// A bind is a mount of its own whose vnodes stand for another's: each has the file it stands for in `real`, and none of
+// what that file holds -- no pages, no mode, no operations but the eviction that lets go of it. So `..` from a bind's
+// root leads to where the bind is, a mount on one of its directories is on that one alone, and what is refused through
+// it (writing, running a program) is refused by name while the file itself has one set of pages, locks and watchers
+// however it was reached.
+//
+// Whoever has a vnode from a walk therefore asks for the real one before it touches the file (vnode_real), after what
+// the mount it came by allows has been asked (vfs_mount_opts). The walk looks names up in the real directory and wraps
+// what it finds, so that no lock of a bind's vnode is ever held with a real one's.
+
+@header(
+    "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/mountns.h", "kernel/mutex.h", "kernel/spinlock.h",
+    "kernel/string.h", "kernel/vfs.h", "vfs_internal.h",
+)
+extern "C" {
+    struct file;
+    struct blkdev;
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        evict: extern "C" fn(*mut vnode);
+    }
+    struct fs_type {
+        name: *CChar;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+    }
+    struct mount {
+        fs: *mut fs_type;
+        root: *mut vnode;
+        fs_priv: *mut void;
+        vnodes: [list_node; 64];
+        lock: spinlock_t;
+        rename_lock: mutex;
+        moves: AtomicU64;
+        nr_vnodes: u32;
+    }
+    struct mount_ns {
+        id: u64;
+        mounts: list_node;
+    }
+    struct mount_ns_ref {
+        mnt: *mut mount;
+        at: *mut vnode;
+        path: [u8; 1024];
+        opts: u32;
+        ns_link: list_node;
+    }
+    struct vnode {
+        obj: kobject;
+        mnt: *mut mount;
+        real: *mut vnode;
+        ino: u64;
+        @cname("type") kind: u32;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+        lock: mutex;
+        covers: list_node;
+        hash_link: list_node;
+        flags: u32;
+    }
+    fn strlen(s: *CChar) -> usize;
+    fn strncmp(a: *CChar, b: *CChar, n: usize) -> i32;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_lookup_named(
+        start: *mut vnode, startname: *CChar, path: *CChar, out: *mut *mut vnode, name: *mut CChar,
+        n: usize,
+    ) -> i32;
+    fn mountns_current() -> *mut mount_ns;
+    fn mountns_of_file(vn: *mut vnode) -> *mut mount_ns;
+    fn mountns_root(ns: *mount_ns) -> *mut mount;
+    static mut g_mounts_lock: mutex;
+
+    const VNODE_DIR: u32 = 2;
+    const VNODE_DEAD: u32 = 2;
+    const VNODE_HASH: u64 = 64;
+    const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
+    const ENOTDIR: i32 = 20;
+    const EINVAL: i32 = 22;
+    const ENAMETOOLONG: i32 = 36;
+    const KMEM_ZERO: u32 = 1;
+    const VFS_PATH_MAX: usize = 1024;
+}
+
+// vfs_mount.cee's.
+extern "C" {
+    fn vfs_mount_new(fs: *mut fs_type) -> *mut mount;
+    fn vfs_mount_undo(mnt: *mut mount);
+    fn vfs_mount_attach(r: *mut mount_ns_ref, mnt: *mut mount, at: *mut vnode, stack: bool) -> i32;
+    fn vfs_mount_detach_tree(top: *mut vnode, ns: *mut mount_ns) -> i32;
+    fn vfs_mount_opts(mnt: *mut mount) -> u32;
+    fn mountns_ref(ns: *mut mount_ns, mnt: *mut mount) -> *mut mount_ns_ref;
+}
+
+static mut OPS: vnode_ops = vnode_ops { evict: evict };
+static mut FS: fs_type = fs_type { name: "bind\0".ptr as *CChar, mount: noMount, unmount: unmount };
+
+/// The filesystem type is not registered: a bind is made by vfs_bind_at and in no other way.
+/// Safety: never called.
+@callback
+unsafe fn noMount(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 => -EINVAL;
+
+/// Safety: `mnt` is a bind that no namespace has.
+@callback
+unsafe fn unmount(mnt: *mut mount) -> i32 {
+    kfree(Ptr.toBorrow(mnt as *mount).fs_priv);
+    return 0;
+}
+
+/// Which directory or file of its filesystem a mount shows: "/", but for a bind, which keeps the name that its source
+/// had there when it was made.
+/// Safety: `mnt` is live, and in a namespace for as long as the name is used.
+@export("vfs_bind_source")
+unsafe fn sourceOf(mnt: *mut mount) -> *CChar {
+    let m = Ptr.toBorrow(mnt as *mount);
+    return if (m.fs != borrow mut FS as *mut fs_type || m.fs_priv.isNull()) "/\0".ptr as *CChar
+        else m.fs_priv as *CChar;
+}
+
+/// That name for a bind of `from`, which `name` names in `ns`: what is left of `name` below the mount that `from` is
+/// on, after what that mount shows itself. Null when there is no memory.
+/// Safety: `from` is live and its mount in `ns`; `name` is NUL-terminated; no lock held.
+unsafe fn sourceName(ns: *mut mount_ns, from: *mut vnode, name: *CChar) -> *mut void {
+    let mnt = Ptr.toBorrow(from as *vnode).mnt;
+    let out = kmalloc(2 * VFS_PATH_MAX, 0) as *mut CChar;
+    if (out.isNull()) {
+        return 0 as *mut void;
+    }
+    let table = borrow mut g_mounts_lock as *mut mutex;
+    mutex_lock(table);
+    let r = mountns_ref(ns, mnt);
+    let first = sourceOf(mnt);
+    let n = if (strlen(first) == 1) 0 else strlcpy(out, first, VFS_PATH_MAX);
+    let top = r.isNull() || mnt == mountns_root(ns as *mount_ns);
+    let rest = if (Ptr.toBorrow(mnt as *mount).root == from) 0 as *CChar
+        else if (top) name
+        else restBelow(name, pathOf(r) as *CChar);
+    let _ = strlcpy(past(out as *CChar, n), if (!rest.isNull()) rest else if (n == 0) "/\0".ptr as *CChar
+        else "\0".ptr as *CChar, VFS_PATH_MAX);
+    mutex_unlock(table);
+    return out as *mut void;
+}
+
+/// Safety: `vn` is a bind's vnode, being freed.
+@callback
+unsafe fn evict(vn: *mut vnode) {
+    let r = Ptr.toBorrow(vn as *vnode).real;
+    if (!r.isNull()) {
+        vnode_put(r);
+    }
+}
+
+/// The file that `vn` stands for: itself, but for a bind's. Borrowed: it lives as long as `vn` does.
+/// Safety: `vn` is live.
+@export("vnode_real")
+unsafe fn real(vn: *mut vnode) -> *mut vnode {
+    let r = Ptr.toBorrow(vn as *vnode).real;
+    return if (r.isNull()) vn else r;
+}
+
+/// A reference on `*vnp` becomes one on the file it stands for.
+/// Safety: `vnp` holds a vnode the caller has a reference on; no spinlock held.
+@export("vnode_settle")
+unsafe fn settle(vnp: *mut *mut vnode) {
+    let vn = *Ptr.toBorrow(vnp as **mut vnode);
+    let r = Ptr.toBorrow(vn as *vnode).real;
+    if (!r.isNull()) {
+        vnode_get(r);
+        let slot = Ptr.toBorrowMut(vnp);
+        *slot = r;
+        vnode_put(vn);
+    }
+}
+
+/// The vnode of the bind `mnt` that stands for `r`, whose reference it takes: the one there is, or a new one. The hash
+/// has each once, by its number, as a filesystem's own does.
+/// Safety: `mnt` is a live bind; `r` is a real vnode of the mount it is of; `out` is writable; no spinlock held.
+@export("vfs_bind_wrap")
+unsafe fn wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let ino = Ptr.toBorrow(r as *vnode).ino;
+    let fresh = vnode_alloc(mnt, ino);
+    if (fresh.isNull()) {
+        vnode_put(r);
+        return -ENOMEM;
+    }
+    {
+        let x = Ptr.toBorrowMut(fresh);
+        x.kind = Ptr.toBorrow(r as *vnode).kind;
+        x.ops = borrow mut OPS as *mut vnode_ops as *vnode_ops;
+        x.real = r;
+    }
+    var found = 0 as *mut vnode;
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let head = (borrow mut Ptr.toBorrowMut(mnt).vnodes as *mut [list_node; 64] as *mut list_node).add(
+        (ino % VNODE_HASH) as usize,
+    );
+    var node = List.first(head as *list_node);
+    while (!node.isNull()) {
+        let vn = containerOf(node, offsetOf<vnode>(hash_link)) as *mut vnode;
+        if (Ptr.toBorrow(vn as *vnode).real == r) {
+            found = vn;
+            vnode_get(vn); // hashed, so its count is not zero (vfs_vnode.cee)
+            break;
+        }
+        node = List.next(head as *list_node, node);
+    }
+    if (found.isNull()) {
+        List.pushBack(head, borrow mut Ptr.toBorrowMut(fresh).hash_link as *mut list_node);
+        let m = Ptr.toBorrowMut(mnt);
+        m.nr_vnodes += 1;
+    }
+    spin_unlock_irqrestore(lock, s);
+    if (!found.isNull()) {
+        vnode_put(fresh); // never hashed; lets go of `r`, which the one found holds
+    }
+    let slot = Ptr.toBorrowMut(out);
+    *slot = if (found.isNull()) fresh else found;
+    return 0;
+}
+
+/// Another vnode of a bind for the file that `vn` stands for, one that something is mounted on, referenced; null when
+/// there is none. A file system that makes its nodes anew at each lookup has the bind make its own anew as well.
+/// Safety: `vn` is a live vnode of a bind; no spinlock held.
+@export("vfs_bind_kept")
+unsafe fn keptOf(vn: *mut vnode) -> *mut vnode {
+    let ino = Ptr.toBorrow(vn as *vnode).ino;
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt;
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    let s = spin_lock_irqsave(lock);
+    let head = (borrow mut Ptr.toBorrowMut(mnt).vnodes as *mut [list_node; 64] as *mut list_node).add(
+        (ino % VNODE_HASH) as usize,
+    );
+    var found = 0 as *mut vnode;
+    var node = List.first(head as *list_node);
+    while (!node.isNull() && found.isNull()) {
+        let w = containerOf(node, offsetOf<vnode>(hash_link)) as *mut vnode;
+        let x = Ptr.toBorrow(w as *vnode);
+        if (w != vn && x.ino == ino && !List.isEmpty(borrow x.covers as *list_node)) {
+            found = w;
+            vnode_get(w);
+        }
+        node = List.next(head as *list_node, node);
+    }
+    spin_unlock_irqrestore(lock, s);
+    return found;
+}
+
+/// `n` characters into a path.
+/// Safety: `p` holds more than `n` bytes.
+unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n) as *mut CChar;
+
+/// `..` of the real directory `d`, referenced.
+/// Safety: `d` is a live real directory; `out` is writable; no vnode lock held.
+unsafe fn up(d: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let lock = borrow mut Ptr.toBorrowMut(d).lock as *mut mutex;
+    mutex_lock(lock);
+    let rc = if ((Ptr.toBorrow(d as *vnode).flags & VNODE_DEAD) != 0) -ENOENT
+        else Ptr.toBorrow(Ptr.toBorrow(d as *vnode).ops).lookup(d, "..\0".ptr as *CChar, 2, out);
+    mutex_unlock(lock);
+    return rc;
+}
+
+/// Whether the real directory `d` is `top` or below it.
+/// Safety: both are live directories of one mount, whose rename_lock is held; no vnode lock held.
+unsafe fn within(d: *mut vnode, top: *mut vnode) -> bool {
+    var at = d;
+    vnode_get(at);
+    var depth: usize = 0;
+    while (at != top) {
+        var next = 0 as *mut vnode;
+        let rc = if (depth > VFS_PATH_MAX || Ptr.toBorrow(Ptr.toBorrow(at as *vnode).mnt as *mount).root == at) -ENOENT
+            else up(at, borrow mut next as *mut *mut vnode);
+        vnode_put(at);
+        if (rc != 0) {
+            return false;
+        }
+        at = next;
+        depth += 1;
+    }
+    vnode_put(at);
+    return true;
+}
+
+/// What a bind's directory keeps in fs_priv once it was seen to be inside, for as long as nothing moves: the count of
+/// its filesystem's moves, and one, so that neither 0 nor any count during a move is ever kept.
+/// Safety: `fs` is live.
+unsafe fn stamp(fs: *mut mount) -> u64 =>
+    Ptr.toBorrow(fs as *mount).moves.loadWith(LoadOrdering.SequentiallyConsistent) + 1;
+
+/// `..` of `dir`, a directory of a bind and not its root. A directory that has been moved out of what the bind shows
+/// has no parent there: it is asked by climbing, with every rename of the filesystem held off, since climbing on would
+/// leave the bind for all of the filesystem under it. Not when no directory has moved since that was last asked: the
+/// count is read again once the parent is known, which is then the one that it had while it was inside.
+/// Safety: `dir` is a live directory of a bind; `out` is writable; no vnode lock held, nor a rename_lock.
+@export("vfs_bind_parent")
+unsafe fn parent(dir: *mut vnode, out: *mut *mut vnode) -> i32 {
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    let top = Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).root as *vnode).real;
+    let d = Ptr.toBorrow(dir as *vnode).real;
+    let fs = Ptr.toBorrow(d as *vnode).mnt;
+    var seen = Ptr.toBorrow(dir as *vnode).fs_priv as usize as u64;
+    var p = 0 as *mut vnode;
+    var rc = -ENOENT;
+    if (seen == stamp(fs)) {
+        rc = up(d, borrow mut p as *mut *mut vnode);
+        if (rc == 0 && seen != stamp(fs)) {
+            vnode_put(p);
+            rc = -ENOENT;
+        }
+    }
+    if (rc != 0) {
+        let still = borrow mut Ptr.toBorrowMut(fs).rename_lock as *mut mutex;
+        mutex_lock(still);
+        rc = up(d, borrow mut p as *mut *mut vnode);
+        if (rc == 0 && !within(p, top)) {
+            vnode_put(p);
+            rc = -ENOENT;
+        }
+        seen = stamp(fs);
+        mutex_unlock(still);
+    }
+    rc = if (rc != 0) rc else wrap(mnt, p, out);
+    if (rc == 0) { // both were inside when `seen` was the count
+        let x = Ptr.toBorrowMut(dir);
+        x.fs_priv = seen as usize as *mut void;
+        let above = Ptr.toBorrowMut(*Ptr.toBorrow(out as **mut vnode));
+        above.fs_priv = seen as usize as *mut void;
+    }
+    return rc;
+}
+
+/// `from` mounted again on `at` by the new ref `r`, which has its path and options: `from`'s and `at`'s references are
+/// the caller's still, and `r` is the mount's or freed. `source` is the name of what the mount shows, for its listing
+/// (null: "/"): the mount's or freed too. The new mount's root goes to `out` with a reference, which keeps the mount
+/// whatever becomes of it meanwhile.
+/// Safety: both vnodes are live and referenced; `r` is a new ref; `source` is kmalloc's; `out` is writable; no lock
+/// held.
+unsafe fn bindOne(
+    from: *mut vnode, source: *mut void, at: *mut vnode, r: *mut mount_ns_ref, out: *mut *mut vnode,
+) -> i32 {
+    let isDir = Ptr.toBorrow(from as *vnode).kind == VNODE_DIR;
+    var rc = if (isDir != (Ptr.toBorrow(at as *vnode).kind == VNODE_DIR)) -ENOTDIR else 0;
+    let mnt = if (rc == 0) vfs_mount_new(borrow mut FS as *mut fs_type) else 0 as *mut mount;
+    if (mnt.isNull()) {
+        kfree(r as *mut void);
+        kfree(source);
+        return if (rc != 0) rc else -ENOMEM;
+    }
+    let target = real(from);
+    vnode_get(target);
+    var top = 0 as *mut vnode;
+    rc = wrap(mnt, target, borrow mut top as *mut *mut vnode);
+    {
+        let m = Ptr.toBorrowMut(mnt);
+        m.root = top;
+        m.fs_priv = source;
+    }
+    if (rc == 0) {
+        vnode_get(at);
+        vnode_get(top);
+        rc = vfs_mount_attach(r, mnt, at, true);
+        if (rc == 0) {
+            let slot = Ptr.toBorrowMut(out);
+            *slot = top;
+            return 0;
+        }
+        vnode_put(top);
+        vnode_put(at);
+    }
+    kfree(r as *mut void);
+    vfs_mount_undo(mnt);
+    return rc;
+}
+
+/// Safety: `r` is live.
+unsafe fn pathOf(r: *mut mount_ns_ref) -> *mut CChar =>
+    (r as *mut u8).add(offsetOf<mount_ns_ref>(path)) as *mut CChar;
+
+/// Whether `path` is below `dir`, and where its rest begins: "/a/b" below "/a" is "/b".
+/// Safety: both are NUL-terminated.
+unsafe fn restBelow(path: *CChar, dir: *CChar) -> *CChar {
+    let n = if (strlen(dir) == 1) 0 else strlen(dir); // "/" itself is before every rest
+    let rest = past(path as *CChar, n);
+    return if (strncmp(path, dir, n) == 0 && *Ptr.toBorrow(rest as *u8) == 0x2F && strlen(rest) > 1) rest
+        else 0 as *CChar;
+}
+
+/// One mount below what a recursive bind is of, to be mounted again: its root and what it is on, both referenced, the
+/// ref made for its copy, and that copy's root once there is one, referenced. The first of a list is what is bound
+/// itself, with neither the second nor the third.
+struct Copy {
+    next: *mut Copy;
+    from: *mut vnode;
+    at: *mut vnode;
+    r: *mut mount_ns_ref;
+    to: *mut vnode;
+}
+
+/// The one of `list` that is of `mnt`, or null.
+/// Safety: the list is the caller's; `mnt` is live.
+unsafe fn copyOf(list: *mut Copy, mnt: *mut mount) -> *mut Copy {
+    var c = list;
+    while (!c.isNull() && Ptr.toBorrow(Ptr.toBorrow(c as *Copy).from as *vnode).mnt != mnt) {
+        c = Ptr.toBorrow(c as *Copy).next;
+    }
+    return c;
+}
+
+/// `list` grows by every mount of `ns` older than the bind itself that is on the bound one's mount, or on one that is:
+/// all that a recursive bind may have to copy, in the order of the namespace's list, where a mount is always after the
+/// one it is on (vfs_mount.cee).
+/// Safety: `list` is its first alone; `bound` is the new bind's mount, held; no lock held.
+unsafe fn gather(ns: *mut mount_ns, list: *mut Copy, bound: *mut mount) -> i32 {
+    let table = borrow mut g_mounts_lock as *mut mutex;
+    mutex_lock(table);
+    let head = borrow mut Ptr.toBorrowMut(ns).mounts as *mut list_node as *list_node;
+    var last = list;
+    var rc: i32 = 0;
+    var node = List.first(head);
+    while (!node.isNull() && rc == 0) {
+        let r = containerOf(node, offsetOf<mount_ns_ref>(ns_link)) as *mut mount_ns_ref;
+        let x = Ptr.toBorrow(r as *mount_ns_ref);
+        if (x.mnt == bound) {
+            break; // it and what came after it are not what was asked for
+        }
+        if (!x.at.isNull() && !copyOf(list, Ptr.toBorrow(x.at as *vnode).mnt).isNull()) {
+            let c = kmalloc(layoutOf<Copy>().size, 0) as *mut Copy;
+            let copy = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
+            if (c.isNull() || copy.isNull()) {
+                kfree(c as *mut void);
+                kfree(copy as *mut void);
+                rc = -ENOMEM;
+            } else {
+                let root = Ptr.toBorrow(x.mnt as *mount).root;
+                vnode_get(root);
+                vnode_get(x.at);
+                let _ = strlcpy(pathOf(copy), pathOf(r) as *CChar, VFS_PATH_MAX);
+                {
+                    let f = Ptr.toBorrowMut(copy);
+                    f.opts = x.opts;
+                    c.write(Copy { next: 0 as *mut Copy, from: root, at: x.at, r: copy, to: 0 as *mut vnode });
+                    let before = Ptr.toBorrowMut(last);
+                    before.next = c;
+                }
+                last = c;
+            }
+        }
+        node = List.next(head, node);
+    }
+    mutex_unlock(table);
+    return rc;
+}
+
+/// Whether `at`, on the mount of the directory or file `from`, is inside it. A file has no way up: the name that its
+/// mount was given says it.
+/// Safety: both are live, of one mount; the names are NUL-terminated; no lock held.
+unsafe fn inside(at: *mut vnode, atName: *CChar, from: *mut vnode, fromName: *CChar) -> bool {
+    if (Ptr.toBorrow(Ptr.toBorrow(from as *vnode).mnt as *mount).root == from) {
+        return true;
+    }
+    if (Ptr.toBorrow(at as *vnode).kind != VNODE_DIR || Ptr.toBorrow(from as *vnode).kind != VNODE_DIR) {
+        return at == from || !restBelow(atName, fromName).isNull();
+    }
+    let d = real(at);
+    let still = borrow mut Ptr.toBorrowMut(Ptr.toBorrow(d as *vnode).mnt).rename_lock as *mut mutex;
+    mutex_lock(still);
+    let yes = within(d, real(from));
+    mutex_unlock(still);
+    return yes;
+}
+
+/// The mounts below `from` that there were before the bind, each mounted again at the same place below it. That goes by
+/// what they are on and not by name, so that one which another hides, or whose directory has been renamed since, is
+/// copied like the rest.
+/// Safety: `top` is the new bind's root, held, at `dstName` in the caller's namespace; `from`, which `srcName` names,
+/// is what it is of; the names are NUL-terminated; no lock held.
+unsafe fn bindBelow(from: *mut vnode, srcName: *CChar, top: *mut vnode, dstName: *CChar) -> i32 {
+    let ns = mountns_current();
+    var first = Copy {
+        next: 0 as *mut Copy, from: from, at: 0 as *mut vnode, r: 0 as *mut mount_ns_ref, to: top,
+    };
+    let list = borrow mut first as *mut Copy;
+    var rc = gather(ns, list, Ptr.toBorrow(top as *vnode).mnt);
+    let base = if (strlen(dstName) == 1) 0 else strlen(dstName);
+    let name = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
+    rc = if (rc == 0 && name.isNull()) -ENOMEM else rc;
+    var c = Ptr.toBorrow(list as *Copy).next;
+    while (rc == 0 && !c.isNull()) {
+        let x = Ptr.toBorrowMut(c);
+        c = x.next;
+        let r = x.r;
+        let below = copyOf(list, Ptr.toBorrow(x.at as *vnode).mnt);
+        let onto = Ptr.toBorrow(below as *Copy).to;
+        if (onto.isNull() || (below == list && !inside(x.at, pathOf(r) as *CChar, from, srcName))) {
+            continue; // not below `from`, nor then what is on it
+        }
+        let rest = restBelow(pathOf(r) as *CChar, srcName);
+        if (base + (if (rest.isNull()) 0 else strlen(rest)) >= VFS_PATH_MAX) {
+            rc = -ENAMETOOLONG;
+            continue;
+        }
+        let _ = strlcpy(name, dstName, VFS_PATH_MAX);
+        if (!rest.isNull()) {
+            let _ = strlcpy(past(name as *CChar, base), rest, VFS_PATH_MAX - base);
+        }
+        let _ = strlcpy(pathOf(r), name as *CChar, VFS_PATH_MAX);
+        let target = real(x.at);
+        vnode_get(target);
+        var at = 0 as *mut vnode;
+        rc = wrap(Ptr.toBorrow(onto as *vnode).mnt, target, borrow mut at as *mut *mut vnode);
+        if (rc == 0) {
+            x.r = 0 as *mut mount_ns_ref; // the mount's from here, or freed
+            rc = bindOne(
+                x.from, sourceName(ns, x.from, "/\0".ptr as *CChar), at, r,
+                borrow mut x.to as *mut *mut vnode,
+            );
+            vnode_put(at);
+        }
+    }
+    c = Ptr.toBorrow(list as *Copy).next;
+    while (!c.isNull()) {
+        let gone = c;
+        let x = Ptr.toBorrow(gone as *Copy);
+        c = x.next;
+        vnode_put(x.from);
+        vnode_put(x.at);
+        if (!x.to.isNull()) {
+            vnode_put(x.to);
+        }
+        kfree(x.r as *mut void);
+        kfree(gone as *mut void);
+    }
+    kfree(name as *mut void);
+    return rc;
+}
+
+/// `src` mounted again on `dst` in the caller's namespace, with `opts` beside what `src`'s own mount refuses; with
+/// `all`, every mount below `src` too. The file of a mount namespace (nsfs.cee) is mounted only in an older one, as on
+/// Linux: one that held itself would never end.
+/// Safety: `start` is null or a directory the caller holds; `startname` null or NUL-terminated; the paths
+/// NUL-terminated; no lock held.
+@export("vfs_bind_at")
+unsafe fn bindPaths(
+    start: *mut vnode, startname: *CChar, src: *CChar, dst: *CChar, opts: u32, all: bool,
+) -> i32 {
+    let ns = mountns_current();
+    let r = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
+    let names = kmalloc(2 * VFS_PATH_MAX, 0) as *mut CChar;
+    var from = 0 as *mut vnode;
+    var at = 0 as *mut vnode;
+    var top = 0 as *mut vnode;
+    var rc = if (r.isNull() || names.isNull()) -ENOMEM
+        else vfs_lookup_named(start, startname, src, borrow mut from as *mut *mut vnode, names, VFS_PATH_MAX);
+    if (rc == 0) {
+        rc = vfs_lookup_named(start, startname, dst, borrow mut at as *mut *mut vnode, pathOf(r), VFS_PATH_MAX);
+    }
+    if (rc == 0) {
+        let held = mountns_of_file(from);
+        rc = if (!held.isNull() && Ptr.toBorrow(held as *mount_ns).id <= Ptr.toBorrow(ns as *mount_ns).id) -EINVAL
+            else 0;
+    }
+    if (rc == 0) {
+        let to = past(names as *CChar, VFS_PATH_MAX);
+        let _ = strlcpy(to, pathOf(r) as *CChar, VFS_PATH_MAX);
+        {
+            let x = Ptr.toBorrowMut(r);
+            x.opts = opts | vfs_mount_opts(Ptr.toBorrow(from as *vnode).mnt);
+        }
+        rc = bindOne(from, sourceName(ns, from, names as *CChar), at, r, borrow mut top as *mut *mut vnode);
+        if (rc == 0 && all) {
+            rc = bindBelow(from, names as *CChar, top, to as *CChar);
+            if (rc != 0) {
+                let _ = vfs_mount_detach_tree(top, ns); // all of it or nothing
+                top = 0 as *mut vnode;
+            }
+        }
+    } else {
+        kfree(r as *mut void);
+    }
+    if (!top.isNull()) {
+        vnode_put(top);
+    }
+    if (!from.isNull()) {
+        vnode_put(from);
+    }
+    if (!at.isNull()) {
+        vnode_put(at);
+    }
+    kfree(names as *mut void);
+    return rc;
+}

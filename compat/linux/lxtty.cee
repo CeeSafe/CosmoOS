@@ -108,6 +108,8 @@ extern "C" {
     fn tty_set_controlling(t: *mut tty) -> i32;
     fn tty_disassociate(t: *mut tty) -> i32;
     fn tty_get_pgrp(t: *mut tty, out: *mut u32) -> i32;
+    fn pid_meant(number: u32) -> u32;
+    fn pid_shown(pid: u32) -> u32;
     fn tty_set_pgrp(t: *mut tty, pgid: u32) -> i32;
     fn tty_get_sid(t: *mut tty, out: *mut u32) -> i32;
 }
@@ -237,7 +239,7 @@ unsafe fn ioctlTty(t: *mut tty, f: *mut file, req: u32, uarg: u64) -> i64 {
     if (req == LX_TIOCGPGRP) {
         var pgid: u32 = 0;
         let rc = tty_get_pgrp(t, borrow mut pgid as *mut u32);
-        return if (rc != 0) rc as i64 else putWord(uarg, pgid);
+        return if (rc != 0) rc as i64 else putWord(uarg, pid_shown(pgid));
     }
     if (req == LX_TIOCSPGRP) {
         let v = getWord(uarg);
@@ -247,12 +249,12 @@ unsafe fn ioctlTty(t: *mut tty, f: *mut file, req: u32, uarg: u64) -> i64 {
         if (v.value <= 0) {
             return -EINVAL as i64;
         }
-        return tty_set_pgrp(t, truncate<u32>(v.value)) as i64;
+        return tty_set_pgrp(t, pid_meant(truncate<u32>(v.value))) as i64;
     }
     if (req == LX_TIOCGSID) {
         var sid: u32 = 0;
         let rc = tty_get_sid(t, borrow mut sid as *mut u32);
-        return if (rc != 0) rc as i64 else putWord(uarg, sid);
+        return if (rc != 0) rc as i64 else putWord(uarg, pid_shown(sid));
     }
     if (req == LX_TIOCGPTN || req == LX_TIOCSPTLCK || req == LX_TIOCGPTLCK) {
         return ptyRequest(f, req, uarg);

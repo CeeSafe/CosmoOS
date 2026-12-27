@@ -176,9 +176,9 @@ of the jail is `EACCES` as a base, and so is a walk from it after `fchdir`;
 `chroot` with a second thread is `EINVAL`).
 
 **S11. A process sees and signals only its own domain, unless it is in
-the one the system booted in.** Every process belongs to a domain,
-inherited from its parent; a spawn may start a new one, and nothing
-leaves one. `procinfo` skips other domains entirely — invisible rather
+the one the system booted in; and those started inside its own.** Every
+process belongs to a domain, inherited from its parent; a spawn may start
+a new one inside it, and nothing leaves one. `procinfo` skips other domains entirely — invisible rather
 than merely unreadable — and a signal to another domain is `-ESRCH`
 rather than `-EPERM`, because refusing with "not permitted" would
 confirm the pid exists, which is what the domain is meant not to tell.
@@ -194,10 +194,15 @@ wrapping would eventually hand out 0 — the domain the system boots in,
 which sees everything. Four billion domains is not a number this will
 reach, which is exactly the reasoning that produces such bugs.
 
-This is deliberately *not* a pid namespace: pids are not renumbered, and
-the doc says so rather than implying otherwise. Nothing outside the
-domain is nameable, so the number tells a confined process nothing.
-Check: the user-mode self-test runs `ps` inside a domain and requires
+A domain that a Linux program starts has numbers of its own, from 1, and
+every number that crosses into or out of it is translated: what a process
+outside is called is 0 or `-ESRCH`, never the machine's number. Its first
+process has every other as a descendant or an adopted child, is not
+ended by them, and when it ends none of the domain is left and none
+starts there again.
+Check: `tests/host/test_domain.c` grows and ends random trees of domains
+against the same tree kept plainly, asking every number both ways; `lxns`
+has the whole of it in the system. And the user-mode self-test runs `ps` inside a domain and requires
 its own shell to be listed and `init` — pid 1, which certainly exists —
 not to be; and runs `kill 1` inside a domain and requires it to fail.
 The visibility check was confirmed against the bug: with the filter

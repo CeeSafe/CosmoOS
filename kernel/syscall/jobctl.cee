@@ -81,6 +81,8 @@ extern "C" {
     fn cred_current() -> *credentials;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    fn pid_meant(number: u32) -> u32;
+    fn pid_shown(pid: u32) -> u32;
     fn process_setpgid(pid: u32, pgid: u32) -> i32;
     fn process_getpgid(pid: u32, out: *mut u32) -> i32;
     fn process_setsid(out: *mut u32) -> i32;
@@ -130,9 +132,9 @@ unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *sysca
 /// Safety: the dispatcher's.
 unsafe fn arg32(a: *mut syscall_args, i: usize) -> i32 => truncate<i32>(arg(a, i));
 
-/// The `i`th argument as a pid_t, through C's (int).
+/// The `i`th argument as a pid_t, through C's (int), and the machine's number for it (domain.cee).
 /// Safety: the dispatcher's.
-unsafe fn argPid(a: *mut syscall_args, i: usize) -> u32 => truncate<u32>(arg(a, i));
+unsafe fn argPid(a: *mut syscall_args, i: usize) -> u32 => pid_meant(truncate<u32>(arg(a, i)));
 
 /// The calling process's handle table.
 /// Safety: in a process's thread.
@@ -155,7 +157,7 @@ unsafe fn setpgid(a: *mut syscall_args) -> i64 => process_setpgid(argPid(a, 0), 
 unsafe fn getpgid(a: *mut syscall_args) -> i64 {
     var pgid: u32 = 0;
     let rc = process_getpgid(argPid(a, 0), borrow mut pgid as *mut u32);
-    return orValue(rc, pgid);
+    return orValue(rc, pid_shown(pgid));
 }
 
 /// Safety: the dispatcher's.
@@ -164,7 +166,7 @@ unsafe fn setsid(a: *mut syscall_args) -> i64 {
     let _ = a;
     var sid: u32 = 0;
     let rc = process_setsid(borrow mut sid as *mut u32);
-    return orValue(rc, sid);
+    return orValue(rc, pid_shown(sid));
 }
 
 /// Safety: the dispatcher's.
@@ -172,7 +174,7 @@ unsafe fn setsid(a: *mut syscall_args) -> i64 {
 unsafe fn getsid(a: *mut syscall_args) -> i64 {
     var sid: u32 = 0;
     let rc = process_getsid(argPid(a, 0), borrow mut sid as *mut u32);
-    return orValue(rc, sid);
+    return orValue(rc, pid_shown(sid));
 }
 
 /// The tty behind a handle, referenced (the caller puts it), or null with the error in `err`. There are two ways to
@@ -206,7 +208,7 @@ unsafe fn tcgetpgrp(a: *mut syscall_args) -> i64 {
     var pgid: u32 = 0;
     let rc = tty_get_pgrp(t, borrow mut pgid as *mut u32);
     tty_put(t);
-    return orValue(rc, pgid);
+    return orValue(rc, pid_shown(pgid));
 }
 
 /// Safety: the dispatcher's.
@@ -269,7 +271,7 @@ unsafe fn tcsetpgrp(a: *mut syscall_args) -> i64 {
         return err as i64;
     }
     let pgid = arg32(a, 1);
-    let rc = if (pgid <= 0) -EINVAL else tty_set_pgrp(t, truncate<u32>(pgid));
+    let rc = if (pgid <= 0) -EINVAL else tty_set_pgrp(t, argPid(a, 1));
     tty_put(t);
     return rc as i64;
 }

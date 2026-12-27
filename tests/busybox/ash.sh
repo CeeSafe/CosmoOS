@@ -474,7 +474,8 @@ expect mount-noprv 1 "$(priv -d mount -- mount -t ramfs none m4 2>&1 | grep -c '
 expect mount-noprv-none 0 "$(grep -c " $T/m4 " /proc/mounts)"
 expect umount-noprv 1 "$(priv -d mount -- umount m1 2>&1 | grep -c 'Operation not permitted')"
 expect umount-noprv-kept 1 "$(grep -c " $T/m1 " /proc/mounts)"
-expect mount-remount 1 "$(mount -o remount,ro m1 2>&1 | grep -c 'Invalid argument')"
+mount -o remount,ro m1
+expect mount-remount "1 1" "$(grep -c " $T/m1 ramfs ro " /proc/mounts) $( (touch m1/g) 2>&1 | grep -c 'Read-only file system')"
 expect mount-nofs 1 "$(mount -t nosuchfs none m4 2>&1 | grep -c 'No such device')"
 expect mount-nodev 1 "$(mount -t cosmofs /dev/nosuchdisk m4 2>&1 | grep -c 'No such file or directory')"
 umount m1 && umount m2 && umount m3
