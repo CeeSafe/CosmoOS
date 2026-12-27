@@ -82,6 +82,33 @@ ssh -i cosmo_key -p 2222 -o UserKnownHostsFile=known_hosts root@127.0.0.1 priv |
 
 prints `net cred`.
 
+## Only signed programs
+
+A computer that does one job can be told to run nothing but the system's own programs and those of
+signed packages. A program that somebody leaves on it, or changes, then does not start:
+
+```text
+cosmo$ cosmo-programs signed
+cosmo$ reboot
+...
+cosmo$ cosmo-programs
+signed: 433 files known, 0 refused
+cosmo$ /root/mine
+[ WARN] programs: /root/mine does not run: it is in no signed list
+-sh: /root/mine: Permission denied
+```
+
+`pkg install` and `cosmo-upgrade` work as before, because what they bring is signed. What you compile
+on the machine, scripts started by their name and the programs of ordinary container images
+do not run. `sh FILE` still does: this checks programs, not what they read.
+
+Taking it back needs somebody at the machine: `cosmo-programs any`, and at the next start press Y
+when the loader asks, within ten seconds. No program can do that for you, which is
+the point. On a machine without a screen the serial port does as well. Set a firmware password and
+use Secure Boot ([Installing](installing.md), "Secure Boot") if somebody could change the firmware's settings.
+
+## The console
+
 The console is where the machine is administered. Note that a root
 session with fewer privileges can still edit files in `/etc` that a
 later boot runs with all of them ([Known limitations](limitations.md)).

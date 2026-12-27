@@ -154,11 +154,14 @@ def tar_archive(members):
 
 
 def sign(payload, key_path):
-    seed = modsign.read_hex_key(key_path, "secret key")
-    pub = modsign.secret_to_public(seed)
-    sig = modsign.ed25519_sign(seed, payload)
-    trailer = modsign.TRAILER.pack(sig, modsign.key_id(pub), modsign.VERSION, modsign.ALGO_ED25519, modsign.MAGIC)
-    return payload + trailer
+    return modsign.signed(payload, key_path)
+
+
+def sealed(manifest, files, key_path):
+    """The package: the archive, behind its end the manifest's own signature (docs/pkg/design.md, "The signed list"),
+    and the signature of it all. A pkg from before there was the first looks no further than the archive's end."""
+    list_signature = sign(manifest, key_path)[len(manifest):]
+    return sign(tar_archive([("+MANIFEST", 0o644, manifest)] + files) + list_signature, key_path)
 
 
 def write_atomic(path, blob):
@@ -282,8 +285,7 @@ def cmd_build(args):
             files[path] = (mode, f.read())
     ordered = [(p, files[p][0], files[p][1]) for p in sorted(files)]
     manifest = manifest_text(rec, ordered)
-    payload = tar_archive([("+MANIFEST", 0o644, manifest)] + ordered)
-    blob = sign(payload, args.sign_key)
+    blob = sealed(manifest, ordered, args.sign_key)
     name = f"{rec['name']}-{rec['version']}.cpk"
     write_atomic(os.path.join(args.out, name), blob)
     print(f"  PKG      {name} ({len(ordered)} files, {len(blob)} bytes)")
@@ -310,7 +312,7 @@ def pack(name, version, summary, files, key_path, depends=()):
     if len(set(paths)) != len(paths):
         die(f"{name}: a file is listed twice")
     manifest = manifest_text(rec, ordered)
-    return sign(tar_archive([("+MANIFEST", 0o644, manifest)] + ordered), key_path)
+    return sealed(manifest, ordered, key_path)
 
 
 def parse_package(path):

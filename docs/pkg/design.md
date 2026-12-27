@@ -48,6 +48,12 @@ checksum mismatch, a path with `..`, an absolute path, or a path that is
 not under a directory `pkg` may write to (anything is allowed except
 `/boot`, `/dev`, `/tmp`, `/mnt`) makes the package invalid.
 
+**The signed list.** After the tar's two zero blocks stand 88 bytes more, a second `COSMOSIG` trailer, whose signature
+covers the text of `+MANIFEST` alone; the package's own trailer comes behind and covers them too. So the manifest
+is a list that the kernel can check by itself, without the package, where only signed programs run
+(`docs/kernel/security/design.md`, "Signed programs"). `pkg` from before them reads to the zero blocks and does not see it, and a
+package without one installs as ever.
+
 ### Repository `INDEX`
 
 Stanzas separated by one blank line, sorted by name then version, with
@@ -436,6 +442,7 @@ install(pkg):
            commit: rename MANIFEST.new -> MANIFEST (one rename, one file)
   on any failure in phases 1 or 2: unlink the temporaries, remove the directories created, delete
            the staged record: the old record and the old files stand exactly as they were
+  the signed list, or that there is none: to /var/lib/programs/<name>, and to the kernel (/dev/programs)
   phase 3: rename every "<path>.pkgtmp" into place (a rename that fails is reported; verify shows it)
   if a previous version was installed: unlink files of the old manifest that the new one lacks
            (one that cannot be removed is appended to the record so it stays owned), remove its
@@ -454,6 +461,9 @@ A file that already exists and belongs to another installed package is
 a conflict, reported before writing (`pkg` scans the installed manifests
 for each path).
 
+Where only signed programs run, a package that brings no list, or one that the kernel refuses, is
+installed all the same, and `pkg` says that its programs will not run here.
+
 ### Removing
 
 `pkg remove NAME`: refuse when another installed package `depends:` on
@@ -467,7 +477,8 @@ untracked, so the database never lists files that are gone; if even the
 drop fails the command says the database is unwritable and that the
 record is stale until `pkg remove` is repeated; otherwise
 `rmdir` the recorded directories deepest first (non-empty ones are left)
-and remove the record.
+and remove the record, and the signed list with it (what is running goes on; the kernel forgets the files
+at its next start).
 
 ### Shared libraries (roadmap 1.1 P4)
 

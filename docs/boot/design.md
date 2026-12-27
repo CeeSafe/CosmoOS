@@ -71,6 +71,7 @@ Keys the kernel reads:
 |---|---|
 | `root=PARTUUID=<guid>` | the root filesystem is on the GPT partition with that unique GUID (any case) |
 | `root=<device>` | the root filesystem is on the named block device (`vda2`); for development, since names depend on probe order |
+| `programs=signed` | only files in a signed list run (docs/kernel/security/design.md, "Signed programs"); any other word but `any` means the same, so that a slip of the pen does not switch it off. The loader puts it there where the machine's setting says so ("Signed programs") |
 | `random.firmware=off` | the kernel neither mixes nor credits the firmware's seed (boot protocol v10): for a machine whose firmware is not trusted to generate, and for the entropy boot that must be seeded by its virtio-rng alone (`make test-entropy`) |
 | `acpi.aml=off` | none of the machine's own programs runs (docs/drivers/acpi/design.md, "The machine's own programs"): no `\_PTS`, no power button, no device that only the tables name. For a machine whose tables make trouble |
 | `pci.ignore=<bb:dd.f>` | PCI's enumeration passes over the function, as if it were not there (`drivers/pci/pci_ignore.cee`); several are separated by commas. For a device that keeps a machine from starting |
@@ -280,6 +281,33 @@ once restarts once more. A machine with Secure Boot off can be given another loa
 looks at no floor. A signed loader from before the floor would do as well: none was ever
 released, and one's own is taken out with `dbx`. Restoring the firmware's settings may clear
 the variable. The first version is 0: nothing is refused until a release raises it.
+
+## Signed programs
+
+Which programs may run is the kernel's to hold
+([its design](../kernel/security/design.md), "Signed programs"). *That* it has to hold it cannot be a word on the
+disk, which could be taken off the disk. So it is kept as the floor is: in a firmware variable, `CosmoPrograms`
+of CosmoOS's own GUID, which only boot services can read or write (`boot/uefi/programs.cee`).
+
+- **Asking.** `cosmo-programs signed` or `any` writes `\cosmo.run` to the ESP: `COSMORUN` and the word.
+  Nothing signs it.
+- **To be stricter** needs no more: the next start sets the variable. The most that somebody who writes the file
+  gains is that less runs.
+- **To be less strict** is asked at the machine: the loader says that somebody wants it, and takes only a
+  Y on its keyboard within ten seconds. Without one the setting stays, and the next start asks again.
+- **The kernel is told** with `programs=signed` in front of the verified command line. The first word
+  with a key wins, so nothing behind it takes that back.
+- **A variable that can't be read** may say that the setting is on, so nothing starts, as with the floor. One that a
+  running system made, which has runtime access, is not the setting and goes.
+- **A system from before the setting** has no `programs` in its boot archive, and would run
+  anything. With the setting on the loader refuses it, and `cosmo-upgrade` before it.
+
+An image can have `programs=signed` in its own signed command line instead (`make
+CMDLINE='root=boot-disk programs=signed' image`): then it is part of the system and no
+machine's choice.
+
+**What it does not do.** As for the floor: with Secure Boot off another loader can be started, and restoring the
+firmware's settings may clear the variable. `\cosmo.run` sets it again at the next start while it is there.
 
 ## Measured boot
 

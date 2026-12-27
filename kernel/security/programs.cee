@@ -1,0 +1,477 @@
+// programs.cee - A setting under which only known programs run (backlog BOOT-4; docs/kernel/security/design.md,
+// "Signed programs").
+//
+// Verified boot ends at the boot archive: what an installed system runs comes from its disk, and nothing said whether
+// that is what was installed. With the setting on (`programs=signed`), a file runs, or is mapped to be run, only when
+// the SHA-512 of its bytes is in a list that somebody the kernel trusts has signed. The boot archive holds the list of
+// the system's own files, and each package brings its own (docs/pkg/design.md, "The signed list").
+//
+// What was looked at must be what runs. A file's page cache counts its changes, and a file that was found in a list
+// stays known until the next one. A mapping to run from makes the file busy, as a running program's text always was:
+// nothing writes to it while it is mapped, and none is made from a file that changed after the look.
+//
+// Not looked at: memory that a program fills itself and runs (a JIT compiler does that), and what an interpreter reads.
+
+@header("kernel/bootarchive.h", "kernel/cmdline.h", "kernel/cred.h", "kernel/crypto.h", "kernel/elf.h", "kernel/errno.h",
+    "kernel/kmalloc.h", "kernel/log.h", "kernel/modsig.h", "kernel/mutex.h", "kernel/pagecache.h", "kernel/panic.h",
+    "kernel/version.h", "kernel/vfs.h", "kernel/vmm.h")
+extern "C" {
+    struct pagecache {
+        changes: u64;
+        known: bool;
+    }
+    struct vnode {
+        lock: mutex;
+        guest_maps: u32;
+        size: u64;
+        pc: pagecache;
+    }
+    struct file {
+        priv: *mut void;
+    }
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        open_priv: u32;
+    }
+    struct sha512_ctx;
+    @cvalue("sizeof(struct sha512_ctx)")
+    const CONTEXT: usize = 208;
+    const EACCES: i32 = 13;
+    const EFBIG: i32 = 27;
+    const EINVAL: i32 = 22;
+    const EKEYREJECTED: i32 = 129;
+    const ENOMEM: i32 = 12;
+    const ETXTBSY: i32 = 26;
+    const KLOG_INFO: i32 = 1;
+    const KLOG_WARN: i32 = 2;
+    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("VM_PROT_RW")
+    const READ_WRITE: u32 = 3;
+    const VM_PROT_EXEC: u32 = 4;
+    const VM_MAP_TEXT: u32 = 4;
+    static g_security_version: u32;
+    fn bootarchive_find(name: *CChar, data: *mut *void, size: *mut usize) -> bool;
+    fn cmdline_get(key: *CChar, out: *mut CChar, len: usize) -> i32;
+    fn exec_vnode_read(vn: *mut vnode, off: u64, buf: *mut void, n: usize) -> i32;
+    fn modsig_check(file: *void, size: usize, payload: *mut usize, why: *mut *CChar) -> i32;
+    fn pagecache_lock(vn: *mut vnode);
+    fn pagecache_unlock(vn: *mut vnode);
+    fn pagecache_map_writes(vn: *mut vnode) -> bool;
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    fn sha512_init(c: *mut sha512_ctx);
+    fn sha512_update(c: *mut sha512_ctx, data: *void, len: usize);
+    fn sha512_final(c: *mut sha512_ctx, out: *mut u8);
+    fn vm_kernel_alloc(size: usize, flags: u32, prot: u32) -> u64;
+    fn vm_kernel_free(base: u64);
+}
+
+/// A file as the lists know it: the first half of its SHA-512.
+const KEY: usize = 32;
+const HEX: usize = 128; // the whole, as a list has it
+/// The longest list: a package of 4,096 files with names as long as they may be is under 2 MiB.
+const LIST_MAX: usize = 4 << 20;
+/// The most files that are known: it bounds what the lists take, 64 MiB.
+const FILES_MAX: usize = 1 << 20;
+const PIECE: usize = 64 << 10;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+
+static mut ON: bool = false;
+/// The known files: a hash table with open addresses, never more than half full. A key is its own hash, and one of
+/// all zeros is an empty place. LOCK's.
+static mut LOCK: mutex = mutex {};
+static mut PLACES: *mut u8 = 0 as *mut u8;
+static mut ROOM: usize = 0;
+static mut COUNT: usize = 0;
+/// One write to /dev/programs at a time, from its bytes to its list's answer: what is signed is what is taken.
+static mut WRITING: mutex = mutex {};
+/// What was refused, for kernel.programs.
+static REFUSED: AtomicU64 = AtomicU64.constant(0);
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: openIt, release: closeIt, write_file: writeIt, open_priv: PRIV_SYS_ADMIN,
+};
+
+/// Safety: LOCK is for the kernel's life; in thread context.
+fn lock() {
+    unsafe { mutex_lock(borrow mut LOCK as *mut mutex); }
+}
+
+/// Safety: this thread holds it.
+fn unlock() {
+    unsafe { mutex_unlock(borrow mut LOCK as *mut mutex); }
+}
+
+// ---- The known files ----
+
+/// Where `key` is, or the empty place where it would go.
+/// Safety: LOCK held, or at boot; `places` has `room` keys, a power of two, and an empty one among them.
+unsafe fn placeOf(places: *mut u8, room: usize, key: Slice<u8>) -> *mut u8 {
+    var at: usize = 0;
+    for (i in 0..8usize) {
+        at = at << 8 | key[i] as usize;
+    }
+    loop {
+        at = at & (room - 1);
+        let p = places.add(at * KEY);
+        let there = Slice.fromRaw(p as *u8, KEY);
+        if (there == key || isEmpty(there)) {
+            return p;
+        }
+        at += 1;
+    }
+}
+
+fn isEmpty(key: Slice<u8>) -> bool {
+    for (b in key) {
+        if (b != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Makes room for `more` keys: 0, or -ENOMEM.
+/// Safety: LOCK held.
+unsafe fn grow(more: usize) -> i32 {
+    var room: usize = if (ROOM == 0) 1024 else ROOM;
+    while (room < (COUNT + more) * 2) {
+        room *= 2;
+    }
+    if (room == ROOM) {
+        return 0;
+    }
+    let base = if (room > FILES_MAX * 2) 0u64 else vm_kernel_alloc(room * KEY, 0, READ_WRITE);
+    if (base == 0) {
+        return -ENOMEM;
+    }
+    let places = base as usize as *mut u8;
+    for (i in 0..ROOM) {
+        let key = Slice.fromRaw(PLACES.add(i * KEY) as *u8, KEY);
+        if (!isEmpty(key)) {
+            SliceMut.fromRaw(placeOf(places, room, key), KEY).copyFrom(key);
+        }
+    }
+    if (ROOM != 0) {
+        vm_kernel_free(PLACES as usize as u64);
+    }
+    PLACES = places;
+    ROOM = room;
+    return 0;
+}
+
+fn hexDigit(c: u8) -> i32 => if (c >= 48 && c <= 57) c as i32 - 48 else if (c >= 97 && c <= 102) c as i32 - 87 else -1;
+
+/// The key in a list's line, `file: PATH MODE SIZE SHA512`; false when it is no such line.
+fn keyIn(line: Slice<u8>, key: SliceMut<u8>) -> bool {
+    var spaces = 0;
+    for (b in line) {
+        spaces += if (b == SPACE) 1 else 0;
+    }
+    if (spaces != 4 || line.length < HEX + 1 || line[line.length - HEX - 1] != SPACE) {
+        return false;
+    }
+    let hex = line[line.length - HEX..];
+    for (i in 0..HEX) {
+        let v = hexDigit(hex[i]);
+        if (v < 0) {
+            return false;
+        }
+        if (i < KEY * 2) {
+            let d = truncate<u8>(v);
+            key[i / 2] = if (i % 2 == 0) d << 4 else key[i / 2] | d;
+        }
+    }
+    return !isEmpty(key);
+}
+
+/// A list's text looked through: how many files it has.
+struct Seen {
+    files: usize;
+    /// It is a list.
+    good: bool;
+    /// Its `floor:`, the security version of the system whose files it lists; the kernel's own without one.
+    version: u64;
+}
+
+const NONE: Seen = Seen { files: 0, good: false, version: 0 };
+
+/// Goes through the list's lines; with `keep` its files are known from now on.
+/// Safety: with `keep`, LOCK is held and there is room for them.
+unsafe fn walk(text: Slice<u8>, keep: bool) -> Seen {
+    var seen = Seen { files: 0, good: true, version: 0xFFFF_FFFF };
+    if (!text.startsWith("name: ".bytes()) || text[text.length - 1] != NEWLINE) {
+        return NONE;
+    }
+    var at: usize = 0;
+    while (at < text.length) {
+        let from = at;
+        while (text[at] != NEWLINE) {
+            at += 1;
+        }
+        let line = text[from..at];
+        at += 1;
+        if (line.startsWith("floor: ".bytes())) {
+            seen.version = 0;
+            for (b in line[7..]) {
+                seen.version = seen.version.saturatingMul(10).saturatingAdd(if (b >= 48 && b <= 57) b as u64 - 48 else 0);
+            }
+        }
+        if (!line.startsWith("file: ".bytes())) {
+            continue;
+        }
+        var key: [u8; 32] = [0; 32];
+        if (!keyIn(line, mut key[..])) {
+            return NONE;
+        }
+        seen.files += 1;
+        if (keep) {
+            let place = SliceMut.fromRaw(placeOf(PLACES, ROOM, key[..]), KEY);
+            COUNT += if (isEmpty(place)) 1 else 0;
+            place.copyFrom(key[..]);
+        }
+    }
+    return seen;
+}
+
+/// Takes a signed list: a package's manifest, or the system's own, with the trailer that signs it. 0, or -ENOKEY,
+/// -EKEYREJECTED for a signature that does not hold or an older system's list, -EINVAL for what is no list, -ENOMEM.
+/// Safety: thread context.
+unsafe fn take(list: Slice<u8>) -> i32 {
+    var size: usize = 0;
+    var why = 0 as *CChar;
+    var rc = modsig_check(list.ptr as *void, list.length, borrow mut size as *mut usize, borrow mut why as *mut *CChar);
+    if (rc != 0) {
+        klog(truncate<u32>(KLOG_WARN), "programs: a list was refused: %s\0".ptr as *CChar, why);
+        return rc;
+    }
+    let seen = if (size == 0) NONE else walk(list[..size], false);
+    if (!seen.good) {
+        klog(truncate<u32>(KLOG_WARN), "programs: a list was refused: it is signed, and no list of files\0".ptr as *CChar);
+        return -EINVAL;
+    }
+    if (seen.version < (borrow g_security_version as *u32).readVolatile() as u64) {
+        klog(truncate<u32>(KLOG_WARN), "programs: a list was refused: it is of a system older than this one allows\0".ptr as *CChar);
+        return -EKEYREJECTED;
+    }
+    lock();
+    rc = grow(seen.files);
+    if (rc == 0) {
+        let _ = walk(list[..size], true);
+    }
+    unlock();
+    return rc;
+}
+
+// ---- A file ----
+
+/// Whether the file's `size` bytes are in a list; an errno when it cannot be read.
+/// Safety: `vn` is a regular file the caller holds, no lock held.
+unsafe fn listed(vn: *mut vnode, size: u64) -> i32 {
+    let piece = kmalloc(PIECE + CONTEXT, 0);
+    if (piece.isNull()) {
+        return -ENOMEM;
+    }
+    let c = (piece as *mut u8).add(PIECE) as *mut sha512_ctx;
+    sha512_init(c);
+    var off: u64 = 0;
+    var rc = 0;
+    while (off < size && rc == 0) {
+        let n = if (size - off < PIECE as u64) truncate<usize>(size - off) else PIECE;
+        rc = exec_vnode_read(vn, off, piece, n);
+        sha512_update(c, piece as *void, if (rc == 0) n else 0);
+        off += n as u64;
+    }
+    var sum: [u8; 64] = [0; 64];
+    sha512_final(c, borrow mut sum[0] as *mut u8);
+    kfree(piece);
+    if (rc != 0) {
+        return rc;
+    }
+    lock();
+    let known = ROOM != 0 && !isEmpty(sum[..KEY]) && !isEmpty(Slice.fromRaw(placeOf(PLACES, ROOM, sum[..KEY]) as *u8, KEY));
+    unlock();
+    return if (known) 1 else 0;
+}
+
+/// Looks at a file that is to run, if it was not since it last changed: 0 when it may, and `*seen` is what
+/// programs_same compares; -EACCES when no list has it, -ETXTBSY when somebody can write to it, or an errno.
+/// Safety: `vn` is a regular file the caller holds, no lock held; `seen` is writable; `name` is its name or null.
+@export("programs_check")
+unsafe fn checkC(vn: *mut vnode, name: *CChar, seen: *mut u64) -> i32 {
+    if (!ON) {
+        return 0;
+    }
+    let v = Ptr.toBorrowMut(vn);
+    // A write counts itself before it is made, and holds the file's lock for both: so the count and the size that are
+    // read under that lock belong together, and whatever is written later changes the count again.
+    let whole = borrow mut v.lock as *mut mutex;
+    mutex_lock(whole);
+    let size = v.size;
+    pagecache_lock(vn);
+    let changes = v.pc.changes;
+    let known = v.pc.known;
+    let open = pagecache_map_writes(vn) || v.guest_maps != 0;
+    pagecache_unlock(vn);
+    mutex_unlock(whole);
+    seen.write(changes);
+    if (known || open) {
+        return if (known) 0 else -ETXTBSY;
+    }
+    let found = listed(vn, size);
+    if (found <= 0) {
+        if (found == 0) {
+            REFUSED.fetchAddWith(1, Ordering.Relaxed);
+            klog(
+                truncate<u32>(KLOG_WARN), "programs: %s does not run: it is in no signed list\0".ptr as *CChar,
+                if (name.isNull()) "a library\0".ptr as *CChar else name,
+            );
+        }
+        return if (found == 0) -EACCES else found;
+    }
+    pagecache_lock(vn);
+    let same = v.pc.changes == changes && !pagecache_map_writes(vn) && v.guest_maps == 0;
+    v.pc.known = same;
+    pagecache_unlock(vn);
+    return if (same) 0 else -ETXTBSY;
+}
+
+/// Whether the file is still what programs_check saw, once its bytes were read: 0 or -ETXTBSY.
+/// Safety: as checkC.
+@export("programs_same")
+unsafe fn sameC(vn: *mut vnode, seen: u64) -> i32 {
+    if (!ON || vn.isNull()) {
+        return 0;
+    }
+    pagecache_lock(vn);
+    let same = Ptr.toBorrow(vn as *vnode).pc.changes == seen;
+    pagecache_unlock(vn);
+    return if (same) 0 else -ETXTBSY;
+}
+
+/// A file about to be mapped: one to run from is looked at, and its mapping makes it busy; another's memory never
+/// becomes one to run. 0 or programs_check's answer.
+/// Safety: as checkC; `maxprot` and `flags` are the mapping's, to be changed.
+@export("programs_map")
+unsafe fn mapC(vn: *mut vnode, prot: u32, maxprot: *mut u32, flags: *mut u32) -> i32 {
+    if (!ON) {
+        return 0;
+    }
+    if ((prot & VM_PROT_EXEC) == 0) {
+        maxprot.write(maxprot.read() & ~VM_PROT_EXEC);
+        return 0;
+    }
+    flags.write(flags.read() | VM_MAP_TEXT);
+    var seen: u64 = 0;
+    return checkC(vn, 0 as *CChar, borrow mut seen as *mut u64);
+}
+
+/// The mapping's record is about to go on the file's list: false for a text of a file that changed since it was looked
+/// at. One that can write to the file counts as a change.
+/// Safety: the file's cache lock is held, and for a text its vnode's.
+@export("programs_link")
+unsafe fn linkC(vn: *mut vnode, text: bool, writes: bool) -> bool {
+    let pc = Ptr.toBorrowMut(vn);
+    if (writes) {
+        pc.pc.changes += 1;
+        pc.pc.known = false;
+    }
+    return !text || !ON || pc.pc.known;
+}
+
+// ---- The setting, and the lists that a program brings ----
+
+/// One open of /dev/programs: the list as far as it was written.
+/// Safety: `f` is this open's.
+@callback
+unsafe fn openIt(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let base = vm_kernel_alloc(LIST_MAX + PAGE, 0, READ_WRITE); // its pages come as they are written to
+    let o = Ptr.toBorrowMut(f);
+    o.priv = base as usize as *mut void;
+    return if (base == 0) -ENOMEM else 0;
+}
+
+const PAGE: usize = 4096;
+
+/// Safety: as openIt.
+@callback
+unsafe fn closeIt(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    vm_kernel_free(Ptr.toBorrow(f as *file).priv as usize as u64);
+}
+
+/// More of a list, whose end is its signature's: the write that brings that answers for the whole.
+/// Safety: `buf` holds `len` bytes.
+@callback
+unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = off;
+    if (!ON) {
+        return truncate<i64>(len);
+    }
+    mutex_lock(borrow mut WRITING as *mut mutex);
+    let rc = more(f, buf, len);
+    mutex_unlock(borrow mut WRITING as *mut mutex);
+    return rc;
+}
+
+/// Safety: as writeIt; WRITING is held, since a device's writes come beside each other, on one open file too.
+unsafe fn more(f: *mut file, buf: *void, len: usize) -> i64 {
+    let length = Ptr.toBorrow(f as *file).priv as *mut usize;
+    let text = (length as *mut u8).add(PAGE);
+    let had = length.read();
+    if (len > LIST_MAX - had) {
+        return -EFBIG as i64;
+    }
+    SliceMut.fromRaw(text.add(had), len).copyFrom(Slice.fromRaw(buf as *u8, len));
+    length.write(had + len);
+    let list = Slice.fromRaw(text as *u8, had + len);
+    if (len == 0 || !list.endsWith("COSMOSIG".bytes())) {
+        return truncate<i64>(len);
+    }
+    length.write(0);
+    let rc = take(list);
+    return if (rc != 0) rc as i64 else truncate<i64>(len);
+}
+
+/// kernel.programs: "any", or "signed", how many files are known and how many were refused.
+/// Safety: `out` is writable.
+@export("programs_state")
+unsafe fn stateC(known: *mut u64, refused: *mut u64) -> bool {
+    lock();
+    known.write(COUNT as u64);
+    unlock();
+    refused.write(REFUSED.loadWith(LoadOrdering.Relaxed));
+    return ON;
+}
+
+/// Before the first program runs from a file: reads the setting, and with it on the system's own list.
+/// Safety: at boot, on one CPU, with /dev there.
+@export("programs_init")
+unsafe fn initC() {
+    mutex_init(borrow mut LOCK as *mut mutex, "programs\0".ptr as *CChar);
+    mutex_init(borrow mut WRITING as *mut mutex, "programs-write\0".ptr as *CChar);
+    if (ramfs_mkchr("/dev/programs\0".ptr as *CChar, 128, borrow OPS as *chrdev_ops, 0 as *mut void, 0 as *mut *mut vnode) != 0) {
+        klog(truncate<u32>(KLOG_WARN), "programs: no /dev/programs\0".ptr as *CChar);
+    }
+    var said: [u8; 8] = [0; 8];
+    let got = cmdline_get("programs\0".ptr as *CChar, borrow mut said[0] as *mut u8 as *mut CChar, 8);
+    // Whatever stands there but `any` is on: a word mistyped does not switch a protection off.
+    ON = got == -2 || (got >= 0 && said[..4] != "any\0".bytes());
+    if (!ON) {
+        return;
+    }
+    var data = 0 as *void;
+    var size: usize = 0;
+    let found = bootarchive_find("programs\0".ptr as *CChar, borrow mut data as *mut *void, borrow mut size as *mut usize);
+    let rc = if (found) take(Slice.fromRaw(data as *u8, size)) else -EINVAL;
+    klog(
+        truncate<u32>(if (rc == 0) KLOG_INFO else KLOG_WARN),
+        (if (rc == 0) "programs: only signed ones run: %u files of the system are known\0"
+            else "programs: only signed ones run, and the system's own list is missing or refused: %u are known\0").ptr as *CChar,
+        truncate<u32>(COUNT),
+    );
+}

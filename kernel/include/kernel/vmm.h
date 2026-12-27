@@ -274,14 +274,13 @@ int vm_user_map_anon_replace(struct vm_space *space, uint64_t base, size_t size,
  * "busy" while it exists and a write to it is -ETXTBSY
  * (docs/audit/next-subsystem-elf-shared-text.md).
  *
- * Only `elf_load_into` passes it, and that is the point. "Shared and
- * executable" is not the same question: a program may map a file
- * executable and write to it on purpose -- the page cache syncs the
- * instruction cache for exactly that case -- and refusing those writes
- * broke that behaviour and its test. What must not change underneath a
- * process is the program it is *running*.
+ * Only `elf_load_into` passes it, and that is the point. "Shared and executable" is not the same question: a program may
+ * map a file executable and write to it on purpose -- the page cache syncs the instruction cache for exactly that case
+ * -- and refusing those writes broke that behaviour and its test. What must not change underneath a process is the
+ * program it is *running*. Where only signed programs run, programs_map sets it on every mapping to run from.
  */
 #define VM_MAP_TEXT    (1u << 2)
+int programs_map(struct vnode *vn, vm_prot_t prot, vm_prot_t *maxprot, unsigned *flags);   /* security/programs.cee */
 int vm_user_map_file(struct vm_space *space, uint64_t base, size_t size, vm_prot_t prot, vm_prot_t maxprot,
                      unsigned flags, struct vnode *vn, uint64_t off, const char *name);
 

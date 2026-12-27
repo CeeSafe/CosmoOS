@@ -14,7 +14,7 @@ PKG_SRCS := pkg/pkg.c pkg/manifest.c pkg/tar.c pkg/verify.c pkg/ceesafe_panic.c 
 	userland/lib/rootsnap.c kernel/security/sha512.c kernel/security/ed25519.c
 # Generated from CeeSafe (build/cee.mk): the decoders (pkg/pkgparse.cee) and CeeSafe's runtime; ceesafe_panic.c is
 # the panic hook they need in a user program.
-PKG_CEE_SRCS := pkg/pkgparse.c kernel/ceesafe/ceesafe_rt_core.c
+PKG_CEE_SRCS := pkg/pkgparse.c userland/lib/signedlists.c kernel/ceesafe/ceesafe_rt_core.c
 PKG_OBJS := $(addprefix $(OUT)/pkgprog/,$(patsubst %.c,%.o,$(PKG_SRCS)))
 PKG_CEE_OBJS := $(addprefix $(OUT)/pkgprog/,$(patsubst %.c,%.o,$(PKG_CEE_SRCS)))
 

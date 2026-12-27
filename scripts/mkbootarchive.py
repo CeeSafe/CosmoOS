@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mkbootarchive.py [--strip OBJCOPY] OUTPUT.tar NAME=PATH|NAME@TARGET|NAME/=DIR ...
+"""mkbootarchive.py [--strip OBJCOPY] [--list-key KEY] OUTPUT.tar NAME=PATH|NAME@TARGET|NAME/=DIR ...
 
 Write a reproducible ustar archive for the kernel's boot archive parser
 (kernel/core/bootarchive.cee). Entries are written in the order given, so
@@ -15,14 +15,33 @@ files are known only once it is built (a sysroot's headers).
 --strip OBJCOPY leaves the debug sections of each program and library out:
 nothing on the system reads them, and they are half of it. A file that is
 signed, as a kernel module is, stays as it is.
+
+--list-key KEY adds `programs`, the signed list of the files (docs/kernel/
+security/design.md, "Signed programs"): a line for each as a package's
+manifest has it, and the security version of the system they are of.
 """
 
+import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import modsign  # noqa: E402
+
 BLOCK = 512
+PROTOCOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "boot", "protocol", "cosmoboot.h")
+
+
+def signed_list(files, key):
+    """files: (name, bytes) of each regular file."""
+    with open(PROTOCOL) as f:
+        floor = int(re.search(r"^#define COSMO_SECURITY_VERSION (\d+)", f.read(), re.M)[1])
+    text = f"name: cosmoos\nfloor: {floor}\n" + "".join(
+        f"file: {n} 0644 {len(data)} {hashlib.sha512(data).hexdigest()}\n" for n, data in files if " " not in n)
+    return modsign.signed(text.encode("ascii"), key)
 
 
 def octal(value, width):
@@ -68,11 +87,15 @@ def shipped(path, strip):
     return data
 
 
-def add_file(name, path, seen, chunks, strip=None):
+def add_file(name, path, seen, chunks, files, strip=None):
+    add_bytes(name, shipped(path, strip), seen, chunks, files)
+
+
+def add_bytes(name, data, seen, chunks, files):
     if name in seen:
         raise SystemExit(f"mkbootarchive: duplicate entry {name}")
     seen.add(name)
-    data = shipped(path, strip)
+    files.append((name, data))
     chunks.append(header(name, len(data)))
     chunks.append(data)
     chunks.append(b"\0" * ((-len(data)) % BLOCK))
@@ -92,16 +115,19 @@ def tree_files(top):
 
 
 def main(argv):
-    strip = None
+    key = strip = None
     if argv[1:2] == ["--strip"]:
         strip = argv[2]
+        argv = argv[:1] + argv[3:]
+    if argv[1:2] == ["--list-key"]:
+        key = argv[2]
         argv = argv[:1] + argv[3:]
     if len(argv) < 2:
         sys.stderr.write(__doc__)
         return 2
     out = argv[1]
     seen = set()
-    chunks = []
+    chunks, files = [], []
     for spec in argv[2:]:
         eq, at = spec.find("="), spec.find("@")
         if at >= 0 and (eq < 0 or at < eq):
@@ -118,9 +144,12 @@ def main(argv):
             if not os.path.isdir(path):
                 raise SystemExit(f"mkbootarchive: {name}= wants a directory, got {path}")
             for rel in tree_files(path):
-                add_file(name + rel, os.path.join(path, rel), seen, chunks, strip)
+                add_file(name + rel, os.path.join(path, rel), seen, chunks, files, strip)
             continue
-        add_file(name, path, seen, chunks, strip)
+        add_file(name, path, seen, chunks, files, strip)
+    if key:
+        # A CD's copy of the live disk is no file of a system.
+        add_bytes("programs", signed_list([f for f in files if not f[0].startswith("bootvol/")], key), seen, chunks, files)
     chunks.append(b"\0" * (2 * BLOCK))
     blob = b"".join(chunks)
     tmp = out + ".tmp"

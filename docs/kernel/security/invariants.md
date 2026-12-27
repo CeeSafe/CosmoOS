@@ -409,3 +409,12 @@ set from it at each switch to a program's thread (`x86_spec_thread`), or it is
 in the thread's own `PSTATE`. What was asked for good is not taken back by the
 thread, its children or `exec`. Check: `test_spec` (every processor and every
 wish), `lxspec` (`change`, `heirs`, `exec`, `bit`).
+
+**S23. With `programs=signed`, no file's bytes run that are not in a signed list.** Every
+start of a program and every mapping with `VM_PROT_EXEC` of a file goes through
+`programs_check`; `pagecache.known` is set only when the bytes hashed were those of one
+count of `changes` with nobody able to write to them, and every write clears it under the same lock;
+an executable mapping is linked only while it is set, and makes the file busy. A list counts
+only with a signature by a key of the kernel's ring. The setting does not change while the
+kernel runs. Check: `test_programs` (lists of any shape against a model, changes before, while and after
+the look, mappings); `make test-programs`.

@@ -78,9 +78,8 @@ static void image_drop(struct process_image *img)
     kfree(img->name);
 }
 
-/* Look `path` up from the caller's directory, require a regular file the
- * caller may execute, and read what decides its loading into a kernel
- * buffer the caller frees with vm_kernel_free (execread.cee).
+/* Look `path` up from the caller's directory, require a regular file the caller may execute, and read what decides its
+ * loading into a kernel buffer the caller frees with vm_kernel_free (execread.cee).
  *
  * It took the calling process as a parameter to reach `cur->cwd`. It asks
  * `process_cwd_get()` instead, which is the calling process by
@@ -141,7 +140,9 @@ static int read_executable_named(const char *path, struct vnode *file, struct pr
      * (docs/audit/next-subsystem-elf-shared-text.md): the lookup's. */
     struct cosmo_stat st;
     vnode_stat(exe, &st);
-    rc = exec_image_read(exe, st.size, &img->data);
+    rc = programs_check(exe, path, &img->seen);
+    if (rc == 0)
+        rc = exec_image_read(exe, st.size, &img->data);
     if (rc) {
         vnode_put(exe);
         vnode_put(img->via);

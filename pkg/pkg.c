@@ -1,11 +1,9 @@
 /*
- * pkg.c - The package manager (docs/pkg/): update, install, remove,
- * upgrade, list, info, search, verify. Everything untrusted (packages,
- * the index) is verified before a byte of it is acted on; installation
- * writes through temporary names and rename and rolls one package back
- * on failure; the database is text under /var/db/pkg. A repository is a
- * directory or a URL (/etc/pkg/repos.conf); a network one is fetched
- * through /bin/cosmo-fetch and its index must be fresh (PK10).
+ * pkg.c - The package manager (docs/pkg/): update, install, remove, upgrade, list, info, search, verify. Everything
+ * untrusted (packages, the index) is verified before a byte of it is acted on; installation writes through temporary
+ * names and rename and rolls one package back on failure; the database is text under /var/db/pkg. A repository is a
+ * directory or a URL (/etc/pkg/repos.conf); a network one is fetched through /bin/cosmo-fetch and its index must be
+ * fresh (PK10).
  */
 
 #include <dirent.h>
@@ -24,12 +22,13 @@
 #include "verify.h"
 
 static bool g_dry_run, g_force, g_reinstall;
-/* --stop-after=N (test-upgrade's PKG-3 stages): after N packages are in
- * place the transaction stops where it is, its writes on disk, and waits
- * to be killed -- an interruption between two packages, made exact. */
+/* --stop-after=N (test-upgrade's PKG-3 stages): after N packages are in place the transaction stops where it is, its
+ * writes on disk, and waits to be killed -- an interruption between two packages, made exact. */
 static int g_stop_after = -1;
 static int g_committed;
 static struct index g_index;
+void signedlist_new(const char *name, const char *text, size_t n, const uint8_t *sig);   /* userland/lib/signedlists.cee */
+void signedlist_drop(const char *name);
 static bool g_index_loaded;
 
 /* --- files ------------------------------------------------------------------ */
@@ -312,6 +311,7 @@ static int installed_drop(const char *name)
         return -1;
     snprintf(path, sizeof(path), PKG_DB_INSTALLED "/%s", name);
     rmdir(path);
+    signedlist_drop(name);
     return 0;
 }
 
@@ -651,6 +651,7 @@ struct loaded {
     const uint8_t **data;   /* per manifest file, into blob */
     char *manifest_text;
     size_t manifest_len;
+    const uint8_t *list_sig;   /* the manifest's own signature, into blob; NULL without one */
 };
 
 static void loaded_free(struct loaded *l)
@@ -662,8 +663,7 @@ static void loaded_free(struct loaded *l)
     memset(l, 0, sizeof(*l));
 }
 
-/* Read, verify the signature, parse and cross-check the manifest against
- * the members. Returns EXIT_* on failure with a message printed. */
+/* Read, verify the signature, parse and cross-check the manifest against the members. Returns EXIT_* on failure. */
 static int load_package(const char *path, const struct index_entry *expect, struct loaded *l)
 {
     memset(l, 0, sizeof(*l));
@@ -743,6 +743,8 @@ static int load_package(const char *path, const struct index_entry *expect, stru
     }
     l->manifest_text = text;   /* owned by `l` from here (loaded_free) */
     l->manifest_len = manifest_size;
+    if (l->payload == r.pos + 1024 + 88 && memcmp(l->blob + l->payload - 8, "COSMOSIG", 8) == 0)
+        l->list_sig = l->blob + r.pos + 1024;   /* behind the archive's end (docs/pkg/design.md, "The signed list") */
     return 0;
 out:
     free(text);
@@ -1303,14 +1305,10 @@ static int install_loaded_files(struct loaded *l)
         return EXIT_FAILED;
     }
 
-    /*
-     * Phase 1: every file is written as "<path>.pkgtmp"; nothing visible
-     * changes and a previous version's files are untouched. Phase 2: the
-     * record (with the directories created and the previous version's) is
-     * committed. Phase 3: the temporaries are renamed into place. A failure
-     * in phases 1 or 2 removes the temporaries and leaves the old state
-     * exactly as it was, record included.
-     */
+    /* Phase 1: every file is written as "<path>.pkgtmp"; nothing visible changes and a previous version's files are
+     * untouched. Phase 2: the record (with the directories created and the previous version's) is committed. Phase 3:
+     * the temporaries are renamed into place. A failure in phases 1 or 2 removes the temporaries and leaves the old
+     * state exactly as it was, record included. */
     int done = 0;
     int rc = 0;
     for (; done < l->m.nfiles; done++) {
@@ -1350,7 +1348,8 @@ static int install_loaded_files(struct loaded *l)
             manifest_free(&old);
         return rc;   /* the old record and the old files stand untouched */
     }
-    /* Phase 3: the record now describes the new files; move them into place. */
+    /* Phase 3: the record now describes the new files; move them into place, once their signed list is. */
+    signedlist_new(l->m.name, l->manifest_text, l->manifest_len, l->list_sig);
     int stuck = 0;
     for (int i = 0; i < l->m.nfiles; i++) {
         char path[PKG_PATH_MAX], tmp[PKG_PATH_MAX + 16];

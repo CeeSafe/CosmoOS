@@ -49,6 +49,7 @@ extern "C" {
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn vm_from_kobject(obj: *mut kobject) -> *mut vm;
     fn vnode_put(vn: *mut vnode);
+    fn vfs_text_busy_locked(vn: *mut vnode) -> bool;
     fn pagecache_lock(vn: *mut vnode);
     fn pagecache_unlock(vn: *mut vnode);
     fn pagecache_fault_page(vn: *mut vnode, index: u64, dirty: bool, out: *mut *mut page) -> i32;
@@ -66,13 +67,15 @@ unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn)
 
 /// A region takes the file: one more region holding it (no truncate while any does, vfs_dir.cee and vfs_walk.cee),
 /// and a reference. Under the vnode's lock, which a truncate holds while it asks, so none is between the two; and so
-/// does who seals the file (vfs_add_seals): false for one that nothing may write any more, which a guest would.
+/// does who seals the file (vfs_add_seals): false for one that nothing may write any more, which a guest would, and for
+/// one that a program runs from, whose text it would change. What a guest writes nobody sees, so the hold counts as a
+/// change of the file (kernel/security/programs.cee), and while there is one the file is not looked at.
 /// Safety: `vn` is a live vnode the caller holds a reference to.
 @export("vm_file_hold")
 unsafe fn hold(vn: *mut vnode) -> bool {
     mutex_lock(lockOf(vn));
     let v = Ptr.toBorrowMut(vn);
-    let may = (v.flags & VNODE_SEAL_WRITE) == 0;
+    let may = (v.flags & VNODE_SEAL_WRITE) == 0 && !vfs_text_busy_locked(vn);
     if (may) {
         v.guest_maps = v.guest_maps.saturatingAdd(1);
         kobject_get(vn as *mut kobject);

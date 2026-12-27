@@ -7,13 +7,25 @@
 // can once the VM is gone.
 
 @header(
-    "kernel/errno.h", "kernel/hv.h", "kernel/object.h", "kernel/selftest.h", "kernel/vfs.h", "arch/hv.h",
-    "hv_internal.h",
+    "kernel/errno.h", "kernel/hv.h", "kernel/object.h", "kernel/pagecache.h", "kernel/selftest.h", "kernel/vfs.h", "kernel/vmm.h",
+    "arch/hv.h", "hv_internal.h",
 )
 extern "C" {
+    struct pagecache {
+        changes: u64;
+        known: bool;
+        mappings: list_node;
+    }
     struct vnode {
         flags: u32;
+        pc: pagecache;
     }
+    struct vm_file_map {
+        text: bool;
+        link: list_node;
+    }
+    fn pagecache_lock(vn: *mut vnode);
+    fn pagecache_unlock(vn: *mut vnode);
     struct blkdev;
     struct file {
         vn: *mut vnode;
@@ -65,6 +77,24 @@ fn failed(reason: *mut *CChar, why: StringView) -> bool {
     return false;
 }
 
+/// A running program's text, as the file's list of mappings has it.
+static mut TEXT: vm_file_map = vm_file_map {};
+
+/// Puts the text on the file's list, or takes it off.
+/// Safety: `vn` is live, and TEXT is on its list only between the two calls.
+unsafe fn runs(vn: *mut vnode, on: bool) {
+    let link = borrow mut TEXT.link as *mut list_node;
+    pagecache_lock(vn);
+    if (on) {
+        TEXT.text = true;
+        List.init(link);
+        List.pushBack(borrow mut Ptr.toBorrowMut(vn).pc.mappings as *mut list_node, link);
+    } else {
+        List.remove(link);
+    }
+    pagecache_unlock(vn);
+}
+
 /// The checks, on a mounted ramfs and an open file; the caller cleans up.
 /// Safety: `f` is the open file; `reason` the runner's.
 unsafe fn checks(reason: *mut *CChar, f: *mut file) -> bool {
@@ -84,9 +114,20 @@ unsafe fn checks(reason: *mut *CChar, f: *mut file) -> bool {
     var ok = true;
     var why: StringView = "\0";
     var buf: [u8; 16] = [0; 16];
-    if (vm_mem_add_from(vm, GPA, 2 * PAGE, vn, 0) != 0) {
+    runs(vn, true);
+    let busy = vm_mem_add_from(vm, GPA, 2 * PAGE, vn, 0);
+    runs(vn, false);
+    v.pc.known = true; // as if it had been looked at (kernel/security/programs.cee)
+    let changes = v.pc.changes;
+    if (busy != -EPERM) {
+        ok = false;
+        why = "a file that a program runs from became a VM's memory\0";
+    } else if (vm_mem_add_from(vm, GPA, 2 * PAGE, vn, 0) != 0) {
         ok = false;
         why = "check failed: vm_mem_add_from with the file\0";
+    } else if (v.pc.known || v.pc.changes == changes) {
+        ok = false;
+        why = "the file became a VM's memory, and counts as unchanged\0";
     } else if (vm_mem_read(vm, GPA, borrow mut buf as *mut [u8; 16] as *mut void, 9) != 0 ||
         buf[..9] != "file-side".bytes()) {
         ok = false;

@@ -149,6 +149,23 @@ static void test_floods(void)
     TOLD("loop[61] uid 1000: mount /last: refused (992 not told before it)\n");
 }
 
+/* A record of a time before the last one's: two processors make one each, or their clocks differ. */
+static void test_clocks(void)
+{
+    g_now += 100 * SECOND;
+    who("ahead", 62, 0, PRIV_ALL);
+    audit_note("mount", "/a", NULL);
+    for (unsigned i = 0; i < 3; i++) {
+        g_now -= 1 + i * SECOND;
+        audit_note("mount", "/a", NULL);         /* the same act: not told again */
+        who("behind", 63 + (pid_t)i, 0, PRIV_ALL);
+        audit_note("mount", "/b", NULL);
+        who("ahead", 62, 0, PRIV_ALL);
+    }
+    TOLD("ahead[62] uid 0: mount /a\nbehind[63] uid 0: mount /b (1 not told before it)\n"
+         "behind[64] uid 0: mount /b (1 not told before it)\nbehind[65] uid 0: mount /b (1 not told before it)\n");
+}
+
 /* Readers with buffers of every size, behind a writer that laps the slowest. */
 static void test_readers(void)
 {
@@ -222,6 +239,7 @@ static void test_device(void)
 static const struct host_test tests[] = {
     { "audit records", test_records },
     { "audit floods", test_floods },
+    { "audit clocks", test_clocks },
     { "audit readers", test_readers },
     { "audit device", test_device },
 };
