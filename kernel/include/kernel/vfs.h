@@ -613,10 +613,10 @@ struct chrdev_ops {
     unsigned (*ready)(struct vnode *vn, struct file *f);
     struct waitqueue *(*poll_wq)(struct vnode *vn, struct file *f, unsigned events);
     int (*set_nonblock)(struct vnode *vn, struct file *f, int on);
-    /* Optional (shell completeness S5): a request in Linux's numbering, which only the Linux
-     * personality's ioctl calls; -ENOTTY for one the device does not know. /dev/rtc0 sets it. */
+    /* Optional: a request in Linux's numbering, from Linux programs alone; -ENOTTY for one it does not know. */
     int64_t (*ioctl)(struct vnode *vn, struct file *f, unsigned req, uint64_t arg);
     int (*sync)(struct vnode *vn);   /* optional: fsync, for a device that keeps what it was given */
+    /* The file a Linux mmap shows. */ int (*memory)(struct vnode *vn, struct file *f, uint64_t off, uint64_t len, struct vnode **out);
 };
 int ramfs_mkchr(const char *path, uint32_t mode, const struct chrdev_ops *ops, void *priv, struct vnode **out);
 /* /dev/null and /dev/zero (memdev.cee), and the rest (devnodes.cee). */
@@ -633,7 +633,7 @@ int ramfs_anon_reg(uint32_t mode, struct vnode **out);
 /* The mount ramfs_anon_reg backs anonymous files on: boot composition's
  * detached ramfs (kernel/core/bootfs.c). */
 void ramfs_set_anon_mount(struct mount *mnt);
-void *ramfs_chr_priv(const struct vnode *vn);
+void *ramfs_chr_priv(const struct vnode *vn); int ramfs_chr_memory(struct vnode *vn, struct file *f, uint64_t off, uint64_t len, struct vnode **out);
 /* A ramfs character node's operations, NULL for any other vnode: which
  * device an open file is (the pty slaves, kernel/tty/pty.c). */
 const struct chrdev_ops *ramfs_chr_ops_of(const struct vnode *vn);

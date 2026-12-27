@@ -1,11 +1,12 @@
 # Sound
 
-A program writes samples to `/dev/dsp` and they come out of the machine's
-sound card. Two pieces do it, both in CeeSafe:
+A program writes samples to `/dev/dsp`, or through ALSA's library, and they
+come out of the machine's sound card. Three pieces do it, all in CeeSafe:
 
 | Piece | Where | What it knows |
 |---|---|---|
-| `dsp.cee` | `kernel-services/audio/`, in the kernel | the device, what programs write and in which form, the ring's contents |
+| `dsp.cee` | `kernel-services/audio/`, in the kernel | `/dev/dsp`, what programs write and in which form, the ring's contents |
+| `alsa.cee` | beside it | `/dev/snd`: the same card for programs that ask in ALSA's way |
 | `hda.cee` | `drivers/audio/`, the module `hda` | Intel High Definition Audio, the sound of nearly every PC since 2005 |
 
 ## For a program
@@ -41,6 +42,55 @@ A Linux program uses the Open Sound System's requests (`ffmpeg -f oss`,
 A write waits for room, or gives `EAGAIN` when the file is non-blocking; poll
 says `POLLOUT` when a step of the ring is free. The device is for everybody
 (mode 0666). A close does not wait: what was written plays on.
+
+## ALSA
+
+Today's Linux programs ask for sound through alsa-lib, and it asks two
+devices:
+
+| Device | What it does |
+|---|---|
+| `/dev/snd/pcmC0D0p` | plays: card 0, device 0 |
+| `/dev/snd/controlC0` | says what the card is, and has its two controls |
+
+- **What the card can be set to** is a short list: 8 or 16 bits, one channel or
+  two, the card's own rates, periods of whole steps of the card and a buffer of
+  two periods to the whole ring but a step. alsa-lib hands over a table of what
+  it would take and gets it back narrowed (`HW_REFINE`). The kernel goes
+  through the whole list each time and answers with the hull of the settings
+  that fit, so an answer never loses one and never ends at a value that no
+  setting has. Other rates and forms are alsa-lib's to convert, by its `plug`.
+- **The states** are ALSA's: open, set up, prepared, running, late (`XRUN`),
+  draining. The card starts by itself once as much waits as the program asked
+  for. When everything is played and nothing new came the program is late, and
+  its next write says `EPIPE` until it has prepared the device again. One that
+  asks not to be stopped has silence instead. Only one thread at a time sets the
+  device up or prepares it (the mutex `alsa.setting`), since a card is prepared
+  outside the spinlock: until it is, the device counts as set up and takes no
+  frames. So what `dsp.cee` plays always has the form that `alsa.cee` counts by.
+- **A card that is gone** ends every request with `ENODEV`, a `DRAIN` too that
+  was waiting for it.
+- **Writes** wait for room, or give `EAGAIN`.
+- **A mapping**: a program may say (`MMAP_INTERLEAVED`) that it writes its
+  frames into the device's memory instead, as alsa-lib does whenever it
+  converts: any file whose rate or form the card does not have. That memory is
+  a file without a name, as a memfd is, as large as the buffer. A `mmap` of the
+  device shows it (`chrdev_ops.memory`), and the
+  file lives as long as the last mapping. The program says with `SYNC_PTR` how
+  many frames it has written, and they go to the card's ring there and then, at
+  the card's own rate and with the volume. The two pages of counts that Linux
+  also maps are not there, and alsa-lib asks for the counts by `SYNC_PTR`.
+- **A close drops** what is not played yet, as on Linux; `DRAIN` waits for it.
+- **The volume**: `Master Playback Volume`, 0 to 100, and `Master Playback
+  Switch`, which `amixer` and `alsamixer` set. The samples are multiplied by
+  the volume's cube, which the ear takes for even steps, `/dev/dsp`'s too. What
+  waits in the ring keeps its own. A volume lasts until the machine is
+  restarted.
+
+The card has one program at a time, whichever way it asks: the other is told
+`EBUSY`. Not there: `dmix`, alsa-lib's own mixer, which changes frames
+that it said were written and so needs the card's ring itself; a pause; going
+back over what was written; recording.
 
 ## The ring
 
@@ -96,10 +146,10 @@ stop at remove keeps its memory (`device_retain_dma`).
 
 ## What it does not do
 
-Recording; HDMI and S/PDIF; a volume control; several programs at once; muting
-the speakers when headphones are plugged in; power saving; the settings that
-particular computers need beyond what their codec says; ALSA's interface, which
-most of today's Linux programs ask for first; USB sound cards. Backlog DRV-39.
+Recording; HDMI and S/PDIF; several programs at once; muting the speakers when
+headphones are plugged in; power saving; the settings that particular computers
+need beyond what their codec says; a volume that is kept; USB sound cards.
+Backlog DRV-39.
 
 **It has not yet run on real hardware** (backlog DRV-38).
 
@@ -111,8 +161,12 @@ most of today's Linux programs ask for first; USB sound cards. Backlog DRV-39.
   not mute; the board's codec has mixers, a selector, lists with ranges, a
   microphone, a digital output and a socket that leads nowhere. What the card
   plays is recorded and compared sample by sample.
+- `test_alsa` runs `alsa.cee` over `dsp.cee` with a card of its own: 3000 random
+  tables are narrowed and the answers compared with a list made a second time,
+  and a program goes through every state, by writes and by a mapping, and so
+  does a second thread while the first prepares the card.
 - `make test-sound` (CI, both architectures): QEMU's `intel-hda` and
   `hda-output`, whose sound goes to a WAV file on the host. The test plays
   files of its own, then measures the recording in pieces of 20 ms: the tones,
-  their sides, how long and how loud. `tests/linux/lxdsp.c` is the Linux
-  program in it.
+  their sides, how long and how loud. `tests/linux/lxdsp.c` and `lxalsa.c` are
+  the Linux programs in it.

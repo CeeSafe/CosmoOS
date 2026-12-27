@@ -216,8 +216,11 @@ cosmo$ cat song.wav > /dev/dsp
 ```
 
 It takes files of 8 or 16 bits, one channel or two, and one program at a time.
-Linux programs that know the Open Sound System play there too. Without a sound
-card, or with another kind, the answer is `No such device`.
+Without a sound card, or with another kind, the answer is `No such device`.
+
+Linux programs play through ALSA, as most do now, or through the older Open
+Sound System. `amixer set Master 60%`, from Linux's `alsa-utils`, sets how loud
+everything plays, `/dev/dsp` too.
 
 ## What is missing compared with Linux
 

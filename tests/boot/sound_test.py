@@ -20,7 +20,10 @@ sides (Goertzel's filter, at the tones played). It requires:
      was written still plays after the program has ended;
   e. a file that is no WAV file, plain samples: taken as 48000 Hz stereo;
   f. the same by a Linux program with the Open Sound System's requests
-     (tests/linux/lxdsp.c), which sets the rate, the form and the channels.
+     (tests/linux/lxdsp.c), which sets the rate, the form and the channels;
+  g. a Linux program with ALSA's requests (tests/linux/lxalsa.c): half a
+     second at the full volume, half a second at half of it, which is an
+     eighth as loud, and half a second that it writes into the device's memory.
 
 Exit 0 PASS, 1 FAIL.
 """
@@ -107,15 +110,15 @@ def runs(pieces):
     return out
 
 
-def expect(name, got, left, right, seconds, results):
-    """One run of these two tones for the time, about as loud as written; a gap would have made two of it."""
+def expect(name, got, left, right, seconds, results, loud=LOUD):
+    """One run of these two tones for the time, about as loud as it should be; a gap would have made two of it."""
     if got[:2] != (left, right):
         raise Fail(f"{name}: heard {got[0]} Hz on the left and {got[1]} Hz on the right, not {left} and {right}")
     length = got[2] / 50
     if abs(length - seconds) > 0.045:
         raise Fail(f"{name}: heard for {length:.2f} s, not {seconds} s")
-    if not 0.85 * LOUD <= got[3] <= 1.1 * LOUD:
-        raise Fail(f"{name}: as quiet as {got[3]:.0f} in a piece, written at {LOUD}")
+    if not 0.85 * loud <= got[3] <= 1.1 * loud:
+        raise Fail(f"{name}: {got[3]:.0f} in a piece, which should be {loud}")
     results.append(f"{name}: {left} Hz and {right} Hz for {length:.2f} s")
 
 
@@ -170,6 +173,11 @@ def main():
         for part in ("requests", "play", "reset"):
             need(out, rf"^lxdsp: {part} ok$", f"the Linux program's part {part}")
         need(out, r"^lx=0$", "the Linux program's status")
+        b.run("sleep 1")
+        out = b.status("/boot/tests/linux/lxalsa", "lx")
+        for part in ("card", "refine", "play", "volume", "memory", "late"):
+            need(out, rf"^lxalsa: {part} ok$", f"ALSA's part {part}")
+        need(out, r"^lx=0$", "the status of ALSA's program")
     except Fail as e:
         print(f"test-sound: FAIL: {e} (logs in {args.workdir})")
         return 1
@@ -177,15 +185,18 @@ def main():
         b.kill()
         srv.shutdown()
     try:
-        heard = runs(hear(record, (500, 700, 900, 1200, 1500, 2000)))
-        if len(heard) != 5:
-            raise Fail(f"heard {len(heard)} sounds, not 5: " +
+        heard = runs(hear(record, (500, 700, 900, 1200, 1500, 1750, 2000, 2500, 3000)))
+        if len(heard) != 8:
+            raise Fail(f"heard {len(heard)} sounds, not 8: " +
                        ", ".join(f"{l}/{r} Hz {n / 50:.2f} s" for l, r, n, _ in heard))
         expect("b. 48000 Hz stereo", heard[0], 500, 1200, 1.0, results)
         expect("c. 11025 Hz mono, 8 bits", heard[1], 700, 700, 1.0, results)
         expect("d. 32000 Hz mono; another program was refused meanwhile", heard[2], 900, 900, 1.0, results)
         expect("e. plain samples", heard[3], 1500, 1500, 0.5, results)
-        expect("f. a Linux program", heard[4], 2000, 2000, 0.5, results)
+        expect("f. a Linux program, OSS", heard[4], 2000, 2000, 0.5, results)
+        expect("g. a Linux program, ALSA", heard[5], 2500, 2500, 0.5, results)
+        expect("g. at half the volume", heard[6], 3000, 3000, 0.5, results, LOUD // 8)
+        expect("g. from the device's memory", heard[7], 1750, 1750, 0.5, results)
     except Fail as e:
         for r in results:
             print(f"test-sound: {r}")

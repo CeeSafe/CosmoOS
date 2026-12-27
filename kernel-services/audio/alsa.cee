@@ -1,0 +1,1396 @@
+// alsa.cee - Sound in the way that Linux programs ask for it first (docs/drivers/audio/design.md, "ALSA"), in CeeSafe:
+// /dev/snd/pcmC0D0p plays samples, /dev/snd/controlC0 says what the card is and how loud it plays. dsp.cee has the card.
+//
+// alsa-lib finds out what a card can do by handing over a table of what it would take (struct snd_pcm_hw_params: sets of
+// forms, and intervals of rates, lengths and times) and getting it back narrowed. What this device can be set to is
+// a short list, so `refine` goes through all of it and gives back the hull of what is left.
+//
+// Samples come by SNDRV_PCM_IOCTL_WRITEI_FRAMES, or in memory that the program maps: alsa-lib's conversions write
+// there. That memory is a file without a name, not the card's own ring, and its frames are taken when the program says,
+// with SYNC_PTR, that they are written. Two counts say how far it is, as in ALSA: `appl`, the frames written, and `hw`,
+// the frames played.
+
+@header("kernel/vfs.h", "kernel/pagecache.h", "kernel/wait.h", "kernel/uaccess.h", "kernel/log.h", "kernel/sched.h", "kernel/timer.h")
+extern "C" {
+    struct vnode;
+    struct file {
+        priv: *mut void;
+    }
+    struct waitqueue;
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        ready: extern "C" fn(*mut vnode, *mut file) -> u32;
+        poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+        ioctl: extern "C" fn(*mut vnode, *mut file, u32, u64) -> i64;
+        memory: extern "C" fn(*mut vnode, *mut file, u64, u64, *mut *mut vnode) -> i32;
+    }
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
+    fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
+    fn pagecache_read(vn: *mut vnode, off: u64, buf: *mut void, len: usize) -> i64;
+    @effects()
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_mkdir(cwd: *mut vnode, path: *CChar, mode: u32) -> i32;
+    fn file_nonblocking(f: *file) -> bool;
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
+    fn io_nonblocking(nonblock: bool) -> bool;
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    @effects(sleep)
+    fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+    @effects()
+    fn clock_now_ns() -> u64;
+    @effects()
+    fn clock_realtime_ns() -> u64;
+}
+
+@header("uapi/cosmo/syscall.h", "kernel/errno.h")
+extern "C" {
+    @cvalue("COSMO_IO_WRITABLE")
+    const COSMO_IO_WRITABLE: u32 = 2;
+    @cvalue("COSMO_IO_ERROR")
+    const COSMO_IO_ERROR: u32 = 8;
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const EIO: i32 = 5;
+    const ENXIO: i32 = 6;
+    const EAGAIN: i32 = 11;
+    const EFAULT: i32 = 14;
+    const EBUSY: i32 = 16;
+    const ENODEV: i32 = 19;
+    const EINVAL: i32 = 22;
+    const ENOTTY: i32 = 25;
+    const EPIPE: i32 = 32;
+    const ENOSYS: i32 = 38;
+}
+
+// dsp.cee.
+@header("kernel/dsp_types.h")
+extern "C" {
+    struct dsp_state;
+    /// Card, below, is this struct.
+    @cvalue(
+        "sizeof(struct dsp_state) == 32 && offsetof(struct dsp_state, running) == 1 && offsetof(struct dsp_state, taken) == 2 && offsetof(struct dsp_state, rates) == 4 && offsetof(struct dsp_state, waiting) == 16 && offsetof(struct dsp_state, played) == 24",
+    )
+    const CARD_FITS: bool = true;
+    fn dsp_claim() -> i32;
+    fn dsp_let_go(silence: bool);
+    @effects()
+    fn dsp_look(out: *mut dsp_state);
+    fn dsp_shape(rate: u32, channels: u32, wide: bool) -> i32;
+    @effects()
+    fn dsp_put(from: *u8, frames: u32) -> u32;
+    @effects()
+    fn dsp_go();
+    @effects()
+    fn dsp_halt();
+    @effects()
+    fn dsp_loudness(gain: u32);
+    fn dsp_queue() -> *mut waitqueue;
+}
+
+/// struct dsp_state (dsp.cee).
+@repr(C)
+struct Card {
+    there: bool;
+    running: bool;
+    taken: bool;
+    rates: u32;
+    ring: u32;
+    step: u32;
+    waiting: u32;
+    played: u64;
+}
+
+/// What the card is and how far it is.
+/// Safety: none: dsp_look writes the whole of it, in any context.
+fn cardNow() -> Card {
+    var c = Card { there: false, running: false, taken: false, rates: 0, ring: 0, step: 0, waiting: 0, played: 0 };
+    unsafe {
+        dsp_look(borrow mut c as *mut Card as *mut dsp_state);
+    }
+    return c;
+}
+
+/// "This file is not in the right state": Linux's number, which nothing native has.
+const EBADFD: i32 = 77;
+
+// ---- What the card can be set to ----
+
+/// struct snd_pcm_hw_params in words of 4 bytes: three sets of 256 bits, twelve intervals (the least, the most and
+/// bits), and the answers.
+const HW_WORDS: usize = 152;
+const HW_BYTES: usize = 608;
+const SETS: usize = 1;
+const INTERVALS: usize = 65;
+const CMASK: usize = 129;
+const INFO: usize = 130;
+const MSBITS: usize = 131;
+const RATE_NUM: usize = 132;
+const RATE_DEN: usize = 133;
+const FIFO: usize = 134;
+
+// The sets.
+const ACCESS: usize = 0;
+const FORMAT: usize = 1;
+const SUBFORMAT: usize = 2;
+const ACCESS_MMAP_INTERLEAVED: u32 = 1 << 0;
+const ACCESS_RW_INTERLEAVED: u32 = 1 << 3;
+const ACCESSES: u32 = ACCESS_MMAP_INTERLEAVED | ACCESS_RW_INTERLEAVED;
+const FORMAT_U8: u32 = 1 << 1;
+const FORMAT_S16_LE: u32 = 1 << 2;
+const SUBFORMAT_STD: u32 = 1 << 0;
+
+// The intervals, by their place; ALSA's number is 8 more.
+const SAMPLE_BITS: usize = 0;
+const FRAME_BITS: usize = 1;
+const CHANNELS: usize = 2;
+const RATE: usize = 3;
+const PERIOD_TIME: usize = 4;
+const PERIOD_SIZE: usize = 5;
+const PERIOD_BYTES: usize = 6;
+const PERIODS: usize = 7;
+const BUFFER_TIME: usize = 8;
+const BUFFER_SIZE: usize = 9;
+const BUFFER_BYTES: usize = 10;
+const KNOWN: usize = 11; // the twelfth is a timer's tick, which nothing here depends on
+
+const OPEN_LEAST: u32 = 1; // the least is not in it itself
+const OPEN_MOST: u32 = 2;
+const WHOLE: u32 = 4; // whole numbers only
+const EMPTY: u32 = 8;
+
+/// The samples are interleaved, go to the card in blocks, and can be mapped.
+const INFO_BITS: u32 = 0x00010103;
+
+/// dsp.cee's.
+const RATES: [u32; 11] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+const MICROSECONDS: u64 = 1000000;
+
+/// One way to set the card: its values, each a fraction.
+struct Setting {
+    wide: bool;
+    channels: u32;
+    rate: u32;
+    period: u32;
+    periods: u32;
+}
+
+fn bitsOf(s: borrow Setting) -> u32 => if (s.wide) 16 else 8;
+
+/// The `n`th interval's value and what it is divided by.
+fn valueOf(s: borrow Setting, n: usize) -> [u64; 2] {
+    let frame = (bitsOf(s) * s.channels) as u64;
+    let period = s.period as u64;
+    let buffer = period * s.periods as u64;
+    return match (n) {
+        SAMPLE_BITS => [bitsOf(s) as u64, 1],
+        FRAME_BITS => [frame, 1],
+        CHANNELS => [s.channels as u64, 1],
+        RATE => [s.rate as u64, 1],
+        PERIOD_TIME => [period * MICROSECONDS, s.rate as u64],
+        PERIOD_SIZE => [period, 1],
+        PERIOD_BYTES => [period * frame, 8],
+        PERIODS => [s.periods as u64, 1],
+        BUFFER_TIME => [buffer * MICROSECONDS, s.rate as u64],
+        BUFFER_SIZE => [buffer, 1],
+        _ => [buffer * frame, 8],
+    };
+}
+
+/// Whether the `n`th interval of the table has the setting's value in it.
+fn inside(p: borrow [u32; 152], n: usize, s: borrow Setting) -> bool {
+    let at = INTERVALS + n * 3;
+    let bits = p[at + 2];
+    let v = valueOf(s, n);
+    let least = p[at] as u64 * v[1];
+    let most = p[at + 1] as u64 * v[1];
+    return (bits & EMPTY) == 0 && (v[0] > least || v[0] == least && (bits & OPEN_LEAST) == 0) &&
+        (v[0] < most || v[0] == most && (bits & OPEN_MOST) == 0) && ((bits & WHOLE) == 0 || v[0] % v[1] == 0);
+}
+
+/// The hull of the values seen: twice the whole number below or above, and one towards the value where it is between
+/// two, which makes an end that is not in the interval itself.
+struct Hull {
+    least: [u64; 11];
+    most: [u64; 11];
+    access: u32;
+    forms: u32;
+    any: bool;
+}
+
+fn widen(h: borrow mut Hull, s: borrow Setting) {
+    for (n in 0..KNOWN) {
+        let v = valueOf(s, n);
+        let between: u64 = if (v[0] % v[1] != 0) 1 else 0;
+        let low = v[0] / v[1] * 2 + between;
+        if (!h.any || low < h.least[n]) {
+            h.least[n] = low;
+        }
+        if (!h.any || low > h.most[n]) {
+            h.most[n] = low;
+        }
+    }
+    h.forms = h.forms | (if (s.wide) FORMAT_S16_LE else FORMAT_U8);
+    h.any = true;
+}
+
+/// Narrows the table to what a card with these rates (bit n: RATES[n]) can be set to, whose ring of `ring` frames it
+/// takes `step` at a time; with `choose`, to one setting: the first form, the fewest channels, the lowest rate, the
+/// shortest period and then the longest buffer that the table allows, as Linux chooses. -EINVAL when nothing is left.
+fn narrow(p: borrow mut [u32; 152], rates: u32, ring: u32, step: u32, choose: bool) -> i32 {
+    p[CMASK] = 0;
+    let formats = p[SETS + FORMAT * 8];
+    let access = p[SETS + ACCESS * 8] & ACCESSES;
+    if (step == 0 || access == 0 || (p[SETS + SUBFORMAT * 8] & SUBFORMAT_STD) == 0) {
+        return -EINVAL;
+    }
+    // A step stays free (dsp.cee's room), and a program has at least two periods.
+    let steps = ring / step - 1;
+    var hull = Hull { least: [0; 11], most: [0; 11], access: access, forms: 0, any: false };
+    for (form in 1..3u32) {
+        if ((formats & (1u32 << form)) == 0) {
+            continue;
+        }
+        for (channels in 1..3u32) {
+            for (r in 0..11usize) {
+                if ((rates & (1u32 << truncate<u32>(r))) == 0) {
+                    continue;
+                }
+                var s = Setting { wide: form == 2, channels: channels, rate: RATES[r], period: step, periods: 2 };
+                if (!inside(borrow *p, SAMPLE_BITS, borrow s) || !inside(borrow *p, FRAME_BITS, borrow s) ||
+                    !inside(borrow *p, CHANNELS, borrow s) || !inside(borrow *p, RATE, borrow s)) {
+                    continue;
+                }
+                for (k in 1..steps / 2 + 1) {
+                    s.period = step * k;
+                    if (!inside(borrow *p, PERIOD_TIME, borrow s) || !inside(borrow *p, PERIOD_SIZE, borrow s) ||
+                        !inside(borrow *p, PERIOD_BYTES, borrow s)) {
+                        continue;
+                    }
+                    s.periods = steps / k;
+                    while (s.periods >= 2) {
+                        if (inside(borrow *p, PERIODS, borrow s) && inside(borrow *p, BUFFER_TIME, borrow s) &&
+                            inside(borrow *p, BUFFER_SIZE, borrow s) && inside(borrow *p, BUFFER_BYTES, borrow s)) {
+                            widen(mut hull, borrow s);
+                            if (choose) {
+                                hull.access = 1u32 << access.trailingZeros();
+                                write(mut *p, borrow hull);
+                                return 0;
+                            }
+                        }
+                        s.periods -= 1;
+                    }
+                }
+            }
+        }
+    }
+    if (!hull.any) {
+        return -EINVAL;
+    }
+    write(mut *p, borrow hull);
+    return 0;
+}
+
+/// Writes one word, and notes in the table that this parameter changed.
+fn note(p: borrow mut [u32; 152], at: usize, v: u32, parameter: usize) {
+    if (p[at] != v) {
+        p[at] = v;
+        p[CMASK] = p[CMASK] | 1u32 << truncate<u32>(parameter);
+    }
+}
+
+fn write(p: borrow mut [u32; 152], h: borrow Hull) {
+    let sets: [u32; 3] = [h.access, h.forms, SUBFORMAT_STD];
+    for (n in 0..3usize) {
+        note(mut *p, SETS + n * 8, sets[n], n);
+        for (word in 1..8usize) {
+            note(mut *p, SETS + n * 8 + word, 0, n);
+        }
+    }
+    for (n in 0..KNOWN) {
+        let at = INTERVALS + n * 3;
+        let least = truncate<u32>(h.least[n] / 2);
+        let most = truncate<u32>((h.most[n] + 1) / 2);
+        let bits = (if ((h.least[n] & 1) != 0) OPEN_LEAST else 0) | (if ((h.most[n] & 1) != 0) OPEN_MOST else 0);
+        note(mut *p, at, least, n + 8);
+        note(mut *p, at + 1, most, n + 8);
+        note(mut *p, at + 2, if (least == most || n == PERIODS) bits | WHOLE else bits, n + 8);
+    }
+    let one = p[INTERVALS + SAMPLE_BITS * 3];
+    p[INFO] = INFO_BITS;
+    p[MSBITS] = if (one == p[INTERVALS + SAMPLE_BITS * 3 + 1]) one else 0;
+    let rate = p[INTERVALS + RATE * 3];
+    let known = rate == p[INTERVALS + RATE * 3 + 1];
+    p[RATE_NUM] = if (known) rate else 0;
+    p[RATE_DEN] = if (known) 1 else 0;
+    p[FIFO] = 0;
+    p[FIFO + 1] = 0;
+}
+
+/// For tests/host/test_alsa.c.
+/// Safety: `table` is a struct snd_pcm_hw_params.
+@cfg("CONFIG_DEBUG")
+@export("alsa_narrow")
+unsafe fn narrowTable(table: *mut u32, rates: u32, ring: u32, step: u32, choose: bool) -> i32 =>
+    narrow(Ptr.toBorrowMut(table as *mut [u32; 152]), rates, ring, step, choose);
+
+// ---- The stream ----
+
+const OPEN: u32 = 0;
+const SETUP: u32 = 1;
+const PREPARED: u32 = 2;
+const RUNNING: u32 = 3;
+const XRUN: u32 = 4;
+const DRAINING: u32 = 5;
+const DISCONNECTED: u32 = 8;
+
+struct Pcm {
+    state: u32;
+    wide: bool;
+    channels: u32;
+    rate: u32;
+    period: u32;
+    buffer: u32;
+    // What the program set with SW_PARAMS, in frames.
+    least: u64;    // free, before poll says so
+    startAt: u64;  // waiting, before the card starts by itself
+    stopAt: u64;   // free, when the program has come too late
+    stamps: u32;   // which clock: 0 the wall's
+    appl: u64;     // written
+    hw: u64;       // played
+    origin: u64;   // hw is this less than what dsp.cee has counted
+    started: u64;  // by that clock
+    mostFree: u64; // since STATUS was last asked
+    memory: usize; // the vnode, one reference held, of the frames that the program maps; 0 where it writes them
+}
+
+@constant
+fn unset() -> Pcm => Pcm {
+    state: OPEN, wide: true, channels: 2, rate: 0, period: 0, buffer: 0, least: 1, startAt: 1, stopAt: 0, stamps: 0,
+    appl: 0, hw: 0, origin: 0, started: 0, mostFree: 0, memory: 0,
+};
+
+/// Taken before dsp.cee's lock, never inside it.
+static PCM: IrqSpinLock<Pcm> = IrqSpinLock<Pcm>.constant("alsa\0".ptr as *CChar, unset());
+
+/// One at a time sets the device up or prepares it, since the card is prepared outside PCM's lock: the form that the card
+/// was set to stays the one that PCM says. Taken before PCM's lock and dsp.cee's.
+static SETTING: Mutex<bool> = Mutex<bool>.constant("alsa.setting\0".ptr as *CChar, false);
+
+fn freeIn(p: borrow Pcm) -> u64 => (p.buffer as u64).saturatingSub(p.appl.saturatingSub(p.hw));
+
+/// How far the card is, and what follows from that: a program that came too late, the end of what was to be played, a
+/// card that is gone. ALSA's programs ask often enough that nothing else has to notice it.
+/// Safety: none: dsp.cee's functions may be called at any time.
+fn follow(p: borrow mut Pcm) {
+    let d = cardNow();
+    if (!d.there) {
+        p.state = DISCONNECTED;
+        return;
+    }
+    if (p.state != RUNNING && p.state != DRAINING) {
+        return;
+    }
+    p.hw = d.played.saturatingSub(p.origin);
+    let free = freeIn(borrow *p);
+    if (free > p.mostFree) {
+        p.mostFree = free;
+    }
+    if (p.state == DRAINING) {
+        if (!d.running) {
+            p.state = SETUP;
+        }
+    } else if (free >= p.stopAt) {
+        unsafe {
+            dsp_halt();
+        }
+        p.state = XRUN;
+    }
+}
+
+/// 0 where the stream has counts that mean something, or the error that says why not.
+fn usable(p: borrow Pcm) -> i32 => match (p.state) {
+    PREPARED | RUNNING | DRAINING => 0,
+    XRUN => -EPIPE,
+    DISCONNECTED => -ENODEV,
+    _ => -EBADFD,
+};
+
+/// Safety: any context.
+unsafe fn stampFor(kind: u32) -> u64 => if (kind == 0) clock_realtime_ns() else clock_now_ns();
+
+/// Safety: under the lock, with something written.
+unsafe fn start(p: borrow mut Pcm) {
+    p.state = RUNNING;
+    p.started = stampFor(p.stamps);
+    dsp_go();
+}
+
+/// What a writer waits for.
+struct Wanted {
+    free: u64;
+}
+
+/// So many frames are free, or waiting is of no use.
+/// Safety: wait_event's condition; `arg` is a Wanted.
+@callback
+unsafe fn roomy(arg: *mut void) -> bool {
+    let want = Ptr.toBorrow(arg as *Wanted).free;
+    var guard = PCM.lock();
+    let p = guard.data();
+    follow(mut *p);
+    return (p.state != PREPARED && p.state != RUNNING) || freeIn(borrow *p) >= want;
+}
+
+/// Everything is played, or waiting is of no use.
+/// Safety: wait_event's condition.
+@callback
+unsafe fn drained(arg: *mut void) -> bool {
+    let _ = arg;
+    var guard = PCM.lock();
+    let p = guard.data();
+    follow(mut *p);
+    return p.state != DRAINING;
+}
+
+const CHUNK: usize = 1024;
+
+/// The program's frames, from its memory: how many were taken, or an error when none was.
+/// Safety: thread context.
+unsafe fn writeFrames(nonblock: bool, user: u64, frames: u64) -> i64 {
+    var buffer: [u8; 1024] = [0; 1024];
+    var done: u64 = 0;
+    var rc: i32 = 0;
+    while (done < frames) {
+        var n: u64 = 0;
+        var one: u64 = 0;
+        var want = Wanted { free: 1 };
+        {
+            var guard = PCM.lock();
+            let p = guard.data();
+            follow(mut *p);
+            rc = if (p.state == DRAINING) -EBADFD else usable(borrow *p);
+            if (rc != 0) {
+                break;
+            }
+            one = (p.channels * (if (p.wide) 2 else 1)) as u64;
+            let left = frames - done;
+            let some = if (freeIn(borrow *p) < left) freeIn(borrow *p) else left;
+            n = if (some * one > CHUNK as u64) CHUNK as u64 / one else some;
+            want.free = if (p.least < left) p.least else left;
+            if (want.free == 0 || want.free > p.buffer as u64) {
+                want.free = 1;
+            }
+        }
+        if (n == 0) {
+            if (nonblock) {
+                rc = -EAGAIN;
+                break;
+            }
+            rc = wait_floor_until_killable(dsp_queue(), roomy, borrow mut want as *mut Wanted as *mut void);
+            if (rc != 0) {
+                break;
+            }
+            continue;
+        }
+        if (copy_from_user(borrow mut buffer as *mut [u8; 1024] as *mut void, user + done * one, truncate<usize>(n * one)) != 0) {
+            rc = -EFAULT;
+            break;
+        }
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        if ((p.state != PREPARED && p.state != RUNNING) || one != (p.channels * (if (p.wide) 2 else 1)) as u64 ||
+            freeIn(borrow *p) < n) {
+            continue; // another thread was here meanwhile
+        }
+        let took = dsp_put(borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64;
+        if (took == 0) {
+            rc = -EIO; // the card has less room than was promised
+            break;
+        }
+        p.appl += took;
+        done += took;
+        if (p.state == RUNNING) {
+            dsp_go(); // it may have run dry, where that does not stop the program's stream
+        } else if (p.appl - p.hw >= p.startAt) {
+            start(mut *p);
+        }
+    }
+    return if (done != 0) truncate<i64>(done) else rc as i64;
+}
+
+/// The program says that its frames up to `upto` are in the memory that it maps. Those that the card has room for are
+/// taken; a program that takes frames back is told, by the count, that they are gone.
+/// Safety: thread context.
+unsafe fn takeFrames(upto: u64) -> i32 {
+    var buffer: [u8; 1024] = [0; 1024];
+    while (true) {
+        var n: u64 = 0;
+        var one: u64 = 0;
+        var at: u64 = 0;
+        var appl: u64 = 0;
+        var vn = 0 as *mut vnode;
+        {
+            var guard = PCM.lock();
+            let p = guard.data();
+            follow(mut *p);
+            vn = p.memory as *mut vnode;
+            if (vn.isNull() || (p.state != PREPARED && p.state != RUNNING) || upto <= p.appl) {
+                return 0;
+            }
+            appl = p.appl;
+            one = (p.channels * (if (p.wide) 2 else 1)) as u64;
+            n = CHUNK as u64 / one;
+            at = appl % p.buffer as u64;
+            for (most in [upto - appl, freeIn(borrow *p), p.buffer as u64 - at]) {
+                n = if (most < n) most else n;
+            }
+            if (n == 0) {
+                return 0;
+            }
+            vnode_get(vn);
+        }
+        let got = pagecache_read(vn, at * one, borrow mut buffer as *mut [u8; 1024] as *mut void, truncate<usize>(n * one));
+        vnode_put(vn);
+        if (got != truncate<i64>(n * one)) {
+            return -EIO;
+        }
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        if (p.memory != vn as usize || p.appl != appl || (p.state != PREPARED && p.state != RUNNING)) {
+            continue; // another thread was here meanwhile
+        }
+        if (dsp_put(borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64 != n) {
+            return -EIO; // the card has less room than was promised
+        }
+        p.appl += n;
+        if (p.state == RUNNING) {
+            dsp_go();
+        }
+    }
+    return 0;
+}
+
+/// Drops what waits.
+/// Safety: under the lock.
+unsafe fn cut(p: borrow mut Pcm, to: u32) {
+    dsp_halt();
+    p.state = to;
+}
+
+/// The counts begin anew, and the card is set to what HW_PARAMS chose. Until it is, nothing can be written or started.
+/// Safety: thread context.
+unsafe fn prepare() -> i32 {
+    let setting = SETTING.lock();
+    var rate: u32 = 0;
+    var channels: u32 = 0;
+    var wide = false;
+    {
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        if (p.state == OPEN) {
+            return -EBADFD;
+        }
+        if (p.state == DISCONNECTED) {
+            return -ENODEV;
+        }
+        if (p.state == RUNNING || p.state == DRAINING) {
+            return -EBUSY;
+        }
+        p.state = SETUP;
+        rate = p.rate;
+        channels = p.channels;
+        wide = p.wide;
+    }
+    let rc = dsp_shape(rate, channels, wide);
+    if (rc != 0) {
+        return rc;
+    }
+    var guard = PCM.lock();
+    let p = guard.data();
+    if (p.state == SETUP) {
+        let d = cardNow();
+        p.origin = d.played;
+        p.appl = 0;
+        p.hw = 0;
+        p.mostFree = 0;
+        p.state = PREPARED;
+    }
+    return 0;
+}
+
+/// Plays what waits to its end.
+/// Safety: thread context.
+unsafe fn drain(nonblock: bool) -> i32 {
+    {
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        match (p.state) {
+            OPEN => { return -EBADFD; }
+            DISCONNECTED => { return -ENODEV; }
+            SETUP => { return 0; }
+            XRUN => {
+                p.state = SETUP;
+                return 0;
+            }
+            PREPARED => {
+                if (p.appl == p.hw) {
+                    p.state = SETUP;
+                    return 0;
+                }
+                start(mut *p);
+                p.state = DRAINING;
+            }
+            _ => { p.state = DRAINING; }
+        }
+        follow(mut *p);
+        if (p.state != DRAINING) {
+            return 0;
+        }
+    }
+    if (nonblock) {
+        return -EAGAIN;
+    }
+    let rc = wait_floor_until_killable(dsp_queue(), drained, 0 as *mut void);
+    if (rc != 0) {
+        return rc;
+    }
+    var guard = PCM.lock();
+    return if (guard.data().state == DISCONNECTED) -ENODEV else 0;
+}
+
+/// HW_PARAMS: one setting out of the program's table, which the table then says.
+/// Safety: thread context.
+unsafe fn setHardware(t: borrow mut [u32; 152]) -> i32 {
+    let d = cardNow();
+    if (!d.there) {
+        return -ENODEV;
+    }
+    var rc = narrow(mut *t, d.rates, d.ring, d.step, true);
+    if (rc != 0) {
+        return rc;
+    }
+    var memory = 0 as *mut vnode;
+    if (t[SETS + ACCESS * 8] == ACCESS_MMAP_INTERLEAVED) {
+        rc = ramfs_anon_reg(0o600, borrow mut memory as *mut *mut vnode);
+        if (rc == 0) {
+            rc = vfs_ftruncate(memory, pagesFor(t[INTERVALS + BUFFER_BYTES * 3]));
+        }
+    }
+    if (rc == 0) {
+        rc = take(borrow *t, mut memory);
+    }
+    // What `take` left here: the memory of an earlier set-up, which a mapping of it keeps, or the new one after an error.
+    if (!memory.isNull()) {
+        vnode_put(memory);
+    }
+    return rc;
+}
+
+fn pagesFor(bytes: u32) -> u64 => (bytes as u64 + 4095) & 0xfffffffffffff000;
+
+/// The card's new setting, and its memory for the old one in `memory`.
+/// Safety: thread context.
+unsafe fn take(t: borrow [u32; 152], memory: borrow mut *mut vnode) -> i32 {
+    let setting = SETTING.lock();
+    var guard = PCM.lock();
+    let p = guard.data();
+    follow(mut *p);
+    if (p.state != OPEN && p.state != SETUP && p.state != PREPARED) {
+        return if (p.state == DISCONNECTED) -ENODEV else -EBADFD;
+    }
+    dsp_halt();
+    let old = p.memory;
+    p.memory = *memory as usize;
+    *memory = old as *mut vnode;
+    p.wide = t[SETS + FORMAT * 8] == FORMAT_S16_LE;
+    p.channels = t[INTERVALS + CHANNELS * 3];
+    p.rate = t[INTERVALS + RATE * 3];
+    p.period = t[INTERVALS + PERIOD_SIZE * 3];
+    p.buffer = t[INTERVALS + BUFFER_SIZE * 3];
+    p.least = p.period as u64;
+    p.startAt = 1;
+    p.stopAt = p.buffer as u64;
+    p.appl = 0;
+    p.hw = 0;
+    p.state = SETUP;
+    return 0;
+}
+
+/// Where the counts begin again at 0 by ALSA's reckoning; they never get there.
+fn boundaryOf(buffer: u32) -> u64 {
+    var b = buffer as u64;
+    while (b != 0 && b * 2 <= 0x7fff_ffff_ffff_ffff - buffer as u64) {
+        b *= 2;
+    }
+    return b;
+}
+
+// ---- The requests ----
+
+const PCM_PVERSION: u32 = 0x80044100;
+const PCM_INFO: u32 = 0x81204101;
+const PCM_TSTAMP: u32 = 0x40044102;
+const PCM_TTSTAMP: u32 = 0x40044103;
+const PCM_USER_PVERSION: u32 = 0x40044104;
+const PCM_HW_REFINE: u32 = 0xc2604110;
+const PCM_HW_PARAMS: u32 = 0xc2604111;
+const PCM_HW_FREE: u32 = 0x4112;
+const PCM_SW_PARAMS: u32 = 0xc0884113;
+const PCM_STATUS: u32 = 0x80984120;
+const PCM_DELAY: u32 = 0x80084121;
+const PCM_HWSYNC: u32 = 0x4122;
+const PCM_SYNC_PTR: u32 = 0xc0884123;
+const PCM_STATUS_EXT: u32 = 0xc0984124;
+const PCM_CHANNEL_INFO: u32 = 0x80184132;
+const PCM_PREPARE: u32 = 0x4140;
+const PCM_RESET: u32 = 0x4141;
+const PCM_START: u32 = 0x4142;
+const PCM_DROP: u32 = 0x4143;
+const PCM_DRAIN: u32 = 0x4144;
+const PCM_PAUSE: u32 = 0x40044145;
+const PCM_REWIND: u32 = 0x40084146;
+const PCM_RESUME: u32 = 0x4147;
+const PCM_XRUN: u32 = 0x4148;
+const PCM_FORWARD: u32 = 0x40084149;
+const PCM_WRITEI: u32 = 0x40184150;
+
+/// The interface's version: 2.0.15, which has the requests above.
+const PCM_VERSION: u32 = 0x2000f;
+
+/// Safety: `at` is the caller's address, which copy_to_user checks.
+unsafe fn give(at: u64, from: *void, len: usize) -> i64 => if (copy_to_user(at, from, len) != 0) -EFAULT as i64 else 0;
+
+/// Safety: `at` is the caller's address.
+unsafe fn giveWord(at: u64, v: u32) -> i64 => give(at, borrow v as *u32 as *void, 4);
+
+/// Text into a field of a zeroed table, which stays terminated.
+fn name(out: SliceMut<u8>, at: usize, text: StringView) {
+    let from = text.bytes();
+    for (i in 0..from.length) {
+        out[at + i] = from[i];
+    }
+}
+
+/// struct snd_pcm_info, for the card's only device.
+/// Safety: `at` is the caller's address.
+unsafe fn pcmInfo(at: u64) -> i64 {
+    var t: [u32; 72] = [0; 72];
+    let bytes = SliceMut.fromRaw(borrow mut t as *mut [u32; 72] as *mut u8, 288);
+    name(bytes, 16, "cosmo");
+    name(bytes, 80, "Analogue output");
+    name(bytes, 160, "subdevice #0");
+    t[50] = 1; // one subdevice, and how many of them are free
+    t[51] = if (cardNow().taken) 0 else 1;
+    return give(at, borrow t as *[u32; 72] as *void, 288);
+}
+
+fn halves(out: SliceMut<u32>, at: usize, v: u64) {
+    out[at] = truncate<u32>(v);
+    out[at + 1] = truncate<u32>(v >> 32);
+}
+
+fn whole(t: SliceMut<u32>, at: usize) -> u64 => t[at] as u64 | (t[at + 1] as u64) << 32;
+
+fn seconds(out: SliceMut<u32>, at: usize, ns: u64) {
+    halves(out, at, ns / 1000000000);
+    halves(out, at + 2, ns % 1000000000);
+}
+
+/// struct snd_pcm_status.
+/// Safety: `at` is the caller's address.
+unsafe fn status(at: u64) -> i64 {
+    var t: [u32; 38] = [0; 38];
+    {
+        let words = SliceMut.fromRaw(borrow mut t as *mut [u32; 38] as *mut u32, 38);
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        words[0] = p.state;
+        seconds(words, 2, p.started);
+        seconds(words, 6, stampFor(p.stamps));
+        halves(words, 10, p.appl);
+        halves(words, 12, p.hw);
+        halves(words, 14, p.appl.saturatingSub(p.hw));
+        halves(words, 16, freeIn(borrow *p));
+        halves(words, 18, if (p.mostFree > freeIn(borrow *p)) p.mostFree else freeIn(borrow *p));
+        words[22] = p.state;
+        p.mostFree = 0;
+    }
+    return give(at, borrow t as *[u32; 38] as *void, 152);
+}
+
+const SYNC_HWSYNC: u32 = 1;
+const SYNC_APPL: u32 = 2;
+const SYNC_AVAIL_MIN: u32 = 4;
+
+/// struct snd_pcm_sync_ptr: what a program asks that has no mapping of the counts. How many frames are written is the
+/// program's to say where it maps them, and this file's otherwise.
+/// Safety: `at` is the caller's address.
+unsafe fn syncPointers(at: u64) -> i64 {
+    var t: [u32; 34] = [0; 34];
+    if (copy_from_user(borrow mut t as *mut [u32; 34] as *mut void, at, 136) != 0) {
+        return -EFAULT as i64;
+    }
+    if ((t[0] & SYNC_APPL) == 0) {
+        let rc = takeFrames(t[18] as u64 | (t[19] as u64) << 32);
+        if (rc != 0) {
+            return rc as i64;
+        }
+    }
+    {
+        let words = SliceMut.fromRaw(borrow mut t as *mut [u32; 34] as *mut u32, 34);
+        var guard = PCM.lock();
+        let p = guard.data();
+        follow(mut *p);
+        let rc = usable(borrow *p);
+        if ((words[0] & SYNC_HWSYNC) != 0 && rc != 0 && p.state != SETUP) {
+            return rc as i64;
+        }
+        if ((words[0] & SYNC_AVAIL_MIN) == 0) {
+            p.least = whole(words, 20);
+        }
+        for (i in 2..18usize) {
+            words[i] = 0;
+        }
+        words[2] = p.state;
+        halves(words, 4, p.hw);
+        seconds(words, 6, stampFor(p.stamps));
+        words[10] = p.state;
+        halves(words, 18, p.appl);
+        halves(words, 20, p.least);
+    }
+    return give(at, borrow t as *[u32; 34] as *void, 136);
+}
+
+/// struct snd_pcm_sw_params.
+/// Safety: `at` is the caller's address.
+unsafe fn setSoftware(at: u64) -> i64 {
+    var t: [u32; 34] = [0; 34];
+    if (copy_from_user(borrow mut t as *mut [u32; 34] as *mut void, at, 136) != 0) {
+        return -EFAULT as i64;
+    }
+    {
+        let words = SliceMut.fromRaw(borrow mut t as *mut [u32; 34] as *mut u32, 34);
+        let least = whole(words, 4);
+        let kind = words[19];
+        if (least == 0 || words[0] > 1 || kind > 2) {
+            return -EINVAL as i64;
+        }
+        var guard = PCM.lock();
+        let p = guard.data();
+        if (p.state == OPEN) {
+            return -EBADFD as i64;
+        }
+        p.least = least;
+        p.startAt = whole(words, 8);
+        p.stopAt = whole(words, 10);
+        if (words[18] >= 0x2000c) { // a program that knows the field
+            p.stamps = kind;
+        }
+        halves(words, 16, boundaryOf(p.buffer));
+        if (p.state == PREPARED && p.appl - p.hw >= p.startAt && p.appl != p.hw) {
+            start(mut *p);
+        }
+    }
+    return give(at, borrow t as *[u32; 34] as *void, 136);
+}
+
+/// Safety: `arg` is the caller's address, or a number.
+@callback
+unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
+    let _ = vn;
+    let nonblock = io_nonblocking(file_nonblocking(f as *file));
+    match (req) {
+        PCM_PVERSION => { return giveWord(arg, PCM_VERSION); }
+        PCM_USER_PVERSION | PCM_TSTAMP => { return 0; }
+        PCM_INFO => { return pcmInfo(arg); }
+        PCM_TTSTAMP => {
+            var kind: u32 = 0;
+            if (copy_from_user(borrow mut kind as *mut u32 as *mut void, arg, 4) != 0) {
+                return -EFAULT as i64;
+            }
+            if (kind > 2) {
+                return -EINVAL as i64;
+            }
+            var guard = PCM.lock();
+            let p = guard.data();
+            p.stamps = kind;
+            return 0;
+        }
+        PCM_HW_REFINE | PCM_HW_PARAMS => {
+            var t: [u32; 152] = [0; 152];
+            if (copy_from_user(borrow mut t as *mut [u32; 152] as *mut void, arg, HW_BYTES) != 0) {
+                return -EFAULT as i64;
+            }
+            var rc: i32 = 0;
+            if (req == PCM_HW_PARAMS) {
+                rc = setHardware(mut t);
+            } else {
+                let d = cardNow();
+                rc = if (d.there) narrow(mut t, d.rates, d.ring, d.step, false) else -ENODEV;
+            }
+            return if (rc != 0) rc as i64 else give(arg, borrow t as *[u32; 152] as *void, HW_BYTES);
+        }
+        PCM_HW_FREE => {
+            var guard = PCM.lock();
+            let p = guard.data();
+            follow(mut *p);
+            if (p.state != SETUP && p.state != PREPARED) {
+                return if (p.state == DISCONNECTED) 0 else -EBADFD as i64;
+            }
+            cut(mut *p, OPEN);
+            return 0;
+        }
+        PCM_SW_PARAMS => { return setSoftware(arg); }
+        PCM_STATUS | PCM_STATUS_EXT => { return status(arg); }
+        PCM_SYNC_PTR => { return syncPointers(arg); }
+        PCM_DELAY | PCM_HWSYNC => {
+            var waiting: u64 = 0;
+            {
+                var guard = PCM.lock();
+                let p = guard.data();
+                follow(mut *p);
+                let rc = usable(borrow *p);
+                if (rc != 0) {
+                    return rc as i64;
+                }
+                waiting = p.appl.saturatingSub(p.hw);
+            }
+            return if (req == PCM_HWSYNC) 0 else give(arg, borrow waiting as *u64 as *void, 8);
+        }
+        PCM_CHANNEL_INFO => {
+            var t: [u32; 6] = [0; 6]; // struct snd_pcm_channel_info: where a mapping would have them
+            if (copy_from_user(borrow mut t as *mut [u32; 6] as *mut void, arg, 24) != 0) {
+                return -EFAULT as i64;
+            }
+            {
+                var guard = PCM.lock();
+                let p = guard.data();
+                if (p.state == OPEN || t[0] >= p.channels) {
+                    return if (p.state == OPEN) -EBADFD as i64 else -EINVAL as i64;
+                }
+                let bits: u32 = if (p.wide) 16 else 8;
+                t = [t[0], 0, 0, 0, t[0] * bits, p.channels * bits];
+            }
+            return give(arg, borrow t as *[u32; 6] as *void, 24);
+        }
+        PCM_PREPARE => { return prepare() as i64; }
+        PCM_RESET => {
+            var guard = PCM.lock();
+            let p = guard.data();
+            follow(mut *p);
+            return usable(borrow *p) as i64;
+        }
+        PCM_START => {
+            var guard = PCM.lock();
+            let p = guard.data();
+            follow(mut *p);
+            if (p.state != PREPARED) {
+                return if (p.state == DISCONNECTED) -ENODEV as i64 else -EBADFD as i64;
+            }
+            if (p.appl == p.hw) {
+                return -EPIPE as i64;
+            }
+            start(mut *p);
+            return 0;
+        }
+        PCM_DROP | PCM_XRUN => {
+            {
+                var guard = PCM.lock();
+                let p = guard.data();
+                follow(mut *p);
+                if (p.state == OPEN || p.state == DISCONNECTED) {
+                    return if (p.state == OPEN) -EBADFD as i64 else -ENODEV as i64;
+                }
+                if (req == PCM_XRUN && p.state != RUNNING) {
+                    return if (p.state == XRUN) 0 else -EBADFD as i64;
+                }
+                cut(mut *p, if (req == PCM_XRUN) XRUN else SETUP);
+            }
+            let _ = waitqueue_wake_all(dsp_queue());
+            return 0;
+        }
+        PCM_DRAIN => { return drain(nonblock) as i64; }
+        PCM_REWIND | PCM_FORWARD => { return give(arg, borrow 0u64 as *u64 as *void, 8); } // none taken back, none skipped
+        PCM_PAUSE | PCM_RESUME => { return -ENOSYS as i64; }
+        PCM_WRITEI => {
+            var t: [u64; 3] = [0; 3]; // struct snd_xferi: the result, the samples, how many frames
+            if (copy_from_user(borrow mut t as *mut [u64; 3] as *mut void, arg, 24) != 0) {
+                return -EFAULT as i64;
+            }
+            let rc = writeFrames(nonblock, t[1], t[2]);
+            let bad = give(arg, borrow rc as *i64 as *void, 8);
+            return if (rc < 0) rc else bad;
+        }
+        _ => { return -ENOTTY as i64; }
+    }
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn pcmOpen(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    let rc = dsp_claim();
+    if (rc == 0) {
+        var guard = PCM.lock();
+        let p = guard.data();
+        *p = unset(); // whose memory pcmRelease has given back
+    }
+    return rc;
+}
+
+/// What was not played yet is dropped: a program that wants it heard asks for DRAIN.
+/// Safety: the ops table's.
+@callback
+unsafe fn pcmRelease(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let _ = f;
+    var old = 0 as *mut vnode;
+    {
+        var guard = PCM.lock();
+        let p = guard.data();
+        old = p.memory as *mut vnode;
+        p.memory = 0;
+    }
+    if (!old.isNull()) {
+        vnode_put(old);
+    }
+    dsp_let_go(true);
+}
+
+/// What a mapping of the device shows: the program's frames, once HW_PARAMS chose that it maps them. The two pages of
+/// counts that Linux has at 0x80000000 and up are SYNC_PTR's here, which programs ask where they can't map them.
+/// Safety: the ops table's; thread context; `out` is writable, and gets a reference.
+@callback
+unsafe fn pcmMemory(vn: *mut vnode, f: *mut file, off: u64, len: u64, out: *mut *mut vnode) -> i32 {
+    let _ = vn;
+    let _ = f;
+    var guard = PCM.lock();
+    let p = guard.data();
+    if (p.state == OPEN || p.memory == 0) {
+        return if (off >= 0x80000000) -ENXIO else if (p.state == OPEN) -EBADFD else -EINVAL;
+    }
+    let bytes = pagesFor(p.buffer * p.channels * (if (p.wide) 2 else 1));
+    if (off > bytes || len > bytes - off) {
+        return if (off >= 0x80000000) -ENXIO else -EINVAL;
+    }
+    vnode_get(p.memory as *mut vnode);
+    let o = Ptr.toBorrowMut(out);
+    *o = p.memory as *mut vnode;
+    return 0;
+}
+
+/// Safety: the ops table's: nothing is recorded.
+@callback
+unsafe fn pcmRead(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 => -EBADFD as i64;
+
+/// Safety: the ops table's: the samples come with a request.
+@callback
+unsafe fn pcmWrite(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 => -EINVAL as i64;
+
+/// Safety: the ops table's.
+@callback
+unsafe fn pcmReady(vn: *mut vnode, f: *mut file) -> u32 {
+    let _ = vn;
+    let _ = f;
+    var guard = PCM.lock();
+    let p = guard.data();
+    follow(mut *p);
+    if (p.state == DRAINING) {
+        return 0;
+    }
+    if (p.state != PREPARED && p.state != RUNNING) {
+        return COSMO_IO_WRITABLE | COSMO_IO_ERROR;
+    }
+    return if (freeIn(borrow *p) >= p.least) COSMO_IO_WRITABLE else 0;
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn pollQueue(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue => dsp_queue();
+
+/// Safety: `f` is open.
+@callback
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 => file_set_nonblock(f, on);
+
+// ---- /dev/snd/controlC0: the card, and how loud it plays ----
+
+const CTL_PVERSION: u32 = 0x80045500;
+const CTL_CARD_INFO: u32 = 0x81785501;
+const CTL_ELEM_LIST: u32 = 0xc0505510;
+const CTL_ELEM_INFO: u32 = 0xc1105511;
+const CTL_ELEM_READ: u32 = 0xc4c85512;
+const CTL_ELEM_WRITE: u32 = 0xc4c85513;
+const CTL_SUBSCRIBE: u32 = 0xc0045516;
+const CTL_HWDEP_NEXT: u32 = 0xc0045520;
+const CTL_PCM_NEXT: u32 = 0x80045530;
+const CTL_PCM_INFO: u32 = 0xc1205531;
+const CTL_PREFER: u32 = 0x40045532;
+const CTL_RAWMIDI_NEXT: u32 = 0xc0045540;
+const CTL_POWER: u32 = 0x800455d1;
+const CTL_VERSION: u32 = 0x20008;
+
+const ELEMENTS: usize = 2;
+const LOUDEST: u32 = 100;
+const MIXER: u32 = 2;
+const BOOLEAN: u32 = 1;
+const INTEGER: u32 = 2;
+const READ_WRITE: u32 = 3;
+
+struct Loudness {
+    volume: u32; // 0 to LOUDEST
+    on: bool;
+}
+
+static LOUD: IrqSpinLock<Loudness> =
+    IrqSpinLock<Loudness>.constant("alsa.loud\0".ptr as *CChar, Loudness { volume: 100, on: true });
+
+fn elementName(n: usize) -> StringView => if (n == 0) "Master Playback Volume" else "Master Playback Switch";
+
+/// struct snd_ctl_elem_id, 64 bytes at `at` of the table.
+fn elementId(out: SliceMut<u8>, at: usize, n: usize) {
+    for (i in 0..64usize) {
+        out[at + i] = 0;
+    }
+    out[at] = truncate<u8>(n) + 1;
+    out[at + 4] = truncate<u8>(MIXER);
+    name(out, at + 16, elementName(n));
+}
+
+/// Which one an id means: by its number, or by its name where that is 0.
+fn elementOf(t: SliceMut<u8>) -> usize? {
+    let number = t[0] as u32 | (t[1] as u32) << 8 | (t[2] as u32) << 16 | (t[3] as u32) << 24;
+    if (number != 0) {
+        return if (number as usize <= ELEMENTS) number as usize - 1 else null;
+    }
+    if (t[4] as u32 != MIXER || t[60] != 0) {
+        return null;
+    }
+    for (n in 0..ELEMENTS) {
+        let want = elementName(n).bytes();
+        var same = t[16 + want.length] == 0;
+        for (i in 0..want.length) {
+            same = same && t[16 + i] == want[i];
+        }
+        if (same) {
+            return n;
+        }
+    }
+    return null;
+}
+
+/// How loud a volume is, in 65536ths: its cube, which the ear takes for even steps.
+fn gainOf(l: borrow Loudness) -> u32 {
+    if (!l.on) {
+        return 0;
+    }
+    let v = l.volume as u64;
+    return truncate<u32>(v * v * v * 65536 / (LOUDEST as u64 * LOUDEST as u64 * LOUDEST as u64));
+}
+
+/// struct snd_ctl_card_info.
+/// Safety: `at` is the caller's address.
+unsafe fn cardInfo(at: u64) -> i64 {
+    var t: [u32; 94] = [0; 94];
+    let bytes = SliceMut.fromRaw(borrow mut t as *mut [u32; 94] as *mut u8, 376);
+    name(bytes, 8, "Cosmo");
+    name(bytes, 24, "Cosmo");
+    name(bytes, 40, "CosmoOS sound");
+    name(bytes, 72, "CosmoOS sound, analogue output");
+    name(bytes, 168, "Cosmo");
+    return give(at, borrow t as *[u32; 94] as *void, 376);
+}
+
+/// struct snd_ctl_elem_list: as many ids from `offset` on as the program has room for.
+/// Safety: `at` is the caller's address, and so is the one in the table.
+unsafe fn elementList(at: u64) -> i64 {
+    var t: [u32; 20] = [0; 20];
+    if (copy_from_user(borrow mut t as *mut [u32; 20] as *mut void, at, 80) != 0) {
+        return -EFAULT as i64;
+    }
+    let to = t[4] as u64 | (t[5] as u64) << 32;
+    var used: u32 = 0;
+    for (n in 0..ELEMENTS) {
+        if (truncate<u32>(n) < t[0] || used >= t[1]) {
+            continue;
+        }
+        var id: [u8; 64] = [0; 64];
+        elementId(mut id[..], 0, n);
+        if (copy_to_user(to + used as u64 * 64, borrow id as *[u8; 64] as *void, 64) != 0) {
+            return -EFAULT as i64;
+        }
+        used += 1;
+    }
+    t[2] = used;
+    t[3] = truncate<u32>(ELEMENTS);
+    return give(at, borrow t as *[u32; 20] as *void, 80);
+}
+
+/// struct snd_ctl_elem_info.
+/// Safety: `at` is the caller's address.
+unsafe fn elementInfo(at: u64) -> i64 {
+    var t: [u32; 68] = [0; 68];
+    if (copy_from_user(borrow mut t as *mut [u32; 68] as *mut void, at, 64) != 0) {
+        return -EFAULT as i64;
+    }
+    let bytes = SliceMut.fromRaw(borrow mut t as *mut [u32; 68] as *mut u8, 272);
+    let n = elementOf(bytes) ?? { return -ENOENT as i64; };
+    elementId(bytes, 0, n);
+    t[16] = if (n == 0) INTEGER else BOOLEAN;
+    t[17] = READ_WRITE;
+    t[18] = 1; // one for both sides
+    t[19] = 0xffffffff; // nobody holds it
+    t[22] = if (n == 0) LOUDEST else 1; // the most; the least and the step are 0
+    return give(at, borrow t as *[u32; 68] as *void, 272);
+}
+
+/// struct snd_ctl_elem_value, of which one number counts. 1 where a write changed something.
+/// Safety: `at` is the caller's address.
+unsafe fn elementValue(at: u64, set: bool) -> i64 {
+    var t: [u32; 20] = [0; 20]; // the id, a flag and the first value
+    if (copy_from_user(borrow mut t as *mut [u32; 20] as *mut void, at, 80) != 0) {
+        return -EFAULT as i64;
+    }
+    let bytes = SliceMut.fromRaw(borrow mut t as *mut [u32; 20] as *mut u8, 80);
+    let n = elementOf(bytes) ?? { return -ENOENT as i64; };
+    var changed = false;
+    {
+        var guard = LOUD.lock();
+        let l = guard.data();
+        if (set) {
+            let v = t[18];
+            if (t[19] != 0 || v > (if (n == 0) LOUDEST else 1)) {
+                return -EINVAL as i64;
+            }
+            if (n == 0) {
+                changed = l.volume != v;
+                l.volume = v;
+            } else {
+                changed = l.on != (v != 0);
+                l.on = v != 0;
+            }
+            dsp_loudness(gainOf(borrow *l));
+        }
+        t[18] = if (n == 0) l.volume else if (l.on) 1 else 0;
+        t[19] = 0;
+    }
+    elementId(bytes, 0, n);
+    let rc = give(at, borrow t as *[u32; 20] as *void, 80);
+    return if (rc != 0) rc else if (changed) 1 else 0;
+}
+
+/// Safety: `arg` is the caller's address.
+@callback
+unsafe fn controlIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
+    let _ = vn;
+    let _ = f;
+    match (req) {
+        CTL_PVERSION => { return giveWord(arg, CTL_VERSION); }
+        CTL_CARD_INFO => { return cardInfo(arg); }
+        CTL_ELEM_LIST => { return elementList(arg); }
+        CTL_ELEM_INFO => { return elementInfo(arg); }
+        CTL_ELEM_READ => { return elementValue(arg, false); }
+        CTL_ELEM_WRITE => { return elementValue(arg, true); }
+        CTL_POWER => { return giveWord(arg, 0); } // always on
+        CTL_PREFER | CTL_SUBSCRIBE | CTL_HWDEP_NEXT | CTL_RAWMIDI_NEXT | CTL_PCM_NEXT | CTL_PCM_INFO => {}
+        _ => { return -ENOTTY as i64; }
+    }
+    var t: [u32; 4] = [0; 4];
+    if (copy_from_user(borrow mut t as *mut [u32; 4] as *mut void, arg, if (req == CTL_PCM_INFO) 16 else 4) != 0) {
+        return -EFAULT as i64;
+    }
+    return match (req) {
+        CTL_PREFER | CTL_SUBSCRIBE => 0, // nothing changes but by a program's own hand: there is nothing to tell
+        CTL_PCM_INFO => if (t[0] != 0 || t[1] != 0 || t[2] != 0) -ENXIO as i64 else pcmInfo(arg),
+        CTL_PCM_NEXT => giveWord(arg, if (t[0] == 0xffffffff) 0 else 0xffffffff), // device 0, and after it none
+        _ => giveWord(arg, 0xffffffff),
+    };
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn controlOpen(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    let d = cardNow();
+    return if (d.there) 0 else -ENODEV;
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn controlRelease(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let _ = f;
+}
+
+/// Safety: the ops table's: no event ever comes.
+@callback
+unsafe fn controlRead(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 => -EAGAIN as i64;
+
+/// Safety: the ops table's.
+@callback
+unsafe fn controlReady(vn: *mut vnode, f: *mut file) -> u32 => 0;
+
+static mut PCM_OPS: chrdev_ops = chrdev_ops {
+    open: pcmOpen,
+    release: pcmRelease,
+    read_file: pcmRead,
+    write_file: pcmWrite,
+    ready: pcmReady,
+    poll_wq: pollQueue,
+    set_nonblock: setNonblock,
+    ioctl: pcmIoctl,
+    memory: pcmMemory,
+};
+
+static mut CONTROL_OPS: chrdev_ops = chrdev_ops {
+    open: controlOpen,
+    release: controlRelease,
+    read_file: controlRead,
+    write_file: pcmWrite,
+    ready: controlReady,
+    poll_wq: pollQueue,
+    set_nonblock: setNonblock,
+    ioctl: controlIoctl,
+};
+
+static mut NODES: [*mut vnode; 2] = [0 as *mut vnode; 2];
+
+/// Safety: boot, thread context.
+unsafe fn node(path: StringView, ops: *chrdev_ops, n: usize) {
+    let rc = ramfs_mkchr(
+        path.bytes().ptr as *CChar, 0x1b6, ops, 0 as *mut void,
+        (borrow mut NODES as *mut [*mut vnode; 2] as *mut *mut vnode).add(n),
+    );
+    if (rc != 0) {
+        var buffer: [u8; 80] = [0; 80];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("alsa: ");
+        line.text(path);
+        line.text(": ");
+        line.signed(rc as i64);
+        KernelLog.send(LogLevel.Error, line);
+    }
+}
+
+/// Makes /dev/snd and its two devices, for everybody: they answer ENODEV until a card is found.
+/// Safety: boot, thread context, after dsp_dev_init.
+@export("alsa_dev_init")
+unsafe fn devInit() {
+    let _ = vfs_mkdir(0 as *mut vnode, "/dev/snd\0".ptr as *CChar, 0x1ed);
+    node("/dev/snd/pcmC0D0p\0", borrow PCM_OPS as *chrdev_ops, 0);
+    node("/dev/snd/controlC0\0", borrow CONTROL_OPS as *chrdev_ops, 1);
+}
