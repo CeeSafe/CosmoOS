@@ -46,7 +46,6 @@ extern "C" {
         root: *mut vnode;
         flags: u32;
         rename_lock: mutex;
-        moves: AtomicU64;
         cache_pages: AtomicU64;
         cache_limit_pages: AtomicU64;
     }
@@ -94,6 +93,8 @@ extern "C" {
     fn vfs_store_of(vn: *mut vnode) -> *mut mount;
     fn vfs_lift(vn: *mut vnode, whole: bool) -> i32;
     fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
+    /// bind.cee: around a directory's going to another parent.
+    fn vfs_dir_moving(begins: bool);
     fn vfs_entry_is_mountpoint(vn: *mut vnode, held1: *mut vnode, held2: *mut vnode) -> bool;
 
     // The values and layout the C compiler checks (ADR 0080 §3.1), which the floor asserted.
@@ -780,12 +781,14 @@ unsafe fn renameLocked(
                 }
             }
             if (rc == 0 && replaced != victim) {
-                // A bind that shows only a part may lose the directory. The count is odd from before that until after it,
-                // and `..` there believes no odd one (bind.cee).
-                let step: u64 = if (odir != ndir && kindOf(victim) == VNODE_DIR) 1 else 0;
-                let _ = Ptr.toBorrow(mountOf(odir) as *mount).moves.fetchAddWith(step, Ordering.SequentiallyConsistent);
+                let goes = odir != ndir && kindOf(victim) == VNODE_DIR; // a bind, or a chroot, may lose it by that
+                if (goes) {
+                    vfs_dir_moving(true);
+                }
                 rc = Ptr.toBorrow(opsOf(odir)).rename(odir, oname, olen, victim, ndir, nname, nlen, replaced);
-                let _ = Ptr.toBorrow(mountOf(odir) as *mount).moves.fetchAddWith(step, Ordering.SequentiallyConsistent);
+                if (goes) {
+                    vfs_dir_moving(false);
+                }
                 if (rc == 0 && !replaced.isNull() &&
                     (kindOf(replaced) == VNODE_DIR || Ptr.toBorrow(replaced as *vnode).nlink == 0)) {
                     markDead(replaced); // as remove_entry: once its last name is gone

@@ -58,8 +58,10 @@ int printf(const char *fmt, ...);
  * it by (0x8893a40d399a3f11). A mount is eight bytes larger still, and gives its root to whoever asked for it: a put more,
  * which wakes the orphans' reaper three times
  * (0xcfa37076128e6cfe). Now every opened file keeps its name, an allocation more that can fail and that moves the rest,
- * and the last root is let go of by vfs_release_old_root, which logs it: without the two the trace is the same. */
-#define VFS_DIGEST 0x3fe6510249a5242eull
+ * and the last root is let go of by vfs_release_old_root, which logs it: without the two the trace is the same
+ * (0x3fe6510249a5242e). A walk from a held directory while no root is mounted asks for the root twice, since it finds
+ * none (2026-12-25; two of note 11 more in 380,000, and a mount eight bytes smaller). */
+#define VFS_DIGEST 0x189775f7924dd6deull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -235,15 +237,21 @@ static void lock(struct mutex *m)
     EXPECT(false);
 }
 
-/* Another thread's turn: run once, before the mount table's lock is taken. */
-static void (*g_before_table)(void);
+/* Another process's turn, once: when a walk has found a name (notify_name), or just before this lock is taken. */
+static void (*g_turn)(void);
+static const struct mutex *g_turn_lock;
+
+static void take_turn(void)
+{
+    void (*turn)(void) = g_turn;
+    g_turn = NULL;
+    turn();
+}
+
 void mutex_lock(struct mutex *m)
 {
-    void (*other)(void) = m == &g_mounts_lock ? g_before_table : NULL;
-    if (other != NULL) {
-        g_before_table = NULL;
-        other();
-    }
+    if (g_turn != NULL && m == g_turn_lock)
+        take_turn();
     lock(m);
 }
 
@@ -383,9 +391,24 @@ uint32_t notify_cookie(void)
 }
 void notify_gone(struct vnode *vn) { EXPECT(vn != NULL); }
 void notify_unmount(struct mount *mnt) { EXPECT(mnt != NULL); }
+static const char *g_turn_at = "";
+
 void notify_name(struct vnode *dir, struct vnode *vn, const char *name, size_t len)
 {
     EXPECT(dir != NULL && vn != NULL && name != NULL && len > 0);
+    if (g_turn != NULL && strlen(g_turn_at) == len && memcmp(name, g_turn_at, len) == 0)
+        take_turn();
+}
+
+/* What waits for a directory that is being moved: it arrives after so many looks. */
+void vfs_dir_moving(bool begins);
+static unsigned g_arrives, g_slept;
+
+void thread_sleep_ns(uint64_t ns)
+{
+    EXPECT(ns == 1000000 && g_arrives != 0);
+    if (++g_slept == g_arrives)
+        vfs_dir_moving(false);
 }
 
 void pmm_get_stats(struct pmm_stats *out)
@@ -3006,7 +3029,9 @@ static unsigned g_r_node;
 static void goes_to_r(struct tree *t, unsigned d)
 {
     t->n[d].parent = g_r_node;
-    t->mnt->moves += 2;
+    (void)t;
+    vfs_dir_moving(true);
+    vfs_dir_moving(false);
 }
 
 /* Where the caller's namespace says that its newest mount is. */
@@ -3055,7 +3080,7 @@ static void test_reviewed(void)
     EXPECT(vfs_lookup(e, "..", &up) == -ENOENT);
     tree_of(vnode_real(e))->n[node_of(vnode_real(e))].parent = was;
     vnode_put(e);
-    EXPECT(vfs_umount("/t") == 0 && g_root_mount->moves == 6);
+    EXPECT(vfs_umount("/t") == 0);
 
     /* A mount is copied by where it is, not by a name that leads elsewhere now, and one beside `src` is not. */
     EXPECT(vfs_mount("/a/d/e", "tfs", NULL, 0) == 0);
@@ -3111,12 +3136,13 @@ static void test_reviewed(void)
     for (unsigned k = 0; k < 4; k++) {
         EXPECT(vfs_mount("/b", "tfs", NULL, 0) == 0);
         struct vnode *in = must_lookup("/b");
-        g_before_table = leaves_b;
+        g_turn = leaves_b;
+        g_turn_lock = &g_mounts_lock;
         int rc = k == 0 ? vfs_mount_move(NULL, NULL, "/b", "/t")
                  : k == 1 ? vfs_umount_at(in, ".", VFS_UMOUNT_DETACH)
                  : k == 2 ? vfs_umount_at(in, ".", 0)
                           : vfs_remount_at(in, ".", MOUNT_RDONLY);
-        EXPECT(rc == -EINVAL && g_before_table == NULL);
+        EXPECT(rc == -EINVAL && g_turn == NULL);
         vnode_put(in);
         (void)vfs_mount_reap_orphans();
         EXPECT(vfs_mount_count() == 1);
@@ -3274,6 +3300,238 @@ static void test_binds(void)
     teardown();
 }
 
+/* A walk that chroot, or a bind, confines, while somebody outside moves the directory it stands on. */
+static const char *g_goes[2];
+
+static void move_dir(void)
+{
+    struct vnode *root = g_chroot;
+    g_chroot = NULL;
+    EXPECT(vfs_rename(NULL, g_goes[0], g_goes[1]) == 0);
+    g_chroot = root;
+}
+
+static int walk_moved(const char *path, const char *at, const char *from, const char *to)
+{
+    struct vnode *vn = NULL;
+    g_goes[0] = from, g_goes[1] = to;
+    g_turn_at = at, g_turn = move_dir;
+    int rc = vfs_lookup(NULL, path, &vn);
+    EXPECT(g_turn == NULL);
+    if (rc == 0)
+        vnode_put(vn);
+    g_goes[0] = to, g_goes[1] = from;
+    move_dir();
+    return rc;
+}
+
+static void test_moved_away(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    static const char *const dirs[] = { "/jail", "/jail/in", "/jail/in/deep", "/jail/other", "/b", "/out" };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    make_file("/secret", 1);
+    make_file("/jail/other/mine", 1);
+    make_file("/jail/in/deep/mine", 1);
+    EXPECT(vfs_bind_at(NULL, NULL, "/jail", "/b", 0, false) == 0);
+
+    /* Free, it goes where the directories lead at the time. */
+    EXPECT(walk_moved("/jail/in/deep/../../secret", "deep", "/jail/in/deep", "/out/deep") == 0);
+    /* In a bind it has no way out of what the bind shows. */
+    EXPECT(walk_moved("/b/in/deep/../../secret", "deep", "/jail/in/deep", "/out/deep") == -ENOENT);
+    EXPECT(walk_moved("/b/in/deep/../mine", "deep", "/jail/in/deep", "/jail/other/deep") == 0);
+
+    g_chroot = must_lookup("/jail");
+    EXPECT(walk_moved("/in/deep/../../secret", "deep", "/jail/in/deep", "/out/deep") == -EACCES);
+    EXPECT(walk_moved("/in/deep/..", "deep", "/jail/in/deep", "/out/deep") == -EACCES);
+    EXPECT(walk_moved("/in/deep/../../../out", "in", "/jail/in/deep", "/out/deep") == -ENOENT);
+    /* Moved within its root, it goes on from there; and one that does not climb does not mind. */
+    EXPECT(walk_moved("/in/deep/../mine", "deep", "/jail/in/deep", "/jail/other/deep") == 0);
+    EXPECT(walk_moved("/in/deep/mine", "deep", "/jail/in/deep", "/out/deep") == 0);
+    struct vnode *held = must_lookup("/in/deep"), *vn = NULL;
+    EXPECT(vfs_lookup(held, "../../other/mine", &vn) == 0);
+    vnode_put(vn);
+
+    /* And while it looks whether it is inside: what it read of the way up is not true any more, and it looks again. */
+    EXPECT(vfs_mkdir(NULL, "/other/b", 0755) == 0 && vfs_mkdir(NULL, "/other/b/deep", 0755) == 0);
+    struct vnode *lower = must_lookup("/other/b/deep"), *other = must_lookup("/other");
+    g_goes[0] = "/jail/other/b/deep", g_goes[1] = "/out/deep";
+    g_turn_at = "", g_turn_lock = &other->lock, g_turn = move_dir;
+    EXPECT(vfs_lookup(lower, "mine", &vn) == -EACCES && g_turn == NULL);
+    g_goes[0] = "/out/deep", g_goes[1] = "/jail/other/b/deep";
+    move_dir();
+    vnode_put(lower);
+
+    /* While something moves nobody can say: the walk waits, and gives up after a second. */
+    for (unsigned looks = 3; looks <= 2000; looks += 1997) {
+        g_slept = 0, g_arrives = looks;
+        vfs_dir_moving(true);
+        int rc = vfs_lookup(held, "..", &vn);
+        EXPECT(rc == (looks == 3 ? 0 : -EAGAIN) && g_slept == (looks == 3 ? 3 : 1000));
+        if (rc == 0)
+            vnode_put(vn);
+        else
+            vfs_dir_moving(false);
+    }
+    vnode_put(g_chroot);
+    g_chroot = NULL;
+    vnode_put(held);
+    lower = must_lookup("/b/other/b/deep");
+    g_goes[0] = "/jail/other/b/deep", g_goes[1] = "/out/deep";
+    g_turn = move_dir;
+    EXPECT(vfs_lookup(lower, "..", &vn) == -ENOENT && g_turn == NULL);
+    vnode_put(lower);
+    vnode_put(other);
+    held = must_lookup("/b/in/deep");
+    for (unsigned looks = 3; looks <= 2000; looks += 1997) {
+        g_slept = 0, g_arrives = looks;
+        vfs_dir_moving(true);
+        int rc = vfs_lookup(held, "..", &vn);
+        EXPECT(rc == (looks == 3 ? 0 : -EAGAIN) && g_slept == (looks == 3 ? 3 : 1000));
+        if (rc == 0)
+            vnode_put(vn);
+        else
+            vfs_dir_moving(false);
+    }
+    g_arrives = 0;
+    vnode_put(held);
+    EXPECT(vfs_umount("/b") == 0);
+    teardown();
+}
+
+/* A link that leads to a file itself, not to a name: /proc's are such links. */
+static struct vnode *g_go_to;
+static const char *g_go_text;
+static int g_go_rc;
+
+static int go_follow(struct vnode *link, struct vnode **out)
+{
+    (void)link;
+    if (g_go_rc == 0) {
+        vnode_get(g_go_to);
+        *out = g_go_to;
+    }
+    return g_go_rc;
+}
+
+static int go_readlink(struct vnode *link, char *buf, size_t len)
+{
+    (void)link;
+    size_t n = strlen(g_go_text);
+    n = n < len ? n : len;
+    memcpy(buf, g_go_text, n);
+    return (int)n;
+}
+
+static const struct vnode_ops g_go_ops = { .readlink = go_readlink, .follow = go_follow, .evict = t_evict };
+
+static void go(const char *to, const char *text)
+{
+    struct vnode *root = g_chroot, *was = g_go_to;
+    g_chroot = NULL;
+    g_go_to = to != NULL ? must_lookup(to) : NULL;
+    g_go_text = text;
+    g_chroot = root;
+    if (was != NULL)
+        vnode_put(was);
+}
+
+static int try_lookup(const char *path)
+{
+    struct vnode *vn = NULL;
+    int rc = vfs_lookup(NULL, path, &vn);
+    EXPECT((rc == 0) == (vn != NULL));
+    if (rc == 0)
+        vnode_put(vn);
+    return rc;
+}
+
+static void test_followed(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    static const char *const dirs[] = { "/jail", "/jail/in", "/jail/in/deep", "/out" };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    make_file("/jail/mine", 1);
+    make_file("/out/secret", 1);
+    EXPECT(vfs_symlink(NULL, "/jail/go", "x") == 0);
+    struct vnode *link = NULL;
+    EXPECT(vfs_lookup_nofollow(NULL, "/jail/go", &link) == 0 && link->type == VNODE_LNK);
+    const struct vnode_ops *were = link->ops;
+    link->ops = &g_go_ops;
+
+    /* It may say no, and it may say that it is a name like any other. */
+    go(NULL, "in");
+    g_go_rc = -EACCES;
+    EXPECT(try_lookup("/jail/go") == -EACCES && try_lookup("/jail/go/deep") == -EACCES &&
+           try_open("/jail/go", COSMO_O_RDONLY) == -EACCES);
+    g_go_rc = 1;
+    EXPECT(named("/jail/go", "/jail/in") && named("/jail/go/deep", "/jail/in/deep") && try_open("/jail/go", 0) == 0);
+    g_go_rc = 0;
+
+    /* A directory: the walk goes on there, and its name from what the link reads as. */
+    go("/jail/in", "/jail/in");
+    EXPECT(named("/jail/go", "/jail/in") && named("/jail/go/", "/jail/in") && named("/jail/go/deep", "/jail/in/deep") &&
+           named("/jail/go/..", "/jail") && same_file("/jail/go/deep", "/jail/in/deep"));
+    EXPECT(try_open("/jail/go", COSMO_O_RDONLY | COSMO_O_DIRECTORY) == 0);
+    /* One that has no name: it is entered, and nothing below it can be named. */
+    go("/jail/in", "gone");
+    char name[64];
+    struct vnode *vn = NULL;
+    EXPECT(try_lookup("/jail/go/deep") == 0);
+    EXPECT(vfs_lookup_named(NULL, NULL, "/jail/go", &vn, name, sizeof(name)) == -ENAMETOOLONG && vn == NULL);
+
+    /* Another file: it is no directory, and it is called what the link is, or what that reads as when it is a name. */
+    go("/jail/mine", "pipe:[3]");
+    EXPECT(named("/jail/go", "/jail/go") && try_open("/jail/go", COSMO_O_RDWR) == 0);
+    EXPECT(try_lookup("/jail/go/") == -ENOTDIR && try_lookup("/jail/go/x") == -ENOTDIR &&
+           try_open("/jail/go/", COSMO_O_RDONLY) == -ENOTDIR &&
+           try_open("/jail/go", COSMO_O_RDONLY | COSMO_O_DIRECTORY) == -ENOTDIR);
+    struct file *f = NULL;
+    EXPECT(vfs_open_named(NULL, NULL, "/jail/go", COSMO_O_RDONLY, 0, &f, name, sizeof(name)) == 0);
+    EXPECT(strcmp(name, "/jail/go") == 0);
+    file_put(f);
+    go("/jail/mine", "/jail/mine");
+    EXPECT(named("/jail/go", "/jail/mine"));
+
+    /* From inside a root of its own a process gets a file that lies outside, for it has it open; a directory it does not. */
+    g_chroot = must_lookup("/jail");
+    go("/jail/in", "/in");
+    EXPECT(try_lookup("/go") == 0 && try_lookup("/go/deep") == 0);
+    go("/out/secret", "/out/secret");
+    EXPECT(try_lookup("/go") == 0);
+    go("/out", "/out");
+    EXPECT(try_lookup("/go") == -EACCES && try_lookup("/go/secret") == -EACCES &&
+           try_open("/go", COSMO_O_RDONLY) == -EACCES && try_open("/go/secret", COSMO_O_RDONLY) == -EACCES);
+    vnode_put(g_chroot);
+    g_chroot = NULL;
+    EXPECT(try_lookup("/jail/go/secret") == 0);
+
+    /* It is one of the walk's links, of which there are 40. */
+    go("/jail", "/jail");
+    char path[256] = "/jail";
+    size_t n = 5;
+    for (unsigned i = 0; i < 40; i++)
+        n += strlcpy(path + n, "/go", sizeof(path) - n);
+    EXPECT(try_lookup(path) == 0 && try_open(path, COSMO_O_RDONLY) == 0);
+    strlcpy(path + n, "/mine", sizeof(path) - n);
+    EXPECT(try_lookup(path) == 0);
+    n += strlcpy(path + n, "/go", sizeof(path) - n);
+    EXPECT(try_lookup(path) == -ELOOP && try_open(path, COSMO_O_RDONLY) == -ELOOP);
+    strlcpy(path + n, "/mine", sizeof(path) - n);
+    EXPECT(try_lookup(path) == -ELOOP);
+
+    go(NULL, NULL);
+    link->ops = were;
+    vnode_put(link);
+    teardown();
+}
+
 /* What a container's start does: a namespace, its files bound, its own root, and the old one let go of. */
 static void test_pivot(void)
 {
@@ -3378,6 +3636,10 @@ static void test_vfs_sessions(void)
     printf("  vfs digest 0x%016llx\n", (unsigned long long)g_digest);
     EXPECT(g_digest == VFS_DIGEST);
     test_binds();
+    check_clean();
+    test_moved_away();
+    check_clean();
+    test_followed();
     check_clean();
     test_pivot();
     check_clean();

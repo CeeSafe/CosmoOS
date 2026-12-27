@@ -110,6 +110,8 @@ extern "C" {
     fn mountns_covering(vn: *mut vnode, ns: *mut mount_ns) -> *mut mount;
     fn mountns_place(r: *mut mount_ns_ref, at: *mut vnode, fresh: bool);
     fn mountns_lift(r: *mut mount_ns_ref) -> *mut vnode;
+    /// bind.cee: around a mount's going to another place.
+    fn vfs_dir_moving(begins: bool);
     fn mountns_drop(r: *mut mount_ns_ref, at: *mut *mut vnode) -> bool;
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
@@ -1571,8 +1573,10 @@ unsafe fn moveTo(start: *mut vnode, startname: *CChar, from: *CChar, to: *CChar)
                 relabel(ns, true, false, 0, "\0".ptr as *CChar, past(dst as *CChar, VFS_PATH_MAX));
             } else {
                 let cut = strlen(pathOf(r) as *CChar);
+                vfs_dir_moving(true); // `..` leads elsewhere from its root now
                 old = mountns_lift(r);
                 mountns_place(r, at, false);
+                vfs_dir_moving(false);
                 at = 0 as *mut vnode;
                 relabel(ns, true, true, cut, dst as *CChar, past(dst as *CChar, VFS_PATH_MAX));
             }
@@ -1685,6 +1689,7 @@ unsafe fn pivotRoot(start: *mut vnode, startname: *CChar, newRoot: *CChar, putOl
             } else {
                 // The new root comes off what it was on, with its own names; the old one goes on `putOld` with all the
                 // others, after it in the list.
+                vfs_dir_moving(true);
                 left = mountns_lift(r);
                 var o = mountns_ref(ns, was);
                 let fresh = o.isNull();
@@ -1710,6 +1715,7 @@ unsafe fn pivotRoot(start: *mut vnode, startname: *CChar, newRoot: *CChar, putOl
                 n.root = mnt;
                 n.root_opts = 0; // the new root's are its ref's
                 spin_unlock_irqrestore(mountListLock(), listed);
+                vfs_dir_moving(false);
                 relabel(ns, false, true, 0, past(old as *CChar, cut) as *CChar, past(old as *CChar, VFS_PATH_MAX));
                 relabel(ns, true, false, cut, "\0".ptr as *CChar, past(old as *CChar, VFS_PATH_MAX));
             }

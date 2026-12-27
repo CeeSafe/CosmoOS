@@ -5511,3 +5511,10 @@ See the [history index](README.md).
     session that ends or stands still before its prompt.
   - Backlog TEST-45, a panic seen once that nobody could read, stays open.
   - Report: `docs/audit/2026-12-27-guide-last-words-report.md`.
+- **No way out of a chroot** (2026-12-25, `walk-root`):
+  - A program in a `chroot`, or in a container's bound directory, could climb
+    out by `..` while somebody outside moved the directory that it stood on.
+    The walk notices now, in the moment of the move too.
+  - Supplementary groups at login work since BusyBox's `login`; a test says so.
+  - Backlog SEC-3 and SEC-12 closed.
+  - Report: `docs/audit/2026-12-25-walk-root-report.md`.

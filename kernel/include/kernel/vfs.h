@@ -264,7 +264,6 @@ struct mount {
     struct list_node vnodes[VNODE_HASH];
     spinlock_t lock;          /* the vnode hash, nr_vnodes and ns_refs: a leaf below every mutex */
     struct mutex rename_lock; /* serialises renames on this mount; keeps the ancestry stable */
-    uint64_t moves;           /* under it: two more for a directory taken to another parent, odd meanwhile (bind.cee) */
     struct mutex sync_lock;   /* fs->sync against fs->unmount */
     struct list_node link;
     /* On the device claims (vfs_mount.cee, g_claims) while `bdev` is this

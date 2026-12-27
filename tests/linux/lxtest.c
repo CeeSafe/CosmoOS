@@ -1444,7 +1444,31 @@ static void ownership_tests(void)
             sc1(LX_close, ready[i]);
             sc1(LX_close, moved[i]);
         }
-        sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxout", LX_AT_REMOVEDIR);
+        /* Nor while a walk is on its way, which stands in /in for 30 steps
+         * before it climbs (backlog SEC-3; Linux lets this one out). */
+        c = fork_raw(LX_CLONE_EXIT_SIGCHLD, 0, 0);
+        if (c == 0) {
+            static char slow[3 + 60 + 10 + 1] = "/in";
+            for (int i = 0; i < 30; i++)
+                slow[3 + 2 * i] = '/', slow[4 + 2 * i] = '.';
+            for (int i = 0; i < 10; i++)
+                slow[63 + i] = "/../lxmark"[i];
+            CHILD_CHECK(sc1(LX_chroot, "/tmp/lxjail") == 0, 2);
+            for (int i = 0; i < 5000; i++) {
+                long got = sc4(LX_openat, LX_AT_FDCWD, slow, 0, 0);
+                CHILD_CHECK(got < 0, 7);
+                CHILD_CHECK(got == -2 || got == -13, 8);   /* ENOENT inside, or while /in is away; EACCES */
+            }
+            lx_exit(0);
+        }
+        int away = 1;
+        while (c > 0 && (st = -1, sc4(LX_wait4, c, &st, LX_WNOHANG, 0)) == 0) {
+            CHECKV(sc4(LX_renameat, LX_AT_FDCWD, away ? "/tmp/lxout" : "/tmp/lxjail/in", LX_AT_FDCWD,
+                       away ? "/tmp/lxjail/in" : "/tmp/lxout") == 0, away);
+            away = !away;
+        }
+        CHECKV(c > 0 && st == 0, st);
+        sc3(LX_unlinkat, LX_AT_FDCWD, away ? "/tmp/lxout" : "/tmp/lxjail/in", LX_AT_REMOVEDIR);
         sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxjail/m2", 0);
         sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxjail", LX_AT_REMOVEDIR);
         sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxmark", 0);

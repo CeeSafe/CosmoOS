@@ -362,14 +362,23 @@ A directory renamed out of what a bind shows has no parent there. `..`
 from it is asked by climbing the real tree until the bind's top, and is
 `-ENOENT` when the climb does not meet it: otherwise a program that waits
 in a directory while another moves it out of the container would climb
-through all of the filesystem. The climb is made with the renames of that
-file system held off (`rename_lock`), and what it found is remembered with
-the mount's count of moves (`struct mount.moves`): as long as that count is
-the same, `..` does not ask again. The count goes up before a directory is
-taken to another parent and once more after it, and is read again after
-the parent has been found, so a move in the middle of either is noticed.
-A directory that a walk has just found starts without such a memory: that
-its parent was once inside says nothing about where it is now.
+through all of the filesystem.
+
+A walk that `chroot` confines has the same question at each `..`, and asks
+it the same way: is where it leads still inside its root? If not, the walk
+is `-EACCES`, as one that starts outside is (Linux's `chroot` lets it out;
+its `openat2(RESOLVE_IN_ROOT)` does not).
+
+Two counts say when that need not be asked, which is nearly always: how
+many moves of a directory to another parent, or of a mount to another
+place, have begun, over all mounts, and how many have ended
+(`vfs_dir_moving`). While both are what they were when the walk, or the
+directory of a bind, was last seen inside, it is inside still. Otherwise
+the tree is climbed, and what the climb found counts only if nothing began
+to move before it was done; else it is climbed again. While something
+moves nobody can say, and the walk waits, a second at most, after which it
+is `-EAGAIN`. One count, raised after the move, would leave a moment in
+which `..` already leads out and nothing says so.
 
 ### A namespace's own root
 

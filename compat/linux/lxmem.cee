@@ -122,12 +122,12 @@ extern "C" {
     const LX_SHM_REMAP: u32 = 0o40000;
     const ENOMEM: i32 = 12;
     const EBADF: i32 = 9;
+    const EPERM: i32 = 1;
     const EACCES: i32 = 13;
     const MOUNT_NOEXEC: u32 = 0x400;
     const EFAULT: i32 = 14;
     const EEXIST: i32 = 17;
     const ENODEV: i32 = 19;
-    const EPERM: i32 = 1;
     const EINVAL: i32 = 22;
     const VNODE_SEAL_WRITE: u32 = 6144;
 

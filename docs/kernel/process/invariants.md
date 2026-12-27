@@ -762,13 +762,16 @@ directory file records its opener's root (`dir_root`) and is a lookup
 base -- an `*at` call's directory, `fchdir`'s target -- only for a process
 with that root (`file_dir_base_ok`, `-EACCES` otherwise): a directory
 opened before a chroot, or handed to a process with a narrower root, is
-not a way out (found in review; Linux allows both). Until S4 the root was
-fixed at spawn and read without a lock.
+not a way out (found in review; Linux allows both). A directory that somebody
+outside moves out of the root while a walk stands on it is none either
+(docs/kernel-services/vfs/design.md, "Binds"; until 2026-12-25 it was).
+Until S4 the root was fixed at spawn and read without a lock.
 *Checked by*: `lxtest`'s ownership section (a child's `chroot`: `/marker`
 inside opens, the same file by its outer path is `ENOENT`, `../../marker`
 stops at the root, `getcwd` is `/`, and `/tmp` opened before the chroot
 is `EACCES` to `openat` and `fchdir`; the parent's root is unchanged;
-refused to uid 1000; and in a process with a second thread). The walk's
+refused to uid 1000; and in a process with a second thread; 5000 walks that
+stand in a directory which the parent moves out and in meanwhile). The walk's
 single root is by construction. With the working directory left where it was (a
 mutation), `../../marker` from outside the root fails.
 

@@ -82,6 +82,11 @@ extern "C" {
     fn vfs_lift(vn: *mut vnode, whole: bool) -> i32;
     fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
     fn vfs_bind_parent(dir: *mut vnode, out: *mut *mut vnode) -> i32;
+    /// How the directories stand (bind.cee).
+    fn vfs_dir_moves() -> u64;
+    fn vfs_dir_still(mark: u64) -> bool;
+    @effects(sleep)
+    fn vfs_dir_settled() -> u64;
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_put(vn: *mut vnode);
     fn vfs_now_ns() -> u64;
@@ -120,6 +125,7 @@ extern "C" {
     const EIO: i32 = 5;
     const ENXIO: i32 = 6;
     const EACCES: i32 = 13;
+    const EAGAIN: i32 = 11;
     const EISDIR: i32 = 21;
     const ETXTBSY: i32 = 26;
     const EROFS: i32 = 30;
@@ -479,6 +485,8 @@ struct Walk {
     /// with chroot, and a walk that re-read it at each `..` could see a nested chroot move the boundary below where it
     /// already stood, and climb past both).
     root: *mut vnode;
+    /// Of a walk that chroot confines: how the directories stood (vfs_dir_moves) when it was last known to be inside.
+    seen: u64;
 }
 
 fn walkNew() -> Walk => Walk {
@@ -492,6 +500,7 @@ fn walkNew() -> Walk => Walk {
     cur: 0 as *mut u8,
     alt: 0 as *mut u8,
     root: 0 as *mut vnode,
+    seen: 0,
 };
 
 /// Safety: called from a thread.
@@ -655,9 +664,10 @@ unsafe fn jump(w: borrow mut Walk, named: *mut vnode, out: *mut *mut vnode) -> i
         return rc;
     }
     w.links += 1;
-    if (Ptr.toBorrow(to as *vnode).kind == VNODE_DIR && !withinRoot(to, walkRoot(mut w))) {
+    let refused = if (Ptr.toBorrow(to as *vnode).kind == VNODE_DIR) stand(mut w, to) else 0;
+    if (refused != 0) {
         vnode_put(to);
-        return -EACCES;
+        return refused;
     }
     // What the link reads as is the name, when it is one; of a file that has none it is the link's own.
     var first = [0u8; 4];
@@ -737,8 +747,15 @@ unsafe fn step(w: borrow mut Walk, dir: *mut vnode, name: *u8, len: usize, out: 
         if (rc != 0) {
             return rc;
         }
-        let lrc = findUp(base, out);
+        var lrc = findUp(base, out);
         vnode_put(base);
+        if (lrc == 0 && confined(mut w) && !vfs_dir_still(w.seen)) {
+            // Directories have moved since the walk was known to be inside: this may be the way out of its root.
+            lrc = stand(mut w, *Ptr.toBorrow(out as **mut vnode));
+            if (lrc != 0) {
+                vnode_put(taken(out));
+            }
+        }
         return lrc;
     }
     let prc = maySearch(dir);
@@ -799,6 +816,37 @@ unsafe fn withinRoot(dir: *mut vnode, root: *mut vnode) -> bool {
     return false;
 }
 
+/// Whether the walk has a root of its own, which something may be outside of: not the namespace's, and not the
+/// kernel's own walks (an overlay's layers may be anywhere).
+/// Safety: called from a thread.
+unsafe fn confined(w: borrow mut Walk) -> bool {
+    let root = walkRoot(mut w);
+    return !root.isNull() && !vfs_as_kernel() &&
+        root != Ptr.toBorrow(mountns_root(mountns_current() as *mount_ns) as *mount).root;
+}
+
+/// 0 when the walk may stand on `dir`: it is inside the walk's root, at one moment as a whole, however directories
+/// move meanwhile (SEC-3). -EACCES when it is not.
+/// Safety: as withinRoot.
+unsafe fn stand(w: borrow mut Walk, dir: *mut vnode) -> i32 {
+    let root = walkRoot(mut w);
+    if (!confined(mut w)) {
+        return if (vfs_as_kernel() || withinRoot(dir, root)) 0 else -EACCES;
+    }
+    for (attempt in 0..1000u32) {
+        let now = vfs_dir_settled();
+        if (now == 0) {
+            break;
+        }
+        let inside = withinRoot(dir, root);
+        if (vfs_dir_still(now)) {
+            w.seen = now;
+            return if (inside) 0 else -EACCES;
+        }
+    }
+    return -EAGAIN;
+}
+
 /// Walk every component but the last, expanding any symbolic link met on the way. On success *parent is referenced
 /// and the last component is copied into `namebuf` (a VFS_NAME_MAX + 1 buffer; empty for the root), which is the
 /// caller's because the path may live in the walk's own scratch and not outlive it.
@@ -825,6 +873,7 @@ unsafe fn walkParent(
             return -ENOENT; // no root mounted yet: nothing is absolute
         }
         vnode_get(cur);
+        w.seen = vfs_dir_moves();
         nameReset(mut w);
     } else {
         // The one line every relative walk from every caller shares, and the first dereference of the caller's
@@ -836,8 +885,9 @@ unsafe fn walkParent(
         // A confined walk starts only from inside its root: a directory renamed out from under the root after it was
         // entered or opened would otherwise be a base whose `..` never meets the root (P39; found in review, and
         // older than chroot -- a root given at spawn had it too).
-        if (!withinRoot(start, walkRoot(mut w)) && !vfs_as_kernel()) { // an overlay's layers may be outside it
-            return -EACCES;
+        let src = stand(mut w, start);
+        if (src != 0) {
+            return src;
         }
         cur = start;
         vnode_get(cur);
@@ -933,6 +983,7 @@ unsafe fn walkParent(
                     return -ENOENT;
                 }
                 vnode_get(cur);
+                w.seen = vfs_dir_moves();
                 nameReset(mut w);
             } else {
                 cur = linkdir; // keeps linkdir's reference; the name stays the directory's

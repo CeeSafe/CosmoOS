@@ -33,8 +33,6 @@ extern "C" {
         fs_priv: *mut void;
         vnodes: [list_node; 64];
         lock: spinlock_t;
-        rename_lock: mutex;
-        moves: AtomicU64;
         nr_vnodes: u32;
     }
     struct mount_ns {
@@ -75,11 +73,14 @@ extern "C" {
     fn mountns_of_file(vn: *mut vnode) -> *mut mount_ns;
     fn mountns_root(ns: *mount_ns) -> *mut mount;
     static mut g_mounts_lock: mutex;
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
 
     const VNODE_DIR: u32 = 2;
     const VNODE_DEAD: u32 = 2;
     const VNODE_HASH: u64 = 64;
     const ENOENT: i32 = 2;
+    const EAGAIN: i32 = 11;
     const ENOMEM: i32 = 12;
     const ENOTDIR: i32 = 20;
     const EINVAL: i32 = 22;
@@ -100,6 +101,12 @@ extern "C" {
 
 static mut OPS: vnode_ops = vnode_ops { evict: evict };
 static mut FS: fs_type = fs_type { name: "bind\0".ptr as *CChar, mount: noMount, unmount: unmount };
+/// How many moves of a directory from one parent to another, or of a mount from one place to another, have begun and
+/// how many have ended: what `..` is trusted by.
+static BEGUN: AtomicU64 = AtomicU64.constant(1);
+static ENDED: AtomicU64 = AtomicU64.constant(1);
+/// How often vfs_dir_settled looks, a millisecond apart, before it gives up.
+const LOOKS: u32 = 1000;
 
 /// The filesystem type is not registered: a bind is made by vfs_bind_at and in no other way.
 /// Safety: never called.
@@ -203,6 +210,43 @@ unsafe fn settle(vnp: *mut *mut vnode) {
     }
 }
 
+/// A directory is about to go to another parent (vfs_rename), or a mount to another place; or, not `begins`, has gone.
+@export("vfs_dir_moving")
+fn moving(begins: bool) {
+    if (begins) {
+        BEGUN.fetchAddWith(1, Ordering.SequentiallyConsistent);
+    } else {
+        ENDED.fetchAddWith(1, Ordering.SequentiallyConsistent);
+    }
+}
+
+/// A number for how the directories stand now, for vfs_dir_still; 0 while one moves.
+@export("vfs_dir_moves")
+fn moves() -> u64 {
+    // In this order: as many had ended before as have begun by now, so at the second look none was under way.
+    let ended = ENDED.loadWith(LoadOrdering.SequentiallyConsistent);
+    let begun = BEGUN.loadWith(LoadOrdering.SequentiallyConsistent);
+    return if (ended == begun) begun else 0;
+}
+
+/// Whether no directory has begun to move since vfs_dir_moves gave `mark`. What was read in between was true all along.
+@export("vfs_dir_still")
+fn still(mark: u64) -> bool => mark != 0 && BEGUN.loadWith(LoadOrdering.SequentiallyConsistent) == mark;
+
+/// vfs_dir_moves at a moment when nothing moves, waited for; 0 when there was none in a second.
+/// Safety: thread context; no vnode lock held, which the one that moves may want.
+@export("vfs_dir_settled")
+unsafe fn settled() -> u64 {
+    for (look in 0..LOOKS) {
+        let mark = moves();
+        if (mark != 0) {
+            return mark;
+        }
+        thread_sleep_ns(1_000_000);
+    }
+    return 0;
+}
+
 /// The vnode of the bind `mnt` that stands for `r`, whose reference it takes: the one there is, or a new one. The hash
 /// has each once, by its number, as a filesystem's own does.
 /// Safety: `mnt` is a live bind; `r` is a real vnode of the mount it is of; `out` is writable; no spinlock held.
@@ -219,6 +263,7 @@ unsafe fn wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32 {
         x.kind = Ptr.toBorrow(r as *vnode).kind;
         x.ops = borrow mut OPS as *mut vnode_ops as *vnode_ops;
         x.real = r;
+        x.fs_priv = 0 as *mut void; // `r` was looked up earlier, and may be outside by now: parent() finds out
     }
     var found = 0 as *mut vnode;
     let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
@@ -292,11 +337,10 @@ unsafe fn up(d: *mut vnode, out: *mut *mut vnode) -> i32 {
     return rc;
 }
 
-/// Whether the real directory `d` is `top` or below it.
-/// Safety: both are live directories of one mount, whose rename_lock is held; no vnode lock held.
-unsafe fn within(d: *mut vnode, top: *mut vnode) -> bool {
-    var at = d;
-    vnode_get(at);
+/// Whether `from`, whose reference it takes, is `top` or below it.
+/// Safety: as up; both are directories of one mount.
+unsafe fn below(from: *mut vnode, top: *mut vnode) -> bool {
+    var at = from;
     var depth: usize = 0;
     while (at != top) {
         var next = 0 as *mut vnode;
@@ -313,52 +357,38 @@ unsafe fn within(d: *mut vnode, top: *mut vnode) -> bool {
     return true;
 }
 
-/// What a bind's directory keeps in fs_priv once it was seen to be inside, for as long as nothing moves: the count of
-/// its filesystem's moves, and one, so that neither 0 nor any count during a move is ever kept.
-/// Safety: `fs` is live.
-unsafe fn stamp(fs: *mut mount) -> u64 =>
-    Ptr.toBorrow(fs as *mount).moves.loadWith(LoadOrdering.SequentiallyConsistent) + 1;
-
 /// `..` of `dir`, a directory of a bind and not its root. A directory that has been moved out of what the bind shows
-/// has no parent there: it is asked by climbing, with every rename of the filesystem held off, since climbing on would
-/// leave the bind for all of the filesystem under it. Not when no directory has moved since that was last asked: the
-/// count is read again once the parent is known, which is then the one that it had while it was inside.
-/// Safety: `dir` is a live directory of a bind; `out` is writable; no vnode lock held, nor a rename_lock.
+/// has no parent there: it is asked by climbing, since climbing on would leave the bind for all of the filesystem
+/// under it. Not when no directory anywhere has moved since this one was last seen inside, which is nearly always.
+/// Safety: `dir` is a live directory of a bind; `out` is writable; no vnode lock held.
 @export("vfs_bind_parent")
 unsafe fn parent(dir: *mut vnode, out: *mut *mut vnode) -> i32 {
     let mnt = Ptr.toBorrow(dir as *vnode).mnt;
     let top = Ptr.toBorrow(Ptr.toBorrow(mnt as *mount).root as *vnode).real;
-    let d = Ptr.toBorrow(dir as *vnode).real;
-    let fs = Ptr.toBorrow(d as *vnode).mnt;
-    var seen = Ptr.toBorrow(dir as *vnode).fs_priv as usize as u64;
-    var p = 0 as *mut vnode;
-    var rc = -ENOENT;
-    if (seen == stamp(fs)) {
-        rc = up(d, borrow mut p as *mut *mut vnode);
-        if (rc == 0 && seen != stamp(fs)) {
-            vnode_put(p);
-            rc = -ENOENT;
+    for (attempt in 0..LOOKS) {
+        let now = settled();
+        var p = 0 as *mut vnode;
+        let rc = if (now == 0) -EAGAIN else up(Ptr.toBorrow(dir as *vnode).real, borrow mut p as *mut *mut vnode);
+        if (rc != 0) {
+            return rc;
         }
-    }
-    if (rc != 0) {
-        let still = borrow mut Ptr.toBorrowMut(fs).rename_lock as *mut mutex;
-        mutex_lock(still);
-        rc = up(d, borrow mut p as *mut *mut vnode);
-        if (rc == 0 && !within(p, top)) {
-            vnode_put(p);
-            rc = -ENOENT;
+        var inside = Ptr.toBorrow(dir as *vnode).fs_priv as usize as u64 == now;
+        if (!inside) {
+            vnode_get(p);
+            inside = below(p, top);
         }
-        seen = stamp(fs);
-        mutex_unlock(still);
+        if (still(now)) {
+            if (!inside) {
+                vnode_put(p);
+                return -ENOENT;
+            }
+            let x = Ptr.toBorrowMut(dir);
+            x.fs_priv = now as usize as *mut void;
+            return wrap(mnt, p, out);
+        }
+        vnode_put(p); // something moved meanwhile: what was read may never have been true at one time
     }
-    rc = if (rc != 0) rc else wrap(mnt, p, out);
-    if (rc == 0) { // both were inside when `seen` was the count
-        let x = Ptr.toBorrowMut(dir);
-        x.fs_priv = seen as usize as *mut void;
-        let above = Ptr.toBorrowMut(*Ptr.toBorrow(out as **mut vnode));
-        above.fs_priv = seen as usize as *mut void;
-    }
-    return rc;
+    return -EAGAIN;
 }
 
 /// `from` mounted again on `at` by the new ref `r`, which has its path and options: `from`'s and `at`'s references are
@@ -483,22 +513,26 @@ unsafe fn gather(ns: *mut mount_ns, list: *mut Copy, bound: *mut mount) -> i32 {
     return rc;
 }
 
-/// Whether `at`, on the mount of the directory or file `from`, is inside it. A file has no way up: the name that its
-/// mount was given says it.
+/// Whether `at`, on the mount of the directory or file `from`, is inside it: 1 or 0, or -EAGAIN when the directories
+/// did not stand still for long enough to say. A file has no way up: the name that its mount was given says it.
 /// Safety: both are live, of one mount; the names are NUL-terminated; no lock held.
-unsafe fn inside(at: *mut vnode, atName: *CChar, from: *mut vnode, fromName: *CChar) -> bool {
+unsafe fn inside(at: *mut vnode, atName: *CChar, from: *mut vnode, fromName: *CChar) -> i32 {
     if (Ptr.toBorrow(Ptr.toBorrow(from as *vnode).mnt as *mount).root == from) {
-        return true;
+        return 1;
     }
     if (Ptr.toBorrow(at as *vnode).kind != VNODE_DIR || Ptr.toBorrow(from as *vnode).kind != VNODE_DIR) {
-        return at == from || !restBelow(atName, fromName).isNull();
+        return if (at == from || !restBelow(atName, fromName).isNull()) 1 else 0;
     }
     let d = real(at);
-    let still = borrow mut Ptr.toBorrowMut(Ptr.toBorrow(d as *vnode).mnt).rename_lock as *mut mutex;
-    mutex_lock(still);
-    let yes = within(d, real(from));
-    mutex_unlock(still);
-    return yes;
+    for (attempt in 0..LOOKS) {
+        let now = settled();
+        vnode_get(d);
+        let yes = below(d, real(from));
+        if (now == 0 || still(now)) {
+            return if (now == 0) -EAGAIN else if (yes) 1 else 0;
+        }
+    }
+    return -EAGAIN;
 }
 
 /// The mounts below `from` that there were before the bind, each mounted again at the same place below it. That goes by
@@ -521,10 +555,12 @@ unsafe fn bindBelow(from: *mut vnode, srcName: *CChar, top: *mut vnode, dstName:
         let x = Ptr.toBorrowMut(c);
         c = x.next;
         let r = x.r;
-        let below = copyOf(list, Ptr.toBorrow(x.at as *vnode).mnt);
-        let onto = Ptr.toBorrow(below as *Copy).to;
-        if (onto.isNull() || (below == list && !inside(x.at, pathOf(r) as *CChar, from, srcName))) {
-            continue; // not below `from`, nor then what is on it
+        let under = copyOf(list, Ptr.toBorrow(x.at as *vnode).mnt);
+        let onto = Ptr.toBorrow(under as *Copy).to;
+        let here = if (onto.isNull()) 0 else if (under == list) inside(x.at, pathOf(r) as *CChar, from, srcName) else 1;
+        if (here != 1) {
+            rc = here; // 0: not below `from`, nor then what is on it
+            continue;
         }
         let rest = restBelow(pathOf(r) as *CChar, srcName);
         if (base + (if (rest.isNull()) 0 else strlen(rest)) >= VFS_PATH_MAX) {

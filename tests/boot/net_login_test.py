@@ -1104,8 +1104,9 @@ def stage_accounts(work, port, b):
     need(out, r"^alice:x:1000:1000:Alice A:/home/alice:/bin/sh$", "alice in /etc/passwd")
     need(out, r"^alice:alice 2?755$", "alice's home is alice's")
     need(out, r"^1$", "alice in /etc/shadow, with no password that would log in")
-    out = b.run("su alice -c 'id -u; cd; pwd; touch mine && echo wrote; cat /etc/shadow; logger -t alice from my account'")
+    out = b.run("su alice -c 'id -u; id -G; cd; pwd; touch mine && echo wrote; cat /etc/shadow; logger -t alice from my account'")
     need(out, r"^1000$", "su alice")
+    need(out, r"^1000 1001$", "su gives alice the groups that /etc/group says")
     need(out, r"^/home/alice$", "alice's home")
     need(out, r"^wrote$", "alice writing at home")
     need(out, r"shadow.*Permission denied", "alice refused root's file")
@@ -1129,10 +1130,11 @@ def stage_accounts(work, port, b):
     out = b.status(f"mkdir -m 700 /home/alice/.ssh && echo '{pub}' > /home/alice/.ssh/authorized_keys && "
                    "chmod 600 /home/alice/.ssh/authorized_keys && chown -R alice:alice /home/alice/.ssh", "ak")
     need(out, r"^ak=0$", "alice's key")
-    p = subprocess.run(ssh_base(work, port, True)[:-1] + ["alice@127.0.0.1", "id -u; pwd; cat /etc/shadow"],
+    p = subprocess.run(ssh_base(work, port, True)[:-1] + ["alice@127.0.0.1", "id -u; id -G; pwd; cat /etc/shadow"],
                        capture_output=True, text=True, timeout=60)
     said = p.stdout + p.stderr
     need(said, r"^1000$", "ssh as alice")
+    need(said, r"^1000 1001$", "alice's groups over ssh")
     need(said, r"^/home/alice$", "alice's home over ssh")
     need(said, r"Permission denied", "alice refused root's file over ssh")
     out = b.status("echo '* * * * * (id -u; date) >> /home/alice/ran' | crontab -u alice - && "
