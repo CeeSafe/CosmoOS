@@ -250,7 +250,6 @@ static unsigned pick_cpu(const struct thread *t)
     return best;
 }
 
-
 /*
  * Balancing lived here and was removed before this branch shipped.
  *
@@ -263,18 +262,14 @@ static unsigned pick_cpu(const struct thread *t)
  * together is not timing sensitivity; something is being corrupted, and
  * the cause was not found. What was ruled out is written down in
  * `docs/audit/next-subsystem-thread-migration.md` so the next attempt
- * starts past it.
- *
- * What stays is the placement half: `pick_cpu` rotates its ties, so a
- * thread created on an idle machine is no longer always born on CPU 0.
+ * starts past it. What stays: `pick_cpu` rotates its ties, so not all threads are born on CPU 0.
  */
 
 static void request_resched(struct runqueue *rq)
 {
     struct percpu *pc = percpu_get(rq->cpu);
     pc->need_resched = true;
-    /* Another CPU may be idle in hlt or running lower priority work:
-     * interrupt it so its interrupt-return path sees the flag. */
+    /* Another CPU may idle or run lower priority work: its interrupt-return path sees the flag. */
     if (rq->cpu != arch_cpu_id() && cpu_online(rq->cpu))
         ipi_send(rq->cpu, IPI_RESCHEDULE);
 }
@@ -282,17 +277,22 @@ static void request_resched(struct runqueue *rq)
 void sched_enqueue_new(struct thread *t)
 {
     KASSERT(g_initialized);
-    unsigned cpu = pick_cpu(t);
-    struct runqueue *rq = &g_rqs[cpu];
-
-    arch_irq_state_t s = spin_lock_irqsave(&rq->lock);
-    t->cpu = (int)cpu;
+    arch_irq_state_t s = arch_irq_save();   /* the creator stays on this queue */
+    struct runqueue *rq = &g_rqs[raw_cpu_id()];
+    spin_lock(&rq->lock);
+    uint64_t lead = sched_lead(rq, clock_now_ns());
+    spin_unlock(&rq->lock);
+    rq = &g_rqs[pick_cpu(t)];
+    spin_lock(&rq->lock);
+    t->cpu = (int)rq->cpu;
     t->state = THREAD_READY;
     g_policy->slice_new(t);
+    t->vruntime = rq->fair_min + lead;
     g_policy->enqueue(rq, t, false);
     if (rq->current == NULL || t->priority < rq->current->priority)
         request_resched(rq);
-    spin_unlock_irqrestore(&rq->lock, s);
+    spin_unlock(&rq->lock);
+    arch_irq_restore(s);
 }
 
 /* --- the switch --- */

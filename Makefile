@@ -9,6 +9,7 @@
 #   make test-platforms  AArch64: boots where QEMU differs from virt's defaults; the platform line (CI: BUILD=release)
 #   make test-guard   the same boot test on a CPU model with SMEP/SMAP/UMIP (x86-64) or PAN (AArch64)
 #   make test-smp2    the same boot test with two CPUs (the default is four)
+#   make test-smp1    and with one
 #   make test-modcycle the debug boot test with module.cycle=: cosmotest loaded and unloaded 1000 times
 #   make test-install roadmap M2: install to a blank disk, boot it, persist a file (CI: BUILD=release)
 #   make test-encrypt roadmap 1.2 B5: an encrypted root -- passphrase, slots, key file, 1 GiB, forged metadata (CI: BUILD=release)
@@ -65,7 +66,7 @@ include $(ROOT)/build/cee.mk
 include $(ROOT)/build/toolchain.mk
 include $(ROOT)/build/rules.mk
 
-.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
+.PHONY: FORCE all kernel boot modules image vm-images cloud-image test-cloud iso run test test-images test-entropy test-modcycle test-install test-encrypt test-encrypt-b1b4 test-snapshot test-fsck test-pci-hotplug test-tpm test-tpm-unlock test-floor test-mirror test-pkgtx test-be test-large test-fill test-selfhost test-upgrade test-security test-busybox test-net-login test-pkg-net test-display test-sound test-gic test-platforms test-guard test-smp2 test-smp1 test-crash test-crash-cee test-stackprot test-wxn test-chaos test-harness-retry analyze analysis-gate reproducible release release-set compile-commands check-tools check-secrets check-docs cee cee-check dist clean help litmus
 .DEFAULT_GOAL := all
 
 include $(ROOT)/kernel/kernel.mk
@@ -771,6 +772,11 @@ endif
 test-smp2:
 	$(Q)QEMU_NVME_OPTS=,msix_qsize=1 QEMU_VNET_OPTS='$(SMP2_VNET_OPTS)' $(MAKE) --no-print-directory -C $(ROOT) \
 		ARCH=$(ARCH) BUILD=$(BUILD) QEMU_SMP=2 BOOT_LOG=$(OUT)/boot-test-smp2.log test
+
+# With one, no other CPU takes over what a thread keeps from running (docs/kernel/scheduler/invariants.md, S38).
+test-smp1:
+	$(Q)$(MAKE) --no-print-directory -C $(ROOT) ARCH=$(ARCH) BUILD=$(BUILD) QEMU_SMP=1 \
+		BOOT_LOG=$(OUT)/boot-test-smp1.log test
 
 # QEMU's virt machine defaults to gic-version=2, so `test` exercises one
 # of the two AArch64 interrupt controllers and never the other. This runs

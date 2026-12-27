@@ -396,6 +396,7 @@ Open lines (struck lines are not counted):
 - ~~**SMP-9** correctness, S. A process that a signal killed was now and then told as one that ended well: the signal was marked before the status, and a thread of the process on another CPU could see the one without the other, and end with status 0. Seen in CI on 2026-12-25 (`lxtrace`, x86-64).~~ Found and done 2026-12-25 ([report](audit/2026-12-25-kill-status-report.md)).
 - ~~**SMP-10** correctness, S. A processor with its interrupts masked could not answer a TLB shootdown, however long it cleared a page or waited for a lock; after a second the kernel stopped. In a virtual machine that is slow to write, one page took that long.~~ Found and fixed 2026-12-26: it answers while it does either or writes to the console ([report](audit/2026-12-26-masked-shootdown-report.md)).
 - ~~**SMP-11** correctness, S. A signal to a process that was just being forked could stop the kernel: the new process can be found before its thread is on a processor's queue, and a wake asserted that every thread is on one.~~ Found and fixed 2026-12-27: such a wake does nothing, and the thread sees the signal when it starts ([report](audit/2026-12-27-unstarted-wake-report.md)).
+- ~~**SMP-12** correctness, S. Processes that each fork the next and end kept every other ready thread of their level from the CPU for as long as they went on: a new thread began 5 ms of virtual time before the queue's minimum, whatever its creator had run. Any program could hold a one-CPU machine, and `lxcgroup` hung there (issue 757).~~ Found and fixed 2026-12-27: a new thread begins where its creator is, and CI boots with one CPU ([report](audit/2026-12-27-fork-share-report.md)).
 
 ## Security and isolation
 
@@ -439,7 +440,7 @@ Open lines (struck lines are not counted):
 - **TEST-8** correctness, S. `net-bench`: a loopback TCP flow's 200 ms RTO with no drop, and an earlier test's connection still retransmitting during it.
 - **TEST-9** nice-to-have, M. Fuzzing for PCI configuration, ACPI tables, VFS paths and the NIC descriptor/tap/worker paths; property-based tests. Random Linux calls since 2026-12-27: `lxfuzz` and `tools/call-fuzz-probe.py`, run by hand; what is missing there is a guide by coverage, and a run in CI.
 - **TEST-10** nice-to-have, M. Fault injection: CPU starvation, device-reset faults, VM-exit storms; injection in interrupt context.
-- **TEST-11** nice-to-have, S. CI boots 2 and 4 CPUs only; one firmware build; no documented minimum EDK2/AAVMF; PSCI variations untested.
+- **TEST-11** nice-to-have, S. CI boots 1, 2 and 4 CPUs only; one firmware build; no documented minimum EDK2/AAVMF; PSCI variations untested.
 - **TEST-12** nice-to-have, L. A physical hardware matrix (AMD, Intel, Apple Silicon).
 - **TEST-13** nice-to-have, M. Linux-guest demonstrations (rootfs, writable root, real-NIC reach) as CI gates.
 - **TEST-14** nice-to-have, M. The slirp defect behind the network harness's retry (outside this kernel).

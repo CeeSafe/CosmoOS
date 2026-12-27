@@ -286,7 +286,7 @@ Set on the command line (`make BUILD=release test`) or in the environment.
 | `LLVM_PREFIX` | empty | Directory prefix (with trailing `/`) for `clang`, `ld.lld`, `lld-link`, `llvm-objcopy`, `llvm-nm`, `llvm-objdump` |
 | `QEMU_MEM` | `256M` | Guest RAM |
 | `MUSL_GCC` | `musl-gcc` if found | A musl C compiler used to build `tests/linux/hello_musl`; empty skips it and sets `HAVE_MUSL=0` for the harness |
-| `QEMU_SMP` | `4` | Guest CPU count; `QEMU_SMP=1 make test` runs the suite on one CPU (the SMP tests then check their single-CPU behaviour); `make test-smp2` runs it on two, as CI does |
+| `QEMU_SMP` | `4` | Guest CPU count; `QEMU_SMP=1 make test` runs the suite on one CPU (the SMP tests then check their single-CPU behaviour); `make test-smp1` is that with a log of its own; `make test-smp2` runs it on two, as CI does |
 | `BOOT_TIMEOUT` | `380` on AArch64 (300 until 2026-10-27, 240 until 2026-10-15), `300` on x86-64 (240 until 2026-10-27, 180 until 2026-10-07) | Whole-boot timeout in seconds for `make test`, `test-harness-retry`, `test-chaos` (its own 240 s until 2026-10-17), and `test-gic`/`test-guard`/`test-smp2` (through `test`): a hang guard, not a performance budget. `test-crash` and `test-wxn` take `CRASH_TIMEOUT`. Rationale and CI measurements are in the Makefile comment |
 | `CRASH_TIMEOUT` | `300` on AArch64 (240 until 2026-10-27, 180 until 2026-10-20), `240` on x86-64 (180 until 2026-10-28) | Whole-boot timeout for `test-crash` and `test-wxn`, which run the debug suite and then panic on purpose; a hang guard, measured in the Makefile comment |
 | `QEMU_ACCEL` | `tcg` | QEMU accelerator; `tcg` is the deterministic default, `kvm`/`hvf` are faster where available |
@@ -540,8 +540,8 @@ The `build-and-boot` job is a matrix over `arch: [x86_64, aarch64]` and
 release build with `test`, `host-test` and `reproducible`, and uploads
 the images; the x86-64 one also runs `fuzz` (the targets are host
 binaries, the same on either job). `boots` runs the debug `test`,
-`test-gic`, `test-guard` and `test-smp2`; `stress` runs `test-chaos`,
-`test-harness-retry`, `test-crash` and `test-wxn`. Each uploads its serial
+`test-gic`, `test-guard` and `test-smp2`; `stress` runs `test-smp1`,
+`test-chaos`, `test-harness-retry`, `test-crash` and `test-wxn`. Each uploads its serial
 logs.
 The `platforms` job builds the AArch64 release image and runs `make
 ARCH=aarch64 BUILD=release test-platforms`, uploading the boots' logs on

@@ -216,6 +216,14 @@ before it is on any queue, as a signal to a process that is being forked does: t
 and leave `t->cpu` at -1. Then the thread is started, and must run. Without the check in `sched_wake` the kernel stops
 at the assertion that stood there. `tools/unstarted-wake-probe.py [--old]` boots both ways.
 
+### `sched-chain` (S38)
+
+In CeeSafe (`kernel/scheduler/waketest.cee`), on one CPU or more. The test's thread pins itself, runs for 20 ms, and
+starts a chain on its CPU: 200 threads that each run for half a millisecond, start the next and end. It stays ready all
+the while and counts how many links ran between two of its own turns: at most half of them may, and about 15 do. It counts
+links and not time, which a busy host takes from both. With a new thread's old place all 200 run in one stretch.
+`tools/fork-chain-probe.py [--old]` boots both ways with one CPU, where `lxcgroup`'s chain of forks showed it.
+
 ### `wait-multi-prepare` (S34, the scp-sftp unit)
 Pinned: prepare on queue A, wake A (the thread is READY and queued while
 it still runs), prepare on queue B; the thread must still be READY, not

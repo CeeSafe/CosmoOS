@@ -433,8 +433,9 @@ static void stop(void)
     for (int round = 0; round < 20; round++) {
         g_shared->count = 0;
         pid = start(TOP "/s/cgroup.procs", 0, makes_more);
-        while (g_shared->count < 20)
+        for (int i = 0; i < 20000 && g_shared->count < 20; i++)
             rest_ms(1);
+        CHECK(g_shared->count >= 20);
         CHECK(put(TOP "/s/cgroup.kill", "1") == 0 && ended(pid) && g_status == SIGKILL_);
         int i = 0;
         for (; i < 500 && value(TOP "/s/cgroup.events", "populated ") != 0; i++)
