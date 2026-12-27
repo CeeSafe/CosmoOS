@@ -277,8 +277,8 @@ can be written; an operator's settings stay `sysctl`'s.
 `/proc/<pid>/task` came on 2026-12-23 (backlog LX-41): a debugger that attaches
 to a running program finds its other threads there, `top -H` and `ps -L` list
 them, and glibc's `pthread_setname_np` names another thread by writing its
-`comm`. A thread's directory has the names its process's has. `stat`, `status`
-and `comm` are rendered for the thread; the others are the process's own files,
+`comm`. A thread's directory has the names its process's has. `stat`, `status`,
+`comm`, `mounts` and `mountinfo` are rendered for the thread; the others are the process's own files,
 because that is what they say.
 
 A thread's inode numbers have its own number where a process's have the pid;

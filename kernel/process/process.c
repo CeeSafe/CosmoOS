@@ -2,6 +2,7 @@
 
 #include <kernel/cgroup_types.h>
 #include <kernel/net/netns_types.h>
+#include <kernel/view_types.h>
 #include <kernel/compiler.h>
 #include <kernel/domain_types.h>
 #include <kernel/elf.h>
@@ -918,7 +919,6 @@ int process_create_from_images(const struct process_image *exe, const struct pro
         p->nice = parent->nice;
         spin_unlock_irqrestore(&parent->lock, cs);
         p->rlim = parent->rlim;
-        p->umask = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
     } else {
         p->cred = cred_kernel;   /* a kernel-created process -- init -- starts with every privilege */
         rlimits_initial(&p->rlim);
@@ -952,24 +952,22 @@ int process_create_from_images(const struct process_image *exe, const struct pro
      * is confined at least as much, because the caller could only name a
      * directory inside its own root to begin with.
      */
+    if (parent)
+        view_inherit(p, parent);
     if (attr && attr->root) {
+        if (p->root)
+            vnode_put(p->root);
         vnode_get(attr->root);
         p->root = attr->root;
-    } else if (parent) {
-        arch_irq_state_t ps = spin_lock_irqsave(&parent->lock);
-        p->root = parent->root;
-        if (p->root)
-            vnode_get(p->root);
-        spin_unlock_irqrestore(&parent->lock, ps);
     }
     /* The mount namespace: the request's, else the parent's. A child shares its parent's view of the filesystems
      * unless the spawn asked for a copy, and the copy was taken when it asked. */
-    if (attr && attr->mntns)
+    if (attr && attr->mntns) {
+        mountns_put(p->mntns);
         p->mntns = mountns_get(attr->mntns);
+    }
     if (parent) {
         arch_irq_state_t ns = spin_lock_irqsave(&parent->lock);
-        if (p->mntns == NULL)
-            p->mntns = mountns_get(parent->mntns);
         if (p->domain == 0)
             p->domain = domain_get(parent->child_domain);
         p->ipcns = domain_get(parent->ipcns);
@@ -995,17 +993,12 @@ int process_create_from_images(const struct process_image *exe, const struct pro
 
     /* Working directory: the request's, else the parent's, else the root. */
     if (attr && attr->cwd) {
+        if (p->cwd_locked)
+            vnode_put(p->cwd_locked);
         vnode_get(attr->cwd);
         p->cwd_locked = attr->cwd;
         strlcpy(p->cwd_path_locked, attr->cwd_path, sizeof(p->cwd_path_locked));
-    } else if (parent) {
-        arch_irq_state_t ps = spin_lock_irqsave(&parent->lock);
-        p->cwd_locked = parent->cwd_locked;
-        if (p->cwd_locked)
-            vnode_get(p->cwd_locked);
-        strlcpy(p->cwd_path_locked, parent->cwd_path_locked, sizeof(p->cwd_path_locked));
-        spin_unlock_irqrestore(&parent->lock, ps);
-    } else {
+    } else if (!parent) {
         p->cwd_locked = vfs_root();
         strlcpy(p->cwd_path_locked, "/", sizeof(p->cwd_path_locked));
     }
@@ -1037,7 +1030,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     strlcpy(p->exec_path, exe->path, sizeof(p->exec_path));
     memcpy(p->cmdline, ib->cmdline, ib->cmdline_len);
     p->cmdline_len = ib->cmdline_len;
-    p->exec_rec = ib->rec;   /* not yet published: no lock needed */
+    p->exec_rec = ib->rec, p->chrooted_since_exec = false;   /* not yet published: no lock needed */
     uint64_t entry = ib->entry, sp = ib->sp, info_entry = ib->info.entry;
     unsigned nr_segments = ib->info.nr_segments;
     if (p->pers->init != NULL)
@@ -1150,7 +1143,7 @@ static void fork_inherit(struct process *p, struct process *parent)
 {
     p->pers = parent->pers;
     p->parent_pid = parent->pid;
-    p->umask = __atomic_load_n(&parent->umask, __ATOMIC_RELAXED);
+    view_inherit(p, parent);
     arch_irq_state_t s = spin_lock_irqsave(&parent->lock);
     p->cred = parent->cred;
     p->rlim = parent->rlim;
@@ -1160,15 +1153,7 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->ipcns = domain_get(parent->ipcns);
     p->cgroupns = cgroup_get(parent->cgroupns);
     p->netns = netns_get(netns_here());
-    p->root = parent->root;
-    if (p->root)
-        vnode_get(p->root);
-    p->mntns = mountns_get(parent->mntns);
     p->utsns = utsns_get(parent->utsns);
-    p->cwd_locked = parent->cwd_locked;
-    if (p->cwd_locked)
-        vnode_get(p->cwd_locked);
-    strlcpy(p->cwd_path_locked, parent->cwd_path_locked, sizeof(p->cwd_path_locked));
     /* The image the space holds: the same program at the same place. In
      * the same hold as the exec record, which exec publishes with them
      * under this lock: a fork racing another thread's exec takes one
@@ -1180,7 +1165,6 @@ static void fork_inherit(struct process *p, struct process *parent)
     memcpy(p->cmdline, parent->cmdline, parent->cmdline_len);
     p->cmdline_len = parent->cmdline_len;
     p->exec_rec = exec_record_get(parent->exec_rec);   /* shared, never copied: nothing writes one */
-    p->chrooted_since_exec = parent->chrooted_since_exec;
     spin_unlock_irqrestore(&parent->lock, s);
     rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
@@ -1392,6 +1376,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     handle_close_on_exec(&p->handles);
     signal_exec_reset(p, self);
     ptimers_stop(p);
+    view_settle(p);
     rc = exec_personality(p, ib->pers, &ib->info);
 
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1508,6 +1493,7 @@ void process_exit(int status)
     KASSERT(p != NULL);
 
     trace_ending(status);
+    view_leave();
     if (p->pers->thread_exit)
         p->pers->thread_exit(self);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1554,6 +1540,7 @@ void process_thread_exit(int status)
     struct process *p = self->proc;
     KASSERT(p != NULL);
     trace_ending(status);
+    view_leave();
     if (p->pers->thread_exit)
         p->pers->thread_exit(self);
     arch_irq_state_t s = spin_lock_irqsave(&p->lock);
@@ -1601,6 +1588,7 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
     t->sig_info = si;
     t->tls_base = tls;
     netns_start(t, cur->netns);
+    view_start(t);
     t->sig_blocked = cur->sig_blocked;   /* inherited, as on Linux */
     t->proc = p;
     process_get(p);
@@ -2016,197 +2004,6 @@ int path_normalize(const char *base, const char *rel, char *out, size_t n)
 }
 
 /*
- * The current directory, referenced (docs/audit/next-subsystem-cwd-ref.md).
- * Two instructions under the lock: read the pointer, take a reference.
- * That is the whole fix -- the swapper cannot drop the old reference until
- * it holds this lock, and it cannot hold this lock until the reader has
- * either taken its own reference or not yet loaded the pointer.
- */
-struct vnode *process_cwd_get(void)
-{
-    struct process *p = process_current();
-    if (p == NULL)
-        return NULL;   /* a kernel thread; it resolves no relative paths */
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    struct vnode *vn = p->cwd_locked;
-    if (vn)
-        vnode_get(vn);
-    spin_unlock_irqrestore(&p->lock, s);
-    return vn;
-}
-
-/* The same, plus the path, from the *same* acquisition -- see the header
- * for why taking them separately is a defect and not an optimisation. */
-struct vnode *process_cwd_snapshot(char *path, size_t len)
-{
-    struct process *p = process_current();
-    if (p == NULL) {
-        if (len)
-            path[0] = '\0';
-        return NULL;
-    }
-    arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-    struct vnode *vn = p->cwd_locked;
-    if (vn)
-        vnode_get(vn);
-    strlcpy(path, p->cwd_path_locked, len);
-    spin_unlock_irqrestore(&p->lock, s);
-    return vn;
-}
-
-static int cwd_publish(struct process *cur, struct vnode *vn, const char *newpath);
-static int chdir_inner(struct process *cur, const char *path);
-
-int process_chdir(const char *path)
-{
-    struct process *cur = process_current();
-    KASSERT(cur != NULL);   /* a system call: always on a process */
-    vfs_cwd_hold_swapper_enter();   /* the seam must never hold the thread that releases */
-    int rc = chdir_inner(cur, path);
-    if (rc)
-        vfs_cwd_hold_swapper_leave();   /* every failure after the enter, one place */
-    return rc;
-}
-
-static int chdir_inner(struct process *cur, const char *path)
-{
-    /*
-     * One snapshot for both: the base this normalises against and the
-     * directory this looks up in must be the same directory, or what gets
-     * published below is the path of one and the vnode of another.
-     */
-    const size_t n = sizeof(cur->cwd_path_locked);
-    char *base = kmalloc(2 * n, 0);   /* 2 KiB: the heap, not the kernel stack */
-    if (base == NULL)
-        return -ENOMEM;
-    struct vnode *cwd = process_cwd_snapshot(base, n);
-    /* The name published is the one the walk took (P32), not a lexical
-     * normalisation of the argument: through a symbolic link the two name
-     * different directories, and `..` after it made getcwd name one the
-     * process was not in (docs/audit/next-subsystem-cwd-name.md). */
-    char *newpath = base + n;
-    struct vnode *vn;
-    int rc = vfs_lookup_named(cwd, base, path, &vn, newpath, n);
-    if (cwd)
-        vnode_put(cwd);
-    if (rc == 0)
-        rc = cwd_publish(cur, vn, newpath);
-    kfree(base);
-    return rc;
-}
-
-/*
- * The one publish both chdir and fchdir make: `vn` (a reference this
- * consumes) and `newpath` become the working directory together, under
- * the process lock, and the old one is put outside it. The checks are
- * here so the two doors cannot disagree about them.
- */
-static int cwd_publish(struct process *cur, struct vnode *vn, const char *newpath)
-{
-    if (vn->type != VNODE_DIR) {
-        vnode_put(vn);
-        return -ENOTDIR;
-    }
-    int rc = vfs_permission(vn, VFS_MAY_EXEC);   /* search permission on the new directory */
-    if (rc) {
-        vnode_put(vn);
-        return rc;
-    }
-    /* Before the publish, not before the put: a held walk must have
-     * captured the directory this replaces, not the one it installs
-     * (docs/audit/next-subsystem-cwd-hold.md, "The swap half"). */
-    vfs_cwd_hold_swap_wait();
-    arch_irq_state_t s = spin_lock_irqsave(&cur->lock);
-    struct vnode *old = cur->cwd_locked;
-    cur->cwd_locked = vn;
-    strlcpy(cur->cwd_path_locked, newpath, sizeof(cur->cwd_path_locked));
-    spin_unlock_irqrestore(&cur->lock, s);
-    /*
-     * Outside the lock, and safe to be the last reference now: every walk
-     * that started while this was the cwd took a reference of its own.
-     */
-    vfs_cwd_hold_before_put(old);
-    if (old)
-        vnode_put(old);
-    vfs_cwd_hold_after_put(old);
-    return 0;
-}
-
-/*
- * chroot (shell completeness S4): `dir` becomes the calling process's
- * root -- and its working directory, as a child given a root at spawn
- * starts at it (the security design, "Per-process roots"). Linux leaves
- * the working directory where it was, outside the new root, where `..`
- * climbs past the root without meeting it; here the root is somewhere a
- * process stands, not only a place absolute paths start. PRIV_MOUNT, the
- * privilege that gives a child a root. `dir` was found in the caller's
- * root, so a root only ever tightens.
- *
- * P39: `root` changes only under `p->lock`, with the working directory,
- * and the old ones are put after it; vfs_current_root takes its
- * reference under the same lock. And only in a process of one thread
- * (-EINVAL otherwise, as Linux refuses unshare(CLONE_FS) to a threaded
- * one): no other thread can be in a walk, or an open, that took the old
- * working directory and would meet the new root -- every order of those
- * two reads against the swap is then the caller's own, before or after
- * (found in review). The root is never shared between processes
- * (CLONE_FS is refused), so the calling thread is the only reader.
- */
-int process_chroot(struct vnode *dir)
-{
-    struct process *cur = process_current();
-    KASSERT(cur != NULL);
-    if (!cred_has(&cur->cred, PRIV_MOUNT))
-        return -EPERM;
-    if (dir->type != VNODE_DIR)
-        return -ENOTDIR;
-    int rc = vfs_permission(dir, VFS_MAY_EXEC);
-    if (rc)
-        return rc;
-    vnode_get(dir);   /* the root's */
-    vnode_get(dir);   /* the working directory's */
-    arch_irq_state_t s = spin_lock_irqsave(&cur->lock);
-    if (cur->nr_live != 1) {   /* under the lock a clone counts a new thread under */
-        spin_unlock_irqrestore(&cur->lock, s);
-        vnode_put(dir);
-        vnode_put(dir);
-        return -EINVAL;
-    }
-    struct vnode *old_root = cur->root, *old_cwd = cur->cwd_locked;
-    cur->root = dir;
-    cur->cwd_locked = dir;
-    cur->chrooted_since_exec = true;
-    strlcpy(cur->cwd_path_locked, "/", sizeof(cur->cwd_path_locked));   /* paths are the process's own root's */
-    spin_unlock_irqrestore(&cur->lock, s);
-    /* Safe to be the last references: a walk that began under the old
-     * root or directory took its own. */
-    if (old_root)
-        vnode_put(old_root);
-    if (old_cwd)
-        vnode_put(old_cwd);
-    return 0;
-}
-
-int process_fchdir(struct vnode *dir, const char *path)
-{
-    struct process *cur = process_current();
-    KASSERT(cur != NULL);
-    if (dir->type != VNODE_DIR)
-        return -ENOTDIR;   /* before the name: a regular file has none, and that is not why it fails */
-    if (path == NULL || path[0] != '/')
-        return -ENOENT;   /* no name to publish, and inventing one is worse than refusing */
-    char newpath[sizeof(cur->cwd_path_locked)];
-    if (strlcpy(newpath, path, sizeof(newpath)) >= sizeof(newpath))
-        return -ENAMETOOLONG;
-    vfs_cwd_hold_swapper_enter();
-    vnode_get(dir);
-    int rc = cwd_publish(cur, dir, newpath);
-    if (rc)
-        vfs_cwd_hold_swapper_leave();
-    return rc;
-}
-
-/*
  * Whether the caller may see this process at all. One function, because
  * procinfo, /proc's lookup and /proc's listing must agree: a rule
  * written out three times is a rule that will differ in one of them,
@@ -2295,27 +2092,6 @@ struct process *process_current(void)
 {
     struct thread *t = raw_this_cpu()->current;   /* identity: the thread is the same on any CPU that runs it */
     return t ? t->proc : NULL;
-}
-
-/*
- * The root of the calling process, referenced. A kernel thread, and any
- * caller before there are processes, gets the global root.
- */
-struct vnode *vfs_current_root(void)
-{
-    struct process *p = process_current();
-    if (p != NULL) {
-        /* Under the lock chroot swaps it under (P39): the reference is
-         * taken before another thread's chroot can put the old root. */
-        arch_irq_state_t s = spin_lock_irqsave(&p->lock);
-        struct vnode *root = p->root;
-        if (root)
-            vnode_get(root);
-        spin_unlock_irqrestore(&p->lock, s);
-        if (root)
-            return root;
-    }
-    return vfs_root();
 }
 
 unsigned process_count_uid(uint32_t ruid)

@@ -20,7 +20,7 @@ HOST_CFLAGS := \
 HOST_LDFLAGS := -fsanitize=address,undefined
 
 HOST_COMMON_SRCS := \
-	tests/host/harness.c \
+	tests/host/harness.c tests/host/weak.c \
 	tests/host/shim_spinlock.c \
 	kernel/memory/buddy.c
 

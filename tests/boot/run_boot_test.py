@@ -736,6 +736,7 @@ LINUXTEST_MARKERS = [
     r"^lxns: processes ok$",
     r"^lxns: memory ok$",
     r"^lxns: files ok$",
+    r"^lxns: threads ok$",
     r"^lxns: join ok$",
     r"^lxns: refused ok$",
     r"^lxns: ok$",

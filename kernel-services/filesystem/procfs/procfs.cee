@@ -129,9 +129,7 @@ extern "C" {
         cmdline_len: u16;
         start_ns: u64;
         exec_rec: *mut exec_record;
-        chrooted_since_exec: bool;
         cputime: cputime;
-        umask: u32;
         /// Read atomically: a set*id exec clears it while a reader looks (process.h).
         dumpable: AtomicU8;
     }
@@ -206,6 +204,11 @@ extern "C" {
     fn vfs_current_root() -> *mut vnode;
     fn vfs_mounts_render(ns: *mut mount_ns, info: bool, out: *mut CChar, n: usize) -> i32;
     fn vfs_mount_count() -> u32;
+    fn view_mounts() -> *mut mount_ns;
+    fn view_mounts_of(p: *mut process, tid: u32) -> *mut mount_ns;
+    fn view_umask_of(p: *mut process, tid: u32) -> u32;
+    fn view_chrooted(p: *mut process) -> bool;
+    fn view_directory(p: *mut process, root: bool, name: *mut CChar) -> *mut vnode;
     fn mountns_initial() -> *mut mount_ns;
     fn procnet_render(f: u32, out: *mut *mut CChar) -> i32;
     fn procmore_maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32;
@@ -836,7 +839,9 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
     var privs: [u8; 64] = [0; 64];
     let bits = Ptr.toBorrow(borrow c.privs as *u32 as *AtomicU32).loadWith(LoadOrdering.Relaxed);
     renderPrivs(bits, mut privs[..]);
-    let umask = Ptr.toBorrow(borrow pp.umask as *u32 as *AtomicU32).loadWith(LoadOrdering.Relaxed);
+    let held = spin_lock_irqsave(lockOf(p));
+    let umask = view_umask_of(p, whom.id);
+    spin_unlock_irqrestore(lockOf(p), held);
     let state = whom.state;
     let word = if (state == 90) "zombie" else if (state == 84) "stopped" else if (state == 82) "running"
         else "sleeping";
@@ -1331,12 +1336,13 @@ unsafe fn renderCpuinfo(out: SliceMut<u8>) -> i32 {
     return result(used);
 }
 
-/// The mounts of `p`'s namespace, which `p->lock` keeps: a process changes it under that lock.
+/// The mounts that `p`'s thread `tid` (0: its first) sees, whose namespace `p->lock` keeps: it is changed under that.
+/// -EINVAL for one that has ended, as on Linux.
 /// Safety: `p` is a live process.
-unsafe fn renderMounts(p: *mut process, info: bool, out: SliceMut<u8>) -> i32 {
+unsafe fn renderMounts(p: *mut process, tid: u32, info: bool, out: SliceMut<u8>) -> i32 {
     let s = spin_lock_irqsave(lockOf(p));
-    let ns = proc(p).mntns;
-    let n = vfs_mounts_render(if (ns.isNull()) mountns_initial() else ns, info, out.ptr as *mut CChar, out.length);
+    let ns = view_mounts_of(p, tid);
+    let n = if (ns.isNull()) -EINVAL else vfs_mounts_render(ns, info, out.ptr as *mut CChar, out.length);
     spin_unlock_irqrestore(lockOf(p), s);
     return n;
 }
@@ -1398,7 +1404,7 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
     let len = if (kind == PROC_CMDLINE) renderCmdline(p, mut out)
         else if (kind == PROC_STATM) renderStatm(p, mut out)
         else if (kind == PROC_CGROUP) renderCgroup(p, mut out)
-        else if (kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) renderMounts(p, kind == PROC_MOUNTINFO, mut out)
+        else if (kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) renderMounts(p, tid, kind == PROC_MOUNTINFO, mut out)
         else renderLimits(p, mut out);
     process_put(p);
     return len;
@@ -1700,15 +1706,18 @@ unsafe fn ownFile(mnt: *mut mount, pid: u32, kind: u32, ops: u32, out: *mut *mut
 /// (process.h): each side is compared as what it resolves against.
 /// Safety: `p` is a live process.
 unsafe fn rootRelative(p: *mut process, kind: u32, buf: SliceMut<u8>) -> i32 {
-    let me = process_current();
-    let myns = if (!me.isNull() && !proc(me).mntns.isNull()) proc(me).mntns else mountns_initial();
-    let theirns = if (!proc(p).mntns.isNull()) proc(p).mntns else mountns_initial();
+    let own0 = view_mounts();
+    let myns = if (own0.isNull()) mountns_initial() else own0;
     let global = vfs_root();
     let mine = vfs_current_root();
+    var name = [0u8; 1024];
     let s = spin_lock_irqsave(lockOf(p));
     let pp = proc(p);
-    var same = mine == (if (pp.root.isNull()) global else pp.root) && myns == theirns;
-    if (kind == PROC_EXE && pp.chrooted_since_exec) {
+    let ns = view_mounts_of(p, 0);
+    let cwd = view_directory(p, false, borrow mut name as *mut [u8; 1024] as *mut CChar);
+    let root = view_directory(p, true, 0 as *mut CChar);
+    var same = mine == (if (root.isNull()) global else root) && myns == ns;
+    if (kind == PROC_EXE && view_chrooted(p)) {
         same = false; // the exec record's name was resolved in the root before the chroot
     }
     // exe: the record is read in the same hold as the root and the flag, so a chroot and an exec between them cannot
@@ -1722,13 +1731,16 @@ unsafe fn rootRelative(p: *mut process, kind: u32, buf: SliceMut<u8>) -> i32 {
             same = false;
         }
     } else if (same && kind == PROC_CWD) {
-        copyText(mut buf, untilZero(pp.cwd_path_locked[..]));
+        copyText(mut buf, untilZero(name[..]));
     } else if (same) {
         copyText(mut buf, "/".bytes());
     }
     spin_unlock_irqrestore(lockOf(p), s);
-    vnode_put(mine);
-    vnode_put(global);
+    for (vn in [mine, global, cwd, root]) {
+        if (!vn.isNull()) {
+            vnode_put(vn);
+        }
+    }
     return if (same) 0 else -ENOENT;
 }
 
@@ -1792,13 +1804,13 @@ unsafe fn linkFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
     }
     let may = mayInspect(p);
     let s = spin_lock_irqsave(lockOf(p));
-    var at = if (inoKind(ino) == PROC_CWD) proc(p).cwd_locked else proc(p).root;
+    var at = view_directory(p, inoKind(ino) == PROC_ROOT_LINK, 0 as *mut CChar);
     if (at.isNull() && inoKind(ino) == PROC_ROOT_LINK) { // one that was given no namespace of its own is in the first
-        let ns = if (proc(p).mntns.isNull()) mountns_initial() else proc(p).mntns;
-        at = Ptr.toBorrow(mountns_root(ns as *mount_ns) as *mount).root;
-    }
-    if (!at.isNull()) {
-        vnode_get(at);
+        let held = view_mounts_of(p, 0);
+        if (!held.isNull()) { // it has not ended
+            at = Ptr.toBorrow(mountns_root(held as *mount_ns) as *mount).root;
+            vnode_get(at);
+        }
     }
     spin_unlock_irqrestore(lockOf(p), s);
     process_put(p);
@@ -2162,6 +2174,9 @@ unsafe fn nsReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     let which = truncate<u32>(ino >> 40);
     let number = nsfs_number(p, inoPid(ino), which);
     process_put(p);
+    if (number == 0) {
+        return -ENOENT; // it has ended
+    }
     var name: [u8; 20] = [0; 20];
     var n = nsfs_name(which, borrow mut name as *mut [u8; 20] as *mut CChar);
     n = if (n > 3 && equals(name[0..3], "pid")) 3 else n; // pid_for_children is a pid namespace
@@ -2535,6 +2550,9 @@ unsafe fn threadLookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut
     if (equals(s, "ns")) {
         return nsDir(d.mnt, pid, tid, out);
     }
+    if (equals(s, "mounts") || equals(s, "mountinfo")) {
+        return procFile(d.mnt, pid, tid, if (s.length == 6) PROC_PID_MOUNTS else PROC_MOUNTINFO, out);
+    }
     return pidFile(d.mnt, pid, s, out);
 }
 
@@ -2559,7 +2577,8 @@ unsafe fn threadReaddir(
         } else {
             let kind = PID_KINDS[i as usize - 2];
             let threads = if (kind == PROC_STATUS) PROC_THREAD_STATUS else if (kind == PROC_PID_STAT) PROC_THREAD_STAT
-                else if (kind == PROC_COMM) PROC_THREAD_COMM else if (kind == PROC_MEM) PROC_MEM
+                else if (kind == PROC_COMM) PROC_THREAD_COMM
+                else if (kind == PROC_MEM || kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) kind
                 else if (kind == PROC_NS_DIR) PROC_THREAD_NS_DIR else 0;
             let at = if (threads != 0) procIno(inoPid(ino), threads) else procIno(pid, kind);
             rc = emitNamed(cb, arg, PID_FILES[i as usize - 2], at, PID_TYPES[i as usize - 2]);

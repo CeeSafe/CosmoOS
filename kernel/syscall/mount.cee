@@ -58,6 +58,7 @@ extern "C" {
     fn process_cwd_get() -> *mut vnode;
     fn process_cwd_snapshot(path: *mut CChar, len: usize) -> *mut vnode;
     fn process_chdir(path: *CChar) -> i32;
+    fn view_confined() -> bool;
     fn mountns_initial() -> *mut mount_ns;
     fn strcmp(a: *CChar, b: *CChar) -> i32;
     fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
@@ -236,8 +237,7 @@ unsafe fn switchRoot(a: *mut syscall_args) -> i64 {
     if (process_count() != 1) {
         return -EBUSY as i64;
     }
-    let proc = Ptr.toBorrow(p as *process);
-    if (!proc.root.isNull() || (!proc.mntns.isNull() && proc.mntns != mountns_initial())) {
+    if (view_confined()) {
         return -EINVAL as i64; // a confined init has no global root to switch
     }
     var path = [0u8; 1024];

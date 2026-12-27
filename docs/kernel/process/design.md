@@ -1609,6 +1609,36 @@ the ordering: the swapper cannot drop the old reference until it holds
 the lock, and cannot hold the lock until a reader has taken its own
 reference or has not yet loaded the pointer.
 
+### A thread's own view
+
+What a program finds files by is its *view*: a mount namespace, a root and a
+working directory with its name, and the mask of the files that it makes
+(`umask`), as Linux's `fs_struct` has it (`kernel/process/view.cee`). A process has
+one, in its own fields, and its threads share it. A thread of a Linux program
+may take a copy for itself (`unshare` with `CLONE_FS` or `CLONE_NEWNS`), which
+`struct thread`'s `view` then points to. A program written in a language with
+threads of its own, as the container tools in Go are, makes a mount namespace
+on one of its threads and leaves the others where they are.
+
+- The threads that such a thread starts share its view, which is counted.
+- A child that it forks or spawns starts with its view, as the child's own.
+- When it starts a program, all other threads end and its view becomes the
+  process's (`view_settle`).
+- Everything in a view changes under the process's lock, whoever's view it
+  is. A root and a mount namespace change only in a view that one thread uses
+  (`view_alone`), which is what P39 needs. Threads with views of their own do
+  not count among the users of the process's.
+- A thread that ends lets go of its view first (`view_leave`), so whoever has
+  joined it may change what they shared. Its `view` says from then on that it
+  has none.
+- `/proc/PID/cwd`, `root` and `mounts` are the first thread's; the same names
+  under `task/TID` are that thread's mounts. For a thread that has ended they
+  say so (`ENOENT`, and `EINVAL` for `mounts`), and so do its names in `ns`.
+- Whether `/proc/PID/exe` can still say the program's name is a question to a
+  view too: a root changed for one thread leaves the name good for the others.
+
+A thread without a view of its own costs one null pointer.
+
 ## Personalities (roadmap M3)
 
 A process runs under one `struct personality` (`kernel/include/kernel/process.h`):

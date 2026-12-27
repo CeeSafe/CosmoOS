@@ -9,6 +9,7 @@
  *   processes  numbers of its own from 1, a /proc that says the same, orphans, signals to its first process, its end
  *   memory     System V shared memory of its own
  *   files      /proc/PID/ns: links, what they lead to, and one mounted, which holds its namespace
+ *   threads    mounts, a root and a directory of one thread alone, and what its own threads and children have
  *   join       another process goes into all of them (setns)
  *   refused    what is no namespace, and who may not
  */
@@ -624,6 +625,116 @@ static void joins(void)
         sc1(LX_close, ends[i]);
 }
 
+/* One thread of two in a view of its own, as programs in languages with threads of their own make a container: it goes
+ * on when the other has looked. */
+static volatile int g_turn;
+static char g_stack[2][16384] __attribute__((aligned(16)));
+static uint64_t g_tcb[2][8];
+static int32_t g_tid[2], g_gone[2];
+
+static void turn(int n)
+{
+    while (__atomic_load_n(&g_turn, __ATOMIC_ACQUIRE) != n)
+        sc0(LX_sched_yield);
+}
+static void next_turn(void) { __atomic_add_fetch(&g_turn, 1, __ATOMIC_ACQ_REL); }
+
+static long thread(int i, lx_thread_fn fn)
+{
+    unsigned long flags = 0x3d0f00; /* VM FS FILES SIGHAND THREAD SYSVSEM SETTLS PARENT_SETTID CHILD_CLEARTID */
+    g_gone[i] = 1;
+    return lx_clone(fn, g_stack[i] + sizeof(g_stack[i]), 0, flags, &g_tid[i], &g_gone[i], g_tcb[i]);
+}
+static void joined(int i)
+{
+    while (__atomic_load_n(&g_gone[i], __ATOMIC_ACQUIRE) != 0)
+        sc0(LX_sched_yield);
+}
+
+static int sees(long arg)
+{
+    (void)arg;
+    CHECK(look("mark") == 0 && look("/tmp/ns/r/mark") == 0); /* those of the thread that made it */
+    return 0;
+}
+
+static int second(void *arg)
+{
+    (void)arg;
+    CHECK(look("mark") == 0 && look("/tmp/ns/r/mark") == 0);
+    CHECK(sc1(LX_chroot, "/tmp/ns/r") == -E_INVAL); /* two share this view now */
+    CHECK(sc1(LX_chdir, "/tmp") == 0);
+    return 0;
+}
+
+static int apart(void *arg)
+{
+    (void)arg;
+    CHECK(sc1(LX_unshare, NEWUTS) == -E_INVAL && sc1(LX_unshare, NEWNS) == 0 && sc1(LX_umask, 077) == 022);
+    CHECK(mount_("none", "/tmp/ns/r", "tmpfs", 0) == 0 && put("/tmp/ns/r/mark", "in") == 2);
+    CHECK(sc1(LX_chdir, "/tmp/ns/r") == 0 && look("mark") == 0);
+    CHECK(has(get("/proc/thread-self/mountinfo"), " /tmp/ns/r "));
+    next_turn();
+    turn(2);
+    CHECK(ended(start(0, sees, 0)));
+    CHECK(thread(1, second) > 0);
+    joined(1);
+    char at[64];
+    CHECK(sc2(LX_getcwd, at, 64) == 5 && same(at, "/tmp")); /* what the thread it started did */
+    CHECK(sc1(LX_chroot, "/tmp/ns/r") == 0); /* that one has let go of the view by the time that it is joined */
+    CHECK(look("/mark") == 0 && look("/tmp") == -E_NOENT && sc2(LX_getcwd, at, 64) == 2 && same(at, "/"));
+    next_turn();
+    turn(4);
+    return 0;
+}
+
+static int in_threads(long arg)
+{
+    char at[64], path[64];
+    (void)arg;
+    CHECK(sc1(LX_chdir, "/tmp/ns") == 0 && thread(0, apart) > 0);
+    for (int n = 1; n <= 3; n += 2) {
+        turn(n);
+        CHECK(look("/tmp/ns/r/mark") == -E_NOENT && look("/mark") == -E_NOENT && look("r") == 0);
+        CHECK(sc2(LX_getcwd, at, 64) == 8 && same(at, "/tmp/ns") && !has(get("/proc/self/mountinfo"), "/tmp/ns"));
+        CHECK(n != 1 || has(get(join3(path, "/proc/self/task/", g_tid[0], "/mountinfo")), " /tmp/ns/r "));
+        CHECK(sc1(LX_umask, 022) == 022 && sc4(LX_readlinkat, AT, "/proc/self/exe", path, 63) > 0);
+        CHECK(n == 1 || sc1(LX_chroot, "/") == 0); /* the other thread has a view of its own, so this one is alone */
+        next_turn();
+    }
+    joined(0);
+    return 0;
+}
+
+/* The thread that is left when a process's first has ended: that one has no directory, mounts or namespace any more. */
+static int stays(void *arg)
+{
+    char path[64];
+    (void)arg;
+    while (sc4(LX_readlinkat, AT, "/proc/self/cwd", path, 63) >= 0)
+        sc0(LX_sched_yield);
+    CHECK(sc4(LX_readlinkat, AT, "/proc/self/cwd", path, 63) == -E_NOENT);
+    CHECK(sc4(LX_readlinkat, AT, "/proc/self/root", path, 63) == -E_NOENT);
+    CHECK(sc4(LX_readlinkat, AT, "/proc/self/ns/mnt", path, 63) == -E_NOENT && look("/proc/self/ns/uts") == -E_NOENT);
+    CHECK(same(get("/proc/self/mountinfo"), "?") && has(get("/proc/thread-self/mountinfo"), " / "));
+    CHECK(sc1(LX_chdir, "/tmp/ns") == 0 && look("r") == 0);
+    lx_exit(g_failed);
+    return 0;
+}
+static int leaves(long arg)
+{
+    (void)arg;
+    CHECK(thread(0, stays) > 0);
+    sc1(LX_exit, 0);
+    return 1;
+}
+
+static void threads(void)
+{
+    CHECK(ended(start(0, leaves, 0)));
+    CHECK(ended(start(0, in_threads, 0)) && look("/tmp/ns/r/mark") == -E_NOENT);
+}
+
 static int nobody(long fd)
 {
     CHECK(sc3(LX_setresuid, 1000, 1000, 1000) == 0);
@@ -660,6 +771,7 @@ int main(int argc, char **argv)
     part("processes", processes);
     part("memory", memory);
     part("files", files);
+    part("threads", threads);
     part("join", joins);
     part("refused", refused);
     CHECK(rmdir_("/tmp/ns/r") == 0 && rmdir_("/tmp/ns") == 0);

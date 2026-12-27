@@ -17,7 +17,6 @@ extern "C" {
     struct handle_table;
     struct process {
         handles: handle_table;
-        umask: u32;
     }
     struct kobject;
     struct vnode {
@@ -117,6 +116,10 @@ extern "C" {
     fn syscall_handle_stat(h: i32, st: *mut cosmo_stat) -> i32;
 }
 
+extern "C" {
+    fn view_umask() -> *mut u32; // view.cee
+}
+
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
 
@@ -133,8 +136,7 @@ unsafe fn handles() -> *mut handle_table {
 /// The calling process's file-creation mask (VFS-6): native creation takes it as the Linux door does.
 /// Safety: in a process's thread.
 unsafe fn umaskCell() -> borrow(static) AtomicU32 {
-    let p = Ptr.toBorrowMut(process_current());
-    return Ptr.toBorrow(borrow mut p.umask as *mut u32 as *AtomicU32);
+    return Ptr.toBorrow(view_umask() as *AtomicU32);
 }
 
 /// A creation mode: the permission bits the caller asked for, less its mask (VFS-6).

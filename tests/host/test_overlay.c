@@ -173,6 +173,7 @@ struct percpu *arch_percpu_get(void) { return &g_cpu; }
 struct process *process_current(void) { return NULL; }
 const struct credentials *cred_current(void) { return g_thread.fsacts ? &g_kernel : &g_cred; }
 bool cred_in_group(const struct credentials *c, uint32_t gid) { return c->egid == gid; }
+struct mount_ns *view_mounts(void) { return NULL; }
 struct vnode *vfs_current_root(void) { return vfs_root(); }
 
 static void as(uint32_t uid)

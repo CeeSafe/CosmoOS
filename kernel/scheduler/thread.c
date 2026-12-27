@@ -5,6 +5,7 @@
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
 #include <kernel/net/netns_types.h>
+#include <kernel/view_types.h>
 #include <kernel/panic.h>
 #include <kernel/percpu.h>
 #include <kernel/process.h>
@@ -433,7 +434,8 @@ void thread_put(struct thread *t)
 #endif
         process_put(p);
     }
-    netns_put(t->netns);   /* after the list: /proc finds a thread's network there (nsfs.cee) */
+    netns_put(t->netns);   /* after the list: /proc finds a thread's network and view there (nsfs.cee) */
+    view_put(t->view);
     kmem_cache_free(g_thread_cache, t);
 }
 

@@ -34,7 +34,6 @@ extern "C" {
         cred: credentials;
         lock: spinlock_t;
         domain: u32;
-        cwd_path_locked: [u8; 1024]; // under `lock`
     }
     struct thread;
     struct exec_args;
@@ -52,6 +51,11 @@ extern "C" {
     struct kobject_io_type {
         stat: extern "C" fn(*mut kobject, *mut cosmo_stat) -> i32;
     }
+
+    struct vnode;
+    fn vnode_put(vn: *mut vnode);
+    fn strlen(s: *CChar) -> usize;
+    fn process_cwd_snapshot(path: *mut CChar, len: usize) -> *mut vnode;
 
     @cvalue("VFS_PATH_MAX == 1024")
     const PATH_IS_1024: bool = true;
@@ -835,18 +839,12 @@ unsafe fn chdir(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("sys_getcwd")
 unsafe fn getcwd(a: *mut syscall_args) -> i64 {
-    let p = process_current();
     let len = truncate<usize>(arg(a, 1));
     var buf = [0u8; 1024];
-    let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
-    let s = spin_lock_irqsave(lock);
-    let n = strlcpy(
-        borrow mut buf as *mut [u8; 1024] as *mut CChar,
-        borrow Ptr.toBorrow(p as *process).cwd_path_locked as *[u8; 1024] as *CChar,
-        1024,
-    );
-    spin_unlock_irqrestore(lock, s);
-    if (n >= 1024 || len < n + 1) {
+    let out = borrow mut buf as *mut [u8; 1024] as *mut CChar;
+    vnode_put(process_cwd_snapshot(out, 1024));
+    let n = strlen(out as *CChar);
+    if (len < n + 1) {
         return -ERANGE as i64;
     }
     if (copy_to_user(arg(a, 0), borrow buf as *[u8; 1024] as *void, n + 1) != 0) {

@@ -1,0 +1,638 @@
+// view.cee - What a program finds files by: its mount namespace, its root and its working directory
+// (docs/kernel/process/design.md, "A thread's own view"), in CeeSafe. Its C interface is generated from its exports:
+// kernel/include/kernel/view_types.h.
+//
+// A process has one, and its threads share it. A thread of a Linux program may take one of its own (unshare's
+// CLONE_FS and CLONE_NEWNS): programs with many threads, as every one written in Go is, make a mount namespace on one
+// of them and leave the rest where they are. The threads that such a thread starts share its view, as Linux has it.
+// A child process starts with the view of the thread that made it, and a program that such a thread starts has it.
+//
+// The mask of the files that a program makes (umask) is part of a view too, as Linux has it.
+//
+// A thread that ends gives its view up before whoever waits for it hears of that, and has none from then on.
+//
+// All of it changes under the process's lock, whoever's view it is. A root and a mount namespace change only in a view
+// that one thread uses: no other can be in a walk, or an open, that took the old directory and would meet the new root
+// (P39).
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/mountns.h", "kernel/process.h",
+    "kernel/spinlock.h", "kernel/string.h", "kernel/thread.h", "kernel/vfs.h",
+)
+extern "C" {
+    struct mount_ns;
+    struct credentials;
+    struct thread_view;
+    struct vnode {
+        @cname("type") kind: u32;
+    }
+    struct process {
+        pid: u32;
+        nr_live: u32;
+        cred: credentials;
+        lock: spinlock_t;
+        threads: list_node;
+        root: *mut vnode;
+        mntns: *mut mount_ns;
+        cwd_locked: *mut vnode;
+        cwd_path_locked: [u8; 1024];
+        chrooted_since_exec: bool;
+        umask: u32;
+    }
+    struct thread {
+        proc: *mut process;
+        user_tid: u32;
+        proc_link: list_node;
+        view: *mut thread_view;
+    }
+    fn process_current() -> *mut process;
+    fn thread_current() -> *mut thread;
+    fn cred_has(c: *credentials, privilege: u32) -> bool;
+    fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
+    fn mountns_put(ns: *mut mount_ns);
+    fn mountns_initial() -> *mut mount_ns;
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_root() -> *mut vnode;
+    fn vfs_permission(vn: *vnode, mask: u32) -> i32;
+    fn vfs_lookup_named(
+        start: *mut vnode, startname: *CChar, path: *CChar, out: *mut *mut vnode, name: *mut CChar,
+        n: usize,
+    ) -> i32;
+    fn vfs_cwd_hold_swapper_enter();
+    fn vfs_cwd_hold_swap_wait();
+    fn vfs_cwd_hold_before_put(old: *mut vnode);
+    fn vfs_cwd_hold_after_put(old: *mut vnode);
+    fn vfs_cwd_hold_swapper_leave();
+
+    const VNODE_DIR: u32 = 2;
+    const VFS_MAY_EXEC: u32 = 1;
+    const PRIV_MOUNT: u32 = 1;
+    const VFS_PATH_MAX: usize = 1024;
+    const KMEM_ZERO: u32 = 1;
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const ENOMEM: i32 = 12;
+    const ENOTDIR: i32 = 20;
+    const EINVAL: i32 = 22;
+    const ENAMETOOLONG: i32 = 36;
+}
+
+/// A thread's own, shared with the threads it started since.
+struct View {
+    refs: AtomicU32;
+    mounts: *mut mount_ns; // null: the machine's
+    root: *mut vnode;      // null: the namespace's
+    cwd: *mut vnode;
+    name: [u8; 1024];      // of `cwd`, normalised, from `root`
+    chrooted: bool;        // since its process started its program: that one's name is from another root
+    umask: u32;            // atomic
+}
+
+/// Where one is kept: a process's or a thread's own.
+struct Place {
+    mounts: *mut *mut mount_ns;
+    root: *mut *mut vnode;
+    cwd: *mut *mut vnode;
+    name: *mut CChar;
+    chrooted: *mut bool;
+    umask: *mut u32;
+}
+
+/// What the thread's word is once it has ended.
+const GONE: usize = 1;
+
+/// Safety: `p` is live; the process's lock is held for as long as what the answer leads to is used.
+unsafe fn placeOf(p: *mut process, v: *mut View) -> Place {
+    if (v.isNull()) {
+        let at = p as *mut u8;
+        return Place {
+            mounts: at.add(offsetOf<process>(mntns)) as *mut *mut mount_ns,
+            root: at.add(offsetOf<process>(root)) as *mut *mut vnode,
+            cwd: at.add(offsetOf<process>(cwd_locked)) as *mut *mut vnode,
+            name: at.add(offsetOf<process>(cwd_path_locked)) as *mut CChar,
+            chrooted: at.add(offsetOf<process>(chrooted_since_exec)) as *mut bool,
+            umask: at.add(offsetOf<process>(umask)) as *mut u32,
+        };
+    }
+    let x = Ptr.toBorrowMut(v);
+    return Place {
+        mounts: borrow mut x.mounts as *mut *mut mount_ns, root: borrow mut x.root as *mut *mut vnode,
+        cwd: borrow mut x.cwd as *mut *mut vnode, name: borrow mut x.name as *mut [u8; 1024] as *mut CChar,
+        chrooted: borrow mut x.chrooted as *mut bool, umask: borrow mut x.umask as *mut u32,
+    };
+}
+
+/// Safety: `p` is live.
+unsafe fn lockOf(p: *mut process) -> *mut spinlock_t => borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+
+/// Safety: `t` is live.
+unsafe fn ended(t: *mut thread) -> bool => Ptr.toBorrow(t as *thread).view as usize == GONE;
+
+/// The calling thread's own view, or null when it has its process's, as what it does at its very end has.
+/// Safety: only the thread itself changes the word.
+unsafe fn mine() -> *mut View {
+    let t = thread_current();
+    return if (t.isNull() || ended(t)) 0 as *mut View else Ptr.toBorrow(t as *thread).view as *mut View;
+}
+
+/// What thread `tid` of `p` (0 its first) finds files by; null for one that is not there, or that has ended.
+/// Safety: `p`'s lock is held.
+unsafe fn viewOf(p: *mut process, tid: u32) -> Place? {
+    let head = borrow mut Ptr.toBorrowMut(p).threads as *mut list_node;
+    let wanted = if (tid == 0) Ptr.toBorrow(p as *process).pid else tid;
+    var link = Ptr.toBorrow(head as *list_node).next;
+    while (link != head) {
+        let t = containerOf(link, offsetOf<thread>(proc_link)) as *mut thread;
+        if (Ptr.toBorrow(t as *thread).user_tid == wanted) {
+            if (ended(t)) {
+                return null;
+            }
+            return Some(placeOf(p, Ptr.toBorrow(t as *thread).view as *mut View));
+        }
+        link = Ptr.toBorrow(link as *list_node).next;
+    }
+    return null;
+}
+
+/// Safety: `vn` is null or live, and stays so by the caller.
+unsafe fn held(vn: *mut vnode) -> *mut vnode {
+    if (!vn.isNull()) {
+        vnode_get(vn);
+    }
+    return vn;
+}
+
+/// Safety: the caller gives up a reference, if there is one; it may sleep.
+unsafe fn drop0(vn: *mut vnode) {
+    if (!vn.isNull()) {
+        vnode_put(vn);
+    }
+}
+
+// --- views ----------------------------------------------------------------------------------------------------------
+
+/// `to`, which has nothing, filled with what `from` has.
+/// Safety: the lock over `from` is held; nothing else knows of `to` yet.
+unsafe fn fill(to: borrow Place, from: borrow Place) {
+    let ns = from.mounts.read();
+    to.mounts.write(if (ns.isNull()) ns else mountns_get(ns));
+    to.root.write(held(from.root.read()));
+    to.cwd.write(held(from.cwd.read()));
+    let _ = strlcpy(to.name, from.name as *CChar, VFS_PATH_MAX);
+    to.chrooted.write(from.chrooted.read());
+    Ptr.toBorrow(to.umask as *AtomicU32).storeWith(
+        Ptr.toBorrow(from.umask as *AtomicU32).loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed,
+    );
+}
+
+/// `p`, a process that nothing else knows of, starts with the caller's view, or with that of `parent`, if the caller
+/// is no thread of it.
+/// Safety: `parent` is live; no lock of it held.
+@export("view_inherit")
+unsafe fn inherit(p: *mut process, parent: *mut process) {
+    let s = spin_lock_irqsave(lockOf(parent));
+    fill(placeOf(p, 0 as *mut View), placeOf(parent, if (process_current() == parent) mine() else 0 as *mut View));
+    spin_unlock_irqrestore(lockOf(parent), s);
+}
+
+/// `t`, a thread being made in the caller's process, shares the caller's view.
+/// Safety: nothing else knows of `t` yet.
+@export("view_start")
+unsafe fn start(t: *mut thread) {
+    let v = mine();
+    if (!v.isNull()) {
+        let _ = Ptr.toBorrow(v as *View).refs.fetchAdd(1);
+    }
+    let x = Ptr.toBorrowMut(t);
+    x.view = v as *mut thread_view;
+}
+
+/// Safety: the caller gives up a reference on `view`, or it is null; it may sleep.
+@export("view_put")
+unsafe fn put(view: *mut void) {
+    let v = view as *mut View;
+    if (v.isNull() || view as usize == GONE || Ptr.toBorrow(v as *View).refs.fetchSub(1) != 1) {
+        return;
+    }
+    // The directories first: one inside a mount of the namespace holds that mount, and the namespace's last reference
+    // unmounts what only it could see.
+    let x = Ptr.toBorrow(v as *View);
+    drop0(x.cwd);
+    drop0(x.root);
+    mountns_put(x.mounts);
+    kfree(view);
+}
+
+/// The calling thread ends: it uses its view, or its process's, no longer, and is asked for neither any more.
+/// Safety: in a process's thread that comes back to no program; no lock held.
+@export("view_leave")
+unsafe fn leave() {
+    let t = Ptr.toBorrowMut(thread_current());
+    let v = mine();
+    let lock = lockOf(t.proc);
+    let s = spin_lock_irqsave(lock);
+    t.view = GONE as *mut thread_view;
+    spin_unlock_irqrestore(lock, s);
+    put(v as *mut void);
+}
+
+/// The calling thread, which is its process's only one since it started a program: its own view is the process's now.
+/// Safety: as said.
+@export("view_settle")
+unsafe fn settle(p: *mut process) {
+    let v = mine();
+    if (v.isNull()) {
+        return;
+    }
+    let own0 = placeOf(p, v);
+    let whole = placeOf(p, 0 as *mut View);
+    let t = Ptr.toBorrowMut(thread_current());
+    let s = spin_lock_irqsave(lockOf(p));
+    let ns = whole.mounts.read();
+    whole.mounts.write(own0.mounts.read());
+    own0.mounts.write(ns);
+    let root = whole.root.read();
+    whole.root.write(own0.root.read());
+    own0.root.write(root);
+    let cwd = whole.cwd.read();
+    whole.cwd.write(own0.cwd.read());
+    own0.cwd.write(cwd);
+    let _ = strlcpy(whole.name, own0.name as *CChar, VFS_PATH_MAX);
+    whole.umask.write(own0.umask.read()); // nobody else is there to ask at the same time
+    t.view = 0 as *mut thread_view;
+    spin_unlock_irqrestore(lockOf(p), s);
+    put(v as *mut void); // with what the process had
+}
+
+/// Whether nobody but the calling thread uses its view, so that it may change its root and its mounts.
+/// Safety: in a process's thread, its process's lock held.
+unsafe fn aloneLocked() -> bool {
+    let v = mine();
+    if (!v.isNull()) {
+        return Ptr.toBorrow(v as *View).refs.load() == 1;
+    }
+    let head = borrow mut Ptr.toBorrowMut(process_current()).threads as *mut list_node;
+    var users: u32 = 0;
+    var link = Ptr.toBorrow(head as *list_node).next;
+    while (link != head) {
+        users += if (Ptr.toBorrow(containerOf(link, offsetOf<thread>(proc_link)) as *thread).view.isNull()) 1 else 0;
+        link = Ptr.toBorrow(link as *list_node).next;
+    }
+    return users == 1;
+}
+
+/// The same, which stays true after it: only the caller could make another user of its view.
+/// Safety: in a process's thread, no lock held.
+@export("view_alone")
+unsafe fn alone() -> bool {
+    let lock = lockOf(process_current());
+    let s = spin_lock_irqsave(lock);
+    let yes = aloneLocked();
+    spin_unlock_irqrestore(lock, s);
+    return yes;
+}
+
+/// From here on nobody else uses the calling thread's view: 0, with a copy of it when somebody did, or -ENOMEM.
+/// Safety: in a process's thread; no lock held.
+@export("view_unshare")
+unsafe fn unshare() -> i32 {
+    if (alone()) {
+        return 0;
+    }
+    let v = kmalloc(layoutOf<View>().size, KMEM_ZERO) as *mut View;
+    if (v.isNull()) {
+        return -ENOMEM;
+    }
+    let p = process_current();
+    Ptr.toBorrow(v as *View).refs.store(1);
+    let t = Ptr.toBorrowMut(thread_current());
+    let was = mine();
+    let s = spin_lock_irqsave(lockOf(p));
+    fill(placeOf(p, v), placeOf(p, was));
+    t.view = v as *mut thread_view;
+    spin_unlock_irqrestore(lockOf(p), s);
+    put(was as *mut void);
+    return 0;
+}
+
+/// The calling thread's mount namespace is `ns`, whose reference becomes its view's: the one it was in, which is the
+/// caller's to put.
+/// Safety: in a process's thread that `alone` is true of.
+@export("view_enter")
+unsafe fn enter(ns: *mut mount_ns) -> *mut mount_ns {
+    let p = process_current();
+    let at = placeOf(p, mine());
+    let s = spin_lock_irqsave(lockOf(p));
+    let was = at.mounts.read();
+    at.mounts.write(ns);
+    spin_unlock_irqrestore(lockOf(p), s);
+    return was;
+}
+
+/// The calling thread has no root of its own any more, but its namespace's.
+/// Safety: as view_enter.
+@export("view_uproot")
+unsafe fn uproot() {
+    let p = process_current();
+    let at = placeOf(p, mine());
+    let s = spin_lock_irqsave(lockOf(p));
+    let was = at.root.read();
+    at.root.write(0 as *mut vnode);
+    at.chrooted.write(true);
+    spin_unlock_irqrestore(lockOf(p), s);
+    drop0(was);
+}
+
+/// One view follows the root of its namespace, `ns`, from `was` to `now`: a directory that is the old root is the new
+/// one, and a root of its own that is either is none any more, so that it follows the next change too. What it gives up,
+/// in references on `was` and on `now`, is added to `left`. The name that the program was started by was one in the old
+/// root, so for a view that has no root of its own it is none now (/proc/PID/exe).
+/// Safety: the lock over `at` is held; the caller holds both.
+unsafe fn moved(at: borrow Place, ns: *mut mount_ns, was: *mut vnode, now: *mut vnode, left: borrow mut [u32; 2]) {
+    let mounts = at.mounts.read();
+    if ((if (mounts.isNull()) mountns_initial() else mounts) != ns) {
+        return;
+    }
+    let root = at.root.read();
+    if (root == was || root == now) {
+        at.root.write(0 as *mut vnode);
+        left[if (root == was) 0 else 1] += 1;
+    }
+    if (at.cwd.read() == was) {
+        at.cwd.write(held(now));
+        left[0] += 1;
+        let _ = strlcpy(at.name, "/\0".ptr as *CChar, VFS_PATH_MAX);
+    }
+    if (at.root.read().isNull()) {
+        at.chrooted.write(true);
+    }
+}
+
+/// The root of the mount namespace `ns` is `now` and no longer `was` (pivot_root): `p` follows it, and every thread of
+/// its with a view of its own. Whoever has another root of its own keeps it.
+/// Safety: `p` is live, the caller holds both; no lock held.
+@export("view_follow")
+unsafe fn follow(p: *mut process, ns: *mut mount_ns, was: *mut vnode, now: *mut vnode) {
+    var left: [u32; 2] = [0, 0];
+    let s = spin_lock_irqsave(lockOf(p));
+    moved(placeOf(p, 0 as *mut View), ns, was, now, mut left);
+    let head = borrow mut Ptr.toBorrowMut(p).threads as *mut list_node;
+    var link = Ptr.toBorrow(head as *list_node).next;
+    while (link != head) { // a view that two threads share is asked twice, and has nothing left the second time
+        let t = containerOf(link, offsetOf<thread>(proc_link)) as *mut thread;
+        let v = Ptr.toBorrow(t as *thread).view as *mut View;
+        if (!v.isNull() && !ended(t)) {
+            moved(placeOf(p, v), ns, was, now, mut left);
+        }
+        link = Ptr.toBorrow(link as *list_node).next;
+    }
+    spin_unlock_irqrestore(lockOf(p), s);
+    for (i in 0..left[0] + left[1]) {
+        vnode_put(if (i < left[0]) was else now);
+    }
+}
+
+// --- what is asked of one -------------------------------------------------------------------------------------------
+
+/// The mount namespace that the calling thread is in, borrowed; null for the machine's.
+/// Safety: only the thread itself can change it while it runs.
+@export("view_mounts")
+unsafe fn mounts() -> *mut mount_ns {
+    let p = process_current();
+    return if (p.isNull()) 0 as *mut mount_ns else placeOf(p, mine()).mounts.read();
+}
+
+/// The one that thread `tid` of `p` is in (0: its first), borrowed; null for a thread that is gone.
+/// Safety: `p`'s lock is held.
+@export("view_mounts_of")
+unsafe fn mountsOf(p: *mut process, tid: u32) -> *mut mount_ns {
+    let at = viewOf(p, tid) ?? { return 0 as *mut mount_ns; };
+    let ns = at.mounts.read();
+    return if (ns.isNull()) mountns_initial() else ns;
+}
+
+/// The mask of the files that the calling thread makes: a word of its view's, atomic.
+/// Safety: in a process's thread; only that thread can take its view away from it.
+@export("view_umask")
+unsafe fn umask() -> *mut u32 => placeOf(process_current(), mine()).umask;
+
+/// That of `p`'s thread `tid` (0: its first), or of the process, once that thread is gone.
+/// Safety: `p`'s lock is held.
+@export("view_umask_of")
+unsafe fn umaskOf(p: *mut process, tid: u32) -> u32 {
+    let at = viewOf(p, tid) ?? placeOf(p, 0 as *mut View);
+    return Ptr.toBorrow(at.umask as *AtomicU32).loadWith(LoadOrdering.Relaxed);
+}
+
+/// Whether the name that `p`'s program was started by is one from another root than the asker's: than the calling
+/// thread's, if it is one of `p`'s, and otherwise than that of `p`'s first.
+/// Safety: `p`'s lock is held.
+@export("view_chrooted")
+unsafe fn chrooted(p: *mut process) -> bool {
+    if (process_current() == p) {
+        return placeOf(p, mine()).chrooted.read();
+    }
+    let at = viewOf(p, 0) ?? { return true; };
+    return at.chrooted.read();
+}
+
+/// Whether the caller sees less than the machine, or something else: a root or mounts of its own.
+/// Safety: in a process's thread.
+@export("view_confined")
+unsafe fn confined() -> bool {
+    let at = placeOf(process_current(), mine());
+    let ns = at.mounts.read();
+    return !at.root.read().isNull() || (!ns.isNull() && ns != mountns_initial());
+}
+
+/// The working directory of `p`'s first thread, or with `root` its root, referenced, or null, as for one that is gone;
+/// and the directory's name into `name`, unless that is null.
+/// Safety: `p` is live, its lock held; `name` is null or holds VFS_PATH_MAX bytes.
+@export("view_directory")
+unsafe fn directory(p: *mut process, root: bool, name: *mut CChar) -> *mut vnode {
+    let at = viewOf(p, 0) ?? { return 0 as *mut vnode; };
+    if (!name.isNull()) {
+        let _ = strlcpy(name, at.name as *CChar, VFS_PATH_MAX);
+    }
+    return held(if (root) at.root.read() else at.cwd.read());
+}
+
+/// The root of the calling thread, referenced. A kernel thread, and any caller before there are processes, gets the
+/// namespace's.
+/// Safety: a root is mounted.
+@export("vfs_current_root")
+unsafe fn currentRoot() -> *mut vnode {
+    let p = process_current();
+    if (!p.isNull()) {
+        // Under the lock that chroot changes it under (P39): the reference is taken before the old root can be put.
+        let s = spin_lock_irqsave(lockOf(p));
+        let root = held(placeOf(p, mine()).root.read());
+        spin_unlock_irqrestore(lockOf(p), s);
+        if (!root.isNull()) {
+            return root;
+        }
+    }
+    return vfs_root();
+}
+
+/// The working directory, referenced (docs/audit/next-subsystem-cwd-ref.md). Two steps under the lock: read the
+/// pointer, take a reference. That is the whole of it: whoever changes it cannot put the old one until it holds this
+/// lock, and by then the reader has a reference of its own or has not read the pointer. Null for a kernel thread, which
+/// resolves no relative paths.
+/// Safety: no lock of the process held.
+@export("process_cwd_get")
+unsafe fn cwdGet() -> *mut vnode => cwdSnapshot(0 as *mut CChar, 0);
+
+/// The same and its name, from the same hold: see process.h for why taking them one after the other is a defect.
+/// Safety: `path` holds `len` bytes, or both are 0; no lock of the process held.
+@export("process_cwd_snapshot")
+unsafe fn cwdSnapshot(path: *mut CChar, len: usize) -> *mut vnode {
+    let p = process_current();
+    if (p.isNull()) {
+        if (len != 0) {
+            (path as *mut u8).write(0);
+        }
+        return 0 as *mut vnode;
+    }
+    let s = spin_lock_irqsave(lockOf(p));
+    let at = placeOf(p, mine());
+    let vn = held(at.cwd.read());
+    if (len != 0) {
+        let _ = strlcpy(path, at.name as *CChar, len);
+    }
+    spin_unlock_irqrestore(lockOf(p), s);
+    return vn;
+}
+
+// --- changes --------------------------------------------------------------------------------------------------------
+
+/// The one step that chdir and fchdir both end in: `vn`, whose reference this takes, and `name` become the working
+/// directory together, under the lock, and the old one is put outside it. The checks are here, so that the two cannot
+/// disagree about them.
+/// Safety: in a process's thread, no lock held; `name` is NUL-terminated.
+unsafe fn publish(vn: *mut vnode, name: *CChar) -> i32 {
+    let rc = if (Ptr.toBorrow(vn as *vnode).kind != VNODE_DIR) -ENOTDIR
+        else vfs_permission(vn as *vnode, VFS_MAY_EXEC); // it is to be searched
+    if (rc != 0) {
+        vnode_put(vn);
+        return rc;
+    }
+    // Before the change and not before the put: a held walk must have taken the directory that this replaces, not the
+    // one it installs (docs/audit/next-subsystem-cwd-hold.md, "The swap half").
+    vfs_cwd_hold_swap_wait();
+    let p = process_current();
+    let s = spin_lock_irqsave(lockOf(p));
+    let at = placeOf(p, mine());
+    let old = at.cwd.read();
+    at.cwd.write(vn);
+    let _ = strlcpy(at.name, name, VFS_PATH_MAX);
+    spin_unlock_irqrestore(lockOf(p), s);
+    // Outside the lock, and it may be the last reference: every walk that began while this was the directory took one
+    // of its own.
+    vfs_cwd_hold_before_put(old);
+    drop0(old);
+    vfs_cwd_hold_after_put(old);
+    return 0;
+}
+
+/// Safety: as publish.
+unsafe fn change(path: *CChar) -> i32 {
+    // One snapshot for both: the base that this goes on from and the directory that it looks up in must be the same, or
+    // what is published is the path of one and the vnode of another.
+    let base = kmalloc(2 * VFS_PATH_MAX, 0) as *mut CChar;
+    if (base.isNull()) {
+        return -ENOMEM;
+    }
+    let cwd = cwdSnapshot(base, VFS_PATH_MAX);
+    // The name published is the one that the walk took (P32), not the argument tidied up: through a symbolic link the
+    // two are different directories, and `..` after it made getcwd name one that the process was not in
+    // (docs/audit/next-subsystem-cwd-name.md).
+    let name = (base as *mut u8).add(VFS_PATH_MAX) as *mut CChar;
+    var vn = 0 as *mut vnode;
+    var rc = vfs_lookup_named(cwd, base as *CChar, path, borrow mut vn as *mut *mut vnode, name, VFS_PATH_MAX);
+    drop0(cwd);
+    if (rc == 0) {
+        rc = publish(vn, name as *CChar);
+    }
+    kfree(base as *mut void);
+    return rc;
+}
+
+/// Safety: in a process's thread, no lock held; `path` is NUL-terminated.
+@export("process_chdir")
+unsafe fn chdir(path: *CChar) -> i32 {
+    vfs_cwd_hold_swapper_enter(); // the seam must never hold the thread that releases
+    let rc = change(path);
+    if (rc != 0) {
+        vfs_cwd_hold_swapper_leave(); // every failure after the enter, in one place
+    }
+    return rc;
+}
+
+/// Safety: in a process's thread, no lock held; `dir` is live; `path` is null or NUL-terminated.
+@export("process_fchdir")
+unsafe fn fchdir(dir: *mut vnode, path: *CChar) -> i32 {
+    if (Ptr.toBorrow(dir as *vnode).kind != VNODE_DIR) {
+        return -ENOTDIR; // before the name: a regular file has none, and that is not why it fails
+    }
+    if (path.isNull() || (path as *u8).read() != 0x2F) {
+        return -ENOENT; // no name to publish, and inventing one is worse than refusing
+    }
+    let name = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
+    if (name.isNull()) {
+        return -ENOMEM;
+    }
+    var rc = if (strlcpy(name, path, VFS_PATH_MAX) >= VFS_PATH_MAX) -ENAMETOOLONG else 0;
+    if (rc == 0) {
+        vfs_cwd_hold_swapper_enter();
+        vnode_get(dir);
+        rc = publish(dir, name as *CChar);
+        if (rc != 0) {
+            vfs_cwd_hold_swapper_leave();
+        }
+    }
+    kfree(name as *mut void);
+    return rc;
+}
+
+/// chroot (shell completeness S4): `dir` becomes the caller's root, and its working directory, as a child that is given
+/// a root at spawn starts at it (the security design, "Per-process roots"). Linux leaves the working directory where it
+/// was, outside the new root, where `..` climbs past the root without meeting it; here the root is somewhere to stand,
+/// not only where absolute paths start. PRIV_MOUNT, the privilege that gives a child a root. `dir` was found in the
+/// caller's root, so a root only ever tightens. -EINVAL in a view that other threads use (P39).
+/// Safety: in a process's thread, no lock held; `dir` is live.
+@export("process_chroot")
+unsafe fn chroot(dir: *mut vnode) -> i32 {
+    let p = process_current();
+    if (!cred_has(borrow Ptr.toBorrow(p as *process).cred as *credentials, PRIV_MOUNT)) {
+        return -EPERM;
+    }
+    let rc = if (Ptr.toBorrow(dir as *vnode).kind != VNODE_DIR) -ENOTDIR
+        else vfs_permission(dir as *vnode, VFS_MAY_EXEC);
+    if (rc != 0) {
+        return rc;
+    }
+    vnode_get(dir); // the root's
+    vnode_get(dir); // the working directory's
+    let s = spin_lock_irqsave(lockOf(p));
+    if (!aloneLocked()) { // under the lock that a clone counts a new thread under
+        spin_unlock_irqrestore(lockOf(p), s);
+        vnode_put(dir);
+        vnode_put(dir);
+        return -EINVAL;
+    }
+    let at = placeOf(p, mine());
+    let root = at.root.read();
+    let cwd = at.cwd.read();
+    at.root.write(dir);
+    at.cwd.write(dir);
+    let _ = strlcpy(at.name, "/\0".ptr as *CChar, VFS_PATH_MAX); // names are from one's own root
+    at.chrooted.write(true);
+    spin_unlock_irqrestore(lockOf(p), s);
+    // They may be the last references: a walk that began under the old root or directory took its own.
+    drop0(root);
+    drop0(cwd);
+    return 0;
+}
