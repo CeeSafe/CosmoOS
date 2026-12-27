@@ -5489,3 +5489,10 @@ See the [history index](README.md).
     it.
   - Backlog DRV-38 and DRV-39 opened.
   - Report: `docs/audit/2026-12-25-sound-report.md`.
+- **Entropy sources that break** (2026-12-25, `entropy-health`):
+  - SP 800-90B's repetition count and adaptive proportion tests on the CPU's
+    random instructions, the firmware's seed and entropy devices
+    (`kernel/core/entropy_health.cee`), 1024 bytes of them before any credit.
+  - `test_entropy`.
+  - Backlog SEC-6 closed.
+  - Report: `docs/audit/2026-12-25-entropy-health-report.md`.

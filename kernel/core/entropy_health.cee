@@ -1,0 +1,201 @@
+// entropy_health.cee - Whether an entropy source still works (docs/kernel/security/design.md §6, "Health tests"), in
+// CeeSafe. Its C interface is generated from its exports: kernel/include/kernel/entropy_types.h.
+//
+// The pool credits a CPU's random instruction, the firmware's seed and an entropy device for what they deliver, and a
+// source that broke delivers too: processors have shipped whose RDRAND gave the same number for ever and called it
+// success. So what is to be credited goes through NIST SP 800-90B's two continuous health tests (§4.4) first:
+//
+//   - the repetition count test: the same byte 11 times in a row, or the same 64-bit word three times;
+//   - the adaptive proportion test: one byte value 78 times in 512 bytes.
+//
+// Both are set for a source that gives at least half a bit for each bit it delivers, the most that any here is
+// credited, and for one false alarm in 2^40 tests. A source that is read all the time (the CPU's, a device) also has to
+// pass them for its first 1024 bytes before any of it counts. One that fails once is not credited again until the
+// next boot: its bytes are still mixed in, which cannot hurt, and one line in the log says so.
+//
+// All of it is under the pool's lock (kernel/core/random.c).
+
+@header("arch/rng.h", "kernel/random.h", "kernel/log.h")
+extern "C" {
+    @effects()
+    fn arch_rng_has_seed() -> bool;
+    @effects()
+    fn arch_rng_has_random() -> bool;
+    @effects()
+    fn arch_rng_seed64(v: *mut u64) -> bool;
+    @effects()
+    fn arch_rng_random64(v: *mut u64) -> bool;
+    @effects()
+    fn arch_rng_seed_name() -> *CChar;
+    @effects()
+    fn arch_rng_random_name() -> *CChar;
+    /// Mixes into the pool (random.c, whose lock is held).
+    @effects()
+    fn random_absorb(buf: *void, len: usize, bits: u32);
+    @cvalue("KLOG_WARN")
+    const KLOG_WARN: u32 = 2;
+}
+
+/// The same byte this many times in a row: 1 + 40 / 4 bits a byte.
+const BYTES_SAME: u32 = 11;
+/// The same word: 1 + 40 / 32 bits a word, rounded up.
+const WORDS_SAME: u32 = 3;
+/// The proportion test's window, and how often its first byte may come in it: the smallest number that 2^-4 for each
+/// byte reaches with a probability of at most 2^-40.
+const WINDOW: u32 = 512;
+const WINDOW_SAME: u32 = 78;
+/// What a source shows before any of it is credited.
+const START: u32 = 1024;
+
+/// A read of the CPU's is one attempt; this many are made.
+const RETRIES: u32 = 10;
+/// Credited of 64 bits: half of what the reseeding instructions give, a sixteenth of an expansion's.
+const SEED_CREDIT: u32 = 32;
+const RANDOM_CREDIT: u32 = 4;
+
+struct Source {
+    failed: bool;
+    shown: u32; // bytes so far, up to START
+    byte: u8;   // the last one, and how many times in a row
+    bytes: u32;
+    word: u64;
+    words: u32;
+    first: u8; // the window's first byte, how often it came, and how far the window is
+    firsts: u32;
+    place: u32;
+}
+
+@constant
+fn unheard() -> Source => Source {
+    failed: false, shown: 0, byte: 0, bytes: 0, word: 0, words: 0, first: 0, firsts: 0, place: 0,
+};
+
+/// Both tests over a source's next bytes; false once either has failed. Words are looked at from the beginning of what
+/// is given, so a source gives whole ones.
+fn healthy(s: borrow mut Source, bytes: Slice<u8>) -> bool {
+    for (i in 0..bytes.length / 8) {
+        var w: u64 = 0;
+        for (k in 0..8usize) {
+            w = w << 8 | bytes[i * 8 + k] as u64;
+        }
+        s.words = if (s.words != 0 && w == s.word) s.words + 1 else 1;
+        s.word = w;
+        s.failed = s.failed || s.words >= WORDS_SAME;
+    }
+    for (b in bytes) {
+        s.bytes = if (s.bytes != 0 && b == s.byte) s.bytes.saturatingAdd(1) else 1;
+        s.byte = b;
+        if (s.place == 0) {
+            s.first = b;
+            s.firsts = 0;
+        }
+        s.firsts += if (b == s.first) 1 else 0;
+        s.place = (s.place + 1) % WINDOW;
+        s.failed = s.failed || s.bytes >= BYTES_SAME || s.firsts >= WINDOW_SAME;
+        s.shown = if (s.shown < START) s.shown + 1 else START;
+    }
+    return !s.failed;
+}
+
+static mut SEED: Source = unheard();
+static mut RANDOM: Source = unheard();
+static mut DEVICE: Source = unheard();
+
+/// Says once that a source is no longer believed.
+/// Safety: `name` is terminated; klog may be called from any context.
+unsafe fn tell(name: *CChar) {
+    klog(
+        KLOG_WARN,
+        "random: %s failed its health test: it repeats itself, and is credited nothing until the next boot\0"
+            .ptr as *CChar,
+        name,
+    );
+}
+
+/// Whether `bytes`, the next of a source, may be credited; the line in the log when they are the first that may not.
+/// Safety: `s` is one of the three; the pool's lock is held; `name` is terminated.
+unsafe fn believed(s: *mut Source, bytes: Slice<u8>, name: *CChar) -> bool {
+    let source = Ptr.toBorrowMut(s);
+    let before = source.failed;
+    let well = healthy(mut *source, bytes);
+    if (!well && !before) {
+        tell(name);
+    }
+    return well && source.shown >= START;
+}
+
+/// What a device delivered: whether it may be credited.
+/// Safety: `buf` holds `len` bytes; the pool's lock is held.
+@export("entropy_device_ok")
+unsafe fn deviceOk(buf: *void, len: usize) -> bool =>
+    believed(borrow mut DEVICE as *mut Source, Slice.fromRaw(buf as *u8, len), "the entropy device\0".ptr as *CChar);
+
+/// The firmware's seed, which is given once: whether it may be credited. There is no more of it to look at first.
+/// Safety: `buf` holds `len` bytes.
+@export("entropy_firmware_ok")
+unsafe fn firmwareOk(buf: *void, len: usize) -> bool {
+    var once = unheard();
+    let well = healthy(mut once, Slice.fromRaw(buf as *u8, len));
+    if (!well) {
+        tell("the firmware's seed\0".ptr as *CChar);
+    }
+    return well;
+}
+
+/// One read of an instruction, tried again when it says that it failed.
+/// Safety: arch_rng_init has run.
+unsafe fn readCpu(seed: bool) -> u64? {
+    for (i in 0..RETRIES) {
+        var v: u64 = 0;
+        if (if (seed) arch_rng_seed64(borrow mut v as *mut u64) else arch_rng_random64(borrow mut v as *mut u64)) {
+            return v;
+        }
+    }
+    return null;
+}
+
+/// Mixes in reads of one instruction until `want` bits are credited, `most` reads were made or one fails, after what
+/// it has to show first; the bits credited.
+/// Safety: the pool's lock is held; `s` is the instruction's; `name` is terminated.
+unsafe fn collectFrom(s: *mut Source, seed: bool, want: u32, most: u32, credit: u32, name: *CChar) -> u32 {
+    var got: u32 = 0;
+    var reads: u32 = 0;
+    while (got < want && reads < most) {
+        let v = readCpu(seed) ?? { break; };
+        var bytes: [u8; 8] = [0; 8];
+        for (k in 0..8u32) {
+            bytes[k as usize] = truncate<u8>(v >> (k * 8));
+        }
+        let first = Ptr.toBorrow(s as *Source).shown < START;
+        let well = believed(s, bytes[..], name);
+        random_absorb(borrow bytes as *[u8; 8] as *void, 8, if (well && !first) credit else 0);
+        if (well && !first) {
+            got += credit;
+        }
+        if (Ptr.toBorrow(s as *Source).failed) {
+            break;
+        }
+        reads += if (first) 0 else 1;
+    }
+    return got;
+}
+
+/// Mixes the CPU's random instructions into the pool, the reseeding one first, until `want` bits are credited; the
+/// bits credited. An instruction that fails or is not believed leaves the rest to the other.
+/// Safety: the pool's lock is held; arch_rng_init has run.
+@export("entropy_cpu")
+unsafe fn collect(want: u32) -> u32 {
+    var got: u32 = 0;
+    if (arch_rng_has_seed()) {
+        got = collectFrom(
+            borrow mut SEED as *mut Source, true, want, want / SEED_CREDIT, SEED_CREDIT, arch_rng_seed_name(),
+        );
+    }
+    if (got < want && arch_rng_has_random()) {
+        got += collectFrom(
+            borrow mut RANDOM as *mut Source, false, want - got, want / RANDOM_CREDIT, RANDOM_CREDIT,
+            arch_rng_random_name(),
+        );
+    }
+    return got;
+}

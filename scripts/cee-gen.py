@@ -234,6 +234,8 @@ PORTS = [
      None, False),
     ("kernel/core/bootfs.cee", "kernel/core/bootfs.c", "Boot composition of the filesystem namespace (bootfs.h)",
      None, False),
+    ("kernel/core/entropy_health.cee", "kernel/core/entropy_health.c", "The entropy sources' health tests",
+     "kernel/include/kernel/entropy_types.h", True),
     ("kernel/core/jitter.cee", "kernel/core/jitter.c", "CPU timing jitter as an entropy source (jitter.h)", None,
      False),
     ("kernel/core/fwcfg.cee", "kernel/core/fwcfg.c", "Boot parameters from the firmware configuration (fwcfg.h)", None,

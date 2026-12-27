@@ -766,6 +766,34 @@ it collects timing jitter (below) until the pool seeds or 128 batches
 pass; an entropy device that loads later still adds to the pool, and
 virtio-rng's driver feeds 4096 bytes when it loads.
 
+### Health tests
+
+A source that broke still delivers: processors have shipped whose `RDRAND` gave
+the same number for ever and set `CF`. So the bytes of every source credited by
+a table line above, but for the jitter, which has its own, go through NIST SP
+800-90B's two continuous tests (§4.4) before they are credited
+(`kernel/core/entropy_health.cee`):
+
+| Test | Fails at |
+|---|---|
+| repetition count | the same byte 11 times in a row, or the same 64-bit word 3 times |
+| adaptive proportion | a window's first byte 78 times in its 512 bytes |
+
+They are set for a source with 4 bits in each byte, the most that any is
+credited, and for a false alarm in 2^40 tests.
+
+- An instruction and an entropy device first show 1024 bytes that pass. These
+  are mixed in and not credited, which costs a boot 128 more reads.
+- The firmware's seed is given once, so it is looked at on its own.
+- A source that fails is not credited again until the next boot. Its bytes are
+  still mixed. The log says so once: `random: rdseed failed its health test: it
+  repeats itself, and is credited nothing until the next boot`.
+- With `RDSEED` out, `RDRAND` is asked, and the other way round; with neither
+  credited and no firmware seed, the jitter.
+
+What they do not see is a source that is predictable without repeating itself.
+No test on the bytes can.
+
 ### Timing jitter
 
 Until v1.0.2 there was no jitter source, by the M1 decision: every
@@ -806,7 +834,8 @@ estimator and the health test are pure functions, host-tested
 (`tests/host/test_jitter.c`).
 
 **When it runs.** Only in `random_init`, only when the CPU credited
-nothing -- it has no random instruction, or every read of one failed --
+nothing -- it has no random instruction, every read of one failed, or it failed
+its health test --
 and there is no firmware seed, and not with `random.jitter=off`. It is not a background
 source: once seeded, reseeding is the CPU's or the devices' job, as
 before. It logs `random: jitter source: N batches of 1024 samples in T ms,
