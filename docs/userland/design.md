@@ -882,7 +882,7 @@ with a name is still a device.
    `boot-disk`): that disk would not boot its own root.
 5. `FORMAT` partition 2 as cosmofs named `cosmo-root` (what `blkid`
    prints; shell completeness S6), mount it at `/mnt/cosmo-install`,
-   create `/dev`, `/proc`, `/tmp` (01777), `/mnt`, `/var`, `/var/log`,
+   create `/dev`, `/proc`, `/tmp` (01777), `/mnt`, `/var`, `/var/log`, `/var/tmp` (01777, on the disk),
    `/var/lib/pkg`, `/boot`, and copy `/bin`, `/sbin`, `/etc` and, when
    present, `/usr` and `/var/db` (files with their modes, directories,
    symbolic links; device nodes, FIFOs and sockets are not copied).

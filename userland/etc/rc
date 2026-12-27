@@ -3,6 +3,8 @@ echo "CosmoOS userland ready"
 # Where users' homes and the scheduled jobs' tables go, for a system
 # installed before it had either.
 mkdir -p /home /var/spool/cron/crontabs
+# And where Linux programs put what is too big for /tmp, which is in memory.
+mkdir -p /var/tmp && chmod 1777 /var/tmp
 # Where Linux programs look for processors, disks and network cards.
 mkdir -p /sys && mount -t sysfs sysfs /sys
 # And where what runs containers limits them (docs/kernel/process/cgroups.md).

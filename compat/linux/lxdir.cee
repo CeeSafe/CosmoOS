@@ -7,6 +7,10 @@ extern "C" {
     fn dev_filter_allows(kind: u32, number: u64, access: u32) -> bool;
     fn ramfs_chr_is(vn: *mut vnode, number: u64) -> bool;
 }
+
+extern "C" {
+    fn vfs_whiteout(start: *mut vnode, path: *CChar) -> i32;
+}
 const CAP_MKNOD: u32 = 0x8000001B; // cred.h's CRED_CAP(27)
 
 @header(
@@ -224,6 +228,11 @@ unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64, dev: u64) -> i64 {
     var start = 0 as *mut vnode;
     rc = writeBase(dirfd, p as *CChar, borrow mut start as *mut *mut vnode);
     if (rc != 0) {
+        return rc as i64;
+    }
+    if (device && number == 0) { // an overlay's mark for a name that is gone (overlay.cee)
+        rc = vfs_whiteout(start, p as *CChar);
+        vnode_put(start);
         return rc as i64;
     }
     var vn = 0 as *mut vnode;

@@ -40,6 +40,9 @@ bool dev_filter_allows(uint32_t kind, uint64_t number, uint32_t access);
 WEAK bool dev_filter_allows(uint32_t kind, uint64_t number, uint32_t access) { (void)kind, (void)number, (void)access; return true; }
 void dev_filter_forget(uint32_t group);
 WEAK void dev_filter_forget(uint32_t group) { (void)group; }
+struct vnode;
+bool pagecache_map_writes(struct vnode *vn);
+WEAK bool pagecache_map_writes(struct vnode *vn) { (void)vn; return false; }
 /* The network: one, whose loopback is interface 1, with nothing forwarded and no ping sockets for anybody. */
 void arp_announce(struct netif *nif);
 uint32_t netif_loopback_index(uint32_t net);

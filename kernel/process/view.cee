@@ -598,7 +598,7 @@ unsafe fn fchdir(dir: *mut vnode, path: *CChar) -> i32 {
 /// a root at spawn starts at it (the security design, "Per-process roots"). Linux leaves the working directory where it
 /// was, outside the new root, where `..` climbs past the root without meeting it; here the root is somewhere to stand,
 /// not only where absolute paths start. PRIV_MOUNT, the privilege that gives a child a root. `dir` was found in the
-/// caller's root, so a root only ever tightens. -EINVAL in a view that other threads use (P39).
+/// caller's root, so a root only ever tightens. The threads that share the caller's view have the new root too (P39).
 /// Safety: in a process's thread, no lock held; `dir` is live.
 @export("process_chroot")
 unsafe fn chroot(dir: *mut vnode) -> i32 {
@@ -614,12 +614,6 @@ unsafe fn chroot(dir: *mut vnode) -> i32 {
     vnode_get(dir); // the root's
     vnode_get(dir); // the working directory's
     let s = spin_lock_irqsave(lockOf(p));
-    if (!aloneLocked()) { // under the lock that a clone counts a new thread under
-        spin_unlock_irqrestore(lockOf(p), s);
-        vnode_put(dir);
-        vnode_put(dir);
-        return -EINVAL;
-    }
     let at = placeOf(p, mine());
     let root = at.root.read();
     let cwd = at.cwd.read();

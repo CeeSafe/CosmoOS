@@ -89,7 +89,7 @@ int vm_mem_add_from(struct vm *vm, uint64_t gpa, uint64_t len, struct vnode *vn,
         r->vn = vn;   /* held from here: no truncate drops a page the guest is given */
     else if (vn) {
         region_free(vm, r, 0);
-        return -ETXTBSY;
+        return -EPERM;
     }
 
     mutex_lock(&vm->lock);

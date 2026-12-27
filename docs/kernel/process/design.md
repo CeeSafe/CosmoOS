@@ -1626,8 +1626,8 @@ on one of its threads and leaves the others where they are.
 - When it starts a program, all other threads end and its view becomes the
   process's (`view_settle`).
 - Everything in a view changes under the process's lock, whoever's view it
-  is. A root and a mount namespace change only in a view that one thread uses
-  (`view_alone`), which is what P39 needs. Threads with views of their own do
+  is. A mount namespace changes only in a view that one thread uses
+  (`view_alone`), a root in any (P39). Threads with views of their own do
   not count among the users of the process's.
 - A thread that ends lets go of its view first (`view_leave`), so whoever has
   joined it may change what they shared. Its `view` says from then on that it

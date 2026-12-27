@@ -100,6 +100,11 @@ extern "C" {
     const VNODE_REG: u32 = 1;
     const VNODE_DIR: u32 = 2;
     const VNODE_DEAD: u32 = 2;
+    const VNODE_SEALS: u32 = 8;
+    const VNODE_SEALED: u32 = 16384;
+    fn pagecache_lock(vn: *mut vnode);
+    fn pagecache_unlock(vn: *mut vnode);
+    fn pagecache_map_writes(vn: *mut vnode) -> bool;
     const ENOENT: i32 = 2;
     const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
@@ -491,6 +496,55 @@ unsafe fn isAncestor(anc: *mut vnode, vn: *mut vnode) -> bool {
     return yes;
 }
 
+const SEAL_SEAL: u32 = 1; // F_SEAL_*
+const SEAL_SHRINK: u32 = 2;
+const SEAL_GROW: u32 = 4;
+const SEAL_WRITE: u32 = 8;
+const SEAL_FUTURE_WRITE: u32 = 16;
+const SEAL_EXEC: u32 = 32;
+
+/// What a memfd's owner promised about it, which nothing takes back; 0 for any other file.
+/// Safety: `vn` is live.
+unsafe fn sealsOf(vn: *mut vnode) -> u32 => Ptr.toBorrow(vn as *vnode).flags >> VNODE_SEALS & 63;
+
+/// Whether a promise about `vn` is against its being `size` bytes long.
+/// Safety: `vn` is live, its lock held.
+@export("vfs_size_sealed")
+unsafe fn sizeSealed(vn: *mut vnode, size: u64) -> bool {
+    let now = Ptr.toBorrow(vn as *vnode).size;
+    return (size < now && (sealsOf(vn) & SEAL_SHRINK) != 0) || (size > now && (sealsOf(vn) & SEAL_GROW) != 0);
+}
+
+/// fcntl's F_GET_SEALS: the seals, or -EINVAL for a file that cannot have any.
+/// Safety: `vn` is live.
+@export("vfs_seals")
+unsafe fn seals(vn: *mut vnode) -> i64 =>
+    if ((Ptr.toBorrow(vn as *vnode).flags & VNODE_SEALED) == 0) -EINVAL as i64 else sealsOf(vn) as i64;
+
+/// F_ADD_SEALS. SEAL_WRITE waits for no one: -EBUSY while somebody could still write through a mapping, or a virtual
+/// machine has it as its memory. A program
+/// that is sealed as one (SEAL_EXEC) is never written to again either.
+/// Safety: `vn` is a vnode the caller holds; no vnode lock held.
+@export("vfs_add_seals")
+unsafe fn addSeals(vn: *mut vnode, more: u32) -> i32 {
+    if (seals(vn) < 0 || more > 63) {
+        return -EINVAL;
+    }
+    mutex_lock(lockOf(vn));
+    let v = Ptr.toBorrowMut(vn);
+    let whole = if ((more & SEAL_EXEC) != 0 && (v.mode & 0o111) != 0)
+        more | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE else more;
+    pagecache_lock(vn); // where a new mapping looks (map_file)
+    let rc = if ((sealsOf(vn) & SEAL_SEAL) != 0) -EPERM
+        else if ((whole & SEAL_WRITE) != 0 && (pagecache_map_writes(vn) || v.guest_maps != 0)) -EBUSY else 0;
+    if (rc == 0) {
+        v.flags = v.flags | whole << VNODE_SEALS;
+    }
+    pagecache_unlock(vn);
+    mutex_unlock(lockOf(vn));
+    return rc;
+}
+
 /// The truncation a regular file's lock is held for: a running program's pages are not the caller's to remove, as
 /// the write and the O_TRUNC open say.
 /// Safety: `named` is a regular file, by any name; no vnode lock held.
@@ -499,7 +553,8 @@ unsafe fn truncateLocked(named: *mut vnode, size: u64) -> i32 {
     mutex_lock(lockOf(vn));
     let ops = opsOf(vn);
     // A file backing a VM's memory keeps its pages: the guest holds them (VM0, design.md).
-    let rc = if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
+    let rc = if (sizeSealed(vn, size)) -EPERM
+        else if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
@@ -532,6 +587,7 @@ unsafe fn grow(named: *mut vnode, size: u64) -> i32 {
     mutex_lock(lockOf(vn));
     let ops = opsOf(vn);
     let rc = if (Ptr.toBorrow(vn as *vnode).size >= size) 0
+        else if (sizeSealed(vn, size)) -EPERM
         else if (vfs_text_busy_locked(vn) || Ptr.toBorrow(vn as *vnode).guest_maps != 0) -ETXTBSY
         else if (Ptr.toBorrow(ops).truncate.isNull()) -ENOTSUP
         else Ptr.toBorrow(ops).truncate(vn, size);

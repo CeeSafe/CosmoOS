@@ -92,6 +92,7 @@ extern "C" {
     struct thread {
         state: u32;
         cpu: i32;
+        seccomp: u64;
         name: [u8; 32];
         user_tid: u32;
         proc_link: list_node;
@@ -662,6 +663,7 @@ struct Threads {
     count: u32;
     live: u32;
     cpu: i32;
+    filtered: bool; // its calls go through filters (seccomp.cee)
     stopped: bool;
     runNs: u64;
     selfUser: u64;
@@ -674,7 +676,7 @@ struct Threads {
 unsafe fn threadsOf(p: *mut process) -> Threads {
     let now = clock_now_ns();
     var out = Threads {
-        count: 0, live: 0, cpu: 0, stopped: false, runNs: 0, selfUser: 0, selfSystem: 0, childUser: 0, childSystem: 0,
+        count: 0, live: 0, cpu: 0, filtered: false, stopped: false, runNs: 0, selfUser: 0, selfSystem: 0, childUser: 0, childSystem: 0,
     };
     var mine: [u64; 2] = [0; 2]; // struct cputime_pair: user_ns, system_ns
     var theirs: [u64; 2] = [0; 2];
@@ -698,6 +700,7 @@ unsafe fn threadsOf(p: *mut process) -> Threads {
         }
         if (t == pp.main_thread) {
             out.cpu = Ptr.toBorrow(t as *thread).cpu;
+            out.filtered = Ptr.toBorrow(t as *thread).seccomp != 0;
         }
         link = Ptr.toBorrow(link as *list_node).next;
     }
@@ -914,6 +917,7 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
             w.text(CAP_NAMES[i]);
             w.hex(sets[i], 16);
         }
+        w.text(if (th.filtered) "\nNoNewPrivs:\t1\nSeccomp:\t2" else "\nNoNewPrivs:\t1\nSeccomp:\t0");
         w.text("\nPrivs:\t");
         w.bytes(untilZero(privs[..]));
         w.text("\nDomain:\t");

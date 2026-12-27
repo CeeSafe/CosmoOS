@@ -346,7 +346,7 @@ static int populate(void)
     static const char *const trees[] = { "/bin", "/sbin", "/lib", "/etc", "/usr", "/var/db" };
     static const struct { const char *path; uint32_t mode; } dirs[] = {
         { "/dev", 0755 }, { "/proc", 0555 }, { "/tmp", 01777 }, { "/mnt", 0755 },
-        { "/var", 0755 }, { "/var/log", 0755 }, { "/var/lib", 0755 }, { "/var/lib/pkg", 0755 },
+        { "/var", 0755 }, { "/var/log", 0755 }, { "/var/lib", 0755 }, { "/var/tmp", 01777 }, { "/var/lib/pkg", 0755 },
         { "/var/lib/cosmo-upgrade", 0755 },
         { "/boot", 0755 },
         /* Roadmap M4: root's home and the ssh server's (decision 6). */

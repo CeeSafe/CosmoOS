@@ -21,7 +21,9 @@ extern "C" {
     struct thread {
         syscall_nr: u64;
     }
-    struct vnode;
+    struct vnode {
+        flags: u32;
+    }
     struct file {
         obj: kobject;
         vn: *mut vnode;
@@ -59,6 +61,10 @@ extern "C" {
     const LX_TFD_NONBLOCK: u32 = 0o4000;
     const LX_TFD_TIMER_ABSTIME: u32 = 1;
     const LX_MFD_CLOEXEC: u32 = 1;
+    const LX_MFD_ALLOW_SEALING: u32 = 2;
+    const LX_MFD_HUGETLB: u32 = 4;
+    const VNODE_SEALS: u32 = 8;
+    const VNODE_SEALED: u32 = 16384;
     const LX_CLOCK_REALTIME: u32 = 0;
     const LX_CLOCK_MONOTONIC: u32 = 1;
     const LX_CLOCK_BOOTTIME: u32 = 7;
@@ -348,6 +354,11 @@ unsafe fn timerfdGettime(a: *mut syscall_args) -> i64 {
     return 0;
 }
 
+const MFD_NOEXEC_SEAL: u32 = 8;
+const MFD_EXEC: u32 = 16;
+const SEAL_SEAL: u32 = 1;
+const SEAL_EXEC: u32 = 32;
+
 /// memfd_create: an anonymous memory-backed file (a ramfs regular file with no name). See
 /// docs/audit/next-subsystem-memfd.md.
 ///
@@ -355,8 +366,8 @@ unsafe fn timerfdGettime(a: *mut syscall_args) -> i64 {
 @export("lx_memfd_create")
 unsafe fn memfdCreate(a: *mut syscall_args) -> i64 {
     let flags = argU32(a, 1);
-    if ((flags & (LX_MFD_CLOEXEC ^ NOT)) != 0) {
-        return -EINVAL as i64; // MFD_ALLOW_SEALING / MFD_HUGETLB unsupported
+    if (flags > 31 || (flags & LX_MFD_HUGETLB) != 0 || (flags & (MFD_EXEC | MFD_NOEXEC_SEAL)) > MFD_EXEC) {
+        return -EINVAL as i64; // there are no huge pages; and one or the other
     }
     // The name is advisory (Linux uses it only for /proc/self/fd and accounting): validate that it is a readable,
     // bounded string, then ignore it. Linux caps it at 249 bytes and returns -EINVAL for a longer one, so a 250-byte
@@ -370,10 +381,14 @@ unsafe fn memfdCreate(a: *mut syscall_args) -> i64 {
         return -EINVAL as i64; // too long (> 249), as Linux reports it
     }
     var vn = 0 as *mut vnode;
-    rc = ramfs_anon_reg(0o600, borrow mut vn as *mut *mut vnode);
+    let program = (flags & MFD_NOEXEC_SEAL) == 0;
+    rc = ramfs_anon_reg(if (program) 0o777 else 0o666, borrow mut vn as *mut *mut vnode);
     if (rc != 0) {
         return rc as i64;
     }
+    let fresh = Ptr.toBorrowMut(vn);
+    fresh.flags = fresh.flags | VNODE_SEALED | (if (!program) SEAL_EXEC
+        else if ((flags & LX_MFD_ALLOW_SEALING) != 0) 0 else SEAL_SEAL) << VNODE_SEALS;
     var f = 0 as *mut file;
     rc = vfs_open_vnode(vn, COSMO_O_RDWR, borrow mut f as *mut *mut file); // consumes vn's reference
     if (rc != 0) {

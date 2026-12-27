@@ -43,6 +43,7 @@ extern "C" {
         flags: u32;
     }
     struct vnode {
+        flags: u32;
         obj: kobject;
         mnt: *mut mount;
         @cname("type") kind: u32;
@@ -133,7 +134,10 @@ extern "C" {
     const EAGAIN: i32 = 11;
     const ENOMEM: i32 = 12;
     const ENOTDIR: i32 = 20;
+    const EPERM: i32 = 1;
     const EINVAL: i32 = 22;
+    const VNODE_SEALS: u32 = 8;
+    const VNODE_SEAL_WRITE: u32 = 6144;
     const ENOSPC: i32 = 28;
     const ETIMEDOUT: i32 = 110;
     const MOUNT_RDONLY: u32 = 1;
@@ -166,6 +170,7 @@ extern "C" {
     fn notify_file(vn: *mut vnode, mask: u32);
     fn notify_gone(vn: *mut vnode);
 }
+const SEAL_GROW: u32 = 4; // F_SEAL_*
 const NOTIFY_ACCESS: u32 = 0x1;
 const NOTIFY_MODIFY: u32 = 0x2;
 const NOTIFY_CLOSE_WRITE: u32 = 0x8;
@@ -1096,6 +1101,12 @@ unsafe fn pwriteHeld(f: *mut file, buf: *void, len: usize, off: u64) -> i64 {
     if (textBusyLocked(vn)) {
         mutex_unlock(lockOf(vn));
         return -ETXTBSY as i64;
+    }
+    let seals = Ptr.toBorrow(vn as *vnode).flags & (VNODE_SEAL_WRITE | (SEAL_GROW << VNODE_SEALS));
+    let end = off.saturatingAdd(len as u64);
+    if (seals != 0 && ((seals & VNODE_SEAL_WRITE) != 0 || end > Ptr.toBorrow(vn as *vnode).size)) {
+        mutex_unlock(lockOf(vn));
+        return -EPERM as i64; // a memfd's promise (vfs_dir.cee)
     }
     var n = pagecache_write(vn, off, buf, len);
     if (n == -ENOSPC as i64 && !Ptr.toBorrow(ops).sync.isNull()) {

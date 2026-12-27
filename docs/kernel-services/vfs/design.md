@@ -472,7 +472,8 @@ in; without them it can only be read.
 - **What is taken away and is in a lower layer** leaves a whiteout in the
   topmost: a symbolic link to a text that no program would write. A walk does
   not follow one, and opening one is `-ENXIO`, so in the layer itself it is a
-  thing of its own as Linux's device 0:0 is.
+  thing of its own as Linux's device 0:0 is. Linux programs make it as that
+  device and see it as one (`lxdir.cee`, `lxstat.cee`).
 - **A directory made where a lower layer has something** is opaque
   (`VNODE_OPAQUE`): nothing is shown through it. The mark is kept with the
   directory, by the file systems that can (`keeps_opaque`: ramfs and cosmofs,

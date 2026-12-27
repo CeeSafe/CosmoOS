@@ -64,6 +64,9 @@ extern "C" {
     }
     struct vm_file_map {
         text: bool;
+        @cname("shared")
+        isShared: bool;
+        maxprot: u32;
         link: list_node;
     }
     struct pagecache_stats {
@@ -109,6 +112,7 @@ extern "C" {
     /// lockdep.h: whether this thread holds `lock`, in a lockdep build only.
     @cfg("CONFIG_LOCKDEP")
     fn lockdep_is_held(lock: *void, kind: u32) -> bool;
+    const VM_PROT_WRITE: u32 = 2;
     const LOCKDEP_KIND_MUTEX: u32 = 1;
     /// faultinject.h's readpage failure, for any miss (a hole on ramfs included), so the SIGBUS proof needs no disk.
     enum fi_kind: u32;
@@ -729,6 +733,22 @@ unsafe fn textBusy(vn: *mut vnode) -> bool {
             return true;
         }
         node = List.next(head as *list_node, node);
+    }
+    return false;
+}
+
+/// Whether somebody has a mapping of `vn` that writes, or could be made to, go to the file.
+/// Safety: `vn` is live and its cache's lock held.
+@export("pagecache_map_writes")
+unsafe fn mapWrites(vn: *mut vnode) -> bool {
+    let head = mappingsOf(pcOf(vn)) as *list_node;
+    var node = List.first(head);
+    while (!node.isNull()) {
+        let m = Ptr.toBorrow(mapOfLink(node) as *vm_file_map);
+        if (m.isShared && (m.maxprot & VM_PROT_WRITE) != 0) {
+            return true;
+        }
+        node = List.next(head, node);
     }
     return false;
 }

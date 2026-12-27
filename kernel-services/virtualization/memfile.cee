@@ -27,6 +27,7 @@ extern "C" {
         @cname("type")
         kind: u32;
         guest_maps: u32;
+        flags: u32;
         lock: mutex;
     }
     struct file {
@@ -36,6 +37,8 @@ extern "C" {
     struct page;
     const MOUNT_CACHE_IS_STORE: u32 = 2;
     const VNODE_REG: u32 = 1;
+    @cvalue("VNODE_SEAL_WRITE")
+    const VNODE_SEAL_WRITE: u32 = 6144;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     @cvalue("HANDLE_RIGHT_VM_MAP")
@@ -62,16 +65,20 @@ const PAGE_SIZE: u64 = 4096;
 unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn).lock as *mut mutex;
 
 /// A region takes the file: one more region holding it (no truncate while any does, vfs_dir.cee and vfs_walk.cee),
-/// and a reference. Under the vnode's lock, which a truncate holds while it asks, so none is between the two.
+/// and a reference. Under the vnode's lock, which a truncate holds while it asks, so none is between the two; and so
+/// does who seals the file (vfs_add_seals): false for one that nothing may write any more, which a guest would.
 /// Safety: `vn` is a live vnode the caller holds a reference to.
 @export("vm_file_hold")
 unsafe fn hold(vn: *mut vnode) -> bool {
     mutex_lock(lockOf(vn));
     let v = Ptr.toBorrowMut(vn);
-    v.guest_maps = v.guest_maps.saturatingAdd(1);
+    let may = (v.flags & VNODE_SEAL_WRITE) == 0;
+    if (may) {
+        v.guest_maps = v.guest_maps.saturatingAdd(1);
+        kobject_get(vn as *mut kobject);
+    }
     mutex_unlock(lockOf(vn));
-    kobject_get(vn as *mut kobject);
-    return true;
+    return may;
 }
 
 /// The region is gone: one fewer, and its reference.

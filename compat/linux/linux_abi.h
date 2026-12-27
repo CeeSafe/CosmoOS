@@ -540,7 +540,7 @@ struct lx_signalfd_siginfo {
 _Static_assert(sizeof(struct lx_signalfd_siginfo) == 128, "signalfd_siginfo is 128 bytes");
 
 /* memfd_create flags (MFD_*): their own small bitset, not the O_* bits.
- * Only MFD_CLOEXEC is supported; sealing and hugepages are out of scope. */
+ * lxfd.cee has the two later ones. There are no huge pages. */
 #define LX_MFD_CLOEXEC       0x0001u
 #define LX_MFD_ALLOW_SEALING 0x0002u
 #define LX_MFD_HUGETLB       0x0004u
