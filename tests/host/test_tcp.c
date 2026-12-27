@@ -57,8 +57,10 @@
  * allow (2026-12-23) it was 0x3799ad4bcf171c0b: a SYN carries two options
  * more, a connection starts with ten segments, and data beyond a hole is
  * reported and kept in the receive buffer. Until an ICMP error about its
- * SYN ended an open it was 0x12b12d15393ea768. */
-#define TCP_DIGEST 0x3ea8b8847c6ce105ull
+ * SYN ended an open it was 0x12b12d15393ea768, and until timestamps
+ * (2026-12-25), which each side's SYN offers and every segment then
+ * carries, 0x3ea8b8847c6ce105. */
+#define TCP_DIGEST 0x18e2aa0aad4fd8e6ull
 #define HISTORIES 4u
 #define OPS 1500u
 #define SEED 0xC05F5FA2026B001Cull
@@ -252,6 +254,14 @@ static void some_options(uint8_t *opts, uint8_t *len)
     if (next() % 8 == 0) {
         opts[(*len)++] = 4;
         opts[(*len)++] = 2;
+    }
+    if (next() % 3 == 0) {   /* timestamps, half of them from around the stack's own clock */
+        opts[(*len)++] = 8;
+        opts[(*len)++] = 10;
+        for (unsigned k = 0; k < 2; k++) {
+            np_put32(opts + *len, (uint32_t)(next() % 2 ? fz_now() / 1000000 : next()));
+            *len = (uint8_t)(*len + 4);
+        }
     }
     if (next() % 16 == 0) {
         opts[(*len)++] = 99;
@@ -899,6 +909,331 @@ static void test_unreachable(void)
     g_benching = false;
 }
 
+/* The timestamps and the blocks of the host's last segment to peer 0's port: how many blocks, or -1 without timestamps. */
+static int stamps(uint16_t port, uint32_t *val, uint32_t *ecr, uint32_t *ack)
+{
+    uint32_t seq;
+    uint8_t flags;
+    EXPECT(last_to(0, port, &seq, ack, &flags));
+    const uint8_t *t = g_last_tx + NP_ETH + (g_last_tx[NP_ETH] & 0xf) * 4u;
+    unsigned hlen = (unsigned)(t[12] >> 4) * 4u;
+    int stamped = -1, blocks = 0;
+    *val = *ecr = 0;
+    for (unsigned i = 20; i < hlen && t[i] != 0; i += t[i] == 1 ? 1 : t[i + 1]) {
+        if (t[i] == 8) {
+            EXPECT(t[i + 1] == 10 && i + 10 <= hlen);
+            *val = np_get32(t + i + 2);
+            *ecr = np_get32(t + i + 6);
+            stamped = 0;
+        }
+        if (t[i] == 5)
+            blocks = (t[i + 1] - 2) / 8;
+        EXPECT(t[i] == 1 || t[i + 1] >= 2);
+    }
+    return stamped < 0 ? -1 : blocks;
+}
+
+/* A segment of peer 0's with timestamps, and behind them `more`, `n` bytes of other options. */
+static void stamped(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t val, uint32_t ecr,
+                    const uint8_t *more, uint8_t n, uint16_t len)
+{
+    static const uint8_t data[1448];
+    uint8_t opts[40] = { 1, 1, 8, 10 };
+    np_put32(opts + 4, val);
+    np_put32(opts + 8, ecr);
+    if (n != 0)
+        memcpy(opts + 12, more, n);
+    segment(0, sport, dport, seq, ack, flags, 65535, opts, (uint8_t)(12 + n), data, len, false);
+}
+
+static bool seqless(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+
+static void wait_ms(unsigned ms)
+{
+    fz_clock_advance(ms * 1000000ull);
+    fz_run_work();
+}
+
+static uint64_t old_stamps(void)
+{
+    struct tcp_stats st;
+    tcp_get_stats(&st);
+    return st.old_stamps;
+}
+
+/* RFC 7323's timestamps, from the SYN on: what the host's clock says, which of the peer's it echoes, what an old one
+ * does, and how much smaller they make a segment. */
+static void test_stamps(void)
+{
+    static const uint8_t sack_scale[] = { 1, 1, 4, 2, 1, 3, 3, 7 }, mss[] = { 2, 4, 0x05, 0xb4 };
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    g_benching = true;   /* the digest is not this test's */
+    fz_clock_advance(3600ull * 1000000000);   /* what the digest's histories said of the way's packet size is forgotten */
+    setup(0);
+    uint32_t seq, ack, val, ecr, first;
+    uint8_t flags;
+
+    /* The host opens. */
+    struct conn *c = opening(peer_ip(0));
+    uint16_t port = c->host_port;
+    EXPECT(stamps(7000, &first, &ecr, &ack) == 0 && ecr == 0);
+    EXPECT(last_to(0, 7000, &seq, &ack, &flags) && flags == TH_SYN);
+    wait_ms(30);
+    uint32_t us = seq + 1, peer = 1001;
+    stamped(7000, port, 1000, us, TH_SYN | TH_ACK, 5000, first, sack_scale, sizeof(sack_scale), 0);
+    EXPECT(tcp_state_of(c->pcb) == TCP_ESTABLISHED && c->pcb->mss == 1448);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && val == first + 30 && ecr == 5000 && ack == peer);
+    /* Two segments before the acknowledgement: it echoes the first. */
+    stamped(7000, port, peer, us, TH_ACK, 5020, val, NULL, 0, 100);
+    stamped(7000, port, peer + 100, us, TH_ACK, 5021, val, NULL, 0, 100);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && ecr == 5020 && ack == peer + 200);
+    /* A hole: what is beyond it is not echoed; what fills it is. Three blocks have room beside the timestamps. */
+    for (unsigned k = 0; k < 5; k++) {
+        stamped(7000, port, peer + 400 + 200 * k, us, TH_ACK, 5030 + k, val, NULL, 0, 100);
+        EXPECT(stamps(7000, &val, &ecr, &ack) == (int)(k < 3 ? k + 1 : 3) && ecr == 5020 && ack == peer + 200);
+    }
+    stamped(7000, port, peer + 200, us, TH_ACK, 5040, val, NULL, 0, 1000);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && ecr == 5040 && ack == peer + 1300);
+    peer += 1300;
+    /* A segment from before: acknowledged, and not taken. Nor is its word on what has arrived. A reset is. */
+    uint64_t old = old_stamps();
+    stamped(7000, port, peer, us, TH_ACK, 5039, val, NULL, 0, 100);
+    EXPECT(old_stamps() == old + 1 && c->pcb->rcv_nxt == peer);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && ecr == 5040 && ack == peer);
+    EXPECT(tcp_send(c->pcb, g_buf, 100) == 100);
+    fz_run_work();
+    stamped(7000, port, peer, us + 100, TH_ACK, 5039, val, NULL, 0, 0);
+    EXPECT(old_stamps() == old + 2 && c->pcb->snd_una == us);
+    stamped(7000, port, peer, us + 100, TH_ACK, 5041, val, NULL, 0, 0);
+    EXPECT(old_stamps() == old + 2 && c->pcb->snd_una == us + 100);
+    us += 100;
+    /* One without timestamps is taken, and changes no echo. */
+    segment(0, 7000, port, peer, us, TH_ACK, 65535, NULL, 0, g_buf, 100, false);
+    wait_ms(50);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && ecr == 5041 && ack == peer + 100);
+    peer += 100;
+    /* The peer's clock passes its end; half of its circle later is before. */
+    stamped(7000, port, peer, us, TH_ACK, 5041u + 0x7fffffffu, val, NULL, 0, 100);
+    stamped(7000, port, peer + 100, us, TH_ACK, 0xfffffff0, val, NULL, 0, 100);
+    stamped(7000, port, peer + 200, us, TH_ACK, 16, val, NULL, 0, 100);
+    wait_ms(50);
+    EXPECT(old_stamps() == old + 2 && c->pcb->rcv_nxt == peer + 300 && c->pcb->ts_recent == 16);
+    peer += 300;
+    stamped(7000, port, peer, us, TH_ACK, 16u + 0x80000000u, val, NULL, 0, 100);
+    EXPECT(old_stamps() == old + 3 && c->pcb->rcv_nxt == peer);
+    /* After 24 days of silence its clock may have gone round: any value is new. */
+    fz_clock_advance(24ull * 86400 * 1000000000 - 50000000ull);
+    stamped(7000, port, peer, us, TH_ACK, 15, val, NULL, 0, 100);
+    EXPECT(old_stamps() == old + 4 && c->pcb->rcv_nxt == peer);
+    fz_clock_advance(1);
+    stamped(7000, port, peer, us, TH_ACK, 15, val, NULL, 0, 100);
+    wait_ms(50);
+    EXPECT(old_stamps() == old + 4 && c->pcb->rcv_nxt == peer + 100 && c->pcb->ts_recent == 15);
+    peer += 100;
+    stamped(7000, port, peer, us, TH_RST | TH_ACK, 3, val, NULL, 0, 0);
+    EXPECT(tcp_state_of(c->pcb) == TCP_CLOSED && c->pcb->error == -ECONNRESET);
+    tcp_close(c->pcb);
+    c->pcb = NULL;
+    uint8_t f[128];   /* who the peer is has long been forgotten */
+    deliver(f, np_frame_arp(f, eth_broadcast, k_peer_mac[0], 1, k_peer_mac[0], peer_ip(0), eth_broadcast, IP0));
+
+    /* A peer that has none: neither has the host from there on, and a segment is a whole one. */
+    c = opening(peer_ip(0));
+    EXPECT(last_to(0, 7000, &seq, &ack, &flags));
+    segment(0, 7000, c->host_port, 1000, seq + 1, TH_SYN | TH_ACK, 65535, mss, 4, NULL, 0, false);
+    EXPECT(tcp_state_of(c->pcb) == TCP_ESTABLISHED && c->pcb->mss == 1460);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == -1);
+    stamped(7000, c->host_port, 1001, seq + 1, TH_ACK, 77, 0, NULL, 0, 100);
+    stamped(7000, c->host_port, 1101, seq + 1, TH_ACK, 76, 0, NULL, 0, 100);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == -1 && ack == 1201);
+
+    /* The peer opens; its SYN comes twice, and the answer echoes the one it answers. */
+    stamped(41000, 80, 2000, 0, TH_SYN, 900, 0, mss, 4, 0);
+    EXPECT(stamps(41000, &first, &ecr, &ack) == 0 && ecr == 900 && ack == 2001);
+    wait_ms(1000);
+    stamped(41000, 80, 2000, 0, TH_SYN, 1900, 0, mss, 4, 0);
+    EXPECT(stamps(41000, &val, &ecr, &ack) == 0 && val == first + 1000 && ecr == 1900);
+    EXPECT(last_to(0, 41000, &seq, &ack, &flags) && flags == (TH_SYN | TH_ACK));
+    wait_ms(7);
+    stamped(41000, 80, 2001, seq + 1, TH_ACK, 1907, val, NULL, 0, 0);
+    struct conn *d = free_conn();
+    memset(&d->sock, 0, sizeof(d->sock));
+    kobject_init(&d->sock.obj, &g_sock_type);
+    struct tcp_pcb *child = tcp_accept(g_listener, &d->sock);
+    EXPECT(child != NULL && child->mss == 1448);
+    if (child != NULL) {
+        own(d, child);
+        EXPECT(tcp_send(child, g_buf, 10) == 10);
+        fz_run_work();
+        EXPECT(stamps(41000, &val, &ecr, &ack) == 0 && val == first + 1007 && ecr == 1907);
+    }
+    /* A listener's answer to a SYN without them has none. */
+    segment(0, 41001, 80, 2000, 0, TH_SYN, 65535, mss, 4, NULL, 0, false);
+    EXPECT(stamps(41001, &val, &ecr, &ack) == -1);
+
+    /* The same two ends again: the clock goes on, so that a peer that remembers the last connection finds this one's
+     * SYN newer. Other ends have another clock. */
+    uint32_t at[3];
+    for (unsigned i = 0; i < 3; i++) {
+        struct tcp_pcb *p = tcp_pcb_new(COSMO_AF_INET);
+        struct netaddr a = { .family = COSMO_AF_INET, .port = 45000 };
+        EXPECT(tcp_bind(p, &a) == 0);
+        a.port = (uint16_t)(7001 + i / 2);
+        a.v4 = peer_ip(0);
+        EXPECT(tcp_connect(p, &a) == 0);
+        EXPECT(stamps(a.port, &at[i], &ecr, &ack) == 0 && ecr == 0);
+        tcp_close(p);
+        wait_ms(250);
+    }
+    EXPECT(at[1] == at[0] + 250 && at[2] != at[0] + 500);
+    teardown(baseline);
+    g_benching = false;
+}
+
+/* What was sent again and had only been late: the echo of the first sending says so, and the window is as it was. The
+ * echo of the second says that the first was lost. */
+static void test_late(void)
+{
+    static const uint8_t mss[] = { 2, 4, 0x05, 0xb4, 1, 1, 4, 2 };
+    static uint8_t data[14480];
+    g_rng = SEED;
+    fz_net_init();
+    size_t baseline = fz_allocs_live();
+    g_benching = true;
+    fz_clock_advance(3600ull * 1000000000);
+    setup(0);
+    uint32_t seq, ack, val, ecr, them = 5001;
+    uint8_t flags;
+    /* The first SYN is lost: the second's echo is the first round trip measured. */
+    struct conn *c = opening(peer_ip(0));
+    struct tcp_pcb *p = c->pcb;
+    uint16_t port = c->host_port;
+    wait_ms(1001);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0 && p->retransmits == 1);
+    EXPECT(last_to(0, 7000, &seq, &ack, &flags) && flags == TH_SYN);
+    wait_ms(40);
+    stamped(7000, port, 1000, seq + 1, TH_SYN | TH_ACK, 5000, val, mss, sizeof(mss), 0);
+    EXPECT(tcp_state_of(p) == TCP_ESTABLISHED && p->srtt_ns == 40000000 && p->rto_ns == TCP_RTO_MIN_NS);
+
+    for (unsigned lost = 0; lost < 2; lost++) {
+        /* The timer runs with ten segments out. */
+        uint32_t cwnd = p->cwnd, ssthresh = p->ssthresh, una = p->snd_una;
+        EXPECT(tcp_send(p, data, 14480) == 14480);
+        fz_run_work();
+        EXPECT(p->snd_max == una + 14480 && stamps(7000, &val, &ecr, &ack) == 0);
+        uint32_t first = val;
+        uint64_t segments = p->segs_out;
+        wait_ms((unsigned)(p->rto_ns / 1000000) + 1);
+        EXPECT(p->cwnd == 1448 && p->rexmit_count == 1 && stamps(7000, &val, &ecr, &ack) == 0 && val > first);
+        if (!lost) {   /* and again: the window is the one before both */
+            first = val - 1;
+            wait_ms((unsigned)(p->rto_ns / 1000000) + 1);
+            EXPECT(p->rexmit_count == 2 && p->ssthresh == 7240);
+        }
+        stamped(7000, port, 1001, una + 2896, TH_ACK, them++, lost ? val : first, NULL, 0, 0);
+        if (lost) {
+            EXPECT(p->cwnd <= 3 * 1448 && p->ssthresh == 7240 && seqless(p->snd_nxt, p->snd_max));
+        } else {
+            EXPECT(p->cwnd >= cwnd && p->ssthresh == ssthresh && p->snd_nxt == p->snd_max);
+            EXPECT(p->segs_out == segments + 2);   /* nothing but what the timer sent */
+        }
+        EXPECT(p->rexmit_count == 0 && stamps(7000, &val, &ecr, &ack) == 0);
+        /* It is the first acknowledgement that says which. */
+        stamped(7000, port, 1001, una + 14480, TH_ACK, them++, first, NULL, 0, 0);
+        EXPECT(p->snd_una == p->snd_max && (!lost || p->ssthresh == 7240));
+        EXPECT(tcp_send(p, data, 100) == 100);   /* past what the timeout went back over */
+        fz_run_work();
+        stamped(7000, port, 1001, p->snd_max, TH_ACK, them++, val, NULL, 0, 0);
+
+        /* The second segment on have arrived, and tell of a hole at the first. */
+        cwnd = p->cwnd;
+        ssthresh = p->ssthresh;
+        una = p->snd_una;
+        uint64_t again = p->retransmits;
+        wait_ms(5);
+        EXPECT(tcp_send(p, data, 7240) == 7240);
+        fz_run_work();
+        if (p->snd_max != una + 7240) {   /* the smaller window's */
+            stamped(7000, port, 1001, p->snd_max, TH_ACK, them++, first, NULL, 0, 0);
+            stamped(7000, port, 1001, p->snd_max, TH_ACK, them++, first, NULL, 0, 0);
+            una = p->snd_una;
+            cwnd = p->cwnd;
+            EXPECT(tcp_send(p, data, 7240) == 7240);
+            fz_run_work();
+        }
+        uint8_t sack[12] = { 1, 1, 5, 10 };
+        np_put32(sack + 4, una + 1448);
+        np_put32(sack + 8, una + 7240);
+        wait_ms(20);
+        stamped(7000, port, 1001, una, TH_ACK, them++, first, sack, sizeof(sack), 0);
+        EXPECT(p->loss.recovering && p->retransmits == again + 1 && p->cwnd < cwnd);
+        EXPECT(stamps(7000, &val, &ecr, &ack) == 0);
+        stamped(7000, port, 1001, una + 7240, TH_ACK, them++, lost ? val : val - 1, NULL, 0, 0);
+        EXPECT(!p->loss.recovering && p->snd_una == p->snd_max);
+        if (lost)
+            EXPECT(p->cwnd == p->ssthresh && p->cwnd < cwnd);
+        else
+            EXPECT(p->cwnd >= cwnd && p->ssthresh == ssthresh);
+    }
+
+    /* Lost, and lost again when it was sent again: the timer runs in the recovery, and what answers then answers nothing
+     * that was only late. Nor is it that when a router says that the segments were too large: they go again. */
+    for (unsigned large = 0; large < 2; large++) {
+        for (unsigned k = 0; k < 60 && (k == 0 || p->cwnd < 7240); k++) {
+            EXPECT(tcp_send(p, data, 7240) == 7240);
+            fz_run_work();
+            for (unsigned i = 0; i < 8 && p->snd_una != p->snd_max; i++)
+                stamped(7000, port, 1001, p->snd_max, TH_ACK, them++, val, NULL, 0, 0);
+        }
+        uint32_t una = p->snd_una, cwnd = p->cwnd;
+        EXPECT(cwnd >= 7240);
+        EXPECT(tcp_send(p, data, 7240) == 7240);
+        fz_run_work();
+        uint32_t out = p->snd_max - una;
+        uint8_t sack[12] = { 1, 1, 5, 10 };
+        np_put32(sack + 4, una + 1448);
+        np_put32(sack + 8, p->snd_max);
+        EXPECT(out > 1448 && stamps(7000, &val, &ecr, &ack) == 0);
+        uint32_t first = val;
+        wait_ms(20);
+        if (large == 0) {
+            for (unsigned k = 0; k < 3; k++)
+                stamped(7000, port, 1001, una, TH_ACK, them++, first, sack, sizeof(sack), 0);
+            EXPECT(p->loss.recovering);
+        }
+        wait_ms((unsigned)(p->rto_ns / 1000000) + 1);
+        EXPECT(!p->loss.recovering && p->rexmit_count == 1);
+        if (large) {
+            EXPECT(tcp_pmtu_notify(0, &p->local, &p->remote, una, 1000) && p->mss == 948);
+            EXPECT(p->snd_nxt - una == 948);
+        }
+        stamped(7000, port, 1001, una + 948, TH_ACK, them++, first, NULL, 0, 0);
+        EXPECT(seqless(p->snd_nxt, p->snd_max) && p->cwnd < cwnd);
+        for (unsigned k = 0; k < 12 && p->snd_una != p->snd_max; k++)
+            stamped(7000, port, 1001, p->snd_nxt, TH_ACK, them++, first, NULL, 0, 0);
+        EXPECT(p->snd_una == p->snd_max);
+    }
+
+    /* The end, sent again though it had arrived: the peer's word on it counts, and it does not go a third time. */
+    uint32_t una = p->snd_una;
+    EXPECT(tcp_send(p, data, 2000) == 2000 && tcp_shutdown_write(p) == 0);
+    fz_run_work();
+    EXPECT(p->snd_max == una + 2001 && p->fin_sent);
+    wait_ms((unsigned)(p->rto_ns / 1000000) + 1);
+    EXPECT(!p->fin_sent && p->snd_nxt == una + 948);
+    EXPECT(stamps(7000, &val, &ecr, &ack) == 0);
+    stamped(7000, port, 1001, una + 948, TH_ACK, them++, val - 1, NULL, 0, 0);
+    EXPECT(p->fin_sent && p->snd_nxt == p->snd_max);   /* it was only late */
+    wait_ms((unsigned)(p->rto_ns / 1000000) + 1);
+    EXPECT(!p->fin_sent && p->snd_nxt == una + 1896);
+    stamped(7000, port, 1001, una + 2001, TH_ACK, them++, val, NULL, 0, 0);
+    EXPECT(tcp_state_of(p) == TCP_FIN_WAIT_2 && p->snd_max == una + 2001 && p->snd_nxt == p->snd_max && tcp_all_acked(p));
+    teardown(baseline);
+    g_benching = false;
+}
+
 /* TCP_BENCH=1: the median of nine runs of 20,000 rounds on one established connection -- an in-order 1,400-byte
  * segment from the peer and the host's read of it; the host's 1,400-byte send and the peer's ACK of it. Through the
  * whole host stack, as the C's was. */
@@ -996,6 +1331,8 @@ static const struct host_test tests[] = {
     { "tcp digest", test_digest },
     { "tcp to a guest", test_guest },
     { "tcp unreachable", test_unreachable },
+    { "tcp timestamps", test_stamps },
+    { "tcp late, not lost", test_late },
 };
 
 int main(void)

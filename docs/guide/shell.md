@@ -215,7 +215,7 @@ file is played by writing it to `/dev/dsp`:
 cosmo$ cat song.wav > /dev/dsp
 ```
 
-It takes files of 8 or 16 bits, one channel or two, and one program at a time.
+It takes files of 8 or 16 bits, one channel or two, and up to eight programs play at once.
 Without a sound card, or with another kind, the answer is `No such device`.
 
 Linux programs play through ALSA, as most do now, or through the older Open

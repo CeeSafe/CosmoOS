@@ -66,6 +66,7 @@ static unsigned g_nsky;
 static const struct link *g_link;
 static uint64_t g_wire_free[2];
 static uint64_t g_seen, g_lost, g_rng;
+static uint64_t g_detour_at, g_detour_ns;   /* from this data segment on (0: never), every frame takes so much longer */
 
 static struct fz_netif g_if;
 
@@ -121,6 +122,8 @@ static void on_frame(struct fz_netif *f, const uint8_t *frame, uint32_t len)
     }
     g_wire_free[dir] = start + wire;
     uint64_t at = start + wire + g_link->delay_ns;
+    if (g_detour_at != 0 && g_seen >= g_detour_at)
+        at += g_detour_ns;
     if (data != 0) {
         g_seen++;
         if ((g_link->lose != 0 && next() % g_link->lose == 0) ||
@@ -264,7 +267,7 @@ static void run(const struct link *l)
         for (int64_t i = 0; i < seen; i++)
             wrong += got[i] != byte_at(taken + (uint64_t)i);
         EXPECT(seen == (int64_t)(tcp_recv_avail(server) < 100 ? tcp_recv_avail(server) : 100));
-        EXPECT(over == (seen == 0 && taken == l->bytes));
+        EXPECT(over == (seen == 0 && server->fin_rcvd) && (!over || taken == l->bytes));
         for (;;) {
             uint64_t may = l->reader_rate == 0 ? sizeof(got) : (fz_now() - t0) * l->reader_rate / 1000000000ull - taken;
             if (may == 0)
@@ -333,7 +336,7 @@ static void test_losses(void)
         { "one in 1000 lost, 40 ms", MBIT(100), 20 * MS, 1000, 1000, 0, 0, 0, false, 20 * MB, 0, 1 * MB, 2, 0, 0 },
         { "one in 100 lost, 10 ms", MBIT(100), 5 * MS, 1000, 100, 0, 0, 0, false, 10 * MB, 0, 1 * MB, 20, 0, 0 },
         { "20 in a row lost, 40 ms", MBIT(100), 20 * MS, 1000, 0, 5000, 20, 0, false, 20 * MB, 0, 4 * MB, 0, 0, 0 },
-        { "one in 100 is 3 ms late", MBIT(100), 5 * MS, 1000, 0, 0, 0, 100, false, 20 * MB, 0, 1500000, 0, 0, 0 },
+        { "one in 100 is 3 ms late", MBIT(100), 5 * MS, 1000, 0, 0, 0, 100, false, 20 * MB, 0, 8 * MB, 0, 0, 0 },
         /* The last 30 of 3,425 segments and their FIN: 20 lost, the FIN out already when the holes show. */
         { "20 of the last 30 lost", MBIT(100), 20 * MS, 1000, 0, 3396, 20, 0, false, 5 * MB, 0, 4 * MB, 0, 0, 0 },
         { "one in 20 lost, 2 ms", MBIT(100), 1 * MS, 1000, 20, 0, 0, 0, false, 2 * MB, 0, 100000, 200, 0, 0 },
@@ -346,11 +349,26 @@ static void test_plain(void)
 {
     static const struct link plain[] = {
         { "a peer without the options", MBIT(100), 20 * MS, 1000, 0, 0, 0, 0, true, 10 * MB, 0, 1500000, 0, 0, 0 },
-        { "and one in 1000 lost", MBIT(100), 5 * MS, 1000, 1000, 0, 0, 0, true, 10 * MB, 0, 1 * MB, 5, 0, 0 },
+        { "and one in 500 lost", MBIT(100), 5 * MS, 1000, 500, 0, 0, 0, true, 10 * MB, 0, 1 * MB, 5, 0, 0 },
         { "and 20 in a row lost", MBIT(100), 5 * MS, 1000, 0, 3000, 20, 0, true, 10 * MB, 0, 1 * MB, 5, 0, 0 },
     };
     for (unsigned i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
         run(&plain[i]);
+}
+
+/* The way becomes much longer than the retransmission timeout, as when a route changes to a satellite's: the timer runs
+ * before each acknowledgement comes, so all is sent twice, and what is sent twice can be timed by its echo alone. */
+static void test_detour(void)
+{
+    static const struct link detour[] = {
+        { "from 10 ms to 1 second", MBIT(100), 5 * MS, 4000, 0, 0, 0, 0, false, 10 * MB, 0, 250000, 1, 0, 0 },
+        { "and without the options", MBIT(100), 5 * MS, 4000, 0, 0, 0, 0, true, 2 * MB, 0, 80000, 3, 0, 0 },
+    };
+    g_detour_at = 1000;
+    g_detour_ns = 495 * MS;
+    run(&detour[0]);
+    run(&detour[1]);
+    g_detour_at = 0;
 }
 
 static void test_slow_reader(void)
@@ -491,6 +509,7 @@ static const struct host_test tests[] = {
     { "tcp-link-far", test_far },
     { "tcp-link-losses", test_losses },
     { "tcp-link-plain", test_plain },
+    { "tcp-link-detour", test_detour },
     { "tcp-link-slow-reader", test_slow_reader },
     { "tcp-link-mtu", test_mtu },
 };

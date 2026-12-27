@@ -284,6 +284,13 @@ static void test_tcp(void)
     EXPECT(netparse_tcp_sack(uneven, sizeof(uneven), w) == 0);
     EXPECT(netparse_tcp_sack(none, sizeof(none), w) == 0);
     EXPECT(netparse_tcp_sack(syn, sizeof(syn), w) == 0);
+
+    /* Timestamps: the sender's, and the one it echoes. */
+    static const uint8_t stamp[] = { 4, 2, 8, 10, 0xfe, 0xdc, 0xba, 0x98, 0, 0, 0, 7 }, brief[] = { 8, 9, 1, 2, 3, 4, 5, 6, 7 };
+    EXPECT(netparse_tcp_stamp(stamp, sizeof(stamp), w) && w[0] == 0xfedcba98u && w[1] == 7);
+    w[0] = 99;
+    EXPECT(!netparse_tcp_stamp(stamp, sizeof(stamp) - 1, w) && !netparse_tcp_stamp(brief, sizeof(brief), w));
+    EXPECT(!netparse_tcp_stamp(sack, sizeof(sack), w) && w[0] == 99);
 }
 
 /* A DHCP message: the BOOTP header, the cookie, then `opts` (n bytes). */

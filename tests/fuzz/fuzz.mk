@@ -33,7 +33,7 @@ endif
 # Leak detection where the sanitizer supports it (not on Darwin).
 FUZZ_ASAN_OPTIONS ?= $(if $(filter Darwin,$(shell uname -s)),detect_leaks=0,detect_leaks=1)
 
-FUZZ_COMMON := $(FUZZ_DRIVER) tests/host/harness.c tests/host/weak.c tests/host/shim_spinlock.c kernel/memory/buddy.c
+FUZZ_COMMON := $(FUZZ_DRIVER) tests/host/harness.c tests/host/shim_spinlock.c kernel/memory/buddy.c
 
 FUZZ_MODELF_SRCS  := tests/fuzz/fuzz_modelf.c kernel/module/modelf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)
 FUZZ_KERNEL_ELF_SRCS := tests/fuzz/fuzz_kernel_elf.c boot/uefi/elf.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c $(FUZZ_COMMON)

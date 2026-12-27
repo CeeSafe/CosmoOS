@@ -16,8 +16,9 @@ sides (Goertzel's filter, at the tones played). It requires:
      as loud as they were written, without a gap;
   c. one of 11025 Hz, mono, 8 bits, a rate the card does not have: its tone on
      both sides at the right pitch and for the right time;
-  d. while a program plays, another is told that the device is busy, and what
-     was written still plays after the program has ended;
+  d. two programs at once: a tone of a second on the left at 32000 Hz, which
+     the card then plays at, and one of half a second on the right that begins
+     and ends meanwhile, whose 48000 Hz are made to fit;
   e. a file that is no WAV file, plain samples: taken as 48000 Hz stereo;
   f. the same by a Linux program with the Open Sound System's requests
      (tests/linux/lxdsp.c), which sets the rate, the form and the channels;
@@ -97,13 +98,15 @@ def hear(path, tones):
 def runs(pieces):
     """The sounds, each of one tone from its beginning to a silence or to another tone: [(left tone, right tone, how
     many pieces, the quietest whole piece)]. The pieces that a sound begins and ends in are counted, and not
-    measured: they are partly silence, or partly the next sound."""
+    measured: they are partly silence, or partly the next sound. One piece alone is the end of a sound and the
+    beginning of the next, which the card, stopped in between, has put side by side."""
     out, now = [], []
     for piece in pieces + [((0, 0), (0, 0))]:
         tones = (piece[0][0], piece[1][0])
         if now and tones != now[0][0]:
             whole = now[1:-1] or now
-            out.append((*now[0][0], len(now), min(min(la, ra) for _, la, ra in whole)))
+            if len(now) > 1:
+                out.append((*now[0][0], len(now), min(a for _, la, ra in whole for a in (la, ra) if a)))
             now = []
         if tones != (0, 0):
             now.append((tones, piece[0][1], piece[1][1]))
@@ -135,7 +138,8 @@ def main():
     files = {
         "a.wav": wav(48000, 2, 16, stereo(tone(500, 48000, 48000), tone(1200, 48000, 48000))),
         "b.wav": wav(11025, 1, 8, bytes(128 + v // 256 for v in tone(700, 11025, 11025))),
-        "c.wav": wav(32000, 1, 16, b"".join(struct.pack("<h", v) for v in tone(900, 32000, 32000))),
+        "c.wav": wav(32000, 2, 16, stereo(tone(900, 32000, 32000), [0] * 32000)),
+        "e.wav": wav(48000, 2, 16, stereo([0] * 24000, tone(1300, 48000, 24000))),
         "d.raw": stereo(tone(1500, 48000, 24000), tone(1500, 48000, 24000)),
     }
     for name, data in files.items():
@@ -164,8 +168,8 @@ def main():
         b.run("sleep 1")
         need(b.status("cat /tmp/b.wav > /dev/dsp", "b"), r"^b=0$", "b.wav played")
         b.run("sleep 1")
-        out = b.status("cat /tmp/c.wav > /dev/dsp & sleep 0.2; cat /tmp/d.raw > /dev/dsp", "busy")
-        need(out, r"(?i)busy", "a second program told that the device is busy")
+        need(b.status("cat /tmp/c.wav > /dev/dsp & sleep 0.2; cat /tmp/e.wav > /dev/dsp", "two"), r"^two=0$",
+             "a second program that plays beside the first")
         b.run("sleep 2")
         need(b.status("cat /tmp/d.raw > /dev/dsp", "d"), r"^d=0$", "plain samples played")
         b.run("sleep 1")
@@ -185,18 +189,23 @@ def main():
         b.kill()
         srv.shutdown()
     try:
-        heard = runs(hear(record, (500, 700, 900, 1200, 1500, 1750, 2000, 2500, 3000)))
-        if len(heard) != 8:
-            raise Fail(f"heard {len(heard)} sounds, not 8: " +
+        heard = runs(hear(record, (500, 700, 900, 1200, 1300, 1500, 1750, 2000, 2500, 3000)))
+        if len(heard) != 10:
+            raise Fail(f"heard {len(heard)} sounds, not 10: " +
                        ", ".join(f"{l}/{r} Hz {n / 50:.2f} s" for l, r, n, _ in heard))
         expect("b. 48000 Hz stereo", heard[0], 500, 1200, 1.0, results)
         expect("c. 11025 Hz mono, 8 bits", heard[1], 700, 700, 1.0, results)
-        expect("d. 32000 Hz mono; another program was refused meanwhile", heard[2], 900, 900, 1.0, results)
-        expect("e. plain samples", heard[3], 1500, 1500, 0.5, results)
-        expect("f. a Linux program, OSS", heard[4], 2000, 2000, 0.5, results)
-        expect("g. a Linux program, ALSA", heard[5], 2500, 2500, 0.5, results)
-        expect("g. at half the volume", heard[6], 3000, 3000, 0.5, results, LOUD // 8)
-        expect("g. from the device's memory", heard[7], 1750, 1750, 0.5, results)
+        alone, both, after = heard[2:5]
+        expect("d. two programs, both", both, 900, 1300, 0.5, results)
+        expect("d. the first of them, in all", (900, 0, alone[2] + both[2] + after[2], min(alone[3], after[3])), 900, 0, 1.0,
+               results)
+        if alone[:2] != (900, 0) or after[:2] != (900, 0):
+            raise Fail(f"d. heard {alone} and {after} before and after the second program")
+        expect("e. plain samples", heard[5], 1500, 1500, 0.5, results)
+        expect("f. a Linux program, OSS", heard[6], 2000, 2000, 0.5, results)
+        expect("g. a Linux program, ALSA", heard[7], 2500, 2500, 0.5, results)
+        expect("g. at half the volume", heard[8], 3000, 3000, 0.5, results, LOUD // 8)
+        expect("g. from the device's memory", heard[9], 1750, 1750, 0.5, results)
     except Fail as e:
         for r in results:
             print(f"test-sound: {r}")

@@ -24,7 +24,7 @@ static void check(int ok, const char *what)
 #define STR(x) STR2(x)
 #define CHECK(c) check((c), #c " (line " STR(__LINE__) ")")
 
-enum { E_AGAIN = 11, E_BUSY = 16, E_INVAL = 22, E_NOTTY = 25, E_FAULT = 14 };
+enum { E_AGAIN = 11, E_INVAL = 22, E_NOTTY = 25, E_FAULT = 14 };
 enum { WRONLY = 1, NONBLOCK = 04000, OUT = 4 };
 #ifdef __x86_64__
 enum { NR_write_ = 1, NR_read_ = 0, NR_close_ = 3, NR_ioctl_ = 16, NR_ppoll_ = 271, NR_gettime_ = 228 };
@@ -73,7 +73,8 @@ static void requests(void)
     static char byte;
     long fd = open_it(WRONLY);
     CHECK(fd >= 0);
-    CHECK(open_it(WRONLY) == -E_BUSY);
+    long other = open_it(WRONLY);
+    CHECK(other >= 0 && sc1(NR_close_, other) == 0);
     CHECK(ask(fd, OSS_GETVERSION, 0) >= 0x030000);
     CHECK(ask(fd, DSP_GETFMTS, 0) == (FMT_U8 | FMT_S16_LE));
     CHECK(ask(fd, DSP_SETFMT, 0) == FMT_S16_LE);          /* asks */

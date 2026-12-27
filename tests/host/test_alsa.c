@@ -9,6 +9,7 @@
 #include "harness.h"
 
 #include <kernel/errno.h>
+#include <kernel/kmalloc.h>
 #include <kernel/log.h>
 #include <kernel/mutex.h>
 #include <kernel/percpu.h>
@@ -34,6 +35,7 @@ void alsa_dev_init(void);
 
 enum { RING = 65536, STEP = 4096, R44100 = 1 << 5, R48000 = 1 << 6, R96000 = 1 << 8 };
 static _Alignas(8) uint8_t g_ring[RING];
+static uint32_t g_length = RING;
 static uint32_t g_place, g_rate, g_starts;
 static bool g_on, g_there;
 static int g_refuses;             /* what the card says to a rate */
@@ -69,7 +71,7 @@ static void pass(uint32_t frames)
     for (uint32_t i = 0; i < frames && g_on; i++) {
         if (g_frames < sizeof(g_heard) / 4)
             memcpy(&g_heard[2 * g_frames++], g_ring + g_place, 4);
-        g_place = (g_place + 4) % RING;
+        g_place = (g_place + 4) % g_length;
         if (g_place % STEP == 0)
             dsp_moved();
     }
@@ -77,7 +79,7 @@ static void pass(uint32_t frames)
 
 static void plug(uint32_t rates)
 {
-    EXPECT(dsp_register(g_ring, g_ring, RING, STEP, rates, card_prepare, card_run, card_place));
+    EXPECT(dsp_register(g_ring, g_ring, g_length, STEP, rates, card_prepare, card_run, card_place));
     g_there = true;
 }
 static void unplug(void)
@@ -152,6 +154,9 @@ int64_t pagecache_read(struct vnode *vn, uint64_t off, void *buf, size_t len)
     }
     return (int64_t)len;
 }
+static int g_blocks;
+void *kmalloc(size_t size, unsigned flags) { EXPECT(size == g_length && flags == 0 && harness_locks_held() == 0); g_blocks++; return calloc(1, size); }
+void kfree(void *p) { EXPECT(harness_locks_held() == 0); g_blocks -= p != NULL; free(p); }
 static bool g_nonblock;
 bool file_nonblocking(const struct file *f) { (void)f; return g_nonblock; }
 int file_set_nonblock(struct file *f, int on) { (void)f; bool was = g_nonblock; if (on >= 0) g_nonblock = on != 0; return was; }
@@ -495,7 +500,6 @@ static void a_program_plays_to_the_end(void)
 {
     int64_t took;
     begin();
-    EXPECT(g_pcm->open(NULL, &g_file) == -EBUSY && g_dsp->open(NULL, &g_file) == -EBUSY);
     uint32_t v = 0;
     EXPECT(ask(PVERSION, &v) == 0 && v == 0x2000f && status().state == S_OPEN);
     EXPECT(ask(PREPARE, NULL) == -BADFD && put(g_samples, 1, &took) == -BADFD && ask(DRAIN, NULL) == -BADFD);
@@ -738,6 +742,91 @@ static int map(uint64_t off, uint64_t len, struct vnode **out)
 }
 
 static void sooner(void) { EXPECT(wrote(1000) == 1000); }
+/* Three programs, one of them the old way: each has its own counts and its own end, and what is heard is the sum. */
+static void ask_as(struct file *f, int req, void *arg) { EXPECT(g_pcm->ioctl(NULL, f, (uint32_t)req, ARG(arg)) == 0); }
+static void programs_beside_each_other(void)
+{
+    struct file one = g_file, two;
+    int64_t took;
+    begin();
+    set_up(16, 2, 44100, 1024, 4);
+    soft(1024, 4096, 4096);
+    EXPECT(put(g_samples, 4096, &took) == 0 && took == 4096 && status().state == S_RUNNING);
+    pass(1000);
+    one = g_file;
+
+    /* The second is offered the first one's rate alone. It is late, and the first goes on. */
+    EXPECT(g_pcm->open(NULL, &g_file) == 0);
+    struct table t = any();
+    EXPECT(ask(HW_REFINE, &t) == 0 && range(&t, RATE)[0] == 44100 && range(&t, RATE)[1] == 44100);
+    set_up(16, 2, 44100, 1024, 2);
+    soft(1024, 2048, 2048);
+    static int16_t loud[2 * 2048];
+    for (size_t i = 0; i < 4096; i++)
+        loud[i] = 20000;
+    EXPECT(put(loud, 2048, &took) == 0 && took == 2048 && status().state == S_RUNNING && status().hw == 0);
+    two = g_file;
+    pass(256);
+    EXPECT(status().hw == 0);           /* a quarter of a step lies between */
+    pass(1000);
+    EXPECT(status().hw == 1000 && status().appl == 2048);
+    g_file = one;
+    EXPECT(status().hw == 2256 && status().state == S_RUNNING);
+    pass(1048);
+    EXPECT(status().hw == 3304 && status().state == S_RUNNING);
+    g_file = two;
+    EXPECT(status().state == S_XRUN);
+    for (size_t i = 0; i < 3304; i++) {
+        int v = g_samples[2 * i] + (i >= 1256 && i < 1256 + 2048 ? 20000 : 0);
+        EXPECT(g_heard[2 * i] == (v > 32767 ? 32767 : v));
+    }
+
+    /* Another rate has to wait for the first to be gone. */
+    t = any();
+    set(&t, RATE, 48000, 48000);
+    EXPECT(ask(HW_REFINE, &t) == -EINVAL && ask(DROP, NULL) == 0);
+    g_file = one;
+    EXPECT(status().state == S_RUNNING && ask(DROP, NULL) == 0 && !g_on);
+    end();
+    g_file = two;
+    EXPECT(ask(HW_REFINE, &t) == 0 && ask(HW_FREE, NULL) == 0);
+    set_up(16, 2, 48000, 1024, 2);
+    struct file old;
+    EXPECT(g_dsp->open(NULL, &old) == 0 && g_dsp->write_file(NULL, &old, 0, loud, 4000) == 4000 && g_on);
+    pass(600);
+    EXPECT(status().state == S_PREPARED && status().hw == 0);
+    g_dsp->release(NULL, &old);
+    ask_as(&two, DROP, NULL);
+    pass(RING);
+    EXPECT(!g_on);
+    end();
+
+    /* Another card, whose ring is shorter, for a program that has not closed the first one. */
+    begin();
+    unplug();
+    EXPECT(g_blocks == 1);
+    g_length = RING / 2;
+    plug(R48000);
+    EXPECT(g_blocks == 0 && status().state == S_DISCONNECTED);
+    end();
+    begin();
+    set_up(16, 2, 48000, 1024, 7);
+    EXPECT(put(g_samples, 7168, &took) == 0 && ask(DRAIN, NULL) == 0 && memcmp(g_heard, g_samples, 7168 * 4) == 0);
+    end();
+    unplug();
+    g_length = RING;
+    plug(R44100 | R48000);
+
+    int opened = 0;
+    struct file many[9];
+    while (opened < 9 && g_pcm->open(NULL, &many[opened]) == 0)
+        opened++;
+    EXPECT(opened == 8 && g_pcm->open(NULL, &g_file) == -EBUSY && g_dsp->open(NULL, &g_file) == -EBUSY);
+    while (opened > 0)
+        g_pcm->release(NULL, &many[--opened]);
+    EXPECT(g_blocks == 0);
+}
+
 static void drop(void) { EXPECT(ask(DROP, NULL) == 0); }
 
 /* As alsa-lib's conversions play: they write their frames into the device's memory, and then say how many. */
@@ -852,7 +941,13 @@ static void the_card_says_what_it_is(void)
     EXPECT(control(PCM_NEXT, &dev) == 0 && dev == 0 && control(PCM_NEXT, &dev) == 0 && dev == -1);
     EXPECT(control(RAWMIDI_NEXT, &dev) == 0 && dev == -1);
     uint32_t info[72] = { 0 };
-    EXPECT(control(PCM_INFO, info) == 0 && info[50] == 1 && info[51] == 0 && strcmp((char *)&info[4], "cosmo") == 0);
+    EXPECT(control(PCM_INFO, info) == 0 && info[50] == 8 && info[51] == 7 && strcmp((char *)&info[4], "cosmo") == 0);
+    EXPECT(info[1] == 0 && strcmp((char *)&info[40], "subdevice #0") == 0);
+    info[1] = 7;
+    EXPECT(control(PCM_INFO, info) == 0 && info[1] == 7 && strcmp((char *)&info[40], "subdevice #7") == 0);
+    info[1] = 8;
+    EXPECT(control(PCM_INFO, info) == -ENXIO);
+    info[1] = 0;
     info[2] = 1;            /* to record */
     EXPECT(control(PCM_INFO, info) == -ENXIO);
 
@@ -1036,6 +1131,7 @@ static const struct host_test tests[] = {
     { "alsa what is left at the close is dropped", what_is_left_at_the_close_is_dropped },
     { "alsa the pointers by request", the_pointers_by_request },
     { "alsa frames in memory", frames_in_memory },
+    { "alsa programs beside each other", programs_beside_each_other },
     { "alsa the card is pulled out", the_card_is_pulled_out },
     { "alsa two threads at the same device", two_threads_at_the_same_device },
     { "alsa the card says what it is", the_card_says_what_it_is },

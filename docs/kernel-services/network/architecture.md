@@ -94,8 +94,8 @@ through handles.
   out-of-order reassembly, path MTU notifications, one lock per
   connection and a hashed pcb table; since 2026-12-23 window scaling,
   buffers that grow (`tcp_ring.cee`), selective acknowledgement and the
-  recovery it allows (`tcp_ranges.cee`). No timestamps, ECN or urgent
-  data.
+  recovery it allows (`tcp_ranges.cee`), since 2026-12-25 timestamps. No
+  ECN or urgent data.
 - **Sockets** (`kernel/socket.h`): `struct socket` as a kobject with the
   io type (read/write on connected sockets, readiness, non-blocking
   mode), the kernel API `ksock_*` used by both the system calls and the
