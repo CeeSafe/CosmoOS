@@ -1,13 +1,14 @@
-# Two tests that a busy host failed
+# Three tests that failed now and then
 
-2026-12-27, branch `timer-sync-wait`, on `main`. Backlog TEST-41 and TEST-42.
+2026-12-27, branch `timer-sync-wait`, on `main`. Backlog TEST-41, TEST-42 and TEST-43.
 
 ## Before and after
 
 Before: the self-test `timer-cancel-sync` could fail with `after.timer_sync_waits ==
 before.timer_sync_waits + 1`, though the cancel was right, and `waitqueue` with
 `!waitqueue_empty(&wt.wq)`, which then stopped the kernel. After: a busy host only makes the
-tests longer.
+tests longer. And a crash test of `make test-display` ended in another panic than its own once in
+some 170 boots; it ends in its own.
 
 ## `timer-cancel-sync`
 
@@ -34,6 +35,17 @@ test returned then, and its queue, on its stack, was gone when the first waiter 
 The test now goes on once the state of both says that they wait, after 5 s at the latest, and so after the wake that
 should change nothing. After the wake of one it waits until one has come through, and then sees that it was one.
 
+## The crash test with lockdep's lock held
+
+It failed once in CI, on a pull request that changes the loader, and `make test-display` didn't say which panic it had seen
+instead. One of some 170 boots here showed it: `no other CPU entered lockdep in 2 s`. The test pretends that a processor which
+doesn't exist holds the checker's own lock, waits until another one is seen waiting for it, and panics. It wrote
+the lock's word without looking. When a processor had the lock at that moment, it freed it a moment later, the
+pretended owner was gone, and nobody ever waited.
+
+The test takes the lock now, as anybody would. `make test-display` prints what the kernel said when it is another panic than the
+one it wants.
+
 Nothing that runs outside the tests has changed.
 
 ## Tests
@@ -45,6 +57,7 @@ Nothing that runs outside the tests has changed.
   measurement fails both tests.
 - `tools/late-waiter-probe.py` lets each waiter come 60 ms late: the test passes, and the old one
   fails.
+@@CRASH@@
 - Whole boots with four CPUs under QEMU on both architectures, beside CI, with the first of the
   two corrections; `waitqueue` had failed in one of them. The second is proven by its probe. CI
   boots both.
