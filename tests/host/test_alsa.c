@@ -22,6 +22,7 @@
 #include <kernel/dsp_types.h>
 #include <uapi/cosmo/syscall.h>
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,9 +40,11 @@ static int g_refuses;             /* what the card says to a rate */
 static int16_t g_heard[2 * 400000];
 static size_t g_frames;
 
+static void others_turn(void);
 static int card_prepare(void *arg, uint32_t rate)
 {
     EXPECT(arg == g_ring && !g_on && harness_locks_held() == 0);
+    others_turn();
     if (g_refuses != 0)
         return g_refuses;
     g_rate = rate;
@@ -155,8 +158,36 @@ int file_set_nonblock(struct file *f, int on) { (void)f; bool was = g_nonblock; 
 static struct thread g_thread;
 static struct percpu g_cpu = { .current = &g_thread };
 struct percpu *arch_percpu_get(void) { return &g_cpu; }
-void mutex_lock(struct mutex *m) { (void)m; EXPECT(harness_locks_held() == 0); }
-void mutex_unlock(struct mutex *m) { (void)m; }
+/* What another thread does while the card is prepared, once; it comes back here when it would wait for a mutex. */
+static void (*g_preparing)(void);
+static bool g_waited;
+static jmp_buf g_other;
+static struct mutex *g_held[2];
+void mutex_lock(struct mutex *m)
+{
+    EXPECT(harness_locks_held() == 0);
+    if (m == g_held[0] || m == g_held[1])
+        longjmp(g_other, 1);
+    EXPECT(g_held[1] == NULL);
+    g_held[g_held[0] != NULL] = m;
+}
+void mutex_unlock(struct mutex *m)
+{
+    EXPECT(m == g_held[0] || m == g_held[1]);
+    g_held[m == g_held[1]] = NULL;
+}
+static void others_turn(void)
+{
+    void (*fn)(void) = g_preparing;
+    g_preparing = NULL;
+    if (fn == NULL)
+        return;
+    g_waited = true;
+    if (setjmp(g_other) == 0) {
+        fn();
+        g_waited = false;
+    }
+}
 void waitqueue_init(struct waitqueue *wq, const char *name) { (void)wq; (void)name; }
 static unsigned g_wakes;
 unsigned waitqueue_wake_all(struct waitqueue *wq) { (void)wq; EXPECT(harness_locks_held() == 0); return ++g_wakes; }
@@ -604,7 +635,50 @@ static void the_card_is_pulled_out(void)
     struct table t = any();
     EXPECT(ask(HW_REFINE, &t) == -ENODEV && ask(HW_PARAMS, &t) == -ENODEV);
     end();
+    begin();
+    set_up(16, 2, 48000, 1024, 4);
+    EXPECT(put(g_samples, 4000, &took) == 0);
+    g_waiting = gone;                                       /* and what waited is not heard */
+    EXPECT(ask(DRAIN, NULL) == -ENODEV && status().state == S_DISCONNECTED);
+    end();
     EXPECT(g_pcm->open(NULL, &g_file) == -ENODEV && g_ctl->open(NULL, &g_file) == -ENODEV);
+}
+
+/* Two threads with the same device: while one prepares it, the other's request waits, or is told that nothing is
+ * prepared, and the card never plays samples of one form as those of another. */
+static void sets(uint32_t rate)
+{
+    struct table t = any();
+    set_mask(&t, ACCESS, 8);
+    set_mask(&t, FORMAT, 2);
+    set(&t, CHANNELS, 1, 1);
+    set(&t, RATE, rate, rate);
+    EXPECT(ask(HW_PARAMS, &t) == 0);
+}
+static void sets_up(void) { sets(48000); }
+static void writes(void)
+{
+    int64_t took;
+    EXPECT(put(g_samples, 100, &took) == -BADFD && ask(START, NULL) == -BADFD);
+}
+static void two_threads_at_the_same_device(void)
+{
+    int64_t took;
+    begin();
+    set_up(16, 2, 48000, 1024, 4);
+    EXPECT(put(g_samples, 10, &took) == 0 && ask(DROP, NULL) == 0);
+    sets(44100);                                            /* the card is prepared when the rate is another */
+    g_preparing = sets_up;
+    EXPECT(ask(PREPARE, NULL) == 0 && g_waited && status().state == S_PREPARED);
+    sets_up();
+    g_preparing = writes;
+    EXPECT(ask(PREPARE, NULL) == 0 && !g_waited && status().state == S_PREPARED && status().appl == 0);
+    static uint8_t bytes[1024];
+    g_frames = 0;
+    memset(bytes, 0x90, sizeof(bytes));
+    EXPECT(put(bytes, 1024, &took) == 0 && took == 1024 && ask(DRAIN, NULL) == 0);
+    EXPECT(g_frames >= 1024 && g_heard[0] == 0x1000 && g_heard[1] == 0x1000 && g_heard[2 * 1023] == 0x1000);
+    end();
 }
 
 struct sync {
@@ -963,6 +1037,7 @@ static const struct host_test tests[] = {
     { "alsa the pointers by request", the_pointers_by_request },
     { "alsa frames in memory", frames_in_memory },
     { "alsa the card is pulled out", the_card_is_pulled_out },
+    { "alsa two threads at the same device", two_threads_at_the_same_device },
     { "alsa the card says what it is", the_card_says_what_it_is },
     { "alsa a volume is heard", a_volume_is_heard },
 };

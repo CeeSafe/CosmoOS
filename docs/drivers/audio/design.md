@@ -64,7 +64,12 @@ devices:
   draining. The card starts by itself once as much waits as the program asked
   for. When everything is played and nothing new came the program is late, and
   its next write says `EPIPE` until it has prepared the device again. One that
-  asks not to be stopped has silence instead.
+  asks not to be stopped has silence instead. Only one thread at a time sets the
+  device up or prepares it (the mutex `alsa.setting`), since a card is prepared
+  outside the spinlock: until it is, the device counts as set up and takes no
+  frames. So what `dsp.cee` plays always has the form that `alsa.cee` counts by.
+- **A card that is gone** ends every request with `ENODEV`, a `DRAIN` too that
+  was waiting for it.
 - **Writes** wait for room, or give `EAGAIN`.
 - **A mapping**: a program may say (`MMAP_INTERLEAVED`) that it writes its
   frames into the device's memory instead, as alsa-lib does whenever it
@@ -158,7 +163,8 @@ Backlog DRV-39.
   plays is recorded and compared sample by sample.
 - `test_alsa` runs `alsa.cee` over `dsp.cee` with a card of its own: 3000 random
   tables are narrowed and the answers compared with a list made a second time,
-  and a program goes through every state, by writes and by a mapping.
+  and a program goes through every state, by writes and by a mapping, and so
+  does a second thread while the first prepares the card.
 - `make test-sound` (CI, both architectures): QEMU's `intel-hda` and
   `hda-output`, whose sound goes to a WAV file on the host. The test plays
   files of its own, then measures the recording in pieces of 20 ms: the tones,

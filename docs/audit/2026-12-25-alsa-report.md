@@ -21,6 +21,10 @@ Ubuntu's own `aplay`, `amixer` and `speaker-test` were tried on it, which showed
 no test of ours had: alsa-lib's first request came before the device was set up and was refused, and the mapping was
 missing. Both have their tests now.
 
+The pull request's review found three more, each now with its test: a thread that set the device up while another
+prepared it left the card with the old form, so that a write could read past the kernel's buffer; a `DRAIN` whose card
+was pulled out said that all was played; and the function for `test_alsa` was in release images.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 217.3 s, ARM64 265.0 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

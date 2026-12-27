@@ -336,6 +336,7 @@ fn write(p: borrow mut [u32; 152], h: borrow Hull) {
 
 /// For tests/host/test_alsa.c.
 /// Safety: `table` is a struct snd_pcm_hw_params.
+@cfg("CONFIG_DEBUG")
 @export("alsa_narrow")
 unsafe fn narrowTable(table: *mut u32, rates: u32, ring: u32, step: u32, choose: bool) -> i32 =>
     narrow(Ptr.toBorrowMut(table as *mut [u32; 152]), rates, ring, step, choose);
@@ -378,6 +379,10 @@ fn unset() -> Pcm => Pcm {
 
 /// Taken before dsp.cee's lock, never inside it.
 static PCM: IrqSpinLock<Pcm> = IrqSpinLock<Pcm>.constant("alsa\0".ptr as *CChar, unset());
+
+/// One at a time sets the device up or prepares it, since the card is prepared outside PCM's lock: the form that the card
+/// was set to stays the one that PCM says. Taken before PCM's lock and dsp.cee's.
+static SETTING: Mutex<bool> = Mutex<bool>.constant("alsa.setting\0".ptr as *CChar, false);
 
 fn freeIn(p: borrow Pcm) -> u64 => (p.buffer as u64).saturatingSub(p.appl.saturatingSub(p.hw));
 
@@ -582,9 +587,10 @@ unsafe fn cut(p: borrow mut Pcm, to: u32) {
     p.state = to;
 }
 
-/// The counts begin anew, and the card is set to what HW_PARAMS chose.
+/// The counts begin anew, and the card is set to what HW_PARAMS chose. Until it is, nothing can be written or started.
 /// Safety: thread context.
 unsafe fn prepare() -> i32 {
+    let setting = SETTING.lock();
     var rate: u32 = 0;
     var channels: u32 = 0;
     var wide = false;
@@ -601,6 +607,7 @@ unsafe fn prepare() -> i32 {
         if (p.state == RUNNING || p.state == DRAINING) {
             return -EBUSY;
         }
+        p.state = SETUP;
         rate = p.rate;
         channels = p.channels;
         wide = p.wide;
@@ -611,7 +618,7 @@ unsafe fn prepare() -> i32 {
     }
     var guard = PCM.lock();
     let p = guard.data();
-    if (p.state == SETUP || p.state == XRUN || p.state == PREPARED) {
+    if (p.state == SETUP) {
         let d = cardNow();
         p.origin = d.played;
         p.appl = 0;
@@ -655,7 +662,12 @@ unsafe fn drain(nonblock: bool) -> i32 {
     if (nonblock) {
         return -EAGAIN;
     }
-    return wait_floor_until_killable(dsp_queue(), drained, 0 as *mut void);
+    let rc = wait_floor_until_killable(dsp_queue(), drained, 0 as *mut void);
+    if (rc != 0) {
+        return rc;
+    }
+    var guard = PCM.lock();
+    return if (guard.data().state == DISCONNECTED) -ENODEV else 0;
 }
 
 /// HW_PARAMS: one setting out of the program's table, which the table then says.
@@ -689,8 +701,9 @@ unsafe fn setHardware(t: borrow mut [u32; 152]) -> i32 {
 fn pagesFor(bytes: u32) -> u64 => (bytes as u64 + 4095) & 0xfffffffffffff000;
 
 /// The card's new setting, and its memory for the old one in `memory`.
-/// Safety: any context.
+/// Safety: thread context.
 unsafe fn take(t: borrow [u32; 152], memory: borrow mut *mut vnode) -> i32 {
+    let setting = SETTING.lock();
     var guard = PCM.lock();
     let p = guard.data();
     follow(mut *p);
