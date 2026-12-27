@@ -574,7 +574,7 @@ void sched_block_current(void)
     schedule();
 }
 
-/* The queue `t->cpu` names, read again under its lock: the thread may have moved (S36). */
+/* The queue `t->cpu` names, read again under its lock: the thread may have moved (S36). One not started yet is on none. */
 bool sched_wake(struct thread *t)
 {
     struct runqueue *rq;
@@ -583,7 +583,7 @@ bool sched_wake(struct thread *t)
 
     for (;;) {
         int cpu = __atomic_load_n(&t->cpu, __ATOMIC_ACQUIRE);
-        KASSERT(cpu >= 0);
+        if (cpu < 0) return false;   /* it sees at its start whatever it was to be woken for (S37) */
 #if CONFIG_SELFTEST
         sched_test_wake_point(t);   /* sched-wake-moved's seam (waketest.cee) */
 #endif

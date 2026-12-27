@@ -5333,3 +5333,8 @@ See the [history index](README.md).
   - `tools/review-fixes-probe.py` undoes them one by one; `tools/cc-devnull-probe.py`; three
     probes read the test's own verdict.
   - Backlog DRV-41, BLK-14, NET-40, BOOT-18, USR-19. Report: `docs/audit/2026-12-26-review-storage-report.md`.
+- **A signal may come before a process starts** (2026-12-27, `unstarted-wake`):
+  - A signal to a process that was just being forked, or the end of its group, could stop the
+    kernel: `sched_wake` asserted that the thread was on a processor's queue.
+  - `sched-wake-unstarted`, `tools/unstarted-wake-probe.py`.
+  - Backlog SMP-11. Report: `docs/audit/2026-12-27-unstarted-wake-report.md`.

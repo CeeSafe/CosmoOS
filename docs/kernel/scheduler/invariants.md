@@ -472,3 +472,15 @@ Check: `sched-wake-moved` (`kernel/scheduler/waketest.cee`), which holds
 a waker at the seam between the read and the lock while the first wake
 lands and the thread moves; `tools/wake-moved-probe.py`.
 
+**S37. A wake leaves a thread alone that has not started.** A thread is in
+its process's list, and the process in the table, before
+`sched_enqueue_new` puts the thread on a CPU's queue: until then `t->cpu`
+is -1. Whoever sends the process a signal, ends its group or freezes it
+wakes its threads, and finds such a one. `sched_wake` then returns false.
+Nothing is lost: the waker has written what it wakes for under the
+process's lock (`sig_pending`, `kill_sig`, `sig_must_stop`), and the thread
+looks at that before its first return to user mode or soon after it. An
+assertion stood there, so a signal to a process that was being forked could
+stop the kernel (found 2026-12-27). Check: `sched-wake-unstarted`
+(`kernel/scheduler/waketest.cee`); `tools/unstarted-wake-probe.py`.
+

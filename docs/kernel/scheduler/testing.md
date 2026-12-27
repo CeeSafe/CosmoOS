@@ -209,6 +209,13 @@ queued a thread on the CPU it had left (S36)`, leaving nothing corrupt.
 CPUs. `sched_migrate_result_name`, which only tests call, lives in the
 same file.
 
+### `sched-wake-unstarted` (S37)
+
+In CeeSafe (`kernel/scheduler/waketest.cee`), on one CPU or more. A thread is made with `thread_prepare` and woken
+before it is on any queue, as a signal to a process that is being forked does: the wake must say that it woke nothing
+and leave `t->cpu` at -1. Then the thread is started, and must run. Without the check in `sched_wake` the kernel stops
+at the assertion that stood there. `tools/unstarted-wake-probe.py [--old]` boots both ways.
+
 ### `wait-multi-prepare` (S34, the scp-sftp unit)
 Pinned: prepare on queue A, wake A (the thread is READY and queued while
 it still runs), prepare on queue B; the thread must still be READY, not
