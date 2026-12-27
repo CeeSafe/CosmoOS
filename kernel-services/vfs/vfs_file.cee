@@ -20,6 +20,7 @@ extern "C" {
     struct waitqueue;
     struct chrdev_ops {
         fills: bool;
+        rewinds: bool;
     }
     struct vnode_ops {
         writepage: extern "C" fn(*mut vnode, u64, *void) -> i32;
@@ -1173,7 +1174,8 @@ const INT64_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
 @export("file_seek")
 unsafe fn seek(f: *mut file, off: i64, whence: i32) -> i64 {
     if (isStream(vnOf(f))) {
-        return -ESPIPE as i64;
+        let chr = if (kindOf(vnOf(f)) == VNODE_CHR) ramfs_chr_ops_of(vnOf(f) as *vnode) else 0 as *chrdev_ops;
+        return if (!chr.isNull() && Ptr.toBorrow(chr).rewinds) 0 else -ESPIPE as i64;
     }
     mutex_lock(fileLock(f));
     var base: i64 = 0;

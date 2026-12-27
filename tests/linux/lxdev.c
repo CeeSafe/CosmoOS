@@ -2,7 +2,7 @@
  * lxdev.c - The files programs open in /dev and /proc before they do
  * anything else (docs/compat/linux/testing.md). Freestanding, and passes on
  * Linux too, as root.
- *   devices   /dev/random, /dev/urandom, /dev/full, /dev/zero
+ *   devices   /dev/random, /dev/urandom, /dev/full, /dev/zero, and a seek in each
  *   shm       /dev/shm: shm_open's files, shared between processes
  *   names     /dev/fd, /dev/stdin, /proc/self/fd: a descriptor opened again
  *   maps      /proc/self/maps, statm, comm, mounts
@@ -116,6 +116,17 @@ static void devices(void)
     CHECK(f >= 0 && sc3(LX_read, f, text, 100) == 100 && text[0] == 0 && text[99] == 0);
     CHECK(sc3(LX_write, f, "x", 1) == -28);
     sc1(LX_close, f);
+    /* A program that has one of these for a file may seek in it, and is always at 0 (LX-48). */
+    static const char *const flat[] = { "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom" };
+    for (int d = 0; d < 5; d++) {
+        f = open_at(flat[d], LX_O_RDWR | LX_O_NONBLOCK);
+        CHECK(f >= 0 && sc3(LX_lseek, f, -1, 2) == 0 && sc3(LX_lseek, f, 100, 0) == 0 && sc3(LX_lseek, f, 0, 1) == 0);
+        sc1(LX_close, f);
+    }
+    int ends[2];
+    CHECK(sc2(LX_pipe2, ends, 0) == 0 && sc3(LX_lseek, ends[0], 0, 1) == -29);
+    sc1(LX_close, ends[0]);
+    sc1(LX_close, ends[1]);
 }
 
 static void shm(void)
