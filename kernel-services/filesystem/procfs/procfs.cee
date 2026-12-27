@@ -1717,8 +1717,10 @@ unsafe fn rootRelative(p: *mut process, kind: u32, buf: SliceMut<u8>) -> i32 {
     let cwd = view_directory(p, false, borrow mut name as *mut [u8; 1024] as *mut CChar);
     let root = view_directory(p, true, 0 as *mut CChar);
     var same = mine == (if (root.isNull()) global else root) && myns == ns;
-    if (kind == PROC_EXE && view_chrooted(p)) {
-        same = false; // the exec record's name was resolved in the root before the chroot
+    if (kind == PROC_EXE) {
+        // Of its own process a thread asks for itself, wherever the first one is. And the exec record's name was
+        // resolved in the root before a chroot.
+        same = (same || p == process_current()) && !view_chrooted(p);
     }
     // exe: the record is read in the same hold as the root and the flag, so a chroot and an exec between them cannot
     // pair the old root with the new record (found in review). exec swaps the record under the lock and puts the old

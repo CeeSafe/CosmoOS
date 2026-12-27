@@ -66,10 +66,11 @@ unsigned procfs_texts_live(void);
  * 0xa3c3e9faf4f61c5f still. And for the ns in a thread's directory, where it had none, and net/ipv4/ip_forward
  * under /proc/sys: it was 0x7cd196c95ff0cd9b. And for a thread's own view, by which the machine's root and mounts are
  * asked for at other times: it was 0x247fbb585e72fc34, and without the notes of those asks the traces are the same.
- * And for a thread's own mounts and mountinfo in its directory: it was 0x2d0ff9d001552b4a. And for a thread that has
+ * And for a thread's own mounts and mountinfo in its directory, and the exe of its own process, which it asks of
+ * itself: it was 0x2d0ff9d001552b4a. And for a thread that has
  * ended, whose mounts are none and no longer the machine's: it was 0x81c40ba4fab5f02e, and without the notes of the
  * asks for the machine's the traces are the same. */
-#define PROCFS_DIGEST 0x4e51630adc902d5cull
+#define PROCFS_DIGEST 0xf00104b6e5f1cae9ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

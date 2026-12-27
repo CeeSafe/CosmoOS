@@ -49,6 +49,7 @@ extern "C" {
     fn thread_current() -> *mut thread;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn strlen(s: *CChar) -> usize;
     fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
     fn mountns_put(ns: *mut mount_ns);
     fn mountns_initial() -> *mut mount_ns;
@@ -571,7 +572,7 @@ unsafe fn chdir(path: *CChar) -> i32 {
     return rc;
 }
 
-/// Safety: in a process's thread, no lock held; `dir` is live; `path` is null or NUL-terminated.
+/// Safety: in a process's thread, no lock held; `dir` is live; `path` is null or NUL-terminated and stays as it is.
 @export("process_fchdir")
 unsafe fn fchdir(dir: *mut vnode, path: *CChar) -> i32 {
     if (Ptr.toBorrow(dir as *vnode).kind != VNODE_DIR) {
@@ -580,20 +581,15 @@ unsafe fn fchdir(dir: *mut vnode, path: *CChar) -> i32 {
     if (path.isNull() || (path as *u8).read() != 0x2F) {
         return -ENOENT; // no name to publish, and inventing one is worse than refusing
     }
-    let name = kmalloc(VFS_PATH_MAX, 0) as *mut CChar;
-    if (name.isNull()) {
-        return -ENOMEM;
+    if (strlen(path) >= VFS_PATH_MAX) {
+        return -ENAMETOOLONG;
     }
-    var rc = if (strlcpy(name, path, VFS_PATH_MAX) >= VFS_PATH_MAX) -ENAMETOOLONG else 0;
-    if (rc == 0) {
-        vfs_cwd_hold_swapper_enter();
-        vnode_get(dir);
-        rc = publish(dir, name as *CChar);
-        if (rc != 0) {
-            vfs_cwd_hold_swapper_leave();
-        }
+    vfs_cwd_hold_swapper_enter();
+    vnode_get(dir);
+    let rc = publish(dir, path); // nothing here needs memory: pivot_root calls when it cannot go back
+    if (rc != 0) {
+        vfs_cwd_hold_swapper_leave();
     }
-    kfree(name as *mut void);
     return rc;
 }
 

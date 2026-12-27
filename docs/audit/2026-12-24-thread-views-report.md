@@ -38,6 +38,15 @@ but where it says otherwise:
    process's.
 5. A thread that had ended was shown with its process's mounts and namespaces. On Linux it has none: `ENOENT`.
 
+## GitHub's reviewer
+
+It found two more on the pull request:
+
+1. When the first thread went into a root of its own, the others lost `/proc/self/exe`, which looked at that thread's
+   root. A thread asks for itself now. `lxns` has it.
+2. `fchdir` took memory for a copy of the name. `pivot_root` calls it when the mounts have changed already, and with no
+   memory the working directory kept its old name. It takes none now.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 219.0 s, ARM64 278.2 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

@@ -729,8 +729,31 @@ static int leaves(long arg)
     return 1;
 }
 
+/* The first thread in a root of its own: the others still have the program's name. */
+static int still(void *arg)
+{
+    char path[64];
+    (void)arg;
+    turn(1);
+    CHECK(sc4(LX_readlinkat, AT, "/proc/self/exe", path, 63) > 0 && look("/tmp/ns/r") == 0);
+    next_turn();
+    return 0;
+}
+static int first_apart(long arg)
+{
+    (void)arg;
+    CHECK(thread(0, still) > 0);
+    CHECK(sc1(LX_unshare, 0x200) == 0 && sc1(LX_chroot, "/tmp/ns") == 0); /* CLONE_FS */
+    CHECK(look("/r") == 0 && look("/tmp") == -E_NOENT);
+    next_turn();
+    turn(2);
+    joined(0);
+    return 0;
+}
+
 static void threads(void)
 {
+    CHECK(ended(start(0, first_apart, 0)));
     CHECK(ended(start(0, leaves, 0)));
     CHECK(ended(start(0, in_threads, 0)) && look("/tmp/ns/r/mark") == -E_NOENT);
 }
