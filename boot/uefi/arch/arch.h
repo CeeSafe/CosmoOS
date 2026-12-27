@@ -26,6 +26,7 @@ struct elf_image;
 
 /* Bootstrap translation tables: one pool of zeroed pages, one or two roots. */
 struct paging_ctx {
+    uint64_t hhdm_base;   /* where the direct map goes: BOOT_HHDM_BASE or whole GiB above it */
     uint64_t pool_phys;   /* first page of the page-table pool */
     UINTN    pool_pages;
     UINTN    pool_used;
@@ -41,8 +42,7 @@ uint64_t paging_pa_limit(void);
 /* Pages for tables mapping [0, hhdm_size) (a GiB multiple) and the
  * kernel image. `mem_descriptors` is the number of entries in the
  * firmware memory map: AArch64 splits a 2 MiB block that mixes RAM and
- * device memory into 4 KiB pages, and there can be one such block per
- * boundary between them. */
+ * device memory, one such block for each boundary at the most. */
 UINTN paging_pool_size(const struct elf_image *img, UINTN mem_descriptors, uint64_t hhdm_size);
 /* `mmap` is a snapshot of the EFI memory map (descriptors of `desc_size`
  * bytes): AArch64 uses it to give RAM and MMIO different attributes. */

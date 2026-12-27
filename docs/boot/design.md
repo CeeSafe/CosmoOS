@@ -678,9 +678,7 @@ before it looks a function up. Nothing an unprivileged process can read holds
 a kernel address (`docs/kernel/security/design.md`; `make test-security`'s
 `priv` stage).
 
-What this does not hide: the direct map is at a fixed address, so a kernel
-bug that reads or writes at an address of the attacker's choosing still finds
-all of memory there.
+The direct map of all memory has an address of its own to hide, below.
 
 ## The direct map
 
@@ -701,6 +699,16 @@ builds its own:
 - the framebuffer;
 - a memory-mapped serial console's register page (PL011 or 16550 MMIO;
   closes the inventory line about a console above the 4 GiB map).
+
+**Where it goes** is random as well, unless the command line says
+`kaslr=off`: a kernel bug that reads or writes at an address of the attacker's
+choosing would find all of memory at a fixed one. `loader_map_slide`
+(`elf.cee`) takes the upper half of the number the kernel's address came
+from, whose remainder that address is, so that neither tells the other, and puts `hhdm_base` a whole
+number of GiB above `0xFFFF800000000000`, so that the large pages still fit,
+and the map's end at most 64 TiB above it, where the kernel's arena begins:
+some 65,000 places, 16 bits, for any machine with less than 1 TiB. The kernel
+took `hhdm_base` from the loader all along. The loader's second line says it.
 
 The end is rounded up to 1 GiB and mapped from 0 with 2 MiB blocks
 (AArch64: RAM normal, everything else device, mixed blocks as pages;
@@ -748,7 +756,7 @@ With N = `hhdm_size` / 1 GiB and P = ceil(N / 512) on x86-64:
 ```
 PML4[0..P)    → PDPT_low[i] → PD_low[0..N) : 2 MiB pages, phys 0-hhdm_size, P|RW|PS|NX
                                              (loader image pages: P|RW|PS, no NX)
-PML4[256..+P) → PDPT_low[i]                : same tables, HHDM at 0xFFFF800000000000
+PML4[from hhdm_base] → PDPT_high[i] → PD_low : same directories, whole GiB further up
 PML4[511]     → PDPT_k → PD_k → PT_k*      : kernel, 4 KiB pages, P|G, RW from PF_W,
                                              NX unless PF_X
 ```

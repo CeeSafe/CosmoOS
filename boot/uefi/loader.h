@@ -31,8 +31,7 @@ void start_floor(uint32_t version);   /* floor.cee: die()s for a system too old 
  * map, which the loader sizes from the memory map (direct_map_size). */
 #define LOADER_ALLOC_LIMIT (4ULL << 30)
 #define BOOT_HHDM_BASE     0xFFFF800000000000ULL
-/* The most the direct map can span: the kernel's arena begins at
- * 0xFFFFC00000000000 (kernel/memory/vmm.c), 64 TiB above BOOT_HHDM_BASE. */
+/* The most the direct map can span, its slide included: the kernel's arena is 64 TiB above (kernel/memory/vmm.c). */
 #define BOOT_HHDM_MAX      (64ULL << 40)
 #define PAGE_1G            (1ULL << 30)
 
@@ -140,6 +139,7 @@ EFI_STATUS elf_load(const uint8_t *file, size_t size, uint16_t machine, const ch
                     struct elf_image *img, bool *fallback_used);
 /* random.cee: the number to pick the address with, 0 when the command line says kaslr=off; `from` says its source. */
 uint64_t loader_random(const uint8_t *cmdline, size_t len, const char **from);
+uint64_t loader_map_slide(uint64_t random, uint64_t size);
 /* The 64-byte seed the firmware's generator gave in the same call, once: EFI_NOT_FOUND without a generator, or its
  * own failure. */
 EFI_STATUS loader_take_seed(uint8_t *out);

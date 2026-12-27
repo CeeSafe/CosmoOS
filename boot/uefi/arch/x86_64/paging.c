@@ -9,9 +9,8 @@
  *                 can execute after CR3 is switched. hhdm_size is the
  *                 caller's (main.c direct_map_size), one PML4 entry per
  *                 512 GiB of it.
- *   PML4[256..] -> the same PDPTs: the higher-half direct map at
- *                 BOOT_HHDM_BASE. Sharing the PDPTs costs nothing and keeps
- *                 the two views identical by construction.
+ *   PML4[256..] -> the higher-half direct map, at ctx->hhdm_base, over the
+ *                 same page directories: one view of memory, by construction.
  *   PML4[511]  -> the kernel image at its ELF link addresses, 4 KiB pages,
  *                 permissions from ELF segment flags (W^X enforced by the
  *                 ELF loader before we get here).
@@ -109,13 +108,12 @@ UINTN paging_pool_size(const struct elf_image *img, UINTN mem_descriptors, uint6
     /* x86-64 maps the whole direct map write-back and lets the MTRRs and
      * the PAT sort out device memory, so a mixed block costs nothing. */
     (void)mem_descriptors;
-    /* PML4 + identity (one PDPT per 512 GiB + one PD per GiB) + kernel
-     * (1 PDPT + 1 PD + one PT per 2 MiB of span, plus one for
-     * misalignment) + slack. */
+    /* PML4 + identity (one PDPT per 512 GiB + one PD per GiB) + the direct map's own PDPTs, one more where it starts
+     * inside 512 GiB + kernel (1 PDPT + 1 PD + one PT per 2 MiB of span, plus one for misalignment) + slack. */
     UINTN identity_gib = (UINTN)(hhdm_size >> 30);
     UINTN identity_pdpts = (UINTN)((hhdm_size + (512ull << 30) - 1) >> 39);
     UINTN kernel_span_2m = (img->virt_end - img->virt_base + PAGE_2M - 1) / PAGE_2M;
-    return 1 + (identity_pdpts + identity_gib) + (1 + 1 + kernel_span_2m + 1) + 4;
+    return 1 + (identity_pdpts + identity_gib) + (identity_pdpts + 1) + (1 + 1 + kernel_span_2m + 1) + 4;
 }
 
 EFI_STATUS paging_build(struct paging_ctx *ctx, const struct elf_image *img, uint64_t loader_base,
@@ -139,12 +137,12 @@ EFI_STATUS paging_build(struct paging_ctx *ctx, const struct elf_image *img, uin
         map_2m(ctx, p, p, flags);
     }
 
-    /* HHDM alias: point at the same PDPTs. Because the PD tables are shared,
-     * the loader's 2 MiB pages are executable through the HHDM as well
-     * until the kernel replaces these tables. That is the documented
+    /* The direct map: whole GiB above BOOT_HHDM_BASE, so the identity map's page directories serve it too. The
+     * loader's 2 MiB pages are thus executable there as well until the kernel replaces these tables, the documented
      * transient W+X exception in docs/boot/invariants.md. */
-    for (uint64_t i = 0; i < (hhdm_size + (512ull << 30) - 1) >> 39; i++)
-        pml4[PML4_INDEX(BOOT_HHDM_BASE) + i] = pml4[i];
+    for (uint64_t p = 0, v = ctx->hhdm_base; p < hhdm_size; p += PAGE_1G, v += PAGE_1G)
+        next_level(ctx, pml4, (unsigned)PML4_INDEX(v))[PDPT_INDEX(v)] =
+            table_at(pml4[PML4_INDEX(p)] & PTE_ADDR_MASK)[PDPT_INDEX(p)];
 
     /* Kernel image with 4 KiB pages and ELF-derived permissions. */
     for (uint32_t i = 0; i < img->segment_count; i++) {

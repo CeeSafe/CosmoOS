@@ -5465,3 +5465,10 @@ See the [history index](README.md).
     error or a later fragment.
   - Backlog NET-37 closed.
   - Report: `docs/audit/2026-12-25-no-neighbour-report.md`.
+- **The direct map moves too** (2026-12-25, `memory-slide`):
+  - The loader puts the kernel's view of all memory a random number of GiB
+    above its lowest address (`loader_map_slide`); `kaslr=off` keeps it there.
+  - `test_kernel_elf`; `make test-security`'s `kaslr` stage looks at both
+    addresses.
+  - Backlog BOOT-14 closed.
+  - Report: `docs/audit/2026-12-25-memory-slide-report.md`.

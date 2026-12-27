@@ -9,6 +9,7 @@
  * the two addresses the file lists and to nothing else. Every rule of the
  * file's format refuses with its own line, a list that does not fit the
  * image stops the boot, and a file without a list runs where it was linked.
+ * And where the direct map goes (loader_map_slide; "The direct map").
  */
 #include "kernel_image.h"
 
@@ -156,10 +157,52 @@ static void rules(void)
     ki_no_memory = false;
 }
 
+/* The direct map's place: 0 for no random number and for a map that fills its window; else whole GiB, never past the
+ * window's end, over all of it, and not told by the kernel's own slide, which comes from the same number. */
+#define GIB (1ull << 30)
+
+static uint64_t next(void)
+{
+    static uint64_t n = 0xC05F5FA2026B0225ull;
+    n ^= n << 13;
+    n ^= n >> 7;
+    n ^= n << 17;
+    return n;
+}
+
+static void map_slides(void)
+{
+    static const uint64_t sizes[] = { 1, 4, 5, 511, 512, 513, 2048, 32768, 65535 };
+    CHECK(loader_map_slide(0, GIB) == 0, "no random number moves the map");
+    CHECK(loader_map_slide(~0ull, BOOT_HHDM_MAX) == 0 && loader_map_slide(~0ull, BOOT_HHDM_MAX + GIB) == 0, "no room");
+    for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        uint64_t size = sizes[s] * GIB, places = 65536 - sizes[s] + 1;
+        unsigned eighth[8] = { 0 }, out = 0;
+        for (unsigned i = 0; i < 80000; i++) {
+            uint64_t slide = loader_map_slide(next(), size);
+            if (slide % GIB != 0 || slide > BOOT_HHDM_MAX - size)
+                out++;
+            else
+                eighth[slide / GIB * 8 / places]++;
+        }
+        CHECK(out == 0, "%u slides of a map of %llu GiB outside of the window", out, (unsigned long long)sizes[s]);
+        for (unsigned e = 0; e < 8 && places >= 8; e++)
+            CHECK(eighth[e] > 9000 && eighth[e] < 11000, "eighth %u of the window: %u of 80000", e, eighth[e]);
+    }
+    /* Numbers that all give the kernel one place, by their remainder, spread the map all the same. */
+    unsigned low = 0;
+    for (unsigned i = 0; i < 10000; i++) {
+        uint64_t n = next();
+        low += loader_map_slide(n - n % 16300 + 7, 4 * GIB) < BOOT_HHDM_MAX / 2;
+    }
+    CHECK(low > 4700 && low < 5300, "the kernel's place tells the map's: %u of 10000 low", low);
+}
+
 int main(void)
 {
     lands();
     rules();
+    map_slides();
     free(ki_memory);
     printf("test_kernel_elf: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;

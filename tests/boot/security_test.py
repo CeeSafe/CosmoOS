@@ -432,11 +432,13 @@ def stage_priv(args, results):
 
 
 KERNEL_LINKED = 0xffffffff80000000
+MAP_LOWEST = 0xFFFF800000000000   # boot/uefi/loader.h, BOOT_HHDM_BASE
 SLIDE_STEP, SLIDE_WINDOW = 0x10000, 0x40000000   # boot/uefi/elf.cee
 
 
 def kernel_base(args, results, name, image):
-    """Boots `image` to its prompt: (where the loader put the kernel, its word for what it picked with)."""
+    """Boots `image` to its prompt: (where the loader put the kernel, its word for what it picked with, where the
+    direct map)."""
     b = Boot(name, image, args.workdir, {}, args.timeout)
     try:
         b.wait_prompt("the first prompt")
@@ -453,30 +455,34 @@ def kernel_base(args, results, name, image):
     except Exception:
         b.kill()
         raise
-    return base, m.group(2)
+    return base, m.group(2), int(need(log, r"^direct map: at 0x([0-9a-f]+)$", name).group(1), 16)
 
 
 def stage_kaslr(args, results):
     image = variant(args, "kaslr")
-    bases = []
+    bases, maps = [], []
     for i in range(3):
-        base, source = kernel_base(args, results, f"kaslr-{i + 1}", image)
+        base, source, view = kernel_base(args, results, f"kaslr-{i + 1}", image)
         slide = base - KERNEL_LINKED
         if slide % SLIDE_STEP or not 0 <= slide < SLIDE_WINDOW:
             raise Fail(f"kaslr: a slide of {slide:#x}")
+        if (view - MAP_LOWEST) % (1 << 30) or not 0 <= view - MAP_LOWEST < 64 << 40:
+            raise Fail(f"kaslr: the direct map at {view:#x}")
         bases.append(base)
-    if len(set(bases)) != 3:
-        raise Fail(f"kaslr: three boots at {[hex(b) for b in bases]}")
-    line = f"kaslr: PASS (three boots at {', '.join(hex(b) for b in bases)}, picked with {source}"
+        maps.append(view)
+    if len(set(bases)) != 3 or len(set(maps)) != 3:
+        raise Fail(f"kaslr: three boots at {[hex(b) for b in bases]}, memory at {[hex(v) for v in maps]}")
+    line = (f"kaslr: PASS (three boots at {', '.join(hex(b) for b in bases)}, memory at "
+            f"{', '.join(hex(v) for v in maps)}, picked with {source}")
     if args.key:
         image = variant(args, "kaslr-off", image)
         text = mkmanifest.esp_get(image, "::/cosmo/cmdline") or b""
         text = text.split(b"\0")[0].rstrip(b"\n")
         mkmanifest.esp_put(image, "::/cosmo/cmdline", (text + b" kaslr=off").lstrip() + b"\n")
         mkmanifest.resign_image(image, modsign.read_hex_key(args.key, "key"))
-        base, source = kernel_base(args, results, "kaslr-off", image)
-        if base != KERNEL_LINKED or source != "kaslr=off":
-            raise Fail(f"kaslr=off: at {base:#x} ({source})")
+        base, source, view = kernel_base(args, results, "kaslr-off", image)
+        if base != KERNEL_LINKED or view != MAP_LOWEST or source != "kaslr=off":
+            raise Fail(f"kaslr=off: at {base:#x}, memory at {view:#x} ({source})")
         line += f"; kaslr=off at {base:#x}"
     results.append(line + ")")
 

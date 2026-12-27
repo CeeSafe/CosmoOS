@@ -45,9 +45,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - **Release images are not signed for UEFI Secure Boot.** They start with
   it off. An image you build is signed with a key of your own, which you
   enroll in the machine ([Installing](installing.md), "Secure Boot").
-- **The direct map is at a fixed address.** The kernel itself starts at a
-  random one at each boot (KASLR), but its view of all of memory does not
-  move. User-space ASLR covers
+- **A program that isn't position-independent has a fixed address.** The
+  kernel and its view of memory start at random ones at each boot (KASLR).
+  User-space ASLR covers
   the stack, heap, `mmap` and position-independent programs, which all of
   the system's own are; one that isn't (`ET_EXEC`, which `cc -static`
   makes) loads at its fixed address.
