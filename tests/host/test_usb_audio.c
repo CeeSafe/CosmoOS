@@ -1146,6 +1146,14 @@ static void what_the_controller_is_told(void)
     }
 }
 
+/* Which completion codes (6.4.5) are about the packet that the event points at: not a ring's that ran dry or over, nor
+ * those of a stop. */
+static void what_the_controller_says(void)
+{
+    for (unsigned code = 0; code < 256; code++)
+        EXPECT(xhci_event_of_transfer(code) == !(code == 14 || code == 15 || (code >= 26 && code <= 28)));
+}
+
 static const struct host_test tests[] = {
     { "usb audio as QEMU has it", as_qemu_has_it },
     { "usb audio the rates of a headset", the_rates_of_a_headset },
@@ -1157,6 +1165,7 @@ static const struct host_test tests[] = {
     { "usb audio a slow pipe", a_slow_pipe },
     { "usb audio damaged", damaged },
     { "usb audio what the controller is told", what_the_controller_is_told },
+    { "usb audio what the controller says", what_the_controller_says },
 };
 
 int main(void)
