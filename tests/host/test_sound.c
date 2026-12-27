@@ -775,17 +775,21 @@ static void test_refused(void)
         hda_module_shutdown();
     }
 
-    /* A second card is left alone, and the first goes on. */
+    /* A second card waits, and the first goes on. */
     machine();
     plug(0, &PLAIN);
     EXPECT(probe() == 0);
     struct sim first = S;
     struct pci_device other = g_pdev;
-    EXPECT(g_driver->probe(&other, g_driver->ids) == -EBUSY && logged("plays on another card"));
+    EXPECT(g_driver->probe(&other, g_driver->ids) == 0 && logged("ready, with 1 converter(s); /dev/dsp plays on another card"));
+    struct sim second = S;
     S = first;
     dsp_unregister(&other);          /* it was not the one used */
     EXPECT(open_it() == 0 && put(g_samples, 4096) == 4096);
     close_it();
+    S = second;
+    g_driver->remove(&other);
+    S = first;
     unplug();
 
     /* One that does not stop keeps its memory. */

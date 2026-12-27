@@ -680,9 +680,9 @@ static void test_configuration(void)
     EXPECT(usb_read_config(&g_udev) == -EIO);
     S.configs[0] = NULL;
     EXPECT(usb_read_config(&g_udev) == -EPIPE);
-    static const uint8_t huge[] = { 9, USB_DT_CONFIG, 1, 2, 1, 1, 0, 0xc0, 0x32 };
+    static const uint8_t huge[] = { 9, USB_DT_CONFIG, 1, 8, 1, 1, 0, 0xc0, 0x32 };
     set_config(0, huge, sizeof(huge));
-    EXPECT(usb_read_config(&g_udev) == -EINVAL && logged("configuration of 513 bytes refused"));
+    EXPECT(usb_read_config(&g_udev) == -EINVAL && logged("configuration of 2049 bytes refused"));
     static const uint8_t bad[] = { 9, USB_DT_CONFIG, 11, 0, 1, 1, 0, 0xc0, 0x32, 9, 4 };
     set_config(0, bad, sizeof(bad));
     EXPECT(usb_read_config(&g_udev) == -EINVAL && logged("malformed configuration descriptor"));

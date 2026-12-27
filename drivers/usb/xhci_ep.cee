@@ -1,0 +1,77 @@
+// xhci_ep.cee - What an xHCI controller is told of an endpoint before it carries anything (xHCI 1.x section 6.2.3), in
+// CeeSafe; linked into the xhci module. xhci_configure asks for each endpoint of a device's chosen settings.
+//
+// Two kinds of isochronous endpoint are driven, a player's and what comes with it (docs/drivers/usb/design.md, "Packets
+// on time"): the one that takes the samples, and the one, of 3 or 4 bytes a packet, on which a device with a clock of
+// its own says how many it wants. The others all send to the host, a camera's pictures or a microphone's sound, which no
+// driver here takes. The controller sets bandwidth aside for an endpoint from here on, so it is not told of those.
+
+@header("drivers/usb.h")
+extern "C" {
+    struct usb_endpoint_descriptor {
+        bEndpointAddress: u8;
+        bmAttributes: u8;
+        wMaxPacketSize: u16;
+        bInterval: u8;
+    }
+}
+
+const DIR_IN: u8 = 0x80;
+const KIND: u8 = 0x03;
+const ISOC: u8 = 1;
+const BULK: u8 = 2;
+const INTERRUPT: u8 = 3;
+const SPEED_HIGH: u32 = 3;   // enum usb_speed; super speed is 4, full 1 and low 2
+const PACKET: u16 = 0x07ff;  // bits 12:11 are the packets on top of one in a microframe, which nothing here sends
+const FEEDBACK_MOST: u32 = 4;
+
+/// The endpoint context's type (table 6-9), or 0 for an endpoint that is not driven.
+fn typeOf(e: borrow usb_endpoint_descriptor) -> u32 {
+    let packet = (e.wMaxPacketSize & PACKET) as u32;
+    let into: u32 = if ((e.bEndpointAddress & DIR_IN) != 0) 4 else 0;
+    let kind = e.bmAttributes & KIND;
+    if (kind == ISOC) {
+        return if (packet == 0 || (into != 0 && packet > FEEDBACK_MOST)) 0 else 1 + into;
+    }
+    return if (kind == BULK || kind == INTERRUPT) kind as u32 + into else 0;
+}
+
+/// The Interval field (6.2.3.6): 125 us * 2^interval.
+fn intervalOf(speed: u32, e: borrow usb_endpoint_descriptor) -> u32 {
+    let kind = e.bmAttributes & KIND;
+    if (kind == BULK) {
+        return 0;
+    }
+    let b: u32 = if (e.bInterval == 0) 1 else e.bInterval as u32;
+    if (speed >= SPEED_HIGH || kind == ISOC) {
+        let i = if (b > 16) 15u32 else b - 1; // bInterval is already the exponent + 1,
+        return if (speed >= SPEED_HIGH) i else i + 3; // of microframes, or at full speed of frames
+    }
+    // Full and low speed: bInterval in frames (1 ms); the smallest 2^n frames >= it.
+    var i: u32 = 3;
+    while (i < 10 && (1u32 << (i - 3)) < b) {
+        i += 1;
+    }
+    return i;
+}
+
+/// The words of endpoint `e`'s context apart from its ring's address: `dw` 0, 1 and 4. Returns the largest packet, or 0,
+/// and nothing written, for an endpoint that is not driven.
+/// Safety: `e` is a parsed descriptor; `dw` has room for the five words.
+@export("xhci_endpoint_context")
+unsafe fn endpointContext(speed: u32, e: *usb_endpoint_descriptor, dw: *mut u32) -> u32 {
+    let d = Ptr.toBorrow(e);
+    let kind = typeOf(d);
+    if (kind == 0) {
+        return 0;
+    }
+    let packet = (d.wMaxPacketSize & PACKET) as u32;
+    let bulk = (d.bmAttributes & KIND) == BULK;
+    let isoc = (d.bmAttributes & KIND) == ISOC;
+    let w = SliceMut.fromRaw(dw, 5);
+    w[0] = intervalOf(speed, d) << 16;
+    w[1] = kind << 3 | packet << 16 | (if (isoc) 0u32 else 3u32 << 1); // CErr: a packet on time is not sent again
+    // The mean length of a transfer, and the most in an interval, which the controller sets aside (4.14.2).
+    w[4] = if (bulk) 3072u32 else (if (isoc) packet else 1024u32) | packet << 16;
+    return packet;
+}

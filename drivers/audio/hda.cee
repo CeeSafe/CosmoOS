@@ -34,12 +34,13 @@ extern "C" {
 
 @header("kernel/dsp_types.h")
 extern "C" {
-    // The card /dev/dsp plays on (kernel-services/audio/dsp.cee).
+    // The cards /dev/dsp plays on (kernel-services/audio/dsp.cee).
     @effects(sleep)
     fn dsp_register(
-        arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, prepare: extern "C" fn(*mut void, u32) -> i32,
-        run: @effects() extern "C" fn(*mut void, bool), place: @effects() extern "C" fn(*mut void) -> u32,
-    ) -> bool;
+        arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, lag: u32, plugged: bool,
+        prepare: extern "C" fn(*mut void, u32) -> i32, run: @effects() extern "C" fn(*mut void, bool),
+        place: @effects() extern "C" fn(*mut void) -> u32,
+    ) -> i32;
     @effects(sleep)
     fn dsp_unregister(arg: *mut void);
     @effects()
@@ -49,7 +50,6 @@ extern "C" {
 const EIO: i32 = 5;
 const ENOMEM: i32 = 12;
 const ENODEV: i32 = 19;
-const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
 
@@ -827,11 +827,16 @@ unsafe fn start(pdev: *mut pci_device, raw: *mut Hda) -> i32 {
         return a.vector;
     }
     wr32(a, INTCTL, INTCTL_GIE | (1u32 << a.stream));
-    if (!dsp_register(raw as *mut void, a.ring, RING, STEP, a.rates, hdaPrepare, hdaRun, hdaPlace)) {
-        Log.line(KLOG_INFO, "hda: %s: left alone: /dev/dsp plays on another card\0".ptr as *CChar, name, 0);
-        return -EBUSY;
+    let used = dsp_register(raw as *mut void, a.ring, RING, STEP, a.rates, 0, false, hdaPrepare, hdaRun, hdaPlace);
+    if (used < 0) {
+        Log.line(KLOG_INFO, "hda: %s: left alone: there are cards enough\0".ptr as *CChar, name, 0);
+        return used;
     }
-    Log.line(KLOG_INFO, "hda: %s: /dev/dsp plays here, on %u converter(s)\0".ptr as *CChar, name, a.playing as u64);
+    Log.line(
+        KLOG_INFO, if (used != 0) "hda: %s: /dev/dsp plays here, on %u converter(s)\0".ptr as *CChar
+            else "hda: %s: ready, with %u converter(s); /dev/dsp plays on another card\0".ptr as *CChar,
+        name, a.playing as u64,
+    );
     return 0;
 }
 

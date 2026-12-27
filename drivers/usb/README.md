@@ -4,8 +4,8 @@ The USB host stack (`docs/drivers/usb/`): the `xhci` module — the
 bus-independent core `usb.c` (the `usb` bus, enumeration, transfers,
 class-driver binding) and the xHCI controller driver `xhci.c` — and the
 class drivers' modules: `usb_storage` (bulk-only mass storage as a `struct
-blkdev`, `sda`), `usb_hub`, `usb_ether` (network adapters) and `usb_hid`
-(keyboards and mice). The shared header is `drivers/include/drivers/usb.h`.
+blkdev`, `sda`), `usb_hub`, `usb_audio` (speakers and headsets), `usb_ether`
+(network adapters) and `usb_hid` (keyboards and mice). The shared header is `drivers/include/drivers/usb.h`.
 
 The first bus here whose devices arrive after boot, have a parent that
 is a device, and leave with I/O in flight; the device model was built for

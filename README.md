@@ -106,7 +106,7 @@ limitations](docs/guide/limitations.md) has the details, and
   images exist for them.
 - **Desktop and devices.** No graphical desktop: a text console on the
   framebuffer only. No Wi-Fi, Bluetooth or GPU acceleration. Sound is
-  played on Intel HD Audio, by one program at a time, and not recorded.
+  played on Intel HD Audio and USB speakers, and not recorded.
 - **Scale.** No NUMA, no huge pages, no swap, and at most 64 CPUs. No
   CPU or memory hotplug, though PCIe disks can be added and removed.
 - **Security.** No KASLR. No UEFI Secure Boot signature. The root file

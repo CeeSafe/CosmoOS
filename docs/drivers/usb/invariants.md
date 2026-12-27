@@ -54,7 +54,7 @@ one longer than `USB_CONFIG_MAX` is refused, not truncated; a
 the wrong length, signature or tag fails the exchange and runs the
 reset recovery. Interfaces and endpoints beyond the static limits are
 dropped and counted. A network function's own descriptors and the string with its
-address are walked with every length checked again.
+address, and a sound function's, are walked with every length checked again.
 
 Check: `usb-enum` checks the parsed descriptors against each other and
 the raw length; the descriptor parser's refusals are exercised by the

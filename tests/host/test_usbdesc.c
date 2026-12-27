@@ -28,7 +28,7 @@
 
 #define ROUNDS 20000
 #define SEED 0xC05F5FA2026B0005ull
-#define USBDESC_DIGEST 0xcd07daa8fe22fec6ull
+#define USBDESC_DIGEST 0xb79a103eec6b5fdcull
 
 static uint64_t g_rng;
 static uint64_t g_digest;

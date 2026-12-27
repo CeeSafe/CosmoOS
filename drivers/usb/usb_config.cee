@@ -31,7 +31,7 @@ extern "C" {
         config: usb_config_descriptor;
         intf: [usb_interface; 4];
         nr_intf: u32;
-        raw_config: [u8; 512];
+        raw_config: [u8; 2048];
         raw_len: u32;
     }
     @effects(sleep)
@@ -50,7 +50,7 @@ const EINVAL: i32 = 22;
 const KLOG_INFO: u32 = 1;
 const KLOG_WARN: u32 = 2;
 const KLOG_ERROR: u32 = 3;
-const CONFIG_MAX: u32 = 512; // USB_CONFIG_MAX
+const CONFIG_MAX: u32 = 2048; // USB_CONFIG_MAX
 const CONFIG_LEN: u16 = 9;   // sizeof(struct usb_config_descriptor)
 const DT_CONFIG: u16 = 2;
 const GET_DESCRIPTOR: u8 = 6;
@@ -91,7 +91,7 @@ unsafe fn readOne(u: *mut usb_device, index: u8, head: *mut u8) -> i32 {
     }
     let d = Ptr.toBorrowMut(u);
     rc = usb_control_msg(
-        u, FROM_DEVICE, GET_DESCRIPTOR, which, 0, borrow mut d.raw_config as *mut [u8; 512] as *mut void, total, 0,
+        u, FROM_DEVICE, GET_DESCRIPTOR, which, 0, borrow mut d.raw_config as *mut [u8; 2048] as *mut void, total, 0,
     );
     if (rc < total as i32) {
         klog(

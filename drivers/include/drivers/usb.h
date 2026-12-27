@@ -102,7 +102,7 @@ enum usb_speed {
 
 #define USB_MAX_INTERFACES 4
 #define USB_MAX_ENDPOINTS  8      /* per interface, EP0 not counted */
-#define USB_CONFIG_MAX     512    /* the whole configuration descriptor */
+#define USB_CONFIG_MAX     2048   /* the whole configuration descriptor */
 #define USB_MAX_PORTS      32     /* root-hub ports a controller may have */
 
 struct usb_device;
@@ -182,9 +182,11 @@ struct usb_request {
                                      * `len` bytes, unmapped and unchecked (the IOMMU fault test) */
     bool debug_no_doorbell;         /* tests only: put the TRBs on the ring but never tell the controller,
                                      * so the request stays in flight until cancelled (a device that never answers) */
+    bool quiet;                     /* no interrupt for this one: it comes back with a later one's */
     uint32_t actual;                /* bytes moved, set at completion */
     int status;                     /* 0, -EPIPE (stall: the endpoint is halted), -EOVERFLOW (babble),
-                                     * -EIO, -ETIMEDOUT / -ECANCELED (usb_cancel), -ENODEV (gone) */
+                                     * -EIO, -ETIMEDOUT / -ECANCELED (usb_cancel), -ENODEV (gone), -EXDEV (an
+                                     * isochronous packet whose time had passed) */
     void (*done)(struct usb_request *r);   /* interrupt context; must not block */
     void *arg;
     void *hcd_priv;                 /* the HCD's, while in flight */

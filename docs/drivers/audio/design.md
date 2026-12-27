@@ -1,13 +1,15 @@
 # Sound
 
 A program writes samples to `/dev/dsp`, or through ALSA's library, and they
-come out of the machine's sound card. Three pieces do it, all in CeeSafe:
+come out of the machine's sound card, or of USB speakers. Four pieces do it,
+all in CeeSafe:
 
 | Piece | Where | What it knows |
 |---|---|---|
 | `dsp.cee` | `kernel-services/audio/`, in the kernel | `/dev/dsp`, what programs write and in which form, the sum of what they play, the ring |
 | `alsa.cee` | beside it | `/dev/snd`: the same card for programs that ask in ALSA's way |
 | `hda.cee` | `drivers/audio/`, the module `hda` | Intel High Definition Audio, the sound of nearly every PC since 2005 |
+| `usb_audio.cee` | `drivers/usb/`, the module `usb_audio` | USB speakers and headsets (`docs/drivers/usb/design.md`, "Speakers and headsets") |
 
 ## For a program
 
@@ -98,7 +100,10 @@ over what was written; recording.
 The driver gives `dsp_register` a ring of memory that the card reads round and
 round, always 16-bit stereo, with three functions: `prepare(rate)`, which may
 sleep, and `run(on)` and `place()`, which may not. The card's interrupt calls
-`dsp_moved` after each step.
+`dsp_moved` after each step. What `place` has passed is heard so many
+milliseconds later as the driver said: 0 for `hda`, up to 32 for USB. The two
+answers on how much waits (`GETODELAY`, ALSA's `DELAY`) have that in them, so
+that a film's picture fits its sound.
 
 - Up to eight programs play at once. Each has a **stream**: memory as long as
   the ring, in which its frames wait in the card's form: 8 bits widened, one
@@ -123,9 +128,21 @@ sleep, and `run(on)` and `place()`, which may not. The card's interrupt calls
 - Another rate waits until what the program wrote at the old one is played.
 
 One spin lock (`DSP`) covers all of it, and is held over `run` and `place`. A
-mutex (`PREPARE`) is held over `prepare` and over a change of the card:
+mutex (`CARDS`) is held over `prepare` and over a change of the card:
 `dsp_unregister` therefore returns only when none of the driver's functions
 runs or will run.
+
+## Several cards
+
+Up to four are known, and one is used: the one that was plugged in last, or
+else the first that was there from the beginning. So a headset takes over from
+the computer's own speakers when it is plugged in, and they play again when it
+goes. What waited in the ring is lost with the change. A program that writes to
+`/dev/dsp` goes on with the new card and does not hear of it. One of ALSA's is
+told that it was late (`EPIPE`), prepares the device again as after any such
+moment, and goes on. Without any card both get `ENODEV`.
+
+Nothing lets a user choose the card.
 
 ## `hda`
 
@@ -146,8 +163,7 @@ Commands go through the controller's two rings (CORB and RIRB) one at a time,
 only from probe and `prepare`; no answer in 10 ms counts as none.
 
 A controller whose codecs have digital outputs only (a graphics adapter's, for
-its monitor) is left alone, as is every one after the first that plays. The log
-says so:
+its monitor) is left alone. The log says so:
 
     hda: pci:00:1b.0: /dev/dsp plays here, on 2 converter(s)
     hda: pci:01:00.1: no analogue output
@@ -160,8 +176,8 @@ stop at remove keeps its memory (`device_retain_dma`).
 
 Recording; HDMI and S/PDIF; muting the speakers when
 headphones are plugged in; power saving; the settings that particular computers
-need beyond what their codec says; a volume that is kept; USB sound cards.
-Backlog DRV-39.
+need beyond what their codec says; a volume that is kept; a choice between
+cards. Backlog DRV-39.
 
 **It has not yet run on real hardware** (backlog DRV-38).
 
@@ -176,9 +192,11 @@ Backlog DRV-39.
 - `test_alsa` runs `alsa.cee` over `dsp.cee` with a card of its own: 3000 random
   tables are narrowed and the answers compared with a list made a second time,
   and a program goes through every state, by writes and by a mapping, and so
-  does a second thread while the first prepares the card.
+  does a second thread while the first prepares the card. Cards come and go
+  under a program of each kind.
 - `make test-sound` (CI, both architectures): QEMU's `intel-hda` and
   `hda-output`, whose sound goes to a WAV file on the host. The test plays
   files of its own, then measures the recording in pieces of 20 ms: the tones,
   their sides, how long and how loud. `tests/linux/lxdsp.c` and `lxalsa.c` are
-  the Linux programs in it.
+  the Linux programs in it. Then QEMU's `usb-audio`, which records to a file of
+  its own, is plugged in, played on and pulled out again.

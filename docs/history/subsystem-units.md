@@ -5550,3 +5550,14 @@ See the [history index](README.md).
     faults.
   - Backlog NET-8 narrowed.
   - Report: `docs/audit/2026-12-25-tcp-timestamps-report.md`.
+- **USB speakers and headsets** (2026-12-25, `usb-audio`):
+  - The module `usb_audio`: the USB Audio Class 1.0 and 2.0, playing, with
+    devices that have a clock of their own.
+  - Isochronous transfers to a device in `xhci.c`; what a controller is told
+    of an endpoint in `drivers/usb/xhci_ep.cee`; configurations of up to 2048
+    bytes.
+  - `dsp.cee` knows several cards: the one plugged in last plays, and the one
+    before it again when that goes.
+  - `test_usb_audio`; QEMU's `usb-audio` in `make test-sound`.
+  - Backlog DRV-39 narrowed.
+  - Report: `docs/audit/2026-12-25-usb-audio-report.md`.
