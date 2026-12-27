@@ -29,6 +29,8 @@ The release after v1.1.3 adds six more:
 - `make`: GNU make, for the compiler that every system has (`cc`, which is
   TinyCC: C, no C++). Source with a `configure` script often builds with
   `./configure --disable-shared && make`.
+- `ceesafec`: the CeeSafe compiler. `ceesafec build hello.cee` makes the
+  program `hello` with the system's `cc`, and `ceesafec new` a package.
 
 `pkg` checks every index and every package against the public
 keys in `/etc/pkg/keys`, and refuses anything signed by another key or

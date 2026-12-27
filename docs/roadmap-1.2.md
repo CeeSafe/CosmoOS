@@ -111,6 +111,10 @@ it again, the same byte for byte (`make test-selfhost`, stage `make`).
 `patch` is an applet. Since the `metadata-cache` unit (2026-12-26) it builds
 BusyBox there too, in the same test's stage `busybox`.
 
+The `ceesafec-package` unit (2026-12-24) adds the CeeSafe compiler, the
+`ceesafec` package: it makes on the target the same C of the kernel's sources
+as the build machine's, and `cc` builds it from its own C there.
+
 - [x] **Acceptance:** on the installed system GNU make builds itself
   from its release tarball and the rebuilt `make` builds it again; then
   `make` and `cc` build BusyBox 1.37.0 from source with the checked-in

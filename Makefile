@@ -92,6 +92,7 @@ include $(ROOT)/ports/valkey/valkey.mk
 include $(ROOT)/ports/openssl/openssl.mk
 include $(ROOT)/ports/python/python.mk
 include $(ROOT)/ports/make/make.mk
+include $(ROOT)/ports/ceesafec/ceesafec.mk
 include $(ROOT)/ports/curl/curl.mk
 include $(ROOT)/ports/git/git.mk
 include $(ROOT)/tools/clang-eval/clang.mk
@@ -720,11 +721,11 @@ test-pkg-net: $(IMAGE) $(PKG_INDEX) release-set
 # lines for the calls it lacks (the test reads them), without the boot's
 # self-tests.
 .PHONY: test-ports
-test-ports: $(IMAGE) $(SERVER_INDEX) $(ZLIB_TAR)
+test-ports: $(IMAGE) $(SERVER_INDEX) $(ZLIB_TAR) $(CSC_TAR)
 	$(Q)QEMU_ARCH=$(ARCH) QEMU_MEM=$(QEMU_MEM) QEMU_SMP=$(QEMU_SMP) QEMU_ACCEL=$(QEMU_ACCEL) \
 		$(PYTHON) $(ROOT)/tests/boot/ports_test.py --image $(IMAGE) --repo $(SERVER_REPO) --sign-key $(PKGSIGN_KEY) \
 		--zlib-source $(ZLIB_TAR) \
-		--arch $(ARCH) --workdir $(OUT)/test-ports --timeout $(BOOT_TIMEOUT)
+		--ceesafec-seed $(CSC_TAR) --arch $(ARCH) --workdir $(OUT)/test-ports --timeout $(BOOT_TIMEOUT)
 
 # The virtio-gpu unit's acceptance test (tests/boot/display_test.py,
 # docs/drivers/virtio/testing.md, "virtio-gpu"): the console on a

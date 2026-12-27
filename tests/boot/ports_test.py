@@ -57,6 +57,11 @@ scripts/publish-repo.py does) over HTTPS from 127.0.0.1 (the guest's
   m. `pkg install make`: a makefile whose parts are built side by side, only
      what changed again, and a failure that is one; and zlib, whose own test
      passes. make itself and BusyBox are test-selfhost's.
+  e. `pkg install ceesafec`: a CeeSafe program with threads and sockets built
+     by it and the system's cc, and one it refuses; the C it makes of some of
+     the kernel's sources, the same as this machine's ceesafec makes; then
+     the compiler built from its own C by the system's cc, and the same again
+     with that one.
   u. `pkg install tmux`; a session started in one ssh connection, detached,
      and found again by the next with its window as it was.
   z. No program a port installs met a system call the Linux personality
@@ -70,6 +75,7 @@ Exit 0 PASS, 1 FAIL.
 import argparse
 import fcntl
 import hashlib
+import io
 import os
 import pty
 import re
@@ -79,6 +85,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import termios
 import time
 
@@ -91,11 +98,13 @@ from net_login_test import WIN_COLS, WIN_ROWS, free_port, ssh_base, ssh_run, ssh
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PKGBUILD = os.path.join(ROOT, "tools", "pkgbuild.py")
 DAY = 86400
+install_test.TARGET_MIB = 512   # every port installed, and what steps m and e unpack and build beside them
 # The programs the ports install: a call the Linux personality lacks, made by
 # one of them, fails the test (z). The base system's are reported, not judged.
 PORT_PROGRAMS = {"nano", "curl", "git", "git-remote-https", "git-remote-http", "ssh", "scp", "sftp", "ssh-keygen",
                  "sshd", "sshd-session", "sshd-auth", "ceesshd", "sqlite3", "valkey-server", "valkey-cli",
-                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3", "make"}
+                 "valkey-benchmark", "tmux", "tmux: server", "tmux: client", "openssl", "python3", "make",
+                 "ceesafec", "ceesafec2", "work", "work-static", "work2"}
 
 
 def utc(t):
@@ -749,6 +758,62 @@ def stage_make(args, b, results, www, server):
                    f"({took:.0f} s)")
 
 
+# Sources of CosmoOS's for step e, with the flags that scripts/cee-gen.py gives each: the largest of the kernel's, one with
+# floating point, a program's part and two more.
+FREESTANDING = ["--profile", "freestanding"]
+KERNEL = FREESTANDING + ["--no-float", "--kernel", "cosmoos"]
+CEESAFE_SOURCES = {"kernel-services/network/tcp.cee": KERNEL, "kernel-services/network/netlink.cee": KERNEL,
+                   "kernel/memory/swap.cee": KERNEL, "libc/src/fpconv.cee": FREESTANDING,
+                   "userland/system/upgrade_parts.cee": FREESTANDING + ["--no-float"]}
+
+
+def ceesafe_sources(work, out):
+    """OUT, the archive that tests/ceesafeport/check.sh takes: work.cee, some of CosmoOS's sources, and `list`: for each the
+    digest of the C that this machine's ceesafec, which built the system, makes of it."""
+    lines = []
+    d = os.path.join(work, "ceesafe")
+    with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as tar:
+        tar.add(os.path.join(ROOT, "tests", "ceesafeport", "work.cee"), "work.cee")
+        for i, (source, flags) in enumerate(CEESAFE_SOURCES.items()):
+            made = os.path.join(d, str(i))
+            subprocess.run([os.environ.get("CEESAFEC", "ceesafec"), "build", *flags, "--emit", "c", "-o", made, source],
+                           cwd=ROOT, check=True)
+            with open(os.path.join(made, "main.c"), "rb") as f:
+                lines.append(" ".join([hashlib.sha256(f.read()).hexdigest(), source, *flags]) + "\n")
+            tar.add(os.path.join(ROOT, source), source)
+        info = tarfile.TarInfo("list")
+        info.size = len("".join(lines))
+        tar.addfile(info, io.BytesIO("".join(lines).encode()))
+
+
+def stage_ceesafec(args, b, results, www, server):
+    """e: ceesafec, tests/ceesafeport/check.sh: a program, the kernel's own sources, and the compiler from its C by the
+    system's compiler."""
+    shutil.copy(os.path.join(ROOT, "tests", "ceesafeport", "check.sh"), os.path.join(www, "ceesafec.sh"))
+    shutil.copy(args.ceesafec_seed, www)
+    ceesafe_sources(args.workdir, os.path.join(www, "cee.tar"))
+    names = ["ceesafec.sh", os.path.basename(args.ceesafec_seed), "cee.tar"]
+    out = b.status("pkg install ceesafec && ceesafec --version", "cinst")
+    need(out, r"^cinst=0$", "pkg install ceesafec")
+    version = need(out, r"^ceesafec (\d+\.\d+\.\d+)$", "ceesafec --version").group(1)
+    b.per_command(1800)
+    t0 = time.monotonic()
+    # On the disk: /tmp is memory, with too little room for the compiler's C, 53 MB, and what is made of it.
+    out = b.status("mkdir /root/cee && cd /root/cee && " +
+                   " && ".join(f"curl -fsS -O https://10.0.2.2:{server.port}/{n}" for n in names) +
+                   " && sh ./ceesafec.sh /root/cee/work " + " ".join("/root/cee/" + n for n in names[1:]), "cee")
+    b.per_command(360)
+    need(out, r"^cee=0$", "check.sh")
+    for part in ("program", "kernel", "itself"):
+        need(out, rf"^{part} ok$", f"check.sh: {part}")
+    need(b.status("cd / && rm -rf /root/cee", "ceerm"), r"^ceerm=0$", "the build's files removed")
+    results.append(f"e. pkg install ceesafec ({version}): a program with threads, a lock, a server and its clients, built with "
+                   f"the system's cc, linked both ways, and stopped at an index past the end; a value used after its move "
+                   f"refused; the C of {len(CEESAFE_SOURCES)} of CosmoOS's own sources the same as this machine's ceesafec "
+                   f"makes; the compiler built from its C by the system's cc, which makes the same of them "
+                   f"({time.monotonic() - t0:.0f} s)")
+
+
 def stage_ports(args, results, inst):
     work = args.workdir
     tls, www = os.path.join(work, "tls"), os.path.join(work, "www")
@@ -791,6 +856,7 @@ def stage_ports(args, results, inst):
         stage_openssl(b, results, server)
         stage_python(b, results, www, server, untrusted)
         stage_make(args, b, results, www, server)
+        stage_ceesafec(args, b, results, www, server)
 
         login_key(work, b)
         waited = ssh_wait(work, port, strict=False)
@@ -839,6 +905,7 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--repo", required=True, help="the ports repository (make server-ports's SERVER_REPO)")
     ap.add_argument("--zlib-source", required=True, help="zlib's archive, for step m")
+    ap.add_argument("--ceesafec-seed", required=True, help="the archive of the C that ceesafec makes of itself")
     ap.add_argument("--sign-key", required=True, help="the key the build signed it with (PKGSIGN_KEY)")
     ap.add_argument("--arch", required=True)
     ap.add_argument("--workdir", required=True)

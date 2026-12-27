@@ -38,8 +38,9 @@ its `cc` wrapper, so nothing is built twice:
   `va_list` on x86-64, atomics) built by the target's clang, tcc's own
   switch for doing so, since the tcc just built cannot run on the build
   host.
-- Six patches, all applied on both architectures, the first two for AArch64
-  and the others for building BusyBox, whose makefiles are the Linux kernel's.
+- Eight patches, all applied on both architectures: two for AArch64, one for
+  CeeSafe's runtime, one for a full disk, and four for building BusyBox, whose
+  makefiles are the Linux kernel's.
   `armflush-clang.patch`: AArch64's `__clear_cache`
   (`lib/armflush.c`) calls `__arm64_clear_cache`, a builtin only tcc has;
   built by clang it cleans the data cache and invalidates the instruction
@@ -62,6 +63,11 @@ its `cc` wrapper, so nothing is built twice:
   `paren-string.patch`: `char s[] = ("text")`. `link-group.patch`:
   `-Wl,--start-group` and `--end-group`, whose libraries are gone through
   until they give no more, and two options that are passed over.
+  `atomic-n.patch`: gcc's atomics by value (`__atomic_load_n` and the rest),
+  `__atomic_test_and_set`, `__atomic_clear` and `__atomic_thread_fence`, which
+  need no header; tcc had some of them in its `stdatomic.h`.
+  `write-errors.patch`: a write that fails, as on a full disk, is an error; tcc
+  left a short file and said that all was well.
 - `--extra-cflags="-Wall -O2 -DCONFIG_RUNMEM_RO=1 -ffile-prefix-map=..."`:
   configure's own `-Wall -O2`, which `--extra-cflags` replaces;
   `CONFIG_RUNMEM_RO=1`, so `tcc -run` maps the code it generated read and

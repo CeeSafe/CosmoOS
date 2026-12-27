@@ -1,0 +1,86 @@
+// What a program on the system asks of it: threads and a lock, a server and its clients on the loopback as tasks, a
+// file, and a check at run time that stops the program (tests/ceesafeport/check.sh).
+
+struct Tally {
+    count: u64;
+}
+
+fn threads() -> u64 {
+    let tally = Arc<Mutex<Tally>>.create(Mutex<Tally>.create(Tally { count: 0 })!)!;
+    var workers = Vector<Thread<void>>.create();
+    for (n in 0..4u64) {
+        let mine = tally.clone();
+        workers.push(Thread.spawn(move () => {
+            for (m in 0..250u64) {
+                var guard = mine.get().lock();
+                let data = guard.data();
+                data.count += 1;
+            }
+        })!)!;
+    }
+    workers.clear(); // destroying the threads joins them
+    var guard = tally.get().lock();
+    return guard.data().count;
+}
+
+enum WorkError {
+    NoMemory,
+    @from Io(IoError),
+    @from Async(AsyncError),
+}
+
+async fn answer(listener: borrow AsyncTcpListener) -> Result<void, WorkError> {
+    for (n in 0..8u32) {
+        let stream = await listener.accept()?;
+        await stream.write("hello\n".bytes())?;
+        stream.shutdownWrite()?;
+    }
+    return Ok();
+}
+
+async fn ask(port: u16) -> Result<u32, WorkError> {
+    let stream = await AsyncTcpStream.connect("127.0.0.1", port)?;
+    var buffer: [u8; 16] = [0; 16];
+    var total: u32 = 0;
+    loop {
+        let got = await stream.read(mut buffer[..])?;
+        if (got == 0) {
+            return Ok(total);
+        }
+        total += truncate<u32>(got);
+    }
+}
+
+async fn talk(listener: borrow AsyncTcpListener, port: u16) -> Result<u32, WorkError> {
+    var total: u32 = 0;
+    await Async.scope(WorkError.NoMemory, (s) => {
+        s.spawn(async () => await answer(listener));
+        s.spawn(async () => {
+            for (n in 0..8u32) {
+                total += await ask(port)?;
+            }
+            return Ok();
+        });
+    })?;
+    return Ok(total);
+}
+
+fn main() {
+    Console.write("threads ");
+    Console.writeLine(threads());
+
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+    let port = listener.port()!;
+    match (Async.run(talk(borrow listener, port))) {
+        Ok(total) => { Console.write("sockets "); Console.writeLine(total); }
+        Err(_) => { Console.writeLine("sockets failed"); }
+    }
+
+    let numbers = [1u32, 2, 3];
+    var index: usize = 0;
+    for (n in numbers) {
+        index += n as usize;
+    }
+    Console.writeLine("past the end");
+    Console.writeLine(numbers[index]);
+}
