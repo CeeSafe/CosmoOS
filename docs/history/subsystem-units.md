@@ -5500,3 +5500,9 @@ See the [history index](README.md).
   - `sched-load` blamed placement for a move of `test-chaos`. A batch of probes with a move in
     it is made anew.
   - Backlog TEST-44. Report: `docs/audit/2026-12-27-moved-probe-report.md`.
+- **A root that comes late** (2026-12-25, `late-root`):
+  - The kernel waits for the disk that `root=` names, 10 s at most: an
+    installed system starts from a USB disk behind a hub, or a slow one.
+  - `make test-install` starts the installed disk and the live image that way.
+  - Backlog BOOT-6 closed.
+  - Report: `docs/audit/2026-12-25-late-root-report.md`.

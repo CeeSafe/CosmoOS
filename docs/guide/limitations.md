@@ -134,8 +134,8 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   under LVM or LUKS are not read. An image in a file cannot be mounted, only one
   on a disk, a stick or a disc (backlog VFS-15), and a disc drive on SATA is not
   driven (backlog DRV-35).
-- A root disk that appears late (USB storage) is not waited for: init
-  stays on the live root and says so.
+- A root disk that appears late, as one on USB may, is waited for 10
+  seconds at most. After that init stays on the live root and says so.
 
 ## Packages
 

@@ -34,7 +34,7 @@ Open lines (struck lines are not counted):
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 1 | 4 | 8 |
-| Boot chain and verified boot | 0 | 2 | 3 | 1 | 6 |
+| Boot chain and verified boot | 0 | 2 | 2 | 1 | 5 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **15** | **37** | **124** | **225** |
+| **all** | **49** | **15** | **36** | **124** | **224** |
 
 ## Block devices
 
@@ -79,7 +79,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.~~ Done 2026-12-24: the loader measures them into registers 8 and 9, and `/sys/class/tpm` shows them ([report](audit/2026-12-24-measured-boot-report.md)); the firmware's event log is not handed on.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
 - ~~**BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever.~~ Done 2026-12-24: a security version in each kernel and a floor in the firmware ([report](audit/2026-12-24-boot-floor-report.md)). A bad loader is still for `dbx`.
-- **BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.
+- ~~**BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.~~ Done 2026-12-25 ([report](audit/2026-12-25-late-root-report.md)).
 - **BOOT-7** usability, S. The loader allocates below 4 GiB only (`LOADER_ALLOC_LIMIT`); a machine with all RAM above cannot boot.
 - ~~**BOOT-9** security, M. No TPM-sealed key: an encrypted root unlocks unattended only through a key file on the unencrypted ESP.~~ Done 2026-12-24: `cosmo-tpm enroll` ([report](audit/2026-12-24-tpm-unlock-report.md)); it knows nothing of a TPM on a bus that is listened to.
 - **BOOT-8** nice-to-have, S. `direct_map_size` covers the RSDP's tables, not those reached through the FADT (DSDT, FACS).
