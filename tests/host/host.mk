@@ -131,7 +131,7 @@ HOST_SPAWN_REQUEST_SRCS := $(HOST_COMMON_SRCS) kernel/syscall/procs.c kernel/cee
 # tables and the vnode cache are the test's.
 HOST_PROCFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
-	kernel/core/printf.c kernel/process/cred.c \
+	kernel/core/printf.c kernel/process/cred.c kernel/process/spec_control.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_procfs.c
 HOST_INET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/inet.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_inet.c
@@ -215,7 +215,7 @@ HOST_SYSLOGD_SRCS := $(HOST_COMMON_SRCS) userland/system/syslogd.c kernel/ceesaf
 	tests/host/ceesafe_panic.c tests/host/test_syslogd.c
 HOST_WALLCLOCK_SRCS := $(HOST_COMMON_SRCS) kernel/timer/wallclock.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_wallclock.c
-HOST_SPEC_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/spec.c kernel/ceesafe/ceesafe_rt_core.c \
+HOST_SPEC_SRCS := $(HOST_COMMON_SRCS) kernel/arch/x86_64/spec.c kernel/process/spec_control.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_spec.c
 # Memory by turns: the page tables are the test's.
 HOST_TURN_SRCS := $(HOST_COMMON_SRCS) kernel/memory/turn.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c \
@@ -673,7 +673,7 @@ $(HOST_OUT)/test_acpi_devices: $(call src_paths,$(HOST_ACPIDEV_SRCS)) $(wildcard
 $(HOST_OUT)/test_spec: $(call src_paths,$(HOST_SPEC_SRCS) kernel/arch/aarch64/spec.c) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(CEE_GEN) $(call src_paths,$(HOST_SPEC_SRCS)) $(HOST_LDFLAGS) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_DEFAULT_SOURCE -I$(CEE_GEN) -I$(ROOT)/kernel/arch/aarch64/include $(call src_paths,$(HOST_SPEC_SRCS)) $(HOST_LDFLAGS) -o $@
 
 $(HOST_OUT)/test_turn: $(call src_paths,$(HOST_TURN_SRCS)) | $(CEE_STAMP)
 	$(call log,HOSTCC,$@)

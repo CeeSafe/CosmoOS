@@ -5519,3 +5519,11 @@ See the [history index](README.md).
   - Supplementary groups at login work since BusyBox's `login`; a test says so.
   - Backlog SEC-3 and SEC-12 closed.
   - Report: `docs/audit/2026-12-25-walk-root-report.md`.
+- **What a program asks of speculation** (2026-12-25, `spec-control`):
+  - `prctl(PR_SET_SPECULATION_CTRL)`: a thread turns store bypass off for
+    itself, or says that it needs no STIBP (`kernel/process/spec_control.cee`).
+  - AArch64: `PSTATE.SSBS` is a program's own bit, `HWCAP_SSBS` says so, and
+    neither it nor `PSTATE.DIT` is lost to a signal any more.
+  - `test_spec`; `lxspec` in every boot.
+  - Backlog SEC-17 closed, SEC-25 opened.
+  - Report: `docs/audit/2026-12-25-spec-control-report.md`.

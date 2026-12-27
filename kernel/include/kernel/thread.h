@@ -141,7 +141,7 @@ struct thread {
     uint64_t sig_pending, sig_blocked;  /* under proc->lock */
     uint64_t seccomp;   /* the filters its calls go through, 0 for none (kernel/syscall/seccomp.cee) */
     uint64_t trace;                     /* its tracer's record of it, 0 for none, 1 past its last hook (ptrace.cee) */
-    bool single_step;                   /* it runs one instruction for its tracer: the CPU's step control while it is on it */
+    uint8_t spec; bool single_step;     /* what it asked of speculation (spec_control.cee); it runs one instruction for its tracer: the CPU's step control while it is on it */
     uint64_t sig_saved_blocked;         /* the mask to restore after a temporary one (sig_restore_blocked) */
     bool sig_restore_blocked;
     /* Job control (docs/kernel/process/design.md, "Stopping"): set on every thread when the process stops, and a
@@ -159,11 +159,8 @@ struct thread {
     uint64_t syscall_nr, syscall_arg0, syscall_resume;  /* the call in progress, for SA_RESTART; Linux restart_syscall's sleep end */
     uint64_t clear_child_tid;           /* Linux: zeroed and futex-woken at exit */
     uint64_t set_child_tid;             /* Linux fork: the tid is written here before the first user instruction */
-    uint32_t user_tid;                  /* the id userland sees, in either personality: the pid for a
-                                           process's first thread, 0x10000 + tid for the rest, so a
-                                           thread id and a pid can never collide. Distinct from `tid`
-                                           above, which is the scheduler's own and never leaves the
-                                           kernel. */
+    uint32_t user_tid;                  /* the id userland sees: the pid for a process's first thread, 0x10000 + tid for the rest,
+                                           so that the two never collide. `tid` above is the scheduler's own. */
     uint64_t held_mutex_seq;   /* lockdep: bounded readers reject active/changed writes */
     /* (own) schedule()'s restore loop, debug builds only. Last, so the fields above keep their offsets
      * (docs/kernel/scheduler/invariants.md S31): whether this thread is inside schedule_internal's
@@ -244,6 +241,9 @@ bool thread_reaper_idle(void);
 /* seccomp.cee: a new thread takes its maker's filters (under the process's lock when they share one), and gives them back. */
 void seccomp_inherit(struct thread *t, struct thread *from);
 void seccomp_free(struct thread *t);
+enum { SPEC_STORE_OFF = 1, SPEC_STORE_ON = 2, SPEC_STORE_HELD = 4, SPEC_STORE_NOEXEC = 8, SPEC_TARGETS_ON = 16, SPEC_TARGETS_HELD = 32 };
+enum { SPEC_STORE_SAFE = 1, SPEC_STORE_SWITCH = 2, SPEC_STORE_KEPT = 4, SPEC_HAS_TARGETS = 8, SPEC_TARGETS_KEPT = 16, SPEC_TARGETS_SWITCH = 32 };
+void spec_control_exec(struct thread *t);   /* spec_control.cee: `spec`'s bits, and arch_spec_has's */
 
 /* ptrace.cee: the hooks of a traced thread (docs/kernel/process/design.md, "Tracing"). Each does nothing for any other. */
 enum trace_event { TRACE_FORK = 1, TRACE_VFORK = 2, TRACE_CLONE = 3 };

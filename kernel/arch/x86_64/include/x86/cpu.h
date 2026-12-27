@@ -49,7 +49,7 @@ const struct x86_cpu_info *x86_cpu_info(void);
 /* The speculation policy: spec.cee decides, spec_ops.S has the instructions. */
 void x86_spec_init(void);
 void x86_spec_cpu_start(void);
-void x86_spec_run(uint32_t cpu, int32_t pid, uint64_t root); void x86_spec_guest(uint32_t cpu, uint64_t page);
+void x86_spec_run(uint32_t cpu, int32_t pid, uint64_t root); void x86_spec_guest(uint32_t cpu, uint64_t page); void x86_spec_thread(uint32_t cpu, uint8_t wishes);
 void x86_spec_clear_buffers(void);
 
 /* AP entry from the trampoline, on the bootstrap stack, interrupts off. */

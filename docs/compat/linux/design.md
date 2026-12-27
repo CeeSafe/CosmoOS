@@ -429,6 +429,11 @@ do no more (the last, a whole `fsync`).
   every other reader of the file).
 - **`prctl(PR_SET_NAME)`** names the calling thread, and the process too when
   that is its first thread: what `/proc` and `ps` show.
+- **`prctl(PR_SET_SPECULATION_CTRL)`** and `PR_GET_SPECULATION_CTRL` are the
+  thread's, for store bypass and for branch targets
+  ([speculation](../../kernel/security/speculation.md), "What a program may
+  ask"). On AArch64 the second is `-ENODEV`, as on Linux; where Linux starts a
+  program with store bypass on, it is off here until asked for.
 - **`madvise(MADV_DONTNEED)`** on private anonymous memory takes the pages
   out of the tables and gives them back, 32 at a time under the space's
   lock; the next touch finds zeros. Allocators (jemalloc, Go's) count on

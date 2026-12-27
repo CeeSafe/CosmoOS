@@ -56,7 +56,7 @@ aarch64_spec_guest_left:
 5:  ret
     .size aarch64_spec_guest_left, . - aarch64_spec_guest_left
 
-    /* void aarch64_spec_read_ids(uint64_t ids[4]) */
+    /* void aarch64_spec_read_ids(uint64_t ids[5]) */
     .globl aarch64_spec_read_ids
     .type aarch64_spec_read_ids, @function
 aarch64_spec_read_ids:
@@ -66,6 +66,8 @@ aarch64_spec_read_ids:
     mrs x1, id_aa64mmfr1_el1
     mrs x2, S3_0_c0_c6_2        /* ID_AA64ISAR2_EL1 */
     stp x1, x2, [x0, #16]
+    mrs x1, id_aa64pfr1_el1
+    str x1, [x0, #32]
     ret
     .size aarch64_spec_read_ids, . - aarch64_spec_read_ids
 

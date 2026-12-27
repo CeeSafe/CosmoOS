@@ -329,7 +329,8 @@ if _MODCYCLE:
 # absent protection must not appear.
 if GUARD:
     if ARCH == "aarch64":
-        REQUIRED_MARKERS += [r"^\[ INFO\] hardening: aarch64: pan wxn$"]
+        REQUIRED_MARKERS += [r"^\[ INFO\] hardening: aarch64: pan wxn$",
+                             r"^\[ INFO\] speculation: aarch64: .*, store bypass off but for programs that ask$"]
     else:
         REQUIRED_MARKERS += [r"^\[ INFO\] hardening: x86-64: nx smep smap umip$", r"^usertest: umip: enforced$",
                              r"^\[ INFO\] speculation: x86-64: .*page tables of their own for programs",
@@ -666,6 +667,9 @@ LINUXTEST_MARKERS = [
     r"^lxjit: no page is both at once$",
     r"^lxjit: self ok$",
     r"^lxjit: ok$",
+    # lxspec: what a program asks of the processor's running ahead.
+    r"^lxspec: ask ok$",
+    r"^lxspec: ok$",
     # lxnetlink: the network by netlink.
     r"^lxnetlink: ports ok$",
     r"^lxnetlink: links ok$",
@@ -775,6 +779,11 @@ LINUXTEST_MARKERS = [
 ]
 if USBCD:
     LINUXTEST_MARKERS += [r"^lxext: drive ok$"]
+if ARCH == "aarch64":
+    LINUXTEST_MARKERS += [r"^lxspec: bit ok$"]
+    if GUARD:   # its Cortex-A76 has the bit that the Cortex-A72 has not
+        LINUXTEST_MARKERS += [r"^lxspec: stores kept in order but for a program that asks$", r"^lxspec: heirs ok$",
+                              r"^lxspec: change ok$", r"^lxspec: exec ok$"]
 MUSL_MARKER = r"^hello from musl on Linux x86_64 \(pid \d+\)$"
 # The musl event-loop program (tests/linux/epoll_musl.c): a closed fd leaves
 # every epoll set it was in (the epoll-close unit).

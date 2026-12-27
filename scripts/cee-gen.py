@@ -182,6 +182,8 @@ PORTS = [
     ("kernel/process/ptrace.cee", "kernel/process/ptrace.c", "Tracing a process (ptrace)", None, True),
     ("kernel/process/ptimer.cee", "kernel/process/ptimer.c", "POSIX timers (timer_create)",
      "kernel/include/kernel/ptimer_types.h", True),
+    ("kernel/process/spec_control.cee", "kernel/process/spec_control.c",
+     "What a thread may ask of the processor's running ahead (prctl's speculation control)", None, True),
     ("kernel/process/sigsend.cee", "kernel/process/sigsend.c", "Sending a signal to a process or a thread (signal.h)", None, True),
     ("kernel/core/extable.cee", "kernel/core/extable.c", "The exception fixup table (extable.h)", None, False),
     ("kernel/core/utsns.cee", "kernel/core/utsns.c", "The uts namespace (utsns.h)", None, True),

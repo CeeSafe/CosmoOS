@@ -12,6 +12,16 @@
 //
 // aarch64_spec_decide is pure: tests/host/test_spec.c asks it about real processors.
 
+@header("aarch64/trapframe.h", "kernel/thread.h")
+extern "C" {
+    const SPEC_STORE_ON: u8 = 2;
+    const SPEC_STORE_SAFE: u32 = 1;
+    const SPEC_STORE_SWITCH: u32 = 2;
+    const SPEC_STORE_KEPT: u32 = 4;
+    @cvalue("offsetof(struct arch_trap_frame, spsr) / sizeof(uint64_t)")
+    const FRAME_SPSR: usize = 33;
+}
+
 // spec_ops.S.
 extern "C" {
     fn aarch64_spec_read_ids(ids: *mut u64);
@@ -30,6 +40,8 @@ struct aarch64_spec_cpu {
     isar2: u64;             // ID_AA64ISAR2_EL1: CLRBHB
     firmware_targets: bool; // SMCCC_ARCH_WORKAROUND_1
     firmware_history: bool; // SMCCC_ARCH_WORKAROUND_3
+    pfr1: u64;              // ID_AA64PFR1_EL1: SSBS
+    firmware_store: i32;    // what it says of SMCCC_ARCH_WORKAROUND_2 on this core, STORE_UNKNOWN where nothing
 }
 
 /// What to do, and what stays open.
@@ -41,6 +53,9 @@ struct aarch64_spec_plan {
     open_history: bool;
     open_programs: bool; // one program can steer another's branches
     open_store: bool;    // a load may run ahead of an older store
+    store_leaks: bool;   // it would, were nothing done
+    store_bit: bool;     // PSTATE.SSBS says whether it may, and is each program's own
+    timing_bit: bool;    // PSTATE.DIT, a program's own as well: instructions whose time tells nothing of their data
 }
 
 const ENTRY_INSTRUCTION: u32 = 1 << 31;
@@ -51,7 +66,13 @@ const PSCI_FEATURES: u32 = 0x8400_000A;
 const SMCCC_VERSION: u32 = 0x8000_0000;
 const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
 const SMCCC_ARCH_WORKAROUND_1: u32 = 0x8000_8000;
+const SMCCC_ARCH_WORKAROUND_2: u32 = 0x8000_7FFF;
 const SMCCC_ARCH_WORKAROUND_3: u32 = 0x8000_3FFF;
+const STORE_ON: i32 = 0; // the firmware keeps stores in order, and does from the start, until it is told not to
+const STORE_UNKNOWN: i32 = -1;
+
+const PSTATE_SSBS: u64 = 1 << 12;
+const PSTATE_DIT: u64 = 1 << 24;
 
 fn field(register: u64, at: u32) -> u32 => truncate<u32>((register >> at) & 0xF);
 
@@ -93,7 +114,7 @@ unsafe fn decide(cpu: *aarch64_spec_cpu, smc: bool, plan: *mut aarch64_spec_plan
     let csv2 = field(c.pfr0, 56);
     var p = aarch64_spec_plan {
         entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false,
-        open_store: false,
+        open_store: false, store_leaks: false, store_bit: field(c.pfr1, 4) != 0, timing_bit: field(c.pfr0, 48) != 0,
     };
     if (!inOrder(part)) {
         // CSV2 3 keeps history apart as well, ECBHB at an exception; Cortex-A510 and A520 do not run far enough ahead.
@@ -115,7 +136,9 @@ unsafe fn decide(cpu: *aarch64_spec_cpu, smc: bool, plan: *mut aarch64_spec_plan
         }
         // Without FEAT_CSV3 only the cores Arm names are known not to: A57, A72, A73.
         p.open_meltdown = field(c.pfr0, 60) == 0 && part != 0xD07 && part != 0xD08 && part != 0xD09;
-        p.open_store = true;
+        // 1 and -2 are the firmware's words for a core that needs nothing.
+        p.store_leaks = c.firmware_store == STORE_ON || c.firmware_store == STORE_UNKNOWN;
+        p.open_store = !p.store_bit && c.firmware_store == STORE_UNKNOWN;
     }
     plan.write(p);
 }
@@ -124,6 +147,7 @@ unsafe fn decide(cpu: *aarch64_spec_cpu, smc: bool, plan: *mut aarch64_spec_plan
 /// Written by one CPU at a time, as each starts.
 static mut PLAN: aarch64_spec_plan = aarch64_spec_plan {
     entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false, open_store: false,
+    store_leaks: false, store_bit: true, timing_bit: true,
 };
 static mut FIRMWARE: Firmware = Firmware { present: false, hvc: false, targets: false, history: false };
 
@@ -137,16 +161,19 @@ struct Firmware {
 /// This CPU's plan.
 /// Safety: AArch64, after the firmware was asked.
 unsafe fn mine() -> aarch64_spec_plan {
-    var ids: [u64; 4] = [0; 4];
-    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 4] as *mut u64);
+    var ids: [u64; 5] = [0; 5];
+    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 5] as *mut u64);
     let f = Ptr.toBorrow(borrow mut FIRMWARE as *mut Firmware as *Firmware);
     let cpu = aarch64_spec_cpu {
         midr: ids[0], pfr0: ids[1], mmfr1: ids[2], isar2: ids[3], firmware_targets: f.targets,
-        firmware_history: f.history,
+        firmware_history: f.history, pfr1: ids[4],
+        // Each core for itself: in one machine some may need it.
+        firmware_store: if (f.present) truncate<i32>(aarch64_smccc(f.hvc, SMCCC_ARCH_FEATURES, SMCCC_ARCH_WORKAROUND_2 as u64))
+            else STORE_UNKNOWN,
     };
     var plan = aarch64_spec_plan {
         entry: 0, call_firmware: false, open_meltdown: false, open_history: false, open_programs: false,
-        open_store: false,
+        open_store: false, store_leaks: false, store_bit: false, timing_bit: false,
     };
     decide(borrow cpu as *aarch64_spec_cpu, !f.hvc, borrow mut plan as *mut aarch64_spec_plan);
     return plan;
@@ -165,7 +192,47 @@ unsafe fn cpuStart() {
     all.open_history = all.open_history || one.open_history;
     all.open_programs = all.open_programs || one.open_programs;
     all.open_store = all.open_store || one.open_store;
+    all.store_leaks = all.store_leaks || one.store_leaks;
+    all.store_bit = all.store_bit && one.store_bit; // a thread runs on any of them
+    all.timing_bit = all.timing_bit && one.timing_bit;
     aarch64_spec_set_entry(all.entry);
+}
+
+/// The bits of PSTATE a program may set beyond its condition flags: what it had when a signal or a tracer interrupted it
+/// comes back with them.
+/// Safety: after every CPU has started.
+@export("aarch64_spec_user_bits")
+unsafe fn userBits() -> u64 {
+    let p = Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan);
+    return (if (p.store_bit) PSTATE_SSBS else 0) | (if (p.timing_bit) PSTATE_DIT else 0);
+}
+
+/// PSTATE at the first instruction of a program whose thread asked for `wishes`. Stores are kept in order for all that do
+/// not ask otherwise: that is what a PSTATE of 0 says, and what the kernel itself runs with (SCTLR_EL1.DSSBS).
+/// Safety: as aarch64_spec_user_bits.
+@export("aarch64_spec_start_bits")
+unsafe fn startBits(wishes: u8) -> u64 => if ((wishes & SPEC_STORE_ON) != 0) userBits() & PSTATE_SSBS else 0;
+
+/// The calling thread asked for `wishes`: from its next instruction, whose PSTATE is in `frame`. The processor's bit is
+/// the program's own, and it goes on into the threads and processes it makes with the other registers.
+/// Safety: thread context; `frame` is its struct arch_trap_frame.
+@export("arch_spec_wish")
+unsafe fn wish(wishes: u8, frame: *mut void) {
+    if (!frame.isNull()) {
+        let word = (frame as *mut u64).add(FRAME_SPSR);
+        word.write(word.read() & ~PSTATE_SSBS | startBits(wishes));
+    }
+}
+
+/// What a thread may ask for on this machine, and what it has without asking: SPEC_HAS_* (kernel/thread.h).
+/// Safety: as aarch64_spec_user_bits.
+@export("arch_spec_has")
+unsafe fn has() -> u32 {
+    let p = Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan);
+    if (!p.store_leaks) {
+        return SPEC_STORE_SAFE;
+    }
+    return if (p.open_store) 0 else if (p.store_bit) SPEC_STORE_SWITCH | SPEC_STORE_KEPT else SPEC_STORE_KEPT;
 }
 
 /// Who taught each CPU's predictors last: a program, as `program` names it, or a guest.
@@ -251,7 +318,7 @@ unsafe fn init(conduit: i32) {
     cpuStart();
     let p = Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan);
     {
-        var out: [u8; 200] = [0; 200];
+        var out: [u8; 240] = [0; 240];
         var line = TextWriter.create(mut out[..]);
         var any = true;
         line.text("speculation: aarch64: fenced user copies");
@@ -263,6 +330,9 @@ unsafe fn init(conduit: i32) {
         item(mut line, mut any, (p.entry & ENTRY_INSTRUCTION) != 0, "history cleared at each entry");
         item(mut line, mut any, (p.entry & ENTRY_FIRMWARE) != 0, "history cleared by the firmware at each entry");
         item(mut line, mut any, p.call_firmware, "branch targets cleared by the firmware between programs");
+        let kept = p.store_leaks && !p.open_store;
+        item(mut line, mut any, kept && p.store_bit, "store bypass off but for programs that ask");
+        item(mut line, mut any, kept && !p.store_bit, "store bypass off");
         KernelLog.send(LogLevel.Info, line);
     }
     var out: [u8; 200] = [0; 200];
@@ -288,8 +358,8 @@ const SCTLR_WXN: u64 = 1 << 19;
 /// Safety: once the kernel's own tables are active.
 @export("arch_hardening_report")
 unsafe fn hardeningReport() {
-    var ids: [u64; 4] = [0; 4];
-    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 4] as *mut u64);
+    var ids: [u64; 5] = [0; 5];
+    aarch64_spec_read_ids(borrow mut ids as *mut [u64; 5] as *mut u64);
     let pan = field(ids[2], 20) != 0;
     let wxn = (aarch64_spec_read_sctlr() & SCTLR_WXN) != 0;
     {

@@ -236,7 +236,7 @@ bad_\n:
     bad_slot 15
 
     /*
-     * void aarch64_user_enter(uint64_t entry, uint64_t sp)
+     * void aarch64_user_enter(uint64_t entry, uint64_t sp, uint64_t pstate)
      * First entry into user mode: EL0t, interrupts enabled, every
      * general register zero. Interrupts are masked by the caller.
      */
@@ -279,8 +279,8 @@ aarch64_user_enter_regs:
 aarch64_user_enter:
     msr elr_el1, x0
     msr sp_el0, x1
-    mov x0, xzr                 /* SPSR: EL0t, DAIF clear */
-    msr spsr_el1, x0
+    msr spsr_el1, x2            /* EL0t, DAIF clear */
+    mov x0, xzr
     mov x1, xzr
     mov x2, xzr
     mov x3, xzr

@@ -1224,7 +1224,7 @@ int process_fork(const struct process_fork_args *a, struct process **out)
     t->init_regs = regs;
     t->tls_base = a->tls;
     t->sig_blocked = cur->sig_blocked;
-    seccomp_inherit(t, cur);
+    seccomp_inherit(t, cur); t->spec = cur->spec;
     t->altstack = cur->altstack;
     t->set_child_tid = a->set_child_tid;
     arch_fpu_inherit(t);
@@ -1380,7 +1380,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     p->exec_rec = ib->rec;
     p->chrooted_since_exec = false;   /* this exec's name is in the current root */
     __atomic_store_n(&p->dumpable, 1, __ATOMIC_RELAXED);
-    p->main_thread = self;
+    p->main_thread = self; spec_control_exec(self);
     uint32_t was = self->user_tid, was_in = p->netns;
     p->netns = netns_get(self->netns);
     self->user_tid = p->pid;   /* the exec'ing thread becomes the first: its tid is the pid */
@@ -1597,7 +1597,7 @@ int process_add_thread(struct process *p, const struct arch_user_regs *regs, uin
      * user mode like every other. Without this it would count towards `nr_live` and never towards `nr_stopped`, so
      * the process would never be *fully* stopped and a parent's waitpid(WUNTRACED) would wait for ever. */
     t->sig_must_stop = p->stopped;
-    seccomp_inherit(t, cur);
+    seccomp_inherit(t, cur); t->spec = cur->spec;
     thread_set_nice(t, p->nice);
     list_push_back(&p->threads, &t->proc_link);
     p->nr_threads++;

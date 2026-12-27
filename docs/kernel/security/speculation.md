@@ -51,8 +51,8 @@ written that was not announced, since that is a fault.
   (Intel's enhanced IBRS, `IA32_SPEC_CTRL`), or **automatic IBRS** (AMD from
   Zen 4, `EFER.AIBRSE`): user code cannot train what the kernel follows.
 - **STIBP** where there is no enhanced IBRS: one thread of a core does not
-  train the other. It costs, and is on for every program: this kernel has no
-  way yet to ask which ones need it.
+  train the other. It costs, and is on for every program that does not say it
+  needs none (below).
 - **`BHI_DIS_S` and `RRSBA_DIS_S`** where enhanced IBRS leaves branch history,
   or returns that fall back on the indirect predictor.
 - **IBPB** when a CPU goes from one program to another: what the first taught
@@ -81,6 +81,40 @@ entry serves the neediest: a thread runs on any of them.
 - **Branch targets between programs (Spectre v2).** Cores without FEAT_CSV2
   share the predictor; `SMCCC_ARCH_WORKAROUND_1` empties it when a CPU goes to
   another program, where the firmware has it.
+
+- **Stores kept in order (Spectre v4).** Where every core has FEAT_SSBS,
+  `PSTATE.SSBS` is 0 for the kernel and for each program that starts: no load
+  overtakes an older store. On an older core the firmware does the same from
+  the start, if it knows `SMCCC_ARCH_WORKAROUND_2`, and is not told to stop.
+
+### What a program may ask
+
+A program with secrets and somebody else's code in one process (a browser, a
+JIT) asks for more, and one without them for less, thread by thread:
+`prctl(PR_SET_SPECULATION_CTRL)`, as on Linux (`spec_control.cee`). The rules
+are the same on both architectures; what can be changed is the machine's
+answer (`arch_spec_has`).
+
+| | At the start | May be asked | How it is done |
+|---|---|---|---|
+| Store bypass, x86-64 | a load may overtake a store | off; off for good; off until `exec` | `SSBD` in `IA32_SPEC_CTRL`, or in `VIRT_SPEC_CTRL`, which hypervisors give guests on AMD's first Zen: written when a CPU goes to a thread that wants it otherwise than the last |
+| Store bypass, AArch64 with FEAT_SSBS | off | on; off for good; off until `exec` | `PSTATE.SSBS`, among the program's own registers |
+| Branch targets from the core's other thread, x86-64 with STIBP | kept apart | not needed; kept for good | `STIBP`, as above |
+| The first cache emptied when a thread leaves a CPU | no | nothing (`EPERM`) | |
+
+A thread's wish goes on to the threads and children it makes; `exec` keeps it.
+Where nothing can be changed the answers say how it is: always on, always off
+or not affected. `/proc/PID/status` has the two lines Linux has.
+
+x86-64 starts with the bypass on because every load of every program would pay
+for having it off, which is Linux's choice too. AArch64 starts with it off
+because that is what this kernel always did there, and a weaker start is not
+for a program's author to find out about. A program may also turn the bit
+itself where FEAT_SSBS2 is (`HWCAP_SSBS`), as Arm means it to be used.
+
+**`PSTATE.DIT`** is a program's own bit too, on cores that have it: with it set,
+the time that arithmetic takes tells nothing of the numbers. It and
+`PSTATE.SSBS` outlast a signal, a tracer's stop, `fork` and a new thread.
 
 ### Guests
 
@@ -165,20 +199,30 @@ warning where one of the first three is among them.
   sequence this kernel knows.
 - **Branches between programs** where there is no IBPB and no firmware call.
 - **Store bypass** (Spectre v4): a load may read what an older store is about
-  to replace, within one program. Linux lets a program ask for it to be off
-  with `prctl(PR_SET_SPECULATION_CTRL)`; this kernel answers `EINVAL`, SEC-17.
+  to replace, within one program. On x86-64 it is on for a program that does
+  not ask; a processor or firmware with no switch leaves it on for all. AMD's
+  first Zen and the two families before it have one on bare metal, in a
+  register for the whole core, that this kernel does not use, SEC-25.
 - **Not looked at:** gather data sampling and indirect target selection on
   Intel, which are microcode's to fix, and Inception's phantom calls.
 
 ## Tests
 
-- `test_spec` (host): 13 x86 processors and 14 Arm cores, each written from
+- `test_spec` (host): 14 x86 processors and 14 Arm cores, each written from
   its maker's documents, get exactly the registers, bits and entry they should,
   and the boot log names what is open; a simulated x86 processor faults on
   anything it did not announce, over 200,000 random combinations; a machine
   with two kinds of core; firmware too old to be asked.
   A guest processor among programs and other guests is played through on each:
   who is forgotten when, and that nothing is when nobody else ran.
+  What a thread may ask is played through on every one of the x86 processors,
+  register by register; the rules are written out a second time and compared
+  for every wish on every kind of machine.
+- `lxspec` (every boot): the calls, and `/proc/self/status`. QEMU's x86-64 and
+  its Cortex-A72 have no switch, so there it sees the refusals; the guard boot
+  on AArch64 has a Cortex-A76, where it changes its own bit, finds it in the
+  frame of a signal, in its threads and children and after `exec`, and one of
+  `make test-platforms`' machines has a Neoverse V1, which has `PSTATE.DIT` too.
 - Every x86-64 debug boot runs its guests through `VERW` and the refill, and
   every AArch64 boot on QEMU's Cortex-A72 through the history's branches.
 - `uaccess` and `uaccess-guard` (boot): the masked index over all 64 bits, and
