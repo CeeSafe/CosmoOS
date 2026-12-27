@@ -12,6 +12,9 @@ With a fake session that answers each typed command from a script:
 - `(no output)` is content with the kernel's log lines wherever they come,
   before the command's echo too, and with nothing else;
 - `optional` is accepted on a console block's test line only.
+
+And with a session of its own, a shell command: one that ends before its
+prompt fails with the last 30 lines of what it said.
 """
 import os
 import sys
@@ -113,6 +116,16 @@ with tempfile.TemporaryDirectory() as d:
     ok(runs(lambda: g.parse("q.md")) and g.parse("q.md")[0][2].get("optional") is True,
        "optional on a console block is read")
     g.GUIDE = old
+
+with tempfile.TemporaryDirectory() as d:
+    sess = g.Session("sh -c 'seq 1 40; printf \"KERNEL PANIC: x\"; exit 35'", "cosmo$ ", d, os.path.join(d, "s.log"), 20)
+    said = ""
+    try:
+        sess.wait_prompt("the session's start")
+    except g.Fail as e:
+        said = str(e)
+    ok("exited (35)" in said and said.endswith("\n  | KERNEL PANIC: x") and "\n  | 12\n" in said and "\n  | 11\n" not in said,
+       "a session that ends before its prompt is shown with its last 30 lines")
 
 print(f"test_run_guide: {'FAIL' if FAILS else 'PASS'}")
 sys.exit(1 if FAILS else 0)

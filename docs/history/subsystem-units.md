@@ -5506,3 +5506,8 @@ See the [history index](README.md).
   - `make test-install` starts the installed disk and the live image that way.
   - Backlog BOOT-6 closed.
   - Report: `docs/audit/2026-12-25-late-root-report.md`.
+- **A dead session's last words** (2026-12-27, `guide-last-words`):
+  - The guide test (`tests/guide/run_guide.py`) shows the last 30 lines of a
+    session that ends or stands still before its prompt.
+  - Backlog TEST-45, a panic seen once that nobody could read, stays open.
+  - Report: `docs/audit/2026-12-27-guide-last-words-report.md`.
