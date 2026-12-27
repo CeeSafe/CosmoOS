@@ -5509,7 +5509,7 @@ See the [history index](README.md).
 - **A dead session's last words** (2026-12-27, `guide-last-words`):
   - The guide test (`tests/guide/run_guide.py`) shows the last 30 lines of a
     session that ends or stands still before its prompt.
-  - Backlog TEST-45, a panic seen once that nobody could read, stays open.
+  - Backlog TEST-45, an end seen once that nobody could read, stays open.
   - Report: `docs/audit/2026-12-27-guide-last-words-report.md`.
 - **No way out of a chroot** (2026-12-25, `walk-root`):
   - A program in a `chroot`, or in a container's bound directory, could climb
