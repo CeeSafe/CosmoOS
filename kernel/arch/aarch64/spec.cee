@@ -168,8 +168,11 @@ unsafe fn cpuStart() {
     aarch64_spec_set_entry(all.entry);
 }
 
-/// The last program each CPU ran, as `program` names it.
+/// Who taught each CPU's predictors last: a program, as `program` names it, or a guest.
 static mut RAN: [u64; 64] = [0; 64];
+/// The last program each CPU went to: the one that goes on when a guest it runs has stopped.
+static mut PROGRAM: [u64; 64] = [0; 64];
+const GUEST: u64 = 1 << 63; // with the address of a virtual processor's control page
 
 /// A program by its tables and its pid: a pid outlives exec, and a freed root comes back in a later process.
 fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
@@ -179,8 +182,37 @@ fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
 /// Safety: with interrupts off, in the switch; `cpu` is the calling one's number.
 @export("aarch64_spec_run")
 unsafe fn run(cpu: u32, pid: i32, root: u64) {
-    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
     let next = program(pid, root);
+    (borrow mut PROGRAM as *mut [u64; 64] as *mut u64).add(cpu as usize).write(next);
+    changed(cpu, next);
+}
+
+/// This CPU is about to enter the guest processor whose control page is at `page`, which must not be steered by what
+/// another guest or a program taught the predictors. aarch64_spec_guest_left (spec_ops.S) is for the return.
+/// Safety: with interrupts off, just before the entry; `cpu` is the calling one's number.
+@export("aarch64_spec_guest")
+unsafe fn guest(cpu: u32, page: u64) => changed(cpu, GUEST | page >> 12);
+
+/// The program that runs on this CPU goes back to its own code, from a call that may have run a guest: what the guest
+/// taught the predictors must not steer it.
+/// Safety: with interrupts off.
+@export("aarch64_spec_after_guest")
+unsafe fn afterGuest(cpu: u32) =>
+    changed(cpu, (borrow mut PROGRAM as *mut [u64; 64] as *mut u64).add(cpu as usize).read());
+
+/// The same, for a system call.
+/// Safety: thread context.
+@export("arch_spec_program")
+unsafe fn afterGuestHere() {
+    let state = arch_irq_save();
+    afterGuest(arch_cpu_id());
+    arch_irq_restore(state);
+}
+
+/// `next` runs on this CPU from now on; where another did last, its lessons are forgotten.
+/// Safety: as aarch64_spec_run.
+unsafe fn changed(cpu: u32, next: u64) {
+    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
     if (last.read() == next) {
         return;
     }

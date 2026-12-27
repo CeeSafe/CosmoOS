@@ -171,6 +171,11 @@ def main():
             if not re.search(want, out, re.M):
                 raise Fail(f"dynamic programs: {what}: no line matching {want!r} in {out[-600:]!r}")
         lines.append("dynamic programs: dynhello and dltest (dlopen) passed under the dynamic shell")
+        # A guest runs in this build too: the kernel tries one at its start, and the whole boot, which runs more of
+        # them, is a debug build's (its guests started when a release image's did not).
+        out = b.run("vmctl probe; uname -m")
+        if re.search(r"^x86_64$", out, re.M) and not re.search(r"^svm ", out, re.M):
+            raise Fail(f"virtual machines: none can be made here: {out[-300:]!r}")
         rc = b.finish("exit 0")
         if rc != EXIT_SUCCESS:
             raise Fail(f"QEMU exit code {rc}, expected {EXIT_SUCCESS}")

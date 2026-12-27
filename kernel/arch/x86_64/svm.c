@@ -681,7 +681,7 @@ static int svm_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
     x86_fpu_area_restore(v->fpu);
     if (fi->xsave)
         xsetbv(0, v->guest_xcr0);
-    svm_run(v->vmcb_pa, c->host_vmcb_pa, &v->gprs);
+    x86_spec_guest(this_cpu()->cpu_id, v->vmcb_pa); svm_run(v->vmcb_pa, c->host_vmcb_pa, &v->gprs);
     if (fi->xsave)
         xsetbv(0, fi->xcr0);
     x86_fpu_area_save(v->fpu);

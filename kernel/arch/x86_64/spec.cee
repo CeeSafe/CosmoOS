@@ -17,6 +17,7 @@ extern "C" {
     fn x86_spec_cpuid(leaf: u32, subleaf: u32, words: *mut u32);
     fn x86_spec_read_cr4() -> u64;
     fn x86_spec_set_clear(on: bool); // the byte the ways out to user mode look at
+    fn x86_spec_set_flush(on: bool); // the byte that vmx_run.S looks at before an entry
     fn x86_spec_refill_returns();
     fn x86_pti_set(on: bool); // the byte that chooses the entries and the tables (pti.cee)
     fn x86_pti_start();
@@ -44,12 +45,14 @@ struct x86_spec_plan {
     spec_ctrl: u64;      // IA32_SPEC_CTRL on every CPU, 0: leave the register alone (it may not exist)
     auto_ibrs: bool;     // EFER.AIBRSE: AMD's branch restriction that follows the privilege level
     ibpb: bool;          // forget branch history when a CPU changes from one program to another
-    clear_buffers: bool; // VERW on every way out to user mode, and before the idle halt
+    clear_buffers: bool; // VERW on every way out to user mode and into a guest, and before the idle halt
+    flush_l1: bool;      // empty the first cache before each entry to a guest (L1 terminal fault)
     own_tables: bool;    // user code may read what the kernel maps (Meltdown): it gets page tables without the kernel
     open_buffers: bool;  // the buffers leak and this processor's microcode has no VERW that clears them
     open_history: bool;  // branch history from user mode steers the kernel's indirect branches
     open_returns: bool;  // the kernel's own returns can be steered (Retbleed, SRSO)
     open_programs: bool; // one program can steer another's branches: no IBPB
+    open_guests: bool;   // a guest may read the first cache: microcode with nothing to empty it
     open_store: bool;    // a load may run ahead of an older store (no per-program switch yet: SEC-17)
 }
 
@@ -57,6 +60,7 @@ struct x86_spec_plan {
 const EDX_MD_CLEAR: u32 = 1 << 10;
 const EDX_IBRS_IBPB: u32 = 1 << 26;
 const EDX_STIBP: u32 = 1 << 27;
+const EDX_L1D_FLUSH: u32 = 1 << 28;
 const EDX_ARCH_CAPS: u32 = 1 << 29;
 const EBX_RTM: u32 = 1 << 11;
 // CPUID.7.2:EDX
@@ -76,6 +80,7 @@ const EXT21_TSA_L1_NO: u32 = 1 << 2;
 const CAP_RDCL_NO: u64 = 1 << 0;
 const CAP_IBRS_ALL: u64 = 1 << 1;
 const CAP_RSBA: u64 = 1 << 2;
+const CAP_SKIP_L1D: u64 = 1 << 3; // no need to empty the first cache for a guest
 const CAP_SSB_NO: u64 = 1 << 4;
 const CAP_MDS_NO: u64 = 1 << 5;
 const CAP_TAA_NO: u64 = 1 << 8;
@@ -131,8 +136,9 @@ fn buffersSafe(c: borrow x86_spec_cpu) -> bool {
 unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     let c = Ptr.toBorrow(cpu);
     var p = x86_spec_plan {
-        spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, own_tables: false, open_buffers: false,
-        open_history: false, open_returns: false, open_programs: false, open_store: false,
+        spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, flush_l1: false, own_tables: false,
+        open_buffers: false, open_history: false, open_returns: false, open_programs: false, open_guests: false,
+        open_store: false,
     };
     if (inOrder(c)) {
         plan.write(p);
@@ -166,6 +172,11 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     p.open_buffers = !clears && !safe;
 
     p.own_tables = c.intel && (c.arch_caps & CAP_RDCL_NO) == 0;
+    // A guest chooses its page tables' addresses, and such a processor looks them up in the first cache before it finds
+    // out that nothing is mapped there.
+    let readsL1 = p.own_tables && (c.arch_caps & CAP_SKIP_L1D) == 0;
+    p.flush_l1 = readsL1 && (c.leaf7_edx & EDX_L1D_FLUSH) != 0;
+    p.open_guests = readsL1 && !p.flush_l1;
     p.open_returns = if (c.amd) c.family >= 0x15 && c.family <= 0x19 && (c.ext21_eax & EXT21_SRSO_NO) == 0
         else !enhanced && ((c.arch_caps & CAP_RSBA) != 0 || returnsAskPredictor(c));
     p.open_store = (c.arch_caps & CAP_SSB_NO) == 0 && (c.ext8_ebx & EXT8_SSB_NO) == 0;
@@ -174,8 +185,9 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
 
 /// Decided by the boot CPU before any other runs, never written after.
 static mut PLAN: x86_spec_plan = x86_spec_plan {
-    spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, own_tables: false, open_buffers: false,
-    open_history: false, open_returns: false, open_programs: false, open_store: false,
+    spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, flush_l1: false, own_tables: false,
+    open_buffers: false, open_history: false, open_returns: false, open_programs: false, open_guests: false,
+    open_store: false,
 };
 
 /// Safety: after x86_spec_init, or in it.
@@ -239,6 +251,7 @@ unsafe fn init() {
     } else {
         x86_spec_set_clear(Ptr.toBorrow(thePlan() as *x86_spec_plan).clear_buffers);
     }
+    x86_spec_set_flush(Ptr.toBorrow(thePlan() as *x86_spec_plan).flush_l1);
 }
 
 /// Every CPU's: the registers are its own.
@@ -254,8 +267,11 @@ unsafe fn cpuStart() {
     }
 }
 
-/// The last program each CPU ran, as `program` names it.
+/// Who taught each CPU's predictors last: a program, as `program` names it, or a guest.
 static mut RAN: [u64; 64] = [0; 64];
+/// The last program each CPU went to: the one that goes on when a guest it runs has stopped.
+static mut PROGRAM: [u64; 64] = [0; 64];
+const GUEST: u64 = 1 << 63; // with the address of a virtual processor's control page
 
 /// A program by its tables and its pid: a pid outlives exec, and a freed root comes back in a later process.
 fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
@@ -265,16 +281,51 @@ fn program(pid: i32, root: u64) -> u64 => truncate<u64>(pid) << 40 | root >> 12;
 /// Safety: with interrupts off, in the switch; `cpu` is the calling one's number.
 @export("x86_spec_run")
 unsafe fn run(cpu: u32, pid: i32, root: u64) {
-    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
     let next = program(pid, root);
+    (borrow mut PROGRAM as *mut [u64; 64] as *mut u64).add(cpu as usize).write(next);
+    if (changed(cpu, next)) {
+        x86_spec_refill_returns();
+    }
+}
+
+/// `next` runs on this CPU from now on; where another did last, its lessons are forgotten.
+/// Safety: as x86_spec_run.
+unsafe fn changed(cpu: u32, next: u64) -> bool {
+    let last = (borrow mut RAN as *mut [u64; 64] as *mut u64).add(cpu as usize);
     if (last.read() == next) {
-        return;
+        return false;
     }
     last.write(next);
     if (Ptr.toBorrow(thePlan() as *x86_spec_plan).ibpb) {
         hv_wrmsr(MSR_PRED_CMD, PRED_CMD_IBPB);
     }
-    x86_spec_refill_returns();
+    return true;
+}
+
+/// This CPU is about to enter the guest processor whose control page is at `page`, which is nobody's friend: what another
+/// guest or a program taught the predictors must not steer it. svm_run.S and vmx_run.S clear the buffers, vmx_run.S the
+/// first cache too, and both refill the return stack when the guest has stopped.
+/// Safety: with interrupts off, just before the entry; `cpu` is the calling one's number.
+@export("x86_spec_guest")
+unsafe fn guest(cpu: u32, page: u64) {
+    changed(cpu, GUEST | page >> 12);
+}
+
+/// The program that runs on this CPU goes back to its own code, from a call that may have run a guest: what the guest
+/// taught the predictors must not steer it.
+/// Safety: with interrupts off.
+@export("x86_spec_after_guest")
+unsafe fn afterGuest(cpu: u32) {
+    changed(cpu, (borrow mut PROGRAM as *mut [u64; 64] as *mut u64).add(cpu as usize).read());
+}
+
+/// The same, for a system call.
+/// Safety: thread context.
+@export("arch_spec_program")
+unsafe fn afterGuestHere() {
+    let state = arch_irq_save();
+    afterGuest(arch_cpu_id());
+    arch_irq_restore(state);
 }
 
 /// Adds `text` to a list, a comma before all but the first.
@@ -304,6 +355,7 @@ unsafe fn report() {
         item(mut line, mut any, (p.spec_ctrl & CTRL_RRSBA_DIS_S) != 0, "RRSBA_DIS_S");
         item(mut line, mut any, p.ibpb, "IBPB between programs");
         item(mut line, mut any, p.clear_buffers, "buffers cleared for user mode");
+        item(mut line, mut any, p.flush_l1, "L1 emptied for guests");
         item(mut line, mut any, p.own_tables, "page tables of their own for programs");
         KernelLog.send(LogLevel.Info, line);
     }
@@ -315,6 +367,7 @@ unsafe fn report() {
     item(mut line, mut any, p.open_history, "branch history");
     item(mut line, mut any, p.open_returns, "returns (Retbleed, SRSO)");
     item(mut line, mut any, p.open_programs, "branches between programs (no IBPB)");
+    item(mut line, mut any, p.open_guests, "the L1 cache to guests");
     item(mut line, mut any, p.open_store, "store bypass");
     if (!any) {
         line.text("nothing this kernel knows of");

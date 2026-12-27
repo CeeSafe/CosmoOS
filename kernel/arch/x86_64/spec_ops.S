@@ -11,12 +11,16 @@
  */
 
     .section .data, "aw", @progbits
-    .globl x86_spec_clear, x86_spec_selector, x86_pti_on
+    .globl x86_spec_clear, x86_spec_flush, x86_spec_selector, x86_pti_on
     .balign 8
     .type x86_spec_clear, @object
 x86_spec_clear:
     .byte 0
     .size x86_spec_clear, 1
+    .type x86_spec_flush, @object
+x86_spec_flush:                 /* vmx_run.S empties the first cache before each entry */
+    .byte 0
+    .size x86_spec_flush, 1
     .type x86_pti_on, @object
 x86_pti_on:                     /* x86/pti.h */
     .byte 0
@@ -44,6 +48,14 @@ x86_spec_set_clear:
     movb %dil, x86_spec_clear(%rip)
     ret
     .size x86_spec_set_clear, . - x86_spec_set_clear
+
+    /* void x86_spec_set_flush(bool on) */
+    .globl x86_spec_set_flush
+    .type x86_spec_set_flush, @function
+x86_spec_set_flush:
+    movb %dil, x86_spec_flush(%rip)
+    ret
+    .size x86_spec_set_flush, . - x86_spec_set_flush
 
     /* void x86_spec_clear_buffers(void): as the ways out do. */
     .globl x86_spec_clear_buffers

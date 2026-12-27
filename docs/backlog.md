@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 10 | 1 | 6 | 17 |
+| Security and isolation | 0 | 9 | 1 | 6 | 16 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **18** | **36** | **124** | **226** |
+| **all** | **48** | **17** | **36** | **124** | **225** |
 
 ## Block devices
 
@@ -268,6 +268,7 @@ Open lines (struck lines are not counted):
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.
 - ~~**LX-47** correctness, S. `open` with `O_PATH` was `-EINVAL`, so a program that walks a path one directory at a time to follow no link (musl's `O_SEARCH`; ceessh's rsync) failed at `/`.~~ Done 2026-12-25 for directories (`linux-o-path`, docs/audit/2026-12-25-linux-o-path-report.md). `O_PATH` without `O_DIRECTORY` is still refused.
 - ~~**LX-49** correctness, S. `inotify_add_watch` looked a relative path up from the root and not from the working directory: a watch of `.` was one of `/`.~~ Found by `lxns` and fixed 2026-12-27 by the `overlay-mounts` unit; `lxwatch` has both.
+- ~~**LX-50** security, S. Any program could stop the kernel: `timer_getoverrun` on a timer made with `SIGEV_NONE` looked for its signal by the number 0, or whatever number the program had given, and the shift by it is a panic. And a signal of a timer's that waited when the timer was set anew kept the old setting's overruns, while `timer_getoverrun` said 0.~~ Both found by `lxtimer` and fixed 2026-12-27 (`timer-overrun`, docs/audit/2026-12-27-timer-overrun-report.md).
 
 ## Lock validator and concurrency
 
@@ -412,7 +413,7 @@ Open lines (struck lines are not counted):
 - **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1, 0.95.67 and 0.95.69 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.
 - **SEC-16** security, L. Meltdown on Cortex-A75: user mode there needs page tables that leave the kernel out, as x86-64 has since `page-isolation`. IBRS set at each entry for Skylake's returns (Retbleed), and AMD's return thunks (Retbleed, SRSO).
 - **SEC-17** nice-to-have, M. No `prctl(PR_SET_SPECULATION_CTRL)` or seccomp default: a program cannot turn store bypass off for itself (Spectre v4), nor say that it needs no STIBP.
-- **SEC-18** security, M. A guest of the hypervisor is not kept from the host's predictors and buffers: IBPB, `VERW` and the L1 flush at VM entry, the return-stack refill at VM exit, and the same for EL2.
+- ~~**SEC-18** security, M. A guest of the hypervisor is not kept from the host's predictors and buffers: IBPB, `VERW` and the L1 flush at VM entry, the return-stack refill at VM exit, and the same for EL2.~~ Done by the `guest-speculation` unit (docs/audit/2026-12-24-guest-speculation-report.md).
 - ~~**SEC-19** security, S. On AArch64 a program's `brk` instruction panicked the kernel: any user could stop the machine.~~ Found and fixed 2026-12-23 (docs/audit/2026-12-23-user-breakpoint-report.md).
 - **SEC-20** nice-to-have, M. With page tables of their own for programs (old Intel processors), PCID is off and each way in and out empties the TLB: two tags for each program, one for each half, would keep it.
 - ~~**SEC-21** security, S. A Linux program confined to a process domain could signal processes outside it, those of its own user or, with the privilege, anyone's: the Linux personality's `kill`, `tgkill` and `tkill` asked for the credentials and not for the domain, as the native `kill` does; `capget` read their privileges.~~ Done by the `domain-signals` unit; `tools/domain-signals-probe.py`.

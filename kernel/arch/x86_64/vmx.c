@@ -1358,7 +1358,7 @@ static int vmx_be_vcpu_run(struct arch_hv_vcpu *v, struct hv_exit *out)
         host_msrs[i] = rdmsr(swapped[i]);
         wrmsr(swapped[i], *slots[i]);
     }
-    uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
+    x86_spec_guest(this_cpu()->cpu_id, v->vmcs_pa); uint32_t failed = vmx_run(&v->gprs, v->launched ? 1u : 0u);
     v->pending_event = 0;   /* delivered, or cut short and read back below */
     for (int i = 0; i < swaps; i++) {
         *slots[i] = rdmsr(swapped[i]);
