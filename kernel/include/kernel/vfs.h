@@ -268,8 +268,7 @@ struct mount {
      * has finished with it (V38; found in S6's review). */
     struct list_node claim_link;
     /* The other devices the filesystem holds besides `bdev` (a pool's
-     * other copies and spares: CFS-5), referenced; on the claims with
-     * it. Set by the filesystem (vfs_mount_set_held) under g_claim_lock. */
+     * other copies and spares: CFS-5), on the claims with it, referenced. Set by vfs_mount_set_held under g_claim_lock. */
     struct blkdev *held[MOUNT_HELD_MAX];
     unsigned nheld;
     uint32_t left;            /* under `lock`: what namespaces that have let go of it refused through it (mountns.cee) */
