@@ -422,16 +422,14 @@ struct process_image {
     const void *data;   /* the file whole, or with `vn` its headers and notes alone, at their places */
     size_t size;
     const char *path;
-    /* The file's traversed name (vfs_lookup_named, P32), kmalloc'd by
-     * whoever read the file; NULL for the boot archive's images. The
-     * exec record keeps it for /proc/<pid>/exe. */
+    /* The file's traversed name (vfs_lookup_named, P32), kmalloc'd by whoever read the file; NULL for the boot
+     * archive's images. The exec record keeps it for /proc/<pid>/exe. */
     char *name;
-    /* The file the bytes came from, when there is one, referenced by
-     * the caller for the load's duration. The loader maps segments from
-     * its page cache instead of copying them
-     * (docs/audit/next-subsystem-elf-shared-text.md). NULL for an image
-     * that is only bytes -- the boot archive's. */
+    /* The file the bytes came from, when there is one, referenced by the caller for the load's duration. The loader
+     * maps segments from its page cache instead of copying them (docs/audit/next-subsystem-elf-shared-text.md). NULL
+     * for an image that is only bytes -- the boot archive's. */
     struct vnode *vn;
+    uint64_t seen;      /* programs_check's, for programs_same */
     struct vnode *via;  /* as the walk found it, referenced: a bind's or an overlay's vnode for `vn`, or `vn` */
 };
 int process_create_from_images(const struct process_image *exe, const struct process_image *interp, const char *name,

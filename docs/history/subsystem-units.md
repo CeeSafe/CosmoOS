@@ -5569,6 +5569,17 @@ See the [history index](README.md).
   - `test_usb_audio`; QEMU's `usb-audio` in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-usb-audio-report.md`.
+- **Signed programs** (2026-12-25, `program-check`):
+  - A setting, off by default, under which a program or library runs only when its
+    SHA-512 is in a list signed by a key of the kernel's: `kernel/security/programs.cee`,
+    with the page cache's count of a file's changes.
+  - The system's list in the boot archive and one in each package; `/dev/programs`,
+    `/var/lib/programs`.
+  - The machine's choice in a firmware variable, taken back only at the machine:
+    `boot/uefi/programs.cee`, `cosmo-programs`.
+  - `test_programs`, `test_start_programs`; `make test-programs`.
+  - Backlog BOOT-4 closed.
+  - Report: `docs/audit/2026-12-25-program-check-report.md`.
 - **The audit log's clock** (2026-12-27, `audit-clock`):
   - `kernel/process/audit.cee` reads the time with the log locked: two
     processors with a record each could stop the kernel.

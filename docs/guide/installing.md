@@ -293,8 +293,9 @@ cosmoboot: FATAL: verified boot: refusing to boot (status 0x800000000000001a)
 A loader built from source with `VERIFY_BOOT=0` checks nothing; the
 kernel then prints the banner `UNVERIFIED BOOT: the loader was built with
 VERIFY_BOOT=0 and checked nothing` and logs it as a warning. The release
-images never do. What verified boot does not cover -- the root
-filesystem -- is in [Known limitations](limitations.md).
+images never do. What verified boot does not cover is in [Known limitations](limitations.md);
+the programs on the root filesystem can be verified too
+([Privileges](privileges.md#only-signed-programs)).
 
 ## Measured boot
 

@@ -105,6 +105,7 @@ extern "C" {
     fn pagecache_lock(vn: *mut vnode);
     fn pagecache_unlock(vn: *mut vnode);
     fn pagecache_text_busy(vn: *mut vnode) -> bool;
+    fn programs_link(vn: *mut vnode, text: bool, writes: bool) -> bool;
     fn pagecache_wb_seq(pc: *mut pagecache) -> u32;
     fn pagecache_error_since(pc: *mut pagecache, seen: u32, err: *mut i32, now: *mut u32) -> bool;
 
@@ -868,7 +869,8 @@ unsafe fn objReadFilled(
     return if (done > 0) truncate<i64>(done) else rc;
 }
 
-/// Is this file's text shared with a process that is executing it?
+/// Is this file's text shared with a process that is executing it? If not, its contents are about to change, which the
+/// cache counts (kernel/security/programs.cee).
 ///
 /// Every path that changes a regular file's contents asks this, not just the write: a truncate removes or zeroes the
 /// very pages a running program is executing, which is the same harm by another name. Called with `vn->lock` held,
@@ -879,6 +881,7 @@ unsafe fn objReadFilled(
 unsafe fn textBusyLocked(vn: *mut vnode) -> bool {
     pagecache_lock(vn);
     let busy = pagecache_text_busy(vn);
+    let _ = busy || !programs_link(vn, false, true);
     pagecache_unlock(vn);
     return busy;
 }

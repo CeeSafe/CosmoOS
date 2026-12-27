@@ -373,9 +373,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     }
     verify_file(COSMO_MANIFEST_ARCHIVE, archive, archive_size);
 
-    /* --- command line (protocol v7): \cosmo\cmdline up to its first NUL,
-     * signed with the kernel since roadmap M5 (docs/boot/design.md, "The
-     * command line"). Copied into the bootinfo area below. --- */
+    /* --- command line (protocol v7): \cosmo\cmdline up to its first NUL, signed with the kernel since roadmap M5
+     * (docs/boot/design.md, "The command line"). Copied into the bootinfo area below. --- */
     uint8_t *cmdline_file = NULL;
     size_t cmdline_file_size = 0;
     size_t cmdline_len = 0;
@@ -392,6 +391,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
             lprintf("cmdline: %u bytes\n", (unsigned)cmdline_len);
         }
     }
+    start_programs(&cmdline_file, &cmdline_len, archive, archive_size);
     uint8_t boot_partuuid[16];
     bool have_partuuid = boot_partition_guid(g_st, self->DeviceHandle, boot_partuuid);
     lputs(have_partuuid ? "boot volume: a GPT partition\n" : "boot volume: no GPT partition\n");

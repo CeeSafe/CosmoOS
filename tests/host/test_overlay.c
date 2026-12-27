@@ -292,6 +292,7 @@ void pagecache_throttle(struct vnode *vn) { (void)vn; }
 void pagecache_lock(struct vnode *vn) { (void)vn; }
 void pagecache_unlock(struct vnode *vn) { (void)vn; }
 bool pagecache_text_busy(struct vnode *vn) { return (void)vn, false; }
+bool programs_link(struct vnode *vn, bool text, bool writes) { return (void)vn, (void)text, writes; }
 uint32_t pagecache_wb_seq(struct pagecache *pc) { return pc->wb_seq; }
 bool pagecache_error_since(struct pagecache *pc, uint32_t seen, int *err, uint32_t *now)
 {

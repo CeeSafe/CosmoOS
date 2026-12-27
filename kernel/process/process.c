@@ -540,7 +540,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
     rlimits_apply(space, &p->rlim);
     space->mmap_base = mmap_base;
     ib->interp_base = 0;
-    rc = elf_load_into(space, exe->data, info, exe->vn);
+    rc = elf_load_into(space, exe->data, info, exe->vn) ?: programs_same(exe->vn, exe->seen);
     if (rc) {
         kwarn("process: '%s' load failed (%d)", name, rc);
         goto fail;
@@ -565,7 +565,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
             elf_rebase(iinfo, base);
             ib->interp_base = base;
         }
-        rc = elf_load_into(space, interp->data, iinfo, interp->vn);
+        rc = elf_load_into(space, interp->data, iinfo, interp->vn) ?: programs_same(interp->vn, interp->seen);
         if (rc) {
             kwarn("process: '%s' interpreter load failed (%d)", name, rc);
             goto fail;

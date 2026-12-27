@@ -268,17 +268,17 @@ struct member {
     size_t size;
 };
 
-/* upgrade_parts.cee's (CeeSafe): a ustar number, whose *ok it sets to 0 on
- * a bad field; whether a name has a ".." component; the move of the
- * project's old address in a configuration file. */
+/* upgrade_parts.cee's (CeeSafe): a ustar number, whose *ok it sets to 0 on a bad field; whether a name has a ".."
+ * component; the move of the project's old address in a configuration file. */
 uint64_t upgrade_ustar_octal(const uint8_t *f, size_t n, int32_t *ok);
 bool upgrade_has_dotdot(const char *name);
 int32_t upgrade_address_move(const char *path);
+void signedlists_move(const uint8_t *from, size_t nfrom, const uint8_t *to, size_t nto);   /* signedlists.cee */
+void signedlists_moved(void);
 bool upgrade_loader_trusts(const uint8_t *ldr, size_t len, const uint8_t *manifest);
 bool upgrade_firmware_refuses(const uint8_t *ldr, size_t len, const uint8_t *now, size_t n, const char *what);
 
-/* The archive's regular files and links (mkbootarchive.py's ustar). The
- * count, or -1 with `err`. */
+/* The archive's regular files and links (mkbootarchive.py's ustar). The count, or -1 with `err`. */
 static int archive_index(const uint8_t *buf, size_t len, struct member **out, char *err, size_t errlen)
 {
     struct member *m = calloc(MAX_MEMBERS, sizeof(*m));
@@ -825,7 +825,11 @@ static int base_pass(const struct set *from, const struct set *to)
         return -1;
     }
     struct counts c;
+    const struct member *was = member_find(a, na, "programs"), *is = member_find(b, nb, "programs");
+    signedlists_move(was ? was->data : NULL, was ? was->size : 0, is ? is->data : NULL, is ? is->size : 0);
     int rc = root_pass(a, na, b, nb, &c);
+    if (rc == 0)
+        signedlists_moved();
     say("root: %u files replaced, %u added, %u removed, %u unchanged, %u kept as changed here (the new one beside "
         "each as FILE.new)", c.replaced, c.added, c.removed, c.same, c.kept);
     /* The project's site moved (docs/development.md, "The project's addresses"): repos.conf's line is cosmo-install's,
@@ -857,12 +861,10 @@ static const struct member *archive_loader(const struct set *s, struct member **
 /* --- the commands --------------------------------------------------------------------- */
 
 /*
- * The pending marker: written before a set switch, naming (by its
- * manifest's SHA-512) the set being switched to, and removed when the
- * root pass after it is done. A run that finds it naming the current set
- * finishes that run -- the loader made the set's, the root brought to the
- * set -- rather than starting another, so an interrupted --rollback is not
- * turned into a step forward by running it again.
+ * The pending marker: written before a set switch, naming (by its manifest's SHA-512) the set being switched to, and
+ * removed when the root pass after it is done. A run that finds it naming the current set finishes that run -- the
+ * loader made the set's, the root brought to the set -- rather than starting another, so an interrupted --rollback is
+ * not turned into a step forward by running it again.
  */
 #define STATE_DIR "/var/lib/cosmo-upgrade"
 #define PENDING STATE_DIR "/pending"
@@ -1791,9 +1793,9 @@ static int oldest_format_mark(const struct set *a, const struct set *b)
     return 0;
 }
 
-/* Refuse a set that the loader would not start here (docs/boot/design.md,
- * "Older systems"), and one whose kernel could not mount this root: the lazy
- * raise's price, and an encrypted root's, which is format 14 from the start. */
+/* Refuse a set that the loader would not start here (docs/boot/design.md, "Older systems" and "Signed programs"), and one
+ * whose kernel could not mount this root: the lazy raise's price, and an encrypted root's, format 14 from the start. */
+bool signedlists_refuse(const uint8_t *tar, size_t len, const char *what);
 static int format_gate(const struct set *s, const char *what)
 {
     unsigned sv = upgrade_security_version(s->file[0], s->len[0]), least = esp_version();
@@ -1802,6 +1804,8 @@ static int format_gate(const struct set *s, const char *what)
                         "here: nothing written\n", what, sv, least);
         return EXIT_REFUSED;
     }
+    if (signedlists_refuse(s->file[1], s->len[1], what))
+        return EXIT_REFUSED;
     int rf = root_format();
     unsigned kr = upgrade_kernel_reads(s->file[0], s->len[0]);
     if (rf < 0) {

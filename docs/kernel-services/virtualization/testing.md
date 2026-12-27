@@ -376,7 +376,8 @@ driver's acceptance test (`docs/drivers/vmbus/design.md`).
   the test's own given to a VM as guest memory; the guest side reads what the
   file side wrote and the file side what the guest side wrote (one frame, not
   a copy); a truncate is `-ETXTBSY` while the VM holds the file and succeeds
-  once it is gone.
+  once it is gone. The file counts as changed from then on, and one that a
+  program runs from is refused.
 - **`hv-guest-msi`** (`hvtest_x86.cee`, `guest_msi.S`): a guest halted with
   interrupts on takes an MSI for vector 0x40 to vCPU 0; one to a vCPU that
   does not exist is `-ENOENT`, one outside 0xFEExxxxx `-EINVAL`.

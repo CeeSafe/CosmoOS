@@ -206,6 +206,19 @@ first boot refuses nothing and leaves `\cosmo.ver` behind; the second raises the
 and the live image; version 2 starts on. On the host `test_kernel_elf` reads both notes and
 `test_upgrade_parts` finds the number in an image.
 
+## Signed programs: `make test-programs`
+
+`tests/boot/programs_test.py`, with one variable store for all its boots: the image installs itself; a package, a program of one's own, a
+script and a changed program run, and `cosmo-programs signed` asks. From the next start the system's programs run, a
+package's, one that is installed then, and a dynamic one; not the others, nor what the dynamic loader maps, nor a copy
+that was changed since it ran; a program that runs cannot be written to. A signed set without a list is refused by
+`cosmo-upgrade`, and a newer one comes in, whose programs run at once. With `\cosmo.run` wiped the setting
+stays, and the program that the upgrade replaced no longer runs. `cosmo-programs any` changes nothing while nobody
+answers, and everything runs after a Y. At last the loader refuses a disk whose archive has no list.
+
+On the host `test_start_programs` meets every state of the firmware's variable with every wish and answer: absent, set,
+made by a running system, unreadable; and firmware without variables or a keyboard.
+
 ## The display mode: host test `test_display`
 
 `tests/host/test_display.c` (`make host-test`) runs the loader's display

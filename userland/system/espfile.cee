@@ -137,3 +137,27 @@ unsafe fn espVersionKeep(version: u32) -> bool {
     }
     return espFile(VERSION_NAME.ptr as *CChar, borrow mut VERSION[0] as *mut u8, true);
 }
+
+// ---- \cosmo.run ----
+
+const PROGRAMS_NAME: StringView<static> = "cosmo.run\0";
+
+/// Which programs somebody wants to run here from the next start (boot/uefi/programs.cee): false when nobody said.
+/// Safety: as esp; `signed` is writable.
+@export("esp_programs")
+unsafe fn espPrograms(signed: *mut bool) -> bool {
+    if (!espFile(PROGRAMS_NAME.ptr as *CChar, borrow mut VERSION[0] as *mut u8, false) || VERSION[..8] != "COSMORUN".bytes()) {
+        return false;
+    }
+    signed.write(VERSION[8] == 's');
+    return VERSION[8] == 's' || VERSION[8] == 'a';
+}
+
+/// Says which: whether that is kept.
+/// Safety: as esp.
+@export("esp_programs_keep")
+unsafe fn espProgramsKeep(signed: bool) -> bool {
+    VERSION = [0; 512];
+    VERSION[..15].copyFrom(if (signed) "COSMORUNsigned\n".bytes() else "COSMORUNany\n\0\0\0".bytes());
+    return espFile(PROGRAMS_NAME.ptr as *CChar, borrow mut VERSION[0] as *mut u8, true);
+}

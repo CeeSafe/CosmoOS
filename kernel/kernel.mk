@@ -237,6 +237,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/core/lz4_decode.c \
 	kernel/security/chacha20.c \
 	kernel/security/blake2b.c \
+	kernel/security/programs.c \
 	kernel/core/fwcfg.c \
 	kernel/core/cmdline.c \
 	kernel/core/bootfs.c \

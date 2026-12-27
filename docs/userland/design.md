@@ -1352,6 +1352,18 @@ status is `cosmo-tpm`'s. A pool with no such slot gives no line.
 - An older release that is properly signed counts as the same signer, unless its security
   version is below the machine's floor (`docs/boot/design.md`, "Older systems").
 
+## Signed programs: `cosmo-programs` (`userland/system/cosmo-programs.cee`)
+
+`cosmo-programs` says what may run now, and what from the next start if that was asked for;
+`cosmo-programs signed` and `cosmo-programs any` ask (`docs/boot/design.md`, "Signed programs"). It writes
+`\cosmo.run` through `espfile.cee`, as `cosmo-tpm` writes its files, and needs `PRIV_SYS_ADMIN`.
+
+The lists of an installed system are in `/var/lib/programs`, one to a package under its name and the system's own as
+`cosmoos` (`userland/lib/signedlists.cee`). The installer puts that there; `pkg` keeps the others; init gives all of them to the
+kernel before it changes to the installed root, and says which were refused. `cosmo-upgrade` gives
+the kernel the new system's before the first file changes, and keeps both, the old one as `cosmoos-before`, until
+the last has: a machine that stops half way starts with files of both.
+
 ## Updating (`userland/system/cosmo-upgrade.c`; shell completeness S7)
 
 `cosmo-upgrade` moves an installed system to another release without

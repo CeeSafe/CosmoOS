@@ -1,0 +1,83 @@
+// cosmo-programs.cee - Whether only signed programs run here (docs/kernel/security/design.md, "Signed programs"). A whole
+// user program in CeeSafe (docs/build/ceesafe.md, "User programs").
+//
+//     cosmo-programs            what may run now, and from the next start
+//     cosmo-programs signed     from the next start, only the system's programs and those of signed packages
+//     cosmo-programs any        any program again: the next start asks, at the machine
+//
+// The wish goes to the ESP, in \cosmo.run; the loader reads it at the next start and has the firmware keep it
+// (boot/uefi/programs.cee).
+
+@header("cosmo/sysctl.h", "stdio.h", "string.h", "unistd.h")
+extern "C" {
+    const F_OK: i32 = 0;
+    fn sysctl_get(name: *CChar, buf: *mut CChar, len: usize) -> i32;
+    fn puts(s: *CChar) -> i32;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn access(path: *CChar, mode: i32) -> i32;
+}
+
+extern "C" {
+    // espfile.cee's.
+    fn esp_programs(signed: *mut bool) -> bool;
+    fn esp_programs_keep(signed: bool) -> bool;
+}
+
+/// Prints a line.
+/// Safety: `text` ends in a zero.
+unsafe fn say(text: StringView) {
+    puts(text.ptr as *CChar);
+}
+
+/// A sysctl's text begins with `with`.
+/// Safety: `name` ends in a zero.
+unsafe fn begins(name: StringView, with: StringView) -> bool {
+    var text = [0u8; 64];
+    return sysctl_get(name.ptr as *CChar, borrow mut text[0] as *mut u8 as *mut CChar, 64) > 0 && text[..].startsWith(with.bytes());
+}
+
+/// What may run now, and what the next start will change.
+/// Safety: a program is one thread.
+unsafe fn tell() -> i32 {
+    var text = [0u8; 128];
+    if (sysctl_get("kernel.programs\0".ptr as *CChar, borrow mut text[0] as *mut u8 as *mut CChar, 128) <= 0) {
+        say("cosmo-programs: this kernel does not know the setting\0");
+        return 1;
+    }
+    let now = text[..6] == "signed".bytes();
+    puts(borrow text[0] as *u8 as *CChar);
+    var next = now;
+    if (esp_programs(borrow mut next as *mut bool) && next != now) {
+        say(if (next) "from the next start: signed\0" else "from the next start: any, if somebody at the machine agrees\0");
+    }
+    return 0;
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, USER_CEE_PROGRAMS)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    if (argc == 1) {
+        return tell();
+    }
+    let word = argv.add(1).read() as *CChar;
+    let signed = strcmp(word, "signed\0".ptr as *CChar) == 0;
+    if (argc != 2 || (!signed && strcmp(word, "any\0".ptr as *CChar) != 0)) {
+        say("usage: cosmo-programs [signed | any]\0");
+        return 2;
+    }
+    if (signed && !begins("kernel.verified_boot\0", "yes")) {
+        say("cosmo-programs: this system was not started by a loader that checks it, so nothing would hold it to the setting\0");
+        return 1;
+    }
+    if (signed && access("/var/lib/programs/cosmoos\0".ptr as *CChar, F_OK) != 0) {
+        say("cosmo-programs: the list of the system's own files is not in /var/lib/programs: install or upgrade the system first\0");
+        return 1;
+    }
+    if (!esp_programs_keep(signed)) {
+        say("cosmo-programs: \\cosmo.run could not be written to the ESP\0");
+        return 1;
+    }
+    say(if (signed) "From the next start, only the system's programs and those of signed packages run.\0"
+        else "At the next start, the machine asks whether any program may run again. Say so there, with a key.\0");
+    return 0;
+}

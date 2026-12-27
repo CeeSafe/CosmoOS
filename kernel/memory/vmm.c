@@ -2559,6 +2559,9 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
     maxprot &= VM_PROT_RWX;
     if (prot & ~maxprot)
         return -EINVAL;
+    int known = programs_map(vn, prot, &maxprot, &flags);   /* where only signed programs run (security/programs.cee) */
+    if (known)
+        return known;
 
     struct vm_file_map *m = kzalloc(sizeof(*m));
     struct vm_region *r = region_new((vaddr_t)base, size, prot, VM_CACHE_WB, VM_REGION_FILE, VM_REGION_USER, 0,
@@ -2645,19 +2648,14 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
     }
 
     /*
-     * On the vnode's list before the region can take a fault, so a
-     * truncate or a write-back never misses a page this mapping holds.
+     * On the vnode's list before the region can take a fault, so a truncate or a write-back never misses a page this
+     * mapping holds.
      *
-     * **Text takes `vn->lock` to do it**, and that is what makes the
-     * `-ETXTBSY` interlock exact rather than nearly exact. A writer
-     * holds `vn->lock` across its busy check *and* its write
-     * (`file_pwrite`), so without this a text mapping could be linked
-     * between the two and the write would land in a file a process had
-     * just begun executing. Taking it here means the loader waits for
-     * any write in progress, and a write that starts later sees the
-     * mapping. The order is the documented one, vnode -> pagecache, and
-     * only the loader passes VM_MAP_TEXT -- it holds no vnode lock
-     * (found in review of this unit).
+     * **Text takes `vn->lock` to do it**, and that is what makes the `-ETXTBSY` interlock exact rather than nearly
+     * exact. A writer holds `vn->lock` across its busy check *and* its write (`file_pwrite`), so without this a text
+     * mapping could be linked between the two and the write would land in a file a process had just begun executing.
+     * Taking it here means the loader waits for any write in progress, and a write that starts later sees the mapping.
+     * The order is the documented one, vnode -> pagecache; the loader and mmap hold no vnode lock (found in review).
      */
     bool text_lock = (flags & VM_MAP_TEXT) != 0;
     if (text_lock)
@@ -2682,6 +2680,8 @@ static int map_file(struct vm_space *space, uint64_t base, uint64_t from, size_t
                       : (other->text && m->shared && (maxprot & VM_PROT_WRITE)))
             clash = true;
     }
+    if (!clash && !programs_link(vn, text_lock, m->shared && (maxprot & VM_PROT_WRITE)))
+        clash = true;   /* it changed since it was looked at */
     if (!clash)
         list_push_back(&vn->pc.mappings, &m->link);
     pagecache_unlock(vn);

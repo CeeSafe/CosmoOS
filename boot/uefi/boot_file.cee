@@ -79,14 +79,15 @@ static mut EVENT: [u8; 64] = [0; 64];
 static mut MEASURING: bool = true;
 static mut MEASURED: bool = false;
 
-/// The file's name in \cosmo, by its COSMO_MANIFEST_* or BOOT_FILE_* number (loader.h); cosmo.ver lies beside \cosmo, and
-/// systems that started write it (floor.cee), so it is not measured.
+/// The file's name in \cosmo, by its COSMO_MANIFEST_* or BOOT_FILE_* number (loader.h); cosmo.ver and cosmo.run lie
+/// beside \cosmo, and systems that started write them (floor.cee, programs.cee), so they are not measured.
 fn nameOf(which: u32) -> StringView<static> => match (which) {
     0 => "kernel.elf",
     1 => "boot.tar",
     2 => "cmdline",
     3 => "manifest",
-    _ => "cosmo.ver",
+    4 => "cosmo.ver",
+    _ => "cosmo.run",
 };
 
 /// Has the firmware measure `size` bytes at `pa`, the file `which`.
