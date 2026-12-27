@@ -35,7 +35,7 @@ Without the setting nothing changes.
   looked at only as far as it had been; two writers of one open `/dev/programs` could change a list between its
   signature's check and its reading; a virtual machine's memory could be a file that was known; and a firmware variable
   that could not be read counted as the setting being off.
-- Whole boots with four CPUs under QEMU: x86-64 242.4 s, ARM64 316.5 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
+- Whole boots with four CPUs under QEMU: x86-64 254.3 s, ARM64 300.4 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
 - The analyser has nothing new to say on either architecture.
 
 ## Gaps
