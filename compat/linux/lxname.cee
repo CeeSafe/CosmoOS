@@ -15,7 +15,6 @@ extern "C" {
     struct process {
         lock: spinlock_t;
         handles: handle_table;
-        umask: u32;                  // swapped atomically (umask)
         cwd_path_locked: [u8; 1024]; // under `lock`
     }
     struct vnode {
@@ -93,6 +92,8 @@ extern "C" {
     fn file_put(f: *mut file);
     fn file_dir_base_ok(f: *file) -> bool;
     fn file_sync(f: *mut file) -> i32;
+    fn process_cwd_snapshot(path: *mut CChar, len: usize) -> *mut vnode;
+    fn strlen(s: *CChar) -> usize;
     fn vnode_put(vn: *mut vnode);
     fn vfs_sync() -> i32;
     fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
@@ -115,6 +116,10 @@ extern "C" {
         have: *mut u32,
     ) -> i32;
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
+}
+
+extern "C" {
+    fn view_umask() -> *mut u32; // view.cee
 }
 
 // vfs_dir.cee's, and lxlock.cee's.
@@ -396,14 +401,11 @@ unsafe fn fchdir(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's.
 @export("lx_getcwd")
 unsafe fn getcwd(a: *mut syscall_args) -> i64 {
-    let p = Ptr.toBorrowMut(process_current());
     let len = arg(a, 1);
     var buf = [0u8; 1024];
     let out = borrow mut buf as *mut [u8; 1024] as *mut u8 as *mut CChar;
-    let lock = borrow mut p.lock as *mut spinlock_t;
-    let s = spin_lock_irqsave(lock);
-    let n = strlcpy(out, borrow p.cwd_path_locked as *[u8; 1024] as *u8 as *CChar, 1024);
-    spin_unlock_irqrestore(lock, s);
+    vnode_put(process_cwd_snapshot(out, 1024));
+    let n = strlen(out as *CChar);
     if (len < n as u64 + 1) {
         return -ERANGE as i64;
     }
@@ -610,13 +612,9 @@ unsafe fn fsync(a: *mut syscall_args) -> i64 {
     return rc as i64;
 }
 
-/// umask (roadmap M3): the process's own, inherited by fork and spawn (struct process.umask); it was a constant 022
-/// that nothing applied.
-///
+/// umask (roadmap M3): the thread's view's (view.cee), inherited by fork and spawn.
 /// Safety: the dispatcher's.
 @export("lx_umask")
 unsafe fn umask(a: *mut syscall_args) -> i64 {
-    let p = Ptr.toBorrowMut(process_current());
-    let cell = Ptr.toBorrow(borrow mut p.umask as *mut u32 as *AtomicU32);
-    return cell.swapWith(truncate<u32>(arg(a, 0)) & 0o777, Ordering.Relaxed) as i64;
+    return Ptr.toBorrow(view_umask() as *AtomicU32).swapWith(truncate<u32>(arg(a, 0)) & 0o777, Ordering.Relaxed) as i64;
 }

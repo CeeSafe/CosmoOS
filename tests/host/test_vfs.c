@@ -342,6 +342,7 @@ static struct percpu g_cpu;
 static struct thread g_thread[2];
 
 struct process *process_current(void) { return g_in_process ? &g_proc : NULL; }
+struct mount_ns *view_mounts(void) { return g_in_process ? g_proc.mntns : NULL; }
 struct percpu *arch_percpu_get(void) { return &g_cpu; }
 
 static bool g_kill;

@@ -11,7 +11,6 @@ extern "C" {
         a: [u64; 6];
     }
     struct process {
-        umask: u32; // read atomically (umaskNow)
     }
     struct vnode;
     struct file;
@@ -59,6 +58,10 @@ extern "C" {
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
 }
 
+extern "C" {
+    fn view_umask() -> *mut u32; // view.cee
+}
+
 const NOT: u32 = 0xFFFFFFFF;
 const CWD: i64 = -100; // LX_AT_FDCWD as a register holds it
 
@@ -68,8 +71,7 @@ unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *sysca
 /// A new node's permission bits: the caller's, less the process's file-creation mask (umask).
 /// Safety: in a process's thread.
 unsafe fn modeOf(requested: u64) -> u32 {
-    let p = Ptr.toBorrowMut(process_current());
-    let mask = Ptr.toBorrow(borrow mut p.umask as *mut u32 as *AtomicU32).loadWith(LoadOrdering.Relaxed);
+    let mask = Ptr.toBorrow(view_umask() as *AtomicU32).loadWith(LoadOrdering.Relaxed);
     return truncate<u32>(requested) & 0o7777 & (mask ^ NOT);
 }
 

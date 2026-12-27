@@ -170,6 +170,8 @@ PORTS = [
      "kernel/include/kernel/audit_types.h", True),
     ("kernel/process/domain.cee", "kernel/process/domain.c",
      "Process domains, and the numbers of one that is a PID namespace", "kernel/include/kernel/domain_types.h", True),
+    ("kernel/process/view.cee", "kernel/process/view.c",
+     "What a program finds files by: its mounts, root and working directory", "kernel/include/kernel/view_types.h", True),
     ("kernel/process/cgroup.cee", "kernel/process/cgroup.c",
      "Control groups: what a set of processes may use together", "kernel/include/kernel/cgroup_types.h", True),
     ("kernel/process/cred.cee", "kernel/process/cred.c", "The credential rules (cred.h)", None, False),

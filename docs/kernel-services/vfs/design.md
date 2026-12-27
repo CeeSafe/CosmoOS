@@ -381,7 +381,7 @@ machine's files go. Unlike `chroot` there is nothing above the new root in
 that namespace to climb to, and it is changed for every process of the
 namespace that has no root of its own. A process whose own root or working
 directory is the old root itself goes along to the new one, as on Linux
-(`rootsFollow` in `lxmount.cee`), so a `chroot("/")` leaves nobody behind.
+(`view_follow` in `kernel/process/view.cee`), so a `chroot("/")` leaves nobody behind.
 
 The initial namespace refuses it: its root is what `vfs_switch_root`
 gave the system. `new` must be a mount's root, so a program binds a

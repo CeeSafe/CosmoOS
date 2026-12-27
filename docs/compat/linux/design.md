@@ -986,12 +986,15 @@ a later `mprotect` is `-EACCES`.
 kind lives with what it divides. They are what a container is started
 with.
 
-- **They belong to a process here**, and on Linux to a thread; a network
-  is a thread's here too. A process with more than one thread is
-  `-EINVAL` to `unshare` and `setns`, for every other kind, where Linux
-  refuses it for some. A container program written in a language with
-  threads of its own starts a helper with one thread for this, or uses
-  `clone`.
+- **A mount namespace and a network are a thread's**, as on Linux: one
+  thread of many can `unshare(CLONE_NEWNS)` and has mounts, a root and a
+  directory of its own from then on, and so do the threads that it starts
+  (`docs/kernel/process/design.md`, "A thread's own view").
+  `unshare(CLONE_FS)` gives the last two alone.
+- **The other kinds belong to a process here**, and on Linux to a thread:
+  a process with more than one thread is `-EINVAL` to `unshare` and
+  `setns` for them. A container program with threads of its own uses
+  `clone` for these, or a helper with one thread.
 - **`CLONE_NEWNET`** gives a network with a `lo` that is down
   (`docs/kernel-services/network/netns.md`). Netlink makes the pairs and
   bridges that join one to the machine's, and moves interfaces; what a

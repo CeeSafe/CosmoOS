@@ -205,6 +205,7 @@ static struct process g_proc;
 static struct process *g_current;
 
 struct process *process_current(void) { return g_current; }
+struct mount_ns *view_mounts(void) { return g_current != NULL ? g_current->mntns : NULL; }
 
 /* ---- the namespaces the test holds, and the references it holds on each ---- */
 

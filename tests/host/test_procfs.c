@@ -64,8 +64,13 @@ unsigned procfs_texts_live(void);
  * 0x8d0aa478e6cee59c. And for /proc/PID/ns, with mountinfo listed before task: without both it is
  * 0xb7b670408c428120 still. And for smaps and cgroup in a process's list: without the two it is
  * 0xa3c3e9faf4f61c5f still. And for the ns in a thread's directory, where it had none, and net/ipv4/ip_forward
- * under /proc/sys: it was 0x7cd196c95ff0cd9b. */
-#define PROCFS_DIGEST 0x247fbb585e72fc34ull
+ * under /proc/sys: it was 0x7cd196c95ff0cd9b. And for a thread's own view, by which the machine's root and mounts are
+ * asked for at other times: it was 0x247fbb585e72fc34, and without the notes of those asks the traces are the same.
+ * And for a thread's own mounts and mountinfo in its directory, and the exe of its own process, which it asks of
+ * itself: it was 0x2d0ff9d001552b4a. And for a thread that has
+ * ended, whose mounts are none and no longer the machine's: it was 0x81c40ba4fab5f02e, and without the notes of the
+ * asks for the machine's the traces are the same. */
+#define PROCFS_DIGEST 0xf00104b6e5f1cae9ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -209,6 +214,31 @@ struct vnode *vfs_current_root(void)
     struct vnode *r = g_reader_chrooted ? &g_other_root : &g_global_root;
     vnode_get(r);
     return r;
+}
+
+/* Every process here has one view, its own (view.cee). */
+struct mount_ns *view_mounts(void)
+{
+    struct process *p = process_current();
+    return p != NULL ? p->mntns : NULL;
+}
+
+struct mount_ns *view_mounts_of(struct process *p, uint32_t tid)
+{
+    (void)tid;
+    return p->mntns != NULL ? p->mntns : mountns_initial();
+}
+uint32_t view_umask_of(struct process *p, uint32_t tid) { return (void)tid, p->umask; }
+bool view_chrooted(struct process *p) { return p->chrooted_since_exec; }
+
+struct vnode *view_directory(struct process *p, bool root, char *name)
+{
+    if (name != NULL)
+        ksnprintf(name, VFS_PATH_MAX, "%s", p->cwd_path_locked);
+    struct vnode *at = root ? p->root : p->cwd_locked;
+    if (at != NULL)
+        vnode_get(at);
+    return at;
 }
 
 struct mount_ns *mountns_initial(void)

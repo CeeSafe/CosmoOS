@@ -5147,6 +5147,16 @@ See the [history index](README.md).
     `cosmofs-ops`.
   - Backlog VFS-5 narrowed.
   - Report: `docs/audit/2026-12-24-overlay-mounts-report.md`.
+- **A thread's own view** (2026-12-24, `thread-views`):
+  - `view.cee`: the mount namespace, the root and the working directory of a
+    process, and of a thread that asked for its own. `chdir`, `chroot` and
+    what reads them moved there from `process.c`.
+  - `unshare(CLONE_NEWNS)` and `unshare(CLONE_FS)` in a program with more
+    than one thread, for that thread alone. `umask` is part of a view.
+  - A thread that ends lets go of its view first, and has none in `/proc`.
+  - `lxns` part `threads`.
+  - Backlog SEC-23 narrowed.
+  - Report: `docs/audit/2026-12-24-thread-views-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

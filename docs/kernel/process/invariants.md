@@ -577,8 +577,9 @@ The census, so that the next field added is classified when it is added:
 | field | mutable after spawn? | how it is read |
 | --- | --- | --- |
 | `cwd_locked`, `cwd_path_locked` | **yes**, by `chdir` from any thread | `process_cwd_get()` / `process_cwd_snapshot()` — a *reference*, and the path from the same acquisition |
-| `root` | **yes** since shell completeness S4, by `chroot`, only in a process of one live thread, with the working directory | `vfs_current_root()` — a *reference* taken under `p->lock` (P39); procfs reads another process's under its lock |
-| `mntns`, `utsns` | no — set at spawn, inherited | read directly; sound, and stays sound only while they remain immutable |
+| `root` | **yes** since shell completeness S4, by `chroot`, only in a view that one thread uses (`view.cee`), with the working directory | `vfs_current_root()` — a *reference* taken under `p->lock` (P39); procfs reads another process's under its lock |
+| `mntns` | **yes**, by `unshare` and `setns`, only in a view that one thread uses | `view_mounts()` for the caller's own, which only the caller changes; another's under its lock (`view_mounts_of`) |
+| `utsns` | **yes**, by the same calls, only in a process of one live thread | the caller's own directly; another's under its lock |
 | `handles` | yes | its own table lock; `handle_lookup` returns a referenced object the caller releases |
 | `space` | not swapped | its own lock |
 | `syscall_mask` | narrows only | read without the lock, **but not for the reason the comment used to give**: writes take `p->lock` and are per-word atomic stores, this is a per-word atomic load, and a reader sees one whole word |
@@ -743,9 +744,10 @@ every text whole, no exec record or rendered text left over).
 **P39. A process's root changes only under `p->lock`, and is read only
 through `vfs_current_root`.** (Shell completeness S4.) `chroot`
 (`process_chroot`) replaces `root` and the working directory together
-under the lock and puts the old ones after it, and only in a process of
-one live thread (`-EINVAL` otherwise, as Linux refuses `unshare(CLONE_FS)`
-to a threaded process): with no other thread, no walk or open can have
+under the lock and puts the old ones after it, and only in a view that
+no other thread uses (`-EINVAL` otherwise; a thread that asked for a view
+of its own with `unshare(CLONE_FS)` has one, design.md, "A thread's own
+view"): no walk or open of another thread can then have
 taken the old working directory and meet the new root, in either order
 (found in review; the root is never shared between processes, since
 `CLONE_FS` is refused); `vfs_current_root` takes

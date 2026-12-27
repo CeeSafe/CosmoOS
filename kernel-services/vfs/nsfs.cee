@@ -79,6 +79,7 @@ extern "C" {
     @cvalue("ENOMEM")
     const ENOMEM: i32 = 12;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
+    fn view_mounts_of(p: *mut process, tid: u32) -> *mut mount_ns;
     fn mountns_initial() -> *mut mount_ns;
     fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
     fn mountns_put(ns: *mut mount_ns);
@@ -254,16 +255,22 @@ unsafe fn networkOf(p: *mut process, tid: u32) -> u32 {
     return x.netns;
 }
 
-/// The namespace of `p` that name `i` is of, or, where it can differ, of its thread `tid`, with a reference.
+/// The namespace of `p` that name `i` is of, or, where it can differ, of its thread `tid`, with a reference; null once
+/// that thread, or with 0 the process's first, has ended, as on Linux.
 /// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
-unsafe fn of(p: *mut process, tid: u32, i: u32) -> Ns {
+unsafe fn of(p: *mut process, tid: u32, i: u32) -> Ns? {
     let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
     let x = Ptr.toBorrow(p as *process);
     let kind = NAMES[i as usize].kind;
     var out = Ns { kind: kind, id: 0, ptr: 0 as *mut void };
+    let mounts = view_mounts_of(p, tid);
+    if (mounts.isNull()) {
+        spin_unlock_irqrestore(lock, s);
+        return null;
+    }
     if (kind == MNT) {
-        out.ptr = (if (x.mntns.isNull()) mountns_initial() else x.mntns) as *mut void;
+        out.ptr = mounts as *mut void;
     } else if (kind == UTS) {
         out.ptr = (if (x.utsns.isNull()) utsns_initial() else x.utsns) as *mut void;
     } else if (kind == PID) {
@@ -277,7 +284,7 @@ unsafe fn of(p: *mut process, tid: u32, i: u32) -> Ns {
     }
     out = hold(out);
     spin_unlock_irqrestore(lock, s);
-    return out;
+    return Some(out);
 }
 
 /// Its inode number.
@@ -293,11 +300,11 @@ unsafe fn numberOf(ns: borrow Ns) -> u64 {
     return 0;
 }
 
-/// The number of `p`'s namespace that name `i` is of, or its thread `tid`'s.
+/// The number of `p`'s namespace that name `i` is of, or its thread `tid`'s; 0 once that has ended.
 /// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
 @export("nsfs_number")
 unsafe fn number(p: *mut process, tid: u32, i: u32) -> u64 {
-    let ns = of(p, tid, i);
+    let ns = of(p, tid, i) ?? { return 0; };
     let n = numberOf(borrow ns);
     drop_(borrow ns as *Ns);
     return n;
@@ -308,11 +315,10 @@ unsafe fn number(p: *mut process, tid: u32, i: u32) -> u64 {
 @export("nsfs_file")
 unsafe fn fileOf(p: *mut process, tid: u32, i: u32, out: *mut *mut vnode) -> i32 {
     let room = kmalloc(layoutOf<Ns>().size, 0) as *mut Ns;
-    let ns = of(p, tid, i);
-    if (ns.kind == NET && ns.id == 1) { // it has exited
+    let ns = of(p, tid, i) ?? {
         kfree(room as *mut void);
         return -ENOENT;
-    }
+    };
     let vn = if (room.isNull()) 0 as *mut vnode else vnode_alloc(MOUNT, numberOf(borrow ns));
     if (vn.isNull()) {
         drop_(borrow ns as *Ns);

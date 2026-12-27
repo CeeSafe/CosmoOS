@@ -161,6 +161,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/process/elfparse.c \
 	kernel/process/audit.c \
 	kernel/process/domain.c \
+	kernel/process/view.c \
 	kernel/process/cgroup.c \
 	kernel/process/cred.c \
 	kernel/process/process.c \

@@ -78,6 +78,7 @@ struct thread {
     int32_t nice;                       /* (atomic) its nice value, -20..19: its process's, 0 for a kernel thread */
     uint64_t cgroup;                    /* (atomic) its control group, and what it weighs there while it runs (cgroup.cee) */
     uint32_t netns, netacts;            /* the network it is in, held, and the one it acts in just now (netns.cee) */
+    struct thread_view *view;           /* its own root, directory and mounts, or NULL: its process's (view.cee) */
     bool fsacts;                        /* it does the kernel's work in a file system, not its program's (overlay.cee) */
     cpumask_t affinity;
     int cpu;                            /* (rq) run queue this thread belongs to */

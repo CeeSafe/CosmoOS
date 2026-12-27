@@ -17,7 +17,6 @@ extern "C" {
     struct handle_table;
     struct process {
         handles: handle_table;
-        umask: u32; // read atomically (umaskNow)
     }
     struct kobject_io_type {
         write: extern "C" fn(*mut kobject, *void, usize) -> i64;
@@ -117,6 +116,10 @@ extern "C" {
     fn lx_file_of(h: i32, rights: u32) -> *mut file;
 }
 
+extern "C" {
+    fn view_umask() -> *mut u32; // view.cee
+}
+
 const IOV_MAX: i64 = 1024;
 const FAST_IOV: i64 = 8; // Linux's UIO_FASTIOV: a vector this short stays on the stack
 const INT64_MAX: u64 = 0x7FFFFFFFFFFFFFFF;
@@ -151,8 +154,7 @@ unsafe fn handles() -> *mut handle_table {
 /// The calling process's file-creation mask (umask).
 /// Safety: in a process's thread.
 unsafe fn umaskNow() -> u32 {
-    let p = Ptr.toBorrowMut(process_current());
-    return Ptr.toBorrow(borrow mut p.umask as *mut u32 as *AtomicU32).loadWith(LoadOrdering.Relaxed);
+    return Ptr.toBorrow(view_umask() as *AtomicU32).loadWith(LoadOrdering.Relaxed);
 }
 
 /// Safety: the dispatcher's.

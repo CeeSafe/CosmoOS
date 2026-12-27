@@ -51,10 +51,7 @@ extern "C" {
         cover_link: list_node;
         ns_link: list_node;
     }
-    struct process {
-        mntns: *mut mount_ns;
-    }
-    fn process_current() -> *mut process;
+    fn view_mounts() -> *mut mount_ns;
     fn strlcpy(dst: *mut CChar, src: *CChar, size: usize) -> usize;
     fn list_move_all(from: *mut list_node, to: *mut list_node);
     fn vnode_get(vn: *mut vnode);
@@ -145,15 +142,12 @@ unsafe fn pathOf(r: *mut mount_ns_ref) -> *mut CChar =>
 @export("mountns_initial")
 unsafe fn initial() -> *mut mount_ns => borrow mut INIT_NS as *mut mount_ns;
 
-/// The caller's namespace: its process's, or the initial one for a kernel thread and for everything before init.
+/// The caller's namespace: its thread's own or its process's, or the initial one for a kernel thread and for everything before init.
 /// Safety: called from a thread, which its process outlives.
 @export("mountns_current")
 unsafe fn current() -> *mut mount_ns {
-    let p = process_current();
-    if (p.isNull() || Ptr.toBorrow(p as *process).mntns.isNull()) {
-        return initial();
-    }
-    return Ptr.toBorrow(p as *process).mntns;
+    let ns = view_mounts();
+    return if (ns.isNull()) initial() else ns;
 }
 
 /// The mount that is `ns`'s root: the system's, unless pivot_root gave it another.

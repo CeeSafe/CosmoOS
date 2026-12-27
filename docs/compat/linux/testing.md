@@ -216,7 +216,7 @@ thread made before, reached by TSYNC, and one made after; one with a filter of
 its own that stops TSYNC; one that ends alone) and `exec` (the program run
 again still has them), then `lxseccomp: ok`; on Linux too.
 
-`lxns` (`tests/linux/lxns.c`) is what a container is made of, in nine
+`lxns` (`tests/linux/lxns.c`) is what a container is made of, in ten
 parts: `binds` (a directory and a file mounted twice, read-only through
 one name, moved, and as `mountinfo` tells it), `here` (a tmpfs with options
 on `.`, and a mount that runs nothing), `overlays` (two layers
@@ -232,6 +232,9 @@ ended with it),
 and leads to, a namespace kept by a mount with no process in it, one that
 may not hold itself, and a file of `/proc` that one namespace covers and
 another reads on),
+`threads` (mounts, a root, a directory and a `umask` of one thread of two, what a
+thread and a child of its own see, and the other thread none of it; and what
+is left in `/proc` of a first thread that has ended),
 `join` (another process entering all of a running one's), and `refused`
 (files that are no namespaces, kinds that are not there, and a caller
 without the privilege); then `lxns: ok`. The boot test asks for each

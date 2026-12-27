@@ -42,7 +42,6 @@ extern "C" {
         netns: u32;
         main_thread: *mut thread;
         root: *mut vnode;
-        chrooted_since_exec: bool;
     }
     @effects() // called in interrupt context
     fn thread_current() -> *mut thread;
@@ -51,6 +50,11 @@ extern "C" {
     fn mountns_current() -> *mut mount_ns;
     fn mountns_create(parent: *mut mount_ns, out: *mut *mut mount_ns) -> i32;
     fn mountns_get(ns: *mut mount_ns) -> *mut mount_ns;
+    fn view_mounts() -> *mut mount_ns;
+    fn view_alone() -> bool;
+    fn view_unshare() -> i32;
+    fn view_enter(ns: *mut mount_ns) -> *mut mount_ns;
+    fn view_uproot();
     fn mountns_put(ns: *mut mount_ns);
     fn utsns_current() -> *mut uts_ns;
     fn utsns_create(parent: *mut uts_ns, out: *mut *mut uts_ns) -> i32;
@@ -89,7 +93,8 @@ extern "C" {
     fn cred_use(privilege: u32, what: *CChar, on: *CChar) -> bool;
 }
 
-const FS: u64 = 0x00000200; // CLONE_FS, CLONE_FILES and CLONE_SYSVSEM: nothing that only one thread has
+const FS: u64 = 0x00000200; // its root and directory (view.cee)
+// CLONE_FILES and CLONE_SYSVSEM: nothing that only one thread has
 const FILES: u64 = 0x00000400;
 const SYSVSEM: u64 = 0x00040000;
 const MNT: u64 = 0x00020000;
@@ -204,18 +209,17 @@ unsafe fn enter(p: *mut process, words: *u64) {
     }
 }
 
-/// The caller's own process takes `set`'s, whose references become its own, but for a network, which is its thread's. Its number stays what it is: a PID
-/// namespace is its children's.
-/// Safety: the caller is its process's one thread, or `set` is a network alone.
+/// The caller's own process takes `set`'s, whose references become its own, but for a network and the mounts, which are
+/// its thread's. Its number stays what it is: a PID namespace is its children's.
+/// Safety: the caller is its process's one thread, or `set` is of what a thread can have alone; nobody else uses its
+/// view (view.cee) when it has mounts.
 unsafe fn take(set: borrow mut Set) {
+    if ((set.kinds & MNT) != 0) {
+        set.mnt = view_enter(set.mnt);
+    }
     let x = Ptr.toBorrowMut(process_current());
     let lock = borrow mut x.lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    if ((set.kinds & MNT) != 0) {
-        let old = x.mntns;
-        x.mntns = set.mnt;
-        set.mnt = old;
-    }
     if ((set.kinds & UTS) != 0) {
         let old = x.utsns;
         x.utsns = set.uts;
@@ -262,13 +266,18 @@ unsafe fn unshare(a: *mut syscall_args) -> i64 {
     if ((flags & ~(KINDS | FS | FILES | SYSVSEM)) != 0) {
         return -EINVAL as i64; // a user namespace among them: there is one
     }
-    if ((flags & ((KINDS & ~NET) | FS | FILES)) != 0 && !alone()) {
+    if ((flags & ((KINDS & ~(NET | MNT)) | FILES)) != 0 && !alone()) {
         return -EINVAL as i64;
     }
     var set = none();
-    let rc = make(flags, borrow mut set as *mut Set as *mut u64);
+    var rc = make(flags, borrow mut set as *mut Set as *mut u64);
+    if (rc == 0 && (flags & (FS | MNT)) != 0) { // the mounts are of one view, as Linux has it
+        rc = view_unshare();
+    }
     if (rc == 0) {
         take(mut set);
+    } else {
+        drop_(borrow set as *Set as *u64);
     }
     return rc as i64;
 }
@@ -310,7 +319,7 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
     if (kind == PID && !domain_sees(Ptr.toBorrow(process_current() as *process).domain, id)) {
         return -EINVAL; // only its own or one inside it
     }
-    if (kind != NET && !alone()) {
+    if (kind != NET && !(if (kind == MNT) view_alone() else alone())) {
         return -EINVAL;
     }
     var set = none();
@@ -334,18 +343,10 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
     }
     // Its directories are in the other's tree from here: both are that one's root. What it leaves is put after them,
     // since its last holder unmounts what only it could see.
-    let x = Ptr.toBorrowMut(process_current());
-    let _ = mountns_get(x.mntns);
-    let left = x.mntns;
+    let left = view_mounts();
+    let _ = mountns_get(left);
     take(mut set);
-    let s = spin_lock_irqsave(borrow mut x.lock as *mut spinlock_t);
-    let old = x.root;
-    x.root = 0 as *mut vnode;
-    x.chrooted_since_exec = true; // the name that it was started by is one in the other namespace
-    spin_unlock_irqrestore(borrow mut x.lock as *mut spinlock_t, s);
-    if (!old.isNull()) {
-        vnode_put(old);
-    }
+    view_uproot();
     let top = vfs_root();
     let rc = process_fchdir(top, "/\0".ptr as *CChar);
     vnode_put(top);
