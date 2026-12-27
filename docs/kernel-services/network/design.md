@@ -131,8 +131,8 @@ otherwise it queues `m` on the entry (replacing an older pending
 packet, which is freed), sends a request for a new entry and returns
 `-EINPROGRESS`; the reply's `arp_input` fills the
 entry and transmits the pending packet. Entries age out after 20 min
-(`REACHABLE`) or 3 unanswered requests at 1 s (`INCOMPLETE`, pending
-packet freed), driven by a 1 s timer that hands the work to the worker.
+(`REACHABLE`) or 3 unanswered requests at 1 s (`INCOMPLETE`, the
+sender of the pending packet told), driven by a 1 s timer that hands the work to the worker.
 ARP carries no authentication, so the table learns only what RFC 826
 requires: a request addressed to us records or refreshes the asker, a
 reply addressed to us completes an entry we are resolving; unsolicited
@@ -821,12 +821,33 @@ a reset, and the reason N18 exists for path MTU. The branch also runs
 *after* the `M_FW_QUIET` check, so a message the host firewall refused
 still changes nothing.
 
-TCP takes none of this, deliberately. RFC 1122 §4.2.3.9 forbids aborting
-a connection on a soft error, RFC 5927 is about what an off-path sender
-can do with one, and `pcb->error` already carries the verdict the
-segments themselves give. The path-MTU case is the exception that proves
-the shape: it changes nothing unless `tcp_pmtu_notify` confirms a live
-connection.
+A TCP connection that stands takes none of this, deliberately. RFC 1122
+§4.2.3.9 forbids aborting a connection on a soft error, RFC 5927 is about
+what an off-path sender can do with one, and `pcb->error` already carries
+the verdict the segments themselves give. The path-MTU case is the
+exception that proves the shape: it changes nothing unless
+`tcp_pmtu_notify` confirms a live connection.
+
+One that is being opened takes it (2026-12-25), as Linux's does: `connect`
+says `EHOSTUNREACH` when a router says so or a firewall refuses by ICMP,
+where it used to wait until its SYNs ran out. `tcp_error_notify` asks for the
+number of the SYN beside the four-tuple, which an off-path sender has to
+guess whole, 32 bits (RFC 5461 weighs the same case).
+
+**A neighbour that is not there.** Three requests without an answer, and ARP
+or ND gives the address up. The datagram that waited is then answered as a
+router answers it, with host unreachable (address unreachable) from this
+host's own address: to the program here, over the loopback, or to the machine
+whose packet was being passed on (RFC 1812 §5.2.7.1). So there is one way in
+for the error, whoever saw it, and `connect` to an address on the same network
+that nobody has ends after 3 to 4 seconds with "Host is unreachable". Only the
+last datagram waits (above), so of several senders only its own is told; the
+others' SYNs go again, and ask again.
+
+A router's error carries the router's address, the one on the way back to the
+sender: it used to carry the address the packet was for, which made every
+such hop of a `traceroute` look like the end of the way. No error answers an
+ICMP error or a later fragment (RFC 1122 §3.2.2).
 
 A program that asked for the errors of what it sends (`IP_RECVERR`,
 `IPV6_RECVERR`) is the other exception, below.

@@ -67,8 +67,9 @@
  * With fragments dropped as they are counted and such datagrams refused, the new code gives the C's. A packet's marks
  * going with its start (test_mbuf.c, "mbuf marks") made it 0x78536580b815e6d3 from 0x9b7bede2f92564b1; an ICMP error
  * about a datagram to the loopback net, which it used to swallow, made it 0xa12abff052ce23fd; and one that quotes up to
- * 548 bytes of what failed, not 28, this. */
-#define IPV4_DIGEST 0x95e853e3d48ee2a6ull
+ * 548 bytes of what failed, not 28, 0x95e853e3d48ee2a6. An error that a router sends from its own address, and none
+ * about an error or a later fragment, made it this. */
+#define IPV4_DIGEST 0x3a5cc3f706baa96cull
 #define ROUNDS 20000u
 #define FRAG_TTL_NS (30ull * 1000000000ull)   /* ipfrag.cee's TTL_NS */
 #define SEED 0xC05F5FA2026B0012ull
@@ -457,6 +458,17 @@ bool tcp_pmtu_notify(uint32_t net, const struct netaddr *local, const struct net
     mix(remote, sizeof(*remote));
     note(25, ((uint64_t)seq << 16) | mtu);
     return !refuses(9);
+}
+
+/* The last connection an error was about: not in the digest. */
+static struct { struct netaddr local, remote; uint32_t seq; int err; unsigned n; } g_ended;
+
+bool tcp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, int err);
+bool tcp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, int err)
+{
+    EXPECT(net == 0);
+    g_ended.local = *local, g_ended.remote = *remote, g_ended.seq = seq, g_ended.err = err, g_ended.n++;
+    return g_benching;   /* one taken is counted, and the counters are in the digest */
 }
 
 void udp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, const struct ipv6_hdr *ip6)
@@ -1382,6 +1394,9 @@ static void error_about(uint32_t far, uint8_t kind, uint8_t code, uint16_t word,
     uint16_t c = in_cksum(b + 20, sizeof(b) - 20);
     memcpy(b + 22, &c, 2);
     header(b, 20, sizeof(b), 57, IPPROTO_ICMP, A(10, 0, 2, 7), us);
+    b[6] = b[7] = b[10] = b[11] = 0;   /* whole: `header` makes some a fragment, which would be held */
+    c = in_cksum(b, 20);
+    memcpy(b + 10, &c, 2);
     g_said_n = 0;
     ipv4_input(&g_nifs[ETH0], packet(b, sizeof(b)));
 }
@@ -1429,8 +1444,16 @@ static void test_failed(void)
     }
     error_about(far, 3, 77, 0, IPPROTO_UDP);
     EXPECT(g_said_n == 0);
-    error_about(far, 11, 0, 0, IPPROTO_TCP);
-    EXPECT(g_said_n == 0);
+    /* And of a connection that is being opened: which one, by its first segment, and the error. */
+    for (unsigned i = 0; i < sizeof(said) / sizeof(said[0]); i++) {
+        g_ended.n = 0;
+        error_about(far, said[i].kind, said[i].code, 0, IPPROTO_TCP);
+        EXPECT(g_said_n == 0 && g_ended.n == 1 && g_ended.err == -(int)said[i].err && g_ended.seq == 0x000c0000u);
+        EXPECT(g_ended.local.v4 == g_nifs[ETH0].ip4.addr && g_ended.local.port == 0x1234 && g_ended.remote.v4 == far &&
+               g_ended.remote.port == 9);
+    }
+    error_about(far, 3, 77, 0, IPPROTO_TCP);
+    EXPECT(g_ended.n == 1);
     /* Too large for a router: believed for a socket that is there, and then everything to that address is cut to it. */
     ipv4_pmtu_flush();
     error_about(far, 3, 4, 1200, IPPROTO_UDP);

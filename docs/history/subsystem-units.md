@@ -5456,3 +5456,12 @@ See the [history index](README.md).
   - `test_spec` plays it through on 13 processors.
   - Backlog SEC-18 closed.
   - Report: `docs/audit/2026-12-24-guest-speculation-report.md`.
+- **Nobody at that address** (2026-12-25, `no-neighbour`):
+  - ARP and ND tell the sender of what waited for a neighbour that never
+    answered: host unreachable, as a router says it.
+  - `tcp_error_notify`: an ICMP error that quotes the SYN ends a connection
+    that is being opened.
+  - A router's ICMP errors carry the router's address; none answers an ICMP
+    error or a later fragment.
+  - Backlog NET-37 closed.
+  - Report: `docs/audit/2026-12-25-no-neighbour-report.md`.

@@ -3783,6 +3783,34 @@ unsafe fn shorten(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u1
     return true; // the MSS was lowered under the lock, whether or not the resend left
 }
 
+/// For ipv4.cee and icmp6.cee: an ICMP error that quotes our SYN ends the attempt with `err`, as Linux's does (RFC 5461).
+/// The quoted number has to be the SYN's, so nobody off the path can say it. A connection that stands takes none: its
+/// segments go again until its own timers give up (RFC 1122 §4.2.3.9; RFC 5927).
+/// Safety: both point to netaddrs.
+@export("tcp_error_notify")
+unsafe fn errorNotify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, err: i32) -> bool {
+    let p = lookup(net, local, remote);
+    if (p.isNull()) {
+        return false;
+    }
+    var wake = 0 as *mut socket;
+    var killed = false;
+    let s = spin_lock_irqsave(lockOf(p));
+    let ours = stateOf(p) == TCP_SYN_SENT && seq == Ptr.toBorrow(p as *tcp_pcb).iss;
+    if (ours) {
+        setError(p, err);
+        wake = sockRef(p);
+        killed = endLocked(p);
+    }
+    spin_unlock_irqrestore(lockOf(p), s);
+    wakeAfter(wake);
+    if (killed) {
+        pcbPut(p); // the state machine's
+    }
+    pcbPut(p); // the lookup's
+    return ours;
+}
+
 /// tcp.h's tcp_state_of.
 /// Safety: `p` is a live pcb.
 @export("tcp_state_of")

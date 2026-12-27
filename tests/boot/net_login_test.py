@@ -95,7 +95,8 @@ Exit 0 PASS, 1 FAIL.
      address, its network and a default route (`ip -6 a`, `ip -6 r`,
      /proc/net/if_inet6, ipv6_route); wget fetches the 1 MiB file from
      [fec0::2], slirp's alias for this host's ::1, when this host has one;
-     a name with an address of each family is reached over IPv4 first;
+     a name with an address of each family is reached over IPv4 first; an
+     address that nobody has, of either family, is unreachable in seconds;
      an address and a route are given and taken by hand, and what the router
      gave goes with `ip -6 addr auto off` and comes back with `on`.
 """
@@ -737,6 +738,14 @@ def stage_ipv6(b, results, www, port):
     if time.monotonic() - t0 > 20:
         raise Fail("the IPv6 address of both.test was tried before the IPv4 one, from a site-local address: "
                    f"{time.monotonic() - t0:.1f} s")
+    # Nobody has these two: whoever calls them is told once ARP and ND have given up, after 3 to 4 seconds.
+    for where in ("10.0.2.77", "[2001:db8:79::81]"):
+        t0 = time.monotonic()
+        out = b.status(f"cosmo-fetch -i http://{where}:{port}/blob.bin /tmp/nobody.bin", "nobody")
+        need(out, r"Host is unreachable", f"why {where} was not reached")
+        need(out, r"^nobody=[1-9]", f"a failure to reach {where}")
+        if time.monotonic() - t0 > 20:
+            raise Fail(f"{where}, which nobody has, was given up after {time.monotonic() - t0:.1f} s")
     out = b.status("cp /tmp/hosts.own /etc/hosts && ip route del 2001:db8:79::/48 dev eth0", "both-back")
     need(out, r"^both-back=0$", "the name and the route taken away")
 
@@ -757,7 +766,7 @@ def stage_ipv6(b, results, www, port):
     if "2001:db8" in out:
         raise Fail(f"an address or a route stayed: {out!r}")
     results.append(f"n. IPv6: {addr}/64 and the default route from slirp's router; {said}; a name with an "
-                   "address of each family by IPv4 first; an address and a route by hand, and listening turned off and on")
+                   "address of each family by IPv4 first; nobody's addresses are given up in seconds; an address and a route by hand, and listening turned off and on")
 
 
 def stage_processes(b, results):

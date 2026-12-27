@@ -81,6 +81,7 @@ extern "C" {
     fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
     fn netif_owns_ipv6(net: u32, a: *in6_addr) -> bool;
     fn ipv6_route(net: u32, dst: *in6_addr) -> *mut netif;
+    fn ipv6_source_for(net: u32, dst: *in6_addr, src: *mut in6_addr);
     fn icmp_ratelimit_allow() -> bool;
     fn nd_input_ns(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
     fn nd_input_na(nif: *mut netif, m: *mut mbuf, ip6: *ipv6_hdr);
@@ -104,6 +105,8 @@ extern "C" {
     fn netparse_ipv6_quote(q: *u8, at: *mut u32) -> u8;
     /// Its ports and sequence number: 16, 16 and 32 bits, the source port lowest.
     fn netparse_l4_flow(l4: *u8, len: u32) -> u64;
+    /// tcp.cee: the end of a connection being opened whose SYN has the number `seq`.
+    fn tcp_error_notify(net: u32, local: *netaddr, remote: *netaddr, seq: u32, err: i32) -> bool;
     /// ipv6.cee: ipv6_output for an answer to what came by `nif`.
     fn ipv6_output_answer(
         nif: *mut netif,
@@ -141,6 +144,7 @@ const ICMPV6_NA: u8 = 136;
 /// Destination unreachable's codes (RFC 4443 §3.1).
 const UNREACH_NO_ROUTE: u8 = 0;
 const UNREACH_PROHIBITED: u8 = 1;
+const UNREACH_ADDRESS: u8 = 3;
 const UNREACH_PORT: u8 = 4;
 const UNREACH_POLICY: u8 = 5;
 const UNREACH_REJECT: u8 = 6;
@@ -289,17 +293,23 @@ unsafe fn send(nif: *mut netif, m: *mut mbuf, src: *in6_addr, dst: *in6_addr) ->
     return ipv6_output_answer(nif, m, src, dst, IPPROTO_ICMPV6, 255);
 }
 
+/// Whether the ICMPv6 message right behind the fixed header of `m` is an error, or too short to say.
+/// Safety: `m` is a live packet.
+unsafe fn isError(m: *mut mbuf) -> bool {
+    var kind = [0u8; 1];
+    return !m_copydata(m as *mbuf, IPV6_HLEN, 1, borrow mut kind as *mut [u8; 1] as *mut void) || kind[0] < 128;
+}
+
 /// Tells the sender of `orig`, a packet with its fixed header in the first buffer, what became of it: `last` is the
 /// error's second word. As much of the packet is quoted as an error may hold. Nothing goes about a packet for a group,
-/// an unknown option apart, or from no single host (RFC 4443 §2.4 (e)); and nothing about an error, since no caller has
-/// one: what this host sends has no options, so two hosts cannot answer each other for ever.
+/// an unknown option apart, from no single host, or about an error (RFC 4443 §2.4 (e)).
 /// Safety: `orig` stays the caller's; `nif` is the interface it came by.
 @export("icmpv6_send_error")
 unsafe fn sendError(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: u32) {
     let h = Slice.fromRaw(Ptr.toBorrow(orig).data as *u8, IPV6_HLEN as usize);
     let toGroup = isMulticast(h[24..40]) || (Ptr.toBorrow(orig).flags & (M_BCAST | M_MCAST)) != 0;
     if ((toGroup && !(kind == ICMPV6_PARAM_PROBLEM && code == PROBLEM_OPTION)) || isMulticast(h[8..24]) ||
-        isUnspecified(h[8..24]) || !icmp_ratelimit_allow()) {
+        isUnspecified(h[8..24]) || (h[6] == IPPROTO_ICMPV6 && isError(orig)) || !icmp_ratelimit_allow()) {
         return;
     }
     let most = IPV6_MTU_MIN - IPV6_HLEN - ICMP_HLEN;
@@ -334,6 +344,12 @@ unsafe fn sendError(nif: *mut netif, orig: *mut mbuf, kind: u8, code: u8, last: 
     to[..].copyFrom(h[8..24]);
     if (isMulticast(from[..])) {
         from = Ptr.toBorrow(nif).ip6_ll.s6_addr;
+    } else if (kind == ICMPV6_DEST_UNREACH && code == UNREACH_ADDRESS) {
+        ipv6_source_for(
+            Ptr.toBorrow(orig).pkt.net,
+            borrow to as *[u8; 16] as *in6_addr,
+            borrow mut from as *mut [u8; 16] as *mut in6_addr,
+        ); // nobody has that one: ours, by the way back
     }
     count(borrow ERRORS_SENT);
     send(nif, m, borrow from as *[u8; 16] as *in6_addr, borrow to as *[u8; 16] as *in6_addr);
@@ -439,15 +455,25 @@ unsafe fn tooBig(m: *mut mbuf, ip6: *ipv6_hdr, mtu: u32) {
     }
 }
 
-/// Any other error, for a flow of this host's: only a connected UDP socket takes one. TCP keeps its verdict from the
-/// segments themselves (RFC 5927).
+/// Any other error, for a flow of this host's: a connected UDP socket takes one, and a TCP connection that is being
+/// opened (tcp_error_notify).
 /// Safety: as quotedFlow; `ip6` is the message's own header, `last` the ICMPv6 header's second word.
 unsafe fn failed(m: *mut mbuf, ip6: *ipv6_hdr, kind: u8, code: u8, last: u32) {
     let f = match (quotedFlow(m)) {
         Some(v) => v,
         null => { return; }
     };
-    if (f.proto != IPPROTO_UDP) {
+    if (f.proto == IPPROTO_TCP) {
+        let refusal = truncate<i32>(net_info_errno(true, kind, code));
+        if (refusal != 0 && tcp_error_notify(
+            Ptr.toBorrow(m).pkt.net,
+            borrow f.local as *[u32; 5] as *netaddr,
+            borrow f.remote as *[u32; 5] as *netaddr,
+            f.seq,
+            -refusal,
+        )) {
+            count(borrow ERRORS_DELIVERED);
+        }
         return;
     }
     var err = -EHOSTUNREACH;
