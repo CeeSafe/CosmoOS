@@ -34,7 +34,10 @@ to tell what the driver held from what it refused. (A first version changed it t
 - `pool-copy-states`, in the kernel: the same at a write and a flush.
 - `tools/removed-disk-probe.py`: with `--old` the nine pulled disks of `test_pool` are not `MISSING`.
 - `make test-mirror` prints the state that the pool gave the pulled disk, or the machine's last lines when it gave none.
-- Whole boots with four CPUs under QEMU: @@BOOTS@@
+- `make test-mirror` passes on both architectures.
+- Whole boots with four CPUs under QEMU: x86-64 224.0 s, ARM64 284.3 s, both architectures beside each other: on that
+  slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the
+  tree, which this does not change.
 
 ## Gaps
 
