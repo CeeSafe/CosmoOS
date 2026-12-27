@@ -1175,7 +1175,10 @@ const INT64_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
 unsafe fn seek(f: *mut file, off: i64, whence: i32) -> i64 {
     if (isStream(vnOf(f))) {
         let chr = if (kindOf(vnOf(f)) == VNODE_CHR) ramfs_chr_ops_of(vnOf(f) as *vnode) else 0 as *chrdev_ops;
-        return if (!chr.isNull() && Ptr.toBorrow(chr).rewinds) 0 else -ESPIPE as i64;
+        if (chr.isNull() || !Ptr.toBorrow(chr).rewinds) {
+            return -ESPIPE as i64;
+        }
+        return if (whence >= COSMO_SEEK_SET && whence <= COSMO_SEEK_END) 0 else -EINVAL as i64;
     }
     mutex_lock(fileLock(f));
     var base: i64 = 0;

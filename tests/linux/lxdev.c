@@ -121,6 +121,7 @@ static void devices(void)
     for (int d = 0; d < 5; d++) {
         f = open_at(flat[d], LX_O_RDWR | LX_O_NONBLOCK);
         CHECK(f >= 0 && sc3(LX_lseek, f, -1, 2) == 0 && sc3(LX_lseek, f, 100, 0) == 0 && sc3(LX_lseek, f, 0, 1) == 0);
+        CHECK(sc3(LX_lseek, f, 0, -1) == -22 && sc3(LX_lseek, f, 0, 5) == -22);   /* from nowhere */
         sc1(LX_close, f);
     }
     int ends[2];

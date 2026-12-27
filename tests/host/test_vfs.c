@@ -3469,6 +3469,8 @@ static void test_device_seeks(void)
         f->vn->ino = 3 + i;
         EXPECT(file_seek(f, 0, COSMO_SEEK_SET) == want && file_seek(f, 100, COSMO_SEEK_SET) == want &&
                file_seek(f, 0, COSMO_SEEK_CUR) == want && file_seek(f, -1, COSMO_SEEK_END) == want);
+        want = i == 0 ? -EINVAL : -ESPIPE;   /* from nowhere */
+        EXPECT(file_seek(f, 0, -1) == want && file_seek(f, 0, COSMO_SEEK_END + 1) == want);
     }
     f->vn->ino = ino;
     file_put(f);

@@ -7,7 +7,7 @@ Before: `lseek` was refused (`-ESPIPE`) for every device file. `ssh` with
 first: "Failed to add terminating newline to /dev/null: Invalid seek", at each connection.
 
 After: for `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom` it
-answers 0, whatever is asked, as on Linux. A device says so in its operations
+answers 0, wherever the seek goes, as on Linux; from an origin that does not exist it is `-EINVAL`. A device says so in its operations
 (`chrdev_ops.rewinds`). Terminals, pipes and sockets refuse as before.
 
 Found in the log of `make test-ports`, which passed all the same.
