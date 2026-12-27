@@ -5099,6 +5099,14 @@ See the [history index](README.md).
   - `make test-tpm-unlock`, with the live image as the thief.
   - Backlog BOOT-9 closed.
   - Report: `docs/audit/2026-12-24-tpm-unlock-report.md`.
+- **Older systems** (2026-12-24, `boot-floor`):
+  - A security version in each kernel's ELF note, and the lowest that may start in a
+    firmware variable that only the loader reaches. It goes up behind a completed boot.
+  - `boot/uefi/floor.cee`, `cosmo-done`, `espfile.cee`; `cosmo-upgrade`'s refusal; the module
+    ABI's number.
+  - `make test-floor`.
+  - Backlog BOOT-5 closed.
+  - Report: `docs/audit/2026-12-24-boot-floor-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

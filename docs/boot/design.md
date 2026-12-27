@@ -226,8 +226,51 @@ before it writes anything; `--rollback` does the same with the previous one
 
 **What it does not do.** The kernel is not checked against the firmware's lists, and
 a loader that is found to be bad is revoked only by the machine's owner, in `dbx`:
-there is no version check (BOOT-5). Someone who can change the firmware's settings
+what "Older systems" keeps out is kernels. Someone who can change the firmware's settings
 can turn it off, so those want a password.
+
+## Older systems
+
+A signature never ends. A release that was signed once verifies for good, with every hole
+that was found in it since, and somebody who can write to the disk could put it back.
+
+**The security version** is a number that each kernel carries in an ELF note
+(`COSMO_SECURITY_VERSION`, `boot/protocol/cosmoboot.h`; `kernel/arch/*/entry.S`), 0 for every
+kernel without one. A release raises it when it closes a hole in what verified boot
+promises, and otherwise leaves it alone, so going back a release or two stays possible.
+The sysctl `kernel.security_version` is the running kernel's.
+
+**The floor** is the lowest that this machine starts. The firmware keeps it, in the variable
+`CosmoFloor` of CosmoOS's own GUID, which only boot services can read or write: no program
+of a running system reaches it, root's neither. A variable of that name which running systems
+can write was made by one of them before there was a floor: it counts for nothing, and is
+deleted, or it would keep this one from being made. When the firmware answers a read with
+an error, other than that there is no variable, nothing starts: there may be a floor. Once the three files are checked,
+`start_floor` (`boot/uefi/floor.cee`) gives up on a kernel below it, naming both numbers.
+
+**It goes up only behind a system that works.** When `/etc/rc` has ended well on a disk root,
+init runs `cosmo-done`, which writes the running kernel's version to `\cosmo.ver` on the ESP if
+it is higher than what is there. The next start raises the floor to that, and never above
+the kernel that is starting. So a new release that does not come up can be left with
+`cosmo-upgrade --rollback`. Nothing signs `\cosmo.ver`, and nothing has to: the most that
+writing it does is to refuse what is older than a system which has just been verified.
+
+**The upgrader** asks before the loader does: an upgrade to, or a rollback to, a set whose
+kernel is below `\cosmo.ver` is refused before anything is written.
+
+**Modules.** The module ABI's number has the security version in its upper half, and the kernel
+takes only its own number: an older release's module, however well signed, is refused.
+
+A live system, from a stick or because the disk's root could not be used, writes nothing: it is
+no system of this machine's.
+
+**What it does not do.** Only the loader can raise the floor, so it holds from the newer system's
+second start on. Until then `\cosmo.ver` keeps `cosmo-upgrade` from going back, but an older
+stick, or an older set that someone puts on the ESP, still starts: whoever wants the floor at
+once restarts once more. A machine with Secure Boot off can be given another loader, which
+looks at no floor. A signed loader from before the floor would do as well: none was ever
+released, and one's own is taken out with `dbx`. Restoring the firmware's settings may clear
+the variable. The first version is 0: nothing is refused until a release raises it.
 
 ## Measured boot
 

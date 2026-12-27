@@ -715,6 +715,10 @@ jobs:
       - name: An encrypted root that the TPM unlocks (release)
         run: make ARCH=${{ matrix.arch }} BUILD=release test-tpm-unlock
 
+      # docs/boot/testing.md, "make test-floor": an older signed system refused once a newer one has run.
+      - name: Older systems, refused (release)
+        run: make ARCH=${{ matrix.arch }} BUILD=release test-floor
+
       - name: Upload the boots' serial logs (on failure)
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -724,6 +728,7 @@ jobs:
             out/${{ matrix.arch }}-release/test-pci-hotplug/*.log
             out/${{ matrix.arch }}-release/test-tpm/*.log
             out/${{ matrix.arch }}-release/test-tpm-unlock/*.log
+            out/${{ matrix.arch }}-release/test-floor/boot-*.log
           if-no-files-found: ignore
   # Roadmap 1.2 B3's acceptance (docs/roadmap-1.2.md; cosmofs testing.md,
   # "test-mirror"): a two-disk mirrored root installed, a disk removed under

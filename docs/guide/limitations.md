@@ -36,8 +36,9 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 ## Boot and security
 
 - Verified boot covers the loader's three files (kernel, boot archive,
-  command line). The **root filesystem is not verified**, and there is
-  **no rollback protection** for manifests or modules (inventory 2.9).
+  command line). The **root filesystem is not verified**. An older signed
+  release is refused only once a release with a higher security version
+  has run ([Upgrading](upgrading.md), "When an older system is refused").
 - **Measured boot records and refuses nothing** by itself
   ([Installing](installing.md), "Measured boot"). An encrypted root can have
   the TPM keep its key, with the limits [that page](encrypted-root.md) gives.

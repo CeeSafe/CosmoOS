@@ -39,7 +39,7 @@ Additions use `reserved1` and bump the version. Field meanings are in
 `design.md`.
 
 Constants a loader must honour: `COSMOBOOT_MAGIC`, `COSMOBOOT_VERSION`,
-`COSMOBOOT_NOTE_NAME`/`COSMOBOOT_NOTE_TYPE`, the `COSMOBOOT_MEM_*`,
+`COSMOBOOT_NOTE_TYPE`, `COSMOBOOT_NOTE_SECURITY`, `COSMO_SECURITY_VERSION`, the `COSMOBOOT_MEM_*`,
 `COSMOBOOT_ARCH_*`, `COSMOBOOT_FIRMWARE_*`, `COSMOBOOT_CONSOLE_*` values, and
 `COSMOBOOT_LOADER_NAME_MAX` (32, NUL included).
 

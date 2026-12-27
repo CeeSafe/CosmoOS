@@ -34,7 +34,7 @@ Open lines (struck lines are not counted):
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 1 | 4 | 8 |
-| Boot chain and verified boot | 0 | 4 | 3 | 1 | 8 |
+| Boot chain and verified boot | 0 | 3 | 3 | 1 | 7 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **18** | **38** | **121** | **225** |
+| **all** | **48** | **17** | **38** | **121** | **224** |
 
 ## Block devices
 
@@ -78,7 +78,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.~~ Done 2026-12-24: the build signs it with a key of its own ([report](audit/2026-12-24-secure-boot-report.md)); releases are BOOT-15.
 - ~~**BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.~~ Done 2026-12-24: the loader measures them into registers 8 and 9, and `/sys/class/tpm` shows them ([report](audit/2026-12-24-measured-boot-report.md)); the firmware's event log is not handed on.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
-- **BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever; needs signature versions and a recovery-safe policy.
+- ~~**BOOT-5** security, M. No anti-rollback: any boot manifest or module ever signed by a trusted key verifies forever.~~ Done 2026-12-24: a security version in each kernel and a floor in the firmware ([report](audit/2026-12-24-boot-floor-report.md)). A bad loader is still for `dbx`.
 - **BOOT-6** usability, S. init does not wait for a `root=` disk that registers late (USB storage); it stays on the live root.
 - **BOOT-7** usability, S. The loader allocates below 4 GiB only (`LOADER_ALLOC_LIMIT`); a machine with all RAM above cannot boot.
 - ~~**BOOT-9** security, M. No TPM-sealed key: an encrypted root unlocks unattended only through a key file on the unencrypted ESP.~~ Done 2026-12-24: `cosmo-tpm enroll` ([report](audit/2026-12-24-tpm-unlock-report.md)); it knows nothing of a TPM on a bus that is listened to.

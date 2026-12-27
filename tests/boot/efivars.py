@@ -35,14 +35,15 @@ def signature_list(cert):
     return X509 + struct.pack("<III", 28 + len(entry), 0, len(entry)) + entry
 
 
-def variable(name, vendor, data):
+def variable(name, vendor, data, attributes=ATTRIBUTES):
     text = name.encode("utf-16-le") + b"\0\0"
-    out = struct.pack("<HBBIQ16sIII16s", 0x55AA, ADDED, 0, ATTRIBUTES, 0, bytes(16), 0, len(text), len(data), vendor)
+    out = struct.pack("<HBBIQ16sIII16s", 0x55AA, ADDED, 0, attributes, 0, bytes(16), 0, len(text), len(data), vendor)
     out += text + data
     return out + b"\xff" * (-len(out) % 4)
 
 
-def enroll(template, out, cert):
+def add(template, out, data):
+    """The store `template` with `data`, variables one after the other, behind those it has."""
     with open(template, "rb") as f:
         flash = bytearray(f.read())
     if flash[40:44] != b"_FVH":
@@ -52,13 +53,18 @@ def enroll(template, out, cert):
     if flash[store:store + 16] != AUTHENTICATED_STORE:
         raise ValueError(f"{template}: not a store of authenticated variables")
     at = store + 28
+    while flash[at:at + 2] == b"\xaa\x55":
+        name, size_of_it = struct.unpack_from("<II", flash, at + 36)
+        at = at + 60 + name + size_of_it + 3 & ~3
     if flash[at:at + 2] != b"\xff\xff":
-        raise ValueError(f"{template}: the store is not empty")
-    data = b""
-    for name, vendor in (("db", IMAGE_SECURITY), ("KEK", GLOBAL), ("PK", GLOBAL)):
-        data += variable(name, vendor, signature_list(cert))
+        raise ValueError(f"{template}: the store does not end where its last variable does")
     if at + len(data) > store + size:
         raise ValueError(f"{template}: the store is too small")
     flash[at:at + len(data)] = data
     with open(out, "wb") as f:
         f.write(flash)
+
+
+def enroll(template, out, cert):
+    add(template, out, b"".join(variable(name, vendor, signature_list(cert))
+                                for name, vendor in (("db", IMAGE_SECURITY), ("KEK", GLOBAL), ("PK", GLOBAL))))

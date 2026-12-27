@@ -1,0 +1,44 @@
+// cosmo-done.cee - A boot completed: what it ran may become the oldest that this machine starts (docs/boot/design.md,
+// "Older systems"). A whole user program in CeeSafe (docs/build/ceesafe.md, "User programs").
+//
+// init runs it when /etc/rc has ended well on a disk root. It writes the running kernel's security version to
+// \cosmo.ver on the ESP, when that is higher than what is there; the loader reads it at the next start. Silent, and
+// nothing at all, for a system that was not verified and for security version 0.
+
+@header("cosmo/sysctl.h", "stdio.h")
+extern "C" {
+    fn sysctl_get(name: *CChar, buf: *mut CChar, len: usize) -> i32;
+    fn puts(s: *CChar) -> i32;
+}
+
+extern "C" {
+    // espfile.cee's.
+    fn esp_version() -> u32;
+    fn esp_version_keep(version: u32) -> bool;
+}
+
+/// Safety: `argv` holds `argc` strings.
+@export("cosmo_program_main") // crt0 calls main: the link names this main (userland.mk, USER_CEE_PROGRAMS)
+unsafe fn run(argc: i32, argv: *mut *mut CChar) -> i32 {
+    var text = [0u8; 64];
+    let at = borrow mut text[0] as *mut u8 as *mut CChar;
+    if (sysctl_get("kernel.verified_boot\0".ptr as *CChar, at, 64) < 3 || text[..3] != "yes".bytes()) {
+        return 0;
+    }
+    text = [0; 64];
+    let n = sysctl_get("kernel.security_version\0".ptr as *CChar, at, 64);
+    var version: u32 = 0;
+    for (c in text) {
+        if (n > 0 && c >= '0' && c <= '9' && version < 100_000_000) {
+            version = version * 10 + (c - '0') as u32;
+        }
+    }
+    if (version <= esp_version()) {
+        return 0;
+    }
+    if (!esp_version_keep(version)) {
+        puts("cosmo-done: \\cosmo.ver could not be written to the ESP: older systems still start here\0".ptr as *CChar);
+        return 1;
+    }
+    return 0;
+}

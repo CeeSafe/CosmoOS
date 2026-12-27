@@ -18,10 +18,11 @@
 #define LOADER_NAME    "cosmoboot-uefi"
 #define LOADER_VERSION 1u
 
-/* boot_file.cee: \cosmo's file `which`, a COSMO_MANIFEST_* or the manifest itself, into fresh low memory of the EFI
- * type `kind`, whole, and measured into the machine's TPM (docs/boot/design.md, "Measured boot"). */
-#define BOOT_FILE_MANIFEST 3u
+/* boot_file.cee: \cosmo's file `which`, a COSMO_MANIFEST_* or the manifest itself, or \cosmo.ver, into fresh low memory of the
+ * EFI type `kind`, whole, and measured (but the last) into the machine's TPM (docs/boot/design.md, "Measured boot"). */
+enum { BOOT_FILE_MANIFEST = 3u, BOOT_FILE_VERSION = 4u };
 EFI_STATUS read_boot_file(unsigned which, uint32_t kind, bool *fallback, uint8_t **out, size_t *out_size);
+void start_floor(uint32_t version);   /* floor.cee: die()s for a system too old for this machine ("Older systems") */
 
 /* Everything the loader allocates stays below this (low memory exists on
  * every machine it has met, and the x86-64 kernel's AP trampoline wants
@@ -123,7 +124,7 @@ struct elf_image {
     uint64_t virt_end;       /* highest PT_LOAD end, page aligned */
     uint64_t phys_base;      /* where virt_base landed in RAM */
     uint64_t slide;          /* how far above its linked address it runs; in the addresses above already */
-    uint32_t note_version;   /* from .note.cosmoboot, 0 if absent */
+    uint32_t note_version, security_version;   /* from .note.cosmoboot, 0 if absent */
     uint32_t segment_count;
     struct elf_segment segments[ELF_MAX_SEGMENTS];
 };

@@ -1,0 +1,139 @@
+// espfile.cee - A file of one sector in the root folder of the ESP that the loader was read from, for the programs that
+// keep something there (cosmo-tpm.cee, cosmo-done.cee, cosmo-upgrade.c), over upgrade_fat.c.
+//
+// Such a file always has FILE bytes, so that a new content is one sector written over the old one: a machine that stops
+// has the one or the other.
+
+@header("blkdevs.h", "cosmo/syscall.h", "upgrade_fat.h")
+extern "C" {
+    struct cosmo_blkctl_dev {
+        name: [u8; 16];
+        disk: [u8; 16];
+        sectors: u64;
+        sector_size: u32;
+        flags: u32;
+        start: u64;
+        index: u32;
+        reserved: u32;
+        uuid: [u8; 16];
+        @cname("type") kind: [u8; 16];
+    }
+    struct fat {
+        bps: u32;
+        root: u32;
+    }
+    struct fat_ent {
+        cluster: u32;
+        size: u32;
+    }
+    static g_blkdevs: [cosmo_blkctl_dev; 128];
+    static g_nblkdevs: u32;
+    fn blkdevs_list() -> i32;
+    fn blkdevs_flush(d: *cosmo_blkctl_dev) -> i32;
+    fn fat_open(f: *mut fat, d: *cosmo_blkctl_dev, err: *mut CChar, errlen: usize) -> i32;
+    fn fat_close(f: *mut fat);
+    fn fat_name83(name: *CChar, out: *mut u8, nt: *mut u8) -> bool;
+    fn fat_lookup(f: *mut fat, dir: u32, name83: *u8, e: *mut fat_ent) -> i32;
+    fn fat_add_file(f: *mut fat, dir: u32, name: *CChar, data: *void, len: usize, now: i64) -> i32;
+    fn fat_cluster_lba(f: *fat, c: u32) -> u64;
+    fn fat_read_sector(f: *fat, lba: u64, buf: *mut void) -> i32;
+    fn fat_write_sector(f: *fat, lba: u64, buf: *void) -> i32;
+    fn cosmo_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+    @cvalue("SYS_clock_ns")
+    const SYS_CLOCK_NS: i64 = 6;
+    @cvalue("COSMO_BLKCTL_BOOT")
+    const FLAG_BOOT: u32 = 4;
+    @cvalue("sizeof(struct fat) <= 128 && sizeof(struct fat_ent) <= 64 && BLKDEVS_MAX == 128")
+    const SIZES: bool = true;
+}
+
+const FILE: usize = 512;
+
+static mut FAT_ROOM: [u64; 16] = [0; 16];
+static mut SECTOR: [u8; 4096] = [0; 4096];
+
+/// The ESP the loader was read from, or null.
+/// Safety: a program is one thread.
+unsafe fn esp() -> *cosmo_blkctl_dev {
+    if (blkdevs_list() >= 0) {
+        for (i in 0..g_nblkdevs as usize) {
+            if ((g_blkdevs[i].flags & FLAG_BOOT) != 0) {
+                return borrow g_blkdevs[i] as *cosmo_blkctl_dev;
+            }
+        }
+    }
+    return 0 as *cosmo_blkctl_dev;
+}
+
+/// Reads the file `file` into the FILE bytes at `bytes`, or writes them there, making it if it is missing: whether it did.
+/// Safety: as esp; `file` is a terminated short name.
+@export("esp_file")
+unsafe fn espFile(file: *CChar, bytes: *mut u8, writing: bool) -> bool {
+    let dev = esp();
+    if (dev.isNull()) {
+        return false;
+    }
+    let f = borrow mut FAT_ROOM[0] as *mut u64 as *mut fat;
+    var why = [0u8; 120];
+    if (fat_open(f, dev, borrow mut why[0] as *mut u8 as *mut CChar, 120) < 0) {
+        return false;
+    }
+    let root = Ptr.toBorrow(f as *fat).root;
+    var entRoom = [0u64; 8];
+    let e = borrow mut entRoom[0] as *mut u64 as *mut fat_ent;
+    var name = [0u8; 11];
+    var nt: u8 = 0;
+    var done = false;
+    if (fat_name83(file, borrow mut name[0] as *mut u8, borrow mut nt as *mut u8)) {
+        let there = fat_lookup(f, root, borrow name[0] as *u8, e);
+        if (there == 1 && Ptr.toBorrow(e as *fat_ent).size as usize == FILE) {
+            // One sector, whatever its size.
+            let lba = fat_cluster_lba(f as *fat, Ptr.toBorrow(e as *fat_ent).cluster);
+            let at = borrow mut SECTOR[0] as *mut u8;
+            done = fat_read_sector(f as *fat, lba, at as *mut void) == 0;
+            if (done && writing) {
+                SECTOR[..FILE].copyFrom(Slice.fromRaw(bytes as *u8, FILE));
+                done = fat_write_sector(f as *fat, lba, at as *void) == 0 && blkdevs_flush(dev) == 0;
+            } else if (done) {
+                SliceMut.fromRaw(bytes, FILE).copyFrom(SECTOR[..FILE]);
+            }
+        } else if (there == 0 && writing) {
+            let now = cosmo_syscall6(SYS_CLOCK_NS, 1, 0, 0, 0, 0, 0) / 1_000_000_000;
+            done = fat_add_file(f, root, file, bytes as *void, FILE, now) == 0;
+        }
+    }
+    fat_close(f);
+    return done;
+}
+
+// ---- \cosmo.ver ----
+
+static mut VERSION: [u8; 512] = [0; 512];
+const VERSION_NAME: StringView<static> = "cosmo.ver\0";
+
+/// The security version of the newest system that completed a boot here (boot/uefi/floor.cee), 0 when none said so.
+/// Safety: as esp.
+@export("esp_version")
+unsafe fn espVersion() -> u32 {
+    if (!espFile(VERSION_NAME.ptr as *CChar, borrow mut VERSION[0] as *mut u8, false) || VERSION[..8] != "COSMOVER".bytes()) {
+        return 0;
+    }
+    var words = [0u32; 2];
+    for (i in 0..8usize) {
+        words[i / 4] |= (VERSION[8 + i] as u32) << truncate<u32>(i % 4 * 8);
+    }
+    return if (words[1] == ~words[0]) words[0] else 0;
+}
+
+/// Says that a system of security version `version` completed a boot: whether that is kept.
+/// Safety: as esp.
+@export("esp_version_keep")
+unsafe fn espVersionKeep(version: u32) -> bool {
+    VERSION = [0; 512];
+    VERSION[..8].copyFrom("COSMOVER".bytes());
+    for (i in 0..8usize) {
+        let word = if (i < 4) version else ~version;
+        VERSION[8 + i] = truncate<u8>(word >> truncate<u32>(i % 4 * 8));
+    }
+    return espFile(VERSION_NAME.ptr as *CChar, borrow mut VERSION[0] as *mut u8, true);
+}

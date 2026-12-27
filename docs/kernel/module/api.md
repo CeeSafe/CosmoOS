@@ -9,7 +9,8 @@ ABI section is the exception and is versioned.
 
 ## Module ABI (`kernel/include/kernel/module.h`)
 
-**ABI stability: versioned.** `COSMO_MODULE_ABI_VERSION` is 12 (its
+**ABI stability: versioned.** `COSMO_MODULE_ABI_VERSION` is 12, and the kernel's security
+version in its upper 16 bits (`docs/boot/design.md`, "Older systems") (its
 history is under "Module ABI v3" below). It is
 bumped on any incompatible change to the exported symbol set, to a
 structure an exported function takes, to `struct cosmo_module_info`,

@@ -294,7 +294,7 @@ A loader built from source with `VERIFY_BOOT=0` checks nothing; the
 kernel then prints the banner `UNVERIFIED BOOT: the loader was built with
 VERIFY_BOOT=0 and checked nothing` and logs it as a warning. The release
 images never do. What verified boot does not cover -- the root
-filesystem, rollback -- is in [Known limitations](limitations.md).
+filesystem -- is in [Known limitations](limitations.md).
 
 ## Measured boot
 

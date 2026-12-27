@@ -43,6 +43,7 @@ extern "C" {
     const REBOOT_COMMANDS: bool = true;
     @cvalue("COSMOBOOT_KEY_ID_SIZE == 8 && BLKDEV_NAME_MAX == 16 && sizeof(unsigned) == 4")
     const SIZES: bool = true;
+    static g_security_version: u32;
     const KERNEL_NAME: *CChar;
     const KERNEL_VERSION: *CChar;
     const COSMO_BUILD_ID: *CChar;
@@ -114,7 +115,7 @@ const KERNEL_REBOOT_HALT: u32 = 1;
 const KERNEL_REBOOT_POWER_OFF: u32 = 2;
 
 /// Every name, as sysctl.names lists them and a write looks one up.
-const NAMES: usize = 41;
+const NAMES: usize = 42;
 
 fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 1) "kernel.version"
@@ -156,7 +157,8 @@ fn nameAt(i: usize) -> StringView => if (i == 0) "kernel.name"
     else if (i == 37) "debug.preempt_probe"
     else if (i == 38) "debug.file_fault_hold"
     else if (i == 39) "debug.anon_fault_hold"
-    else "debug.cwd_hold";
+    else if (i == 40) "debug.cwd_hold"
+    else "kernel.security_version";
 
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
@@ -276,6 +278,10 @@ unsafe fn value(name: Slice<u8>, cname: *CChar, out: *mut u8) -> i32 {
         let said = Ptr.toBorrow(bootinfo_get()).secure_boot;
         return string(out, (if (said == 1) "off\0" else if (said == 2) "on\0" else if (said == 3) "setup\0"
             else "unknown\0").ptr as *CChar);
+    }
+    // The kernel's own (docs/boot/design.md, "Older systems").
+    if (isName(name, "kernel.security_version")) {
+        return number(out, (borrow g_security_version as *u32).readVolatile() as u64);
     }
     if (isName(name, "hw.ncpu")) {
         return number(out, cpu_count() as u64);
