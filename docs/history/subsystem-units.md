@@ -5589,6 +5589,12 @@ See the [history index](README.md).
   - `test_programs`, `test_start_programs`; `make test-programs`.
   - Backlog BOOT-4 closed.
   - Report: `docs/audit/2026-12-25-program-check-report.md`.
+- **The sound test's player** (2026-12-27, `sound-writes`):
+  - `make test-sound` plays its files in writes of 64 KiB. `cat` wrote 4 KiB
+    at a time, and a second write that came late left a gap of its own
+    (`tools/sound-writes-probe.py`).
+  - Backlog TEST-47 closed.
+  - Report: `docs/audit/2026-12-27-sound-writes-report.md`.
 - **The audit log's clock** (2026-12-27, `audit-clock`):
   - `kernel/process/audit.cee` reads the time with the log locked: two
     processors with a record each could stop the kernel.
@@ -5596,12 +5602,6 @@ See the [history index](README.md).
   - `test_audit`; `tools/audit-clock-probe.py`.
   - Backlog SEC-28 and TEST-46 closed.
   - Report: `docs/audit/2026-12-27-audit-clock-report.md`.
-- **The sound test's player** (2026-12-27, `sound-writes`):
-  - `make test-sound` plays its files in writes of 64 KiB. `cat` wrote 4 KiB
-    at a time, and a second write that came late left a gap of its own
-    (`tools/sound-writes-probe.py`).
-  - Backlog TEST-47 closed.
-  - Report: `docs/audit/2026-12-27-sound-writes-report.md`.
 - **The scripts that start the system** (2026-12-25, `start-scripts`):
   - Where only signed programs run, init and `svc` ask for `/etc/rc`, the console's
     session, each service's definition and its script: `userland/lib/signedfile.cee`.
