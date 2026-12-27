@@ -5195,6 +5195,13 @@ See the [history index](README.md).
   - `ipc-fifo` and `lxtest`; `tools/fifo-poll-probe.py`.
   - Backlog VFS-17 opened and closed.
   - Report: `docs/audit/2026-12-24-fifo-poll-report.md`.
+- **exit-sheds** (2026-12-24, `exit-sheds`):
+  - A process's last thread gives its memory and its handles back itself
+    (`process_shed`), where the reaper did, which is one for the machine and
+    before every program. Invariants P34 and P40.
+  - `process-user`; `tools/exit-sheds-probe.py`.
+  - Backlog SMP-8 opened and closed.
+  - Report: `docs/audit/2026-12-24-exit-sheds-report.md`.
 - **ceessh 0.1.3** (2026-12-24, `ceessh-0.1.3`):
   - `ports/ceessh/`: the package goes from 0.1.2 to 0.1.3, whose server ends
     a program when the client has stopped reading, and whose name for

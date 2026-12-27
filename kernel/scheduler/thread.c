@@ -421,10 +421,10 @@ void thread_put(struct thread *t)
         list_remove(&t->proc_link);
         p->cputime.gone_run_ns += t->run_time_ns;   /* final: charged at its last switch-out */
         bool last = --p->nr_threads == 0;
-        bool exec_waits = p->exec_thread != NULL;
+        bool alone = p->nr_threads == 1;
         spin_unlock_irqrestore(&p->lock, s);
-        if (exec_waits)
-            waitqueue_wake_all(&p->exec_wq);   /* an exec waits for its siblings to be gone */
+        if (alone)
+            waitqueue_wake_all(&p->exec_wq);   /* an exec, or the last to leave, waits for its siblings to be gone */
         if (last)
             process_last_thread_gone(p);
 #if CONFIG_DEBUG

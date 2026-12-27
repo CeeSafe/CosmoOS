@@ -24,10 +24,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CLOSE = """    /* The handles too: whoever learns of the exit finds its locks given
-     * up, its ports free and its pipes at their end (P40). */
-    handle_table_destroy(&p->handles);
-"""
+CWD = "    if (cwd)\n        vnode_put(cwd);\n"   # what follows it in process_shed
+CLOSE = "    handle_table_destroy(&p->handles);\n" + CWD
 REST = "    if (strcmp(p->name, \"locktest\") == 0)\n        thread_sleep_ms(20);\n    handle_table_destroy(&p->handles);\n"
 AFTER = """    if (was_session_leader)
         tty_session_exit(leaving_sid);
@@ -72,7 +70,7 @@ def main() -> int:
                    stdout=subprocess.DEVNULL)
     try:
         process = tree / "kernel" / "process" / "process.c"
-        edit(process, CLOSE, "" if a.old else REST)
+        edit(process, CLOSE, CWD if a.old else REST + CWD)
         if a.old:
             edit(process, AFTER, AFTER + REST)
         test = tree / "userland" / "system" / "locktest.cee"

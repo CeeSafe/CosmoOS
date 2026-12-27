@@ -28,7 +28,7 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
      * SP_EL1 at the moment of eret, i.e. the thread's own stack. */
     uintptr_t kstack = next->stack_base + next->stack_size;
     this_cpu()->kernel_stack_top = kstack;
-    struct vm_space *space = next->proc ? next->proc->space : &kernel_space;
+    struct vm_space *space = next->proc && next->proc->space ? next->proc->space : &kernel_space;
     if ((READ_SYSREG(ttbr0_el1) & DESC_ADDR_MASK) != (space->mmu.root & DESC_ADDR_MASK) ||
         (READ_SYSREG(ttbr1_el1) & DESC_ADDR_MASK) != (kernel_space.mmu.root & DESC_ADDR_MASK)) {
         struct percpu *pc = this_cpu();
