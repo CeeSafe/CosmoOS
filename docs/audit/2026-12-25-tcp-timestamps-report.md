@@ -25,6 +25,9 @@ the longer way is measured at the first acknowledgement, and an old segment is d
 And a segment that fills the last hole is acknowledged at once (RFC 5681 4.2). It waited 40 ms before, at the end of
 each recovery.
 
+`tools/tcp-again-probe.py` shows each of the three with the old code (`--old backoff`, `--old fin`, `--old hole`) and
+none without.
+
 ## Decisions
 
 - The clock counts milliseconds, as RFC 7323 has it (between a millisecond and a second). What is sent once is still timed

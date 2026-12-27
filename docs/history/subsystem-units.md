@@ -5546,6 +5546,7 @@ See the [history index](README.md).
     lost one (RFC 3522). A timeout's doublings last until a round trip is
     measured, and a FIN acknowledged after a timeout counts.
   - `test_tcp`'s `tcp timestamps` and `tcp late, not lost`; two ways that
-    become longer in `test_tcp_link`.
+    become longer in `test_tcp_link`; `tools/tcp-again-probe.py` for the old
+    faults.
   - Backlog NET-8 narrowed.
   - Report: `docs/audit/2026-12-25-tcp-timestamps-report.md`.
