@@ -114,7 +114,10 @@ itself where FEAT_SSBS2 is (`HWCAP_SSBS`), as Arm means it to be used.
 
 **`PSTATE.DIT`** is a program's own bit too, on cores that have it: with it set,
 the time that arithmetic takes tells nothing of the numbers. It and
-`PSTATE.SSBS` outlast a signal, a tracer's stop, `fork` and a new thread.
+`PSTATE.SSBS` outlast a signal, a tracer's stop, `fork` and a new thread. A
+thread that asked for its loads to stay behind its stores never gets `SSBS`
+back from registers that were put away before: it may have asked in a signal's
+handler, whose return would undo that (Linux lets it).
 
 ### Guests
 
@@ -223,6 +226,8 @@ warning where one of the first three is among them.
   on AArch64 has a Cortex-A76, where it changes its own bit, finds it in the
   frame of a signal, in its threads and children and after `exec`, and one of
   `make test-platforms`' machines has a Neoverse V1, which has `PSTATE.DIT` too.
+  `tools/spec-bits-probe.py` shows it the old kernels, `--old dit` and
+  `--old return`.
 - Every x86-64 debug boot runs its guests through `VERW` and the refill, and
   every AArch64 boot on QEMU's Cortex-A72 through the history's branches.
 - `uaccess` and `uaccess-guard` (boot): the masked index over all 64 bits, and

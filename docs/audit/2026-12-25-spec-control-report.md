@@ -25,8 +25,16 @@ the other thread of its core.
 
 On AArch64 a program may set `PSTATE.DIT`, so that the time its arithmetic takes tells nothing of its numbers; the
 kernel announces it (`HWCAP_DIT`). A signal, `fork` or a tracer's stop cleared it, and the program went on without
-knowing. Its bits outlast all three now. On the old kernel `lxspec` finds the bit gone (`QEMU_CPU=neoverse-v1`,
-which one of `make test-platforms`' machines has).
+knowing. Its bits outlast all three now. On the old kernel `lxspec` finds the bit gone:
+`tools/spec-bits-probe.py --old dit`.
+
+## Found in review
+
+- The two lines of `/proc/PID/status` can be 103 bytes long, for a thread on x86-64 that forced both answers, and
+  there was room for 100: the next line would have run into the second. There is room for 128.
+- On AArch64 a wish made in a signal's handler was undone by the handler's return, though `prctl` went on to say it
+  was forced: the old registers hold the old bit. They no longer give it back (`tools/spec-bits-probe.py --old return`).
+- Two functions that only the host test calls were in release kernels.
 
 ## Not shown
 

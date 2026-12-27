@@ -116,11 +116,13 @@ fn asked(wishes: u8, has: u32, which: u64, value: u64) -> i64 {
     return (if (to == FORCE_DISABLE) off | SPEC_TARGETS_HELD else off) as i64;
 }
 
-/// Safety: any arguments; the two rules for tests/host/test_spec_control.c.
+/// Safety: any arguments; the two rules for tests/host/test_spec.c.
+@cfg("CONFIG_DEBUG")
 @export("spec_control_state")
 unsafe fn stateFor(wishes: u8, has: u32, which: u64) -> i64 => state(wishes, has, which);
 
 /// Safety: any arguments.
+@cfg("CONFIG_DEBUG")
 @export("spec_control_asked")
 unsafe fn askedFor(wishes: u8, has: u32, which: u64, value: u64) -> i64 => asked(wishes, has, which, value);
 
@@ -155,11 +157,11 @@ unsafe fn exec(t: *mut thread) {
 }
 
 /// The two lines of /proc/PID/status, in Linux's words, for a thread with `wishes`.
-/// Safety: `out` has room for 100 bytes; the answer is how many were written.
+/// Safety: `out` has room for 128 bytes, and 103 are the most there are; the answer is how many were written.
 @export("spec_control_lines")
 unsafe fn lines(wishes: u8, out: *mut u8) -> usize {
     let has = arch_spec_has();
-    var w = TextWriter.create(mut SliceMut.fromRaw(out, 100));
+    var w = TextWriter.create(mut SliceMut.fromRaw(out, 128));
     w.text("Speculation_Store_Bypass:\t");
     let store = state(wishes, has, STORE_BYPASS);
     w.text(if (store == NOT_AFFECTED) "not vulnerable" else if (store == ENABLE) "vulnerable"

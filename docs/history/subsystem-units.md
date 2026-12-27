@@ -5524,6 +5524,6 @@ See the [history index](README.md).
     itself, or says that it needs no STIBP (`kernel/process/spec_control.cee`).
   - AArch64: `PSTATE.SSBS` is a program's own bit, `HWCAP_SSBS` says so, and
     neither it nor `PSTATE.DIT` is lost to a signal any more.
-  - `test_spec`; `lxspec` in every boot.
+  - `test_spec`; `lxspec` in every boot; `tools/spec-bits-probe.py`.
   - Backlog SEC-17 closed, SEC-25 opened.
   - Report: `docs/audit/2026-12-25-spec-control-report.md`.

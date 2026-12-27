@@ -929,8 +929,8 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
         }
         w.text(if (whom.filtered) "\nNoNewPrivs:\t1\nSeccomp:\t2" else "\nNoNewPrivs:\t1\nSeccomp:\t0");
         w.byte(10);
-        var speculation: [u8; 100] = [0; 100];
-        let _ = spec_control_lines(whom.spec, borrow mut speculation as *mut [u8; 100] as *mut u8);
+        var speculation: [u8; 128] = [0; 128];
+        let _ = spec_control_lines(whom.spec, borrow mut speculation as *mut [u8; 128] as *mut u8);
         w.bytes(untilZero(speculation[..]));
         w.text("Privs:\t");
         w.bytes(untilZero(privs[..]));

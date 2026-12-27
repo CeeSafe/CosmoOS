@@ -14,6 +14,7 @@
 
 @header("aarch64/trapframe.h", "kernel/thread.h")
 extern "C" {
+    const SPEC_STORE_OFF: u8 = 1;
     const SPEC_STORE_ON: u8 = 2;
     const SPEC_STORE_SAFE: u32 = 1;
     const SPEC_STORE_SWITCH: u32 = 2;
@@ -198,20 +199,22 @@ unsafe fn cpuStart() {
     aarch64_spec_set_entry(all.entry);
 }
 
-/// The bits of PSTATE a program may set beyond its condition flags: what it had when a signal or a tracer interrupted it
-/// comes back with them.
+/// The bits of PSTATE that come back to a thread with its other registers, beyond its condition flags: what it had
+/// when a signal or a tracer interrupted it. Not the one that lets its loads run ahead, where it asked that they do
+/// not: it may have asked in the signal's handler, after its registers were put away.
 /// Safety: after every CPU has started.
 @export("aarch64_spec_user_bits")
-unsafe fn userBits() -> u64 {
+unsafe fn userBits(wishes: u8) -> u64 {
     let p = Ptr.toBorrow(borrow mut PLAN as *mut aarch64_spec_plan as *aarch64_spec_plan);
-    return (if (p.store_bit) PSTATE_SSBS else 0) | (if (p.timing_bit) PSTATE_DIT else 0);
+    let ahead = p.store_bit && (wishes & SPEC_STORE_OFF) == 0;
+    return (if (ahead) PSTATE_SSBS else 0) | (if (p.timing_bit) PSTATE_DIT else 0);
 }
 
 /// PSTATE at the first instruction of a program whose thread asked for `wishes`. Stores are kept in order for all that do
 /// not ask otherwise: that is what a PSTATE of 0 says, and what the kernel itself runs with (SCTLR_EL1.DSSBS).
 /// Safety: as aarch64_spec_user_bits.
 @export("aarch64_spec_start_bits")
-unsafe fn startBits(wishes: u8) -> u64 => if ((wishes & SPEC_STORE_ON) != 0) userBits() & PSTATE_SSBS else 0;
+unsafe fn startBits(wishes: u8) -> u64 => if ((wishes & SPEC_STORE_ON) != 0) userBits(wishes) & PSTATE_SSBS else 0;
 
 /// The calling thread asked for `wishes`: from its next instruction, whose PSTATE is in `frame`. The processor's bit is
 /// the program's own, and it goes on into the threads and processes it makes with the other registers.

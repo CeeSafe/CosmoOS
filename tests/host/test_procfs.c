@@ -75,7 +75,7 @@ unsigned procfs_texts_live(void);
  * And for net/ipv4/conf and ping_group_range under /proc/sys: it was 0x57d06ae719b950ae.
  * And for NoNewPrivs and Seccomp in status: it was 0x930d2e92e4bb6c54.
  * And for status's two lines about speculation: without them it is 0x96fd2c61c2cdb078 still. */
-#define PROCFS_DIGEST 0xe64522bcf39b73e7ull
+#define PROCFS_DIGEST 0x8c76e279b9f595d4ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

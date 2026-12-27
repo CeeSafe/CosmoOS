@@ -357,7 +357,8 @@ the boot test requires), then `lxjit: ok`; on Linux too, but for that line.
 `ask` (the calls and `/proc/self/status`), and where there is a switch `change`,
 `heirs` (threads and children) and `exec`; on AArch64 `bit` (`PSTATE.SSBS` and
 `PSTATE.DIT` in a signal's frame and after it), then `lxspec: ok`; on Linux too,
-but that a program there starts with store bypass on.
+but that a program there starts with store bypass on, and that what a signal's
+handler asked for ends with the handler.
 
 `lxnetlink` (`tests/linux/lxnetlink.c`) asks for the network by netlink:
 `ports`, `links` (all of them, one by its name, one there is not), `addrs` (as

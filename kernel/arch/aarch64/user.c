@@ -82,7 +82,7 @@ void aarch64_user_enter_regs(const struct arch_user_regs *r) __attribute__((nore
 /* What may reach SPSR from a program, with the step bit where its tracer asked for one instruction. */
 static uint64_t user_pstate(uint64_t pstate)
 {
-    return (pstate & (AARCH64_PSTATE_USER_MASK | aarch64_spec_user_bits())) | SPSR_M_EL0T | (thread_current()->single_step ? SPSR_SS : 0);
+    return (pstate & (AARCH64_PSTATE_USER_MASK | aarch64_spec_user_bits(thread_current()->spec))) | SPSR_M_EL0T | (thread_current()->single_step ? SPSR_SS : 0);
 }
 
 void arch_user_regs_step(struct arch_user_regs *r, bool on)

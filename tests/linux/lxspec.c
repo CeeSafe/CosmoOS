@@ -2,13 +2,15 @@
  * lxspec.c - What a program may ask of the processor's running ahead
  * (docs/kernel/security/speculation.md, "What a program may ask"):
  * prctl(PR_SET_SPECULATION_CTRL), and AArch64's bits for it in PSTATE.
- * Freestanding, and passes on Linux too, but for the start of `bit`: a
- * program starts there with stores kept in order.
+ * Freestanding, and passes on Linux too, but for two things in `bit`:
+ * a program starts there with stores kept in order, and what a signal's
+ * handler asked for is undone by its return.
  *   ask      the calls' arguments, what each answers, /proc/self/status
  *   change   a thread's wish: taken back, forced, and until exec
  *   heirs    its threads and children have it, its own later wish is its own
  *   exec     the next program keeps it, but for one that was until then
- *   bit      AArch64: the wish is in PSTATE, and a signal leaves it there
+ *   bit      AArch64: the wish is in PSTATE, and a signal leaves it there,
+ *            or takes it away for good when its handler asks for that
  * Where the processor offers no switch (QEMU's x86-64, its Cortex-A72),
  * the last four are the refusals: the guard boot's Cortex-A76 has one.
  */
@@ -185,6 +187,7 @@ static void exec(void)
 #define DIT (1ull << 24)
 static volatile uint64_t g_pstate, g_inside;
 static int g_dit, g_ssbs_readable;
+static long g_ask;     /* what the handler asks for */
 
 __asm__(".text\n"
         ".globl lx_restorer\n"
@@ -207,6 +210,8 @@ static void handler(int sig, struct lx_siginfo *si, void *uc)
     (void)si;
     g_pstate = ((struct lx_ucontext_a64 *)uc)->uc_mcontext.pstate;
     g_inside = dit();
+    if (g_ask)
+        CHECK(set(STORE, g_ask) == 0);
 }
 
 /* PSTATE as a signal finds it. */
@@ -245,6 +250,11 @@ static void bit(int argc, char **argv, long was)
             lx_exit(ssbs() == SSBS && set(STORE, OFF) == 0 && ssbs() == 0 ? g_failed : 1);
         CHECK(ended(id) == 0 && ssbs() == SSBS);
         CHECK(set(STORE, OFF) == 0 && ssbs() == 0);
+        CHECK(set(STORE, ON) == 0 && ssbs() == SSBS);
+        g_ask = OFF;            /* asked in a handler: the registers that come back after it have the old bit */
+        CHECK((pstate() & SSBS) && get(STORE) == PER + OFF);
+        g_ask = 0;
+        CHECK(ssbs() == 0);
         lx_puts("lxspec: stores kept in order but for a program that asks\n");   /* the guard boot asks for this line */
     } else {
         CHECK(ssbs() == 0);

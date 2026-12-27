@@ -439,6 +439,8 @@ static void proc_status_says_it_in_linuxs_words(void)
           "Speculation_Store_Bypass:\tthread mitigated\nSpeculationIndirectBranch:\tconditional force disabled\n" },
         { "Core i7-6700", SPEC_STORE_OFF | SPEC_STORE_HELD,
           "Speculation_Store_Bypass:\tthread force mitigated\nSpeculationIndirectBranch:\tconditional disabled\n" },
+        { "Core i7-6700", SPEC_STORE_OFF | SPEC_STORE_HELD | SPEC_TARGETS_HELD,     /* the longest */
+          "Speculation_Store_Bypass:\tthread force mitigated\nSpeculationIndirectBranch:\tconditional force disabled\n" },
         { "Processor N100", 0, "Speculation_Store_Bypass:\tnot vulnerable\nSpeculationIndirectBranch:\talways disabled\n" },
         { "qemu64", 0, "Speculation_Store_Bypass:\tvulnerable\nSpeculationIndirectBranch:\talways enabled\n" },
     };
@@ -447,10 +449,10 @@ static void proc_status_says_it_in_linuxs_words(void)
             if (strncmp(x86_processors[i].name, cases[c].name, strlen(cases[c].name)) == 0)
                 g_x86 = &x86_processors[i];
         x86_spec_init();
-        uint8_t out[128];
+        uint8_t out[160];
         memset(out, '#', sizeof(out));
         size_t n = spec_control_lines(cases[c].wishes, out);
-        EXPECT(n == strlen(cases[c].text) && n < 100 && memcmp(out, cases[c].text, n) == 0 && out[100] == '#');
+        EXPECT(n == strlen(cases[c].text) && n < 128 && memcmp(out, cases[c].text, n) == 0 && out[128] == '#');
     }
 }
 
@@ -711,10 +713,11 @@ static void a_program_owns_its_bit_where_every_core_has_it(void)
     aarch64_spec_init(0);
     EXPECT(strstr(g_log, ", store bypass off but for programs that ask\n") != NULL);
     EXPECT(strstr(g_log, "open on this processor: nothing this kernel knows of") != NULL);
-    EXPECT(aarch64_spec_user_bits() == (BIT(12) | BIT(24)));
+    EXPECT(aarch64_spec_user_bits(0) == (BIT(12) | BIT(24)) && aarch64_spec_user_bits(SPEC_STORE_ON) == (BIT(12) | BIT(24)));
+    EXPECT(aarch64_spec_user_bits(SPEC_STORE_OFF) == BIT(24) && aarch64_spec_user_bits(SPEC_STORE_OFF | SPEC_STORE_HELD) == BIT(24));
     g_ids[0] = 0x414FD0B1, g_ids[1] = CSV2(1) | CSV3, g_ids[4] = SSBS(1);
     aarch64_spec_cpu_start();
-    EXPECT(aarch64_spec_user_bits() == BIT(12));
+    EXPECT(aarch64_spec_user_bits(0) == BIT(12) && aarch64_spec_user_bits(SPEC_STORE_OFF | SPEC_STORE_NOEXEC) == 0);
     EXPECT(aarch64_spec_has() == (SPEC_STORE_SWITCH | SPEC_STORE_KEPT));
     EXPECT(spec_control_state(0, aarch64_spec_has(), 0) == 1 + DISABLE);
     EXPECT(spec_control_state(0, aarch64_spec_has(), 1) == -ENODEV);
@@ -730,7 +733,7 @@ static void a_program_owns_its_bit_where_every_core_has_it(void)
     g_ids[0] = 0x410FD083, g_ids[1] = 0x2222, g_ids[4] = 0;     /* then a Cortex-A72: nobody has the bit any more */
     g_store_word = 0;                                           /* whose firmware keeps stores in order */
     aarch64_spec_cpu_start();
-    EXPECT(aarch64_spec_user_bits() == 0 && aarch64_spec_start_bits(SPEC_STORE_ON) == 0);
+    EXPECT(aarch64_spec_user_bits(0) == 0 && aarch64_spec_start_bits(SPEC_STORE_ON) == 0);
     EXPECT(aarch64_spec_has() == SPEC_STORE_KEPT && spec_control_state(0, SPEC_STORE_KEPT, 0) == DISABLE);
     g_store_word = -1;                                          /* and one whose firmware does not */
     aarch64_spec_cpu_start();
