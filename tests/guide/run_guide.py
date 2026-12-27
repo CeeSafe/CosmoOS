@@ -310,6 +310,11 @@ class Session:
         with self.lock:
             return self.buf.decode("utf-8", "replace").replace("\r", "")
 
+    def last_lines(self):
+        """What the session said last, for a failure's message: the transcript is a file of the run's, and a CI run's
+        files are hard to come by."""
+        return "".join(f"\n  | {line}" for line in self.text().splitlines()[-30:])
+
     def wait_prompt(self, what):
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
@@ -320,9 +325,11 @@ class Session:
                 self.consumed = m.end()
                 return out
             if self.proc.poll() is not None:
-                raise Fail(f"session '{self.cmd[:40]}' exited ({self.proc.returncode}) waiting for the prompt after {what}")
+                self.reader.join(timeout=5)   # the last of what it wrote
+                raise Fail(f"session '{self.cmd[:40]}' exited ({self.proc.returncode}) waiting for the prompt after "
+                           f"{what}{self.last_lines()}")
             time.sleep(0.1)
-        raise Fail(f"no prompt {self.prompt!r} within {self.timeout:.0f}s after {what}")
+        raise Fail(f"no prompt {self.prompt!r} within {self.timeout:.0f}s after {what}{self.last_lines()}")
 
     def type(self, cmd):
         self.proc.stdin.write(cmd.encode() + b"\n")
@@ -333,11 +340,11 @@ class Session:
             rc = self.proc.wait(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-            raise Fail(f"session did not end within {self.timeout:.0f}s after {what}")
+            raise Fail(f"session did not end within {self.timeout:.0f}s after {what}{self.last_lines()}")
         time.sleep(0.5)
         self.log.close()
         if rc not in self.ok_status:
-            raise Fail(f"session ended with status {rc} after {what}")
+            raise Fail(f"session ended with status {rc} after {what}{self.last_lines()}")
         return self.text()[self.consumed:]
 
     def kill(self):
