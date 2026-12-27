@@ -18,7 +18,9 @@
 #   QEMU_DISK_BUS  scsi: the boot disk is a disk on a virtio-SCSI host, as
 #               Google Cloud's and Proxmox's are (make test-cloud), instead
 #               of q35's SATA and virt's virtio-blk; more can be plugged
-#               into its bus, scsi0.0, while the machine runs
+#               into its bus, scsi0.0, while the machine runs. usb: it is
+#               on USB behind a hub, found after the drivers are loaded
+#               (make test-install)
 #   QEMU_WRAP   a command QEMU is run through, word-split (for example
 #               `taskpolicy -b` on macOS to pin the whole process to the
 #               efficiency cores; docs/development.md, "Benchmark runs")
@@ -114,6 +116,11 @@ if [ "${QEMU_BOOT_MEDIA:-disk}" = cdrom ]; then
 elif [ "${QEMU_DISK_BUS:-}" = scsi ]; then
     a64_bus="-device virtio-scsi-pci,id=scsi0"
     a64_dev="-device scsi-hd,drive=boot,bus=scsi0.0,serial=boot-disk"
+    x86_drive="if=none,id=boot,format=${QEMU_IMAGE_FORMAT:-raw}"
+    x86_dev="$a64_bus $a64_dev"
+elif [ "${QEMU_DISK_BUS:-}" = usb ]; then
+    a64_bus="-device qemu-xhci,id=bootusb -device usb-hub,bus=bootusb.0,port=1"
+    a64_dev="-device usb-storage,drive=boot,bus=bootusb.0,port=1.1,serial=boot-disk"
     x86_drive="if=none,id=boot,format=${QEMU_IMAGE_FORMAT:-raw}"
     x86_dev="$a64_bus $a64_dev"
 fi

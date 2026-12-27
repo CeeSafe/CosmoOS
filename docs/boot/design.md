@@ -159,6 +159,15 @@ installer simpler; the GPT itself is no more and no less trusted than
 before (the root filesystem is not verified in 1.0). `root=PARTUUID=`
 and `root=<device>` still work, for images built with another `CMDLINE`.
 
+**A disk that comes late.** A disk on USB, behind a hub or slow to wake, is
+found by the bus's own thread after the drivers are loaded. Where the disk that
+`root=` names is not there then, the kernel waits for it, 10 s at most, and
+says so (`root: the disk of root=boot-disk is not there yet`). For `boot-disk`
+that is the disk the loader was read from, known by its ESP's GUID, which has
+to come wherever the kernel has a driver for it; once it is there and has no
+root partition, as a live image's has not, nothing more is waited for. A system
+started from a CD or the network names no such disk and never waits.
+
 What verified boot does not cover: the loader itself, which is the
 firmware's to check ("Secure Boot", below), the root filesystem, and
 measured boot; see the inventory. Since shell completeness S7 the archive carries a copy

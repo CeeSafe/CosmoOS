@@ -246,6 +246,11 @@ typed at the prompt, every serial log kept in `$(OUT)/test-install/`.
   the repository the installer copied to `/var/lib/pkg/repo` (roadmap M6;
   the install stage also checks the installed `repos.conf` names it and
   that it holds `INDEX`).
+- **usb** (backlog BOOT-6): the same disk on USB behind a hub
+  (`QEMU_DISK_BUS=usb`), found after the drivers are loaded: the log must
+  show `root: the disk of root=boot-disk is not there yet`, `root: the disk
+  came after N ms` and the switch to root on `sdX`; then the live image from
+  there, which waits for its disk too and stays on the live root.
 - **grow** (roadmap 1.3 R2; design.md, "First boot without a console"):
   a copy of the installed disk made four times as long (the file
   truncated up, a sparse tail) boots alone. The log must show the

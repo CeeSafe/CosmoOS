@@ -8,7 +8,8 @@ installer put on the disk.
 
 Stages: `install`, then `alongside` (see stage_alongside), then `reboot` (boot the installed disk alone -- no
 other disk attached -- check init switched to it, write /persist.txt,
-power off; boot it again, read the file back and `pkg install hello`), then `fallback` (a
+power off; boot it again, read the file back and `pkg install hello`), then `usb` (the same disk, and the live image, on
+USB behind a hub: the root is waited for), then `fallback` (a
 live image whose command line names the blank scratch disk as root=, and
 re-signed with the build's key since the command line is signed: init says
 it cannot mount it and the live shell works).
@@ -936,6 +937,40 @@ def stage_persist(args, results, inst, nonce):
                    "/var/lib/pkg/repo)")
 
 
+def stage_usb(args, results, inst):
+    """The installed disk, and then the live image, as a disk on USB behind a hub, whose driver finds it after the
+    others are in: the root is waited for, and a boot disk without one is not."""
+    said = r"^\[ INFO\] root: the disk of root=boot-disk is not there yet: waiting 10 s at most$"
+    came = r"^\[ INFO\] root: the disk came after (\d+) ms$"
+    env = {"QEMU_DISKS": "boot", "QEMU_DISK_BUS": "usb"}
+    b = Boot("usb", inst["target"], args.workdir, env, args.timeout)
+    try:
+        b.wait_prompt("the first prompt")
+        need(b.text(), said, "usb: the disk is late")
+        late = need(b.text(), came, "usb: the disk came").group(1)
+        m = need(b.text(), r"^init: switched to the disk root (sd\S+) \(root=boot-disk\)$", "usb: the disk's root")
+        rc = b.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"usb: QEMU exit code {rc}")
+    except Exception:
+        b.kill()
+        raise
+    live = Boot("usb-live", args.image, args.workdir, env, args.timeout)
+    try:
+        live.wait_prompt("the first prompt")
+        need(live.text(), said, "usb-live: the disk is late")
+        need(live.text(), came, "usb-live: the disk came")
+        need(live.text(), r"^init: the boot disk has no CosmoOS root partition; the live root stays$", "usb-live")
+        rc = live.finish()
+        if rc != EXIT_SUCCESS:
+            raise Fail(f"usb-live: QEMU exit code {rc}")
+    except Exception:
+        live.kill()
+        raise
+    results.append(f"usb: PASS (the installed disk behind a hub came {late} ms after the drivers, root {m.group(1)}; "
+                   "the live image from there too)")
+
+
 def stage_grow(args, results, inst, nonce):
     """Roadmap 1.3 R2: the installed disk copied to a disk four times its size boots, its table moved to the end and
     its root partition grown to it; the next boot of the same disk changes nothing."""
@@ -1052,7 +1087,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--stages", default="install,alongside,reboot,grow,fallback")
+    ap.add_argument("--stages", default="install,alongside,reboot,usb,grow,fallback")
     ap.add_argument("--timeout", type=float, default=240.0, help="per boot")
     ap.add_argument("--key", help="the build's signing key (MODSIGN_KEY); the fallback stage alone needs it")
     args = ap.parse_args()
@@ -1072,6 +1107,8 @@ def main():
         if "reboot" in stages or "grow" in stages:
             stage_reboot(args, results, inst, nonce)
             stage_persist(args, results, inst, nonce)
+        if "usb" in stages:
+            stage_usb(args, results, inst)
         if "grow" in stages:
             stage_grow(args, results, inst, nonce)
         if "fallback" in stages:

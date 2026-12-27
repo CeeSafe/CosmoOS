@@ -244,6 +244,60 @@ unsafe fn rootDeviceC(out: *mut CChar, len: usize) -> i32 {
     return 0;
 }
 
+@header("kernel/timer.h", "kernel/wait.h")
+extern "C" {
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+}
+
+/// How long the disk that root= names may take to arrive, and how often it is looked for.
+const LATE_NS: u64 = 10_000_000_000;
+const LOOK_NS: u64 = 100_000_000;
+
+/// Whether root='s disk is not there: the one the loader was read from, which has to come, or the one that is named. A
+/// boot disk that is there and has no root partition is a live image's, and nothing to wait for.
+/// Safety: as spec().
+unsafe fn away() -> bool {
+    if (!equals(spec(), "boot-disk")) {
+        var name: [u8; 16] = [0; 16];
+        return rootDeviceC(borrow mut name[0] as *mut u8 as *mut CChar, BLKDEV_NAME_MAX) == -ENODEV;
+    }
+    var boot: [u8; 16] = [0; 16];
+    if (!bootinfo_boot_partuuid(borrow mut boot[0] as *mut u8)) {
+        return false; // not from a disk with a GPT: a CD, a network
+    }
+    let bd = blk_find_partuuid(borrow boot[0] as *u8);
+    if (bd.isNull()) {
+        return true;
+    }
+    blkdev_put(bd);
+    return false;
+}
+
+/// Waits for root='s disk where it comes later than the drivers: one on USB is found by the bus's own thread, a second
+/// or more after them.
+/// Safety: as spec(); boot, thread context.
+unsafe fn awaitRoot() {
+    var waited: u64 = 0;
+    while (waited < LATE_NS && away()) {
+        if (waited == 0) {
+            klog(
+                truncate<u32>(KLOG_INFO), "root: the disk of root=%s is not there yet: waiting 10 s at most\0"
+                    .ptr as *CChar, specPtr(),
+            );
+        }
+        thread_sleep_ns(LOOK_NS);
+        waited += LOOK_NS;
+    }
+    if (waited != 0 && waited < LATE_NS) {
+        thread_sleep_ns(2 * LOOK_NS); // its partitions register one after another
+        klog(
+            truncate<u32>(KLOG_INFO), "root: the disk came after %u ms\0".ptr as *CChar,
+            truncate<u32>(waited / 1_000_000),
+        );
+    }
+}
+
 // The disks that are not boot modules: a Hyper-V guest's, on VMBus (drivers/vmbus/vmbus.cee; it returns at once on
 // any other machine).
 extern "C" {
@@ -271,6 +325,7 @@ unsafe fn disksReadyC() {
         info("root: no root= on the command line; the live root stays\0".ptr as *CChar);
         return;
     }
+    awaitRoot();
     var dev: [u8; 16] = [0; 16];
     let r = rootDeviceC(borrow mut dev[0] as *mut u8 as *mut CChar, BLKDEV_NAME_MAX);
     if (r == 0) {

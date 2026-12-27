@@ -1080,7 +1080,7 @@ each; none is needed by M2's acceptance test.
   2026-10-10). Filter the hook by the test's interface. *2026-10-20: open; [backlog](../backlog.md) TEST-3.*
 - `root=` is resolved when init starts: a root disk that registers later
   (USB storage, whose enumeration is asynchronous) is not waited for; init
-  stays live and says so. *2026-10-20: open; [backlog](../backlog.md) BOOT-6.*
+  stays live and says so. *2026-12-25: done; [report](2026-12-25-late-root-report.md) (BOOT-6).*
 - `SYS_switch_root`'s refusals (a mount below the old root's top level, a
   second process) are not exercised by a test (V37's gap). *2026-10-20: open; [backlog](../backlog.md) TEST-17.*
 - Linux fork copies the SysV shm attach records after the space; an
