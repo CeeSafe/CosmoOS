@@ -1036,6 +1036,92 @@ static void test_meanwhile(void)
     EXPECT(g_objects == g_objects0 && g_live == g_live0);
 }
 
+static struct vnode *held(const char *path)
+{
+    struct vnode *vn = NULL;
+    EXPECT(vfs_lookup_nofollow(NULL, path, &vn) == 0);
+    return vn;
+}
+
+/* What the review of overlays asked about: which node a name is, places that no listing gave, and a chown of nothing. */
+static void test_reviewed(void)
+{
+    static const char *const dirs[] = { "/o", "/l", "/l/b", "/l/c", "/l/u", "/l/w" };
+    static _Alignas(8) char buf[256];
+    struct cosmo_stat s, t;
+    struct file *f = NULL, *g = NULL;
+    as(0);
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        EXPECT(vfs_mkdir(NULL, dirs[i], 0755) == 0);
+    EXPECT(vfs_mount("/l/b", "ramfs", NULL, 0) == 0 && vfs_mount("/l/c", "ramfs", NULL, 0) == 0);
+    put("/l/b/one", 0, 0644, "1", 1);
+    put("/l/c/two", 0, 0644, "2", 1);
+    put("/l/b/open", 0, 0666, "x", 1);
+    put("/l/b/setuid", 0, 0755, "x", 1);
+    dress("/l/b/setuid", 0, 0, 04755);
+    EXPECT(vfs_overlay_at(NULL, NULL, "/o", "/l/b:/l/c", "/l/u", "/l/w", 0) == 0);
+
+    /* Files of two layers with one number are two to whoever goes by the node's. */
+    EXPECT(there("/l/b/one", &s) && there("/l/c/two", &t) && s.ino == t.ino);
+    struct vnode *a = held("/o/one"), *b = held("/o/two");
+    EXPECT(a->ino != b->ino && a->mnt == b->mnt);
+    vnode_put(a);
+    vnode_put(b);
+
+    /* A file with two names is one node, and lives on when one of them goes: a lock is still seen through the other. */
+    put("/o/h1", 0, 0644, "x", 1);
+    struct vnode *kept = held("/o/one");   /* held while it is copied up for its second name */
+    EXPECT(vfs_link(NULL, "/o/h1", NULL, "/o/h2", false) == 0 && vfs_link(NULL, "/o/one", NULL, "/o/one2", false) == 0);
+    static const char *const pairs[][2] = { { "/o/h1", "/o/h2" }, { "/o/one", "/o/one2" } };
+    for (unsigned i = 0; i < 2; i++) {
+        EXPECT(vfs_open(NULL, pairs[i][0], COSMO_O_RDWR, 0, &f) == 0 && vfs_file_lock(f, 2, 0, 0) == 0);
+        a = held(pairs[i][0]);
+        b = held(pairs[i][1]);
+        EXPECT(a == b);
+        vnode_put(b);
+        if (i == 0) {
+            EXPECT(vfs_unlink(NULL, pairs[i][0]) == 0);
+        } else {
+            put("/o/new", 0, 0644, "n", 1);
+            EXPECT(vfs_rename(NULL, "/o/new", pairs[i][0]) == 0);
+        }
+        b = held(pairs[i][1]);
+        EXPECT(a == b && (a->flags & VNODE_DEAD) == 0);
+        vnode_put(b);
+        EXPECT(vfs_open(NULL, pairs[i][1], COSMO_O_RDWR, 0, &g) == 0 && vfs_file_lock(g, 2 | 8, 0, 0) == 2);
+        file_put(g);
+        EXPECT(vfs_unlink(NULL, pairs[i][1]) == 0 && (a->flags & VNODE_DEAD) != 0);
+        vnode_put(a);
+        file_put(f);
+    }
+    vnode_put(kept);
+
+    /* A listing goes on from any place that a program makes up. */
+    for (int64_t at = 2; at > 0 && at < INT64_MAX / 3; at = at * 3 + 1) {
+        EXPECT(vfs_open(NULL, "/o", COSMO_O_RDONLY | COSMO_O_DIRECTORY, 0, &f) == 0 && file_seek(f, at, 0) == at);
+        EXPECT(file_readdir(f, buf, sizeof(buf)) >= 0);
+        file_put(f);
+    }
+
+    /* Anybody may change no owner, and the lower layer stays as it was; nobody but the owner takes set-id bits off. */
+    EXPECT(there("/l/b/open", &s));
+    as(1000);
+    a = held("/o/open");
+    b = held("/o/setuid");
+    EXPECT(vfs_chown(a, VFS_ID_KEEP, VFS_ID_KEEP) == 0 && vfs_chown(b, VFS_ID_KEEP, VFS_ID_KEEP) == -EPERM);
+    as(0);
+    EXPECT(there("/l/b/open", &t) && t.ctime_ns == s.ctime_ns && there("/l/u/open", &t) && !there("/l/u/setuid", &t));
+    EXPECT(there("/l/b/setuid", &t) && t.mode == 04755 && vfs_chown(b, VFS_ID_KEEP, VFS_ID_KEEP) == 0);
+    EXPECT(there("/l/u/setuid", &t) && t.mode == 0755 && there("/l/b/setuid", &t) && t.mode == 04755);
+    vnode_put(a);
+    vnode_put(b);
+
+    EXPECT(vfs_umount("/o") == 0 && vfs_umount("/l/b") == 0 && vfs_umount("/l/c") == 0);
+    wipe("/o");
+    wipe("/l");
+    EXPECT(g_objects == g_objects0 && g_live == g_live0);
+}
+
 /* No memory for the nth allocation: the call says so or has done all of it, and nothing is kept or left locked. */
 static void test_no_memory(void)
 {
@@ -1090,6 +1176,7 @@ int main(void)
         { "overlay_marks", test_marks },
         { "overlay_corners", test_corners },
         { "overlay_meanwhile", test_meanwhile },
+        { "overlay_reviewed", test_reviewed },
         { "overlay_no_memory", test_no_memory },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));

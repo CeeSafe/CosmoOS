@@ -68,6 +68,18 @@ The tests for them found two more, which are in `main`:
 - **`inotify_add_watch` with a relative path** (backlog LX-49) looked it up from the root, not from the working
   directory, so a watch of `.` was one of `/`.
 
+## GitHub's reviewer
+
+It found four more on the pull request. Each is changed, and `overlay_reviewed` fails without each change:
+
+1. A listing from a place below the first layer's, which a program may seek to, stopped the kernel by an underflow.
+2. A file with two names was taken for gone when one of them went, so the next to open it by the other had another
+   vnode, and did not see its locks. A lower layer's file kept the name that it was copied up under after `link` gave it
+   a second, with the same effect.
+3. `chown` with neither an owner nor a group is anybody's, and changed the lower layer's file in place. It is copied up
+   now. That call also took the set-id bits off a file that is not the caller's, which `main` has too (backlog VFS-22).
+4. Files of two layers can have one inode number, and `inotify` took them for one file.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 240.9 s, ARM64 312.1 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

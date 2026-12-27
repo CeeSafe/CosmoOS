@@ -5141,8 +5141,8 @@ See the [history index](README.md).
     for a layer's; what is about to change is copied up first (`vfs_lift`);
     whiteouts, and opaque directories, whose mark ramfs and cosmofs keep.
   - VFS-21: a rename, or a `mkdir`, that cannot tell whether the new name is
-    taken says so. LX-49: a relative path to watch is one from the
-    working directory.
+    taken says so. VFS-22: only the owner's `chown` takes set-id bits off.
+    LX-49: a relative path to watch is one from the working directory.
   - `test_overlay` on the host, against a plain tree; `lxns` part `overlays`;
     `cosmofs-ops`.
   - Backlog VFS-5 narrowed.

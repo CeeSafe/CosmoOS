@@ -625,7 +625,8 @@ unsafe fn wrap(mnt: *mut mount, path: *mut CChar, f: borrow mut Found, out: *mut
     }
     let n = kmalloc(layoutOf<Node>().size, KMEM_ZERO) as *mut Node;
     let top = f.first;
-    let ino = if (f.isDir && f.nbelow != 0) numberOf(path as *CChar) else Ptr.toBorrow(top as *vnode).ino;
+    // Two layers may have files of one number; what is watched or mounted on is known by it (notify.cee, bind.cee).
+    let ino = if (f.upper.isNull() || f.nbelow != 0) numberOf(path as *CChar) else Ptr.toBorrow(top as *vnode).ino;
     vn = if (n.isNull()) 0 as *mut vnode else vnode_alloc(mnt, ino);
     if (vn.isNull()) {
         kfree(n as *mut void);
@@ -1251,6 +1252,25 @@ unsafe fn takeAway(dir: *mut vnode, name: *CChar, len: usize, isDir: bool, mine:
     return rc;
 }
 
+/// How many names a file has left, one of which was just taken away. A lower layer's is known by one name alone.
+/// Safety: `vn` is a live vnode of an overlay, its tree still.
+unsafe fn namesLeft(vn: *mut vnode) -> u32 {
+    let up = Ptr.toBorrow(nodeOf(vn) as *Node).upper;
+    return if (up.isNull() || kindOf(vn) == VNODE_DIR) 0 else Ptr.toBorrow(up as *vnode).nlink;
+}
+
+/// A file that was copied up under a name which is not its own any more, or not its only one, is known by the copy.
+/// Safety: `vn` is a live file of an overlay that the topmost layer has, its tree still.
+unsafe fn unname(vn: *mut vnode) {
+    let x = Ptr.toBorrowMut(nodeOf(vn));
+    let name = x.path;
+    if (!name.isNull()) {
+        x.path = 0 as *mut CChar;
+        place(vn, false);
+        kfree(name as *mut void);
+    }
+}
+
 /// Safety: the VFS's: `dir`'s and `victim`'s locks are held.
 @callback
 unsafe fn unlink(dir: *mut vnode, name: *CChar, len: usize, victim: *mut vnode) -> i32 {
@@ -1262,7 +1282,7 @@ unsafe fn unlink(dir: *mut vnode, name: *CChar, len: usize, victim: *mut vnode) 
     }
     if (rc == 0) {
         let v = Ptr.toBorrowMut(victim);
-        v.nlink = 0; // the vnode is of this one name
+        v.nlink = namesLeft(victim);
     }
     return finish(dir, rc);
 }
@@ -1326,6 +1346,9 @@ unsafe fn link(dir: *mut vnode, name: *CChar, len: usize, target: *mut vnode) ->
             let _ = vfs_unlink(work, as_);
         }
         let _ = actAs(was);
+    }
+    if (rc == 0) {
+        unname(target);
     }
     return finish(dir, rc);
 }
@@ -1533,17 +1556,11 @@ unsafe fn rename(
         settle(mnt, rc == 0);
         kfree(path as *mut void);
     } else if (rc == 0) {
-        let x = Ptr.toBorrowMut(nodeOf(victim));
-        let name = x.path;
-        if (!name.isNull()) { // it was copied up under a name that is not its own any more
-            x.path = 0 as *mut CChar;
-            place(victim, false);
-            kfree(name as *mut void);
-        }
+        unname(victim);
     }
     if (rc == 0 && !replaced.isNull()) {
         let v = Ptr.toBorrowMut(replaced);
-        v.nlink = 0;
+        v.nlink = namesLeft(replaced);
     }
     let _ = actAs(was);
     if (ndir != odir) {
@@ -1656,6 +1673,9 @@ unsafe fn readdir(
         if (cb(arg, "..\0".ptr as *CChar, 2, ino, VNODE_DIR as vnode_type) != 0) {
             return 0;
         }
+        pos.write(1 << 56);
+    }
+    if ((pos.read() >> 56) == 0) { // a seek to a place that no name was told at
         pos.write(1 << 56);
     }
     let buf = kmalloc(BATCH, 0) as *mut u8;

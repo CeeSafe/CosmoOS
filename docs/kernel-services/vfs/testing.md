@@ -101,7 +101,9 @@ single failure leaves nothing in the work directory. Named cases have what is re
 number across a copy and a new mount, an overlay that can only be read, a bind of a part of one, a directory of 400
 names, and what is held open across renames. `overlay_meanwhile` has what goes on beside a copy: a listing in which each
 name is told once, a bind of a file that is written, a file open to be read and its lock, two overlays with one work
-directory, the work directories that are refused, and a pipe, which is not copied.
+directory, the work directories that are refused, and a pipe, which is not copied. `overlay_reviewed` has the numbers of
+files in two layers, a file with two names of which one goes, listings from made-up places, and a `chown` that names
+nobody.
 In the system `lxns` has a part for it (`overlays`): a program run from a lower layer, a watcher and a bind of a file
 that another copies, and layers with a colon in their names are there too; and `cosmofs-ops` keeps an opaque directory through a remount.
 

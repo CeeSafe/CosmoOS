@@ -505,6 +505,7 @@ Open lines (struck lines are not counted):
 - **VFS-19** usability, M. A path is 1023 bytes long at most, on Linux 4095 (`PATH_MAX`). Longer ones are `ENAMETOOLONG`; a program gets there a directory at a time. The system calls keep a path on the kernel's stack, where 4 KiB have no room.
 - ~~**VFS-20** correctness, S. A directory on a `ramfs` (`/tmp`, the live system) that a program changed while it listed it was told with holes: each entry removed hid one of those not told yet. `rm -r` removed a buffer of names, missed as many and ended with "Directory not empty", from some 60 files on.~~ Found and fixed 2026-12-26 ([report](audit/2026-12-26-tmp-listing-report.md)).
 - ~~**VFS-21** correctness, S. A rename, or a `mkdir`, whose look at the new name failed for another reason than that nothing is there (no memory, a read error) went on as if nothing were: a file system was told that nothing is replaced, and `RENAME_NOREPLACE` was not asked.~~ Found 2026-12-26 by `test_overlay`, where a directory took a full one's place, and fixed by the `overlay-mounts` unit: the call says the error.
+- ~~**VFS-22** security, S. `chown` with neither an owner nor a group (`-1, -1`) was anybody's on any file, and took its set-id bits off: a user could make a root program lose them, though not gain anything.~~ Found 2026-12-27 in review and fixed by the `overlay-mounts` unit: only the owner and root may, as on Linux.
 
 ## Virtualisation
 

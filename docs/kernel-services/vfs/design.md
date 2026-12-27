@@ -440,7 +440,8 @@ in; without them it can only be read.
   of each layer that it is made of. A listing goes through them, topmost
   first, and tells each name at the lowest layer that has it, as what the
   highest has there: what is copied up meanwhile is then neither left out nor
-  told twice. A place in a listing says which layer in its top bits.
+  told twice. A place in a listing says which layer in its top bits; one that
+  a program made up, with none there, is the first layer's beginning.
 - **What is about to change is copied up first** (`vfs_lift`): the
   directories on the way, then the file, whole, into the work directory, and
   from there by a rename to its name, so no one ever sees half of it. The
@@ -450,6 +451,12 @@ in; without them it can only be read.
   is copied reads the copy from then on (`file_vnode`), as on Linux; a mapping
   of before keeps the lower file's pages. Its locks, its watchers and a bind of
   it go by the overlay's vnode (`vnode_unbound`), which stays the same.
+- **A file of the topmost layer is one vnode, whatever names it has**, so a
+  lock taken by one name is seen by the others, and it lives until its last
+  name goes. A lower layer's file is known by its name until it is copied up.
+  The node's own number, by which watches and binds know it, is the topmost
+  layer's, or for a lower one's made from its name: two layers may have files
+  of one number. `stat` tells the layer's own.
 - **A new thing takes a whiteout's place when it is whole**: it is made in the
   work directory and comes by a rename, and a rename whose old name needs a
   whiteout has that ready first. What fails on the way is put back, so nothing

@@ -348,6 +348,13 @@ unsafe fn setattr(named: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32 
     return rc;
 }
 
+/// Whether a chown takes set-id bits off a file: only its owner's or root's may, as on Linux.
+/// Safety: `vn` is a live vnode.
+unsafe fn losesBits(vn: *mut vnode) -> bool {
+    let v = Ptr.toBorrow(vn as *vnode);
+    return v.kind == VNODE_REG && ((v.mode & 0o4000) != 0 || (v.mode & 0o2010) == 0o2010);
+}
+
 /// Safety: `vn` is a live vnode the caller holds; no vnode lock held.
 @export("vfs_chown")
 unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
@@ -356,8 +363,10 @@ unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
     if (sealed(named)) {
         return -EROFS;
     }
-    // Copied up for whoever may change it; anybody else is refused below, by the lower layer's file.
-    if (admin || Ptr.toBorrow(c).euid == Ptr.toBorrow(vnode_real(named) as *vnode).uid) {
+    // Copied up for whoever may change it, and for a call that changes no owner, which anybody may make; anybody else
+    // is refused below, by the lower layer's file.
+    let may = admin || Ptr.toBorrow(c).euid == Ptr.toBorrow(vnode_real(named) as *vnode).uid;
+    if (may || (uid == VFS_ID_KEEP && gid == VFS_ID_KEEP && !losesBits(vnode_real(named)))) {
         let lifted = vfs_lift(named, true);
         if (lifted != 0) {
             return lifted;
@@ -367,8 +376,8 @@ unsafe fn chown(named: *mut vnode, uid: u32, gid: u32) -> i32 {
     // The rule reads the owner and group under the lock the change is made under: checked outside it, a group change
     // could be authorised by an owner another chown had already replaced (found in review).
     mutex_lock(lockOf(vn));
-    let owner = Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
-    if ((uid != VFS_ID_KEEP && !admin && !(owner && uid == Ptr.toBorrow(vn as *vnode).uid)) ||
+    let owner = may && Ptr.toBorrow(c).euid == Ptr.toBorrow(vn as *vnode).uid;
+    if ((!admin && !owner && losesBits(vn)) || (uid != VFS_ID_KEEP && !admin && !(owner && uid == Ptr.toBorrow(vn as *vnode).uid)) ||
         (gid != VFS_ID_KEEP && !admin && !(owner && (gid == Ptr.toBorrow(
             vn as *vnode,
         ).gid || cred_in_group(c, gid))))) {
