@@ -1,0 +1,60 @@
+// lead.cee - Where a new thread begins at the fair level (docs/kernel/scheduler/design.md, "Placement"), in CeeSafe:
+// as far on as its creator, so that a chain of threads that each start the next has one thread's share of the CPU.
+
+@header(
+    "kernel/spinlock.h",
+    "kernel/sched.h",
+    "kernel/thread.h",
+    "kernel/timer.h",
+)
+extern "C" {
+    @ctype("spinlock_t")
+    struct spinlock_t;
+    struct thread {
+        cpu: i32;
+        vruntime: u64;
+    }
+    struct runqueue {
+        lock: spinlock_t;
+        current: *mut thread;
+        fair_min: u64;
+    }
+    struct sched_policy {
+        charge: @effects() extern "C" fn(*mut runqueue, *mut thread, u64);
+    }
+    static sched_policy_rr: sched_policy;
+    @effects()
+    fn thread_current() -> *mut thread;
+    @effects()
+    fn sched_runqueue(cpu: u32) -> *mut runqueue;
+    @effects()
+    fn spin_lock_irqsave(lock: *mut spinlock_t) -> usize;
+    @effects()
+    fn spin_unlock_irqrestore(lock: *mut spinlock_t, state: usize);
+    @effects()
+    fn clock_now_ns() -> u64;
+}
+
+/// How far the running thread is ahead of its queue's minimum, in virtual time, with what it has run up to now: a
+/// thread that it starts begins as far ahead of the queue it goes to. 0 for one that is behind, whose short lead over
+/// the others (FAIR_WAKE_BONUS_NS) is its own.
+/// Safety: the scheduler is initialised, and the caller holds no run queue's lock.
+@export("sched_lead")
+unsafe fn lead() -> u64 {
+    let me = thread_current();
+    loop {
+        // It may be moved up to here, and no more once the queue that it runs on is locked.
+        let rq = sched_runqueue(truncate<u32>(Ptr.toBorrow(me as *thread).cpu));
+        let q = Ptr.toBorrowMut(rq);
+        let lock = borrow mut q.lock as *mut spinlock_t;
+        let was = spin_lock_irqsave(lock);
+        if (q.current != me) {
+            spin_unlock_irqrestore(lock, was);
+            continue;
+        }
+        sched_policy_rr.charge(rq, me, clock_now_ns());
+        let ahead = Ptr.toBorrow(me as *thread).vruntime.saturatingSub(q.fair_min);
+        spin_unlock_irqrestore(lock, was);
+        return ahead;
+    }
+}

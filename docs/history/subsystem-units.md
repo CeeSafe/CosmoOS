@@ -5533,3 +5533,11 @@ See the [history index](README.md).
   - `test_alsa`; `lxalsa` in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-alsa-report.md`.
+- **A chain of forks has one share** (2026-12-27, `fork-share`):
+  - A new thread at the fair level begins where its creator is, not 5 ms
+    before everybody (`kernel/scheduler/lead.cee`): processes that each fork
+    the next kept all others from a CPU for seconds (issue 757).
+  - `sched-chain`; `make test-smp1`, in CI too; `tools/fork-chain-probe.py`;
+    `lxcgroup` has a limit where it waited for ever.
+  - Backlog SMP-12 found and closed.
+  - Report: `docs/audit/2026-12-27-fork-share-report.md`.

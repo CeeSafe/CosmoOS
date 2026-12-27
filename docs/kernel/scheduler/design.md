@@ -202,10 +202,16 @@ better level always runs first.
   preempts only from a better level, as before.
 - **Placement.** The queue keeps `fair_min`, which only grows: the
   smaller of the running thread's vruntime and the leftmost's
-  (`fair_min`). A thread joining the level -- new, woken, back from a
-  boost -- starts no earlier than `fair_min - FAIR_WAKE_BONUS_NS` (5 ms;
-  `fair_place`): a sleeper runs soon but cannot claim the CPU for as long
-  as it slept.
+  (`fair_min`). A thread that is woken or back from a boost starts no
+  earlier than `fair_min - FAIR_WAKE_BONUS_NS` (5 ms; `fair_place`): a
+  sleeper runs soon but cannot claim the CPU for as long as it slept.
+- **A new thread** begins where its creator is (`sched_lead`,
+  `kernel/scheduler/lead.cee`): the creator is charged up to that moment,
+  and the new thread's vruntime is its queue's `fair_min` plus the
+  creator's lead over its own queue's, or `fair_min` when the creator is
+  behind. Until 2026-12-27 it began with a sleeper's 5 ms, so threads that
+  each start the next and end were always the leftmost, `fair_min` stood
+  still, and nobody else at the level ran (S38).
 - **Yield.** `sched_yield` sets `thread.yield_pending`; the thread is
   queued behind every thread at the level, its vruntime raised to the
   last one's, so a yield still lets every equal run first, as the 82

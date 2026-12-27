@@ -53,7 +53,8 @@ struct sched_policy {
 };
 
 extern const struct sched_policy sched_policy_rr;
-
+/* Where the running thread's new thread begins: virtual time ahead of the queue's minimum (lead.cee). */
+uint64_t sched_lead(void);
 
 /* Boot CPU: turn the boot context into thread 0, create the idle
  * thread, register the tick hook. Requires timer_init. */
@@ -195,8 +196,7 @@ uint64_t sched_thread_run_ns(struct thread *t, uint64_t now_ns);
 
 struct runqueue *sched_runqueue(unsigned cpu);
 
-/* Diagnostics. */
-void sched_dump(void);
+void sched_dump(void); /* diagnostics */
 
 #if CONFIG_SELFTEST
 /* The current thread BLOCKED while still on a run queue (S34's breach):

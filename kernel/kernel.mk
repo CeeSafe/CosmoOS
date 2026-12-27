@@ -71,6 +71,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel/scheduler/thread.c \
 	kernel/scheduler/sched.c \
 	kernel/scheduler/policy_rr.c \
+	kernel/scheduler/lead.c \
 	kernel/scheduler/wait.c \
 	kernel/scheduler/wait_floor.c \
 	kernel/scheduler/mutex.c \

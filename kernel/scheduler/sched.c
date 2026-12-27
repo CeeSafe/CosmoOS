@@ -273,8 +273,7 @@ static void request_resched(struct runqueue *rq)
 {
     struct percpu *pc = percpu_get(rq->cpu);
     pc->need_resched = true;
-    /* Another CPU may be idle in hlt or running lower priority work:
-     * interrupt it so its interrupt-return path sees the flag. */
+    /* Another CPU may idle or run lower priority work: its interrupt-return path sees the flag. */
     if (rq->cpu != arch_cpu_id() && cpu_online(rq->cpu))
         ipi_send(rq->cpu, IPI_RESCHEDULE);
 }
@@ -282,13 +281,14 @@ static void request_resched(struct runqueue *rq)
 void sched_enqueue_new(struct thread *t)
 {
     KASSERT(g_initialized);
+    uint64_t lead = sched_lead();
     unsigned cpu = pick_cpu(t);
     struct runqueue *rq = &g_rqs[cpu];
-
     arch_irq_state_t s = spin_lock_irqsave(&rq->lock);
     t->cpu = (int)cpu;
     t->state = THREAD_READY;
     g_policy->slice_new(t);
+    t->vruntime = rq->fair_min + lead;
     g_policy->enqueue(rq, t, false);
     if (rq->current == NULL || t->priority < rq->current->priority)
         request_resched(rq);

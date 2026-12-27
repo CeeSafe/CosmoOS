@@ -1,5 +1,6 @@
-// waketest.cee - the self-tests sched-wake-moved: a wake whose thread moved under it (S36), and sched-wake-unstarted:
-// a wake of a thread that has not started (S37; docs/kernel/scheduler/testing.md).
+// waketest.cee - the self-tests sched-wake-moved: a wake whose thread moved under it (S36), sched-wake-unstarted: a
+// wake of a thread that has not started (S37), and sched-chain: threads that each start the next (S38;
+// docs/kernel/scheduler/testing.md).
 //
 // Two wakers of one thread: a pipe's reader is woken by the writer's close and by its child's exit, each by its own
 // path. The second reads the thread's CPU; before it locks that CPU's queue the first wake lands, the thread is moved,
@@ -43,6 +44,7 @@ extern "C" {
     fn thread_pin_self() -> u64;
     fn thread_set_affinity_self(affinity: u64);
     fn thread_join(t: *mut thread) -> i32;
+    fn thread_put(t: *mut thread);
     fn thread_count() -> u32;
     fn thread_sleep_ns(ns: u64);
     fn sched_wake(t: *mut thread) -> bool;
@@ -386,4 +388,79 @@ unsafe fn wakeUnstarted(reason: *mut *CChar) -> bool {
     }
     KernelLog.write(LogLevel.Info, "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran");
     return true;
+}
+
+/// sched-chain: so many links, each of half a millisecond, and how many of them may run in one stretch.
+const LINKS: u32 = 200;
+const STRETCH: u32 = LINKS / 2;
+const LINK_NS: u64 = NS_PER_MS / 2;
+/// Links that have run; LINKS + 1 once one could not start the next.
+static LINKED: AtomicU32 = AtomicU32.constant(0);
+
+/// Runs this long, on whatever is the CPU then.
+/// Safety: a pause takes no pointer.
+fn spin(ns: u64) {
+    let from = now();
+    while (now() - from < ns) {
+        unsafe { arch_cpu_relax(); }
+    }
+}
+
+/// A link of the chain: a while on the CPU, then the next link in its place.
+/// Safety: `arg` is the CPU's bit.
+@callback
+unsafe fn linkMain(arg: *mut void) {
+    spin(LINK_NS);
+    if (LINKED.fetchAddWith(1, Ordering.AcquireRelease) + 1 >= LINKS) {
+        return;
+    }
+    let next = thread_create_on(linkMain, arg, "chain\0".ptr as *CChar, SCHED_PRIO_DEFAULT, arg as usize as u64);
+    if (next.isNull()) {
+        LINKED.storeWith(LINKS + 1, StoreOrdering.Release);
+        return;
+    }
+    thread_put(next);
+}
+
+/// Threads that each start the next, on one CPU, beside this one, which always wants to run and has run for a while:
+/// they have one thread's share, so many of them run in the time between two turns of this one, and not all. Counted in
+/// links and not in time, which a busy host takes away from both.
+/// Safety: the runner's `reason`.
+@export("selftest_sched_chain")
+unsafe fn chain(reason: *mut *CChar) -> bool {
+    let saved = thread_pin_self();
+    let here = 1u64 << arch_cpu_id();
+    LINKED.storeWith(0, StoreOrdering.Relaxed);
+    spin(20 * NS_PER_MS);
+    let first = thread_create_on(
+        linkMain, here as usize as *mut void, "chain\0".ptr as *CChar, SCHED_PRIO_DEFAULT, here,
+    );
+    if (first.isNull()) {
+        thread_set_affinity_self(saved);
+        return failed(reason, "could not make the thread\0");
+    }
+    thread_put(first);
+    var seen: u32 = 0;
+    var most: u32 = 0;
+    while (seen < LINKS) {
+        let is = LINKED.loadWith(LoadOrdering.Acquire);
+        if (is - seen > most) {
+            most = is - seen;
+        }
+        seen = is;
+        arch_cpu_relax();
+    }
+    thread_set_affinity_self(saved);
+    if (seen > LINKS) {
+        return failed(reason, "could not make a thread of the chain\0");
+    }
+    var buffer: [u8; 96] = [0; 96];
+    var line = TextWriter.create(mut buffer[..]);
+    line.text("selftest: sched-chain: at most ");
+    line.decimal(most as u64);
+    line.text(" of ");
+    line.decimal(LINKS as u64);
+    line.text(" links in one stretch");
+    KernelLog.send(LogLevel.Info, line);
+    return if (most <= STRETCH) true else failed(reason, "a chain of new threads kept a ready one waiting (S38)\0");
 }
