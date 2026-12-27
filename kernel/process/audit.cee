@@ -40,6 +40,7 @@ extern "C" {
     fn cred_current() -> *credentials;
     fn cred_has(c: *credentials, priv: u32) -> bool;
     fn process_current() -> *mut process;
+    @effects()
     fn clock_now_ns() -> u64;
     fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
 }
@@ -150,18 +151,19 @@ fn hash(s: Slice<u8>) -> u64 {
     return h;
 }
 
-/// Whether an act is told now, or counted as left out.
+/// Whether an act is told now, or counted as left out. What was put in before may be of a time after `now`: another
+/// processor's clock can be a little ahead.
 fn admit(g: borrow mut Log, pid: u32, act: u64, now: u64) -> bool {
     var oldest: usize = 0;
     for (i in 0..RECENT) {
         let t = borrow g.told[i];
-        if (t.act == act && t.pid == pid && t.at != 0 && now - t.at < AGAIN_NS) {
+        if (t.act == act && t.pid == pid && t.at != 0 && now.saturatingSub(t.at) < AGAIN_NS) {
             g.leftOut = g.leftOut.saturatingAdd(1);
             return false;
         }
         oldest = if (t.at < g.told[oldest].at) i else oldest;
     }
-    let more = (now - g.filled) / REFILL_NS;
+    let more = now.saturatingSub(g.filled) / REFILL_NS;
     if (more >= BURST as u64) {
         g.tokens = BURST;
         g.filled = now;
@@ -219,10 +221,9 @@ unsafe fn note(what: *CChar, on: *CChar, outcome: *CChar) {
         putString(mut l, outcome, ON_MOST);
     }
     let act = hash(l.bytes[..l.n]);
-    let now = clock_now_ns();
     var guard = LOG.lock();
     let g = guard.data();
-    if (admit(mut *g, pid, act, now)) {
+    if (admit(mut *g, pid, act, clock_now_ns())) {
         if (g.leftOut != 0) {
             putText(mut l, " (");
             putNumber(mut l, g.leftOut as u64);

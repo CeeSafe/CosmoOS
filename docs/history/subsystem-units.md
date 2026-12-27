@@ -5569,3 +5569,10 @@ See the [history index](README.md).
   - `test_usb_audio`; QEMU's `usb-audio` in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-usb-audio-report.md`.
+- **The audit log's clock** (2026-12-27, `audit-clock`):
+  - `kernel/process/audit.cee` reads the time with the log locked: two
+    processors with a record each could stop the kernel.
+  - `lxcgroup`'s weights with 64 threads, which `test-chaos` moves about.
+  - `test_audit`; `tools/audit-clock-probe.py`.
+  - Backlog SEC-28 and TEST-46 closed.
+  - Report: `docs/audit/2026-12-27-audit-clock-report.md`.
