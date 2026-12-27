@@ -1097,6 +1097,11 @@ in three parts:
    keeps its last-reference write-back for a file that reached zero some
    other way, and `pagecache_sync` records its failure like any other.
 
+**What there is to write is what the cache holds**, not what the file's length
+says: a file can be one large hole. `pagecache_sync` goes from page to page,
+and once it has met as many without a dirty one as its table is wide, it asks
+the table for the next 32.
+
 **What the vnode's release does.** A named file's (`nlink > 0`) dirty
 pages get one last attempt; what is then dropped is data lost with no
 file left to tell, counted in `pagecache_stats.dropped_dirty` and said

@@ -5459,6 +5459,12 @@ See the [history index](README.md).
   - `test_spec` plays it through on 13 processors.
   - Backlog SEC-18 closed.
   - Report: `docs/audit/2026-12-24-guest-speculation-report.md`.
+- **What random calls found** (2026-12-27, `call-fuzz`):
+  - `recvmsg` with room for descriptors stopped the kernel when the receive on a unix socket was
+    refused: the room was taken for their number.
+  - The write-back of a file that is nearly all hole looks up its pages in the cache's table.
+  - `lxfuzz` and `tools/call-fuzz-probe.py`; `lxmsg` `room`; `sparse_sync` in `test_pagecache.c`.
+  - Backlog SEC-27, VFS-23 and part of TEST-9. Report: `docs/audit/2026-12-27-call-fuzz-report.md`.
 - **Nobody at that address** (2026-12-25, `no-neighbour`):
   - ARP and ND tell the sender of what waited for a neighbour that never
     answered: host unreachable, as a router says it.
