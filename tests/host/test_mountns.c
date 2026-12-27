@@ -36,6 +36,8 @@ int printf(const char *fmt, ...);
 static uint64_t g_rng, g_digest;
 
 struct mount_ns *mountns_of_file(struct vnode *vn) { (void)vn; return NULL; }   /* nsfs.cee's; test_vfs has some */
+struct vnode *vfs_bind_kept(struct vnode *vn);
+struct vnode *vfs_bind_kept(struct vnode *vn) { EXPECT(vn == NULL); return NULL; }   /* no bind here */
 
 static uint64_t next(void)
 {

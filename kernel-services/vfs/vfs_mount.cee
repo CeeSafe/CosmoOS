@@ -1226,13 +1226,10 @@ unsafe fn busyVnodes(mnt: *mut mount, all: bool, files: *mut u32) -> u32 {
         var node = List.first(head as *list_node);
         while (!node.isNull()) {
             let vn = vnodeOfHash(node);
-            var mine: u32 = 0; // the filesystem's own: a pinned vnode's pin, the mount's reference on the root
-            if ((Ptr.toBorrow(vn as *vnode).flags & VNODE_PINNED) != 0) {
-                mine += 1;
-            }
-            if (vn == Ptr.toBorrow(mnt as *mount).root) {
-                mine += 1;
-            }
+            // The filesystem's own: a pinned vnode's pin, or the mount's reference on the root. A root that is pinned as
+            // well has one for both (ramfs's, procfs's and sysfs's).
+            let mine: u32 = if ((Ptr.toBorrow(vn as *vnode).flags & VNODE_PINNED) != 0 ||
+                vn == Ptr.toBorrow(mnt as *mount).root) 1 else 0;
             if (kobject_refcount(borrow mut Ptr.toBorrowMut(vn).obj as *mut kobject as *kobject) > mine) {
                 busy += 1;
                 if (!all) {

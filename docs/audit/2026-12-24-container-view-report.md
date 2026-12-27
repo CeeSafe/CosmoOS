@@ -88,6 +88,10 @@ GitHub's reviewer found four more, which `lxns` has a part for each of now:
   each look, and the bind's own with it.
 - `/proc/PID/root` led nowhere for a process that had never had a namespace or a root of its own.
 
+A run of the tests on GitHub stopped then in `lxns`, and showed a fault that `main` has: a file system in memory whose
+root alone is in use, by a process that stands there or by a bind, counted as not in use, since the one reference that
+such a root has of its own was taken for two. It could be unmounted, and its next use was of memory that was freed.
+
 ## Gaps
 
 - No user namespace: only a privileged program makes a container, and its root is uid 0 (SEC-22).

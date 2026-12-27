@@ -20,7 +20,7 @@ enum { SIGTIMEDWAIT = 137 };
 #endif
 
 enum { AT = -100, RDONLY = 0, RDWR = 2, CREAT = 0100, CHLD = 17, NOHANG = 1 };
-enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_XDEV = 18, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13 };
+enum { E_PERM = 1, E_NOENT = 2, E_SRCH = 3, E_XDEV = 18, E_BUSY = 16, E_INVAL = 22, E_ROFS = 30, E_ACCES = 13 };
 enum { MS_RDONLY = 1, MS_NOEXEC = 8, MS_REMOUNT = 32, MS_BIND = 4096, MS_MOVE = 8192, DETACH = 2 };
 enum { NEWNS = 0x20000, NEWUTS = 0x4000000, NEWIPC = 0x8000000, NEWUSER = 0x10000000, NEWPID = 0x20000000 };
 
@@ -219,6 +219,12 @@ static void here(void)
     CHECK(sc6(LX_mmap, 0, 4096, 1 | 4, 2, fd, 0) == -E_PERM && sc3(LX_write, fd, "y", 1) == 1);
     at = sc6(LX_mmap, 0, 4096, 1 | 4, 2, free_, 0);
     CHECK(at > 0 && sc2(LX_munmap, at, 4096) == 0 && sc1(LX_close, fd) == 0 && sc1(LX_close, free_) == 0);
+
+    /* A file system in memory whose root alone is in use is in use, whether by a process that stands there or by a bind. */
+    CHECK(mount_("none", "/tmp/ns/a", "tmpfs", 0) == 0 && put("/tmp/ns/a/mark", "in") == 2 && sc1(LX_chdir, "/tmp/ns/a") == 0);
+    CHECK(sc2(LX_umount2, "/tmp/ns/a", 0) == -E_BUSY && look("mark") == 0);
+    CHECK(sc2(LX_umount2, "/tmp/ns/a", DETACH) == 0 && look("mark") == 0 && put("more", "x") == 1 && look("more") == 0);
+    CHECK(sc1(LX_chdir, "/") == 0);
 
     /* What is mounted on a directory of /proc is there through a bind of it, though such a directory is made anew at
      * each look. And the root of a process that never had one of its own leads to the system's. */
