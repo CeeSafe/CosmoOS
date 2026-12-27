@@ -6174,6 +6174,11 @@ probes one after another. What would name the cause: record the CPU
 migrator's move count across the probes. Not on the list: one sighting,
 no mechanism. Nothing was changed.
 
+**Again on 2026-12-27**, x86-64 chaos boot in CI, on a branch that changes the
+random number sources. The candidate was the mechanism: with a chaos migrator
+that moves at every tick the test fails now and then, and not once when a batch of probes with
+a move in it is made anew (TEST-44, `docs/audit/2026-12-27-moved-probe-report.md`).
+
 
 ## `process-user` over its bound in four boots of one matrix, 2026-11-12
 

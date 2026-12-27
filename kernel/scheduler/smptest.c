@@ -2012,7 +2012,7 @@ static bool sched_load_pinned(const char **reason)
         return false;
     }
 
-    bool ok = true;
+    bool ok = true, still = false;
     const char *why = NULL;
     /* Wait for it to be the running thread there, not merely placed: by
      * its own word. A non-zero load came first from the queued spinner,
@@ -2029,9 +2029,7 @@ static bool sched_load_pinned(const char **reason)
         why = "a CPU running a compute-bound thread reported no load";
         ok = false;
     } else if (spare_load != 0) {
-        /* Another test's thread on the spare CPU would make this a
-         * measurement of the suite rather than of the load: say so
-         * rather than fail, since nothing here controls that. */
+        /* Another test's thread there: a measurement of the suite, not of the load. Said, not failed. */
         kinfo("selftest: sched-load: cpu %u was not idle (load %u); the placement half is skipped",
               spare, spare_load);
     }
@@ -2039,7 +2037,11 @@ static bool sched_load_pinned(const char **reason)
     unsigned on_busy = 0, made = 0;
     static struct placed p[CONFIG_MAX_CPUS];
     struct thread *t[CONFIG_MAX_CPUS];
-    if (ok && spare_load == 0) {
+    /* A probe says where it ran. That's where it was placed if no thread was moved meanwhile (test-chaos moves them for
+     * no reason): a batch with a move in it says nothing, and another is made (TEST-44). */
+    for (unsigned round = 0; round < 50 && ok && spare_load == 0 && !still; round++) {
+        uint64_t moves = sched_migration_count();
+        on_busy = made = 0;
         for (unsigned i = 0; i < n && ok; i++) {
             memset(&p[i], 0, sizeof(p[i]));
             completion_init(&p[i].started, "load-place");
@@ -2059,30 +2061,28 @@ static bool sched_load_pinned(const char **reason)
                 ok = false;
             }
         }
-        for (unsigned i = 0; i < made; i++)
-            if (p[i].cpu == busy)
-                on_busy++;
-        for (unsigned i = 0; i < made; i++)
+        still = sched_migration_count() == moves;
+        for (unsigned i = 0; i < made; i++) {
+            on_busy += p[i].cpu == busy;
             complete(&p[i].release);
-        for (unsigned i = 0; i < made; i++)
             thread_join(t[i]);
+        }
     }
-
     spinner_finish(sp, ts, entered);
 
     if (!ok) {
         *reason = why;
         return false;
     }
-    if (spare_load == 0 && on_busy != 0) {
+    if (still && on_busy != 0) {
         kerror("selftest: sched-load: %u of %u new threads were placed on cpu %u, which was running a thread (load %u)",
                on_busy, made, busy, busy_load);
         *reason = "placement chose a CPU that was already running a thread over an idle one";
         return false;
     }
     CHECK(threads_settle(before));
-    kinfo("selftest: sched-load: a CPU running one thread reports load %u and an idle one %u; %u threads placed, none on the busy CPU",
-          busy_load, spare_load, made);
+    kinfo("selftest: sched-load: a CPU running one thread reports load %u and an idle one %u; %u threads placed, %s",
+          busy_load, spare_load, made, still ? "none on the busy CPU" : "with others moved meanwhile, which says nothing");
     return true;
 }
 
