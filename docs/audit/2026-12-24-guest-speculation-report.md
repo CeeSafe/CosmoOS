@@ -30,6 +30,17 @@ QEMU's emulation has none of these.
 
 That a secret cannot be read: this takes the processors and the published attacks. Nothing here has run on one.
 
+## What the review of the pull request changed
+
+1. The first cache was emptied before the entry's own code put the kernel's registers on the stack, which brought them
+   back into it. `vmx_run.S` empties it after them now, before it reads the guest's.
+2. Trying that in a release image showed that no virtual machine could be made there: the emulated processor never came to
+   the guest's first instruction when the look at `x86_spec_clear` jumped over the `VERW` before `VMRUN`. A debug image
+   always clears, so the whole boots had not shown it. AMD's entry clears always now, and `make test-busybox`, which runs
+   on release images, asks whether a guest can run.
+
+`vmx_run.S` has not run since the change: no Intel processor with VT-x is here, and QEMU does not emulate it.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 211.9 s, ARM64 295.9 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

@@ -57,10 +57,13 @@ svm_run:
     mov 0x60(%r14), %r14
 
     vmload %rax
-    cmpb $0, x86_spec_clear(%rip)   /* the processor's internal buffers, as on the way to user mode (spec_ops.S) */
-    je 1f
+    /* The processor's internal buffers, as on the way to user mode, but
+     * always: where VERW clears nothing it costs nothing beside VMRUN. With
+     * x86_spec_clear looked at here and the VERW jumped over, QEMU 8.2's
+     * emulation ran a guest for 200 ms without reaching its first
+     * instruction (a release image; a debug one always clears). */
     verw x86_spec_selector(%rip)
-1:  vmrun %rax
+    vmrun %rax
     vmsave %rax                 /* guest FS/GS/TR/LDTR bases and MSRs into its VMCB */
 
     /* rax = VMCB pa, rsp = host stack; everything else is the guest's. */

@@ -17,6 +17,7 @@ extern "C" {
     fn x86_spec_cpuid(leaf: u32, subleaf: u32, words: *mut u32);
     fn x86_spec_read_cr4() -> u64;
     fn x86_spec_set_clear(on: bool); // the byte the ways out to user mode look at
+    fn x86_spec_set_flush(on: bool); // the byte that vmx_run.S looks at before an entry
     fn x86_spec_refill_returns();
     fn x86_pti_set(on: bool); // the byte that chooses the entries and the tables (pti.cee)
     fn x86_pti_start();
@@ -104,8 +105,6 @@ const MSR_MCG_CAP: u32 = 0x179;
 const MSR_SPEC_CTRL: u32 = 0x48;
 const MSR_PRED_CMD: u32 = 0x49;
 const MSR_ARCH_CAPS: u32 = 0x10A;
-const MSR_FLUSH_CMD: u32 = 0x10B;
-const FLUSH_CMD_L1D: u64 = 1;
 const PRED_CMD_IBPB: u64 = 1;
 const EFER_AIBRSE: u64 = 1 << 21;
 
@@ -252,6 +251,7 @@ unsafe fn init() {
     } else {
         x86_spec_set_clear(Ptr.toBorrow(thePlan() as *x86_spec_plan).clear_buffers);
     }
+    x86_spec_set_flush(Ptr.toBorrow(thePlan() as *x86_spec_plan).flush_l1);
 }
 
 /// Every CPU's: the registers are its own.
@@ -303,15 +303,12 @@ unsafe fn changed(cpu: u32, next: u64) -> bool {
 }
 
 /// This CPU is about to enter the guest processor whose control page is at `page`, which is nobody's friend: what another
-/// guest or a program taught the predictors must not steer it, and what the kernel touched must not be in the first
-/// cache. svm_run.S and vmx_run.S clear the other buffers, and refill the return stack when the guest has stopped.
+/// guest or a program taught the predictors must not steer it. svm_run.S and vmx_run.S clear the buffers, vmx_run.S the
+/// first cache too, and both refill the return stack when the guest has stopped.
 /// Safety: with interrupts off, just before the entry; `cpu` is the calling one's number.
 @export("x86_spec_guest")
 unsafe fn guest(cpu: u32, page: u64) {
     changed(cpu, GUEST | page >> 12);
-    if (Ptr.toBorrow(thePlan() as *x86_spec_plan).flush_l1) {
-        hv_wrmsr(MSR_FLUSH_CMD, FLUSH_CMD_L1D);
-    }
 }
 
 /// The program that runs on this CPU goes back to its own code, from a call that may have run a guest: what the guest

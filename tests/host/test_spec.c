@@ -75,7 +75,7 @@ struct x86_sim {
 
 static const struct x86_sim *g_x86;
 static uint64_t g_spec_ctrl, g_efer;
-static unsigned g_ibpbs, g_refills, g_flushes;
+static unsigned g_ibpbs, g_refills, g_flush;
 static int g_clear, g_tables, g_starts;
 
 void x86_spec_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *w)
@@ -140,9 +140,6 @@ void hv_wrmsr(uint32_t msr, uint64_t v)
     } else if (msr == 0x49u && v == 1 && ((g_x86->leaf7_edx & BIT(26)) || (g_x86->ext8_ebx & BIT(12)))) {
         g_ibpbs++;
         return;
-    } else if (msr == 0x10Bu && v == 1 && (g_x86->leaf7_edx & BIT(28))) {
-        g_flushes++;
-        return;
     }
     fprintf(stderr, "%s: #GP: wrmsr 0x%x 0x%llx\n", g_x86->name, msr, (unsigned long long)v);
     abort();
@@ -156,6 +153,15 @@ uint64_t x86_spec_read_cr4(void)
 void x86_spec_set_clear(bool on)
 {
     g_clear = on;
+}
+
+void x86_spec_set_flush(bool on)
+{
+    if (on && !(g_x86->leaf7_edx & BIT(28))) {
+        fprintf(stderr, "%s: the first cache cannot be emptied\n", g_x86->name);
+        abort();
+    }
+    g_flush = on;
 }
 
 void x86_pti_set(bool on)
@@ -290,12 +296,12 @@ static void a_guest_is_kept_apart(void)
         x86_spec_init();
         x86_spec_run(5, 7, 0x9000);
         x86_spec_run(6, 7, 0x9000);
-        g_ibpbs = g_flushes = 0;
+        g_ibpbs = 0;
         x86_spec_guest(5, 0x123000);
-        EXPECT(g_ibpbs == one && g_flushes == p->flush);
+        EXPECT(g_ibpbs == one && g_flush == p->flush);
         x86_spec_guest(5, 0x123000);        /* an exit that the kernel answered itself */
         x86_spec_guest(5, 0x123000);
-        EXPECT(g_ibpbs == one && g_flushes == 3u * p->flush);
+        EXPECT(g_ibpbs == one);
         x86_spec_after_guest(5);               /* back to the program that runs it */
         EXPECT(g_ibpbs == 2 * one);
         x86_spec_after_guest(5);               /* a call that ran no guest */
@@ -314,7 +320,7 @@ static void a_guest_is_kept_apart(void)
         x86_spec_run(6, 7, 0x9000);         /* on another CPU */
         x86_spec_guest(6, 0x456000);
         x86_spec_after_guest(6);
-        EXPECT(g_ibpbs == 10 * one && g_flushes == 7u * p->flush);
+        EXPECT(g_ibpbs == 10 * one);
     }
 }
 

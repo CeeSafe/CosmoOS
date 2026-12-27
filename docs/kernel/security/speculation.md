@@ -92,8 +92,8 @@ instructions, and the same three questions come up on each side of it.
 | Another guest's branches, or a program's, steering this one | IBPB (AArch64: the firmware's call) before the entry, when this guest processor was not the last to run on the CPU | `x86_spec_guest`, `aarch64_spec_guest` |
 | The guest's branches steering the program that runs it, or the next one | The same, when that program goes back to its own code (`vcpu_run` returns), or another gets the CPU | `arch_spec_program`, `x86_spec_run` |
 | The guest's branches steering the kernel | IBRS and retpolines, as for user code; x86-64 refills the return stack before the first return after an exit; AArch64 clears branch history before the first indirect branch | `svm_run.S`, `vmx_run.S`; `aarch64_spec_guest_left` |
-| The internal buffers | `VERW` as the last thing before the entry, where a way out to user mode does it | `svm_run.S`, `vmx_run.S` |
-| L1 terminal fault: a guest's own page table names any address, and the processor looks for it in the first cache | The first cache is emptied before each entry, on an Intel processor without `RDCL_NO` that does not say it need not be | `x86_spec_guest`, `IA32_FLUSH_CMD` |
+| The internal buffers | `VERW` as the last thing before the entry: on AMD always, on Intel where a way out to user mode does it | `svm_run.S`, `vmx_run.S` |
+| L1 terminal fault: a guest's own page table names any address, and the processor looks for it in the first cache | The first cache is emptied before each entry, on an Intel processor without `RDCL_NO` that does not say it need not be, after the kernel's own registers went to its stack | `vmx_run.S`, `IA32_FLUSH_CMD` |
 
 An exit that the kernel answers itself and then goes back in costs no IBPB:
 nobody else has run. Emptying the first cache at every entry is dearer than

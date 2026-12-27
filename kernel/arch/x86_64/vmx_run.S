@@ -52,6 +52,16 @@ vmx_run:
     mov 120(%rdi), %rax
     mov %rax, %cr2
     mov  %esi, %ebx             /* `launched` survives in ebx until the test below */
+    /* The first cache emptied (IA32_FLUSH_CMD) after the last word of this
+     * kernel's that the entry touches, the stack above among them: from
+     * here on only the guest's own registers are read. */
+    cmpb $0, x86_spec_flush(%rip)
+    je 6f
+    mov $0x10B, %ecx
+    mov $1, %eax
+    xor %edx, %edx
+    wrmsr
+6:
     mov   0(%rdi), %rax
     mov  16(%rdi), %rcx
     mov  24(%rdi), %rdx
