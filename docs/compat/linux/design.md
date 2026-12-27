@@ -403,7 +403,8 @@ do no more (the last, a whole `fsync`).
   not listed and not there. Any other is `-EOPNOTSUPP`, which `ls`, `cp` and
   `tar` take in their stride.
 - **Device 0:0** made by `mknod` is an overlay's mark for a name that is gone
-  (a whiteout, `vfs_whiteout`), and `stat` shows such a mark as that device.
+  (a whiteout, `vfs_whiteout`), and `stat` and a listing show such a mark as that
+  device.
 - **`memfd_create`** takes `MFD_ALLOW_SEALING`, `MFD_EXEC` and
   `MFD_NOEXEC_SEAL`; huge pages are `-EINVAL`. `F_ADD_SEALS` promises that the
   file will not shrink, grow, be written, or become or stop being a program,

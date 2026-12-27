@@ -36,6 +36,13 @@ extern "C" {
     const SIZES: bool = true;
     const VNODE_CHR: u32 = 3;
     const VNODE_FIFO: u32 = 4;
+    const VNODE_LNK: u32 = 6;
+    @cvalue(
+        "offsetof(struct cosmo_dirent, reclen) == 8 && offsetof(struct cosmo_dirent, type) == 10 && COSMO_DT_LNK == VNODE_LNK && COSMO_DT_CHR == VNODE_CHR",
+    )
+    const ENTRIES: bool = true;
+    @cvalue("offsetof(struct cosmo_dirent, name)")
+    const NATIVE_NAME: usize = 12;
     const LX_S_IFCHR: u32 = 0o020000;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
@@ -56,6 +63,9 @@ extern "C" {
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn file_put(f: *mut file);
     fn file_readdir_as(f: *mut file, buf: *mut void, len: usize, header: usize) -> i64;
+    fn file_named(f: *mut file) -> *mut vnode;
+    fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_is_whiteout(vn: *mut vnode) -> bool;
     fn vnode_put(vn: *mut vnode);
     fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
     fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
@@ -97,6 +107,29 @@ unsafe fn modeOf(requested: u64) -> u32 {
 unsafe fn writeBase(dirfd: i64, path: *CChar, out: *mut *mut vnode) -> i32 =>
     lx_at_base(dirfd, path, HANDLE_RIGHT_WRITE, out, 0 as *mut CChar, 0, 0 as *mut u32);
 
+/// A whiteout is a link in its directory, and to Linux's programs the device 0:0: a listing says so too, as `stat` does
+/// (lxstat.cee). Each link that is told of is looked at for it.
+/// Safety: `dir` is a live directory, no lock held; `src` holds `n` bytes of the native listing.
+unsafe fn unmaskEntries(dir: *mut vnode, src: *mut u8, n: usize) {
+    var at: usize = 0;
+    while (at + NATIVE_NAME < n) {
+        let e = src.add(at);
+        let next = e.add(8).read() as usize | (e.add(9).read() as usize) << 8;
+        if (next <= NATIVE_NAME || next > n - at) {
+            return;
+        }
+        var vn = 0 as *mut vnode;
+        if (e.add(10).read() as u32 == VNODE_LNK &&
+            vfs_lookup_nofollow(dir, e.add(NATIVE_NAME) as *CChar, borrow mut vn as *mut *mut vnode) == 0) {
+            if (vfs_is_whiteout(vn)) {
+                e.add(10).write(truncate<u8>(VNODE_CHR));
+            }
+            vnode_put(vn);
+        }
+        at += next;
+    }
+}
+
 /// Safety: the dispatcher's.
 @export("lx_getdents64")
 unsafe fn getdents64(a: *mut syscall_args) -> i64 {
@@ -123,6 +156,9 @@ unsafe fn getdents64(a: *mut syscall_args) -> i64 {
         return -ENOMEM as i64;
     }
     let n = file_readdir_as(f, src as *mut void, len, LX_DIRENT_HDR);
+    if (n > 0) {
+        unmaskEntries(file_named(f), src, truncate<usize>(n));
+    }
     file_put(f);
     var rc = n;
     if (n > 0) {

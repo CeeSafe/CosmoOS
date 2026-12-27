@@ -39,6 +39,18 @@ A second reading of the unit found three points. Two are changed, and have tests
 The third is no fault: a `chdir` in one thread while another one calls `chroot` can leave the process in a directory
 outside its new root. A walk that starts outside the root is refused, so it leads nowhere.
 
+## GitHub's reviewer
+
+It found four more on the pull request. Three are changed:
+
+1. A listing told of a whiteout as a link, while `stat` calls it a device. `lxtest` has it.
+2. `/proc/PID/task/TID/status` had the first thread's `Seccomp` for every thread. `lxseccomp` has it.
+3. The native `mmap` of a sealed memfd by a descriptor that may write was refused also for reading, by the check that
+   the memory code makes again. It makes the same check as Linux's now. No test here has a native program with a memfd.
+
+The fourth is as on Linux and stays: `trusted.overlay.opaque` asks for `CAP_SYS_ADMIN` and not for the right to write
+the directory (`xattr_permission`).
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 221.2 s, ARM64 279.5 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

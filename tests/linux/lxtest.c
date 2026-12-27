@@ -560,6 +560,20 @@ static unsigned long current_tp(void)
 static uint64_t g_fork_tcb[4];
 #endif
 
+/* What a listing of `dir` says that `name` is, or -1. */
+static int listed(const char *dir, const char *name)
+{
+    static char dents[1024];
+    long n, fd = sc4(LX_openat, LX_AT_FDCWD, dir, LX_O_RDONLY | LX_O_DIRECTORY, 0);
+    int kind = -1;
+    while ((n = sc3(LX_getdents64, fd, dents, sizeof(dents))) > 0)
+        for (long off = 0; off < n; off += ((struct lx_dirent64 *)(void *)(dents + off))->d_reclen)
+            if (streq(((struct lx_dirent64 *)(void *)(dents + off))->d_name, name))
+                kind = ((struct lx_dirent64 *)(void *)(dents + off))->d_type;
+    sc1(LX_close, fd);
+    return n == 0 ? kind : -1;
+}
+
 /* mknodat's devices of bytes: the number says which, stat tells it, and a
  * number no device has can be made but not opened. 0:0 is an overlay's mark
  * for a name that is gone. No disk is made this way. */
@@ -585,6 +599,9 @@ static void device_node_tests(void) {
     CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/tmp/lxchr", &st, LX_AT_SYMLINK_NOFOLLOW) == 0, 0);
     CHECKV((st.st_mode & LX_S_IFMT) == LX_S_IFCHR && st.st_rdev == 0 && st.st_size == 0, (long)st.st_mode);
     CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/tmp/lxchr", &st, 0) == 0 && (st.st_mode & LX_S_IFMT) == LX_S_IFCHR, 0);
+    CHECKV(sc3(LX_symlinkat, "/tmp/lxchr-to-18-by", LX_AT_FDCWD, "/tmp/lxlink") == 0, 0); /* and a listing, which leaves a link one */
+    CHECKV(listed("/tmp", "lxchr") == LX_DT_CHR && listed("/tmp", "lxlink") == LX_DT_LNK, 0);
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxlink", 0) == 0, 0);
     CHECKV(sc5(LX_fchownat, LX_AT_FDCWD, "/tmp/lxchr", 5, 6, 0) == 0, 0);
     fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDONLY, 0);
     CHECKV(fd == -6, fd); /* ENXIO */

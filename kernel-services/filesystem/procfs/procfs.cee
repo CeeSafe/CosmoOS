@@ -663,7 +663,7 @@ struct Threads {
     count: u32;
     live: u32;
     cpu: i32;
-    filtered: bool; // its calls go through filters (seccomp.cee)
+    filtered: bool; // the first one's calls go through filters (seccomp.cee)
     stopped: bool;
     runNs: u64;
     selfUser: u64;
@@ -723,6 +723,7 @@ struct Subject {
     name: [u8; 32];
     state: u8;
     cpu: i32;
+    filtered: bool;
     userNs: u64;
     systemNs: u64;
     thread: bool;
@@ -734,8 +735,8 @@ struct Subject {
 unsafe fn subjectOf(p: *mut process, tid: u32, th: borrow Threads) -> Subject? {
     let pp = proc(p);
     var out = Subject {
-        id: pp.pid, name: pp.name, state: stateOf(pp.state, th), cpu: th.cpu, userNs: th.selfUser,
-        systemNs: th.selfSystem, thread: false,
+        id: pp.pid, name: pp.name, state: stateOf(pp.state, th), cpu: th.cpu, filtered: th.filtered,
+        userNs: th.selfUser, systemNs: th.selfSystem, thread: false,
     };
     if (tid == 0) {
         return out;
@@ -753,6 +754,7 @@ unsafe fn subjectOf(p: *mut process, tid: u32, th: borrow Threads) -> Subject? {
         let going = b.state == THREAD_RUNNING || b.state == THREAD_READY;
         out.state = if (pp.state == PROCESS_EXITED) 90 else if (pp.stopped) 84 else if (going) 82 else 83;
         out.cpu = b.cpu;
+        out.filtered = b.seccomp != 0;
         // Split as the thread's own RUSAGE_THREAD is, on a copy: the last split is the thread's to move.
         let sample = pairAt(borrow b.cpu_sample as *cputime_pair);
         var times = pairAt(borrow b.cpu_reported as *cputime_pair);
@@ -770,7 +772,9 @@ unsafe fn subjectOf(p: *mut process, tid: u32, th: borrow Threads) -> Subject? {
     return out;
 }
 
-const NOBODY: Subject = Subject { id: 0, name: [0; 32], state: 90, cpu: 0, userNs: 0, systemNs: 0, thread: false };
+const NOBODY: Subject = Subject {
+    id: 0, name: [0; 32], state: 90, cpu: 0, filtered: false, userNs: 0, systemNs: 0, thread: false,
+};
 
 /// A cputime_pair that its thread may be changing, each word read whole.
 /// Safety: `p` points to one.
@@ -917,7 +921,7 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
             w.text(CAP_NAMES[i]);
             w.hex(sets[i], 16);
         }
-        w.text(if (th.filtered) "\nNoNewPrivs:\t1\nSeccomp:\t2" else "\nNoNewPrivs:\t1\nSeccomp:\t0");
+        w.text(if (whom.filtered) "\nNoNewPrivs:\t1\nSeccomp:\t2" else "\nNoNewPrivs:\t1\nSeccomp:\t0");
         w.text("\nPrivs:\t");
         w.bytes(untilZero(privs[..]));
         w.text("\nDomain:\t");
