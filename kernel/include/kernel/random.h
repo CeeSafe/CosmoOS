@@ -27,6 +27,7 @@ void random_init(void);
 /* Mix `len` bytes in and credit `bits` of entropy (capped). Credit only
  * what a source delivered and reported valid (invariant S17). */
 void random_add_entropy(const void *buf, size_t len, unsigned bits);
+void random_absorb(const void *buf, size_t len, unsigned bits);   /* its middle, for entropy_health.cee: under the pool's lock */
 
 /* Fill buf. Never blocks or fails; unseeded output is predictable in
  * principle, so must-be-seeded callers ask random_ready() first. */

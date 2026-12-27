@@ -12,6 +12,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/crypto.h>
 #include <kernel/jitter.h>
+#include <kernel/entropy_types.h>
 #include <kernel/errno.h>
 #include <kernel/log.h>
 #include <kernel/random.h>
@@ -27,9 +28,6 @@
 #define SEED_BITS        256u   /* credited bits that make the pool seeded */
 #define POOL_BITS_MAX    512u
 #define RESEED_NS        (60ull * 1000000000ull)
-#define HW_RETRIES       10u
-#define HW_SEED_CREDIT   32u    /* RDSEED, RNDRRS: half of 64 */
-#define HW_RANDOM_CREDIT 4u     /* RDRAND, RNDR: a sixteenth of 64 */
 #define FW_SEED_CREDIT   4u     /* per byte of the firmware's seed: half */
 #define RANDOM_BOOT_WAIT_NS (5ull * 1000000000ull)
 
@@ -58,7 +56,7 @@ static void hash2(uint8_t out[SHA512_DIGEST_SIZE], const void *a, size_t alen, c
     sha512_final(&ctx, out);
 }
 
-static void absorb_locked(const void *buf, size_t len, unsigned bits)
+void random_absorb(const void *buf, size_t len, unsigned bits)   /* under g_lock */
 {
     hash2(g_pool, g_pool, sizeof(g_pool), buf, len, NULL);
     unsigned p = g_pool_bits + bits;
@@ -91,34 +89,6 @@ static void announce_seeded(uint64_t now)
           __atomic_load_n(&g_cpu_bits, __ATOMIC_RELAXED), __atomic_load_n(&g_fw_bits, __ATOMIC_RELAXED),
           __atomic_load_n(&g_jitter_bits, __ATOMIC_RELAXED), __atomic_load_n(&g_device_bits, __ATOMIC_RELAXED));
     waitqueue_wake_all(&g_seed_wq);
-}
-
-/* One credited CPU read, retried; false when every attempt failed. */
-static bool cpu_read(bool seed, uint64_t *v)
-{
-    for (unsigned i = 0; i < HW_RETRIES; i++)
-        if (seed ? arch_rng_seed64(v) : arch_rng_random64(v))
-            return true;
-    return false;
-}
-
-/* Absorb up to `want` credited bits from the CPU. Under g_lock. */
-static void cpu_collect_locked(unsigned want)
-{
-    unsigned got = 0;
-    uint64_t v;
-    if (arch_rng_has_seed())
-        while (got < want && cpu_read(true, &v)) {
-            absorb_locked(&v, sizeof(v), HW_SEED_CREDIT);
-            got += HW_SEED_CREDIT;
-        }
-    if (arch_rng_has_random())
-        for (unsigned n = 0; got < want && n < want / HW_RANDOM_CREDIT && cpu_read(false, &v); n++) {
-            absorb_locked(&v, sizeof(v), HW_RANDOM_CREDIT);
-            got += HW_RANDOM_CREDIT;
-        }
-    v = 0;
-    g_cpu_bits += got;
 }
 
 /*
@@ -165,7 +135,7 @@ static bool jitter_collect(void)
         if (credit == 0)
             refused++;
         arch_irq_state_t s = spin_lock_irqsave(&g_lock);
-        absorb_locked(g_jdeltas, sizeof(g_jdeltas), credit);   /* a refused batch is mixed, not credited */
+        random_absorb(g_jdeltas, sizeof(g_jdeltas), credit);   /* a refused batch is mixed, not credited */
         g_jitter_bits += credit;
         credited += credit;
         seeded = !g_seeded && g_pool_bits >= SEED_BITS && reseed_locked(clock_now_ns());
@@ -217,15 +187,15 @@ void random_init(void)
     g_init_ns = now;
     hash2(g_key, g_key, sizeof(g_key), seed, sizeof(seed), "boot");
     if (fw_len != 0) {
-        absorb_locked(fw, fw_len, fw_len * FW_SEED_CREDIT);
-        g_fw_bits += fw_len * FW_SEED_CREDIT;
+        g_fw_bits += entropy_firmware_ok(fw, fw_len) ? fw_len * FW_SEED_CREDIT : 0;
+        random_absorb(fw, fw_len, g_fw_bits);
     }
     for (volatile uint8_t *p = fw; p < fw + sizeof(fw); p++)
         *p = 0;   /* the stack copy too: stores the compiler may not drop */
-    cpu_collect_locked(POOL_BITS_MAX);
+    g_cpu_bits += entropy_cpu(POOL_BITS_MAX);
     bool seeded = g_pool_bits >= SEED_BITS && reseed_locked(now);
     spin_unlock_irqrestore(&g_lock, s);
-    if (!seeded && g_cpu_bits == 0 && fw_len == 0)
+    if (!seeded && g_cpu_bits == 0 && g_fw_bits == 0)
         seeded = jitter_collect();
     if (seeded)
         announce_seeded(clock_now_ns());
@@ -237,7 +207,8 @@ void random_add_entropy(const void *buf, size_t len, unsigned bits)
         return;
     uint64_t now = clock_now_ns();
     arch_irq_state_t s = spin_lock_irqsave(&g_lock);
-    absorb_locked(buf, len, bits);
+    bits = bits != 0 && entropy_device_ok(buf, len) ? bits : 0;
+    random_absorb(buf, len, bits);
     g_source_bytes += len;
     g_device_bits += bits;
     bool seeded = !g_seeded && g_pool_bits >= SEED_BITS && reseed_locked(now);
@@ -256,7 +227,7 @@ void random_get_bytes(void *buf, size_t len)
          * principle; only may-be-early callers get here (§6). */
         hash2(g_key, g_key, sizeof(g_key), &now, sizeof(now), "jitter");
     } else if (now - g_last_reseed_ns >= RESEED_NS) {
-        cpu_collect_locked(SEED_BITS);
+        g_cpu_bits += entropy_cpu(SEED_BITS);
         if (g_pool_bits >= SEED_BITS)
             (void)reseed_locked(now);
     }

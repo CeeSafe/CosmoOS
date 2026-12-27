@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 9 | 1 | 6 | 16 |
+| Security and isolation | 0 | 8 | 1 | 6 | 15 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **16** | **37** | **124** | **226** |
+| **all** | **49** | **15** | **37** | **124** | **225** |
 
 ## Block devices
 
@@ -404,7 +404,7 @@ Open lines (struck lines are not counted):
 - **SEC-3** security, M. A confined walk's `..` can pass the root under a concurrent rename (needs a rename sequence count).
 - ~~**SEC-4** security, S. The Linux signal trampoline is executable at the fixed `0x7FFFFFFF1000` in every Linux process.~~ Done by roadmap 1.2's first unit, its third PR: AArch64's trampoline is at a random page per exec, and x86-64 has none (a frame needs `SA_RESTORER`).
 - ~~**SEC-5** security, M. Native programs and static BusyBox are `ET_EXEC`: ASLR does not move their code (static-PIE).~~ Done by the `program-slide` unit.
-- **SEC-6** security, S. No SP 800-90B health tests on RDSEED/RNDRRS, the firmware seed or virtio-rng.
+- ~~**SEC-6** security, S. No SP 800-90B health tests on RDSEED/RNDRRS, the firmware seed or virtio-rng.~~ Done 2026-12-25 ([report](audit/2026-12-25-entropy-health-report.md)).
 - **SEC-7** security, M. AArch64 UAO, E0PD, BTI and PAC unused.
 - ~~**SEC-8** security, M. No documented speculative-execution policy or tested mitigations.~~ Done 2026-12-23: [the policy](kernel/security/speculation.md), retpolines, fences, masked indexes, and what each processor offers ([report](audit/2026-12-23-cpu-mitigations-report.md)).
 - **SEC-9** security, S. musl leaves `libc.so`'s own RELRO writable on AArch64 (`PAGE_SIZE` 0 when recorded).
