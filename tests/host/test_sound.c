@@ -45,6 +45,7 @@ void hda_module_shutdown(void);
 
 /* ---- what the driver holds ---- */
 
+static long g_opened;       /* programs that have not closed the device: their streams' memory stays */
 static long g_kmallocs, g_maps, g_dma_live, g_dma_allocs, g_alloc_fail_at;
 #define DMA_MAX 8
 static struct { uint8_t *va; size_t size; uint64_t dma; } g_dma[DMA_MAX];
@@ -630,7 +631,7 @@ static int probe(void) { return g_driver->probe(&g_pdev, g_driver->ids); }
 
 static void nothing_held(void)
 {
-    EXPECT(g_kmallocs == 0 && g_maps == 0 && !S.msi);
+    EXPECT(g_kmallocs == g_opened && g_maps == 0 && !S.msi);
     EXPECT(g_dma_live == (g_dma_retained ? 2 : 0));
     EXPECT(harness_locks_held() == 0);
     for (unsigned i = 0; g_dma_retained && i < DMA_MAX; i++) {
@@ -955,7 +956,6 @@ static void test_waits(void)
     machine();
     plug(0, &PLAIN);
     EXPECT(probe() == 0 && open_it() == 0);
-    EXPECT(g_ops->open(NULL, &g_file) == -EBUSY);
     fill(65536);
     EXPECT(g_ops->ready(NULL, &g_file) == COSMO_IO_WRITABLE);
     EXPECT(ask(NONBLOCK_, 0) == 0 && g_nonblock);
@@ -1006,11 +1006,116 @@ static void test_waits(void)
 
     /* And the same card back, for a program that never closed it. */
     EXPECT(probe() == 0 && open_it() == 0 && put(g_samples, 400) == 400);
+    g_opened = 1;
     unplug();
+    g_opened = 0;
     machine();
     plug(0, &PLAIN);
     EXPECT(probe() == 0 && put(g_samples, 400) == 400 && S.starts == 1);
     close_it();
+    unplug();
+}
+
+/* Two programs and more: what is heard is the sum, each from where it began to its end, and never past the loudest. */
+static int64_t write_as(struct file *f, const void *p, size_t n) { return g_ops->write_file(NULL, f, 0, p, n); }
+static int number_as(struct file *f, int req, int v) { return g_ops->ioctl(NULL, f, (unsigned)req, (uint64_t)(uintptr_t)&v) == 0 ? v : -1; }
+static int clip(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+static void test_together(void)
+{
+    static struct file f[9];
+    static int16_t other[2 * 6000];
+    machine();
+    plug(0, &PLAIN);
+    EXPECT(probe() == 0);
+    fill(40000);
+    for (size_t i = 0; i < sizeof(other) / 2; i++)
+        other[i] = (int16_t)(i * 5801 + 77);
+    EXPECT(g_ops->open(NULL, &f[0]) == 0 && g_ops->open(NULL, &f[1]) == 0);
+    EXPECT(write_as(&f[0], g_samples, 40000) == 40000);
+    sim_play(4000);
+    EXPECT(write_as(&f[1], other, 12000) == 12000 && write_as(&f[1], other + 6000, 12000) == 12000);
+    EXPECT(number_as(&f[1], GETODELAY, 0) == 24000 && number_as(&f[0], GETODELAY, 0) == 36000);
+    EXPECT(g_ops->ready(NULL, &f[1]) == COSMO_IO_WRITABLE);
+    sim_play(20000);
+    EXPECT(write_as(&f[0], g_samples + 20000, 40000) == 40000);        /* the first goes on without a gap */
+    play_out();
+    EXPECT(S.starts == 1);
+    size_t from = (4000 + 1024) / 2;        /* a quarter of a step after what was played */
+    for (size_t i = 0; i < 40000; i++)
+        EXPECT(S.heard[i] == clip(g_samples[i] + (i >= from && i < from + 12000 ? other[i - from] : 0)));
+    EXPECT(S.heard[40000] == 0);
+
+    /* One is reset and the other is not; one is closed, and plays to its end without its program. */
+    S.nheard = 0;
+    EXPECT(write_as(&f[0], g_samples, 30000) == 30000 && write_as(&f[1], other, 24000) == 24000);
+    sim_play(8000);
+    EXPECT(g_ops->ioctl(NULL, &f[0], RESET, 0) == 0 && (S.out.ctl & 2) != 0);
+    EXPECT(number_as(&f[0], GETODELAY, 0) == 0 && number_as(&f[1], GETODELAY, 0) > 0);
+    g_ops->release(NULL, &f[1]);
+    play_out();
+    size_t began = 0, cut = (8000 + 1024) / 2;
+    for (size_t i = 0; i < 12000 + began; i++)
+        EXPECT(S.heard[i] == clip((i < cut ? g_samples[i] : 0) + (i >= 512 && i - 512 < 12000 ? other[i - 512] : 0)));
+    EXPECT(S.heard[12512] == 0);
+
+    /* The card keeps its rate while one needs it, and the other's samples are made to fit. */
+    EXPECT(number_as(&f[0], SPEED, 44100) == 44100 && write_as(&f[0], g_samples, 4000) == 4000 && S.out.fmt == 0x4011);
+    EXPECT(g_ops->open(NULL, &f[1]) == 0);
+    static int16_t flat[2 * 4800];
+    for (size_t i = 0; i < sizeof(flat) / 2; i++)
+        flat[i] = 1000;
+    play_out();
+    S.nheard = 0;
+    EXPECT(write_as(&f[1], flat, 19200) == 19200 && S.out.fmt == 0x4011);
+    play_out();
+    size_t end = S.nheard;
+    while (end > 0 && S.heard[end - 1] == 0)
+        end--;
+    EXPECT(end / 2 >= 4408 && end / 2 <= 4410);                         /* a tenth of a second at 44100 */
+    g_ops->release(NULL, &f[0]);
+    EXPECT(write_as(&f[1], flat, 400) == 400 && S.out.fmt == 0x0011);   /* alone, it has its own */
+    g_ops->release(NULL, &f[1]);
+    play_out();
+
+    /* A stream ends where it ends, whatever its memory held before; another goes on there. */
+    for (int i = 0; i < 2; i++)
+        EXPECT(g_ops->open(NULL, &f[i]) == 0);
+    EXPECT(write_as(&f[0], flat, 19200) == 19200);
+    play_out();
+    EXPECT(g_ops->ioctl(NULL, &f[0], RESET, 0) == 0);
+    S.nheard = 0;
+    EXPECT(write_as(&f[0], flat, 4000) == 4000 && write_as(&f[1], flat, 8000) == 8000);
+    play_out();
+    for (size_t i = 0; i < 512 + 4000; i++)
+        EXPECT(S.heard[i] == (i >= 512 && i < 2000 ? 2000 : 1000));
+
+    /* Closed while it plays: its memory and the card's rate are its own until the end. */
+    S.nheard = 0;
+    EXPECT(write_as(&f[0], g_samples, 40000) == 40000);
+    g_ops->release(NULL, &f[0]);
+    g_ops->release(NULL, &f[1]);
+    EXPECT(g_kmallocs == 1 + 1);        /* the driver's own, and that stream's */
+    EXPECT(g_ops->open(NULL, &f[1]) == 0 && number_as(&f[1], SPEED, 44100) == 44100);
+    EXPECT(write_as(&f[1], flat, 4) == 4 && S.out.fmt == 0x0011 );
+    play_out();
+    EXPECT(memcmp(S.heard, g_samples, 1024) == 0 && memcmp(S.heard + 600, g_samples + 600, 40000 - 1200) == 0);
+    g_ops->release(NULL, &f[1]);
+
+    /* Eight at once, and no more. */
+    for (int i = 0; i < 8; i++)
+        EXPECT(g_ops->open(NULL, &f[i]) == 0 && write_as(&f[i], flat, 8000) == 8000);
+    EXPECT(g_ops->open(NULL, &f[8]) == -EBUSY);
+    g_ops->release(NULL, &f[3]);
+    EXPECT(g_ops->open(NULL, &f[8]) == -EBUSY);                         /* it still plays */
+    S.nheard = 0;
+    play_out();
+    EXPECT(S.heard[1600] == 8000);
+    EXPECT(g_ops->open(NULL, &f[8]) == 0);
+    for (int i = 0; i < 9; i++)
+        if (i != 3)
+            g_ops->release(NULL, &f[i]);
+    EXPECT(g_kmallocs == 0 + 1);        /* the driver's own */
     unplug();
 }
 
@@ -1044,6 +1149,7 @@ int main(void)
         { "forms", test_forms },
         { "wav", test_wav },
         { "waits", test_waits },
+        { "together", test_together },
         { "dead-codec", test_dead_codec },
     };
     harness_klog_min = 99;

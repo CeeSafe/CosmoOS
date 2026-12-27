@@ -5533,3 +5533,10 @@ See the [history index](README.md).
   - `test_alsa`; `lxalsa` in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-alsa-report.md`.
+- **Several programs play at once** (2026-12-25, `sound-mixer`):
+  - `kernel-services/audio/dsp.cee` adds the sound of up to eight programs,
+    from `/dev/dsp` and ALSA alike. The second was told `EBUSY` before.
+  - `test_sound` and `test_alsa` compare the sum frame by frame; two programs
+    in `make test-sound`.
+  - Backlog DRV-39 narrowed.
+  - Report: `docs/audit/2026-12-25-sound-mixer-report.md`.

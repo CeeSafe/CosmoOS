@@ -9,7 +9,8 @@
 // The card's driver (drivers/audio/hda.cee) registers a ring of memory that the card plays round and round, always as
 // 16-bit stereo, and says when the card has moved on. This file puts samples ahead of the card's place, in the ring's
 // form and at a rate the card has, and silence behind it, and stops the card once it has played everything. One card is
-// used, the first, and one program at a time has it open. What was written still plays after the close.
+// used, the first. Up to STREAMS programs have it open, and the ring holds their sum. What was written still plays after
+// the close.
 //
 // alsa.cee has the same card for programs that ask in ALSA's way, through the functions under "For alsa.cee".
 
@@ -58,6 +59,8 @@ extern "C" {
     const EAGAIN: i32 = 11;
     @cvalue("EBUSY")
     const EBUSY: i32 = 16;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
     @cvalue("ENODEV")
     const ENODEV: i32 = 19;
     @cvalue("ENOTTY")
@@ -99,25 +102,38 @@ struct Card {
     place: @effects() extern "C" fn(*mut void) -> u32;
 }
 
+/// So many programs play at once.
+const STREAMS: usize = 8;
+
+/// One program's sound. Its frames wait in memory of its own, as long as the ring; while it runs they are also in the
+/// ring, added to the other programs'. Lengths and places are in bytes of the ring's form.
+struct Stream {
+    open: bool;
+    shaped: bool;  // the card is prepared for it, and stays so
+    running: bool;
+    memory: usize; // 0 for none: not open, or opened for another card
+    base: u64;     // where in the card's time its first frame is
+    written: u64;  // from there on,
+    played: u64;   // and of those
+    gone: u64;     // and those played before it was last started, all in all
+    form: Form;
+    begun: bool;   // something was written
+    left: u64;     // of a WAV file's samples
+    part: [u8; 4]; // a frame that is not whole yet
+    parts: u32;
+    phase: u32;    // the ring's next frame between two of the program's, in 1/ready: where the two rates differ
+    last: [i32; 2];
+}
+
 struct Dsp {
     card: Card;
     ready: u32; // the rate the card is prepared for, 0 for none
     running: bool;
-    at: u32;      // the card's place when last asked, from the ring's beginning
-    played: u64;  // bytes since the card was started,
-    written: u64; // and those put in the ring for it
-    gone: u64;    // and those played before it was last started, all in all
-    gain: u32;    // how loud, UNCHANGED for as it was written
-
-    // The program that has it open.
-    open: bool;
-    form: Form;
-    begun: bool; // something was written
-    left: u64;   // of a WAV file's samples
-    part: [u8; 4]; // a frame that is not whole yet
-    parts: u32;
-    phase: u32; // the ring's next frame between two of the program's, in 1/ready: where the two rates differ
-    last: [i32; 2];
+    at: u32;     // the card's place when last asked, from the ring's beginning
+    played: u64; // the card's time: bytes since it was started
+    gain: u32;   // how loud, UNCHANGED for as it was written
+    streams: [Stream; 8];
+    size: u32;   // how long their memory is
 }
 
 /// Safety: only until a card is registered.
@@ -143,9 +159,16 @@ fn noCard() -> Card => Card {
 fn usualForm() -> Form => Form { rate: RATE_USUAL, channels: 2, wide: true };
 
 @constant
-fn silent() -> Dsp => Dsp {
-    card: noCard(), ready: 0, running: false, at: 0, played: 0, written: 0, gone: 0, gain: UNCHANGED, open: false, form: usualForm(),
+fn unused() -> Stream => Stream {
+    open: false, shaped: false, running: false, memory: 0, base: 0, written: 0, played: 0, gone: 0, form: usualForm(),
     begun: false, left: ENDLESS, part: [0; 4], parts: 0, phase: 0, last: [0; 2],
+};
+
+@constant
+fn silent() -> Dsp => Dsp {
+    card: noCard(), ready: 0, running: false, at: 0, played: 0, gain: UNCHANGED,
+    streams: [unused(), unused(), unused(), unused(), unused(), unused(), unused(), unused()],
+    size: 0,
 };
 
 static DSP: IrqSpinLock<Dsp> = IrqSpinLock<Dsp>.constant("dsp\0".ptr as *CChar, silent());
@@ -185,14 +208,30 @@ unsafe fn quiet(c: borrow Card, at: u32, len: u32) {
 unsafe fn stop(d: borrow mut Dsp) {
     d.card.run(d.card.arg as *mut void, false);
     d.running = false;
-    d.gone += if (d.played < d.written) d.played else d.written;
     d.at = 0;
     d.played = 0;
-    d.written = 0;
     quiet(borrow d.card, 0, d.card.bytes);
 }
 
-/// Takes the card's place: what it has played is silence again, and once that is everything it stops.
+/// The stream has nothing in the ring any more, and nothing waiting.
+fn emptied(d: borrow mut Dsp, n: usize) {
+    d.streams[n].gone += d.streams[n].played;
+    d.streams[n].running = false;
+    d.streams[n].written = 0;
+    d.streams[n].played = 0;
+}
+
+fn anyRuns(d: borrow Dsp) -> bool {
+    for (n in 0..STREAMS) {
+        if (d.streams[n].running) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Takes the card's place: what it has played is silence again, a stream that is played to its end no longer runs, and
+/// after the last one the card stops.
 /// Safety: under the lock; a running card is a registered one.
 unsafe fn follow(d: borrow mut Dsp) {
     if (!d.running) {
@@ -203,26 +242,114 @@ unsafe fn follow(d: borrow mut Dsp) {
     quiet(borrow d.card, d.at, more);
     d.at = now;
     d.played += more as u64;
-    if (d.played >= d.written) {
+    for (n in 0..STREAMS) {
+        if (!d.streams[n].running) {
+            continue;
+        }
+        let upto = d.played.saturatingSub(d.streams[n].base);
+        if (upto >= d.streams[n].written) {
+            d.streams[n].played = d.streams[n].written;
+            emptied(mut *d, n);
+        } else {
+            d.streams[n].played = upto;
+        }
+    }
+    if (!anyRuns(borrow *d)) {
         stop(mut *d);
     }
 }
 
-/// The bytes that may be put in the ring. A step stays free: what the card may have read ahead is not written over.
-fn room(d: borrow Dsp) -> u32 {
-    let waiting = truncate<u32>(d.written.saturatingSub(d.played));
+/// The ring from `from` to `to`, in the card's time: the sum of the streams that run there.
+/// Safety: a card is registered; those places are not played yet, and less than the ring's length apart.
+unsafe fn mix(d: borrow mut Dsp, from: u64, to: u64) {
+    var at = from;
+    while (at < to) {
+        var sum: [i32; 2] = [0; 2];
+        for (n in 0..STREAMS) {
+            if (!d.streams[n].running || at < d.streams[n].base || at - d.streams[n].base >= d.streams[n].written) {
+                continue;
+            }
+            let place = truncate<usize>((at - d.streams[n].base) % d.card.bytes as u64);
+            let memory = Slice.fromRaw((d.streams[n].memory + place) as *u8, FRAME as usize);
+            sum[0] += signed16(memory[0], memory[1]);
+            sum[1] += signed16(memory[2], memory[3]);
+        }
+        setFrame(d.card.ring + truncate<usize>(at % d.card.bytes as u64), clipped(sum[0]), clipped(sum[1]));
+        at += FRAME as u64;
+    }
+}
+
+/// The least time, in the ring's bytes, that a frame is put in before the card plays it, where it plays already.
+fn ahead(d: borrow Dsp) -> u32 => d.card.step / 16 * FRAME;
+
+/// The stream's frames join what the card plays, which starts where it stood still.
+/// Safety: a card is registered.
+unsafe fn start(d: borrow mut Dsp, n: usize) {
+    follow(mut *d);
+    if (d.streams[n].running || d.streams[n].written == 0) {
+        return;
+    }
+    d.streams[n].base = if (d.running) d.played + ahead(borrow *d) as u64 else 0;
+    d.streams[n].running = true;
+    let from = d.streams[n].base;
+    let to = from + d.streams[n].written;
+    mix(mut *d, from, to);
+    if (!d.running) {
+        d.running = true;
+        d.card.run(d.card.arg as *mut void, true);
+    }
+}
+
+/// What the stream has waiting is dropped; the card stops unless it plays for others.
+/// Safety: a card is registered.
+unsafe fn cut(d: borrow mut Dsp, n: usize) {
+    follow(mut *d);
+    let ran = d.streams[n].running;
+    let end = d.streams[n].base + d.streams[n].written;
+    emptied(mut *d, n);
+    if (!ran) {
+        return;
+    }
+    if (anyRuns(borrow *d)) {
+        let from = d.played + ahead(borrow *d) as u64;
+        mix(mut *d, from, end);
+    } else {
+        stop(mut *d);
+    }
+}
+
+/// The bytes that the stream may put in. A step stays free: what the card may have read ahead is not written over.
+fn room(d: borrow Dsp, n: usize) -> u32 {
+    let waiting = truncate<u32>(d.streams[n].written.saturatingSub(d.streams[n].played));
     return (d.card.bytes - d.card.step).saturatingSub(waiting);
 }
 
-/// The rate the card plays a program's samples at: theirs, or the usual one, or the highest it has.
-fn cardRate(d: borrow Dsp) -> u32 {
+/// Whether the card has to stay as it is for another stream.
+fn held(d: borrow Dsp, n: usize) -> bool {
+    for (other in 0..STREAMS) {
+        if (other != n && (d.streams[other].shaped || d.streams[other].running)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// There is a card, and the stream has memory for it.
+fn there(d: borrow Dsp, n: usize) -> bool => d.card.ring != 0 && d.streams[n].memory != 0;
+
+/// The rate the card plays a stream's samples at: the one it has, if another stream needs it; else the stream's, or the
+/// usual one, or the highest it has.
+fn cardRate(d: borrow Dsp, n: usize) -> u32 {
+    if (held(d, n)) {
+        return d.ready;
+    }
     var best: u32 = 0;
     for (i in 0..11u32) {
         if ((d.card.rates & (1u32 << i)) == 0) {
             continue;
         }
         let r = RATES[i as usize];
-        if (r == d.form.rate) {
+        if (r == d.streams[n].form.rate) {
             return r;
         }
         if (best != RATE_USUAL) {
@@ -233,13 +360,13 @@ fn cardRate(d: borrow Dsp) -> u32 {
 }
 
 /// Bytes of the ring as bytes that the program writes for them, whole frames.
-fn asWritten(d: borrow Dsp, bytes: u32) -> u32 {
-    let rate = cardRate(d);
+fn asWritten(d: borrow Dsp, n: usize, bytes: u32) -> u32 {
+    let rate = cardRate(d, n);
     if (rate == 0) {
         return 0;
     }
-    let frames = (bytes / FRAME) as u64 * d.form.rate as u64 / rate as u64;
-    return truncate<u32>(frames) * frameOf(borrow d.form);
+    let frames = (bytes / FRAME) as u64 * d.streams[n].form.rate as u64 / rate as u64;
+    return truncate<u32>(frames) * frameOf(borrow d.streams[n].form);
 }
 
 fn frameOf(f: borrow Form) -> u32 => f.channels * (if (f.wide) 2 else 1);
@@ -248,74 +375,88 @@ fn frameOf(f: borrow Form) -> u32 => f.channels * (if (f.wide) 2 else 1);
 fn scaled(d: borrow Dsp, v: i32) -> u32 =>
     if (d.gain == UNCHANGED) truncate<u32>(v) else truncate<u32>(v as i64 * d.gain as i64 / UNCHANGED as i64);
 
-/// One frame into the ring.
-/// Safety: a card is registered and has room.
-unsafe fn emit(d: borrow mut Dsp, left: i32, right: i32) {
-    let at = truncate<usize>(d.written % d.card.bytes as u64);
-    let to = SliceMut.fromRaw((d.card.ring + at) as *mut u8, FRAME as usize); // the ring's length is a multiple of a frame's
-    let l = scaled(borrow *d, left);
-    let r = scaled(borrow *d, right);
+fn signed16(low: u8, high: u8) -> i32 {
+    let v = low as i32 + high as i32 * 256;
+    return if (v >= 32768) v - 65536 else v;
+}
+
+fn clipped(v: i32) -> u32 => truncate<u32>(if (v > 32767) 32767 else if (v < -32768) -32768 else v);
+
+/// Safety: a frame's room at `at`.
+unsafe fn setFrame(at: usize, l: u32, r: u32) {
+    let to = SliceMut.fromRaw(at as *mut u8, FRAME as usize);
     to[0] = truncate<u8>(l);
     to[1] = truncate<u8>(l >> 8);
     to[2] = truncate<u8>(r);
     to[3] = truncate<u8>(r >> 8);
-    d.written += FRAME as u64;
 }
 
-/// Channel `n` of the whole frame in `part`.
-fn sample(d: borrow Dsp, n: u32) -> i32 {
-    let c = if (d.form.channels == 1) 0u32 else n;
-    if (!d.form.wide) {
-        return (d.part[c as usize] as i32 - 128) * 256;
-    }
-    let v = d.part[(c * 2) as usize] as i32 + d.part[(c * 2 + 1) as usize] as i32 * 256;
-    return if (v >= 32768) v - 65536 else v;
+/// One frame into the stream's memory.
+/// Safety: the stream has memory and room.
+unsafe fn emit(d: borrow mut Dsp, n: usize, left: i32, right: i32) {
+    let at = truncate<usize>(d.streams[n].written % d.card.bytes as u64); // its length is a multiple of a frame's
+    setFrame(d.streams[n].memory + at, scaled(borrow *d, left), scaled(borrow *d, right));
+    d.streams[n].written += FRAME as u64;
 }
 
-/// Puts what the program wrote in the ring until one of them is full or empty; the bytes taken.
-/// Safety: a card is registered and prepared.
-unsafe fn take(d: borrow mut Dsp, from: Slice<u8>) -> usize {
-    let whole = frameOf(borrow d.form);
-    let rate = d.form.rate;
+/// Channel `c` of the whole frame in `part`.
+fn sample(s: borrow Stream, c: u32) -> i32 {
+    let at = if (s.form.channels == 1) 0u32 else c;
+    return if (s.form.wide) signed16(s.part[(at * 2) as usize], s.part[(at * 2 + 1) as usize])
+        else (s.part[at as usize] as i32 - 128) * 256;
+}
+
+/// Takes what the program wrote until it is all taken or there is no room; the bytes taken.
+/// Safety: the stream is there, and the card prepared.
+unsafe fn take(d: borrow mut Dsp, n: usize, from: Slice<u8>) -> usize {
+    let whole = frameOf(borrow d.streams[n].form);
+    let rate = d.streams[n].form.rate;
     let ready = d.ready;
     let most = if (rate == ready) FRAME else SPREAD;
-    var n: usize = 0;
-    while (n < from.length) {
-        if (d.left == 0) {
-            return from.length; // after a WAV file's samples: its notes
-        }
-        if (room(borrow *d) < most) {
+    let before = d.streams[n].written;
+    var done: usize = 0;
+    while (done < from.length) {
+        if (d.streams[n].left == 0) {
+            done = from.length; // after a WAV file's samples: its notes
             break;
         }
-        d.part[d.parts as usize] = from[n];
-        d.parts += 1;
-        n += 1;
-        if (d.left != ENDLESS) {
-            d.left -= 1;
+        if (room(borrow *d, n) < most) {
+            break;
         }
-        if (d.parts < whole) {
+        d.streams[n].part[d.streams[n].parts as usize] = from[done];
+        d.streams[n].parts += 1;
+        done += 1;
+        if (d.streams[n].left != ENDLESS) {
+            d.streams[n].left -= 1;
+        }
+        if (d.streams[n].parts < whole) {
             continue;
         }
-        d.parts = 0;
-        let left = sample(borrow *d, 0);
-        let right = sample(borrow *d, 1);
+        d.streams[n].parts = 0;
+        let left = sample(borrow d.streams[n], 0);
+        let right = sample(borrow d.streams[n], 1);
         if (rate == ready) {
-            emit(mut *d, left, right);
+            emit(mut *d, n, left, right);
             continue;
         }
         // Another rate: the frames between the last one and this, on a straight line.
-        while (d.phase < ready) {
-            let part = d.phase as i64;
-            let l = d.last[0] as i64 + (left - d.last[0]) as i64 * part / ready as i64;
-            let r = d.last[1] as i64 + (right - d.last[1]) as i64 * part / ready as i64;
-            emit(mut *d, truncate<i32>(l), truncate<i32>(r));
-            d.phase += rate;
+        let last = d.streams[n].last;
+        while (d.streams[n].phase < ready) {
+            let part = d.streams[n].phase as i64;
+            let l = last[0] as i64 + (left - last[0]) as i64 * part / ready as i64;
+            let r = last[1] as i64 + (right - last[1]) as i64 * part / ready as i64;
+            emit(mut *d, n, truncate<i32>(l), truncate<i32>(r));
+            d.streams[n].phase += rate;
         }
-        d.phase -= ready;
-        d.last[0] = left;
-        d.last[1] = right;
+        d.streams[n].phase -= ready;
+        d.streams[n].last = [left, right];
     }
-    return n;
+    if (d.streams[n].running) {
+        let base = d.streams[n].base;
+        let after = d.streams[n].written;
+        mix(mut *d, base + before, base + after);
+    }
+    return done;
 }
 
 // ---- What the card's driver calls ----
@@ -329,18 +470,45 @@ unsafe fn register(
     arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, prepare: extern "C" fn(*mut void, u32) -> i32,
     run: @effects() extern "C" fn(*mut void, bool), place: @effects() extern "C" fn(*mut void) -> u32,
 ) -> bool {
-    var preparing = PREPARE.lock();
-    var guard = DSP.lock();
-    let d = guard.data();
-    if (d.card.ring != 0) {
-        return false;
+    var memory: [usize; 8] = [0; 8];
+    {
+        var preparing = PREPARE.lock();
+        var guard = DSP.lock();
+        let d = guard.data();
+        if (d.card.ring != 0) {
+            return false;
+        }
+        let p = preparing.data();
+        p.call = prepare;
+        if (d.size != bytes) {
+            memory = takeMemory(mut *d, true);
+            d.size = bytes;
+        }
+        d.card = Card { arg: arg as usize, ring: ring as usize, bytes: bytes, step: step, rates: rates, run: run, place: place };
+        d.ready = 0;
+        stop(mut *d);
     }
-    let p = preparing.data();
-    p.call = prepare;
-    d.card = Card { arg: arg as usize, ring: ring as usize, bytes: bytes, step: step, rates: rates, run: run, place: place };
-    d.ready = 0;
-    stop(mut *d);
+    freeAll(borrow memory);
     return true;
+}
+
+/// The streams' memory, of those that no program has open or of all.
+fn takeMemory(d: borrow mut Dsp, all: bool) -> [usize; 8] {
+    var memory: [usize; 8] = [0; 8];
+    for (n in 0..STREAMS) {
+        if (all || !d.streams[n].open) {
+            memory[n] = d.streams[n].memory;
+            d.streams[n].memory = 0;
+        }
+    }
+    return memory;
+}
+
+/// Safety: thread context; nothing uses it any more.
+unsafe fn freeAll(memory: borrow [usize; 8]) {
+    for (n in 0..STREAMS) {
+        kfree(memory[n] as *mut void);
+    }
 }
 
 /// The card is going: it is stopped, and none of its functions is called again. A program that has the device open is
@@ -348,6 +516,7 @@ unsafe fn register(
 /// Safety: thread context.
 @export("dsp_unregister")
 unsafe fn unregister(arg: *mut void) {
+    var memory: [usize; 8] = [0; 8];
     {
         var preparing = PREPARE.lock();
         var guard = DSP.lock();
@@ -358,9 +527,15 @@ unsafe fn unregister(arg: *mut void) {
         stop(mut *d);
         d.card = noCard();
         d.ready = 0;
+        for (n in 0..STREAMS) {
+            emptied(mut *d, n);
+            d.streams[n].shaped = false;
+        }
+        memory = takeMemory(mut *d, false); // a program that has its stream open may get the card back
         let p = preparing.data();
         p.call = noPrepare;
     }
+    freeAll(borrow memory);
     let _ = waitqueue_wake_all(moved());
 }
 
@@ -377,76 +552,102 @@ unsafe fn cardMoved() {
 
 // ---- /dev/dsp ----
 
-/// A writer's wait: a step of the ring free, or no card.
-/// Safety: wait_event's condition.
+/// Whose wait it is.
+struct Waiter {
+    n: usize;
+}
+
+/// The stream of an open file.
+/// Safety: `f` is a file of /dev/dsp.
+unsafe fn streamOf(f: *mut file) -> usize => Ptr.toBorrow(f as *file).priv as usize - 1;
+
+/// A writer's wait: a step's room, or no card.
+/// Safety: wait_event's condition; `arg` is a Waiter.
 @callback
 unsafe fn roomy(arg: *mut void) -> bool {
-    let _ = arg;
+    let n = Ptr.toBorrow(arg as *Waiter).n;
     var guard = DSP.lock();
     let d = guard.data();
     follow(mut *d);
-    return d.card.ring == 0 || room(borrow *d) >= d.card.step;
+    return !there(borrow *d, n) || room(borrow *d, n) >= d.card.step;
 }
 
-/// Everything is played, or there is no card.
-/// Safety: wait_event's condition.
+/// Everything the program wrote is played, or there is no card.
+/// Safety: wait_event's condition; `arg` is a Waiter.
 @callback
 unsafe fn played(arg: *mut void) -> bool {
-    let _ = arg;
+    let n = Ptr.toBorrow(arg as *Waiter).n;
     var guard = DSP.lock();
     let d = guard.data();
     follow(mut *d);
-    return !d.running;
+    return !d.streams[n].running;
 }
 
-/// Whether the card is prepared for the program's rate; ENODEV without one.
-fn prepared() -> i32 {
+/// Whether the card is prepared for the stream, which has it stay so from then on; ENODEV without one.
+fn prepared(n: usize) -> i32 {
     var guard = DSP.lock();
     let d = guard.data();
-    if (d.card.ring == 0) {
+    if (!there(borrow *d, n)) {
         return -ENODEV;
     }
-    return if (d.ready == cardRate(borrow *d)) 1 else 0;
+    if (d.ready == 0 || d.ready != cardRate(borrow *d, n)) {
+        return 0;
+    }
+    if (!d.streams[n].shaped) {
+        shapedNow(mut *d, n);
+    }
+    return 1;
 }
 
-/// Prepares the card for the program's rate, after what it plays at another.
+fn shapedNow(d: borrow mut Dsp, n: usize) {
+    d.streams[n].shaped = true;
+    d.streams[n].phase = 0;
+    d.streams[n].last = [0; 2];
+}
+
+/// Prepares the card for the program's rate, after what it plays at another. While another stream needs the card as it
+/// is, that is the rate, and take() converts.
 /// Safety: thread context.
-unsafe fn prepare(nonblock: bool) -> i32 {
+unsafe fn prepare(n: usize, nonblock: bool) -> i32 {
+    var who = Waiter { n: n };
+    let arg = borrow mut who as *mut Waiter as *mut void;
     loop {
-        let is = prepared();
+        let is = prepared(n);
         if (is != 0) {
             return if (is < 0) is else 0;
         }
-        if (!played(0 as *mut void)) {
+        if (!played(arg)) {
             if (nonblock) {
                 return -EAGAIN;
             }
-            let rc = wait_floor_until_killable(moved(), played, 0 as *mut void);
+            let rc = wait_floor_until_killable(moved(), played, arg);
             if (rc != 0) {
                 return rc;
             }
         }
         var preparing = PREPARE.lock(); // the card stays while it is held
         var rate: u32 = 0;
-        var arg = 0 as *mut void;
+        var card = 0 as *mut void;
         {
             var guard = DSP.lock();
             let d = guard.data();
-            if (d.running) {
-                continue;
+            rate = cardRate(borrow *d, n);
+            if (!there(borrow *d, n) || d.running || rate == d.ready) {
+                continue; // changed meanwhile: prepared() says how
             }
-            rate = cardRate(borrow *d);
-            arg = d.card.arg as *mut void;
+            d.ready = 0;
+            shapedNow(mut *d, n); // and whoever comes now waits for `preparing`
+            card = d.card.arg as *mut void;
         }
-        let rc = preparing.data().call(arg, rate);
-        if (rc != 0) {
-            return rc;
-        }
+        let rc = preparing.data().call(card, rate);
         var guard = DSP.lock();
         let d = guard.data();
+        if (rc != 0) {
+            d.streams[n].shaped = false;
+            return rc;
+        }
         d.ready = rate;
-        d.phase = 0;
-        d.last = [0; 2];
+        return 0;
     }
 }
 
@@ -510,19 +711,19 @@ fn wavOf(s: Slice<u8>) -> Result<Wav?, i32> {
 }
 
 /// The first write after the open: a WAV file's header sets the form. The bytes taken, or an error.
-fn begin(s: Slice<u8>) -> i32 {
+fn begin(n: usize, s: Slice<u8>) -> i32 {
     var guard = DSP.lock();
     let d = guard.data();
-    if (d.begun) {
+    if (d.streams[n].begun) {
         return 0;
     }
     match (wavOf(s)) {
         Err(e) => { return e; }
         Ok(found) => {
-            d.begun = true;
+            d.streams[n].begun = true;
             let w = found ?? { return 0; };
-            d.form = w.form;
-            d.left = if (w.size == 0 || w.size == 0xffffffffu32) ENDLESS else w.size as u64;
+            d.streams[n].form = w.form;
+            d.streams[n].left = if (w.size == 0 || w.size == 0xffffffffu32) ENDLESS else w.size as u64;
             return truncate<i32>(w.from);
         }
     }
@@ -532,28 +733,69 @@ fn begin(s: Slice<u8>) -> i32 {
 @callback
 unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = vn;
-    let _ = f;
-    return claim();
+    let n = claim();
+    if (n < 0) {
+        return n;
+    }
+    let file = Ptr.toBorrowMut(f);
+    file.priv = (truncate<u32>(n) as usize + 1) as *mut void;
+    return 0;
 }
 
-/// A program takes the card: 0, or why not.
+/// The memory of a stream that nothing uses; 0 where every stream without a program is still played, or has none.
+/// Safety: under the lock.
+fn spare(d: borrow mut Dsp) -> usize {
+    for (n in 0..STREAMS) {
+        if (!d.streams[n].open && !d.streams[n].running && d.streams[n].memory != 0) {
+            let memory = d.streams[n].memory;
+            d.streams[n].memory = 0;
+            return memory;
+        }
+    }
+    return 0;
+}
+
+/// A program takes a stream: its number, or why there is none.
 /// Safety: thread context; dsp_let_go follows.
 @export("dsp_claim")
 unsafe fn claim() -> i32 {
-    var guard = DSP.lock();
-    let d = guard.data();
-    if (d.card.ring == 0) {
+    var bytes: u32 = 0;
+    var memory: usize = 0;
+    {
+        var guard = DSP.lock();
+        let d = guard.data();
+        bytes = d.card.bytes;
+        memory = spare(mut *d);
+    }
+    if (bytes == 0) {
         return -ENODEV;
     }
-    if (d.open) {
-        return -EBUSY;
+    if (memory == 0) {
+        memory = kmalloc(bytes as usize, 0) as usize;
+        if (memory == 0) {
+            return -ENOMEM;
+        }
     }
-    d.open = true;
-    d.form = usualForm();
-    d.begun = false;
-    d.left = ENDLESS;
-    d.parts = 0;
-    return 0;
+    var rc = -EBUSY;
+    {
+        var guard = DSP.lock();
+        let d = guard.data();
+        if (d.card.bytes != bytes) {
+            rc = -ENODEV; // it went meanwhile
+        }
+        for (n in 0..STREAMS) {
+            if (rc == -EBUSY && !d.streams[n].open && !d.streams[n].running) {
+                let old = d.streams[n].memory;
+                d.streams[n] = unused();
+                d.streams[n].open = true;
+                d.streams[n].memory = memory;
+                memory = old;
+                rc = truncate<i32>(n);
+            }
+        }
+    }
+    kfree(memory as *mut void);
+    return rc;
 }
 
 /// What was written plays on.
@@ -561,104 +803,147 @@ unsafe fn claim() -> i32 {
 @callback
 unsafe fn release(vn: *mut vnode, f: *mut file) {
     let _ = vn;
-    let _ = f;
-    letGo(false);
+    letGo(truncate<u32>(streamOf(f)), false);
 }
 
-/// The program that has the card gives it back: what waits is dropped with `silence`, and otherwise plays on.
-/// Safety: thread context.
+/// The program gives its stream back: what waits is dropped with `silence`, and otherwise plays on.
+/// Safety: thread context; `n` is dsp_claim's.
 @export("dsp_let_go")
-unsafe fn letGo(silence: bool) {
-    var guard = DSP.lock();
-    let d = guard.data();
-    if (silence && d.card.ring != 0) {
-        stop(mut *d);
-    }
-    d.open = false;
-}
-
-// ---- For alsa.cee ----
-// Everything here is for the program that has the card (dsp_claim), and in frames. The samples are the program's, at a
-// rate that the card has, so that a frame of theirs is one of the ring's.
-
-/// What the card is, and how far it is.
-@repr(C)
-struct dsp_state {
-    there: bool;   // there is a card
-    running: bool; // and it plays
-    taken: bool;   // and a program has it
-    rates: u32;    // bit n: RATES[n]
-    ring: u32;     // the ring's length
-    step: u32;     // the card's step
-    waiting: u32;  // put in the ring and not played yet
-    played: u64;   // in all
-}
-
-/// Safety: `out` is writable. Any context.
-@export("dsp_look")
-unsafe fn look(out: *mut dsp_state) {
-    var guard = DSP.lock();
-    let d = guard.data();
-    if (d.card.ring == 0) {
-        out.write(dsp_state { there: false, running: false, taken: false, rates: 0, ring: 0, step: 0, waiting: 0, played: d.gone / FRAME as u64 });
-        return;
-    }
-    follow(mut *d);
-    out.write(dsp_state {
-        there: true, running: d.running, taken: d.open, rates: d.card.rates, ring: d.card.bytes / FRAME,
-        step: d.card.step / FRAME,
-        waiting: truncate<u32>(d.written.saturatingSub(d.played)) / FRAME, played: (d.gone + d.played) / FRAME as u64,
-    });
-}
-
-/// Drops what waits and prepares the card for samples of this form; 0, or an error.
-/// Safety: thread context.
-@export("dsp_shape")
-unsafe fn shape(rate: u32, channels: u32, wide: bool) -> i32 {
-    halt();
+unsafe fn letGo(n: u32, silence: bool) {
+    var memory: usize = 0;
     {
         var guard = DSP.lock();
         let d = guard.data();
-        d.form = Form { rate: rate, channels: channels, wide: wide };
-        d.parts = 0;
+        let at = n as usize;
+        if (there(borrow *d, at)) {
+            follow(mut *d);
+            if (silence) {
+                cut(mut *d, at);
+            }
+        }
+        d.streams[at].open = false;
+        d.streams[at].shaped = false;
+        memory = spare(mut *d);
     }
-    return prepare(false);
+    kfree(memory as *mut void);
 }
 
-/// Puts whole frames in the ring as far as there is room, without starting the card: how many.
-/// Safety: `from` holds `frames` of the form set last. Any context.
-@export("dsp_put")
-unsafe fn put(from: *u8, frames: u32) -> u32 {
+// ---- For alsa.cee ----
+// Everything here but dsp_look is for a program that has a stream, dsp_claim's `n`, and in frames. The samples are the
+// program's, at the card's rate, so that a frame of theirs is one of the ring's.
+
+/// What the card is, and how far a stream is.
+@repr(C)
+struct dsp_state {
+    there: bool;   // there is a card, and the stream was opened for it
+    running: bool; // and plays the stream
+    unused: u8;    // so many streams no program has
+    rates: u32;    // bit n: RATES[n]; the card's one while another stream needs it
+    ring: u32;     // the ring's length
+    step: u32;     // the card's step
+    waiting: u32;  // put in and not played yet
+    played: u64;   // in all
+}
+
+/// The rates that a stream may have.
+fn ratesFor(d: borrow Dsp, n: usize) -> u32 {
+    if (d.ready == 0 || !held(d, n)) {
+        return d.card.rates;
+    }
+    for (i in 0..11u32) {
+        if (RATES[i as usize] == d.ready) {
+            return 1u32 << i;
+        }
+    }
+    return 0;
+}
+
+/// Safety: `out` is writable; `n` is a stream's, or STREAMS for the card alone. Any context.
+@export("dsp_look")
+unsafe fn look(n: u32, out: *mut dsp_state) {
     var guard = DSP.lock();
     let d = guard.data();
-    let one = frameOf(borrow d.form);
-    if (d.card.ring == 0 || d.ready != d.form.rate) {
+    follow(mut *d);
+    var s = dsp_state { there: d.card.ring != 0, running: false, unused: 0, rates: 0, ring: 0, step: 0, waiting: 0, played: 0 };
+    for (i in 0..STREAMS) {
+        if (!d.streams[i].open && !d.streams[i].running) {
+            s.unused += 1;
+        }
+    }
+    let at = n as usize;
+    if (at < STREAMS) {
+        s.there = there(borrow *d, at);
+        s.running = d.streams[at].running;
+        s.waiting = truncate<u32>(d.streams[at].written.saturatingSub(d.streams[at].played)) / FRAME;
+        s.played = (d.streams[at].gone + d.streams[at].played) / FRAME as u64;
+    }
+    if (s.there) {
+        s.rates = ratesFor(borrow *d, at);
+        s.ring = d.card.bytes / FRAME;
+        s.step = d.card.step / FRAME;
+    }
+    out.write(s);
+}
+
+/// Drops what waits and prepares the card for samples of this form; 0, or an error: EBUSY when another program has the
+/// card play at another rate.
+/// Safety: thread context.
+@export("dsp_shape")
+unsafe fn shape(n: u32, rate: u32, channels: u32, wide: bool) -> i32 {
+    halt(n);
+    {
+        var guard = DSP.lock();
+        let d = guard.data();
+        d.streams[n as usize].form = Form { rate: rate, channels: channels, wide: wide };
+        d.streams[n as usize].parts = 0;
+    }
+    let rc = prepare(n as usize, false);
+    if (rc != 0) {
+        return rc;
+    }
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.ready == rate) {
+        return 0;
+    }
+    d.streams[n as usize].shaped = false;
+    return -EBUSY;
+}
+
+/// Puts in whole frames as far as there is room, without starting the stream: how many.
+/// Safety: `from` holds `frames` of the form set last. Any context.
+@export("dsp_put")
+unsafe fn put(n: u32, from: *u8, frames: u32) -> u32 {
+    var guard = DSP.lock();
+    let d = guard.data();
+    let at = n as usize;
+    let one = frameOf(borrow d.streams[at].form);
+    if (!there(borrow *d, at) || !d.streams[at].shaped || d.ready != d.streams[at].form.rate) {
         return 0;
     }
     follow(mut *d);
-    return truncate<u32>(take(mut *d, Slice.fromRaw(from, (frames * one) as usize))) / one;
+    return truncate<u32>(take(mut *d, at, Slice.fromRaw(from, (frames * one) as usize))) / one;
 }
 
-/// Starts the card on what waits.
+/// Starts the stream on what waits.
 /// Safety: any context.
 @export("dsp_go")
-unsafe fn go() {
+unsafe fn go(n: u32) {
     var guard = DSP.lock();
     let d = guard.data();
-    if (d.card.ring != 0 && !d.running && d.written > 0) {
-        d.running = true;
-        d.card.run(d.card.arg as *mut void, true);
+    if (there(borrow *d, n as usize)) {
+        start(mut *d, n as usize);
     }
 }
 
-/// Stops the card; what waits is dropped.
+/// Stops the stream; what waits is dropped.
 /// Safety: any context.
 @export("dsp_halt")
-unsafe fn halt() {
+unsafe fn halt(n: u32) {
     var guard = DSP.lock();
     let d = guard.data();
-    if (d.card.ring != 0) {
-        stop(mut *d);
+    if (there(borrow *d, n as usize)) {
+        cut(mut *d, n as usize);
     }
 }
 
@@ -688,34 +973,33 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
     if (len == 0) {
         return 0;
     }
+    let n = streamOf(f);
     let nonblock = io_nonblocking(file_nonblocking(f as *file));
     let all = Slice.fromRaw(buf as *u8, len);
-    let head = begin(all);
+    let head = begin(n, all);
     if (head < 0) {
         return head as i64;
     }
+    var who = Waiter { n: n };
     var from = truncate<usize>(head);
     while (from < len) {
-        var rc = prepare(nonblock);
+        var rc = prepare(n, nonblock);
         if (rc == 0 && !nonblock) {
-            rc = wait_floor_until_killable(moved(), roomy, 0 as *mut void);
+            rc = wait_floor_until_killable(moved(), roomy, borrow mut who as *mut Waiter as *mut void);
         }
         if (rc != 0) {
             return if (from != 0) truncate<i64>(from) else rc as i64;
         }
         var guard = DSP.lock();
         let d = guard.data();
-        if (d.card.ring == 0 || d.ready != cardRate(borrow *d)) {
+        if (!there(borrow *d, n) || d.ready == 0 || d.ready != cardRate(borrow *d, n)) {
             continue; // gone, or another thread chose another rate: prepare() says
         }
         follow(mut *d);
-        let n = take(mut *d, all[from..]);
-        from += n;
-        if (!d.running && d.written > 0) {
-            d.running = true;
-            d.card.run(d.card.arg as *mut void, true);
-        }
-        if (n == 0 && nonblock) {
+        let took = take(mut *d, n, all[from..]);
+        from += took;
+        start(mut *d, n);
+        if (took == 0 && nonblock) {
             return if (from != 0) truncate<i64>(from) else -EAGAIN as i64;
         }
     }
@@ -726,14 +1010,14 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
 @callback
 unsafe fn ready(vn: *mut vnode, f: *mut file) -> u32 {
     let _ = vn;
-    let _ = f;
+    let n = streamOf(f);
     var guard = DSP.lock();
     let d = guard.data();
-    if (d.card.ring == 0) {
+    if (!there(borrow *d, n)) {
         return COSMO_IO_WRITABLE | COSMO_IO_ERROR; // ENODEV at once
     }
     follow(mut *d);
-    return if (room(borrow *d) >= d.card.step) COSMO_IO_WRITABLE else 0;
+    return if (room(borrow *d, n) >= d.card.step) COSMO_IO_WRITABLE else 0;
 }
 
 /// Safety: the ops table's.
@@ -768,37 +1052,37 @@ const AFMT_S16_LE: u32 = 0x10;
 const OSS_VERSION: u32 = 0x030801;
 
 /// A request that takes a number and gives back what it came to; null for one that is not such.
-fn answer(req: u32, given: u32) -> u32? {
+fn answer(n: usize, req: u32, given: u32) -> u32? {
     var guard = DSP.lock();
     let d = guard.data();
     match (req) {
         DSP_SPEED => {
             let asked = if (given < RATE_LEAST) RATE_LEAST else given;
-            d.form.rate = if (asked > RATE_MOST) RATE_MOST else asked;
-            return d.form.rate;
+            d.streams[n].form.rate = if (asked > RATE_MOST) RATE_MOST else asked;
+            return d.streams[n].form.rate;
         }
         DSP_STEREO => {
-            d.form.channels = if (given == 0) 1 else 2;
-            d.parts = 0;
-            return d.form.channels - 1;
+            d.streams[n].form.channels = if (given == 0) 1 else 2;
+            d.streams[n].parts = 0;
+            return d.streams[n].form.channels - 1;
         }
         DSP_CHANNELS => {
-            d.form.channels = if (given == 1) 1 else 2;
-            d.parts = 0;
-            return d.form.channels;
+            d.streams[n].form.channels = if (given == 1) 1 else 2;
+            d.streams[n].parts = 0;
+            return d.streams[n].form.channels;
         }
         DSP_SETFMT => {
             if (given != 0) { // 0 only asks
-                d.form.wide = given != AFMT_U8;
-                d.parts = 0;
+                d.streams[n].form.wide = given != AFMT_U8;
+                d.streams[n].parts = 0;
             }
-            return if (d.form.wide) AFMT_S16_LE else AFMT_U8;
+            return if (d.streams[n].form.wide) AFMT_S16_LE else AFMT_U8;
         }
         DSP_GETFMTS => { return AFMT_U8 | AFMT_S16_LE; }
-        DSP_GETBLKSIZE => { return asWritten(borrow *d, d.card.step); }
+        DSP_GETBLKSIZE => { return asWritten(borrow *d, n, d.card.step); }
         DSP_GETODELAY => {
-            let waiting = truncate<u32>(d.written.saturatingSub(d.played));
-            return asWritten(borrow *d, waiting);
+            let waiting = truncate<u32>(d.streams[n].written.saturatingSub(d.streams[n].played));
+            return asWritten(borrow *d, n, waiting);
         }
         DSP_SETFRAGMENT | DSP_SETTRIGGER => { return given; }
         DSP_GETCAPS => { return 0; }
@@ -811,17 +1095,19 @@ fn answer(req: u32, given: u32) -> u32? {
 @callback
 unsafe fn ioctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
     let _ = vn;
+    let n = streamOf(f);
+    var who = Waiter { n: n };
     match (req) {
         DSP_RESET => {
             var guard = DSP.lock();
             let d = guard.data();
-            d.parts = 0;
-            if (d.running) {
-                stop(mut *d);
+            d.streams[n].parts = 0;
+            if (there(borrow *d, n)) {
+                cut(mut *d, n);
             }
             return 0;
         }
-        DSP_SYNC => { return wait_floor_until_killable(moved(), played, 0 as *mut void) as i64; }
+        DSP_SYNC => { return wait_floor_until_killable(moved(), played, borrow mut who as *mut Waiter as *mut void) as i64; }
         DSP_POST => { return 0; }
         DSP_NONBLOCK => {
             let _ = file_set_nonblock(f, 1);
@@ -833,9 +1119,9 @@ unsafe fn ioctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
                 var guard = DSP.lock();
                 let d = guard.data();
                 follow(mut *d);
-                let step = asWritten(borrow *d, d.card.step);
+                let step = asWritten(borrow *d, n, d.card.step);
                 if (step != 0) {
-                    let free = asWritten(borrow *d, room(borrow *d));
+                    let free = asWritten(borrow *d, n, room(borrow *d, n));
                     info = [free / step, d.card.bytes / d.card.step - 1, step, free];
                 }
             }
@@ -847,7 +1133,7 @@ unsafe fn ioctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
     if ((req & 0x40000000) != 0 && copy_from_user(borrow mut v as *mut u32 as *mut void, arg, 4) != 0) {
         return -EFAULT as i64;
     }
-    let said = answer(req, v) ?? { return -ENOTTY as i64; };
+    let said = answer(n, req, v) ?? { return -ENOTTY as i64; };
     if ((req & 0x80000000) == 0) {
         return 0;
     }

@@ -76,20 +76,20 @@ extern "C" {
     struct dsp_state;
     /// Card, below, is this struct.
     @cvalue(
-        "sizeof(struct dsp_state) == 32 && offsetof(struct dsp_state, running) == 1 && offsetof(struct dsp_state, taken) == 2 && offsetof(struct dsp_state, rates) == 4 && offsetof(struct dsp_state, waiting) == 16 && offsetof(struct dsp_state, played) == 24",
+        "sizeof(struct dsp_state) == 32 && offsetof(struct dsp_state, running) == 1 && offsetof(struct dsp_state, unused) == 2 && offsetof(struct dsp_state, rates) == 4 && offsetof(struct dsp_state, waiting) == 16 && offsetof(struct dsp_state, played) == 24",
     )
     const CARD_FITS: bool = true;
     fn dsp_claim() -> i32;
-    fn dsp_let_go(silence: bool);
+    fn dsp_let_go(n: u32, silence: bool);
     @effects()
-    fn dsp_look(out: *mut dsp_state);
-    fn dsp_shape(rate: u32, channels: u32, wide: bool) -> i32;
+    fn dsp_look(n: u32, out: *mut dsp_state);
+    fn dsp_shape(n: u32, rate: u32, channels: u32, wide: bool) -> i32;
     @effects()
-    fn dsp_put(from: *u8, frames: u32) -> u32;
+    fn dsp_put(n: u32, from: *u8, frames: u32) -> u32;
     @effects()
-    fn dsp_go();
+    fn dsp_go(n: u32);
     @effects()
-    fn dsp_halt();
+    fn dsp_halt(n: u32);
     @effects()
     fn dsp_loudness(gain: u32);
     fn dsp_queue() -> *mut waitqueue;
@@ -100,7 +100,7 @@ extern "C" {
 struct Card {
     there: bool;
     running: bool;
-    taken: bool;
+    unused: u8;
     rates: u32;
     ring: u32;
     step: u32;
@@ -110,10 +110,10 @@ struct Card {
 
 /// What the card is and how far it is.
 /// Safety: none: dsp_look writes the whole of it, in any context.
-fn cardNow() -> Card {
-    var c = Card { there: false, running: false, taken: false, rates: 0, ring: 0, step: 0, waiting: 0, played: 0 };
+fn cardNow(n: usize) -> Card {
+    var c = Card { there: false, running: false, unused: 0, rates: 0, ring: 0, step: 0, waiting: 0, played: 0 };
     unsafe {
-        dsp_look(borrow mut c as *mut Card as *mut dsp_state);
+        dsp_look(truncate<u32>(n), borrow mut c as *mut Card as *mut dsp_state);
     }
     return c;
 }
@@ -352,6 +352,7 @@ const DRAINING: u32 = 5;
 const DISCONNECTED: u32 = 8;
 
 struct Pcm {
+    n: usize; // dsp.cee's number of the stream
     state: u32;
     wide: bool;
     channels: u32;
@@ -372,13 +373,21 @@ struct Pcm {
 }
 
 @constant
-fn unset() -> Pcm => Pcm {
-    state: OPEN, wide: true, channels: 2, rate: 0, period: 0, buffer: 0, least: 1, startAt: 1, stopAt: 0, stamps: 0,
+fn unset(n: usize) -> Pcm => Pcm {
+    n: n, state: OPEN, wide: true, channels: 2, rate: 0, period: 0, buffer: 0, least: 1, startAt: 1, stopAt: 0, stamps: 0,
     appl: 0, hw: 0, origin: 0, started: 0, mostFree: 0, memory: 0,
 };
 
 /// Taken before dsp.cee's lock, never inside it.
-static PCM: IrqSpinLock<Pcm> = IrqSpinLock<Pcm>.constant("alsa\0".ptr as *CChar, unset());
+static PCM: IrqSpinLock<[Pcm; 8]> = IrqSpinLock<[Pcm; 8]>.constant(
+    "alsa\0".ptr as *CChar, [unset(0), unset(1), unset(2), unset(3), unset(4), unset(5), unset(6), unset(7)],
+);
+/// dsp.cee's STREAMS, and the number that asks it of the card alone.
+const STREAMS: usize = 8;
+
+/// The stream of an open file of the device that plays.
+/// Safety: `f` is such a file.
+unsafe fn streamOf(f: *mut file) -> usize => Ptr.toBorrow(f as *file).priv as usize - 1;
 
 /// One at a time sets the device up or prepares it, since the card is prepared outside PCM's lock: the form that the card
 /// was set to stays the one that PCM says. Taken before PCM's lock and dsp.cee's.
@@ -390,7 +399,7 @@ fn freeIn(p: borrow Pcm) -> u64 => (p.buffer as u64).saturatingSub(p.appl.satura
 /// card that is gone. ALSA's programs ask often enough that nothing else has to notice it.
 /// Safety: none: dsp.cee's functions may be called at any time.
 fn follow(p: borrow mut Pcm) {
-    let d = cardNow();
+    let d = cardNow(p.n);
     if (!d.there) {
         p.state = DISCONNECTED;
         return;
@@ -409,7 +418,7 @@ fn follow(p: borrow mut Pcm) {
         }
     } else if (free >= p.stopAt) {
         unsafe {
-            dsp_halt();
+            dsp_halt(truncate<u32>(p.n));
         }
         p.state = XRUN;
     }
@@ -430,11 +439,12 @@ unsafe fn stampFor(kind: u32) -> u64 => if (kind == 0) clock_realtime_ns() else 
 unsafe fn start(p: borrow mut Pcm) {
     p.state = RUNNING;
     p.started = stampFor(p.stamps);
-    dsp_go();
+    dsp_go(truncate<u32>(p.n));
 }
 
 /// What a writer waits for.
 struct Wanted {
+    stream: usize;
     free: u64;
 }
 
@@ -442,20 +452,21 @@ struct Wanted {
 /// Safety: wait_event's condition; `arg` is a Wanted.
 @callback
 unsafe fn roomy(arg: *mut void) -> bool {
+    let stream = Ptr.toBorrow(arg as *Wanted).stream;
     let want = Ptr.toBorrow(arg as *Wanted).free;
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     follow(mut *p);
     return (p.state != PREPARED && p.state != RUNNING) || freeIn(borrow *p) >= want;
 }
 
 /// Everything is played, or waiting is of no use.
-/// Safety: wait_event's condition.
+/// Safety: wait_event's condition; `arg` is a Wanted.
 @callback
 unsafe fn drained(arg: *mut void) -> bool {
-    let _ = arg;
+    let stream = Ptr.toBorrow(arg as *Wanted).stream;
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     follow(mut *p);
     return p.state != DRAINING;
 }
@@ -464,17 +475,17 @@ const CHUNK: usize = 1024;
 
 /// The program's frames, from its memory: how many were taken, or an error when none was.
 /// Safety: thread context.
-unsafe fn writeFrames(nonblock: bool, user: u64, frames: u64) -> i64 {
+unsafe fn writeFrames(stream: usize, nonblock: bool, user: u64, frames: u64) -> i64 {
     var buffer: [u8; 1024] = [0; 1024];
     var done: u64 = 0;
     var rc: i32 = 0;
     while (done < frames) {
         var n: u64 = 0;
         var one: u64 = 0;
-        var want = Wanted { free: 1 };
+        var want = Wanted { stream: stream, free: 1 };
         {
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             follow(mut *p);
             rc = if (p.state == DRAINING) -EBADFD else usable(borrow *p);
             if (rc != 0) {
@@ -505,13 +516,13 @@ unsafe fn writeFrames(nonblock: bool, user: u64, frames: u64) -> i64 {
             break;
         }
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         if ((p.state != PREPARED && p.state != RUNNING) || one != (p.channels * (if (p.wide) 2 else 1)) as u64 ||
             freeIn(borrow *p) < n) {
             continue; // another thread was here meanwhile
         }
-        let took = dsp_put(borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64;
+        let took = dsp_put(truncate<u32>(stream), borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64;
         if (took == 0) {
             rc = -EIO; // the card has less room than was promised
             break;
@@ -519,7 +530,7 @@ unsafe fn writeFrames(nonblock: bool, user: u64, frames: u64) -> i64 {
         p.appl += took;
         done += took;
         if (p.state == RUNNING) {
-            dsp_go(); // it may have run dry, where that does not stop the program's stream
+            dsp_go(truncate<u32>(stream)); // it may have run dry, where that does not stop the program's stream
         } else if (p.appl - p.hw >= p.startAt) {
             start(mut *p);
         }
@@ -530,7 +541,7 @@ unsafe fn writeFrames(nonblock: bool, user: u64, frames: u64) -> i64 {
 /// The program says that its frames up to `upto` are in the memory that it maps. Those that the card has room for are
 /// taken; a program that takes frames back is told, by the count, that they are gone.
 /// Safety: thread context.
-unsafe fn takeFrames(upto: u64) -> i32 {
+unsafe fn takeFrames(stream: usize, upto: u64) -> i32 {
     var buffer: [u8; 1024] = [0; 1024];
     while (true) {
         var n: u64 = 0;
@@ -540,7 +551,7 @@ unsafe fn takeFrames(upto: u64) -> i32 {
         var vn = 0 as *mut vnode;
         {
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             follow(mut *p);
             vn = p.memory as *mut vnode;
             if (vn.isNull() || (p.state != PREPARED && p.state != RUNNING) || upto <= p.appl) {
@@ -564,17 +575,17 @@ unsafe fn takeFrames(upto: u64) -> i32 {
             return -EIO;
         }
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         if (p.memory != vn as usize || p.appl != appl || (p.state != PREPARED && p.state != RUNNING)) {
             continue; // another thread was here meanwhile
         }
-        if (dsp_put(borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64 != n) {
+        if (dsp_put(truncate<u32>(stream), borrow buffer as *[u8; 1024] as *u8, truncate<u32>(n)) as u64 != n) {
             return -EIO; // the card has less room than was promised
         }
         p.appl += n;
         if (p.state == RUNNING) {
-            dsp_go();
+            dsp_go(truncate<u32>(stream));
         }
     }
     return 0;
@@ -583,20 +594,20 @@ unsafe fn takeFrames(upto: u64) -> i32 {
 /// Drops what waits.
 /// Safety: under the lock.
 unsafe fn cut(p: borrow mut Pcm, to: u32) {
-    dsp_halt();
+    dsp_halt(truncate<u32>(p.n));
     p.state = to;
 }
 
 /// The counts begin anew, and the card is set to what HW_PARAMS chose. Until it is, nothing can be written or started.
 /// Safety: thread context.
-unsafe fn prepare() -> i32 {
+unsafe fn prepare(stream: usize) -> i32 {
     let setting = SETTING.lock();
     var rate: u32 = 0;
     var channels: u32 = 0;
     var wide = false;
     {
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         if (p.state == OPEN) {
             return -EBADFD;
@@ -612,14 +623,14 @@ unsafe fn prepare() -> i32 {
         channels = p.channels;
         wide = p.wide;
     }
-    let rc = dsp_shape(rate, channels, wide);
+    let rc = dsp_shape(truncate<u32>(stream), rate, channels, wide);
     if (rc != 0) {
         return rc;
     }
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     if (p.state == SETUP) {
-        let d = cardNow();
+        let d = cardNow(stream);
         p.origin = d.played;
         p.appl = 0;
         p.hw = 0;
@@ -631,10 +642,10 @@ unsafe fn prepare() -> i32 {
 
 /// Plays what waits to its end.
 /// Safety: thread context.
-unsafe fn drain(nonblock: bool) -> i32 {
+unsafe fn drain(stream: usize, nonblock: bool) -> i32 {
     {
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         match (p.state) {
             OPEN => { return -EBADFD; }
@@ -662,18 +673,20 @@ unsafe fn drain(nonblock: bool) -> i32 {
     if (nonblock) {
         return -EAGAIN;
     }
-    let rc = wait_floor_until_killable(dsp_queue(), drained, 0 as *mut void);
+    var want = Wanted { stream: stream, free: 0 };
+    let rc = wait_floor_until_killable(dsp_queue(), drained, borrow mut want as *mut Wanted as *mut void);
     if (rc != 0) {
         return rc;
     }
     var guard = PCM.lock();
-    return if (guard.data().state == DISCONNECTED) -ENODEV else 0;
+    let p = borrow guard.data()[stream];
+    return if (p.state == DISCONNECTED) -ENODEV else 0;
 }
 
 /// HW_PARAMS: one setting out of the program's table, which the table then says.
 /// Safety: thread context.
-unsafe fn setHardware(t: borrow mut [u32; 152]) -> i32 {
-    let d = cardNow();
+unsafe fn setHardware(stream: usize, t: borrow mut [u32; 152]) -> i32 {
+    let d = cardNow(stream);
     if (!d.there) {
         return -ENODEV;
     }
@@ -689,7 +702,7 @@ unsafe fn setHardware(t: borrow mut [u32; 152]) -> i32 {
         }
     }
     if (rc == 0) {
-        rc = take(borrow *t, mut memory);
+        rc = take(stream, borrow *t, mut memory);
     }
     // What `take` left here: the memory of an earlier set-up, which a mapping of it keeps, or the new one after an error.
     if (!memory.isNull()) {
@@ -702,15 +715,15 @@ fn pagesFor(bytes: u32) -> u64 => (bytes as u64 + 4095) & 0xfffffffffffff000;
 
 /// The card's new setting, and its memory for the old one in `memory`.
 /// Safety: thread context.
-unsafe fn take(t: borrow [u32; 152], memory: borrow mut *mut vnode) -> i32 {
+unsafe fn take(stream: usize, t: borrow [u32; 152], memory: borrow mut *mut vnode) -> i32 {
     let setting = SETTING.lock();
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     follow(mut *p);
     if (p.state != OPEN && p.state != SETUP && p.state != PREPARED) {
         return if (p.state == DISCONNECTED) -ENODEV else -EBADFD;
     }
-    dsp_halt();
+    dsp_halt(truncate<u32>(stream));
     let old = p.memory;
     p.memory = *memory as usize;
     *memory = old as *mut vnode;
@@ -783,16 +796,18 @@ fn name(out: SliceMut<u8>, at: usize, text: StringView) {
     }
 }
 
-/// struct snd_pcm_info, for the card's only device.
+/// struct snd_pcm_info, for one of the streams of the card's only device.
 /// Safety: `at` is the caller's address.
-unsafe fn pcmInfo(at: u64) -> i64 {
+unsafe fn pcmInfo(stream: usize, at: u64) -> i64 {
     var t: [u32; 72] = [0; 72];
     let bytes = SliceMut.fromRaw(borrow mut t as *mut [u32; 72] as *mut u8, 288);
     name(bytes, 16, "cosmo");
     name(bytes, 80, "Analogue output");
     name(bytes, 160, "subdevice #0");
-    t[50] = 1; // one subdevice, and how many of them are free
-    t[51] = if (cardNow().taken) 0 else 1;
+    bytes[171] = bytes[171] + truncate<u8>(stream);
+    t[1] = truncate<u32>(stream);
+    t[50] = truncate<u32>(STREAMS); // subdevices, and how many of them are free
+    t[51] = cardNow(STREAMS).unused as u32;
     return give(at, borrow t as *[u32; 72] as *void, 288);
 }
 
@@ -810,12 +825,12 @@ fn seconds(out: SliceMut<u32>, at: usize, ns: u64) {
 
 /// struct snd_pcm_status.
 /// Safety: `at` is the caller's address.
-unsafe fn status(at: u64) -> i64 {
+unsafe fn status(stream: usize, at: u64) -> i64 {
     var t: [u32; 38] = [0; 38];
     {
         let words = SliceMut.fromRaw(borrow mut t as *mut [u32; 38] as *mut u32, 38);
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         words[0] = p.state;
         seconds(words, 2, p.started);
@@ -838,13 +853,13 @@ const SYNC_AVAIL_MIN: u32 = 4;
 /// struct snd_pcm_sync_ptr: what a program asks that has no mapping of the counts. How many frames are written is the
 /// program's to say where it maps them, and this file's otherwise.
 /// Safety: `at` is the caller's address.
-unsafe fn syncPointers(at: u64) -> i64 {
+unsafe fn syncPointers(stream: usize, at: u64) -> i64 {
     var t: [u32; 34] = [0; 34];
     if (copy_from_user(borrow mut t as *mut [u32; 34] as *mut void, at, 136) != 0) {
         return -EFAULT as i64;
     }
     if ((t[0] & SYNC_APPL) == 0) {
-        let rc = takeFrames(t[18] as u64 | (t[19] as u64) << 32);
+        let rc = takeFrames(stream, t[18] as u64 | (t[19] as u64) << 32);
         if (rc != 0) {
             return rc as i64;
         }
@@ -852,7 +867,7 @@ unsafe fn syncPointers(at: u64) -> i64 {
     {
         let words = SliceMut.fromRaw(borrow mut t as *mut [u32; 34] as *mut u32, 34);
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         follow(mut *p);
         let rc = usable(borrow *p);
         if ((words[0] & SYNC_HWSYNC) != 0 && rc != 0 && p.state != SETUP) {
@@ -876,7 +891,7 @@ unsafe fn syncPointers(at: u64) -> i64 {
 
 /// struct snd_pcm_sw_params.
 /// Safety: `at` is the caller's address.
-unsafe fn setSoftware(at: u64) -> i64 {
+unsafe fn setSoftware(stream: usize, at: u64) -> i64 {
     var t: [u32; 34] = [0; 34];
     if (copy_from_user(borrow mut t as *mut [u32; 34] as *mut void, at, 136) != 0) {
         return -EFAULT as i64;
@@ -889,7 +904,7 @@ unsafe fn setSoftware(at: u64) -> i64 {
             return -EINVAL as i64;
         }
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         if (p.state == OPEN) {
             return -EBADFD as i64;
         }
@@ -911,11 +926,12 @@ unsafe fn setSoftware(at: u64) -> i64 {
 @callback
 unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
     let _ = vn;
+    let stream = streamOf(f);
     let nonblock = io_nonblocking(file_nonblocking(f as *file));
     match (req) {
         PCM_PVERSION => { return giveWord(arg, PCM_VERSION); }
         PCM_USER_PVERSION | PCM_TSTAMP => { return 0; }
-        PCM_INFO => { return pcmInfo(arg); }
+        PCM_INFO => { return pcmInfo(stream, arg); }
         PCM_TTSTAMP => {
             var kind: u32 = 0;
             if (copy_from_user(borrow mut kind as *mut u32 as *mut void, arg, 4) != 0) {
@@ -925,7 +941,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
                 return -EINVAL as i64;
             }
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             p.stamps = kind;
             return 0;
         }
@@ -936,16 +952,16 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             }
             var rc: i32 = 0;
             if (req == PCM_HW_PARAMS) {
-                rc = setHardware(mut t);
+                rc = setHardware(stream, mut t);
             } else {
-                let d = cardNow();
+                let d = cardNow(stream);
                 rc = if (d.there) narrow(mut t, d.rates, d.ring, d.step, false) else -ENODEV;
             }
             return if (rc != 0) rc as i64 else give(arg, borrow t as *[u32; 152] as *void, HW_BYTES);
         }
         PCM_HW_FREE => {
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             follow(mut *p);
             if (p.state != SETUP && p.state != PREPARED) {
                 return if (p.state == DISCONNECTED) 0 else -EBADFD as i64;
@@ -953,14 +969,14 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             cut(mut *p, OPEN);
             return 0;
         }
-        PCM_SW_PARAMS => { return setSoftware(arg); }
-        PCM_STATUS | PCM_STATUS_EXT => { return status(arg); }
-        PCM_SYNC_PTR => { return syncPointers(arg); }
+        PCM_SW_PARAMS => { return setSoftware(stream, arg); }
+        PCM_STATUS | PCM_STATUS_EXT => { return status(stream, arg); }
+        PCM_SYNC_PTR => { return syncPointers(stream, arg); }
         PCM_DELAY | PCM_HWSYNC => {
             var waiting: u64 = 0;
             {
                 var guard = PCM.lock();
-                let p = guard.data();
+                let p = borrow mut guard.data()[stream];
                 follow(mut *p);
                 let rc = usable(borrow *p);
                 if (rc != 0) {
@@ -977,7 +993,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             }
             {
                 var guard = PCM.lock();
-                let p = guard.data();
+                let p = borrow mut guard.data()[stream];
                 if (p.state == OPEN || t[0] >= p.channels) {
                     return if (p.state == OPEN) -EBADFD as i64 else -EINVAL as i64;
                 }
@@ -986,16 +1002,16 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             }
             return give(arg, borrow t as *[u32; 6] as *void, 24);
         }
-        PCM_PREPARE => { return prepare() as i64; }
+        PCM_PREPARE => { return prepare(stream) as i64; }
         PCM_RESET => {
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             follow(mut *p);
             return usable(borrow *p) as i64;
         }
         PCM_START => {
             var guard = PCM.lock();
-            let p = guard.data();
+            let p = borrow mut guard.data()[stream];
             follow(mut *p);
             if (p.state != PREPARED) {
                 return if (p.state == DISCONNECTED) -ENODEV as i64 else -EBADFD as i64;
@@ -1009,7 +1025,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
         PCM_DROP | PCM_XRUN => {
             {
                 var guard = PCM.lock();
-                let p = guard.data();
+                let p = borrow mut guard.data()[stream];
                 follow(mut *p);
                 if (p.state == OPEN || p.state == DISCONNECTED) {
                     return if (p.state == OPEN) -EBADFD as i64 else -ENODEV as i64;
@@ -1022,7 +1038,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             let _ = waitqueue_wake_all(dsp_queue());
             return 0;
         }
-        PCM_DRAIN => { return drain(nonblock) as i64; }
+        PCM_DRAIN => { return drain(stream, nonblock) as i64; }
         PCM_REWIND | PCM_FORWARD => { return give(arg, borrow 0u64 as *u64 as *void, 8); } // none taken back, none skipped
         PCM_PAUSE | PCM_RESUME => { return -ENOSYS as i64; }
         PCM_WRITEI => {
@@ -1030,7 +1046,7 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
             if (copy_from_user(borrow mut t as *mut [u64; 3] as *mut void, arg, 24) != 0) {
                 return -EFAULT as i64;
             }
-            let rc = writeFrames(nonblock, t[1], t[2]);
+            let rc = writeFrames(stream, nonblock, t[1], t[2]);
             let bad = give(arg, borrow rc as *i64 as *void, 8);
             return if (rc < 0) rc else bad;
         }
@@ -1042,14 +1058,17 @@ unsafe fn pcmIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
 @callback
 unsafe fn pcmOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = vn;
-    let _ = f;
     let rc = dsp_claim();
-    if (rc == 0) {
-        var guard = PCM.lock();
-        let p = guard.data();
-        *p = unset(); // whose memory pcmRelease has given back
+    if (rc < 0) {
+        return rc;
     }
-    return rc;
+    let stream = truncate<u32>(rc) as usize;
+    let file = Ptr.toBorrowMut(f);
+    file.priv = (stream + 1) as *mut void;
+    var guard = PCM.lock();
+    let p = borrow mut guard.data()[stream];
+    *p = unset(stream); // whose memory pcmRelease has given back
+    return 0;
 }
 
 /// What was not played yet is dropped: a program that wants it heard asks for DRAIN.
@@ -1057,18 +1076,18 @@ unsafe fn pcmOpen(vn: *mut vnode, f: *mut file) -> i32 {
 @callback
 unsafe fn pcmRelease(vn: *mut vnode, f: *mut file) {
     let _ = vn;
-    let _ = f;
+    let stream = streamOf(f);
     var old = 0 as *mut vnode;
     {
         var guard = PCM.lock();
-        let p = guard.data();
+        let p = borrow mut guard.data()[stream];
         old = p.memory as *mut vnode;
         p.memory = 0;
     }
     if (!old.isNull()) {
         vnode_put(old);
     }
-    dsp_let_go(true);
+    dsp_let_go(truncate<u32>(stream), true);
 }
 
 /// What a mapping of the device shows: the program's frames, once HW_PARAMS chose that it maps them. The two pages of
@@ -1077,9 +1096,9 @@ unsafe fn pcmRelease(vn: *mut vnode, f: *mut file) {
 @callback
 unsafe fn pcmMemory(vn: *mut vnode, f: *mut file, off: u64, len: u64, out: *mut *mut vnode) -> i32 {
     let _ = vn;
-    let _ = f;
+    let stream = streamOf(f);
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     if (p.state == OPEN || p.memory == 0) {
         return if (off >= 0x80000000) -ENXIO else if (p.state == OPEN) -EBADFD else -EINVAL;
     }
@@ -1105,9 +1124,9 @@ unsafe fn pcmWrite(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usiz
 @callback
 unsafe fn pcmReady(vn: *mut vnode, f: *mut file) -> u32 {
     let _ = vn;
-    let _ = f;
+    let stream = streamOf(f);
     var guard = PCM.lock();
-    let p = guard.data();
+    let p = borrow mut guard.data()[stream];
     follow(mut *p);
     if (p.state == DRAINING) {
         return 0;
@@ -1314,7 +1333,8 @@ unsafe fn controlIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 
     }
     return match (req) {
         CTL_PREFER | CTL_SUBSCRIBE => 0, // nothing changes but by a program's own hand: there is nothing to tell
-        CTL_PCM_INFO => if (t[0] != 0 || t[1] != 0 || t[2] != 0) -ENXIO as i64 else pcmInfo(arg),
+        CTL_PCM_INFO => if (t[0] != 0 || t[1] as usize >= STREAMS || t[2] != 0) -ENXIO as i64
+            else pcmInfo(t[1] as usize, arg),
         CTL_PCM_NEXT => giveWord(arg, if (t[0] == 0xffffffff) 0 else 0xffffffff), // device 0, and after it none
         _ => giveWord(arg, 0xffffffff),
     };
@@ -1325,7 +1345,7 @@ unsafe fn controlIoctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 
 unsafe fn controlOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = vn;
     let _ = f;
-    let d = cardNow();
+    let d = cardNow(STREAMS);
     return if (d.there) 0 else -ENODEV;
 }
 

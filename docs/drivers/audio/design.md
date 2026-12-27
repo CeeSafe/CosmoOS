@@ -5,7 +5,7 @@ come out of the machine's sound card. Three pieces do it, all in CeeSafe:
 
 | Piece | Where | What it knows |
 |---|---|---|
-| `dsp.cee` | `kernel-services/audio/`, in the kernel | `/dev/dsp`, what programs write and in which form, the ring's contents |
+| `dsp.cee` | `kernel-services/audio/`, in the kernel | `/dev/dsp`, what programs write and in which form, the sum of what they play, the ring |
 | `alsa.cee` | beside it | `/dev/snd`: the same card for programs that ask in ALSA's way |
 | `hda.cee` | `drivers/audio/`, the module `hda` | Intel High Definition Audio, the sound of nearly every PC since 2005 |
 
@@ -34,7 +34,7 @@ A Linux program uses the Open Sound System's requests (`ffmpeg -f oss`,
 | What | How it ends |
 |---|---|
 | no card | open: `ENODEV` |
-| another program has it open | open: `EBUSY`. One program at a time; there is no mixer |
+| eight programs play already | open: `EBUSY` |
 | the card goes away meanwhile | write: `ENODEV` |
 | a WAV file of other samples (24 bits, six channels, compressed), or whose header is cut | write: `EINVAL` |
 | a read | `EINVAL`: nothing is recorded |
@@ -87,10 +87,11 @@ devices:
   waits in the ring keeps its own. A volume lasts until the machine is
   restarted.
 
-The card has one program at a time, whichever way it asks: the other is told
-`EBUSY`. Not there: `dmix`, alsa-lib's own mixer, which changes frames
-that it said were written and so needs the card's ring itself; a pause; going
-back over what was written; recording.
+A program of ALSA's and one of `/dev/dsp` play beside each other; to ALSA the
+device has eight subdevices, and an open takes a free one. Not there: `dmix`,
+alsa-lib's own mixer, which changes frames that it said were written and so
+needs the card's ring itself, and which nothing needs here; a pause; going back
+over what was written; recording.
 
 ## The ring
 
@@ -99,16 +100,27 @@ round, always 16-bit stereo, with three functions: `prepare(rate)`, which may
 sleep, and `run(on)` and `place()`, which may not. The card's interrupt calls
 `dsp_moved` after each step.
 
-- What the program writes is put behind what already waits, in the card's
-  form: 8 bits widened, one channel on both sides. A rate that the card has not
-  is brought to 48000 Hz on straight lines between the program's samples.
+- Up to eight programs play at once. Each has a **stream**: memory as long as
+  the ring, in which its frames wait in the card's form: 8 bits widened, one
+  channel on both sides. A rate that the card has not is brought to 48000 Hz on
+  straight lines between the program's samples.
+- While a stream runs its frames are in the ring too, and each frame of the ring
+  is the sum of the streams that have one at that place, held to 16 bits. The
+  sum is always made anew from the streams' memory, so a stream that is dropped
+  leaves the others as they would have been without it.
+- A stream that starts while the card plays joins a quarter of a step after the
+  card's place (5 ms at 48000 Hz), since the card may have read ahead. One that
+  is dropped is still heard for as long.
+- The card has one rate. The first program chooses it. While another needs the
+  card as it is, `/dev/dsp` converts to it, and ALSA is offered no other, so
+  that alsa-lib converts.
 - What the card has played is made silence before anything else is done, so a
   program that is late gives silence and never the last second again.
 - One step stays free, so that what the card has read ahead is not written
   over.
-- When everything is played the card is stopped, and the next write starts it
+- When every stream is played the card is stopped, and the next write starts it
   from the ring's beginning.
-- Another rate waits until what was written at the old one is played.
+- Another rate waits until what the program wrote at the old one is played.
 
 One spin lock (`DSP`) covers all of it, and is held over `run` and `place`. A
 mutex (`PREPARE`) is held over `prepare` and over a change of the card:
@@ -146,7 +158,7 @@ stop at remove keeps its memory (`device_retain_dma`).
 
 ## What it does not do
 
-Recording; HDMI and S/PDIF; several programs at once; muting the speakers when
+Recording; HDMI and S/PDIF; muting the speakers when
 headphones are plugged in; power saving; the settings that particular computers
 need beyond what their codec says; a volume that is kept; USB sound cards.
 Backlog DRV-39.
