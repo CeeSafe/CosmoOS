@@ -235,6 +235,8 @@ struct tcp_pcb {
                 uint32_t max_sndwnd;                /* the largest window the peer has offered (N29) */
     struct netbuf sndbuf;                           /* byte ring, 64 KiB to 4 MiB (tcp_ring.cee) */
     uint32_t snd_most, rcv_most; uint8_t snd_scale, rcv_scale; bool scale_ok, sack_ok;
+    bool ts_ok; uint32_t ts_off, ts_recent, last_ack; uint64_t ts_recent_ns;   /* timestamps (RFC 7323) */
+    uint32_t undo_cwnd, undo_ssthresh, undo_stamp;  /* the window before something was sent again */
     /* receive */ uint32_t rcv_nxt, rcv_wnd, irs; struct netbuf rcvbuf;   /* the same */
     /* congestion */ uint32_t cwnd, ssthresh; unsigned dupacks; struct tcp_loss loss;   /* tcp_ranges.cee */
     /* RTO */ uint64_t srtt_ns, rttvar_ns, rto_ns; uint32_t rtt_seq; uint64_t rtt_start_ns;
@@ -254,8 +256,8 @@ struct tcp_pcb {
 Segments in: `tcp_input(nif, m, ip4, ip6)` looks up the pcb (exact 4-tuple, else
 a LISTEN pcb on the local port), validates the checksum and sequence
 window, and runs the state machine of RFC 793 section 3.9 with these
-simplifications: three SYN options (the MSS, a window scale, selective
-acknowledgement permitted), reassembly in the receive buffer (data
+simplifications: four SYN options (the MSS, a window scale, selective
+acknowledgement permitted, timestamps), reassembly in the receive buffer (data
 beyond a hole is kept and delivered when the hole is filled; each such
 segment earns an immediate duplicate ACK), RST on segments to closed ports, RFC 5961 challenge ACKs for
 blind resets, SYNs and out-of-range ACKs, ACK
@@ -718,9 +720,32 @@ its size now.
 **Window scaling** (RFC 7323). A SYN offers a scale of 7, 4 MiB in 15 bits,
 and a SYN-ACK agrees to what the SYN offered; the SYN cache keeps the
 peer's. Without the option on both sides windows are the header's, and the
-receive ring does not grow. A window in a SYN is never scaled. No timestamp
-option: with 4 MiB windows a sequence number comes round again after 1,024
-of them.
+receive ring does not grow. A window in a SYN is never scaled.
+
+**Timestamps** (RFC 7323). A SYN offers them, a SYN-ACK agrees when the SYN
+did, and then every segment but a reset carries this end's clock and the
+peer's last word. A segment has 12 bytes less of data for it. The clock
+counts milliseconds and starts at a hash of the two ends and a secret
+(`stampOffset`), so that it tells nobody how long the host has been up, and
+a peer that still remembers the last connection between the same two ports
+finds the next one's SYN newer. A SYN cookie remembers no option, so its
+connection has none.
+
+- *What is echoed* is the time of the oldest segment that the acknowledgement
+  covers (`last_ack`): one that waited for the delayed-ACK timer, or for a
+  hole to be filled, is measured with its wait.
+- *An old segment* (PAWS): one whose time is before the last that was echoed
+  is acknowledged and dropped (`old_stamps`), before anything it says is
+  believed. A reset counts whatever its time, a segment without timestamps
+  is taken as Linux takes it, and after 24 days of silence any time is new.
+- *The round trip* is measured to the nanosecond by one segment at a time, as
+  before, and by the echo when something was sent again: only the echo says
+  which sending the peer answers.
+- *Late, not lost* (RFC 3522, RFC 4015). When something is sent again, by the
+  timer or by a recovery, the congestion window before it is kept. If the
+  first new acknowledgement echoes a time before that, the first sending had
+  arrived after all: the window is as it was, the recovery is over, and what
+  follows is not sent a second time (`not_lost`).
 
 **Selective acknowledgement** (RFC 2018). Data beyond a hole goes into the
 receive ring's memory at its place, and its sequence numbers into a sorted
@@ -744,12 +769,13 @@ bytes acknowledged, and only when it was what held the sender back; a sender
 that was silent for a timeout starts over; the first two duplicate ACKs each
 let one new segment out (RFC 3042); only data sent once is timed; the
 handshake is the first round trip sample; the retransmission timer runs from
-the last progress and not from the last ACK; and progress takes back a
-timeout's doublings, without which a tail of holes doubled the wait for each.
+the last progress and not from the last ACK; a timeout's doublings last until
+a round trip has been measured again (RFC 6298 5.7), which timestamps do with
+the first acknowledgement and a peer without them with the first of something
+sent once; and a segment that fills a hole is acknowledged at once.
 
-Not done (backlog NET-8): timestamps, ECN, CUBIC, a sender's Nagle, and
-telling a reordered segment from a lost one (one segment in a hundred 3 ms
-late halves the window as a loss does).
+Not done (backlog NET-8): ECN, CUBIC and a sender's Nagle. With a peer that has
+no timestamps a late segment halves the window as a loss does.
 
 ### Corking
 

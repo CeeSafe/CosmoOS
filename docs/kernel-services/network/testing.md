@@ -1253,6 +1253,17 @@ to measure another version's TCP; this is main before and after 2026-12-23:
 | a peer without the options, 40 ms | 1,561 | 1,582 |
 | the same, 20 in a row lost, 10 ms | 4,952 | 5,395 |
 
+And before and after timestamps (2026-12-25). In the last two the way becomes a
+second longer during the transfer, so that every acknowledgement comes after
+the retransmission timer:
+
+| Link | before, kB/s | after |
+|---|---|---|
+| 100 Mbit/s, 40 ms round trip | 10,274 | 10,205 |
+| 100 Mbit/s, 10 ms, one in 100 is 3 ms late | 1,995 | 11,529 |
+| from 10 ms to 1 second | it breaks off | 301 |
+| the same, a peer without the options | 19 | 109 |
+
 `tcp-link-mtu` runs over an interface whose MTU is 1,400 from the start, and
 over one that is lowered to 1,400 and to 576 in the middle of a transfer:
 every frame is held to the MTU of its moment, and what was cut for longer
@@ -1267,6 +1278,12 @@ is used to a plain array.
 device, the machine's own kernel at the other end, frames held and lost
 between them. It needs Linux and root, and no CI job runs it. It is what
 found that a recovery stopped once the FIN was out.
+
+`test_tcp.c` holds the timestamps to segments written by hand: `tcp timestamps`
+(both opens, what is echoed, old segments, the peer's clock passing its end,
+24 days, three blocks beside them, the same two ends again) and `tcp late, not
+lost` (a timeout and a recovery, each for a late segment and for a lost one, and
+a FIN that is acknowledged after a timeout went back to before it).
 
 ## The decoders (`tests/host/test_netparse.c`)
 

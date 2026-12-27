@@ -115,6 +115,9 @@ extern "C" {
         path_mss: u16;
         peer_scale: u8;
         peer_sack: bool;
+        peer_ts: bool;
+        ts_recent: u32;
+        ts_off: u32;
         ts_ns: u64;
     }
     struct tcp_syncache {
@@ -143,6 +146,14 @@ extern "C" {
         rcv_scale: u8;
         scale_ok: bool;
         sack_ok: bool;
+        ts_ok: bool;
+        ts_off: u32;
+        ts_recent: u32;
+        ts_recent_ns: u64;
+        last_ack: u32;
+        undo_cwnd: u32;
+        undo_ssthresh: u32;
+        undo_stamp: u32;
         irs: u32;
         rcv_nxt: u32;
         rcv_wnd: u32;
@@ -235,6 +246,8 @@ extern "C" {
         recoveries: u64;
         sack_rexmits: u64;
         buffers_grown: u64;
+        old_stamps: u64;
+        not_lost: u64;
     }
     struct pmm_stats;
     @cvalue("sizeof(struct pmm_stats) <= 16 * 8 && offsetof(struct pmm_stats, total_pages) == 0")
@@ -411,7 +424,7 @@ const TCP_SNDBUF: u32 = 65536;
 const TCP_RCVBUF: u32 = 65536;
 const TCP_MSS_V4: u16 = 1460;
 const TCP_MSS_V6: u16 = 1440;
-const TCP_MSS_LO: u32 = 16384;
+const TCP_MSS_LO: u32 = 16396;
 const TCP_MAX_REXMIT: u32 = 8;
 const TCP_RTO_MIN_NS: u64 = 200000000;
 const TCP_RTO_MAX_NS: u64 = 60000000000;
@@ -557,6 +570,8 @@ static RTO_WAIT_NS: AtomicU64 = AtomicU64.constant(0);
 static RECOVERIES: AtomicU64 = AtomicU64.constant(0);
 static SACK_REXMITS: AtomicU64 = AtomicU64.constant(0);
 static BUFFERS_GROWN: AtomicU64 = AtomicU64.constant(0);
+static OLD_STAMPS: AtomicU64 = AtomicU64.constant(0);
+static NOT_LOST: AtomicU64 = AtomicU64.constant(0);
 
 fn count(c: borrow AtomicU64) {
     c.fetchAddWith(1, Ordering.Relaxed);
@@ -1090,6 +1105,7 @@ unsafe fn connResetLocked(p: *mut tcp_pcb) {
     b.loss.sacked.n = 0;
     b.loss.recovering = false;
     b.loss.acked = 0;
+    b.undo_cwnd = 0;
     b.snd_scale = 0;
     b.rcv_scale = 0;
     b.scale_ok = false;
@@ -1329,19 +1345,65 @@ unsafe fn putHeader(m: *mut mbuf, sport: u16, dport: u16, seq: u32, ack: u32, fl
     mb.pkt.len = hlen;
 }
 
-/// A SYN's options at 20: the MSS; a window scale and selective acknowledgement permitted where they are said.
-/// Their length, a multiple of four.
-fn synOptionsLen(scale: u8, sack: bool) -> u32 => 4 + (if (scale != TCP_SCALE_NONE) 4 else 0) + (if (sack) 4 else 0);
+/// The timestamps a segment carries (RFC 7323 3): this end's clock, and the peer's it echoes; none with `on` false.
+struct Stamp {
+    on: bool;
+    val: u32;
+    ecr: u32;
+}
+const NO_STAMP: Stamp = Stamp { on: false, val: 0, ecr: 0 };
+/// The option with its two no-ops: what each segment has less room for data.
+const STAMP_LEN: u32 = 12;
+/// How long the peer's last timestamp says anything of the next one's age: 24 days (RFC 7323 5.5).
+const STAMP_OLD_NS: u64 = 24 * 86400 * 1000000000;
+
+/// A connection's timestamp clock: milliseconds, from a place nobody else can tell (RFC 7323 7.1).
+/// Safety: clock_now_ns takes no pointer.
+fn stampNow(off: u32) -> u32 => truncate<u32>(unsafe { clock_now_ns() } / 1000000).wrappingAdd(off);
+
+/// Where a connection's clock starts: the same for the same two ends, so a peer that still remembers the last
+/// connection between them finds the next one's timestamps newer (RFC 7323 5.2, RFC 6191).
+fn stampOffset(local: borrow Addr, remote: borrow Addr) -> u32 =>
+    truncate<u32>(mix64(tupleHash(local, remote, cookieSecret()) ^ 0x7473747374737473));
+
+/// Pcb lock held. What the next segment says.
+/// Safety: `p` is a live pcb, locked.
+unsafe fn stampOf(p: *mut tcp_pcb) -> Stamp {
+    let pb = Ptr.toBorrow(p as *tcp_pcb);
+    return if (pb.ts_ok) Stamp { on: true, val: stampNow(pb.ts_off), ecr: pb.ts_recent } else NO_STAMP;
+}
+
+/// The option at `at`, behind two bytes the caller fills.
+fn putStamp(h: SliceMut<u8>, at: usize, t: borrow Stamp) {
+    h[at] = 1;
+    h[at + 1] = 1;
+    h[at + 2] = 8;
+    h[at + 3] = 10;
+    putBe32(h, at + 4, t.val);
+    putBe32(h, at + 8, t.ecr);
+}
+
+/// A SYN's options at 20: the MSS; timestamps, selective acknowledgement permitted and a window scale where they are
+/// said. Their length, a multiple of four.
+fn synOptionsLen(scale: u8, sack: bool, t: borrow Stamp) -> u32 =>
+    4 + (if (t.on) STAMP_LEN else if (sack) 4 else 0) + (if (scale != TCP_SCALE_NONE) 4 else 0);
 
 /// Safety: `m`'s header was put with synOptionsLen's room.
-unsafe fn putSynOptions(m: *mut mbuf, mss: u16, scale: u8, sack: bool) {
-    let h = SliceMut.fromRaw(Ptr.toBorrowMut(m).data, (TCP_HLEN + synOptionsLen(scale, sack)) as usize);
+unsafe fn putSynOptions(m: *mut mbuf, mss: u16, scale: u8, sack: bool, t: borrow Stamp) {
+    let h = SliceMut.fromRaw(Ptr.toBorrowMut(m).data, (TCP_HLEN + synOptionsLen(scale, sack, t)) as usize);
     var at: usize = 20;
     h[at] = 2;
     h[at + 1] = 4;
     putBe16(h, at + 2, mss as u32);
     at += 4;
-    if (sack) {
+    if (t.on) {
+        putStamp(h, at, t);
+        if (sack) { // in place of the two no-ops
+            h[at] = 4;
+            h[at + 1] = 2;
+        }
+        at += STAMP_LEN as usize;
+    } else if (sack) {
         h[at] = 1;
         h[at + 1] = 1;
         h[at + 2] = 4;
@@ -1356,21 +1418,21 @@ unsafe fn putSynOptions(m: *mut mbuf, mss: u16, scale: u8, sack: bool) {
     }
 }
 
-/// What the receiver holds beyond the hole, as an acknowledgement's option at 20 (RFC 2018).
-/// Safety: `m`'s header was put with room for `n` blocks, 4 + 8 * n bytes.
-unsafe fn putSack(m: *mut mbuf, blocks: borrow [u32; 8], n: u32) {
-    let h = SliceMut.fromRaw(Ptr.toBorrowMut(m).data, (TCP_HLEN + 4 + 8 * n) as usize);
-    h[20] = 1;
-    h[21] = 1;
-    h[22] = 5;
-    h[23] = truncate<u8>(2 + 8 * n);
+/// What the receiver holds beyond the hole, as an acknowledgement's option at `at` (RFC 2018).
+/// Safety: `m`'s header was put with room for `n` blocks there, 4 + 8 * n bytes.
+unsafe fn putSack(m: *mut mbuf, at: usize, blocks: borrow [u32; 8], n: u32) {
+    let h = SliceMut.fromRaw(Ptr.toBorrowMut(m).data, at + (4 + 8 * n) as usize);
+    h[at] = 1;
+    h[at + 1] = 1;
+    h[at + 2] = 5;
+    h[at + 3] = truncate<u8>(2 + 8 * n);
     for (k in 0..2 * n as usize) {
-        putBe32(h, 24 + 4 * k, blocks[k]);
+        putBe32(h, at + 4 + 4 * k, blocks[k]);
     }
 }
 
-/// A segment without a pcb: SYN-ACKs from a listener (`mssOption` not 0, with `scale` and `sack`), resets, challenge
-/// ACKs.
+/// A segment without a pcb: SYN-ACKs from a listener (`mssOption` not 0, with `scale`, `sack` and `stamp`), resets,
+/// challenge ACKs.
 /// Safety: the packet is a fresh cluster this call owns until the batch takes it.
 fn buildRaw(
     b: borrow mut Batch,
@@ -1383,6 +1445,7 @@ fn buildRaw(
     mssOption: u16,
     scale: u8,
     sack: bool,
+    stamp: borrow Stamp,
 ) -> i32 {
     if (b.n == 16) {
         return -ENOSPC;
@@ -1392,9 +1455,10 @@ fn buildRaw(
         if (m.isNull()) {
             return -ENOMEM;
         }
-        putHeader(m, src.port, dst.port, seq, ack, flags, wnd, if (mssOption != 0) synOptionsLen(scale, sack) else 0);
+        let room = if (mssOption != 0) synOptionsLen(scale, sack, stamp) else 0;
+        putHeader(m, src.port, dst.port, seq, ack, flags, wnd, room);
         if (mssOption != 0) {
-            putSynOptions(m, mssOption, scale, sack);
+            putSynOptions(m, mssOption, scale, sack, stamp);
         }
         let mb = Ptr.toBorrowMut(m);
         mb.pkt.net = b.net;
@@ -1421,24 +1485,38 @@ unsafe fn buildSegment(
         return -ENOMEM;
     }
     let pb = Ptr.toBorrowMut(p);
+    var stamp = stampOf(p);
+    pb.last_ack = pb.rcv_nxt;
     if (syn) {
-        // The first SYN offers both; one that answers a SYN agrees to what that offered (the window is never scaled).
+        // The first SYN offers all three; one that answers a SYN agrees to what that offered (the window is never scaled).
         let first = (flags & TH_ACK) == 0;
         let scale = if (first || pb.scale_ok) TCP_SCALE else TCP_SCALE_NONE;
         let sack = first || pb.sack_ok;
-        putHeader(m, pb.local.port, pb.remote.port, seq, pb.rcv_nxt, flags, pb.rcv_wnd, synOptionsLen(scale, sack));
-        putSynOptions(m, pb.path_mss, scale, sack);
+        if (first) {
+            stamp = Stamp { on: true, val: stampNow(pb.ts_off), ecr: 0 };
+        }
+        let room = synOptionsLen(scale, sack, borrow stamp);
+        putHeader(m, pb.local.port, pb.remote.port, seq, pb.rcv_nxt, flags, pb.rcv_wnd, room);
+        putSynOptions(m, pb.path_mss, scale, sack, borrow stamp);
         pb.rcv_adv = pb.rcv_nxt.wrappingAdd(TCP_MAX_WINDOW);
     } else {
         let wnd = pb.rcv_wnd >> pb.rcv_scale as u32;
         var blocks: [u32; 8] = [0; 8];
         var n: u32 = 0;
+        let stamped = if (stamp.on) STAMP_LEN else 0;
         if (pb.ooo.held.n != 0 && pb.sack_ok && flags == TH_ACK && datalen == 0) {
             n = tcp_ranges_report(oooOf(p) as *tcp_ranges, borrow mut blocks as *mut [u32; 8] as *mut u32);
+            if (n == 4 && stamp.on) {
+                n = 3; // all that fits beside the timestamps
+            }
         }
-        putHeader(m, pb.local.port, pb.remote.port, seq, pb.rcv_nxt, flags, wnd, if (n != 0) 4 + 8 * n else 0);
+        let room = stamped + (if (n != 0) 4 + 8 * n else 0);
+        putHeader(m, pb.local.port, pb.remote.port, seq, pb.rcv_nxt, flags, wnd, room);
+        if (stamp.on) {
+            putStamp(SliceMut.fromRaw(Ptr.toBorrowMut(m).data, (TCP_HLEN + STAMP_LEN) as usize), 20, borrow stamp);
+        }
         if (n != 0) {
-            putSack(m, borrow blocks, n);
+            putSack(m, (TCP_HLEN + stamped) as usize, borrow blocks, n);
         }
         let told = if (wnd > TCP_MAX_WINDOW) TCP_MAX_WINDOW else wnd;
         pb.rcv_adv = pb.rcv_nxt.wrappingAdd(told << pb.rcv_scale as u32);
@@ -1504,12 +1582,12 @@ fn buildRst(b: borrow mut Batch, src: borrow Addr, dst: borrow Addr, flags: u8, 
     }
     var rc: i32 = 0;
     if ((flags & TH_ACK) != 0) {
-        rc = buildRaw(b, src, dst, TH_RST, ack, 0, 0, 0, TCP_SCALE_NONE, false);
+        rc = buildRaw(b, src, dst, TH_RST, ack, 0, 0, 0, TCP_SCALE_NONE, false, borrow NO_STAMP);
     } else {
         let syn: u32 = if ((flags & TH_SYN) != 0) 1 else 0;
         let fin: u32 = if ((flags & TH_FIN) != 0) 1 else 0;
         let next = seq.wrappingAdd(seglen).wrappingAdd(syn).wrappingAdd(fin);
-        rc = buildRaw(b, src, dst, TH_RST | TH_ACK, 0, next, 0, 0, TCP_SCALE_NONE, false);
+        rc = buildRaw(b, src, dst, TH_RST | TH_ACK, 0, next, 0, 0, TCP_SCALE_NONE, false, borrow NO_STAMP);
     }
     if (rc == 0) {
         count(borrow RSTS_OUT);
@@ -1758,6 +1836,42 @@ unsafe fn resendLocked(p: *mut tcp_pcb, b: borrow mut Batch, from: u32, len: u32
     return true;
 }
 
+/// Pcb lock held. Something is about to be sent again because it seems lost: the congestion window as it was, for the
+/// case that it was only late.
+/// Safety: as armRexmit.
+unsafe fn keepWindow(p: *mut tcp_pcb) {
+    let pb = Ptr.toBorrowMut(p);
+    pb.undo_cwnd = pb.cwnd;
+    pb.undo_ssthresh = pb.ssthresh;
+    pb.undo_stamp = stampNow(pb.ts_off);
+}
+
+/// Pcb lock held. The first new acknowledgement after something was sent again. When it echoes a time before that, it
+/// answers the first sending, which was late and not lost (RFC 3522): the window is as it was (RFC 4015), and what the
+/// peer is known to be getting is not sent a second time.
+/// Safety: as armRexmit; the acknowledged bytes are out of the send buffer.
+unsafe fn unwind(p: *mut tcp_pcb, ecr: u32) {
+    let pb = Ptr.toBorrowMut(p);
+    if (seqLt(ecr, pb.undo_stamp)) {
+        pb.cwnd = pb.undo_cwnd;
+        pb.ssthresh = pb.undo_ssthresh;
+        pb.loss.recovering = false;
+        pb.dupacks = 0;
+        pb.snd_nxt = pb.snd_max;
+        pb.fin_sent = finOut(p);
+        count(borrow NOT_LOST);
+    }
+    pb.undo_cwnd = 0;
+}
+
+/// Pcb lock held. Whether the FIN has been sent, once at least: a timeout goes back to before it (fin_sent), and the
+/// peer may acknowledge it all the same.
+/// Safety: `p` is a live pcb, locked.
+unsafe fn finOut(p: *mut tcp_pcb) -> bool {
+    let pb = Ptr.toBorrow(p as *tcp_pcb);
+    return pb.fin_queued && pb.snd_max.wrappingSub(pb.snd_una) == pb.sndbuf.len + 1;
+}
+
 /// Pcb lock held. A segment was lost and the timer has not run: the first unacknowledged one is sent again at once,
 /// and half of what is in the network may be there from here on. With the peer's blocks the rest of the holes follow
 /// (outputLocked); without, each partial acknowledgement shows the next (RFC 6582).
@@ -1766,6 +1880,7 @@ unsafe fn recoverLocked(p: *mut tcp_pcb, b: borrow mut Batch) {
     let pb = Ptr.toBorrowMut(p);
     let mss = pb.mss as u32;
     let flight = pb.snd_max.wrappingSub(pb.snd_una);
+    keepWindow(p);
     let half = (flight - tcp_ranges_below(sackedOf(p) as *tcp_ranges, pb.snd_max)) / 2;
     pb.ssthresh = if (half > 2 * mss) half else 2 * mss;
     pb.cwnd = if (pb.sack_ok) pb.ssthresh else pb.ssthresh + 3 * mss;
@@ -2149,6 +2264,11 @@ unsafe fn workLocked(
         pb.rto_ns = TCP_RTO_MAX_NS;
     }
     let inflight = pb.snd_max.wrappingSub(pb.snd_una);
+    if (pb.loss.recovering || inflight == 0) {
+        pb.undo_cwnd = 0; // what was sent again was lost again, or this is a probe of a closed window
+    } else if (pb.rexmit_count == 1) {
+        keepWindow(p);
+    }
     let mss2 = 2 * (pb.mss as u32);
     pb.ssthresh = if (inflight / 2 > mss2) inflight / 2 else mss2;
     pb.cwnd = pb.mss as u32;
@@ -2366,6 +2486,8 @@ unsafe fn connectAs(p: *mut tcp_pcb, remote: *netaddr, led: bool) -> i32 {
     let pb = Ptr.toBorrowMut(p);
     let ra = addrOf(remote);
     putAddr(borrow mut pb.remote as *mut netaddr, borrow ra);
+    let la = localOf(p);
+    pb.ts_off = stampOffset(borrow la, borrow ra);
     pb.iss = truncate<u32>(random_u64());
     pb.snd_una = pb.iss;
     pb.snd_nxt = pb.iss.wrappingAdd(1);
@@ -2753,6 +2875,8 @@ extern "C" {
     fn netparse_tcp_syn(opts: *u8, optlen: u32) -> u32;
     /// A selective acknowledgement's blocks into eight words, from and to; how many.
     fn netparse_tcp_sack(opts: *u8, optlen: u32, out: *mut u32) -> u32;
+    /// The timestamps into two words, the sender's and the one it echoes; false for none.
+    fn netparse_tcp_stamp(opts: *u8, optlen: u32, out: *mut u32) -> bool;
 }
 
 fn mix64(v: u64) -> u64 {
@@ -2911,9 +3035,8 @@ fn cookieCheck(local: borrow Addr, remote: borrow Addr, now: u64, iss: u32, peer
 
 /// Pcb lock held. An RTT sample (RFC 6298) and the retransmission timeout from it.
 /// Safety: `p` is a live pcb, locked.
-unsafe fn rttSample(p: *mut tcp_pcb, now: u64) {
+unsafe fn rttSample(p: *mut tcp_pcb, r: u64) {
     let pb = Ptr.toBorrowMut(p);
-    let r = delta(now, pb.rtt_start_ns);
     if (pb.srtt_ns == 0) {
         pb.srtt_ns = r;
         pb.rttvar_ns = r / 2;
@@ -2924,6 +3047,16 @@ unsafe fn rttSample(p: *mut tcp_pcb, now: u64) {
     }
     setRto(p);
     pb.rtt_pending = false;
+}
+
+/// Pcb lock held. An RTT sample from the timestamp the peer echoed, in whole milliseconds, one at least.
+/// Safety: `p` is a live pcb, locked.
+unsafe fn echoSample(p: *mut tcp_pcb, ecr: u32) {
+    let pb = Ptr.toBorrow(p as *tcp_pcb);
+    let ms = stampNow(pb.ts_off).wrappingSub(ecr);
+    if (ms < 0x80000000) {
+        rttSample(p, (if (ms == 0) 1 else ms as u64) * 1000000);
+    }
 }
 
 /// Pcb lock held. The retransmission timeout by the round trips seen, without a timeout's doublings.
@@ -2941,14 +3074,23 @@ unsafe fn setRto(p: *mut tcp_pcb) {
     pb.rto_ns = rto;
 }
 
-/// Pcb lock held. The two options, as the peer's SYN said them: in use from here, or not (RFC 7323 2.2, RFC 2018 2).
-/// Safety: `p` is a live pcb, locked.
-unsafe fn agree(p: *mut tcp_pcb, scale: u8, sack: bool) {
+/// Pcb lock held. The three options, as the peer's SYN said them: in use from here, or not (RFC 7323 2.2 and 3.2,
+/// RFC 2018 2). And the size of a segment: `peerMss`, the path's if that is less, without the timestamps' room (RFC
+/// 6691), with the first window in such segments.
+/// Safety: `p` is a live pcb, locked, its rcv_nxt and path_mss set.
+unsafe fn agree(p: *mut tcp_pcb, scale: u8, sack: bool, stamp: borrow Stamp, peerMss: u16, now: u64) {
     let pb = Ptr.toBorrowMut(p);
     pb.scale_ok = scale != TCP_SCALE_NONE;
     pb.snd_scale = if (pb.scale_ok) scale else 0;
     pb.rcv_scale = if (pb.scale_ok) TCP_SCALE else 0;
     pb.sack_ok = sack;
+    pb.ts_ok = stamp.on;
+    pb.ts_recent = stamp.val;
+    pb.ts_recent_ns = now;
+    pb.last_ack = pb.rcv_nxt;
+    let most = (if (peerMss < pb.path_mss) peerMss else pb.path_mss) as u32;
+    pb.mss = truncate<u16>(if (stamp.on) most - STAMP_LEN else most);
+    pb.cwnd = firstWindow(pb.mss);
 }
 
 /// Pcb lock held. The handshake's round trip, from rtt_start_ns: the first sample, unless something was sent twice (a
@@ -2960,7 +3102,7 @@ unsafe fn firstTrip(p: *mut tcp_pcb, now: u64) {
     pb.rcv_rtt_ns = if (r == 0) 1 else r;
     pb.rcv_mark_ns = now;
     if (r < TCP_RTO_INIT_NS) {
-        rttSample(p, now);
+        rttSample(p, r);
     }
 }
 
@@ -3023,6 +3165,7 @@ struct In {
     win: u16;
     flags: u8;
     mss: u16; // what a connection it opens may send at a time: the interface it came by decides (linkMss)
+    stamp: Stamp;
 }
 
 /// Listener lock held. A SYN is answered from the SYN cache or with a cookie and creates nothing; the ACK that
@@ -3057,8 +3200,10 @@ unsafe fn listenInput(
         var irs: u32 = 0;
         var peerMss: u16 = 0;
         var pathMssValue: u16 = 0;
-        var scale = TCP_SCALE_NONE; // a cookie remembers neither option, and its SYN-ACK agreed to none
+        var scale = TCP_SCALE_NONE; // a cookie remembers no option, and its SYN-ACK agreed to none
         var sack = false;
+        var stamp = NO_STAMP;
+        var off: u32 = 0;
         let e = syncacheFind(l, local, remote, now);
         if (!e.isNull()) {
             let eb = Ptr.toBorrow(e as *tcp_syn_entry);
@@ -3073,6 +3218,8 @@ unsafe fn listenInput(
             pathMssValue = eb.path_mss;
             scale = eb.peer_scale;
             sack = eb.peer_sack;
+            stamp = Stamp { on: eb.peer_ts, val: eb.ts_recent, ecr: 0 };
+            off = eb.ts_off;
         } else if (cookieCheck(local, remote, now, g.ack.wrappingSub(1), borrow mut peerMss)) {
             // The first segment after the handshake starts at irs + 1.
             iss = g.ack.wrappingSub(1);
@@ -3114,13 +3261,12 @@ unsafe fn listenInput(
         cb.snd_nxt = iss.wrappingAdd(1);
         cb.snd_max = cb.snd_nxt;
         cb.loss.recover = iss;
-        agree(c, scale, sack);
+        cb.path_mss = pathMssValue;
+        cb.ts_off = off;
+        agree(c, scale, sack, borrow stamp, peerMss, now);
         setSndWnd(c, (g.win as u32) << cb.snd_scale as u32);
         cb.snd_wl1 = g.seq;
         cb.snd_wl2 = g.ack;
-        cb.path_mss = pathMssValue;
-        cb.mss = if (peerMss < pathMssValue) peerMss else pathMssValue;
-        cb.cwnd = firstWindow(cb.mss);
         cb.listener = l;
         cb.passive = true;
         // The listener's options, as Linux's children take them: keepalive and its timings, linger, nodelay.
@@ -3177,13 +3323,18 @@ unsafe fn listenInput(
     let said = netparse_tcp_syn(borrow g.opts as *[u8; 40] as *u8, g.optlen);
     var scale = TCP_SCALE_NONE; // what the SYN-ACK agrees to
     var sack = false;
+    var stamp = NO_STAMP;
     var iss: u32 = 0;
     var e = syncacheFind(l, local, remote, now);
     if (!e.isNull()) {
-        let eb = Ptr.toBorrow(e as *tcp_syn_entry);
+        let eb = Ptr.toBorrowMut(e);
         iss = eb.iss; // the client's SYN retransmit: answered again
         scale = eb.peer_scale;
         sack = eb.peer_sack;
+        if (eb.peer_ts && g.stamp.on && g.seq == eb.irs) {
+            eb.ts_recent = g.stamp.val;
+        }
+        stamp = Stamp { on: eb.peer_ts, val: stampNow(eb.ts_off), ecr: eb.ts_recent };
     } else {
         e = syncacheAlloc(l, local, remote, now);
         if (!e.isNull()) {
@@ -3196,7 +3347,11 @@ unsafe fn listenInput(
             eb.path_mss = pathMssValue;
             eb.peer_scale = truncate<u8>(said);
             eb.peer_sack = said >= 256;
+            eb.peer_ts = g.stamp.on;
+            eb.ts_recent = g.stamp.val;
+            eb.ts_off = stampOffset(local, remote);
             eb.ts_ns = now;
+            stamp = Stamp { on: eb.peer_ts, val: stampNow(eb.ts_off), ecr: eb.ts_recent };
             scale = eb.peer_scale;
             sack = eb.peer_sack;
             iss = eb.iss;
@@ -3208,7 +3363,8 @@ unsafe fn listenInput(
     }
     let ours = if (scale == TCP_SCALE_NONE) scale else TCP_SCALE;
     let next = g.seq.wrappingAdd(1);
-    if (buildRaw(b, local, remote, TH_SYN | TH_ACK, iss, next, TCP_RCVBUF, pathMssValue, ours, sack) == 0) {
+    let answer = TH_SYN | TH_ACK;
+    if (buildRaw(b, local, remote, answer, iss, next, TCP_RCVBUF, pathMssValue, ours, sack, borrow stamp) == 0) {
         let sent = b.segs[b.n - 1].m as *mut mbuf;
         net_use_mark(borrow lq.use_ as *net_use, sent, local.family != AF_INET); // the listener's TTL and TOS
     }
@@ -3245,6 +3401,7 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
         win: 0,
         flags: 0,
         mss: 0,
+        stamp: NO_STAMP,
     };
     // Decided from the interface here, never by a registry lookup under a lock. A segment that arrived through `lo`
     // came from this host: a connection it opens is a local one.
@@ -3343,6 +3500,10 @@ unsafe fn input(nif: *mut netif, packet: *mut mbuf, ip4: *ipv4_hdr, ip6: *ipv6_h
     g.opts[..g.optlen as usize].copyFrom(
         Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data.add(TCP_HLEN as usize) as *u8, g.optlen as usize),
     );
+    var ts: [u32; 2] = [0; 2];
+    if (netparse_tcp_stamp(borrow g.opts as *[u8; 40] as *u8, g.optlen, borrow mut ts as *mut [u32; 2] as *mut u32)) {
+        g.stamp = Stamp { on: true, val: ts[0], ecr: ts[1] };
+    }
     m_adj(m, truncate<i32>(hlen));
     g.len = Ptr.toBorrow(m as *mbuf).pkt.len;
     g.seq = th[2];
@@ -3457,13 +3618,9 @@ unsafe fn inputLocked(
         b.quiet = false; // accepted: the peer's SYN(+ACK) completes the host's own open
         pb.irs = seq;
         pb.rcv_nxt = seq.wrappingAdd(1);
-        pb.mss = netparse_tcp_mss(borrow g.opts as *[u8; 40] as *u8, g.optlen, pb.mss);
-        if (pb.mss > pb.path_mss) {
-            pb.mss = pb.path_mss;
-        }
-        pb.cwnd = firstWindow(pb.mss);
+        let peerMss = netparse_tcp_mss(borrow g.opts as *[u8; 40] as *u8, g.optlen, pb.mss);
         let said = netparse_tcp_syn(borrow g.opts as *[u8; 40] as *u8, g.optlen);
-        agree(p, truncate<u8>(said), said >= 256);
+        agree(p, truncate<u8>(said), said >= 256, borrow g.stamp, peerMss, clock_now_ns());
         setSndWnd(p, win); // a SYN's window is never scaled
         pb.snd_wl1 = seq;
         pb.snd_wl2 = ack;
@@ -3472,6 +3629,8 @@ unsafe fn inputLocked(
             let at = clock_now_ns();
             if (pb.rtt_pending) {
                 firstTrip(p, at);
+            } else if (g.stamp.on) {
+                echoSample(p, g.stamp.ecr); // the SYN went more than once
             }
             establishedLocked(p, at);
             disarmRexmit(p);
@@ -3511,6 +3670,15 @@ unsafe fn inputLocked(
         return;
     }
 
+    let stamp = if (pb.ts_ok) g.stamp else NO_STAMP; // what the peer says without having agreed to it says nothing
+    // A segment older than what the peer sent last is from before the sequence numbers went round (PAWS, RFC 7323 5):
+    // dropped, with an acknowledgement. One that has no timestamps is taken, as Linux takes it.
+    let current = !stamp.on || seqGeq(stamp.val, pb.ts_recent) || delta(now, pb.ts_recent_ns) > STAMP_OLD_NS;
+    if (!current && (flags & TH_RST) == 0) {
+        count(borrow OLD_STAMPS);
+        buildSegment(p, b, TH_ACK, pb.snd_nxt, 0, false);
+        return;
+    }
     let wndEnd = pb.rcv_nxt.wrappingAdd(pb.rcv_wnd);
     var acceptable = false;
     if (seglen == 0) {
@@ -3583,15 +3751,24 @@ unsafe fn inputLocked(
     b.quiet = false;
     pb.last_rx_ns = now;
     pb.keep_probes = 0;
+    // What the next acknowledgement echoes: the oldest segment's it covers, so that a delayed one, or one after a hole
+    // is filled, is timed from the sending that made it (RFC 7323 4.3).
+    if (stamp.on && current && seqLeq(g.seq, pb.last_ack)) {
+        pb.ts_recent = stamp.val;
+        pb.ts_recent_ns = now;
+    }
 
     // The ACK.
     let sackNews = sackInput(p, g);
     if (seqGt(ack, pb.snd_una) && seqLeq(ack, pb.snd_max)) {
         let acked = ack.wrappingSub(pb.snd_una);
         let flight = pb.snd_max.wrappingSub(pb.snd_una);
+        // What went more than once cannot be timed (Karn), but its echo says which sending arrived.
+        let again = pb.loss.recovering || pb.rexmit_count != 0 || seqLt(pb.snd_nxt, pb.snd_max);
         var dataAcked = acked;
         var finAcked = false;
-        if (pb.fin_sent && ack == pb.snd_max) {
+        if (finOut(p) && ack == pb.snd_max) {
+            pb.fin_sent = true;
             finAcked = true;
             dataAcked -= 1;
         }
@@ -3602,10 +3779,12 @@ unsafe fn inputLocked(
         }
         tcp_ranges_trim(sackedOf(p), ack);
         if (pb.rtt_pending && seqGeq(ack, pb.rtt_seq)) {
-            rttSample(p, now);
+            rttSample(p, delta(now, pb.rtt_start_ns));
+        } else if (again && stamp.on) {
+            echoSample(p, stamp.ecr);
         }
-        if (pb.rexmit_count != 0 && pb.srtt_ns != 0) {
-            setRto(p); // something came through: the next loss does not wait as long as the last
+        if (pb.undo_cwnd != 0 && stamp.on) {
+            unwind(p, stamp.ecr);
         }
         pb.rexmit_count = 0;
         disarmRexmit(p); // progress: the time runs anew for what is still out
@@ -3662,6 +3841,7 @@ unsafe fn inputLocked(
     if (seglen != 0 && (st == TCP_ESTABLISHED || st == TCP_FIN_WAIT_1 || st == TCP_FIN_WAIT_2)) {
         if (seq == pb.rcv_nxt) {
             let data: *mut mbuf = m;
+            let hole = pb.ooo.held.n != 0; // that this fills, or its start
             let space = ringSpace(rcvbufOf(p));
             let n = if (seglen < space) seglen else space;
             tcp_ring_place(rcvbufOf(p), 0, data as *mbuf, 0, n);
@@ -3676,9 +3856,9 @@ unsafe fn inputLocked(
             if (wake.isNull()) {
                 wake = sockRef(p);
             }
-            if (pb.delack_pending || pb.ooo.held.n != 0) {
+            if (pb.delack_pending || hole) {
                 pb.ack_now = true;
-                outputLocked(p, b); // every second segment, or a gap behind: ACK now
+                outputLocked(p, b); // every second segment, or one that fills a hole (RFC 5681 4.2): ACK now
             } else {
                 pb.delack_pending = true;
                 timer_cancel(timerOf(p, WORK_DELACK));
@@ -3765,13 +3945,15 @@ unsafe fn shorten(net: u32, local: *netaddr, remote: *netaddr, seq: u32, mtu: u1
     }
     count(borrow PMTU_UPDATES);
     pb.path_mss = truncate<u16>(mss);
-    if ((pb.mss as u32) > mss) {
-        pb.mss = truncate<u16>(mss);
+    let fits = if (pb.ts_ok) mss - STAMP_LEN else mss;
+    if ((pb.mss as u32) > fits) {
+        pb.mss = truncate<u16>(fits);
     }
     if (pb.cwnd < pb.mss as u32) {
         pb.cwnd = pb.mss as u32;
     }
     // What was too large, resent in the new size.
+    pb.undo_cwnd = 0;
     pb.loss.recovering = false;
     pb.loss.recover = pb.snd_max;
     pb.snd_nxt = if (only) seq else pb.snd_una;
@@ -4111,6 +4293,8 @@ unsafe fn getStats(out: *mut tcp_stats) {
     o.recoveries = read(borrow RECOVERIES);
     o.sack_rexmits = read(borrow SACK_REXMITS);
     o.buffers_grown = read(borrow BUFFERS_GROWN);
+    o.old_stamps = read(borrow OLD_STAMPS);
+    o.not_lost = read(borrow NOT_LOST);
 }
 
 /// tcp.h's tcp_state_name: for logs.

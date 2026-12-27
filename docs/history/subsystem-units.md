@@ -5540,3 +5540,13 @@ See the [history index](README.md).
     in `make test-sound`.
   - Backlog DRV-39 narrowed.
   - Report: `docs/audit/2026-12-25-sound-mixer-report.md`.
+- **TCP timestamps** (2026-12-25, `tcp-timestamps`):
+  - RFC 7323's option in `kernel-services/network/tcp.cee`: old segments are
+    dropped, what was sent twice is timed, and a late segment is told from a
+    lost one (RFC 3522). A timeout's doublings last until a round trip is
+    measured, and a FIN acknowledged after a timeout counts.
+  - `test_tcp`'s `tcp timestamps` and `tcp late, not lost`; two ways that
+    become longer in `test_tcp_link`; `tools/tcp-again-probe.py` for the old
+    faults.
+  - Backlog NET-8 narrowed.
+  - Report: `docs/audit/2026-12-25-tcp-timestamps-report.md`.

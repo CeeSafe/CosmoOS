@@ -9,7 +9,7 @@ CosmoOS's end is its network stack built for the host (tests/host/tcp_peer.c,
 TAP device this script makes: it needs Linux and root, and nothing else runs
 it. Each case holds every frame on its way for half a round trip, and loses
 one in so many. Both directions; every byte is checked. Exit 0 when each case
-arrived whole, with both options agreed.
+arrived whole, with the three options agreed.
 """
 import argparse
 import fcntl
@@ -51,7 +51,8 @@ def expected(total: int) -> bytes:
 
 def options(s: socket.socket) -> str:
     said = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)[5]
-    return ("window scaling" if said & 4 else "no window scaling") + (", SACK" if said & 2 else ", no SACK")
+    return ("window scaling" if said & 4 else "no window scaling") + (", SACK" if said & 2 else ", no SACK") + \
+        (", timestamps" if said & 1 else ", no timestamps")
 
 
 def linux_end(sending: bool, data: bytes, listener: socket.socket, out: dict) -> None:
@@ -98,7 +99,7 @@ def main() -> int:
             peer.wait()
             t.join(10)
             listener.close()
-            ok = peer.returncode == 0 and out.get("ok") and out["options"] == "window scaling, SACK"
+            ok = peer.returncode == 0 and out.get("ok") and out["options"] == "window scaling, SACK, timestamps"
             bad += not ok
             print(f"{'ok  ' if ok else 'FAIL'} CosmoOS {way + 's':8} {args.mb} MB, {name}: {said}; {out.get('options')}", flush=True)
     return 1 if bad else 0

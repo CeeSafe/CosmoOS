@@ -1,8 +1,8 @@
 /*
  * tcp.h - TCP (RFC 793 with RFC 6298 timers, RFC 5681 congestion control
  * basics, RFC 5961 blind-attack protection, a SYN cache with cookies,
- * keepalive and out-of-order reassembly; RFC 7323's window scaling, RFC
- * 2018's selective acknowledgement, RFC 6675's recovery). One spinlock per pcb and one for
+ * keepalive and out-of-order reassembly; RFC 7323's window scaling and
+ * timestamps, RFC 2018's selective acknowledgement, RFC 6675's recovery). One spinlock per pcb and one for
  * the hashed table; see docs/kernel-services/network/design.md,
  * "Hardening and per-connection locking".
  */
@@ -55,7 +55,7 @@ enum tcp_state {
 #define TCP_RCVBUF      65536u
 #define TCP_MSS_V4      1460u
 #define TCP_MSS_V6      1440u
-#define TCP_MSS_LO      16384u
+#define TCP_MSS_LO      16396u                   /* 16 KiB of data and the timestamps */
 #define TCP_MAX_REXMIT  8u
 #define TCP_RTO_MIN_NS  (200ull * 1000000ull)
 #define TCP_RTO_MAX_NS  (60ull * 1000000000ull)
@@ -81,7 +81,7 @@ struct tcp_syn_entry {
     uint32_t iss, irs;
     uint16_t peer_mss, path_mss;
     uint8_t  peer_scale;           /* TCP_SCALE_NONE: the SYN had none */
-    bool     peer_sack;
+    bool     peer_sack, peer_ts; uint32_t ts_recent, ts_off;   /* the options its SYN had; its timestamp, our clock's start */
     uint64_t ts_ns;                /* 0 = free */
 };
 
@@ -113,7 +113,7 @@ struct tcp_pcb {
     struct netbuf sndbuf;          /* bytes from snd_una onward */
     uint32_t snd_most, rcv_most;   /* how far each ring may grow */
     uint8_t snd_scale, rcv_scale;  /* window scales, 0 unless both SYNs had the option */
-    bool scale_ok, sack_ok;        /* the two options, agreed in the handshake */
+    bool scale_ok, sack_ok, ts_ok; uint32_t ts_off, ts_recent; uint64_t ts_recent_ns; uint32_t last_ack, undo_cwnd, undo_ssthresh, undo_stamp;   /* agreed in the handshake; RFC 7323's words */
     /* receive side */
     uint32_t irs, rcv_nxt, rcv_wnd;
     uint32_t rcv_adv;              /* the right edge of the window the peer was last told */
@@ -265,7 +265,7 @@ struct tcp_stats {
                                * with data unacknowledged, to its fire: what senders spent waiting on it */
     uint64_t recoveries;      /* losses recovered without the timer: the third duplicate ACK, or SACK's word */
     uint64_t sack_rexmits;    /* segments sent again because the peer's SACK showed the hole */
-    uint64_t buffers_grown;   /* rings made larger */
+    uint64_t buffers_grown, old_stamps, not_lost;   /* rings made larger; segments dropped for an old timestamp (PAWS); what was sent again and had only been late */
 };
 void tcp_get_stats(struct tcp_stats *out);
 

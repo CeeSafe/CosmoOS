@@ -130,7 +130,9 @@ const SHUT_WR: i32 = 1;
 const TCP_SNDBUF: u32 = 65536;
 const TCP_MSS_V4: u16 = 1460;
 const TCP_MSS_V6: u16 = 1440;
-const TCP_MSS_LO: u16 = 16384;
+const TCP_MSS_LO: u16 = 16396;
+/// What a segment has for data on the loopback: the timestamps take twelve bytes.
+const SEGMENT_LO: u16 = 16384;
 const TCP_DELACK_NS: u64 = 40 * 1000000;
 const NET_EPHEMERAL_LO: u16 = 49152;
 const ETH_P_IP: u16 = 0x0800;
@@ -1214,11 +1216,11 @@ unsafe fn tcpMss(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-tcp-mss: the listener accepts\0");
     }
     let cp = Ptr.toBorrow(pcbOf(c) as *tcp_pcb);
-    if (cp.path_mss != TCP_MSS_LO || cp.mss != TCP_MSS_LO) {
+    if (cp.path_mss != TCP_MSS_LO || cp.mss != SEGMENT_LO) {
         return failed(reason, "check failed: net-tcp-mss: the active end's is TCP_MSS_LO\0");
     }
     let ap = Ptr.toBorrow(pcbOf(acc) as *tcp_pcb);
-    if (ap.path_mss != TCP_MSS_LO || ap.mss != TCP_MSS_LO) {
+    if (ap.path_mss != TCP_MSS_LO || ap.mss != SEGMENT_LO) {
         return failed(reason, "check failed: net-tcp-mss: the passive end's is TCP_MSS_LO\0");
     }
     nettest_ksock_put(acc);
