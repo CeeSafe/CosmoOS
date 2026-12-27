@@ -38,7 +38,7 @@ started from a shell on a busy computer would come 10 ms later each time.
 - `sched-chain`: a thread that is always ready counts how many links of a chain of 200 run between two of its turns.
 - `make test-smp1`: the whole boot with one CPU, a step in CI's `stress` part.
 - `lxcgroup` gives up after 20 seconds where it waited for ever.
-- Whole boots under QEMU, with one CPU: x86-64 191.9 s, ARM64 215.7 s; with four: x86-64 217.8 s, ARM64 275.6 s. They ran
+- Whole boots under QEMU, with one CPU: x86-64 199.9 s, ARM64 223.4 s; with four: x86-64 217.8 s, ARM64 275.6 s. They ran
   beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with
   the limits in the tree, which this does not change.
 - `tools/fork-chain-probe.py`: with `--old` all 200 links run in one stretch on both architectures, and `sched-chain`
