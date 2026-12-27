@@ -50,6 +50,18 @@ where it says otherwise.
 | `execve` in a full group answered `ENOMEM` though pages could go | it waits as a fault does |
 | A file that was open set a limit after its controller was taken away | `ENODEV` |
 
+GitHub's reviewer found seven more on 2026-12-27, which `test_cgroup` and `lxcgroup` test:
+
+| Found | Now |
+|---|---|
+| From inside a namespace the files of the groups above could be written through a mount from before, and so a container's limits taken away | `EPERM`; Linux allows it |
+| A thread that touched a new page on its way out (`set_tid_address`) did so uncounted | for its process's group |
+| Removed groups that a page still named were not among those that one container may have | they are |
+| A group whose thread got nicer while it ran lost its share | the thread is weighed again |
+| `clone` refused `CLONE_NEWCGROUP`, which `unshare` took | it takes it |
+| A group could have the name of a controller's file, which hid it once that was there | `EEXIST` |
+| `memory.events` changed without word to whoever watches it, unless something was ended | the thread that looks tells them |
+
 ## Validation
 
 - `test_cgroup` (new, host): 60,000 random steps against a tree kept

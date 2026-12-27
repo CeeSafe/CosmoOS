@@ -25,7 +25,8 @@ is used again for a new group once no frame, no page in swap and no open
 file names it, and none of the records of groups that were in it is left:
 from the directory of a removed group `..` leads where it did. There are
 4096 of them at most, 32 deep, and the last 512 are for the machine's own
-namespace: a container cannot use them all up. `cgroup.max.descendants`
+namespace: a container cannot use them all up, neither with groups nor with
+removed ones that a page of its own still names. `cgroup.max.descendants`
 and `cgroup.max.depth` set less for a group.
 
 One spin lock, the last of any, holds the tree, the counts of processes
@@ -77,7 +78,7 @@ the group that had it there, past its limit if need be.
 gives each thread of a processor time by its weight. A thread in a group
 has its group's weight there, divided among the threads of the group that
 run, and that again among the groups above: a group of a hundred threads
-gets no more than a group of one. A weight of 100 is that of one thread
+gets no more than a group of one, and one whose threads get nicer no less. A weight of 100 is that of one thread
 with a nice value of 0 in no group. Weights are the machine's, not each
 processor's: a group with one thread on each of four processors has a
 quarter of its weight on each, where Linux moves the shares to where they
@@ -134,13 +135,14 @@ parent's `cgroup.subtree_control` hands it on.
 | `memory.max`, `memory.swap.max` | bytes (`K`, `M`, `G`, `T`) or `max` |
 | `memory.current`, `memory.peak`, `memory.swap.current` | bytes |
 | `memory.oom.group` | 1: all of the group ends when one would |
-| `memory.events` | how often the limit was met, and what came of it |
+| `memory.events` | how often the limit was met, and what came of it; a watch hears of it, once however often in 10 ms |
 | `memory.stat` | `anon`, `file`, `shmem` |
 | `pids.max`, `pids.current`, `pids.peak`, `pids.events` | threads |
 
 A file that says what is used cannot be written, whoever opened it
 (`EINVAL`), and one that was open when its controller was taken away
-answers `ENODEV`.
+answers `ENODEV`. A group cannot have the name of any of these files, also
+where its controller is not there yet (`EEXIST`).
 
 Linux's rule against competition holds: a group that hands controllers on
 has no processes itself (`EBUSY` either way). Linux makes an exception for
@@ -156,9 +158,10 @@ are no user namespaces (backlog SEC-22). cgroup v1 is not offered.
 `CLONE_NEWCGROUP` makes the group that the caller is in the top of the
 tree: `/proc/PID/cgroup` and a mount of `cgroup2` start there. From inside,
 that group's own limits cannot be written (`EPERM`; Linux's `nsdelegate`),
-no process outside can be moved, and none inside
-to a group outside, also through a mount that shows more (`ENOENT`). The namespace is known
-by its group, so two that start at the same one are the same.
+nor any file of a group outside through a mount that shows more, which
+Linux allows. No process outside can be moved, and none inside to a group
+outside (`ENOENT`). The namespace is known by its group, so two that start
+at the same one are the same.
 
 ## Invariants
 

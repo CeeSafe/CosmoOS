@@ -69,6 +69,7 @@ extern "C" {
     const ENOMEM: i32 = 12;
     const ENODEV: i32 = 19;
     const EPERM: i32 = 1;
+    const EEXIST: i32 = 17;
     const ERANGE: i32 = 34;
     const EOPNOTSUPP: i32 = 95;
     const ESRCH: i32 = 3;
@@ -411,6 +412,11 @@ unsafe fn mkdir(dir: *mut vnode, name: *CChar, len: usize, mode: u32, out: *mut 
     for (i in 0..len) {
         if (s[i] == 10) {
             return -EINVAL; // /proc/PID/cgroup has a line for each
+        }
+    }
+    for (i in 0..FILE_COUNT) {
+        if (NAMES[i as usize].bytes() == s) {
+            return -EEXIST; // a file's, if not now then when its controller is there: it would hide the group
         }
     }
     let c = Ptr.toBorrow(cred_current());
@@ -853,7 +859,9 @@ unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usi
     let one = word(text[..len]);
     let top = Ptr.toBorrow(process_current() as *process).cgroupns;
     var rc: i32 = 0;
-    if (file == F_SUBTREE) {
+    if (file != F_PROCS && !cgroup_within(g, top)) {
+        rc = -EPERM; // nor is a group outside its namespace a container's, by a mount from before
+    } else if (file == F_SUBTREE) {
         rc = writeControllers(g, text[..len]);
     } else if (file == F_PROCS) {
         rc = writeProcess(g, one.first);

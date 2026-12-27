@@ -453,8 +453,35 @@ static int rests_soon(void)
         rest_ms(20);
 }
 
+/* Writes 4 MiB to a file in memory, of which its group may have 1. */
+static int too_much(void)
+{
+    static char block[65536];
+    long fd = sc4(LX_openat, AT, "/tmp/lxmet", CREAT | RDWR, 0600), n = 1;
+    for (int i = 0; i < 64 && n > 0; i++)
+        n = sc3(LX_write, fd, block, sizeof(block));
+    return sc3(LX_unlinkat, AT, "/tmp/lxmet", 0) != 0 || n > 0;
+}
+
+/* That a group has met its limit is told, though nothing of it has to end. */
+static void met(void)
+{
+    CHECK(made(TOP "/w") == 0 && put(TOP "/w/memory.max", "1M") == 0);
+    CHECK(made(TOP "/w/s") == 0 && made(TOP "/w/s/pids.max") == -E_EXIST);   /* a file's name, when that is there */
+    CHECK(rmdir_(TOP "/w/s") == 0);
+    long fd = sc1(NR_inotify_init1, 0);
+    CHECK(fd >= 0 && sc3(NR_inotify_add_watch, fd, TOP "/w/memory.events", 2) > 0);
+    long pid = start(TOP "/w/cgroup.procs", 0, too_much);
+    int event[64] = { 0 };
+    CHECK(sc3(LX_read, fd, event, sizeof(event)) >= 16 && event[1] == 2 && value(TOP "/w/memory.events", "max ") > 0);
+    CHECK(ended(pid));
+    sc1(LX_close, fd);
+    CHECK(rmdir_(TOP "/w") == 0);
+}
+
 static void watch(void)
 {
+    met();
     CHECK(made(TOP "/w") == 0);
     long pid = start(TOP "/w/cgroup.procs", 0, idle);
     for (int i = 0; i < 500 && value(TOP "/w/cgroup.events", "populated ") != 1; i++)
@@ -484,8 +511,11 @@ static void watch(void)
 
 /* ---- */
 
+static int at_top(void) { return !same(get("/proc/self/cgroup"), "0::/\n"); }
+
 static int inside(void)
 {
+    CHECK(well(start(0, NEWCGROUP, at_top)) && at_top());
     CHECK(sc1(LX_unshare, NEWCGROUP | NEWNS) == 0 && same(get("/proc/self/cgroup"), "0::/\n"));
     CHECK(starts(get("/proc/1/cgroup"), "0::/.."));
     CHECK(sc5(LX_mount, "none", "/tmp/cg2", "cgroup2", 0, 0) == 0 && look("/tmp/cg2/v") == -E_NOENT);
@@ -495,6 +525,8 @@ static int inside(void)
     /* Nor does it leave its own by a mount that shows more. */
     CHECK(put(TOP "/out/cgroup.procs", "0") == -E_NOENT && put(TOP "/cgroup.procs", "0") == -E_NOENT);
     CHECK(put(TOP "/out/cgroup.procs", text_of(sc0(LX_getpid))) == -E_NOENT);
+    /* Nor does it change what holds outside, and so in it. */
+    CHECK(put(TOP "/cgroup.subtree_control", "-memory") == -E_PERM && put(TOP "/out/memory.max", "1M") == -E_PERM);
     CHECK(made("/tmp/cg2/in") == 0 && put("/tmp/cg2/in/cgroup.procs", "0") == 0);
     CHECK(same(get("/proc/self/cgroup"), "0::/in\n") && put("/tmp/cg2/cgroup.subtree_control", "+pids") == 0);
     CHECK(put("/tmp/cg2/in/pids.max", "5") == 0);

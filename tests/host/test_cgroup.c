@@ -80,6 +80,7 @@ void process_kill(struct process *p, int sig)
     p->kill_sig = sig;
 }
 uint64_t clock_now_ns(void) { return g_now; }
+void thread_set_nice(struct thread *t, int nice) { t->nice = nice; }
 static struct page *g_late;      /* a frame that is counted by the old number just before everybody is known to have the new one */
 static uint32_t g_late_group;
 void synchronize_quiesce(void)
@@ -141,7 +142,8 @@ int wait_floor_until_killable_timeout(struct waitqueue *wq, bool (*cond)(void *)
     return 1;
 }
 void waitqueue_init(struct waitqueue *wq, const char *name) { (void)wq, (void)name; }
-unsigned waitqueue_wake_all(struct waitqueue *wq) { (void)wq; return 0; }
+static unsigned g_woken;
+unsigned waitqueue_wake_all(struct waitqueue *wq) { (void)wq, g_woken++; return 0; }
 
 /* ---- the tree, plainly ---- */
 
@@ -444,6 +446,7 @@ static void place(unsigned i, uint32_t g, unsigned pages)
 static void test_room(void)
 {
     uint32_t a = group(0, "a"), b = group(a, "b"), c = group(a, "c");
+    cgroup_tell_met();
     cgroup_tell(a, CGROUP_SET_PAGES_MAX, 100);
     place(1, b, 20), place(2, c, 50), place(3, b, 30);
     g_kills = 0;
@@ -452,8 +455,14 @@ static void test_room(void)
     EXPECT(cgroup_make_room() && g_kills == 1 && g_p[2].p.pid == 0 && !cgroup_full());
     EXPECT(cgroup_ask(a, CGROUP_PAGES) == 50 && cgroup_ask(c, CGROUP_PAGES) == 0);
     EXPECT(cgroup_ask(a, CGROUP_EV_OOM_KILL) == 1 && cgroup_ask(b, CGROUP_EV_OOM_KILL) == 0);
-    EXPECT(cgroup_ask(c, CGROUP_EV_OOM_KILL) == 1 && cgroup_ask(c, CGROUP_EV_MAX) == 0 && g_told == c);   /* its own counts it */
+    EXPECT(cgroup_ask(c, CGROUP_EV_OOM_KILL) == 1 && cgroup_ask(c, CGROUP_EV_MAX) == 0);   /* its own counts it */
     EXPECT(cgroup_ask(a, CGROUP_EV_MAX) == 1);
+    /* Whoever watches either hears of it once, from the thread that looks. */
+    g_events = 0;
+    cgroup_tell_met();
+    EXPECT(g_events == 2 && g_told == c);
+    cgroup_tell_met();
+    EXPECT(g_events == 2);
     /* It is itself the largest: it ends, and does not wait for itself. */
     cgroup_tell(a, CGROUP_SET_PAGES_MAX, 50);
     EXPECT(!cgroup_make_room() && g_p[3].p.kill_sig == SIGKILL && g_kills == 2);
@@ -525,6 +534,21 @@ static void test_time(void)
     EXPECT(near(got[4] + got[5] + got[6], 12000) && near(got[0], 4000));
     EXPECT(cgroup_ask(b, CGROUP_CPU_NS) == cgroup_ask(b, CGROUP_CPU_NS));
 
+    /* One that gets nicer while it runs: alone in its group it has the group's share still, and stands behind beside others. */
+    struct thread *t = &g_p[2].t[0];
+    cgroup_renice(t, 5);
+    EXPECT(t->nice == 5 && t->cgroup == a);   /* it does not run: it is weighed when it does */
+    cgroup_renice(t, 0);
+    cgroup_runs(t, true);
+    uint32_t weighs = cgroup_ran(t, fair_weight(0), 1000000);
+    cgroup_renice(t, 19);
+    EXPECT(cgroup_ran(t, fair_weight(19), 1000000) == weighs);
+    cgroup_runs(&g_p[3].t[0], true);
+    EXPECT(cgroup_ran(t, fair_weight(19), 1000000) < weighs / 20);
+    cgroup_renice(t, 0);
+    EXPECT(cgroup_ran(t, fair_weight(0), 1000000) == weighs / 2);
+    cgroup_runs(&g_p[3].t[0], false), cgroup_runs(t, false);
+
     /* 20 ms of every 100: what is run over is taken off the next, so the average is exact. */
     cgroup_tell(b, CGROUP_SET_CPU_QUOTA, 20000000);
     g_me = &g_p[5].t[0];
@@ -554,6 +578,7 @@ static void test_time(void)
         leave_all(&g_p[i]);
     g_me = NULL;
     EXPECT(cgroup_remove(c) == 0 && cgroup_remove(a) == 0 && cgroup_remove(b) == 0);
+    cgroup_put(a), cgroup_put(b), cgroup_put(c);
 }
 
 static void test_path(void)
@@ -699,6 +724,19 @@ static void test_corners(void)
     cgroup_tell(c, CGROUP_SET_CPU_QUOTA, NONE);
     leave_all(&g_p[1]);
 
+    /* A thread on its way out counts what it touches still for its process's group; the last of it for none. */
+    place(1, c, 0);
+    EXPECT(add_thread(&g_p[1], 1, false) == 0);
+    struct page *late_page = &g_frames[0];
+    leave_one(&g_p[1], 1);
+    g_me = &g_p[1].t[1];
+    EXPECT(g_me->cgroup == 0 && cgroup_get_mine() == c && cgroup_page_charge(late_page, false));
+    cgroup_put(c);
+    EXPECT(cgroup_ask(c, CGROUP_PAGES) == 1);
+    cgroup_page_uncharge(late_page);
+    leave_all(&g_p[1]);
+    EXPECT(cgroup_page_charge(late_page, false) && cgroup_ask(c, CGROUP_PAGES) == 0);
+
     /* What is asked of a group is not told. */
     cgroup_tell(c, CGROUP_PAGES_PEAK, 5), cgroup_tell(c, 31, 5);
 
@@ -741,7 +779,17 @@ static void test_corners(void)
     g_me->proc->cgroupns = 0;
     EXPECT(cgroup_make(c, "z", 1, 0, &many[made]) == 0);
     made++;
-    while (made-- > 0) {
+    /* One that is removed but still named, as by a page, is a taken one; when nothing names it, it is free. */
+    g_me->proc->cgroupns = c;
+    EXPECT(cgroup_remove(many[0]) == 0 && cgroup_make(c, "w", 1, 0, &id) == -EAGAIN);
+    cgroup_put(many[0]);
+    EXPECT(cgroup_make(c, "w", 1, 0, &id) == -EAGAIN);   /* that makes up for the machine's "z" */
+    EXPECT(cgroup_remove(many[1]) == 0 && cgroup_make(c, "w", 1, 0, &id) == -EAGAIN);
+    cgroup_put(many[1]);
+    EXPECT(cgroup_make(c, "w", 1, 0, &id) == 0 && cgroup_remove(id) == 0);
+    cgroup_put(id);
+    g_me->proc->cgroupns = 0;
+    while (made-- > 2) {
         EXPECT(cgroup_remove(many[made]) == 0);
         cgroup_put(many[made]);
     }

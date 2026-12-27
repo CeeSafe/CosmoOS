@@ -2343,7 +2343,7 @@ int process_nice_set(struct process *p, const struct nice_caller *caller, int32_
          * (kernel/fair.h): a thread joins under it with the value of then. */
         struct thread *th;
         list_for_each_entry(th, &p->threads, proc_link)
-            thread_set_nice(th, nice);
+            cgroup_renice(th, nice);
     }
     spin_unlock_irqrestore(&p->lock, s);
     return rc;
