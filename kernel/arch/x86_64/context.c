@@ -59,7 +59,7 @@ void arch_thread_switch_prepare(struct thread *prev, struct thread *next)
      * kernel threads keep whatever is there. */
     if (next->proc) {
         wrmsr(MSR_FS_BASE, next->tls_base);
-        x86_spec_run(this_cpu()->cpu_id, next->proc->pid, space->mmu.root);
+        x86_spec_run(this_cpu()->cpu_id, next->proc->pid, space->mmu.root); x86_spec_thread(this_cpu()->cpu_id, next->spec);
     }
 }
 extern char x86_boot_stack_bottom[], x86_boot_stack_top[];

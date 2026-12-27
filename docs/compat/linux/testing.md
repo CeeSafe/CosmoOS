@@ -353,6 +353,13 @@ writes the code) and `self` (code that writes its own page: Linux lets it, here
 it ends by `SIGSEGV` and the test says `lxjit: no page is both at once`, which
 the boot test requires), then `lxjit: ok`; on Linux too, but for that line.
 
+`lxspec` (`tests/linux/lxspec.c`) asks how far the processor may run ahead:
+`ask` (the calls and `/proc/self/status`), and where there is a switch `change`,
+`heirs` (threads and children) and `exec`; on AArch64 `bit` (`PSTATE.SSBS` and
+`PSTATE.DIT` in a signal's frame and after it), then `lxspec: ok`; on Linux too,
+but that a program there starts with store bypass on, and that what a signal's
+handler asked for ends with the handler.
+
 `lxnetlink` (`tests/linux/lxnetlink.c`) asks for the network by netlink:
 `ports`, `links` (all of them, one by its name, one there is not), `addrs` (as
 musl asks, with one byte behind the header), `routes`, `reads` (`MSG_TRUNC`,

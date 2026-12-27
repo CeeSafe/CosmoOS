@@ -84,7 +84,10 @@ VARIANTS = {
     "gicv2": dict(env={"QEMU_GIC": "2"}, want={"gic": r"^GICv2 GICD 0x8000000 GICC 0x8010000"}),
     "gicv3": dict(env={"QEMU_GIC": "3"}, want={"gic": r"^GICv3 GICD 0x8000000 GICR 0x80a0000"}),
     "lowmem": dict(env={"QEMU_VIRT_OPTS": ",highmem=off"}, want={}),
-    "rndr": dict(env={"QEMU_CPU": "neoverse-v1", "QEMU_RNG": "0"}, want={"log": r"random: cpu source: rndr"}),
+    # A processor that also has PSTATE.SSBS as an instruction's operand, and PSTATE.DIT (tests/linux/lxspec.c).
+    "rndr": dict(env={"QEMU_CPU": "neoverse-v1", "QEMU_RNG": "0"}, cmds=[b"/boot/tests/linux/lxspec\n"],
+                 want={"log": r"random: cpu source: rndr[\s\S]*^lxspec: a signal leaves DIT as it was\r?$[\s\S]*"
+                              r"^lxspec: ok\r?$"}),
     "nornd": dict(env={"QEMU_CPU": "cortex-a72", "QEMU_RNG": "0"},
                   want={"log": r"random: cpu source: none"}),
     "psci-exit": dict(env={"QEMU_SEMIHOSTING": "0"}, rc=0,

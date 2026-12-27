@@ -82,7 +82,7 @@ void aarch64_cpu_init(void)
      * code it just generated needs (tcc -run; roadmap 1.2 A1) and any JIT.
      * The APs start from this value (smp.c's mailbox). */
     uint64_t sctlr_u = READ_SYSREG(sctlr_el1);
-    WRITE_SYSREG(sctlr_el1, sctlr_u | SCTLR_UCT | SCTLR_UCI);
+    WRITE_SYSREG(sctlr_el1, (sctlr_u & ~SCTLR_DSSBS) | SCTLR_UCT | SCTLR_UCI);
     isb();
     /* FP/SIMD, for user threads and for the switch that saves them
      * (fpu.c). Every CPU, because CPACR_EL1 is per-CPU state. */
@@ -145,11 +145,9 @@ void arch_dma_barrier(void)
 /*
  * AT_HWCAP and AT_HWCAP2 from the boot CPU's ID registers, field by field
  * as Linux's arm64_elf_hwcaps decodes them (a field at or above the value
- * that names the feature). Left out: what this kernel would have to turn
- * on or emulate for EL0 -- SVE and SME (CPACR ZEN), pointer authentication
- * (no keys), BTI (no GP pages), MTE, SSBS, the MRS emulation (CPUID), the
- * event stream (EVTSTRM) and DC CVAP/CVADP (not advertised; UCI is set for
- * DC CVAU and IC IVAU since roadmap 1.2 A1).
+ * that names the feature). Left out: what this kernel would have to turn on or emulate for EL0 -- SVE and SME
+ * (CPACR ZEN), pointer authentication (no keys), BTI (no GP pages), MTE, the MRS emulation (CPUID), the event
+ * stream (EVTSTRM) and DC CVAP/CVADP (not advertised; UCI is set for DC CVAU and IC IVAU since roadmap 1.2 A1).
  */
 #define IDF(reg, lsb) ((unsigned)(((reg) >> (lsb)) & 0xF))
 
@@ -190,6 +188,7 @@ static uint64_t hwcap_this_cpu(void)
     if (IDF(isar1, 36) >= 1) h |= 1ull << 29;   /* SB */
     if (IDF(pfr0, 48) >= 1)  h |= 1ull << 24;   /* DIT */
     if (IDF(mmfr2, 32) >= 1) h |= 1ull << 25;   /* USCAT */
+    if (IDF(READ_SYSREG(id_aa64pfr1_el1), 4) >= 2) h |= 1ull << 28;   /* SSBS: MRS and MSR of it */
     return h;
 }
 

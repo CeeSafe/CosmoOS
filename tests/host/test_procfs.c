@@ -73,8 +73,9 @@ unsigned procfs_texts_live(void);
  * And for the capabilities in status, and uid_map, gid_map and setgroups: it was 0xf00104b6e5f1cae9.
  * And for arguments of any length, exe by its file, and a terminal by its descriptor: it was 0xecbfabbbf41def46.
  * And for net/ipv4/conf and ping_group_range under /proc/sys: it was 0x57d06ae719b950ae.
- * And for NoNewPrivs and Seccomp in status: it was 0x930d2e92e4bb6c54. */
-#define PROCFS_DIGEST 0x96fd2c61c2cdb078ull
+ * And for NoNewPrivs and Seccomp in status: it was 0x930d2e92e4bb6c54.
+ * And for status's two lines about speculation: without them it is 0x96fd2c61c2cdb078 still. */
+#define PROCFS_DIGEST 0x8c76e279b9f595d4ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 
@@ -506,6 +507,19 @@ struct percpu *arch_percpu_get(void) { return &g_cpu; }
 static uint32_t g_stopped_tid;   /* a thread the reader traces, stopped */
 static unsigned g_poked;
 
+/* A machine on which a thread's wishes count, for the two lines of status about them (spec_control.cee). */
+uint32_t arch_spec_has(void)
+{
+    return SPEC_STORE_SWITCH | SPEC_HAS_TARGETS | SPEC_TARGETS_KEPT | SPEC_TARGETS_SWITCH;
+}
+
+void arch_spec_wish(uint8_t wishes, void *frame)
+{
+    (void)wishes;
+    (void)frame;
+    EXPECT(!"nothing here wishes");
+}
+
 bool trace_is_stopped(uint32_t tid)
 {
     note(28, tid);
@@ -883,6 +897,7 @@ static void make_world(void)
             f->t[t].cpu = pick(5) == 0 ? -1 : (int)pick(8);
             f->t[t].user_tid = t == 0 ? (uint32_t)p->pid : 65536 + i * NTHREAD + (t ^ 3);
             f->t[t].cpu_sample = (struct cputime_pair){ next() % 1000, next() % 1000 };
+            f->t[t].spec = (uint8_t)(f->t[t].user_tid * 37u);
             ksnprintf(f->t[t].name, sizeof(f->t[t].name), "worker%u", t);
             list_push_back(&p->threads, &f->t[t].proc_link);
         }

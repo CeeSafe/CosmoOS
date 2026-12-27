@@ -27,7 +27,7 @@ const struct aarch64_cpu_info *aarch64_cpu_info(void);
 /* --- spec.cee / spec_ops.S: the speculation policy --- */
 void aarch64_spec_init(int conduit);
 void aarch64_spec_cpu_start(void);
-void aarch64_spec_run(uint32_t cpu, int32_t pid, uint64_t root); void aarch64_spec_guest(uint32_t cpu, uint64_t page); void aarch64_spec_guest_left(void);
+void aarch64_spec_run(uint32_t cpu, int32_t pid, uint64_t root); void aarch64_spec_guest(uint32_t cpu, uint64_t page); void aarch64_spec_guest_left(void); uint64_t aarch64_spec_user_bits(uint8_t wishes); uint64_t aarch64_spec_start_bits(uint8_t wishes);
 
 /* --- start.c / smp.c --- */
 void aarch64_start(const void *info) __attribute__((noreturn));

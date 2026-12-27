@@ -14,6 +14,7 @@ extern "C" {
     struct syscall_args {
         nr: u64;
         a: [u64; 6];
+        frame: *mut void;
     }
     struct vm_space;
     struct shm_segment;
@@ -387,6 +388,8 @@ const PR_SET_TIMERSLACK: i32 = 29;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
 const PR_SET_THP_DISABLE: i32 = 41;
+const PR_GET_SPECULATION_CTRL: i32 = 52;
+const PR_SET_SPECULATION_CTRL: i32 = 53;
 const COMM: usize = 16; // Linux's TASK_COMM_LEN: fifteen bytes and a NUL
 
 /// The calling thread's name, set from or copied to `user`. /proc and ps show a process by its first thread's.
@@ -467,6 +470,13 @@ unsafe fn prctl(a: *mut syscall_args) -> i64 {
         }
         return if (args.a[1] == 2) seccomp_call(1, 0, args.a[2]) else -EINVAL as i64;
     }
+    if (option == PR_GET_SPECULATION_CTRL) {
+        return if ((args.a[2] | args.a[3] | args.a[4]) != 0) -EINVAL as i64 else spec_control_get(args.a[1]);
+    }
+    if (option == PR_SET_SPECULATION_CTRL) {
+        return if ((args.a[3] | args.a[4]) != 0) -EINVAL as i64
+            else spec_control_set(args.a[1], args.a[2], args.frame);
+    }
     var answer: i64 = 0;
     if (lx_prctl_more(truncate<u32>(option), args.a[1], args.a[2], borrow mut answer as *mut i64)) {
         return answer;
@@ -481,6 +491,8 @@ unsafe fn prctl(a: *mut syscall_args) -> i64 {
 extern "C" {
     fn seccomp_call(operation: u32, flags: u32, argument: u64) -> i64; // kernel/syscall/seccomp.cee
     fn seccomp_mode() -> i64;
+    fn spec_control_get(which: u64) -> i64; // kernel/process/spec_control.cee
+    fn spec_control_set(which: u64, value: u64, frame: *mut void) -> i64;
     fn lx_more(a: *mut syscall_args, rc: *mut i64) -> bool;
     fn lx_prctl_more(option: u32, first: u64, second: u64, answer: *mut i64) -> bool;
 }

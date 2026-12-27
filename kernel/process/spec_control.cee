@@ -1,0 +1,177 @@
+// spec_control.cee - What a thread may ask of the processor's running ahead (docs/kernel/security/speculation.md, "What a
+// program may ask"): that a load of its own never overtakes a store before it, and that it needs no protection from the
+// branches the other thread of its core taught the predictors. Linux's programs ask with prctl(PR_SET_SPECULATION_CTRL).
+//
+// The answers are the machine's (arch_spec_has, spec.cee of each architecture), the rules are here, and the wishes are a
+// byte of the thread that asked: its threads and its children start with a copy, exec keeps it.
+
+@header("kernel/errno.h", "kernel/thread.h")
+extern "C" {
+    struct thread {
+        spec: u8;
+    }
+    const EPERM: i32 = 1;
+    const ENXIO: i32 = 6;
+    const ENODEV: i32 = 19;
+    const ERANGE: i32 = 34;
+    const SPEC_STORE_OFF: u8 = 1;
+    const SPEC_STORE_ON: u8 = 2;
+    const SPEC_STORE_HELD: u8 = 4;
+    const SPEC_STORE_NOEXEC: u8 = 8;
+    const SPEC_TARGETS_ON: u8 = 16;
+    const SPEC_TARGETS_HELD: u8 = 32;
+    const SPEC_STORE_SAFE: u32 = 1;
+    const SPEC_STORE_SWITCH: u32 = 2;
+    const SPEC_STORE_KEPT: u32 = 4;
+    const SPEC_HAS_TARGETS: u32 = 8;
+    const SPEC_TARGETS_KEPT: u32 = 16;
+    const SPEC_TARGETS_SWITCH: u32 = 32;
+    fn thread_current() -> *mut thread;
+}
+
+extern "C" {
+    fn arch_spec_has() -> u32;
+    fn arch_spec_wish(wishes: u8, frame: *mut void);
+}
+
+// Which of the processor's habits: PR_SPEC_*'s numbers.
+const STORE_BYPASS: u64 = 0;
+const INDIRECT_BRANCH: u64 = 1;
+const L1D_FLUSH: u64 = 2; // the first cache emptied when the thread leaves a CPU: never here, as on Linux unless asked at boot
+// Its state, and what to make it.
+const NOT_AFFECTED: i64 = 0;
+const PER_THREAD: i64 = 1; // with one of the others: it can be changed
+const ENABLE: i64 = 2;     // the processor runs ahead
+const DISABLE: i64 = 4;
+const FORCE_DISABLE: i64 = 8;   // and nothing takes it back
+const DISABLE_NOEXEC: i64 = 16; // until exec
+
+/// The state of `which` for a thread with `wishes` on a machine that has `has`, or an error.
+fn state(wishes: u8, has: u32, which: u64) -> i64 {
+    if (which == STORE_BYPASS) {
+        if ((has & SPEC_STORE_SAFE) != 0) {
+            return NOT_AFFECTED;
+        }
+        let kept = (has & SPEC_STORE_KEPT) != 0;
+        if ((has & SPEC_STORE_SWITCH) == 0) {
+            return if (kept) DISABLE else ENABLE;
+        }
+        return PER_THREAD + (if ((wishes & SPEC_STORE_HELD) != 0) FORCE_DISABLE
+            else if ((wishes & SPEC_STORE_NOEXEC) != 0) DISABLE_NOEXEC
+            else if ((wishes & SPEC_STORE_OFF) != 0 || kept && (wishes & SPEC_STORE_ON) == 0) DISABLE else ENABLE);
+    }
+    if (which > L1D_FLUSH || (has & SPEC_HAS_TARGETS) == 0) {
+        return -ENODEV as i64;
+    }
+    if (which == L1D_FLUSH) {
+        return FORCE_DISABLE;
+    }
+    if ((has & SPEC_TARGETS_KEPT) == 0) {
+        return ENABLE;
+    }
+    if ((has & SPEC_TARGETS_SWITCH) == 0) {
+        return DISABLE;
+    }
+    return PER_THREAD + (if ((wishes & SPEC_TARGETS_HELD) != 0) FORCE_DISABLE
+        else if ((wishes & SPEC_TARGETS_ON) != 0) ENABLE else DISABLE);
+}
+
+/// `wishes` once `which` is made `value`, or an error below 0.
+fn asked(wishes: u8, has: u32, which: u64, value: u64) -> i64 {
+    let to = if (value <= 16) truncate<i64>(value) else 0;
+    let one = to == ENABLE || to == DISABLE || to == FORCE_DISABLE;
+    let now = state(wishes, has, which);
+    if (now < 0) {
+        return now;
+    }
+    if (which == L1D_FLUSH) {
+        return -EPERM as i64;
+    }
+    if (which == STORE_BYPASS) {
+        if ((has & SPEC_STORE_SWITCH) == 0) {
+            return -ENXIO as i64;
+        }
+        if (!one && to != DISABLE_NOEXEC) {
+            return -ERANGE as i64;
+        }
+        let rest = wishes & (SPEC_TARGETS_ON | SPEC_TARGETS_HELD);
+        if ((wishes & SPEC_STORE_HELD) != 0) {
+            return if (to == ENABLE || to == DISABLE_NOEXEC) -EPERM as i64 else wishes as i64;
+        }
+        return (rest | (if (to == ENABLE) SPEC_STORE_ON else if (to == DISABLE) SPEC_STORE_OFF
+            else if (to == FORCE_DISABLE) SPEC_STORE_OFF | SPEC_STORE_HELD
+            else SPEC_STORE_OFF | SPEC_STORE_NOEXEC)) as i64;
+    }
+    if (!one) {
+        return -ERANGE as i64;
+    }
+    // What nothing can change is granted where it is so already.
+    if ((has & SPEC_TARGETS_SWITCH) == 0) {
+        return if ((to == ENABLE) == (now == ENABLE)) wishes as i64 else -EPERM as i64;
+    }
+    if (to == ENABLE) {
+        return if ((wishes & SPEC_TARGETS_HELD) != 0) -EPERM as i64 else (wishes | SPEC_TARGETS_ON) as i64;
+    }
+    let off = wishes & ~SPEC_TARGETS_ON;
+    return (if (to == FORCE_DISABLE) off | SPEC_TARGETS_HELD else off) as i64;
+}
+
+/// Safety: any arguments; the two rules for tests/host/test_spec.c.
+@cfg("CONFIG_DEBUG")
+@export("spec_control_state")
+unsafe fn stateFor(wishes: u8, has: u32, which: u64) -> i64 => state(wishes, has, which);
+
+/// Safety: any arguments.
+@cfg("CONFIG_DEBUG")
+@export("spec_control_asked")
+unsafe fn askedFor(wishes: u8, has: u32, which: u64, value: u64) -> i64 => asked(wishes, has, which, value);
+
+/// The calling thread's state.
+/// Safety: thread context.
+@export("spec_control_get")
+unsafe fn get(which: u64) -> i64 => state(Ptr.toBorrow(thread_current() as *thread).spec, arch_spec_has(), which);
+
+/// The calling thread's wish, in force when it goes on: 0 or an error.
+/// Safety: in a system call, whose registers are in `frame`.
+@export("spec_control_set")
+unsafe fn set(which: u64, value: u64, frame: *mut void) -> i64 {
+    let me = Ptr.toBorrowMut(thread_current());
+    let next = asked(me.spec, arch_spec_has(), which, value);
+    if (next < 0) {
+        return next;
+    }
+    me.spec = truncate<u8>(next);
+    arch_spec_wish(me.spec, frame);
+    return 0;
+}
+
+/// Another program takes the calling thread over, and one of the wishes was for the old one alone.
+/// Safety: thread context; `t` is the caller.
+@export("spec_control_exec")
+unsafe fn exec(t: *mut thread) {
+    let me = Ptr.toBorrowMut(t);
+    if ((me.spec & SPEC_STORE_NOEXEC) != 0) {
+        me.spec = me.spec & ~(SPEC_STORE_NOEXEC | SPEC_STORE_OFF);
+        arch_spec_wish(me.spec, 0 as *mut void);
+    }
+}
+
+/// The two lines of /proc/PID/status, in Linux's words, for a thread with `wishes`.
+/// Safety: `out` has room for 128 bytes, and 103 are the most there are; the answer is how many were written.
+@export("spec_control_lines")
+unsafe fn lines(wishes: u8, out: *mut u8) -> usize {
+    let has = arch_spec_has();
+    var w = TextWriter.create(mut SliceMut.fromRaw(out, 128));
+    w.text("Speculation_Store_Bypass:\t");
+    let store = state(wishes, has, STORE_BYPASS);
+    w.text(if (store == NOT_AFFECTED) "not vulnerable" else if (store == ENABLE) "vulnerable"
+        else if (store == DISABLE) "globally mitigated" else if (store == (PER_THREAD + ENABLE)) "thread vulnerable"
+        else if (store == (PER_THREAD + FORCE_DISABLE)) "thread force mitigated" else "thread mitigated");
+    w.text("\nSpeculationIndirectBranch:\t");
+    let targets = state(wishes, has, INDIRECT_BRANCH);
+    w.text(if (targets < 0) "unsupported" else if (targets == ENABLE) "always enabled"
+        else if (targets == DISABLE) "always disabled" else if (targets == (PER_THREAD + ENABLE)) "conditional enabled"
+        else if (targets == (PER_THREAD + FORCE_DISABLE)) "conditional force disabled" else "conditional disabled");
+    w.byte(10);
+    return w.wanted();
+}

@@ -10,6 +10,17 @@
 // x86_spec_decide is pure: tests/host/test_spec.c asks it about real processors, which QEMU's emulation cannot stand
 // in for (it offers none of these registers).
 
+@header("kernel/thread.h")
+extern "C" {
+    const SPEC_STORE_OFF: u8 = 1;
+    const SPEC_TARGETS_ON: u8 = 16;
+    const SPEC_STORE_SAFE: u32 = 1;
+    const SPEC_STORE_SWITCH: u32 = 2;
+    const SPEC_HAS_TARGETS: u32 = 8;
+    const SPEC_TARGETS_KEPT: u32 = 16;
+    const SPEC_TARGETS_SWITCH: u32 = 32;
+}
+
 // spec_ops.S and hvcall.S. CeeSafe has no inline assembly, and x86/cpu.h's would not compile in a host test elsewhere.
 extern "C" {
     fn hv_rdmsr(msr: u32) -> u64;
@@ -53,7 +64,8 @@ struct x86_spec_plan {
     open_returns: bool;  // the kernel's own returns can be steered (Retbleed, SRSO)
     open_programs: bool; // one program can steer another's branches: no IBPB
     open_guests: bool;   // a guest may read the first cache: microcode with nothing to empty it
-    open_store: bool;    // a load may run ahead of an older store (no per-program switch yet: SEC-17)
+    open_store: bool;    // a load may run ahead of an older store
+    store_switch: u32;   // where a thread that asked has that turned off: 0 nowhere, SWITCH_CTRL, SWITCH_VIRT
 }
 
 // CPUID.7.0:EDX
@@ -62,6 +74,7 @@ const EDX_IBRS_IBPB: u32 = 1 << 26;
 const EDX_STIBP: u32 = 1 << 27;
 const EDX_L1D_FLUSH: u32 = 1 << 28;
 const EDX_ARCH_CAPS: u32 = 1 << 29;
+const EDX_SSBD: u32 = 1 << 31;
 const EBX_RTM: u32 = 1 << 11;
 // CPUID.7.2:EDX
 const EDX2_RRSBA_CTRL: u32 = 1 << 2;
@@ -69,6 +82,8 @@ const EDX2_BHI_CTRL: u32 = 1 << 4;
 // CPUID.80000008:EBX
 const EXT8_IBPB: u32 = 1 << 12;
 const EXT8_STIBP: u32 = 1 << 15;
+const EXT8_SSBD: u32 = 1 << 24;      // in IA32_SPEC_CTRL, where Intel has it
+const EXT8_VIRT_SSBD: u32 = 1 << 25; // in a register of its own, which hypervisors offer on AMD before Zen 2
 const EXT8_SSB_NO: u32 = 1 << 26;
 // CPUID.80000021:EAX and ECX
 const EXT21_VERW_CLEAR: u32 = 1 << 5;
@@ -93,6 +108,7 @@ const CAP_RFDS_CLEAR: u64 = 1 << 28;
 // IA32_SPEC_CTRL
 const CTRL_IBRS: u64 = 1 << 0;
 const CTRL_STIBP: u64 = 1 << 1;
+const CTRL_SSBD: u64 = 1 << 2; // in VIRT_SPEC_CTRL too
 const CTRL_RRSBA_DIS_S: u64 = 1 << 6;
 const CTRL_BHI_DIS_S: u64 = 1 << 10;
 
@@ -105,8 +121,11 @@ const MSR_MCG_CAP: u32 = 0x179;
 const MSR_SPEC_CTRL: u32 = 0x48;
 const MSR_PRED_CMD: u32 = 0x49;
 const MSR_ARCH_CAPS: u32 = 0x10A;
+const MSR_VIRT_SPEC_CTRL: u32 = 0xC001_011F;
 const PRED_CMD_IBPB: u64 = 1;
 const EFER_AIBRSE: u64 = 1 << 21;
+const SWITCH_CTRL: u32 = 1; // x86_spec_plan's store_switch: IA32_SPEC_CTRL
+const SWITCH_VIRT: u32 = 2; // VIRT_SPEC_CTRL
 
 /// The Atoms that run in order, and everything before the Pentium Pro: nothing to leak from.
 fn inOrder(c: borrow x86_spec_cpu) -> bool =>
@@ -138,7 +157,7 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     var p = x86_spec_plan {
         spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, flush_l1: false, own_tables: false,
         open_buffers: false, open_history: false, open_returns: false, open_programs: false, open_guests: false,
-        open_store: false,
+        open_store: false, store_switch: 0,
     };
     if (inOrder(c)) {
         plan.write(p);
@@ -180,6 +199,10 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
     p.open_returns = if (c.amd) c.family >= 0x15 && c.family <= 0x19 && (c.ext21_eax & EXT21_SRSO_NO) == 0
         else !enhanced && ((c.arch_caps & CAP_RSBA) != 0 || returnsAskPredictor(c));
     p.open_store = (c.arch_caps & CAP_SSB_NO) == 0 && (c.ext8_ebx & EXT8_SSB_NO) == 0;
+    if (p.open_store) {
+        p.store_switch = if ((c.leaf7_edx & EDX_SSBD) != 0 || (c.ext8_ebx & EXT8_SSBD) != 0) SWITCH_CTRL
+            else if ((c.ext8_ebx & EXT8_VIRT_SSBD) != 0) SWITCH_VIRT else 0;
+    }
     plan.write(p);
 }
 
@@ -187,7 +210,7 @@ unsafe fn decide(cpu: *x86_spec_cpu, plan: *mut x86_spec_plan) {
 static mut PLAN: x86_spec_plan = x86_spec_plan {
     spec_ctrl: 0, auto_ibrs: false, ibpb: false, clear_buffers: false, flush_l1: false, own_tables: false,
     open_buffers: false, open_history: false, open_returns: false, open_programs: false, open_guests: false,
-    open_store: false,
+    open_store: false, store_switch: 0,
 };
 
 /// Safety: after x86_spec_init, or in it.
@@ -288,6 +311,52 @@ unsafe fn run(cpu: u32, pid: i32, root: u64) {
     }
 }
 
+/// How each CPU's registers differ from the plan's, for the thread that runs there: bits of IA32_SPEC_CTRL.
+static mut ASKED: [u64; 64] = [0; 64];
+
+/// This CPU runs a thread that asked for `wishes` (kernel/process/spec_control.cee). A write of such a register is slow,
+/// so nothing is written where the last thread wanted the same; kernel threads leave it as it is.
+/// Safety: with interrupts off; `cpu` is the calling one's number.
+@export("x86_spec_thread")
+unsafe fn threadRuns(cpu: u32, wishes: u8) {
+    let p = Ptr.toBorrow(thePlan() as *x86_spec_plan);
+    let store = if (p.store_switch != 0 && (wishes & SPEC_STORE_OFF) != 0) CTRL_SSBD else 0;
+    let next = store | (if ((wishes & SPEC_TARGETS_ON) != 0) p.spec_ctrl & CTRL_STIBP else 0);
+    let slot = (borrow mut ASKED as *mut [u64; 64] as *mut u64).add(cpu as usize);
+    let changes = slot.read() ^ next;
+    slot.write(next);
+    if (p.store_switch == SWITCH_VIRT) {
+        if ((changes & CTRL_SSBD) != 0) {
+            hv_wrmsr(MSR_VIRT_SPEC_CTRL, store);
+        }
+        if ((changes & CTRL_STIBP) != 0) {
+            hv_wrmsr(MSR_SPEC_CTRL, p.spec_ctrl ^ (next & CTRL_STIBP));
+        }
+    } else if (changes != 0) {
+        hv_wrmsr(MSR_SPEC_CTRL, p.spec_ctrl ^ next);
+    }
+}
+
+/// The calling thread asked for `wishes`; `frame`, its registers', holds none of it on x86-64.
+/// Safety: thread context.
+@export("arch_spec_wish")
+unsafe fn wish(wishes: u8, _frame: *mut void) {
+    let state = arch_irq_save();
+    threadRuns(arch_cpu_id(), wishes);
+    arch_irq_restore(state);
+}
+
+/// What a thread may ask for on this machine, and what it has without asking: SPEC_HAS_* (kernel/thread.h).
+/// Safety: after x86_spec_init.
+@export("arch_spec_has")
+unsafe fn has() -> u32 {
+    let p = Ptr.toBorrow(thePlan() as *x86_spec_plan);
+    let kept = p.ibpb || p.auto_ibrs || p.spec_ctrl != 0;
+    return SPEC_HAS_TARGETS | (if (!p.open_store) SPEC_STORE_SAFE else 0) |
+        (if (p.store_switch != 0) SPEC_STORE_SWITCH else 0) | (if (kept) SPEC_TARGETS_KEPT else 0) |
+        (if ((p.spec_ctrl & CTRL_STIBP) != 0) SPEC_TARGETS_SWITCH else 0);
+}
+
 /// `next` runs on this CPU from now on; where another did last, its lessons are forgotten.
 /// Safety: as x86_spec_run.
 unsafe fn changed(cpu: u32, next: u64) -> bool {
@@ -357,6 +426,7 @@ unsafe fn report() {
         item(mut line, mut any, p.clear_buffers, "buffers cleared for user mode");
         item(mut line, mut any, p.flush_l1, "L1 emptied for guests");
         item(mut line, mut any, p.own_tables, "page tables of their own for programs");
+        item(mut line, mut any, p.store_switch != 0, "store bypass off for programs that ask");
         KernelLog.send(LogLevel.Info, line);
     }
     var out: [u8; 240] = [0; 240];
@@ -368,7 +438,8 @@ unsafe fn report() {
     item(mut line, mut any, p.open_returns, "returns (Retbleed, SRSO)");
     item(mut line, mut any, p.open_programs, "branches between programs (no IBPB)");
     item(mut line, mut any, p.open_guests, "the L1 cache to guests");
-    item(mut line, mut any, p.open_store, "store bypass");
+    item(mut line, mut any, p.open_store && p.store_switch == 0, "store bypass");
+    item(mut line, mut any, p.store_switch != 0, "store bypass in programs that do not ask");
     if (!any) {
         line.text("nothing this kernel knows of");
     }

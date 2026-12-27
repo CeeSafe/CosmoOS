@@ -402,3 +402,10 @@ gave up all is told apart from one that never gave up any by the mark in
 `caps`. Check: `test_cred` (`cred-parts-any-order`: 20,000 random orders of
 giving up, each step a subset of the one before), `lxpriv` (`parts`,
 `bound`) in the system and on Linux.
+
+**S22. What a thread asked of speculation holds wherever it runs, and for no
+other.** The wish is the thread's (`thread.spec`), and the CPU's registers are
+set from it at each switch to a program's thread (`x86_spec_thread`), or it is
+in the thread's own `PSTATE`. What was asked for good is not taken back by the
+thread, its children or `exec`. Check: `test_spec` (every processor and every
+wish), `lxspec` (`change`, `heirs`, `exec`, `bit`).
