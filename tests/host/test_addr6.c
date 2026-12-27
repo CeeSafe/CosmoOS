@@ -34,7 +34,7 @@
 #include <string.h>
 
 /* addr6.cee's and nd.cee's functions that only CeeSafe calls. */
-bool addr6_owns(const struct in6_addr *a);
+bool addr6_owns(uint32_t net, const struct in6_addr *a);
 void addr6_start(struct netif *nif);
 void addr6_forget(uint32_t index, bool everything);
 void addr6_disable(void);
@@ -48,7 +48,7 @@ uint32_t addr6_list_addresses(struct cosmo_netctl_addr6 *out, uint32_t most);
 uint32_t addr6_list_routes(struct cosmo_netctl_route6 *out, uint32_t most);
 uint32_t addr6_list_servers(struct cosmo_netctl_dns6 *out, uint32_t most);
 uint32_t nd_list(struct cosmo_netctl_neigh6 *out, uint32_t most);
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote);
 
 /* No raw sockets here. */
 void raw_icmp6_input(const struct mbuf *m, const struct ipv6_hdr *ip6);
@@ -88,18 +88,20 @@ static long g_refs[3];
 static unsigned nif_of(struct kobject *obj) { return (unsigned)(container_of(obj, struct netif, obj) - g_nifs); }
 void kobject_get(struct kobject *obj) { g_refs[nif_of(obj)]++; }
 void kobject_put(struct kobject *obj) { g_refs[nif_of(obj)]--; }
-struct netif *netif_find_index(unsigned index)
+struct netif *netif_find_index(uint32_t net, unsigned index)
 {
+    EXPECT(net == 0);
     if (index == 0 || index > 3)
         return NULL;
     g_refs[index - 1]++;
     return &g_nifs[index - 1];
 }
-struct netif *netif_loopback(void) { return netif_find_index(1); }
-struct netif *netif_default(void) { return netif_find_index(2); }
-bool netif_owns_ipv6(const struct in6_addr *a)
+struct netif *netif_loopback(uint32_t net) { EXPECT(net == 0); return netif_find_index(0, 1); }
+struct netif *netif_default(uint32_t net) { EXPECT(net == 0); return netif_find_index(0, 2); }
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a)
 {
-    return in6_is_loopback(a) || in6_equal(a, &g_nifs[1].ip6_ll) || in6_equal(a, &g_nifs[2].ip6_ll) || addr6_owns(a);
+    EXPECT(net == 0);
+    return in6_is_loopback(a) || in6_equal(a, &g_nifs[1].ip6_ll) || in6_equal(a, &g_nifs[2].ip6_ll) || addr6_owns(0, a);
 }
 
 /* What left: the interface, the destination MAC and the IPv6 packet. */
@@ -138,17 +140,19 @@ void tcp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, co
 {
     udp_input(nif, m, ip4, ip6);
 }
-bool tcp_pmtu_notify(const struct netaddr *l, const struct netaddr *r, uint32_t s, uint16_t m)
+bool tcp_pmtu_notify(uint32_t net, const struct netaddr *l, const struct netaddr *r, uint32_t s, uint16_t m)
 {
+    EXPECT(net == 0);
     (void)l; (void)r; (void)s; (void)m;
     return false;
 }
-bool udp_error_notify(const struct netaddr *l, const struct netaddr *r, int e, struct net_info *w, const struct mbuf *m, uint32_t at)
+bool udp_error_notify(uint32_t net, const struct netaddr *l, const struct netaddr *r, int e, struct net_info *w, const struct mbuf *m, uint32_t at)
 {
+    EXPECT(net == 0);
     (void)l, (void)r, (void)e, (void)w, (void)m, (void)at;
     return false;
 }
-bool udp_has_socket(const struct netaddr *l, const struct netaddr *r) { (void)l; (void)r; return false; }
+bool udp_has_socket(uint32_t net, const struct netaddr *l, const struct netaddr *r) { EXPECT(net == 0); (void)l; (void)r; return false; }
 bool icmp_ratelimit_allow(void) { return true; }
 uint32_t fw_input_verdict6(struct netif *n, struct mbuf *m, const struct in6_addr *s, const struct in6_addr *d, uint8_t p,
                            uint32_t at) { (void)n; (void)m; (void)s; (void)d; (void)p; (void)at; return FW_ACCEPT; }
@@ -164,7 +168,7 @@ uint32_t fw_output_verdict6(uint32_t f, struct mbuf *m, const struct in6_addr *s
 }
 bool fw_host_flow6_of(uint32_t f, struct mbuf *m, const struct in6_addr *s, const struct in6_addr *d, uint8_t p,
                       struct fw_host_flow6 *o) { (void)f; (void)m; (void)s; (void)d; (void)p; (void)o; return false; }
-void fw_host_record6(const struct fw_host_flow6 *f) { (void)f; }
+void fw_host_record6(uint32_t net, const struct fw_host_flow6 *f) { EXPECT(net == 0); (void)f; }
 
 /* ---- helpers ---- */
 
@@ -417,25 +421,25 @@ static void test_advertisement(void)
 
     /* Not ours until the link has been silent for a second. */
     struct in6_addr mine = ip("2001:db8:1::ff:fe00:1"), out;
-    EXPECT(!addr6_owns(&mine));
+    EXPECT(!addr6_owns(0, &mine));
     g_out_n = 0;
     tick(SEC / 2);
     EXPECT(sent(2, 135, "::", "ff02::1:ff00:1") && is(g_out[0].b + 48, "2001:db8:1::ff:fe00:1"));
     uint8_t bytes[20] = { 0 };
     in(ETH0, ip("fe80::9"), mine, IPPROTO_UDP, 64, bytes, sizeof(bytes));
     struct in6_addr far = ip("2001:db8:9::9");
-    ipv6_source_for(&far, &out);
+    ipv6_source_for(0, &far, &out);
     EXPECT(g_got == 0 && in6_equal(&out, &ETH0->ip6_ll));
     tick(SEC);
-    EXPECT(addr6_owns(&mine) && listed("2001:db8:1::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_VALID);
+    EXPECT(addr6_owns(0, &mine) && listed("2001:db8:1::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_VALID);
     in(ETH0, ip("fe80::9"), mine, IPPROTO_UDP, 64, bytes, sizeof(bytes));
     EXPECT(g_got == 1);
-    ipv6_source_for(&far, &out);
+    ipv6_source_for(0, &far, &out);
     EXPECT(in6_equal(&out, &mine));
     struct in6_addr near = ip("fe80::9");
-    ipv6_source_for(&near, &out);
+    ipv6_source_for(0, &near, &out);
     EXPECT(in6_equal(&out, &ETH0->ip6_ll));
-    ipv6_source_for(&mine, &out);
+    ipv6_source_for(0, &mine, &out);
     EXPECT(in6_equal(&out, &mine));
 
     /* What is not a router's on this link changes nothing: a hop on the way, a sender with a far address, a code, an
@@ -480,7 +484,7 @@ static void test_lives(void)
     EXPECT(listed("2001:db8:1::ff:fe00:1")->valid_ms == 7200000 && listed("2001:db8:1::ff:fe00:1")->preferred_ms == 0);
     tick(SEC / 2);
     tick(SEC);
-    ipv6_source_for(&far, &out);
+    ipv6_source_for(0, &far, &out);
     EXPECT(is(&out, "2001:db8:6::ff:fe00:1"));
     /* Under two hours, a shorter life changes nothing; a longer one does. */
     ra(1800);
@@ -497,21 +501,21 @@ static void test_lives(void)
     ra_from("fe80::1", 255);
     EXPECT(listed("2001:db8:1::ff:fe00:1")->valid_ms == 0xffffffff);
     /* The router goes: its default route with it, at once when it says so and at its time when it does not. */
-    EXPECT(ipv6_route(&far) == ETH0);
+    EXPECT(ipv6_route(0, &far) == ETH0);
     netif_put(ETH0);
     ra(0);
     ra_from("fe80::1", 255);
-    EXPECT(ipv6_route(&far) == NULL);
+    EXPECT(ipv6_route(0, &far) == NULL);
     ra(30);
     ra_from("fe80::1", 255);
     tick(30 * SEC - 1);
-    EXPECT(ipv6_route(&far) == ETH0);
+    EXPECT(ipv6_route(0, &far) == ETH0);
     netif_put(ETH0);
     g_now++;
-    EXPECT(ipv6_route(&far) == NULL);                      /* before the worker has looked */
+    EXPECT(ipv6_route(0, &far) == NULL);                      /* before the worker has looked */
     /* An address at the end of its life goes, and nobody is told anything for it. */
     tick(86400 * SEC);
-    EXPECT(listed("2001:db8:6::ff:fe00:1") == NULL && addr6_owns(&mine));
+    EXPECT(listed("2001:db8:6::ff:fe00:1") == NULL && addr6_owns(0, &mine));
     clean();
 }
 
@@ -542,9 +546,9 @@ static void test_duplicates(void)
     in(ETH0, ip("fe80::9"), ip("ff02::1:ff00:1"), IPPROTO_ICMPV6, 255, ns, 32);
     EXPECT(g_out_n == 0);
     tick(SEC);
-    EXPECT(listed("2001:db8:1::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_DUPLICATE && !addr6_owns(&a1));
-    EXPECT(listed("2001:db8:2::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_DUPLICATE && !addr6_owns(&a2));
-    EXPECT(listed("2001:db8:3::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_VALID && addr6_owns(&a3));
+    EXPECT(listed("2001:db8:1::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_DUPLICATE && !addr6_owns(0, &a1));
+    EXPECT(listed("2001:db8:2::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_DUPLICATE && !addr6_owns(0, &a2));
+    EXPECT(listed("2001:db8:3::ff:fe00:1")->state == COSMO_NETCTL_ADDR6_VALID && addr6_owns(0, &a3));
     /* Ours now: whoever asks for it is told, one who has no address by telling everybody. */
     in(ETH0, ip("fe80::9"), ip("ff02::1:ff00:1"), IPPROTO_ICMPV6, 255, ns, 32);
     EXPECT(sent(2, 136, "2001:db8:3::ff:fe00:1", "fe80::9") && g_out[0].b[44] == 0x60 && g_out[0].mac[5] == 9 &&
@@ -557,7 +561,7 @@ static void test_duplicates(void)
     memcpy(na + 8, &a3, 16);
     in(ETH0, a3, ip("ff02::1"), IPPROTO_ICMPV6, 255, na, 32);
     in(ETH0, ip("fe80::9"), ip("ff02::1"), IPPROTO_ICMPV6, 255, na, 32);
-    EXPECT(addr6_owns(&a3));
+    EXPECT(addr6_owns(0, &a3));
     clean();
 }
 
@@ -619,14 +623,14 @@ static void test_by_hand(void)
     EXPECT(addr6_set_address(ETH1, &a, 64, true) == 0 && addr6_set_address(ETH1, &a, 64, true) == -EEXIST);
     tick(0);
     EXPECT(sent(3, 135, "::", "ff02::1:ff00:5"));          /* asked about, like any other */
-    EXPECT(!addr6_owns(&a));
+    EXPECT(!addr6_owns(0, &a));
     tick(SEC);
-    EXPECT(addr6_owns(&a) && listed("2001:db8:a::5")->valid_ms == 0xffffffff);
+    EXPECT(addr6_owns(0, &a) && listed("2001:db8:a::5")->valid_ms == 0xffffffff);
     EXPECT(addr6_set_address(ETH1, &b, 64, true) == 0 && routes() == 1);
     EXPECT(addr6_set_route(ETH1, &net, 48, &gw, true) == 0 && addr6_set_route(ETH1, &net, 48, &gw, true) == -EEXIST);
-    EXPECT(ipv6_route(&lan) == ETH1);
+    EXPECT(ipv6_route(0, &lan) == ETH1);
     netif_put(ETH1);
-    ipv6_source_for(&lan, &out);
+    ipv6_source_for(0, &lan, &out);
     EXPECT(in6_equal(&out, &a));
     /* The longest prefix wins; of two as long, the one by hand. */
     struct in6_addr host = ip("2001:db8:b::9"), gw2 = ip("2001:db8:a::2");
@@ -654,7 +658,7 @@ static void test_by_hand(void)
     addr6_forget(3, false);
     EXPECT(addresses() == 1 && routes() == 2);
     ETH1->flags &= ~NETIF_UP;
-    EXPECT(ipv6_route(&lan) == NULL);
+    EXPECT(ipv6_route(0, &lan) == NULL);
     addr6_forget(3, true);
     EXPECT(addresses() == 0 && routes() == 0);
     clean();

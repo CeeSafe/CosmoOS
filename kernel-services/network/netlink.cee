@@ -47,6 +47,7 @@ extern "C" {
         state: u32;
         udp: udp_pcb;
         un: *mut unix_sock;
+        netns: u32;
     }
     struct process {
         pid: u32;
@@ -57,6 +58,7 @@ extern "C" {
     fn mbufq_bound(q: *mut mbufq, maxbytes: u32);
     fn mbufq_enqueue(q: *mut mbufq, m: *mut mbuf) -> bool;
     fn mbufq_drain(q: *mut mbufq);
+    fn netns_act(net: u32) -> u32;
     fn m_getcl() -> *mut mbuf;
     fn m_append(m: *mut mbuf, src: *void, len: u32) -> i32;
     fn m_freem(m: *mut mbuf);
@@ -215,13 +217,16 @@ unsafe fn release(s: *mut socket) {
     kfree(peer as *mut void);
 }
 
-/// The groups `peer` hears from now on: those of `keep` that it hears, and `more`. The first to hear anything has the
-/// present noted first, so that news is what changed since.
+/// The groups `peer` hears from now on: those of `keep` that it hears, and `more`. The first of a network to hear
+/// anything has the present noted first, so that news is what changed since.
 /// Safety: `peer` is a live socket's.
 unsafe fn hear(peer: *mut Peer, keep: u32, more: u32) {
     let p = Ptr.toBorrow(peer as *Peer);
-    if (more != 0 && LISTENERS.loadWith(LoadOrdering.Acquire) == 0) {
+    let net = Ptr.toBorrow(p.sock as *socket).netns;
+    if (more != 0 && !heardIn(net)) {
+        let was = netns_act(net);
         rtnetlink_listen();
+        netns_act(was);
     }
     let state = spin_lock_irqsave(peersLock());
     let had = p.groups.loadWith(LoadOrdering.Relaxed);
@@ -235,16 +240,34 @@ unsafe fn hear(peer: *mut Peer, keep: u32, more: u32) {
     spin_unlock_irqrestore(peersLock(), state);
 }
 
-/// Whether anybody hears any news.
+/// Whether anybody hears any news, in any network.
 @export("netlink_heard")
 fn heard() -> bool => LISTENERS.loadWith(LoadOrdering.Acquire) != 0;
 
-/// Whether a port is taken.
+/// Whether anybody in network `net` does.
+/// Safety: the list's lock is taken here.
+@export("netlink_heard_in")
+unsafe fn heardIn(net: u32) -> bool {
+    var yes = false;
+    let state = spin_lock_irqsave(peersLock());
+    var node = after(peers());
+    while (node != peers() && !yes) {
+        let p = Ptr.toBorrow(ofLink(node) as *Peer);
+        node = after(node);
+        yes = p.groups.loadWith(LoadOrdering.Relaxed) != 0 && !p.sock.isNull() &&
+            Ptr.toBorrow(p.sock as *socket).netns == net;
+    }
+    spin_unlock_irqrestore(peersLock(), state);
+    return yes;
+}
+
+/// Whether a port is taken in network `net`.
 /// Safety: the lock is held.
-unsafe fn taken(port: u32) -> bool {
+unsafe fn taken(net: u32, port: u32) -> bool {
     var node = after(peers());
     while (node != peers()) {
-        if (Ptr.toBorrow(ofLink(node) as *Peer).port == port) {
+        let p = Ptr.toBorrow(ofLink(node) as *Peer);
+        if (p.port == port && !p.sock.isNull() && Ptr.toBorrow(p.sock as *socket).netns == net) {
             return true;
         }
         node = after(node);
@@ -258,12 +281,13 @@ unsafe fn taken(port: u32) -> bool {
 unsafe fn claim(s: *mut socket, ask: u32) -> i32 {
     let p = Ptr.toBorrowMut(peerOf(s));
     let me = process_current();
+    let net = Ptr.toBorrow(s as *socket).netns;
     var rc: i32 = 0;
     let state = spin_lock_irqsave(peersLock());
     if (p.port != 0) {
         rc = if (ask == 0 || ask == p.port) 0 else -EINVAL;
     } else if (ask != 0) {
-        if (taken(ask)) {
+        if (taken(net, ask)) {
             rc = -EADDRINUSE;
         } else {
             p.port = ask;
@@ -271,7 +295,7 @@ unsafe fn claim(s: *mut socket, ask: u32) -> i32 {
     } else {
         var port = if (me.isNull()) 0 else Ptr.toBorrow(me as *process).pid;
         var next: u32 = 0xFFFFEFFF; // above every process's number
-        while (port == 0 || taken(port)) {
+        while (port == 0 || taken(net, port)) {
             port = next;
             next -= 1;
         }
@@ -347,10 +371,10 @@ unsafe fn deliver(s: *mut socket, data: *u8, len: u32, groups: u32) -> i32 {
     return if (kept) 0 else -ENOBUFS;
 }
 
-/// Queues a datagram on every socket that hears a group of `groups`.
+/// Queues a datagram on every socket of network `net` that hears a group of `groups`.
 /// Safety: `data` has `len` readable bytes; no lock is held.
 @export("netlink_tell")
-unsafe fn tell(groups: u32, data: *u8, len: u32) {
+unsafe fn tell(net: u32, groups: u32, data: *u8, len: u32) {
     var last: u64 = 0;
     loop {
         // One at a time, held by a reference: a socket's release takes the list's lock.
@@ -360,7 +384,8 @@ unsafe fn tell(groups: u32, data: *u8, len: u32) {
         while (node != peers() && sock.isNull()) {
             let p = Ptr.toBorrow(ofLink(node) as *Peer);
             node = after(node);
-            if (p.id > last && (p.groups.loadWith(LoadOrdering.Relaxed) & groups) != 0) {
+            if (p.id > last && (p.groups.loadWith(LoadOrdering.Relaxed) & groups) != 0 &&
+                Ptr.toBorrow(p.sock as *socket).netns == net) {
                 last = p.id;
                 sock = sock_wake_ref(p.sock);
             }
@@ -440,7 +465,9 @@ unsafe fn send(s: *mut socket, data: *void, len: usize, to: *netaddr) -> i64 {
         let flags = half(msg, 6);
         var err: i32 = 0;
         if ((flags & NLM_F_REQUEST) != 0 && half(msg, 4) >= NLMSG_MIN_TYPE) {
+            let was = netns_act(Ptr.toBorrow(s as *socket).netns);
             err = rtnetlink_request(s, msg.ptr, truncate<u32>(size));
+            netns_act(was);
         }
         if (err != 0 || (flags & NLM_F_ACK) != 0) {
             acknowledge(s, msg, err);

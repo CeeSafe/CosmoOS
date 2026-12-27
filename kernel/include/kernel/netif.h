@@ -22,6 +22,7 @@
 #define NETIF_NODEFAULT (1u << 4)  /* never the machine's default interface (a tap: a point-to-point owner link) */
 #define NETIF_FORWARD  (1u << 5)  /* forward IPv4 datagrams arriving here that are not for the host (a tap, never the real NIC) */
 #define NETIF_MASQUERADE (1u << 6) /* masquerade flows forwarded from here: rewrite source to the egress address (a tap) */
+#define NETIF_MANY     (1u << 8)   /* a bridge: whoever is on its subnet is a guest of its own (a tap has one) */
 #define NETIF_AUTOCONF (1u << 7)   /* a NIC driver's interface: IPv4 from fw_cfg opt/cosmo/ipv4, else DHCP (kernel/net/dhcp.h) */
 
 /* nif->caps, set by the driver before netif_register (unit 11). */
@@ -37,10 +38,10 @@ struct netif_ops {
     /* Mandatory: last reference dropped after netif_unregister; free the
      * memory the netif is embedded in (netif_release_static for static). */
     void (*release)(struct netif *nif);
-    /* Optional diagnostic: descriptors handed to the device and not yet
-     * completed, and the ring's capacity in `*capacity`. A statistic
-     * (racy against the completion path); any context. NULL: unknown. */
+    /* Optional diagnostic: descriptors handed to the device and not yet completed, and the ring's capacity in
+     * `*capacity`. A statistic (racy against the completion path); any context. NULL: unknown. */
     unsigned (*tx_pending)(struct netif *nif, unsigned *capacity);
+    void (*remove)(struct netif *nif);   /* takes an interface that is only software away; NULL: a device's stays */
 };
 
 struct netif_stats {
@@ -50,7 +51,7 @@ struct netif_stats {
 
 struct netif {
     struct kobject obj;
-    char name[8];
+    char name[16];
     unsigned index;
     uint8_t mac[6];
     uint32_t mtu;
@@ -66,6 +67,7 @@ struct netif {
     struct list_node link;
     spinlock_t lock;
     uint32_t mtu_max;                   /* the driver's `mtu`, which netif_register keeps: what the device takes */
+    uint32_t net; size_t port;           /* the network it is in (netns.cee), and its place in a bridge (netdev.cee) */
 };
 
 void net_init(void);          /* mbufs, CPU 0's worker, loopback, protocols */
@@ -79,11 +81,10 @@ void net_start_workers(void); /* after SMP bring-up: one pinned worker per onlin
  * IPv6 link-local address; the registry takes its own reference, the creator keeps reference 1. -EINVAL (bad fields, no
  * release), -EEXIST on a duplicate name, -ENOSPC with NETIF_MAX registered. */
 int netif_register(struct netif *nif);
-/* Take the interface down for good: no transmit or receive after this
- * returns, no packet of its left in the receive queue or on the worker,
- * its ARP and ND entries gone, the registry's reference dropped. The
- * driver then tears its queues down and drops its own reference; the
- * release frees the memory when the last holder is gone. Sleeps. */
+/* Take the interface down for good: no transmit or receive after this returns, no packet of its left in the
+ * receive queue or on the worker, its ARP and ND entries gone, the registry's reference dropped. The driver then
+ * tears its queues down and drops its own reference; the release frees the memory when the last holder is gone.
+ * Sleeps. */
 void netif_unregister(struct netif *nif);
 void netif_release_static(struct netif *nif);
 /* The largest IP datagram the interface sends whole, from NETIF_MTU_MIN
@@ -93,25 +94,30 @@ void netif_release_static(struct netif *nif);
 #define NETIF_MTU_MIN 576u   /* what IPv4 asks of every link (RFC 791); below 1280 IPv6 has no large segments */
 int netif_set_mtu(struct netif *nif, uint32_t mtu);
 
-/* Lookups return a referenced pointer (netif_put when done) or NULL. */
+/* Lookups return a referenced pointer (netif_put when done) or NULL. `net` is a network's number, 0 the machine's
+ * (netns.cee); a lookup or a listing without one is of the network that the calling thread acts in. */
 struct netif *netif_find(const char *name);
 /* The registered interfaces' names, comma-separated, in registration
  * order; returns how many there are (the self-test runner's census). */
 unsigned netif_names(char *buf, size_t n);
-struct netif *netif_default(void);            /* the non-loopback interface that is up, or NULL */
+struct netif *netif_find_index(uint32_t net, unsigned index);
+struct netif *netif_default(uint32_t net);    /* the non-loopback interface that is up, or NULL */
 /* The first such interface that has an IPv4 address: IPv4's default route
  * (a NIC still without a lease does not hide a later one that has one). */
-struct netif *netif_default_ipv4(void);
-struct netif *netif_connected(uint32_t dst);  /* the up interface whose subnet holds dst, longest prefix; referenced or NULL */
-struct netif *netif_loopback(void);
+struct netif *netif_default_ipv4(uint32_t net);
+struct netif *netif_connected(uint32_t net, uint32_t dst);  /* the up interface whose subnet holds dst, longest prefix */
+struct netif *netif_loopback(uint32_t net);
+bool netif_known(uint32_t net, unsigned index);
+uint32_t netif_addr_of(uint32_t net, unsigned index);
+int netif_move(struct netif *nif, uint32_t net, const char *name);
+int netif_rename(struct netif *nif, const char *name);
+struct netif *netif_any_in(uint32_t net);
 
-/* One interface as the listings copy it (/proc/net, the Linux interface
- * ioctls, netctl's interface section; design.md, "Inspecting the
- * stack"): a copy, so a reader formats it with no lock held. The IPv4
- * triple is read as the packet paths read it (netif_set_ipv4): an
- * address with a mask and gateway that went with an address. */
+/* One interface as the listings copy it (/proc/net, the Linux interface ioctls, netctl's interface section;
+ * design.md, "Inspecting the stack"): a copy, so a reader formats it with no lock held. The IPv4 triple is read
+ * as the packet paths read it (netif_set_ipv4): an address with a mask and gateway that went with an address. */
 struct netif_info {
-    char name[8];
+    char name[16];
     unsigned index;
     unsigned flags;                     /* NETIF_* */
     uint32_t mtu;
@@ -119,6 +125,7 @@ struct netif_info {
     uint32_t addr, mask, gateway;       /* network byte order; 0 = unset */
     struct in6_addr ip6_ll;             /* the link-local address; lo's is ::1 */
     struct netif_stats stats;           /* counters, each a whole value, not one instant together */
+    uint32_t kind, peer, peer_net, master;   /* NETDEV_* (netdev.cee), the index of a pair's other end and its network, its bridge's */
 };
 /* Every registered interface in registration order (lo first); writes at
  * most `max` and returns how many there are (at most NETIF_MAX, so a
@@ -134,8 +141,8 @@ void netif_set_ipv4(struct netif *nif, uint32_t addr, uint32_t mask, uint32_t ga
 void netif_set_up(struct netif *nif, bool up);
 void netif_set_forward(struct netif *nif, bool on);   /* NETIF_FORWARD: forward not-for-us datagrams that arrive here */
 void netif_set_masquerade(struct netif *nif, bool on);   /* NETIF_MASQUERADE: source-NAT flows forwarded from here */
-bool netif_owns_ipv4(uint32_t addr);          /* one of our addresses (any interface) */
-bool netif_owns_ipv6(const struct in6_addr *a);
+bool netif_owns_ipv4(uint32_t net, uint32_t addr);   /* one of that network's addresses (any interface) */
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a);
 
 /* Driver -> stack: takes the packet, any context (dropped once GONE).
  * The packet is steered to a CPU's receive queue by its flow hash, so
@@ -156,11 +163,9 @@ struct net_cpu_stats {
     uint64_t rx_queued, rx_dropped, rx_steered_here, work_runs;
 };
 bool netif_cpu_stats(unsigned cpu, struct net_cpu_stats *out);   /* false: no such worker */
-/* Test hook: called on the worker, inside a read-side section (no
- * blocking), for every received packet before input; return false to
- * take the packet (the hook then owns it). Clearing (fn NULL) returns
- * only after a grace period: the old hook is no longer running anywhere
- * and its `arg` may be freed. Thread context. */
+/* Test hook: called on the worker, inside a read-side section (no blocking), for every received packet before
+ * input; return false to take the packet (the hook then owns it). Clearing (fn NULL) returns only after a grace
+ * period: the old hook is no longer running anywhere and its `arg` may be freed. Thread context. */
 typedef bool (*netif_rx_hook_fn)(struct netif *nif, struct mbuf *m, void *arg);
 void netif_set_rx_hook(netif_rx_hook_fn fn, void *arg);
 #if CONFIG_DEBUG
@@ -180,13 +185,11 @@ unsigned netif_rxq_count(const struct netif *nif);
  * inside the read-side section that keeps the ring alive. */
 bool netif_tx_pending(struct netif *nif, unsigned *pending, unsigned *capacity);
 
-/*
- * Where a send spends its time: while the probe is set, netif_transmit times each call the setting thread makes into
- * the named interface's transmit (the ring write and, on a device model that transmits synchronously, the backend
- * behind it) and counts the ones the driver refused for want of a descriptor. Other threads' and other interfaces'
- * sends are not counted. For net-nicbench, which reads it around each send to split the send's cost into the stack's
- * share and the driver's; off by default so no other boot pays the clock reads.
- */
+/* Where a send spends its time: while the probe is set, netif_transmit times each call the setting thread makes
+ * into the named interface's transmit (the ring write and, on a device model that transmits synchronously, the
+ * backend behind it) and counts the ones the driver refused for want of a descriptor. Other threads' and other
+ * interfaces' sends are not counted. For net-nicbench, which reads it around each send to split the send's cost
+ * into the stack's share and the driver's; off by default so no other boot pays the clock reads. */
 struct netif_tx_probe {
     uint64_t calls;         /* transmits timed */
     uint64_t ns_total;      /* inside the driver, summed */
@@ -216,11 +219,9 @@ struct net_work {
 };
 void net_work_init(struct net_work *w, net_work_fn fn, void *arg);
 bool net_work_queue(struct net_work *w);      /* any context; true if newly queued, false while already queued */
-/* Thread context, not on a worker: returns once every running worker has
- * finished what it had started -- a packet it had dequeued, a work item it
- * was running -- and everything queued to it before the call. A reference
- * a worker took while it ran (TCP's and UDP's wake references on a socket)
- * has been put. */
+/* Thread context, not on a worker: returns once every running worker has finished what it had started -- a
+ * packet it had dequeued, a work item it was running -- and everything queued to it before the call. A reference
+ * a worker took while it ran (TCP's and UDP's wake references on a socket) has been put. */
 void net_workers_barrier(void);
 
 /* Test hook for the loopback path: called for every packet before it

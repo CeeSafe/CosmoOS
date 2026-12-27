@@ -47,7 +47,8 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
+        net: AtomicU32;
         mac: [u8; 6];
         index: u32;
         ip4: netif_ip4;
@@ -61,7 +62,7 @@ extern "C" {
         link: list_node;
     }
     struct dhcp_lease_info {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         ndns: u8;
         addr: u32;
@@ -133,6 +134,7 @@ extern "C" {
     @effects()
     fn netparse_dhcp_opt(opts: *u8, len: u32, code: u8, olen: *mut u8) -> i32;
     @effects()
+    fn netns_here() -> u32;
     fn ipv4_route_add(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -> i32;
     @effects()
     fn ipv4_routes_drop(index: u32, leaseOnly: bool);
@@ -1268,12 +1270,13 @@ fn copyName(to: SliceMut<u8>, from: Slice<u8>) {
     to[n] = 0;
 }
 
-/// dhcp.h's dhcp_lease_list: every client, at one `now`. Returns how many were written. Any context.
+/// dhcp.h's dhcp_lease_list: every client in the caller's network, at one `now`. Returns how many were written. Any context.
 /// Safety: `out` points to `max` writable dhcp_lease_infos.
 @export("dhcp_lease_list")
 unsafe fn leaseList(out: *mut dhcp_lease_info, max: u32) -> u32 {
     var n: u32 = 0;
     let now = clock_now_ns();
+    let net = netns_here();
     for (i in 0..MAX_CLIENTS) {
         if (n >= max) {
             break;
@@ -1282,7 +1285,7 @@ unsafe fn leaseList(out: *mut dhcp_lease_info, max: u32) -> u32 {
         let s = spin_lock_irqsave(tableLock());
         let b = Ptr.toBorrow(cp as *Client);
         let live = b.in_use.loadWith(LoadOrdering.Relaxed) && !b.stopping;
-        if (!live) {
+        if (!live || Ptr.toBorrow(b.nif as *netif).net.loadWith(LoadOrdering.Relaxed) != net) {
             spin_unlock_irqrestore(tableLock(), s);
             continue;
         }
@@ -1290,7 +1293,7 @@ unsafe fn leaseList(out: *mut dhcp_lease_info, max: u32) -> u32 {
         let c = Ptr.toBorrow(cp as *Client);
         let o = Ptr.toBorrowMut(out.add(n as usize));
         n = n + 1;
-        o.ifname = [0; 8];
+        o.ifname = [0; 16];
         let name = Ptr.toBorrow(c.nif as *netif).name;
         copyName(mut o.ifname[..], name[..]);
         o.state = truncate<u8>(c.state);

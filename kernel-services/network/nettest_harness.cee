@@ -67,7 +67,7 @@ extern "C" {
 
     fn kprintf(format: *CChar, ...);
     fn fwcfg_get_string(key: *CChar, buf: *mut CChar, len: usize) -> bool;
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_put(nif: *mut netif);
     fn ksock_get(s: *mut socket);
     fn ksock_put(s: *mut socket);
@@ -606,7 +606,7 @@ unsafe fn harness(reason: *mut *CChar) -> bool {
         KernelLog.send(LogLevel.Info, line);
         return true;
     }
-    let nif = netif_default();
+    let nif = netif_default(0);
     if (nif.isNull() || Ptr.toBorrow(nif as *netif).ip4.addr == 0) {
         return failed(reason, "check failed: nif != NULL && nif->ip4.addr != 0\0");
     }

@@ -6,7 +6,7 @@
 // designated initialisers, which the interface layer registers, links and changes. CeeSafe touches them only in
 // loopback_init, before registration, and through the pointers C passes back.
 
-@header("kernel/netif.h", "kernel/net/ether.h", "kernel/net/ip.h")
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/netif.h", "kernel/net/ether.h", "kernel/net/ip.h")
 extern "C" {
     /// kernel/include/kernel/mbuf.h: what transmit changes.
     struct mbuf {
@@ -23,25 +23,35 @@ extern "C" {
     struct netif_ops {
         transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
         release: extern "C" fn(*mut netif);
+        remove: extern "C" fn(*mut netif);
     }
     struct netif_ip4 {
         addr: u32;
         mask: u32;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mtu: u32;
         flags: u32;
         ip4: netif_ip4;
         ip6_ll: in6_addr;
         ops: *netif_ops;
         caps: u32;
+        net: u32;
     }
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
 
     fn m_freem(m: *mut mbuf);
     fn netif_rx(nif: *mut netif, m: *mut mbuf);
     fn netif_register(nif: *mut netif) -> i32;
     fn netif_release_static(nif: *mut netif);
+    fn netif_unregister(nif: *mut netif);
+    fn kmalloc(size: usize, flags: u32) -> *mut void;
+    fn kfree(p: *mut void);
+    fn netif_put(nif: *mut netif);
 }
 
 /// netif.h's NETIF_* and NETIF_CAP_*; mbuf.h's M_CSUM_OK and NET_CSUM_TX.
@@ -114,4 +124,46 @@ fn init() {
         LO.ip6_ll.s6_addr[15] = 1; // ::1
         netif_register(borrow mut LO as *mut netif);
     }
+}
+
+/// The loopbacks of the other networks (netns.cee): `lo`'s own transmit, and memory of their own.
+static mut MORE_OPS: netif_ops = netif_ops { transmit: transmit, release: freed, remove: remove };
+
+/// Safety: `nif` is one that loopback_make made, used by nothing after this.
+@callback
+unsafe fn freed(nif: *mut netif) {
+    kfree(nif as *mut void);
+}
+
+/// Safety: `nif` is a registered one that loopback_make made, and its network ends.
+@callback
+unsafe fn remove(nif: *mut netif) {
+    netif_unregister(nif);
+    netif_put(nif); // its maker's
+}
+
+/// A `lo` for network `net`, which is down: 0 or the errno.
+/// Safety: thread context; the caller holds the network.
+@export("loopback_make")
+unsafe fn make(net: u32) -> i32 {
+    let nif = kmalloc(layoutOf<netif>().size, KMEM_ZERO) as *mut netif;
+    if (nif.isNull()) {
+        return -ENOMEM;
+    }
+    let n = Ptr.toBorrowMut(nif);
+    n.name[0] = 108; // "lo"
+    n.name[1] = 111;
+    n.mtu = 65535;
+    n.flags = NETIF_LOOPBACK | NETIF_NOARP;
+    n.caps = NETIF_CAP_TXCSUM | NETIF_CAP_RXCSUM;
+    n.ops = borrow MORE_OPS as *netif_ops;
+    n.ip4.addr = INADDR_LOOPBACK_N;
+    n.ip4.mask = LOOPBACK_MASK_N;
+    n.ip6_ll.s6_addr[15] = 1; // ::1
+    n.net = net;
+    let rc = netif_register(nif);
+    if (rc != 0) {
+        kfree(nif as *mut void);
+    }
+    return rc;
 }

@@ -40,7 +40,7 @@ extern "C" {
 @header("uapi/cosmo/netctl.h")
 extern "C" {
     struct cosmo_netctl_lease {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         addr: u32;
         mask: u32;
@@ -48,7 +48,7 @@ extern "C" {
         remaining_ms: u32;
     }
     struct cosmo_netctl_if {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -58,7 +58,7 @@ extern "C" {
         mac: [u8; 6];
     }
     struct cosmo_netctl_route {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: u32;
         mask: u32;
         gateway: u32;
@@ -66,13 +66,13 @@ extern "C" {
         flags: u32;
     }
     struct cosmo_netctl_neigh {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: u32;
         mac: [u8; 6];
         state: u8;
     }
     struct cosmo_netctl_addr6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         prefix: u8;
         state: u8;
@@ -81,7 +81,7 @@ extern "C" {
         preferred_ms: u32;
     }
     struct cosmo_netctl_route6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         dst: [u8; 16];
         gateway: [u8; 16];
         prefix: u8;
@@ -89,7 +89,7 @@ extern "C" {
         expires_ms: u32;
     }
     struct cosmo_netctl_neigh6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         mac: [u8; 6];
         state: u8;
@@ -105,7 +105,7 @@ extern "C" {
         gateway: [u8; 16];
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 10;
+    const VERSION: u16 = 11;
     @cvalue(
         "COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && sizeof(struct cosmo_netctl_ip6) == 56 && sizeof(struct cosmo_netctl_list) == 4 && sizeof(struct cosmo_netctl_filter_list) == 8 && sizeof(struct cosmo_netctl_net6_list) == 12",
     )
@@ -386,7 +386,7 @@ unsafe fn record(r: borrow Records, i: usize) -> *u8 => at(r.at + i * r.size);
 /// The lease DHCP holds for this interface, while the interface still has the lease's address and mask: one set by
 /// hand since (ifconfig) is not the lease's, and is shown as static.
 /// Safety: `s` is load's.
-unsafe fn leaseOf(s: borrow Sections, ifname: borrow [u8; 8], addr: u32, mask: u32) -> usize? {
+unsafe fn leaseOf(s: borrow Sections, ifname: borrow [u8; 16], addr: u32, mask: u32) -> usize? {
     for (i in 0..s.leases.count) {
         let l = Ptr.toBorrow(record(borrow s.leases, i) as *cosmo_netctl_lease);
         if (l.state >= BOUND && l.state <= REBINDING && same(l.ifname[..], ifname[..]) && l.addr == addr &&
@@ -400,7 +400,7 @@ unsafe fn leaseOf(s: borrow Sections, ifname: borrow [u8; 8], addr: u32, mask: u
 // --- what is there ---
 
 /// Whether a record of interface `name` is one asked for: any, or `dev`'s.
-fn wanted(name: borrow [u8; 8], dev: Slice<u8>) -> bool => dev.length == 0 || same(cName(name[..]), dev);
+fn wanted(name: borrow [u8; 16], dev: Slice<u8>) -> bool => dev.length == 0 || same(cName(name[..]), dev);
 
 /// "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65535 state UNKNOWN" and, unless a family was asked for, the link/ line.
 /// Safety: any.
@@ -680,7 +680,7 @@ unsafe fn isAddresses(s: borrow Sections, r: borrow cosmo_netctl_route6) -> bool
 }
 
 /// Safety: any.
-unsafe fn neighbour(a: Slice<u8>, ifname: borrow [u8; 8], m: borrow [u8; 6], state: u8) {
+unsafe fn neighbour(a: Slice<u8>, ifname: borrow [u8; 16], m: borrow [u8; 6], state: u8) {
     var out: [u8; 128] = [0; 128];
     var w = TextWriter.create(mut out[..]);
     address(mut w, a);
@@ -839,11 +839,11 @@ unsafe fn changeRoute(add: bool, word: Slice<u8>, via: Slice<u8>, dev: Slice<u8>
                 continue;
             }
             if (add && via.length != 0 && direct && alike(borrow gateway, borrow r.dst, r.prefix)) {
-                name[..8].copyFrom(r.ifname[..]);
+                name = r.ifname;
             }
             if (!add && r.origin == FROM_HAND && r.prefix == net.bits && same(r.dst[..], net.addr[..]) &&
                 (via.length == 0 || same(r.gateway[..], gateway[..]))) {
-                name[..8].copyFrom(r.ifname[..]);
+                name = r.ifname;
                 gateway = r.gateway;
                 break;
             }

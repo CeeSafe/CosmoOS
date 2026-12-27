@@ -5125,6 +5125,16 @@ See the [history index](README.md).
     fourteen faults; they are fixed.
   - Backlog SEC-10 narrowed, SEC-24 opened.
   - Report: `docs/audit/2026-12-24-container-limits-report.md`.
+- **A container's network** (2026-12-24, `container-network`):
+  - Networks of their own (`netns.cee`), by the thread: interfaces, sockets, packets,
+    routes, ports and firewalls each say which they belong to.
+  - Pairs of interfaces and bridges (`netdev.cee`), made, moved, named and joined by
+    netlink; `net.ipv4.ip_forward`; `CLONE_NEWNET`, `/proc/PID/ns/net`.
+  - Interface names of 16 bytes: netctl version 11, module ABI 13.
+  - `lxnet`; `test_netdev`, and every network host test. Read again on 2026-12-26 by
+    somebody who had not written it: 14 findings.
+  - Backlog SEC-10, SEC-23 and NET-17 narrowed.
+  - Report: `docs/audit/2026-12-24-container-network-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

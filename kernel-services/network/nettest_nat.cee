@@ -35,7 +35,7 @@ extern "C" {
         tx_packets: u64;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         flags: u32;
         ip4: netif_ip4;
         stats: netif_stats;
@@ -76,7 +76,7 @@ extern "C" {
     fn tap_recv(t: *mut tap) -> *mut mbuf;
     fn netif_find(name: *CChar) -> *mut netif;
     fn netif_put(nif: *mut netif);
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_set_up(nif: *mut netif, up: bool);
     fn netif_set_forward(nif: *mut netif, on: bool);
     fn netif_set_masquerade(nif: *mut netif, on: bool);
@@ -603,7 +603,7 @@ unsafe fn otherInterface(notThis: *mut netif) -> *mut netif {
 /// Safety: the runner's `reason`; `second` is referenced.
 unsafe fn secondBody(reason: *mut *CChar, second: *mut netif) -> bool {
     // The other takes over as soon as the first is down.
-    let now = netif_default();
+    let now = netif_default(0);
     if (now != second) {
         return failed(reason, "check failed: now == second\0");
     }
@@ -658,9 +658,9 @@ unsafe fn secondBody(reason: *mut *CChar, second: *mut netif) -> bool {
 }
 
 /// The length of an interface's name, up to its terminator.
-fn nameLen(name: borrow [u8; 8]) -> usize {
+fn nameLen(name: borrow [u8; 16]) -> usize {
     var len: usize = 0;
-    while (len < 8 && name[len] != 0) {
+    while (len < 16 && name[len] != 0) {
         len += 1;
     }
     return len;
@@ -670,7 +670,7 @@ fn nameLen(name: borrow [u8; 8]) -> usize {
 /// Safety: the runner's `reason`.
 @export("selftest_net_second_nic")
 unsafe fn secondNic(reason: *mut *CChar) -> bool {
-    let first = netif_default();
+    let first = netif_default(0);
     if (first.isNull()) {
         var buffer: [u8; 96] = [0; 96];
         var line = TextWriter.create(mut buffer[..]);
@@ -692,7 +692,7 @@ unsafe fn secondNic(reason: *mut *CChar) -> bool {
     // Whatever happened, the machine leaves with its default interface back: a later test that finds it down would
     // fail for this test's reason and say nothing about its own.
     netif_set_up(first, true);
-    let again = netif_default();
+    let again = netif_default(0);
     if (ok) {
         ok = again == first;
         if (!ok) {

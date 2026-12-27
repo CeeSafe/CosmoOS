@@ -44,11 +44,10 @@ enum thread_state {
 
 #define THREAD_FLAG_IDLE  (1u << 0)  /* a CPU's idle thread */
 #define THREAD_FLAG_BOOT  (1u << 1)  /* thread 0: stack is the boot stack */
-/* Switched out by preemption -- an interrupt return or preempt_enable --
- * at a point of its code it did not choose, so it may be between the two
- * instructions of a per-CPU access (the pointer to its CPU's block, then
- * the field) and must resume on the CPU it left: not migratable until it
- * runs again (S26). Set and cleared under the run-queue lock. */
+/* Switched out by preemption -- an interrupt return or preempt_enable -- at a point of its code it did not
+ * choose, so it may be between the two instructions of a per-CPU access (the pointer to its CPU's block, then
+ * the field) and must resume on the CPU it left: not migratable until it runs again (S26). Set and cleared under
+ * the run-queue lock. */
 #define THREAD_FLAG_PREEMPTED (1u << 2)
 
 /* `bal_gap_min` before any pull: above every gap a pull can be made at. */
@@ -78,6 +77,7 @@ struct thread {
     int base_prio;                      /* (pi) the created priority; `priority` equals it except while boosted by priority inheritance */
     int32_t nice;                       /* (atomic) its nice value, -20..19: its process's, 0 for a kernel thread */
     uint64_t cgroup;                    /* (atomic) its control group, and what it weighs there while it runs (cgroup.cee) */
+    uint32_t netns, netacts;            /* the network it is in, held, and the one it acts in just now (netns.cee) */
     cpumask_t affinity;
     int cpu;                            /* (rq) run queue this thread belongs to */
     uint64_t slice_left_ns;             /* (rq) */
@@ -87,13 +87,11 @@ struct thread {
      * this and last_start_ns, so nothing is charged twice. */
     uint64_t vruntime;
     uint64_t vruntime_stamp_ns;
-    /* Gave way with sched_yield: at the fair level it is queued behind
-     * every thread there, as round-robin queues it behind its equals.
-     * Set by the thread itself, read and cleared under its run-queue lock
-     * when it is queued or runs. A field of its own, not a `flags` bit:
-     * setting a shared word would need interrupts off around the write,
-     * and an interrupt restore is costly enough under emulation to slow
-     * the spin-waits that yield in a loop (aarch64 boots, 15 %). */
+    /* Gave way with sched_yield: at the fair level it is queued behind every thread there, as round-robin queues
+     * it behind its equals. Set by the thread itself, read and cleared under its run-queue lock when it is
+     * queued or runs. A field of its own, not a `flags` bit: setting a shared word would need interrupts off
+     * around the write, and an interrupt restore is costly enough under emulation to slow the spin-waits that
+     * yield in a loop (aarch64 boots, 15 %). */
     bool yield_pending;
     uint64_t stack_canary;              /* the stack protector's canary for this thread's frames, fixed for its life (BUILD-1) */
     /* CPU time's user/system split (kernel/include/kernel/cputime.h): the
@@ -144,20 +142,16 @@ struct thread {
     bool single_step;                   /* it runs one instruction for its tracer: the CPU's step control while it is on it */
     uint64_t sig_saved_blocked;         /* the mask to restore after a temporary one (sig_restore_blocked) */
     bool sig_restore_blocked;
-    /* Job control (docs/kernel/process/design.md, "Stopping"): set on
-     * every thread when the process stops, and a *reason to look*, not
-     * the authority on whether to park -- `signal_pending()` reports it
-     * so a killable wait returns and the return-to-user path runs, and
-     * that path re-reads the process's own state under p->lock. A flag
-     * left over from a stop that a SIGCONT has already ended must not
-     * park anything. Under proc->lock. */
+    /* Job control (docs/kernel/process/design.md, "Stopping"): set on every thread when the process stops, and a
+     * *reason to look*, not the authority on whether to park -- `signal_pending()` reports it so a killable wait
+     * returns and the return-to-user path runs, and that path re-reads the process's own state under p->lock. A
+     * flag left over from a stop that a SIGCONT has already ended must not park anything. Under proc->lock. */
     bool sig_must_stop;
     struct signal_info *sig_info;       /* SIG_MAX entries, the pending signals' details; user threads only */
-    /* signalfd: the signals a signalfd read has consumed out of the pending
-     * set but not yet copied to user, by the set each came from, so a
-     * faulting copy can put them back (signal_reinject_sets). Written by this
-     * thread's own signalfd read before the copy; never read across a sleep by
-     * another path. Under proc->lock when restored. */
+    /* signalfd: the signals a signalfd read has consumed out of the pending set but not yet copied to user, by
+     * the set each came from, so a faulting copy can put them back (signal_reinject_sets). Written by this
+     * thread's own signalfd read before the copy; never read across a sleep by another path. Under proc->lock
+     * when restored. */
     uint64_t sigfd_undo_thread, sigfd_undo_shared;
     struct sigaltstack_k altstack;
     uint64_t syscall_nr, syscall_arg0, syscall_resume;  /* the call in progress, for SA_RESTART; Linux restart_syscall's sleep end */
@@ -169,11 +163,9 @@ struct thread {
                                            above, which is the scheduler's own and never leaves the
                                            kernel. */
     uint64_t held_mutex_seq;   /* lockdep: bounded readers reject active/changed writes */
-    /* (own) schedule()'s restore loop, debug builds only. Last, so the
-     * fields above keep their offsets
-     * (docs/kernel/scheduler/invariants.md S31): whether this thread is
-     * inside schedule_internal's interrupts-off body and the most it has
-     * been at once; the restore-loop trips it has taken, in all and the
+    /* (own) schedule()'s restore loop, debug builds only. Last, so the fields above keep their offsets
+     * (docs/kernel/scheduler/invariants.md S31): whether this thread is inside schedule_internal's
+     * interrupts-off body and the most it has been at once; the restore-loop trips it has taken, in all and the
      * most in one call; the deepest stack it entered schedule() on. */
     uint32_t sched_nest, sched_nest_max;
     uint32_t sched_chain;

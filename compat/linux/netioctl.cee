@@ -26,7 +26,7 @@ extern "C" {
     struct credentials;
     struct netif;
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -39,7 +39,7 @@ extern "C" {
     @cvalue("__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__")
     const LITTLE_ENDIAN: bool = true;
     @cvalue("sizeof(struct netif_info) / sizeof(uint64_t)")
-    const NETIF_INFO_WORDS: usize = 15;
+    const NETIF_INFO_WORDS: usize = 18;
     @cvalue("_Alignof(struct netif_info) <= sizeof(uint64_t)")
     const NETIF_INFO_ALIGN_OK: bool = true;
     @cvalue("sizeof(struct lx_ifreq)")
@@ -115,7 +115,8 @@ extern "C" {
     fn arp_set(nif: *mut netif, ip: u32, mac: *u8, fixed: bool) -> i32;
     fn arp_lookup(nif: *netif, ip: u32, mac: *mut u8) -> bool;
     fn arp_delete(nif: *netif, ip: u32);
-    fn netif_connected(dst: u32) -> *mut netif;
+    fn netns_here() -> u32;
+    fn netif_connected(net: u32, dst: u32) -> *mut netif;
     fn ipv4_route_add(dst: u32, mask: u32, gateway: u32, index: u32, lease: bool) -> i32;
     fn ipv4_route_del(dst: u32, mask: u32, gateway: u32, index: u32) -> i32;
     fn strncpy_from_user(dst: *mut CChar, userSrc: u64, max: usize) -> i32;
@@ -373,7 +374,7 @@ unsafe fn routeRequest(add: bool, user: u64) -> i64 {
         if (strncpy_from_user(borrow mut name as *mut [u8; 16] as *mut CChar, le64(u, RT_DEV), LX_IFNAMSIZ) < 0) {
             return -EFAULT as i64;
         }
-        var info = [0u64; 15]; // a struct netif_info
+        var info = [0u64; 18]; // a struct netif_info
         let fp = info[..].ptr as *mut netif_info;
         if (!netif_info_by_name(borrow name as *[u8; 16] as *CChar, fp)) {
             return -ENODEV as i64;
@@ -409,7 +410,7 @@ unsafe fn neighbourRequest(req: u32, user: u64) -> i64 {
     if ((flags & ATF_PUBL) != 0) {
         return -EOPNOTSUPP as i64; // no answering for others here
     }
-    let nif = if (r[ARP_DEV] != 0) netif_find(r[ARP_DEV..].ptr as *CChar) else netif_connected(ip);
+    let nif = if (r[ARP_DEV] != 0) netif_find(r[ARP_DEV..].ptr as *CChar) else netif_connected(netns_here(), ip);
     if (nif.isNull()) {
         return if (r[ARP_DEV] != 0) -ENODEV as i64 else -ENETUNREACH as i64;
     }
@@ -437,7 +438,7 @@ unsafe fn neighbourRequest(req: u32, user: u64) -> i64 {
     return rc;
 }
 
-/// An interface ioctl on a socket: `req`, with `arg` the caller's struct ifreq or ifconf.
+/// An interface ioctl on a socket, in whose network the caller acts: `req`, with `arg` the caller's struct ifreq or ifconf.
 /// Safety: thread context; `arg` is the caller's user address.
 @export("lx_ioctl_net")
 unsafe fn ioctlNet(req: u32, arg: u64) -> i64 {
@@ -472,7 +473,7 @@ unsafe fn ioctlNet(req: u32, arg: u64) -> i64 {
         return -EFAULT as i64;
     }
     r.bytes[LX_IFNAMSIZ - 1] = 0;
-    var info = [0u64; 15]; // a struct netif_info: NETIF_INFO_WORDS, which the C compiler checks
+    var info = [0u64; 18]; // a struct netif_info: NETIF_INFO_WORDS, which the C compiler checks
     let fp = info[..].ptr as *mut netif_info;
     let found = if (req == LX_SIOCGIFNAME) netif_info_by_index(le32(r.bytes[..], IFR_FAMILY), fp)
         else netif_info_by_name(r.bytes[..].ptr as *CChar, fp);

@@ -43,7 +43,7 @@ extern "C" {
         tx_packets: AtomicU64;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         flags: u32;
         ip4: netif_ip4;
@@ -73,7 +73,7 @@ extern "C" {
     fn ksock_sendto(s: *mut socket, buf: *void, len: usize, to: *netaddr) -> i64;
     fn netif_find(name: *CChar) -> *mut netif;
     fn netif_put(nif: *mut netif);
-    fn netif_default() -> *mut netif;
+    fn netif_default(net: u32) -> *mut netif;
     fn netif_set_up(nif: *mut netif, up: bool);
     fn netif_cpu_stats(cpu: u32, out: *mut net_cpu_stats) -> bool;
     fn netif_tx_pending(nif: *mut netif, pending: *mut u32, capacity: *mut u32) -> bool;
@@ -152,9 +152,9 @@ fn now() -> u64 => unsafe { clock_now_ns() };
 fn since(t: u64) -> u64 => unsafe { clock_since_ns(t) };
 
 /// The length of an interface's name, up to its terminator.
-fn nameLen(name: borrow [u8; 8]) -> usize {
+fn nameLen(name: borrow [u8; 16]) -> usize {
     var len: usize = 0;
-    while (len < 8 && name[len] != 0) {
+    while (len < 16 && name[len] != 0) {
         len += 1;
     }
     return len;
@@ -860,7 +860,7 @@ unsafe fn one(reason: *mut *CChar, nif: *mut netif, cksum: u64) -> bool {
 /// Safety: the runner's `reason`.
 @export("selftest_net_nicbench")
 unsafe fn nicbench(reason: *mut *CChar) -> bool {
-    let first = netif_default();
+    let first = netif_default(0);
     if (first.isNull()) {
         var buffer: [u8; 96] = [0; 96];
         var line = TextWriter.create(mut buffer[..]);

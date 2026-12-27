@@ -99,9 +99,9 @@ _Static_assert(COSMO_NETCTL_DHCP_INIT == DHCP_S_INIT && COSMO_NETCTL_DHCP_SELECT
                "the UAPI's DHCP states are the client's");
 _Static_assert(COSMO_NETCTL_MAX_ROUTES == IPV4_ROUTES_MAX && COSMO_NETCTL_MAX_NEIGH == ARP_TABLE_SIZE &&
                COSMO_NETCTL_MAX_IFS == NETIF_MAX, "the version-8 sections' bounds are the listings', whole");
-_Static_assert(sizeof(struct cosmo_netctl_lease) == 128 && sizeof(struct cosmo_netctl_if) == 120 &&
-               sizeof(struct cosmo_netctl_route) == 32 && sizeof(struct cosmo_netctl_neigh) == 20,
-               "the version-8 records' sizes are the ABI");
+_Static_assert(sizeof(struct cosmo_netctl_lease) == 136 && sizeof(struct cosmo_netctl_if) == 128 &&
+               sizeof(struct cosmo_netctl_route) == 40 && sizeof(struct cosmo_netctl_neigh) == 28,
+               "the version-11 records' sizes are the ABI");
 
 /* The values tap.cee writes as its own constants, each the header's. */
 _Static_assert(FW_FLOW_MAX == 320 && NAT_QUOTA_PER_GUEST == 32 && FW_FLOW_QUOTA_PER_GUEST == 32 &&
@@ -114,7 +114,7 @@ _Static_assert(IPV4_ROUTES_MAX == 65 && IPV4_RTF_GATEWAY == 2 && ARP_TABLE_SIZE 
                ETH_HLEN == 14 && TAP_TXQ_MAX == 64, "tap.cee's interface, route and ARP constants");
 _Static_assert(PRIV_NET == (1u << 2) && PRIV_DEVICE == (1u << 5) && COSMO_IO_READABLE == 1 &&
                COSMO_IO_WRITABLE == 2 && KMEM_ZERO == 1, "tap.cee's privilege, readiness and allocation bits");
-_Static_assert(COSMO_NETCTL_VERSION == 10 && COSMO_NETCTL_FILTER6_ADD == 7 && COSMO_NETCTL_FILTER6_DEL == 8 &&
+_Static_assert(COSMO_NETCTL_VERSION == 11 && COSMO_NETCTL_FILTER6_ADD == 7 && COSMO_NETCTL_FILTER6_DEL == 8 &&
                COSMO_NETCTL_FORWARD_ADD == 1 && COSMO_NETCTL_FORWARD_DEL == 2 &&
                COSMO_NETCTL_FILTER_ADD == 3 && COSMO_NETCTL_FILTER_DEL == 4 && COSMO_NETCTL_FILTER_POLICY == 5 &&
                COSMO_NETCTL_FLOW_NAT == 1 && COSMO_NETCTL_FLOW_FW == 2 && COSMO_NETCTL_FLOW_MASQ == 1 &&
@@ -128,8 +128,10 @@ _Static_assert(EPERM == 1 && ENOENT == 2 && ENOMEM == 12 && EINVAL == 22 && ENOS
 
 /* The digest. The C's (tap.c, 2026-11-04) was 0xedefcf1c515836e7, which netctl version 9 (2026-12-23) still gives with
  * the version written as 8, no IPv6 section, and its one allocation not counted: the rest of the snapshot is as it was.
- * Version 10's, the same day, gives version 9's 0xfc1e2118dd96c12d without its section and with the version written as 9. */
-#define TAP_DIGEST 0xd24e60b66f7a0f9full
+ * Version 10's, the same day, gives version 9's 0xfc1e2118dd96c12d without its section and with the version written as 9.
+ * Version 11's (2026-12-24) has names of 16 bytes, where they were 8, in every record and in what the stack lists; version
+ * 10's was 0xd24e60b66f7a0f9f. */
+#define TAP_DIGEST 0x2782be346defc77eull
 #define HISTORIES 3u
 #define OPS 3000u
 #define SEED 0x7A9DE11C2026B110ull

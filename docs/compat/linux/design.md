@@ -982,11 +982,17 @@ a later `mprotect` is `-EACCES`.
 kind lives with what it divides. They are what a container is started
 with.
 
-- **They belong to a process here**, and on Linux to a thread. A process
-  with more than one thread is `-EINVAL` to `unshare` and `setns`, for
-  every kind, where Linux refuses it for some. A container program
-  written in a language with threads of its own starts a helper with one
-  thread for this, or uses `clone`.
+- **They belong to a process here**, and on Linux to a thread; a network
+  is a thread's here too. A process with more than one thread is
+  `-EINVAL` to `unshare` and `setns`, for every other kind, where Linux
+  refuses it for some. A container program written in a language with
+  threads of its own starts a helper with one thread for this, or uses
+  `clone`.
+- **`CLONE_NEWNET`** gives a network with a `lo` that is down
+  (`docs/kernel-services/network/netns.md`). Netlink makes the pairs and
+  bridges that join one to the machine's, and moves interfaces; what a
+  program sees in `/proc/net` and `/sys/class/net` is its thread's
+  network.
 - **`CLONE_NEWPID`** gives the child number 1 in the new namespace and the
   parent its number out here. `unshare` and `setns` change only where the
   caller's children start (`/proc/self/ns/pid_for_children`).
@@ -995,9 +1001,8 @@ with.
   a second argument that is 0 or the kind.
 - **`CLONE_NEWCGROUP`** makes the caller's control group the top of the
   tree it sees (`docs/kernel/process/cgroups.md`).
-- **`CLONE_NEWUSER` and `CLONE_NEWNET`** are `-EINVAL`:
-  not there yet, which is what Linux answers when it is built without
-  them.
+- **`CLONE_NEWUSER`** is `-EINVAL`: not there yet, which is what Linux
+  answers when it is built without it.
 - All of it takes `CAP_SYS_ADMIN`, and `setns` into a mount namespace
   `CAP_SYS_CHROOT` too, as on Linux (`PRIV_MOUNT` here).
 

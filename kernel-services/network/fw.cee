@@ -26,9 +26,11 @@ extern "C" {
     }
     struct netif {
         ip4: netif_ip4;
+        flags: AtomicU32;
     }
     struct mbuf_pkt {
         len: u32;
+        net: u32;
     }
     struct mbuf {
         pkt: mbuf_pkt;
@@ -104,6 +106,8 @@ extern "C" {
     @constant
     fn COSMO_CONFIG_DEBUG() -> bool;
 
+    /// netns.cee: the network that the calling thread acts in, whose rules a control operation is about.
+    fn netns_here() -> u32;
     fn clock_now_ns() -> u64;
     fn m_copydata(m: *mbuf, off: u32, len: u32, to: *mut void) -> bool;
     fn netparse_l4_view(b: *u8, avail: u32) -> u64;
@@ -186,6 +190,7 @@ const TH_ACK: u8 = 0x10;
 const NETIF_LOOPBACK: u32 = 2;
 const NETIF_FORWARD: u32 = 32;
 const NETIF_MASQUERADE: u32 = 64;
+const NETIF_MANY: u32 = 256;
 /// tapsvc.h: the guest is <subnet>.15.
 const TAPSVC_GUEST_HOST: u32 = 15;
 /// nat.h's timeouts, which the flows share.
@@ -198,6 +203,8 @@ const ENOENT: i32 = 2;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
+const ENOMEM: i32 = 12;
+const KMEM_ZERO: u32 = 1; // kmalloc.h (cgroup.cee checks it)
 
 /// The defaults: the world stays reachable; a neighbour and the host's own services do not -- except what the tap
 /// offers, seeded as rules. The host chain and the host's own egress accept; the operator hardens by rule.
@@ -286,6 +293,7 @@ fn noRule() -> Rule =>
 struct Guest {
     attached: bool;
     ip: u32;
+    mask: u32; // a tap's guest is one address, a bridge's are its subnet
     gateway: u32;
     policy: [u8; 5];
     nrules: usize;
@@ -293,7 +301,7 @@ struct Guest {
 }
 
 @constant
-fn noGuest() -> Guest => Guest { attached: false, ip: 0, gateway: 0, policy: [0; 5], nrules: 0, rules: [noRule(); 32] };
+fn noGuest() -> Guest => Guest { attached: false, ip: 0, mask: 0xffffffff, gateway: 0, policy: [0; 5], nrules: 0, rules: [noRule(); 32] };
 
 /// The host object as shipped: its defaults and no rules -- there is no small known set of services the uplink is
 /// offered, so nothing is seeded.
@@ -302,6 +310,7 @@ fn hostShipped() -> Guest =>
     Guest {
         attached: true,
         ip: HOST_GUEST_IP,
+        mask: 0xffffffff,
         gateway: 0,
         policy: [0, 0, 0, POLICY_FROM_UPLINK_DEFAULT, POLICY_OUTPUT_DEFAULT],
         nrules: 0,
@@ -367,11 +376,70 @@ fn initial() -> State =>
         hostLast: NONE,
     };
 
-static FW: IrqSpinLock<State> = IrqSpinLock<State>.constant("fw\0".ptr as *CChar, initial());
+/// How many networks there can be (netns.cee's NETNS_MAX); a network's place is its number's low bits.
+const NETS: u32 = 128;
 
-/// "The OUTPUT chain has nothing to say": no host rule names OUTPUT and its default is ACCEPT. Written under the lock
-/// on every change to the host object, read without it by every send.
-static OUT_FAST: AtomicU32 = AtomicU32.constant(1);
+/// The machine's rules and flows, and those of each other network, whose host object is that network's own and which has
+/// no guests: nothing is forwarded there.
+struct Books {
+    machine: State;
+    others: [usize; 128]; // the addresses of theirs; 0 for none
+}
+
+static FW: IrqSpinLock<Books> = IrqSpinLock<Books>.constant(
+    "fw\0".ptr as *CChar,
+    Books { machine: initial(), others: [0; 128] },
+);
+
+/// The book of `net`.
+/// Safety: under the lock; a network's stays until nothing is in the network (netns.cee).
+fn book(b: borrow mut Books, net: u32) -> borrow mut State {
+    let other = b.others[(net & (NETS - 1)) as usize];
+    return if (net == 0 || other == 0) borrow mut b.machine else unsafe { Ptr.toBorrowMut(other as *mut State) };
+}
+
+/// A book for the new network `net`, as shipped: 0, or -ENOMEM.
+/// Safety: thread context; nothing is in the network yet.
+@export("fw_net_begin")
+unsafe fn netBegin(net: u32) -> i32 {
+    let st = kmalloc(layoutOf<State>().size, KMEM_ZERO) as *mut State;
+    if (st.isNull()) {
+        return -ENOMEM;
+    }
+    let s = Ptr.toBorrowMut(st);
+    s.hostLast = NONE;
+    for (i in 0..MAX_GUESTS) {
+        s.guests[i].mask = 0xffffffff;
+    }
+    let shipped = hostShipped();
+    s.guests[HOST].attached = true;
+    s.guests[HOST].mask = 0xffffffff;
+    s.guests[HOST].policy = shipped.policy;
+    let at = (net & (NETS - 1)) as usize;
+    OUT_SLOW[at].storeWith(0, StoreOrdering.Relaxed);
+    var guard = FW.lock();
+    let b = guard.data();
+    b.others[at] = st as usize;
+    return 0;
+}
+
+/// Safety: thread context; nothing is in the network any more.
+@export("fw_net_end")
+unsafe fn netEnd(net: u32) {
+    var st = 0 as *mut State;
+    let at = (net & (NETS - 1)) as usize;
+    {
+        var guard = FW.lock();
+        let b = guard.data();
+        st = b.others[at] as *mut State;
+        b.others[at] = 0;
+    }
+    kfree(st as *mut void);
+}
+
+/// 0: "the OUTPUT chain has nothing to say" in that network: no host rule names OUTPUT and its default is ACCEPT. Written
+/// under the lock on every change to the host object, read without it by every send.
+static OUT_SLOW: [AtomicU32; 128] = [AtomicU32.constant(0); 128];
 
 static TEST_HOOKS: bool = COSMO_CONFIG_DEBUG();
 /// Debug builds: the rule-matched hook (fw.h's fw_test_set_rule_matched), or 0.
@@ -435,12 +503,27 @@ fn dirSlot(dir: u8) -> usize =>
         else if (dir == DIR_OUTPUT) 4
         else 0;
 
+/// Safety: a thread reads its own word.
+fn here() -> u32 => unsafe { netns_here() };
+
 // ---- Guests (under the lock) ----
 
-/// A datagram's guest, by its source address: never the host object.
+/// A datagram's guest, by its source address: never the host object. Of two subnets that hold it, the smaller one's.
 fn guestFind(st: borrow State, ip: u32) -> usize {
+    var found = NONE;
     for (i in 0..MAX_GUESTS) {
-        if (st.guests[i].attached && st.guests[i].ip == ip) {
+        let g = borrow st.guests[i];
+        if (g.attached && ((g.ip ^ ip) & g.mask) == 0 && (found == NONE || (g.mask & ~st.guests[found].mask) != 0)) {
+            found = i;
+        }
+    }
+    return found;
+}
+
+/// The policy object of exactly that address and mask.
+fn guestExact(st: borrow State, ip: u32, mask: u32) -> usize {
+    for (i in 0..MAX_GUESTS) {
+        if (st.guests[i].attached && st.guests[i].ip == ip && st.guests[i].mask == mask) {
             return i;
         }
     }
@@ -451,20 +534,21 @@ fn guestFind(st: borrow State, ip: u32) -> usize {
 fn policyFind(st: borrow State, ip: u32) -> usize => if (ip == HOST_GUEST_IP) HOST else guestFind(st, ip);
 
 /// Recompute the OUTPUT fast path, after anything that changes the host's rules or its OUTPUT default.
-fn outFastUpdate(st: borrow State) {
+fn outFastUpdate(st: borrow State, net: u32) {
     let host = borrow st.guests[HOST];
     var fast = host.policy[4] == ACCEPT;
     for (i in 0..host.nrules) {
         fast = fast && host.rules[i].direction != DIR_OUTPUT;
     }
-    OUT_FAST.storeWith(if (fast) 1 else 0, StoreOrdering.Relaxed);
+    OUT_SLOW[(net & (NETS - 1)) as usize].storeWith(if (fast) 0 else 1, StoreOrdering.Relaxed);
 }
 
 /// "As attached": the defaults, and the two TO_HOST rules that keep the tap's own services reachable through a
 /// default-deny INPUT chain (udp gateway/32 :53, icmp gateway/32 type 8) -- ordinary rules, listed and deletable.
-fn guestReset(g: borrow mut Guest, ip: u32, gateway: u32) {
+fn guestReset(g: borrow mut Guest, ip: u32, mask: u32, gateway: u32) {
     g.attached = true;
     g.ip = ip;
+    g.mask = mask;
     g.gateway = gateway;
     g.policy = [POLICY_TO_UPLINK_DEFAULT, POLICY_TO_GUEST_DEFAULT, POLICY_TO_HOST_DEFAULT, 0, 0];
     g.rules = [noRule(); 32];
@@ -498,11 +582,17 @@ fn guestReset(g: borrow mut Guest, ip: u32, gateway: u32) {
 /// fw.h's fw_guest_attach: the guest reset to "as attached", in its slot or a free one.
 @export("fw_guest_attach")
 fn guestAttach(guestIp: u32, gatewayIp: u32) {
+    attach(guestIp, 0xffffffff, gatewayIp);
+}
+
+/// The guests of a bridge, whoever is on `subnet`/`mask`: one policy object for them all, by the subnet's address.
+@export("fw_bridge_attach")
+fn attach(guestIp: u32, mask: u32, gatewayIp: u32) {
     var found = NONE;
     {
         var guard = FW.lock();
-        let st = guard.data();
-        found = guestFind(st, guestIp);
+        let st = book(guard.data(), 0);
+        found = guestExact(st, guestIp, mask);
         if (found == NONE) {
             for (i in 0..MAX_GUESTS) {
                 if (found == NONE && !st.guests[i].attached) {
@@ -511,11 +601,11 @@ fn guestAttach(guestIp: u32, gatewayIp: u32) {
             }
         }
         if (found != NONE) {
-            guestReset(borrow mut st.guests[found], guestIp, gatewayIp);
+            guestReset(borrow mut st.guests[found], guestIp, mask, gatewayIp);
         }
     }
     if (found == NONE) {
-        KernelLog.write(LogLevel.Warn, "fw: no guest slot for a new tap; its traffic takes the built-in defaults");
+        KernelLog.write(LogLevel.Warn, "fw: no guest slot for a new tap or bridge; its traffic takes the built-in defaults");
     }
 }
 
@@ -523,16 +613,21 @@ fn guestAttach(guestIp: u32, gatewayIp: u32) {
 /// flow to it must not outlive it, since the address is about to be reused.
 @export("fw_guest_purge")
 fn guestPurge(guestIp: u32) {
+    bridgePurge(guestIp, 0xffffffff);
+}
+
+/// The same for the guests of a bridge, attached by that subnet and mask.
+@export("fw_bridge_purge")
+fn bridgePurge(guestIp: u32, mask: u32) {
     var guard = FW.lock();
-    let st = guard.data();
-    let i = guestFind(st, guestIp);
+    let st = book(guard.data(), 0);
+    let i = guestExact(st, guestIp, mask);
     if (i != NONE) {
         st.guests[i] = noGuest();
     }
-    let ip = ip4(guestIp);
     for (k in 0..FLOW_MAX) {
         let f = borrow mut st.flows[k];
-        if (f.inUse && (sameIp(borrow f.a, borrow ip) || sameIp(borrow f.b, borrow ip))) {
+        if (f.inUse && !f.v6 && (((as4(borrow f.a) ^ guestIp) & mask) == 0 || ((as4(borrow f.b) ^ guestIp) & mask) == 0)) {
             f.inUse = false;
         }
     }
@@ -656,8 +751,9 @@ fn insert(guestIp: u32, atIndex: u32, rule: borrow Rule) -> i32 {
     if (!ruleValid(rule, guestIp == HOST_GUEST_IP)) {
         return -EINVAL;
     }
+    let net = here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let gi = policyFind(st, guestIp);
     if (gi == NONE) {
         return -ENOENT;
@@ -679,7 +775,7 @@ fn insert(guestIp: u32, atIndex: u32, rule: borrow Rule) -> i32 {
     }
     g.rules[at] = rule;
     g.nrules += 1;
-    outFastUpdate(st);
+    outFastUpdate(st, net);
     return 0;
 }
 
@@ -700,8 +796,9 @@ unsafe fn rule6Del(wanted: *fw_rule6) -> i32 {
 }
 
 fn remove(guestIp: u32, rule: borrow Rule) -> i32 {
+    let net = here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let gi = policyFind(st, guestIp);
     if (gi == NONE) {
         return -ENOENT;
@@ -713,7 +810,7 @@ fn remove(guestIp: u32, rule: borrow Rule) -> i32 {
                 g.rules[j - 1] = g.rules[j];
             }
             g.nrules -= 1;
-            outFastUpdate(st);
+            outFastUpdate(st, net);
             return 0;
         }
     }
@@ -724,8 +821,9 @@ fn remove(guestIp: u32, rule: borrow Rule) -> i32 {
 /// Safety: `out` has room for `max`.
 @export("fw_rule_list")
 unsafe fn ruleList(guestIp: u32, out: *mut fw_rule, max: u32) -> u32 {
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let gi = policyFind(st, guestIp);
     var n: u32 = 0;
     if (gi != NONE) {
@@ -744,8 +842,9 @@ unsafe fn ruleList(guestIp: u32, out: *mut fw_rule, max: u32) -> u32 {
 /// Safety: `out` has room for `max`.
 @export("fw_rule6_list")
 unsafe fn rule6List(out: *mut fw_rule6, max: u32) -> u32 {
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let g = borrow st.guests[HOST];
     var n: u32 = 0;
     for (i in 0..g.nrules) {
@@ -774,14 +873,15 @@ fn policySet(guestIp: u32, direction: u8, verdict: u8) -> i32 {
     if (!owned) {
         return -EINVAL;
     }
+    let net = here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let gi = policyFind(st, guestIp);
     if (gi == NONE) {
         return -ENOENT;
     }
     st.guests[gi].policy[dirSlot(direction)] = verdict;
-    outFastUpdate(st);
+    outFastUpdate(st, net);
     return 0;
 }
 
@@ -810,8 +910,9 @@ unsafe fn policyGet(
     fromUplink: *mut u8,
     output: *mut u8,
 ) -> i32 {
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let gi = policyFind(st, guestIp);
     if (gi == NONE) {
         return -ENOENT;
@@ -829,8 +930,9 @@ unsafe fn policyGet(
 /// Safety: `out` has room for `max`.
 @export("fw_guest_list")
 unsafe fn guestList(out: *mut u32, max: u32) -> u32 {
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     var n: u32 = 0;
     for (i in 0..MAX_GUESTS) {
         if (n < max && st.guests[i].attached) {
@@ -853,7 +955,7 @@ fn testSetRuleMatched(hook: extern "C" fn(u32, *fw_rule)) {
 /// fw.h's fw_test_out_fast: the OUTPUT fast path's state.
 @cfg("CONFIG_DEBUG")
 @export("fw_test_out_fast")
-fn testOutFast() -> bool => OUT_FAST.loadWith(LoadOrdering.Relaxed) != 0;
+fn testOutFast() -> bool => OUT_SLOW[0].loadWith(LoadOrdering.Relaxed) == 0;
 
 /// The hook, if this build has one and it is set, told that `r` (of `owner`) decided a verdict. Called after the
 /// lock is released (a C function pointer may do anything, so not under a spin lock), before the verdict is counted.
@@ -1112,7 +1214,7 @@ unsafe fn forwardVerdict(
     var hit = noRule();
     {
         var guard = FW.lock();
-        let st = guard.data();
+        let st = book(guard.data(), Ptr.toBorrow(m as *mbuf).pkt.net);
         // Guest-to-guest: is this half of a flow already accepted? Both halves of an un-NAT'd flow pass here. A TCP
         // segment with SYN set and ACK clear opens a connection and is never a reply, so a reverse bare SYN on an
         // accepted flow's ports is a new flow from the other guest and takes its rules.
@@ -1172,7 +1274,7 @@ unsafe fn forwardVerdict(
 }
 
 /// fw.h's fw_input_verdict: the INPUT chain, for a datagram a guest tap delivers to the host. The anti-spoof first
-/// (the source must be the tap's guest, <subnet>.15), then the guest's TO_HOST rules, else its default; a guest never
+/// (the source must be the tap's guest, <subnet>.15, or on a bridge's subnet), then the guest's TO_HOST rules, else its default; a guest never
 /// attached fails closed. Stateless: the host's reply passes no filter.
 /// Safety: `nif` is a registered interface; `m` and `iph` as fw_forward_verdict.
 @export("fw_input_verdict")
@@ -1182,12 +1284,14 @@ unsafe fn inputVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) 
     let mask = n.ip4.mask.loadWith(LoadOrdering.Relaxed);
     let k = keyOf(iph);
     let guest = Ptr.toBorrow(iph).src;
-    if (addr != 0 && mask != 0 && guest != ((addr & mask) | htonl(TAPSVC_GUEST_HOST))) {
+    let many = (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_MANY) != 0;
+    if (addr != 0 && mask != 0 &&
+        (if (many) ((guest ^ addr) & mask) != 0 else guest != ((addr & mask) | htonl(TAPSVC_GUEST_HOST)))) {
         count(borrow IN_SPOOFED);
         return DROP as u32;
     }
     let v = l4Read(m as *mbuf, ihl, k.proto);
-    return judgeInput(guest, borrow k, borrow v);
+    return judgeInput(Ptr.toBorrow(m as *mbuf).pkt.net, guest, many, borrow k, borrow v);
 }
 
 /// fw_input_verdict6: the INPUT chain for an IPv6 datagram. The guest is the tap's, whatever address it sends
@@ -1210,16 +1314,25 @@ unsafe fn inputVerdict6(
     if (alwaysIn(proto, borrow v)) {
         return ACCEPT as u32;
     }
-    return judgeInput((addr & mask) | htonl(TAPSVC_GUEST_HOST), borrow k, borrow v);
+    let many = (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_MANY) != 0;
+    return judgeInput(
+        Ptr.toBorrow(m as *mbuf).pkt.net, (addr & mask) | htonl(TAPSVC_GUEST_HOST), many, borrow k, borrow v,
+    );
 }
 
-fn judgeInput(guest: u32, k: borrow Key, v: borrow View) -> u32 {
+/// `asks`: the machine opens flows to these guests, whose answers come in (a bridge's).
+/// Safety: clock_now_ns only reads the clock.
+fn judgeInput(net: u32, guest: u32, asks: bool, k: borrow Key, v: borrow View) -> u32 {
+    let now = unsafe { clock_now_ns() };
     var verdict = POLICY_TO_HOST_DEFAULT;
     var byRule = false;
     var hit = noRule();
     {
         var guard = FW.lock();
-        let st = guard.data();
+        let st = book(guard.data(), net);
+        if (asks && answers(st, k, v, now)) {
+            return ACCEPT as u32;
+        }
         let gi = guestFind(st, guest);
         if (gi != NONE) {
             verdict = judge(
@@ -1249,8 +1362,12 @@ fn judgeInput(guest: u32, k: borrow Key, v: borrow View) -> u32 {
 
 // ---- The host chain ----
 
-/// fw.h's fw_host_flow_of: the flow a datagram the host is sending would open, if any -- only on the world's links,
-/// and only UDP (by its ports) or an ICMP echo request (by its identifier); TCP deliberately not. No lock.
+/// Whether the machine's own flows go out there: to the world, and to a bridge's guests, who are the machine's own.
+fn opensThere(outFlags: u32) -> bool =>
+    (outFlags & NETIF_LOOPBACK) == 0 && (outFlags & (NETIF_MASQUERADE | NETIF_MANY)) != NETIF_MASQUERADE;
+
+/// fw.h's fw_host_flow_of: the flow a datagram the host is sending would open, if any -- only where it opens some
+/// (opensThere), and only UDP (by its ports) or an ICMP echo request (by its identifier); TCP deliberately not. No lock.
 /// Safety: `m` holds the transport header at offset 0; `f` is writable.
 @export("fw_host_flow_of")
 unsafe fn hostFlowOf(
@@ -1262,7 +1379,7 @@ unsafe fn hostFlowOf(
     proto: u8,
     f: *mut fw_host_flow,
 ) -> bool {
-    if ((outFlags & (NETIF_MASQUERADE | NETIF_LOOPBACK)) != 0) {
+    if (!opensThere(outFlags)) {
         return false;
     }
     if (proto != IPPROTO_UDP && proto != IPPROTO_ICMP) {
@@ -1297,8 +1414,7 @@ unsafe fn hostFlow6Of(
     proto: u8,
     f: *mut fw_host_flow6,
 ) -> bool {
-    if ((outFlags & (NETIF_MASQUERADE | NETIF_LOOPBACK)) != 0 ||
-        (proto != IPPROTO_UDP && proto != IPPROTO_ICMPV6)) {
+    if (!opensThere(outFlags) || (proto != IPPROTO_UDP && proto != IPPROTO_ICMPV6)) {
         return false;
     }
     let v = l4Read(m as *mbuf, 0, proto);
@@ -1318,23 +1434,23 @@ unsafe fn hostFlow6Of(
 /// A send is never refused for the firewall's sake: no room in the host's share leaves the reply to the rules.
 /// Safety: `hf` points to a flow fw_host_flow_of filled.
 @export("fw_host_record")
-unsafe fn hostRecord(hf: *fw_host_flow) {
+unsafe fn hostRecord(net: u32, hf: *fw_host_flow) {
     let h = Ptr.toBorrow(hf);
     let k = key4(h.proto, h.src, h.dst);
-    record(borrow k, h.a_port, h.b_port);
+    record(net, borrow k, h.a_port, h.b_port);
 }
 
 /// fw_host_record6.
 /// Safety: `hf` points to a flow fw_host_flow6_of filled.
 @export("fw_host_record6")
-unsafe fn hostRecord6(hf: *fw_host_flow6) {
+unsafe fn hostRecord6(net: u32, hf: *fw_host_flow6) {
     let h = Ptr.toBorrow(hf);
     let k = key6(h.proto, borrow h.src, borrow h.dst);
-    record(borrow k, h.a_port, h.b_port);
+    record(net, borrow k, h.a_port, h.b_port);
 }
 
 /// Safety: clock_now_ns only reads the clock.
-fn record(k: borrow Key, aPort: u16, bPort: u16) {
+fn record(net: u32, k: borrow Key, aPort: u16, bPort: u16) {
     let icmp = k.proto == IPPROTO_ICMP || k.proto == IPPROTO_ICMPV6;
     var v = noView();
     v.ok = true;
@@ -1350,7 +1466,7 @@ fn record(k: borrow Key, aPort: u16, bPort: u16) {
     var recorded = false;
     {
         var guard = FW.lock();
-        let st = guard.data();
+        let st = book(guard.data(), net);
         // The same tuple again: refresh without walking the table (the host's ordinary case).
         let li = st.hostLast;
         if (li != NONE) {
@@ -1390,7 +1506,7 @@ fn record(k: borrow Key, aPort: u16, bPort: u16) {
 unsafe fn hostVerdict(nif: *mut netif, m: *mut mbuf, iph: *ipv4_hdr, ihl: u32) -> u32 {
     let k = keyOf(iph);
     let v = l4Read(m as *mbuf, ihl, k.proto);
-    return judgeHost(borrow k, borrow v);
+    return judgeHost(Ptr.toBorrow(m as *mbuf).pkt.net, borrow k, borrow v);
 }
 
 /// fw_host_verdict6: the host chain for an IPv6 datagram, its transport header at `at` past the headers before
@@ -1404,28 +1520,36 @@ unsafe fn hostVerdict6(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, 
         (v.icmpType >= ICMPV6_ND_FIRST && v.icmpType <= ICMPV6_ND_LAST))) {
         return ACCEPT as u32;
     }
-    return judgeHost(borrow k, borrow v);
+    return judgeHost(Ptr.toBorrow(m as *mbuf).pkt.net, borrow k, borrow v);
+}
+
+/// Whether this is an answer in a flow that the machine opened, which then lives on.
+fn answers(st: borrow mut State, k: borrow Key, v: borrow View, now: u64) -> bool {
+    if (!v.ok || st.hostLast == NONE) { // NONE: no host flow was ever recorded
+        return false;
+    }
+    var rev = false;
+    let fi = flowFind(st, k, v, now, borrow mut rev);
+    if (fi == NONE || !rev || st.flows[fi].guestIp != HOST_GUEST_IP) {
+        return false;
+    }
+    let f = borrow mut st.flows[fi];
+    f.expiresNs = now + flowTimeout(f);
+    count(borrow HIN_ACCEPT_ESTABLISHED);
+    return true;
 }
 
 /// Safety: clock_now_ns only reads the clock.
-fn judgeHost(k: borrow Key, v: borrow View) -> u32 {
+fn judgeHost(net: u32, k: borrow Key, v: borrow View) -> u32 {
     let now = unsafe { clock_now_ns() };
     var verdict = DROP;
     var byRule = false;
     var hit = noRule();
     {
         var guard = FW.lock();
-        let st = guard.data();
-        // State before rules: a reply to a flow the host opened. NONE: no host flow was ever recorded.
-        if (v.ok && st.hostLast != NONE) {
-            var rev = false;
-            let fi = flowFind(st, k, v, now, borrow mut rev);
-            if (fi != NONE && rev && st.flows[fi].guestIp == HOST_GUEST_IP) {
-                let f = borrow mut st.flows[fi];
-                f.expiresNs = now + flowTimeout(f);
-                count(borrow HIN_ACCEPT_ESTABLISHED);
-                return ACCEPT as u32;
-            }
+        let st = book(guard.data(), net);
+        if (answers(st, k, v, now)) { // state before rules
+            return ACCEPT as u32;
         }
         verdict = judge(
             borrow st.guests[HOST],
@@ -1459,36 +1583,38 @@ fn judgeHost(k: borrow Key, v: borrow View) -> u32 {
 /// Safety: `m` holds the transport header at offset 0.
 @export("fw_output_verdict")
 unsafe fn outputVerdict(outNif: *mut netif, outFlags: u32, m: *mut mbuf, src: u32, dst: u32, proto: u8) -> u32 {
-    if (OUT_FAST.loadWith(LoadOrdering.Relaxed) != 0) {
+    let net = Ptr.toBorrow(m as *mbuf).pkt.net;
+    if (OUT_SLOW[(net & (NETS - 1)) as usize].loadWith(LoadOrdering.Relaxed) == 0) {
         count(borrow OUT_ACCEPT_DEFAULT);
         return ACCEPT as u32;
     }
     let k = key4(proto, src, dst);
     let v = l4Read(m as *mbuf, 0, proto);
-    return judgeOutput(outFlags, borrow k, borrow v);
+    return judgeOutput(net, outFlags, borrow k, borrow v);
 }
 
 /// fw_output_verdict6: the OUTPUT chain for an IPv6 datagram.
 /// Safety: `m` holds the transport header at offset 0; `src` and `dst` point to addresses.
 @export("fw_output_verdict6")
 unsafe fn outputVerdict6(outFlags: u32, m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8) -> u32 {
-    if (OUT_FAST.loadWith(LoadOrdering.Relaxed) != 0) {
+    let net = Ptr.toBorrow(m as *mbuf).pkt.net;
+    if (OUT_SLOW[(net & (NETS - 1)) as usize].loadWith(LoadOrdering.Relaxed) == 0) {
         count(borrow OUT_ACCEPT_DEFAULT);
         return ACCEPT as u32;
     }
     let k = key6(proto, borrow Ptr.toBorrow(src).s6_addr, borrow Ptr.toBorrow(dst).s6_addr);
     let v = l4Read(m as *mbuf, 0, proto);
-    return judgeOutput(outFlags, borrow k, borrow v);
+    return judgeOutput(net, outFlags, borrow k, borrow v);
 }
 
-fn judgeOutput(outFlags: u32, k: borrow Key, v: borrow View) -> u32 {
+fn judgeOutput(net: u32, outFlags: u32, k: borrow Key, v: borrow View) -> u32 {
     let scope = if ((outFlags & NETIF_MASQUERADE) != 0) SCOPE_GUEST else SCOPE_WORLD;
     var verdict = DROP;
     var byRule = false;
     var hit = noRule();
     {
         var guard = FW.lock();
-        let st = guard.data();
+        let st = book(guard.data(), net);
         verdict = judge(
             borrow st.guests[HOST],
             DIR_OUTPUT,
@@ -1520,8 +1646,9 @@ fn judgeOutput(outFlags: u32, k: borrow Key, v: borrow View) -> u32 {
 @export("fw_flow_list")
 unsafe fn flowList(out: *mut fw_flow_info, max: u32, now: u64) -> u32 {
     var n: u32 = 0;
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     for (i in 0..FLOW_MAX) {
         let f = borrow st.flows[i];
         if (n >= max || !f.inUse || f.v6 || now >= f.expiresNs) {
@@ -1548,8 +1675,9 @@ unsafe fn flowList(out: *mut fw_flow_info, max: u32, now: u64) -> u32 {
 @export("fw_flow6_list")
 unsafe fn flow6List(out: *mut fw_flow6_info, max: u32, now: u64) -> u32 {
     var n: u32 = 0;
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     for (i in 0..FLOW_MAX) {
         let f = borrow st.flows[i];
         if (n >= max || !f.inUse || !f.v6 || now >= f.expiresNs) {
@@ -1570,13 +1698,19 @@ unsafe fn flow6List(out: *mut fw_flow6_info, max: u32, now: u64) -> u32 {
 /// fw.h's fw_age: expired flows reclaimed (the network worker's tick, beside nat_age).
 @export("fw_age")
 fn age(nowNs: u64) {
-    var guard = FW.lock();
-    let st = guard.data();
-    for (i in 0..FLOW_MAX) {
-        let f = borrow mut st.flows[i];
-        if (f.inUse && nowNs >= f.expiresNs) {
-            f.inUse = false;
-            count(borrow EXPIRED);
+    for (net in 0..NETS) {
+        var guard = FW.lock();
+        let b = guard.data();
+        if (net != 0 && b.others[net as usize] == 0) {
+            continue;
+        }
+        let st = book(b, net);
+        for (i in 0..FLOW_MAX) {
+            let f = borrow mut st.flows[i];
+            if (f.inUse && nowNs >= f.expiresNs) {
+                f.inUse = false;
+                count(borrow EXPIRED);
+            }
         }
     }
 }
@@ -1586,18 +1720,19 @@ fn age(nowNs: u64) {
 @export("fw_flush")
 fn flush() {
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), 0);
     st.flows = [noFlow(); 320];
     st.hostLast = NONE;
     for (i in 0..MAX_GUESTS) {
         if (st.guests[i].attached) {
             let ip = st.guests[i].ip;
+            let mask = st.guests[i].mask;
             let gateway = st.guests[i].gateway;
-            guestReset(borrow mut st.guests[i], ip, gateway);
+            guestReset(borrow mut st.guests[i], ip, mask, gateway);
         }
     }
     st.guests[HOST] = hostShipped();
-    outFastUpdate(st);
+    outFastUpdate(st, 0);
 }
 
 /// fw.h's fw_get_stats: the counters, and the live flows and installed rules counted under the lock.
@@ -1605,8 +1740,9 @@ fn flush() {
 @export("fw_get_stats")
 unsafe fn getStats(out: *mut fw_stats) {
     let now = clock_now_ns();
+    let net = netns_here();
     var guard = FW.lock();
-    let st = guard.data();
+    let st = book(guard.data(), net);
     let o = Ptr.toBorrowMut(out);
     o.accept_rule = read(borrow ACCEPT_RULE);
     o.drop_rule = read(borrow DROP_RULE);

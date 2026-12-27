@@ -11,8 +11,9 @@
 // since all that one has is what it holds.
 
 @header(
-    "kernel/domain_types.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/mountns.h", "kernel/process.h",
-    "kernel/spinlock.h", "kernel/string.h", "kernel/utsns.h", "kernel/vfs.h",
+    "kernel/domain_types.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/list.h",
+    "kernel/mountns.h", "kernel/object.h", "kernel/process.h", "kernel/spinlock.h", "kernel/string.h", "kernel/thread.h",
+    "kernel/utsns.h", "kernel/vfs.h",
 )
 extern "C" {
     struct blkdev;
@@ -22,14 +23,27 @@ extern "C" {
     struct uts_ns {
         id: u32;
     }
+    struct handle_table;
+    struct file {
+        vn: *mut vnode;
+    }
+    struct thread {
+        proc_link: list_node;
+        user_tid: u32;
+        netns: u32;
+    }
     struct process {
         lock: spinlock_t;
+        pid: u32;
+        threads: list_node;
+        handles: handle_table;
         mntns: *mut mount_ns;
         utsns: *mut uts_ns;
         domain: u32;
         child_domain: u32;
         ipcns: u32;
         cgroupns: u32;
+        netns: u32;
     }
     struct vnode_ops {
         evict: extern "C" fn(*mut vnode);
@@ -56,6 +70,10 @@ extern "C" {
     const VNODE_DIR: u32 = 2;
     @cvalue("EINVAL")
     const EINVAL: i32 = 22;
+    @cvalue("EBADF")
+    const EBADF: i32 = 9;
+    @cvalue("ESRCH")
+    const ESRCH: i32 = 3;
     @cvalue("ENOENT")
     const ENOENT: i32 = 2;
     @cvalue("ENOMEM")
@@ -71,10 +89,22 @@ extern "C" {
     fn domain_put(id: u32);
     fn cgroup_get(id: u32) -> u32;
     fn cgroup_put(id: u32);
+    fn process_current() -> *mut process;
+    fn process_lookup(pid: u32) -> *mut process;
+    fn process_put(p: *mut process);
+    fn handle_lookup(t: *mut handle_table, h: i32, need: u32) -> *mut kobject;
+    fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn vfs_register_fs(fs: *mut fs_type) -> i32;
     fn vfs_mount_internal(name: *CChar, out: *mut *mut mount) -> i32;
     fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
+}
+
+extern "C" {
+    /// netns.cee, and domain.cee's: the process that a number means to the caller.
+    fn netns_get(net: u32) -> u32;
+    fn netns_put(net: u32);
+    fn pid_meant(pid: u32) -> u32;
 }
 
 /// What a namespace is of: Linux's CLONE_NEW* bits, which setns takes too.
@@ -94,8 +124,8 @@ const PID: u32 = 0x20000000;
 const NET: u32 = 0x40000000;
 
 /// One namespace, and a reference on it. `ptr` is a mount or a uts namespace; `id` a process domain, or the number of an
-/// IPC namespace, which is one too, or of the control group that a cgroup namespace starts at. The machine has one user
-/// and one network namespace, with neither.
+/// IPC namespace, which is one too, or of the control group that a cgroup namespace starts at, or a network's
+/// (netns.cee). The machine has one user namespace, with neither.
 struct Ns {
     kind: u32;
     id: u32;
@@ -182,6 +212,8 @@ unsafe fn hold(ns: Ns) -> Ns {
         let _ = mountns_get(ns.ptr as *mut mount_ns);
     } else if (ns.kind == UTS) {
         let _ = utsns_get(ns.ptr as *mut uts_ns);
+    } else if (ns.kind == NET) {
+        let _ = netns_get(ns.id);
     } else if (ns.kind == CGROUP) {
         let _ = cgroup_get(ns.id);
     } else {
@@ -197,6 +229,8 @@ unsafe fn drop_(ns: *Ns) {
         mountns_put(n.ptr as *mut mount_ns);
     } else if (n.kind == UTS) {
         utsns_put(n.ptr as *mut uts_ns);
+    } else if (n.kind == NET) {
+        netns_put(n.id);
     } else if (n.kind == CGROUP) {
         cgroup_put(n.id);
     } else {
@@ -204,9 +238,25 @@ unsafe fn drop_(ns: *Ns) {
     }
 }
 
-/// The namespace of `p` that name `i` is of, with a reference.
+/// The network that thread `tid` of `p` is in: its first one's (0) for a thread that has ended.
+/// Safety: under the process's lock.
+unsafe fn networkOf(p: *mut process, tid: u32) -> u32 {
+    let x = Ptr.toBorrowMut(p);
+    let head = borrow mut x.threads as *mut list_node;
+    var link = Ptr.toBorrow(head as *list_node).next;
+    while (tid != 0 && tid != x.pid && link != head) {
+        let t = Ptr.toBorrow(containerOf(link, offsetOf<thread>(proc_link)) as *thread);
+        if (t.user_tid == tid) {
+            return t.netns;
+        }
+        link = Ptr.toBorrow(link as *list_node).next;
+    }
+    return x.netns;
+}
+
+/// The namespace of `p` that name `i` is of, or, where it can differ, of its thread `tid`, with a reference.
 /// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
-unsafe fn of(p: *mut process, i: u32) -> Ns {
+unsafe fn of(p: *mut process, tid: u32, i: u32) -> Ns {
     let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
     let x = Ptr.toBorrow(p as *process);
@@ -222,6 +272,8 @@ unsafe fn of(p: *mut process, i: u32) -> Ns {
         out.id = x.ipcns;
     } else if (kind == CGROUP) {
         out.id = x.cgroupns;
+    } else if (kind == NET) {
+        out.id = networkOf(p, tid);
     }
     out = hold(out);
     spin_unlock_irqrestore(lock, s);
@@ -241,11 +293,11 @@ unsafe fn numberOf(ns: borrow Ns) -> u64 {
     return 0;
 }
 
-/// The number of `p`'s namespace that name `i` is of.
+/// The number of `p`'s namespace that name `i` is of, or its thread `tid`'s.
 /// Safety: `p` is a live process, referenced; `i` is below nsfs_count().
 @export("nsfs_number")
-unsafe fn number(p: *mut process, i: u32) -> u64 {
-    let ns = of(p, i);
+unsafe fn number(p: *mut process, tid: u32, i: u32) -> u64 {
+    let ns = of(p, tid, i);
     let n = numberOf(borrow ns);
     drop_(borrow ns as *Ns);
     return n;
@@ -254,9 +306,13 @@ unsafe fn number(p: *mut process, i: u32) -> u64 {
 /// A file that holds it.
 /// Safety: as nsfs_number; `out` is writable.
 @export("nsfs_file")
-unsafe fn fileOf(p: *mut process, i: u32, out: *mut *mut vnode) -> i32 {
+unsafe fn fileOf(p: *mut process, tid: u32, i: u32, out: *mut *mut vnode) -> i32 {
     let room = kmalloc(layoutOf<Ns>().size, 0) as *mut Ns;
-    let ns = of(p, i);
+    let ns = of(p, tid, i);
+    if (ns.kind == NET && ns.id == 1) { // it has exited
+        kfree(room as *mut void);
+        return -ENOENT;
+    }
     let vn = if (room.isNull()) 0 as *mut vnode else vnode_alloc(MOUNT, numberOf(borrow ns));
     if (vn.isNull()) {
         drop_(borrow ns as *Ns);
@@ -305,4 +361,41 @@ unsafe fn heldBy(vn: *mut vnode, out: *mut u64) -> bool {
     out.add(1).write(ns.id as u64);
     out.add(2).write(ns.ptr as usize as u64);
     return true;
+}
+
+/// A network for the caller to hold (netns_put): the one that its file `fd` names, or without one (-1) that process
+/// `pid` is in. 0, or the errno.
+/// Safety: in a process's thread; `out` is writable.
+@export("nsfs_net_of")
+unsafe fn netOf(fd: i32, pid: u32, out: *mut u32) -> i32 {
+    let me = process_current();
+    if (me.isNull()) {
+        return -EINVAL;
+    }
+    if (fd < 0) {
+        let p = process_lookup(pid_meant(pid));
+        if (p.isNull()) {
+            return -ESRCH;
+        }
+        let lock = borrow mut Ptr.toBorrowMut(p).lock as *mut spinlock_t;
+        let s = spin_lock_irqsave(lock);
+        let net = Ptr.toBorrow(p as *process).netns;
+        out.write(netns_get(net));
+        spin_unlock_irqrestore(lock, s);
+        process_put(p);
+        return if (net == 1) -ESRCH else 0; // it has exited
+    }
+    let obj = handle_lookup(borrow mut Ptr.toBorrowMut(me).handles as *mut handle_table, fd, 0);
+    if (obj.isNull()) {
+        return -EBADF;
+    }
+    let f = file_from_kobject(obj);
+    var held = [0u64; 3];
+    let yes = !f.isNull() && heldBy(Ptr.toBorrow(f as *file).vn, borrow mut held as *mut [u64; 3] as *mut u64) &&
+        held[0] == NET as u64;
+    if (yes) {
+        out.write(netns_get(truncate<u32>(held[1])));
+    }
+    kobject_put(obj);
+    return if (yes) 0 else -EINVAL;
 }

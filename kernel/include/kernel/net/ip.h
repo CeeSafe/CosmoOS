@@ -70,17 +70,17 @@ void ipv4_input(struct netif *nif, struct mbuf *m);
 void ipv6_input(struct netif *nif, struct mbuf *m);
 
 /* Output: m->data at the transport header. Chooses the interface, fills the IP header, resolves the next hop. Takes
- * the packet. IPv4 sends what does not go whole in fragments, but TCP's segments (-EMSGSIZE, as past 65,535 bytes);
+ * the packet, and it goes out in the network that its pkt.net says. IPv4 sends what does not go whole in fragments, but TCP's segments (-EMSGSIZE, as past 65,535 bytes);
  * ipfrag.cee (ipfrag_types.h) puts together what comes in. */
 int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8_t ttl);
 int ipv6_output(struct mbuf *m, const struct in6_addr *src, const struct in6_addr *dst, uint8_t proto,
                 uint8_t hoplimit);
-/* Source address selection for a destination (0 / unspecified if none). */
-uint32_t ipv4_source_for(uint32_t dst);
-void ipv6_source_for(const struct in6_addr *dst, struct in6_addr *src);
+/* Source address selection for a destination in network `net` (0 / unspecified if none). */
+uint32_t ipv4_source_for(uint32_t net, uint32_t dst);
+void ipv6_source_for(uint32_t net, const struct in6_addr *dst, struct in6_addr *src);
 /* The interface a destination is sent through, or NULL. */
-struct netif *ipv4_route(uint32_t dst);
-struct netif *ipv6_route(const struct in6_addr *dst);
+struct netif *ipv4_route(uint32_t net, uint32_t dst);
+struct netif *ipv6_route(uint32_t net, const struct in6_addr *dst);
 /* IPv4's routes as ipv4_route decides them, for the listings (/proc/net/route, netctl's route section; design.md,
  * "Routes"): the default, through netif_default_ipv4's gateway, then the subnet of each up, addressed, non-loopback
  * interface in registration order, then the added routes (ipv4_route_add). */
@@ -88,7 +88,7 @@ struct netif *ipv6_route(const struct in6_addr *dst);
 #define IPV4_RTF_GATEWAY 0x0002     /* RTF_GATEWAY: through `gateway` */
 #define IPV4_RTF_HOST    0x0004     /* RTF_HOST */
 struct ipv4_route_info {
-    char ifname[8];
+    char ifname[16];
     uint32_t dst, mask, gateway;   /* network byte order */
     uint32_t src;                  /* the interface's address: what ipv4_source_for picks */
     unsigned flags;                /* IPV4_RTF_* */
@@ -103,8 +103,8 @@ void icmp_send_timxceed(struct mbuf *orig, const struct ipv4_hdr *iph);      /* 
 bool icmp_ratelimit_allow(void);   /* one token from the ICMP bucket (true = send), which v4 and v6 share */
 /* Path MTU cache: what a datagram to `dst` may carry (the route's MTU when nothing smaller has been learnt). Reads the
  * netif registry: not under a protocol lock. */
-uint32_t ipv4_path_mtu(uint32_t dst);
-void ipv4_pmtu_update(uint32_t dst, uint32_t mtu);
+uint32_t ipv4_path_mtu(uint32_t net, uint32_t dst);
+void ipv4_pmtu_update(uint32_t net, uint32_t dst, uint32_t mtu);
 void ipv4_pmtu_flush(void);
 void icmpv6_input(struct netif *nif, struct mbuf *m, const struct ipv6_hdr *ip6);
 /* Echo replies are reported to an optional observer (tests). */

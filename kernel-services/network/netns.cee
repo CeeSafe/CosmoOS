@@ -1,0 +1,283 @@
+// netns.cee - Network namespaces: networks of their own on one machine (docs/kernel-services/network/netns.md), in
+// CeeSafe. Its C interface is generated from its exports: kernel/include/kernel/net/netns_types.h.
+//
+// A network has a number, and 0 is the machine's. It is not a copy of the stack: an interface is in one network, a
+// socket and a packet carry the number of theirs, and whatever looks one up asks among those of the same network. So
+// there is nothing to set up but a loopback, and nothing here on the way of a packet.
+//
+// A thread is in a network (thread.h `netns`), as on Linux, where a program may enter another with one thread and stay
+// where it is with the rest. What works on a socket's behalf acts in the socket's network, whoever calls (`netacts`).
+//
+// A network lives while a thread is in it, a socket is of it, or a file holds it (nsfs.cee). Then its interfaces go: a
+// device's comes back to the machine, and one that is only software ends, with the other end of its pair. That sleeps,
+// and the last to leave may hold any lock, so a thread of the kernel's does it.
+
+@header("kernel/errno.h", "kernel/kmalloc.h", "kernel/netif.h", "kernel/spinlock.h", "kernel/thread.h", "kernel/wait.h")
+extern "C" {
+    struct thread {
+        netns: u32;
+        netacts: u32;
+    }
+    struct netif_ops {
+        remove: extern "C" fn(*mut netif);
+    }
+    struct netif {
+        index: u32;
+        ops: *netif_ops;
+    }
+    struct waitqueue;
+    struct wait_entry;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("EEXIST")
+    const EEXIST: i32 = 17;
+    @cvalue("ENOSPC")
+    const ENOSPC: i32 = 28;
+    @cvalue("SCHED_PRIO_DEFAULT")
+    const SCHED_PRIO_DEFAULT: i32 = 32;
+    @effects() // called in interrupt context
+    fn thread_current() -> *mut thread;
+    fn thread_create(entry: extern "C" fn(*mut void), arg: *mut void, name: *CChar, priority: i32) -> *mut thread;
+    fn thread_put(t: *mut thread);
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_one(wq: *mut waitqueue) -> u32;
+    fn wait_entry_init(e: *mut wait_entry);
+    fn waitqueue_prepare(wq: *mut waitqueue, e: *mut wait_entry);
+    fn waitqueue_finish(wq: *mut waitqueue, e: *mut wait_entry);
+    fn sched_block_current();
+    fn netif_any_in(net: u32) -> *mut netif;
+    fn netif_move(nif: *mut netif, net: u32, name: *CChar) -> i32;
+    fn netif_put(nif: *mut netif);
+}
+
+extern "C" {
+    fn loopback_make(net: u32) -> i32;
+    fn fw_net_begin(net: u32) -> i32;
+    fn fw_net_end(net: u32);
+}
+
+/// How many there can be at once, the machine's among them; a network's place in the table is its number's low bits.
+@export("NETNS_MAX")
+const MAX: u32 = 128;
+const PLACE: u32 = MAX - 1;
+
+/// One network. A number is not used again for 2^25 of them, so one that is held by nothing any more finds nothing.
+struct Net {
+    id: AtomicU32;   // 0: the place is free
+    refs: AtomicU32;
+    next: AtomicU32; // the number that the place gets next
+}
+
+static NETS: [Net; 128] = [Net { id: AtomicU32.constant(0), refs: AtomicU32.constant(0), next: AtomicU32.constant(0) }; 128];
+static mut LOCK: spinlock_t = spinlock_t {};
+static mut ENDS: waitqueue = waitqueue {};
+static mut ENDS_WAIT: wait_entry = wait_entry {};
+/// Networks that nobody is in any more, for the thread that ends them; and whether that thread runs.
+static ENDING: AtomicU32 = AtomicU32.constant(0);
+static mut RUNS: bool = false;
+
+/// Safety: called once, from net_init.
+@export("netns_init")
+unsafe fn init() {
+    spinlock_init(borrow mut LOCK as *mut spinlock_t, "netns\0".ptr as *CChar);
+    waitqueue_init(borrow mut ENDS as *mut waitqueue, "netns-ends\0".ptr as *CChar);
+}
+
+/// The network that the calling thread acts in.
+/// Safety: a thread reads its own word.
+@export("netns_here")
+@context(irq)
+fn here() -> u32 {
+    let t = unsafe { thread_current() };
+    return if (t.isNull()) 0 else unsafe { Ptr.toBorrow(t as *thread).netacts };
+}
+
+/// The caller acts in `net` from here on, for a socket's sake: the one it acted in, which it goes back to when it is
+/// done.
+/// Safety: the caller holds `net`, by the socket.
+@export("netns_act")
+unsafe fn act(net: u32) -> u32 {
+    let t = Ptr.toBorrowMut(thread_current());
+    let was = t.netacts;
+    t.netacts = net;
+    return was;
+}
+
+/// One more reference on `net`, which the caller holds or has a holder of locked. A network's number is never below MAX;
+/// 1 is what a process that has exited has in place of its own (process.c), and it is nobody's.
+@export("netns_get")
+@context(irq)
+fn get(net: u32) -> u32 {
+    if (net >= MAX) {
+        let _ = NETS[(net & PLACE) as usize].refs.fetchAdd(1);
+    }
+    return net;
+}
+
+/// The network in place `i` of NETNS_MAX, 0 being the machine's, with a reference for the caller; false when there is
+/// none.
+/// Safety: `out` is writable.
+@export("netns_nth")
+unsafe fn nth(i: u32, out: *mut u32) -> bool {
+    out.write(0);
+    if (i == 0) {
+        return true;
+    }
+    let n = borrow NETS[(i & PLACE) as usize];
+    var found = false;
+    let s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t); // one that is being made has its number and its reference
+    var refs = n.refs.load();
+    while (refs != 0 && !found) {
+        match (n.refs.compareExchange(refs, refs + 1)) {
+            Ok(was) => {
+                out.write(n.id.load());
+                found = true;
+            }
+            Err(now) => {
+                refs = now;
+            }
+        }
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    return found;
+}
+
+/// Safety: the caller's own reference; any context.
+@export("netns_put")
+unsafe fn put(net: u32) {
+    if (net >= MAX && NETS[(net & PLACE) as usize].refs.fetchSub(1) == 1) {
+        let _ = ENDING.fetchAdd(1);
+        let _ = waitqueue_wake_one(borrow mut ENDS as *mut waitqueue);
+    }
+}
+
+/// `t`, a new thread, starts in `net`.
+/// Safety: `t` is being made by the caller, who holds `net`.
+@export("netns_start")
+unsafe fn start(t: *mut thread, net: u32) {
+    let x = Ptr.toBorrowMut(t);
+    x.netns = get(net);
+    x.netacts = net;
+}
+
+/// The calling thread goes to `net`, whose reference becomes its own: the one it leaves, which is the caller's to put.
+/// Safety: in a process's thread that acts for itself.
+@export("netns_enter")
+unsafe fn enter(net: u32) -> u32 {
+    let t = Ptr.toBorrowMut(thread_current());
+    let was = t.netns;
+    t.netns = net;
+    t.netacts = net;
+    return was;
+}
+
+/// A new network with a loopback that is down, as on Linux: 0 and the caller's reference on it in `out`, or -ENOSPC or
+/// -ENOMEM.
+/// Safety: thread context; `out` is writable.
+@export("netns_make")
+unsafe fn make(out: *mut u32) -> i32 {
+    var id: u32 = 0;
+    var s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    let starts = !RUNS;
+    RUNS = true;
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (starts) { // before there is one to end
+        let t = thread_create(ends, 0 as *mut void, "netns\0".ptr as *CChar, SCHED_PRIO_DEFAULT);
+        if (t.isNull()) {
+            RUNS = false; // whoever makes the next tries again
+            return -ENOMEM;
+        }
+        thread_put(t);
+    }
+    s = spin_lock_irqsave(borrow mut LOCK as *mut spinlock_t);
+    for (i in 1..MAX) {
+        if (id == 0 && NETS[i as usize].id.load() == 0) {
+            let n = borrow NETS[i as usize];
+            id = (n.next.fetchAdd(MAX).wrappingAdd(MAX) & ~PLACE) | i;
+            n.refs.store(1);
+            n.id.store(id);
+        }
+    }
+    spin_unlock_irqrestore(borrow mut LOCK as *mut spinlock_t, s);
+    if (id == 0) {
+        return -ENOSPC;
+    }
+    var rc = fw_net_begin(id);
+    if (rc == 0) {
+        rc = loopback_make(id);
+    }
+    if (rc != 0) {
+        put(id);
+        return rc;
+    }
+    out.write(id);
+    return 0;
+}
+
+/// Ends the networks that nobody is in any more.
+/// Safety: the kernel's thread for it.
+@callback
+unsafe fn ends(arg: *mut void) {
+    let wq = borrow mut ENDS as *mut waitqueue;
+    let entry = borrow mut ENDS_WAIT as *mut wait_entry;
+    loop {
+        wait_entry_init(entry);
+        loop {
+            waitqueue_prepare(wq, entry);
+            if (ENDING.load() != 0) {
+                break;
+            }
+            sched_block_current();
+        }
+        waitqueue_finish(wq, entry);
+        for (i in 1..MAX) {
+            let n = borrow NETS[i as usize];
+            let id = n.id.load();
+            if (id != 0 && n.refs.load() == 0) {
+                end(id);
+                n.id.store(0);
+                let _ = ENDING.fetchSub(1);
+            }
+        }
+    }
+}
+
+/// Safety: nothing is in `net` and nothing can come into it any more.
+unsafe fn end(net: u32) {
+    loop {
+        let nif = netif_any_in(net);
+        if (nif.isNull()) {
+            break;
+        }
+        let x = Ptr.toBorrow(nif as *netif);
+        let remove = Ptr.toBorrow(x.ops).remove;
+        if (!remove.isNull()) {
+            remove(nif);
+        } else {
+            var rc = netif_move(nif, 0, 0 as *CChar);
+            var k = x.index;
+            while (rc == -EEXIST) { // the machine has one of that name, and may have some of these
+                var name = [0u8; 16];
+                var w = TextWriter.create(mut name[..15]);
+                w.text("dev");
+                w.decimal(k as u64);
+                rc = netif_move(nif, 0, borrow name as *[u8; 16] as *CChar);
+                k += 1;
+            }
+        }
+        netif_put(nif);
+    }
+    fw_net_end(net);
+}
+
+/// How many networks there are besides the machine's.
+@export("netns_count")
+fn count() -> u32 {
+    var n: u32 = 0;
+    for (i in 1..MAX) {
+        if (NETS[i as usize].id.load() != 0) {
+            n += 1;
+        }
+    }
+    return n;
+}

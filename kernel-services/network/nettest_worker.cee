@@ -37,7 +37,7 @@ extern "C" {
         mask: u32;
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mtu: u32;
         flags: u32;
         ip4: netif_ip4;

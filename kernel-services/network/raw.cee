@@ -30,6 +30,7 @@ extern "C" {
         rcvif: *mut netif;
         rx_ns: u64;
         rxif: u32;
+        net: u32;
         src: netaddr;
         dst: netaddr;
     }
@@ -46,7 +47,9 @@ extern "C" {
         pkt: mbuf_pkt;
     }
     struct mbufq;
-    struct net_use;
+    struct net_use {
+        net: u32;
+    }
     struct raw_pcb {
         id: u64;
         proto: u8;
@@ -98,14 +101,15 @@ extern "C" {
     fn m_copypacket(m: *mbuf) -> *mut mbuf;
     fn m_prepend(m: *mut mbuf, n: u32) -> *mut mbuf;
     fn netaddr_is_unspecified(a: *netaddr) -> bool;
+    fn ipv4_source_for(net: u32, dst: u32) -> u32;
+    fn netns_here() -> u32;
     fn net_use_mark(u: *net_use, m: *mut mbuf, v6: bool);
     fn net_use_group(u: *net_use, dst: u32) -> u32;
-    fn ipv4_source_for(dst: u32) -> u32;
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
-    fn ipv6_source_for(dst: *in6_addr, src: *mut in6_addr);
+    fn ipv6_source_for(net: u32, dst: *in6_addr, src: *mut in6_addr);
     fn ipv6_output(m: *mut mbuf, src: *in6_addr, dst: *in6_addr, proto: u8, hoplimit: u8) -> i32;
-    fn netif_owns_ipv4(ip: u32) -> bool;
-    fn netif_owns_ipv6(ip: *in6_addr) -> bool;
+    fn netif_owns_ipv4(net: u32, ip: u32) -> bool;
+    fn netif_owns_ipv6(net: u32, ip: *in6_addr) -> bool;
     fn cksum_pseudo6(src: *in6_addr, dst: *in6_addr, proto: u8, len: u32) -> u32;
     fn m_cksum_partial(m: *mbuf, off: u32, len: u32, sum: u32) -> u32;
     fn cksum_fold(sum: u32) -> u16;
@@ -116,7 +120,7 @@ extern "C" {
 
 extern "C" {
     /// udp.cee: why a message may not go as `via` asks, or 0.
-    fn net_via_refused(via: *net_via, to: *netaddr) -> i32;
+    fn net_via_refused(net: u32, via: *net_via, to: *netaddr) -> i32;
 }
 
 // ---- Constants (the C headers') ----
@@ -198,6 +202,7 @@ unsafe fn pcbNew(sock: *mut socket, proto: u8) -> *mut raw_pcb {
     }
     let p = Ptr.toBorrowMut(pcb);
     p.proto = proto;
+    p.use_.net = netns_here();
     p.local.family = familyOf(proto);
     p.remote.family = familyOf(proto);
     p.sock = sock;
@@ -239,7 +244,8 @@ unsafe fn setName(pcb: *mut raw_pcb, peer: bool, a: *netaddr) -> i32 {
         return -EAFNOSUPPORT;
     }
     let mine = netaddr_is_unspecified(a) ||
-        (if (x.family == AF_INET) netif_owns_ipv4(x.v4) else netif_owns_ipv6(borrow x.v6 as *in6_addr));
+        (if (x.family == AF_INET) netif_owns_ipv4(p.use_.net, x.v4)
+            else netif_owns_ipv6(p.use_.net, borrow x.v6 as *in6_addr));
     if (!peer && !mine) {
         return -EADDRNOTAVAIL;
     }
@@ -319,6 +325,7 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
     let at = if (to.isNull()) peerAt as *netaddr else to;
     let t = Ptr.toBorrow(at);
     let proto = Ptr.toBorrow(pcb as *raw_pcb).proto;
+    let net = Ptr.toBorrow(pcb as *raw_pcb).use_.net;
     let six = proto == IPPROTO_ICMPV6;
     if (t.family != familyOf(proto)) {
         return -EAFNOSUPPORT;
@@ -335,7 +342,7 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
     // Where it goes from: what this message says, or what the socket is bound to, or what suits where it goes.
     var bound = getName(pcb, false, mineAt);
     if (!via.isNull()) {
-        let refused = net_via_refused(via, at);
+        let refused = net_via_refused(net, via, at);
         if (refused != 0) {
             return refused;
         }
@@ -346,11 +353,11 @@ unsafe fn sendVia(pcb: *mut raw_pcb, data: *void, len: usize, to: *netaddr, via:
         }
     }
     if (!bound && six) {
-        ipv6_source_for(borrow t.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(mineAt).v6 as *mut in6_addr);
+        ipv6_source_for(net, borrow t.v6 as *in6_addr, borrow mut Ptr.toBorrowMut(mineAt).v6 as *mut in6_addr);
     } else if (!bound) {
         let m4 = Ptr.toBorrowMut(mineAt);
         let told = net_use_group(borrow Ptr.toBorrow(pcb as *raw_pcb).use_ as *net_use, t.v4);
-        m4.v4 = if (told != 0) told else ipv4_source_for(t.v4);
+        m4.v4 = if (told != 0) told else ipv4_source_for(net, t.v4);
     }
     if (!bound && netaddr_is_unspecified(mineAt as *netaddr)) {
         return -ENETUNREACH;
@@ -499,7 +506,7 @@ unsafe fn input(m: *mbuf, about: borrow About, proto: u8) {
             let pcb = ofLink(node);
             node = linkAfter(node);
             let p = Ptr.toBorrow(pcb as *raw_pcb);
-            if (p.id <= after || p.proto != proto || !wants(
+            if (p.id <= after || p.proto != proto || p.use_.net != Ptr.toBorrow(m).pkt.net || !wants(
                 p,
                 kind,
                 nameIn(borrow about.src),

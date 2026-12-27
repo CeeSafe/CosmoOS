@@ -162,4 +162,6 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
   executable is one or the other at any moment, which a JIT (Node's, Java's)
   cannot tell, but code that writes the very page it runs from ends with
   `SIGSEGV`. Native CosmoOS programs stay static.
-  No containers or desktop software (`docs/plan.md`).
+  No desktop software (`docs/plan.md`). What a container is made of is there
+  (namespaces, control groups, networks), but no container tool in a package,
+  and no user namespaces, so it takes root.

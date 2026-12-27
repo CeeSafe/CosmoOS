@@ -54,7 +54,7 @@ extern "C" {
 @header("uapi/cosmo/netctl.h")
 extern "C" {
     struct cosmo_netctl_lease {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         state: u8;
         dns_count: u8;
         addr: u32;
@@ -69,12 +69,12 @@ extern "C" {
         hostname: [u8; 64];
     }
     struct cosmo_netctl_dns6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         expires_ms: u32;
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 10;
+    const VERSION: u16 = 11;
     @cvalue(
         "COSMO_NETCTL_SNAPSHOT_MAX <= 65536 && COSMO_NETCTL_MAX_DNS == 3 && COSMO_NETCTL_MAX_LEASES == 4 && COSMO_NETCTL_MAX_DNS6 == 4",
     )
@@ -90,23 +90,23 @@ extern "C" {
     @cvalue("sizeof(struct cosmo_netctl_flow)")
     const FLOW: usize = 32;
     @cvalue("sizeof(struct cosmo_netctl_lease)")
-    const LEASE: usize = 128;
+    const LEASE: usize = 136;
     @cvalue("sizeof(struct cosmo_netctl_if)")
-    const IF: usize = 120;
+    const IF: usize = 128;
     @cvalue("sizeof(struct cosmo_netctl_route)")
-    const ROUTE: usize = 32;
+    const ROUTE: usize = 40;
     @cvalue("sizeof(struct cosmo_netctl_neigh)")
-    const NEIGH: usize = 20;
+    const NEIGH: usize = 28;
     @cvalue("sizeof(struct cosmo_netctl_filter6)")
     const FILTER6: usize = 48;
     @cvalue("sizeof(struct cosmo_netctl_flow6)")
     const FLOW6: usize = 44;
     @cvalue("sizeof(struct cosmo_netctl_addr6)")
-    const ADDR6: usize = 36;
+    const ADDR6: usize = 44;
     @cvalue("sizeof(struct cosmo_netctl_route6)")
-    const ROUTE6: usize = 48;
+    const ROUTE6: usize = 56;
     @cvalue("sizeof(struct cosmo_netctl_neigh6)")
-    const NEIGH6: usize = 32;
+    const NEIGH6: usize = 40;
     @cvalue("COSMO_NETCTL_DHCP_BOUND")
     const BOUND: u8 = 4;
     @cvalue("COSMO_NETCTL_DHCP_REBINDING")
@@ -128,11 +128,11 @@ struct Wanted {
     length: usize;
     servers: usize;
     name: [u8; 64];
-    from: [u8; 8]; // the interface whose lease named it
+    from: [u8; 16]; // the interface whose lease named it
 }
 
 @constant
-fn nothing() -> Wanted => Wanted { text: [0; 768], length: 0, servers: 0, name: [0; 64], from: [0; 8] };
+fn nothing() -> Wanted => Wanted { text: [0; 768], length: 0, servers: 0, name: [0; 64], from: [0; 16] };
 
 /// The bytes of a name in a record: up to its zero, or all of them.
 fn cName(name: Slice<u8>) -> Slice<u8> {

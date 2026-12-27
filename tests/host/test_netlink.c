@@ -148,17 +148,21 @@ static unsigned g_narp;
 static char g_did[160];   /* the last change asked of the stack */
 
 static struct netif g_nifs[NETIF_MAX];
+static uint32_t g_net_of[NETIF_MAX];   /* the network each interface is in */
 
 unsigned netif_list(struct netif_info *out, unsigned max)
 {
-    memcpy(out, g_if, sizeof(*out) * (g_nif < max ? g_nif : max));
-    return g_nif;
+    unsigned n = 0;
+    for (unsigned i = 0; i < g_nif; i++)
+        if (g_net_of[i] == harness_net && n++ < max)
+            out[n - 1] = g_if[i];
+    return n;
 }
 
 bool netif_info_by_index(unsigned index, struct netif_info *out)
 {
     for (unsigned i = 0; i < g_nif; i++)
-        if (g_if[i].index == index) {
+        if (g_if[i].index == index && g_net_of[i] == harness_net) {
             *out = g_if[i];
             return true;
         }
@@ -175,7 +179,14 @@ static struct netif *nif_at(unsigned i)
 struct netif *netif_find(const char *name)
 {
     for (unsigned i = 0; i < g_nif; i++)
-        if (strcmp(g_if[i].name, name) == 0)
+        if (strcmp(g_if[i].name, name) == 0 && g_net_of[i] == harness_net)
+            return nif_at(i);
+    return NULL;
+}
+struct netif *netif_find_index(uint32_t net, unsigned index)
+{
+    for (unsigned i = 0; i < g_nif; i++)
+        if (g_if[i].index == index && g_net_of[i] == net)
             return nif_at(i);
     return NULL;
 }
@@ -187,15 +198,80 @@ void kobject_put(struct kobject *obj)
 }
 
 #define DID(...) snprintf(g_did, sizeof(g_did), __VA_ARGS__)
+#define AND(...) snprintf(g_did + strlen(g_did), sizeof(g_did) - strlen(g_did), __VA_ARGS__)
+
+/* netns.c's, nsfs.c's and netdev.c's: a second network, 5, is process 77's and what file 9 names. */
+static int g_held;
+static bool g_no_port;   /* a bridge that takes no more */
+uint32_t netns_get(uint32_t net) { g_held += net != 0; return net; }   /* the machine's needs no holding */
+void netns_put(uint32_t net) { g_held -= net != 0; }
+bool netns_nth(uint32_t i, uint32_t *out);
+bool netns_nth(uint32_t i, uint32_t *out)
+{
+    *out = i == 5 ? 5 : 0;   /* a number's low bits are its place */
+    g_held += i == 5;
+    return i == 0 || i == 5;
+}
+int nsfs_net_of(int fd, uint32_t pid, uint32_t *out);
+int nsfs_net_of(int fd, uint32_t pid, uint32_t *out)
+{
+    if (fd >= 0 ? fd != 9 : pid != 77)
+        return fd >= 0 ? -EBADF : -ESRCH;
+    *out = netns_get(5);
+    return 0;
+}
+static int made(uint32_t net, const char *name)
+{
+    for (unsigned i = 0; i < g_nif; i++)
+        if (g_net_of[i] == net && strcmp(g_if[i].name, name) == 0)
+            return -EEXIST;
+    g_if[g_nif] = (struct netif_info){ .index = g_nif + 1, .mtu = 1500 };
+    snprintf(g_if[g_nif].name, sizeof(g_if[g_nif].name), "%s", name);
+    g_net_of[g_nif++] = net;
+    return 0;
+}
+int bridge_make(uint32_t net, const char *name, const uint8_t *mac);
+int bridge_make(uint32_t net, const char *name, const uint8_t *mac)
+{
+    AND("bridge %u %s %d;", net, name, mac != NULL ? mac[5] : -1);
+    return made(net, name);
+}
+int veth_make(uint32_t net, const char *name, const uint8_t *mac, uint32_t there, const char *other, const uint8_t *omac);
+int veth_make(uint32_t net, const char *name, const uint8_t *mac, uint32_t there, const char *other, const uint8_t *omac)
+{
+    AND("pair %u %s %d, %u %s %d;", net, name, mac != NULL ? mac[5] : -1, there, other, omac != NULL ? omac[5] : -1);
+    int rc = made(net, name);
+    return rc != 0 ? rc : made(there, other);
+}
+int netdev_remove(struct netif *n);
+int netdev_remove(struct netif *n)
+{
+    AND("remove %u;", n->index);
+    if (g_if[n - g_nifs].flags & NETIF_LOOPBACK)
+        return -EOPNOTSUPP;
+    g_net_of[n - g_nifs] = ~0u;
+    return 0;
+}
+int bridge_join(struct netif *b, struct netif *n);
+int bridge_join(struct netif *b, struct netif *n) { AND("join %u %u;", b->index, n->index); return g_no_port ? -ENOSPC : 0; }
+void bridge_part(struct netif *n);
+void bridge_part(struct netif *n) { AND("leave %u;", n->index); }
+int netif_move(struct netif *n, uint32_t net, const char *name)
+{
+    AND("move %u %u %s;", n->index, net, name != NULL ? name : "-");
+    g_net_of[n - g_nifs] = net;
+    return 0;
+}
+int netif_rename(struct netif *n, const char *name) { AND("rename %u %s;", n->index, name); return 0; }
 void netif_set_ipv4(struct netif *n, uint32_t addr, uint32_t mask, uint32_t gw)
 {
-    DID("ipv4 %u %x/%x via %x", n->index, addr, mask, gw);
+    AND("ipv4 %u %x/%x via %x", n->index, addr, mask, gw);
     struct netif_info *f = &g_if[n - g_nifs];
     f->addr = addr, f->mask = mask, f->gateway = gw;
 }
 int netif_set_mtu(struct netif *n, uint32_t mtu)
 {
-    DID("mtu %u %u", n->index, mtu);
+    AND("mtu %u %u", n->index, mtu);
     if (mtu < 576)
         return -EINVAL;
     g_if[n - g_nifs].mtu = mtu;
@@ -203,13 +279,13 @@ int netif_set_mtu(struct netif *n, uint32_t mtu)
 }
 void netif_set_up(struct netif *n, bool up)
 {
-    DID("up %u %d", n->index, up);
+    AND("up %u %d", n->index, up);
     g_if[n - g_nifs].flags = up ? g_if[n - g_nifs].flags | NETIF_UP : g_if[n - g_nifs].flags & ~(unsigned)NETIF_UP;
 }
-bool netif_owns_ipv4(uint32_t a) { return a == A(127, 0, 0, 1) || a == g_if[1].addr; }
-bool netif_owns_ipv6(const struct in6_addr *a) { return a->s6_addr[0] == 0; }
-struct netif *ipv4_route(uint32_t dst) { return dst == A(8, 8, 8, 8) ? nif_at(1) : dst == A(127, 0, 0, 1) ? nif_at(0) : NULL; }
-uint32_t ipv4_source_for(uint32_t dst) { return dst == A(127, 0, 0, 1) ? dst : g_if[1].addr; }
+bool netif_owns_ipv4(uint32_t net, uint32_t a) { EXPECT(net == 0); return a == A(127, 0, 0, 1) || a == g_if[1].addr; }
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *a) { EXPECT(net == 0); return a->s6_addr[0] == 0; }
+struct netif *ipv4_route(uint32_t net, uint32_t dst) { EXPECT(net == 0); return dst == A(8, 8, 8, 8) ? nif_at(1) : dst == A(127, 0, 0, 1) ? nif_at(0) : NULL; }
+uint32_t ipv4_source_for(uint32_t net, uint32_t dst) { EXPECT(net == 0); return dst == A(127, 0, 0, 1) ? dst : g_if[1].addr; }
 unsigned ipv4_route_list(struct ipv4_route_info *out, unsigned max)
 {
     memcpy(out, g_route, sizeof(*out) * (g_nroute < max ? g_nroute : max));
@@ -238,8 +314,8 @@ int arp_set(struct netif *n, uint32_t ip, const uint8_t mac[6], bool fixed)
 }
 bool arp_lookup(const struct netif *n, uint32_t ip, uint8_t mac[6]) { (void)n, (void)mac; return ip == A(10, 0, 2, 2); }
 void arp_delete(const struct netif *n, uint32_t ip) { DID("arp del %u %x", n->index, ip); }
-struct netif *ipv6_route(const struct in6_addr *dst) { return dst->s6_addr[0] == 0x20 ? nif_at(1) : NULL; }
-void ipv6_source_for(const struct in6_addr *dst, struct in6_addr *src) { (void)dst; src->s6_addr[0] = 0x20; }
+struct netif *ipv6_route(uint32_t net, const struct in6_addr *dst) { EXPECT(net == 0); return dst->s6_addr[0] == 0x20 ? nif_at(1) : NULL; }
+void ipv6_source_for(uint32_t net, const struct in6_addr *dst, struct in6_addr *src) { EXPECT(net == 0); (void)dst; src->s6_addr[0] = 0x20; }
 unsigned nd_list(struct cosmo_netctl_neigh6 *out, unsigned most) { (void)out, (void)most; return 0; }
 unsigned addr6_list_addresses(struct cosmo_netctl_addr6 *out, unsigned most)
 {
@@ -247,8 +323,9 @@ unsigned addr6_list_addresses(struct cosmo_netctl_addr6 *out, unsigned most)
     return g_naddr6;
 }
 unsigned addr6_list_routes(struct cosmo_netctl_route6 *out, unsigned most) { (void)out, (void)most; return 0; }
-unsigned addr6_route(const struct in6_addr *dst, struct in6_addr *hop)
+unsigned addr6_route(uint32_t net, const struct in6_addr *dst, struct in6_addr *hop)
 {
+    EXPECT(net == 0);
     if (hop != NULL)
         *hop = (struct in6_addr){ .s6_addr = { 0xfe, 0x80, [15] = 1 } };
     return dst->s6_addr[0] == 0x20 ? 2 : 0;
@@ -288,6 +365,7 @@ static void worker(void)
 static void network(unsigned links)
 {
     memset(g_if, 0, sizeof(g_if));
+    memset(g_net_of, 0, sizeof(g_net_of));
     g_nif = links;
     g_if[0] = (struct netif_info){ .name = "lo", .index = 1, .flags = NETIF_UP | NETIF_LOOPBACK, .mtu = 65535,
                                    .addr = A(127, 0, 0, 1), .mask = A(255, 0, 0, 0), .ip6_ll = { .s6_addr = { [15] = 1 } } };
@@ -314,11 +392,13 @@ static void network(unsigned links)
 
 /* ---- a program ---- */
 
+/* A socket of harness_net's. */
 static void opened(struct socket *s, uint32_t groups)
 {
     struct netaddr a = { .family = 16 };
     memset(s, 0, sizeof(*s));
     s->family = 16;
+    s->netns = harness_net;
     EXPECT(netlink_attach(s, 0) == 0);
     memcpy(&a.v6.s6_addr[4], &groups, 4);
     EXPECT(netlink_bind(s, &a) == 0);
@@ -341,6 +421,19 @@ static void attr(int type, const void *v, unsigned n)
     memcpy(g_out.b + at + 4, v, n);
     g_out.h.len = at + 4 + n;
 }
+
+/* An attribute of attributes: those that follow, until closed(). */
+static unsigned nest(int type)
+{
+    attr(type, "", 0);
+    return g_out.h.len - 4;
+}
+static void closed(unsigned at)
+{
+    uint16_t n = (uint16_t)(g_out.h.len - at);
+    memcpy(g_out.b + at, &n, 2);
+}
+static void text(int type, const char *t) { attr(type, t, (unsigned)strlen(t) + 1); }
 
 static void sent(struct socket *s) { EXPECT(netlink_send(s, g_out.b, g_out.h.len, NULL) == (int64_t)g_out.h.len); }
 
@@ -501,7 +594,7 @@ static void test_changes(void)
     sent(&s);
     EXPECT(did(&s, "") == -EEXIST);
     ask(NEWLINK, ACK, link, 16);
-    attr(18, &odd, 4);   /* IFLA_LINKINFO: kinds of link are not made here */
+    attr(5, &odd, 4);   /* IFLA_LINK: one on top of another is not made here */
     sent(&s);
     EXPECT(did(&s, "") == -EOPNOTSUPP);
 
@@ -581,6 +674,125 @@ static void test_changes(void)
     for (unsigned i = 0; i < 3; i++)
         EXPECT(g_nifs[i].obj.refcount == 0);
     netlink_release(&s);
+}
+
+/* A new link of `kind`; `name` and `peer` may be null, and the peer is in process `pid`'s network, or here for 0. */
+static void new_link(const char *name, const char *kind, const char *peer, uint32_t pid, uint32_t flags)
+{
+    uint32_t link[4] = { 0, 0, flags, flags };
+    ask(NEWLINK, ACK | CREATE | EXCL, link, 16);
+    if (name != NULL)
+        text(3, name);
+    unsigned info = nest(18);
+    text(1, kind);
+    if (peer != NULL) {
+        unsigned data = nest(2), other = g_out.h.len;
+        static const uint8_t none[16];
+        attr(1, none, 16);
+        text(3, peer);
+        if (pid != 0)
+            attr(19, &pid, 4);
+        closed(other);
+        closed(data);
+    }
+    closed(info);
+}
+
+/* Links that are only software, and networks: made, moved, renamed, joined to a bridge, removed. */
+static void test_links(void)
+{
+    struct socket s;
+    uint32_t link[4] = { 0, 2, 0, 0 }, pid = 77, fd = 9, bad = 8, master = 3, none = 0;
+    network(3);
+    opened(&s, 0);
+    new_link("br0", "bridge", NULL, 0, 1);
+    sent(&s);
+    EXPECT(did(&s, "bridge 0 br0 -1;up 4 1") == 0);
+    new_link("br0", "bridge", NULL, 0, 0);
+    sent(&s);
+    EXPECT(did(&s, "") == -EEXIST);
+    new_link(NULL, "bridge", NULL, 0, 0);   /* a name of its own choosing */
+    sent(&s);
+    EXPECT(did(&s, "bridge 0 bridge0 -1;") == 0);
+    new_link("x", "vlan", NULL, 0, 0);
+    sent(&s);
+    EXPECT(did(&s, "") == -EOPNOTSUPP);
+    new_link("v%d", "veth", "eth0", 77, 0);
+    sent(&s);
+    EXPECT(did(&s, "pair 0 v0 -1, 5 eth0 -1;") == 0);
+    new_link("v%d", "veth", "eth0", 78, 0);
+    sent(&s);
+    EXPECT(did(&s, "") == -ESRCH);
+    new_link("v%d", "veth", NULL, 0, 0);
+    sent(&s);
+    EXPECT(did(&s, "pair 0 v1 -1, 0 veth0 -1;") == 0);
+    g_no_port = true;   /* nothing is left of one that cannot be all it was asked to be */
+    new_link("v9", "bridge", NULL, 0, 0);
+    attr(10, &master, 4);
+    sent(&s);
+    EXPECT(did(&s, "bridge 0 v9 -1;leave 10;join 3 10;remove 10;") == -ENOSPC);
+    g_no_port = false;
+
+    ask(SETLINK, ACK, link, 16);
+    attr(10, &master, 4);
+    text(3, "lan0");
+    sent(&s);
+    EXPECT(did(&s, "rename 2 lan0;leave 2;join 3 2;") == 0);
+    g_if[1].master = 3;
+    ask(SETLINK, ACK, link, 16);
+    attr(10, &none, 4);
+    sent(&s);
+    EXPECT(did(&s, "leave 2;") == 0);
+    ask(SETLINK, ACK, link, 16);
+    attr(28, &bad, 4);
+    sent(&s);
+    EXPECT(did(&s, "") == -EBADF);
+    ask(SETLINK, ACK, link, 16);
+    attr(28, &fd, 4);
+    text(3, "eth9");
+    sent(&s);
+    EXPECT(did(&s, "move 2 5 eth9;") == 0);
+    ask(SETLINK, ACK, link, 16);   /* it is not here any more */
+    attr(19, &pid, 4);
+    sent(&s);
+    EXPECT(did(&s, "") == -ENODEV);
+    link[1] = 3;
+    ask(DELLINK, ACK, link, 16);
+    sent(&s);
+    EXPECT(did(&s, "remove 3;") == 0);
+    link[1] = 1;
+    ask(DELLINK, ACK, link, 16);
+    sent(&s);
+    EXPECT(did(&s, "remove 1;") == -EOPNOTSUPP);
+    EXPECT(g_held == 0 && harness_net == 0);
+    for (unsigned i = 0; i < g_nif; i++)
+        EXPECT(g_nifs[i].obj.refcount == 0);
+    netlink_release(&s);
+
+    /* A socket is its network's: what it lists, and what it hears of. */
+    struct socket here, there;
+    static const uint8_t all[16];
+    network(3);
+    g_net_of[2] = 5;
+    opened(&here, 1);
+    harness_net = 5;
+    opened(&there, 1);
+    harness_net = 0;
+    EXPECT(dumped(&here, GETLINK, all, 16, 16) == 2 && dumped(&there, GETLINK, all, 16, 16) == 1);
+    rtnetlink_changed();
+    worker();
+    while (received(&here, 1) != 0 || received(&there, 1) != 0) {}
+    g_if[2].mtu = 1300;
+    rtnetlink_changed();
+    worker();
+    EXPECT(received(&here, 1) == 0 && whole(received(&there, 1), NEWLINK, 16) == 1 && g_in.w[5] == 3);
+    g_if[1].mtu = 1300;
+    rtnetlink_changed();
+    worker();
+    EXPECT(received(&there, 1) == 0 && whole(received(&here, 1), NEWLINK, 16) == 1 && g_in.w[5] == 2);
+    netlink_release(&here);
+    netlink_release(&there);
+    EXPECT(g_held == 0 && harness_net == 0);
 }
 
 static void test_news(void)
@@ -712,14 +924,14 @@ int main(void)
 {
     static const struct host_test tests[] = {
         { "dumps", test_dumps },       { "single", test_single },     { "changes", test_changes },
-        { "news", test_news },         { "overflow", test_overflow }, { "memory", test_memory },
+        { "links", test_links },       { "news", test_news },         { "overflow", test_overflow }, { "memory", test_memory },
         { "noise", test_noise },
     };
     mbuf_init();
     rtnetlink_init();
     int rc = harness_run(tests, sizeof(tests) / sizeof(tests[0]));
-    /* What a first listener had noted is kept for the next one: its list alone. */
-    if (g_live != 1) {
+    /* What a first listener had noted is kept for the next one: a list for each of the two networks that had one. */
+    if (g_live != 2) {
         printf("%ld allocations left\n", g_live);
         rc = 1;
     }

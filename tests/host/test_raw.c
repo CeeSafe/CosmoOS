@@ -134,8 +134,9 @@ static bool refuses(unsigned bit) { return (g_policy >> bit) & 1; }
 
 #define A(a, b, c, d) IPV4_ADDR(a, b, c, d)
 
-uint32_t ipv4_source_for(uint32_t dst)
+uint32_t ipv4_source_for(uint32_t net, uint32_t dst)
 {
+    EXPECT(net == 0);
     note(1, dst);
     return refuses(0) ? 0 : A(10, 0, 2, 15);
 }
@@ -162,8 +163,8 @@ int ipv4_output(struct mbuf *m, uint32_t src, uint32_t dst, uint8_t proto, uint8
 
 /* This machine is 10.0.2.15 and fd00::15. */
 static const struct in6_addr OURS6 = { { 0xfd, [15] = 0x15 } }, THEIRS6 = { { 0xfd, [15] = 2 } }, NOBODY6;
-bool netif_owns_ipv4(uint32_t ip) { return ip == A(10, 0, 2, 15); }
-bool netif_owns_ipv6(const struct in6_addr *ip) { return memcmp(ip, &OURS6, sizeof(OURS6)) == 0; }
+bool netif_owns_ipv4(uint32_t net, uint32_t ip) { EXPECT(net == 0); return ip == A(10, 0, 2, 15); }
+bool netif_owns_ipv6(uint32_t net, const struct in6_addr *ip) { EXPECT(net == 0); return memcmp(ip, &OURS6, sizeof(OURS6)) == 0; }
 
 static bool g_no_way6;
 static uint8_t g_sent6[4096];
@@ -171,8 +172,9 @@ static uint32_t g_sent6_len;
 static struct in6_addr g_sent6_from, g_sent6_to;
 static uint8_t g_sent6_proto;
 
-void ipv6_source_for(const struct in6_addr *dst, struct in6_addr *src)
+void ipv6_source_for(uint32_t net, const struct in6_addr *dst, struct in6_addr *src)
 {
+    EXPECT(net == 0);
     (void)dst;
     *src = g_no_way6 ? NOBODY6 : OURS6;
 }

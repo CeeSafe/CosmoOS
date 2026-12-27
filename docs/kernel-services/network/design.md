@@ -2259,7 +2259,9 @@ interface, route and neighbour sections after the lease section, and a
 host name in each lease. `/sbin/ip` prints them in iproute2's format. Netlink
 is not added: `ip` is the substitute until it is. Version 10's last section
 has IPv6's addresses, routes, neighbours and routers' name servers, each copied
-in one hold of its table's lock.
+in one hold of its table's lock. Version 11 has interfaces' names in 16 bytes,
+as Linux has them, where they were in 8, room for 64 IPv6 addresses and 64
+routes, and shows the network of whoever reads.
 
 ### A static address from user space (roadmap 1.3 R2)
 
@@ -2320,7 +2322,8 @@ once, and what comes and goes between two looks is not told at all.
 | `RTM_GETLINK`, `GETADDR`, `GETROUTE`, `GETNEIGH` with `NLM_F_DUMP` | all of the family asked for |
 | `RTM_GETLINK` | one link, by index or name |
 | `RTM_GETROUTE` | where a packet to one address goes, by which gateway and from which address |
-| `RTM_NEWLINK`, `RTM_SETLINK` | up, down, MTU |
+| `RTM_NEWLINK`, `RTM_SETLINK` | up, down, MTU, name, bridge, network; a new pair or bridge ([netns.md](netns.md)) |
+| `RTM_DELLINK` | a pair or a bridge |
 | `RTM_NEWADDR`, `RTM_DELADDR` | an IPv6 address; the one IPv4 address (`NLM_F_REPLACE` for another) |
 | `RTM_NEWROUTE`, `RTM_DELROUTE` | a route in the main table |
 | `RTM_NEWNEIGH`, `RTM_DELNEIGH` | an IPv4 neighbour set by hand |

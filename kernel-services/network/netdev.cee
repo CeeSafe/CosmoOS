@@ -1,0 +1,669 @@
+// netdev.cee - Interfaces that are only software (docs/kernel-services/network/netns.md), in CeeSafe: a pair, whose
+// ends may be in two networks, so that what one sends the other receives (Linux's veth); and a bridge, an Ethernet
+// switch whose ports are other such interfaces and which is an interface itself. A container has one end of a pair, and
+// the other end is a port of the machine's bridge. Its C interface is generated from its exports:
+// kernel/include/kernel/net/netdev_types.h.
+//
+// What is sent on one is received at once by another through netif_rx, as from a driver, so nothing is nested: a packet
+// goes through the receive queue once for each interface it passes. The pointers that the packet paths follow (a pair's
+// other end, a bridge's ports) are read in a read-side section, and netif_unregister waits for those before anything
+// is freed.
+
+@header(
+    "kernel/errno.h", "kernel/kmalloc.h", "kernel/mutex.h", "kernel/net/ether.h", "kernel/netif.h",
+    "kernel/quiesce.h", "kernel/random.h", "kernel/spinlock.h", "kernel/timer.h",
+)
+extern "C" {
+    struct mbuf_pkt {
+        len: u32;
+        hops: u16;
+        tos: u8;
+        rcvif: *mut netif;
+        csum_flags: u16;
+    }
+    struct mbuf {
+        data: *mut u8;
+        flags: u32;
+        pkt: mbuf_pkt;
+    }
+    struct netif_stats {
+        rx_packets: AtomicU64;
+        rx_bytes: AtomicU64;
+        rx_dropped: AtomicU64;
+    }
+    struct netif_ops {
+        transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
+        release: extern "C" fn(*mut netif);
+        remove: extern "C" fn(*mut netif);
+    }
+    struct netif_ip4 {
+        addr: AtomicU32;
+        mask: AtomicU32;
+    }
+    struct netif {
+        name: [u8; 16];
+        index: u32;
+        mac: [u8; 6];
+        mtu: AtomicU32;
+        flags: AtomicU32;
+        ops: *netif_ops;
+        stats: netif_stats;
+        ip4: netif_ip4;
+        net: AtomicU32;
+        port: AtomicUSize;
+        mtu_max: u32;
+    }
+    @cvalue("KMEM_ZERO")
+    const KMEM_ZERO: u32 = 1;
+    @cvalue("ENOMEM")
+    const ENOMEM: i32 = 12;
+    @cvalue("ENODEV")
+    const ENODEV: i32 = 19;
+    @cvalue("EBUSY")
+    const EBUSY: i32 = 16;
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("ENOSPC")
+    const ENOSPC: i32 = 28;
+    @cvalue("EOPNOTSUPP")
+    const EOPNOTSUPP: i32 = 95;
+    @cvalue("ELOOP")
+    const ELOOP: i32 = 40;
+    @cvalue("ENETUNREACH")
+    const ENETUNREACH: i32 = 101;
+    fn clock_now_ns() -> u64;
+    fn random_get_bytes(buf: *mut void, n: usize);
+    fn m_freem(m: *mut mbuf);
+    fn m_copypacket(m: *mbuf) -> *mut mbuf;
+    fn m_pullup(m: *mut mbuf, n: u32) -> *mut mbuf;
+    fn ether_input(nif: *mut netif, m: *mut mbuf);
+    fn netif_rx(nif: *mut netif, m: *mut mbuf);
+    fn netif_transmit(nif: *mut netif, m: *mut mbuf) -> i32;
+    fn netif_register(nif: *mut netif) -> i32;
+    fn netif_unregister(nif: *mut netif);
+    fn netif_put(nif: *mut netif);
+    fn netif_set_forward(nif: *mut netif, on: bool);
+    fn netif_set_masquerade(nif: *mut netif, on: bool);
+    fn fw_bridge_attach(subnet: u32, mask: u32, gateway: u32);
+    fn fw_bridge_purge(subnet: u32, mask: u32);
+    fn nat_subnet_purge(subnet: u32, mask: u32);
+    fn quiesce_read_lock();
+    fn quiesce_read_unlock();
+}
+
+extern "C" {
+    /// netif.cee: the interface of network `net` that comes after number `index`, referenced, or null.
+    fn netif_after(net: u32, index: u32) -> *mut netif;
+    fn netif_change_begin();
+    fn netif_change_end();
+}
+
+/// netif.h's flags, and mbuf.h's.
+const NETIF_UP: u32 = 1;
+const NETIF_GONE: u32 = 8;
+const NETIF_NODEFAULT: u32 = 16;
+const NETIF_MANY: u32 = 256;
+const M_PKTHDR: u32 = 1;
+const M_EXT: u32 = 2;
+const M_CSUM_OK: u32 = 16;
+const ETH_HLEN: u32 = 14;
+
+/// What an interface is (netif_info's `kind`): a device's, or one of these.
+@export("NETDEV_NONE")
+const NONE: u32 = 0;
+@export("NETDEV_VETH")
+const VETH: u32 = 1;
+@export("NETDEV_BRIDGE")
+const BRIDGE: u32 = 2;
+
+/// The most an interface that is only software can be set to send whole, and what one starts with.
+const MTU_MOST: u32 = 65535;
+const MTU_FIRST: u32 = 1500;
+
+/// One end of a pair. The interface is first, so that a pointer to it is one to this.
+@repr(C)
+struct End {
+    nif: netif;
+    peer: AtomicUSize; // the other end's interface; 0 when it is going
+}
+
+const PORTS: usize = 32; // a network has no more interfaces
+const PLACES: usize = 256;
+/// How long a place is known without a frame from it: Linux's 300 s.
+const KNOWN_NS: u64 = 300000000000;
+
+/// A port's record. The interface's `port` points here.
+@repr(C)
+struct Port {
+    bridge: *mut Bridge;
+    nif: AtomicUSize; // 0: free
+}
+
+/// By which port an address was last heard: found by a hash of the address, and the later one wins.
+@repr(C)
+struct Place {
+    mac: [u8; 6];
+    port: u8;
+    heard: u64; // 0: none
+}
+
+@repr(C)
+struct Bridge {
+    nif: netif;
+    ports: [Port; 32];
+    going: bool;       // it takes no more ports
+    guests: AtomicU32; // the subnet that is forwarded for, 0 for none (guestsOf); its mask, and the bridge's address on it
+    mask: AtomicU32;
+    gateway: AtomicU32;
+    lock: spinlock_t;  // the places, and who is which port
+    places: [Place; 256];
+}
+
+static mut VETH_OPS: netif_ops = netif_ops { transmit: pairSends, release: freed, remove: pairRemove };
+static mut BRIDGE_OPS: netif_ops = netif_ops { transmit: bridgeSends, release: freed, remove: bridgeRemove };
+/// Held while such an interface goes, so that a pair goes once, whichever end is told to.
+static mut GOING: mutex = mutex {};
+
+/// Safety: called once, from net_init.
+@export("netdev_init")
+unsafe fn init() {
+    mutex_init(borrow mut GOING as *mut mutex, "netdev\0".ptr as *CChar);
+}
+
+/// Safety: `nif` is a live interface.
+unsafe fn opsOf(nif: *netif) -> *netif_ops => Ptr.toBorrow(nif).ops;
+
+/// Safety: the tables' addresses only.
+unsafe fn vethOps() -> *netif_ops => borrow mut VETH_OPS as *mut netif_ops as *netif_ops;
+
+/// Safety: the tables' addresses only.
+unsafe fn bridgeOps() -> *netif_ops => borrow mut BRIDGE_OPS as *mut netif_ops as *netif_ops;
+
+/// An interface of ours, not registered yet: `name`, `mac` (null: one of its own), in network `net`.
+/// Safety: `nif` is zeroed; `name` is zero-terminated and shorter than 16; `mac` is null or six bytes.
+unsafe fn set(nif: *mut netif, net: u32, name: *CChar, mac: *u8, ops: *netif_ops) {
+    let n = Ptr.toBorrowMut(nif);
+    let from = name as *u8;
+    var i: usize = 0;
+    while (i < 15 && from.add(i).read() != 0) {
+        n.name[i] = from.add(i).read();
+        i += 1;
+    }
+    if (mac.isNull()) {
+        random_get_bytes(borrow mut n.mac as *mut [u8; 6] as *mut void, 6);
+        n.mac[0] = (n.mac[0] & 0xfe) | 2; // one host's, and no maker's
+    } else {
+        n.mac[..].copyFrom(Slice.fromRaw(mac, 6));
+    }
+    n.mtu.store(MTU_MOST); // what netif_register takes for the most
+    n.flags.store(NETIF_NODEFAULT);
+    n.ops = ops;
+    n.net.store(net);
+}
+
+/// Safety: `nif` is one of ours, used by nothing after this.
+@callback
+unsafe fn freed(nif: *mut netif) {
+    kfree(nif as *mut void);
+}
+
+// ---- Pairs ----
+
+/// A pair, both ends down: `name` in network `net`, and `other` in network `there`. 0 or the errno, with nothing made.
+/// Safety: thread context; the networks are held; names are zero-terminated; the addresses are null or six bytes.
+@export("veth_make")
+unsafe fn pairMake(net: u32, name: *CChar, mac: *u8, there: u32, other: *CChar, otherMac: *u8) -> i32 {
+    let a = kmalloc(layoutOf<End>().size, KMEM_ZERO) as *mut End;
+    let b = kmalloc(layoutOf<End>().size, KMEM_ZERO) as *mut End;
+    if (a.isNull() || b.isNull()) {
+        kfree(a as *mut void);
+        kfree(b as *mut void);
+        return -ENOMEM;
+    }
+    let na = a as *mut netif;
+    let nb = b as *mut netif;
+    set(na, net, name, mac, vethOps());
+    set(nb, there, other, otherMac, vethOps());
+    var rc = netif_register(na);
+    if (rc != 0) {
+        kfree(a as *mut void);
+        kfree(b as *mut void);
+        return rc;
+    }
+    rc = netif_register(nb);
+    if (rc != 0) {
+        netif_unregister(na);
+        netif_put(na);
+        kfree(b as *mut void);
+        return rc;
+    }
+    Ptr.toBorrow(na as *netif).mtu.store(MTU_FIRST);
+    Ptr.toBorrow(nb as *netif).mtu.store(MTU_FIRST);
+    Ptr.toBorrow(a as *End).peer.store(nb as usize);
+    Ptr.toBorrow(b as *End).peer.store(na as usize);
+    return 0;
+}
+
+/// What one end sends, the other receives.
+/// Safety: in a read-side section; `nif` is an end of a pair; `m` is handed over.
+@callback
+unsafe fn pairSends(nif: *mut netif, m: *mut mbuf) -> i32 {
+    let peer = Ptr.toBorrow(nif as *End).peer.loadWith(LoadOrdering.Acquire) as *mut netif;
+    if (peer.isNull() || (Ptr.toBorrow(peer as *netif).flags.load() & NETIF_UP) == 0) {
+        m_freem(m);
+        return -ENETUNREACH;
+    }
+    handOn(m);
+    netif_rx(peer, m);
+    return 0;
+}
+
+/// A packet that was sent becomes one that is received: nothing of how it was sent stays with it. Its checksums are
+/// there, since no such interface offers to finish them. What was made here is right, for nothing on the way can have
+/// spoilt it; for what came in from elsewhere the word of the interface that it came by stands, or whoever gets it looks.
+/// Safety: `m` is the caller's.
+unsafe fn handOn(m: *mut mbuf) {
+    let p = Ptr.toBorrowMut(m);
+    p.flags = (p.flags & (M_PKTHDR | M_EXT | M_CSUM_OK)) | (if (p.pkt.rcvif.isNull()) M_CSUM_OK else 0);
+    p.pkt.csum_flags = 0;
+    p.pkt.hops = 0;
+    p.pkt.tos = 0;
+}
+
+/// Both ends go, whichever this is.
+/// Safety: thread context; `nif` is an end of a pair, referenced.
+@callback
+unsafe fn pairRemove(nif: *mut netif) {
+    let lock = borrow mut GOING as *mut mutex;
+    mutex_lock(lock);
+    let peer = Ptr.toBorrow(nif as *End).peer.swap(0) as *mut netif;
+    if (!peer.isNull()) { // else it has gone already
+        Ptr.toBorrow(peer as *End).peer.store(0);
+        netif_unregister(nif);
+        netif_unregister(peer);
+        netif_put(peer);
+        netif_put(nif);
+    }
+    mutex_unlock(lock);
+}
+
+// ---- Bridges ----
+
+/// A bridge without ports, down. 0 or the errno.
+/// Safety: as veth_make.
+@export("bridge_make")
+unsafe fn bridgeMake(net: u32, name: *CChar, mac: *u8) -> i32 {
+    let b = kmalloc(layoutOf<Bridge>().size, KMEM_ZERO) as *mut Bridge;
+    if (b.isNull()) {
+        return -ENOMEM;
+    }
+    let x = Ptr.toBorrowMut(b);
+    spinlock_init(borrow mut x.lock as *mut spinlock_t, "bridge\0".ptr as *CChar);
+    for (i in 0..PORTS) {
+        x.ports[i].bridge = b;
+    }
+    let nif = b as *mut netif;
+    set(nif, net, name, mac, bridgeOps());
+    x.nif.flags.store(NETIF_NODEFAULT | NETIF_MANY);
+    let rc = netif_register(nif);
+    if (rc != 0) {
+        kfree(b as *mut void);
+        return rc;
+    }
+    Ptr.toBorrow(nif as *netif).mtu.store(MTU_FIRST);
+    return 0;
+}
+
+/// Whether the machine forwards for its bridges: Linux's net.ipv4.ip_forward, off until somebody asks.
+static FORWARDS: AtomicU32 = AtomicU32.constant(0);
+
+@export("netdev_forwards")
+fn forwards() -> bool => FORWARDS.load() != 0;
+
+/// Safety: thread context.
+@export("netdev_set_forwards")
+unsafe fn setForwards(on: bool) {
+    if (FORWARDS.swap(if (on) 1 else 0) == (if (on) 1 else 0)) {
+        return;
+    }
+    var index: u32 = 0;
+    loop {
+        let nif = netif_after(0, index);
+        if (nif.isNull()) {
+            break;
+        }
+        index = Ptr.toBorrow(nif as *netif).index;
+        guestsOf(nif);
+        netif_put(nif);
+    }
+}
+
+/// Whoever is on the subnet of a bridge of the machine's is a guest, as a virtual machine on its tap is, while the
+/// machine forwards: what a guest sends goes on by the firewall's word, under the machine's address, and to the machine
+/// itself only what its rules let through (fw.cee). Called whenever a bridge's address, or that switch, has changed.
+/// Safety: `nif` is a registered interface.
+@export("netdev_addressed")
+unsafe fn guestsOf(nif: *mut netif) {
+    if (opsOf(nif as *netif) != bridgeOps()) {
+        return;
+    }
+    let n = Ptr.toBorrow(nif as *netif);
+    let addr = n.ip4.addr.load();
+    let mask = n.ip4.mask.load();
+    serve(nif, if (forwards() && n.net.load() == 0) addr & mask else 0, mask, addr);
+}
+
+/// Safety: as guestsOf; `nif` is a bridge.
+unsafe fn serve(nif: *mut netif, subnet: u32, mask: u32, gateway: u32) {
+    let b = Ptr.toBorrow(nif as *Bridge);
+    let hadMask = b.mask.swap(mask);
+    let hadGateway = b.gateway.swap(gateway);
+    let had = b.guests.swap(subnet);
+    if (had == subnet && (had == 0 || (hadMask == mask && hadGateway == gateway))) {
+        return; // the rules that somebody has set stay
+    }
+    if (had != 0) {
+        netif_set_forward(nif, false);
+        netif_set_masquerade(nif, false);
+        fw_bridge_purge(had, hadMask);
+        nat_subnet_purge(had, hadMask); // no port of the machine's leads there any more
+    }
+    if (subnet != 0) {
+        fw_bridge_attach(subnet, mask, gateway); // before anything can come from one of them
+        netif_set_masquerade(nif, true);
+        netif_set_forward(nif, true);
+    }
+}
+
+/// `nif` becomes a port of `bridge`: 0, -EBUSY for one that is a port, -EINVAL for one of another network, -ELOOP for a
+/// bridge, -ENODEV when either is going, -ENOSPC, or -EOPNOTSUPP for a device's interface, since no driver here takes
+/// frames for others' addresses.
+/// Safety: thread context; both are referenced.
+@export("bridge_join")
+unsafe fn join(bridge: *mut netif, nif: *mut netif) -> i32 {
+    netif_change_begin(); // neither moves nor goes meanwhile
+    let rc = joinHeld(bridge, nif);
+    netif_change_end();
+    return rc;
+}
+
+/// Safety: as bridge_join; between netif_change_begin and its end.
+unsafe fn joinHeld(bridge: *mut netif, nif: *mut netif) -> i32 {
+    if (opsOf(bridge as *netif) != bridgeOps()) {
+        return -EOPNOTSUPP;
+    }
+    if (opsOf(nif as *netif) == bridgeOps()) {
+        return -ELOOP;
+    }
+    if (opsOf(nif as *netif) != vethOps()) {
+        return -EOPNOTSUPP;
+    }
+    let b = Ptr.toBorrowMut(bridge as *mut Bridge);
+    let n = Ptr.toBorrow(nif as *netif);
+    let s = spin_lock_irqsave(borrow mut b.lock as *mut spinlock_t);
+    var rc = -ENOSPC;
+    if (((n.flags.load() | b.nif.flags.load()) & NETIF_GONE) != 0 || b.going) {
+        rc = -ENODEV;
+    } else if (n.net.load() != b.nif.net.load()) {
+        rc = -EINVAL;
+    } else if (n.port.load() != 0) {
+        rc = -EBUSY;
+    } else {
+        for (i in 0..PORTS) {
+            if (rc == -ENOSPC && b.ports[i].nif.load() == 0) {
+                b.ports[i].nif.store(nif as usize);
+                let at = borrow mut b.ports[i] as *mut Port;
+                n.port.storeWith(at as usize, StoreOrdering.Release);
+                rc = 0;
+            }
+        }
+    }
+    spin_unlock_irqrestore(borrow mut b.lock as *mut spinlock_t, s);
+    return rc;
+}
+
+/// bridge_leave for whoever does nothing else to the interface.
+/// Safety: thread context; `nif` is referenced.
+@export("bridge_part")
+unsafe fn part(nif: *mut netif) {
+    netif_change_begin();
+    leave(nif);
+    netif_change_end();
+}
+
+/// `nif` is no bridge's port any more. Frames that are on their way through it are dropped.
+/// Safety: thread context, between netif_change_begin and its end, so that the bridge stays; `nif` is referenced.
+@export("bridge_leave")
+unsafe fn leave(nif: *mut netif) {
+    let n = Ptr.toBorrow(nif as *netif);
+    let port = n.port.loadWith(LoadOrdering.Acquire) as *mut Port;
+    if (port.isNull()) {
+        return;
+    }
+    let b = Ptr.toBorrowMut(Ptr.toBorrow(port as *Port).bridge);
+    let s = spin_lock_irqsave(borrow mut b.lock as *mut spinlock_t);
+    for (i in 0..PORTS) {
+        if (n.port.load() != 0 && b.ports[i].nif.load() == nif as usize) {
+            b.ports[i].nif.store(0);
+            n.port.store(0);
+            for (k in 0..PLACES) {
+                if (b.places[k].port as usize == i) {
+                    b.places[k].heard = 0;
+                }
+            }
+        }
+    }
+    spin_unlock_irqrestore(borrow mut b.lock as *mut spinlock_t, s);
+}
+
+/// Safety: thread context; `nif` is a bridge, referenced.
+@callback
+unsafe fn bridgeRemove(nif: *mut netif) {
+    let lock = borrow mut GOING as *mut mutex;
+    mutex_lock(lock);
+    let b = Ptr.toBorrowMut(nif as *mut Bridge);
+    if (!b.going) { // else it has gone already
+        netif_change_begin();
+        b.going = true;
+        for (i in 0..PORTS) {
+            let p = b.ports[i].nif.load() as *mut netif; // it stays: before one goes it leaves
+            if (!p.isNull()) {
+                leave(p);
+            }
+        }
+        netif_change_end();
+        serve(nif, 0, 0, 0);
+        netif_unregister(nif);
+        netif_put(nif); // its maker's
+    }
+    mutex_unlock(lock);
+}
+
+fn slotOf(mac: Slice<u8>) -> usize {
+    var h: u32 = 0;
+    for (i in 0..6usize) {
+        h = h.wrappingMul(31).wrappingAdd(mac[i] as u32);
+    }
+    return ((h ^ (h >> 8)) & 0xff) as usize;
+}
+
+fn sameMac(a: Slice<u8>, b: Slice<u8>) -> bool {
+    for (i in 0..6usize) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The port that `mac` was last heard by, or PORTS.
+/// Safety: `b` is a live bridge.
+unsafe fn portOf(b: *mut Bridge, mac: Slice<u8>, now: u64) -> usize {
+    let x = Ptr.toBorrowMut(b);
+    var found = PORTS;
+    let s = spin_lock_irqsave(borrow mut x.lock as *mut spinlock_t);
+    let p = borrow x.places[slotOf(mac)];
+    if (p.heard != 0 && now.saturatingSub(p.heard) < KNOWN_NS && sameMac(p.mac[..], mac)) {
+        found = p.port as usize;
+    }
+    spin_unlock_irqrestore(borrow mut x.lock as *mut spinlock_t, s);
+    return found;
+}
+
+/// Safety: `b` is a live bridge, and `port` one of its.
+unsafe fn heard(b: *mut Bridge, mac: Slice<u8>, port: usize, now: u64) {
+    if ((mac[0] & 1) != 0) {
+        return; // no station's own
+    }
+    let x = Ptr.toBorrowMut(b);
+    let s = spin_lock_irqsave(borrow mut x.lock as *mut spinlock_t);
+    let p = borrow mut x.places[slotOf(mac)];
+    p.mac[..].copyFrom(mac[..6]);
+    p.port = truncate<u8>(port);
+    p.heard = now;
+    spin_unlock_irqrestore(borrow mut x.lock as *mut spinlock_t, s);
+}
+
+/// `m` goes out by port `to`, or by every port but `from` where `to` is PORTS. `m` is handed over.
+/// Safety: in a read-side section.
+unsafe fn goes(b: *mut Bridge, m: *mut mbuf, to: usize, from: usize) {
+    let x = Ptr.toBorrow(b as *Bridge);
+    if (to != PORTS) {
+        let nif = x.ports[to].nif.loadWith(LoadOrdering.Acquire) as *mut netif;
+        if (nif.isNull() || to == from) {
+            m_freem(m);
+        } else {
+            let _ = netif_transmit(nif, m);
+        }
+        return;
+    }
+    var left = m;
+    var last = 0 as *mut netif; // the last one takes the packet itself
+    for (i in 0..PORTS) {
+        let nif = x.ports[i].nif.loadWith(LoadOrdering.Acquire) as *mut netif;
+        if (nif.isNull() || i == from || (Ptr.toBorrow(nif as *netif).flags.load() & NETIF_UP) == 0) {
+            continue;
+        }
+        if (!last.isNull()) {
+            let copy = m_copypacket(left as *mbuf);
+            if (!copy.isNull()) {
+                let _ = netif_transmit(last, copy);
+            }
+        }
+        last = nif;
+    }
+    if (last.isNull()) {
+        m_freem(left);
+    } else {
+        let _ = netif_transmit(last, left);
+    }
+}
+
+/// A frame that a port received: to the port that leads to its destination, to all the others when none is known to or
+/// it is for more than one, and to the bridge's own interface when it is for that.
+/// Safety: on a worker; `m` is handed over, its data at the Ethernet header.
+@export("bridge_input")
+unsafe fn input(nif: *mut netif, given: *mut mbuf) {
+    let m = m_pullup(given, ETH_HLEN);
+    if (m.isNull()) {
+        return;
+    }
+    quiesce_read_lock();
+    let port = Ptr.toBorrow(nif as *netif).port.loadWith(LoadOrdering.Acquire) as *mut Port;
+    let b = if (port.isNull()) 0 as *mut Bridge else Ptr.toBorrow(port as *Port).bridge;
+    var from = PORTS;
+    if (!b.isNull() && (Ptr.toBorrow(b as *netif).flags.load() & NETIF_UP) != 0) {
+        for (i in 0..PORTS) {
+            if (Ptr.toBorrow(b as *Bridge).ports[i].nif.load() == nif as usize) {
+                from = i;
+            }
+        }
+    }
+    if (from == PORTS) { // it has just left, or the bridge is down
+        quiesce_read_unlock();
+        m_freem(m);
+        return;
+    }
+    let frame = Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, 14);
+    var dst = [0u8; 6];
+    dst[..].copyFrom(frame[..6]);
+    let now = clock_now_ns();
+    heard(b, frame[6..12], from, now);
+    var mine = 0 as *mut mbuf;
+    let n = Ptr.toBorrow(b as *netif);
+    if (sameMac(dst[..], n.mac[..])) {
+        mine = m;
+    } else if ((dst[0] & 1) != 0) {
+        mine = m_copypacket(m as *mbuf);
+        goes(b, m, PORTS, from);
+    } else {
+        goes(b, m, portOf(b, dst[..], now), from);
+    }
+    quiesce_read_unlock();
+    if (!mine.isNull()) {
+        up(b, mine); // the bridge stays until every worker has done what it had begun (netif_unregister)
+    }
+}
+
+/// `m` came in by the bridge's own interface.
+/// Safety: on a worker; `m` is handed over.
+unsafe fn up(b: *mut Bridge, m: *mut mbuf) {
+    let nif = b as *mut netif;
+    let n = Ptr.toBorrow(nif as *netif);
+    let p = Ptr.toBorrowMut(m);
+    let _ = n.stats.rx_packets.fetchAdd(1);
+    let _ = n.stats.rx_bytes.fetchAdd(p.pkt.len as u64);
+    p.pkt.rcvif = nif;
+    ether_input(nif, m);
+}
+
+/// What the machine sends by the bridge's interface goes out by its ports.
+/// Safety: in a read-side section; `nif` is a bridge; `given` is handed over.
+@callback
+unsafe fn bridgeSends(nif: *mut netif, given: *mut mbuf) -> i32 {
+    let m = m_pullup(given, ETH_HLEN);
+    if (m.isNull()) {
+        return -ENOMEM;
+    }
+    let b = nif as *mut Bridge;
+    var dst = [0u8; 6];
+    dst[..].copyFrom(Slice.fromRaw(Ptr.toBorrow(m as *mbuf).data as *u8, 6));
+    goes(b, m, if ((dst[0] & 1) != 0) PORTS else portOf(b, dst[..], clock_now_ns()), PORTS);
+    return 0;
+}
+
+/// An interface that is only software taken away, a pair's with its other end: 0, or -EOPNOTSUPP for a device's or a
+/// loopback. The caller's reference stays the caller's.
+/// Safety: thread context; `nif` is referenced.
+@export("netdev_remove")
+unsafe fn remove(nif: *mut netif) -> i32 {
+    let ops = opsOf(nif as *netif);
+    if (ops != vethOps() && ops != bridgeOps()) {
+        return -EOPNOTSUPP;
+    }
+    (Ptr.toBorrow(ops).remove)(nif);
+    return 0;
+}
+
+/// What an interface is to others, for the listings: NETDEV_*, the index of a pair's other end and the
+/// network that is in, and the index of its bridge.
+/// Safety: under the registry's lock; the four are writable.
+@export("netdev_facts")
+@context(irq)
+unsafe fn facts(nif: *netif, kind: *mut u32, peer: *mut u32, there: *mut u32, master: *mut u32) {
+    let ops = opsOf(nif);
+    kind.write(if (ops == vethOps()) VETH else if (ops == bridgeOps()) BRIDGE else NONE);
+    var other: u32 = 0;
+    var net: u32 = 0;
+    if (ops == vethOps()) {
+        let p = Ptr.toBorrow(nif as *End).peer.load() as *netif;
+        if (!p.isNull()) {
+            other = Ptr.toBorrow(p).index;
+            net = Ptr.toBorrow(p).net.load();
+        }
+    }
+    peer.write(other);
+    there.write(net);
+    let port = Ptr.toBorrow(nif).port.load() as *Port;
+    master.write(if (port.isNull()) 0 else Ptr.toBorrow(Ptr.toBorrow(port).bridge as *netif).index);
+}

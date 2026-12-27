@@ -1,15 +1,17 @@
 // lxns.cee - The Linux personality's namespaces: unshare, setns and clone's CLONE_NEW* (docs/compat/linux/design.md,
 // "Namespaces"), in CeeSafe. What each kind is lives with what it divides: mounts in mountns.cee, the host name in
-// utsns.cee, processes in domain.cee and System V shared memory in shm.cee; nsfs.cee makes files of them.
+// utsns.cee, processes in domain.cee, System V shared memory in shm.cee and networks in netns.cee; nsfs.cee makes files
+// of them.
 //
 // They belong to a process here, not to a thread as on Linux: a process with more than one thread has to start another
-// to leave them, and is told -EINVAL. Making or joining one needs CAP_SYS_ADMIN, as on Linux outside a user namespace,
+// to leave them, and is told -EINVAL. A network is the exception, a thread's own as on Linux, since the programs that
+// make containers enter one with a thread and stay where they are with the others. Making or joining one needs CAP_SYS_ADMIN, as on Linux outside a user namespace,
 // of which this system has only the machine's own.
 
 @header(
     "kernel/cred.h", "kernel/domain_types.h", "kernel/errno.h", "kernel/handle.h", "kernel/mountns.h",
     "kernel/nsfs_types.h", "kernel/object.h", "kernel/process.h", "kernel/spinlock.h", "kernel/syscall.h",
-    "kernel/utsns.h", "kernel/vfs.h",
+    "kernel/thread.h", "kernel/utsns.h", "kernel/vfs.h",
 )
 extern "C" {
     struct syscall_args {
@@ -25,6 +27,7 @@ extern "C" {
         root: *mut vnode;
     }
     struct vnode;
+    struct thread;
     struct process {
         lock: spinlock_t;
         handles: handle_table;
@@ -36,9 +39,13 @@ extern "C" {
         ipcns: u32;
         cgroup: u32;
         cgroupns: u32;
+        netns: u32;
+        main_thread: *mut thread;
         root: *mut vnode;
         chrooted_since_exec: bool;
     }
+    @effects() // called in interrupt context
+    fn thread_current() -> *mut thread;
     fn process_current() -> *mut process;
     fn process_fchdir(dir: *mut vnode, path: *CChar) -> i32;
     fn mountns_current() -> *mut mount_ns;
@@ -74,6 +81,11 @@ extern "C" {
 }
 
 extern "C" {
+    /// netns.cee.
+    fn netns_make(out: *mut u32) -> i32;
+    fn netns_enter(net: u32) -> u32;
+    fn netns_get(net: u32) -> u32;
+    fn netns_put(net: u32);
     fn cred_use(privilege: u32, what: *CChar, on: *CChar) -> bool;
 }
 
@@ -85,7 +97,8 @@ const UTS: u64 = 0x04000000;
 const IPC: u64 = 0x08000000;
 const PID: u64 = 0x20000000;
 const CGROUP: u64 = 0x02000000;
-const KINDS: u64 = MNT | UTS | IPC | PID | CGROUP;
+const NET: u64 = 0x40000000;
+const KINDS: u64 = MNT | UTS | IPC | PID | CGROUP | NET;
 
 /// Namespaces to enter, those of `kinds`, with a reference on each: a child's (process_fork_args.view), or the
 /// caller's own next. Outside this file it is five words.
@@ -96,10 +109,11 @@ struct Set {
     pid: u32;
     ipc: u32;
     cgroup: u32; // where one starts: its maker's control group
+    net: u32;
 }
 
 /// Nothing new.
-fn none() -> Set => Set { kinds: 0, mnt: 0 as *mut mount_ns, uts: 0 as *mut uts_ns, pid: 0, ipc: 0, cgroup: 0 };
+fn none() -> Set => Set { kinds: 0, mnt: 0 as *mut mount_ns, uts: 0 as *mut uts_ns, pid: 0, ipc: 0, cgroup: 0, net: 0 };
 
 /// New ones of `flags`' kinds, copies of the caller's: 0 and `words`, or the errno and nothing.
 /// Safety: in a process's thread; `words` is a Set's room.
@@ -133,6 +147,9 @@ unsafe fn make(flags: u64, words: *mut u64) -> i32 {
     if (rc == 0 && (flags & MNT) != 0) {
         rc = mountns_create(mountns_current(), borrow mut set.mnt as *mut *mut mount_ns);
     }
+    if (rc == 0 && (flags & NET) != 0) {
+        rc = netns_make(borrow mut set.net as *mut u32);
+    }
     if (rc != 0) {
         drop_(borrow set as *Set as *u64);
         return rc;
@@ -150,6 +167,7 @@ unsafe fn drop_(words: *u64) {
     domain_put(x.pid);
     domain_put(x.ipc);
     cgroup_put(x.cgroup);
+    netns_put(x.net);
 }
 
 /// `p`, a child that nothing else knows of yet, starts in the namespaces of `words`, a Set.
@@ -180,11 +198,15 @@ unsafe fn enter(p: *mut process, words: *u64) {
         cgroup_put(x.cgroupns);
         x.cgroupns = cgroup_get(new.cgroup);
     }
+    if ((new.kinds & NET) != 0) {
+        netns_put(x.netns);
+        x.netns = netns_get(new.net); // its first thread, which is made next, starts there
+    }
 }
 
-/// The caller's own process takes `set`'s, whose references become its own. Its number stays what it is: a PID
+/// The caller's own process takes `set`'s, whose references become its own, but for a network, which is its thread's. Its number stays what it is: a PID
 /// namespace is its children's.
-/// Safety: the caller is its process's one thread.
+/// Safety: the caller is its process's one thread, or `set` is a network alone.
 unsafe fn take(set: borrow mut Set) {
     let x = Ptr.toBorrowMut(process_current());
     let lock = borrow mut x.lock as *mut spinlock_t;
@@ -214,7 +236,16 @@ unsafe fn take(set: borrow mut Set) {
         x.cgroupns = set.cgroup;
         set.cgroup = old;
     }
+    var first: u32 = 0; // what a process's first thread left, which the process held too
+    if ((set.kinds & NET) != 0) {
+        if (x.main_thread == thread_current()) {
+            first = x.netns;
+            x.netns = netns_get(set.net);
+        }
+        set.net = netns_enter(set.net);
+    }
     spin_unlock_irqrestore(lock, s);
+    netns_put(first);
     drop_(borrow *set as *Set as *u64);
 }
 
@@ -229,9 +260,9 @@ unsafe fn alone() -> bool =>
 unsafe fn unshare(a: *mut syscall_args) -> i64 {
     let flags = Ptr.toBorrow(a as *syscall_args).a[0];
     if ((flags & ~(KINDS | FS | FILES | SYSVSEM)) != 0) {
-        return -EINVAL as i64; // a user or a network namespace among them: not made yet
+        return -EINVAL as i64; // a user namespace among them: there is one
     }
-    if ((flags & (KINDS | FS | FILES)) != 0 && !alone()) {
+    if ((flags & ((KINDS & ~NET) | FS | FILES)) != 0 && !alone()) {
         return -EINVAL as i64;
     }
     var set = none();
@@ -279,11 +310,11 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
     if (kind == PID && !domain_sees(Ptr.toBorrow(process_current() as *process).domain, id)) {
         return -EINVAL; // only its own or one inside it
     }
-    if (!alone()) {
+    if (kind != NET && !alone()) {
         return -EINVAL;
     }
     var set = none();
-    set.kinds = kind & KINDS; // the machine's one network namespace: there already
+    set.kinds = kind & KINDS;
     if (kind == MNT) {
         set.mnt = mountns_get(ptr as *mut mount_ns);
     } else if (kind == UTS) {
@@ -294,6 +325,8 @@ unsafe fn join(kind: u64, id: u32, ptr: *mut void) -> i32 {
         set.ipc = domain_get(id);
     } else if (kind == CGROUP) {
         set.cgroup = cgroup_get(id);
+    } else if (kind == NET) {
+        set.net = netns_get(id);
     }
     if (kind != MNT) {
         take(mut set);

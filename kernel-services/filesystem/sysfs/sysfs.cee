@@ -61,15 +61,16 @@ extern "C" {
         tx_errors: AtomicU64;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
         mac: [u8; 6];
         stats: netif_stats;
+        peer: u32;
     }
     @cvalue("sizeof(struct netif_info)")
-    const NETIF_INFO_SIZE: usize = 120;
+    const NETIF_INFO_SIZE: usize = 144;
     const NETIF_MAX: u32 = 32;
     const NETIF_UP: u32 = 1;
     const NETIF_LOOPBACK: u32 = 2;
@@ -226,6 +227,7 @@ const N_STATE: u8 = 87;
 const N_QUEUE_LEN: u8 = 88;
 const N_TYPE: u8 = 89;
 const N_UEVENT: u8 = 90;
+const N_LINK: u8 = 91;
 const S_RX_PACKETS: u8 = 100;
 const S_RX_BYTES: u8 = 101;
 const S_RX_DROPPED: u8 = 102;
@@ -327,7 +329,7 @@ fn row(i: usize) -> Row<static> => match (i) {
     52 => at(NETIF, N_CARRIER, "carrier"),
     53 => at(NETIF, N_FLAGS, "flags"),
     54 => at(NETIF, N_INDEX, "ifindex"),
-    55 => at(NETIF, N_INDEX, "iflink"),
+    55 => at(NETIF, N_LINK, "iflink"),
     56 => at(NETIF, N_MTU, "mtu"),
     57 => at(NETIF, N_STATE, "operstate"),
     58 => at(NETIF, STATISTICS, "statistics"),
@@ -523,7 +525,7 @@ unsafe fn interfaceAt(i: u32, name: borrow mut [u8; 16]) -> bool {
     let there = i < n && i < NETIF_MAX;
     if (there) {
         let its = Ptr.toBorrow(all.add(i as usize) as *netif_info).name;
-        name[..8].copyFrom(its[..]);
+        name[..].copyFrom(its[..]);
     }
     kfree(all as *mut void);
     return there;
@@ -940,7 +942,7 @@ fn macText(w: borrow mut TextWriter, mac: borrow [u8; 6]) {
 
 /// Safety: thread context.
 unsafe fn interfaceText(n: borrow Node, w: borrow mut TextWriter) -> bool {
-    var words = [0u64; 15]; // a struct netif_info
+    var words = [0u64; 18]; // a struct netif_info
     let info = words[..].ptr as *mut netif_info;
     if (!netif_info_by_name(n.name[..].ptr as *CChar, info)) {
         return false;
@@ -967,6 +969,8 @@ unsafe fn interfaceText(n: borrow Node, w: borrow mut TextWriter) -> bool {
         );
     } else if (f == N_INDEX) {
         w.decimal(i.index as u64);
+    } else if (f == N_LINK) {
+        w.decimal((if (i.peer != 0) i.peer else i.index) as u64); // a pair's other end
     } else if (f == N_MTU) {
         w.decimal(i.mtu as u64);
     } else if (f == N_STATE) {

@@ -61,4 +61,6 @@ void host_arena_init(size_t bytes);
 void host_arena_destroy(void);
 uint64_t host_arena_free_pages(void);
 
+extern uint32_t harness_net;   /* what netns_here says */
+
 #endif /* COSMO_HOST_HARNESS_H */

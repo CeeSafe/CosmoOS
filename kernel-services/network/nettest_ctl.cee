@@ -84,7 +84,7 @@ extern "C" {
         count: u16;
     }
     struct cosmo_netctl_if {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         addr: u32;
@@ -172,7 +172,7 @@ const TH_SYN: u8 = 0x02;
 const TH_ACK: u8 = 0x10;
 const NAT_QUOTA_PER_GUEST: u16 = 32;
 const NAT_TIMEOUT_TCP_MS: u32 = 30 * 1000;
-const NETCTL_VERSION: u16 = 10;
+const NETCTL_VERSION: u16 = 11;
 const NETCTL_FORWARD_ADD: u16 = 1;
 const NETCTL_FORWARD_DEL: u16 = 2;
 const NETCTL_PROTO_TCP: u8 = 6;

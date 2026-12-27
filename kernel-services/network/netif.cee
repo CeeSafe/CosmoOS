@@ -41,10 +41,11 @@ extern "C" {
         transmit: extern "C" fn(*mut netif, *mut mbuf) -> i32;
         release: extern "C" fn(*mut netif);
         tx_pending: extern "C" fn(*mut netif, *mut u32) -> u32;
+        remove: extern "C" fn(*mut netif);
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         mac: [u8; 6];
         mtu: AtomicU32;
@@ -57,9 +58,11 @@ extern "C" {
         link: list_node;
         lock: spinlock_t;
         mtu_max: u32;
+        net: AtomicU32;
+        port: AtomicUSize;
     }
     struct netif_info {
-        name: [u8; 8];
+        name: [u8; 16];
         index: u32;
         flags: u32;
         mtu: u32;
@@ -69,6 +72,10 @@ extern "C" {
         gateway: u32;
         ip6_ll: in6_addr;
         stats: netif_stats;
+        kind: u32;
+        peer: u32;
+        peer_net: u32;
+        master: u32;
     }
     struct net_cpu_stats {
         rx_queued: AtomicU64;
@@ -95,6 +102,7 @@ extern "C" {
         proto: u16;
         csum_flags: u16;
         flow_hash: u32;
+        net: u32;
     }
     struct mbufq {
         head: *mut mbuf;
@@ -204,10 +212,21 @@ extern "C" {
     fn ipv6_pmtu_flush();
     /// addr6.cee: whether an address is one of its; an interface that comes up, and one that is down or gone, whose
     /// routers' words go (everything when it is gone); and that no interface is to configure itself.
-    fn addr6_owns(a: *in6_addr) -> bool;
+    fn addr6_owns(net: u32, a: *in6_addr) -> bool;
     fn addr6_start(nif: *mut netif);
     fn addr6_forget(index: u32, everything: bool);
+    fn addr6_renamed(index: u32, name: *u8);
     fn addr6_disable();
+    /// netdev.cee: a frame that came in by an interface that is a port of a bridge, a port that leaves, and what an
+    /// interface is to others: its kind, the other end of a pair, and the bridge that it is a port of.
+    fn bridge_input(port: *mut netif, m: *mut mbuf);
+    fn bridge_leave(port: *mut netif);
+    fn netdev_facts(nif: *netif, kind: *mut u32, peer: *mut u32, there: *mut u32, master: *mut u32);
+    /// netns.cee: the network that the calling thread acts in.
+    fn netns_here() -> u32;
+    fn netns_init();
+    fn netdev_init();
+    fn netdev_addressed(nif: *mut netif);
     /// rtnetlink.cee: its start, and the word that what it tells of may have changed.
     fn rtnetlink_init();
     fn rtnetlink_changed();
@@ -222,6 +241,9 @@ const NETIF_NODEFAULT: u32 = 16;
 const NETIF_FORWARD: u32 = 32;
 const NETIF_MASQUERADE: u32 = 64;
 const NETIF_AUTOCONF: u32 = 128;
+const NETIF_MANY: u32 = 256;
+/// What says of an interface that it is the network's own, or forwards for it: a loopback, a bridge, a guest's tap.
+const NETIF_STAYS: u32 = NETIF_LOOPBACK | NETIF_FORWARD | NETIF_MASQUERADE | NETIF_MANY;
 const NETIF_CAP_TXCSUM: u32 = 1;
 /// The least MTU netif_set_mtu takes.
 const NETIF_MTU_MIN: u32 = 576;
@@ -230,6 +252,7 @@ const NET_CSUM_TX: u16 = 3;
 const EINVAL: i32 = 22;
 const EEXIST: i32 = 17;
 const ENOSPC: i32 = 28;
+const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const ENETUNREACH: i32 = 101;
 const ENOBUFS: i32 = 105;
@@ -340,6 +363,9 @@ fn sameBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
     }
     return true;
 }
+
+/// The network `n` is in (netns.cee): 0 the machine's.
+fn netOf(n: borrow netif) -> u32 => n.net.loadWith(LoadOrdering.Relaxed);
 
 /// A line to the kernel log at the info level (the C's kinfo).
 fn info(line: borrow TextWriter) {
@@ -472,21 +498,26 @@ unsafe fn autoconfig(nif: *mut netif) {
     dhcp_client_start(nif);
 }
 
-/// netif.h's netif_register: 0, or -EINVAL (a name not ending inside its array, no ops, an MTU below 68), -EEXIST (the
+/// Whether an interface may have this name, as on Linux: 1 to 15 bytes, without a space, a '/' or a ':', and neither "."
+/// nor "..".
+fn mayBeCalled(name: Slice<u8>) -> bool {
+    for (c in name) {
+        if (c <= 32 || c == 47 || c == 58) {
+            return false;
+        }
+    }
+    let dots = name.length <= 2 && name.length > 0 && name[0] == 46 && name[name.length - 1] == 46;
+    return name.length != 0 && name.length < 16 && !dots;
+}
+
+/// netif.h's netif_register: 0, or -EINVAL (a name that cannot be, no ops, an MTU below 68), -EEXIST (the
 /// name is taken) or -ENOSPC (NETIF_MAX are registered), with the object untouched.
 /// Safety: `nif` is an interface its driver owns, initialised as netif.h says, not registered.
 @export("netif_register")
 unsafe fn register(nif: *mut netif) -> i32 {
     let b = Ptr.toBorrowMut(nif);
-    // A name must end inside its array: every reader takes it as a string.
-    var terminated = false;
-    for (c in b.name[..]) {
-        if (c == 0) {
-            terminated = true;
-        }
-    }
     let ops = b.ops;
-    if (b.name[0] == 0 || !terminated || ops.isNull() || Ptr.toBorrow(ops).transmit.isNull() ||
+    if (!mayBeCalled(cText(b.name[..])) || ops.isNull() || Ptr.toBorrow(ops).transmit.isNull() ||
         Ptr.toBorrow(ops).release.isNull() || b.mtu.loadWith(LoadOrdering.Relaxed) < 68) {
         return -EINVAL;
     }
@@ -496,11 +527,13 @@ unsafe fn register(nif: *mut netif) -> i32 {
     var node = linkAfter(registry());
     while (node != registry()) {
         let other = Ptr.toBorrow(ofLink(node) as *netif);
-        if (sameBytes(cText(other.name[..]), name)) {
-            spin_unlock_irqrestore(registryLock(), s);
-            return -EEXIST; // the object is untouched: no kobject, no owner count
+        if (netOf(other) == netOf(b)) {
+            if (sameBytes(cText(other.name[..]), name)) {
+                spin_unlock_irqrestore(registryLock(), s);
+                return -EEXIST; // the object is untouched: no kobject, no owner count
+            }
+            count += 1;
         }
-        count += 1;
         node = linkAfter(node);
     }
     if (count >= NETIF_MAX) {
@@ -672,6 +705,7 @@ unsafe fn unregister(nif: *mut netif) {
     let serial = borrow mut UNREGISTER_LOCK as *mut mutex;
     mutex_lock(serial);
     let b = Ptr.toBorrowMut(nif);
+    bridge_leave(nif);
     // 1. Down and gone: netif_transmit and netif_rx refuse from here.
     let lock = borrow mut b.lock as *mut spinlock_t;
     var s = spin_lock_irqsave(lock);
@@ -719,6 +753,133 @@ unsafe fn unregister(nif: *mut netif) {
     mutex_unlock(serial);
 }
 
+/// Between these two no interface goes, moves to another network, or becomes or stops being a bridge's port but by the
+/// caller (netdev.cee).
+/// Safety: thread context; not from a callback of an interface that goes.
+@export("netif_change_begin")
+unsafe fn changeBegin() {
+    mutex_lock(borrow mut UNREGISTER_LOCK as *mut mutex);
+}
+
+/// Safety: as netif_change_begin, which came before.
+@export("netif_change_end")
+unsafe fn changeEnd() {
+    mutex_unlock(borrow mut UNREGISTER_LOCK as *mut mutex);
+}
+
+/// An interface for network `net`, and by the name `name` where that is not null: down and without its addresses, as on
+/// Linux. -EEXIST for a name that another there has, -ENOSPC for one too many, -ENODEV for one that is gone, -EINVAL for
+/// one that is its network's (NETIF_STAYS); then it is as it was. The machine takes back what is its own, however many
+/// it has.
+/// Safety: thread context, not on a worker; `nif` is referenced, and the caller holds the network.
+@export("netif_move")
+unsafe fn moveTo(nif: *mut netif, net: u32, name: *CChar) -> i32 {
+    let b = Ptr.toBorrowMut(nif);
+    let serial = borrow mut UNREGISTER_LOCK as *mut mutex;
+    mutex_lock(serial);
+    let called = if (name.isNull()) borrow b.name as *[u8; 16] as *CChar else name;
+    var rc = 0;
+    {
+        let s = spin_lock_irqsave(registryLock());
+        let flags = b.flags.loadWith(LoadOrdering.Relaxed);
+        rc = if ((flags & NETIF_GONE) != 0) -ENODEV else if ((flags & NETIF_STAYS) != 0) -EINVAL
+            else rename_(b, net, called, false);
+        spin_unlock_irqrestore(registryLock(), s);
+    }
+    if (rc != 0) {
+        mutex_unlock(serial);
+        return rc;
+    }
+    bridge_leave(nif);
+    setUp(nif, false);
+    dhcp_client_stop(nif);
+    setIpv4(nif, 0, 0, 0);
+    ipv4_routes_drop(b.index, false);
+    ipv4_frag_flush(b.index);
+    addr6_forget(b.index, true);
+    synchronize_quiesce();
+    rxqPurge(nif);
+    workersBarrier(); // nothing of it is on its way in any more
+    let s = spin_lock_irqsave(registryLock());
+    rc = rename_(b, net, called, true);
+    if (rc == 0) {
+        b.net.storeWith(net, StoreOrdering.Release);
+    }
+    spin_unlock_irqrestore(registryLock(), s);
+    mutex_unlock(serial);
+    rtnetlink_changed();
+    return rc;
+}
+
+/// `b` is called `name` in network `net`, where it may not be yet, or without `now` could be: -EEXIST, -ENOSPC, or
+/// -EINVAL for a name that cannot be.
+/// Safety: under the registry's lock; `name` is zero-terminated, and may be `b`'s own.
+unsafe fn rename_(b: borrow mut netif, net: u32, name: *CChar, now: bool) -> i32 {
+    var new = [0u8; 16];
+    var n: usize = 0;
+    let from = name as *u8;
+    while (from.add(n).read() != 0) {
+        if (n == 15) {
+            return -EINVAL;
+        }
+        new[n] = from.add(n).read();
+        n += 1;
+    }
+    if (!mayBeCalled(new[..n])) {
+        return -EINVAL;
+    }
+    var count: u32 = 0;
+    var node = linkAfter(registry());
+    while (node != registry()) {
+        let other = Ptr.toBorrow(ofLink(node) as *netif);
+        node = linkAfter(node);
+        if (netOf(other) != net || other.index == b.index) {
+            continue;
+        }
+        if (sameBytes(cText(other.name[..]), new[..n])) {
+            return -EEXIST;
+        }
+        count += 1;
+    }
+    if (count >= NETIF_MAX && net != 0) {
+        return -ENOSPC;
+    }
+    if (now) {
+        b.name = new;
+    }
+    return 0;
+}
+
+/// A new name for an interface that is down: 0, or the errno.
+/// Safety: `nif` is referenced; `name` is zero-terminated.
+@export("netif_rename")
+unsafe fn rename(nif: *mut netif, name: *CChar) -> i32 {
+    let b = Ptr.toBorrowMut(nif);
+    if ((b.flags.loadWith(LoadOrdering.Relaxed) & NETIF_UP) != 0) {
+        return -EBUSY;
+    }
+    let s = spin_lock_irqsave(registryLock());
+    let rc = rename_(b, netOf(b), name, true);
+    let called = b.name;
+    spin_unlock_irqrestore(registryLock(), s);
+    if (rc == 0) {
+        addr6_renamed(b.index, borrow called as *[u8; 16] as *u8);
+    }
+    rtnetlink_changed();
+    return rc;
+}
+
+/// The interface of network `net` that comes after number `index`, referenced, or null: for whoever looks at each. They
+/// are listed in the order of their numbers.
+/// Safety: the registry's lock is taken here.
+@export("netif_after")
+unsafe fn after(net: u32, index: u32) -> *mut netif => findWhere(net, (n) => n.index > index);
+
+/// The first interface of network `net`, referenced, or null: for whoever empties it.
+/// Safety: the registry's lock is taken here.
+@export("netif_any_in")
+unsafe fn anyIn(net: u32) -> *mut netif => findWhere(net, (n) => true);
+
 /// netif.h's netif_names: the interfaces' names, comma-separated, as many as fit in `buf` (`n` bytes); their count.
 /// Safety: `buf` has `n` writable bytes (any pointer when `n` is 0).
 @export("netif_names")
@@ -751,15 +912,15 @@ unsafe fn names(buf: *mut CChar, n: usize) -> u32 {
     return count;
 }
 
-/// The first registered interface `test` accepts, referenced; or null. Under the registry lock.
+/// The first interface of network `net` that `test` accepts, referenced; or null. Under the registry lock.
 /// Safety: `test` only reads the interface.
-unsafe fn findWhere(test: borrow mut fn(borrow netif) -> bool) -> *mut netif {
+unsafe fn findWhere(net: u32, test: borrow mut fn(borrow netif) -> bool) -> *mut netif {
     var found = 0 as *mut netif;
     let s = spin_lock_irqsave(registryLock());
     var node = linkAfter(registry());
     while (node != registry()) {
         let nif = ofLink(node);
-        if (test(Ptr.toBorrow(nif as *netif))) {
+        if (netOf(Ptr.toBorrow(nif as *netif)) == net && test(Ptr.toBorrow(nif as *netif))) {
             found = nif;
             kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
             break;
@@ -770,14 +931,15 @@ unsafe fn findWhere(test: borrow mut fn(borrow netif) -> bool) -> *mut netif {
     return found;
 }
 
-/// Whether a registered interface satisfies `test`, under the registry lock; no reference is taken.
+/// Whether an interface of network `net` satisfies `test`, under the registry lock; no reference is taken.
 /// Safety: `test` only reads the interface.
-unsafe fn anyWhere(test: borrow mut fn(borrow netif) -> bool) -> bool {
+unsafe fn anyWhere(net: u32, test: borrow mut fn(borrow netif) -> bool) -> bool {
     var found = false;
     let s = spin_lock_irqsave(registryLock());
     var node = linkAfter(registry());
     while (node != registry()) {
-        if (test(Ptr.toBorrow(ofLink(node) as *netif))) {
+        let n = Ptr.toBorrow(ofLink(node) as *netif);
+        if (netOf(n) == net && test(n)) {
             found = true;
             break;
         }
@@ -789,66 +951,56 @@ unsafe fn anyWhere(test: borrow mut fn(borrow netif) -> bool) -> bool {
 
 /// Whether an interface's name is the C string `s` (the C's strcmp, which the kernel's string.h provides).
 /// Safety: `s` points to a zero-terminated string; a registered name ends inside its array (register checks it).
-unsafe fn isNamed(name: borrow [u8; 8], s: *CChar) -> bool => strcmp(name as *[u8; 8] as *CChar, s) == 0;
+unsafe fn isNamed(name: borrow [u8; 16], s: *CChar) -> bool => strcmp(name as *[u8; 16] as *CChar, s) == 0;
 
-/// netif.h's netif_find: the interface named `name`, referenced, or null.
+/// netif.h's netif_find: the interface named `name` in the caller's network, referenced, or null.
 /// Safety: `name` is a zero-terminated string.
 @export("netif_find")
-unsafe fn find(name: *CChar) -> *mut netif {
-    var found = 0 as *mut netif;
-    let s = spin_lock_irqsave(registryLock());
-    var node = linkAfter(registry());
-    while (node != registry()) {
-        let nif = ofLink(node);
-        if (isNamed(Ptr.toBorrow(nif as *netif).name, name)) {
-            found = nif;
-            kobject_get(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject);
-            break;
-        }
-        node = linkAfter(node);
-    }
-    spin_unlock_irqrestore(registryLock(), s);
-    return found;
-}
+unsafe fn find(name: *CChar) -> *mut netif => findWhere(netns_here(), (n) => isNamed(n.name, name));
 
-/// netif.h's netif_find_index: the interface with that index, referenced, or null.
+/// netif.h's netif_find_index: the interface with that index in network `net`, referenced, or null.
 /// Safety: as netif_find.
 @export("netif_find_index")
-unsafe fn findIndex(index: u32) -> *mut netif => findWhere((n) => n.index == index);
+unsafe fn findIndex(net: u32, index: u32) -> *mut netif => findWhere(net, (n) => n.index == index);
 
 /// netif.h's netif_default: the first non-loopback, non-NODEFAULT interface that is up, referenced, or null.
 /// Safety: the registry's lock is taken here.
 @export("netif_default")
-unsafe fn defaultInterface() -> *mut netif => findWhere((n) => {
+unsafe fn defaultInterface(net: u32) -> *mut netif => findWhere(net, (n) => {
     let flags = n.flags.loadWith(LoadOrdering.Relaxed);
-    return (flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) == 0 && (flags & NETIF_UP) != 0;
+    return (flags & notDefault(net)) == 0 && (flags & NETIF_UP) != 0;
 });
+
+/// The flags that keep an interface from being the way out: a network of its own has no device's, so there a pair's end
+/// is it.
+fn notDefault(net: u32) -> u32 => if (net == 0) NETIF_LOOPBACK | NETIF_NODEFAULT else NETIF_LOOPBACK;
 
 /// netif.h's netif_default_ipv4: as netif_default, with an IPv4 address, and one with a gateway before one without.
 /// Safety: as netif_default.
 @export("netif_default_ipv4")
-unsafe fn defaultIpv4() -> *mut netif {
-    let routed = findWhere((n) => isDefaultIpv4(n) && n.ip4.gateway.loadWith(LoadOrdering.Relaxed) != 0);
-    return if (!routed.isNull()) routed else findWhere((n) => isDefaultIpv4(n));
+unsafe fn defaultIpv4(net: u32) -> *mut netif {
+    let routed = findWhere(net, (n) => isDefaultIpv4(net, n) && n.ip4.gateway.loadWith(LoadOrdering.Relaxed) != 0);
+    return if (!routed.isNull()) routed else findWhere(net, (n) => isDefaultIpv4(net, n));
 }
 
-fn isDefaultIpv4(n: borrow netif) -> bool {
+fn isDefaultIpv4(net: u32, n: borrow netif) -> bool {
     let flags = n.flags.loadWith(LoadOrdering.Relaxed);
-    return (flags & (NETIF_LOOPBACK | NETIF_NODEFAULT)) == 0 && (flags & NETIF_UP) != 0 &&
+    return (flags & notDefault(net)) == 0 && (flags & NETIF_UP) != 0 &&
         n.ip4.addr.loadWith(LoadOrdering.Acquire) != 0;
 }
 
 /// netif.h's netif_loopback: `lo`, referenced, or null.
 /// Safety: as netif_find.
 @export("netif_loopback")
-unsafe fn loopback() -> *mut netif => find("lo\0".ptr as *CChar);
+unsafe fn loopback(net: u32) -> *mut netif =>
+    findWhere(net, (n) => (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0);
 
 /// netif.h's netif_connected: the up, non-loopback interface on whose subnet `dst` falls, by longest prefix (the
 /// registry allows overlapping masks in registration order), referenced, or null. A NETIF_NODEFAULT interface is a
 /// connected route like any other.
 /// Safety: the registry's lock is taken here.
 @export("netif_connected")
-unsafe fn connected(dst: u32) -> *mut netif {
+unsafe fn connected(net: u32, dst: u32) -> *mut netif {
     var best = 0 as *mut netif;
     var bestMask: u32 = 0;
     let s = spin_lock_irqsave(registryLock());
@@ -858,7 +1010,7 @@ unsafe fn connected(dst: u32) -> *mut netif {
         let n = Ptr.toBorrow(nif as *netif);
         node = linkAfter(node);
         let flags = n.flags.loadWith(LoadOrdering.Relaxed);
-        if ((flags & NETIF_LOOPBACK) != 0 || (flags & NETIF_UP) == 0) {
+        if (netOf(n) != net || (flags & NETIF_LOOPBACK) != 0 || (flags & NETIF_UP) == 0) {
             continue;
         }
         let addr = n.ip4.addr.loadWith(LoadOrdering.Relaxed);
@@ -915,6 +1067,7 @@ unsafe fn setIpv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32) {
     b.ip4.gateway.storeWith(gateway, StoreOrdering.Release);
     b.ip4.addr.storeWith(addr, StoreOrdering.Release);
     spin_unlock_irqrestore(lock, s);
+    netdev_addressed(nif);
     rtnetlink_changed();
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
@@ -973,11 +1126,11 @@ unsafe fn setMasquerade(nif: *mut netif, on: bool) {
 /// netif.h's netif_owns_ipv4: one of our addresses (any interface), or 127/8.
 /// Safety: the registry's lock is taken here.
 @export("netif_owns_ipv4")
-unsafe fn ownsIpv4(addr: u32) -> bool {
+unsafe fn ownsIpv4(net: u32, addr: u32) -> bool {
     if (addr == INADDR_LOOPBACK_N || (swap32(addr) >> 24) == 127) {
         return true;
     }
-    return anyWhere((n) => {
+    return anyWhere(net, (n) => {
         let a = n.ip4.addr.loadWith(LoadOrdering.Relaxed);
         return a != 0 && a == addr;
     });
@@ -986,7 +1139,7 @@ unsafe fn ownsIpv4(addr: u32) -> bool {
 /// netif.h's netif_owns_ipv6: ::1, a non-loopback interface's link-local address, or one of addr6.cee's.
 /// Safety: `a` points to an address.
 @export("netif_owns_ipv6")
-unsafe fn ownsIpv6(a: *in6_addr) -> bool {
+unsafe fn ownsIpv6(net: u32, a: *in6_addr) -> bool {
     let wanted = Ptr.toBorrow(a).s6_addr;
     var loop1 = true;
     for (i in 0..15u32) {
@@ -997,8 +1150,8 @@ unsafe fn ownsIpv6(a: *in6_addr) -> bool {
     if (loop1 && wanted[15] == 1) {
         return true;
     }
-    return anyWhere((n) => (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) == 0 &&
-        sameBytes(n.ip6_ll.s6_addr[..], wanted[..])) || addr6_owns(a);
+    return anyWhere(net, (n) => (n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) == 0 &&
+        sameBytes(n.ip6_ll.s6_addr[..], wanted[..])) || addr6_owns(net, a);
 }
 
 // ---- The receive path ----
@@ -1113,6 +1266,7 @@ unsafe fn rxCommon(nif: *mut netif, m: *mut mbuf, wanted: i32) {
     }
     let p = Ptr.toBorrowMut(m);
     p.pkt.rcvif = nif;
+    p.pkt.net = netOf(n);
     p.pkt.rx_ns = clock_now_ns();
     n.stats.rx_packets.fetchAddWith(1, Ordering.Relaxed);
     n.stats.rx_bytes.fetchAddWith(p.pkt.len as u64, Ordering.Relaxed);
@@ -1441,6 +1595,10 @@ unsafe fn inputOne(m: *mut mbuf) {
         }
         return;
     }
+    if (Ptr.toBorrow(nif as *netif).port.loadWith(LoadOrdering.Acquire) != 0) {
+        bridge_input(nif, m);
+        return;
+    }
     ether_input(nif, m);
 }
 
@@ -1541,6 +1699,8 @@ unsafe fn init() {
     tcp_init();
     socket_init();
     rtnetlink_init();
+    netns_init();
+    netdev_init();
     startWorker(cpu(0));
     sched_dump_register("net\0".ptr as *CChar, dumpCpus);
     loopback_init();
@@ -1585,7 +1745,7 @@ unsafe fn infoOf(n: borrow netif, out: *mut netif_info) {
     SliceMut.fromRaw(out as *mut u8, size).fill(0);
     let o = Ptr.toBorrowMut(out);
     let name = cText(n.name[..]);
-    let k = if (name.length < 7) name.length else 7; // strlcpy into 8 bytes
+    let k = if (name.length < 15) name.length else 15; // strlcpy into 16 bytes
     o.name[..k].copyFrom(name[..k]);
     o.index = n.index;
     o.flags = n.flags.loadWith(LoadOrdering.Acquire);
@@ -1595,6 +1755,10 @@ unsafe fn infoOf(n: borrow netif, out: *mut netif_info) {
     o.mask = n.ip4.mask.loadWith(LoadOrdering.Acquire);
     o.gateway = n.ip4.gateway.loadWith(LoadOrdering.Acquire);
     o.ip6_ll.s6_addr = n.ip6_ll.s6_addr;
+    netdev_facts(
+        n as *netif, borrow mut o.kind as *mut u32, borrow mut o.peer as *mut u32,
+        borrow mut o.peer_net as *mut u32, borrow mut o.master as *mut u32,
+    );
     o.stats.rx_packets.storeWith(n.stats.rx_packets.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
     o.stats.rx_bytes.storeWith(n.stats.rx_bytes.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
     o.stats.rx_dropped.storeWith(n.stats.rx_dropped.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
@@ -1605,14 +1769,19 @@ unsafe fn infoOf(n: borrow netif, out: *mut netif_info) {
     o.stats.tx_errors.storeWith(n.stats.tx_errors.loadWith(LoadOrdering.Relaxed), StoreOrdering.Relaxed);
 }
 
-/// netif.h's netif_list: up to `max` interfaces' information in `out`; how many there are.
+/// netif.h's netif_list: up to `max` interfaces' information in `out`, of the caller's network; how many there are.
 /// Safety: `out` has room for `max`.
 @export("netif_list")
 unsafe fn list(out: *mut netif_info, max: u32) -> u32 {
+    let net = netns_here();
     var count: u32 = 0;
     let s = spin_lock_irqsave(registryLock());
     var node = linkAfter(registry());
     while (node != registry()) {
+        if (netOf(Ptr.toBorrow(ofLink(node) as *netif)) != net) {
+            node = linkAfter(node);
+            continue;
+        }
         if (count < max) {
             infoOf(Ptr.toBorrow(ofLink(node) as *netif), out.add(count as usize));
         }
@@ -1627,11 +1796,12 @@ unsafe fn list(out: *mut netif_info, max: u32) -> u32 {
 /// Safety: `name` is null or zero-terminated; `out` is writable.
 unsafe fn infoFind(name: *CChar, index: u32, out: *mut netif_info) -> bool {
     var found = false;
+    let net = netns_here();
     let s = spin_lock_irqsave(registryLock());
     var node = linkAfter(registry());
     while (node != registry()) {
         let n = Ptr.toBorrow(ofLink(node) as *netif);
-        if (if (!name.isNull()) isNamed(n.name, name) else n.index == index) {
+        if (netOf(n) == net && if (!name.isNull()) isNamed(n.name, name) else n.index == index) {
             infoOf(n, out);
             found = true;
             break;
@@ -1650,17 +1820,17 @@ unsafe fn infoByName(name: *CChar, out: *mut netif_info) -> bool => infoFind(nam
 @export("netif_info_by_index")
 unsafe fn infoByIndex(index: u32, out: *mut netif_info) -> bool => infoFind(0 as *CChar, index, out);
 
-/// Whether there is an interface of this number.
+/// Whether there is an interface of this number in network `net`.
 /// Safety: the registry's lock is taken here.
 @export("netif_known")
-unsafe fn known(index: u32) -> bool => anyWhere((n) => n.index == index);
+unsafe fn known(net: u32, index: u32) -> bool => anyWhere(net, (n) => n.index == index);
 
 /// The first IPv4 address, in network order, of the interface of this number; 0 for none.
 /// Safety: the registry's lock is taken here.
 @export("netif_addr_of")
-unsafe fn addrOfIndex(index: u32) -> u32 {
+unsafe fn addrOfIndex(net: u32, index: u32) -> u32 {
     var found: u32 = 0;
-    anyWhere((n) => {
+    anyWhere(net, (n) => {
         if (n.index != index) {
             return false;
         }

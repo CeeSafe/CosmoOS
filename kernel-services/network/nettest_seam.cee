@@ -25,7 +25,7 @@
 )
 extern "C" {
     /// The interface of the default IPv4 route (the uplink), or null.
-    fn netif_default_ipv4() -> *mut netif;
+    fn netif_default_ipv4(net: u32) -> *mut netif;
     struct thread;
     struct tap;
     struct file;
@@ -597,7 +597,7 @@ unsafe fn tapReleaseOrder(reason: *mut *CChar) -> bool {
     if (!DEBUG_BUILD) {
         return skipLine("selftest: net-tap-release-order: no test hooks in this build; skipping");
     }
-    if (netif_default_ipv4().isNull()) { // the control's frame is masqueraded onto the uplink: none, no state (NET-27)
+    if (netif_default_ipv4(0).isNull()) { // the control's frame is masqueraded onto the uplink: none, no state (NET-27)
         return skipLine("selftest: net-tap-release-order: no uplink (no default route); skipping");
     }
     fw_flush();

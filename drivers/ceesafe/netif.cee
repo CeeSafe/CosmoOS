@@ -19,7 +19,7 @@ extern "C" {
     }
     public struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: u32;

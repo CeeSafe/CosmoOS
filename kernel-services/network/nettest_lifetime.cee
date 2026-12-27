@@ -47,7 +47,7 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mtu: u32;
         flags: u32;
         ip4: netif_ip4;
@@ -273,7 +273,7 @@ unsafe fn fd00(n: u8) -> *in6_addr {
 /// Safety: `nif` is one of this file's statics.
 unsafe fn objectUntouched(nif: *mut netif) -> bool {
     let n = Ptr.toBorrow(nif as *netif);
-    let size = (borrow n.name as *[u8; 8] as *u8 as usize) - (nif as *u8 as usize);
+    let size = (borrow n.name as *[u8; 16] as *u8 as usize) - (nif as *u8 as usize);
     let b = Slice.fromRaw(nif as *u8, size);
     for (c in b) {
         if (c != 0) {
@@ -630,15 +630,15 @@ unsafe fn netifLifetime(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: nt_netif_register(&f.nif) == -EINVAL (no release)\0");
     }
     LIFE_NIF.ops = borrow FAKE_OPS as *netif_ops;
-    let long = "tooLong8"; // all 8 bytes, no terminator
-    for (i in 0..8) {
+    let long = "tooLongForAName!"; // all 16 bytes, no terminator
+    for (i in 0..16) {
         LIFE_NIF.name[truncate<usize>(i)] = long.bytes()[truncate<usize>(i)];
     }
     if (nettest_netif_register(nif) != -EINVAL) { // an unterminated name: refused
         return failed(reason, "check failed: nt_netif_register(&f.nif) == -EINVAL (an unterminated name)\0");
     }
     let name = "test0\0";
-    for (i in 0..8) {
+    for (i in 0..16) {
         let k = truncate<usize>(i);
         LIFE_NIF.name[k] = if (k < name.length) name.bytes()[k] else 0;
     }

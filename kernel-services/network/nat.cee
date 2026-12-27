@@ -99,7 +99,7 @@ extern "C" {
     fn netparse_l4_view(b: *u8, avail: u32) -> u64;
     fn netparse_ipv4_quote(q: *u8, ihl: *mut u32) -> bool;
     fn ipv4_output(m: *mut mbuf, src: u32, dst: u32, proto: u8, ttl: u8) -> i32;
-    fn netif_connected(dst: u32) -> *mut netif;
+    fn netif_connected(net: u32, dst: u32) -> *mut netif;
     /// Called under the conntrack lock: each takes its own transport's spin lock, never NAT's, and does not sleep.
     @effects()
     fn udp_port_in_use(family: u16, port: u16, addr: *netaddr) -> bool;
@@ -976,7 +976,7 @@ fn pfAdd(proto: u8, hostPort: u16, guestIp: u32, guestPort: u16) -> i32 {
     // uplink or a peer would relay a host port to another machine on the real network.
     var onGuestTap = false;
     unsafe {
-        let n = netif_connected(guestIp);
+        let n = netif_connected(0, guestIp);
         if (!n.isNull()) {
             onGuestTap = (Ptr.toBorrow(n as *netif).flags.loadWith(LoadOrdering.Relaxed) & NETIF_FORWARD) != 0;
             kobject_put(borrow mut Ptr.toBorrowMut(n).obj as *mut kobject); // netif_put
@@ -1035,17 +1035,23 @@ fn pfDel(proto: u8, hostPort: u16) -> bool {
 /// lock across both so a create cannot slip one back in mid-purge.
 @export("nat_guest_purge")
 fn guestPurge(guestIp: u32) {
+    subnetPurge(guestIp, 0xffffffff);
+}
+
+/// The same for whoever is on a subnet.
+@export("nat_subnet_purge")
+fn subnetPurge(subnet: u32, mask: u32) {
     var pfGuard = PF.lock();
     let pf = pfGuard.data();
     for (i in 0..PF_MAX) {
-        if (pf.rules[i].inUse && pf.rules[i].guestIp == guestIp) {
+        if (pf.rules[i].inUse && ((pf.rules[i].guestIp ^ subnet) & mask) == 0) {
             pf.rules[i].inUse = false;
         }
     }
     var guard = NAT.lock();
     let t = guard.data();
     for (i in 0..TABLE_SIZE) {
-        if (t.entries[i].inUse && t.entries[i].origIp == guestIp) {
+        if (t.entries[i].inUse && ((t.entries[i].origIp ^ subnet) & mask) == 0) {
             t.entries[i].inUse = false; // the guest side: masquerade and DNAT both
         }
     }

@@ -3,9 +3,9 @@
 // programs read before they start.
 
 @header(
-    "arch/mmu.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/page.h", "kernel/process.h", "kernel/random.h", "kernel/spinlock.h",
-    "kernel/string.h",
-    "kernel/utsns.h", "kernel/version.h", "kernel/vfs.h", "kernel/vmm.h",
+    "arch/mmu.h", "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/page.h",
+    "kernel/process.h", "kernel/random.h", "kernel/spinlock.h", "kernel/string.h", "kernel/utsns.h", "kernel/version.h",
+    "kernel/vfs.h", "kernel/vmm.h",
 )
 extern "C" {
     struct uts_ns;
@@ -46,7 +46,11 @@ extern "C" {
         lock: spinlock_t;
         space: *mut vm_space;
     }
+    const EPERM: i32 = 1;
     const EAGAIN: i32 = 11;
+    const EACCES: i32 = 13;
+    const EINVAL: i32 = 22;
+    const PRIV_NET: u32 = 4;
     const ENOMEM: i32 = 12;
     const ESRCH: i32 = 3;
     @cvalue("VM_PROT_READ")
@@ -73,6 +77,14 @@ extern "C" {
     fn random_entropy_bits() -> u32;
     fn utsns_current() -> *mut uts_ns;
     fn utsns_gethostname(ns: *mut uts_ns, out: *mut CChar, n: usize) -> usize;
+}
+
+extern "C" {
+    fn cred_use(priv: u32, what: *CChar, on: *CChar) -> bool;
+    /// netns.cee, and netdev.cee's: whether the machine forwards for its bridges.
+    fn netns_here() -> u32;
+    fn netdev_forwards() -> bool;
+    fn netdev_set_forwards(on: bool);
 }
 
 // --- a process's memory map ---
@@ -335,16 +347,18 @@ unsafe fn maps(p: *mut process, detail: bool, out: *mut *mut CChar) -> i32 {
 // --- /proc/sys ---
 //
 // The names, each with the directory it is in: a directory's own number is its place in this table, and 0 is
-// /proc/sys itself. Nothing here can be written; what the kernel lets an operator change is `sysctl`'s.
+// /proc/sys itself. One of them can be written, net/ipv4/ip_forward, since the programs that make containers do; what
+// else the kernel lets an operator change is `sysctl`'s.
 
 /// The first of them are the directories.
 const DIRS: u32 = 8;
-const NAMES: [StringView; 26] = [
+const IP_FORWARD: u32 = 26;
+const NAMES: [StringView; 27] = [
     "sys", "kernel", "vm", "fs", "net", "random", "core", "ipv4", "ostype", "osrelease", "version", "hostname",
     "pid_max", "ngroups_max", "cap_last_cap", "boot_id", "uuid", "entropy_avail", "poolsize", "overcommit_memory",
-    "max_map_count", "file-max", "nr_open", "somaxconn", "ip_local_port_range", "tcp_syncookies",
+    "max_map_count", "file-max", "nr_open", "somaxconn", "ip_local_port_range", "tcp_syncookies", "ip_forward",
 ];
-const PARENTS: [u32; 26] = [0, 0, 0, 0, 0, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 2, 2, 3, 3, 6, 7, 7];
+const PARENTS: [u32; 27] = [0, 0, 0, 0, 0, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 2, 2, 3, 3, 6, 7, 7, 7];
 
 /// How many names there are.
 @export("procsys_count")
@@ -357,6 +371,31 @@ fn isDir(i: u32) -> bool => i < DIRS;
 /// The directory name `i` is in.
 @export("procsys_parent")
 fn parentOf(i: u32) -> u32 => PARENTS[i as usize];
+
+/// Whether file `i` can be written.
+@export("procsys_writable")
+fn isWritable(i: u32) -> bool => i == IP_FORWARD;
+
+/// `len` bytes written to file `i`: how many were taken, or the errno.
+/// Safety: `buf` holds `len` bytes; thread context.
+@export("procsys_write")
+unsafe fn write(i: u32, buf: *void, len: usize) -> i64 {
+    if (i != IP_FORWARD) {
+        return -EACCES as i64;
+    }
+    if (!cred_use(PRIV_NET, "net.ipv4.ip_forward\0".ptr as *CChar, 0 as *CChar)) {
+        return -EPERM as i64;
+    }
+    let said = Slice.fromRaw(buf as *u8, len);
+    if (len == 0 || said[0] < 48 || said[0] > 57 || (len > 1 && said[1] != 10 && said[1] != 0)) {
+        return -EINVAL as i64;
+    }
+    if (netns_here() != 0) { // only the machine forwards
+        return if (said[0] == 48) truncate<i64>(len) else -EPERM as i64;
+    }
+    netdev_set_forwards(said[0] != 48);
+    return truncate<i64>(len);
+}
 
 /// Name `i` into `buf`, which holds 32 bytes, zero-terminated: its length.
 /// Safety: `buf` holds 32 bytes.
@@ -441,6 +480,7 @@ unsafe fn render(i: u32, buf: *mut CChar, n: usize) -> i32 {
                 else if (i == 20) 2147483647
                 else if (i == 21 || i == 22) OPEN_MAX as u64
                 else if (i == 23) 128 // tcp.cee's TCP_MAX_BACKLOG
+                else if (i == IP_FORWARD) (if (netns_here() == 0 && netdev_forwards()) 1 else 0)
                 else 1,
         );
     }

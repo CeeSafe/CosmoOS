@@ -1057,7 +1057,7 @@ fn linkUpdate(a: borrow Alx) -> bool {
 }
 
 /// Logs the link as the state has it.
-/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 16] (pickName leaves room for the zero).
 fn logLink(a: borrow Alx) {
     var up = false;
     var speed: u32 = 0;
@@ -1069,7 +1069,7 @@ fn logLink(a: borrow Alx) {
         speed = r.speed;
         fdx = r.fullDuplex;
     }
-    let name = borrow a.nif.name as *[u8; 8] as *CChar;
+    let name = borrow a.nif.name as *[u8; 16] as *CChar;
     if (up) {
         unsafe {
             klog(
@@ -1328,7 +1328,7 @@ fn resetReason(reason: u32) -> *CChar {
 fn restart(a: borrow Alx, reason: u32) {
     unsafe {
         klog(
-            KLOG_WARN, "alx: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+            KLOG_WARN, "alx: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 16] as *CChar,
             resetReason(reason),
         );
     }
@@ -1516,7 +1516,7 @@ fn freeDma(a: borrow mut Alx) {
 /// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
 fn pickName(a: borrow mut Alx) {
     for (i in 0..16u8) {
-        var name: [u8; 8] = [0; 8];
+        var name: [u8; 16] = [0; 16];
         name[0] = 0x65; // "eth"
         name[1] = 0x74;
         name[2] = 0x68;
@@ -1526,7 +1526,7 @@ fn pickName(a: borrow mut Alx) {
             name[3] = 0x31;
             name[4] = 0x30 + (i - 10);
         }
-        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        let taken = unsafe { netif_find(borrow name as *[u8; 16] as *CChar) };
         if (taken.isNull()) {
             a.nif.name = name;
             return;
@@ -1644,7 +1644,7 @@ unsafe fn start(pdev: *mut pci_device, raw: *mut Alx) -> i32 {
     enableInterrupts(a3);
     klog(
         KLOG_INFO, "alx: %s: %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, MSI vector %d\0".ptr as *CChar, name,
-        borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        borrow a3.nif.name as *[u8; 16] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
         mac[4] as u32, mac[5] as u32, a3.vector,
     );
     logLink(a3);

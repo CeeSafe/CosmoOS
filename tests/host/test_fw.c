@@ -238,6 +238,7 @@ static struct mbuf *packet(const uint8_t *bytes, uint32_t len)
     struct mbuf *m = next() % 2 ? m_getcl() : m_get();
     EXPECT(m != NULL);
     m->flags |= M_PKTHDR;
+    m->pkt.net = g_uplink.net;
     uint32_t split = len > 1 && next() % 4 == 0 ? (uint32_t)(1 + next() % (len - 1)) : len;
     m_append(m, bytes, split);
     if (split < len) {
@@ -506,7 +507,7 @@ static void host_send(const struct l4 *t, uint32_t dst, unsigned out_flags)
         mix32(f.b_port);
         mix32(f.proto);
         if (next() % 8 != 0)
-            fw_host_record(&f);
+            fw_host_record(0, &f);
     }
     m_freem(m);
 }
@@ -779,7 +780,7 @@ static bool out6(const struct in6_addr *dst, struct l4 t, unsigned flags, bool r
     bool ok = fw_output_verdict6(flags, m, &US, dst, t.proto) == FW_ACCEPT;
     struct fw_host_flow6 f;
     if (ok && record && fw_host_flow6_of(flags, m, &US, dst, t.proto, &f))
-        fw_host_record6(&f);
+        fw_host_record6(0, &f);
     m_freem(m);
     return ok;
 }
@@ -913,9 +914,128 @@ static void test_ipv6(void)
     EXPECT(g_live == 0 && harness_locks_held() == 0);
 }
 
+/* A network of its own has rules and flows of its own: what one refuses the machine takes, and the other way. */
+int fw_net_begin(uint32_t net);
+void fw_net_end(uint32_t net);
+static long g_kmem;
+void *kmalloc(size_t size, unsigned flags)
+{
+    g_kmem++;
+    void *p = malloc(size);
+    memset(p, flags & KMEM_ZERO ? 0 : 0xa5, size);
+    return p;
+}
+void kfree(void *p)
+{
+    g_kmem -= p != NULL;
+    free(p);
+}
+
+static void test_own_network(void)
+{
+    g_rng = SEED;
+    setup();
+    fw_flush();
+    const struct l4 ssh = { .proto = IPPROTO_TCP, .sport = 40000, .dport = 22, .tcp_flags = TH_SYN };
+    const struct l4 web = { .proto = IPPROTO_TCP, .sport = 40000, .dport = 80, .tcp_flags = TH_SYN };
+    const uint32_t v4 = A(93, 184, 216, 34);
+    struct fw_rule r = { .direction = FW_DIR_FROM_UPLINK, .proto = IPPROTO_TCP, .dst_port = 22, .verdict = FW_DROP };
+    EXPECT(fw_net_begin(7) == 0 && g_kmem == 1);
+    harness_net = 7;
+    EXPECT(fw_rule_add(FW_HOST_GUEST_IP, 99, &r) == 0);
+    EXPECT(in4(v4, ssh) && in6(&PEER, ssh));   /* through an interface of the machine's */
+    g_uplink.net = 7;
+    EXPECT(!in4(v4, ssh) && !in6(&PEER, ssh) && in4(v4, web) && in6(&PEER, web));
+    harness_net = 0;
+    EXPECT(fw_policy_set(FW_HOST_GUEST_IP, FW_DIR_FROM_UPLINK, FW_DROP) == 0 && in4(v4, web));
+    g_uplink.net = 0;
+    EXPECT(!in4(v4, web) && !in6(&PEER, web));
+    fw_flush();                                /* the machine's */
+    EXPECT(in4(v4, ssh));
+    g_uplink.net = 7;
+    EXPECT(!in4(v4, ssh));
+    g_uplink.net = 0;
+    fw_net_end(7);
+    EXPECT(g_kmem == 0);
+}
+
+/* ---- a bridge's guests (netdev.cee) ---- */
+
+void fw_bridge_purge(uint32_t subnet, uint32_t mask);
+
+/* What a guest at `src` sends to the machine at `dst` by the bridge `br`. */
+static bool to_host(struct netif *br, uint32_t src, uint32_t dst, struct l4 t)
+{
+    uint8_t hdr[60];
+    unsigned ihl;
+    struct mbuf *m;
+    do {   /* whole */
+        m = datagram(&t, src, dst, hdr, &ihl);
+        if (m->pkt.len >= ihl + 14 || (t.proto != IPPROTO_TCP && m->pkt.len >= ihl + 8))
+            break;
+        m_freem(m);
+    } while (1);
+    bool ok = fw_input_verdict(br, m, (const struct ipv4_hdr *)hdr, ihl) == FW_ACCEPT;
+    m_freem(m);
+    return ok;
+}
+
+/* The machine sends `t` to `dst` by it: whether that opened a flow. */
+static bool asks(struct netif *br, uint32_t dst, struct l4 t)
+{
+    struct mbuf *m = l4_at(&t, 0);
+    struct fw_host_flow f;
+    bool opens = fw_host_flow_of(br, br->flags, m, br->ip4.addr, dst, t.proto, &f);
+    if (opens)
+        fw_host_record(0, &f);
+    m_freem(m);
+    return opens;
+}
+
+static void test_bridges(void)
+{
+    g_rng = SEED;
+    setup();
+    fw_flush();
+    static struct netif big, small;
+    const uint32_t wide = A(255, 255, 0, 0), narrow = A(255, 255, 255, 0);
+    big.flags = small.flags = NETIF_UP | NETIF_FORWARD | NETIF_MASQUERADE | NETIF_MANY;
+    big.ip4.addr = A(10, 88, 0, 1);
+    big.ip4.mask = wide;
+    small.ip4.addr = A(10, 88, 1, 1);
+    small.ip4.mask = narrow;
+    fw_bridge_attach(A(10, 88, 0, 0), wide, A(10, 88, 0, 1));
+    fw_bridge_attach(A(10, 88, 1, 0), narrow, A(10, 88, 1, 1));
+
+    /* An answer comes in, and nothing else does that no rule lets in. */
+    const uint32_t g = A(10, 88, 0, 5), us = A(10, 88, 0, 1);
+    const struct l4 ask = { .proto = IPPROTO_UDP, .sport = 5353, .dport = 7 }, answer = { .proto = IPPROTO_UDP, .sport = 7, .dport = 5353 };
+    const struct l4 other = { .proto = IPPROTO_UDP, .sport = 7, .dport = 5354 }, name = { .proto = IPPROTO_UDP, .sport = 999, .dport = 53 };
+    EXPECT(!to_host(&big, g, us, answer) && to_host(&big, g, us, name));
+    EXPECT(asks(&big, g, ask) && to_host(&big, g, us, answer) && !to_host(&big, g, us, other) && !to_host(&big, A(10, 88, 0, 6), us, answer));
+    const struct l4 ping = { .proto = IPPROTO_ICMP, .icmp_type = 8, .icmp_id = 77 }, pong = { .proto = IPPROTO_ICMP, .icmp_id = 77 };
+    EXPECT(!to_host(&big, g, us, pong) && asks(&big, g, ping) && to_host(&big, g, us, pong));
+    EXPECT(!asks(&g_taps[0], guest_ip(0), ask));                       /* a virtual machine's tap is as it was */
+    EXPECT(!to_host(&big, A(10, 89, 0, 5), us, name));                 /* and no address but the subnet's */
+
+    /* A subnet within another: each has its own rules, the smaller one's for whoever is on both. */
+    struct fw_rule r = { .direction = FW_DIR_TO_HOST, .proto = IPPROTO_UDP, .dst_port = 5354, .verdict = FW_ACCEPT };
+    EXPECT(fw_rule_add(A(10, 88, 0, 0), 99, &r) == 0);
+    EXPECT(to_host(&big, g, us, other) && !to_host(&small, A(10, 88, 1, 9), A(10, 88, 1, 1), other));
+    EXPECT(to_host(&small, A(10, 88, 1, 9), A(10, 88, 1, 1), name) && !to_host(&big, g, A(10, 88, 1, 1), name));
+    fw_bridge_purge(A(10, 88, 1, 0), narrow);
+    EXPECT(to_host(&big, g, us, other) && to_host(&big, g, us, answer));   /* the larger one keeps its own */
+    EXPECT(to_host(&small, A(10, 88, 1, 9), A(10, 88, 1, 1), other));
+    fw_bridge_purge(A(10, 88, 0, 0), wide);
+    EXPECT(!to_host(&big, g, us, other) && !to_host(&big, g, us, answer) && !to_host(&big, g, us, name));
+    fw_flush();
+}
+
 static const struct host_test tests[] = {
     { "fw digest", test_digest },
     { "fw ipv6", test_ipv6 },
+    { "a network of its own", test_own_network },
+    { "bridges", test_bridges },
 };
 
 int main(void)

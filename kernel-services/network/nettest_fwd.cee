@@ -22,7 +22,7 @@
 )
 extern "C" {
     /// The interface of the default IPv4 route (the uplink), or null.
-    fn netif_default_ipv4() -> *mut netif;
+    fn netif_default_ipv4(net: u32) -> *mut netif;
     struct mbuf;
     struct netif_ip4 {
         addr: u32;
@@ -191,7 +191,7 @@ const FW_DIR_TO_HOST: u8 = 3;
 const FW_ICMP_TYPE_ANY: u16 = 0xffff;
 const FW_MAX_GUESTS: u32 = 8;
 const FW_RULES_PER_GUEST: u32 = 32;
-const NETCTL_VERSION: u16 = 10;
+const NETCTL_VERSION: u16 = 11;
 const NETCTL_FILTER_ADD: u16 = 3;
 const NETCTL_FILTER_DEL: u16 = 4;
 const NETCTL_FILTER_POLICY: u16 = 5;
@@ -1566,7 +1566,7 @@ unsafe fn firewallBody(reason: *mut *CChar) -> bool {
 @export("selftest_net_firewall")
 unsafe fn firewall(reason: *mut *CChar) -> bool {
     put(Ptr.toBorrowMut(reason), 0 as *CChar);
-    if (netif_default_ipv4().isNull()) {
+    if (netif_default_ipv4(0).isNull()) {
         // "A -> the world" leaves by the uplink: a machine without one (Hyper-V generation 2 has no NIC: NET-27)
         // has no verdict to give it.
         var out: [u8; 96] = [0; 96];

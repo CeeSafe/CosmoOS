@@ -178,10 +178,11 @@ static struct netif *ref(struct netif *nif)
     return nif;
 }
 
-struct netif *netif_loopback(void) { return ref(&g_nifs[LO]); }
+struct netif *netif_loopback(uint32_t net) { EXPECT(net == 0); return ref(&g_nifs[LO]); }
 
-struct netif *netif_find_index(uint32_t index)
+struct netif *netif_find_index(uint32_t net, uint32_t index)
 {
+    EXPECT(net == 0);
     for (unsigned i = 0; i < NIFS; i++)
         if (g_nifs[i].index == index)
             return ref(&g_nifs[i]);
@@ -195,14 +196,16 @@ void netif_set_ipv4(struct netif *nif, uint32_t addr, uint32_t mask, uint32_t ga
     nif->ip4.gateway = gateway;
 }
 
-struct netif *netif_default_ipv4(void)
+struct netif *netif_default_ipv4(uint32_t net)
 {
+    EXPECT(net == 0);
     struct netif *nif = &g_nifs[ETH0];
     return g_has_default && (nif->flags & NETIF_UP) && nif->ip4.addr ? ref(nif) : NULL;
 }
 
-bool netif_owns_ipv4(uint32_t addr)
+bool netif_owns_ipv4(uint32_t net, uint32_t addr)
 {
+    EXPECT(net == 0);
     bool owns = false;
     for (unsigned i = 0; i < NIFS; i++)
         owns = owns || (addr != 0 && g_nifs[i].ip4.addr == addr);
@@ -211,8 +214,9 @@ bool netif_owns_ipv4(uint32_t addr)
 }
 
 /* The up, non-loopback interface whose subnet holds dst, the longest prefix. */
-struct netif *netif_connected(uint32_t dst)
+struct netif *netif_connected(uint32_t net, uint32_t dst)
 {
+    EXPECT(net == 0);
     struct netif *best = NULL;
     for (unsigned i = 1; i < NIFS; i++) {
         struct netif *n = &g_nifs[i];
@@ -349,7 +353,7 @@ bool fw_host_flow_of(struct netif *out, unsigned out_flags, struct mbuf *m, uint
     return !refuses(1);
 }
 
-void fw_host_record(const struct fw_host_flow *f) { note(13, ((uint64_t)f->src << 32) | f->dst); }
+void fw_host_record(uint32_t net, const struct fw_host_flow *f) { EXPECT(net == 0); note(13, ((uint64_t)f->src << 32) | f->dst); }
 
 enum fw_verdict fw_forward_verdict(struct netif *in, struct netif *out, unsigned out_flags, struct mbuf *m,
                                    const struct ipv4_hdr *iph, unsigned ihl)
@@ -415,9 +419,10 @@ void raw_icmp_input(const struct mbuf *m, const struct ipv4_hdr *iph)
 }
 
 static bool g_has_socket;
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote);
-bool udp_has_socket(const struct netaddr *local, const struct netaddr *remote)
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote);
+bool udp_has_socket(uint32_t net, const struct netaddr *local, const struct netaddr *remote)
 {
+    EXPECT(net == 0);
     (void)local, (void)remote;
     return g_has_socket;
 }
@@ -428,9 +433,10 @@ static uint8_t g_quote[16];
 static uint32_t g_quoted;
 static unsigned g_said_n;
 
-bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
+bool udp_error_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, int err, struct net_info *what,
                       const struct mbuf *m, uint32_t at)
 {
+    EXPECT(net == 0);
     g_said = *what;
     g_quoted = m->pkt.len > at ? m->pkt.len - at : 0;
     if (g_quoted != 0)
@@ -444,8 +450,9 @@ bool udp_error_notify(const struct netaddr *local, const struct netaddr *remote,
     return !refuses(8);
 }
 
-bool tcp_pmtu_notify(const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu)
+bool tcp_pmtu_notify(uint32_t net, const struct netaddr *local, const struct netaddr *remote, uint32_t seq, uint16_t mtu)
 {
+    EXPECT(net == 0);
     mix(local, sizeof(*local));
     mix(remote, sizeof(*remote));
     note(25, ((uint64_t)seq << 16) | mtu);
@@ -747,17 +754,17 @@ static void op_pmtu(void)
         for (unsigned i = 0; i < 20; i++) {   /* more live entries than the cache holds: the oldest goes */
             uint8_t host = (uint8_t)(i + 8 * (unsigned)(next() % 4));   /* drawn one after the other */
             uint32_t mtu = (uint32_t)(576 + next() % 1000);
-            ipv4_pmtu_update(A(93, 185, 0, host), mtu);
+            ipv4_pmtu_update(0, A(93, 185, 0, host), mtu);
         }
         return;
     }
     if (k < 4) {
         uint32_t dst = pmtu_dst();
-        ipv4_pmtu_update(dst, (uint32_t)(next() % 1600));
+        ipv4_pmtu_update(0, dst, (uint32_t)(next() % 1600));
     } else if (k < 7) {
         uint32_t dst = next() % 2 ? pmtu_dst() : address();
         g_has_default = next() % 4 != 0;
-        note(42, ipv4_path_mtu(dst));
+        note(42, ipv4_path_mtu(0, dst));
         g_has_default = true;
     } else {
         ipv4_pmtu_flush();
@@ -790,16 +797,19 @@ static void op_routes(void)
     g_has_default = true;
     g_list_overflows = false;
     note(43, n);
-    for (unsigned i = 0; i < n; i++)
-        mix(&out[i], sizeof(out[i]));
+    for (unsigned i = 0; i < n; i++) {
+        mix(out[i].ifname, 8);   /* as long as a name was when the digest was recorded; the rest is zero */
+        EXPECT(out[i].ifname[8] == 0);
+        mix(&out[i].dst, sizeof(out[i]) - offsetof(struct ipv4_route_info, dst));
+    }
 }
 
 static void op_route(void)
 {
     uint32_t dst = address();
     g_has_default = next() % 4 != 0;
-    note(44, ipv4_source_for(dst));
-    struct netif *nif = ipv4_route(dst);
+    note(44, ipv4_source_for(0, dst));
+    struct netif *nif = ipv4_route(0, dst);
     note(45, nif == NULL ? NIFS : nif_index(nif));
     if (nif != NULL)
         netif_put(nif);
@@ -989,7 +999,7 @@ void ipv4_routes_drop(uint32_t index, bool lease_only);   /* an interface's adde
 /* The interface a datagram to `dst` takes; g_asked is then its next hop. */
 static int through(uint32_t dst)
 {
-    struct netif *nif = ipv4_route(dst);
+    struct netif *nif = ipv4_route(0, dst);
     if (nif == NULL)
         return -1;
     int i = (int)nif_index(nif);
@@ -1205,7 +1215,7 @@ static void test_fragments(void)
     there_and_back(65515, 1500, far);
     for (unsigned i = 0; i < 200; i++)
         there_and_back(1481 + (uint32_t)(next() % 30000), 1500, far);
-    ipv4_pmtu_update(far, 1001);
+    ipv4_pmtu_update(0, far, 1001);
     there_and_back(982, 1001, far);
     there_and_back(9000, 1001, far);
     ipv4_pmtu_flush();
@@ -1342,8 +1352,8 @@ static void test_fragments(void)
     EXPECT(g_live == live);
 }
 
-uint32_t ipv4_width(uint32_t dst, bool learnt);
-bool ipv4_goes_by(uint32_t dst, uint32_t index);
+uint32_t ipv4_width(uint32_t net, uint32_t dst, bool learnt);
+bool ipv4_goes_by(uint32_t net, uint32_t dst, uint32_t index);
 
 /* `len` bytes for `far`, sent in one manner of IP_MTU_DISCOVER's: the packets that go, or the error; whether the first
  * says that it may not be cut. */
@@ -1399,12 +1409,12 @@ static void test_failed(void)
         ipv4_pmtu_flush();
         EXPECT(sent_as(how, 1480, far, &sealed) == 1 && sealed == manners[how].sealed);
         EXPECT(sent_as(how, 1481, far, &sealed) == manners[how].link && !sealed);
-        ipv4_pmtu_update(far, 1000);
+        ipv4_pmtu_update(0, far, 1000);
         EXPECT(sent_as(how, 981, far, &sealed) == manners[how].way);
         EXPECT(sent_as(how, 980, far, &sealed) == 1 && sealed == manners[how].sealed);
     }
-    EXPECT(ipv4_width(far, true) == 1000 && ipv4_width(far, false) == 1500);
-    EXPECT(ipv4_goes_by(far, g_nifs[ETH0].index) && !ipv4_goes_by(far, 9999));
+    EXPECT(ipv4_width(0, far, true) == 1000 && ipv4_width(0, far, false) == 1500);
+    EXPECT(ipv4_goes_by(0, far, g_nifs[ETH0].index) && !ipv4_goes_by(0, far, 9999));
 
     /* What the network says of a datagram: each kind, who says it, and the datagram's own bytes. */
     static const struct { uint8_t kind, code; uint32_t err; } said[] = {
@@ -1424,10 +1434,10 @@ static void test_failed(void)
     /* Too large for a router: believed for a socket that is there, and then everything to that address is cut to it. */
     ipv4_pmtu_flush();
     error_about(far, 3, 4, 1200, IPPROTO_UDP);
-    EXPECT(g_said_n == 0 && ipv4_width(far, true) == 1500);
+    EXPECT(g_said_n == 0 && ipv4_width(0, far, true) == 1500);
     g_has_socket = true;
     error_about(far, 3, 4, 1200, IPPROTO_UDP);
-    EXPECT(g_said_n == 1 && g_said.err == 90 && g_said.info == 1200 && ipv4_width(far, true) == 1200);
+    EXPECT(g_said_n == 1 && g_said.err == 90 && g_said.info == 1200 && ipv4_width(0, far, true) == 1200);
     g_has_socket = false;
     ipv4_pmtu_flush();
     drop_kept();

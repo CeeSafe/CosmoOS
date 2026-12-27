@@ -22,6 +22,7 @@ extern "C" {
     struct mbuf_pkt {
         hops: u16;
         tos: u8;
+        net: u32;
     }
     struct mbuf {
         pkt: mbuf_pkt;
@@ -38,6 +39,7 @@ extern "C" {
         group: AtomicU32;
         ttl: AtomicU32;
         hops: AtomicU32;
+        net: u32;
     }
     /// uapi/cosmo/syscall.h: the address a socket call takes and gives.
     struct cosmo_sockaddr {
@@ -235,7 +237,10 @@ unsafe fn map(a: *mut netaddr) {
 @export("net_use_conflict")
 unsafe fn conflict(held: *netaddr, heldUse: *net_use, want: *netaddr, wantUse: *net_use, share: bool) -> bool {
     let h = Ptr.toBorrow(heldUse);
-    if (share) {
+    if (h.net != (if (wantUse.isNull()) 0 else Ptr.toBorrow(wantUse).net)) {
+        return false; // another network's: null is the machine's own
+    }
+    if (share && !wantUse.isNull()) {
         let w = Ptr.toBorrow(wantUse);
         if ((flag(borrow h.addr) && flag(borrow w.addr)) ||
             (flag(borrow h.port) && flag(borrow w.port) && h.uid == w.uid)) {
@@ -327,6 +332,7 @@ unsafe fn groupOf(u: *net_use, dst: u32) -> u32 =>
 unsafe fn mark(u: *net_use, m: *mut mbuf, v6: bool) {
     let b = Ptr.toBorrow(u);
     let p = Ptr.toBorrowMut(m);
+    p.pkt.net = b.net;
     // 1 + the limit in the low bits (0 to 256), and how a large packet is treated above it (netinfo.cee's setOpt).
     let how = (if (v6) borrow b.pmtu6 else borrow b.pmtu).loadWith(LoadOrdering.Relaxed) as u16;
     p.pkt.hops = truncate<u16>((if (v6) borrow b.hops else borrow b.ttl).loadWith(LoadOrdering.Relaxed)) | (how << 12);

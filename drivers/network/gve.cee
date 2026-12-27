@@ -786,11 +786,11 @@ fn go(a: borrow Gve, link: bool) {
 fn linkUp(a: borrow Gve) -> bool => (regRead(a, REG_STATUS) & STATUS_LINK) != 0;
 
 /// Logs the link.
-/// Safety: klog copies its arguments; the interface name is a terminated [u8; 8] (pickName leaves room for the zero).
+/// Safety: klog copies its arguments; the interface name is a terminated [u8; 16] (pickName leaves room for the zero).
 fn logLink(a: borrow Gve, up: bool) {
     unsafe {
         klog(
-            KLOG_INFO, "gve: %s: link %s\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+            KLOG_INFO, "gve: %s: link %s\0".ptr as *CChar, borrow a.nif.name as *[u8; 16] as *CChar,
             (if (up) "up\0" else "down\0").ptr as *CChar,
         );
     }
@@ -1218,7 +1218,7 @@ unsafe fn restart(raw: *mut Gve, why: u32) {
         r.idle = 0;
     }
     klog(
-        KLOG_WARN, "gve: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 8] as *CChar,
+        KLOG_WARN, "gve: %s: %s; restarting the device\0".ptr as *CChar, borrow a.nif.name as *[u8; 16] as *CChar,
         whyText(why),
     );
     irqOff(a);
@@ -1442,7 +1442,7 @@ fn freeDma(a: borrow mut Gve) {
 /// Safety: netif_find reads a terminated name and returns a referenced interface or null; the reference is dropped.
 fn pickName(a: borrow mut Gve) {
     for (i in 0..16u8) {
-        var name: [u8; 8] = [0; 8];
+        var name: [u8; 16] = [0; 16];
         name[0] = 0x65; // "eth"
         name[1] = 0x74;
         name[2] = 0x68;
@@ -1452,7 +1452,7 @@ fn pickName(a: borrow mut Gve) {
             name[3] = 0x31;
             name[4] = 0x30 + (i - 10);
         }
-        let taken = unsafe { netif_find(borrow name as *[u8; 8] as *CChar) };
+        let taken = unsafe { netif_find(borrow name as *[u8; 16] as *CChar) };
         if (taken.isNull()) {
             a.nif.name = name;
             return;
@@ -1553,7 +1553,7 @@ unsafe fn start(pdev: *mut pci_device, raw: *mut Gve) -> i32 {
     go(a3, up);
     klog(
         KLOG_INFO, "gve: %s is %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, queue format %u, MSI-X vector %d\0".ptr as *CChar, name,
-        borrow a3.nif.name as *[u8; 8] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
+        borrow a3.nif.name as *[u8; 16] as *CChar, mac[0] as u32, mac[1] as u32, mac[2] as u32, mac[3] as u32,
         mac[4] as u32, mac[5] as u32, a3.format, vector,
     );
     logLink(a3, up);

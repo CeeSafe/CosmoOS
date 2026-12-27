@@ -41,7 +41,7 @@ extern "C" {
         release: extern "C" fn(*mut netif);
     }
     struct netif {
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         mtu: u32;
         flags: u32;
@@ -78,14 +78,14 @@ extern "C" {
         src: [u8; 16];
     }
     struct cosmo_netctl_addr6 {
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         addr: [u8; 16];
         state: u8;
     }
     @cvalue("COSMO_NETCTL_VERSION")
-    const VERSION: u16 = 10;
+    const VERSION: u16 = 11;
     @cvalue("COSMO_NETCTL_MAX_ADDRS6")
-    const ADDRS6_MAX: u32 = 24;
+    const ADDRS6_MAX: u32 = 64;
     @cvalue("COSMO_NETCTL_ADDR6_DUPLICATE")
     const DUPLICATE: u8 = 3;
     @cvalue("NETIF_AUTOCONF")
@@ -147,7 +147,7 @@ extern "C" {
     // addr6.cee.
     fn addr6_set_auto(nif: *mut netif, on: bool) -> i32;
     fn addr6_set_route(nif: *mut netif, dst: *in6_addr, prefix: u8, gateway: *in6_addr, add: bool) -> i32;
-    fn addr6_owns(a: *in6_addr) -> bool;
+    fn addr6_owns(net: u32, a: *in6_addr) -> bool;
     fn addr6_list_addresses(out: *mut cosmo_netctl_addr6, most: u32) -> u32;
 }
 
@@ -291,7 +291,7 @@ unsafe fn start() -> StringView? {
         raw[i] = 0;
     }
     let n = Ptr.toBorrowMut(nif);
-    n.name = [0x66, 0x77, 0x36, 0, 0, 0, 0, 0];
+    n.name = [0x66, 0x77, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     n.mtu = 1500;
     n.ops = borrow LINK_OPS as *netif_ops;
     n.flags = LINK_FLAGS;
@@ -685,7 +685,7 @@ unsafe fn addr6(reason: *mut *CChar) -> bool {
     }
     let mine = addressIn(1);
     let theirs = addressIn(2);
-    if (addr6_owns(borrow mine as *[u8; 16] as *in6_addr)) {
+    if (addr6_owns(0, borrow mine as *[u8; 16] as *in6_addr)) {
         return failed(reason, "an address was used before the link was asked about it\0");
     }
     // Its owner says so.
@@ -698,14 +698,14 @@ unsafe fn addr6(reason: *mut *CChar) -> bool {
         return failed(reason, "no buffer\0");
     }
     var tries: u32 = 0;
-    while (!addr6_owns(borrow mine as *[u8; 16] as *in6_addr) && tries < 1000) {
+    while (!addr6_owns(0, borrow mine as *[u8; 16] as *in6_addr) && tries < 1000) {
         thread_sleep_ns(10_000_000);
         tries += 1;
     }
     if (tries == 1000) {
         return failed(reason, "an address nobody claimed was not used after ten seconds\0");
     }
-    if (stateOf(2) != DUPLICATE || addr6_owns(borrow theirs as *[u8; 16] as *in6_addr)) {
+    if (stateOf(2) != DUPLICATE || addr6_owns(0, borrow theirs as *[u8; 16] as *in6_addr)) {
         return failed(reason, "another host's address was taken\0");
     }
 
@@ -747,7 +747,7 @@ unsafe fn addr6(reason: *mut *CChar) -> bool {
     }
 
     if (addr6_set_route(nif, net, 48, by, false) != 0 || addr6_set_auto(nif, false) != 0 || stateOf(1) != 0 ||
-        addr6_owns(borrow mine as *[u8; 16] as *in6_addr)) {
+        addr6_owns(0, borrow mine as *[u8; 16] as *in6_addr)) {
         return failed(reason, "what a router gave stayed when the link stopped listening\0");
     }
     stop();

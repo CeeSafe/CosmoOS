@@ -4,6 +4,7 @@
 
 #include <kernel/kmalloc.h>
 #include <kernel/log.h>
+#include <kernel/net/netns_types.h>
 #include <kernel/panic.h>
 #include <kernel/percpu.h>
 #include <kernel/process.h>
@@ -406,6 +407,7 @@ void thread_put(struct thread *t)
     seccomp_free(t);
     kfree(t->sig_info);
     kfree(t->init_regs);
+    netns_put(t->netns);
     stack_note(t);   /* debug builds: the high-water mark, before the stack goes */
     if (t->stack_base != 0 && (t->flags & THREAD_FLAG_BOOT) == 0)
         vm_kernel_free(t->stack_base);

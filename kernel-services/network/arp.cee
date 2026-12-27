@@ -36,17 +36,18 @@ extern "C" {
     }
     struct netif {
         obj: kobject;
-        name: [u8; 8];
+        name: [u8; 16];
         mac: [u8; 6];
         flags: AtomicU32;
         ip4: netif_ip4;
+        net: AtomicU32;
     }
     /// ether.h's records for the listing and the statistics.
     struct arp_info {
         ip: u32;
         mac: [u8; 6];
         complete: bool;
-        ifname: [u8; 8];
+        ifname: [u8; 16];
         fixed: bool;
     }
     struct arp_stats {
@@ -89,6 +90,8 @@ extern "C" {
 extern "C" {
     /// addr6.cee's pass over its addresses, routes and questions.
     fn addr6_age(now: u64);
+    /// netns.cee: the network that the calling thread acts in.
+    fn netns_here() -> u32;
 }
 
 extern "C" {
@@ -514,15 +517,17 @@ unsafe fn flush(nif: *mut netif) {
     }
 }
 
+/// Those of the caller's network.
 /// Safety: `out` points to `max` writable records.
 @export("arp_list")
 unsafe fn list(out: *mut arp_info, max: u32) -> u32 {
+    let net = netns_here();
     var n: u32 = 0;
     var guard = TABLE.lock();
     let t = guard.data();
     for (i in 0..ARP_TABLE_SIZE) {
         let e = borrow t.entries[i];
-        if (isState(e, FREE)) {
+        if (isState(e, FREE) || Ptr.toBorrow(e.nif as *netif).net.loadWith(LoadOrdering.Relaxed) != net) {
             continue;
         }
         if (n < max) {
@@ -534,10 +539,10 @@ unsafe fn list(out: *mut arp_info, max: u32) -> u32 {
             o.complete = complete;
             o.fixed = e.fixed;
             o.mac = if (complete) e.mac else [0; 6];
-            // strlcpy into the record: the name's bytes before its NUL, at most 7, then zeros.
+            // strlcpy into the record: the name's bytes before its NUL, at most 15, then zeros.
             let name = Ptr.toBorrow(e.nif as *netif).name;
-            var ifname = [0u8; 8];
-            for (k in 0..7usize) {
+            var ifname = [0u8; 16];
+            for (k in 0..15usize) {
                 if (name[k] == 0) {
                     break;
                 }
