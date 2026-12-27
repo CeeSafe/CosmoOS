@@ -5569,6 +5569,6 @@ See the [history index](README.md).
     `/var/lib/programs`.
   - The machine's choice in a firmware variable, taken back only at the machine:
     `boot/uefi/programs.cee`, `cosmo-programs`.
-  - `test_programs`; `make test-programs`.
+  - `test_programs`, `test_start_programs`; `make test-programs`.
   - Backlog BOOT-4 closed.
   - Report: `docs/audit/2026-12-25-program-check-report.md`.

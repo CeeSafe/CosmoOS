@@ -1632,6 +1632,10 @@ once, with no copy. A region's frames are released with `pmm_page_put`
   engine would then see different memory. It is refused while a region
   holds the file (`-ETXTBSY`, as for a running program's text), the vnode
   carrying a count of the regions that hold it.
+- **A file that a program runs from is refused** (`-EPERM`): a guest's
+  writes go to the pages without the kernel, past the refusal that a
+  running program's text has from `write`. Taking a file counts as a change
+  of it (docs/kernel/security/design.md, "Signed programs").
 - **Other mounts are refused** (`-EINVAL`): a cache that is not its store
   can write a page back and drop it.
 - The VM's memory limit counts a file region as it counts an anonymous one.

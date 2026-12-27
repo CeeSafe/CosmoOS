@@ -216,6 +216,9 @@ that was changed since it ran; a program that runs cannot be written to. A signe
 stays, and the program that the upgrade replaced no longer runs. `cosmo-programs any` changes nothing while nobody
 answers, and everything runs after a Y. At last the loader refuses a disk whose archive has no list.
 
+On the host `test_start_programs` meets every state of the firmware's variable with every wish and answer: absent, set,
+made by a running system, unreadable; and firmware without variables or a keyboard.
+
 ## The display mode: host test `test_display`
 
 `tests/host/test_display.c` (`make host-test`) runs the loader's display

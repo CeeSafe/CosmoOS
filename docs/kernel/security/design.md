@@ -760,8 +760,10 @@ away; the next start looks again. The loader of programs compares the count from
 one after (`programs_same`). A mapping to run from is made only of a file that is `known` at the moment
 when the mapping is put on the file's list (`programs_link`, under the same lock as a write's
 check), and from then on the file is busy, as a running program's text always was: a
-write is `-ETXTBSY`. A file that somebody can write to through a mapping, a virtual machine's
-included, is busy the other way round and does not start. A mapping that was not made to be run from never becomes
+write is `-ETXTBSY`. A file that somebody can write to through a mapping, or that is a virtual machine's memory,
+is busy the other way round and does not start; becoming a machine's memory counts as a change, since what its guest
+writes nobody sees. A write counts itself before it is made, so the count is read with the file's size under the lock
+that a write holds for both. A mapping that was not made to be run from never becomes
 one: `mprotect` is held to that.
 
 **What it costs.** Off: a test of one flag. On: a file's bytes go through SHA-512 once after each

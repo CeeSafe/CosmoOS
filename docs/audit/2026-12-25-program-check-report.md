@@ -31,7 +31,10 @@ Without the setting nothing changes.
 
 - `make test-programs`, seven starts of one machine.
 - `test_programs` on the host noticed 49 of 50 faults put in on purpose; the last, a digit's lower bound, changes nothing.
-
+- The pull request's review found four ways past it, each fixed with its test: a file that was being appended to was
+  looked at only as far as it had been; two writers of one open `/dev/programs` could change a list between its
+  signature's check and its reading; a virtual machine's memory could be a file that was known; and a firmware variable
+  that could not be read counted as the setting being off.
 - Whole boots with four CPUs under QEMU: x86-64 242.4 s, ARM64 316.5 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
 - The analyser has nothing new to say on either architecture.
 

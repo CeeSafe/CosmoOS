@@ -55,9 +55,33 @@ static bool g_no_memory;
 static char g_said[512];
 const unsigned g_security_version = 7;
 
-void mutex_init(struct mutex *m, const char *name) { (void)m, CHECK(name != NULL); }
-void mutex_lock(struct mutex *m) { (void)m, CHECK(g_locked++ == 0 && g_cache_locked == 0); }
-void mutex_unlock(struct mutex *m) { (void)m, CHECK(--g_locked == 0); }
+static bool g_writing;                                   /* the lock of the writes to /dev/programs, outside the others */
+static struct mutex *g_writes_lock;
+static void append_now(void);                            /* a writer that had the file's lock is done with it */
+void mutex_init(struct mutex *m, const char *name)
+{
+    CHECK(name != NULL);
+    g_writes_lock = strcmp(name, "programs-write") == 0 ? m : g_writes_lock;
+}
+void mutex_lock(struct mutex *m)
+{
+    CHECK(g_locked == 0 && g_cache_locked == 0);
+    if (m == g_writes_lock) {
+        CHECK(!g_writing);
+        g_writing = true;
+        return;
+    }
+    append_now();
+    g_locked++;
+}
+void mutex_unlock(struct mutex *m)
+{
+    CHECK(g_locked == (m == g_writes_lock ? 0 : 1));
+    if (m == g_writes_lock)
+        CHECK(g_writing), g_writing = false;
+    else
+        g_locked--;
+}
 void *kmalloc(size_t size, unsigned flags)
 {
     (void)flags;
@@ -110,6 +134,7 @@ bool bootarchive_find(const char *name, const void **data, size_t *size)
     return g_own != NULL;
 }
 static const struct chrdev_ops *g_ops;
+static bool g_sending;
 int ramfs_mkchr(const char *path, uint32_t mode, const struct chrdev_ops *ops, void *priv, struct vnode **out)
 {
     (void)priv, (void)out;
@@ -124,6 +149,7 @@ int modsig_check(const void *file, size_t size, size_t *payload, const char **wh
     const uint8_t *sig = (const uint8_t *)file + size - 88;
     *why = "for the test";
     *payload = 0;
+    CHECK(g_writing == g_sending);   /* nobody writes into what is looked at */
     if (size < 88 || memcmp(sig + 80, "COSMOSIG", 8) != 0)
         return -ENOKEY;
     if (sig[0] != 'g')
@@ -143,6 +169,13 @@ struct held {
 };
 
 static struct held *held_of(struct vnode *vn) { return container_of(vn, struct held, vn); }
+static struct held *g_appends;       /* a write to it has counted itself, and has its lock still */
+static size_t g_more;
+static void append_now(void)
+{
+    if (g_appends)
+        g_appends->vn.size += g_more, g_appends = NULL;
+}
 void pagecache_lock(struct vnode *vn) { (void)vn, CHECK(g_cache_locked++ == 0); }
 void pagecache_unlock(struct vnode *vn) { (void)vn, CHECK(--g_cache_locked == 0); }
 bool pagecache_map_writes(struct vnode *vn)
@@ -154,6 +187,7 @@ int exec_vnode_read(struct vnode *vn, uint64_t off, void *buf, size_t n)
 {
     struct held *h = held_of(vn);
     CHECK(g_locked == 0 && g_cache_locked == 0 && n != 0 && off + n <= vn->size);
+    append_now();
     if (++h->reads == (unsigned)h->fails)
         return -EIO;
     memcpy(buf, h->bytes + off, n);
@@ -225,7 +259,9 @@ static int64_t send_in(size_t piece)
         n = n < g_len - at ? n : g_len - at;
         uint8_t *exact = malloc(n);
         memcpy(exact, g_list + at, n);
+        g_sending = true;
         rc = g_ops->write_file(NULL, &g_file, 0, exact, n);
+        g_sending = false;
         free(exact);
         CHECK(rc < 0 || rc == (int64_t)n);
         if (rc < 0) {
@@ -488,13 +524,21 @@ static void test_changes(void)
     CHECK(look(&h) == -ETXTBSY && h.reads == 16 && !h.vn.pc.known);
     h.turns = false;
 
+    /* A write that is under way has counted itself already, and the file is still as long as before it. */
+    h.vn.size -= 100;
+    begin(), lists(&h), sign('g');
+    CHECK(send(1000) == 0 && look(&h) == 0);
+    h.vn.pc.known = false, h.vn.pc.changes++, g_appends = &h, g_more = 50;
+    CHECK(look(&h) == -EACCES && g_appends == NULL && !h.vn.pc.known);
+    h.vn.size += 50, h.reads = 16;
+
     h.fails = 18;
     CHECK(look(&h) == -EIO && h.reads == 18 && !h.vn.pc.known);
     g_no_memory = true;
     CHECK(look(&h) == -ENOMEM);
     g_no_memory = false;
     programs_state(&files, &refused);
-    CHECK(refused == after);                             /* none of these is a file that no list has */
+    CHECK(refused == after + 1);                           /* the longer file's; none of the others is one that no list has */
     CHECK(programs_same(NULL, 5) == 0);
 
     /* Mappings: one to run from makes the file busy, and another never becomes one. */

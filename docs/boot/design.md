@@ -297,6 +297,8 @@ of CosmoOS's own GUID, which only boot services can read or write (`boot/uefi/pr
   Y on its keyboard within ten seconds. Without one the setting stays, and the next start asks again.
 - **The kernel is told** with `programs=signed` in front of the verified command line. The first word
   with a key wins, so nothing behind it takes that back.
+- **A variable that can't be read** may say that the setting is on, so nothing starts, as with the floor. One that a
+  running system made, which has runtime access, is not the setting and goes.
 - **A system from before the setting** has no `programs` in its boot archive, and would run
   anything. With the setting on the loader refuses it, and `cosmo-upgrade` before it.
 

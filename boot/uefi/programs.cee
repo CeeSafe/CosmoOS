@@ -42,6 +42,12 @@ extern "C" {
     const LOADER_DATA: u32 = 2;
     @cvalue("EFI_SECURITY_VIOLATION")
     const VIOLATION: u64 = 0x800000000000001A;
+    @cvalue("EFI_NOT_FOUND")
+    const NOT_FOUND: u64 = 0x800000000000000E;
+    @cvalue("EFI_BUFFER_TOO_SMALL")
+    const TOO_LONG: u64 = 0x8000000000000005;
+    @cvalue("EFI_UNSUPPORTED")
+    const UNSUPPORTED: u64 = 0x8000000000000003;
 }
 
 /// EFI_SIMPLE_TEXT_INPUT_PROTOCOL's second word, ReadKeyStroke.
@@ -68,16 +74,26 @@ unsafe fn say(text: StringView) {
     lputs(text.ptr as *CChar);
 }
 
-/// Whether the firmware keeps the setting.
+/// Whether the firmware keeps the setting. One that a running system made, and not this loader, counts for nothing and
+/// goes, as with the floor.
 /// Safety: boot services are up.
 unsafe fn kept(rt: borrow Runtime) -> bool {
+    let variable = borrow mut NAME[0] as *mut u16;
+    let vendor = borrow mut VENDOR as *mut Guid;
     var on: u8 = 0;
     var size: u64 = 1;
+    var how: u32 = 0;
     let st = rt.GetVariable(
-        borrow mut NAME[0] as *mut u16, borrow mut VENDOR as *mut Guid, 0 as *mut u32, borrow mut size as *mut u64,
-        borrow mut on as *mut u8 as *mut void,
+        variable, vendor, borrow mut how as *mut u32, borrow mut size as *mut u64, borrow mut on as *mut u8 as *mut void,
     );
-    return st == 0 && size == 1 && on == 1;
+    if (st == TOO_LONG || st == 0 && (size != 1 || how != KEPT)) {
+        let _ = rt.SetVariable(variable, vendor, 0, 0, 0 as *mut void); // no access at all deletes it
+        return false;
+    }
+    if (st != 0 && st != NOT_FOUND && st != UNSUPPORTED) { // it may be on: a start that runs any is not the answer
+        die("verified boot: whether this machine runs only signed programs could not be read\0".ptr as *CChar, st);
+    }
+    return st != NOT_FOUND && st != UNSUPPORTED;
 }
 
 /// Has the firmware keep it, or forget it.

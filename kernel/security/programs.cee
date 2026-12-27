@@ -21,6 +21,7 @@ extern "C" {
         known: bool;
     }
     struct vnode {
+        lock: mutex;
         guest_maps: u32;
         size: u64;
         pc: pagecache;
@@ -84,6 +85,8 @@ static mut LOCK: mutex = mutex {};
 static mut PLACES: *mut u8 = 0 as *mut u8;
 static mut ROOM: usize = 0;
 static mut COUNT: usize = 0;
+/// One write to /dev/programs at a time, from its bytes to its list's answer: what is signed is what is taken.
+static mut WRITING: mutex = mutex {};
 /// What was refused, for kernel.programs.
 static REFUSED: AtomicU64 = AtomicU64.constant(0);
 
@@ -264,16 +267,15 @@ unsafe fn take(list: Slice<u8>) -> i32 {
 
 // ---- A file ----
 
-/// Whether the file's bytes are in a list; an errno when it cannot be read.
+/// Whether the file's `size` bytes are in a list; an errno when it cannot be read.
 /// Safety: `vn` is a regular file the caller holds, no lock held.
-unsafe fn listed(vn: *mut vnode) -> i32 {
+unsafe fn listed(vn: *mut vnode, size: u64) -> i32 {
     let piece = kmalloc(PIECE + CONTEXT, 0);
     if (piece.isNull()) {
         return -ENOMEM;
     }
     let c = (piece as *mut u8).add(PIECE) as *mut sha512_ctx;
     sha512_init(c);
-    let size = Ptr.toBorrow(vn as *vnode).size;
     var off: u64 = 0;
     var rc = 0;
     while (off < size && rc == 0) {
@@ -303,16 +305,22 @@ unsafe fn checkC(vn: *mut vnode, name: *CChar, seen: *mut u64) -> i32 {
         return 0;
     }
     let v = Ptr.toBorrowMut(vn);
+    // A write counts itself before it is made, and holds the file's lock for both: so the count and the size that are
+    // read under that lock belong together, and whatever is written later changes the count again.
+    let whole = borrow mut v.lock as *mut mutex;
+    mutex_lock(whole);
+    let size = v.size;
     pagecache_lock(vn);
     let changes = v.pc.changes;
     let known = v.pc.known;
     let open = pagecache_map_writes(vn) || v.guest_maps != 0;
     pagecache_unlock(vn);
+    mutex_unlock(whole);
     seen.write(changes);
     if (known || open) {
         return if (known) 0 else -ETXTBSY;
     }
-    let found = listed(vn);
+    let found = listed(vn, size);
     if (found <= 0) {
         if (found == 0) {
             REFUSED.fetchAddWith(1, Ordering.Relaxed);
@@ -396,7 +404,7 @@ unsafe fn closeIt(vn: *mut vnode, f: *mut file) {
 }
 
 /// More of a list, whose end is its signature's: the write that brings that answers for the whole.
-/// Safety: `buf` holds `len` bytes; the vnode's lock keeps writes apart.
+/// Safety: `buf` holds `len` bytes.
 @callback
 unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
     let _ = vn;
@@ -404,6 +412,14 @@ unsafe fn writeIt(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize
     if (!ON) {
         return truncate<i64>(len);
     }
+    mutex_lock(borrow mut WRITING as *mut mutex);
+    let rc = more(f, buf, len);
+    mutex_unlock(borrow mut WRITING as *mut mutex);
+    return rc;
+}
+
+/// Safety: as writeIt; WRITING is held, since a device's writes come beside each other, on one open file too.
+unsafe fn more(f: *mut file, buf: *void, len: usize) -> i64 {
     let length = Ptr.toBorrow(f as *file).priv as *mut usize;
     let text = (length as *mut u8).add(PAGE);
     let had = length.read();
@@ -437,6 +453,7 @@ unsafe fn stateC(known: *mut u64, refused: *mut u64) -> bool {
 @export("programs_init")
 unsafe fn initC() {
     mutex_init(borrow mut LOCK as *mut mutex, "programs\0".ptr as *CChar);
+    mutex_init(borrow mut WRITING as *mut mutex, "programs-write\0".ptr as *CChar);
     if (ramfs_mkchr("/dev/programs\0".ptr as *CChar, 128, borrow OPS as *chrdev_ops, 0 as *mut void, 0 as *mut *mut vnode) != 0) {
         klog(truncate<u32>(KLOG_WARN), "programs: no /dev/programs\0".ptr as *CChar);
     }

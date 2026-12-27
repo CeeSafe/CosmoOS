@@ -226,4 +226,5 @@ that is at most the version it is starting and at most one that a completed boot
 
 `start_programs` clears `CosmoPrograms` only after a Y on the firmware's keyboard that came after its question. While it
 is set, every kernel that starts has `programs=signed` as its command line's first word, and none starts from an archive
-without a list. The variable has no runtime access. Check: `make test-programs`.
+without a list. The variable has no runtime access, and nothing starts when
+it can't be read. Check: `test_start_programs`; `make test-programs`.
