@@ -14,6 +14,8 @@ extern "C" {
         a: [u64; 6];
     }
     struct vnode {
+        @cname("type")
+        kind: u32;
         lock: mutex;
     }
     struct cosmo_stat;
@@ -35,7 +37,9 @@ extern "C" {
     const LX_AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const LX_AT_STATX_SYNC_TYPE: u32 = 0x6000;
     const LX_STATX__RESERVED: u32 = 0x80000000;
+    const VNODE_LNK: u32 = 6;
     const ENOENT: i32 = 2;
+    const EBADF: i32 = 9;
     const ENOMEM: i32 = 12;
     const EFAULT: i32 = 14;
     const EINVAL: i32 = 22;
@@ -49,6 +53,8 @@ extern "C" {
     fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_lstat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_readlink(start: *mut vnode, path: *CChar, buf: *mut CChar, len: usize) -> i32;
+    fn vnode_readlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32;
+    fn lx_named(h: i32) -> *mut vnode;
     fn vfs_symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32;
     fn lx_stat_from_native(st: *cosmo_stat, out: *mut lx_stat);
     fn lx_statx_from_native(st: *cosmo_stat, mask: u32, out: *mut lx_statx);
@@ -126,16 +132,21 @@ unsafe fn readlinkCommon(dirfd: i64, upath: u64, ubuf: u64, wanted: u64) -> i64 
     var path = [0u8; 1024];
     let p = borrow mut path as *mut [u8; 1024] as *mut u8 as *mut CChar;
     var rc = lx_get_path(upath, p);
-    if (rc != 0) {
+    let itself = rc == -ENOENT && path[0] == 0 && dirfd != CWD; // the link that O_PATH named
+    if (rc != 0 && !itself) {
         return rc as i64;
     }
     if (wanted == 0) {
         return -EINVAL as i64;
     }
     let len = if (wanted > VFS_PATH_MAX as u64) VFS_PATH_MAX else truncate<usize>(wanted);
-    var start = 0 as *mut vnode;
-    rc = baseOf(dirfd, p as *CChar, HANDLE_RIGHT_READ, borrow mut start as *mut *mut vnode);
+    var start = if (itself) lx_named(truncate<i32>(dirfd)) else 0 as *mut vnode;
+    rc = if (itself) (if (start.isNull()) -EBADF else if (Ptr.toBorrow(start as *vnode).kind != VNODE_LNK) -ENOENT else 0)
+        else baseOf(dirfd, p as *CChar, HANDLE_RIGHT_READ, borrow mut start as *mut *mut vnode);
     if (rc != 0) {
+        if (!start.isNull()) {
+            vnode_put(start);
+        }
         return rc as i64;
     }
     let buf = kmalloc(len, 0) as *mut CChar;
@@ -143,7 +154,7 @@ unsafe fn readlinkCommon(dirfd: i64, upath: u64, ubuf: u64, wanted: u64) -> i64 
         vnode_put(start);
         return -ENOMEM as i64;
     }
-    rc = vfs_readlink(start, p as *CChar, buf, len);
+    rc = if (itself) vnode_readlink(start, buf, len) else vfs_readlink(start, p as *CChar, buf, len);
     vnode_put(start);
     if (rc > 0 && copy_to_user(ubuf, buf as *void, truncate<usize>(rc)) != 0) {
         rc = -EFAULT;

@@ -69,8 +69,9 @@ unsigned procfs_texts_live(void);
  * And for a thread's own mounts and mountinfo in its directory, and the exe of its own process, which it asks of
  * itself: it was 0x2d0ff9d001552b4a. And for a thread that has
  * ended, whose mounts are none and no longer the machine's: it was 0x81c40ba4fab5f02e, and without the notes of the
- * asks for the machine's the traces are the same. */
-#define PROCFS_DIGEST 0xf00104b6e5f1cae9ull
+ * asks for the machine's the traces are the same.
+ * And for the capabilities in status, and uid_map, gid_map and setgroups: it was 0xf00104b6e5f1cae9. */
+#define PROCFS_DIGEST 0xecbfabbbf41def46ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

@@ -70,7 +70,7 @@ extern "C" {
     fn nsfs_of(vn: *mut vnode, out: *mut u64) -> bool;
     fn vfs_root() -> *mut vnode;
     fn vnode_put(vn: *mut vnode);
-    fn handle_lookup(t: *mut handle_table, h: i32, need: u32) -> *mut kobject;
+    fn lx_object_of(h: i32) -> *mut kobject;
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     @cvalue("PRIV_SYS_ADMIN")
     const PRIV_SYS_ADMIN: u32 = 2;
@@ -288,8 +288,7 @@ unsafe fn unshare(a: *mut syscall_args) -> i64 {
 unsafe fn setns(a: *mut syscall_args) -> i64 {
     let args = Ptr.toBorrow(a as *syscall_args);
     let wanted = truncate<u32>(args.a[1]);
-    let me = Ptr.toBorrowMut(process_current());
-    let obj = handle_lookup(borrow mut me.handles as *mut handle_table, truncate<i32>(args.a[0]), 0);
+    let obj = lx_object_of(truncate<i32>(args.a[0]));
     if (obj.isNull()) {
         return -EBADF as i64;
     }

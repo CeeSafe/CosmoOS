@@ -66,7 +66,7 @@ extern "C" {
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
     fn kmalloc(size: usize, flags: u32) -> *mut void;
     fn kfree(ptr: *mut void);
-    fn handle_get(t: *mut handle_table, h: i32, rightsOut: *mut u32) -> *mut kobject;
+    fn lx_object_of(h: i32) -> *mut kobject;
     fn kobject_io_of(obj: *kobject) -> *kobject_io_type;
     fn kobject_put(obj: *mut kobject);
     fn io_poll(fds: *mut io_pollfd, n: u32, timeoutNs: u64) -> i32;
@@ -82,18 +82,11 @@ const FD_WORDS: usize = 16;
 /// Safety: the dispatcher's: `a` is the call's arguments.
 unsafe fn arg(a: *mut syscall_args, i: usize) -> u64 => Ptr.toBorrow(a as *syscall_args).a[i];
 
-/// Safety: in a process's thread.
-unsafe fn handles() -> *mut handle_table {
-    let p = Ptr.toBorrowMut(process_current());
-    return borrow mut p.handles as *mut handle_table;
-}
-
 /// The object handle `fd` names if it can be polled, referenced; null otherwise.
 ///
 /// Safety: in a process's thread; the caller puts the object.
 unsafe fn pollable(fd: i32) -> *mut kobject {
-    var rights: u32 = 0;
-    let obj = handle_get(handles(), fd, borrow mut rights as *mut u32);
+    let obj = lx_object_of(fd);
     if (obj.isNull()) {
         return obj;
     }

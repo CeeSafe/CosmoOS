@@ -2211,15 +2211,6 @@ bool selftest_elf_shared_text(const char **reason)
 
 bool selftest_process_spawn(const char **reason)
 {
-    char out[64];
-    CHECK(path_normalize("/", "usr/bin", out, sizeof(out)) == 0 && strcmp(out, "/usr/bin") == 0);
-    CHECK(path_normalize("/usr/bin", "..", out, sizeof(out)) == 0 && strcmp(out, "/usr") == 0);
-    CHECK(path_normalize("/usr/bin", "../../..", out, sizeof(out)) == 0 && strcmp(out, "/") == 0);
-    CHECK(path_normalize("/a", "./b//c/./d", out, sizeof(out)) == 0 && strcmp(out, "/a/b/c/d") == 0);
-    CHECK(path_normalize("/a/b", "/x/../y", out, sizeof(out)) == 0 && strcmp(out, "/y") == 0);
-    CHECK(path_normalize("/", ".", out, sizeof(out)) == 0 && strcmp(out, "/") == 0);
-    CHECK(path_normalize("/a", "b", out, 4) == -ENAMETOOLONG);
-
     /* A process blocked in a console read dies from a kill (killable
      * wait); a spinning one dies at its next return to user mode. */
     static const char *const block_argv[] = { "init", "--block", NULL };

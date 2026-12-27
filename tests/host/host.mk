@@ -75,7 +75,7 @@ HOST_NAT_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/nat.c kernel-servic
 	kernel-services/network/cksum.c kernel-services/network/netparse.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_nat.c
 HOST_SOCKET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/inet.c kernel-services/network/socket.c kernel-services/network/socket_floor.c \
-	kernel-services/network/mbuf.c kernel-services/network/netinfo.c \
+	kernel-services/network/mbuf.c kernel-services/network/netinfo.c kernel/process/cred.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_socket.c
 # TCP over the TCP fuzz target's host (tests/fuzz/shim_net.c) and the rest of the stack as the kernel's.
 HOST_TCP_SRCS := $(HOST_COMMON_SRCS) tests/fuzz/shim_net.c kernel-services/network/ether.c kernel-services/network/arp.c \
@@ -120,7 +120,8 @@ HOST_FSCTL_SRCS := $(HOST_COMMON_SRCS) kernel-services/vfs/fsctl.c \
 # The VFS core over a filesystem of the test's own: mount namespaces are the kernel's, the page cache, objects,
 # credentials, processes, devices and waits the test's.
 HOST_VFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/vfs/vfs_dir.c kernel-services/vfs/vfs_vnode.c kernel-services/vfs/vfs_mount.c \
-	kernel-services/vfs/vfs_walk.c kernel-services/vfs/vfs_file.c kernel-services/vfs/mountns.c kernel-services/vfs/bind.c kernel-services/vfs/overlay.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_vfs.c
+	kernel-services/vfs/vfs_walk.c kernel-services/vfs/vfs_file.c kernel-services/vfs/mountns.c kernel-services/vfs/bind.c kernel-services/vfs/overlay.c \
+	kernel/process/cred.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_vfs.c
 # Overlays, over the VFS and ramfs themselves, held against a plain tree.
 HOST_OVERLAY_SRCS := $(filter-out tests/host/test_vfs.c,$(HOST_VFS_SRCS)) kernel-services/vfs/ramfs.c \
 	tests/host/test_overlay.c
@@ -130,7 +131,7 @@ HOST_SPAWN_REQUEST_SRCS := $(HOST_COMMON_SRCS) kernel/syscall/procs.c kernel/cee
 # tables and the vnode cache are the test's.
 HOST_PROCFS_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
-	kernel/core/printf.c \
+	kernel/core/printf.c kernel/process/cred.c \
 	kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_procfs.c
 HOST_INET_SRCS := $(HOST_COMMON_SRCS) kernel-services/network/inet.c kernel/ceesafe/ceesafe_rt_core.c \
 	tests/host/ceesafe_panic.c tests/host/test_inet.c
@@ -166,7 +167,7 @@ HOST_EXT_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/ext/ext.c kernel
 # ISO 9660 volumes, which xorriso and genisoimage made once (iso_images.py).
 HOST_ISO_SRCS := $(HOST_COMMON_SRCS) kernel-services/filesystem/iso/iso.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_iso.c
 HOST_SECCOMP_SRCS := $(HOST_COMMON_SRCS) kernel/syscall/seccomp.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_seccomp.c
-HOST_AUDIT_SRCS := $(HOST_COMMON_SRCS) kernel/process/audit.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_audit.c
+HOST_AUDIT_SRCS := $(HOST_COMMON_SRCS) kernel/process/audit.c kernel/process/cred.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_audit.c
 HOST_CRED_SRCS := $(HOST_COMMON_SRCS) kernel/process/cred.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c tests/host/test_cred.c
 HOST_QUIESCE_SRCS := $(HOST_COMMON_SRCS) tests/host/test_quiesce.c
 HOST_SYNC_SRCS := $(HOST_COMMON_SRCS) kernel/scheduler/wait.c kernel/scheduler/wait_floor.c kernel/ceesafe/ceesafe_rt_core.c tests/host/ceesafe_panic.c kernel/scheduler/completion.c kernel/scheduler/completion_floor.c kernel/scheduler/semaphore.c \

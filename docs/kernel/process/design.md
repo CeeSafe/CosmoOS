@@ -520,7 +520,8 @@ drops `cwd` (P40: a pipe whose writer exited
 delivers EOF before the parent waits, and whoever has learnt of the exit
 finds the locks and ports free; the zombie keeps only identity and
 status). `process_last_thread_gone` (reaper context) does the rest: under the table lock: set EXITED; detach every child under `p->lock`, then for each
-child alone under its own lock hand it to init (`process_set_init`'s
+child alone under its own lock hand it to the nearest process above that asked
+for its descendants' orphans (`subreaper`), or else to init (`process_set_init`'s
 process, if RUNNING and not the exiting process; `parent_pid` becomes
 init's pid) or make it kernel-owned (`parent = NULL`, and an exited
 unreaped child is dropped at once); push the children onto init's list

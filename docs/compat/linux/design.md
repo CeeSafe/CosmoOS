@@ -361,13 +361,31 @@ do no more (the last, a whole `fsync`).
   `SCHED_IDLE` are accepted at priority 0 and read back as `SCHED_OTHER`; a
   real-time policy is `-EPERM`, what Linux answers a process without the
   privilege, and programs go on without it.
-- **Capabilities.** The kernel has six privileges
-  (`docs/kernel/security/design.md`), and each stands for a set of Linux's
-  capabilities, whole. `capget` shows the sets of the privileges a process
-  has. `capset` refuses one it has not (`-EPERM`), and gives up for good every
-  privilege of which no capability stays permitted; one that keeps a part
-  keeps the whole, and `capget` says so. The process's threads share them,
-  where Linux has a set for each thread.
+- **Capabilities.** The kernel has six privileges, each made of Linux's
+  capabilities (`docs/kernel/security/design.md` §1). `capget` shows what is
+  left of them, `capset` gives up the rest for good and refuses one that is
+  not there (`-EPERM`). `PR_CAPBSET_DROP` keeps one from the next program
+  that the process starts. There is no inheritable or ambient set, and
+  `PR_SET_KEEPCAPS` says yes and changes nothing: no id but 0 holds any. The
+  process's threads share the sets, where Linux has them for each thread.
+- **`O_PATH`** names a file without opening it: only the way to it has to be
+  allowed, and a link itself is named with `O_NOFOLLOW`. The descriptor is
+  taken where a call wants a file and not its content: as the directory of
+  an `*at` call, by `fstat`, by the calls with `AT_EMPTY_PATH`, by
+  `readlinkat` with an empty path, by `execveat`, and through
+  `/proc/self/fd`. Every other call says `-EBADF`, `ioctl` and `epoll_ctl`
+  among them, and `poll` says `POLLNVAL` (`lx_object_of`): a driver, or a
+  FIFO, knows an open file by what its open left with it, and nobody asked
+  whether the caller may open this one. A pipe has no node that could be named,
+  so `/proc/self/fd/N` of one with `O_PATH` is `-ENXIO`, where Linux names it.
+- **`execveat`** runs the program that a path names from a directory, or an
+  open or named file itself. A script's interpreter is given `/dev/fd/N`; one
+  behind a descriptor that `exec` closes is `-ENOENT`, as on Linux.
+- **Orphans.** `PR_SET_CHILD_SUBREAPER` makes a process the one that takes in
+  its descendants' orphans, within its domain, in place of init.
+  `PR_SET_PDEATHSIG` has a signal sent when the parent process ends (on
+  Linux, when the thread that made it does), until the effective ids change.
+  Neither passes to a child.
 - **Swap** (`lxswap.cee`, [memory design](../../kernel/memory/design.md) §10):
   `swapon` and `swapoff` take a disk or a partition by its name in `/dev`, as
   `mount` does. A file is `-EINVAL`: the filesystem gives every write a new
@@ -419,9 +437,9 @@ not. Another process's `/proc/<pid>/fd` is walked as text only.
 ### A directory that is only passed through (`O_PATH`)
 
 A program that follows no symbolic link opens each directory on the way by
-itself, with `O_PATH` or musl's `O_SEARCH`, which is the same bit. With
-`O_DIRECTORY`, `openFlags` makes it `COSMO_O_PATH`, a flag of the kernel's own
-that the native `open` refuses. Then, as on Linux:
+itself, with `O_PATH` or musl's `O_SEARCH`, which is the same bit.
+`openFlags` makes it `COSMO_O_PATH`, a flag of the kernel's own that the native
+`open` refuses. Then, as on Linux:
 
 - Opening one asks for no permission on the directory itself, only for search
   on those before it. What goes through it is checked there.
@@ -434,9 +452,8 @@ that the native `open` refuses. Then, as on Linux:
 - What else is asked with it does not count, `O_CREAT` and the access mode
   among them. inotify does not tell of it.
 
-Without `O_DIRECTORY`, `O_PATH` is `-EINVAL`, as every unknown flag is: a
-descriptor of a file, a device or a link that is not opened has no form here.
-`fchownat` with `AT_EMPTY_PATH` is `-EBADF` for one, where Linux takes it.
+Without `O_DIRECTORY` it names a file, a device or a link in the same way
+("**`O_PATH`**" above).
 
 ### Interface ioctls (`netioctl.cee`; shell completeness S1)
 

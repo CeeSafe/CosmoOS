@@ -32,6 +32,8 @@ extern "C" {
     const EPERM: i32 = 1;
     const EINVAL: i32 = 22;
     const PRIV_PROC: u32 = 8;
+    @cvalue("CRED_CAP(24)")
+    const CAP_SYS_RESOURCE: u32 = 0x80000018;
     const HANDLE_TABLE_MAX: u64 = 65536;
     const COSMO_RLIM_INFINITY: u64 = 0xFFFFFFFFFFFFFFFF;
     const COSMO_RLIMIT_AS: u32 = 0;
@@ -136,7 +138,7 @@ unsafe fn setFiles(limit: u64, most: u64) -> i32 {
     let p = Ptr.toBorrowMut(process_current());
     let lock = borrow mut p.lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    let allowed = most <= p.rlim.nofile_max || cred_has(borrow p.cred as *credentials, PRIV_PROC);
+    let allowed = most <= p.rlim.nofile_max || cred_has(borrow p.cred as *credentials, CAP_SYS_RESOURCE);
     if (allowed) {
         p.rlim.v[COSMO_RLIMIT_NOFILE as usize] = limit;
         p.rlim.nofile_max = most;
@@ -160,7 +162,7 @@ unsafe fn set(resource: u32, value: u64) -> i32 {
     let p = Ptr.toBorrowMut(process_current());
     let lock = borrow mut p.lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    let allowed = value <= p.rlim.v[resource as usize] || cred_has(borrow p.cred as *credentials, PRIV_PROC);
+    let allowed = value <= p.rlim.v[resource as usize] || cred_has(borrow p.cred as *credentials, CAP_SYS_RESOURCE);
     if (allowed) {
         p.rlim.v[resource as usize] = value;
     }

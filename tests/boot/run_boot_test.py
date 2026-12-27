@@ -758,6 +758,13 @@ LINUXTEST_MARKERS = [
     r"^lxnet: wall ok$",
     r"^lxnet: refused ok$",
     r"^lxnet: ok$",
+    # lxpriv: capabilities one by one, O_PATH, execveat and orphans.
+    r"^lxpriv: parts ok$",
+    r"^lxpriv: bound ok$",
+    r"^lxpriv: named ok$",
+    r"^lxpriv: run ok$",
+    r"^lxpriv: orphans ok$",
+    r"^lxpriv: ok$",
 ]
 if USBCD:
     LINUXTEST_MARKERS += [r"^lxext: drive ok$"]

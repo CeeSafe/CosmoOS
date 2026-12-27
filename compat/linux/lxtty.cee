@@ -79,7 +79,7 @@ extern "C" {
     fn process_current() -> *mut process;
     fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
     fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
-    fn handle_lookup(t: *mut handle_table, h: i32, rightsNeeded: u32) -> *mut kobject;
+    fn lx_object_of(h: i32) -> *mut kobject;
     fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
     fn kobject_set_nonblock(obj: *mut kobject, on: i32) -> i32;
     fn kobject_put(obj: *mut kobject);
@@ -321,7 +321,7 @@ unsafe fn descriptorRequest(t: *mut handle_table, h: i32, obj: *mut kobject, req
 unsafe fn ioctl(a: *mut syscall_args) -> i64 {
     let req = truncate<u32>(arg(a, 1));
     let p = Ptr.toBorrowMut(process_current());
-    let obj = handle_lookup(borrow mut p.handles as *mut handle_table, truncate<i32>(arg(a, 0)), 0);
+    let obj = lx_object_of(truncate<i32>(arg(a, 0)));
     if (obj.isNull()) {
         return -EBADF as i64;
     }

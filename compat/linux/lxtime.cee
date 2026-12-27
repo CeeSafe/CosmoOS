@@ -82,7 +82,10 @@ extern "C" {
     const LX_PRIO_PGRP: u32 = 1;
     const LX_PRIO_USER: u32 = 2;
     const LX_USER_HZ: u64 = 100;
-    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("CRED_CAP(22)")
+    const CAP_SYS_BOOT: u32 = 0x80000016;
+    @cvalue("CRED_CAP(25)")
+    const CAP_SYS_TIME: u32 = 0x80000019;
     const EPERM: i32 = 1;
     const ESRCH: i32 = 3;
     const EINTR: i32 = 4;
@@ -309,7 +312,7 @@ unsafe fn time(a: *mut syscall_args) -> i64 {
 /// Whether the caller may set the clock.
 ///
 /// Safety: in a process's thread.
-unsafe fn maySetClock() -> bool => cred_use(PRIV_SYS_ADMIN, "set the clock\0".ptr as *CChar, 0 as *CChar);
+unsafe fn maySetClock() -> bool => cred_use(CAP_SYS_TIME, "set the clock\0".ptr as *CChar, 0 as *CChar);
 
 /// Linux's order: the value's validity (-EINVAL), then the privilege (-EPERM; PRIV_SYS_ADMIN, which sets the clock in
 /// place of Linux's CAP_SYS_TIME). A wall time before 1970 is refused, as Linux's timespec64_valid_settod does. `ts`
@@ -391,7 +394,7 @@ const LX_REBOOT_CMD_RESTART2: u32 = 0xa1b2c3d4;
 /// Safety: the dispatcher's.
 @export("lx_reboot")
 unsafe fn reboot(a: *mut syscall_args) -> i64 {
-    if (!cred_use(PRIV_SYS_ADMIN, "reboot\0".ptr as *CChar, 0 as *CChar)) {
+    if (!cred_use(CAP_SYS_BOOT, "reboot\0".ptr as *CChar, 0 as *CChar)) {
         return -EPERM as i64;
     }
     let m1 = argU32(a, 0);

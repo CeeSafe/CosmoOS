@@ -59,7 +59,9 @@ off one.
 letter of `stat` and its word: `R (running)`, `S (sleeping)`, `T
 (stopped)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Uid` and `Gid` (real,
 effective, saved, filesystem: the effective again), `VmSize` and `VmRSS`
-in kB (absent once the space is gone), `Threads`; then this kernel's own:
+in kB (absent once the space is gone), `Threads`, and `CapInh`, `CapPrm`,
+`CapEff`, `CapBnd` and `CapAmb` in 16 hexadecimal digits (the first and
+the last are 0); then this kernel's own:
 `Privs` (roadmap M5: the privileges by name, `mount sys_admin net proc
 cred device` or a subset, `none` when there are none), `Domain`,
 `Syscalls`, `Cpu_ns`. Until shell completeness S3 the lines were
@@ -67,6 +69,8 @@ lower-case `key: value` (`name`, `pid`, `state: running` ...); `priv`
 reads `Privs:`. No file renders a
 kernel address (an open handle that is not a file or a terminal is named
 by its kind alone).
+`uid_map` and `gid_map` say that every id is itself, and `setgroups`
+`allow`: there is one user namespace.
 `limits` names `as`, `mem`, `nofile`, `nproc`, `vmem` and `nice`, with
 `unlimited` for `COSMO_RLIM_INFINITY`.
 

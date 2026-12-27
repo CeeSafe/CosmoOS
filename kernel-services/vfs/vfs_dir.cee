@@ -72,6 +72,7 @@ extern "C" {
     fn strnlen(s: *CChar, max: usize) -> usize;
     fn mutex_lock_nested(m: *mut mutex, subclass: u32);
     fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
     fn vnode_stat(vn: *mut vnode, st: *mut cosmo_stat);
@@ -119,7 +120,8 @@ extern "C" {
     const VNODE_LNK: u32 = 6;
     const VFS_MAY_EXEC: u32 = 1;
     const VFS_MAY_WRITE: u32 = 2;
-    const PRIV_SYS_ADMIN: u32 = 2;
+    @cvalue("CRED_CAP(3)")
+    const CAP_FOWNER: u32 = 0x80000003;
     const VNODE_FIFO: u32 = 4;
     const EXDEV: i32 = 18;
     const EMLINK: i32 = 31;
@@ -185,7 +187,7 @@ unsafe fn stickyDenies(dir: *mut vnode, entry: *mut vnode) -> bool {
         return false;
     }
     let c = Ptr.toBorrow(cred_current());
-    let admin = (c.privs & PRIV_SYS_ADMIN) == PRIV_SYS_ADMIN && c.euid == 0;
+    let admin = cred_has(cred_current(), CAP_FOWNER);
     return !admin && c.euid != Ptr.toBorrow(vnode_real(entry) as *vnode).uid && c.euid != Ptr.toBorrow(dir as *vnode).uid;
 }
 
@@ -851,16 +853,23 @@ unsafe fn readlink(start: *mut vnode, path: *CChar, buf: *mut CChar, len: usize)
     if (rc != 0) {
         return rc;
     }
+    rc = readlinkOf(vn, buf, len);
+    vnode_put(vn);
+    return rc;
+}
+
+/// The text of the link `vn`, not terminated: how much, or -EINVAL, what POSIX says of a name that is not a link.
+/// Safety: `vn` is live, its lock not held; `buf` holds `len` bytes.
+@export("vnode_readlink")
+unsafe fn readlinkOf(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     let link = vnode_real(vn);
     let ops = opsOf(link);
     if (kindOf(link) != VNODE_LNK || Ptr.toBorrow(ops).readlink.isNull()) {
-        vnode_put(vn);
-        return -EINVAL; // what POSIX says of a name that is not a link
+        return -EINVAL;
     }
     mutex_lock(lockOf(link));
-    rc = Ptr.toBorrow(ops).readlink(link, buf, len);
+    let rc = Ptr.toBorrow(ops).readlink(link, buf, len);
     mutex_unlock(lockOf(link));
-    vnode_put(vn);
     return rc;
 }
 

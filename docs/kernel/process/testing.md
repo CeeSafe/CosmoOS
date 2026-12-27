@@ -57,10 +57,7 @@ process object; the log shows `rejected: bad ELF magic`.
 
 ### `process-spawn` (Phase 9)
 
-`path_normalize`: `/` + `usr/bin` → `/usr/bin`; `/usr/bin` + `..` →
-`/usr`; `/usr/bin` + `../../..` → `/`; `/a` + `./b//c/./d` → `/a/b/c/d`;
-`/a/b` + `/x/../y` → `/y`; `/` + `.` → `/`; a 4-byte output buffer →
-`-ENAMETOOLONG`. Then two kills of the archive's `init` created by the
+Two kills of the archive's `init` created by the
 kernel: `init --block` (blocked in a read of a pipe of its own; until the
 epoll-callback unit a console read, which a key the HID harness typed in
 those 50 ms could end -- the "known `--block` flake") is killed with

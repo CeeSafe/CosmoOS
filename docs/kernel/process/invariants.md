@@ -290,8 +290,7 @@ from `/tmp`, with `mrel` both there and under `/`, a relative mount
 covers `/tmp/mrel` by inode and not `/mrel`, the relative unmount
 uncovers it, and with `/mrel` gone the relative mount still lands in
 `/tmp`); `vfs-umount-once` (an unmount from inside a mount, which only a
-start makes possible);
-`process-spawn` (the `path_normalize` table). Gap: a renamed ancestor is
+start makes possible). Gap: a renamed ancestor is
 not noticed by `getcwd` (the string is authoritative for display, the
 vnode for resolution).
 

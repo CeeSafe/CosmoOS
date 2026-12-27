@@ -77,6 +77,7 @@ extern "C" {
         egid: u32;
         sgid: u32;
         privs: u32;
+        caps_unbound: u64;
     }
     struct rlimits {
         v: [u64; 6];
@@ -157,6 +158,7 @@ extern "C" {
     /// cgroup.cee: the path of group `id` for a namespace that starts at `root`, with a zero: its length, or 0.
     fn cgroup_path(id: u32, root: u32, out: *mut u8, room: usize) -> usize;
     fn cred_current() -> *credentials;
+    fn cred_caps(c: *credentials) -> u64;
     fn cred_has(c: *credentials, privilege: u32) -> bool;
     fn process_list_visible(out: *mut u32, max: u32) -> u32;
     fn process_last_pid() -> u32;
@@ -403,6 +405,9 @@ const PROC_CPUINFO: u32 = 21;
 const PROC_MAPS: u32 = 22;
 const PROC_SMAPS: u32 = 60;
 const PROC_CGROUP: u32 = 61;
+const PROC_UID_MAP: u32 = 62;
+const PROC_GID_MAP: u32 = 63;
+const PROC_SETGROUPS: u32 = 64;
 const PROC_STATM: u32 = 23;
 const PROC_COMM: u32 = 24;
 const PROC_PID_MOUNTS: u32 = 25;
@@ -619,6 +624,10 @@ unsafe fn newVnode(mnt: *mut mount, ino: u64, kind: u32, mode: u32, ops: u32) ->
     return vn;
 }
 
+const ALL_CAPS: u64 = 0x1FFFFFFFFFF; // Linux's 41
+const CAP_NAMES: [StringView; 5] = [
+    "\nCapInh:\t", "\nCapPrm:\t", "\nCapEff:\t", "\nCapBnd:\t", "\nCapAmb:\t",
+];
 const PRIV_NAMES: [StringView; 6] = ["mount", "sys_admin", "net", "proc", "cred", "device"];
 
 /// The privileges by name (roadmap M5), "none" when there are none.
@@ -897,6 +906,12 @@ unsafe fn renderStatus(p: *mut process, whom: borrow Subject, th: borrow Threads
         var w = TextWriter.create(mut out[at(used, out.length)..]);
         w.text("Threads:\t");
         w.decimal(th.count as u64);
+        let caps = cred_caps(c as *credentials);
+        let sets: [u64; 5] = [0, caps, if (c.euid == 0) caps else 0, ALL_CAPS & ~c.caps_unbound, 0];
+        for (i in 0..sets.length) {
+            w.text(CAP_NAMES[i]);
+            w.hex(sets[i], 16);
+        }
         w.text("\nPrivs:\t");
         w.bytes(untilZero(privs[..]));
         w.text("\nDomain:\t");
@@ -1400,6 +1415,12 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
             else if (stat) renderPidStat(p, borrow whom, borrow th, mut out) else renderComm(borrow whom, mut out);
         process_put(p);
         return n;
+    }
+    if (kind == PROC_UID_MAP || kind == PROC_GID_MAP || kind == PROC_SETGROUPS) {
+        process_put(p);
+        var w = TextWriter.create(mut out); // every process is in the one user namespace there is
+        w.text(if (kind == PROC_SETGROUPS) "allow\n" else "         0          0 4294967295\n");
+        return result(w.wanted());
     }
     let len = if (kind == PROC_CMDLINE) renderCmdline(p, mut out)
         else if (kind == PROC_STATM) renderStatm(p, mut out)
@@ -2277,6 +2298,15 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
     if (equals(s, "cgroup")) {
         return procFile(mnt, pid, 0, PROC_CGROUP, out);
     }
+    if (equals(s, "uid_map")) {
+        return procFile(mnt, pid, 0, PROC_UID_MAP, out);
+    }
+    if (equals(s, "gid_map")) {
+        return procFile(mnt, pid, 0, PROC_GID_MAP, out);
+    }
+    if (equals(s, "setgroups")) {
+        return procFile(mnt, pid, 0, PROC_SETGROUPS, out);
+    }
     if (equals(s, "comm")) {
         return procFile(mnt, pid, 0, PROC_COMM, out);
     }
@@ -2295,18 +2325,19 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
     return -ENOENT; // a file appears here only when somebody adds one (P2)
 }
 
-const PID_FILES: [StringView; 20] = [
+const PID_FILES: [StringView; 23] = [
     "status", "limits", "fd", "stat", "cmdline", "environ", "cwd", "exe", "root", "maps", "smaps", "statm", "cgroup", "comm",
-    "mounts", "auxv", "mem", "mountinfo", "ns", "task", // the last is no thread's
+    "mounts", "auxv", "mem", "mountinfo", "uid_map", "gid_map", "setgroups", "ns", "task", // the last is no thread's
 ];
-const PID_KINDS: [u32; 20] = [
+const PID_KINDS: [u32; 23] = [
     PROC_STATUS, PROC_LIMITS, PROC_FD_DIR, PROC_PID_STAT, PROC_CMDLINE, PROC_ENVIRON, PROC_CWD, PROC_EXE, PROC_ROOT_LINK,
     PROC_MAPS, PROC_SMAPS, PROC_STATM, PROC_CGROUP, PROC_COMM, PROC_PID_MOUNTS, PROC_AUXV,
-    PROC_MEM, PROC_MOUNTINFO, PROC_NS_DIR, PROC_TASK_DIR,
+    PROC_MEM, PROC_MOUNTINFO, PROC_UID_MAP, PROC_GID_MAP, PROC_SETGROUPS, PROC_NS_DIR, PROC_TASK_DIR,
 ];
-const PID_TYPES: [u32; 20] = [
+const PID_TYPES: [u32; 23] = [
     VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_LNK, VNODE_LNK, VNODE_LNK, VNODE_REG,
-    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_DIR, VNODE_DIR,
+    VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG, VNODE_REG,
+    VNODE_DIR, VNODE_DIR,
 ];
 
 /// A name of this file's own, zero-terminated, for the reader.

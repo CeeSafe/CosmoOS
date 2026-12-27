@@ -937,6 +937,7 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     }
     if (attr)
         cred_drop(&p->cred, attr->priv_drop);   /* COSMO_SPAWN_DROPPRIV: privileges only shrink */
+    cred_exec(&p->cred);
     rlimits_apply_files(&p->handles, &p->rlim);
     p->log_tokens = LOG_BUCKET;
     p->log_refill_ns = clock_now_ns();
@@ -1368,6 +1369,7 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     struct vm_space *old = p->space;
     arch_irq_state_t is = spin_lock_irqsave(&p->lock);
     __atomic_store_n(&p->space, ib->space, __ATOMIC_RELEASE);
+    cred_exec(&p->cred);
     vm_space_switch(this_cpu()->cur_space, ib->space);
     this_cpu()->cur_space = ib->space;
     spin_unlock_irqrestore(&p->lock, is);
@@ -1692,14 +1694,39 @@ static struct process *find_locked(pid_t pid)
     return NULL;
 }
 
-/* Table lock held: `except`'s init, if it is alive and not `except` itself. */
+/* Table lock held: who takes in `except`'s orphans: the nearest process above it that asked to, or its init, if that is
+ * alive and not `except` itself. */
 static struct process *find_init_locked(struct process *except)
 {
+    for (struct process *up = except->parent; up && up->domain == except->domain; up = up->parent)
+        if (up->subreaper && up->state == PROCESS_RUNNING)
+            return up;
     pid_t first = domain_init(except->domain);   /* its domain's, where that has one */
     struct process *q = first ? find_locked(first) : g_init;
     if (q && q != except && q->state == PROCESS_RUNNING)
         return q;
     return NULL;
+}
+
+/* The signals that processes asked for when their parent ends, to those marked for it. */
+static void orphans_tell(void)
+{
+    struct process *p, *told;
+    do {
+        told = NULL;
+        arch_irq_state_t s = spin_lock_irqsave(&g_process_table_lock);
+        list_for_each_entry(p, &g_processes, all_link)
+            if (p->orphan_told) {
+                p->orphan_told = false;
+                process_get(told = p);
+                break;
+            }
+        spin_unlock_irqrestore(&g_process_table_lock, s);
+        if (told) {
+            signal_send(told, told->orphan_signal, NULL);   /* as any other: it may have a handler for it */
+            process_put(told);
+        }
+    } while (told);
 }
 
 /* Reaper context, once every thread of `p` is gone. Children are handed to init or to the kernel; `p` becomes a
@@ -1734,11 +1761,14 @@ void process_last_thread_gone(struct process *p)
     }
     spin_unlock_irqrestore(&p->lock, s);
 
+    bool any_told = false;
     list_for_each_entry_safe(c, tmp, &orphans, sibling) {
         arch_irq_state_t cs = spin_lock_irqsave(&c->lock);
         process_put(c->parent);   /* was p; p is alive (thread and table refs) */
         c->parent = NULL;
         bool zombie = c->state == PROCESS_EXITED && !c->reaped;
+        c->orphan_told = c->orphan_signal != 0 && c->state == PROCESS_RUNNING;
+        any_told |= c->orphan_told;
         if (init) {
             process_get(init);
             c->parent = init;
@@ -1775,6 +1805,8 @@ void process_last_thread_gone(struct process *p)
 
     if (init)
         waitqueue_wake_all(&init->child_wq);
+    if (any_told)
+        orphans_tell();
     list_for_each_entry_safe(c, tmp, &to_drop, sibling) {
         list_remove(&c->sibling);
         list_init(&c->sibling);
@@ -1957,53 +1989,6 @@ void process_return_to_user(struct arch_trap_frame *frame)
 }
 
 /*
- * Join `rel` to `base` (absolute, normalised) resolving "." and "..",
- * into `out` (size n). Returns 0 or -ENAMETOOLONG.
- */
-int path_normalize(const char *base, const char *rel, char *out, size_t n)
-{
-    size_t len = 0;
-    if (rel[0] != '/') {
-        len = strlen(base);
-        if (len >= n)
-            return -ENAMETOOLONG;
-        memcpy(out, base, len);
-        while (len > 0 && out[len - 1] == '/')
-            len--;   /* the root becomes empty; components add their slash */
-    }
-    const char *s = rel;
-    while (*s) {
-        while (*s == '/')
-            s++;
-        const char *e = s;
-        while (*e && *e != '/')
-            e++;
-        size_t cl = (size_t)(e - s);
-        if (cl == 0)
-            break;
-        if (cl == 1 && s[0] == '.') {
-            /* nothing */
-        } else if (cl == 2 && s[0] == '.' && s[1] == '.') {
-            while (len > 0 && out[len - 1] != '/')
-                len--;
-            if (len > 0)
-                len--;   /* drop the slash before the component */
-        } else {
-            if (len + 1 + cl >= n)
-                return -ENAMETOOLONG;
-            out[len++] = '/';
-            memcpy(out + len, s, cl);
-            len += cl;
-        }
-        s = e;
-    }
-    if (len == 0)
-        out[len++] = '/';
-    out[len] = '\0';
-    return 0;
-}
-
-/*
  * Whether the caller may see this process at all. One function, because
  * procinfo, /proc's lookup and /proc's listing must agree: a rule
  * written out three times is a rule that will differ in one of them,
@@ -2025,7 +2010,7 @@ bool process_visible_to_current(const struct process *p)
 {
     const struct process *self = process_current();
     const struct credentials *viewer = cred_current();
-    return visible_to(p, viewer, self ? self->domain : 0, cred_has(viewer, PRIV_PROC));
+    return visible_to(p, viewer, self ? self->domain : 0, cred_has(viewer, CRED_CAP(5)));
 }
 
 /*
@@ -2038,7 +2023,7 @@ unsigned process_list_visible(pid_t *out, unsigned max)
     const struct process *self = process_current();
     const struct credentials *viewer = cred_current();
     uint32_t domain = self ? self->domain : 0;
-    bool all = cred_has(viewer, PRIV_PROC);
+    bool all = cred_has(viewer, CRED_CAP(5));
     unsigned total = 0;
     arch_irq_state_t ts = spin_lock_irqsave(&g_process_table_lock);
     struct process *p;
@@ -2056,7 +2041,7 @@ unsigned process_list_visible(pid_t *out, unsigned max)
 unsigned process_info(struct cosmo_procinfo *buf, unsigned count, const struct credentials *viewer)
 {
     unsigned total = 0;
-    bool all = cred_has(viewer, PRIV_PROC);
+    bool all = cred_has(viewer, CRED_CAP(5));
     struct process *self = process_current();
     uint32_t domain = self ? self->domain : 0;
     arch_irq_state_t ts = spin_lock_irqsave(&g_process_table_lock);
@@ -2141,8 +2126,7 @@ int32_t process_nice_get(struct process *p)
 }
 
 /* sys_log for a process without PRIV_SYS_ADMIN: a token bucket of
- * LOG_BUCKET lines refilling at LOG_RATE_PER_S. Returns false when the
- * caller must wait. */
+ * LOG_BUCKET lines refilling at LOG_RATE_PER_S. Returns false when the caller must wait. */
 bool process_log_permitted(void)
 {
     struct process *p = process_current();
@@ -2162,17 +2146,18 @@ bool process_log_permitted(void)
     return ok;
 }
 
-/* setres{u,g}id for the calling process (system calls). Threads exist
- * now, so there can be several writers as well as readers on other CPUs:
- * the lock -- which was taken for that day -- is what keeps the update
- * atomic. */
+/* setres{u,g}id for the calling process (system calls). Threads exist now, so there can be several writers as well as
+ * readers on other CPUs: the lock -- which was taken for that day -- is what keeps the update atomic. */
 /* A change of the effective uid or gid clears the dumpable flag, as Linux's commit_creds does (with suid_dumpable 0):
  * what the process held under its old ids -- its exec-time environment above all -- must not become readable by its
- * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. */
+ * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. Nor is it
+ * told any more that its parent ends (PR_SET_PDEATHSIG): that was asked for by who it was. */
 static void ids_changed_locked(struct process *p, uint32_t old_euid, uint32_t old_egid)
 {
-    if (p->cred.euid != old_euid || p->cred.egid != old_egid)
-        __atomic_store_n(&p->dumpable, 0, __ATOMIC_RELAXED);
+    if (p->cred.euid == old_euid && p->cred.egid == old_egid)
+        return;
+    __atomic_store_n(&p->dumpable, 0, __ATOMIC_RELAXED);
+    p->orphan_signal = 0;
 }
 
 int process_setresuid(int64_t ruid, int64_t euid, int64_t suid)

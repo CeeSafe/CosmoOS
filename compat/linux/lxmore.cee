@@ -22,10 +22,8 @@ extern "C" {
     struct handle_table;
     struct vm_space;
     struct credentials {
-        ruid: u32;
         euid: u32;
-        suid: u32;
-        privs: u32;
+        caps_unbound: u64;
     }
     struct thread;
     struct process {
@@ -36,15 +34,11 @@ extern "C" {
         lock: spinlock_t;
         /// personality's ADDR_NO_RANDOMIZE: exec draws no addresses.
         fixed_layout: u8;
+        subreaper: u8;
+        orphan_signal: u8;
     }
 
     const HANDLE_FLAG_CLOEXEC: u32 = 1;
-    const PRIV_MOUNT: u32 = 1;
-    const PRIV_SYS_ADMIN: u32 = 2;
-    const PRIV_NET: u32 = 4;
-    const PRIV_PROC: u32 = 8;
-    const PRIV_CRED: u32 = 16;
-    const PRIV_DEVICE: u32 = 32;
     const EPERM: i32 = 1;
     const ESRCH: i32 = 3;
     const ENOMEM: i32 = 12;
@@ -60,6 +54,9 @@ extern "C" {
     fn handle_close(t: *mut handle_table, h: i32) -> i32;
     fn handle_table_slots(t: *mut handle_table) -> i32;
     fn handle_set_flags(t: *mut handle_table, h: i32, flags: u32) -> i32;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn cred_caps(c: *credentials) -> u64;
+    fn cred_capset(c: *mut credentials, caps: u64) -> i32;
     fn raw_cpu_id() -> u32;
     fn page_align_up(x: u64) -> u64;
     fn is_page_aligned(x: u64) -> bool;
@@ -69,6 +66,7 @@ extern "C" {
 
 // The calls named by number here and written in their own files.
 extern "C" {
+    fn lx_execveat(a: *mut syscall_args) -> i64;
     fn lx_flock(a: *mut syscall_args) -> i64;
     fn lx_clock_getres(a: *mut syscall_args) -> i64;
     fn lx_adjtimex(a: *mut syscall_args) -> i64;
@@ -238,36 +236,11 @@ unsafe fn lockRange(a: *mut syscall_args, flags: u32, on: bool) -> i64 {
 
 // --- capabilities ---
 //
-// Privileges here are six bits (kernel/cred.h). Each stands for the Linux capabilities below, whole: a process that
-// keeps any of a privilege's capabilities keeps the privilege, and capget then shows all of them, so what it reads
-// back is what it has.
+// What they stand for here, and which are kept, is kernel/process/cred.cee's ("Parts").
 
 const CAP_V1: u32 = 0x19980330;
 const CAP_V2: u32 = 0x20071026;
 const CAP_V3: u32 = 0x20080522;
-
-fn capsOf(privs: u32) -> u64 {
-    var c: u64 = 0;
-    if ((privs & PRIV_SYS_ADMIN) != 0) {
-        c |= 0x1FFFE70021F; // 0-4 and 9 (files), 20-22 (SYS_PACCT, SYS_ADMIN, SYS_BOOT), and 25 on
-    }
-    if ((privs & PRIV_MOUNT) != 0) {
-        c |= (1 << 18) | (1 << 21); // SYS_CHROOT, SYS_ADMIN
-    }
-    if ((privs & PRIV_NET) != 0) {
-        c |= (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13); // NET_BIND_SERVICE, _BROADCAST, _ADMIN, _RAW
-    }
-    if ((privs & PRIV_PROC) != 0) {
-        c |= (1 << 5) | (1 << 14) | (1 << 15) | (1 << 19) | (1 << 23) | (1 << 24); // KILL, IPC_*, PTRACE, NICE, RESOURCE
-    }
-    if ((privs & PRIV_CRED) != 0) {
-        c |= (1 << 6) | (1 << 7) | (1 << 8); // SETGID, SETUID, SETPCAP
-    }
-    if ((privs & PRIV_DEVICE) != 0) {
-        c |= (1 << 16) | (1 << 17); // SYS_MODULE, SYS_RAWIO
-    }
-    return c;
-}
 
 /// How many 32-bit halves a header's version has, or 0 for a version Linux does not know either.
 fn halves(version: u32) -> usize => if (version == CAP_V1) 1 else if (version == CAP_V2 || version == CAP_V3) 2 else 0;
@@ -315,9 +288,8 @@ unsafe fn capget(a: *mut syscall_args) -> i64 {
     let proc = Ptr.toBorrowMut(p);
     let lock = borrow mut proc.lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    let c = borrow proc.cred;
-    let permitted = if (c.ruid == 0 || c.euid == 0 || c.suid == 0) capsOf(c.privs) else 0;
-    let effective = if (c.euid == 0) permitted else 0;
+    let permitted = cred_caps(borrow proc.cred as *credentials);
+    let effective = if (proc.cred.euid == 0) permitted else 0;
     spin_unlock_irqrestore(lock, s);
     if (!other.isNull()) {
         process_put(other);
@@ -330,8 +302,8 @@ unsafe fn capget(a: *mut syscall_args) -> i64 {
     return if (copy_to_user(arg(a, 1), borrow mut data as *mut [u32; 6] as *void, n * 12) != 0) -EFAULT as i64 else 0;
 }
 
-/// capset, on the caller alone: a set it does not have is refused, and a privilege none of whose capabilities stay
-/// permitted is given up for good.
+/// capset, on the caller alone: a set it does not have is refused, and what does not stay permitted is given up for
+/// good.
 /// Safety: the dispatcher's.
 unsafe fn capset(a: *mut syscall_args) -> i64 {
     var head = [0u32; 2];
@@ -355,22 +327,68 @@ unsafe fn capset(a: *mut syscall_args) -> i64 {
     let proc = Ptr.toBorrowMut(p);
     let lock = borrow mut proc.lock as *mut spinlock_t;
     let s = spin_lock_irqsave(lock);
-    let had = proc.cred.privs;
-    let caps = if (proc.cred.ruid == 0 || proc.cred.euid == 0 || proc.cred.suid == 0) capsOf(had) else 0;
-    let ok = (permitted & ~caps) == 0 && (effective & ~permitted) == 0;
-    if (ok) {
-        var bit: u32 = 1;
-        var keep: u32 = 0;
-        while (bit <= PRIV_DEVICE) {
-            if ((had & bit) != 0 && (capsOf(bit) & permitted) != 0) {
-                keep |= bit;
-            }
-            bit = bit << 1;
-        }
-        proc.cred.privs = keep;
-    }
+    let rc = if ((effective & ~permitted) != 0) -EPERM else cred_capset(borrow mut proc.cred as *mut credentials, permitted);
     spin_unlock_irqrestore(lock, s);
-    return if (ok) 0 else -EPERM as i64;
+    return rc as i64;
+}
+
+const PR_SET_PDEATHSIG: u32 = 1;
+const PR_GET_PDEATHSIG: u32 = 2;
+const PR_GET_KEEPCAPS: u32 = 7;
+const PR_SET_KEEPCAPS: u32 = 8;
+const PR_CAPBSET_READ: u32 = 23;
+const PR_CAPBSET_DROP: u32 = 24;
+const PR_SET_CHILD_SUBREAPER: u32 = 36;
+const PR_GET_CHILD_SUBREAPER: u32 = 37;
+const PR_CAP_AMBIENT: u32 = 47;
+const LAST_CAP: u64 = 40;
+const CAP_SETPCAP: u32 = 0x80000008; // cred.h's CRED_CAP(8)
+
+/// prctl's options about capabilities and about a process's place among others. False for any other.
+///
+/// The bounding set narrows what the next exec keeps (cred.cee). Nothing keeps a capability past the last id 0
+/// (PR_SET_KEEPCAPS), and there is no ambient set to put one in: a program is told so.
+/// Safety: in a process's thread; `answer` is writable.
+@export("lx_prctl_more")
+unsafe fn prctlMore(option: u32, first: u64, second: u64, answer: *mut i64) -> bool {
+    let me = Ptr.toBorrowMut(process_current());
+    let c = borrow mut me.cred as *mut credentials;
+    var rc: i64 = 0;
+    if (option == PR_CAPBSET_READ || option == PR_CAPBSET_DROP) {
+        if (first > LAST_CAP) {
+            rc = -EINVAL as i64;
+        } else if (option == PR_CAPBSET_READ) {
+            rc = if (((me.cred.caps_unbound >> truncate<u32>(first)) & 1) == 0) 1 else 0;
+        } else if (!cred_has(c as *credentials, CAP_SETPCAP)) {
+            rc = -EPERM as i64;
+        } else {
+            let lock = borrow mut me.lock as *mut spinlock_t;
+            let s = spin_lock_irqsave(lock);
+            me.cred.caps_unbound = me.cred.caps_unbound | (1u64 << truncate<u32>(first));
+            spin_unlock_irqrestore(lock, s);
+        }
+    } else if (option == PR_GET_KEEPCAPS) {
+        rc = 0;
+    } else if (option == PR_SET_KEEPCAPS) {
+        rc = if (first <= 1) 0 else -EINVAL as i64;
+    } else if (option == PR_CAP_AMBIENT) { // 1 asks for one, 2 raises it, 3 lowers it and 4 clears them all
+        rc = if (first == 0 || first > 4 || second > LAST_CAP) -EINVAL as i64 else if (first == 2) -EPERM as i64 else 0;
+    } else if (option == PR_SET_CHILD_SUBREAPER) {
+        me.subreaper = if (first != 0) 1 else 0;
+    } else if (option == PR_SET_PDEATHSIG) {
+        if (first > 64) {
+            rc = -EINVAL as i64;
+        } else {
+            me.orphan_signal = truncate<u8>(first);
+        }
+    } else if (option == PR_GET_CHILD_SUBREAPER || option == PR_GET_PDEATHSIG) {
+        var word = (if (option == PR_GET_PDEATHSIG) me.orphan_signal else me.subreaper) as i32;
+        rc = if (copy_to_user(first, borrow mut word as *mut i32 as *void, 4) != 0) -EFAULT as i64 else 0;
+    } else {
+        return false;
+    }
+    answer.write(rc);
+    return true;
 }
 
 // --- descriptors ---
@@ -420,7 +438,9 @@ fn xattr(nth: u64) -> i64 => if (nth >= 6 && nth < 6 + XATTR_LISTS) 0 else -EOPN
 unsafe fn more(a: *mut syscall_args, rc: *mut i64) -> bool {
     let nr = Ptr.toBorrow(a as *syscall_args).nr;
     var r: i64 = 0;
-    if (nr == number(73, 32)) {
+    if (nr == number(322, 281)) {
+        r = lx_execveat(a);
+    } else if (nr == number(73, 32)) {
         r = lx_flock(a);
     } else if (nr == number(101, 117)) {
         r = lx_ptrace(a);

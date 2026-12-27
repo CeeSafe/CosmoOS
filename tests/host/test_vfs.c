@@ -314,16 +314,6 @@ static struct credentials g_cred;
 
 const struct credentials *cred_current(void) { return &g_cred; }
 
-bool cred_in_group(const struct credentials *c, uint32_t gid)
-{
-    if (c->egid == gid)
-        return true;
-    for (uint32_t i = 0; i < c->ngroups; i++)
-        if (c->groups[i] == gid)
-            return true;
-    return false;
-}
-
 static void set_cred(unsigned who)
 {
     memset(&g_cred, 0, sizeof(g_cred));

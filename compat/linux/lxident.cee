@@ -79,7 +79,10 @@ extern "C" {
     const PROCESS_WAIT_NOEXIT: u32 = 8;
     const PROCESS_WAIT_KEEP: u32 = 16;
     const PROCESS_WAIT_GROUP: u32 = 32;
-    const PRIV_CRED: u32 = 16;
+    @cvalue("CRED_CAP(6)")
+    const CAP_SETGID: u32 = 0x80000006;
+    @cvalue("CRED_CAP(7)")
+    const CAP_SETUID: u32 = 0x80000007;
     const CRED_NGROUPS_MAX: usize = 16;
     const EPERM: i32 = 1;
     const ECHILD: i32 = 10;
@@ -277,7 +280,7 @@ unsafe fn setresgid(a: *mut syscall_args) -> i64 =>
 @export("lx_setuid")
 unsafe fn setuid(a: *mut syscall_args) -> i64 {
     let u = id(arg(a, 0));
-    if (cred_has(cred_current(), PRIV_CRED)) {
+    if (cred_has(cred_current(), CAP_SETUID)) {
         return become(u, u, u);
     }
     return become(-1, u, -1);
@@ -287,7 +290,7 @@ unsafe fn setuid(a: *mut syscall_args) -> i64 {
 @export("lx_setgid")
 unsafe fn setgid(a: *mut syscall_args) -> i64 {
     let g = id(arg(a, 0));
-    if (cred_has(cred_current(), PRIV_CRED)) {
+    if (cred_has(cred_current(), CAP_SETGID)) {
         return process_setresgid(g, g, g) as i64;
     }
     return process_setresgid(-1, g, -1) as i64;

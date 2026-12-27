@@ -69,7 +69,8 @@ extern "C" {
 
     const VNODE_DIR: u32 = 2;
     const VFS_MAY_EXEC: u32 = 1;
-    const PRIV_MOUNT: u32 = 1;
+    @cvalue("CRED_CAP(18)")
+    const CAP_SYS_CHROOT: u32 = 0x80000012;
     const VFS_PATH_MAX: usize = 1024;
     const KMEM_ZERO: u32 = 1;
     const EPERM: i32 = 1;
@@ -602,7 +603,7 @@ unsafe fn fchdir(dir: *mut vnode, path: *CChar) -> i32 {
 @export("process_chroot")
 unsafe fn chroot(dir: *mut vnode) -> i32 {
     let p = process_current();
-    if (!cred_has(borrow Ptr.toBorrow(p as *process).cred as *credentials, PRIV_MOUNT)) {
+    if (!cred_has(borrow Ptr.toBorrow(p as *process).cred as *credentials, CAP_SYS_CHROOT)) {
         return -EPERM;
     }
     let rc = if (Ptr.toBorrow(dir as *vnode).kind != VNODE_DIR) -ENOTDIR

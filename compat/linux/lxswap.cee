@@ -38,7 +38,8 @@ extern "C" {
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
     const PRIV_SYS_ADMIN: u32 = 2;
-    const PRIV_PROC: u32 = 8;
+    @cvalue("CRED_CAP(14)")
+    const CAP_IPC_LOCK: u32 = 0x8000000E;
 }
 
 /// Linux's SWAP_FLAG_*: a priority in the low 15 bits, that it is given, and discarding freed slots, which is advice.
@@ -112,7 +113,7 @@ unsafe fn swapoff(a: *mut syscall_args) -> i64 {
 /// Safety: the dispatcher's thread, in a process.
 @export("lx_lock_memory")
 unsafe fn lockMemory(on: bool) {
-    if (!on || cred_has(cred_current(), PRIV_PROC)) {
+    if (!on || cred_has(cred_current(), CAP_IPC_LOCK)) {
         vm_swap_lock(Ptr.toBorrow(process_current() as *process).space, on);
     }
 }

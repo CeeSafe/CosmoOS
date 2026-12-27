@@ -5157,6 +5157,15 @@ See the [history index](README.md).
   - `lxns` part `threads`.
   - Backlog SEC-23 narrowed.
   - Report: `docs/audit/2026-12-24-thread-views-report.md`.
+- **What a container's root keeps** (2026-12-24, `container-rights`):
+  - `cred.cee`, "Parts": a privilege is a set of Linux's capabilities, and a
+    process may keep some of them. `CRED_CAP(n)` asks for one. Invariant S21.
+  - `prctl`'s bounding set, child subreaper and parent-death signal;
+    `O_PATH`; `execveat`; the capabilities in `/proc/PID/status`, `uid_map`,
+    `gid_map` and `setgroups`.
+  - `lxpriv` (new), `test_cred`.
+  - Backlog LX-27 closed.
+  - Report: `docs/audit/2026-12-24-container-rights-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

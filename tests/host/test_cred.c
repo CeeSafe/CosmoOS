@@ -173,6 +173,97 @@ static void test_may_signal(void)
     EXPECT(!cred_may_signal(&a, &t2));
 }
 
+
+/* A privilege's parts (Linux's capabilities): all of them until something asks for less, and none ever comes back. */
+#define COUNTED (1ull << 63)
+#define PART(n) (1ull << (n))
+static const uint32_t PRIVS[] = { PRIV_MOUNT, PRIV_SYS_ADMIN, PRIV_NET, PRIV_PROC, PRIV_CRED, PRIV_DEVICE };
+
+static void test_parts_whole(void)
+{
+    /* Root has all 41; each has a privilege it is part of, and goes with it. */
+    struct credentials r = root();
+    EXPECT(cred_caps(&r) == PART(41) - 1 && r.caps == 0);
+    uint64_t seen = 0;
+    for (unsigned i = 0; i < sizeof(PRIVS) / sizeof(PRIVS[0]); i++) {
+        struct credentials one = root();
+        one.privs = PRIVS[i];
+        uint64_t its = cred_caps(&one);
+        EXPECT(its != 0);
+        seen |= its;
+        for (unsigned n = 0; n < 64; n++)
+            EXPECT(cred_has(&one, CRED_CAP(n)) == ((its >> n) & 1));
+        cred_drop(&one, PRIVS[i]);
+        EXPECT(cred_caps(&one) == 0 && !cred_has(&one, CRED_CAP(1)));
+    }
+    EXPECT(seen == PART(41) - 1);
+    /* Without the effective uid 0 none is in effect; without any id 0 none is held. */
+    struct credentials d = root();
+    d.euid = 1000;
+    EXPECT(!cred_has(&d, CRED_CAP(0)) && cred_caps(&d) == PART(41) - 1);
+    struct credentials u = user(1000, 1000);
+    u.privs = PRIV_ALL;
+    EXPECT(cred_caps(&u) == 0);
+}
+
+static void test_parts_container(void)
+{
+    /* What Podman leaves a container's root: CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP,
+     * NET_BIND_SERVICE, SYS_CHROOT, SETFCAP. */
+    const uint64_t kept = PART(0) | PART(1) | PART(3) | PART(4) | PART(5) | PART(6) | PART(7) | PART(8) | PART(10) |
+                          PART(18) | PART(31);
+    struct credentials c = root();
+    EXPECT(cred_capset(&c, kept) == 0 && cred_caps(&c) == kept);
+    for (unsigned n = 0; n < 64; n++)
+        EXPECT(cred_has(&c, CRED_CAP(n)) == ((kept >> n) & 1));
+    /* As a whole only the ids are left: no mount, no network settings, no other process's memory. */
+    EXPECT(cred_has(&c, PRIV_CRED));
+    EXPECT(!cred_has(&c, PRIV_MOUNT) && !cred_has(&c, PRIV_SYS_ADMIN) && !cred_has(&c, PRIV_NET) &&
+           !cred_has(&c, PRIV_PROC) && !cred_has(&c, PRIV_DEVICE));
+    /* Nothing comes back, and a refusal changes nothing. */
+    EXPECT(cred_capset(&c, kept | PART(21)) == -EPERM && cred_capset(&c, PART(41) - 1) == -EPERM);
+    EXPECT(cred_caps(&c) == kept);
+    /* The parts do what they are for: another uid, a group, a signal to anybody. */
+    struct credentials other = user(1000, 1000);
+    EXPECT(cred_may_signal(&c, &other));
+    EXPECT(cred_capset(&c, kept & ~PART(5)) == 0 && !cred_may_signal(&c, &other));
+    struct credentials g = c;
+    EXPECT(cred_capset(&g, cred_caps(&g) & ~PART(6)) == 0 && cred_setresgid(&g, 5, 5, 5) == -EPERM);
+    EXPECT(!cred_has(&g, PRIV_CRED) && cred_has(&g, CRED_CAP(7)));
+    EXPECT(cred_setresuid(&g, 7, 7, 7) == 0 && g.privs == 0 && g.caps == 0 && cred_caps(&g) == 0);
+    /* Dropping a privilege takes its parts from a counted set too. */
+    cred_drop(&c, PRIV_CRED);
+    EXPECT((cred_caps(&c) & (PART(6) | PART(7) | PART(8))) == 0 && (cred_caps(&c) & PART(10)) != 0);
+    /* All given up at once is none, not all. */
+    struct credentials n = root();
+    EXPECT(cred_capset(&n, 0) == 0 && cred_caps(&n) == 0 && n.privs == 0 && n.caps == COUNTED);
+    EXPECT(cred_capset(&n, 0) == 0 && cred_capset(&n, 1) == -EPERM);
+}
+
+/* Any order of giving up: a set only ever shrinks, and a privilege holds as a whole only with its parts. */
+static void test_parts_any_order(void)
+{
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (unsigned round = 0; round < 20000; round++) {
+        struct credentials c = root();
+        uint64_t before = cred_caps(&c);
+        for (unsigned step = 0; step < 6; step++) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            if (x & 1)
+                cred_drop(&c, 1u << ((x >> 8) % COSMO_PRIV_COUNT));
+            else
+                (void)cred_capset(&c, before & ((x >> 1) | (x << 40)));
+            uint64_t now = cred_caps(&c);
+            EXPECT((now & ~before) == 0);
+            for (unsigned i = 0; i < sizeof(PRIVS) / sizeof(PRIVS[0]); i++) {
+                static const uint64_t heart[] = { PART(21), PART(21), PART(12), PART(19), PART(6) | PART(7), PART(17) };
+                EXPECT(!cred_has(&c, PRIVS[i]) || (now & heart[i]) == heart[i]);
+            }
+            before = now;
+        }
+    }
+}
+
 static const struct host_test tests[] = {
     { "cred-privilege", test_privilege },
     { "cred-setresuid-root", test_setresuid_root },
@@ -180,6 +271,9 @@ static const struct host_test tests[] = {
     { "cred-ids-changed", test_ids_changed },
     { "cred-setresgid-groups", test_setresgid_and_groups },
     { "cred-may-signal", test_may_signal },
+    { "cred-parts-whole", test_parts_whole },
+    { "cred-parts-container", test_parts_container },
+    { "cred-parts-any-order", test_parts_any_order },
 };
 
 int main(void)

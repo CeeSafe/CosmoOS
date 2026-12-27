@@ -393,3 +393,12 @@ the same, and `date -s` to uid 1000; `test-busybox` refuses `kill -TERM
 1` with `sys_admin` dropped (the process keeps `PRIV_PROC` and uid 0, so
 only this rule refuses it) and allows `kill -0 1`; `lxtest` refuses
 `reboot`, `settimeofday` and `clock_settime` to uid 1000.
+
+**S21. What a process gave up of a privilege does not come back, and a
+privilege holds as a whole only with its heart.** `caps` and `privs` only
+lose bits (`cred_drop`, `cred_capset`, `cred_exec`, the id rule), and
+`cred_capset` refuses a set with anything that is not there. A process that
+gave up all is told apart from one that never gave up any by the mark in
+`caps`. Check: `test_cred` (`cred-parts-any-order`: 20,000 random orders of
+giving up, each step a subset of the one before), `lxpriv` (`parts`,
+`bound`) in the system and on Linux.

@@ -51,6 +51,8 @@ struct credentials {
     uint32_t ngroups;
     uint32_t groups[CRED_NGROUPS_MAX];
     uint32_t privs;                   /* PRIV_*: only ever cleared */
+    uint64_t caps;                    /* 0, or CAPS_COUNTED and the Linux capabilities that are left (cred.cee, "Parts") */
+    uint64_t caps_unbound;            /* those that go at the next exec */
 };
 
 /* The kernel's own identity: root, no supplementary groups, every
@@ -64,16 +66,12 @@ extern const struct credentials cred_kernel;
  * its privileges back by moving it back, as Linux's effective capability
  * set does (PR #370 review). Leaving every uid 0 clears the bits for good
  * (cred_ids_changed). */
-static inline bool cred_has(const struct credentials *c, uint32_t priv)
-{
-    return (c->privs & priv) == priv && priv != 0 && c->euid == CRED_ROOT_UID;
-}
-
-/* Clear `drop` (any PRIV_* bits): the only change privileges admit. */
-static inline void cred_drop(struct credentials *c, uint32_t drop)
-{
-    c->privs &= ~drop;
-}
+bool cred_has(const struct credentials *c, uint32_t priv);   /* or the part of one that CRED_CAP(n) names */
+#define CRED_CAP(n)  (0x80000000u | (n))   /* Linux's capability n */
+void cred_drop(struct credentials *c, uint32_t drop);   /* clear PRIV_* bits: the only change privileges admit */
+uint64_t cred_caps(const struct credentials *c);   /* what is permitted, by Linux's numbers */
+int cred_capset(struct credentials *c, uint64_t caps);   /* keep these alone; -EPERM for one that is not there */
+void cred_exec(struct credentials *c);
 
 /* The id-change rule: credentials that held a 0 among their real,
  * effective and saved uids and hold none after a change lose every

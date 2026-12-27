@@ -37,6 +37,22 @@ Rules the code enforces:
   `cred_privileged` is gone. The table of the thirty sites it had, and the
   privilege each now asks for, is in the M5 report
   (`docs/audit/2026-10-12-m5-security-baseline-report.md`).
+- **A part of one** is asked for where Linux has a capability of its own
+  for the act: `cred_has(c, CRED_CAP(n))`. Each privilege is a set of
+  Linux's 41 capabilities (`cred.cee`, "Parts"), and a process that never
+  gave up a part holds its privileges with all of them (`caps` is 0). A
+  container's root is given eleven: once a process keeps only some
+  (`cred_capset`, from the Linux `capset` or at an exec from the bounding
+  set), `caps` counts what is left, and decides. A check of a whole
+  privilege is then a check of its heart: `SYS_ADMIN` for `PRIV_MOUNT` and
+  `PRIV_SYS_ADMIN`, `NET_ADMIN` for `PRIV_NET`, `SYS_PTRACE` for
+  `PRIV_PROC`, `SETUID` with `SETGID` for `PRIV_CRED`, `SYS_RAWIO` for
+  `PRIV_DEVICE`. So that root may give files away, bind port 80 and end its
+  own programs, and may not mount, set the clock, change the network or
+  read another program's memory. Asked for as parts are: overriding a
+  file's mode, owner and the sticky bit (0 to 3), signalling (5), the ids
+  (6, 7), low ports (10), raw sockets (13), locked memory (14), restarting
+  (22), limits (24) and the clock (25).
 - **Init starts with all of them**: a kernel-created process takes
   `cred_kernel`, whose `privs` is `PRIV_ALL`; kernel threads have the same.
 - **Inherited, and only ever dropped.** Fork, spawn and exec copy them.
@@ -49,8 +65,8 @@ Rules the code enforces:
   `SETCRED` spawn lose every privilege (`cred_ids_changed`), as Linux
   clears capabilities on setuid -- a server that switches to a user's ids
   leaves that user nothing it held. Changing back to uid 0 adds nothing.
-  No new native call and no Linux `prctl` door were needed: neither
-  BusyBox nor dropbear asks for one; the drop happens at spawn.
+  No new native call was needed: the drop happens at spawn. A Linux program
+  has `capset` and `prctl`'s bounding set.
 - **Credentials are otherwise the process's own**: uids, gids and groups
   change only through that process's own `setres*`/`setgroups`, under the
   POSIX rule without `PRIV_CRED` and freely with it.
@@ -81,6 +97,34 @@ start with no supplementary groups, `procinfo` shows a viewer without
 `PRIV_PROC` only processes of its own real uid, `log` is a token bucket of
 64 lines refilling at 16 per second for a process without
 `PRIV_SYS_ADMIN`.
+
+### Parts of a privilege
+
+A container's root may give files away, bind port 80 and switch to a
+user, and may not mount or configure the network: Linux splits root's
+power into 41 capabilities and leaves it eleven or so. The six privileges
+are not split. Each is said to be made of some of Linux's capabilities
+(`capsOf` in `kernel/process/cred.cee`), and while a process has asked
+for nothing less, holding a privilege is holding all of its parts.
+
+`capset` and a `prctl` that drops from the bounding set are what asks for
+less. From then on `credentials.caps` says which are left, and decides:
+
+- A check of a part, `cred_has(c, CRED_CAP(n))`, asks for that one. These
+  are the checks where Linux's own rule is that narrow: changing a file's
+  owner, passing over a file's mode, ports below 1024, raw sockets,
+  signals to others, uids and gids, `chroot`, the clock, `reboot`, locked
+  memory and limits.
+- A check of a privilege as a whole asks for its heart: `SYS_ADMIN` for
+  `PRIV_MOUNT` and `PRIV_SYS_ADMIN`, `NET_ADMIN` for `PRIV_NET`,
+  `SYS_PTRACE` for `PRIV_PROC`, `SETUID` and `SETGID` for `PRIV_CRED`, and
+  `SYS_RAWIO` for `PRIV_DEVICE`. So every check that names no part stays
+  shut to a container.
+
+A process that never asks has no counted set, and nothing about it
+changed. Nothing gives a part back, as nothing gives a privilege back: a
+file has no capabilities of its own, and exec adds none. A capability
+dropped from the bounding set goes at the next exec, as on Linux.
 
 ## 1b. Per-process roots
 
