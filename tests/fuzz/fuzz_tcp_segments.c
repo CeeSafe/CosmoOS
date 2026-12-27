@@ -209,7 +209,8 @@ static void setup(void)
     FUZZ_ASSERT(tcp_bind(g_listener, &a) == 0);
     FUZZ_ASSERT(tcp_listen(g_listener, 4) == 0);
 
-    uint8_t mss[12] = { 2, 4, 0x05, 0xb4, 1, 1, 4, 2, 1, 3, 3, 2 };   /* and SACK permitted, and a window scale of 2 */
+    /* And SACK permitted, timestamps from 1000 on, and a window scale of 2. */
+    uint8_t mss[20] = { 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 3, 0xe8, 0, 0, 0, 0, 1, 3, 3, 2 };
     n = np_frame_tcp4(f, k_mac0, k_peer_mac, PEER, IP0, PEER_PORT, 80, PEER_ISN, 0, TH_SYN, 65535, mss, sizeof(mss), NULL, 0);
     deliver(f, n);
     FUZZ_ASSERT(g_last_tx_len >= NP_ETH + NP_IPV4 + NP_TCP);
@@ -308,19 +309,32 @@ static void peer_segment(struct cursor *c, bool corrupt)
         optlen = 40;
     uint8_t opts[40];
     take_bytes(c, opts, optlen);
-    if (flags & 0x80) {   /* the input's bytes as SACK blocks around what the host has sent */
-        unsigned blocks = 1 + optlen % 4;
-        note_expectations();
-        opts[0] = opts[1] = 1;
-        opts[2] = 5;
-        opts[3] = (uint8_t)(2 + 8 * blocks);
-        for (unsigned i = 0; i < blocks; i++) {
-            uint32_t from = g_peer_ack - 2000 + take16(c) % 6000;
-            np_put32(opts + 4 + 8 * i, from);
-            np_put32(opts + 8 + 8 * i, from + take16(c) % 3000);
+    if (flags & 0xc0) {   /* the input's bytes as timestamps around the connection's, as SACK blocks around what the
+                           * host has sent, or both */
+        unsigned at = 0, blocks = flags & 0x80 ? 1 + optlen % 4 : 0;
+        if (flags & 0x40) {
+            opts[0] = opts[1] = 1;
+            opts[2] = 8;
+            opts[3] = 10;
+            np_put32(opts + 4, (g_closed ? 0 : g_conn->ts_recent) + (uint32_t)(int32_t)(int16_t)take16(c));
+            np_put32(opts + 8, (uint32_t)(fz_now() / 1000000) + (g_closed ? 0 : g_conn->ts_off) - take16(c) % 2000);
+            at = 12;
+            blocks = blocks == 4 ? 3 : blocks;
         }
-        optlen = (uint8_t)(4 + 8 * blocks);
-        flags &= 0x7f;
+        if (blocks != 0) {
+            note_expectations();
+            opts[at] = opts[at + 1] = 1;
+            opts[at + 2] = 5;
+            opts[at + 3] = (uint8_t)(2 + 8 * blocks);
+            for (unsigned i = 0; i < blocks; i++) {
+                uint32_t from = g_peer_ack - 2000 + take16(c) % 6000;
+                np_put32(opts + at + 4 + 8 * i, from);
+                np_put32(opts + at + 8 + 8 * i, from + take16(c) % 3000);
+            }
+            at += 4 + 8 * blocks;
+        }
+        optlen = (uint8_t)at;
+        flags &= 0x3f;
     }
     uint16_t paylen = take16(c);
     if (paylen > 1400)
@@ -616,6 +630,23 @@ size_t fuzz_seed(unsigned i, uint8_t *buf, size_t cap)
         seg(&g, 0, TH_FIN | TH_ACK, 0, 0, 65535, NULL, 0, 0);
         emit8(&g, 3); emit16(&g, 5000);
         break;
+    case 17: {   /* timestamps: a segment, an old one, and the answer to a first sending after the timer ran */
+        static const uint8_t newer[4] = { 5, 0, 0, 0 }, older[4] = { 0xf0, 0xff, 0, 0 }, late[4] = { 1, 0, 0x90, 1 };
+        const uint8_t *stamp[3] = { newer, older, late };
+        for (unsigned k = 0; k < 3; k++) {
+            if (k == 2) {
+                emit8(&g, 1); emit16(&g, 3000);
+                emit8(&g, 9);
+            }
+            emit8(&g, 0); emit8(&g, 0x40 | TH_ACK); emit16(&g, 0); emit16(&g, 0); emit16(&g, 65535); emit8(&g, 0);
+            for (unsigned b = 0; b < 4; b++)
+                emit8(&g, stamp[k][b]);
+            emit16(&g, 10);
+            for (unsigned b = 0; b < 10; b++)
+                emit8(&g, 'x');
+        }
+        break;
+    }
     default:
         return 0;
     }

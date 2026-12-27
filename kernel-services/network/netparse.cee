@@ -452,6 +452,18 @@ fn tcpSack(o: Slice<u8>, out: borrow mut [u32; 8]) -> u32 {
     }
 }
 
+/// A segment's timestamps (RFC 7323 3, kind 8, 10 bytes): the sender's clock and the one it echoes.
+fn tcpStamp(o: Slice<u8>, out: borrow mut [u32; 2]) -> bool {
+    match (tcpOption(o, 8, 10)) {
+        Some(at) => {
+            out[0] = be32(o, at + 2);
+            out[1] = be32(o, at + 6);
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
 // --- DHCP and DNS ---------------------------------------------------------------------------------------------------
 
 /// Where option `code` is in the options `o`: its value's offset, with its length in `olen`. The walk stops at the end
@@ -926,6 +938,11 @@ unsafe fn tcpMssC(opts: *u8, optlen: u32, dflt: u16) -> u16 => tcpMss(Slice.from
 @export("netparse_tcp_sack")
 unsafe fn tcpSackC(opts: *u8, optlen: u32, out: *mut u32) -> u32 =>
     tcpSack(Slice.fromRaw(opts, optlen as usize), Ptr.toBorrowMut(out as *mut [u32; 8]));
+
+/// Safety: as netparse_tcp_mss, and `out` to two words.
+@export("netparse_tcp_stamp")
+unsafe fn tcpStampC(opts: *u8, optlen: u32, out: *mut u32) -> bool =>
+    tcpStamp(Slice.fromRaw(opts, optlen as usize), Ptr.toBorrowMut(out as *mut [u32; 2]));
 
 /// Safety: as netparse_tcp_mss.
 @export("netparse_tcp_syn")

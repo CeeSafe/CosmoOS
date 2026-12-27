@@ -174,7 +174,9 @@ const TH_ACK: u8 = 0x10;
 const TCP_CLOSED: u32 = 0;
 const TCP_ESTABLISHED: u32 = 4;
 const TCP_SYNCACHE_SIZE: u64 = 64;
-const TCP_MSS_LO: u16 = 16384;
+const TCP_MSS_LO: u16 = 16396;
+/// What a segment has for data on the loopback: the timestamps take twelve bytes.
+const SEGMENT_LO: u16 = 16384;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
@@ -1251,7 +1253,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
     if (ksock_getsockname(c, naMut(mut me)) != 0) {
         return failed(reason, "check failed: net-icmp-limit: its name\0");
     }
-    if (pcbOf(c).mss != TCP_MSS_LO || ipv4_path_mtu(0, LOOPBACK_N) != 65535) {
+    if (pcbOf(c).mss != SEGMENT_LO || ipv4_path_mtu(0, LOOPBACK_N) != 65535) {
         return failed(reason, "check failed: net-icmp-limit: loopback's MSS and path MTU to begin with\0");
     }
     GUARD_PORT.storeWith(6026, StoreOrdering.Relaxed);
@@ -1293,7 +1295,7 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
     }
     var t1 = tcpNow();
     var i1 = ipNow();
-    if (t1.pmtuUpdates != t0.pmtuUpdates || pcbOf(c).mss != TCP_MSS_LO) {
+    if (t1.pmtuUpdates != t0.pmtuUpdates || pcbOf(c).mss != SEGMENT_LO) {
         return failed(reason, "check failed: net-icmp-limit: the forged quote changed no connection\0");
     }
     // A forged quote poisons nothing: the cache is untouched too.
@@ -1320,14 +1322,14 @@ unsafe fn icmpLimit(reason: *mut *CChar) -> bool {
         return failed(reason, "check failed: net-icmp-limit: recorded once the connection confirmed it\0");
     }
     let p = pcbOf(c);
-    if (p.mss != 1460 || p.pathMss != 1460) {
-        return failed(reason, "check failed: net-icmp-limit: the MSS is 1460\0");
+    if (p.mss != 1448 || p.pathMss != 1460) {
+        return failed(reason, "check failed: net-icmp-limit: the MSS is 1460, 1448 beside the timestamps\0");
     }
     if (tcp_path_mss(0, AF_INET, serverAddr(srv)) != 1460) {
         return failed(reason, "check failed: net-icmp-limit: new connections start there\0");
     }
     nettest_loopback_set_filter(noFilter(), 0 as *mut void);
-    // The retransmission delivers the data in 1460-byte segments: the counter says it was scheduled, the peer's
+    // The retransmission delivers the data in 1448-byte segments: the counter says it was scheduled, the peer's
     // acknowledgement past the quoted sequence says it was delivered.
     if (!waitUntil(Pred.Retransmits(t1.retransmits, 1), 5000)) {
         return failed(reason, "check failed: net-icmp-limit: the data is retransmitted\0");

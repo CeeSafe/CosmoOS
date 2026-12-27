@@ -518,7 +518,7 @@ unicast (`rx_no_port`). **`udp_get_stats`**: `rx`, `rx_bad_len`,
 Constants: `struct tcp_hdr`, `TH_FIN/SYN/RST/PSH/ACK`, `TCP_HDR_LEN`,
 `enum tcp_state` (the eleven RFC 793 states), `TCP_SNDBUF` and
 `TCP_RCVBUF` 65536 (a ring as it starts), `TCP_MSS_V4` 1460, `TCP_MSS_V6` 1440, `TCP_MSS_LO`
-16384, `TCP_MAX_REXMIT` 8, RTO bounds 200 ms .. 60 s (initial 1 s),
+16396 (16 KiB and the timestamps), `TCP_MAX_REXMIT` 8, RTO bounds 200 ms .. 60 s (initial 1 s),
 `TCP_DELACK_NS` 40 ms, `TCP_TIMEWAIT_NS` 2 s, `TCP_MAX_BACKLOG` 128,
 `TCP_MAX_WINDOW` 65535, `TCP_HASH_SIZE` 256, `TCP_SYNCACHE_SIZE` 64,
 `TCP_SYNCACHE_TTL_NS` 8 s, `TCP_FIN_WAIT2_NS` 60 s, `TCP_KEEPIDLE_NS`
@@ -657,19 +657,20 @@ slot (`syn_cookies_ok`; a mismatch is `syn_bad_ack` and a RST), and
 creates the child ESTABLISHED, queued for accept and in the table when
 `nr_queued < backlog` (otherwise dropped: the client retransmits); the
 segment is then processed on the child. In synchronized states: a RST
-is accepted only at `rcv_nxt`, a RST elsewhere in the window, any SYN,
+is accepted only at `rcv_nxt`, a segment with an old timestamp earns an ACK
+and is dropped (`old_stamps`, RFC 7323), a RST elsewhere in the window, any SYN,
 and an ACK outside `[snd_una - max_sndwnd, snd_max]` (`TCP_MAX_WINDOW` at least) earn a
 rate-limited challenge ACK and are dropped (`challenge_acks`, RFC
 5961); ACK processing frees `sndbuf`, updates the window, samples the
-RTT (RFC 6298), grows `cwnd` (slow start, then one MSS per RTT), counts
+RTT (RFC 6298; by the echoed timestamp for what was sent twice), grows `cwnd` (slow start, then one MSS per RTT), counts
 duplicate ACKs and takes the peer's selective acknowledgements (three, or
 a byte that these show lost, start a recovery: design.md, "Buffers, windows
 and losses"); an
 accepted RST sets `error` (`-ECONNREFUSED` in SYN_RCVD, `-ECONNRESET`
 otherwise) and ends the connection; in-order data is appended to
 `rcvbuf`, followed by whatever the reassembly queue now makes
-contiguous, and acknowledged immediately every second segment, when a
-gap remains behind it, or after 40 ms; out-of-order data inside the
+contiguous, and acknowledged immediately every second segment, when it
+fills a gap or its start, or after 40 ms; out-of-order data inside the
 window is queued (`out_of_order`, `ooo_queued`; `ooo_dropped` when the
 bound or an overlap refuses it) and answered with an immediate ACK; FIN
 (in the segment or at the end of the drained queue) moves through
