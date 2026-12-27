@@ -53,8 +53,8 @@ struct sched_policy {
 };
 
 extern const struct sched_policy sched_policy_rr;
-/* Where the running thread's new thread begins: virtual time ahead of the queue's minimum (lead.cee). */
-uint64_t sched_lead(void);
+/* Charges the queue's current thread up to `now_ns`; its lead over the queue's minimum. Lock held (lead.cee). */
+uint64_t sched_lead(struct runqueue *rq, uint64_t now_ns);
 
 /* Boot CPU: turn the boot context into thread 0, create the idle
  * thread, register the tick hook. Requires timer_init. */

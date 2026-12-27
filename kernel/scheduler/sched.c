@@ -250,7 +250,6 @@ static unsigned pick_cpu(const struct thread *t)
     return best;
 }
 
-
 /*
  * Balancing lived here and was removed before this branch shipped.
  *
@@ -263,10 +262,8 @@ static unsigned pick_cpu(const struct thread *t)
  * together is not timing sensitivity; something is being corrupted, and
  * the cause was not found. What was ruled out is written down in
  * `docs/audit/next-subsystem-thread-migration.md` so the next attempt
- * starts past it.
- *
- * What stays is the placement half: `pick_cpu` rotates its ties, so a
- * thread created on an idle machine is no longer always born on CPU 0.
+ * starts past it. What stays is that `pick_cpu` rotates its ties, so not
+ * every thread is born on CPU 0.
  */
 
 static void request_resched(struct runqueue *rq)
@@ -281,11 +278,14 @@ static void request_resched(struct runqueue *rq)
 void sched_enqueue_new(struct thread *t)
 {
     KASSERT(g_initialized);
-    uint64_t lead = sched_lead();
-    unsigned cpu = pick_cpu(t);
-    struct runqueue *rq = &g_rqs[cpu];
-    arch_irq_state_t s = spin_lock_irqsave(&rq->lock);
-    t->cpu = (int)cpu;
+    arch_irq_state_t s = arch_irq_save();   /* the creator stays on this queue */
+    struct runqueue *rq = &g_rqs[raw_cpu_id()];
+    spin_lock(&rq->lock);
+    uint64_t lead = sched_lead(rq, clock_now_ns());
+    spin_unlock(&rq->lock);
+    rq = &g_rqs[pick_cpu(t)];
+    spin_lock(&rq->lock);
+    t->cpu = (int)rq->cpu;
     t->state = THREAD_READY;
     g_policy->slice_new(t);
     t->vruntime = rq->fair_min + lead;

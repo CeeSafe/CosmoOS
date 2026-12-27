@@ -27,7 +27,7 @@ no limit, waited for a count that nobody raised any more.
 
 A new thread begins where its creator is. `sched_lead` (`kernel/scheduler/lead.cee`) charges the creator for what it has
 run up to that moment and says how far it is ahead of its queue's minimum; the new thread begins as far ahead of the
-queue it goes to. A chain so goes forward in virtual time as one thread does, and is overtaken like one. A creator that
+queue it goes to; `sched_enqueue_new` takes the two queues' locks, one after the other. A chain so goes forward in virtual time as one thread does, and is overtaken like one. A creator that
 is behind the minimum, because it slept, keeps that for itself: its child begins at the minimum.
 
 Linux does about the same, and puts a child one slice further back still. That is not done here: a program that is
