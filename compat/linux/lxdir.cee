@@ -2,8 +2,15 @@
 // getdents64, mkdir, mkdirat, rmdir, unlink, access, mknod and mknodat. syscalls.c's table names them
 // (linux_internal.h). lxconv.cee converts the directory records.
 
+/// devfilter.cee's and ramfs.cee's.
+extern "C" {
+    fn dev_filter_allows(kind: u32, number: u64, access: u32) -> bool;
+    fn ramfs_chr_is(vn: *mut vnode, number: u64) -> bool;
+}
+const CAP_MKNOD: u32 = 0x8000001B; // cred.h's CRED_CAP(27)
+
 @header(
-    "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/syscall.h",
+    "kernel/cred.h", "kernel/errno.h", "kernel/handle.h", "kernel/kmalloc.h", "kernel/process.h", "kernel/syscall.h",
     "kernel/uaccess.h", "kernel/vfs.h", "uapi/cosmo/syscall.h", "convert.h", "linux_abi.h", "linux_internal.h",
 )
 extern "C" {
@@ -14,12 +21,18 @@ extern "C" {
     }
     struct vnode;
     struct file;
+    struct credentials;
 
+    fn cred_current() -> *credentials;
+    fn cred_has(c: *credentials, priv: u32) -> bool;
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
     @cvalue(
         "VFS_PATH_MAX == 1024 && sizeof(enum vnode_type) == sizeof(uint32_t)",
     )
     const SIZES: bool = true;
+    const VNODE_CHR: u32 = 3;
     const VNODE_FIFO: u32 = 4;
+    const LX_S_IFCHR: u32 = 0o020000;
     const HANDLE_RIGHT_READ: u32 = 1;
     const HANDLE_RIGHT_WRITE: u32 = 2;
     const LX_S_IFMT: u32 = 0o170000;
@@ -186,11 +199,12 @@ unsafe fn mkdirat(a: *mut syscall_args) -> i64 {
 }
 
 /// mknodat: a FIFO is the one node an unprivileged Linux caller may make (S_IFIFO); a socket's name is made by bind
-/// (S_IFSOCK -EINVAL, as the native mknod says); every other type is -EPERM, Linux's answer to a caller without
-/// CAP_MKNOD.
+/// (S_IFSOCK -EINVAL, as the native mknod says). A device of bytes needs CAP_MKNOD's part of PRIV_SYS_ADMIN and its
+/// control group's leave, and is made in a ramfs alone (devnum.cee says which device a number is); a disk is -EPERM,
+/// as for a caller without the capability, since a disk's node has to go with the disk.
 ///
 /// Safety: in a process's thread.
-unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64) -> i64 {
+unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64, dev: u64) -> i64 {
     var path = [0u8; 1024];
     let p = borrow mut path as *mut [u8; 1024] as *mut u8 as *mut CChar;
     var rc = lx_get_path(upath, p);
@@ -201,7 +215,10 @@ unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64) -> i64 {
     if (kind == LX_S_IFSOCK) {
         return -EINVAL as i64;
     }
-    if (kind != LX_S_IFIFO) {
+    let device = kind == LX_S_IFCHR;
+    // Linux's new encoding: the minor's low byte, twelve bits of the major, the minor's rest.
+    let number = ((dev >> 8 & 0xFFF) << 32) | (dev & 0xFF) | (dev >> 12 & 0xFFF00);
+    if (!(kind == LX_S_IFIFO || (device && cred_has(cred_current(), CAP_MKNOD) && dev_filter_allows(2, number, 1)))) {
         return -EPERM as i64;
     }
     var start = 0 as *mut vnode;
@@ -210,9 +227,14 @@ unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64) -> i64 {
         return rc as i64;
     }
     var vn = 0 as *mut vnode;
-    rc = vfs_mknod(start, p as *CChar, modeOf(mode), VNODE_FIFO, borrow mut vn as *mut *mut vnode);
+    rc = vfs_mknod(
+        start, p as *CChar, modeOf(mode), if (device) VNODE_CHR else VNODE_FIFO, borrow mut vn as *mut *mut vnode,
+    );
     vnode_put(start);
-    if (rc == 0) {
+    if (rc == 0 && device && !ramfs_chr_is(vnode_real(vn), number)) {
+        rc = -EPERM;
+    }
+    if (!vn.isNull()) {
         vnode_put(vn);
     }
     return rc as i64;
@@ -220,10 +242,10 @@ unsafe fn mknodCommon(dirfd: i64, upath: u64, mode: u64) -> i64 {
 
 /// Safety: the dispatcher's.
 @export("lx_mknodat")
-unsafe fn mknodat(a: *mut syscall_args) -> i64 => mknodCommon(truncate<i64>(arg(a, 0)), arg(a, 1), arg(a, 2));
+unsafe fn mknodat(a: *mut syscall_args) -> i64 => mknodCommon(truncate<i64>(arg(a, 0)), arg(a, 1), arg(a, 2), arg(a, 3));
 
 /// The legacy mknod (x86-64 only; AArch64 has the *at form alone), as mkdir beside mkdirat.
 ///
 /// Safety: the dispatcher's.
 @export("lx_mknod")
-unsafe fn mknod(a: *mut syscall_args) -> i64 => mknodCommon(CWD, arg(a, 0), arg(a, 1));
+unsafe fn mknod(a: *mut syscall_args) -> i64 => mknodCommon(CWD, arg(a, 0), arg(a, 1), arg(a, 2));

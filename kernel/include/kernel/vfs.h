@@ -302,14 +302,14 @@ struct file {
     bool dev_open;            /* the vnode's open hook ran and succeeded; release will run */
     uint32_t wb_seq_seen;     /* the write-back failure sequence this file has been told about
                                  (pagecache.wb_seq at open; advanced by each report) */
-    /* A directory file's normalised absolute path, as the door that
-     * opened it resolved it; NULL for anything else. Set once, before the
-     * file is installed in a handle table, and never changed, so a reader
-     * holding a reference needs no lock. What fchdir publishes as the
-     * working directory's name (docs/audit/next-subsystem-dirfd.md, P31);
-     * stale after a rename of the directory or of any ancestor, as the
-     * cwd's own name is (P27). */
-    char *dir_path;
+    /* The file's normalised absolute path, as the door that opened it
+     * resolved it; NULL when it has none. Set once, before the file is
+     * installed in a handle table, and never changed, so a reader holding
+     * a reference needs no lock. What /proc/PID/fd says, and what fchdir
+     * publishes as the working directory's name
+     * (docs/audit/next-subsystem-dirfd.md, P31); stale after a rename, as
+     * the cwd's own name is (P27). */
+    char *path;
     /* A directory file's opener's root, referenced (shell completeness
      * S4); NULL for anything else. The file is a lookup base -- an *at
      * call's directory, fchdir's target -- only for a process with that
@@ -504,11 +504,11 @@ int vfs_rename(struct vnode *start, const char *oldpath, const char *newpath);
 /* renameat: the two paths resolve from two starts. vfs_rename(s, a, b)
  * is vfs_rename2(s, a, s, b). */
 int vfs_rename2(struct vnode *ostart, const char *oldpath, struct vnode *nstart, const char *newpath);
-/* Record a directory file's name for fchdir: the open's own traversed
- * name (vfs_open_named, P32). A no-op for anything else, an empty name,
- * or an allocation failure: the file then has no name to give fchdir,
- * which refuses it rather than invent one. Before the file is shared. */
-void file_set_dir_path(struct file *f, const char *name);
+/* Record a file's name: the open's own traversed name (vfs_open_named,
+ * P32). A no-op for an empty name or an allocation failure: the file then
+ * has none to give fchdir, which refuses it rather than invent one.
+ * Before the file is shared. */
+void file_set_path(struct file *f, const char *name);
 /* Whether the caller may resolve from directory file `f`: its root is the
  * root `f` was opened under (struct file, dir_root). */
 bool file_dir_base_ok(const struct file *f);

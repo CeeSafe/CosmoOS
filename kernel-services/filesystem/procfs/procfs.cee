@@ -67,7 +67,8 @@ extern "C" {
     }
     struct file {
         vn: *mut vnode;
-        dir_path: *mut CChar;
+        via: *mut vnode;
+        path: *mut CChar;
     }
     struct credentials {
         ruid: u32;
@@ -99,7 +100,9 @@ extern "C" {
         cpu_reported: cputime_pair;
     }
     struct exec_record {
+        vn: *mut vnode;
         exe_len: u16;
+        arg_len: u16;
         env_len: u16;
         auxv_words: u32;
         auxv: [u64; 64];
@@ -126,8 +129,6 @@ extern "C" {
         cwd_path_locked: [u8; 1024];
         stopped: bool;
         main_thread: *mut thread;
-        cmdline: [u8; 256];
-        cmdline_len: u16;
         start_ns: u64;
         exec_rec: *mut exec_record;
         cputime: cputime;
@@ -175,6 +176,7 @@ extern "C" {
     fn process_exec_record(p: *mut process) -> *mut exec_record;
     fn exec_record_put(r: *mut exec_record);
     fn exec_record_exe(r: *exec_record) -> *CChar;
+    fn exec_record_args(r: *exec_record) -> *CChar;
     fn exec_record_env(r: *exec_record) -> *CChar;
     fn sched_thread_run_ns(t: *mut thread, now: u64) -> u64;
     fn cputime_adjust(run: u64, sample: *cputime_pair, reported: *mut cputime_pair);
@@ -263,7 +265,7 @@ extern "C" {
     const PROCFS_FACT_0: bool = true;
     /// procfs.cee's process.h, thread.h, cred.h, handle.h and uapi values
     @cvalue(
-        "COSMO_RLIM_INFINITY == ~0ull && COSMO_RLIMIT_COUNT == 6 && COSMO_PRIV_COUNT == 6 && PROCESS_NAME_MAX == 32 && PROCESS_CMDLINE_MAX == 256 && sizeof(pid_t) == 4",
+        "COSMO_RLIM_INFINITY == ~0ull && COSMO_RLIMIT_COUNT == 6 && COSMO_PRIV_COUNT == 6 && PROCESS_NAME_MAX == 32 && PROCESS_CMDLINE_MAX == 16383 && sizeof(pid_t) == 4",
     )
     const PROCFS_FACT_1: bool = true;
     /// procfs.cee's process and thread field sizes
@@ -1015,19 +1017,6 @@ unsafe fn renderPidStat(p: *mut process, whom: borrow Subject, th: borrow Thread
     return result(w.wanted());
 }
 
-/// argv as exec gave it (process.h, `cmdline`): NUL-separated, as Linux's.
-/// Safety: `p` is a live process, referenced.
-unsafe fn renderCmdline(p: *mut process, out: SliceMut<u8>) -> i32 {
-    let s = spin_lock_irqsave(lockOf(p));
-    let pp = proc(p);
-    let len = if ((pp.cmdline_len as usize) < out.length) pp.cmdline_len as usize else out.length;
-    for (i in 0..len) {
-        out[i] = pp.cmdline[i];
-    }
-    spin_unlock_irqrestore(lockOf(p), s);
-    return result(len);
-}
-
 // ---- the system files (P4): Linux's formats, for the programs that parse them. A field this kernel has no figure
 // for is left out when Linux readers tolerate its absence and written as 0 when they expect it. ----
 
@@ -1422,8 +1411,7 @@ unsafe fn render(pid: u32, tid: u32, kind: u32, out: SliceMut<u8>) -> i32 {
         w.text(if (kind == PROC_SETGROUPS) "allow\n" else "         0          0 4294967295\n");
         return result(w.wanted());
     }
-    let len = if (kind == PROC_CMDLINE) renderCmdline(p, mut out)
-        else if (kind == PROC_STATM) renderStatm(p, mut out)
+    let len = if (kind == PROC_STATM) renderStatm(p, mut out)
         else if (kind == PROC_CGROUP) renderCgroup(p, mut out)
         else if (kind == PROC_PID_MOUNTS || kind == PROC_MOUNTINFO) renderMounts(p, tid, kind == PROC_MOUNTINFO, mut out)
         else renderLimits(p, mut out);
@@ -1607,17 +1595,18 @@ unsafe fn mayInspect(p: *mut process) -> bool {
 /// and the text is rendered there (P3); until then the file is empty. The auxiliary vector the program was started
 /// with comes from the same record by the same rule, as the words on its stack: a debugger finds where a
 /// position-independent program went from it.
-/// Safety: `vn` is an environ or auxv vnode of this filesystem.
+/// And so do its arguments, which are for all who may see the process.
+/// Safety: `vn` is an environ, auxv or cmdline vnode of this filesystem.
 @export("procfs_environ_open")
 unsafe fn environOpen(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = f;
     let ino = Ptr.toBorrow(vn as *vnode).ino;
-    let vector = inoKind(ino) == PROC_AUXV;
+    let kind = inoKind(ino);
     let p = getVisible(inoPid(ino));
     if (p.isNull()) {
         return -ESRCH; // the path resolved; the process did not (P3)
     }
-    if (!mayInspect(p)) {
+    if (kind != PROC_CMDLINE && !mayInspect(p)) {
         process_put(p);
         return -EACCES;
     }
@@ -1627,9 +1616,12 @@ unsafe fn environOpen(vn: *mut vnode, f: *mut file) -> i32 {
     var from = 0 as *void;
     if (!r.isNull()) {
         let rec = Ptr.toBorrow(r as *exec_record);
-        if (vector) {
+        if (kind == PROC_AUXV) {
             len = rec.auxv_words as usize * layoutOf<u64>().size;
             from = borrow rec.auxv as *[u64; 64] as *void;
+        } else if (kind == PROC_CMDLINE) {
+            len = rec.arg_len as usize;
+            from = exec_record_args(r as *exec_record) as *void;
         } else {
             len = rec.env_len as usize;
             from = exec_record_env(r as *exec_record) as *void;
@@ -1812,22 +1804,26 @@ unsafe fn linkReadlink(vn: *mut vnode, buf: *mut CChar, len: usize) -> i32 {
     return giveLink(tmp[..], n, buf, len);
 }
 
-/// What a cwd or root link leads to: the directory itself, whether or not its name says anything here -- it may be on a
-/// mount that only that process sees, or be gone. exe has its name alone.
+/// What a cwd, root or exe link leads to: the directory or the program's file itself, whether or not its name says
+/// anything here -- it may be on a mount that only that process sees, or be gone. An image of the boot archive has no
+/// file, and its link is followed by name.
 /// Safety: as linkReadlink; `out` is writable.
 @export("procfs_link_follow")
 unsafe fn linkFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
     let ino = Ptr.toBorrow(vn as *vnode).ino;
-    if (inoKind(ino) == PROC_EXE) {
-        return 1;
-    }
     let p = getVisible(inoPid(ino));
     if (p.isNull()) {
         return -ENOENT;
     }
     let may = mayInspect(p);
     let s = spin_lock_irqsave(lockOf(p));
-    var at = view_directory(p, inoKind(ino) == PROC_ROOT_LINK, 0 as *mut CChar);
+    let isExe = inoKind(ino) == PROC_EXE;
+    let r = proc(p).exec_rec;
+    var at = if (isExe) 0 as *mut vnode else view_directory(p, inoKind(ino) == PROC_ROOT_LINK, 0 as *mut CChar);
+    if (isExe && !r.isNull() && !Ptr.toBorrow(r as *exec_record).vn.isNull()) {
+        at = Ptr.toBorrow(r as *exec_record).vn;
+        vnode_get(at);
+    }
     if (at.isNull() && inoKind(ino) == PROC_ROOT_LINK) { // one that was given no namespace of its own is in the first
         let held = view_mounts_of(p, 0);
         if (!held.isNull()) { // it has not ended
@@ -1838,7 +1834,7 @@ unsafe fn linkFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
     spin_unlock_irqrestore(lockOf(p), s);
     process_put(p);
     if (at.isNull()) {
-        return if (may) -ENOENT else -EACCES;
+        return if (!may) -EACCES else if (isExe && !r.isNull()) 1 else -ENOENT;
     }
     if (!may) {
         vnode_put(at);
@@ -1876,8 +1872,8 @@ unsafe fn procLink(mnt: *mut mount, pid: u32, kind: u32, out: *mut *mut vnode) -
 // ---- a process's open handles: /proc/<pid>/fd (roadmap M4) ----
 //
 // One symbolic link per open handle, named by its number, whose target says what it is: a terminal by the path it is
-// reached at -- which is what musl's ttyname reads, and `tty` prints -- a directory by the path it was opened by,
-// anything else by its kind and inode as Linux writes them ("pipe:[ino]"). Readable by the process's own user and the
+// reached at -- which is what musl's ttyname reads, and `tty` prints -- a file by the path it was opened by, anything
+// else by its kind and inode as Linux writes them ("pipe:[ino]"). Readable by the process's own user and the
 // privileged: which files a process has open is its business (P1 decides whether it is visible at all).
 
 /// Safety: none beyond the process table's own.
@@ -1910,8 +1906,8 @@ unsafe fn fdTarget(p: *mut process, fd: i32, buf: SliceMut<u8>) -> i32 {
         w.bytes(untilZero(tmp[..]));
     } else {
         let f = file_from_kobject(obj);
-        if (!f.isNull() && !Ptr.toBorrow(f as *file).dir_path.isNull()) {
-            w.bytes(cBytes(Ptr.toBorrow(f as *file).dir_path as *CChar));
+        if (!f.isNull() && !Ptr.toBorrow(f as *file).path.isNull()) {
+            w.bytes(cBytes(Ptr.toBorrow(f as *file).path as *CChar));
         } else if (!f.isNull()) {
             let v = Ptr.toBorrow(f as *file).vn;
             w.text("file:[");
@@ -1962,10 +1958,9 @@ unsafe fn fdFollow(vn: *mut vnode, out: *mut *mut vnode) -> i32 {
     }
     var rc: i32 = 1;
     let f = file_from_kobject(obj);
-    var tmp: [u8; 64] = [0; 64];
-    if (!f.isNull() && !Ptr.toBorrow(f as *file).vn.isNull() &&
-        !tty_name_of_open(obj, borrow mut tmp as *mut [u8; 64] as *mut CChar, 64)) {
-        let to = file_named(f); // through the mount it was opened through
+    if (!f.isNull() && !Ptr.toBorrow(f as *file).vn.isNull()) {
+        // Through the mount it was opened through. A terminal too: its name need not be its own in the caller's /dev.
+        let to = file_named(f);
         vnode_get(to);
         out.write(to);
         rc = 0;
@@ -2266,7 +2261,7 @@ unsafe fn pidFile(mnt: *mut mount, pid: u32, s: Slice<u8>, out: *mut *mut vnode)
         return procFile(mnt, pid, 0, PROC_PID_STAT, out);
     }
     if (equals(s, "cmdline")) {
-        return procFile(mnt, pid, 0, PROC_CMDLINE, out);
+        return ownFile(mnt, pid, PROC_CMDLINE, OPS_ENVIRON, out);
     }
     if (equals(s, "fd")) {
         return fdDir(mnt, pid, out);

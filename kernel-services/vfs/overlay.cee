@@ -102,6 +102,7 @@ extern "C" {
     fn vnode_get(vn: *mut vnode);
     fn vnode_put(vn: *mut vnode);
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn ramfs_chr_is(vn: *mut vnode, number: u64) -> bool;
     fn vnode_settle(vnp: *mut *mut vnode);
     fn vnode_statfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32;
     fn vfs_sealed(vn: *mut vnode) -> bool;
@@ -130,6 +131,7 @@ extern "C" {
     const VNODE_REG: u32 = 1;
     const VNODE_DIR: u32 = 2;
     const VNODE_LNK: u32 = 6;
+    const VNODE_CHR: u32 = 3;
     const VNODE_DEAD: u32 = 2;
     const VNODE_OPAQUE: u32 = 4;
     const VNODE_HASH: u64 = 64;
@@ -260,6 +262,7 @@ unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n
 
 /// From here to the answer's `actAs(was)` this thread is the kernel to the file systems: what it was before.
 /// Safety: only the thread itself reads or writes its `fsacts`.
+@export("vfs_act_as")
 fn actAs(kernel: bool) -> bool {
     unsafe {
         let t = thread_current();
@@ -833,6 +836,9 @@ unsafe fn copyOther(work: *mut vnode, from: *mut vnode, name: *CChar) -> i32 {
             work, name, Ptr.toBorrow(from as *vnode).mode, kind as vnode_type, borrow mut vn as *mut *mut vnode,
         );
         if (rc == 0) {
+            if (kind == VNODE_CHR) {
+                let _ = ramfs_chr_is(vnode_real(vn), Ptr.toBorrow(vnode_real(from) as *vnode).size); // the same device
+            }
             vnode_put(vn);
         }
         return rc;

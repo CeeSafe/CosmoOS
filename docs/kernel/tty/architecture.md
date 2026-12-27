@@ -25,7 +25,7 @@ untrusted input; here: bytes from the wire).
         ▲                                  │ echo
         │ tty_input()                      ▼
    kernel/arch/x86_64/serial.c    UART receive interrupt (IRQ 4)      kernel/core/console.c → sinks
-   (also: drivers/usb/usb_hid.cee, kernel/tty/pty.c)
+   (also: drivers/usb/usb_hid.cee, kernel/tty/pty.cee)
 ```
 
 The console kobject that Phase 4 installed as handles 0, 1 and 2 of
@@ -78,9 +78,9 @@ implemented and are described in `design.md` and `api.md`: modes and
 `termios` (`tty_get_termios`/`tty_set_termios`, `VMIN`), window size
 (`tty_set_size`/`tty_get_size`), sessions and the foreground process
 group (`tty_set_pgrp`; `^C`, `^\` and `^Z` send `SIGINT`, `SIGQUIT`
-and `SIGTSTP`, `tty.c`), pseudo-terminals (`kernel/tty/pty.c`,
+and `SIGTSTP`, `tty.c`), pseudo-terminals (`kernel/tty/pty.cee`,
 `/dev/ptmx` and `/dev/pts/N`), the character nodes (`ttydev.cee`, CeeSafe
-since 2026-12-08: calls into `tty.c` and `pty.c` with no lock of its own), and the
+since 2026-12-08: calls into `tty.c` and `pty.cee` with no lock of its own), and the
 USB HID keyboard as a producer (`drivers/usb/usb_hid.cee` →
 `tty_input`). What the tty still does not do:
 

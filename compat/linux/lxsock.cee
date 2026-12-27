@@ -69,6 +69,7 @@ extern "C" {
     const LX_SOCK_STREAM: u32 = 1;
     const LX_SOCK_DGRAM: u32 = 2;
     const LX_SOCK_RAW: u32 = 3;
+    const LX_SOCK_SEQPACKET: u32 = 5;
     const LX_IPPROTO_TCP: i32 = 6;
     const LX_IPPROTO_UDP: i32 = 17;
     const LX_SO_PEERCRED: i32 = 17;
@@ -87,6 +88,7 @@ extern "C" {
     const COSMO_SOCK_STREAM: i32 = 1;
     const COSMO_SOCK_DGRAM: i32 = 2;
     const COSMO_SOCK_RAW: i32 = 3;
+    const COSMO_SOCK_SEQPACKET: i32 = 5;
     const COSMO_MSG_HTRUNC: u32 = 0x08;
     const COSMO_MSG_TRUNC: u32 = 0x20;
     const COSMO_RIGHTS_SAME: u32 = 0;
@@ -338,6 +340,11 @@ unsafe fn sockPut(s: *mut socket) {
 /// Safety: `s` is a live socket.
 unsafe fn isUnix(s: *mut socket) -> bool => Ptr.toBorrow(s as *socket).family == COSMO_AF_UNIX;
 
+/// The kernel's type for one of Linux's three that have a peer or a name.
+fn ownKind(kind: u32) -> i32 =>
+    if (kind == LX_SOCK_STREAM) COSMO_SOCK_STREAM
+    else if (kind == LX_SOCK_DGRAM) COSMO_SOCK_DGRAM else COSMO_SOCK_SEQPACKET;
+
 /// Safety: `s` is a live socket.
 unsafe fn isStream(s: *mut socket) -> bool => Ptr.toBorrow(s as *socket).kind == COSMO_SOCK_STREAM;
 
@@ -568,8 +575,9 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
         // Raw ICMP and ICMPv6, what ping opens (PRIV_NET; design.md, "Raw ICMP sockets"); any other protocol is
         // -EPROTONOSUPPORT.
         rc = ksock_create_raw(cfamily, proto, euid, borrow mut s as *mut *mut socket);
-    } else if ((kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM) || family == LX_AF_NETLINK) {
-        // A known type this family lacks (SEQPACKET, RAW, RDM, DCCP, PACKET), or no type at all: Linux's two answers.
+    } else if (family == LX_AF_NETLINK || !(kind == LX_SOCK_STREAM || kind == LX_SOCK_DGRAM ||
+        (kind == LX_SOCK_SEQPACKET && family == LX_AF_UNIX))) {
+        // A known type this family lacks (RAW, RDM, SEQPACKET, DCCP, PACKET), or no type at all: Linux's two answers.
         return if (kind >= 1 && kind <= 10) -ESOCKTNOSUPPORT as i64 else -EINVAL as i64;
     } else {
         // The protocol is 0 or the type's own: a ping socket (SOCK_DGRAM, IPPROTO_ICMP) is not built, and must not
@@ -580,7 +588,7 @@ unsafe fn socketCall(a: *mut syscall_args) -> i64 {
         }
         rc = ksock_create(
             cfamily,
-            if (kind == LX_SOCK_STREAM) COSMO_SOCK_STREAM else COSMO_SOCK_DGRAM,
+            ownKind(kind),
             euid,
             borrow mut s as *mut *mut socket,
         );
@@ -1653,7 +1661,7 @@ unsafe fn socketpair(a: *mut syscall_args) -> i64 {
     let bits = argU32(a, 1);
     let kind = bits & ((LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC) ^ 0xFFFFFFFF);
     let nonblock = (bits & LX_SOCK_NONBLOCK) != 0;
-    if (kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM) {
+    if (kind != LX_SOCK_STREAM && kind != LX_SOCK_DGRAM && kind != LX_SOCK_SEQPACKET) {
         return -ESOCKTNOSUPPORT as i64;
     }
     if (!user_range_ok(arg(a, 3), 8)) {
@@ -1662,7 +1670,7 @@ unsafe fn socketpair(a: *mut syscall_args) -> i64 {
     var x = 0 as *mut socket;
     var y = 0 as *mut socket;
     let rc = unix_socketpair(
-        if (kind == LX_SOCK_STREAM) COSMO_SOCK_STREAM else COSMO_SOCK_DGRAM,
+        ownKind(kind),
         borrow mut x as *mut *mut socket,
         borrow mut y as *mut *mut socket,
     );

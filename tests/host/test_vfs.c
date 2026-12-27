@@ -56,8 +56,10 @@ int printf(const char *fmt, ...);
  * another order. And with binds a vnode, a file and a mount's ref are eight bytes larger, and a directory opened under
  * another root is a base for one that nothing confines (185, of file_dir_base_ok): that is all that that one differs from
  * it by (0x8893a40d399a3f11). A mount is eight bytes larger still, and gives its root to whoever asked for it: a put more,
- * which wakes the orphans' reaper three times. */
-#define VFS_DIGEST 0xcfa37076128e6cfeull
+ * which wakes the orphans' reaper three times
+ * (0xcfa37076128e6cfe). Now every opened file keeps its name, an allocation more that can fail and that moves the rest,
+ * and the last root is let go of by vfs_release_old_root, which logs it: without the two the trace is the same. */
+#define VFS_DIGEST 0x3fe6510249a5242eull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -1558,7 +1560,7 @@ static void op_open(void)
         if (n > 0)
             note_str(173, name, strnlen(name, n));
         if (rc == 0 && pick(2))
-            file_set_dir_path(f, name);
+            file_set_path(f, name);
     } else if (how == 1) {
         struct vnode *vn = some_held();
         if (vn == NULL)
@@ -1574,7 +1576,7 @@ static void op_open(void)
     note(175, f->vn->ino);
     note(176, f->pos);
     if (pick(3) == 0)
-        file_set_dir_path(f, pick(2) ? "/a/b" : "rel");
+        file_set_path(f, pick(2) ? "/a/b" : "rel");
     unsigned i = pick(NFILE);
     put_file(i);
     g_file[i] = f;
@@ -2909,14 +2911,9 @@ static void teardown(void)
         }
     }
     EXPECT(vfs_mount_count() == 1);
-    struct mount *r = g_root_mount;
-    list_remove(&r->link);
-    note_rc(353, r->fs->unmount(r));
-    struct vnode *root = r->root;
-    r->root = NULL;
-    vnode_put(root);
+    struct mount *r = g_root_mount;   /* on a device, when the root was switched to one: that has to be let go */
     g_root_mount = NULL;
-    kobject_put(&r->obj);
+    note_rc(353, vfs_release_old_root(r));
 }
 
 static void check_clean(void)

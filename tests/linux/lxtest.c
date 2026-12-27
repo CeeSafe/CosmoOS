@@ -560,6 +560,96 @@ static unsigned long current_tp(void)
 static uint64_t g_fork_tcb[4];
 #endif
 
+/* mknodat's devices of bytes: the number says which, stat tells it, and a
+ * number no device has can be made but not opened (an overlay's mark for a
+ * name that is gone is 0:0). No disk is made this way. */
+static void device_node_tests(void) {
+    struct lx_stat st;
+    char b[4] = {1, 1, 1, 1};
+    uint32_t modes[16];
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, (1 << 8) | 5) == 0, 0);
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, (1 << 8) | 5) == -17, 0);
+    CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/tmp/lxchr", &st, 0) == 0, 0);
+    CHECKV((st.st_mode & LX_S_IFMT) == LX_S_IFCHR && st.st_rdev == ((1 << 8) | 5) && st.st_size == 0, (long)st.st_rdev);
+    long fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDWR, 0);
+    CHECKV(fd >= 0, fd);
+    CHECKV(sc3(LX_read, fd, b, 4) == 4 && b[0] == 0 && b[3] == 0, 0);
+    CHECKV(sc1(LX_close, fd) == 0, 0);
+    CHECKV(sc4(LX_newfstatat, LX_AT_FDCWD, "/dev/null", &st, 0) == 0 && st.st_rdev == ((1 << 8) | 3), (long)st.st_rdev);
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, 0) == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDWR, 0);
+    CHECKV(fd == -6, fd); /* ENXIO */
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
+    /* A console is a terminal wherever its node is. A ptmx makes its pairs where its driver put it, so another node
+     * leads nowhere: on Linux, to the pts beside it, and there is none. */
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0600, (5 << 8) | 1) == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDWR | LX_O_NOCTTY, 0);
+    CHECKV(fd >= 0 && sc3(LX_ioctl, fd, 0x5401, modes) == 0, fd); /* TCGETS */
+    CHECKV(sc1(LX_close, fd) == 0 && sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0666, (5 << 8) | 2) == 0, 0);
+    fd = sc4(LX_openat, LX_AT_FDCWD, "/tmp/lxchr", LX_O_RDWR | LX_O_NOCTTY, 0);
+    CHECKV(fd < 0, fd);
+    CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxchr", 0) == 0, 0);
+    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxblk", LX_S_IFBLK | 0644, (8 << 8) | 1) == -1, 0); /* EPERM */
+}
+
+/* SOCK_SEQPACKET: a stream's connection with a datagram's messages, what a container's monitor is spoken to over. */
+static void seqpacket_tests(void)
+{
+    static uint8_t big[65537];
+    uint8_t buf[32];
+    int32_t sv[2] = { -1, -1 }, kind = 0, klen = sizeof(kind);
+    CHECKV(sc4(LX_socketpair, LX_AF_UNIX, LX_SOCK_SEQPACKET | LX_SOCK_NONBLOCK, 0, sv) == 0, sv[0]);
+    CHECKV(sc6(LX_getsockopt, sv[0], LX_SOL_SOCKET, 3, &kind, &klen, 0) == 0 && kind == LX_SOCK_SEQPACKET, kind);
+    /* Each send is read alone, and what a short read leaves of one is gone. */
+    CHECKV(sc3(LX_write, sv[0], "one", 3) == 3 && sc3(LX_write, sv[0], "second", 6) == 6 &&
+               sc3(LX_write, sv[0], "3", 1) == 1, 0);
+    CHECKV(sc3(LX_read, sv[1], buf, 16) == 3 && memeq(buf, "one", 3), 0);
+    struct lx_iovec iov = { .iov_base = (uint64_t)(uintptr_t)buf, .iov_len = 4 };
+    struct lx_msghdr msg = { .msg_iov = (uint64_t)(uintptr_t)&iov, .msg_iovlen = 1 };
+    CHECKV(sc3(LX_recvmsg, sv[1], &msg, LX_MSG_DONTWAIT) == 4 && memeq(buf, "seco", 4), 0);
+    CHECKV((msg.msg_flags & LX_MSG_TRUNC) != 0, msg.msg_flags);
+    CHECKV(sc3(LX_read, sv[1], buf, 16) == 1 && buf[0] == '3', 0);
+    CHECKV(sc3(LX_read, sv[1], buf, 16) == -11, 0);                       /* EAGAIN */
+    /* All of a send or none: one that cannot fit ever, one that does not fit now, and no more than a queue's count. */
+    CHECKV(sc3(LX_write, sv[0], big, sizeof(big)) == -90, 0);             /* EMSGSIZE */
+    CHECKV(sc3(LX_write, sv[0], big, 40000) == 40000 && sc3(LX_write, sv[0], big, 40000) == -11, 0);
+    CHECKV(sc3(LX_write, sv[0], big, 20000) == 20000, 0);
+    CHECKV(sc3(LX_read, sv[1], big, sizeof(big)) == 40000 && sc3(LX_read, sv[1], big, sizeof(big)) == 20000, 0);
+    long n = 0;
+    while (n < 1000 && sc6(LX_sendto, sv[0], "", 0, 0, 0, 0) == 0)
+        n++;
+    CHECKV(n > 0 && n < 1000, n);                                         /* messages of no bytes are bounded too */
+    struct lx_pollfd can = { sv[0], LX_POLLOUT, 0 };
+    struct lx_timespec at_once = { 0, 0 };
+    CHECKV(sc5(LX_ppoll, &can, 1, &at_once, 0, 8) == 0, can.revents);         /* and a poll says so */
+    while (n > 0 && sc6(LX_recvfrom, sv[1], buf, 1, 0, 0, 0) == 0)
+        n--;
+    CHECKV(n == 0 && sc6(LX_recvfrom, sv[1], buf, 1, 0, 0, 0) == -11, n);
+    CHECKV(sc5(LX_ppoll, &can, 1, &at_once, 0, 8) == 1, can.revents);
+    /* The end: what was sent is read, then 0; a write to nobody is EPIPE. */
+    CHECKV(sc3(LX_write, sv[0], "bye", 3) == 3 && sc1(LX_close, sv[0]) == 0, 0);
+    CHECKV(sc3(LX_read, sv[1], buf, 16) == 3 && sc3(LX_read, sv[1], buf, 16) == 0, 0);
+    CHECKV(sc6(LX_sendto, sv[1], "x", 1, LX_MSG_NOSIGNAL, 0, 0) == -32, 0);
+    CHECKV(sc1(LX_close, sv[1]) == 0, 0);
+    /* A listener by name serves its own kind alone. */
+    struct lx_sockaddr_un name;
+    __builtin_memset(&name, 0, sizeof(name));
+    name.sun_family = LX_AF_UNIX;
+    __builtin_memcpy(name.sun_path + 1, "lxseq", 5);
+    long l = sc3(LX_socket, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0), c = sc3(LX_socket, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0);
+    long odd = sc3(LX_socket, LX_AF_UNIX, LX_SOCK_STREAM, 0);
+    CHECKV(l >= 3 && c >= 3 && odd >= 3, l);
+    CHECKV(sc3(LX_bind, l, &name, 2 + 1 + 5) == 0 && sc2(LX_listen, l, 2) == 0, 0);
+    CHECKV(sc3(LX_connect, odd, &name, 2 + 1 + 5) == -91, 0);             /* EPROTOTYPE */
+    CHECKV(sc3(LX_connect, c, &name, 2 + 1 + 5) == 0, 0);
+    CHECKV(sc3(LX_write, c, "a", 1) == 1 && sc3(LX_write, c, "bc", 2) == 2, 0);
+    long a = sc4(LX_accept4, l, 0, 0, 0);
+    CHECKV(a >= 3 && sc3(LX_read, a, buf, 16) == 1 && sc3(LX_read, a, buf, 16) == 2 && memeq(buf, "bc", 2), a);
+    sc1(LX_close, a), sc1(LX_close, c), sc1(LX_close, l), sc1(LX_close, odd);
+}
+
 static void fork_tests(long pid)
 {
     int32_t st;
@@ -3124,11 +3214,10 @@ int main(int argc, char **argv)
     CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxdir/moved", 0) == 0, 0);
     CHECKV(sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lxdir", LX_AT_REMOVEDIR) == 0, 0);
 
-    /* --- named pipes (the named-pipes unit): mknodat makes a FIFO and
-     * nothing else; the open rules; bytes; fstat; O_NONBLOCK by fcntl --- */
+    /* --- named pipes (the named-pipes unit): mknodat makes a FIFO; the open rules; bytes; fstat; O_NONBLOCK by fcntl --- */
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxfifo", LX_S_IFIFO | 0644, 0) == 0, 0);
     fifo_poll_tests("/tmp/lxfifo");
-    CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxchr", LX_S_IFCHR | 0644, 0) == -1, 0);       /* EPERM */
+    device_node_tests();
     CHECKV(sc4(LX_mknodat, LX_AT_FDCWD, "/tmp/lxsockn", LX_S_IFSOCK | 0644, 0) == -22, 0);   /* EINVAL: bind makes those */
 #ifdef LX_mknod
     CHECKV(sc3(LX_mknod, "/tmp/lxfifo", LX_S_IFIFO | 0644, 0) == -17, 0);   /* the legacy form, x86-64: EEXIST */
@@ -4018,7 +4107,9 @@ int main(int argc, char **argv)
         sc1(LX_close, rs);
     }
     /* --- unix domain sockets: a name, a pair, a handle in a message --- */
-    CHECKV(sc3(LX_socket, LX_AF_UNIX, LX_SOCK_SEQPACKET, 0) == -94, 0);   /* ESOCKTNOSUPPORT */
+    CHECKV(sc3(LX_socket, LX_AF_INET, LX_SOCK_SEQPACKET, 0) == -94, 0);   /* ESOCKTNOSUPPORT */
+    CHECKV(sc3(LX_socket, LX_AF_UNIX, 4, 0) == -94, 0);                   /* SOCK_RDM */
+    seqpacket_tests();
     (void)sc3(LX_unlinkat, LX_AT_FDCWD, "/tmp/lx-ux", 0);
     long uls = sc3(LX_socket, LX_AF_UNIX, LX_SOCK_STREAM | LX_SOCK_CLOEXEC, 0);
     CHECKV(uls >= 3, uls);

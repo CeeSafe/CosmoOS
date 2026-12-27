@@ -92,7 +92,7 @@ extern "C" {
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
     fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
-    fn file_set_dir_path(f: *mut file, name: *CChar);
+    fn file_set_path(f: *mut file, name: *CChar);
     fn vnode_put(vn: *mut vnode);
     fn vfs_open_named(
         start: *mut vnode,
@@ -463,8 +463,8 @@ unsafe fn openIn(path: *mut u8, dirfd: i64, upath: u64, lxflags: u32, mode: u32)
     if (rc != 0) {
         return rc as i64;
     }
-    // A directory remembers the name its own walk took to it, for fchdir (P31, P32); a relative path from a base with
-    // no name gives it none, and fchdir then refuses it.
+    // The file remembers the name its own walk took to it, for /proc/PID/fd and fchdir (P31, P32); a relative path from
+    // a base with no name gives it none, and fchdir then refuses it.
     var f = 0 as *mut file;
     rc = vfs_open_named(
         start,
@@ -482,9 +482,7 @@ unsafe fn openIn(path: *mut u8, dirfd: i64, upath: u64, lxflags: u32, mode: u32)
     }
     let opened = Ptr.toBorrowMut(f);
     let isDir = Ptr.toBorrow(opened.vn as *vnode).kind == VNODE_DIR;
-    if (isDir) {
-        file_set_dir_path(f, name as *CChar);
-    }
+    file_set_path(f, name as *CChar);
     var rights = HANDLE_RIGHT_OWNER; // as the native open: the file is the caller's to dup and pass
     if ((acc == COSMO_O_RDONLY && (flags & COSMO_O_PATH) == 0) || acc == COSMO_O_RDWR) {
         rights |= HANDLE_RIGHT_READ;

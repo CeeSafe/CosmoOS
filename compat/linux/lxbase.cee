@@ -19,7 +19,7 @@ extern "C" {
     struct file {
         vn: *mut vnode;
         flags: u32;
-        dir_path: *mut CChar;
+        path: *mut CChar;
         via: *mut vnode;
     }
 
@@ -138,7 +138,7 @@ unsafe fn atBase(
     vnode_get(f.vn);
     out.write(f.vn);
     if (!basepath.isNull()) {
-        strlcpy(basepath, if (!f.dir_path.isNull()) f.dir_path as *CChar else "\0".ptr as *CChar, n);
+        strlcpy(basepath, if (!f.path.isNull()) f.path as *CChar else "\0".ptr as *CChar, n);
     }
     file_put(fp);
     return 0;
@@ -219,8 +219,11 @@ unsafe fn fileOfManage(h: i32, named: bool, err: *mut i32) -> *mut file {
     }
     let f = file_from_kobject(obj);
     if (f.isNull()) {
+        // A pipe or a socket. Linux keeps an owner and a mode in its inode, which nothing asks for; here there is
+        // nothing to keep, and the call is done.
+        err.write(0);
         kobject_put(obj);
-        return 0 as *mut file;
+        return f;
     }
     return if (named) f else notPath(f);
 }

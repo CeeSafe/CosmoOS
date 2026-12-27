@@ -5499,7 +5499,7 @@ static void unix_selftest(void)
         struct cosmo_msg rm = { .buf = buf, .len = 4, .addr = (struct cosmo_sockaddr_un *)&from, .addrlen = sizeof(from) };
         CHECK(cosmo_recvmsg(d1, &rm) == 4 && (rm.flags & COSMO_MSG_TRUNC) && rm.addrlen == 2 + 1 + 4);
         CHECK(from.sun_path[0] == 0 && memcmp(from.sun_path + 1, "dg-a", 4) == 0);
-        CHECK(socket(AF_UNIX, 5, 0) < 0 && errno == ESOCKTNOSUPPORT);
+        CHECK(socket(AF_UNIX, 4, 0) < 0 && errno == ESOCKTNOSUPPORT);
         CHECK(close(d1) == 0 && close(d2) == 0 && unlink("/tmp/ux-dg") == 0);
     }
 

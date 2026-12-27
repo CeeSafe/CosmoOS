@@ -64,6 +64,7 @@ extern "C" {
     fn file_flags(f: *file) -> u32;
     @cvalue("COSMO_O_PATH")
     const COSMO_O_PATH: u32 = 0x80000;
+    fn ramfs_chr_ops_of(vn: *vnode) -> *chrdev_ops;
     fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
     fn ksnprintf(buf: *mut CChar, size: usize, format: *CChar, ...) -> i32;
     fn klog(level: u32, format: *CChar, ...);
@@ -80,8 +81,6 @@ extern "C" {
     const KLOG_WARN: i32 = 2;
 }
 
-static mut g_console_vnode: *mut vnode = 0 as *mut vnode;
-static mut g_tty_vnode: *mut vnode = 0 as *mut vnode;
 
 /// The readers' queue of `t`.
 /// Safety: `t` is a live terminal.
@@ -223,14 +222,15 @@ static TTY_OPS: chrdev_ops = chrdev_ops {
 
 /// The tty behind one of these nodes, for the terminal system calls, referenced; null when the vnode is some other
 /// character device. `/dev/tty` resolves per caller, so a process with no controlling terminal is told the node is not
-/// a terminal for it.
-/// Safety: the caller is a process's thread.
+/// a terminal for it. By the driver, not by the node: mknod makes further ones, as a container's /dev has them.
+/// Safety: the caller is a process's thread; `vn` is a live vnode.
 @export("tty_of_vnode")
 unsafe fn ofVnode(vn: *vnode) -> *mut tty {
-    if (vn == g_console_vnode as *vnode) {
+    let ops = ramfs_chr_ops_of(vn);
+    if (ops == borrow CONSOLE_OPS as *chrdev_ops) {
         return tty_console();
     }
-    if (vn == g_tty_vnode as *vnode) {
+    if (ops == borrow TTY_OPS as *chrdev_ops) {
         return controlling();
     }
     return 0 as *mut tty;
@@ -273,12 +273,12 @@ unsafe fn nameOfOpen(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool {
     if (pty_name_of_file(f, buf, n)) {
         return true;
     }
-    let vn = Ptr.toBorrow(f as *file).vn;
-    if (vn == g_console_vnode) {
+    let ops = ramfs_chr_ops_of(Ptr.toBorrow(f as *file).vn as *vnode);
+    if (ops == borrow CONSOLE_OPS as *chrdev_ops) {
         ksnprintf(buf, n, "/dev/console\0".ptr as *CChar);
         return true;
     }
-    if (vn == g_tty_vnode) {
+    if (ops == borrow TTY_OPS as *chrdev_ops) {
         ksnprintf(buf, n, "/dev/tty\0".ptr as *CChar);
         return true;
     }
@@ -290,12 +290,12 @@ unsafe fn nameOfOpen(obj: *mut kobject, buf: *mut CChar, n: usize) -> bool {
 @export("tty_dev_init")
 unsafe fn init() {
     var rc = ramfs_mkchr("/dev/console\0".ptr as *CChar, 384, borrow CONSOLE_OPS as *chrdev_ops, 0 as *mut void,
-                         borrow mut g_console_vnode as *mut *mut vnode);
+                         0 as *mut *mut vnode);
     if (rc != 0) {
         klog(truncate<u32>(KLOG_WARN), "tty: /dev/console: %d\0".ptr as *CChar, rc);
     }
     rc = ramfs_mkchr("/dev/tty\0".ptr as *CChar, 438, borrow TTY_OPS as *chrdev_ops, 0 as *mut void,
-                     borrow mut g_tty_vnode as *mut *mut vnode);
+                     0 as *mut *mut vnode);
     if (rc != 0) {
         klog(truncate<u32>(KLOG_WARN), "tty: /dev/tty: %d\0".ptr as *CChar, rc);
     }

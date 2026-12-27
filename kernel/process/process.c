@@ -383,8 +383,6 @@ struct image_build {
     struct vm_space *space;
     uint64_t entry, sp, image_end, interp_base;
     uint32_t ids[4];   /* ruid, euid, rgid, egid as the vector reports them (cred_ids_snapshot) */
-    char cmdline[PROCESS_CMDLINE_MAX];
-    uint16_t cmdline_len;
     struct exec_record *rec;
 };
 
@@ -398,37 +396,47 @@ unsigned exec_record_live(void)
 }
 #endif
 
-/* The executable's name and the environment, envp joined as
- * /proc/<pid>/environ shows it: cut at PROCESS_ENVIRON_MAX, a string the
- * cut shortens keeping its terminating NUL, as cmdline_join does. */
-static struct exec_record *exec_record_make(const char *exe, const char *const envp[])
+/* `strings` back to back, each with its NUL, into `out` (NULL: only how
+ * long that is), cut at `max`; a string the cut shortens keeps a NUL. */
+static size_t strings_join(const char *const strings[], char *out, size_t max)
 {
-    size_t exe_len = exe != NULL ? strlen(exe) : 0, env_len = 0;
+    size_t used = 0;
+    for (unsigned i = 0; strings && strings[i] && used < max; i++) {
+        size_t n = strlen(strings[i]) + 1;
+        n = n < max - used ? n : max - used;
+        if (out != NULL) {
+            memcpy(out + used, strings[i], n - 1);
+            out[used + n - 1] = '\0';
+        }
+        used += n;
+    }
+    return used;
+}
+
+/* The executable's name, and argv and envp as /proc/<pid>/cmdline and
+ * environ show them. */
+static struct exec_record *exec_record_make(const char *exe, struct vnode *vn, const char *const argv[],
+                                            const char *const envp[])
+{
+    size_t exe_len = exe != NULL ? strlen(exe) : 0;
     if (exe_len > UINT16_MAX - 1)
         exe_len = 0;   /* not a path this kernel walked: no name rather than a cut one */
-    for (unsigned i = 0; envp && envp[i] && env_len < PROCESS_ENVIRON_MAX; i++) {
-        size_t n = strlen(envp[i]) + 1;
-        env_len += n < PROCESS_ENVIRON_MAX - env_len ? n : PROCESS_ENVIRON_MAX - env_len;
-    }
-    struct exec_record *r = kmalloc(sizeof(*r) + exe_len + 1 + env_len, 0);
+    size_t arg_len = strings_join(argv, NULL, PROCESS_CMDLINE_MAX), env_len = strings_join(envp, NULL, PROCESS_ENVIRON_MAX);
+    struct exec_record *r = kmalloc(sizeof(*r) + exe_len + 1 + arg_len + env_len, 0);
     if (r == NULL)
         return NULL;
     r->refs = 1;
+    r->vn = vn;
+    if (vn != NULL)
+        vnode_get(vn);
     r->exe_len = (uint16_t)exe_len;
+    r->arg_len = (uint16_t)arg_len;
     r->env_len = (uint16_t)env_len;
     r->auxv_words = 0;   /* build_initial_stack's to fill */
     memcpy(r->data, exe_len ? exe : "", exe_len);
     r->data[exe_len] = '\0';
-    char *env = r->data + exe_len + 1;
-    size_t used = 0;
-    for (unsigned i = 0; envp && envp[i] && used < env_len; i++) {
-        size_t n = strlen(envp[i]) + 1;
-        if (n > env_len - used)
-            n = env_len - used;
-        memcpy(env + used, envp[i], n - 1);
-        env[used + n - 1] = '\0';
-        used += n;
-    }
+    strings_join(argv, r->data + exe_len + 1, arg_len);
+    strings_join(envp, r->data + exe_len + 1 + arg_len, env_len);
 #if CONFIG_DEBUG
     __atomic_add_fetch(&g_exec_records, 1u, __ATOMIC_RELAXED);
 #endif
@@ -449,6 +457,8 @@ void exec_record_put(struct exec_record *r)
 #if CONFIG_DEBUG
     __atomic_sub_fetch(&g_exec_records, 1u, __ATOMIC_RELAXED);
 #endif
+    if (r->vn != NULL)
+        vnode_put(r->vn);
     kfree(r);
 }
 
@@ -460,22 +470,6 @@ struct exec_record *process_exec_record(struct process *p)
     return r;
 }
 
-/* argv joined as /proc/<pid>/cmdline shows it; a string the cap cuts
- * keeps a terminating NUL, so the last one shown is whole or shortened. */
-static void cmdline_join(const char *const argv[], struct image_build *ib)
-{
-    size_t used = 0;
-    for (unsigned i = 0; argv && argv[i] && used < sizeof(ib->cmdline); i++) {
-        size_t n = strlen(argv[i]) + 1;
-        if (n > sizeof(ib->cmdline) - used)
-            n = sizeof(ib->cmdline) - used;
-        memcpy(ib->cmdline + used, argv[i], n - 1);
-        ib->cmdline[used + n - 1] = '\0';
-        used += n;
-    }
-    ib->cmdline_len = (uint16_t)used;
-}
-
 static int image_build(struct process *p, const struct process_image *exe, const struct process_image *interp,
                        const char *name, bool kernel_created, const char *const argv[], const char *const envp[],
                        const char *execfn, struct image_build *ib)
@@ -484,7 +478,6 @@ static int image_build(struct process *p, const struct process_image *exe, const
     const char *why = NULL;
     ib->rec = NULL;
     name = name ? name : "?";
-    cmdline_join(argv, ib);
     int rc = elf_validate(exe->data, exe->size, USER_LO, USER_HI, info, &why);
     if (rc) {
         kwarn("process: '%s' rejected: %s", name, why ? why : "?");
@@ -612,7 +605,7 @@ static int image_build(struct process *p, const struct process_image *exe, const
         }
         space->anon_pages++;
     }
-    ib->rec = exec_record_make(exe->name, envp);
+    ib->rec = exec_record_make(exe->name, exe->via, argv, envp);
     if (ib->rec == NULL) {
         rc = -ENOMEM;
         goto fail;
@@ -1029,8 +1022,6 @@ int process_create_from_images(const struct process_image *exe, const struct pro
     p->exec_entry = ib->info.entry;
     p->interp_base = ib->interp_base;
     strlcpy(p->exec_path, exe->path, sizeof(p->exec_path));
-    memcpy(p->cmdline, ib->cmdline, ib->cmdline_len);
-    p->cmdline_len = ib->cmdline_len;
     p->exec_rec = ib->rec, p->chrooted_since_exec = false;   /* not yet published: no lock needed */
     uint64_t entry = ib->entry, sp = ib->sp, info_entry = ib->info.entry;
     unsigned nr_segments = ib->info.nr_segments;
@@ -1163,8 +1154,6 @@ static void fork_inherit(struct process *p, struct process *parent)
     p->interp_base = parent->interp_base;
     p->exec_entry = parent->exec_entry;
     strlcpy(p->exec_path, parent->exec_path, sizeof(p->exec_path));
-    memcpy(p->cmdline, parent->cmdline, parent->cmdline_len);
-    p->cmdline_len = parent->cmdline_len;
     p->exec_rec = exec_record_get(parent->exec_rec);   /* shared, never copied: nothing writes one */
     spin_unlock_irqrestore(&parent->lock, s);
     rlimits_apply_files(&p->handles, &p->rlim);
@@ -1387,8 +1376,6 @@ int process_exec_images(const struct process_image *exe, const struct process_im
     p->exec_entry = ib->info.entry;
     p->interp_base = ib->interp_base;
     strlcpy(p->exec_path, execfn, sizeof(p->exec_path));
-    memcpy(p->cmdline, ib->cmdline, ib->cmdline_len);
-    p->cmdline_len = ib->cmdline_len;
     struct exec_record *old_rec = p->exec_rec;
     p->exec_rec = ib->rec;
     p->chrooted_since_exec = false;   /* this exec's name is in the current root */

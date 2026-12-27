@@ -32,7 +32,7 @@ typedef uint32_t pid_t;
 #define PROCESS_TID_FIRST 0x08000000u   /* of all threads but the first, which has the pid: past every pid, and ~n << 3, a CPU clock's id, negative */
 #define PROCESS_NAME_MAX 32
 /* What /proc/<pid>/cmdline keeps of argv: the first this many bytes. */
-#define PROCESS_CMDLINE_MAX 256
+#define PROCESS_CMDLINE_MAX 16383
 /* What /proc/<pid>/environ keeps of envp: the first this many bytes, a
  * page less the byte procfs keeps for a terminator (shell completeness S3). */
 #define PROCESS_ENVIRON_MAX 4095
@@ -42,26 +42,31 @@ typedef uint32_t pid_t;
 #define PERSONALITY_AUXV_WORDS 64
 
 /* What exec recorded for /proc (shell completeness S3; process design, "The exec record"): the executable's
- * traversed name, the environment it was given and the auxiliary vector it was started with. Made once per exec
+ * traversed name, the arguments and the environment it was given and the auxiliary vector it was started with. Made once per exec
  * (and spawn), never written after, and shared by reference: a fork child takes a reference to its parent's
  * rather than a copy. `p->exec_rec` is read and replaced under `p->lock`; a reader takes a reference there and
  * copies outside. The kernel keeps these because it cannot read them back safely from the process's memory: the
  * space can be torn down under the reader (P34). */
 struct exec_record {
+    struct vnode *vn;   /* the program's file as exec found it, referenced: what the link leads to; or NULL */
     uint32_t refs;      /* atomic */
     uint16_t exe_len;   /* 0: no name (an image from the boot archive) */
-    uint16_t env_len;
+    uint16_t arg_len, env_len;
     uint32_t auxv_words;                     /* 0: none */
     uint64_t auxv[PERSONALITY_AUXV_WORDS];   /* as on the initial stack, its AT_NULL pair last */
-    char data[];        /* the name, its NUL, then env_len bytes of NUL-terminated strings */
+    char data[];        /* the name, its NUL, then the two texts of NUL-terminated strings */
 };
 static inline const char *exec_record_exe(const struct exec_record *r)
 {
     return r->data;
 }
-static inline const char *exec_record_env(const struct exec_record *r)
+static inline const char *exec_record_args(const struct exec_record *r)
 {
     return r->data + r->exe_len + 1;
+}
+static inline const char *exec_record_env(const struct exec_record *r)
+{
+    return exec_record_args(r) + r->arg_len;
 }
 void exec_record_put(struct exec_record *r);
 
@@ -286,11 +291,6 @@ struct process {
     struct thread *main_thread;        /* the first thread; its Linux tid is the pid */
     uint64_t interp_base, exec_entry;  /* dynamic executables: the interpreter's bias, the program's entry */
     char exec_path[128];               /* AT_EXECFN */
-    /* argv as exec gave it, each string NUL-terminated, back to back and
-     * cut at PROCESS_CMDLINE_MAX: what /proc/<pid>/cmdline reads. Set
-     * with exec_path, under `lock` at exec; a fork child inherits it. */
-    char cmdline[PROCESS_CMDLINE_MAX];
-    uint16_t cmdline_len;
     uint64_t start_ns;                 /* clock_now_ns when made (spawn or fork); exec keeps it */
     /* Linux's "dumpable" (prctl PR_SET_DUMPABLE): who may look into it
      * (/proc's P5) or trace it (ptrace.cee). 1 when made and at exec, copied
@@ -432,6 +432,7 @@ struct process_image {
      * (docs/audit/next-subsystem-elf-shared-text.md). NULL for an image
      * that is only bytes -- the boot archive's. */
     struct vnode *vn;
+    struct vnode *via;  /* as the walk found it, referenced: a bind's or an overlay's vnode for `vn`, or `vn` */
 };
 int process_create_from_images(const struct process_image *exe, const struct process_image *interp, const char *name,
                                const char *const argv[], const char *const envp[],

@@ -236,7 +236,7 @@ Open lines (struck lines are not counted):
 - **LX-18** nice-to-have, M. SysV shm: `SHM_RND`/`REMAP`, `IPC_SET`, lock/info operations, owner/creator ids, huge pages, IPC namespaces.
 - **LX-19** nice-to-have, S. `rseq` is `-ENOSYS`.
 - **LX-20** nice-to-have, S. `prctl` is the dumpable flag alone.
-- **LX-21** nice-to-have, M. `chroot` is refused to a multi-threaded process (P39).
+- **LX-21** nice-to-have, M. `chroot` is refused to a thread that shares its view of files with others (P39); after `unshare(CLONE_FS)` or `CLONE_NEWNS` it has one of its own.
 - **LX-22** nice-to-have, S. `fchown` on a pipe or socket is `EBADF`; no time zone kept by `settimeofday`.
 - **LX-23** nice-to-have, M. glibc's dynamic linker untried; no vDSO (`AT_SYSINFO_EHDR`).
 
@@ -488,7 +488,7 @@ Open lines (struck lines are not counted):
 - **VFS-2** correctness, S. `chown`/`chmod` on procfs or devfs changes only the cached vnode.
 - **VFS-3** correctness, M. A read whose copy-out faults loses what the object took from its source (pipes, console, pty), except signalfd.
 - ~~**VFS-4** usability, M. No hard links (`link`/`linkat`).~~ Done by roadmap 1.2 A2, its second PR: `link`/`linkat` and the native `SYS_link` over `vfs_link`, on ramfs and cosmofs; a file dies with its last name (`docs/kernel-services/vfs/design.md`, "Hard links").
-- **VFS-5** usability, M. No mount propagation (`MS_SHARED` is `-EINVAL`), and no options but tmpfs's and an overlay's; and a bind of one file of `/proc` shows the text of the moment it was made, where Linux makes it anew at each open. (Overlays: done 2026-12-24, `overlay-mounts`. Remount, bind, move, `nosuid`, `nodev`, `noexec`, `MNT_DETACH`, `UMOUNT_NOFOLLOW` and `pivot_root`: done 2026-12-24, `container-view`.)
+- **VFS-5** usability, M. No mount propagation (`MS_SHARED` is `-EINVAL`), and no options but those of tmpfs, `devpts` and an overlay; and a bind of one file of `/proc` shows the text of the moment it was made, where Linux makes it anew at each open. (Overlays: done 2026-12-24, `overlay-mounts`. Remount, bind, move, `nosuid`, `nodev`, `noexec`, `MNT_DETACH`, `UMOUNT_NOFOLLOW` and `pivot_root`: done 2026-12-24, `container-view`.)
 - ~~**VFS-6** usability, S. The native ABI has no `chmod`, `chown`, `chroot`, `utimes` or `umask`; the Linux umask is not applied to native creation.~~ Done by roadmap 1.2 A2, its second PR: `SYS_chmod`, `SYS_chown`, `SYS_chroot`, `SYS_utimes` and `SYS_umask`, and every native creation takes the umask (`docs/kernel/syscall/api.md`).
 - **VFS-7** nice-to-have, S. Character devices have no numbers (`st_rdev` 0), so `ps` cannot name a terminal. (Disks have them since 2026-12-23, `disk-nodes`.)
 - ~~**VFS-8** usability, S. No `/proc/filesystems` (BusyBox `mount` without `-t` fails).~~ Done 2026-12-23 ([report](audit/2026-12-23-fat-files-report.md)).

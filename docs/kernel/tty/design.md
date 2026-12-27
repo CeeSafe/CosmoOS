@@ -312,7 +312,7 @@ same hook lets pipe ends report `COSMO_DT_FIFO` and sockets
 `COSMO_DT_SOCK`, so `sys_fstat` works on files, the console, pipes and
 sockets.
 
-## Pseudo-terminals (`kernel/tty/pty.c`; roadmap M4)
+## Pseudo-terminals (`kernel/tty/pty.cee`; roadmap M4)
 
 A pseudo-terminal is a terminal whose keyboard and screen are a program:
 an ssh server, a terminal multiplexer. Opening `/dev/ptmx` creates a
@@ -355,9 +355,21 @@ name is removed so nothing opens it again. The pair is freed when the
 master, every slave open and every caller holding its terminal
 (`tty_get`) are gone: one kobject reference each.
 
-Lock order: `g_ttys_lock -> tty.lock -> pty.olock`. Echo runs under the
+Lock order: `g_ttys_lock -> tty.lock -> Pair.queue`. Echo runs under the
 line discipline's lock and queues into the master's; nothing takes them
 the other way.
+
+### File systems of terminals
+
+A pts filesystem is a type of its own, `devpts`, and every mount of it is
+another one, with a `ptmx` in it and slaves numbered from 0. The machine's is
+at `/dev/pts`, and `/dev/ptmx` makes its pairs there. A container mounts its
+own and has `/dev/ptmx` lead to that one's, so it sees and opens only its own
+terminals. The options say the slaves' mode and group (`mode=`, `gid=`) and
+who may open the `ptmx` (`ptmxmode=`, nobody until then, as on Linux). A
+slave belongs to whoever opened its master, and has the filesystem's group
+whoever that is. The filesystem cannot go while a
+master made through it is open.
 
 ### Many terminals
 

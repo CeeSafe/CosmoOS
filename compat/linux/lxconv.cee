@@ -575,6 +575,8 @@ fn statFromNative(st: borrow cosmo_stat, out: borrow mut lx_stat, narrow: borrow
     if (st.kind == COSMO_DT_BLK) {
         let number = diskNumber(st.ino);
         out.st_rdev = makedev(truncate<u32>(number >> 32), truncate<u32>(number & 0xFFFFFFFF)); // no size: the ioctls tell it
+    } else if (st.kind == COSMO_DT_CHR) {
+        out.st_rdev = makedev(truncate<u32>(st.size >> 32), truncate<u32>(st.size & 0xFFFFFFFF));
     } else {
         out.st_size = truncate<i64>(st.size);
         out.st_blocks = truncate<i64>((st.size + 511) / 512);
@@ -604,6 +606,9 @@ fn statxFromNative(st: borrow cosmo_stat, out: borrow mut lx_statx) {
         let number = diskNumber(st.ino);
         out.stx_rdev_major = truncate<u32>(number >> 32);
         out.stx_rdev_minor = truncate<u32>(number & 0xFFFFFFFF);
+    } else if (st.kind == COSMO_DT_CHR) {
+        out.stx_rdev_major = truncate<u32>(st.size >> 32);
+        out.stx_rdev_minor = truncate<u32>(st.size & 0xFFFFFFFF);
     } else {
         out.stx_size = st.size;
         out.stx_blocks = (st.size + 511) / 512;

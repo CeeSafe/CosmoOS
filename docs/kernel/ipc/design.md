@@ -279,6 +279,15 @@ byte, so ancillary items stay with the bytes they were sent with and
 two sends' handles are never delivered in one read. The conn is freed
 when both ends have let go (`ends == 0`), as the pipe is.
 
+**A `SOCK_SEQPACKET` connection** (the container-devices unit) is a
+stream's connection with a datagram's messages. A send is queued whole or
+waits until it can be: `-EMSGSIZE` past the queue's size, and no more than
+`UNIX_DGRAM_MAX` messages wait. A read takes one message, and what does not
+fit in its buffer is gone (`MSG_TRUNC`). The end, `EPIPE`, `listen`,
+`accept` and `SO_PEERCRED` are the stream's. A name serves its own type
+alone: a stream's `connect` to it is `-EPROTOTYPE`. Podman speaks to a
+container's monitor this way.
+
 **A listener** (`listen` on a bound stream socket) keeps an accept
 queue bounded by the backlog (at most `UNIX_BACKLOG_MAX`, 128) and the
 credentials of the process that called `listen`. `connect` makes the
