@@ -5496,3 +5496,7 @@ See the [history index](README.md).
   - `test_entropy`.
   - Backlog SEC-6 closed.
   - Report: `docs/audit/2026-12-25-entropy-health-report.md`.
+- **A probe that was moved** (2026-12-27, `moved-probe`):
+  - `sched-load` blamed placement for a move of `test-chaos`. A batch of probes with a move in
+    it is made anew.
+  - Backlog TEST-44. Report: `docs/audit/2026-12-27-moved-probe-report.md`.
