@@ -161,6 +161,18 @@ def stage_install(args, results):
     results.append(f"install: {da} --mirror {db} in {t_inst:.1f}s")
 
 
+def wait_missing(b, start):
+    """The pool says that the pulled disk's copy is MISSING; when it says something else, or nothing, that is told."""
+    copy = r"pool: cosmo-root: member 0 copy \d+ \(\S+\) "
+    try:
+        said = wait_line(b, copy + r"(\w+) \(-?\d+\)", start, 30, "the removal")
+    except Fail as e:
+        last = "\n".join(b.text()[start:].splitlines()[-40:])
+        raise Fail(f"{e}\nthe machine's last lines:\n{last}") from None
+    if said.group(1) != "MISSING":
+        raise Fail(f"the removal: the pulled disk's copy is not MISSING: {said.group(0)}")
+
+
 def stage_replace(args, results, sock):
     work = args.workdir
     a, bimg, c = disk(work, "a"), disk(work, "b"), disk(work, "c")
@@ -183,7 +195,7 @@ def stage_replace(args, results, sock):
         t0 = time.monotonic()
         q.cmd("device_del", id="dbdev")
         q.wait_event("DEVICE_DELETED", "dbdev", 20)
-        wait_line(b, r"pool: cosmo-root: member 0 copy \d+ \(\S+\) MISSING", start, 30, "the removal")
+        wait_missing(b, start)
         t_missing = time.monotonic() - t0
         out = status(b)
         need(out, r"^pool / \(cosmo-root\): DEGRADED", "cosmo-pool status after the removal")

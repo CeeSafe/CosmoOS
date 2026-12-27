@@ -28,8 +28,9 @@ _Static_assert(EINVAL == 22 && ENOSPC == 28 && EEXIST == 17 && ENODEV == 19 && E
                    EAGAIN == 11 && EBUSY == 16 && ENOENT == 2 && BIO_PREFLUSH == 1 && BIO_FUA == 2,
                "pool's errno.h and blk.h values");
 
-/* The digest of the C (pool.c, 2026-11-06), which the CeeSafe port gives. */
-#define POOL_DIGEST 0xb210836b3a1c3655ull
+/* The digest of the C (pool.c, 2026-11-06), which the CeeSafe port gave, was 0xb210836b3a1c3655. Recorded anew
+ * 2026-12-27: an error of a device that is gone makes its copy MISSING, whatever the error (BLK-15). */
+#define POOL_DIGEST 0x6bcb9a2701d81087ull
 #define ROUNDS 200000u
 #define SEED 0xC05F5FA2026B0014ull
 
@@ -156,8 +157,12 @@ static void reshape(struct tdev *d)
     note(7, d->bd.capacity);
 }
 
+static const struct tdev *g_broken;   /* answers -EIO to everything */
+
 static int draw_rc(struct tdev *d)
 {
+    if (d == g_broken)
+        return -EIO;
     unsigned r = pick(100);
     if (r >= d->fail_pct)
         return 0;
@@ -600,10 +605,48 @@ static void test_digest(void)
     EXPECT(g_digest == POOL_DIGEST);
 }
 
+/* BLK-15: a driver answers -EIO for what it held when its disk was pulled out. That copy is missing, not broken, at a
+ * read, a write and a flush, whatever the fault count allows; the same answer from a disk that is there still counts. */
+static void test_pulled(void)
+{
+    struct blkdev *a = &g_dev[0].bd, *b = &g_dev[1].bd;
+    for (unsigned i = 0; i < 2; i++) {
+        memset(&g_dev[i], 0, sizeof(g_dev[i]));
+        g_dev[i].id = i;
+        g_dev[i].bd.obj.refcount = 1;
+        g_dev[i].bd.sector_size = 512;
+        g_dev[i].bd.capacity = 1000 * 8;
+        snprintf(g_dev[i].bd.name, sizeof(g_dev[i].bd.name), "vd%c", 'a' + i);
+    }
+    harness_klog_min = KLOG_ERROR + 1;
+    g_fail_in = -1;
+    for (unsigned gone = 0; gone < 2; gone++)
+        for (unsigned op = 0; op < 3; op++)
+            for (uint32_t limit = 0; limit < 3; limit++) {
+                struct spool *p = NULL;
+                EXPECT(pool_open(a, &p) == 0 && pool_add_copy(p, 0, b) == 0);
+                g_pool_fault_errors = limit;
+                b->gone = gone;
+                g_broken = &g_dev[1];
+                int rc = op == 0   ? pool_read_copy(p, 3, 1, g_buf)
+                         : op == 1 ? pool_write_copy(p, 3, 1, g_buf)
+                                   : pool_flush(p);
+                g_broken = NULL;
+                enum pool_copy_state s = p->m[0].copy[1].state;
+                EXPECT(rc == (op == 2 ? 0 : -EIO));   /* the other copy flushed; never -ENODEV: "it may not be read" */
+                EXPECT(s == (gone ? POOL_COPY_MISSING : op == 2 ? POOL_COPY_FAULTED : POOL_COPY_ONLINE));
+                b->gone = 0;
+                pool_close(p);
+            }
+    harness_klog_min = KLOG_WARN;
+    EXPECT(a->obj.refcount == 1 && b->obj.refcount == 1);
+}
+
 int main(void)
 {
     static const struct host_test tests[] = {
         { "pool_digest", test_digest },
+        { "pool_pulled", test_pulled },
     };
     return harness_run(tests, sizeof(tests) / sizeof(tests[0]));
 }
