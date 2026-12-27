@@ -423,13 +423,10 @@ static int populate(void)
     /* Roadmap M5: the server holds what it needs and nothing more -- net
      * for port 22, cred for a session's setgid/initgroups/setuid -- so a
      * root login over ssh has those two and cannot mount, administer the
-     * machine, signal others' processes or open raw devices. */
-    if (write_file("/etc/svc/dropbear",
-                   "# The ssh server (roadmap M4): its host key at the first boot, then dropbear.\n"
-                   "exec /bin/sh /etc/dropbear/start\n"
-                   "privileges net cred\n"
-                   "restart always\n", 0644) < 0)
-        return -1;
+     * machine, signal others' processes or open raw devices. A copy, as
+     * every service that is started is, so that a signed list has it. */
+    if (install_copy_file("/usr/share/svc/dropbear", MNT "/etc/svc/dropbear", 0644) < 0)
+        return fprintf(stderr, "cosmo-install: /etc/svc/dropbear: %s\n", strerror(errno)), -1;
     return 0;
 }
 

@@ -27,6 +27,9 @@
 #include <time.h>
 #include <unistd.h>
 
+const char *signedfile_hold(const char *path);   /* userland/lib/signedfile.cee */
+const char *signedfile_command(const char *const argv[]);
+
 #define SVC_DIR "/etc/svc"
 #define START_MS 10000   /* a service that is neither up nor ended by then did not start */
 #define STOP_MS  30000   /* a service's own time to end after SIGTERM */
@@ -84,9 +87,7 @@ static void trim(char *s)
         s[--n] = '\0';
 }
 
-/* Split on spaces in place. Local rather than strtok: this libc has no
- * strtok, and a splitter with no static state is the better thing to
- * add anyway. Returns NULL when there is nothing left. */
+/* Split on spaces in place; NULL when nothing is left. Local: this libc has no strtok, whose state is static anyway. */
 static char *next_word(char **p)
 {
     char *s = *p;
@@ -105,11 +106,8 @@ static char *next_word(char **p)
     return start;
 }
 
-/*
- * A number, or nothing. atoi answers 0 for text, which for `user` means
- * a typo asks for uid 0 -- the one value that must never be reached by
- * accident. Every number in a definition goes through here.
- */
+/* A number, or nothing. atoi answers 0 for text, which for `user` means a typo asks for uid 0 -- the one value that must
+ * never be reached by accident. Every number in a definition goes through here. */
 static int parse_uint(const char *s, unsigned long long max, unsigned long long *out)
 {
     if (*s == '\0')
@@ -141,19 +139,16 @@ static int yes_no(const char *v, int *out)
     return -1;
 }
 
-/*
- * Read one definition. An unknown key is an error rather than a warning:
- * a typo in `root` or `user` would otherwise leave a service running
- * with more authority than its author wrote down, and the file is the
- * only place that authority is stated (U9).
- */
+/* Read one definition. An unknown key is an error rather than a warning: a typo in `root` or `user` would otherwise leave
+ * a service running with more authority than its author wrote down, and the file alone states that authority (U9). */
 static int load(const char *name, struct service *s)
 {
     char path[128];
     snprintf(path, sizeof(path), SVC_DIR "/%s", name);
-    FILE *f = fopen(path, "r");
+    const char *why = signedfile_hold(path);   /* a supervisor holds its script instead, the others end soon */
+    FILE *f = why ? NULL : fopen(path, "r");
     if (f == NULL) {
-        fprintf(stderr, "svc: %s: %s\n", path, strerror(errno));
+        fprintf(stderr, "svc: %s: %s\n", path, why ? why : strerror(errno));
         return -1;
     }
     memset(s, 0, sizeof(*s));
@@ -337,12 +332,8 @@ static ssize_t slurp_path(const char *path, char *buf, size_t n)
     return len;
 }
 
-/*
- * A field of /proc/<pid>/stat, counted as proc(5) counts them: 4 the
- * parent, 22 the start time in ticks (USR-8). The name in parentheses
- * may hold spaces, so the fields are counted from the last ')'. -1 when
- * the process is gone or there is no /proc.
- */
+/* A field of /proc/<pid>/stat, counted as proc(5) counts them: 4 the parent, 22 the start time in ticks (USR-8). The name
+ * in parentheses may hold spaces, so the fields are counted from the last ')'. -1: the process is gone, or no /proc. */
 static long long proc_stat_field(pid_t pid, int want)
 {
     char path[64], buf[512];
@@ -531,6 +522,11 @@ static int supervise(const char *name)
     argv[argc] = NULL;
     if (argc == 0) {
         log_line(log, "svc: %s: nothing to run\n", name);
+        return 2;
+    }
+    const char *why = signedfile_command(argv);   /* its script is held: nobody changes it while it is supervised */
+    if (why) {
+        log_line(log, "svc: %s: not started: %s: %s\n", name, argv[1], why);
         return 2;
     }
 

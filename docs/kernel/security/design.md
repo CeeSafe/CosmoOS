@@ -775,7 +775,9 @@ change and each time its cache was dropped whole, at some hundreds of megabytes 
   and so can a program that is made to. This keeps files out, not an attacker who already runs code from
   making more of it.
 - What an interpreter *reads* is data to the kernel: `sh FILE`, a Python module. The scripts that
-  start the system are backlog SEC-1.
+  start the system and its services are looked at by those who start them
+  ([userland](../../userland/design.md), "The scripts that start the system"), with a mapping to run from that nothing
+  jumps into: it asks the kernel's question, and keeps the file from being written to while it stands.
 - Programs of a container's ordinary image, and what `cc` makes here, are in no list and do not run.
 - A package signed only by a key that was added to `/etc/pkg/keys` installs, and does not run:
   that file is on the disk that is not trusted. The kernel's keys are those it was built with.

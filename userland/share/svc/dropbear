@@ -1,0 +1,4 @@
+# The ssh server (roadmap M4): its host key at the first boot, then dropbear.
+exec /bin/sh /etc/dropbear/start
+privileges net cred
+restart always

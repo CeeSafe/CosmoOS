@@ -106,7 +106,8 @@ ifeq ($(SELFTEST),1)
 USER_PROGRAMS += $(USER_TEST_PROGRAMS)
 endif
 PROG_DIR_init := init
-PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c userland/lib/signedlists.c
+PROG_EXTRA_SRCS_init := userland/lib/rootsnap.c userland/lib/signedlists.c userland/lib/signedfile.c
+PROG_EXTRA_SRCS_svc := userland/lib/signedfile.c
 
 # A program is one file, plus whatever PROG_EXTRA_SRCS_<name> lists. A program written in CeeSafe (its
 # userland/<dir>/<name>.cee in scripts/cee-gen.py's PORTS; roadmap 1.3 R2) is the C generated from it; freestanding
@@ -151,6 +152,7 @@ USER_ARCHIVE_ENTRIES := \
 	etc/svc/greeter=$(ROOT)/userland/etc/svc/greeter \
 	etc/svc/syslogd=$(ROOT)/userland/etc/svc/syslogd etc/svc/klogd=$(ROOT)/userland/etc/svc/klogd \
 	etc/svc/netcfg=$(ROOT)/userland/etc/svc/netcfg etc/ntp.conf=$(ROOT)/userland/etc/ntp.conf \
+	usr/share/svc/dropbear=$(ROOT)/userland/share/svc/dropbear \
 	usr/share/svc/ntpd=$(ROOT)/userland/share/svc/ntpd usr/share/svc/crond=$(ROOT)/userland/share/svc/crond \
 	etc/pkg/repos.conf=$(ROOT)/userland/etc/pkg/repos.conf etc/pkg/provides=$(ROOT)/userland/etc/pkg/provides \
 	etc/cosmo-release.conf=$(ROOT)/userland/etc/cosmo-release.conf \
@@ -162,7 +164,7 @@ endif
 USER_ARCHIVE_DEPS := $(USER_ELFS) $(ROOT)/userland/etc/rc $(ROOT)/userland/etc/fstab $(ROOT)/userland/etc/rc.test $(ROOT)/userland/etc/rc.linux \
 	$(ROOT)/userland/etc/pkg/repos.conf $(ROOT)/userland/etc/pkg/provides $(ROOT)/userland/etc/cosmo-release.conf $(PKG_TRUST_PUBS) $(ROOT)/userland/etc/passwd $(ROOT)/userland/etc/group $(ROOT)/userland/etc/hosts \
 	$(ROOT)/userland/etc/svc/hello $(ROOT)/userland/etc/svc/greeter $(ROOT)/userland/etc/svc/syslogd $(ROOT)/userland/etc/svc/klogd \
-	$(ROOT)/userland/etc/svc/netcfg $(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/crond \
+	$(ROOT)/userland/etc/svc/netcfg $(ROOT)/userland/etc/ntp.conf $(ROOT)/userland/share/svc/ntpd $(ROOT)/userland/share/svc/dropbear $(ROOT)/userland/share/svc/crond \
 	$(ROOT)/userland/system/cosmo-console.sh $(ROOT)/userland/system/cosmo-welcome.sh $(ROOT)/userland/etc/profile
 
 .PHONY: userland

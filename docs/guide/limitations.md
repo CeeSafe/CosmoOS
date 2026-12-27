@@ -41,7 +41,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - Verified boot covers the loader's three files (kernel, boot archive,
   command line). On the root filesystem **programs are verified only when
   you ask for it** ([Privileges](privileges.md#only-signed-programs)), and
-  scripts and settings are not. An older signed
+  settings are not. An older signed
   release is refused only once a release with a higher security version
   has run ([Upgrading](upgrading.md), "When an older system is refused").
 - **Measured boot records and refuses nothing** by itself
@@ -59,7 +59,7 @@ gaps in the [deferred-work inventory](../audit/2026-09-deferred-work-inventory.m
 - **One user, root.** Privileges, not uids, separate what processes may
   do ([Privileges](privileges.md)). A root session holding fewer
   privileges can still rewrite files in `/etc` that a later boot runs
-  with all of them (M5 report, inventory 2.9).
+  with all of them, unless [only signed programs run](privileges.md#only-signed-programs).
 
 ## Shell and commands
 

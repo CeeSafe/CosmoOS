@@ -797,6 +797,8 @@ PORTS = [
      "What cosmo-tpm asks of a TPM 2.0 through /dev/tpm0 (docs/userland/design.md)", None, False),
     ("userland/lib/signedlists.cee", "userland/lib/signedlists.c",
      "The signed lists of files that a system carries (docs/kernel/security/design.md)", None, False),
+    ("userland/lib/signedfile.cee", "userland/lib/signedfile.c",
+     "A script about to start, looked at as a program is (docs/kernel/security/design.md)", None, False),
     ("userland/system/cosmo-programs.cee", "userland/system/cosmo-programs.c",
      "cosmo-programs: whether only signed programs run here", None, False),
     ("userland/system/espfile.cee", "userland/system/espfile.c",
