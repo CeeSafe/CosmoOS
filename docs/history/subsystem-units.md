@@ -5602,10 +5602,12 @@ See the [history index](README.md).
   - `test_audit`; `tools/audit-clock-probe.py`.
   - Backlog SEC-28 and TEST-46 closed.
   - Report: `docs/audit/2026-12-27-audit-clock-report.md`.
-- **A full table, asked once** (2026-12-27, `full-table`):
+- **Two tests on a busy machine** (2026-12-27, `full-table`):
   - `virtio-remove-inflight` checks what its wait saw; a bio taken before the
     hold can be completed between the two. `tools/full-table-probe.py`.
-  - Backlog TEST-49. Report: `docs/audit/2026-12-27-full-table-report.md`.
+  - `lxnet` waits for a container's connections to end before it takes the way to
+    it: `tools/lxnet-settled-probe.py`.
+  - Backlog TEST-49 and TEST-50. Report: `docs/audit/2026-12-27-full-table-report.md`.
 - **The scripts that start the system** (2026-12-25, `start-scripts`):
   - Where only signed programs run, init and `svc` ask for `/etc/rc`, the console's
     session, each service's definition and its script: `userland/lib/signedfile.cee`.

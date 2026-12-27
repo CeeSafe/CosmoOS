@@ -3,7 +3,7 @@
 (TEST-49; docs/audit/2026-12-27-full-table-report.md).
 
     full-table-probe.py [--old] [--arch x86_64|aarch64] [--smp 4]
-                        [--tree REV] [--fix REV]
+                        [--tree REV]
 
 One debug boot. `virtio-remove-inflight` keeps a disk's completions on the
 ring and waits until more bios are out than the disk's table holds. The probe
@@ -12,9 +12,9 @@ as the test has seen the full table, before another bio comes:
   fixed  the test goes on with what it saw, and passes.
   --old  it counts once more, finds one too few and fails.
 
---old reverse-applies the fix commit in a throwaway worktree. The boot's
-log stays under out/full-table-probe/<arch>-<mode>. Exit 0 when the
-mode shows what it should, else 1.
+The build is in a throwaway worktree. The boot's log stays under
+out/full-table-probe/<arch>-<mode>. Exit 0 when the mode shows what it
+should, else 1.
 """
 import argparse
 from pathlib import Path
@@ -25,7 +25,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SUBJECT = "selftest: virtio-remove-inflight asks once whether the table is full"
 TEST = "kernel/device/devtest.c"
 DRIVER = "drivers/virtio/virtio_blk.c"
 EDITS = (
@@ -69,7 +68,6 @@ def main() -> int:
     ap.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--tree", default="HEAD")
-    ap.add_argument("--fix")
     a = ap.parse_args()
     mode = "old" if a.old else "fixed"
     work = ROOT / "out" / "full-table-probe" / f"{a.arch}-{mode}"
@@ -79,16 +77,7 @@ def main() -> int:
     subprocess.run(["git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), a.tree], check=True,
                    stdout=subprocess.DEVNULL)
     try:
-        if a.old:
-            sha = a.fix or subprocess.check_output(
-                ["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--fixed-strings", f"--grep={SUBJECT}", a.tree],
-                text=True).strip()
-            if not sha:
-                sys.exit(f"no commit '{SUBJECT}' reachable from {a.tree}; name it with --fix")
-            patch = subprocess.check_output(["git", "-C", str(ROOT), "show", "--format=", sha])
-            subprocess.run(["git", "-C", str(tree), "apply", "-R"], input=patch, check=True)
-        check = CHECKS[a.old]
-        for name, what, by in (*EDITS, (TEST, check, WINDOW + check + "        g_late = 3;\n")):
+        for name, what, by in (*EDITS, (TEST, CHECKS[0], WINDOW + CHECKS[a.old] + "        g_late = 3;\n")):
             text = (tree / name).read_text()
             if text.count(what) != 1:
                 sys.exit(f"{name}: not there exactly once: {what!r}")
