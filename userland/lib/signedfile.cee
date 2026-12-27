@@ -8,10 +8,10 @@
 @header("cosmo/sysctl.h", "errno.h", "fcntl.h", "stdio.h", "string.h", "sys/mman.h", "unistd.h")
 extern "C" {
     const EACCES: i32 = 13;
-    const ENOENT: i32 = 2;
     @cvalue("PROT_READ | PROT_EXEC")
     const TO_RUN: i32 = 5;
     const MAP_PRIVATE: i32 = 16;
+    const SEEK_SET: i32 = 0;
     const SEEK_END: i32 = 2;
     @cvalue("O_RDONLY")
     const READING: i32 = 0;
@@ -29,6 +29,8 @@ extern "C" {
 /// The one mapping that a program has: its place, and its length or 0.
 static heldAt: AtomicUSize = AtomicUSize.constant(0);
 static heldLength: AtomicUSize = AtomicUSize.constant(0);
+/// The descriptor of the script that signedfile_command gave last, or 0, which is always its standard input.
+static heldScript: AtomicU32 = AtomicU32.constant(0);
 
 /// Whether only signed programs run here, or that cannot be told: a look then does no harm, since the kernel refuses
 /// nothing where any may run.
@@ -40,32 +42,24 @@ unsafe fn strict() -> bool {
 }
 
 /// Lets go of the file that is held, if one is.
-/// Safety: the mapping is the one that hold made, and heldLength is taken, so it is given back once.
+/// Safety: the mapping and the descriptor are the ones that this file made, and each is taken, so it is given back once.
 fn letGo() {
     let length = heldLength.swapWith(0, Ordering.Relaxed);
     if (length != 0) {
         let _ = unsafe { munmap(heldAt.loadWith(LoadOrdering.Relaxed) as *mut void, length) };
     }
+    let script = heldScript.swapWith(0, Ordering.Relaxed);
+    if (script != 0) {
+        let _ = unsafe { close(truncate<i32>(script)) };
+    }
 }
 
-/// Looks at the file `path` where only signed programs run, and lets go of the one before it. Null when the file may be
-/// used, which it is everywhere else, and it is held then: nobody writes to it before the next call here. Why not,
-/// otherwise. A file that is not there is the reader's to find missing.
-/// Safety: `path` is a terminated string.
-@export("signedfile_hold")
-unsafe fn hold(path: *CChar) -> *CChar {
-    letGo();
-    let none = 0 as *CChar;
-    if (!strict()) {
-        return none;
-    }
-    let fd = open(path, READING);
-    if (fd < 0) {
-        return if (errnoPlace().read() == ENOENT) none else strerror(errnoPlace().read()) as *CChar;
-    }
+/// Why the open file `fd` may not be used where only signed programs run, or null when it may; it is held then.
+/// Safety: `fd` is the caller's.
+unsafe fn look(fd: i32) -> *CChar {
     let size = lseek(fd, 0, SEEK_END);
     var rc = 0;
-    if (size < 0) {
+    if (size < 0 || lseek(fd, 0, SEEK_SET) != 0) {
         rc = EACCES; // no file of bytes, so in no list
     } else if (size > 0) {
         // The native mmap takes whole pages alone.
@@ -78,8 +72,28 @@ unsafe fn hold(path: *CChar) -> *CChar {
             heldLength.storeWith(pages, StoreOrdering.Relaxed);
         }
     }
-    close(fd);
-    return if (rc == 0) none else if (rc == EACCES) "it is in no signed list\0".ptr as *CChar else strerror(rc) as *CChar;
+    return if (rc == 0) 0 as *CChar else if (rc == EACCES) "it is in no signed list\0".ptr as *CChar else strerror(rc) as *CChar;
+}
+
+/// Opens the file `path` to be read by whoever calls, and lets go of the one before it. Where only signed programs run
+/// the file is looked at first, and held: nobody writes to it before the next call here. What counts is the descriptor:
+/// another file may have the name by the time that somebody opens it again. -1 and why not in `why`, otherwise.
+/// Safety: `path` is a terminated string; `why` is writable.
+@export("signedfile_open")
+unsafe fn openLooked(path: *CChar, why: *mut *CChar) -> i32 {
+    letGo();
+    let fd = open(path, READING);
+    if (fd < 0) {
+        why.write(strerror(errnoPlace().read()) as *CChar);
+        return -1;
+    }
+    let refused = if (strict()) look(fd) else 0 as *CChar;
+    if (!refused.isNull()) {
+        why.write(refused);
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 /// Whether `s` is `end`, or a path that ends with it after a slash.
@@ -96,18 +110,55 @@ unsafe fn textOf(s: *u8) -> Slice<static, u8> {
     return Slice.fromRaw(s, n);
 }
 
-/// signedfile_hold for the script of a command that is about to start: the file that a shell is given first. Any other
-/// command has none, and the kernel looks at its program itself.
+/// The place of the script in a command that gives a shell one: the first word that is no option. 0 when there is none,
+/// as with -c; the kernel looks at any other program itself.
 /// Safety: `argv` is a program's, with a null at its end.
-@export("signedfile_command")
-unsafe fn command(argv: **CChar) -> *CChar {
-    letGo();
+unsafe fn scriptOf(argv: **CChar) -> usize {
     let program = argv.read();
-    let script = if (program.isNull()) program else argv.add(1).read();
-    if (script.isNull()) {
-        return script;
+    if (program.isNull()) {
+        return 0;
     }
     let name = textOf(program as *u8);
-    let shell = isProgram(name, "sh".bytes()) || isProgram(name, "cosmo-sh".bytes());
-    return if (shell && (script as *u8).read() != '-') hold(script) else 0 as *CChar;
+    if (!isProgram(name, "sh".bytes()) && !isProgram(name, "cosmo-sh".bytes())) {
+        return 0;
+    }
+    var i: usize = 1;
+    while (i < 128) {
+        let word = argv.add(i).read();
+        if (word.isNull()) {
+            return 0;
+        }
+        let text = textOf(word as *u8);
+        if (text.length == 0 || text[0] != '-') {
+            return i;
+        }
+        for (c in text) {
+            if (c == 'c') {
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// signedfile_open for the script of a command that is about to start, if it has one, where only signed programs run. The
+/// shell is to read the file that was looked at, and not what has its name by then or at a later start: it is given the
+/// answer as descriptor 9, and its argument becomes that descriptor's name. -1 when nothing is to be given: all is well
+/// if `why` is null then, and otherwise it says why the command may not start.
+/// Safety: `argv` is a program's, writable, with a null at its end; `why` is writable.
+@export("signedfile_command")
+unsafe fn command(argv: *mut *CChar, why: *mut *CChar) -> i32 {
+    letGo();
+    why.write(0 as *CChar);
+    let at = scriptOf(argv as **CChar);
+    if (at == 0 || !strict()) {
+        return -1;
+    }
+    let fd = openLooked(argv.add(at).read(), why);
+    if (fd >= 0) {
+        heldScript.storeWith(truncate<u32>(fd), StoreOrdering.Relaxed);
+        argv.add(at).write("/proc/self/fd/9\0".ptr as *CChar);
+    }
+    return fd;
 }

@@ -237,8 +237,13 @@ def main():
         need(b.run("tail -c 5 /sbin/cosmo-programs | od -c"), r"n +e +w +e +r\r?$", "the newer program")
         runs(b, "the newer program", "cosmo-programs", r"^signed: \d+ files known, \d+ refused\r?$")
         need(b.run("ls /var/lib/programs"), r"^busybox-dyn +cosmoos +fortune +fortunes\r?$", "the lists after the upgrade")
+        # What the test image's start would run, if both of these are there.
+        need(b.status("mkdir -p /boot/tests && echo 'echo left behind' > /etc/rc.test", "test"), r"^test=0\r?$", "a test script")
 
     def asked(b):
+        if "left behind" in b.text():
+            raise Fail("/etc/rc.test ran")
+        need(b.status("rm /etc/rc.test && rmdir /boot/tests", "gone"), r"^gone=0\r?$", "without the test script")
         strict(b)
         does_not(b, "the program that the upgrade replaced", "/root/before", not_listed.format("/root/before"))
         need(b.status("cosmo-programs any", "off"), r"^off=0\r?$", "asking for any")
@@ -246,8 +251,15 @@ def main():
         services(b, True)
         need(b.run("echo 'echo left behind' >> /etc/dropbear/start"), r"Text file busy\r?$", "a script that is held")
         need(b.status("mkdir /root/good && for f in /etc/rc /etc/dropbear/start /sbin/cosmo-console; do cp $f /root/good/ && "
-                      "cp $f $f.new && echo 'echo left behind' >> $f.new && mv $f.new $f; done", "changed"),
+                      "cp $f $f.new && sed -i '2i echo left behind' $f.new && mv $f.new $f; done", "changed"),
              r"^changed=0\r?$", "changing the scripts")
+        # The server ends and is started again, by the script that was looked at and not by the one that has its name now.
+        log = "/var/log/svc/dropbear"
+        out = b.status(f"n=$(grep -c started, {log}); kill $(cat /run/svc/dropbear.child); for i in 1 2 3 4 5 6 7 8 9 10; do "
+                       f"sleep 1; [ $(grep -c started, {log}) -gt $n ] && break; done; [ $i -lt 10 ]", "again")
+        need(out, r"^again=0\r?$", "the ssh server's second start")
+        need(b.run(f"sleep 1; grep -c 'left behind' {log}"), r"^0\r?$", "what the second start runs")
+        services(b, True)
 
     def alone(b):
         need(b.text(), r"agree: no answer\r?$", "the question")

@@ -27,8 +27,8 @@
 #include <time.h>
 #include <unistd.h>
 
-const char *signedfile_hold(const char *path);   /* userland/lib/signedfile.cee */
-const char *signedfile_command(const char *const argv[]);
+int signedfile_open(const char *path, const char **why);   /* userland/lib/signedfile.cee */
+int signedfile_command(const char *argv[], const char **why);
 
 #define SVC_DIR "/etc/svc"
 #define START_MS 10000   /* a service that is neither up nor ended by then did not start */
@@ -145,8 +145,9 @@ static int load(const char *name, struct service *s)
 {
     char path[128];
     snprintf(path, sizeof(path), SVC_DIR "/%s", name);
-    const char *why = signedfile_hold(path);   /* a supervisor holds its script instead, the others end soon */
-    FILE *f = why ? NULL : fopen(path, "r");
+    const char *why = NULL;
+    int fd = signedfile_open(path, &why);   /* a supervisor holds its script instead, the others end soon */
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "r");
     if (f == NULL) {
         fprintf(stderr, "svc: %s: %s\n", path, why ? why : strerror(errno));
         return -1;
@@ -497,12 +498,9 @@ static int supervise(const char *name)
     pid_path(name, pidfile, sizeof(pidfile));
     child_path(name, childfile, sizeof(childfile));
 
-    /* Limits are set on this process and inherited by the service, so
-     * the supervisor lives under them too -- which is honest: it is
-     * part of what the service costs. */
-    /* A limit that cannot be set is not a warning: the service would
-     * then run without a restriction its definition asked for, which is
-     * the same failure as ignoring a key (U9). */
+    /* Limits are set on this process and inherited by the service, so the supervisor lives under them too -- which is
+     * honest: it is part of what the service costs. A limit that cannot be set is not a warning: the service would then
+     * run without a restriction its definition asked for, which is the same failure as ignoring a key (U9). */
     for (int i = 0; i < s.nr_limits; i++) {
         if (cosmo_setrlimit(s.limits[i].resource, s.limits[i].value) != 0) {
             log_line(log, "svc: %s: not started: limit %u could not be set to %llu\n", name,
@@ -524,7 +522,8 @@ static int supervise(const char *name)
         log_line(log, "svc: %s: nothing to run\n", name);
         return 2;
     }
-    const char *why = signedfile_command(argv);   /* its script is held: nobody changes it while it is supervised */
+    const char *why;
+    int script = signedfile_command(argv, &why);   /* every start gets this file, whatever has its name by then */
     if (why) {
         log_line(log, "svc: %s: not started: %s: %s\n", name, argv[1], why);
         return 2;
@@ -550,6 +549,7 @@ static int supervise(const char *name)
         { .child = 0, .parent = 0, .rights = COSMO_RIGHTS_SAME },
         { .child = 1, .parent = log, .rights = COSMO_RIGHTS_SAME },
         { .child = 2, .parent = log, .rights = COSMO_RIGHTS_SAME },
+        { .child = 9, .parent = script, .rights = COSMO_RIGHTS_SAME },
     };
 
     unsigned wait_ms = s.backoff_ms;
@@ -560,7 +560,7 @@ static int supervise(const char *name)
             .argv = argv,
             .envp = NULL,
             .handles = map,
-            .nr_handles = sizeof(map) / sizeof(map[0]),
+            .nr_handles = script < 0 ? 3 : 4,
             .cwd = NULL,
             .flags = flags,
             .uid = s.uid,
