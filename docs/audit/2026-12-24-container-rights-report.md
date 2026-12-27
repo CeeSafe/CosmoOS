@@ -46,6 +46,16 @@ the last:
 4. `/proc/self/fd/N` opened with `O_NOFOLLOW` opened the file, and not the link or nothing.
 5. The security design named `SYS_NICE` where the kernel asks for `SYS_PTRACE`.
 
+## GitHub's reviewer
+
+It found three more on the pull request, and `lxpriv` has each:
+
+1. A script by a descriptor that `exec` closes was started, and its interpreter then found nothing to open. It is
+   `ENOENT` now, before the old program is gone.
+2. `/proc/self/fd/N` of a pipe, opened with `O_PATH`, gave the open pipe, on which every call works. It is `ENXIO`: a
+   pipe has no node here to name. Linux gives a descriptor that only names it.
+3. The signal of `PR_SET_PDEATHSIG` stayed asked for when the effective ids changed.
+
 ## Validation
 
 - Whole boots with four CPUs under QEMU: x86-64 222.5 s, ARM64 281.4 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.

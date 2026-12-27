@@ -15,8 +15,8 @@ enum { NR_capget = 125, NR_capset = 126, NR_prctl = 157, NR_execveat = 322, NR_g
 #else
 enum { NR_capget = 90, NR_capset = 91, NR_prctl = 167, NR_execveat = 281, NR_getppid = 173, NR_symlinkat = 36 };
 #endif
-enum { AT = -100, RDONLY = 0, RDWR = 2, CREAT = 0100, NOFOLLOW = LX_O_NOFOLLOW, O_PATH = 0x200000, EMPTY = 0x1000, ASIDE = 0x100 };
-enum { E_PERM = 1, E_NOENT = 2, E_BADF = 9, E_ACCES = 13, E_INVAL = 22, E_LOOP = 40 };
+enum { AT = -100, RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, NOFOLLOW = LX_O_NOFOLLOW, O_PATH = 0x200000, CLOEXEC = 02000000, EMPTY = 0x1000, ASIDE = 0x100 };
+enum { E_PERM = 1, E_NOENT = 2, E_NXIO = 6, E_BADF = 9, E_ACCES = 13, E_INVAL = 22, E_LOOP = 40 };
 enum { SET_PDEATHSIG = 1, GET_PDEATHSIG = 2, BSET_READ = 23, BSET_DROP = 24, SET_SUBREAPER = 36, GET_SUBREAPER = 37 };
 enum { CHOWN = 0, DAC_OVERRIDE = 1, SETGID = 6, SETUID = 7, SYS_ADMIN = 21, RAN = 42 };
 
@@ -187,6 +187,13 @@ static void named(void)
     CHECK(sc2(LX_fstat, link, &st) == 0 && (st.st_mode & 0170000) == 0120000 && sc4(LX_openat, AT, at, NOFOLLOW, 0) == -E_LOOP);
     CHECK(sc1(LX_close, link) == 0 && sc3(LX_unlinkat, AT, "/tmp/lxpriv-pipe", 0) == 0);
     sc1(LX_close, r), sc1(LX_close, f), sc1(LX_close, up), sc1(LX_close, l);
+    /* A pipe has nothing to name: what O_PATH gives must not be the open pipe. */
+    int ends[2];
+    CHECK(sc2(LX_pipe2, ends, 0) == 0);
+    char pipe[] = "/proc/self/fd/0";
+    pipe[14] = (char)('0' + ends[0]);
+    CHECK(ends[0] < 10 && sc4(LX_openat, AT, pipe, O_PATH, 0) == -E_NXIO && (r = sc4(LX_openat, AT, pipe, RDONLY, 0)) >= 0);
+    sc1(LX_close, r), sc1(LX_close, ends[0]), sc1(LX_close, ends[1]);
 }
 
 static void runs(void)
@@ -211,6 +218,18 @@ static void runs(void)
     CHECK(status_of(id) == RAN << 8);
     CHECK(run("run", shut, "", 0) == -E_NOENT && run("run", shut, "", EMPTY | 1) == -E_INVAL);
     CHECK(run("run", 999, "", EMPTY) == -E_BADF && run("run", 999, "x", 0) == -E_BADF);
+    /* A script by a descriptor: its interpreter opens that, so it has to be there still. A program has no need of it. */
+    static const char script[] = "/tmp/lxpriv-script";
+    long f = sc4(LX_openat, AT, script, WRONLY | CREAT, 0755);
+    CHECK(sc3(LX_write, f, "#!", 2) == 2 && sc3(LX_write, f, path, n) == n && sc3(LX_write, f, " run\n", 5) == 5);
+    sc1(LX_close, f);
+    for (int i = 0; i < 3; i++) {
+        id = child();
+        if (id == 0)
+            lx_exit((int)-run("run", i == 2 ? self(CLOEXEC) : sc4(LX_openat, AT, script, i == 1 ? CLOEXEC : RDONLY, 0), "", EMPTY));
+        CHECK(status_of(id) == (i == 1 ? E_NOENT : RAN) << 8);
+    }
+    CHECK(sc3(LX_unlinkat, AT, script, 0) == 0);
     CHECK(run("run", AT, g_link, ASIDE) == -E_LOOP && run("run", AT, g_file, 0) == -E_ACCES);
     sc1(LX_close, shut);
 }
@@ -226,6 +245,17 @@ static int started(const char *how)
 static void orphans(void)
 {
     long id = child();
+    if (id == 0) { /* asked for by who it was: not told any more once it is another */
+        g_failed = 0;
+        int word = 9;
+        CHECK(prctl(SET_PDEATHSIG, 10, 0) == 0 && sc3(LX_setresuid, 0, 0, 0) == 0);
+        CHECK(prctl(GET_PDEATHSIG, (long)&word, 0) == 0 && word == 10 && sc3(LX_setresgid, -1, 1000, -1) == 0);
+        CHECK(prctl(GET_PDEATHSIG, (long)&word, 0) == 0 && word == 0 && prctl(SET_PDEATHSIG, 10, 0) == 0);
+        CHECK(sc3(LX_setresuid, -1, 1000, -1) == 0 && prctl(GET_PDEATHSIG, (long)&word, 0) == 0 && word == 0);
+        leave();
+    }
+    CHECK(status_of(id) == 0);
+    id = child();
     if (id == 0) {
         g_failed = 0;
         int word = 9, up[2], st = 0;

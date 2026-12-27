@@ -2126,8 +2126,7 @@ int32_t process_nice_get(struct process *p)
 }
 
 /* sys_log for a process without PRIV_SYS_ADMIN: a token bucket of
- * LOG_BUCKET lines refilling at LOG_RATE_PER_S. Returns false when the
- * caller must wait. */
+ * LOG_BUCKET lines refilling at LOG_RATE_PER_S. Returns false when the caller must wait. */
 bool process_log_permitted(void)
 {
     struct process *p = process_current();
@@ -2147,17 +2146,18 @@ bool process_log_permitted(void)
     return ok;
 }
 
-/* setres{u,g}id for the calling process (system calls). Threads exist
- * now, so there can be several writers as well as readers on other CPUs:
- * the lock -- which was taken for that day -- is what keeps the update
- * atomic. */
+/* setres{u,g}id for the calling process (system calls). Threads exist now, so there can be several writers as well as
+ * readers on other CPUs: the lock -- which was taken for that day -- is what keeps the update atomic. */
 /* A change of the effective uid or gid clears the dumpable flag, as Linux's commit_creds does (with suid_dumpable 0):
  * what the process held under its old ids -- its exec-time environment above all -- must not become readable by its
- * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. */
+ * new user through /proc (procfs P5). The process may set the flag again (PR_SET_DUMPABLE), and exec does. Nor is it
+ * told any more that its parent ends (PR_SET_PDEATHSIG): that was asked for by who it was. */
 static void ids_changed_locked(struct process *p, uint32_t old_euid, uint32_t old_egid)
 {
-    if (p->cred.euid != old_euid || p->cred.egid != old_egid)
-        __atomic_store_n(&p->dumpable, 0, __ATOMIC_RELAXED);
+    if (p->cred.euid == old_euid && p->cred.egid == old_egid)
+        return;
+    __atomic_store_n(&p->dumpable, 0, __ATOMIC_RELAXED);
+    p->orphan_signal = 0;
 }
 
 int process_setresuid(int64_t ruid, int64_t euid, int64_t suid)

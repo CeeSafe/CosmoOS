@@ -645,7 +645,7 @@ struct exec_args {
     const char *envp[EXEC_ARG_ENTRIES + 1];
     unsigned argc, envc;
     size_t used;
-    bool at;            /* the path is of a descriptor (execveat), and may be empty */
+    bool at, shut;      /* the path is of a descriptor (execveat), and may be empty; and exec closes that one */
     struct vnode *file; /* then: what to run, borrowed */
     char strings[EXEC_ARG_MAX + 2048];   /* + the "#!" lines' words */
 };

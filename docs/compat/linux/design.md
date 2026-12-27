@@ -376,13 +376,16 @@ do no more (the last, a whole `fsync`).
   `/proc/self/fd`. Every other call says `-EBADF`, `ioctl` and `epoll_ctl`
   among them, and `poll` says `POLLNVAL` (`lx_object_of`): a driver, or a
   FIFO, knows an open file by what its open left with it, and nobody asked
-  whether the caller may open this one.
+  whether the caller may open this one. A pipe has no node that could be named,
+  so `/proc/self/fd/N` of one with `O_PATH` is `-ENXIO`, where Linux names it.
 - **`execveat`** runs the program that a path names from a directory, or an
-  open or named file itself. A script's interpreter is given `/dev/fd/N`.
+  open or named file itself. A script's interpreter is given `/dev/fd/N`; one
+  behind a descriptor that `exec` closes is `-ENOENT`, as on Linux.
 - **Orphans.** `PR_SET_CHILD_SUBREAPER` makes a process the one that takes in
   its descendants' orphans, within its domain, in place of init.
   `PR_SET_PDEATHSIG` has a signal sent when the parent process ends (on
-  Linux, when the thread that made it does). Neither passes to a child.
+  Linux, when the thread that made it does), until the effective ids change.
+  Neither passes to a child.
 - **Swap** (`lxswap.cee`, [memory design](../../kernel/memory/design.md) §10):
   `swapon` and `swapoff` take a disk or a partition by its name in `/dev`, as
   `mount` does. A file is `-EINVAL`: the filesystem gives every write a new

@@ -377,7 +377,7 @@ fn sameBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
 /// An open of one of the caller's own descriptors by its name. The link in /proc names a terminal or a directory by a
 /// path, which the walk takes; what has no path is opened here as Linux opens it: a file again, from the start and
 /// with its permissions checked, and a pipe by the end the descriptor has, which must allow what is asked. A socket
-/// is -ENXIO. False when the walk is to find the name after all, as when nothing has it (a root without /dev).
+/// is -ENXIO, and O_PATH of a pipe, which has no node here that could be named and not opened. False when the walk is to find the name after all, as when nothing has it (a root without /dev).
 /// Safety: in a process's thread; `path` is NUL-terminated; `rc` writable.
 unsafe fn openOwn(path: *CChar, lxflags: u32, flags: u32, rc: *mut i64) -> bool {
     let fd = if ((flags & COSMO_O_NOFOLLOW) != 0) -1 else ownNamed(path); // the link itself is what that one names
@@ -413,7 +413,7 @@ unsafe fn openOwn(path: *CChar, lxflags: u32, flags: u32, rc: *mut i64) -> bool 
             rc.write(handle_install_flags(handles(), o, HANDLE_RIGHT_OWNER | need, mark) as i64);
             file_put(opened);
         }
-    } else if (!socket_from_kobject(obj).isNull()) {
+    } else if (!socket_from_kobject(obj).isNull() || (flags & COSMO_O_PATH) != 0) { // nothing for that one to name
         rc.write(-ENXIO as i64);
     } else if ((need & have) != need) {
         rc.write(-EACCES as i64);

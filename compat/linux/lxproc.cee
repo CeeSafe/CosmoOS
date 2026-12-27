@@ -23,8 +23,11 @@ extern "C" {
         a: [u64; 6];
         frame: *mut void;
     }
+    struct handle_table;
+    struct kobject;
     struct process {
         pid: u32;
+        handles: handle_table;
     }
     struct thread {
         user_tid: u32;
@@ -34,6 +37,7 @@ extern "C" {
     struct exec_args {
         path: [u8; 1024];
         at: bool;
+        shut: bool;
         file: *mut vnode;
     }
     struct vnode {
@@ -74,6 +78,7 @@ extern "C" {
     const ENAMETOOLONG: i32 = 36;
     const ELOOP: i32 = 40;
     const HANDLE_RIGHT_READ: u32 = 1;
+    const HANDLE_FLAG_CLOEXEC: u32 = 1;
     const LX_AT_FDCWD: i32 = -100;
     const VNODE_LNK: u32 = 6;
     const ENOMEM: i32 = 12;
@@ -81,6 +86,8 @@ extern "C" {
     const EINVAL: i32 = 22;
     fn process_current() -> *mut process;
     fn lx_named(h: i32) -> *mut vnode;
+    fn handle_get_flags(t: *mut handle_table, h: i32, rightsOut: *mut u32, flagsOut: *mut u32) -> *mut kobject;
+    fn kobject_put(obj: *mut kobject);
     fn vnode_put(vn: *mut vnode);
     fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
     fn vfs_lookup_nofollow(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
@@ -269,6 +276,16 @@ unsafe fn programAt(dir: i32, args: borrow mut exec_args, nofollow: bool, out: *
             return rc;
         }
         strlcpy(borrow mut name as *mut [u8; 1024] as *mut CChar, path as *CChar, 1024);
+    }
+    var rights: u32 = 0;
+    var how: u32 = 0;
+    let obj = handle_get_flags(
+        borrow mut Ptr.toBorrowMut(process_current()).handles as *mut handle_table, dir, borrow mut rights as *mut u32,
+        borrow mut how as *mut u32,
+    );
+    if (!obj.isNull()) {
+        args.shut = (how & HANDLE_FLAG_CLOEXEC) != 0;
+        kobject_put(obj);
     }
     let n = if (name[0] == 0) ksnprintf(path as *mut CChar, 1024, "/dev/fd/%d\0".ptr as *CChar, dir)
         else ksnprintf(path as *mut CChar, 1024, "/dev/fd/%d/%s\0".ptr as *CChar, dir, borrow name as *[u8; 1024] as *CChar);

@@ -418,7 +418,7 @@ struct exec_args *exec_args_alloc(void)
     size_t size = (sizeof(struct exec_args) + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
     vaddr_t va = vm_kernel_alloc(size, VM_KALLOC_POPULATE, VM_PROT_RW);
     if (va) {
-        ((struct exec_args *)va)->at = false;
+        ((struct exec_args *)va)->at = ((struct exec_args *)va)->shut = false;
         ((struct exec_args *)va)->file = NULL;
     }
     return (struct exec_args *)va;
@@ -446,17 +446,18 @@ int exec_args_copy(struct exec_args *ea, uint64_t upath, uint64_t uargv, uint64_
 }
 
 /*
- * A "#!" first line: the interpreter and at most one argument (the rest
- * of the line, trimmed), Linux's rule, read from the first 256 bytes.
- * argv becomes interpreter [argument] script argv[1..]. 1 when the image
- * is a script (and `*interp` names the interpreter), 0 when it is not,
- * -ENOEXEC for an empty interpreter, -E2BIG when the words do not fit.
+ * A "#!" first line: the interpreter and at most one argument (the rest of the line, trimmed), Linux's rule, read from
+ * the first 256 bytes. argv becomes interpreter [argument] script argv[1..]. 1 when the image is a script (and
+ * `*interp` names the interpreter), 0 when it is not, -ENOEXEC for an empty interpreter, -E2BIG when the words do not
+ * fit, -ENOENT when the script's name is a descriptor's that the interpreter would find closed.
  */
 static int exec_script(struct exec_args *ea, const struct process_image *img, const char *script, const char **interp)
 {
     const char *b = img->data;
     if (img->size < 2 || b[0] != '#' || b[1] != '!')
         return 0;
+    if (ea->shut)
+        return -ENOENT;
     size_t end = img->size < 256 ? img->size : 256;
     size_t i = 2;
     while (i < end && (b[i] == ' ' || b[i] == '\t'))
@@ -525,8 +526,7 @@ int process_execve(struct exec_args *ea, void *syscall_frame)
     }
     if (rc < 0)
         goto out_exe;
-    /* Not ELF and not a script: -ENOEXEC quietly (a shell runs such a file
-     * itself), before the loader would warn about it. */
+    /* Not ELF and not a script: -ENOEXEC quietly (a shell runs such a file itself), before the loader would warn. */
     static const char magic[4] = { 0x7f, 'E', 'L', 'F' };
     if (exe.size < 4 || memcmp(exe.data, magic, 4) != 0) {
         rc = -ENOEXEC;
