@@ -58,6 +58,9 @@ const PF_ALL: u32 = 7;
 const SLIDE_STEP: u64 = 0x10000;
 /// The image stays inside this much above its linked address; modules go above the image (arch_mmu_near_arena).
 const SLIDE_WINDOW: u64 = 0x4000_0000;
+const GIB: u64 = 1 << 30;
+/// loader.h's BOOT_HHDM_MAX, 64 TiB.
+const MAP_MOST: u64 = 65536 * GIB;
 /// The .cosmo.slide section: "COSMOSLD", how many 8-byte places it lists and how many 4-byte ones (u32 each), then their
 /// offsets in the image, the 8-byte ones first (u32 each).
 const SLIDE_HEAD: usize = 16;
@@ -320,6 +323,13 @@ fn moveBy(image: SliceMut<u8>, table: Slice<u8>, slide: u64) -> bool {
     }
     return true;
 }
+
+/// How far above BOOT_HHDM_BASE the direct map of `size` bytes (whole GiB) goes: whole GiB too, so that its large pages
+/// still fit, and no further than leaves it room below the kernel's arena. By the half of loader_random's number that
+/// `pick` leaves alone but for its remainder, so that neither address tells the other; 0 for 0.
+@export("loader_map_slide")
+fn mapSlide(random: u64, size: u64) -> u64 =>
+    if (random == 0 || size >= MAP_MOST) 0 else (random >> 32) % ((MAP_MOST - size) / GIB + 1) * GIB;
 
 /// Checks the kernel's file and copies it into memory of its own: `img` says where. With `random` not 0 it goes to a
 /// random address, when the file says how.

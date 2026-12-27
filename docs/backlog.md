@@ -34,7 +34,7 @@ Open lines (struck lines are not counted):
 | | correctness | security | usability | nice-to-have | total |
 |---|---|---|---|---|---|
 | Block devices | 3 | 0 | 1 | 4 | 8 |
-| Boot chain and verified boot | 0 | 3 | 3 | 1 | 7 |
+| Boot chain and verified boot | 0 | 2 | 3 | 1 | 6 |
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **17** | **36** | **124** | **225** |
+| **all** | **48** | **16** | **36** | **124** | **224** |
 
 ## Block devices
 
@@ -74,7 +74,7 @@ Open lines (struck lines are not counted):
 
 ## Boot chain and verified boot
 
-- ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map stays where it was, BOOT-14.
+- ~~**BOOT-1** security, M. KASLR: a relocatable kernel, a loader-chosen slide from `EFI_RNG_PROTOCOL` or the CPU, the slide in the boot protocol, symbolisation and `ksymtab` adjusted.~~ Done 2026-12-23 ([report](audit/2026-12-23-kernel-slide-report.md)); the direct map followed, BOOT-14.
 - ~~**BOOT-2** security, M. The loader is not signed for UEFI Secure Boot (no db enrolment): replacing `BOOTX64.EFI` defeats verified boot.~~ Done 2026-12-24: the build signs it with a key of its own ([report](audit/2026-12-24-secure-boot-report.md)); releases are BOOT-15.
 - ~~**BOOT-3** security, M. No measured boot: the manifest and boot files are not extended into TPM PCRs.~~ Done 2026-12-24: the loader measures them into registers 8 and 9, and `/sys/class/tpm` shows them ([report](audit/2026-12-24-measured-boot-report.md)); the firmware's event log is not handed on.
 - **BOOT-4** security, L. The installed root filesystem is not verified (no dm-verity-like tree); verification ends at the boot archive. Roadmap 1.2 B5's encrypted root authenticates each metadata block, not the tree: a disk replaced wholesale by another pool still boots as that pool.
@@ -89,7 +89,7 @@ Open lines (struck lines are not counted):
 - ~~**BOOT-16** correctness, S. About one x86-64 boot in thousands stops in the firmware's random number call, `paging: root at` its last line (thirteen since 2026-10-20).~~ Found and fixed 2026-12-24 by the `firmware-rng` unit: edk2's virtio-rng driver waits for ever when a timer of its network code asks it too; `tools/firmware-rng-probe.py` ([report](audit/2026-12-24-firmware-rng-report.md)). The firmware could do the same to itself before the loader; its network is off in the x86-64 boots of the tests ([report](audit/2026-12-24-firmware-net-report.md)).
 - ~~**BOOT-17** correctness, S. In rare x86-64 boots nothing the loader says reaches the serial console (two since 2026-11-19).~~ Found and fixed 2026-12-24: a timer of the firmware's took the byte the loader tests the port with ([report](audit/2026-12-24-loader-serial-report.md)).
 - ~~**BOOT-11** nice-to-have, S. `kernel/security/keyring.c` stays C: the UEFI loader compiles it into its verified-boot check (`boot/uefi/boot.mk`, `LOADER_KCRYPTO_OBJS`, for `x86_64-unknown-windows` and `aarch64-unknown-windows`). The loader already builds CeeSafe (`display_pick.cee`, the runtime core and `ceesafe_panic.c`, #550), so porting it means building `keyring.cee`'s generated C in that rule as well as the kernel's; ceesafec 0.95.67's `--target uefi` (CeeSafe ADR 0327) is needed only if the port uses `CLong`.~~ Done by the CeeSafe port's second PR: `keyring.cee`, its generated C built for the kernel and, by `boot/uefi/boot.mk`, for the loader; no `--target uefi` needed, as it uses no `CLong`.
-- **BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.
+- ~~**BOOT-14** security, M. The direct map of all memory is at a fixed address: a kernel bug that reads or writes where an attacker says needs no address of the kernel's. Random like the image it would have to stay on a 1 GiB (AArch64: 512 GiB, one top-level entry) step for its large pages.~~ Done 2026-12-25 ([report](audit/2026-12-25-memory-slide-report.md)), on a step of 1 GiB on both architectures.
 - **BOOT-15** security, S. Release images' loader is unsigned: the owner makes an RSA key for it (`scripts/efisign.py keygen`), keeps it beside the release key, checks in the certificate, and the release workflow passes `SBSIGN_KEY` and `SBSIGN_CERT`. A shim signed by Microsoft, which would start without enrolling anything, is a request of its own.
 - ~~**BOOT-18** security, S. A loader built with `VERIFY_BOOT=0`, which checks nothing, was signed for Secure Boot like any other.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 

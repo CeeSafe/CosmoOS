@@ -3,7 +3,7 @@
  * (docs/kernel/arch/aarch64/design.md, "The loader").
  *
  * Two roots, both 4 KiB granule, 48-bit:
- *   TTBR1 (root):      the direct map of PA 0..hhdm_size at 0xFFFF800000000000
+ *   TTBR1 (root):      the direct map of PA 0..hhdm_size at ctx->hhdm_base
  *                      (RAM normal write-back, everything else device),
  *                      and the kernel image with its segment permissions.
  *   TTBR0 (root_user): the identity map of PA 0..hhdm_size the loader keeps
@@ -165,16 +165,16 @@ UINTN paging_pool_size(const struct elf_image *img, UINTN mem_descriptors, uint6
     UINTN gib = (UINTN)(hhdm_size >> 30);
     UINTN l1s = (UINTN)((hhdm_size + (512ull << 30) - 1) >> 39);
     UINTN kernel_span_2m = (img->virt_end - img->virt_base + PAGE_2M - 1) / PAGE_2M;
-    /* TTBR1: L0 + one L1 per 512 GiB + one L2 per GiB of direct map;
-     * kernel: L1 + L2 + one L3 per 2 MiB. TTBR0: the same direct-map
-     * shape, identity. Plus slack.
+    /* TTBR1: L0 + one L1 per 512 GiB, and one where it starts inside of
+     * 512 GiB, + one L2 per GiB of direct map; kernel: L1 + L2 + one L3
+     * per 2 MiB. TTBR0: the same shape, identity. Plus slack.
      *
      * A 2 MiB block that mixes RAM and device memory is mapped as pages
      * instead, which costs one L3 table in each root. A mixed block sits
      * on a boundary between the two kinds of memory, a boundary needs a
      * descriptor end, and a descriptor has two: up to two mixed blocks
      * per descriptor, each an L3 table in both roots. */
-    return 2 * (1 + l1s + gib) + (2 + kernel_span_2m) + 4 + 4 * mem_descriptors;
+    return 2 * (1 + l1s + gib) + 1 + (2 + kernel_span_2m) + 4 + 4 * mem_descriptors;
 }
 
 EFI_STATUS paging_build(struct paging_ctx *ctx, const struct elf_image *img, uint64_t loader_base,
@@ -193,14 +193,14 @@ EFI_STATUS paging_build(struct paging_ctx *ctx, const struct elf_image *img, uin
         enum block_kind kind = block_kind(p);
         if (kind != BLOCK_MIXED) {
             bool ram = kind == BLOCK_RAM;
-            map_2m(ctx, ctx->root, BOOT_HHDM_BASE + p, p, block_attrs(ram, false));
+            map_2m(ctx, ctx->root, ctx->hhdm_base + p, p, block_attrs(ram, false));
             map_2m(ctx, ctx->root_user, p, p, block_attrs(ram, true));
             continue;
         }
         mixed++;
         for (uint64_t off = 0; off < PAGE_2M; off += PAGE_SIZE) {
             bool ram = is_ram(p + off);
-            map_4k(ctx, ctx->root, BOOT_HHDM_BASE + p + off, p + off, block_attrs(ram, false));
+            map_4k(ctx, ctx->root, ctx->hhdm_base + p + off, p + off, block_attrs(ram, false));
             map_4k(ctx, ctx->root_user, p + off, p + off, block_attrs(ram, true));
         }
     }

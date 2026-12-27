@@ -456,7 +456,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     info->firmware = COSMOBOOT_FIRMWARE_UEFI;
     memcpy(info->loader_name, LOADER_NAME, sizeof(LOADER_NAME));
     info->loader_version = LOADER_VERSION;
-    info->hhdm_base = BOOT_HHDM_BASE;
     info->kernel_phys_base = img.phys_base;
     info->kernel_virt_base = img.virt_base;
     info->kernel_size = img.virt_end - img.virt_base;
@@ -487,10 +486,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     find_framebuffer(info);
 
     /* --- bootstrap page tables, sized now that the framebuffer and the console are known --- */
-    /* The snapshot again: the allocations since, and a mode switch that
-     * may have moved or retyped the framebuffer's range, are in it now,
-     * and the tables take their RAM and device attributes from it. The
-     * slack of eight descriptors covers the two allocations made since. */
+    /* The snapshot again, for the tables' RAM and device attributes: the allocations since, and a mode switch that may
+     * have moved the framebuffer, are in it now. Its slack of eight descriptors covers the two allocations. */
     pre_size = pre_capacity;
     status = g_bs->GetMemoryMap(&pre_size, (EFI_MEMORY_DESCRIPTOR *)(uintptr_t)pre_phys, &pre_key, &pre_desc, &pre_ver);
     if (EFI_ERROR(status))
@@ -502,6 +499,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     struct paging_ctx pg;
     memset(&pg, 0, sizeof(pg));
     pg.nx = true;
+    info->hhdm_base = pg.hhdm_base = BOOT_HHDM_BASE + loader_map_slide(random, info->hhdm_size);
+    lprintf("direct map: at 0x%llx\n", (unsigned long long)pg.hhdm_base);
     pg.pool_pages = paging_pool_size(&img, pre_desc > 0 ? pre_size / pre_desc : 0, info->hhdm_size);
     status = alloc_pages_low(pg.pool_pages, EFI_MEMORY_TYPE_COSMO_PAGETABLES, &pg.pool_phys, &type_fallback);
     if (EFI_ERROR(status)) {
@@ -612,7 +611,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     /* --- go --- */
     cpu_finish();
 
-    uint64_t info_virt = BOOT_HHDM_BASE + info_phys;
+    uint64_t info_virt = pg.hhdm_base + info_phys;
     uint64_t stack_top = stack_phys + HANDOFF_STACK_PAGES * PAGE_SIZE;
     lprintf("jumping to kernel entry 0x%llx, info at 0x%llx\n",
             (unsigned long long)img.entry, (unsigned long long)info_virt);
