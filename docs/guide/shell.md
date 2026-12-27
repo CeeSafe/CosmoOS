@@ -206,6 +206,19 @@ free
 What is written there is encrypted with a key that is gone when the machine
 stops. `swapoff /dev/vdb` gives the disk back.
 
+## Sound
+
+On a computer with Intel High Definition Audio, as nearly every PC has, a WAV
+file is played by writing it to `/dev/dsp`:
+
+```text
+cosmo$ cat song.wav > /dev/dsp
+```
+
+It takes files of 8 or 16 bits, one channel or two, and one program at a time.
+Linux programs that know the Open Sound System play there too. Without a sound
+card, or with another kind, the answer is `No such device`.
+
 ## What is missing compared with Linux
 
 The shell and its applets behave as on Linux, but the system around them

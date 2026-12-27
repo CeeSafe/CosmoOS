@@ -12,6 +12,8 @@ for performance but talk to the core only through documented interfaces.
 - `network/`: the network stack: mbufs, interfaces and the `netrx`
   worker, Ethernet/ARP, IPv4/IPv6 with ICMP and ND, UDP, TCP, sockets.
   Phase 8.
+- `audio/`: `/dev/dsp`, what programs write their sound to.
+  `docs/drivers/audio/`.
 - `virtualization/`: the VM manager: `/dev/vmm`, VMs and vCPUs, guest
   memory behind nested paging, the run loop, virtual interrupts, device
   backends, the virtualization system calls; hardware specifics live in

@@ -1,0 +1,927 @@
+// hda.cee - Intel High Definition Audio, module `hda` (scripts/cee-gen.py's MODULES; docs/drivers/audio/design.md): the
+// sound of nearly every PC since 2005. The controller, on the PCI bus, moves samples from memory to a codec, the chip
+// with the converters and the sockets, over a link of its own. QEMU models both (`intel-hda` with `hda-output`).
+//
+// The registers, the commands and what a codec says of itself are the specification's, which Intel publishes (High
+// Definition Audio Specification, revision 1.0a); the sections named below are its. The code is this tree's own.
+//
+// What it does, and no more:
+//   - it plays, through one output stream: a ring of 64 KiB that the controller reads round and round, 16-bit stereo,
+//     with an interrupt (MSI) every 4 KiB. /dev/dsp (kernel-services/audio/dsp.cee) fills it;
+//   - it reads each codec's map of its parts, and for every analogue output socket and speaker takes the shortest way
+//     back to a converter, opens it and sets its amplifiers to 0 dB. All of them play the same;
+//   - no recording, no digital outputs (HDMI, S/PDIF), no volume, no power saving, and no list of particular computers
+//     whose codecs need more than they say. Plugging headphones in does not silence the speakers.
+//
+// Memory is coherent DMA from dma_alloc. A device's state is one CeeSafe value in a KernelHeap box: probe makes it, its
+// address is the device's drvdata, and remove drops it.
+
+@header("kernel/timer.h")
+extern "C" {
+    // udelay spins (timer.h: usable anywhere).
+    @effects()
+    fn udelay(us: u64);
+}
+
+@header("kernel/thread.h", "kernel/dma.h")
+extern "C" {
+    @effects(sleep)
+    fn thread_sleep_ns(ns: u64);
+    // Orders the CPU's stores to DMA memory before the register write that follows (dma.h: any context).
+    @effects()
+    fn dma_sync_for_device(dev: *mut device, dma: u64, len: usize, dir: u32);
+}
+
+@header("kernel/dsp_types.h")
+extern "C" {
+    // The card /dev/dsp plays on (kernel-services/audio/dsp.cee).
+    @effects(sleep)
+    fn dsp_register(
+        arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, prepare: extern "C" fn(*mut void, u32) -> i32,
+        run: @effects() extern "C" fn(*mut void, bool), place: @effects() extern "C" fn(*mut void) -> u32,
+    ) -> bool;
+    @effects(sleep)
+    fn dsp_unregister(arg: *mut void);
+    @effects()
+    fn dsp_moved();
+}
+
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
+const DMA_BIDIRECTIONAL: u32 = 2; // enum dma_dir
+
+const VENDOR_INTEL: u16 = 0x8086;
+const PCI_ANY: u16 = 0xffff;
+const PCI_ID_CLASS: u32 = 1;
+const CLASS_MULTIMEDIA: u8 = 0x04;
+const SUBCLASS_HDA: u8 = 0x03;
+/// The PCI Express capability's Device Control, and the bit that lets the device pass the CPU's caches by.
+const PCIE_DEVCTL: u16 = 8;
+const PCIE_DEVCTL_NO_SNOOP: u16 = 0x0800;
+/// Intel's traffic class select, in configuration space: 0 is the class that everything else uses.
+const INTEL_TCSEL: u16 = 0x44;
+const INTEL_TCSEL_CLASS: u16 = 0x0007;
+
+// ---- Registers (section 3.3) ----
+
+const GCAP: usize = 0x00; // 16 bits
+const GCAP_64OK: u32 = 0x0001;
+const GCTL: usize = 0x08;
+const GCTL_CRST: u32 = 0x00000001;
+const STATESTS: usize = 0x0e; // 16 bits: the codecs that woke after the reset, by address
+const INTCTL: usize = 0x20;
+const INTCTL_GIE: u32 = 0x80000000;
+const INTSTS: usize = 0x24;
+const CORBLBASE: usize = 0x40;
+const CORBUBASE: usize = 0x44;
+const CORBWP: usize = 0x48; // 16
+const CORBRP: usize = 0x4a; // 16
+const CORBRP_RST: u32 = 0x8000;
+const CORBCTL: usize = 0x4c;  // 8
+const CORBSIZE: usize = 0x4e; // 8
+const RIRBLBASE: usize = 0x50;
+const RIRBUBASE: usize = 0x54;
+const RIRBWP: usize = 0x58; // 16
+const RIRBWP_RST: u32 = 0x8000;
+const RINTCNT: usize = 0x5a; // 16
+const RIRBCTL: usize = 0x5c; // 8
+const RIRBSTS: usize = 0x5d; // 8
+const RIRBSIZE: usize = 0x5e; // 8
+const DMA_RUN: u32 = 0x02;   // of CORBCTL and RIRBCTL
+const RIRB_INT: u32 = 0x01;  // of RIRBCTL and RIRBSTS: RINTCNT answers came
+const RIRB_LOST: u32 = 0x04; // of RIRBSTS
+const DPLBASE: usize = 0x70;
+const DPUBASE: usize = 0x74;
+/// The stream descriptors: input, then output, then those that may be either, 32 bytes each.
+const SD0: usize = 0x80;
+const SD_SIZE: usize = 0x20;
+const SD_CTL: usize = 0x00; // 24 bits, and the status in the fourth byte
+const SD_CTL_SRST: u32 = 0x000001;
+const SD_CTL_RUN: u32 = 0x000002;
+const SD_CTL_IOCE: u32 = 0x000004;
+const SD_CTL_TAG_SHIFT: u32 = 20;
+const SD_STS: usize = 0x03;   // 8
+const SD_STS_ALL: u32 = 0x1c; // a buffer ended, the FIFO ran dry, a descriptor could not be read
+const SD_LPIB: usize = 0x04;  // the place in the ring
+const SD_CBL: usize = 0x08;
+const SD_LVI: usize = 0x0c; // 16
+const SD_FMT: usize = 0x12; // 16
+const SD_BDPL: usize = 0x18;
+const SD_BDPU: usize = 0x1c;
+
+// ---- Commands to a codec (section 7.3) ----
+
+/// A command with 8 bits of its own is VERB << 8 | them; one with 16, VERB << 16 | them.
+const GET_PARAMETER: u32 = 0xf00;
+const GET_CONNECTIONS: u32 = 0xf02;
+const GET_CONFIG: u32 = 0xf1c;
+const SET_CONNECTION: u32 = 0x701;
+const SET_POWER: u32 = 0x705;
+const SET_STREAM: u32 = 0x706;
+const SET_PIN: u32 = 0x707;
+const SET_EAPD: u32 = 0x70c;
+const SET_FORMAT: u32 = 0x2; // 16
+const SET_AMPLIFIER: u32 = 0x3; // 16
+
+const PARAM_NODES: u32 = 0x04;
+const PARAM_FUNCTION: u32 = 0x05;
+const FUNCTION_AUDIO: u32 = 0x01;
+const PARAM_WIDGET: u32 = 0x09;
+const PARAM_PCM: u32 = 0x0a;
+const PCM_16: u32 = 0x00020000;
+const PCM_RATES: u32 = 0x000007ff; // 8 kHz to 192 kHz, in the order of dsp.cee's RATES
+const PARAM_PIN: u32 = 0x0c;
+const PIN_HEADPHONE: u32 = 0x00000008;
+const PIN_OUTPUT: u32 = 0x00000010;
+const PIN_EAPD: u32 = 0x00010000;
+const PARAM_AMP_IN: u32 = 0x0d;
+const PARAM_AMP_OUT: u32 = 0x12;
+const PARAM_CONNECTIONS: u32 = 0x0e;
+
+/// A widget's capabilities (7.3.4.6): what it is, and what it has.
+const WIDGET_AMP_IN: u32 = 0x00000002;
+const WIDGET_AMP_OUT: u32 = 0x00000004;
+const WIDGET_AMP_OWN: u32 = 0x00000008; // its amplifiers' parameters are its own, not the function's
+const WIDGET_FORMAT_OWN: u32 = 0x00000010;
+const WIDGET_CONNECTED: u32 = 0x00000100; // it has a list of what it can take its sound from
+const WIDGET_DIGITAL: u32 = 0x00000200;
+const WIDGET_POWER: u32 = 0x00000400;
+const TYPE_OUTPUT: u32 = 0;
+const TYPE_MIXER: u32 = 2;
+const TYPE_PIN: u32 = 4;
+const TYPE_NONE: u32 = 15;
+
+/// SET_AMPLIFIER's: which amplifier, both sides; the gain is in the low 7 bits, 0x80 is mute.
+const AMP_OUT: u32 = 0x8000;
+const AMP_IN: u32 = 0x4000;
+const AMP_BOTH: u32 = 0x3000;
+const PIN_OUT_ON: u32 = 0x40;
+const PIN_HEADPHONE_ON: u32 = 0x80;
+const EAPD_ON: u32 = 0x02;
+
+// ---- Memory ----
+
+const CORB_OFF: usize = 0;      // 256 commands of 4 bytes
+const RIRB_OFF: usize = 2048;   // 256 answers of 8
+const BDL_OFF: usize = 4096;    // the ring's buffers, 16 bytes each
+const BLOCK: usize = 8192;
+const STEP: u32 = 4096;
+const STEPS: u32 = 16;
+const RING: u32 = STEP * STEPS;
+
+/// The stream's number on the link; 0 means none.
+const TAG: u32 = 1;
+const CODECS: u32 = 15;
+const NODES: usize = 128; // a node's address is 7 bits
+const NODE_END: u32 = 128;
+/// The converters that play: more than any codec's analogue outputs need.
+const PLAYERS: usize = 16;
+
+/// A converter in use: its codec and its node.
+struct Player {
+    codec: u32;
+    node: u32;
+}
+
+/// One device. Everything but the atomics is set by probe before /dev/dsp can call, and only read after.
+struct Hda {
+    pdev: *mut pci_device;
+    bar: usize;
+    known: bool; // the controller answers, and may be told to stop
+    block: *mut u8;
+    blockDma: u64;
+    ring: *mut u8;
+    ringDma: u64;
+    corb: u32; // the command and answer rings' lengths
+    rirb: u32;
+    corbAt: AtomicU32; // the last command written, and the last answer read: probe's, then prepare's, never both
+    rirbAt: AtomicU32;
+    stream: u32; // the descriptor used
+    sd: usize;
+    format: AtomicU32; // SD_FMT's: what the card is prepared for
+    players: [Player; PLAYERS];
+    playing: usize;
+    rates: u32;
+    vector: i32;
+}
+
+// ---- Registers ----
+// tests/host/test_hda.c runs this driver against a simulated device by taking the place of these six functions.
+
+/// Safety: the BAR is mapped by probe before any caller can run and unmapped only after the interrupt and /dev/dsp are
+/// done with the device; `off` is a register of section 3.3, inside the BAR's 16 KiB.
+@context(irq)
+fn rd32(a: borrow Hda, off: usize) -> u32 => unsafe { ((a.bar + off) as *u32).readVolatile() };
+
+/// Safety: as rd32.
+@context(irq)
+fn rd16(a: borrow Hda, off: usize) -> u32 => unsafe { ((a.bar + off) as *u16).readVolatile() } as u32;
+
+/// Safety: as rd32.
+@context(irq)
+fn rd8(a: borrow Hda, off: usize) -> u32 => unsafe { ((a.bar + off) as *u8).readVolatile() } as u32;
+
+/// Safety: as rd32.
+@context(irq)
+fn wr32(a: borrow Hda, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn wr16(a: borrow Hda, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u16).writeVolatile(truncate<u16>(v)); }
+}
+
+/// Safety: as rd32.
+@context(irq)
+fn wr8(a: borrow Hda, off: usize, v: u32) {
+    unsafe { ((a.bar + off) as *mut u8).writeVolatile(truncate<u8>(v)); }
+}
+
+/// Spins `us` microseconds.
+/// Safety: udelay touches no memory and is usable in any context (timer.h).
+@context(irq)
+fn delay(us: u64) {
+    unsafe { udelay(us); }
+}
+
+/// Sleeps `ms` milliseconds; probe only.
+/// Safety: thread context (its effect is checked).
+fn sleepMs(ms: u64) {
+    unsafe { thread_sleep_ns(ms * 1000000); }
+}
+
+fn hi32(v: u64) -> u32 => truncate<u32>(v >> 32);
+
+fn lo32(v: u64) -> u32 => truncate<u32>(v);
+
+/// Waits up to `us` microseconds for `mask` in a 32-bit register to read `want`.
+@context(irq)
+fn waitFor(a: borrow Hda, off: usize, mask: u32, want: u32, us: u32) -> bool {
+    for (i in 0..us) {
+        if ((rd32(a, off) & mask) == want) {
+            return true;
+        }
+        delay(1);
+    }
+    return (rd32(a, off) & mask) == want;
+}
+
+/// Safety: `off` is in the block, aligned for the width.
+@context(irq)
+fn put32(a: borrow Hda, off: usize, v: u32) {
+    unsafe { (a.block.add(off) as *mut u32).writeVolatile(v); }
+}
+
+/// Safety: as put32.
+fn get32(a: borrow Hda, off: usize) -> u32 => unsafe { (a.block.add(off) as *u32).readVolatile() };
+
+/// The CPU's stores to the block, before a register write that has the device read them.
+/// Safety: the block is the driver's live allocation.
+@context(irq)
+fn sync(a: borrow Hda) {
+    unsafe { dma_sync_for_device(Pci.deviceOf(a.pdev), a.blockDma, BLOCK, DMA_BIDIRECTIONAL); }
+}
+
+// ---- The controller ----
+
+/// Resets the controller and the link (4.2.2), and leaves it in the reset when `on` is false: every stream and both
+/// rings stop. False when it does not answer.
+fn reset(a: borrow Hda, on: bool) -> bool {
+    wr32(a, INTCTL, 0);
+    wr32(a, GCTL, rd32(a, GCTL) & ~GCTL_CRST);
+    if (!waitFor(a, GCTL, GCTL_CRST, 0, 1000)) {
+        return false;
+    }
+    if (!on) {
+        return true;
+    }
+    delay(100); // the link's own reset time
+    wr32(a, GCTL, rd32(a, GCTL) | GCTL_CRST);
+    if (!waitFor(a, GCTL, GCTL_CRST, GCTL_CRST, 1000)) {
+        return false;
+    }
+    sleepMs(1); // a codec has 521 us to say that it is there
+    return true;
+}
+
+/// A command or answer ring's length, the longest the controller has, and the size register's bits for it; 0 for a
+/// register that names none.
+fn ringSize(cap: u32) -> (u32, u32) {
+    if ((cap & 0x40) != 0) {
+        return (256, 2);
+    }
+    if ((cap & 0x20) != 0) {
+        return (16, 1);
+    }
+    if ((cap & 0x10) != 0) {
+        return (2, 0);
+    }
+    return (0, 0);
+}
+
+/// Starts the ring of commands and the ring of answers (4.4.1, 4.4.2).
+fn ringsStart(a: borrow mut Hda) -> bool {
+    wr8(a, CORBCTL, 0);
+    wr8(a, RIRBCTL, 0);
+    let (corb, corbBits) = ringSize(rd8(a, CORBSIZE));
+    let (rirb, rirbBits) = ringSize(rd8(a, RIRBSIZE));
+    if (corb == 0 || rirb == 0) {
+        return false;
+    }
+    a.corb = corb;
+    a.rirb = rirb;
+    wr8(a, CORBSIZE, corbBits);
+    wr8(a, RIRBSIZE, rirbBits);
+    let commands = a.blockDma + CORB_OFF as u64;
+    let answers = a.blockDma + RIRB_OFF as u64;
+    wr32(a, CORBLBASE, lo32(commands));
+    wr32(a, CORBUBASE, hi32(commands));
+    wr32(a, RIRBLBASE, lo32(answers));
+    wr32(a, RIRBUBASE, hi32(answers));
+    wr16(a, CORBWP, 0);
+    // The read pointer is reset by a bit that says when it is done, and has to be taken back. Some controllers never
+    // show it: their pointer is 0 from the reset.
+    wr16(a, CORBRP, CORBRP_RST);
+    for (i in 0..100u32) {
+        if ((rd16(a, CORBRP) & CORBRP_RST) != 0) {
+            break;
+        }
+        delay(1);
+    }
+    wr16(a, CORBRP, 0);
+    for (i in 0..100u32) {
+        if ((rd16(a, CORBRP) & CORBRP_RST) == 0) {
+            break;
+        }
+        delay(1);
+    }
+    wr16(a, RIRBWP, RIRBWP_RST);
+    wr16(a, RINTCNT, 1);
+    a.corbAt.storeWith(0, StoreOrdering.Relaxed);
+    a.rirbAt.storeWith(0, StoreOrdering.Relaxed);
+    wr8(a, RIRBCTL, DMA_RUN | RIRB_INT); // the bit in RIRBSTS; INTCTL lets no interrupt of it through
+    wr8(a, CORBCTL, DMA_RUN);
+    return true;
+}
+
+/// Sends a codec a command and gives its answer; null when none comes in 10 ms.
+fn command(a: borrow Hda, codec: u32, node: u32, what: u32) -> u32? {
+    let at = (a.corbAt.loadWith(LoadOrdering.Relaxed) + 1) % a.corb;
+    put32(a, CORB_OFF + at as usize * 4, codec << 28 | node << 20 | what);
+    a.corbAt.storeWith(at, StoreOrdering.Relaxed);
+    sync(a);
+    wr16(a, CORBWP, at);
+    let next = (a.rirbAt.loadWith(LoadOrdering.Relaxed) + 1) % a.rirb;
+    for (i in 0..1000u32) {
+        if ((rd16(a, RIRBWP) & 0xff) == next) {
+            a.rirbAt.storeWith(next, StoreOrdering.Relaxed);
+            let answer = get32(a, RIRB_OFF + next as usize * 8);
+            wr8(a, RIRBSTS, RIRB_INT | RIRB_LOST); // the controller waits for this before the next one
+            return answer;
+        }
+        delay(10);
+    }
+    return null;
+}
+
+/// A command with 8 bits of its own. An answer that does not come is 0: what the codec does not have.
+fn ask(a: borrow Hda, codec: u32, node: u32, verb: u32, v: u32) -> u32 =>
+    command(a, codec, node, verb << 8 | v) ?? 0;
+
+/// A command with 16 bits of its own.
+fn tell(a: borrow Hda, codec: u32, node: u32, verb: u32, v: u32) {
+    let _ = command(a, codec, node, verb << 16 | v);
+}
+
+fn parameter(a: borrow Hda, codec: u32, node: u32, which: u32) -> u32 => ask(a, codec, node, GET_PARAMETER, which);
+
+// ---- A codec's map ----
+
+/// The parts of one audio function, and the way found from a socket back to a converter.
+struct Map {
+    codec: u32;
+    group: u32; // the function's node
+    first: u32; // its widgets' nodes, [first, end)
+    end: u32;
+    caps: [u32; NODES];
+    /// For each widget reached: the one that can take its sound, and where in that one's list it stands.
+    taker: [u8; NODES];
+    place: [u8; NODES];
+    reached: [bool; NODES];
+}
+
+fn typeOf(caps: u32) -> u32 => (caps >> 20) & 15;
+
+fn isIn(m: borrow Map, node: u32) -> bool => node >= m.first && node < m.end;
+
+/// The widgets a widget can take its sound from (7.1.2): the list's entries are nodes, or the ends of ranges of them.
+/// Up to 32 are given, with how many there are.
+fn connections(a: borrow Hda, m: borrow Map, node: u32, out: borrow mut [u32; 32]) -> usize {
+    if ((m.caps[node as usize] & WIDGET_CONNECTED) == 0) {
+        return 0;
+    }
+    let says = parameter(a, m.codec, node, PARAM_CONNECTIONS);
+    let entries = says & 0x7f;
+    let long = (says & 0x80) != 0;
+    let each: u32 = if (long) 2 else 4;
+    let bits: u32 = if (long) 16 else 8;
+    let top = 1u32 << (bits - 1);
+    var n: usize = 0;
+    var before: u32 = 0;
+    var word: u32 = 0;
+    for (i in 0..entries) {
+        if (i % each == 0) {
+            word = ask(a, m.codec, node, GET_CONNECTIONS, i);
+        }
+        let entry = (word >> (i % each * bits)) & ((top << 1) - 1);
+        let to = entry & (top - 1);
+        var from = to;
+        if ((entry & top) != 0 && i > 0 && before < to) {
+            from = before + 1; // the range after the entry before
+        }
+        while (from <= to && n < 32) {
+            out[n] = from;
+            n += 1;
+            from += 1;
+        }
+        before = to;
+    }
+    return n;
+}
+
+/// The nearest converter that a socket can take its sound from, with the way to it in the map; 0 when there is none.
+fn converterFor(a: borrow Hda, m: borrow mut Map, pin: u32) -> u32 {
+    var queue: [u8; NODES] = [0; NODES];
+    var head: usize = 0;
+    var tail: usize = 1;
+    m.reached = [false; NODES];
+    m.reached[pin as usize] = true;
+    queue[0] = truncate<u8>(pin);
+    while (head < tail) {
+        let node = queue[head] as u32;
+        head += 1;
+        var from: [u32; 32] = [0; 32];
+        let n = connections(a, borrow *m, node, mut from);
+        for (i in 0..n) {
+            let w = from[i];
+            if (!isIn(borrow *m, w) || m.reached[w as usize] || (m.caps[w as usize] & WIDGET_DIGITAL) != 0) {
+                continue;
+            }
+            let kind = typeOf(m.caps[w as usize]);
+            if (kind == TYPE_PIN) {
+                continue; // a socket that listens
+            }
+            m.reached[w as usize] = true;
+            m.taker[w as usize] = truncate<u8>(node);
+            m.place[w as usize] = truncate<u8>(i);
+            if (kind == TYPE_OUTPUT) {
+                return w;
+            }
+            queue[tail] = truncate<u8>(w); // each widget once: never more than NODES
+            tail += 1;
+        }
+    }
+    return 0;
+}
+
+/// The gain that is 0 dB, from the amplifier's parameters, unmuted.
+fn plainGain(a: borrow Hda, m: borrow Map, node: u32, which: u32) -> u32 {
+    let from = if ((m.caps[node as usize] & WIDGET_AMP_OWN) != 0) node else m.group;
+    return parameter(a, m.codec, from, which) & 0x7f;
+}
+
+/// Opens a widget on the way: powered, its output amplifier at 0 dB.
+fn openWidget(a: borrow Hda, m: borrow Map, node: u32) {
+    let caps = m.caps[node as usize];
+    if ((caps & WIDGET_POWER) != 0) {
+        let _ = ask(a, m.codec, node, SET_POWER, 0);
+    }
+    if ((caps & WIDGET_AMP_OUT) != 0) {
+        tell(a, m.codec, node, SET_AMPLIFIER, AMP_OUT | AMP_BOTH | plainGain(a, m, node, PARAM_AMP_OUT));
+    }
+}
+
+/// Opens the way from converter `player` to socket `pin`.
+fn openWay(a: borrow Hda, m: borrow Map, player: u32, pin: u32, headphone: bool) {
+    openWidget(a, m, player);
+    var node = player;
+    while (node != pin) {
+        let place = m.place[node as usize] as u32;
+        node = m.taker[node as usize] as u32;
+        let caps = m.caps[node as usize];
+        openWidget(a, m, node);
+        if (typeOf(caps) != TYPE_MIXER) {
+            let _ = ask(a, m.codec, node, SET_CONNECTION, place); // a mixer takes them all
+        }
+        if ((caps & WIDGET_AMP_IN) != 0 && node != pin) {
+            tell(
+                a, m.codec, node, SET_AMPLIFIER,
+                AMP_IN | AMP_BOTH | place << 8 | plainGain(a, m, node, PARAM_AMP_IN),
+            );
+        }
+    }
+    let pinCaps = parameter(a, m.codec, pin, PARAM_PIN);
+    let drive = if (headphone && (pinCaps & PIN_HEADPHONE) != 0) PIN_HEADPHONE_ON else 0;
+    let _ = ask(a, m.codec, pin, SET_PIN, PIN_OUT_ON | drive);
+    if ((pinCaps & PIN_EAPD) != 0) {
+        let _ = ask(a, m.codec, pin, SET_EAPD, EAPD_ON); // the amplifier outside the codec
+    }
+}
+
+/// Whether a socket is one to play on, by what the board's maker wrote down for it (7.3.3.31): something is connected
+/// to it, and it is a line output, a speaker or headphones.
+fn worthPlaying(config: u32) -> bool => (config >> 30) != 1 && ((config >> 20) & 15) <= 2;
+
+/// The sockets of one audio function, each with its way opened. With `any`, sockets of whatever use that can give
+/// sound out: for a board whose maker wrote nothing down.
+fn openFunction(a: borrow mut Hda, m: borrow mut Map, any: bool) {
+    for (pin in m.first..m.end) {
+        let caps = m.caps[pin as usize];
+        if (typeOf(caps) != TYPE_PIN || (caps & WIDGET_DIGITAL) != 0 ||
+            (parameter(a, m.codec, pin, PARAM_PIN) & PIN_OUTPUT) == 0)
+        {
+            continue;
+        }
+        let config = ask(a, m.codec, pin, GET_CONFIG, 0);
+        if (!any && !worthPlaying(config)) {
+            continue;
+        }
+        let node = converterFor(a, mut *m, pin);
+        if (node == 0) {
+            continue;
+        }
+        // The rates it has: its own, or the function's.
+        let its = if ((m.caps[node as usize] & WIDGET_FORMAT_OWN) != 0) parameter(a, m.codec, node, PARAM_PCM) else 0;
+        let pcm = if (its != 0) its else parameter(a, m.codec, m.group, PARAM_PCM);
+        let rates = a.rates & pcm;
+        if ((pcm & PCM_16) == 0 || rates == 0) {
+            continue; // it cannot play what the others do
+        }
+        var there = false;
+        for (p in 0..a.playing) {
+            there = there || (a.players[p].codec == m.codec && a.players[p].node == node);
+        }
+        if (!there) {
+            if (a.playing == PLAYERS) {
+                return;
+            }
+            a.players[a.playing] = Player { codec: m.codec, node: node };
+            a.playing += 1;
+            a.rates = rates;
+        }
+        openWay(a, borrow *m, node, pin, ((config >> 20) & 15) == 2);
+    }
+}
+
+/// Reads one codec, and opens every way to play that it has.
+fn openCodec(a: borrow mut Hda, m: borrow mut Map, codec: u32) {
+    let nodes = parameter(a, codec, 0, PARAM_NODES);
+    let first = (nodes >> 16) & 0xff;
+    let count = nodes & 0xff;
+    for (group in first..first + count) {
+        if (group >= NODE_END || (parameter(a, codec, group, PARAM_FUNCTION) & 0x7f) != FUNCTION_AUDIO) {
+            continue;
+        }
+        let _ = ask(a, codec, group, SET_POWER, 0);
+        sleepMs(10); // its converters' voltage
+        let widgets = parameter(a, codec, group, PARAM_NODES);
+        m.codec = codec;
+        m.group = group;
+        m.first = (widgets >> 16) & 0xff;
+        m.end = m.first + (widgets & 0xff);
+        if (m.end > NODE_END) {
+            m.end = NODE_END;
+        }
+        m.caps = [TYPE_NONE << 20; NODES];
+        for (w in m.first..m.end) {
+            m.caps[w as usize] = parameter(a, codec, w, PARAM_WIDGET);
+        }
+        let before = a.playing;
+        openFunction(a, mut *m, false);
+        if (a.playing == before) {
+            openFunction(a, mut *m, true);
+        }
+    }
+}
+
+// ---- The stream, for /dev/dsp ----
+
+/// The format's bits for a rate (3.7.1), 16-bit stereo; null for one that is not the link's.
+fn formatOf(rate: u32) -> u32? {
+    let base: u32? = match (rate) {
+        48000 => 0x0000,
+        96000 => 0x0800,
+        192000 => 0x1800,
+        32000 => 0x0a00, // twice 48000, a third of it
+        16000 => 0x0200,
+        8000 => 0x0500,
+        44100 => 0x4000,
+        88200 => 0x4800,
+        176400 => 0x5800,
+        22050 => 0x4100,
+        11025 => 0x4300,
+        _ => null,
+    };
+    let bits = base ?? { return null; };
+    return bits | 0x0010 | 0x0001;
+}
+
+/// dsp.cee's `prepare`: the converters set to a rate and to the stream.
+/// Safety: `arg` is a registered device's Hda; one call at a time, and probe is done.
+@callback
+fn hdaPrepare(arg: *mut void, rate: u32) -> i32 {
+    let a = unsafe { Ptr.toBorrow(arg as *Hda) };
+    let format = formatOf(rate) ?? { return -EINVAL; };
+    a.format.storeWith(format, StoreOrdering.Release);
+    for (p in 0..a.playing) {
+        let player = a.players[p];
+        tell(a, player.codec, player.node, SET_FORMAT, format);
+        if (command(a, player.codec, player.node, SET_STREAM << 8 | TAG << 4) == null) {
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+/// Stops the stream; it ends within a frame.
+@context(irq)
+fn streamStop(a: borrow Hda) {
+    wr32(a, a.sd + SD_CTL, rd32(a, a.sd + SD_CTL) & 0xffffff & ~(SD_CTL_RUN | SD_CTL_IOCE));
+    let _ = waitFor(a, a.sd + SD_CTL, SD_CTL_RUN, 0, 100);
+    wr8(a, a.sd + SD_STS, SD_STS_ALL);
+}
+
+/// dsp.cee's `run`: the stream from the ring's beginning, or stopped (4.5).
+/// Safety: `arg` is a registered device's Hda.
+@callback
+@context(irq)
+fn hdaRun(arg: *mut void, on: bool) {
+    let a = unsafe { Ptr.toBorrow(arg as *Hda) };
+    streamStop(a);
+    if (!on) {
+        return;
+    }
+    // The stream's reset puts its place at the beginning.
+    wr32(a, a.sd + SD_CTL, SD_CTL_SRST);
+    let _ = waitFor(a, a.sd + SD_CTL, SD_CTL_SRST, SD_CTL_SRST, 300);
+    wr32(a, a.sd + SD_CTL, 0);
+    let _ = waitFor(a, a.sd + SD_CTL, SD_CTL_SRST, 0, 300);
+    let list = a.blockDma + BDL_OFF as u64;
+    wr32(a, a.sd + SD_BDPL, lo32(list));
+    wr32(a, a.sd + SD_BDPU, hi32(list));
+    wr32(a, a.sd + SD_CBL, RING);
+    wr16(a, a.sd + SD_LVI, STEPS - 1);
+    wr16(a, a.sd + SD_FMT, a.format.loadWith(LoadOrdering.Acquire));
+    sync(a);
+    wr32(a, a.sd + SD_CTL, TAG << SD_CTL_TAG_SHIFT);
+    wr32(a, a.sd + SD_CTL, TAG << SD_CTL_TAG_SHIFT | SD_CTL_IOCE | SD_CTL_RUN);
+}
+
+/// dsp.cee's `place`: the byte of the ring the controller reads next.
+/// Safety: as hdaRun.
+@callback
+@context(irq)
+fn hdaPlace(arg: *mut void) -> u32 {
+    let a = unsafe { Ptr.toBorrow(arg as *Hda) };
+    let at = rd32(a, a.sd + SD_LPIB);
+    return if (at < RING) at & 0xfffffffc else 0; // RING where it is about to start over; all ones off the bus
+}
+
+/// The MSI handler: a buffer of the ring was read to its end.
+/// Safety: registered by probe with the device's Hda, which outlives the vector (remove disables MSI and waits for the
+/// handler before the state goes).
+@callback
+@context(irq)
+fn hdaIrq(vector: u32, frame: *mut arch_trap_frame, arg: *mut void) {
+    let a = unsafe { Ptr.toBorrow(arg as *Hda) };
+    let causes = rd32(a, INTSTS);
+    if (causes == 0xffffffff || (causes & (1u32 << a.stream)) == 0) {
+        return; // off the bus, or not the stream's
+    }
+    wr8(a, a.sd + SD_STS, SD_STS_ALL);
+    unsafe { dsp_moved(); }
+}
+
+// ---- Probe and remove ----
+
+/// The device's state, with nothing allocated yet.
+fn makeHda(pdev: *mut pci_device) -> Result<Box<Hda, KernelHeap>, AllocError> {
+    return Box.createIn(KernelHeap {}, Hda {
+        pdev: pdev,
+        bar: 0,
+        known: false,
+        block: 0 as *mut u8,
+        blockDma: 0,
+        ring: 0 as *mut u8,
+        ringDma: 0,
+        corb: 0,
+        rirb: 0,
+        corbAt: AtomicU32.create(0),
+        rirbAt: AtomicU32.create(0),
+        stream: 0,
+        sd: 0,
+        format: AtomicU32.create(0),
+        players: [Player { codec: 0, node: 0 }; PLAYERS],
+        playing: 0,
+        rates: PCM_RATES,
+        vector: -1,
+    });
+}
+
+/// The ring's list of buffers: every step ends with an interrupt.
+fn listInit(a: borrow Hda) {
+    for (i in 0..STEPS) {
+        let at = BDL_OFF + i as usize * 16;
+        let dma = a.ringDma + (i * STEP) as u64;
+        put32(a, at, lo32(dma));
+        put32(a, at + 4, hi32(dma));
+        put32(a, at + 8, STEP);
+        put32(a, at + 12, 1);
+    }
+}
+
+/// Brings the device up as far as a registered card: everything probe does after the state exists. On failure returns
+/// the error, having undone nothing (probe's `undo` does, from what the state records).
+/// Safety: `pdev` is the device being probed and `raw` its state, not yet shared with anything.
+unsafe fn start(pdev: *mut pci_device, raw: *mut Hda) -> i32 {
+    let a = Ptr.toBorrowMut(raw);
+    let name = Pci.nameOf(pdev);
+    let dev = Pci.deviceOf(pdev);
+    pci_enable_device(pdev, true);
+    if (Ptr.toBorrow(pdev as *pci_device).vendor == VENDOR_INTEL) {
+        pci_cfg_write16(pdev, INTEL_TCSEL, pci_cfg_read16(pdev, INTEL_TCSEL) & ~INTEL_TCSEL_CLASS);
+    }
+    let express = pci_find_capability(pdev, PCI_CAP_ID_EXP, 0);
+    if (express != 0) { // what the CPU wrote may still be in its caches: the device has to look there
+        let at = express as u16 + PCIE_DEVCTL;
+        pci_cfg_write16(pdev, at, pci_cfg_read16(pdev, at) & ~PCIE_DEVCTL_NO_SNOOP);
+    }
+    a.bar = pci_map_bar(pdev, 0);
+    if (a.bar == 0) {
+        Log.line(KLOG_ERROR, "hda: %s: cannot map the registers\0".ptr as *CChar, name, 0);
+        return -EIO;
+    }
+    let cap = rd16(a, GCAP);
+    let inputs = (cap >> 8) & 15;
+    if (cap == 0xffff || ((cap >> 12) & 15) == 0) {
+        Log.line(KLOG_ERROR, "hda: %s: no output stream (GCAP %u)\0".ptr as *CChar, name, cap as u64);
+        return -ENODEV;
+    }
+    a.stream = inputs; // the first of the output descriptors
+    a.sd = SD0 + inputs as usize * SD_SIZE;
+    if (dma_set_mask(dev, if ((cap & GCAP_64OK) != 0) 64 else 32) != 0) {
+        Log.line(KLOG_ERROR, "hda: %s: no DMA to its addresses\0".ptr as *CChar, name, 0);
+        return -EIO;
+    }
+    a.known = true;
+    if (!reset(a, true)) {
+        Log.line(KLOG_ERROR, "hda: %s: the controller does not answer after its reset\0".ptr as *CChar, name, 0);
+        return -EIO;
+    }
+    let codecs = rd16(a, STATESTS);
+    if ((codecs & 0x7fff) == 0) {
+        Log.line(KLOG_WARN, "hda: %s: no codec\0".ptr as *CChar, name, 0);
+        return -ENODEV;
+    }
+    a.block = dma_alloc(dev, BLOCK, borrow mut a.blockDma as *mut u64, DMA_ZERO) as *mut u8;
+    a.ring = dma_alloc(dev, RING as usize, borrow mut a.ringDma as *mut u64, DMA_ZERO) as *mut u8;
+    if (a.block.isNull() || a.ring.isNull()) {
+        Log.line(KLOG_ERROR, "hda: %s: cannot allocate the ring\0".ptr as *CChar, name, 0);
+        return -ENOMEM;
+    }
+    listInit(a);
+    wr32(a, DPLBASE, 0); // positions are read from the registers, not written to memory
+    wr32(a, DPUBASE, 0);
+    if (!ringsStart(a)) {
+        Log.line(KLOG_ERROR, "hda: %s: no command ring\0".ptr as *CChar, name, 0);
+        return -EIO;
+    }
+    let map = Box.createIn(KernelHeap {}, Map {
+        codec: 0, group: 0, first: 0, end: 0, caps: [0; NODES], taker: [0; NODES], place: [0; NODES],
+        reached: [false; NODES],
+    });
+    match (map) {
+        Err(e) => { return -ENOMEM; }
+        Ok(made) => {
+            var m = made;
+            for (codec in 0..CODECS) {
+                if ((codecs & (1u32 << codec)) != 0) {
+                    openCodec(a, mut m, codec);
+                }
+            }
+        }
+    }
+    if (a.playing == 0) {
+        // A graphics adapter's sound goes to its monitor, which is digital.
+        Log.line(KLOG_INFO, "hda: %s: no analogue output\0".ptr as *CChar, name, 0);
+        return -ENODEV;
+    }
+    a.vector = pci_msi_enable(pdev, hdaIrq, raw as *mut void, "hda\0".ptr as *CChar, IRQ_CPU_ANY);
+    if (a.vector < 0) {
+        Log.line(KLOG_ERROR, "hda: %s: no MSI; legacy INTx is not supported\0".ptr as *CChar, name, 0);
+        return a.vector;
+    }
+    wr32(a, INTCTL, INTCTL_GIE | (1u32 << a.stream));
+    if (!dsp_register(raw as *mut void, a.ring, RING, STEP, a.rates, hdaPrepare, hdaRun, hdaPlace)) {
+        Log.line(KLOG_INFO, "hda: %s: left alone: /dev/dsp plays on another card\0".ptr as *CChar, name, 0);
+        return -EBUSY;
+    }
+    Log.line(KLOG_INFO, "hda: %s: /dev/dsp plays here, on %u converter(s)\0".ptr as *CChar, name, a.playing as u64);
+    return 0;
+}
+
+/// Undoes a start, whole or not, from what the state records; false when the device does not stop, and its memory
+/// stays its own (U14).
+/// Safety: `pdev` is the device and `raw` its state; /dev/dsp does not know it (any more).
+unsafe fn undo(pdev: *mut pci_device, raw: *mut Hda) {
+    let a = Ptr.toBorrowMut(raw);
+    let dev = Pci.deviceOf(pdev);
+    let idle = !a.known || reset(a, false);
+    if (a.vector >= 0) {
+        pci_msi_disable(pdev);
+        synchronize_irq(truncate<u32>(a.vector));
+    }
+    if (idle) {
+        if (!a.ring.isNull()) {
+            dma_free(dev, RING as usize, a.ring as *mut void, a.ringDma);
+        }
+        if (!a.block.isNull()) {
+            dma_free(dev, BLOCK, a.block as *mut void, a.blockDma);
+        }
+    } else {
+        Log.line(KLOG_WARN, "hda: %s: it does not stop: its memory stays its own\0".ptr as *CChar, Pci.nameOf(pdev), 0);
+        device_retain_dma(dev);
+    }
+    if (a.bar != 0) {
+        device_unmap_mmio(a.bar);
+    }
+}
+
+/// The bus's probe.
+/// Safety: the bus passes a live device, not yet bound, matched by IDS' row `id`.
+@callback
+fn hdaProbe(pdev: *mut pci_device, id: *pci_id) -> i32 {
+    match (makeHda(pdev)) {
+        Ok(state) => {
+            let raw = Box.intoRaw(state);
+            let rc = unsafe { start(pdev, raw) };
+            if (rc != 0) {
+                unsafe { undo(pdev, raw); }
+                let failed: Box<Hda, KernelHeap> = unsafe { Box.fromRaw(raw) };
+                return rc;
+            }
+            unsafe { Pci.setDrvdata(pdev, raw as *mut void); }
+            return 0;
+        }
+        Err(e) => { return -ENOMEM; }
+    }
+}
+
+/// The bus's remove: /dev/dsp lets go of the card, the device stops, and its interrupt and memory are given back.
+/// Safety: the bus passes a device this driver probed, whose drvdata is its Hda.
+@callback
+fn hdaRemove(pdev: *mut pci_device) {
+    let raw = unsafe { Pci.drvdataOf(pdev) } as *mut Hda;
+    if (raw.isNull()) {
+        return;
+    }
+    unsafe {
+        dsp_unregister(raw as *mut void);
+        undo(pdev, raw);
+        Pci.setDrvdata(pdev, 0 as *mut void);
+        let gone: Box<Hda, KernelHeap> = Box.fromRaw(raw);
+    }
+}
+
+static IDS: [pci_id; 2] = [
+    pci_id {
+        vendor: PCI_ANY, device: PCI_ANY, class: CLASS_MULTIMEDIA, subclass: SUBCLASS_HDA, flags: PCI_ID_CLASS,
+    },
+    pci_id { flags: PCI_ID_END_FLAGS },
+];
+
+static mut DRIVER: pci_driver = pci_driver {
+    drv: device_driver { name: "hda\0".ptr as *CChar },
+    ids: borrow IDS[0] as *pci_id,
+    probe: hdaProbe,
+    remove: hdaRemove,
+};
+
+/// The module's init (COSMO_MODULE, from scripts/cee-gen.py's MODULES).
+/// Safety: DRIVER is registered once here and unregistered once by shutdown; the bus keeps it in between.
+@export("hda_module_init")
+fn moduleInit() -> i32 {
+    return unsafe { pci_register_driver(borrow mut DRIVER as *mut pci_driver) };
+}
+
+/// The module's shutdown: unregistering removes every device this driver bound.
+/// Safety: DRIVER was registered by init (the loader runs shutdown only after an init that returned 0).
+@export("hda_module_shutdown")
+fn moduleShutdown() {
+    unsafe { pci_unregister_driver(borrow mut DRIVER as *mut pci_driver); }
+}

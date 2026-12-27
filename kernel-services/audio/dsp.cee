@@ -1,0 +1,757 @@
+// dsp.cee - Sound: /dev/dsp, which plays what is written to it (docs/drivers/audio/design.md), in CeeSafe. Its C
+// interface is generated from its exports: kernel/include/kernel/dsp_types.h.
+//
+// The device is the Open Sound System's, which Linux programs know: a program sets the rate, the channels and the
+// samples' form with OSS's requests, and writes samples. A native program, which has no such requests, writes a WAV
+// file as it stands (`cat song.wav > /dev/dsp`): the header at the beginning of the first write says the same things.
+// Without either the samples are 48000 Hz, stereo, 16 bits.
+//
+// The card's driver (drivers/audio/hda.cee) registers a ring of memory that the card plays round and round, always as
+// 16-bit stereo, and says when the card has moved on. This file puts samples ahead of the card's place, in the ring's
+// form and at a rate the card has, and silence behind it, and stops the card once it has played everything. One card is
+// used, the first, and one program at a time has it open. What was written still plays after the close.
+
+@header("kernel/vfs.h", "kernel/wait.h", "kernel/uaccess.h", "kernel/log.h", "kernel/sched.h")
+extern "C" {
+    struct vnode;
+    struct file {
+        priv: *mut void;
+    }
+    struct waitqueue;
+    struct chrdev_ops {
+        open: extern "C" fn(*mut vnode, *mut file) -> i32;
+        release: extern "C" fn(*mut vnode, *mut file);
+        read_file: extern "C" fn(*mut vnode, *mut file, u64, *mut void, usize) -> i64;
+        write_file: extern "C" fn(*mut vnode, *mut file, u64, *void, usize) -> i64;
+        ready: extern "C" fn(*mut vnode, *mut file) -> u32;
+        poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
+        set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
+        ioctl: extern "C" fn(*mut vnode, *mut file, u32, u64) -> i64;
+    }
+    fn ramfs_mkchr(path: *CChar, mode: u32, ops: *chrdev_ops, priv: *mut void, out: *mut *mut vnode) -> i32;
+    fn file_nonblocking(f: *file) -> bool;
+    fn file_set_nonblock(f: *mut file, on: i32) -> i32;
+    fn io_nonblocking(nonblock: bool) -> bool;
+    fn waitqueue_init(wq: *mut waitqueue, name: *CChar);
+    fn waitqueue_wake_all(wq: *mut waitqueue) -> u32;
+    @effects(sleep)
+    fn wait_floor_until_killable(wq: *mut waitqueue, cond: extern "C" fn(*mut void) -> bool, arg: *mut void) -> i32;
+    fn copy_from_user(dst: *mut void, userSrc: u64, len: usize) -> i32;
+    fn copy_to_user(userDst: u64, src: *void, len: usize) -> i32;
+}
+
+@header("uapi/cosmo/syscall.h")
+extern "C" {
+    @cvalue("COSMO_IO_WRITABLE")
+    const COSMO_IO_WRITABLE: u32 = 2;
+    @cvalue("COSMO_IO_ERROR")
+    const COSMO_IO_ERROR: u32 = 8;
+}
+
+@header("kernel/errno.h")
+extern "C" {
+    @cvalue("EINVAL")
+    const EINVAL: i32 = 22;
+    @cvalue("EAGAIN")
+    const EAGAIN: i32 = 11;
+    @cvalue("EBUSY")
+    const EBUSY: i32 = 16;
+    @cvalue("ENODEV")
+    const ENODEV: i32 = 19;
+    @cvalue("ENOTTY")
+    const ENOTTY: i32 = 25;
+    @cvalue("EFAULT")
+    const EFAULT: i32 = 14;
+}
+
+/// The rates a card may have; bit n of a card's `rates` is RATES[n] (Intel HD Audio's order).
+const RATES: [u32; 11] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+const RATE_LEAST: u32 = 4000;
+const RATE_MOST: u32 = 192000;
+const RATE_USUAL: u32 = 48000;
+
+/// The ring's frame: two channels of 16 bits.
+const FRAME: u32 = 4;
+/// Room for what one frame written can become: RATE_MOST / RATE_LEAST frames at most.
+const SPREAD: u32 = 48 * FRAME;
+/// Not a WAV file: there is no end to what is written.
+const ENDLESS: u64 = 0xffffffffffffffff;
+
+/// What a program writes.
+struct Form {
+    rate: u32;
+    channels: u32; // 1 or 2
+    wide: bool;    // 16 bits, signed, the low byte first; otherwise 8, unsigned
+}
+
+/// The card as its driver registered it; `ring` is 0 when there is none. Its two addresses are numbers, so that the
+/// lock may hold them for any thread.
+struct Card {
+    arg: usize;
+    ring: usize;
+    bytes: u32; // the ring's length
+    step: u32;  // the driver calls dsp_moved each time the card has played this much
+    rates: u32;
+    run: @effects() extern "C" fn(*mut void, bool);
+    place: @effects() extern "C" fn(*mut void) -> u32;
+}
+
+struct Dsp {
+    card: Card;
+    ready: u32; // the rate the card is prepared for, 0 for none
+    running: bool;
+    at: u32;      // the card's place when last asked, from the ring's beginning
+    played: u64;  // bytes since the card was started,
+    written: u64; // and those put in the ring for it
+
+    // The program that has it open.
+    open: bool;
+    form: Form;
+    begun: bool; // something was written
+    left: u64;   // of a WAV file's samples
+    part: [u8; 4]; // a frame that is not whole yet
+    parts: u32;
+    phase: u32; // the ring's next frame between two of the program's, in 1/ready: where the two rates differ
+    last: [i32; 2];
+}
+
+/// Safety: only until a card is registered.
+@callback
+unsafe fn noRun(arg: *mut void, on: bool) {
+    let _ = arg;
+    let _ = on;
+}
+
+/// Safety: only until a card is registered.
+@callback
+unsafe fn noPlace(arg: *mut void) -> u32 {
+    let _ = arg;
+    return 0;
+}
+
+@constant
+fn noCard() -> Card => Card {
+    arg: 0, ring: 0, bytes: 0, step: 0, rates: 0, run: noRun, place: noPlace,
+};
+
+@constant
+fn usualForm() -> Form => Form { rate: RATE_USUAL, channels: 2, wide: true };
+
+@constant
+fn silent() -> Dsp => Dsp {
+    card: noCard(), ready: 0, running: false, at: 0, played: 0, written: 0, open: false, form: usualForm(),
+    begun: false, left: ENDLESS, part: [0; 4], parts: 0, phase: 0, last: [0; 2],
+};
+
+static DSP: IrqSpinLock<Dsp> = IrqSpinLock<Dsp>.constant("dsp\0".ptr as *CChar, silent());
+/// The driver's prepare, which sleeps: held over each call of it and over a change of the card.
+static PREPARE: Mutex<Prepare> = Mutex<Prepare>.constant("dsp.prepare\0".ptr as *CChar, Prepare { call: noPrepare });
+/// Writers, and whoever waits for silence.
+static mut MOVED: waitqueue = waitqueue {};
+static mut NODE: *mut vnode = 0 as *mut vnode;
+
+struct Prepare {
+    call: extern "C" fn(*mut void, u32) -> i32;
+}
+
+/// Safety: only until a card is registered.
+@callback
+unsafe fn noPrepare(arg: *mut void, rate: u32) -> i32 {
+    let _ = arg;
+    let _ = rate;
+    return -ENODEV;
+}
+
+/// Safety: MOVED lives as long as the kernel.
+unsafe fn moved() -> *mut waitqueue => borrow mut MOVED as *mut waitqueue;
+
+// ---- The ring ----
+
+/// `len` bytes of the ring from `at` on, round its end.
+/// Safety: a card is registered: its ring is `bytes` long, and `at` and `len` are not more.
+unsafe fn quiet(c: borrow Card, at: u32, len: u32) {
+    let first = if (len > c.bytes - at) c.bytes - at else len;
+    SliceMut.fromRaw((c.ring + at as usize) as *mut u8, first as usize).fill(0);
+    SliceMut.fromRaw(c.ring as *mut u8, (len - first) as usize).fill(0);
+}
+
+/// Stops the card with the ring silent and empty.
+/// Safety: a card is registered.
+unsafe fn stop(d: borrow mut Dsp) {
+    d.card.run(d.card.arg as *mut void, false);
+    d.running = false;
+    d.at = 0;
+    d.played = 0;
+    d.written = 0;
+    quiet(borrow d.card, 0, d.card.bytes);
+}
+
+/// Takes the card's place: what it has played is silence again, and once that is everything it stops.
+/// Safety: under the lock; a running card is a registered one.
+unsafe fn follow(d: borrow mut Dsp) {
+    if (!d.running) {
+        return;
+    }
+    let now = d.card.place(d.card.arg as *mut void) % d.card.bytes;
+    let more = (now + d.card.bytes - d.at) % d.card.bytes;
+    quiet(borrow d.card, d.at, more);
+    d.at = now;
+    d.played += more as u64;
+    if (d.played >= d.written) {
+        stop(mut *d);
+    }
+}
+
+/// The bytes that may be put in the ring. A step stays free: what the card may have read ahead is not written over.
+fn room(d: borrow Dsp) -> u32 {
+    let waiting = truncate<u32>(d.written.saturatingSub(d.played));
+    return (d.card.bytes - d.card.step).saturatingSub(waiting);
+}
+
+/// The rate the card plays a program's samples at: theirs, or the usual one, or the highest it has.
+fn cardRate(d: borrow Dsp) -> u32 {
+    var best: u32 = 0;
+    for (i in 0..11u32) {
+        if ((d.card.rates & (1u32 << i)) == 0) {
+            continue;
+        }
+        let r = RATES[i as usize];
+        if (r == d.form.rate) {
+            return r;
+        }
+        if (best != RATE_USUAL) {
+            best = r;
+        }
+    }
+    return best;
+}
+
+/// Bytes of the ring as bytes that the program writes for them, whole frames.
+fn asWritten(d: borrow Dsp, bytes: u32) -> u32 {
+    let rate = cardRate(d);
+    if (rate == 0) {
+        return 0;
+    }
+    let frames = (bytes / FRAME) as u64 * d.form.rate as u64 / rate as u64;
+    return truncate<u32>(frames) * frameOf(borrow d.form);
+}
+
+fn frameOf(f: borrow Form) -> u32 => f.channels * (if (f.wide) 2 else 1);
+
+/// One frame into the ring.
+/// Safety: a card is registered and has room.
+unsafe fn emit(d: borrow mut Dsp, left: i32, right: i32) {
+    let at = truncate<usize>(d.written % d.card.bytes as u64);
+    let to = SliceMut.fromRaw((d.card.ring + at) as *mut u8, FRAME as usize); // the ring's length is a multiple of a frame's
+    let l = truncate<u32>(left);
+    let r = truncate<u32>(right);
+    to[0] = truncate<u8>(l);
+    to[1] = truncate<u8>(l >> 8);
+    to[2] = truncate<u8>(r);
+    to[3] = truncate<u8>(r >> 8);
+    d.written += FRAME as u64;
+}
+
+/// Channel `n` of the whole frame in `part`.
+fn sample(d: borrow Dsp, n: u32) -> i32 {
+    let c = if (d.form.channels == 1) 0u32 else n;
+    if (!d.form.wide) {
+        return (d.part[c as usize] as i32 - 128) * 256;
+    }
+    let v = d.part[(c * 2) as usize] as i32 + d.part[(c * 2 + 1) as usize] as i32 * 256;
+    return if (v >= 32768) v - 65536 else v;
+}
+
+/// Puts what the program wrote in the ring until one of them is full or empty; the bytes taken.
+/// Safety: a card is registered and prepared.
+unsafe fn take(d: borrow mut Dsp, from: Slice<u8>) -> usize {
+    let whole = frameOf(borrow d.form);
+    let rate = d.form.rate;
+    let ready = d.ready;
+    var n: usize = 0;
+    while (n < from.length) {
+        if (d.left == 0) {
+            return from.length; // after a WAV file's samples: its notes
+        }
+        if (room(borrow *d) < SPREAD) {
+            break;
+        }
+        d.part[d.parts as usize] = from[n];
+        d.parts += 1;
+        n += 1;
+        if (d.left != ENDLESS) {
+            d.left -= 1;
+        }
+        if (d.parts < whole) {
+            continue;
+        }
+        d.parts = 0;
+        let left = sample(borrow *d, 0);
+        let right = sample(borrow *d, 1);
+        if (rate == ready) {
+            emit(mut *d, left, right);
+            continue;
+        }
+        // Another rate: the frames between the last one and this, on a straight line.
+        while (d.phase < ready) {
+            let part = d.phase as i64;
+            let l = d.last[0] as i64 + (left - d.last[0]) as i64 * part / ready as i64;
+            let r = d.last[1] as i64 + (right - d.last[1]) as i64 * part / ready as i64;
+            emit(mut *d, truncate<i32>(l), truncate<i32>(r));
+            d.phase += rate;
+        }
+        d.phase -= ready;
+        d.last[0] = left;
+        d.last[1] = right;
+    }
+    return n;
+}
+
+// ---- What the card's driver calls ----
+
+/// A card: `ring` is `bytes` long (a multiple of `step`, which is one of a frame's), and the card plays it from its
+/// beginning whenever `run` starts it. `prepare` sets a rate of `rates` and may sleep; `run` and `place` are called with
+/// interrupts off. False when there is one already, which stays the one used.
+/// Safety: the functions and the ring stay good until dsp_unregister returns. Thread context.
+@export("dsp_register")
+unsafe fn register(
+    arg: *mut void, ring: *mut u8, bytes: u32, step: u32, rates: u32, prepare: extern "C" fn(*mut void, u32) -> i32,
+    run: @effects() extern "C" fn(*mut void, bool), place: @effects() extern "C" fn(*mut void) -> u32,
+) -> bool {
+    var preparing = PREPARE.lock();
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring != 0) {
+        return false;
+    }
+    let p = preparing.data();
+    p.call = prepare;
+    d.card = Card { arg: arg as usize, ring: ring as usize, bytes: bytes, step: step, rates: rates, run: run, place: place };
+    d.ready = 0;
+    stop(mut *d);
+    return true;
+}
+
+/// The card is going: it is stopped, and none of its functions is called again. A program that has the device open is
+/// told ENODEV. Nothing happens for a card that is not the one used.
+/// Safety: thread context.
+@export("dsp_unregister")
+unsafe fn unregister(arg: *mut void) {
+    {
+        var preparing = PREPARE.lock();
+        var guard = DSP.lock();
+        let d = guard.data();
+        if (d.card.ring == 0 || d.card.arg != arg as usize) {
+            return;
+        }
+        stop(mut *d);
+        d.card = noCard();
+        d.ready = 0;
+        let p = preparing.data();
+        p.call = noPrepare;
+    }
+    let _ = waitqueue_wake_all(moved());
+}
+
+/// The card has played another step. Its interrupt calls this.
+/// Safety: any context.
+@export("dsp_moved")
+unsafe fn cardMoved() {
+    {
+        var guard = DSP.lock();
+        follow(mut *guard.data());
+    }
+    let _ = waitqueue_wake_all(moved());
+}
+
+// ---- /dev/dsp ----
+
+/// A writer's wait: a step of the ring free, or no card.
+/// Safety: wait_event's condition.
+@callback
+unsafe fn roomy(arg: *mut void) -> bool {
+    let _ = arg;
+    var guard = DSP.lock();
+    let d = guard.data();
+    follow(mut *d);
+    return d.card.ring == 0 || room(borrow *d) >= d.card.step;
+}
+
+/// Everything is played, or there is no card.
+/// Safety: wait_event's condition.
+@callback
+unsafe fn played(arg: *mut void) -> bool {
+    let _ = arg;
+    var guard = DSP.lock();
+    let d = guard.data();
+    follow(mut *d);
+    return !d.running;
+}
+
+/// Whether the card is prepared for the program's rate; ENODEV without one.
+fn prepared() -> i32 {
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring == 0) {
+        return -ENODEV;
+    }
+    return if (d.ready == cardRate(borrow *d)) 1 else 0;
+}
+
+/// Prepares the card for the program's rate, after what it plays at another.
+/// Safety: thread context.
+unsafe fn prepare(nonblock: bool) -> i32 {
+    loop {
+        let is = prepared();
+        if (is != 0) {
+            return if (is < 0) is else 0;
+        }
+        if (!played(0 as *mut void)) {
+            if (nonblock) {
+                return -EAGAIN;
+            }
+            let rc = wait_floor_until_killable(moved(), played, 0 as *mut void);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        var preparing = PREPARE.lock(); // the card stays while it is held
+        var rate: u32 = 0;
+        var arg = 0 as *mut void;
+        {
+            var guard = DSP.lock();
+            let d = guard.data();
+            if (d.running) {
+                continue;
+            }
+            rate = cardRate(borrow *d);
+            arg = d.card.arg as *mut void;
+        }
+        let rc = preparing.data().call(arg, rate);
+        if (rc != 0) {
+            return rc;
+        }
+        var guard = DSP.lock();
+        let d = guard.data();
+        d.ready = rate;
+        d.phase = 0;
+        d.last = [0; 2];
+    }
+}
+
+fn le16(s: Slice<u8>, at: usize) -> u32 => s[at] as u32 | ((s[at + 1] as u32) << 8);
+
+fn le32(s: Slice<u8>, at: usize) -> u32 => le16(s, at) | (le16(s, at + 2) << 16);
+
+fn tagged(s: Slice<u8>, at: usize, tag: StringView) -> bool => s[at..at + 4] == tag.bytes();
+
+/// A WAV file's header: the samples' form, where they begin and how many bytes they are.
+struct Wav {
+    form: Form;
+    from: usize;
+    size: u32;
+}
+
+const TAG_PCM: u32 = 1;
+const TAG_EXTENSIBLE: u32 = 0xfffe; // the tag is in the chunk's extension
+
+/// Null when `s` does not begin a WAV file; an error when it does and is not one that can be played: other samples than
+/// 8 or 16 bits of one or two channels, or a header that is not whole.
+fn wavOf(s: Slice<u8>) -> Result<Wav?, i32> {
+    if (s.length < 12 || !tagged(s, 0, "RIFF") || !tagged(s, 8, "WAVE")) {
+        return Ok(null);
+    }
+    var form = usualForm();
+    var known = false;
+    var at: usize = 12;
+    while (at + 8 <= s.length) {
+        let size = le32(s, at + 4);
+        let body = at + 8;
+        if (tagged(s, at, "data")) {
+            if (!known) {
+                return Err(-EINVAL);
+            }
+            // A program that writes to a pipe cannot say the length: 0 or all ones, and the samples have no end.
+            return Ok(Wav { form: form, from: body, size: size });
+        }
+        if (size as usize > s.length - body) {
+            break;
+        }
+        if (tagged(s, at, "fmt ")) {
+            if (size < 16) {
+                break;
+            }
+            var tag = le16(s, body);
+            if (tag == TAG_EXTENSIBLE && size >= 26) {
+                tag = le16(s, body + 24);
+            }
+            let bits = le16(s, body + 14);
+            form = Form { rate: le32(s, body + 4), channels: le16(s, body + 2), wide: bits == 16 };
+            known = tag == TAG_PCM && (bits == 8 || bits == 16) && (form.channels == 1 || form.channels == 2) &&
+                form.rate >= RATE_LEAST && form.rate <= RATE_MOST;
+            if (!known) {
+                break;
+            }
+        }
+        at = body + size as usize + (size as usize & 1);
+    }
+    return Err(-EINVAL);
+}
+
+/// The first write after the open: a WAV file's header sets the form. The bytes taken, or an error.
+fn begin(s: Slice<u8>) -> i32 {
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.begun) {
+        return 0;
+    }
+    match (wavOf(s)) {
+        Err(e) => { return e; }
+        Ok(found) => {
+            d.begun = true;
+            let w = found ?? { return 0; };
+            d.form = w.form;
+            d.left = if (w.size == 0 || w.size == 0xffffffffu32) ENDLESS else w.size as u64;
+            return truncate<i32>(w.from);
+        }
+    }
+}
+
+/// Safety: `f` is the file being opened.
+@callback
+unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
+    let _ = vn;
+    let _ = f;
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring == 0) {
+        return -ENODEV;
+    }
+    if (d.open) {
+        return -EBUSY;
+    }
+    d.open = true;
+    d.form = usualForm();
+    d.begun = false;
+    d.left = ENDLESS;
+    d.parts = 0;
+    return 0;
+}
+
+/// What was written plays on.
+/// Safety: `f` is closed for the last time.
+@callback
+unsafe fn release(vn: *mut vnode, f: *mut file) {
+    let _ = vn;
+    let _ = f;
+    var guard = DSP.lock();
+    let d = guard.data();
+    d.open = false;
+}
+
+/// Safety: the ops table's: there is nothing to hear.
+@callback
+unsafe fn readFile(vn: *mut vnode, f: *mut file, off: u64, buf: *mut void, len: usize) -> i64 => -EINVAL as i64;
+
+/// Safety: `buf` holds `len` bytes; `f` is the opener's.
+@callback
+unsafe fn writeFile(vn: *mut vnode, f: *mut file, off: u64, buf: *void, len: usize) -> i64 {
+    let _ = vn;
+    let _ = off;
+    if (len == 0) {
+        return 0;
+    }
+    let nonblock = io_nonblocking(file_nonblocking(f as *file));
+    let all = Slice.fromRaw(buf as *u8, len);
+    let head = begin(all);
+    if (head < 0) {
+        return head as i64;
+    }
+    var from = truncate<usize>(head);
+    while (from < len) {
+        var rc = prepare(nonblock);
+        if (rc == 0 && !nonblock) {
+            rc = wait_floor_until_killable(moved(), roomy, 0 as *mut void);
+        }
+        if (rc != 0) {
+            return if (from != 0) truncate<i64>(from) else rc as i64;
+        }
+        var guard = DSP.lock();
+        let d = guard.data();
+        if (d.card.ring == 0 || d.ready != cardRate(borrow *d)) {
+            continue; // gone, or another thread chose another rate: prepare() says
+        }
+        follow(mut *d);
+        let n = take(mut *d, all[from..]);
+        from += n;
+        if (!d.running && d.written > 0) {
+            d.running = true;
+            d.card.run(d.card.arg as *mut void, true);
+        }
+        if (n == 0 && nonblock) {
+            return if (from != 0) truncate<i64>(from) else -EAGAIN as i64;
+        }
+    }
+    return truncate<i64>(from);
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn ready(vn: *mut vnode, f: *mut file) -> u32 {
+    let _ = vn;
+    let _ = f;
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring == 0) {
+        return COSMO_IO_WRITABLE | COSMO_IO_ERROR; // ENODEV at once
+    }
+    follow(mut *d);
+    return if (room(borrow *d) >= d.card.step) COSMO_IO_WRITABLE else 0;
+}
+
+/// Safety: the ops table's.
+@callback
+unsafe fn pollQueue(vn: *mut vnode, f: *mut file, events: u32) -> *mut waitqueue => moved();
+
+/// Safety: `f` is open.
+@callback
+unsafe fn setNonblock(vn: *mut vnode, f: *mut file, on: i32) -> i32 => file_set_nonblock(f, on);
+
+// ---- The Open Sound System's requests, in Linux's numbering ----
+
+const DSP_RESET: u32 = 0x5000;
+const DSP_SYNC: u32 = 0x5001;
+const DSP_POST: u32 = 0x5008;
+const DSP_NONBLOCK: u32 = 0x500e;
+const DSP_SPEED: u32 = 0xc0045002;
+const DSP_STEREO: u32 = 0xc0045003;
+const DSP_GETBLKSIZE: u32 = 0xc0045004;
+const DSP_SETFMT: u32 = 0xc0045005;
+const DSP_CHANNELS: u32 = 0xc0045006;
+const DSP_SETFRAGMENT: u32 = 0xc004500a;
+const DSP_GETFMTS: u32 = 0x8004500b;
+const DSP_GETOSPACE: u32 = 0x8010500c;
+const DSP_GETCAPS: u32 = 0x8004500f;
+const DSP_SETTRIGGER: u32 = 0x40045010;
+const DSP_GETODELAY: u32 = 0x80045017;
+const OSS_GETVERSION: u32 = 0x80044d76;
+
+const AFMT_U8: u32 = 0x08;
+const AFMT_S16_LE: u32 = 0x10;
+const OSS_VERSION: u32 = 0x030801;
+
+/// A request that takes a number and gives back what it came to; null for one that is not such.
+fn answer(req: u32, given: u32) -> u32? {
+    var guard = DSP.lock();
+    let d = guard.data();
+    match (req) {
+        DSP_SPEED => {
+            let asked = if (given < RATE_LEAST) RATE_LEAST else given;
+            d.form.rate = if (asked > RATE_MOST) RATE_MOST else asked;
+            return d.form.rate;
+        }
+        DSP_STEREO => {
+            d.form.channels = if (given == 0) 1 else 2;
+            d.parts = 0;
+            return d.form.channels - 1;
+        }
+        DSP_CHANNELS => {
+            d.form.channels = if (given == 1) 1 else 2;
+            d.parts = 0;
+            return d.form.channels;
+        }
+        DSP_SETFMT => {
+            if (given != 0) { // 0 only asks
+                d.form.wide = given != AFMT_U8;
+                d.parts = 0;
+            }
+            return if (d.form.wide) AFMT_S16_LE else AFMT_U8;
+        }
+        DSP_GETFMTS => { return AFMT_U8 | AFMT_S16_LE; }
+        DSP_GETBLKSIZE => { return asWritten(borrow *d, d.card.step); }
+        DSP_GETODELAY => {
+            let waiting = truncate<u32>(d.written.saturatingSub(d.played));
+            return asWritten(borrow *d, waiting);
+        }
+        DSP_SETFRAGMENT | DSP_SETTRIGGER => { return given; }
+        DSP_GETCAPS => { return 0; }
+        OSS_GETVERSION => { return OSS_VERSION; }
+        _ => { return null; }
+    }
+}
+
+/// Safety: `arg` is the caller's address, which copy_from_user and copy_to_user check.
+@callback
+unsafe fn ioctl(vn: *mut vnode, f: *mut file, req: u32, arg: u64) -> i64 {
+    let _ = vn;
+    match (req) {
+        DSP_RESET => {
+            var guard = DSP.lock();
+            let d = guard.data();
+            d.parts = 0;
+            if (d.running) {
+                stop(mut *d);
+            }
+            return 0;
+        }
+        DSP_SYNC => { return wait_floor_until_killable(moved(), played, 0 as *mut void) as i64; }
+        DSP_POST => { return 0; }
+        DSP_NONBLOCK => {
+            let _ = file_set_nonblock(f, 1);
+            return 0;
+        }
+        DSP_GETOSPACE => {
+            var info: [u32; 4] = [0; 4]; // fragments free, there are, their size, bytes free
+            {
+                var guard = DSP.lock();
+                let d = guard.data();
+                follow(mut *d);
+                let step = asWritten(borrow *d, d.card.step);
+                if (step != 0) {
+                    let free = asWritten(borrow *d, room(borrow *d));
+                    info = [free / step, d.card.bytes / d.card.step - 1, step, free];
+                }
+            }
+            return if (copy_to_user(arg, borrow info as *[u32; 4] as *void, 16) != 0) -EFAULT as i64 else 0;
+        }
+        _ => {}
+    }
+    var v: u32 = 0;
+    if ((req & 0x40000000) != 0 && copy_from_user(borrow mut v as *mut u32 as *mut void, arg, 4) != 0) {
+        return -EFAULT as i64;
+    }
+    let said = answer(req, v) ?? { return -ENOTTY as i64; };
+    if ((req & 0x80000000) == 0) {
+        return 0;
+    }
+    return if (copy_to_user(arg, borrow said as *u32 as *void, 4) != 0) -EFAULT as i64 else 0;
+}
+
+static mut OPS: chrdev_ops = chrdev_ops {
+    open: open,
+    release: release,
+    read_file: readFile,
+    write_file: writeFile,
+    ready: ready,
+    poll_wq: pollQueue,
+    set_nonblock: setNonblock,
+    ioctl: ioctl,
+};
+
+/// Makes /dev/dsp, for everybody: it answers ENODEV until a card is found.
+/// Safety: boot, thread context.
+@export("dsp_dev_init")
+unsafe fn devInit() {
+    waitqueue_init(moved(), "dsp\0".ptr as *CChar);
+    let rc = ramfs_mkchr(
+        "/dev/dsp\0".ptr as *CChar, 0x1b6, borrow OPS as *chrdev_ops, 0 as *mut void,
+        borrow mut NODE as *mut *mut vnode,
+    );
+    if (rc != 0) {
+        var buffer: [u8; 64] = [0; 64];
+        var line = TextWriter.create(mut buffer[..]);
+        line.text("dsp: /dev/dsp: ");
+        line.signed(rc as i64);
+        KernelLog.send(LogLevel.Error, line);
+    }
+}

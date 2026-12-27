@@ -38,7 +38,7 @@ Open lines (struck lines are not counted):
 | Build and tooling | 1 | 2 | 0 | 8 | 11 |
 | cosmofs and storage | 4 | 1 | 7 | 13 | 25 |
 | Documentation | 0 | 0 | 1 | 1 | 2 |
-| Drivers and platforms | 10 | 0 | 1 | 16 | 27 |
+| Drivers and platforms | 11 | 0 | 2 | 16 | 29 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
 | Linux personality | 6 | 0 | 7 | 10 | 23 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **16** | **36** | **124** | **224** |
+| **all** | **49** | **16** | **37** | **124** | **226** |
 
 ## Block devices
 
@@ -205,6 +205,8 @@ Open lines (struck lines are not counted):
 - **DRV-35** nice-to-have, M. Disc drives: one on SATA (ATAPI) is refused with a line by `ahci`; a drive on USB is a disk only if a disc is in it when it is plugged in, and a disc that is changed is not noticed; nothing burns one. No real drive has been tried.
 - ~~**DRV-36** usability, S. A keyboard's arrows, Home, End, Delete, function keys and Caps Lock do nothing on the console, on USB (`drivers/usb/usb_hid.cee`) or PS/2 (`kernel/arch/x86_64/i8042.cee`): both drivers have a table of characters, and these keys would be the escape sequences a terminal sends.~~ Done by the `console-keys` unit (`docs/kernel/tty/design.md`, "The console's keys"), key repeat on USB too.
 - **DRV-37** nice-to-have, M. `usb_hid`: absolute pointers (a tablet, which virtual machines like to offer, a touch screen), keyboards that refuse the boot protocol, a keyboard's lights, a mouse's buttons past the eighth. It has run on QEMU's keyboard and mouse and against a simulated receiver; no mouse has been tried on a real machine.
+- **DRV-38** correctness, M. `hda` has run only on QEMU's `intel-hda` and against simulated codecs (`tests/host/test_sound.c`): a real board's needs its sockets heard, one by one, and some codecs need more than their own map says (a pin that powers an amplifier, a gain wrong by default). (2026-12-25)
+- **DRV-39** usability, L. Sound beyond playing on one card (`docs/drivers/audio/design.md`): ALSA's interface for Linux programs (`/dev/snd`), which most ask for first; a volume, and speakers muted when headphones are plugged in; several programs at once; recording; HDMI and S/PDIF; USB sound cards. (2026-12-25)
 - ~~**DRV-40** correctness, S. Threads that share an open `/dev/tpm0` could read past the answer, which panics the kernel; and the firmware's table of tables was read after its memory had been given out.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-kernel-report.md).
 - ~~**DRV-41** correctness, S. `virtio_scsi`: a request could wait for ever when the last completions came just as the ring was found full; a ring smaller than the host's `seg_max` took requests that never fit; a lost REPORT LUNS dropped disks in use; removal waited for ever for a new disk's partition table; a clock a little behind failed a request that should have been sent again.~~ Found in review and fixed 2026-12-26 (docs/audit/2026-12-26-review-storage-report.md).
 

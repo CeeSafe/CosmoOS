@@ -5481,3 +5481,11 @@ See the [history index](README.md).
     addresses.
   - Backlog BOOT-14 closed.
   - Report: `docs/audit/2026-12-25-memory-slide-report.md`.
+- **Sound** (2026-12-25, `sound`):
+  - `/dev/dsp` (`kernel-services/audio/dsp.cee`): a WAV file as it stands, or
+    the Open Sound System's requests from a Linux program.
+  - The module `hda`: Intel High Definition Audio, by the codec's own map.
+  - `test_sound`; `make test-sound` records what the card plays and measures
+    it.
+  - Backlog DRV-38 and DRV-39 opened.
+  - Report: `docs/audit/2026-12-25-sound-report.md`.
