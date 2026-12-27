@@ -48,12 +48,12 @@ Open lines (struck lines are not counted):
 | Packages and upgrade | 2 | 0 | 2 | 2 | 6 |
 | Quiescence | 0 | 0 | 0 | 3 | 3 |
 | Scheduler and SMP | 1 | 0 | 1 | 5 | 7 |
-| Security and isolation | 0 | 8 | 1 | 6 | 15 |
+| Security and isolation | 0 | 7 | 1 | 5 | 13 |
 | Testing and CI | 7 | 0 | 0 | 12 | 19 |
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **49** | **15** | **36** | **124** | **224** |
+| **all** | **49** | **14** | **36** | **123** | **222** |
 
 ## Block devices
 
@@ -401,7 +401,7 @@ Open lines (struck lines are not counted):
 
 - **SEC-1** security, M. A root session with fewer privileges can rewrite `/etc/svc` and init's scripts, which run with all of them at the next boot.
 - ~~**SEC-2** security, M. No audit logging of privileged operations, logins or denials.~~ Done 2026-12-23: `/dev/audit` and `/var/log/audit` ([report](audit/2026-12-23-audit-log-report.md)); logins are what sshd and `su` tell syslog, and the change of uid.
-- **SEC-3** security, M. A confined walk's `..` can pass the root under a concurrent rename (needs a rename sequence count).
+- ~~**SEC-3** security, M. A confined walk's `..` can pass the root under a concurrent rename (needs a rename sequence count).~~ Done 2026-12-25 ([report](audit/2026-12-25-walk-root-report.md)).
 - ~~**SEC-4** security, S. The Linux signal trampoline is executable at the fixed `0x7FFFFFFF1000` in every Linux process.~~ Done by roadmap 1.2's first unit, its third PR: AArch64's trampoline is at a random page per exec, and x86-64 has none (a frame needs `SA_RESTORER`).
 - ~~**SEC-5** security, M. Native programs and static BusyBox are `ET_EXEC`: ASLR does not move their code (static-PIE).~~ Done by the `program-slide` unit.
 - ~~**SEC-6** security, S. No SP 800-90B health tests on RDSEED/RNDRRS, the firmware seed or virtio-rng.~~ Done 2026-12-25 ([report](audit/2026-12-25-entropy-health-report.md)).
@@ -410,7 +410,7 @@ Open lines (struck lines are not counted):
 - **SEC-9** security, S. musl leaves `libc.so`'s own RELRO writable on AArch64 (`PAGE_SIZE` 0 when recorded).
 - **SEC-10** security, M. Capabilities beyond handle rights. (Mount namespaces with places and a root of their own, process domains with numbers of their own, and IPC namespaces: done 2026-12-24, `container-view`, [report](audit/2026-12-24-container-view-report.md). Limits on memory, processor time and number: `container-limits`, [report](audit/2026-12-24-container-limits-report.md). Networks of their own: `container-network`, [report](audit/2026-12-24-container-network-report.md).)
 - **SEC-11** usability, L. Container tooling over the existing primitives (with syscall filtering); Docker/Kubernetes compatibility after it.
-- **SEC-12** nice-to-have, S. No supplementary groups at login (`initgroups`).
+- ~~**SEC-12** nice-to-have, S. No supplementary groups at login (`initgroups`).~~ Done: true since BusyBox's `login` and `su`, and tested since 2026-12-25 ([report](audit/2026-12-25-walk-root-report.md)).
 - **SEC-13** nice-to-have, M. No setuid/setgid bits or file capabilities (so `AT_SECURE` follows the credentials only).
 - ~~**SEC-14** security, S. `SYS_spawn` copies its request twice (the first fields, then the whole struct once the flags say how long it is) and uses the second copy's flags unchecked: a thread rewriting them between the copies passes a combination the checks refuse (`SETSID` with `SETPGID`, `FOREGROUND` without `SETPGID`) to `process_spawn` (`kernel/syscall/procs.cee`, as `native.c` before it).~~ Done by the `spawn-once` unit: each byte is read once; `tools/spawn-request-probe.py`.
 - **SEC-15** nice-to-have, S. A C string a CeeSafe static points to is emitted as a writable `static char` array (ceesafec 0.37.0, and 0.48.1, 0.57.1, 0.95.67 and 0.95.69 still), so `personality_native`'s name is in writable data where C's literal was read-only; the record that points at it is read-only. A CeeSafe change, not this tree's.

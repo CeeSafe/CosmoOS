@@ -1278,7 +1278,7 @@ each; none is needed by M2's acceptance test.
   `/etc/passwd` and `/etc/group`, as `test-busybox` does for `su`. *2026-10-20: open; [backlog](../backlog.md) USR-3.*
 - Supplementary groups are only what `setgroups` (`PRIV_CRED`) sets, so
   the owner's "one of its own groups" rule in `chown` is in practice its
-  effective group. *2026-10-20: open; [backlog](../backlog.md) SEC-12.*
+  effective group. *2026-12-25: since BusyBox's `login` and `su` they are what `/etc/group` says ([report](2026-12-25-walk-root-report.md), SEC-12).*
 - `vfs_setattr` (chmod, utimensat) still checks the owner before taking
   the vnode's lock and keeps the new mode in the vnode when the
   filesystem fails to store it; S4's review found both in `vfs_chown` and
@@ -1291,7 +1291,7 @@ each; none is needed by M2's acceptance test.
   directory out from under a walk in progress can still let that walk's
   `..` climb past the root. Linux's `chroot` has the same race; closing it
   needs a per-mount rename sequence count that the walk re-checks and
-  retries on, as Linux's `openat2(RESOLVE_IN_ROOT)` does. *2026-10-20: open; [backlog](../backlog.md) SEC-3.*
+  retries on, as Linux's `openat2(RESOLVE_IN_ROOT)` does. *2026-12-25: done; [report](2026-12-25-walk-root-report.md) (SEC-3).*
 - `fchown` (and `fchownat` with `AT_EMPTY_PATH`) on a pipe, socket or
   other descriptor that is not a VFS file is `EBADF`; Linux changes the
   anonymous inode's owner. *2026-10-20: open; [backlog](../backlog.md) LX-22.*

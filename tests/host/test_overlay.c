@@ -181,6 +181,7 @@ static void as(uint32_t uid)
 }
 
 bool notify_active(void) { return false; }
+void thread_sleep_ns(uint64_t ns) { EXPECT(ns == 0); }   /* nothing is on its way elsewhere */
 void notify_file(struct vnode *vn, uint32_t mask) { (void)vn, (void)mask; }
 void notify_self(struct vnode *vn, uint32_t mask) { (void)vn, (void)mask; }
 void notify_entry(struct vnode *dir, struct vnode *vn, uint32_t mask, uint32_t cookie, const char *name, size_t len)
