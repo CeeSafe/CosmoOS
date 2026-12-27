@@ -68,6 +68,10 @@ extern "C" {
     fn vfs_umount2(path: *CChar, flags: u32) -> i32;
     fn vfs_stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32;
     fn vfs_sync() -> i32;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vnode_put(vn: *mut vnode);
+    fn vfs_is_opaque(dir: *mut vnode) -> bool;
+    fn vfs_set_opaque(dir: *mut vnode, yes: bool) -> i32;
     fn file_write(f: *mut file, buf: *void, len: usize) -> i64;
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
     fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
@@ -298,6 +302,29 @@ unsafe fn selftestFormat(reason: *mut *CChar) -> bool {
     return true;
 }
 
+/// Whether an overlay shows nothing through the directory (overlay.cee), which is kept with it.
+/// Safety: `path` is NUL-terminated.
+unsafe fn isOpaque(path: *CChar) -> bool {
+    var vn = 0 as *mut vnode;
+    if (vfs_lookup(0 as *mut vnode, path, borrow mut vn as *mut *mut vnode) != 0) {
+        return false;
+    }
+    let is = vfs_is_opaque(vn);
+    vnode_put(vn);
+    return is;
+}
+
+/// Safety: as isOpaque.
+unsafe fn markOpaque(path: *CChar, yes: bool) -> bool {
+    var vn = 0 as *mut vnode;
+    if (vfs_lookup(0 as *mut vnode, path, borrow mut vn as *mut *mut vnode) != 0) {
+        return false;
+    }
+    let rc = vfs_set_opaque(vn, yes);
+    vnode_put(vn);
+    return rc == 0;
+}
+
 static mut g_toolong: [u8; 266] = [0; 266];
 
 /// Safety: `reason` writable.
@@ -439,6 +466,9 @@ unsafe fn selftestOps(reason: *mut *CChar) -> bool {
     if (!(cfst_write_file(c("/mnt/dir/nested.txt\0"), "nested".ptr as *void, 6))) {
         return failed(reason, "check failed: write_file(\"/mnt/dir/nested.txt\", \"nested\", 6) at line 396\0");
     }
+    if (!(markOpaque(c("/mnt/dir\0"), true) && isOpaque(c("/mnt/dir\0")))) {
+        return failed(reason, "check failed: a directory is marked opaque\0");
+    }
 
     // Commit, remount, and everything is still there.
     if (!(vfs_sync() == 0)) {
@@ -476,6 +506,9 @@ unsafe fn selftestOps(reason: *mut *CChar) -> bool {
     }
     if (!(vfs_stat(none, c("/mnt/dir/..\0"), s) == 0 && cs(s).ino == 1)) {
         return failed(reason, "check failed: vfs_stat(NULL, \"/mnt/dir/..\", &s) == 0 && s.ino == 1 at line 427\0");
+    }
+    if (!(isOpaque(c("/mnt/dir\0")) && !isOpaque(mnt) && markOpaque(c("/mnt/dir\0"), false))) {
+        return failed(reason, "check failed: the directory is opaque after the remount, and it alone\0");
     }
 
     // Deleting the big file returns its blocks after the next commit.

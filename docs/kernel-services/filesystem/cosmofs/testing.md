@@ -177,7 +177,7 @@ writeback thread off so that generation counts are exact.
 |---|---|
 | `pool` | `pool_open` on `vda`; write, flush, read back the last block; `-EINVAL` past the end |
 | `cosmofs-format` | an unformatted disk is `-EIO`; after `cosmofs_format` the mount is generation 1 with one inode; an untouched remount stays at generation 1 |
-| `cosmofs-ops` | create, mkdir, a 45-block file rewritten in the middle, rename (replacing, to the parent, onto a removed directory's name), rmdir, unlink, `..`; each sync advances the generation by one; everything survives a remount; deleting the big file returns its blocks; `-ENAMETOOLONG`, `-ENOTEMPTY`, `-EXDEV`. Leaves `hello.txt` and `dir/nested.txt` for user mode |
+| `cosmofs-ops` | create, mkdir, a 45-block file rewritten in the middle, rename (replacing, to the parent, onto a removed directory's name), rmdir, unlink, `..`; each sync advances the generation by one; everything survives a remount, a directory's opaque mark too (vfs design.md, "Overlays"); deleting the big file returns its blocks; `-ENAMETOOLONG`, `-ENOTEMPTY`, `-EXDEV`. Leaves `hello.txt` and `dir/nested.txt` for user mode |
 | `cosmofs-crash` | a discarded transaction leaves generation, free count and contents unchanged; a corrupted newer superblock slot falls back to the older one and the next commit rewrites it |
 | `cosmofs-fixture-cleanup` | the test fixture `engine_mount` releases its RAM device when format, directory creation or mount fails (fault injection at each stage) |
 | `cosmofs-holes` | a write 200 MiB into a file on a 4 MiB device costs only its own blocks; holes read zeros; truncation frees the checksum tree |

@@ -152,7 +152,9 @@ and running `/bin/true` succeed, and root's entry in the sticky `/tmp`
 cannot be unlinked or renamed by it. `chown` (shell completeness S4,
 `vfs_chown`): a new owner needs `PRIV_SYS_ADMIN`, the owner may choose
 among its own groups, and a change clears a regular file's set-user-id
-bit (and set-group-id when group-executable); `test-busybox` refuses it to
+bit (and set-group-id when group-executable), which only the owner and root
+may do: a call that names no new owner or group is anybody's otherwise, as on
+Linux; `test-busybox` refuses it to
 uid 1000 and to root without `sys_admin`, and `lxtest` to uid 1000. Gap:
 `chmod`; no group-permission test (no process holds a supplementary group
 yet).

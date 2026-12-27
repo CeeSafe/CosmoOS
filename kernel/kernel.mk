@@ -247,6 +247,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/mountns.c \
 	kernel-services/vfs/nsfs.c \
 	kernel-services/vfs/bind.c \
+	kernel-services/vfs/overlay.c \
 	kernel-services/filesystem/procfs/procfs.c \
 	kernel-services/filesystem/procfs/procmore.c \
 	kernel-services/filesystem/cgroupfs/cgroupfs.c \
@@ -533,7 +534,8 @@ $(OUT)/kernel-services/network/nettest_frame.o $(OUT)/kernel-services/network/ne
 # kernel-services/vfs/mountns.c, fsctl.c, vfs_mount.c and vfs_walk.c, generated into out/cee, name the VFS's globals vfs_internal.h declares: their
 # objects, and their analyses, look in the vfs directory too.
 $(OUT)/kernel-services/vfs/mountns.o $(OUT)/kernel-services/vfs/mountns.analyzed \
-$(OUT)/kernel-services/vfs/bind.o $(OUT)/kernel-services/vfs/bind.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
+$(OUT)/kernel-services/vfs/bind.o $(OUT)/kernel-services/vfs/bind.analyzed \
+$(OUT)/kernel-services/vfs/overlay.o $(OUT)/kernel-services/vfs/overlay.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/fsctl.o $(OUT)/kernel-services/vfs/fsctl.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/vfs_mount.o $(OUT)/kernel-services/vfs/vfs_mount.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs
 $(OUT)/kernel-services/vfs/vfs_walk.o $(OUT)/kernel-services/vfs/vfs_walk.analyzed: EXTRA_CFLAGS += -I$(ROOT)/kernel-services/vfs

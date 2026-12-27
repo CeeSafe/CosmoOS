@@ -588,7 +588,11 @@ block per 253 runs and a longer linear walk).
 
 **Every data and directory block has a checksum stored in the inode's
 metadata.** The inode's `reserved[3]` becomes `uint32_t csum_algo;
-uint32_t pad; uint64_t csum_root; uint64_t reserved;`. `csum_algo` is
+uint32_t pad; uint64_t csum_root; uint64_t reserved;`. (The last four
+bytes of `reserved` are `flags` since 2026-12-24: `CFS_INODE_OPAQUE` is a
+directory's mark that an overlay shows nothing through it. They were 0 in
+every inode, and a kernel from before leaves them as they are, so the
+format's version stays.) `csum_algo` is
 `CFS_CSUM_CRC32C` (1) for every inode version 2 writes (0 would mean
 "no checksums", kept for a future option). `csum_root` points at a
 `CFS_KIND_CSUMIDX` block (kind 7): 508 pointers to `CFS_KIND_CSUM`

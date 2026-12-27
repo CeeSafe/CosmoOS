@@ -70,6 +70,8 @@ extern "C" {
     fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
     fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
+    fn file_named(f: *mut file) -> *mut vnode;
+    fn file_vnode(f: *mut file) -> *mut vnode;
     fn file_sync(f: *mut file) -> i32;
     fn vfs_sync() -> i32;
     fn vfs_truncate(start: *mut vnode, path: *CChar, size: u64) -> i32;
@@ -280,7 +282,7 @@ unsafe fn copyFileRange(a: *mut syscall_args) -> i64 {
         moved = -EFBIG as i64;
     } else {
         // What the source has left bounds the copy, so a whole-file count is no overlap by itself.
-        let size = Ptr.toBorrow(Ptr.toBorrow(src as *file).vn as *vnode).size;
+        let size = Ptr.toBorrow(file_vnode(src) as *vnode).size;
         let left = if (from.at < size) size - from.at else 0;
         if (count > left) {
             count = left;
@@ -504,7 +506,7 @@ unsafe fn fallocate(a: *mut syscall_args) -> i64 {
         kobject_put(obj);
         return -ESPIPE as i64;
     }
-    let vn = Ptr.toBorrow(f as *file).vn;
+    let vn = file_vnode(f);
     var rc: i64 = 0;
     if (kindOf(f) != VNODE_REG) {
         rc = (if (kindOf(f) == VNODE_DIR) -EISDIR else -ESPIPE) as i64;
@@ -528,7 +530,7 @@ unsafe fn fallocate(a: *mut syscall_args) -> i64 {
             }
         }
         if (rc == 0 && (mode & KEEP_SIZE) == 0) {
-            rc = vfs_grow(vn, end) as i64;
+            rc = vfs_grow(file_named(f), end) as i64;
         }
     }
     file_put(f);

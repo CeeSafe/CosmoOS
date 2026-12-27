@@ -89,6 +89,7 @@ extern "C" {
     fn vnode_put(vn: *mut vnode);
     fn vnode_get(vn: *mut vnode);
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_unbound(vn: *mut vnode) -> *mut vnode;
     fn vfs_root() -> *mut vnode;
     fn mountns_current() -> *mut mount_ns;
     fn mountns_sees(ns: *mut mount_ns, mnt: *mut mount) -> bool;
@@ -227,8 +228,15 @@ unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn)
 /// Safety: `f` is live.
 unsafe fn fileLock(f: *mut file) -> *mut mutex => borrow mut Ptr.toBorrowMut(f).lock as *mut mutex;
 
+/// The file that `f` is open on. An overlay's may have been copied since it was opened to be read (overlay.cee): then
+/// it is the copy, from here on, as on Linux.
 /// Safety: `f` is live.
-unsafe fn vnOf(f: *mut file) -> *mut vnode => vnode_real(Ptr.toBorrow(f as *file).vn);
+@export("file_vnode")
+unsafe fn vnOf(f: *mut file) -> *mut vnode => vnode_real(namedOf(f));
+
+/// What `f`'s locks and watchers go by.
+/// Safety: `f` is live.
+unsafe fn sameOf(f: *mut file) -> *mut vnode => vnode_unbound(namedOf(f));
 
 /// Safety: `vn` is live.
 unsafe fn opsOf(vn: *mut vnode) -> *vnode_ops => Ptr.toBorrow(vn as *vnode).ops;
@@ -267,7 +275,7 @@ unsafe fn release(obj: *mut kobject) {
     let ops = opsOf(vn);
     let reads = (flagsOf(f) & COSMO_O_ACCMODE) == COSMO_O_RDONLY;
     if (!passedThrough(f)) {
-        notify_file(vn, if (reads) NOTIFY_CLOSE_NOWRITE else NOTIFY_CLOSE_WRITE);
+        notify_file(sameOf(f), if (reads) NOTIFY_CLOSE_NOWRITE else NOTIFY_CLOSE_WRITE);
     }
     if (Ptr.toBorrow(f as *file).dev_open && !Ptr.toBorrow(ops).release.isNull()) {
         Ptr.toBorrow(ops).release(vn, f); // once, on the last reference
@@ -287,8 +295,8 @@ unsafe fn release(obj: *mut kobject) {
         vnode_put(x.dir_root);
     }
     locksDrop(f as usize, 0);
-    let _ = Ptr.toBorrow(vn as *vnode).opens.fetchSub(1);
-    notify_gone(vn);
+    let _ = Ptr.toBorrow(sameOf(f) as *vnode).opens.fetchSub(1);
+    notify_gone(sameOf(f));
     let named = Ptr.toBorrow(f as *file);
     if (!named.via.isNull()) {
         vnode_put(named.via);
@@ -629,7 +637,7 @@ unsafe fn fileLockAs(
     let last = lockLast(start, length) ?? { return -EINVAL; };
     var ask = LockAsk {
         want: LockWant {
-            vn: vnOf(f) as usize,
+            vn: sameOf(f) as usize,
             owner: if (owner.isNull()) f as usize else owner as usize,
             first: if (whole) 0 else start,
             last: if (whole) LOCK_LAST else last,
@@ -762,7 +770,7 @@ unsafe fn objWrite(obj: *mut kobject, buf: *void, len: usize) -> i64 => write(ob
 unsafe fn objFlush(obj: *mut kobject, closer: *void) -> i32 {
     let f = obj as *mut file;
     let rc = flush(f);
-    locksDrop(closer as usize, vnOf(f) as usize);
+    locksDrop(closer as usize, sameOf(f) as usize);
     return rc;
 }
 
@@ -935,7 +943,7 @@ unsafe fn alloc(named: *mut vnode, flags: u32) -> *mut file {
         let x = Ptr.toBorrowMut(f);
         x.vn = if (through) vn else named;
         x.via = if (through) named else 0 as *mut vnode;
-        let _ = Ptr.toBorrow(vn as *vnode).opens.fetchAdd(1);
+        let _ = Ptr.toBorrow(vnode_unbound(named) as *vnode).opens.fetchAdd(1);
         x.flags.storeWith(flags, StoreOrdering.Relaxed);
     }
     mutex_init(fileLock(f), "file\0".ptr as *CChar);
@@ -1022,7 +1030,7 @@ unsafe fn pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64 {
     let n = pagecache_read(vn, off, buf, len);
     mutex_unlock(lockOf(vn));
     if (n > 0) {
-        notify_file(vn, NOTIFY_ACCESS);
+        notify_file(sameOf(f), NOTIFY_ACCESS);
     }
     return n;
 }
@@ -1101,7 +1109,7 @@ unsafe fn pwriteHeld(f: *mut file, buf: *void, len: usize, off: u64) -> i64 {
     }
     mutex_unlock(lockOf(vn));
     if (n > 0) {
-        notify_file(vn, NOTIFY_MODIFY);
+        notify_file(sameOf(f), NOTIFY_MODIFY);
     }
     return n;
 }
@@ -1332,7 +1340,7 @@ unsafe fn readdirAs(f: *mut file, buf: *mut void, len: usize, header: usize) -> 
     if (rc < 0) {
         return rc as i64;
     }
-    notify_file(vn, NOTIFY_ACCESS);
+    notify_file(sameOf(f), NOTIFY_ACCESS);
     if (c.used == 0 && c.tooSmall) {
         return -EINVAL as i64; // the next entry needs a larger buffer
     }

@@ -218,6 +218,7 @@ extern "C" {
 // What is told to a file's watchers (notify.cee), and the events' values there.
 extern "C" {
     fn notify_unmount(mnt: *mut mount);
+    fn vfs_overlay_init();
 }
 
 // ---- The mount table (vfs_internal.h), the registry, the claims and the orphans (ADR 0080 §3.2) ----
@@ -2072,6 +2073,7 @@ unsafe fn init() {
     mutex_init(mountsLock(), "mounts\0".ptr as *CChar);
     mutex_init(claimLock(), "mount-claims\0".ptr as *CChar);
     waitqueue_init(orphanWq(), "vfs-orphans\0".ptr as *CChar);
+    vfs_overlay_init();
     INITIALIZED = true;
     // The page cache may hold a quarter of RAM before clean pages are reclaimed (docs/kernel/security/design.md §3).
     pagecache_set_limit(totalPages() / 4);

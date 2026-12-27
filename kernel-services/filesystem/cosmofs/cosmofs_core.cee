@@ -33,6 +33,7 @@ extern "C" {
     /// vfs.h's filesystem type: its name, statfs magic and operations.
     struct fs_type {
         name: *CChar;
+        keeps_opaque: bool;
         magic: u32;
         mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
         unmount: extern "C" fn(*mut mount) -> i32;
@@ -298,6 +299,7 @@ unsafe fn assertHeld(fs: *mut cfs) {
 @export("cosmofs_fs_type")
 static mut FS_TYPE: fs_type = fs_type {
     name: "cosmofs\0".ptr as *CChar,
+    keeps_opaque: true,
     magic: 0x4d534643, // "CFSM", the metadata header's magic: Linux has no number for this one
     statfs: statfs,
     mount: mountFs,

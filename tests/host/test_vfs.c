@@ -57,7 +57,7 @@ int printf(const char *fmt, ...);
  * another root is a base for one that nothing confines (185, of file_dir_base_ok): that is all that that one differs from
  * it by (0x8893a40d399a3f11). A mount is eight bytes larger still, and gives its root to whoever asked for it: a put more,
  * which wakes the orphans' reaper three times. */
-#define VFS_DIGEST 0x1b907fc56b37bb32ull
+#define VFS_DIGEST 0xcfa37076128e6cfeull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull

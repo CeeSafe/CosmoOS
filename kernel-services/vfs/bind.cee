@@ -156,21 +156,46 @@ unsafe fn evict(vn: *mut vnode) {
     }
 }
 
-/// The file that `vn` stands for: itself, but for a bind's. Borrowed: it lives as long as `vn` does.
+/// The file that `vn` stands for: itself, but for a bind's and an overlay's file's (overlay.cee), which may be on each
+/// other. Borrowed: it lives as long as `vn` does.
 /// Safety: `vn` is live.
 @export("vnode_real")
 unsafe fn real(vn: *mut vnode) -> *mut vnode {
-    let r = Ptr.toBorrow(vn as *vnode).real;
-    return if (r.isNull()) vn else r;
+    var at = vn;
+    loop {
+        let r = Ptr.toBorrow(at as *vnode).real;
+        if (r.isNull()) {
+            return at;
+        }
+        at = r;
+    }
 }
 
-/// A reference on `*vnp` becomes one on the file it stands for.
+/// Safety: `vn` is live.
+unsafe fn isBind(vn: *mut vnode) -> bool =>
+    Ptr.toBorrow(vn as *vnode).ops == borrow mut OPS as *mut vnode_ops as *vnode_ops;
+
+/// What the file system that keeps `vn` has there: itself, but for a bind's what that stands for. It is what a file's
+/// locks and watchers go by, and stays the same when an overlay copies the file. Borrowed, as vnode_real's.
+/// Safety: `vn` is live.
+@export("vnode_unbound")
+unsafe fn unbound(vn: *mut vnode) -> *mut vnode => if (isBind(vn)) Ptr.toBorrow(vn as *vnode).real else vn;
+
+/// The mount that keeps `vn`: its own, but for a bind's the one it is of.
+/// Safety: `vn` is live.
+@export("vfs_store_of")
+unsafe fn storeOf(vn: *mut vnode) -> *mut mount {
+    let v = Ptr.toBorrow(vn as *vnode);
+    return if (isBind(vn)) Ptr.toBorrow(v.real as *vnode).mnt else v.mnt;
+}
+
+/// A reference on `*vnp`, when it is a bind's, becomes one on what its file system has there.
 /// Safety: `vnp` holds a vnode the caller has a reference on; no spinlock held.
 @export("vnode_settle")
 unsafe fn settle(vnp: *mut *mut vnode) {
     let vn = *Ptr.toBorrow(vnp as **mut vnode);
     let r = Ptr.toBorrow(vn as *vnode).real;
-    if (!r.isNull()) {
+    if (isBind(vn)) {
         vnode_get(r);
         let slot = Ptr.toBorrowMut(vnp);
         *slot = r;
@@ -353,7 +378,7 @@ unsafe fn bindOne(
         kfree(source);
         return if (rc != 0) rc else -ENOMEM;
     }
-    let target = real(from);
+    let target = unbound(from); // an overlay's own, which knows when its file is copied
     vnode_get(target);
     var top = 0 as *mut vnode;
     rc = wrap(mnt, target, borrow mut top as *mut *mut vnode);
@@ -511,7 +536,7 @@ unsafe fn bindBelow(from: *mut vnode, srcName: *CChar, top: *mut vnode, dstName:
             let _ = strlcpy(past(name as *CChar, base), rest, VFS_PATH_MAX - base);
         }
         let _ = strlcpy(pathOf(r), name as *CChar, VFS_PATH_MAX);
-        let target = real(x.at);
+        let target = unbound(x.at);
         vnode_get(target);
         var at = 0 as *mut vnode;
         rc = wrap(Ptr.toBorrow(onto as *vnode).mnt, target, borrow mut at as *mut *mut vnode);

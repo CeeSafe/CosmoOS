@@ -49,6 +49,7 @@ extern "C" {
     /// vfs.h's filesystem type: ramfs's name, magic and operations.
     struct fs_type {
         name: *CChar;
+        keeps_opaque: bool;
         magic: u32;
         mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
         unmount: extern "C" fn(*mut mount) -> i32;
@@ -271,6 +272,7 @@ unsafe fn opsOf(which: u32) -> *vnode_ops => borrow mut RAMFS_OPS[which as usize
 static mut RAMFS_FS_TYPE: fs_type = fs_type {
     magic: 0x858458f6, // Linux's RAMFS_MAGIC
     name: "ramfs\0".ptr as *CChar,
+    keeps_opaque: true,
     mount: mountFs,
     unmount: unmount,
 };

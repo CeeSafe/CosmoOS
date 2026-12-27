@@ -219,7 +219,10 @@ again still has them), then `lxseccomp: ok`; on Linux too.
 `lxns` (`tests/linux/lxns.c`) is what a container is made of, in nine
 parts: `binds` (a directory and a file mounted twice, read-only through
 one name, moved, and as `mountinfo` tells it), `here` (a tmpfs with options
-on `.`, and a mount that runs nothing), `root` (`pivot_root` in a
+on `.`, and a mount that runs nothing), `overlays` (two layers
+and one to write in: what is seen, copied up, taken away, made again,
+renamed and refused, the layers as they were, and a file of theirs run,
+watched, bound and read while another copies it), `root` (`pivot_root` in a
 namespace of its own, with two more processes that go along, and that the
 machine's is untouched), `name`,
 `processes` (number 1 and 2 inside, `/proc` saying the same, an orphan

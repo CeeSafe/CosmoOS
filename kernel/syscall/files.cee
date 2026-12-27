@@ -82,6 +82,7 @@ extern "C" {
     fn kobject_put(obj: *mut kobject);
     fn file_from_kobject(obj: *mut kobject) -> *mut file;
     fn file_put(f: *mut file);
+    fn file_named(f: *mut file) -> *mut vnode;
     fn file_set_dir_path(f: *mut file, name: *CChar);
     fn file_seek(f: *mut file, off: i64, whence: i32) -> i64;
     fn file_readdir(f: *mut file, buf: *mut void, len: usize) -> i64;
@@ -576,7 +577,7 @@ unsafe fn ftruncate(a: *mut syscall_args) -> i64 {
     if (f.isNull()) {
         return -EBADF as i64;
     }
-    let rc = vfs_ftruncate(Ptr.toBorrow(f as *file).vn, truncate<u64>(length));
+    let rc = vfs_ftruncate(file_named(f), truncate<u64>(length));
     file_put(f);
     return rc as i64;
 }

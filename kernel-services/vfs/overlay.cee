@@ -1,0 +1,2022 @@
+// overlay.cee - Directories shown as one, the topmost over the rest (mount -t overlay; docs/kernel-services/vfs/
+// design.md, "Overlays"), in CeeSafe. The images of containers are layers of files, and this is what makes one tree
+// of them that a container can write in while the layers stay as they are.
+//
+// A directory of an overlay is a vnode of its own, which knows the directory of each layer that it is made of. A file
+// is a vnode that stands for a layer's, as a bind's does (`real`, bind.cee): nothing is kept twice, and whoever reads
+// it reads the layer's pages. What is about to change a file that is not in the topmost layer has it copied there
+// first (vfs_lift), and from then on the vnode stands for the copy.
+//
+// What is taken away and was in a lower layer leaves a whiteout in the topmost: a symbolic link to WHITE. (Linux has
+// a device 0:0 there; the Linux personality shows one as that, and makes one when it is asked for that.) A directory
+// made where a lower layer has something of that name is opaque (VNODE_OPAQUE, which its file system keeps, and which
+// is an extended attribute to Linux's programs): nothing is shown through it.
+//
+// Locks: an overlay's vnodes and its table have lock classes of their own, taken before any lock of a layer. Under
+// `lock` the tree of an overlay does not change. What this file does in the layers it does as the kernel (`fsacts`):
+// who asked may do it was asked of the overlay's own vnode, by the VFS.
+
+@header(
+    "kernel/cred.h", "kernel/errno.h", "kernel/kmalloc.h", "kernel/list.h", "kernel/mountns.h", "kernel/mutex.h",
+    "kernel/spinlock.h", "kernel/string.h", "kernel/thread.h", "kernel/vfs.h", "vfs_internal.h",
+)
+extern "C" {
+    enum vnode_type: u32;
+    struct file;
+    struct blkdev;
+    struct thread {
+        fsacts: bool;
+    }
+    struct vfs_statfs {
+        magic: u32;
+    }
+    struct vnode_ops {
+        lookup: extern "C" fn(*mut vnode, *CChar, usize, *mut *mut vnode) -> i32;
+        create: extern "C" fn(*mut vnode, *CChar, usize, u32, *mut *mut vnode) -> i32;
+        symlink: extern "C" fn(*mut vnode, *CChar, usize, *CChar, *mut *mut vnode) -> i32;
+        readlink: extern "C" fn(*mut vnode, *mut CChar, usize) -> i32;
+        mkdir: extern "C" fn(*mut vnode, *CChar, usize, u32, *mut *mut vnode) -> i32;
+        mknod: extern "C" fn(*mut vnode, *CChar, usize, u32, vnode_type, *mut *mut vnode) -> i32;
+        unlink: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
+        link: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
+        rmdir: extern "C" fn(*mut vnode, *CChar, usize, *mut vnode) -> i32;
+        rename: extern "C" fn(
+            *mut vnode, *CChar, usize, *mut vnode, *mut vnode, *CChar, usize, *mut vnode,
+        ) -> i32;
+        readdir: extern "C" fn(
+            *mut vnode, *mut u64, extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32, *mut void,
+        ) -> i32;
+        setattr: extern "C" fn(*mut vnode) -> i32;
+        sync: extern "C" fn(*mut vnode) -> i32;
+        evict: extern "C" fn(*mut vnode);
+    }
+    struct fs_type {
+        name: *CChar;
+        keeps_opaque: bool;
+        magic: u32;
+        mount: extern "C" fn(*mut fs_type, *mut blkdev, u32, *mut mount) -> i32;
+        unmount: extern "C" fn(*mut mount) -> i32;
+        statfs: extern "C" fn(*mut mount, *mut vfs_statfs) -> i32;
+    }
+    struct mount {
+        fs: *mut fs_type;
+        root: *mut vnode;
+        fs_priv: *mut void;
+        flags: u32;
+        vnodes: [list_node; 64];
+        lock: spinlock_t;
+        rename_lock: mutex;
+        nr_vnodes: u32;
+    }
+    struct mount_ns_ref {
+        path: [u8; 1024];
+        opts: u32;
+    }
+    struct vnode {
+        obj: kobject;
+        mnt: *mut mount;
+        real: *mut vnode;
+        ino: u64;
+        @cname("type") kind: u32;
+        mode: u32;
+        uid: u32;
+        gid: u32;
+        nlink: u32;
+        size: u64;
+        mtime_ns: u64;
+        ctime_ns: u64;
+        ops: *vnode_ops;
+        fs_priv: *mut void;
+        lock: mutex;
+        hash_link: list_node;
+        flags: u32;
+    }
+    fn strlen(s: *CChar) -> usize;
+    fn strcmp(a: *CChar, b: *CChar) -> i32;
+    fn strncmp(a: *CChar, b: *CChar, n: usize) -> i32;
+    fn strchr(s: *CChar, c: i32) -> *mut CChar;
+    fn memcpy(dst: *mut void, src: *void, n: usize) -> *mut void;
+    fn mutex_lock_nested(m: *mut mutex, subclass: u32);
+    fn thread_current() -> *mut thread;
+    fn vnode_alloc(mnt: *mut mount, ino: u64) -> *mut vnode;
+    fn vnode_get(vn: *mut vnode);
+    fn vnode_put(vn: *mut vnode);
+    fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_settle(vnp: *mut *mut vnode);
+    fn vnode_statfs(vn: *mut vnode, out: *mut vfs_statfs) -> i32;
+    fn vfs_sealed(vn: *mut vnode) -> bool;
+    fn vfs_lookup(start: *mut vnode, path: *CChar, out: *mut *mut vnode) -> i32;
+    fn vfs_lookup_named(
+        start: *mut vnode, startname: *CChar, path: *CChar, out: *mut *mut vnode, name: *mut CChar,
+        n: usize,
+    ) -> i32;
+    fn vfs_mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32;
+    fn vfs_rmdir(start: *mut vnode, path: *CChar) -> i32;
+    fn vfs_unlink(start: *mut vnode, path: *CChar) -> i32;
+    fn vfs_symlink(start: *mut vnode, path: *CChar, target: *CChar) -> i32;
+    fn vfs_mknod(start: *mut vnode, path: *CChar, mode: u32, kind: vnode_type, out: *mut *mut vnode) -> i32;
+    fn vfs_rename2(ostart: *mut vnode, oldpath: *CChar, nstart: *mut vnode, newpath: *CChar) -> i32;
+    fn vfs_setattr(vn: *mut vnode, what: u32, mode: u32, mtimeNs: u64) -> i32;
+    fn vfs_chown(vn: *mut vnode, uid: u32, gid: u32) -> i32;
+    fn vfs_open(start: *mut vnode, path: *CChar, flags: u32, mode: u32, out: *mut *mut file) -> i32;
+    fn vfs_open_vnode(vn: *mut vnode, flags: u32, out: *mut *mut file) -> i32;
+    fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
+    fn file_pread(f: *mut file, buf: *mut void, len: usize, off: u64) -> i64;
+    fn file_pwrite(f: *mut file, buf: *void, len: usize, off: u64) -> i64;
+    fn file_named(f: *mut file) -> *mut vnode;
+    fn file_sync(f: *mut file) -> i32;
+    fn file_put(f: *mut file);
+
+    const VNODE_REG: u32 = 1;
+    const VNODE_DIR: u32 = 2;
+    const VNODE_LNK: u32 = 6;
+    const VNODE_DEAD: u32 = 2;
+    const VNODE_OPAQUE: u32 = 4;
+    const VNODE_HASH: u64 = 64;
+    const VNODE_NESTED_CHILD: u32 = 2;
+    const VFS_SET_MODE: u32 = 1;
+    const VFS_SET_MTIME: u32 = 2;
+    const MOUNT_RDONLY: u32 = 1;
+    const COSMO_O_RDONLY: u32 = 0;
+    const COSMO_O_WRONLY: u32 = 1;
+    const COSMO_O_CREAT: u32 = 0x40;
+    const COSMO_O_EXCL: u32 = 0x80;
+    const EPERM: i32 = 1;
+    const ENOENT: i32 = 2;
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    const EBUSY: i32 = 16;
+    const EXDEV: i32 = 18;
+    const ENOTDIR: i32 = 20;
+    const EINVAL: i32 = 22;
+    const EROFS: i32 = 30;
+    const EMLINK: i32 = 31;
+    const ENAMETOOLONG: i32 = 36;
+    const ENOTEMPTY: i32 = 39;
+    const EOPNOTSUPP: i32 = 95;
+    const KMEM_ZERO: u32 = 1;
+    const VFS_LINK_MAX: u32 = 65000;
+    const VFS_PATH_MAX: usize = 1024;
+}
+
+// vfs_mount.cee's.
+extern "C" {
+    fn vfs_mount_new(fs: *mut fs_type) -> *mut mount;
+    fn vfs_mount_undo(mnt: *mut mount);
+    fn vfs_mount_attach(r: *mut mount_ns_ref, mnt: *mut mount, at: *mut vnode, stack: bool) -> i32;
+}
+
+/// How many directories one overlay may be made of. A place in a listing says which in its top bits, and stays
+/// positive for a program that reads it as signed.
+const LAYERS: usize = 126;
+const WHITE: StringView = "(overlay whiteout)";
+const HASHED: u64 = 0x4000000000000000; // an inode number made from a name
+
+/// What an overlay is made of and works with. `work` is null when it can only be read.
+struct Overlay {
+    lock: mutex;
+    work: *mut vnode;
+    link: list_node; // among those that have one (WORKING)
+}
+
+/// The names in the work directories, of which no two are the same: two overlays may have been given one directory.
+static NEXT: AtomicU64 = AtomicU64.constant(0);
+static mut WORKING: list_node = list_node {
+    next: borrow mut WORKING as *mut list_node, prev: borrow mut WORKING as *mut list_node,
+};
+static mut WORKING_LOCK: mutex = mutex {};
+
+/// One vnode's place. A directory has the topmost layer's in `upper`, or null, and those below it in `below`, and keeps
+/// its name from the overlay's root ("" is the root). A file has `upper` or `lower`, both once it was copied, and a
+/// name for as long as it is one that a lower layer has there: a copy is found by its name, anything else by what it
+/// stands for.
+struct Node {
+    path: *mut CChar;
+    coming: *mut CChar; // its name after the rename in progress
+    upper: *mut vnode;
+    lower: *mut vnode;
+    below: *mut *mut vnode;
+    nbelow: usize;
+}
+
+/// What the layers have for a name, each vnode referenced.
+struct Found {
+    first: *mut vnode; // the topmost of them, borrowed
+    upper: *mut vnode;
+    lower: *mut vnode;
+    below: *mut *mut vnode;
+    nbelow: usize;
+    isDir: bool;
+    white: bool; // the topmost layer says that there is nothing
+}
+
+static mut OPS: vnode_ops = vnode_ops {
+    lookup: lookup, create: create, symlink: symlink, mkdir: mkdir, mknod: mknod, unlink: unlink, link: link,
+    rmdir: rmdir, rename: rename, readdir: readdir, setattr: setattr, sync: sync, evict: evict,
+};
+static mut FS: fs_type = fs_type {
+    name: "overlay\0".ptr as *CChar, magic: 0x794c7630, mount: noMount, unmount: unmount, statfs: statfs,
+};
+
+/// Safety: called once, from vfs_init.
+@export("vfs_overlay_init")
+unsafe fn init() {
+    mutex_init(borrow mut WORKING_LOCK as *mut mutex, "overlays\0".ptr as *CChar);
+}
+
+// --- small things ---------------------------------------------------------------------------------------------------
+
+/// Safety: `vn` is one of an overlay's.
+unsafe fn nodeOf(vn: *mut vnode) -> *mut Node => Ptr.toBorrow(vn as *vnode).fs_priv as *mut Node;
+
+/// Safety: `mnt` is an overlay.
+unsafe fn overlayOf(mnt: *mut mount) -> *mut Overlay => Ptr.toBorrow(mnt as *mount).fs_priv as *mut Overlay;
+
+/// Safety: `vn` is live.
+unsafe fn lockOf(vn: *mut vnode) -> *mut mutex => borrow mut Ptr.toBorrowMut(vn).lock as *mut mutex;
+
+/// Safety: `vn` is live.
+unsafe fn kindOf(vn: *mut vnode) -> u32 => Ptr.toBorrow(vn as *vnode).kind;
+
+/// Safety: `vn` is live.
+unsafe fn opsOf(vn: *mut vnode) -> *vnode_ops => Ptr.toBorrow(vn as *vnode).ops;
+
+/// Safety: `vn` is live.
+unsafe fn isOurs(vn: *mut vnode) -> bool => opsOf(vn) == borrow mut OPS as *mut vnode_ops as *vnode_ops;
+
+/// Safety: `ov` is live.
+unsafe fn treeLock(ov: *mut Overlay) -> *mut mutex => borrow mut Ptr.toBorrowMut(ov).lock as *mut mutex;
+
+/// Safety: `vn` is null or referenced by the caller, who gives that up.
+unsafe fn drop0(vn: *mut vnode) {
+    if (!vn.isNull()) {
+        vnode_put(vn);
+    }
+}
+
+/// `n` characters into a text.
+/// Safety: `p` holds more than `n` bytes.
+unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n) as *mut CChar;
+
+/// From here to the answer's `actAs(was)` this thread is the kernel to the file systems: what it was before.
+/// Safety: only the thread itself reads or writes its `fsacts`.
+fn actAs(kernel: bool) -> bool {
+    unsafe {
+        let t = thread_current();
+        if (t.isNull()) {
+            return kernel;
+        }
+        let x = Ptr.toBorrowMut(t);
+        let was = x.fsacts;
+        x.fsacts = kernel;
+        return was;
+    }
+}
+
+/// Whether the name of `len` bytes is `what`.
+/// Safety: `name` holds `len` bytes.
+unsafe fn named(name: *CChar, len: usize, what: StringView) -> bool {
+    if (len != what.length) {
+        return false;
+    }
+    return strncmp(name, what.ptr as *CChar, len) == 0;
+}
+
+/// A component as the text that the VFS's calls take.
+/// Safety: `name` holds `len` bytes, 255 at most.
+unsafe fn textOf(name: *CChar, len: usize, out: borrow mut [u8; 256]) -> *CChar {
+    let p = out as *mut [u8; 256] as *mut u8;
+    let _ = memcpy(p as *mut void, name as *void, len);
+    p.add(len).write(0);
+    return p as *CChar;
+}
+
+/// `path` and "/name", in memory of its own, or null.
+/// Safety: `path` is NUL-terminated and `name` holds `len` bytes.
+unsafe fn joined(path: *CChar, name: *CChar, len: usize) -> *mut CChar {
+    let n = strlen(path);
+    let p = kmalloc(n + len + 2, 0) as *mut u8;
+    if (!p.isNull()) {
+        let _ = memcpy(p as *mut void, path as *void, n);
+        p.add(n).write(0x2F);
+        let _ = memcpy(p.add(n + 1) as *mut void, name as *void, len);
+        p.add(n + 1 + len).write(0);
+    }
+    return p as *mut CChar;
+}
+
+/// A name's number (FNV-1a), which is a directory's inode number while a lower layer has a part in it: such a
+/// directory is never renamed, and has the same number before and after it is copied and when it is read anew.
+/// Safety: `path` is NUL-terminated.
+unsafe fn numberOf(path: *CChar) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    let n = strlen(path);
+    for (i in 0..n) {
+        h = (h ^ (path as *u8).add(i).read() as u64).wrappingMul(0x100000001b3);
+    }
+    return (h & (HASHED - 1)) | HASHED;
+}
+
+/// The next name in a work directory: "#" and a number.
+/// Safety: what is given lives in `out`.
+unsafe fn workName(out: borrow mut [u8; 24]) -> *CChar {
+    var k = NEXT.fetchAdd(1);
+    out[0] = 0x23;
+    var i: usize = 22;
+    out[23] = 0;
+    loop {
+        out[i] = truncate<u8>(k % 10) + 0x30;
+        k = k / 10;
+        if (k == 0) {
+            break;
+        }
+        i -= 1;
+    }
+    var at: usize = 1;
+    while (i < 24) { // the digits and the end, after the "#"
+        out[at] = out[i];
+        at += 1;
+        i += 1;
+    }
+    return out as *mut [u8; 24] as *mut u8 as *CChar;
+}
+
+// --- the layers -----------------------------------------------------------------------------------------------------
+
+/// What one layer's directory has as `name`, referenced.
+/// Safety: `dir` is a layer's live directory, no lock of a layer held; `name` holds `len` bytes; `out` is writable.
+unsafe fn find1(dir: *mut vnode, name: *CChar, len: usize, out: borrow mut *mut vnode) -> i32 {
+    var vn = 0 as *mut vnode;
+    mutex_lock(lockOf(dir));
+    let rc = if ((Ptr.toBorrow(dir as *vnode).flags & VNODE_DEAD) != 0) -ENOENT
+        else Ptr.toBorrow(opsOf(dir)).lookup(dir, name, len, borrow mut vn as *mut *mut vnode);
+    mutex_unlock(lockOf(dir));
+    out = if (rc == 0) vn else 0 as *mut vnode;
+    return rc;
+}
+
+/// Whether a layer's vnode is a whiteout.
+/// Safety: `vn` is live; no lock of a layer held.
+unsafe fn isWhite(vn: *mut vnode) -> bool {
+    if (kindOf(vn) != VNODE_LNK) {
+        return false;
+    }
+    let real = vnode_real(vn);
+    let read = Ptr.toBorrow(opsOf(real)).readlink;
+    if (read.isNull() || Ptr.toBorrow(real as *vnode).size != WHITE.length as u64) { // /proc's links have none
+        return false;
+    }
+    var text: [u8; 32] = [0; 32];
+    let p = borrow mut text as *mut [u8; 32] as *mut CChar;
+    mutex_lock(lockOf(real));
+    let n = read(real, p, 32);
+    mutex_unlock(lockOf(real));
+    return n > 0 && named(p as *CChar, truncate<usize>(n), WHITE);
+}
+
+/// Whether a link that stands on its own is what an overlay takes for a name that is gone.
+/// Safety: `vn` is live, no lock of a vnode held.
+@export("vfs_is_whiteout")
+unsafe fn isWhiteout(vn: *mut vnode) -> bool => !isOurs(vnode_real(vn)) && isWhite(vn);
+
+/// One made at `path`, by whoever calls.
+/// Safety: as vfs_symlink.
+@export("vfs_whiteout")
+unsafe fn makeWhiteout(start: *mut vnode, path: *CChar) -> i32 {
+    var text: [u8; 256] = [0; 256];
+    return vfs_symlink(start, path, textOf(WHITE.ptr as *CChar, WHITE.length, mut text));
+}
+
+/// Whether nothing below a layer's directory is shown through it.
+/// Safety: `dir` is live.
+@export("vfs_is_opaque")
+unsafe fn isOpaque(dir: *mut vnode) -> bool {
+    let real = vnode_real(dir);
+    return kindOf(real) == VNODE_DIR && (Ptr.toBorrow(real as *vnode).flags & VNODE_OPAQUE) != 0;
+}
+
+/// Safety: `vn` is live.
+unsafe fn keepsOpaque(vn: *mut vnode) -> bool =>
+    Ptr.toBorrow(Ptr.toBorrow(Ptr.toBorrow(vn as *vnode).mnt as *mount).fs).keeps_opaque;
+
+/// A directory opaque, or not any more. -EOPNOTSUPP where the file system cannot keep it, which an overlay itself does
+/// not.
+/// Safety: `dir` is live; no lock of a vnode held.
+@export("vfs_set_opaque")
+unsafe fn setOpaque(dir: *mut vnode, yes: bool) -> i32 {
+    let real = vnode_real(dir);
+    let v = Ptr.toBorrowMut(real);
+    if (v.kind != VNODE_DIR || !keepsOpaque(real)) {
+        return -EOPNOTSUPP;
+    }
+    if (vfs_sealed(dir)) {
+        return -EROFS;
+    }
+    mutex_lock(lockOf(real));
+    let was = v.flags;
+    v.flags = if (yes) was | VNODE_OPAQUE else was & (VNODE_OPAQUE ^ 0xFFFFFFFF);
+    let keep = Ptr.toBorrow(v.ops).setattr;
+    let rc = if ((was & VNODE_DEAD) != 0) -ENOENT else if (keep.isNull()) 0 else keep(real);
+    if (rc != 0) {
+        v.flags = was;
+    }
+    mutex_unlock(lockOf(real));
+    return rc;
+}
+
+/// Whether this thread works for the kernel and not for its program.
+/// Safety: as actAs.
+@export("vfs_as_kernel")
+fn asKernel() -> bool {
+    unsafe {
+        let t = thread_current();
+        return !t.isNull() && Ptr.toBorrow(t as *thread).fsacts;
+    }
+}
+
+fn nothing() -> Found => Found {
+    first: 0 as *mut vnode, upper: 0 as *mut vnode, lower: 0 as *mut vnode, below: 0 as *mut *mut vnode, nbelow: 0,
+    isDir: false, white: false,
+};
+
+/// Safety: what `f` has is referenced.
+unsafe fn letGo(f: borrow mut Found) {
+    drop0(f.upper);
+    drop0(f.lower);
+    for (i in 0..f.nbelow) {
+        vnode_put(f.below.add(i).read());
+    }
+    kfree(f.below as *mut void);
+    f = nothing();
+}
+
+/// What the layers of the directory `d` have as `name`: 0 and it in `f`, or -ENOENT, with `white` when the topmost
+/// says so itself.
+/// Safety: `d` is live, its overlay's tree still; `name` holds `len` bytes; `f` is `nothing()`; no lock of a layer held.
+unsafe fn findAll(d: *mut Node, name: *CChar, len: usize, f: borrow mut Found) -> i32 {
+    let dir = Ptr.toBorrow(d as *Node);
+    var stop = false;
+    if (!dir.upper.isNull()) {
+        var vn = 0 as *mut vnode;
+        let rc = find1(dir.upper, name, len, mut vn);
+        if (rc != 0 && rc != -ENOENT) {
+            return rc;
+        }
+        if (rc == 0) {
+            if (isWhite(vn)) {
+                vnode_put(vn);
+                f.white = true;
+                return -ENOENT;
+            }
+            f.upper = vn;
+            f.first = vn;
+            f.isDir = kindOf(vn) == VNODE_DIR;
+            stop = !f.isDir || isOpaque(vn);
+        }
+    }
+    var i: usize = 0;
+    while (!stop && i < dir.nbelow) {
+        var vn = 0 as *mut vnode;
+        let rc = find1(dir.below.add(i).read(), name, len, mut vn);
+        i += 1;
+        if (rc == -ENOENT) {
+            continue;
+        }
+        if (rc != 0) {
+            letGo(mut f);
+            return rc;
+        }
+        if (kindOf(vn) != VNODE_DIR) {
+            stop = true; // a whiteout hides what is below it, and a file does; a directory above shows neither
+            if (f.isDir || isWhite(vn)) {
+                vnode_put(vn);
+            } else {
+                f.lower = vn;
+                f.first = vn;
+            }
+            continue;
+        }
+        if (f.below.isNull()) {
+            f.below = kmalloc(dir.nbelow * 8, 0) as *mut *mut vnode;
+            if (f.below.isNull()) {
+                vnode_put(vn);
+                letGo(mut f);
+                return -ENOMEM;
+            }
+        }
+        if (f.first.isNull()) {
+            f.first = vn;
+        }
+        f.below.add(f.nbelow).write(vn);
+        f.nbelow += 1;
+        f.isDir = true;
+        stop = isOpaque(vn);
+    }
+    return if (f.isDir || !f.upper.isNull() || !f.lower.isNull()) 0 else -ENOENT;
+}
+
+/// Whether the layers under the topmost show something as `name` in `d` (1, or 0), so that taking it away needs a
+/// whiteout and a new directory there must be opaque; or the errno of a layer that cannot say.
+/// Safety: as findAll.
+unsafe fn shownBelow(d: *mut Node, name: *CChar, len: usize) -> i32 {
+    let dir = Ptr.toBorrow(d as *Node);
+    for (i in 0..dir.nbelow) {
+        var vn = 0 as *mut vnode;
+        let rc = find1(dir.below.add(i).read(), name, len, mut vn);
+        if (rc == 0) {
+            let yes = !isWhite(vn);
+            vnode_put(vn);
+            return if (yes) 1 else 0;
+        }
+        if (rc != -ENOENT) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+// --- an overlay's vnodes --------------------------------------------------------------------------------------------
+
+/// Safety: `mnt` is live.
+unsafe fn bucket(mnt: *mut mount, key: u64) -> *mut list_node =>
+    (borrow mut Ptr.toBorrowMut(mnt).vnodes as *mut [list_node; 64] as *mut list_node).add((key % VNODE_HASH) as usize);
+
+/// Where the table has a node: by its name, or by the file it stands for.
+/// Safety: `n` is live, its overlay's tree still.
+unsafe fn keyOf(n: *mut Node) -> u64 {
+    let x = Ptr.toBorrow(n as *Node);
+    return if (!x.path.isNull()) numberOf(x.path as *CChar) else Ptr.toBorrow(x.upper as *vnode).ino;
+}
+
+/// The vnode that is named `path`, or with `path` null the file without a name of its own that stands for `real`,
+/// referenced, or null. With both, only if it stands for that.
+/// Safety: `mnt` is an overlay, its tree still; `path` is null or NUL-terminated.
+unsafe fn cached(mnt: *mut mount, path: *CChar, real: *mut vnode) -> *mut vnode {
+    let key = if (path.isNull()) Ptr.toBorrow(real as *vnode).ino else numberOf(path);
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    var found = 0 as *mut vnode;
+    let s = spin_lock_irqsave(lock);
+    let head = bucket(mnt, key) as *list_node;
+    var at = List.first(head);
+    while (!at.isNull() && found.isNull()) {
+        let vn = containerOf(at, offsetOf<vnode>(hash_link)) as *mut vnode;
+        let v = Ptr.toBorrow(vn as *vnode);
+        let p = Ptr.toBorrow(nodeOf(vn) as *Node).path;
+        let same = if (path.isNull()) p.isNull() else !p.isNull() && strcmp(p as *CChar, path) == 0;
+        if (same && (v.flags & VNODE_DEAD) == 0 && (real.isNull() || v.real == real)) {
+            found = vn;
+            vnode_get(vn); // hashed, so its count is not zero (vfs_vnode.cee)
+        }
+        at = List.next(head, at);
+    }
+    spin_unlock_irqrestore(lock, s);
+    return found;
+}
+
+/// Into the table, or to where its key has it now.
+/// Safety: `vn` is a live vnode of an overlay, its tree still.
+unsafe fn place(vn: *mut vnode, first: bool) {
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt;
+    let key = keyOf(nodeOf(vn));
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    let link = borrow mut Ptr.toBorrowMut(vn).hash_link as *mut list_node;
+    let s = spin_lock_irqsave(lock);
+    if (first) {
+        let m = Ptr.toBorrowMut(mnt);
+        m.nr_vnodes += 1;
+    } else {
+        List.remove(link);
+    }
+    List.pushBack(bucket(mnt, key), link);
+    spin_unlock_irqrestore(lock, s);
+}
+
+/// A directory's attributes are its topmost part's, but for the count of its names, which says that it cannot be told
+/// from it how many directories are in it (find goes by that; 1 is what Linux says too).
+/// Safety: `vn` is a directory of an overlay that nobody else changes.
+unsafe fn mirror(vn: *mut vnode) {
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    let from = Ptr.toBorrow((if (n.upper.isNull()) n.below.read() else n.upper) as *vnode);
+    let v = Ptr.toBorrowMut(vn);
+    v.mode = from.mode;
+    v.uid = from.uid;
+    v.gid = from.gid;
+    v.size = from.size;
+    v.nlink = if (n.nbelow != 0) 1 else from.nlink;
+    v.mtime_ns = from.mtime_ns;
+    v.ctime_ns = from.ctime_ns;
+}
+
+/// The vnode for what `f` has, whose references it takes, as `path`, which it takes too: the one there is, or a new
+/// one.
+/// Safety: `mnt` is an overlay, its tree still; `path` is from kmalloc; `out` is writable.
+unsafe fn wrap(mnt: *mut mount, path: *mut CChar, f: borrow mut Found, out: *mut *mut vnode) -> i32 {
+    let real = if (f.isDir) 0 as *mut vnode else if (f.upper.isNull()) f.lower else f.upper;
+    var vn = cached(mnt, path as *CChar, real);
+    let byName = f.isDir || f.upper.isNull();
+    if (vn.isNull() && !byName) {
+        vn = cached(mnt, 0 as *CChar, real);
+    }
+    if (!vn.isNull()) {
+        kfree(path as *mut void);
+        letGo(mut f);
+        out.write(vn);
+        return 0;
+    }
+    let n = kmalloc(layoutOf<Node>().size, KMEM_ZERO) as *mut Node;
+    let top = f.first;
+    // Two layers may have files of one number; what is watched or mounted on is known by it (notify.cee, bind.cee).
+    let ino = if (f.upper.isNull() || f.nbelow != 0) numberOf(path as *CChar) else Ptr.toBorrow(top as *vnode).ino;
+    vn = if (n.isNull()) 0 as *mut vnode else vnode_alloc(mnt, ino);
+    if (vn.isNull()) {
+        kfree(n as *mut void);
+        kfree(path as *mut void);
+        letGo(mut f);
+        return -ENOMEM;
+    }
+    {
+        let x = Ptr.toBorrowMut(n);
+        x.path = if (byName) path else 0 as *mut CChar;
+        x.upper = f.upper;
+        x.lower = f.lower;
+        x.below = f.below;
+        x.nbelow = f.nbelow;
+    }
+    if (!byName) {
+        kfree(path as *mut void);
+    }
+    mutex_init(lockOf(vn), "overlay-vnode\0".ptr as *CChar); // a class of its own: it is held over a layer's
+    {
+        let v = Ptr.toBorrowMut(vn);
+        v.kind = kindOf(top);
+        v.ops = borrow mut OPS as *mut vnode_ops as *vnode_ops;
+        v.fs_priv = n as *mut void;
+        v.real = real;
+    }
+    if (f.isDir) {
+        mirror(vn);
+    }
+    f = nothing(); // the node has it all
+    place(vn, true);
+    out.write(vn);
+    return 0;
+}
+
+/// Safety: `vn` is an overlay's vnode, being freed.
+@callback
+unsafe fn evict(vn: *mut vnode) {
+    let n = nodeOf(vn);
+    if (n.isNull()) {
+        return;
+    }
+    let x = Ptr.toBorrowMut(n);
+    var f = Found {
+        first: 0 as *mut vnode, upper: x.upper, lower: x.lower, below: x.below, nbelow: x.nbelow, isDir: false,
+        white: false,
+    };
+    letGo(mut f);
+    kfree(x.path as *mut void);
+    kfree(x.coming as *mut void);
+    kfree(n as *mut void);
+}
+
+/// What `dir` has as `name`, wrapped.
+/// Safety: `dir` is a directory of an overlay, its tree still; `name` holds `len` bytes; `out` is writable.
+unsafe fn lookupStill(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let d = nodeOf(dir);
+    var f = nothing();
+    let rc = findAll(d, name, len, mut f);
+    if (rc != 0) {
+        return rc;
+    }
+    let path = joined(Ptr.toBorrow(d as *Node).path as *CChar, name, len);
+    if (path.isNull()) {
+        letGo(mut f);
+        return -ENOMEM;
+    }
+    return wrap(Ptr.toBorrow(dir as *vnode).mnt, path, mut f, out);
+}
+
+/// The directory that the first `n` bytes of `path` name, from the overlay's root, referenced. With `lifted`, each on
+/// the way is in the topmost layer when this returns 0.
+/// Safety: `mnt` is an overlay, its tree still; `path` holds `n` bytes and is an overlay's own name.
+unsafe fn resolve(mnt: *mut mount, path: *CChar, n: usize, lifted: bool, out: *mut *mut vnode) -> i32 {
+    var at = Ptr.toBorrow(mnt as *mount).root;
+    vnode_get(at);
+    var i: usize = 0;
+    while (i < n) {
+        let from = i + 1; // past the "/"
+        i = from;
+        while (i < n && (path as *u8).add(i).read() != 0x2F) {
+            i += 1;
+        }
+        var next = 0 as *mut vnode;
+        var rc = lookupStill(at, past(path, from) as *CChar, i - from, borrow mut next as *mut *mut vnode);
+        if (rc == 0 && kindOf(next) != VNODE_DIR) {
+            vnode_put(next);
+            rc = -ENOTDIR;
+        } else if (rc == 0 && lifted) {
+            rc = liftOne(at, next, past(path, from) as *CChar, i - from, 0 as *CChar);
+            if (rc != 0) {
+                vnode_put(next);
+            }
+        }
+        vnode_put(at);
+        if (rc != 0) {
+            return rc;
+        }
+        at = next;
+    }
+    out.write(at);
+    return 0;
+}
+
+/// Where the last component of `path` begins: how long the directory's name before it is.
+/// Safety: `path` is NUL-terminated and not empty.
+unsafe fn parentLength(path: *CChar) -> usize {
+    var n = strlen(path);
+    while (n > 0 && (path as *u8).add(n - 1).read() != 0x2F) {
+        n -= 1;
+    }
+    return if (n == 0) 0 else n - 1;
+}
+
+/// Safety: the VFS's: `dir` is live and its lock held; `name` holds `len` bytes; `out` is writable.
+@callback
+unsafe fn lookup(dir: *mut vnode, name: *CChar, len: usize, out: *mut *mut vnode) -> i32 {
+    let mnt = Ptr.toBorrow(dir as *vnode).mnt;
+    if (named(name, len, ".")) {
+        vnode_get(dir);
+        out.write(dir);
+        return 0;
+    }
+    let ov = overlayOf(mnt);
+    mutex_lock(treeLock(ov));
+    let path = Ptr.toBorrow(nodeOf(dir) as *Node).path as *CChar;
+    let rc = if (!named(name, len, "..")) lookupStill(dir, name, len, out)
+        else if (strlen(path) == 0) resolve(mnt, path, 0, false, out)
+        else resolve(mnt, path, parentLength(path), false, out);
+    mutex_unlock(treeLock(ov));
+    return rc;
+}
+
+// --- into the topmost layer -----------------------------------------------------------------------------------------
+
+const CHUNK: usize = 65536;
+
+/// The bytes of `from` into a new file `name` of the work directory. A run of zeros is left out: the copy is as long,
+/// with a hole there.
+/// Safety: `work` is live; `from` is a regular file of a layer; `name` is NUL-terminated; no lock of a layer held.
+unsafe fn copyFile(work: *mut vnode, from: *mut vnode, name: *CChar) -> i32 {
+    var src = 0 as *mut file;
+    var dst = 0 as *mut file;
+    let buf = kmalloc(CHUNK, 0) as *mut u8;
+    if (buf.isNull()) {
+        return -ENOMEM;
+    }
+    vnode_get(from); // the file's, whether or not it opens
+    var rc = vfs_open_vnode(from, COSMO_O_RDONLY, borrow mut src as *mut *mut file);
+    if (rc == 0) {
+        rc = vfs_open(
+            work, name, COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_EXCL, 0o600, borrow mut dst as *mut *mut file,
+        );
+    }
+    var at: u64 = 0;
+    while (rc == 0) {
+        let n = file_pread(src, buf as *mut void, CHUNK, at);
+        if (n <= 0) {
+            rc = truncate<i32>(n);
+            break;
+        }
+        var zero = true;
+        for (i in 0..truncate<usize>(n)) {
+            if (buf.add(i).read() != 0) {
+                zero = false;
+                break;
+            }
+        }
+        if (!zero) {
+            let put = file_pwrite(dst, buf as *void, truncate<usize>(n), at);
+            rc = if (put < 0) truncate<i32>(put) else if (put != n) -EIO else 0;
+        }
+        at += truncate<u64>(n);
+    }
+    if (rc == 0) {
+        rc = vfs_ftruncate(vnode_real(file_named(dst)), at);
+    }
+    if (rc == 0) {
+        rc = file_sync(dst); // whole on the disk before it takes the other's place
+    }
+    if (!src.isNull()) {
+        file_put(src);
+    }
+    if (!dst.isNull()) {
+        file_put(dst);
+        if (rc != 0) {
+            let _ = vfs_unlink(work, name);
+        }
+    }
+    kfree(buf as *mut void);
+    return rc;
+}
+
+/// `from` anew, without what is in it, as `name` in the work directory: a directory, a link, a pipe's or socket's name.
+/// Safety: as copyFile.
+unsafe fn copyOther(work: *mut vnode, from: *mut vnode, name: *CChar) -> i32 {
+    let kind = kindOf(from);
+    if (kind == VNODE_DIR) {
+        return vfs_mkdir(work, name, 0o700);
+    }
+    if (kind != VNODE_LNK) {
+        var vn = 0 as *mut vnode;
+        let rc = vfs_mknod(
+            work, name, Ptr.toBorrow(from as *vnode).mode, kind as vnode_type, borrow mut vn as *mut *mut vnode,
+        );
+        if (rc == 0) {
+            vnode_put(vn);
+        }
+        return rc;
+    }
+    let text = kmalloc(VFS_PATH_MAX, KMEM_ZERO) as *mut CChar;
+    if (text.isNull()) {
+        return -ENOMEM;
+    }
+    let real = vnode_real(from);
+    mutex_lock(lockOf(real));
+    var rc = Ptr.toBorrow(opsOf(real)).readlink(real, text, VFS_PATH_MAX - 1);
+    mutex_unlock(lockOf(real));
+    if (rc >= 0) {
+        rc = vfs_symlink(work, name, text as *CChar);
+    }
+    kfree(text as *mut void);
+    return rc;
+}
+
+/// The owner, mode and time of `from` on `to`.
+/// Safety: both are live; no lock of a layer held.
+unsafe fn dress(from: *mut vnode, to: *mut vnode) -> i32 {
+    let v = Ptr.toBorrow(vnode_real(from) as *vnode);
+    let rc = vfs_chown(to, v.uid, v.gid);
+    return if (rc != 0) rc else vfs_setattr(to, VFS_SET_MODE | VFS_SET_MTIME, v.mode, v.mtime_ns);
+}
+
+/// `vn`, which is `name` in `dir`, into the topmost layer, where `dir` is: from the work directory, whole, in one
+/// step. `made` is a copy of a file's bytes that waits there, or null. One that has no name any more is not put
+/// anywhere, and what still has it open has the copy.
+/// Safety: both are an overlay's, its tree still; the names are NUL-terminated or hold `len` bytes; no lock of a layer
+/// held.
+unsafe fn liftOne(dir: *mut vnode, vn: *mut vnode, name: *CChar, len: usize, made: *CChar) -> i32 {
+    let ov = overlayOf(Ptr.toBorrow(vn as *vnode).mnt);
+    let work = Ptr.toBorrow(ov as *Overlay).work;
+    let n = nodeOf(vn);
+    let have = !Ptr.toBorrow(n as *Node).upper.isNull();
+    if (have || work.isNull()) {
+        if (!made.isNull()) {
+            let _ = vfs_unlink(work, made); // another was quicker
+        }
+        return if (have) 0 else -EROFS;
+    }
+    var room: [u8; 24] = [0; 24];
+    let temp = if (made.isNull()) workName(mut room) else made;
+    let isDir = kindOf(vn) == VNODE_DIR;
+    let from = if (isDir) Ptr.toBorrow(n as *Node).below.read() else Ptr.toBorrow(n as *Node).lower;
+    var rc = if (made.isNull()) copyOther(work, from, temp) else 0;
+    if (rc != 0) {
+        return rc;
+    }
+    var copy = 0 as *mut vnode;
+    rc = find1(work, temp, strlen(temp), mut copy);
+    if (rc == 0) {
+        rc = dress(from, copy);
+    }
+    let gone = dir.isNull();
+    if (rc == 0 && !gone) {
+        let to = Ptr.toBorrow(nodeOf(dir) as *Node).upper;
+        let when = Ptr.toBorrow(to as *vnode).mtime_ns;
+        var last: [u8; 256] = [0; 256];
+        rc = vfs_rename2(work, temp, to, textOf(name, len, mut last));
+        let _ = vfs_setattr(to, VFS_SET_MTIME, 0, when); // nothing changed in it that anybody asked for
+    }
+    if (rc != 0 || gone) {
+        let _ = if (isDir) vfs_rmdir(work, temp) else vfs_unlink(work, temp);
+    }
+    if (rc != 0) {
+        drop0(copy);
+        return rc;
+    }
+    let x = Ptr.toBorrowMut(n);
+    x.upper = copy;
+    if (!isDir) {
+        // Whoever reads `real` reads it without a lock, and finds the copy as it is.
+        let slot = (vn as *mut u8).add(offsetOf<vnode>(real)) as *mut AtomicU64;
+        Ptr.toBorrow(slot as *AtomicU64).storeWith(copy as usize as u64, StoreOrdering.Release);
+    }
+    return 0;
+}
+
+/// `vn` and every directory above it into the topmost layer.
+/// Safety: as liftOne.
+unsafe fn liftStill(vn: *mut vnode, made: *CChar) -> i32 {
+    let mnt = Ptr.toBorrow(vn as *vnode).mnt;
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    // Its count of names is 0 from when its name was taken away under the tree's lock; that the VFS says so comes later.
+    if (!n.upper.isNull() || (Ptr.toBorrow(vn as *vnode).flags & VNODE_DEAD) != 0 || Ptr.toBorrow(vn as *vnode).nlink == 0) {
+        return liftOne(0 as *mut vnode, vn, "\0".ptr as *CChar, 0, made);
+    }
+    let path = n.path as *CChar; // it has one: a lower layer's file is known by its name
+    let cut = parentLength(path);
+    var dir = 0 as *mut vnode;
+    var rc = if (Ptr.toBorrow(overlayOf(mnt) as *Overlay).work.isNull()) -EROFS
+        else resolve(mnt, path, cut, true, borrow mut dir as *mut *mut vnode);
+    if (rc == 0) {
+        rc = liftOne(dir, vn, past(path, cut + 1) as *CChar, strlen(path) - cut - 1, made);
+        vnode_put(dir);
+    }
+    return rc;
+}
+
+/// `vn` in the topmost layer, its bytes copied before the tree is held still.
+/// Safety: `vn` is a live vnode of an overlay; no lock of a layer nor the tree's held.
+unsafe fn liftFile(vn: *mut vnode, whole: bool) -> i32 {
+    let ov = overlayOf(Ptr.toBorrow(vn as *vnode).mnt);
+    let work = Ptr.toBorrow(ov as *Overlay).work;
+    let real = Ptr.toBorrow(vn as *vnode).real;
+    let n = Ptr.toBorrow(nodeOf(vn) as *Node);
+    if (kindOf(vn) != VNODE_DIR && real != n.lower) {
+        return 0; // which is nearly every time, and needs no lock
+    }
+    if (work.isNull()) {
+        return -EROFS;
+    }
+    var room: [u8; 24] = [0; 24];
+    var made = 0 as *CChar;
+    let was = actAs(true);
+    var rc: i32 = 0;
+    if (kindOf(vn) == VNODE_REG) {
+        made = workName(mut room);
+        if (whole) {
+            rc = copyFile(work, n.lower, made);
+        } else {
+            var f = 0 as *mut file;
+            rc = vfs_open(
+                work, made, COSMO_O_WRONLY | COSMO_O_CREAT | COSMO_O_EXCL, 0o600, borrow mut f as *mut *mut file,
+            );
+            if (rc == 0) {
+                file_put(f);
+            }
+        }
+    }
+    if (rc == 0) {
+        mutex_lock(treeLock(ov));
+        rc = liftStill(vn, made);
+        mutex_unlock(treeLock(ov));
+    }
+    if (rc != 0 && !made.isNull()) {
+        let _ = vfs_unlink(work, made);
+    }
+    let _ = actAs(was);
+    return rc;
+}
+
+/// What `vn` names is about to change: if it is a file or directory that an overlay has from a lower layer, it is
+/// copied into the topmost first, and `vnode_real` is the copy after this. Without `whole` a file's bytes are not, for
+/// they are about to be cut off. 0 for every other vnode. What the overlay itself refuses has been asked before.
+/// Safety: `vn` is live and referenced; no vnode's lock held.
+@export("vfs_lift")
+unsafe fn lift(vn: *mut vnode, whole: bool) -> i32 {
+    var at = vn;
+    while (!isOurs(at)) {
+        at = Ptr.toBorrow(at as *vnode).real;
+        if (at.isNull()) {
+            return 0;
+        }
+    }
+    return liftFile(at, whole);
+}
+
+// --- what is made and taken away ------------------------------------------------------------------------------------
+
+/// Takes the tree's lock for a change in `dir`, which is in the topmost layer after this: the way back is `finish`.
+/// Safety: `dir` is a live directory of an overlay, its lock held; no lock of a layer held.
+unsafe fn begin(dir: *mut vnode) -> i32 {
+    mutex_lock(treeLock(overlayOf(Ptr.toBorrow(dir as *vnode).mnt)));
+    let was = actAs(true);
+    let rc = liftStill(dir, 0 as *CChar);
+    let _ = actAs(was);
+    return rc;
+}
+
+/// Safety: after `begin`; `dir` as there.
+unsafe fn finish(dir: *mut vnode, rc: i32) -> i32 {
+    mirror(dir);
+    mutex_unlock(treeLock(overlayOf(Ptr.toBorrow(dir as *vnode).mnt)));
+    return rc;
+}
+
+/// What a new thing is made as.
+struct Making {
+    kind: u32;
+    mode: u32;
+    target: *CChar;
+}
+
+/// What the file system of the layer's directory `in_` makes of `what` as `name` there, referenced in `slot`.
+/// Safety: `in_` is live, no lock of a layer held; `name` holds `len` bytes.
+unsafe fn makeIn(in_: *mut vnode, name: *CChar, len: usize, what: borrow Making, slot: *mut *mut vnode) -> i32 {
+    let ops = Ptr.toBorrow(opsOf(in_));
+    mutex_lock(lockOf(in_));
+    let rc = if (what.kind == VNODE_REG) (if (ops.create.isNull()) -EOPNOTSUPP
+        else ops.create(in_, name, len, what.mode, slot))
+        else if (what.kind == VNODE_DIR) (if (ops.mkdir.isNull()) -EOPNOTSUPP
+        else ops.mkdir(in_, name, len, what.mode, slot))
+        else if (what.kind == VNODE_LNK) (if (ops.symlink.isNull()) -EPERM
+        else ops.symlink(in_, name, len, what.target, slot))
+        else if (ops.mknod.isNull()) -EOPNOTSUPP
+        else ops.mknod(in_, name, len, what.mode, what.kind as vnode_type, slot);
+    mutex_unlock(lockOf(in_));
+    return rc;
+}
+
+/// `name` made in the topmost layer's part of `dir`, by whoever calls, and wrapped. Where a whiteout is, it is made in
+/// the work directory and takes the whiteout's place when it is whole: what that hides is not seen for lack of room or
+/// memory. A directory there is opaque, so it stays hidden. When this fails there is nothing new.
+/// Safety: the VFS's for each of the four calls below.
+unsafe fn make(dir: *mut vnode, name: *CChar, len: usize, what: borrow Making, out: *mut *mut vnode) -> i32 {
+    var rc = begin(dir);
+    if (rc != 0) {
+        return finish(dir, rc);
+    }
+    let work = Ptr.toBorrow(overlayOf(Ptr.toBorrow(dir as *vnode).mnt) as *Overlay).work;
+    let up = Ptr.toBorrow(nodeOf(dir) as *Node).upper;
+    let isDir = what.kind == VNODE_DIR;
+    let path = joined(Ptr.toBorrow(nodeOf(dir) as *Node).path as *CChar, name, len);
+    var last: [u8; 256] = [0; 256];
+    let text = textOf(name, len, mut last);
+    var room: [u8; 24] = [0; 24];
+    let temp = workName(mut room);
+    var old = 0 as *mut vnode;
+    rc = find1(up, name, len, mut old);
+    let white = rc == 0; // the VFS asked: there is nothing else
+    drop0(old);
+    rc = if (rc != 0 && rc != -ENOENT) rc else if (path.isNull()) -ENOMEM
+        else if (white && isDir && !keepsOpaque(up)) -EOPNOTSUPP else 0;
+    let in_ = if (white) work else up;
+    var made = 0 as *mut vnode;
+    if (rc == 0) {
+        let slot = borrow mut made as *mut *mut vnode;
+        rc = if (white) makeIn(work, temp, strlen(temp), what, slot) else makeIn(up, name, len, what, slot);
+    }
+    if (made.isNull()) {
+        kfree(path as *mut void);
+        return finish(dir, if (rc == 0) -EIO else rc);
+    }
+    let was = actAs(true);
+    rc = if (white && isDir) setOpaque(made, true) else 0;
+    var f = nothing();
+    f.upper = made;
+    f.first = made;
+    f.isDir = isDir;
+    if (rc == 0) {
+        rc = wrap(Ptr.toBorrow(dir as *vnode).mnt, path, mut f, out);
+    } else {
+        kfree(path as *mut void);
+        letGo(mut f);
+    }
+    let wrapped = rc == 0;
+    if (wrapped && white) {
+        rc = intoPlace(work, temp, up, text, isDir);
+    }
+    if (rc != 0) {
+        if (wrapped) {
+            let vn = *Ptr.toBorrow(out as **mut vnode);
+            let v = Ptr.toBorrowMut(vn);
+            v.nlink = 0;
+            vnode_put(vn);
+        }
+        let _ = if (isDir) vfs_rmdir(in_, if (white) temp else text) else vfs_unlink(in_, if (white) temp else text);
+    }
+    let _ = actAs(was);
+    return finish(dir, rc);
+}
+
+/// What waits as `temp` in the work directory, as `name` in `up`, where a whiteout is. A link cannot take a
+/// directory's place nor give it its own, so for a directory that one goes first, and comes back if need be.
+/// Safety: the tree is still; no lock of a layer held; this thread acts as the kernel.
+unsafe fn intoPlace(work: *mut vnode, temp: *CChar, up: *mut vnode, name: *CChar, isDir: bool) -> i32 {
+    if (!isDir) {
+        return vfs_rename2(work, temp, up, name);
+    }
+    var away: [u8; 24] = [0; 24];
+    let white = workName(mut away);
+    var rc = vfs_rename2(up, name, work, white);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = vfs_rename2(work, temp, up, name);
+    if (rc != 0) {
+        let _ = vfs_rename2(work, white, up, name);
+    } else {
+        let _ = vfs_unlink(work, white);
+    }
+    return rc;
+}
+
+/// Safety: the VFS's, as for every file system's.
+@callback
+unsafe fn create(dir: *mut vnode, name: *CChar, len: usize, mode: u32, out: *mut *mut vnode) -> i32 =>
+    make(dir, name, len, Making { kind: VNODE_REG, mode: mode, target: 0 as *CChar }, out);
+
+/// Safety: the VFS's.
+@callback
+unsafe fn mkdir(dir: *mut vnode, name: *CChar, len: usize, mode: u32, out: *mut *mut vnode) -> i32 =>
+    make(dir, name, len, Making { kind: VNODE_DIR, mode: mode, target: 0 as *CChar }, out);
+
+/// Safety: the VFS's.
+@callback
+unsafe fn mknod(
+    dir: *mut vnode, name: *CChar, len: usize, mode: u32, kind: vnode_type, out: *mut *mut vnode,
+) -> i32 => make(dir, name, len, Making { kind: kind as u32, mode: mode, target: 0 as *CChar }, out);
+
+/// Safety: the VFS's.
+@callback
+unsafe fn symlink(dir: *mut vnode, name: *CChar, len: usize, target: *CChar, out: *mut *mut vnode) -> i32 =>
+    if (named(target, strlen(target), WHITE)) -EPERM // it would be a whiteout
+    else make(dir, name, len, Making { kind: VNODE_LNK, mode: 0, target: target }, out);
+
+/// A whiteout that waits in the work directory, as `room` says.
+/// Safety: the tree is still; no lock of a layer held; this thread acts as the kernel.
+unsafe fn whiteout(ov: *mut Overlay, room: borrow mut [u8; 24]) -> i32 {
+    var text: [u8; 256] = [0; 256];
+    return vfs_symlink(
+        Ptr.toBorrow(ov as *Overlay).work, workName(mut room),
+        textOf(WHITE.ptr as *CChar, WHITE.length, mut text),
+    );
+}
+
+/// `name` of the work directory away: a directory with the whiteouts that are all it has.
+/// Safety: as whiteout.
+unsafe fn purge(work: *mut vnode, name: *CChar) -> i32 {
+    var dir = 0 as *mut vnode;
+    var rc = find1(work, name, strlen(name), mut dir);
+    if (rc != 0) {
+        return rc;
+    }
+    let isDir = kindOf(dir) == VNODE_DIR;
+    var last: [u8; 256] = [0; 256];
+    while (isDir && firstOf(dir, false, mut last) && vfs_unlink(dir, borrow last as *[u8; 256] as *CChar) == 0) {
+    }
+    vnode_put(dir);
+    rc = if (isDir) vfs_rmdir(work, name) else vfs_unlink(work, name);
+    return rc;
+}
+
+/// What a mount that ended badly has left in the work directory away: this one's names begin anew.
+/// Safety: as whiteout, but that there is no tree yet.
+unsafe fn sweep(work: *mut vnode) -> i32 {
+    var last: [u8; 256] = [0; 256];
+    var rc: i32 = 0;
+    while (rc == 0 && firstOf(work, true, mut last)) {
+        rc = purge(work, borrow last as *[u8; 256] as *CChar);
+    }
+    return rc;
+}
+
+/// The first name in a layer's directory, or the first of the work directory's own with `ours`: false when there is
+/// none.
+/// Safety: `dir` is a live directory of a layer; no lock of a layer held.
+unsafe fn firstOf(dir: *mut vnode, ours: bool, out: borrow mut [u8; 256]) -> bool {
+    var pos: u64 = 0;
+    var one = Batch { buf: out as *mut [u8; 256] as *mut u8, room: 256, used: 0, at: borrow pos as *u64, full: ours };
+    mutex_lock(lockOf(dir));
+    let rc = Ptr.toBorrow(opsOf(dir)).readdir(
+        dir, borrow mut pos as *mut u64, firstName, borrow mut one as *mut Batch as *mut void,
+    );
+    mutex_unlock(lockOf(dir));
+    return rc >= 0 && one.used != 0;
+}
+
+/// The first name of a listing that is not the directory itself or the one above it, as a text; with `full`, the first
+/// that workName made.
+/// Safety: `arg` is a Batch of 256 bytes; `name` holds `len` bytes.
+@callback
+unsafe fn firstName(arg: *mut void, name: *CChar, len: usize, ino: u64, kind: vnode_type) -> i32 {
+    let b = Ptr.toBorrowMut(arg as *mut Batch);
+    if (named(name, len, ".") || named(name, len, "..") || (b.full && (name as *u8).read() != 0x23)) {
+        return 0;
+    }
+    let _ = memcpy(b.buf as *mut void, name as *void, len);
+    b.buf.add(len).write(0);
+    b.used = len;
+    return 1;
+}
+
+/// `name` of `dir` away: the topmost layer's part, and a whiteout where a lower one shows something. `isDir` is of
+/// what goes, `mine` whether the topmost layer has a part of it.
+/// Safety: `dir` is lifted, the tree still; no lock of a layer held; this thread acts as the kernel.
+unsafe fn takeAway(dir: *mut vnode, name: *CChar, len: usize, isDir: bool, mine: bool) -> i32 {
+    let ov = overlayOf(Ptr.toBorrow(dir as *vnode).mnt);
+    let work = Ptr.toBorrow(ov as *Overlay).work;
+    let up = Ptr.toBorrow(nodeOf(dir) as *Node).upper;
+    var last: [u8; 256] = [0; 256];
+    let text = textOf(name, len, mut last);
+    let below = shownBelow(nodeOf(dir), name, len);
+    if (below < 0) {
+        return below;
+    }
+    let hide = below != 0;
+    var room: [u8; 24] = [0; 24];
+    let white = borrow room as *[u8; 24] as *CChar;
+    var rc = if (hide) whiteout(ov, mut room) else 0;
+    if (rc != 0) {
+        return rc;
+    }
+    var away: [u8; 24] = [0; 24];
+    let old = workName(mut away);
+    if (mine && isDir) { // out of the way first: a link cannot take a directory's place
+        rc = vfs_rename2(up, text, work, old);
+    } else if (mine && !hide) {
+        rc = vfs_unlink(up, text);
+    }
+    if (rc == 0 && hide) {
+        rc = vfs_rename2(work, white, up, text);
+        if (rc != 0 && mine && isDir) {
+            let _ = vfs_rename2(work, old, up, text);
+        }
+    }
+    if (rc != 0 && hide) {
+        let _ = vfs_unlink(work, white);
+    }
+    if (rc == 0 && mine && isDir) {
+        purge(work, old);
+    }
+    return rc;
+}
+
+/// How many names a file has left, one of which was just taken away. A lower layer's is known by one name alone.
+/// Safety: `vn` is a live vnode of an overlay, its tree still.
+unsafe fn namesLeft(vn: *mut vnode) -> u32 {
+    let up = Ptr.toBorrow(nodeOf(vn) as *Node).upper;
+    return if (up.isNull() || kindOf(vn) == VNODE_DIR) 0 else Ptr.toBorrow(up as *vnode).nlink;
+}
+
+/// A file that was copied up under a name which is not its own any more, or not its only one, is known by the copy.
+/// Safety: `vn` is a live file of an overlay that the topmost layer has, its tree still.
+unsafe fn unname(vn: *mut vnode) {
+    let x = Ptr.toBorrowMut(nodeOf(vn));
+    let name = x.path;
+    if (!name.isNull()) {
+        x.path = 0 as *mut CChar;
+        place(vn, false);
+        kfree(name as *mut void);
+    }
+}
+
+/// Safety: the VFS's: `dir`'s and `victim`'s locks are held.
+@callback
+unsafe fn unlink(dir: *mut vnode, name: *CChar, len: usize, victim: *mut vnode) -> i32 {
+    var rc = begin(dir);
+    if (rc == 0) {
+        let was = actAs(true);
+        rc = takeAway(dir, name, len, false, !Ptr.toBorrow(nodeOf(victim) as *Node).upper.isNull());
+        let _ = actAs(was);
+    }
+    if (rc == 0) {
+        let v = Ptr.toBorrowMut(victim);
+        v.nlink = namesLeft(victim);
+    }
+    return finish(dir, rc);
+}
+
+/// Safety: the VFS's.
+@callback
+unsafe fn rmdir(dir: *mut vnode, name: *CChar, len: usize, victim: *mut vnode) -> i32 {
+    var rc = begin(dir);
+    if (rc == 0 && !isEmpty(victim)) {
+        rc = -ENOTEMPTY;
+    }
+    if (rc == 0) {
+        let was = actAs(true);
+        rc = takeAway(dir, name, len, true, !Ptr.toBorrow(nodeOf(victim) as *Node).upper.isNull());
+        let _ = actAs(was);
+    }
+    if (rc == 0) {
+        let v = Ptr.toBorrowMut(victim);
+        v.nlink = 0; // whoever would copy it finds that it is gone (liftStill)
+    }
+    return finish(dir, rc);
+}
+
+/// Safety: the VFS's: `target` is a file of this mount, its lock and `dir`'s held.
+@callback
+unsafe fn link(dir: *mut vnode, name: *CChar, len: usize, target: *mut vnode) -> i32 {
+    var rc = liftFile(target, true);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = begin(dir);
+    if (rc != 0) {
+        return finish(dir, rc);
+    }
+    let work = Ptr.toBorrow(overlayOf(Ptr.toBorrow(dir as *vnode).mnt) as *Overlay).work;
+    let up = Ptr.toBorrow(nodeOf(dir) as *Node).upper;
+    let file = Ptr.toBorrow(target as *vnode).real;
+    var old = 0 as *mut vnode;
+    var last: [u8; 256] = [0; 256];
+    var room: [u8; 24] = [0; 24];
+    rc = find1(up, name, len, mut old);
+    let white = rc == 0; // the VFS asked: there is nothing else. The new name takes its place, as in make
+    drop0(old);
+    rc = if (rc == -ENOENT) 0 else rc;
+    let in_ = if (white) work else up;
+    let as_ = if (white) workName(mut room) else textOf(name, len, mut last);
+    if (rc == 0) {
+        let add = Ptr.toBorrow(opsOf(in_)).link;
+        mutex_lock(lockOf(in_));
+        mutex_lock_nested(lockOf(file), VNODE_NESTED_CHILD);
+        rc = if (add.isNull()) -EPERM else if (Ptr.toBorrow(file as *vnode).nlink == 0) -ENOENT
+            else if (Ptr.toBorrow(file as *vnode).nlink >= VFS_LINK_MAX) -EMLINK
+            else add(in_, as_, strlen(as_), file);
+        mutex_unlock(lockOf(file));
+        mutex_unlock(lockOf(in_));
+    }
+    if (rc == 0 && white) {
+        let was = actAs(true);
+        rc = vfs_rename2(work, as_, up, textOf(name, len, mut last));
+        if (rc != 0) {
+            let _ = vfs_unlink(work, as_);
+        }
+        let _ = actAs(was);
+    }
+    if (rc == 0) {
+        unname(target);
+    }
+    return finish(dir, rc);
+}
+
+// --- renames --------------------------------------------------------------------------------------------------------
+
+/// A vnode of `mnt` whose name is `from` or below it and that has no new name yet, referenced, or null.
+/// Safety: `mnt` is an overlay, its tree still; `from` is NUL-terminated.
+unsafe fn nextUnder(mnt: *mut mount, from: *CChar) -> *mut vnode {
+    let n = strlen(from);
+    let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+    var found = 0 as *mut vnode;
+    let s = spin_lock_irqsave(lock);
+    var b: u64 = 0;
+    while (b < VNODE_HASH && found.isNull()) {
+        let head = bucket(mnt, b) as *list_node;
+        var at = List.first(head);
+        while (!at.isNull() && found.isNull()) {
+            let vn = containerOf(at, offsetOf<vnode>(hash_link)) as *mut vnode;
+            let x = Ptr.toBorrow(nodeOf(vn) as *Node);
+            if (!x.path.isNull() && x.coming.isNull() && strncmp(x.path as *CChar, from, n) == 0) {
+                let next = (x.path as *mut u8).add(n).read();
+                if (next == 0 || next == 0x2F) {
+                    found = vn;
+                    vnode_get(vn);
+                }
+            }
+            at = List.next(head, at);
+        }
+        b += 1;
+    }
+    spin_unlock_irqrestore(lock, s);
+    return found;
+}
+
+/// The names that the vnodes of a directory's tree have after its rename from `from` to `to`, made before it, since
+/// there may be no memory for them.
+/// Safety: as nextUnder; `to` is NUL-terminated.
+unsafe fn prepare(mnt: *mut mount, from: *CChar, to: *CChar) -> i32 {
+    let n = strlen(from);
+    let m = strlen(to);
+    loop {
+        let vn = nextUnder(mnt, from);
+        if (vn.isNull()) {
+            return 0;
+        }
+        let x = Ptr.toBorrowMut(nodeOf(vn));
+        let rest = past(x.path as *CChar, n) as *CChar;
+        let p = kmalloc(m + strlen(rest) + 1, 0) as *mut u8;
+        if (!p.isNull()) {
+            let _ = memcpy(p as *mut void, to as *void, m);
+            let _ = memcpy(p.add(m) as *mut void, rest as *void, strlen(rest) + 1);
+            x.coming = p as *mut CChar;
+        }
+        vnode_put(vn);
+        if (p.isNull()) {
+            return -ENOMEM;
+        }
+    }
+}
+
+/// The names from `prepare`, taken or thrown away.
+/// Safety: as nextUnder.
+unsafe fn settle(mnt: *mut mount, take: bool) {
+    loop {
+        let lock = borrow mut Ptr.toBorrowMut(mnt).lock as *mut spinlock_t;
+        var found = 0 as *mut vnode;
+        let s = spin_lock_irqsave(lock);
+        for (b in 0..VNODE_HASH) {
+            let head = bucket(mnt, b) as *list_node;
+            var at = List.first(head);
+            while (!at.isNull() && found.isNull()) {
+                let vn = containerOf(at, offsetOf<vnode>(hash_link)) as *mut vnode;
+                if (!Ptr.toBorrow(nodeOf(vn) as *Node).coming.isNull()) {
+                    found = vn;
+                    vnode_get(vn);
+                }
+                at = List.next(head, at);
+            }
+        }
+        spin_unlock_irqrestore(lock, s);
+        if (found.isNull()) {
+            return;
+        }
+        let x = Ptr.toBorrowMut(nodeOf(found));
+        let old = if (take) x.path else x.coming;
+        if (take) {
+            x.path = x.coming;
+        }
+        x.coming = 0 as *mut CChar;
+        kfree(old as *mut void);
+        if (take) {
+            place(found, false);
+        }
+        vnode_put(found);
+    }
+}
+
+/// The rename itself. A directory that a lower layer has a part of stays where it is (-EXDEV, as on Linux: mv copies
+/// it), so what moves is the topmost layer's own.
+/// Safety: as rename; both parents are lifted, the tree still; this thread acts as the kernel.
+unsafe fn renameStill(
+    odir: *mut vnode, oname: *CChar, olen: usize, victim: *mut vnode, ndir: *mut vnode, nname: *CChar,
+    nlen: usize, replaced: *mut vnode,
+) -> i32 {
+    let mnt = Ptr.toBorrow(odir as *vnode).mnt;
+    let ov = overlayOf(mnt);
+    let work = Ptr.toBorrow(ov as *Overlay).work;
+    let from = Ptr.toBorrow(nodeOf(odir) as *Node).upper;
+    let to = Ptr.toBorrow(nodeOf(ndir) as *Node).upper;
+    let isDir = kindOf(victim) == VNODE_DIR;
+    var names: [[u8; 256]; 2] = [[0; 256]; 2];
+    let old = textOf(oname, olen, mut names[0]);
+    let new = textOf(nname, nlen, mut names[1]);
+    let was = shownBelow(nodeOf(odir), oname, olen);
+    let hide = was > 0;
+    let under = if (isDir) shownBelow(nodeOf(ndir), nname, nlen) else 0;
+    var room: [u8; 24] = [0; 24];
+    let white = borrow room as *[u8; 24] as *CChar;
+    var rc = if (was < 0) was else if (under < 0) under else 0;
+    if (rc == 0 && under > 0) {
+        rc = setOpaque(Ptr.toBorrow(nodeOf(victim) as *Node).upper, true); // nothing of what was there shows through it
+    }
+    if (rc == 0 && hide) {
+        rc = whiteout(ov, mut room);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    var away: [u8; 24] = [0; 24];
+    let gone = workName(mut away);
+    var there = 0 as *mut vnode; // what the topmost layer has as the new name: a whiteout, or its part of `replaced`
+    var moved = false;
+    // It goes out of the way first where a directory comes, which takes only a directory's place, and where the old name
+    // needs a whiteout, for which there may be no room: then all is put back as it was.
+    if (isDir || hide) {
+        rc = find1(to, nname, nlen, mut there);
+        if (rc == 0) {
+            vnode_put(there);
+            rc = vfs_rename2(to, new, work, gone);
+            moved = rc == 0;
+        } else if (rc == -ENOENT) {
+            rc = 0;
+        }
+    }
+    if (rc == 0) {
+        rc = vfs_rename2(from, old, to, new);
+        if (rc == 0 && hide) {
+            rc = vfs_rename2(work, white, from, old);
+            if (rc != 0) {
+                let _ = vfs_rename2(to, new, from, old);
+            }
+        }
+        if (rc != 0 && moved) {
+            let _ = vfs_rename2(work, gone, to, new);
+            moved = false;
+        }
+    }
+    if (rc != 0 && hide) {
+        let _ = vfs_unlink(work, white);
+    }
+    if (moved) {
+        purge(work, gone);
+    }
+    return rc;
+}
+
+/// Safety: the VFS's: both directories' locks and the mount's rename_lock are held; `replaced` is null or what the
+/// new name was.
+@callback
+unsafe fn rename(
+    odir: *mut vnode, oname: *CChar, olen: usize, victim: *mut vnode, ndir: *mut vnode, nname: *CChar,
+    nlen: usize, replaced: *mut vnode,
+) -> i32 {
+    let mnt = Ptr.toBorrow(odir as *vnode).mnt;
+    let isDir = kindOf(victim) == VNODE_DIR;
+    if (isDir && Ptr.toBorrow(nodeOf(victim) as *Node).nbelow != 0) {
+        return -EXDEV;
+    }
+    if (!isDir && !replaced.isNull() && Ptr.toBorrow(replaced as *vnode).real == Ptr.toBorrow(victim as *vnode).real) {
+        return 0; // two names of one file: nothing happens
+    }
+    var rc = if (isDir) 0 else liftFile(victim, true);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = begin(odir);
+    let was = actAs(true);
+    if (rc == 0) {
+        rc = liftStill(ndir, 0 as *CChar);
+    }
+    if (rc == 0 && isDir && !replaced.isNull() && !isEmpty(replaced)) {
+        rc = -ENOTEMPTY;
+    }
+    let path = if (rc != 0 || !isDir) 0 as *mut CChar
+        else joined(Ptr.toBorrow(nodeOf(ndir) as *Node).path as *CChar, nname, nlen);
+    if (rc == 0 && isDir) {
+        rc = if (path.isNull()) -ENOMEM
+            else prepare(mnt, Ptr.toBorrow(nodeOf(victim) as *Node).path as *CChar, path as *CChar);
+    }
+    if (rc == 0) {
+        rc = renameStill(odir, oname, olen, victim, ndir, nname, nlen, replaced);
+    }
+    if (isDir) {
+        settle(mnt, rc == 0);
+        kfree(path as *mut void);
+    } else if (rc == 0) {
+        unname(victim);
+    }
+    if (rc == 0 && !replaced.isNull()) {
+        let v = Ptr.toBorrowMut(replaced);
+        v.nlink = namesLeft(replaced);
+    }
+    let _ = actAs(was);
+    if (ndir != odir) {
+        mirror(ndir);
+    }
+    return finish(odir, rc);
+}
+
+// --- listings -------------------------------------------------------------------------------------------------------
+
+/// A part of one layer's listing. Each entry is its place there (8 bytes), its inode number (8), its kind, how long its
+/// name is, and the name. `at` is where the layer's listing says it is.
+struct Batch {
+    buf: *mut u8;
+    room: usize;
+    used: usize;
+    at: *u64;
+    full: bool;
+}
+
+const BATCH: usize = 4096;
+const ENTRY: usize = 18;
+
+/// Safety: `arg` is a Batch; `name` holds `len` bytes.
+@callback
+unsafe fn gather(arg: *mut void, name: *CChar, len: usize, ino: u64, kind: vnode_type) -> i32 {
+    let b = Ptr.toBorrowMut(arg as *mut Batch);
+    if (named(name, len, ".") || named(name, len, "..")) {
+        return 0;
+    }
+    if (b.used + ENTRY + len > b.room) {
+        b.full = true;
+        return 1;
+    }
+    let p = b.buf.add(b.used);
+    let _ = memcpy(p as *mut void, b.at as *void, 8);
+    var number = ino;
+    let _ = memcpy(p.add(8) as *mut void, borrow number as *u64 as *void, 8);
+    p.add(16).write(truncate<u8>(kind as u32));
+    p.add(17).write(truncate<u8>(len));
+    let _ = memcpy(p.add(ENTRY) as *mut void, name as *void, len);
+    b.used += ENTRY + len;
+    return 0;
+}
+
+/// The directory of layer `i`, the topmost first, or null.
+/// Safety: `n` is a live directory's.
+unsafe fn layerOf(n: *mut Node, i: usize) -> *mut vnode {
+    let x = Ptr.toBorrow(n as *Node);
+    return if (i == 0) x.upper else x.below.add(i - 1).read();
+}
+
+/// Whether `name`, which layer `i` has, is told of there (1, or 0; or an errno): what it is and its number, as stat
+/// says, into `kind` and `ino`. A name is told of at the lowest layer that has it, which is the last that is come to
+/// and never changes. What is copied to the topmost meanwhile is then neither left out nor told twice.
+/// Safety: as findAll; `n` is a live directory's, and `kind` and `ino` are the layer's own of it.
+unsafe fn seen(
+    n: *mut Node, i: usize, name: *CChar, len: usize, kind: borrow mut u32, ino: borrow mut u64,
+) -> i32 {
+    var vn = 0 as *mut vnode;
+    let layers = Ptr.toBorrow(n as *Node).nbelow + 1;
+    if (layers == 1 && kind != VNODE_LNK) {
+        return 1; // nothing hides it
+    }
+    for (k in i + 1..layers) {
+        let rc = find1(layerOf(n, k), name, len, mut vn);
+        if (rc != -ENOENT) {
+            drop0(vn);
+            return if (rc == 0) 0 else rc;
+        }
+    }
+    var f = nothing();
+    let rc = findAll(n, name, len, mut f);
+    if (rc != 0) {
+        return if (rc == -ENOENT) 0 else rc; // taken away, or a whiteout
+    }
+    kind = kindOf(f.first);
+    ino = Ptr.toBorrow(f.first as *vnode).ino;
+    let path = if (f.isDir && f.nbelow != 0) joined(Ptr.toBorrow(n as *Node).path as *CChar, name, len)
+        else 0 as *mut CChar;
+    ino = if (path.isNull()) ino else numberOf(path as *CChar); // a lower layer has a part of the directory (wrap)
+    kfree(path as *mut void);
+    letGo(mut f);
+    return 1;
+}
+
+/// The names of `dir`, layer after layer. A place in it is the layer (1 the topmost) in the top bits, and the place in
+/// that layer's own listing.
+/// Safety: the VFS's: `dir`'s lock is held; `pos` is writable; `cb` is a vfs_dirent_cb.
+@callback
+unsafe fn readdir(
+    dir: *mut vnode, pos: *mut u64, cb: extern "C" fn(*mut void, *CChar, usize, u64, vnode_type) -> i32,
+    arg: *mut void,
+) -> i32 {
+    let n = nodeOf(dir);
+    let self0 = Ptr.toBorrow(dir as *vnode).ino;
+    if (pos.read() == 0) {
+        if (cb(arg, ".\0".ptr as *CChar, 1, self0, VNODE_DIR as vnode_type) != 0) {
+            return 0;
+        }
+        pos.write(1);
+    }
+    if (pos.read() == 1) {
+        var above = 0 as *mut vnode;
+        let rc = lookup(dir, "..\0".ptr as *CChar, 2, borrow mut above as *mut *mut vnode);
+        let ino = if (rc == 0) Ptr.toBorrow(above as *vnode).ino else self0;
+        if (rc == 0) {
+            vnode_put(above);
+        }
+        if (cb(arg, "..\0".ptr as *CChar, 2, ino, VNODE_DIR as vnode_type) != 0) {
+            return 0;
+        }
+        pos.write(1 << 56);
+    }
+    if ((pos.read() >> 56) == 0) { // a seek to a place that no name was told at
+        pos.write(1 << 56);
+    }
+    let buf = kmalloc(BATCH, 0) as *mut u8;
+    if (buf.isNull()) {
+        return -ENOMEM;
+    }
+    var rc: i32 = 0;
+    var full = false;
+    var i = (pos.read() >> 56) as usize - 1;
+    while (rc == 0 && !full && i <= Ptr.toBorrow(n as *Node).nbelow) {
+        let layer = layerOf(n, i);
+        let base = (i as u64 + 1) << 56;
+        var at = pos.read() & 0xFFFFFFFFFFFFFF;
+        var b = Batch { buf: buf, room: BATCH, used: 0, at: borrow at as *u64, full: false };
+        if (!layer.isNull()) {
+            mutex_lock(lockOf(layer));
+            rc = Ptr.toBorrow(opsOf(layer)).readdir(
+                layer, borrow mut at as *mut u64, gather, borrow mut b as *mut Batch as *mut void,
+            );
+            mutex_unlock(lockOf(layer));
+            rc = if (rc > 0) 0 else rc;
+        }
+        var o: usize = 0;
+        while (rc == 0 && !full && o < b.used) {
+            let e = buf.add(o);
+            var place0: u64 = 0;
+            var ino: u64 = 0;
+            let _ = memcpy(borrow mut place0 as *mut u64 as *mut void, e as *void, 8);
+            let _ = memcpy(borrow mut ino as *mut u64 as *mut void, e.add(8) as *void, 8);
+            var kind = e.add(16).read() as u32;
+            let len = e.add(17).read() as usize;
+            let name = e.add(ENTRY) as *CChar;
+            o += ENTRY + len;
+            let told = seen(n, i, name, len, mut kind, mut ino);
+            if (told < 0) {
+                rc = told;
+            } else if (told != 0 && cb(arg, name, len, ino, kind as vnode_type) != 0) {
+                full = true;
+            }
+            if (told < 0 || full) {
+                pos.write(base | place0); // what has been told of so far stands
+            }
+        }
+        if (rc == 0 && !full) {
+            if (b.full) {
+                pos.write(base | at);
+            } else {
+                i += 1;
+                pos.write((i as u64 + 1) << 56);
+            }
+        }
+    }
+    kfree(buf as *mut void);
+    return rc;
+}
+
+/// Safety: `arg` is a bool.
+@callback
+unsafe fn anyName(arg: *mut void, name: *CChar, len: usize, ino: u64, kind: vnode_type) -> i32 {
+    if (named(name, len, ".") || named(name, len, "..")) {
+        return 0;
+    }
+    (arg as *mut bool).write(true);
+    return 1;
+}
+
+/// Whether nothing is seen in the directory `vn`.
+/// Safety: `vn` is a directory of an overlay, its tree still and its lock held.
+unsafe fn isEmpty(vn: *mut vnode) -> bool {
+    var any = false;
+    var pos: u64 = 1 << 56; // past "." and "..", whose lookup would take the tree's lock
+    let rc = readdir(vn, borrow mut pos as *mut u64, anyName, borrow mut any as *mut bool as *mut void);
+    return rc == 0 && !any;
+}
+
+// --- the rest -------------------------------------------------------------------------------------------------------
+
+/// A directory's mode, owner or time changed (a file's are the layer's own).
+/// Safety: the VFS's: `vn`'s lock is held.
+@callback
+unsafe fn setattr(vn: *mut vnode) -> i32 {
+    let v = Ptr.toBorrow(vn as *vnode);
+    let ov = overlayOf(v.mnt);
+    let was = actAs(true);
+    mutex_lock(treeLock(ov));
+    var rc = liftStill(vn, 0 as *CChar);
+    mutex_unlock(treeLock(ov));
+    let up = Ptr.toBorrow(nodeOf(vn) as *Node).upper;
+    if (rc == 0) {
+        rc = vfs_chown(up, v.uid, v.gid);
+    }
+    if (rc == 0) {
+        rc = vfs_setattr(up, VFS_SET_MODE | VFS_SET_MTIME, v.mode, v.mtime_ns);
+    }
+    let _ = actAs(was);
+    return rc;
+}
+
+/// A directory's names on the disk.
+/// Safety: the VFS's: `vn`'s lock is held.
+@callback
+unsafe fn sync(vn: *mut vnode) -> i32 {
+    let up = Ptr.toBorrow(nodeOf(vn) as *Node).upper;
+    if (up.isNull() || Ptr.toBorrow(opsOf(up)).sync.isNull()) {
+        return 0;
+    }
+    mutex_lock(lockOf(up));
+    let rc = Ptr.toBorrow(opsOf(up)).sync(up);
+    mutex_unlock(lockOf(up));
+    return rc;
+}
+
+/// The room there is is the topmost layer's.
+/// Safety: `mnt` is a mounted overlay; `out` is writable.
+@callback
+unsafe fn statfs(mnt: *mut mount, out: *mut vfs_statfs) -> i32 {
+    let n = nodeOf(Ptr.toBorrow(mnt as *mount).root);
+    let top = Ptr.toBorrow(n as *Node).upper;
+    let rc = vnode_statfs(if (top.isNull()) Ptr.toBorrow(n as *Node).below.read() else top, out);
+    let o = Ptr.toBorrowMut(out);
+    o.magic = 0x794c7630;
+    return rc;
+}
+
+/// The filesystem type is not registered: an overlay is made by vfs_overlay_at and in no other way.
+/// Safety: never called.
+@callback
+unsafe fn noMount(fs: *mut fs_type, bdev: *mut blkdev, flags: u32, mnt: *mut mount) -> i32 => -EINVAL;
+
+/// Safety: `mnt` is an overlay that nothing uses; its root goes after this.
+@callback
+unsafe fn unmount(mnt: *mut mount) -> i32 {
+    let ov = overlayOf(mnt);
+    if (!ov.isNull()) {
+        if (!Ptr.toBorrow(ov as *Overlay).work.isNull()) {
+            mutex_lock(borrow mut WORKING_LOCK as *mut mutex);
+            List.remove(borrow mut Ptr.toBorrowMut(ov).link as *mut list_node);
+            mutex_unlock(borrow mut WORKING_LOCK as *mut mutex);
+        }
+        drop0(Ptr.toBorrow(ov as *Overlay).work);
+        kfree(ov as *mut void);
+    }
+    let m = Ptr.toBorrowMut(mnt);
+    m.fs_priv = 0 as *mut void;
+    return 0;
+}
+
+/// The directory that `path` names, for a layer: the file system's own, referenced.
+/// Safety: as mountOverlay's paths; `out` is writable.
+unsafe fn layerAt(start: *mut vnode, path: *CChar, writes: bool, out: borrow mut *mut vnode) -> i32 {
+    var vn = 0 as *mut vnode;
+    var rc = vfs_lookup(start, path, borrow mut vn as *mut *mut vnode);
+    if (rc != 0) {
+        return rc;
+    }
+    let shut0 = writes && vfs_sealed(vn);
+    vnode_settle(borrow mut vn as *mut *mut vnode);
+    rc = if (kindOf(vn) != VNODE_DIR) -ENOTDIR else if (shut0) -EROFS
+        else if (isOurs(vn)) -EINVAL // an overlay on another: its locks would be taken under their own kind
+        else 0;
+    if (rc != 0) {
+        vnode_put(vn);
+        return rc;
+    }
+    out = vn;
+    return 0;
+}
+
+/// The directories that `list` names, topmost first, ":" between them ("\:" is one in a name), into `f.below`.
+/// Safety: `list` is NUL-terminated; the rest as layerAt.
+unsafe fn layersAt(start: *mut vnode, list: *CChar, f: borrow mut Found) -> i32 {
+    let text = kmalloc(strlen(list) + 1, 0) as *mut u8;
+    f.below = kmalloc(LAYERS * 8, 0) as *mut *mut vnode;
+    var rc = if (text.isNull() || f.below.isNull()) -ENOMEM else 0;
+    var i: usize = 0;
+    var end = false;
+    while (rc == 0 && !end) {
+        var n: usize = 0;
+        loop {
+            var c = (list as *u8).add(i).read();
+            end = c == 0;
+            if (end || c == 0x3A) {
+                break;
+            }
+            if (c == 0x5C && (list as *u8).add(i + 1).read() != 0) {
+                i += 1;
+                c = (list as *u8).add(i).read();
+            }
+            text.add(n).write(c);
+            n += 1;
+            i += 1;
+        }
+        i += 1;
+        text.add(n).write(0);
+        var vn = 0 as *mut vnode;
+        rc = if (n == 0 || f.nbelow == LAYERS) -EINVAL else layerAt(start, text as *CChar, false, mut vn);
+        if (rc == 0) {
+            if (f.first.isNull()) {
+                f.first = vn;
+            }
+            f.below.add(f.nbelow).write(vn);
+            f.nbelow += 1;
+        }
+    }
+    kfree(text as *mut void);
+    return rc;
+}
+
+/// Whether the layer's directory `at` is `top` or inside it.
+/// Safety: both are live, of one mount; no lock of a layer held.
+unsafe fn within(at: *mut vnode, top: *mut vnode) -> bool {
+    var d = at;
+    vnode_get(d);
+    var depth: usize = 0;
+    while (d != top && d != Ptr.toBorrow(Ptr.toBorrow(d as *vnode).mnt as *mount).root && depth <= VFS_PATH_MAX) {
+        var next = 0 as *mut vnode;
+        let rc = find1(d, "..\0".ptr as *CChar, 2, mut next);
+        vnode_put(d);
+        if (rc != 0) {
+            return false;
+        }
+        d = next;
+        depth += 1;
+    }
+    vnode_put(d);
+    return d == top;
+}
+
+/// `w` as the work directory of `ov`. What a mount that ended badly has left there goes, unless another overlay works
+/// there at this moment, whose it may be.
+/// Safety: `w` is live and the overlay's from now on; no lock of a layer held.
+unsafe fn workIn(ov: *mut Overlay, w: *mut vnode) -> i32 {
+    let lock = borrow mut WORKING_LOCK as *mut mutex;
+    let all = borrow mut WORKING as *mut list_node;
+    let o = Ptr.toBorrowMut(ov);
+    mutex_lock(lock);
+    var shared = false;
+    var node = List.first(all as *list_node);
+    while (!node.isNull()) {
+        shared = shared || Ptr.toBorrow(containerOf(node, offsetOf<Overlay>(link)) as *Overlay).work == w;
+        node = List.next(all as *list_node, node);
+    }
+    var rc: i32 = 0;
+    if (!shared) {
+        let was = actAs(true);
+        rc = sweep(w);
+        let _ = actAs(was);
+    }
+    o.work = w;
+    List.pushBack(all, borrow mut o.link as *mut list_node);
+    mutex_unlock(lock);
+    return rc;
+}
+
+/// An overlay's root and what it works with, into `mnt`. A work directory of a mount that ended badly may have
+/// something left, which goes.
+/// Safety: as mountOverlay.
+unsafe fn build(mnt: *mut mount, start: *mut vnode, lower: *CChar, upper: *CChar, work: *CChar) -> i32 {
+    let ov = kmalloc(layoutOf<Overlay>().size, KMEM_ZERO) as *mut Overlay;
+    if (ov.isNull()) {
+        return -ENOMEM;
+    }
+    mutex_init(treeLock(ov), "overlay-tree\0".ptr as *CChar);
+    {
+        let m = Ptr.toBorrowMut(mnt);
+        m.fs_priv = ov as *mut void;
+        mutex_init(borrow mut m.rename_lock as *mut mutex, "overlay-rename\0".ptr as *CChar);
+        m.flags = if (upper.isNull()) m.flags | MOUNT_RDONLY else m.flags;
+    }
+    var f = nothing();
+    f.isDir = true;
+    var rc = layersAt(start, lower, mut f);
+    if (rc == 0 && !upper.isNull()) {
+        rc = layerAt(start, upper, true, mut f.upper);
+        f.first = f.upper;
+        var w = 0 as *mut vnode;
+        if (rc == 0) {
+            rc = if (work.isNull()) -EINVAL else layerAt(start, work, true, mut w);
+        }
+        if (rc == 0) {
+            rc = if (Ptr.toBorrow(w as *vnode).mnt != Ptr.toBorrow(f.upper as *vnode).mnt) -EXDEV
+                else if (within(w, f.upper) || within(f.upper, w)) -EINVAL else 0;
+            if (rc == 0) {
+                rc = workIn(ov, w);
+            } else {
+                vnode_put(w);
+            }
+        }
+    }
+    let path = if (rc == 0) kmalloc(1, KMEM_ZERO) as *mut CChar else 0 as *mut CChar;
+    if (rc == 0 && path.isNull()) {
+        rc = -ENOMEM;
+    }
+    if (rc != 0) {
+        letGo(mut f);
+        return rc;
+    }
+    var top = 0 as *mut vnode;
+    rc = wrap(mnt, path, mut f, borrow mut top as *mut *mut vnode);
+    let m = Ptr.toBorrowMut(mnt);
+    m.root = top;
+    return rc;
+}
+
+/// The directories of `lower`, the topmost first, with `upper` over them, shown as one on `target` in the caller's
+/// namespace. What is written goes into `upper`, by way of `work`, an empty directory of the same mount. Without `upper`
+/// (null) it can only be read.
+/// Safety: `start` is null or a directory the caller holds; `startname` null or NUL-terminated; the paths
+/// NUL-terminated; no lock held.
+@export("vfs_overlay_at")
+unsafe fn mountOverlay(
+    start: *mut vnode, startname: *CChar, target: *CChar, lower: *CChar, upper: *CChar, work: *CChar,
+    opts: u32,
+) -> i32 {
+    let r = kmalloc(layoutOf<mount_ns_ref>().size, KMEM_ZERO) as *mut mount_ns_ref;
+    let mnt = vfs_mount_new(borrow mut FS as *mut fs_type);
+    if (r.isNull() || mnt.isNull()) {
+        kfree(r as *mut void);
+        if (!mnt.isNull()) {
+            vfs_mount_undo(mnt);
+        }
+        return -ENOMEM;
+    }
+    var at = 0 as *mut vnode;
+    let name = (r as *mut u8).add(offsetOf<mount_ns_ref>(path)) as *mut CChar;
+    var rc = vfs_lookup_named(start, startname, target, borrow mut at as *mut *mut vnode, name, VFS_PATH_MAX);
+    if (rc == 0 && kindOf(at) != VNODE_DIR) {
+        rc = -ENOTDIR;
+    }
+    if (rc == 0) {
+        let x = Ptr.toBorrowMut(r);
+        x.opts = opts;
+        rc = build(mnt, start, lower, upper, work);
+    }
+    if (rc == 0) {
+        rc = vfs_mount_attach(r, mnt, at, true);
+    }
+    if (rc != 0) {
+        kfree(r as *mut void);
+        drop0(at);
+        vfs_mount_undo(mnt);
+    }
+    return rc;
+}

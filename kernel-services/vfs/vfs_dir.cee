@@ -88,7 +88,10 @@ extern "C" {
     fn vfs_sealed(vn: *mut vnode) -> bool;
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_real(vn: *mut vnode) -> *mut vnode;
+    fn vnode_unbound(vn: *mut vnode) -> *mut vnode;
     fn vnode_settle(vnp: *mut *mut vnode);
+    fn vfs_store_of(vn: *mut vnode) -> *mut mount;
+    fn vfs_lift(vn: *mut vnode, whole: bool) -> i32;
     fn vfs_bind_wrap(mnt: *mut mount, r: *mut vnode, out: *mut *mut vnode) -> i32;
     fn vfs_entry_is_mountpoint(vn: *mut vnode, held1: *mut vnode, held2: *mut vnode) -> bool;
 
@@ -183,7 +186,7 @@ unsafe fn stickyDenies(dir: *mut vnode, entry: *mut vnode) -> bool {
     }
     let c = Ptr.toBorrow(cred_current());
     let admin = (c.privs & PRIV_SYS_ADMIN) == PRIV_SYS_ADMIN && c.euid == 0;
-    return !admin && c.euid != Ptr.toBorrow(entry as *vnode).uid && c.euid != Ptr.toBorrow(dir as *vnode).uid;
+    return !admin && c.euid != Ptr.toBorrow(vnode_real(entry) as *vnode).uid && c.euid != Ptr.toBorrow(dir as *vnode).uid;
 }
 
 /// What is to become of a name in a directory.
@@ -311,11 +314,12 @@ unsafe fn mkdir(start: *mut vnode, path: *CChar, mode: u32) -> i32 {
     mutex_lock(lockOf(parent));
     var existing = 0 as *mut vnode;
     let ops = opsOf(parent);
-    if (dead(parent)) {
-        rc = -ENOENT;
-    } else if (opLookup(parent, name as *CChar, len, borrow mut existing as *mut *mut vnode) == 0) {
+    rc = if (dead(parent)) -ENOENT
+        else opLookup(parent, name as *CChar, len, borrow mut existing as *mut *mut vnode);
+    if (rc == 0) {
         vnode_put(existing);
         rc = -EEXIST;
+    } else if (rc != -ENOENT || dead(parent)) { // whether something is there is not known
     } else if (Ptr.toBorrow(ops).mkdir.isNull()) {
         rc = -ENOTSUP;
     } else {
@@ -486,8 +490,9 @@ unsafe fn isAncestor(anc: *mut vnode, vn: *mut vnode) -> bool {
 
 /// The truncation a regular file's lock is held for: a running program's pages are not the caller's to remove, as
 /// the write and the O_TRUNC open say.
-/// Safety: `vn` is a regular file; no vnode lock held.
-unsafe fn truncateLocked(vn: *mut vnode, size: u64) -> i32 {
+/// Safety: `named` is a regular file, by any name; no vnode lock held.
+unsafe fn truncateLocked(named: *mut vnode, size: u64) -> i32 {
+    let vn = vnode_real(named);
     mutex_lock(lockOf(vn));
     let ops = opsOf(vn);
     // A file backing a VM's memory keeps its pages: the guest holds them (VM0, design.md).
@@ -496,7 +501,7 @@ unsafe fn truncateLocked(vn: *mut vnode, size: u64) -> i32 {
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
     if (rc == 0) {
-        notify_file(vn, NOTIFY_MODIFY);
+        notify_file(vnode_unbound(named), NOTIFY_MODIFY);
     }
     return rc;
 }
@@ -519,7 +524,8 @@ unsafe fn ftruncate(vn: *mut vnode, size: u64) -> i32 {
 /// another writer added meanwhile. As vfs_ftruncate, a descriptor open for writing is the caller's leave.
 /// Safety: `vn` is a regular file's vnode the caller holds; no vnode lock held.
 @export("vfs_grow")
-unsafe fn grow(vn: *mut vnode, size: u64) -> i32 {
+unsafe fn grow(named: *mut vnode, size: u64) -> i32 {
+    let vn = vnode_real(named);
     mutex_lock(lockOf(vn));
     let ops = opsOf(vn);
     let rc = if (Ptr.toBorrow(vn as *vnode).size >= size) 0
@@ -528,7 +534,7 @@ unsafe fn grow(vn: *mut vnode, size: u64) -> i32 {
         else Ptr.toBorrow(ops).truncate(vn, size);
     mutex_unlock(lockOf(vn));
     if (rc == 0) {
-        notify_file(vn, NOTIFY_MODIFY);
+        notify_file(vnode_unbound(named), NOTIFY_MODIFY);
     }
     return rc;
 }
@@ -551,7 +557,10 @@ unsafe fn truncate(start: *mut vnode, path: *CChar, size: u64) -> i32 {
     }
     rc = if (readOnly(vn)) -EROFS else vfs_permission(vn as *vnode, VFS_MAY_WRITE);
     if (rc == 0) {
-        rc = truncateLocked(vnode_real(vn), size);
+        rc = vfs_lift(vn, size != 0);
+    }
+    if (rc == 0) {
+        rc = truncateLocked(vn, size);
     }
     vnode_put(vn);
     return rc;
@@ -692,8 +701,12 @@ unsafe fn renameLocked(
                 VFS_MAY_WRITE,
             ) != 0) {
                 rc = -EACCES; // moving a directory rewrites its ".."
-            } else if (opLookup(ndir, nname, nlen, borrow mut replaced as *mut *mut vnode) == 0) {
-                if (onlyNew) {
+            } else {
+                rc = opLookup(ndir, nname, nlen, borrow mut replaced as *mut *mut vnode);
+                if (rc == -ENOENT) {
+                    rc = 0;
+                } else if (rc != 0) { // whether something is there is not known
+                } else if (onlyNew) {
                     rc = -EEXIST;
                 } else if (replaced == victim) {
                     rc = 0; // same entry: nothing to do
@@ -774,7 +787,7 @@ unsafe fn stat(start: *mut vnode, path: *CChar, st: *mut cosmo_stat) -> i32 {
 /// Safety: `vn` is live; `out` writable.
 @export("vnode_statfs")
 unsafe fn vnodeStatfs(named: *mut vnode, out: *mut vfs_statfs) -> i32 {
-    let mnt = mountOf(vnode_real(named));
+    let mnt = vfs_store_of(named);
     let fs = Ptr.toBorrow(mnt as *mount).fs;
     let _ = memset(out as *mut void, 0, layoutOf<vfs_statfs>().size);
     {
@@ -838,15 +851,15 @@ unsafe fn readlink(start: *mut vnode, path: *CChar, buf: *mut CChar, len: usize)
     if (rc != 0) {
         return rc;
     }
-    vnode_settle(borrow mut vn as *mut *mut vnode);
-    let ops = opsOf(vn);
-    if (kindOf(vn) != VNODE_LNK || Ptr.toBorrow(ops).readlink.isNull()) {
+    let link = vnode_real(vn);
+    let ops = opsOf(link);
+    if (kindOf(link) != VNODE_LNK || Ptr.toBorrow(ops).readlink.isNull()) {
         vnode_put(vn);
         return -EINVAL; // what POSIX says of a name that is not a link
     }
-    mutex_lock(lockOf(vn));
-    rc = Ptr.toBorrow(ops).readlink(vn, buf, len);
-    mutex_unlock(lockOf(vn));
+    mutex_lock(lockOf(link));
+    rc = Ptr.toBorrow(ops).readlink(link, buf, len);
+    mutex_unlock(lockOf(link));
     vnode_put(vn);
     return rc;
 }

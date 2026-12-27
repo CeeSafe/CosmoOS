@@ -71,6 +71,7 @@ extern "C" {
     fn file_put(f: *mut file);
     fn file_flags(f: *file) -> u32;
     fn file_named(f: *mut file) -> *mut vnode;
+    fn file_vnode(f: *mut file) -> *mut vnode;
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
     fn vm_user_map_anon_replace(
@@ -174,7 +175,7 @@ unsafe fn mmapFileCheck(fd: i32, shared: bool, write: bool, exec: bool, out: bor
         kobject_put(obj);
         return -EBADF;
     }
-    let vn = Ptr.toBorrow(f as *file).vn;
+    let vn = file_vnode(f);
     if (Ptr.toBorrow(vn as *vnode).kind != VNODE_REG) {
         file_put(f);
         return -ENODEV;
@@ -212,7 +213,7 @@ struct Request {
 unsafe fn place(r: borrow Request, m: borrow Mapped, base: borrow mut u64) -> i32 {
     let s = space();
     let anon = m.f.isNull();
-    let vn = if (anon) 0 as *mut vnode else Ptr.toBorrow(m.f as *file).vn;
+    let vn = if (anon) 0 as *mut vnode else file_vnode(m.f);
     let mapShared = if (r.shared) VM_MAP_SHARED else 0;
     if ((r.flags & COSMO_MAP_FIXED) != 0) {
         if (!is_page_aligned(r.hint) || !user_range_ok(r.hint, r.len)) {

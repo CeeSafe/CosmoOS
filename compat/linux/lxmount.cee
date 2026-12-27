@@ -122,6 +122,9 @@ extern "C" {
     fn vfs_bind_at(
         start: *mut vnode, startname: *CChar, src: *CChar, dst: *CChar, opts: u32, all: bool,
     ) -> i32;
+    fn vfs_overlay_at(
+        start: *mut vnode, startname: *CChar, target: *CChar, lower: *CChar, upper: *CChar, work: *CChar, opts: u32,
+    ) -> i32;
     fn vfs_mount_move(start: *mut vnode, startname: *CChar, from: *CChar, to: *CChar) -> i32;
     fn vfs_remount_at(start: *mut vnode, path: *CChar, opts: u32) -> i32;
     fn vfs_pivot_root(start: *mut vnode, startname: *CChar, newRoot: *CChar, putOld: *CChar) -> i32;
@@ -179,6 +182,8 @@ unsafe fn past(p: *CChar, n: usize) -> *mut CChar => (p as *u8 as *mut u8).add(n
 fn optsOf(flags: u64) -> u32 =>
     (if ((flags & LX_MS_RDONLY) != 0) MOUNT_RDONLY else 0) | (if ((flags & LX_MS_NOSUID) != 0) MOUNT_NOSUID else 0) |
         (if ((flags & LX_MS_NODEV) != 0) MOUNT_NODEV else 0) | (if ((flags & LX_MS_NOEXEC) != 0) MOUNT_NOEXEC else 0);
+
+const DATA_MAX: usize = 4096; // a mount's options, as on Linux
 
 /// The caller's directory and its name, which a mount's path is resolved from and recorded by.
 struct Here {
@@ -275,10 +280,57 @@ unsafe fn giveOptions(root: *mut vnode, o: borrow TmpfsOptions) -> i32 {
     return rc;
 }
 
+const OVERLAY_KEYS: [StringView; 3] = ["lowerdir=", "upperdir=", "workdir="];
+
+/// mount -t overlay: the directories of its options, one on the other (kernel-services/vfs/overlay.cee). The others say
+/// how Linux is to keep its own marks, and change nothing here. `text` is cut up where its commas are; a backslash
+/// keeps the character after it (a comma, or for lowerdir a colon).
+/// Safety: `tgt` is NUL-terminated; `text` holds `n` bytes and a zero; in a process's thread.
+unsafe fn mountOverlay(tgt: *CChar, text: *mut u8, n: usize, flags: u64, h: borrow Here) -> i32 {
+    var dirs: [*CChar; 3] = [0 as *CChar; 3];
+    var at: usize = 0;
+    while (at < n) {
+        var end = at;
+        while (end < n && text.add(end).read() != ',') {
+            end += if (text.add(end).read() == '\\' && end + 1 < n) 2 else 1;
+        }
+        text.add(end).write(0);
+        for (i in 0..OVERLAY_KEYS.length) {
+            let key = OVERLAY_KEYS[i].bytes();
+            if (end - at > key.length && Slice.fromRaw(text.add(at) as *u8, key.length) == key) {
+                dirs[i] = text.add(at + key.length) as *CChar;
+            }
+        }
+        at = end + 1;
+    }
+    if (dirs[0].isNull() || dirs[1].isNull() != dirs[2].isNull()) {
+        return -EINVAL;
+    }
+    for (i in 1..3) { // each is one path; the list's colons are for whoever takes it apart (overlay.cee)
+        if (!dirs[i].isNull()) {
+            let p = dirs[i] as *u8 as *mut u8;
+            var from: usize = 0;
+            var to: usize = 0;
+            while (p.add(from).read() != 0) {
+                from += if (p.add(from).read() == '\\' && p.add(from + 1).read() != 0) 1 else 0;
+                p.add(to).write(p.add(from).read());
+                from += 1;
+                to += 1;
+            }
+            p.add(to).write(0);
+        }
+    }
+    let name = if (h.dir.isNull()) 0 as *CChar else h.name as *CChar;
+    return vfs_overlay_at(h.dir, name, tgt, dirs[0], dirs[1], dirs[2], optsOf(flags));
+}
+
 /// What a mount(2) of something new mounts: a device by its name in /dev, or a filesystem that has none, whose source
 /// is a label.
 /// Safety: the paths are NUL-terminated; `data` is the options; in a process's thread.
-unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slice<u8>) -> i64 {
+unsafe fn mountNew(src: *CChar, tgt: *CChar, fst: *CChar, flags: u64, data: Slice<u8>, h: borrow Here) -> i64 {
+    if (strcmp(fst, "overlay\0".ptr as *CChar) == 0) {
+        return mountOverlay(tgt, data.ptr as *mut u8, data.length, flags, h) as i64;
+    }
     var device = 0 as *CChar;
     let name = past(src, 5) as *CChar;
     if (strncmp(src, "/dev/\0".ptr as *CChar, 5) == 0 && *Ptr.toBorrow(name as *u8) != 0 &&
@@ -346,7 +398,7 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
     let fresh = !again && spread == 0 && (flags & (LX_MS_BIND | LX_MS_MOVE)) == 0;
     let named = !again && spread == 0; // the source is a path or a label, and not ignored
     // The strings, off this stack: the source and the target, and what a new one needs.
-    let text = kmalloc(3 * VFS_PATH_MAX, 0) as *mut u8;
+    let text = kmalloc(2 * VFS_PATH_MAX + DATA_MAX, 0) as *mut u8;
     if (text.isNull()) {
         return -ENOMEM as i64;
     }
@@ -368,7 +420,7 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
         let n = strncpy_from_user(fst as *mut CChar, arg(a, 2), 16);
         rc = if (n < 0) n else 0;
         if (rc == 0 && arg(a, 4) != 0) {
-            let m = strncpy_from_user(data as *mut CChar, arg(a, 4), VFS_PATH_MAX);
+            let m = strncpy_from_user(data as *mut CChar, arg(a, 4), DATA_MAX);
             rc = if (m < 0) m else 0;
         }
     }
@@ -383,7 +435,7 @@ unsafe fn mountCall(a: *mut syscall_args) -> i64 {
     var out: i64 = 0;
     if (fresh) {
         let opts = Slice.fromRaw(data as *u8, strlen(data as *CChar));
-        out = mountNew(from, to, fst as *CChar, flags, opts);
+        out = mountNew(from, to, fst as *CChar, flags, opts, borrow h);
     } else if (!cred_use(PRIV_MOUNT, "mount\0".ptr as *CChar, to)) {
         out = -EPERM as i64;
     } else if (again) {
