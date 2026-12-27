@@ -41,7 +41,7 @@ What was wanted is that nothing left behind on the disk runs at the next start.
 - `make test-programs`: the services at a signed start, every one of these files changed before another, the ssh server
   started again after its script was replaced, and an `/etc/rc.test` left behind. The last two fail with the first version.
 
-- Whole boots with four CPUs under QEMU: x86-64 234.9 s, ARM64 287.0 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
+- Whole boots with four CPUs under QEMU: x86-64 230.8 s, ARM64 302.0 s, beside CI: on that slower host the time limits of the self-tests and of the boot were doubled. What decides is CI, with the limits in the tree, which this does not change.
 - `make test-programs` on both architectures.
 - The analyser has nothing new to say on either architecture.
 
