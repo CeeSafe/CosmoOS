@@ -1,5 +1,5 @@
-// waketest.cee - the self-test sched-wake-moved: a wake whose thread moved under it (S36;
-// docs/kernel/scheduler/testing.md).
+// waketest.cee - the self-tests sched-wake-moved: a wake whose thread moved under it (S36), and sched-wake-unstarted:
+// a wake of a thread that has not started (S37; docs/kernel/scheduler/testing.md).
 //
 // Two wakers of one thread: a pipe's reader is woken by the writer's close and by its child's exit, each by its own
 // path. The second reads the thread's CPU; before it locks that CPU's queue the first wake lands, the thread is moved,
@@ -31,6 +31,14 @@ extern "C" {
         priority: i32,
         affinity: u64,
     ) -> *mut thread;
+    fn thread_prepare(
+        entry: extern "C" fn(*mut void),
+        arg: *mut void,
+        name: *CChar,
+        priority: i32,
+        flags: u32,
+    ) -> *mut thread;
+    fn sched_enqueue_new(t: *mut thread);
     fn thread_set_affinity(t: *mut thread, affinity: u64);
     fn thread_pin_self() -> u64;
     fn thread_set_affinity_self(affinity: u64);
@@ -344,4 +352,38 @@ unsafe fn wakeMoved(reason: *mut *CChar) -> bool {
     let ok = pinned(reason);
     thread_set_affinity_self(saved);
     return ok;
+}
+
+/// Set by the thread of sched-wake-unstarted.
+static STARTED: AtomicU32 = AtomicU32.constant(0);
+
+@callback
+fn startedMain(arg: *mut void) {
+    STARTED.storeWith(1, StoreOrdering.Release);
+}
+
+/// A thread is among its process's before it is on a CPU's queue, so a signal to the process, or its group's end, can
+/// wake it there: that does nothing, and what the thread does at its start is the same.
+/// Safety: the runner's `reason`.
+@export("selftest_sched_wake_unstarted")
+unsafe fn wakeUnstarted(reason: *mut *CChar) -> bool {
+    STARTED.storeWith(0, StoreOrdering.Relaxed);
+    let t = thread_prepare(
+        startedMain, 0 as *mut void, "wake-unstarted\0".ptr as *CChar, SCHED_PRIO_DEFAULT, 0,
+    );
+    if (t.isNull()) {
+        return failed(reason, "could not make the thread\0");
+    }
+    let woke = sched_wake(t);
+    let cpu = Ptr.toBorrow(t as *thread).cpu;
+    sched_enqueue_new(t);
+    let _ = thread_join(t);
+    if (woke || cpu >= 0) {
+        return failed(reason, "a wake put a thread on a queue that had not started\0");
+    }
+    if (STARTED.loadWith(LoadOrdering.Acquire) != 1) {
+        return failed(reason, "the thread did not run after it\0");
+    }
+    KernelLog.write(LogLevel.Info, "selftest: sched-wake-unstarted: a wake before its start left the thread alone, and it ran");
+    return true;
 }
