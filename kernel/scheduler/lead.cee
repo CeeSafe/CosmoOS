@@ -1,0 +1,32 @@
+// lead.cee - Where a new thread begins at the fair level (docs/kernel/scheduler/design.md, "Placement"), in CeeSafe:
+// as far on as its creator, so that a chain of threads that each start the next has one thread's share of the CPU.
+
+@header(
+    "kernel/sched.h",
+    "kernel/thread.h",
+)
+extern "C" {
+    struct thread {
+        vruntime: u64;
+    }
+    struct runqueue {
+        current: *mut thread;
+        fair_min: u64;
+    }
+    struct sched_policy {
+        charge: @effects() extern "C" fn(*mut runqueue, *mut thread, u64);
+    }
+    static sched_policy_rr: sched_policy;
+}
+
+/// How far the queue's running thread is ahead of the queue's minimum, in virtual time, with what it has run up to
+/// `nowNs`: a thread that it starts begins as far ahead of the queue it goes to. 0 for one that is behind, whose short
+/// lead over the others (FAIR_WAKE_BONUS_NS) is its own.
+/// Safety: `rq` is a run queue whose lock the caller holds, and it has a running thread.
+@export("sched_lead")
+@context(atomic)
+unsafe fn lead(rq: *mut runqueue, nowNs: u64) -> u64 {
+    let creator = Ptr.toBorrow(rq as *runqueue).current;
+    sched_policy_rr.charge(rq, creator, nowNs);
+    return Ptr.toBorrow(creator as *thread).vruntime.saturatingSub(Ptr.toBorrow(rq as *runqueue).fair_min);
+}

@@ -335,6 +335,13 @@ jobs:
         if: matrix.part == 'boots'
         run: make ARCH=${{ matrix.arch }} BUILD=debug test-smp2
 
+      # With one, no other CPU runs what a busy thread keeps waiting: a
+      # chain of forks held up everything else there, and no boot above
+      # could show it (docs/audit/2026-12-27-fork-share-report.md).
+      - name: Boot test with one CPU (debug)
+        if: matrix.part == 'stress'
+        run: make ARCH=${{ matrix.arch }} BUILD=debug test-smp1
+
       # The same suite with a migrator in the tick moving ready threads
       # between CPUs for no reason (docs/kernel/scheduler/design.md,
       # "Migration"): every concurrency test, with threads moving under it.

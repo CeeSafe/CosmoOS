@@ -486,3 +486,12 @@ assertion stood there, so a signal to a process that was being forked could
 stop the kernel (found 2026-12-27). Check: `sched-wake-unstarted`
 (`kernel/scheduler/waketest.cee`); `tools/unstarted-wake-probe.py`.
 
+**S38. A new thread has no lead over the one that started it.** At the
+fair level it begins at its creator's virtual time (`sched_lead`), so
+threads that each start the next go forward in it as one thread does, and
+a ready thread that they have passed runs. Without that, S35's "none
+starves" does not hold: each new thread began 5 ms before the queue's
+minimum, ran for less than that, and left its place to the next. Check:
+`sched-chain` (`kernel/scheduler/waketest.cee`), `lxcgroup` in `make
+test-smp1`; `tools/fork-chain-probe.py`.
+
