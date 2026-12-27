@@ -345,7 +345,8 @@ only when its quoted four-tuple belongs to a **connected** socket of this
 host's: an unconnected socket has no flow for a message to be about, and
 admitting one would let anything on the path kill a socket by quoting a
 plausible port (RFC 5927 — the bar N16 sets for a reset and N18 for a
-path-MTU message). Check: `net-sockerr-udp` (`ECONNREFUSED` and
+path-MTU message). A TCP connection takes one only while it is being opened,
+and only by the number of its SYN (`test_tcp`, "tcp unreachable"). Check: `net-sockerr-udp` (`ECONNREFUSED` and
 `EHOSTUNREACH` arrive, each delivered exactly once through `ksock_error`,
 `COSMO_IO_ERROR` raised and then cleared), `net-sockerr-spoof` (six messages differing from the
 delivering one in a single field of the quoted four-tuple change

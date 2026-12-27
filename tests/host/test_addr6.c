@@ -140,6 +140,12 @@ void tcp_input(struct netif *nif, struct mbuf *m, const struct ipv4_hdr *ip4, co
 {
     udp_input(nif, m, ip4, ip6);
 }
+bool tcp_error_notify(uint32_t net, const struct netaddr *l, const struct netaddr *r, uint32_t s, int e);
+bool tcp_error_notify(uint32_t net, const struct netaddr *l, const struct netaddr *r, uint32_t s, int e)
+{
+    (void)net; (void)l; (void)r; (void)s; (void)e;
+    return false;
+}
 bool tcp_pmtu_notify(uint32_t net, const struct netaddr *l, const struct netaddr *r, uint32_t s, uint16_t m)
 {
     EXPECT(net == 0);

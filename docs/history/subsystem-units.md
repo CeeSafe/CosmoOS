@@ -5465,3 +5465,12 @@ See the [history index](README.md).
   - The write-back of a file that is nearly all hole looks up its pages in the cache's table.
   - `lxfuzz` and `tools/call-fuzz-probe.py`; `lxmsg` `room`; `sparse_sync` in `test_pagecache.c`.
   - Backlog SEC-27, VFS-23 and part of TEST-9. Report: `docs/audit/2026-12-27-call-fuzz-report.md`.
+- **Nobody at that address** (2026-12-25, `no-neighbour`):
+  - ARP and ND tell the sender of what waited for a neighbour that never
+    answered: host unreachable, as a router says it.
+  - `tcp_error_notify`: an ICMP error that quotes the SYN ends a connection
+    that is being opened.
+  - A router's ICMP errors carry the router's address; none answers an ICMP
+    error or a later fragment.
+  - Backlog NET-37 closed.
+  - Report: `docs/audit/2026-12-25-no-neighbour-report.md`.

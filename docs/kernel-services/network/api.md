@@ -338,7 +338,8 @@ reachable entry (else the oldest incomplete one) is evicted with its
 pending packet. Broadcast destinations
 resolve to `ff:ff:ff:ff:ff:ff` at once. Reachable entries age out after 20 minutes;
 incomplete ones retry every second and give up after 3 requests
-(pending packet freed, `timeouts` counted). **`arp_input`** (worker)
+(the pending packet's sender told by `icmp_send_unreach`, the packet freed,
+`timeouts` counted). **`arp_input`** (worker)
 answers requests for our address and records the asker (without
 evicting: a full table learns nothing), completes an incomplete entry
 from a reply addressed to us and transmits its pending packet, and
@@ -416,8 +417,10 @@ and dropped.
 unreachable with `code` quoting the original IP header (options
 included; `iph` must point at the whole received header, which
 `ipv4_input` copies out before dispatching) and what follows it, up to 548 bytes
-(RFC 1812); `orig` is **borrowed**. Not sent for broadcast/multicast or beyond
-the rate limit. **`bool icmp_ratelimit_allow(void)`**
+(RFC 1812); `orig` is **borrowed**. Not sent for broadcast/multicast, a later
+fragment or an ICMP error, or beyond the rate limit. Its source is the packet's
+destination for protocol and port unreachable, and this host's address towards
+the sender for the errors of a router. **`bool icmp_ratelimit_allow(void)`**
 One token from the host-wide ICMP bucket (`ICMP_RATE_PER_SEC` 100 per
 second, shared by unreachables and v4/v6 echo replies); a refusal
 counts `icmp_ratelimited`. **`uint32_t ipv4_path_mtu(dst)`** The
@@ -433,8 +436,8 @@ observer `fn(src, id, seq)` for incoming echo replies (tests);
 
 **`void icmpv6_input(nif, m, ip6)`** Worker only: checksum (mandatory),
 echo request/reply, NS/NA (hop limit must be 255) to `nd_input_ns` /
-`nd_input_na`, errors about this host's own packets to `udp_error_notify` or,
-for packet too big, `tcp_pmtu_notify` and the path MTU cache. In CeeSafe only
+`nd_input_na`, errors about this host's own packets to `udp_error_notify`,
+`tcp_error_notify` or, for packet too big, `tcp_pmtu_notify` and the path MTU cache. In CeeSafe only
 (`icmp6.cee`): `icmpv6_send_error(nif, orig, kind, code, last)` tells the
 sender of `orig`, which stays the caller's, and `ipv6_pmtu_learnt(dst)` is the
 cache's word on a destination, 0 for none.
@@ -685,6 +688,11 @@ whose path MSS is above `mtu - 40` (`- 60` for IPv6), lowers
 `path_mss` and `mss` (floor 256), counts `pmtu_updates`, retransmits
 from `snd_una` at the new size and returns true (the caller then records
 the path MTU). Anything else is ignored and false.
+
+**`bool tcp_error_notify(net, local, remote, seq, err)`** Worker only, from
+`icmp_input` and `icmpv6_input`: ends a connection in SYN_SENT whose SYN is
+the quoted `seq` with `err`, which `connect` returns. Anything else is ignored
+and false.
 
 **`void tcp_set_keepalive(idle_ns, intvl_ns, cnt)`, `void
 tcp_set_fin_wait2(ns)`** Test hooks for the global keepalive parameters

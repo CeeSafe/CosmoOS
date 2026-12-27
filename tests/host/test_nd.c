@@ -143,6 +143,16 @@ int ether_output(struct netif *nif, struct mbuf *m, const uint8_t *dst, uint16_t
     return 0;
 }
 
+/* As test_arp.c's: whose packet waited for a neighbour that never answered. */
+static struct { const struct netif *nif; const struct mbuf *orig; unsigned n; } g_told;
+
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last);
+void icmpv6_send_error(struct netif *nif, struct mbuf *orig, uint8_t kind, uint8_t code, uint32_t last)
+{
+    EXPECT(kind == 1 && code == 3 && last == 0);
+    g_told.nif = nif, g_told.orig = orig, g_told.n++;
+}
+
 static long g_refs[NIFS];
 
 void kobject_get(struct kobject *obj) { g_refs[nif_index(container_of(obj, struct netif, obj))]++; }
@@ -455,8 +465,43 @@ static void nd_bench(void)
            ask[4]);
 }
 
+/* Nobody answers: as test_arp.c's. */
+static void test_nobody(void)
+{
+    g_rng = SEED;
+    setup();
+    g_benching = true;
+    struct netif *nif = &g_nifs[1];
+    uint8_t mac[ETH_ALEN];
+    long live = g_live;
+    struct in6_addr ip = g_pool[0];
+    ip.s6_addr[15] ^= 0xa5;
+    for (unsigned waiting = 0; waiting < 3; waiting++) {
+        g_told.n = 0;
+        EXPECT(nd_resolve(nif, &ip, mac, NULL) == -EINPROGRESS);
+        struct mbuf *last = NULL;
+        for (unsigned i = 0; i < waiting; i++) {
+            last = packet();
+            EXPECT(nd_resolve(nif, &ip, mac, last) == -EINPROGRESS);
+        }
+        if (waiting == 2)
+            last->nextpkt = packet();
+        for (unsigned s = 0; s < 3; s++) {
+            EXPECT(g_told.n == 0);
+            g_now += 1000000000ull;
+            nd_age(g_now);
+        }
+        EXPECT(g_told.n == (waiting != 0) && g_live == live);
+        EXPECT(waiting == 0 || (g_told.orig == last && g_told.nif == nif));
+    }
+    for (unsigned n = 0; n < NIFS; n++)
+        EXPECT(g_refs[n] == 0);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "nd digest", test_digest },
+    { "nd nobody", test_nobody },
 };
 
 int main(void)

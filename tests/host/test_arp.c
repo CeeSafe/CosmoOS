@@ -152,6 +152,15 @@ void addr6_age(uint64_t now_ns);
 void addr6_age(uint64_t now_ns) { (void)now_ns; }
 void tapsvc_dns_age(uint64_t now_ns) { note(9, now_ns); }
 
+/* Whose packet waited for a neighbour that never answered: told, and the packet still the caller's. Not in the digest. */
+static struct { const struct mbuf *orig; uint32_t len; unsigned n; } g_told;
+
+void icmp_send_unreach(struct mbuf *orig, const struct ipv4_hdr *iph, uint8_t code)
+{
+    EXPECT(code == ICMP_UNREACH_HOST && (const uint8_t *)iph == orig->data);
+    g_told.orig = orig, g_told.len = orig->pkt.len, g_told.n++;
+}
+
 static long g_refs[NIFS];
 
 void kobject_get(struct kobject *obj) { g_refs[nif_index(container_of(obj, struct netif, obj))]++; }
@@ -533,9 +542,44 @@ static void test_set(void)
     g_benching = false;
 }
 
+/* Nobody answers: after three requests a second apart the sender of what waited is told, once; and only of the last
+ * datagram, which is all that waits. With nothing waiting nobody is. */
+static void test_nobody(void)
+{
+    g_rng = SEED;
+    setup();
+    g_benching = true;
+    struct netif *nif = &g_nifs[0];
+    uint8_t mac[ETH_ALEN];
+    long live = g_live;
+    const uint32_t ip = htonl(0x0a0000c8u);
+    for (unsigned waiting = 0; waiting < 3; waiting++) {
+        g_told.n = 0;
+        EXPECT(arp_resolve(nif, ip, mac, NULL) == -EINPROGRESS);
+        struct mbuf *last = NULL;
+        for (unsigned i = 0; i < waiting; i++) {
+            last = packet();
+            EXPECT(arp_resolve(nif, ip, mac, last) == -EINPROGRESS);
+        }
+        if (waiting == 2)   /* in two fragments */
+            last->nextpkt = packet();
+        for (unsigned s = 0; s < 3; s++) {
+            EXPECT(g_told.n == 0);
+            g_now += 1000000000ull;
+            arp_age(g_now);
+        }
+        EXPECT(g_told.n == (waiting != 0) && g_live == live);
+        EXPECT(waiting == 0 || (g_told.orig == last && g_told.len == 20));
+    }
+    for (unsigned n = 0; n < NIFS; n++)
+        EXPECT(g_refs[n] == 0);
+    g_benching = false;
+}
+
 static const struct host_test tests[] = {
     { "arp digest", test_digest },
     { "arp set", test_set },
+    { "arp nobody", test_nobody },
 };
 
 int main(void)
