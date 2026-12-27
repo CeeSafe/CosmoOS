@@ -66,9 +66,14 @@ struct Net {
     id: AtomicU32;   // 0: the place is free
     refs: AtomicU32;
     next: AtomicU32; // the number that the place gets next
+    pings: AtomicU64; // the groups that may open a ping socket: the first, and the last above it
 }
 
-static NETS: [Net; 128] = [Net { id: AtomicU32.constant(0), refs: AtomicU32.constant(0), next: AtomicU32.constant(0) }; 128];
+/// Linux's default, 1 to 0: nobody.
+const NO_PINGS: u64 = 1;
+
+static NETS: [Net; 128] = [Net { id: AtomicU32.constant(0), refs: AtomicU32.constant(0), next: AtomicU32.constant(0),
+    pings: AtomicU64.constant(NO_PINGS) }; 128];
 static mut LOCK: spinlock_t = spinlock_t {};
 static mut ENDS: waitqueue = waitqueue {};
 static mut ENDS_WAIT: wait_entry = wait_entry {};
@@ -171,6 +176,15 @@ unsafe fn enter(net: u32) -> u32 {
     return was;
 }
 
+/// The groups whose members may open a ping socket in the caller's network (net.ipv4.ping_group_range).
+/// Safety: thread context.
+@export("netns_pings")
+unsafe fn pings() -> u64 => NETS[(here() & PLACE) as usize].pings.load();
+
+/// Safety: thread context.
+@export("netns_set_pings")
+unsafe fn setPings(range: u64) { NETS[(here() & PLACE) as usize].pings.store(range); }
+
 /// A new network with a loopback that is down, as on Linux: 0 and the caller's reference on it in `out`, or -ENOSPC or
 /// -ENOMEM.
 /// Safety: thread context; `out` is writable.
@@ -195,6 +209,7 @@ unsafe fn make(out: *mut u32) -> i32 {
             let n = borrow NETS[i as usize];
             id = (n.next.fetchAdd(MAX).wrappingAdd(MAX) & ~PLACE) | i;
             n.refs.store(1);
+            n.pings.store(NO_PINGS);
             n.id.store(id);
         }
     }

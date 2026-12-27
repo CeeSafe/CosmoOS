@@ -13,6 +13,7 @@
  *   share   one port held by several sockets, and by a server that starts
  *           again while its old connections live
  *   marks   IP_TTL, IP_TOS and IPv6's two, seen in what arrives
+ *   pings   a ping socket (SOCK_DGRAM of ICMP): who may have one, and its answers
  *   queue   SO_RCVBUF and SO_SNDBUF of a datagram socket
  */
 
@@ -589,6 +590,77 @@ static void marks(void)
     sc1(LX_close, six);
 }
 
+/* net.ipv4.ping_group_range, set; what the write answers. */
+static long groups(const char *say)
+{
+    long fd = sc4(LX_openat, -100, "/proc/sys/net/ipv4/ping_group_range", 1, 0), n = 0;
+    while (say[n])
+        n++;
+    long rc = fd < 0 ? fd : sc3(LX_write, fd, say, n);
+    if (fd >= 0)
+        sc1(LX_close, fd);
+    return rc;
+}
+
+static uint16_t port_of(int s)
+{
+    struct inet at = { 0 };
+    uint32_t len = sizeof(at);
+    CHECK(sc3(NR_getsockname, s, &at, &len) == 0);
+    return at.port;
+}
+
+/* One echo from `s` to `to`, and its answer: the socket's own identifier, whatever the message had, and the rest as sent. */
+static int echoed(int s, const void *to, uint32_t tolen, uint8_t ask, uint8_t answer, uint8_t tag)
+{
+    uint8_t out[12] = { ask, 0, 0x55, 0x55, 0xde, 0xad, 0, tag, 'p', 'i', 'n', tag }, in[32];
+    uint16_t port = port_of(s);
+    if (sc6(LX_sendto, s, out, 12, 0, to, tolen) != 12 || take(s, (char *)in, sizeof(in), 0) != 12)
+        return 0;
+    return in[0] == answer && in[1] == 0 && same((char *)in + 4, (char *)&port, 2) && same((char *)in + 6, (char *)out + 6, 6);
+}
+
+static void pings(void)
+{
+    struct inet lo = { .family = INET, .addr = 0x0100007f }, own = lo;
+    char was[32] = { 0 }, now[32] = { 0 }, b[32];
+    long fd = sc4(LX_openat, -100, "/proc/sys/net/ipv4/ping_group_range", 0, 0);
+    CHECK(fd >= 0 && sc3(LX_read, fd, was, 31) > 3);
+    sc1(LX_close, fd);
+    /* Nobody at all, root neither. */
+    CHECK(groups("1 0\n") == 4 && sc3(LX_socket, INET, DGRAM, IPPROTO_ICMP) == -E_ACCES);
+    CHECK(groups("7") == -E_INVAL && groups("a b") == -E_INVAL && groups("0 99999999999") == -E_INVAL);
+    CHECK(groups("0\t5\n") == 4);
+    fd = sc4(LX_openat, -100, "/proc/sys/net/ipv4/ping_group_range", 0, 0);
+    CHECK(sc3(LX_read, fd, now, 31) == 4 && same(now, "0\t5\n", 4));
+    sc1(LX_close, fd);
+    int s = (int)sc3(LX_socket, INET, DGRAM, IPPROTO_ICMP), o = (int)sc3(LX_socket, INET, DGRAM, IPPROTO_ICMP), kind = 0;
+    uint32_t len = 4;
+    CHECK(s >= 0 && o >= 0 && limit(s, SO_RCVTIMEO, 2000) == 0 && limit(o, SO_RCVTIMEO, 50) == 0);
+    CHECK(sc5(LX_getsockopt, s, SOL_SOCKET, 3 /* SO_TYPE */, &kind, &len) == 0 && kind == DGRAM);
+    /* An identifier that is asked for, and one that is taken. */
+    own.port = 0x3412;
+    CHECK(sc3(LX_bind, s, &own, sizeof(own)) == 0 && port_of(s) == 0x3412);
+    CHECK(sc3(LX_bind, o, &own, sizeof(own)) == -E_ADDRINUSE);
+    CHECK(echoed(s, &lo, sizeof(lo), 8, 0, 1) && echoed(s, &lo, sizeof(lo), 8, 0, 2));
+    CHECK(take(o, b, sizeof(b), 0) == -E_AGAIN);                       /* not the other's */
+    CHECK(sc3(LX_connect, s, &lo, sizeof(lo)) == 0 && echoed(s, 0, 0, 8, 0, 3));
+    /* Nothing but an echo request, and a whole one. */
+    char odd[8] = { 13 }, reply[8] = { 0 }, code[8] = { 8, 1 }, small[4] = { 8 };
+    CHECK(put(s, odd, 8, 0) == -E_INVAL && put(s, reply, 8, 0) == -E_INVAL);
+    CHECK(put(s, code, 8, 0) == -E_INVAL && put(s, small, 4, 0) == -E_INVAL);
+    sc1(LX_close, s);
+    sc1(LX_close, o);
+    struct inet6 lo6 = { .family = INET6, .addr = { [15] = 1 } };
+    int six = (int)sc3(LX_socket, INET6, DGRAM, 58);
+    if (six != -97) {
+        CHECK(six >= 0 && limit(six, SO_RCVTIMEO, 2000) == 0);
+        CHECK(sc3(LX_connect, six, &lo6, sizeof(lo6)) == 0 && echoed(six, &lo6, sizeof(lo6), 128, 129, 4));
+        sc1(LX_close, six);
+    }
+    CHECK(groups(was) > 0);
+}
+
 /* `n` datagrams of a byte that all have room: each comes, however late the kernel gets to it. */
 static void all(int p[2], int n)
 {
@@ -666,6 +738,7 @@ int main(int argc, char **argv)
         part("both", both);
     part("share", share);
     part("marks", marks);
+    part("pings", pings);
     part("queue", queue);
     lx_puts(g_failed ? "lxmsg: FAIL\n" : "lxmsg: ok\n");
     return g_failed;

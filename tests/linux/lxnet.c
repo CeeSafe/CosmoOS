@@ -9,6 +9,8 @@
  *   moves    what an interface is called and where it goes: up in the same message, by which name, and which stay
  *   leaves   what a program sent last arrives though its network has nobody left; a zombie has no network
  *   wall     a firewall of its own: what it refuses, another does not
+ *   settings an interface's own under /proc/sys: which senders it believes (rp_filter), and what cannot be written
+ *   ping     sockets for pings without the right to raw ones, for the groups that a network's setting names
  *   refused  what is no network, a name twice, and who may not
  */
 
@@ -604,7 +606,7 @@ static void bridged(void)
     sc3(LX_write, g_pair[0].tell[1], "x", 1);   /* it answers from here on, and says nothing more */
     next(&g_pair[1]);
     next(&g_pair[1]);
-    CHECK(pings(IP(10, 77, 1, 2), 4));
+    CHECK(pings(IP(10, 77, 1, 2), 4) && echoes(IP(10, 77, 1, 2), 7074, 4));
 }
 
 static void out(void)
@@ -768,6 +770,107 @@ static void wall(void)
     end(pid);
 }
 
+static char g_said[64];
+static const char *get(const char *path)
+{
+    long fd = sc4(LX_openat, AT, path, 0, 0), n = fd < 0 ? fd : sc3(LX_read, fd, g_said, 63);
+    if (fd >= 0)
+        sc1(LX_close, fd);
+    g_said[n < 0 ? 0 : n] = 0;
+    return n < 0 ? "?" : g_said;
+}
+
+/* Sends from an address of its own, and from one that nobody told the machine of. */
+static int stranger(void)
+{
+    CHECK(address("eth0", IP(10, 79, 0, 2), 24) == 0 && up("eth0") == 0);
+    CHECK(pair("own0", "own1", 0) == 0 && address("own0", IP(10, 79, 9, 9), 32) == 0 && up("own0") == 0 && up("own1") == 0);
+    struct sockaddr_in4 to = { INET, PORT(7081), IP(10, 79, 0, 1), { 0 } };
+    long known = bound(DGRAM, IP(10, 79, 0, 2), 7082), strange = bound(DGRAM, IP(10, 79, 9, 9), 7083);
+    CHECK(known >= 0 && strange >= 0);
+    for (int i = 0; i < 5; i++) {
+        turn();
+        sc6(LX_sendto, strange, "s", 1, 0, &to, 16);
+        sc6(LX_sendto, known, "k", 1, 0, &to, 16);
+    }
+    turn();
+    return 0;
+}
+
+/* What comes in on `s` in one turn of `b`: 1 for the stranger's, 2 for the other's. */
+static int heard(struct box *b, long s)
+{
+    int got = 0;
+    char c;
+    next(b);   /* it has sent */
+    while (ready(s, got & 2 ? 100 : 2000) && sc6(LX_recvfrom, s, &c, 1, 0x40, 0, 0) == 1)
+        got |= c == 's' ? 1 : 2;
+    return got;
+}
+
+static void settings(void)
+{
+#define CONF "/proc/sys/net/ipv4/conf/"
+    struct box b = box(stranger);
+    CHECK(pair("lxr0", "eth0", b.pid) == 0 && address("lxr0", IP(10, 79, 0, 1), 24) == 0 && up("lxr0") == 0);
+    long s = bound(DGRAM, IP(10, 79, 0, 1), 7081);
+    CHECK(s >= 0 && same(get(CONF "lxr0/rp_filter"), "0\n") && same(get(CONF "all/rp_filter"), "0\n"));
+    next(&b);
+    heard(&b, s);   /* one of the first two is lost while the machine's address is asked for */
+    CHECK(heard(&b, s) == 3);
+    CHECK(put(CONF "lxr0/rp_filter", "1\n") == 2 && same(get(CONF "lxr0/rp_filter"), "1\n"));   /* the way back is another */
+    CHECK(heard(&b, s) == 2);
+    CHECK(put(CONF "lxr0/rp_filter", "2") == 1 && heard(&b, s) == 3);   /* any way back will do: the default one */
+    CHECK(put(CONF "lxr0/rp_filter", "3") == -E_INVAL && put(CONF "lxr0/rp_filter", "x") == -E_INVAL);
+    CHECK(put(CONF "lxr0/arp_notify", "1") == 1 && same(get(CONF "lxr0/arp_notify"), "1\n"));
+    CHECK(same(get(CONF "lxr0/forwarding"), "0\n") && put(CONF "lxr0/forwarding", "1") == -E_INVAL);
+    CHECK(same(get(CONF "default/arp_notify"), "0\n") && same(get(CONF "lo/rp_filter"), "0\n"));
+    CHECK(same(get(CONF "lxr1/rp_filter"), "?") && put(CONF "lxr0/rp_filter", "0") == 1 && heard(&b, s) == 3);
+    CHECK(over(&b));
+    sc1(LX_close, s);
+    for (int i = 0; i < 40 && index_of("lxr0", 0); i++)
+        nap(50);
+    CHECK(same(get(CONF "lxr0/rp_filter"), "?"));
+}
+
+/* A ping socket of `kind` (SOCK_DGRAM, IPPROTO_ICMP) asks `ip`: the answer comes without an IP header, with the number
+ * that the socket has, whatever the program wrote there, and to nobody else. */
+static int asks_by(long s, long other, uint32_t ip)
+{
+    struct sockaddr_in4 a = { INET, 0, ip, { 0 } }, me;
+    uint32_t n = 16;
+    uint8_t ask[12] = { 8, 0, 0, 0, 0xff, 0xff, 0, 3, 'a', 'b', 'c', 'd' }, got[64];
+    if (sc6(LX_sendto, s, ask, 12, 0, &a, 16) != 12 || !ready(s, 3000))
+        return 0;
+    long r = sc6(LX_recvfrom, s, got, sizeof(got), 0x40, 0, 0);
+    CHECK(sc3(LX_getsockname, s, &me, &n) == 0 && me.port != 0);
+    CHECK(r == 12 && got[0] == 0 && *(uint16_t *)(void *)(got + 4) == me.port && got[7] == 3 && got[11] == 'd');
+    CHECK(!ready(other, 50));
+    return r == 12;
+}
+
+static int pinger(void)
+{
+#define GROUPS "/proc/sys/net/ipv4/ping_group_range"
+    CHECK(up("lo") == 0 && same(get(GROUPS), "1\t0\n") && sc3(LX_socket, INET, DGRAM, ICMP) == -13);
+    CHECK(put(GROUPS, "5") == -E_INVAL && put(GROUPS, "0 99999999999") == -E_INVAL && put(GROUPS, "0 -1") == -E_INVAL);
+    CHECK(put(GROUPS, "1000 1001\n") == 10 && same(get(GROUPS), "1000\t1001\n") && sc3(LX_socket, INET, DGRAM, ICMP) == -13);
+    CHECK(sc3(LX_setresgid, 1001, 1001, 1001) == 0 && sc3(LX_setresuid, 1000, 1000, 1000) == 0);
+    long s = sc3(LX_socket, INET, DGRAM, ICMP), other = sc3(LX_socket, INET, DGRAM, ICMP);
+    CHECK(s >= 0 && other >= 0 && sc3(LX_socket, INET, RAW, ICMP) == -E_PERM);
+    CHECK(asks_by(s, other, LOOPBACK) && asks_by(other, s, LOOPBACK));
+    uint8_t answer[8] = { 0 };   /* only questions can be sent */
+    struct sockaddr_in4 a = { INET, 0, LOOPBACK, { 0 } };
+    CHECK(sc6(LX_sendto, s, answer, 8, 0, &a, 16) == -E_INVAL && put(GROUPS, "0 0") < 0);
+    return 0;
+}
+
+static void ping(void)
+{
+    struct box b = box(pinger);
+    CHECK(over(&b) && same(get(GROUPS), "1\t0\n")); /* each network's own */
+}
+
 static int nobody(long fd)
 {
     CHECK(sc3(LX_setresuid, 1000, 1000, 1000) == 0);
@@ -805,6 +908,8 @@ int main(int argc, char **argv)
     part("moves", moves);
     part("leaves", leaves);
     part("wall", wall);
+    part("settings", settings);
+    part("ping", ping);
     part("refused", refused);
     lx_puts(g_failed ? "lxnet: FAIL\n" : "lxnet: ok\n");
     return g_failed;

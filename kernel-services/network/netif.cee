@@ -208,6 +208,7 @@ extern "C" {
 }
 
 extern "C" {
+    fn arp_announce(nif: *mut netif);
     /// icmp6.cee's twin of ipv4_pmtu_flush.
     fn ipv6_pmtu_flush();
     /// addr6.cee: whether an address is one of its; an interface that comes up, and one that is down or gone, whose
@@ -239,6 +240,7 @@ const NETIF_LOOPBACK: u32 = 2;
 const NETIF_GONE: u32 = 8;
 const NETIF_NODEFAULT: u32 = 16;
 const NETIF_FORWARD: u32 = 32;
+const NETIF_ARP_NOTIFY: u32 = 0x800;
 const NETIF_MASQUERADE: u32 = 64;
 const NETIF_AUTOCONF: u32 = 128;
 const NETIF_MANY: u32 = 256;
@@ -958,10 +960,87 @@ unsafe fn isNamed(name: borrow [u8; 16], s: *CChar) -> bool => strcmp(name as *[
 @export("netif_find")
 unsafe fn find(name: *CChar) -> *mut netif => findWhere(netns_here(), (n) => isNamed(n.name, name));
 
+/// The number a program sees. Each network has one loopback, and to programs it is 1 in every one, as on Linux; inside,
+/// every interface has a number of its own, the first network's loopback the first.
+fn shownIndex(n: borrow netif) -> u32 =>
+    if ((n.flags.loadWith(LoadOrdering.Relaxed) & NETIF_LOOPBACK) != 0) 1 else n.index;
+
+/// Whether `n` is interface `index` of its network, by either number.
+fn isIndex(n: borrow netif, index: u32) -> bool => n.index == index || (index == 1 && shownIndex(n) == 1);
+
+/// The flags of interface `index` of network `net`, as they are now; 0 for none.
+/// Safety: the registry's lock is taken here.
+@export("netif_flags_of")
+unsafe fn flagsOfIndex(net: u32, index: u32) -> u32 {
+    var found: u32 = 0;
+    anyWhere(net, (n) => {
+        found = if (isIndex(n, index)) n.flags.loadWith(LoadOrdering.Relaxed) else 0;
+        return isIndex(n, index);
+    });
+    return found;
+}
+
+/// The lowest number that programs see in network `net` and that is not below `from`; 0 for none.
+/// Safety: the registry's lock is taken here.
+@export("netif_index_next")
+unsafe fn indexNext(net: u32, from: u32) -> u32 {
+    var best: u32 = 0;
+    anyWhere(net, (n) => {
+        let i = shownIndex(n);
+        if (i >= from && (best == 0 || i < best)) {
+            best = i;
+        }
+        return false;
+    });
+    return best;
+}
+
+/// The name of interface `index` into `out`, which holds 16 bytes.
+/// Safety: the registry's lock is taken here.
+@export("netif_name_of")
+unsafe fn nameOfIndex(net: u32, index: u32, out: *mut CChar) -> bool => anyWhere(net, (n) => {
+    if (isIndex(n, index)) {
+        SliceMut.fromRaw(out as *mut u8, 16).copyFrom(n.name[..]);
+    }
+    return isIndex(n, index);
+});
+
+/// Its flags of `among` become those of `on`; false: there is none.
+/// Safety: the registry's lock is taken here.
+@export("netif_flags_set")
+unsafe fn flagsSet(net: u32, index: u32, among: u32, on: u32) -> bool {
+    let nif = findIndex(net, index);
+    if (nif.isNull()) {
+        return false;
+    }
+    setFlag(nif, among & (on ^ 0xffffffff), false);
+    setFlag(nif, among & on, true);
+    kobject_put(borrow mut Ptr.toBorrowMut(nif).obj as *mut kobject); // netif_put
+    return true;
+}
+
+/// The loopback's own number in network `net`, or 0.
+/// Safety: the registry's lock is taken here.
+@export("netif_loopback_index")
+unsafe fn loopbackIndex(net: u32) -> u32 {
+    var found: u32 = 0;
+    anyWhere(net, (n) => {
+        found = if (shownIndex(n) == 1) n.index else 0;
+        return found != 0;
+    });
+    return found;
+}
+
+/// What a program sees of interface `index` of network `net`.
+/// Safety: the registry's lock is taken here.
+@export("netif_index_shown")
+unsafe fn indexShown(net: u32, index: u32) -> u32 =>
+    if (anyWhere(net, (n) => n.index == index && shownIndex(n) == 1)) 1 else index;
+
 /// netif.h's netif_find_index: the interface with that index in network `net`, referenced, or null.
 /// Safety: as netif_find.
 @export("netif_find_index")
-unsafe fn findIndex(net: u32, index: u32) -> *mut netif => findWhere(net, (n) => n.index == index);
+unsafe fn findIndex(net: u32, index: u32) -> *mut netif => findWhere(net, (n) => isIndex(n, index));
 
 /// netif.h's netif_default: the first non-loopback, non-NODEFAULT interface that is up, referenced, or null.
 /// Safety: the registry's lock is taken here.
@@ -1068,6 +1147,7 @@ unsafe fn setIpv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32) {
     b.ip4.addr.storeWith(addr, StoreOrdering.Release);
     spin_unlock_irqrestore(lock, s);
     netdev_addressed(nif);
+    notify(nif);
     rtnetlink_changed();
     var buffer: [u8; 96] = [0; 96];
     var line = TextWriter.create(mut buffer[..]);
@@ -1078,6 +1158,14 @@ unsafe fn setIpv4(nif: *mut netif, addr: u32, mask: u32, gateway: u32) {
     line.text(" gateway ");
     dotted(mut line, gateway);
     info(line);
+}
+
+/// Tells the link of the interface's address when it is one that does (Linux's arp_notify).
+/// Safety: `nif` is a registered interface; no lock held.
+unsafe fn notify(nif: *mut netif) {
+    if ((Ptr.toBorrow(nif as *netif).flags.loadWith(LoadOrdering.Relaxed) & NETIF_ARP_NOTIFY) != 0) {
+        arp_announce(nif);
+    }
 }
 
 /// Sets or clears `bit` of the flag word under the interface's lock, published with a release store (readers outside
@@ -1105,6 +1193,7 @@ unsafe fn setUp(nif: *mut netif, up: bool) {
     } else {
         addr6_start(nif);
         dhcp_client_kick(nif);
+        notify(nif);
     }
     rtnetlink_changed();
 }
@@ -1747,7 +1836,7 @@ unsafe fn infoOf(n: borrow netif, out: *mut netif_info) {
     let name = cText(n.name[..]);
     let k = if (name.length < 15) name.length else 15; // strlcpy into 16 bytes
     o.name[..k].copyFrom(name[..k]);
-    o.index = n.index;
+    o.index = shownIndex(n);
     o.flags = n.flags.loadWith(LoadOrdering.Acquire);
     o.mtu = n.mtu.loadWith(LoadOrdering.Relaxed);
     o.mac = n.mac;
@@ -1801,7 +1890,7 @@ unsafe fn infoFind(name: *CChar, index: u32, out: *mut netif_info) -> bool {
     var node = linkAfter(registry());
     while (node != registry()) {
         let n = Ptr.toBorrow(ofLink(node) as *netif);
-        if (netOf(n) == net && if (!name.isNull()) isNamed(n.name, name) else n.index == index) {
+        if (netOf(n) == net && if (!name.isNull()) isNamed(n.name, name) else isIndex(n, index)) {
             infoOf(n, out);
             found = true;
             break;
@@ -1823,7 +1912,7 @@ unsafe fn infoByIndex(index: u32, out: *mut netif_info) -> bool => infoFind(0 as
 /// Whether there is an interface of this number in network `net`.
 /// Safety: the registry's lock is taken here.
 @export("netif_known")
-unsafe fn known(net: u32, index: u32) -> bool => anyWhere(net, (n) => n.index == index);
+unsafe fn known(net: u32, index: u32) -> bool => anyWhere(net, (n) => isIndex(n, index));
 
 /// The first IPv4 address, in network order, of the interface of this number; 0 for none.
 /// Safety: the registry's lock is taken here.
@@ -1831,7 +1920,7 @@ unsafe fn known(net: u32, index: u32) -> bool => anyWhere(net, (n) => n.index ==
 unsafe fn addrOfIndex(net: u32, index: u32) -> u32 {
     var found: u32 = 0;
     anyWhere(net, (n) => {
-        if (n.index != index) {
+        if (!isIndex(n, index)) {
             return false;
         }
         found = n.ip4.addr.loadWith(LoadOrdering.Relaxed);

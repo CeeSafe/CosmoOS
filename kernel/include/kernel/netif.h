@@ -1,9 +1,8 @@
 /*
  * netif.h - Network interfaces and the receive path.
  *
- * A driver implements netif_ops and calls netif_rx() from its completion
- * path; the stack never names a driver (invariant 5). All protocol input
- * runs on the network worker thread; output runs on the caller.
+ * A driver implements netif_ops and calls netif_rx() from its completion path; the stack never names a driver
+ * (invariant 5). All protocol input runs on the network worker thread; output runs on the caller.
  */
 
 #ifndef KERNEL_NETIF_H
@@ -24,6 +23,9 @@
 #define NETIF_MASQUERADE (1u << 6) /* masquerade flows forwarded from here: rewrite source to the egress address (a tap) */
 #define NETIF_MANY     (1u << 8)   /* a bridge: whoever is on its subnet is a guest of its own (a tap has one) */
 #define NETIF_AUTOCONF (1u << 7)   /* a NIC driver's interface: IPv4 from fw_cfg opt/cosmo/ipv4, else DHCP (kernel/net/dhcp.h) */
+#define NETIF_RP_STRICT (1u << 9)  /* a datagram whose answer would not go out here is dropped (RFC 3704: Linux's rp_filter 1) */
+#define NETIF_RP_LOOSE (1u << 10)  /* one whose source nothing here could answer at all is (rp_filter 2) */
+#define NETIF_ARP_NOTIFY (1u << 11) /* its address is told to the link when it gets one or comes up (arp_notify) */
 
 /* nif->caps, set by the driver before netif_register (unit 11). */
 #define NETIF_CAP_TXCSUM (1u << 0)   /* finishes NET_CSUM_* transport checksums (virtio NEEDS_CSUM) */
@@ -32,8 +34,7 @@
 struct netif;
 
 struct netif_ops {
-    /* Takes the packet; any errno. Runs inside a read-side section
-     * (docs/kernel/quiesce/): must not sleep. */
+    /* Takes the packet; any errno. Runs inside a read-side section (docs/kernel/quiesce/): must not sleep. */
     int (*transmit)(struct netif *nif, struct mbuf *m);
     /* Mandatory: last reference dropped after netif_unregister; free the
      * memory the netif is embedded in (netif_release_static for static). */
@@ -97,8 +98,7 @@ int netif_set_mtu(struct netif *nif, uint32_t mtu);
 /* Lookups return a referenced pointer (netif_put when done) or NULL. `net` is a network's number, 0 the machine's
  * (netns.cee); a lookup or a listing without one is of the network that the calling thread acts in. */
 struct netif *netif_find(const char *name);
-/* The registered interfaces' names, comma-separated, in registration
- * order; returns how many there are (the self-test runner's census). */
+/* The registered interfaces' names, in registration order; returns how many there are (the self-test's census). */
 unsigned netif_names(char *buf, size_t n);
 struct netif *netif_find_index(uint32_t net, unsigned index);
 struct netif *netif_default(uint32_t net);    /* the non-loopback interface that is up, or NULL */

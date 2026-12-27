@@ -5182,6 +5182,15 @@ See the [history index](README.md).
     `programs`, `lxtest`.
   - Backlog VFS-5 and LX-21 narrowed.
   - Report: `docs/audit/2026-12-24-container-devices-report.md`.
+- **What container tools set and ask** (2026-12-24, `container-tools`):
+  - `/proc/sys/net/ipv4/conf/INTERFACE/`: `rp_filter`, `arp_notify`, and
+    `forwarding` as it is. A network's loopback is interface 1 to programs.
+  - Ping sockets (`SOCK_DGRAM` of ICMP) for the groups of
+    `net.ipv4.ping_group_range`.
+  - Answers to the machine's own connections to a bridge's guests are let in.
+  - `MS_SHARED` is taken, told to the log and has no effect: backlog LX-45.
+  - `lxnet`'s parts `settings` and `ping`, `lxmsg`'s `pings`; `test_socket`.
+  - Report: `docs/audit/2026-12-24-container-tools-report.md`.
 - **A file's map as a tree** (2026-12-23, `cosmofs-file-map`, format
   version 16):
   - CFS-40: a file's map was a list of at most 4096 runs, loaded and

@@ -40,7 +40,7 @@ Open lines (struck lines are not counted):
 | Documentation | 0 | 0 | 1 | 1 | 2 |
 | Drivers and platforms | 10 | 0 | 1 | 16 | 27 |
 | Kernel modules | 1 | 0 | 0 | 1 | 2 |
-| Linux personality | 6 | 0 | 8 | 9 | 23 |
+| Linux personality | 6 | 0 | 8 | 10 | 24 |
 | Lock validator and concurrency | 3 | 0 | 0 | 7 | 10 |
 | Memory | 1 | 0 | 0 | 7 | 8 |
 | Network | 3 | 2 | 5 | 10 | 20 |
@@ -53,7 +53,7 @@ Open lines (struck lines are not counted):
 | Commands | 1 | 0 | 3 | 2 | 6 |
 | VFS | 3 | 0 | 4 | 4 | 11 |
 | Virtualisation | 1 | 0 | 0 | 6 | 7 |
-| **all** | **48** | **18** | **37** | **123** | **226** |
+| **all** | **48** | **18** | **37** | **124** | **227** |
 
 ## Block devices
 
@@ -260,6 +260,10 @@ Open lines (struck lines are not counted):
 - ~~**LX-41** usability, M. No `/proc/<pid>/task` (a debugger that attaches to a running program finds its other threads there, `top -H` and `ps -L` list them) and no `/proc/<pid>/mem` (gdb falls back to ptrace); `personality(ADDR_NO_RANDOMIZE)` is refused, so a program's addresses differ in each of gdb's runs.~~ Done 2026-12-23 (docs/audit/2026-12-23-proc-tasks-report.md).
 - ~~**LX-42** usability, M. Memory that is writable and executable was refused to Linux programs too, so Node ended at the first JavaScript that V8 compiled, and a library with text relocations did not load.~~ Done 2026-12-23 (`linux-jit`): granted, each page one or the other by turns (`turn.cee`, memory M53).
 - ~~**LX-43** correctness, S. A Linux program's directory listing missed files with names of one to three letters, some in every full buffer: 11 of 96 for BusyBox and musl, so `ls`, `rm -r` and `ps` missed some.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)). (LX-39 to LX-42 are of units not merged yet.)
+- **LX-45** nice-to-have, L. Mounts are each namespace's own: `MS_SHARED` is 0 and
+  has no effect, so what is mounted on a shared folder does not appear in the
+  namespaces copied from this one, and `podman run -v DIR:DIR:rshared` finds
+  nothing shared. Linux keeps a group of peers per mount (2026-12-24).
 - ~~**LX-44** correctness, S. A listing of `/proc`, or of a directory in it, that did not fit one buffer came out empty: `ps` with BusyBox showed nothing from about 70 processes on, and an older CPython's `subprocess` left files open in the child.~~ Found and fixed 2026-12-23 ([report](audit/2026-12-23-short-names-report.md)).
 - ~~**LX-46** correctness, S. On ARM64 a program that read the processor's counter itself (`CNTVCT_EL0`, `CNTFRQ_EL0`) was ended by a SIGILL: `CNTKCTL_EL1.EL0VCTEN` was never set. Valkey does it at its start, and so could not start.~~ Done 2026-12-24: `arch_timer_start_tick` sets it on every CPU; `lxtimer` part `counter`, `tools/user-counter-probe.py`.
 - ~~**LX-47** correctness, S. `open` with `O_PATH` was `-EINVAL`, so a program that walks a path one directory at a time to follow no link (musl's `O_SEARCH`; ceessh's rsync) failed at `/`.~~ Done 2026-12-25 for directories (`linux-o-path`, docs/audit/2026-12-25-linux-o-path-report.md). `O_PATH` without `O_DIRECTORY` is still refused.

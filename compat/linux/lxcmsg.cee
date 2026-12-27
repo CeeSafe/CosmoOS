@@ -42,6 +42,7 @@ extern "C" {
 
 extern "C" {
     /// netif.cee: the first address of the interface of this number, 0 for none.
+    fn netif_index_shown(net: u32, index: u32) -> u32;
     fn netif_addr_of(net: u32, index: u32) -> u32;
 }
 
@@ -305,7 +306,7 @@ unsafe fn infoWrite(control: u64, room: u64, six: bool, wants: u32, what: *net_i
     let arrived = i.err == 0; // of an error only the limit and class are known
     if (arrived && (wants & WANT_ADDR6) != 0) {
         let a = sixWords(borrow i.dst);
-        let w = [a[0], a[1], a[2], a[3], i.ifindex];
+        let w = [a[0], a[1], a[2], a[3], netif_index_shown(netns_here(), i.ifindex)];
         put(borrow mut o, SOL_IPV6, IPV6_PKTINFO, borrow w as *[u32; 5] as *void, 20);
     }
     if (four) {
@@ -313,7 +314,7 @@ unsafe fn infoWrite(control: u64, room: u64, six: bool, wants: u32, what: *net_i
             // The address it was sent to, and the one to answer from, which for a broadcast is the interface's own.
             let net = netns_here();
             let mine = if (netif_owns_ipv4(net, i.dst[1])) i.dst[1] else netif_addr_of(net, i.ifindex);
-            let w = [i.ifindex, mine, i.dst[1]];
+            let w = [netif_index_shown(net, i.ifindex), mine, i.dst[1]];
             put(borrow mut o, SOL_IP, IP_PKTINFO, borrow w as *[u32; 3] as *void, 12);
         }
         if ((wants & WANT_TTL) != 0) {

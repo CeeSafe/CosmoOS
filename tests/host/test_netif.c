@@ -46,7 +46,7 @@
 #include <time.h>
 
 /* The digest of the C (netif.c, 2026-11-02), which the CeeSafe port gives. */
-#define NETIF_DIGEST 0x83fa866653f4b673ull
+#define NETIF_DIGEST 0xb996639dafae2bacull
 #define ROUNDS 6000u
 #define SEED 0xC05F5FA2026B000Dull
 

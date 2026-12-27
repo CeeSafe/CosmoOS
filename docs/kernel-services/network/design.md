@@ -166,6 +166,9 @@ mandatory on v6, generated on v4.
 
 ### Raw ICMP sockets (`raw.c`)
 
+(Sockets for echo requests alone, which take no privilege, are in
+[netns.md](netns.md), "Ping without a privilege".)
+
 What `ping` needs (the owner's choice after v1.0.2): BusyBox 1.37's
 `ping` opens `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)` and nothing else,
 and parses each reply behind its IPv4 header, so the kernel offers

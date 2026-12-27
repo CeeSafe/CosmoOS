@@ -738,6 +738,13 @@ with port 0 in `from`; `ksock_getsockname` is the IPv4 wildcard and
 `raw_pcb_new`, `raw_pcb_free`, `raw_sendto`, `raw_recv`,
 `raw_icmp_input`, `raw_get_stats`; `RAW_RXQ_MAX` 64.)
 
+**`int ksock_create_ping(family, proto, uid, out)`** A socket for echo
+requests ([netns.md](netns.md), "Ping without a privilege"): `-EACCES`
+unless a group of the caller's is in its network's `ping_group_range`,
+otherwise as `ksock_create_raw`. `ksock_sendto` takes an echo request
+alone (`-EINVAL`), `ksock_bind` an identifier that no other has
+(`-EADDRINUSE`), and `SO_TYPE` is a datagram socket's.
+
 **`int ksock_bind(s, addr)`** `-EAFNOSUPPORT` (family mismatch),
 `-EPERM` (port 1..1023 with `uid != 0`), `-EINVAL` (already bound,
 listening or connected), plus `udp_bind`/`tcp_bind` errors.

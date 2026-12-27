@@ -71,8 +71,9 @@ unsigned procfs_texts_live(void);
  * ended, whose mounts are none and no longer the machine's: it was 0x81c40ba4fab5f02e, and without the notes of the
  * asks for the machine's the traces are the same.
  * And for the capabilities in status, and uid_map, gid_map and setgroups: it was 0xf00104b6e5f1cae9.
- * And for arguments of any length, exe by its file, and a terminal by its descriptor: it was 0xecbfabbbf41def46. */
-#define PROCFS_DIGEST 0x57d06ae719b950aeull
+ * And for arguments of any length, exe by its file, and a terminal by its descriptor: it was 0xecbfabbbf41def46.
+ * And for net/ipv4/conf and ping_group_range under /proc/sys: it was 0x57d06ae719b950ae. */
+#define PROCFS_DIGEST 0x930d2e92e4bb6c54ull
 #define ROUNDS 3000u
 #define SEED 0x9F0C0F5A2026B10Cull
 

@@ -461,6 +461,7 @@ struct Walk {
     nameLen: usize;
     nameCap: usize;
     nameLong: bool;
+    renamed: bool; // the last jump() took its name from the link
     links: u32;
     /// 2 * VFS_PATH_MAX, or null; `cur` the half holding the path being walked, `alt` the other.
     buf: *mut u8;
@@ -478,6 +479,7 @@ fn walkNew() -> Walk => Walk {
     nameLen: 0,
     nameCap: 0,
     nameLong: false,
+    renamed: false,
     links: 0,
     buf: 0 as *mut u8,
     cur: 0 as *mut u8,
@@ -650,7 +652,11 @@ unsafe fn jump(w: borrow mut Walk, named: *mut vnode, out: *mut *mut vnode) -> i
         vnode_put(to);
         return -EACCES;
     }
-    if (!w.name.isNull() && Ptr.toBorrow(to as *vnode).kind == VNODE_DIR) { // a file is called what the link is
+    // What the link reads as is the name, when it is one; of a file that has none it is the link's own.
+    var first = [0u8; 4];
+    w.renamed = !w.name.isNull() && ops.readlink(link, borrow mut first as *mut [u8; 4] as *mut CChar, 2) > 0 &&
+        first[0] == SLASH;
+    if (w.renamed || (!w.name.isNull() && Ptr.toBorrow(to as *vnode).kind == VNODE_DIR)) {
         let n = ops.readlink(link, w.name as *mut CChar, w.nameCap - 1);
         w.nameLong = n <= 0 || at(w.name as *u8, 0) != SLASH; // no name to give
         w.nameLen = if (w.nameLong) 1 else truncate<usize>(n);
@@ -664,7 +670,7 @@ unsafe fn jump(w: borrow mut Walk, named: *mut vnode, out: *mut *mut vnode) -> i
 /// The name of `to`, which `comp` led to by jump().
 /// Safety: as nameStep; `to` is live.
 unsafe fn jumpName(w: borrow mut Walk, to: *mut vnode, comp: *u8, len: usize) {
-    if (Ptr.toBorrow(to as *vnode).kind != VNODE_DIR) {
+    if (Ptr.toBorrow(to as *vnode).kind != VNODE_DIR && !w.renamed) {
         nameStep(mut w, comp, len);
     }
 }

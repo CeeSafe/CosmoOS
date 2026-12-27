@@ -644,6 +644,7 @@ LINUXTEST_MARKERS = [
     r"^lxmsg: close ok$",
     r"^lxmsg: both ok$",
     r"^lxmsg: marks ok$",
+    r"^lxmsg: pings ok$",
     r"^lxmsg: queue ok$",
     r"^lxmsg: share ok$",
     r"^lxmsg: ok$",
@@ -759,6 +760,8 @@ LINUXTEST_MARKERS = [
     r"^lxnet: bridge ok$",
     r"^lxnet: out ok$",
     r"^lxnet: wall ok$",
+    r"^lxnet: settings ok$",
+    r"^lxnet: ping ok$",
     r"^lxnet: refused ok$",
     r"^lxnet: ok$",
     # lxpriv: capabilities one by one, O_PATH, execveat and orphans.

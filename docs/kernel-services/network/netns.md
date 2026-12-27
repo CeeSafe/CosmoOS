@@ -18,7 +18,9 @@ nothing, not another's.
 What there is one of for each network is found by its number:
 
 - an **interface** is in one (`netif.net`), and its name is unique there.
-  Its index is unique on the machine, as in older Linux;
+  Its index is unique on the machine, as in older Linux, but for the
+  loopback's: programs see that as 1 in every network, for some tools ask
+  for interface 1 and not for `lo` (`netif_index_shown`);
 - a **socket** is in the one its maker acted in, for good
   (`socket.netns`); a connection that a listener accepts is in the
   listener's. Ports, connections and raw sockets are looked up by network
@@ -88,6 +90,32 @@ one, for as long as the machine forwards for it. They go, with every port
 forward to that subnet, when the bridge goes, its address changes or
 `ip_forward` is turned off. Writing what is there already changes nothing.
 
+## Settings of one interface
+
+`/proc/sys/net/ipv4/conf/` has a directory for each interface of the
+reader's network, and `all` and `default` before them. Writing one needs
+the `net` privilege.
+
+| | |
+|---|---|
+| `rp_filter` | whom it believes. 1: a datagram is dropped unless what answers its sender would leave by this interface; 2: unless there is a way to the sender at all; 0, the start: anyone |
+| `arp_notify` | 1: it says to its neighbours that it has its address, when it gets one or comes up, so that they forget who had it before |
+| `forwarding` | what `net.ipv4.ip_forward` says; writing something else is `-EINVAL`, for the machine forwards as a whole |
+
+`all` and `default` read 0 and cannot be written.
+
+## Ping without a privilege
+
+`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`, and the same of IPv6, is a
+socket for echo requests alone. It has an identifier, which `getsockname`
+gives as its port and `bind` can choose; the kernel puts it and the
+checksum in what is sent, and gives the socket only the replies that have
+it, without an IP header. It is for the groups that
+`net.ipv4.ping_group_range` names, two numbers, in each network its own:
+`1 0`, nobody, until somebody holding `net` says otherwise. Not even root
+gets one without, as on Linux; root has raw sockets. A network has at most
+1024 of them for each of the two protocols; one more is `ENOMEM`.
+
 This is what Docker and Podman set up with address translation rules of
 their own. Those rules (nftables, iptables) are not here, so a container
 tool is told to set none.
@@ -118,8 +146,8 @@ whose name is taken there (`EEXIST`).
   link-local addresses.
 - Abstract `AF_UNIX` names belong to a root directory here and not to a
   network. Containers have both of their own.
-- `vlan`, `macvlan`, `dummy` and the other kinds of link; settings of one
-  interface under `/proc/sys/net`; user namespaces, so it takes a
+- `vlan`, `macvlan`, `dummy` and the other kinds of link; more settings of
+  an interface than the three above, and any of IPv6's; user namespaces, so it takes a
   privilege (SEC-22).
 
 ## Invariants

@@ -4082,10 +4082,10 @@ int main(int argc, char **argv)
     }
     /* --- socket()'s protocol: 0 or the type's own, and raw ICMP over IPv4
      * (the ping unit; docs/kernel-services/network/design.md, "Raw ICMP
-     * sockets"). A ping socket (DGRAM, ICMP) is not built and must not
-     * quietly become a UDP one, as it did while the protocol was ignored. */
+     * sockets"). A ping socket (DGRAM, ICMP) is for the groups that may have
+     * one, which are none until somebody says (lxmsg.c's pings). */
     long ping_sock = sc3(LX_socket, LX_AF_INET, LX_SOCK_DGRAM, LX_IPPROTO_ICMP);
-    CHECKV(ping_sock == -93, ping_sock);   /* EPROTONOSUPPORT; the value is the descriptor if one was made */
+    CHECKV(ping_sock == -13, ping_sock);   /* EACCES; the value is the descriptor if one was made */
     CHECKV(sc3(LX_socket, LX_AF_INET, LX_SOCK_STREAM, LX_IPPROTO_UDP) == -93, 0);
     {
         long pu = sc3(LX_socket, LX_AF_INET, LX_SOCK_DGRAM, LX_IPPROTO_UDP);
