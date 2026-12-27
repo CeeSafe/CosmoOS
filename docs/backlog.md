@@ -471,6 +471,7 @@ Open lines (struck lines are not counted):
 - ~~**TEST-41** correctness, S. `timer-cancel-sync` fails when the host keeps the cancelling CPU waiting for as long as the callback runs, 20 ms (seen once, 2026-12-27).~~ Fixed 2026-12-27: the callback holds on until the cancel waits for it ([report](audit/2026-12-27-timer-sync-wait-report.md)).
 - ~~**TEST-42** correctness, S. `waitqueue` gave its two waiters 5 ms to start and to wait: on a busy host it failed, and the kernel stopped, since the waiters went on with a queue that was gone (seen once, 2026-12-27).~~ Fixed 2026-12-27: it looks at their state ([report](audit/2026-12-27-timer-sync-wait-report.md)).
 - ~~**TEST-43** correctness, S. The crash test that panics while lockdep's lock is held (`test-display`, x86-64) wrote the lock's word without taking the lock: when another CPU had it just then, that CPU freed it, and the test ended in "no other CPU entered lockdep" (CI, 2026-12-27; once in some 170 boots here).~~ Fixed 2026-12-27: it takes the lock ([report](audit/2026-12-27-timer-sync-wait-report.md)).
+- ~~**TEST-44** correctness, S. `sched-load` took the processor that a probe ran on for the one it had been placed on, and `test-chaos` moves threads in between: it said that placement chose a busy processor (CI, 2026-11-11 and 2026-12-27).~~ Fixed 2026-12-27: a batch of probes with a move in it is made anew ([report](audit/2026-12-27-moved-probe-report.md)).
 
 ## Commands
 
