@@ -148,6 +148,7 @@ extern "C" {
     fn vfs_mount_opts(mnt: *mut mount) -> u32;
     fn vnode_put(vn: *mut vnode);
     fn ramfs_anon_reg(mode: u32, out: *mut *mut vnode) -> i32;
+    fn ramfs_chr_memory(vn: *mut vnode, f: *mut file, off: u64, len: u64, out: *mut *mut vnode) -> i32;
     fn vfs_ftruncate(vn: *mut vnode, size: u64) -> i32;
     fn vm_user_map_anon(space: *mut vm_space, base: u64, size: usize, prot: u32, flags: u32, name: *CChar) -> i32;
     fn arch_mmu_query(
@@ -425,6 +426,7 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
     }
     let shared = kind != LX_MAP_PRIVATE;
     let anonymous = (flags & LX_MAP_ANONYMOUS) != 0;
+    var anonVn = 0 as *mut vnode; // a file without a name, and one reference to it
     var maxprot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC;
     if (!anonymous) {
         if (!is_page_aligned(off) || off.wrappingAdd(len) < off) {
@@ -446,10 +448,6 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
         if (f.isNull() || (rights & HANDLE_RIGHT_READ) == 0) {
             kobject_put(obj);
             return -EBADF as i64;
-        }
-        if (Ptr.toBorrow(file_vnode(f) as *vnode).kind != VNODE_REG) {
-            file_put(f);
-            return -ENODEV as i64;
         }
         let writable = (file_flags(f as *file) & COSMO_O_ACCMODE) != COSMO_O_RDONLY &&
             (rights & HANDLE_RIGHT_WRITE) != 0;
@@ -473,10 +471,17 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
             }
             maxprot &= VM_PROT_EXEC ^ NOT;
         }
+        if (Ptr.toBorrow(Ptr.toBorrow(f as *file).vn as *vnode).kind != VNODE_REG) {
+            // Nothing to map (-ENODEV), or a device's own memory (the frames of /dev/snd/pcmC0D0p): a file of its own.
+            let rc = ramfs_chr_memory(Ptr.toBorrow(f as *file).vn, f, off, len, borrow mut anonVn as *mut *mut vnode);
+            if (rc != 0) {
+                file_put(f);
+                return rc as i64;
+            }
+        }
     }
     // MAP_SHARED|MAP_ANONYMOUS: Linux's shmem, an unnamed file, so the pages stay shared with a fork child -- a
     // private anonymous region would be copied on write (docs/compat/linux/design.md, "fork").
-    var anonVn = 0 as *mut vnode;
     if (shared && anonymous) {
         var arc = ramfs_anon_reg(0o600, borrow mut anonVn as *mut *mut vnode);
         if (arc == 0) {
@@ -491,7 +496,7 @@ unsafe fn mmap(a: *mut syscall_args) -> i64 {
         }
         off = 0;
     }
-    let vn = if (!f.isNull()) file_vnode(f) else anonVn;
+    let vn = if (anonVn.isNull() && !f.isNull()) file_vnode(f) else anonVn;
     let at = place(
         (flags & LX_MAP_FIXED) != 0,
         hint,

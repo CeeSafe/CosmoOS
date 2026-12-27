@@ -279,11 +279,13 @@ unsafe fn devInit() {
     }
     display_dev_init();
     dsp_dev_init();
+    alsa_dev_init();
     i8042_init();
 }
 
 extern "C" {
     fn display_dev_init();
     fn dsp_dev_init();
+    fn alsa_dev_init();
     fn i8042_init();
 }

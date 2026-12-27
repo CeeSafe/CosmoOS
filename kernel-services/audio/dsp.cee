@@ -10,6 +10,8 @@
 // 16-bit stereo, and says when the card has moved on. This file puts samples ahead of the card's place, in the ring's
 // form and at a rate the card has, and silence behind it, and stops the card once it has played everything. One card is
 // used, the first, and one program at a time has it open. What was written still plays after the close.
+//
+// alsa.cee has the same card for programs that ask in ALSA's way, through the functions under "For alsa.cee".
 
 @header("kernel/vfs.h", "kernel/wait.h", "kernel/uaccess.h", "kernel/log.h", "kernel/sched.h")
 extern "C" {
@@ -76,6 +78,7 @@ const FRAME: u32 = 4;
 const SPREAD: u32 = 48 * FRAME;
 /// Not a WAV file: there is no end to what is written.
 const ENDLESS: u64 = 0xffffffffffffffff;
+const UNCHANGED: u32 = 1 << 16;
 
 /// What a program writes.
 struct Form {
@@ -103,6 +106,8 @@ struct Dsp {
     at: u32;      // the card's place when last asked, from the ring's beginning
     played: u64;  // bytes since the card was started,
     written: u64; // and those put in the ring for it
+    gone: u64;    // and those played before it was last started, all in all
+    gain: u32;    // how loud, UNCHANGED for as it was written
 
     // The program that has it open.
     open: bool;
@@ -139,7 +144,7 @@ fn usualForm() -> Form => Form { rate: RATE_USUAL, channels: 2, wide: true };
 
 @constant
 fn silent() -> Dsp => Dsp {
-    card: noCard(), ready: 0, running: false, at: 0, played: 0, written: 0, open: false, form: usualForm(),
+    card: noCard(), ready: 0, running: false, at: 0, played: 0, written: 0, gone: 0, gain: UNCHANGED, open: false, form: usualForm(),
     begun: false, left: ENDLESS, part: [0; 4], parts: 0, phase: 0, last: [0; 2],
 };
 
@@ -180,6 +185,7 @@ unsafe fn quiet(c: borrow Card, at: u32, len: u32) {
 unsafe fn stop(d: borrow mut Dsp) {
     d.card.run(d.card.arg as *mut void, false);
     d.running = false;
+    d.gone += if (d.played < d.written) d.played else d.written;
     d.at = 0;
     d.played = 0;
     d.written = 0;
@@ -238,13 +244,17 @@ fn asWritten(d: borrow Dsp, bytes: u32) -> u32 {
 
 fn frameOf(f: borrow Form) -> u32 => f.channels * (if (f.wide) 2 else 1);
 
+/// A sample as loud as was asked.
+fn scaled(d: borrow Dsp, v: i32) -> u32 =>
+    if (d.gain == UNCHANGED) truncate<u32>(v) else truncate<u32>(v as i64 * d.gain as i64 / UNCHANGED as i64);
+
 /// One frame into the ring.
 /// Safety: a card is registered and has room.
 unsafe fn emit(d: borrow mut Dsp, left: i32, right: i32) {
     let at = truncate<usize>(d.written % d.card.bytes as u64);
     let to = SliceMut.fromRaw((d.card.ring + at) as *mut u8, FRAME as usize); // the ring's length is a multiple of a frame's
-    let l = truncate<u32>(left);
-    let r = truncate<u32>(right);
+    let l = scaled(borrow *d, left);
+    let r = scaled(borrow *d, right);
     to[0] = truncate<u8>(l);
     to[1] = truncate<u8>(l >> 8);
     to[2] = truncate<u8>(r);
@@ -268,12 +278,13 @@ unsafe fn take(d: borrow mut Dsp, from: Slice<u8>) -> usize {
     let whole = frameOf(borrow d.form);
     let rate = d.form.rate;
     let ready = d.ready;
+    let most = if (rate == ready) FRAME else SPREAD;
     var n: usize = 0;
     while (n < from.length) {
         if (d.left == 0) {
             return from.length; // after a WAV file's samples: its notes
         }
-        if (room(borrow *d) < SPREAD) {
+        if (room(borrow *d) < most) {
             break;
         }
         d.part[d.parts as usize] = from[n];
@@ -522,6 +533,13 @@ fn begin(s: Slice<u8>) -> i32 {
 unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
     let _ = vn;
     let _ = f;
+    return claim();
+}
+
+/// A program takes the card: 0, or why not.
+/// Safety: thread context; dsp_let_go follows.
+@export("dsp_claim")
+unsafe fn claim() -> i32 {
     var guard = DSP.lock();
     let d = guard.data();
     if (d.card.ring == 0) {
@@ -544,10 +562,119 @@ unsafe fn open(vn: *mut vnode, f: *mut file) -> i32 {
 unsafe fn release(vn: *mut vnode, f: *mut file) {
     let _ = vn;
     let _ = f;
+    letGo(false);
+}
+
+/// The program that has the card gives it back: what waits is dropped with `silence`, and otherwise plays on.
+/// Safety: thread context.
+@export("dsp_let_go")
+unsafe fn letGo(silence: bool) {
     var guard = DSP.lock();
     let d = guard.data();
+    if (silence && d.card.ring != 0) {
+        stop(mut *d);
+    }
     d.open = false;
 }
+
+// ---- For alsa.cee ----
+// Everything here is for the program that has the card (dsp_claim), and in frames. The samples are the program's, at a
+// rate that the card has, so that a frame of theirs is one of the ring's.
+
+/// What the card is, and how far it is.
+@repr(C)
+struct dsp_state {
+    there: bool;   // there is a card
+    running: bool; // and it plays
+    taken: bool;   // and a program has it
+    rates: u32;    // bit n: RATES[n]
+    ring: u32;     // the ring's length
+    step: u32;     // the card's step
+    waiting: u32;  // put in the ring and not played yet
+    played: u64;   // in all
+}
+
+/// Safety: `out` is writable. Any context.
+@export("dsp_look")
+unsafe fn look(out: *mut dsp_state) {
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring == 0) {
+        out.write(dsp_state { there: false, running: false, taken: false, rates: 0, ring: 0, step: 0, waiting: 0, played: d.gone / FRAME as u64 });
+        return;
+    }
+    follow(mut *d);
+    out.write(dsp_state {
+        there: true, running: d.running, taken: d.open, rates: d.card.rates, ring: d.card.bytes / FRAME,
+        step: d.card.step / FRAME,
+        waiting: truncate<u32>(d.written.saturatingSub(d.played)) / FRAME, played: (d.gone + d.played) / FRAME as u64,
+    });
+}
+
+/// Drops what waits and prepares the card for samples of this form; 0, or an error.
+/// Safety: thread context.
+@export("dsp_shape")
+unsafe fn shape(rate: u32, channels: u32, wide: bool) -> i32 {
+    halt();
+    {
+        var guard = DSP.lock();
+        let d = guard.data();
+        d.form = Form { rate: rate, channels: channels, wide: wide };
+        d.parts = 0;
+    }
+    return prepare(false);
+}
+
+/// Puts whole frames in the ring as far as there is room, without starting the card: how many.
+/// Safety: `from` holds `frames` of the form set last. Any context.
+@export("dsp_put")
+unsafe fn put(from: *u8, frames: u32) -> u32 {
+    var guard = DSP.lock();
+    let d = guard.data();
+    let one = frameOf(borrow d.form);
+    if (d.card.ring == 0 || d.ready != d.form.rate) {
+        return 0;
+    }
+    follow(mut *d);
+    return truncate<u32>(take(mut *d, Slice.fromRaw(from, (frames * one) as usize))) / one;
+}
+
+/// Starts the card on what waits.
+/// Safety: any context.
+@export("dsp_go")
+unsafe fn go() {
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring != 0 && !d.running && d.written > 0) {
+        d.running = true;
+        d.card.run(d.card.arg as *mut void, true);
+    }
+}
+
+/// Stops the card; what waits is dropped.
+/// Safety: any context.
+@export("dsp_halt")
+unsafe fn halt() {
+    var guard = DSP.lock();
+    let d = guard.data();
+    if (d.card.ring != 0) {
+        stop(mut *d);
+    }
+}
+
+/// How loud from now on, in 65536ths; what waits in the ring stays as it is.
+/// Safety: any context.
+@export("dsp_loudness")
+unsafe fn loudness(gain: u32) {
+    var guard = DSP.lock();
+    let d = guard.data();
+    d.gain = if (gain > UNCHANGED) UNCHANGED else gain;
+}
+
+/// Woken when the card has moved on, or is gone.
+/// Safety: any context; the queue lives as long as the kernel.
+@export("dsp_queue")
+unsafe fn queue() -> *mut waitqueue => moved();
 
 /// Safety: the ops table's: there is nothing to hear.
 @callback

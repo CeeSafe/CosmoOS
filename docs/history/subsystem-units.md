@@ -5527,3 +5527,9 @@ See the [history index](README.md).
   - `test_spec`; `lxspec` in every boot; `tools/spec-bits-probe.py`.
   - Backlog SEC-17 closed, SEC-25 opened.
   - Report: `docs/audit/2026-12-25-spec-control-report.md`.
+- **ALSA** (2026-12-25, `alsa`):
+  - `/dev/snd` (`kernel-services/audio/alsa.cee`): the interface that today's
+    Linux programs ask for sound, and a volume.
+  - `test_alsa`; `lxalsa` in `make test-sound`.
+  - Backlog DRV-39 narrowed.
+  - Report: `docs/audit/2026-12-25-alsa-report.md`.

@@ -249,6 +249,7 @@ KERNEL_GENERIC_SRCS := \
 	kernel-services/vfs/blkctl.c \
 	kernel-services/input/input.c \
 	kernel-services/audio/dsp.c \
+	kernel-services/audio/alsa.c \
 	kernel-services/audio/dsp_floor.c \
 	kernel-services/input/display.c \
 	kernel-services/vfs/mountns.c \

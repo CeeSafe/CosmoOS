@@ -222,6 +222,8 @@ PORTS = [
      "/dev/input: the keyboard and the pointer for one program (vfs.h)", None, True),
     ("kernel-services/audio/dsp.cee", "kernel-services/audio/dsp.c", "/dev/dsp, which plays sound",
      "kernel/include/kernel/dsp_types.h", True),
+    ("kernel-services/audio/alsa.cee", "kernel-services/audio/alsa.c",
+     "/dev/snd: ALSA's interface to the same card, for Linux programs", "kernel/include/kernel/alsa_types.h", True),
     ("kernel-services/input/display.cee", "kernel-services/input/display.c",
      "/dev/display: the boot framebuffer for one program (display_dev_init, called by input.cee)", None, True),
     ("kernel/object/console_obj.cee", "kernel/object/console_obj.c", "The console kobject (object.h, tty.h)", None, True),

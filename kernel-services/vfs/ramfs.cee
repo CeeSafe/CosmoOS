@@ -95,6 +95,7 @@ extern "C" {
         poll_wq: extern "C" fn(*mut vnode, *mut file, u32) -> *mut waitqueue;
         set_nonblock: extern "C" fn(*mut vnode, *mut file, i32) -> i32;
         sync: extern "C" fn(*mut vnode) -> i32;
+        memory: extern "C" fn(*mut vnode, *mut file, u64, u64, *mut *mut vnode) -> i32;
         block: bool;
     }
     struct credentials {
@@ -152,6 +153,7 @@ extern "C" {
     const ENOMEM: i32 = 12;
     const EEXIST: i32 = 17;
     const ENOTDIR: i32 = 20;
+    const ENODEV: i32 = 19;
     const EINVAL: i32 = 22;
     const EFBIG: i32 = 27;
     const ENAMETOOLONG: i32 = 36;
@@ -941,6 +943,18 @@ unsafe fn chrOpsOf(vn: *vnode) -> *chrdev_ops {
         return 0 as *chrdev_ops;
     }
     return Ptr.toBorrow(nodeOf(vn as *mut vnode) as *Node).chr;
+}
+
+/// The file, referenced, that a Linux mapping of a device shows; -ENODEV for any other vnode, or a device without one.
+/// Safety: `vn` is a live vnode; `out` is writable.
+@export("ramfs_chr_memory")
+unsafe fn chrMemory(vn: *mut vnode, f: *mut file, off: u64, len: u64, out: *mut *mut vnode) -> i32 {
+    let ops = chrOpsOf(vn as *vnode);
+    if (ops.isNull()) {
+        return -ENODEV;
+    }
+    let dev = Ptr.toBorrow(ops);
+    return if (dev.memory.isNull()) -ENODEV else dev.memory(vn, f, off, len, out);
 }
 
 /// Safety: `vn` is a live ramfs character node.
