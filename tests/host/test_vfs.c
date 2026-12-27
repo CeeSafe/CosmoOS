@@ -61,8 +61,9 @@ int printf(const char *fmt, ...);
  * and the last root is let go of by vfs_release_old_root, which logs it: without the two the trace is the same
  * (0x3fe6510249a5242e). A walk from a held directory while no root is mounted asks for the root twice, since it finds
  * none (2026-12-25; two of note 11 more in 380,000, and a mount eight bytes smaller). And a file's cache counts its changes, 16 bytes
- * more in a vnode; without them in the size that is noted, 0x189775f7924dd6de as before. */
-#define VFS_DIGEST 0x06cda96039923061ull
+ * more in a vnode; without them in the size that is noted, 0x189775f7924dd6de as before (0x06cda96039923061). A seek on
+ * a device asks for the device's operations (note 38), and nothing else is new. */
+#define VFS_DIGEST 0x6278f5b9bcca2501ull
 #define EPOCHS 12u
 #define ROUNDS 2500u   /* an epoch's */
 #define SEED 0x5F3A9C0DE2026118ull
@@ -532,7 +533,7 @@ void pagecache_dirty_init(void) { note(37, 0); }
 
 /* ---- character devices' tables, by inode number ---- */
 
-static const struct chrdev_ops g_chr_fills = { .fills = true };
+static const struct chrdev_ops g_chr_fills = { .fills = true, .rewinds = true };
 static const struct chrdev_ops g_chr_plain = { .fills = false };
 
 const struct chrdev_ops *ramfs_chr_ops_of(const struct vnode *vn)
@@ -3453,6 +3454,29 @@ static int try_lookup(const char *path)
     return rc;
 }
 
+/* A device that is always at its start says so, wherever a seek goes; one that says nothing refuses it, and so does a
+ * node without a device (LX-48). */
+static void test_device_seeks(void)
+{
+    as_kernel();
+    g_faults = false;
+    EXPECT(vfs_mount_root("tfs", NULL, 0) == 0);
+    struct file *f = NULL;
+    EXPECT(vfs_open(NULL, "/c", COSMO_O_RDONLY, 0, &f) == 0 && f->vn->type == VNODE_CHR);
+    uint64_t ino = f->vn->ino;
+    for (unsigned i = 0; i < 3; i++) {
+        int64_t want = i == 0 ? 0 : -ESPIPE;
+        f->vn->ino = 3 + i;
+        EXPECT(file_seek(f, 0, COSMO_SEEK_SET) == want && file_seek(f, 100, COSMO_SEEK_SET) == want &&
+               file_seek(f, 0, COSMO_SEEK_CUR) == want && file_seek(f, -1, COSMO_SEEK_END) == want);
+        want = i == 0 ? -EINVAL : -ESPIPE;   /* from nowhere */
+        EXPECT(file_seek(f, 0, -1) == want && file_seek(f, 0, COSMO_SEEK_END + 1) == want);
+    }
+    f->vn->ino = ino;
+    file_put(f);
+    teardown();
+}
+
 static void test_followed(void)
 {
     as_kernel();
@@ -3644,6 +3668,8 @@ static void test_vfs_sessions(void)
     test_moved_away();
     check_clean();
     test_followed();
+    check_clean();
+    test_device_seeks();
     check_clean();
     test_pivot();
     check_clean();

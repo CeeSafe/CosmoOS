@@ -5613,3 +5613,7 @@ See the [history index](README.md).
     found by a hash; it was 256 KB in a list, and directories were read from the disk each time.
   - `make test-selfhost` builds BusyBox on the installed system, with its tests: roadmap 1.2 A2.
   - Backlog CFS-45. Report: `docs/audit/2026-12-26-metadata-cache-report.md`.
+- **A seek in `/dev/null`** (2026-12-26, `null-seek`):
+  - `lseek` on `/dev/null`, `/dev/zero`, `/dev/full` and the random devices answers 0, as on
+    Linux, where it refused: `chrdev_ops.rewinds`.
+  - `lxdev`, part `devices`. Backlog LX-48. Report: `docs/audit/2026-12-26-null-seek-report.md`.
