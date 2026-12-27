@@ -6768,3 +6768,11 @@ nothing that points at either was seen.
 
 `run_guide.py` prints the last 30 lines of a session that ends, or stands still, before its prompt
 since, so the next sighting has the panic's text, or init's word on the session's status, in the job's log.
+
+## `test-fsck`: the boot's line missing, x86-64, 2026-12-27
+
+`test-fsck: FAIL: counter: the boot's line: no line matching '^cosmofs: root checked, (\d+) findings, (\d+)
+repaired$'`, once, in CI on PR #754 at `4abeb8da` (job 161139785504). The start before it, with another
+damage, had its line, and the machine that missed it did come to its prompt. **Not explained**: the job's log didn't say what the
+machine had printed instead. The pull request changes how a path is walked, and nothing that points at it was seen.
+`need()` shows the last 150 lines it looked at since.
