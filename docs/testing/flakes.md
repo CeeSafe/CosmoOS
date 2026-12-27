@@ -718,6 +718,14 @@ Restate (rule 2 below), not a widening. `tools/sync-lower-bound-probe.py`
 inserts a 15 ms spin at exactly that point: the old measurement fails both
 tests on `sync_ns >= MS(10)`, the new one passes, on both architectures.
 
+**The same place, another check, 2026-12-27:** `after.timer_sync_waits ==
+before.timer_sync_waits + 1`, x86-64 debug, local, beside an ARM64 boot. A host
+that holds the CPU for all of the callback's 20 ms lets the cancel come when the
+callback is over: rightly it waits for nothing, and counts no wait. The callback
+holds on now until a cancel waits for it (`timer_test_cancel_spins`), 400 ms at
+most, and the check is `>`, since the counter is every CPU's (TEST-41,
+`docs/audit/2026-12-27-timer-sync-wait-report.md`).
+
 The first two were widened on 2026-09-14 after failing on a correct
 kernel the day before (`sleep` at 3 ticks + 10 ms of slack; the guest
 timer at "less than what it asked for"); both bounds still sit an order
